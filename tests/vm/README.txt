@@ -152,3 +152,22 @@ freeze pins, refusal to free frozen backing and explicit unpublished quiescence
 before cleanup. All four IRQ/IOMMU variants pass. The GV100 probe identity is
 synthetic on EDU; no root, channel or runlist is installed in hardware and no
 shader executes. See reports/native-memory-vm-validation.json.
+
+NVIDIA userspace smoke test
+
+After building the normal EDU module and initramfs with tools/vm/build_guest_test.sh
+and tools/vm/build_initramfs.sh, run:
+
+  python3 tools/vm/run_nvml_guest.py
+  python3 tools/vm/run_nvml_guest.py --iommu
+
+The test uses nvidia-smi 620.73.04 and its NVML library from the local Arch
+installation. A temporary initramfs layer supplies those files to QEMU and
+sets up the AUR package's device aliases and video-group permissions. The
+test runs nvidia-smi as an unprivileged member of video. The checks cover device
+enumeration, consistent name and UUID, the EDU PCI address, the R620 versions
+in the default summary, and clean module unload. Serial logs are saved in
+target/vm/nvml-serial.log and target/vm/nvml-iommu-serial.log. The test proves
+these userspace calls against the EDU fixture. GPU firmware, physical Ada
+initialization, the values of telemetry fields, and CUDA execution are
+outside the assertions.
