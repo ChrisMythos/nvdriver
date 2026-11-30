@@ -7,6 +7,7 @@
  */
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/version.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
 #include <drm/drm_gem.h>
@@ -33,7 +34,9 @@ static const struct drm_driver nv_rs_drm_driver = {
     .prime_fd_to_handle = drm_gem_prime_fd_to_handle,
     .name = "nvidia-rs-drm",
     .desc = "nvdriver clean-room Rust DRM GEM/PRIME/KMS driver",
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 14, 0)
     .date = "20261130",
+#endif
     .major = 1,
     .minor = 0,
     .patchlevel = 0,

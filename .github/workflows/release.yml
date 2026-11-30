@@ -1,0 +1,59 @@
+name: Arch Linux release assets
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag from this branch
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arch-release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Install build dependencies
+        run: pacman -Syu --noconfirm git linux linux-headers python rustup kmod zstd pahole
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - name: Build and stage modules
+        run: |
+          packaging/arch/build-release.sh "$TAG" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: arch-linux-x86_64
+          path: dist
+      - name: Upload release assets
+        run: |
+          cd dist
+          sha256sum --check -- *.sha256
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" -- *.tar.zst *.sha256
