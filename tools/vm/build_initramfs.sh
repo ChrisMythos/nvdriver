@@ -7,7 +7,16 @@ mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
 cp /usr/bin/busybox "$FS/bin/busybox"
 cp "$ROOT/target/vm-module/nv_rs_edu_test.ko" "$FS/test.ko"
 cp "$ROOT/target/vm-module/rmapi_user_test" "$FS/rmapi_test"
-sudo -n cat "/boot/vmlinuz-$(uname -r)" > "$OUT/vmlinuz"
+KERNEL_RELEASE=$(uname -r)
+KERNEL_IMAGE="/usr/lib/modules/$KERNEL_RELEASE/vmlinuz"
+if [ ! -f "$KERNEL_IMAGE" ]; then
+    KERNEL_IMAGE="/boot/vmlinuz-$KERNEL_RELEASE"
+fi
+if [ -r "$KERNEL_IMAGE" ]; then
+    cp "$KERNEL_IMAGE" "$OUT/vmlinuz"
+else
+    sudo -n cat "$KERNEL_IMAGE" > "$OUT/vmlinuz"
+fi
 if [ ! -e "$FS/dev/console" ]; then sudo -n mknod "$FS/dev/console" c 5 1; fi
 cat > "$FS/init" <<'INIT'
 #!/bin/busybox sh

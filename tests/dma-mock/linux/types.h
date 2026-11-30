@@ -1,5 +1,6 @@
 #ifndef DMA_MOCK_TYPES_H
 #define DMA_MOCK_TYPES_H
+#include_next <linux/types.h>
 #include <stdint.h>
 #include <stdbool.h>
 typedef uint64_t u64;

@@ -14,8 +14,19 @@ cp "$ROOT/tests/vm/edu_adapter_test.c" "$ROOT/tests/vm/rom_fw_test.c" "$ROOT/tes
 cp "$ROOT/tests/vm/rom_cpu_test.c" "$ROOT/tests/vm/fault_word_test.c" "$ROOT/tests/vm/fault_word_test.h" "$OUT/"
 cp "$ROOT/tests/dma-mock/page_table_oracle.c" "$ROOT/abi/mmu/volta_dev_mmu.h" "$ROOT/abi/mmu/gp100_dev_ram.h" "$ROOT/abi/mmu/gv100_dev_ram.h" "$OUT/"
 cd "$ROOT"
-RUSTC=${RUSTC:-$HOME/.cargo/bin/rustc}
+KERNEL_RELEASE=$(uname -r)
+KERNEL_BUILD="/lib/modules/$KERNEL_RELEASE/build"
+if [ -z "${RUSTC:-}" ]; then
+    if grep -qx 'CONFIG_X86_KERNEL_IBT=y' "$KERNEL_BUILD/.config"; then
+        RUSTC=$(rustup which --toolchain nightly-2026-11-29 rustc)
+    else
+        RUSTC=$(rustup which rustc)
+    fi
+fi
 RUSTFLAGS="--cfg=nv_rs_build_product_resolved --cfg=nv_rs_edu_guest --edition=2021 --target=x86_64-unknown-none -C opt-level=2 -C panic=abort -C relocation-model=static -C code-model=kernel -C llvm-args=--max-store-memcpy=4096 -C llvm-args=--max-store-memset=4096 -C no-redzone=yes -C force-frame-pointers=yes -C overflow-checks=yes -C embed-bitcode=yes"
+if grep -qx 'CONFIG_X86_KERNEL_IBT=y' "$KERNEL_BUILD/.config"; then
+    RUSTFLAGS="$RUSTFLAGS -Z cf-protection=branch -C jump-tables=no"
+fi
 "$RUSTC" $RUSTFLAGS --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$OUT/libnv_rs_abi.rlib"
 "$RUSTC" $RUSTFLAGS --crate-name nv_rs_core --crate-type=rlib src/nvidia/src/lib.rs --extern nv_rs_abi="$OUT/libnv_rs_abi.rlib" -o "$OUT/libnv_rs_core.rlib"
 "$RUSTC" $RUSTFLAGS --crate-name vm_rust_backing --crate-type=staticlib -C lto=fat tests/vm/rust_backing.rs --extern nv_rs_abi="$OUT/libnv_rs_abi.rlib" --extern nv_rs_core="$OUT/libnv_rs_core.rlib" -L dependency="$OUT" -o "$OUT/libvm_rust_backing.a"
@@ -31,5 +42,10 @@ targets += rust_backing.o
 $(obj)/rust_backing.o: $(src)/rust_backing.o_binary FORCE
 	$(call if_changed,rustcopy)
 MAKEFILE
-make -C "/lib/modules/$(uname -r)/build" M="$OUT" modules
-python3 "$ROOT/tools/vm/verify_rust_guest.py"
+# Arch's packaged pahole cannot encode the linked guest Rust DWARF.
+case "$KERNEL_RELEASE" in
+    *-arch*) set -- CONFIG_DEBUG_INFO_BTF_MODULES= ;;
+    *) set -- ;;
+esac
+make -C "$KERNEL_BUILD" M="$OUT" "$@" modules
+python3 "$ROOT/tools/vm/verify_rust_guest.py" "$RUSTC" "$RUSTFLAGS"

@@ -1,6 +1,6 @@
 #ifndef DMA_MOCK_H
 #define DMA_MOCK_H
-#include "linux/types.h"
+#include <linux/types.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>

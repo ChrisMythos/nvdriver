@@ -315,7 +315,13 @@ int main(void)
     CHECK(make(fd, client, hdev, hbin, 0x2081, NULL) == 0x36);
     CHECK(make(fd, client, hsub, hbin, 0x2081, NULL) == 0);
     CHECK(make(fd, client, client, hcc, 0xcb33, NULL) == 0);
-    CHECK(make(fd, client, hsub, 0, 0x208f, NULL) == 0x56);
+    /* Subdevice diagnostic now has a constructor. Verify auto-handle and lifetime. */
+    {
+        struct nvos64 diag = { .root = client, .parent = hsub, .klass = 0x208f, .status = 0xdddddddd };
+        CHECK(ioctl(fd, ESC(0x2b, sizeof diag), &diag) == 0 && diag.status == 0 && diag.object != 0);
+        f = (struct nvos00){ client, hsub, diag.object, 0xdddddddd };
+        CHECK(ioctl(fd, ESC(0x29, sizeof f), &f) == 0 && f.status == 0);
+    }
     CHECK(make(fd, client, hsub, 0x5c000027, 0x90e7, NULL) == 0);
     CHECK(make(fd, client, hsub, 0x5c000028, 0xc361, NULL) == 0);
     CHECK(make(fd, client, hsub, 0x5c000029, 0x90e6, NULL) == 0);
