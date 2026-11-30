@@ -5,8 +5,8 @@
 //! `.fwsignature_cc_<chip>` sections matching `nv-kernel.o_binary` (580.178.04).
 use super::chip_arch::{ArchFamily, ChipProfile};
 use super::gsp_boot::{
-    execute_ga102_hs_falcon, reset_ada_sec2, Ga102FalconDma, Ga102HsFalcon, GspFirmwareChipFamily,
-    ADA_SEC2_FALCON_BASE,
+    execute_ga102_hs_falcon, reset_ada_into_falcon, Ga102FalconDma, Ga102HsFalcon,
+    GspFirmwareChipFamily, ADA_SEC2_FALCON_BASE,
 };
 use super::gsp_rpc::GspAbiVersion;
 use super::registers::RegisterIo;
@@ -316,7 +316,7 @@ impl<'a> AdaSec2Booter<'a> {
         }
         let signature_dmem_offset =
             u32::try_from(self.patch_offset - self.data_offset as usize).map_err(|_| invalid)?;
-        reset_ada_sec2(io, chip_id0, pre_reset_retry, poll_limit)?;
+        reset_ada_into_falcon(io, SEC2, chip_id0, pre_reset_retry, poll_limit)?;
         // Stock Booter snapshots both mailbox values before starting SEC2.
         let _ = io.read32(SEC2 + 0x40)?;
         let _ = io.read32(SEC2 + 0x44)?;

@@ -905,6 +905,211 @@ mod tests {
     }
 
     #[test]
+    fn ada_cold_boot_runs_fwsec_through_gsp_init_over_mock_mmio_and_dma() {
+        use super::super::{
+            fwsec_vbios::FwsecV3,
+            gsp_image::AdaSec2Booter,
+            gsp_rpc::{gmcapi_cmd, pack_gmcapi_620, unpack_gmcapi_620, GmcApiHeader},
+            gsp_transport::R620QueueMemory,
+            registers::RegisterIo,
+        };
+        use core::cell::Cell;
+        use nv_rs_abi::NvStatus;
+
+        struct Registers<'a> {
+            stage: &'a Cell<u8>,
+            booter_status: u32,
+            gsp_reset: u32,
+            sec2_reset: u32,
+        }
+        impl RegisterIo for Registers<'_> {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                let stage = self.stage.get();
+                Ok(match address {
+                    0x1100f4 | 0x8400f4 => 1 << 31,
+                    0x1103c0 => self.gsp_reset,
+                    0x8403c0 => self.sec2_reset,
+                    0x110624 | 0x110600 | 0x840624 | 0x840600 | 0x840044 | 0x110c04 => 0,
+                    0x110118 | 0x840118 => 2,
+                    0x110100 => u32::from(stage == 1) << 4,
+                    0x840100 => u32::from(stage == 4) << 4,
+                    0x1438 if stage == 1 => 0,
+                    0x1fa828 if stage == 1 => 0x20,
+                    0x1fa824 if stage == 1 => 0x1000,
+                    0x840040 => {
+                        if stage == 4 {
+                            self.booter_status
+                        } else {
+                            0
+                        }
+                    }
+                    0x111388 if stage == 5 => 0x80,
+                    0x110c80 if stage == 7 => 1,
+                    _ => panic!("unexpected read {address:#x} at {stage}"),
+                })
+            }
+
+            fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+                let current = self.stage.get();
+                let next = match address {
+                    0x1103c0 => {
+                        self.gsp_reset = value;
+                        current
+                    }
+                    0x8403c0 => {
+                        assert_eq!(current, 3);
+                        self.sec2_reset = value;
+                        current
+                    }
+                    0x110100 if value == 2 && current == 0 => 1,
+                    0x111668 if value == 0x111 && current == 1 => 2,
+                    0x110040 if value == 0x4000 && current == 2 => current,
+                    0x110044 if value == 1 && current == 2 => 3,
+                    0x840040 if value == 0x3000 && current == 3 => current,
+                    0x840044 if value == 2 && current == 3 => current,
+                    0x840100 if value == 2 && current == 3 => 4,
+                    0x110080 if value == 0x1234 && current == 4 => 5,
+                    0x110c84 if value == 0 && current == 5 => 6,
+                    0x110c00 if value == 1 && current == 6 => 7,
+                    0x110c84 if value == 1 && current == 7 => 8,
+                    0x110084 | 0x840084 | 0x110624 | 0x11010c | 0x110600 | 0x110110 | 0x110128
+                    | 0x110114 | 0x11011c | 0x110118 | 0x111210 | 0x11119c | 0x111198
+                    | 0x111180 | 0x110104 | 0x840624 | 0x84010c | 0x840600 | 0x840110
+                    | 0x840128 | 0x840114 | 0x84011c | 0x840118 | 0x841210 | 0x84119c
+                    | 0x841198 | 0x841180 | 0x840104 => current,
+                    _ => panic!("unexpected write {address:#x}={value:#x} at {current}"),
+                };
+                self.stage.set(next);
+                Ok(())
+            }
+        }
+
+        struct Dma<'a> {
+            stage: &'a Cell<u8>,
+            response: [u8; 80],
+        }
+        impl R620QueueMemory for Dma<'_> {
+            fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<(), NvStatus> {
+                match offset {
+                    0x41000 => {
+                        assert_eq!(self.stage.get(), 5);
+                        for (word, value) in out
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip([2u32, 0x80000, 4096, 127, 4096])
+                        {
+                            *word = value.to_le_bytes();
+                        }
+                    }
+                    0x42000 => {
+                        assert_eq!(self.stage.get(), 7);
+                        out.copy_from_slice(&self.response[..out.len()]);
+                    }
+                    _ => panic!("unexpected DMA read {offset:#x}"),
+                }
+                Ok(())
+            }
+
+            fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), NvStatus> {
+                match offset {
+                    0x2000 => {
+                        assert_eq!(self.stage.get(), 6);
+                        let (header, payload) = unpack_gmcapi_620(bytes).unwrap();
+                        assert_eq!(header.command_id(), gmcapi_cmd::GSP_INIT);
+                        assert_eq!(header.sequence, 17);
+                        assert_eq!(payload, &0x2882_10de_0000_0001u64.to_le_bytes());
+                    }
+                    0x42000 => {
+                        assert_eq!(self.stage.get(), 7);
+                        assert_eq!(bytes, &0x5345_454eu32.to_le_bytes());
+                    }
+                    _ => panic!("unexpected DMA write {offset:#x}"),
+                }
+                Ok(())
+            }
+        }
+
+        let fwsec = FwsecV3 {
+            image: &[0; 768],
+            signatures: &[0; 384],
+            imem_size: 256,
+            imem_phys: 0,
+            imem_virt: 256,
+            dmem_size: 512,
+            dmem_phys: 0,
+            signature_dmem_offset: 0,
+            interface_offset: 0,
+            engine_mask: 4,
+            ucode_id: 9,
+            signature_count: 1,
+            signature_versions: 1,
+        };
+        let mut metadata = [0; 60];
+        for (word, value) in metadata
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip([0u32, 256, 512, 512, 1, 256, 256, 256, 0, 528, 0, 1, 1, 3, 1])
+        {
+            *word = value.to_le_bytes();
+        }
+        let image = [0; 1024];
+        let booter = AdaSec2Booter::parse(&image, &metadata, &[0; 384]).unwrap();
+        let boot = AdaColdBoot {
+            fwsec: &fwsec,
+            fwsec_dma: 0x200000,
+            frts_offset: 0x100000,
+            booter: &booter,
+            booter_dma: 0x300000,
+            wpr_meta_dma: 0x2_0000_3000,
+            libos_args_dma: 0x1_0000_4000,
+            chip_id0: 0x197,
+            app_version: 0x1234,
+            poll_limit: 2,
+            init_sequence: 17,
+        };
+        let mut payload = [0; 16];
+        payload[..8].copy_from_slice(&0x1_2000_1010u64.to_le_bytes());
+        payload[8..].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
+        for status in [0, 9] {
+            let stage = Cell::new(0);
+            let mut regs = Registers {
+                stage: &stage,
+                booter_status: status,
+                gsp_reset: 0,
+                sec2_reset: 0,
+            };
+            let mut dma = Dma {
+                stage: &stage,
+                response: [0; 80],
+            };
+            pack_gmcapi_620(
+                &mut dma.response,
+                GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 16, 17, 0),
+                &payload,
+            )
+            .unwrap();
+            let mut frame = std::vec![0; 65536];
+            let result = boot.execute(
+                &mut regs,
+                &mut dma,
+                &mut frame,
+                &0x2882_10de_0000_0001u64.to_le_bytes(),
+                |_| false,
+            );
+            if status == 0 {
+                let (_, info) = result.unwrap();
+                assert_eq!(info.framebuffer_bytes, Some(0x2_0000_0000));
+                assert_eq!(stage.get(), 8);
+            } else {
+                assert!(matches!(result, Err(NvStatus(0xffff))));
+                assert_eq!(stage.get(), 4);
+            }
+        }
+    }
+
+    #[test]
     fn ada_riscv_handoff_orders_reset_scrub_bcr_and_mailboxes() {
         use super::super::registers::RegisterIo;
         use nv_rs_abi::NvStatus;
@@ -1396,15 +1601,14 @@ fn reset_ga102_falcon(
 
 pub(super) const ADA_SEC2_FALCON_BASE: u32 = 0x840000;
 
-/// Resets SEC2 for high-security Falcon execution and releases RISC-V
-/// lockdown if the Peregrine core was selected before reset.
-pub(super) fn reset_ada_sec2(
+/// Selects Falcon mode after reset, releasing RISC-V lockdown if needed.
+pub(super) fn reset_ada_into_falcon(
     io: &mut impl super::registers::RegisterIo,
+    base: u32,
     chip_id0: u32,
     mut retry: impl FnMut() -> bool,
     scrub_limit: u32,
 ) -> Result<(), nv_rs_abi::NvStatus> {
-    let base = ADA_SEC2_FALCON_BASE;
     let mut scrub_budget = scrub_limit;
     reset_ga102_falcon(io, base, &mut retry, || {
         scrub_budget = scrub_budget.saturating_sub(1);
@@ -1472,6 +1676,103 @@ pub fn verify_ada_riscv_started(
         return Ok(());
     }
     Err(nv_rs_abi::NvStatus(0x55))
+}
+
+/// DMA addresses and firmware descriptors retained by an Ada cold boot.
+pub struct AdaColdBoot<'a> {
+    pub fwsec: &'a super::fwsec_vbios::FwsecV3<'a>,
+    pub fwsec_dma: u64,
+    pub frts_offset: u64,
+    pub booter: &'a super::gsp_image::AdaSec2Booter<'a>,
+    pub booter_dma: u64,
+    pub wpr_meta_dma: u64,
+    pub libos_args_dma: u64,
+    pub chip_id0: u32,
+    pub app_version: u32,
+    pub poll_limit: u32,
+    pub init_sequence: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum AdaBootWait {
+    GspFalconPreReset,
+    GspRiscvPreReset,
+    GspRiscvScrub,
+    Sec2PreReset,
+    StatusQueue,
+    InitRpc,
+}
+
+impl AdaColdBoot<'_> {
+    /// Runs the cold boot of an Ada GPU with signed firmware already staged
+    /// and any required scrubber completed. The caller keeps the DMA mappings
+    /// live through runtime or hardware quiescence after an error.
+    pub fn execute<'out>(
+        &self,
+        io: &mut impl super::registers::RegisterIo,
+        memory: &mut impl super::gsp_transport::R620QueueMemory,
+        frame: &'out mut [u8],
+        encoded_system_info: &[u8],
+        retry: impl Fn(AdaBootWait) -> bool,
+    ) -> Result<
+        (
+            super::gsp_transport::R620LinkedQueues,
+            super::gsp_info::R620StaticInfo<'out>,
+        ),
+        nv_rs_abi::NvStatus,
+    > {
+        use super::{
+            fwsec_vbios::execute_ada_fwsec_frts, gsp_info::R620StaticInfo,
+            gsp_transport::R620LinkedQueues,
+        };
+        if self.poll_limit == 0 || self.wpr_meta_dma == 0 || self.libos_args_dma == 0 {
+            return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+        }
+        reset_ada_into_falcon(
+            io,
+            0x110000,
+            self.chip_id0,
+            || retry(AdaBootWait::GspFalconPreReset),
+            self.poll_limit,
+        )?;
+        execute_ada_fwsec_frts(
+            io,
+            self.fwsec,
+            self.fwsec_dma,
+            self.frts_offset,
+            self.poll_limit,
+        )?;
+        prepare_ada_riscv_boot(
+            io,
+            self.libos_args_dma,
+            || retry(AdaBootWait::GspRiscvPreReset),
+            || retry(AdaBootWait::GspRiscvScrub),
+        )?;
+        self.booter.execute_load(
+            io,
+            self.booter_dma,
+            self.wpr_meta_dma,
+            self.chip_id0,
+            || retry(AdaBootWait::Sec2PreReset),
+            self.poll_limit,
+        )?;
+        verify_ada_riscv_started(io, self.app_version)?;
+        let mut queues = R620LinkedQueues::link(
+            io,
+            |offset, header| memory.read(offset, header),
+            || retry(AdaBootWait::StatusQueue),
+        )?;
+        let size = queues.init_rpc(
+            io,
+            memory,
+            frame,
+            encoded_system_info,
+            self.init_sequence,
+            || retry(AdaBootWait::InitRpc),
+        )?;
+        let info = R620StaticInfo::decode(&frame[..size])?;
+        Ok((queues, info))
+    }
 }
 
 /// Builds the firmware input for `kvbiosPrepareFwsecCmd_TU102` (FRTS).
