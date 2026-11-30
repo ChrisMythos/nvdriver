@@ -1,5 +1,77 @@
 //! Production FWSEC v3 extraction from the R620 kernel VBIOS image.
-use super::{gsp_boot::patch_fwsec_frts, rom_bit};
+use super::{gsp_boot::patch_fwsec_frts, registers::RegisterIo, rom::PROM_BASE, rom_bit};
+use nv_rs_abi::NvStatus;
+
+pub const ADA_PROM_BYTES: usize = 1024 * 1024;
+const EROT_GRANT: u32 = 0x1400;
+const EROT_VALID: u32 = 1 << 3;
+const EROT_REQUEST: u32 = 1 << 4;
+const EROT_ALLOW: u32 = 1 << 5;
+const GSP_UCODE1_FUSE: u32 = 0x0082_41c0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FwsecPrepareError {
+    InvalidCaptureSize,
+    GrantTimeout,
+    Register(NvStatus),
+    InvalidVbios,
+    InvalidFrtsImage,
+}
+
+fn acquire_eeprom(
+    io: &mut impl RegisterIo,
+    mut wait_for_retry: impl FnMut() -> bool,
+) -> Result<(), FwsecPrepareError> {
+    let grant = io.read32(EROT_GRANT).map_err(FwsecPrepareError::Register)?;
+    if grant & EROT_VALID == 0 {
+        return Ok(());
+    }
+    if io.read32(EROT_GRANT).map_err(FwsecPrepareError::Register)? & EROT_ALLOW != 0 {
+        return Ok(());
+    }
+    io.write32(EROT_GRANT, grant | EROT_REQUEST)
+        .map_err(FwsecPrepareError::Register)?;
+    loop {
+        if io.read32(EROT_GRANT).map_err(FwsecPrepareError::Register)? & EROT_ALLOW != 0 {
+            return Ok(());
+        }
+        if !wait_for_retry() {
+            return Err(FwsecPrepareError::GrantTimeout);
+        }
+    }
+}
+
+/// Captures the Ada PROM, then selects the signature and stages the signed
+/// FRTS image. The caller supplies the EEPROM grant deadline and scratch
+/// storage. It owns the GPU lease for the entire operation.
+pub fn prepare_ada_fwsec<'a>(
+    io: &mut impl RegisterIo,
+    prom: &'a mut [u8],
+    output: &mut [u8],
+    frts_offset: u64,
+    wait_for_retry: impl FnMut() -> bool,
+) -> Result<FwsecV3<'a>, FwsecPrepareError> {
+    if prom.is_empty() || prom.len() > ADA_PROM_BYTES || !prom.len().is_multiple_of(4) {
+        return Err(FwsecPrepareError::InvalidCaptureSize);
+    }
+    acquire_eeprom(io, wait_for_retry)?;
+    for (index, dword) in prom.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *dword = io
+            .read32(PROM_BASE + index as u32 * 4)
+            .map_err(FwsecPrepareError::Register)?
+            .to_le_bytes();
+    }
+    let fw = parse_fwsec_from_prom(prom).ok_or(FwsecPrepareError::InvalidVbios)?;
+    let fuse = match fw.ucode_id {
+        id @ 1..=16 => io
+            .read32(GSP_UCODE1_FUSE + 4 * (u32::from(id) - 1))
+            .map_err(FwsecPrepareError::Register)?,
+        _ => 0,
+    };
+    fw.stage_frts(output, frts_offset, u32::BITS - fuse.leading_zeros())
+        .ok_or(FwsecPrepareError::InvalidFrtsImage)?;
+    Ok(fw)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FwsecV3<'a> {
@@ -328,8 +400,7 @@ mod tests {
         header[0x15] = if last { 0x80 } else { 0 };
     }
 
-    #[test]
-    fn parses_fwsec_through_ifr_and_nvidia_pci_subimages() {
+    fn prom_fixture() -> [u8; 0x1200] {
         let mut rom = fixture(false);
         rom.copy_within(16..34, 0x100);
         rom[16..34].fill(0);
@@ -346,11 +417,114 @@ mod tests {
         put32(&mut prom, 4, 0x0010_0200);
         put32(&mut prom, 0x14, 0x200);
         prom[0x200..].copy_from_slice(&rom[..0x1000]);
+        prom
+    }
+
+    #[test]
+    fn parses_fwsec_through_ifr_and_nvidia_pci_subimages() {
+        let prom = prom_fixture();
         let fw = parse_fwsec_from_prom(&prom).unwrap();
         assert_eq!(fw.image[0], 0xb7);
         assert_eq!(fw.signatures[0], 0x5a);
         assert!(parse_fwsec_from_prom(&prom[..prom.len() - 1]).is_none());
         assert!(parse_fwsec_from_prom(&[0; 12]).is_none());
+    }
+
+    struct MockProm<'a> {
+        prom: &'a [u8],
+        grants: &'a [u32],
+        grant_reads: usize,
+        request: Option<u32>,
+        prom_reads: usize,
+        fuse_reads: usize,
+    }
+
+    impl RegisterIo for MockProm<'_> {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                EROT_GRANT => {
+                    let value = self.grants[self.grant_reads];
+                    self.grant_reads += 1;
+                    Ok(value)
+                }
+                PROM_BASE..0x0040_0000 => {
+                    if self.grants[0] & EROT_VALID != 0 {
+                        assert_ne!(self.grants[self.grant_reads - 1] & EROT_ALLOW, 0);
+                    }
+                    self.prom_reads += 1;
+                    dword(self.prom, (offset - PROM_BASE) as usize)
+                        .ok_or(NvStatus::INVALID_ARGUMENT)
+                }
+                offset if offset == GSP_UCODE1_FUSE + 8 * 4 => {
+                    self.fuse_reads += 1;
+                    Ok(0b1000)
+                }
+                _ => panic!("unexpected read {offset:#x}"),
+            }
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            assert_eq!(offset, EROT_GRANT);
+            assert_eq!(self.request.replace(value), None);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ada_fwsec_preparation_reads_prom_after_grant_and_patches_fused_signature() {
+        let mut rom = prom_fixture();
+        let dmem = 0x200 + DESC + 0x400 + DESC_LEN + 256;
+        rom[dmem + 0x40..dmem + 0x44].copy_from_slice(&[1, 4, 8, 2]);
+        put32(&mut rom, dmem + 0x4c, 4);
+        put32(&mut rom, dmem + 0x50, 0x60);
+        put32(&mut rom, dmem + 0x68, 0x180);
+        put32(&mut rom, dmem + 0x6c, 48);
+
+        for (grants, expected_request) in [
+            (&[0][..], None),
+            (&[EROT_VALID, EROT_ALLOW][..], None),
+            (
+                &[EROT_VALID | 1, 0, 0, EROT_ALLOW][..],
+                Some(EROT_VALID | EROT_REQUEST | 1),
+            ),
+        ] {
+            let mut io = MockProm {
+                prom: &rom,
+                grants,
+                grant_reads: 0,
+                request: None,
+                prom_reads: 0,
+                fuse_reads: 0,
+            };
+            let mut capture = [0; 0x1200];
+            let mut image = [0; 1280];
+            let fw =
+                prepare_ada_fwsec(&mut io, &mut capture, &mut image, 0x10_0000, || true).unwrap();
+            assert_eq!(fw.ucode_id, 9);
+            assert_eq!(io.request, expected_request);
+            assert_eq!(io.prom_reads, rom.len() / 4);
+            assert_eq!(io.fuse_reads, 1);
+            assert_eq!(image[256 + 0x200], 0xab);
+            assert_eq!(dword(&image, 256 + 0x180 + 32), Some(0x100));
+        }
+    }
+
+    #[test]
+    fn grant_timeout_stops_before_prom_or_fuse_access() {
+        let mut io = MockProm {
+            prom: &[],
+            grants: &[EROT_VALID, 0, 0],
+            grant_reads: 0,
+            request: None,
+            prom_reads: 0,
+            fuse_reads: 0,
+        };
+        assert_eq!(
+            prepare_ada_fwsec(&mut io, &mut [0; 4], &mut [], 0x10_0000, || false),
+            Err(FwsecPrepareError::GrantTimeout)
+        );
+        assert_eq!(io.request, Some(EROT_VALID | EROT_REQUEST));
+        assert_eq!((io.prom_reads, io.fuse_reads), (0, 0));
     }
 
     #[test]
