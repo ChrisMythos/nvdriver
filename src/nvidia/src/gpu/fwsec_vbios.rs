@@ -1,5 +1,10 @@
 //! Production FWSEC v3 extraction from the R620 kernel VBIOS image.
-use super::{gsp_boot::patch_fwsec_frts, registers::RegisterIo, rom::PROM_BASE, rom_bit};
+use super::{
+    gsp_boot::{patch_fwsec_frts, transfer_ga102_falcon_dma, verify_frts_wpr2, Ga102FalconDma},
+    registers::RegisterIo,
+    rom::PROM_BASE,
+    rom_bit,
+};
 use nv_rs_abi::NvStatus;
 
 pub const ADA_PROM_BYTES: usize = 1024 * 1024;
@@ -121,6 +126,117 @@ impl FwsecV3<'_> {
         output[signature_start..signature_end].copy_from_slice(signature);
         Some(())
     }
+}
+
+/// Runs an already staged Ada FWSEC image and checks the FRTS WPR2 result.
+/// The caller keeps the coherent image mapped and has reset the GSP into
+/// Falcon mode. In case of failure it must quiesce the engine before unmapping.
+pub fn execute_ada_fwsec_frts(
+    io: &mut impl RegisterIo,
+    fw: &FwsecV3<'_>,
+    image_dma: u64,
+    frts_offset: u64,
+    poll_limit: u32,
+) -> Result<(), NvStatus> {
+    const GSP: u32 = 0x110000;
+    const FBIF: u32 = 0x110600;
+    const BROM: u32 = 0x111000;
+    const CPUCTL: u32 = GSP + 0x100;
+    const ALIAS_ENABLED: u32 = 1 << 6;
+    const START: u32 = 1 << 1;
+    const HALTED: u32 = 1 << 4;
+    const BLOCK: u32 = 256;
+    let rounded = |size: u32| size.checked_add(BLOCK - 1).map(|v| v & !(BLOCK - 1));
+    let imem_bytes = rounded(fw.imem_size).ok_or(NvStatus::INVALID_ARGUMENT)?;
+    let dmem_bytes = rounded(fw.dmem_size).ok_or(NvStatus::INVALID_ARGUMENT)?;
+    let invalid = NvStatus::INVALID_ARGUMENT;
+    if !image_dma.is_multiple_of(u64::from(BLOCK))
+        || !fw.imem_virt.is_multiple_of(BLOCK)
+        || !fw.imem_phys.is_multiple_of(BLOCK)
+        || !fw.dmem_phys.is_multiple_of(BLOCK)
+        || imem_bytes == 0
+        || dmem_bytes == 0
+        || fw
+            .imem_phys
+            .checked_add(imem_bytes)
+            .is_none_or(|end| end > 0x100_0000)
+        || fw
+            .dmem_phys
+            .checked_add(dmem_bytes)
+            .is_none_or(|end| end > 0x100_0000)
+        || fw.imem_virt.checked_add(imem_bytes).is_none()
+        || fw
+            .imem_size
+            .checked_add(dmem_bytes)
+            .is_none_or(|end| end as usize > fw.image.len())
+        || poll_limit == 0
+        || frts_offset == 0
+        || !frts_offset.is_multiple_of(4096)
+        || frts_offset >> 12 > u64::from(u32::MAX)
+    {
+        return Err(invalid);
+    }
+    let imem_dma = image_dma
+        .checked_sub(u64::from(fw.imem_virt))
+        .ok_or(invalid)?;
+    let dmem_dma = image_dma
+        .checked_add(u64::from(fw.imem_size))
+        .ok_or(invalid)?;
+    if !dmem_dma.is_multiple_of(u64::from(BLOCK))
+        || dmem_dma
+            .checked_add(u64::from(dmem_bytes))
+            .is_none_or(|end| end > (1 << 49))
+    {
+        return Err(invalid);
+    }
+
+    let fbif_ctl = io.read32(FBIF + 0x24)?;
+    io.write32(FBIF + 0x24, fbif_ctl | (1 << 7))?;
+    io.write32(GSP + 0x10c, 0)?;
+    let transcfg = io.read32(FBIF)?;
+    io.write32(FBIF, (transcfg & !7) | 5)?;
+    transfer_ga102_falcon_dma(
+        io,
+        GSP,
+        Ga102FalconDma {
+            source: imem_dma,
+            destination: fw.imem_phys,
+            source_offset: fw.imem_virt,
+            bytes: imem_bytes,
+            secure_imem: true,
+        },
+        poll_limit,
+    )?;
+    transfer_ga102_falcon_dma(
+        io,
+        GSP,
+        Ga102FalconDma {
+            source: dmem_dma,
+            destination: fw.dmem_phys,
+            source_offset: 0,
+            bytes: dmem_bytes,
+            secure_imem: false,
+        },
+        poll_limit,
+    )?;
+    io.write32(BROM + 0x210, fw.signature_dmem_offset)?;
+    io.write32(BROM + 0x19c, u32::from(fw.engine_mask))?;
+    io.write32(BROM + 0x198, u32::from(fw.ucode_id))?;
+    io.write32(BROM + 0x180, 1)?; // RSA3K
+    io.write32(GSP + 0x104, fw.imem_virt)?;
+
+    let start = if io.read32(CPUCTL)? & ALIAS_ENABLED != 0 {
+        GSP + 0x130
+    } else {
+        CPUCTL
+    };
+    io.write32(start, START)?;
+    for _ in 0..poll_limit {
+        if io.read32(CPUCTL)? & HALTED != 0 {
+            return verify_frts_wpr2(io, frts_offset, true);
+        }
+    }
+    Err(NvStatus(0x65))
 }
 
 const DESCRIPTOR_BYTES: usize = 44;
@@ -341,6 +457,8 @@ pub fn parse_production_fwsec_v3(rom: &[u8], expansion_offset: usize) -> Option<
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
 
     const EXPANSION: usize = 0x200;
@@ -507,6 +625,102 @@ mod tests {
             assert_eq!(image[256 + 0x200], 0xab);
             assert_eq!(dword(&image, 256 + 0x180 + 32), Some(0x100));
         }
+    }
+
+    #[test]
+    fn executes_fwsec_dma_pkc_start_and_checks_frts_result() {
+        struct Falcon {
+            started: bool,
+            halted: bool,
+            frts_error: u32,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+
+        impl RegisterIo for Falcon {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                Ok(match address {
+                    0x110624 => 2,
+                    0x110600 => 0x1f,
+                    0x110118 => 2,
+                    0x110100 => 0x40 | if self.started && self.halted { 0x10 } else { 0 },
+                    0x1438 if self.started && self.halted => self.frts_error,
+                    0x1fa828 if self.started && self.halted => 0x20,
+                    0x1fa824 if self.started && self.halted => 0x1000,
+                    _ => panic!("unexpected read {address:#x}"),
+                })
+            }
+
+            fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((address, value));
+                self.started |= (address, value) == (0x110130, 2);
+                Ok(())
+            }
+        }
+
+        let rom = fixture(false);
+        let fw = parse_production_fwsec_v3(&rom, EXPANSION).unwrap();
+        let mut falcon = Falcon {
+            started: false,
+            halted: true,
+            frts_error: 0,
+            writes: std::vec::Vec::new(),
+        };
+        assert_eq!(
+            execute_ada_fwsec_frts(&mut falcon, &fw, 0x200_0000, 0x10_0000, 2),
+            Ok(())
+        );
+        assert_eq!(
+            falcon.writes,
+            [
+                (0x110624, 0x82),
+                (0x11010c, 0),
+                (0x110600, 0x1d),
+                (0x110110, 0x1fff8),
+                (0x110128, 0),
+                (0x110114, 0x400),
+                (0x11011c, 0x800),
+                (0x110118, 0x614),
+                (0x110110, 0x20001),
+                (0x110128, 0),
+                (0x110114, 0x200),
+                (0x11011c, 0),
+                (0x110118, 0x600),
+                (0x110114, 0x300),
+                (0x11011c, 0x100),
+                (0x110118, 0x600),
+                (0x110114, 0x400),
+                (0x11011c, 0x200),
+                (0x110118, 0x600),
+                (0x110114, 0x500),
+                (0x11011c, 0x300),
+                (0x110118, 0x600),
+                (0x111210, 0x200),
+                (0x11119c, 4),
+                (0x111198, 9),
+                (0x111180, 1),
+                (0x110104, 0x800),
+                (0x110130, 2),
+            ]
+        );
+
+        falcon.started = false;
+        falcon.frts_error = 1 << 16;
+        assert_eq!(
+            execute_ada_fwsec_frts(&mut falcon, &fw, 0x200_0000, 0x10_0000, 2),
+            Err(NvStatus(0xffff))
+        );
+        falcon.started = false;
+        falcon.halted = false;
+        assert_eq!(
+            execute_ada_fwsec_frts(&mut falcon, &fw, 0x200_0000, 0x10_0000, 2),
+            Err(NvStatus(0x65))
+        );
+        falcon.writes.clear();
+        assert_eq!(
+            execute_ada_fwsec_frts(&mut falcon, &fw, 0x100, 0x10_0000, 2),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(falcon.writes.is_empty());
     }
 
     #[test]
