@@ -224,6 +224,7 @@ pub const CMD_FB_SET_ZBC_REFERENCED: u32 = 0x80_1308;
 pub const CMD_PERF_SET_CUDA_LIMIT: u32 = 0x80_1909;
 pub const CMD_GPU_INFO_V2: u32 = 0x2080_0102;
 pub const CMD_GPU_NAME_STRING: u32 = 0x2080_0110;
+pub(crate) const R620_GPU_NAME_PARAMS_SIZE: u32 = 4 + 64;
 pub const CMD_GPU_SHORT_NAME_STRING: u32 = 0x2080_0111;
 pub const CMD_GPU_ECC_STATUS: u32 = 0x2080_012f;
 pub const CMD_GPU_GID_INFO: u32 = 0x2080_014a;
@@ -2861,9 +2862,13 @@ pub fn pci_bar_info(bars: &PciBars, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x20800110 `NV2080_CTRL_CMD_GPU_GET_NAME_STRING` (`_nv057825rm` [A], 132 bytes).
+/// 0x20800110: R580 uses a 128-byte ASCII/UTF-16 union. R620 uses 64 bytes of ASCII.
 pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
-    let flags = get(params, 0);
+    let flags = match params.len() {
+        len if len == R620_GPU_NAME_PARAMS_SIZE as usize => 0,
+        132 => get(params, 0),
+        _ => return status::INVALID_ARGUMENT,
+    };
     let fallback: &[u8] = match gpu.pci_device_id >> 16 {
         0x1db5 => b"Tesla V100-SXM2-32GB",
         0x1db1 => b"Tesla V100-SXM2-16GB",
@@ -2873,7 +2878,7 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         _ => b"Tesla V100",
     };
     let name = gpu.r620_identity.name().unwrap_or(fallback);
-    for byte in &mut params[4..132] {
+    for byte in &mut params[4..] {
         *byte = core::hint::black_box(0);
     }
     match flags {

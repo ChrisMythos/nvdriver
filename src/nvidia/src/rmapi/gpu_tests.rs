@@ -1546,6 +1546,16 @@ fn nvml_client_escapes_and_rm_controls() {
     let mut name = [0; 132];
     assert_eq!(ctrl(&mut node, CMD_GPU_NAME_STRING, &mut name), 0);
     assert_eq!(&name[4..28], b"NVIDIA GeForce RTX 4060\0");
+    let mut r620_name = [0xa5; R620_GPU_NAME_PARAMS_SIZE as usize];
+    assert_eq!(ctrl(&mut node, CMD_GPU_NAME_STRING, &mut r620_name), 0);
+    assert_eq!(&r620_name[..4], &[0xa5; 4]);
+    assert_eq!(&r620_name[4..28], b"NVIDIA GeForce RTX 4060\0");
+    assert!(r620_name[28..].iter().all(|&byte| byte == 0));
+    let mut truncated_name = [0; R620_GPU_NAME_PARAMS_SIZE as usize - 1];
+    assert_eq!(
+        ctrl(&mut node, CMD_GPU_NAME_STRING, &mut truncated_name),
+        status::INVALID_ARGUMENT.0
+    );
     let mut gid = [0; 268];
     gid[4..8].copy_from_slice(&2u32.to_le_bytes());
     assert_eq!(ctrl(&mut node, CMD_GPU_GID_INFO, &mut gid), 0);
