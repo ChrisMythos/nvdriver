@@ -487,6 +487,87 @@ impl GmcApiHeader {
     }
 }
 
+/// Packs an unencrypted GMCAPI frame without the legacy vGPU RPC header.
+pub fn pack_gmcapi_620(
+    frame: &mut [u8],
+    header: GmcApiHeader,
+    payload: &[u8],
+) -> Result<usize, Error> {
+    if payload.len() != header.size as usize {
+        return Err(Error::BadLength);
+    }
+    let total = (MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES)
+        .checked_add(payload.len())
+        .ok_or(Error::BadLength)?;
+    if total > 16 * MSG_PAGE_BYTES {
+        return Err(Error::BadLength);
+    }
+    let frame = frame.get_mut(..total).ok_or(Error::BufferTooSmall)?;
+    for (word, value) in frame[..MSG_ELEM_HDR_620_NO_ENC]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip([
+            MCTP_MAGIC,
+            total as u32,
+            mctp_create_transport_header(1, 1, 0, 0, 0),
+            mctp_create_nvdm_header(NVDM_TYPE_GMCAPI),
+            (total - MSG_ELEM_HDR_620_NO_ENC) as u32,
+            0,
+        ])
+    {
+        *word = value.to_le_bytes();
+    }
+    let payload_offset = MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES;
+    header.encode(&mut frame[MSG_ELEM_HDR_620_NO_ENC..payload_offset])?;
+    for (dst, &src) in frame[payload_offset..].iter_mut().zip(payload) {
+        *dst = core::hint::black_box(src);
+    }
+    Ok(total)
+}
+
+/// Reads the advertised size from the first queue page, before collecting any
+/// remaining pages. The queue tag and both lengths must describe GMCAPI.
+pub fn gmcapi_620_frame_size(first_page: &[u8]) -> Result<usize, Error> {
+    let prefix = first_page
+        .get(..MSG_ELEM_HDR_620_NO_ENC)
+        .ok_or(Error::BufferTooSmall)?;
+    let [magic, total, mctp, nvdm, size, _] =
+        core::array::from_fn(|i| u32::from_le_bytes(prefix.as_chunks::<4>().0[i]));
+    if magic == MCTP_MAGIC_SEEN {
+        return Err(Error::StaleMessage);
+    }
+    if magic != MCTP_MAGIC
+        || nvdm_header_vendor_id(nvdm) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16
+        || nvdm_header_type(nvdm) != NVDM_TYPE_GMCAPI
+    {
+        return Err(Error::BadSignature);
+    }
+    if mctp_header_version(mctp) != MCTP_HEADER_VERSION_1 as u8 {
+        return Err(Error::BadVersion);
+    }
+    let total = total as usize;
+    if !(MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES..=16 * MSG_PAGE_BYTES).contains(&total)
+        || total - MSG_ELEM_HDR_620_NO_ENC != size as usize
+    {
+        return Err(Error::BadLength);
+    }
+    Ok(total)
+}
+
+pub fn unpack_gmcapi_620(frame: &[u8]) -> Result<(GmcApiHeader, &[u8]), Error> {
+    let total = gmcapi_620_frame_size(frame)?;
+    let message = frame
+        .get(MSG_ELEM_HDR_620_NO_ENC..total)
+        .ok_or(Error::BufferTooSmall)?;
+    let header = GmcApiHeader::decode(message)?;
+    let payload = &message[GMCAPI_HEADER_BYTES..];
+    if payload.len() != header.size as usize {
+        return Err(Error::BadLength);
+    }
+    Ok((header, payload))
+}
+
 /// Packs a 620.70.06 MCTP+NVDM `GSP_MSG_QUEUE_ELEMENT` frame carrying a vGPU RPC
 /// (`NVDM_TYPE_RM_RPC = 0x25`), matching `GspMsgQueueSendCommand` (`message_queue_cpu.c:483`).
 pub fn pack_message_620(

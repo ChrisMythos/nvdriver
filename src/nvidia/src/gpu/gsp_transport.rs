@@ -216,6 +216,101 @@ impl R620LinkedQueues {
     }
 }
 
+/// DMA view of the shared R620 queue allocation. Reads and writes include
+/// the synchronization required by the backing allocation.
+pub trait R620QueueMemory {
+    fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<(), NvStatus>;
+    fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), NvStatus>;
+}
+
+impl R620LinkedQueues {
+    /// Exchanges the initial unencrypted GMCAPI command. The caller supplies
+    /// the encoded system-info payload and decodes returned static info.
+    pub fn init_rpc(
+        &mut self,
+        io: &mut impl RegisterIo,
+        memory: &mut impl R620QueueMemory,
+        frame: &mut [u8],
+        system_info: &[u8],
+        sequence: u64,
+        mut retry: impl FnMut() -> bool,
+    ) -> Result<usize, NvStatus> {
+        use super::gsp_rpc::{
+            gmcapi_620_frame_size, gmcapi_cmd, pack_gmcapi_620, unpack_gmcapi_620, GmcApiHeader,
+            MCTP_MAGIC_SEEN,
+        };
+        const RESPONSE_CAPACITY: u32 = 48 * 1024;
+        let invalid = NvStatus::INVALID_ARGUMENT;
+        if frame.len()
+            < RESPONSE_CAPACITY as usize
+                + MSG_ELEM_HDR_620_NO_ENC
+                + super::gsp_rpc::GMCAPI_HEADER_BYTES
+            || !system_info.len().is_multiple_of(8)
+        {
+            return Err(invalid);
+        }
+        let header = GmcApiHeader::request(
+            gmcapi_cmd::GSP_INIT,
+            u32::try_from(system_info.len()).map_err(|_| invalid)?,
+            sequence,
+            RESPONSE_CAPACITY,
+        );
+        let total = pack_gmcapi_620(frame, header, system_info).map_err(|_| invalid)?;
+        let pages = total.div_ceil(MSG_PAGE_BYTES) as u32;
+        while self.command_free(io)? < pages {
+            if !retry() {
+                return Err(NvStatus(0x65));
+            }
+        }
+        for (index, page) in frame[..total].chunks(MSG_PAGE_BYTES).enumerate() {
+            memory.write(self.command_slot(index as u32).ok_or(invalid)?, page)?;
+        }
+        self.submit(io, pages)?;
+
+        while self.status_pending(io)? == 0 {
+            if !retry() {
+                return Err(NvStatus(0x65));
+            }
+        }
+        let first = self.status_slot(0).ok_or(invalid)?;
+        let prefix = frame.get_mut(..MSG_ELEM_HDR_620_NO_ENC).ok_or(invalid)?;
+        memory.read(first, prefix)?;
+        let total = gmcapi_620_frame_size(prefix).map_err(|_| invalid)?;
+        let pages = total.div_ceil(MSG_PAGE_BYTES) as u32;
+        while self.status_pending(io)? < pages {
+            if !retry() {
+                return Err(NvStatus(0x65));
+            }
+        }
+        let packet = frame
+            .get_mut(..total)
+            .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
+        for (index, page) in packet.chunks_mut(MSG_PAGE_BYTES).enumerate() {
+            memory.read(self.status_slot(index as u32).ok_or(invalid)?, page)?;
+        }
+        let (response, payload) = unpack_gmcapi_620(packet).map_err(|_| invalid)?;
+        let response_len = payload.len();
+        memory.write(first, &MCTP_MAGIC_SEEN.to_le_bytes())?;
+        self.consume(io, pages)?;
+        if !response.is_response()
+            || response.command_id() != header.command_id()
+            || response.sequence != sequence
+            || response_len > RESPONSE_CAPACITY as usize
+            || !response_len.is_multiple_of(8)
+        {
+            return Err(invalid);
+        }
+        if response.param != 0 {
+            return Err(NvStatus(response.param));
+        }
+        let payload_offset = MSG_ELEM_HDR_620_NO_ENC + super::gsp_rpc::GMCAPI_HEADER_BYTES;
+        for index in 0..response_len {
+            frame[index] = core::hint::black_box(frame[payload_offset + index]);
+        }
+        Ok(response_len)
+    }
+}
+
 /// Page-ring queue indices matching `NV_PGSP_QUEUE_HEAD`/`TAIL` (`_nv034199rm`/`_nv041429rm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingIndices {
@@ -1266,6 +1361,119 @@ mod tests {
                 (0x110c84, 127),
                 (0x110c84, 128),
             ]
+        );
+    }
+
+    #[test]
+    fn r620_gsp_init_exchanges_gmcapi_on_the_linked_queues() {
+        use super::super::gsp_rpc::{gmcapi_cmd, pack_gmcapi_620, unpack_gmcapi_620, GmcApiHeader};
+        struct Dma(std::vec::Vec<u8>);
+        impl R620QueueMemory for Dma {
+            fn read(&mut self, off: usize, dst: &mut [u8]) -> Result<(), NvStatus> {
+                dst.copy_from_slice(&self.0[off..off + dst.len()]);
+                Ok(())
+            }
+            fn write(&mut self, off: usize, src: &[u8]) -> Result<(), NvStatus> {
+                self.0[off..off + src.len()].copy_from_slice(src);
+                Ok(())
+            }
+        }
+        struct Registers {
+            commanded: bool,
+            received: u32,
+        }
+        impl RegisterIo for Registers {
+            fn read32(&mut self, off: u32) -> Result<u32, NvStatus> {
+                match off {
+                    0x110c04 => Ok(0),
+                    0x110c80 => {
+                        assert!(self.commanded);
+                        Ok(2)
+                    }
+                    _ => panic!("unexpected read {off:#x}"),
+                }
+            }
+            fn write32(&mut self, off: u32, value: u32) -> Result<(), NvStatus> {
+                match off {
+                    0x110c00 => {
+                        assert_eq!(value, 1);
+                        self.commanded = true;
+                    }
+                    0x110c84 => self.received = value,
+                    _ => panic!("unexpected write {off:#x}"),
+                }
+                Ok(())
+            }
+        }
+        let mut regs = Registers {
+            commanded: false,
+            received: 0,
+        };
+        let mut dma = Dma(vec![0; R620BootQueues::DMA_BYTES]);
+        let mut queue = R620LinkedQueues::link(
+            &mut regs,
+            |offset, header| {
+                assert_eq!(offset, 0x41000);
+                for (out, value) in header
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip([2u32, 0x80000, 4096, 127, 4096])
+                {
+                    *out = value.to_le_bytes();
+                }
+                Ok(())
+            },
+            || false,
+        )
+        .unwrap();
+        let sequence = 0x12_3456_789a;
+        let system = [0x42; 16];
+        let response = vec![0xb7; 4096 + 16];
+        pack_gmcapi_620(
+            &mut dma.0[0x42000..],
+            GmcApiHeader::response(gmcapi_cmd::GSP_INIT, response.len() as u32, sequence, 0),
+            &response,
+        )
+        .unwrap();
+        let mut scratch = vec![0; 16 * 4096];
+        assert_eq!(
+            queue.init_rpc(&mut regs, &mut dma, &mut scratch, &system, sequence, || {
+                false
+            }),
+            Ok(response.len()),
+        );
+        assert_eq!(&scratch[..response.len()], &response);
+        let request_words: [u32; 11] = core::array::from_fn(|index| {
+            let off = 0x2000 + index * 4;
+            u32::from_le_bytes(dma.0[off..off + 4].try_into().unwrap())
+        });
+        assert_eq!(
+            request_words,
+            [
+                0x4d43_5450,
+                80,
+                0xc000_0001,
+                0x2610_de7e,
+                56,
+                0,
+                0x0001_0001,
+                16,
+                0x3456_789a,
+                0x12,
+                49152,
+            ]
+        );
+        let (header, data) = unpack_gmcapi_620(&dma.0[0x2000..]).unwrap();
+        assert_eq!(
+            header,
+            GmcApiHeader::request(gmcapi_cmd::GSP_INIT, 16, sequence, 49152)
+        );
+        assert_eq!(data, &system);
+        assert_eq!(regs.received, 2);
+        assert_eq!(
+            &dma.0[0x42000..0x42004],
+            &super::super::gsp_rpc::MCTP_MAGIC_SEEN.to_le_bytes()
         );
     }
 
