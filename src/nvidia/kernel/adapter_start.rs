@@ -23,7 +23,7 @@ use nv_rs_core::gpu::{
 };
 use nv_rs_core::mmu::{bar2_setup, placement, pramin};
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
     fn nv_rs_hardware_inventory() -> bool;
@@ -51,8 +51,10 @@ struct ApiGuard;
 
 impl ApiGuard {
     unsafe fn acquire() -> Self {
-        nv_rs_rm_api_lock();
-        Self
+        unsafe {
+            nv_rs_rm_api_lock();
+            Self
+        }
     }
 }
 
@@ -99,14 +101,16 @@ pub unsafe fn configure_timeout(
     guard: &mut LockedGpuRegisters,
     caller: u64,
 ) -> Result<(), i32> {
-    configure_timeout_with(lease, guard, |registry, view| {
-        let mut services = ThreadServices::new(UnavailableDiagnostics);
-        let mut current = registry
-            .enter(0, caller, &mut services)
-            .map_err(status_errno)?
-            .ok_or(-95)?;
-        initialize_timeout(view, &mut current, &mut services)
-    })
+    unsafe {
+        configure_timeout_with(lease, guard, |registry, view| {
+            let mut services = ThreadServices::new(UnavailableDiagnostics);
+            let mut current = registry
+                .enter(0, caller, &mut services)
+                .map_err(status_errno)?
+                .ok_or(-95)?;
+            initialize_timeout(view, &mut current, &mut services)
+        })
+    }
 }
 
 unsafe fn configure_timeout_with(
@@ -114,17 +118,19 @@ unsafe fn configure_timeout_with(
     guard: &mut LockedGpuRegisters,
     configure: impl FnOnce(&thread_state::Registry, device_software::View<'_>) -> Result<(), i32>,
 ) -> Result<(), i32> {
-    runtime_threads::with_configuration(|registry| {
-        device_software::with(lease, guard, |view| {
-            match view.record.phase() {
-                timeout_runtime::Phase::Configured => return Ok(()),
-                timeout_runtime::Phase::Fresh => {}
-                _ => return Err(-5),
-            }
-            configure(registry, view)
-        })
-        .map_err(|error| error.kernel)?
-    })?
+    unsafe {
+        runtime_threads::with_configuration(|registry| {
+            device_software::with(lease, guard, |view| {
+                match view.record.phase() {
+                    timeout_runtime::Phase::Configured => return Ok(()),
+                    timeout_runtime::Phase::Fresh => {}
+                    _ => return Err(-5),
+                }
+                configure(registry, view)
+            })
+            .map_err(|error| error.kernel)?
+        })?
+    }
 }
 
 fn initialize_timeout(
@@ -1707,98 +1713,100 @@ fn boot_maxwell_pascal_pre_gsp(
 /// # Safety
 /// A published owner serializes device-node access against destruction of
 /// the key storage. This entry runs in sleepable VFS context.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> i32 {
-    if key.is_null() || !(key as usize).is_multiple_of(core::mem::align_of::<gpu_registry::Key>()) {
-        return -22;
-    }
-    let result: Result<(), i32> = (|| {
-        let lease = gpu_registry::acquire(key.read())?;
-        lease.with_open_power(|| {
-            // Detect architecture from (PMC_BOOT_0, PMC_BOOT_42):
-            // - Turing / Ampere / Ada / Hopper / Blackwell -> GSP-RM firmware loader & live RPC session.
-            // - Maxwell (GM107-GM206) / Pascal (GP100-GP108) -> pre-GSP legacy_hal bring-up & runtime.
-            // - Volta (GV100) -> existing pre-GSP faithful first-open path (100% unchanged).
-            let boot = lease.boot()?;
-            let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot.boot0, boot.boot42);
-            if crate::gsp_bringup::is_gsp_rm_arch(&boot_id) {
-                let runtime = unsafe { nv_rs_runtime_engines() };
-                let level = if runtime {
-                    9
-                } else {
-                    unsafe { nv_rs_bringup_level() }
-                };
-                return crate::gsp_bringup::boot_gsp_rm(&lease, boot_id, level);
-            }
-            if let Some(legacy_profile) =
-                nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)
-            {
-                let runtime = unsafe { nv_rs_runtime_engines() };
-                let level = if runtime {
-                    9
-                } else {
-                    unsafe { nv_rs_bringup_level() }
-                };
-                return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
-            }
-            let _irq = {
-                let mut guard = lease.lock_register_io()?;
-                device_software::admit_cold_irq(&lease, &mut guard)?;
-                let irq = ColdRegistration::register(&mut guard)?;
-                #[cfg(nv_rs_edu_guest)]
-                if vm_verify_open_irq(guard.pci_token(), irq.mode()) != 0 {
-                    return Err(-5);
+    unsafe {
+        if key.is_null() || !(key as usize).is_multiple_of(core::mem::align_of::<gpu_registry::Key>()) {
+            return -22;
+        }
+        let result: Result<(), i32> = (|| {
+            let lease = gpu_registry::acquire(key.read())?;
+            lease.with_open_power(|| {
+                // Detect architecture from (PMC_BOOT_0, PMC_BOOT_42):
+                // - Turing / Ampere / Ada / Hopper / Blackwell -> GSP-RM firmware loader & live RPC session.
+                // - Maxwell (GM107-GM206) / Pascal (GP100-GP108) -> pre-GSP legacy_hal bring-up & runtime.
+                // - Volta (GV100) -> existing pre-GSP faithful first-open path (100% unchanged).
+                let boot = lease.boot()?;
+                let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot.boot0, boot.boot42);
+                if crate::gsp_bringup::is_gsp_rm_arch(&boot_id) {
+                    let runtime = nv_rs_runtime_engines();
+                    let level = if runtime {
+                        9
+                    } else {
+                        nv_rs_bringup_level()
+                    };
+                    return crate::gsp_bringup::boot_gsp_rm(&lease, boot_id, level);
                 }
-                irq
-            };
-            #[cfg(not(nv_rs_edu_guest))]
-            struct ColdIrqPublish;
-            #[cfg(not(nv_rs_edu_guest))]
-            impl Drop for ColdIrqPublish {
-                fn drop(&mut self) {
-                    crate::rmapi_engine::set_cold_irq_handle(core::ptr::null_mut());
+                if let Some(legacy_profile) =
+                    nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)
+                {
+                    let runtime = nv_rs_runtime_engines();
+                    let level = if runtime {
+                        9
+                    } else {
+                        nv_rs_bringup_level()
+                    };
+                    return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }
-            }
-            #[cfg(not(nv_rs_edu_guest))]
-            crate::rmapi_engine::set_cold_irq_handle(_irq.raw_ptr());
-            #[cfg(not(nv_rs_edu_guest))]
-            let _irq_pub = ColdIrqPublish;
-            runtime_threads::with(|registry| {
-                let mut services = ThreadServices::new(UnavailableDiagnostics);
-                let mut current = registry
-                    .enter(
-                        nv_rs_core::gpu::thread_timeout::NODE_DEVICE_INIT,
-                        nv_rs_gpu_first_open as *const () as u64,
-                        &mut services,
-                    )
-                    .map_err(status_errno)?
-                    .ok_or(-95)?;
-                let _api = ApiGuard::acquire();
-                let mut guard = lease.lock_register_io()?;
-                #[cfg(nv_rs_edu_guest)]
-                let prepared = device_software::prepare_edu(&lease, &mut guard);
-                #[cfg(not(nv_rs_edu_guest))]
-                let prepared = device_software::prepare(&lease, &mut guard);
-                prepared.map_err(|error| error.kernel)?;
-                configure_timeout_with(&lease, &mut guard, |owner, view| {
-                    if !core::ptr::eq(owner, current.registry()) {
-                        return Err(-19);
+                let _irq = {
+                    let mut guard = lease.lock_register_io()?;
+                    device_software::admit_cold_irq(&lease, &mut guard)?;
+                    let irq = ColdRegistration::register(&mut guard)?;
+                    #[cfg(nv_rs_edu_guest)]
+                    if vm_verify_open_irq(guard.pci_token(), irq.mode()) != 0 {
+                        return Err(-5);
                     }
-                    initialize_timeout(view, &mut current, &mut services)
-                })?;
-                drop(guard);
-                let inventory = unsafe { nv_rs_hardware_inventory() };
-                let runtime = unsafe { nv_rs_runtime_engines() };
-                let level = if runtime {
-                    9
-                } else {
-                    unsafe { nv_rs_bringup_level() }
+                    irq
                 };
-                run_first_open_stages(&lease, inventory, runtime, level)
+                #[cfg(not(nv_rs_edu_guest))]
+                struct ColdIrqPublish;
+                #[cfg(not(nv_rs_edu_guest))]
+                impl Drop for ColdIrqPublish {
+                    fn drop(&mut self) {
+                        crate::rmapi_engine::set_cold_irq_handle(core::ptr::null_mut());
+                    }
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::rmapi_engine::set_cold_irq_handle(_irq.raw_ptr());
+                #[cfg(not(nv_rs_edu_guest))]
+                let _irq_pub = ColdIrqPublish;
+                runtime_threads::with(|registry| {
+                    let mut services = ThreadServices::new(UnavailableDiagnostics);
+                    let mut current = registry
+                        .enter(
+                            nv_rs_core::gpu::thread_timeout::NODE_DEVICE_INIT,
+                            nv_rs_gpu_first_open as *const () as u64,
+                            &mut services,
+                        )
+                        .map_err(status_errno)?
+                        .ok_or(-95)?;
+                    let _api = ApiGuard::acquire();
+                    let mut guard = lease.lock_register_io()?;
+                    #[cfg(nv_rs_edu_guest)]
+                    let prepared = device_software::prepare_edu(&lease, &mut guard);
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let prepared = device_software::prepare(&lease, &mut guard);
+                    prepared.map_err(|error| error.kernel)?;
+                    configure_timeout_with(&lease, &mut guard, |owner, view| {
+                        if !core::ptr::eq(owner, current.registry()) {
+                            return Err(-19);
+                        }
+                        initialize_timeout(view, &mut current, &mut services)
+                    })?;
+                    drop(guard);
+                    let inventory = nv_rs_hardware_inventory();
+                    let runtime = nv_rs_runtime_engines();
+                    let level = if runtime {
+                        9
+                    } else {
+                        nv_rs_bringup_level()
+                    };
+                    run_first_open_stages(&lease, inventory, runtime, level)
+                })?
             })?
-        })?
-    })();
-    result.map_or_else(|error| error, |()| 0)
+        })();
+        result.map_or_else(|error| error, |()| 0)
+    }
 }
 
 #[derive(Debug)]
@@ -1819,23 +1827,27 @@ pub(crate) unsafe fn wait_pmu_ready(
     io: &mut dyn timeout::Io,
     mode: pmu_wait::Mode,
 ) -> Result<ExecutedStatus, PmuWaitError> {
-    let data = pmu_timeout_data(lease, guard)?;
-    pmu_wait::wait(services, io, &data, mode).map_err(PmuWaitError::Service)
+    unsafe {
+        let data = pmu_timeout_data(lease, guard)?;
+        pmu_wait::wait(services, io, &data, mode).map_err(PmuWaitError::Service)
+    }
 }
 
 unsafe fn pmu_timeout_data(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
 ) -> Result<timeout::Data, PmuWaitError> {
-    device_software::with(lease, guard, |mut view| {
-        view.with_timeout_data(|data| timeout::Data {
-            default_us: data.default_us,
-            default_flags: data.default_flags,
-            gpu: data.gpu,
+    unsafe {
+        device_software::with(lease, guard, |mut view| {
+            view.with_timeout_data(|data| timeout::Data {
+                default_us: data.default_us,
+                default_flags: data.default_flags,
+                gpu: data.gpu,
+            })
         })
-    })
-    .map_err(PmuWaitError::Device)?
-    .map_err(PmuWaitError::TimeoutAssociation)
+        .map_err(PmuWaitError::Device)?
+        .map_err(PmuWaitError::TimeoutAssociation)
+    }
 }
 
 /// # Safety
@@ -1848,10 +1860,12 @@ pub(crate) unsafe fn wait_pmu_startup<O: PmuStartupOwner + ?Sized>(
     io: &mut dyn timeout::Io,
     mode: pmu_wait::Mode,
 ) -> Result<ExecutedStatus, PmuWaitError> {
-    if !lease.matches_pci(startup.pci_token()) {
-        return Err(PmuWaitError::Service(NvStatus(0x40)));
+    unsafe {
+        if !lease.matches_pci(startup.pci_token()) {
+            return Err(PmuWaitError::Service(NvStatus(0x40)));
+        }
+        wait_pmu_ready(lease, guard, startup, io, mode)
     }
-    wait_pmu_ready(lease, guard, startup, io, mode)
 }
 
 /// # Safety
@@ -1866,13 +1880,15 @@ pub(crate) unsafe fn submit_pmu_sync<O: PmuStartupOwner + ?Sized>(
     timeout_us: u32,
     flags: u32,
 ) -> Result<Result<pmu_sequence::Submitted, pmu_sequence::Error>, PmuWaitError> {
-    if !lease.matches_pci(startup.pci_token()) {
-        return Err(PmuWaitError::Service(NvStatus(0x40)));
+    unsafe {
+        if !lease.matches_pci(startup.pci_token()) {
+            return Err(PmuWaitError::Service(NvStatus(0x40)));
+        }
+        let data = pmu_timeout_data(lease, guard)?;
+        let mut deadline =
+            timeout::Token::start(io, &data, timeout_us, flags).map_err(PmuWaitError::Service)?;
+        Ok(startup.submit_sync(io, &data, &mut deadline, request))
     }
-    let data = pmu_timeout_data(lease, guard)?;
-    let mut deadline =
-        timeout::Token::start(io, &data, timeout_us, flags).map_err(PmuWaitError::Service)?;
-    Ok(startup.submit_sync(io, &data, &mut deadline, request))
 }
 
 /// Note codes for PM suspend/resume hardware health checks.
@@ -1894,32 +1910,34 @@ pub const fn verify_boot0_alive(expected_boot0: u32, observed_boot0: u32) -> Res
 /// S3/S4 suspend/resume and RTD3 runtime resume.
 /// # Safety
 /// `storage` is a live `KernelGpu` owned by the PCI driver.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::KernelGpu) -> i32 {
-    let lease = match GpuLease::acquire_pinned(storage) {
-        Ok(lease) => lease,
-        Err(err) => return err,
-    };
-    let expected = match lease.boot() {
-        Ok(boot) => boot.boot0,
-        Err(err) => return err,
-    };
-    let mut guard = match lease.lock_register_io() {
-        Ok(guard) => guard,
-        Err(err) => return err,
-    };
-    let observed = match guard.read(0x0000_0000) {
-        Ok(val) => val,
-        Err(err) => return err,
-    };
-    match verify_boot0_alive(expected, observed) {
-        Ok(()) => {
-            nv_rs_bringup_note(guard.pci_token(), NOTE_PM_ALIVE, observed);
-            0
-        }
-        Err(err) => {
-            nv_rs_bringup_note(guard.pci_token(), NOTE_PM_LOST, observed);
-            err
+    unsafe {
+        let lease = match GpuLease::acquire_pinned(storage) {
+            Ok(lease) => lease,
+            Err(err) => return err,
+        };
+        let expected = match lease.boot() {
+            Ok(boot) => boot.boot0,
+            Err(err) => return err,
+        };
+        let mut guard = match lease.lock_register_io() {
+            Ok(guard) => guard,
+            Err(err) => return err,
+        };
+        let observed = match guard.read(0x0000_0000) {
+            Ok(val) => val,
+            Err(err) => return err,
+        };
+        match verify_boot0_alive(expected, observed) {
+            Ok(()) => {
+                nv_rs_bringup_note(guard.pci_token(), NOTE_PM_ALIVE, observed);
+                0
+            }
+            Err(err) => {
+                nv_rs_bringup_note(guard.pci_token(), NOTE_PM_LOST, observed);
+                err
+            }
         }
     }
 }

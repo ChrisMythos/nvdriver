@@ -233,10 +233,8 @@ impl SriovModeConfig {
         };
 
         let mut vgpu_gsp_plugin_offload = sriov_enabled && inp.gsp_client;
-        if !sriov_heavy_mode {
-            if let Some(v) = inp.reg_vgpu_gsp_offload {
-                vgpu_gsp_plugin_offload = v == 1;
-            }
+        if !sriov_heavy_mode && let Some(v) = inp.reg_vgpu_gsp_offload {
+            vgpu_gsp_plugin_offload = v == 1;
         }
 
         let client_rm_allocated_ctx_buf = inp.gsp_client || sriov_enabled;

@@ -185,11 +185,12 @@ fn compare_original_acr_unload() {
             uploaded.map_or("-".to_string(), |allocation| sha256(&allocation.data))
         );
         assert_eq!(state, fields[5], "{context}");
-        if let Some(allocation) = uploaded {
-            if fuse == 0 && model.trace.iter().any(|token| token.starts_with("s:")) {
-                assert_eq!(allocation.data, expected_image, "{context}");
-                images += 1;
-            }
+        if let Some(allocation) = uploaded
+            && fuse == 0
+            && model.trace.iter().any(|token| token.starts_with("s:"))
+        {
+            assert_eq!(allocation.data, expected_image, "{context}");
+            images += 1;
         }
         rows += 1;
     }

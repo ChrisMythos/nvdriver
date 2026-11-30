@@ -162,16 +162,15 @@ pub fn transform<R: Registers>(
     // Original060207 aligns word writes downward; getters do not.
     write(data, pointer & !1, &[0, 0])?;
     write(data, 2, &[(patch >> 9) as u8])?;
-    if let Ok(header) = word(data, old, 0x18) {
-        if dword(data, old, header as usize)
+    if let Ok(header) = word(data, old, 0x18)
+        && dword(data, old, header as usize)
             .is_ok_and(|sig| [0x52494350, 0x5344504e, 0x53494752].contains(&sig))
-        {
-            write(
-                data,
-                (header as usize + 0x10) & !1,
-                &((patch >> 9) as u16).to_le_bytes(),
-            )?;
-        }
+    {
+        write(
+            data,
+            (header as usize + 0x10) & !1,
+            &((patch >> 9) as u16).to_le_bytes(),
+        )?;
     }
     range(data, old, patch, 16)?;
     let base = patch + 16;

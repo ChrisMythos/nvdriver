@@ -530,10 +530,10 @@ pub fn write_region_image<S: Services>(
             wpr_blob::FALCON_SEC2 => (SEC2_BASE + HWCFG, Some(used.sec2_hwcfg)),
             _ => (0, None),
         };
-        if let Some(expected) = expected {
-            if wpr_blob::dmem_bytes(io.read32(register)?) != wpr_blob::dmem_bytes(expected) {
-                return Err(Error::Changed(register));
-            }
+        if let Some(expected) = expected
+            && wpr_blob::dmem_bytes(io.read32(register)?) != wpr_blob::dmem_bytes(expected)
+        {
+            return Err(Error::Changed(register));
         }
         if placed.boot_descriptor {
             let offset = placed.placement.bootloader_data_offset;

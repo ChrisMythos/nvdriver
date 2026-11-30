@@ -217,10 +217,10 @@ impl RmApi for Api<'_> {
                     .unwrap(),
             );
             let root = u64::from_le_bytes(recorded[..8].try_into().unwrap());
-            if let Some(index) = state.space_of(handle) {
-                if state.spaces[index].0 {
-                    state.spaces[index].2 = (command == 0x80_1813).then_some(root);
-                }
+            if let Some(index) = state.space_of(handle)
+                && state.spaces[index].0
+            {
+                state.spaces[index].2 = (command == 0x80_1813).then_some(root);
             }
         }
         Ok(NvStatus(hex(reply[0]) as u32))

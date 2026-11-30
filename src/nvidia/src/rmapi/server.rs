@@ -227,10 +227,10 @@ pub const fn is_null_command(cmd: u32) -> bool {
 /// `_nv054283rm` (rmapiutilGetControlInfo): the class is named by the command's upper half
 /// and only that class's own export table is searched.
 pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
-    if let Some(desc) = resources::lookup(cmd >> 16) {
-        if let Some(method) = object_method(desc.internal_class, cmd) {
-            return Some(method);
-        }
+    if let Some(desc) = resources::lookup(cmd >> 16)
+        && let Some(method) = object_method(desc.internal_class, cmd)
+    {
+        return Some(method);
     }
     METHODS.iter().find(|method| method.id == cmd)
 }
@@ -954,21 +954,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 entry.invalidated = true;
             }
             objects.destruct(&object);
-            if let Some(nested_handle) = nested {
-                if let Some(nested_slot) = self.resource_slot(object.client, nested_handle) {
-                    // If the nested handle is already on our pending list after `position`
-                    // (e.g. a group's 0x90 child freed by 0x93 while invalidating a TSG),
-                    // destroy and remove it right here so it is gone on later frees.
-                    let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
-                    if in_list {
-                        if let Some(nested_res) = self.resources[nested_slot].take() {
-                            objects.destruct(&nested_res.object());
-                        }
-                    } else if target.is_some() {
-                        // Outside the target's list (e.g. a device-parented channel's
-                        // RM-allocated 0xa06c group): free after this list completes.
-                        deferred_nested = Some((object.client, nested_handle));
+            if let Some(nested_handle) = nested
+                && let Some(nested_slot) = self.resource_slot(object.client, nested_handle)
+            {
+                // If the nested handle is already on our pending list after `position`
+                // (e.g. a group's 0x90 child freed by 0x93 while invalidating a TSG),
+                // destroy and remove it right here so it is gone on later frees.
+                let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
+                if in_list {
+                    if let Some(nested_res) = self.resources[nested_slot].take() {
+                        objects.destruct(&nested_res.object());
                     }
+                } else if target.is_some() {
+                    // Outside the target's list (e.g. a device-parented channel's
+                    // RM-allocated 0xa06c group): free after this list completes.
+                    deferred_nested = Some((object.client, nested_handle));
                 }
             }
         }

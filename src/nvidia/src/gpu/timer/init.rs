@@ -85,13 +85,14 @@ pub fn initialize_locked<I: Io>(
         return Ok(ExecutedStatus::completed(NvStatus::OK));
     }
     state.busy_2518.swap(1, Ordering::SeqCst);
-    if !(selection.gpu_998 && selection.gpu_69e4 == 4) && !selection.gpu_e01 {
-        if let Err(error) = program_time(io) {
-            // Replacement-only unavailable state: preserve partial side effects
-            // and quarantine retries instead of falsely completing recovery.
-            state.unavailable = Some(error);
-            return Err(error);
-        }
+    if !(selection.gpu_998 && selection.gpu_69e4 == 4)
+        && !selection.gpu_e01
+        && let Err(error) = program_time(io)
+    {
+        // Replacement-only unavailable state: preserve partial side effects
+        // and quarantine retries instead of falsely completing recovery.
+        state.unavailable = Some(error);
+        return Err(error);
     }
     state.busy_2518.swap(0, Ordering::SeqCst);
     Ok(ExecutedStatus::completed(NvStatus::OK))

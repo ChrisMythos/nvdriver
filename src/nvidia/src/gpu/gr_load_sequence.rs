@@ -723,10 +723,11 @@ impl<I: Io> Run<'_, '_, I> {
         self.gpc_buffers()?;
         self.non_ctx_load()?;
         // Graphics+10c0 _nv033629rm.
-        if let Ok(table) = self.io.vbios_overrides().map_err(Error::Unavailable)? {
-            if table.version >= 0x20 && table.count != 0 {
-                return Err(Error::Unsupported("VBIOS register override entries"));
-            }
+        if let Ok(table) = self.io.vbios_overrides().map_err(Error::Unavailable)?
+            && table.version >= 0x20
+            && table.count != 0
+        {
+            return Err(Error::Unsupported("VBIOS register override entries"));
         }
         self.io.timeout_start().map_err(Error::Unavailable)?;
         self.wait_idle()?;

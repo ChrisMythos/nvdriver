@@ -231,10 +231,11 @@ pub fn load<I: LoadIo>(
     done: bool,
 ) -> Result<Option<Completed>, Error<I::Unavailable>> {
     let config = zbc.config(inputs);
-    if !done && inputs.three_d {
-        if let Some(text) = memsys_zbc::refusal(&config, tables, 0) {
-            return Err(Error::Unsupported(text));
-        }
+    if !done
+        && inputs.three_d
+        && let Some(text) = memsys_zbc::refusal(&config, tables, 0)
+    {
+        return Err(Error::Unsupported(text));
     }
     let mut provider = Provider {
         io,

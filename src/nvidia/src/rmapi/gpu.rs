@@ -3946,21 +3946,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             self.classes.remove(object.client, object.handle);
             return result;
         }
-        if gpu_a != gpu_b {
-            if let (Some(bar0_a), Some(bar1_a), Some(bar0_b), Some(bar1_b)) = (
+        if gpu_a != gpu_b
+            && let (Some(bar0_a), Some(bar1_a), Some(bar0_b), Some(bar1_b)) = (
                 self.gpus.bar0_phys(gpu_a),
                 self.gpus.bar1_phys(gpu_a),
                 self.gpus.bar0_phys(gpu_b),
                 self.gpus.bar1_phys(gpu_b),
-            ) {
-                if let Some((peer_a, peer_b)) = self
-                    .engine
-                    .p2p_mailbox_setup(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
-                {
-                    put(params, 8, 1u32 << peer_a);
-                    put(params, 12, 1u32 << peer_b);
-                }
-            }
+            )
+            && let Some((peer_a, peer_b)) = self
+                .engine
+                .p2p_mailbox_setup(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
+        {
+            put(params, 8, 1u32 << peer_a);
+            put(params, 12, 1u32 << peer_b);
         }
         result
     }
@@ -4148,17 +4146,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             );
             return refused;
         }
-        if request.kernel_mapping {
-            if let Err(status) = self.os.kernel_map(device.gpu_id, pages, request.size) {
-                self.os.free_pages(
-                    device.gpu_id,
-                    pages,
-                    count,
-                    request.contiguous,
-                    request.cache,
-                );
-                return status;
-            }
+        if request.kernel_mapping
+            && let Err(status) = self.os.kernel_map(device.gpu_id, pages, request.size)
+        {
+            self.os.free_pages(
+                device.gpu_id,
+                pages,
+                count,
+                request.contiguous,
+                request.cache,
+            );
+            return status;
         }
         copy_block(&mut params[..memory::PARAMS], &reply);
         self.memory_entry(
@@ -4772,10 +4770,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CLASS_SUBDEVICE => self.subdevice(object, params),
             0x2 => {
                 let st = self.child(object, Kind::ContextDma);
-                if st == status::OK && params.len() >= 12 {
-                    if let Some(entry) = self.classes.find_mut(object.client, object.handle) {
-                        entry.instance = get(params, 8);
-                    }
+                if st == status::OK
+                    && params.len() >= 12
+                    && let Some(entry) = self.classes.find_mut(object.client, object.handle)
+                {
+                    entry.instance = get(params, 8);
                 }
                 st
             }
@@ -4872,16 +4871,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // The channel held a reference on the descriptor of its USERD memory: an
                 // object that was freed meanwhile gives its frames back with the last
                 // such channel.
-                if let Some(channel) = channel.filter(|channel| channel.userd_memory == 0) {
-                    if !self
+                if let Some(channel) = channel.filter(|channel| channel.userd_memory == 0)
+                    && !self
                         .classes
                         .channels
                         .userd_orphan(channel.gpu, channel.userd_base)
-                    {
-                        self.classes
-                            .memory
-                            .drop_video_orphan(channel.gpu, channel.userd_base);
-                    }
+                {
+                    self.classes
+                        .memory
+                        .drop_video_orphan(channel.gpu, channel.userd_base);
                 }
             }
             Some(Kind::ContextShare) => self
@@ -4901,10 +4899,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .flatten()
                     .find(|l| l.client == object.client && l.handle == object.handle)
                     .copied()
+                    && link.gpu_a != link.gpu_b
                 {
-                    if link.gpu_a != link.gpu_b {
-                        self.engine.p2p_mailbox_teardown(link.gpu_a, link.gpu_b);
-                    }
+                    self.engine.p2p_mailbox_teardown(link.gpu_a, link.gpu_b);
                 }
             }
             // An internal child of a channel-class constructor (no entry of its own).
@@ -4957,19 +4954,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         }
         // subdeviceDestruct: the client's compute-mode reservation goes with any of its
         // subdevices on that GPU.
-        if entry.kind == Kind::Subdevice {
-            if let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) {
-                if gpu.props.compute_reservation == object.client {
-                    gpu.props.compute_reservation = 0;
-                }
-                // subdeviceDestruct: its watchdog requests are released.
-                let mut requests = entry.watchdog;
-                kernel_rc::change_state(
-                    &mut gpu.props.watchdog,
-                    &mut requests,
-                    kernel_rc::OP_CLIENT_DESTRUCTION,
-                );
+        if entry.kind == Kind::Subdevice
+            && let Some(gpu) = self.gpus.facts_mut(entry.gpu_id)
+        {
+            if gpu.props.compute_reservation == object.client {
+                gpu.props.compute_reservation = 0;
             }
+            // subdeviceDestruct: its watchdog requests are released.
+            let mut requests = entry.watchdog;
+            kernel_rc::change_state(
+                &mut gpu.props.watchdog,
+                &mut requests,
+                kernel_rc::OP_CLIENT_DESTRUCTION,
+            );
         }
     }
 
@@ -5012,10 +5009,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         }
         let channels = &self.classes.channels;
         // Channel depends on its error notifier and on its context share.
-        if let Some(ch) = channels.channel(client, candidate.handle) {
-            if ch.notifier.is_some_and(|n| n.memory == object.handle) || ch.share == object.handle {
-                return true;
-            }
+        if let Some(ch) = channels.channel(client, candidate.handle)
+            && (ch.notifier.is_some_and(|n| n.memory == object.handle) || ch.share == object.handle)
+        {
+            return true;
         }
         // Physical channel (0xc572) depends on its channel (0xc36f).
         if candidate.class == channel::CLASS_PHYSICAL_CHANNEL
@@ -5047,13 +5044,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 return true;
             }
-            if let Some(ch) = channels.channel(client, candidate.handle) {
-                if channels
+            if let Some(ch) = channels.channel(client, candidate.handle)
+                && channels
                     .group(client, ch.group)
                     .is_some_and(|group| group.context == object.handle)
-                {
-                    return true;
-                }
+            {
+                return true;
             }
         }
         // P2P depends on its registered memory objects.

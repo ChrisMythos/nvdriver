@@ -75,14 +75,14 @@ impl SyncTimeline {
         }
         let mut count = 0usize;
         for slot in self.waiters.iter_mut() {
-            if let Some(w) = *slot {
-                if self.current_value >= w.target_value {
-                    if count < signaled_out.len() {
-                        signaled_out[count] = w.fence_token;
-                        count += 1;
-                    }
-                    *slot = None;
+            if let Some(w) = *slot
+                && self.current_value >= w.target_value
+            {
+                if count < signaled_out.len() {
+                    signaled_out[count] = w.fence_token;
+                    count += 1;
                 }
+                *slot = None;
             }
         }
         count

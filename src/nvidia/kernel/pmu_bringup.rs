@@ -76,7 +76,7 @@ use nv_rs_core::{
     mmu::{bar2_setup, engine_discovery::EngineRecord, placement},
 };
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_bar2_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar2_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -460,54 +460,62 @@ impl Persist {
     /// `place` points to storage for a `Persist` that nothing else refers to.
     #[inline(never)]
     unsafe fn initialise(place: *mut Self, subcontexts: u32) {
-        // The instance block takes the BAR2 page after the flush page, where
-        // the trace has it (level 4 left its test page mapped there; it is
-        // the same framebuffer page).
-        (&raw mut (*place).space).write(pmu_bar2::Space::new(PAGE as u32, subcontexts));
-        Self::initialise_transport(place);
-        Self::initialise_falcons(place);
-        (&raw mut (*place).sizes).write(fecs::State::new(fecs::GV100_BUFFERS));
-        for index in 0..LEVELS {
-            (&raw mut (*place).levels[index]).write(black_box(None));
+        unsafe {
+            // The instance block takes the BAR2 page after the flush page, where
+            // the trace has it (level 4 left its test page mapped there; it is
+            // the same framebuffer page).
+            (&raw mut (*place).space).write(pmu_bar2::Space::new(PAGE as u32, subcontexts));
+            Self::initialise_transport(place);
+            Self::initialise_falcons(place);
+            (&raw mut (*place).sizes).write(fecs::State::new(fecs::GV100_BUFFERS));
+            for index in 0..LEVELS {
+                (&raw mut (*place).levels[index]).write(black_box(None));
+            }
+            (&raw mut (*place).buffer).write(None);
+            (&raw mut (*place).second).write(None);
+            (&raw mut (*place).surface_va).write(None);
+            (&raw mut (*place).buffer_va).write(None);
+            (&raw mut (*place).second_va).write(None);
+            (&raw mut (*place).kernel_state).write(pmu_irq_service::STATE_NONE);
+            (&raw mut (*place).events).write(0);
+            (&raw mut (*place).service).write(0);
+            (&raw mut (*place).reset_pending).write(false);
+            (&raw mut (*place).deferred).write(0);
+            (&raw mut (*place).cleanup).write(0);
+            (&raw mut (*place).deadline_ns).write(0);
+            (&raw mut (*place).fecs_deadline_ns).write(0);
+            (&raw mut (*place).fecs_start).write(None);
+            (&raw mut (*place).gpccs_start).write(None);
+            (&raw mut (*place).budget).write(None);
+            Self::initialise_rpc_scratch(place);
         }
-        (&raw mut (*place).buffer).write(None);
-        (&raw mut (*place).second).write(None);
-        (&raw mut (*place).surface_va).write(None);
-        (&raw mut (*place).buffer_va).write(None);
-        (&raw mut (*place).second_va).write(None);
-        (&raw mut (*place).kernel_state).write(pmu_irq_service::STATE_NONE);
-        (&raw mut (*place).events).write(0);
-        (&raw mut (*place).service).write(0);
-        (&raw mut (*place).reset_pending).write(false);
-        (&raw mut (*place).deferred).write(0);
-        (&raw mut (*place).cleanup).write(0);
-        (&raw mut (*place).deadline_ns).write(0);
-        (&raw mut (*place).fecs_deadline_ns).write(0);
-        (&raw mut (*place).fecs_start).write(None);
-        (&raw mut (*place).gpccs_start).write(None);
-        (&raw mut (*place).budget).write(None);
-        Self::initialise_rpc_scratch(place);
     }
     #[inline(never)]
     unsafe fn initialise_rpc_scratch(place: *mut Self) {
-        let pmgr_ptr = (&raw mut (*place).pmgr_rpc_buf) as *mut u8;
-        for i in 0..pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS {
-            core::ptr::write_volatile(pmgr_ptr.add(i), 0);
-        }
-        let volt_ptr = (&raw mut (*place).volt_rpc_buf) as *mut u8;
-        for i in 0..pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE {
-            core::ptr::write_volatile(volt_ptr.add(i), 0);
+        unsafe {
+            let pmgr_ptr = (&raw mut (*place).pmgr_rpc_buf) as *mut u8;
+            for i in 0..pmu_pmgr::RPC_SIZE_PWR_MONITOR_GET_STATUS {
+                core::ptr::write_volatile(pmgr_ptr.add(i), 0);
+            }
+            let volt_ptr = (&raw mut (*place).volt_rpc_buf) as *mut u8;
+            for i in 0..pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE {
+                core::ptr::write_volatile(volt_ptr.add(i), 0);
+            }
         }
     }
     #[inline(never)]
     unsafe fn initialise_transport(place: *mut Self) {
-        (&raw mut (*place).transport).write(pmu_fbq::Transport::default());
+        unsafe {
+            (&raw mut (*place).transport).write(pmu_fbq::Transport::default());
+        }
     }
     #[inline(never)]
     unsafe fn initialise_falcons(place: *mut Self) {
-        (&raw mut (*place).sec2).write(ls::LsFalcon::gv100_sec2());
-        (&raw mut (*place).fecs).write(ls::LsFalcon::gv100_fecs());
-        (&raw mut (*place).gpccs).write(ls::LsFalcon::gv100_gpccs());
+        unsafe {
+            (&raw mut (*place).sec2).write(ls::LsFalcon::gv100_sec2());
+            (&raw mut (*place).fecs).write(ls::LsFalcon::gv100_fecs());
+            (&raw mut (*place).gpccs).write(ls::LsFalcon::gv100_gpccs());
+        }
     }
 }
 
@@ -586,7 +594,7 @@ struct Parts<'a> {
 /// a core routine that holds one field (the transport, the address space)
 /// calls back into the provider, which touches other fields.
 macro_rules! field {
-    ($io:expr, $name:ident) => {
+    ($io:expr_2021, $name:ident) => {
         // The storage outlives every `Parts`; the level runs on one thread
         // under the GPU's register lock, and no callback reaches the field
         // its caller holds.

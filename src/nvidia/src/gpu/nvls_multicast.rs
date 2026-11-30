@@ -96,12 +96,12 @@ impl NvlsMulticastTable {
             return Err(NvStatus(0x1f));
         }
         for slot in self.groups.iter_mut() {
-            if let Some(grp) = slot.as_mut() {
-                if grp.handle == handle {
-                    grp.attached_gpu_mask |= 1u32 << gpu_idx;
-                    grp.bound_phys_addrs[gpu_idx as usize] = phys_addr;
-                    return Ok(grp.attached_gpu_mask.count_ones() >= u32::from(grp.expected_gpus));
-                }
+            if let Some(grp) = slot.as_mut()
+                && grp.handle == handle
+            {
+                grp.attached_gpu_mask |= 1u32 << gpu_idx;
+                grp.bound_phys_addrs[gpu_idx as usize] = phys_addr;
+                return Ok(grp.attached_gpu_mask.count_ones() >= u32::from(grp.expected_gpus));
             }
         }
         Err(NvStatus(0x57)) // NV_ERR_OBJECT_NOT_FOUND
@@ -110,11 +110,11 @@ impl NvlsMulticastTable {
     /// Destroys a multicast group and frees its FLA offset table slot.
     pub fn destroy_group(&mut self, handle: u32) -> NvStatus {
         for slot in self.groups.iter_mut() {
-            if let Some(grp) = *slot {
-                if grp.handle == handle {
-                    *slot = None;
-                    return NvStatus::OK;
-                }
+            if let Some(grp) = *slot
+                && grp.handle == handle
+            {
+                *slot = None;
+                return NvStatus::OK;
             }
         }
         NvStatus(0x57)

@@ -372,10 +372,10 @@ pub fn init_wpr_meta_tu102(inp: &Tu102WprInputs) -> Option<GspFwWprMeta> {
     m.vga_workspace_size = vga_sz;
 
     let mut top = vga_off;
-    if let Some(cap) = inp.fb_cap_offset {
-        if cap < top {
-            top = cap;
-        }
+    if let Some(cap) = inp.fb_cap_offset
+        && cap < top
+    {
+        top = cap;
     }
 
     // `_nv041392rm` exact downward alignment sequence:

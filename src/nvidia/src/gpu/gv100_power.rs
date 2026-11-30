@@ -136,10 +136,11 @@ pub fn apply_power_policy<B: PowerIo>(
     state.bif_954 = mode_a;
     state.bif_955 = mode_b;
     // _nv017776: query even when enabled; failed query means no FUSE write.
-    if let FusePolicy::Value(policy) = io.fuse_policy(0xff000023)? {
-        if policy != 1 && !enable {
-            let _ = io.fuse_write_57c()?;
-        }
+    if let FusePolicy::Value(policy) = io.fuse_policy(0xff000023)?
+        && policy != 1
+        && !enable
+    {
+        let _ = io.fuse_write_57c()?;
     }
     change(io, 0x2241c, 0x81, if enable { 0x81 } else { 0 })?;
     let old = io.read32(0x8841c)?;

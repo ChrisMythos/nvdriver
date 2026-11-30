@@ -50,12 +50,12 @@ pub fn service_os_timer<C: Diagnostics, P>(
     context: &mut C,
     event: Option<&mut Event<C, P>>,
 ) -> Result<ExecutedStatus, NvStatus> {
-    if let Some(event) = event {
-        if let Some(callback) = event.callback {
-            callback(context, event);
-            event.flags &= !OS_TIMER_QUEUED;
-            return Ok(ExecutedStatus::completed(NvStatus::OK));
-        }
+    if let Some(event) = event
+        && let Some(callback) = event.callback
+    {
+        callback(context, event);
+        event.flags &= !OS_TIMER_QUEUED;
+        return Ok(ExecutedStatus::completed(NvStatus::OK));
     }
     context.missing_event_callback()?;
     Ok(ExecutedStatus::completed(NvStatus(0x3f)))

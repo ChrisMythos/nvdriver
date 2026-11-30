@@ -426,10 +426,10 @@ fn free_blocks_sorted<R>(
             if extent.last < cursor || extent.base > last {
                 continue;
             }
-            if extent.base > cursor {
-                if let Some(result) = visit(cursor, extent.base - 1) {
-                    return Some(result);
-                }
+            if extent.base > cursor
+                && let Some(result) = visit(cursor, extent.base - 1)
+            {
+                return Some(result);
             }
             if extent.last >= last {
                 return None;
@@ -447,10 +447,10 @@ fn free_blocks_sorted<R>(
         if extent.base > cursor || extent.last < first {
             continue;
         }
-        if extent.last < cursor {
-            if let Some(result) = visit(extent.last + 1, cursor) {
-                return Some(result);
-            }
+        if extent.last < cursor
+            && let Some(result) = visit(extent.last + 1, cursor)
+        {
+            return Some(result);
         }
         if extent.base <= first {
             return None;
@@ -498,10 +498,10 @@ fn free_blocks<R>(
                     };
                 }
                 Some(extent) => {
-                    if extent.base > cursor {
-                        if let Some(result) = visit(cursor, extent.base - 1) {
-                            return Some(result);
-                        }
+                    if extent.base > cursor
+                        && let Some(result) = visit(cursor, extent.base - 1)
+                    {
+                        return Some(result);
                     }
                     if extent.last >= last {
                         return None;
@@ -533,10 +533,10 @@ fn free_blocks<R>(
                 };
             }
             Some(extent) => {
-                if extent.last < cursor {
-                    if let Some(result) = visit(extent.last + 1, cursor) {
-                        return Some(result);
-                    }
+                if extent.last < cursor
+                    && let Some(result) = visit(extent.last + 1, cursor)
+                {
+                    return Some(result);
                 }
                 if extent.base <= first {
                     return None;
@@ -1444,15 +1444,15 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Video, NvStatus> {
         self.scratch.clear();
         for object in self.objects.iter().flatten() {
-            if let Backing::Video { offset, bytes, .. } = object.backing {
-                if object.gpu == gpu {
-                    let ext = Extent {
-                        base: offset,
-                        last: offset + (bytes - 1),
-                    };
-                    if !self.scratch.try_push(ext) {
-                        return Err(status::INSUFFICIENT_RESOURCES);
-                    }
+            if let Backing::Video { offset, bytes, .. } = object.backing
+                && object.gpu == gpu
+            {
+                let ext = Extent {
+                    base: offset,
+                    last: offset + (bytes - 1),
+                };
+                if !self.scratch.try_push(ext) {
+                    return Err(status::INSUFFICIENT_RESOURCES);
                 }
             }
         }
@@ -1473,10 +1473,11 @@ impl<A: RmAlloc> Table<A> {
                 space: owner,
                 range: Some(ext),
             } = object.backing
+                && object.client == client
+                && owner == space
+                && !self.scratch.try_push(ext)
             {
-                if object.client == client && owner == space && !self.scratch.try_push(ext) {
-                    return Err(status::INSUFFICIENT_RESOURCES);
-                }
+                return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
@@ -1622,11 +1623,12 @@ impl<A: RmAlloc> Table<A> {
     /// Removes the mappings of an object that is going away, handing each to `ended`.
     pub fn drop_mappings(&mut self, client: u32, memory: u32, mut ended: impl FnMut(&Mapping)) {
         for slot in self.mappings.iter_mut() {
-            if let Some(mapping) = slot {
-                if mapping.client == client && mapping.memory == memory {
-                    ended(mapping);
-                    *slot = None;
-                }
+            if let Some(mapping) = slot
+                && mapping.client == client
+                && mapping.memory == memory
+            {
+                ended(mapping);
+                *slot = None;
             }
         }
     }

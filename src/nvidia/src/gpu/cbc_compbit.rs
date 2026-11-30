@@ -99,11 +99,11 @@ impl CbcBackingStore {
     pub fn free_tags(&mut self, owner_handle: u32) -> usize {
         let mut freed = 0usize;
         for slot in self.allocs.iter_mut() {
-            if let Some(a) = *slot {
-                if a.owner_handle == owner_handle {
-                    *slot = None;
-                    freed += 1;
-                }
+            if let Some(a) = *slot
+                && a.owner_handle == owner_handle
+            {
+                *slot = None;
+                freed += 1;
             }
         }
         freed

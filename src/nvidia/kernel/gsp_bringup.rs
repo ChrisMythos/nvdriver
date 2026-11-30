@@ -107,7 +107,7 @@ struct LinuxGspPciInfo {
     pcie_link_cap: u32,
 }
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_pci_gsp_info(pci: *mut c_void, info: *mut LinuxGspPciInfo) -> i32;
     fn nv_rs_firmware_request(
         pci: *mut c_void,
@@ -205,21 +205,23 @@ impl LoadedGspFirmware {
     }
 
     unsafe fn request_named(pci: *mut c_void, name: &'static [u8]) -> Result<Self, i32> {
-        let mut data = ptr::null();
-        let mut size = 0usize;
-        let mut handle = ptr::null_mut();
-        let err = nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
-        if err != 0 {
-            return Err(err);
-        }
-        let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
-        else {
-            if !handle.is_null() {
-                nv_rs_firmware_release(handle);
+        unsafe {
+            let mut data = ptr::null();
+            let mut size = 0usize;
+            let mut handle = ptr::null_mut();
+            let err = nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
+            if err != 0 {
+                return Err(err);
             }
-            return Err(-5);
-        };
-        Ok(Self { handle, data, size })
+            let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
+            else {
+                if !handle.is_null() {
+                    nv_rs_firmware_release(handle);
+                }
+                return Err(-5);
+            };
+            Ok(Self { handle, data, size })
+        }
     }
 
     fn bytes(&self) -> &[u8] {
@@ -359,39 +361,41 @@ impl R620PreparedDma {
     /// Consume this record while the GPU cannot access its allocations.
     #[inline(never)]
     unsafe fn close_unpublished(mut raw: NonNull<Self>) -> Result<(), i32> {
-        let owner = raw.as_mut();
-        let dma = &mut owner.dma;
-        #[cfg(nv_rs_edu_guest)]
-        if let Some((buffer, _)) = owner.scrubber.take() {
-            buffer.release(dma);
+        unsafe {
+            let owner = raw.as_mut();
+            let dma = &mut owner.dma;
+            #[cfg(nv_rs_edu_guest)]
+            if let Some((buffer, _)) = owner.scrubber.take() {
+                buffer.release(dma);
+            }
+            if let Some((buffer, _)) = owner.fwsec_sb.take() {
+                buffer.release(dma);
+            }
+            if let Some(buffer) = owner.fwsec.take() {
+                buffer.release(dma);
+            }
+            release_ada_sec2_booters(dma, &mut owner.sec2);
+            if let Some(wpr) = owner.wpr.take() {
+                wpr.release(dma);
+            }
+            if let Some(boot) = owner.boot.take() {
+                boot.release(dma);
+            }
+            owner.queues.release(dma);
+            if let Some(signature) = owner.signature.take() {
+                signature.release(dma);
+            }
+            if let Some(radix3) = owner.radix3.take() {
+                radix3.release(dma);
+            }
+            for image in &owner.image[..owner.image_count] {
+                image.assume_init_read().release(dma);
+            }
+            let result = dma.close_in_place().map_err(|err| err.0);
+            ptr::drop_in_place(raw.as_ptr());
+            let _ = nv_rs_clock_store_free(raw.as_ptr().cast());
+            result
         }
-        if let Some((buffer, _)) = owner.fwsec_sb.take() {
-            buffer.release(dma);
-        }
-        if let Some(buffer) = owner.fwsec.take() {
-            buffer.release(dma);
-        }
-        release_ada_sec2_booters(dma, &mut owner.sec2);
-        if let Some(wpr) = owner.wpr.take() {
-            wpr.release(dma);
-        }
-        if let Some(boot) = owner.boot.take() {
-            boot.release(dma);
-        }
-        owner.queues.release(dma);
-        if let Some(signature) = owner.signature.take() {
-            signature.release(dma);
-        }
-        if let Some(radix3) = owner.radix3.take() {
-            radix3.release(dma);
-        }
-        for image in &owner.image[..owner.image_count] {
-            image.assume_init_read().release(dma);
-        }
-        let result = dma.close_in_place().map_err(|err| err.0);
-        ptr::drop_in_place(raw.as_ptr());
-        let _ = nv_rs_clock_store_free(raw.as_ptr().cast());
-        result
     }
 }
 
@@ -891,17 +895,19 @@ impl R620QueueMemory for LinuxR620Queue<'_> {
 
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn test_r620_queue_dma(pci: *mut c_void) -> Result<(), i32> {
-    let mut pci_info = LinuxGspPciInfo::default();
-    let status = nv_rs_pci_gsp_info(pci, &mut pci_info);
-    if status != 0 || pci_info.pci_identity[0] != 0x11e8_1234 || pci_info.bars[0] == 0
-        || pci_info.host_page_bytes != 4096 || pci_info.max_user_va < (1 << 32)
-    {
-        return Err(-5);
+    unsafe {
+        let mut pci_info = LinuxGspPciInfo::default();
+        let status = nv_rs_pci_gsp_info(pci, &mut pci_info);
+        if status != 0 || pci_info.pci_identity[0] != 0x11e8_1234 || pci_info.bars[0] == 0
+            || pci_info.host_page_bytes != 4096 || pci_info.max_user_va < (1 << 32)
+        {
+            return Err(-5);
+        }
+        let mut prepared = R620PreparedDma::allocate(pci)?;
+        let result = test_r620_init_exchange(prepared.as_mut(), &pci_info);
+        let close = R620PreparedDma::close_unpublished(prepared);
+        result.and(close)
     }
-    let mut prepared = R620PreparedDma::allocate(pci)?;
-    let result = test_r620_init_exchange(prepared.as_mut(), &pci_info);
-    let close = R620PreparedDma::close_unpublished(prepared);
-    result.and(close)
 }
 
 #[cfg(nv_rs_edu_guest)]

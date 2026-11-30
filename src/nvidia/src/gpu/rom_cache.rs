@@ -138,22 +138,21 @@ impl<B: Storage> Cache<B> {
     }
     /// Original owner lookup does not acquire an additional image reference.
     pub fn lookup(&self, owner: u64) -> Result<(Handle, usize, u32), NvStatus> {
-        if owner != 0 {
-            if let Some(entry) = self.owners[..self.owner_count]
+        if owner != 0
+            && let Some(entry) = self.owners[..self.owner_count]
                 .iter()
                 .flatten()
                 .find(|e| e.key == owner)
-            {
-                let image = self.entries[entry.index].as_ref().unwrap();
-                return Ok((
-                    Handle {
-                        cache: self.id,
-                        index: entry.index,
-                    },
-                    image.buffer.as_ref().len(),
-                    image.checksum,
-                ));
-            }
+        {
+            let image = self.entries[entry.index].as_ref().unwrap();
+            return Ok((
+                Handle {
+                    cache: self.id,
+                    index: entry.index,
+                },
+                image.buffer.as_ref().len(),
+                image.checksum,
+            ));
         }
         Err(NvStatus(0x57))
     }

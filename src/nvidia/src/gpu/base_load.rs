@@ -511,13 +511,13 @@ pub fn load<S: Services>(services: &mut S, state: &mut State, flags: u32) -> Ser
         if status != NvStatus::OK {
             return Ok(unknown(state, status));
         }
-    } else if full_sriov(state) {
-        if let Some(object) = services.nv030693()? {
-            let status = services.nv030693_method_528(object)?.status();
-            if status != NvStatus::OK {
-                services.log(0x0c0e_1000, Some(status.0));
-                return Ok(unknown(state, status));
-            }
+    } else if full_sriov(state)
+        && let Some(object) = services.nv030693()?
+    {
+        let status = services.nv030693_method_528(object)?.status();
+        if status != NvStatus::OK {
+            services.log(0x0c0e_1000, Some(status.0));
+            return Ok(unknown(state, status));
         }
     }
     if services.bc_enabled()? {

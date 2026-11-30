@@ -36,7 +36,7 @@ use nv_rs_core::uvm::replayable_faults::{
     CoalescedFault, FaultPageMapper, ReplayType, ReplayableFaultRing, ServiceSummary,
 };
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
@@ -110,49 +110,57 @@ pub(crate) fn set_cold_irq_handle(handle: *mut c_void) {
 }
 
 unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
-    if ctx.is_null() {
-        return -22;
+    unsafe {
+        if ctx.is_null() {
+            return -22;
+        }
+        let eng = &mut *ctx.cast::<LiveEngine>();
+        eng.irq_armed = false;
+        if !eng.pci.is_null() {
+            let _ = StormGuardedServicer::mask_all(eng);
+        }
+        0
     }
-    let eng = &mut *ctx.cast::<LiveEngine>();
-    eng.irq_armed = false;
-    if !eng.pci.is_null() {
-        let _ = StormGuardedServicer::mask_all(eng);
-    }
-    0
 }
 
 unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
-    if ctx.is_null() {
-        return -22;
+    unsafe {
+        if ctx.is_null() {
+            return -22;
+        }
+        let eng = &mut *ctx.cast::<LiveEngine>();
+        if eng.pci.is_null() || eng.irq_servicer.active_mask == 0 || eng.irq_servicer.stuck_mask != 0 {
+            return -5;
+        }
+        eng.wr32(u64::from(XVE_EOI), 0);
+        eng.wr32(u64::from(PMC_INTR_EN_SET_0), eng.irq_servicer.active_mask);
+        eng.irq_armed = true;
+        0
     }
-    let eng = &mut *ctx.cast::<LiveEngine>();
-    if eng.pci.is_null() || eng.irq_servicer.active_mask == 0 || eng.irq_servicer.stuck_mask != 0 {
-        return -5;
-    }
-    eng.wr32(u64::from(XVE_EOI), 0);
-    eng.wr32(u64::from(PMC_INTR_EN_SET_0), eng.irq_servicer.active_mask);
-    eng.irq_armed = true;
-    0
 }
 
 unsafe extern "C" fn live_irq_top(ctx: *mut c_void, _vector: u32) -> u32 {
-    if ctx.is_null() {
-        return NONE;
-    }
-    let eng = &mut *ctx.cast::<LiveEngine>();
-    if eng.irq_top_half() {
-        WAKE_THREAD
-    } else {
-        NONE
+    unsafe {
+        if ctx.is_null() {
+            return NONE;
+        }
+        let eng = &mut *ctx.cast::<LiveEngine>();
+        if eng.irq_top_half() {
+            WAKE_THREAD
+        } else {
+            NONE
+        }
     }
 }
 
 unsafe extern "C" fn live_irq_thread(ctx: *mut c_void, _vector: u32) {
-    if ctx.is_null() {
-        return;
+    unsafe {
+        if ctx.is_null() {
+            return;
+        }
+        let eng = &mut *ctx.cast::<LiveEngine>();
+        eng.irq_thread_service();
     }
-    let eng = &mut *ctx.cast::<LiveEngine>();
-    eng.irq_thread_service();
 }
 
 static LIVE_IRQ_OPS: IrqCallbacks = IrqCallbacks {

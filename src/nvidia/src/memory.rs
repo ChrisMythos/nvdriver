@@ -66,10 +66,11 @@ impl<const N: usize> VaSpace<N> {
             return Err(VaError::InvalidRange);
         }
         for s in &self.slots {
-            if let Some(r) = s.current {
-                if start < r.start + r.bytes && r.start < end {
-                    return Err(VaError::Overlap);
-                }
+            if let Some(r) = s.current
+                && start < r.start + r.bytes
+                && r.start < end
+            {
+                return Err(VaError::Overlap);
             }
         }
         let i = self

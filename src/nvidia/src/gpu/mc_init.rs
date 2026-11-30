@@ -68,13 +68,12 @@ pub fn pre_init_unlocked<S: PreInitServices>(
     services: &mut S,
     mut state: State,
 ) -> Result<(State, NvStatus), NvStatus> {
-    if services.nv031034(GR_AUTO_INDEX, GR_AUTO_KEY)?.status() == NvStatus::OK {
-        if let Ok(value) = services.disable_gr_auto()? {
-            if value != 0 {
-                state.mc_1b9 = 1;
-                services.nv031133(GR_AUTO_INDEX, GR_AUTO_KEY, 0)?;
-            }
-        }
+    if services.nv031034(GR_AUTO_INDEX, GR_AUTO_KEY)?.status() == NvStatus::OK
+        && let Ok(value) = services.disable_gr_auto()?
+        && value != 0
+    {
+        state.mc_1b9 = 1;
+        services.nv031133(GR_AUTO_INDEX, GR_AUTO_KEY, 0)?;
     }
     Ok((state, NvStatus::OK))
 }
@@ -158,11 +157,11 @@ pub fn init_unlocked<S: InitUnlockedServices>(
             state.mc_1b8 = 1;
         }
     }
-    if let Ok(value) = services.enable_pre_exception()? {
-        if value != 0 {
-            services.log(LOG_MODULE, 0xc3_0000)?;
-            state.gpu_99e = 1;
-        }
+    if let Ok(value) = services.enable_pre_exception()?
+        && value != 0
+    {
+        services.log(LOG_MODULE, 0xc3_0000)?;
+        state.gpu_99e = 1;
     }
     state.gpu_99c = u8::from(services.skip_rc_on_exceptions()? == Ok(1));
     Ok((state, NvStatus::OK))

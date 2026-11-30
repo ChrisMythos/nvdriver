@@ -12,7 +12,7 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_rmapi_os_alloc_pages(
         count: u64,
         page: u64,

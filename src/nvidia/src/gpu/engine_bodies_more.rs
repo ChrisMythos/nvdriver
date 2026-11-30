@@ -506,10 +506,10 @@ pub fn vma_init_locked(
     kbif_bus_type: Option<u32>,
 ) -> Result<ExecutedStatus, NvStatus> {
     *vma_120 = 2;
-    if let Some(bus_type) = kbif_bus_type {
-        if (bus_type as i16) == 1 {
-            *vma_120 |= 1;
-        }
+    if let Some(bus_type) = kbif_bus_type
+        && (bus_type as i16) == 1
+    {
+        *vma_120 |= 1;
     }
     Ok(ExecutedStatus::completed(NvStatus::OK))
 }

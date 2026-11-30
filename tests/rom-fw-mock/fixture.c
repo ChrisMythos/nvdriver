@@ -44,6 +44,21 @@ int nv_rs_pci_write32(struct nv_rs_pci *pci,u64 offset,u32 value)
     return 0;
 }
 
+static pthread_mutex_t fifo_irq_lock = PTHREAD_MUTEX_INITIALIZER;
+
+unsigned long nv_rs_pci_fifo_irq_lock(struct nv_rs_pci *pci)
+{
+    assert(pci);
+    assert(pthread_mutex_lock(&fifo_irq_lock) == 0);
+    return 0;
+}
+
+void nv_rs_pci_fifo_irq_unlock(struct nv_rs_pci *pci, unsigned long flags)
+{
+    assert(pci && flags == 0);
+    assert(pthread_mutex_unlock(&fifo_irq_lock) == 0);
+}
+
 #define NV_RS_ROM_FW_HOST_FIXTURE
 #define lookup rom_fw_lookup
 #include "../../kernel-open/nvidia/rom_fw_adapter.c"

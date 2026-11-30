@@ -112,13 +112,13 @@ impl MemScrubber {
         }
         let mut retired = 0usize;
         for slot in self.jobs.iter_mut() {
-            if let Some(job) = *slot {
-                if job.seq_id <= self.completed_seq {
-                    self.total_bytes_scrubbed =
-                        self.total_bytes_scrubbed.saturating_add(job.size_bytes);
-                    *slot = None;
-                    retired += 1;
-                }
+            if let Some(job) = *slot
+                && job.seq_id <= self.completed_seq
+            {
+                self.total_bytes_scrubbed =
+                    self.total_bytes_scrubbed.saturating_add(job.size_bytes);
+                *slot = None;
+                retired += 1;
             }
         }
         retired

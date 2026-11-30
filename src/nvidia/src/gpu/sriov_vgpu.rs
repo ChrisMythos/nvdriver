@@ -86,14 +86,14 @@ impl SriovVgpuManager {
     /// Enables or disables live-migration sysmem/VRAM dirty-page tracking for `gfid`.
     pub fn set_dirty_page_tracking(&mut self, gfid: u8, enable: bool) -> NvStatus {
         for slot in self.vfs.iter_mut() {
-            if let Some(vf) = slot.as_mut() {
-                if vf.gfid == gfid {
-                    vf.dirty_tracking_enabled = enable;
-                    if !enable {
-                        vf.dirty_page_bitmap = 0;
-                    }
-                    return NvStatus::OK;
+            if let Some(vf) = slot.as_mut()
+                && vf.gfid == gfid
+            {
+                vf.dirty_tracking_enabled = enable;
+                if !enable {
+                    vf.dirty_page_bitmap = 0;
                 }
+                return NvStatus::OK;
             }
         }
         NvStatus(0x57) // NV_ERR_OBJECT_NOT_FOUND
@@ -102,13 +102,13 @@ impl SriovVgpuManager {
     /// Marks a guest page index dirty during live migration and returns the bitmap.
     pub fn mark_dirty_page(&mut self, gfid: u8, page_idx: u8) -> Result<u64, NvStatus> {
         for slot in self.vfs.iter_mut() {
-            if let Some(vf) = slot.as_mut() {
-                if vf.gfid == gfid {
-                    if vf.dirty_tracking_enabled && page_idx < 64 {
-                        vf.dirty_page_bitmap |= 1u64 << page_idx;
-                    }
-                    return Ok(vf.dirty_page_bitmap);
+            if let Some(vf) = slot.as_mut()
+                && vf.gfid == gfid
+            {
+                if vf.dirty_tracking_enabled && page_idx < 64 {
+                    vf.dirty_page_bitmap |= 1u64 << page_idx;
                 }
+                return Ok(vf.dirty_page_bitmap);
             }
         }
         Err(NvStatus(0x57))
@@ -117,11 +117,11 @@ impl SriovVgpuManager {
     /// Destroys a VF instance.
     pub fn destroy_vf(&mut self, gfid: u8) -> NvStatus {
         for slot in self.vfs.iter_mut() {
-            if let Some(vf) = *slot {
-                if vf.gfid == gfid {
-                    *slot = None;
-                    return NvStatus::OK;
-                }
+            if let Some(vf) = *slot
+                && vf.gfid == gfid
+            {
+                *slot = None;
+                return NvStatus::OK;
             }
         }
         NvStatus(0x57)

@@ -16,7 +16,7 @@ use nv_rs_core::uvm::va_space::{
     RmUserObject, Vma,
 };
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32;
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
     fn nv_rs_uvm_cpu_to_phys(cpu_ptr: *mut c_void) -> u64;
@@ -1301,7 +1301,7 @@ impl FaultPageMapper for ManagedFaultMapper {
 ///
 /// # Safety
 /// Caller holds `nv_rs_uvm_lock`; `pages_mapped_out` and `replays_out` are optional writable pointers.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
     pages_mapped_out: *mut u32,
     replays_out: *mut u32,
@@ -1309,68 +1309,72 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
     cancelled_inst_ptr_out: *mut u64,
     cancelled_va_out: *mut u64,
 ) -> u32 {
-    if !cancelled_gpu_id_out.is_null() {
-        ptr::write(cancelled_gpu_id_out, 0);
-    }
-    if !cancelled_inst_ptr_out.is_null() {
-        ptr::write(cancelled_inst_ptr_out, 0);
-    }
-    if !cancelled_va_out.is_null() {
-        ptr::write(cancelled_va_out, 0);
-    }
-    let mut mapper = ManagedFaultMapper;
-    if let Some((summary, cancelled_gpu_id)) = rmapi_node::service_replayable_faults(&mut mapper) {
-        if !pages_mapped_out.is_null() {
-            ptr::write(pages_mapped_out, summary.pages_mapped);
+    unsafe {
+        if !cancelled_gpu_id_out.is_null() {
+            ptr::write(cancelled_gpu_id_out, 0);
         }
-        if !replays_out.is_null() {
-            ptr::write(
-                replays_out,
-                u32::from(
-                    summary.replay_issued != nv_rs_core::uvm::replayable_faults::ReplayType::None,
-                ),
-            );
+        if !cancelled_inst_ptr_out.is_null() {
+            ptr::write(cancelled_inst_ptr_out, 0);
         }
-        if let Some(fatal) = summary.first_cancelled {
-            if !cancelled_gpu_id_out.is_null() {
-                ptr::write(cancelled_gpu_id_out, cancelled_gpu_id);
-            }
-            if !cancelled_inst_ptr_out.is_null() {
-                ptr::write(cancelled_inst_ptr_out, fatal.inst_ptr);
-            }
-            if !cancelled_va_out.is_null() {
-                ptr::write(cancelled_va_out, fatal.page_va);
-            }
+        if !cancelled_va_out.is_null() {
+            ptr::write(cancelled_va_out, 0);
         }
-        summary.raw_fetched
-    } else {
-        0
+        let mut mapper = ManagedFaultMapper;
+        if let Some((summary, cancelled_gpu_id)) = rmapi_node::service_replayable_faults(&mut mapper) {
+            if !pages_mapped_out.is_null() {
+                ptr::write(pages_mapped_out, summary.pages_mapped);
+            }
+            if !replays_out.is_null() {
+                ptr::write(
+                    replays_out,
+                    u32::from(
+                        summary.replay_issued != nv_rs_core::uvm::replayable_faults::ReplayType::None,
+                    ),
+                );
+            }
+            if let Some(fatal) = summary.first_cancelled {
+                if !cancelled_gpu_id_out.is_null() {
+                    ptr::write(cancelled_gpu_id_out, cancelled_gpu_id);
+                }
+                if !cancelled_inst_ptr_out.is_null() {
+                    ptr::write(cancelled_inst_ptr_out, fatal.inst_ptr);
+                }
+                if !cancelled_va_out.is_null() {
+                    ptr::write(cancelled_va_out, fatal.page_va);
+                }
+            }
+            summary.raw_fetched
+        } else {
+            0
+        }
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_uvm_file_size() -> usize {
     mem::size_of::<UvmFile>()
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_uvm_file_align() -> usize {
     mem::align_of::<UvmFile>()
 }
 
 /// # Safety
 /// `file` is exclusive writable storage of `nv_rs_uvm_file_size()` bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
-    if !valid(file) {
-        return EINVAL;
+    unsafe {
+        if !valid(file) {
+            return EINVAL;
+        }
+        let src = ptr::addr_of!(EMPTY).cast::<mem::MaybeUninit<u8>>();
+        let dst = file.cast::<mem::MaybeUninit<u8>>();
+        for i in 0..mem::size_of::<UvmFile>() {
+            ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
+        }
+        0
     }
-    let src = ptr::addr_of!(EMPTY).cast::<mem::MaybeUninit<u8>>();
-    let dst = file.cast::<mem::MaybeUninit<u8>>();
-    for i in 0..mem::size_of::<UvmFile>() {
-        ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
-    }
-    0
 }
 
 /// Returns 0 and writes `size` for a known UVM ioctl, 1 for `UVM_DEINITIALIZE` (no copy),
@@ -1378,28 +1382,30 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
 ///
 /// # Safety
 /// `size` is writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) -> i32 {
-    if size.is_null() {
-        return EINVAL;
-    }
-    if command == ioctl::UVM_DEINITIALIZE {
-        ptr::write(size, 0);
-        return 1;
-    }
-    match ioctl::route_of(command) {
-        Some(route) => {
-            ptr::write(size, route.size);
-            0
+    unsafe {
+        if size.is_null() {
+            return EINVAL;
         }
-        None => ENOSYS,
+        if command == ioctl::UVM_DEINITIALIZE {
+            ptr::write(size, 0);
+            return 1;
+        }
+        match ioctl::route_of(command) {
+            Some(route) => {
+                ptr::write(size, route.size);
+                0
+            }
+            None => ENOSYS,
+        }
     }
 }
 
 /// # Safety
 /// `file` was initialized; `block` holds `length` bytes; `mm_other` is either null or
 /// another initialized `UvmFile` distinct from `file`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
     file: *mut UvmFile,
     command: u32,
@@ -1408,55 +1414,59 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
     mm_same: bool,
     mm_other: *mut UvmFile,
 ) -> i32 {
-    if !valid(file) || (block.is_null() && length != 0) {
-        return EINVAL;
+    unsafe {
+        if !valid(file) || (block.is_null() && length != 0) {
+            return EINVAL;
+        }
+        let slice = if length == 0 {
+            &mut []
+        } else {
+            slice::from_raw_parts_mut(block, length)
+        };
+        let other = if !mm_other.is_null() && valid(mm_other) && mm_other != file {
+            Some(&mut *mm_other)
+        } else {
+            None
+        };
+        let mut backend = KernelUvmBackend;
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+        let rc = match (&mut *file).ioctl(
+            &Environment::PROPRIETARY_BUILD,
+            &mut backend,
+            command,
+            slice,
+            mm_same,
+            other,
+        ) {
+            Ok(rc) => rc,
+            Err(_) => EOPNOTSUPP,
+        };
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+        rc
     }
-    let slice = if length == 0 {
-        &mut []
-    } else {
-        slice::from_raw_parts_mut(block, length)
-    };
-    let other = if !mm_other.is_null() && valid(mm_other) && mm_other != file {
-        Some(&mut *mm_other)
-    } else {
-        None
-    };
-    let mut backend = KernelUvmBackend;
-    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
-    let rc = match (&mut *file).ioctl(
-        &Environment::PROPRIETARY_BUILD,
-        &mut backend,
-        command,
-        slice,
-        mm_same,
-        other,
-    ) {
-        Ok(rc) => rc,
-        Err(_) => EOPNOTSUPP,
-    };
-    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
-    rc
 }
 
 /// # Safety
 /// `offset` is writable.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_route_status_offset(command: u32, offset: *mut usize) -> i32 {
-    if offset.is_null() {
-        return EINVAL;
-    }
-    match ioctl::route_of(command) {
-        Some(route) => {
-            ptr::write(offset, route.status);
-            0
+    unsafe {
+        if offset.is_null() {
+            return EINVAL;
         }
-        None => ENOSYS,
+        match ioctl::route_of(command) {
+            Some(route) => {
+                ptr::write(offset, route.status);
+                0
+            }
+            None => ENOSYS,
+        }
     }
 }
 
 /// # Safety
 /// `file` was initialized; `vma` is the kernel `struct vm_area_struct *`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
     file: *mut UvmFile,
     vma: *mut c_void,
@@ -1466,78 +1476,86 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
     shared_rw: bool,
     same_mm: bool,
 ) -> i32 {
-    if !valid(file) || vma.is_null() {
-        return EINVAL;
+    unsafe {
+        if !valid(file) || vma.is_null() {
+            return EINVAL;
+        }
+        *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = vma;
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+        let mut backend = KernelUvmBackend;
+        let desc = Vma {
+            start,
+            end,
+            offset,
+            shared_rw,
+            same_mm,
+        };
+        let rc = match (&mut *file).mmap(&Environment::PROPRIETARY_BUILD, &mut backend, &desc) {
+            Ok(rc) => rc,
+            Err(_) => EOPNOTSUPP,
+        };
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+        *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = ptr::null_mut();
+        rc
     }
-    *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = vma;
-    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
-    let mut backend = KernelUvmBackend;
-    let desc = Vma {
-        start,
-        end,
-        offset,
-        shared_rw,
-        same_mm,
-    };
-    let rc = match (&mut *file).mmap(&Environment::PROPRIETARY_BUILD, &mut backend, &desc) {
-        Ok(rc) => rc,
-        Err(_) => EOPNOTSUPP,
-    };
-    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
-    *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = ptr::null_mut();
-    rc
 }
 
 /// # Safety
 /// `file` was initialized.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u64) {
-    if !valid(file) {
-        return;
+    unsafe {
+        if !valid(file) {
+            return;
+        }
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+        let mut backend = KernelUvmBackend;
+        (&mut *file).vma_closed(&mut backend, start);
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
-    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
-    let mut backend = KernelUvmBackend;
-    (&mut *file).vma_closed(&mut backend, start);
-    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
 }
 
 /// # Safety
 /// `file` was initialized.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
-    if !valid(file) {
-        return;
+    unsafe {
+        if !valid(file) {
+            return;
+        }
+        let owner = file as usize;
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner;
+        let mut backend = KernelUvmBackend;
+        let _ = (&mut *file).release(&mut backend);
+        (&mut *ptr::addr_of_mut!(SEM_POOLS)).free_all_for_owner(owner);
+        free_managed_ranges_for_owner(owner);
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
-    let owner = file as usize;
-    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner;
-    let mut backend = KernelUvmBackend;
-    let _ = (&mut *file).release(&mut backend);
-    (&mut *ptr::addr_of_mut!(SEM_POOLS)).free_all_for_owner(owner);
-    free_managed_ranges_for_owner(owner);
-    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
 }
 
 /// Releases all dynamically allocated UVM kernel slabs on module unload.
 ///
 /// # Safety
 /// Caller holds `nv_rs_uvm_lock` after deregistering `/dev/nvidia-rs-uvm` and stopping fault polling.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
-    let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
-    for slot in ranges.iter_mut() {
-        free_managed_range_slot(slot);
-    }
-    ranges.clear_and_free();
-
-    (&mut *ptr::addr_of_mut!(SEM_POOLS)).destroy_all();
-
-    let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
-    for tree in trees.iter_mut() {
-        if tree.active {
-            tree.destroy();
-        } else {
-            tree.pages.clear_and_free();
+    unsafe {
+        let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
+        for slot in ranges.iter_mut() {
+            free_managed_range_slot(slot);
         }
+        ranges.clear_and_free();
+
+        (&mut *ptr::addr_of_mut!(SEM_POOLS)).destroy_all();
+
+        let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+        for tree in trees.iter_mut() {
+            if tree.active {
+                tree.destroy();
+            } else {
+                tree.pages.clear_and_free();
+            }
+        }
+        trees.clear_and_free();
     }
-    trees.clear_and_free();
 }

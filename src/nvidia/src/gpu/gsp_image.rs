@@ -565,12 +565,12 @@ impl<'a> GspFirmware<'a> {
                 continue;
             }
             let sh_name = u32_le(self.bytes, hdr);
-            if let Some(sec_name) = self.section_name(sh_name) {
-                if bytes_eq(sec_name, target) {
-                    let off = u64_le(self.bytes, hdr + 24) as usize;
-                    let sz = u64_le(self.bytes, hdr + 32) as usize;
-                    return Some(&self.bytes[off..off + sz]);
-                }
+            if let Some(sec_name) = self.section_name(sh_name)
+                && bytes_eq(sec_name, target)
+            {
+                let off = u64_le(self.bytes, hdr + 24) as usize;
+                let sz = u64_le(self.bytes, hdr + 32) as usize;
+                return Some(&self.bytes[off..off + sz]);
             }
         }
         None
