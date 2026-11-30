@@ -281,6 +281,12 @@ pub trait R620QueueMemory {
     fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), NvStatus>;
 }
 
+/// An unencrypted message received from the shared firmware status queue.
+pub enum R620Incoming<'a> {
+    Rm(RpcHeader, &'a [u8]),
+    Gmc(super::gsp_rpc::GmcApiHeader, &'a [u8]),
+}
+
 impl R620LinkedQueues {
     /// Sends one unencrypted RM RPC on the queues linked during cold boot.
     pub fn submit_rm_rpc(
@@ -297,31 +303,60 @@ impl R620LinkedQueues {
         self.submit_frame(io, memory, &frame[..total], retry)
     }
 
-    /// Collects one RM reply or event and returns the payload in caller storage.
-    pub fn receive_rm_rpc<'a>(
+    /// Collects a reply or event of either supported type into caller storage.
+    pub fn receive_status<'a>(
         &mut self,
         io: &mut impl RegisterIo,
         memory: &mut impl R620QueueMemory,
         frame: &'a mut [u8],
         retry: impl FnMut() -> bool,
-    ) -> Result<(RpcHeader, &'a [u8]), NvStatus> {
-        let (first, pages, packet) = self.wait_status_frame(
-            io,
-            memory,
-            frame,
-            super::gsp_rpc::rm_rpc_620_frame_size,
-            retry,
-        )?;
-        let (kind, header, payload) =
-            unpack_message_620(packet, false).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        if kind != NVDM_TYPE_RM_RPC
-            || super::gsp_rpc::rm_rpc_620_frame_size(packet) != Ok(packet.len())
-            || header.length as usize != packet.len() - MSG_ELEM_HDR_620_NO_ENC
-        {
-            return Err(NvStatus::INVALID_ARGUMENT);
+    ) -> Result<R620Incoming<'a>, NvStatus> {
+        use super::gsp_rpc::{unencrypted_620_prefix, unpack_gmcapi_620, NVDM_TYPE_GMCAPI};
+        let (first, pages, packet) = self.wait_status_frame(io, memory, frame, retry)?;
+        let invalid = NvStatus::INVALID_ARGUMENT;
+        let (bytes, kind, seen) = unencrypted_620_prefix(packet).map_err(|_| invalid)?;
+        if bytes != packet.len() || seen {
+            return Err(invalid);
         }
+        let incoming = if kind == NVDM_TYPE_GMCAPI {
+            let (header, payload) = unpack_gmcapi_620(packet).map_err(|_| invalid)?;
+            R620Incoming::Gmc(header, payload)
+        } else {
+            let (_, header, payload) = unpack_message_620(packet, false).map_err(|_| invalid)?;
+            if header.length as usize != packet.len() - MSG_ELEM_HDR_620_NO_ENC {
+                return Err(invalid);
+            }
+            R620Incoming::Rm(header, payload)
+        };
         self.mark_status_consumed(io, memory, first, pages)?;
-        Ok((header, payload))
+        Ok(incoming)
+    }
+
+    /// Delivers intervening firmware messages while waiting for this RM reply.
+    /// The matched payload remains at `MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES`.
+    pub fn wait_rm_reply<I: RegisterIo>(
+        &mut self,
+        io: &mut I,
+        memory: &mut impl R620QueueMemory,
+        frame: &mut [u8],
+        request: &RpcHeader,
+        mut dispatch: impl FnMut(&mut I, R620Incoming<'_>) -> Result<(), NvStatus>,
+        mut retry: impl FnMut() -> bool,
+    ) -> Result<(RpcHeader, usize), NvStatus> {
+        loop {
+            match self.receive_status(io, memory, frame, &mut retry)? {
+                R620Incoming::Rm(header, payload)
+                    if header.function == request.function
+                        && header.sequence == request.sequence =>
+                {
+                    return Ok((header, payload.len()));
+                }
+                incoming => dispatch(io, incoming)?,
+            }
+            if !retry() {
+                return Err(NvStatus(0x65));
+            }
+        }
     }
 
     fn wait_status_frame<'a>(
@@ -329,31 +364,42 @@ impl R620LinkedQueues {
         io: &mut impl RegisterIo,
         memory: &mut impl R620QueueMemory,
         frame: &'a mut [u8],
-        decode_size: impl FnOnce(&[u8]) -> Result<usize, Error>,
         mut retry: impl FnMut() -> bool,
     ) -> Result<(usize, u32, &'a [u8]), NvStatus> {
         let invalid = NvStatus::INVALID_ARGUMENT;
-        while self.status_pending(io)? == 0 {
-            if !retry() {
-                return Err(NvStatus(0x65));
+        let mut stale = 0;
+        let (first, pages, total) = loop {
+            while self.status_pending(io)? == 0 {
+                if !retry() {
+                    return Err(NvStatus(0x65));
+                }
             }
-        }
-        let first = self.status_slot(0).ok_or(invalid)?;
-        let prefix = frame.get_mut(..MSG_ELEM_HDR_620_NO_ENC).ok_or(invalid)?;
-        memory.read(first, prefix)?;
-        let total = decode_size(prefix).map_err(|_| invalid)?;
-        let pages = total.div_ceil(MSG_PAGE_BYTES) as u32;
-        if pages > self.rx_slots {
-            return Err(invalid);
-        }
+            let first = self.status_slot(0).ok_or(invalid)?;
+            let prefix = frame.get_mut(..MSG_ELEM_HDR_620_NO_ENC).ok_or(invalid)?;
+            memory.read(first, prefix)?;
+            let (total, _, seen) =
+                super::gsp_rpc::unencrypted_620_prefix(prefix).map_err(|_| invalid)?;
+            let pages = total.div_ceil(MSG_PAGE_BYTES) as u32;
+            if pages > self.rx_slots {
+                return Err(invalid);
+            }
+            while self.status_pending(io)? < pages {
+                if !retry() {
+                    return Err(NvStatus(0x65));
+                }
+            }
+            if !seen {
+                break (first, pages, total);
+            }
+            if stale == 16 {
+                return Err(invalid);
+            }
+            self.consume(io, pages)?;
+            stale += 1;
+        };
         let packet = frame
             .get_mut(..total)
             .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?;
-        while self.status_pending(io)? < pages {
-            if !retry() {
-                return Err(NvStatus(0x65));
-            }
-        }
         for (index, page) in packet.chunks_mut(MSG_PAGE_BYTES).enumerate() {
             memory.read(self.status_slot(index as u32).ok_or(invalid)?, page)?;
         }
@@ -382,7 +428,7 @@ impl R620LinkedQueues {
         sequence: u64,
         mut retry: impl FnMut() -> bool,
     ) -> Result<usize, NvStatus> {
-        use super::gsp_rpc::{gmcapi_620_frame_size, gmcapi_cmd, unpack_gmcapi_620, GmcApiHeader};
+        use super::gsp_rpc::{gmcapi_cmd, GmcApiHeader};
         const RESPONSE_CAPACITY: u32 = 48 * 1024;
         let invalid = NvStatus::INVALID_ARGUMENT;
         if frame.len()
@@ -401,11 +447,11 @@ impl R620LinkedQueues {
         );
         self.submit_gmcapi(io, memory, frame, header, system_info, &mut retry)?;
 
-        let (first, pages, packet) =
-            self.wait_status_frame(io, memory, frame, gmcapi_620_frame_size, retry)?;
-        let (response, payload) = unpack_gmcapi_620(packet).map_err(|_| invalid)?;
+        let R620Incoming::Gmc(response, payload) = self.receive_status(io, memory, frame, retry)?
+        else {
+            return Err(invalid);
+        };
         let response_len = payload.len();
-        self.mark_status_consumed(io, memory, first, pages)?;
         if !response.is_response()
             || response.command_id() != header.command_id()
             || response.sequence != sequence

@@ -1000,7 +1000,9 @@ fn test_r620_init_exchange(
         gsp_rpc::{
             gmcapi_cmd, pack_gmcapi_620, pack_message_620, unpack_gmcapi_620, unpack_message_620,
             AllocRootPayload, GmcApiHeader, RpcHeader, ALLOC_ROOT_PAYLOAD_BYTES, NVDM_TYPE_RM_RPC,
+            MCTP_MAGIC_SEEN,
         },
+        gsp_transport::R620Incoming,
     };
 
     struct FirmwareRegisters {
@@ -1032,7 +1034,7 @@ fn test_r620_init_exchange(
                 (0x110c04, 8) => 1,
                 (0x110c04, 15) => 2,
                 (0x110c80, 7) => 1,
-                (0x110c80, 14) => 2,
+                (0x110c80, 14 | 16 | 17) => 4,
                 (0x110040, 9) => 0,
                 (0x110040, 10) => 1 << 31,
                 (0x118128, 12) => 1,
@@ -1053,7 +1055,9 @@ fn test_r620_init_exchange(
                 | (0x110084, 0x197, 10)
                 | (0x110100, 2, 11) | (0x840100, 2, 12) => self.state += 1,
                 (0x110c00, 2, 8) => self.state = 14,
-                (0x110c84, 2, 14) => self.state = 15,
+                (0x110c84, 2, 14) => self.state = 16,
+                (0x110c84, 3, 16) => self.state = 17,
+                (0x110c84, 4, 17) => self.state = 15,
                 (0x110c00, 3, 15) => self.state = 9,
                 (0x110040, low, 2) if low == self.libos as u32 => {}
                 (0x110044, high, 2) if high == (self.libos >> 32) as u32 => self.state = 3,
@@ -1154,10 +1158,18 @@ fn test_r620_init_exchange(
         let request = RpcHeader::request(func::ALLOC_ROOT, ALLOC_ROOT_PAYLOAD_BYTES as u32, 18, 0);
         let mut response = request;
         response.rpc_result = 0;
+        let event = GmcApiHeader::request(gmcapi_cmd::GSP_RESUME_DONE, 8, 31, 0);
+        let event_flags = 1u64.to_le_bytes();
+        let event_bytes = pack_gmcapi_620(frame, event, &event_flags).map_err(|_| -22)?;
+        unsafe { dma.write_backing(&shared.backing, status_slot + 2 * MSG_PAGE_BYTES as u64, &frame[..event_bytes]) }
+            .map_err(|err| err.0)?;
+        frame[..4].copy_from_slice(&MCTP_MAGIC_SEEN.to_le_bytes());
+        unsafe { dma.write_backing(&shared.backing, status_slot + MSG_PAGE_BYTES as u64, &frame[..event_bytes]) }
+            .map_err(|err| err.0)?;
         let (response_bytes, _) = pack_message_620(
             frame, NVDM_TYPE_RM_RPC, &response, &payload, false, None,
         ).map_err(|_| -22)?;
-        unsafe { dma.write_backing(&shared.backing, status_slot + MSG_PAGE_BYTES as u64, &frame[..response_bytes]) }
+        unsafe { dma.write_backing(&shared.backing, status_slot + 3 * MSG_PAGE_BYTES as u64, &frame[..response_bytes]) }
             .map_err(|err| err.0)?;
         let mut memory = LinuxR620Queue { dma, buffer: shared };
         queues.submit_rm_rpc(&mut regs, &mut memory, frame, &request, &payload, || false)
@@ -1169,9 +1181,24 @@ fn test_r620_init_exchange(
             return Err(-5);
         }
         let mut memory = LinuxR620Queue { dma, buffer: shared };
-        let (header, received) = queues.receive_rm_rpc(&mut regs, &mut memory, frame, || false)
-            .map_err(status_errno)?;
-        if header != response || !matches_payload(received) {
+        let mut dispatched = false;
+        let mut polls = [true, false].into_iter();
+        let (header, received_bytes) = queues.wait_rm_reply(
+            &mut regs, &mut memory, frame, &request,
+            |_, incoming| {
+                let R620Incoming::Gmc(header, bytes) = incoming else {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                };
+                if dispatched || header != event || bytes != event_flags {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                dispatched = true;
+                Ok(())
+            },
+            || polls.next().unwrap_or(false),
+        ).map_err(status_errno)?;
+        let received = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+        if !dispatched || header != response || !matches_payload(&frame[received..received + received_bytes]) {
             return Err(-5);
         }
         queues.submit_normal_suspend(&mut regs, &mut memory, frame, 19, || false)

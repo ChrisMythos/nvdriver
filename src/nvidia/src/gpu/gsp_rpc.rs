@@ -529,43 +529,45 @@ pub fn pack_gmcapi_620(
 /// Reads the advertised size from the first queue page, before collecting any
 /// remaining pages. The queue tag and both lengths must describe GMCAPI.
 pub fn gmcapi_620_frame_size(first_page: &[u8]) -> Result<usize, Error> {
-    unencrypted_620_frame_size(first_page, NVDM_TYPE_GMCAPI, GMCAPI_HEADER_BYTES)
+    let (bytes, kind, seen) = unencrypted_620_prefix(first_page)?;
+    if seen {
+        return Err(Error::StaleMessage);
+    }
+    if kind != NVDM_TYPE_GMCAPI {
+        return Err(Error::BadSignature);
+    }
+    Ok(bytes)
 }
 
-/// Reads the unencrypted RM RPC extent before fetching the complete message.
-pub fn rm_rpc_620_frame_size(first_page: &[u8]) -> Result<usize, Error> {
-    unencrypted_620_frame_size(first_page, NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES)
-}
-
-fn unencrypted_620_frame_size(
-    first_page: &[u8],
-    expected_type: u8,
-    header_bytes: usize,
-) -> Result<usize, Error> {
+/// Returns the record length, NVDM type, and whether it was already seen.
+pub(super) fn unencrypted_620_prefix(first_page: &[u8]) -> Result<(usize, u8, bool), Error> {
     let prefix = first_page
         .get(..MSG_ELEM_HDR_620_NO_ENC)
         .ok_or(Error::BufferTooSmall)?;
     let [magic, total, mctp, nvdm, size, _] =
         core::array::from_fn(|i| u32::from_le_bytes(prefix.as_chunks::<4>().0[i]));
-    if magic == MCTP_MAGIC_SEEN {
-        return Err(Error::StaleMessage);
-    }
-    if magic != MCTP_MAGIC
+    let seen = magic == MCTP_MAGIC_SEEN;
+    if (!seen && magic != MCTP_MAGIC)
         || nvdm_header_vendor_id(nvdm) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16
-        || nvdm_header_type(nvdm) != expected_type
     {
         return Err(Error::BadSignature);
     }
     if mctp_header_version(mctp) != MCTP_HEADER_VERSION_1 as u8 {
         return Err(Error::BadVersion);
     }
+    let kind = nvdm_header_type(nvdm);
+    let header_bytes = match kind {
+        NVDM_TYPE_RM_RPC => RPC_HEADER_BYTES,
+        NVDM_TYPE_GMCAPI => GMCAPI_HEADER_BYTES,
+        _ => return Err(Error::BadSignature),
+    };
     let total = total as usize;
     if !(MSG_ELEM_HDR_620_NO_ENC + header_bytes..=16 * MSG_PAGE_BYTES).contains(&total)
         || total - MSG_ELEM_HDR_620_NO_ENC != size as usize
     {
         return Err(Error::BadLength);
     }
-    Ok(total)
+    Ok((total, kind, seen))
 }
 
 pub fn unpack_gmcapi_620(frame: &[u8]) -> Result<(GmcApiHeader, &[u8]), Error> {
