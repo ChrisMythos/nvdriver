@@ -34,7 +34,10 @@ mkdir -p "$output"
 output=$(realpath "$output")
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
-rustc=$(rustup which rustc)
+# Arch's IBT-enabled kernel requires the nightly codegen flags selected by utils.mk.
+toolchain=nightly-2026-11-29
+rustup toolchain install "$toolchain" --profile minimal --target x86_64-unknown-none
+rustc=$(rustup which --toolchain "$toolchain" rustc)
 # Rebuild Rust objects if this checkout previously used the default compiler.
 make -C src/nvidia clean
 make -j"$(nproc)" VGX_BUILD= VGX_KVM_BUILD= VGX_DEVICE_VM_BUILD= RUSTC="$rustc" CONFIG_DEBUG_INFO_BTF_MODULES= \
