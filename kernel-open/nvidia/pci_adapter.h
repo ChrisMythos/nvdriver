@@ -34,6 +34,9 @@ int nv_rs_pci_negotiate_dma(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_dma_acquire(struct nv_rs_pci *pci, unsigned int bits);
 void nv_rs_pci_dma_release(struct nv_rs_pci *pci);
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
+/* After device engines have stopped, verify bus mastering off and wait for
+ * PCIe transactions. Caller prevents other users from starting DMA. */
+int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci);
 /* Process-context metadata lookup only; acquires/releases the target PCI ref.
  * Inputs stay wide until validated, before PCI_DEVFN can truncate them. */
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,

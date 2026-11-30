@@ -129,6 +129,9 @@ unsafe extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_quiesce_dma(pci: *mut c_void) -> i32;
+    #[cfg(nv_rs_edu_guest)]
+    fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
     fn nv_rs_dyn_bar1_p2p() -> bool;
@@ -542,6 +545,34 @@ impl R620PreparedDma {
         self.stop_phase = AdaStopPhase::Stopped;
         Ok(())
     }
+
+    /// The firmware has completed normal stop. Keep mappings pinned until
+    /// the PCI adapter confirms that the device can no longer initiate DMA.
+    #[cfg_attr(not(nv_rs_edu_guest), allow(dead_code))]
+    fn confirm_stopped_dma(&mut self, quiesce_pci: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
+        if self.stop_phase != AdaStopPhase::Stopped {
+            return Err(-16);
+        }
+        if self.dma_exposed {
+            quiesce_pci()?;
+            self.dma_exposed = false;
+        }
+        Ok(())
+    }
+}
+
+/// Retires a stopped runtime under the same per-GPU lock used to publish it.
+#[cfg_attr(not(nv_rs_edu_guest), allow(dead_code))]
+#[inline(never)]
+fn retire_stopped_r620(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    let mut raw = unsafe { lease.software_allocation(guard, &R620_OWNER_OPS) }?
+        .cast::<R620PreparedDma>();
+    let owner = unsafe { raw.as_mut() };
+    owner.confirm_stopped_dma(|| {
+        let status = unsafe { nv_rs_pci_quiesce_dma(lease.pci_token()) };
+        if status == 0 { Ok(()) } else { Err(status) }
+    })?;
+    unsafe { lease.close_software(guard, &R620_OWNER_OPS) }
 }
 
 /// Attaches the DMA owner before any firmware command can publish an address.
@@ -1103,8 +1134,27 @@ pub(crate) unsafe fn test_r620_queue_dma(lease: &GpuLease) -> Result<(), i32> {
             if retained != stored || retained.as_ref().linked.is_some() == fail_after_dma {
                 return Err(-5);
             }
-            retained.as_mut().dma_exposed = false;
-            let close = lease.close_software(&mut guard, &R620_OWNER_OPS);
+            let close = if fail_after_dma {
+                if retire_stopped_r620(lease, &mut guard) != Err(-16) {
+                    return Err(-5);
+                }
+                // This failure involved only fake MMIO, so the EDU function
+                // never learned a firmware DMA address.
+                retained.as_mut().dma_exposed = false;
+                lease.close_software(&mut guard, &R620_OWNER_OPS)
+            } else {
+                if retained.as_mut().confirm_stopped_dma(|| Err(-110)) != Err(-110)
+                    || lease.close_software(&mut guard, &R620_OWNER_OPS) != Err(-16)
+                {
+                    return Err(-5);
+                }
+                // Exercise the PCI adapter against real guest config space.
+                let status = nv_rs_pci_bus_master(pci, true);
+                if status != 0 {
+                    return Err(status);
+                }
+                retire_stopped_r620(lease, &mut guard)
+            };
             result.and(close)?;
             if lease.software_allocation(&mut guard, &R620_OWNER_OPS) != Err(-2) {
                 return Err(-5);
