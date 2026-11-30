@@ -11,13 +11,13 @@ use crate::gpu::gsp_boot::{
     init_wpr_meta_tu102, Gh100WprInputs, GspBootstrapClass, GspFirmwareChipFamily, GspFwWprMeta,
     GspRadix3Layout, GspRiscvBootstrapArgs, Tu102WprInputs,
 };
-use crate::gpu::gsp_image::{GspFirmware, EXPECTED_FW_VERSION};
+use crate::gpu::gsp_image::{expected_fw_version, GspFirmware};
 use crate::gpu::gsp_rpc::{
     cmdq_head_reg, event, func, msgq_head_reg, pack_message, pack_message_620, unpack_message,
     unpack_message_620, BootPhase, ContinuationAssembler, ContinuationSplitter, Error,
-    GspPostNocatRecord, RpcHeader, MSG_ELEM_HDR_620_NO_ENC, MSG_ELEM_HEADER_BYTES, MSG_PAGE_BYTES,
-    NVDM_TYPE_RM_RPC, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0, NV_PGSP_QUEUE_HEAD_0,
-    RPC_HEADER_BYTES,
+    GspAbiVersion, GspPostNocatRecord, RpcHeader, MSG_ELEM_HDR_620_NO_ENC, MSG_ELEM_HEADER_BYTES,
+    MSG_PAGE_BYTES, NVDM_TYPE_RM_RPC, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
+    NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES,
 };
 use crate::gpu::gsp_sequencer::{execute_rpc_sequencer, SequencerHost};
 use crate::gpu::registers::RegisterIo;
@@ -483,6 +483,7 @@ pub fn dispatch_sequencer_event(
 /// Configuration for [`prepare_gsp_boot`] / [`execute_gsp_boot`] / [`boot_gsp_rm`].
 #[derive(Clone, Copy, Debug)]
 pub struct GspBootConfig {
+    pub abi: GspAbiVersion,
     pub boot_id: BootId,
     pub fb_size: u64,
     pub wpr_meta_dma: u64,
@@ -516,7 +517,7 @@ pub struct GspBootOutcome {
     pub init_done_received: bool,
 }
 
-/// Validates the GSP-RM ELF64 image (`.fwversion == "580.178.04"`, `.fwimage`, per-chip
+/// Validates the GSP-RM ELF64 image (selected ABI version, `.fwimage`, per-chip
 /// `.fwsignature_*`), computes [`GspRadix3Layout`], and writes the architecture-exact 256-byte
 /// [`GspFwWprMeta`] into `wpr_meta_out`.
 #[inline(never)]
@@ -534,13 +535,17 @@ pub fn prepare_gsp_boot(
         return Err(NvStatus::NOT_SUPPORTED);
     }
     let fw = GspFirmware::parse(fw_bytes).map_err(|_| NvStatus(0x25))?;
-    if !fw.validate_version(EXPECTED_FW_VERSION) {
+    if !fw.validate_version(expected_fw_version(cfg.abi)) {
         return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
     }
     let fwimage = fw.fwimage().ok_or(NvStatus(0x25))?;
     let signature = fw
         .signature_for(&profile, cfg.confidential_compute)
         .ok_or(NvStatus(0x25))?;
+    // The firmware page tables and executable bootloader have different contents.
+    if cfg.radix3_elf_dma == cfg.bootloader_dma {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
     let fwimage_bytes = fwimage.len() as u64;
     let signature_bytes = signature.len() as u64;
     let radix3 = GspRadix3Layout::compute(fwimage_bytes).ok_or(NvStatus(0x5b))?;
@@ -729,7 +734,7 @@ pub fn execute_gsp_boot<H: SequencerHost>(
     })
 }
 
-/// Full end-to-end GSP-RM boot pipeline: validates ELF + `"580.178.04"` version, builds
+/// Full end-to-end GSP-RM boot pipeline: validates the ELF and selected firmware version, builds
 /// `GspRadix3Layout` and architecture-exact `GspFwWprMeta`, writes BAR0 boot handoff registers,
 /// runs the `GSP_RUN_CPU_SEQUENCER` + `GSP_INIT_DONE` RPC loop, and advances to `BootPhase::Ready`.
 #[inline(never)]
@@ -1085,6 +1090,7 @@ mod tests {
 
         let wpr_dma = 0x0000_0001_2345_6000u64;
         let cfg = GspBootConfig {
+            abi: GspAbiVersion::R580,
             boot_id,
             fb_size,
             wpr_meta_dma: wpr_dma,
@@ -1247,6 +1253,7 @@ mod tests {
 
         // Pre-GSP Volta GV100 rejected with NOT_SUPPORTED
         let gv100_cfg = GspBootConfig {
+            abi: GspAbiVersion::R580,
             boot_id: BootId::from_pmc_boot(0x1400_00a1, 0x1401_0000),
             fb_size: 16 << 30,
             wpr_meta_dma: 0x1000_0000,
@@ -1271,6 +1278,30 @@ mod tests {
                 &mut scratch
             ),
             Err(NvStatus::NOT_SUPPORTED)
+        );
+
+        let ada_r620_cfg = GspBootConfig {
+            abi: GspAbiVersion::R620,
+            boot_id: BootId::from_pmc_boot(0x1970_00a1, 0x1970_0000),
+            ..gv100_cfg
+        };
+        let elf_r620 = build_sim_gsp_elf(b"620.70.06\0", ".fwsignature_ad10x", 0x4000);
+        assert!(prepare_gsp_boot(&elf_r620, &ada_r620_cfg, &mut wpr_meta).is_ok());
+        let wrong_abi = GspBootConfig {
+            abi: GspAbiVersion::R580,
+            ..ada_r620_cfg
+        };
+        assert_eq!(
+            prepare_gsp_boot(&elf_r620, &wrong_abi, &mut wpr_meta),
+            Err(NvStatus(0x25))
+        );
+        let aliased_bootloader = GspBootConfig {
+            bootloader_dma: ada_r620_cfg.radix3_elf_dma,
+            ..ada_r620_cfg
+        };
+        assert_eq!(
+            prepare_gsp_boot(&elf_r620, &aliased_bootloader, &mut wpr_meta),
+            Err(NvStatus::INVALID_ARGUMENT)
         );
 
         // Wrong firmware version rejected with NV_ERR_INVALID_DATA (0x25)

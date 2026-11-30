@@ -166,8 +166,12 @@ struct LoadedGspFirmware {
 }
 
 impl LoadedGspFirmware {
-    unsafe fn request(pci: *mut c_void, family: GspFirmwareChipFamily) -> Result<Self, i32> {
-        let name = gsp_image::firmware_filename_cstr_for_abi(family, gsp_abi()).ok_or(-95)?;
+    unsafe fn request(
+        pci: *mut c_void,
+        family: GspFirmwareChipFamily,
+        abi: GspAbiVersion,
+    ) -> Result<Self, i32> {
+        let name = gsp_image::firmware_filename_cstr_for_abi(family, abi).ok_or(-95)?;
         let mut data = ptr::null();
         let mut size = 0usize;
         let mut handle = ptr::null_mut();
@@ -1152,7 +1156,7 @@ pub const fn is_gsp_rm_arch(boot_id: &BootId) -> bool {
 /// Executes the Turing–Blackwell GSP-RM firmware loader and boot handshake pipeline:
 /// 1. Resolves architecture family & firmware filename (`gsp_tu10x.bin` / `gsp_ga10x.bin`).
 /// 2. Requests firmware via the Linux `request_firmware` C bridge (outside the register lock).
-/// 3. Validates ELF64 sections & `"580.178.04"` `.fwversion`, computes `GspRadix3Layout`,
+/// 3. Validates ELF64 sections and the selected ABI’s `.fwversion`, computes `GspRadix3Layout`,
 ///    and builds architecture-exact 256-byte `GspFwWprMeta`.
 /// 4. Allocates DMA-coherent WPR2 metadata and `cmdq`/`msgq` page rings.
 /// 5. Writes `NV_PGSP_QUEUE_HEAD/TAIL` + `NV_PGSP_FALCON_MAILBOX0/1` and runs the
@@ -1180,7 +1184,8 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     }
 
     // Request firmware in sleepable process context before locking registers.
-    let loaded = match unsafe { LoadedGspFirmware::request(pci, fw_family) } {
+    let abi = gsp_abi();
+    let loaded = match unsafe { LoadedGspFirmware::request(pci, fw_family, abi) } {
         Ok(fw) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_GSP_FW_STATUS, fw.size as u32) };
             fw
@@ -1246,6 +1251,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             GSP_DEFAULT_FB_SIZE
         };
         let cfg = GspBootConfig {
+            abi,
             boot_id,
             fb_size,
             wpr_meta_dma: wpr_dma.mapping.address,
