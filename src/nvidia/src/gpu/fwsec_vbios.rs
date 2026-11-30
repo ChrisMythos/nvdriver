@@ -119,13 +119,20 @@ impl FwsecV3<'_> {
         if end > output.len() || signature_end > output.len() {
             return None;
         }
-        output.copy_from_slice(self.image);
+        for (dst, &src) in output.iter_mut().zip(self.image) {
+            *dst = core::hint::black_box(src);
+        }
         patch_fwsec_frts(
             &mut output[start..end],
             self.interface_offset as usize,
             frts_offset,
         )?;
-        output[signature_start..signature_end].copy_from_slice(signature);
+        for (dst, &src) in output[signature_start..signature_end]
+            .iter_mut()
+            .zip(signature)
+        {
+            *dst = core::hint::black_box(src);
+        }
         Some(())
     }
 }

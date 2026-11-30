@@ -19,6 +19,7 @@
 //! - `_nv054844rm`: `rpcMapMemoryDma` (`MAP_MEMORY_DMA` `0x0e`)
 //! - `_nv054924rm`: `UNLOADING_GUEST_DRIVER` v1 (`0x2f`)
 use crate::{
+    clock::LinuxClock,
     dma::LinuxDma,
     gpu::{GpuLease, LockedGpuRegisters},
 };
@@ -28,6 +29,7 @@ use nv_rs_core::{
     dma::{Backend, Backing, DeviceMapping},
     gpu::{
         chip_arch::{ArchFamily, BootId},
+        fwsec_vbios::{prepare_ada_fwsec, FwsecPrepareError, ADA_PROM_BYTES},
         gsp_boot::{
             init_ada_r620_wpr, read_ada_framebuffer_bounds, read_ada_vga_workspace, AdaWprFirmware,
             AdaWprPolicy, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout,
@@ -75,6 +77,7 @@ const NOTE_GSP_ADA_USABLE_FB_MB: u32 = 0x4753_0009;
 const NOTE_GSP_ADA_MMU_LOCK_START_PAGE: u32 = 0x4753_000a;
 const NOTE_GSP_ADA_VGA_WORKSPACE_PAGE: u32 = 0x4753_000b;
 const NOTE_GSP_ADA_FRTS_PAGE: u32 = 0x4753_000c;
+const NOTE_GSP_ADA_FWSEC_DMA: u32 = 0x4753_000d;
 const GSP_IMAGE_DMA_CHUNK: usize = 8 * 1024 * 1024;
 const GSP_IMAGE_DMA_SEGMENTS: usize = 8;
 
@@ -350,7 +353,7 @@ fn stage_r620_ada_wpr(
     lease: &GpuLease,
     dma: &mut LinuxDma,
     firmware: &AdaWprFirmware<'_>,
-) -> Result<DmaBuffer, i32> {
+) -> Result<(DmaBuffer, u64), i32> {
     let mut regs = unsafe { lease.lock_register_io() }?;
     let bounds = read_ada_framebuffer_bounds(&mut regs).map_err(status_errno)?;
     unsafe {
@@ -400,7 +403,7 @@ fn stage_r620_ada_wpr(
             (meta.frts_offset >> 12) as u32,
         );
     }
-    Ok(buffer)
+    Ok((buffer, meta.frts_offset))
 }
 
 #[inline(never)]
@@ -426,6 +429,52 @@ fn write_r620_wpr_and_verify(
             }
         }
         Ok(())
+    })();
+    let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
+    result
+}
+
+#[inline(never)]
+fn stage_r620_ada_fwsec(
+    lease: &GpuLease,
+    dma: &mut LinuxDma,
+    frts_offset: u64,
+) -> Result<(DmaBuffer, u32), i32> {
+    let scratch_bytes = 2 * ADA_PROM_BYTES;
+    let scratch = NonNull::new(unsafe { nv_rs_clock_store_alloc(scratch_bytes) }.cast::<u8>())
+        .ok_or(-12)?;
+    let result = (|| {
+        let bytes = unsafe { core::slice::from_raw_parts_mut(scratch.as_ptr(), scratch_bytes) };
+        let (prom, image) = bytes.split_at_mut(ADA_PROM_BYTES);
+        let image_bytes = {
+            let mut regs = unsafe { lease.lock_register_io() }?;
+            let mut clock = LinuxClock;
+            let start = clock.monotonic_ns();
+            let fw = prepare_ada_fwsec(&mut regs, prom, image, frts_offset, || {
+                // Limit the EEPROM grant wait independently of PROM capture.
+                unsafe { nv_rs_os_busy_us(10) };
+                clock.monotonic_ns().saturating_sub(start) < 4_000_000_000
+            })
+            .map_err(|error| match error {
+                FwsecPrepareError::GrantTimeout => -110,
+                FwsecPrepareError::Register(status) => status_errno(status),
+                FwsecPrepareError::InvalidCaptureSize
+                | FwsecPrepareError::InvalidVbios
+                | FwsecPrepareError::InvalidFrtsImage => -22,
+            })?;
+            fw.image.len()
+        };
+        let buffer = DmaBuffer::allocate(dma, image_bytes.next_multiple_of(4096) as u64)?;
+        let status = unsafe { dma.write_backing(&buffer.backing, 0, &image[..image_bytes]) }
+            .and_then(|()| dma.flush_backing(&buffer.backing))
+            .map_err(|err| err.0);
+        match status {
+            Ok(()) => Ok((buffer, image_bytes as u32)),
+            Err(err) => {
+                buffer.release(dma);
+                Err(err)
+            }
+        }
     })();
     let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
     result
@@ -458,8 +507,12 @@ fn stage_r620_boot_assets(
                     signature_dma,
                     signature_bytes,
                 };
-                let wpr = stage_r620_ada_wpr(lease, dma, &firmware)?;
+                let (wpr, frts_offset) = stage_r620_ada_wpr(lease, dma, &firmware)?;
+                let fwsec = stage_r620_ada_fwsec(lease, dma, frts_offset);
                 wpr.release(dma);
+                let (buffer, bytes) = fwsec?;
+                unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_FWSEC_DMA, bytes) };
+                buffer.release(dma);
                 Ok(())
             });
             for buffer in sec2.into_iter().flatten() {
