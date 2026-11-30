@@ -100,6 +100,7 @@ pub struct R620SystemInfo {
     pub pcie_control_and_link: [u32; 3],
     pub pcie_atomics: u64,
     pub pcie_atomic_completer: u32,
+    pub notify_op_dma: u64,
     pub console_bytes: u64,
     pub max_user_va: u64,
     pub host_page_bytes: u32,
@@ -115,6 +116,9 @@ pub struct R620SystemInfo {
 
 impl R620SystemInfo {
     pub fn encode_linux_x86_64(&self, out: &mut [u8]) -> Result<usize, NvStatus> {
+        if self.notify_op_dma == 0 || !self.notify_op_dma.is_multiple_of(4096) {
+            return Err(INVALID);
+        }
         let mut kv = Writer(out, 0);
         kv.u32s(0x0001, &self.pci.identity)?;
         kv.u64s(0x1010, &self.pci.physical_addresses)?;
@@ -126,6 +130,7 @@ impl R620SystemInfo {
         kv.u32s(0x0050, &self.pcie_control_and_link)?;
         kv.u64s(0x1030, &[self.pcie_atomics])?;
         kv.u32s(0x0020, &[self.pcie_atomic_completer])?;
+        kv.u64s(0x1022, &[self.notify_op_dma])?;
         kv.u64s(0x1031, &[self.console_bytes, self.max_user_va])?;
         kv.u32s(0x0078, &[self.host_page_bytes])?;
         kv.u32s(0x00a0, &self.timeout_us)?;
@@ -323,6 +328,7 @@ mod tests {
             pcie_control_and_link: [0, 0, 0],
             pcie_atomics: 0x24,
             pcie_atomic_completer: 0,
+            notify_op_dma: 0x4_0000_0000,
             console_bytes: 0,
             max_user_va: 0x7fff_ffff_ffff,
             host_page_bytes: 4096,
@@ -350,6 +356,7 @@ mod tests {
         );
         let mut version = false;
         let mut pcie_atomics = false;
+        let mut notify_op = false;
         decode_nvkv(&buffer[..bytes], |_, key, value| {
             if key == 0x1101 {
                 assert_eq!(
@@ -365,10 +372,14 @@ mod tests {
                 assert_eq!(value, Value::U64(0x24));
                 pcie_atomics = true;
             }
+            if key == 0x1022 {
+                assert_eq!(value, Value::U64(facts.notify_op_dma));
+                notify_op = true;
+            }
             Ok(())
         })
         .unwrap();
-        assert!(version && pcie_atomics);
+        assert!(version && pcie_atomics && notify_op);
         assert!(facts.encode_linux_x86_64(&mut buffer[..bytes - 1]).is_err());
     }
 

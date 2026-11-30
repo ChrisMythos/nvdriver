@@ -447,6 +447,7 @@ impl R620PreparedDma {
             ptr::addr_of_mut!((*p).queues.rm_args).write(None);
             ptr::addr_of_mut!((*p).queues.libos_args).write(None);
             ptr::addr_of_mut!((*p).queues.state_monitor).write(None);
+            ptr::addr_of_mut!((*p).queues.notify_op).write(None);
             let logs = ptr::addr_of_mut!((*p).queues.logs).cast::<Option<DmaBuffer>>();
             for index in 0..ADA_LIBOS_LOGS.len() {
                 logs.add(index).write(None);
@@ -1188,7 +1189,11 @@ fn stage_r620_ada_fwsec(
 }
 
 #[inline(never)]
-fn encode_r620_linux_system_info(lease: &GpuLease, out: &mut [u8]) -> Result<usize, i32> {
+fn encode_r620_linux_system_info(
+    lease: &GpuLease,
+    notify_op_dma: u64,
+    out: &mut [u8],
+) -> Result<usize, i32> {
     let identity = lease.pci_identity()?;
     if identity.is_virtfn {
         return Err(-95);
@@ -1200,13 +1205,14 @@ fn encode_r620_linux_system_info(lease: &GpuLease, out: &mut [u8]) -> Result<usi
     }
     let pci = R620PciInfo::from_linux_bars(raw.pci_identity, raw.bars, identity.domain_bus_device())
         .ok_or(-22)?;
-    encode_r620_linux_pf(pci, &raw, out)
+    encode_r620_linux_pf(pci, &raw, notify_op_dma, out)
 }
 
 #[inline(never)]
 fn encode_r620_linux_pf(
     pci: R620PciInfo,
     raw: &LinuxGspPciInfo,
+    notify_op_dma: u64,
     out: &mut [u8],
 ) -> Result<usize, i32> {
     // This is the base PF payload. Optional platform and virtualization
@@ -1218,6 +1224,7 @@ fn encode_r620_linux_pf(
         pcie_control_and_link: [0, raw.pcie_device_control2, raw.pcie_link_cap],
         pcie_atomics: 0,
         pcie_atomic_completer: 0,
+        notify_op_dma,
         console_bytes: 0,
         max_user_va: raw.max_user_va,
         host_page_bytes: raw.host_page_bytes,
@@ -1247,7 +1254,9 @@ fn stage_r620_boot_assets(
     stage_r620_queue_dma(dma, &mut owner.queues, owner.bindata.args(), ada)?;
     unsafe { nv_rs_bringup_note(pci, NOTE_GSP_QUEUE_DMA, R620BootQueues::PAGE_COUNT as u32) };
     if ada {
-        owner.system_info_bytes = encode_r620_linux_system_info(lease, &mut owner.system_info)?;
+        let notify_op = owner.queues.notify_op.as_ref().ok_or(-5)?;
+        owner.system_info_bytes =
+            encode_r620_linux_system_info(lease, notify_op.mapping.address, &mut owner.system_info)?;
         let (boot, descriptor, boot_bytes) = stage_ada_boot_dma(pci, dma)?;
         let boot = owner.boot.insert(boot);
         owner.app_version = descriptor.app_version;
@@ -1428,6 +1437,7 @@ struct R620QueueDma {
     rm_args: Option<DmaBuffer>,
     libos_args: Option<DmaBuffer>,
     state_monitor: Option<DmaBuffer>,
+    notify_op: Option<DmaBuffer>,
     logs: [Option<DmaBuffer>; ADA_LIBOS_LOGS.len()],
 }
 
@@ -1438,7 +1448,13 @@ impl R620QueueDma {
                 buffer.release(dma);
             }
         }
-        for slot in [&mut self.libos_args, &mut self.rm_args, &mut self.state_monitor, &mut self.shared] {
+        for slot in [
+            &mut self.libos_args,
+            &mut self.rm_args,
+            &mut self.state_monitor,
+            &mut self.notify_op,
+            &mut self.shared,
+        ] {
             if let Some(buffer) = slot.take() {
                 buffer.release(dma);
             }
@@ -1816,7 +1832,9 @@ fn test_r620_init_exchange(
     let result = (|| {
         let pci = R620PciInfo::from_linux_bars(pci_info.pci_identity, pci_info.bars, 0x100)
             .ok_or(-22)?;
-        owner.system_info_bytes = encode_r620_linux_pf(pci, pci_info, &mut owner.system_info)?;
+        let notify_op_dma = owner.queues.notify_op.as_ref().ok_or(-5)?.mapping.address;
+        owner.system_info_bytes =
+            encode_r620_linux_pf(pci, pci_info, notify_op_dma, &mut owner.system_info)?;
         let shared = owner.queues.shared.as_ref().ok_or(-5)?;
         let status_header = [2u32, 0x80000, 4096, 127, 4096, 0, 0, 0];
         for (out, value) in frame.as_chunks_mut::<4>().0.iter_mut().zip(status_header) {
@@ -1880,6 +1898,19 @@ fn test_r620_init_exchange(
             || sent.len() != system.len()
             || sent.iter().zip(system).any(|(&actual, &expected)| core::hint::black_box(actual) != expected)
         {
+            return Err(-5);
+        }
+        let mut notify_dma = None;
+        nv_rs_core::gpu::gsp_info::decode_nvkv(sent, |index, key, value| {
+            if index == 0 && key == 0x1022 {
+                let nv_rs_core::gpu::gsp_info::Value::U64(address) = value else {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                };
+                notify_dma = Some(address);
+            }
+            Ok(())
+        }).map_err(status_errno)?;
+        if notify_dma != Some(notify_op_dma) {
             return Err(-5);
         }
         let mut payload = [0; ALLOC_ROOT_PAYLOAD_BYTES];
@@ -2004,6 +2035,12 @@ fn stage_r620_queue_dma(
             queues.libos_args.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
         let state_monitor =
             queues.state_monitor.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
+        if ada {
+            // GSP writes notify operation completions to this zeroed surface.
+            let notify_op =
+                queues.notify_op.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
+            dma.flush_backing(&notify_op.backing).map_err(|err| err.0)?;
+        }
         let workspace = unsafe { core::slice::from_raw_parts_mut(scratch.as_ptr(), scratch_bytes) };
         let (table, args) = workspace.split_at_mut(R620BootQueues::PTE_BYTES);
         R620BootQueues::write_page_table(shared.mapping.address, table).ok_or(-22)?;
@@ -2088,6 +2125,14 @@ fn check_guest_libos_args(dma: &mut LinuxDma, queues: &R620QueueDma) -> Result<(
     let args = queues.libos_args.as_ref().ok_or(-5)?;
     let rm_args = queues.rm_args.as_ref().ok_or(-5)?;
     let monitor = queues.state_monitor.as_ref().ok_or(-5)?;
+    let notify_op = queues.notify_op.as_ref().ok_or(-5)?;
+    let mut surface = [0xff; 24];
+    unsafe { dma.read_backing(&notify_op.backing, 0, &mut surface) }.map_err(|err| err.0)?;
+    if surface.iter().any(|&byte| core::hint::black_box(byte) != 0)
+        || notify_op.mapping.bytes != R620BootQueues::PAGE_BYTES as u64
+    {
+        return Err(-5);
+    }
     let mut region = [0; 16];
     unsafe { dma.read_backing(&rm_args.backing, 0x88, &mut region) }.map_err(|err| err.0)?;
     if region[..8] != monitor.mapping.address.to_le_bytes() || region[8..] != 4096u64.to_le_bytes() {
