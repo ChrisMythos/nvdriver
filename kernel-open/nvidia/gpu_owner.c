@@ -32,6 +32,7 @@ struct nv_rs_gpu_owner {
     struct completion runtime_ready;
     struct completion runtime_stop;
     struct completion runtime_stopped;
+    struct task_struct *runtime_task;
     struct completion runtime_gr_reset_done;
     struct completion runtime_hshub_done;
     wait_queue_head_t runtime_wq;
@@ -64,6 +65,9 @@ static bool runtime_engines;
 module_param(runtime_engines, bool, 0400);
 MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions; tears down on remove");
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
+static bool experimental_r620_ada;
+module_param(experimental_r620_ada, bool, 0400);
+MODULE_PARM_DESC(experimental_r620_ada, "Opt in to the Ada R620 GSP startup and shutdown experiment");
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
@@ -173,8 +177,12 @@ u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci)
 static int runtime_kthread_fn(void *data)
 {
     struct nv_rs_gpu_owner *owner = data;
-    int err = nv_rs_gpu_first_open(&owner->key);
+    int err;
     int i;
+
+    WRITE_ONCE(owner->runtime_task, current);
+    err = nv_rs_gpu_first_open(&owner->key);
+    WRITE_ONCE(owner->runtime_task, NULL);
     if (!owner->runtime_parked) {
         owner->runtime_error = err ? err : -EIO;
         complete(&owner->runtime_ready);
@@ -204,6 +212,16 @@ static struct nv_rs_gpu_owner *find_runtime_owner(struct nv_rs_pci *pci)
     }
     mutex_unlock(&runtime_owner_lock);
     return owner;
+}
+
+bool nv_rs_r620_ada_runtime_requested(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner;
+
+    if (!experimental_r620_ada)
+        return false;
+    owner = find_runtime_owner(pci);
+    return owner && READ_ONCE(owner->runtime_task) == current;
 }
 
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)

@@ -1253,7 +1253,10 @@ mod tests {
                 &mut dma,
                 &mut frame,
                 &0x2882_10de_0000_0001u64.to_le_bytes(),
-                || exposed = true,
+                || {
+                    exposed = true;
+                    Ok(())
+                },
                 |_| false,
             );
             assert_eq!(exposed, !wpr_already_up);
@@ -1985,7 +1988,7 @@ impl AdaColdBoot<'_> {
         memory: &mut impl super::gsp_transport::R620QueueMemory,
         frame: &'out mut [u8],
         encoded_system_info: &[u8],
-        expose_dma: impl FnOnce(),
+        expose_dma: impl FnOnce() -> Result<(), nv_rs_abi::NvStatus>,
         retry: impl Fn(AdaBootWait) -> bool,
     ) -> Result<
         (
@@ -2004,7 +2007,7 @@ impl AdaColdBoot<'_> {
         }
         // A scrubber or Falcon write can make DMA visible even if the
         // register adapter subsequently reports an error.
-        expose_dma();
+        expose_dma()?;
         super::gsp_image::AdaSec2Dma::scrub_if_needed(
             self.scrubber,
             io,

@@ -130,8 +130,11 @@ unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_quiesce_dma(pci: *mut c_void) -> i32;
-    #[cfg(nv_rs_edu_guest)]
     fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_r620_ada_runtime_requested(pci: *mut c_void) -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_park(pci: *mut c_void);
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
     fn nv_rs_dyn_bar1_p2p() -> bool;
@@ -460,8 +463,8 @@ impl R620PreparedDma {
         Ok(())
     }
 
-    #[cfg_attr(not(nv_rs_edu_guest), allow(dead_code))]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn start_ada<'out>(
         &mut self,
         io: &mut impl RegisterIo,
@@ -469,6 +472,7 @@ impl R620PreparedDma {
         chip_id0: u32,
         poll_limit: u32,
         init_sequence: u64,
+        enable_dma: impl FnOnce() -> Result<(), NvStatus>,
         retry: impl Fn(AdaBootWait) -> bool,
     ) -> Result<R620StaticInfo<'out>, i32> {
         if self.dma_exposed || self.buffers_closed {
@@ -493,7 +497,10 @@ impl R620PreparedDma {
             buffer: self.queues.shared.as_ref().ok_or(-5)?,
         };
         let (queues, info) = boot
-            .execute(io, &mut memory, frame, system_info, || self.dma_exposed = true, retry)
+            .execute(io, &mut memory, frame, system_info, || {
+                self.dma_exposed = true;
+                enable_dma()
+            }, retry)
             .map_err(status_errno)?;
         self.linked = Some(queues);
         self.chip_id0 = chip_id0;
@@ -502,14 +509,15 @@ impl R620PreparedDma {
         Ok(info)
     }
 
-    #[cfg_attr(not(nv_rs_edu_guest), allow(dead_code))]
     #[inline(never)]
     fn stop_ada<R: RegisterIo>(
         &mut self,
         io: &mut R,
         frame: &mut [u8],
         sequence: u64,
-        mut service_pending: impl FnMut(&mut R) -> Result<(), NvStatus>,
+        mut service_pending: impl FnMut(
+            &mut R, &mut R620LinkedQueues, &mut LinuxR620Queue<'_>, &mut [u8],
+        ) -> Result<(), NvStatus>,
         mut retry: impl FnMut() -> bool,
     ) -> Result<(), i32> {
         match self.stop_phase {
@@ -525,19 +533,20 @@ impl R620PreparedDma {
             chip_id0: self.chip_id0,
             poll_limit: self.poll_limit,
         };
+        let mut memory = LinuxR620Queue {
+            dma: &mut self.dma,
+            buffer: self.queues.shared.as_ref().ok_or(-5)?,
+        };
+        let queues = self.linked.as_mut().ok_or(-5)?;
         if self.stop_phase == AdaStopPhase::Running {
-            let mut memory = LinuxR620Queue {
-                dma: &mut self.dma,
-                buffer: self.queues.shared.as_ref().ok_or(-5)?,
-            };
-            self.linked.as_mut().ok_or(-5)?.submit_normal_suspend(
+            queues.submit_normal_suspend(
                 io, &mut memory, frame, sequence,
                 || self.stop_phase = AdaStopPhase::SuspendIssued,
                 &mut retry,
             ).map_err(status_errno)?;
         }
         AdaNormalUnload::wait_for_suspend(io, |io| {
-            service_pending(io)?;
+            service_pending(io, queues, &mut memory, frame)?;
             Ok(retry())
         }).map_err(status_errno)?;
         self.stop_phase = AdaStopPhase::Finishing;
@@ -548,7 +557,6 @@ impl R620PreparedDma {
 
     /// The firmware has completed normal stop. Keep mappings pinned until
     /// the PCI adapter confirms that the device can no longer initiate DMA.
-    #[cfg_attr(not(nv_rs_edu_guest), allow(dead_code))]
     fn confirm_stopped_dma(&mut self, quiesce_pci: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
         if self.stop_phase != AdaStopPhase::Stopped {
             return Err(-16);
@@ -562,7 +570,6 @@ impl R620PreparedDma {
 }
 
 /// Retires a stopped runtime under the same per-GPU lock used to publish it.
-#[cfg_attr(not(nv_rs_edu_guest), allow(dead_code))]
 #[inline(never)]
 fn retire_stopped_r620(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     let mut raw = unsafe { lease.software_allocation(guard, &R620_OWNER_OPS) }?
@@ -573,6 +580,115 @@ fn retire_stopped_r620(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Resu
         if status == 0 { Ok(()) } else { Err(status) }
     })?;
     unsafe { lease.close_software(guard, &R620_OWNER_OPS) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const R620_FRAME_BYTES: usize = 16 * MSG_PAGE_BYTES;
+
+#[cfg(not(nv_rs_edu_guest))]
+struct R620Frame(NonNull<u8>);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl R620Frame {
+    fn allocate() -> Result<Self, i32> {
+        NonNull::new(unsafe { nv_rs_clock_store_alloc(R620_FRAME_BYTES) }.cast::<u8>())
+            .map(Self).ok_or(-12)
+    }
+
+    fn as_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.0.as_ptr(), R620_FRAME_BYTES) }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for R620Frame {
+    fn drop(&mut self) {
+        let _ = unsafe { nv_rs_clock_store_free(self.0.as_ptr().cast()) };
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_poll_before(start_ns: u64) -> bool {
+    // Linux process-context waits are bounded independently of the Falcon
+    // register-poll limit. This is a host deadline for the experimental path.
+    unsafe { nv_rs_os_busy_us(10) };
+    LinuxClock.monotonic_ns().saturating_sub(start_ns) < 4_000_000_000
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn run_r620_ada_runtime(
+    lease: &GpuLease,
+    mut guard: LockedGpuRegisters,
+    frame: &mut [u8],
+    chip_id0: u32,
+) -> Result<(), i32> {
+    let pci = lease.pci_token();
+    let mut raw = unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }?
+        .cast::<R620PreparedDma>();
+    let owner = unsafe { raw.as_mut() };
+    let start_ns = LinuxClock.monotonic_ns();
+    let result = owner.start_ada(
+        &mut guard, frame, chip_id0, GSP_BOOT_POLL_ITERS, 0,
+        || match unsafe { nv_rs_pci_bus_master(pci, true) } {
+            0 => Ok(()),
+            _ => Err(NvStatus(0xffff)),
+        },
+        |_| r620_poll_before(start_ns),
+    );
+    if let Err(error) = result {
+        if owner.dma_exposed {
+            // A failed launch may leave engines alive. Prevent further bus
+            // mastering where possible, and keep ownership of the pages.
+            let _ = unsafe { nv_rs_pci_quiesce_dma(pci) };
+        } else {
+            let _ = unsafe { lease.close_software(&mut guard, &R620_OWNER_OPS) };
+        }
+        return Err(error);
+    }
+    unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 3) };
+    drop(guard);
+    // The runtime worker releases and reacquires the global RM API lock here.
+    // Do not hold the per-device operation mutex while clients are admitted.
+    unsafe { nv_rs_runtime_park(pci) };
+
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    let mut raw = unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }?
+        .cast::<R620PreparedDma>();
+    let stop_ns = LinuxClock.monotonic_ns();
+    let stopped = unsafe { raw.as_mut() }.stop_ada(
+        &mut guard, frame, 1, service_r620_shutdown_status, || r620_poll_before(stop_ns),
+    );
+    let retired = stopped.and_then(|()| retire_stopped_r620(lease, &mut guard));
+    if retired.is_err() {
+        // Retain the owner on every incomplete stop. Disable further bus
+        // mastering where possible before the Linux worker leaves.
+        let _ = unsafe { nv_rs_pci_quiesce_dma(pci) };
+    }
+    unsafe { nv_rs_bringup_note(pci, NOTE_GSP_UNLOAD, retired.as_ref().err().copied().unwrap_or(0) as u32) };
+    retired
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn service_r620_shutdown_status(
+    io: &mut LockedGpuRegisters,
+    queues: &mut R620LinkedQueues,
+    memory: &mut LinuxR620Queue<'_>,
+    frame: &mut [u8],
+) -> Result<(), NvStatus> {
+    use gsp_transport::R620Incoming;
+    match queues.receive_status(io, memory, frame, || false) {
+        Err(NvStatus(0x65)) => Ok(()),
+        Ok(R620Incoming::Rm(header, _))
+            if matches!(header.function, event::GSP_POST_NOCAT_RECORD | event::UCODE_LIBOS_PRINT) =>
+        {
+            Ok(())
+        }
+        // Keep the DMA owner if firmware requires an event this path cannot
+        // yet service.
+        Ok(_) => Err(NvStatus::NOT_SUPPORTED),
+        Err(status) => Err(status),
+    }
 }
 
 /// Attaches the DMA owner before any firmware command can publish an address.
@@ -1377,7 +1493,7 @@ fn test_r620_init_exchange(
             libos: owner.queues.libos_args.as_ref().ok_or(-5)?.mapping.address,
             wpr: owner.wpr.as_ref().ok_or(-5)?.mapping.address,
         };
-        let boot = owner.start_ada(&mut regs, frame, CHIP_ID, POLL_LIMIT, 17, |_| false);
+        let boot = owner.start_ada(&mut regs, frame, CHIP_ID, POLL_LIMIT, 17, || Ok(()), |_| false);
         if fail_after_dma {
             if !matches!(boot, Err(-5)) || !regs.scrubber_started || !owner.dma_exposed {
                 return Err(-5);
@@ -1455,7 +1571,7 @@ fn test_r620_init_exchange(
             return Err(-5);
         }
         let stop_error = if fail_suspend_doorbell { -5 } else { -110 };
-        if owner.stop_ada(&mut regs, frame, 19, |_| Ok(()), || false) != Err(stop_error)
+        if owner.stop_ada(&mut regs, frame, 19, |_, _, _, _| Ok(()), || false) != Err(stop_error)
             || owner.stop_phase != AdaStopPhase::SuspendIssued
             || !owner.dma_exposed
         {
@@ -1472,7 +1588,7 @@ fn test_r620_init_exchange(
             return Err(-5);
         }
         let mut wait_once = [true].into_iter();
-        owner.stop_ada(&mut regs, frame, 19, |regs| {
+        owner.stop_ada(&mut regs, frame, 19, |regs, _, _, _| {
             if regs.state != 9 {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
@@ -1482,7 +1598,7 @@ fn test_r620_init_exchange(
         if regs.state != 13 || owner.stop_phase != AdaStopPhase::Stopped || !owner.dma_exposed {
             return Err(-5);
         }
-        if owner.stop_ada(&mut regs, frame, 19, |_| Err(NvStatus::INVALID_ARGUMENT), || false).is_err() {
+        if owner.stop_ada(&mut regs, frame, 19, |_, _, _, _| Err(NvStatus::INVALID_ARGUMENT), || false).is_err() {
             return Err(-5);
         }
         Ok(())
@@ -2485,7 +2601,18 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     };
 
     if abi == GspAbiVersion::R620 {
+        #[cfg(not(nv_rs_edu_guest))]
+        let mut runtime = if family == ArchFamily::Ada
+            && level >= 9
+            && unsafe { nv_rs_r620_ada_runtime_requested(pci) }
+        {
+            Some((lease.boot()?.boot0, R620Frame::allocate()?))
+        } else {
+            None
+        };
         let prepared = prepare_r620_firmware_dma(lease, boot_id, loaded.bytes())?;
+        #[cfg(not(nv_rs_edu_guest))]
+        let _api = runtime.as_ref().map(|_| unsafe { crate::adapter_start::ApiGuard::acquire() });
         let mut guard = match unsafe { lease.lock_register_io() } {
             Ok(guard) => guard,
             Err(err) => {
@@ -2494,6 +2621,10 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             }
         };
         attach_r620_owner(lease, &mut guard, prepared)?;
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some((chip_id0, frame)) = runtime.as_mut() {
+            return run_r620_ada_runtime(lease, guard, frame.as_mut(), *chip_id0);
+        }
         unsafe { lease.close_software(&mut guard, &R620_OWNER_OPS) }?;
         return Err(-95);
     }
