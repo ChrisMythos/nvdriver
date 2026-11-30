@@ -1474,6 +1474,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
     nested_length: usize,
     writes: *mut RmapiWrite,
     write_count: *mut u32,
+    rm_api: u32,
 ) -> i32 {
     if !valid(node)
         || (top.is_null() && top_length != 0)
@@ -1489,10 +1490,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
     let top = block(top, top_length);
     if escape == ESC_CHECK_VERSION_STR {
         // rm_perform_version_check; nv.c accepts it on the control node only.
-        return if control_node {
-            protocol::version_check(top)
-        } else {
-            EINVAL
+        if !control_node {
+            return EINVAL;
+        }
+        return match rm_api {
+            580 => protocol::version_check::<false>(top),
+            620 => protocol::version_check::<true>(top),
+            _ => EINVAL,
         };
     }
     #[cfg(not(nv_rs_edu_guest))]

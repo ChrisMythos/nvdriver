@@ -54,7 +54,7 @@ extern int nv_rs_rmapi_nested_plan(const u8 *top, size_t top_length, const u8 *p
 extern int nv_rs_rmapi_execute(void *node, u64 owner, bool admin, bool control_node,
                                u32 gpu_access, u32 escape, u8 *top, size_t top_length,
                                u8 *params, size_t params_length, u8 *nested, size_t nested_length,
-                               struct nv_rs_rmapi_write *writes, u32 *write_count);
+                               struct nv_rs_rmapi_write *writes, u32 *write_count, u32 rm_api);
 extern int nv_rs_rmapi_gpu_open(void *node, u32 minor);
 extern u32 nv_rs_rmapi_attach_register_count(void);
 extern u32 nv_rs_rmapi_attach_register(u32 index);
@@ -247,6 +247,11 @@ module_param(gsp_abi, uint, 0444);
 MODULE_PARM_DESC(gsp_abi,
                  "GSP-RM wire protocol ABI for Turing-Blackwell-Rubin (620=620.70.06 MCTP+NVDM default, 580=580.178.04)");
 
+/* The Linux RM client version is independent of the on-GPU GSP wire ABI. */
+static unsigned int rm_api = 580;
+module_param(rm_api, uint, 0444);
+MODULE_PARM_DESC(rm_api, "Linux RM client ABI (580=580.178.04 default, 620=620.73.04)");
+
 static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
 static LIST_HEAD(nv_rs_sysmem_pool);
 static unsigned long nv_rs_sysmem_pool_pages;
@@ -267,7 +272,9 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
 static int nv_rs_proc_version_show(struct seq_file *m, void *v)
 {
     (void)v;
-    seq_puts(m, "NVRM version: nvdriver (clean-room Rust) 580.178.04 (GSP-RM 620.70.06)\n");
+    seq_printf(m, "NVRM version: nvdriver (clean-room Rust) %s (GSP-RM %s)\n",
+               rm_api == 620 ? "620.73.04" : "580.178.04",
+               gsp_abi == 580 ? "580.178.04" : "620.70.06");
     return 0;
 }
 
@@ -1200,7 +1207,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     gpu_access = nv_rs_rmapi_gpu_access(&access);
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
-                                 nested, nested_len, writes, &write_count);
+                                 nested, nested_len, writes, &write_count, rm_api);
     mutex_unlock(&nv_rs_rmapi_lock);
     if (nv_rs_runtime_engines() && result != 0)
         pr_info_ratelimited("nvidia_rs: rt RM_ESC cmd=0x%x size=0x%x rc=%d\n",
@@ -1604,6 +1611,8 @@ int nv_rs_rmapi_node_init(void)
 {
     void *state;
     int result;
+    if (rm_api != 580 && rm_api != 620)
+        return -EINVAL;
     if (nv_rs_rmapi_state_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_rmapi_state_size() > 8 * 1024 * 1024)
         return -EINVAL;

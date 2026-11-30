@@ -90,7 +90,7 @@ impl Device {
         }
         match command {
             200 => nv_rs_core::inventory::card_info(bytes, &nv_rs_core::inventory::EmptyInventory),
-            210 => version_check(bytes),
+            210 => version_check::<false>(bytes),
             206 => {
                 let Ok(mut request) = AllocOsEvent::decode(bytes) else {
                     return EINVAL;
@@ -134,7 +134,9 @@ impl Device {
         }
     }
 }
-pub fn version_check(bytes: &mut [u8]) -> i32 {
+pub fn version_check<const R620: bool>(bytes: &mut [u8]) -> i32 {
+    // Specialize each profile so the kernel build can inline copies of the version.
+    let driver_version: &[u8] = if R620 { b"620.73.04" } else { DRIVER_VERSION };
     let Ok(mut request) = RmApiVersion::decode(bytes) else {
         return EINVAL;
     };
@@ -143,7 +145,7 @@ pub fn version_check(bytes: &mut [u8]) -> i32 {
     let query = request.cmd == u32::from(b'2');
     let mut matched = false;
     if !query {
-        for (i, &expected) in DRIVER_VERSION
+        for (i, &expected) in driver_version
             .iter()
             .chain(core::iter::once(&0))
             .enumerate()
@@ -170,8 +172,8 @@ pub fn version_check(bytes: &mut [u8]) -> i32 {
         }
     }
     if query || !matched {
-        request.version_string[..DRIVER_VERSION.len()].copy_from_slice(DRIVER_VERSION);
-        request.version_string[DRIVER_VERSION.len()] = 0;
+        request.version_string[..driver_version.len()].copy_from_slice(driver_version);
+        request.version_string[driver_version.len()] = 0;
     }
     if request.encode(bytes).is_err() {
         return EINVAL;
