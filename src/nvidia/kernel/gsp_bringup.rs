@@ -346,6 +346,7 @@ struct R620PreparedDma {
     bindata: R620RadixDma,
     signature: Option<DmaBuffer>,
     queues: R620QueueDma,
+    sysmem_flush: Option<DmaBuffer>,
     boot: Option<DmaBuffer>,
     wpr: Option<DmaBuffer>,
     fwsec: Option<DmaBuffer>,
@@ -453,6 +454,7 @@ impl R620PreparedDma {
                 logs.add(index).write(None);
             }
             ptr::addr_of_mut!((*p).boot).write(None);
+            ptr::addr_of_mut!((*p).sysmem_flush).write(None);
             ptr::addr_of_mut!((*p).wpr).write(None);
             ptr::addr_of_mut!((*p).fwsec).write(None);
             ptr::addr_of_mut!((*p).fwsec_descriptor).write(None);
@@ -505,6 +507,9 @@ impl R620PreparedDma {
             boot.release(dma);
         }
         owner.queues.release(dma);
+        if let Some(buffer) = owner.sysmem_flush.take() {
+            buffer.release(dma);
+        }
         if let Some(signature) = owner.signature.take() {
             signature.release(dma);
         }
@@ -543,6 +548,7 @@ impl R620PreparedDma {
             booter: &self.sec2[0].as_ref().ok_or(-5)?.1,
             wpr_meta_dma: self.wpr.as_ref().ok_or(-5)?.mapping.address,
             libos_args_dma: self.queues.libos_args.as_ref().ok_or(-5)?.mapping.address,
+            sysmem_flush_dma: self.sysmem_flush.as_ref().ok_or(-5)?.mapping.address,
             chip_id0, app_version: self.app_version, poll_limit, init_sequence,
         };
         let mut memory = LinuxR620Queue {
@@ -1254,6 +1260,7 @@ fn stage_r620_boot_assets(
     stage_r620_queue_dma(dma, &mut owner.queues, owner.bindata.args(), ada)?;
     unsafe { nv_rs_bringup_note(pci, NOTE_GSP_QUEUE_DMA, R620BootQueues::PAGE_COUNT as u32) };
     if ada {
+        stage_ada_sysmem_flush(dma, &mut owner.sysmem_flush)?;
         let notify_op = owner.queues.notify_op.as_ref().ok_or(-5)?;
         owner.system_info_bytes =
             encode_r620_linux_system_info(lease, notify_op.mapping.address, &mut owner.system_info)?;
@@ -1280,6 +1287,11 @@ fn stage_r620_boot_assets(
         unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_FWSEC_DMA, bytes) };
     }
     Ok(())
+}
+
+fn stage_ada_sysmem_flush(dma: &mut LinuxDma, target: &mut Option<DmaBuffer>) -> Result<(), i32> {
+    let buffer = target.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
+    dma.flush_backing(&buffer.backing).map_err(|err| err.0)
 }
 
 #[inline(never)]
@@ -1731,10 +1743,15 @@ fn test_r620_init_exchange(
         sec2_reset: u32,
         libos: u64,
         wpr: u64,
+        flush_dma: u64,
+        flush_hi: u32,
+        flush_lo: u32,
     }
     impl RegisterIo for FirmwareRegisters {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             Ok(match (offset, self.state) {
+                (0x100c40, 0) => self.flush_hi,
+                (0x100c10, 0) => self.flush_lo,
                 (0x1100f4 | 0x8400f4, _) => 1 << 31,
                 (0x1103c0, _) => self.gsp_reset,
                 (0x8403c0, _) => self.sec2_reset,
@@ -1764,9 +1781,17 @@ fn test_r620_init_exchange(
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             match (offset, value, self.state) {
+                (0x100c40, high, 0) if high == (self.flush_dma >> 40) as u32 => self.flush_hi = high,
+                (0x100c10, low, 0) if self.flush_hi == (self.flush_dma >> 40) as u32
+                    && low == (self.flush_dma >> 8) as u32 => self.flush_lo = low,
                 (0x1103c0, value, 0 | 1 | 10) => self.gsp_reset = value,
                 (0x8403c0, value, 0 | 3 | 12) => self.sec2_reset = value,
                 (0x840100, 2, 0) if !self.scrubber_started => {
+                    if self.flush_lo != (self.flush_dma >> 8) as u32
+                        || self.flush_hi != (self.flush_dma >> 40) as u32
+                    {
+                        return Err(NvStatus::INVALID_ARGUMENT);
+                    }
                     self.scrubber_started = true;
                     if self.fail_after_dma {
                         return Err(NvStatus(0xffff));
@@ -1806,6 +1831,7 @@ fn test_r620_init_exchange(
     }
 
     stage_r620_queue_dma(&mut owner.dma, &mut owner.queues, owner.bindata.args(), true)?;
+    stage_ada_sysmem_flush(&mut owner.dma, &mut owner.sysmem_flush)?;
     check_guest_libos_args(&mut owner.dma, &owner.queues)?;
     if let Some((root, bytes)) = owner.bindata.args() {
         let args = owner.queues.rm_args.as_ref().ok_or(-5)?;
@@ -1872,6 +1898,9 @@ fn test_r620_init_exchange(
             sec2_reset: 0,
             libos: owner.queues.libos_args.as_ref().ok_or(-5)?.mapping.address,
             wpr: owner.wpr.as_ref().ok_or(-5)?.mapping.address,
+            flush_dma: owner.sysmem_flush.as_ref().ok_or(-5)?.mapping.address,
+            flush_hi: 0,
+            flush_lo: 0,
         };
         let boot = owner.start_ada(&mut regs, frame, CHIP_ID, POLL_LIMIT, 17, || Ok(()), |_| false, |_| {});
         if run == GuestAdaRun::DmaFailure {

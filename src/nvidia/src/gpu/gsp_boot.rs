@@ -1067,11 +1067,16 @@ mod tests {
             fwsec_halt_delay: u32,
             gsp_reset: u32,
             sec2_reset: u32,
+            flush_ready: &'a Cell<bool>,
+            flush_high_written: bool,
+            ignore_flush_writes: bool,
         }
         impl RegisterIo for Registers<'_> {
             fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
                 let stage = self.stage.get();
                 Ok(match address {
+                    0x100c40 if stage == 0 => 0xa500_0011,
+                    0x100c10 if stage == 0 => 0,
                     0x1100f4 | 0x8400f4 => 1 << 31,
                     0x1103c0 => self.gsp_reset,
                     0x8403c0 => self.sec2_reset,
@@ -1109,6 +1114,14 @@ mod tests {
             fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
                 let current = self.stage.get();
                 let next = match address {
+                    0x100c40 if value == 0xa500_0001 && current == 0 => {
+                        self.flush_high_written = true;
+                        current
+                    }
+                    0x100c10 if value == 0x2345_6780 && current == 0 && self.flush_high_written => {
+                        self.flush_ready.set(!self.ignore_flush_writes);
+                        current
+                    }
                     0x1103c0 => {
                         self.gsp_reset = value;
                         current
@@ -1143,7 +1156,9 @@ mod tests {
 
         struct Dma<'a> {
             stage: &'a Cell<u8>,
+            flush_ready: &'a Cell<bool>,
             response: [u8; 80],
+            invalid_state: [u8; 80],
         }
         impl R620QueueMemory for Dma<'_> {
             fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<(), NvStatus> {
@@ -1161,7 +1176,12 @@ mod tests {
                     }
                     0x42000 => {
                         assert_eq!(self.stage.get(), 7);
-                        out.copy_from_slice(&self.response[..out.len()]);
+                        let response = if self.flush_ready.get() {
+                            &self.response
+                        } else {
+                            &self.invalid_state
+                        };
+                        out.copy_from_slice(&response[..out.len()]);
                     }
                     _ => panic!("unexpected DMA read {offset:#x}"),
                 }
@@ -1222,6 +1242,7 @@ mod tests {
             booter: &booter,
             wpr_meta_dma: 0x2_0000_3000,
             libos_args_dma: 0x1_0000_4000,
+            sysmem_flush_dma: 0x0123_4567_8000,
             chip_id0: 0x197,
             app_version: 0x1234,
             poll_limit: 2,
@@ -1230,16 +1251,18 @@ mod tests {
         let mut payload = [0; 16];
         payload[..8].copy_from_slice(&0x1_2000_1010u64.to_le_bytes());
         payload[8..].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
-        for (status, wpr_already_up, scrubber_handoff, fwsec_halt_delay) in [
-            (0, false, 3 << 29, 0),
-            (0, false, 3 << 29, 3),
-            (0, false, 3 << 29, 5),
-            (9, false, 4 << 29, 0),
-            (0, true, 3 << 29, 0),
-            (0, false, 2 << 29, 0),
-            (0, false, u32::MAX, 0),
+        for (status, wpr_already_up, scrubber_handoff, fwsec_halt_delay, ignore_flush_writes) in [
+            (0, false, 3 << 29, 0, false),
+            (0, false, 3 << 29, 0, true),
+            (0, false, 3 << 29, 3, false),
+            (0, false, 3 << 29, 5, false),
+            (9, false, 4 << 29, 0, false),
+            (0, true, 3 << 29, 0, false),
+            (0, false, 2 << 29, 0, false),
+            (0, false, u32::MAX, 0, false),
         ] {
             let stage = Cell::new(0);
+            let flush_ready = Cell::new(false);
             let mut regs = Registers {
                 stage: &stage,
                 booter_status: status,
@@ -1248,15 +1271,26 @@ mod tests {
                 fwsec_halt_delay,
                 gsp_reset: 0,
                 sec2_reset: 0,
+                flush_ready: &flush_ready,
+                flush_high_written: false,
+                ignore_flush_writes,
             };
             let mut dma = Dma {
                 stage: &stage,
+                flush_ready: &flush_ready,
                 response: [0; 80],
+                invalid_state: [0; 80],
             };
             pack_gmcapi_620(
                 &mut dma.response,
                 GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 16, 17, 0),
                 &payload,
+            )
+            .unwrap();
+            pack_gmcapi_620(
+                &mut dma.invalid_state,
+                GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 0, 17, 0x40),
+                &[],
             )
             .unwrap();
             let mut frame = std::vec![0; 65536];
@@ -1295,6 +1329,9 @@ mod tests {
                 assert_eq!(fwsec_retries.get(), 4);
                 assert_eq!(progress, Some(AdaBootStage::FwsecFrts));
                 assert_eq!(stage.get(), 1);
+            } else if ignore_flush_writes {
+                assert!(matches!(result, Err(NvStatus(0x40))));
+                assert_eq!(progress, Some(AdaBootStage::InitRpc));
             } else if status == 0 {
                 let (_, info) = result.unwrap();
                 assert_eq!(fwsec_retries.get(), fwsec_halt_delay);
@@ -1990,6 +2027,7 @@ pub struct AdaColdBoot<'a> {
     pub booter: &'a super::gsp_image::AdaSec2Dma,
     pub wpr_meta_dma: u64,
     pub libos_args_dma: u64,
+    pub sysmem_flush_dma: u64,
     pub chip_id0: u32,
     pub app_version: u32,
     pub poll_limit: u32,
@@ -2051,6 +2089,14 @@ impl AdaColdBoot<'_> {
         if self.poll_limit == 0 || self.wpr_meta_dma == 0 || self.libos_args_dma == 0 {
             return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
         }
+        // GA100 and Ada split the shifted DMA address across two registers.
+        // The host HAL supports seven address bits in the high register.
+        if self.sysmem_flush_dma == 0
+            || !self.sysmem_flush_dma.is_multiple_of(256)
+            || self.sysmem_flush_dma >> 47 != 0
+        {
+            return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+        }
         // A fresh bare-metal boot must not re-use somebody else's WPR2.
         progress(AdaBootStage::CheckWpr);
         if ada_wpr2_is_up(io)? {
@@ -2060,6 +2106,7 @@ impl AdaColdBoot<'_> {
         // register adapter subsequently reports an error.
         progress(AdaBootStage::EnableDma);
         expose_dma()?;
+        program_ada_sysmem_flush(io, self.sysmem_flush_dma)?;
         progress(AdaBootStage::Sec2Scrub);
         super::gsp_image::AdaSec2Dma::scrub_if_needed(
             self.scrubber,
@@ -2119,6 +2166,21 @@ impl AdaColdBoot<'_> {
         let info = R620StaticInfo::decode(&frame[..size])?;
         Ok((queues, info))
     }
+}
+
+fn program_ada_sysmem_flush(
+    io: &mut impl super::registers::RegisterIo,
+    dma: u64,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    const ADDR_LO: u32 = 0x100c10;
+    const ADDR_HI: u32 = 0x100c40;
+    const ADDR_HI_FIELD: u32 = 0x00ff_ffff;
+    let hi = io.read32(ADDR_HI)?;
+    io.write32(ADDR_HI, (hi & !ADDR_HI_FIELD) | (dma >> 40) as u32)?;
+    // The stock field update reads this register even though the field
+    // occupies the entire word.
+    io.read32(ADDR_LO)?;
+    io.write32(ADDR_LO, (dma >> 8) as u32)
 }
 
 /// Firmware retained for a normal Ada shutdown after GSP_SUSPEND submission.
