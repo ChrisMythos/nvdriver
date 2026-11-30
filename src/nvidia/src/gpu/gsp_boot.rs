@@ -1199,12 +1199,12 @@ mod tests {
         }
         let image = [0; 1024];
         let booter = AdaSec2Booter::parse(&image, &metadata, &[0; 384]).unwrap();
+        let fwsec = super::super::fwsec_vbios::AdaFwsecDma::from_staged(&fwsec, 0x200000, 0x100000)
+            .unwrap();
+        let booter = booter.staged_load(0x300000).unwrap();
         let boot = AdaColdBoot {
             fwsec: &fwsec,
-            fwsec_dma: 0x200000,
-            frts_offset: 0x100000,
             booter: &booter,
-            booter_dma: 0x300000,
             wpr_meta_dma: 0x2_0000_3000,
             libos_args_dma: 0x1_0000_4000,
             chip_id0: 0x197,
@@ -1928,11 +1928,8 @@ pub fn verify_ada_riscv_started(
 
 /// DMA addresses and firmware descriptors retained by an Ada cold boot.
 pub struct AdaColdBoot<'a> {
-    pub fwsec: &'a super::fwsec_vbios::FwsecV3<'a>,
-    pub fwsec_dma: u64,
-    pub frts_offset: u64,
-    pub booter: &'a super::gsp_image::AdaSec2Booter<'a>,
-    pub booter_dma: u64,
+    pub fwsec: &'a super::fwsec_vbios::AdaFwsecDma,
+    pub booter: &'a super::gsp_image::AdaSec2Dma,
     pub wpr_meta_dma: u64,
     pub libos_args_dma: u64,
     pub chip_id0: u32,
@@ -1969,10 +1966,7 @@ impl AdaColdBoot<'_> {
         ),
         nv_rs_abi::NvStatus,
     > {
-        use super::{
-            fwsec_vbios::execute_ada_fwsec_frts, gsp_info::R620StaticInfo,
-            gsp_transport::R620LinkedQueues,
-        };
+        use super::{gsp_info::R620StaticInfo, gsp_transport::R620LinkedQueues};
         if self.poll_limit == 0 || self.wpr_meta_dma == 0 || self.libos_args_dma == 0 {
             return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
         }
@@ -1983,22 +1977,15 @@ impl AdaColdBoot<'_> {
             || retry(AdaBootWait::GspFalconPreReset),
             self.poll_limit,
         )?;
-        execute_ada_fwsec_frts(
-            io,
-            self.fwsec,
-            self.fwsec_dma,
-            self.frts_offset,
-            self.poll_limit,
-        )?;
+        self.fwsec.execute(io, self.poll_limit)?;
         prepare_ada_riscv_boot(
             io,
             self.libos_args_dma,
             || retry(AdaBootWait::GspRiscvPreReset),
             || retry(AdaBootWait::GspRiscvScrub),
         )?;
-        self.booter.execute_load(
+        self.booter.execute(
             io,
-            self.booter_dma,
             self.wpr_meta_dma,
             self.chip_id0,
             || retry(AdaBootWait::Sec2PreReset),
@@ -2153,6 +2140,7 @@ pub fn transfer_ga102_falcon_dma(
     wait(io, 2, 2)
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Ga102HsFalcon {
     pub imem: Ga102FalconDma,
     pub dmem: Ga102FalconDma,

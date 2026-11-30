@@ -137,9 +137,98 @@ impl FwsecV3<'_> {
     }
 }
 
-/// Runs an already staged Ada FWSEC image and checks the FRTS WPR2 result.
-/// The caller keeps the coherent image mapped and has reset the GSP into
-/// Falcon mode. In case of failure it must quiesce the engine before unmapping.
+/// FWSEC execution parameters independent of the captured PROM bytes.
+/// The DMA backing remains owned by the caller.
+pub struct AdaFwsecDma {
+    load: Ga102HsFalcon,
+    frts_offset: u64,
+}
+
+impl AdaFwsecDma {
+    pub fn from_staged(
+        fw: &FwsecV3<'_>,
+        image_dma: u64,
+        frts_offset: u64,
+    ) -> Result<Self, NvStatus> {
+        const BLOCK: u32 = 256;
+        let rounded = |size: u32| size.checked_add(BLOCK - 1).map(|v| v & !(BLOCK - 1));
+        let imem_bytes = rounded(fw.imem_size).ok_or(NvStatus::INVALID_ARGUMENT)?;
+        let dmem_bytes = rounded(fw.dmem_size).ok_or(NvStatus::INVALID_ARGUMENT)?;
+        let invalid = NvStatus::INVALID_ARGUMENT;
+        if !image_dma.is_multiple_of(u64::from(BLOCK))
+            || !fw.imem_virt.is_multiple_of(BLOCK)
+            || !fw.imem_phys.is_multiple_of(BLOCK)
+            || !fw.dmem_phys.is_multiple_of(BLOCK)
+            || imem_bytes == 0
+            || dmem_bytes == 0
+            || fw
+                .imem_phys
+                .checked_add(imem_bytes)
+                .is_none_or(|end| end > 0x100_0000)
+            || fw
+                .dmem_phys
+                .checked_add(dmem_bytes)
+                .is_none_or(|end| end > 0x100_0000)
+            || fw.imem_virt.checked_add(imem_bytes).is_none()
+            || fw
+                .imem_size
+                .checked_add(dmem_bytes)
+                .is_none_or(|end| end as usize > fw.image.len())
+            || frts_offset == 0
+            || !frts_offset.is_multiple_of(4096)
+            || frts_offset >> 12 > u64::from(u32::MAX)
+        {
+            return Err(invalid);
+        }
+        let imem_dma = image_dma
+            .checked_sub(u64::from(fw.imem_virt))
+            .ok_or(invalid)?;
+        let dmem_dma = image_dma
+            .checked_add(u64::from(fw.imem_size))
+            .ok_or(invalid)?;
+        if !dmem_dma.is_multiple_of(u64::from(BLOCK))
+            || dmem_dma
+                .checked_add(u64::from(dmem_bytes))
+                .is_none_or(|end| end > (1 << 49))
+        {
+            return Err(invalid);
+        }
+
+        Ok(Self {
+            frts_offset,
+            load: Ga102HsFalcon {
+                imem: Ga102FalconDma {
+                    source: imem_dma,
+                    destination: fw.imem_phys,
+                    source_offset: fw.imem_virt,
+                    bytes: imem_bytes,
+                    secure_imem: true,
+                },
+                dmem: Ga102FalconDma {
+                    source: dmem_dma,
+                    destination: fw.dmem_phys,
+                    source_offset: 0,
+                    bytes: dmem_bytes,
+                    secure_imem: false,
+                },
+                signature_dmem_offset: fw.signature_dmem_offset,
+                engine_mask: fw.engine_mask.into(),
+                ucode_id: fw.ucode_id.into(),
+            },
+        })
+    }
+
+    /// Runs FWSEC on a reset GSP Falcon. The caller keeps the buffer mapped
+    /// and quiesces the engine before unmapping after a failure.
+    pub fn execute(&self, io: &mut impl RegisterIo, poll_limit: u32) -> Result<(), NvStatus> {
+        if poll_limit == 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        execute_ga102_hs_falcon(io, 0x110000, self.load, None, poll_limit)?;
+        verify_frts_wpr2(io, self.frts_offset, true)
+    }
+}
+
 pub fn execute_ada_fwsec_frts(
     io: &mut impl RegisterIo,
     fw: &FwsecV3<'_>,
@@ -147,77 +236,7 @@ pub fn execute_ada_fwsec_frts(
     frts_offset: u64,
     poll_limit: u32,
 ) -> Result<(), NvStatus> {
-    const BLOCK: u32 = 256;
-    let rounded = |size: u32| size.checked_add(BLOCK - 1).map(|v| v & !(BLOCK - 1));
-    let imem_bytes = rounded(fw.imem_size).ok_or(NvStatus::INVALID_ARGUMENT)?;
-    let dmem_bytes = rounded(fw.dmem_size).ok_or(NvStatus::INVALID_ARGUMENT)?;
-    let invalid = NvStatus::INVALID_ARGUMENT;
-    if !image_dma.is_multiple_of(u64::from(BLOCK))
-        || !fw.imem_virt.is_multiple_of(BLOCK)
-        || !fw.imem_phys.is_multiple_of(BLOCK)
-        || !fw.dmem_phys.is_multiple_of(BLOCK)
-        || imem_bytes == 0
-        || dmem_bytes == 0
-        || fw
-            .imem_phys
-            .checked_add(imem_bytes)
-            .is_none_or(|end| end > 0x100_0000)
-        || fw
-            .dmem_phys
-            .checked_add(dmem_bytes)
-            .is_none_or(|end| end > 0x100_0000)
-        || fw.imem_virt.checked_add(imem_bytes).is_none()
-        || fw
-            .imem_size
-            .checked_add(dmem_bytes)
-            .is_none_or(|end| end as usize > fw.image.len())
-        || poll_limit == 0
-        || frts_offset == 0
-        || !frts_offset.is_multiple_of(4096)
-        || frts_offset >> 12 > u64::from(u32::MAX)
-    {
-        return Err(invalid);
-    }
-    let imem_dma = image_dma
-        .checked_sub(u64::from(fw.imem_virt))
-        .ok_or(invalid)?;
-    let dmem_dma = image_dma
-        .checked_add(u64::from(fw.imem_size))
-        .ok_or(invalid)?;
-    if !dmem_dma.is_multiple_of(u64::from(BLOCK))
-        || dmem_dma
-            .checked_add(u64::from(dmem_bytes))
-            .is_none_or(|end| end > (1 << 49))
-    {
-        return Err(invalid);
-    }
-
-    execute_ga102_hs_falcon(
-        io,
-        0x110000,
-        Ga102HsFalcon {
-            imem: Ga102FalconDma {
-                source: imem_dma,
-                destination: fw.imem_phys,
-                source_offset: fw.imem_virt,
-                bytes: imem_bytes,
-                secure_imem: true,
-            },
-            dmem: Ga102FalconDma {
-                source: dmem_dma,
-                destination: fw.dmem_phys,
-                source_offset: 0,
-                bytes: dmem_bytes,
-                secure_imem: false,
-            },
-            signature_dmem_offset: fw.signature_dmem_offset,
-            engine_mask: fw.engine_mask.into(),
-            ucode_id: fw.ucode_id.into(),
-        },
-        None,
-        poll_limit,
-    )?;
-    verify_frts_wpr2(io, frts_offset, true)
+    AdaFwsecDma::from_staged(fw, image_dma, frts_offset)?.execute(io, poll_limit)
 }
 
 const DESCRIPTOR_BYTES: usize = 44;

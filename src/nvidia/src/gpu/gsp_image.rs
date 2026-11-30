@@ -283,19 +283,8 @@ impl<'a> AdaSec2Booter<'a> {
         })
     }
 
-    /// Resets SEC2, runs the signed Load image on the Falcon, and checks
-    /// the completion mailbox. The caller retains both DMA allocations until
-    /// the consuming engines have stopped.
-    pub fn execute_load(
-        &self,
-        io: &mut impl RegisterIo,
-        image_dma: u64,
-        wpr_meta_dma: u64,
-        chip_id0: u32,
-        pre_reset_retry: impl FnMut() -> bool,
-        poll_limit: u32,
-    ) -> Result<(), NvStatus> {
-        const SEC2: u32 = ADA_SEC2_FALCON_BASE;
+    /// Detaches the execution parameters from the host firmware file.
+    pub fn staged_load(&self, image_dma: u64) -> Result<AdaSec2Dma, NvStatus> {
         let invalid = NvStatus::INVALID_ARGUMENT;
         let segment = |offset: u32, bytes: usize| {
             let bytes = bytes.checked_add(255)? & !255;
@@ -308,8 +297,6 @@ impl<'a> AdaSec2Booter<'a> {
         let imem_bytes = segment(self.code_offset, self.imem.len()).ok_or(invalid)?;
         let dmem_bytes = segment(self.data_offset, self.dmem.len()).ok_or(invalid)?;
         if !image_dma.is_multiple_of(256)
-            || wpr_meta_dma == 0
-            || poll_limit == 0
             || image_dma
                 .checked_add(self.image_size as u64)
                 .is_none_or(|end| end > 1 << 49)
@@ -318,39 +305,44 @@ impl<'a> AdaSec2Booter<'a> {
         }
         let signature_dmem_offset =
             u32::try_from(self.patch_offset - self.data_offset as usize).map_err(|_| invalid)?;
-        reset_ada_into_falcon(io, SEC2, chip_id0, pre_reset_retry, poll_limit)?;
-        // Stock Booter snapshots both mailbox values before starting SEC2.
-        let _ = io.read32(SEC2 + 0x40)?;
-        let _ = io.read32(SEC2 + 0x44)?;
-        let status = execute_ga102_hs_falcon(
-            io,
-            SEC2,
-            Ga102HsFalcon {
-                imem: Ga102FalconDma {
-                    source: image_dma,
-                    destination: 0,
-                    source_offset: self.code_offset,
-                    bytes: imem_bytes,
-                    secure_imem: true,
-                },
-                dmem: Ga102FalconDma {
-                    source: image_dma + u64::from(self.data_offset),
-                    destination: 0,
-                    source_offset: 0,
-                    bytes: dmem_bytes,
-                    secure_imem: false,
-                },
-                signature_dmem_offset,
-                engine_mask: self.engine_id_mask,
-                ucode_id: self.ucode_id,
+        Ok(AdaSec2Dma(Ga102HsFalcon {
+            imem: Ga102FalconDma {
+                source: image_dma,
+                destination: 0,
+                source_offset: self.code_offset,
+                bytes: imem_bytes,
+                secure_imem: true,
             },
-            Some([wpr_meta_dma as u32, (wpr_meta_dma >> 32) as u32]),
+            dmem: Ga102FalconDma {
+                source: image_dma + u64::from(self.data_offset),
+                destination: 0,
+                source_offset: 0,
+                bytes: dmem_bytes,
+                secure_imem: false,
+            },
+            signature_dmem_offset,
+            engine_mask: self.engine_id_mask,
+            ucode_id: self.ucode_id,
+        }))
+    }
+
+    /// Run the already staged image, keeping its DMA allocation mapped.
+    pub fn execute_load(
+        &self,
+        io: &mut impl RegisterIo,
+        image_dma: u64,
+        wpr_meta_dma: u64,
+        chip_id0: u32,
+        pre_reset_retry: impl FnMut() -> bool,
+        poll_limit: u32,
+    ) -> Result<(), NvStatus> {
+        self.staged_load(image_dma)?.execute(
+            io,
+            wpr_meta_dma,
+            chip_id0,
+            pre_reset_retry,
             poll_limit,
-        )?;
-        if status != 0 {
-            return Err(NvStatus(0xffff));
-        }
-        Ok(())
+        )
     }
 
     /// SEC2 fuse register selected by the GA100 HAL used on AD10x.
@@ -372,6 +364,40 @@ impl<'a> AdaSec2Booter<'a> {
             self.patch_offset,
             &self.signatures[start..start + self.signature_bytes],
         ))
+    }
+}
+
+/// SEC2 execution descriptor independent of the borrowed firmware files.
+pub struct AdaSec2Dma(Ga102HsFalcon);
+
+impl AdaSec2Dma {
+    pub fn execute(
+        &self,
+        io: &mut impl RegisterIo,
+        wpr_meta_dma: u64,
+        chip_id0: u32,
+        pre_reset_retry: impl FnMut() -> bool,
+        poll_limit: u32,
+    ) -> Result<(), NvStatus> {
+        const SEC2: u32 = ADA_SEC2_FALCON_BASE;
+        if wpr_meta_dma == 0 || poll_limit == 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        reset_ada_into_falcon(io, SEC2, chip_id0, pre_reset_retry, poll_limit)?;
+        // Stock Booter snapshots both mailbox values before starting SEC2.
+        let _ = io.read32(SEC2 + 0x40)?;
+        let _ = io.read32(SEC2 + 0x44)?;
+        let status = execute_ga102_hs_falcon(
+            io,
+            SEC2,
+            self.0,
+            Some([wpr_meta_dma as u32, (wpr_meta_dma >> 32) as u32]),
+            poll_limit,
+        )?;
+        if status != 0 {
+            return Err(NvStatus(0xffff));
+        }
+        Ok(())
     }
 }
 

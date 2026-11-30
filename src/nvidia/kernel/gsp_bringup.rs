@@ -29,7 +29,7 @@ use nv_rs_core::{
     dma::{Backend, Backing, DeviceMapping},
     gpu::{
         chip_arch::{ArchFamily, BootId},
-        fwsec_vbios::{prepare_ada_fwsec, FwsecPrepareError, ADA_PROM_BYTES},
+        fwsec_vbios::{prepare_ada_fwsec, AdaFwsecDma, FwsecPrepareError, ADA_PROM_BYTES},
         gsp_boot::{
             init_ada_r620_wpr, read_ada_framebuffer_bounds, read_ada_vga_workspace, AdaWprFirmware,
             AdaWprPolicy, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout,
@@ -439,18 +439,18 @@ fn stage_r620_ada_fwsec(
     lease: &GpuLease,
     dma: &mut LinuxDma,
     frts_offset: u64,
-) -> Result<(DmaBuffer, u32), i32> {
+) -> Result<(DmaBuffer, AdaFwsecDma, u32), i32> {
     let scratch_bytes = 2 * ADA_PROM_BYTES;
     let scratch = NonNull::new(unsafe { nv_rs_clock_store_alloc(scratch_bytes) }.cast::<u8>())
         .ok_or(-12)?;
     let result = (|| {
         let bytes = unsafe { core::slice::from_raw_parts_mut(scratch.as_ptr(), scratch_bytes) };
         let (prom, image) = bytes.split_at_mut(ADA_PROM_BYTES);
-        let image_bytes = {
+        let fw = {
             let mut regs = unsafe { lease.lock_register_io() }?;
             let mut clock = LinuxClock;
             let start = clock.monotonic_ns();
-            let fw = prepare_ada_fwsec(&mut regs, prom, image, frts_offset, || {
+            prepare_ada_fwsec(&mut regs, prom, image, frts_offset, || {
                 // Limit the EEPROM grant wait independently of PROM capture.
                 unsafe { nv_rs_os_busy_us(10) };
                 clock.monotonic_ns().saturating_sub(start) < 4_000_000_000
@@ -461,15 +461,18 @@ fn stage_r620_ada_fwsec(
                 FwsecPrepareError::InvalidCaptureSize
                 | FwsecPrepareError::InvalidVbios
                 | FwsecPrepareError::InvalidFrtsImage => -22,
-            })?;
-            fw.image.len()
+            })?
         };
+        let image_bytes = fw.image.len();
         let buffer = DmaBuffer::allocate(dma, image_bytes.next_multiple_of(4096) as u64)?;
         let status = unsafe { dma.write_backing(&buffer.backing, 0, &image[..image_bytes]) }
             .and_then(|()| dma.flush_backing(&buffer.backing))
             .map_err(|err| err.0);
-        match status {
-            Ok(()) => Ok((buffer, image_bytes as u32)),
+        let staged = status.and_then(|()| {
+            AdaFwsecDma::from_staged(&fw, buffer.mapping.address, frts_offset).map_err(status_errno)
+        });
+        match staged {
+            Ok(descriptor) => Ok((buffer, descriptor, image_bytes as u32)),
             Err(err) => {
                 buffer.release(dma);
                 Err(err)
@@ -510,14 +513,12 @@ fn stage_r620_boot_assets(
                 let (wpr, frts_offset) = stage_r620_ada_wpr(lease, dma, &firmware)?;
                 let fwsec = stage_r620_ada_fwsec(lease, dma, frts_offset);
                 wpr.release(dma);
-                let (buffer, bytes) = fwsec?;
+                let (buffer, _, bytes) = fwsec?;
                 unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_FWSEC_DMA, bytes) };
                 buffer.release(dma);
                 Ok(())
             });
-            for buffer in sec2.into_iter().flatten() {
-                buffer.release(dma);
-            }
+            release_ada_sec2_booters(dma, &mut sec2);
             boot.release(dma);
             result
         })
@@ -590,12 +591,24 @@ fn stage_ada_boot_dma(
     Ok((buffer, descriptor, image.len() as u32))
 }
 
+#[inline(never)]
+fn release_ada_sec2_booters(
+    dma: &mut LinuxDma,
+    buffers: &mut [Option<(DmaBuffer, gsp_image::AdaSec2Dma)>; 2],
+) {
+    for slot in buffers {
+        if let Some((buffer, _)) = slot.take() {
+            buffer.release(dma);
+        }
+    }
+}
+
 /// Stage both production SEC2 images without starting the Falcon.
 #[inline(never)]
 fn stage_ada_sec2_booters(
     lease: &GpuLease,
     dma: &mut LinuxDma,
-    buffers: &mut [Option<DmaBuffer>; 2],
+    buffers: &mut [Option<(DmaBuffer, gsp_image::AdaSec2Dma)>; 2],
 ) -> Result<(), i32> {
     let pci = lease.pci_token();
     for ((image, desc, signatures), slot) in [
@@ -627,7 +640,15 @@ fn stage_ada_sec2_booters(
         let (offset, patch) = booter
             .signature_patch(u32::BITS - fuse.leading_zeros())
             .ok_or(-34)?;
-        let buffer = slot.insert(DmaBuffer::allocate(dma, image.len().next_multiple_of(4096) as u64)?);
+        let buffer = DmaBuffer::allocate(dma, image.len().next_multiple_of(4096) as u64)?;
+        let descriptor = match booter.staged_load(buffer.mapping.address) {
+            Ok(descriptor) => descriptor,
+            Err(status) => {
+                buffer.release(dma);
+                return Err(status_errno(status));
+            }
+        };
+        let (buffer, _) = slot.insert((buffer, descriptor));
         unsafe {
             dma.write_backing(&buffer.backing, 0, image)
                 .and_then(|()| dma.write_backing(&buffer.backing, offset as u64, patch))
