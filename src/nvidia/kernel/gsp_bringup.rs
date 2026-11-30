@@ -85,6 +85,8 @@ const NOTE_GSP_ADA_FRTS_PAGE: u32 = 0x4753_000c;
 const NOTE_GSP_ADA_FWSEC_DMA: u32 = 0x4753_000d;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GSP_ADA_COLD_STAGE: u32 = 0x4753_000e;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_FWSEC_TIMEOUT: u32 = 0x4753_000f;
 // Radix3 maps each 4 KiB page independently. Keep coherent allocations below
 // the Linux DMA-direct allocator's maximum order, even without an IOMMU.
 const GSP_IMAGE_DMA_CHUNK: usize = 512 * 1024;
@@ -723,6 +725,46 @@ fn r620_poll_before(start_ns: u64) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn r620_ada_boot_retry(
+    pci: *mut c_void,
+    start_ns: u64,
+    pre_reset_window: &core::cell::Cell<Option<(AdaBootWait, u64)>>,
+    wait: AdaBootWait,
+) -> bool {
+    match wait {
+        AdaBootWait::Sec2ScrubberPreReset
+        | AdaBootWait::GspFalconPreReset
+        | AdaBootWait::GspRiscvPreReset
+        | AdaBootWait::Sec2PreReset => {
+            // kflcnPreResetWait_GA102 uses an independent 150 us silicon
+            // timeout and continues with the reset if RESET_READY stays low.
+            let now = LinuxClock.monotonic_ns();
+            let start = match pre_reset_window.get() {
+                Some((previous, start)) if previous == wait => start,
+                _ => {
+                    pre_reset_window.set(Some((wait, now)));
+                    now
+                }
+            };
+            core::hint::spin_loop();
+            now.saturating_sub(start) < 150_000
+        }
+        AdaBootWait::FwsecDma | AdaBootWait::FwsecHalt => {
+            // R620's default bare-metal Linux RM timeout is 1,800,000 us.
+            // Both DMA and Falcon halt use the same elapsed startup budget.
+            if LinuxClock.monotonic_ns().saturating_sub(start_ns) < 1_800_000_000 {
+                core::hint::spin_loop();
+                return true;
+            }
+            let phase = if wait == AdaBootWait::FwsecDma { 1 } else { 2 };
+            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_FWSEC_TIMEOUT, phase) };
+            false
+        }
+        _ => r620_poll_before(start_ns),
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn run_r620_ada_runtime(
     lease: &GpuLease,
@@ -735,13 +777,14 @@ fn run_r620_ada_runtime(
         .cast::<R620PreparedDma>();
     let owner = unsafe { raw.as_mut() };
     let start_ns = LinuxClock.monotonic_ns();
+    let pre_reset_window = core::cell::Cell::new(None);
     let result = owner.start_ada(
         &mut guard, frame, chip_id0, GSP_BOOT_POLL_ITERS, 0,
         || match unsafe { nv_rs_pci_bus_master(pci, true) } {
             0 => Ok(()),
             _ => Err(NvStatus(0xffff)),
         },
-        |_| r620_poll_before(start_ns),
+        |wait| r620_ada_boot_retry(pci, start_ns, &pre_reset_window, wait),
         |stage| unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_COLD_STAGE, stage as u32) },
     );
     if let Err(error) = result {

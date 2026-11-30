@@ -1064,6 +1064,7 @@ mod tests {
             booter_status: u32,
             wpr_already_up: bool,
             scrubber_handoff: u32,
+            fwsec_halt_delay: u32,
             gsp_reset: u32,
             sec2_reset: u32,
         }
@@ -1076,7 +1077,16 @@ mod tests {
                     0x8403c0 => self.sec2_reset,
                     0x110624 | 0x110600 | 0x840624 | 0x840600 | 0x840044 | 0x110c04 => 0,
                     0x110118 | 0x840118 => 2,
-                    0x110100 => u32::from(stage == 1) << 4,
+                    0x110100 => {
+                        if stage != 1 {
+                            0
+                        } else if self.fwsec_halt_delay == 0 {
+                            1 << 4
+                        } else {
+                            self.fwsec_halt_delay -= 1;
+                            0
+                        }
+                    }
                     0x840100 => u32::from(stage == 4) << 4,
                     0x1438 if stage == 1 => 0,
                     0x1fa828 if stage == 0 => u32::from(self.wpr_already_up) << 4,
@@ -1220,12 +1230,14 @@ mod tests {
         let mut payload = [0; 16];
         payload[..8].copy_from_slice(&0x1_2000_1010u64.to_le_bytes());
         payload[8..].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
-        for (status, wpr_already_up, scrubber_handoff) in [
-            (0, false, 3 << 29),
-            (9, false, 4 << 29),
-            (0, true, 3 << 29),
-            (0, false, 2 << 29),
-            (0, false, u32::MAX),
+        for (status, wpr_already_up, scrubber_handoff, fwsec_halt_delay) in [
+            (0, false, 3 << 29, 0),
+            (0, false, 3 << 29, 3),
+            (0, false, 3 << 29, 5),
+            (9, false, 4 << 29, 0),
+            (0, true, 3 << 29, 0),
+            (0, false, 2 << 29, 0),
+            (0, false, u32::MAX, 0),
         ] {
             let stage = Cell::new(0);
             let mut regs = Registers {
@@ -1233,6 +1245,7 @@ mod tests {
                 booter_status: status,
                 wpr_already_up,
                 scrubber_handoff,
+                fwsec_halt_delay,
                 gsp_reset: 0,
                 sec2_reset: 0,
             };
@@ -1249,6 +1262,7 @@ mod tests {
             let mut frame = std::vec![0; 65536];
             let mut exposed = false;
             let mut progress = None;
+            let fwsec_retries = Cell::new(0);
             let result = boot.execute(
                 &mut regs,
                 &mut dma,
@@ -1258,7 +1272,11 @@ mod tests {
                     exposed = true;
                     Ok(())
                 },
-                |_| false,
+                |wait| {
+                    assert_eq!(wait, AdaBootWait::FwsecHalt);
+                    fwsec_retries.set(fwsec_retries.get() + 1);
+                    fwsec_retries.get() <= 3
+                },
                 |current| progress = Some(current),
             );
             assert_eq!(exposed, !wpr_already_up);
@@ -1272,8 +1290,14 @@ mod tests {
             } else if scrubber_handoff >> 29 < 3 {
                 assert!(matches!(result, Err(NvStatus::NOT_SUPPORTED)));
                 assert_eq!(stage.get(), 0);
+            } else if fwsec_halt_delay == 5 {
+                assert!(matches!(result, Err(NvStatus(0x65))));
+                assert_eq!(fwsec_retries.get(), 4);
+                assert_eq!(progress, Some(AdaBootStage::FwsecFrts));
+                assert_eq!(stage.get(), 1);
             } else if status == 0 {
                 let (_, info) = result.unwrap();
+                assert_eq!(fwsec_retries.get(), fwsec_halt_delay);
                 assert_eq!(info.framebuffer_bytes, Some(0x2_0000_0000));
                 assert_eq!(stage.get(), 8);
                 assert_eq!(progress, Some(AdaBootStage::StaticInfo));
@@ -1972,10 +1996,12 @@ pub struct AdaColdBoot<'a> {
     pub init_sequence: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdaBootWait {
     Sec2ScrubberPreReset,
     GspFalconPreReset,
+    FwsecDma,
+    FwsecHalt,
     GspRiscvPreReset,
     GspRiscvScrub,
     Sec2PreReset,
@@ -2051,7 +2077,12 @@ impl AdaColdBoot<'_> {
             self.poll_limit,
         )?;
         progress(AdaBootStage::FwsecFrts);
-        self.fwsec.execute(io, self.poll_limit)?;
+        self.fwsec.execute_with_wait(io, |wait, _attempt| {
+            retry(match wait {
+                Ga102FalconWait::Dma => AdaBootWait::FwsecDma,
+                Ga102FalconWait::Halt => AdaBootWait::FwsecHalt,
+            })
+        })?;
         progress(AdaBootStage::GspRiscvBootArgs);
         prepare_ada_riscv_boot(
             io,
@@ -2244,6 +2275,18 @@ pub fn transfer_ga102_falcon_dma(
     copy: Ga102FalconDma,
     poll_limit: u32,
 ) -> Result<(), nv_rs_abi::NvStatus> {
+    if poll_limit == 0 {
+        return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+    }
+    transfer_ga102_falcon_dma_with_wait(io, falcon_base, copy, |attempt| attempt < poll_limit)
+}
+
+fn transfer_ga102_falcon_dma_with_wait(
+    io: &mut impl super::registers::RegisterIo,
+    falcon_base: u32,
+    copy: Ga102FalconDma,
+    mut retry: impl FnMut(u32) -> bool,
+) -> Result<(), nv_rs_abi::NvStatus> {
     use nv_rs_abi::NvStatus;
     const BLOCK: u32 = 256;
     const BASE: u32 = 0x110;
@@ -2263,17 +2306,20 @@ pub fn transfer_ga102_falcon_dma(
             .is_none_or(|end| end > 0x0100_0000)
         || copy.source_offset.checked_add(copy.bytes).is_none()
         || copy.source >> 49 != 0
-        || poll_limit == 0
     {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    let wait = |io: &mut _, mask, expected| -> Result<(), NvStatus> {
-        for _ in 0..poll_limit {
+    let mut wait = |io: &mut _, mask, expected| -> Result<(), NvStatus> {
+        let mut attempt = 1u32;
+        loop {
             if super::registers::RegisterIo::read32(io, falcon_base + COMMAND)? & mask == expected {
                 return Ok(());
             }
+            if !retry(attempt) {
+                return Err(NvStatus(0x65));
+            }
+            attempt = attempt.saturating_add(1);
         }
-        Err(NvStatus(0x65))
     };
     wait(io, 1, 0)?;
     io.write32(falcon_base + BASE, (copy.source >> 8) as u32)?;
@@ -2302,6 +2348,12 @@ pub(super) struct Ga102HsFalcon {
     pub ucode_id: u32,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Ga102FalconWait {
+    Dma,
+    Halt,
+}
+
 /// Loads and runs a high-security image on a caller-reset GA102-style Falcon.
 pub(super) fn execute_ga102_hs_falcon(
     io: &mut impl super::registers::RegisterIo,
@@ -2309,6 +2361,21 @@ pub(super) fn execute_ga102_hs_falcon(
     image: Ga102HsFalcon,
     mailboxes: Option<[u32; 2]>,
     poll_limit: u32,
+) -> Result<u32, nv_rs_abi::NvStatus> {
+    if poll_limit == 0 {
+        return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+    }
+    execute_ga102_hs_falcon_with_wait(io, base, image, mailboxes, |_, attempt| {
+        attempt < poll_limit
+    })
+}
+
+pub(super) fn execute_ga102_hs_falcon_with_wait(
+    io: &mut impl super::registers::RegisterIo,
+    base: u32,
+    image: Ga102HsFalcon,
+    mailboxes: Option<[u32; 2]>,
+    mut retry: impl FnMut(Ga102FalconWait, u32) -> bool,
 ) -> Result<u32, nv_rs_abi::NvStatus> {
     let fbif = base + 0x600;
     let brom = base + 0x1000;
@@ -2318,8 +2385,12 @@ pub(super) fn execute_ga102_hs_falcon(
     io.write32(base + 0x10c, 0)?;
     let transcfg = io.read32(fbif)?;
     io.write32(fbif, (transcfg & !7) | 5)?;
-    transfer_ga102_falcon_dma(io, base, image.imem, poll_limit)?;
-    transfer_ga102_falcon_dma(io, base, image.dmem, poll_limit)?;
+    transfer_ga102_falcon_dma_with_wait(io, base, image.imem, |attempt| {
+        retry(Ga102FalconWait::Dma, attempt)
+    })?;
+    transfer_ga102_falcon_dma_with_wait(io, base, image.dmem, |attempt| {
+        retry(Ga102FalconWait::Dma, attempt)
+    })?;
     io.write32(brom + 0x210, image.signature_dmem_offset)?;
     io.write32(brom + 0x19c, image.engine_mask)?;
     io.write32(brom + 0x198, image.ucode_id)?;
@@ -2335,13 +2406,16 @@ pub(super) fn execute_ga102_hs_falcon(
         cpuctl
     };
     io.write32(start, 1 << 1)?;
-    let mut result = Err(nv_rs_abi::NvStatus(0x65));
-    for _ in 0..poll_limit {
+    let mut attempt = 1u32;
+    let result = loop {
         if io.read32(cpuctl)? & (1 << 4) != 0 {
-            result = Ok(0);
-            break;
+            break Ok(0);
         }
-    }
+        if !retry(Ga102FalconWait::Halt, attempt) {
+            break Err(nv_rs_abi::NvStatus(0x65));
+        }
+        attempt = attempt.saturating_add(1);
+    };
     if mailboxes.is_some() {
         let mailbox0 = io.read32(base + 0x40);
         let mailbox1 = io.read32(base + 0x44);

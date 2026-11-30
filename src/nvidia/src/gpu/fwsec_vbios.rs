@@ -1,8 +1,8 @@
 //! Production FWSEC v3 extraction from the R620 kernel VBIOS image.
 use super::{
     gsp_boot::{
-        execute_ga102_hs_falcon, patch_fwsec_frts, patch_fwsec_secure_boot, verify_frts_wpr2,
-        verify_fwsec_secure_boot, Ga102FalconDma, Ga102HsFalcon,
+        execute_ga102_hs_falcon_with_wait, patch_fwsec_frts, patch_fwsec_secure_boot,
+        verify_frts_wpr2, verify_fwsec_secure_boot, Ga102FalconDma, Ga102FalconWait, Ga102HsFalcon,
     },
     registers::RegisterIo,
     rom::PROM_BASE,
@@ -265,7 +265,15 @@ impl AdaFwsecDma {
         if poll_limit == 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        execute_ga102_hs_falcon(io, 0x110000, self.load, None, poll_limit)?;
+        self.execute_with_wait(io, |_, attempt| attempt < poll_limit)
+    }
+
+    pub(super) fn execute_with_wait(
+        &self,
+        io: &mut impl RegisterIo,
+        retry: impl FnMut(Ga102FalconWait, u32) -> bool,
+    ) -> Result<(), NvStatus> {
+        execute_ga102_hs_falcon_with_wait(io, 0x110000, self.load, None, retry)?;
         match self.command {
             FwsecCommand::Frts { offset } => verify_frts_wpr2(io, offset, true),
             FwsecCommand::SecureBoot => verify_fwsec_secure_boot(io),
