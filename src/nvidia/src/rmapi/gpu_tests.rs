@@ -1591,7 +1591,24 @@ fn nvml_client_escapes_and_rm_controls() {
     assert_eq!(&r620_name[4..28], b"NVIDIA GeForce RTX 4060\0");
     assert_eq!(ctrl(&mut node, CMD_GPU_GID_INFO, &mut gid), 0);
     assert_eq!(&gid[12..28], &firmware_gid);
+    gid[4..8].fill(0);
+    assert_eq!(ctrl(&mut node, CMD_GPU_GID_INFO, &mut gid), 0);
+    assert_eq!(&gid[12..53], b"GPU-a5a5a5a5-a5a5-a5a5-a5a5-a5a5a5a5a5a5\0");
     assert_eq!(ctrl(&mut node, CMD_PCI_INFO_V2, &mut pci_v2), 0);
+    let mut arch = [0xa5; 16];
+    assert_eq!(
+        ctrl(&mut node, CMD_ARCH_INFO, &mut arch),
+        status::NOT_READY.0
+    );
+    let identity = &mut node.gpus.facts_mut(gpu_id).unwrap().r620_identity;
+    identity.boot42 = Some(0x1971_2000);
+    identity.chip_sub_revision = Some(3);
+    assert_eq!(ctrl(&mut node, CMD_ARCH_INFO, &mut arch), 0);
+    assert_eq!(
+        [0, 4, 8].map(|offset| word(&arch, offset)),
+        [0x190, 7, 0x12]
+    );
+    assert_eq!(&arch[12..], &[3, 0xa5, 0xa5, 0xa5]);
     let mut ada_perr = [0; 76];
     assert_eq!(
         ctrl(&mut node, CMD_BUS_GET_PCIE_ERROR_COUNTERS, &mut ada_perr),

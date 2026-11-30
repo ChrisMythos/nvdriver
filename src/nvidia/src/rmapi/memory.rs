@@ -1186,6 +1186,11 @@ pub struct MappingContext {
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
+    /// Pairs of CPU wall-clock microseconds and GPU nanoseconds, in wire order.
+    fn ada_os_time_samples(&mut self, _gpu: u32, _samples: &mut [[u8; 16]]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
     /// `nv_alloc_pages` of `count` 4 KiB pages in granules of `page` bytes (zeroed,
     /// encrypted as the host is; `node` is a NUMA node or -1).
     fn alloc_pages(

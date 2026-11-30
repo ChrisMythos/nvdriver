@@ -208,6 +208,7 @@ pub fn decode_nvkv<'a>(
 
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct R620StaticInfo<'a> {
+    pub chip_sub_revision: Option<u8>,
     pub framebuffer_bytes: Option<u64>,
     pub gpu_name: Option<&'a [u8]>,
     pub gpu_gid_sha1: Option<[u8; 16]>,
@@ -218,6 +219,8 @@ pub struct R620StaticInfo<'a> {
 pub struct R620GpuIdentity {
     name: [u8; 64],
     gid: [u8; 16],
+    pub boot42: Option<u32>,
+    pub chip_sub_revision: Option<u8>,
 }
 
 impl R620GpuIdentity {
@@ -225,6 +228,8 @@ impl R620GpuIdentity {
         Self {
             name: [0; 64],
             gid: [0; 16],
+            boot42: None,
+            chip_sub_revision: None,
         }
     }
 
@@ -241,14 +246,19 @@ impl R620GpuIdentity {
             .filter(|bytes| bytes.len() < self.name.len())
             .unwrap_or_default();
         self.set(name, info.gpu_gid_sha1.unwrap_or_default());
+        self.chip_sub_revision = info.chip_sub_revision;
     }
 
     pub fn copy_from(&mut self, source: &Self) {
         self.set(source.name().unwrap_or_default(), source.gid);
+        self.boot42 = source.boot42;
+        self.chip_sub_revision = source.chip_sub_revision;
     }
 
     pub fn clear(&mut self) {
         self.set(&[], [0; 16]);
+        self.boot42 = None;
+        self.chip_sub_revision = None;
     }
 
     pub fn gid(&self) -> Option<[u8; 16]> {
@@ -267,6 +277,10 @@ impl<'a> R620StaticInfo<'a> {
         decode_nvkv(input, |index, key, value| {
             if index == 0 {
                 match (key, value) {
+                    (0x0004, Value::U32(revision)) => {
+                        facts.chip_sub_revision =
+                            Some(u8::try_from(revision).map_err(|_| INVALID)?);
+                    }
                     (0x1010, Value::U64(bytes)) => facts.framebuffer_bytes = Some(bytes),
                     (0x2000, Value::Array { width: 1, bytes }) => {
                         facts.gpu_name = Some(bytes.strip_suffix(&[0]).ok_or(INVALID)?);
@@ -274,7 +288,7 @@ impl<'a> R620StaticInfo<'a> {
                     (0x2002, Value::Array { width: 1, bytes }) => {
                         facts.gpu_gid_sha1 = Some(bytes.try_into().map_err(|_| INVALID)?);
                     }
-                    (0x1010 | 0x2000 | 0x2002, _) => return Err(INVALID),
+                    (0x0004 | 0x1010 | 0x2000 | 0x2002, _) => return Err(INVALID),
                     _ => {}
                 }
             }

@@ -41,12 +41,14 @@ impl Key {
 struct Slot {
     gpu: *mut KernelGpu,
     pci: *mut c_void,
+    gpu_id: Option<u32>,
     generation: u64,
 }
 impl Slot {
     const EMPTY: Self = Self {
         gpu: ptr::null_mut(),
         pci: ptr::null_mut(),
+        gpu_id: None,
         generation: 0,
     };
 }
@@ -149,6 +151,19 @@ pub(crate) unsafe fn acquire_pci(pci: *mut c_void) -> Result<GpuLease, i32> {
         .ok_or(-19)?;
     unsafe { GpuLease::acquire_pinned(slot.gpu) }
 }
+
+/// # Safety
+/// Same module-context requirements as `acquire`. An ambiguous RM GPU ID
+/// does not select any device.
+pub(crate) unsafe fn acquire_gpu_id(id: u32) -> Result<GpuLease, i32> {
+    let mut lock = Locked::acquire();
+    let mut matches = lock.state().slots.iter().filter(|slot| slot.gpu_id == Some(id));
+    let slot = matches.next().ok_or(-19)?;
+    if matches.next().is_some() {
+        return Err(-17);
+    }
+    unsafe { GpuLease::acquire_pinned(slot.gpu) }
+}
 /// # Safety
 /// Exclusive probe owns the managed GPU's driver base and its same PCI lease.
 /// Keep the base until retirement has returned. Pointers are trusted kernel
@@ -199,6 +214,7 @@ pub unsafe extern "C" fn nv_rs_gpu_registry_publish(
         state.slots[index] = Slot {
             gpu,
             pci,
+            gpu_id: lease.pci_identity().ok().map(|identity| identity.gpu_id()),
             generation,
         };
         ptr::write(

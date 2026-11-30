@@ -586,12 +586,9 @@ pub(crate) fn copy_r620_gpu_identity(pci: *mut c_void, gpu_id: u32, out: &mut R6
     if !lease.pci_identity().is_ok_and(|identity| identity.gpu_id() == gpu_id) {
         return;
     }
-    #[cfg(not(nv_rs_edu_guest))]
-    {
-        let Ok(boot) = lease.boot() else { return; };
-        if BootId::from_pmc_boot(boot.boot0, boot.boot42).arch_family() != Some(ArchFamily::Ada) {
-            return;
-        }
+    let Ok(boot) = lease.boot() else { return; };
+    if BootId::from_pmc_boot(boot.boot0, boot.boot42).arch_family() != Some(ArchFamily::Ada) {
+        return;
     }
     let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
         return;
@@ -602,6 +599,65 @@ pub(crate) fn copy_r620_gpu_identity(pci: *mut c_void, gpu_id: u32, out: &mut R6
     let owner = unsafe { raw.cast::<R620PreparedDma>().as_ref() };
     if owner.stop_phase == AdaStopPhase::Running {
         out.copy_from(&owner.identity);
+        out.boot42 = Some(boot.boot42);
+    }
+}
+
+/// OSTIME correlation for a physical-function Ada session that is still
+/// running. Pin that GPU and hold its operation lock for the full sample set.
+#[inline(never)]
+pub(crate) fn r620_ada_os_time_samples(gpu_id: u32, samples: &mut [[u8; 16]]) -> Result<(), NvStatus> {
+    use nv_rs_core::{gpu::timer::read_ada_pf_time_ns, rmapi::status};
+
+    let lease = unsafe { crate::gpu_registry::acquire_gpu_id(gpu_id) }.map_err(|_| status::GPU_IS_LOST)?;
+    let identity = lease.pci_identity().map_err(|_| status::GPU_IS_LOST)?;
+    let boot = lease.boot().map_err(|_| status::GPU_IS_LOST)?;
+    if identity.is_virtfn
+        || BootId::from_pmc_boot(boot.boot0, boot.boot42).arch_family() != Some(ArchFamily::Ada)
+    {
+        return Err(status::NOT_SUPPORTED);
+    }
+    let mut guard = unsafe { lease.lock_register_io() }.map_err(|_| status::GPU_IS_LOST)?;
+    let raw = unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }
+        .map_err(|_| status::NOT_READY)?;
+    if unsafe { raw.cast::<R620PreparedDma>().as_ref() }.stop_phase != AdaStopPhase::Running {
+        return Err(status::NOT_READY);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let mut guest_registers = GuestAdaTimer;
+    #[cfg(nv_rs_edu_guest)]
+    let registers = &mut guest_registers;
+    #[cfg(not(nv_rs_edu_guest))]
+    let registers = &mut guard;
+    for sample in samples {
+        let cpu = LinuxClock.system_time();
+        let cpu_us = u64::from(cpu.seconds) * 1_000_000 + u64::from(cpu.microseconds);
+        sample[..8].copy_from_slice(&cpu_us.to_le_bytes());
+        let gpu_ns = read_ada_pf_time_ns(registers)?;
+        sample[8..].copy_from_slice(&gpu_ns.to_le_bytes());
+    }
+    Ok(())
+}
+
+#[cfg(nv_rs_edu_guest)]
+struct GuestAdaTimer;
+
+#[cfg(nv_rs_edu_guest)]
+impl RegisterIo for GuestAdaTimer {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        use nv_rs_core::gpu::timer::{ADA_PF_TIME_HI, ADA_PF_TIME_LO};
+
+        let time = LinuxClock.system_time();
+        let ns = u64::from(time.seconds) * 1_000_000_000 + u64::from(time.microseconds) * 1000;
+        match offset {
+            ADA_PF_TIME_HI => Ok((ns >> 32) as u32),
+            ADA_PF_TIME_LO => Ok(ns as u32 & !31),
+            _ => Err(NvStatus::INVALID_ARGUMENT),
+        }
+    }
+
+    fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
     }
 }
 
@@ -1543,7 +1599,7 @@ fn test_r620_init_exchange(
         unsafe { owner.dma.write_backing(&shared.backing, status, &frame[..32]) }
             .map_err(|err| err.0)?;
         const GID_OFFSET: usize = 24 + NAME_BYTES.next_multiple_of(8);
-        let mut response = [0u8; GID_OFFSET + 24];
+        let mut response = [0u8; GID_OFFSET + 32];
         response[..8].copy_from_slice(&0x1_2000_1010u64.to_le_bytes());
         response[8..16].copy_from_slice(&(8u64 << 30).to_le_bytes());
         response[16..24].copy_from_slice(&((NAME_BYTES as u64) << 32 | 0x3000_2000).to_le_bytes());
@@ -1551,7 +1607,8 @@ fn test_r620_init_exchange(
             *dst = core::hint::black_box(src);
         }
         response[GID_OFFSET..GID_OFFSET + 8].copy_from_slice(&0x10_3000_2002u64.to_le_bytes());
-        response[GID_OFFSET + 8..].copy_from_slice(&GID);
+        response[GID_OFFSET + 8..GID_OFFSET + 24].copy_from_slice(&GID);
+        response[GID_OFFSET + 24..].copy_from_slice(&0x1_0000_0004u64.to_le_bytes());
         let response_len = pack_gmcapi_620(
             frame,
             GmcApiHeader::response(gmcapi_cmd::GSP_INIT, response.len() as u32, 17, 0),

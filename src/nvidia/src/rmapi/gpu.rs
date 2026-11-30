@@ -3023,6 +3023,14 @@ pub fn bus_info_v2(gpu_id: u32, params: &mut [u8]) -> NvStatus {
 /// `count * 8` nested list of `(index, data)` pairs).
 #[inline(never)]
 pub fn bus_info_v1(gpu_id: u32, params: &[u8], nested: &mut [u8]) -> NvStatus {
+    bus_info_v1_values(params, nested, |index| bus_info_lookup(gpu_id, index))
+}
+
+fn bus_info_v1_values(
+    params: &[u8],
+    nested: &mut [u8],
+    lookup: impl Fn(u32) -> Option<u32>,
+) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -3033,7 +3041,7 @@ pub fn bus_info_v1(gpu_id: u32, params: &[u8], nested: &mut [u8]) -> NvStatus {
     }
     for i in 0..count {
         let idx = get(nested, 8 * i);
-        let Some(val) = bus_info_lookup(gpu_id, idx) else {
+        let Some(val) = lookup(idx) else {
             return status::NOT_SUPPORTED;
         };
         put(nested, 8 * i + 4, val);
@@ -5220,7 +5228,43 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // require their own hardware state and stay behind this boundary.
             match method.id {
                 CMD_VIRTUALIZATION_MODE | CMD_GPU_NAME_STRING | CMD_PCI_INFO | CMD_PCI_INFO_V2 => {}
-                CMD_GPU_GID_INFO if get(params, 4) == 2 => {}
+                CMD_GPU_GID_INFO if matches!(get(params, 4), 0 | 2) => {}
+                CMD_BUS_INFO => {
+                    return bus_info_v1_values(params, self.nested, |index| match index {
+                        // Type (PCIe), bus, device, and domain. Link metrics require
+                        // separate live PCIe data.
+                        0 | 0xf | 0x10 | 0x2c => bus_info_lookup(entry.gpu_id, index),
+                        _ => None,
+                    });
+                }
+                CMD_ARCH_INFO => {
+                    let (Some(boot42), Some(sub_revision)) = (
+                        gpu.r620_identity.boot42,
+                        gpu.r620_identity.chip_sub_revision,
+                    ) else {
+                        return status::NOT_READY;
+                    };
+                    let boot = crate::gpu::chip_arch::BootId::decode(gpu.boot0, boot42);
+                    put(params, 0, boot.architecture);
+                    put(params, 4, boot.implementation);
+                    put(params, 8, boot.major_rev << 4 | boot.minor_rev);
+                    params[12] = sub_revision;
+                    return status::OK;
+                }
+                CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO => {
+                    if params.len() != 264 {
+                        return status::INVALID_PARAM_STRUCT;
+                    }
+                    let count = usize::from(params[1]);
+                    if count > 16 || params[0] >> 4 > 1 {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    if params[0] != 1 {
+                        return status::NOT_SUPPORTED;
+                    }
+                    let (samples, _) = params[8..8 + count * 16].as_chunks_mut::<16>();
+                    return self.os.ada_os_time_samples(entry.gpu_id, samples);
+                }
                 _ => return status::NOT_SUPPORTED,
             }
         }

@@ -1,7 +1,7 @@
 //! Operating-system side of the RM API memory objects on the driver's own nodes
 //! (`rmapi::memory::OsMemory`), backed by `kernel-open/nvidia/rmapi_node.c`.
 //!
-//! No hardware is touched: pages come from the kernel's page allocator and are mapped into
+//! Page allocations come from the kernel's page allocator and are mapped into
 //! the CPU's address spaces only. What the original additionally does for the GPU (DMA/IOMMU
 //! mapping of pages, page-table memory, BAR1 mappings, the cache flush registers) is
 //! answered NOT_SUPPORTED or is a no-op here; each method says which.
@@ -71,6 +71,13 @@ unsafe extern "C" {
 pub struct KernelOs;
 
 impl OsMemory for KernelOs {
+    fn ada_os_time_samples(&mut self, gpu: u32, samples: &mut [[u8; 16]]) -> NvStatus {
+        match crate::gsp_bringup::r620_ada_os_time_samples(gpu, samples) {
+            Ok(()) => status::OK,
+            Err(error) => error,
+        }
+    }
+
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
     /// more than one page are NOT_SUPPORTED; past the node's page budget NO_MEMORY (0x51).
     /// The cache type is recorded only: the pages keep the kernel's cached attribute.
