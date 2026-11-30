@@ -14,7 +14,8 @@
 #include "pci_adapter.h"
 #endif
 #include "dma_adapter.h"
-#define NV_RS_DMA_SLOTS 64
+/* Room for 128 Radix3 firmware segments plus the boot and queue buffers. */
+#define NV_RS_DMA_SLOTS 144
 #define NV_RS_DMA_MAX_BYTES (16UL * 1024 * 1024)
 struct nv_rs_dma_slot {
     u64 token, bytes, alignment;

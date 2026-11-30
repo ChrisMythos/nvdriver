@@ -83,8 +83,10 @@ const NOTE_GSP_ADA_MMU_LOCK_START_PAGE: u32 = 0x4753_000a;
 const NOTE_GSP_ADA_VGA_WORKSPACE_PAGE: u32 = 0x4753_000b;
 const NOTE_GSP_ADA_FRTS_PAGE: u32 = 0x4753_000c;
 const NOTE_GSP_ADA_FWSEC_DMA: u32 = 0x4753_000d;
-const GSP_IMAGE_DMA_CHUNK: usize = 8 * 1024 * 1024;
-const GSP_IMAGE_DMA_SEGMENTS: usize = 8;
+// Radix3 maps each 4 KiB page independently. Keep coherent allocations below
+// the Linux DMA-direct allocator's maximum order, even without an IOMMU.
+const GSP_IMAGE_DMA_CHUNK: usize = 512 * 1024;
+const GSP_IMAGE_DMA_SEGMENTS: usize = 128;
 
 static mut GSP_ABI: GspAbiVersion = DEFAULT_GSP_ABI;
 
@@ -820,41 +822,53 @@ fn prepare_r620_firmware_dma(
     if image.len().div_ceil(GSP_IMAGE_DMA_CHUNK) > GSP_IMAGE_DMA_SEGMENTS {
         return Err(-7);
     }
-    let table_bytes = layout.pt_bytes as usize;
-    let scratch =
-        NonNull::new(unsafe { nv_rs_clock_store_alloc(table_bytes) }.cast::<u8>()).ok_or(-12)?;
-    let result = (|| {
-        let mut raw = R620PreparedDma::allocate(pci)?;
-        let owner = unsafe { raw.as_mut() };
-        let staged = stage_firmware_dma(
-            &mut owner.dma,
-            image,
-            signature,
-            layout,
-            unsafe { core::slice::from_raw_parts_mut(scratch.as_ptr(), table_bytes) },
-            &mut owner.image,
-            &mut owner.image_count,
-            &mut owner.radix3,
-            &mut owner.signature,
+    let mut raw = R620PreparedDma::allocate(pci)?;
+    let owner = unsafe { raw.as_mut() };
+    let staged = stage_r620_image(owner, image, signature, layout).and_then(|()| {
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_IMAGE_DMA, layout.num_pages as u32) };
+        stage_r620_boot_assets(
+            lease,
+            boot_id,
+            owner,
+            image.len() as u64,
+            signature.len().next_multiple_of(256) as u64,
         )
-        .and_then(|()| {
-            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_IMAGE_DMA, layout.num_pages as u32) };
-            stage_r620_boot_assets(
-                lease,
-                boot_id,
-                owner,
-                image.len() as u64,
-                signature.len().next_multiple_of(256) as u64,
-            )
-        });
-        match staged {
-            Ok(()) => Ok(raw),
-            Err(err) => {
-                let _ = unsafe { R620PreparedDma::close_unpublished(raw) };
-                Err(err)
-            }
+    });
+    match staged {
+        Ok(()) => Ok(raw),
+        Err(err) => {
+            let _ = unsafe { R620PreparedDma::close_unpublished(raw) };
+            Err(err)
         }
-    })();
+    }
+}
+
+#[inline(never)]
+fn stage_r620_image(
+    owner: &mut R620PreparedDma,
+    image: &[u8],
+    signature: &[u8],
+    layout: GspRadix3Layout,
+) -> Result<(), i32> {
+    let table_bytes = layout.pt_bytes as usize;
+    let count = image.len().div_ceil(GSP_IMAGE_DMA_CHUNK);
+    if count > GSP_IMAGE_DMA_SEGMENTS {
+        return Err(-7);
+    }
+    let total = table_bytes + count * mem::size_of::<(u64, u64)>();
+    let scratch = NonNull::new(unsafe { nv_rs_clock_store_alloc(total) }.cast::<u8>()).ok_or(-12)?;
+    let result = unsafe {
+        // kvzalloc storage and the page-sized table region align the tuple
+        // array. Zeroed tuples and the table workspace are valid and disjoint.
+        let tables = core::slice::from_raw_parts_mut(scratch.as_ptr(), table_bytes);
+        let segments = core::slice::from_raw_parts_mut(
+            scratch.as_ptr().add(table_bytes).cast::<(u64, u64)>(), count,
+        );
+        stage_firmware_dma(
+            &mut owner.dma, image, signature, layout, tables, segments,
+            &mut owner.image, &mut owner.image_count, &mut owner.radix3, &mut owner.signature,
+        )
+    };
     let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
     result
 }
@@ -1099,17 +1113,16 @@ fn stage_firmware_dma(
     signature: &[u8],
     layout: GspRadix3Layout,
     tables: &mut [u8],
+    segments: &mut [(u64, u64)],
     image_dma: &mut [mem::MaybeUninit<DmaBuffer>; GSP_IMAGE_DMA_SEGMENTS],
     image_count: &mut usize,
     table_dma: &mut Option<DmaBuffer>,
     sig_dma: &mut Option<DmaBuffer>,
 ) -> Result<(), i32> {
-    let mut segments = [(0, 0); GSP_IMAGE_DMA_SEGMENTS];
-    let count = image.len().div_ceil(GSP_IMAGE_DMA_CHUNK);
     for ((part, slot), segment) in image
         .chunks(GSP_IMAGE_DMA_CHUNK)
         .zip(image_dma)
-        .zip(&mut segments)
+        .zip(segments.iter_mut())
     {
         let bytes = (part.len().div_ceil(4096) * 4096) as u64;
         let buffer = slot.write(DmaBuffer::allocate(dma, bytes)?);
@@ -1120,7 +1133,7 @@ fn stage_firmware_dma(
     }
     let table = table_dma.insert(DmaBuffer::allocate(dma, layout.pt_bytes)?);
     layout
-        .write_zeroed_tables(table.mapping.address, &segments[..count], tables)
+        .write_zeroed_tables(table.mapping.address, segments, tables)
         .ok_or(-22)?;
     unsafe { dma.write_backing(&table.backing, 0, tables) }.map_err(|err| err.0)?;
     dma.flush_backing(&table.backing).map_err(|err| err.0)?;
@@ -1336,6 +1349,23 @@ pub(crate) unsafe fn test_r620_publish_identity(pci: *mut c_void) -> Result<(), 
     let mut guard = unsafe { lease.lock_register_io() }?;
     let mut owner = R620PreparedDma::allocate(pci)?;
     attach_r620_owner(&lease, &mut guard, owner)?;
+    #[cfg(nv_rs_edu_r620_image)]
+    {
+        let fw = gsp_image::GspFirmware::parse(include_bytes!(env!("NV_RS_R620_TEST_IMAGE")))
+            .map_err(|_| -22)?;
+        let boot = lease.boot()?;
+        let profile = BootId::decode(boot.boot0, boot.boot42).profile().ok_or(-95)?;
+        let image = fw.fwimage().ok_or(-22)?;
+        let signature = fw.signature_for(&profile, false).ok_or(-22)?;
+        let layout = GspRadix3Layout::compute(image.len() as u64).ok_or(-22)?;
+        if image.len() <= 8 * 1024 * 1024
+            || !fw.validate_version(gsp_image::expected_fw_version(GspAbiVersion::R620))
+        {
+            return Err(-22);
+        }
+        stage_r620_image(unsafe { owner.as_mut() }, image, signature, layout)?;
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_IMAGE_DMA, layout.num_pages as u32) };
+    }
     let result = test_r620_init_exchange(
         unsafe { owner.as_mut() }, &info, GuestAdaRun::PublishIdentity,
     );

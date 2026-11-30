@@ -185,6 +185,8 @@ static int runtime_kthread_fn(void *data)
     WRITE_ONCE(owner->runtime_task, NULL);
     if (!owner->runtime_parked) {
         owner->runtime_error = err ? err : -EIO;
+        dev_warn_ratelimited(nv_rs_pci_device(owner->pci),
+                             "runtime initialization failed: %d\n", owner->runtime_error);
         complete(&owner->runtime_ready);
     }
     mutex_lock(&runtime_owner_lock);

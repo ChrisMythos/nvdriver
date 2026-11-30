@@ -175,3 +175,9 @@ buffers for the modeled firmware exchange and supplies a modeled GPU timer
 aperture. Serial logs are saved as target/vm/nvml*-serial.log. Physical
 firmware execution, hardware initialization, telemetry values and CUDA
 execution are outside the assertions.
+
+To also exercise segmented DMA staging of a full-size signed R620 image, set
+NV_RS_R620_TEST_IMAGE to the installed gsp_ga10x.bin when running
+tools/vm/build_guest_test.sh, rebuild the initramfs and run the Ada variant.
+This stages the actual ELF firmware in separate coherent buffers before the
+modeled startup. No firmware instructions run in EDU.

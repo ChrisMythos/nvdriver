@@ -34,6 +34,11 @@ if [ -n "${NV_RS_ADA_SCRUBBER_ARCHIVE:-}" ]; then
     done
     RUSTFLAGS="$RUSTFLAGS --cfg=nv_rs_edu_scrubber_asset"
 fi
+if [ -n "${NV_RS_R620_TEST_IMAGE:-}" ]; then
+    NV_RS_R620_TEST_IMAGE=$(realpath -e -- "$NV_RS_R620_TEST_IMAGE")
+    export NV_RS_R620_TEST_IMAGE
+    RUSTFLAGS="$RUSTFLAGS --cfg=nv_rs_edu_r620_image"
+fi
 if grep -qx 'CONFIG_X86_KERNEL_IBT=y' "$KERNEL_BUILD/.config"; then
     RUSTFLAGS="$RUSTFLAGS -Z cf-protection=branch -C jump-tables=no"
 fi
