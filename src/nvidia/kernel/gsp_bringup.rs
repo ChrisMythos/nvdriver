@@ -596,6 +596,15 @@ fn encode_r620_linux_system_info(lease: &GpuLease, out: &mut [u8]) -> Result<usi
     }
     let pci = R620PciInfo::from_linux_bars(raw.pci_identity, raw.bars, identity.domain_bus_device())
         .ok_or(-22)?;
+    encode_r620_linux_pf(pci, &raw, out)
+}
+
+#[inline(never)]
+fn encode_r620_linux_pf(
+    pci: R620PciInfo,
+    raw: &LinuxGspPciInfo,
+    out: &mut [u8],
+) -> Result<usize, i32> {
     // This is the base PF payload. Optional platform and virtualization
     // services must supply their own state before those paths can be enabled.
     let info = R620SystemInfo {
@@ -871,26 +880,107 @@ pub(crate) unsafe fn test_r620_queue_dma(pci: *mut c_void) -> Result<(), i32> {
     let mut dma = LinuxDma::from_owned_pci(pci, 32).map_err(|err| err.0)?;
     let mut queues = R620QueueDma { shared: None, rm_args: None, libos_args: None };
     let result = stage_r620_queue_dma(&mut dma, &mut queues).and_then(|()| {
-        let shared = queues.shared.as_ref().ok_or(-5)?;
-        let mut queue = LinuxR620Queue { dma: &mut dma, buffer: shared };
-        let mut status = [0xff; 32];
-        queue.read(R620BootQueues::STATUS_OFFSET, &mut status).map_err(status_errno)?;
-        if status.iter().any(|&byte| byte != 0) {
-            return Err(-5);
-        }
-        let command_offset = R620BootQueues::COMMAND_OFFSET + R620BootQueues::PAGE_BYTES;
-        let command = 0x4d43_5450u32.to_le_bytes();
-        queue.write(command_offset, &command).map_err(status_errno)?;
-        let mut observed = [0; 4];
-        dma.read_backing(&shared.backing, command_offset as u64, &mut observed).map_err(|err| err.0)?;
-        if observed != command {
-            return Err(-5);
-        }
-        Ok(())
+        test_r620_init_exchange(&mut dma, queues.shared.as_ref().ok_or(-5)?, &pci_info)
     });
     queues.release(&mut dma);
     let close = dma.close_in_place().map_err(|err| err.0);
     result.and(close)
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[inline(never)]
+fn test_r620_init_exchange(
+    dma: &mut LinuxDma,
+    shared: &DmaBuffer,
+    pci_info: &LinuxGspPciInfo,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::{
+        gsp_info::R620StaticInfo,
+        gsp_rpc::{gmcapi_cmd, pack_gmcapi_620, unpack_gmcapi_620, GmcApiHeader},
+        gsp_transport::R620LinkedQueues,
+    };
+
+    struct FirmwareRegisters {
+        state: u8,
+    }
+    impl RegisterIo for FirmwareRegisters {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match (offset, self.state) {
+                (0x110c04, 1) => Ok(0),
+                (0x110c80, 2) => Ok(1),
+                _ => Err(NvStatus::INVALID_ARGUMENT),
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match (offset, value, self.state) {
+                (0x110c84, 0, 0) | (0x110c00, 1, 1) | (0x110c84, 1, 2) => {
+                    self.state += 1;
+                    Ok(())
+                }
+                _ => Err(NvStatus::INVALID_ARGUMENT),
+            }
+        }
+    }
+
+    const FRAME_BYTES: usize = 16 * MSG_PAGE_BYTES;
+    const SYSTEM_BYTES: usize = 512;
+    let scratch = NonNull::new(
+        unsafe { nv_rs_clock_store_alloc(FRAME_BYTES + SYSTEM_BYTES) }.cast::<u8>(),
+    ).ok_or(-12)?;
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(scratch.as_ptr(), FRAME_BYTES + SYSTEM_BYTES)
+    };
+    let (frame, system) = bytes.split_at_mut(FRAME_BYTES);
+    let result = (|| {
+        let pci = R620PciInfo::from_linux_bars(pci_info.pci_identity, pci_info.bars, 0x100)
+            .ok_or(-22)?;
+        let system_bytes = encode_r620_linux_pf(pci, pci_info, system)?;
+        let system = &system[..system_bytes];
+        let status_header = [2u32, 0x80000, 4096, 127, 4096, 0, 0, 0];
+        for (out, value) in frame.as_chunks_mut::<4>().0.iter_mut().zip(status_header) {
+            *out = value.to_le_bytes();
+        }
+        let status = R620BootQueues::STATUS_OFFSET as u64;
+        let status_slot = status + MSG_PAGE_BYTES as u64;
+        unsafe { dma.write_backing(&shared.backing, status, &frame[..32]) }
+            .map_err(|err| err.0)?;
+        let response: [u8; 16] = [
+            0x10, 0x10, 0, 0x20, 1, 0, 0, 0,
+            0, 0, 0, 0, 2, 0, 0, 0,
+        ];
+        let response_len = pack_gmcapi_620(
+            frame,
+            GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 16, 17, 0),
+            &response,
+        ).map_err(|_| -22)?;
+        unsafe { dma.write_backing(&shared.backing, status_slot, &frame[..response_len]) }
+            .map_err(|err| err.0)?;
+
+        let mut regs = FirmwareRegisters { state: 0 };
+        let mut memory = LinuxR620Queue { dma, buffer: shared };
+        let mut queue = R620LinkedQueues::link(
+            &mut regs, |offset, header| memory.read(offset, header), || false,
+        ).map_err(status_errno)?;
+        let response_len = queue.init_rpc(&mut regs, &mut memory, frame, system, 17, || false)
+            .map_err(status_errno)?;
+        let info = R620StaticInfo::decode(&frame[..response_len]).map_err(status_errno)?;
+        if info.framebuffer_bytes != Some(8 << 30) || regs.state != 3 {
+            return Err(-5);
+        }
+        let command_slot = (R620BootQueues::COMMAND_OFFSET + MSG_PAGE_BYTES) as u64;
+        unsafe { dma.read_backing(&shared.backing, command_slot, &mut frame[..MSG_PAGE_BYTES]) }
+            .map_err(|err| err.0)?;
+        let (header, sent) = unpack_gmcapi_620(&frame[..MSG_PAGE_BYTES]).map_err(|_| -22)?;
+        if header.command_id() != gmcapi_cmd::GSP_INIT || header.sequence != 17
+            || sent.len() != system.len()
+            || sent.iter().zip(system).any(|(&actual, &expected)| core::hint::black_box(actual) != expected)
+        {
+            return Err(-5);
+        }
+        Ok(())
+    })();
+    let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
+    result
 }
 
 /// Stage the CPU-owned queue header and cold-boot argument records. This
