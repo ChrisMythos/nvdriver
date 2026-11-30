@@ -529,6 +529,19 @@ pub fn pack_gmcapi_620(
 /// Reads the advertised size from the first queue page, before collecting any
 /// remaining pages. The queue tag and both lengths must describe GMCAPI.
 pub fn gmcapi_620_frame_size(first_page: &[u8]) -> Result<usize, Error> {
+    unencrypted_620_frame_size(first_page, NVDM_TYPE_GMCAPI, GMCAPI_HEADER_BYTES)
+}
+
+/// Reads the unencrypted RM RPC extent before fetching the complete message.
+pub fn rm_rpc_620_frame_size(first_page: &[u8]) -> Result<usize, Error> {
+    unencrypted_620_frame_size(first_page, NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES)
+}
+
+fn unencrypted_620_frame_size(
+    first_page: &[u8],
+    expected_type: u8,
+    header_bytes: usize,
+) -> Result<usize, Error> {
     let prefix = first_page
         .get(..MSG_ELEM_HDR_620_NO_ENC)
         .ok_or(Error::BufferTooSmall)?;
@@ -539,7 +552,7 @@ pub fn gmcapi_620_frame_size(first_page: &[u8]) -> Result<usize, Error> {
     }
     if magic != MCTP_MAGIC
         || nvdm_header_vendor_id(nvdm) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16
-        || nvdm_header_type(nvdm) != NVDM_TYPE_GMCAPI
+        || nvdm_header_type(nvdm) != expected_type
     {
         return Err(Error::BadSignature);
     }
@@ -547,7 +560,7 @@ pub fn gmcapi_620_frame_size(first_page: &[u8]) -> Result<usize, Error> {
         return Err(Error::BadVersion);
     }
     let total = total as usize;
-    if !(MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES..=16 * MSG_PAGE_BYTES).contains(&total)
+    if !(MSG_ELEM_HDR_620_NO_ENC + header_bytes..=16 * MSG_PAGE_BYTES).contains(&total)
         || total - MSG_ELEM_HDR_620_NO_ENC != size as usize
     {
         return Err(Error::BadLength);

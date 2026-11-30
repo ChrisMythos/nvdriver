@@ -997,7 +997,10 @@ fn test_r620_init_exchange(
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::{
         gsp_boot::{AdaColdBoot, AdaNormalUnload},
-        gsp_rpc::{gmcapi_cmd, pack_gmcapi_620, unpack_gmcapi_620, GmcApiHeader},
+        gsp_rpc::{
+            gmcapi_cmd, pack_gmcapi_620, pack_message_620, unpack_gmcapi_620, unpack_message_620,
+            AllocRootPayload, GmcApiHeader, RpcHeader, ALLOC_ROOT_PAYLOAD_BYTES, NVDM_TYPE_RM_RPC,
+        },
     };
 
     struct FirmwareRegisters {
@@ -1027,7 +1030,9 @@ fn test_r620_init_exchange(
                 (0x111388, 5) => 0x80,
                 (0x110c04, 6) => 0,
                 (0x110c04, 8) => 1,
+                (0x110c04, 15) => 2,
                 (0x110c80, 7) => 1,
+                (0x110c80, 14) => 2,
                 (0x110040, 9) => 0,
                 (0x110040, 10) => 1 << 31,
                 (0x118128, 12) => 1,
@@ -1045,8 +1050,11 @@ fn test_r620_init_exchange(
                 (0x111668, 0x111, 1)
                 | (0x840100, 2, 3) | (0x110080, 0x1234, 4)
                 | (0x110c84, 0, 5) | (0x110c00, 1, 6) | (0x110c84, 1, 7)
-                | (0x110c00, 2, 8) | (0x110084, 0x197, 10)
+                | (0x110084, 0x197, 10)
                 | (0x110100, 2, 11) | (0x840100, 2, 12) => self.state += 1,
+                (0x110c00, 2, 8) => self.state = 14,
+                (0x110c84, 2, 14) => self.state = 15,
+                (0x110c00, 3, 15) => self.state = 9,
                 (0x110040, low, 2) if low == self.libos as u32 => {}
                 (0x110044, high, 2) if high == (self.libos >> 32) as u32 => self.state = 3,
                 (0x840040, low, 3) if low == self.wpr as u32 => {}
@@ -1137,13 +1145,41 @@ fn test_r620_init_exchange(
         {
             return Err(-5);
         }
+        let mut payload = [0; ALLOC_ROOT_PAYLOAD_BYTES];
+        AllocRootPayload::new(0x77, 42, b"guest-r620").encode(&mut payload).map_err(|_| -22)?;
+        let matches_payload = |bytes: &[u8]| {
+            bytes.len() == payload.len() && bytes.iter().zip(&payload)
+                .all(|(&actual, &expected)| core::hint::black_box(actual) == expected)
+        };
+        let request = RpcHeader::request(func::ALLOC_ROOT, ALLOC_ROOT_PAYLOAD_BYTES as u32, 18, 0);
+        let mut response = request;
+        response.rpc_result = 0;
+        let (response_bytes, _) = pack_message_620(
+            frame, NVDM_TYPE_RM_RPC, &response, &payload, false, None,
+        ).map_err(|_| -22)?;
+        unsafe { dma.write_backing(&shared.backing, status_slot + MSG_PAGE_BYTES as u64, &frame[..response_bytes]) }
+            .map_err(|err| err.0)?;
         let mut memory = LinuxR620Queue { dma, buffer: shared };
-        queues.submit_normal_suspend(&mut regs, &mut memory, frame, 18, || false)
+        queues.submit_rm_rpc(&mut regs, &mut memory, frame, &request, &payload, || false)
             .map_err(status_errno)?;
         unsafe { dma.read_backing(&shared.backing, command_slot + MSG_PAGE_BYTES as u64, &mut frame[..MSG_PAGE_BYTES]) }
             .map_err(|err| err.0)?;
+        let (kind, header, sent) = unpack_message_620(frame, false).map_err(|_| -22)?;
+        if kind != NVDM_TYPE_RM_RPC || header != request || !matches_payload(sent) {
+            return Err(-5);
+        }
+        let mut memory = LinuxR620Queue { dma, buffer: shared };
+        let (header, received) = queues.receive_rm_rpc(&mut regs, &mut memory, frame, || false)
+            .map_err(status_errno)?;
+        if header != response || !matches_payload(received) {
+            return Err(-5);
+        }
+        queues.submit_normal_suspend(&mut regs, &mut memory, frame, 19, || false)
+            .map_err(status_errno)?;
+        unsafe { dma.read_backing(&shared.backing, command_slot + 2 * MSG_PAGE_BYTES as u64, &mut frame[..MSG_PAGE_BYTES]) }
+            .map_err(|err| err.0)?;
         let (header, sent) = unpack_gmcapi_620(&frame[..MSG_PAGE_BYTES]).map_err(|_| -22)?;
-        if header != GmcApiHeader::request(gmcapi_cmd::GSP_SUSPEND, 8, 18, 0)
+        if header != GmcApiHeader::request(gmcapi_cmd::GSP_SUSPEND, 8, 19, 0)
             || sent != [0; 8]
         {
             return Err(-5);
