@@ -32,7 +32,7 @@ use nv_rs_core::{
         fwsec_vbios::{capture_ada_fwsec, AdaFwsecDma, FwsecCommand, FwsecPrepareError, ADA_PROM_BYTES},
         gsp_boot::{
             init_ada_r620_wpr, read_ada_framebuffer_bounds, read_ada_vga_workspace, AdaBootWait,
-            AdaColdBoot, AdaWprFirmware,
+            AdaColdBoot, AdaNormalUnload, AdaWprFirmware,
             AdaWprPolicy, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout,
             LibosMemoryRegionInitArgument, LibosMemoryRegionKind, LibosMemoryRegionLoc,
         },
@@ -301,12 +301,24 @@ impl DmaBuffer {
     }
 }
 
-/// Owns the R620 allocations across preflight and Ada startup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdaStopPhase {
+    Inactive,
+    Running,
+    SuspendIssued,
+    Finishing,
+    Stopped,
+}
+
+/// Owns the R620 allocations across preflight, Ada startup, and normal stop.
 struct R620PreparedDma {
     dma: LinuxDma,
     dma_exposed: bool,
     buffers_closed: bool,
     linked: Option<R620LinkedQueues>,
+    stop_phase: AdaStopPhase,
+    chip_id0: u32,
+    poll_limit: u32,
     image: [mem::MaybeUninit<DmaBuffer>; GSP_IMAGE_DMA_SEGMENTS],
     image_count: usize,
     radix3: Option<DmaBuffer>,
@@ -368,6 +380,9 @@ impl R620PreparedDma {
             ptr::addr_of_mut!((*p).dma_exposed).write(false);
             ptr::addr_of_mut!((*p).buffers_closed).write(false);
             ptr::addr_of_mut!((*p).linked).write(None);
+            ptr::addr_of_mut!((*p).stop_phase).write(AdaStopPhase::Inactive);
+            ptr::addr_of_mut!((*p).chip_id0).write(0);
+            ptr::addr_of_mut!((*p).poll_limit).write(0);
             ptr::addr_of_mut!((*p).image_count).write(0);
             ptr::addr_of_mut!((*p).radix3).write(None);
             ptr::addr_of_mut!((*p).signature).write(None);
@@ -478,7 +493,54 @@ impl R620PreparedDma {
             .execute(io, &mut memory, frame, system_info, || self.dma_exposed = true, retry)
             .map_err(status_errno)?;
         self.linked = Some(queues);
+        self.chip_id0 = chip_id0;
+        self.poll_limit = poll_limit;
+        self.stop_phase = AdaStopPhase::Running;
         Ok(info)
+    }
+
+    #[cfg_attr(not(nv_rs_edu_guest), allow(dead_code))]
+    #[inline(never)]
+    fn stop_ada<R: RegisterIo>(
+        &mut self,
+        io: &mut R,
+        frame: &mut [u8],
+        sequence: u64,
+        mut service_pending: impl FnMut(&mut R) -> Result<(), NvStatus>,
+        mut retry: impl FnMut() -> bool,
+    ) -> Result<(), i32> {
+        match self.stop_phase {
+            AdaStopPhase::Stopped => return Ok(()),
+            // A failed startup has no linked queue. A failed reset may have
+            // replaced the suspend mailbox with Falcon data. Retain either.
+            AdaStopPhase::Inactive | AdaStopPhase::Finishing => return Err(-16),
+            AdaStopPhase::Running | AdaStopPhase::SuspendIssued => {}
+        }
+        let unload = AdaNormalUnload {
+            fwsec_sb: &self.fwsec_sb.as_ref().ok_or(-5)?.1,
+            booter_unload: &self.sec2[1].as_ref().ok_or(-5)?.1,
+            chip_id0: self.chip_id0,
+            poll_limit: self.poll_limit,
+        };
+        if self.stop_phase == AdaStopPhase::Running {
+            let mut memory = LinuxR620Queue {
+                dma: &mut self.dma,
+                buffer: self.queues.shared.as_ref().ok_or(-5)?,
+            };
+            self.linked.as_mut().ok_or(-5)?.submit_normal_suspend(
+                io, &mut memory, frame, sequence,
+                || self.stop_phase = AdaStopPhase::SuspendIssued,
+                &mut retry,
+            ).map_err(status_errno)?;
+        }
+        AdaNormalUnload::wait_for_suspend(io, |io| {
+            service_pending(io)?;
+            Ok(retry())
+        }).map_err(status_errno)?;
+        self.stop_phase = AdaStopPhase::Finishing;
+        unload.finish_suspended(io, retry).map_err(status_errno)?;
+        self.stop_phase = AdaStopPhase::Stopped;
+        Ok(())
     }
 }
 
@@ -1019,7 +1081,7 @@ pub(crate) unsafe fn test_r620_queue_dma(lease: &GpuLease) -> Result<(), i32> {
             return Err(-5);
         }
         let mut guard = lease.lock_register_io()?;
-        for fail_after_dma in [true, false] {
+        for (fail_after_dma, fail_suspend_doorbell) in [(true, false), (false, true), (false, false)] {
             let prepared = R620PreparedDma::allocate(pci)?;
             attach_r620_owner(lease, &mut guard, prepared)?;
             let stored = lease.software_allocation(&mut guard, &R620_OWNER_OPS)?
@@ -1027,7 +1089,9 @@ pub(crate) unsafe fn test_r620_queue_dma(lease: &GpuLease) -> Result<(), i32> {
             if stored != prepared {
                 return Err(-5);
             }
-            let result = test_r620_init_exchange(&mut *stored.as_ptr(), &pci_info, fail_after_dma);
+            let result = test_r620_init_exchange(
+                &mut *stored.as_ptr(), &pci_info, fail_after_dma, fail_suspend_doorbell,
+            );
             let close = lease.close_software(&mut guard, &R620_OWNER_OPS);
             if close != Err(-16) {
                 return result.and(close).and(Err(-5));
@@ -1123,9 +1187,9 @@ fn test_r620_init_exchange(
     owner: &mut R620PreparedDma,
     pci_info: &LinuxGspPciInfo,
     fail_after_dma: bool,
+    fail_suspend_doorbell: bool,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::{
-        gsp_boot::AdaNormalUnload,
         gsp_rpc::{
             gmcapi_cmd, pack_gmcapi_620, pack_message_620, unpack_gmcapi_620, unpack_message_620,
             AllocRootPayload, GmcApiHeader, RpcHeader, ALLOC_ROOT_PAYLOAD_BYTES, NVDM_TYPE_RM_RPC,
@@ -1138,6 +1202,7 @@ fn test_r620_init_exchange(
         state: u8,
         scrubber_started: bool,
         fail_after_dma: bool,
+        fail_suspend_doorbell: bool,
         gsp_reset: u32,
         sec2_reset: u32,
         libos: u64,
@@ -1193,7 +1258,12 @@ fn test_r620_init_exchange(
                 (0x110c84, 2, 14) => self.state = 16,
                 (0x110c84, 3, 16) => self.state = 17,
                 (0x110c84, 4, 17) => self.state = 15,
-                (0x110c00, 3, 15) => self.state = 9,
+                (0x110c00, 3, 15) => {
+                    self.state = 9;
+                    if self.fail_suspend_doorbell {
+                        return Err(NvStatus(0xffff));
+                    }
+                }
                 (0x110040, low, 2) if low == self.libos as u32 => {}
                 (0x110044, high, 2) if high == (self.libos >> 32) as u32 => self.state = 3,
                 (0x840040, low, 3) if low == self.wpr as u32 => {}
@@ -1251,6 +1321,7 @@ fn test_r620_init_exchange(
             state: 0,
             scrubber_started: false,
             fail_after_dma,
+            fail_suspend_doorbell,
             gsp_reset: 0,
             sec2_reset: 0,
             libos: owner.queues.libos_args.as_ref().ok_or(-5)?.mapping.address,
@@ -1333,8 +1404,15 @@ fn test_r620_init_exchange(
         if !dispatched || header != response || !matches_payload(&frame[received..received + received_bytes]) {
             return Err(-5);
         }
-        queues.submit_normal_suspend(&mut regs, &mut memory, frame, 19, || false)
-            .map_err(status_errno)?;
+        let stop_error = if fail_suspend_doorbell { -5 } else { -110 };
+        if owner.stop_ada(&mut regs, frame, 19, |_| Ok(()), || false) != Err(stop_error)
+            || owner.stop_phase != AdaStopPhase::SuspendIssued
+            || !owner.dma_exposed
+        {
+            return Err(-5);
+        }
+        let shared = owner.queues.shared.as_ref().ok_or(-5)?;
+        let dma = &mut owner.dma;
         unsafe { dma.read_backing(&shared.backing, command_slot + 2 * MSG_PAGE_BYTES as u64, &mut frame[..MSG_PAGE_BYTES]) }
             .map_err(|err| err.0)?;
         let (header, sent) = unpack_gmcapi_620(&frame[..MSG_PAGE_BYTES]).map_err(|_| -22)?;
@@ -1343,23 +1421,18 @@ fn test_r620_init_exchange(
         {
             return Err(-5);
         }
-        let unload = AdaNormalUnload {
-            fwsec_sb: &owner.fwsec_sb.as_ref().ok_or(-5)?.1,
-            booter_unload: &owner.sec2[1].as_ref().ok_or(-5)?.1,
-            chip_id0: CHIP_ID,
-            poll_limit: POLL_LIMIT,
-        };
-        if unload.finish(&mut regs, |_| Ok(false), || false) != Err(NvStatus(0x65)) {
-            return Err(-5);
-        }
-        unload.finish(&mut regs, |regs| {
+        let mut wait_once = [true].into_iter();
+        owner.stop_ada(&mut regs, frame, 19, |regs| {
             if regs.state != 9 {
-                return Ok(false);
+                return Err(NvStatus::INVALID_ARGUMENT);
             }
             regs.state = 10;
-            Ok(true)
-        }, || false).map_err(status_errno)?;
-        if regs.state != 13 {
+            Ok(())
+        }, || wait_once.next().unwrap_or(false))?;
+        if regs.state != 13 || owner.stop_phase != AdaStopPhase::Stopped || !owner.dma_exposed {
+            return Err(-5);
+        }
+        if owner.stop_ada(&mut regs, frame, 19, |_| Err(NvStatus::INVALID_ARGUMENT), || false).is_err() {
             return Err(-5);
         }
         Ok(())

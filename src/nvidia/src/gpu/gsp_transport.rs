@@ -124,7 +124,7 @@ impl R620LinkedQueues {
     ) -> Result<(), NvStatus> {
         let invalid = NvStatus::INVALID_ARGUMENT;
         let total = super::gsp_rpc::pack_gmcapi_620(frame, header, payload).map_err(|_| invalid)?;
-        self.submit_frame(io, memory, &frame[..total], retry)
+        self.submit_frame(io, memory, &frame[..total], || {}, retry)
     }
 
     fn submit_frame(
@@ -132,6 +132,7 @@ impl R620LinkedQueues {
         io: &mut impl RegisterIo,
         memory: &mut impl R620QueueMemory,
         packet: &[u8],
+        publish: impl FnOnce(),
         mut retry: impl FnMut() -> bool,
     ) -> Result<(), NvStatus> {
         let pages = packet.len().div_ceil(MSG_PAGE_BYTES) as u32;
@@ -147,6 +148,8 @@ impl R620LinkedQueues {
                 page,
             )?;
         }
+        // A failing register write can still have reached the device.
+        publish();
         self.submit(io, pages)
     }
 
@@ -158,17 +161,17 @@ impl R620LinkedQueues {
         memory: &mut impl R620QueueMemory,
         frame: &mut [u8],
         sequence: u64,
+        publish: impl FnOnce(),
         retry: impl FnMut() -> bool,
     ) -> Result<(), NvStatus> {
-        use super::gsp_rpc::{gmcapi_cmd, GmcApiHeader};
-        self.submit_gmcapi(
-            io,
-            memory,
+        use super::gsp_rpc::{gmcapi_cmd, pack_gmcapi_620, GmcApiHeader};
+        let total = pack_gmcapi_620(
             frame,
             GmcApiHeader::request(gmcapi_cmd::GSP_SUSPEND, 8, sequence, 0),
             &0u64.to_le_bytes(),
-            retry,
         )
+        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        self.submit_frame(io, memory, &frame[..total], publish, retry)
     }
 
     const TX_SLOTS: u32 = (R620BootQueues::COMMAND_BYTES / R620BootQueues::PAGE_BYTES - 1) as u32;
@@ -300,7 +303,7 @@ impl R620LinkedQueues {
     ) -> Result<(), NvStatus> {
         let (total, _) = pack_message_620(frame, NVDM_TYPE_RM_RPC, header, payload, false, None)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        self.submit_frame(io, memory, &frame[..total], retry)
+        self.submit_frame(io, memory, &frame[..total], || {}, retry)
     }
 
     /// Collects a reply or event of either supported type into caller storage.

@@ -2061,32 +2061,36 @@ pub struct AdaNormalUnload<'a> {
 }
 
 impl AdaNormalUnload<'_> {
-    /// Waits for LibOS to suspend, resets the GSP into Falcon mode, runs
-    /// FWSEC-SB and clears WPR2. The caller retains the DMA mappings until
-    /// the device owner separately establishes that unmapping is safe.
-    ///
+    /// Waits for LibOS to acknowledge the existing GSP_SUSPEND request.
     /// The poll callback services pending GSP events and enforces a deadline.
-    pub fn finish<R: super::registers::RegisterIo>(
-        &self,
+    pub fn wait_for_suspend<R: super::registers::RegisterIo>(
         io: &mut R,
         mut service_pending: impl FnMut(&mut R) -> Result<bool, nv_rs_abi::NvStatus>,
-        mut retry_reset: impl FnMut() -> bool,
     ) -> Result<(), nv_rs_abi::NvStatus> {
         use nv_rs_abi::NvStatus;
-        if self.poll_limit == 0 {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
         loop {
             let mailbox = io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX0)?;
             if mailbox == u32::MAX || mailbox >> 16 == 0xbadf {
                 return Err(NvStatus(0xffff));
             }
             if mailbox & (1 << 31) != 0 {
-                break;
+                return Ok(());
             }
             if !service_pending(io)? {
                 return Err(NvStatus(0x65));
             }
+        }
+    }
+
+    /// Resets the suspended GSP into Falcon mode, runs FWSEC-SB and clears
+    /// WPR2. DMA stays mapped until the device owner establishes quiescence.
+    pub fn finish_suspended(
+        &self,
+        io: &mut impl super::registers::RegisterIo,
+        mut retry_reset: impl FnMut() -> bool,
+    ) -> Result<(), nv_rs_abi::NvStatus> {
+        if self.poll_limit == 0 {
+            return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
         }
         reset_ada_into_falcon(
             io,
