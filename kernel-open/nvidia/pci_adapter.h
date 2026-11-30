@@ -17,6 +17,11 @@ bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
 /* Internal mapping metadata only. Caller retains the PCI lease throughout use;
  * mapped is this driver's kernel mapping, never a userspace-visible address. */
 int nv_rs_pci_bar0_info(struct nv_rs_pci *,u64 *mapped,u64 *physical,u64 *bytes);
+struct nv_rs_pci_gsp_info {
+    u64 bars[3]; /* Linux PCI resources 0, 1, and 3. */
+    u32 pci_identity[3]; /* Device/vendor, subsystem device/vendor, revision. */
+};
+int nv_rs_pci_gsp_info(struct nv_rs_pci *pci, struct nv_rs_pci_gsp_info *info);
 /* Caller quiesces engines/IRQs first; leases retain OS resources until drained. */
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci);
 int nv_rs_pci_power_get(struct nv_rs_pci *pci);

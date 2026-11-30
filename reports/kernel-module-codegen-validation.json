@@ -21,8 +21,8 @@
   "data_relocation_targets_without_endbr": 0,
   "data_relocations_pointing_inside_a_function": 0,
   "elf_machine": "Advanced Micro Devices X86-64",
-  "object_sha256": "2d7c09feb289db11070bf75e3c329d21cd5bd87e5c2b5630f5f643929e4d25be",
-  "module_sha256": "1008c0ae789609f0473c87a45da7aa8ecea900248714dd95d7c0e3bd93c79e6c",
+  "object_sha256": "62d0adfa0d48c4552693f6c9899f2a73ac298b77d5df9131e5a424d67dba4dee",
+  "module_sha256": "0ac3d3cf83e78d6dbfa6922e7f0deb6a0787c7a8504e9e2a748faf917d75f03e",
   "undefined_kernel_symbols": [
     "                 U BUG_func",
     "                 U __SCT__might_resched",

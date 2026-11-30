@@ -36,6 +36,7 @@ use nv_rs_core::{
             LibosMemoryRegionInitArgument, LibosMemoryRegionKind, LibosMemoryRegionLoc,
         },
         gsp_image,
+        gsp_info::R620PciInfo,
         gsp_rpc::{
             event, func, ContinuationAssembler, DupObjectPayload, FreePayload, GspAbiVersion,
             GspPostNocatRecord, MapMemoryDmaPayload, RmAllocHeader, RmControlHeader,
@@ -95,7 +96,15 @@ pub fn gsp_abi() -> GspAbiVersion {
     unsafe { *ptr::addr_of!(GSP_ABI) }
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct LinuxGspPciInfo {
+    bars: [u64; 3],
+    pci_identity: [u32; 3],
+}
+
 extern "C" {
+    fn nv_rs_pci_gsp_info(pci: *mut c_void, info: *mut LinuxGspPciInfo) -> i32;
     fn nv_rs_firmware_request(
         pci: *mut c_void,
         name: *const u8,
@@ -295,6 +304,7 @@ struct R620PreparedDma {
     fwsec_descriptor: Option<AdaFwsecDma>,
     sec2: [Option<(DmaBuffer, gsp_image::AdaSec2Dma)>; 2],
     app_version: u32,
+    pci_info: Option<R620PciInfo>,
 }
 
 impl R620PreparedDma {
@@ -328,6 +338,7 @@ impl R620PreparedDma {
             sec2.write(None);
             sec2.add(1).write(None);
             ptr::addr_of_mut!((*p).app_version).write(0);
+            ptr::addr_of_mut!((*p).pci_info).write(None);
         }
         // Every image element is MaybeUninit. image_count bounds cleanup.
         Ok(raw)
@@ -567,6 +578,21 @@ fn stage_r620_ada_fwsec(
 }
 
 #[inline(never)]
+fn read_r620_pci_info(lease: &GpuLease) -> Result<R620PciInfo, i32> {
+    let identity = lease.pci_identity()?;
+    if identity.is_virtfn {
+        return Err(-95);
+    }
+    let mut raw = LinuxGspPciInfo::default();
+    let status = unsafe { nv_rs_pci_gsp_info(lease.pci_token(), &mut raw) };
+    if status != 0 {
+        return Err(status);
+    }
+    R620PciInfo::from_linux_bars(raw.pci_identity, raw.bars, identity.domain_bus_device())
+        .ok_or(-22)
+}
+
+#[inline(never)]
 fn stage_r620_boot_assets(
     lease: &GpuLease,
     boot_id: BootId,
@@ -579,6 +605,7 @@ fn stage_r620_boot_assets(
     stage_r620_queue_dma(dma, &mut owner.queues)?;
     unsafe { nv_rs_bringup_note(pci, NOTE_GSP_QUEUE_DMA, R620BootQueues::PAGE_COUNT as u32) };
     if boot_id.arch_family() == Some(ArchFamily::Ada) {
+        owner.pci_info = Some(read_r620_pci_info(lease)?);
         let (boot, descriptor, boot_bytes) = stage_ada_boot_dma(pci, dma)?;
         let boot = owner.boot.insert(boot);
         owner.app_version = descriptor.app_version;
@@ -806,6 +833,11 @@ impl R620QueueMemory for LinuxR620Queue<'_> {
 
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn test_r620_queue_dma(pci: *mut c_void) -> Result<(), i32> {
+    let mut pci_info = LinuxGspPciInfo::default();
+    let status = nv_rs_pci_gsp_info(pci, &mut pci_info);
+    if status != 0 || pci_info.pci_identity[0] != 0x11e8_1234 || pci_info.bars[0] == 0 {
+        return Err(-5);
+    }
     let mut dma = LinuxDma::from_owned_pci(pci, 32).map_err(|err| err.0)?;
     let mut queues = R620QueueDma { shared: None, rm_args: None, libos_args: None };
     let result = stage_r620_queue_dma(&mut dma, &mut queues).and_then(|()| {

@@ -84,6 +84,27 @@ int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes
     return 0;
 }
 #ifndef NV_RS_PCI_HOST_FIXTURE
+int nv_rs_pci_gsp_info(struct nv_rs_pci *p, struct nv_rs_pci_gsp_info *info)
+{
+    struct pci_dev *pdev;
+
+    if (!p || !info)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) {
+        mutex_unlock(&p->access);
+        return -ENODEV;
+    }
+    pdev = p->pdev;
+    info->bars[0] = pci_resource_start(pdev, 0);
+    info->bars[1] = pci_resource_start(pdev, 1);
+    info->bars[2] = pci_resource_start(pdev, 3);
+    info->pci_identity[0] = ((u32)pdev->device << 16) | pdev->vendor;
+    info->pci_identity[1] = ((u32)pdev->subsystem_device << 16) | pdev->subsystem_vendor;
+    info->pci_identity[2] = pdev->revision;
+    mutex_unlock(&p->access);
+    return 0;
+}
 /* Temporary access reference for a sleepable adapter operation. The caller
  * pins this PCI owner and drains its operation before removal. A PCI resume
  * may sleep, so it runs outside the BAR-access mutex. */

@@ -58,13 +58,43 @@ impl Writer<'_> {
     }
 }
 
+/// PCI fields of the R620 system-info request.
+pub struct R620PciInfo {
+    pub identity: [u32; 3],
+    pub physical_addresses: [u64; 4],
+    pub domain_bus_device: u64,
+}
+
+impl R620PciInfo {
+    /// The instance window uses BAR2 when present, otherwise BAR0 PRAMIN.
+    /// The discrete Linux attach path leaves the I/O physical address zero.
+    pub fn from_linux_bars(
+        identity: [u32; 3],
+        bars: [u64; 3],
+        domain_bus_device: u64,
+    ) -> Option<Self> {
+        let [bar0, bar1, bar2] = bars;
+        if bar0 == 0 {
+            return None;
+        }
+        let instance = if bar2 == 0 {
+            bar0.checked_add(0x70_0000)?
+        } else {
+            bar2
+        };
+        Some(Self {
+            identity,
+            physical_addresses: [bar0, bar1, instance, 0],
+            domain_bus_device,
+        })
+    }
+}
+
 /// Base R620 Linux PF system information. The caller obtains the host and
 /// PCI values before constructing this record. Conditional ACPI, simulation
 /// persona, registry and chipset records are outside this base encoding.
 pub struct R620SystemInfo {
-    pub pci_identity: [u32; 3],
-    pub physical_addresses: [u64; 4],
-    pub domain_bus_device_function: u64,
+    pub pci: R620PciInfo,
     pub pci_config_mirror: [u32; 2],
     pub chipset_l1ss: u32,
     pub pcie_control_and_link: [u32; 3],
@@ -86,9 +116,9 @@ pub struct R620SystemInfo {
 impl R620SystemInfo {
     pub fn encode_linux_x86_64(&self, out: &mut [u8]) -> Result<usize, NvStatus> {
         let mut kv = Writer(out, 0);
-        kv.u32s(0x0001, &self.pci_identity)?;
-        kv.u64s(0x1010, &self.physical_addresses)?;
-        kv.u64s(0x1020, &[self.domain_bus_device_function])?;
+        kv.u32s(0x0001, &self.pci.identity)?;
+        kv.u64s(0x1010, &self.pci.physical_addresses)?;
+        kv.u64s(0x1020, &[self.pci.domain_bus_device])?;
         kv.u32s(0x0070, &[1])?; // x86-64
         kv.u32s(0x0071, &[1])?; // Unix
         kv.u32s(0x0010, &self.pci_config_mirror)?;
@@ -211,11 +241,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn linux_pci_info_uses_pramin_only_when_instance_bar_is_absent() {
+        let pci = R620PciInfo::from_linux_bars([1, 2, 3], [0x8600_0000, 0, 0], 0x100).unwrap();
+        assert_eq!(pci.physical_addresses, [0x8600_0000, 0, 0x8670_0000, 0]);
+        assert!(R620PciInfo::from_linux_bars([1, 2, 3], [u64::MAX, 0, 0], 0).is_none());
+    }
+
+    #[test]
     fn system_info_encodes_pci_and_linux_fields_in_stock_order() {
         let facts = R620SystemInfo {
-            pci_identity: [0x288210de, 0x123410de, 0xa1],
-            physical_addresses: [0x8600_0000, 0x3_0000_0000, 0x3_1000_0000, 0],
-            domain_bus_device_function: 0x100,
+            pci: R620PciInfo::from_linux_bars(
+                [0x288210de, 0x123410de, 0xa1],
+                [0x8600_0000, 0x3_0000_0000, 0x3_1000_0000],
+                0x100,
+            )
+            .unwrap(),
             pci_config_mirror: [0x88000, 0x1000],
             chipset_l1ss: 0,
             pcie_control_and_link: [0, 0, 0],
