@@ -5,7 +5,8 @@
 //! `.fwsignature_cc_<chip>` sections matching `nv-kernel.o_binary` (580.178.04).
 use super::chip_arch::{ArchFamily, ChipProfile};
 use super::gsp_boot::{
-    execute_ga102_hs_falcon, Ga102FalconDma, Ga102HsFalcon, GspFirmwareChipFamily,
+    execute_ga102_hs_falcon, reset_ada_sec2, Ga102FalconDma, Ga102HsFalcon, GspFirmwareChipFamily,
+    ADA_SEC2_FALCON_BASE,
 };
 use super::gsp_rpc::GspAbiVersion;
 use super::registers::RegisterIo;
@@ -280,7 +281,7 @@ impl<'a> AdaSec2Booter<'a> {
         })
     }
 
-    /// Runs the signed Load image on an already reset SEC2 Falcon and checks
+    /// Resets SEC2, runs the signed Load image on the Falcon, and checks
     /// the completion mailbox. The caller retains both DMA allocations until
     /// the consuming engines have stopped.
     pub fn execute_load(
@@ -288,9 +289,11 @@ impl<'a> AdaSec2Booter<'a> {
         io: &mut impl RegisterIo,
         image_dma: u64,
         wpr_meta_dma: u64,
+        chip_id0: u32,
+        pre_reset_retry: impl FnMut() -> bool,
         poll_limit: u32,
     ) -> Result<(), NvStatus> {
-        const SEC2: u32 = 0x840000;
+        const SEC2: u32 = ADA_SEC2_FALCON_BASE;
         let invalid = NvStatus::INVALID_ARGUMENT;
         let segment = |offset: u32, bytes: usize| {
             let bytes = bytes.checked_add(255)? & !255;
@@ -313,6 +316,7 @@ impl<'a> AdaSec2Booter<'a> {
         }
         let signature_dmem_offset =
             u32::try_from(self.patch_offset - self.data_offset as usize).map_err(|_| invalid)?;
+        reset_ada_sec2(io, chip_id0, pre_reset_retry, poll_limit)?;
         // Stock Booter snapshots both mailbox values before starting SEC2.
         let _ = io.read32(SEC2 + 0x40)?;
         let _ = io.read32(SEC2 + 0x44)?;
@@ -595,6 +599,9 @@ mod tests {
         struct Sec2 {
             started: bool,
             status: u32,
+            scrubbing: bool,
+            riscv: bool,
+            bcr_valid: bool,
             writes: Vec<(u32, u32)>,
         }
         impl RegisterIo for Sec2 {
@@ -602,6 +609,23 @@ mod tests {
                 Ok(match address {
                     0x840040 if self.started => self.status,
                     0x840040 | 0x840044 | 0x840624 | 0x840600 => 0,
+                    0x8403c0 => self
+                        .writes
+                        .last()
+                        .filter(|(reg, _)| *reg == address)
+                        .map_or(0, |(_, value)| *value),
+                    0x8400f4 => {
+                        (1 << 31)
+                            | (u32::from(self.scrubbing) << 12)
+                            | (u32::from(self.riscv) << 10)
+                    }
+                    0x841668 => {
+                        if self.writes.contains(&(address, 0)) {
+                            u32::from(self.bcr_valid)
+                        } else {
+                            1 << 4
+                        }
+                    }
                     0x840118 => 2,
                     0x840100 => {
                         if self.started {
@@ -629,15 +653,22 @@ mod tests {
         let mut sec2 = Sec2 {
             started: false,
             status: 0,
+            scrubbing: false,
+            riscv: true,
+            bcr_valid: true,
             writes: Vec::new(),
         };
         assert_eq!(
-            booter.execute_load(&mut sec2, 0x200000, 0x12_3456_7000, 2),
+            booter.execute_load(&mut sec2, 0x200000, 0x12_3456_7000, 0x196, || false, 2),
             Ok(())
         );
         assert_eq!(
             sec2.writes,
             [
+                (0x8403c0, 1),
+                (0x8403c0, 0),
+                (0x841668, 0),
+                (0x840084, 0x196),
                 (0x840624, 0x80),
                 (0x84010c, 0),
                 (0x840600, 5),
@@ -667,9 +698,26 @@ mod tests {
         sec2.started = false;
         sec2.status = 1;
         assert_eq!(
-            booter.execute_load(&mut sec2, 0x200000, 0x1000, 2),
+            booter.execute_load(&mut sec2, 0x200000, 0x1000, 0x196, || false, 2),
             Err(NvStatus(0xffff))
         );
+        sec2.writes.clear();
+        sec2.started = false;
+        sec2.scrubbing = true;
+        assert_eq!(
+            booter.execute_load(&mut sec2, 0x200000, 0x1000, 0x196, || false, 2),
+            Err(NvStatus(0x65)),
+        );
+        assert_eq!(sec2.writes, [(0x8403c0, 1), (0x8403c0, 0)]);
+
+        sec2.writes.clear();
+        sec2.scrubbing = false;
+        sec2.bcr_valid = false;
+        assert_eq!(
+            booter.execute_load(&mut sec2, 0x200000, 0x1000, 0x196, || false, 2),
+            Err(NvStatus(0x65)),
+        );
+        assert_eq!(sec2.writes, [(0x8403c0, 1), (0x8403c0, 0), (0x841668, 0)]);
     }
 
     fn build_fake_gsp_elf() -> Vec<u8> {

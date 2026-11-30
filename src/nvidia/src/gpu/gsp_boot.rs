@@ -1351,17 +1351,76 @@ pub struct GspRiscvBootstrapArgs {
 pub fn reset_gsp_falcon(
     io: &mut impl super::registers::RegisterIo,
 ) -> Result<(), nv_rs_abi::NvStatus> {
-    let v = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
-    io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v | 1)?;
+    reset_ga102_engine(io, riscv_reg::NV_PGSP_FALCON_ENGINE)
+}
+
+fn reset_ga102_engine(
+    io: &mut impl super::registers::RegisterIo,
+    engine: u32,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    let value = io.read32(engine)?;
+    io.write32(engine, value | 1)?;
     for _ in 0..10 {
-        let _ = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
+        let _ = io.read32(engine)?;
     }
-    let v2 = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
-    io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v2 & !1)?;
+    let value = io.read32(engine)?;
+    io.write32(engine, value & !1)?;
     for _ in 0..10 {
-        let _ = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
+        let _ = io.read32(engine)?;
     }
     Ok(())
+}
+
+fn reset_ga102_falcon(
+    io: &mut impl super::registers::RegisterIo,
+    base: u32,
+    mut pre_reset_retry: impl FnMut() -> bool,
+    mut scrub_retry: impl FnMut() -> bool,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    let hwcfg2 = base + 0xf4;
+    // RESET_READY can fail to assert on hardware. The stock pre-reset wait
+    // continues to the secure reset when its advisory deadline expires.
+    while io.read32(hwcfg2)? & (1 << 31) == 0 {
+        if !pre_reset_retry() {
+            break;
+        }
+    }
+    reset_ga102_engine(io, base + 0x3c0)?;
+    while io.read32(hwcfg2)? & (1 << 12) != 0 {
+        if !scrub_retry() {
+            return Err(nv_rs_abi::NvStatus(0x65));
+        }
+    }
+    Ok(())
+}
+
+pub(super) const ADA_SEC2_FALCON_BASE: u32 = 0x840000;
+
+/// Resets SEC2 for high-security Falcon execution and releases RISC-V
+/// lockdown if the Peregrine core was selected before reset.
+pub(super) fn reset_ada_sec2(
+    io: &mut impl super::registers::RegisterIo,
+    chip_id0: u32,
+    mut retry: impl FnMut() -> bool,
+    scrub_limit: u32,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    let base = ADA_SEC2_FALCON_BASE;
+    let mut scrub_budget = scrub_limit;
+    reset_ga102_falcon(io, base, &mut retry, || {
+        scrub_budget = scrub_budget.saturating_sub(1);
+        scrub_budget != 0
+    })?;
+    let bcr = base + 0x1668;
+    if io.read32(base + 0xf4)? & (1 << 10) != 0 && io.read32(bcr)? & (1 << 4) != 0 {
+        io.write32(bcr, 0)?;
+        for _ in 0..scrub_limit {
+            if io.read32(bcr)? & 1 != 0 {
+                return io.write32(base + 0x84, chip_id0);
+            }
+        }
+        return Err(nv_rs_abi::NvStatus(0x65));
+    }
+    io.write32(base + 0x84, chip_id0)
 }
 
 /// Programs `NV_PGSP_FALCON_MAILBOX0/1` (`0x110040`/`0x110044`) with the 64-bit DMA address
@@ -1387,25 +1446,10 @@ pub fn prepare_ada_riscv_boot(
     mut scrub_retry: impl FnMut() -> bool,
 ) -> Result<(), nv_rs_abi::NvStatus> {
     use nv_rs_abi::NvStatus;
-    const RESET_READY: u32 = 1 << 31;
-    const ADA_MEM_SCRUBBING: u32 = 1 << 12;
     if libos_args_dma == 0 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-
-    // RESET_READY can fail to assert on hardware. The stock pre-reset wait
-    // continues to the secure reset when its advisory deadline expires.
-    while io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)? & RESET_READY == 0 {
-        if !pre_reset_retry() {
-            break;
-        }
-    }
-    reset_gsp_falcon(io)?;
-    while io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)? & ADA_MEM_SCRUBBING != 0 {
-        if !scrub_retry() {
-            return Err(NvStatus(0x65));
-        }
-    }
+    reset_ga102_falcon(io, 0x110000, &mut pre_reset_retry, &mut scrub_retry)?;
     io.write32(
         riscv_reg::NV_PRISCV_RISCV_BCR_CTRL,
         riscv_reg::BCR_CTRL_RISCV_BRFETCH,
