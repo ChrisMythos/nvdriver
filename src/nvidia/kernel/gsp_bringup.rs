@@ -446,6 +446,7 @@ impl R620PreparedDma {
             ptr::addr_of_mut!((*p).queues.shared).write(None);
             ptr::addr_of_mut!((*p).queues.rm_args).write(None);
             ptr::addr_of_mut!((*p).queues.libos_args).write(None);
+            ptr::addr_of_mut!((*p).queues.state_monitor).write(None);
             let logs = ptr::addr_of_mut!((*p).queues.logs).cast::<Option<DmaBuffer>>();
             for index in 0..ADA_LIBOS_LOGS.len() {
                 logs.add(index).write(None);
@@ -1426,6 +1427,7 @@ struct R620QueueDma {
     shared: Option<DmaBuffer>,
     rm_args: Option<DmaBuffer>,
     libos_args: Option<DmaBuffer>,
+    state_monitor: Option<DmaBuffer>,
     logs: [Option<DmaBuffer>; ADA_LIBOS_LOGS.len()],
 }
 
@@ -1436,7 +1438,7 @@ impl R620QueueDma {
                 buffer.release(dma);
             }
         }
-        for slot in [&mut self.libos_args, &mut self.rm_args, &mut self.shared] {
+        for slot in [&mut self.libos_args, &mut self.rm_args, &mut self.state_monitor, &mut self.shared] {
             if let Some(buffer) = slot.take() {
                 buffer.release(dma);
             }
@@ -2000,12 +2002,13 @@ fn stage_r620_queue_dma(
             queues.rm_args.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
         let libos_args =
             queues.libos_args.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
+        let state_monitor =
+            queues.state_monitor.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
         let workspace = unsafe { core::slice::from_raw_parts_mut(scratch.as_ptr(), scratch_bytes) };
         let (table, args) = workspace.split_at_mut(R620BootQueues::PTE_BYTES);
         R620BootQueues::write_page_table(shared.mapping.address, table).ok_or(-22)?;
         let header = R620BootQueues::command_header();
-        // Cold-boot layout for one GPU, with stack in DMEM and no optional records.
-        R620BootQueues::write_cold_rm_args(shared.mapping.address, true, 0, bindata, args)
+        R620BootQueues::write_cold_rm_args(shared.mapping.address, true, 0, state_monitor.mapping.address, bindata, args)
             .ok_or(-22)?;
         unsafe {
             dma.write_backing(&shared.backing, 0, table)
@@ -2022,6 +2025,7 @@ fn stage_r620_queue_dma(
         stage_r620_libos_args(dma, libos_args, rm_args, &mut queues.logs, ada)?;
         dma.flush_backing(&shared.backing).map_err(|err| err.0)?;
         dma.flush_backing(&rm_args.backing).map_err(|err| err.0)?;
+        dma.flush_backing(&state_monitor.backing).map_err(|err| err.0)?;
         let mut status = [0xff; 32];
         let mut queue = LinuxR620Queue { dma, buffer: shared };
         queue.read(R620BootQueues::STATUS_OFFSET, &mut status).map_err(status_errno)?;
@@ -2082,6 +2086,13 @@ fn check_guest_libos_args(dma: &mut LinuxDma, queues: &R620QueueDma) -> Result<(
         0x0000_524d_4152_4753, // RMARGS
     ];
     let args = queues.libos_args.as_ref().ok_or(-5)?;
+    let rm_args = queues.rm_args.as_ref().ok_or(-5)?;
+    let monitor = queues.state_monitor.as_ref().ok_or(-5)?;
+    let mut region = [0; 16];
+    unsafe { dma.read_backing(&rm_args.backing, 0x88, &mut region) }.map_err(|err| err.0)?;
+    if region[..8] != monitor.mapping.address.to_le_bytes() || region[8..] != 4096u64.to_le_bytes() {
+        return Err(-5);
+    }
     for (index, tag) in TAGS.into_iter().enumerate() {
         let buffer = if index < queues.logs.len() {
             queues.logs[index].as_ref()

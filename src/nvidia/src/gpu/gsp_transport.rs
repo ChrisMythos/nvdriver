@@ -81,9 +81,13 @@ impl R620BootQueues {
         queue_dma: u64,
         stack_in_dmem: bool,
         gpu_instance: u32,
+        state_monitor_dma: u64,
         bindata: Option<(u64, u64)>,
         out: &mut [u8],
     ) -> Option<()> {
+        if state_monitor_dma == 0 || !state_monitor_dma.is_multiple_of(Self::PAGE_BYTES as u64) {
+            return None;
+        }
         let out = out.get_mut(..Self::RM_ARGS_BYTES)?;
         out[0..4].copy_from_slice(b"GSP ");
         out[4..6].copy_from_slice(&(Self::RM_ARGS_BYTES as u16).to_le_bytes());
@@ -98,6 +102,9 @@ impl R620BootQueues {
         out[64..68].copy_from_slice(&12u32.to_le_bytes());
         out[68..72].copy_from_slice(&(Self::PAGE_COUNT as u32).to_le_bytes());
         out[100..104].copy_from_slice(&gpu_instance.to_le_bytes());
+        // GSP task-init maps this region even before GSP_INIT is sent.
+        out[0x88..0x90].copy_from_slice(&state_monitor_dma.to_le_bytes());
+        out[0x90..0x98].copy_from_slice(&(Self::PAGE_BYTES as u64).to_le_bytes());
         if let Some((radix3, bytes)) = bindata {
             if radix3 == 0 || !radix3.is_multiple_of(Self::PAGE_BYTES as u64) || bytes == 0 {
                 return None;
@@ -1443,6 +1450,7 @@ mod tests {
                 base,
                 true,
                 7,
+                0x9876_0000,
                 Some((0x5678_0000, 0x312345)),
                 &mut args
             ),
@@ -1455,6 +1463,8 @@ mod tests {
         assert_eq!(&args[40..48], &0x41000u64.to_le_bytes());
         assert_eq!(&args[68..72], &193u32.to_le_bytes());
         assert_eq!(&args[100..104], &7u32.to_le_bytes());
+        assert_eq!(&args[0x88..0x90], &0x9876_0000u64.to_le_bytes());
+        assert_eq!(&args[0x90..0x98], &4096u64.to_le_bytes());
         assert_eq!(&args[0x98..0xa0], &0x5678_0000u64.to_le_bytes());
         assert_eq!(&args[0xa0..0xa8], &0x312345u64.to_le_bytes());
     }
