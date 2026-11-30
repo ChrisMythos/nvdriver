@@ -1754,12 +1754,12 @@ pub mod riscv_reg {
 
     /// WPR2 & FRTS verification registers (`_nv041253rm` `[A]`).
     pub const NV_PBUS_VBIOS_SCRATCH_FRTS_ERR: u32 = 0x0000_1438;
-    pub const NV_PBUS_VBIOS_SCRATCH_FRTS_STATUS: u32 = 0x0000_1454;
+    pub const NV_PBUS_VBIOS_SCRATCH_SB_ERROR: u32 = 0x0000_1454;
     pub const NV_PFB_PRI_MMU_WPR2_ADDR_LO: u32 = 0x001f_a824;
     pub const NV_PFB_PRI_MMU_WPR2_ADDR_HI: u32 = 0x001f_a828;
     pub const NV_PSEC_FALCON_OS_STATUS: u32 = 0x0011_80fc;
-    pub const NV_PSEC_FALCON_WPR2_READY: u32 = 0x0011_8128;
-    pub const NV_PSEC_FALCON_FRTS_STATUS: u32 = 0x0011_8234;
+    pub const NV_PGC6_GFW_BOOT_PRIV_LEVEL_MASK: u32 = 0x0011_8128;
+    pub const NV_PGC6_GFW_BOOT_PROGRESS: u32 = 0x0011_8234;
 }
 
 /// Architecture-specific GSP-RM RISC-V bootstrap path (`_nv041397rm`/`_nv041223rm` vs `_nv041396rm`/`_nv041222rm`).
@@ -2047,6 +2047,24 @@ pub fn fwsec_frts_command(frts_offset: u64) -> Option<[u8; 48]> {
 /// The interface offset is from the VBIOS Falcon ucode descriptor.
 pub fn patch_fwsec_frts(dmem: &mut [u8], interface_offset: usize, frts_offset: u64) -> Option<()> {
     let command = fwsec_frts_command(frts_offset)?;
+    patch_fwsec_command(dmem, interface_offset, 0x15, &command)
+}
+
+pub(super) fn patch_fwsec_secure_boot(dmem: &mut [u8], interface_offset: usize) -> Option<()> {
+    // READ_VBIOS_DESC: version 1, 24 bytes, no GFW image override, flags 2.
+    let mut command = [0; 24];
+    command[0] = 1;
+    command[4] = 24;
+    command[20] = 2;
+    patch_fwsec_command(dmem, interface_offset, 0x19, &command)
+}
+
+fn patch_fwsec_command(
+    dmem: &mut [u8],
+    interface_offset: usize,
+    init_cmd: u32,
+    command: &[u8],
+) -> Option<()> {
     let header_end = interface_offset.checked_add(4)?;
     let header = dmem.get(interface_offset..header_end)?;
     let count = header[3] as usize;
@@ -2078,8 +2096,10 @@ pub fn patch_fwsec_frts(dmem: &mut [u8], interface_offset: usize, frts_offset: u
     {
         return None;
     }
-    dmem[mapper_at + 44..mapper_at + 48].copy_from_slice(&0x15u32.to_le_bytes());
-    dmem[cmd_at..cmd_end].copy_from_slice(&command);
+    dmem[mapper_at + 44..mapper_at + 48].copy_from_slice(&init_cmd.to_le_bytes());
+    for (dst, &src) in dmem[cmd_at..cmd_end].iter_mut().zip(command) {
+        *dst = core::hint::black_box(src);
+    }
     Some(())
 }
 
@@ -2242,20 +2262,22 @@ pub fn verify_frts_wpr2(
         }
         Ok(())
     } else {
-        let ready = io.read32(riscv_reg::NV_PSEC_FALCON_WPR2_READY)?;
-        if (ready & 1) == 0 {
-            return Err(nv_rs_abi::NvStatus(0xffff));
-        }
-        let st = io.read32(riscv_reg::NV_PSEC_FALCON_FRTS_STATUS)? as u8;
-        if st != 0xff {
-            return Err(nv_rs_abi::NvStatus(0xffff));
-        }
-        let vbios_st = io.read32(riscv_reg::NV_PBUS_VBIOS_SCRATCH_FRTS_STATUS)? as u16;
-        if vbios_st != 0 {
-            return Err(nv_rs_abi::NvStatus(0xffff));
-        }
-        Ok(())
+        verify_fwsec_secure_boot(io)
     }
+}
+
+/// Checks R620 FWSEC-SB in firmware order: GFW scratch read access, boot
+/// progress and the SB error field in VBIOS scratch 0x15.
+pub(super) fn verify_fwsec_secure_boot(
+    io: &mut impl super::registers::RegisterIo,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    if io.read32(riscv_reg::NV_PGC6_GFW_BOOT_PRIV_LEVEL_MASK)? & 1 == 0
+        || io.read32(riscv_reg::NV_PGC6_GFW_BOOT_PROGRESS)? as u8 != 0xff
+        || io.read32(riscv_reg::NV_PBUS_VBIOS_SCRATCH_SB_ERROR)? as u16 != 0
+    {
+        return Err(nv_rs_abi::NvStatus(0xffff));
+    }
+    Ok(())
 }
 
 /// Checks Hopper/Blackwell RISC-V BCR boot completion matching `_nv013979rm` `[A]`.

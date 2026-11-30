@@ -29,7 +29,7 @@ use nv_rs_core::{
     dma::{Backend, Backing, DeviceMapping},
     gpu::{
         chip_arch::{ArchFamily, BootId},
-        fwsec_vbios::{prepare_ada_fwsec, AdaFwsecDma, FwsecPrepareError, ADA_PROM_BYTES},
+        fwsec_vbios::{capture_ada_fwsec, AdaFwsecDma, FwsecCommand, FwsecPrepareError, ADA_PROM_BYTES},
         gsp_boot::{
             init_ada_r620_wpr, read_ada_framebuffer_bounds, read_ada_vga_workspace, AdaWprFirmware,
             AdaWprPolicy, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout,
@@ -306,6 +306,7 @@ struct R620PreparedDma {
     wpr: Option<DmaBuffer>,
     fwsec: Option<DmaBuffer>,
     fwsec_descriptor: Option<AdaFwsecDma>,
+    fwsec_sb: Option<(DmaBuffer, AdaFwsecDma)>,
     sec2: [Option<(DmaBuffer, gsp_image::AdaSec2Dma)>; 2],
     app_version: u32,
     system_info: [u8; 512],
@@ -339,6 +340,7 @@ impl R620PreparedDma {
             ptr::addr_of_mut!((*p).wpr).write(None);
             ptr::addr_of_mut!((*p).fwsec).write(None);
             ptr::addr_of_mut!((*p).fwsec_descriptor).write(None);
+            ptr::addr_of_mut!((*p).fwsec_sb).write(None);
             let sec2 = ptr::addr_of_mut!((*p).sec2).cast::<Option<(DmaBuffer, gsp_image::AdaSec2Dma)>>();
             sec2.write(None);
             sec2.add(1).write(None);
@@ -355,6 +357,9 @@ impl R620PreparedDma {
     unsafe fn close_unpublished(mut raw: NonNull<Self>) -> Result<(), i32> {
         let owner = raw.as_mut();
         let dma = &mut owner.dma;
+        if let Some((buffer, _)) = owner.fwsec_sb.take() {
+            buffer.release(dma);
+        }
         if let Some(buffer) = owner.fwsec.take() {
             buffer.release(dma);
         }
@@ -535,6 +540,7 @@ fn stage_r620_ada_fwsec(
     frts_offset: u64,
     buffer_out: &mut Option<DmaBuffer>,
     descriptor_out: &mut Option<AdaFwsecDma>,
+    secure_boot_out: &mut Option<(DmaBuffer, AdaFwsecDma)>,
 ) -> Result<u32, i32> {
     let scratch_bytes = 2 * ADA_PROM_BYTES;
     let scratch = NonNull::new(unsafe { nv_rs_clock_store_alloc(scratch_bytes) }.cast::<u8>())
@@ -542,11 +548,11 @@ fn stage_r620_ada_fwsec(
     let result = (|| {
         let bytes = unsafe { core::slice::from_raw_parts_mut(scratch.as_ptr(), scratch_bytes) };
         let (prom, image) = bytes.split_at_mut(ADA_PROM_BYTES);
-        let fw = {
+        let (fw, fuse_version) = {
             let mut regs = unsafe { lease.lock_register_io() }?;
             let mut clock = LinuxClock;
             let start = clock.monotonic_ns();
-            prepare_ada_fwsec(&mut regs, prom, image, frts_offset, || {
+            capture_ada_fwsec(&mut regs, prom, || {
                 // Limit the EEPROM grant wait independently of PROM capture.
                 unsafe { nv_rs_os_busy_us(10) };
                 clock.monotonic_ns().saturating_sub(start) < 4_000_000_000
@@ -559,25 +565,31 @@ fn stage_r620_ada_fwsec(
                 | FwsecPrepareError::InvalidFrtsImage => -22,
             })?
         };
-        let image_bytes = fw.image.len();
-        let buffer = DmaBuffer::allocate(dma, image_bytes.next_multiple_of(4096) as u64)?;
-        let status = unsafe { dma.write_backing(&buffer.backing, 0, &image[..image_bytes]) }
-            .and_then(|()| dma.flush_backing(&buffer.backing))
-            .map_err(|err| err.0);
-        let staged = status.and_then(|()| {
-            AdaFwsecDma::from_staged(&fw, buffer.mapping.address, frts_offset).map_err(status_errno)
-        });
-        match staged {
-            Ok(descriptor) => {
-                *buffer_out = Some(buffer);
-                *descriptor_out = Some(descriptor);
-                Ok(image_bytes as u32)
+        let mut stage = |command| {
+            fw.stage(image, command, fuse_version).ok_or(-22)?;
+            let image_bytes = fw.image.len();
+            let buffer = DmaBuffer::allocate(dma, image_bytes.next_multiple_of(4096) as u64)?;
+            let staged = unsafe { dma.write_backing(&buffer.backing, 0, &image[..image_bytes]) }
+                .and_then(|()| dma.flush_backing(&buffer.backing))
+                .map_err(|err| err.0)
+                .and_then(|()| {
+                    AdaFwsecDma::from_staged_command(&fw, buffer.mapping.address, command)
+                        .map_err(status_errno)
+                });
+            match staged {
+                Ok(descriptor) => Ok((buffer, descriptor)),
+                Err(err) => {
+                    buffer.release(dma);
+                    Err(err)
+                }
             }
-            Err(err) => {
-                buffer.release(dma);
-                Err(err)
-            }
-        }
+        };
+        let (buffer, descriptor) = stage(FwsecCommand::Frts { offset: frts_offset })?;
+        // The owner cleans up FRTS too if the second staging operation fails.
+        *buffer_out = Some(buffer);
+        *descriptor_out = Some(descriptor);
+        *secure_boot_out = Some(stage(FwsecCommand::SecureBoot)?);
+        Ok(fw.image.len() as u32)
     })();
     let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
     result
@@ -661,6 +673,7 @@ fn stage_r620_boot_assets(
         owner.wpr = Some(wpr);
         let bytes = stage_r620_ada_fwsec(
             lease, dma, frts_offset, &mut owner.fwsec, &mut owner.fwsec_descriptor,
+            &mut owner.fwsec_sb,
         )?;
         unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_FWSEC_DMA, bytes) };
     }

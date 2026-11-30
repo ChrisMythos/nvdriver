@@ -1,7 +1,8 @@
 //! Production FWSEC v3 extraction from the R620 kernel VBIOS image.
 use super::{
     gsp_boot::{
-        execute_ga102_hs_falcon, patch_fwsec_frts, verify_frts_wpr2, Ga102FalconDma, Ga102HsFalcon,
+        execute_ga102_hs_falcon, patch_fwsec_frts, patch_fwsec_secure_boot, verify_frts_wpr2,
+        verify_fwsec_secure_boot, Ga102FalconDma, Ga102HsFalcon,
     },
     registers::RegisterIo,
     rom::PROM_BASE,
@@ -58,6 +59,18 @@ pub fn prepare_ada_fwsec<'a>(
     frts_offset: u64,
     wait_for_retry: impl FnMut() -> bool,
 ) -> Result<FwsecV3<'a>, FwsecPrepareError> {
+    let (fw, fuse_version) = capture_ada_fwsec(io, prom, wait_for_retry)?;
+    fw.stage_frts(output, frts_offset, fuse_version)
+        .ok_or(FwsecPrepareError::InvalidFrtsImage)?;
+    Ok(fw)
+}
+
+/// Captures the firmware and fuse version once for both startup and shutdown.
+pub fn capture_ada_fwsec<'a>(
+    io: &mut impl RegisterIo,
+    prom: &'a mut [u8],
+    wait_for_retry: impl FnMut() -> bool,
+) -> Result<(FwsecV3<'a>, u32), FwsecPrepareError> {
     if prom.is_empty() || prom.len() > ADA_PROM_BYTES || !prom.len().is_multiple_of(4) {
         return Err(FwsecPrepareError::InvalidCaptureSize);
     }
@@ -75,9 +88,13 @@ pub fn prepare_ada_fwsec<'a>(
             .map_err(FwsecPrepareError::Register)?,
         _ => 0,
     };
-    fw.stage_frts(output, frts_offset, u32::BITS - fuse.leading_zeros())
-        .ok_or(FwsecPrepareError::InvalidFrtsImage)?;
-    Ok(fw)
+    Ok((fw, u32::BITS - fuse.leading_zeros()))
+}
+
+#[derive(Clone, Copy)]
+pub enum FwsecCommand {
+    Frts { offset: u64 },
+    SecureBoot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +118,16 @@ impl FwsecV3<'_> {
     /// Stages the FRTS command and the VBIOS signature for the fused firmware
     /// version. Discard the caller's scratch buffer if staging fails.
     pub fn stage_frts(&self, output: &mut [u8], frts_offset: u64, fuse_version: u32) -> Option<()> {
+        self.stage(
+            output,
+            FwsecCommand::Frts {
+                offset: frts_offset,
+            },
+            fuse_version,
+        )
+    }
+
+    pub fn stage(&self, output: &mut [u8], command: FwsecCommand, fuse_version: u32) -> Option<()> {
         let version_bit = 1u16.checked_shl(fuse_version)?;
         if self.signature_versions & version_bit == 0 {
             return None;
@@ -122,11 +149,12 @@ impl FwsecV3<'_> {
         for (dst, &src) in output.iter_mut().zip(self.image) {
             *dst = core::hint::black_box(src);
         }
-        patch_fwsec_frts(
-            &mut output[start..end],
-            self.interface_offset as usize,
-            frts_offset,
-        )?;
+        let dmem = &mut output[start..end];
+        let interface = self.interface_offset as usize;
+        match command {
+            FwsecCommand::Frts { offset } => patch_fwsec_frts(dmem, interface, offset)?,
+            FwsecCommand::SecureBoot => patch_fwsec_secure_boot(dmem, interface)?,
+        }
         for (dst, &src) in output[signature_start..signature_end]
             .iter_mut()
             .zip(signature)
@@ -141,7 +169,7 @@ impl FwsecV3<'_> {
 /// The DMA backing remains owned by the caller.
 pub struct AdaFwsecDma {
     load: Ga102HsFalcon,
-    frts_offset: u64,
+    command: FwsecCommand,
 }
 
 impl AdaFwsecDma {
@@ -149,6 +177,20 @@ impl AdaFwsecDma {
         fw: &FwsecV3<'_>,
         image_dma: u64,
         frts_offset: u64,
+    ) -> Result<Self, NvStatus> {
+        Self::from_staged_command(
+            fw,
+            image_dma,
+            FwsecCommand::Frts {
+                offset: frts_offset,
+            },
+        )
+    }
+
+    pub fn from_staged_command(
+        fw: &FwsecV3<'_>,
+        image_dma: u64,
+        command: FwsecCommand,
     ) -> Result<Self, NvStatus> {
         const BLOCK: u32 = 256;
         let rounded = |size: u32| size.checked_add(BLOCK - 1).map(|v| v & !(BLOCK - 1));
@@ -174,9 +216,8 @@ impl AdaFwsecDma {
                 .imem_size
                 .checked_add(dmem_bytes)
                 .is_none_or(|end| end as usize > fw.image.len())
-            || frts_offset == 0
-            || !frts_offset.is_multiple_of(4096)
-            || frts_offset >> 12 > u64::from(u32::MAX)
+            || matches!(command, FwsecCommand::Frts { offset }
+                if offset == 0 || !offset.is_multiple_of(4096) || offset >> 12 > u64::from(u32::MAX))
         {
             return Err(invalid);
         }
@@ -195,7 +236,7 @@ impl AdaFwsecDma {
         }
 
         Ok(Self {
-            frts_offset,
+            command,
             load: Ga102HsFalcon {
                 imem: Ga102FalconDma {
                     source: imem_dma,
@@ -225,7 +266,10 @@ impl AdaFwsecDma {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         execute_ga102_hs_falcon(io, 0x110000, self.load, None, poll_limit)?;
-        verify_frts_wpr2(io, self.frts_offset, true)
+        match self.command {
+            FwsecCommand::Frts { offset } => verify_frts_wpr2(io, offset, true),
+            FwsecCommand::SecureBoot => verify_fwsec_secure_boot(io),
+        }
     }
 }
 
@@ -633,11 +677,20 @@ mod tests {
             started: bool,
             halted: bool,
             frts_error: u32,
+            sb_results: [u32; 3],
+            sb_reads: usize,
             writes: std::vec::Vec<(u32, u32)>,
         }
 
         impl RegisterIo for Falcon {
             fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                if matches!(address, 0x118128 | 0x118234 | 0x1454) {
+                    assert!(self.started && self.halted);
+                    assert_eq!(address, [0x118128, 0x118234, 0x1454][self.sb_reads]);
+                    let result = self.sb_results[self.sb_reads];
+                    self.sb_reads += 1;
+                    return Ok(result);
+                }
                 Ok(match address {
                     0x110624 => 2,
                     0x110600 => 0x1f,
@@ -663,6 +716,8 @@ mod tests {
             started: false,
             halted: true,
             frts_error: 0,
+            sb_results: [0; 3],
+            sb_reads: 0,
             writes: std::vec::Vec::new(),
         };
         assert_eq!(
@@ -721,6 +776,29 @@ mod tests {
             Err(NvStatus::INVALID_ARGUMENT)
         );
         assert!(falcon.writes.is_empty());
+
+        let sb =
+            AdaFwsecDma::from_staged_command(&fw, 0x200_0000, FwsecCommand::SecureBoot).unwrap();
+        falcon.halted = true;
+        for (registers, reads, success) in [
+            ([0x11, 0xa5ff, 0xffff_0000], 3, true),
+            ([0x10, 0xff, 0], 1, false),
+            ([1, 0xfe, 0], 2, false),
+            ([1, 0xff, 1], 3, false),
+        ] {
+            falcon.started = false;
+            falcon.sb_results = registers;
+            falcon.sb_reads = 0;
+            assert_eq!(
+                sb.execute(&mut falcon, 2),
+                if success {
+                    Ok(())
+                } else {
+                    Err(NvStatus(0xffff))
+                }
+            );
+            assert_eq!(falcon.sb_reads, reads);
+        }
     }
 
     #[test]
@@ -789,6 +867,17 @@ mod tests {
         assert!(fw.stage_frts(&mut staged, 0x10_0000, 3).is_none());
         assert_eq!(dword(&rom, dmem + 0x60 + 44), Some(0));
         assert!(fw.stage_frts(&mut staged[..1279], 0x10_0000, 4).is_none());
+
+        assert_eq!(fw.stage(&mut staged, FwsecCommand::SecureBoot, 4), Some(()));
+        assert_eq!(dword(&staged, 256 + 0x60 + 44), Some(0x19));
+        assert_eq!(
+            &staged[256 + 0x180..256 + 0x1a0],
+            &[
+                1, 0, 0, 0, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0
+            ]
+        );
+        assert_eq!(staged[256 + 0x200], 0xab);
     }
 
     #[test]
