@@ -11,7 +11,7 @@ impl Writer<'_> {
         self.0
             .get_mut(self.1..end)
             .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?
-            .copy_from_slice(&word.to_le_bytes());
+            .copy_from_slice(&core::hint::black_box(word).to_le_bytes());
         self.1 = end;
         Ok(())
     }
@@ -47,7 +47,7 @@ impl Writer<'_> {
         for chunk in value.chunks(8) {
             let mut word = [0u8; 8];
             for (dst, &src) in word.iter_mut().zip(chunk) {
-                *dst = src;
+                *dst = core::hint::black_box(src);
             }
             self.word(u64::from_le_bytes(word))?;
         }

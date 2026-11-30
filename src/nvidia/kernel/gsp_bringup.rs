@@ -877,51 +877,125 @@ pub(crate) unsafe fn test_r620_queue_dma(pci: *mut c_void) -> Result<(), i32> {
     {
         return Err(-5);
     }
-    let mut dma = LinuxDma::from_owned_pci(pci, 32).map_err(|err| err.0)?;
-    let mut queues = R620QueueDma { shared: None, rm_args: None, libos_args: None };
-    let result = stage_r620_queue_dma(&mut dma, &mut queues).and_then(|()| {
-        test_r620_init_exchange(&mut dma, queues.shared.as_ref().ok_or(-5)?, &pci_info)
-    });
-    queues.release(&mut dma);
-    let close = dma.close_in_place().map_err(|err| err.0);
+    let mut prepared = R620PreparedDma::allocate(pci)?;
+    let result = test_r620_init_exchange(prepared.as_mut(), &pci_info);
+    let close = R620PreparedDma::close_unpublished(prepared);
     result.and(close)
 }
 
 #[cfg(nv_rs_edu_guest)]
 #[inline(never)]
+fn stage_guest_ada_images(owner: &mut R620PreparedDma) -> Result<(), i32> {
+    use nv_rs_core::gpu::fwsec_vbios::FwsecV3;
+
+    const FWSEC_IMAGE: [u8; 768] = [0; 768];
+    const BOOTER_IMAGE: [u8; 1024] = [0; 1024];
+    const SIGNATURE: [u8; 384] = [0; 384];
+    let fwsec = FwsecV3 {
+        image: &FWSEC_IMAGE, signatures: &SIGNATURE, imem_size: 256, imem_phys: 0,
+        imem_virt: 256, dmem_size: 512, dmem_phys: 0, signature_dmem_offset: 0,
+        interface_offset: 0, engine_mask: 4, ucode_id: 9, signature_count: 1,
+        signature_versions: 1,
+    };
+    let fw = owner.fwsec.insert(DmaBuffer::allocate(&mut owner.dma, 4096)?);
+    owner.fwsec_descriptor = Some(
+        AdaFwsecDma::from_staged(&fwsec, fw.mapping.address, 0x100000).map_err(status_errno)?,
+    );
+    let mut metadata = [0; 60];
+    for (out, value) in metadata.as_chunks_mut::<4>().0.iter_mut()
+        .zip([0u32, 256, 512, 512, 1, 256, 256, 256, 0, 528, 0, 1, 1, 3, 1])
+    {
+        *out = value.to_le_bytes();
+    }
+    let booter = gsp_image::AdaSec2Booter::parse(&BOOTER_IMAGE, &metadata, &SIGNATURE)
+        .ok_or(-22)?;
+    let buffer = DmaBuffer::allocate(&mut owner.dma, 4096)?;
+    match booter.staged_load(buffer.mapping.address) {
+        Ok(descriptor) => owner.sec2[0] = Some((buffer, descriptor)),
+        Err(status) => {
+            buffer.release(&mut owner.dma);
+            return Err(status_errno(status));
+        }
+    }
+    owner.wpr = Some(DmaBuffer::allocate(&mut owner.dma, 4096)?);
+    owner.app_version = 0x1234;
+    Ok(())
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[inline(never)]
 fn test_r620_init_exchange(
-    dma: &mut LinuxDma,
-    shared: &DmaBuffer,
+    owner: &mut R620PreparedDma,
     pci_info: &LinuxGspPciInfo,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::{
-        gsp_info::R620StaticInfo,
+        gsp_boot::AdaColdBoot,
         gsp_rpc::{gmcapi_cmd, pack_gmcapi_620, unpack_gmcapi_620, GmcApiHeader},
-        gsp_transport::R620LinkedQueues,
     };
 
     struct FirmwareRegisters {
         state: u8,
+        gsp_reset: u32,
+        sec2_reset: u32,
+        libos: u64,
+        wpr: u64,
     }
     impl RegisterIo for FirmwareRegisters {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-            match (offset, self.state) {
-                (0x110c04, 1) => Ok(0),
-                (0x110c80, 2) => Ok(1),
-                _ => Err(NvStatus::INVALID_ARGUMENT),
-            }
+            Ok(match (offset, self.state) {
+                (0x1100f4 | 0x8400f4, _) => 1 << 31,
+                (0x1103c0, _) => self.gsp_reset,
+                (0x8403c0, _) => self.sec2_reset,
+                (0x110624 | 0x110600 | 0x840624 | 0x840600 | 0x840040 | 0x840044, _) => 0,
+                (0x110118 | 0x840118, _) => 2,
+                (0x110100, state) => u32::from(state == 1) << 4,
+                (0x840100, state) => u32::from(state == 4) << 4,
+                (0x1438, 1) => 0,
+                (0x1fa828, 1) => 0x20,
+                (0x1fa824, 1) => 0x1000,
+                (0x111388, 5) => 0x80,
+                (0x110c04, 6) => 0,
+                (0x110c80, 7) => 1,
+                _ => return Err(NvStatus::INVALID_ARGUMENT),
+            })
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             match (offset, value, self.state) {
-                (0x110c84, 0, 0) | (0x110c00, 1, 1) | (0x110c84, 1, 2) => {
-                    self.state += 1;
-                    Ok(())
-                }
-                _ => Err(NvStatus::INVALID_ARGUMENT),
+                (0x1103c0, value, 0 | 1) => self.gsp_reset = value,
+                (0x8403c0, value, 3) => self.sec2_reset = value,
+                (0x110100, 2, 0) | (0x111668, 0x111, 1)
+                | (0x840100, 2, 3) | (0x110080, 0x1234, 4)
+                | (0x110c84, 0, 5) | (0x110c00, 1, 6) | (0x110c84, 1, 7) => self.state += 1,
+                (0x110040, low, 2) if low == self.libos as u32 => {}
+                (0x110044, high, 2) if high == (self.libos >> 32) as u32 => self.state = 3,
+                (0x840040, low, 3) if low == self.wpr as u32 => {}
+                (0x840044, high, 3) if high == (self.wpr >> 32) as u32 => {}
+                (0x110084 | 0x110624 | 0x11010c | 0x110600 | 0x110110 | 0x110128
+                | 0x110114 | 0x11011c | 0x110118 | 0x111210 | 0x11119c | 0x111198
+                | 0x111180 | 0x110104, _, 0) => {}
+                (0x840084 | 0x840624 | 0x84010c | 0x840600 | 0x840110 | 0x840128
+                | 0x840114 | 0x84011c | 0x840118 | 0x841210 | 0x84119c | 0x841198
+                | 0x841180 | 0x840104, _, 3) => {}
+                _ => return Err(NvStatus::INVALID_ARGUMENT),
             }
+            Ok(())
         }
     }
 
+    stage_r620_queue_dma(&mut owner.dma, &mut owner.queues)?;
+    stage_guest_ada_images(owner)?;
+    let shared = owner.queues.shared.as_ref().ok_or(-5)?;
+    let dma = &mut owner.dma;
+    let boot = AdaColdBoot {
+        fwsec: owner.fwsec_descriptor.as_ref().ok_or(-5)?,
+        booter: &owner.sec2[0].as_ref().ok_or(-5)?.1,
+        wpr_meta_dma: owner.wpr.as_ref().ok_or(-5)?.mapping.address,
+        libos_args_dma: owner.queues.libos_args.as_ref().ok_or(-5)?.mapping.address,
+        chip_id0: 0x197,
+        app_version: owner.app_version,
+        poll_limit: 2,
+        init_sequence: 17,
+    };
     const FRAME_BYTES: usize = 16 * MSG_PAGE_BYTES;
     const SYSTEM_BYTES: usize = 512;
     let scratch = NonNull::new(
@@ -956,15 +1030,17 @@ fn test_r620_init_exchange(
         unsafe { dma.write_backing(&shared.backing, status_slot, &frame[..response_len]) }
             .map_err(|err| err.0)?;
 
-        let mut regs = FirmwareRegisters { state: 0 };
+        let mut regs = FirmwareRegisters {
+            state: 0,
+            gsp_reset: 0,
+            sec2_reset: 0,
+            libos: boot.libos_args_dma,
+            wpr: boot.wpr_meta_dma,
+        };
         let mut memory = LinuxR620Queue { dma, buffer: shared };
-        let mut queue = R620LinkedQueues::link(
-            &mut regs, |offset, header| memory.read(offset, header), || false,
-        ).map_err(status_errno)?;
-        let response_len = queue.init_rpc(&mut regs, &mut memory, frame, system, 17, || false)
+        let (_, info) = boot.execute(&mut regs, &mut memory, frame, system, |_| false)
             .map_err(status_errno)?;
-        let info = R620StaticInfo::decode(&frame[..response_len]).map_err(status_errno)?;
-        if info.framebuffer_bytes != Some(8 << 30) || regs.state != 3 {
+        if info.framebuffer_bytes != Some(8 << 30) || regs.state != 8 {
             return Err(-5);
         }
         let command_slot = (R620BootQueues::COMMAND_OFFSET + MSG_PAGE_BYTES) as u64;
