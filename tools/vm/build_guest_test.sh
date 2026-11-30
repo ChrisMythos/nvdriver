@@ -24,6 +24,16 @@ if [ -z "${RUSTC:-}" ]; then
     fi
 fi
 RUSTFLAGS="--cfg=nv_rs_build_product_resolved --cfg=nv_rs_edu_guest --edition=2024 --target=x86_64-unknown-none -C opt-level=2 -C panic=abort -C relocation-model=static -C code-model=kernel -C llvm-args=--max-store-memcpy=4096 -C llvm-args=--max-store-memset=4096 -C no-redzone=yes -C force-frame-pointers=yes -C overflow-checks=yes -C embed-bitcode=yes"
+if [ -n "${NV_RS_ADA_SCRUBBER_ARCHIVE:-}" ]; then
+    NV_RS_ADA_SCRUBBER_DIR="$OUT/ada-sec2-scrubber"
+    export NV_RS_ADA_SCRUBBER_DIR
+    mkdir -p "$NV_RS_ADA_SCRUBBER_DIR"
+    for suffix in bin desc sig; do
+        record="gsp_ad102_sec2_scrub.$suffix"
+        tar --zstd -xOf "$NV_RS_ADA_SCRUBBER_ARCHIVE" "$record" > "$NV_RS_ADA_SCRUBBER_DIR/$record"
+    done
+    RUSTFLAGS="$RUSTFLAGS --cfg=nv_rs_edu_scrubber_asset"
+fi
 if grep -qx 'CONFIG_X86_KERNEL_IBT=y' "$KERNEL_BUILD/.config"; then
     RUSTFLAGS="$RUSTFLAGS -Z cf-protection=branch -C jump-tables=no"
 fi

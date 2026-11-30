@@ -309,7 +309,6 @@ struct R620PreparedDma {
     fwsec: Option<DmaBuffer>,
     fwsec_descriptor: Option<AdaFwsecDma>,
     fwsec_sb: Option<(DmaBuffer, AdaFwsecDma)>,
-    #[cfg(nv_rs_edu_guest)]
     scrubber: Option<(DmaBuffer, gsp_image::AdaSec2Dma)>,
     sec2: [Option<(DmaBuffer, gsp_image::AdaSec2Dma)>; 2],
     app_version: u32,
@@ -345,7 +344,6 @@ impl R620PreparedDma {
             ptr::addr_of_mut!((*p).fwsec).write(None);
             ptr::addr_of_mut!((*p).fwsec_descriptor).write(None);
             ptr::addr_of_mut!((*p).fwsec_sb).write(None);
-            #[cfg(nv_rs_edu_guest)]
             ptr::addr_of_mut!((*p).scrubber).write(None);
             let sec2 = ptr::addr_of_mut!((*p).sec2).cast::<Option<(DmaBuffer, gsp_image::AdaSec2Dma)>>();
             sec2.write(None);
@@ -364,7 +362,6 @@ impl R620PreparedDma {
         unsafe {
             let owner = raw.as_mut();
             let dma = &mut owner.dma;
-            #[cfg(nv_rs_edu_guest)]
             if let Some((buffer, _)) = owner.scrubber.take() {
                 buffer.release(dma);
             }
@@ -671,7 +668,7 @@ fn stage_r620_boot_assets(
         let boot = owner.boot.insert(boot);
         owner.app_version = descriptor.app_version;
         unsafe { nv_rs_bringup_note(pci, NOTE_GSP_BOOT_DMA, boot_bytes) };
-        stage_ada_sec2_booters(lease, dma, &mut owner.sec2)?;
+        stage_ada_sec2_images(lease, dma, &mut owner.sec2, &mut owner.scrubber)?;
         let firmware = AdaWprFirmware {
             radix3_dma: owner.radix3.as_ref().ok_or(-5)?.mapping.address,
             firmware_bytes,
@@ -766,12 +763,13 @@ fn release_ada_sec2_booters(
     }
 }
 
-/// Stage both production SEC2 images without starting the Falcon.
+/// Stage the production SEC2 Booter Load, Booter Unload and scrubber images.
 #[inline(never)]
-fn stage_ada_sec2_booters(
+fn stage_ada_sec2_images(
     lease: &GpuLease,
     dma: &mut LinuxDma,
     buffers: &mut [Option<(DmaBuffer, gsp_image::AdaSec2Dma)>; 2],
+    scrubber: &mut Option<(DmaBuffer, gsp_image::AdaSec2Dma)>,
 ) -> Result<(), i32> {
     let pci = lease.pci_token();
     for ((image, desc, signatures), slot) in [
@@ -785,41 +783,55 @@ fn stage_ada_sec2_booters(
             b"nvidia/620.70.06/gsp_ad102_sec2_unload.desc\0".as_slice(),
             b"nvidia/620.70.06/gsp_ad102_sec2_unload.sig\0".as_slice(),
         ),
+        (
+            b"nvidia/620.70.06/gsp_ad102_sec2_scrub.bin\0".as_slice(),
+            b"nvidia/620.70.06/gsp_ad102_sec2_scrub.desc\0".as_slice(),
+            b"nvidia/620.70.06/gsp_ad102_sec2_scrub.sig\0".as_slice(),
+        ),
     ]
     .into_iter()
-    .zip(buffers)
+    .zip(buffers.iter_mut().chain(core::iter::once(scrubber)))
     {
         let image = unsafe { LoadedGspFirmware::request_named(pci, image) }?;
         let desc = unsafe { LoadedGspFirmware::request_named(pci, desc) }?;
         let signatures = unsafe { LoadedGspFirmware::request_named(pci, signatures) }?;
-        let image = image.bytes();
-        let booter =
-            gsp_image::AdaSec2Booter::parse(image, desc.bytes(), signatures.bytes()).ok_or(-22)?;
-        let fuse = {
+        stage_ada_sec2_image(dma, slot, image.bytes(), desc.bytes(), signatures.bytes(), |address| {
             let mut regs = unsafe { lease.lock_register_io() }?;
-            regs.read32(booter.fuse_register().ok_or(-22)?)
-                .map_err(status_errno)?
-        };
-        let (offset, patch) = booter
-            .signature_patch(u32::BITS - fuse.leading_zeros())
-            .ok_or(-34)?;
-        let buffer = DmaBuffer::allocate(dma, image.len().next_multiple_of(4096) as u64)?;
-        let descriptor = match booter.staged_load(buffer.mapping.address) {
-            Ok(descriptor) => descriptor,
-            Err(status) => {
-                buffer.release(dma);
-                return Err(status_errno(status));
-            }
-        };
-        let (buffer, _) = slot.insert((buffer, descriptor));
-        unsafe {
-            dma.write_backing(&buffer.backing, 0, image)
-                .and_then(|()| dma.write_backing(&buffer.backing, offset as u64, patch))
-        }
-        .and_then(|()| dma.flush_backing(&buffer.backing))
-        .map_err(|err| err.0)?;
+            regs.read32(address).map_err(status_errno)
+        })?;
     }
     Ok(())
+}
+
+#[inline(never)]
+fn stage_ada_sec2_image(
+    dma: &mut LinuxDma,
+    slot: &mut Option<(DmaBuffer, gsp_image::AdaSec2Dma)>,
+    image: &[u8],
+    desc: &[u8],
+    signatures: &[u8],
+    read_fuse: impl FnOnce(u32) -> Result<u32, i32>,
+) -> Result<(), i32> {
+    let booter = gsp_image::AdaSec2Booter::parse(image, desc, signatures).ok_or(-22)?;
+    let fuse = read_fuse(booter.fuse_register().ok_or(-22)?)?;
+    let (offset, patch) = booter
+        .signature_patch(u32::BITS - fuse.leading_zeros())
+        .ok_or(-34)?;
+    let buffer = DmaBuffer::allocate(dma, image.len().next_multiple_of(4096) as u64)?;
+    let descriptor = match booter.staged_load(buffer.mapping.address) {
+        Ok(descriptor) => descriptor,
+        Err(status) => {
+            buffer.release(dma);
+            return Err(status_errno(status));
+        }
+    };
+    let (buffer, _) = slot.insert((buffer, descriptor));
+    unsafe {
+        dma.write_backing(&buffer.backing, 0, image)
+            .and_then(|()| dma.write_backing(&buffer.backing, offset as u64, patch))
+    }
+    .and_then(|()| dma.flush_backing(&buffer.backing))
+    .map_err(|err| err.0)
 }
 
 struct R620QueueDma {
@@ -942,20 +954,38 @@ fn stage_guest_ada_images(owner: &mut R620PreparedDma) -> Result<(), i32> {
     {
         *out = value.to_le_bytes();
     }
-    let booter = gsp_image::AdaSec2Booter::parse(&BOOTER_IMAGE, &metadata, &SIGNATURE)
-        .ok_or(-22)?;
-    for slot in owner.sec2.iter_mut().chain(core::iter::once(&mut owner.scrubber)) {
-        let buffer = DmaBuffer::allocate(&mut owner.dma, 4096)?;
-        match booter.staged_load(buffer.mapping.address) {
-            Ok(descriptor) => *slot = Some((buffer, descriptor)),
-            Err(status) => {
-                buffer.release(&mut owner.dma);
-                return Err(status_errno(status));
-            }
-        }
+    for slot in &mut owner.sec2 {
+        stage_ada_sec2_image(&mut owner.dma, slot, &BOOTER_IMAGE, &metadata, &SIGNATURE, |_| Ok(0))?;
     }
+    #[cfg(not(nv_rs_edu_scrubber_asset))]
+    stage_ada_sec2_image(
+        &mut owner.dma, &mut owner.scrubber, &BOOTER_IMAGE, &metadata, &SIGNATURE, |_| Ok(0),
+    )?;
+    #[cfg(nv_rs_edu_scrubber_asset)]
+    stage_guest_scrubber_asset(owner)?;
     owner.wpr = Some(DmaBuffer::allocate(&mut owner.dma, 4096)?);
     owner.app_version = 0x1234;
+    Ok(())
+}
+
+#[cfg(all(nv_rs_edu_guest, nv_rs_edu_scrubber_asset))]
+#[inline(never)]
+fn stage_guest_scrubber_asset(owner: &mut R620PreparedDma) -> Result<(), i32> {
+    let image = include_bytes!(concat!(env!("NV_RS_ADA_SCRUBBER_DIR"), "/gsp_ad102_sec2_scrub.bin"));
+    let desc = include_bytes!(concat!(env!("NV_RS_ADA_SCRUBBER_DIR"), "/gsp_ad102_sec2_scrub.desc"));
+    let signatures = include_bytes!(concat!(env!("NV_RS_ADA_SCRUBBER_DIR"), "/gsp_ad102_sec2_scrub.sig"));
+    stage_ada_sec2_image(&mut owner.dma, &mut owner.scrubber, image, desc, signatures, |address| {
+        if address != 0x0082_4170 {
+            return Err(-22);
+        }
+        Ok(1)
+    })?;
+    let (buffer, _) = owner.scrubber.as_ref().ok_or(-5)?;
+    let mut patch = [0; 384];
+    unsafe { owner.dma.read_backing(&buffer.backing, 6656, &mut patch) }.map_err(|err| err.0)?;
+    if patch.iter().zip(&signatures[..384]).any(|(&a, &b)| core::hint::black_box(a) != b) {
+        return Err(-5);
+    }
     Ok(())
 }
 
