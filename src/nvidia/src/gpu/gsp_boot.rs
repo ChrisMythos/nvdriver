@@ -1062,6 +1062,7 @@ mod tests {
         struct Registers<'a> {
             stage: &'a Cell<u8>,
             booter_status: u32,
+            wpr_already_up: bool,
             gsp_reset: u32,
             sec2_reset: u32,
         }
@@ -1077,6 +1078,7 @@ mod tests {
                     0x110100 => u32::from(stage == 1) << 4,
                     0x840100 => u32::from(stage == 4) << 4,
                     0x1438 if stage == 1 => 0,
+                    0x1fa828 if stage == 0 => u32::from(self.wpr_already_up) << 4,
                     0x1fa828 if stage == 1 => 0x20,
                     0x1fa824 if stage == 1 => 0x1000,
                     0x840040 => {
@@ -1215,11 +1217,12 @@ mod tests {
         let mut payload = [0; 16];
         payload[..8].copy_from_slice(&0x1_2000_1010u64.to_le_bytes());
         payload[8..].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
-        for status in [0, 9] {
+        for (status, wpr_already_up) in [(0, false), (9, false), (0, true)] {
             let stage = Cell::new(0);
             let mut regs = Registers {
                 stage: &stage,
                 booter_status: status,
+                wpr_already_up,
                 gsp_reset: 0,
                 sec2_reset: 0,
             };
@@ -1241,7 +1244,10 @@ mod tests {
                 &0x2882_10de_0000_0001u64.to_le_bytes(),
                 |_| false,
             );
-            if status == 0 {
+            if wpr_already_up {
+                assert!(matches!(result, Err(NvStatus::STATE_IN_USE)));
+                assert_eq!(stage.get(), 0);
+            } else if status == 0 {
                 let (_, info) = result.unwrap();
                 assert_eq!(info.framebuffer_bytes, Some(0x2_0000_0000));
                 assert_eq!(stage.get(), 8);
@@ -1970,6 +1976,10 @@ impl AdaColdBoot<'_> {
         if self.poll_limit == 0 || self.wpr_meta_dma == 0 || self.libos_args_dma == 0 {
             return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
         }
+        // A fresh bare-metal boot must not re-use somebody else's WPR2.
+        if ada_wpr2_is_up(io)? {
+            return Err(nv_rs_abi::NvStatus::STATE_IN_USE);
+        }
         reset_ada_into_falcon(
             io,
             0x110000,
@@ -2200,6 +2210,18 @@ pub(super) fn execute_ga102_hs_falcon(
     }
 }
 
+/// Reads the pre-Hopper WPR2 high bound. A PCI/privilege error must not
+/// be interpreted as proof that the protected region is absent.
+pub(super) fn ada_wpr2_is_up(
+    io: &mut impl super::registers::RegisterIo,
+) -> Result<bool, nv_rs_abi::NvStatus> {
+    let hi = io.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI)?;
+    if hi == u32::MAX || hi >> 16 == 0xbadf {
+        return Err(nv_rs_abi::NvStatus(0xffff));
+    }
+    Ok(hi >> 4 != 0)
+}
+
 /// Verifies FRTS / WPR2 completion registers matching `_nv041253rm` (`kgspExecuteFwsec` `[A]`).
 pub fn verify_frts_wpr2(
     io: &mut impl super::registers::RegisterIo,
@@ -2211,8 +2233,7 @@ pub fn verify_frts_wpr2(
         if (scratch >> 16) != 0 {
             return Err(nv_rs_abi::NvStatus(0xffff));
         }
-        let wpr2_hi = io.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI)?;
-        if (wpr2_hi >> 4) == 0 {
+        if !ada_wpr2_is_up(io)? {
             return Err(nv_rs_abi::NvStatus(0xffff));
         }
         let wpr2_lo = io.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_LO)?;

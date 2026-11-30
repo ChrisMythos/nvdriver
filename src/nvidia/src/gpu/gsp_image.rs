@@ -5,7 +5,7 @@
 //! `.fwsignature_cc_<chip>` sections matching `nv-kernel.o_binary` (580.178.04).
 use super::chip_arch::{ArchFamily, ChipProfile};
 use super::gsp_boot::{
-    execute_ga102_hs_falcon, reset_ada_into_falcon, Ga102FalconDma, Ga102HsFalcon,
+    ada_wpr2_is_up, execute_ga102_hs_falcon, reset_ada_into_falcon, Ga102FalconDma, Ga102HsFalcon,
     GspFirmwareChipFamily, ADA_SEC2_FALCON_BASE,
 };
 use super::gsp_rpc::GspAbiVersion;
@@ -379,21 +379,55 @@ impl AdaSec2Dma {
         pre_reset_retry: impl FnMut() -> bool,
         poll_limit: u32,
     ) -> Result<(), NvStatus> {
+        if wpr_meta_dma == 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.execute_mailboxes(
+            io,
+            [wpr_meta_dma as u32, (wpr_meta_dma >> 32) as u32],
+            chip_id0,
+            pre_reset_retry,
+            poll_limit,
+        )
+    }
+
+    /// Runs normal (non-suspend) Booter Unload after the GSP has been
+    /// stopped and FWSEC-SB restored pre-OS applications. The caller may
+    /// release published DMA only after independently establishing quiescence.
+    pub fn unload_wpr2(
+        &self,
+        io: &mut impl RegisterIo,
+        chip_id0: u32,
+        pre_reset_retry: impl FnMut() -> bool,
+        poll_limit: u32,
+    ) -> Result<(), NvStatus> {
+        if !ada_wpr2_is_up(io)? {
+            return Ok(());
+        }
+        self.execute_mailboxes(io, [0xff; 2], chip_id0, pre_reset_retry, poll_limit)?;
+        if ada_wpr2_is_up(io)? {
+            return Err(NvStatus(0xffff));
+        }
+        Ok(())
+    }
+
+    fn execute_mailboxes(
+        &self,
+        io: &mut impl RegisterIo,
+        args: [u32; 2],
+        chip_id0: u32,
+        pre_reset_retry: impl FnMut() -> bool,
+        poll_limit: u32,
+    ) -> Result<(), NvStatus> {
         const SEC2: u32 = ADA_SEC2_FALCON_BASE;
-        if wpr_meta_dma == 0 || poll_limit == 0 {
+        if poll_limit == 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         reset_ada_into_falcon(io, SEC2, chip_id0, pre_reset_retry, poll_limit)?;
         // Stock Booter snapshots both mailbox values before starting SEC2.
         let _ = io.read32(SEC2 + 0x40)?;
         let _ = io.read32(SEC2 + 0x44)?;
-        let status = execute_ga102_hs_falcon(
-            io,
-            SEC2,
-            self.0,
-            Some([wpr_meta_dma as u32, (wpr_meta_dma >> 32) as u32]),
-            poll_limit,
-        )?;
+        let status = execute_ga102_hs_falcon(io, SEC2, self.0, Some(args), poll_limit)?;
         if status != 0 {
             return Err(NvStatus(0xffff));
         }
@@ -631,11 +665,15 @@ mod tests {
             scrubbing: bool,
             riscv: bool,
             bcr_valid: bool,
+            wpr_hi: u32,
+            clears_wpr: bool,
             writes: Vec<(u32, u32)>,
         }
         impl RegisterIo for Sec2 {
             fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
                 Ok(match address {
+                    0x1fa828 if self.started && self.clears_wpr => 0,
+                    0x1fa828 => self.wpr_hi,
                     0x840040 if self.started => self.status,
                     0x840040 | 0x840044 | 0x840624 | 0x840600 => 0,
                     0x8403c0 => self
@@ -685,6 +723,8 @@ mod tests {
             scrubbing: false,
             riscv: true,
             bcr_valid: true,
+            wpr_hi: 0,
+            clears_wpr: false,
             writes: Vec::new(),
         };
         assert_eq!(
@@ -747,6 +787,35 @@ mod tests {
             Err(NvStatus(0x65)),
         );
         assert_eq!(sec2.writes, [(0x8403c0, 1), (0x8403c0, 0), (0x841668, 0)]);
+        let unload = booter.staged_load(0x200000).unwrap();
+        sec2.writes.clear();
+        sec2.started = false;
+        sec2.riscv = false;
+        sec2.status = 0;
+        assert_eq!(unload.unload_wpr2(&mut sec2, 0x196, || false, 2), Ok(()));
+        assert!(sec2.writes.is_empty());
+
+        sec2.wpr_hi = 0xbadf_0000;
+        assert_eq!(
+            unload.unload_wpr2(&mut sec2, 0x196, || false, 2),
+            Err(NvStatus(0xffff))
+        );
+        assert!(sec2.writes.is_empty());
+
+        for clears_wpr in [true, false] {
+            sec2.writes.clear();
+            sec2.started = false;
+            sec2.wpr_hi = 0x20;
+            sec2.clears_wpr = clears_wpr;
+            let expected = if clears_wpr {
+                Ok(())
+            } else {
+                Err(NvStatus(0xffff))
+            };
+            assert_eq!(unload.unload_wpr2(&mut sec2, 0x196, || false, 2), expected);
+            assert!(sec2.writes.contains(&(0x840040, 0xff)));
+            assert!(sec2.writes.contains(&(0x840044, 0xff)));
+        }
     }
 
     fn build_fake_gsp_elf() -> Vec<u8> {

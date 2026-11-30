@@ -951,6 +951,7 @@ fn test_r620_init_exchange(
                 (0x110100, state) => u32::from(state == 1) << 4,
                 (0x840100, state) => u32::from(state == 4) << 4,
                 (0x1438, 1) => 0,
+                (0x1fa828, 0) => 0,
                 (0x1fa828, 1) => 0x20,
                 (0x1fa824, 1) => 0x1000,
                 (0x111388, 5) => 0x80,
