@@ -476,31 +476,97 @@ impl GspRadix3Layout {
         let total_bytes = usize::try_from(total_bytes).ok()?;
         let out = out.get_mut(..total_bytes)?;
         let (tables, data) = out.split_at_mut(self.pt_bytes as usize);
-        tables.fill(0);
+        self.write_tables(
+            dma_base,
+            &[(dma_base + self.pt_bytes, data.len() as u64)],
+            tables,
+        )?;
         let (payload, padding) = data.split_at_mut(image.len());
         payload.copy_from_slice(image);
         padding.fill(0);
+        Some(total_bytes)
+    }
 
-        let directory_offset = self.lvl0_pages * PAGE_BYTES;
-        let leaf_offset = directory_offset + self.lvl1_pages * PAGE_BYTES;
-        for (table_offset, next_offset, pages) in [
+    /// Writes directories and leaf entries for device-mapped firmware segments.
+    /// Segments are (DMA base, byte count) in image order and contain full pages.
+    pub fn write_tables(
+        self,
+        table_dma: u64,
+        segments: &[(u64, u64)],
+        out: &mut [u8],
+    ) -> Option<()> {
+        self.encode_tables::<true>(table_dma, segments, out)
+    }
+
+    /// Writes used entries into fresh, zero-initialized table storage.
+    pub fn write_zeroed_tables(
+        self,
+        table_dma: u64,
+        segments: &[(u64, u64)],
+        out: &mut [u8],
+    ) -> Option<()> {
+        self.encode_tables::<false>(table_dma, segments, out)
+    }
+
+    fn encode_tables<const CLEAR: bool>(
+        self,
+        table_dma: u64,
+        segments: &[(u64, u64)],
+        out: &mut [u8],
+    ) -> Option<()> {
+        const PAGE: u64 = 4096;
+        let data_bytes = self.num_pages.checked_mul(PAGE)?;
+        if Self::compute(data_bytes)? != self || table_dma == 0 || !table_dma.is_multiple_of(PAGE) {
+            return None;
+        }
+        let table_end = table_dma.checked_add(self.pt_bytes)?;
+        let mut mapped_bytes = 0u64;
+        for &(address, bytes) in segments {
+            if address == 0
+                || !address.is_multiple_of(PAGE)
+                || bytes == 0
+                || !bytes.is_multiple_of(PAGE)
+            {
+                return None;
+            }
+            let end = address.checked_add(bytes)?;
+            if address < table_end && table_dma < end {
+                return None;
+            }
+            mapped_bytes = mapped_bytes.checked_add(bytes)?;
+        }
+        if mapped_bytes != data_bytes {
+            return None;
+        }
+        let out = out.get_mut(..usize::try_from(self.pt_bytes).ok()?)?;
+        if CLEAR {
+            out.fill(0);
+        }
+        let directory_offset = self.lvl0_pages * PAGE;
+        let leaf_offset = directory_offset + self.lvl1_pages * PAGE;
+        for (table_offset, next_offset, count) in [
             (0, directory_offset, self.lvl1_pages),
             (directory_offset, leaf_offset, self.lvl2_pages),
-            (leaf_offset, self.pt_bytes, self.num_pages),
         ] {
             let start = table_offset as usize;
-            let end = start + pages as usize * 8;
-            let first_page = dma_base + next_offset;
-            for (index, entry) in tables[start..end]
+            let end = start + count as usize * 8;
+            for (index, entry) in out[start..end]
                 .as_chunks_mut::<8>()
                 .0
                 .iter_mut()
                 .enumerate()
             {
-                entry.copy_from_slice(&(first_page + index as u64 * PAGE_BYTES).to_le_bytes());
+                *entry = (table_dma + next_offset + index as u64 * PAGE).to_le_bytes();
             }
         }
-        Some(total_bytes)
+        let mut leaf = leaf_offset as usize;
+        for &(address, bytes) in segments {
+            for index in 0..bytes / PAGE {
+                out[leaf..leaf + 8].copy_from_slice(&(address + index * PAGE).to_le_bytes());
+                leaf += 8;
+            }
+        }
+        Some(())
     }
 }
 
@@ -567,6 +633,16 @@ impl LibosMemoryRegionInitArgument {
             loc: loc as u8,
             reserved: [0; 6],
         }
+    }
+
+    pub fn to_le_bytes(self) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&self.id8.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.pa.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.size.to_le_bytes());
+        bytes[24] = self.kind;
+        bytes[25] = self.loc;
+        bytes
     }
 }
 
@@ -716,6 +792,116 @@ mod tests {
             .iter()
             .all(|&byte| byte == 0));
         assert_eq!(dma[bytes], 0xff);
+    }
+
+    #[test]
+    fn radix3_tables_map_separate_dma_segments() {
+        let layout = GspRadix3Layout::compute(513 * 4096).unwrap();
+        let mut tables = std::vec![0xff; layout.pt_bytes as usize];
+        let base = 0x10000;
+        let first = (0x4000_0000, 512 * 4096);
+        let last = (0x8000_0000, 4096);
+        assert_eq!(layout.write_tables(base, &[first], &mut tables), None);
+        assert_eq!(
+            layout.write_tables(base, &[first, (base, 4096)], &mut tables),
+            None
+        );
+        assert!(tables.iter().all(|&byte| byte == 0xff));
+        assert_eq!(
+            layout.write_tables(base, &[first, last], &mut tables),
+            Some(())
+        );
+        let entry = |at| u64::from_le_bytes(tables[at..at + 8].try_into().unwrap());
+        assert_eq!(entry(0), base + 4096);
+        assert_eq!(entry(4096 + 8), base + 3 * 4096);
+        assert_eq!(entry(3 * 4096 - 8), first.0 + 511 * 4096);
+        assert_eq!(entry(3 * 4096), last.0);
+        assert_eq!(entry(3 * 4096 + 8), 0);
+        let mut zeroed = std::vec![0; layout.pt_bytes as usize];
+        assert_eq!(
+            layout.write_zeroed_tables(base, &[first, last], &mut zeroed),
+            Some(())
+        );
+        assert_eq!(tables, zeroed);
+    }
+
+    #[test]
+    fn fwsec_frts_patches_only_the_input_and_command_selector() {
+        let mut dmem = [0xa5; 256];
+        dmem[0x13] = 2;
+        dmem[0x14..0x18].copy_from_slice(&4u32.to_le_bytes());
+        dmem[0x18..0x1c].copy_from_slice(&0x40u32.to_le_bytes());
+        dmem[0x48..0x4c].copy_from_slice(&0xa0u32.to_le_bytes());
+        dmem[0x4c..0x50].copy_from_slice(&48u32.to_le_bytes());
+        let before = dmem;
+        assert_eq!(patch_fwsec_frts(&mut dmem, 0x10, 0x1_ffe0_0000), Some(()));
+        assert_eq!(dmem[0x6c..0x70], 0x15u32.to_le_bytes());
+        let payload: [u32; 12] = core::array::from_fn(|word| {
+            let at = 0xa0 + word * 4;
+            u32::from_le_bytes(dmem[at..at + 4].try_into().unwrap())
+        });
+        assert_eq!(payload, [1, 24, 0, 0, 0, 2, 1, 20, 0x1f_fe00, 0x100, 2, 0]);
+        assert_eq!(&dmem[..0x6c], &before[..0x6c]);
+        assert_eq!(&dmem[0x70..0xa0], &before[0x70..0xa0]);
+        assert_eq!(&dmem[0xd0..], &before[0xd0..]);
+
+        dmem[0x4c..0x50].copy_from_slice(&47u32.to_le_bytes());
+        let malformed = dmem;
+        assert_eq!(patch_fwsec_frts(&mut dmem, 0x10, 0x1_ffe0_0000), None);
+        assert_eq!(dmem, malformed);
+        assert!(fwsec_frts_command(0).is_none());
+        assert!(fwsec_frts_command(4097).is_none());
+    }
+
+    #[test]
+    fn ga102_falcon_dma_orders_base_blocks_and_completion() {
+        use super::super::registers::RegisterIo;
+        use nv_rs_abi::NvStatus;
+        struct Registers {
+            status: u32,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for Registers {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                assert_eq!(address, 0x87118);
+                Ok(self.status)
+            }
+            fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((address, value));
+                Ok(())
+            }
+        }
+        let mut registers = Registers {
+            status: 1,
+            writes: std::vec::Vec::new(),
+        };
+        let transfer = Ga102FalconDma {
+            source: 0x12_3456_7800,
+            destination: 0,
+            source_offset: 256,
+            bytes: 512,
+            secure_imem: true,
+        };
+        assert_eq!(
+            transfer_ga102_falcon_dma(&mut registers, 0x87000, transfer, 2),
+            Err(NvStatus(0x65))
+        );
+        assert!(registers.writes.is_empty());
+        registers.status = 2;
+        transfer_ga102_falcon_dma(&mut registers, 0x87000, transfer, 2).unwrap();
+        assert_eq!(
+            registers.writes,
+            [
+                (0x87110, 0x12345678),
+                (0x87128, 0),
+                (0x87114, 0),
+                (0x8711c, 256),
+                (0x87118, 0x614),
+                (0x87114, 256),
+                (0x8711c, 512),
+                (0x87118, 0x614),
+            ]
+        );
     }
 
     #[test]
@@ -1101,6 +1287,136 @@ pub fn program_libos_boot_args_addr(
         (libos_args_dma >> 32) as u32,
     )?;
     Ok(())
+}
+
+/// Builds the firmware input for `kvbiosPrepareFwsecCmd_TU102` (FRTS).
+/// Both descriptors use the native little-endian layout with 8-byte alignment.
+pub fn fwsec_frts_command(frts_offset: u64) -> Option<[u8; 48]> {
+    if frts_offset == 0 || !frts_offset.is_multiple_of(4096) {
+        return None;
+    }
+    let page = u32::try_from(frts_offset >> 12).ok()?;
+    let mut cmd = [0; 48];
+    for (offset, value) in [
+        (0, 1u32),
+        (4, 24),
+        (20, 2),
+        (24, 1),
+        (28, 20),
+        (32, page),
+        (36, 0x100),
+        (40, 2),
+    ] {
+        cmd[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    Some(cmd)
+}
+
+/// Patches the input buffer and `init_cmd` in an offline copy of FWSEC DMEM.
+/// The interface offset is from the VBIOS Falcon ucode descriptor.
+pub fn patch_fwsec_frts(dmem: &mut [u8], interface_offset: usize, frts_offset: u64) -> Option<()> {
+    let command = fwsec_frts_command(frts_offset)?;
+    let header_end = interface_offset.checked_add(4)?;
+    let header = dmem.get(interface_offset..header_end)?;
+    let count = header[3] as usize;
+    if count < 2 {
+        return None;
+    }
+    let entries_end = header_end.checked_add(count * 8)?;
+    let entries = dmem.get(header_end..entries_end)?;
+    let read =
+        |bytes: &[u8], offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let mut mapper_at = None;
+    for entry in entries.as_chunks::<8>().0 {
+        if read(entry, 0) == 4 {
+            let at = read(entry, 4) as usize;
+            dmem.get(at..at.checked_add(64)?)?;
+            mapper_at = Some(at);
+        }
+    }
+    let mapper_at = mapper_at?;
+    let mapper_end = mapper_at + 64;
+    let mapper = &dmem[mapper_at..mapper_end];
+    let cmd_at = read(mapper, 8) as usize;
+    let cmd_capacity = read(mapper, 12) as usize;
+    let cmd_end = cmd_at.checked_add(command.len())?;
+    if cmd_capacity < command.len()
+        || cmd_end > dmem.len()
+        || (cmd_at < mapper_end && mapper_at < cmd_end)
+        || (cmd_at < entries_end && interface_offset < cmd_end)
+    {
+        return None;
+    }
+    dmem[mapper_at + 44..mapper_at + 48].copy_from_slice(&0x15u32.to_le_bytes());
+    dmem[cmd_at..cmd_end].copy_from_slice(&command);
+    Some(())
+}
+
+/// One preparatory DMA copy for the GA102/AD10x high-security Falcon loader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ga102FalconDma {
+    pub source: u64,
+    pub destination: u32,
+    pub source_offset: u32,
+    pub bytes: u32,
+    pub secure_imem: bool,
+}
+
+/// Executes the GA102 Falcon's 256-byte DMA requests using a register adapter.
+/// The caller owns the halted engine and starts it separately after PKC setup.
+pub fn transfer_ga102_falcon_dma(
+    io: &mut impl super::registers::RegisterIo,
+    falcon_base: u32,
+    copy: Ga102FalconDma,
+    poll_limit: u32,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    use nv_rs_abi::NvStatus;
+    const BLOCK: u32 = 256;
+    const BASE: u32 = 0x110;
+    const MEM_OFFSET: u32 = 0x114;
+    const COMMAND: u32 = 0x118;
+    const FB_OFFSET: u32 = 0x11c;
+    const BASE_HIGH: u32 = 0x128;
+    if falcon_base.checked_add(BASE_HIGH).is_none()
+        || copy.bytes == 0
+        || !copy.bytes.is_multiple_of(BLOCK)
+        || !copy.source.is_multiple_of(u64::from(BLOCK))
+        || !copy.destination.is_multiple_of(BLOCK)
+        || !copy.source_offset.is_multiple_of(BLOCK)
+        || copy
+            .destination
+            .checked_add(copy.bytes)
+            .is_none_or(|end| end > 0x0100_0000)
+        || copy.source_offset.checked_add(copy.bytes).is_none()
+        || copy.source >> 49 != 0
+        || poll_limit == 0
+    {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let wait = |io: &mut _, mask, expected| -> Result<(), NvStatus> {
+        for _ in 0..poll_limit {
+            if super::registers::RegisterIo::read32(io, falcon_base + COMMAND)? & mask == expected {
+                return Ok(());
+            }
+        }
+        Err(NvStatus(0x65))
+    };
+    wait(io, 1, 0)?;
+    io.write32(falcon_base + BASE, (copy.source >> 8) as u32)?;
+    io.write32(falcon_base + BASE_HIGH, (copy.source >> 40) as u32 & 0x1ff)?;
+    let command = (6 << 8)
+        | if copy.secure_imem {
+            (1 << 4) | (1 << 2)
+        } else {
+            0
+        };
+    for offset in (0..copy.bytes).step_by(BLOCK as usize) {
+        wait(io, 1, 0)?;
+        io.write32(falcon_base + MEM_OFFSET, copy.destination + offset)?;
+        io.write32(falcon_base + FB_OFFSET, copy.source_offset + offset)?;
+        io.write32(falcon_base + COMMAND, command)?;
+    }
+    wait(io, 2, 2)
 }
 
 /// Verifies FRTS / WPR2 completion registers matching `_nv041253rm` (`kgspExecuteFwsec` `[A]`).

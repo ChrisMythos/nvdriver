@@ -166,6 +166,134 @@ fn u64_le(bytes: &[u8], off: usize) -> u64 {
     ])
 }
 
+/// Ada version-5 `RM_RISCV_UCODE_DESC`: offsets describe an unchanged
+/// production boot image, with a separately signed monitor code region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdaBootDescriptor {
+    pub bootloader_offset: u32,
+    pub bootloader_size: u32,
+    pub params_offset: u32,
+    pub params_size: u32,
+    pub manifest_offset: u32,
+    pub monitor_data_offset: u32,
+    pub monitor_code_offset: u32,
+}
+
+impl AdaBootDescriptor {
+    pub fn parse(desc: &[u8], image: &[u8]) -> Option<Self> {
+        // Version 5 ends at bSignedAsCode. Ada's production monitor is
+        // enabled, with manifest, data and code represented separately.
+        if desc.len() != 84
+            || u32_le(desc, 0) != 5
+            || u32_le(desc, 56) != 1
+            || u32_le(desc, 80) != 0
+        {
+            return None;
+        }
+
+        let region = |at| {
+            let start = u32_le(desc, at);
+            let size = u32_le(desc, at + 4);
+            let end = start.checked_add(size)? as usize;
+            (size != 0 && end <= image.len()).then_some((start, size))
+        };
+
+        let (bootloader_offset, bootloader_size) = region(4)?;
+        let (params_offset, params_size) = region(12)?;
+        let (manifest_offset, _) = region(32)?;
+        let (monitor_data_offset, _) = region(40)?;
+        let (monitor_code_offset, _) = region(48)?;
+        Some(Self {
+            bootloader_offset,
+            bootloader_size,
+            params_offset,
+            params_size,
+            manifest_offset,
+            monitor_data_offset,
+            monitor_code_offset,
+        })
+    }
+}
+
+/// SEC2 Booter load/unload payload and signing records for the Ada path.
+#[derive(Clone, Copy, Debug)]
+pub struct AdaSec2Booter<'a> {
+    pub imem: &'a [u8],
+    pub dmem: &'a [u8],
+    pub code_offset: u32,
+    pub ucode_id: u32,
+    pub engine_id_mask: u32,
+    patch_offset: usize,
+    signature_bytes: usize,
+    signature_count: usize,
+    signatures: &'a [u8],
+}
+
+impl<'a> AdaSec2Booter<'a> {
+    /// Metadata concatenates the vendor archive's header, PATCH_LOC, PATCH_SIG,
+    /// PATCH_META and NUM_SIGS records in that order.
+    pub fn parse(image: &'a [u8], metadata: &[u8], signatures: &'a [u8]) -> Option<Self> {
+        if metadata.len() != 60 || u32_le(metadata, 16) != 1 || u32_le(metadata, 40) != 0 {
+            return None;
+        }
+        let region = |offset_at, size_at| {
+            let offset = u32_le(metadata, offset_at) as usize;
+            let bytes = u32_le(metadata, size_at) as usize;
+            let end = offset.checked_add(bytes)?;
+            (bytes != 0).then_some(())?;
+            image.get(offset..end)
+        };
+        let imem = region(20, 24)?;
+        let dmem = region(8, 12)?;
+        let dmem_offset = u32_le(metadata, 8) as usize;
+        let patch_offset = u32_le(metadata, 36) as usize;
+        let signature_count = u32_le(metadata, 56) as usize;
+        if signature_count == 0
+            || signatures.is_empty()
+            || !signatures.len().is_multiple_of(signature_count)
+        {
+            return None;
+        }
+        let signature_bytes = signatures.len() / signature_count;
+        let patch_in_dmem = patch_offset.checked_sub(dmem_offset)?;
+        if patch_in_dmem.checked_add(signature_bytes)? > dmem.len() {
+            return None;
+        }
+        Some(Self {
+            imem,
+            dmem,
+            code_offset: u32_le(metadata, 20),
+            ucode_id: u32_le(metadata, 52),
+            engine_id_mask: u32_le(metadata, 48),
+            patch_offset,
+            signature_bytes,
+            signature_count,
+            signatures,
+        })
+    }
+
+    /// SEC2 fuse register selected by the GA100 HAL used on AD10x.
+    pub fn fuse_register(&self) -> Option<u32> {
+        let index = self.ucode_id.checked_sub(1)?;
+        (index < 16).then(|| 0x0082_4140 + index * 4)
+    }
+
+    /// Stock Booter archives order signatures from newest fuse version to
+    /// oldest. A one-signature archive always uses its only entry.
+    pub fn signature_patch(&self, fuse_version: u32) -> Option<(usize, &'a [u8])> {
+        let index = if self.signature_count == 1 {
+            0
+        } else {
+            (self.signature_count - 1).checked_sub(fuse_version as usize)?
+        };
+        let start = index * self.signature_bytes;
+        Some((
+            self.patch_offset,
+            &self.signatures[start..start + self.signature_bytes],
+        ))
+    }
+}
+
 /// Bounds-checked borrowed view over an ELF64 GSP-RM firmware image.
 #[derive(Clone, Copy, Debug)]
 pub struct GspFirmware<'a> {
@@ -336,6 +464,56 @@ mod tests {
     extern crate std;
     use std::vec;
     use std::vec::Vec;
+
+    #[test]
+    fn ada_boot_descriptor_validates_the_production_image_ranges() {
+        let mut raw = [0; 84];
+        let fields: [u32; 21] = [
+            5, 32768, 2176, 34944, 16, 0, 0, 0, 0, 2048, 2048, 16384, 18432, 10496, 1, 0, 0, 0, 0,
+            36864, 0,
+        ];
+        for (value, out) in fields.into_iter().zip(raw.as_chunks_mut::<4>().0) {
+            *out = value.to_le_bytes();
+        }
+        let image = vec![0; 36864];
+        let desc = AdaBootDescriptor::parse(&raw, &image).unwrap();
+        assert_eq!(desc.bootloader_offset, 32768);
+        assert_eq!(desc.params_offset, 34944);
+        assert_eq!(desc.manifest_offset, 0);
+        assert_eq!(desc.monitor_data_offset, 2048);
+        assert_eq!(desc.monitor_code_offset, 18432);
+        assert!(AdaBootDescriptor::parse(&raw[..83], &image).is_none());
+        assert!(AdaBootDescriptor::parse(&raw, &image[..34959]).is_none());
+        raw[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(AdaBootDescriptor::parse(&raw, &image).is_none());
+    }
+
+    #[test]
+    fn ada_sec2_booter_selects_only_a_signature_for_the_fuse_version() {
+        let fields: [u32; 15] = [
+            0, 256, 33024, 24576, 1, 256, 32768, 256, 0, 33040, 0, 1, 1, 3, 2,
+        ];
+        let mut desc = [0; 60];
+        for (value, out) in fields.into_iter().zip(desc.as_chunks_mut::<4>().0) {
+            *out = value.to_le_bytes();
+        }
+        let image = vec![0; 57600];
+        let mut signatures = [0x5a; 768];
+        signatures[384..].fill(0xa5);
+        let booter = AdaSec2Booter::parse(&image, &desc, &signatures).unwrap();
+        assert_eq!(
+            (booter.code_offset, booter.imem.len(), booter.dmem.len()),
+            (256, 32768, 24576)
+        );
+        assert_eq!((booter.ucode_id, booter.engine_id_mask), (3, 1));
+        assert_eq!(booter.fuse_register(), Some(0x0082_4148));
+        assert_eq!(booter.signature_patch(0), Some((33040, &signatures[384..])));
+        assert_eq!(booter.signature_patch(1), Some((33040, &signatures[..384])));
+        assert_eq!(booter.signature_patch(2), None);
+        assert!(AdaSec2Booter::parse(&image, &desc, &signatures[..767]).is_none());
+        desc[36..40].copy_from_slice(&33023u32.to_le_bytes());
+        assert!(AdaSec2Booter::parse(&image, &desc, &signatures).is_none());
+    }
 
     fn build_fake_gsp_elf() -> Vec<u8> {
         let fwimage = b"GSP_IMAGE_PAYLOAD";

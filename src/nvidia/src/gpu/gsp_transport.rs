@@ -30,6 +30,76 @@ pub const NV_PGSP_FALCON_MAILBOX0: u32 = 0x0011_0040;
 /// `NV_PGSP_FALCON_MAILBOX1` BAR0 boot handoff register (high 32 bits of WPR2/LIBOS metadata DMA).
 pub const NV_PGSP_FALCON_MAILBOX1: u32 = 0x0011_0044;
 
+/// Cold-boot, unencrypted R620 queue layout with the default silicon sizes
+/// from NVIDIA's `_getMsgQueueParams` and `msgqTxCreate`.
+pub struct R620BootQueues;
+
+impl R620BootQueues {
+    pub const PAGE_BYTES: usize = 4096;
+    pub const COMMAND_BYTES: usize = 0x40000;
+    pub const STATUS_BYTES: usize = 0x80000;
+    pub const COMMAND_OFFSET: usize = Self::PAGE_BYTES;
+    pub const STATUS_OFFSET: usize = Self::COMMAND_OFFSET + Self::COMMAND_BYTES;
+    pub const DMA_BYTES: usize = Self::STATUS_OFFSET + Self::STATUS_BYTES;
+    pub const PAGE_COUNT: usize = Self::DMA_BYTES / Self::PAGE_BYTES;
+    pub const PTE_BYTES: usize = Self::PAGE_COUNT * 8;
+    pub const RM_ARGS_BYTES: usize = 200;
+
+    /// PTEs for a single DMA-contiguous queue allocation. PTE 0 maps the
+    /// page table itself. The status queue header is owned by the firmware.
+    pub fn write_page_table(dma: u64, out: &mut [u8]) -> Option<()> {
+        if dma == 0 || !dma.is_multiple_of(Self::PAGE_BYTES as u64) {
+            return None;
+        }
+        dma.checked_add(Self::DMA_BYTES as u64 - 1)?;
+        for (page, entry) in out
+            .get_mut(..Self::PTE_BYTES)?
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            *entry = (dma + (page * Self::PAGE_BYTES) as u64).to_le_bytes();
+        }
+        Some(())
+    }
+
+    pub fn command_header() -> [u8; 32] {
+        let mut header = [0; 32];
+        header[0..2].copy_from_slice(&2u16.to_le_bytes());
+        header[4..8].copy_from_slice(&(Self::COMMAND_BYTES as u32).to_le_bytes());
+        header[8..12].copy_from_slice(&(Self::PAGE_BYTES as u32).to_le_bytes());
+        let slots = Self::COMMAND_BYTES / Self::PAGE_BYTES - 1;
+        header[12..16].copy_from_slice(&(slots as u32).to_le_bytes());
+        header[16..20].copy_from_slice(&(Self::PAGE_BYTES as u32).to_le_bytes());
+        header
+    }
+
+    /// Populate nonzero fields in fresh zeroed `GSP_ARGUMENTS_CACHED` storage.
+    pub fn write_cold_rm_args(
+        queue_dma: u64,
+        stack_in_dmem: bool,
+        gpu_instance: u32,
+        out: &mut [u8],
+    ) -> Option<()> {
+        let out = out.get_mut(..Self::RM_ARGS_BYTES)?;
+        out[0..4].copy_from_slice(b"GSP ");
+        out[4..6].copy_from_slice(&(Self::RM_ARGS_BYTES as u16).to_le_bytes());
+        out[8..16].copy_from_slice(&(u64::from(stack_in_dmem) << 1).to_le_bytes());
+        out[24..32].copy_from_slice(&queue_dma.to_le_bytes());
+        out[32..40].copy_from_slice(&(Self::COMMAND_OFFSET as u64).to_le_bytes());
+        out[40..48].copy_from_slice(&(Self::STATUS_OFFSET as u64).to_le_bytes());
+        out[48..52].copy_from_slice(&(MSG_ELEM_HDR_620_NO_ENC as u32).to_le_bytes());
+        out[52..56].copy_from_slice(&(Self::PAGE_BYTES as u32).to_le_bytes());
+        out[56..60].copy_from_slice(&(16 * Self::PAGE_BYTES as u32).to_le_bytes());
+        out[60..64].copy_from_slice(&4u32.to_le_bytes());
+        out[64..68].copy_from_slice(&12u32.to_le_bytes());
+        out[68..72].copy_from_slice(&(Self::PAGE_COUNT as u32).to_le_bytes());
+        out[100..104].copy_from_slice(&gpu_instance.to_le_bytes());
+        Some(())
+    }
+}
+
 /// Page-ring queue indices matching `NV_PGSP_QUEUE_HEAD`/`TAIL` (`_nv034199rm`/`_nv041429rm`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RingIndices {
@@ -970,6 +1040,33 @@ mod tests {
             .unwrap();
         assert_eq!(rseq, seq);
         assert_eq!(rrpc.status(), NvStatus::OK);
+    }
+
+    #[test]
+    fn r620_boot_queues_match_stock_default_layout() {
+        let base = 0x1234_0000;
+        let mut pt = [0xff; R620BootQueues::PTE_BYTES];
+        assert_eq!(R620BootQueues::write_page_table(base, &mut pt), Some(()));
+        assert_eq!(pt.len(), 193 * 8);
+        assert_eq!(&pt[..8], &base.to_le_bytes());
+        assert_eq!(&pt[192 * 8..], &(base + 192 * 4096).to_le_bytes());
+        let hdr = R620BootQueues::command_header();
+        let fields: [u32; 5] =
+            core::array::from_fn(|i| u32::from_le_bytes(hdr[i * 4..i * 4 + 4].try_into().unwrap()));
+        assert_eq!(fields, [2, 0x40000, 4096, 63, 4096]);
+        assert!(hdr[20..].iter().all(|&byte| byte == 0));
+        let mut args = [0; 200];
+        assert_eq!(
+            R620BootQueues::write_cold_rm_args(base, true, 7, &mut args),
+            Some(())
+        );
+        assert_eq!(&args[..8], b"GSP \xc8\x00\x00\x00");
+        assert_eq!(&args[8..16], &2u64.to_le_bytes());
+        assert_eq!(&args[24..32], &base.to_le_bytes());
+        assert_eq!(&args[32..40], &0x1000u64.to_le_bytes());
+        assert_eq!(&args[40..48], &0x41000u64.to_le_bytes());
+        assert_eq!(&args[68..72], &193u32.to_le_bytes());
+        assert_eq!(&args[100..104], &7u32.to_le_bytes());
     }
 
     fn build_sim_gsp_elf(

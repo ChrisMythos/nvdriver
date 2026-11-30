@@ -28,7 +28,10 @@ use nv_rs_core::{
     dma::{Backend, Backing, DeviceMapping},
     gpu::{
         chip_arch::{ArchFamily, BootId},
-        gsp_boot::{GspFirmwareChipFamily, GspFwWprMeta},
+        gsp_boot::{
+            GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout, LibosMemoryRegionInitArgument,
+            LibosMemoryRegionKind, LibosMemoryRegionLoc,
+        },
         gsp_image,
         gsp_rpc::{
             event, func, ContinuationAssembler, DupObjectPayload, FreePayload, GspAbiVersion,
@@ -39,7 +42,7 @@ use nv_rs_core::{
             RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, UNLOADING_GUEST_DRIVER_V1_BYTES,
         },
         gsp_sequencer::SequencerHost,
-        gsp_transport::{self, GspBootConfig, RingIndices, PRIMARY_QUEUE_ID},
+        gsp_transport::{self, GspBootConfig, R620BootQueues, RingIndices, PRIMARY_QUEUE_ID},
         registers::RegisterIo,
     },
 };
@@ -64,6 +67,11 @@ const NOTE_GSP_FAMILY: u32 = 0x4753_0002;
 const NOTE_GSP_FW_STATUS: u32 = 0x4753_0003;
 const NOTE_GSP_SEQ_CMDS: u32 = 0x4753_0004;
 const NOTE_GSP_UNLOAD: u32 = 0x4753_0005;
+const NOTE_GSP_IMAGE_DMA: u32 = 0x4753_0006;
+const NOTE_GSP_QUEUE_DMA: u32 = 0x4753_0007;
+const NOTE_GSP_BOOT_DMA: u32 = 0x4753_0008;
+const GSP_IMAGE_DMA_CHUNK: usize = 8 * 1024 * 1024;
+const GSP_IMAGE_DMA_SEGMENTS: usize = 8;
 
 static mut GSP_ABI: GspAbiVersion = DEFAULT_GSP_ABI;
 
@@ -172,6 +180,10 @@ impl LoadedGspFirmware {
         abi: GspAbiVersion,
     ) -> Result<Self, i32> {
         let name = gsp_image::firmware_filename_cstr_for_abi(family, abi).ok_or(-95)?;
+        unsafe { Self::request_named(pci, name) }
+    }
+
+    unsafe fn request_named(pci: *mut c_void, name: &'static [u8]) -> Result<Self, i32> {
         let mut data = ptr::null();
         let mut size = 0usize;
         let mut handle = ptr::null_mut();
@@ -259,6 +271,237 @@ impl DmaBuffer {
         let _ = dma.unmap(&self.backing, &self.mapping);
         let _ = dma.release(&self.backing);
     }
+}
+
+/// Exercise the actual Linux DMA preparation for a 620 firmware image. GPU
+/// startup is gated separately until the boot binary and LibOS handoff are ready.
+#[inline(never)]
+fn prepare_r620_firmware_dma(lease: &GpuLease, boot_id: BootId, bytes: &[u8]) -> Result<(), i32> {
+    let pci = lease.pci_token();
+    let fw = gsp_image::GspFirmware::parse(bytes).map_err(|_| -22)?;
+    if !fw.validate_version(gsp_image::expected_fw_version(GspAbiVersion::R620)) {
+        return Err(-22);
+    }
+    let image = fw.fwimage().ok_or(-22)?;
+    let signature = fw
+        .signature_for(&boot_id.profile().ok_or(-95)?, false)
+        .ok_or(-22)?;
+    let layout = GspRadix3Layout::compute(image.len() as u64).ok_or(-22)?;
+    if image.len().div_ceil(GSP_IMAGE_DMA_CHUNK) > GSP_IMAGE_DMA_SEGMENTS {
+        return Err(-7);
+    }
+    let table_bytes = layout.pt_bytes as usize;
+    let scratch =
+        NonNull::new(unsafe { nv_rs_clock_store_alloc(table_bytes) }.cast::<u8>()).ok_or(-12)?;
+    let result = (|| {
+        let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|err| err.0)?;
+        let mut image_dma = [const { mem::MaybeUninit::uninit() }; GSP_IMAGE_DMA_SEGMENTS];
+        let mut image_count = 0;
+        let mut table_dma = None;
+        let mut sig_dma = None;
+        let staged = stage_firmware_dma(
+            &mut dma,
+            image,
+            signature,
+            layout,
+            unsafe { core::slice::from_raw_parts_mut(scratch.as_ptr(), table_bytes) },
+            &mut image_dma,
+            &mut image_count,
+            &mut table_dma,
+            &mut sig_dma,
+        )
+        .and_then(|()| {
+            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_IMAGE_DMA, layout.num_pages as u32) };
+            prepare_r620_queue_dma(&mut dma)?;
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_GSP_QUEUE_DMA, R620BootQueues::PAGE_COUNT as u32)
+            };
+            if boot_id.arch_family() == Some(ArchFamily::Ada) {
+                let boot_bytes = prepare_ada_boot_dma(pci, &mut dma)?;
+                unsafe { nv_rs_bringup_note(pci, NOTE_GSP_BOOT_DMA, boot_bytes) };
+                prepare_ada_sec2_booters(lease, &mut dma)?;
+            }
+            Ok(())
+        });
+        // No DMA address has been published to the hardware.
+        if let Some(buffer) = sig_dma {
+            buffer.release(&mut dma);
+        }
+        if let Some(buffer) = table_dma {
+            buffer.release(&mut dma);
+        }
+        for buffer in &image_dma[..image_count] {
+            // The staging loop increments the count after initializing each slot.
+            unsafe { buffer.assume_init_read() }.release(&mut dma);
+        }
+        let close = dma.close_in_place().map_err(|err| err.0);
+        staged.and(close)
+    })();
+    let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
+    result
+}
+
+#[inline(never)]
+fn stage_firmware_dma(
+    dma: &mut LinuxDma,
+    image: &[u8],
+    signature: &[u8],
+    layout: GspRadix3Layout,
+    tables: &mut [u8],
+    image_dma: &mut [mem::MaybeUninit<DmaBuffer>; GSP_IMAGE_DMA_SEGMENTS],
+    image_count: &mut usize,
+    table_dma: &mut Option<DmaBuffer>,
+    sig_dma: &mut Option<DmaBuffer>,
+) -> Result<(), i32> {
+    let mut segments = [(0, 0); GSP_IMAGE_DMA_SEGMENTS];
+    let count = image.len().div_ceil(GSP_IMAGE_DMA_CHUNK);
+    for ((part, slot), segment) in image
+        .chunks(GSP_IMAGE_DMA_CHUNK)
+        .zip(image_dma)
+        .zip(&mut segments)
+    {
+        let bytes = (part.len().div_ceil(4096) * 4096) as u64;
+        let buffer = slot.write(DmaBuffer::allocate(dma, bytes)?);
+        *image_count += 1;
+        *segment = (buffer.mapping.address, bytes);
+        unsafe { dma.write_backing(&buffer.backing, 0, part) }.map_err(|err| err.0)?;
+        dma.flush_backing(&buffer.backing).map_err(|err| err.0)?;
+    }
+    let table = table_dma.insert(DmaBuffer::allocate(dma, layout.pt_bytes)?);
+    layout
+        .write_zeroed_tables(table.mapping.address, &segments[..count], tables)
+        .ok_or(-22)?;
+    unsafe { dma.write_backing(&table.backing, 0, tables) }.map_err(|err| err.0)?;
+    dma.flush_backing(&table.backing).map_err(|err| err.0)?;
+    let sig = sig_dma.insert(DmaBuffer::allocate(dma, signature.len() as u64)?);
+    unsafe { dma.write_backing(&sig.backing, 0, signature) }.map_err(|err| err.0)?;
+    dma.flush_backing(&sig.backing).map_err(|err| err.0)
+}
+
+/// Validate and stage the Ada production bootloader in its own allocation.
+#[inline(never)]
+fn prepare_ada_boot_dma(pci: *mut c_void, dma: &mut LinuxDma) -> Result<u32, i32> {
+    let image =
+        unsafe { LoadedGspFirmware::request_named(pci, b"nvidia/620.70.06/gsp_ad102_boot.bin\0") }?;
+    let desc = unsafe {
+        LoadedGspFirmware::request_named(pci, b"nvidia/620.70.06/gsp_ad102_boot.desc\0")
+    }?;
+    let image = image.bytes();
+    gsp_image::AdaBootDescriptor::parse(desc.bytes(), image).ok_or(-22)?;
+    let buffer = DmaBuffer::allocate(dma, image.len().next_multiple_of(4096) as u64)?;
+    // The address is not visible to the device during preflight.
+    let status = unsafe { dma.write_backing(&buffer.backing, 0, image) }
+        .and_then(|()| dma.flush_backing(&buffer.backing))
+        .map_err(|err| err.0);
+    buffer.release(dma);
+    status.map(|()| image.len() as u32)
+}
+
+/// Stage both production SEC2 images without starting the Falcon.
+#[inline(never)]
+fn prepare_ada_sec2_booters(lease: &GpuLease, dma: &mut LinuxDma) -> Result<(), i32> {
+    let pci = lease.pci_token();
+    for (image, desc, signatures) in [
+        (
+            b"nvidia/620.70.06/gsp_ad102_sec2_load.bin\0".as_slice(),
+            b"nvidia/620.70.06/gsp_ad102_sec2_load.desc\0".as_slice(),
+            b"nvidia/620.70.06/gsp_ad102_sec2_load.sig\0".as_slice(),
+        ),
+        (
+            b"nvidia/620.70.06/gsp_ad102_sec2_unload.bin\0".as_slice(),
+            b"nvidia/620.70.06/gsp_ad102_sec2_unload.desc\0".as_slice(),
+            b"nvidia/620.70.06/gsp_ad102_sec2_unload.sig\0".as_slice(),
+        ),
+    ] {
+        let image = unsafe { LoadedGspFirmware::request_named(pci, image) }?;
+        let desc = unsafe { LoadedGspFirmware::request_named(pci, desc) }?;
+        let signatures = unsafe { LoadedGspFirmware::request_named(pci, signatures) }?;
+        let image = image.bytes();
+        let booter =
+            gsp_image::AdaSec2Booter::parse(image, desc.bytes(), signatures.bytes()).ok_or(-22)?;
+        let fuse = {
+            let mut regs = unsafe { lease.lock_register_io() }?;
+            regs.read32(booter.fuse_register().ok_or(-22)?)
+                .map_err(status_errno)?
+        };
+        let (offset, patch) = booter
+            .signature_patch(u32::BITS - fuse.leading_zeros())
+            .ok_or(-34)?;
+        let buffer = DmaBuffer::allocate(dma, image.len().next_multiple_of(4096) as u64)?;
+        let result = unsafe {
+            dma.write_backing(&buffer.backing, 0, image)
+                .and_then(|()| dma.write_backing(&buffer.backing, offset as u64, patch))
+        }
+        .and_then(|()| dma.flush_backing(&buffer.backing))
+        .map_err(|err| err.0);
+        // No SEC2 register references this backing during preflight.
+        buffer.release(dma);
+        result?;
+    }
+    Ok(())
+}
+
+/// Stage the CPU-owned queue header and cold-boot argument records. This
+/// preflight never publishes queue addresses or advances a hardware pointer.
+#[inline(never)]
+fn prepare_r620_queue_dma(dma: &mut LinuxDma) -> Result<(), i32> {
+    let scratch_bytes = R620BootQueues::PTE_BYTES + R620BootQueues::RM_ARGS_BYTES;
+    let scratch =
+        NonNull::new(unsafe { nv_rs_clock_store_alloc(scratch_bytes) }.cast::<u8>())
+            .ok_or(-12)?;
+    let mut shared_dma = None;
+    let mut rm_args_dma = None;
+    let mut libos_args_dma = None;
+    let result = (|| {
+        let shared = shared_dma.insert(DmaBuffer::allocate(dma, R620BootQueues::DMA_BYTES as u64)?);
+        let rm_args =
+            rm_args_dma.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
+        let libos_args =
+            libos_args_dma.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
+        let workspace = unsafe { core::slice::from_raw_parts_mut(scratch.as_ptr(), scratch_bytes) };
+        let (table, args) = workspace.split_at_mut(R620BootQueues::PTE_BYTES);
+        R620BootQueues::write_page_table(shared.mapping.address, table).ok_or(-22)?;
+        let header = R620BootQueues::command_header();
+        // Cold-boot layout for one GPU, with stack in DMEM and no optional records.
+        R620BootQueues::write_cold_rm_args(shared.mapping.address, true, 0, args)
+            .ok_or(-22)?;
+        let rm_region = LibosMemoryRegionInitArgument::new(
+            *b"RMARGS\0\0",
+            rm_args.mapping.address,
+            R620BootQueues::PAGE_BYTES as u64,
+            LibosMemoryRegionKind::Contiguous,
+            LibosMemoryRegionLoc::Sysmem,
+        )
+        .to_le_bytes();
+        unsafe {
+            dma.write_backing(&shared.backing, 0, table)
+                .map_err(|err| err.0)?;
+            dma.write_backing(
+                &shared.backing,
+                R620BootQueues::COMMAND_OFFSET as u64,
+                &header,
+            )
+            .map_err(|err| err.0)?;
+            dma.write_backing(&rm_args.backing, 0, args)
+                .map_err(|err| err.0)?;
+            dma.write_backing(&libos_args.backing, 0, &rm_region)
+                .map_err(|err| err.0)?;
+        }
+        dma.flush_backing(&shared.backing).map_err(|err| err.0)?;
+        dma.flush_backing(&rm_args.backing).map_err(|err| err.0)?;
+        dma.flush_backing(&libos_args.backing).map_err(|err| err.0)
+    })();
+    if let Some(buffer) = libos_args_dma {
+        buffer.release(dma);
+    }
+    if let Some(buffer) = rm_args_dma {
+        buffer.release(dma);
+    }
+    if let Some(buffer) = shared_dma {
+        buffer.release(dma);
+    }
+    let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
+    result
 }
 
 struct KernelSequencerHost<'a> {
@@ -1195,6 +1438,11 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             return Err(err);
         }
     };
+
+    if abi == GspAbiVersion::R620 {
+        prepare_r620_firmware_dma(lease, boot_id, loaded.bytes())?;
+        return Err(-95);
+    }
 
     let mut ws = HeapWorkspace::allocate()?;
     let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
