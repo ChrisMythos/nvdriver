@@ -66,6 +66,95 @@ fn dword(data: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes(data, offset, 4)?.try_into().ok()?))
 }
 
+fn is_pci_rom(rom: &[u8], offset: usize) -> bool {
+    matches!(word(rom, offset), Some(0xaa55 | 0x4e56 | 0xbb77))
+}
+
+fn pci_rom_offset(rom: &[u8]) -> Option<usize> {
+    let offset = if is_pci_rom(rom, 0) {
+        0
+    } else {
+        if bytes(rom, 0, 4)? != b"NVGI" {
+            return None;
+        }
+        let format = dword(rom, 4)?;
+        match (format >> 8) & 0xff {
+            1 | 2 => dword(rom, ((format >> 16) & 0x7fff) as usize + 4)? as usize,
+            3 => {
+                let flash = dword(rom, 8)? & 0xfffff;
+                let directory = (dword(rom, flash as usize)? as usize).checked_add(4096)?;
+                if bytes(rom, directory, 4)? != b"RFRD" {
+                    return None;
+                }
+                dword(rom, directory.checked_add(8)?)? as usize
+            }
+            _ => return None,
+        }
+    };
+    (offset.is_multiple_of(4) && is_pci_rom(rom, offset)).then_some(offset)
+}
+
+fn pci_subimage(rom: &[u8], offset: usize) -> Option<(u8, usize, bool)> {
+    let ptr = word(rom, offset.checked_add(0x18)?)? as usize;
+    let pci = offset.checked_add(ptr)?;
+    let header = bytes(rom, pci, 0x16)?;
+    if !matches!(&header[..4], b"PCIR" | b"NPDS" | b"RGIS") {
+        return None;
+    }
+    let image_blocks = word(header, 0x10)?;
+    let mut blocks = image_blocks;
+    let mut last = header[0x15] & 0x80 != 0;
+    let extension = pci
+        .checked_add(word(header, 0xa)? as usize)?
+        .checked_add(15)?
+        & !15;
+    if bytes(rom, extension, 4)? == b"NPDE"
+        && matches!(word(rom, extension.checked_add(4)?), Some(0x100 | 0x101))
+    {
+        let ext = bytes(rom, extension, 10)?;
+        blocks = word(ext, 8)?;
+        if word(ext, 6)? >= 11 {
+            last = bytes(rom, extension, 11)?[10] & 0x80 != 0;
+        } else if blocks < image_blocks {
+            last = false;
+        }
+    }
+    (blocks != 0).then_some((header[0x14], usize::from(blocks) * 512, last))
+}
+
+/// Extract the production FWSEC from a PROM snapshot, including optional IFR
+/// and NVIDIA PCI data extensions. The snapshot starts at PROM address zero.
+pub fn parse_fwsec_from_prom(prom: &[u8]) -> Option<FwsecV3<'_>> {
+    let pci_start = pci_rom_offset(prom)?;
+    let mut offset = pci_start;
+    let mut base_len = None;
+    let mut ext_offset = None;
+    loop {
+        let (code_type, size, last) = pci_subimage(prom, offset)?;
+        match code_type {
+            0x00 => {
+                base_len.get_or_insert(size);
+            }
+            0xe0 if offset != pci_start => {
+                ext_offset.get_or_insert(offset - pci_start);
+            }
+            _ => {}
+        }
+        offset = offset.checked_add(size)?;
+        if offset > prom.len() {
+            return None;
+        }
+        if last {
+            break;
+        }
+    }
+    let gap = match (base_len, ext_offset) {
+        (Some(base), Some(extension)) => extension.checked_sub(base)?,
+        _ => 0,
+    };
+    parse_production_fwsec_v3(&prom[pci_start..offset], gap)
+}
+
 fn parse_descriptor(rom: &[u8], offset: usize, len: usize) -> Option<FwsecV3<'_>> {
     let desc = bytes(rom, offset, len)?;
     let image_size = dword(desc, 4)?.checked_add(255)? & !255;
@@ -225,6 +314,43 @@ mod tests {
         rom[DESC + DESCRIPTOR_BYTES + SIGNATURE_BYTES] = 0xab;
         rom[DESC + DESC_LEN] = 0xb7;
         rom
+    }
+
+    fn pci_image(rom: &mut [u8], start: usize, kind: u8, blocks: u8, last: bool) {
+        rom[start..start + 2].copy_from_slice(&[0x55, 0xaa]);
+        rom[start + 0x18] = 0x80;
+        let header = &mut rom[start + 0x80..start + 0x96];
+        header.fill(0);
+        header[..4].copy_from_slice(b"PCIR");
+        header[0xa] = 0x18;
+        header[0x10] = blocks;
+        header[0x14] = kind;
+        header[0x15] = if last { 0x80 } else { 0 };
+    }
+
+    #[test]
+    fn parses_fwsec_through_ifr_and_nvidia_pci_subimages() {
+        let mut rom = fixture(false);
+        rom.copy_within(16..34, 0x100);
+        rom[16..34].fill(0);
+        rom.copy_within(0x220..4096, 0x620);
+        put32(&mut rom, 0x40, 0x420);
+        put32(&mut rom, 0x62e, 0x480);
+        pci_image(&mut rom, 0, 0, 2, true);
+        rom[0xa0..0xab].copy_from_slice(b"NPDE\x01\x01\x0b\x00\x01\x00\x00");
+        pci_image(&mut rom, 0x200, 3, 1, false);
+        pci_image(&mut rom, 0x400, 0xe0, 6, true);
+
+        let mut prom = [0; 0x1200];
+        prom[..4].copy_from_slice(b"NVGI");
+        put32(&mut prom, 4, 0x0010_0200);
+        put32(&mut prom, 0x14, 0x200);
+        prom[0x200..].copy_from_slice(&rom[..0x1000]);
+        let fw = parse_fwsec_from_prom(&prom).unwrap();
+        assert_eq!(fw.image[0], 0xb7);
+        assert_eq!(fw.signatures[0], 0x5a);
+        assert!(parse_fwsec_from_prom(&prom[..prom.len() - 1]).is_none());
+        assert!(parse_fwsec_from_prom(&[0; 12]).is_none());
     }
 
     #[test]
