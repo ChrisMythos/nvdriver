@@ -1063,6 +1063,7 @@ mod tests {
             stage: &'a Cell<u8>,
             booter_status: u32,
             wpr_already_up: bool,
+            scrubber_handoff: u32,
             gsp_reset: u32,
             sec2_reset: u32,
         }
@@ -1079,6 +1080,7 @@ mod tests {
                     0x840100 => u32::from(stage == 4) << 4,
                     0x1438 if stage == 1 => 0,
                     0x1fa828 if stage == 0 => u32::from(self.wpr_already_up) << 4,
+                    0x1180fc if stage == 0 => self.scrubber_handoff,
                     0x1fa828 if stage == 1 => 0x20,
                     0x1fa824 if stage == 1 => 0x1000,
                     0x840040 => {
@@ -1205,6 +1207,7 @@ mod tests {
             .unwrap();
         let booter = booter.staged_load(0x300000).unwrap();
         let boot = AdaColdBoot {
+            scrubber: None,
             fwsec: &fwsec,
             booter: &booter,
             wpr_meta_dma: 0x2_0000_3000,
@@ -1217,12 +1220,19 @@ mod tests {
         let mut payload = [0; 16];
         payload[..8].copy_from_slice(&0x1_2000_1010u64.to_le_bytes());
         payload[8..].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
-        for (status, wpr_already_up) in [(0, false), (9, false), (0, true)] {
+        for (status, wpr_already_up, scrubber_handoff) in [
+            (0, false, 3 << 29),
+            (9, false, 4 << 29),
+            (0, true, 3 << 29),
+            (0, false, 2 << 29),
+            (0, false, u32::MAX),
+        ] {
             let stage = Cell::new(0);
             let mut regs = Registers {
                 stage: &stage,
                 booter_status: status,
                 wpr_already_up,
+                scrubber_handoff,
                 gsp_reset: 0,
                 sec2_reset: 0,
             };
@@ -1246,6 +1256,12 @@ mod tests {
             );
             if wpr_already_up {
                 assert!(matches!(result, Err(NvStatus::STATE_IN_USE)));
+                assert_eq!(stage.get(), 0);
+            } else if scrubber_handoff == u32::MAX {
+                assert!(matches!(result, Err(NvStatus(0xffff))));
+                assert_eq!(stage.get(), 0);
+            } else if scrubber_handoff >> 29 < 3 {
+                assert!(matches!(result, Err(NvStatus::NOT_SUPPORTED)));
                 assert_eq!(stage.get(), 0);
             } else if status == 0 {
                 let (_, info) = result.unwrap();
@@ -1934,6 +1950,7 @@ pub fn verify_ada_riscv_started(
 
 /// DMA addresses and firmware descriptors retained by an Ada cold boot.
 pub struct AdaColdBoot<'a> {
+    pub scrubber: Option<&'a super::gsp_image::AdaSec2Dma>,
     pub fwsec: &'a super::fwsec_vbios::AdaFwsecDma,
     pub booter: &'a super::gsp_image::AdaSec2Dma,
     pub wpr_meta_dma: u64,
@@ -1946,6 +1963,7 @@ pub struct AdaColdBoot<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub enum AdaBootWait {
+    Sec2ScrubberPreReset,
     GspFalconPreReset,
     GspRiscvPreReset,
     GspRiscvScrub,
@@ -1955,9 +1973,9 @@ pub enum AdaBootWait {
 }
 
 impl AdaColdBoot<'_> {
-    /// Runs the cold boot of an Ada GPU with signed firmware already staged
-    /// and any required scrubber completed. The caller keeps the DMA mappings
-    /// live through runtime or hardware quiescence after an error.
+    /// Runs the cold boot of an Ada GPU with signed firmware already staged.
+    /// The caller keeps the DMA mappings live through runtime or hardware
+    /// quiescence after an error.
     pub fn execute<'out>(
         &self,
         io: &mut impl super::registers::RegisterIo,
@@ -1980,6 +1998,13 @@ impl AdaColdBoot<'_> {
         if ada_wpr2_is_up(io)? {
             return Err(nv_rs_abi::NvStatus::STATE_IN_USE);
         }
+        super::gsp_image::AdaSec2Dma::scrub_if_needed(
+            self.scrubber,
+            io,
+            self.chip_id0,
+            || retry(AdaBootWait::Sec2ScrubberPreReset),
+            self.poll_limit,
+        )?;
         reset_ada_into_falcon(
             io,
             0x110000,

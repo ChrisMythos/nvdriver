@@ -371,6 +371,39 @@ impl<'a> AdaSec2Booter<'a> {
 pub struct AdaSec2Dma(Ga102HsFalcon);
 
 impl AdaSec2Dma {
+    /// Runs the Ada SEC2 scrubber only when VBIOS has yet to complete the
+    /// handoff. This image takes no mailbox arguments.
+    pub fn scrub_if_needed(
+        scrubber: Option<&Self>,
+        io: &mut impl RegisterIo,
+        chip_id0: u32,
+        pre_reset_retry: impl FnMut() -> bool,
+        poll_limit: u32,
+    ) -> Result<(), NvStatus> {
+        const HANDOFF_REGISTER: u32 = 0x0011_80fc;
+        let completed = |io: &mut _| {
+            let value = RegisterIo::read32(io, HANDOFF_REGISTER)?;
+            if value == u32::MAX || value >> 16 == 0xbadf {
+                return Err(NvStatus(0xffff));
+            }
+            Ok(value >> 29 >= 3)
+        };
+        if completed(io)? {
+            return Ok(());
+        }
+        let scrubber = scrubber.ok_or(NvStatus::NOT_SUPPORTED)?;
+        if poll_limit == 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        const SEC2: u32 = ADA_SEC2_FALCON_BASE;
+        reset_ada_into_falcon(io, SEC2, chip_id0, pre_reset_retry, poll_limit)?;
+        execute_ga102_hs_falcon(io, SEC2, scrubber.0, None, poll_limit)?;
+        if !completed(io)? {
+            return Err(NvStatus(0xffff));
+        }
+        Ok(())
+    }
+
     pub fn execute(
         &self,
         io: &mut impl RegisterIo,

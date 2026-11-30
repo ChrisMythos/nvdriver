@@ -307,6 +307,8 @@ struct R620PreparedDma {
     fwsec: Option<DmaBuffer>,
     fwsec_descriptor: Option<AdaFwsecDma>,
     fwsec_sb: Option<(DmaBuffer, AdaFwsecDma)>,
+    #[cfg(nv_rs_edu_guest)]
+    scrubber: Option<(DmaBuffer, gsp_image::AdaSec2Dma)>,
     sec2: [Option<(DmaBuffer, gsp_image::AdaSec2Dma)>; 2],
     app_version: u32,
     system_info: [u8; 512],
@@ -341,6 +343,8 @@ impl R620PreparedDma {
             ptr::addr_of_mut!((*p).fwsec).write(None);
             ptr::addr_of_mut!((*p).fwsec_descriptor).write(None);
             ptr::addr_of_mut!((*p).fwsec_sb).write(None);
+            #[cfg(nv_rs_edu_guest)]
+            ptr::addr_of_mut!((*p).scrubber).write(None);
             let sec2 = ptr::addr_of_mut!((*p).sec2).cast::<Option<(DmaBuffer, gsp_image::AdaSec2Dma)>>();
             sec2.write(None);
             sec2.add(1).write(None);
@@ -357,6 +361,10 @@ impl R620PreparedDma {
     unsafe fn close_unpublished(mut raw: NonNull<Self>) -> Result<(), i32> {
         let owner = raw.as_mut();
         let dma = &mut owner.dma;
+        #[cfg(nv_rs_edu_guest)]
+        if let Some((buffer, _)) = owner.scrubber.take() {
+            buffer.release(dma);
+        }
         if let Some((buffer, _)) = owner.fwsec_sb.take() {
             buffer.release(dma);
         }
@@ -930,7 +938,7 @@ fn stage_guest_ada_images(owner: &mut R620PreparedDma) -> Result<(), i32> {
     }
     let booter = gsp_image::AdaSec2Booter::parse(&BOOTER_IMAGE, &metadata, &SIGNATURE)
         .ok_or(-22)?;
-    for slot in &mut owner.sec2 {
+    for slot in owner.sec2.iter_mut().chain(core::iter::once(&mut owner.scrubber)) {
         let buffer = DmaBuffer::allocate(&mut owner.dma, 4096)?;
         match booter.staged_load(buffer.mapping.address) {
             Ok(descriptor) => *slot = Some((buffer, descriptor)),
@@ -958,6 +966,7 @@ fn test_r620_init_exchange(
 
     struct FirmwareRegisters {
         state: u8,
+        scrubber_started: bool,
         gsp_reset: u32,
         sec2_reset: u32,
         libos: u64,
@@ -972,7 +981,9 @@ fn test_r620_init_exchange(
                 (0x110624 | 0x110600 | 0x840624 | 0x840600 | 0x840040 | 0x840044, _) => 0,
                 (0x110118 | 0x840118, _) => 2,
                 (0x110100, state) => u32::from(matches!(state, 1 | 12)) << 4,
-                (0x840100, state) => u32::from(matches!(state, 4 | 13)) << 4,
+                (0x840100, state) => u32::from(matches!(state, 4 | 13)
+                    || (state == 0 && self.scrubber_started)) << 4,
+                (0x1180fc, 0) => u32::from(self.scrubber_started) * (3 << 29),
                 (0x1438, 1) => 0,
                 (0x1fa828, 0 | 13) => 0,
                 (0x1fa828, 1 | 12) => 0x20,
@@ -992,8 +1003,10 @@ fn test_r620_init_exchange(
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             match (offset, value, self.state) {
                 (0x1103c0, value, 0 | 1 | 10) => self.gsp_reset = value,
-                (0x8403c0, value, 3 | 12) => self.sec2_reset = value,
-                (0x110100, 2, 0) | (0x111668, 0x111, 1)
+                (0x8403c0, value, 0 | 3 | 12) => self.sec2_reset = value,
+                (0x840100, 2, 0) if !self.scrubber_started => self.scrubber_started = true,
+                (0x110100, 2, 0) if self.scrubber_started => self.state = 1,
+                (0x111668, 0x111, 1)
                 | (0x840100, 2, 3) | (0x110080, 0x1234, 4)
                 | (0x110c84, 0, 5) | (0x110c00, 1, 6) | (0x110c84, 1, 7)
                 | (0x110c00, 2, 8) | (0x110084, 0x197, 10)
@@ -1008,7 +1021,7 @@ fn test_r620_init_exchange(
                 | 0x111180 | 0x110104, _, 0 | 11) => {}
                 (0x840084 | 0x840624 | 0x84010c | 0x840600 | 0x840110 | 0x840128
                 | 0x840114 | 0x84011c | 0x840118 | 0x841210 | 0x84119c | 0x841198
-                | 0x841180 | 0x840104, _, 3 | 12) => {}
+                | 0x841180 | 0x840104, _, 0 | 3 | 12) => {}
                 _ => return Err(NvStatus::INVALID_ARGUMENT),
             }
             Ok(())
@@ -1020,6 +1033,7 @@ fn test_r620_init_exchange(
     let shared = owner.queues.shared.as_ref().ok_or(-5)?;
     let dma = &mut owner.dma;
     let boot = AdaColdBoot {
+        scrubber: Some(&owner.scrubber.as_ref().ok_or(-5)?.1),
         fwsec: owner.fwsec_descriptor.as_ref().ok_or(-5)?,
         booter: &owner.sec2[0].as_ref().ok_or(-5)?.1,
         wpr_meta_dma: owner.wpr.as_ref().ok_or(-5)?.mapping.address,
@@ -1065,6 +1079,7 @@ fn test_r620_init_exchange(
 
         let mut regs = FirmwareRegisters {
             state: 0,
+            scrubber_started: false,
             gsp_reset: 0,
             sec2_reset: 0,
             libos: boot.libos_args_dma,
