@@ -81,6 +81,7 @@ impl R620BootQueues {
         queue_dma: u64,
         stack_in_dmem: bool,
         gpu_instance: u32,
+        bindata: Option<(u64, u64)>,
         out: &mut [u8],
     ) -> Option<()> {
         let out = out.get_mut(..Self::RM_ARGS_BYTES)?;
@@ -97,6 +98,13 @@ impl R620BootQueues {
         out[64..68].copy_from_slice(&12u32.to_le_bytes());
         out[68..72].copy_from_slice(&(Self::PAGE_COUNT as u32).to_le_bytes());
         out[100..104].copy_from_slice(&gpu_instance.to_le_bytes());
+        if let Some((radix3, bytes)) = bindata {
+            if radix3 == 0 || !radix3.is_multiple_of(Self::PAGE_BYTES as u64) || bytes == 0 {
+                return None;
+            }
+            out[0x98..0xa0].copy_from_slice(&radix3.to_le_bytes());
+            out[0xa0..0xa8].copy_from_slice(&bytes.to_le_bytes());
+        }
         Some(())
     }
 }
@@ -1431,7 +1439,13 @@ mod tests {
         assert!(hdr[20..].iter().all(|&byte| byte == 0));
         let mut args = [0; 200];
         assert_eq!(
-            R620BootQueues::write_cold_rm_args(base, true, 7, &mut args),
+            R620BootQueues::write_cold_rm_args(
+                base,
+                true,
+                7,
+                Some((0x5678_0000, 0x312345)),
+                &mut args
+            ),
             Some(())
         );
         assert_eq!(&args[..8], b"GSP \xc8\x00\x00\x00");
@@ -1441,6 +1455,8 @@ mod tests {
         assert_eq!(&args[40..48], &0x41000u64.to_le_bytes());
         assert_eq!(&args[68..72], &193u32.to_le_bytes());
         assert_eq!(&args[100..104], &7u32.to_le_bytes());
+        assert_eq!(&args[0x98..0xa0], &0x5678_0000u64.to_le_bytes());
+        assert_eq!(&args[0xa0..0xa8], &0x312345u64.to_le_bytes());
     }
 
     #[test]

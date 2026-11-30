@@ -39,6 +39,11 @@ if [ -n "${NV_RS_R620_TEST_IMAGE:-}" ]; then
     export NV_RS_R620_TEST_IMAGE
     RUSTFLAGS="$RUSTFLAGS --cfg=nv_rs_edu_r620_image"
 fi
+if [ -n "${NV_RS_R620_TEST_BINDATA:-}" ]; then
+    NV_RS_R620_TEST_BINDATA=$(realpath -e -- "$NV_RS_R620_TEST_BINDATA")
+    export NV_RS_R620_TEST_BINDATA
+    RUSTFLAGS="$RUSTFLAGS --cfg=nv_rs_edu_r620_bindata"
+fi
 if grep -qx 'CONFIG_X86_KERNEL_IBT=y' "$KERNEL_BUILD/.config"; then
     RUSTFLAGS="$RUSTFLAGS -Z cf-protection=branch -C jump-tables=no"
 fi

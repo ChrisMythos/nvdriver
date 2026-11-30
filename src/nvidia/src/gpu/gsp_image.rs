@@ -109,6 +109,22 @@ pub const fn firmware_filename_cstr_for_abi(
     }
 }
 
+pub const fn r620_bindata_filename(family: GspFirmwareChipFamily) -> Option<&'static [u8]> {
+    match family {
+        GspFirmwareChipFamily::Tu10x
+        | GspFirmwareChipFamily::Tu11x
+        | GspFirmwareChipFamily::Ga100 => Some(b"nvidia/620.70.06/ucodes_tu10x.bin\0"),
+        GspFirmwareChipFamily::Ga10x
+        | GspFirmwareChipFamily::Ad10x
+        | GspFirmwareChipFamily::Gh100
+        | GspFirmwareChipFamily::Gb10x
+        | GspFirmwareChipFamily::Gb20x
+        | GspFirmwareChipFamily::Gb10y
+        | GspFirmwareChipFamily::Gb20y => Some(b"nvidia/620.70.06/ucodes_ga10x.bin\0"),
+        GspFirmwareChipFamily::Null => None,
+    }
+}
+
 /// Returns the Linux `request_firmware` relative path for `family` (580.178.04 compat).
 pub const fn firmware_filename(family: GspFirmwareChipFamily) -> Option<&'static str> {
     firmware_filename_for_abi(family, GspAbiVersion::R580)

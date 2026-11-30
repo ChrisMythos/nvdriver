@@ -14,8 +14,10 @@
 #include "pci_adapter.h"
 #endif
 #include "dma_adapter.h"
-/* Room for 128 Radix3 firmware segments plus the boot and queue buffers. */
-#define NV_RS_DMA_SLOTS 144
+/* R620 keeps two Radix3 allocations live, each with up to 128 segments.
+ * The remaining slots cover the roots, signature, boot and queue buffers.
+ */
+#define NV_RS_DMA_SLOTS (2 * 128 + 16)
 #define NV_RS_DMA_MAX_BYTES (16UL * 1024 * 1024)
 struct nv_rs_dma_slot {
     u64 token, bytes, alignment;
@@ -64,7 +66,7 @@ int nv_rs_dma_context_create(struct nv_rs_pci *pci, unsigned int bits,
     mask = DMA_BIT_MASK(bits);
     if (mask > *dev->dma_mask || mask > dev->coherent_dma_mask)
         { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci); return -ERANGE; }
-    ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+    ctx = kvzalloc(sizeof(*ctx), GFP_KERNEL);
     if (!ctx)
         { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci); return -ENOMEM; }
     ctx->device = dev;
@@ -84,7 +86,7 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
     mutex_unlock(&ctx->lock);
     nv_rs_pci_dma_release(ctx->pci);
     nv_rs_pci_put(ctx->pci);
-    kfree(ctx);
+    kvfree(ctx);
     return 0;
 }
 int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *freed)
@@ -103,7 +105,7 @@ int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *f
     if (freed) *freed = count;
     nv_rs_pci_dma_release(ctx->pci);
     nv_rs_pci_put(ctx->pci);
-    kfree(ctx);
+    kvfree(ctx);
     return 0;
 }
 unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *ctx)
