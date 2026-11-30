@@ -113,6 +113,50 @@ pub struct R620LinkedQueues {
 }
 
 impl R620LinkedQueues {
+    fn submit_gmcapi(
+        &mut self,
+        io: &mut impl RegisterIo,
+        memory: &mut impl R620QueueMemory,
+        frame: &mut [u8],
+        header: super::gsp_rpc::GmcApiHeader,
+        payload: &[u8],
+        mut retry: impl FnMut() -> bool,
+    ) -> Result<(), NvStatus> {
+        let invalid = NvStatus::INVALID_ARGUMENT;
+        let total = super::gsp_rpc::pack_gmcapi_620(frame, header, payload).map_err(|_| invalid)?;
+        let pages = total.div_ceil(MSG_PAGE_BYTES) as u32;
+        while self.command_free(io)? < pages {
+            if !retry() {
+                return Err(NvStatus(0x65));
+            }
+        }
+        for (index, page) in frame[..total].chunks(MSG_PAGE_BYTES).enumerate() {
+            memory.write(self.command_slot(index as u32).ok_or(invalid)?, page)?;
+        }
+        self.submit(io, pages)
+    }
+
+    /// Requests normal unload of GSP-RM with no PM flags. Firmware signals
+    /// completion in the GSP mailbox. There is no GMCAPI response.
+    pub fn submit_normal_suspend(
+        &mut self,
+        io: &mut impl RegisterIo,
+        memory: &mut impl R620QueueMemory,
+        frame: &mut [u8],
+        sequence: u64,
+        retry: impl FnMut() -> bool,
+    ) -> Result<(), NvStatus> {
+        use super::gsp_rpc::{gmcapi_cmd, GmcApiHeader};
+        self.submit_gmcapi(
+            io,
+            memory,
+            frame,
+            GmcApiHeader::request(gmcapi_cmd::GSP_SUSPEND, 8, sequence, 0),
+            &0u64.to_le_bytes(),
+            retry,
+        )
+    }
+
     const TX_SLOTS: u32 = (R620BootQueues::COMMAND_BYTES / R620BootQueues::PAGE_BYTES - 1) as u32;
 
     /// Poll the firmware-owned header via an adapter that synchronizes DMA
@@ -236,8 +280,7 @@ impl R620LinkedQueues {
         mut retry: impl FnMut() -> bool,
     ) -> Result<usize, NvStatus> {
         use super::gsp_rpc::{
-            gmcapi_620_frame_size, gmcapi_cmd, pack_gmcapi_620, unpack_gmcapi_620, GmcApiHeader,
-            MCTP_MAGIC_SEEN,
+            gmcapi_620_frame_size, gmcapi_cmd, unpack_gmcapi_620, GmcApiHeader, MCTP_MAGIC_SEEN,
         };
         const RESPONSE_CAPACITY: u32 = 48 * 1024;
         let invalid = NvStatus::INVALID_ARGUMENT;
@@ -255,17 +298,7 @@ impl R620LinkedQueues {
             sequence,
             RESPONSE_CAPACITY,
         );
-        let total = pack_gmcapi_620(frame, header, system_info).map_err(|_| invalid)?;
-        let pages = total.div_ceil(MSG_PAGE_BYTES) as u32;
-        while self.command_free(io)? < pages {
-            if !retry() {
-                return Err(NvStatus(0x65));
-            }
-        }
-        for (index, page) in frame[..total].chunks(MSG_PAGE_BYTES).enumerate() {
-            memory.write(self.command_slot(index as u32).ok_or(invalid)?, page)?;
-        }
-        self.submit(io, pages)?;
+        self.submit_gmcapi(io, memory, frame, header, system_info, &mut retry)?;
 
         while self.status_pending(io)? == 0 {
             if !retry() {

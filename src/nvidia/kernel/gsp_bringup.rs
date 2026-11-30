@@ -914,6 +914,14 @@ fn stage_guest_ada_images(owner: &mut R620PreparedDma) -> Result<(), i32> {
     owner.fwsec_descriptor = Some(
         AdaFwsecDma::from_staged(&fwsec, fw.mapping.address, 0x100000).map_err(status_errno)?,
     );
+    let buffer = DmaBuffer::allocate(&mut owner.dma, 4096)?;
+    match AdaFwsecDma::from_staged_command(&fwsec, buffer.mapping.address, FwsecCommand::SecureBoot) {
+        Ok(descriptor) => owner.fwsec_sb = Some((buffer, descriptor)),
+        Err(status) => {
+            buffer.release(&mut owner.dma);
+            return Err(status_errno(status));
+        }
+    }
     let mut metadata = [0; 60];
     for (out, value) in metadata.as_chunks_mut::<4>().0.iter_mut()
         .zip([0u32, 256, 512, 512, 1, 256, 256, 256, 0, 528, 0, 1, 1, 3, 1])
@@ -922,12 +930,14 @@ fn stage_guest_ada_images(owner: &mut R620PreparedDma) -> Result<(), i32> {
     }
     let booter = gsp_image::AdaSec2Booter::parse(&BOOTER_IMAGE, &metadata, &SIGNATURE)
         .ok_or(-22)?;
-    let buffer = DmaBuffer::allocate(&mut owner.dma, 4096)?;
-    match booter.staged_load(buffer.mapping.address) {
-        Ok(descriptor) => owner.sec2[0] = Some((buffer, descriptor)),
-        Err(status) => {
-            buffer.release(&mut owner.dma);
-            return Err(status_errno(status));
+    for slot in &mut owner.sec2 {
+        let buffer = DmaBuffer::allocate(&mut owner.dma, 4096)?;
+        match booter.staged_load(buffer.mapping.address) {
+            Ok(descriptor) => *slot = Some((buffer, descriptor)),
+            Err(status) => {
+                buffer.release(&mut owner.dma);
+                return Err(status_errno(status));
+            }
         }
     }
     owner.wpr = Some(DmaBuffer::allocate(&mut owner.dma, 4096)?);
@@ -942,7 +952,7 @@ fn test_r620_init_exchange(
     pci_info: &LinuxGspPciInfo,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::{
-        gsp_boot::AdaColdBoot,
+        gsp_boot::{AdaColdBoot, AdaNormalUnload},
         gsp_rpc::{gmcapi_cmd, pack_gmcapi_620, unpack_gmcapi_620, GmcApiHeader},
     };
 
@@ -961,35 +971,44 @@ fn test_r620_init_exchange(
                 (0x8403c0, _) => self.sec2_reset,
                 (0x110624 | 0x110600 | 0x840624 | 0x840600 | 0x840040 | 0x840044, _) => 0,
                 (0x110118 | 0x840118, _) => 2,
-                (0x110100, state) => u32::from(state == 1) << 4,
-                (0x840100, state) => u32::from(state == 4) << 4,
+                (0x110100, state) => u32::from(matches!(state, 1 | 12)) << 4,
+                (0x840100, state) => u32::from(matches!(state, 4 | 13)) << 4,
                 (0x1438, 1) => 0,
-                (0x1fa828, 0) => 0,
-                (0x1fa828, 1) => 0x20,
+                (0x1fa828, 0 | 13) => 0,
+                (0x1fa828, 1 | 12) => 0x20,
                 (0x1fa824, 1) => 0x1000,
                 (0x111388, 5) => 0x80,
                 (0x110c04, 6) => 0,
+                (0x110c04, 8) => 1,
                 (0x110c80, 7) => 1,
+                (0x110040, 9) => 0,
+                (0x110040, 10) => 1 << 31,
+                (0x118128, 12) => 1,
+                (0x118234, 12) => 0xff,
+                (0x1454, 12) => 0,
                 _ => return Err(NvStatus::INVALID_ARGUMENT),
             })
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             match (offset, value, self.state) {
-                (0x1103c0, value, 0 | 1) => self.gsp_reset = value,
-                (0x8403c0, value, 3) => self.sec2_reset = value,
+                (0x1103c0, value, 0 | 1 | 10) => self.gsp_reset = value,
+                (0x8403c0, value, 3 | 12) => self.sec2_reset = value,
                 (0x110100, 2, 0) | (0x111668, 0x111, 1)
                 | (0x840100, 2, 3) | (0x110080, 0x1234, 4)
-                | (0x110c84, 0, 5) | (0x110c00, 1, 6) | (0x110c84, 1, 7) => self.state += 1,
+                | (0x110c84, 0, 5) | (0x110c00, 1, 6) | (0x110c84, 1, 7)
+                | (0x110c00, 2, 8) | (0x110084, 0x197, 10)
+                | (0x110100, 2, 11) | (0x840100, 2, 12) => self.state += 1,
                 (0x110040, low, 2) if low == self.libos as u32 => {}
                 (0x110044, high, 2) if high == (self.libos >> 32) as u32 => self.state = 3,
                 (0x840040, low, 3) if low == self.wpr as u32 => {}
                 (0x840044, high, 3) if high == (self.wpr >> 32) as u32 => {}
+                (0x840040 | 0x840044, 0xff, 12) => {}
                 (0x110084 | 0x110624 | 0x11010c | 0x110600 | 0x110110 | 0x110128
                 | 0x110114 | 0x11011c | 0x110118 | 0x111210 | 0x11119c | 0x111198
-                | 0x111180 | 0x110104, _, 0) => {}
+                | 0x111180 | 0x110104, _, 0 | 11) => {}
                 (0x840084 | 0x840624 | 0x84010c | 0x840600 | 0x840110 | 0x840128
                 | 0x840114 | 0x84011c | 0x840118 | 0x841210 | 0x84119c | 0x841198
-                | 0x841180 | 0x840104, _, 3) => {}
+                | 0x841180 | 0x840104, _, 3 | 12) => {}
                 _ => return Err(NvStatus::INVALID_ARGUMENT),
             }
             Ok(())
@@ -1052,7 +1071,7 @@ fn test_r620_init_exchange(
             wpr: boot.wpr_meta_dma,
         };
         let mut memory = LinuxR620Queue { dma, buffer: shared };
-        let (_, info) = boot.execute(&mut regs, &mut memory, frame, system, |_| false)
+        let (mut queues, info) = boot.execute(&mut regs, &mut memory, frame, system, |_| false)
             .map_err(status_errno)?;
         if info.framebuffer_bytes != Some(8 << 30) || regs.state != 8 {
             return Err(-5);
@@ -1065,6 +1084,36 @@ fn test_r620_init_exchange(
             || sent.len() != system.len()
             || sent.iter().zip(system).any(|(&actual, &expected)| core::hint::black_box(actual) != expected)
         {
+            return Err(-5);
+        }
+        let mut memory = LinuxR620Queue { dma, buffer: shared };
+        queues.submit_normal_suspend(&mut regs, &mut memory, frame, 18, || false)
+            .map_err(status_errno)?;
+        unsafe { dma.read_backing(&shared.backing, command_slot + MSG_PAGE_BYTES as u64, &mut frame[..MSG_PAGE_BYTES]) }
+            .map_err(|err| err.0)?;
+        let (header, sent) = unpack_gmcapi_620(&frame[..MSG_PAGE_BYTES]).map_err(|_| -22)?;
+        if header != GmcApiHeader::request(gmcapi_cmd::GSP_SUSPEND, 8, 18, 0)
+            || sent != [0; 8]
+        {
+            return Err(-5);
+        }
+        let unload = AdaNormalUnload {
+            fwsec_sb: &owner.fwsec_sb.as_ref().ok_or(-5)?.1,
+            booter_unload: &owner.sec2[1].as_ref().ok_or(-5)?.1,
+            chip_id0: boot.chip_id0,
+            poll_limit: boot.poll_limit,
+        };
+        if unload.finish(&mut regs, |_| Ok(false), || false) != Err(NvStatus(0x65)) {
+            return Err(-5);
+        }
+        unload.finish(&mut regs, |regs| {
+            if regs.state != 9 {
+                return Ok(false);
+            }
+            regs.state = 10;
+            Ok(true)
+        }, || false).map_err(status_errno)?;
+        if regs.state != 13 {
             return Err(-5);
         }
         Ok(())

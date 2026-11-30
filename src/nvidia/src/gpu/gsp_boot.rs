@@ -2020,6 +2020,55 @@ impl AdaColdBoot<'_> {
     }
 }
 
+/// Firmware retained for a normal Ada shutdown after GSP_SUSPEND submission.
+pub struct AdaNormalUnload<'a> {
+    pub fwsec_sb: &'a super::fwsec_vbios::AdaFwsecDma,
+    pub booter_unload: &'a super::gsp_image::AdaSec2Dma,
+    pub chip_id0: u32,
+    pub poll_limit: u32,
+}
+
+impl AdaNormalUnload<'_> {
+    /// Waits for LibOS to suspend, resets the GSP into Falcon mode, runs
+    /// FWSEC-SB and clears WPR2. The caller retains the DMA mappings until
+    /// the device owner separately establishes that unmapping is safe.
+    ///
+    /// The poll callback services pending GSP events and enforces a deadline.
+    pub fn finish<R: super::registers::RegisterIo>(
+        &self,
+        io: &mut R,
+        mut service_pending: impl FnMut(&mut R) -> Result<bool, nv_rs_abi::NvStatus>,
+        mut retry_reset: impl FnMut() -> bool,
+    ) -> Result<(), nv_rs_abi::NvStatus> {
+        use nv_rs_abi::NvStatus;
+        if self.poll_limit == 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        loop {
+            let mailbox = io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX0)?;
+            if mailbox == u32::MAX || mailbox >> 16 == 0xbadf {
+                return Err(NvStatus(0xffff));
+            }
+            if mailbox & (1 << 31) != 0 {
+                break;
+            }
+            if !service_pending(io)? {
+                return Err(NvStatus(0x65));
+            }
+        }
+        reset_ada_into_falcon(
+            io,
+            0x110000,
+            self.chip_id0,
+            &mut retry_reset,
+            self.poll_limit,
+        )?;
+        self.fwsec_sb.execute(io, self.poll_limit)?;
+        self.booter_unload
+            .unload_wpr2(io, self.chip_id0, retry_reset, self.poll_limit)
+    }
+}
+
 /// Builds the firmware input for `kvbiosPrepareFwsecCmd_TU102` (FRTS).
 /// Both descriptors use the native little-endian layout with 8-byte alignment.
 pub fn fwsec_frts_command(frts_offset: u64) -> Option<[u8; 48]> {
