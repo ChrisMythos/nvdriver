@@ -1560,6 +1560,65 @@ pub fn transfer_ga102_falcon_dma(
     wait(io, 2, 2)
 }
 
+pub(super) struct Ga102HsFalcon {
+    pub imem: Ga102FalconDma,
+    pub dmem: Ga102FalconDma,
+    pub signature_dmem_offset: u32,
+    pub engine_mask: u32,
+    pub ucode_id: u32,
+}
+
+/// Loads and runs a high-security image on a caller-reset GA102-style Falcon.
+pub(super) fn execute_ga102_hs_falcon(
+    io: &mut impl super::registers::RegisterIo,
+    base: u32,
+    image: Ga102HsFalcon,
+    mailboxes: Option<[u32; 2]>,
+    poll_limit: u32,
+) -> Result<u32, nv_rs_abi::NvStatus> {
+    let fbif = base + 0x600;
+    let brom = base + 0x1000;
+    let cpuctl = base + 0x100;
+    let fbif_ctl = io.read32(fbif + 0x24)?;
+    io.write32(fbif + 0x24, fbif_ctl | (1 << 7))?;
+    io.write32(base + 0x10c, 0)?;
+    let transcfg = io.read32(fbif)?;
+    io.write32(fbif, (transcfg & !7) | 5)?;
+    transfer_ga102_falcon_dma(io, base, image.imem, poll_limit)?;
+    transfer_ga102_falcon_dma(io, base, image.dmem, poll_limit)?;
+    io.write32(brom + 0x210, image.signature_dmem_offset)?;
+    io.write32(brom + 0x19c, image.engine_mask)?;
+    io.write32(brom + 0x198, image.ucode_id)?;
+    io.write32(brom + 0x180, 1)?; // RSA3K
+    io.write32(base + 0x104, image.imem.source_offset)?;
+    if let Some([low, high]) = mailboxes {
+        io.write32(base + 0x40, low)?;
+        io.write32(base + 0x44, high)?;
+    }
+    let start = if io.read32(cpuctl)? & (1 << 6) != 0 {
+        base + 0x130
+    } else {
+        cpuctl
+    };
+    io.write32(start, 1 << 1)?;
+    let mut result = Err(nv_rs_abi::NvStatus(0x65));
+    for _ in 0..poll_limit {
+        if io.read32(cpuctl)? & (1 << 4) != 0 {
+            result = Ok(0);
+            break;
+        }
+    }
+    if mailboxes.is_some() {
+        let mailbox0 = io.read32(base + 0x40);
+        let mailbox1 = io.read32(base + 0x44);
+        result?;
+        mailbox1?;
+        mailbox0
+    } else {
+        result
+    }
+}
+
 /// Verifies FRTS / WPR2 completion registers matching `_nv041253rm` (`kgspExecuteFwsec` `[A]`).
 pub fn verify_frts_wpr2(
     io: &mut impl super::registers::RegisterIo,

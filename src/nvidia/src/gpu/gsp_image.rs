@@ -4,8 +4,12 @@
 //! Extracts `.fwimage`, `.fwversion`, and per-chip `.fwsignature_<chip>` /
 //! `.fwsignature_cc_<chip>` sections matching `nv-kernel.o_binary` (580.178.04).
 use super::chip_arch::{ArchFamily, ChipProfile};
-use super::gsp_boot::GspFirmwareChipFamily;
+use super::gsp_boot::{
+    execute_ga102_hs_falcon, Ga102FalconDma, Ga102HsFalcon, GspFirmwareChipFamily,
+};
 use super::gsp_rpc::GspAbiVersion;
+use super::registers::RegisterIo;
+use nv_rs_abi::NvStatus;
 
 /// Expected `.fwversion` string embedded in NVIDIA 580.178.04 GSP-RM ELF containers.
 pub const EXPECTED_FW_VERSION: &str = "580.178.04";
@@ -221,6 +225,8 @@ pub struct AdaSec2Booter<'a> {
     pub imem: &'a [u8],
     pub dmem: &'a [u8],
     pub code_offset: u32,
+    data_offset: u32,
+    image_size: usize,
     pub ucode_id: u32,
     pub engine_id_mask: u32,
     patch_offset: usize,
@@ -263,6 +269,8 @@ impl<'a> AdaSec2Booter<'a> {
             imem,
             dmem,
             code_offset: u32_le(metadata, 20),
+            data_offset: dmem_offset as u32,
+            image_size: image.len(),
             ucode_id: u32_le(metadata, 52),
             engine_id_mask: u32_le(metadata, 48),
             patch_offset,
@@ -270,6 +278,73 @@ impl<'a> AdaSec2Booter<'a> {
             signature_count,
             signatures,
         })
+    }
+
+    /// Runs the signed Load image on an already reset SEC2 Falcon and checks
+    /// the completion mailbox. The caller retains both DMA allocations until
+    /// the consuming engines have stopped.
+    pub fn execute_load(
+        &self,
+        io: &mut impl RegisterIo,
+        image_dma: u64,
+        wpr_meta_dma: u64,
+        poll_limit: u32,
+    ) -> Result<(), NvStatus> {
+        const SEC2: u32 = 0x840000;
+        let invalid = NvStatus::INVALID_ARGUMENT;
+        let segment = |offset: u32, bytes: usize| {
+            let bytes = bytes.checked_add(255)? & !255;
+            let end = (offset as usize).checked_add(bytes)?;
+            if !offset.is_multiple_of(256) || end > self.image_size || bytes > 0x100_0000 {
+                return None;
+            }
+            u32::try_from(bytes).ok()
+        };
+        let imem_bytes = segment(self.code_offset, self.imem.len()).ok_or(invalid)?;
+        let dmem_bytes = segment(self.data_offset, self.dmem.len()).ok_or(invalid)?;
+        if !image_dma.is_multiple_of(256)
+            || wpr_meta_dma == 0
+            || poll_limit == 0
+            || image_dma
+                .checked_add(self.image_size as u64)
+                .is_none_or(|end| end > 1 << 49)
+        {
+            return Err(invalid);
+        }
+        let signature_dmem_offset =
+            u32::try_from(self.patch_offset - self.data_offset as usize).map_err(|_| invalid)?;
+        // Stock Booter snapshots both mailbox values before starting SEC2.
+        let _ = io.read32(SEC2 + 0x40)?;
+        let _ = io.read32(SEC2 + 0x44)?;
+        let status = execute_ga102_hs_falcon(
+            io,
+            SEC2,
+            Ga102HsFalcon {
+                imem: Ga102FalconDma {
+                    source: image_dma,
+                    destination: 0,
+                    source_offset: self.code_offset,
+                    bytes: imem_bytes,
+                    secure_imem: true,
+                },
+                dmem: Ga102FalconDma {
+                    source: image_dma + u64::from(self.data_offset),
+                    destination: 0,
+                    source_offset: 0,
+                    bytes: dmem_bytes,
+                    secure_imem: false,
+                },
+                signature_dmem_offset,
+                engine_mask: self.engine_id_mask,
+                ucode_id: self.ucode_id,
+            },
+            Some([wpr_meta_dma as u32, (wpr_meta_dma >> 32) as u32]),
+            poll_limit,
+        )?;
+        if status != 0 {
+            return Err(NvStatus(0xffff));
+        }
+        Ok(())
     }
 
     /// SEC2 fuse register selected by the GA100 HAL used on AD10x.
@@ -513,6 +588,88 @@ mod tests {
         assert!(AdaSec2Booter::parse(&image, &desc, &signatures[..767]).is_none());
         desc[36..40].copy_from_slice(&33023u32.to_le_bytes());
         assert!(AdaSec2Booter::parse(&image, &desc, &signatures).is_none());
+    }
+
+    #[test]
+    fn ada_sec2_load_executes_using_wpr_meta_and_checks_returned_mailbox() {
+        struct Sec2 {
+            started: bool,
+            status: u32,
+            writes: Vec<(u32, u32)>,
+        }
+        impl RegisterIo for Sec2 {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                Ok(match address {
+                    0x840040 if self.started => self.status,
+                    0x840040 | 0x840044 | 0x840624 | 0x840600 => 0,
+                    0x840118 => 2,
+                    0x840100 => {
+                        if self.started {
+                            0x10
+                        } else {
+                            0
+                        }
+                    }
+                    _ => panic!("unexpected register {address:#x}"),
+                })
+            }
+            fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((address, value));
+                self.started |= (address, value) == (0x840100, 2);
+                Ok(())
+            }
+        }
+
+        let fields: [u32; 15] = [0, 256, 512, 512, 1, 256, 256, 256, 0, 528, 0, 1, 1, 3, 1];
+        let mut desc = [0; 60];
+        for (value, out) in fields.into_iter().zip(desc.as_chunks_mut::<4>().0) {
+            *out = value.to_le_bytes();
+        }
+        let booter = AdaSec2Booter::parse(&[0; 1024], &desc, &[0; 384]).unwrap();
+        let mut sec2 = Sec2 {
+            started: false,
+            status: 0,
+            writes: Vec::new(),
+        };
+        assert_eq!(
+            booter.execute_load(&mut sec2, 0x200000, 0x12_3456_7000, 2),
+            Ok(())
+        );
+        assert_eq!(
+            sec2.writes,
+            [
+                (0x840624, 0x80),
+                (0x84010c, 0),
+                (0x840600, 5),
+                (0x840110, 0x2000),
+                (0x840128, 0),
+                (0x840114, 0),
+                (0x84011c, 0x100),
+                (0x840118, 0x614),
+                (0x840110, 0x2002),
+                (0x840128, 0),
+                (0x840114, 0),
+                (0x84011c, 0),
+                (0x840118, 0x600),
+                (0x840114, 0x100),
+                (0x84011c, 0x100),
+                (0x840118, 0x600),
+                (0x841210, 16),
+                (0x84119c, 1),
+                (0x841198, 3),
+                (0x841180, 1),
+                (0x840104, 0x100),
+                (0x840040, 0x3456_7000),
+                (0x840044, 0x12),
+                (0x840100, 2),
+            ]
+        );
+        sec2.started = false;
+        sec2.status = 1;
+        assert_eq!(
+            booter.execute_load(&mut sec2, 0x200000, 0x1000, 2),
+            Err(NvStatus(0xffff))
+        );
     }
 
     fn build_fake_gsp_elf() -> Vec<u8> {

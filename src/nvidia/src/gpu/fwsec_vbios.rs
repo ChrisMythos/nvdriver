@@ -1,6 +1,8 @@
 //! Production FWSEC v3 extraction from the R620 kernel VBIOS image.
 use super::{
-    gsp_boot::{patch_fwsec_frts, transfer_ga102_falcon_dma, verify_frts_wpr2, Ga102FalconDma},
+    gsp_boot::{
+        execute_ga102_hs_falcon, patch_fwsec_frts, verify_frts_wpr2, Ga102FalconDma, Ga102HsFalcon,
+    },
     registers::RegisterIo,
     rom::PROM_BASE,
     rom_bit,
@@ -138,13 +140,6 @@ pub fn execute_ada_fwsec_frts(
     frts_offset: u64,
     poll_limit: u32,
 ) -> Result<(), NvStatus> {
-    const GSP: u32 = 0x110000;
-    const FBIF: u32 = 0x110600;
-    const BROM: u32 = 0x111000;
-    const CPUCTL: u32 = GSP + 0x100;
-    const ALIAS_ENABLED: u32 = 1 << 6;
-    const START: u32 = 1 << 1;
-    const HALTED: u32 = 1 << 4;
     const BLOCK: u32 = 256;
     let rounded = |size: u32| size.checked_add(BLOCK - 1).map(|v| v & !(BLOCK - 1));
     let imem_bytes = rounded(fw.imem_size).ok_or(NvStatus::INVALID_ARGUMENT)?;
@@ -190,53 +185,32 @@ pub fn execute_ada_fwsec_frts(
         return Err(invalid);
     }
 
-    let fbif_ctl = io.read32(FBIF + 0x24)?;
-    io.write32(FBIF + 0x24, fbif_ctl | (1 << 7))?;
-    io.write32(GSP + 0x10c, 0)?;
-    let transcfg = io.read32(FBIF)?;
-    io.write32(FBIF, (transcfg & !7) | 5)?;
-    transfer_ga102_falcon_dma(
+    execute_ga102_hs_falcon(
         io,
-        GSP,
-        Ga102FalconDma {
-            source: imem_dma,
-            destination: fw.imem_phys,
-            source_offset: fw.imem_virt,
-            bytes: imem_bytes,
-            secure_imem: true,
+        0x110000,
+        Ga102HsFalcon {
+            imem: Ga102FalconDma {
+                source: imem_dma,
+                destination: fw.imem_phys,
+                source_offset: fw.imem_virt,
+                bytes: imem_bytes,
+                secure_imem: true,
+            },
+            dmem: Ga102FalconDma {
+                source: dmem_dma,
+                destination: fw.dmem_phys,
+                source_offset: 0,
+                bytes: dmem_bytes,
+                secure_imem: false,
+            },
+            signature_dmem_offset: fw.signature_dmem_offset,
+            engine_mask: fw.engine_mask.into(),
+            ucode_id: fw.ucode_id.into(),
         },
+        None,
         poll_limit,
     )?;
-    transfer_ga102_falcon_dma(
-        io,
-        GSP,
-        Ga102FalconDma {
-            source: dmem_dma,
-            destination: fw.dmem_phys,
-            source_offset: 0,
-            bytes: dmem_bytes,
-            secure_imem: false,
-        },
-        poll_limit,
-    )?;
-    io.write32(BROM + 0x210, fw.signature_dmem_offset)?;
-    io.write32(BROM + 0x19c, u32::from(fw.engine_mask))?;
-    io.write32(BROM + 0x198, u32::from(fw.ucode_id))?;
-    io.write32(BROM + 0x180, 1)?; // RSA3K
-    io.write32(GSP + 0x104, fw.imem_virt)?;
-
-    let start = if io.read32(CPUCTL)? & ALIAS_ENABLED != 0 {
-        GSP + 0x130
-    } else {
-        CPUCTL
-    };
-    io.write32(start, START)?;
-    for _ in 0..poll_limit {
-        if io.read32(CPUCTL)? & HALTED != 0 {
-            return verify_frts_wpr2(io, frts_offset, true);
-        }
-    }
-    Err(NvStatus(0x65))
+    verify_frts_wpr2(io, frts_offset, true)
 }
 
 const DESCRIPTOR_BYTES: usize = 44;
