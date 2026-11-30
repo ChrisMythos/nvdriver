@@ -29,8 +29,9 @@ use nv_rs_core::{
     gpu::{
         chip_arch::{ArchFamily, BootId},
         gsp_boot::{
-            read_ada_framebuffer_bounds, read_ada_vga_workspace, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout, LibosMemoryRegionInitArgument,
-            LibosMemoryRegionKind, LibosMemoryRegionLoc,
+            init_ada_r620_wpr, read_ada_framebuffer_bounds, read_ada_vga_workspace, AdaWprFirmware,
+            AdaWprPolicy, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout,
+            LibosMemoryRegionInitArgument, LibosMemoryRegionKind, LibosMemoryRegionLoc,
         },
         gsp_image,
         gsp_rpc::{
@@ -73,6 +74,7 @@ const NOTE_GSP_BOOT_DMA: u32 = 0x4753_0008;
 const NOTE_GSP_ADA_USABLE_FB_MB: u32 = 0x4753_0009;
 const NOTE_GSP_ADA_MMU_LOCK_START_PAGE: u32 = 0x4753_000a;
 const NOTE_GSP_ADA_VGA_WORKSPACE_PAGE: u32 = 0x4753_000b;
+const NOTE_GSP_ADA_FRTS_PAGE: u32 = 0x4753_000c;
 const GSP_IMAGE_DMA_CHUNK: usize = 8 * 1024 * 1024;
 const GSP_IMAGE_DMA_SEGMENTS: usize = 8;
 
@@ -315,7 +317,15 @@ fn prepare_r620_firmware_dma(lease: &GpuLease, boot_id: BootId, bytes: &[u8]) ->
         )
         .and_then(|()| {
             unsafe { nv_rs_bringup_note(pci, NOTE_GSP_IMAGE_DMA, layout.num_pages as u32) };
-            stage_r620_boot_assets(lease, boot_id, &mut dma)
+            stage_r620_boot_assets(
+                lease,
+                boot_id,
+                &mut dma,
+                table_dma.as_ref().ok_or(-5)?.mapping.address,
+                image.len() as u64,
+                sig_dma.as_ref().ok_or(-5)?.mapping.address,
+                signature.len().next_multiple_of(256) as u64,
+            )
         });
         // No DMA address has been published to the device.
         if let Some(buffer) = sig_dma {
@@ -336,7 +346,11 @@ fn prepare_r620_firmware_dma(lease: &GpuLease, boot_id: BootId, bytes: &[u8]) ->
 }
 
 #[inline(never)]
-fn probe_r620_ada_framebuffer(lease: &GpuLease) -> Result<(), i32> {
+fn stage_r620_ada_wpr(
+    lease: &GpuLease,
+    dma: &mut LinuxDma,
+    firmware: &AdaWprFirmware<'_>,
+) -> Result<DmaBuffer, i32> {
     let mut regs = unsafe { lease.lock_register_io() }?;
     let bounds = read_ada_framebuffer_bounds(&mut regs).map_err(status_errno)?;
     unsafe {
@@ -353,7 +367,9 @@ fn probe_r620_ada_framebuffer(lease: &GpuLease) -> Result<(), i32> {
             );
         }
     }
-    if let Some(vga) = read_ada_vga_workspace(&mut regs).map_err(status_errno)? {
+    let vga = read_ada_vga_workspace(&mut regs).map_err(status_errno)?;
+    drop(regs);
+    if let Some(vga) = vga {
         unsafe {
             nv_rs_bringup_note(
                 lease.pci_token(),
@@ -362,20 +378,90 @@ fn probe_r620_ada_framebuffer(lease: &GpuLease) -> Result<(), i32> {
             );
         }
     }
-    Ok(())
+    // R620 defaults for the Ada PF HAL: zero PMU reservation and paging,
+    // support for the Ada scrubber, and boot-time clock boost enabled.
+    let policy = AdaWprPolicy {
+        pmu_non_wpr_bytes: 0,
+        scrubber_supported: true,
+        boost_clocks: true,
+        paging_config: 0,
+    };
+    let layout = init_ada_r620_wpr(bounds, vga, firmware, &policy);
+    let meta = layout.as_ref().ok_or(-22)?;
+    let buffer = DmaBuffer::allocate(dma, GSP_WPR_META_DMA_BYTES)?;
+    if let Err(err) = write_r620_wpr_and_verify(dma, &buffer, meta) {
+        buffer.release(dma);
+        return Err(err);
+    }
+    unsafe {
+        nv_rs_bringup_note(
+            lease.pci_token(),
+            NOTE_GSP_ADA_FRTS_PAGE,
+            (meta.frts_offset >> 12) as u32,
+        );
+    }
+    Ok(buffer)
 }
 
 #[inline(never)]
-fn stage_r620_boot_assets(lease: &GpuLease, boot_id: BootId, dma: &mut LinuxDma) -> Result<(), i32> {
+fn write_r620_wpr_and_verify(
+    dma: &mut LinuxDma,
+    buffer: &DmaBuffer,
+    meta: &GspFwWprMeta,
+) -> Result<(), i32> {
+    const META_BYTES: usize = 256;
+    let scratch = NonNull::new(unsafe { nv_rs_clock_store_alloc(2 * META_BYTES) }.cast::<u8>())
+        .ok_or(-12)?;
+    let bytes = unsafe { core::slice::from_raw_parts_mut(scratch.as_ptr(), 2 * META_BYTES) };
+    let (expected, observed) = bytes.split_at_mut(META_BYTES);
+    let result = (|| {
+        meta.write_le_bytes(expected).ok_or(-22)?;
+        // The CPU exclusively owns this backing throughout preflight.
+        unsafe { dma.write_backing(&buffer.backing, 0, expected) }.map_err(|err| err.0)?;
+        dma.flush_backing(&buffer.backing).map_err(|err| err.0)?;
+        unsafe { dma.read_backing(&buffer.backing, 0, observed) }.map_err(|err| err.0)?;
+        for (&expected, &observed) in expected.iter().zip(observed.iter()) {
+            if core::hint::black_box(expected) != observed {
+                return Err(-5);
+            }
+        }
+        Ok(())
+    })();
+    let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
+    result
+}
+
+#[inline(never)]
+fn stage_r620_boot_assets(
+    lease: &GpuLease,
+    boot_id: BootId,
+    dma: &mut LinuxDma,
+    radix3_dma: u64,
+    firmware_bytes: u64,
+    signature_dma: u64,
+    signature_bytes: u64,
+) -> Result<(), i32> {
     let pci = lease.pci_token();
     let queues = stage_r620_queue_dma(dma)?;
     unsafe { nv_rs_bringup_note(pci, NOTE_GSP_QUEUE_DMA, R620BootQueues::PAGE_COUNT as u32) };
     let result = if boot_id.arch_family() == Some(ArchFamily::Ada) {
-        stage_ada_boot_dma(pci, dma).and_then(|(boot, _, boot_bytes)| {
+        stage_ada_boot_dma(pci, dma).and_then(|(boot, descriptor, boot_bytes)| {
             unsafe { nv_rs_bringup_note(pci, NOTE_GSP_BOOT_DMA, boot_bytes) };
             let mut sec2 = [None, None];
-            let result = stage_ada_sec2_booters(lease, dma, &mut sec2)
-                .and_then(|()| probe_r620_ada_framebuffer(lease));
+            let result = stage_ada_sec2_booters(lease, dma, &mut sec2).and_then(|()| {
+                let firmware = AdaWprFirmware {
+                    radix3_dma,
+                    firmware_bytes,
+                    bootloader_dma: boot.mapping.address,
+                    bootloader_bytes: u64::from(boot_bytes),
+                    bootloader: &descriptor,
+                    signature_dma,
+                    signature_bytes,
+                };
+                let wpr = stage_r620_ada_wpr(lease, dma, &firmware)?;
+                wpr.release(dma);
+                Ok(())
+            });
             for buffer in sec2.into_iter().flatten() {
                 buffer.release(dma);
             }
@@ -421,7 +507,7 @@ fn stage_firmware_dma(
         .ok_or(-22)?;
     unsafe { dma.write_backing(&table.backing, 0, tables) }.map_err(|err| err.0)?;
     dma.flush_backing(&table.backing).map_err(|err| err.0)?;
-    let sig = sig_dma.insert(DmaBuffer::allocate(dma, signature.len() as u64)?);
+    let sig = sig_dma.insert(DmaBuffer::allocate(dma, signature.len().next_multiple_of(256) as u64)?);
     unsafe { dma.write_backing(&sig.backing, 0, signature) }.map_err(|err| err.0)?;
     dma.flush_backing(&sig.backing).map_err(|err| err.0)
 }

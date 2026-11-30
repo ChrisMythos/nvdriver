@@ -286,6 +286,7 @@ pub struct AdaWprPolicy {
 
 /// Builds R620 WPR metadata for the first boot with the default bare-metal
 /// heap policy. Boot retries and explicit heap overrides use a different policy.
+#[inline(never)]
 pub fn init_ada_r620_wpr(
     bounds: AdaFramebufferBounds,
     vga_workspace: Option<u64>,
