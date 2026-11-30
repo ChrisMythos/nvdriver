@@ -21,7 +21,7 @@
 use crate::{
     clock::LinuxClock,
     dma::LinuxDma,
-    gpu::{GpuLease, LockedGpuRegisters},
+    gpu::{GpuLease, LockedGpuRegisters, SoftwareOperations, SoftwareOwner},
 };
 use core::{ffi::c_void, mem, ptr, ptr::NonNull};
 use nv_rs_abi::NvStatus;
@@ -123,6 +123,7 @@ unsafe extern "C" {
     fn nv_rs_firmware_release(handle: *mut c_void);
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
+    fn nv_rs_clock_store_process_context() -> bool;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
@@ -304,6 +305,8 @@ impl DmaBuffer {
 struct R620PreparedDma {
     dma: LinuxDma,
     dma_exposed: bool,
+    buffers_closed: bool,
+    linked: Option<R620LinkedQueues>,
     image: [mem::MaybeUninit<DmaBuffer>; GSP_IMAGE_DMA_SEGMENTS],
     image_count: usize,
     radix3: Option<DmaBuffer>,
@@ -319,6 +322,30 @@ struct R620PreparedDma {
     app_version: u32,
     system_info: [u8; 512],
     system_info_bytes: usize,
+}
+
+static R620_OWNER_OPS: SoftwareOperations = SoftwareOperations {
+    close_children: close_r620_children,
+    finish: finish_r620_owner,
+};
+
+unsafe fn close_r620_children(allocation: NonNull<c_void>) -> Result<(), i32> {
+    unsafe { allocation.cast::<R620PreparedDma>().as_mut() }.close_buffers()
+}
+
+unsafe fn finish_r620_owner(allocation: NonNull<c_void>) -> Result<(), i32> {
+    let raw = allocation.cast::<R620PreparedDma>();
+    if !unsafe { raw.as_ref() }.buffers_closed {
+        return Err(-16);
+    }
+    if !unsafe { nv_rs_clock_store_process_context() } {
+        return Err(-11);
+    }
+    unsafe {
+        ptr::drop_in_place(raw.as_ptr());
+        let _ = nv_rs_clock_store_free(allocation.as_ptr());
+    }
+    Ok(())
 }
 
 impl R620PreparedDma {
@@ -339,6 +366,8 @@ impl R620PreparedDma {
         unsafe {
             ptr::addr_of_mut!((*p).dma).write(dma);
             ptr::addr_of_mut!((*p).dma_exposed).write(false);
+            ptr::addr_of_mut!((*p).buffers_closed).write(false);
+            ptr::addr_of_mut!((*p).linked).write(None);
             ptr::addr_of_mut!((*p).image_count).write(0);
             ptr::addr_of_mut!((*p).radix3).write(None);
             ptr::addr_of_mut!((*p).signature).write(None);
@@ -364,51 +393,53 @@ impl R620PreparedDma {
 
     /// Unwind preflight while this record is still entirely CPU-owned.
     unsafe fn close_unpublished(raw: NonNull<Self>) -> Result<(), i32> {
-        if unsafe { raw.as_ref() }.dma_exposed {
-            return Err(-16);
+        unsafe {
+            close_r620_children(raw.cast())?;
+            finish_r620_owner(raw.cast())
         }
-        // This owner has never exposed its DMA mappings.
-        unsafe { Self::close_quiesced(raw) }
     }
 
-    /// # Safety
-    /// The device must be unable to access any allocation in this record.
     #[inline(never)]
-    unsafe fn close_quiesced(mut raw: NonNull<Self>) -> Result<(), i32> {
-        unsafe {
-            let owner = raw.as_mut();
-            let dma = &mut owner.dma;
-            if let Some((buffer, _)) = owner.scrubber.take() {
-                buffer.release(dma);
-            }
-            if let Some((buffer, _)) = owner.fwsec_sb.take() {
-                buffer.release(dma);
-            }
-            if let Some(buffer) = owner.fwsec.take() {
-                buffer.release(dma);
-            }
-            release_ada_sec2_booters(dma, &mut owner.sec2);
-            if let Some(wpr) = owner.wpr.take() {
-                wpr.release(dma);
-            }
-            if let Some(boot) = owner.boot.take() {
-                boot.release(dma);
-            }
-            owner.queues.release(dma);
-            if let Some(signature) = owner.signature.take() {
-                signature.release(dma);
-            }
-            if let Some(radix3) = owner.radix3.take() {
-                radix3.release(dma);
-            }
-            for image in &owner.image[..owner.image_count] {
-                image.assume_init_read().release(dma);
-            }
-            let result = dma.close_in_place().map_err(|err| err.0);
-            ptr::drop_in_place(raw.as_ptr());
-            let _ = nv_rs_clock_store_free(raw.as_ptr().cast());
-            result
+    fn close_buffers(&mut self) -> Result<(), i32> {
+        if self.dma_exposed {
+            return Err(-16);
         }
+        if self.buffers_closed {
+            return Ok(());
+        }
+        let owner = self;
+        owner.linked = None;
+        let dma = &mut owner.dma;
+        if let Some((buffer, _)) = owner.scrubber.take() {
+            buffer.release(dma);
+        }
+        if let Some((buffer, _)) = owner.fwsec_sb.take() {
+            buffer.release(dma);
+        }
+        if let Some(buffer) = owner.fwsec.take() {
+            buffer.release(dma);
+        }
+        release_ada_sec2_booters(dma, &mut owner.sec2);
+        if let Some(wpr) = owner.wpr.take() {
+            wpr.release(dma);
+        }
+        if let Some(boot) = owner.boot.take() {
+            boot.release(dma);
+        }
+        owner.queues.release(dma);
+        if let Some(signature) = owner.signature.take() {
+            signature.release(dma);
+        }
+        if let Some(radix3) = owner.radix3.take() {
+            radix3.release(dma);
+        }
+        for image in &owner.image[..owner.image_count] {
+            unsafe { image.assume_init_read() }.release(dma);
+        }
+        owner.image_count = 0;
+        dma.close_in_place().map_err(|err| err.0)?;
+        owner.buffers_closed = true;
+        Ok(())
     }
 
     #[cfg_attr(not(nv_rs_edu_guest), allow(dead_code))]
@@ -421,8 +452,8 @@ impl R620PreparedDma {
         poll_limit: u32,
         init_sequence: u64,
         retry: impl Fn(AdaBootWait) -> bool,
-    ) -> Result<(R620LinkedQueues, R620StaticInfo<'out>), i32> {
-        if self.dma_exposed {
+    ) -> Result<R620StaticInfo<'out>, i32> {
+        if self.dma_exposed || self.buffers_closed {
             return Err(-16);
         }
         let system_info = self.system_info.get(..self.system_info_bytes).ok_or(-22)?;
@@ -443,8 +474,27 @@ impl R620PreparedDma {
             dma: &mut self.dma,
             buffer: self.queues.shared.as_ref().ok_or(-5)?,
         };
-        boot.execute(io, &mut memory, frame, system_info, || self.dma_exposed = true, retry)
-            .map_err(status_errno)
+        let (queues, info) = boot
+            .execute(io, &mut memory, frame, system_info, || self.dma_exposed = true, retry)
+            .map_err(status_errno)?;
+        self.linked = Some(queues);
+        Ok(info)
+    }
+}
+
+/// Attaches the DMA owner before any firmware command can publish an address.
+fn attach_r620_owner(
+    lease: &GpuLease,
+    guard: &mut LockedGpuRegisters,
+    raw: NonNull<R620PreparedDma>,
+) -> Result<(), i32> {
+    let owner = SoftwareOwner { allocation: raw.cast(), operations: &R620_OWNER_OPS };
+    match unsafe { lease.install_software(guard, owner) } {
+        Ok(()) => Ok(()),
+        Err((status, _)) => {
+            let _ = unsafe { R620PreparedDma::close_unpublished(raw) };
+            Err(status)
+        }
     }
 }
 
@@ -958,8 +1008,9 @@ impl R620QueueMemory for LinuxR620Queue<'_> {
 }
 
 #[cfg(nv_rs_edu_guest)]
-pub(crate) unsafe fn test_r620_queue_dma(pci: *mut c_void) -> Result<(), i32> {
+pub(crate) unsafe fn test_r620_queue_dma(lease: &GpuLease) -> Result<(), i32> {
     unsafe {
+        let pci = lease.pci_token();
         let mut pci_info = LinuxGspPciInfo::default();
         let status = nv_rs_pci_gsp_info(pci, &mut pci_info);
         if status != 0 || pci_info.pci_identity[0] != 0x11e8_1234 || pci_info.bars[0] == 0
@@ -967,17 +1018,33 @@ pub(crate) unsafe fn test_r620_queue_dma(pci: *mut c_void) -> Result<(), i32> {
         {
             return Err(-5);
         }
+        let mut guard = lease.lock_register_io()?;
         for fail_after_dma in [true, false] {
-            let mut prepared = R620PreparedDma::allocate(pci)?;
-            let result = test_r620_init_exchange(prepared.as_mut(), &pci_info, fail_after_dma);
-            let close = R620PreparedDma::close_unpublished(prepared);
+            let prepared = R620PreparedDma::allocate(pci)?;
+            attach_r620_owner(lease, &mut guard, prepared)?;
+            let stored = lease.software_allocation(&mut guard, &R620_OWNER_OPS)?
+                .cast::<R620PreparedDma>();
+            if stored != prepared {
+                return Err(-5);
+            }
+            let result = test_r620_init_exchange(&mut *stored.as_ptr(), &pci_info, fail_after_dma);
+            let close = lease.close_software(&mut guard, &R620_OWNER_OPS);
             if close != Err(-16) {
                 return result.and(close).and(Err(-5));
             }
             // The fake register adapter never gives QEMU's PCI device the
             // firmware DMA addresses, including on the injected failure.
-            let close = R620PreparedDma::close_quiesced(prepared);
+            let mut retained = lease.software_allocation(&mut guard, &R620_OWNER_OPS)?
+                .cast::<R620PreparedDma>();
+            if retained != stored || retained.as_ref().linked.is_some() == fail_after_dma {
+                return Err(-5);
+            }
+            retained.as_mut().dma_exposed = false;
+            let close = lease.close_software(&mut guard, &R620_OWNER_OPS);
             result.and(close)?;
+            if lease.software_allocation(&mut guard, &R620_OWNER_OPS) != Err(-2) {
+                return Err(-5);
+            }
         }
         Ok(())
     }
@@ -1196,10 +1263,11 @@ fn test_r620_init_exchange(
             }
             return Ok(());
         }
-        let (mut queues, info) = boot?;
+        let info = boot?;
         if info.framebuffer_bytes != Some(8 << 30) || regs.state != 8 {
             return Err(-5);
         }
+        let queues = owner.linked.as_mut().ok_or(-5)?;
         let shared = owner.queues.shared.as_ref().ok_or(-5)?;
         let dma = &mut owner.dma;
         let system = &owner.system_info[..owner.system_info_bytes];
@@ -2295,7 +2363,15 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
 
     if abi == GspAbiVersion::R620 {
         let prepared = prepare_r620_firmware_dma(lease, boot_id, loaded.bytes())?;
-        unsafe { R620PreparedDma::close_unpublished(prepared) }?;
+        let mut guard = match unsafe { lease.lock_register_io() } {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = unsafe { R620PreparedDma::close_unpublished(prepared) };
+                return Err(err);
+            }
+        };
+        attach_r620_owner(lease, &mut guard, prepared)?;
+        unsafe { lease.close_software(&mut guard, &R620_OWNER_OPS) }?;
         return Err(-95);
     }
 

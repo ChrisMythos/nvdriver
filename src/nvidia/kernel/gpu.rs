@@ -348,6 +348,23 @@ impl GpuLease {
             Ok(owner.allocation)
         }
     }
+
+    /// # Safety
+    /// The caller retains the same-GPU operation guard and has released all
+    /// borrows of this software allocation.
+    pub(crate) unsafe fn close_software(
+        &self,
+        guard: &mut LockedGpuRegisters,
+        operations: &'static SoftwareOperations,
+    ) -> Result<(), i32> {
+        let allocation = unsafe { self.software_allocation(guard, operations) }?;
+        unsafe {
+            (operations.close_children)(allocation)?;
+            (operations.finish)(allocation)?;
+            *(*self.raw.as_ptr()).software.get() = None;
+        }
+        Ok(())
+    }
     /// Exact retained storage identity, including probe generation. Two live
     /// leases prevent either allocation from being freed/reused. This grants
     /// no readiness and remains true for leases to the same retired owner.

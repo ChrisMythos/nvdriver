@@ -27,7 +27,7 @@
 #endif
 extern size_t vm_rust_backing_size(void);
 extern size_t vm_rust_backing_align(void);
-extern int vm_r620_queue_dma(struct nv_rs_pci *pci);
+extern int vm_r620_queue_dma(void *lease);
 extern int vm_rust_backing(struct nv_rs_pci *, void *, size_t);
 extern size_t vm_gpu_lease_size(void);
 extern int vm_gpu_lease_acquire(void *, void *);
@@ -142,7 +142,8 @@ static void gpu_lifetime(struct nv_rs_pci *pci)
  state=nv_rs_gpu_owner_state(owner);
  CHECK(vm_gpu_lease_size()>0&&vm_gpu_lease_size()<1024);
  lease=kzalloc(vm_gpu_lease_size(),GFP_KERNEL);CHECK(lease!=NULL);
- CHECK(!vm_gpu_lease_acquire(state,lease));CHECK(!vm_gpu_lease_ready(lease));
+ CHECK(!vm_gpu_lease_acquire(state,lease));
+ CHECK(!vm_gpu_lease_ready(lease) && !vm_r620_queue_dma(lease));
  {
  struct pci_dev *pdev=to_pci_dev(nv_rs_pci_device(pci));
  registry_result=vm_gpu_registry_probe(lease,&registry_key,(u32)pci_domain_nr(pdev->bus),pdev->bus->number,PCI_SLOT(pdev->devfn),PCI_FUNC(pdev->devfn),pci_resource_start(pdev,0),pci_resource_len(pdev,0));CHECK(registry_result==14);gpu_registry_checks=registry_result;
@@ -304,7 +305,7 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
  rust_size=vm_rust_backing_size();CHECK(rust_size>0&&rust_size<65536);
  rust_storage=kzalloc(rust_size,GFP_KERNEL);CHECK(rust_storage!=NULL);
  CHECK(IS_ALIGNED((unsigned long)rust_storage,vm_rust_backing_align()));
- rust_checks=vm_rust_backing(t.pci,rust_storage,rust_size);CHECK(rust_checks>=35 && vm_r620_queue_dma(t.pci)==0);kfree(rust_storage);
+ rust_checks=vm_rust_backing(t.pci,rust_storage,rust_size);CHECK(rust_checks>=35);kfree(rust_storage);
  CHECK(!nv_rs_dma_context_create(t.pci,32,&dma));CHECK(!nv_rs_dma_allocate(dma,4096,4096,&b));CHECK(!nv_rs_dma_map(dma,&b,&m));
  domain=iommu_get_domain_for_dev(&pdev->dev);translated=domain&&(domain->type==IOMMU_DOMAIN_DMA||domain->type==IOMMU_DOMAIN_DMA_FQ);
  CHECK(!nv_rs_pci_bus_master(t.pci,true));
