@@ -32,7 +32,7 @@ use nv_rs_core::{
         fwsec_vbios::{capture_ada_fwsec, AdaFwsecDma, FwsecCommand, FwsecPrepareError, ADA_PROM_BYTES},
         gsp_boot::{
             init_ada_r620_wpr, read_ada_framebuffer_bounds, read_ada_vga_workspace, AdaBootWait,
-            AdaColdBoot, AdaNormalUnload, AdaWprFirmware,
+            AdaBootStage, AdaColdBoot, AdaNormalUnload, AdaWprFirmware,
             AdaWprPolicy, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout,
             LibosMemoryRegionInitArgument, LibosMemoryRegionKind, LibosMemoryRegionLoc,
         },
@@ -83,6 +83,8 @@ const NOTE_GSP_ADA_MMU_LOCK_START_PAGE: u32 = 0x4753_000a;
 const NOTE_GSP_ADA_VGA_WORKSPACE_PAGE: u32 = 0x4753_000b;
 const NOTE_GSP_ADA_FRTS_PAGE: u32 = 0x4753_000c;
 const NOTE_GSP_ADA_FWSEC_DMA: u32 = 0x4753_000d;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_COLD_STAGE: u32 = 0x4753_000e;
 // Radix3 maps each 4 KiB page independently. Keep coherent allocations below
 // the Linux DMA-direct allocator's maximum order, even without an IOMMU.
 const GSP_IMAGE_DMA_CHUNK: usize = 512 * 1024;
@@ -322,6 +324,7 @@ enum AdaStopPhase {
 struct R620PreparedDma {
     dma: LinuxDma,
     dma_exposed: bool,
+    start_error: Option<i32>,
     buffers_closed: bool,
     linked: Option<R620LinkedQueues>,
     identity: R620GpuIdentity,
@@ -387,6 +390,7 @@ impl R620PreparedDma {
         unsafe {
             ptr::addr_of_mut!((*p).dma).write(dma);
             ptr::addr_of_mut!((*p).dma_exposed).write(false);
+            ptr::addr_of_mut!((*p).start_error).write(None);
             ptr::addr_of_mut!((*p).buffers_closed).write(false);
             ptr::addr_of_mut!((*p).linked).write(None);
             ptr::addr_of_mut!((*p).identity).write(R620GpuIdentity::empty());
@@ -478,6 +482,7 @@ impl R620PreparedDma {
         init_sequence: u64,
         enable_dma: impl FnOnce() -> Result<(), NvStatus>,
         retry: impl Fn(AdaBootWait) -> bool,
+        progress: impl FnMut(AdaBootStage),
     ) -> Result<R620StaticInfo<'out>, i32> {
         if self.dma_exposed || self.buffers_closed {
             return Err(-16);
@@ -500,12 +505,20 @@ impl R620PreparedDma {
             dma: &mut self.dma,
             buffer: self.queues.shared.as_ref().ok_or(-5)?,
         };
-        let (queues, info) = boot
-            .execute(io, &mut memory, frame, system_info, || {
+        let boot_result = boot.execute(io, &mut memory, frame, system_info, || {
                 self.dma_exposed = true;
                 enable_dma()
-            }, retry)
-            .map_err(status_errno)?;
+            }, retry, progress);
+        let (queues, info) = match boot_result {
+            Ok(result) => result,
+            Err(status) => {
+                let error = status_errno(status);
+                if self.dma_exposed {
+                    self.start_error = Some(error);
+                }
+                return Err(error);
+            }
+        };
         self.linked = Some(queues);
         self.identity.set_static_info(&info);
         self.chip_id0 = chip_id0;
@@ -729,6 +742,7 @@ fn run_r620_ada_runtime(
             _ => Err(NvStatus(0xffff)),
         },
         |_| r620_poll_before(start_ns),
+        |stage| unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_COLD_STAGE, stage as u32) },
     );
     if let Err(error) = result {
         if owner.dma_exposed {
@@ -1657,9 +1671,11 @@ fn test_r620_init_exchange(
             libos: owner.queues.libos_args.as_ref().ok_or(-5)?.mapping.address,
             wpr: owner.wpr.as_ref().ok_or(-5)?.mapping.address,
         };
-        let boot = owner.start_ada(&mut regs, frame, CHIP_ID, POLL_LIMIT, 17, || Ok(()), |_| false);
+        let boot = owner.start_ada(&mut regs, frame, CHIP_ID, POLL_LIMIT, 17, || Ok(()), |_| false, |_| {});
         if run == GuestAdaRun::DmaFailure {
-            if !matches!(boot, Err(-5)) || !regs.scrubber_started || !owner.dma_exposed {
+            if !matches!(boot, Err(-5)) || !regs.scrubber_started || !owner.dma_exposed
+                || owner.start_error != Some(-5)
+            {
                 return Err(-5);
             }
             return Ok(());
@@ -2754,17 +2770,33 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         return Err(-95);
     }
     let pci = lease.pci_token();
-    unsafe {
-        nv_rs_bringup_note(pci, NOTE_GSP_FAMILY, fw_family as u32);
-        nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 1);
-    }
     // Preserve software-only no-write gate when bringup=0.
     if level == 0 {
         return Err(-95);
     }
-
-    // Request firmware in sleepable process context before locking registers.
     let abi = gsp_abi();
+    #[cfg(not(nv_rs_edu_guest))]
+    let runtime_requested = abi == GspAbiVersion::R620
+        && family == ArchFamily::Ada
+        && level >= 9
+        && unsafe { nv_rs_r620_ada_runtime_requested(pci) };
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime_requested {
+        let mut guard = unsafe { lease.lock_register_io() }?;
+        match unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) } {
+            Ok(raw) => {
+                let owner = unsafe { raw.cast::<R620PreparedDma>().as_ref() };
+                return Err(owner.start_error.unwrap_or(-16));
+            }
+            Err(-2) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GSP_FAMILY, fw_family as u32);
+        nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 1);
+    }
+    // Request firmware in sleepable process context before locking registers.
     let loaded = match unsafe { LoadedGspFirmware::request(pci, fw_family, abi) } {
         Ok(fw) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_GSP_FW_STATUS, fw.size as u32) };
@@ -2778,10 +2810,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
 
     if abi == GspAbiVersion::R620 {
         #[cfg(not(nv_rs_edu_guest))]
-        let mut runtime = if family == ArchFamily::Ada
-            && level >= 9
-            && unsafe { nv_rs_r620_ada_runtime_requested(pci) }
-        {
+        let mut runtime = if runtime_requested {
             Some((lease.boot()?.boot0, R620Frame::allocate()?))
         } else {
             None

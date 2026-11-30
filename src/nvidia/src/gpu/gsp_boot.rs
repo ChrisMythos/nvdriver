@@ -1248,6 +1248,7 @@ mod tests {
             .unwrap();
             let mut frame = std::vec![0; 65536];
             let mut exposed = false;
+            let mut progress = None;
             let result = boot.execute(
                 &mut regs,
                 &mut dma,
@@ -1258,11 +1259,13 @@ mod tests {
                     Ok(())
                 },
                 |_| false,
+                |current| progress = Some(current),
             );
             assert_eq!(exposed, !wpr_already_up);
             if wpr_already_up {
                 assert!(matches!(result, Err(NvStatus::STATE_IN_USE)));
                 assert_eq!(stage.get(), 0);
+                assert_eq!(progress, Some(AdaBootStage::CheckWpr));
             } else if scrubber_handoff == u32::MAX {
                 assert!(matches!(result, Err(NvStatus(0xffff))));
                 assert_eq!(stage.get(), 0);
@@ -1273,9 +1276,11 @@ mod tests {
                 let (_, info) = result.unwrap();
                 assert_eq!(info.framebuffer_bytes, Some(0x2_0000_0000));
                 assert_eq!(stage.get(), 8);
+                assert_eq!(progress, Some(AdaBootStage::StaticInfo));
             } else {
                 assert!(matches!(result, Err(NvStatus(0xffff))));
                 assert_eq!(stage.get(), 4);
+                assert_eq!(progress, Some(AdaBootStage::Sec2Load));
             }
         }
     }
@@ -1978,10 +1983,28 @@ pub enum AdaBootWait {
     InitRpc,
 }
 
+/// Cold-boot steps recorded before execution, including register polling.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdaBootStage {
+    CheckWpr = 1,
+    EnableDma,
+    Sec2Scrub,
+    GspFalconReset,
+    FwsecFrts,
+    GspRiscvBootArgs,
+    Sec2Load,
+    GspStarted,
+    StatusQueue,
+    InitRpc,
+    StaticInfo,
+}
+
 impl AdaColdBoot<'_> {
     /// Runs the cold boot of an Ada GPU with signed firmware already staged.
     /// The caller keeps the DMA mappings live through runtime or hardware
     /// quiescence after an error.
+    #[allow(clippy::too_many_arguments)]
     pub fn execute<'out>(
         &self,
         io: &mut impl super::registers::RegisterIo,
@@ -1990,6 +2013,7 @@ impl AdaColdBoot<'_> {
         encoded_system_info: &[u8],
         expose_dma: impl FnOnce() -> Result<(), nv_rs_abi::NvStatus>,
         retry: impl Fn(AdaBootWait) -> bool,
+        mut progress: impl FnMut(AdaBootStage),
     ) -> Result<
         (
             super::gsp_transport::R620LinkedQueues,
@@ -2002,12 +2026,15 @@ impl AdaColdBoot<'_> {
             return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
         }
         // A fresh bare-metal boot must not re-use somebody else's WPR2.
+        progress(AdaBootStage::CheckWpr);
         if ada_wpr2_is_up(io)? {
             return Err(nv_rs_abi::NvStatus::STATE_IN_USE);
         }
         // A scrubber or Falcon write can make DMA visible even if the
         // register adapter subsequently reports an error.
+        progress(AdaBootStage::EnableDma);
         expose_dma()?;
+        progress(AdaBootStage::Sec2Scrub);
         super::gsp_image::AdaSec2Dma::scrub_if_needed(
             self.scrubber,
             io,
@@ -2015,6 +2042,7 @@ impl AdaColdBoot<'_> {
             || retry(AdaBootWait::Sec2ScrubberPreReset),
             self.poll_limit,
         )?;
+        progress(AdaBootStage::GspFalconReset);
         reset_ada_into_falcon(
             io,
             0x110000,
@@ -2022,13 +2050,16 @@ impl AdaColdBoot<'_> {
             || retry(AdaBootWait::GspFalconPreReset),
             self.poll_limit,
         )?;
+        progress(AdaBootStage::FwsecFrts);
         self.fwsec.execute(io, self.poll_limit)?;
+        progress(AdaBootStage::GspRiscvBootArgs);
         prepare_ada_riscv_boot(
             io,
             self.libos_args_dma,
             || retry(AdaBootWait::GspRiscvPreReset),
             || retry(AdaBootWait::GspRiscvScrub),
         )?;
+        progress(AdaBootStage::Sec2Load);
         self.booter.execute(
             io,
             self.wpr_meta_dma,
@@ -2036,12 +2067,15 @@ impl AdaColdBoot<'_> {
             || retry(AdaBootWait::Sec2PreReset),
             self.poll_limit,
         )?;
+        progress(AdaBootStage::GspStarted);
         verify_ada_riscv_started(io, self.app_version)?;
+        progress(AdaBootStage::StatusQueue);
         let mut queues = R620LinkedQueues::link(
             io,
             |offset, header| memory.read(offset, header),
             || retry(AdaBootWait::StatusQueue),
         )?;
+        progress(AdaBootStage::InitRpc);
         let size = queues.init_rpc(
             io,
             memory,
@@ -2050,6 +2084,7 @@ impl AdaColdBoot<'_> {
             self.init_sequence,
             || retry(AdaBootWait::InitRpc),
         )?;
+        progress(AdaBootStage::StaticInfo);
         let info = R620StaticInfo::decode(&frame[..size])?;
         Ok((queues, info))
     }
