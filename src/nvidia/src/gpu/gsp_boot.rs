@@ -905,6 +905,95 @@ mod tests {
     }
 
     #[test]
+    fn ada_riscv_handoff_orders_reset_scrub_bcr_and_mailboxes() {
+        use super::super::registers::RegisterIo;
+        use nv_rs_abi::NvStatus;
+
+        struct Registers {
+            samples: std::collections::VecDeque<u32>,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for Registers {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                Ok(match address {
+                    0x1100f4 => self.samples.pop_front().expect("HWCFG2 sample"),
+                    0x1103c0 => self.writes.last().map_or(0x20, |write| write.1),
+                    _ => panic!("unexpected read {address:#x}"),
+                })
+            }
+            fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((address, value));
+                Ok(())
+            }
+        }
+
+        let mut regs = Registers {
+            samples: [0, 1 << 12, 1 << 13].into(),
+            writes: std::vec::Vec::new(),
+        };
+        prepare_ada_riscv_boot(&mut regs, 0x1234_5566_7788, || false, || true).unwrap();
+        assert!(regs.samples.is_empty());
+        assert_eq!(
+            regs.writes,
+            [
+                (0x1103c0, 0x21),
+                (0x1103c0, 0x20),
+                (0x111668, 0x111),
+                (0x110040, 0x5566_7788),
+                (0x110044, 0x1234),
+            ],
+        );
+
+        regs.writes.clear();
+        regs.samples = [1 << 31, 1 << 12].into();
+        assert_eq!(
+            prepare_ada_riscv_boot(&mut regs, 0x1000, || false, || false),
+            Err(NvStatus(0x65)),
+        );
+        assert_eq!(regs.writes, [(0x1103c0, 0x21), (0x1103c0, 0x20)]);
+    }
+
+    #[test]
+    fn ada_boot_accepts_active_or_processor_suspended() {
+        use super::super::registers::RegisterIo;
+        use nv_rs_abi::NvStatus;
+
+        struct Registers {
+            active: bool,
+            suspended: bool,
+            published: bool,
+        }
+        impl RegisterIo for Registers {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                assert!(self.published);
+                Ok(match address {
+                    0x111388 => u32::from(self.active) << 7,
+                    0x110040 if !self.active => u32::from(self.suspended) << 31,
+                    _ => panic!("unexpected read {address:#x}"),
+                })
+            }
+            fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+                assert_eq!((address, value), (0x110080, 0x1234));
+                self.published = true;
+                Ok(())
+            }
+        }
+
+        for (active, suspended, expected) in [
+            (true, false, Ok(())),
+            (false, true, Ok(())),
+            (false, false, Err(NvStatus(0x55))),
+        ] {
+            let mut regs = Registers {
+                active,
+                suspended,
+                published: false,
+            };
+            assert_eq!(verify_ada_riscv_started(&mut regs, 0x1234), expected);
+        }
+    }
+
+    #[test]
     fn libos_init_arg_encodes_tag_and_fields() {
         let arg = LibosMemoryRegionInitArgument::new(
             *b"LOGINIT\0",
@@ -1287,6 +1376,58 @@ pub fn program_libos_boot_args_addr(
         (libos_args_dma >> 32) as u32,
     )?;
     Ok(())
+}
+
+/// Resets the Ada GSP after FWSEC, selects RISC-V BCR, and writes the LibOS
+/// argument address for SEC2 Booter Load. The caller owns the GSP exclusively.
+pub fn prepare_ada_riscv_boot(
+    io: &mut impl super::registers::RegisterIo,
+    libos_args_dma: u64,
+    mut pre_reset_retry: impl FnMut() -> bool,
+    mut scrub_retry: impl FnMut() -> bool,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    use nv_rs_abi::NvStatus;
+    const RESET_READY: u32 = 1 << 31;
+    const ADA_MEM_SCRUBBING: u32 = 1 << 12;
+    if libos_args_dma == 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+
+    // RESET_READY can fail to assert on hardware. The stock pre-reset wait
+    // continues to the secure reset when its advisory deadline expires.
+    while io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)? & RESET_READY == 0 {
+        if !pre_reset_retry() {
+            break;
+        }
+    }
+    reset_gsp_falcon(io)?;
+    while io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)? & ADA_MEM_SCRUBBING != 0 {
+        if !scrub_retry() {
+            return Err(NvStatus(0x65));
+        }
+    }
+    io.write32(
+        riscv_reg::NV_PRISCV_RISCV_BCR_CTRL,
+        riscv_reg::BCR_CTRL_RISCV_BRFETCH,
+    )?;
+    program_libos_boot_args_addr(io, libos_args_dma)
+}
+
+/// Publishes the bootloader version after SEC2 Load and verifies that the GSP
+/// started before any attempt to link the status queue.
+pub fn verify_ada_riscv_started(
+    io: &mut impl super::registers::RegisterIo,
+    app_version: u32,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    const ACTIVE: u32 = 1 << 7;
+    const PROCESSOR_SUSPENDED: u32 = 1 << 31;
+    io.write32(riscv_reg::NV_PGSP_FALCON_OS, app_version)?;
+    if io.read32(riscv_reg::NV_PRISCV_RISCV_CPUCTL)? & ACTIVE != 0
+        || io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX0)? & PROCESSOR_SUSPENDED != 0
+    {
+        return Ok(());
+    }
+    Err(nv_rs_abi::NvStatus(0x55))
 }
 
 /// Builds the firmware input for `kvbiosPrepareFwsecCmd_TU102` (FRTS).
