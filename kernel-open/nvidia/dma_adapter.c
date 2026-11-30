@@ -17,7 +17,7 @@
 /* R620 keeps two Radix3 allocations live, each with up to 128 segments.
  * The remaining slots cover the roots, signature, boot and queue buffers.
  */
-#define NV_RS_DMA_SLOTS (2 * 128 + 16)
+#define NV_RS_DMA_SLOTS (2 * 128 + 32)
 #define NV_RS_DMA_MAX_BYTES (16UL * 1024 * 1024)
 struct nv_rs_dma_slot {
     u64 token, bytes, alignment;

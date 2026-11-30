@@ -88,6 +88,14 @@ const NOTE_GSP_ADA_COLD_STAGE: u32 = 0x4753_000e;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GSP_ADA_FWSEC_TIMEOUT: u32 = 0x4753_000f;
 const NOTE_GSP_BINDATA_DMA: u32 = 0x4753_0010;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_STATUS_HEADER: u32 = 0x4753_0020;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_STATUS_CPU: u32 = 0x4753_0025;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_STATUS_MAILBOX: u32 = 0x4753_0026;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_LIBOS_LOG: u32 = 0x4753_0028;
 // Radix3 maps each 4 KiB page independently. Keep coherent allocations below
 // the Linux DMA-direct allocator's maximum order, even without an IOMMU.
 const GSP_IMAGE_DMA_CHUNK: usize = 512 * 1024;
@@ -438,6 +446,10 @@ impl R620PreparedDma {
             ptr::addr_of_mut!((*p).queues.shared).write(None);
             ptr::addr_of_mut!((*p).queues.rm_args).write(None);
             ptr::addr_of_mut!((*p).queues.libos_args).write(None);
+            let logs = ptr::addr_of_mut!((*p).queues.logs).cast::<Option<DmaBuffer>>();
+            for index in 0..ADA_LIBOS_LOGS.len() {
+                logs.add(index).write(None);
+            }
             ptr::addr_of_mut!((*p).boot).write(None);
             ptr::addr_of_mut!((*p).wpr).write(None);
             ptr::addr_of_mut!((*p).fwsec).write(None);
@@ -806,6 +818,7 @@ fn run_r620_ada_runtime(
     let owner = unsafe { raw.as_mut() };
     let start_ns = LinuxClock.monotonic_ns();
     let pre_reset_window = core::cell::Cell::new(None);
+    let last_stage = core::cell::Cell::new(None);
     let result = owner.start_ada(
         &mut guard, frame, chip_id0, GSP_BOOT_POLL_ITERS, 0,
         || match unsafe { nv_rs_pci_bus_master(pci, true) } {
@@ -813,10 +826,16 @@ fn run_r620_ada_runtime(
             _ => Err(NvStatus(0xffff)),
         },
         |wait| r620_ada_boot_retry(pci, start_ns, &pre_reset_window, wait),
-        |stage| unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_COLD_STAGE, stage as u32) },
+        |stage| {
+            last_stage.set(Some(stage));
+            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_COLD_STAGE, stage as u32) };
+        },
     );
     if let Err(error) = result {
         if owner.dma_exposed {
+            if last_stage.get() == Some(AdaBootStage::StatusQueue) {
+                report_r620_status_queue(pci, &mut guard, owner);
+            }
             // A failed launch may leave engines alive. Prevent further bus
             // mastering where possible, and keep ownership of the pages.
             let _ = unsafe { nv_rs_pci_quiesce_dma(pci) };
@@ -846,6 +865,49 @@ fn run_r620_ada_runtime(
     }
     unsafe { nv_rs_bringup_note(pci, NOTE_GSP_UNLOAD, retired.as_ref().err().copied().unwrap_or(0) as u32) };
     retired
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn report_r620_status_queue(
+    pci: *mut c_void,
+    io: &mut LockedGpuRegisters,
+    owner: &mut R620PreparedDma,
+) {
+    use nv_rs_core::gpu::gsp_boot::riscv_reg;
+    if let Some(buffer) = owner.queues.shared.as_ref() {
+        let mut queue = LinuxR620Queue { dma: &mut owner.dma, buffer };
+        let mut header = [0; 32];
+        if queue.read(R620BootQueues::STATUS_OFFSET, &mut header).is_ok() {
+            for (index, word) in header.as_chunks::<4>().0[..5].iter().enumerate() {
+                unsafe {
+                    nv_rs_bringup_note(pci, NOTE_GSP_ADA_STATUS_HEADER + index as u32, u32::from_le_bytes(*word));
+                }
+            }
+        }
+    }
+    if let Ok(cpu) = io.read32(riscv_reg::NV_PRISCV_RISCV_CPUCTL) {
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_STATUS_CPU, cpu) };
+    }
+    if let Some(args) = owner.queues.libos_args.as_ref() {
+        if let Ok(mailbox) = io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX0) {
+            let waiting = mailbox == args.mapping.address as u32;
+            let suspended = mailbox & (1 << 31) != 0;
+            let inaccessible = mailbox == u32::MAX || mailbox >> 16 == 0xbadf;
+            let flags = u32::from(waiting) | (u32::from(suspended) << 1) | (u32::from(inaccessible) << 2);
+            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_STATUS_MAILBOX, flags) };
+        }
+    }
+    for (index, buffer) in owner.queues.logs.iter().enumerate() {
+        let Some(buffer) = buffer else { continue };
+        if owner.dma.sync_for_cpu(&buffer.backing, &buffer.mapping, 0, 8).is_ok() {
+            // Observe the firmware's producer cursor without reading a live
+            // record or making the host a consumer of the log ring.
+            if let Ok(put) = unsafe { owner.dma.read_shared_word(&buffer.backing, &buffer.mapping, 0) } {
+                unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_LIBOS_LOG + index as u32, put) };
+            }
+        }
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1180,9 +1242,10 @@ fn stage_r620_boot_assets(
 ) -> Result<(), i32> {
     let pci = lease.pci_token();
     let dma = &mut owner.dma;
-    stage_r620_queue_dma(dma, &mut owner.queues, owner.bindata.args())?;
+    let ada = boot_id.arch_family() == Some(ArchFamily::Ada);
+    stage_r620_queue_dma(dma, &mut owner.queues, owner.bindata.args(), ada)?;
     unsafe { nv_rs_bringup_note(pci, NOTE_GSP_QUEUE_DMA, R620BootQueues::PAGE_COUNT as u32) };
-    if boot_id.arch_family() == Some(ArchFamily::Ada) {
+    if ada {
         owner.system_info_bytes = encode_r620_linux_system_info(lease, &mut owner.system_info)?;
         let (boot, descriptor, boot_bytes) = stage_ada_boot_dma(pci, dma)?;
         let boot = owner.boot.insert(boot);
@@ -1346,14 +1409,33 @@ fn stage_ada_sec2_image(
     .map_err(|err| err.0)
 }
 
+// R620 _kgspInitLibosLoggingStructures registration order for LibOS3
+// with release-build sizes. LOGINIT must precede the other regions.
+const ADA_LIBOS_LOGS: [([u8; 8], u64); 8] = [
+    (*b"LOGINIT\0", 0x10000),
+    (*b"LOGINTR\0", 0x10000),
+    (*b"LOGRM\0\0\0", 0x10000),
+    (*b"LOGMNOC\0", 0x10000),
+    (*b"LOGDBG\0\0", 0x10000),
+    (*b"LOGROOT\0", 0x1000),
+    (*b"LOGRMON\0", 0x1000),
+    (*b"LOGKRNL\0", 0x10000),
+];
+
 struct R620QueueDma {
     shared: Option<DmaBuffer>,
     rm_args: Option<DmaBuffer>,
     libos_args: Option<DmaBuffer>,
+    logs: [Option<DmaBuffer>; ADA_LIBOS_LOGS.len()],
 }
 
 impl R620QueueDma {
     fn release(&mut self, dma: &mut LinuxDma) {
+        for log in &mut self.logs {
+            if let Some(buffer) = log.take() {
+                buffer.release(dma);
+            }
+        }
         for slot in [&mut self.libos_args, &mut self.rm_args, &mut self.shared] {
             if let Some(buffer) = slot.take() {
                 buffer.release(dma);
@@ -1705,7 +1787,8 @@ fn test_r620_init_exchange(
         }
     }
 
-    stage_r620_queue_dma(&mut owner.dma, &mut owner.queues, owner.bindata.args())?;
+    stage_r620_queue_dma(&mut owner.dma, &mut owner.queues, owner.bindata.args(), true)?;
+    check_guest_libos_args(&mut owner.dma, &owner.queues)?;
     if let Some((root, bytes)) = owner.bindata.args() {
         let args = owner.queues.rm_args.as_ref().ok_or(-5)?;
         let mut record = [0; 16];
@@ -1905,6 +1988,7 @@ fn stage_r620_queue_dma(
     dma: &mut LinuxDma,
     queues: &mut R620QueueDma,
     bindata: Option<(u64, u64)>,
+    ada: bool,
 ) -> Result<(), i32> {
     let scratch_bytes = R620BootQueues::PTE_BYTES + R620BootQueues::RM_ARGS_BYTES;
     let scratch =
@@ -1923,14 +2007,6 @@ fn stage_r620_queue_dma(
         // Cold-boot layout for one GPU, with stack in DMEM and no optional records.
         R620BootQueues::write_cold_rm_args(shared.mapping.address, true, 0, bindata, args)
             .ok_or(-22)?;
-        let rm_region = LibosMemoryRegionInitArgument::new(
-            *b"RMARGS\0\0",
-            rm_args.mapping.address,
-            R620BootQueues::PAGE_BYTES as u64,
-            LibosMemoryRegionKind::Contiguous,
-            LibosMemoryRegionLoc::Sysmem,
-        )
-        .to_le_bytes();
         unsafe {
             dma.write_backing(&shared.backing, 0, table)
                 .map_err(|err| err.0)?;
@@ -1942,12 +2018,10 @@ fn stage_r620_queue_dma(
             .map_err(|err| err.0)?;
             dma.write_backing(&rm_args.backing, 0, args)
                 .map_err(|err| err.0)?;
-            dma.write_backing(&libos_args.backing, 0, &rm_region)
-                .map_err(|err| err.0)?;
         }
+        stage_r620_libos_args(dma, libos_args, rm_args, &mut queues.logs, ada)?;
         dma.flush_backing(&shared.backing).map_err(|err| err.0)?;
         dma.flush_backing(&rm_args.backing).map_err(|err| err.0)?;
-        dma.flush_backing(&libos_args.backing).map_err(|err| err.0)?;
         let mut status = [0xff; 32];
         let mut queue = LinuxR620Queue { dma, buffer: shared };
         queue.read(R620BootQueues::STATUS_OFFSET, &mut status).map_err(status_errno)?;
@@ -1958,6 +2032,81 @@ fn stage_r620_queue_dma(
     })();
     let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
     result
+}
+
+#[inline(never)]
+fn stage_r620_libos_args(
+    dma: &mut LinuxDma,
+    libos: &DmaBuffer,
+    rm: &DmaBuffer,
+    logs: &mut [Option<DmaBuffer>; ADA_LIBOS_LOGS.len()],
+    ada: bool,
+) -> Result<(), i32> {
+    let write_region = |dma: &mut LinuxDma, index: usize, tag, address, bytes| {
+        let entry = LibosMemoryRegionInitArgument::new(
+            tag, address, bytes, LibosMemoryRegionKind::Contiguous, LibosMemoryRegionLoc::Sysmem,
+        ).to_le_bytes();
+        unsafe { dma.write_backing(&libos.backing, (index * entry.len()) as u64, &entry) }
+            .map_err(|err| err.0)
+    };
+    let mut index = 0;
+    if ada {
+        for (slot, (tag, bytes)) in logs.iter_mut().zip(ADA_LIBOS_LOGS) {
+            let buffer = slot.insert(DmaBuffer::allocate(dma, bytes)?);
+            let address = buffer.mapping.address;
+            // The first qword is the zero producer cursor. Stock LibOS logs
+            // carry their own device address in the qword immediately after it.
+            unsafe { dma.write_backing(&buffer.backing, 8, &address.to_le_bytes()) }
+                .map_err(|err| err.0)?;
+            dma.flush_backing(&buffer.backing).map_err(|err| err.0)?;
+            write_region(dma, index, tag, address, bytes)?;
+            index += 1;
+        }
+    }
+    write_region(dma, index, *b"RMARGS\0\0", rm.mapping.address, rm.mapping.bytes)?;
+    dma.flush_backing(&libos.backing).map_err(|err| err.0)
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[inline(never)]
+fn check_guest_libos_args(dma: &mut LinuxDma, queues: &R620QueueDma) -> Result<(), i32> {
+    const TAGS: [u64; 9] = [
+        0x004c_4f47_494e_4954, // LOGINIT
+        0x004c_4f47_494e_5452, // LOGINTR
+        0x0000_004c_4f47_524d, // LOGRM
+        0x004c_4f47_4d4e_4f43, // LOGMNOC
+        0x0000_4c4f_4744_4247, // LOGDBG
+        0x004c_4f47_524f_4f54, // LOGROOT
+        0x004c_4f47_524d_4f4e, // LOGRMON
+        0x004c_4f47_4b52_4e4c, // LOGKRNL
+        0x0000_524d_4152_4753, // RMARGS
+    ];
+    let args = queues.libos_args.as_ref().ok_or(-5)?;
+    for (index, tag) in TAGS.into_iter().enumerate() {
+        let buffer = if index < queues.logs.len() {
+            queues.logs[index].as_ref()
+        } else {
+            queues.rm_args.as_ref()
+        }.ok_or(-5)?;
+        let mut entry = [0; 32];
+        unsafe { dma.read_backing(&args.backing, (index * entry.len()) as u64, &mut entry) }
+            .map_err(|err| err.0)?;
+        if entry[..8] != tag.to_le_bytes()
+            || entry[8..16] != buffer.mapping.address.to_le_bytes()
+            || entry[16..24] != buffer.mapping.bytes.to_le_bytes()
+            || entry[24..] != [1, 1, 0, 0, 0, 0, 0, 0]
+        {
+            return Err(-5);
+        }
+        if index < queues.logs.len() {
+            let mut header = [0; 16];
+            unsafe { dma.read_backing(&buffer.backing, 0, &mut header) }.map_err(|err| err.0)?;
+            if header[..8] != [0; 8] || header[8..] != buffer.mapping.address.to_le_bytes() {
+                return Err(-5);
+            }
+        }
+    }
+    Ok(())
 }
 
 struct KernelSequencerHost<'a> {
