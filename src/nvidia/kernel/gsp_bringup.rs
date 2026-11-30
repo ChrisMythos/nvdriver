@@ -29,7 +29,7 @@ use nv_rs_core::{
     gpu::{
         chip_arch::{ArchFamily, BootId},
         gsp_boot::{
-            GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout, LibosMemoryRegionInitArgument,
+            read_ada_framebuffer_bounds, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout, LibosMemoryRegionInitArgument,
             LibosMemoryRegionKind, LibosMemoryRegionLoc,
         },
         gsp_image,
@@ -70,6 +70,8 @@ const NOTE_GSP_UNLOAD: u32 = 0x4753_0005;
 const NOTE_GSP_IMAGE_DMA: u32 = 0x4753_0006;
 const NOTE_GSP_QUEUE_DMA: u32 = 0x4753_0007;
 const NOTE_GSP_BOOT_DMA: u32 = 0x4753_0008;
+const NOTE_GSP_ADA_USABLE_FB_MB: u32 = 0x4753_0009;
+const NOTE_GSP_ADA_MMU_LOCK_START_PAGE: u32 = 0x4753_000a;
 const GSP_IMAGE_DMA_CHUNK: usize = 8 * 1024 * 1024;
 const GSP_IMAGE_DMA_SEGMENTS: usize = 8;
 
@@ -333,6 +335,27 @@ fn prepare_r620_firmware_dma(lease: &GpuLease, boot_id: BootId, bytes: &[u8]) ->
 }
 
 #[inline(never)]
+fn probe_r620_ada_framebuffer(lease: &GpuLease) -> Result<(), i32> {
+    let mut regs = unsafe { lease.lock_register_io() }?;
+    let bounds = read_ada_framebuffer_bounds(&mut regs).map_err(status_errno)?;
+    unsafe {
+        nv_rs_bringup_note(
+            lease.pci_token(),
+            NOTE_GSP_ADA_USABLE_FB_MB,
+            (bounds.usable_bytes >> 20) as u32,
+        );
+        if let Some((low, _)) = bounds.mmu_lock {
+            nv_rs_bringup_note(
+                lease.pci_token(),
+                NOTE_GSP_ADA_MMU_LOCK_START_PAGE,
+                (low >> 12) as u32,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
 fn stage_r620_boot_assets(lease: &GpuLease, boot_id: BootId, dma: &mut LinuxDma) -> Result<(), i32> {
     let pci = lease.pci_token();
     let queues = stage_r620_queue_dma(dma)?;
@@ -341,7 +364,8 @@ fn stage_r620_boot_assets(lease: &GpuLease, boot_id: BootId, dma: &mut LinuxDma)
         stage_ada_boot_dma(pci, dma).and_then(|(boot, _, boot_bytes)| {
             unsafe { nv_rs_bringup_note(pci, NOTE_GSP_BOOT_DMA, boot_bytes) };
             let mut sec2 = [None, None];
-            let result = stage_ada_sec2_booters(lease, dma, &mut sec2);
+            let result = stage_ada_sec2_booters(lease, dma, &mut sec2)
+                .and_then(|()| probe_r620_ada_framebuffer(lease));
             for buffer in sec2.into_iter().flatten() {
                 buffer.release(dma);
             }
