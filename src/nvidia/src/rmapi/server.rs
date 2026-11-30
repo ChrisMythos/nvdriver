@@ -236,6 +236,18 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
 }
 
 fn find_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
+    // R620 Subdevice export. Keep it separate from the generated R580 catalog.
+    const BUS_GET_PCI_INFO_V2: ControlMethod = ControlMethod {
+        class: 0x4b01b3,
+        id: crate::rmapi::gpu::CMD_PCI_INFO_V2,
+        flags: 0x10518,
+        access_right: 0,
+        param_size: 28,
+        handler: 0,
+    };
+    if class == BUS_GET_PCI_INFO_V2.class && cmd == BUS_GET_PCI_INFO_V2.id {
+        return Some(&BUS_GET_PCI_INFO_V2);
+    }
     METHODS
         .binary_search_by(|method| (method.class, method.id).cmp(&(class, cmd)))
         .ok()

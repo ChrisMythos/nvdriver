@@ -150,6 +150,7 @@ pub const CMD_PERF_GET_UTILIZATION: u32 = 0x2080_2069;
 pub const CMD_PERF_GET_PERF_DECREASE_INFO: u32 = 0x2080_206e;
 pub const CMD_MC_GET_MANUFACTURER: u32 = 0x2080_1703;
 pub const CMD_PCI_INFO: u32 = 0x2080_1801;
+pub(crate) const CMD_PCI_INFO_V2: u32 = 0x2080_183c;
 pub const CMD_C2C_INFO: u32 = 0x2080_182b;
 pub const CMD_GSP_FEATURES: u32 = 0x2080_3601;
 pub const CMD_BYTE_TABLE: u32 = 0x2080_8159;
@@ -2463,6 +2464,8 @@ pub struct GpuFacts {
     pub pci_subsystem_id: u32,
     /// GPU+0xcf8: PCI revision, low byte of BAR0 0x88008.
     pub pci_revision: u32,
+    /// PCI base class, subclass and programming interface as packed by Linux PCI probe.
+    pub pci_class: Option<u32>,
     /// BAR0 0x1373a0 and 0x21c04 as the attach-time fuse query of the display engines read
     /// them; `None` while the driver has not read them from the GPU.
     pub display_fuse: Option<DisplayFuse>,
@@ -2652,6 +2655,7 @@ impl GpuFacts {
             pci_device_id: device_id,
             pci_subsystem_id: subsystem_id,
             pci_revision: revision as u32,
+            pci_class: None,
             display_fuse: None,
             swept: false,
             ce: CeState::NotLoaded,
@@ -2834,6 +2838,18 @@ pub fn pci_info(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     put(params, 4, gpu.pci_subsystem_id);
     put(params, 8, gpu.pci_revision);
     put(params, 12, gpu.pci_device_id >> 16);
+    status::OK
+}
+
+/// 0x2080183c appends the three PCI class bytes to the v1 PCI identifiers.
+fn pci_info_v2(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    let Some(class) = gpu.pci_class else {
+        return status::NOT_SUPPORTED;
+    };
+    pci_info(gpu, params);
+    put(params, 16, class & 0xff);
+    put(params, 20, (class >> 8) & 0xff);
+    put(params, 24, (class >> 16) & 0xff);
     status::OK
 }
 
@@ -5259,6 +5275,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_PCI_INFO => pci_info(gpu, params),
+            CMD_PCI_INFO_V2 => pci_info_v2(gpu, params),
             CMD_PCI_BAR_INFO => match &gpu.bars {
                 Some(bars) => pci_bar_info(bars, params),
                 None => status::NOT_SUPPORTED,

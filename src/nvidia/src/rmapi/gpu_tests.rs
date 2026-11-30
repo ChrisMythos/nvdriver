@@ -1562,6 +1562,21 @@ fn nvml_client_escapes_and_rm_controls() {
     assert_eq!(&gid[12..28], &firmware_gid);
     assert_eq!(node.gpus.find_by_uuid(&firmware_gid), Some((0, gpu_id)));
 
+    let mut pci_v2 = [0; 28];
+    assert_eq!(
+        ctrl(&mut node, CMD_PCI_INFO_V2, &mut pci_v2),
+        status::NOT_SUPPORTED.0
+    );
+    node.gpus.facts_mut(gpu_id).unwrap().pci_class = Some(0x03_02_01);
+    assert_eq!(ctrl(&mut node, CMD_PCI_INFO_V2, &mut pci_v2), 0);
+    assert_eq!(
+        [0, 4, 8, 12, 16, 20, 24].map(|offset| word(&pci_v2, offset)),
+        [0x1db5_10de, 0x1249_10de, 0xa1, 0x1db5, 1, 2, 3]
+    );
+    let mut pci_v1 = [0; 16];
+    assert_eq!(ctrl(&mut node, CMD_PCI_INFO, &mut pci_v1), 0);
+    assert_eq!(pci_v1, pci_v2[..16]);
+
     // 0x208001b2 live GPU -> OK + 0 (NONE)
     let mut rec = [0xa5u8; 4];
     assert_eq!(ctrl(&mut node, CMD_GPU_QUERY_STATE_01B2, &mut rec), 0);
