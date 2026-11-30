@@ -76,6 +76,7 @@ pub mod gr_unload;
 pub mod gr_zbc;
 pub mod gsp_boot;
 pub mod gsp_image;
+pub mod gsp_info;
 pub mod gsp_live;
 pub mod gsp_rpc;
 pub mod gsp_sequencer;

@@ -1429,7 +1429,12 @@ mod tests {
         .unwrap();
         let sequence = 0x12_3456_789a;
         let system = [0x42; 16];
-        let response = vec![0xb7; 4096 + 16];
+        let mut response = vec![0; 4096 + 16];
+        response[..8].copy_from_slice(&0x1_2000_1010u64.to_le_bytes());
+        response[8..16].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
+        // A valid unknown ARRAY8 record makes the static info span two slots.
+        response[16..24].copy_from_slice(&0xff8_3000_ffffu64.to_le_bytes());
+        response[24..].fill(0xb7);
         pack_gmcapi_620(
             &mut dma.0[0x42000..],
             GmcApiHeader::response(gmcapi_cmd::GSP_INIT, response.len() as u32, sequence, 0),
@@ -1444,6 +1449,9 @@ mod tests {
             Ok(response.len()),
         );
         assert_eq!(&scratch[..response.len()], &response);
+        let static_info =
+            super::super::gsp_info::R620StaticInfo::decode(&scratch[..response.len()]).unwrap();
+        assert_eq!(static_info.framebuffer_bytes, Some(0x2_0000_0000));
         let request_words: [u32; 11] = core::array::from_fn(|index| {
             let off = 0x2000 + index * 4;
             u32::from_le_bytes(dma.0[off..off + 4].try_into().unwrap())
