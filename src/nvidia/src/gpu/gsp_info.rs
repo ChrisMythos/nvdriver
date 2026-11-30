@@ -213,6 +213,54 @@ pub struct R620StaticInfo<'a> {
     pub gpu_gid_sha1: Option<[u8; 16]>,
 }
 
+/// GPU identity retained by RM after the GSP_INIT response buffer is reused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct R620GpuIdentity {
+    name: [u8; 64],
+    gid: [u8; 16],
+}
+
+impl R620GpuIdentity {
+    pub const fn empty() -> Self {
+        Self {
+            name: [0; 64],
+            gid: [0; 16],
+        }
+    }
+
+    fn set(&mut self, name: &[u8], gid: [u8; 16]) {
+        for (index, dst) in self.name.iter_mut().enumerate() {
+            *dst = core::hint::black_box(name.get(index).copied().unwrap_or(0));
+        }
+        self.gid = gid;
+    }
+
+    pub fn set_static_info(&mut self, info: &R620StaticInfo<'_>) {
+        let name = info
+            .gpu_name
+            .filter(|bytes| bytes.len() < self.name.len())
+            .unwrap_or_default();
+        self.set(name, info.gpu_gid_sha1.unwrap_or_default());
+    }
+
+    pub fn copy_from(&mut self, source: &Self) {
+        self.set(source.name().unwrap_or_default(), source.gid);
+    }
+
+    pub fn clear(&mut self) {
+        self.set(&[], [0; 16]);
+    }
+
+    pub fn gid(&self) -> Option<[u8; 16]> {
+        (self.gid != [0; 16]).then_some(self.gid)
+    }
+
+    pub fn name(&self) -> Option<&[u8]> {
+        let len = self.name.iter().position(|&byte| byte == 0)?;
+        (len != 0).then_some(&self.name[..len])
+    }
+}
+
 impl<'a> R620StaticInfo<'a> {
     pub fn decode(input: &'a [u8]) -> Result<Self, NvStatus> {
         let mut facts = Self::default();

@@ -37,7 +37,7 @@ use nv_rs_core::{
             LibosMemoryRegionInitArgument, LibosMemoryRegionKind, LibosMemoryRegionLoc,
         },
         gsp_image,
-        gsp_info::{R620PciInfo, R620StaticInfo, R620SystemInfo},
+        gsp_info::{R620GpuIdentity, R620PciInfo, R620StaticInfo, R620SystemInfo},
         gsp_rpc::{
             event, func, ContinuationAssembler, DupObjectPayload, FreePayload, GspAbiVersion,
             GspPostNocatRecord, MapMemoryDmaPayload, RmAllocHeader, RmControlHeader,
@@ -322,6 +322,7 @@ struct R620PreparedDma {
     dma_exposed: bool,
     buffers_closed: bool,
     linked: Option<R620LinkedQueues>,
+    identity: R620GpuIdentity,
     stop_phase: AdaStopPhase,
     chip_id0: u32,
     poll_limit: u32,
@@ -386,6 +387,7 @@ impl R620PreparedDma {
             ptr::addr_of_mut!((*p).dma_exposed).write(false);
             ptr::addr_of_mut!((*p).buffers_closed).write(false);
             ptr::addr_of_mut!((*p).linked).write(None);
+            ptr::addr_of_mut!((*p).identity).write(R620GpuIdentity::empty());
             ptr::addr_of_mut!((*p).stop_phase).write(AdaStopPhase::Inactive);
             ptr::addr_of_mut!((*p).chip_id0).write(0);
             ptr::addr_of_mut!((*p).poll_limit).write(0);
@@ -503,6 +505,7 @@ impl R620PreparedDma {
             }, retry)
             .map_err(status_errno)?;
         self.linked = Some(queues);
+        self.identity.set_static_info(&info);
         self.chip_id0 = chip_id0;
         self.poll_limit = poll_limit;
         self.stop_phase = AdaStopPhase::Running;
@@ -566,6 +569,39 @@ impl R620PreparedDma {
             self.dma_exposed = false;
         }
         Ok(())
+    }
+}
+
+/// Reads only the targeted GPU's identity under its lifecycle lock.
+#[inline(never)]
+pub(crate) fn copy_r620_gpu_identity(pci: *mut c_void, gpu_id: u32, out: &mut R620GpuIdentity) {
+    out.clear();
+    #[cfg(not(nv_rs_edu_guest))]
+    if gsp_abi() != GspAbiVersion::R620 {
+        return;
+    }
+    let Ok(lease) = (unsafe { crate::gpu_registry::acquire_pci(pci) }) else {
+        return;
+    };
+    if !lease.pci_identity().is_ok_and(|identity| identity.gpu_id() == gpu_id) {
+        return;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let Ok(boot) = lease.boot() else { return; };
+        if BootId::from_pmc_boot(boot.boot0, boot.boot42).arch_family() != Some(ArchFamily::Ada) {
+            return;
+        }
+    }
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        return;
+    };
+    let Ok(raw) = (unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }) else {
+        return;
+    };
+    let owner = unsafe { raw.cast::<R620PreparedDma>().as_ref() };
+    if owner.stop_phase == AdaStopPhase::Running {
+        out.copy_from(&owner.identity);
     }
 }
 
@@ -1471,13 +1507,18 @@ fn test_r620_init_exchange(
         let status_slot = status + MSG_PAGE_BYTES as u64;
         unsafe { owner.dma.write_backing(&shared.backing, status, &frame[..32]) }
             .map_err(|err| err.0)?;
-        let response: [u8; 16] = [
-            0x10, 0x10, 0, 0x20, 1, 0, 0, 0,
-            0, 0, 0, 0, 2, 0, 0, 0,
-        ];
+        const GID: [u8; 16] = [0xa5; 16];
+        let mut response = [0u8; 56];
+        for (word, value) in response.as_chunks_mut::<8>().0.iter_mut().zip([
+            0x1_2000_1010u64, 8 << 30, 0x4_3000_2000,
+            u64::from_le_bytes(*b"Ada\0\0\0\0\0"),
+            0x10_3000_2002, u64::from_le_bytes([0xa5; 8]), u64::from_le_bytes([0xa5; 8]),
+        ]) {
+            *word = value.to_le_bytes();
+        }
         let response_len = pack_gmcapi_620(
             frame,
-            GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 16, 17, 0),
+            GmcApiHeader::response(gmcapi_cmd::GSP_INIT, response.len() as u32, 17, 0),
             &response,
         ).map_err(|_| -22)?;
         unsafe { owner.dma.write_backing(&shared.backing, status_slot, &frame[..response_len]) }
@@ -1596,6 +1637,10 @@ fn test_r620_init_exchange(
             Ok(())
         }, || wait_once.next().unwrap_or(false))?;
         if regs.state != 13 || owner.stop_phase != AdaStopPhase::Stopped || !owner.dma_exposed {
+            return Err(-5);
+        }
+        if owner.identity.name() != Some(b"Ada") || owner.identity.gid() != Some(GID)
+        {
             return Err(-5);
         }
         if owner.stop_ada(&mut regs, frame, 19, |_, _, _, _| Err(NvStatus::INVALID_ARGUMENT), || false).is_err() {

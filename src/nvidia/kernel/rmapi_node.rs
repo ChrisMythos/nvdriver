@@ -13,7 +13,7 @@ mod memory_os;
 use crate::protocol;
 #[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_engine::LiveEnginePool;
-use core::{mem, ptr, slice};
+use core::{ffi::c_void, mem, ptr, slice};
 use memory_os::KernelOs;
 use nv_rs_abi::{CardInfo, PciInfo};
 use nv_rs_core::inventory::CardInventory;
@@ -1706,15 +1706,21 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
 /// # Safety
 /// `node` was initialized; the caller holds the node mutex.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i32 {
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32, pci: *mut c_void) -> i32 {
     unsafe {
         if !valid(node) {
             return EINVAL;
         }
-        match (&mut *node).gpu_open(minor) {
-            Ok(()) => 0,
-            Err(error) => error,
+        let node = &mut *node;
+        if let Err(error) = node.gpu_open(minor) {
+            return error;
         }
+        if let Some(gpu_id) = node.gpus.gpu_id_of_minor(minor)
+            && let Some(facts) = node.gpus.facts_mut(gpu_id)
+        {
+            crate::gsp_bringup::copy_r620_gpu_identity(pci, gpu_id, &mut facts.r620_identity);
+        }
+        0
     }
 }
 

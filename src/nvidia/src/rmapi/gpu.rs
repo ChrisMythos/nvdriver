@@ -2489,6 +2489,8 @@ pub struct GpuFacts {
     pub gpu_initialized: bool,
     /// Hardware SHA-1 GPU UUID computed from `0x2125c..0x21274` + `0x0` + `0xa00` (`_nv048788rm`).
     pub uuid: [u8; 16],
+    /// Identity supplied by the active R620 firmware for this GPU.
+    pub r620_identity: crate::gpu::gsp_info::R620GpuIdentity,
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
@@ -2665,6 +2667,7 @@ impl GpuFacts {
             temp_celsius: 30,
             gpu_initialized: false,
             uuid: [0; 16],
+            r620_identity: crate::gpu::gsp_info::R620GpuIdentity::empty(),
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
             live_gpc_khz: 0x0013_af10,  // 1290 MHz
@@ -2679,6 +2682,10 @@ impl GpuFacts {
             props: GpuProps::new(),
         }
     }
+    pub fn reported_uuid(&self) -> [u8; 16] {
+        self.r620_identity.gid().unwrap_or(self.uuid)
+    }
+
     /// State of the class database, when its inputs are known. After the sweep the display
     /// fuse decides which records are left; without a read of it the list is unavailable.
     pub fn class_stage(&self) -> Option<Stage> {
@@ -2857,7 +2864,7 @@ pub fn pci_bar_info(bars: &PciBars, params: &mut [u8]) -> NvStatus {
 /// 0x20800110 `NV2080_CTRL_CMD_GPU_GET_NAME_STRING` (`_nv057825rm` [A], 132 bytes).
 pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     let flags = get(params, 0);
-    let name: &[u8] = match gpu.pci_device_id >> 16 {
+    let fallback: &[u8] = match gpu.pci_device_id >> 16 {
         0x1db5 => b"Tesla V100-SXM2-32GB",
         0x1db1 => b"Tesla V100-SXM2-16GB",
         0x1db4 => b"Tesla V100-PCIE-16GB",
@@ -2865,6 +2872,7 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         0x1db8 => b"Tesla V100-SXM3-32GB",
         _ => b"Tesla V100",
     };
+    let name = gpu.r620_identity.name().unwrap_or(fallback);
     for byte in &mut params[4..132] {
         *byte = core::hint::black_box(0);
     }
@@ -3145,8 +3153,9 @@ pub fn compute_gpu_uuid_from_fuses(
 /// 0x2080014a `NV2080_CTRL_CMD_GPU_GET_GID_INFO` (`_nv057810rm` [D], 268 bytes).
 pub fn gpu_gid_info(gpu_id: u32, gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     let flags = get(params, 4);
-    let uuid = if gpu.uuid != [0u8; 16] {
-        gpu.uuid
+    let reported = gpu.reported_uuid();
+    let uuid = if reported != [0u8; 16] {
+        reported
     } else {
         let mut fallback = [0u8; 16];
         let w0 = gpu.pci_device_id ^ 0x5631_3030;
@@ -4541,8 +4550,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(gpu) = self.gpus.facts_mut(gpu_id) else {
             return status::OBJECT_NOT_FOUND;
         };
-        let uuid = if gpu.uuid != [0u8; 16] {
-            gpu.uuid
+        let reported = gpu.reported_uuid();
+        let uuid = if reported != [0u8; 16] {
+            reported
         } else {
             let mut fallback = [0u8; 16];
             let w0 = gpu.pci_device_id ^ 0x5631_3030;

@@ -135,6 +135,20 @@ pub unsafe fn acquire(key: Key) -> Result<GpuLease, i32> {
         GpuLease::acquire_pinned(slot.gpu)
     }
 }
+
+/// Looks up the driver-owned PCI token without dereferencing caller storage.
+/// # Safety
+/// As for `acquire`. The caller keeps the PCI token live during the lookup.
+pub(crate) unsafe fn acquire_pci(pci: *mut c_void) -> Result<GpuLease, i32> {
+    if pci.is_null() {
+        return Err(-19);
+    }
+    let mut lock = Locked::acquire();
+    let slot = lock.state().slots.iter()
+        .find(|slot| !slot.gpu.is_null() && slot.pci == pci)
+        .ok_or(-19)?;
+    unsafe { GpuLease::acquire_pinned(slot.gpu) }
+}
 /// # Safety
 /// Exclusive probe owns the managed GPU's driver base and its same PCI lease.
 /// Keep the base until retirement has returned. Pointers are trusted kernel

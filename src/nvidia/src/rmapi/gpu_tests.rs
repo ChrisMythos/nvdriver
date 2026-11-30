@@ -1533,6 +1533,24 @@ fn nvml_client_escapes_and_rm_controls() {
         buf.copy_from_slice(&vec);
         word(&top, 28)
     };
+    let firmware_gid = [0xa5; 16];
+    node.gpus
+        .facts_mut(gpu_id)
+        .unwrap()
+        .r620_identity
+        .set_static_info(&crate::gpu::gsp_info::R620StaticInfo {
+            gpu_name: Some(b"NVIDIA GeForce RTX 4060"),
+            gpu_gid_sha1: Some(firmware_gid),
+            ..Default::default()
+        });
+    let mut name = [0; 132];
+    assert_eq!(ctrl(&mut node, CMD_GPU_NAME_STRING, &mut name), 0);
+    assert_eq!(&name[4..28], b"NVIDIA GeForce RTX 4060\0");
+    let mut gid = [0; 268];
+    gid[4..8].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(ctrl(&mut node, CMD_GPU_GID_INFO, &mut gid), 0);
+    assert_eq!(&gid[12..28], &firmware_gid);
+    assert_eq!(node.gpus.find_by_uuid(&firmware_gid), Some((0, gpu_id)));
 
     // 0x208001b2 live GPU -> OK + 0 (NONE)
     let mut rec = [0xa5u8; 4];
