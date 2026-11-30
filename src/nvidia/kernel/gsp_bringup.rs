@@ -281,10 +281,98 @@ impl DmaBuffer {
     }
 }
 
+/// All allocations before the first device DMA address is published.
+struct R620PreparedDma {
+    dma: LinuxDma,
+    image: [mem::MaybeUninit<DmaBuffer>; GSP_IMAGE_DMA_SEGMENTS],
+    image_count: usize,
+    radix3: Option<DmaBuffer>,
+    signature: Option<DmaBuffer>,
+    queues: R620QueueDma,
+    boot: Option<DmaBuffer>,
+    wpr: Option<DmaBuffer>,
+    fwsec: Option<DmaBuffer>,
+    fwsec_descriptor: Option<AdaFwsecDma>,
+    sec2: [Option<(DmaBuffer, gsp_image::AdaSec2Dma)>; 2],
+    app_version: u32,
+}
+
+impl R620PreparedDma {
+    fn allocate(pci: *mut c_void) -> Result<NonNull<Self>, i32> {
+        let raw = NonNull::new(
+            unsafe { nv_rs_clock_store_alloc(mem::size_of::<Self>()) }.cast::<Self>(),
+        )
+        .ok_or(-12)?;
+        let dma = match unsafe { LinuxDma::from_owned_pci(pci, 32) } {
+            Ok(dma) => dma,
+            Err(err) => {
+                let _ = unsafe { nv_rs_clock_store_free(raw.as_ptr().cast()) };
+                return Err(err.0);
+            }
+        };
+        let p = raw.as_ptr();
+        // Initialize in place to keep the ownership record off the kernel stack.
+        unsafe {
+            ptr::addr_of_mut!((*p).dma).write(dma);
+            ptr::addr_of_mut!((*p).image_count).write(0);
+            ptr::addr_of_mut!((*p).radix3).write(None);
+            ptr::addr_of_mut!((*p).signature).write(None);
+            ptr::addr_of_mut!((*p).queues.shared).write(None);
+            ptr::addr_of_mut!((*p).queues.rm_args).write(None);
+            ptr::addr_of_mut!((*p).queues.libos_args).write(None);
+            ptr::addr_of_mut!((*p).boot).write(None);
+            ptr::addr_of_mut!((*p).wpr).write(None);
+            ptr::addr_of_mut!((*p).fwsec).write(None);
+            ptr::addr_of_mut!((*p).fwsec_descriptor).write(None);
+            let sec2 = ptr::addr_of_mut!((*p).sec2).cast::<Option<(DmaBuffer, gsp_image::AdaSec2Dma)>>();
+            sec2.write(None);
+            sec2.add(1).write(None);
+            ptr::addr_of_mut!((*p).app_version).write(0);
+        }
+        // Every image element is MaybeUninit. image_count bounds cleanup.
+        Ok(raw)
+    }
+
+    /// Consume this record while the GPU cannot access its allocations.
+    #[inline(never)]
+    unsafe fn close_unpublished(mut raw: NonNull<Self>) -> Result<(), i32> {
+        let owner = raw.as_mut();
+        let dma = &mut owner.dma;
+        if let Some(buffer) = owner.fwsec.take() {
+            buffer.release(dma);
+        }
+        release_ada_sec2_booters(dma, &mut owner.sec2);
+        if let Some(wpr) = owner.wpr.take() {
+            wpr.release(dma);
+        }
+        if let Some(boot) = owner.boot.take() {
+            boot.release(dma);
+        }
+        owner.queues.release(dma);
+        if let Some(signature) = owner.signature.take() {
+            signature.release(dma);
+        }
+        if let Some(radix3) = owner.radix3.take() {
+            radix3.release(dma);
+        }
+        for image in &owner.image[..owner.image_count] {
+            image.assume_init_read().release(dma);
+        }
+        let result = dma.close_in_place().map_err(|err| err.0);
+        ptr::drop_in_place(raw.as_ptr());
+        let _ = nv_rs_clock_store_free(raw.as_ptr().cast());
+        result
+    }
+}
+
 /// Exercise the actual Linux DMA preparation for a 620 firmware image. GPU
 /// startup is gated separately until the boot binary and LibOS handoff are ready.
 #[inline(never)]
-fn prepare_r620_firmware_dma(lease: &GpuLease, boot_id: BootId, bytes: &[u8]) -> Result<(), i32> {
+fn prepare_r620_firmware_dma(
+    lease: &GpuLease,
+    boot_id: BootId,
+    bytes: &[u8],
+) -> Result<NonNull<R620PreparedDma>, i32> {
     let pci = lease.pci_token();
     let fw = gsp_image::GspFirmware::parse(bytes).map_err(|_| -22)?;
     if !fw.validate_version(gsp_image::expected_fw_version(GspAbiVersion::R620)) {
@@ -302,47 +390,36 @@ fn prepare_r620_firmware_dma(lease: &GpuLease, boot_id: BootId, bytes: &[u8]) ->
     let scratch =
         NonNull::new(unsafe { nv_rs_clock_store_alloc(table_bytes) }.cast::<u8>()).ok_or(-12)?;
     let result = (|| {
-        let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|err| err.0)?;
-        let mut image_dma = [const { mem::MaybeUninit::uninit() }; GSP_IMAGE_DMA_SEGMENTS];
-        let mut image_count = 0;
-        let mut table_dma = None;
-        let mut sig_dma = None;
+        let mut raw = R620PreparedDma::allocate(pci)?;
+        let owner = unsafe { raw.as_mut() };
         let staged = stage_firmware_dma(
-            &mut dma,
+            &mut owner.dma,
             image,
             signature,
             layout,
             unsafe { core::slice::from_raw_parts_mut(scratch.as_ptr(), table_bytes) },
-            &mut image_dma,
-            &mut image_count,
-            &mut table_dma,
-            &mut sig_dma,
+            &mut owner.image,
+            &mut owner.image_count,
+            &mut owner.radix3,
+            &mut owner.signature,
         )
         .and_then(|()| {
             unsafe { nv_rs_bringup_note(pci, NOTE_GSP_IMAGE_DMA, layout.num_pages as u32) };
             stage_r620_boot_assets(
                 lease,
                 boot_id,
-                &mut dma,
-                table_dma.as_ref().ok_or(-5)?.mapping.address,
+                owner,
                 image.len() as u64,
-                sig_dma.as_ref().ok_or(-5)?.mapping.address,
                 signature.len().next_multiple_of(256) as u64,
             )
         });
-        // No DMA address has been published to the device.
-        if let Some(buffer) = sig_dma {
-            buffer.release(&mut dma);
+        match staged {
+            Ok(()) => Ok(raw),
+            Err(err) => {
+                let _ = unsafe { R620PreparedDma::close_unpublished(raw) };
+                Err(err)
+            }
         }
-        if let Some(buffer) = table_dma {
-            buffer.release(&mut dma);
-        }
-        for buffer in &image_dma[..image_count] {
-            // The staging loop increments the count after initializing each slot.
-            unsafe { buffer.assume_init_read() }.release(&mut dma);
-        }
-        let close = dma.close_in_place().map_err(|err| err.0);
-        staged.and(close)
     })();
     let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
     result
@@ -439,7 +516,9 @@ fn stage_r620_ada_fwsec(
     lease: &GpuLease,
     dma: &mut LinuxDma,
     frts_offset: u64,
-) -> Result<(DmaBuffer, AdaFwsecDma, u32), i32> {
+    buffer_out: &mut Option<DmaBuffer>,
+    descriptor_out: &mut Option<AdaFwsecDma>,
+) -> Result<u32, i32> {
     let scratch_bytes = 2 * ADA_PROM_BYTES;
     let scratch = NonNull::new(unsafe { nv_rs_clock_store_alloc(scratch_bytes) }.cast::<u8>())
         .ok_or(-12)?;
@@ -472,7 +551,11 @@ fn stage_r620_ada_fwsec(
             AdaFwsecDma::from_staged(&fw, buffer.mapping.address, frts_offset).map_err(status_errno)
         });
         match staged {
-            Ok(descriptor) => Ok((buffer, descriptor, image_bytes as u32)),
+            Ok(descriptor) => {
+                *buffer_out = Some(buffer);
+                *descriptor_out = Some(descriptor);
+                Ok(image_bytes as u32)
+            }
             Err(err) => {
                 buffer.release(dma);
                 Err(err)
@@ -487,46 +570,37 @@ fn stage_r620_ada_fwsec(
 fn stage_r620_boot_assets(
     lease: &GpuLease,
     boot_id: BootId,
-    dma: &mut LinuxDma,
-    radix3_dma: u64,
+    owner: &mut R620PreparedDma,
     firmware_bytes: u64,
-    signature_dma: u64,
     signature_bytes: u64,
 ) -> Result<(), i32> {
     let pci = lease.pci_token();
-    let queues = stage_r620_queue_dma(dma)?;
+    let dma = &mut owner.dma;
+    stage_r620_queue_dma(dma, &mut owner.queues)?;
     unsafe { nv_rs_bringup_note(pci, NOTE_GSP_QUEUE_DMA, R620BootQueues::PAGE_COUNT as u32) };
-    let result = if boot_id.arch_family() == Some(ArchFamily::Ada) {
-        stage_ada_boot_dma(pci, dma).and_then(|(boot, descriptor, boot_bytes)| {
-            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_BOOT_DMA, boot_bytes) };
-            let mut sec2 = [None, None];
-            let result = stage_ada_sec2_booters(lease, dma, &mut sec2).and_then(|()| {
-                let firmware = AdaWprFirmware {
-                    radix3_dma,
-                    firmware_bytes,
-                    bootloader_dma: boot.mapping.address,
-                    bootloader_bytes: u64::from(boot_bytes),
-                    bootloader: &descriptor,
-                    signature_dma,
-                    signature_bytes,
-                };
-                let (wpr, frts_offset) = stage_r620_ada_wpr(lease, dma, &firmware)?;
-                let fwsec = stage_r620_ada_fwsec(lease, dma, frts_offset);
-                wpr.release(dma);
-                let (buffer, _, bytes) = fwsec?;
-                unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_FWSEC_DMA, bytes) };
-                buffer.release(dma);
-                Ok(())
-            });
-            release_ada_sec2_booters(dma, &mut sec2);
-            boot.release(dma);
-            result
-        })
-    } else {
-        Ok(())
-    };
-    queues.release(dma);
-    result
+    if boot_id.arch_family() == Some(ArchFamily::Ada) {
+        let (boot, descriptor, boot_bytes) = stage_ada_boot_dma(pci, dma)?;
+        let boot = owner.boot.insert(boot);
+        owner.app_version = descriptor.app_version;
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_BOOT_DMA, boot_bytes) };
+        stage_ada_sec2_booters(lease, dma, &mut owner.sec2)?;
+        let firmware = AdaWprFirmware {
+            radix3_dma: owner.radix3.as_ref().ok_or(-5)?.mapping.address,
+            firmware_bytes,
+            bootloader_dma: boot.mapping.address,
+            bootloader_bytes: u64::from(boot_bytes),
+            bootloader: &descriptor,
+            signature_dma: owner.signature.as_ref().ok_or(-5)?.mapping.address,
+            signature_bytes,
+        };
+        let (wpr, frts_offset) = stage_r620_ada_wpr(lease, dma, &firmware)?;
+        owner.wpr = Some(wpr);
+        let bytes = stage_r620_ada_fwsec(
+            lease, dma, frts_offset, &mut owner.fwsec, &mut owner.fwsec_descriptor,
+        )?;
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_FWSEC_DMA, bytes) };
+    }
+    Ok(())
 }
 
 #[inline(never)]
@@ -660,36 +734,35 @@ fn stage_ada_sec2_booters(
 }
 
 struct R620QueueDma {
-    shared: DmaBuffer,
-    rm_args: DmaBuffer,
-    libos_args: DmaBuffer,
+    shared: Option<DmaBuffer>,
+    rm_args: Option<DmaBuffer>,
+    libos_args: Option<DmaBuffer>,
 }
 
 impl R620QueueDma {
-    fn release(self, dma: &mut LinuxDma) {
-        self.libos_args.release(dma);
-        self.rm_args.release(dma);
-        self.shared.release(dma);
+    fn release(&mut self, dma: &mut LinuxDma) {
+        for slot in [&mut self.libos_args, &mut self.rm_args, &mut self.shared] {
+            if let Some(buffer) = slot.take() {
+                buffer.release(dma);
+            }
+        }
     }
 }
 
 /// Stage the CPU-owned queue header and cold-boot argument records. This
 /// preflight never publishes queue addresses or advances a hardware pointer.
 #[inline(never)]
-fn stage_r620_queue_dma(dma: &mut LinuxDma) -> Result<R620QueueDma, i32> {
+fn stage_r620_queue_dma(dma: &mut LinuxDma, queues: &mut R620QueueDma) -> Result<(), i32> {
     let scratch_bytes = R620BootQueues::PTE_BYTES + R620BootQueues::RM_ARGS_BYTES;
     let scratch =
         NonNull::new(unsafe { nv_rs_clock_store_alloc(scratch_bytes) }.cast::<u8>())
             .ok_or(-12)?;
-    let mut shared_dma = None;
-    let mut rm_args_dma = None;
-    let mut libos_args_dma = None;
     let result = (|| {
-        let shared = shared_dma.insert(DmaBuffer::allocate(dma, R620BootQueues::DMA_BYTES as u64)?);
+        let shared = queues.shared.insert(DmaBuffer::allocate(dma, R620BootQueues::DMA_BYTES as u64)?);
         let rm_args =
-            rm_args_dma.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
+            queues.rm_args.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
         let libos_args =
-            libos_args_dma.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
+            queues.libos_args.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
         let workspace = unsafe { core::slice::from_raw_parts_mut(scratch.as_ptr(), scratch_bytes) };
         let (table, args) = workspace.split_at_mut(R620BootQueues::PTE_BYTES);
         R620BootQueues::write_page_table(shared.mapping.address, table).ok_or(-22)?;
@@ -724,17 +797,7 @@ fn stage_r620_queue_dma(dma: &mut LinuxDma) -> Result<R620QueueDma, i32> {
         dma.flush_backing(&libos_args.backing).map_err(|err| err.0)
     })();
     let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
-    match (result, shared_dma, rm_args_dma, libos_args_dma) {
-        (Ok(()), Some(shared), Some(rm_args), Some(libos_args)) => {
-            Ok(R620QueueDma { shared, rm_args, libos_args })
-        }
-        (result, shared, rm_args, libos_args) => {
-            for buffer in [libos_args, rm_args, shared].into_iter().flatten() {
-                buffer.release(dma);
-            }
-            Err(result.err().unwrap_or(-5))
-        }
-    }
+    result
 }
 
 struct KernelSequencerHost<'a> {
@@ -1673,7 +1736,8 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     };
 
     if abi == GspAbiVersion::R620 {
-        prepare_r620_firmware_dma(lease, boot_id, loaded.bytes())?;
+        let prepared = prepare_r620_firmware_dma(lease, boot_id, loaded.bytes())?;
+        unsafe { R620PreparedDma::close_unpublished(prepared) }?;
         return Err(-95);
     }
 
