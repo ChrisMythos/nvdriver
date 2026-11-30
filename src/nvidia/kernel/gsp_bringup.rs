@@ -45,7 +45,7 @@ use nv_rs_core::{
             RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, UNLOADING_GUEST_DRIVER_V1_BYTES,
         },
         gsp_sequencer::SequencerHost,
-        gsp_transport::{self, GspBootConfig, R620BootQueues, RingIndices, PRIMARY_QUEUE_ID},
+        gsp_transport::{self, GspBootConfig, R620BootQueues, R620QueueMemory, RingIndices, PRIMARY_QUEUE_ID},
         registers::RegisterIo,
     },
 };
@@ -749,6 +749,88 @@ impl R620QueueDma {
     }
 }
 
+/// Coherent Linux backing for the R620 queues. The transport serializes
+/// access and uses the hardware cursors to establish slot ownership.
+struct LinuxR620Queue<'a> {
+    dma: &'a mut LinuxDma,
+    buffer: &'a DmaBuffer,
+}
+
+impl R620QueueMemory for LinuxR620Queue<'_> {
+    fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<(), NvStatus> {
+        let end = offset.checked_add(out.len()).ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if offset < R620BootQueues::STATUS_OFFSET || end > R620BootQueues::DMA_BYTES {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.dma
+            .sync_for_cpu(&self.buffer.backing, &self.buffer.mapping, offset as u64, out.len() as u64)
+            .map_err(|_| NvStatus(0xffff))?;
+        // The firmware may still be publishing the status header. Read its
+        // words separately. The linker validates the resulting snapshot.
+        if offset == R620BootQueues::STATUS_OFFSET && out.len() == 32 {
+            for (index, word) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *word = unsafe {
+                    self.dma.read_shared_word(
+                        &self.buffer.backing,
+                        &self.buffer.mapping,
+                        (offset + index * 4) as u64,
+                    )
+                }
+                .map_err(|_| NvStatus(0xffff))?
+                .to_le_bytes();
+            }
+            return Ok(());
+        }
+        // Other reads cover firmware-published entries owned by the host.
+        unsafe { self.dma.read_backing(&self.buffer.backing, offset as u64, out) }
+            .map_err(|_| NvStatus(0xffff))
+    }
+
+    fn write(&mut self, offset: usize, source: &[u8]) -> Result<(), NvStatus> {
+        let end = offset.checked_add(source.len()).ok_or(NvStatus::INVALID_ARGUMENT)?;
+        let command = offset >= R620BootQueues::COMMAND_OFFSET + R620BootQueues::PAGE_BYTES
+            && end <= R620BootQueues::STATUS_OFFSET;
+        let status_magic = offset >= R620BootQueues::STATUS_OFFSET + 32
+            && end <= R620BootQueues::DMA_BYTES
+            && source == nv_rs_core::gpu::gsp_rpc::MCTP_MAGIC_SEEN.to_le_bytes();
+        if !command && !status_magic {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        unsafe { self.dma.write_backing(&self.buffer.backing, offset as u64, source) }
+            .map_err(|_| NvStatus(0xffff))?;
+        self.dma
+            .sync_for_device(&self.buffer.backing, &self.buffer.mapping, offset as u64, source.len() as u64)
+            .map_err(|_| NvStatus(0xffff))
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn test_r620_queue_dma(pci: *mut c_void) -> Result<(), i32> {
+    let mut dma = LinuxDma::from_owned_pci(pci, 32).map_err(|err| err.0)?;
+    let mut queues = R620QueueDma { shared: None, rm_args: None, libos_args: None };
+    let result = stage_r620_queue_dma(&mut dma, &mut queues).and_then(|()| {
+        let shared = queues.shared.as_ref().ok_or(-5)?;
+        let mut queue = LinuxR620Queue { dma: &mut dma, buffer: shared };
+        let mut status = [0xff; 32];
+        queue.read(R620BootQueues::STATUS_OFFSET, &mut status).map_err(status_errno)?;
+        if status.iter().any(|&byte| byte != 0) {
+            return Err(-5);
+        }
+        let command_offset = R620BootQueues::COMMAND_OFFSET + R620BootQueues::PAGE_BYTES;
+        let command = 0x4d43_5450u32.to_le_bytes();
+        queue.write(command_offset, &command).map_err(status_errno)?;
+        let mut observed = [0; 4];
+        dma.read_backing(&shared.backing, command_offset as u64, &mut observed).map_err(|err| err.0)?;
+        if observed != command {
+            return Err(-5);
+        }
+        Ok(())
+    });
+    queues.release(&mut dma);
+    let close = dma.close_in_place().map_err(|err| err.0);
+    result.and(close)
+}
+
 /// Stage the CPU-owned queue header and cold-boot argument records. This
 /// preflight never publishes queue addresses or advances a hardware pointer.
 #[inline(never)]
@@ -794,7 +876,14 @@ fn stage_r620_queue_dma(dma: &mut LinuxDma, queues: &mut R620QueueDma) -> Result
         }
         dma.flush_backing(&shared.backing).map_err(|err| err.0)?;
         dma.flush_backing(&rm_args.backing).map_err(|err| err.0)?;
-        dma.flush_backing(&libos_args.backing).map_err(|err| err.0)
+        dma.flush_backing(&libos_args.backing).map_err(|err| err.0)?;
+        let mut status = [0xff; 32];
+        let mut queue = LinuxR620Queue { dma, buffer: shared };
+        queue.read(R620BootQueues::STATUS_OFFSET, &mut status).map_err(status_errno)?;
+        if status.iter().any(|&byte| byte != 0) {
+            return Err(-5);
+        }
+        Ok(())
     })();
     let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
     result

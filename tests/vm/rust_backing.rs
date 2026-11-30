@@ -96,6 +96,11 @@ use nv_rs_core::{
 use page_tables::UnpublishedRoot;
 type Root = UnpublishedRoot<8>;
 #[no_mangle]
+pub unsafe extern "C" fn vm_r620_queue_dma(pci: *mut c_void) -> i32 {
+    gsp_bringup::test_r620_queue_dma(pci).err().unwrap_or(0)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn vm_native_memory(lease: *const gpu::GpuLease, pci: *mut c_void) -> i32 {
     small_vm_test::run(&*lease, pci)
 }
