@@ -179,6 +179,7 @@ pub struct AdaBootDescriptor {
     pub bootloader_size: u32,
     pub params_offset: u32,
     pub params_size: u32,
+    pub app_version: u32,
     pub manifest_offset: u32,
     pub monitor_data_offset: u32,
     pub monitor_code_offset: u32,
@@ -213,6 +214,7 @@ impl AdaBootDescriptor {
             bootloader_size,
             params_offset,
             params_size,
+            app_version: u32_le(desc, 28),
             manifest_offset,
             monitor_data_offset,
             monitor_code_offset,
@@ -548,8 +550,8 @@ mod tests {
     fn ada_boot_descriptor_validates_the_production_image_ranges() {
         let mut raw = [0; 84];
         let fields: [u32; 21] = [
-            5, 32768, 2176, 34944, 16, 0, 0, 0, 0, 2048, 2048, 16384, 18432, 10496, 1, 0, 0, 0, 0,
-            36864, 0,
+            5, 32768, 2176, 34944, 16, 0, 0, 0x1234, 0, 2048, 2048, 16384, 18432, 10496, 1, 0, 0,
+            0, 0, 36864, 0,
         ];
         for (value, out) in fields.into_iter().zip(raw.as_chunks_mut::<4>().0) {
             *out = value.to_le_bytes();
@@ -558,6 +560,7 @@ mod tests {
         let desc = AdaBootDescriptor::parse(&raw, &image).unwrap();
         assert_eq!(desc.bootloader_offset, 32768);
         assert_eq!(desc.params_offset, 34944);
+        assert_eq!(desc.app_version, 0x1234);
         assert_eq!(desc.manifest_offset, 0);
         assert_eq!(desc.monitor_data_offset, 2048);
         assert_eq!(desc.monitor_code_offset, 18432);
