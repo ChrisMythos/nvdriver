@@ -103,6 +103,11 @@ pub unsafe extern "C" fn vm_r620_queue_dma(lease: *const gpu::GpuLease) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn vm_r620_publish_identity(pci: *mut c_void) -> i32 {
+    unsafe { gsp_bringup::test_r620_publish_identity(pci) }.err().unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn vm_native_memory(lease: *const gpu::GpuLease, pci: *mut c_void) -> i32 {
     unsafe {
         small_vm_test::run(&*lease, pci)

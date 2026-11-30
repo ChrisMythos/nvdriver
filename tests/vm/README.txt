@@ -160,14 +160,16 @@ and tools/vm/build_initramfs.sh, run:
 
   python3 tools/vm/run_nvml_guest.py
   python3 tools/vm/run_nvml_guest.py --iommu
+  python3 tools/vm/run_nvml_guest.py --ada
 
 The test uses nvidia-smi 620.73.04 and its NVML library from the local Arch
 installation. A temporary initramfs layer supplies those files to QEMU and
 sets up the AUR package's device aliases and video-group permissions. The
 test runs nvidia-smi as an unprivileged member of video. The checks cover device
-enumeration, consistent name and UUID, the EDU PCI address, the R620 versions
-in the default summary, and clean module unload. Serial logs are saved in
-target/vm/nvml-serial.log and target/vm/nvml-iommu-serial.log. The test proves
-these userspace calls against the EDU fixture. GPU firmware, physical Ada
-initialization, the values of telemetry fields, and CUDA execution are
-outside the assertions.
+enumeration, name, UUID, PCI address, the R620 versions and clean module unload.
+The Ada variant requires the model and UUID supplied by the modeled GSP_INIT
+response. It currently fails while NVML asks for GPU and CPU time correlation
+(0x20800406). The guest uses real Linux DMA buffers for the modeled firmware
+exchange. Serial logs are saved as target/vm/nvml*-serial.log. Physical
+firmware execution, hardware initialization, telemetry values and CUDA
+execution are outside the assertions.

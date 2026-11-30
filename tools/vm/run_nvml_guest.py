@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "target/vm"
 VERSION = "620.73.04"
 EDU_BDF = "00000000:00:01.0"
-UUID = r"GPU-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
+MODEL = "NVIDIA GeForce RTX 4060 Laptop GPU"
+UUID = "GPU-a5a5a5a5-a5a5-a5a5-a5a5-a5a5a5a5a5a5"
 
 INIT = """#!/bin/busybox sh
 set -eu
@@ -25,7 +26,7 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 export LC_ALL=C LD_LIBRARY_PATH=/usr/lib
-insmod /test.ko runtime_engines=1 rm_api=620 irq_allowed=2 \
+insmod /test.ko runtime_engines=1 rm_api=620 @ADA_OPTION@ irq_allowed=2 \
     NVreg_EnableMSI=0 NVreg_RegistryDwords=EnableMSI=1
 mkdir -p /dev/char
 ln -s /dev/nvidia-rs-rmapi-ctl /dev/nvidiactl
@@ -56,7 +57,7 @@ dmesg
 """
 
 
-def build_initramfs(scratch):
+def build_initramfs(scratch, ada):
     # Extend the base initramfs with a second archive. Keep the locally
     # installed NVIDIA binaries out of the normal guest image and the repo.
     smi = Path("/usr/bin/nvidia-smi")
@@ -82,7 +83,7 @@ def build_initramfs(scratch):
                 shutil.copy2(source, overlay / "usr/lib" / soname)
 
     init = overlay / "nvml-init"
-    init.write_text(INIT)
+    init.write_text(INIT.replace("@ADA_OPTION@", "nvml_ada_fixture=1" if ada else ""))
     init.chmod(0o755)
     files = b"".join(
         bytes(path.relative_to(overlay)) + b"\0" for path in sorted(overlay.rglob("*"))
@@ -100,7 +101,7 @@ def build_initramfs(scratch):
     return image
 
 
-def validate(serial, iommu):
+def validate(serial, iommu, ada):
     errors = []
     outputs = {}
     for check in ("list", "identity", "summary"):
@@ -111,9 +112,16 @@ def validate(serial, iommu):
             errors.append(f"{check}: missing successful nvidia-smi result")
         else:
             outputs[check] = matches[0][0].strip()
-    listing = re.fullmatch(rf"GPU 0: (.+) \(UUID: ({UUID})\)", outputs.get("list", ""))
-    if not listing or outputs.get("identity") != f"{listing[1]}, {listing[2]}, {EDU_BDF}":
-        errors.append("expected a consistent GPU name, UUID and EDU PCI address")
+    if ada:
+        if outputs.get("list") != f"GPU 0: {MODEL} (UUID: {UUID})":
+            errors.append("device list did not show the name and UUID from GSP_INIT")
+        if outputs.get("identity") != f"{MODEL}, {UUID}, {EDU_BDF}":
+            errors.append("expected the GSP_INIT identity and EDU PCI address")
+    else:
+        uuid_pattern = r"GPU-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
+        listing = re.fullmatch(rf"GPU 0: (.+) \(UUID: ({uuid_pattern})\)", outputs.get("list", ""))
+        if not listing or outputs.get("identity") != f"{listing[1]}, {listing[2]}, {EDU_BDF}":
+            errors.append("expected a consistent GPU name, UUID and EDU PCI address")
     summary = outputs.get("summary", "")
     versions = rf"NVIDIA-SMI {re.escape(VERSION)}\s+KMD Version: {re.escape(VERSION)}\s"
     if not re.search(versions, summary) or EDU_BDF not in summary:
@@ -135,10 +143,12 @@ def validate(serial, iommu):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iommu", action="store_true", help="enable strict Intel IOMMU")
+    parser.add_argument("--ada", action="store_true", help="start the modeled R620 Ada GSP session")
     args = parser.parse_args()
-    log = OUTPUT / ("nvml-iommu-serial.log" if args.iommu else "nvml-serial.log")
+    suffix = ("-ada" if args.ada else "") + ("-iommu" if args.iommu else "")
+    log = OUTPUT / f"nvml{suffix}-serial.log"
     with tempfile.TemporaryDirectory(prefix="nvml-", dir=OUTPUT) as scratch:
-        image = build_initramfs(Path(scratch))
+        image = build_initramfs(Path(scratch), args.ada)
         kernel_args = "console=ttyS0 loglevel=3 rdinit=/nvml-init panic=-1 nokaslr"
         command = [
             "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host",
@@ -156,7 +166,7 @@ def main():
                 result = subprocess.run(command, stdout=serial, stderr=subprocess.STDOUT, timeout=90)
             except subprocess.TimeoutExpired:
                 raise SystemExit(f"QEMU timed out. See {log}") from None
-    errors = validate(log.read_text(errors="replace"), args.iommu)
+    errors = validate(log.read_text(errors="replace"), args.iommu, args.ada)
     if result.returncode:
         errors.append(f"QEMU exited with status {result.returncode}")
     if errors:

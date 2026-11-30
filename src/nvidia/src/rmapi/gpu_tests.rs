@@ -1518,7 +1518,12 @@ fn nvml_client_escapes_and_rm_controls() {
     let ctrl = |node: &mut Node, cmd: u32, buf: &mut [u8]| -> u32 {
         let mut req = [0u8; 0x20];
         req[0..4].copy_from_slice(&h_client.to_le_bytes());
-        req[4..8].copy_from_slice(&h_sub.to_le_bytes());
+        let object = if cmd == CMD_VIRTUALIZATION_MODE {
+            h_dev
+        } else {
+            h_sub
+        };
+        req[4..8].copy_from_slice(&object.to_le_bytes());
         req[8..12].copy_from_slice(&cmd.to_le_bytes());
         req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
         req[24..28].copy_from_slice(&(buf.len() as u32).to_le_bytes());
@@ -1576,6 +1581,23 @@ fn nvml_client_escapes_and_rm_controls() {
     let mut pci_v1 = [0; 16];
     assert_eq!(ctrl(&mut node, CMD_PCI_INFO, &mut pci_v1), 0);
     assert_eq!(pci_v1, pci_v2[..16]);
+
+    let original_boot0 = node.gpus.facts_mut(gpu_id).unwrap().boot0;
+    node.gpus.facts_mut(gpu_id).unwrap().boot0 = 0x1970_00a1;
+    let mut mode = [0xa5; 8];
+    assert_eq!(ctrl(&mut node, CMD_VIRTUALIZATION_MODE, &mut mode), 0);
+    assert_eq!(word(&mode, 0), 0);
+    assert_eq!(ctrl(&mut node, CMD_GPU_NAME_STRING, &mut r620_name), 0);
+    assert_eq!(&r620_name[4..28], b"NVIDIA GeForce RTX 4060\0");
+    assert_eq!(ctrl(&mut node, CMD_GPU_GID_INFO, &mut gid), 0);
+    assert_eq!(&gid[12..28], &firmware_gid);
+    assert_eq!(ctrl(&mut node, CMD_PCI_INFO_V2, &mut pci_v2), 0);
+    let mut ada_perr = [0; 76];
+    assert_eq!(
+        ctrl(&mut node, CMD_BUS_GET_PCIE_ERROR_COUNTERS, &mut ada_perr),
+        status::NOT_SUPPORTED.0
+    );
+    node.gpus.facts_mut(gpu_id).unwrap().boot0 = original_boot0;
 
     // 0x208001b2 live GPU -> OK + 0 (NONE)
     let mut rec = [0xa5u8; 4];

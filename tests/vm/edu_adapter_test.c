@@ -28,6 +28,7 @@
 extern size_t vm_rust_backing_size(void);
 extern size_t vm_rust_backing_align(void);
 extern int vm_r620_queue_dma(void *lease);
+extern int vm_r620_publish_identity(struct nv_rs_pci *pci);
 extern int vm_rust_backing(struct nv_rs_pci *, void *, size_t);
 extern size_t vm_gpu_lease_size(void);
 extern int vm_gpu_lease_acquire(void *, void *);
@@ -333,6 +334,13 @@ static struct pci_driver driver={.name="nvidia_rs",.id_table=ids,.probe=probe,.r
  * function stands for the one GPU the driver has bound. Registered after the adapter tests
  * have passed and removed before the driver goes away. */
 static struct pci_dev *rmapi_gpu;
+static struct nv_rs_gpu_owner *rmapi_ada_owner;
+static bool nvml_ada_fixture;
+module_param(nvml_ada_fixture, bool, 0400);
+static const struct nv_rs_probe_info rmapi_ada_info = {
+    .vendor = 0x10de, .device = 0x28a0, .subvendor = 0x10de,
+    .boot0 = 0x197000a1, .boot42 = 0x19700000,
+};
 /* Fixture register reader: the EDU function has no GPU registers. It answers the two words
  * the first open of the device node reads with the values the physical transcript of a V100
  * shows (Jtag 0x1373a0 = 0xa, display fuse 0x21c04 = 1) and counts the reads. */
@@ -357,19 +365,89 @@ static int rmapi_read32(void *cookie,u64 offset,u32 *value)
  if(offset==0x20400){*value=30<<8;return 0;}
  return -ERANGE;
 }
+static int rmapi_prepare_ada(struct nv_rs_pci **pci)
+{
+    int error = nv_rs_gpu_owner_queue_init();
+
+    if (error)
+        return error;
+    error = nv_rs_pci_open(rmapi_gpu, pci);
+    if (error)
+        goto destroy_queue;
+    error = nv_rs_gpu_owner_create(*pci, &rmapi_ada_info, &rmapi_ada_owner);
+    if (error) {
+        nv_rs_pci_put(*pci);
+        goto destroy_queue;
+    }
+    error = vm_r620_publish_identity(*pci);
+    if (!error)
+        return 0;
+    nv_rs_gpu_owner_remove(rmapi_ada_owner);
+    rmapi_ada_owner = NULL;
+destroy_queue:
+    nv_rs_gpu_owner_queue_destroy();
+    return error;
+}
+
+static void rmapi_retire_ada(void)
+{
+    if (rmapi_ada_owner) {
+        nv_rs_gpu_owner_remove(rmapi_ada_owner);
+        rmapi_ada_owner = NULL;
+        nv_rs_gpu_owner_queue_destroy();
+    }
+}
+
 static int rmapi_start(void)
 {
- int e=nv_rs_rmapi_node_init();
- if(e)return e;
- rmapi_gpu=pci_get_device(0x1234,0x11e8,NULL);
- if(!rmapi_gpu){nv_rs_rmapi_node_exit();return -ENODEV;}
- e=nv_rs_rmapi_node_gpu_add(rmapi_gpu,0x140000a1);
- if(e!=0){pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e<0?e:-EINVAL;}
- e=nv_rs_rmapi_node_gpu_reader(rmapi_gpu,rmapi_read32,NULL,NULL);
- if(e){nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e;}
- return 0;
+    struct nv_rs_pci *pci = NULL;
+    int error = nv_rs_rmapi_node_init();
+
+    if (error)
+        return error;
+    rmapi_gpu = pci_get_device(0x1234, 0x11e8, NULL);
+    if (!rmapi_gpu) {
+        error = -ENODEV;
+        goto exit_node;
+    }
+    if (nvml_ada_fixture) {
+        error = rmapi_prepare_ada(&pci);
+        if (error)
+            goto put_device;
+    }
+    error = nv_rs_rmapi_node_gpu_add(rmapi_gpu,
+                    nvml_ada_fixture ? rmapi_ada_info.boot0 : 0x140000a1);
+    if (error < 0)
+        goto retire_ada;
+    if (error != 0) {
+        error = -EINVAL;
+        goto remove_node;
+    }
+    error = nv_rs_rmapi_node_gpu_reader(rmapi_gpu, rmapi_read32, NULL, pci);
+    if (!error)
+        return 0;
+remove_node:
+    nv_rs_rmapi_node_gpu_remove(rmapi_gpu);
+retire_ada:
+    rmapi_retire_ada();
+put_device:
+    pci_dev_put(rmapi_gpu);
+    rmapi_gpu = NULL;
+exit_node:
+    nv_rs_rmapi_node_exit();
+    return error;
 }
-static void rmapi_stop(void){if(!rmapi_gpu)return;nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();}
+
+static void rmapi_stop(void)
+{
+    if (!rmapi_gpu)
+        return;
+    nv_rs_rmapi_node_gpu_remove(rmapi_gpu);
+    rmapi_retire_ada();
+    pci_dev_put(rmapi_gpu);
+    rmapi_gpu = NULL;
+    nv_rs_rmapi_node_exit();
+}
 static int __init start(void){int e=nv_rs_event_workqueue_init();if(e)return e;e=vm_software_manager_init();if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}e=pci_register_driver(&driver);if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}if(!passed){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return -ENODEV;}e=rmapi_start();if(e){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}return 0;}
 static void __exit stop(void){rmapi_stop();pci_unregister_driver(&driver);nv_rs_event_workqueue_destroy();WARN_ON(vm_software_manager_shutdown());}
 module_init(start);module_exit(stop);MODULE_LICENSE("GPL");MODULE_DESCRIPTION("Guest-only PCI/DMA/IRQ adapter validation on QEMU EDU");

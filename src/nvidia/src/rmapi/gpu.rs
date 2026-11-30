@@ -5209,8 +5209,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             return status::INVALID_STATE;
         };
         if !gpu.is_gv100() {
-            // The bodies below were established for a GV100 only.
-            return status::NOT_SUPPORTED;
+            let [architecture, _, _] = gpu.arch();
+            let ada = crate::gpu::chip_arch::ArchFamily::from_boot42_arch(architecture >> 4)
+                == Some(crate::gpu::chip_arch::ArchFamily::Ada);
+            if !ada || gpu.r620_identity.name().is_none() || gpu.r620_identity.gid().is_none() {
+                return status::NOT_SUPPORTED;
+            }
+            // Only controls backed by PCI probe facts or a running R620
+            // GSP session are shared with Ada. The GV100 engine handlers below
+            // require their own hardware state and stay behind this boundary.
+            match method.id {
+                CMD_VIRTUALIZATION_MODE | CMD_GPU_NAME_STRING | CMD_PCI_INFO | CMD_PCI_INFO_V2 => {}
+                CMD_GPU_GID_INFO if get(params, 4) == 2 => {}
+                _ => return status::NOT_SUPPORTED,
+            }
         }
         match method.id {
             // One GPU per device: this driver builds no multi-GPU devices.

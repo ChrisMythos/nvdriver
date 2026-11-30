@@ -1253,18 +1253,51 @@ impl R620QueueMemory for LinuxR620Queue<'_> {
 }
 
 #[cfg(nv_rs_edu_guest)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuestAdaRun {
+    DmaFailure,
+    SuspendDoorbellFailure,
+    SuspendTimeout,
+    PublishIdentity,
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn guest_r620_pci_info(pci: *mut c_void, info: &mut LinuxGspPciInfo) -> Result<(), i32> {
+    let status = unsafe { nv_rs_pci_gsp_info(pci, info) };
+    if status != 0 || info.pci_identity[0] != 0x11e8_1234 || info.bars[0] == 0
+        || info.host_page_bytes != 4096 || info.max_user_va < (1 << 32)
+    {
+        return Err(-5);
+    }
+    Ok(())
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn test_r620_publish_identity(pci: *mut c_void) -> Result<(), i32> {
+    let lease = unsafe { crate::gpu_registry::acquire_pci(pci) }?;
+    let mut info = LinuxGspPciInfo::default();
+    guest_r620_pci_info(pci, &mut info)?;
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    let mut owner = R620PreparedDma::allocate(pci)?;
+    attach_r620_owner(&lease, &mut guard, owner)?;
+    let result = test_r620_init_exchange(
+        unsafe { owner.as_mut() }, &info, GuestAdaRun::PublishIdentity,
+    );
+    // Firmware MMIO is modeled by a private register adapter. The EDU device
+    // never learns these physical addresses and can never consume the buffers.
+    unsafe { owner.as_mut() }.dma_exposed = false;
+    result
+}
+
+#[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn test_r620_queue_dma(lease: &GpuLease) -> Result<(), i32> {
     unsafe {
         let pci = lease.pci_token();
         let mut pci_info = LinuxGspPciInfo::default();
-        let status = nv_rs_pci_gsp_info(pci, &mut pci_info);
-        if status != 0 || pci_info.pci_identity[0] != 0x11e8_1234 || pci_info.bars[0] == 0
-            || pci_info.host_page_bytes != 4096 || pci_info.max_user_va < (1 << 32)
-        {
-            return Err(-5);
-        }
+        guest_r620_pci_info(pci, &mut pci_info)?;
         let mut guard = lease.lock_register_io()?;
-        for (fail_after_dma, fail_suspend_doorbell) in [(true, false), (false, true), (false, false)] {
+        for run in [GuestAdaRun::DmaFailure, GuestAdaRun::SuspendDoorbellFailure, GuestAdaRun::SuspendTimeout] {
+            let fail_after_dma = run == GuestAdaRun::DmaFailure;
             let prepared = R620PreparedDma::allocate(pci)?;
             attach_r620_owner(lease, &mut guard, prepared)?;
             let stored = lease.software_allocation(&mut guard, &R620_OWNER_OPS)?
@@ -1273,7 +1306,7 @@ pub(crate) unsafe fn test_r620_queue_dma(lease: &GpuLease) -> Result<(), i32> {
                 return Err(-5);
             }
             let result = test_r620_init_exchange(
-                &mut *stored.as_ptr(), &pci_info, fail_after_dma, fail_suspend_doorbell,
+                &mut *stored.as_ptr(), &pci_info, run,
             );
             let close = lease.close_software(&mut guard, &R620_OWNER_OPS);
             if close != Err(-16) {
@@ -1388,8 +1421,7 @@ fn stage_guest_scrubber_asset(owner: &mut R620PreparedDma) -> Result<(), i32> {
 fn test_r620_init_exchange(
     owner: &mut R620PreparedDma,
     pci_info: &LinuxGspPciInfo,
-    fail_after_dma: bool,
-    fail_suspend_doorbell: bool,
+    run: GuestAdaRun,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::{
         gsp_rpc::{
@@ -1488,6 +1520,9 @@ fn test_r620_init_exchange(
     const CHIP_ID: u32 = 0x197;
     const POLL_LIMIT: u32 = 2;
     const FRAME_BYTES: usize = 16 * MSG_PAGE_BYTES;
+    const NAME: &[u8] = b"NVIDIA GeForce RTX 4060 Laptop GPU";
+    const NAME_BYTES: usize = NAME.len() + 1;
+    const GID: [u8; 16] = [0xa5; 16];
     let scratch = NonNull::new(
         unsafe { nv_rs_clock_store_alloc(FRAME_BYTES) }.cast::<u8>(),
     ).ok_or(-12)?;
@@ -1507,15 +1542,16 @@ fn test_r620_init_exchange(
         let status_slot = status + MSG_PAGE_BYTES as u64;
         unsafe { owner.dma.write_backing(&shared.backing, status, &frame[..32]) }
             .map_err(|err| err.0)?;
-        const GID: [u8; 16] = [0xa5; 16];
-        let mut response = [0u8; 56];
-        for (word, value) in response.as_chunks_mut::<8>().0.iter_mut().zip([
-            0x1_2000_1010u64, 8 << 30, 0x4_3000_2000,
-            u64::from_le_bytes(*b"Ada\0\0\0\0\0"),
-            0x10_3000_2002, u64::from_le_bytes([0xa5; 8]), u64::from_le_bytes([0xa5; 8]),
-        ]) {
-            *word = value.to_le_bytes();
+        const GID_OFFSET: usize = 24 + NAME_BYTES.next_multiple_of(8);
+        let mut response = [0u8; GID_OFFSET + 24];
+        response[..8].copy_from_slice(&0x1_2000_1010u64.to_le_bytes());
+        response[8..16].copy_from_slice(&(8u64 << 30).to_le_bytes());
+        response[16..24].copy_from_slice(&((NAME_BYTES as u64) << 32 | 0x3000_2000).to_le_bytes());
+        for (dst, &src) in response[24..].iter_mut().zip(NAME) {
+            *dst = core::hint::black_box(src);
         }
+        response[GID_OFFSET..GID_OFFSET + 8].copy_from_slice(&0x10_3000_2002u64.to_le_bytes());
+        response[GID_OFFSET + 8..].copy_from_slice(&GID);
         let response_len = pack_gmcapi_620(
             frame,
             GmcApiHeader::response(gmcapi_cmd::GSP_INIT, response.len() as u32, 17, 0),
@@ -1527,15 +1563,15 @@ fn test_r620_init_exchange(
         let mut regs = FirmwareRegisters {
             state: 0,
             scrubber_started: false,
-            fail_after_dma,
-            fail_suspend_doorbell,
+            fail_after_dma: run == GuestAdaRun::DmaFailure,
+            fail_suspend_doorbell: run == GuestAdaRun::SuspendDoorbellFailure,
             gsp_reset: 0,
             sec2_reset: 0,
             libos: owner.queues.libos_args.as_ref().ok_or(-5)?.mapping.address,
             wpr: owner.wpr.as_ref().ok_or(-5)?.mapping.address,
         };
         let boot = owner.start_ada(&mut regs, frame, CHIP_ID, POLL_LIMIT, 17, || Ok(()), |_| false);
-        if fail_after_dma {
+        if run == GuestAdaRun::DmaFailure {
             if !matches!(boot, Err(-5)) || !regs.scrubber_started || !owner.dma_exposed {
                 return Err(-5);
             }
@@ -1611,7 +1647,10 @@ fn test_r620_init_exchange(
         if !dispatched || header != response || !matches_payload(&frame[received..received + received_bytes]) {
             return Err(-5);
         }
-        let stop_error = if fail_suspend_doorbell { -5 } else { -110 };
+        if run == GuestAdaRun::PublishIdentity {
+            return Ok(());
+        }
+        let stop_error = if run == GuestAdaRun::SuspendDoorbellFailure { -5 } else { -110 };
         if owner.stop_ada(&mut regs, frame, 19, |_, _, _, _| Ok(()), || false) != Err(stop_error)
             || owner.stop_phase != AdaStopPhase::SuspendIssued
             || !owner.dma_exposed
@@ -1639,8 +1678,13 @@ fn test_r620_init_exchange(
         if regs.state != 13 || owner.stop_phase != AdaStopPhase::Stopped || !owner.dma_exposed {
             return Err(-5);
         }
-        if owner.identity.name() != Some(b"Ada") || owner.identity.gid() != Some(GID)
-        {
+        let name_matches = owner.identity.name().is_some_and(|name| {
+            name.len() == NAME.len()
+                && name.iter().zip(NAME).all(|(&actual, &expected)| {
+                    core::hint::black_box(actual) == expected
+                })
+        });
+        if !name_matches || owner.identity.gid() != Some(GID) {
             return Err(-5);
         }
         if owner.stop_ada(&mut regs, frame, 19, |_, _, _, _| Err(NvStatus::INVALID_ARGUMENT), || false).is_err() {
