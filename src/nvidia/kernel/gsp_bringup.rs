@@ -31,12 +31,13 @@ use nv_rs_core::{
         chip_arch::{ArchFamily, BootId},
         fwsec_vbios::{capture_ada_fwsec, AdaFwsecDma, FwsecCommand, FwsecPrepareError, ADA_PROM_BYTES},
         gsp_boot::{
-            init_ada_r620_wpr, read_ada_framebuffer_bounds, read_ada_vga_workspace, AdaWprFirmware,
+            init_ada_r620_wpr, read_ada_framebuffer_bounds, read_ada_vga_workspace, AdaBootWait,
+            AdaColdBoot, AdaWprFirmware,
             AdaWprPolicy, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout,
             LibosMemoryRegionInitArgument, LibosMemoryRegionKind, LibosMemoryRegionLoc,
         },
         gsp_image,
-        gsp_info::{R620PciInfo, R620SystemInfo},
+        gsp_info::{R620PciInfo, R620StaticInfo, R620SystemInfo},
         gsp_rpc::{
             event, func, ContinuationAssembler, DupObjectPayload, FreePayload, GspAbiVersion,
             GspPostNocatRecord, MapMemoryDmaPayload, RmAllocHeader, RmControlHeader,
@@ -46,7 +47,10 @@ use nv_rs_core::{
             RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, UNLOADING_GUEST_DRIVER_V1_BYTES,
         },
         gsp_sequencer::SequencerHost,
-        gsp_transport::{self, GspBootConfig, R620BootQueues, R620QueueMemory, RingIndices, PRIMARY_QUEUE_ID},
+        gsp_transport::{
+            self, GspBootConfig, R620BootQueues, R620LinkedQueues, R620QueueMemory, RingIndices,
+            PRIMARY_QUEUE_ID,
+        },
         registers::RegisterIo,
     },
 };
@@ -296,9 +300,10 @@ impl DmaBuffer {
     }
 }
 
-/// All allocations before the first device DMA address is published.
+/// Owns the R620 allocations across preflight and Ada startup.
 struct R620PreparedDma {
     dma: LinuxDma,
+    dma_exposed: bool,
     image: [mem::MaybeUninit<DmaBuffer>; GSP_IMAGE_DMA_SEGMENTS],
     image_count: usize,
     radix3: Option<DmaBuffer>,
@@ -333,6 +338,7 @@ impl R620PreparedDma {
         // Initialize in place to keep the ownership record off the kernel stack.
         unsafe {
             ptr::addr_of_mut!((*p).dma).write(dma);
+            ptr::addr_of_mut!((*p).dma_exposed).write(false);
             ptr::addr_of_mut!((*p).image_count).write(0);
             ptr::addr_of_mut!((*p).radix3).write(None);
             ptr::addr_of_mut!((*p).signature).write(None);
@@ -356,9 +362,19 @@ impl R620PreparedDma {
         Ok(raw)
     }
 
-    /// Consume this record while the GPU cannot access its allocations.
+    /// Unwind preflight while this record is still entirely CPU-owned.
+    unsafe fn close_unpublished(raw: NonNull<Self>) -> Result<(), i32> {
+        if unsafe { raw.as_ref() }.dma_exposed {
+            return Err(-16);
+        }
+        // This owner has never exposed its DMA mappings.
+        unsafe { Self::close_quiesced(raw) }
+    }
+
+    /// # Safety
+    /// The device must be unable to access any allocation in this record.
     #[inline(never)]
-    unsafe fn close_unpublished(mut raw: NonNull<Self>) -> Result<(), i32> {
+    unsafe fn close_quiesced(mut raw: NonNull<Self>) -> Result<(), i32> {
         unsafe {
             let owner = raw.as_mut();
             let dma = &mut owner.dma;
@@ -393,6 +409,42 @@ impl R620PreparedDma {
             let _ = nv_rs_clock_store_free(raw.as_ptr().cast());
             result
         }
+    }
+
+    #[cfg_attr(not(nv_rs_edu_guest), allow(dead_code))]
+    #[inline(never)]
+    fn start_ada<'out>(
+        &mut self,
+        io: &mut impl RegisterIo,
+        frame: &'out mut [u8],
+        chip_id0: u32,
+        poll_limit: u32,
+        init_sequence: u64,
+        retry: impl Fn(AdaBootWait) -> bool,
+    ) -> Result<(R620LinkedQueues, R620StaticInfo<'out>), i32> {
+        if self.dma_exposed {
+            return Err(-16);
+        }
+        let system_info = self.system_info.get(..self.system_info_bytes).ok_or(-22)?;
+        if system_info.is_empty() || !system_info.len().is_multiple_of(8)
+            || frame.len() < 16 * MSG_PAGE_BYTES
+        {
+            return Err(-22);
+        }
+        let boot = AdaColdBoot {
+            scrubber: Some(&self.scrubber.as_ref().ok_or(-5)?.1),
+            fwsec: self.fwsec_descriptor.as_ref().ok_or(-5)?,
+            booter: &self.sec2[0].as_ref().ok_or(-5)?.1,
+            wpr_meta_dma: self.wpr.as_ref().ok_or(-5)?.mapping.address,
+            libos_args_dma: self.queues.libos_args.as_ref().ok_or(-5)?.mapping.address,
+            chip_id0, app_version: self.app_version, poll_limit, init_sequence,
+        };
+        let mut memory = LinuxR620Queue {
+            dma: &mut self.dma,
+            buffer: self.queues.shared.as_ref().ok_or(-5)?,
+        };
+        boot.execute(io, &mut memory, frame, system_info, || self.dma_exposed = true, retry)
+            .map_err(status_errno)
     }
 }
 
@@ -915,10 +967,19 @@ pub(crate) unsafe fn test_r620_queue_dma(pci: *mut c_void) -> Result<(), i32> {
         {
             return Err(-5);
         }
-        let mut prepared = R620PreparedDma::allocate(pci)?;
-        let result = test_r620_init_exchange(prepared.as_mut(), &pci_info);
-        let close = R620PreparedDma::close_unpublished(prepared);
-        result.and(close)
+        for fail_after_dma in [true, false] {
+            let mut prepared = R620PreparedDma::allocate(pci)?;
+            let result = test_r620_init_exchange(prepared.as_mut(), &pci_info, fail_after_dma);
+            let close = R620PreparedDma::close_unpublished(prepared);
+            if close != Err(-16) {
+                return result.and(close).and(Err(-5));
+            }
+            // The fake register adapter never gives QEMU's PCI device the
+            // firmware DMA addresses, including on the injected failure.
+            let close = R620PreparedDma::close_quiesced(prepared);
+            result.and(close)?;
+        }
+        Ok(())
     }
 }
 
@@ -994,9 +1055,10 @@ fn stage_guest_scrubber_asset(owner: &mut R620PreparedDma) -> Result<(), i32> {
 fn test_r620_init_exchange(
     owner: &mut R620PreparedDma,
     pci_info: &LinuxGspPciInfo,
+    fail_after_dma: bool,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::{
-        gsp_boot::{AdaColdBoot, AdaNormalUnload},
+        gsp_boot::AdaNormalUnload,
         gsp_rpc::{
             gmcapi_cmd, pack_gmcapi_620, pack_message_620, unpack_gmcapi_620, unpack_message_620,
             AllocRootPayload, GmcApiHeader, RpcHeader, ALLOC_ROOT_PAYLOAD_BYTES, NVDM_TYPE_RM_RPC,
@@ -1008,6 +1070,7 @@ fn test_r620_init_exchange(
     struct FirmwareRegisters {
         state: u8,
         scrubber_started: bool,
+        fail_after_dma: bool,
         gsp_reset: u32,
         sec2_reset: u32,
         libos: u64,
@@ -1047,7 +1110,12 @@ fn test_r620_init_exchange(
             match (offset, value, self.state) {
                 (0x1103c0, value, 0 | 1 | 10) => self.gsp_reset = value,
                 (0x8403c0, value, 0 | 3 | 12) => self.sec2_reset = value,
-                (0x840100, 2, 0) if !self.scrubber_started => self.scrubber_started = true,
+                (0x840100, 2, 0) if !self.scrubber_started => {
+                    self.scrubber_started = true;
+                    if self.fail_after_dma {
+                        return Err(NvStatus(0xffff));
+                    }
+                }
                 (0x110100, 2, 0) if self.scrubber_started => self.state = 1,
                 (0x111668, 0x111, 1)
                 | (0x840100, 2, 3) | (0x110080, 0x1234, 4)
@@ -1078,40 +1146,27 @@ fn test_r620_init_exchange(
 
     stage_r620_queue_dma(&mut owner.dma, &mut owner.queues)?;
     stage_guest_ada_images(owner)?;
-    let shared = owner.queues.shared.as_ref().ok_or(-5)?;
-    let dma = &mut owner.dma;
-    let boot = AdaColdBoot {
-        scrubber: Some(&owner.scrubber.as_ref().ok_or(-5)?.1),
-        fwsec: owner.fwsec_descriptor.as_ref().ok_or(-5)?,
-        booter: &owner.sec2[0].as_ref().ok_or(-5)?.1,
-        wpr_meta_dma: owner.wpr.as_ref().ok_or(-5)?.mapping.address,
-        libos_args_dma: owner.queues.libos_args.as_ref().ok_or(-5)?.mapping.address,
-        chip_id0: 0x197,
-        app_version: owner.app_version,
-        poll_limit: 2,
-        init_sequence: 17,
-    };
+    const CHIP_ID: u32 = 0x197;
+    const POLL_LIMIT: u32 = 2;
     const FRAME_BYTES: usize = 16 * MSG_PAGE_BYTES;
-    const SYSTEM_BYTES: usize = 512;
     let scratch = NonNull::new(
-        unsafe { nv_rs_clock_store_alloc(FRAME_BYTES + SYSTEM_BYTES) }.cast::<u8>(),
+        unsafe { nv_rs_clock_store_alloc(FRAME_BYTES) }.cast::<u8>(),
     ).ok_or(-12)?;
-    let bytes = unsafe {
-        core::slice::from_raw_parts_mut(scratch.as_ptr(), FRAME_BYTES + SYSTEM_BYTES)
+    let frame = unsafe {
+        core::slice::from_raw_parts_mut(scratch.as_ptr(), FRAME_BYTES)
     };
-    let (frame, system) = bytes.split_at_mut(FRAME_BYTES);
     let result = (|| {
         let pci = R620PciInfo::from_linux_bars(pci_info.pci_identity, pci_info.bars, 0x100)
             .ok_or(-22)?;
-        let system_bytes = encode_r620_linux_pf(pci, pci_info, system)?;
-        let system = &system[..system_bytes];
+        owner.system_info_bytes = encode_r620_linux_pf(pci, pci_info, &mut owner.system_info)?;
+        let shared = owner.queues.shared.as_ref().ok_or(-5)?;
         let status_header = [2u32, 0x80000, 4096, 127, 4096, 0, 0, 0];
         for (out, value) in frame.as_chunks_mut::<4>().0.iter_mut().zip(status_header) {
             *out = value.to_le_bytes();
         }
         let status = R620BootQueues::STATUS_OFFSET as u64;
         let status_slot = status + MSG_PAGE_BYTES as u64;
-        unsafe { dma.write_backing(&shared.backing, status, &frame[..32]) }
+        unsafe { owner.dma.write_backing(&shared.backing, status, &frame[..32]) }
             .map_err(|err| err.0)?;
         let response: [u8; 16] = [
             0x10, 0x10, 0, 0x20, 1, 0, 0, 0,
@@ -1122,23 +1177,32 @@ fn test_r620_init_exchange(
             GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 16, 17, 0),
             &response,
         ).map_err(|_| -22)?;
-        unsafe { dma.write_backing(&shared.backing, status_slot, &frame[..response_len]) }
+        unsafe { owner.dma.write_backing(&shared.backing, status_slot, &frame[..response_len]) }
             .map_err(|err| err.0)?;
 
         let mut regs = FirmwareRegisters {
             state: 0,
             scrubber_started: false,
+            fail_after_dma,
             gsp_reset: 0,
             sec2_reset: 0,
-            libos: boot.libos_args_dma,
-            wpr: boot.wpr_meta_dma,
+            libos: owner.queues.libos_args.as_ref().ok_or(-5)?.mapping.address,
+            wpr: owner.wpr.as_ref().ok_or(-5)?.mapping.address,
         };
-        let mut memory = LinuxR620Queue { dma, buffer: shared };
-        let (mut queues, info) = boot.execute(&mut regs, &mut memory, frame, system, |_| false)
-            .map_err(status_errno)?;
+        let boot = owner.start_ada(&mut regs, frame, CHIP_ID, POLL_LIMIT, 17, |_| false);
+        if fail_after_dma {
+            if !matches!(boot, Err(-5)) || !regs.scrubber_started || !owner.dma_exposed {
+                return Err(-5);
+            }
+            return Ok(());
+        }
+        let (mut queues, info) = boot?;
         if info.framebuffer_bytes != Some(8 << 30) || regs.state != 8 {
             return Err(-5);
         }
+        let shared = owner.queues.shared.as_ref().ok_or(-5)?;
+        let dma = &mut owner.dma;
+        let system = &owner.system_info[..owner.system_info_bytes];
         let command_slot = (R620BootQueues::COMMAND_OFFSET + MSG_PAGE_BYTES) as u64;
         unsafe { dma.read_backing(&shared.backing, command_slot, &mut frame[..MSG_PAGE_BYTES]) }
             .map_err(|err| err.0)?;
@@ -1214,8 +1278,8 @@ fn test_r620_init_exchange(
         let unload = AdaNormalUnload {
             fwsec_sb: &owner.fwsec_sb.as_ref().ok_or(-5)?.1,
             booter_unload: &owner.sec2[1].as_ref().ok_or(-5)?.1,
-            chip_id0: boot.chip_id0,
-            poll_limit: boot.poll_limit,
+            chip_id0: CHIP_ID,
+            poll_limit: POLL_LIMIT,
         };
         if unload.finish(&mut regs, |_| Ok(false), || false) != Err(NvStatus(0x65)) {
             return Err(-5);
