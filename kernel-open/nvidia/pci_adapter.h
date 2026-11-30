@@ -20,6 +20,10 @@ int nv_rs_pci_bar0_info(struct nv_rs_pci *,u64 *mapped,u64 *physical,u64 *bytes)
 struct nv_rs_pci_gsp_info {
     u64 bars[3]; /* Linux PCI resources 0, 1, and 3. */
     u32 pci_identity[3]; /* Device/vendor, subsystem device/vendor, revision. */
+    u32 host_page_bytes;
+    u64 max_user_va;
+    u32 pcie_device_control2;
+    u32 pcie_link_cap;
 };
 int nv_rs_pci_gsp_info(struct nv_rs_pci *pci, struct nv_rs_pci_gsp_info *info);
 /* Caller quiesces engines/IRQs first; leases retain OS resources until drained. */

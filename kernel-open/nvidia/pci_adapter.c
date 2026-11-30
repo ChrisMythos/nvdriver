@@ -16,6 +16,7 @@
 #include <linux/kref.h>
 #include <linux/dma-mapping.h>
 #include <linux/pm_runtime.h>
+#include <linux/sched.h>
 #endif
 #include "pci_adapter.h"
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
@@ -87,6 +88,8 @@ int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes
 int nv_rs_pci_gsp_info(struct nv_rs_pci *p, struct nv_rs_pci_gsp_info *info)
 {
     struct pci_dev *pdev;
+    u16 control;
+    int error = 0;
 
     if (!p || !info)
         return -EINVAL;
@@ -102,8 +105,19 @@ int nv_rs_pci_gsp_info(struct nv_rs_pci *p, struct nv_rs_pci_gsp_info *info)
     info->pci_identity[0] = ((u32)pdev->device << 16) | pdev->vendor;
     info->pci_identity[1] = ((u32)pdev->subsystem_device << 16) | pdev->subsystem_vendor;
     info->pci_identity[2] = pdev->revision;
+    info->host_page_bytes = PAGE_SIZE;
+    info->max_user_va = TASK_SIZE;
+    info->pcie_device_control2 = 0;
+    info->pcie_link_cap = 0;
+    if (pci_is_pcie(pdev)) {
+        if (pcie_capability_read_word(pdev, PCI_EXP_DEVCTL2, &control) ||
+            pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &info->pcie_link_cap))
+            error = -EIO;
+        else
+            info->pcie_device_control2 = control;
+    }
     mutex_unlock(&p->access);
-    return 0;
+    return error;
 }
 /* Temporary access reference for a sleepable adapter operation. The caller
  * pins this PCI owner and drains its operation before removal. A PCI resume

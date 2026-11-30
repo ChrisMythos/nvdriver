@@ -36,7 +36,7 @@ use nv_rs_core::{
             LibosMemoryRegionInitArgument, LibosMemoryRegionKind, LibosMemoryRegionLoc,
         },
         gsp_image,
-        gsp_info::R620PciInfo,
+        gsp_info::{R620PciInfo, R620SystemInfo},
         gsp_rpc::{
             event, func, ContinuationAssembler, DupObjectPayload, FreePayload, GspAbiVersion,
             GspPostNocatRecord, MapMemoryDmaPayload, RmAllocHeader, RmControlHeader,
@@ -101,6 +101,10 @@ pub fn gsp_abi() -> GspAbiVersion {
 struct LinuxGspPciInfo {
     bars: [u64; 3],
     pci_identity: [u32; 3],
+    host_page_bytes: u32,
+    max_user_va: u64,
+    pcie_device_control2: u32,
+    pcie_link_cap: u32,
 }
 
 extern "C" {
@@ -304,7 +308,8 @@ struct R620PreparedDma {
     fwsec_descriptor: Option<AdaFwsecDma>,
     sec2: [Option<(DmaBuffer, gsp_image::AdaSec2Dma)>; 2],
     app_version: u32,
-    pci_info: Option<R620PciInfo>,
+    system_info: [u8; 512],
+    system_info_bytes: usize,
 }
 
 impl R620PreparedDma {
@@ -338,7 +343,8 @@ impl R620PreparedDma {
             sec2.write(None);
             sec2.add(1).write(None);
             ptr::addr_of_mut!((*p).app_version).write(0);
-            ptr::addr_of_mut!((*p).pci_info).write(None);
+            // system_info is a byte array in kvzalloc storage.
+            ptr::addr_of_mut!((*p).system_info_bytes).write(0);
         }
         // Every image element is MaybeUninit. image_count bounds cleanup.
         Ok(raw)
@@ -578,7 +584,7 @@ fn stage_r620_ada_fwsec(
 }
 
 #[inline(never)]
-fn read_r620_pci_info(lease: &GpuLease) -> Result<R620PciInfo, i32> {
+fn encode_r620_linux_system_info(lease: &GpuLease, out: &mut [u8]) -> Result<usize, i32> {
     let identity = lease.pci_identity()?;
     if identity.is_virtfn {
         return Err(-95);
@@ -588,8 +594,30 @@ fn read_r620_pci_info(lease: &GpuLease) -> Result<R620PciInfo, i32> {
     if status != 0 {
         return Err(status);
     }
-    R620PciInfo::from_linux_bars(raw.pci_identity, raw.bars, identity.domain_bus_device())
-        .ok_or(-22)
+    let pci = R620PciInfo::from_linux_bars(raw.pci_identity, raw.bars, identity.domain_bus_device())
+        .ok_or(-22)?;
+    // This is the base PF payload. Optional platform and virtualization
+    // services must supply their own state before those paths can be enabled.
+    let info = R620SystemInfo {
+        pci,
+        pci_config_mirror: [nv_rs_core::gpu::registers::PCFG_BASE, 0x1000],
+        chipset_l1ss: 0,
+        pcie_control_and_link: [0, raw.pcie_device_control2, raw.pcie_link_cap],
+        pcie_atomics: 0,
+        pcie_atomic_completer: 0,
+        console_bytes: 0,
+        max_user_va: raw.max_user_va,
+        host_page_bytes: raw.host_page_bytes,
+        timeout_us: [1_800_000, 4_000_000, 30_000_000],
+        hypervisor_and_virtual_config: [0, 0],
+        vf_count_and_offset: [0, 0],
+        vf_bar_addresses: [0; 3],
+        timer_offset_ns: 0,
+        grid_build_csp: 0,
+        flags: [0, 0, 1 << 8, 0], // Unix default channel interleaving
+        driver_changelist: 0,
+    };
+    info.encode_linux_x86_64(out).map_err(status_errno)
 }
 
 #[inline(never)]
@@ -605,7 +633,7 @@ fn stage_r620_boot_assets(
     stage_r620_queue_dma(dma, &mut owner.queues)?;
     unsafe { nv_rs_bringup_note(pci, NOTE_GSP_QUEUE_DMA, R620BootQueues::PAGE_COUNT as u32) };
     if boot_id.arch_family() == Some(ArchFamily::Ada) {
-        owner.pci_info = Some(read_r620_pci_info(lease)?);
+        owner.system_info_bytes = encode_r620_linux_system_info(lease, &mut owner.system_info)?;
         let (boot, descriptor, boot_bytes) = stage_ada_boot_dma(pci, dma)?;
         let boot = owner.boot.insert(boot);
         owner.app_version = descriptor.app_version;
@@ -835,7 +863,9 @@ impl R620QueueMemory for LinuxR620Queue<'_> {
 pub(crate) unsafe fn test_r620_queue_dma(pci: *mut c_void) -> Result<(), i32> {
     let mut pci_info = LinuxGspPciInfo::default();
     let status = nv_rs_pci_gsp_info(pci, &mut pci_info);
-    if status != 0 || pci_info.pci_identity[0] != 0x11e8_1234 || pci_info.bars[0] == 0 {
+    if status != 0 || pci_info.pci_identity[0] != 0x11e8_1234 || pci_info.bars[0] == 0
+        || pci_info.host_page_bytes != 4096 || pci_info.max_user_va < (1 << 32)
+    {
         return Err(-5);
     }
     let mut dma = LinuxDma::from_owned_pci(pci, 32).map_err(|err| err.0)?;
