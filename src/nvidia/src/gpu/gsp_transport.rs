@@ -21,6 +21,7 @@ use crate::gpu::gsp_rpc::{
 };
 use crate::gpu::gsp_sequencer::{execute_rpc_sequencer, SequencerHost};
 use crate::gpu::registers::RegisterIo;
+use core::sync::atomic::{fence, Ordering};
 use nv_rs_abi::NvStatus;
 
 /// Default queue index (`0`, primary CPU↔GSP RPC channel).
@@ -97,6 +98,121 @@ impl R620BootQueues {
         out[68..72].copy_from_slice(&(Self::PAGE_COUNT as u32).to_le_bytes());
         out[100..104].copy_from_slice(&gpu_instance.to_le_bytes());
         Some(())
+    }
+}
+
+/// Linked R620 queues. Hardware cursors are monotonic u32 counters. Only
+/// the address of a slot uses modulo, and each direction has its own capacity.
+pub struct R620LinkedQueues {
+    rx_entry_offset: usize,
+    rx_slots: u32,
+    tx_head: u32,
+    tx_tail: u32,
+    rx_head: u32,
+    rx_tail: u32,
+}
+
+impl R620LinkedQueues {
+    const TX_SLOTS: u32 = (R620BootQueues::COMMAND_BYTES / R620BootQueues::PAGE_BYTES - 1) as u32;
+
+    /// Poll the firmware-owned header via an adapter that synchronizes DMA
+    /// before each read. Only a valid header permits writing the status tail.
+    pub fn link(
+        io: &mut impl RegisterIo,
+        mut read_header: impl FnMut(usize, &mut [u8; 32]) -> Result<(), NvStatus>,
+        mut retry: impl FnMut() -> bool,
+    ) -> Result<Self, NvStatus> {
+        loop {
+            let mut header = [0u8; 32];
+            fence(Ordering::SeqCst);
+            read_header(R620BootQueues::STATUS_OFFSET, &mut header)?;
+            let [version, bytes, page, slots, entry] =
+                core::array::from_fn(|i| u32::from_le_bytes(header.as_chunks::<4>().0[i]));
+            let entry = entry as usize;
+            if entry >= core::mem::size_of_val(&header)
+                && entry <= R620BootQueues::STATUS_BYTES - R620BootQueues::PAGE_BYTES
+                && version as u16 == 2
+                && bytes as usize == R620BootQueues::STATUS_BYTES
+                && page as usize == R620BootQueues::PAGE_BYTES
+                && slots as usize
+                    == (R620BootQueues::STATUS_BYTES - entry) / R620BootQueues::PAGE_BYTES
+            {
+                fence(Ordering::Release);
+                io.write32(NV_PGSP_MSGQ_TAIL_0, 0)?;
+                return Ok(Self {
+                    rx_entry_offset: R620BootQueues::STATUS_OFFSET + entry,
+                    rx_slots: slots,
+                    tx_head: 0,
+                    tx_tail: 0,
+                    rx_head: 0,
+                    rx_tail: 0,
+                });
+            }
+            if !retry() {
+                return Err(NvStatus(0x65));
+            }
+        }
+    }
+
+    pub fn command_free(&mut self, io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
+        let tail = io.read32(NV_PGSP_CMDQ_TAIL_0)?;
+        fence(Ordering::Acquire);
+        if self.tx_head.wrapping_sub(tail) <= Self::TX_SLOTS {
+            self.tx_tail = tail;
+        } else if tail == 0 && self.tx_head.wrapping_sub(self.tx_tail) == Self::TX_SLOTS {
+            self.tx_tail = self.tx_head;
+        }
+        Ok(Self::TX_SLOTS - self.tx_head.wrapping_sub(self.tx_tail))
+    }
+
+    pub fn status_pending(&mut self, io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
+        let head = io.read32(crate::gpu::gsp_rpc::NV_PGSP_QUEUE_TAIL_0)?;
+        fence(Ordering::Acquire);
+        if head.wrapping_sub(self.rx_tail) <= self.rx_slots {
+            self.rx_head = head;
+        } else if head == 0 && self.rx_head.wrapping_sub(self.rx_tail) == self.rx_slots {
+            self.rx_head = self.rx_tail;
+        }
+        Ok(self.rx_head.wrapping_sub(self.rx_tail))
+    }
+
+    pub fn command_slot(&self, index: u32) -> Option<usize> {
+        let free = Self::TX_SLOTS - self.tx_head.wrapping_sub(self.tx_tail);
+        (index < free).then(|| {
+            let slot = self.tx_head.wrapping_add(index) % Self::TX_SLOTS;
+            R620BootQueues::COMMAND_OFFSET + R620BootQueues::PAGE_BYTES * (1 + slot as usize)
+        })
+    }
+
+    pub fn status_slot(&self, index: u32) -> Option<usize> {
+        (index < self.rx_head.wrapping_sub(self.rx_tail)).then(|| {
+            let slot = self.rx_tail.wrapping_add(index) % self.rx_slots;
+            self.rx_entry_offset + R620BootQueues::PAGE_BYTES * slot as usize
+        })
+    }
+
+    /// Publish the command head after the caller has synchronized the newly
+    /// written DMA slots so that the firmware can read them.
+    pub fn submit(&mut self, io: &mut impl RegisterIo, pages: u32) -> Result<(), NvStatus> {
+        if pages == 0 || self.command_slot(pages - 1).is_none() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let head = self.tx_head.wrapping_add(pages);
+        fence(Ordering::Release);
+        io.write32(NV_PGSP_QUEUE_HEAD_0, head)?;
+        self.tx_head = head;
+        Ok(())
+    }
+
+    pub fn consume(&mut self, io: &mut impl RegisterIo, pages: u32) -> Result<(), NvStatus> {
+        if pages == 0 || self.status_slot(pages - 1).is_none() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let tail = self.rx_tail.wrapping_add(pages);
+        fence(Ordering::Release);
+        io.write32(NV_PGSP_MSGQ_TAIL_0, tail)?;
+        self.rx_tail = tail;
+        Ok(())
     }
 }
 
@@ -1067,6 +1183,90 @@ mod tests {
         assert_eq!(&args[40..48], &0x41000u64.to_le_bytes());
         assert_eq!(&args[68..72], &193u32.to_le_bytes());
         assert_eq!(&args[100..104], &7u32.to_le_bytes());
+    }
+
+    #[test]
+    fn r620_links_published_status_header_and_uses_monotonic_queue_counters() {
+        struct Registers {
+            tx_tail: u32,
+            rx_head: u32,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for Registers {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                match address {
+                    0x110c04 => Ok(self.tx_tail),
+                    0x110c80 => Ok(self.rx_head),
+                    _ => panic!("unexpected queue register {address:#x}"),
+                }
+            }
+            fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((address, value));
+                Ok(())
+            }
+        }
+        let mut regs = Registers {
+            tx_tail: 0,
+            rx_head: 0,
+            writes: std::vec::Vec::new(),
+        };
+        assert!(matches!(
+            R620LinkedQueues::link(&mut regs, |_, _| Ok(()), || false),
+            Err(NvStatus(0x65))
+        ));
+        assert!(regs.writes.is_empty());
+
+        let mut attempts = 0;
+        let mut queues = R620LinkedQueues::link(
+            &mut regs,
+            |offset, header| {
+                assert_eq!(offset, 0x41000);
+                attempts += 1;
+                if attempts > 1 {
+                    for (out, value) in header
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip([2u32, 0x80000, 4096, 127, 4096])
+                    {
+                        *out = value.to_le_bytes();
+                    }
+                }
+                Ok(())
+            },
+            || true,
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(regs.writes, [(0x110c84, 0)]);
+
+        assert_eq!(queues.command_free(&mut regs), Ok(63));
+        assert_eq!(queues.command_slot(62), Some(0x40000));
+        queues.submit(&mut regs, 63).unwrap();
+        assert_eq!(queues.command_free(&mut regs), Ok(0));
+        regs.tx_tail = 63;
+        assert_eq!(queues.command_free(&mut regs), Ok(63));
+        assert_eq!(queues.command_slot(0), Some(0x2000));
+        queues.submit(&mut regs, 1).unwrap();
+
+        regs.rx_head = 127;
+        assert_eq!(queues.status_pending(&mut regs), Ok(127));
+        assert_eq!(queues.status_slot(126), Some(0xc0000));
+        queues.consume(&mut regs, 127).unwrap();
+        regs.rx_head = 128;
+        assert_eq!(queues.status_pending(&mut regs), Ok(1));
+        assert_eq!(queues.status_slot(0), Some(0x42000));
+        queues.consume(&mut regs, 1).unwrap();
+        assert_eq!(
+            regs.writes,
+            [
+                (0x110c84, 0),
+                (0x110c00, 63),
+                (0x110c00, 64),
+                (0x110c84, 127),
+                (0x110c84, 128),
+            ]
+        );
     }
 
     fn build_sim_gsp_elf(
