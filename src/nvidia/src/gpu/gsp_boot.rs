@@ -245,6 +245,110 @@ pub fn read_ada_framebuffer_bounds(
     })
 }
 
+/// Reads the VBIOS VGA workspace when the Ada display engine is present.
+pub fn read_ada_vga_workspace(
+    io: &mut impl super::registers::RegisterIo,
+) -> Result<Option<u64>, nv_rs_abi::NvStatus> {
+    use nv_rs_abi::NvStatus;
+    const DISPLAY_FUSE: u32 = 0x820c04;
+    const VGA_WORKSPACE: u32 = 0x625f04;
+    let fuse = io.read32(DISPLAY_FUSE)?;
+    if fuse >> 16 == 0xbadf || fuse == u32::MAX {
+        return Err(NvStatus::INSUFFICIENT_RESOURCES);
+    }
+    if fuse & 1 != 0 {
+        return Ok(None);
+    }
+    let value = io.read32(VGA_WORKSPACE)?;
+    if value >> 16 == 0xbadf || value == u32::MAX {
+        return Err(NvStatus::INSUFFICIENT_RESOURCES);
+    }
+    Ok((value & (1 << 3) != 0).then_some(u64::from(value >> 8) << 16))
+}
+
+/// Booter inputs for the initial Ada bare-metal boot.
+pub struct AdaWprFirmware<'a> {
+    pub radix3_dma: u64,
+    pub firmware_bytes: u64,
+    pub bootloader_dma: u64,
+    pub bootloader_bytes: u64,
+    pub bootloader: &'a super::gsp_image::AdaBootDescriptor,
+    pub signature_dma: u64,
+    pub signature_bytes: u64,
+}
+
+pub struct AdaWprPolicy {
+    pub pmu_non_wpr_bytes: u64,
+    pub scrubber_supported: bool,
+    pub boost_clocks: bool,
+    pub paging_config: u16,
+}
+
+/// Builds R620 WPR metadata for the first boot with the default bare-metal
+/// heap policy. Boot retries and explicit heap overrides use a different policy.
+pub fn init_ada_r620_wpr(
+    bounds: AdaFramebufferBounds,
+    vga_workspace: Option<u64>,
+    firmware: &AdaWprFirmware<'_>,
+    policy: &AdaWprPolicy,
+) -> Option<GspFwWprMeta> {
+    const MIB: u64 = 1 << 20;
+    if vga_workspace.is_some_and(|offset| offset > bounds.usable_bytes)
+        || firmware.radix3_dma == 0
+        || firmware.bootloader_dma == 0
+        || firmware.signature_dma == 0
+        || firmware.firmware_bytes == 0
+        || firmware.bootloader_bytes == 0
+        || firmware.signature_bytes == 0
+    {
+        return None;
+    }
+    let mut inputs = Tu102WprInputs {
+        fb_size: bounds.usable_bytes,
+        vga_workspace_offset: vga_workspace,
+        fb_cap_offset: bounds.mmu_lock.map(|(low, _)| low),
+        top_reserved_size: 0,
+        frts_size: MIB,
+        sysmem_addr_of_radix3_elf: firmware.radix3_dma,
+        size_of_radix3_elf: firmware.firmware_bytes,
+        sysmem_addr_of_bootloader: firmware.bootloader_dma,
+        size_of_bootloader: firmware.bootloader_bytes,
+        bootloader_code_offset: u64::from(firmware.bootloader.monitor_code_offset),
+        bootloader_data_offset: u64::from(firmware.bootloader.monitor_data_offset),
+        bootloader_manifest_offset: u64::from(firmware.bootloader.manifest_offset),
+        sysmem_addr_of_signature: firmware.signature_dma,
+        size_of_signature: firmware.signature_bytes,
+        non_wpr_heap_size: MIB.checked_add(policy.pmu_non_wpr_bytes)?,
+        gsp_fw_heap_size: 0,
+        sysmem_addr_of_crash_report: 0,
+        size_of_crash_report: 0,
+        vgpu_host: false,
+        boost_clocks: policy.boost_clocks,
+    };
+    let layout = init_wpr_meta_tu102(&inputs)?;
+    let mem_gib = bounds.usable_bytes.div_ceil(1 << 30);
+    let fb_scale = (mem_gib * (96 << 10)).next_multiple_of(MIB);
+    // LibOS carveout, base RM, 2048 channels at 48 KiB, and ucode reclaim.
+    let bare_metal = (7 + 8 + 96 + 55) * MIB + fb_scale;
+    let cap = if policy.scrubber_supported {
+        u64::MAX
+    } else {
+        let anterior = MIB + layout.non_wpr_heap_size;
+        let posterior = bounds
+            .usable_bytes
+            .checked_sub(layout.gsp_fw_offset)?
+            .next_multiple_of(MIB);
+        (256 * MIB).checked_sub(anterior.checked_add(posterior)?)? & !(MIB - 1)
+    };
+    inputs.gsp_fw_heap_size = bare_metal.max(37 * MIB).min(cap);
+    if inputs.gsp_fw_heap_size == 0 {
+        return None;
+    }
+    let mut meta = init_wpr_meta_tu102(&inputs)?;
+    meta.set_paging_config(policy.paging_config);
+    Some(meta)
+}
+
 /// Exact Turing/Ampere/Ada top-down WPR2 layout calculation matching `_nv041392rm`.
 pub fn init_wpr_meta_tu102(inp: &Tu102WprInputs) -> Option<GspFwWprMeta> {
     let mut m = GspFwWprMeta::zeroed();
@@ -1148,6 +1252,65 @@ mod tests {
     }
 
     #[test]
+    fn ada_r620_wpr_preserves_dma_addresses_and_applies_fb_heap_policy() {
+        use super::super::gsp_image::AdaBootDescriptor;
+        let desc = AdaBootDescriptor {
+            bootloader_offset: 32768,
+            bootloader_size: 2176,
+            params_offset: 34944,
+            params_size: 16,
+            app_version: 123,
+            manifest_offset: 0,
+            monitor_data_offset: 2048,
+            monitor_code_offset: 18432,
+        };
+        let firmware = AdaWprFirmware {
+            radix3_dma: 0x20_0000,
+            firmware_bytes: 0x0200_0000,
+            bootloader_dma: 0x30_0000,
+            bootloader_bytes: 36864,
+            bootloader: &desc,
+            signature_dma: 0x40_0000,
+            signature_bytes: 4096,
+        };
+        let mut policy = AdaWprPolicy {
+            pmu_non_wpr_bytes: 0,
+            scrubber_supported: true,
+            boost_clocks: true,
+            paging_config: 3,
+        };
+        let bounds = AdaFramebufferBounds {
+            usable_bytes: 8 << 30,
+            mmu_lock: None,
+        };
+        let meta =
+            init_ada_r620_wpr(bounds, Some((8 << 30) - (2 << 20)), &firmware, &policy).unwrap();
+        assert_eq!(meta.vga_workspace_size, 128 << 10);
+        assert_eq!(meta.frts_size, 1 << 20);
+        assert_eq!(meta.frts_offset, (8 << 30) - (1 << 20) - (128 << 10));
+        assert_eq!(meta.gsp_fw_heap_size, 167 << 20);
+        assert_eq!(meta.paging_config(), 3);
+        assert_eq!(meta.verified, 0);
+        assert_eq!(meta.boot_count, 0);
+        assert_eq!(meta.bootloader_code_offset, 18432);
+        assert_eq!(meta.bootloader_data_offset, 2048);
+        let mut output = [0; 256];
+        meta.write_le_bytes(&mut output).unwrap();
+        assert_eq!(&output[0x10..0x18], &0x20_0000u64.to_le_bytes());
+        assert_eq!(&output[0x20..0x28], &0x30_0000u64.to_le_bytes());
+        assert_eq!(&output[0x48..0x50], &0x40_0000u64.to_le_bytes());
+
+        policy.scrubber_supported = false;
+        let reserved = AdaFramebufferBounds {
+            mmu_lock: Some(((8 << 30) - (100 << 20), (8 << 30) - 4096)),
+            ..bounds
+        };
+        let capped = init_ada_r620_wpr(reserved, None, &firmware, &policy).unwrap();
+        assert_eq!(capped.gsp_fw_wpr_end, (8 << 30) - (100 << 20));
+        assert_eq!(capped.gsp_fw_heap_size, 120 << 20);
+    }
+
+    #[test]
     fn ada_framebuffer_reads_devinit_size_and_preserves_mmu_lock_errors() {
         use super::super::registers::RegisterIo;
         use nv_rs_abi::NvStatus;
@@ -1185,6 +1348,12 @@ mod tests {
 
         io.0 = [(0x1183a4, 0)].into();
         assert_eq!(read_ada_framebuffer_bounds(&mut io), Err(NvStatus(0x55)));
+
+        io.0 = [(0x820c04, 1)].into();
+        assert_eq!(read_ada_vga_workspace(&mut io), Ok(None));
+        assert!(io.0.is_empty());
+        io.0 = [(0x820c04, 0), (0x625f04, 0x01ff_f008)].into();
+        assert_eq!(read_ada_vga_workspace(&mut io), Ok(Some(0x1_fff0_0000)));
     }
 
     #[test]

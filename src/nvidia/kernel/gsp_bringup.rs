@@ -29,7 +29,7 @@ use nv_rs_core::{
     gpu::{
         chip_arch::{ArchFamily, BootId},
         gsp_boot::{
-            read_ada_framebuffer_bounds, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout, LibosMemoryRegionInitArgument,
+            read_ada_framebuffer_bounds, read_ada_vga_workspace, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout, LibosMemoryRegionInitArgument,
             LibosMemoryRegionKind, LibosMemoryRegionLoc,
         },
         gsp_image,
@@ -72,6 +72,7 @@ const NOTE_GSP_QUEUE_DMA: u32 = 0x4753_0007;
 const NOTE_GSP_BOOT_DMA: u32 = 0x4753_0008;
 const NOTE_GSP_ADA_USABLE_FB_MB: u32 = 0x4753_0009;
 const NOTE_GSP_ADA_MMU_LOCK_START_PAGE: u32 = 0x4753_000a;
+const NOTE_GSP_ADA_VGA_WORKSPACE_PAGE: u32 = 0x4753_000b;
 const GSP_IMAGE_DMA_CHUNK: usize = 8 * 1024 * 1024;
 const GSP_IMAGE_DMA_SEGMENTS: usize = 8;
 
@@ -349,6 +350,15 @@ fn probe_r620_ada_framebuffer(lease: &GpuLease) -> Result<(), i32> {
                 lease.pci_token(),
                 NOTE_GSP_ADA_MMU_LOCK_START_PAGE,
                 (low >> 12) as u32,
+            );
+        }
+    }
+    if let Some(vga) = read_ada_vga_workspace(&mut regs).map_err(status_errno)? {
+        unsafe {
+            nv_rs_bringup_note(
+                lease.pci_token(),
+                NOTE_GSP_ADA_VGA_WORKSPACE_PAGE,
+                (vga >> 12) as u32,
             );
         }
     }
