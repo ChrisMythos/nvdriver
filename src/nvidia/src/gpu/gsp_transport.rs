@@ -1126,6 +1126,19 @@ mod tests {
         assert!(outcome.init_done_received);
         assert_eq!(outcome.indices.phase, BootPhase::Ready);
         assert_eq!(outcome.plan.radix3.num_pages, 16);
+        let parsed = GspFirmware::parse(&elf).unwrap();
+        let image = parsed.fwimage().unwrap();
+        let radix3 = outcome.plan.radix3;
+        let mut dma = vec![0xff; radix3.pt_bytes as usize + image.len()];
+        let dma_len = dma.len();
+        let base = wpr_meta.sysmem_addr_of_radix3_elf;
+        assert_eq!(radix3.write_firmware(base, image, &mut dma), Some(dma_len));
+        let entry_at =
+            |offset: usize| u64::from_le_bytes(dma[offset..offset + 8].try_into().unwrap());
+        assert_eq!(entry_at(0), base + 0x1000);
+        assert_eq!(entry_at(0x1000), base + 0x2000);
+        assert_eq!(entry_at(0x2000), base + radix3.pt_bytes);
+        assert_eq!(&dma[radix3.pt_bytes as usize..], image);
 
         // Synchronous GSP_RM_CONTROL loopback after reaching BootPhase::Ready
         io.regs.insert(NV_PGSP_CMDQ_TAIL_0, outcome.indices.tx_head);

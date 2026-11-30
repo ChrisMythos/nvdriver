@@ -457,6 +457,51 @@ impl GspRadix3Layout {
             pt_bytes,
         })
     }
+
+    /// Initializes the contiguous DMA variant of the firmware Radix3 allocation.
+    ///
+    /// The GPU-visible base must identify the first byte of `out`. Directories
+    /// and leaf tables precede the firmware data, with unused entries and the
+    /// final partial data page zero-filled.
+    pub fn write_firmware(self, dma_base: u64, image: &[u8], out: &mut [u8]) -> Option<usize> {
+        const PAGE_BYTES: u64 = 4096;
+        if dma_base == 0
+            || !dma_base.is_multiple_of(PAGE_BYTES)
+            || Self::compute(image.len() as u64)? != self
+        {
+            return None;
+        }
+        let total_bytes = self.pt_bytes + self.num_pages * PAGE_BYTES;
+        dma_base.checked_add(total_bytes - 1)?;
+        let total_bytes = usize::try_from(total_bytes).ok()?;
+        let out = out.get_mut(..total_bytes)?;
+        let (tables, data) = out.split_at_mut(self.pt_bytes as usize);
+        tables.fill(0);
+        let (payload, padding) = data.split_at_mut(image.len());
+        payload.copy_from_slice(image);
+        padding.fill(0);
+
+        let directory_offset = self.lvl0_pages * PAGE_BYTES;
+        let leaf_offset = directory_offset + self.lvl1_pages * PAGE_BYTES;
+        for (table_offset, next_offset, pages) in [
+            (0, directory_offset, self.lvl1_pages),
+            (directory_offset, leaf_offset, self.lvl2_pages),
+            (leaf_offset, self.pt_bytes, self.num_pages),
+        ] {
+            let start = table_offset as usize;
+            let end = start + pages as usize * 8;
+            let first_page = dma_base + next_offset;
+            for (index, entry) in tables[start..end]
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                entry.copy_from_slice(&(first_page + index as u64 * PAGE_BYTES).to_le_bytes());
+            }
+        }
+        Some(total_bytes)
+    }
 }
 
 #[repr(u8)]
@@ -527,6 +572,7 @@ impl LibosMemoryRegionInitArgument {
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     #[test]
@@ -635,6 +681,41 @@ mod tests {
         assert_eq!(r3.lvl2_pages, 24);
         assert_eq!(r3.pt_bytes, 26 * 0x1000);
         assert!(GspRadix3Layout::compute(0).is_none());
+    }
+
+    #[test]
+    fn radix3_firmware_crosses_leaf_boundary_and_clears_padding() {
+        const PAGE: usize = 4096;
+        let image = std::vec![0x5a; 512 * PAGE + 1];
+        let layout = GspRadix3Layout::compute(image.len() as u64).unwrap();
+        let base = 0x1_2345_0000;
+        let bytes = 517 * PAGE;
+        let mut dma = std::vec![0xff; bytes + 1];
+        assert_eq!(
+            layout.write_firmware(base, &image, &mut dma[..bytes - 1]),
+            None
+        );
+        assert!(dma.iter().all(|&byte| byte == 0xff));
+        assert_eq!(layout.write_firmware(base + 1, &image, &mut dma), None);
+        assert_eq!(layout.write_firmware(base, &image, &mut dma), Some(bytes));
+        let read = |page: usize, index: usize| {
+            let start = page * PAGE + index * 8;
+            u64::from_le_bytes(dma[start..start + 8].try_into().unwrap())
+        };
+        let address = |page: usize| base + (page * PAGE) as u64;
+        assert_eq!(read(0, 0), address(1));
+        assert_eq!(read(0, 1), 0);
+        assert_eq!(read(1, 0), address(2));
+        assert_eq!(read(1, 1), address(3));
+        assert_eq!(read(1, 2), 0);
+        assert_eq!(read(2, 511), address(515));
+        assert_eq!(read(3, 0), address(516));
+        assert_eq!(read(3, 1), 0);
+        assert_eq!(&dma[4 * PAGE..4 * PAGE + image.len()], image);
+        assert!(dma[4 * PAGE + image.len()..bytes]
+            .iter()
+            .all(|&byte| byte == 0));
+        assert_eq!(dma[bytes], 0xff);
     }
 
     #[test]
