@@ -43,7 +43,7 @@ struct nv_rs_rmapi_gpu {
 struct nv_rs_rmapi_write { u64 address; const u8 *data; size_t length; };
 extern size_t nv_rs_rmapi_state_size(void);
 extern size_t nv_rs_rmapi_state_align(void);
-extern int nv_rs_rmapi_init(void *node);
+extern int nv_rs_rmapi_init(void *node, u32 rm_api);
 extern int nv_rs_rmapi_gpu_add(void *node, const struct nv_rs_rmapi_gpu *gpu);
 extern int nv_rs_rmapi_gpu_remove(void *node, u32 domain, u8 bus, u8 slot);
 extern int nv_rs_rmapi_gpu_minor(void *node, u32 domain, u8 bus, u8 slot);
@@ -55,7 +55,7 @@ extern int nv_rs_rmapi_nested_plan(const u8 *top, size_t top_length, const u8 *p
 extern int nv_rs_rmapi_execute(void *node, u64 owner, bool admin, bool control_node,
                                u32 gpu_access, u32 escape, u8 *top, size_t top_length,
                                u8 *params, size_t params_length, u8 *nested, size_t nested_length,
-                               struct nv_rs_rmapi_write *writes, u32 *write_count, u32 rm_api);
+                               struct nv_rs_rmapi_write *writes, u32 *write_count);
 extern int nv_rs_rmapi_gpu_open(void *node, u32 minor, void *pci);
 extern u32 nv_rs_rmapi_attach_register_count(void);
 extern u32 nv_rs_rmapi_attach_register(u32 index);
@@ -1208,7 +1208,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     gpu_access = nv_rs_rmapi_gpu_access(&access);
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
-                                 nested, nested_len, writes, &write_count, rm_api);
+                                 nested, nested_len, writes, &write_count);
     mutex_unlock(&nv_rs_rmapi_lock);
     if (nv_rs_runtime_engines() && result != 0)
         pr_info_ratelimited("nvidia_rs: rt RM_ESC cmd=0x%x size=0x%x rc=%d\n",
@@ -1621,7 +1621,7 @@ int nv_rs_rmapi_node_init(void)
     state = kvzalloc(nv_rs_rmapi_state_size(), GFP_KERNEL);
     if (!state)
         return -ENOMEM;
-    result = nv_rs_rmapi_init(state);
+    result = nv_rs_rmapi_init(state, rm_api);
     if (result) {
         kvfree(state);
         return result;

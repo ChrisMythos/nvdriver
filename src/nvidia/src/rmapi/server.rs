@@ -204,6 +204,7 @@ struct Resource {
 }
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
+    client_abi: client::ClientAbi,
     clients: Slab<Client, C, A>,
     resources: Slab<Resource, R, A>,
     /// RsServer `clientCurrentHandleIndex`.
@@ -271,11 +272,19 @@ fn object_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
 impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     pub const fn new() -> Self {
         Self {
+            client_abi: client::ClientAbi::R580,
             clients: Slab::new(),
             resources: Slab::new(),
             client_index: 0,
             order: DynVec::new(),
         }
+    }
+    /// Selects the userspace ABI before admitting any clients.
+    pub fn set_client_abi(&mut self, abi: client::ClientAbi) {
+        self.client_abi = abi;
+    }
+    pub fn client_abi(&self) -> client::ClientAbi {
+        self.client_abi
     }
     pub fn client_count(&self) -> usize {
         self.clients.iter().flatten().count()
@@ -1090,7 +1099,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             if !self.client_exists(request.client) {
                 return status::INVALID_CLIENT;
             }
-            return client::build_version(params, writes);
+            return client::build_version(self.client_abi, params, writes);
         }
         let Some(object) = self.object(request.client, request.object) else {
             return status::OBJECT_NOT_FOUND;
@@ -1130,7 +1139,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return objects.control(&object, method, params);
         }
         match request.cmd {
-            client::CMD_BUILD_VERSION_V2 => client::build_version_v2(params),
+            client::CMD_BUILD_VERSION_V2 => client::build_version_v2(self.client_abi, params),
             client::CMD_FEATURES => client::features(system, params),
             client::CMD_ATTACHED_IDS => client::attached_ids(system, params),
             client::CMD_ID_INFO => client::id_info(system, params),

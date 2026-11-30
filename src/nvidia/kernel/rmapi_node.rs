@@ -17,7 +17,7 @@ use core::{ffi::c_void, mem, ptr, slice};
 use memory_os::KernelOs;
 use nv_rs_abi::{CardInfo, PciInfo};
 use nv_rs_core::inventory::CardInventory;
-use nv_rs_core::rmapi::client::UserWrites;
+use nv_rs_core::rmapi::client::{ClientAbi, UserWrites};
 use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
 use nv_rs_core::rmapi::server::Caller;
@@ -1191,7 +1191,12 @@ pub extern "C" fn nv_rs_rmapi_state_align() -> usize {
 /// # Safety
 /// `node` is exclusive writable storage of `nv_rs_rmapi_state_size()` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_init(node: *mut Node) -> i32 {
+pub unsafe extern "C" fn nv_rs_rmapi_init(node: *mut Node, rm_api: u32) -> i32 {
+    let abi = match rm_api {
+        580 => ClientAbi::R580,
+        620 => ClientAbi::R620,
+        _ => return EINVAL,
+    };
     unsafe {
         if !valid(node) {
             return EINVAL;
@@ -1202,6 +1207,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_init(node: *mut Node) -> i32 {
         for index in 0..mem::size_of::<Node>() {
             ptr::write_volatile(target.add(index), ptr::read_volatile(source.add(index)));
         }
+        (&mut *node).server.set_client_abi(abi);
         #[cfg(not(nv_rs_edu_guest))]
         {
             RMAPI_NODE_PTR = node;
@@ -1554,7 +1560,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
     nested_length: usize,
     writes: *mut RmapiWrite,
     write_count: *mut u32,
-    rm_api: u32,
 ) -> i32 {
     unsafe {
         if !valid(node)
@@ -1574,10 +1579,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             if !control_node {
                 return EINVAL;
             }
-            return match rm_api {
-                580 => protocol::version_check::<false>(top),
-                620 => protocol::version_check::<true>(top),
-                _ => EINVAL,
+            return match (&*node).server.client_abi() {
+                ClientAbi::R580 => protocol::version_check::<false>(top),
+                ClientAbi::R620 => protocol::version_check::<true>(top),
             };
         }
         #[cfg(not(nv_rs_edu_guest))]

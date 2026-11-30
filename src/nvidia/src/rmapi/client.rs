@@ -93,6 +93,43 @@ pub const DRIVER_VERSION_Z: &[u8] = b"580.178.04\0";
 pub const VERSION_Z: &[u8] = b"rel/gpu_drv/r580/r582_73-627\0";
 pub const TITLE_Z: &[u8] = b"Private r582_73 rel/gpu_drv/r580/r582_73-627 unknown\0";
 
+/// Linux userspace RM ABI, independent of the firmware RPC protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientAbi {
+    R580,
+    R620,
+}
+
+struct BuildIdentity {
+    driver: &'static [u8],
+    version: &'static [u8],
+    branch: &'static [u8],
+    title: &'static [u8],
+    changelist: u32,
+}
+
+impl ClientAbi {
+    fn build_identity(self) -> &'static BuildIdentity {
+        match self {
+            Self::R580 => &BuildIdentity {
+                driver: DRIVER_VERSION_Z,
+                version: VERSION_Z,
+                branch: DRIVER_BRANCH,
+                title: TITLE_Z,
+                changelist: CHANGELIST,
+            },
+            // Published Linux build metadata from the 620.73.04 nvBldVer.h.
+            Self::R620 => &BuildIdentity {
+                driver: nv_rs_abi::R620_DRIVER_VERSION_Z,
+                version: b"rel/gpu_drv/r620/r621_20-187\0",
+                branch: b"r621_20",
+                title: b"Official r621_20 rel/gpu_drv/r620/r621_20-187 unknown\0",
+                changelist: 39_357_056,
+            },
+        }
+    }
+}
+
 /// One entry of the GPU manager's probed table (`gpumgr+0x48`, 0x48 bytes each, 32 slots).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbedGpu {
@@ -644,16 +681,17 @@ fn put_string(params: &mut [u8], offset: usize, text: &[u8]) {
 
 /// 0x13e `NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2` (1032 bytes). The original clears
 /// the block before filling the four 256-byte strings and the two changelist numbers.
-pub fn build_version_v2(params: &mut [u8]) -> NvStatus {
+pub fn build_version_v2(abi: ClientAbi, params: &mut [u8]) -> NvStatus {
+    let identity = abi.build_identity();
     for byte in params.iter_mut() {
         *byte = core::hint::black_box(0);
     }
-    put_string(params, 0, DRIVER_VERSION);
-    put_string(params, 256, VERSION);
-    put_string(params, 512, DRIVER_BRANCH);
-    put_string(params, 768, TITLE);
-    put(params, 1024, CHANGELIST);
-    put(params, 1028, CHANGELIST);
+    put_string(params, 0, identity.driver);
+    put_string(params, 256, identity.version);
+    put_string(params, 512, identity.branch);
+    put_string(params, 768, identity.title);
+    put(params, 1024, identity.changelist);
+    put(params, 1028, identity.changelist);
     status::OK
 }
 
@@ -676,13 +714,15 @@ pub struct UserWrites {
 /// query: it stores the longest string's length with its terminator and nothing else. A
 /// smaller `sizeOfStrings` is INVALID_PARAM_STRUCT and nothing is written. Otherwise the
 /// three strings are copied and the changelist numbers stored.
-pub fn build_version(params: &mut [u8], writes: &mut UserWrites) -> NvStatus {
+pub fn build_version(abi: ClientAbi, params: &mut [u8], writes: &mut UserWrites) -> NvStatus {
     writes.count = 0;
-    let texts = [DRIVER_VERSION_Z, VERSION_Z, TITLE_Z];
-    let required = TITLE_Z
+    let identity = abi.build_identity();
+    let texts = [identity.driver, identity.version, identity.title];
+    let required = identity
+        .title
         .len()
-        .max(VERSION_Z.len())
-        .max(DRIVER_VERSION_Z.len());
+        .max(identity.version.len())
+        .max(identity.driver.len());
     let mut addresses = [0u64; 3];
     for (index, address) in addresses.iter_mut().enumerate() {
         let field = 8 + 8 * index;
@@ -702,8 +742,8 @@ pub fn build_version(params: &mut [u8], writes: &mut UserWrites) -> NvStatus {
         };
     }
     writes.count = 3;
-    put(params, 32, CHANGELIST);
-    put(params, 36, CHANGELIST);
+    put(params, 32, identity.changelist);
+    put(params, 36, identity.changelist);
     status::OK
 }
 
@@ -897,7 +937,10 @@ pub(crate) mod tests {
                 .copy_from_slice(&(0x1000u64 * (index as u64 + 1)).to_le_bytes());
         }
         let mut writes = UserWrites::default();
-        assert_eq!(build_version(&mut block, &mut writes), status::OK);
+        assert_eq!(
+            build_version(ClientAbi::R580, &mut block, &mut writes),
+            status::OK
+        );
         assert_eq!(writes.count, 3);
         assert_eq!(writes.writes[2].text, TITLE_Z);
         for (text, terminated) in [
@@ -913,7 +956,7 @@ pub(crate) mod tests {
         put(&mut short, 0, 52);
         put(&mut short, 32, 0);
         assert_eq!(
-            build_version(&mut short, &mut writes),
+            build_version(ClientAbi::R580, &mut short, &mut writes),
             status::INVALID_PARAM_STRUCT
         );
         assert_eq!(writes.count, 0);
@@ -922,8 +965,26 @@ pub(crate) mod tests {
         query[16..24].fill(0);
         put(&mut query, 0, 4);
         put(&mut query, 32, 0);
-        assert_eq!(build_version(&mut query, &mut writes), status::OK);
+        assert_eq!(
+            build_version(ClientAbi::R580, &mut query, &mut writes),
+            status::OK
+        );
         assert_eq!((get(&query, 0), get(&query, 32), writes.count), (53, 0, 0));
+
+        assert_eq!(
+            build_version(ClientAbi::R620, &mut block, &mut writes),
+            status::OK
+        );
+        assert_eq!(writes.writes[0].text, b"620.73.04\0");
+        assert_eq!(get(&block, 32), 39_357_056);
+        let mut v2 = [0xa5; 1032];
+        assert_eq!(build_version_v2(ClientAbi::R620, &mut v2), status::OK);
+        for (index, expected) in writes.writes.iter().enumerate() {
+            let offset = [0, 256, 768][index];
+            assert_eq!(&v2[offset..offset + expected.text.len()], expected.text);
+        }
+        assert_eq!(&v2[512..520], b"r621_20\0");
+        assert_eq!([get(&v2, 1024), get(&v2, 1028)], [39_357_056; 2]);
     }
     #[test]
     fn share_policy_statuses() {

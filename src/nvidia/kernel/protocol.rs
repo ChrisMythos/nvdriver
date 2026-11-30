@@ -1,6 +1,7 @@
 //! Safe copied-buffer control protocol. Never dereferences wire pointers.
 use nv_rs_abi::{
     AllocOsEvent, FreeOsEvent, NvStatus, RmApiVersion, RmControl, Wire, DRIVER_VERSION,
+    R620_DRIVER_VERSION_Z,
 };
 use nv_rs_core::events::{EventError, EventTable, FileHandle};
 pub const OUTER_MAX: usize = 16_384;
@@ -136,7 +137,11 @@ impl Device {
 }
 pub fn version_check<const R620: bool>(bytes: &mut [u8]) -> i32 {
     // Specialize each profile so the kernel build can inline copies of the version.
-    let driver_version: &[u8] = if R620 { b"620.73.04" } else { DRIVER_VERSION };
+    let driver_version: &[u8] = if R620 {
+        &R620_DRIVER_VERSION_Z[..R620_DRIVER_VERSION_Z.len() - 1]
+    } else {
+        DRIVER_VERSION
+    };
     let Ok(mut request) = RmApiVersion::decode(bytes) else {
         return EINVAL;
     };
