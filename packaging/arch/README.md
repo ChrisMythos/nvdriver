@@ -20,3 +20,10 @@ The workflow builds and inspects the modules without loading them. The archive
 contains unsigned modules and no NVIDIA userspace or firmware. If the system
 enforces module signatures, the modules need to be signed with a trusted key
 before loading.
+
+When replacing the stock kernel driver, the Arch packages install a mkinitcpio
+drop-in. It checks each stock NVIDIA module listed in `MODULES` against the
+kernel being built and skips missing entries. Existing modules and unrelated
+entries are retained. With mkinitcpio `-c` or a preset that disables drop-ins,
+remove stale NVIDIA names from the custom configuration. The package leaves
+GPU binding and CUDA userspace setup to the administrator.

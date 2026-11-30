@@ -54,6 +54,7 @@ done
 printf 'linux_package_version=%s\nkernel_release=%s\n' "$kernel_version" "$kernel_release" > "$stage/kernel-release.txt"
 install -m644 NOTICE.txt "$stage/NOTICE.txt"
 install -m644 licenses/supported-gpus.txt "$stage/supported-gpus.txt"
+install -Dm644 packaging/arch/50-nvdriver.conf "$stage/etc/mkinitcpio.conf.d/50-nvdriver.conf"
 asset="nvdriver-$tag-arch-linux-x86_64.tar.zst"
-tar --zstd -cf "$output/$asset" -C "$stage" kernel-release.txt NOTICE.txt supported-gpus.txt usr
+tar --zstd -cf "$output/$asset" -C "$stage" kernel-release.txt NOTICE.txt supported-gpus.txt usr etc
 (cd "$output" && sha256sum "$asset" > "$asset.sha256")
