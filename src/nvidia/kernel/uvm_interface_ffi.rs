@@ -2612,3 +2612,64 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_csl_sign(
     let _ = CSL_NV_ERR_INVALID_DATA;
     CSL_NV_OK
 }
+
+// ---- R620 nvUvmInterface* extensions (5 new symbols) ----
+
+#[no_mangle]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
+    device: u64,
+    handle_out: *mut u64,
+) -> u32 {
+    if handle_out.is_null() {
+        return NvStatus::INVALID_ARGUMENT.0;
+    }
+    let _guard = LockGuard::acquire();
+    match iface_mut().access_bits_buf_alloc(device) {
+        Ok(h) => {
+            *handle_out = h;
+            NvStatus::OK.0
+        }
+        Err(st) => st.0,
+    }
+}
+
+#[no_mangle]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_free(device: u64, handle: u64) -> u32 {
+    let _guard = LockGuard::acquire();
+    iface_mut().access_bits_buf_free(device, handle).0
+}
+
+#[no_mangle]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_dump(
+    device: u64,
+    handle: u64,
+    count_out: *mut u32,
+) -> u32 {
+    let _guard = LockGuard::acquire();
+    match iface_mut().access_bits_buf_dump(device, handle) {
+        Ok(n) => {
+            if !count_out.is_null() {
+                *count_out = n;
+            }
+            NvStatus::OK.0
+        }
+        Err(st) => st.0,
+    }
+}
+
+#[no_mangle]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_register_uvm_events(cookie: usize) -> u32 {
+    let _guard = LockGuard::acquire();
+    iface_mut().register_uvm_events(cookie).0
+}
+
+#[no_mangle]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_deregister_uvm_events() {
+    let _guard = LockGuard::acquire();
+    iface_mut().deregister_uvm_events();
+}

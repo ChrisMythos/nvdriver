@@ -821,6 +821,120 @@ impl ReplayableFaultRing {
     }
 }
 
+/// Targeted per-channel RC fault cancel matching 580.178.04 `_nv040663rm`:
+/// writes `NV_PFB_PRI_MMU_INVALIDATE_PDB` (`0x100cb8`) + `UPPER_PDB` (`0x100cec`) for the
+/// faulting channel's instance block / PDB, then writes `NV_PFB_PRI_MMU_INVALIDATE` (`0x100cbc`)
+/// with `REPLAY_CANCEL_TARGETED` (`3 << 3`) and `ALL_VA = 0` (bit 1 cleared) and polls
+/// `NV_PFB_PRI_MMU_CTRL` (`0x100c80`) bit 15 (`0x8000`) until complete.
+pub fn issue_mmu_cancel_targeted<R: RegisterIo>(
+    io: &mut R,
+    pdb_phys: u64,
+    in_sysmem: bool,
+) -> Result<(), NvStatus> {
+    let aperture_bit: u32 = if in_sysmem { 1 << 1 } else { 0 };
+    let lo = ((pdb_phys >> 12) as u32) << 4 | aperture_bit;
+    let hi = (pdb_phys >> 40) as u32;
+    io.write32(0x0010_0cb8, lo)?;
+    io.write32(0x0010_0cec, hi)?;
+    // ALL_PDB=0, ALL_VA=0 (targeted), REPLAY_CANCEL_TARGETED (3 << 3), TRIGGER (1 << 31).
+    let trigger: u32 = (1 << 31) | (3 << 3) | (1 << 6) | (1 << 7);
+    io.write32(0x0010_0cbc, trigger)?;
+    for _ in 0..100_000 {
+        if (io.read32(0x0010_0c80)? & 0x8000) != 0 {
+            return Ok(());
+        }
+    }
+    Err(NvStatus(0x65)) // NV_ERR_TIMEOUT
+}
+
+/// Non-replayable MMU fault queue 0 BAR0 registers (`NV_PFB_PRI_MMU_FAULT_BUFFER_*`,
+/// Volta/Turing/Ampere `0x100e20..0x100e58`).
+pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_LO: u32 = 0x0010_0e20;
+pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_HI: u32 = 0x0010_0e24;
+pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_GET: u32 = 0x0010_0e2c;
+pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_PUT: u32 = 0x0010_0e30;
+pub const NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_SIZE: u32 = 0x0010_0e34;
+
+/// `NV_MMU_FAULT_TYPE_POISONED` (`0x1c`) — ECC poison consumption fault.
+pub const FAULT_TYPE_POISONED: u8 = 0x1c;
+
+/// Summary of draining non-replayable fault queue 0 (`0x100e20..0x100e58`) and classifying
+/// ECC poison faults through `EccPoisonController` (Xid 94 contained vs Xid 95 uncontained).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NonReplayableDrainSummary {
+    pub drained: u32,
+    pub poison_contained_xid94: u32,
+    pub poison_uncontained_xid95: u32,
+}
+
+/// Drains pending entries from non-replayable fault queue 0 (`0x100e2c`/`0x100e30`) and
+/// feeds any `FAULT_TYPE_POISONED` (`0x1c`) packets into `poison` for Xid 94/95 containment.
+pub fn drain_non_replayable_fault_queue<R: RegisterIo>(
+    io: &mut R,
+    ring_bytes: &[u8],
+    ring_entries: u32,
+    poison: &mut crate::gpu::ecc_poison::EccPoisonController,
+) -> Result<NonReplayableDrainSummary, NvStatus> {
+    use crate::gpu::ecc_poison::{ContainmentVerdict, PoisonSource};
+    if ring_entries == 0 || ring_bytes.len() < (ring_entries as usize) * 32 {
+        return Err(NvStatus(0x1f));
+    }
+    let mut get = io.read32(NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_GET)? & 0x000f_ffff;
+    let put = io.read32(NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_PUT)? & 0x000f_ffff;
+    let mut summary = NonReplayableDrainSummary {
+        drained: 0,
+        poison_contained_xid94: 0,
+        poison_uncontained_xid95: 0,
+    };
+    while get != put && summary.drained < ring_entries {
+        let idx = (get % ring_entries) as usize;
+        let off = idx * 32;
+        let w0 = u32::from_le_bytes([
+            ring_bytes[off],
+            ring_bytes[off + 1],
+            ring_bytes[off + 2],
+            ring_bytes[off + 3],
+        ]);
+        let w2 = u32::from_le_bytes([
+            ring_bytes[off + 8],
+            ring_bytes[off + 9],
+            ring_bytes[off + 10],
+            ring_bytes[off + 11],
+        ]);
+        let w3 = u32::from_le_bytes([
+            ring_bytes[off + 12],
+            ring_bytes[off + 13],
+            ring_bytes[off + 14],
+            ring_bytes[off + 15],
+        ]);
+        let w7 = u32::from_le_bytes([
+            ring_bytes[off + 28],
+            ring_bytes[off + 29],
+            ring_bytes[off + 30],
+            ring_bytes[off + 31],
+        ]);
+        let fault_type = (w7 & 0x1f) as u8;
+        if fault_type == FAULT_TYPE_POISONED {
+            let addr = ((u64::from(w3) << 32) | u64::from(w2)) & !0xfff;
+            let chid_hint = (w0 >> 12) & 0xfff;
+            match poison.handle_poison_event(PoisonSource::FbDram, Some(chid_hint), addr) {
+                ContainmentVerdict::ContainedXid94 { .. } => {
+                    summary.poison_contained_xid94 += 1;
+                }
+                ContainmentVerdict::UncontainedXid95 { .. } => {
+                    summary.poison_uncontained_xid95 += 1;
+                }
+            }
+        }
+        get = (get + 1) % ring_entries;
+        summary.drained += 1;
+    }
+    if summary.drained > 0 {
+        io.write32(NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_GET, get)?;
+    }
+    Ok(summary)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -1197,6 +1311,48 @@ mod tests {
         assert_eq!(
             coalesce_2m_pmd_base(base + 0x1000, base + 0x1000, 512),
             None
+        );
+    }
+
+    #[test]
+    fn targeted_rc_cancel_and_non_replayable_poison_drain_match_580_rea() {
+        struct MapIo(std::collections::BTreeMap<u32, u32>);
+        impl RegisterIo for MapIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(*self.0.get(&offset).unwrap_or(&0))
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.0.insert(offset, value);
+                Ok(())
+            }
+        }
+        let mut io = MapIo(std::collections::BTreeMap::new());
+        io.0.insert(0x0010_0c80, 0x8000);
+        issue_mmu_cancel_targeted(&mut io, 0x0000_0012_3456_7000, false).unwrap();
+        assert_eq!(
+            *io.0.get(&0x0010_0cb8).unwrap(),
+            ((0x0000_0012_3456_7000u64 >> 12) as u32) << 4
+        );
+        // Bit 1 (ALL_VA) must be 0 for targeted cancel, REPLAY_CANCEL_TARGETED = 3 << 3.
+        let inv = *io.0.get(&0x0010_0cbc).unwrap();
+        assert_eq!(inv & (1 << 1), 0);
+        assert_eq!((inv >> 3) & 0x7, 3);
+
+        // Drain 1 non-replayable ECC poison packet (type 0x1c) -> Xid 94 contained.
+        let mut ring = [0u8; 64];
+        ring[0..4].copy_from_slice(&(5u32 << 12).to_le_bytes()); // chid hint 5
+        ring[8..12].copy_from_slice(&0x0002_3000u32.to_le_bytes());
+        ring[28..32].copy_from_slice(&(FAULT_TYPE_POISONED as u32).to_le_bytes());
+        io.0.insert(NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_GET, 0);
+        io.0.insert(NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_PUT, 1);
+        let mut poison = crate::gpu::ecc_poison::EccPoisonController::new(true);
+        let sum = drain_non_replayable_fault_queue(&mut io, &ring, 2, &mut poison).unwrap();
+        assert_eq!(sum.drained, 1);
+        assert_eq!(sum.poison_contained_xid94, 1);
+        assert_eq!(sum.poison_uncontained_xid95, 0);
+        assert_eq!(
+            *io.0.get(&NV_PFB_PRI_MMU_NON_REPLAYABLE_FAULT_GET).unwrap(),
+            1
         );
     }
 }

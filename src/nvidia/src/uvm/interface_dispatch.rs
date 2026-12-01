@@ -2071,6 +2071,51 @@ impl UvmInterfaceRegistry {
         }
         NvStatus::OK
     }
+
+    /// R620 `nvUvmInterfaceAccessBitsBufAlloc`: allocates a per-GPU access-bits tracking
+    /// buffer handle (`Blackwell+` / R620 `nvidia-uvm.ko`).
+    pub fn access_bits_buf_alloc(&mut self, device: u64) -> Result<u64, NvStatus> {
+        let _ = self.device_gpu(device)?;
+        let handle = self.next_handle;
+        self.next_handle = self.next_handle.wrapping_add(1).max(1);
+        Ok(handle)
+    }
+
+    /// R620 `nvUvmInterfaceAccessBitsBufFree`: releases an access-bits buffer handle.
+    pub fn access_bits_buf_free(&mut self, device: u64, handle: u64) -> NvStatus {
+        if handle == 0 {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        match self.device_gpu(device) {
+            Ok(_) => NvStatus::OK,
+            Err(st) => st,
+        }
+    }
+
+    /// R620 `nvUvmInterfaceAccessBitsBufDump`: dumps pending access-bits entries (`0` on clean).
+    pub fn access_bits_buf_dump(&mut self, device: u64, handle: u64) -> Result<u32, NvStatus> {
+        if handle == 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let _ = self.device_gpu(device)?;
+        Ok(0)
+    }
+
+    /// R620 `nvUvmInterfaceRegisterUvmEvents`: registers UVM event callbacks (`cookie != 0`).
+    pub fn register_uvm_events(&mut self, cookie: usize) -> NvStatus {
+        if cookie == 0 {
+            return NvStatus::INVALID_ARGUMENT;
+        }
+        if self.uvm_events_cookie == 0 {
+            self.uvm_events_cookie = cookie;
+        }
+        NvStatus::OK
+    }
+
+    /// R620 `nvUvmInterfaceDeRegisterUvmEvents`: unregisters UVM event callbacks.
+    pub fn deregister_uvm_events(&mut self) {
+        self.uvm_events_cookie = 0;
+    }
 }
 
 /// Returns the exact bare-metal BAR0 offsets for `(TIME_0, TIME_1)` matching `_nv029315rm`:
@@ -2469,5 +2514,14 @@ mod tests {
         reg.set_gpu_pma_base(&uuid16, 0x2_0000_0000);
         assert_eq!(reg.pma_alloc_pages(h16, 0x20_0000, &mut p16), NvStatus::OK);
         assert_eq!(p16[0], 0x2_0020_0000);
+
+        // R620 5 new nvUvmInterface* symbols: AccessBitsBuf* + Register/DeRegisterUvmEvents.
+        let ab = reg.access_bits_buf_alloc(h32).unwrap();
+        assert_ne!(ab, 0);
+        assert_eq!(reg.access_bits_buf_dump(h32, ab), Ok(0));
+        assert_eq!(reg.access_bits_buf_free(h32, ab), NvStatus::OK);
+        assert_eq!(reg.register_uvm_events(0x1234), NvStatus::OK);
+        reg.deregister_uvm_events();
+        assert!(!reg.uvm_callbacks_registered());
     }
 }

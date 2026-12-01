@@ -5,11 +5,25 @@ NV_RS_PCI_H := $(srctree)/include/linux/pci.h
 ifeq ($(shell grep -A2 -E 'pci_resize_resource' $(NV_RS_PCI_H) 2>/dev/null | grep -q exclude_bars && echo y),y)
 ccflags-y += -DNV_RS_PCI_RESIZE_EXCLUDE_BARS
 endif
-obj-m += nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_drm.o nvidia_rs_peermem.o
+NV_RS_TIMER_H := $(srctree)/include/linux/timer.h
+ifeq ($(shell grep -q 'timer_delete_sync' $(NV_RS_TIMER_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_TIMER_DELETE_SYNC
+endif
+NV_RS_MM_H := $(srctree)/include/linux/mm.h
+ifeq ($(shell grep -q 'vm_flags_set' $(NV_RS_MM_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_VM_FLAGS_SET
+endif
+ifeq ($(shell grep -q 'vma_flags_set_word' $(NV_RS_MM_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_VMA_FLAGS_SET_WORD
+endif
+obj-m += nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_peermem.o
+ifneq ($(CONFIG_DRM),)
+obj-m += nvidia_rs_drm.o
+endif
 nvidia_rs_modeset-y := nvidia-modeset/nvidia_rs_modeset.o
 nvidia_rs_drm-y := nvidia-drm/nvidia_rs_drm.o
 nvidia_rs_peermem-y := nvidia-peermem/nvidia_rs_peermem.o
-nvidia_rs-y := nvidia/diagnostic.o nvidia/rmapi_node.o nvidia/uvm_node.o nvidia/uvm_iface_exports.o nvidia/modeset_iface_exports.o nvidia/pci_driver.o nvidia/gpu_owner.o nvidia/pci_adapter.o nvidia/dma_adapter.o nvidia/dmabuf_p2p.o nvidia/hwmon_adapter.o nvidia/irq_adapter.o nvidia/clock_adapter.o nvidia/clock_store_adapter.o nvidia/registry_adapter.o nvidia/software_manager_adapter.o nvidia/nano_timer_adapter.o nvidia/event_work_adapter.o nvidia/scheduling_adapter.o nvidia/thread_adapter.o nvidia/thread_state_adapter.o nvidia/memory_copy.o nvidia/rom_buffer.o nvidia/rom_fw_adapter.o nvidia/rom_acpi_adapter.o nvidia/rust-core.o
+nvidia_rs-y := nvidia/diagnostic.o nvidia/rmapi_node.o nvidia/uvm_node.o nvidia/uvm_iface_exports.o nvidia/modeset_iface_exports.o nvidia/pci_driver.o nvidia/gpu_owner.o nvidia/pci_adapter.o nvidia/ga10x_adapter.o nvidia/dma_adapter.o nvidia/dmabuf_p2p.o nvidia/hwmon_adapter.o nvidia/irq_adapter.o nvidia/clock_adapter.o nvidia/clock_store_adapter.o nvidia/registry_adapter.o nvidia/software_manager_adapter.o nvidia/nano_timer_adapter.o nvidia/event_work_adapter.o nvidia/scheduling_adapter.o nvidia/thread_adapter.o nvidia/thread_state_adapter.o nvidia/memory_copy.o nvidia/rom_buffer.o nvidia/rom_fw_adapter.o nvidia/rom_acpi_adapter.o nvidia/rust-core.o
 # Record Kbuild command metadata for modpost, as with shipped binary objects.
 # Kernels with CONFIG_DEBUG_INFO_BTF encode the linked module with pahole, which
 # cannot recode rustc's DWARF: it fails with "tag__recode_dwarf_type: couldn't

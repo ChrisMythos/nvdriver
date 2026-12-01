@@ -473,6 +473,8 @@ pub struct LiveEngine {
     /// BAR1 PDE1 VRAM address & extended directory range `[4..bar1_ext_dir_end)` for cleanup.
     pub bar1_ext_pde1: u64,
     pub bar1_ext_dir_end: u32,
+    /// VRAM bytes the extended BAR1 identity window maps from 0 (0: only bar1_bringup's window).
+    pub bar1_ext_bytes: u64,
     /// GV100 hardware replayable MMU fault buffer ring (`0x100e38..0x100e48`).
     pub fault_ring: ReplayableFaultRing,
     pub fault_ring_phys: u64,
@@ -540,6 +542,7 @@ impl LiveEngine {
             scrub_ce: ScrubCeState::empty(),
             bar1_ext_pde1: 0,
             bar1_ext_dir_end: 0,
+            bar1_ext_bytes: 0,
             fault_ring: ReplayableFaultRing::new(),
             fault_ring_phys: 0,
             fault_ring_cpu: core::ptr::null_mut(),
@@ -693,6 +696,21 @@ impl LiveEngine {
     /// Arms storm-guarded PGRAPH-only (`0x1000`) PCI interrupts when `live_pci_irq=1`.
     #[inline(never)]
     pub fn arm_pgraph_irq(&mut self) {
+        // with nvdriver's own interrupt service off, the GV100's engine non-stall interrupts still become RM events
+        // (ga10x_events.rs) on the GPU's cold IRQ owner
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.active
+            && !self.pci.is_null()
+            && !unsafe { nv_rs_live_pci_irq() }
+            && self.irq_handle.is_null()
+            && matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+        {
+            let (raw, gen) = lookup_cold_irq_handle(self.pci);
+            if !raw.is_null() && gen != 0 && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0 {
+                self.irq_handle = raw;
+            }
+            return;
+        }
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
             return;
         }
@@ -706,6 +724,17 @@ impl LiveEngine {
             if !raw.is_null() && gen != 0 {
                 let err = if self.bound_irq_handle == raw && self.bound_irq_gen == gen {
                     0
+                } else if matches!(self.arch_mode, EngineArchMode::VoltaGv100) && cfg!(not(nv_rs_edu_guest)) {
+                    // on a GV100 the GA10x event code's callbacks wrap these and add RM events from the engines'
+                    // non-stall interrupts (ga10x_events.rs)
+                    #[cfg(not(nv_rs_edu_guest))]
+                    {
+                        unsafe { crate::ga10x_events::gv100_chain(raw, self.pci, self.gpu_id, &LIVE_IRQ_OPS, (self as *mut Self).cast()) }
+                    }
+                    #[cfg(nv_rs_edu_guest)]
+                    {
+                        unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, (self as *mut Self).cast()) }
+                    }
                 } else {
                     unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, (self as *mut Self).cast()) }
                 };
@@ -1690,6 +1719,7 @@ impl LiveEngine {
     fn extend_bar1_identity_map(&mut self, vram_usable: u64) {
         self.bar1_ext_pde1 = 0;
         self.bar1_ext_dir_end = 0;
+        self.bar1_ext_bytes = 0;
         if !self.active
             || self.pci.is_null()
             || !matches!(self.arch_mode, EngineArchMode::VoltaGv100)
@@ -1775,6 +1805,13 @@ impl LiveEngine {
         }
         self.bar1_ext_pde1 = pde1;
         self.bar1_ext_dir_end = max_dir;
+        // what the installed directories map from VRAM 0 (a failed allocation ends the loop early); none installed:
+        // 0, bar1_bringup's window applies
+        self.bar1_ext_bytes = if max_dir > 4 {
+            (u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base
+        } else {
+            0
+        };
         self.flush_bus();
         // Invalidate BAR1 MMU TLB (VID_MEM PDB aperture = 0, INVALIDATE_ENTRIES = 0x8000_00c5).
         for _ in 0..10_000 {
@@ -1807,6 +1844,7 @@ impl LiveEngine {
         }
         self.bar1_ext_pde1 = 0;
         self.bar1_ext_dir_end = 0;
+        self.bar1_ext_bytes = 0;
     }
 
     /// Initializes the internal GV100 Copy Engine (`0xC3B5`) channel on CE3 (`SCRUB_RUNLIST = 7`,
@@ -2473,11 +2511,13 @@ impl LiveEngine {
         if !self.active || pdb_phys == 0 {
             return;
         }
+        let pdb_in_vram = pdb_phys >= self.vram_floor && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
+        let pdb_is_sysmem = !pdb_in_vram;
         match self.arch_mode {
             EngineArchMode::Maxwell(_) => {
                 let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
                     pdb_phys,
-                    pdb_is_sysmem: true,
+                    pdb_is_sysmem,
                     all_va: true,
                     all_pdb: true,
                     hubtlb_only: false,
@@ -2494,7 +2534,7 @@ impl LiveEngine {
                 let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(
                     mmu_v2_pascal::TlbInvalidateParams {
                         pdb_phys,
-                        pdb_is_sysmem: true,
+                        pdb_is_sysmem,
                         all_va: true,
                         all_pdb: true,
                         replay_mode: 0,
@@ -2593,6 +2633,7 @@ impl LiveEngine {
         pci: *mut c_void,
         profile: &'static LegacyChipProfile,
         main_ctx_size: u64,
+        vram_bytes: u64,
     ) {
         self.gpu_id = gpu_id;
         self.pci = pci;
@@ -2602,8 +2643,14 @@ impl LiveEngine {
             EngineArchMode::Pascal(profile.id)
         };
         self.num_channels = profile.max_channels;
-        self.vram_cursor = 0x3_fd00_0000;
-        self.vram_floor = 0x3_e000_0000;
+        let total = if vram_bytes >= 256 * 1024 * 1024 {
+            vram_bytes
+        } else {
+            16 * 1024 * 1024 * 1024
+        };
+        let reserved = (total / 8).min(512 * 1024 * 1024);
+        self.vram_floor = total.saturating_sub(reserved);
+        self.vram_cursor = total.saturating_sub(48 * 1024 * 1024);
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
@@ -3758,6 +3805,7 @@ impl LiveEnginePool {
         pci: *mut c_void,
         profile: &'static LegacyChipProfile,
         main_ctx_size: u64,
+        vram_bytes: u64,
     ) {
         let slot = self
             .engines
@@ -3765,7 +3813,7 @@ impl LiveEnginePool {
             .position(|e| e.active && e.gpu_id == gpu_id)
             .or_else(|| self.engines.iter().position(|e| !e.active));
         if let Some(idx) = slot {
-            self.engines[idx].activate_legacy(gpu_id, pci, profile, main_ctx_size);
+            self.engines[idx].activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes);
         }
     }
 

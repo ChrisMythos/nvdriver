@@ -41,6 +41,7 @@ struct nv_rs_pci {
     bool removed;
     unsigned int dma_bits;
     unsigned int dma_users;
+    bool dma_widen_warned;
 };
 static void nv_rs_pci_release(struct kref *ref)
 {
@@ -169,7 +170,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                 pci_release_resource(pdev, bar1);
                 pci_release_resource(pdev, bar3);
                 for (;;) {
-#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0) || defined(UTS_UBUNTU_RELEASE_ABI)
+#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
                     r = pci_resize_resource(pdev, bar1, requested, 0);
 #else
                     r = pci_resize_resource(pdev, bar1, requested);
@@ -189,7 +190,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                 if ((pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET) ||
                     (pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET)) {
                     if (requested != old_size) {
-#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0) || defined(UTS_UBUNTU_RELEASE_ABI)
+#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
                         (void)pci_resize_resource(pdev, bar1, old_size, 0);
 #else
                         (void)pci_resize_resource(pdev, bar1, old_size);
@@ -263,6 +264,36 @@ int nv_rs_pci_dma_acquire(struct nv_rs_pci *p, unsigned int bits)
         if (p->dma_bits != bits)
             error = dma_set_mask_and_coherent(&p->pdev->dev, DMA_BIT_MASK(bits));
         if (!error) { p->dma_bits = bits; p->dma_users++; }
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+/* Raises the device's streaming DMA mask (dma_map_page and friends) while DMA leases exist. The coherent mask and the
+ * lease width (dma_bits) stay as they are: every DMA context and coherent allocation made under the narrower width,
+ * and every later 32-bit lease, keep working, and a streaming address handed out under the old mask stays valid under
+ * the wider one. A GPU's probe keeps a 32-bit lease for its lifetime; with the streaming mask left at 32 bits every
+ * client page above 4 GiB that the DMA API maps for the GPU is bounced through swiotlb (the GPU's writes never reach
+ * the page the CPU reads), or behind a translating IOMMU takes its IOVA from the 4 GiB below the mask until that runs
+ * out. Never lowers the mask. Says so in the kernel log when it raises it, and once per device when it cannot (the
+ * per-page callers have no way to report it). */
+int nv_rs_pci_widen_dma(struct nv_rs_pci *p, unsigned int bits)
+{
+    int error = 0;
+    if (!p || bits < 32 || bits > 64) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) error = -ENODEV;
+    else if (dma_get_mask(&p->pdev->dev) < DMA_BIT_MASK(bits)) {
+        error = dma_set_mask(&p->pdev->dev, DMA_BIT_MASK(bits));
+        if (!error)
+            dev_info(&p->pdev->dev,
+                     "streaming DMA mask raised to %u bits (DMA leases and the coherent mask stay at %u)\n",
+                     bits, p->dma_bits);
+        else if (!p->dma_widen_warned) {
+            p->dma_widen_warned = true;
+            dev_warn(&p->pdev->dev,
+                     "streaming DMA mask not raised to %u bits (error %d): client pages stay limited to the old mask "
+                     "(swiotlb bounce buffers, or a small IOVA space behind an IOMMU)\n", bits, error);
+        }
     }
     mutex_unlock(&p->access);
     return error;
@@ -477,6 +508,24 @@ int nv_rs_pci_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_access(p, offset, &value, true);
+}
+int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)
+{
+    u32 i;
+    int error = 0;
+    if (!p || (offset & 3)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !p->bar0)
+        error = -ENODEV;
+    else if (offset > p->length || (u64)count * 4 > p->length - offset)
+        error = -ERANGE;
+    else {
+        char __iomem *dst = (char __iomem *)p->bar0 + offset;
+        for (i = 0; i < count; i++)
+            writel(value, dst + 4 * i);
+    }
+    mutex_unlock(&p->access);
+    return error;
 }
 /* Explicit readback for a caller-selected safe register, never unconditional
  * offset-zero reads after writes: register side effects are chip-specific. */

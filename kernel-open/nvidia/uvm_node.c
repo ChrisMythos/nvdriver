@@ -44,6 +44,11 @@ extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *repla
                                                u64 *cancelled_va_out);
 
 static DEFINE_MUTEX(nv_rs_uvm_lock);
+/* rmapi_node.c's lock, taken after nv_rs_uvm_lock where GPU state changes: UVM calls reach the RM objects of a GPU
+ * run by GSP-RM (src/nvidia/kernel/gsp_route.rs) and GSP-RM's RPC channel, which the RM API node uses under its lock */
+void nv_rs_rmapi_node_lock(void);
+int nv_rs_rmapi_node_trylock(void);
+void nv_rs_rmapi_node_unlock(void);
 static atomic_t nv_rs_uvm_fault_poll_active = ATOMIC_INIT(0);
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_uvm_fault_work, nv_rs_uvm_fault_work_fn);
@@ -82,10 +87,14 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
     if (!atomic_read(&nv_rs_uvm_fault_poll_active))
         return;
     if (mutex_trylock(&nv_rs_uvm_lock)) {
-        raw = nv_rs_uvm_service_replayable_faults(&mapped, &replays,
-                                                  &cancelled_gpu_id,
-                                                  &cancelled_inst_ptr,
-                                                  &cancelled_va);
+        /* only tried: the RM API side may stop this worker while it holds the lock */
+        if (nv_rs_rmapi_node_trylock()) {
+            raw = nv_rs_uvm_service_replayable_faults(&mapped, &replays,
+                                                      &cancelled_gpu_id,
+                                                      &cancelled_inst_ptr,
+                                                      &cancelled_va);
+            nv_rs_rmapi_node_unlock();
+        }
         mutex_unlock(&nv_rs_uvm_lock);
         if (raw > 0) {
             pr_info("nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=%u replays=%u\n",
@@ -437,7 +446,9 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     if (!handle)
         return 0;
     mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_rmapi_node_lock();
     nv_rs_uvm_file_release(handle->state);
+    nv_rs_rmapi_node_unlock();
     mutex_unlock(&nv_rs_uvm_lock);
     kvfree(handle->state);
     kfree(handle);
@@ -484,7 +495,9 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         kvfree(buf);
         return -ERESTARTSYS;
     }
+    nv_rs_rmapi_node_lock();
     rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other);
+    nv_rs_rmapi_node_unlock();
     if (nv_rs_runtime_engines()) {
         size_t status_off = 0;
         u32 rm_st = 0;
@@ -543,7 +556,9 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
         return -EBADFD;
     shared_rw = (vma->vm_flags & (VM_SHARED | VM_READ | VM_WRITE)) ==
                 (VM_SHARED | VM_READ | VM_WRITE);
-#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
+    vma_flags_set_word(&vma->flags, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY);
+#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
     vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY);
 #else
     vma->vm_flags |= VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY;
@@ -587,6 +602,29 @@ int nv_rs_uvm_node_init(void)
     return misc_register(&nv_rs_uvm_device);
 }
 
+static void nv_rs_uvm_drain_cpu_dma_ht(void)
+{
+    unsigned long flags;
+    struct nv_rs_uvm_cpu_dma_entry *e;
+    struct hlist_node *tmp;
+    HLIST_HEAD(dead);
+    unsigned int bkt;
+
+    spin_lock_irqsave(&nv_rs_uvm_cpu_dma_lock, flags);
+    hash_for_each_safe(nv_rs_uvm_cpu_dma_ht, bkt, tmp, e, node) {
+        hash_del(&e->node);
+        hlist_add_head(&e->node, &dead);
+    }
+    spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
+
+    hlist_for_each_entry_safe(e, tmp, &dead, node) {
+        dma_unmap_page(e->dev, e->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        put_page(e->page);
+        put_device(e->dev);
+        kfree(e);
+    }
+}
+
 void nv_rs_uvm_node_exit(void)
 {
     nv_rs_uvm_fault_poll_stop();
@@ -594,4 +632,5 @@ void nv_rs_uvm_node_exit(void)
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_node_cleanup();
     mutex_unlock(&nv_rs_uvm_lock);
+    nv_rs_uvm_drain_cpu_dma_ht();
 }

@@ -42,21 +42,50 @@ impl VideoEngine {
 
     /// BAR0 Falcon base address on GV100 (`_nv046934rm` / `_nv055811rm`).
     pub const fn base(self) -> u32 {
-        match self {
-            Self::Nvdec0 => 0x0008_4000,
-            Self::Nvenc0 => 0x001c_8000,
-            Self::Nvenc1 => 0x001c_c000,
-            Self::Nvenc2 => 0x001d_0000,
-            Self::Sec2 => 0x0008_7000,
+        self.base_for_arch(0x140)
+    }
+
+    /// Architecture-parameterized BAR0 Falcon base address across Maxwell, Pascal, Volta,
+    /// Turing, and Ampere+.
+    pub const fn base_for_arch(self, arch_id: u32) -> u32 {
+        match (arch_id, self) {
+            // Maxwell (GM10x/GM20x) & Pascal (GP10x): NVDEC0=0x84000, NVENC0..2=0x1c8000/1cc000/1d0000, SEC2=0x87000
+            (0x110..=0x14f, Self::Nvdec0) => 0x0008_4000,
+            (0x110..=0x14f, Self::Nvenc0) => 0x001c_8000,
+            (0x110..=0x14f, Self::Nvenc1) => 0x001c_c000,
+            (0x110..=0x14f, Self::Nvenc2) => 0x001d_0000,
+            (0x110..=0x14f, Self::Sec2) => 0x0008_7000,
+            // Turing (TU10x/TU11x) & Ampere+ (GA10x/AD10x/GH100/GB10x): NVDEC0=0x848000
+            (_, Self::Nvdec0) => 0x0084_8000,
+            (_, Self::Nvenc0) => 0x001c_8000,
+            (_, Self::Nvenc1) => 0x001c_c000,
+            (_, Self::Nvenc2) => 0x001d_0000,
+            (_, Self::Sec2) => 0x0084_0000,
         }
     }
 
     /// RM class ID exposed on GV100.
     pub const fn class_id(self) -> u32 {
-        match self {
-            Self::Nvdec0 => 0xc3b0,
-            Self::Nvenc0 | Self::Nvenc1 | Self::Nvenc2 => 0xc3b7,
-            Self::Sec2 => 0xb6b9,
+        self.class_id_for_arch(0x140)
+    }
+
+    /// Architecture-parameterized RM class ID (Maxwell `0xb0b0`, Pascal `0xc1b0`/`0xc2b0`,
+    /// Volta `0xc3b0`/`0xc3b7`, Turing `0xc4b0`/`0xc4b7`, Ampere+ `0xc6b0`/`0xc7b7`).
+    pub const fn class_id_for_arch(self, arch_id: u32) -> u32 {
+        match (arch_id, self) {
+            (_, Self::Sec2) => 0xb6b9,
+            (0x110..=0x12f, Self::Nvdec0) => 0xb0b0,
+            (0x110..=0x12f, _) => 0xb0b7,
+            (0x130, Self::Nvdec0) => 0xc1b0,
+            (0x130, _) => 0xc1b7,
+            (0x131..=0x13f, Self::Nvdec0) => 0xc2b0,
+            (0x131..=0x13f, _) => 0xc2b7,
+            (0x140..=0x14f, Self::Nvdec0) => 0xc3b0,
+            (0x140..=0x14f, _) => 0xc3b7,
+            (0x160..=0x16f, Self::Nvdec0) => 0xc4b0,
+            (0x160..=0x16f, _) => 0xc4b7,
+            (_, Self::Nvdec0) => 0xc6b0,
+            (_, _) => 0xc7b7,
         }
     }
 

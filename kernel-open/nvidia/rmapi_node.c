@@ -22,6 +22,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
 #ifdef CONFIG_COMPAT
@@ -83,6 +84,24 @@ extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
 /* One lock for the whole node: it stands in for the original's RM API lock. User copies
  * are made outside it. */
 static DEFINE_MUTEX(nv_rs_rmapi_lock);
+/* The UVM node (uvm_node.c) and the GA10x code (src/nvidia/kernel/ga10x.rs) take this lock too where they change GPU
+ * state: the object tables, GSP-RM's RPC channel, video memory through the BAR0 window. Order: the UVM lock, then this
+ * one, never the other way round (nothing under this lock takes the UVM lock). */
+void nv_rs_rmapi_node_lock(void);
+void nv_rs_rmapi_node_lock(void)
+{
+    mutex_lock(&nv_rs_rmapi_lock);
+}
+int nv_rs_rmapi_node_trylock(void);
+int nv_rs_rmapi_node_trylock(void)
+{
+    return mutex_trylock(&nv_rs_rmapi_lock);
+}
+void nv_rs_rmapi_node_unlock(void);
+void nv_rs_rmapi_node_unlock(void)
+{
+    mutex_unlock(&nv_rs_rmapi_lock);
+}
 static void *nv_rs_rmapi_state;
 #define NV_RS_RMAPI_MAX_GPUS 32
 #define NV_RS_ESC_REGISTER_FD 0xc9
@@ -217,6 +236,7 @@ struct nv_rs_rmapi_alloc {
     unsigned int users;
     bool user_pinned;
     bool writable;
+    bool freed;
     void *kernel;
     struct page *pages[];
 };
@@ -520,8 +540,12 @@ static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
     return live;
 }
 
-/* Negotiate the device DMA mask through the PCI adapter's access lock so active
- * DMA leases and `dma_bits` bookkeeping stay consistent across callers. */
+/* Raise the device's streaming DMA mask through the PCI adapter's access lock;
+ * the leases, their width (`dma_bits`) and the coherent mask stay as they are.
+ * The GPU's probe holds a 32-bit lease for its lifetime, so a plain
+ * renegotiation fails, and every page above 4 GiB that the DMA API then maps for
+ * the GPU is bounced through swiotlb (the GPU's writes never reach the page the
+ * CPU reads: libcuda waits forever at context creation). */
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
 {
     unsigned long flags;
@@ -539,7 +563,7 @@ void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     if (pci) {
-        (void)nv_rs_pci_negotiate_dma(pci, bits);
+        (void)nv_rs_pci_widen_dma(pci, bits);
         nv_rs_pci_put(pci);
     }
 }
@@ -595,7 +619,7 @@ static struct nv_rs_rmapi_alloc *nv_rs_rmapi_alloc_find(u64 token)
 {
     struct nv_rs_rmapi_alloc *alloc;
     list_for_each_entry(alloc, &nv_rs_rmapi_allocs, link)
-        if (alloc->token == token)
+        if (!alloc->freed && alloc->token == token)
             return alloc;
     return NULL;
 }
@@ -607,12 +631,16 @@ static void nv_rs_rmapi_alloc_unmap(struct nv_rs_rmapi_alloc *alloc)
     alloc->kernel = NULL;
 }
 
-/* Drops one use; the last one frees the record and the allocator's page references. */
+/* Drops one use; the last one unlinks, frees the record, and releases page references. */
 static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
 {
     u64 index;
     if (--alloc->users)
         return;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    if (!list_empty(&alloc->link))
+        list_del_init(&alloc->link);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
     nv_rs_rmapi_alloc_unmap_dma(alloc);
     nv_rs_rmapi_alloc_unmap(alloc);
     if (alloc->user_pinned) {
@@ -752,14 +780,16 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     return 0;
 }
 
-/* nv_free_pages: the RM object is gone; the token names nothing from here on. */
+/* nv_free_pages: the RM object is gone; the token names nothing from here on,
+ * while remaining on nv_rs_rmapi_allocs until users == 0 so hot-unplug DMA
+ * teardown never misses a record still held by a file mapping context. */
 void nv_rs_rmapi_os_free_pages(u64 token)
 {
     struct nv_rs_rmapi_alloc *alloc;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
     if (alloc)
-        list_del(&alloc->link);
+        alloc->freed = true;
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!alloc)
         return;
@@ -1502,6 +1532,28 @@ static const struct vm_operations_struct nv_rs_rmapi_vm_operations = {
  *
  * The context is immutable once valid and holds a use of the allocation until the file is
  * released, so nothing is locked here. */
+static inline void nv_rs_vm_flags_set(struct vm_area_struct *vma, vm_flags_t flags)
+{
+#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
+    vma_flags_set_word(&vma->flags, flags);
+#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+    vm_flags_set(vma, flags);
+#else
+    vma->vm_flags |= flags;
+#endif
+}
+
+static inline void nv_rs_vm_flags_clear(struct vm_area_struct *vma, vm_flags_t flags)
+{
+#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
+    vma_flags_clear_word(&vma->flags, flags);
+#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+    vm_flags_clear(vma, flags);
+#else
+    vma->vm_flags &= ~flags;
+#endif
+}
+
 static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -1517,40 +1569,24 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         if (!size || size > mapping->io_bytes)
             return -ERANGE;
         if (!(mapping->protection & 2)) {
-#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-            vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
-#else
-            vma->vm_flags &= ~(VM_WRITE | VM_MAYWRITE);
-#endif
+            nv_rs_vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
             vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
         }
         if (mapping->caching == 2)
             vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
         else
             vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
-#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-        vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
-#else
-        vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
-#endif
+        nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
         return remap_pfn_range(vma, vma->vm_start, mapping->io_phys >> PAGE_SHIFT,
                                size, vma->vm_page_prot);
     }
     if (mapping->page_index + pages > mapping->alloc->count)
         return -ERANGE;
     if (!(mapping->protection & 2)) {
-#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-        vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
-#else
-        vma->vm_flags &= ~(VM_WRITE | VM_MAYWRITE);
-#endif
+        nv_rs_vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
         vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
     }
-#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
-#else
-    vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
-#endif
+    nv_rs_vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
     vma->vm_ops = &nv_rs_rmapi_vm_operations;
     for (index = mapping->page_index; index < mapping->page_index + pages; index++) {
         /* On failure the caller removes the area and with it the pages inserted so far. */
@@ -1571,6 +1607,50 @@ void nv_rs_rmapi_file_post(u64 owner)
     set_bit(0, &context->events);
     wake_up_interruptible(&context->wait);
 }
+
+/* The engines' non-stall interrupts of `gpu` whose event slots are in `mask` happened (ga10x_events.rs, from an IRQ
+ * thread): the OS-event files registered for them are posted (nv_rs_gpu_events). The lock is only tried: -EBUSY while
+ * the node is busy (the caller tries again; it never waits, so stopping it under the lock cannot deadlock); otherwise
+ * the number of non-stall events registered on the GPU. */
+#ifndef NV_RS_PCI_TEST_EDU /* the guest test module has no GA10x / GV100 event code */
+int nv_rs_rmapi_engine_events(u32 gpu, u32 mask);
+int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
+{
+    extern u32 nv_rs_gpu_events(void *node, u32 gpu, u32 mask);
+    int n;
+
+    if (!mutex_trylock(&nv_rs_rmapi_lock))
+        return -EBUSY;
+    n = nv_rs_rmapi_state ? (int)nv_rs_gpu_events(nv_rs_rmapi_state, gpu, mask) : 0;
+    mutex_unlock(&nv_rs_rmapi_lock);
+    return n;
+}
+
+/* An IRQ thread ran out of tries (the node busy for ~200 ms in one go): the slots stay pending in the event code and
+ * this work posts them once the lock is free (nv_rs_gpu_events_retry), without waiting for another interrupt. It
+ * only tries the lock too (again every 5 ms), so a teardown holding the lock never waits for it; cancelled at node
+ * exit. */
+static void nv_rs_rmapi_events_retry_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_rmapi_events_retry, nv_rs_rmapi_events_retry_fn);
+static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
+{
+    extern void nv_rs_gpu_events_retry(void *node);
+
+    if (!mutex_trylock(&nv_rs_rmapi_lock)) {
+        schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(5));
+        return;
+    }
+    if (nv_rs_rmapi_state)
+        nv_rs_gpu_events_retry(nv_rs_rmapi_state);
+    mutex_unlock(&nv_rs_rmapi_lock);
+}
+
+void nv_rs_rmapi_engine_events_later(void);
+void nv_rs_rmapi_engine_events_later(void)
+{
+    schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
+}
+#endif
 
 static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
 {
@@ -1901,6 +1981,10 @@ void nv_rs_rmapi_node_exit(void)
 {
     if (!nv_rs_rmapi_state)
         return;
+#ifndef NV_RS_PCI_TEST_EDU
+    /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
+    cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
+#endif
     /* Deregistration waits for no one: open files pin the module, so none exist here. The
      * PCI driver removes its GPUs' device nodes before this runs; a node that is still
      * live is removed here. */

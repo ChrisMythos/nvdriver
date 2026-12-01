@@ -21,6 +21,14 @@ struct nv_rs_nano_timer {
     void *payload;
     bool stopping,closed;
 };
+static inline int nv_rs_timer_delete_sync(struct timer_list *t)
+{
+#if defined(NV_RS_HAVE_TIMER_DELETE_SYNC) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+    return timer_delete_sync(t);
+#else
+    return del_timer_sync(t);
+#endif
+}
 static bool process_context(void)
 { return !in_interrupt() && !irqs_disabled() && !in_atomic(); }
 void *nv_rs_nano_payload_alloc(size_t bytes)
@@ -97,7 +105,7 @@ int nv_rs_nano_cancel(struct nv_rs_nano_timer *owner,u32 *was_active)
     }
     owner->stopping=true;
     spin_unlock_irqrestore(&owner->state_lock,flags);
-    active=owner->jiffy?timer_delete_sync(&owner->jiffy_timer):hrtimer_cancel(&owner->timer);
+    active=owner->jiffy?nv_rs_timer_delete_sync(&owner->jiffy_timer):hrtimer_cancel(&owner->timer);
     spin_lock_irqsave(&owner->state_lock,flags);
     owner->stopping=false;
     spin_unlock_irqrestore(&owner->state_lock,flags);
@@ -115,7 +123,7 @@ int nv_rs_nano_destroy(struct nv_rs_nano_timer *owner)
     spin_lock_irqsave(&owner->state_lock,flags);
     owner->closed=true;owner->stopping=true;
     spin_unlock_irqrestore(&owner->state_lock,flags);
-    if(owner->jiffy)timer_delete_sync(&owner->jiffy_timer);else hrtimer_cancel(&owner->timer);
+    if(owner->jiffy)nv_rs_timer_delete_sync(&owner->jiffy_timer);else hrtimer_cancel(&owner->timer);
     mutex_unlock(&owner->stop_lock);
     kfree(owner);return 0;
 }
