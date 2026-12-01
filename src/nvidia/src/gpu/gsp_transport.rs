@@ -437,6 +437,13 @@ impl R620LinkedQueues {
 
     /// Exchanges the initial unencrypted GMCAPI command. The caller supplies
     /// the encoded system-info payload and decodes returned static info.
+    ///
+    /// Like `_kgspRpcDrainOneEvent`, any message that is not the matching
+    /// response is consumed first. Events that bootup handles without the API
+    /// lock are dropped. Anything else is reported through `unhandled` as
+    /// `(nvdm_type, id)` and fails with `NOT_SUPPORTED` instead of being
+    /// acknowledged without service.
+    #[allow(clippy::too_many_arguments)]
     pub fn init_rpc(
         &mut self,
         io: &mut impl RegisterIo,
@@ -445,8 +452,9 @@ impl R620LinkedQueues {
         system_info: &[u8],
         sequence: u64,
         mut retry: impl FnMut() -> bool,
+        mut unhandled: impl FnMut(u32, u32),
     ) -> Result<usize, NvStatus> {
-        use super::gsp_rpc::{gmcapi_cmd, GmcApiHeader};
+        use super::gsp_rpc::{gmcapi_cmd, GmcApiHeader, NVDM_TYPE_GMCAPI};
         const RESPONSE_CAPACITY: u32 = 48 * 1024;
         let invalid = NvStatus::INVALID_ARGUMENT;
         if frame.len()
@@ -465,21 +473,31 @@ impl R620LinkedQueues {
         );
         self.submit_gmcapi(io, memory, frame, header, system_info, &mut retry)?;
 
-        let R620Incoming::Gmc(response, payload) = self.receive_status(io, memory, frame, retry)?
-        else {
-            return Err(invalid);
+        let (param, response_len) = loop {
+            match self.receive_status(io, memory, frame, &mut retry)? {
+                R620Incoming::Gmc(response, payload)
+                    if response.is_response()
+                        && response.command_id() == header.command_id()
+                        && response.sequence == sequence =>
+                {
+                    break (response.param, payload.len());
+                }
+                R620Incoming::Rm(rpc, _) if is_r620_bootup_event(rpc.function) => {}
+                R620Incoming::Rm(rpc, _) => {
+                    unhandled(NVDM_TYPE_RM_RPC.into(), rpc.function);
+                    return Err(NvStatus::NOT_SUPPORTED);
+                }
+                R620Incoming::Gmc(other, _) => {
+                    unhandled(NVDM_TYPE_GMCAPI.into(), other.command_id());
+                    return Err(NvStatus::NOT_SUPPORTED);
+                }
+            }
         };
-        let response_len = payload.len();
-        if !response.is_response()
-            || response.command_id() != header.command_id()
-            || response.sequence != sequence
-            || response_len > RESPONSE_CAPACITY as usize
-            || !response_len.is_multiple_of(8)
-        {
+        if response_len > RESPONSE_CAPACITY as usize || !response_len.is_multiple_of(8) {
             return Err(invalid);
         }
-        if response.param != 0 {
-            return Err(NvStatus(response.param));
+        if param != 0 {
+            return Err(NvStatus(param));
         }
         let payload_offset = MSG_ELEM_HDR_620_NO_ENC + super::gsp_rpc::GMCAPI_HEADER_BYTES;
         for index in 0..response_len {
@@ -487,6 +505,19 @@ impl R620LinkedQueues {
         }
         Ok(response_len)
     }
+}
+
+/// Events `_kgspProcessRpcEvent` handles during bootup without the API lock
+/// (`POLL_BOOTUP` shortlist in 620 `kernel_gsp.c`, `[A]`). None needs a reply.
+pub const fn is_r620_bootup_event(function: u32) -> bool {
+    matches!(
+        function,
+        event::UCODE_LIBOS_PRINT
+            | event::GSP_LOCKDOWN_NOTICE
+            | event::GSP_POST_NOCAT_RECORD
+            | event::OS_ERROR_LOG
+            | event::PFM_REQ_HNDLR_STATE_SYNC_CALLBACK
+    )
 }
 
 /// Page-ring queue indices matching `NV_PGSP_QUEUE_HEAD`/`TAIL` (`_nv034199rm`/`_nv041429rm`).
@@ -1632,9 +1663,15 @@ mod tests {
         .unwrap();
         let mut scratch = vec![0; 16 * 4096];
         assert_eq!(
-            queue.init_rpc(&mut regs, &mut dma, &mut scratch, &system, sequence, || {
-                false
-            }),
+            queue.init_rpc(
+                &mut regs,
+                &mut dma,
+                &mut scratch,
+                &system,
+                sequence,
+                || { false },
+                |_, _| panic!("unexpected callback")
+            ),
             Ok(response.len()),
         );
         assert_eq!(&scratch[..response.len()], &response);
@@ -1671,6 +1708,51 @@ mod tests {
         assert_eq!(
             &dma.0[0x42000..0x42004],
             &super::super::gsp_rpc::MCTP_MAGIC_SEEN.to_le_bytes()
+        );
+
+        // A host callback request before the GSP_INIT reply is reported, not acked.
+        regs.commanded = false;
+        pack_gmcapi_620(
+            &mut dma.0[0x42000..],
+            GmcApiHeader::request(gmcapi_cmd::EXEC_HS_BINARY, 0, 7, 0),
+            &[],
+        )
+        .unwrap();
+        let mut queue = R620LinkedQueues::link(
+            &mut regs,
+            |_, header| {
+                for (out, value) in header
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip([2u32, 0x80000, 4096, 127, 4096])
+                {
+                    *out = value.to_le_bytes();
+                }
+                Ok(())
+            },
+            || false,
+        )
+        .unwrap();
+        let mut seen = None;
+        assert_eq!(
+            queue.init_rpc(
+                &mut regs,
+                &mut dma,
+                &mut scratch,
+                &system,
+                sequence,
+                || false,
+                |kind, id| { seen = Some((kind, id)) }
+            ),
+            Err(NvStatus::NOT_SUPPORTED),
+        );
+        assert_eq!(
+            seen,
+            Some((
+                super::super::gsp_rpc::NVDM_TYPE_GMCAPI as u32,
+                gmcapi_cmd::EXEC_HS_BINARY
+            ))
         );
     }
 

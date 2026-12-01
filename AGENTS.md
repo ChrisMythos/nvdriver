@@ -27,6 +27,8 @@ We are building a clean-room Rust driver that matches the **exact behavior** of 
    - Before writing or changing any RM control, RM class constructor/destructor, UVM ioctl, MMU/page-table format, FIFO/runlist/CCSR sequence, FECS/GPCCS/PMU/SEC2/ACR protocol, or GR context sequence, inspect the corresponding function(s) in the closed driver (`nv-kernel.o_binary`, `nvidia-uvm.ko`, `libcuda.so.580.178.04`) using the **REA MCP tools**.
    - Do **not** guess struct layouts, field offsets, bitfields, status codes, error ordering, or hardware register sequences.
 
+   - The REA MCP is not mandatory. When it is not available in a session, do the same inspection with the `leanrea` skill and the local tools it lists (`r2`, `ghidra`, `objdump`, `strings`) on the firmware and driver binaries. Mark every claim as seen (cite file:offset or symbol) or inferred, and keep it out of the `[T]`/`[O]` category.
+
 2. **Use the full REA toolset — not only Ghidra pseudocode.**
    - Combine the right REA tools for the question:
      - `procedure_pseudo_code` for high-level control flow and status ordering.

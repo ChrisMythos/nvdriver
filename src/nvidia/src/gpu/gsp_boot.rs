@@ -1312,6 +1312,7 @@ mod tests {
                     fwsec_retries.get() <= 3
                 },
                 |current| progress = Some(current),
+                |_, _| {},
             );
             assert_eq!(exposed, !wpr_already_up);
             if wpr_already_up {
@@ -2078,6 +2079,7 @@ impl AdaColdBoot<'_> {
         expose_dma: impl FnOnce() -> Result<(), nv_rs_abi::NvStatus>,
         retry: impl Fn(AdaBootWait) -> bool,
         mut progress: impl FnMut(AdaBootStage),
+        unhandled: impl FnMut(u32, u32),
     ) -> Result<
         (
             super::gsp_transport::R620LinkedQueues,
@@ -2161,6 +2163,7 @@ impl AdaColdBoot<'_> {
             encoded_system_info,
             self.init_sequence,
             || retry(AdaBootWait::InitRpc),
+            unhandled,
         )?;
         progress(AdaBootStage::StaticInfo);
         let info = R620StaticInfo::decode(&frame[..size])?;

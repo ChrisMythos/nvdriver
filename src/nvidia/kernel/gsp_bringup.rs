@@ -88,6 +88,8 @@ const NOTE_GSP_ADA_COLD_STAGE: u32 = 0x4753_000e;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GSP_ADA_FWSEC_TIMEOUT: u32 = 0x4753_000f;
 const NOTE_GSP_BINDATA_DMA: u32 = 0x4753_0010;
+const NOTE_GSP_UNHANDLED_KIND: u32 = 0x4753_0011;
+const NOTE_GSP_UNHANDLED_ID: u32 = 0x4753_0012;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GSP_ADA_STATUS_HEADER: u32 = 0x4753_0020;
 #[cfg(not(nv_rs_edu_guest))]
@@ -532,6 +534,7 @@ impl R620PreparedDma {
         enable_dma: impl FnOnce() -> Result<(), NvStatus>,
         retry: impl Fn(AdaBootWait) -> bool,
         progress: impl FnMut(AdaBootStage),
+        unhandled: impl FnMut(u32, u32),
     ) -> Result<R620StaticInfo<'out>, i32> {
         if self.dma_exposed || self.buffers_closed {
             return Err(-16);
@@ -558,7 +561,7 @@ impl R620PreparedDma {
         let boot_result = boot.execute(io, &mut memory, frame, system_info, || {
                 self.dma_exposed = true;
                 enable_dma()
-            }, retry, progress);
+            }, retry, progress, unhandled);
         let (queues, info) = match boot_result {
             Ok(result) => result,
             Err(status) => {
@@ -837,6 +840,10 @@ fn run_r620_ada_runtime(
         |stage| {
             last_stage.set(Some(stage));
             unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_COLD_STAGE, stage as u32) };
+        },
+        |kind, id| unsafe {
+            nv_rs_bringup_note(pci, NOTE_GSP_UNHANDLED_KIND, kind);
+            nv_rs_bringup_note(pci, NOTE_GSP_UNHANDLED_ID, id);
         },
     );
     if let Err(error) = result {
@@ -1902,7 +1909,7 @@ fn test_r620_init_exchange(
             flush_hi: 0,
             flush_lo: 0,
         };
-        let boot = owner.start_ada(&mut regs, frame, CHIP_ID, POLL_LIMIT, 17, || Ok(()), |_| false, |_| {});
+        let boot = owner.start_ada(&mut regs, frame, CHIP_ID, POLL_LIMIT, 17, || Ok(()), |_| false, |_| {}, |_, _| {});
         if run == GuestAdaRun::DmaFailure {
             if !matches!(boot, Err(-5)) || !regs.scrubber_started || !owner.dma_exposed
                 || owner.start_error != Some(-5)

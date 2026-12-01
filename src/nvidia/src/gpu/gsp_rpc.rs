@@ -180,6 +180,7 @@ pub mod event {
     pub const MMU_FAULT_QUEUED: u32 = 0x1005;
     pub const OS_ERROR_LOG: u32 = 0x1006;
     pub const UCODE_LIBOS_PRINT: u32 = 0x100c;
+    pub const PFM_REQ_HNDLR_STATE_SYNC_CALLBACK: u32 = 0x101a;
     pub const GSP_LOCKDOWN_NOTICE: u32 = 0x101c;
     pub const GSP_POST_NOCAT_RECORD: u32 = 0x1020;
     pub const FECS_ERROR: u32 = 0x1021;

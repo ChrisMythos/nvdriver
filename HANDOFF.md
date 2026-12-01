@@ -4,6 +4,16 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0a. AD107 r99 follow-up (`[A]` static/upstream only, not yet seen on hardware)
+
+r99 passes the sysmem-flush failure; boot now stops at `InitRpc` with -22 because `init_rpc` required the
+first status message to be the GSP_INIT reply. It now drains like upstream `_kgspRpcDrainOneEvent`: bootup
+events (LIBOS_PRINT, LOCKDOWN_NOTICE, NOCAT, OS_ERROR_LOG, PFM sync) are consumed; any other message fails
+with NOT_SUPPORTED and records bringup notes `0x47530011` (nvdm type; 0x25 RM, 0x26 GMCAPI) and
+`0x47530012` (function/command id). If `EXEC_GENERIC_BOOTLOADER` 0x10002 or `EXEC_HS_BINARY` 0x10003
+shows up, those host callbacks must be implemented next (upstream `kgspLoadAndExecute*`).
+Module build here fails at BTF encoding (pre-existing on HEAD, needs nightly toolchain).
+
 ## 0. Latest status (2026-11-28 04:00 UTC)
 
 - **BUMPED `nvdriver`'S TURING–BLACKWELL–RUBIN GSP-RM PATH TO NVIDIA `620.70.06` (`nvidia_rs.ko` SHA-256 `eb330d03fd3e77f5d681986cde00c6c5520f50ab0e11d7381aabb7e43f708d6f`): `19/19` 620.70.06 C-HEADER PARITY ORACLE + `30/30 validate_all.sh` (`863` TESTS) + `119/119 mock_gv100_diff.py` (`0` DIFFS) + `76/76` UVM + `1/1` MODESET + `10/10` KERNEL ABI (`largest_stack: 1000`)!**
