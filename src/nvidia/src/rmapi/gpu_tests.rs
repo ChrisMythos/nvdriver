@@ -2817,6 +2817,18 @@ fn ctrl_ext7_and_ext8_rea_verified_handlers() {
 }
 
 #[test]
+fn ad107_headless_display_queries_succeed_with_zero_masks() {
+    use crate::rmapi::{ctrl_ext9, status};
+
+    for cmd in [ctrl_ext9::CMD_DISP73_0102, ctrl_ext9::CMD_DISP73_0107] {
+        let mut params = [0xAAu8; 12];
+        params[..4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(ctrl_ext9::dispatch(cmd, &mut params), Some(status::OK));
+        assert_eq!(&params[4..12], &[0; 8]);
+    }
+}
+
+#[test]
 fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
     use crate::rmapi::{client, control_table, ctrl_ext10, ctrl_ext9, gpu};
     use std::collections::BTreeSet;
@@ -2901,6 +2913,13 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
         ctrl_ext9::dispatch(ctrl_ext9::CMD_DISP73_0102, &mut b0102),
         Some(status::INVALID_ARGUMENT)
     );
+    let mut b0107 = [0xAAu8; 12];
+    b0107[..4].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext9::dispatch(ctrl_ext9::CMD_DISP73_0107, &mut b0107),
+        Some(status::OK)
+    );
+    assert_eq!(&b0107[4..12], &[0; 8]);
 
     // 3. ctrl_ext10 Remaining Class controls REA-verified handlers
     let mut b2082 = 0xDEAD_BEEFu32.to_le_bytes();

@@ -4927,6 +4927,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CLASS_MEMORY_MULTICAST_FABRIC
             | CLASS_SEMAPHORE_SURFACE
             | 0x70
+            | 0x73
             | 0x90e0
             | 0x90e1
             | 0x90e7
@@ -5315,7 +5316,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | CMD_GPU_NAME_STRING
                 | CMD_PCI_INFO
                 | CMD_PCI_INFO_V2
-                | CMD_BINARY_API_108 => {}
+                | CMD_BINARY_API_108
+                | CMD_INFOROM_BBX_GET_FLUSH_INFO
+                | 0x90e7_0102
+                | 0x0073_0102
+                | 0x0073_0107 => {}
                 CMD_GPU_GID_INFO if matches!(get(params, 4), 0 | 2) => {}
                 CMD_BUS_INFO => {
                     return bus_info_v1_values(params, self.nested, |index| match index {
