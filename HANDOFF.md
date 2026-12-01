@@ -722,3 +722,9 @@ revisions and may be superseded by later entries in the same file.
 - Cause 1 (fixed): objects allocated before the runtime published its PCI token were not recorded; `r620_post_execute` now records them regardless.
 - Cause 2 (fixed in code, not yet working): root class 0x41 is now sent with 108-byte NV0000_ALLOC_PARAMETERS (`rpcRmApiAlloc_GSP`, upstream rpc.c), but GSP-RM still never replies (status 0x65 after the 10 s deadline). Next: compare with the boot-time `ALLOC_ROOT` payload layout, try func `ALLOC_ROOT` (0x02) for client roots, or check whether the sequence/queue state is wedged after the first timeout.
 - Pitfall: `rmmod nvidia_rs` hangs (D state, "retaining removed GPU for cleanup retry" forever) if the PCI unbind happens after a timed-out forwarded RPC. Only a reboot clears it.
+
+## 0d. After reboot (2026-12-01 16:41)
+
+- Root (0x41), device (0x80), subdevice (0x2080) mirror to GSP-RM OK; forwarded 0x800288, 0x20800513, 0x20802068, 0x20801303, 0x20800131 all return 0. `nvidia-smi` shows name, 57C, 61MiB/8188MiB.
+- Remaining NOT_SUPPORTED (0x56, GSP also rejects): RM_ALLOC class 0xde (RM_USER_SHARED_DATA, CPU-RM-local, needs a local implementation with a mapped shared page) and control 0x3d0f. These likely cause the ERR!/N/A power/fan fields.
+- Stale `/dev/nvidiactl` char node after reboot: `sudo rm /dev/nvidiactl; sudo udevadm trigger --action=add /sys/class/misc/nvidia-rs-rmapi-ctl`.
