@@ -217,6 +217,72 @@ pub struct R620StaticInfo<'a> {
     pub framebuffer_bytes: Option<u64>,
     pub gpu_name: Option<&'a [u8]>,
     pub gpu_gid_sha1: Option<[u8; 16]>,
+    /// The CPU-side heap: the largest FB region of the static-info region table that GSP-RM
+    /// reserves nothing in, as `(base, last)` bytes. See [`FbRegionScan`].
+    pub fb_heap: Option<(u64, u64)>,
+}
+
+/// `NVGMC_SC_FB_REGION_{BASE,LIMIT,RESERVED}` (620.73.04 gmcapi_gsp_config.h): per-region
+/// keys of the GSP static info, indexed by region (the NVKV 12-bit index).
+const SC_FB_REGION_BASE: u16 = 0x1011;
+const SC_FB_REGION_LIMIT: u16 = 0x1012;
+const SC_FB_REGION_RESERVED: u16 = 0x1013;
+/// `NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_MAX_ENTRIES`.
+const FB_REGION_MAX: u16 = 16;
+
+/// `memmgrInitFbRegionsHal` on a GSP-RM client (mem_mgr_gsp_client.c, 620.73.04) applied to
+/// the `fbRegionInfoParams` that GSP-RM hands over in its static info: a region with
+/// `reserved != 0` is GSP-RM's (bRsvdRegion); the others form the heap CPU-RM's PMA manages.
+/// This driver keeps one contiguous heap, so it takes the largest such region. Records of a
+/// region arrive together (one SEQ64 run base/limit/reserved at the region's index); a
+/// region is judged when the next region's records start or the table ends, and an absent
+/// `reserved` key reads as 0. The runtime `FB_GET_FB_REGION_INFO` control cannot replace
+/// this: GSP-RM answers it with its own ~29 MiB internal heap.
+#[derive(Default)]
+struct FbRegionScan {
+    index: Option<u16>,
+    base: Option<u64>,
+    limit: Option<u64>,
+    reserved: u64,
+    best: Option<(u64, u64)>,
+}
+
+impl FbRegionScan {
+    fn finish_region(&mut self) {
+        if let (Some(base), Some(last)) = (self.base, self.limit)
+            && self.reserved == 0
+            && base <= last
+            && self.best.is_none_or(|(best_base, best_last)| last - base > best_last - best_base)
+        {
+            self.best = Some((base, last));
+        }
+        self.index = None;
+        self.base = None;
+        self.limit = None;
+        self.reserved = 0;
+    }
+
+    fn visit(&mut self, index: u16, key: u16, value: Value<'_>) -> Result<(), NvStatus> {
+        if !matches!(key, SC_FB_REGION_BASE | SC_FB_REGION_LIMIT | SC_FB_REGION_RESERVED) {
+            return Ok(());
+        }
+        let Value::U64(value) = value else {
+            return Err(INVALID);
+        };
+        if index >= FB_REGION_MAX {
+            return Err(INVALID);
+        }
+        if self.index != Some(index) {
+            self.finish_region();
+            self.index = Some(index);
+        }
+        match key {
+            SC_FB_REGION_BASE => self.base = Some(value),
+            SC_FB_REGION_LIMIT => self.limit = Some(value),
+            _ => self.reserved = value,
+        }
+        Ok(())
+    }
 }
 
 /// GPU identity retained by RM after the GSP_INIT response buffer is reused.
@@ -226,6 +292,8 @@ pub struct R620GpuIdentity {
     gid: [u8; 16],
     pub boot42: Option<u32>,
     pub chip_sub_revision: Option<u8>,
+    /// The CPU-side heap from the static info (`R620StaticInfo::fb_heap`).
+    pub fb_heap: Option<(u64, u64)>,
 }
 
 impl R620GpuIdentity {
@@ -235,6 +303,7 @@ impl R620GpuIdentity {
             gid: [0; 16],
             boot42: None,
             chip_sub_revision: None,
+            fb_heap: None,
         }
     }
 
@@ -252,18 +321,21 @@ impl R620GpuIdentity {
             .unwrap_or_default();
         self.set(name, info.gpu_gid_sha1.unwrap_or_default());
         self.chip_sub_revision = info.chip_sub_revision;
+        self.fb_heap = info.fb_heap;
     }
 
     pub fn copy_from(&mut self, source: &Self) {
         self.set(source.name().unwrap_or_default(), source.gid);
         self.boot42 = source.boot42;
         self.chip_sub_revision = source.chip_sub_revision;
+        self.fb_heap = source.fb_heap;
     }
 
     pub fn clear(&mut self) {
         self.set(&[], [0; 16]);
         self.boot42 = None;
         self.chip_sub_revision = None;
+        self.fb_heap = None;
     }
 
     pub fn gid(&self) -> Option<[u8; 16]> {
@@ -279,7 +351,9 @@ impl R620GpuIdentity {
 impl<'a> R620StaticInfo<'a> {
     pub fn decode(input: &'a [u8]) -> Result<Self, NvStatus> {
         let mut facts = Self::default();
+        let mut regions = FbRegionScan::default();
         decode_nvkv(input, |index, key, value| {
+            regions.visit(index, key, value)?;
             if index == 0 {
                 match (key, value) {
                     (0x0004, Value::U32(revision)) => {
@@ -299,6 +373,8 @@ impl<'a> R620StaticInfo<'a> {
             }
             Ok(())
         })?;
+        regions.finish_region();
+        facts.fb_heap = regions.best;
         Ok(facts)
     }
 }
@@ -381,6 +457,54 @@ mod tests {
         .unwrap();
         assert!(version && pcie_atomics && notify_op);
         assert!(facts.encode_linux_x86_64(&mut buffer[..bytes - 1]).is_err());
+    }
+
+    /// NVKV instruction word: `count[63:32] | opcode[31:28] | index[27:16] | key[15:0]`.
+    fn nvkv(count: u64, opcode: u64, index: u64, key: u64) -> u64 {
+        (count << 32) | (opcode << 28) | (index << 16) | key
+    }
+
+    #[test]
+    fn static_info_heap_is_the_largest_fb_region_gsp_reserves_nothing_in() {
+        // FB_LENGTH plus region 0 in one SEQ64 run at index 0 (keys 0x1010..0x1013), then
+        // region 1 (GSP carve-out, reserved) and region 2 (small, unreserved, no RESERVED
+        // key at all): the heap is region 0, as `memmgrInitFbRegionsHal` would count it.
+        let words = [
+            nvkv(4, 2, 0, 0x1010),
+            0x6_0000_0000,
+            0x0020_0000,
+            0x5_f47f_ffff,
+            0,
+            nvkv(3, 2, 1, 0x1011),
+            0x5_f480_0000,
+            0x5_ff3f_ffff,
+            0xab_0000,
+            nvkv(2, 2, 2, 0x1011),
+            0x5_ff40_0000,
+            0x5_ff4f_ffff,
+        ];
+        let mut input = [0u8; 96];
+        for (word, output) in words.into_iter().zip(input.as_chunks_mut::<8>().0) {
+            *output = word.to_le_bytes();
+        }
+        let facts = R620StaticInfo::decode(&input).unwrap();
+        assert_eq!(facts.framebuffer_bytes, Some(0x6_0000_0000));
+        assert_eq!(facts.fb_heap, Some((0x0020_0000, 0x5_f47f_ffff)));
+        let mut identity = R620GpuIdentity::empty();
+        identity.set_static_info(&facts);
+        assert_eq!(identity.fb_heap, facts.fb_heap);
+
+        // A region table without any unreserved region yields no heap.
+        let reserved_only = [nvkv(3, 2, 0, 0x1011), 0x1000, 0x1fff, 0x1000];
+        let mut input = [0u8; 32];
+        for (word, output) in reserved_only.into_iter().zip(input.as_chunks_mut::<8>().0) {
+            *output = word.to_le_bytes();
+        }
+        assert_eq!(R620StaticInfo::decode(&input).unwrap().fb_heap, None);
+
+        // A region key that is not a 64-bit value is malformed.
+        let bad = nvkv(0x1000, 0, 0, 0x1011).to_le_bytes();
+        assert_eq!(R620StaticInfo::decode(&bad), Err(INVALID));
     }
 
     #[test]

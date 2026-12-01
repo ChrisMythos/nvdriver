@@ -61,7 +61,7 @@ unsafe extern "C" {
         -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_get_pages(token: u64) -> u32;
-    fn nv_rs_rmapi_os_page_phys(token: u64, page_index: u64, phys: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
 }
 
@@ -74,6 +74,10 @@ impl OsMemory for KernelOs {
             Ok(()) => status::OK,
             Err(error) => error,
         }
+    }
+
+    fn ada_gr_info(&mut self, gpu: u32, client: u32, subdevice: u32, index: u32, value: &mut u32) -> NvStatus {
+        crate::gsp_bringup::r620_ada_gr_info(gpu, client, subdevice, index, value)
     }
 
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
@@ -109,14 +113,19 @@ impl OsMemory for KernelOs {
             };
         }
         let token = self.alloc_pages(gpu, 1, 0x1000, true, 0, -1)?;
-        let mut phys = 0u64;
+        // GSP-RM writes this page by DMA, so it needs the GPU's view of the page
+        // (`_gpushareddataInitGsp`: memdescGetPhysAddr(..., AT_GPU, 0)): the IOMMU/DMA
+        // address, not the CPU physical address. With IOMMU translation on, the physical
+        // address faults (AMD-Vi IO_PAGE_FAULT on every RUSD poll); without it, it only
+        // works by accident. The mapping lives with the page and goes when the page goes.
+        let mut dma = 0u64;
         // SAFETY: the out pointer is a live local; node mutex held.
-        let found = unsafe { nv_rs_rmapi_os_page_phys(token, 0, &mut phys) };
+        let found = unsafe { nv_rs_rmapi_os_page_dma(gpu, token, 0, &mut dma) };
         if found != 0 || unsafe { nv_rs_rmapi_os_get_pages(token) } != 0 {
             self.free_pages(gpu, token, 1, true, 0);
             return Err(NvStatus(if found != 0 { found } else { 0x51 }));
         }
-        crate::gsp_bringup::r620_usd_register(token, phys);
+        crate::gsp_bringup::r620_usd_register(token, dma);
         Ok(token)
     }
     /// Drops the object's hold on the pages. A file that carries a mapping context of the

@@ -3265,6 +3265,37 @@ pub fn gr_info(fs: &GrFloorsweeping, params: &[u8], nested: &mut [u8]) -> NvStat
     gr_info_for(fs, false, params, nested)
 }
 
+/// `NV0080_CTRL_GR_INFO_MAX_SIZE` (620.73.04 `ctrl0080gr.h`): GR info indices 0..=0x3e.
+pub const GR_INFO_MAX_SIZE: usize = 0x3f;
+
+/// 0x20801201 `NV2080_CTRL_CMD_GR_GET_INFO` answered from the GR info list GSP-RM reported
+/// (`_kgraphicsCtrlCmdGrGetInfoV2`: `data = pGrInfo->infoList[index].data` for each entry,
+/// INVALID_ARGUMENT for an index past the list). This is how CPU-RM serves the control on a
+/// GSP-RM GPU; the values (GPC/TPC/SM counts, ...) are those of the actual chip and SKU.
+/// `lookup(index)` yields the list entry (the cache lives with the GSP-RM session).
+pub fn gr_info_static(
+    params: &[u8],
+    nested: &mut [u8],
+    mut lookup: impl FnMut(u32) -> Result<u32, NvStatus>,
+) -> NvStatus {
+    let count = get(params, 0) as usize;
+    let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
+    if list_ptr == 0 || count == 0 || count > GR_INFO_MAX_SIZE || nested.len() < 8 * count {
+        return status::INVALID_ARGUMENT;
+    }
+    for i in 0..count {
+        let idx = get(nested, 8 * i);
+        if idx as usize >= GR_INFO_MAX_SIZE {
+            return status::INVALID_ARGUMENT;
+        }
+        match lookup(idx) {
+            Ok(val) => put(nested, 8 * i + 4, val),
+            Err(error) => return error,
+        }
+    }
+    status::OK
+}
+
 /// AD107 (RTX 4060 Laptop): 3 GPCs of 4 TPCs, 2 SMs per TPC, sm_89. Values that GSP-RM does
 /// not hand to the CPU side are the architecture constants of Ada.
 pub const AD107_FLOORSWEEPING: GrFloorsweeping = GrFloorsweeping {
@@ -5384,7 +5415,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::OK;
                 }
                 CMD_GR_INFO => {
-                    return gr_info_for(&AD107_FLOORSWEEPING, true, params, self.nested);
+                    // The chip's own list from GSP-RM, not one SKU's floorsweeping: an RTX 4090
+                    // (AD102, 128 SMs) must not report the 24 SMs of an AD107.
+                    let (gpu_id, client, subdevice) = (entry.gpu_id, object.client, object.handle);
+                    let os = &mut *self.os;
+                    return gr_info_static(params, self.nested, |index| {
+                        let mut value = 0u32;
+                        match os.ada_gr_info(gpu_id, client, subdevice, index, &mut value) {
+                            status::OK => Ok(value),
+                            error => Err(error),
+                        }
+                    });
                 }
                 // No NVLink on a laptop part: nothing enabled, nothing discovered.
                 CMD_NVLINK_STATUS => {

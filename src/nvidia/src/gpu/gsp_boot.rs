@@ -214,34 +214,28 @@ pub struct AdaFramebufferBounds {
     pub mmu_lock: Option<(u64, u64)>,
 }
 
-/// Reads the GA102 usable-FB scratch and GA100 MMU-lock HAL used on Ada.
-/// An inaccessible lock must stop WPR placement.
+/// Reads the GA102 usable-FB scratch used on Ada.
+///
+/// The MMU-locked range is deliberately not read. In the 620.73.04 HAL tables
+/// (`g_mem_mgr_nvoc.c`), `memmgrReadMmuLock` is `memmgrReadMmuLock_GA100` only on GA100; every
+/// other chip, AD102..AD107 included, gets `memmgrReadMmuLock_ccda6f`, which reports the lock
+/// invalid without touching the registers. `kgspPopulateWprMeta_TU102` (the Ada HAL) therefore
+/// ends WPR at the VGA workspace. Honouring the lock on Ada is wrong: after a reset an RTX 4090
+/// reports a valid lock from 256 MiB, which put the whole WPR/GSP image below 256 MiB, made
+/// GSP-RM claim 66 MiB..24563 MiB as its carve-out (static-info region tag GSP_CARVEOUT) and
+/// left CPU-RM a 29 MiB heap.
 pub fn read_ada_framebuffer_bounds(
     io: &mut impl super::registers::RegisterIo,
 ) -> Result<AdaFramebufferBounds, nv_rs_abi::NvStatus> {
     use nv_rs_abi::NvStatus;
     const USABLE_FB_SIZE_IN_MB: u32 = 0x1183a4;
-    const MMU_LOCK_PRIV_LEVEL_MASK: u32 = 0x1fa7c8;
-    const MMU_LOCK_LO: u32 = 0x1fa82c;
-    const MMU_LOCK_HI: u32 = 0x1fa830;
     let usable_mb = io.read32(USABLE_FB_SIZE_IN_MB)?;
     if usable_mb == 0 || usable_mb >> 16 == 0xbadf || usable_mb == u32::MAX {
         return Err(NvStatus(0x55));
     }
-    if io.read32(MMU_LOCK_PRIV_LEVEL_MASK)? & 1 == 0 {
-        return Err(NvStatus::INSUFFICIENT_RESOURCES);
-    }
-    let read_bound = |raw: u32| -> Result<u64, NvStatus> {
-        if raw >> 16 == 0xbadf || raw == u32::MAX {
-            return Err(NvStatus::INSUFFICIENT_RESOURCES);
-        }
-        Ok(u64::from(raw >> 4) << 12)
-    };
-    let low = read_bound(io.read32(MMU_LOCK_LO)?)?;
-    let high = read_bound(io.read32(MMU_LOCK_HI)?)?;
     Ok(AdaFramebufferBounds {
         usable_bytes: u64::from(usable_mb) << 20,
-        mmu_lock: (high >= low).then_some((low, high)),
+        mmu_lock: None,
     })
 }
 
@@ -1578,7 +1572,7 @@ mod tests {
     }
 
     #[test]
-    fn ada_framebuffer_reads_devinit_size_and_preserves_mmu_lock_errors() {
+    fn ada_framebuffer_reads_devinit_size_and_ignores_the_mmu_lock() {
         use super::super::registers::RegisterIo;
         use nv_rs_abi::NvStatus;
         struct Registers(std::collections::VecDeque<(u32, u32)>);
@@ -1592,25 +1586,17 @@ mod tests {
                 panic!("framebuffer discovery must be read-only")
             }
         }
-        let mut io = Registers(
-            [
-                (0x1183a4, 8192),
-                (0x1fa7c8, 1),
-                (0x1fa82c, 0x01fb_f803),
-                (0x1fa830, 0x01ff_fff1),
-            ]
-            .into(),
-        );
+        // Only the usable-FB scratch is read: the MMU-lock registers (0x1fa7c8, 0x1fa82c,
+        // 0x1fa830) are GA100-only (`memmgrReadMmuLock_ccda6f` on Ada), so a valid lock such
+        // as the 256 MiB one an RTX 4090 reports after a reset must not cap WPR placement.
+        let mut io = Registers([(0x1183a4, 24564)].into());
         let result = read_ada_framebuffer_bounds(&mut io).unwrap();
-        assert_eq!(result.usable_bytes, 8 << 30);
-        assert_eq!(result.mmu_lock, Some((0x1_fbf8_0000, 0x1_ffff_f000)));
+        assert_eq!(result.usable_bytes, 24564 << 20);
+        assert_eq!(result.mmu_lock, None);
         assert!(io.0.is_empty());
 
-        io.0 = [(0x1183a4, 8192), (0x1fa7c8, 0)].into();
-        assert_eq!(
-            read_ada_framebuffer_bounds(&mut io),
-            Err(NvStatus::INSUFFICIENT_RESOURCES)
-        );
+        io.0 = [(0x1183a4, 8192)].into();
+        assert_eq!(read_ada_framebuffer_bounds(&mut io).unwrap().usable_bytes, 8 << 30);
         assert!(io.0.is_empty());
 
         io.0 = [(0x1183a4, 0)].into();

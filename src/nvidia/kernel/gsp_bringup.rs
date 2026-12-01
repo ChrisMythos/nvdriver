@@ -94,6 +94,11 @@ const NOTE_GSP_ADA_COLD_STAGE: u32 = 0x4753_000e;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GSP_ADA_FWSEC_TIMEOUT: u32 = 0x4753_000f;
 const NOTE_GSP_BINDATA_DMA: u32 = 0x4753_0010;
+/// CPU-side heap from the static-info FB region table, first and last MiB.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_HEAP_BASE_MB: u32 = 0x4753_0047;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_HEAP_LAST_MB: u32 = 0x4753_0048;
 const NOTE_GSP_UNHANDLED_KIND: u32 = 0x4753_0011;
 const NOTE_GSP_UNHANDLED_ID: u32 = 0x4753_0012;
 #[cfg(not(nv_rs_edu_guest))]
@@ -593,6 +598,12 @@ impl R620PreparedDma {
         };
         self.linked = Some(queues);
         self.identity.set_static_info(&info);
+        // The heap CPU-RM manages, from the static-info FB region table; the RM forwarder
+        // installs it for the RM API (`rm_install_fb_region`).
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            rm_forward().static_fb_heap = info.fb_heap;
+        }
         self.chip_id0 = chip_id0;
         self.poll_limit = poll_limit;
         self.stop_phase = AdaStopPhase::Running;
@@ -1030,10 +1041,14 @@ struct RmForward {
     scratch: [u8; RM_SCRATCH_BYTES],
     mirror_params: [u8; RM_MIRROR_PARAMS],
     usd_token: u64,
-    usd_phys: u64,
+    usd_dma: u64,
     usd_sent: bool,
     usd_params: [u8; 64],
     usd_fb: [u8; 1032],
+    /// `R620StaticInfo::fb_heap` of the running GSP-RM session.
+    static_fb_heap: Option<(u64, u64)>,
+    gr_valid: bool,
+    gr_params: [u8; GR_STATIC_INFO_PARAMS],
     chan_params: [u8; CHANNEL_ALLOC_PARAMS_620],
     chan_ctl: [u8; PROMOTE_FAULT_METHOD_BUFFERS_PARAMS],
     tsgs: [TsgMethodBuffers; RM_TSG_MAX],
@@ -1086,10 +1101,13 @@ static mut RM_FORWARD: RmForward = RmForward {
     scratch: [0; RM_SCRATCH_BYTES],
     mirror_params: [0; RM_MIRROR_PARAMS],
     usd_token: 0,
-    usd_phys: 0,
+    usd_dma: 0,
     usd_sent: false,
     usd_params: [0; 64],
     usd_fb: [0; 1032],
+    static_fb_heap: None,
+    gr_valid: false,
+    gr_params: [0; GR_STATIC_INFO_PARAMS],
     chan_params: [0; CHANNEL_ALLOC_PARAMS_620],
     chan_ctl: [0; PROMOTE_FAULT_METHOD_BUFFERS_PARAMS],
     tsgs: [const {
@@ -1178,6 +1196,8 @@ fn rm_forward_publish(pci: *mut c_void) {
     state.pci = pci;
     // A new runtime boots GSP-RM again; it knows nothing of the shared-data page yet.
     state.usd_sent = false;
+    // Static GR info belongs to the GSP-RM session that reported it.
+    state.gr_valid = false;
 }
 
 /// The shared-data page allocation (0 before the first RM_USER_SHARED_DATA object).
@@ -1187,10 +1207,10 @@ pub(crate) fn r620_usd_token() -> u64 {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn r620_usd_register(token: u64, phys: u64) {
+pub(crate) fn r620_usd_register(token: u64, dma: u64) {
     let state = rm_forward();
     state.usd_token = token;
-    state.usd_phys = phys;
+    state.usd_dma = dma;
     state.usd_sent = false;
 }
 
@@ -1210,6 +1230,46 @@ fn rm_usd_control(state: &mut RmForward, ids: (u32, u32), cmd: u32, params: *mut
     unsafe { nv_rs_runtime_request_rm(state.pci) == 0 && state.request.status == 0 }
 }
 
+/// `NV2080_CTRL_INTERNAL_STATIC_GR_GET_INFO_PARAMS` (620.73.04 ctrl2080internal.h):
+/// `engineInfo[NV2080_CTRL_INTERNAL_GR_MAX_ENGINES = 8]`, each `infoList[NV0080_CTRL_GR_INFO_MAX_SIZE
+/// = 0x3f]` of `{ NvU32 index; NvU32 data; }`.
+#[cfg(not(nv_rs_edu_guest))]
+const GR_STATIC_INFO_PARAMS: usize = 8 * nv_rs_core::rmapi::gpu::GR_INFO_MAX_SIZE * 8;
+/// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_INFO` (flags INTERNAL | ROUTE_TO_PHYSICAL).
+#[cfg(not(nv_rs_edu_guest))]
+const CMD_INTERNAL_STATIC_KGR_GET_INFO: u32 = 0x2080_0a2a;
+
+/// `kgraphicsLoadStaticInfo` (kernel_graphics.c, 620.73.04): CPU-RM asks GSP-RM once for the
+/// GR info list of each engine and answers `NV2080_CTRL_CMD_GR_GET_INFO` from it. This driver
+/// has one GR engine per GPU (no MIG), so engine 0's list is the GPU's list. The list stays in
+/// `RmForward::gr_params` until the next GSP-RM session (`rm_forward_publish`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_ada_gr_info(_gpu: u32, client: u32, subdevice: u32, index: u32, value: &mut u32) -> NvStatus {
+    let state = rm_forward();
+    if (index as usize) >= nv_rs_core::rmapi::gpu::GR_INFO_MAX_SIZE {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    if !state.gr_valid {
+        if state.pci.is_null() {
+            return nv_rs_core::rmapi::status::NOT_READY;
+        }
+        zero_bytes_novec(&mut state.gr_params);
+        let buffer = state.gr_params.as_mut_ptr();
+        if !rm_usd_control(state, (client, subdevice), CMD_INTERNAL_STATIC_KGR_GET_INFO, buffer, GR_STATIC_INFO_PARAMS) {
+            let status = state.request.status;
+            return NvStatus(if status != 0 { status } else { RM_STATUS_INVALID_STATE });
+        }
+        state.gr_valid = true;
+    }
+    *value = rd_u32_le(&state.gr_params, index as usize * 8 + 4);
+    nv_rs_core::rmapi::status::OK
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) fn r620_ada_gr_info(_gpu: u32, _client: u32, _subdevice: u32, _index: u32, _value: &mut u32) -> NvStatus {
+    nv_rs_core::rmapi::status::NOT_SUPPORTED
+}
+
 const RUSD_SEQ_VALID: u64 = 0xff00_0000_0000_0002;
 const FB_INFO_BAR1_SIZE: u32 = 0x05;
 const FB_INFO_HEAP_SIZE: u32 = 0x09;
@@ -1218,11 +1278,15 @@ const FB_INFO_BAR1_AVAIL: u32 = 0x1d;
 const FB_REGION_PARAMS: usize = 904;
 const FB_REGION_STRIDE: usize = 56;
 
-/// The non-polled RUSD fields that CPU-RM owns (`_memmgrInitRUSDHeapSize`, the BAR1 size):
-/// taken from the heap numbers GSP-RM reports for the subdevice.
+/// The non-polled RUSD fields that CPU-RM owns (`_memmgrInitRUSDHeapSize`, the BAR1 size).
+/// The BAR1 numbers come from GSP-RM; the heap is the CPU-side heap (see `rm_fb_heap_override`).
 #[cfg(not(nv_rs_edu_guest))]
 fn rm_usd_publish_memory(state: &mut RmForward, ids: (u32, u32)) {
     const INDICES: [u32; 4] = [FB_INFO_HEAP_SIZE, FB_INFO_HEAP_FREE, FB_INFO_BAR1_SIZE, FB_INFO_BAR1_AVAIL];
+    // The heap numbers need the usable FB region; it is learnt from GSP-RM on first use.
+    if unsafe { crate::rmapi_node::r620_video_heap(ids.0, ids.1) }.is_none() {
+        let _ = rm_install_fb_region(state, ids.0);
+    }
     zero_bytes_novec(&mut state.usd_fb);
     wr_u32_le(&mut state.usd_fb, 0, INDICES.len() as u32);
     for (slot, index) in INDICES.iter().enumerate() {
@@ -1232,6 +1296,7 @@ fn rm_usd_publish_memory(state: &mut RmForward, ids: (u32, u32)) {
     if !rm_usd_control(state, ids, 0x2080_1303, buffer, 1028) {
         return;
     }
+    rm_fb_heap_override(&mut state.usd_fb, unsafe { crate::rmapi_node::r620_video_heap(ids.0, ids.1) });
     let value = |slot: usize| u64::from(rd_u32_le(&state.usd_fb, 8 + slot * 8));
     let (heap, free, bar1, bar1_free) = (value(0) << 10, value(1) << 10, value(2), value(3));
     let record = &mut state.usd_params;
@@ -1259,8 +1324,8 @@ fn rm_usd_start(state: &mut RmForward, client: u32, subdevice: u32) {
     let ids = (client, subdevice);
     zero_bytes_novec(&mut state.usd_params);
     state.usd_params[0] = 1;
-    let phys = state.usd_phys;
-    state.usd_params[8..16].copy_from_slice(&phys.to_le_bytes());
+    let dma = state.usd_dma;
+    state.usd_params[8..16].copy_from_slice(&dma.to_le_bytes());
     let buffer = state.usd_params.as_mut_ptr();
     if !rm_usd_control(state, ids, 0x2080_0afe, buffer, 16) {
         return;
@@ -1286,6 +1351,16 @@ fn rm_install_fb_region(state: &mut RmForward, client: u32) -> bool {
     else {
         return false;
     };
+    // The heap is the static-info region table's (`R620StaticInfo::fb_heap`, what
+    // `memmgrInitFbRegionsHal` uses). The runtime answer is only a fallback for a session
+    // without one: GSP-RM reports just its own internal heap there (0x2a0000..0x1fcffff,
+    // ~29 MiB, on an RTX 4090).
+    if let Some((base, last)) = state.static_fb_heap {
+        return unsafe { crate::rmapi_node::register_r620_video_region(client, subdevice, base, last) };
+    }
+    if unsafe { crate::rmapi_node::r620_video_heap(client, subdevice) }.is_some() {
+        return true;
+    }
     zero_bytes_novec(&mut state.usd_fb[..FB_REGION_PARAMS]);
     let buffer = state.usd_fb.as_mut_ptr();
     if !rm_usd_control(state, (client, subdevice), 0x2080_1320, buffer, FB_REGION_PARAMS) {
@@ -1354,7 +1429,7 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
             let status_off = if top.len() >= 0x30 { 40 } else { 28 };
             let status = rd_u32_le(top, status_off);
             if status == 0 {
-                if class == 0xde && live && !state.usd_sent && state.usd_phys != 0 {
+                if class == 0xde && live && !state.usd_sent && state.usd_dma != 0 {
                     rm_usd_start(state, client, parent);
                 }
                 if let Some(class) = rm_mirror_class(class) {
@@ -1450,7 +1525,9 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                 let status = state.request.status;
                 wr_u32_le(top, 28, status);
                 if status == 0 && cmd == 0x2080_1303 {
-                    let _ = rm_install_fb_region(state, rd_u32_le(top, 0));
+                    let (client, object) = (rd_u32_le(top, 0), rd_u32_le(top, 4));
+                    let _ = rm_install_fb_region(state, client);
+                    rm_fb_heap_override(params, unsafe { crate::rmapi_node::r620_video_heap(client, object) });
                 }
             }
         }
@@ -1692,24 +1769,24 @@ fn rm_mirror_client(
     }
 }
 
-/// GSP-RM reports the heap it still holds as free (about 18 MiB); CPU-RM answers free memory
-/// from PMA instead, where only the idle-system reservation is in use.
+/// `NV2080_CTRL_CMD_FB_GET_INFO_V2` heap entries as CPU-RM answers them on a GSP-RM GPU
+/// (`subdeviceCtrlCmdFbGetInfoV2` in kern_mem_sys_ctrl.c, 620.73.04): `HEAP_SIZE` is
+/// `pmaGetTotalMemory` and `HEAP_FREE` is `memmgrGetHeapFreeBytes`, both of the CPU-side heap,
+/// in KiB. GSP-RM's own numbers describe only the small heap it keeps for itself (about
+/// 63 MiB on an AD102), which made an RTX 4090 report 62 MiB of CUDA memory. `heap` is
+/// (total, free) bytes of the CPU-side heap; without it GSP-RM's values stay.
 #[cfg(not(nv_rs_edu_guest))]
-fn rm_fb_fixup(params: &mut [u8]) {
-    const IDLE_USED_KIB: u32 = 61 << 10;
-    let count = (rd_u32_le(params, 0) as usize).min(params.len().saturating_sub(4) / 8);
-    let mut heap = 0;
-    for i in 0..count {
-        if rd_u32_le(params, 4 + 8 * i) == FB_INFO_HEAP_SIZE {
-            heap = rd_u32_le(params, 8 + 8 * i);
-        }
-    }
-    if heap == 0 {
+fn rm_fb_heap_override(params: &mut [u8], heap: Option<(u64, u64)>) {
+    let Some((total, free)) = heap else {
         return;
-    }
+    };
+    let kib = |bytes: u64| u32::try_from(bytes >> 10).unwrap_or(u32::MAX);
+    let count = (rd_u32_le(params, 0) as usize).min(params.len().saturating_sub(4) / 8);
     for i in 0..count {
-        if rd_u32_le(params, 4 + 8 * i) == FB_INFO_HEAP_FREE {
-            wr_u32_le(params, 8 + 8 * i, heap.saturating_sub(IDLE_USED_KIB));
+        match rd_u32_le(params, 4 + 8 * i) {
+            FB_INFO_HEAP_SIZE => wr_u32_le(params, 8 + 8 * i, kib(total)),
+            FB_INFO_HEAP_FREE => wr_u32_le(params, 8 + 8 * i, kib(free)),
+            _ => {}
         }
     }
 }
@@ -1743,9 +1820,6 @@ fn rm_send_control(
                 &mut params[..out],
                 &frame[reply + RM_CONTROL_HEADER_BYTES..reply + RM_CONTROL_HEADER_BYTES + out],
             );
-            if cmd == 0x2080_1303 {
-                rm_fb_fixup(params);
-            }
             rd_u32_le(&frame[reply..], 0x0c)
         }
         Ok((0, _)) => NvStatus::INVALID_ARGUMENT.0,
@@ -1800,21 +1874,46 @@ fn rm_fb_zero(io: &mut LockedGpuRegisters, address: u64, bytes: u64) -> bool {
 
 #[cfg(not(nv_rs_edu_guest))]
 unsafe extern "C" {
-    fn nv_rs_rmapi_os_page_phys(token: u64, page_index: u64, phys: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
 }
 
-/// `memdescGetPhysAddr` for a client memory object: its aperture, base and size.
+/// `memdescGetPhysAddr(pMemDesc, AT_GPU, offset)` for `len` bytes at `offset` of a client
+/// memory object (`kchannelConstruct` -> `_kchannelSendChannelAllocRpc`, kernel_channel.c
+/// 616-625 in the 620.73.04 sources). Video memory is its FB offset. System memory is the
+/// GPU's view of the pages, i.e. their IOMMU/DMA addresses, never the CPU physical address:
+/// with IOMMU translation on, GSP-RM and the engines fault on physical addresses. The range
+/// is described by one base, so every page of it must be DMA-contiguous; when it is not, the
+/// descriptor is cut at the first gap, which only ever shrinks what the GPU may touch.
 #[cfg(not(nv_rs_edu_guest))]
-fn rm_client_memory(client: u32, handle: u32) -> Option<MemDescParams> {
-    let (video, _gpu, token, size, _kind) = unsafe { crate::rmapi_node::lookup_memory(client, handle)? };
-    if video {
-        return Some(MemDescParams { base: token, size, address_space: ADDR_FBMEM, cache_attrib: 1 });
-    }
-    let mut phys = 0u64;
-    if unsafe { nv_rs_rmapi_os_page_phys(token, 0, &mut phys) } != 0 {
+fn rm_client_memory_at(client: u32, handle: u32, offset: u64, len: Option<u64>) -> Option<MemDescParams> {
+    let (video, gpu, token, size, _kind) = unsafe { crate::rmapi_node::lookup_memory(client, handle)? };
+    if offset >= size {
         return None;
     }
-    Some(MemDescParams { base: phys, size, address_space: ADDR_SYSMEM, cache_attrib: 0 })
+    let len = len.unwrap_or(size - offset);
+    if len == 0 || len > size - offset {
+        return None;
+    }
+    if video {
+        return Some(MemDescParams { base: token + offset, size: len, address_space: ADDR_FBMEM, cache_attrib: 1 });
+    }
+    let first = offset / 0x1000;
+    let last = (offset + len - 1) / 0x1000;
+    let mut base = 0u64;
+    let mut contiguous = len;
+    for page in first..=last {
+        let mut dma = 0u64;
+        if unsafe { nv_rs_rmapi_os_page_dma(gpu, token, page, &mut dma) } != 0 {
+            return None;
+        }
+        if page == first {
+            base = dma;
+        } else if dma != base + (page - first) * 0x1000 {
+            contiguous = (page - first) * 0x1000 - offset % 0x1000;
+            break;
+        }
+    }
+    Some(MemDescParams { base: base + offset % 0x1000, size: contiguous, address_space: ADDR_SYSMEM, cache_attrib: 0 })
 }
 
 /// The channel group's fault method buffers, built and promoted to GSP-RM on first use
@@ -1894,14 +1993,15 @@ fn rm_channel_alloc(
         Ok(buffers) => buffers,
         Err(status) => return status,
     };
-    let Some(mut userd) = rm_client_memory(client, rd_u32_le(params, 36)) else {
+    // USERD: 512 bytes at userdOffset[0] of hUserdMemory[0], which the GPU must see whole.
+    let Some(userd) = rm_client_memory_at(client, rd_u32_le(params, 36), rd_u64_le(params, 72), Some(512))
+        .filter(|userd| userd.size == 512)
+    else {
         return RM_STATUS_INVALID_OBJECT_HANDLE;
     };
-    userd.base += rd_u64_le(params, 72);
-    userd.size = 512;
     let error_handle = rd_u32_le(params, 0);
     let error_notifier = if error_handle != 0 {
-        match rm_client_memory(client, error_handle) {
+        match rm_client_memory_at(client, error_handle, 0, None) {
             Some(mem) => Some(mem),
             None => return RM_STATUS_INVALID_OBJECT_HANDLE,
         }
@@ -2029,6 +2129,14 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
 #[cfg(not(nv_rs_edu_guest))]
 fn r620_runtime_park(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) {
     rm_forward_publish(pci);
+    // The CPU-side heap from static info, in MiB (all ones: none reported).
+    let (heap_base, heap_last) = rm_forward()
+        .static_fb_heap
+        .map_or((u32::MAX, u32::MAX), |(base, last)| ((base >> 20) as u32, (last >> 20) as u32));
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GSP_ADA_HEAP_BASE_MB, heap_base);
+        nv_rs_bringup_note(pci, NOTE_GSP_ADA_HEAP_LAST_MB, heap_last);
+    }
     loop {
         match unsafe { nv_rs_runtime_park_wait(pci) } {
             0 => break,

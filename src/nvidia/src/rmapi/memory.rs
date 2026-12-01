@@ -1192,6 +1192,20 @@ pub trait OsMemory {
         status::NOT_SUPPORTED
     }
 
+    /// `kgraphicsLoadStaticInfo` on a GSP-RM 620 Ada GPU: entry `index` of engine 0's GR info
+    /// list (`NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_INFO`), asked of GSP-RM once on
+    /// `subdevice` and cached for the life of the GSP-RM session.
+    fn ada_gr_info(
+        &mut self,
+        _gpu: u32,
+        _client: u32,
+        _subdevice: u32,
+        _index: u32,
+        _value: &mut u32,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
     /// `nv_alloc_pages` of `count` 4 KiB pages in granules of `page` bytes (zeroed,
     /// encrypted as the host is; `node` is a NUMA node or -1).
     fn alloc_pages(
