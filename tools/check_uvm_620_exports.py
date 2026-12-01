@@ -17,15 +17,22 @@ def syms(path, kind):
     out = set()
     for line in subprocess.check_output(["nm", str(path)], text=True).splitlines():
         p = line.split()
-        if p and p[-1].startswith("nvUvmInterface") and (p[-2] == "U") == (kind == "U"):
-            out.add(p[-1])
+        if not p:
+            continue
+        name = p[-1]
+        if kind == "T":
+            # an export is a __ksymtab_ entry, not just a defined function
+            if name.startswith("__ksymtab_nvUvmInterface"):
+                out.add(name[len("__ksymtab_"):])
+        elif name.startswith("nvUvmInterface") and p[-2] == "U":
+            out.add(name)
     return out
 
 
 need = syms(stock, "U")
 have = syms(bridge, "T")
 missing = sorted(need - have)
-print(f"stock needs {len(need)} nvUvmInterface* symbols; bridge defines {len(have)}; missing {len(missing)}")
+print(f"stock needs {len(need)} nvUvmInterface* symbols; bridge exports {len(have)}; missing {len(missing)}")
 for m in missing:
     print("  MISSING", m)
 sys.exit(1 if missing else 0)

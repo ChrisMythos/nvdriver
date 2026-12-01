@@ -943,6 +943,136 @@ pub const CE_PCE_PIPELINED_STRIDE: u32 = 0x80;
 pub const GV100_NVLINK_PCE2LCE: [u32; 9] = [2, 3, 4, 4, 5, 5, 6, 7, 3];
 pub const GV100_NVLINK_GRCE: [u32; 2] = [CE_GRCE_SHARED | 4, CE_GRCE_SHARED | 5];
 
+/// `NV_FUSE_OPT_NVLINK_DISABLE` (Volta/GV100): bits `[5:0]` disable NVLink links `0..5`.
+/// On PCIe-only SKUs (Tesla V100-PCIE, Titan V, Quadro GV100 without bridge), all 6 links
+/// are disabled (`val & 0x3f == 0x3f`).
+pub const NV_FUSE_OPT_NVLINK_DISABLE: u32 = 0x0002_1400;
+pub const GV100_ALL_NVLINKS_MASK: u32 = 0x3f;
+
+/// Returns `true` when all 6 GV100 NVLink links are fused off (`NV_FUSE_OPT_NVLINK_DISABLE`).
+#[inline]
+pub fn nvlink_is_fused_off<R: RegisterIo>(regs: &mut R) -> bool {
+    let fuse = regs
+        .read32(NV_FUSE_OPT_NVLINK_DISABLE)
+        .unwrap_or(GV100_ALL_NVLINKS_MASK);
+    (fuse & GV100_ALL_NVLINKS_MASK) == GV100_ALL_NVLINKS_MASK
+}
+
+/// One topology entry from 580.178.04 `_nv039739rm` (`DAT_00f8f4a0`, stride `0xd4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100PceLceTopoEntry {
+    pub sysmem_links: u32,
+    pub max_links_per_peer: u32,
+    pub num_peers: u32,
+    pub symmetric: bool,
+    pub pce2lce: [u32; 9],
+    pub grce_config: [u32; 2],
+    pub expose_ce_mask: u32,
+}
+
+/// Exact REA-recovered `DAT_00f8f4a0` entries from 580.178.04 `_nv039739rm`:
+/// - Index 0: PCIe-only (`0` NVLinks): `pce2lce = [0xf, 2, 3, 0, 1, 0xf, 0xf, 0xf, 0xf]`,
+///   dedicated GRCEs `[0, 0]`, `expose_ce_mask = 0x0f`.
+/// - Index 1: 2 sysmem links, 2 peers x 2 links: `expose_ce_mask = 0x3f`, GRCE shares LCE 2/3.
+/// - Index 2: 3 sysmem links, 1 peer x 3 links: `expose_ce_mask = 0x3f`, GRCE shares LCE 2/3.
+/// - Index 3: 3 sysmem links, 0 peers: `expose_ce_mask = 0x0f`, GRCE 0 shares LCE 1.
+/// - Index 4: 6-link SXM2 NVLink mesh (entry 13 + PCE8 bonded onto LCE 3): `expose_ce_mask = 0xff`.
+pub const GV100_PCE2LCE_TOPOLOGY_TABLE: [Gv100PceLceTopoEntry; 5] = [
+    Gv100PceLceTopoEntry {
+        sysmem_links: 0,
+        max_links_per_peer: 0,
+        num_peers: 0,
+        symmetric: true,
+        pce2lce: [0xf, 2, 3, 0, 1, 0xf, 0xf, 0xf, 0xf],
+        grce_config: [0, 0],
+        expose_ce_mask: 0x0f,
+    },
+    Gv100PceLceTopoEntry {
+        sysmem_links: 2,
+        max_links_per_peer: 2,
+        num_peers: 2,
+        symmetric: true,
+        pce2lce: [0xf, 2, 2, 3, 3, 4, 4, 5, 5],
+        grce_config: [CE_GRCE_SHARED | 2, CE_GRCE_SHARED | 3],
+        expose_ce_mask: 0x3f,
+    },
+    Gv100PceLceTopoEntry {
+        sysmem_links: 3,
+        max_links_per_peer: 3,
+        num_peers: 1,
+        symmetric: true,
+        pce2lce: [0xf, 2, 2, 3, 3, 4, 4, 5, 5],
+        grce_config: [CE_GRCE_SHARED | 2, CE_GRCE_SHARED | 3],
+        expose_ce_mask: 0x3f,
+    },
+    Gv100PceLceTopoEntry {
+        sysmem_links: 3,
+        max_links_per_peer: 0,
+        num_peers: 0,
+        symmetric: true,
+        pce2lce: [0xf, 1, 1, 2, 2, 3, 3, 0xf, 0xf],
+        grce_config: [CE_GRCE_SHARED | 1, 0],
+        expose_ce_mask: 0x0f,
+    },
+    Gv100PceLceTopoEntry {
+        sysmem_links: 0,
+        max_links_per_peer: 2,
+        num_peers: 3,
+        symmetric: true,
+        pce2lce: GV100_NVLINK_PCE2LCE,
+        grce_config: GV100_NVLINK_GRCE,
+        expose_ce_mask: 0xff,
+    },
+];
+
+/// Selects the matching `DAT_00f8f4a0` PCE2LCE entry for the discovered NVLink topology
+/// (defaulting to entry 0 PCIe-only when `nvlink_fused_off` or no peers/sysmem links).
+pub fn select_gv100_pce2lce_topology(
+    nvlink_fused_off: bool,
+    sysmem_links: u32,
+    max_links_per_peer: u32,
+    num_peers: u32,
+) -> &'static Gv100PceLceTopoEntry {
+    if nvlink_fused_off || (sysmem_links == 0 && num_peers == 0) {
+        return &GV100_PCE2LCE_TOPOLOGY_TABLE[0];
+    }
+    for entry in &GV100_PCE2LCE_TOPOLOGY_TABLE {
+        if entry.sysmem_links == sysmem_links
+            && entry.max_links_per_peer == max_links_per_peer
+            && entry.num_peers == num_peers
+        {
+            return entry;
+        }
+    }
+    // Multi-peer SXM2 fallback (e.g. 4-peer or asymmetric 6-link cube).
+    &GV100_PCE2LCE_TOPOLOGY_TABLE[4]
+}
+
+/// Programs GV100 CE PCE2LCE / GRCE registers for the selected topology entry and returns
+/// the `expose_ce_mask`.
+pub fn configure_gv100_ce_pce2lce_for_topology<R: RegisterIo>(
+    regs: &mut R,
+    entry: &Gv100PceLceTopoEntry,
+) -> u32 {
+    wr(regs, CE_PCE_OPT, 0x0000_0040);
+    wr(regs, CE_LCE_OPT, 0x0000_c242);
+    for pce in 0u32..9u32 {
+        wr(
+            regs,
+            CE_PCE_PIPELINED_BASE + pce * CE_PCE_PIPELINED_STRIDE,
+            0x0000_000a,
+        );
+    }
+    wr(regs, CE_GRCE_CONFIG_0, 0);
+    wr(regs, CE_GRCE_CONFIG_1, 0);
+    for (pce, &lce) in entry.pce2lce.iter().enumerate() {
+        wr(regs, CE_PCE2LCE_CONFIG_BASE + (pce as u32) * 4, lce);
+    }
+    wr(regs, CE_GRCE_CONFIG_0, entry.grce_config[0]);
+    wr(regs, CE_GRCE_CONFIG_1, entry.grce_config[1]);
+    entry.expose_ce_mask
+}
+
 /// Programs GV100 `NV_CE_PCE2LCE_CONFIG(0..8)`, `NV_CE_GRCE_CONFIG(0..1)`, and CE prod/pipelined
 /// registers (`0x104204=0x40`, `0x104200=0xc242`, `0x104414+pce*0x80=0xa`) using the exact
 /// `580.178.04` `_nv019124rm` + `b3-bar0.txt` sequence.
@@ -1160,5 +1290,24 @@ mod tests {
                 (0x10_4038, 0x4000_0005),
             ]
         );
+    }
+
+    #[test]
+    fn gv100_pce2lce_topology_table_matches_580_dat_00f8f4a0() {
+        // PCIe-only (NVLink fused off) selects entry 0: expose_ce_mask=0x0f, dedicated GRCEs.
+        let pcie = select_gv100_pce2lce_topology(true, 0, 0, 0);
+        assert_eq!(pcie.expose_ce_mask, 0x0f);
+        assert_eq!(pcie.grce_config, [0, 0]);
+        assert_eq!(pcie.pce2lce[1], 2);
+        assert_eq!(pcie.pce2lce[2], 3);
+
+        // 2 sysmem links, 2 peers x 2 links selects entry 1: expose_ce_mask=0x3f.
+        let e1 = select_gv100_pce2lce_topology(false, 2, 2, 2);
+        assert_eq!(e1.expose_ce_mask, 0x3f);
+        assert_eq!(e1.grce_config, [CE_GRCE_SHARED | 2, CE_GRCE_SHARED | 3]);
+
+        // 6-link SXM2 mesh selects entry 4: expose_ce_mask=0xff.
+        let sxm = select_gv100_pce2lce_topology(false, 0, 2, 3);
+        assert_eq!(sxm.expose_ce_mask, 0xff);
     }
 }

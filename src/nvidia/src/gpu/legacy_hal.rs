@@ -86,6 +86,27 @@ impl LegacyHal {
         io.store_gpu(0x1e68, 64, self.base.get())?;
         Ok(NvStatus::OK)
     }
+
+    /// Multi-architecture HAL binding (Maxwell, Pascal, Volta, Turing, Ampere+) generalizing
+    /// `bind_boot` off hardcoded GV100 slot 35.
+    pub fn bind_boot_multi_arch<B: Io>(
+        &self,
+        io: &mut B,
+        boot0: u32,
+        boot42: u32,
+        soc_chip_id: u32,
+    ) -> Result<usize, NvStatus> {
+        let key = if soc_chip_id == 0 { boot0 } else { soc_chip_id };
+        io.store_gpu(0xde0, 32, u64::from(boot0))?;
+        io.store_gpu(0xde4, 32, u64::from(boot42))?;
+        let slots = [true; 113];
+        let Some(index) = crate::hardware::chip_dispatch(key, boot42, &slots) else {
+            return Err(NvStatus(0x56));
+        };
+        io.store_gpu(0x9e8, 32, index as u64)?;
+        io.store_gpu(0x1e68, 64, self.base.get())?;
+        Ok(index)
+    }
 }
 
 /// Maxwell (`GM107`..`GM206`) & Pascal (`GP100`..`GP108`) chip identification
@@ -118,6 +139,26 @@ pub mod chip {
 
         pub const fn is_maxwell_gen1(self) -> bool {
             matches!(self, Self::Gm107 | Self::Gm108)
+        }
+
+        /// Maxwell/Pascal lack Volta's `0xc361` doorbell (`_nv040435rm`) and use BAR1 USERD
+        /// (`GP_PUT` at `+0x8c`, `_nv027839rm`).
+        pub const fn uses_bar1_userd(self) -> bool {
+            true
+        }
+
+        /// Maxwell/Pascal do not support Volta SCG subcontexts (`VEID != 0`).
+        pub const fn has_scg_subcontexts(self) -> bool {
+            false
+        }
+
+        /// Per-chip pre-GSP firmware pack name for Maxwell/Pascal bring-up.
+        pub const fn firmware_pack_name(self) -> &'static str {
+            match self {
+                Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206 => "gm20x.fw",
+                Self::Gp100 => "gp100.fw",
+                Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108 => "gp10x.fw",
+            }
         }
 
         pub const fn is_maxwell_gen2(self) -> bool {
@@ -252,6 +293,37 @@ pub mod mmu_v1 {
     pub const NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT: u32 = 1 << 15;
     pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
     pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0cbc;
+    /// `_nv041678rm`: `NV_PFB_CSTATUS` / `NV_USABLE_FB_SIZE_IN_MB` (`reg << 20`).
+    pub const NV_PFB_CSTATUS_VRAM_MB: u32 = 0x0011_83a4;
+    /// `_nv027839rm`: BAR1 USERD `GP_PUT` register offset on Maxwell/Pascal.
+    pub const USERD_GP_PUT_OFFSET: u32 = 0x8c;
+    /// `_nv028142rm`: `NV_PTOP_DEVICE_INFO(0)` base register for runlist discovery.
+    pub const NV_PTOP_DEVICE_INFO_BASE: u32 = 0x0002_2700;
+
+    /// Exact `_nv041678rm` VRAM size calculation: `u64::from(reg) << 20` (1 MiB units).
+    #[inline]
+    pub const fn vram_bytes_from_cstatus(reg: u32) -> Option<u64> {
+        if reg == 0 || reg == u32::MAX {
+            None
+        } else {
+            Some((reg as u64) << 20)
+        }
+    }
+
+    /// 2-level 40-bit Maxwell MMU v1 page-table index decomposition (`walk_or_alloc_v1`)
+    /// for a 4 KiB page at `va` with `big_page_shift` (`16` = 64 KiB, `17` = 128 KiB).
+    /// Returns `(pde_index, small_pte_index)`.
+    #[inline]
+    pub const fn walk_index_4k(va: u64, big_page_shift: u8) -> Option<(usize, usize)> {
+        if big_page_shift != 16 && big_page_shift != 17 {
+            return None;
+        }
+        let pde_shift = (big_page_shift as u64) + 10;
+        let pde_idx = ((va >> pde_shift) & ((1u64 << (40 - pde_shift)) - 1)) as usize;
+        let pte_bits = pde_shift - 12;
+        let pte_idx = ((va >> 12) & ((1u64 << pte_bits) - 1)) as usize;
+        Some((pde_idx, pte_idx))
+    }
 
     pub const NV_MMU_PTE_KIND_PITCH: u8 = 0x00;
     pub const NV_MMU_PTE_KIND_SMSKED_MESSAGE: u8 = 0xca;
@@ -2009,5 +2081,44 @@ mod tests {
             fifo::encode_ramfc_userd_ptr(0x0000_0005_1234_5000, 9, 2),
             ((0x1234_5000u32) | 2, 5)
         );
+    }
+
+    #[test]
+    fn maxwell_pascal_vram_sizing_mmu_v1_walk_and_video_bases_match_580_rea() {
+        // _nv041678rm: 0x1183a4 << 20
+        assert_eq!(
+            mmu_v1::vram_bytes_from_cstatus(8192),
+            Some(8 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            mmu_v1::vram_bytes_from_cstatus(12288),
+            Some(12 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(mmu_v1::vram_bytes_from_cstatus(0), None);
+        assert_eq!(mmu_v1::vram_bytes_from_cstatus(u32::MAX), None);
+
+        // 2-level 40-bit MMU v1 walk (64 KiB big page -> PDE bits 39:26, 4 KiB PTE bits 25:12)
+        assert_eq!(
+            mmu_v1::walk_index_4k(0x0000_0000_0402_3000, 16),
+            Some((1, 0x23))
+        );
+        // 128 KiB big page -> PDE bits 39:27, 4 KiB PTE bits 26:12
+        assert_eq!(
+            mmu_v1::walk_index_4k(0x0000_0000_0801_0000, 17),
+            Some((1, 0x10))
+        );
+        assert_eq!(mmu_v1::walk_index_4k(0x1000, 15), None);
+
+        assert!(chip::ChipId::Gm204.uses_bar1_userd());
+        assert!(!chip::ChipId::Gp102.has_scg_subcontexts());
+        assert_eq!(chip::ChipId::Gm204.firmware_pack_name(), "gm20x.fw");
+        assert_eq!(chip::ChipId::Gp100.firmware_pack_name(), "gp100.fw");
+        assert_eq!(chip::ChipId::Gp102.firmware_pack_name(), "gp10x.fw");
+
+        use crate::gpu::video_falcon::VideoEngine;
+        assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x124), 0xb0b0);
+        assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x130), 0xc1b0);
+        assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x132), 0xc2b0);
+        assert_eq!(VideoEngine::Nvdec0.base_for_arch(0x172), 0x0084_8000);
     }
 }

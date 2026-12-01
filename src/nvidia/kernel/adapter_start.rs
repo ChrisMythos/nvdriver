@@ -1653,6 +1653,18 @@ fn boot_maxwell_pascal_pre_gsp(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
+    // 0. Real VRAM sizing (`_nv041678rm`: NV_PFB_CSTATUS 0x1183a4 << 20),
+    //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) probe.
+    let vram_cstatus = guard
+        .read(nv_rs_core::gpu::legacy_hal::mmu_v1::NV_PFB_CSTATUS_VRAM_MB)
+        .unwrap_or(0);
+    let vram_bytes = nv_rs_core::gpu::legacy_hal::mmu_v1::vram_bytes_from_cstatus(vram_cstatus)
+        .unwrap_or(16 * 1024 * 1024 * 1024);
+    let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
+    let _ptop_info0 = guard
+        .read(nv_rs_core::gpu::legacy_hal::mmu_v1::NV_PTOP_DEVICE_INFO_BASE)
+        .unwrap_or(0);
+
     // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
     //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query.
     match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
@@ -1708,7 +1720,7 @@ fn boot_maxwell_pascal_pre_gsp(
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         unsafe {
-            crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size);
+            crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size, vram_bytes);
         }
         unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3) };
         return Ok(());
@@ -1947,7 +1959,15 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
         };
         match verify_boot0_alive(expected, observed) {
             Ok(()) => {
-                nv_rs_bringup_note(guard.pci_token(), NOTE_PM_ALIVE, observed);
+                // NV_PBUS_VBIOS_SCRATCH(4) (0x1410) bit 6 = devinit completed; flag
+                // cold-POSTed GPUs after D3cold/S3 for full re-init.
+                let vbios_scratch = guard.read(0x0000_1410).unwrap_or(0);
+                let devinit_done = (vbios_scratch & (1 << 6)) != 0;
+                nv_rs_bringup_note(
+                    guard.pci_token(),
+                    NOTE_PM_ALIVE,
+                    if devinit_done { observed } else { observed | 1 },
+                );
                 0
             }
             Err(err) => {
