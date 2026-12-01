@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT
 /* Native control protocol with opt-in owned PCI/GPU preparation. */
 #include <linux/init.h>
 #include <linux/module.h>
@@ -255,7 +255,7 @@ static void __exit nvidia_rs_exit(void)
 }
 module_init(nvidia_rs_init);
 module_exit(nvidia_rs_exit);
-MODULE_LICENSE("GPL");
+MODULE_LICENSE("Dual MIT/GPL");
 MODULE_SOFTDEP("pre: nvidia");
 MODULE_DESCRIPTION("Isolated Rust control protocol; no GPU/CUDA support");
 MODULE_AUTHOR("nvidia-driver-rs reconstruction project");

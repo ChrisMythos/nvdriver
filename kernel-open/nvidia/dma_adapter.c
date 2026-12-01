@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT
 #ifdef NV_RS_DMA_HOST_FIXTURE
 #include "dma_mock.h"
 #else
@@ -18,7 +18,16 @@
  * The remaining slots cover the roots, signature, boot and queue buffers.
  */
 #define NV_RS_DMA_SLOTS (2 * 128 + 32)
-#define NV_RS_DMA_MAX_BYTES (16UL * 1024 * 1024)
+/*
+ * Per-allocation ceiling. No GSP boot request needs one huge coherent buffer: the
+ * `kgspCreateRadix3` page tables are a separate 69,632-byte allocation for the
+ * 580.178.04 TU10x container and the 30,469,792-byte `.fwimage` is requested in
+ * 2 MiB runs whose addresses fill the level-2 PTEs, so the largest single request
+ * on that path is one 2 MiB run. The cap is kept as a general upper sanity bound
+ * for every caller of this adapter; the real limits remain the device DMA mask and
+ * host fragmentation, which can still fail a request with -ENOMEM.
+ */
+#define NV_RS_DMA_MAX_BYTES (64UL * 1024 * 1024)
 struct nv_rs_dma_slot {
     u64 token, bytes, alignment;
     size_t allocated;
