@@ -321,6 +321,23 @@ impl R620LinkedQueues {
         self.submit_frame(io, memory, &frame[..total], || {}, retry)
     }
 
+    /// Sends one RM RPC and waits for its reply, the exchange the kernel
+    /// forward path performs. The reply payload stays in `frame` after the headers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rm_rpc<I: RegisterIo>(
+        &mut self,
+        io: &mut I,
+        memory: &mut impl R620QueueMemory,
+        frame: &mut [u8],
+        request: &RpcHeader,
+        payload: &[u8],
+        dispatch: impl FnMut(&mut I, R620Incoming<'_>) -> Result<(), NvStatus>,
+        mut retry: impl FnMut() -> bool,
+    ) -> Result<(RpcHeader, usize), NvStatus> {
+        self.submit_rm_rpc(io, memory, frame, request, payload, &mut retry)?;
+        self.wait_rm_reply(io, memory, frame, request, dispatch, retry)
+    }
+
     /// Collects a reply or event of either supported type into caller storage.
     pub fn receive_status<'a>(
         &mut self,

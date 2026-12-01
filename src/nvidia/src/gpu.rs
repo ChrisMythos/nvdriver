@@ -81,6 +81,8 @@ pub mod gsp_live;
 pub mod gsp_rpc;
 pub mod gsp_sequencer;
 pub mod gsp_transport;
+#[cfg(test)]
+mod fake_gsp;
 pub mod gsp_ucode;
 pub mod gv100_ce_scrub;
 pub mod gv100_irq_service;
