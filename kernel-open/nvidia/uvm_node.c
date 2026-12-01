@@ -30,6 +30,7 @@
 extern size_t nv_rs_uvm_file_size(void);
 extern size_t nv_rs_uvm_file_align(void);
 extern int nv_rs_uvm_file_init(void *file);
+extern int nv_rs_uvm_set_client_abi(u32 rm_api);
 extern int nv_rs_uvm_route_size(u32 command, size_t *size);
 extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
 extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length,
@@ -600,6 +601,13 @@ static struct miscdevice nv_rs_uvm_device = {
 
 int nv_rs_uvm_node_init(void)
 {
+    /* UVM ioctl layouts follow the userspace release of the RM API node (rm_api): the
+     * 620.73.04 parameter blocks differ (UVM_FREE, UVM_UNREGISTER_CHANNEL). The RM API
+     * node is initialized first (diagnostic.c) and has validated the value. */
+    int err = nv_rs_uvm_set_client_abi(nv_rs_rmapi_client_abi());
+
+    if (err)
+        return err;
     return misc_register(&nv_rs_uvm_device);
 }
 

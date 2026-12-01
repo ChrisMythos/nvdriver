@@ -296,6 +296,13 @@ static unsigned int rm_api = 580;
 module_param(rm_api, uint, 0444);
 MODULE_PARM_DESC(rm_api, "Linux RM client ABI (580=580.178.04 default, 620=620.73.04)");
 
+/* The client ABI also decides the UVM ioctl layouts of /dev/nvidia-rs-uvm (uvm_node.c):
+ * libcuda of one release speaks both nodes. Read-only after load. */
+unsigned int nv_rs_rmapi_client_abi(void)
+{
+    return rm_api;
+}
+
 static char *driver_version;
 module_param(driver_version, charp, 0444);
 MODULE_PARM_DESC(driver_version,

@@ -9,9 +9,15 @@ Writes target/uvm/ioctl-layout.txt, which `uvm::ioctl` is tested against.
 
 Two source trees are compiled and must agree: the reference tree of the analysis and, when
 present, the tree the loaded module was built from (/usr/src/nvidia-srv-580.178.04).
+
+`--abi 620` does the same for the 620.73.04 headers (`uvm::ioctl::ROUTES_620`, selected by
+rm_api=620): the reference tree is open-gpu-kernel-modules 620.73.04 (`$NV_RS_OGKM_620`, by
+default ../nvdriver-refs/ogkm-620.73.04 next to the repository) and the record is
+target/uvm/ioctl-layout-620.txt.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -22,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = Path("/home/geodd/nvidia-driver/analysis-580.178.04/reference/"
                  "open-gpu-kernel-modules-580.178.04/kernel-open")
 INSTALLED = Path("/usr/src/nvidia-srv-580.178.04")
+REFERENCE_620 = Path(os.environ.get("NV_RS_OGKM_620",
+                                    ROOT.parent / "nvdriver-refs/ogkm-620.73.04")) / "kernel-open"
 FIELDS = {
     "UVM_INITIALIZE": ("flags", "rmStatus"),
     "UVM_MM_INITIALIZE": ("uvmFd", "rmStatus"),
@@ -46,6 +54,13 @@ FIELDS = {
                                  "rmStatus"),
     "UVM_VALIDATE_VA_RANGE": ("base", "length", "rmStatus"),
 }
+# 620.73.04: UVM_FREE_PARAMS is {base, rmStatus} (uvm_ioctl.h:384-388) and
+# UVM_UNREGISTER_CHANNEL_PARAMS is {hClient, hChannel, rmStatus} (uvm_ioctl.h:331-336); the
+# range-group commands are gone from the header and the routing table.
+FIELDS_620 = {name: fields for name, fields in FIELDS.items()
+              if name not in ("UVM_CREATE_RANGE_GROUP", "UVM_DESTROY_RANGE_GROUP")}
+FIELDS_620["UVM_FREE"] = ("base", "rmStatus")
+FIELDS_620["UVM_UNREGISTER_CHANNEL"] = ("hClient", "hChannel", "rmStatus")
 ATTRIBUTES = ("gpuUuid", "gpuMappingType", "gpuCachingType", "gpuFormatType", "gpuElementBits",
               "gpuCompressionType")
 
@@ -57,16 +72,16 @@ def routes(uvm_c):
     return [(name, check == "INIT", storage == "ALLOC") for storage, check, name in found]
 
 
-def layout(uvm, include):
+def layout(uvm, include, fields=FIELDS, count=45):
     table = routes((uvm / "uvm.c").read_text())
-    assert len(table) == 45, len(table)
+    assert len(table) == count, len(table)
     program = ['#include <stdio.h>', '#include <stddef.h>', '#include "uvm_linux_ioctl.h"',
                'int main(void) {']
     for name, check, heap in table:
         program.append(
             f'printf("ioctl %x {name} %zx %zx {int(check)} {int(heap)}\\n", (unsigned){name}, '
             f'sizeof({name}_PARAMS), offsetof({name}_PARAMS, rmStatus));')
-        for field in FIELDS.get(name, ()):
+        for field in fields.get(name, ()):
             program.append(
                 f'printf("field {name} {field} %zx %zx\\n", offsetof({name}_PARAMS, {field}), '
                 f'sizeof((({name}_PARAMS *)0)->{field}));')
@@ -90,15 +105,23 @@ def layout(uvm, include):
 
 
 def main():
-    text = layout(REFERENCE / "nvidia-uvm", REFERENCE / "common/inc")
-    trees = ["reference"]
-    if INSTALLED.exists():
-        assert layout(INSTALLED / "nvidia-uvm", INSTALLED / "common/inc") == text, \
-            "the installed and the reference source disagree"
-        trees.append("installed")
+    if "--abi" in sys.argv and sys.argv[sys.argv.index("--abi") + 1] == "620":
+        # uvm.c:1011-1061 of 620.73.04 routes 42 commands.
+        text = layout(REFERENCE_620 / "nvidia-uvm", REFERENCE_620 / "common/inc",
+                      FIELDS_620, 42)
+        trees = ["reference-620.73.04"]
+        name = "ioctl-layout-620.txt"
+    else:
+        text = layout(REFERENCE / "nvidia-uvm", REFERENCE / "common/inc")
+        trees = ["reference"]
+        if INSTALLED.exists():
+            assert layout(INSTALLED / "nvidia-uvm", INSTALLED / "common/inc") == text, \
+                "the installed and the reference source disagree"
+            trees.append("installed")
+        name = "ioctl-layout.txt"
     text = ("# /dev/nvidia-uvm ioctl layouts from the public source; see "
             "tools/check_uvm_ioctl_layout.py\n" + text)
-    target = ROOT / "target/uvm/ioctl-layout.txt"
+    target = ROOT / "target/uvm" / name
     target.parent.mkdir(parents=True, exist_ok=True)
     if "--check" in sys.argv:
         assert target.read_text() == text, "layout record differs from the checked copy"

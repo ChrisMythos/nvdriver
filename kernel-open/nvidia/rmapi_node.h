@@ -10,6 +10,8 @@ struct nv_rs_gpu_owner;
  * names or major number. Process context only. */
 int nv_rs_rmapi_node_init(void);
 void nv_rs_rmapi_node_exit(void);
+/* The module parameter rm_api (580 or 620; nv_rs_rmapi_node_init refuses anything else). */
+unsigned int nv_rs_rmapi_client_abi(void);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
  * probed-GPU controls and gets its device node. `boot0` is PMC_BOOT_0 as the probe read
  * it. Returns the minor number assigned to it or a negative errno. */

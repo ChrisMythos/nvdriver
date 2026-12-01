@@ -4,10 +4,11 @@
 use crate::kernel_vec::KernelVec;
 use crate::rmapi_node;
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
-use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
+use nv_rs_core::uvm::ioctl::{self, ClientAbi, MappingAttributes};
 use nv_rs_core::uvm::mmu_v2;
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
@@ -53,6 +54,22 @@ enum HugeMapResult {
 pub type UvmFile = KernelFile<MAX_RANGES, MAX_CHANNELS>;
 
 static EMPTY: UvmFile = UvmFile::new();
+
+/// The userspace release whose UVM ioctl layouts this node speaks: the RM client ABI
+/// (`rm_api` of `kernel-open/nvidia/rmapi_node.c`), 580 or 620. Set once by
+/// `nv_rs_uvm_set_client_abi` before `/dev/nvidia-rs-uvm` is registered.
+static UVM_CLIENT_ABI: AtomicU32 = AtomicU32::new(580);
+
+fn client_abi() -> ClientAbi {
+    match UVM_CLIENT_ABI.load(Ordering::Relaxed) {
+        620 => ClientAbi::R620,
+        _ => ClientAbi::R580,
+    }
+}
+
+fn environment() -> Environment {
+    Environment::for_client_abi(client_abi())
+}
 
 const EINVAL: i32 = -22;
 const ENOSYS: i32 = -38;
@@ -1524,8 +1541,22 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
     }
 }
 
+/// Selects the UVM ioctl interface of the userspace release `rm_api` (580 or 620, the RM
+/// client ABI of the RM API node). Called once by `nv_rs_uvm_node_init` before the device
+/// node exists; returns `-EINVAL` for any other value.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_set_client_abi(rm_api: u32) -> i32 {
+    match rm_api {
+        580 | 620 => {
+            UVM_CLIENT_ABI.store(rm_api, Ordering::Relaxed);
+            0
+        }
+        _ => EINVAL,
+    }
+}
+
 /// Returns 0 and writes `size` for a known UVM ioctl, 1 for `UVM_DEINITIALIZE` (no copy),
-/// or `-ENOSYS` for an unknown command.
+/// or `-ENOSYS` for an unknown command. The table is the one of the selected client ABI.
 ///
 /// # Safety
 /// `size` is writable.
@@ -1539,7 +1570,7 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
             ptr::write(size, 0);
             return 1;
         }
-        match ioctl::route_of(command) {
+        match ioctl::route_for(client_abi(), command) {
             Some(route) => {
                 ptr::write(size, route.size);
                 0
@@ -1578,7 +1609,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         let mut backend = KernelUvmBackend;
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let rc = match (&mut *file).ioctl(
-            &Environment::PROPRIETARY_BUILD,
+            &environment(),
             &mut backend,
             command,
             slice,
@@ -1601,7 +1632,7 @@ pub unsafe extern "C" fn nv_rs_uvm_route_status_offset(command: u32, offset: *mu
         if offset.is_null() {
             return EINVAL;
         }
-        match ioctl::route_of(command) {
+        match ioctl::route_for(client_abi(), command) {
             Some(route) => {
                 ptr::write(offset, route.status);
                 0
@@ -1637,7 +1668,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
             shared_rw,
             same_mm,
         };
-        let rc = match (&mut *file).mmap(&Environment::PROPRIETARY_BUILD, &mut backend, &desc) {
+        let rc = match (&mut *file).mmap(&environment(), &mut backend, &desc) {
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };

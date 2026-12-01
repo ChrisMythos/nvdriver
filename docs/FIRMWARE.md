@@ -14,7 +14,10 @@ reload (or worse) on real hardware.
 
 `rm_api` (the userspace RM client ABI, 620 reports `620.73.04`) is independent of the
 GSP firmware version: userspace here is 620.73.04 while the GSP image is 620.70.06.
-`driver_version=` only changes the reported string.
+`driver_version=` only changes the reported string. `rm_api` also selects the
+`/dev/nvidia-rs-uvm` ioctl table (`uvm::ioctl::route_for`): 620 uses the 620.73.04
+layouts (`UVM_FREE` `{base, rmStatus}`, `UVM_UNREGISTER_CHANNEL` `{hClient, hChannel,
+rmStatus}`, init flag mask 0x7), checked by `tools/check_uvm_ioctl_layout.py --abi 620`.
 
 ## Where the files come from
 

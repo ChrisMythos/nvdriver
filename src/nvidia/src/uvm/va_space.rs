@@ -16,8 +16,14 @@
 //! Not modelled: concurrency (the adapter serializes requests of one file, so
 //! `UVM_FD_INITIALIZING` and `NV_ERR_BUSY_RETRY` cannot occur), managed memory (a range
 //! created by `mmap` is tracked but never populated), tools, peer access, ATS.
+//!
+//! The userspace release decides the parameter layouts and a few rules
+//! (`Environment::abi`, the module parameter `rm_api`): with `ClientAbi::R620` the handlers
+//! follow the 620.73.04 source where it differs from 580.178.04 (`UVM_FREE`,
+//! `UVM_UNREGISTER_CHANNEL`, the `UVM_INITIALIZE` flag mask, the PLC check of
+//! `UVM_MAP_EXTERNAL_ALLOCATION`, the DMA-BUF commands).
 use super::gpu_ops::Unavailable;
-use super::ioctl::{self, errno, get32, get64, put32, put64, uuid, MappingAttributes};
+use super::ioctl::{self, errno, get32, get64, put32, put64, uuid, ClientAbi, MappingAttributes};
 use super::status;
 use nv_rs_abi::NvStatus;
 
@@ -50,6 +56,8 @@ pub struct Environment {
     pub cpu_va_bits: u8,
     /// `g_uvm_global.fatal_error`.
     pub global_status: NvStatus,
+    /// The userspace release whose ioctl layouts and rules apply (`rm_api`).
+    pub abi: ClientAbi,
 }
 
 impl Environment {
@@ -60,7 +68,18 @@ impl Environment {
         pageable_memory: false,
         cpu_va_bits: 48,
         global_status: status::OK,
+        abi: ClientAbi::R580,
     };
+
+    /// `PROPRIETARY_BUILD` serving the userspace release `abi`. For 620.73.04 this is
+    /// still a module without MMU notifiers, HMM or a DMA-BUF importer: the integrated
+    /// UVM implements none of them (managed memory is not modelled).
+    pub const fn for_client_abi(abi: ClientAbi) -> Self {
+        Self {
+            abi,
+            ..Self::PROPRIETARY_BUILD
+        }
+    }
 }
 
 /// `uvm_rm_user_object_t`: an RM object named by the caller.
@@ -1026,8 +1045,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = status::INVALID_DEVICE;
                 break;
             };
-            // uvm_map_external_allocation_on_gpu.
-            if attributes.compression_type == COMPRESSION_ENABLED_NO_PLC && !gpu.plc_supported {
+            // uvm_map_external_allocation_on_gpu. 580.178.04 refuses EnabledNoPlc on a
+            // GPU without PLC; 620.73.04 has no such check and passes the compression
+            // type on to RM (uvm_map_external.c:854-875, 983-1070).
+            if environment.abi == ClientAbi::R580
+                && attributes.compression_type == COMPRESSION_ENABLED_NO_PLC
+                && !gpu.plc_supported
+            {
                 result = status::INVALID_DEVICE;
                 break;
             }
@@ -1084,20 +1108,39 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `uvm_api_free` -> `uvm_free`.
-    fn free(&mut self, backend: &mut impl Backend, block: &[u8]) -> Result<NvStatus, Unavailable> {
-        let (base, length) = (get64(block, 0), get64(block, 8));
-        if range_invalid(base, length, PAGE_SIZE_4K) {
-            return Ok(status::INVALID_ADDRESS);
-        }
+    ///
+    /// 580.178.04 passes `{base, length}` and requires the range to be exactly
+    /// `[base, base + length)`. 620.73.04 passes `{base}` only (`uvm_ioctl.h:384-388`):
+    /// `uvm_free` frees the range that starts at `base`, with no alignment check
+    /// (`uvm_va_range.c:812-888`).
+    fn free(
+        &mut self,
+        environment: &Environment,
+        backend: &mut impl Backend,
+        block: &[u8],
+    ) -> Result<NvStatus, Unavailable> {
+        let base = get64(block, 0);
+        let length = match environment.abi {
+            ClientAbi::R580 => {
+                let length = get64(block, 8);
+                if range_invalid(base, length, PAGE_SIZE_4K) {
+                    return Ok(status::INVALID_ADDRESS);
+                }
+                Some(length)
+            }
+            ClientAbi::R620 => None,
+        };
         let Some(index) = self.find(base) else {
             return Ok(status::INVALID_ADDRESS);
         };
         let Some(range) = self.ranges[index] else {
             return Ok(status::INVALID_ADDRESS);
         };
-        if range.start != base || range.end != base + length - 1 {
+        // uvm_free (620): `va_range->node.start != base` -> NV_ERR_INVALID_ADDRESS.
+        if range.start != base || length.is_some_and(|length| range.end != base + length - 1) {
             return Ok(status::INVALID_ADDRESS);
         }
+        let length = range.end - range.start + 1;
         match range.kind {
             RangeKind::External => {
                 for slot in 0..R {
@@ -1601,12 +1644,20 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `uvm_api_unregister_channel` -> `uvm_unregister_channel`.
+    ///
+    /// The channel is named by `{hClient, hChannel}`: after the GPU UUID at 0x10/0x14 in
+    /// 580.178.04, at 0/4 in 620.73.04, which dropped the UUID (`uvm_ioctl.h:331-336`;
+    /// `uvm_user_channel.c:948-958` looks the pair up in every GPU VA space).
     fn unregister_channel(
         &mut self,
+        environment: &Environment,
         backend: &mut impl Backend,
         block: &[u8],
     ) -> Result<NvStatus, Unavailable> {
-        let (client, object) = (get32(block, 0x10), get32(block, 0x14));
+        let (client, object) = match environment.abi {
+            ClientAbi::R580 => (get32(block, 0x10), get32(block, 0x14)),
+            ClientAbi::R620 => (get32(block, 0), get32(block, 4)),
+        };
         let Some(index) = self.channels.iter().position(|channel| {
             channel
                 .as_ref()
@@ -2140,11 +2191,11 @@ impl<const R: usize, const C: usize> File<R, C> {
     }
 
     /// `uvm_api_initialize`.
-    fn initialize(&mut self, flags: u64) -> NvStatus {
+    fn initialize(&mut self, environment: &Environment, flags: u64) -> NvStatus {
         match self {
             Self::Uninitialized => {
                 // uvm_va_space_create.
-                if flags & !ioctl::INIT_FLAGS_MASK != 0 {
+                if flags & !ioctl::init_flags_mask(environment.abi) != 0 {
                     return status::INVALID_ARGUMENT;
                 }
                 *self = Self::VaSpace(VaSpace::new(flags));
@@ -2190,9 +2241,10 @@ impl<const R: usize, const C: usize> File<R, C> {
     }
 
     /// `uvm_ioctl`: `block` is the parameter block the adapter copied in, exactly
-    /// `ioctl::route_of(command).size` bytes, and is copied back whatever the status.
-    /// `mm_target` is consulted by `UVM_MM_INITIALIZE` only (the file named by the `uvmFd`
-    /// word at offset 0). Returns what the system call returns: 0 or a negative errno.
+    /// `ioctl::route_for(environment.abi, command).size` bytes, and is copied back whatever
+    /// the status. `mm_target` is consulted by `UVM_MM_INITIALIZE` only (the file named by
+    /// the `uvmFd` word at offset 0). Returns what the system call returns: 0 or a negative
+    /// errno.
     pub fn ioctl(
         &mut self,
         environment: &Environment,
@@ -2205,7 +2257,7 @@ impl<const R: usize, const C: usize> File<R, C> {
             return Ok(0);
         }
         // uvm_test_ioctl without uvm_enable_builtin_tests.
-        let Some(route) = ioctl::route_of(command) else {
+        let Some(route) = ioctl::route_for(environment.abi, command) else {
             return Ok(-errno::ENOSYS);
         };
         if block.len() != route.size {
@@ -2219,7 +2271,7 @@ impl<const R: usize, const C: usize> File<R, C> {
         }
         if result == status::OK {
             result = match command {
-                ioctl::UVM_INITIALIZE => self.initialize(get64(block, 0)),
+                ioctl::UVM_INITIALIZE => self.initialize(environment, get64(block, 0)),
                 ioctl::UVM_MM_INITIALIZE => self.mm_initialize(environment, mm_target),
                 _ => {
                     let Self::VaSpace(va_space) = self else {
@@ -2360,6 +2412,10 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         self.kind == 1
     }
 
+    pub fn va_space(&self) -> Option<&VaSpace<R, C>> {
+        (self.kind == 1).then_some(&self.va_space)
+    }
+
     pub fn ioctl(
         &mut self,
         environment: &Environment,
@@ -2372,7 +2428,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         if command == ioctl::UVM_DEINITIALIZE {
             return Ok(0);
         }
-        let Some(route) = ioctl::route_of(command) else {
+        let Some(route) = ioctl::route_for(environment.abi, command) else {
             return Ok(-errno::ENOSYS);
         };
         if block.len() != route.size {
@@ -2388,7 +2444,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
                     let flags = get64(block, 0);
                     match self.kind {
                         0 => {
-                            if flags & !ioctl::INIT_FLAGS_MASK != 0 {
+                            if flags & !ioctl::init_flags_mask(environment.abi) != 0 {
                                 status::INVALID_ARGUMENT
                             } else {
                                 self.va_space.flags = flags;
@@ -2681,13 +2737,25 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             ioctl::UVM_UNREGISTER_GPU_VASPACE => self.unregister_gpu_va_space(backend, block)?,
             ioctl::UVM_REGISTER_CHANNEL => self.register_channel(backend, block)?,
-            ioctl::UVM_UNREGISTER_CHANNEL => self.unregister_channel(backend, block)?,
+            ioctl::UVM_UNREGISTER_CHANNEL => {
+                self.unregister_channel(environment, backend, block)?
+            }
             ioctl::UVM_CREATE_EXTERNAL_RANGE => self.create_external_range(block),
             ioctl::UVM_MAP_EXTERNAL_ALLOCATION => {
                 self.map_external_allocation(environment, backend, block)?
             }
             ioctl::UVM_UNMAP_EXTERNAL => self.unmap_external(backend, block)?,
-            ioctl::UVM_FREE => self.free(backend, block)?,
+            ioctl::UVM_FREE => self.free(environment, backend, block)?,
+            // 620.73.04 built without a DMA-BUF importer (UVM_PROVIDES_DMA_BUF_IMPORTER()
+            // is 0, uvm_linux.h:131-140), which this module is: the query answers false
+            // and the three operations NV_ERR_NOT_SUPPORTED (uvm_va_range_dmabuf.c:718-748).
+            ioctl::UVM_IS_DMA_BUF_IMPORT_SUPPORTED => {
+                block[0] = 0;
+                status::OK
+            }
+            ioctl::UVM_IMPORT_DMA_BUF | ioctl::UVM_MAP_DMA_BUF | ioctl::UVM_UNMAP_DMA_BUF => {
+                status::NOT_SUPPORTED
+            }
             ioctl::UVM_VALIDATE_VA_RANGE => self.validate_va_range(block),
             ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION => {
                 self.map_sked_reflected(environment, backend, block)?
