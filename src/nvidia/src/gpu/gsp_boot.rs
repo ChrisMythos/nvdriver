@@ -207,6 +207,149 @@ pub struct Tu102WprInputs {
     pub boost_clocks: bool,
 }
 
+/// Ada WPR placement inputs published by VBIOS Devinit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdaFramebufferBounds {
+    pub usable_bytes: u64,
+    pub mmu_lock: Option<(u64, u64)>,
+}
+
+/// Reads the GA102 usable-FB scratch and GA100 MMU-lock HAL used on Ada.
+/// An inaccessible lock must stop WPR placement.
+pub fn read_ada_framebuffer_bounds(
+    io: &mut impl super::registers::RegisterIo,
+) -> Result<AdaFramebufferBounds, nv_rs_abi::NvStatus> {
+    use nv_rs_abi::NvStatus;
+    const USABLE_FB_SIZE_IN_MB: u32 = 0x1183a4;
+    const MMU_LOCK_PRIV_LEVEL_MASK: u32 = 0x1fa7c8;
+    const MMU_LOCK_LO: u32 = 0x1fa82c;
+    const MMU_LOCK_HI: u32 = 0x1fa830;
+    let usable_mb = io.read32(USABLE_FB_SIZE_IN_MB)?;
+    if usable_mb == 0 || usable_mb >> 16 == 0xbadf || usable_mb == u32::MAX {
+        return Err(NvStatus(0x55));
+    }
+    if io.read32(MMU_LOCK_PRIV_LEVEL_MASK)? & 1 == 0 {
+        return Err(NvStatus::INSUFFICIENT_RESOURCES);
+    }
+    let read_bound = |raw: u32| -> Result<u64, NvStatus> {
+        if raw >> 16 == 0xbadf || raw == u32::MAX {
+            return Err(NvStatus::INSUFFICIENT_RESOURCES);
+        }
+        Ok(u64::from(raw >> 4) << 12)
+    };
+    let low = read_bound(io.read32(MMU_LOCK_LO)?)?;
+    let high = read_bound(io.read32(MMU_LOCK_HI)?)?;
+    Ok(AdaFramebufferBounds {
+        usable_bytes: u64::from(usable_mb) << 20,
+        mmu_lock: (high >= low).then_some((low, high)),
+    })
+}
+
+/// Reads the VBIOS VGA workspace when the Ada display engine is present.
+pub fn read_ada_vga_workspace(
+    io: &mut impl super::registers::RegisterIo,
+) -> Result<Option<u64>, nv_rs_abi::NvStatus> {
+    use nv_rs_abi::NvStatus;
+    const DISPLAY_FUSE: u32 = 0x820c04;
+    const VGA_WORKSPACE: u32 = 0x625f04;
+    let fuse = io.read32(DISPLAY_FUSE)?;
+    if fuse >> 16 == 0xbadf || fuse == u32::MAX {
+        return Err(NvStatus::INSUFFICIENT_RESOURCES);
+    }
+    if fuse & 1 != 0 {
+        return Ok(None);
+    }
+    let value = io.read32(VGA_WORKSPACE)?;
+    if value >> 16 == 0xbadf || value == u32::MAX {
+        return Err(NvStatus::INSUFFICIENT_RESOURCES);
+    }
+    Ok((value & (1 << 3) != 0).then_some(u64::from(value >> 8) << 16))
+}
+
+/// Booter inputs for the initial Ada bare-metal boot.
+pub struct AdaWprFirmware<'a> {
+    pub radix3_dma: u64,
+    pub firmware_bytes: u64,
+    pub bootloader_dma: u64,
+    pub bootloader_bytes: u64,
+    pub bootloader: &'a super::gsp_image::AdaBootDescriptor,
+    pub signature_dma: u64,
+    pub signature_bytes: u64,
+}
+
+pub struct AdaWprPolicy {
+    pub pmu_non_wpr_bytes: u64,
+    pub scrubber_supported: bool,
+    pub boost_clocks: bool,
+    pub paging_config: u16,
+}
+
+/// Builds R620 WPR metadata for the first boot with the default bare-metal
+/// heap policy. Boot retries and explicit heap overrides use a different policy.
+#[inline(never)]
+pub fn init_ada_r620_wpr(
+    bounds: AdaFramebufferBounds,
+    vga_workspace: Option<u64>,
+    firmware: &AdaWprFirmware<'_>,
+    policy: &AdaWprPolicy,
+) -> Option<GspFwWprMeta> {
+    const MIB: u64 = 1 << 20;
+    if vga_workspace.is_some_and(|offset| offset > bounds.usable_bytes)
+        || firmware.radix3_dma == 0
+        || firmware.bootloader_dma == 0
+        || firmware.signature_dma == 0
+        || firmware.firmware_bytes == 0
+        || firmware.bootloader_bytes == 0
+        || firmware.signature_bytes == 0
+    {
+        return None;
+    }
+    let mut inputs = Tu102WprInputs {
+        fb_size: bounds.usable_bytes,
+        vga_workspace_offset: vga_workspace,
+        fb_cap_offset: bounds.mmu_lock.map(|(low, _)| low),
+        top_reserved_size: 0,
+        frts_size: MIB,
+        sysmem_addr_of_radix3_elf: firmware.radix3_dma,
+        size_of_radix3_elf: firmware.firmware_bytes,
+        sysmem_addr_of_bootloader: firmware.bootloader_dma,
+        size_of_bootloader: firmware.bootloader_bytes,
+        bootloader_code_offset: u64::from(firmware.bootloader.monitor_code_offset),
+        bootloader_data_offset: u64::from(firmware.bootloader.monitor_data_offset),
+        bootloader_manifest_offset: u64::from(firmware.bootloader.manifest_offset),
+        sysmem_addr_of_signature: firmware.signature_dma,
+        size_of_signature: firmware.signature_bytes,
+        non_wpr_heap_size: MIB.checked_add(policy.pmu_non_wpr_bytes)?,
+        gsp_fw_heap_size: 0,
+        sysmem_addr_of_crash_report: 0,
+        size_of_crash_report: 0,
+        vgpu_host: false,
+        boost_clocks: policy.boost_clocks,
+    };
+    let layout = init_wpr_meta_tu102(&inputs)?;
+    let mem_gib = bounds.usable_bytes.div_ceil(1 << 30);
+    let fb_scale = (mem_gib * (96 << 10)).next_multiple_of(MIB);
+    // LibOS carveout, base RM, 2048 channels at 48 KiB, and ucode reclaim.
+    let bare_metal = (7 + 8 + 96 + 55) * MIB + fb_scale;
+    let cap = if policy.scrubber_supported {
+        u64::MAX
+    } else {
+        let anterior = MIB + layout.non_wpr_heap_size;
+        let posterior = bounds
+            .usable_bytes
+            .checked_sub(layout.gsp_fw_offset)?
+            .next_multiple_of(MIB);
+        (256 * MIB).checked_sub(anterior.checked_add(posterior)?)? & !(MIB - 1)
+    };
+    inputs.gsp_fw_heap_size = bare_metal.max(37 * MIB).min(cap);
+    if inputs.gsp_fw_heap_size == 0 {
+        return None;
+    }
+    let mut meta = init_wpr_meta_tu102(&inputs)?;
+    meta.set_paging_config(policy.paging_config);
+    Some(meta)
+}
+
 /// Exact Turing/Ampere/Ada top-down WPR2 layout calculation matching `_nv041392rm`.
 pub fn init_wpr_meta_tu102(inp: &Tu102WprInputs) -> Option<GspFwWprMeta> {
     let mut m = GspFwWprMeta::zeroed();
@@ -229,10 +372,10 @@ pub fn init_wpr_meta_tu102(inp: &Tu102WprInputs) -> Option<GspFwWprMeta> {
     m.vga_workspace_size = vga_sz;
 
     let mut top = vga_off;
-    if let Some(cap) = inp.fb_cap_offset {
-        if cap < top {
-            top = cap;
-        }
+    if let Some(cap) = inp.fb_cap_offset
+        && cap < top
+    {
+        top = cap;
     }
 
     // `_nv041392rm` exact downward alignment sequence:
@@ -458,208 +601,116 @@ impl GspRadix3Layout {
         })
     }
 
-    /// Offset of the level-1 page directory inside the radix3 buffer (`radix3[1].offset`).
-    pub const fn lvl1_offset(&self) -> u64 {
-        self.lvl0_pages * 0x1000
-    }
-
-    /// Offset of the level-2 page directory (`radix3[2].offset`).
-    pub const fn lvl2_offset(&self) -> u64 {
-        (self.lvl0_pages + self.lvl1_pages) * 0x1000
-    }
-
-    /// Offset of the first data page (`radix3[3].offset`), equal to `pt_bytes`.
-    pub const fn data_offset(&self) -> u64 {
-        self.pt_bytes
-    }
-
-    /// Total sysmem this layout needs: page tables plus the firmware data pages.
-    pub const fn total_bytes(&self) -> u64 {
-        self.pt_bytes + self.num_pages * 0x1000
-    }
-
-    /// Fills the three page-table levels with the device addresses of the pages they map,
-    /// matching `kgspCreateRadix3_IMPL` (`nv-kernel.o` 580.178.04).
+    /// Initializes the contiguous DMA variant of the firmware Radix3 allocation.
     ///
-    /// Level 0 maps the level-1 directory pages, level 1 maps the level-2 directory pages,
-    /// and level 2 maps the data pages that follow the page tables. `base_dma` is the device
-    /// address of `buf[0]`; the pages are assumed physically contiguous, so each entry is
-    /// `base_dma + page_offset`. Returns `None` when `buf` is not exactly [`Self::total_bytes`]
-    /// long or `base_dma` is not page aligned.
-    pub fn build(&self, buf: &mut [u8], base_dma: u64) -> Option<()> {
-        if (buf.len() as u64) != self.total_bytes() {
+    /// The GPU-visible base must identify the first byte of `out`. Directories
+    /// and leaf tables precede the firmware data, with unused entries and the
+    /// final partial data page zero-filled.
+    pub fn write_firmware(self, dma_base: u64, image: &[u8], out: &mut [u8]) -> Option<usize> {
+        const PAGE_BYTES: u64 = 4096;
+        if dma_base == 0
+            || !dma_base.is_multiple_of(PAGE_BYTES)
+            || Self::compute(image.len() as u64)? != self
+        {
             return None;
         }
-        let data = PageRun::new(
-            base_dma.checked_add(self.data_offset())?,
-            self.num_pages.checked_mul(0x1000)?,
-        );
-        let pt_bytes = self.pt_bytes as usize;
-        self.build_page_tables(&mut buf[..pt_bytes], base_dma, &[data])
+        let total_bytes = self.pt_bytes + self.num_pages * PAGE_BYTES;
+        dma_base.checked_add(total_bytes - 1)?;
+        let total_bytes = usize::try_from(total_bytes).ok()?;
+        let out = out.get_mut(..total_bytes)?;
+        let (tables, data) = out.split_at_mut(self.pt_bytes as usize);
+        self.write_tables(
+            dma_base,
+            &[(dma_base + self.pt_bytes, data.len() as u64)],
+            tables,
+        )?;
+        let (payload, padding) = data.split_at_mut(image.len());
+        payload.copy_from_slice(image);
+        padding.fill(0);
+        Some(total_bytes)
     }
 
-    /// Fills only the page-table region (`pt_bytes`, everything before [`Self::data_offset`])
-    /// from explicitly supplied address of the data pages.
-    ///
-    /// 580.178.04 backs radix3 with one `NV_MEMORY_NONCONTIGUOUS` descriptor and fills every
-    /// entry with `memdescGetPhysAddrs`, so a level-2 entry is the real address of that data
-    /// page. [`PageRun`] is that descriptor's page addresses coalesced into the runs the
-    /// allocator returned, which is why the firmware image never has to be contiguous.
-    pub fn build_page_tables(
-        &self,
+    /// Writes directories and leaf entries for device-mapped firmware segments.
+    /// Segments are (DMA base, byte count) in image order and contain full pages.
+    pub fn write_tables(
+        self,
+        table_dma: u64,
+        segments: &[(u64, u64)],
         out: &mut [u8],
-        pte_base_dma: u64,
-        data_runs: &[PageRun],
     ) -> Option<()> {
-        if (out.len() as u64) != self.pt_bytes || (pte_base_dma & 0xfff) != 0 {
+        self.encode_tables::<true>(table_dma, segments, out)
+    }
+
+    /// Writes used entries into fresh, zero-initialized table storage.
+    pub fn write_zeroed_tables(
+        self,
+        table_dma: u64,
+        segments: &[(u64, u64)],
+        out: &mut [u8],
+    ) -> Option<()> {
+        self.encode_tables::<false>(table_dma, segments, out)
+    }
+
+    fn encode_tables<const CLEAR: bool>(
+        self,
+        table_dma: u64,
+        segments: &[(u64, u64)],
+        out: &mut [u8],
+    ) -> Option<()> {
+        const PAGE: u64 = 4096;
+        let data_bytes = self.num_pages.checked_mul(PAGE)?;
+        if Self::compute(data_bytes)? != self || table_dma == 0 || !table_dma.is_multiple_of(PAGE) {
             return None;
         }
-        if page_run_bytes(data_runs) < self.num_pages.checked_mul(0x1000)? {
+        let table_end = table_dma.checked_add(self.pt_bytes)?;
+        let mut mapped_bytes = 0u64;
+        for &(address, bytes) in segments {
+            if address == 0
+                || !address.is_multiple_of(PAGE)
+                || bytes == 0
+                || !bytes.is_multiple_of(PAGE)
+            {
+                return None;
+            }
+            let end = address.checked_add(bytes)?;
+            if address < table_end && table_dma < end {
+                return None;
+            }
+            mapped_bytes = mapped_bytes.checked_add(bytes)?;
+        }
+        if mapped_bytes != data_bytes {
             return None;
         }
-        for level in 0..3usize {
-            let pages = self.level_pages(level);
-            let table = self.level_offset(level);
-            for page in 0..pages {
-                let at = (table + page * 0x1000) as usize;
-                self.pte_page_paged(
-                    level,
-                    page,
-                    pte_base_dma,
-                    data_runs,
-                    &mut out[at..at + 0x1000],
-                )?;
+        let out = out.get_mut(..usize::try_from(self.pt_bytes).ok()?)?;
+        if CLEAR {
+            out.fill(0);
+        }
+        let directory_offset = self.lvl0_pages * PAGE;
+        let leaf_offset = directory_offset + self.lvl1_pages * PAGE;
+        for (table_offset, next_offset, count) in [
+            (0, directory_offset, self.lvl1_pages),
+            (directory_offset, leaf_offset, self.lvl2_pages),
+        ] {
+            let start = table_offset as usize;
+            let end = start + count as usize * 8;
+            for (index, entry) in out[start..end]
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                *entry = (table_dma + next_offset + index as u64 * PAGE).to_le_bytes();
+            }
+        }
+        let mut leaf = leaf_offset as usize;
+        for &(address, bytes) in segments {
+            for index in 0..bytes / PAGE {
+                out[leaf..leaf + 8].copy_from_slice(&(address + index * PAGE).to_le_bytes());
+                leaf += 8;
             }
         }
         Some(())
     }
-
-    /// Byte offset of page-table `level` (0, 1 or 2) inside the radix3 buffer.
-    pub const fn level_offset(&self, level: usize) -> u64 {
-        match level {
-            0 => 0,
-            1 => self.lvl1_offset(),
-            _ => self.lvl2_offset(),
-        }
-    }
-
-    /// Number of entries in page-table `level`.
-    pub const fn level_pages(&self, level: usize) -> u64 {
-        match level {
-            0 => self.lvl0_pages,
-            1 => self.lvl1_pages,
-            _ => self.lvl2_pages,
-        }
-    }
-
-    /// Fills one 4 KiB page-table page with the device addresses it maps.
-    ///
-    /// Level 0 maps the level-1 directory pages, level 1 maps the level-2 directory pages,
-    /// and level 2 maps the data pages. Entries beyond the mapped count stay zero.
-    pub fn pte_page(&self, level: usize, page: u64, base_dma: u64, out: &mut [u8]) -> Option<()> {
-        let data = PageRun::new(
-            base_dma.checked_add(self.data_offset())?,
-            self.num_pages.checked_mul(0x1000)?,
-        );
-        self.pte_page_paged(level, page, base_dma, &[data], out)
-    }
-
-    /// Fills one page-table page from per-page device addresses.
-    ///
-    /// The page tables themselves stay one contiguous allocation, so levels 0 and 1 map them
-    /// arithmetically from `pte_base_dma`. Level 2 maps the firmware data pages and takes each
-    /// entry from `data_runs`, exactly as `kgspCreateRadix3_IMPL` gets them from
-    /// `memdescGetPhysAddrs` over a `NV_MEMORY_NONCONTIGUOUS` descriptor.
-    pub fn pte_page_paged(
-        &self,
-        level: usize,
-        page: u64,
-        pte_base_dma: u64,
-        data_runs: &[PageRun],
-        out: &mut [u8],
-    ) -> Option<()> {
-        if level > 2 || out.len() != 0x1000 || (pte_base_dma & 0xfff) != 0 {
-            return None;
-        }
-        let total = self.level_pages(level);
-        if page >= total {
-            return None;
-        }
-        // Zero with 64-bit stores: a `fill` would emit a `memset` call, which the
-        // kernel-module codegen gate rejects.
-        // `black_box` stops the compiler folding this loop into a `memset` call, which the
-        // kernel-module codegen gate rejects.
-        let (words, _) = out.as_chunks_mut::<8>();
-        for word in words {
-            *word = core::hint::black_box(0u64).to_le_bytes();
-        }
-
-        // Each entry in this page points at the next level down; level 2 points at data.
-        let (first, count, next_offset) = if level == 2 {
-            let first = page * 512;
-            let count = self.num_pages.saturating_sub(first).min(512);
-            (first, count, self.data_offset())
-        } else {
-            let first = page * 512;
-            let count = self.level_pages(level + 1).saturating_sub(first).min(512);
-            (first, count, self.level_offset(level + 1))
-        };
-        for i in 0..count {
-            let addr = if level == 2 {
-                page_run_address(data_runs, first + i)?
-            } else {
-                pte_base_dma
-                    .checked_add(next_offset)?
-                    .checked_add((first + i) * 0x1000)?
-            };
-            let at = (i as usize) * 8;
-            out[at..at + 8].copy_from_slice(&addr.to_le_bytes());
-        }
-        Some(())
-    }
-}
-
-/// One physically contiguous run of 4 KiB pages backing part of a linear buffer.
-///
-/// 580.178.04 hands GSP one `NV_MEMORY_NONCONTIGUOUS` radix3 descriptor and fills every entry
-/// with the page's own address from `memdescGetPhysAddrs`, so nothing about the layout
-/// requires the buffer to be physically contiguous. A run list is that descriptor's page
-/// addresses collapsed into the contiguous pieces the allocator actually returned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PageRun {
-    /// Device address of this run's first byte; 4 KiB aligned.
-    pub dma: u64,
-    /// Length in bytes; a multiple of 4 KiB.
-    pub bytes: u64,
-}
-
-impl PageRun {
-    pub const fn new(dma: u64, bytes: u64) -> Self {
-        Self { dma, bytes }
-    }
-}
-
-/// Total bytes covered by `runs`.
-pub fn page_run_bytes(runs: &[PageRun]) -> u64 {
-    runs.iter()
-        .fold(0u64, |total, run| total.saturating_add(run.bytes))
-}
-
-/// Device address of linear 4 KiB page `page` within `runs`.
-///
-/// Returns `None` when the runs do not reach that page, so a short page list fails closed
-/// instead of writing a PTE that points outside the allocation.
-pub fn page_run_address(runs: &[PageRun], page: u64) -> Option<u64> {
-    let byte = page.checked_mul(0x1000)?;
-    let mut base = 0u64;
-    for run in runs {
-        let end = base.checked_add(run.bytes)?;
-        if byte < end {
-            return run.dma.checked_add(byte - base);
-        }
-        base = end;
-    }
-    None
 }
 
 #[repr(u8)]
@@ -726,13 +777,22 @@ impl LibosMemoryRegionInitArgument {
             reserved: [0; 6],
         }
     }
+
+    pub fn to_le_bytes(self) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&self.id8.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.pa.to_le_bytes());
+        bytes[16..24].copy_from_slice(&self.size.to_le_bytes());
+        bytes[24] = self.kind;
+        bytes[25] = self.loc;
+        bytes
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     extern crate std;
-    use std::vec;
+    use super::*;
 
     #[test]
     fn tu102_wpr_layout_matches_nv041392rm_alignments() {
@@ -843,86 +903,734 @@ mod tests {
     }
 
     #[test]
-    fn radix3_build_links_levels_and_spans_lvl2_pages() {
-        // 600 data pages -> lvl0=1, lvl1=1, lvl2=2, three PDE pages then the data.
-        let r3 = GspRadix3Layout::compute(600 * 0x1000).unwrap();
-        assert_eq!((r3.lvl0_pages, r3.lvl1_pages, r3.lvl2_pages), (1, 1, 2));
-        assert_eq!(r3.pt_bytes, 4 * 0x1000);
-        assert_eq!(r3.total_bytes(), 4 * 0x1000 + 600 * 0x1000);
-
-        let base = 0x0000_0002_0000_0000u64;
-        let mut buf = vec![0xffu8; r3.total_bytes() as usize];
-        r3.build(&mut buf, base).unwrap();
-
-        let entry = |buf: &[u8], index: usize| {
-            u64::from_le_bytes(buf[index * 8..index * 8 + 8].try_into().unwrap())
+    fn radix3_firmware_crosses_leaf_boundary_and_clears_padding() {
+        const PAGE: usize = 4096;
+        let image = std::vec![0x5a; 512 * PAGE + 1];
+        let layout = GspRadix3Layout::compute(image.len() as u64).unwrap();
+        let base = 0x1_2345_0000;
+        let bytes = 517 * PAGE;
+        let mut dma = std::vec![0xff; bytes + 1];
+        assert_eq!(
+            layout.write_firmware(base, &image, &mut dma[..bytes - 1]),
+            None
+        );
+        assert!(dma.iter().all(|&byte| byte == 0xff));
+        assert_eq!(layout.write_firmware(base + 1, &image, &mut dma), None);
+        assert_eq!(layout.write_firmware(base, &image, &mut dma), Some(bytes));
+        let read = |page: usize, index: usize| {
+            let start = page * PAGE + index * 8;
+            u64::from_le_bytes(dma[start..start + 8].try_into().unwrap())
         };
-        assert_eq!(entry(&buf, 0), base + 0x1000);
-        assert_eq!(entry(&buf[0x1000..], 0), base + 0x2000);
-        assert_eq!(entry(&buf[0x1000..], 1), base + 0x3000);
-        // First lvl2 page maps data pages 0..512, the second maps the last 88.
-        assert_eq!(entry(&buf[0x2000..], 0), base + 0x4000);
-        assert_eq!(entry(&buf[0x2000..], 511), base + 0x4000 + 511 * 0x1000);
-        assert_eq!(entry(&buf[0x3000..], 0), base + 0x4000 + 512 * 0x1000);
-        assert_eq!(entry(&buf[0x3000..], 87), base + 0x4000 + 599 * 0x1000);
-        assert_eq!(entry(&buf[0x3000..], 88), 0);
+        let address = |page: usize| base + (page * PAGE) as u64;
+        assert_eq!(read(0, 0), address(1));
+        assert_eq!(read(0, 1), 0);
+        assert_eq!(read(1, 0), address(2));
+        assert_eq!(read(1, 1), address(3));
+        assert_eq!(read(1, 2), 0);
+        assert_eq!(read(2, 511), address(515));
+        assert_eq!(read(3, 0), address(516));
+        assert_eq!(read(3, 1), 0);
+        assert_eq!(&dma[4 * PAGE..4 * PAGE + image.len()], image);
+        assert!(dma[4 * PAGE + image.len()..bytes]
+            .iter()
+            .all(|&byte| byte == 0));
+        assert_eq!(dma[bytes], 0xff);
     }
 
     #[test]
-    fn radix3_build_rejects_misaligned_or_wrong_sized_buffers() {
-        let r3 = GspRadix3Layout::compute(0x4000).unwrap();
-        let mut ok = vec![0u8; r3.total_bytes() as usize];
-        assert!(r3.build(&mut ok, 0x1_0000).is_some());
-        assert!(r3.build(&mut ok, 0x1_0800).is_none());
-        let mut short = vec![0u8; r3.total_bytes() as usize - 1];
-        assert!(r3.build(&mut short, 0x1_0000).is_none());
+    fn radix3_tables_map_separate_dma_segments() {
+        let layout = GspRadix3Layout::compute(513 * 4096).unwrap();
+        let mut tables = std::vec![0xff; layout.pt_bytes as usize];
+        let base = 0x10000;
+        let first = (0x4000_0000, 512 * 4096);
+        let last = (0x8000_0000, 4096);
+        assert_eq!(layout.write_tables(base, &[first], &mut tables), None);
+        assert_eq!(
+            layout.write_tables(base, &[first, (base, 4096)], &mut tables),
+            None
+        );
+        assert!(tables.iter().all(|&byte| byte == 0xff));
+        assert_eq!(
+            layout.write_tables(base, &[first, last], &mut tables),
+            Some(())
+        );
+        let entry = |at| u64::from_le_bytes(tables[at..at + 8].try_into().unwrap());
+        assert_eq!(entry(0), base + 4096);
+        assert_eq!(entry(4096 + 8), base + 3 * 4096);
+        assert_eq!(entry(3 * 4096 - 8), first.0 + 511 * 4096);
+        assert_eq!(entry(3 * 4096), last.0);
+        assert_eq!(entry(3 * 4096 + 8), 0);
+        let mut zeroed = std::vec![0; layout.pt_bytes as usize];
+        assert_eq!(
+            layout.write_zeroed_tables(base, &[first, last], &mut zeroed),
+            Some(())
+        );
+        assert_eq!(tables, zeroed);
     }
 
     #[test]
-    fn radix3_level2_entries_use_scattered_data_page_addresses() {
-        // 600 data pages in three runs, deliberately out of address order and not aligned to
-        // the 512-entry level-2 page span, so run boundaries fall mid-table.
-        let r3 = GspRadix3Layout::compute(600 * 0x1000).unwrap();
-        assert_eq!((r3.lvl1_pages, r3.lvl2_pages), (1, 2));
-        let mut pt = vec![0xffu8; r3.pt_bytes as usize];
-        let runs = [
-            PageRun::new(0x10_0000_0000, 200 * 0x1000),
-            PageRun::new(0x40_0000_0000, 300 * 0x1000),
-            PageRun::new(0x20_0000_0000, 100 * 0x1000),
+    fn fwsec_frts_patches_only_the_input_and_command_selector() {
+        let mut dmem = [0xa5; 256];
+        dmem[0x13] = 2;
+        dmem[0x14..0x18].copy_from_slice(&4u32.to_le_bytes());
+        dmem[0x18..0x1c].copy_from_slice(&0x40u32.to_le_bytes());
+        dmem[0x48..0x4c].copy_from_slice(&0xa0u32.to_le_bytes());
+        dmem[0x4c..0x50].copy_from_slice(&48u32.to_le_bytes());
+        let before = dmem;
+        assert_eq!(patch_fwsec_frts(&mut dmem, 0x10, 0x1_ffe0_0000), Some(()));
+        assert_eq!(dmem[0x6c..0x70], 0x15u32.to_le_bytes());
+        let payload: [u32; 12] = core::array::from_fn(|word| {
+            let at = 0xa0 + word * 4;
+            u32::from_le_bytes(dmem[at..at + 4].try_into().unwrap())
+        });
+        assert_eq!(payload, [1, 24, 0, 0, 0, 2, 1, 20, 0x1f_fe00, 0x100, 2, 0]);
+        assert_eq!(&dmem[..0x6c], &before[..0x6c]);
+        assert_eq!(&dmem[0x70..0xa0], &before[0x70..0xa0]);
+        assert_eq!(&dmem[0xd0..], &before[0xd0..]);
+
+        dmem[0x4c..0x50].copy_from_slice(&47u32.to_le_bytes());
+        let malformed = dmem;
+        assert_eq!(patch_fwsec_frts(&mut dmem, 0x10, 0x1_ffe0_0000), None);
+        assert_eq!(dmem, malformed);
+        assert!(fwsec_frts_command(0).is_none());
+        assert!(fwsec_frts_command(4097).is_none());
+    }
+
+    #[test]
+    fn ga102_falcon_dma_orders_base_blocks_and_completion() {
+        use super::super::registers::RegisterIo;
+        use nv_rs_abi::NvStatus;
+        struct Registers {
+            status: u32,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for Registers {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                assert_eq!(address, 0x87118);
+                Ok(self.status)
+            }
+            fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((address, value));
+                Ok(())
+            }
+        }
+        let mut registers = Registers {
+            status: 1,
+            writes: std::vec::Vec::new(),
+        };
+        let transfer = Ga102FalconDma {
+            source: 0x12_3456_7800,
+            destination: 0,
+            source_offset: 256,
+            bytes: 512,
+            secure_imem: true,
+        };
+        assert_eq!(
+            transfer_ga102_falcon_dma(&mut registers, 0x87000, transfer, 2),
+            Err(NvStatus(0x65))
+        );
+        assert!(registers.writes.is_empty());
+        registers.status = 2;
+        transfer_ga102_falcon_dma(&mut registers, 0x87000, transfer, 2).unwrap();
+        assert_eq!(
+            registers.writes,
+            [
+                (0x87110, 0x12345678),
+                (0x87128, 0),
+                (0x87114, 0),
+                (0x8711c, 256),
+                (0x87118, 0x614),
+                (0x87114, 256),
+                (0x8711c, 512),
+                (0x87118, 0x614),
+            ]
+        );
+    }
+
+    #[test]
+    fn ada_cold_boot_runs_fwsec_through_gsp_init_over_mock_mmio_and_dma() {
+        use super::super::{
+            fwsec_vbios::FwsecV3,
+            gsp_image::AdaSec2Booter,
+            gsp_rpc::{gmcapi_cmd, pack_gmcapi_620, unpack_gmcapi_620, GmcApiHeader},
+            gsp_transport::R620QueueMemory,
+            registers::RegisterIo,
+        };
+        use core::cell::Cell;
+        use nv_rs_abi::NvStatus;
+
+        struct Registers<'a> {
+            stage: &'a Cell<u8>,
+            booter_status: u32,
+            wpr_already_up: bool,
+            scrubber_handoff: u32,
+            fwsec_halt_delay: u32,
+            gsp_reset: u32,
+            sec2_reset: u32,
+            flush_ready: &'a Cell<bool>,
+            flush_high_written: bool,
+            ignore_flush_writes: bool,
+        }
+        impl RegisterIo for Registers<'_> {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                let stage = self.stage.get();
+                Ok(match address {
+                    0x100c40 if stage == 0 => 0xa500_0011,
+                    0x100c10 if stage == 0 => 0,
+                    0x1100f4 | 0x8400f4 => 1 << 31,
+                    0x1103c0 => self.gsp_reset,
+                    0x8403c0 => self.sec2_reset,
+                    0x110624 | 0x110600 | 0x840624 | 0x840600 | 0x840044 | 0x110c04 => 0,
+                    0x110118 | 0x840118 => 2,
+                    0x110100 => {
+                        if stage != 1 {
+                            0
+                        } else if self.fwsec_halt_delay == 0 {
+                            1 << 4
+                        } else {
+                            self.fwsec_halt_delay -= 1;
+                            0
+                        }
+                    }
+                    0x840100 => u32::from(stage == 4) << 4,
+                    0x1438 if stage == 1 => 0,
+                    0x1fa828 if stage == 0 => u32::from(self.wpr_already_up) << 4,
+                    0x1180fc if stage == 0 => self.scrubber_handoff,
+                    0x1fa828 if stage == 1 => 0x20,
+                    0x1fa824 if stage == 1 => 0x1000,
+                    0x840040 => {
+                        if stage == 4 {
+                            self.booter_status
+                        } else {
+                            0
+                        }
+                    }
+                    0x111388 if stage == 5 => 0x80,
+                    0x110c80 if stage == 7 => 1,
+                    _ => panic!("unexpected read {address:#x} at {stage}"),
+                })
+            }
+
+            fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+                let current = self.stage.get();
+                let next = match address {
+                    0x100c40 if value == 0xa500_0001 && current == 0 => {
+                        self.flush_high_written = true;
+                        current
+                    }
+                    0x100c10 if value == 0x2345_6780 && current == 0 && self.flush_high_written => {
+                        self.flush_ready.set(!self.ignore_flush_writes);
+                        current
+                    }
+                    0x1103c0 => {
+                        self.gsp_reset = value;
+                        current
+                    }
+                    0x8403c0 => {
+                        assert_eq!(current, 3);
+                        self.sec2_reset = value;
+                        current
+                    }
+                    0x110100 if value == 2 && current == 0 => 1,
+                    0x111668 if value == 0x111 && current == 1 => 2,
+                    0x110040 if value == 0x4000 && current == 2 => current,
+                    0x110044 if value == 1 && current == 2 => 3,
+                    0x840040 if value == 0x3000 && current == 3 => current,
+                    0x840044 if value == 2 && current == 3 => current,
+                    0x840100 if value == 2 && current == 3 => 4,
+                    0x110080 if value == 0x1234 && current == 4 => 5,
+                    0x110c84 if value == 0 && current == 5 => 6,
+                    0x110c00 if value == 1 && current == 6 => 7,
+                    0x110c84 if value == 1 && current == 7 => 8,
+                    0x110084 | 0x840084 | 0x110624 | 0x11010c | 0x110600 | 0x110110 | 0x110128
+                    | 0x110114 | 0x11011c | 0x110118 | 0x111210 | 0x11119c | 0x111198
+                    | 0x111180 | 0x110104 | 0x840624 | 0x84010c | 0x840600 | 0x840110
+                    | 0x840128 | 0x840114 | 0x84011c | 0x840118 | 0x841210 | 0x84119c
+                    | 0x841198 | 0x841180 | 0x840104 => current,
+                    _ => panic!("unexpected write {address:#x}={value:#x} at {current}"),
+                };
+                self.stage.set(next);
+                Ok(())
+            }
+        }
+
+        struct Dma<'a> {
+            stage: &'a Cell<u8>,
+            flush_ready: &'a Cell<bool>,
+            response: [u8; 80],
+            invalid_state: [u8; 80],
+        }
+        impl R620QueueMemory for Dma<'_> {
+            fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<(), NvStatus> {
+                match offset {
+                    0x41000 => {
+                        assert_eq!(self.stage.get(), 5);
+                        for (word, value) in out
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip([2u32, 0x80000, 4096, 127, 4096])
+                        {
+                            *word = value.to_le_bytes();
+                        }
+                    }
+                    0x42000 => {
+                        assert_eq!(self.stage.get(), 7);
+                        let response = if self.flush_ready.get() {
+                            &self.response
+                        } else {
+                            &self.invalid_state
+                        };
+                        out.copy_from_slice(&response[..out.len()]);
+                    }
+                    _ => panic!("unexpected DMA read {offset:#x}"),
+                }
+                Ok(())
+            }
+
+            fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), NvStatus> {
+                match offset {
+                    0x2000 => {
+                        assert_eq!(self.stage.get(), 6);
+                        let (header, payload) = unpack_gmcapi_620(bytes).unwrap();
+                        assert_eq!(header.command_id(), gmcapi_cmd::GSP_INIT);
+                        assert_eq!(header.sequence, 17);
+                        assert_eq!(payload, &0x2882_10de_0000_0001u64.to_le_bytes());
+                    }
+                    0x42000 => {
+                        assert_eq!(self.stage.get(), 7);
+                        assert_eq!(bytes, &0x5345_454eu32.to_le_bytes());
+                    }
+                    _ => panic!("unexpected DMA write {offset:#x}"),
+                }
+                Ok(())
+            }
+        }
+
+        let fwsec = FwsecV3 {
+            image: &[0; 768],
+            signatures: &[0; 384],
+            imem_size: 256,
+            imem_phys: 0,
+            imem_virt: 256,
+            dmem_size: 512,
+            dmem_phys: 0,
+            signature_dmem_offset: 0,
+            interface_offset: 0,
+            engine_mask: 4,
+            ucode_id: 9,
+            signature_count: 1,
+            signature_versions: 1,
+        };
+        let mut metadata = [0; 60];
+        for (word, value) in metadata
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip([0u32, 256, 512, 512, 1, 256, 256, 256, 0, 528, 0, 1, 1, 3, 1])
+        {
+            *word = value.to_le_bytes();
+        }
+        let image = [0; 1024];
+        let booter = AdaSec2Booter::parse(&image, &metadata, &[0; 384]).unwrap();
+        let fwsec = super::super::fwsec_vbios::AdaFwsecDma::from_staged(&fwsec, 0x200000, 0x100000)
+            .unwrap();
+        let booter = booter.staged_load(0x300000).unwrap();
+        let boot = AdaColdBoot {
+            scrubber: None,
+            fwsec: &fwsec,
+            booter: &booter,
+            wpr_meta_dma: 0x2_0000_3000,
+            libos_args_dma: 0x1_0000_4000,
+            sysmem_flush_dma: 0x0123_4567_8000,
+            chip_id0: 0x197,
+            app_version: 0x1234,
+            poll_limit: 2,
+            init_sequence: 17,
+        };
+        let mut payload = [0; 16];
+        payload[..8].copy_from_slice(&0x1_2000_1010u64.to_le_bytes());
+        payload[8..].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
+        for (status, wpr_already_up, scrubber_handoff, fwsec_halt_delay, ignore_flush_writes) in [
+            (0, false, 3 << 29, 0, false),
+            (0, false, 3 << 29, 0, true),
+            (0, false, 3 << 29, 3, false),
+            (0, false, 3 << 29, 5, false),
+            (9, false, 4 << 29, 0, false),
+            (0, true, 3 << 29, 0, false),
+            (0, false, 2 << 29, 0, false),
+            (0, false, u32::MAX, 0, false),
+        ] {
+            let stage = Cell::new(0);
+            let flush_ready = Cell::new(false);
+            let mut regs = Registers {
+                stage: &stage,
+                booter_status: status,
+                wpr_already_up,
+                scrubber_handoff,
+                fwsec_halt_delay,
+                gsp_reset: 0,
+                sec2_reset: 0,
+                flush_ready: &flush_ready,
+                flush_high_written: false,
+                ignore_flush_writes,
+            };
+            let mut dma = Dma {
+                stage: &stage,
+                flush_ready: &flush_ready,
+                response: [0; 80],
+                invalid_state: [0; 80],
+            };
+            pack_gmcapi_620(
+                &mut dma.response,
+                GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 16, 17, 0),
+                &payload,
+            )
+            .unwrap();
+            pack_gmcapi_620(
+                &mut dma.invalid_state,
+                GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 0, 17, 0x40),
+                &[],
+            )
+            .unwrap();
+            let mut frame = std::vec![0; 65536];
+            let mut exposed = false;
+            let mut progress = None;
+            let fwsec_retries = Cell::new(0);
+            let result = boot.execute(
+                &mut regs,
+                &mut dma,
+                &mut frame,
+                &0x2882_10de_0000_0001u64.to_le_bytes(),
+                || {
+                    exposed = true;
+                    Ok(())
+                },
+                |wait| {
+                    assert_eq!(wait, AdaBootWait::FwsecHalt);
+                    fwsec_retries.set(fwsec_retries.get() + 1);
+                    fwsec_retries.get() <= 3
+                },
+                |current| progress = Some(current),
+                |_, _| {},
+            );
+            assert_eq!(exposed, !wpr_already_up);
+            if wpr_already_up {
+                assert!(matches!(result, Err(NvStatus::STATE_IN_USE)));
+                assert_eq!(stage.get(), 0);
+                assert_eq!(progress, Some(AdaBootStage::CheckWpr));
+            } else if scrubber_handoff == u32::MAX {
+                assert!(matches!(result, Err(NvStatus(0xffff))));
+                assert_eq!(stage.get(), 0);
+            } else if scrubber_handoff >> 29 < 3 {
+                assert!(matches!(result, Err(NvStatus::NOT_SUPPORTED)));
+                assert_eq!(stage.get(), 0);
+            } else if fwsec_halt_delay == 5 {
+                assert!(matches!(result, Err(NvStatus(0x65))));
+                assert_eq!(fwsec_retries.get(), 4);
+                assert_eq!(progress, Some(AdaBootStage::FwsecFrts));
+                assert_eq!(stage.get(), 1);
+            } else if ignore_flush_writes {
+                assert!(matches!(result, Err(NvStatus(0x40))));
+                assert_eq!(progress, Some(AdaBootStage::InitRpc));
+            } else if status == 0 {
+                let (_, info) = result.unwrap();
+                assert_eq!(fwsec_retries.get(), fwsec_halt_delay);
+                assert_eq!(info.framebuffer_bytes, Some(0x2_0000_0000));
+                assert_eq!(stage.get(), 8);
+                assert_eq!(progress, Some(AdaBootStage::StaticInfo));
+            } else {
+                assert!(matches!(result, Err(NvStatus(0xffff))));
+                assert_eq!(stage.get(), 4);
+                assert_eq!(progress, Some(AdaBootStage::Sec2Load));
+            }
+        }
+    }
+
+    #[test]
+    fn ada_r620_wpr_preserves_dma_addresses_and_applies_fb_heap_policy() {
+        use super::super::gsp_image::AdaBootDescriptor;
+        let desc = AdaBootDescriptor {
+            bootloader_offset: 32768,
+            bootloader_size: 2176,
+            params_offset: 34944,
+            params_size: 16,
+            app_version: 123,
+            manifest_offset: 0,
+            monitor_data_offset: 2048,
+            monitor_code_offset: 18432,
+        };
+        let firmware = AdaWprFirmware {
+            radix3_dma: 0x20_0000,
+            firmware_bytes: 0x0200_0000,
+            bootloader_dma: 0x30_0000,
+            bootloader_bytes: 36864,
+            bootloader: &desc,
+            signature_dma: 0x40_0000,
+            signature_bytes: 4096,
+        };
+        let mut policy = AdaWprPolicy {
+            pmu_non_wpr_bytes: 0,
+            scrubber_supported: true,
+            boost_clocks: true,
+            paging_config: 3,
+        };
+        let bounds = AdaFramebufferBounds {
+            usable_bytes: 8 << 30,
+            mmu_lock: None,
+        };
+        let meta =
+            init_ada_r620_wpr(bounds, Some((8 << 30) - (2 << 20)), &firmware, &policy).unwrap();
+        assert_eq!(meta.vga_workspace_size, 128 << 10);
+        assert_eq!(meta.frts_size, 1 << 20);
+        assert_eq!(meta.frts_offset, (8 << 30) - (1 << 20) - (128 << 10));
+        assert_eq!(meta.gsp_fw_heap_size, 167 << 20);
+        assert_eq!(meta.paging_config(), 3);
+        assert_eq!(meta.verified, 0);
+        assert_eq!(meta.boot_count, 0);
+        assert_eq!(meta.bootloader_code_offset, 18432);
+        assert_eq!(meta.bootloader_data_offset, 2048);
+        let mut output = [0; 256];
+        meta.write_le_bytes(&mut output).unwrap();
+        assert_eq!(&output[0x10..0x18], &0x20_0000u64.to_le_bytes());
+        assert_eq!(&output[0x20..0x28], &0x30_0000u64.to_le_bytes());
+        assert_eq!(&output[0x48..0x50], &0x40_0000u64.to_le_bytes());
+
+        policy.scrubber_supported = false;
+        let reserved = AdaFramebufferBounds {
+            mmu_lock: Some(((8 << 30) - (100 << 20), (8 << 30) - 4096)),
+            ..bounds
+        };
+        let capped = init_ada_r620_wpr(reserved, None, &firmware, &policy).unwrap();
+        assert_eq!(capped.gsp_fw_wpr_end, (8 << 30) - (100 << 20));
+        assert_eq!(capped.gsp_fw_heap_size, 120 << 20);
+    }
+
+    #[test]
+    fn ada_framebuffer_reads_devinit_size_and_preserves_mmu_lock_errors() {
+        use super::super::registers::RegisterIo;
+        use nv_rs_abi::NvStatus;
+        struct Registers(std::collections::VecDeque<(u32, u32)>);
+        impl RegisterIo for Registers {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                let (expected, value) = self.0.pop_front().expect("unexpected read");
+                assert_eq!(address, expected);
+                Ok(value)
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                panic!("framebuffer discovery must be read-only")
+            }
+        }
+        let mut io = Registers(
+            [
+                (0x1183a4, 8192),
+                (0x1fa7c8, 1),
+                (0x1fa82c, 0x01fb_f803),
+                (0x1fa830, 0x01ff_fff1),
+            ]
+            .into(),
+        );
+        let result = read_ada_framebuffer_bounds(&mut io).unwrap();
+        assert_eq!(result.usable_bytes, 8 << 30);
+        assert_eq!(result.mmu_lock, Some((0x1_fbf8_0000, 0x1_ffff_f000)));
+        assert!(io.0.is_empty());
+
+        io.0 = [(0x1183a4, 8192), (0x1fa7c8, 0)].into();
+        assert_eq!(
+            read_ada_framebuffer_bounds(&mut io),
+            Err(NvStatus::INSUFFICIENT_RESOURCES)
+        );
+        assert!(io.0.is_empty());
+
+        io.0 = [(0x1183a4, 0)].into();
+        assert_eq!(read_ada_framebuffer_bounds(&mut io), Err(NvStatus(0x55)));
+
+        io.0 = [(0x820c04, 1)].into();
+        assert_eq!(read_ada_vga_workspace(&mut io), Ok(None));
+        assert!(io.0.is_empty());
+        io.0 = [(0x820c04, 0), (0x625f04, 0x01ff_f008)].into();
+        assert_eq!(read_ada_vga_workspace(&mut io), Ok(Some(0x1_fff0_0000)));
+    }
+
+    #[test]
+    fn ada_riscv_handoff_orders_reset_scrub_bcr_and_mailboxes() {
+        use super::super::registers::RegisterIo;
+        use nv_rs_abi::NvStatus;
+
+        struct Registers {
+            samples: std::collections::VecDeque<u32>,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for Registers {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                Ok(match address {
+                    0x1100f4 => self.samples.pop_front().expect("HWCFG2 sample"),
+                    0x1103c0 => self.writes.last().map_or(0x20, |write| write.1),
+                    _ => panic!("unexpected read {address:#x}"),
+                })
+            }
+            fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((address, value));
+                Ok(())
+            }
+        }
+
+        let mut regs = Registers {
+            samples: [0, 1 << 12, 1 << 13].into(),
+            writes: std::vec::Vec::new(),
+        };
+        prepare_ada_riscv_boot(&mut regs, 0x1234_5566_7788, || false, || true).unwrap();
+        assert!(regs.samples.is_empty());
+        assert_eq!(
+            regs.writes,
+            [
+                (0x1103c0, 0x21),
+                (0x1103c0, 0x20),
+                (0x111668, 0x111),
+                (0x110040, 0x5566_7788),
+                (0x110044, 0x1234),
+            ],
+        );
+
+        regs.writes.clear();
+        regs.samples = [1 << 31, 1 << 12].into();
+        assert_eq!(
+            prepare_ada_riscv_boot(&mut regs, 0x1000, || false, || false),
+            Err(NvStatus(0x65)),
+        );
+        assert_eq!(regs.writes, [(0x1103c0, 0x21), (0x1103c0, 0x20)]);
+    }
+
+    #[test]
+    fn gsp_hs_binary_callback_follows_ga102_load_then_core_resume() {
+        use super::super::registers::RegisterIo;
+        use nv_rs_abi::NvStatus;
+
+        struct Registers {
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for Registers {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                Ok(match address {
+                    0x1100f4 => 1 << 31,
+                    0x1103c0 => self.writes.last().map_or(0x20, |write| write.1),
+                    0x110118 | 0x110600 | 0x110624 => 2,
+                    0x110040 => 1 << 31,
+                    0x110100 => 1 << 4,
+                    0x111388 => 1 << 7,
+                    0x1180f8 => 1 << 26,
+                    0x840100 | 0x840040 => 0,
+                    _ => panic!("unexpected read {address:#x}"),
+                })
+            }
+            fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((address, value));
+                Ok(())
+            }
+        }
+
+        let mut payload = [0u8; GspHsBinaryParams::BYTES];
+        let words: [(usize, u32); 9] = [
+            (32, 0x100),
+            (36, 0x200),
+            (40, 0x200),
+            (44, u32::MAX),
+            (48, 0x300),
+            (52, 0x100),
+            (56, 0x40),
+            (60, 0x7),
+            (64, 0x9),
         ];
-        r3.build_page_tables(&mut pt, 0x2_0000_0000, &runs).unwrap();
+        payload[0..8].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        payload[8..16].copy_from_slice(&0x1_0000_1000u64.to_le_bytes());
+        for (offset, value) in words {
+            payload[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let params = GspHsBinaryParams::decode(&payload).unwrap();
+        assert_eq!(params.imem_phys, 0x1_0000_0000);
+        assert_eq!(params.ucode_id, 9);
+        assert_eq!(
+            GspHsBinaryParams::decode(&payload[..79]),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
 
-        let entry = |buf: &[u8], index: usize| {
-            u64::from_le_bytes(buf[index * 8..index * 8 + 8].try_into().unwrap())
+        let mut regs = Registers {
+            writes: std::vec::Vec::new(),
         };
-        // The directories map their own contiguous pages arithmetically.
-        assert_eq!(entry(&pt, 0), 0x2_0000_1000);
-        assert_eq!(entry(&pt[0x1000..], 0), 0x2_0000_2000);
-        assert_eq!(entry(&pt[0x1000..], 1), 0x2_0000_3000);
+        let mut stages = std::vec::Vec::new();
+        load_and_execute_hs_binary(
+            &mut regs,
+            &params,
+            0x1234_5566_7788,
+            0x77,
+            0xabcd,
+            8,
+            &|_| false,
+            &mut |stage| stages.push(stage),
+        )
+        .unwrap();
+        assert_eq!(stages.last(), Some(&AdaBootStage::HsDone));
+        let w = &regs.writes;
+        let pos = |address: u32, value: u32| {
+            w.iter()
+                .position(|&write| write == (address, value))
+                .unwrap_or_else(|| panic!("missing write {address:#x}={value:#x}"))
+        };
+        // LOCAL_FB + PHYSICAL transcfg, then PKC, MAILBOX0 sentinel and BOOTVEC.
+        assert_eq!(w.iter().find(|x| x.0 == 0x110600).unwrap().1, 0x4);
+        let imem_dma = pos(0x110118, (6 << 8) | (1 << 4) | (1 << 2));
+        let pkc = pos(0x111210, 0x40);
+        let sentinel = pos(0x110040, 0xfe);
+        let bootvec = pos(0x110104, 0x100);
+        let start = pos(0x110100, 2);
+        let sec2_start = pos(0x840100, 2);
+        let fw_os = pos(0x110080, 0x77);
+        assert!(imem_dma < pkc && pkc < sentinel && sentinel < bootvec && bootvec < start);
+        assert!(start < pos(0x111668, 0x111));
+        assert!(pos(0x111668, 0x111) < sec2_start && sec2_start < fw_os);
+        assert!(w.contains(&(0x111198, 9)));
+        assert!(w.contains(&(0x11119c, 7)));
+        assert!(w.contains(&(0x111180, 1)));
+    }
 
-        // Level 2 follows the page list across every run boundary.
-        let lvl2 = &pt[0x2000..];
-        assert_eq!(entry(lvl2, 0), 0x10_0000_0000);
-        assert_eq!(entry(lvl2, 199), 0x10_0000_0000 + 199 * 0x1000);
-        assert_eq!(entry(lvl2, 200), 0x40_0000_0000);
-        assert_eq!(entry(lvl2, 499), 0x40_0000_0000 + 299 * 0x1000);
-        // The third run starts mid-table, at data page 500.
-        assert_eq!(entry(lvl2, 500), 0x20_0000_0000);
-        assert_eq!(entry(lvl2, 511), 0x20_0000_0000 + 11 * 0x1000);
-        let lvl2b = &pt[0x3000..];
-        assert_eq!(entry(lvl2b, 0), 0x20_0000_0000 + 12 * 0x1000);
-        assert_eq!(entry(lvl2b, 87), 0x20_0000_0000 + 99 * 0x1000);
-        assert_eq!(entry(lvl2b, 88), 0);
+    #[test]
+    fn ada_boot_accepts_active_or_processor_suspended() {
+        use super::super::registers::RegisterIo;
+        use nv_rs_abi::NvStatus;
 
-        // A page list that cannot reach the last data page fails closed instead of
-        // emitting a PTE that points outside the allocation.
-        let short = [PageRun::new(0x10_0000_0000, 599 * 0x1000)];
-        assert!(r3
-            .build_page_tables(&mut pt, 0x2_0000_0000, &short)
-            .is_none());
-        assert!(page_run_address(&short, 599).is_none());
-        assert_eq!(page_run_address(&runs, 500), Some(0x20_0000_0000));
-        assert_eq!(page_run_bytes(&runs), 600 * 0x1000);
+        struct Registers {
+            active: bool,
+            suspended: bool,
+            published: bool,
+        }
+        impl RegisterIo for Registers {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                assert!(self.published);
+                Ok(match address {
+                    0x111388 => u32::from(self.active) << 7,
+                    0x110040 if !self.active => u32::from(self.suspended) << 31,
+                    _ => panic!("unexpected read {address:#x}"),
+                })
+            }
+            fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+                assert_eq!((address, value), (0x110080, 0x1234));
+                self.published = true;
+                Ok(())
+            }
+        }
+
+        for (active, suspended, expected) in [
+            (true, false, Ok(())),
+            (false, true, Ok(())),
+            (false, false, Err(NvStatus(0x55))),
+        ] {
+            let mut regs = Registers {
+                active,
+                suspended,
+                published: false,
+            };
+            assert_eq!(verify_ada_riscv_started(&mut regs, 0x1234), expected);
+        }
     }
 
     #[test]
@@ -1077,59 +1785,6 @@ mod tests {
     }
 
     #[test]
-    fn reset_gsp_falcon_matches_kflcn_reset_tu102() {
-        extern crate std;
-        use std::collections::BTreeMap;
-        struct MockIo {
-            regs: BTreeMap<u32, u32>,
-            writes: std::vec::Vec<(u32, u32)>,
-        }
-        impl crate::gpu::registers::RegisterIo for MockIo {
-            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
-                Ok(self.regs.get(&offset).copied().unwrap_or(0))
-            }
-            fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
-                self.regs.insert(offset, value);
-                self.writes.push((offset, value));
-                Ok(())
-            }
-        }
-
-        // A scrubber that never finishes must fail: the caller frees device-visible buffers
-        // only when this returns Ok.
-        let mut stuck = MockIo {
-            regs: BTreeMap::new(),
-            writes: std::vec::Vec::new(),
-        };
-        stuck.regs.insert(riscv_reg::NV_PGSP_FALCON_ENGINE, 0x2);
-        stuck.regs.insert(
-            riscv_reg::NV_PGSP_FALCON_DMACTL,
-            riscv_reg::FALCON_DMACTL_IMEM_SCRUBBING,
-        );
-        assert_eq!(reset_gsp_falcon(&mut stuck), Err(nv_rs_abi::NvStatus(0x65)));
-
-        // RESET_READY then scrubbers done: exactly two `ENGINE.RESET` writes, assert then
-        // release, with the other bits preserved.
-        let mut io = MockIo {
-            regs: BTreeMap::new(),
-            writes: std::vec::Vec::new(),
-        };
-        io.regs.insert(
-            riscv_reg::NV_PGSP_FALCON_HWCFG2,
-            riscv_reg::FALCON_HWCFG2_RESET_READY,
-        );
-        io.regs.insert(riscv_reg::NV_PGSP_FALCON_ENGINE, 0x2);
-        assert_eq!(reset_gsp_falcon(&mut io), Ok(()));
-        assert_eq!(
-            io.writes,
-            std::vec::Vec::from([
-                (riscv_reg::NV_PGSP_FALCON_ENGINE, 0x3),
-                (riscv_reg::NV_PGSP_FALCON_ENGINE, 0x2),
-            ])
-        );
-    }
-
-    #[test]
     fn libos_log_ring_decode_and_format_match_nv042398_and_nv042399() {
         // 8-qword ring (put + 7 data slots = 64 bytes).
         let mut buf = [0u8; 64];
@@ -1275,27 +1930,17 @@ pub mod riscv_reg {
     pub const BCR_CTRL_RISCV_BRFETCH: u32 = 0x0000_0111;
     /// `NV_PRISCV_RISCV_CPUCTL` start bit (`STARTCPU=1`).
     pub const RISCV_CPUCTL_STARTCPU: u32 = 0x0000_0001;
-    pub const NV_PGSP_FALCON_DMACTL: u32 = 0x0011_010c;
-
-    /// `NV_PGSP_FALCON_HWCFG2` bit 13: `RISCV_BR_PRIV_LOCKDOWN`, which `_nv013979rm` tests
-    /// to decide the BCR boot finished. Published `dev_falcon_v4.h` puts `MEM_SCRUBBING` at
-    /// 12:12, so this bit is *not* a scrub status; the reset path polls `DMACTL` for that.
-    pub const FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN: u32 = 1 << 13;
-    /// `NV_PGSP_FALCON_HWCFG2` bit 31: `RESET_READY`, the pre-reset handshake.
-    pub const FALCON_HWCFG2_RESET_READY: u32 = 1 << 31;
-    /// `NV_PGSP_FALCON_DMACTL` bit 1: DMEM scrubbing still running while set.
-    pub const FALCON_DMACTL_DMEM_SCRUBBING: u32 = 1 << 1;
-    /// `NV_PGSP_FALCON_DMACTL` bit 2: IMEM scrubbing still running while set.
-    pub const FALCON_DMACTL_IMEM_SCRUBBING: u32 = 1 << 2;
+    /// `NV_PGSP_FALCON_HWCFG2` bit 13 (`RISCV_BR_PRIV_LOCKDOWN` / `MEM_SCRUBBING`, `_nv013979rm`).
+    pub const FALCON_HWCFG2_MEM_SCRUBBING: u32 = 1 << 13;
 
     /// WPR2 & FRTS verification registers (`_nv041253rm` `[A]`).
     pub const NV_PBUS_VBIOS_SCRATCH_FRTS_ERR: u32 = 0x0000_1438;
-    pub const NV_PBUS_VBIOS_SCRATCH_FRTS_STATUS: u32 = 0x0000_1454;
+    pub const NV_PBUS_VBIOS_SCRATCH_SB_ERROR: u32 = 0x0000_1454;
     pub const NV_PFB_PRI_MMU_WPR2_ADDR_LO: u32 = 0x001f_a824;
     pub const NV_PFB_PRI_MMU_WPR2_ADDR_HI: u32 = 0x001f_a828;
     pub const NV_PSEC_FALCON_OS_STATUS: u32 = 0x0011_80fc;
-    pub const NV_PSEC_FALCON_WPR2_READY: u32 = 0x0011_8128;
-    pub const NV_PSEC_FALCON_FRTS_STATUS: u32 = 0x0011_8234;
+    pub const NV_PGC6_GFW_BOOT_PRIV_LEVEL_MASK: u32 = 0x0011_8128;
+    pub const NV_PGC6_GFW_BOOT_PROGRESS: u32 = 0x0011_8234;
 }
 
 /// Architecture-specific GSP-RM RISC-V bootstrap path (`_nv041397rm`/`_nv041223rm` vs `_nv041396rm`/`_nv041222rm`).
@@ -1341,83 +1986,80 @@ pub struct GspRiscvBootstrapArgs {
     pub cc_scratch_val: u32,
 }
 
-/// Upper bound on the pre-reset handshake poll: `PRE_RESET_TIMEOUT_US` in
-/// `kernel_falcon_ga102.c`. Each iteration is one MMIO read of `HWCFG2`.
-const GSP_PRE_RESET_POLL_ITERS: u32 = 150;
-/// `FLCN_RESET_PROPAGATION_DELAY_COUNT` (`falcon_common.h`): read cycles the reset signal
-/// needs to propagate after each `ENGINE.RESET` write.
-const GSP_RESET_PROPAGATION_DELAY_READS: u32 = 10;
-/// Upper bound on the post-reset scrubber poll, matching the boot/RPC poll budget used by
-/// this driver.
-const GSP_RESET_SCRUB_POLL_ITERS: u32 = 100_000;
-/// `NV_ERR_TIMEOUT`.
-const NV_ERR_TIMEOUT: nv_rs_abi::NvStatus = nv_rs_abi::NvStatus(0x65);
-
-/// Whether [`reset_gsp_falcon`] is the reference sequence for `family`.
-///
-/// `kflcnReset_HAL` selects `kflcnReset_TU102` for every silicon chip, but its inner
-/// `kflcnResetHw` is virtual and implemented per family: `kgspResetHw_TU102` (Turing,
-/// Ampere, Ada) toggles `ENGINE.RESET` with propagation reads, while `kgspResetHw_GH100`
-/// and `kgspResetHw_GB100` also poll `ENGINE.RESET_STATUS` for ASSERTED and then
-/// DEASSERTED. Only the Turing sequence is implemented here, so a caller must treat any
-/// other family as "engine state unknown" and keep its GSP-visible buffers allocated
-/// rather than freeing them on a reset that does not prove the engine stopped.
-pub const fn reset_gsp_falcon_applies_to(family: super::chip_arch::ArchFamily) -> bool {
-    matches!(family, super::chip_arch::ArchFamily::Turing)
-}
-
-/// Resets and quiesces the GSP Falcon/RISC-V engine exactly as `kflcnReset_TU102` does —
-/// the primitive `kgspTeardown_TU102` reaches through `kflcnReset_HAL`, and the reason the
-/// reference can hand these buffers back to the allocator afterwards:
-///
-/// 1. `kflcnPreResetWait_GA102`: poll `HWCFG2[31]` (`RESET_READY`) for up to
-///    `PRE_RESET_TIMEOUT_US` (150 us) before asserting reset. The reference keeps going
-///    even when the bit never sets (bug 3419321), so a timeout here is not an error.
-/// 2. `kgspResetHw_TU102`: `ENGINE[0] = 1`, `FLCN_RESET_PROPAGATION_DELAY_COUNT` (10) read
-///    cycles, `ENGINE[0] = 0`, 10 more read cycles.
-/// 3. `kflcnWaitForResetToFinish_TU102`: poll `DMACTL[2:1]` until the IMEM and DMEM scrubbers
-///    both report done, returning `NV_ERR_TIMEOUT` otherwise. This is what proves the core
-///    is no longer issuing memory traffic, so a caller may free device-visible buffers only
-///    after this returns `Ok`.
-///
-/// `kflcnReset_TU102` finishes by writing `NV_PFALCON_FALCON_RM` (`0x110084`) with `chipId0`.
-/// That register is consumed by the FWSEC-SB and Booter Unload ucodes that follow teardown,
-/// which this driver does not execute, so it is deliberately not written here.
+/// Resets GSP Falcon/RISC-V engine via `NV_PGSP_FALCON_ENGINE` (`0x1103c0` bit 0),
+/// matching `_nv041420rm` (`kgspResetHw_TU102` `[A]`).
 pub fn reset_gsp_falcon(
     io: &mut impl super::registers::RegisterIo,
 ) -> Result<(), nv_rs_abi::NvStatus> {
-    for _ in 0..GSP_PRE_RESET_POLL_ITERS {
-        if io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)? & riscv_reg::FALCON_HWCFG2_RESET_READY != 0
-        {
+    reset_ga102_engine(io, riscv_reg::NV_PGSP_FALCON_ENGINE)
+}
+
+fn reset_ga102_engine(
+    io: &mut impl super::registers::RegisterIo,
+    engine: u32,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    let value = io.read32(engine)?;
+    io.write32(engine, value | 1)?;
+    for _ in 0..10 {
+        let _ = io.read32(engine)?;
+    }
+    let value = io.read32(engine)?;
+    io.write32(engine, value & !1)?;
+    for _ in 0..10 {
+        let _ = io.read32(engine)?;
+    }
+    Ok(())
+}
+
+fn reset_ga102_falcon(
+    io: &mut impl super::registers::RegisterIo,
+    base: u32,
+    mut pre_reset_retry: impl FnMut() -> bool,
+    mut scrub_retry: impl FnMut() -> bool,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    let hwcfg2 = base + 0xf4;
+    // RESET_READY can fail to assert on hardware. The stock pre-reset wait
+    // continues to the secure reset when its advisory deadline expires.
+    while io.read32(hwcfg2)? & (1 << 31) == 0 {
+        if !pre_reset_retry() {
             break;
         }
     }
-
-    let v = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
-    io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v | 1)?;
-    for _ in 0..GSP_RESET_PROPAGATION_DELAY_READS {
-        let _ = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
-    }
-    let v2 = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
-    io.write32(riscv_reg::NV_PGSP_FALCON_ENGINE, v2 & !1)?;
-    for _ in 0..GSP_RESET_PROPAGATION_DELAY_READS {
-        let _ = io.read32(riscv_reg::NV_PGSP_FALCON_ENGINE)?;
-    }
-
-    for _ in 0..GSP_RESET_SCRUB_POLL_ITERS {
-        let dmactl = io.read32(riscv_reg::NV_PGSP_FALCON_DMACTL)?;
-        // A card that has fallen off the bus reads all ones; stop instead of spinning the
-        // full poll budget on a register that cannot change.
-        if dmactl == u32::MAX {
-            break;
-        }
-        let scrubbing =
-            riscv_reg::FALCON_DMACTL_DMEM_SCRUBBING | riscv_reg::FALCON_DMACTL_IMEM_SCRUBBING;
-        if dmactl & scrubbing == 0 {
-            return Ok(());
+    reset_ga102_engine(io, base + 0x3c0)?;
+    while io.read32(hwcfg2)? & (1 << 12) != 0 {
+        if !scrub_retry() {
+            return Err(nv_rs_abi::NvStatus(0x65));
         }
     }
-    Err(NV_ERR_TIMEOUT)
+    Ok(())
+}
+
+pub(super) const ADA_SEC2_FALCON_BASE: u32 = 0x840000;
+
+/// Selects Falcon mode after reset, releasing RISC-V lockdown if needed.
+pub(super) fn reset_ada_into_falcon(
+    io: &mut impl super::registers::RegisterIo,
+    base: u32,
+    chip_id0: u32,
+    mut retry: impl FnMut() -> bool,
+    scrub_limit: u32,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    let mut scrub_budget = scrub_limit;
+    reset_ga102_falcon(io, base, &mut retry, || {
+        scrub_budget = scrub_budget.saturating_sub(1);
+        scrub_budget != 0
+    })?;
+    let bcr = base + 0x1668;
+    if io.read32(base + 0xf4)? & (1 << 10) != 0 && io.read32(bcr)? & (1 << 4) != 0 {
+        io.write32(bcr, 0)?;
+        for _ in 0..scrub_limit {
+            if io.read32(bcr)? & 1 != 0 {
+                return io.write32(base + 0x84, chip_id0);
+            }
+        }
+        return Err(nv_rs_abi::NvStatus(0x65));
+    }
+    io.write32(base + 0x84, chip_id0)
 }
 
 /// Programs `NV_PGSP_FALCON_MAILBOX0/1` (`0x110040`/`0x110044`) with the 64-bit DMA address
@@ -1434,6 +2076,715 @@ pub fn program_libos_boot_args_addr(
     Ok(())
 }
 
+/// Resets the Ada GSP after FWSEC, selects RISC-V BCR, and writes the LibOS
+/// argument address for SEC2 Booter Load. The caller owns the GSP exclusively.
+pub fn prepare_ada_riscv_boot(
+    io: &mut impl super::registers::RegisterIo,
+    libos_args_dma: u64,
+    mut pre_reset_retry: impl FnMut() -> bool,
+    mut scrub_retry: impl FnMut() -> bool,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    use nv_rs_abi::NvStatus;
+    if libos_args_dma == 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    reset_ga102_falcon(io, 0x110000, &mut pre_reset_retry, &mut scrub_retry)?;
+    io.write32(
+        riscv_reg::NV_PRISCV_RISCV_BCR_CTRL,
+        riscv_reg::BCR_CTRL_RISCV_BRFETCH,
+    )?;
+    program_libos_boot_args_addr(io, libos_args_dma)
+}
+
+/// Publishes the bootloader version after SEC2 Load and verifies that the GSP
+/// started before any attempt to link the status queue.
+pub fn verify_ada_riscv_started(
+    io: &mut impl super::registers::RegisterIo,
+    app_version: u32,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    const ACTIVE: u32 = 1 << 7;
+    const PROCESSOR_SUSPENDED: u32 = 1 << 31;
+    io.write32(riscv_reg::NV_PGSP_FALCON_OS, app_version)?;
+    if io.read32(riscv_reg::NV_PRISCV_RISCV_CPUCTL)? & ACTIVE != 0
+        || io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX0)? & PROCESSOR_SUSPENDED != 0
+    {
+        return Ok(());
+    }
+    Err(nv_rs_abi::NvStatus(0x55))
+}
+
+/// `GspLoadExecHsBinaryParams` (`rmgspseq.h`, `[A]`): the GSP asks the host to
+/// run a high-security binary on the GSP Falcon before its RISC-V resumes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspHsBinaryParams {
+    pub imem_phys: u64,
+    pub dmem_phys: u64,
+    pub imem_va: u32,
+    pub imem_pa: u32,
+    pub imem_size: u32,
+    pub dmem_va: u32,
+    pub dmem_pa: u32,
+    pub dmem_size: u32,
+    pub sig_dmem_addr: u32,
+    pub engine_id_mask: u32,
+    pub ucode_id: u32,
+}
+
+impl GspHsBinaryParams {
+    pub const BYTES: usize = 80;
+    /// `FLCN_DMEM_VA_INVALID`.
+    pub const DMEM_VA_INVALID: u32 = 0xffff_ffff;
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, nv_rs_abi::NvStatus> {
+        if bytes.len() != Self::BYTES {
+            return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+        }
+        let u32_at =
+            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        let u64_at = |o: usize| u64::from(u32_at(o)) | u64::from(u32_at(o + 4)) << 32;
+        Ok(Self {
+            imem_phys: u64_at(0),
+            dmem_phys: u64_at(8),
+            imem_va: u32_at(32),
+            imem_pa: u32_at(36),
+            imem_size: u32_at(40),
+            dmem_va: u32_at(44),
+            dmem_pa: u32_at(48),
+            dmem_size: u32_at(52),
+            sig_dmem_addr: u32_at(56),
+            engine_id_mask: u32_at(60),
+            ucode_id: u32_at(64),
+        })
+    }
+}
+
+/// Services `EXEC_HS_BINARY` like `kgspLoadAndExecuteHsBinary_GA102` followed by
+/// `kgspExecuteCoreResume_TU102` (`[A]`, open-gpu-kernel-modules 620).
+#[allow(clippy::too_many_arguments)]
+pub fn load_and_execute_hs_binary(
+    io: &mut impl super::registers::RegisterIo,
+    params: &GspHsBinaryParams,
+    libos_args_dma: u64,
+    app_version: u32,
+    chip_id0: u32,
+    poll_limit: u32,
+    retry: &impl Fn(AdaBootWait) -> bool,
+    progress: &mut impl FnMut(AdaBootStage),
+) -> Result<(), nv_rs_abi::NvStatus> {
+    use nv_rs_abi::NvStatus;
+    const GSP: u32 = 0x110000;
+    const SEC2: u32 = ADA_SEC2_FALCON_BASE;
+    const BSI_SECURE_SCRATCH_14: u32 = 0x0011_80f8;
+    const BOOT_STAGE_3_HANDOFF: u32 = 1 << 26;
+    const FLCN_ERR_BINARY_NOT_STARTED: u32 = 0xfe;
+    if poll_limit == 0 || params.dmem_va != GspHsBinaryParams::DMEM_VA_INVALID {
+        // A valid DMEM VA needs SET_DMTAG, which no observed request uses.
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    progress(AdaBootStage::HsSuspendWait);
+    while io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX0)? & (1 << 31) == 0 {
+        if !retry(AdaBootWait::HsSuspend) {
+            return Err(NvStatus(0x65));
+        }
+    }
+    progress(AdaBootStage::HsReset);
+    reset_ada_into_falcon(
+        io,
+        GSP,
+        chip_id0,
+        || retry(AdaBootWait::GspFalconPreReset),
+        poll_limit,
+    )?;
+    io.write32(GSP + 0x10c, 0)?;
+    let fbif = GSP + 0x600;
+    let ctl = io.read32(fbif + 0x24)?;
+    io.write32(fbif + 0x24, ctl | (1 << 7))?;
+    // TARGET=LOCAL_FB, MEM_TYPE=PHYSICAL, ENGINE_ID_FLAG=BAR2_FN0.
+    let transcfg = io.read32(fbif)?;
+    io.write32(fbif, (transcfg & !(3 | (1 << 16))) | (1 << 2))?;
+    progress(AdaBootStage::HsDma);
+    transfer_ga102_falcon_dma(
+        io,
+        GSP,
+        Ga102FalconDma {
+            source: params.imem_phys,
+            destination: params.imem_pa,
+            source_offset: params.imem_va,
+            bytes: params.imem_size,
+            secure_imem: true,
+        },
+        poll_limit,
+    )?;
+    transfer_ga102_falcon_dma(
+        io,
+        GSP,
+        Ga102FalconDma {
+            source: params.dmem_phys,
+            destination: params.dmem_pa,
+            source_offset: 0,
+            bytes: params.dmem_size,
+            secure_imem: false,
+        },
+        poll_limit,
+    )?;
+    let brom = GSP + 0x1000;
+    io.write32(brom + 0x210, params.sig_dmem_addr)?;
+    io.write32(brom + 0x19c, params.engine_id_mask)?;
+    io.write32(brom + 0x198, params.ucode_id & 0xff)?;
+    io.write32(brom + 0x180, 1)?; // RSA3K
+    io.write32(GSP + 0x40, FLCN_ERR_BINARY_NOT_STARTED)?;
+    io.write32(GSP + 0x104, params.imem_va)?;
+    progress(AdaBootStage::HsStart);
+    start_falcon_cpu(io, GSP)?;
+    while io.read32(GSP + 0x100)? & (1 << 4) == 0 {
+        if !retry(AdaBootWait::HsHalt) {
+            return Err(NvStatus(0x65));
+        }
+    }
+
+    progress(AdaBootStage::HsCoreResume);
+    prepare_ada_riscv_boot(
+        io,
+        libos_args_dma,
+        || retry(AdaBootWait::GspRiscvPreReset),
+        || retry(AdaBootWait::GspRiscvScrub),
+    )?;
+    start_falcon_cpu(io, SEC2)?;
+    while io.read32(BSI_SECURE_SCRATCH_14)? & BOOT_STAGE_3_HANDOFF == 0 {
+        if !retry(AdaBootWait::HsHandoff) {
+            return Err(NvStatus(0x65));
+        }
+    }
+    if io.read32(SEC2 + 0x40)? != 0 {
+        return Err(NvStatus(0x65));
+    }
+    io.write32(riscv_reg::NV_PGSP_FALCON_OS, app_version)?;
+    if io.read32(riscv_reg::NV_PRISCV_RISCV_CPUCTL)? & (1 << 7) == 0 {
+        return Err(NvStatus(0x55));
+    }
+    progress(AdaBootStage::HsDone);
+    Ok(())
+}
+
+/// `kflcnStartCpu_GA102`: uses the alias register when aliasing is enabled.
+fn start_falcon_cpu(
+    io: &mut impl super::registers::RegisterIo,
+    base: u32,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    let start = if io.read32(base + 0x100)? & (1 << 6) != 0 {
+        base + 0x130
+    } else {
+        base + 0x100
+    };
+    io.write32(start, 1 << 1)
+}
+
+/// DMA addresses and firmware descriptors retained by an Ada cold boot.
+pub struct AdaColdBoot<'a> {
+    pub scrubber: Option<&'a super::gsp_image::AdaSec2Dma>,
+    pub fwsec: &'a super::fwsec_vbios::AdaFwsecDma,
+    pub booter: &'a super::gsp_image::AdaSec2Dma,
+    pub wpr_meta_dma: u64,
+    pub libos_args_dma: u64,
+    pub sysmem_flush_dma: u64,
+    pub chip_id0: u32,
+    pub app_version: u32,
+    pub poll_limit: u32,
+    pub init_sequence: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdaBootWait {
+    Sec2ScrubberPreReset,
+    GspFalconPreReset,
+    FwsecDma,
+    FwsecHalt,
+    GspRiscvPreReset,
+    GspRiscvScrub,
+    Sec2PreReset,
+    StatusQueue,
+    InitRpc,
+    HsSuspend,
+    HsHalt,
+    HsDma,
+    HsHandoff,
+}
+
+/// Cold-boot steps recorded before execution, including register polling.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdaBootStage {
+    CheckWpr = 1,
+    EnableDma,
+    Sec2Scrub,
+    GspFalconReset,
+    FwsecFrts,
+    GspRiscvBootArgs,
+    Sec2Load,
+    GspStarted,
+    StatusQueue,
+    InitRpc,
+    StaticInfo,
+    HsSuspendWait,
+    HsReset,
+    HsDma,
+    HsStart,
+    HsCoreResume,
+    HsDone,
+}
+
+impl AdaColdBoot<'_> {
+    /// Runs the cold boot of an Ada GPU with signed firmware already staged.
+    /// The caller keeps the DMA mappings live through runtime or hardware
+    /// quiescence after an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute<'out>(
+        &self,
+        io: &mut impl super::registers::RegisterIo,
+        memory: &mut impl super::gsp_transport::R620QueueMemory,
+        frame: &'out mut [u8],
+        encoded_system_info: &[u8],
+        expose_dma: impl FnOnce() -> Result<(), nv_rs_abi::NvStatus>,
+        retry: impl Fn(AdaBootWait) -> bool,
+        mut progress: impl FnMut(AdaBootStage),
+        unhandled: impl FnMut(u32, u32),
+    ) -> Result<
+        (
+            super::gsp_transport::R620LinkedQueues,
+            super::gsp_info::R620StaticInfo<'out>,
+        ),
+        nv_rs_abi::NvStatus,
+    > {
+        use super::{gsp_info::R620StaticInfo, gsp_transport::R620LinkedQueues};
+        if self.poll_limit == 0 || self.wpr_meta_dma == 0 || self.libos_args_dma == 0 {
+            return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+        }
+        // GA100 and Ada split the shifted DMA address across two registers.
+        // The host HAL supports seven address bits in the high register.
+        if self.sysmem_flush_dma == 0
+            || !self.sysmem_flush_dma.is_multiple_of(256)
+            || self.sysmem_flush_dma >> 47 != 0
+        {
+            return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+        }
+        // A fresh bare-metal boot must not re-use somebody else's WPR2.
+        progress(AdaBootStage::CheckWpr);
+        if ada_wpr2_is_up(io)? {
+            return Err(nv_rs_abi::NvStatus::STATE_IN_USE);
+        }
+        // A scrubber or Falcon write can make DMA visible even if the
+        // register adapter subsequently reports an error.
+        progress(AdaBootStage::EnableDma);
+        expose_dma()?;
+        program_ada_sysmem_flush(io, self.sysmem_flush_dma)?;
+        progress(AdaBootStage::Sec2Scrub);
+        super::gsp_image::AdaSec2Dma::scrub_if_needed(
+            self.scrubber,
+            io,
+            self.chip_id0,
+            || retry(AdaBootWait::Sec2ScrubberPreReset),
+            self.poll_limit,
+        )?;
+        progress(AdaBootStage::GspFalconReset);
+        reset_ada_into_falcon(
+            io,
+            0x110000,
+            self.chip_id0,
+            || retry(AdaBootWait::GspFalconPreReset),
+            self.poll_limit,
+        )?;
+        progress(AdaBootStage::FwsecFrts);
+        self.fwsec.execute_with_wait(io, |wait, _attempt| {
+            retry(match wait {
+                Ga102FalconWait::Dma => AdaBootWait::FwsecDma,
+                Ga102FalconWait::Halt => AdaBootWait::FwsecHalt,
+            })
+        })?;
+        progress(AdaBootStage::GspRiscvBootArgs);
+        prepare_ada_riscv_boot(
+            io,
+            self.libos_args_dma,
+            || retry(AdaBootWait::GspRiscvPreReset),
+            || retry(AdaBootWait::GspRiscvScrub),
+        )?;
+        progress(AdaBootStage::Sec2Load);
+        self.booter.execute(
+            io,
+            self.wpr_meta_dma,
+            self.chip_id0,
+            || retry(AdaBootWait::Sec2PreReset),
+            self.poll_limit,
+        )?;
+        progress(AdaBootStage::GspStarted);
+        verify_ada_riscv_started(io, self.app_version)?;
+        progress(AdaBootStage::StatusQueue);
+        let mut queues = R620LinkedQueues::link(
+            io,
+            |offset, header| memory.read(offset, header),
+            || retry(AdaBootWait::StatusQueue),
+        )?;
+        progress(AdaBootStage::InitRpc);
+        let size = queues.init_rpc(
+            io,
+            memory,
+            frame,
+            encoded_system_info,
+            self.init_sequence,
+            || retry(AdaBootWait::InitRpc),
+            unhandled,
+            |io, payload| {
+                let params = GspHsBinaryParams::decode(payload)?;
+                load_and_execute_hs_binary(
+                    io,
+                    &params,
+                    self.libos_args_dma,
+                    self.app_version,
+                    self.chip_id0,
+                    self.poll_limit,
+                    &retry,
+                    &mut progress,
+                )
+            },
+        )?;
+        progress(AdaBootStage::StaticInfo);
+        let info = R620StaticInfo::decode(&frame[..size])?;
+        Ok((queues, info))
+    }
+}
+
+fn program_ada_sysmem_flush(
+    io: &mut impl super::registers::RegisterIo,
+    dma: u64,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    const ADDR_LO: u32 = 0x100c10;
+    const ADDR_HI: u32 = 0x100c40;
+    const ADDR_HI_FIELD: u32 = 0x00ff_ffff;
+    let hi = io.read32(ADDR_HI)?;
+    io.write32(ADDR_HI, (hi & !ADDR_HI_FIELD) | (dma >> 40) as u32)?;
+    // The stock field update reads this register even though the field
+    // occupies the entire word.
+    io.read32(ADDR_LO)?;
+    io.write32(ADDR_LO, (dma >> 8) as u32)
+}
+
+/// Firmware retained for a normal Ada shutdown after GSP_SUSPEND submission.
+pub struct AdaNormalUnload<'a> {
+    pub fwsec_sb: &'a super::fwsec_vbios::AdaFwsecDma,
+    pub booter_unload: &'a super::gsp_image::AdaSec2Dma,
+    pub chip_id0: u32,
+    pub poll_limit: u32,
+}
+
+impl AdaNormalUnload<'_> {
+    /// Waits for LibOS to acknowledge the existing GSP_SUSPEND request.
+    /// The poll callback services pending GSP events and enforces a deadline.
+    pub fn wait_for_suspend<R: super::registers::RegisterIo>(
+        io: &mut R,
+        mut service_pending: impl FnMut(&mut R) -> Result<bool, nv_rs_abi::NvStatus>,
+    ) -> Result<(), nv_rs_abi::NvStatus> {
+        use nv_rs_abi::NvStatus;
+        loop {
+            let mailbox = io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX0)?;
+            if mailbox == u32::MAX || mailbox >> 16 == 0xbadf {
+                return Err(NvStatus(0xffff));
+            }
+            if mailbox & (1 << 31) != 0 {
+                return Ok(());
+            }
+            if !service_pending(io)? {
+                return Err(NvStatus(0x65));
+            }
+        }
+    }
+
+    /// Resets the suspended GSP into Falcon mode, runs FWSEC-SB and clears
+    /// WPR2. DMA stays mapped until the device owner establishes quiescence.
+    pub fn finish_suspended(
+        &self,
+        io: &mut impl super::registers::RegisterIo,
+        mut retry_reset: impl FnMut() -> bool,
+    ) -> Result<(), nv_rs_abi::NvStatus> {
+        if self.poll_limit == 0 {
+            return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+        }
+        reset_ada_into_falcon(
+            io,
+            0x110000,
+            self.chip_id0,
+            &mut retry_reset,
+            self.poll_limit,
+        )?;
+        self.fwsec_sb.execute(io, self.poll_limit)?;
+        self.booter_unload
+            .unload_wpr2(io, self.chip_id0, retry_reset, self.poll_limit)
+    }
+}
+
+/// Builds the firmware input for `kvbiosPrepareFwsecCmd_TU102` (FRTS).
+/// Both descriptors use the native little-endian layout with 8-byte alignment.
+pub fn fwsec_frts_command(frts_offset: u64) -> Option<[u8; 48]> {
+    if frts_offset == 0 || !frts_offset.is_multiple_of(4096) {
+        return None;
+    }
+    let page = u32::try_from(frts_offset >> 12).ok()?;
+    let mut cmd = [0; 48];
+    for (offset, value) in [
+        (0, 1u32),
+        (4, 24),
+        (20, 2),
+        (24, 1),
+        (28, 20),
+        (32, page),
+        (36, 0x100),
+        (40, 2),
+    ] {
+        cmd[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    Some(cmd)
+}
+
+/// Patches the input buffer and `init_cmd` in an offline copy of FWSEC DMEM.
+/// The interface offset is from the VBIOS Falcon ucode descriptor.
+pub fn patch_fwsec_frts(dmem: &mut [u8], interface_offset: usize, frts_offset: u64) -> Option<()> {
+    let command = fwsec_frts_command(frts_offset)?;
+    patch_fwsec_command(dmem, interface_offset, 0x15, &command)
+}
+
+pub(super) fn patch_fwsec_secure_boot(dmem: &mut [u8], interface_offset: usize) -> Option<()> {
+    // READ_VBIOS_DESC: version 1, 24 bytes, no GFW image override, flags 2.
+    let mut command = [0; 24];
+    command[0] = 1;
+    command[4] = 24;
+    command[20] = 2;
+    patch_fwsec_command(dmem, interface_offset, 0x19, &command)
+}
+
+fn patch_fwsec_command(
+    dmem: &mut [u8],
+    interface_offset: usize,
+    init_cmd: u32,
+    command: &[u8],
+) -> Option<()> {
+    let header_end = interface_offset.checked_add(4)?;
+    let header = dmem.get(interface_offset..header_end)?;
+    let count = header[3] as usize;
+    if count < 2 {
+        return None;
+    }
+    let entries_end = header_end.checked_add(count * 8)?;
+    let entries = dmem.get(header_end..entries_end)?;
+    let read =
+        |bytes: &[u8], offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let mut mapper_at = None;
+    for entry in entries.as_chunks::<8>().0 {
+        if read(entry, 0) == 4 {
+            let at = read(entry, 4) as usize;
+            dmem.get(at..at.checked_add(64)?)?;
+            mapper_at = Some(at);
+        }
+    }
+    let mapper_at = mapper_at?;
+    let mapper_end = mapper_at + 64;
+    let mapper = &dmem[mapper_at..mapper_end];
+    let cmd_at = read(mapper, 8) as usize;
+    let cmd_capacity = read(mapper, 12) as usize;
+    let cmd_end = cmd_at.checked_add(command.len())?;
+    if cmd_capacity < command.len()
+        || cmd_end > dmem.len()
+        || (cmd_at < mapper_end && mapper_at < cmd_end)
+        || (cmd_at < entries_end && interface_offset < cmd_end)
+    {
+        return None;
+    }
+    dmem[mapper_at + 44..mapper_at + 48].copy_from_slice(&init_cmd.to_le_bytes());
+    for (dst, &src) in dmem[cmd_at..cmd_end].iter_mut().zip(command) {
+        *dst = core::hint::black_box(src);
+    }
+    Some(())
+}
+
+/// One preparatory DMA copy for the GA102/AD10x high-security Falcon loader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ga102FalconDma {
+    pub source: u64,
+    pub destination: u32,
+    pub source_offset: u32,
+    pub bytes: u32,
+    pub secure_imem: bool,
+}
+
+/// Executes the GA102 Falcon's 256-byte DMA requests using a register adapter.
+/// The caller owns the halted engine and starts it separately after PKC setup.
+pub fn transfer_ga102_falcon_dma(
+    io: &mut impl super::registers::RegisterIo,
+    falcon_base: u32,
+    copy: Ga102FalconDma,
+    poll_limit: u32,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    if poll_limit == 0 {
+        return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+    }
+    transfer_ga102_falcon_dma_with_wait(io, falcon_base, copy, |attempt| attempt < poll_limit)
+}
+
+fn transfer_ga102_falcon_dma_with_wait(
+    io: &mut impl super::registers::RegisterIo,
+    falcon_base: u32,
+    copy: Ga102FalconDma,
+    mut retry: impl FnMut(u32) -> bool,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    use nv_rs_abi::NvStatus;
+    const BLOCK: u32 = 256;
+    const BASE: u32 = 0x110;
+    const MEM_OFFSET: u32 = 0x114;
+    const COMMAND: u32 = 0x118;
+    const FB_OFFSET: u32 = 0x11c;
+    const BASE_HIGH: u32 = 0x128;
+    if falcon_base.checked_add(BASE_HIGH).is_none()
+        || copy.bytes == 0
+        || !copy.bytes.is_multiple_of(BLOCK)
+        || !copy.source.is_multiple_of(u64::from(BLOCK))
+        || !copy.destination.is_multiple_of(BLOCK)
+        || !copy.source_offset.is_multiple_of(BLOCK)
+        || copy
+            .destination
+            .checked_add(copy.bytes)
+            .is_none_or(|end| end > 0x0100_0000)
+        || copy.source_offset.checked_add(copy.bytes).is_none()
+        || copy.source >> 49 != 0
+    {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let mut wait = |io: &mut _, mask, expected| -> Result<(), NvStatus> {
+        let mut attempt = 1u32;
+        loop {
+            if super::registers::RegisterIo::read32(io, falcon_base + COMMAND)? & mask == expected {
+                return Ok(());
+            }
+            if !retry(attempt) {
+                return Err(NvStatus(0x65));
+            }
+            attempt = attempt.saturating_add(1);
+        }
+    };
+    wait(io, 1, 0)?;
+    io.write32(falcon_base + BASE, (copy.source >> 8) as u32)?;
+    io.write32(falcon_base + BASE_HIGH, (copy.source >> 40) as u32 & 0x1ff)?;
+    let command = (6 << 8)
+        | if copy.secure_imem {
+            (1 << 4) | (1 << 2)
+        } else {
+            0
+        };
+    for offset in (0..copy.bytes).step_by(BLOCK as usize) {
+        wait(io, 1, 0)?;
+        io.write32(falcon_base + MEM_OFFSET, copy.destination + offset)?;
+        io.write32(falcon_base + FB_OFFSET, copy.source_offset + offset)?;
+        io.write32(falcon_base + COMMAND, command)?;
+    }
+    wait(io, 2, 2)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Ga102HsFalcon {
+    pub imem: Ga102FalconDma,
+    pub dmem: Ga102FalconDma,
+    pub signature_dmem_offset: u32,
+    pub engine_mask: u32,
+    pub ucode_id: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Ga102FalconWait {
+    Dma,
+    Halt,
+}
+
+/// Loads and runs a high-security image on a caller-reset GA102-style Falcon.
+pub(super) fn execute_ga102_hs_falcon(
+    io: &mut impl super::registers::RegisterIo,
+    base: u32,
+    image: Ga102HsFalcon,
+    mailboxes: Option<[u32; 2]>,
+    poll_limit: u32,
+) -> Result<u32, nv_rs_abi::NvStatus> {
+    if poll_limit == 0 {
+        return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+    }
+    execute_ga102_hs_falcon_with_wait(io, base, image, mailboxes, |_, attempt| {
+        attempt < poll_limit
+    })
+}
+
+pub(super) fn execute_ga102_hs_falcon_with_wait(
+    io: &mut impl super::registers::RegisterIo,
+    base: u32,
+    image: Ga102HsFalcon,
+    mailboxes: Option<[u32; 2]>,
+    mut retry: impl FnMut(Ga102FalconWait, u32) -> bool,
+) -> Result<u32, nv_rs_abi::NvStatus> {
+    let fbif = base + 0x600;
+    let brom = base + 0x1000;
+    let cpuctl = base + 0x100;
+    let fbif_ctl = io.read32(fbif + 0x24)?;
+    io.write32(fbif + 0x24, fbif_ctl | (1 << 7))?;
+    io.write32(base + 0x10c, 0)?;
+    let transcfg = io.read32(fbif)?;
+    io.write32(fbif, (transcfg & !7) | 5)?;
+    transfer_ga102_falcon_dma_with_wait(io, base, image.imem, |attempt| {
+        retry(Ga102FalconWait::Dma, attempt)
+    })?;
+    transfer_ga102_falcon_dma_with_wait(io, base, image.dmem, |attempt| {
+        retry(Ga102FalconWait::Dma, attempt)
+    })?;
+    io.write32(brom + 0x210, image.signature_dmem_offset)?;
+    io.write32(brom + 0x19c, image.engine_mask)?;
+    io.write32(brom + 0x198, image.ucode_id)?;
+    io.write32(brom + 0x180, 1)?; // RSA3K
+    io.write32(base + 0x104, image.imem.source_offset)?;
+    if let Some([low, high]) = mailboxes {
+        io.write32(base + 0x40, low)?;
+        io.write32(base + 0x44, high)?;
+    }
+    let start = if io.read32(cpuctl)? & (1 << 6) != 0 {
+        base + 0x130
+    } else {
+        cpuctl
+    };
+    io.write32(start, 1 << 1)?;
+    let mut attempt = 1u32;
+    let result = loop {
+        if io.read32(cpuctl)? & (1 << 4) != 0 {
+            break Ok(0);
+        }
+        if !retry(Ga102FalconWait::Halt, attempt) {
+            break Err(nv_rs_abi::NvStatus(0x65));
+        }
+        attempt = attempt.saturating_add(1);
+    };
+    if mailboxes.is_some() {
+        let mailbox0 = io.read32(base + 0x40);
+        let mailbox1 = io.read32(base + 0x44);
+        result?;
+        mailbox1?;
+        mailbox0
+    } else {
+        result
+    }
+}
+
+/// Reads the pre-Hopper WPR2 high bound. A PCI/privilege error must not
+/// be interpreted as proof that the protected region is absent.
+pub(super) fn ada_wpr2_is_up(
+    io: &mut impl super::registers::RegisterIo,
+) -> Result<bool, nv_rs_abi::NvStatus> {
+    let hi = io.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI)?;
+    if hi == u32::MAX || hi >> 16 == 0xbadf {
+        return Err(nv_rs_abi::NvStatus(0xffff));
+    }
+    Ok(hi >> 4 != 0)
+}
+
 /// Verifies FRTS / WPR2 completion registers matching `_nv041253rm` (`kgspExecuteFwsec` `[A]`).
 pub fn verify_frts_wpr2(
     io: &mut impl super::registers::RegisterIo,
@@ -1445,8 +2796,7 @@ pub fn verify_frts_wpr2(
         if (scratch >> 16) != 0 {
             return Err(nv_rs_abi::NvStatus(0xffff));
         }
-        let wpr2_hi = io.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI)?;
-        if (wpr2_hi >> 4) == 0 {
+        if !ada_wpr2_is_up(io)? {
             return Err(nv_rs_abi::NvStatus(0xffff));
         }
         let wpr2_lo = io.read32(riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_LO)?;
@@ -1455,20 +2805,22 @@ pub fn verify_frts_wpr2(
         }
         Ok(())
     } else {
-        let ready = io.read32(riscv_reg::NV_PSEC_FALCON_WPR2_READY)?;
-        if (ready & 1) == 0 {
-            return Err(nv_rs_abi::NvStatus(0xffff));
-        }
-        let st = io.read32(riscv_reg::NV_PSEC_FALCON_FRTS_STATUS)? as u8;
-        if st != 0xff {
-            return Err(nv_rs_abi::NvStatus(0xffff));
-        }
-        let vbios_st = io.read32(riscv_reg::NV_PBUS_VBIOS_SCRATCH_FRTS_STATUS)? as u16;
-        if vbios_st != 0 {
-            return Err(nv_rs_abi::NvStatus(0xffff));
-        }
-        Ok(())
+        verify_fwsec_secure_boot(io)
     }
+}
+
+/// Checks R620 FWSEC-SB in firmware order: GFW scratch read access, boot
+/// progress and the SB error field in VBIOS scratch 0x15.
+pub(super) fn verify_fwsec_secure_boot(
+    io: &mut impl super::registers::RegisterIo,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    if io.read32(riscv_reg::NV_PGC6_GFW_BOOT_PRIV_LEVEL_MASK)? & 1 == 0
+        || io.read32(riscv_reg::NV_PGC6_GFW_BOOT_PROGRESS)? as u8 != 0xff
+        || io.read32(riscv_reg::NV_PBUS_VBIOS_SCRATCH_SB_ERROR)? as u16 != 0
+    {
+        return Err(nv_rs_abi::NvStatus(0xffff));
+    }
+    Ok(())
 }
 
 /// Checks Hopper/Blackwell RISC-V BCR boot completion matching `_nv013979rm` `[A]`.
@@ -1483,7 +2835,7 @@ pub fn poll_gh100_bcr_boot_done(
     let mb0 = io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX0)?;
     if mb0 == 0 {
         let hwcfg2 = io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)?;
-        return Ok((hwcfg2 & riscv_reg::FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN) == 0);
+        return Ok((hwcfg2 & riscv_reg::FALCON_HWCFG2_MEM_SCRUBBING) == 0);
     }
     if mb0 == (wpr_meta_dma as u32) {
         let mb1 = io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX1)?;

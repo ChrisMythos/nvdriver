@@ -26,3 +26,8 @@ __pycache__/
 
 /_stage/
 /tmp/
+
+/.geg/
+/.codegraph/
+reports/emergency-*/
+reports/vm-rust-object-validation.json

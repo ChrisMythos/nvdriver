@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: GPL-2.0 */
 #ifndef NV_RS_RMAPI_NODE_H
 #define NV_RS_RMAPI_NODE_H
 struct device;
@@ -25,7 +25,6 @@ int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
-void nv_rs_rmapi_file_post(u64 owner);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
 #endif

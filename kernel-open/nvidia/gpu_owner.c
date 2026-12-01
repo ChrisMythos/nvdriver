@@ -32,6 +32,7 @@ struct nv_rs_gpu_owner {
     struct completion runtime_ready;
     struct completion runtime_stop;
     struct completion runtime_stopped;
+    struct task_struct *runtime_task;
     struct completion runtime_gr_reset_done;
     struct completion runtime_hshub_done;
     wait_queue_head_t runtime_wq;
@@ -39,6 +40,9 @@ struct nv_rs_gpu_owner {
     bool runtime_parked;
     bool runtime_stop_req;
     bool runtime_gr_reset_req;
+    bool runtime_rm_req;
+    struct completion runtime_rm_done;
+    int runtime_rm_rc;
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
     u32 runtime_hshub_cfg[4];
@@ -64,6 +68,9 @@ static bool runtime_engines;
 module_param(runtime_engines, bool, 0400);
 MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions; tears down on remove");
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
+static bool experimental_r620_ada;
+module_param(experimental_r620_ada, bool, 0400);
+MODULE_PARM_DESC(experimental_r620_ada, "Opt in to the Ada R620 GSP startup and shutdown experiment");
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
@@ -117,9 +124,9 @@ static bool nvlink = true;
 module_param(nvlink, bool, 0444);
 MODULE_PARM_DESC(nvlink, "Automatically bring up GV100 NVLink 2.0 (MINION + AN0 discovery + ACTIVE + HSHUB) on all NVLink GPUs (default: 1)");
 bool nv_rs_nvlink_enabled(void) { return nvlink; }
-static bool unlock_ada_tensor;
+static bool unlock_ada_tensor = true;
 module_param(unlock_ada_tensor, bool, 0444);
-MODULE_PARM_DESC(unlock_ada_tensor, "Opt-in Ada Lovelace (RTX 40-series) pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (SS0=0x88888888, SS1=0x8; default: 0)");
+MODULE_PARM_DESC(unlock_ada_tensor, "Opt-in Ada Lovelace (RTX 40-series) pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (SS0=0x88888888, SS1=0x8; default: 1, PLM-guarded; set 0 to disable)");
 bool nv_rs_unlock_ada_tensor(void) { return unlock_ada_tensor; }
 void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1)
 {
@@ -173,10 +180,16 @@ u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci)
 static int runtime_kthread_fn(void *data)
 {
     struct nv_rs_gpu_owner *owner = data;
-    int err = nv_rs_gpu_first_open(&owner->key);
+    int err;
     int i;
+
+    WRITE_ONCE(owner->runtime_task, current);
+    err = nv_rs_gpu_first_open(&owner->key);
+    WRITE_ONCE(owner->runtime_task, NULL);
     if (!owner->runtime_parked) {
         owner->runtime_error = err ? err : -EIO;
+        dev_warn_ratelimited(nv_rs_pci_device(owner->pci),
+                             "runtime initialization failed: %d\n", owner->runtime_error);
         complete(&owner->runtime_ready);
     }
     mutex_lock(&runtime_owner_lock);
@@ -206,6 +219,16 @@ static struct nv_rs_gpu_owner *find_runtime_owner(struct nv_rs_pci *pci)
     return owner;
 }
 
+bool nv_rs_r620_ada_runtime_requested(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner;
+
+    if (!experimental_r620_ada)
+        return false;
+    owner = find_runtime_owner(pci);
+    return owner && READ_ONCE(owner->runtime_task) == current;
+}
+
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -222,11 +245,16 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     wait_event_timeout(owner->runtime_wq,
                        READ_ONCE(owner->runtime_stop_req) ||
                            READ_ONCE(owner->runtime_gr_reset_req) ||
-                           READ_ONCE(owner->runtime_hshub_req),
+                           READ_ONCE(owner->runtime_hshub_req) ||
+                           READ_ONCE(owner->runtime_rm_req),
                        msecs_to_jiffies(1000));
     if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
         return 1;
+    }
+    if (READ_ONCE(owner->runtime_rm_req) && !READ_ONCE(owner->runtime_stop_req)) {
+        WRITE_ONCE(owner->runtime_rm_req, false);
+        return 4;
     }
     if (READ_ONCE(owner->runtime_hshub_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_hshub_req, false);
@@ -238,6 +266,32 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     return 0;
 }
 
+void nv_rs_runtime_rm_complete(struct nv_rs_pci *pci, int rc)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    if (!owner)
+        return;
+    owner->runtime_rm_rc = rc;
+    complete(&owner->runtime_rm_done);
+}
+
+/* Asks the parked runtime worker, which owns the GSP-RM queues, to service one request. */
+int nv_rs_runtime_request_rm(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    unsigned long left;
+    if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
+        return -ENODEV;
+    reinit_completion(&owner->runtime_rm_done);
+    owner->runtime_rm_rc = -EIO;
+    WRITE_ONCE(owner->runtime_rm_req, true);
+    wake_up(&owner->runtime_wq);
+    left = wait_for_completion_timeout(&owner->runtime_rm_done, msecs_to_jiffies(15000));
+    if (left == 0)
+        return -ETIMEDOUT;
+    return owner->runtime_rm_rc;
+}
+
 void nv_rs_runtime_park(struct nv_rs_pci *pci)
 {
     int ev;
@@ -246,6 +300,8 @@ void nv_rs_runtime_park(struct nv_rs_pci *pci)
             nv_rs_runtime_gr_reset_complete(pci, -ENOSYS);
         else if (ev == 3)
             nv_rs_runtime_hshub_complete(pci, -ENOSYS);
+        else if (ev == 4)
+            nv_rs_runtime_rm_complete(pci, -ENOSYS);
     }
 }
 
@@ -335,6 +391,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_parked = false;
     owner->runtime_stop_req = false;
     owner->runtime_gr_reset_req = false;
+    owner->runtime_rm_req = false;
+    init_completion(&owner->runtime_rm_done);
     owner->runtime_gr_reset_rc = 0;
     owner->runtime_error = 0;
     mutex_lock(&runtime_owner_lock);
@@ -389,9 +447,21 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
     }
     mutex_unlock(&owner->runtime_lock);
 }
+void nv_rs_gsp_no_runtime(struct nv_rs_pci *pci, u32 family, int error)
+{
+    dev_warn_once(nv_rs_pci_device(pci),
+                  "GSP-RM runtime unavailable (firmware family %u, error %d): the 620 runtime is Ada-only (Ampere: see docs/AMPERE_R620.md) and needs rm_api=620 experimental_r620_ada=1; GPU bring-up unsupported\n",
+                  family, error);
+}
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
+}
+/* A GSP-RM event nobody waited for. For OS_ERROR_LOG (0x1006), a is the Xid and b the channel. */
+void nv_rs_gsp_event_log(struct nv_rs_pci *pci, u32 function, u32 a, u32 b, const u8 *text, u32 length)
+{
+    dev_warn_ratelimited(nv_rs_pci_device(pci), "GSP event 0x%x a=0x%x b=0x%x %.*s\n",
+                         function, a, b, (int)min_t(u32, length, 256), length ? (const char *)text : "");
 }
 void nv_rs_hardware_inventory_log(struct nv_rs_pci *pci, u32 offset, u32 value)
 {

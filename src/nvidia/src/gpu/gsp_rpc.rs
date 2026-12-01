@@ -166,6 +166,7 @@ pub mod func {
     pub const DUP_OBJECT: u32 = 0x15;
     pub const IDLE_CHANNELS: u32 = 0x16;
     pub const UNLOADING_GUEST_DRIVER: u32 = 0x2f;
+    pub const SET_PAGE_DIRECTORY: u32 = 0x36;
     pub const GET_GSP_STATIC_INFO: u32 = 0x41;
     pub const UPDATE_BAR_PDE: u32 = 0x46;
     pub const CONTINUATION_RECORD: u32 = 0x47;
@@ -194,6 +195,7 @@ pub mod event {
     pub const MMU_FAULT_QUEUED: u32 = 0x1005;
     pub const OS_ERROR_LOG: u32 = 0x1006;
     pub const UCODE_LIBOS_PRINT: u32 = 0x100c;
+    pub const PFM_REQ_HNDLR_STATE_SYNC_CALLBACK: u32 = 0x101a;
     pub const GSP_LOCKDOWN_NOTICE: u32 = 0x101c;
     pub const GSP_POST_NOCAT_RECORD: u32 = 0x1020;
     pub const FECS_ERROR: u32 = 0x1021;
@@ -499,6 +501,102 @@ impl GmcApiHeader {
             param: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
         })
     }
+}
+
+/// Packs an unencrypted GMCAPI frame without the legacy vGPU RPC header.
+pub fn pack_gmcapi_620(
+    frame: &mut [u8],
+    header: GmcApiHeader,
+    payload: &[u8],
+) -> Result<usize, Error> {
+    if payload.len() != header.size as usize {
+        return Err(Error::BadLength);
+    }
+    let total = (MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES)
+        .checked_add(payload.len())
+        .ok_or(Error::BadLength)?;
+    if total > 16 * MSG_PAGE_BYTES {
+        return Err(Error::BadLength);
+    }
+    let frame = frame.get_mut(..total).ok_or(Error::BufferTooSmall)?;
+    for (word, value) in frame[..MSG_ELEM_HDR_620_NO_ENC]
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip([
+            MCTP_MAGIC,
+            total as u32,
+            mctp_create_transport_header(1, 1, 0, 0, 0),
+            mctp_create_nvdm_header(NVDM_TYPE_GMCAPI),
+            (total - MSG_ELEM_HDR_620_NO_ENC) as u32,
+            0,
+        ])
+    {
+        *word = value.to_le_bytes();
+    }
+    let payload_offset = MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES;
+    header.encode(&mut frame[MSG_ELEM_HDR_620_NO_ENC..payload_offset])?;
+    for (dst, &src) in frame[payload_offset..].iter_mut().zip(payload) {
+        *dst = core::hint::black_box(src);
+    }
+    Ok(total)
+}
+
+/// Reads the advertised size from the first queue page, before collecting any
+/// remaining pages. The queue tag and both lengths must describe GMCAPI.
+pub fn gmcapi_620_frame_size(first_page: &[u8]) -> Result<usize, Error> {
+    let (bytes, kind, seen) = unencrypted_620_prefix(first_page)?;
+    if seen {
+        return Err(Error::StaleMessage);
+    }
+    if kind != NVDM_TYPE_GMCAPI {
+        return Err(Error::BadSignature);
+    }
+    Ok(bytes)
+}
+
+/// Returns the record length, NVDM type, and whether it was already seen.
+pub(super) fn unencrypted_620_prefix(first_page: &[u8]) -> Result<(usize, u8, bool), Error> {
+    let prefix = first_page
+        .get(..MSG_ELEM_HDR_620_NO_ENC)
+        .ok_or(Error::BufferTooSmall)?;
+    let [magic, total, mctp, nvdm, size, _] =
+        core::array::from_fn(|i| u32::from_le_bytes(prefix.as_chunks::<4>().0[i]));
+    let seen = magic == MCTP_MAGIC_SEEN;
+    if (!seen && magic != MCTP_MAGIC)
+        || nvdm_header_vendor_id(nvdm) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16
+    {
+        return Err(Error::BadSignature);
+    }
+    if mctp_header_version(mctp) != MCTP_HEADER_VERSION_1 as u8 {
+        return Err(Error::BadVersion);
+    }
+    let kind = nvdm_header_type(nvdm);
+    let header_bytes = match kind {
+        NVDM_TYPE_RM_RPC => RPC_HEADER_BYTES,
+        NVDM_TYPE_GMCAPI => GMCAPI_HEADER_BYTES,
+        _ => return Err(Error::BadSignature),
+    };
+    let total = total as usize;
+    if !(MSG_ELEM_HDR_620_NO_ENC + header_bytes..=16 * MSG_PAGE_BYTES).contains(&total)
+        || total - MSG_ELEM_HDR_620_NO_ENC != size as usize
+    {
+        return Err(Error::BadLength);
+    }
+    Ok((total, kind, seen))
+}
+
+pub fn unpack_gmcapi_620(frame: &[u8]) -> Result<(GmcApiHeader, &[u8]), Error> {
+    let total = gmcapi_620_frame_size(frame)?;
+    let message = frame
+        .get(MSG_ELEM_HDR_620_NO_ENC..total)
+        .ok_or(Error::BufferTooSmall)?;
+    let header = GmcApiHeader::decode(message)?;
+    let payload = &message[GMCAPI_HEADER_BYTES..];
+    if payload.len() != header.size as usize {
+        return Err(Error::BadLength);
+    }
+    Ok((header, payload))
 }
 
 /// Packs a 620.70.06 MCTP+NVDM `GSP_MSG_QUEUE_ELEMENT` frame carrying a vGPU RPC
@@ -891,6 +989,43 @@ fn wr_u64(out: &mut [u8], off: usize, v: u64) {
 
 /// Fixed payload byte size of `ALLOC_ROOT` (`func::ALLOC_ROOT = 0x02`, `_nv054434rm`).
 pub const ALLOC_ROOT_PAYLOAD_BYTES: usize = 0x6c;
+/// `rpc_set_page_directory_v1E_05` (620.73.04 `g_rpc-structures.h`).
+pub const SET_PAGE_DIRECTORY_PAYLOAD_BYTES: usize = 48;
+/// Root entries of the GMMU v2 format: VA bits 48:47 (620.73.04 `kern_gmmu_fmt_gp10x.c`).
+/// GSP-RM rejects a larger count with INVALID_ARGUMENT (`gvaspaceExternalRootDirCommit`).
+pub const GMMU_V2_ROOT_ENTRIES: u32 = 4;
+
+/// `NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS` as `nvGpuOpsSetPageDirectory` fills it for a
+/// VA space without ATS: all channels, subdevice 1, PASID -1 (`uvm_va_space.c`).
+pub fn set_page_directory_params_620(
+    address: u64,
+    entries: u32,
+    sysmem: bool,
+    va_space: u32,
+) -> [u8; 32] {
+    let mut params = [0u8; 32];
+    wr_u64(&mut params, 0, address);
+    wr_u32(&mut params, 8, entries.min(GMMU_V2_ROOT_ENTRIES));
+    wr_u32(&mut params, 12, u32::from(sysmem) | 8);
+    wr_u32(&mut params, 16, va_space);
+    wr_u32(&mut params, 24, 1);
+    wr_u32(&mut params, 28, u32::MAX);
+    params
+}
+
+/// The `func::SET_PAGE_DIRECTORY` payload; its own `pasid` mirrors `params.pasid`.
+pub fn encode_set_page_directory_620(
+    payload: &mut [u8; SET_PAGE_DIRECTORY_PAYLOAD_BYTES],
+    client: u32,
+    device: u32,
+    params: &[u8; 32],
+) {
+    zero_slice(payload);
+    wr_u32(payload, 0, client);
+    wr_u32(payload, 4, device);
+    wr_u32(payload, 8, rd_u32(params, 28));
+    copy_slice(&mut payload[16..], params);
+}
 /// Fixed header byte size of `ALLOC_MEMORY` (`func::ALLOC_MEMORY = 0x04`, `_nv054409rm`).
 pub const ALLOC_MEMORY_HEADER_BYTES: usize = 0x38;
 /// Fixed payload byte size of `MAP_MEMORY_DMA` (`func::MAP_MEMORY_DMA = 0x0e`, `_nv054844rm`).
@@ -1540,9 +1675,188 @@ impl ContinuationAssembler {
     }
 }
 
+/// Bytes of `NV_CHANNEL_ALLOC_PARAMS` in 620 (`alloc_channel.h:296-347`).
+pub const CHANNEL_ALLOC_PARAMS_620: usize = 376;
+/// Bytes of `NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_PARAMS` (`ctrla06c.h:368`).
+pub const PROMOTE_FAULT_METHOD_BUFFERS_PARAMS: usize = 88;
+pub const PROMOTE_FAULT_METHOD_BUFFERS_CMD: u32 = 0xa06c_010a;
+pub const ADDR_SYSMEM: u32 = 1;
+pub const ADDR_FBMEM: u32 = 2;
+
+/// `NV_MEMORY_DESC_PARAMS`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemDescParams {
+    pub base: u64,
+    pub size: u64,
+    pub address_space: u32,
+    pub cache_attrib: u32,
+}
+
+/// What CPU-RM adds to a client's GPFIFO allocation before forwarding it to GSP-RM
+/// (`_kchannelSendChannelAllocRpc`, `kernel_channel.c:2639-2850`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ChannelAllocInputs {
+    pub chid: u32,
+    pub instance: MemDescParams,
+    pub ramfc: MemDescParams,
+    pub userd: MemDescParams,
+    pub mthdbuf: MemDescParams,
+    pub error_notifier: Option<MemDescParams>,
+    pub privilege: u32,
+    pub process_id: u32,
+}
+
+fn put_memdesc(out: &mut [u8], at: usize, mem: &MemDescParams) {
+    wr_u64(out, at, mem.base);
+    wr_u64(out, at + 8, mem.size);
+    wr_u32(out, at + 16, mem.address_space);
+    wr_u32(out, at + 20, mem.cache_attrib);
+}
+
+/// Builds the GSP-RM form of a channel allocation from the client's `NV_CHANNEL_ALLOC_PARAMS`
+/// prefix (at least up to `hObjectEccError`, offset 152): the fields the kernel copies are taken
+/// from `request`, everything else comes from `inputs`.
+pub fn encode_channel_alloc_620(
+    out: &mut [u8; CHANNEL_ALLOC_PARAMS_620],
+    request: &[u8],
+    inputs: &ChannelAllocInputs,
+) -> Result<(), Error> {
+    // (start, end) of the request fields CPU-RM copies; hObjectBuffer (4) is not one.
+    static COPIED: [(usize, usize); 9] = [
+        (0, 4),
+        (8, 16),
+        (16, 20),
+        (20, 24),
+        (24, 28),
+        (28, 32),
+        (36, 68),
+        (72, 136),
+        (136, 152),
+    ];
+    if request.len() < 152 {
+        return Err(Error::BadLength);
+    }
+    zero_slice(out);
+    for &(start, end) in COPIED.iter() {
+        copy_slice(&mut out[start..end], &request[start..end]);
+    }
+    // GSP-RM takes the ChID CPU-RM chose through the USERD index fields.
+    let mut flags = rd_u32(request, 20);
+    flags &= !((1 << 11) | (7 << 8) | (1 << 21) | (0x1ff << 12));
+    flags |= (inputs.chid % 8) << 8 | 1 << 21 | (inputs.chid / 8) << 12;
+    wr_u32(out, 20, flags);
+    put_memdesc(out, 152, &inputs.instance);
+    put_memdesc(out, 176, &inputs.userd);
+    put_memdesc(out, 200, &inputs.ramfc);
+    put_memdesc(out, 224, &inputs.mthdbuf);
+    // ERROR_NOTIFIER_TYPE: NONE = 1, MEMORY = 3; the ECC notifier type is NONE.
+    let error_type = if inputs.error_notifier.is_some() { 3 } else { 1 };
+    wr_u32(out, 252, (inputs.privilege & 3) | error_type << 2 | 1 << 4);
+    if let Some(mem) = inputs.error_notifier {
+        put_memdesc(out, 256, &mem);
+    }
+    wr_u32(out, 304, inputs.process_id);
+    Ok(())
+}
+
+/// `NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_PARAMS` for per-runqueue buffers.
+pub fn promote_fault_method_buffers_params(
+    buffers: &[MemDescParams],
+) -> [u8; PROMOTE_FAULT_METHOD_BUFFERS_PARAMS] {
+    let mut out = [0u8; PROMOTE_FAULT_METHOD_BUFFERS_PARAMS];
+    let count = buffers.len().min(2);
+    for (index, mem) in buffers.iter().take(count).enumerate() {
+        let at = index * 32;
+        wr_u64(&mut out, at, mem.base);
+        wr_u64(&mut out, at + 8, mem.size);
+        wr_u64(&mut out, at + 16, 1);
+        wr_u32(&mut out, at + 24, mem.address_space);
+        wr_u32(&mut out, at + 28, mem.cache_attrib);
+    }
+    wr_u32(&mut out, 80, count as u32);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn channel_alloc_620_layout() {
+        let mut request = [0u8; 368];
+        request[0..4].copy_from_slice(&0x5c00_0018u32.to_le_bytes());
+        request[4..8].copy_from_slice(&0x1111u32.to_le_bytes());
+        request[8..16].copy_from_slice(&0x2_0020_0000u64.to_le_bytes());
+        request[16..20].copy_from_slice(&0x400u32.to_le_bytes());
+        request[20..24].copy_from_slice(&(1u32 << 11 | 1 << 1).to_le_bytes());
+        request[36..40].copy_from_slice(&0x5c00_0014u32.to_le_bytes());
+        request[72..80].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mem = |base| MemDescParams { base, size: 0x1000, address_space: ADDR_FBMEM, cache_attrib: 1 };
+        let inputs = ChannelAllocInputs {
+            chid: 13,
+            instance: mem(0x10_0000),
+            ramfc: MemDescParams { size: 0x200, ..mem(0x10_0000) },
+            userd: mem(0x20_0000),
+            mthdbuf: mem(0x30_0000),
+            error_notifier: Some(MemDescParams { address_space: ADDR_SYSMEM, ..mem(0x4000) }),
+            privilege: 0,
+            process_id: 77,
+        };
+        let mut out = [0xeeu8; CHANNEL_ALLOC_PARAMS_620];
+        encode_channel_alloc_620(&mut out, &request, &inputs).unwrap();
+        assert_eq!(rd_u32(&out, 0), 0x5c00_0018);
+        assert_eq!(rd_u32(&out, 4), 0);
+        assert_eq!(rd_u64(&out, 8), 0x2_0020_0000);
+        // USERD index 13 % 8 = 5, page 13 / 8 = 1, page fixed, index not fixed; other bits kept.
+        assert_eq!(rd_u32(&out, 20), 1 << 1 | 5 << 8 | 1 << 12 | 1 << 21);
+        assert_eq!(rd_u32(&out, 36), 0x5c00_0014);
+        assert_eq!(rd_u64(&out, 72), 0x2000);
+        assert_eq!(rd_u64(&out, 152), 0x10_0000);
+        assert_eq!(rd_u64(&out, 200 + 8), 0x200);
+        assert_eq!(rd_u64(&out, 224), 0x30_0000);
+        assert_eq!(rd_u32(&out, 252), 3 << 2 | 1 << 4);
+        assert_eq!(rd_u64(&out, 256), 0x4000);
+        assert_eq!(rd_u32(&out, 256 + 16), ADDR_SYSMEM);
+        assert_eq!(rd_u32(&out, 304), 77);
+        assert_eq!(rd_u32(&out, 368), 0);
+        assert!(encode_channel_alloc_620(&mut out, &request[..100], &inputs).is_err());
+    }
+
+    #[test]
+    fn promote_fault_method_buffers_layout() {
+        let mem = |base| MemDescParams { base, size: 0x2000, address_space: ADDR_FBMEM, cache_attrib: 0 };
+        let params = promote_fault_method_buffers_params(&[mem(0x1000), mem(0x5000)]);
+        assert_eq!(rd_u64(&params, 0), 0x1000);
+        assert_eq!(rd_u64(&params, 16), 1);
+        assert_eq!(rd_u32(&params, 24), ADDR_FBMEM);
+        assert_eq!(rd_u64(&params, 32), 0x5000);
+        assert_eq!(rd_u32(&params, 80), 2);
+    }
+
+    #[test]
+    fn set_page_directory_matches_620_rpc_layout() {
+        let params = set_page_directory_params_620(0x1_2345_6000, 512, true, 0xcafe);
+        assert_eq!(rd_u64(&params, 0), 0x1_2345_6000);
+        // A 512-entry root would put the VA limit past bit 48.
+        assert_eq!(rd_u32(&params, 8), 4);
+        // SYSMEM_COH aperture, ALL_CHANNELS.
+        assert_eq!(rd_u32(&params, 12), 9);
+        assert_eq!(rd_u32(&params, 16), 0xcafe);
+        assert_eq!(rd_u32(&params, 20), 0);
+        assert_eq!(rd_u32(&params, 24), 1);
+        assert_eq!(rd_u32(&params, 28), u32::MAX);
+        let vidmem = set_page_directory_params_620(0, 2, false, 0);
+        assert_eq!((rd_u32(&vidmem, 8), rd_u32(&vidmem, 12)), (2, 8));
+
+        let mut payload = [0xeeu8; SET_PAGE_DIRECTORY_PAYLOAD_BYTES];
+        encode_set_page_directory_620(&mut payload, 0x1234, 0x5678, &params);
+        assert_eq!(rd_u32(&payload, 0), 0x1234);
+        assert_eq!(rd_u32(&payload, 4), 0x5678);
+        assert_eq!(rd_u32(&payload, 8), u32::MAX);
+        assert_eq!(rd_u32(&payload, 12), 0);
+        assert_eq!(&payload[16..], &params);
+        assert_eq!(func::SET_PAGE_DIRECTORY, 54);
+    }
 
     #[test]
     fn rpc_header_matches_nv054965rm_layout() {

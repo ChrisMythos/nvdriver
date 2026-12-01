@@ -16,6 +16,7 @@
 #include <linux/kref.h>
 #include <linux/dma-mapping.h>
 #include <linux/pm_runtime.h>
+#include <linux/sched.h>
 #endif
 #include "pci_adapter.h"
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
@@ -84,6 +85,40 @@ int nv_rs_pci_bar0_info(struct nv_rs_pci *p,u64 *mapped,u64 *physical,u64 *bytes
     return 0;
 }
 #ifndef NV_RS_PCI_HOST_FIXTURE
+int nv_rs_pci_gsp_info(struct nv_rs_pci *p, struct nv_rs_pci_gsp_info *info)
+{
+    struct pci_dev *pdev;
+    u16 control;
+    int error = 0;
+
+    if (!p || !info)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) {
+        mutex_unlock(&p->access);
+        return -ENODEV;
+    }
+    pdev = p->pdev;
+    info->bars[0] = pci_resource_start(pdev, 0);
+    info->bars[1] = pci_resource_start(pdev, 1);
+    info->bars[2] = pci_resource_start(pdev, 3);
+    info->pci_identity[0] = ((u32)pdev->device << 16) | pdev->vendor;
+    info->pci_identity[1] = ((u32)pdev->subsystem_device << 16) | pdev->subsystem_vendor;
+    info->pci_identity[2] = pdev->revision;
+    info->host_page_bytes = PAGE_SIZE;
+    info->max_user_va = TASK_SIZE;
+    info->pcie_device_control2 = 0;
+    info->pcie_link_cap = 0;
+    if (pci_is_pcie(pdev)) {
+        if (pcie_capability_read_word(pdev, PCI_EXP_DEVCTL2, &control) ||
+            pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &info->pcie_link_cap))
+            error = -EIO;
+        else
+            info->pcie_device_control2 = control;
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
 /* Temporary access reference for a sleepable adapter operation. The caller
  * pins this PCI owner and drains its operation before removal. A PCI resume
  * may sleep, so it runs outside the BAR-access mutex. */
@@ -285,6 +320,52 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     mutex_unlock(&p->access);
     return error;
 }
+#ifndef NV_RS_PCI_HOST_FIXTURE
+int nv_rs_pci_quiesce_dma(struct nv_rs_pci *p)
+{
+    struct pci_dev *pdev;
+    u16 command, dev_status;
+    int error = 0;
+
+    if (!p)
+        return -EINVAL;
+
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) {
+        error = -ENODEV;
+        goto out;
+    }
+
+    pdev = p->pdev;
+    pci_clear_master(pdev);
+    if (pci_read_config_word(pdev, PCI_COMMAND, &command) != PCIBIOS_SUCCESSFUL ||
+        command == U16_MAX || (command & PCI_COMMAND_MASTER)) {
+        error = -EIO;
+        goto out;
+    }
+    if (!pci_wait_for_pending_transaction(pdev)) {
+        error = -ETIMEDOUT;
+        goto out;
+    }
+    if (pci_is_pcie(pdev)) {
+        if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &dev_status) ||
+            dev_status == U16_MAX) {
+            error = -EIO;
+            goto out;
+        }
+        if (dev_status & PCI_EXP_DEVSTA_TRPND) {
+            error = -ETIMEDOUT;
+            goto out;
+        }
+    }
+    if (nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+
+out:
+    mutex_unlock(&p->access);
+    return error;
+}
+#endif
 int nv_rs_pci_function_present(struct nv_rs_pci *p, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present)
 {

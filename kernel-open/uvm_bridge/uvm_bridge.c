@@ -1308,21 +1308,21 @@ NV_STATUS nvUvmInterfaceGetExternalAllocPhysAddrs(uvmGpuAddressSpaceHandle vaSpa
 						  NvHandle hDupedMemory,
 						  NvU64 offset,
 						  NvU64 size,
-						  UvmGpuExternalPhysAddrInfo *gpuExternalPhysAddrInfo)
+						  UvmGpuExternalPhysAddrInfo *gpuExternalPhysAddrsInfo)
 {
 	u64 num_written = 0, num_remaining = 0;
 	NV_STATUS st;
 
-	if (!gpuExternalPhysAddrInfo)
+	if (!gpuExternalPhysAddrsInfo)
 		return NV_ERR_INVALID_ARGUMENT;
 	st = nv_rs_uvm_iface_get_external_alloc_phys_addrs(h2u(vaSpace), hDupedMemory, offset, size,
-							   gpuExternalPhysAddrInfo->mappingPageSize,
-							   gpuExternalPhysAddrInfo->physAddrBuffer,
-							   gpuExternalPhysAddrInfo->physAddrBufferSize,
+							   gpuExternalPhysAddrsInfo->mappingPageSize,
+							   gpuExternalPhysAddrsInfo->physAddrBuffer,
+							   gpuExternalPhysAddrsInfo->physAddrBufferSize,
 							   &num_written, &num_remaining);
 	if (st == NV_OK) {
-		gpuExternalPhysAddrInfo->numWrittenPhysAddrs = num_written;
-		gpuExternalPhysAddrInfo->numRemainingPhysAddrs = num_remaining;
+		gpuExternalPhysAddrsInfo->numWrittenPhysAddrs = num_written;
+		gpuExternalPhysAddrsInfo->numRemainingPhysAddrs = num_remaining;
 	}
 	return st;
 }
@@ -1664,10 +1664,6 @@ NV_STATUS nvUvmInterfaceCslLogEncryption(UvmCslContext *uvmCslContext,
 EXPORT_SYMBOL(nvUvmInterfaceCslLogEncryption);
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
-/* Stock 580.178.04+ exports nv_vma_start_write() from nvidia.ko when the kernel's
- * __vma_start_write() is GPL-only (Linux 6.19+/7.0). Both stock nvidia-uvm.ko
- * and stock nvidia-drm.ko import it. Exported here once so uvm_bridge and
- * modeset_bridge can stay loaded together without duplicate symbols. */
 void nv_vma_start_write(struct vm_area_struct *vma)
 {
 	vma_start_write(vma);

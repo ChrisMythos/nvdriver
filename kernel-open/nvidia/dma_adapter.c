@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0
 #ifdef NV_RS_DMA_HOST_FIXTURE
 #include "dma_mock.h"
 #else
@@ -14,17 +14,11 @@
 #include "pci_adapter.h"
 #endif
 #include "dma_adapter.h"
-#define NV_RS_DMA_SLOTS 64
-/*
- * Per-allocation ceiling. No GSP boot request needs one huge coherent buffer: the
- * `kgspCreateRadix3` page tables are a separate 69,632-byte allocation for the
- * 580.178.04 TU10x container and the 30,469,792-byte `.fwimage` is requested in
- * 2 MiB runs whose addresses fill the level-2 PTEs, so the largest single request
- * on that path is one 2 MiB run. The cap is kept as a general upper sanity bound
- * for every caller of this adapter; the real limits remain the device DMA mask and
- * host fragmentation, which can still fail a request with -ENOMEM.
+/* R620 keeps two Radix3 allocations live, each with up to 128 segments.
+ * The remaining slots cover the roots, signature, boot and queue buffers.
  */
-#define NV_RS_DMA_MAX_BYTES (64UL * 1024 * 1024)
+#define NV_RS_DMA_SLOTS (2 * 128 + 32)
+#define NV_RS_DMA_MAX_BYTES (16UL * 1024 * 1024)
 struct nv_rs_dma_slot {
     u64 token, bytes, alignment;
     size_t allocated;
@@ -72,7 +66,7 @@ int nv_rs_dma_context_create(struct nv_rs_pci *pci, unsigned int bits,
     mask = DMA_BIT_MASK(bits);
     if (mask > *dev->dma_mask || mask > dev->coherent_dma_mask)
         { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci); return -ERANGE; }
-    ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+    ctx = kvzalloc(sizeof(*ctx), GFP_KERNEL);
     if (!ctx)
         { nv_rs_pci_dma_release(pci); nv_rs_pci_put(pci); return -ENOMEM; }
     ctx->device = dev;
@@ -92,7 +86,7 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
     mutex_unlock(&ctx->lock);
     nv_rs_pci_dma_release(ctx->pci);
     nv_rs_pci_put(ctx->pci);
-    kfree(ctx);
+    kvfree(ctx);
     return 0;
 }
 int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *freed)
@@ -111,7 +105,7 @@ int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *f
     if (freed) *freed = count;
     nv_rs_pci_dma_release(ctx->pci);
     nv_rs_pci_put(ctx->pci);
-    kfree(ctx);
+    kvfree(ctx);
     return 0;
 }
 unsigned int nv_rs_dma_context_live(struct nv_rs_dma_context *ctx)
@@ -170,7 +164,7 @@ int nv_rs_dma_allocate(struct nv_rs_dma_context *ctx, u64 bytes, u64 alignment,
     for (i = 0; i < NV_RS_DMA_SLOTS && ctx->slots[i].cpu; ++i) {}
     if (i == NV_RS_DMA_SLOTS) { mutex_unlock(&ctx->lock); return -ENOSPC; }
     s = &ctx->slots[i];
-    s->cpu = dma_alloc_coherent(ctx->device, allocated, &s->dma, GFP_KERNEL);
+    s->cpu = dma_alloc_coherent(ctx->device, allocated, &s->dma, GFP_KERNEL | __GFP_RETRY_MAYFAIL);
     if (!s->cpu) { mutex_unlock(&ctx->lock); return -ENOMEM; }
     if (nv_rs_pci_is_removed(ctx->pci)) {
         dma_free_coherent(ctx->device, allocated, s->cpu, s->dma);

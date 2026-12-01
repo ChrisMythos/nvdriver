@@ -5,7 +5,21 @@ These rules apply to every agent and subagent working in this directory. Put the
 ## Docs pointer map
 
 - `docs/KERNEL_COMPAT.md` — kernel-version compat guards (read when a `kernel-open` build breaks on a removed kernel symbol or before adding a version guard).
+- `docs/FIRMWARE.md` — which GSP/Ada boot firmware versions each ABI loads, where they live, and how to change them (read before touching firmware paths or `rm_api`/`gsp_abi`).
+- `docs/OFFLINE_TESTING.md` — offline fuzz/property tests: `cargo test --lib fuzz_` and `cargo test --lib fake_gsp` (software GSP-RM with fault injection).
 - `docs/PARITY_AND_UNLOCKS.md` — parity/unlock status vs stock 580.178.04 (read before claiming any parity).
+
+---
+
+## Code search: codegraph + geg (tested 2026-12-01)
+
+Use them in this order; fall back to `rg` for exact strings/regex.
+
+1. **codegraph** (`codegraph query <symbol>`, `codegraph explore "<question>"`, or the `codegraph_explore` MCP tool): exact definitions, callers/callees and source in one shot. First choice when you know or can guess a symbol name. Index lives in `.codegraph/` (`codegraph init -i` once, ~15 s; `codegraph sync` after large edits). Rust files with parse errors (e.g. `tests/oracles/*.rs`) contribute nothing.
+2. **geg** (semantic, local EmbeddingGemma; binary is `~/.cargo/bin/geg`, the mise shim does not work): for "where is behaviour X" when the name is unknown. Always scope to a subtree, e.g. `geg --jsonl --code -k 5 --no-progress 'GSP init-done handshake' src/nvidia/kernel`. Run on the whole `src/nvidia` the 32-candidate shortlist can miss the right file; widen with `--candidates 128` or use `geg index src/ && geg query --code ...`. Scores are not confidence: always open the hit and confirm.
+3. Then verify against current source and, for driver logic, with REA (section 1). Neither tool replaces REA evidence.
+
+`.geg/` and `.codegraph/` are local, git-ignored indexes (they hold absolute paths and source excerpts).
 
 ---
 
@@ -26,6 +40,8 @@ We are building a clean-room Rust driver that matches the **exact behavior** of 
 1. **Plan with REA before implementing.**
    - Before writing or changing any RM control, RM class constructor/destructor, UVM ioctl, MMU/page-table format, FIFO/runlist/CCSR sequence, FECS/GPCCS/PMU/SEC2/ACR protocol, or GR context sequence, inspect the corresponding function(s) in the closed driver (`nv-kernel.o_binary`, `nvidia-uvm.ko`, `libcuda.so.580.178.04`) using the **REA MCP tools**.
    - Do **not** guess struct layouts, field offsets, bitfields, status codes, error ordering, or hardware register sequences.
+
+   - The REA MCP is not mandatory. When it is not available in a session, do the same inspection with the `leanrea` skill and the local tools it lists (`r2`, `ghidra`, `objdump`, `strings`) on the firmware and driver binaries. Mark every claim as seen (cite file:offset or symbol) or inferred, and keep it out of the `[T]`/`[O]` category.
 
 2. **Use the full REA toolset — not only Ghidra pseudocode.**
    - Combine the right REA tools for the question:

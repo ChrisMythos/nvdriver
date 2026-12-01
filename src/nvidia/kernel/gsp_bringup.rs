@@ -19,8 +19,9 @@
 //! - `_nv054844rm`: `rpcMapMemoryDma` (`MAP_MEMORY_DMA` `0x0e`)
 //! - `_nv054924rm`: `UNLOADING_GUEST_DRIVER` v1 (`0x2f`)
 use crate::{
+    clock::LinuxClock,
     dma::LinuxDma,
-    gpu::{GpuLease, LockedGpuRegisters},
+    gpu::{GpuLease, LockedGpuRegisters, SoftwareOperations, SoftwareOwner},
 };
 use core::{ffi::c_void, mem, ptr, ptr::NonNull};
 use nv_rs_abi::NvStatus;
@@ -28,21 +29,34 @@ use nv_rs_core::{
     dma::{Backend, Backing, DeviceMapping},
     gpu::{
         chip_arch::{ArchFamily, BootId},
+        fwsec_vbios::{capture_ada_fwsec, AdaFwsecDma, FwsecCommand, FwsecPrepareError, ADA_PROM_BYTES},
         gsp_boot::{
-            reset_gsp_falcon, reset_gsp_falcon_applies_to, GspFirmwareChipFamily, GspFwWprMeta,
-            GspRadix3Layout, PageRun,
+            init_ada_r620_wpr, read_ada_framebuffer_bounds, read_ada_vga_workspace, AdaBootWait,
+            AdaBootStage, AdaColdBoot, AdaNormalUnload, AdaWprFirmware,
+            AdaWprPolicy, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout,
+            LibosMemoryRegionInitArgument, LibosMemoryRegionKind, LibosMemoryRegionLoc,
         },
         gsp_image,
+        gsp_info::{R620GpuIdentity, R620PciInfo, R620StaticInfo, R620SystemInfo},
         gsp_rpc::{
-            event, func, ContinuationAssembler, DupObjectPayload, FreePayload, GspAbiVersion,
+            encode_channel_alloc_620, encode_set_page_directory_620, event, func,
+            promote_fault_method_buffers_params, set_page_directory_params_620,
+            ChannelAllocInputs, MemDescParams, ADDR_FBMEM, ADDR_SYSMEM,
+            CHANNEL_ALLOC_PARAMS_620, PROMOTE_FAULT_METHOD_BUFFERS_CMD,
+            PROMOTE_FAULT_METHOD_BUFFERS_PARAMS,
+            ContinuationAssembler, RpcHeader, DupObjectPayload, FreePayload, GspAbiVersion,
             GspPostNocatRecord, MapMemoryDmaPayload, RmAllocHeader, RmControlHeader,
             UnloadingGuestDriverPayload, ALLOC_ROOT_PAYLOAD_BYTES, DEFAULT_GSP_ABI,
             DUP_OBJECT_PAYLOAD_BYTES, FREE_PAYLOAD_BYTES, MAP_MEMORY_DMA_PAYLOAD_BYTES,
             MSG_ELEM_HEADER_BYTES, MSG_ELEM_HDR_620_NO_ENC, MSG_PAGE_BYTES, RM_ALLOC_HEADER_BYTES,
-            RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, UNLOADING_GUEST_DRIVER_V1_BYTES,
+            RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, SET_PAGE_DIRECTORY_PAYLOAD_BYTES,
+            UNLOADING_GUEST_DRIVER_V1_BYTES,
         },
         gsp_sequencer::SequencerHost,
-        gsp_transport::{self, GspBootConfig, RingIndices, PRIMARY_QUEUE_ID},
+        gsp_transport::{
+            self, GspBootConfig, R620BootQueues, R620LinkedQueues, R620QueueMemory, RingIndices,
+            PRIMARY_QUEUE_ID,
+        },
         registers::RegisterIo,
     },
 };
@@ -56,13 +70,6 @@ pub const GSP_MAX_RPC_PAYLOAD: usize = 4 * MSG_PAGE_BYTES;
 /// every packet fits in one 4 KiB ring slot and larger payloads exercise `CONTINUATION_RECORD`.
 pub const GSP_PACKET_MAX_RPC_BYTES: usize = MSG_PAGE_BYTES - MSG_ELEM_HEADER_BYTES;
 const GSP_WPR_META_DMA_BYTES: u64 = 0x1000;
-/// Size of one radix3 firmware-data run. 580.178.04 asks `memdescCreate` for
-/// `NV_MEMORY_NONCONTIGUOUS` and fills the level-2 entries from `memdescGetPhysAddrs`, so the
-/// run size is only an allocator choice: this keeps the ~30 MB `.fwimage` from ever needing a
-/// single contiguous allocation while staying far below the per-context DMA slot count.
-const GSP_RADIX3_CHUNK_BYTES: u64 = 0x20_0000;
-/// Runs needed to cover 64 MiB of firmware data at [`GSP_RADIX3_CHUNK_BYTES`].
-const GSP_RADIX3_MAX_CHUNKS: usize = 32;
 const GSP_DEFAULT_FB_SIZE: u64 = 16u64 << 30;
 const GSP_BOOT_POLL_ITERS: u32 = 100_000;
 const GSP_RPC_POLL_ITERS: u32 = 100_000;
@@ -74,6 +81,33 @@ const NOTE_GSP_FAMILY: u32 = 0x4753_0002;
 const NOTE_GSP_FW_STATUS: u32 = 0x4753_0003;
 const NOTE_GSP_SEQ_CMDS: u32 = 0x4753_0004;
 const NOTE_GSP_UNLOAD: u32 = 0x4753_0005;
+const NOTE_GSP_IMAGE_DMA: u32 = 0x4753_0006;
+const NOTE_GSP_QUEUE_DMA: u32 = 0x4753_0007;
+const NOTE_GSP_BOOT_DMA: u32 = 0x4753_0008;
+const NOTE_GSP_ADA_USABLE_FB_MB: u32 = 0x4753_0009;
+const NOTE_GSP_ADA_MMU_LOCK_START_PAGE: u32 = 0x4753_000a;
+const NOTE_GSP_ADA_VGA_WORKSPACE_PAGE: u32 = 0x4753_000b;
+const NOTE_GSP_ADA_FRTS_PAGE: u32 = 0x4753_000c;
+const NOTE_GSP_ADA_FWSEC_DMA: u32 = 0x4753_000d;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_COLD_STAGE: u32 = 0x4753_000e;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_FWSEC_TIMEOUT: u32 = 0x4753_000f;
+const NOTE_GSP_BINDATA_DMA: u32 = 0x4753_0010;
+const NOTE_GSP_UNHANDLED_KIND: u32 = 0x4753_0011;
+const NOTE_GSP_UNHANDLED_ID: u32 = 0x4753_0012;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_STATUS_HEADER: u32 = 0x4753_0020;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_STATUS_CPU: u32 = 0x4753_0025;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_STATUS_MAILBOX: u32 = 0x4753_0026;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_LIBOS_LOG: u32 = 0x4753_0028;
+// Radix3 maps each 4 KiB page independently. Keep coherent allocations below
+// the Linux DMA-direct allocator's maximum order, even without an IOMMU.
+const GSP_IMAGE_DMA_CHUNK: usize = 512 * 1024;
+const GSP_IMAGE_DMA_SEGMENTS: usize = 128;
 
 static mut GSP_ABI: GspAbiVersion = DEFAULT_GSP_ABI;
 
@@ -89,7 +123,19 @@ pub fn gsp_abi() -> GspAbiVersion {
     unsafe { *ptr::addr_of!(GSP_ABI) }
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct LinuxGspPciInfo {
+    bars: [u64; 3],
+    pci_identity: [u32; 3],
+    host_page_bytes: u32,
+    max_user_va: u64,
+    pcie_device_control2: u32,
+    pcie_link_cap: u32,
+}
+
 unsafe extern "C" {
+    fn nv_rs_pci_gsp_info(pci: *mut c_void, info: *mut LinuxGspPciInfo) -> i32;
     fn nv_rs_firmware_request(
         pci: *mut c_void,
         name: *const u8,
@@ -100,11 +146,31 @@ unsafe extern "C" {
     fn nv_rs_firmware_release(handle: *mut c_void);
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
+    fn nv_rs_clock_store_process_context() -> bool;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_quiesce_dma(pci: *mut c_void) -> i32;
+    fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_r620_ada_runtime_requested(pci: *mut c_void) -> bool;
+    fn nv_rs_gsp_no_runtime(pci: *mut c_void, family: u32, errno: i32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_rm_complete(pci: *mut c_void, rc: i32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_request_rm(pci: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize) -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gsp_event_log(pci: *mut c_void, function: u32, a: u32, b: u32, text: *const u8, length: u32);
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
     fn nv_rs_dyn_bar1_p2p() -> bool;
@@ -176,23 +242,23 @@ struct LoadedGspFirmware {
 }
 
 impl LoadedGspFirmware {
-    unsafe fn request(pci: *mut c_void, family: GspFirmwareChipFamily) -> Result<Self, i32> {
-        // One candidate per release the session's ABI is defined for: R580 has one,
-        // R620 has 620.70.06 and then 620.73.04. A host installs one of them, so the
-        // first path that loads wins; -ENOENT on a missing one is expected.
-        let mut last = -95;
-        for release in gsp_image::releases_for_abi(gsp_abi()) {
-            let Some(name) = gsp_image::firmware_filename_cstr_for_release(family, *release)
-            else {
-                continue;
-            };
+    unsafe fn request(
+        pci: *mut c_void,
+        family: GspFirmwareChipFamily,
+        abi: GspAbiVersion,
+    ) -> Result<Self, i32> {
+        let name = gsp_image::firmware_filename_cstr_for_abi(family, abi).ok_or(-95)?;
+        unsafe { Self::request_named(pci, name) }
+    }
+
+    unsafe fn request_named(pci: *mut c_void, name: &'static [u8]) -> Result<Self, i32> {
+        unsafe {
             let mut data = ptr::null();
             let mut size = 0usize;
             let mut handle = ptr::null_mut();
             let err = nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
             if err != 0 {
-                last = err;
-                continue;
+                return Err(err);
             }
             let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
             else {
@@ -201,9 +267,8 @@ impl LoadedGspFirmware {
                 }
                 return Err(-5);
             };
-            return Ok(Self { handle, data, size });
+            Ok(Self { handle, data, size })
         }
-        Err(last)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -224,19 +289,6 @@ pub(crate) struct GspWorkspace {
     cmdq: [u8; GSP_RING_BYTES],
     msgq: [u8; GSP_RING_BYTES],
     scratch: [u8; GSP_SCRATCH_BYTES],
-    payload_page: [u8; 0x1000],
-    // Boot payload buffers live on the heap so `boot_gsp_rm`'s frame stays under 1 KiB.
-    /// Page tables only; the firmware data pages are the chunks below.
-    radix3_dma: Option<DmaBuffer>,
-    /// `.fwimage` data pages, allocated as [`GSP_RADIX3_CHUNK_BYTES`] runs.
-    radix3_data: [Option<DmaBuffer>; GSP_RADIX3_MAX_CHUNKS],
-    /// Device address and length of each `radix3_data` run, for the level-2 PTEs.
-    radix3_runs: [PageRun; GSP_RADIX3_MAX_CHUNKS],
-    signature_dma: Option<DmaBuffer>,
-    crash_report_dma: Option<DmaBuffer>,
-    bootloader_dma: Option<DmaBuffer>,
-    /// `sizeOfBootloader`: the raw ucode image length, not the padded allocation.
-    bootloader_bytes: u64,
     tx_payload: [u8; GSP_MAX_RPC_PAYLOAD],
     rx_payload: [u8; GSP_MAX_RPC_PAYLOAD],
 }
@@ -291,289 +343,3023 @@ impl DmaBuffer {
     }
 }
 
-/// Releases the scattered firmware-data pages.
-#[inline(never)]
-fn release_radix3_data(chunks: &mut [Option<DmaBuffer>], dma: &mut LinuxDma) {
-    for chunk in chunks.iter_mut() {
-        if let Some(b) = chunk.take() {
-            b.release(dma);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdaStopPhase {
+    Inactive,
+    Running,
+    SuspendIssued,
+    Finishing,
+    Stopped,
+}
+
+/// Owns the R620 allocations across preflight, Ada startup, and normal stop.
+struct R620PreparedDma {
+    dma: LinuxDma,
+    dma_exposed: bool,
+    start_error: Option<i32>,
+    buffers_closed: bool,
+    linked: Option<R620LinkedQueues>,
+    identity: R620GpuIdentity,
+    stop_phase: AdaStopPhase,
+    chip_id0: u32,
+    poll_limit: u32,
+    image: R620RadixDma,
+    bindata: R620RadixDma,
+    signature: Option<DmaBuffer>,
+    queues: R620QueueDma,
+    sysmem_flush: Option<DmaBuffer>,
+    boot: Option<DmaBuffer>,
+    wpr: Option<DmaBuffer>,
+    fwsec: Option<DmaBuffer>,
+    fwsec_descriptor: Option<AdaFwsecDma>,
+    fwsec_sb: Option<(DmaBuffer, AdaFwsecDma)>,
+    scrubber: Option<(DmaBuffer, gsp_image::AdaSec2Dma)>,
+    sec2: [Option<(DmaBuffer, gsp_image::AdaSec2Dma)>; 2],
+    app_version: u32,
+    system_info: [u8; 512],
+    system_info_bytes: usize,
+}
+
+struct R620RadixDma {
+    parts: [mem::MaybeUninit<DmaBuffer>; GSP_IMAGE_DMA_SEGMENTS],
+    part_count: usize,
+    root: Option<DmaBuffer>,
+    bytes: u64,
+}
+
+impl R620RadixDma {
+    unsafe fn initialize_at(ptr: *mut Self) {
+        // Entries in parts are MaybeUninit until their allocation succeeds.
+        unsafe {
+            ptr::addr_of_mut!((*ptr).part_count).write(0);
+            ptr::addr_of_mut!((*ptr).root).write(None);
+            ptr::addr_of_mut!((*ptr).bytes).write(0);
         }
+    }
+
+    fn args(&self) -> Option<(u64, u64)> {
+        self.root.as_ref().map(|root| (root.mapping.address, self.bytes))
+    }
+
+    fn release(&mut self, dma: &mut LinuxDma) {
+        if let Some(root) = self.root.take() {
+            root.release(dma);
+        }
+        for part in &self.parts[..self.part_count] {
+            unsafe { part.assume_init_read() }.release(dma);
+        }
+        self.part_count = 0;
+        self.bytes = 0;
     }
 }
 
-/// Allocates the radix3, signature, crash-report and bootloader buffers into the heap
-/// workspace and fills them (`kgspCreateRadix3`, `_kgspCreateSignatureMemdesc`, CrashCat
-/// queue, `kgspPrepareBootBinaryImage`).
-#[inline(never)]
-fn prepare_boot_payload_dma(
-    ws: &mut GspWorkspace,
-    dma: &mut LinuxDma,
-    fw_bytes: &[u8],
-    boot_id: nv_rs_core::gpu::chip_arch::BootId,
-) -> Result<(), i32> {
-    // The bootloader is its own ucode image (`kgspPrepareBootBinaryImage_IMPL`). 580.178.04
-    // always gets one from `kgspGetGspRmBootUcodeStorage_HAL`, and without it the RISC-V
-    // core would execute whatever happens to be at the address we hand it, so a family with
-    // no bundled image is refused here instead of booting with the command queue as ucode.
-    let Some(ucode) = nv_rs_core::gpu::gsp_ucode::bootloader_for(
-        nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::from_boot_id(&boot_id),
-    ) else {
-        return Err(-95);
-    };
-    let sizes = gsp_transport::boot_payload_sizes(fw_bytes, boot_id, false, gsp_abi())
-        .map_err(status_errno)?;
-    let layout = GspRadix3Layout::compute(sizes.fwimage_bytes).ok_or(-22)?;
-    // Page tables stay one small contiguous allocation; only the firmware data pages are
-    // scattered, and the level-2 entries carry each page's real address.
-    let radix3 = DmaBuffer::allocate(dma, layout.pt_bytes)?;
-    // The run list lives in the heap workspace: 32 entries on this frame would blow the
-    // 1 KiB budget, and moving an array of them lowers to `memcpy`, which the module gate
-    // rejects.
-    for chunk in ws.radix3_data.iter_mut() {
-        *chunk = None;
+static R620_OWNER_OPS: SoftwareOperations = SoftwareOperations {
+    close_children: close_r620_children,
+    finish: finish_r620_owner,
+};
+
+unsafe fn close_r620_children(allocation: NonNull<c_void>) -> Result<(), i32> {
+    unsafe { allocation.cast::<R620PreparedDma>().as_mut() }.close_buffers()
+}
+
+unsafe fn finish_r620_owner(allocation: NonNull<c_void>) -> Result<(), i32> {
+    let raw = allocation.cast::<R620PreparedDma>();
+    if !unsafe { raw.as_ref() }.buffers_closed {
+        return Err(-16);
     }
-    let mut run_count = 0usize;
-    let mut remaining = layout.num_pages * 0x1000;
-    while remaining != 0 {
-        if run_count == GSP_RADIX3_MAX_CHUNKS {
-            release_radix3_data(&mut ws.radix3_data, dma);
-            radix3.release(dma);
-            return Err(-12);
-        }
-        let bytes = remaining.min(GSP_RADIX3_CHUNK_BYTES);
-        let chunk = match DmaBuffer::allocate(dma, bytes) {
-            Ok(b) => b,
-            Err(e) => {
-                release_radix3_data(&mut ws.radix3_data, dma);
-                radix3.release(dma);
-                return Err(e);
-            }
-        };
-        ws.radix3_runs[run_count] = PageRun::new(chunk.mapping.address, bytes);
-        ws.radix3_data[run_count] = Some(chunk);
-        run_count += 1;
-        remaining -= bytes;
+    if !unsafe { nv_rs_clock_store_process_context() } {
+        return Err(-11);
     }
-    let signature = match DmaBuffer::allocate(dma, sizes.signature_alloc_bytes) {
-        Ok(b) => b,
-        Err(e) => {
-            release_radix3_data(&mut ws.radix3_data, dma);
-            radix3.release(dma);
-            return Err(e);
-        }
-    };
-    let crash_report = match DmaBuffer::allocate(dma, gsp_transport::GSP_CRASH_REPORT_BYTES) {
-        Ok(b) => b,
-        Err(e) => {
-            signature.release(dma);
-            release_radix3_data(&mut ws.radix3_data, dma);
-            radix3.release(dma);
-            return Err(e);
-        }
-    };
-
-    // The bootloader is never a section of the firmware container and never a queue alias.
-    let bootloader_alloc_bytes = (ucode.image.len() as u64 + 0xfff) & !0xfff;
-    let bootloader = match DmaBuffer::allocate(dma, bootloader_alloc_bytes) {
-        Ok(b) => b,
-        Err(e) => {
-            crash_report.release(dma);
-            signature.release(dma);
-            release_radix3_data(&mut ws.radix3_data, dma);
-            radix3.release(dma);
-            return Err(e);
-        }
-    };
-
-    let radix3_addr = radix3.mapping.address;
-    let res = gsp_transport::write_boot_payloads(
-        fw_bytes,
-        boot_id,
-        false,
-        gsp_abi(),
-        radix3_addr,
-        &ws.radix3_runs[..run_count],
-        &mut ws.payload_page,
-        &mut KernelPayloadSink {
-            dma,
-            radix3: &radix3,
-            radix3_chunks: &ws.radix3_data,
-            radix3_runs: &ws.radix3_runs[..run_count],
-            signature: &signature,
-            crash_report: &crash_report,
-            bootloader: &bootloader,
-        },
-        Some(ucode),
-    )
-    .map_err(status_errno)
-    .and_then(|_| dma.flush_backing(&radix3.backing).map_err(|e| e.0))
-    .and_then(|_| dma.flush_backing(&signature.backing).map_err(|e| e.0))
-    .and_then(|_| dma.flush_backing(&crash_report.backing).map_err(|e| e.0));
-
-    // Every data chunk received part of the image, so each one needs its own write-back.
-    let res = if res.is_ok() {
-        let mut flushed: Result<(), i32> = Ok(());
-        for chunk in ws.radix3_data.iter().flatten() {
-            if let Err(e) = dma.flush_backing(&chunk.backing) {
-                flushed = Err(e.0);
-                break;
-            }
-        }
-        flushed
-    } else {
-        res
-    };
-
-    let res = match res {
-        Ok(()) => dma.flush_backing(&bootloader.backing).map_err(|e| e.0),
-        Err(e) => Err(e),
-    };
-
-    if let Err(e) = res {
-        bootloader.release(dma);
-        crash_report.release(dma);
-        signature.release(dma);
-        release_radix3_data(&mut ws.radix3_data, dma);
-        radix3.release(dma);
-        return Err(e);
+    unsafe {
+        ptr::drop_in_place(raw.as_ptr());
+        let _ = nv_rs_clock_store_free(allocation.as_ptr());
     }
-
-    ws.radix3_dma = Some(radix3);
-    ws.signature_dma = Some(signature);
-    ws.crash_report_dma = Some(crash_report);
-    ws.bootloader_dma = Some(bootloader);
-    // `sizeOfBootloader` is `pKernelGsp->gspRmBootUcodeSize`: the image length, not the
-    // page-aligned allocation `kgspPrepareBootBinaryImage_IMPL` maps it into.
-    ws.bootloader_bytes = ucode.image.len() as u64;
     Ok(())
 }
 
-/// Addresses of the four boot payload buffers: radix3 page tables, signature, crash-report
-/// queue, and the bootloader image with its `sizeOfBootloader`. Every one is mandatory once
-/// `prepare_boot_payload_dma` succeeds, and a zero device address is a valid mapping, so
-/// absence is reported by the `Option` itself rather than by an address test.
-#[inline(never)]
-fn payload_boot_dma(ws: &mut GspWorkspace) -> Result<(u64, u64, u64, (u64, u64)), i32> {
-    match (
-        ws.radix3_dma.as_ref(),
-        ws.signature_dma.as_ref(),
-        ws.crash_report_dma.as_ref(),
-        ws.bootloader_dma.as_ref(),
-    ) {
-        (Some(r), Some(s), Some(c), Some(b)) => Ok((
-            r.mapping.address,
-            s.mapping.address,
-            c.mapping.address,
-            (b.mapping.address, ws.bootloader_bytes),
-        )),
-        _ => Err(-12),
+impl R620PreparedDma {
+    fn allocate(pci: *mut c_void) -> Result<NonNull<Self>, i32> {
+        let raw = NonNull::new(
+            unsafe { nv_rs_clock_store_alloc(mem::size_of::<Self>()) }.cast::<Self>(),
+        )
+        .ok_or(-12)?;
+        let dma = match unsafe { LinuxDma::from_owned_pci(pci, 32) } {
+            Ok(dma) => dma,
+            Err(err) => {
+                let _ = unsafe { nv_rs_clock_store_free(raw.as_ptr().cast()) };
+                return Err(err.0);
+            }
+        };
+        let p = raw.as_ptr();
+        // Initialize in place to keep the ownership record off the kernel stack.
+        unsafe {
+            ptr::addr_of_mut!((*p).dma).write(dma);
+            ptr::addr_of_mut!((*p).dma_exposed).write(false);
+            ptr::addr_of_mut!((*p).start_error).write(None);
+            ptr::addr_of_mut!((*p).buffers_closed).write(false);
+            ptr::addr_of_mut!((*p).linked).write(None);
+            ptr::addr_of_mut!((*p).identity).write(R620GpuIdentity::empty());
+            ptr::addr_of_mut!((*p).stop_phase).write(AdaStopPhase::Inactive);
+            ptr::addr_of_mut!((*p).chip_id0).write(0);
+            ptr::addr_of_mut!((*p).poll_limit).write(0);
+            R620RadixDma::initialize_at(ptr::addr_of_mut!((*p).image));
+            R620RadixDma::initialize_at(ptr::addr_of_mut!((*p).bindata));
+            ptr::addr_of_mut!((*p).signature).write(None);
+            ptr::addr_of_mut!((*p).queues.shared).write(None);
+            ptr::addr_of_mut!((*p).queues.rm_args).write(None);
+            ptr::addr_of_mut!((*p).queues.libos_args).write(None);
+            ptr::addr_of_mut!((*p).queues.state_monitor).write(None);
+            ptr::addr_of_mut!((*p).queues.notify_op).write(None);
+            let logs = ptr::addr_of_mut!((*p).queues.logs).cast::<Option<DmaBuffer>>();
+            for index in 0..ADA_LIBOS_LOGS.len() {
+                logs.add(index).write(None);
+            }
+            ptr::addr_of_mut!((*p).boot).write(None);
+            ptr::addr_of_mut!((*p).sysmem_flush).write(None);
+            ptr::addr_of_mut!((*p).wpr).write(None);
+            ptr::addr_of_mut!((*p).fwsec).write(None);
+            ptr::addr_of_mut!((*p).fwsec_descriptor).write(None);
+            ptr::addr_of_mut!((*p).fwsec_sb).write(None);
+            ptr::addr_of_mut!((*p).scrubber).write(None);
+            let sec2 = ptr::addr_of_mut!((*p).sec2).cast::<Option<(DmaBuffer, gsp_image::AdaSec2Dma)>>();
+            sec2.write(None);
+            sec2.add(1).write(None);
+            ptr::addr_of_mut!((*p).app_version).write(0);
+            // system_info is a byte array in kvzalloc storage.
+            ptr::addr_of_mut!((*p).system_info_bytes).write(0);
+        }
+        // Each Radix3 owner records which DMA parts have been allocated.
+        Ok(raw)
+    }
+
+    /// Unwind preflight while this record is still entirely CPU-owned.
+    unsafe fn close_unpublished(raw: NonNull<Self>) -> Result<(), i32> {
+        unsafe {
+            close_r620_children(raw.cast())?;
+            finish_r620_owner(raw.cast())
+        }
+    }
+
+    #[inline(never)]
+    fn close_buffers(&mut self) -> Result<(), i32> {
+        if self.dma_exposed {
+            return Err(-16);
+        }
+        if self.buffers_closed {
+            return Ok(());
+        }
+        let owner = self;
+        owner.linked = None;
+        let dma = &mut owner.dma;
+        if let Some((buffer, _)) = owner.scrubber.take() {
+            buffer.release(dma);
+        }
+        if let Some((buffer, _)) = owner.fwsec_sb.take() {
+            buffer.release(dma);
+        }
+        if let Some(buffer) = owner.fwsec.take() {
+            buffer.release(dma);
+        }
+        release_ada_sec2_booters(dma, &mut owner.sec2);
+        if let Some(wpr) = owner.wpr.take() {
+            wpr.release(dma);
+        }
+        if let Some(boot) = owner.boot.take() {
+            boot.release(dma);
+        }
+        owner.queues.release(dma);
+        if let Some(buffer) = owner.sysmem_flush.take() {
+            buffer.release(dma);
+        }
+        if let Some(signature) = owner.signature.take() {
+            signature.release(dma);
+        }
+        owner.bindata.release(dma);
+        owner.image.release(dma);
+        dma.close_in_place().map_err(|err| err.0)?;
+        owner.buffers_closed = true;
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn start_ada<'out>(
+        &mut self,
+        io: &mut impl RegisterIo,
+        frame: &'out mut [u8],
+        chip_id0: u32,
+        poll_limit: u32,
+        init_sequence: u64,
+        enable_dma: impl FnOnce() -> Result<(), NvStatus>,
+        retry: impl Fn(AdaBootWait) -> bool,
+        progress: impl FnMut(AdaBootStage),
+        unhandled: impl FnMut(u32, u32),
+    ) -> Result<R620StaticInfo<'out>, i32> {
+        if self.dma_exposed || self.buffers_closed {
+            return Err(-16);
+        }
+        let system_info = self.system_info.get(..self.system_info_bytes).ok_or(-22)?;
+        if system_info.is_empty() || !system_info.len().is_multiple_of(8)
+            || frame.len() < 16 * MSG_PAGE_BYTES
+        {
+            return Err(-22);
+        }
+        let boot = AdaColdBoot {
+            scrubber: Some(&self.scrubber.as_ref().ok_or(-5)?.1),
+            fwsec: self.fwsec_descriptor.as_ref().ok_or(-5)?,
+            booter: &self.sec2[0].as_ref().ok_or(-5)?.1,
+            wpr_meta_dma: self.wpr.as_ref().ok_or(-5)?.mapping.address,
+            libos_args_dma: self.queues.libos_args.as_ref().ok_or(-5)?.mapping.address,
+            sysmem_flush_dma: self.sysmem_flush.as_ref().ok_or(-5)?.mapping.address,
+            chip_id0, app_version: self.app_version, poll_limit, init_sequence,
+        };
+        let mut memory = LinuxR620Queue {
+            dma: &mut self.dma,
+            buffer: self.queues.shared.as_ref().ok_or(-5)?,
+        };
+        let boot_result = boot.execute(io, &mut memory, frame, system_info, || {
+                self.dma_exposed = true;
+                enable_dma()
+            }, retry, progress, unhandled);
+        let (queues, info) = match boot_result {
+            Ok(result) => result,
+            Err(status) => {
+                let error = status_errno(status);
+                if self.dma_exposed {
+                    self.start_error = Some(error);
+                }
+                return Err(error);
+            }
+        };
+        self.linked = Some(queues);
+        self.identity.set_static_info(&info);
+        self.chip_id0 = chip_id0;
+        self.poll_limit = poll_limit;
+        self.stop_phase = AdaStopPhase::Running;
+        Ok(info)
+    }
+
+    #[inline(never)]
+    fn stop_ada<R: RegisterIo>(
+        &mut self,
+        io: &mut R,
+        frame: &mut [u8],
+        sequence: u64,
+        mut service_pending: impl FnMut(
+            &mut R, &mut R620LinkedQueues, &mut LinuxR620Queue<'_>, &mut [u8],
+        ) -> Result<(), NvStatus>,
+        mut retry: impl FnMut() -> bool,
+    ) -> Result<(), i32> {
+        match self.stop_phase {
+            AdaStopPhase::Stopped => return Ok(()),
+            // A failed startup has no linked queue. A failed reset may have
+            // replaced the suspend mailbox with Falcon data. Retain either.
+            AdaStopPhase::Inactive | AdaStopPhase::Finishing => return Err(-16),
+            AdaStopPhase::Running | AdaStopPhase::SuspendIssued => {}
+        }
+        let unload = AdaNormalUnload {
+            fwsec_sb: &self.fwsec_sb.as_ref().ok_or(-5)?.1,
+            booter_unload: &self.sec2[1].as_ref().ok_or(-5)?.1,
+            chip_id0: self.chip_id0,
+            poll_limit: self.poll_limit,
+        };
+        let mut memory = LinuxR620Queue {
+            dma: &mut self.dma,
+            buffer: self.queues.shared.as_ref().ok_or(-5)?,
+        };
+        let queues = self.linked.as_mut().ok_or(-5)?;
+        if self.stop_phase == AdaStopPhase::Running {
+            queues.submit_normal_suspend(
+                io, &mut memory, frame, sequence,
+                || self.stop_phase = AdaStopPhase::SuspendIssued,
+                &mut retry,
+            ).map_err(status_errno)?;
+        }
+        AdaNormalUnload::wait_for_suspend(io, |io| {
+            service_pending(io, queues, &mut memory, frame)?;
+            Ok(retry())
+        }).map_err(status_errno)?;
+        self.stop_phase = AdaStopPhase::Finishing;
+        unload.finish_suspended(io, retry).map_err(status_errno)?;
+        self.stop_phase = AdaStopPhase::Stopped;
+        Ok(())
+    }
+
+    /// The firmware has completed normal stop. Keep mappings pinned until
+    /// the PCI adapter confirms that the device can no longer initiate DMA.
+    fn confirm_stopped_dma(&mut self, quiesce_pci: impl FnOnce() -> Result<(), i32>) -> Result<(), i32> {
+        if self.stop_phase != AdaStopPhase::Stopped {
+            return Err(-16);
+        }
+        if self.dma_exposed {
+            quiesce_pci()?;
+            self.dma_exposed = false;
+        }
+        Ok(())
     }
 }
 
-/// Stops the GSP RISC-V core before its boot payload DMA goes back to the allocator.
-///
-/// `reset_gsp_falcon` is `kflcnReset_TU102`, the sequence `kgspTeardown_TU102` reaches
-/// through `kflcnReset_HAL` (`kflcnPreResetWait_GA102`, `kgspResetHw_TU102` then
-/// `kflcnWaitForResetToFinish_TU102`), so `true` means the pre-reset handshake, the
-/// `ENGINE.RESET` toggle and the IMEM/DMEM scrubbers all completed before the caller
-/// frees these buffers. Keeping the register lease and its `Result` out of line leaves
-/// `boot_gsp_rm`'s frame under its 1,024-byte budget.
-///
-/// Families whose `kflcnResetHw` we have not implemented (`kgspResetHw_GH100`,
-/// `kgspResetHw_GB100` wait on `ENGINE.RESET_STATUS` instead of just the propagation
-/// reads) report `false`, so their buffers stay allocated rather than being freed on a
-/// reset that does not prove the engine stopped.
+/// Reads only the targeted GPU's identity under its lifecycle lock.
 #[inline(never)]
-fn stop_gsp_engine(lease: &GpuLease, family: ArchFamily) -> bool {
-    if !reset_gsp_falcon_applies_to(family) {
+pub(crate) fn copy_r620_gpu_identity(pci: *mut c_void, gpu_id: u32, out: &mut R620GpuIdentity) {
+    out.clear();
+    #[cfg(not(nv_rs_edu_guest))]
+    if gsp_abi() != GspAbiVersion::R620 {
+        return;
+    }
+    let Ok(lease) = (unsafe { crate::gpu_registry::acquire_pci(pci) }) else {
+        return;
+    };
+    if !lease.pci_identity().is_ok_and(|identity| identity.gpu_id() == gpu_id) {
+        return;
+    }
+    let Ok(boot) = lease.boot() else { return; };
+    if BootId::from_pmc_boot(boot.boot0, boot.boot42).arch_family() != Some(ArchFamily::Ada) {
+        return;
+    }
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        return;
+    };
+    let Ok(raw) = (unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }) else {
+        return;
+    };
+    let owner = unsafe { raw.cast::<R620PreparedDma>().as_ref() };
+    if owner.stop_phase == AdaStopPhase::Running {
+        out.copy_from(&owner.identity);
+        out.boot42 = Some(boot.boot42);
+    }
+}
+
+/// OSTIME correlation for a physical-function Ada session that is still
+/// running. Pin that GPU and hold its operation lock for the full sample set.
+#[inline(never)]
+pub(crate) fn r620_ada_os_time_samples(gpu_id: u32, samples: &mut [[u8; 16]]) -> Result<(), NvStatus> {
+    use nv_rs_core::{gpu::timer::read_ada_pf_time_ns, rmapi::status};
+
+    let lease = unsafe { crate::gpu_registry::acquire_gpu_id(gpu_id) }.map_err(|_| status::GPU_IS_LOST)?;
+    let identity = lease.pci_identity().map_err(|_| status::GPU_IS_LOST)?;
+    let boot = lease.boot().map_err(|_| status::GPU_IS_LOST)?;
+    if identity.is_virtfn
+        || BootId::from_pmc_boot(boot.boot0, boot.boot42).arch_family() != Some(ArchFamily::Ada)
+    {
+        return Err(status::NOT_SUPPORTED);
+    }
+    let mut guard = unsafe { lease.lock_register_io() }.map_err(|_| status::GPU_IS_LOST)?;
+    let raw = unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }
+        .map_err(|_| status::NOT_READY)?;
+    if unsafe { raw.cast::<R620PreparedDma>().as_ref() }.stop_phase != AdaStopPhase::Running {
+        return Err(status::NOT_READY);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let mut guest_registers = GuestAdaTimer;
+    #[cfg(nv_rs_edu_guest)]
+    let registers = &mut guest_registers;
+    #[cfg(not(nv_rs_edu_guest))]
+    let registers = &mut guard;
+    for sample in samples {
+        let cpu = LinuxClock.system_time();
+        let cpu_us = u64::from(cpu.seconds) * 1_000_000 + u64::from(cpu.microseconds);
+        sample[..8].copy_from_slice(&cpu_us.to_le_bytes());
+        let gpu_ns = read_ada_pf_time_ns(registers)?;
+        sample[8..].copy_from_slice(&gpu_ns.to_le_bytes());
+    }
+    Ok(())
+}
+
+#[cfg(nv_rs_edu_guest)]
+struct GuestAdaTimer;
+
+#[cfg(nv_rs_edu_guest)]
+impl RegisterIo for GuestAdaTimer {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        use nv_rs_core::gpu::timer::{ADA_PF_TIME_HI, ADA_PF_TIME_LO};
+
+        let time = LinuxClock.system_time();
+        let ns = u64::from(time.seconds) * 1_000_000_000 + u64::from(time.microseconds) * 1000;
+        match offset {
+            ADA_PF_TIME_HI => Ok((ns >> 32) as u32),
+            ADA_PF_TIME_LO => Ok(ns as u32 & !31),
+            _ => Err(NvStatus::INVALID_ARGUMENT),
+        }
+    }
+
+    fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+        Err(NvStatus::NOT_SUPPORTED)
+    }
+}
+
+/// Retires a stopped runtime under the same per-GPU lock used to publish it.
+#[inline(never)]
+fn retire_stopped_r620(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    let mut raw = unsafe { lease.software_allocation(guard, &R620_OWNER_OPS) }?
+        .cast::<R620PreparedDma>();
+    let owner = unsafe { raw.as_mut() };
+    owner.confirm_stopped_dma(|| {
+        let status = unsafe { nv_rs_pci_quiesce_dma(lease.pci_token()) };
+        if status == 0 { Ok(()) } else { Err(status) }
+    })?;
+    unsafe { lease.close_software(guard, &R620_OWNER_OPS) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const R620_FRAME_BYTES: usize = 128 * 1024;
+
+#[cfg(not(nv_rs_edu_guest))]
+struct R620Frame(NonNull<u8>);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl R620Frame {
+    fn allocate() -> Result<Self, i32> {
+        NonNull::new(unsafe { nv_rs_clock_store_alloc(R620_FRAME_BYTES) }.cast::<u8>())
+            .map(Self).ok_or(-12)
+    }
+
+    fn as_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.0.as_ptr(), R620_FRAME_BYTES) }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for R620Frame {
+    fn drop(&mut self) {
+        let _ = unsafe { nv_rs_clock_store_free(self.0.as_ptr().cast()) };
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_poll_before(start_ns: u64) -> bool {
+    // Linux process-context waits are bounded independently of the Falcon
+    // register-poll limit. This is a host deadline for the experimental path.
+    unsafe { nv_rs_os_busy_us(10) };
+    LinuxClock.monotonic_ns().saturating_sub(start_ns) < 4_000_000_000
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_ada_boot_retry(
+    pci: *mut c_void,
+    start_ns: u64,
+    pre_reset_window: &core::cell::Cell<Option<(AdaBootWait, u64)>>,
+    wait: AdaBootWait,
+) -> bool {
+    match wait {
+        AdaBootWait::Sec2ScrubberPreReset
+        | AdaBootWait::GspFalconPreReset
+        | AdaBootWait::GspRiscvPreReset
+        | AdaBootWait::Sec2PreReset => {
+            // kflcnPreResetWait_GA102 uses an independent 150 us silicon
+            // timeout and continues with the reset if RESET_READY stays low.
+            let now = LinuxClock.monotonic_ns();
+            let start = match pre_reset_window.get() {
+                Some((previous, start)) if previous == wait => start,
+                _ => {
+                    pre_reset_window.set(Some((wait, now)));
+                    now
+                }
+            };
+            core::hint::spin_loop();
+            now.saturating_sub(start) < 150_000
+        }
+        AdaBootWait::FwsecDma | AdaBootWait::FwsecHalt => {
+            // R620's default bare-metal Linux RM timeout is 1,800,000 us.
+            // Both DMA and Falcon halt use the same elapsed startup budget.
+            if LinuxClock.monotonic_ns().saturating_sub(start_ns) < 1_800_000_000 {
+                core::hint::spin_loop();
+                return true;
+            }
+            let phase = if wait == AdaBootWait::FwsecDma { 1 } else { 2 };
+            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_FWSEC_TIMEOUT, phase) };
+            false
+        }
+        _ => r620_poll_before(start_ns),
+    }
+}
+
+/// Opt-out Ada SM Speed-Select unlock; must run before GSP locks the feature PLM.
+fn apply_ada_tensor_unlock(pci: *mut c_void, guard: &mut LockedGpuRegisters) {
+    if !unsafe { nv_rs_unlock_ada_tensor() } {
+        return;
+    }
+    use nv_rs_core::gpu::ada_tensor_unlock::{try_unlock_ada_tensor, AdaUnlockStatus};
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    match try_unlock_ada_tensor(guard) {
+        AdaUnlockStatus::Unlocked { ss0_after, ss1_after, .. } => unsafe {
+            nv_rs_ada_tensor_unlock_log(gpu_id, 1, 0, ss0_after, ss1_after);
+        },
+        AdaUnlockStatus::AlreadyUnlocked => unsafe { nv_rs_ada_tensor_unlock_log(gpu_id, 2, 0, 0, 0) },
+        AdaUnlockStatus::PlmLocked { plm } => unsafe { nv_rs_ada_tensor_unlock_log(gpu_id, 3, plm, 0, 0) },
+        AdaUnlockStatus::UnsupportedArch { arch } => unsafe { nv_rs_ada_tensor_unlock_log(gpu_id, 4, arch, 0, 0) },
+        AdaUnlockStatus::BusError => unsafe { nv_rs_ada_tensor_unlock_log(gpu_id, 5, 0, 0, 0) },
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn run_r620_ada_runtime(
+    lease: &GpuLease,
+    mut guard: LockedGpuRegisters,
+    frame: &mut [u8],
+    chip_id0: u32,
+) -> Result<(), i32> {
+    let pci = lease.pci_token();
+    apply_ada_tensor_unlock(pci, &mut guard);
+    let mut raw = unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }?
+        .cast::<R620PreparedDma>();
+    let owner = unsafe { raw.as_mut() };
+    let start_ns = LinuxClock.monotonic_ns();
+    let pre_reset_window = core::cell::Cell::new(None);
+    let last_stage = core::cell::Cell::new(None);
+    let result = owner.start_ada(
+        &mut guard, frame, chip_id0, GSP_BOOT_POLL_ITERS, 0,
+        || match unsafe { nv_rs_pci_bus_master(pci, true) } {
+            0 => Ok(()),
+            _ => Err(NvStatus(0xffff)),
+        },
+        |wait| r620_ada_boot_retry(pci, start_ns, &pre_reset_window, wait),
+        |stage| {
+            last_stage.set(Some(stage));
+            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_COLD_STAGE, stage as u32) };
+        },
+        |kind, id| unsafe {
+            nv_rs_bringup_note(pci, NOTE_GSP_UNHANDLED_KIND, kind);
+            nv_rs_bringup_note(pci, NOTE_GSP_UNHANDLED_ID, id);
+        },
+    );
+    if let Err(error) = result {
+        if owner.dma_exposed {
+            if last_stage.get() == Some(AdaBootStage::StatusQueue) {
+                report_r620_status_queue(pci, &mut guard, owner);
+            }
+            // A failed launch may leave engines alive. Prevent further bus
+            // mastering where possible, and keep ownership of the pages.
+            let _ = unsafe { nv_rs_pci_quiesce_dma(pci) };
+        } else {
+            let _ = unsafe { lease.close_software(&mut guard, &R620_OWNER_OPS) };
+        }
+        return Err(error);
+    }
+    unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 3) };
+    drop(guard);
+    // The runtime worker releases and reacquires the global RM API lock here.
+    // Do not hold the per-device operation mutex while clients are admitted.
+    r620_runtime_park(lease, frame, pci);
+
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    let mut raw = unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }?
+        .cast::<R620PreparedDma>();
+    let stop_ns = LinuxClock.monotonic_ns();
+    let stopped = unsafe { raw.as_mut() }.stop_ada(
+        &mut guard, frame, 1, service_r620_shutdown_status, || r620_poll_before(stop_ns),
+    );
+    let retired = stopped.and_then(|()| retire_stopped_r620(lease, &mut guard));
+    if retired.is_err() {
+        // Retain the owner on every incomplete stop. Disable further bus
+        // mastering where possible before the Linux worker leaves.
+        let _ = unsafe { nv_rs_pci_quiesce_dma(pci) };
+    }
+    unsafe { nv_rs_bringup_note(pci, NOTE_GSP_UNLOAD, retired.as_ref().err().copied().unwrap_or(0) as u32) };
+    retired
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn report_r620_status_queue(
+    pci: *mut c_void,
+    io: &mut LockedGpuRegisters,
+    owner: &mut R620PreparedDma,
+) {
+    use nv_rs_core::gpu::gsp_boot::riscv_reg;
+    if let Some(buffer) = owner.queues.shared.as_ref() {
+        let mut queue = LinuxR620Queue { dma: &mut owner.dma, buffer };
+        let mut header = [0; 32];
+        if queue.read(R620BootQueues::STATUS_OFFSET, &mut header).is_ok() {
+            for (index, word) in header.as_chunks::<4>().0[..5].iter().enumerate() {
+                unsafe {
+                    nv_rs_bringup_note(pci, NOTE_GSP_ADA_STATUS_HEADER + index as u32, u32::from_le_bytes(*word));
+                }
+            }
+        }
+    }
+    if let Ok(cpu) = io.read32(riscv_reg::NV_PRISCV_RISCV_CPUCTL) {
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_STATUS_CPU, cpu) };
+    }
+    if let Some(args) = owner.queues.libos_args.as_ref() {
+        if let Ok(mailbox) = io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX0) {
+            let waiting = mailbox == args.mapping.address as u32;
+            let suspended = mailbox & (1 << 31) != 0;
+            let inaccessible = mailbox == u32::MAX || mailbox >> 16 == 0xbadf;
+            let flags = u32::from(waiting) | (u32::from(suspended) << 1) | (u32::from(inaccessible) << 2);
+            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_STATUS_MAILBOX, flags) };
+        }
+    }
+    for (index, buffer) in owner.queues.logs.iter().enumerate() {
+        let Some(buffer) = buffer else { continue };
+        if owner.dma.sync_for_cpu(&buffer.backing, &buffer.mapping, 0, 8).is_ok() {
+            // Observe the firmware's producer cursor without reading a live
+            // record or making the host a consumer of the log ring.
+            if let Ok(put) = unsafe { owner.dma.read_shared_word(&buffer.backing, &buffer.mapping, 0) } {
+                unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_LIBOS_LOG + index as u32, put) };
+            }
+        }
+    }
+}
+
+// ---- Ada R620 client RM forwarding -------------------------------------------------------
+// The local RM server emulates part of the control surface. A call it answers
+// NOT_SUPPORTED is replayed on GSP-RM, after the client's root, device and
+// subdevice objects are mirrored there once. The runtime worker owns the queues, so
+// process context hands each request over through `nv_rs_runtime_request_rm`.
+
+#[cfg(not(nv_rs_edu_guest))]
+const RM_STATUS_NOT_SUPPORTED: u32 = 0x56;
+const RM_STATUS_INVALID_STATE: u32 = 0x40;
+const RM_STATUS_INVALID_OBJECT_HANDLE: u32 = 0x33;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_MIRROR_MAX: usize = 256;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_MIRROR_PARAMS: usize = 192;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_SCRATCH_BYTES: usize = 128 * 1024;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_ROOT_CLASS: u32 = 0x41;
+const RM_ROOT_PARAMS: usize = 108;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_REQ_CONTROL: u32 = 1;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_REQ_ALLOC: u32 = 2;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_REQ_FREE: u32 = 3;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_REQ_SET_PAGE_DIRECTORY: u32 = 4;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_RM_FWD_CONTROL: u32 = 0x4753_0030;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_RM_FWD_ALLOC: u32 = 0x4753_0031;
+
+#[cfg(not(nv_rs_edu_guest))]
+struct RmMirrorEntry {
+    used: bool,
+    mirrored: bool,
+    order: u32,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+    len: usize,
+    params: [u8; RM_MIRROR_PARAMS],
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct RmRequest {
+    kind: u32,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class_or_cmd: u32,
+    params: *mut u8,
+    params_len: usize,
+    status: u32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct RmForward {
+    pci: *mut c_void,
+    next_order: u32,
+    sequence: u32,
+    request: RmRequest,
+    entries: [RmMirrorEntry; RM_MIRROR_MAX],
+    scratch: [u8; RM_SCRATCH_BYTES],
+    mirror_params: [u8; RM_MIRROR_PARAMS],
+    usd_token: u64,
+    usd_phys: u64,
+    usd_sent: bool,
+    usd_params: [u8; 64],
+    usd_fb: [u8; 1032],
+    chan_params: [u8; CHANNEL_ALLOC_PARAMS_620],
+    chan_ctl: [u8; PROMOTE_FAULT_METHOD_BUFFERS_PARAMS],
+    tsgs: [TsgMethodBuffers; RM_TSG_MAX],
+    next_chid: u32,
+    fb_top: u64,
+    next_internal: u32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const RM_TSG_MAX: usize = 16;
+
+/// The fault method buffers CPU-RM keeps for a channel group it forwarded to GSP-RM.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct TsgMethodBuffers {
+    used: bool,
+    client: u32,
+    tsg: u32,
+    buffers: [MemDescParams; 2],
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+static mut RM_FORWARD: RmForward = RmForward {
+    pci: ptr::null_mut(),
+    next_order: 1,
+    sequence: 0x1000,
+    request: RmRequest {
+        kind: 0,
+        client: 0,
+        parent: 0,
+        object: 0,
+        class_or_cmd: 0,
+        params: ptr::null_mut(),
+        params_len: 0,
+        status: 0,
+    },
+    entries: [const {
+        RmMirrorEntry {
+            used: false,
+            mirrored: false,
+            order: 0,
+            client: 0,
+            parent: 0,
+            object: 0,
+            class: 0,
+            len: 0,
+            params: [0; RM_MIRROR_PARAMS],
+        }
+    }; RM_MIRROR_MAX],
+    scratch: [0; RM_SCRATCH_BYTES],
+    mirror_params: [0; RM_MIRROR_PARAMS],
+    usd_token: 0,
+    usd_phys: 0,
+    usd_sent: false,
+    usd_params: [0; 64],
+    usd_fb: [0; 1032],
+    chan_params: [0; CHANNEL_ALLOC_PARAMS_620],
+    chan_ctl: [0; PROMOTE_FAULT_METHOD_BUFFERS_PARAMS],
+    tsgs: [const {
+        TsgMethodBuffers {
+            used: false,
+            client: 0,
+            tsg: 0,
+            buffers: [MemDescParams { base: 0, size: 0, address_space: 0, cache_attrib: 0 }; 2],
+        }
+    }; RM_TSG_MAX],
+    next_chid: 0,
+    fb_top: 0,
+    next_internal: 0xfe00_0000,
+};
+
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_forward() -> &'static mut RmForward {
+    unsafe { &mut *ptr::addr_of_mut!(RM_FORWARD) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_mirror_class(class: u32) -> Option<u32> {
+    match class {
+        0x0 | 0x1 | RM_ROOT_CLASS => Some(RM_ROOT_CLASS),
+        0x80 | 0x2080 | 0x90f1 => Some(class),
+        _ => None,
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl RmForward {
+    fn record(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &[u8],
+        mirrored: bool,
+    ) {
+        let slot = match self.entries.iter().position(|e| !e.used) {
+            Some(slot) => slot,
+            None => {
+                // Evict the oldest client; its objects are gone locally anyway.
+                let oldest = self.entries.iter().min_by_key(|e| e.order).map(|e| e.client).unwrap_or(0);
+                for entry in self.entries.iter_mut().filter(|e| e.client == oldest) {
+                    entry.used = false;
+                }
+                match self.entries.iter().position(|e| !e.used) {
+                    Some(slot) => slot,
+                    None => return,
+                }
+            }
+        };
+        let order = self.next_order;
+        self.next_order = order.wrapping_add(1);
+        let entry = &mut self.entries[slot];
+        entry.used = true;
+        entry.mirrored = mirrored;
+        entry.order = order;
+        entry.client = client;
+        entry.parent = parent;
+        entry.object = object;
+        entry.class = class;
+        entry.len = params.len().min(RM_MIRROR_PARAMS);
+        copy_bytes_novec(&mut entry.params[..entry.len], params);
+    }
+
+    /// Returns the object handle to free on GSP, if the freed local object was mirrored.
+    fn forget(&mut self, client: u32, object: u32) -> bool {
+        let mut mirrored = false;
+        for entry in self.entries.iter_mut().filter(|e| e.used && e.client == client) {
+            if entry.object == object || object == client {
+                mirrored |= entry.mirrored && (entry.object == object || object == client);
+                entry.used = false;
+            }
+        }
+        mirrored
+    }
+}
+
+/// Registers the runtime worker's PCI token for process-context forwarding.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_forward_publish(pci: *mut c_void) {
+    let state = rm_forward();
+    state.pci = pci;
+    // A new runtime boots GSP-RM again; it knows nothing of the shared-data page yet.
+    state.usd_sent = false;
+}
+
+/// The shared-data page allocation (0 before the first RM_USER_SHARED_DATA object).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_usd_token() -> u64 {
+    rm_forward().usd_token
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_usd_register(token: u64, phys: u64) {
+    let state = rm_forward();
+    state.usd_token = token;
+    state.usd_phys = phys;
+    state.usd_sent = false;
+}
+
+/// One forwarded control on `object`; `params` points into `RmForward`.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_usd_control(state: &mut RmForward, ids: (u32, u32), cmd: u32, params: *mut u8, len: usize) -> bool {
+    state.request = RmRequest {
+        kind: RM_REQ_CONTROL,
+        client: ids.0,
+        parent: 0,
+        object: ids.1,
+        class_or_cmd: cmd,
+        params,
+        params_len: len,
+        status: 0,
+    };
+    unsafe { nv_rs_runtime_request_rm(state.pci) == 0 && state.request.status == 0 }
+}
+
+const RUSD_SEQ_VALID: u64 = 0xff00_0000_0000_0002;
+const FB_INFO_BAR1_SIZE: u32 = 0x05;
+const FB_INFO_HEAP_SIZE: u32 = 0x09;
+const FB_INFO_HEAP_FREE: u32 = 0x16;
+const FB_INFO_BAR1_AVAIL: u32 = 0x1d;
+const FB_REGION_PARAMS: usize = 904;
+const FB_REGION_STRIDE: usize = 56;
+
+/// The non-polled RUSD fields that CPU-RM owns (`_memmgrInitRUSDHeapSize`, the BAR1 size):
+/// taken from the heap numbers GSP-RM reports for the subdevice.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_usd_publish_memory(state: &mut RmForward, ids: (u32, u32)) {
+    const INDICES: [u32; 4] = [FB_INFO_HEAP_SIZE, FB_INFO_HEAP_FREE, FB_INFO_BAR1_SIZE, FB_INFO_BAR1_AVAIL];
+    zero_bytes_novec(&mut state.usd_fb);
+    wr_u32_le(&mut state.usd_fb, 0, INDICES.len() as u32);
+    for (slot, index) in INDICES.iter().enumerate() {
+        wr_u32_le(&mut state.usd_fb, 4 + slot * 8, *index);
+    }
+    let buffer = state.usd_fb.as_mut_ptr();
+    if !rm_usd_control(state, ids, 0x2080_1303, buffer, 1028) {
+        return;
+    }
+    let value = |slot: usize| u64::from(rd_u32_le(&state.usd_fb, 8 + slot * 8));
+    let (heap, free, bar1, bar1_free) = (value(0) << 10, value(1) << 10, value(2), value(3));
+    let record = &mut state.usd_params;
+    zero_bytes_novec(&mut record[..40]);
+    wr_u32_le(record, 8, bar1 as u32);
+    wr_u32_le(record, 12, bar1_free as u32);
+    record[24..32].copy_from_slice(&heap.to_le_bytes());
+    record[32..40].copy_from_slice(&free.to_le_bytes());
+    record[0..8].copy_from_slice(&RUSD_SEQ_VALID.to_le_bytes());
+    record[16..24].copy_from_slice(&RUSD_SEQ_VALID.to_le_bytes());
+    let (token, bytes) = (state.usd_token, state.usd_params.as_ptr());
+    unsafe {
+        nv_rs_rmapi_os_kernel_write(token, 0, bytes, 40);
+        // shadowErrCont and grInfo carry no data worth more than a valid stamp.
+        let stamp = RUSD_SEQ_VALID.to_le_bytes();
+        nv_rs_rmapi_os_kernel_write(token, 40, stamp.as_ptr(), 8);
+        nv_rs_rmapi_os_kernel_write(token, 56, stamp.as_ptr(), 8);
+    }
+}
+
+/// `_gpushareddataInitGsp` and the first data-poll request: GSP-RM learns the page and
+/// starts filling it for every field.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_usd_start(state: &mut RmForward, client: u32, subdevice: u32) {
+    let ids = (client, subdevice);
+    zero_bytes_novec(&mut state.usd_params);
+    state.usd_params[0] = 1;
+    let phys = state.usd_phys;
+    state.usd_params[8..16].copy_from_slice(&phys.to_le_bytes());
+    let buffer = state.usd_params.as_mut_ptr();
+    if !rm_usd_control(state, ids, 0x2080_0afe, buffer, 16) {
+        return;
+    }
+    state.usd_params[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    state.usd_params[8..12].copy_from_slice(&1000u32.to_le_bytes());
+    state.usd_params[12..16].copy_from_slice(&[0; 4]);
+    if !rm_usd_control(state, ids, 0x2080_0aff, buffer, 16) {
+        return;
+    }
+    state.usd_sent = true;
+    rm_usd_publish_memory(state, ids);
+}
+
+/// Copies GSP-RM's usable FB region into the CPU-side PMA for user `0x40` allocations.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_install_fb_region(state: &mut RmForward, client: u32) -> bool {
+    let Some(subdevice) = state
+        .entries
+        .iter()
+        .find(|entry| entry.used && entry.mirrored && entry.client == client && entry.class == 0x2080)
+        .map(|entry| entry.object)
+    else {
+        return false;
+    };
+    zero_bytes_novec(&mut state.usd_fb[..FB_REGION_PARAMS]);
+    let buffer = state.usd_fb.as_mut_ptr();
+    if !rm_usd_control(state, (client, subdevice), 0x2080_1320, buffer, FB_REGION_PARAMS) {
         return false;
     }
-    unsafe { lease.lock_register_io() }
-        .map(|mut guard| reset_gsp_falcon(&mut guard).is_ok())
-        .unwrap_or(false)
+    let Some((base, last)) = parse_r620_fb_region(&state.usd_fb) else {
+        return false;
+    };
+    unsafe { crate::rmapi_node::register_r620_video_region(client, subdevice, base, last) }
 }
 
-/// Streams the GSP boot payloads into their own DMA buffers, one page at a time.
-struct KernelPayloadSink<'a> {
-    dma: &'a mut LinuxDma,
-    radix3: &'a DmaBuffer,
-    radix3_chunks: &'a [Option<DmaBuffer>],
-    radix3_runs: &'a [PageRun],
-    signature: &'a DmaBuffer,
-    crash_report: &'a DmaBuffer,
-    bootloader: &'a DmaBuffer,
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_target_is_mirrorable(state: &RmForward, client: u32, object: u32) -> bool {
+    state
+        .entries
+        .iter()
+        .any(|entry| entry.used && entry.client == client && entry.object == object)
 }
 
-impl gsp_transport::GspPayloadSink for KernelPayloadSink<'_> {
-    fn write(
+#[cfg(not(nv_rs_edu_guest))]
+const fn should_r620_forward_control(
+    cmd: u32,
+    status: u32,
+    gsp_owned: bool,
+    target_is_mirrorable: bool,
+) -> bool {
+    target_is_mirrorable
+        && !matches!(cmd, 0x2080_852e | 0x2080_a613 | 0x2080_a637)
+        && (status == RM_STATUS_NOT_SUPPORTED || gsp_owned)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn parse_r620_fb_region(params: &[u8]) -> Option<(u64, u64)> {
+    if params.len() < FB_REGION_PARAMS {
+        return None;
+    }
+    let count = (rd_u32_le(params, 0) as usize).min(16);
+    let mut selected = None;
+    for index in 0..count {
+        let offset = 8 + index * FB_REGION_STRIDE;
+        let base = rd_u64_le(params, offset);
+        let last = rd_u64_le(params, offset + 8);
+        let reserved = rd_u64_le(params, offset + 16);
+        if base <= last && reserved == 0 {
+            if selected.is_none_or(|(old_base, old_last)| {
+                last - base > old_last - old_base
+            }) {
+                selected = Some((base, last));
+            }
+        }
+    }
+    selected
+}
+
+/// Called with the RM ioctl lock held after the local server answered `escape`.
+/// Replays NOT_SUPPORTED controls and allocations on GSP-RM and tracks mirror-able objects.
+#[cfg(not(nv_rs_edu_guest))]
+pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
+    let state = rm_forward();
+    // Objects created before the runtime publishes its PCI token are still recorded for mirroring.
+    let live = !state.pci.is_null();
+    match escape {
+        0x2b if top.len() >= 0x20 => {
+            let (client, parent, object, class) =
+                (rd_u32_le(top, 0), rd_u32_le(top, 4), rd_u32_le(top, 8), rd_u32_le(top, 12));
+            let status_off = if top.len() >= 0x30 { 40 } else { 28 };
+            let status = rd_u32_le(top, status_off);
+            if status == 0 {
+                if class == 0xde && live && !state.usd_sent && state.usd_phys != 0 {
+                    rm_usd_start(state, client, parent);
+                }
+                if let Some(class) = rm_mirror_class(class) {
+                    let (client, parent, object) = if class == RM_ROOT_CLASS {
+                        let root = if object != 0 { object } else { client };
+                        (root, root, root)
+                    } else {
+                        (client, parent, object)
+                    };
+                    state.record(client, parent, object, class, params, false);
+                }
+            } else if live
+                && (status == RM_STATUS_NOT_SUPPORTED || (matches!(class, 0x9067 | 0xc56f) && status == 0x57))
+            {
+                state.request = RmRequest {
+                    kind: RM_REQ_ALLOC,
+                    client,
+                    parent,
+                    object,
+                    class_or_cmd: class,
+                    params: params.as_mut_ptr(),
+                    params_len: params.len(),
+                    status: 0,
+                };
+                if unsafe { nv_rs_runtime_request_rm(state.pci) } == 0 {
+                    wr_u32_le(top, status_off, state.request.status);
+                    if state.request.status == 0 {
+                        state.record(client, parent, object, class, params, true);
+                    }
+                    // Local FB frames of a video object GSP-RM owns: offset and size come
+                    // back in NV_MEMORY_ALLOCATION_PARAMS.
+                    if state.request.status == 0 && class == 0x40 && params.len() >= 88 {
+                        let size = rd_u64_le(params, 64);
+                        let offset = rd_u64_le(params, 80);
+                        let kind = rd_u32_le(params, 32) as u8;
+                        unsafe {
+                            crate::rmapi_node::register_forwarded_video(
+                                client, parent, object, offset, size, kind,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        0x2a if top.len() >= 0x20 => {
+            let cmd = rd_u32_le(top, 8);
+            // 0xd01 on an object only GSP-RM holds (the 0xc461 usermode window): a register window.
+            if live && cmd == 0xd01 && rd_u32_le(top, 28) == 0x57 && params.len() >= 12 {
+                let (client, handle) = (rd_u32_le(top, 0), rd_u32_le(params, 0));
+                if state.entries.iter().any(|e| e.used && e.mirrored && e.client == client && e.object == handle) {
+                    wr_u32_le(params, 8, nv_rs_core::rmapi::memory::ADDR_SPACE_REGMEM);
+                    wr_u32_le(top, 28, 0);
+                }
+                return;
+            }
+            // Local V100-oriented answers that GSP-RM must provide on Ada.
+            let gsp_owned = matches!(
+                cmd,
+                0x0080_0289
+                    | 0x2080_014a
+                    | 0x2080_1701
+                    | 0x2080_1801
+                    | 0x2080_1803
+                    | 0x2080_1823
+                    | 0x2080_182a
+                    | 0x2080_012f
+                    | 0x2080_0102
+            );
+            let status = rd_u32_le(top, 28);
+            let target_is_mirrorable =
+                r620_target_is_mirrorable(state, rd_u32_le(top, 0), rd_u32_le(top, 4));
+            if !live
+                || !should_r620_forward_control(cmd, status, gsp_owned, target_is_mirrorable)
+            {
+                return;
+            }
+            // RM_USER_SHARED_DATA requests: every field is already polled (mask ~0).
+            if matches!(rd_u32_le(top, 8), 0x00de_0001 | 0x00de_0002) {
+                wr_u32_le(top, 28, 0);
+                return;
+            }
+            state.request = RmRequest {
+                kind: RM_REQ_CONTROL,
+                client: rd_u32_le(top, 0),
+                parent: 0,
+                object: rd_u32_le(top, 4),
+                class_or_cmd: rd_u32_le(top, 8),
+                params: params.as_mut_ptr(),
+                params_len: params.len(),
+                status: 0,
+            };
+            if unsafe { nv_rs_runtime_request_rm(state.pci) } == 0 {
+                let status = state.request.status;
+                wr_u32_le(top, 28, status);
+                if status == 0 && cmd == 0x2080_1303 {
+                    let _ = rm_install_fb_region(state, rd_u32_le(top, 0));
+                }
+            }
+        }
+        0x29 if top.len() >= 0x10 => {
+            if !live {
+                return;
+            }
+            let (client, object) = (rd_u32_le(top, 0), rd_u32_le(top, 8));
+            if state.forget(client, object) {
+                state.request = RmRequest {
+                    kind: RM_REQ_FREE,
+                    client,
+                    parent: 0,
+                    object,
+                    class_or_cmd: 0,
+                    params: ptr::null_mut(),
+                    params_len: 0,
+                    status: 0,
+                };
+                if unsafe { nv_rs_runtime_request_rm(state.pci) } == 0 && state.request.status == 0 {
+                    wr_u32_le(top, 12, 0);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl R620PreparedDma {
+    /// One unencrypted RM RPC. The reply payload is left in `frame` after the headers.
+    fn rm_rpc(
         &mut self,
-        buffer: gsp_transport::GspPayloadBuffer,
-        offset: u64,
-        bytes: &[u8],
-    ) -> Result<(), NvStatus> {
-        let target = match buffer {
-            gsp_transport::GspPayloadBuffer::Radix3 => self.radix3,
-            gsp_transport::GspPayloadBuffer::Radix3Data => {
-                return self.write_radix3_data(offset, bytes)
-            }
-            gsp_transport::GspPayloadBuffer::Signature => self.signature,
-            gsp_transport::GspPayloadBuffer::CrashReport => self.crash_report,
-            gsp_transport::GspPayloadBuffer::Bootloader => self.bootloader,
+        io: &mut LockedGpuRegisters,
+        frame: &mut [u8],
+        sequence: u32,
+        function: u32,
+        payload: &[u8],
+    ) -> Result<(u32, usize), NvStatus> {
+        let request = RpcHeader::request(function, payload.len() as u32, sequence, 0);
+        let mut memory = LinuxR620Queue {
+            dma: &mut self.dma,
+            buffer: self.queues.shared.as_ref().ok_or(NvStatus(0x40))?,
         };
-        unsafe {
-            self.dma
-                .write_backing(&target.backing, offset, bytes)
-                .map_err(|_| NvStatus(0x40))
+        let queues = self.linked.as_mut().ok_or(NvStatus(0x40))?;
+        let start = LinuxClock.monotonic_ns();
+        let deadline = || {
+            unsafe { nv_rs_os_busy_us(10) };
+            LinuxClock.monotonic_ns().saturating_sub(start) < 10_000_000_000
+        };
+        let pci = unsafe { (*ptr::addr_of!(RM_FORWARD)).pci };
+        let (header, bytes) = queues.rm_rpc(
+            io,
+            &mut memory,
+            frame,
+            &request,
+            payload,
+            |_, incoming| {
+                log_r620_incoming(pci, &incoming);
+                Ok(())
+            },
+            deadline,
+        )?;
+        Ok((header.rpc_result, bytes))
+    }
+}
+
+/// Reports a firmware message nobody waits for. `OS_ERROR_LOG` carries the Xid and its text.
+#[cfg(not(nv_rs_edu_guest))]
+fn log_r620_incoming(pci: *mut c_void, incoming: &gsp_transport::R620Incoming<'_>) {
+    use gsp_transport::R620Incoming;
+    if pci.is_null() {
+        return;
+    }
+    match incoming {
+        R620Incoming::Rm(header, payload) => {
+            // UCODE_LIBOS_PRINT and NOCAT records are frequent and carry no decodable text.
+            if matches!(header.function, event::UCODE_LIBOS_PRINT | event::GSP_POST_NOCAT_RECORD) {
+                return;
+            }
+            let (a, b, text) = if header.function == event::OS_ERROR_LOG && payload.len() >= 16 {
+                let text = &payload[16..payload.len().min(16 + 0x100)];
+                let length = text.iter().position(|&byte| byte == 0).unwrap_or(text.len());
+                (rd_u32_le(payload, 0), rd_u32_le(payload, 12), &text[..length])
+            } else {
+                let word = |offset: usize| if payload.len() >= offset + 4 { rd_u32_le(payload, offset) } else { 0 };
+                (word(0), word(4), &[][..])
+            };
+            unsafe { nv_rs_gsp_event_log(pci, header.function, a, b, text.as_ptr(), text.len() as u32) };
+        }
+        R620Incoming::Gmc(header, _) => unsafe {
+            nv_rs_gsp_event_log(pci, 0x8000_0000 | header.command_id(), 0, 0, ptr::null(), 0);
+        },
+    }
+}
+
+/// Empties the status queue while no RPC is in flight, so events are reported when they
+/// happen and cannot fill the queue.
+#[cfg(not(nv_rs_edu_guest))]
+fn drain_r620_events(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) {
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        return;
+    };
+    let Ok(raw) = (unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }) else {
+        return;
+    };
+    let owner = unsafe { raw.cast::<R620PreparedDma>().as_mut() };
+    if owner.stop_phase != AdaStopPhase::Running {
+        return;
+    }
+    let Some(buffer) = owner.queues.shared.as_ref() else {
+        return;
+    };
+    let mut memory = LinuxR620Queue { dma: &mut owner.dma, buffer };
+    let Some(queues) = owner.linked.as_mut() else {
+        return;
+    };
+    for _ in 0..16 {
+        match queues.receive_status(&mut guard, &mut memory, frame, || false) {
+            Ok(incoming) => log_r620_incoming(pci, &incoming),
+            Err(_) => break,
         }
     }
 }
 
-impl KernelPayloadSink<'_> {
-    /// Scatters one contiguous payload slice across the firmware data runs, so a 30 MB
-    /// `.fwimage` can land in several physically separate chunks.
-    fn write_radix3_data(&mut self, offset: u64, bytes: &[u8]) -> Result<(), NvStatus> {
-        let dma = &mut *self.dma;
-        let runs = self.radix3_runs;
-        let chunks = self.radix3_chunks;
-        let mut written = 0usize;
-        let mut base = 0u64;
-        for (index, run) in runs.iter().enumerate() {
-            if written == bytes.len() {
-                return Ok(());
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_next_sequence(state: &mut RmForward) -> u32 {
+    state.sequence = state.sequence.wrapping_add(1);
+    state.sequence
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_alloc_wire_len(class: u32, params_len: usize) -> usize {
+    if class == 0xa06c && params_len == 20 {
+        32
+    } else if class == 0x9067 && params_len == 12 {
+        // NV_CTXSHARE_ALLOCATION_PARAMETERS gained a trailing `reserved` handle in 620.
+        16
+    } else if class == 0xc56f && params_len < 376 {
+        376
+    } else {
+        params_len
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_send_alloc(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    (client, parent, object, class): (u32, u32, u32, u32),
+    params: &mut [u8],
+) -> u32 {
+    let sequence = rm_next_sequence(state);
+    let scratch = &mut state.scratch;
+    // 620 extended the channel-group allocation block from 20 to 32 bytes with
+    // reserved2/internalFlags. libcuda still submits the 580-compatible prefix.
+    let wire_len = rm_alloc_wire_len(class, params.len());
+    let total = RM_ALLOC_HEADER_BYTES + wire_len;
+    if total > scratch.len() {
+        return NvStatus::INVALID_ARGUMENT.0;
+    }
+    zero_bytes_novec(&mut scratch[..RM_ALLOC_HEADER_BYTES]);
+    wr_u32_le(scratch, 0x00, client);
+    wr_u32_le(scratch, 0x04, parent);
+    wr_u32_le(scratch, 0x08, object);
+    wr_u32_le(scratch, 0x0c, class);
+    wr_u32_le(scratch, 0x14, wire_len as u32);
+    zero_bytes_novec(&mut scratch[RM_ALLOC_HEADER_BYTES..total]);
+    copy_bytes_novec(
+        &mut scratch[RM_ALLOC_HEADER_BYTES..RM_ALLOC_HEADER_BYTES + params.len()],
+        params,
+    );
+    match owner.rm_rpc(io, frame, sequence, func::GSP_RM_ALLOC, &scratch[..total]) {
+        Ok((0, bytes)) => {
+            let reply = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+            if bytes < RM_ALLOC_HEADER_BYTES {
+                return NvStatus::INVALID_ARGUMENT.0;
             }
-            let end = base.checked_add(run.bytes).ok_or(NvStatus(0x40))?;
-            let at = offset.checked_add(written as u64).ok_or(NvStatus(0x40))?;
-            if at >= end {
-                base = end;
-                continue;
-            }
-            let start = at - base;
-            let take = ((run.bytes - start) as usize).min(bytes.len() - written);
-            let chunk = chunks
-                .get(index)
-                .and_then(Option::as_ref)
-                .ok_or(NvStatus(0x40))?;
-            unsafe {
-                dma.write_backing(&chunk.backing, start, &bytes[written..written + take])
-                    .map_err(|_| NvStatus(0x40))?;
-            }
-            written += take;
-            base = end;
+            let status = rd_u32_le(&frame[reply..], 0x10);
+            let out = (bytes - RM_ALLOC_HEADER_BYTES).min(params.len());
+            copy_bytes_novec(&mut params[..out], &frame[reply + RM_ALLOC_HEADER_BYTES..reply + RM_ALLOC_HEADER_BYTES + out]);
+            status
         }
-        if written == bytes.len() {
-            Ok(())
+        Ok((result, _)) => result,
+        Err(status) => status.0,
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_mirror_client(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    client: u32,
+) -> u32 {
+    loop {
+        let next = state
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.used && !e.mirrored && e.client == client)
+            .min_by_key(|(_, e)| e.order)
+            .map(|(index, _)| index);
+        let Some(index) = next else { return 0 };
+        let (ids, len) = {
+            let e = &state.entries[index];
+            ((e.client, e.parent, e.object, e.class), e.len)
+        };
+        copy_bytes_novec(&mut state.mirror_params[..len], &state.entries[index].params[..len]);
+        let len = if ids.3 == RM_ROOT_CLASS {
+            // GSP-RM sizes client allocations as NV0000_ALLOC_PARAMETERS {hClient, processID, name[100]}.
+            zero_bytes_novec(&mut state.mirror_params[..RM_ROOT_PARAMS]);
+            wr_u32_le(&mut state.mirror_params, 0, ids.0);
+            RM_ROOT_PARAMS
         } else {
-            Err(NvStatus(0x40))
+            len
+        };
+        // `rm_send_alloc` only touches the scratch and sequence fields of `state`.
+        let params = unsafe {
+            core::slice::from_raw_parts_mut(ptr::addr_of_mut!(state.mirror_params).cast::<u8>(), len)
+        };
+        let status = rm_send_alloc(owner, io, frame, state, ids, params);
+        if status != 0 {
+            unsafe {
+                nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0xdead_0000 | ids.3);
+                nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, ids.0);
+                nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, ids.1);
+                nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, ids.2);
+                nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, len as u32);
+                nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, status);
+            }
+            return status;
+        }
+        unsafe { nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0xa110_0000 | ids.3) };
+        state.entries[index].mirrored = true;
+    }
+}
+
+/// GSP-RM reports the heap it still holds as free (about 18 MiB); CPU-RM answers free memory
+/// from PMA instead, where only the idle-system reservation is in use.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_fb_fixup(params: &mut [u8]) {
+    const IDLE_USED_KIB: u32 = 61 << 10;
+    let count = (rd_u32_le(params, 0) as usize).min(params.len().saturating_sub(4) / 8);
+    let mut heap = 0;
+    for i in 0..count {
+        if rd_u32_le(params, 4 + 8 * i) == FB_INFO_HEAP_SIZE {
+            heap = rd_u32_le(params, 8 + 8 * i);
         }
     }
+    if heap == 0 {
+        return;
+    }
+    for i in 0..count {
+        if rd_u32_le(params, 4 + 8 * i) == FB_INFO_HEAP_FREE {
+            wr_u32_le(params, 8 + 8 * i, heap.saturating_sub(IDLE_USED_KIB));
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_send_control(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    (client, object, cmd): (u32, u32, u32),
+    params: &mut [u8],
+) -> u32 {
+    let sequence = rm_next_sequence(state);
+    let total = RM_CONTROL_HEADER_BYTES + params.len();
+    if total > RM_SCRATCH_BYTES {
+        return NvStatus::INVALID_ARGUMENT.0;
+    }
+    let scratch = &mut state.scratch;
+    zero_bytes_novec(&mut scratch[..RM_CONTROL_HEADER_BYTES]);
+    wr_u32_le(scratch, 0x00, client);
+    wr_u32_le(scratch, 0x04, object);
+    wr_u32_le(scratch, 0x08, cmd);
+    wr_u32_le(scratch, 0x10, params.len() as u32);
+    copy_bytes_novec(&mut scratch[RM_CONTROL_HEADER_BYTES..total], params);
+    match owner.rm_rpc(io, frame, sequence, func::GSP_RM_CONTROL, &scratch[..total]) {
+        Ok((0, bytes)) if bytes >= RM_CONTROL_HEADER_BYTES => {
+            let reply = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+            let out = (bytes - RM_CONTROL_HEADER_BYTES).min(params.len());
+            copy_bytes_novec(
+                &mut params[..out],
+                &frame[reply + RM_CONTROL_HEADER_BYTES..reply + RM_CONTROL_HEADER_BYTES + out],
+            );
+            if cmd == 0x2080_1303 {
+                rm_fb_fixup(params);
+            }
+            rd_u32_le(&frame[reply..], 0x0c)
+        }
+        Ok((0, _)) => NvStatus::INVALID_ARGUMENT.0,
+        Ok((result, _)) => result,
+        Err(status) => status.0,
+    }
+}
+
+/// Takes `bytes` of framebuffer from the top of the region GSP-RM reported, and records it
+/// as a video object of the client so the local allocator does not hand it out again.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_fb_internal_alloc(state: &mut RmForward, client: u32, parent: u32, bytes: u64) -> Option<u64> {
+    let (base, last) = unsafe { crate::rmapi_node::r620_video_region(client, parent)? };
+    if state.fb_top == 0 || state.fb_top > last + 1 {
+        state.fb_top = (last + 1) & !0xfff;
+    }
+    let bytes = (bytes + 0xfff) & !0xfff;
+    let start = state.fb_top.checked_sub(bytes)?;
+    if start < base {
+        return None;
+    }
+    state.next_internal = state.next_internal.wrapping_add(1);
+    let handle = state.next_internal;
+    if !unsafe { crate::rmapi_node::register_forwarded_video(client, parent, handle, start, bytes, 0) } {
+        return None;
+    }
+    state.fb_top = start;
+    Some(start)
+}
+
+/// Zeroes framebuffer through the PRAMIN window (the CPU has no BAR1/BAR2 mapping yet).
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_fb_zero(io: &mut LockedGpuRegisters, address: u64, bytes: u64) -> bool {
+    const WINDOW: u32 = 0x1700;
+    const PRAMIN: u32 = 0x70_0000;
+    let Ok(saved) = io.read(WINDOW) else { return false };
+    let mut done = 0u64;
+    let mut ok = true;
+    while done < bytes && ok {
+        let at = address + done;
+        ok = io.write(WINDOW, (at >> 16) as u32).is_ok();
+        let mut offset = (at & 0xffff) as u32;
+        while ok && offset < 0x1_0000 && done < bytes {
+            ok = io.write(PRAMIN + offset, 0).is_ok();
+            offset += 4;
+            done += 4;
+        }
+    }
+    let _ = io.write(WINDOW, saved);
+    ok
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" {
+    fn nv_rs_rmapi_os_page_phys(token: u64, page_index: u64, phys: *mut u64) -> u32;
+}
+
+/// `memdescGetPhysAddr` for a client memory object: its aperture, base and size.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_client_memory(client: u32, handle: u32) -> Option<MemDescParams> {
+    let (video, _gpu, token, size, _kind) = unsafe { crate::rmapi_node::lookup_memory(client, handle)? };
+    if video {
+        return Some(MemDescParams { base: token, size, address_space: ADDR_FBMEM, cache_attrib: 1 });
+    }
+    let mut phys = 0u64;
+    if unsafe { nv_rs_rmapi_os_page_phys(token, 0, &mut phys) } != 0 {
+        return None;
+    }
+    Some(MemDescParams { base: phys, size, address_space: ADDR_SYSMEM, cache_attrib: 0 })
+}
+
+/// The channel group's fault method buffers, built and promoted to GSP-RM on first use
+/// (`kchangrpAllocFaultMethodBuffers_GV100`, `kchangrpapiConstruct`). They live in
+/// framebuffer here; the original puts them in cached system memory.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_tsg_method_buffers(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    (client, subdevice, tsg): (u32, u32, u32),
+) -> Result<[MemDescParams; 2], u32> {
+    if let Some(entry) = state.tsgs.iter().find(|t| t.used && t.client == client && t.tsg == tsg) {
+        return Ok(entry.buffers);
+    }
+    let mut size_params = [0u8; 4];
+    let status = rm_send_control(owner, io, frame, state, (client, subdevice, 0x2080_2a08), &mut size_params);
+    let size = u64::from(rd_u32_le(&size_params, 0));
+    if status != 0 || size == 0 {
+        return Err(if status != 0 { status } else { RM_STATUS_INVALID_STATE });
+    }
+    let mut buffers = [MemDescParams { base: 0, size, address_space: ADDR_FBMEM, cache_attrib: 0 }; 2];
+    for slot in buffers.iter_mut() {
+        let Some(base) = rm_fb_internal_alloc(state, client, subdevice, size) else {
+            return Err(NvStatus::INSUFFICIENT_RESOURCES.0);
+        };
+        if !rm_fb_zero(io, base, (size + 0xfff) & !0xfff) {
+            return Err(RM_STATUS_INVALID_STATE);
+        }
+        slot.base = base;
+    }
+    let encoded = promote_fault_method_buffers_params(&buffers);
+    copy_bytes_novec(&mut state.chan_ctl, &encoded);
+    let ctl = unsafe {
+        core::slice::from_raw_parts_mut(
+            ptr::addr_of_mut!(state.chan_ctl).cast::<u8>(),
+            PROMOTE_FAULT_METHOD_BUFFERS_PARAMS,
+        )
+    };
+    let status = rm_send_control(owner, io, frame, state, (client, tsg, PROMOTE_FAULT_METHOD_BUFFERS_CMD), ctl);
+    if status != 0 {
+        return Err(status);
+    }
+    if let Some(slot) = state.tsgs.iter_mut().find(|t| !t.used) {
+        *slot = TsgMethodBuffers { used: true, client, tsg, buffers };
+    }
+    Ok(buffers)
+}
+
+/// A GPFIFO channel (class 0xc56f) as CPU-RM forwards it to GSP-RM: the client's request
+/// plus the ChID, instance block, USERD, error notifier and method buffer CPU-RM owns
+/// (`_kchannelSendChannelAllocRpc`).
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_channel_alloc(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    (client, parent, object): (u32, u32, u32),
+    params: &mut [u8],
+) -> u32 {
+    let Some(subdevice) = state
+        .entries
+        .iter()
+        .find(|e| e.used && e.mirrored && e.client == client && e.class == 0x2080)
+        .map(|e| e.object)
+    else {
+        return RM_STATUS_INVALID_STATE;
+    };
+    if params.len() < 152 {
+        return NvStatus::INVALID_ARGUMENT.0;
+    }
+    let flags = rd_u32_le(params, 20);
+    let runqueue = ((flags >> 4) & 1) as usize;
+    let buffers = match rm_tsg_method_buffers(owner, io, frame, state, (client, subdevice, parent)) {
+        Ok(buffers) => buffers,
+        Err(status) => return status,
+    };
+    let Some(mut userd) = rm_client_memory(client, rd_u32_le(params, 36)) else {
+        return RM_STATUS_INVALID_OBJECT_HANDLE;
+    };
+    userd.base += rd_u64_le(params, 72);
+    userd.size = 512;
+    let error_handle = rd_u32_le(params, 0);
+    let error_notifier = if error_handle != 0 {
+        match rm_client_memory(client, error_handle) {
+            Some(mem) => Some(mem),
+            None => return RM_STATUS_INVALID_OBJECT_HANDLE,
+        }
+    } else {
+        None
+    };
+    let Some(instance_base) = rm_fb_internal_alloc(state, client, subdevice, 0x1000) else {
+        return NvStatus::INSUFFICIENT_RESOURCES.0;
+    };
+    if !rm_fb_zero(io, instance_base, 0x1000) {
+        return RM_STATUS_INVALID_STATE;
+    }
+    let instance = MemDescParams { base: instance_base, size: 0x1000, address_space: ADDR_FBMEM, cache_attrib: 1 };
+    let mut inputs = ChannelAllocInputs {
+        chid: state.next_chid,
+        instance,
+        ramfc: MemDescParams { size: 0x200, ..instance },
+        userd,
+        mthdbuf: buffers[runqueue],
+        error_notifier,
+        privilege: 0,
+        process_id: 0,
+    };
+    let mut status = RM_STATUS_INVALID_STATE;
+    for _ in 0..8 {
+        if encode_channel_alloc_620(
+            unsafe { &mut *ptr::addr_of_mut!(state.chan_params) },
+            params,
+            &inputs,
+        )
+        .is_err()
+        {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let wire = unsafe {
+            core::slice::from_raw_parts_mut(
+                ptr::addr_of_mut!(state.chan_params).cast::<u8>(),
+                CHANNEL_ALLOC_PARAMS_620,
+            )
+        };
+        status = rm_send_alloc(owner, io, frame, state, (client, parent, object, 0xc56f), wire);
+        unsafe {
+            nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0xc400_0000 | inputs.chid);
+            nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, status);
+        }
+        inputs.chid += 1;
+        if status == 0 {
+            break;
+        }
+    }
+    state.next_chid = inputs.chid;
+    status
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 {
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        return -19;
+    };
+    let Ok(raw) = (unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }) else {
+        return -2;
+    };
+    let owner = unsafe { raw.cast::<R620PreparedDma>().as_mut() };
+    if owner.stop_phase != AdaStopPhase::Running {
+        return -19;
+    }
+    let state = rm_forward();
+    let (kind, client, parent, object, class_or_cmd) = (
+        state.request.kind,
+        state.request.client,
+        state.request.parent,
+        state.request.object,
+        state.request.class_or_cmd,
+    );
+    let params: &mut [u8] = if state.request.params.is_null() {
+        &mut []
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(state.request.params, state.request.params_len) }
+    };
+    let mirror = if kind == RM_REQ_FREE { 0 } else { rm_mirror_client(owner, &mut guard, frame, state, client) };
+    let status = if mirror != 0 {
+        mirror
+    } else if kind == RM_REQ_CONTROL {
+        rm_send_control(owner, &mut guard, frame, state, (client, object, class_or_cmd), params)
+    } else if kind == RM_REQ_ALLOC && class_or_cmd == 0xc56f {
+        rm_channel_alloc(owner, &mut guard, frame, state, (client, parent, object), params)
+    } else if kind == RM_REQ_ALLOC {
+        rm_send_alloc(owner, &mut guard, frame, state, (client, parent, object, class_or_cmd), params)
+    } else if kind == RM_REQ_SET_PAGE_DIRECTORY {
+        let sequence = rm_next_sequence(state);
+        let mut payload = [0u8; SET_PAGE_DIRECTORY_PAYLOAD_BYTES];
+        match <&[u8; 32]>::try_from(&*params) {
+            Ok(params) => {
+                encode_set_page_directory_620(&mut payload, client, parent, params);
+                match owner.rm_rpc(&mut guard, frame, sequence, func::SET_PAGE_DIRECTORY, &payload) {
+                    Ok((result, _)) => result,
+                    Err(status) => status.0,
+                }
+            }
+            Err(_) => NvStatus::INVALID_ARGUMENT.0,
+        }
+    } else {
+        let sequence = rm_next_sequence(state);
+        let scratch = &mut state.scratch;
+        zero_bytes_novec(&mut scratch[..FREE_PAYLOAD_BYTES]);
+        wr_u32_le(scratch, 0x00, client);
+        wr_u32_le(scratch, 0x08, object);
+        match owner.rm_rpc(&mut guard, frame, sequence, func::FREE, &scratch[..FREE_PAYLOAD_BYTES]) {
+            Ok((result, _)) => result,
+            Err(status) => status.0,
+        }
+    };
+    let note = if kind == RM_REQ_CONTROL { NOTE_RM_FWD_CONTROL } else { NOTE_RM_FWD_ALLOC };
+    if kind != RM_REQ_FREE && kind != RM_REQ_SET_PAGE_DIRECTORY {
+        unsafe {
+            nv_rs_bringup_note(pci, note, class_or_cmd);
+            nv_rs_bringup_note(pci, note, status);
+        }
+    }
+    state.request.status = status;
+    0
+}
+
+/// Parks the runtime worker, servicing forwarded client RM requests until stop.
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_runtime_park(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) {
+    rm_forward_publish(pci);
+    loop {
+        match unsafe { nv_rs_runtime_park_wait(pci) } {
+            0 => break,
+            1 => unsafe { nv_rs_runtime_gr_reset_complete(pci, -38) },
+            3 => unsafe { nv_rs_runtime_hshub_complete(pci, -38) },
+            4 => {
+                let rc = service_r620_rm(lease, frame, pci);
+                unsafe { nv_rs_runtime_rm_complete(pci, rc) };
+            }
+            _ => drain_r620_events(lease, frame, pci),
+        }
+    }
+    rm_forward_publish(ptr::null_mut());
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_runtime_live() -> bool {
+    !rm_forward().pci.is_null()
+}
+
+/// Mirrors an externally-owned VA space and installs its page directory in GSP-RM.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_set_page_directory(
+    client: u32,
+    device: u32,
+    va_space: u32,
+    address: u64,
+    entries: u32,
+    sysmem: bool,
+) -> NvStatus {
+    let state = rm_forward();
+    if state.pci.is_null() {
+        return NvStatus::NOT_SUPPORTED;
+    }
+    let mut params = set_page_directory_params_620(address, entries, sysmem, va_space);
+    state.request = RmRequest {
+        kind: RM_REQ_SET_PAGE_DIRECTORY,
+        client,
+        parent: device,
+        object: va_space,
+        class_or_cmd: 0,
+        params: params.as_mut_ptr(),
+        params_len: params.len(),
+        status: 0,
+    };
+    if unsafe { nv_rs_runtime_request_rm(state.pci) } != 0 {
+        NvStatus(0x0f)
+    } else {
+        NvStatus(state.request.status)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn service_r620_shutdown_status(
+    io: &mut LockedGpuRegisters,
+    queues: &mut R620LinkedQueues,
+    memory: &mut LinuxR620Queue<'_>,
+    frame: &mut [u8],
+) -> Result<(), NvStatus> {
+    use gsp_transport::R620Incoming;
+    match queues.receive_status(io, memory, frame, || false) {
+        Err(NvStatus(0x65)) => Ok(()),
+        Ok(R620Incoming::Rm(header, _))
+            if matches!(header.function, event::GSP_POST_NOCAT_RECORD | event::UCODE_LIBOS_PRINT) =>
+        {
+            Ok(())
+        }
+        // Keep the DMA owner if firmware requires an event this path cannot
+        // yet service.
+        Ok(_) => Err(NvStatus::NOT_SUPPORTED),
+        Err(status) => Err(status),
+    }
+}
+
+/// Attaches the DMA owner before any firmware command can publish an address.
+fn attach_r620_owner(
+    lease: &GpuLease,
+    guard: &mut LockedGpuRegisters,
+    raw: NonNull<R620PreparedDma>,
+) -> Result<(), i32> {
+    let owner = SoftwareOwner { allocation: raw.cast(), operations: &R620_OWNER_OPS };
+    match unsafe { lease.install_software(guard, owner) } {
+        Ok(()) => Ok(()),
+        Err((status, _)) => {
+            let _ = unsafe { R620PreparedDma::close_unpublished(raw) };
+            Err(status)
+        }
+    }
+}
+
+/// Exercise the actual Linux DMA preparation for a 620 firmware image. GPU
+/// startup is gated separately until the boot binary and LibOS handoff are ready.
+#[inline(never)]
+fn prepare_r620_firmware_dma(
+    lease: &GpuLease,
+    boot_id: BootId,
+    bytes: &[u8],
+    bindata: &[u8],
+) -> Result<NonNull<R620PreparedDma>, i32> {
+    let pci = lease.pci_token();
+    let fw = gsp_image::GspFirmware::parse(bytes).map_err(|_| -22)?;
+    if !fw.validate_version(gsp_image::expected_fw_version(GspAbiVersion::R620)) {
+        return Err(-22);
+    }
+    let image = fw.fwimage().ok_or(-22)?;
+    let signature = fw
+        .signature_for(&boot_id.profile().ok_or(-95)?, false)
+        .ok_or(-22)?;
+    let layout = GspRadix3Layout::compute(image.len() as u64).ok_or(-22)?;
+    if image.len().div_ceil(GSP_IMAGE_DMA_CHUNK) > GSP_IMAGE_DMA_SEGMENTS {
+        return Err(-7);
+    }
+    let mut raw = R620PreparedDma::allocate(pci)?;
+    let owner = unsafe { raw.as_mut() };
+    let staged = stage_r620_image(owner, image, signature, layout).and_then(|()| {
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_IMAGE_DMA, layout.num_pages as u32) };
+        let bindata_layout = GspRadix3Layout::compute(bindata.len() as u64).ok_or(-22)?;
+        stage_r620_radix(&mut owner.dma, &mut owner.bindata, bindata, bindata_layout)?;
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_BINDATA_DMA, bindata_layout.num_pages as u32) };
+        stage_r620_boot_assets(
+            lease,
+            boot_id,
+            owner,
+            image.len() as u64,
+            signature.len().next_multiple_of(256) as u64,
+        )
+    });
+    match staged {
+        Ok(()) => Ok(raw),
+        Err(err) => {
+            let _ = unsafe { R620PreparedDma::close_unpublished(raw) };
+            Err(err)
+        }
+    }
+}
+
+#[inline(never)]
+fn stage_r620_image(
+    owner: &mut R620PreparedDma,
+    image: &[u8],
+    signature: &[u8],
+    layout: GspRadix3Layout,
+) -> Result<(), i32> {
+    let dma = &mut owner.dma;
+    stage_r620_radix(dma, &mut owner.image, image, layout)?;
+    let sig = owner.signature.insert(DmaBuffer::allocate(dma, signature.len().next_multiple_of(256) as u64)?);
+    unsafe { dma.write_backing(&sig.backing, 0, signature) }.map_err(|err| err.0)?;
+    dma.flush_backing(&sig.backing).map_err(|err| err.0)
+}
+
+#[inline(never)]
+fn stage_r620_radix(
+    dma: &mut LinuxDma,
+    target: &mut R620RadixDma,
+    image: &[u8],
+    layout: GspRadix3Layout,
+) -> Result<(), i32> {
+    let table_bytes = layout.pt_bytes as usize;
+    let count = image.len().div_ceil(GSP_IMAGE_DMA_CHUNK);
+    if count > GSP_IMAGE_DMA_SEGMENTS {
+        return Err(-7);
+    }
+    let total = table_bytes + count * mem::size_of::<(u64, u64)>();
+    let scratch = NonNull::new(unsafe { nv_rs_clock_store_alloc(total) }.cast::<u8>()).ok_or(-12)?;
+    let result = unsafe {
+        // kvzalloc storage and the page-sized table region align the tuple
+        // array. Zeroed tuples and the table workspace are valid and disjoint.
+        let tables = core::slice::from_raw_parts_mut(scratch.as_ptr(), table_bytes);
+        let segments = core::slice::from_raw_parts_mut(
+            scratch.as_ptr().add(table_bytes).cast::<(u64, u64)>(), count,
+        );
+        stage_firmware_dma(dma, target, image, layout, tables, segments)
+    };
+    let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
+    if result.is_ok() {
+        target.bytes = image.len() as u64;
+    }
+    result
+}
+
+#[inline(never)]
+fn stage_r620_ada_wpr(
+    lease: &GpuLease,
+    dma: &mut LinuxDma,
+    firmware: &AdaWprFirmware<'_>,
+) -> Result<(DmaBuffer, u64), i32> {
+    let mut regs = unsafe { lease.lock_register_io() }?;
+    let bounds = read_ada_framebuffer_bounds(&mut regs).map_err(status_errno)?;
+    unsafe {
+        nv_rs_bringup_note(
+            lease.pci_token(),
+            NOTE_GSP_ADA_USABLE_FB_MB,
+            (bounds.usable_bytes >> 20) as u32,
+        );
+        if let Some((low, _)) = bounds.mmu_lock {
+            nv_rs_bringup_note(
+                lease.pci_token(),
+                NOTE_GSP_ADA_MMU_LOCK_START_PAGE,
+                (low >> 12) as u32,
+            );
+        }
+    }
+    let vga = read_ada_vga_workspace(&mut regs).map_err(status_errno)?;
+    drop(regs);
+    if let Some(vga) = vga {
+        unsafe {
+            nv_rs_bringup_note(
+                lease.pci_token(),
+                NOTE_GSP_ADA_VGA_WORKSPACE_PAGE,
+                (vga >> 12) as u32,
+            );
+        }
+    }
+    // R620 defaults for the Ada PF HAL: zero PMU reservation and paging,
+    // support for the Ada scrubber, and boot-time clock boost enabled.
+    let policy = AdaWprPolicy {
+        pmu_non_wpr_bytes: 0,
+        scrubber_supported: true,
+        boost_clocks: true,
+        paging_config: 0,
+    };
+    let layout = init_ada_r620_wpr(bounds, vga, firmware, &policy);
+    let meta = layout.as_ref().ok_or(-22)?;
+    let buffer = DmaBuffer::allocate(dma, GSP_WPR_META_DMA_BYTES)?;
+    if let Err(err) = write_r620_wpr_and_verify(dma, &buffer, meta) {
+        buffer.release(dma);
+        return Err(err);
+    }
+    unsafe {
+        nv_rs_bringup_note(
+            lease.pci_token(),
+            NOTE_GSP_ADA_FRTS_PAGE,
+            (meta.frts_offset >> 12) as u32,
+        );
+    }
+    Ok((buffer, meta.frts_offset))
+}
+
+#[inline(never)]
+fn write_r620_wpr_and_verify(
+    dma: &mut LinuxDma,
+    buffer: &DmaBuffer,
+    meta: &GspFwWprMeta,
+) -> Result<(), i32> {
+    const META_BYTES: usize = 256;
+    let scratch = NonNull::new(unsafe { nv_rs_clock_store_alloc(2 * META_BYTES) }.cast::<u8>())
+        .ok_or(-12)?;
+    let bytes = unsafe { core::slice::from_raw_parts_mut(scratch.as_ptr(), 2 * META_BYTES) };
+    let (expected, observed) = bytes.split_at_mut(META_BYTES);
+    let result = (|| {
+        meta.write_le_bytes(expected).ok_or(-22)?;
+        // The CPU exclusively owns this backing throughout preflight.
+        unsafe { dma.write_backing(&buffer.backing, 0, expected) }.map_err(|err| err.0)?;
+        dma.flush_backing(&buffer.backing).map_err(|err| err.0)?;
+        unsafe { dma.read_backing(&buffer.backing, 0, observed) }.map_err(|err| err.0)?;
+        for (&expected, &observed) in expected.iter().zip(observed.iter()) {
+            if core::hint::black_box(expected) != observed {
+                return Err(-5);
+            }
+        }
+        Ok(())
+    })();
+    let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
+    result
+}
+
+#[inline(never)]
+fn stage_r620_ada_fwsec(
+    lease: &GpuLease,
+    dma: &mut LinuxDma,
+    frts_offset: u64,
+    buffer_out: &mut Option<DmaBuffer>,
+    descriptor_out: &mut Option<AdaFwsecDma>,
+    secure_boot_out: &mut Option<(DmaBuffer, AdaFwsecDma)>,
+) -> Result<u32, i32> {
+    let scratch_bytes = 2 * ADA_PROM_BYTES;
+    let scratch = NonNull::new(unsafe { nv_rs_clock_store_alloc(scratch_bytes) }.cast::<u8>())
+        .ok_or(-12)?;
+    let result = (|| {
+        let bytes = unsafe { core::slice::from_raw_parts_mut(scratch.as_ptr(), scratch_bytes) };
+        let (prom, image) = bytes.split_at_mut(ADA_PROM_BYTES);
+        let (fw, fuse_version) = {
+            let mut regs = unsafe { lease.lock_register_io() }?;
+            let mut clock = LinuxClock;
+            let start = clock.monotonic_ns();
+            capture_ada_fwsec(&mut regs, prom, || {
+                // Limit the EEPROM grant wait independently of PROM capture.
+                unsafe { nv_rs_os_busy_us(10) };
+                clock.monotonic_ns().saturating_sub(start) < 4_000_000_000
+            })
+            .map_err(|error| match error {
+                FwsecPrepareError::GrantTimeout => -110,
+                FwsecPrepareError::Register(status) => status_errno(status),
+                FwsecPrepareError::InvalidCaptureSize
+                | FwsecPrepareError::InvalidVbios
+                | FwsecPrepareError::InvalidFrtsImage => -22,
+            })?
+        };
+        let mut stage = |command| {
+            fw.stage(image, command, fuse_version).ok_or(-22)?;
+            let image_bytes = fw.image.len();
+            let buffer = DmaBuffer::allocate(dma, image_bytes.next_multiple_of(4096) as u64)?;
+            let staged = unsafe { dma.write_backing(&buffer.backing, 0, &image[..image_bytes]) }
+                .and_then(|()| dma.flush_backing(&buffer.backing))
+                .map_err(|err| err.0)
+                .and_then(|()| {
+                    AdaFwsecDma::from_staged_command(&fw, buffer.mapping.address, command)
+                        .map_err(status_errno)
+                });
+            match staged {
+                Ok(descriptor) => Ok((buffer, descriptor)),
+                Err(err) => {
+                    buffer.release(dma);
+                    Err(err)
+                }
+            }
+        };
+        let (buffer, descriptor) = stage(FwsecCommand::Frts { offset: frts_offset })?;
+        // The owner cleans up FRTS too if the second staging operation fails.
+        *buffer_out = Some(buffer);
+        *descriptor_out = Some(descriptor);
+        *secure_boot_out = Some(stage(FwsecCommand::SecureBoot)?);
+        Ok(fw.image.len() as u32)
+    })();
+    let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
+    result
+}
+
+#[inline(never)]
+fn encode_r620_linux_system_info(
+    lease: &GpuLease,
+    notify_op_dma: u64,
+    out: &mut [u8],
+) -> Result<usize, i32> {
+    let identity = lease.pci_identity()?;
+    if identity.is_virtfn {
+        return Err(-95);
+    }
+    let mut raw = LinuxGspPciInfo::default();
+    let status = unsafe { nv_rs_pci_gsp_info(lease.pci_token(), &mut raw) };
+    if status != 0 {
+        return Err(status);
+    }
+    let pci = R620PciInfo::from_linux_bars(raw.pci_identity, raw.bars, identity.domain_bus_device())
+        .ok_or(-22)?;
+    encode_r620_linux_pf(pci, &raw, notify_op_dma, out)
+}
+
+#[inline(never)]
+fn encode_r620_linux_pf(
+    pci: R620PciInfo,
+    raw: &LinuxGspPciInfo,
+    notify_op_dma: u64,
+    out: &mut [u8],
+) -> Result<usize, i32> {
+    // This is the base PF payload. Optional platform and virtualization
+    // services must supply their own state before those paths can be enabled.
+    let info = R620SystemInfo {
+        pci,
+        pci_config_mirror: [nv_rs_core::gpu::registers::PCFG_BASE, 0x1000],
+        chipset_l1ss: 0,
+        pcie_control_and_link: [0, raw.pcie_device_control2, raw.pcie_link_cap],
+        pcie_atomics: 0,
+        pcie_atomic_completer: 0,
+        notify_op_dma,
+        console_bytes: 0,
+        max_user_va: raw.max_user_va,
+        host_page_bytes: raw.host_page_bytes,
+        timeout_us: [1_800_000, 4_000_000, 30_000_000],
+        hypervisor_and_virtual_config: [0, 0],
+        vf_count_and_offset: [0, 0],
+        vf_bar_addresses: [0; 3],
+        timer_offset_ns: 0,
+        grid_build_csp: 0,
+        flags: [0, 0, 1 << 8, 0], // Unix default channel interleaving
+        driver_changelist: 0,
+    };
+    info.encode_linux_x86_64(out).map_err(status_errno)
+}
+
+#[inline(never)]
+fn stage_r620_boot_assets(
+    lease: &GpuLease,
+    boot_id: BootId,
+    owner: &mut R620PreparedDma,
+    firmware_bytes: u64,
+    signature_bytes: u64,
+) -> Result<(), i32> {
+    let pci = lease.pci_token();
+    let dma = &mut owner.dma;
+    let ada = boot_id.arch_family() == Some(ArchFamily::Ada);
+    stage_r620_queue_dma(dma, &mut owner.queues, owner.bindata.args(), ada)?;
+    unsafe { nv_rs_bringup_note(pci, NOTE_GSP_QUEUE_DMA, R620BootQueues::PAGE_COUNT as u32) };
+    if ada {
+        stage_ada_sysmem_flush(dma, &mut owner.sysmem_flush)?;
+        let notify_op = owner.queues.notify_op.as_ref().ok_or(-5)?;
+        owner.system_info_bytes =
+            encode_r620_linux_system_info(lease, notify_op.mapping.address, &mut owner.system_info)?;
+        let (boot, descriptor, boot_bytes) = stage_ada_boot_dma(pci, dma)?;
+        let boot = owner.boot.insert(boot);
+        owner.app_version = descriptor.app_version;
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_BOOT_DMA, boot_bytes) };
+        stage_ada_sec2_images(lease, dma, &mut owner.sec2, &mut owner.scrubber)?;
+        let firmware = AdaWprFirmware {
+            radix3_dma: owner.image.root.as_ref().ok_or(-5)?.mapping.address,
+            firmware_bytes,
+            bootloader_dma: boot.mapping.address,
+            bootloader_bytes: u64::from(boot_bytes),
+            bootloader: &descriptor,
+            signature_dma: owner.signature.as_ref().ok_or(-5)?.mapping.address,
+            signature_bytes,
+        };
+        let (wpr, frts_offset) = stage_r620_ada_wpr(lease, dma, &firmware)?;
+        owner.wpr = Some(wpr);
+        let bytes = stage_r620_ada_fwsec(
+            lease, dma, frts_offset, &mut owner.fwsec, &mut owner.fwsec_descriptor,
+            &mut owner.fwsec_sb,
+        )?;
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_FWSEC_DMA, bytes) };
+    }
+    Ok(())
+}
+
+fn stage_ada_sysmem_flush(dma: &mut LinuxDma, target: &mut Option<DmaBuffer>) -> Result<(), i32> {
+    let buffer = target.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
+    dma.flush_backing(&buffer.backing).map_err(|err| err.0)
+}
+
+#[inline(never)]
+fn stage_firmware_dma(
+    dma: &mut LinuxDma,
+    target: &mut R620RadixDma,
+    image: &[u8],
+    layout: GspRadix3Layout,
+    tables: &mut [u8],
+    segments: &mut [(u64, u64)],
+) -> Result<(), i32> {
+    for ((part, slot), segment) in image
+        .chunks(GSP_IMAGE_DMA_CHUNK)
+        .zip(&mut target.parts)
+        .zip(segments.iter_mut())
+    {
+        let bytes = (part.len().div_ceil(4096) * 4096) as u64;
+        let buffer = slot.write(DmaBuffer::allocate(dma, bytes)?);
+        target.part_count += 1;
+        *segment = (buffer.mapping.address, bytes);
+        unsafe { dma.write_backing(&buffer.backing, 0, part) }.map_err(|err| err.0)?;
+        dma.flush_backing(&buffer.backing).map_err(|err| err.0)?;
+    }
+    let table = target.root.insert(DmaBuffer::allocate(dma, layout.pt_bytes)?);
+    layout
+        .write_zeroed_tables(table.mapping.address, segments, tables)
+        .ok_or(-22)?;
+    unsafe { dma.write_backing(&table.backing, 0, tables) }.map_err(|err| err.0)?;
+    dma.flush_backing(&table.backing).map_err(|err| err.0)
+}
+
+/// Validate and stage the Ada production bootloader in its own allocation.
+#[inline(never)]
+fn stage_ada_boot_dma(
+    pci: *mut c_void,
+    dma: &mut LinuxDma,
+) -> Result<(DmaBuffer, gsp_image::AdaBootDescriptor, u32), i32> {
+    let image =
+        unsafe { LoadedGspFirmware::request_named(pci, b"nvidia/620.70.06/gsp_ad102_boot.bin\0") }?;
+    let desc = unsafe {
+        LoadedGspFirmware::request_named(pci, b"nvidia/620.70.06/gsp_ad102_boot.desc\0")
+    }?;
+    let image = image.bytes();
+    let descriptor = gsp_image::AdaBootDescriptor::parse(desc.bytes(), image).ok_or(-22)?;
+    let buffer = DmaBuffer::allocate(dma, image.len().next_multiple_of(4096) as u64)?;
+    // The address is not visible to the device during preflight.
+    let status = unsafe { dma.write_backing(&buffer.backing, 0, image) }
+        .and_then(|()| dma.flush_backing(&buffer.backing))
+        .map_err(|err| err.0);
+    if let Err(err) = status {
+        buffer.release(dma);
+        return Err(err);
+    }
+    Ok((buffer, descriptor, image.len() as u32))
+}
+
+#[inline(never)]
+fn release_ada_sec2_booters(
+    dma: &mut LinuxDma,
+    buffers: &mut [Option<(DmaBuffer, gsp_image::AdaSec2Dma)>; 2],
+) {
+    for slot in buffers {
+        if let Some((buffer, _)) = slot.take() {
+            buffer.release(dma);
+        }
+    }
+}
+
+/// Stage the production SEC2 Booter Load, Booter Unload and scrubber images.
+#[inline(never)]
+fn stage_ada_sec2_images(
+    lease: &GpuLease,
+    dma: &mut LinuxDma,
+    buffers: &mut [Option<(DmaBuffer, gsp_image::AdaSec2Dma)>; 2],
+    scrubber: &mut Option<(DmaBuffer, gsp_image::AdaSec2Dma)>,
+) -> Result<(), i32> {
+    let pci = lease.pci_token();
+    for ((image, desc, signatures), slot) in [
+        (
+            b"nvidia/620.70.06/gsp_ad102_sec2_load.bin\0".as_slice(),
+            b"nvidia/620.70.06/gsp_ad102_sec2_load.desc\0".as_slice(),
+            b"nvidia/620.70.06/gsp_ad102_sec2_load.sig\0".as_slice(),
+        ),
+        (
+            b"nvidia/620.70.06/gsp_ad102_sec2_unload.bin\0".as_slice(),
+            b"nvidia/620.70.06/gsp_ad102_sec2_unload.desc\0".as_slice(),
+            b"nvidia/620.70.06/gsp_ad102_sec2_unload.sig\0".as_slice(),
+        ),
+        (
+            b"nvidia/620.70.06/gsp_ad102_sec2_scrub.bin\0".as_slice(),
+            b"nvidia/620.70.06/gsp_ad102_sec2_scrub.desc\0".as_slice(),
+            b"nvidia/620.70.06/gsp_ad102_sec2_scrub.sig\0".as_slice(),
+        ),
+    ]
+    .into_iter()
+    .zip(buffers.iter_mut().chain(core::iter::once(scrubber)))
+    {
+        let image = unsafe { LoadedGspFirmware::request_named(pci, image) }?;
+        let desc = unsafe { LoadedGspFirmware::request_named(pci, desc) }?;
+        let signatures = unsafe { LoadedGspFirmware::request_named(pci, signatures) }?;
+        stage_ada_sec2_image(dma, slot, image.bytes(), desc.bytes(), signatures.bytes(), |address| {
+            let mut regs = unsafe { lease.lock_register_io() }?;
+            regs.read32(address).map_err(status_errno)
+        })?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn stage_ada_sec2_image(
+    dma: &mut LinuxDma,
+    slot: &mut Option<(DmaBuffer, gsp_image::AdaSec2Dma)>,
+    image: &[u8],
+    desc: &[u8],
+    signatures: &[u8],
+    read_fuse: impl FnOnce(u32) -> Result<u32, i32>,
+) -> Result<(), i32> {
+    let booter = gsp_image::AdaSec2Booter::parse(image, desc, signatures).ok_or(-22)?;
+    let fuse = read_fuse(booter.fuse_register().ok_or(-22)?)?;
+    let (offset, patch) = booter
+        .signature_patch(u32::BITS - fuse.leading_zeros())
+        .ok_or(-34)?;
+    let buffer = DmaBuffer::allocate(dma, image.len().next_multiple_of(4096) as u64)?;
+    let descriptor = match booter.staged_load(buffer.mapping.address) {
+        Ok(descriptor) => descriptor,
+        Err(status) => {
+            buffer.release(dma);
+            return Err(status_errno(status));
+        }
+    };
+    let (buffer, _) = slot.insert((buffer, descriptor));
+    unsafe {
+        dma.write_backing(&buffer.backing, 0, image)
+            .and_then(|()| dma.write_backing(&buffer.backing, offset as u64, patch))
+    }
+    .and_then(|()| dma.flush_backing(&buffer.backing))
+    .map_err(|err| err.0)
+}
+
+// R620 _kgspInitLibosLoggingStructures registration order for LibOS3
+// with release-build sizes. LOGINIT must precede the other regions.
+const ADA_LIBOS_LOGS: [([u8; 8], u64); 8] = [
+    (*b"LOGINIT\0", 0x10000),
+    (*b"LOGINTR\0", 0x10000),
+    (*b"LOGRM\0\0\0", 0x10000),
+    (*b"LOGMNOC\0", 0x10000),
+    (*b"LOGDBG\0\0", 0x10000),
+    (*b"LOGROOT\0", 0x1000),
+    (*b"LOGRMON\0", 0x1000),
+    (*b"LOGKRNL\0", 0x10000),
+];
+
+struct R620QueueDma {
+    shared: Option<DmaBuffer>,
+    rm_args: Option<DmaBuffer>,
+    libos_args: Option<DmaBuffer>,
+    state_monitor: Option<DmaBuffer>,
+    notify_op: Option<DmaBuffer>,
+    logs: [Option<DmaBuffer>; ADA_LIBOS_LOGS.len()],
+}
+
+impl R620QueueDma {
+    fn release(&mut self, dma: &mut LinuxDma) {
+        for log in &mut self.logs {
+            if let Some(buffer) = log.take() {
+                buffer.release(dma);
+            }
+        }
+        for slot in [
+            &mut self.libos_args,
+            &mut self.rm_args,
+            &mut self.state_monitor,
+            &mut self.notify_op,
+            &mut self.shared,
+        ] {
+            if let Some(buffer) = slot.take() {
+                buffer.release(dma);
+            }
+        }
+    }
+}
+
+/// Coherent Linux backing for the R620 queues. The transport serializes
+/// access and uses the hardware cursors to establish slot ownership.
+struct LinuxR620Queue<'a> {
+    dma: &'a mut LinuxDma,
+    buffer: &'a DmaBuffer,
+}
+
+impl R620QueueMemory for LinuxR620Queue<'_> {
+    fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<(), NvStatus> {
+        let end = offset.checked_add(out.len()).ok_or(NvStatus::INVALID_ARGUMENT)?;
+        if offset < R620BootQueues::STATUS_OFFSET || end > R620BootQueues::DMA_BYTES {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.dma
+            .sync_for_cpu(&self.buffer.backing, &self.buffer.mapping, offset as u64, out.len() as u64)
+            .map_err(|_| NvStatus(0xffff))?;
+        // The firmware may still be publishing the status header. Read its
+        // words separately. The linker validates the resulting snapshot.
+        if offset == R620BootQueues::STATUS_OFFSET && out.len() == 32 {
+            for (index, word) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *word = unsafe {
+                    self.dma.read_shared_word(
+                        &self.buffer.backing,
+                        &self.buffer.mapping,
+                        (offset + index * 4) as u64,
+                    )
+                }
+                .map_err(|_| NvStatus(0xffff))?
+                .to_le_bytes();
+            }
+            return Ok(());
+        }
+        // Other reads cover firmware-published entries owned by the host.
+        unsafe { self.dma.read_backing(&self.buffer.backing, offset as u64, out) }
+            .map_err(|_| NvStatus(0xffff))
+    }
+
+    fn write(&mut self, offset: usize, source: &[u8]) -> Result<(), NvStatus> {
+        let end = offset.checked_add(source.len()).ok_or(NvStatus::INVALID_ARGUMENT)?;
+        let command = offset >= R620BootQueues::COMMAND_OFFSET + R620BootQueues::PAGE_BYTES
+            && end <= R620BootQueues::STATUS_OFFSET;
+        let status_magic = offset >= R620BootQueues::STATUS_OFFSET + 32
+            && end <= R620BootQueues::DMA_BYTES
+            && source == nv_rs_core::gpu::gsp_rpc::MCTP_MAGIC_SEEN.to_le_bytes();
+        if !command && !status_magic {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        unsafe { self.dma.write_backing(&self.buffer.backing, offset as u64, source) }
+            .map_err(|_| NvStatus(0xffff))?;
+        self.dma
+            .sync_for_device(&self.buffer.backing, &self.buffer.mapping, offset as u64, source.len() as u64)
+            .map_err(|_| NvStatus(0xffff))
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuestAdaRun {
+    DmaFailure,
+    SuspendDoorbellFailure,
+    SuspendTimeout,
+    PublishIdentity,
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn guest_r620_pci_info(pci: *mut c_void, info: &mut LinuxGspPciInfo) -> Result<(), i32> {
+    let status = unsafe { nv_rs_pci_gsp_info(pci, info) };
+    if status != 0 || info.pci_identity[0] != 0x11e8_1234 || info.bars[0] == 0
+        || info.host_page_bytes != 4096 || info.max_user_va < (1 << 32)
+    {
+        return Err(-5);
+    }
+    Ok(())
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn test_r620_publish_identity(pci: *mut c_void) -> Result<(), i32> {
+    let lease = unsafe { crate::gpu_registry::acquire_pci(pci) }?;
+    let mut info = LinuxGspPciInfo::default();
+    guest_r620_pci_info(pci, &mut info)?;
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    let mut owner = R620PreparedDma::allocate(pci)?;
+    attach_r620_owner(&lease, &mut guard, owner)?;
+    #[cfg(nv_rs_edu_r620_image)]
+    {
+        let fw = gsp_image::GspFirmware::parse(include_bytes!(env!("NV_RS_R620_TEST_IMAGE")))
+            .map_err(|_| -22)?;
+        let boot = lease.boot()?;
+        let profile = BootId::decode(boot.boot0, boot.boot42).profile().ok_or(-95)?;
+        let image = fw.fwimage().ok_or(-22)?;
+        let signature = fw.signature_for(&profile, false).ok_or(-22)?;
+        let layout = GspRadix3Layout::compute(image.len() as u64).ok_or(-22)?;
+        if image.len() <= 8 * 1024 * 1024
+            || !fw.validate_version(gsp_image::expected_fw_version(GspAbiVersion::R620))
+        {
+            return Err(-22);
+        }
+        stage_r620_image(unsafe { owner.as_mut() }, image, signature, layout)?;
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_IMAGE_DMA, layout.num_pages as u32) };
+    }
+    #[cfg(nv_rs_edu_r620_bindata)]
+    {
+        let bindata = include_bytes!(env!("NV_RS_R620_TEST_BINDATA")).as_slice();
+        let layout = GspRadix3Layout::compute(bindata.len() as u64).ok_or(-22)?;
+        let owner = unsafe { owner.as_mut() };
+        stage_r620_radix(&mut owner.dma, &mut owner.bindata, bindata, layout)?;
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_BINDATA_DMA, layout.num_pages as u32) };
+    }
+    let result = test_r620_init_exchange(
+        unsafe { owner.as_mut() }, &info, GuestAdaRun::PublishIdentity,
+    );
+    // Firmware MMIO is modeled by a private register adapter. The EDU device
+    // never learns these physical addresses and can never consume the buffers.
+    unsafe { owner.as_mut() }.dma_exposed = false;
+    result
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn test_r620_queue_dma(lease: &GpuLease) -> Result<(), i32> {
+    unsafe {
+        let pci = lease.pci_token();
+        let mut pci_info = LinuxGspPciInfo::default();
+        guest_r620_pci_info(pci, &mut pci_info)?;
+        let mut guard = lease.lock_register_io()?;
+        for run in [GuestAdaRun::DmaFailure, GuestAdaRun::SuspendDoorbellFailure, GuestAdaRun::SuspendTimeout] {
+            let fail_after_dma = run == GuestAdaRun::DmaFailure;
+            let prepared = R620PreparedDma::allocate(pci)?;
+            attach_r620_owner(lease, &mut guard, prepared)?;
+            let stored = lease.software_allocation(&mut guard, &R620_OWNER_OPS)?
+                .cast::<R620PreparedDma>();
+            if stored != prepared {
+                return Err(-5);
+            }
+            let result = test_r620_init_exchange(
+                &mut *stored.as_ptr(), &pci_info, run,
+            );
+            let close = lease.close_software(&mut guard, &R620_OWNER_OPS);
+            if close != Err(-16) {
+                return result.and(close).and(Err(-5));
+            }
+            // The fake register adapter never gives QEMU's PCI device the
+            // firmware DMA addresses, including on the injected failure.
+            let mut retained = lease.software_allocation(&mut guard, &R620_OWNER_OPS)?
+                .cast::<R620PreparedDma>();
+            if retained != stored || retained.as_ref().linked.is_some() == fail_after_dma {
+                return Err(-5);
+            }
+            let close = if fail_after_dma {
+                if retire_stopped_r620(lease, &mut guard) != Err(-16) {
+                    return Err(-5);
+                }
+                // This failure involved only fake MMIO, so the EDU function
+                // never learned a firmware DMA address.
+                retained.as_mut().dma_exposed = false;
+                lease.close_software(&mut guard, &R620_OWNER_OPS)
+            } else {
+                if retained.as_mut().confirm_stopped_dma(|| Err(-110)) != Err(-110)
+                    || lease.close_software(&mut guard, &R620_OWNER_OPS) != Err(-16)
+                {
+                    return Err(-5);
+                }
+                // Exercise the PCI adapter against real guest config space.
+                let status = nv_rs_pci_bus_master(pci, true);
+                if status != 0 {
+                    return Err(status);
+                }
+                retire_stopped_r620(lease, &mut guard)
+            };
+            result.and(close)?;
+            if lease.software_allocation(&mut guard, &R620_OWNER_OPS) != Err(-2) {
+                return Err(-5);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[inline(never)]
+fn stage_guest_ada_images(owner: &mut R620PreparedDma) -> Result<(), i32> {
+    use nv_rs_core::gpu::fwsec_vbios::FwsecV3;
+
+    const FWSEC_IMAGE: [u8; 768] = [0; 768];
+    const BOOTER_IMAGE: [u8; 1024] = [0; 1024];
+    const SIGNATURE: [u8; 384] = [0; 384];
+    let fwsec = FwsecV3 {
+        image: &FWSEC_IMAGE, signatures: &SIGNATURE, imem_size: 256, imem_phys: 0,
+        imem_virt: 256, dmem_size: 512, dmem_phys: 0, signature_dmem_offset: 0,
+        interface_offset: 0, engine_mask: 4, ucode_id: 9, signature_count: 1,
+        signature_versions: 1,
+    };
+    let fw = owner.fwsec.insert(DmaBuffer::allocate(&mut owner.dma, 4096)?);
+    owner.fwsec_descriptor = Some(
+        AdaFwsecDma::from_staged(&fwsec, fw.mapping.address, 0x100000).map_err(status_errno)?,
+    );
+    let buffer = DmaBuffer::allocate(&mut owner.dma, 4096)?;
+    match AdaFwsecDma::from_staged_command(&fwsec, buffer.mapping.address, FwsecCommand::SecureBoot) {
+        Ok(descriptor) => owner.fwsec_sb = Some((buffer, descriptor)),
+        Err(status) => {
+            buffer.release(&mut owner.dma);
+            return Err(status_errno(status));
+        }
+    }
+    let mut metadata = [0; 60];
+    for (out, value) in metadata.as_chunks_mut::<4>().0.iter_mut()
+        .zip([0u32, 256, 512, 512, 1, 256, 256, 256, 0, 528, 0, 1, 1, 3, 1])
+    {
+        *out = value.to_le_bytes();
+    }
+    for slot in &mut owner.sec2 {
+        stage_ada_sec2_image(&mut owner.dma, slot, &BOOTER_IMAGE, &metadata, &SIGNATURE, |_| Ok(0))?;
+    }
+    #[cfg(not(nv_rs_edu_scrubber_asset))]
+    stage_ada_sec2_image(
+        &mut owner.dma, &mut owner.scrubber, &BOOTER_IMAGE, &metadata, &SIGNATURE, |_| Ok(0),
+    )?;
+    #[cfg(nv_rs_edu_scrubber_asset)]
+    stage_guest_scrubber_asset(owner)?;
+    owner.wpr = Some(DmaBuffer::allocate(&mut owner.dma, 4096)?);
+    owner.app_version = 0x1234;
+    Ok(())
+}
+
+#[cfg(all(nv_rs_edu_guest, nv_rs_edu_scrubber_asset))]
+#[inline(never)]
+fn stage_guest_scrubber_asset(owner: &mut R620PreparedDma) -> Result<(), i32> {
+    let image = include_bytes!(concat!(env!("NV_RS_ADA_SCRUBBER_DIR"), "/gsp_ad102_sec2_scrub.bin"));
+    let desc = include_bytes!(concat!(env!("NV_RS_ADA_SCRUBBER_DIR"), "/gsp_ad102_sec2_scrub.desc"));
+    let signatures = include_bytes!(concat!(env!("NV_RS_ADA_SCRUBBER_DIR"), "/gsp_ad102_sec2_scrub.sig"));
+    stage_ada_sec2_image(&mut owner.dma, &mut owner.scrubber, image, desc, signatures, |address| {
+        if address != 0x0082_4170 {
+            return Err(-22);
+        }
+        Ok(1)
+    })?;
+    let (buffer, _) = owner.scrubber.as_ref().ok_or(-5)?;
+    let mut patch = [0; 384];
+    unsafe { owner.dma.read_backing(&buffer.backing, 6656, &mut patch) }.map_err(|err| err.0)?;
+    if patch.iter().zip(&signatures[..384]).any(|(&a, &b)| core::hint::black_box(a) != b) {
+        return Err(-5);
+    }
+    Ok(())
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[inline(never)]
+fn test_r620_init_exchange(
+    owner: &mut R620PreparedDma,
+    pci_info: &LinuxGspPciInfo,
+    run: GuestAdaRun,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::{
+        gsp_rpc::{
+            gmcapi_cmd, pack_gmcapi_620, pack_message_620, unpack_gmcapi_620, unpack_message_620,
+            AllocRootPayload, GmcApiHeader, RpcHeader, ALLOC_ROOT_PAYLOAD_BYTES, NVDM_TYPE_RM_RPC,
+            MCTP_MAGIC_SEEN,
+        },
+        gsp_transport::R620Incoming,
+    };
+
+    struct FirmwareRegisters {
+        state: u8,
+        scrubber_started: bool,
+        fail_after_dma: bool,
+        fail_suspend_doorbell: bool,
+        gsp_reset: u32,
+        sec2_reset: u32,
+        libos: u64,
+        wpr: u64,
+        flush_dma: u64,
+        flush_hi: u32,
+        flush_lo: u32,
+    }
+    impl RegisterIo for FirmwareRegisters {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match (offset, self.state) {
+                (0x100c40, 0) => self.flush_hi,
+                (0x100c10, 0) => self.flush_lo,
+                (0x1100f4 | 0x8400f4, _) => 1 << 31,
+                (0x1103c0, _) => self.gsp_reset,
+                (0x8403c0, _) => self.sec2_reset,
+                (0x110624 | 0x110600 | 0x840624 | 0x840600 | 0x840040 | 0x840044, _) => 0,
+                (0x110118 | 0x840118, _) => 2,
+                (0x110100, state) => u32::from(matches!(state, 1 | 12)) << 4,
+                (0x840100, state) => u32::from(matches!(state, 4 | 13)
+                    || (state == 0 && self.scrubber_started)) << 4,
+                (0x1180fc, 0) => u32::from(self.scrubber_started) * (3 << 29),
+                (0x1438, 1) => 0,
+                (0x1fa828, 0 | 13) => 0,
+                (0x1fa828, 1 | 12) => 0x20,
+                (0x1fa824, 1) => 0x1000,
+                (0x111388, 5) => 0x80,
+                (0x110c04, 6) => 0,
+                (0x110c04, 8) => 1,
+                (0x110c04, 15) => 2,
+                (0x110c80, 7) => 1,
+                (0x110c80, 14 | 16 | 17) => 4,
+                (0x110040, 9) => 0,
+                (0x110040, 10) => 1 << 31,
+                (0x118128, 12) => 1,
+                (0x118234, 12) => 0xff,
+                (0x1454, 12) => 0,
+                _ => return Err(NvStatus::INVALID_ARGUMENT),
+            })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match (offset, value, self.state) {
+                (0x100c40, high, 0) if high == (self.flush_dma >> 40) as u32 => self.flush_hi = high,
+                (0x100c10, low, 0) if self.flush_hi == (self.flush_dma >> 40) as u32
+                    && low == (self.flush_dma >> 8) as u32 => self.flush_lo = low,
+                (0x1103c0, value, 0 | 1 | 10) => self.gsp_reset = value,
+                (0x8403c0, value, 0 | 3 | 12) => self.sec2_reset = value,
+                (0x840100, 2, 0) if !self.scrubber_started => {
+                    if self.flush_lo != (self.flush_dma >> 8) as u32
+                        || self.flush_hi != (self.flush_dma >> 40) as u32
+                    {
+                        return Err(NvStatus::INVALID_ARGUMENT);
+                    }
+                    self.scrubber_started = true;
+                    if self.fail_after_dma {
+                        return Err(NvStatus(0xffff));
+                    }
+                }
+                (0x110100, 2, 0) if self.scrubber_started => self.state = 1,
+                (0x111668, 0x111, 1)
+                | (0x840100, 2, 3) | (0x110080, 0x1234, 4)
+                | (0x110c84, 0, 5) | (0x110c00, 1, 6) | (0x110c84, 1, 7)
+                | (0x110084, 0x197, 10)
+                | (0x110100, 2, 11) | (0x840100, 2, 12) => self.state += 1,
+                (0x110c00, 2, 8) => self.state = 14,
+                (0x110c84, 2, 14) => self.state = 16,
+                (0x110c84, 3, 16) => self.state = 17,
+                (0x110c84, 4, 17) => self.state = 15,
+                (0x110c00, 3, 15) => {
+                    self.state = 9;
+                    if self.fail_suspend_doorbell {
+                        return Err(NvStatus(0xffff));
+                    }
+                }
+                (0x110040, low, 2) if low == self.libos as u32 => {}
+                (0x110044, high, 2) if high == (self.libos >> 32) as u32 => self.state = 3,
+                (0x840040, low, 3) if low == self.wpr as u32 => {}
+                (0x840044, high, 3) if high == (self.wpr >> 32) as u32 => {}
+                (0x840040 | 0x840044, 0xff, 12) => {}
+                (0x110084 | 0x110624 | 0x11010c | 0x110600 | 0x110110 | 0x110128
+                | 0x110114 | 0x11011c | 0x110118 | 0x111210 | 0x11119c | 0x111198
+                | 0x111180 | 0x110104, _, 0 | 11) => {}
+                (0x840084 | 0x840624 | 0x84010c | 0x840600 | 0x840110 | 0x840128
+                | 0x840114 | 0x84011c | 0x840118 | 0x841210 | 0x84119c | 0x841198
+                | 0x841180 | 0x840104, _, 0 | 3 | 12) => {}
+                _ => return Err(NvStatus::INVALID_ARGUMENT),
+            }
+            Ok(())
+        }
+    }
+
+    stage_r620_queue_dma(&mut owner.dma, &mut owner.queues, owner.bindata.args(), true)?;
+    stage_ada_sysmem_flush(&mut owner.dma, &mut owner.sysmem_flush)?;
+    check_guest_libos_args(&mut owner.dma, &owner.queues)?;
+    if let Some((root, bytes)) = owner.bindata.args() {
+        let args = owner.queues.rm_args.as_ref().ok_or(-5)?;
+        let mut record = [0; 16];
+        unsafe { owner.dma.read_backing(&args.backing, 0x98, &mut record) }
+            .map_err(|err| err.0)?;
+        if record[..8] != root.to_le_bytes() || record[8..] != bytes.to_le_bytes() {
+            return Err(-5);
+        }
+    }
+    stage_guest_ada_images(owner)?;
+    const CHIP_ID: u32 = 0x197;
+    const POLL_LIMIT: u32 = 2;
+    const FRAME_BYTES: usize = 16 * MSG_PAGE_BYTES;
+    const NAME: &[u8] = b"NVIDIA GeForce RTX 4060 Laptop GPU";
+    const NAME_BYTES: usize = NAME.len() + 1;
+    const GID: [u8; 16] = [0xa5; 16];
+    let scratch = NonNull::new(
+        unsafe { nv_rs_clock_store_alloc(FRAME_BYTES) }.cast::<u8>(),
+    ).ok_or(-12)?;
+    let frame = unsafe {
+        core::slice::from_raw_parts_mut(scratch.as_ptr(), FRAME_BYTES)
+    };
+    let result = (|| {
+        let pci = R620PciInfo::from_linux_bars(pci_info.pci_identity, pci_info.bars, 0x100)
+            .ok_or(-22)?;
+        let notify_op_dma = owner.queues.notify_op.as_ref().ok_or(-5)?.mapping.address;
+        owner.system_info_bytes =
+            encode_r620_linux_pf(pci, pci_info, notify_op_dma, &mut owner.system_info)?;
+        let shared = owner.queues.shared.as_ref().ok_or(-5)?;
+        let status_header = [2u32, 0x80000, 4096, 127, 4096, 0, 0, 0];
+        for (out, value) in frame.as_chunks_mut::<4>().0.iter_mut().zip(status_header) {
+            *out = value.to_le_bytes();
+        }
+        let status = R620BootQueues::STATUS_OFFSET as u64;
+        let status_slot = status + MSG_PAGE_BYTES as u64;
+        unsafe { owner.dma.write_backing(&shared.backing, status, &frame[..32]) }
+            .map_err(|err| err.0)?;
+        const GID_OFFSET: usize = 24 + NAME_BYTES.next_multiple_of(8);
+        let mut response = [0u8; GID_OFFSET + 32];
+        response[..8].copy_from_slice(&0x1_2000_1010u64.to_le_bytes());
+        response[8..16].copy_from_slice(&(8u64 << 30).to_le_bytes());
+        response[16..24].copy_from_slice(&((NAME_BYTES as u64) << 32 | 0x3000_2000).to_le_bytes());
+        for (dst, &src) in response[24..].iter_mut().zip(NAME) {
+            *dst = core::hint::black_box(src);
+        }
+        response[GID_OFFSET..GID_OFFSET + 8].copy_from_slice(&0x10_3000_2002u64.to_le_bytes());
+        response[GID_OFFSET + 8..GID_OFFSET + 24].copy_from_slice(&GID);
+        response[GID_OFFSET + 24..].copy_from_slice(&0x1_0000_0004u64.to_le_bytes());
+        let response_len = pack_gmcapi_620(
+            frame,
+            GmcApiHeader::response(gmcapi_cmd::GSP_INIT, response.len() as u32, 17, 0),
+            &response,
+        ).map_err(|_| -22)?;
+        unsafe { owner.dma.write_backing(&shared.backing, status_slot, &frame[..response_len]) }
+            .map_err(|err| err.0)?;
+
+        let mut regs = FirmwareRegisters {
+            state: 0,
+            scrubber_started: false,
+            fail_after_dma: run == GuestAdaRun::DmaFailure,
+            fail_suspend_doorbell: run == GuestAdaRun::SuspendDoorbellFailure,
+            gsp_reset: 0,
+            sec2_reset: 0,
+            libos: owner.queues.libos_args.as_ref().ok_or(-5)?.mapping.address,
+            wpr: owner.wpr.as_ref().ok_or(-5)?.mapping.address,
+            flush_dma: owner.sysmem_flush.as_ref().ok_or(-5)?.mapping.address,
+            flush_hi: 0,
+            flush_lo: 0,
+        };
+        let boot = owner.start_ada(&mut regs, frame, CHIP_ID, POLL_LIMIT, 17, || Ok(()), |_| false, |_| {}, |_, _| {});
+        if run == GuestAdaRun::DmaFailure {
+            if !matches!(boot, Err(-5)) || !regs.scrubber_started || !owner.dma_exposed
+                || owner.start_error != Some(-5)
+            {
+                return Err(-5);
+            }
+            return Ok(());
+        }
+        let info = boot?;
+        if info.framebuffer_bytes != Some(8 << 30) || regs.state != 8 {
+            return Err(-5);
+        }
+        let queues = owner.linked.as_mut().ok_or(-5)?;
+        let shared = owner.queues.shared.as_ref().ok_or(-5)?;
+        let dma = &mut owner.dma;
+        let system = &owner.system_info[..owner.system_info_bytes];
+        let command_slot = (R620BootQueues::COMMAND_OFFSET + MSG_PAGE_BYTES) as u64;
+        unsafe { dma.read_backing(&shared.backing, command_slot, &mut frame[..MSG_PAGE_BYTES]) }
+            .map_err(|err| err.0)?;
+        let (header, sent) = unpack_gmcapi_620(&frame[..MSG_PAGE_BYTES]).map_err(|_| -22)?;
+        if header.command_id() != gmcapi_cmd::GSP_INIT || header.sequence != 17
+            || sent.len() != system.len()
+            || sent.iter().zip(system).any(|(&actual, &expected)| core::hint::black_box(actual) != expected)
+        {
+            return Err(-5);
+        }
+        let mut notify_dma = None;
+        nv_rs_core::gpu::gsp_info::decode_nvkv(sent, |index, key, value| {
+            if index == 0 && key == 0x1022 {
+                let nv_rs_core::gpu::gsp_info::Value::U64(address) = value else {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                };
+                notify_dma = Some(address);
+            }
+            Ok(())
+        }).map_err(status_errno)?;
+        if notify_dma != Some(notify_op_dma) {
+            return Err(-5);
+        }
+        let mut payload = [0; ALLOC_ROOT_PAYLOAD_BYTES];
+        AllocRootPayload::new(0x77, 42, b"guest-r620").encode(&mut payload).map_err(|_| -22)?;
+        let matches_payload = |bytes: &[u8]| {
+            bytes.len() == payload.len() && bytes.iter().zip(&payload)
+                .all(|(&actual, &expected)| core::hint::black_box(actual) == expected)
+        };
+        let request = RpcHeader::request(func::ALLOC_ROOT, ALLOC_ROOT_PAYLOAD_BYTES as u32, 18, 0);
+        let mut response = request;
+        response.rpc_result = 0;
+        let event = GmcApiHeader::request(gmcapi_cmd::GSP_RESUME_DONE, 8, 31, 0);
+        let event_flags = 1u64.to_le_bytes();
+        let event_bytes = pack_gmcapi_620(frame, event, &event_flags).map_err(|_| -22)?;
+        unsafe { dma.write_backing(&shared.backing, status_slot + 2 * MSG_PAGE_BYTES as u64, &frame[..event_bytes]) }
+            .map_err(|err| err.0)?;
+        frame[..4].copy_from_slice(&MCTP_MAGIC_SEEN.to_le_bytes());
+        unsafe { dma.write_backing(&shared.backing, status_slot + MSG_PAGE_BYTES as u64, &frame[..event_bytes]) }
+            .map_err(|err| err.0)?;
+        let (response_bytes, _) = pack_message_620(
+            frame, NVDM_TYPE_RM_RPC, &response, &payload, false, None,
+        ).map_err(|_| -22)?;
+        unsafe { dma.write_backing(&shared.backing, status_slot + 3 * MSG_PAGE_BYTES as u64, &frame[..response_bytes]) }
+            .map_err(|err| err.0)?;
+        let mut memory = LinuxR620Queue { dma, buffer: shared };
+        queues.submit_rm_rpc(&mut regs, &mut memory, frame, &request, &payload, || false)
+            .map_err(status_errno)?;
+        unsafe { dma.read_backing(&shared.backing, command_slot + MSG_PAGE_BYTES as u64, &mut frame[..MSG_PAGE_BYTES]) }
+            .map_err(|err| err.0)?;
+        let (kind, header, sent) = unpack_message_620(frame, false).map_err(|_| -22)?;
+        if kind != NVDM_TYPE_RM_RPC || header != request || !matches_payload(sent) {
+            return Err(-5);
+        }
+        let mut memory = LinuxR620Queue { dma, buffer: shared };
+        let mut dispatched = false;
+        let mut polls = [true, false].into_iter();
+        let (header, received_bytes) = queues.wait_rm_reply(
+            &mut regs, &mut memory, frame, &request,
+            |_, incoming| {
+                let R620Incoming::Gmc(header, bytes) = incoming else {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                };
+                if dispatched || header != event || bytes != event_flags {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
+                dispatched = true;
+                Ok(())
+            },
+            || polls.next().unwrap_or(false),
+        ).map_err(status_errno)?;
+        let received = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+        if !dispatched || header != response || !matches_payload(&frame[received..received + received_bytes]) {
+            return Err(-5);
+        }
+        if run == GuestAdaRun::PublishIdentity {
+            return Ok(());
+        }
+        let stop_error = if run == GuestAdaRun::SuspendDoorbellFailure { -5 } else { -110 };
+        if owner.stop_ada(&mut regs, frame, 19, |_, _, _, _| Ok(()), || false) != Err(stop_error)
+            || owner.stop_phase != AdaStopPhase::SuspendIssued
+            || !owner.dma_exposed
+        {
+            return Err(-5);
+        }
+        let shared = owner.queues.shared.as_ref().ok_or(-5)?;
+        let dma = &mut owner.dma;
+        unsafe { dma.read_backing(&shared.backing, command_slot + 2 * MSG_PAGE_BYTES as u64, &mut frame[..MSG_PAGE_BYTES]) }
+            .map_err(|err| err.0)?;
+        let (header, sent) = unpack_gmcapi_620(&frame[..MSG_PAGE_BYTES]).map_err(|_| -22)?;
+        if header != GmcApiHeader::request(gmcapi_cmd::GSP_SUSPEND, 8, 19, 0)
+            || sent != [0; 8]
+        {
+            return Err(-5);
+        }
+        let mut wait_once = [true].into_iter();
+        owner.stop_ada(&mut regs, frame, 19, |regs, _, _, _| {
+            if regs.state != 9 {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            regs.state = 10;
+            Ok(())
+        }, || wait_once.next().unwrap_or(false))?;
+        if regs.state != 13 || owner.stop_phase != AdaStopPhase::Stopped || !owner.dma_exposed {
+            return Err(-5);
+        }
+        let name_matches = owner.identity.name().is_some_and(|name| {
+            name.len() == NAME.len()
+                && name.iter().zip(NAME).all(|(&actual, &expected)| {
+                    core::hint::black_box(actual) == expected
+                })
+        });
+        if !name_matches || owner.identity.gid() != Some(GID) {
+            return Err(-5);
+        }
+        if owner.stop_ada(&mut regs, frame, 19, |_, _, _, _| Err(NvStatus::INVALID_ARGUMENT), || false).is_err() {
+            return Err(-5);
+        }
+        Ok(())
+    })();
+    let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
+    result
+}
+
+/// Stage the CPU-owned queue header and cold-boot argument records. This
+/// preflight never publishes queue addresses or advances a hardware pointer.
+#[inline(never)]
+fn stage_r620_queue_dma(
+    dma: &mut LinuxDma,
+    queues: &mut R620QueueDma,
+    bindata: Option<(u64, u64)>,
+    ada: bool,
+) -> Result<(), i32> {
+    let scratch_bytes = R620BootQueues::PTE_BYTES + R620BootQueues::RM_ARGS_BYTES;
+    let scratch =
+        NonNull::new(unsafe { nv_rs_clock_store_alloc(scratch_bytes) }.cast::<u8>())
+            .ok_or(-12)?;
+    let result = (|| {
+        let shared = queues.shared.insert(DmaBuffer::allocate(dma, R620BootQueues::DMA_BYTES as u64)?);
+        let rm_args =
+            queues.rm_args.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
+        let libos_args =
+            queues.libos_args.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
+        let state_monitor =
+            queues.state_monitor.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
+        if ada {
+            // GSP writes notify operation completions to this zeroed surface.
+            let notify_op =
+                queues.notify_op.insert(DmaBuffer::allocate(dma, R620BootQueues::PAGE_BYTES as u64)?);
+            dma.flush_backing(&notify_op.backing).map_err(|err| err.0)?;
+        }
+        let workspace = unsafe { core::slice::from_raw_parts_mut(scratch.as_ptr(), scratch_bytes) };
+        let (table, args) = workspace.split_at_mut(R620BootQueues::PTE_BYTES);
+        R620BootQueues::write_page_table(shared.mapping.address, table).ok_or(-22)?;
+        let header = R620BootQueues::command_header();
+        R620BootQueues::write_cold_rm_args(shared.mapping.address, true, 0, state_monitor.mapping.address, bindata, args)
+            .ok_or(-22)?;
+        unsafe {
+            dma.write_backing(&shared.backing, 0, table)
+                .map_err(|err| err.0)?;
+            dma.write_backing(
+                &shared.backing,
+                R620BootQueues::COMMAND_OFFSET as u64,
+                &header,
+            )
+            .map_err(|err| err.0)?;
+            dma.write_backing(&rm_args.backing, 0, args)
+                .map_err(|err| err.0)?;
+        }
+        stage_r620_libos_args(dma, libos_args, rm_args, &mut queues.logs, ada)?;
+        dma.flush_backing(&shared.backing).map_err(|err| err.0)?;
+        dma.flush_backing(&rm_args.backing).map_err(|err| err.0)?;
+        dma.flush_backing(&state_monitor.backing).map_err(|err| err.0)?;
+        let mut status = [0xff; 32];
+        let mut queue = LinuxR620Queue { dma, buffer: shared };
+        queue.read(R620BootQueues::STATUS_OFFSET, &mut status).map_err(status_errno)?;
+        if status.iter().any(|&byte| byte != 0) {
+            return Err(-5);
+        }
+        Ok(())
+    })();
+    let _ = unsafe { nv_rs_clock_store_free(scratch.as_ptr().cast()) };
+    result
+}
+
+#[inline(never)]
+fn stage_r620_libos_args(
+    dma: &mut LinuxDma,
+    libos: &DmaBuffer,
+    rm: &DmaBuffer,
+    logs: &mut [Option<DmaBuffer>; ADA_LIBOS_LOGS.len()],
+    ada: bool,
+) -> Result<(), i32> {
+    let write_region = |dma: &mut LinuxDma, index: usize, tag, address, bytes| {
+        let entry = LibosMemoryRegionInitArgument::new(
+            tag, address, bytes, LibosMemoryRegionKind::Contiguous, LibosMemoryRegionLoc::Sysmem,
+        ).to_le_bytes();
+        unsafe { dma.write_backing(&libos.backing, (index * entry.len()) as u64, &entry) }
+            .map_err(|err| err.0)
+    };
+    let mut index = 0;
+    if ada {
+        for (slot, (tag, bytes)) in logs.iter_mut().zip(ADA_LIBOS_LOGS) {
+            let buffer = slot.insert(DmaBuffer::allocate(dma, bytes)?);
+            let address = buffer.mapping.address;
+            // The first qword is the zero producer cursor. Stock LibOS logs
+            // carry their own device address in the qword immediately after it.
+            unsafe { dma.write_backing(&buffer.backing, 8, &address.to_le_bytes()) }
+                .map_err(|err| err.0)?;
+            dma.flush_backing(&buffer.backing).map_err(|err| err.0)?;
+            write_region(dma, index, tag, address, bytes)?;
+            index += 1;
+        }
+    }
+    write_region(dma, index, *b"RMARGS\0\0", rm.mapping.address, rm.mapping.bytes)?;
+    dma.flush_backing(&libos.backing).map_err(|err| err.0)
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[inline(never)]
+fn check_guest_libos_args(dma: &mut LinuxDma, queues: &R620QueueDma) -> Result<(), i32> {
+    const TAGS: [u64; 9] = [
+        0x004c_4f47_494e_4954, // LOGINIT
+        0x004c_4f47_494e_5452, // LOGINTR
+        0x0000_004c_4f47_524d, // LOGRM
+        0x004c_4f47_4d4e_4f43, // LOGMNOC
+        0x0000_4c4f_4744_4247, // LOGDBG
+        0x004c_4f47_524f_4f54, // LOGROOT
+        0x004c_4f47_524d_4f4e, // LOGRMON
+        0x004c_4f47_4b52_4e4c, // LOGKRNL
+        0x0000_524d_4152_4753, // RMARGS
+    ];
+    let args = queues.libos_args.as_ref().ok_or(-5)?;
+    let rm_args = queues.rm_args.as_ref().ok_or(-5)?;
+    let monitor = queues.state_monitor.as_ref().ok_or(-5)?;
+    let notify_op = queues.notify_op.as_ref().ok_or(-5)?;
+    let mut surface = [0xff; 24];
+    unsafe { dma.read_backing(&notify_op.backing, 0, &mut surface) }.map_err(|err| err.0)?;
+    if surface.iter().any(|&byte| core::hint::black_box(byte) != 0)
+        || notify_op.mapping.bytes != R620BootQueues::PAGE_BYTES as u64
+    {
+        return Err(-5);
+    }
+    let mut region = [0; 16];
+    unsafe { dma.read_backing(&rm_args.backing, 0x88, &mut region) }.map_err(|err| err.0)?;
+    if region[..8] != monitor.mapping.address.to_le_bytes() || region[8..] != 4096u64.to_le_bytes() {
+        return Err(-5);
+    }
+    for (index, tag) in TAGS.into_iter().enumerate() {
+        let buffer = if index < queues.logs.len() {
+            queues.logs[index].as_ref()
+        } else {
+            queues.rm_args.as_ref()
+        }.ok_or(-5)?;
+        let mut entry = [0; 32];
+        unsafe { dma.read_backing(&args.backing, (index * entry.len()) as u64, &mut entry) }
+            .map_err(|err| err.0)?;
+        if entry[..8] != tag.to_le_bytes()
+            || entry[8..16] != buffer.mapping.address.to_le_bytes()
+            || entry[16..24] != buffer.mapping.bytes.to_le_bytes()
+            || entry[24..] != [1, 1, 0, 0, 0, 0, 0, 0]
+        {
+            return Err(-5);
+        }
+        if index < queues.logs.len() {
+            let mut header = [0; 16];
+            unsafe { dma.read_backing(&buffer.backing, 0, &mut header) }.map_err(|err| err.0)?;
+            if header[..8] != [0; 8] || header[8..] != buffer.mapping.address.to_le_bytes() {
+                return Err(-5);
+            }
+        }
+    }
+    Ok(())
 }
 
 struct KernelSequencerHost<'a> {
     regs: &'a mut LockedGpuRegisters,
     reg_save_area: [u32; 8],
-    dma: &'a mut LinuxDma,
-    cmdq_dma: &'a DmaBuffer,
-    msgq_dma: &'a DmaBuffer,
 }
 
 impl RegisterIo for KernelSequencerHost<'_> {
@@ -582,25 +3368,6 @@ impl RegisterIo for KernelSequencerHost<'_> {
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.regs.write32(offset, value)
-    }
-    fn publish_cmdq(&mut self, ring: &[u8]) -> Result<(), NvStatus> {
-        // Publish the payload before the caller rings the producer index.
-        unsafe {
-            self.dma
-                .write_backing(&self.cmdq_dma.backing, 0, ring)
-                .map_err(|_| NvStatus(0x40))?;
-        }
-        self.dma
-            .flush_backing(&self.cmdq_dma.backing)
-            .map_err(|_| NvStatus(0x40))
-    }
-    fn refresh_msgq(&mut self, ring: &mut [u8]) -> Result<(), NvStatus> {
-        // Copy device-written messages into the CPU ring before decoding.
-        unsafe {
-            self.dma
-                .read_backing(&self.msgq_dma.backing, 0, ring)
-                .map_err(|_| NvStatus(0x40))
-        }
     }
 }
 
@@ -621,42 +3388,13 @@ impl SequencerHost for KernelSequencerHost<'_> {
     }
 }
 
-/// DMA-backed queue sync shared by the live and boot hosts.
-struct GspQueueDma<'a> {
-    dma: &'a mut LinuxDma,
-    cmdq: &'a DmaBuffer,
-    msgq: &'a DmaBuffer,
-}
-
-impl GspQueueDma<'_> {
-    fn publish_cmdq(&mut self, ring: &[u8]) -> Result<(), NvStatus> {
-        unsafe {
-            self.dma
-                .write_backing(&self.cmdq.backing, 0, ring)
-                .map_err(|_| NvStatus(0x40))?;
-        }
-        self.dma
-            .flush_backing(&self.cmdq.backing)
-            .map_err(|_| NvStatus(0x40))
-    }
-
-    fn refresh_msgq(&mut self, ring: &mut [u8]) -> Result<(), NvStatus> {
-        unsafe {
-            self.dma
-                .read_backing(&self.msgq.backing, 0, ring)
-                .map_err(|_| NvStatus(0x40))
-        }
-    }
-}
-
 /// Live PCI BAR0 + sequencer host used by `GspRpcSession` under `nv_rs_rmapi_lock`.
-struct GspPciHost<'a> {
+struct GspPciHost {
     pci: *mut c_void,
     reg_save_area: [u32; 8],
-    queue: Option<GspQueueDma<'a>>,
 }
 
-impl RegisterIo for GspPciHost<'_> {
+impl RegisterIo for GspPciHost {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         if self.pci.is_null() {
             return Err(NvStatus(0x40));
@@ -681,19 +3419,9 @@ impl RegisterIo for GspPciHost<'_> {
             Err(NvStatus(0x40))
         }
     }
-    fn publish_cmdq(&mut self, ring: &[u8]) -> Result<(), NvStatus> {
-        self.queue
-            .as_mut()
-            .map_or(Ok(()), |queue| queue.publish_cmdq(ring))
-    }
-    fn refresh_msgq(&mut self, ring: &mut [u8]) -> Result<(), NvStatus> {
-        self.queue
-            .as_mut()
-            .map_or(Ok(()), |queue| queue.refresh_msgq(ring))
-    }
 }
 
-impl SequencerHost for GspPciHost<'_> {
+impl SequencerHost for GspPciHost {
     fn delay_us(&mut self, us: u32) {
         unsafe { nv_rs_os_busy_us(us) };
     }
@@ -748,7 +3476,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &mut [u8],
+        msgq: &[u8],
         scratch: &mut [u8],
         function: u32,
         tx_payload: &[u8],
@@ -764,7 +3492,7 @@ impl GspRpcEngine {
             tx_payload,
             rx_out,
             expected_rx_len,
-            gsp_abi(),
+            GspAbiVersion::R580,
         )
     }
 
@@ -773,7 +3501,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &mut [u8],
+        msgq: &[u8],
         scratch: &mut [u8],
         function: u32,
         tx_payload: &[u8],
@@ -876,7 +3604,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &mut [u8],
+        msgq: &[u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -912,7 +3640,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &mut [u8],
+        msgq: &[u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -959,7 +3687,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &mut [u8],
+        msgq: &[u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -1008,7 +3736,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &mut [u8],
+        msgq: &[u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -1044,7 +3772,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &mut [u8],
+        msgq: &[u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -1073,7 +3801,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &mut [u8],
+        msgq: &[u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -1107,7 +3835,7 @@ impl GspRpcEngine {
         &mut self,
         host: &mut H,
         cmdq: &mut [u8],
-        msgq: &mut [u8],
+        msgq: &[u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -1149,15 +3877,6 @@ struct LiveGspSession {
     wpr_dma: Option<DmaBuffer>,
     cmdq_dma: Option<DmaBuffer>,
     msgq_dma: Option<DmaBuffer>,
-    /// `kgspCreateRadix3` page tables; the `.fwimage` data pages are the chunks below.
-    radix3_dma: Option<DmaBuffer>,
-    /// `.fwimage` data pages, allocated as [`GSP_RADIX3_CHUNK_BYTES`] runs.
-    radix3_data: [Option<DmaBuffer>; GSP_RADIX3_MAX_CHUNKS],
-    /// `_kgspCreateSignatureMemdesc` buffer (`.fwsignature_<chip>`, 256-byte aligned).
-    signature_dma: Option<DmaBuffer>,
-    /// CrashCat sysmem queue handed to GSP-RM as `sysmemAddrOfCrashReportQueue`.
-    crash_report_dma: Option<DmaBuffer>,
-    bootloader_dma: Option<DmaBuffer>,
 }
 
 impl LiveGspSession {
@@ -1173,39 +3892,32 @@ impl LiveGspSession {
             wpr_dma: None,
             cmdq_dma: None,
             msgq_dma: None,
-            radix3_dma: None,
-            radix3_data: [const { None }; GSP_RADIX3_MAX_CHUNKS],
-            signature_dma: None,
-            crash_report_dma: None,
-            bootloader_dma: None,
+        }
+    }
+
+    #[inline(never)]
+    fn sync_cmdq_to_dma(&mut self) {
+        if let (Some(dma), Some(cmdq_dma)) = (self.dma.as_mut(), self.cmdq_dma.as_ref()) {
+            if !self.workspace.is_null() {
+                let ws = unsafe { &*self.workspace };
+                let _ = unsafe { dma.write_backing(&cmdq_dma.backing, 0, &ws.cmdq) };
+                let _ = dma.flush_backing(&cmdq_dma.backing);
+            }
         }
     }
 
     #[inline(never)]
     fn teardown(&mut self) {
         if self.active && !self.pci.is_null() && !self.workspace.is_null() {
-            let queue = match (
-                self.dma.as_mut(),
-                self.cmdq_dma.as_ref(),
-                self.msgq_dma.as_ref(),
-            ) {
-                (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma {
-                    dma,
-                    cmdq,
-                    msgq,
-                }),
-                _ => None,
-            };
             let mut host = GspPciHost {
                 pci: self.pci,
                 reg_save_area: [0; 8],
-                queue,
             };
             let ws = unsafe { &mut *self.workspace };
             let st = self.engine.unloading_guest_driver(
                 &mut host,
                 &mut ws.cmdq,
-                &mut ws.msgq,
+                &ws.msgq,
                 &mut ws.scratch,
                 &mut ws.tx_payload,
                 &mut ws.rx_payload,
@@ -1213,54 +3925,24 @@ impl LiveGspSession {
                 false,
                 0,
             );
+            self.sync_cmdq_to_dma();
             let note_val = match st {
                 Ok(s) => s.0,
                 Err(s) => 0x8000_0000 | s.0,
             };
             unsafe { nv_rs_bringup_note(self.pci, NOTE_GSP_UNLOAD, note_val) };
         }
-        // `kgspTeardown_TU102` resets the GSP before FWSEC-SB and Booter Unload, so the
-        // engine can no longer write through the addresses it was handed before anything
-        // it addressed is torn down. A failed `UNLOADING_GUEST_DRIVER` leaves GSP-RM
-        // running, which is exactly when that ordering matters.
-        let engine_stopped = if self.pci.is_null() || !reset_gsp_falcon_applies_to(self.family) {
-            false
-        } else {
-            let mut host = GspPciHost {
-                pci: self.pci,
-                reg_save_area: [0; 8],
-                queue: None,
-            };
-            reset_gsp_falcon(&mut host).is_ok()
-        };
         if let Some(mut dma) = self.dma.take() {
-            if engine_stopped {
-                if let Some(b) = self.bootloader_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = self.crash_report_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = self.signature_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = self.radix3_dma.take() {
-                    b.release(&mut dma);
-                }
-                release_radix3_data(&mut self.radix3_data, &mut dma);
-                if let Some(b) = self.msgq_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = self.cmdq_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = self.wpr_dma.take() {
-                    b.release(&mut dma);
-                }
-                let _ = dma.close_in_place();
+            if let Some(b) = self.msgq_dma.take() {
+                b.release(&mut dma);
             }
-            // If the engine could not be stopped, everything it can address stays
-            // allocated: only the host-side descriptors are dropped.
+            if let Some(b) = self.cmdq_dma.take() {
+                b.release(&mut dma);
+            }
+            if let Some(b) = self.wpr_dma.take() {
+                b.release(&mut dma);
+            }
+            let _ = dma.close_in_place();
         }
         if !self.workspace.is_null() {
             let raw = self.workspace;
@@ -1304,11 +3986,6 @@ impl GspSessionPool {
             .any(|s| s.active && (gpu_id == 0 || s.gpu_id == gpu_id))
     }
 
-    /// Exact lookup: unlike [`Self::has_active`], `0` is a real GPU id and not a wildcard.
-    fn has_session(&self, gpu_id: u32) -> bool {
-        self.sessions.iter().any(|s| s.active && s.gpu_id == gpu_id)
-    }
-
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn install(
@@ -1317,11 +3994,11 @@ impl GspSessionPool {
         pci: *mut c_void,
         family: ArchFamily,
         indices: RingIndices,
-        mut dma: LinuxDma,
+        workspace: HeapWorkspace,
+        dma: LinuxDma,
         wpr_dma: DmaBuffer,
         cmdq_dma: DmaBuffer,
         msgq_dma: DmaBuffer,
-        mut workspace: HeapWorkspace,
     ) -> Result<(), i32> {
         if let Some(existing) = self
             .sessions
@@ -1331,40 +4008,6 @@ impl GspSessionPool {
             existing.teardown();
         }
         let Some(slot) = self.sessions.iter_mut().find(|s| !s.active) else {
-            // No slot will take these buffers. The GPU has already booted, so its GSP is
-            // running with these addresses: stop it first, exactly as the non-install path
-            // does. `DmaBuffer` has no `Drop`, so whatever cannot be released safely is
-            // leaked deliberately rather than freed under a live engine.
-            let engine_stopped = if pci.is_null() || !reset_gsp_falcon_applies_to(family) {
-                false
-            } else {
-                let mut host = GspPciHost {
-                    pci,
-                    reg_save_area: [0; 8],
-                    queue: None,
-                };
-                reset_gsp_falcon(&mut host).is_ok()
-            };
-            if engine_stopped {
-                let state = workspace.as_mut();
-                if let Some(b) = state.bootloader_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.crash_report_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.signature_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.radix3_dma.take() {
-                    b.release(&mut dma);
-                }
-                release_radix3_data(&mut state.radix3_data, &mut dma);
-                msgq_dma.release(&mut dma);
-                cmdq_dma.release(&mut dma);
-                wpr_dma.release(&mut dma);
-                let _ = dma.close_in_place();
-            }
             return Err(-12);
         };
         slot.active = true;
@@ -1372,16 +4015,6 @@ impl GspSessionPool {
         slot.pci = pci;
         slot.family = family;
         slot.engine = GspRpcEngine::new(indices, GSP_RPC_POLL_ITERS);
-        {
-            let state = workspace.as_mut();
-            slot.radix3_dma = state.radix3_dma.take();
-            for (dst, src) in slot.radix3_data.iter_mut().zip(state.radix3_data.iter_mut()) {
-                *dst = src.take();
-            }
-            slot.signature_dma = state.signature_dma.take();
-            slot.crash_report_dma = state.crash_report_dma.take();
-            slot.bootloader_dma = state.bootloader_dma.take();
-        }
         slot.workspace = workspace.into_raw();
         slot.dma = Some(dma);
         slot.wpr_dma = Some(wpr_dma);
@@ -1398,16 +4031,16 @@ pub fn has_active_session(gpu_id: u32) -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_active(gpu_id) }
 }
 
-/// Returns `true` if `gpu_id` (exact match, `0` included) has an active live GSP-RM
-/// session. `nv_rs_gpu_first_open` uses it to reuse a session instead of booting GSP a
-/// second time for a GPU that already owns one.
-pub fn has_session_for(gpu_id: u32) -> bool {
-    unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_session(gpu_id) }
-}
-
 /// Returns `true` if any Turing–Blackwell GPU has an active live GSP-RM RPC session.
 pub fn any_active_session() -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).any_active() }
+}
+
+/// The legacy 580 queue bridge has no local-first CPU-RM mirror layer.  The R620
+/// path must answer CPU-owned objects locally and use `r620_post_execute` only
+/// after that lookup has completed.
+pub fn uses_direct_rm_rpc_bridge() -> bool {
+    gsp_abi() == GspAbiVersion::R580 && any_active_session()
 }
 
 /// Sends `UNLOADING_GUEST_DRIVER` (`0x2f`) and tears down the live GSP-RM session for `gpu_id`.
@@ -1449,22 +4082,9 @@ pub fn forward_escape(
     if !session.active || session.pci.is_null() || session.workspace.is_null() {
         return None;
     }
-    let queue = match (
-        session.dma.as_mut(),
-        session.cmdq_dma.as_ref(),
-        session.msgq_dma.as_ref(),
-    ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma {
-            dma,
-            cmdq,
-            msgq,
-        }),
-        _ => None,
-    };
     let mut host = GspPciHost {
         pci: session.pci,
         reg_save_area: [0; 8],
-        queue,
     };
     let ws = unsafe { &mut *session.workspace };
     let status = match escape {
@@ -1477,7 +4097,7 @@ pub fn forward_escape(
                 .rm_free(
                     &mut host,
                     &mut ws.cmdq,
-                    &mut ws.msgq,
+                    &ws.msgq,
                     &mut ws.scratch,
                     &mut ws.tx_payload,
                     &mut ws.rx_payload,
@@ -1498,7 +4118,7 @@ pub fn forward_escape(
                 .rm_control(
                     &mut host,
                     &mut ws.cmdq,
-                    &mut ws.msgq,
+                    &ws.msgq,
                     &mut ws.scratch,
                     &mut ws.tx_payload,
                     &mut ws.rx_payload,
@@ -1524,7 +4144,7 @@ pub fn forward_escape(
                     .alloc_root(
                         &mut host,
                         &mut ws.cmdq,
-                        &mut ws.msgq,
+                        &ws.msgq,
                         &mut ws.scratch,
                         &mut ws.tx_payload,
                         &mut ws.rx_payload,
@@ -1539,7 +4159,7 @@ pub fn forward_escape(
                     .rm_alloc(
                         &mut host,
                         &mut ws.cmdq,
-                        &mut ws.msgq,
+                        &ws.msgq,
                         &mut ws.scratch,
                         &mut ws.tx_payload,
                         &mut ws.rx_payload,
@@ -1570,7 +4190,7 @@ pub fn forward_escape(
                 .rm_dup_object(
                     &mut host,
                     &mut ws.cmdq,
-                    &mut ws.msgq,
+                    &ws.msgq,
                     &mut ws.scratch,
                     &mut ws.tx_payload,
                     &mut ws.rx_payload,
@@ -1597,7 +4217,7 @@ pub fn forward_escape(
                 .map_memory_dma(
                     &mut host,
                     &mut ws.cmdq,
-                    &mut ws.msgq,
+                    &ws.msgq,
                     &mut ws.scratch,
                     &mut ws.tx_payload,
                     &mut ws.rx_payload,
@@ -1612,6 +4232,9 @@ pub fn forward_escape(
         }
         _ => None,
     };
+    if status.is_some() {
+        session.sync_cmdq_to_dma();
+    }
     status
 }
 
@@ -1636,7 +4259,7 @@ pub const fn is_gsp_rm_arch(boot_id: &BootId) -> bool {
 /// Executes the Turing–Blackwell GSP-RM firmware loader and boot handshake pipeline:
 /// 1. Resolves architecture family & firmware filename (`gsp_tu10x.bin` / `gsp_ga10x.bin`).
 /// 2. Requests firmware via the Linux `request_firmware` C bridge (outside the register lock).
-/// 3. Validates ELF64 sections & `"580.178.04"` `.fwversion`, computes `GspRadix3Layout`,
+/// 3. Validates ELF64 sections and the selected ABI’s `.fwversion`, computes `GspRadix3Layout`,
 ///    and builds architecture-exact 256-byte `GspFwWprMeta`.
 /// 4. Allocates DMA-coherent WPR2 metadata and `cmdq`/`msgq` page rings.
 /// 5. Writes `NV_PGSP_QUEUE_HEAD/TAIL` + `NV_PGSP_FALCON_MAILBOX0/1` and runs the
@@ -1654,25 +4277,40 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         return Err(-95);
     }
     let pci = lease.pci_token();
-    unsafe {
-        nv_rs_bringup_note(pci, NOTE_GSP_FAMILY, fw_family as u32);
-        nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 1);
-    }
     // Preserve software-only no-write gate when bringup=0.
     if level == 0 {
         return Err(-95);
     }
-
-    // A live session already owns this GPU's GSP, so a second open of the node must reuse
-    // it. Booting again would hand GSP a second set of payload addresses, and
-    // `GspSessionPool::install` would then tear down (reset included) the session it had
-    // just created, publishing a session whose engine is stopped.
-    if level >= 9 && has_session_for(unsafe { nv_rs_pci_gpu_id(pci) }) {
-        return Ok(());
+    let abi = gsp_abi();
+    #[cfg(not(nv_rs_edu_guest))]
+    let runtime_requested = abi == GspAbiVersion::R620
+        && gsp_image::r620_runtime_supported(family)
+        && level >= 9
+        && unsafe { nv_rs_r620_ada_runtime_requested(pci) };
+    // R620 has no software-only boot beyond the Ada runtime; don't reload the image on every open.
+    #[cfg(not(nv_rs_edu_guest))]
+    if abi == GspAbiVersion::R620 && level >= 9 && !runtime_requested {
+        unsafe { nv_rs_gsp_no_runtime(pci, fw_family as u32, -95) };
+        return Err(-95);
     }
-
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime_requested {
+        let mut guard = unsafe { lease.lock_register_io() }?;
+        match unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) } {
+            Ok(raw) => {
+                let owner = unsafe { raw.cast::<R620PreparedDma>().as_ref() };
+                return Err(owner.start_error.unwrap_or(-16));
+            }
+            Err(-2) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GSP_FAMILY, fw_family as u32);
+        nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 1);
+    }
     // Request firmware in sleepable process context before locking registers.
-    let loaded = match unsafe { LoadedGspFirmware::request(pci, fw_family) } {
+    let loaded = match unsafe { LoadedGspFirmware::request(pci, fw_family, abi) } {
         Ok(fw) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_GSP_FW_STATUS, fw.size as u32) };
             fw
@@ -1682,6 +4320,40 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             return Err(err);
         }
     };
+
+    if abi == GspAbiVersion::R620 {
+        let bindata_name = gsp_image::r620_bindata_filename(fw_family).ok_or(-95)?;
+        let bindata = match unsafe { LoadedGspFirmware::request_named(pci, bindata_name) } {
+            Ok(fw) => fw,
+            Err(err) => {
+                unsafe { nv_rs_bringup_note(pci, NOTE_GSP_BINDATA_DMA, err as u32) };
+                return Err(err);
+            }
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        let mut runtime = if runtime_requested {
+            Some((lease.boot()?.boot0, R620Frame::allocate()?))
+        } else {
+            None
+        };
+        let prepared = prepare_r620_firmware_dma(lease, boot_id, loaded.bytes(), bindata.bytes())?;
+        #[cfg(not(nv_rs_edu_guest))]
+        let _api = runtime.as_ref().map(|_| unsafe { crate::adapter_start::ApiGuard::acquire() });
+        let mut guard = match unsafe { lease.lock_register_io() } {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = unsafe { R620PreparedDma::close_unpublished(prepared) };
+                return Err(err);
+            }
+        };
+        attach_r620_owner(lease, &mut guard, prepared)?;
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some((chip_id0, frame)) = runtime.as_mut() {
+            return run_r620_ada_runtime(lease, guard, frame.as_mut(), *chip_id0);
+        }
+        unsafe { lease.close_software(&mut guard, &R620_OWNER_OPS) }?;
+        return Err(-95);
+    }
 
     let mut ws = HeapWorkspace::allocate()?;
     let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
@@ -1704,74 +4376,32 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         }
     };
 
-    // `kgspCreateRadix3` / `_kgspCreateSignatureMemdesc` / CrashCat each get their own
-    // sysmem buffer; none of them may alias the command or message queue. The buffers are
-    // owned by the heap workspace, which also keeps this frame small.
-    if let Err(e) = prepare_boot_payload_dma(ws.as_mut(), &mut dma, loaded.bytes(), boot_id) {
-        msgq_dma.release(&mut dma);
-        cmdq_dma.release(&mut dma);
-        wpr_dma.release(&mut dma);
-        let _ = dma.close_in_place();
-        return Err(e);
-    }
-
-    // Set once the register lease is held: from that point the boot may have handed GSP a
-    // payload address, so the buffers can only be released after a confirmed reset.
-    let mut bootstrap_begun = false;
     let outcome_res = (|| {
         let mut guard = unsafe { lease.lock_register_io() }?;
-        bootstrap_begun = true;
-        if unsafe { nv_rs_unlock_ada_tensor() } {
-            use nv_rs_core::gpu::ada_tensor_unlock::{try_unlock_ada_tensor, AdaUnlockStatus};
-            let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-            match try_unlock_ada_tensor(&mut guard) {
-                AdaUnlockStatus::Unlocked {
-                    ss0_after,
-                    ss1_after,
-                    ..
-                } => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 1, 0, ss0_after, ss1_after);
-                },
-                AdaUnlockStatus::AlreadyUnlocked => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 2, 0, 0, 0);
-                },
-                AdaUnlockStatus::PlmLocked { plm } => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 3, plm, 0, 0);
-                },
-                AdaUnlockStatus::UnsupportedArch { arch } => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 4, arch, 0, 0);
-                },
-                AdaUnlockStatus::BusError => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 5, 0, 0, 0);
-                },
-            }
-        }
+        apply_ada_tensor_unlock(pci, &mut guard);
         let fb_mb = guard.read(REG_PFB_CSTATUS).unwrap_or(0) & 0x00ff_ffff;
         let fb_size = if fb_mb >= 64 {
             u64::from(fb_mb) << 20
         } else {
             GSP_DEFAULT_FB_SIZE
         };
-        let state = ws.as_mut();
-        let payload = payload_boot_dma(state)?;
         let cfg = GspBootConfig {
+            abi,
             boot_id,
             fb_size,
             wpr_meta_dma: wpr_dma.mapping.address,
-            radix3_elf_dma: payload.0,
-            // Always the bundled ucode image: `prepare_boot_payload_dma` refuses a family
-            // that has none, so this never aliases the command or message queue.
-            bootloader_dma: payload.3.0,
-            bootloader_size: payload.3.1,
-            signature_dma: payload.1,
-            crash_report_dma: payload.2,
-            crash_report_size: gsp_transport::GSP_CRASH_REPORT_BYTES as u32,
+            radix3_elf_dma: cmdq_dma.mapping.address,
+            bootloader_dma: cmdq_dma.mapping.address,
+            bootloader_size: 0x1_0000,
+            signature_dma: msgq_dma.mapping.address,
+            crash_report_dma: msgq_dma.mapping.address,
+            crash_report_size: 0x1000,
             ring_pages: GSP_RING_PAGES,
             max_poll_iters: GSP_BOOT_POLL_ITERS,
             confidential_compute: false,
         };
         let state = ws.as_mut();
-        let plan = gsp_transport::prepare_gsp_boot(loaded.bytes(), &cfg, &mut state.wpr_meta, gsp_abi())
+        let plan = gsp_transport::prepare_gsp_boot(loaded.bytes(), &cfg, &mut state.wpr_meta)
             .map_err(status_errno)?;
         state
             .wpr_meta
@@ -1787,9 +4417,6 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         let mut host = KernelSequencerHost {
             regs: &mut guard,
             reg_save_area: [0; 8],
-            dma: &mut dma,
-            cmdq_dma: &cmdq_dma,
-            msgq_dma: &msgq_dma,
         };
         let outcome = gsp_transport::execute_gsp_boot(
             &mut host,
@@ -1800,7 +4427,11 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             &mut state.scratch,
         )
         .map_err(status_errno)?;
-        drop(host);
+        unsafe {
+            dma.write_backing(&cmdq_dma.backing, 0, &state.cmdq)
+                .map_err(|e| e.0)?;
+        }
+        let _ = dma.flush_backing(&cmdq_dma.backing);
         unsafe {
             nv_rs_bringup_note(pci, NOTE_GSP_SEQ_CMDS, outcome.sequencer_cmds_executed);
             nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 3);
@@ -1817,11 +4448,11 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                 pci,
                 family,
                 outcome.indices,
+                ws,
                 dma,
                 wpr_dma,
                 cmdq_dma,
                 msgq_dma,
-                ws,
             ) {
                 return Err(e);
             }
@@ -1843,68 +4474,31 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                         reg_cfg,
                         &mut ws.tx_payload,
                     ) {
-                        let queue = match (
-                            session.dma.as_mut(),
-                            session.cmdq_dma.as_ref(),
-                            session.msgq_dma.as_ref(),
-                        ) {
-                            (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma {
-                                dma,
-                                cmdq,
-                                msgq,
-                            }),
-                            _ => None,
-                        };
                         let mut host = GspPciHost {
                             pci: session.pci,
                             reg_save_area: [0; 8],
-                            queue,
                         };
                         let _ = session.engine.rpc_call(
                             &mut host,
                             &mut ws.cmdq,
-                            &mut ws.msgq,
+                            &ws.msgq,
                             &mut ws.scratch,
                             func::SET_REGISTRY,
                             &ws.tx_payload[..reg_len],
                             &mut ws.rx_payload,
                             0,
                         );
+                        session.sync_cmdq_to_dma();
                     }
                 }
             }
             Ok(())
         }
         res => {
-            // A GSP that failed to boot, or booted but will not be kept, may still be
-            // running with the CrashCat/radix3/signature addresses in its registers.
-            // Stop it before handing those pages back to the allocator, or the device
-            // can write into memory the kernel has already reused. A failure that never
-            // reached the register lease cannot have handed GSP anything, so it releases
-            // without a reset instead of leaking when the lock has been lost for good.
-            if !bootstrap_begun || stop_gsp_engine(lease, family) {
-                let state = ws.as_mut();
-                if let Some(b) = state.bootloader_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.crash_report_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.signature_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.radix3_dma.take() {
-                    b.release(&mut dma);
-                }
-                release_radix3_data(&mut state.radix3_data, &mut dma);
-                msgq_dma.release(&mut dma);
-                cmdq_dma.release(&mut dma);
-                wpr_dma.release(&mut dma);
-                let _ = dma.close_in_place();
-            }
-            // With no confirmation that the engine stopped, every payload buffer stays
-            // allocated: leaking them is preferable to a device writing into pages the
-            // kernel has already reused.
+            msgq_dma.release(&mut dma);
+            cmdq_dma.release(&mut dma);
+            wpr_dma.release(&mut dma);
+            let _ = dma.close_in_place();
             res.map(|_| ())
         }
     }
@@ -1917,6 +4511,79 @@ mod tests {
         cmdq_head_reg, msgq_head_reg, pack_message, unpack_message, AllocRootPayload,
         ContinuationSplitter, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
     };
+
+    #[test]
+    fn r620_channel_group_alloc_pads_to_620_parameter_size() {
+        assert_eq!(rm_alloc_wire_len(0xa06c, 20), 32);
+        assert_eq!(rm_alloc_wire_len(0xa06c, 32), 32);
+        assert_eq!(rm_alloc_wire_len(0x40, 128), 128);
+    }
+
+    #[test]
+    fn r620_rm_transport_accepts_nvml_power_and_thermal_payloads() {
+        assert_eq!(R620_FRAME_BYTES, 128 * 1024);
+        assert!(RM_SCRATCH_BYTES >= 79_936 + RM_CONTROL_HEADER_BYTES);
+        assert!(R620_FRAME_BYTES >= 79_936 + RM_CONTROL_HEADER_BYTES);
+    }
+
+    #[test]
+    fn r620_control_forwarding_requires_a_gsp_owned_object() {
+        assert!(should_r620_forward_control(
+            0x2080_a612,
+            RM_STATUS_NOT_SUPPORTED,
+            false,
+            true
+        ));
+        assert!(should_r620_forward_control(0x2080_a612, 0x57, true, true));
+        assert!(!should_r620_forward_control(
+            0x2080_a612,
+            RM_STATUS_NOT_SUPPORTED,
+            false,
+            false
+        ));
+        assert!(!should_r620_forward_control(0x2080_a612, 0x57, false, true));
+        assert!(!should_r620_forward_control(
+            0x2080_852e,
+            RM_STATUS_NOT_SUPPORTED,
+            false,
+            true
+        ));
+        assert!(!should_r620_forward_control(
+            0x2080_a613,
+            RM_STATUS_NOT_SUPPORTED,
+            false,
+            true
+        ));
+        assert!(!should_r620_forward_control(
+            0x2080_a637,
+            RM_STATUS_NOT_SUPPORTED,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn r620_fb_region_selects_largest_unreserved_range() {
+        let mut params = [0u8; FB_REGION_PARAMS];
+        wr_u32_le(&mut params, 0, 3);
+        for (index, (base, last, reserved)) in [
+            (0x1000, 0x1fff, 0),
+            (0x2000, 0xffff, 0),
+            (0x10_0000, 0x20_0fff, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let offset = 8 + index * FB_REGION_STRIDE;
+            wr_u64_le(&mut params, offset, base);
+            wr_u64_le(&mut params, offset + 8, last);
+            wr_u64_le(&mut params, offset + 16, reserved);
+        }
+        assert_eq!(
+            parse_r620_fb_region(&params),
+            Some((0x2000, 0xffff))
+        );
+    }
 
     /// Pure mock BAR0 + sequencer host for unit-testing `GspRpcEngine` round-trips.
     struct MockGspHost {

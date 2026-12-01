@@ -4,6 +4,41 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0b. Open items after the reboot-free dev-mode work (2026-12-01, AD107)
+
+- **UVM bridge vs stock 620:** stock 620.73.04 `nvidia-uvm.ko` needs 79 `nvUvmInterface*` symbols; `nvidia_rs_uvm_bridge.ko` exports 89 but lacks (now added; was: `AccessBitsBufAlloc`, `AccessBitsBufFree`, `AccessBitsDump`, `RegisterUvmEvents`, `DeRegisterUvmEvents`; new in 620; repo targets 580's 76). `tools/check_uvm_symbol_conformance.py` cannot run on this laptop: no CONFIG_MODVERSIONS, no stock 580 modules (`nvidia`/`nvidia_uvm` here are our own marker shims). Run it where stock 580.178.04 modules exist.
+- **NVML N/A statuses to confirm with REA:** `0x2080014b`(0x57), `0x20800157`, `0x2080018d`, `0x20800802`, `0x20801357`, `0x3d0f`, `0x730108`, `0x90e70102`, `0xde0001` (0x56), `0x90e70113` (0x55).
+- **Skipped PR #75 review items (need stock-driver evidence):** GSP boot/teardown ordering, VRAM layout/golden context, NVENC staging address, UVM NVLink atomics and external sysmem PTEs.
+- **Reload tip:** if `dev_reload.sh` ends with `runtime initialization failed: -12`, DMA32 is fragmented by page cache: `sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory`, then reload (`tools/dev_health.sh post` now fails when no GPU is listed).
+- **CUDA context on Ada (0%):** BAR1/BAR2, GPFIFO channel as GSP client, `UNSET_PAGE_DIRECTORY` + `RM_ESC` 0x27/0x4a, work submit/events (see section on `cuCtxCreate` below).
+
+## 0a. AD107 r99 follow-up (`[A]` static/upstream only, not yet seen on hardware)
+
+r99 passes the sysmem-flush failure; boot now stops at `InitRpc` with -22 because `init_rpc` required the
+first status message to be the GSP_INIT reply. It now drains like upstream `_kgspRpcDrainOneEvent`: bootup
+events (LIBOS_PRINT, LOCKDOWN_NOTICE, NOCAT, OS_ERROR_LOG, PFM sync) are consumed; any other message fails
+with NOT_SUPPORTED and records bringup notes `0x47530011` (nvdm type; 0x25 RM, 0x26 GMCAPI) and
+`0x47530012` (function/command id). If `EXEC_GENERIC_BOOTLOADER` 0x10002 or `EXEC_HS_BINARY` 0x10003
+shows up, those host callbacks must be implemented next (upstream `kgspLoadAndExecute*`).
+Module build here fails at BTF encoding (pre-existing on HEAD, needs nightly toolchain).
+
+Hardware (r99+e57dbd5): notes `0x47530011=0x26`, `0x47530012=0x10003` -> GSP asks for `EXEC_HS_BINARY` before the
+GSP_INIT reply. feb116b implements it (`load_and_execute_hs_binary`, `[A]` from `kgspLoadAndExecuteHsBinary_GA102` +
+`kgspExecuteCoreResume_TU102`); stage notes `0x47530010`-style cold stages 12..17 show progress
+(HsSuspendWait..HsDone). SEEN ON HARDWARE (feb116b, 2026-12-01 boot): stages 1..0x11 all pass, StaticInfo and
+stage-3 note reached, so GSP boots on AD107. nvidia-smi still fails in NVML: RM_ALLOC class=0x90f1 -> 0x56,
+RM_CONTROL 0x204 -> 0x56, RM_CONTROL 0x216 -> 0x1f. Correction: those RM_ALLOC/CONTROL lines were boot-time, not nvidia-smi. Plain nvidia-smi fails because NVML
+checks /sys/module/nvidia/initstate (module is nvidia_rs) and never reaches an ioctl. Via the namespace launcher
+`sudo python3 tools/rmapi_namespace_launcher.py --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 --bdf 0=0000:01:00.0 --user 1000:984 -- nvidia-smi`
+nvidia-smi ENUMERATES the RTX 4060 (fields N/A/ERR!: controls 0x20800513/2068/1303/131, class 0xde, 0x800288 -> 0x56 NOT_SUPPORTED).
+Next: implement those controls; make stock nvidia-smi work without launcher (needs /sys/module/nvidia/initstate). FBIF ctl bit7 is set like the FWSEC path (not in upstream).
+
+
+### 0b. RM forwarding to GSP (installed, untested on hardware)
+
+`r620_post_execute` (gsp_bringup.rs) replays controls/allocs the local server answers NOT_SUPPORTED (0x56) on GSP-RM via the parked runtime worker (`nv_rs_runtime_request_rm`, park event 4). Root/device/subdevice are mirrored lazily. Notes `0x47530030/31` carry cmd/class then status. After reboot: `sudo modprobe nvidia; timeout 30 nvidia-smi; sudo journalctl -k -b -g nvidia_rs`. Resume with `copilot --continue`.
+
+
 ## 0. Latest status (2026-11-28 04:00 UTC)
 
 - **BUMPED `nvdriver`'S TURING–BLACKWELL–RUBIN GSP-RM PATH TO NVIDIA `620.70.06` (`nvidia_rs.ko` SHA-256 `eb330d03fd3e77f5d681986cde00c6c5520f50ab0e11d7381aabb7e43f708d6f`): `19/19` 620.70.06 C-HEADER PARITY ORACLE + `30/30 validate_all.sh` (`863` TESTS) + `119/119 mock_gv100_diff.py` (`0` DIFFS) + `76/76` UVM + `1/1` MODESET + `10/10` KERNEL ABI (`largest_stack: 1000`)!**
@@ -687,3 +722,80 @@ correction to earlier claims, and the stale counts in older sections, is in
 `reports/HANDOFF-history-through-2026-11-20.md`. Its newest material is near the top under
 "APPROVED NEXT HARDWARE STEPS" and "First hardware execution"; older sections describe earlier
 revisions and may be superseded by later entries in the same file.
+
+
+## 0c. RM forwarding: root mirror (2026-12-01, no-reboot session)
+
+- 0x33 = NV_ERR_INVALID_OBJECT_HANDLE: the forwarded device alloc failed because the client root was never created on GSP-RM.
+- Cause 1 (fixed): objects allocated before the runtime published its PCI token were not recorded; `r620_post_execute` now records them regardless.
+- Cause 2 (fixed in code, not yet working): root class 0x41 is now sent with 108-byte NV0000_ALLOC_PARAMETERS (`rpcRmApiAlloc_GSP`, upstream rpc.c), but GSP-RM still never replies (status 0x65 after the 10 s deadline). Next: compare with the boot-time `ALLOC_ROOT` payload layout, try func `ALLOC_ROOT` (0x02) for client roots, or check whether the sequence/queue state is wedged after the first timeout.
+- Pitfall: `rmmod nvidia_rs` hangs (D state, "retaining removed GPU for cleanup retry" forever) if the PCI unbind happens after a timed-out forwarded RPC. Only a reboot clears it.
+
+## 0d. After reboot (2026-12-01 16:41)
+
+- Root (0x41), device (0x80), subdevice (0x2080) mirror to GSP-RM OK; forwarded 0x800288, 0x20800513, 0x20802068, 0x20801303, 0x20800131 all return 0. `nvidia-smi` shows name, 57C, 61MiB/8188MiB.
+- Remaining NOT_SUPPORTED (0x56, GSP also rejects): RM_ALLOC class 0xde (RM_USER_SHARED_DATA, CPU-RM-local, needs a local implementation with a mapped shared page) and control 0x3d0f. These likely cause the ERR!/N/A power/fan fields.
+- Stale `/dev/nvidiactl` char node after reboot: `sudo rm /dev/nvidiactl; sudo udevadm trigger --action=add /sys/class/misc/nvidia-rs-rmapi-ctl`.
+
+## 0e. RUSD (class 0xde)
+Local 0xde object (1 shared page); GSP gets INIT_USER_SHARED_DATA + SET_DATA_POLL; 0xde0001/2 answered locally; PMA/BAR1 non-polled fields written from FB_GET_INFO_V2.
+Open: nvidia-smi still shows FB Used 7948 / Free 19 MiB, BAR1/fan/power N/A. Next: dump the page, check what GSP reports for HEAP_FREE, strace NVML reads.
+Update: 0xde alloc now accepts NULL params (620 NVML); FB_GET_INFO_V2 free is patched (GSP reports ~18 MiB heap free; CPU-RM would report PMA free) -> nvidia-smi shows 61 MiB used; temperature via RUSD works (55.9 C). DMA queue alloc uses __GFP_RETRY_MAYFAIL against fragmentation.
+Still N/A: power, fan, clocks, BAR1; control 0x2080a648 NOT_SUPPORTED (0x56). Untested: CUDA/UVM.
+
+## CUDA bring-up (AD107, r620) — status
+
+- `nvidia_uvm` presence-marker module added (libcuda's `nvidia-modprobe -u` needs `/sys/module/nvidia_uvm/initstate`).
+- libcuda 620 uses larger parameter structs than 580 for `0x2080012f`, `0x20810108`, `0x20800102`; the 580 size table rejected them with 0x1f, so libcuda stopped after `0x2080182a`. These sizes are now exempt (`control_plan`) and `0x2080012f`/`0x20800102` are forwarded to GSP (`gsp_owned` list in `r620_post_execute`).
+- Next failure: `0x20801201` (GR_GET_INFO) made GSP-RM stop answering (every later RPC 0x65 timeout), and `rmmod` then hangs in `nv_rs_gpu_owner_queue_destroy` (needs a reboot). Next step: check the 620 `0x20801201` params size/layout before forwarding; `0x20810108` forwards to GSP and gets 0x57 (answer it locally instead).
+- `pr_debug("TRACE ctl/alloc ...")` lines in `rmapi_node.c` give a per-control reply log (enable via dynamic debug).
+
+### Update (2026-12-01 late): `cuInit` and `cuDeviceGet*` work on AD107
+
+- `GR_GET_INFO` (0x20801201) is answered locally on Ada (`AD107_FLOORSWEEPING`, 24 SMs); never forward it (embedded user pointer, GSP stops answering).
+- More 620 size drift exempted in `control_plan`: `0x2080121b`, `0x2080019f`, `0x20803002`. `NVLINK_STATUS` answers zeros on Ada.
+- `0xc461` (Ada usermode window, BAR0+0x810000) is a local register window; 0xd01 answers REGMEM for GSP-owned objects.
+- `0x90f1` VA space and `0x50a0` virtual memory run locally on Ada (GMMU v2 layout shared with Volta).
+- RUSD page: `nv_rs_rmapi_os_free_pages` must not unlist the shared page (it made every later 0xde alloc fail with 0x1f); fixed with the `shared` flag.
+- Class 0x40 video memory is allocated by GSP-RM (forwarded); `register_forwarded_video` records offset/size locally so `UVM_MAP_EXTERNAL_ALLOCATION` works.
+- Result: `cuInit`=0, device name "NVIDIA GeForce RTX 4060 Laptop GPU", 24 SMs.
+- Repeated `cuCtxCreate` probes exposed an earlier failure: the first 2 MiB forwarded class `0x40` succeeded, but GSP-owned successful allocations were not recorded. Client teardown therefore never sent `FREE` to GSP; the GSP-side free heap (about 18 MiB in `FB_GET_INFO_V2`) leaked away and later allocations returned `NV_ERR_NO_MEMORY` (0x51). `r620_post_execute` now records every successful forwarded allocation, expands the ownership table to 256 entries, and forwards FREE even when no matching CPU-side resource exists. A local 0x40 mirror is still inserted for UVM lookup. The fix is built and installed as the next-load module; the live module could not be replaced while the Wayland desktop held 30 module references.
+- **Next failure after the leak fix is loaded (`cuCtxCreate`)**: trace the next RM object/control in the clean GSP session. The earlier forwarded `0xa06c` -> 0x3b observation still needs revalidation after these leaked VRAM objects are no longer present; do not assume the 0xa06c payload references the 0x90f1 space because the compute group's `hVASpace` is zero.
+- Reboot validation showed the leak fix did not change the immediate failure: within one fresh context the first two 2 MiB class-`0x40` requests succeeded at offsets `0x2200000` / `0x2400000`, then GSP-RM answered the third with `NV_ERR_NO_MEMORY` (0x51). Official 620.73.04 CPU-RM source confirms `NV01_MEMORY_LOCAL_USER` has no `ALLOC_RPC_TO_PHYS_RM`; CPU-RM allocates from PMA regions supplied by `0x20801320`. The live query returns one unreserved region, `0x180000..0x203ffff`. Ada now installs that region from the GSP reply and routes class `0x40` through the local allocator. Built and installed as the next-load module; requires another reboot to validate.
+- Reboot of the PMA fix validated all four class-`0x40` requests locally (no GSP allocation and no 0x51). The new blocker is `alloc 0xa06c -> 0x3b`. Official 620 `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` is 32 bytes (20-byte 580 prefix plus `reserved2` and `internalFlags`), while this path forwarded libcuda's 20-byte prefix. The RPC encoder now zero-extends only `0xa06c` 20-byte blocks to 32 bytes; compile and codegen audits pass, awaiting reboot validation.
+- Reboot validated `0xa06c` at 32 bytes (status 0); `0x9067` then failed locally with `0x57` because the GSP-owned TSG has no CPU table entry and the referenced external `0x90f1` was not mirrored. The fix records/mirrors class `0x90f1`, commits its UVM page directory to GSP through `0x00801813` before the local commit, and forwards the resulting class-`0x9067` `OBJECT_NOT_FOUND`. Built and audited; awaiting reboot.
+- Reboot showed the mirrored `0x90f1` allocations succeeded, but CPU-RM sent `0x00801813` as generic `GSP_RM_CONTROL` and GSP returned `0x1f`. 620 uses dedicated RPC function 54 (`SET_PAGE_DIRECTORY`) with the 48-byte `rpc_set_page_directory_v1E_05` payload. The dedicated request path is now implemented and offline-tested. Awaiting user-authorized reboot.
+- Check `check_kernel_module.py` after every build: `slice::fill` emits a `memset` GOT reloc and the module then fails to load ("Unknown rela relocation: 9"). Use `clear()` (black_box loop).
+
+### Update (2026-12-01 20:40, offline session; nothing below has run on hardware)
+
+The loaded module was the 19:15 boot's (srcversion `B60A63CE…`); the desktop held 45 references, so no reload was possible. All work was offline. Installed for the next load: `nvidia_rs.ko` SHA-256 `66c897f9…e58d`, srcversion `EDD86B9C32154343DA35D8C`. The previous installed build (e08e24d) is kept at `target/installed-backup/nvidia_rs.ko.zst.e08e24d`.
+
+- **`SET_PAGE_DIRECTORY` sent 512 root entries; GSP-RM accepts at most 4** `[A]`. The built-in UVM calls `set_vaspace_page_directory(.., 512, ..)`. GMMU v2's root level decodes VA bits 48:47 (`kern_gmmu_fmt_gp10x.c:59`), and `gvaspaceExternalRootDirCommit` (`gpu_vaspace.c`) returns INVALID_ARGUMENT when `mmuFmtEntryIndexVirtAddrHi(root, 0, numEntries-1) > vaLimitMax`. That is the 0x1f seen on `UVM_REGISTER_GPU_VASPACE` (`rt UVM cmd=0x19 rmStatus=0x1f`), so the dedicated RPC from e08e24d alone would have failed the same way. The RPC now sends `min(entries, 4)` and PASID -1 as upstream UVM does without ATS (`uvm_va_space.c:1466`). The V100 path is unchanged. Encoder and test live in the core crate (`gsp_rpc::set_page_directory_params_620`).
+- **GSP-RM events are now logged.** Events that arrived during a forwarded RPC were dropped silently. `log_r620_incoming` prints `GSP event 0x<function> a= b= <text>`; for `OS_ERROR_LOG` (0x1006) `a` is the Xid and the text is GSP's error string. The parked runtime worker also drains the status queue once a second. Check these lines first when a forwarded call fails or GSP stops answering.
+- **Validation gate was red since 5f03db6 and 586f9c3; repaired.** (1) `__GFP_RETRY_MAYFAIL` was missing from `tests/dma-mock/dma_mock.h`: seven fixture scripts did not compile. (2) 586f9c3 made control `0xd01` answer REGMEM/OK for any unknown handle; the QEMU guest test (`rmapi_user_test.c:219`) expects the original's 0x57. The core server returns 0x57 again; `r620_post_execute` answers REGMEM only for handles recorded as GSP-owned. This changes the Ada path for a handle that is in neither table (was REGMEM, now 0x57): watch `TRACE ctl 0xd01` at the next run. (3) `check_kernel_module.py` failed under a non-English locale (`readelf` output); it now forces `LC_ALL=C`.
+- **Offline results:** fmt, clippy, `cargo test --workspace` 946 passed / 0 failed, the 18 fixture scripts, `make modules` with `check_kernel_module.py` (0 GOT, largest stack 1000), `audit-codegen`, `check_native_codegen.py`, guest build, QEMU guest and guest+IOMMU (`NV_RS_VM_RMAPI_PASS` 458 checks twice), `test_result_gate.py`. Not run: the `live` step of `validate_all.sh` (touches the loaded module), `mock_gv100_diff.py` and `oracle_gsp_620.py` (need the closed binary and the geodd03 header tree). Build needs `RUSTUP_TOOLCHAIN=nightly-2026-11-29` on this kernel (IBT).
+- **The `#[cfg(test)]` tests inside `kernel/gsp_bringup.rs` are never compiled**: the kernel crate is built by `rustc` from `src/nvidia/Makefile`, not by cargo. Earlier "offline-tested" notes for `rm_alloc_wire_len`, `parse_r620_fb_region` and the page-directory encoder refer to tests that did not run. Put testable encoders in the core crate.
+
+#### Development mode (installed, effective from the next boot)
+
+`/etc/udev/rules.d/62-nvdriver-dev.rules` makes the three nvdriver nodes `root:root 0600` without the `uaccess` tag, so no desktop process opens them and the module can be replaced without a reboot. Unprivileged `nvidia-smi` and CUDA need `sudo` while it is on; `nvidia-persistenced` cannot open the nodes.
+
+- `sh tools/dev_mode.sh on|off|status`
+- `sh tools/dev_reload.sh [module.ko] [params]`: stops persistenced, refuses if any process holds a node, `rmmod` with a 60 s watch, `insmod` with built-in defaults (`pci_target=* runtime_engines=1 rm_api=620 experimental_r620_ada=1 dyndbg=+p`; modprobe.d is not read, pass overrides as `name=value` arguments).
+- `sudo target/cuda_accept` (`tools/cuda_accept.c`): context, 4-byte alloc, H2D/D2H round trip. Exit 0 only when the word matches.
+- First check after the reboot: `sh tools/dev_mode.sh status` shows `crw-------`, `lsmod | grep nvidia_rs` shows 0 users, then `sudo target/cuda_accept; sudo journalctl -k -b -g 'rt UVM|GSP event|TRACE (ctl|alloc) 0x[0-9a-f]+ st=0x[1-9a-f]'`.
+
+Not solved: a GSP-RM that stops answering still makes `rmmod` wait forever (`pending_owners` never reaches 0 because `stop_ada` fails and the DMA owner is retained). Releasing the owner is not enough: WPR2 stays up, and `AdaColdBoot::execute` refuses to start with `STATE_IN_USE` at `CheckWpr`. A reload after a wedge needs a PCI reset of `0000:01:00.0` (`reset_method` lists `flr bus`) plus an opt-in forced retire once bus mastering is verified off. Neither exists; the reset is a hardware experiment that needs the user's yes.
+
+#### What is still missing for `cuCtxCreate` and beyond (`[A]`, upstream 620.73.04 paths under `src/nvidia/src/kernel/`)
+
+Expected order after `UVM_REGISTER_GPU_VASPACE`: `0xa06c` (validated), `0x9067` (forward with mirrored `0x90f1`, unvalidated), then memory + BAR1 mappings, then channels. None of the following exists for Ada:
+
+1. **GPFIFO channel as a GSP client** (class `0xc36f` on Volta; the class id libcuda uses on Ada has not been observed yet). CPU-RM picks the channel id (`kfifoChidMgrAllocChid_IMPL`, `gpu/fifo/kernel_fifo.c:591`), allocates the instance block and RAMFC (`_kchannelAllocOrDescribeInstMem`, `gpu/fifo/kernel_channel.c:2254`) and sends `GSP_RM_ALLOC` with `instanceMem`/`ramfcMem`/`userdMem`/`mthdbufMem`/`errorNotifierMem` descriptors and the chosen id in the USERD-index flags (`_kchannelSendChannelAllocRpc`, `:2639`). The engine-to-runlist table comes from GSP (`kfifoConstructEngineList_KERNEL`, `kernel_fifo.c:2314`). The local channel code is GV100 register-level and does not apply.
+2. **GR context buffers.** CPU-RM allocates the per-context buffers (`kgrctxAllocCtxBuffers_IMPL`, `gpu/gr/kernel_graphics_context.c:1383`) and the global ones (`kgraphicsAllocGrGlobalCtxBuffers_TU102`, `gpu/gr/arch/turing/kgraphics_tu102.c:147`) with sizes from GSP static info (`kgraphicsLoadStaticInfo_KERNEL`, `gpu/gr/kernel_graphics.c:1127`) and hands them over with `NV2080_CTRL_CMD_GPU_PROMOTE_CTX` (`kgrobjPromoteContext_IMPL`, `gpu/gr/kernel_graphics_object.c:51`).
+3. **BAR2 and BAR1 on Ada.** CPU-RM owns both apertures (`kbusSetupBar2CpuAperture_GM107` `gpu/bus/arch/maxwell/kern_bus_gm107.c:1513`, `kbusInitBar1_GM107` `:918`, `kbusMapFbApertureSingle_IMPL` `gpu/bus/kern_bus.c:1012`); 620 adds the `BIND_BAR2` event (0x1024). `RM_MAP_MEMORY` of video memory depends on it.
+4. **Work submit and events:** usermode doorbell token (`kchannelCtrlCmdGpfifoGetWorkSubmitToken_IMPL`, `kernel_channel.c:3307`), `POST_EVENT` (0x1003) delivery to `0x79` events and OS events, MSI servicing for GSP, `RC_TRIGGERED` (0x1004), replayable fault buffer registration with GSP.
+5. `UNSET_PAGE_DIRECTORY` (RPC 79) is not sent on VA-space teardown; `RM_ESC 0x27`/`0x4a` from desktop GL clients answer -95.
+
+This is several hardware iterations per item. AD107 runs `cuInit`; it does not create a context yet. Tables above that say "untested on physical silicon" for Ada remain accurate apart from GSP boot, NVML enumeration and `cuInit`.

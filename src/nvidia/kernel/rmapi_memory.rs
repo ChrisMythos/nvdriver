@@ -64,6 +64,8 @@ unsafe extern "C" {
         length: usize,
     ) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
+    fn nv_rs_rmapi_os_get_pages(token: u64) -> u32;
+    fn nv_rs_rmapi_os_page_phys(token: u64, page_index: u64, phys: *mut u64) -> u32;
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
 }
 
@@ -71,6 +73,13 @@ unsafe extern "C" {
 pub struct KernelOs;
 
 impl OsMemory for KernelOs {
+    fn ada_os_time_samples(&mut self, gpu: u32, samples: &mut [[u8; 16]]) -> NvStatus {
+        match crate::gsp_bringup::r620_ada_os_time_samples(gpu, samples) {
+            Ok(()) => status::OK,
+            Err(error) => error,
+        }
+    }
+
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
     /// more than one page are NOT_SUPPORTED; past the node's page budget NO_MEMORY (0x51).
     /// The cache type is recorded only: the pages keep the kernel's cached attribute.
@@ -89,6 +98,30 @@ impl OsMemory for KernelOs {
             0 => Ok(token),
             error => Err(NvStatus(error)),
         }
+    }
+    /// The one page GSP-RM writes RUSD into. The first call allocates it and keeps a use of
+    /// its own, so the page outlives every object until the module goes: GSP-RM keeps
+    /// polling into it after the clients are gone.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn shared_pages(&mut self, gpu: u32) -> Result<OsToken, NvStatus> {
+        let existing = crate::gsp_bringup::r620_usd_token();
+        if existing != 0 {
+            // SAFETY: the token names a record that the pin below keeps alive.
+            return match unsafe { nv_rs_rmapi_os_get_pages(existing) } {
+                0 => Ok(existing),
+                error => Err(NvStatus(error)),
+            };
+        }
+        let token = self.alloc_pages(gpu, 1, 0x1000, true, 0, -1)?;
+        let mut phys = 0u64;
+        // SAFETY: the out pointer is a live local; node mutex held.
+        let found = unsafe { nv_rs_rmapi_os_page_phys(token, 0, &mut phys) };
+        if found != 0 || unsafe { nv_rs_rmapi_os_get_pages(token) } != 0 {
+            self.free_pages(gpu, token, 1, true, 0);
+            return Err(NvStatus(if found != 0 { found } else { 0x51 }));
+        }
+        crate::gsp_bringup::r620_usd_register(token, phys);
+        Ok(token)
     }
     /// Drops the object's hold on the pages. A file that carries a mapping context of the
     /// allocation keeps the record, and user mappings keep their pages, until they go.

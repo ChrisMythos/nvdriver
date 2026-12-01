@@ -62,6 +62,7 @@ pub mod fecs_mailbox;
 pub mod firmware_pack;
 pub mod firmware_signature;
 pub mod firmware_unpack;
+pub mod fwsec_vbios;
 pub mod gmmu_fault_buffer_size;
 pub mod gr_fecs_start;
 pub mod gr_golden;
@@ -80,6 +81,8 @@ pub mod gsp_live;
 pub mod gsp_rpc;
 pub mod gsp_sequencer;
 pub mod gsp_transport;
+#[cfg(test)]
+mod fake_gsp;
 pub mod gsp_ucode;
 pub mod gv100_ce_scrub;
 pub mod gv100_irq_service;

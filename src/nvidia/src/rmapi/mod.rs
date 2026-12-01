@@ -45,6 +45,8 @@ mod channel_oracle_tests;
 #[cfg(test)]
 mod channel_tests;
 #[cfg(test)]
+mod fuzz_tests;
+#[cfg(test)]
 mod gpu_tests;
 #[cfg(test)]
 mod memory_tests;

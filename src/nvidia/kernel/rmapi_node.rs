@@ -483,6 +483,22 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
             return nv_rs_core::rmapi::status::INVALID_STATE;
         }
         let device = (&*ptr).classes.ancestor_device(client, handle);
+        #[cfg(not(nv_rs_edu_guest))]
+        if let (Some(address), Some(device), true) =
+            (root_phys, device, crate::gsp_bringup::r620_runtime_live())
+        {
+            let status = crate::gsp_bringup::r620_set_page_directory(
+                client,
+                device.handle,
+                handle,
+                address,
+                entries,
+                sysmem,
+            );
+            if status != nv_rs_core::rmapi::status::OK {
+                return status;
+            }
+        }
         let dir = root_phys.map(|address| nv_rs_core::rmapi::channel::PageDir {
             address,
             entries,
@@ -1686,6 +1702,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         #[cfg(not(nv_rs_edu_guest))]
         {
             let params_slice = block(params, params_length);
+            // Turing–Blackwell live GSP-RM RPC forwarding (`ALLOC`/`CONTROL`/`FREE`/`DUP_OBJECT`/`MAP_MEMORY_DMA`).
+            if crate::gsp_bringup::uses_direct_rm_rpc_bridge()
+                && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
+                && crate::gsp_bringup::forward_escape(0, escape, top, params_slice).is_some()
+            {
+                return 0;
+            }
             if escape == 0x2a && top.len() >= 32 {
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
                 if cmd == 0x2080_1702 {
@@ -1734,6 +1757,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             block(nested, nested_length),
             &mut pending,
         );
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gsp_bringup::r620_post_execute(escape, top, block(params, params_length));
         for (index, write) in pending.writes[..pending.count].iter().enumerate() {
             let (data, length) = unsafe { driver_write_bytes(write, index) };
             ptr::write(
@@ -1805,7 +1830,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
 /// # Safety
 /// `node` was initialized; the caller holds the node mutex.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32, _pci: *mut c_void) -> i32 {
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32, pci: *mut c_void) -> i32 {
     unsafe {
         if !valid(node) {
             return EINVAL;
@@ -1813,6 +1838,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32, _pci:
         let node = &mut *node;
         if let Err(error) = node.gpu_open(minor) {
             return error;
+        }
+        if let Some(gpu_id) = node.gpus.gpu_id_of_minor(minor)
+            && let Some(facts) = node.gpus.facts_mut(gpu_id)
+        {
+            crate::gsp_bringup::copy_r620_gpu_identity(pci, gpu_id, &mut facts.r620_identity);
         }
         0
     }
