@@ -199,6 +199,7 @@ struct nv_rs_rmapi_alloc {
     unsigned int users;
     bool user_pinned;
     bool writable;
+    bool shared; /* the RUSD page: stays listed and alive while objects come and go */
     void *kernel;
     struct page *pages[];
 };
@@ -619,6 +620,10 @@ void nv_rs_rmapi_os_free_pages(u64 token)
     struct nv_rs_rmapi_alloc *alloc = nv_rs_rmapi_alloc_find(token);
     if (!alloc)
         return;
+    if (alloc->shared && alloc->users > 1) {
+        alloc->users--;
+        return;
+    }
     list_del(&alloc->link);
     nv_rs_rmapi_alloc_unmap(alloc);
     nv_rs_rmapi_alloc_put(alloc);
@@ -671,6 +676,7 @@ u32 nv_rs_rmapi_os_get_pages(u64 token)
     if (!alloc)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     alloc->users++;
+    alloc->shared = true;
     return 0;
 }
 
@@ -1230,9 +1236,13 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         if (request.command == 0x2b && request.size >= 0x20) {
             u32 hclass = *(u32 *)(top + 12);
             u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
-            pr_debug("nvidia_rs: TRACE alloc 0x%x st=0x%x\n", hclass, st);
+            pr_debug("nvidia_rs: TRACE alloc 0x%x st=0x%x top=%*phN\n", hclass, st,
+                     (int)min_t(size_t, request.size, 48), top);
             if (st != 0)
                 pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n", hclass, st);
+        } else if (request.command == 0x4e && request.size >= 0x30) {
+            pr_debug("nvidia_rs: TRACE map h=0x%x st=0x%x addr=0x%llx\n", *(u32 *)(top + 8),
+                     *(u32 *)(top + 40), *(u64 *)(top + 32));
         } else if (request.command == 0x2a && request.size >= 0x20) {
             u32 cmd = *(u32 *)(top + 8);
             u32 st = *(u32 *)(top + 28);

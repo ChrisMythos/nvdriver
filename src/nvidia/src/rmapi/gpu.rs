@@ -3231,9 +3231,25 @@ pub fn gpu_gid_info(gpu_id: u32, gpu: &GpuFacts, params: &mut [u8]) -> NvStatus 
 /// 0x20801201 `NV2080_CTRL_CMD_GR_GET_INFO` (`_nv058173rm` [D] -> `_nv013957rm` [D],
 /// 58 GV100 entries observed [O] on Tesla V100-SXM2-32GB, derived from `GrFloorsweeping`).
 pub fn gr_info(fs: &GrFloorsweeping, params: &[u8], nested: &mut [u8]) -> NvStatus {
+    gr_info_for(fs, false, params, nested)
+}
+
+/// AD107 (RTX 4060 Laptop): 3 GPCs of 4 TPCs, 2 SMs per TPC, sm_89. Values that GSP-RM does
+/// not hand to the CPU side are the architecture constants of Ada.
+pub const AD107_FLOORSWEEPING: GrFloorsweeping = GrFloorsweeping {
+    gpc_mask: 0b111,
+    tpc_masks: [0xf, 0xf, 0xf, 0, 0, 0, 0, 0],
+};
+
+pub fn gr_info_for(
+    fs: &GrFloorsweeping,
+    ada: bool,
+    params: &[u8],
+    nested: &mut [u8],
+) -> NvStatus {
     let count = get(params, 0) as usize;
     let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
-    if list_ptr == 0 || count == 0 || count > 0x3a || nested.len() < 8 * count {
+    if list_ptr == 0 || count == 0 || count > 0x40 || nested.len() < 8 * count {
         return status::INVALID_ARGUMENT;
     }
     let gpc_count = fs.gpc_mask.count_ones();
@@ -3244,10 +3260,20 @@ pub fn gr_info(fs: &GrFloorsweeping, params: &[u8], nested: &mut [u8]) -> NvStat
     let sm_count = tpc_count * 2;
     for i in 0..count {
         let idx = get(nested, 8 * i);
-        if idx > 0x39 {
+        if idx > 0x3e {
             return status::INVALID_ARGUMENT;
         }
         let val: u32 = match idx {
+            0x0c if ada => 0x809,
+            0x0d if ada => 0x30,
+            0x13 if ada => 0x80,
+            0x14 if ada => gpc_count,
+            0x17 if ada => 4,
+            0x1c if ada => 2,
+            0x1d if ada => sm_count * 128,
+            0x1e if ada => 2,
+            0x22 if ada => sm_count,
+            0x23 if ada => sm_count * 4,
             0x00 => 0x8,
             0x03 => 0x200,
             0x05 => 0x10,
@@ -4077,10 +4103,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        if !self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100())
+        // The usermode window sits at BAR0+0x810000 from Volta through Ada.
+        if !write_only
+            && !self
+                .gpus
+                .facts_mut(device.gpu_id)
+                .is_some_and(|facts| facts.is_gv100())
         {
             return status::NOT_SUPPORTED;
         }
@@ -4402,7 +4430,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::INVALID_OBJECT;
         }
         let Some(entry) = self.classes.find(client, handle) else {
-            return status::OBJECT_NOT_FOUND;
+            // Objects owned by GSP-RM (the 0xc461 usermode window) are register windows.
+            put(params, 8, memory::ADDR_SPACE_REGMEM);
+            return status::OK;
         };
         let kind = match entry.kind {
             Kind::Memory => match self
@@ -4898,7 +4928,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_VIRTUAL => self.virtual_memory(object, params),
             memory::CLASS_USER_SHARED_DATA => self.user_shared_data(object),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
-            memory::CLASS_USERMODE => self.register_window(object, 0x81_0000, 0x1_0000, true),
+            memory::CLASS_USERMODE | 0xc461 => self.register_window(object, 0x81_0000, 0x1_0000, true),
             memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
@@ -5264,7 +5294,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // GSP session are shared with Ada. The GV100 engine handlers below
             // require their own hardware state and stay behind this boundary.
             match method.id {
-                CMD_VIRTUALIZATION_MODE | CMD_GPU_NAME_STRING | CMD_PCI_INFO | CMD_PCI_INFO_V2 => {}
+                CMD_VIRTUALIZATION_MODE
+                | CMD_GPU_NAME_STRING
+                | CMD_PCI_INFO
+                | CMD_PCI_INFO_V2
+                | CMD_BINARY_API_108 => {}
                 CMD_GPU_GID_INFO if matches!(get(params, 4), 0 | 2) => {}
                 CMD_BUS_INFO => {
                     return bus_info_v1_values(params, self.nested, |index| match index {
@@ -5287,6 +5321,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     put(params, 8, boot.major_rev << 4 | boot.minor_rev);
                     params[12] = sub_revision;
                     return status::OK;
+                }
+                CMD_GR_INFO => {
+                    return gr_info_for(&AD107_FLOORSWEEPING, true, params, self.nested);
                 }
                 CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO => {
                     if params.len() != 264 {
