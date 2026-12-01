@@ -489,7 +489,9 @@ fn stop_gsp_engine(lease: &GpuLease, family: ArchFamily) -> bool {
         return false;
     }
     unsafe { lease.lock_register_io() }
-        .map(|mut guard| reset_gsp_falcon(&mut guard).is_ok())
+        .map(|mut guard| {
+            nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_for_family(&mut guard, family).is_ok()
+        })
         .unwrap_or(false)
 }
 
@@ -1661,6 +1663,13 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // Preserve software-only no-write gate when bringup=0.
     if level == 0 {
         return Err(-95);
+    }
+    // GA10x boots through FWSEC-FRTS, Booter and the RISC-V bootloader, and talks to GSP-RM through its shared-memory
+    // queues (ga10x_gsp.rs); the GPU is run by GSP-RM with the kernel-side RM in ga10x*.rs and gsp_route.rs.
+    // `ga10x_gsp=0` leaves GA10x to the path below.
+    #[cfg(not(nv_rs_edu_guest))]
+    if fw_family == GspFirmwareChipFamily::Ga10x && crate::ga10x::gsp_enabled() {
+        return crate::ga10x::open(pci, level);
     }
 
     // A live session already owns this GPU's GSP, so a second open of the node must reuse

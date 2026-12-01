@@ -201,6 +201,9 @@ struct Resource {
     high_priority: bool,
     /// Destroyed as a dependant of another resource; the handle is still assigned.
     invalidated: bool,
+    /// Explicit cross-client share policy (`NV_ESC_RM_SHARE` / `_nv000663rm`).
+    shared_all: bool,
+    shared_pid: u32,
 }
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
@@ -327,6 +330,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(src) = self.resources[src_slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
+        // Enforce cross-process share policy (`_nv000655rm` -> `serverDupResource` ->
+        // `clientCanShareResource`): same owner, same non-zero PID, admin, or explicitly
+        // shared via `NV_ESC_RM_SHARE` (`_nv000663rm`).
+        let src_owner = self.client_owner(src_client);
+        let src_pid = self
+            .client_slot(src_client)
+            .and_then(|s| self.clients[s])
+            .map_or(0, |c| c.pid);
+        let allowed = src_owner == Some(caller.owner)
+            || caller.admin
+            || (caller.pid != 0 && src_pid == caller.pid)
+            || src.shared_all
+            || (src.shared_pid != 0 && caller.pid != 0 && src.shared_pid == caller.pid);
+        if !allowed {
+            return Err(status::INSUFFICIENT_PERMISSIONS);
+        }
         let handle = if *dst_handle == 0 {
             self.generate_resource_handle(dst_client_slot)?
         } else {
@@ -352,9 +371,43 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class: src.internal_class,
             high_priority: src.high_priority,
             invalidated: false,
+            shared_all: false,
+            shared_pid: 0,
         };
         self.resources[slot] = Some(dup);
         Ok(dup.object())
+    }
+
+    /// `NV_ESC_RM_SHARE` (`_nv000663rm`): updates the share policy of `(client, handle)`.
+    pub fn share_resource(
+        &mut self,
+        caller: &Caller,
+        client: u32,
+        handle: u32,
+        target: u32,
+        share_type: u16,
+        action: u16,
+    ) -> NvStatus {
+        if self.client_owner(client) != Some(caller.owner) {
+            return status::INVALID_CLIENT;
+        }
+        let Some(slot) = self.resource_slot(client, handle) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        let Some(res) = self.resources[slot].as_mut() else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        // RS_SHARE_ACTION_FLAG_SHARE = 1, RS_SHARE_ACTION_FLAG_REVOKE = 2.
+        // RS_SHARE_TYPE_PID = 5 (target = PID); other share types grant broad share.
+        if action == 2 {
+            res.shared_all = false;
+            res.shared_pid = 0;
+        } else if share_type == 5 && target != 0 {
+            res.shared_pid = target;
+        } else {
+            res.shared_all = true;
+        }
+        status::OK
     }
 
     /// Returns `(class, internal_class, high_priority)` for a live resource handle.
@@ -411,6 +464,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class,
             high_priority,
             invalidated: false,
+            shared_all: false,
+            shared_pid: 0,
         };
         self.resources[slot] = Some(dup);
         Ok(dup.object())
@@ -627,6 +682,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class: descriptor.internal_class,
             high_priority: descriptor.free_priority != 0,
             invalidated: false,
+            shared_all: false,
+            shared_pid: 0,
         };
         let clients = &self.clients;
         let owner_of = |handle: u32| {
@@ -712,6 +769,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 internal_class: descriptor.internal_class,
                 high_priority: descriptor.free_priority != 0,
                 invalidated: false,
+                shared_all: false,
+                shared_pid: 0,
             });
         }
         status::OK

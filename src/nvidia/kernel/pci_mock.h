@@ -36,7 +36,7 @@ struct kref {unsigned int count;};
 static void kref_init(struct kref*k){k->count=1;}
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
-struct device {u64 mask;};
+struct device {u64 mask,stream;};
 struct pci_driver {const char *name;};
 struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;};
 static int fail_at,allocations,warnings;
@@ -49,6 +49,10 @@ static u32 mmio[NV_RS_PCI_MOCK_MMIO_DWORDS],config_space[1024];
 static unsigned int config_reads;
 static int config_read_error;
 #define WARN_ON_ONCE(v) ((v)?(++warnings,true):false)
+/* Kernel log lines: counted, not printed. */
+static int dev_infos,dev_warns;
+#define dev_info(d,...) ((void)(d),++dev_infos)
+#define dev_warn(d,...) ((void)(d),++dev_warns)
 static void *kzalloc(size_t n,int flags){(void)flags;if(fail_at==1)return NULL;void*p=calloc(1,n);if(p)allocations++;return p;}
 static void kfree(void*p){if(p){allocations--;free(p);}}
 static struct pci_dev*pci_dev_get(struct pci_dev*p){p->references++;return p;}
@@ -73,7 +77,10 @@ static void*pci_iomap(struct pci_dev*p,int bar,int length){(void)bar;(void)lengt
 /* A partial mapping of one BAR; the mock has a single window. */
 static void*pci_iomap_range(struct pci_dev*p,int bar,unsigned long offset,unsigned long length){(void)offset;return pci_iomap(p,bar,(int)length);}
 static void pci_iounmap(struct pci_dev*p,void*mem){assert(mem==mmio&&p->mappings);p->mappings--;}
-static int dma_set_mask_and_coherent(struct device*d,u64 mask){if(fail_at==5)return -EIO;d->mask=mask;return 0;}
+static int dma_set_mask_and_coherent(struct device*d,u64 mask){if(fail_at==5)return -EIO;d->mask=mask;d->stream=mask;return 0;}
+/* `mask` is the coherent mask, `stream` the streaming one. */
+static int dma_set_mask(struct device*d,u64 mask){if(fail_at==6)return -EIO;d->stream=mask;return 0;}
+static u64 dma_get_mask(struct device*d){return d->stream;}
 static bool pci_dev_is_disconnected(struct pci_dev*p){return p->disconnected;}
 static void pci_set_master(struct pci_dev*p){p->master=true;}
 static void pci_clear_master(struct pci_dev*p){p->master=false;}

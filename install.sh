@@ -8,7 +8,12 @@
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 
-KREL=$(uname -r)
+RUNNING_KREL=$(uname -r)
+KREL=${KREL:-$RUNNING_KREL}
+if [[ "$KREL" != "$RUNNING_KREL" ]]; then
+  printf 'KREL=%s does not match running kernel %s. Use make modules_install with KERNEL_UNAME and INSTALL_MOD_PATH to stage for another kernel.\n' "$KREL" "$RUNNING_KREL" >&2
+  exit 2
+fi
 SIGN_FILE=/lib/modules/$KREL/build/scripts/sign-file
 MOK_PRIV=${MOK_PRIV:-/var/lib/shim-signed/mok/MOK.priv}
 MOK_DER=${MOK_DER:-/var/lib/shim-signed/mok/MOK.der}
@@ -115,6 +120,9 @@ install_volta_forever() {
 echo "== build =="
 make modules
 KO_FILES=(kernel-open/nvidia_rs.ko)
+for opt_ko in kernel-open/nvidia_rs_modeset.ko kernel-open/nvidia_rs_drm.ko kernel-open/nvidia_rs_peermem.ko; do
+  [ -f "$opt_ko" ] && KO_FILES+=("$opt_ko")
+done
 if [ "$BUILD_BRIDGES" = "1" ]; then
   make uvm-bridge
   make modeset-bridge
@@ -149,12 +157,12 @@ for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; d
   if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
 done
 if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
-  for dev in /sys/bus/pci/drivers/nvidia_rs/0000:*; do
+  for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
     [ -e "$dev" ] || continue
     echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
   done
 fi
-for m in nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge nvidia_uvm nvidia_rs_uvm_bridge nvidia_rs; do
+for m in nvidia_drm nvidia_modeset nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_uvm nvidia_rs_uvm_bridge nvidia_rs; do
   if lsmod | grep -q "^$m "; then sudo rmmod "$m"; fi
 done
 if lsmod | grep -q '^nvidia_rs '; then

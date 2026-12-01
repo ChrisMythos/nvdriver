@@ -539,16 +539,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// `NV_ESC_RM_SHARE` (`_nv000663rm`, NVOS57_PARAMETERS): records/validates share policy.
-    fn share_object(&self, caller: &Caller, top: &[u8]) -> NvStatus {
+    fn share_object(&mut self, caller: &Caller, top: &[u8]) -> NvStatus {
         let client = word(top, 0);
         let handle = word(top, 4);
-        if self.server.client_owner(client) != Some(caller.owner) {
-            return status::INVALID_CLIENT;
-        }
-        if self.server.object(client, handle).is_none() {
-            return status::OBJECT_NOT_FOUND;
-        }
-        status::OK
+        // RS_SHARE_POLICY at offset +8: target (u32 @ +8), accessMask (u32 @ +12),
+        // type (u16 @ +16), action (u16 @ +18).
+        let target = word(top, 8);
+        let type_action = word(top, 16);
+        let share_type = (type_action & 0xffff) as u16;
+        let action = (type_action >> 16) as u16;
+        self.server
+            .share_resource(caller, client, handle, target, share_type, action)
     }
 
     /// `NV_ESC_RM_MAP_MEMORY` (NVOS33 and a descriptor): `_nv000661rm`, then

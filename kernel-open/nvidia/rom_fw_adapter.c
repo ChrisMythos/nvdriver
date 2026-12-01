@@ -11,7 +11,9 @@
 #include <linux/overflow.h>
 #include <linux/slab.h>
 #include <linux/version.h>
+#if defined(CONFIG_X86)
 #include <asm/set_memory.h>
+#endif
 #include <asm/pgtable.h>
 #include "pci_adapter.h"
 #endif
@@ -78,7 +80,12 @@ static int restore_pages_wb(unsigned long address, unsigned int pages)
 #ifdef NV_RS_ROM_FW_VM_FIXTURE
     if (vm_wb_failures) { vm_wb_failures--; return -EIO; }
 #endif
+#if defined(CONFIG_X86) || defined(NV_RS_ROM_FW_HOST_FIXTURE)
     return set_memory_wb(address,pages);
+#else
+    (void)address; (void)pages;
+    return 0;
+#endif
 }
 static atomic64_t rom_fw_next_token = ATOMIC64_INIT(1);
 static u64 next_token(void)
@@ -98,7 +105,7 @@ static int verify_pages(struct rom_fw_descriptor *d, u32 cache)
 {
 #ifdef NV_RS_ROM_FW_HOST_FIXTURE
     return rom_fw_mock_verify_pages(d->page, d->cpu, d->allocated, cache);
-#else
+#elif defined(CONFIG_X86)
     unsigned long i, base = page_to_pfn(d->page);
     unsigned long expected = cachemode2protval(cache ? _PAGE_CACHE_MODE_UC_MINUS : _PAGE_CACHE_MODE_WB) & _PAGE_CACHE_MASK;
     for (i = 0; i < d->allocated / PAGE_SIZE; i++) {
@@ -112,6 +119,9 @@ static int verify_pages(struct rom_fw_descriptor *d, u32 cache)
         if (level > PG_LEVEL_4K) value = protval_large_2_4k(value);
         if ((value & _PAGE_CACHE_MASK) != expected) return -EIO;
     }
+    return 0;
+#else
+    (void)d; (void)cache;
     return 0;
 #endif
 }
@@ -203,7 +213,11 @@ int nv_rs_rom_fw_allocate(struct nv_rs_rom_fw *c, u64 token)
         /* Failure may have changed a prefix. Retain all pages until WB restore
          * succeeds; neither DMA failure nor removal may free UC pages. */
         d->restore_wb = true;
+#if defined(CONFIG_X86) || defined(NV_RS_ROM_FW_HOST_FIXTURE)
         error = set_memory_uc((unsigned long)d->cpu, d->allocated >> PAGE_SHIFT);
+#else
+        error = 0;
+#endif
         if (error) { mutex_unlock(&c->lock); return error; }
     }
     error = verify_pages(d, d->spec.cpu_cache);

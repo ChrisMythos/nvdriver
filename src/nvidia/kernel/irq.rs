@@ -315,9 +315,12 @@ impl LinuxIrq {
     }
     /// Failed close preserves the registration and all leases, allowing retry.
     pub fn close(&mut self) -> Result<(), i32> {
-        let status = unsafe { nv_rs_irq_close(self.pointer()?.as_ptr()) };
+        let raw = self.pointer()?.as_ptr();
+        let status = unsafe { nv_rs_irq_close(raw) };
         if status == 0 {
             self.raw = None;
+            #[cfg(not(nv_rs_edu_guest))]
+            crate::ga10x_events::gv100_owner_closed(raw);
             Ok(())
         } else {
             Err(status)
@@ -340,6 +343,8 @@ impl Drop for LinuxIrq {
             // recover failures; a failed Drop leaks safely rather than freeing.
             if unsafe { nv_rs_irq_close(raw.as_ptr()) } == 0 {
                 self.raw = None;
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::ga10x_events::gv100_owner_closed(raw.as_ptr());
             }
         }
     }
