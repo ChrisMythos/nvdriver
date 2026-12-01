@@ -52,8 +52,20 @@ fn is_gsp_channel_class(class: u32) -> bool {
 fn is_gsp_gr_class(class: u32) -> bool {
     matches!(
         class,
-        0xc5c0 | 0xc6c0 | 0xc7c0 | 0xc9c0 | 0xcbc0 | 0xcdc0 | 0xcec0
-            | 0xc597 | 0xc697 | 0xc797 | 0xc997 | 0xcb97 | 0xcd97 | 0xce97
+        0xc5c0
+            | 0xc6c0
+            | 0xc7c0
+            | 0xc9c0
+            | 0xcbc0
+            | 0xcdc0
+            | 0xcec0
+            | 0xc597
+            | 0xc697
+            | 0xc797
+            | 0xc997
+            | 0xcb97
+            | 0xcd97
+            | 0xce97
     )
 }
 
@@ -959,32 +971,34 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
     gpu: u32,
     mask: u32,
 ) -> u32 {
-    if node.is_null() {
-        return 0;
+    unsafe {
+        if node.is_null() {
+            return 0;
+        }
+        let node = &*(node as *mut Node);
+        let events = &node.classes.events;
+        let mut registered = 0u32;
+        for e in events.events.iter().flatten() {
+            if !e.nonstall {
+                continue;
+            }
+            let Some(slot) = crate::ga10x_events::slot_of_notifier(e.notify_index & 0xffff) else {
+                continue;
+            };
+            match node.classes.find(e.client, e.source) {
+                Some(entry) if entry.gpu_id == gpu => {}
+                _ => continue,
+            }
+            registered += 1;
+            if mask & (1 << slot) == 0 {
+                continue;
+            }
+            if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
+                nv_rs_rmapi_file_post(os.file);
+            }
+        }
+        registered
     }
-    let node = &*(node as *mut Node);
-    let events = &node.classes.events;
-    let mut registered = 0u32;
-    for e in events.events.iter().flatten() {
-        if !e.nonstall {
-            continue;
-        }
-        let Some(slot) = crate::ga10x_events::slot_of_notifier(e.notify_index & 0xffff) else {
-            continue;
-        };
-        match node.classes.find(e.client, e.source) {
-            Some(entry) if entry.gpu_id == gpu => {}
-            _ => continue,
-        }
-        registered += 1;
-        if mask & (1 << slot) == 0 {
-            continue;
-        }
-        if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
-            nv_rs_rmapi_file_post(os.file);
-        }
-    }
-    registered
 }
 
 // ---- for nvdriver's UVM node (/dev/nvidia-rs-uvm) on a GA10x GPU ----

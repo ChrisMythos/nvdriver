@@ -16,7 +16,13 @@ endif
 ifeq ($(shell grep -q 'vma_flags_set_word' $(NV_RS_MM_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_VMA_FLAGS_SET_WORD
 endif
-obj-m += nvidia.o nvidia_uvm.o nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_peermem.o
+obj-m += nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_peermem.o
+# The sysfs presence markers are named nvidia.ko and nvidia_uvm.ko, which collide with the stock
+# modules on a dual-GPU host. They are built only on request (NV_RS_BUILD_MARKER_SHIMS=1, set by
+# `make marker-shims` and by DKMS/package builds).
+ifneq ($(NV_RS_BUILD_MARKER_SHIMS),)
+obj-m += nvidia.o nvidia_uvm.o
+endif
 ifneq ($(CONFIG_DRM),)
 obj-m += nvidia_rs_drm.o
 endif

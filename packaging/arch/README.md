@@ -6,7 +6,10 @@ the tag from a commit containing the packaging workflow and script. If another
 workflow published the release using its GitHub token, run **Arch Linux release
 assets** manually with that tag. Existing assets are preserved on reruns.
 
-The archive contains the four `nvidia_rs*` modules from `make modules` and
+The archive contains the four `nvidia_rs*` modules from `make modules`, the
+`nvidia` and `nvidia_uvm` sysfs presence markers (opt-in: the package build
+passes `NV_RS_BUILD_MARKER_SHIMS=1`; a plain `make modules` does not build
+them because their names collide with the stock modules) and
 `kernel-release.txt`, which records the exact Arch `linux` package version and
 kernel ABI. Arch kernels are rolling releases. A prebuilt module package must
 depend on the exact recorded kernel version. Use the source package to rebuild

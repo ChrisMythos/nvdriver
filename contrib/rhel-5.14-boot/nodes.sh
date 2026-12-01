@@ -107,9 +107,32 @@ fi
 for e in "$orig"/*; do
   b=$(basename "$e")
   case "$b" in nvidia|nvidia_uvm) continue;; esac
-  while mountpoint -q "$stage/$b"; do umount "$stage/$b" 2>/dev/null || break; done
-  mkdir -p "$stage/$b"
-  mount --bind "$e" "$stage/$b" 2>/dev/null || true
+  dest="$stage/$b"
+  if [ -L "$dest" ]; then
+    echo "nvidia-rs: refusing symlink mount target $dest" >&2
+    continue
+  fi
+  while mountpoint -q "$dest"; do
+    umount "$dest" || continue 2
+  done
+  if [ -d "$e" ]; then
+    mkdir -p "$dest" || continue
+  elif [ -f "$e" ]; then
+    # Earlier versions created an empty directory for files such as compression.
+    if [ -d "$dest" ]; then
+      rmdir "$dest" || continue
+    fi
+    if [ ! -e "$dest" ]; then
+      touch "$dest" || continue
+    elif [ ! -f "$dest" ]; then
+      echo "nvidia-rs: expected a regular file mount target at $dest" >&2
+      continue
+    fi
+  else
+    continue
+  fi
+  # A module can unload during refresh. Report the bind failure and continue.
+  mount --bind "$e" "$dest" || true
 done
 for m in nvidia nvidia_uvm; do
   mkdir -p "$stage/$m"

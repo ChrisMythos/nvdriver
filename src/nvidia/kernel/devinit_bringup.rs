@@ -81,7 +81,9 @@ impl RegisterIo for DevinitIo<'_> {
         self.guard.read(offset).map_err(|_| NvStatus(0xffff))
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.guard.write(offset, value).map_err(|_| NvStatus(0xffff))
+        self.guard
+            .write(offset, value)
+            .map_err(|_| NvStatus(0xffff))
     }
 }
 
@@ -89,7 +91,12 @@ impl clock_gating::Services for DevinitIo<'_> {
     fn feature_state(&mut self, _feature: u32, _descriptor: u32) -> Result<u32, NvStatus> {
         Ok(0)
     }
-    fn record_feature(&mut self, _feature: u32, _descriptor: u32, _flag: bool) -> Result<(), NvStatus> {
+    fn record_feature(
+        &mut self,
+        _feature: u32,
+        _descriptor: u32,
+        _flag: bool,
+    ) -> Result<(), NvStatus> {
         Ok(())
     }
     fn graphics_select(&mut self) -> Result<(), NvStatus> {

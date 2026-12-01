@@ -198,7 +198,9 @@ impl<T> Heap<T> {
     /// # Safety
     /// The all-zero bit pattern must be a valid `T`.
     pub unsafe fn zeroed() -> Option<Self> {
-        NonNull::new(nv_rs_clock_store_alloc(core::mem::size_of::<T>()).cast::<T>()).map(Self)
+        unsafe {
+            NonNull::new(nv_rs_clock_store_alloc(core::mem::size_of::<T>()).cast::<T>()).map(Self)
+        }
     }
 
     pub fn get(&mut self) -> &mut T {
@@ -1030,7 +1032,8 @@ impl Ga10xGsp {
             _ => return self.drop_message(rptr, &head),
         };
         // GSP-RM moves its write pointer once the whole element is in place; a message longer than that is no good
-        let pages = (fw::ELEMENT_HEADER_BYTES + rpc.length as usize).div_ceil(GSP_PAGE as usize) as u32;
+        let pages =
+            (fw::ELEMENT_HEADER_BYTES + rpc.length as usize).div_ceil(GSP_PAGE as usize) as u32;
         if !poll_sleep(1_000_000, || self.msgq_used() >= pages) {
             return self.drop_message(rptr, &head);
         }

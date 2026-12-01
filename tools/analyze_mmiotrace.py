@@ -13,7 +13,8 @@ This tool attributes each access to a BAR of the given PCI function, splits
 BAR0 into register blocks and reports, per phase between the capture's
 markers: access counts, the order in which blocks were first written, and the
 first writes of each block. With --find it looks for a register sequence such
-as "r:200 w:200:fffffffe" in BAR0 order. It reads the trace only.
+as "r:200 w:200:fffffffe" in BAR0 order. Pass --resource-file with the PCI resource map saved alongside
+the trace to analyze it away from the capture host.
 """
 import argparse
 from collections import Counter, OrderedDict
@@ -46,9 +47,10 @@ def block(offset):
     return name
 
 
-def bars(pci):
+def bars(pci, *, resource_file=None):
     ranges = []
-    lines = (Path("/sys/bus/pci/devices") / pci / "resource").read_text().splitlines()
+    path = resource_file if resource_file is not None else Path("/sys/bus/pci/devices") / pci / "resource"
+    lines = path.read_text().splitlines()
     for index, line in enumerate(lines[:6]):
         start, end, _flags = (int(field, 16) for field in line.split())
         if end > start:
@@ -76,8 +78,8 @@ def parse(path, ranges):
                         break
 
 
-def summarize(path, pci, first_writes):
-    ranges = bars(pci)
+def summarize(path, pci, first_writes, *, resource_file=None):
+    ranges = bars(pci, resource_file=resource_file)
     phases = OrderedDict()
     for phase, kind, bar, offset, _width, value in parse(path, ranges):
         entry = phases.setdefault(phase, {"reads": Counter(), "writes": Counter(),
@@ -104,7 +106,7 @@ def summarize(path, pci, first_writes):
                        for phase, entry in phases.items()}}
 
 
-def find(path, pci, pattern):
+def find(path, pci, pattern, *, resource_file=None):
     """Positions where consecutive BAR0 accesses match tokens like r:200 or w:200:fffffffe."""
     wanted = []
     for token in pattern.split():
@@ -114,7 +116,7 @@ def find(path, pci, pattern):
         wanted.append((match[1].upper(), int(match[2], 16),
                        None if match[3] is None else int(match[3], 16)))
     window, hits, position = [], [], 0
-    for phase, kind, bar, offset, _width, value in parse(path, bars(pci)):
+    for phase, kind, bar, offset, _width, value in parse(path, bars(pci, resource_file=resource_file)):
         if kind == "MARK" or bar != 0:
             continue
         window.append((kind, offset, value, phase, position))
@@ -134,14 +136,19 @@ if __name__ == "__main__":
                                      formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("trace", type=Path)
     parser.add_argument("--pci", required=True)
+    parser.add_argument("--resource-file", type=Path,
+                        help="PCI resource map saved on the capture host; defaults to the local map")
     parser.add_argument("--first-writes", type=int, default=16)
     parser.add_argument("--find")
     parser.add_argument("--out", type=Path)
     arguments = parser.parse_args()
     if arguments.find:
-        result = {"pattern": arguments.find, "hits": find(arguments.trace, arguments.pci, arguments.find)}
+        result = {"pattern": arguments.find, "hits": find(
+            arguments.trace, arguments.pci, arguments.find, resource_file=arguments.resource_file,
+        )}
     else:
-        result = summarize(arguments.trace, arguments.pci, arguments.first_writes)
+        result = summarize(arguments.trace, arguments.pci, arguments.first_writes,
+                           resource_file=arguments.resource_file)
     text = json.dumps(result, indent=1) + "\n"
     if arguments.out:
         arguments.out.write_text(text)

@@ -11,27 +11,38 @@ import json
 from pathlib import Path
 import struct
 
+def require_capture(condition, message):
+    if not condition:
+        raise SystemExit(f"Rejected capture: {message}")
+
+
 parser = argparse.ArgumentParser()
 parser.add_argument("capture", type=Path)
 parser.add_argument("output", type=Path)
 args = parser.parse_args()
 evidence = json.loads(args.capture.read_text())
 result = evidence["normalized_result"]
-assert result["state"] == "detached" and result["cleanup_error"] is None
-assert result["messages_truncated"] is False
-assert all(message["type"] == "send" for message in result["messages"])
+require_capture(result["state"] == "detached" and result["cleanup_error"] is None,
+                "capture did not detach cleanly")
+require_capture(result["messages_truncated"] is False, "messages were truncated")
+require_capture(all(message["type"] == "send" for message in result["messages"]),
+                "unexpected message type")
 messages = [message["payload"] for message in result["messages"]]
-assert not any(any("error" in key for key in message) for message in messages)
+require_capture(not any(any("error" in key for key in message) for message in messages),
+                "capture included an instrumentation error")
 expected = ["cuInit", "cuDeviceGetByPCIBusId", "cuCtxCreate_v2", "cuModuleLoad",
             "cuMemAlloc_v2", "cuMemsetD8_v2", "cuLaunchKernel", "cuCtxSynchronize",
             "cuMemcpyDtoH_v2", "cuMemFree_v2", "cuModuleUnload", "cuCtxDestroy_v2"]
 completed = [message for message in messages if message.get("kind") == "cuda_leave"]
-assert [message["name"] for message in completed] == expected
-assert all(message["result"] == 0 for message in completed)
+require_capture([message["name"] for message in completed] == expected,
+                "completed CUDA calls differ from the expected sequence")
+require_capture(all(message["result"] == 0 for message in completed),
+                "a CUDA call failed")
 stdout = "".join(message["text"] for message in messages if message.get("kind") == "stdout")
 workload = json.loads(stdout)
-assert workload["passed"] is True and workload["verified_words"] == 64
-assert workload["context_destroyed"] is True
+require_capture(workload["passed"] is True and workload["verified_words"] == 64,
+                "CUDA workload did not verify all 64 words")
+require_capture(workload["context_destroyed"] is True, "CUDA context was not destroyed")
 calls = [message for message in messages if "request" in message]
 
 

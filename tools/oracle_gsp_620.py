@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Compiler-exact C-header parity oracle comparing nvdriver's 620.70.06 GSP-RM
-constants, MCTP/NVDM bitfields, GMCAPI_HEADER, GspFwWprMeta, and RPC enums
-directly against /home/geodd/open-gpu-kernel-modules (620.70.06).
-"""
+"""Compare the selected NVIDIA open-module headers with nvdriver's 620 constants."""
+import hashlib
 import json
 import os
+from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 
 OPEN_GPU_ROOT = os.environ.get("OPEN_GPU_ROOT", "/home/geodd/open-gpu-kernel-modules")
+EXPECTED_SOURCE_VERSION = "620.70.06"
 
 C_PROBE = r"""
 #include <stdio.h>
@@ -90,9 +91,53 @@ EXPECTED_RUST = {
 
 
 def main() -> int:
-    if not os.path.isdir(OPEN_GPU_ROOT):
-        print(json.dumps({"passed": False, "error": f"missing {OPEN_GPU_ROOT}"}))
+    root = Path(OPEN_GPU_ROOT).resolve()
+    includes = (
+        root / "src/nvidia/arch/nvalloc/common/inc",
+        root / "src/nvidia/inc/kernel",
+        root / "src/nvidia/interface",
+    )
+    report = {
+        "name": "gsp_620_70_06_c_header_parity",
+        "source_tree": str(root),
+        "source_version": None,
+        "header_sha256": {},
+    }
+
+    def unavailable(reason):
+        print(json.dumps({**report, "status": "skipped", "passed": False, "error": reason}))
+        return 2
+
+    def failed(reason, **details):
+        print(json.dumps({**report, "status": "failed", "passed": False, "error": reason, **details}))
         return 1
+
+    try:
+        version = re.search(
+            r"^[ \t]*NVIDIA_VERSION[ \t]*:?=[ \t]*([0-9]+(?:\.[0-9]+)+)[ \t]*(?:#.*)?$",
+            (root / "version.mk").read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+        if version is None:
+            return unavailable("version.mk has no NVIDIA_VERSION")
+        report["source_version"] = version.group(1)
+        if report["source_version"] != EXPECTED_SOURCE_VERSION:
+            return unavailable(
+                f"expected NVIDIA_VERSION {EXPECTED_SOURCE_VERSION}, found {report['source_version']}"
+            )
+
+        # Resolve the probe's quoted includes in the same order as gcc.
+        for name in re.findall(r'^#include "([^"]+)"', C_PROBE, re.MULTILINE):
+            header = next((directory / name for directory in includes
+                           if (directory / name).is_file()), None)
+            if header is None:
+                return unavailable(f"missing probe header {name}")
+            report["header_sha256"][str(header.relative_to(root))] = hashlib.sha256(
+                header.read_bytes()
+            ).hexdigest()
+    except (OSError, UnicodeError) as exc:
+        return unavailable(f"cannot read source tree: {exc}")
+
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "probe.c")
         exe = os.path.join(td, "probe")
@@ -101,19 +146,23 @@ def main() -> int:
         cmd = [
             "gcc",
             "-O2",
-            f"-I{OPEN_GPU_ROOT}/src/nvidia/arch/nvalloc/common/inc",
-            f"-I{OPEN_GPU_ROOT}/src/nvidia/inc/kernel",
-            f"-I{OPEN_GPU_ROOT}/src/nvidia/interface",
+            *(f"-I{directory}" for directory in includes),
             src,
             "-o",
             exe,
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True)
+        except (OSError, UnicodeError) as exc:
+            return failed(f"cannot run C compiler: {exc}")
         if res.returncode != 0:
-            print(json.dumps({"passed": False, "gcc_stderr": res.stderr}))
-            return 1
-        out = subprocess.check_output([exe], text=True)
-        c_vals = json.loads(out)
+            return failed("C probe failed to compile", gcc_stderr=res.stderr)
+        try:
+            c_vals = json.loads(subprocess.check_output([exe], text=True))
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            return failed(f"cannot read C probe result: {exc}")
+        if not isinstance(c_vals, dict):
+            return failed("C probe result is not a JSON object")
 
     diffs = []
     for k, want in EXPECTED_RUST.items():
@@ -122,7 +171,8 @@ def main() -> int:
             diffs.append({"field": k, "rust": want, "c_620": got})
 
     result = {
-        "name": "gsp_620_70_06_c_header_parity",
+        **report,
+        "status": "failed" if diffs else "passed",
         "passed": len(diffs) == 0,
         "checked_fields": len(EXPECTED_RUST),
         "diffs": diffs,

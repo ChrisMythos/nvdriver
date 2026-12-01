@@ -32,7 +32,31 @@ for g in report['gpu_groups']:
  for e in es:e['engine_ordinal']=owners.index(e['engine_owner'])
  orders={stage:[e['engine_ordinal']for e in es if e['stage']==stage]for stage in ('InitUnlocked','InitLocked','PreLoad','Load')}
  g['engine_orders']=orders
- g['same_engine_set_across_locked_preload_load']=set(orders['InitLocked'])==set(orders['PreLoad'])==set(orders['Load'])
- g['all_preload_before_load']=max(e['sample']for e in es if e['stage']=='PreLoad')<min(e['sample']for e in es if e['stage']=='Load')
- g['unlocked_before_matching_locked']=all(next(e['sample']for e in es if e['stage']=='InitUnlocked'and e['engine_ordinal']==o)<next(e['sample']for e in es if e['stage']=='InitLocked'and e['engine_ordinal']==o)for o in orders['InitUnlocked'])
+ # Missing stages or missing partners cannot establish an ordering.
+ stage_events = {stage: [e for e in es if e['stage'] == stage] for stage in orders}
+ locked, preload, load = (stage_events[stage] for stage in ('InitLocked', 'PreLoad', 'Load'))
+ g['same_engine_set_across_locked_preload_load'] = (
+     set(orders['InitLocked']) == set(orders['PreLoad']) == set(orders['Load'])
+     if locked and preload and load else None
+ )
+ g['all_preload_before_load'] = (
+     preload[-1]['sample'] < load[0]['sample'] if preload and load else None
+ )
+ first_locked = {}
+ for event in locked:
+  first_locked.setdefault(event['engine_ordinal'], event['sample'])
+ first_unlocked = {}
+ for event in stage_events['InitUnlocked']:
+  first_unlocked.setdefault(event['engine_ordinal'], event['sample'])
+ order_checks = [
+     sample < first_locked[owner] if owner in first_locked else None
+     for owner, sample in first_unlocked.items()
+ ]
+ # InitUnlocked is optional, so no observations of it impose no ordering constraint.
+ if False in order_checks:
+  g['unlocked_before_matching_locked'] = False
+ elif None in order_checks:
+  g['unlocked_before_matching_locked'] = None
+ else:
+  g['unlocked_before_matching_locked'] = True
 a.output.write_text(json.dumps(report,indent=2)+'\n');print(json.dumps({k:report[k]for k in ('samples','gpu_count','stage_counts','all_gpu_sequences_identical','tids','rejected')}))
