@@ -4010,7 +4010,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     let abi = gsp_abi();
     #[cfg(not(nv_rs_edu_guest))]
     let runtime_requested = abi == GspAbiVersion::R620
-        && family == ArchFamily::Ada
+        && gsp_image::r620_runtime_supported(family)
         && level >= 9
         && unsafe { nv_rs_r620_ada_runtime_requested(pci) };
     // R620 has no software-only boot beyond the Ada runtime; don't reload the image on every open.
