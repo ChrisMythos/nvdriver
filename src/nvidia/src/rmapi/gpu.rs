@@ -2972,8 +2972,14 @@ pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
 
 /// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` with explicit 48-bit GPU PDI.
 pub fn gpu_info_v2_with_pdi(pdi: u64, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_ARGUMENT;
+    }
     let count = get(params, 0) as usize;
     if count == 0 || count > 70 {
+        return status::INVALID_ARGUMENT;
+    }
+    if params.len() < 4 + 8 * count {
         return status::INVALID_ARGUMENT;
     }
     for i in 0..count {
@@ -3011,8 +3017,14 @@ fn bus_info_lookup(gpu_id: u32, idx: u32) -> Option<u32> {
 
 /// 0x20801823 `NV2080_CTRL_CMD_BUS_GET_INFO_V2` (`_nv057427rm` -> `_nv029319rm` [D], 420 bytes).
 pub fn bus_info_v2(gpu_id: u32, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_ARGUMENT;
+    }
     let count = get(params, 0) as usize;
     if count == 0 || count > 0x33 {
+        return status::INVALID_ARGUMENT;
+    }
+    if params.len() < 4 + 8 * count {
         return status::INVALID_ARGUMENT;
     }
     for i in 0..count {

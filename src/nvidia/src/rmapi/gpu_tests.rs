@@ -2960,3 +2960,16 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
     assert_eq!(ctrl_ext9::dispatch(0xDEAD_BEEF, &mut []), None);
     assert_eq!(ctrl_ext10::dispatch(0xDEAD_BEEF, &mut []), None);
 }
+
+#[test]
+fn info_v2_short_buffers_are_rejected_without_panic() {
+    for len in [0usize, 1, 3, 4, 11] {
+        let mut storage = [0u8; 12];
+        let buffer = &mut storage[..len];
+        if len >= 4 {
+            buffer[0..4].copy_from_slice(&1u32.to_le_bytes());
+        }
+        assert_eq!(gpu_info_v2(buffer), status::INVALID_ARGUMENT);
+        assert_eq!(bus_info_v2(0, buffer), status::INVALID_ARGUMENT);
+    }
+}
