@@ -2172,6 +2172,142 @@ mod tests {
         );
         assert_eq!(&line[..len], b"rc=-5 addr=0x1000 hex=0xAB");
     }
+
+    /// GSP mailbox 0 after `suspend_after` service polls, and the WPR2 high bound.
+    struct UnloadRegisters {
+        polls: u32,
+        suspend_after: Option<u32>,
+        mailbox_dead: bool,
+        wpr2_hi: u32,
+    }
+
+    impl crate::gpu::registers::RegisterIo for UnloadRegisters {
+        fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+            match offset {
+                riscv_reg::NV_PGSP_FALCON_MAILBOX0 if self.mailbox_dead => Ok(u32::MAX),
+                riscv_reg::NV_PGSP_FALCON_MAILBOX0 => Ok(match self.suspend_after {
+                    Some(after) if self.polls >= after => 1 << 31,
+                    _ => 0,
+                }),
+                riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI => Ok(self.wpr2_hi),
+                _ => panic!("unexpected read {offset:#x}"),
+            }
+        }
+        fn write32(&mut self, offset: u32, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            panic!("unexpected write {offset:#x}")
+        }
+    }
+
+    #[test]
+    fn ada_unload_wait_services_every_message_until_the_processor_suspends() {
+        use nv_rs_abi::NvStatus;
+        // kgspWaitForProcessorSuspend(bProcessRpcs = TRUE): messages are serviced between
+        // mailbox polls until LIBOS_INTERRUPT_PROCESSOR_SUSPENDED (bit 31) appears.
+        let mut io = UnloadRegisters {
+            polls: 0,
+            suspend_after: Some(5),
+            mailbox_dead: false,
+            wpr2_hi: 0,
+        };
+        assert_eq!(
+            AdaNormalUnload::wait_for_suspend(&mut io, |io| {
+                io.polls += 1;
+                Ok(true)
+            }),
+            Ok(())
+        );
+        assert_eq!(io.polls, 5);
+        // A message the host cannot service ends the wait with its status, the deadline
+        // with 0x65, and a mailbox that reads all ones with 0xffff.
+        io.polls = 0;
+        assert_eq!(
+            AdaNormalUnload::wait_for_suspend(&mut io, |io| {
+                io.polls += 1;
+                if io.polls == 3 {
+                    Err(NvStatus::NOT_SUPPORTED)
+                } else {
+                    Ok(true)
+                }
+            }),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        io.polls = 0;
+        assert_eq!(
+            AdaNormalUnload::wait_for_suspend(&mut io, |io| {
+                io.polls += 1;
+                Ok(io.polls < 2)
+            }),
+            Err(NvStatus(0x65))
+        );
+        io.mailbox_dead = true;
+        assert_eq!(
+            AdaNormalUnload::wait_for_suspend(&mut io, |_| Ok(true)),
+            Err(NvStatus(0xffff))
+        );
+    }
+
+    #[test]
+    fn ada_unload_tears_down_after_a_failed_suspend_like_kgsp_unload_rm() {
+        use nv_rs_abi::NvStatus;
+        let mut io = UnloadRegisters {
+            polls: 0,
+            suspend_after: None,
+            mailbox_dead: false,
+            wpr2_hi: 0x5ff3_0000 >> 4,
+        };
+        let mut torn_down = 0;
+        // Suspended: the teardown runs and its status is the result.
+        assert_eq!(
+            AdaNormalUnload::teardown_after_suspend(&mut io, Ok(()), |_| {
+                torn_down += 1;
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            AdaNormalUnload::teardown_after_suspend(&mut io, Ok(()), |_| {
+                torn_down += 1;
+                Err(NvStatus(0xffff))
+            }),
+            Err(NvStatus(0xffff))
+        );
+        // GSP_SUSPEND not acknowledged (deadline, unserviceable message, failed send):
+        // kgspTeardown runs anyway, with WPR2 up or already down.
+        for wpr2_hi in [0x5ff3_0000 >> 4, 0] {
+            io.wpr2_hi = wpr2_hi;
+            for failure in [NvStatus(0x65), NvStatus::NOT_SUPPORTED] {
+                assert_eq!(
+                    AdaNormalUnload::teardown_after_suspend(&mut io, Err(failure), |_| {
+                        torn_down += 1;
+                        Ok(())
+                    }),
+                    Ok(())
+                );
+            }
+        }
+        assert_eq!(torn_down, 6);
+        // A GPU that no longer answers is left alone: the suspend status comes back and
+        // nothing is torn down.
+        for dead in [u32::MAX, 0xbadf_5040] {
+            io.wpr2_hi = dead;
+            assert_eq!(
+                AdaNormalUnload::teardown_after_suspend(&mut io, Err(NvStatus(0xffff)), |_| {
+                    panic!("teardown of an inaccessible GPU")
+                }),
+                Err(NvStatus(0xffff))
+            );
+        }
+        // After an acknowledged suspend nothing is probed: the teardown runs and checks
+        // WPR2 itself (Booter Unload).
+        assert_eq!(
+            AdaNormalUnload::teardown_after_suspend(&mut io, Ok(()), |_| {
+                torn_down += 1;
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(torn_down, 7);
+    }
 }
 
 /// Exact 580.178.04 `nv_firmware_chip_family_t` enum from `common/inc/nv-firmware.h`.
@@ -3047,6 +3183,31 @@ impl AdaNormalUnload<'_> {
         self.fwsec_sb.execute(io, self.poll_limit)?;
         self.booter_unload
             .unload_wpr2(io, self.chip_id0, retry_reset, self.poll_limit)
+    }
+
+    /// The rest of `kgspUnloadRm` once GSP_SUSPEND was sent and waited for
+    /// (620.73.04 `kernel_gsp.c:6914-7126`). `suspend` is the outcome of sending it and
+    /// of the processor-suspend wait. Stock does not stop there on failure: the send
+    /// status is kept for the return value (6994, 7115-7118), the wait is `NV_CHECK_OK`
+    /// (logged, 7010-7011), and `kgspTeardown_HAL` runs either way (7098): reset the GSP,
+    /// FWSEC-SB, Booter Unload (`kgspTeardown_TU102`, `kernel_gsp_tu102.c:475-507`), which
+    /// takes WPR2 down. `teardown` is that sequence ([`Self::finish_suspended`]).
+    ///
+    /// One case is left alone: after a failed suspend, a GPU whose WPR2 register no longer
+    /// answers (all ones or a 0xbadf PRI error) is not torn down, since every poll of the
+    /// teardown would then wait on a dead link. The suspend error is returned and the
+    /// caller keeps its DMA for an FLR.
+    pub fn teardown_after_suspend<R: super::registers::RegisterIo>(
+        io: &mut R,
+        suspend: Result<(), nv_rs_abi::NvStatus>,
+        teardown: impl FnOnce(&mut R) -> Result<(), nv_rs_abi::NvStatus>,
+    ) -> Result<(), nv_rs_abi::NvStatus> {
+        if let Err(status) = suspend {
+            if ada_wpr2_is_up(io).is_err() {
+                return Err(status);
+            }
+        }
+        teardown(io)
     }
 }
 

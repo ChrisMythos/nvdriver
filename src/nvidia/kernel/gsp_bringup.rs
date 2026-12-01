@@ -101,6 +101,10 @@ const NOTE_GSP_ADA_HEAP_BASE_MB: u32 = 0x4753_0047;
 const NOTE_GSP_ADA_HEAP_LAST_MB: u32 = 0x4753_0048;
 const NOTE_GSP_UNHANDLED_KIND: u32 = 0x4753_0011;
 const NOTE_GSP_UNHANDLED_ID: u32 = 0x4753_0012;
+/// Normal Ada unload: GSP_SUSPEND could not be sent or was not acknowledged (errno), and
+/// the stock teardown ran anyway and completed (WPR2 down; `NOTE_GSP_UNLOAD` follows).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_SUSPEND_FAILED: u32 = 0x4753_0013;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GSP_ADA_STATUS_HEADER: u32 = 0x4753_0020;
 #[cfg(not(nv_rs_edu_guest))]
@@ -610,6 +614,15 @@ impl R620PreparedDma {
         Ok(info)
     }
 
+    /// Normal unload in stock `kgspUnloadRm` order (620.73.04 `kernel_gsp.c:6914-7126`):
+    /// GSP_SUSPEND, the processor-suspend wait servicing GSP messages, then
+    /// `kgspTeardown_TU102` (GSP reset, FWSEC-SB, Booter Unload). As in stock, a
+    /// GSP_SUSPEND that cannot be sent or is not acknowledged does not skip the teardown
+    /// (`AdaNormalUnload::teardown_after_suspend`), so WPR2 comes down and the owner can be
+    /// retired. Returns the suspend failure, if any, once the teardown completed; a
+    /// teardown failure, or a GPU that no longer answers, keeps the owner. `retry` bounds
+    /// the suspend phase; `teardown_retry` starts a fresh budget for the teardown, as
+    /// `kgspTeardown_TU102` resets the thread timeout first (`kernel_gsp_tu102.c:484-488`).
     #[inline(never)]
     fn stop_ada<R: RegisterIo>(
         &mut self,
@@ -620,9 +633,10 @@ impl R620PreparedDma {
             &mut R, &mut R620LinkedQueues, &mut LinuxR620Queue<'_>, &mut [u8],
         ) -> Result<(), NvStatus>,
         mut retry: impl FnMut() -> bool,
-    ) -> Result<(), i32> {
+        teardown_retry: impl FnMut() -> bool,
+    ) -> Result<Option<i32>, i32> {
         match self.stop_phase {
-            AdaStopPhase::Stopped => return Ok(()),
+            AdaStopPhase::Stopped => return Ok(None),
             // A failed startup has no linked queue. A failed reset may have
             // replaced the suspend mailbox with Falcon data. Retain either.
             AdaStopPhase::Inactive | AdaStopPhase::Finishing => return Err(-16),
@@ -639,21 +653,28 @@ impl R620PreparedDma {
             buffer: self.queues.shared.as_ref().ok_or(-5)?,
         };
         let queues = self.linked.as_mut().ok_or(-5)?;
+        // GSP_SUSPEND is fire-and-forget; stock keeps its send status for the return
+        // value and still waits (kernel_gsp.c:6994-7011).
+        let mut suspend = Ok(());
         if self.stop_phase == AdaStopPhase::Running {
-            queues.submit_normal_suspend(
+            suspend = queues.submit_normal_suspend(
                 io, &mut memory, frame, sequence,
                 || self.stop_phase = AdaStopPhase::SuspendIssued,
                 &mut retry,
-            ).map_err(status_errno)?;
+            );
         }
-        AdaNormalUnload::wait_for_suspend(io, |io| {
+        let waited = AdaNormalUnload::wait_for_suspend(io, |io| {
             service_pending(io, queues, &mut memory, frame)?;
             Ok(retry())
-        }).map_err(status_errno)?;
-        self.stop_phase = AdaStopPhase::Finishing;
-        unload.finish_suspended(io, retry).map_err(status_errno)?;
+        });
+        let suspend = suspend.and(waited);
+        AdaNormalUnload::teardown_after_suspend(io, suspend, |io| {
+            self.stop_phase = AdaStopPhase::Finishing;
+            unload.finish_suspended(io, teardown_retry)
+        })
+        .map_err(status_errno)?;
         self.stop_phase = AdaStopPhase::Stopped;
-        Ok(())
+        Ok(suspend.err().map(status_errno))
     }
 
     /// The firmware has completed normal stop. Keep mappings pinned until
@@ -918,10 +939,25 @@ fn run_r620_ada_runtime(
     let mut raw = unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }?
         .cast::<R620PreparedDma>();
     let stop_ns = LinuxClock.monotonic_ns();
+    // The teardown's own deadline starts at its first poll (stock resets the thread
+    // timeout at the top of kgspTeardown_TU102).
+    let teardown_ns = core::cell::Cell::new(None);
     let stopped = unsafe { raw.as_mut() }.stop_ada(
-        &mut guard, frame, 1, service_r620_shutdown_status, || r620_poll_before(stop_ns),
+        &mut guard, frame, 1,
+        |io, queues, memory, frame| service_r620_shutdown_status(pci, io, queues, memory, frame),
+        || r620_poll_before(stop_ns),
+        || {
+            let start = teardown_ns.get().unwrap_or_else(|| LinuxClock.monotonic_ns());
+            teardown_ns.set(Some(start));
+            r620_poll_before(start)
+        },
     );
-    let retired = stopped.and_then(|()| retire_stopped_r620(lease, &mut guard));
+    if let Ok(Some(suspend_error)) = stopped {
+        // GSP-RM did not acknowledge GSP_SUSPEND, but the stock teardown completed:
+        // WPR2 is down and the owner can be retired. Report what the suspend did.
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_ADA_SUSPEND_FAILED, suspend_error as u32) };
+    }
+    let retired = stopped.and_then(|_| retire_stopped_r620(lease, &mut guard));
     if retired.is_err() {
         // Retain the owner on every incomplete stop. Disable further bus
         // mastering where possible before the Linux worker leaves.
@@ -2189,26 +2225,30 @@ pub(crate) fn r620_set_page_directory(
     }
 }
 
+/// One poll of the unload wait (`kgspWaitForProcessorSuspend(bProcessRpcs = NV_TRUE)`):
+/// every RM event and GMCAPI message GSP-RM sends while it suspends is consumed and
+/// reported through the incoming-message log, as stock handles or logs and ignores it.
+/// Only a GMCAPI request that needs the host to run firmware (EXEC_HS_BINARY,
+/// EXEC_GENERIC_BOOTLOADER) fails the wait; it is noted like an unhandled boot message.
 #[cfg(not(nv_rs_edu_guest))]
 fn service_r620_shutdown_status(
+    pci: *mut c_void,
     io: &mut LockedGpuRegisters,
     queues: &mut R620LinkedQueues,
     memory: &mut LinuxR620Queue<'_>,
     frame: &mut [u8],
 ) -> Result<(), NvStatus> {
-    use gsp_transport::R620Incoming;
-    match queues.receive_status(io, memory, frame, || false) {
-        Err(NvStatus(0x65)) => Ok(()),
-        Ok(R620Incoming::Rm(header, _))
-            if matches!(header.function, event::GSP_POST_NOCAT_RECORD | event::UCODE_LIBOS_PRINT) =>
-        {
-            Ok(())
+    use gsp_transport::{R620Incoming, R620UnloadMessage};
+    queues.service_unload_message(io, memory, frame, |incoming, disposition| {
+        log_r620_incoming(pci, incoming);
+        if let (R620UnloadMessage::NeedsHost, R620Incoming::Gmc(header, _)) = (disposition, incoming) {
+            unsafe {
+                let kind = u32::from(nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_GMCAPI);
+                nv_rs_bringup_note(pci, NOTE_GSP_UNHANDLED_KIND, kind);
+                nv_rs_bringup_note(pci, NOTE_GSP_UNHANDLED_ID, header.command_id());
+            }
         }
-        // Keep the DMA owner if firmware requires an event this path cannot
-        // yet service.
-        Ok(_) => Err(NvStatus::NOT_SUPPORTED),
-        Err(status) => Err(status),
-    }
+    })
 }
 
 /// Attaches the DMA owner before any firmware command can publish an address.
@@ -3269,7 +3309,11 @@ fn test_r620_init_exchange(
             return Ok(());
         }
         let stop_error = if run == GuestAdaRun::SuspendDoorbellFailure { -5 } else { -110 };
-        if owner.stop_ada(&mut regs, frame, 19, |_, _, _, _| Ok(()), || false) != Err(stop_error)
+        // The suspend fails; the register model answers no WPR2 read in this state, so
+        // the stock teardown after a failed suspend is skipped as for a GPU that no
+        // longer answers, and the owner keeps the published suspend for the retry below.
+        if owner.stop_ada(&mut regs, frame, 19, |_, _, _, _| Ok(()), || false, || false)
+            != Err(stop_error)
             || owner.stop_phase != AdaStopPhase::SuspendIssued
             || !owner.dma_exposed
         {
@@ -3286,13 +3330,16 @@ fn test_r620_init_exchange(
             return Err(-5);
         }
         let mut wait_once = [true].into_iter();
-        owner.stop_ada(&mut regs, frame, 19, |regs, _, _, _| {
+        let suspend_error = owner.stop_ada(&mut regs, frame, 19, |regs, _, _, _| {
             if regs.state != 9 {
                 return Err(NvStatus::INVALID_ARGUMENT);
             }
             regs.state = 10;
             Ok(())
-        }, || wait_once.next().unwrap_or(false))?;
+        }, || wait_once.next().unwrap_or(false), || false)?;
+        if suspend_error.is_some() {
+            return Err(-5);
+        }
         if regs.state != 13 || owner.stop_phase != AdaStopPhase::Stopped || !owner.dma_exposed {
             return Err(-5);
         }
@@ -3305,7 +3352,10 @@ fn test_r620_init_exchange(
         if !name_matches || owner.identity.gid() != Some(GID) {
             return Err(-5);
         }
-        if owner.stop_ada(&mut regs, frame, 19, |_, _, _, _| Err(NvStatus::INVALID_ARGUMENT), || false).is_err() {
+        if owner.stop_ada(
+            &mut regs, frame, 19, |_, _, _, _| Err(NvStatus::INVALID_ARGUMENT), || false, || false,
+        ) != Ok(None)
+        {
             return Err(-5);
         }
         Ok(())

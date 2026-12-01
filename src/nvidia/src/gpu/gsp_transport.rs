@@ -539,6 +539,72 @@ impl R620LinkedQueues {
     }
 }
 
+/// What the host does with a message GSP-RM sends after GSP_SUSPEND, while
+/// `kgspUnloadRm` waits for the processor to suspend with `bProcessRpcs = NV_TRUE`
+/// (620.73.04 `kernel_gsp.c:7011` -> `kgspWaitForProcessorSuspend_TU102`
+/// (`kernel_gsp_tu102.c:217-232`) -> `gpuRpcConditionWait_KERNEL` (`gpu.c:8114-8133`) ->
+/// `kgspRecvPoll(0, 0)` -> `_kgspRpcDrainOneEvent` (`kernel_gsp.c:2063-2139`)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum R620UnloadMessage {
+    /// Consumed and logged. `_kgspProcessRpcEvent` handles every RM event or logs and
+    /// ignores it, and a failed handler does not stop the wait (`kernel_gsp.c:1663-1872`).
+    /// GMCAPI messages are dispatched to their CPU-RM handler and a failure is only
+    /// logged (`kernel_gsp.c:2096-2129`); the handlers below need no work from the host
+    /// here: stale responses, GSP_RESUME_DONE (resume bookkeeping), MMU_FAULT_QUEUED (UVM
+    /// shadow fault buffer, which this driver never registers), vGPU notifications and
+    /// unknown commands (`gmcapi_table.h`).
+    Log,
+    /// A GMCAPI request whose CPU-RM handler runs firmware for GSP-RM on the host:
+    /// EXEC_GENERIC_BOOTLOADER and EXEC_HS_BINARY (`GMCAPI_KERNEL`, `gmcapi_table.h:92-108`;
+    /// `gmcapiLoadAndExecHsBinary`). The unload path does not run firmware for GSP, so the
+    /// wait fails instead of leaving GSP-RM waiting for it.
+    NeedsHost,
+}
+
+/// Classifies one message received during the unload wait (see [`R620UnloadMessage`]).
+pub fn r620_unload_message(incoming: &R620Incoming<'_>) -> R620UnloadMessage {
+    use super::gsp_rpc::gmcapi_cmd;
+    match incoming {
+        R620Incoming::Gmc(header, _)
+            if !header.is_response()
+                && matches!(
+                    header.command_id(),
+                    gmcapi_cmd::EXEC_GENERIC_BOOTLOADER | gmcapi_cmd::EXEC_HS_BINARY
+                ) =>
+        {
+            R620UnloadMessage::NeedsHost
+        }
+        _ => R620UnloadMessage::Log,
+    }
+}
+
+impl R620LinkedQueues {
+    /// One receive step of the unload wait: consumes at most one pending message and
+    /// hands it to `log` with its classification. Nothing pending is success. Fails
+    /// only on a message the host would have to service ([`R620UnloadMessage::NeedsHost`],
+    /// `NV_ERR_NOT_SUPPORTED`) or one that cannot be read.
+    pub fn service_unload_message(
+        &mut self,
+        io: &mut impl RegisterIo,
+        memory: &mut impl R620QueueMemory,
+        frame: &mut [u8],
+        mut log: impl FnMut(&R620Incoming<'_>, R620UnloadMessage),
+    ) -> Result<(), NvStatus> {
+        match self.receive_status(io, memory, frame, || false) {
+            Err(NvStatus(0x65)) => Ok(()),
+            Ok(incoming) => {
+                let disposition = r620_unload_message(&incoming);
+                log(&incoming, disposition);
+                match disposition {
+                    R620UnloadMessage::Log => Ok(()),
+                    R620UnloadMessage::NeedsHost => Err(NvStatus::NOT_SUPPORTED),
+                }
+            }
+            Err(status) => Err(status),
+        }
+    }
+}
+
 /// Events `_kgspProcessRpcEvent` handles during bootup without the API lock
 /// (`POLL_BOOTUP` shortlist in 620 `kernel_gsp.c`, `[A]`). None needs a reply.
 pub const fn is_r620_bootup_event(function: u32) -> bool {
@@ -1946,6 +2012,148 @@ mod tests {
         );
         assert_eq!(payload_len, 80);
         assert_eq!(seen, None);
+    }
+
+    #[test]
+    fn r620_unload_wait_logs_every_message_and_fails_only_on_host_requests() {
+        use super::super::gsp_rpc::{event, gmcapi_cmd, pack_gmcapi_620, GmcApiHeader};
+        struct Dma(std::vec::Vec<u8>);
+        impl R620QueueMemory for Dma {
+            fn read(&mut self, off: usize, dst: &mut [u8]) -> Result<(), NvStatus> {
+                dst.copy_from_slice(&self.0[off..off + dst.len()]);
+                Ok(())
+            }
+            fn write(&mut self, off: usize, src: &[u8]) -> Result<(), NvStatus> {
+                self.0[off..off + src.len()].copy_from_slice(src);
+                Ok(())
+            }
+        }
+        struct Registers {
+            published: u32,
+            consumed: u32,
+        }
+        impl RegisterIo for Registers {
+            fn read32(&mut self, off: u32) -> Result<u32, NvStatus> {
+                match off {
+                    0x110c04 => Ok(0),
+                    0x110c80 => Ok(self.published),
+                    _ => panic!("unexpected read {off:#x}"),
+                }
+            }
+            fn write32(&mut self, off: u32, value: u32) -> Result<(), NvStatus> {
+                match off {
+                    0x110c84 => self.consumed = value,
+                    _ => panic!("unexpected write {off:#x}"),
+                }
+                Ok(())
+            }
+        }
+        let mut regs = Registers {
+            published: 0,
+            consumed: 0,
+        };
+        let mut dma = Dma(vec![0; R620BootQueues::DMA_BYTES]);
+        let mut queue = R620LinkedQueues::link(
+            &mut regs,
+            |_, header| {
+                for (out, value) in header
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip([2u32, 0x80000, 4096, 127, 4096])
+                {
+                    *out = value.to_le_bytes();
+                }
+                Ok(())
+            },
+            || false,
+        )
+        .unwrap();
+        // One message per 4 KiB status slot from 0x42000: RM events the bootup shortlist
+        // does not contain, a GSP -> CPU notification, a stale GMCAPI response, and last
+        // a request for the host to run an HS binary.
+        for (slot, function) in [event::POST_EVENT, event::OS_ERROR_LOG]
+            .into_iter()
+            .enumerate()
+        {
+            super::super::gsp_rpc::pack_message_620(
+                &mut dma.0[0x42000 + slot * 0x1000..],
+                NVDM_TYPE_RM_RPC,
+                &RpcHeader::request(function, 8, 0, 0),
+                &[0; 8],
+                false,
+                None,
+            )
+            .unwrap();
+        }
+        pack_gmcapi_620(
+            &mut dma.0[0x44000..],
+            GmcApiHeader::request(gmcapi_cmd::GSP_RESUME_DONE, 8, 3, 0),
+            &[0; 8],
+        )
+        .unwrap();
+        pack_gmcapi_620(
+            &mut dma.0[0x45000..],
+            GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 8, 4, 0),
+            &[0; 8],
+        )
+        .unwrap();
+        pack_gmcapi_620(
+            &mut dma.0[0x46000..],
+            GmcApiHeader::request(gmcapi_cmd::EXEC_HS_BINARY, 80, 5, 0),
+            &[0x5a; 80],
+        )
+        .unwrap();
+        regs.published = 5;
+        let mut frame = vec![0; 16 * 4096];
+        let mut seen = std::vec::Vec::new();
+        let mut log = |incoming: &R620Incoming<'_>, disposition| {
+            seen.push((
+                match incoming {
+                    R620Incoming::Rm(header, _) => header.function,
+                    R620Incoming::Gmc(header, _) => 0x8000_0000 | header.command_id(),
+                },
+                disposition,
+            ))
+        };
+        for _ in 0..4 {
+            assert_eq!(
+                queue.service_unload_message(&mut regs, &mut dma, &mut frame, &mut log),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            queue.service_unload_message(&mut regs, &mut dma, &mut frame, &mut log),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        use R620UnloadMessage::{Log, NeedsHost};
+        assert_eq!(
+            seen,
+            [
+                (event::POST_EVENT, Log),
+                (event::OS_ERROR_LOG, Log),
+                (0x8000_0000 | gmcapi_cmd::GSP_RESUME_DONE, Log),
+                (0x8000_0000 | gmcapi_cmd::GSP_INIT, Log),
+                (0x8000_0000 | gmcapi_cmd::EXEC_HS_BINARY, NeedsHost),
+            ]
+        );
+        // Every message was consumed, the refused request too.
+        assert_eq!(regs.consumed, 5);
+        // Nothing pending: one poll that succeeds and reports nothing.
+        assert_eq!(
+            queue.service_unload_message(&mut regs, &mut dma, &mut frame, |_, _| {
+                panic!("nothing is pending")
+            }),
+            Ok(())
+        );
+        // EXEC_GENERIC_BOOTLOADER is the other GSP -> CPU command that runs firmware.
+        let header = GmcApiHeader::request(gmcapi_cmd::EXEC_GENERIC_BOOTLOADER, 8, 6, 0);
+        assert_eq!(
+            r620_unload_message(&R620Incoming::Gmc(header, &[])),
+            NeedsHost
+        );
+        let response = GmcApiHeader::response(gmcapi_cmd::EXEC_HS_BINARY, 0, 6, 0);
+        assert_eq!(r620_unload_message(&R620Incoming::Gmc(response, &[])), Log);
     }
 
     fn build_sim_gsp_elf(
