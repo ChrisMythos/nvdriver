@@ -105,6 +105,13 @@ const NOTE_GSP_UNHANDLED_ID: u32 = 0x4753_0012;
 /// the stock teardown ran anyway and completed (WPR2 down; `NOTE_GSP_UNLOAD` follows).
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GSP_ADA_SUSPEND_FAILED: u32 = 0x4753_0013;
+/// GFW-boot wait before the Ada preflight: GFW_BOOT progress (0xff = completed; all ones =
+/// unreadable), then the time waited in microseconds with bit 31 set if the GSP falcon
+/// never halted.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_GFW_BOOT: u32 = 0x4753_0014;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_ADA_GFW_WAIT_US: u32 = 0x4753_0015;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GSP_ADA_STATUS_HEADER: u32 = 0x4753_0020;
 #[cfg(not(nv_rs_edu_guest))]
@@ -158,6 +165,9 @@ unsafe extern "C" {
     fn nv_rs_clock_store_process_context() -> bool;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    /// Process context only (`kernel-open/nvidia/ga10x_adapter.c`).
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_os_sleep_us(microseconds: u32);
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -2267,6 +2277,35 @@ fn attach_r620_owner(
     }
 }
 
+/// `kgspWaitForGfwBootOk_TU102` for an Ada GPU (`gsp_boot::wait_for_gfw_boot_complete`):
+/// the GSP falcon must halt and GFW_BOOT report completion within 2.05 s before anything
+/// of the R620 boot touches the GPU. Polls every 100 us with the register lock held, as
+/// stock holds the GPU lock through `kgspInitRm`. Notes the progress byte (all ones if
+/// unreadable) and the wait in microseconds (bit 31: the falcon never halted).
+#[cfg(not(nv_rs_edu_guest))]
+fn wait_for_r620_ada_gfw_boot(lease: &GpuLease) -> Result<(), i32> {
+    use nv_rs_core::gpu::gsp_boot::{wait_for_gfw_boot_complete, GFW_BOOT_COMPLETION_TIMEOUT_US};
+    let pci = lease.pci_token();
+    let mut regs = unsafe { lease.lock_register_io() }?;
+    let start = LinuxClock.monotonic_ns();
+    let elapsed_us = || LinuxClock.monotonic_ns().saturating_sub(start) / 1000;
+    let seen = wait_for_gfw_boot_complete(&mut regs, || {
+        if elapsed_us() >= GFW_BOOT_COMPLETION_TIMEOUT_US {
+            return false;
+        }
+        unsafe { nv_rs_os_sleep_us(100) };
+        true
+    })
+    .map_err(status_errno)?;
+    drop(regs);
+    let waited = u32::try_from(elapsed_us()).unwrap_or(u32::MAX >> 1) & (u32::MAX >> 1);
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GSP_ADA_GFW_BOOT, seen.progress.unwrap_or(u32::MAX));
+        nv_rs_bringup_note(pci, NOTE_GSP_ADA_GFW_WAIT_US, waited | (u32::from(!seen.halted) << 31));
+    }
+    seen.status().map_err(status_errno)
+}
+
 /// Exercise the actual Linux DMA preparation for a 620 firmware image. GPU
 /// startup is gated separately until the boot binary and LibOS handoff are ready.
 #[inline(never)]
@@ -2288,6 +2327,12 @@ fn prepare_r620_firmware_dma(
     let layout = GspRadix3Layout::compute(image.len() as u64).ok_or(-22)?;
     if image.len().div_ceil(GSP_IMAGE_DMA_CHUNK) > GSP_IMAGE_DMA_SEGMENTS {
         return Err(-7);
+    }
+    // The Ada preflight reads what VBIOS devinit writes (usable FB, fuses, the PROM),
+    // and the GPU may just have been reset (FLR before the module loads).
+    #[cfg(not(nv_rs_edu_guest))]
+    if boot_id.arch_family() == Some(ArchFamily::Ada) {
+        wait_for_r620_ada_gfw_boot(lease)?;
     }
     let mut raw = R620PreparedDma::allocate(pci)?;
     let owner = unsafe { raw.as_mut() };

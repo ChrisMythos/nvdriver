@@ -2308,6 +2308,107 @@ mod tests {
         );
         assert_eq!(torn_down, 7);
     }
+
+    /// GSP CPUCTL values in poll order (the last repeats), the scratch PLM and GFW_BOOT.
+    struct GfwRegisters {
+        cpuctl: std::vec::Vec<u32>,
+        plm: u32,
+        gfw_boot: u32,
+        reads: std::vec::Vec<u32>,
+    }
+
+    impl crate::gpu::registers::RegisterIo for GfwRegisters {
+        fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+            self.reads.push(offset);
+            Ok(match offset {
+                gfw_boot_reg::GSP_FALCON_CPUCTL => {
+                    if self.cpuctl.len() > 1 {
+                        self.cpuctl.remove(0)
+                    } else {
+                        self.cpuctl[0]
+                    }
+                }
+                gfw_boot_reg::GROUP_05_PRIV_LEVEL_MASK => self.plm,
+                gfw_boot_reg::GFW_BOOT => self.gfw_boot,
+                _ => panic!("unexpected read {offset:#x}"),
+            })
+        }
+        fn write32(&mut self, offset: u32, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            panic!("the GFW-boot wait writes nothing ({offset:#x})")
+        }
+    }
+
+    #[test]
+    fn gfw_boot_wait_matches_gpu_wait_for_gfw_boot_complete_tu102() {
+        use nv_rs_abi::NvStatus;
+        let wait = |cpuctl: &[u32], plm: u32, gfw_boot: u32, polls: u32| {
+            let mut io = GfwRegisters {
+                cpuctl: cpuctl.to_vec(),
+                plm,
+                gfw_boot,
+                reads: std::vec::Vec::new(),
+            };
+            let mut left = polls;
+            let seen = wait_for_gfw_boot_complete(&mut io, || {
+                left = left.saturating_sub(1);
+                left != 0
+            })
+            .unwrap();
+            (seen, seen.status(), io.reads)
+        };
+        use gfw_boot_reg::{
+            GFW_BOOT, GROUP_05_PRIV_LEVEL_MASK as PLM, GSP_FALCON_CPUCTL as CPUCTL,
+        };
+        // Booted card: the falcon has halted, the PLM is lowered, progress 0xff.
+        let (seen, status, reads) = wait(&[0x10], 0x1, 0xff, 100);
+        assert_eq!(
+            seen,
+            GfwBootWait {
+                halted: true,
+                progress: Some(0xff)
+            }
+        );
+        assert_eq!(status, Ok(()));
+        assert_eq!(reads, [CPUCTL, PLM, GFW_BOOT]);
+        // Right after an FLR: FWSEC-LIC still runs, then halts.
+        let (seen, status, reads) = wait(&[0, 0x2, 0, 0x12], 0xf, 0x0000_a5ff, 100);
+        assert_eq!(
+            (seen.halted, seen.progress, status),
+            (true, Some(0xff), Ok(()))
+        );
+        assert_eq!(reads.iter().filter(|&&offset| offset == CPUCTL).count(), 4);
+        // Halted, PLM still raised: progress 0 without touching GFW_BOOT (NOT_READY).
+        let (seen, status, reads) = wait(&[0x10], 0xe, 0xff, 100);
+        assert_eq!((seen.progress, status), (Some(0), Err(NvStatus(0x55))));
+        assert_eq!(reads, [CPUCTL, PLM]);
+        // Halted, PLM lowered, boot not complete.
+        let (_, status, _) = wait(&[0x10], 0x1, 0x7f, 100);
+        assert_eq!(status, Err(NvStatus(0x55)));
+        // Never halts: the deadline ends the poll, progress is read anyway, TIMEOUT wins.
+        let (seen, status, reads) = wait(&[0], 0x1, 0xff, 5);
+        assert_eq!(
+            (seen.halted, seen.progress, status),
+            (false, Some(0xff), Err(NvStatus(0x65)))
+        );
+        assert_eq!(reads.iter().filter(|&&offset| offset == CPUCTL).count(), 5);
+        // A GPU that does not answer is never reported booted.
+        let (seen, status, _) = wait(&[u32::MAX], u32::MAX, u32::MAX, 3);
+        assert_eq!(
+            (seen.halted, seen.progress, status),
+            (false, None, Err(NvStatus(0x65)))
+        );
+        let (seen, status, _) = wait(&[0x10], 0x1, 0xbadf_1100, 3);
+        assert_eq!((seen.progress, status), (None, Err(NvStatus(0xffff))));
+        let (seen, _, _) = wait(&[0xbadf_0010, 0x10], 0x1, 0xff, 3);
+        assert_eq!(
+            seen,
+            GfwBootWait {
+                halted: true,
+                progress: Some(0xff)
+            }
+        );
+        assert_eq!(GFW_BOOT_COMPLETION_TIMEOUT_US, 2_050_000);
+    }
 }
 
 /// Exact 580.178.04 `nv_firmware_chip_family_t` enum from `common/inc/nv-firmware.h`.
@@ -3462,6 +3563,98 @@ pub(super) fn execute_ga102_hs_falcon_with_wait(
     } else {
         result
     }
+}
+
+/// Registers of the GFW-boot wait (620.73.04 `src/common/inc/swref/published/turing/tu102/`,
+/// the headers of the TU102 HAL that AD102..AD107 use).
+pub mod gfw_boot_reg {
+    /// `NV_PFALCON_FALCON_CPUCTL` (`dev_falcon_v4.h:46`) of the GSP falcon (`NV_PGSP`
+    /// 0x110000, `dev_gsp.h:26`); `_HALTED` is bit 4 (`dev_falcon_v4.h:50-51`).
+    pub const GSP_FALCON_CPUCTL: u32 = 0x0011_0100;
+    pub const CPUCTL_HALTED: u32 = 1 << 4;
+    /// `NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK`; `_READ_PROTECTION_LEVEL0` is
+    /// bit 0, `_ENABLE` = 1 (`dev_gc6_island.h:28-31`).
+    pub const GROUP_05_PRIV_LEVEL_MASK: u32 = 0x0011_8128;
+    pub const READ_PROTECTION_LEVEL0_ENABLE: u32 = 1;
+    /// `NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT` = `NV_PGC6_AON_SECURE_SCRATCH_GROUP_05(0)`
+    /// (`dev_gc6_island.h:34`, `dev_gc6_island_addendum.h:30`); `_PROGRESS` is bits 7:0 and
+    /// `_PROGRESS_COMPLETED` 0xff (`dev_gc6_island_addendum.h:31-32`).
+    pub const GFW_BOOT: u32 = 0x0011_8234;
+    pub const PROGRESS_COMPLETED: u32 = 0xff;
+}
+
+/// `GPU_GFW_BOOT_COMPLETION_TIMEOUT_US` (`kern_gpu_tu102.c:457-460`): FWSEC-LIC start
+/// (50 ms) plus completion (2 s); `gpuScaleTimeout` is 1 on silicon (`os.c:2374-2378`).
+pub const GFW_BOOT_COMPLETION_TIMEOUT_US: u64 = 50_000 + 2_000_000;
+
+/// What the GFW-boot wait saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GfwBootWait {
+    /// The GSP falcon reported HALTED before the deadline.
+    pub halted: bool,
+    /// GFW_BOOT progress: 0 while FWSEC has not lowered the scratch PLM, 0xff once the
+    /// boot completed. `None` when a progress register read all ones or a 0xbadf PRI error.
+    pub progress: Option<u32>,
+}
+
+impl GfwBootWait {
+    /// The result `gpuWaitForGfwBootComplete_TU102` returns for this observation: the halt
+    /// timeout first (`NV_ERR_TIMEOUT`), then an incomplete boot (`NV_ERR_NOT_READY`,
+    /// 0x55). An unreadable progress register is reported as 0xffff (GPU inaccessible).
+    pub fn status(&self) -> Result<(), nv_rs_abi::NvStatus> {
+        use nv_rs_abi::NvStatus;
+        if !self.halted {
+            return Err(NvStatus(0x65));
+        }
+        match self.progress {
+            Some(gfw_boot_reg::PROGRESS_COMPLETED) => Ok(()),
+            Some(_) => Err(NvStatus(0x55)),
+            None => Err(NvStatus(0xffff)),
+        }
+    }
+}
+
+/// `gpuWaitForGfwBootComplete_TU102` (620.73.04 `src/kernel/gpu/arch/turing/kern_gpu_tu102.c:
+/// 461-494`), which `kgspWaitForGfwBootOk_TU102` (`kernel_gsp_tu102.c:1060-1077`; bound for
+/// TU102..AD107, `generated/g_kernel_gsp_nvoc.c:1530-1533`, `g_gpu_nvoc.c:2856-2859`) runs
+/// before GSP-RM is booted (`kernel_gsp.c:6724`) and the FLR path runs after its reset
+/// (`kernel_bif_tu102.c:613-616`):
+///
+/// 1. `kflcnWaitForHalt_TU102` (`kernel_falcon_tu102.c:331-359`): poll the GSP falcon's
+///    CPUCTL until HALTED or the deadline (`retry` returns false once
+///    [`GFW_BOOT_COMPLETION_TIMEOUT_US`] has passed).
+/// 2. Whatever the halt result, `_gpuIsGfwBootCompleted_TU102` (`kern_gpu_tu102.c:406-455`):
+///    progress is 0 unless the scratch PLM has `READ_PROTECTION_LEVEL0` enabled, else the
+///    GFW_BOOT progress byte.
+///
+/// One defensive difference: a CPUCTL read of all ones or a 0xbadf PRI error does not
+/// count as halted, and such a progress read yields `progress: None`, so a GPU that does
+/// not answer is never reported as booted. Register access errors are returned as they are.
+pub fn wait_for_gfw_boot_complete(
+    io: &mut impl super::registers::RegisterIo,
+    mut retry: impl FnMut() -> bool,
+) -> Result<GfwBootWait, nv_rs_abi::NvStatus> {
+    let unreadable = |value: u32| value == u32::MAX || value >> 16 == 0xbadf;
+    let halted = loop {
+        let cpuctl = io.read32(gfw_boot_reg::GSP_FALCON_CPUCTL)?;
+        if !unreadable(cpuctl) && cpuctl & gfw_boot_reg::CPUCTL_HALTED != 0 {
+            break true;
+        }
+        if !retry() {
+            break false;
+        }
+    };
+    let plm = io.read32(gfw_boot_reg::GROUP_05_PRIV_LEVEL_MASK)?;
+    let progress = if unreadable(plm) {
+        None
+    } else if plm & gfw_boot_reg::READ_PROTECTION_LEVEL0_ENABLE == 0 {
+        // FWSEC has not lowered its PLM yet: not even started.
+        Some(0)
+    } else {
+        let gfw_boot = io.read32(gfw_boot_reg::GFW_BOOT)?;
+        (!unreadable(gfw_boot)).then_some(gfw_boot & 0xff)
+    };
+    Ok(GfwBootWait { halted, progress })
 }
 
 /// Reads the pre-Hopper WPR2 high bound. A PCI/privilege error must not
