@@ -1,5 +1,6 @@
 # Diagnostic module only. Deliberately does not produce NVIDIA driver names.
-obj-m += nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_drm.o nvidia_rs_peermem.o
+obj-m += nvidia.o nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_drm.o nvidia_rs_peermem.o
+nvidia-y := nvidia_shim/nvidia_shim.o
 nvidia_rs_modeset-y := nvidia-modeset/nvidia_rs_modeset.o
 nvidia_rs_drm-y := nvidia-drm/nvidia_rs_drm.o
 nvidia_rs_peermem-y := nvidia-peermem/nvidia_rs_peermem.o
