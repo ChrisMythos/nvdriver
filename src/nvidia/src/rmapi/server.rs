@@ -245,6 +245,7 @@ pub(crate) const fn r620_resized_control(cmd: u32) -> bool {
             | 0x2080_121b
             | 0x2080_019f
             | 0x2080_3002
+            | 0x2080_852e
             | 0x2080_8536
             | 0x2080_853a
             | 0x2080_853b

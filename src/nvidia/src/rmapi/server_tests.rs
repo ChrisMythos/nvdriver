@@ -48,6 +48,7 @@ const EMPTY: Table = Table {
 #[test]
 fn r620_accepts_resized_nvml_power_and_thermal_controls() {
     for cmd in [
+        0x2080_852e,
         0x2080_8536,
         0x2080_853a,
         0x2080_853b,

@@ -1255,7 +1255,7 @@ const fn should_r620_forward_control(
     target_is_mirrorable: bool,
 ) -> bool {
     target_is_mirrorable
-        && !matches!(cmd, 0x2080_a613 | 0x2080_a637)
+        && !matches!(cmd, 0x2080_852e | 0x2080_a613 | 0x2080_a637)
         && (status == RM_STATUS_NOT_SUPPORTED || gsp_owned)
 }
 
@@ -4277,6 +4277,12 @@ mod tests {
             false
         ));
         assert!(!should_r620_forward_control(0x2080_a612, 0x57, false, true));
+        assert!(!should_r620_forward_control(
+            0x2080_852e,
+            RM_STATUS_NOT_SUPPORTED,
+            false,
+            true
+        ));
         assert!(!should_r620_forward_control(
             0x2080_a613,
             RM_STATUS_NOT_SUPPORTED,
