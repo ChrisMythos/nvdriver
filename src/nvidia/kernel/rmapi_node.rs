@@ -491,6 +491,31 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     }
 }
 
+/// Publishes the usable framebuffer region GSP-RM reports for CPU-side allocations.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn register_r620_video_region(
+    client: u32,
+    parent: u32,
+    base: u64,
+    last: u64,
+) -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() || base > last {
+            return false;
+        }
+        let node = &mut *ptr;
+        let Some(gpu_id) = node.classes.find(client, parent).map(|entry| entry.gpu_id) else {
+            return false;
+        };
+        let Some(facts) = node.gpus.facts_mut(gpu_id) else {
+            return false;
+        };
+        facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
+        true
+    }
+}
+
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn set_vaspace_page_directory_full(
     _client: u32,

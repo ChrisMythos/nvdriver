@@ -4127,10 +4127,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let region = match self.gpus.facts_mut(device.gpu_id) {
-            Some(facts) if facts.is_gv100() => facts.video,
-            _ => None,
-        };
+        let region = self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .and_then(|facts| facts.video);
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
             return status::NOT_SUPPORTED;

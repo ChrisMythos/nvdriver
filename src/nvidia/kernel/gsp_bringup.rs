@@ -1151,6 +1151,8 @@ const FB_INFO_BAR1_SIZE: u32 = 0x05;
 const FB_INFO_HEAP_SIZE: u32 = 0x09;
 const FB_INFO_HEAP_FREE: u32 = 0x16;
 const FB_INFO_BAR1_AVAIL: u32 = 0x1d;
+const FB_REGION_PARAMS: usize = 904;
+const FB_REGION_STRIDE: usize = 56;
 
 /// The non-polled RUSD fields that CPU-RM owns (`_memmgrInitRUSDHeapSize`, the BAR1 size):
 /// taken from the heap numbers GSP-RM reports for the subdevice.
@@ -1207,6 +1209,51 @@ fn rm_usd_start(state: &mut RmForward, client: u32, subdevice: u32) {
     }
     state.usd_sent = true;
     rm_usd_publish_memory(state, ids);
+}
+
+/// Copies GSP-RM's usable FB region into the CPU-side PMA for user `0x40` allocations.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_install_fb_region(state: &mut RmForward, client: u32) -> bool {
+    let Some(subdevice) = state
+        .entries
+        .iter()
+        .find(|entry| entry.used && entry.mirrored && entry.client == client && entry.class == 0x2080)
+        .map(|entry| entry.object)
+    else {
+        return false;
+    };
+    zero_bytes_novec(&mut state.usd_fb[..FB_REGION_PARAMS]);
+    let buffer = state.usd_fb.as_mut_ptr();
+    if !rm_usd_control(state, (client, subdevice), 0x2080_1320, buffer, FB_REGION_PARAMS) {
+        return false;
+    }
+    let Some((base, last)) = parse_r620_fb_region(&state.usd_fb) else {
+        return false;
+    };
+    unsafe { crate::rmapi_node::register_r620_video_region(client, subdevice, base, last) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn parse_r620_fb_region(params: &[u8]) -> Option<(u64, u64)> {
+    if params.len() < FB_REGION_PARAMS {
+        return None;
+    }
+    let count = (rd_u32_le(params, 0) as usize).min(16);
+    let mut selected = None;
+    for index in 0..count {
+        let offset = 8 + index * FB_REGION_STRIDE;
+        let base = rd_u64_le(params, offset);
+        let last = rd_u64_le(params, offset + 8);
+        let reserved = rd_u64_le(params, offset + 16);
+        if base <= last && reserved == 0 {
+            if selected.is_none_or(|(old_base, old_last)| {
+                last - base > old_last - old_base
+            }) {
+                selected = Some((base, last));
+            }
+        }
+    }
+    selected
 }
 
 /// Called with the RM ioctl lock held after the local server answered `escape`.
@@ -1300,7 +1347,11 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                 status: 0,
             };
             if unsafe { nv_rs_runtime_request_rm(state.pci) } == 0 {
-                wr_u32_le(top, 28, state.request.status);
+                let status = state.request.status;
+                wr_u32_le(top, 28, status);
+                if status == 0 && cmd == 0x2080_1303 {
+                    let _ = rm_install_fb_region(state, rd_u32_le(top, 0));
+                }
             }
         }
         0x29 if top.len() >= 0x10 => {
@@ -4017,6 +4068,29 @@ mod tests {
         cmdq_head_reg, msgq_head_reg, pack_message, unpack_message, AllocRootPayload,
         ContinuationSplitter, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
     };
+
+    #[test]
+    fn r620_fb_region_selects_largest_unreserved_range() {
+        let mut params = [0u8; FB_REGION_PARAMS];
+        wr_u32_le(&mut params, 0, 3);
+        for (index, (base, last, reserved)) in [
+            (0x1000, 0x1fff, 0),
+            (0x2000, 0xffff, 0),
+            (0x10_0000, 0x20_0fff, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let offset = 8 + index * FB_REGION_STRIDE;
+            wr_u64_le(&mut params, offset, base);
+            wr_u64_le(&mut params, offset + 8, last);
+            wr_u64_le(&mut params, offset + 16, reserved);
+        }
+        assert_eq!(
+            parse_r620_fb_region(&params),
+            Some((0x2000, 0xffff))
+        );
+    }
 
     /// Pure mock BAR0 + sequencer host for unit-testing `GspRpcEngine` round-trips.
     struct MockGspHost {
