@@ -38,6 +38,8 @@ use nv_rs_core::uvm::replayable_faults::{
 
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -103,10 +105,50 @@ pub(crate) fn golden_reset_params() -> Option<(u64, nv_rs_core::gpu::gr_golden::
 
 static mut FAULT_BATCH_SCRATCH: [CoalescedFault; 32] = [CoalescedFault::empty(); 32];
 
-static COLD_IRQ_HANDLE: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+/// Per-GPU `(pci, irq_handle)` table: concurrent first opens of different GPUs must never
+/// publish, arm, or clear one another's cold IRQ registration.
+static COLD_IRQ_PCI: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
+static COLD_IRQ_HANDLE: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
 
-pub(crate) fn set_cold_irq_handle(handle: *mut c_void) {
-    COLD_IRQ_HANDLE.store(handle, Ordering::Release);
+pub(crate) fn set_cold_irq_handle(pci: *mut c_void, handle: *mut c_void) {
+    if pci.is_null() {
+        return;
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if COLD_IRQ_PCI[i].load(Ordering::Acquire) == pci {
+            COLD_IRQ_HANDLE[i].store(handle, Ordering::Release);
+            if handle.is_null() {
+                COLD_IRQ_PCI[i].store(core::ptr::null_mut(), Ordering::Release);
+            }
+            return;
+        }
+    }
+    if handle.is_null() {
+        return;
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if COLD_IRQ_PCI[i]
+            .compare_exchange(core::ptr::null_mut(), pci, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            COLD_IRQ_HANDLE[i].store(handle, Ordering::Release);
+            return;
+        }
+    }
+}
+
+fn lookup_cold_irq_handle(pci: *mut c_void) -> *mut c_void {
+    if pci.is_null() {
+        return core::ptr::null_mut();
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if COLD_IRQ_PCI[i].load(Ordering::Acquire) == pci {
+            return COLD_IRQ_HANDLE[i].load(Ordering::Acquire);
+        }
+    }
+    core::ptr::null_mut()
 }
 
 unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
@@ -520,7 +562,7 @@ impl LiveEngine {
         let _ = servicer.thread_service(self);
         self.irq_servicer = servicer;
         if self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0 {
-            let raw = COLD_IRQ_HANDLE.load(Ordering::Acquire);
+            let raw = lookup_cold_irq_handle(self.pci);
             if !raw.is_null() {
                 let err = unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, (self as *mut Self).cast()) };
                 // -EBUSY (-16) means already bound to this LiveEngine.
@@ -563,7 +605,8 @@ impl LiveEngine {
             return false;
         }
         let servicer = self.irq_servicer;
-        matches!(servicer.top_half(self), Ok(true))
+        let mut io = HardIrqRegisters { pci: self.pci };
+        matches!(servicer.top_half(&mut io), Ok(true))
     }
 
     /// Threaded bottom-half entry for `StormGuardedServicer` with storm-breaker telemetry.
@@ -2285,6 +2328,28 @@ impl nv_rs_core::gpu::gr_golden::Io for LiveEngine {
     }
     fn delay_us(&mut self, microseconds: u32) {
         unsafe { nv_rs_os_busy_us(microseconds) };
+    }
+}
+
+/// Register access for the hard-IRQ top half: the `_irq` adapter accessors never take the
+/// sleeping `access` mutex that `nv_rs_pci_read32`/`write32` take.
+struct HardIrqRegisters {
+    pci: *mut c_void,
+}
+
+impl RegisterIo for HardIrqRegisters {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let mut value = 0u32;
+        if unsafe { nv_rs_pci_read32_irq(self.pci, u64::from(offset), &mut value) } != 0 {
+            return Err(NvStatus(0x0f));
+        }
+        Ok(value)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if unsafe { nv_rs_pci_write32_irq(self.pci, u64::from(offset), value) } != 0 {
+            return Err(NvStatus(0x0f));
+        }
+        Ok(())
     }
 }
 

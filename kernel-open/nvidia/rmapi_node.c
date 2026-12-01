@@ -540,6 +540,9 @@ static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
     u64 index;
     if (--alloc->users)
         return;
+    /* The last use owns the unlink; earlier unlinks use list_del_init(), so this is safe
+     * whether or not the record is still listed. */
+    list_del_init(&alloc->link);
     nv_rs_rmapi_alloc_unmap(alloc);
     if (alloc->user_pinned) {
         unpin_user_pages_dirty_lock(alloc->pages, alloc->count, alloc->writable);
@@ -620,7 +623,7 @@ void nv_rs_rmapi_os_unlock_user_pages(u64 token)
     struct nv_rs_rmapi_alloc *alloc = nv_rs_rmapi_alloc_find(token);
     if (!alloc)
         return;
-    list_del(&alloc->link);
+    list_del_init(&alloc->link);
     nv_rs_rmapi_alloc_put(alloc);
 }
 
@@ -678,7 +681,7 @@ void nv_rs_rmapi_os_free_pages(u64 token)
         alloc->users--;
         return;
     }
-    list_del(&alloc->link);
+    list_del_init(&alloc->link);
     nv_rs_rmapi_alloc_unmap(alloc);
     nv_rs_rmapi_alloc_put(alloc);
 }
@@ -1118,6 +1121,11 @@ static int nv_rs_rmapi_export_dmabuf(struct file *file, u8 *top, size_t size)
     s32 fd = -1;
     u32 status = 0x0000001fu; /* NV_ERR_INVALID_ARGUMENT */
     int gpu;
+
+    /* Raw BAR1 range export bypasses per-client RM allocation ownership checks,
+     * so require CAP_SYS_ADMIN now that RMAPI device nodes are 0666. */
+    if (!capable(CAP_SYS_ADMIN))
+        return -EPERM;
 
     if (size != NV_RS_DMABUF_EXPORT_IOCTL_SIZE)
         return -EINVAL;
@@ -1778,7 +1786,7 @@ void nv_rs_rmapi_node_exit(void)
     while (!list_empty(&nv_rs_rmapi_allocs)) {
         struct nv_rs_rmapi_alloc *alloc =
             list_first_entry(&nv_rs_rmapi_allocs, struct nv_rs_rmapi_alloc, link);
-        list_del(&alloc->link);
+        list_del_init(&alloc->link);
         alloc->users = 1;
         nv_rs_rmapi_alloc_put(alloc);
     }

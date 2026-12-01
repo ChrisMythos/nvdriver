@@ -1748,28 +1748,29 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     };
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }
-                let _irq = {
+                let (pci_token, _irq) = {
                     let mut guard = lease.lock_register_io()?;
+                    let pci_token = guard.pci_token();
                     device_software::admit_cold_irq(&lease, &mut guard)?;
                     let irq = ColdRegistration::register(&mut guard)?;
                     #[cfg(nv_rs_edu_guest)]
                     if vm_verify_open_irq(guard.pci_token(), irq.mode()) != 0 {
                         return Err(-5);
                     }
-                    irq
+                    (pci_token, irq)
                 };
                 #[cfg(not(nv_rs_edu_guest))]
-                struct ColdIrqPublish;
+                struct ColdIrqPublish(*mut core::ffi::c_void);
                 #[cfg(not(nv_rs_edu_guest))]
                 impl Drop for ColdIrqPublish {
                     fn drop(&mut self) {
-                        crate::rmapi_engine::set_cold_irq_handle(core::ptr::null_mut());
+                        crate::rmapi_engine::set_cold_irq_handle(self.0, core::ptr::null_mut());
                     }
                 }
                 #[cfg(not(nv_rs_edu_guest))]
-                crate::rmapi_engine::set_cold_irq_handle(_irq.raw_ptr());
+                crate::rmapi_engine::set_cold_irq_handle(pci_token, _irq.raw_ptr());
                 #[cfg(not(nv_rs_edu_guest))]
-                let _irq_pub = ColdIrqPublish;
+                let _irq_pub = ColdIrqPublish(pci_token);
                 runtime_threads::with(|registry| {
                     let mut services = ThreadServices::new(UnavailableDiagnostics);
                     let mut current = registry
