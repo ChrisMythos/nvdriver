@@ -714,3 +714,11 @@ correction to earlier claims, and the stale counts in older sections, is in
 `reports/HANDOFF-history-through-2026-11-20.md`. Its newest material is near the top under
 "APPROVED NEXT HARDWARE STEPS" and "First hardware execution"; older sections describe earlier
 revisions and may be superseded by later entries in the same file.
+
+
+## 0c. RM forwarding: root mirror (2026-12-01, no-reboot session)
+
+- 0x33 = NV_ERR_INVALID_OBJECT_HANDLE: the forwarded device alloc failed because the client root was never created on GSP-RM.
+- Cause 1 (fixed): objects allocated before the runtime published its PCI token were not recorded; `r620_post_execute` now records them regardless.
+- Cause 2 (fixed in code, not yet working): root class 0x41 is now sent with 108-byte NV0000_ALLOC_PARAMETERS (`rpcRmApiAlloc_GSP`, upstream rpc.c), but GSP-RM still never replies (status 0x65 after the 10 s deadline). Next: compare with the boot-time `ALLOC_ROOT` payload layout, try func `ALLOC_ROOT` (0x02) for client roots, or check whether the sequence/queue state is wedged after the first timeout.
+- Pitfall: `rmmod nvidia_rs` hangs (D state, "retaining removed GPU for cleanup retry" forever) if the PCI unbind happens after a timed-out forwarded RPC. Only a reboot clears it.

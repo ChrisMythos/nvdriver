@@ -949,6 +949,7 @@ const RM_MIRROR_PARAMS: usize = 192;
 const RM_SCRATCH_BYTES: usize = 0x4000;
 #[cfg(not(nv_rs_edu_guest))]
 const RM_ROOT_CLASS: u32 = 0x41;
+const RM_ROOT_PARAMS: usize = 108;
 #[cfg(not(nv_rs_edu_guest))]
 const RM_REQ_CONTROL: u32 = 1;
 #[cfg(not(nv_rs_edu_guest))]
@@ -1097,9 +1098,8 @@ fn rm_forward_publish(pci: *mut c_void) {
 #[cfg(not(nv_rs_edu_guest))]
 pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
     let state = rm_forward();
-    if state.pci.is_null() {
-        return;
-    }
+    // Objects created before the runtime publishes its PCI token are still recorded for mirroring.
+    let live = !state.pci.is_null();
     match escape {
         0x2b if top.len() >= 0x20 => {
             let (client, parent, object, class) =
@@ -1116,7 +1116,7 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                     };
                     state.record(client, parent, object, class, params);
                 }
-            } else if status == RM_STATUS_NOT_SUPPORTED {
+            } else if live && status == RM_STATUS_NOT_SUPPORTED {
                 state.request = RmRequest {
                     kind: RM_REQ_ALLOC,
                     client,
@@ -1133,7 +1133,7 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
             }
         }
         0x2a if top.len() >= 0x20 => {
-            if rd_u32_le(top, 28) != RM_STATUS_NOT_SUPPORTED {
+            if !live || rd_u32_le(top, 28) != RM_STATUS_NOT_SUPPORTED {
                 return;
             }
             state.request = RmRequest {
@@ -1151,7 +1151,7 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
             }
         }
         0x29 if top.len() >= 0x10 => {
-            if rd_u32_le(top, 12) != 0 {
+            if !live || rd_u32_le(top, 12) != 0 {
                 return;
             }
             let (client, object) = (rd_u32_le(top, 0), rd_u32_le(top, 8));
@@ -1268,6 +1268,14 @@ fn rm_mirror_client(
             ((e.client, e.parent, e.object, e.class), e.len)
         };
         copy_bytes_novec(&mut state.mirror_params[..len], &state.entries[index].params[..len]);
+        let len = if ids.3 == RM_ROOT_CLASS {
+            // GSP-RM sizes client allocations as NV0000_ALLOC_PARAMETERS {hClient, processID, name[100]}.
+            zero_bytes_novec(&mut state.mirror_params[..RM_ROOT_PARAMS]);
+            wr_u32_le(&mut state.mirror_params, 0, ids.0);
+            RM_ROOT_PARAMS
+        } else {
+            len
+        };
         // `rm_send_alloc` only touches the scratch and sequence fields of `state`.
         let params = unsafe {
             core::slice::from_raw_parts_mut(ptr::addr_of_mut!(state.mirror_params).cast::<u8>(), len)
@@ -1276,10 +1284,15 @@ fn rm_mirror_client(
         if status != 0 {
             unsafe {
                 nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0xdead_0000 | ids.3);
+                nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, ids.0);
+                nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, ids.1);
+                nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, ids.2);
+                nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, len as u32);
                 nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, status);
             }
             return status;
         }
+        unsafe { nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0xa110_0000 | ids.3) };
         state.entries[index].mirrored = true;
     }
 }
