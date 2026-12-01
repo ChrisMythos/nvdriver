@@ -31,3 +31,4 @@ __pycache__/
 /.codegraph/
 captures/.build/
 captures/ours/
+reports/emergency-*/
