@@ -179,7 +179,7 @@ static INVENTORY: [(u32, u32); 23] = [
 ];
 
 /// Diagnostic only. It performs no writes and is not part of initialization.
-fn log_inventory(lease: &GpuLease) -> Result<(), i32> {
+fn log_register_inventory(lease: &GpuLease) -> Result<(), i32> {
     let mut guard = unsafe { lease.lock_register_io() }?;
     for &(first, count) in INVENTORY.iter() {
         for index in 0..count {
@@ -188,8 +188,15 @@ fn log_inventory(lease: &GpuLease) -> Result<(), i32> {
             unsafe { nv_rs_hardware_inventory_log(guard.pci_token(), offset, value) };
         }
     }
+    Ok(())
+}
+
+/// Diagnostic only. It performs no writes and is not part of initialization.
+fn log_inventory(lease: &GpuLease) -> Result<(), i32> {
+    log_register_inventory(lease)?;
     // Report whether the packed firmware container is installed and well
     // formed. Nothing is decoded or sent to the GPU here.
+    let mut guard = unsafe { lease.lock_register_io() }?;
     let pci = guard.pci_token();
     drop(guard);
     let (error, records, bytes) = match unsafe { LoadedPack::request_gv100(pci) } {
@@ -1729,6 +1736,10 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 let boot = lease.boot()?;
                 let boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot.boot0, boot.boot42);
                 if crate::gsp_bringup::is_gsp_rm_arch(&boot_id) {
+                    // Record the read-only register inventory before the GSP level gate.
+                    if unsafe { nv_rs_hardware_inventory() } {
+                        log_register_inventory(&lease)?;
+                    }
                     let runtime = nv_rs_runtime_engines();
                     let level = if runtime {
                         9

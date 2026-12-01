@@ -2,6 +2,14 @@
 KERNEL_UNAME ?= $(shell uname -r)
 KERNEL_SOURCES ?= $(if $(SYSSRC),$(SYSSRC),/lib/modules/$(KERNEL_UNAME)/build)
 KERNEL_OUTPUT ?= $(if $(SYSOUT),$(SYSOUT),$(KERNEL_SOURCES))
+# A kernel built with clang (CONFIG_CC_IS_CLANG=y, e.g. CachyOS) hands clang-only flags to
+# external module builds, so gcc cannot compile the C shims. Default to LLVM=1 for such kernels;
+# an explicit LLVM= on the command line or in the environment is left alone.
+ifeq ($(origin LLVM),undefined)
+ifneq ($(shell grep -q '^CONFIG_CC_IS_CLANG=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),)
+export LLVM := 1
+endif
+endif
 OBJCOPY ?= objcopy
 # Resolve rustc via rustup (including ~/.cargo/bin when non-interactive PATH omits it),
 # falling back to ~/.cargo/bin/rustc or PATH rustc. Override with RUSTC=... as before.

@@ -4,9 +4,11 @@
 A read-only BAR0 mapping of the same offsets that nvidia_rs logs with
 hardware_inventory=1. It works under any bound driver and writes nothing, so it
 gives the original-driver view to compare with the replacement's log. Run with
-sudo.
+sudo. When the kernel refuses direct PCI access (lockdown) it says so and
+points at the kernel-side inventory instead of printing a traceback.
 """
 import argparse
+import errno
 import json
 import mmap
 import os
@@ -27,15 +29,58 @@ if not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", arguments.pci
     parser.error("a lowercase domain:bus:device.function is required")
 device = Path("/sys/bus/pci/devices") / arguments.pci
 driver = (device / "driver").resolve().name if (device / "driver").exists() else None
-values = {}
-descriptor = os.open(device / "resource0", os.O_RDONLY | os.O_SYNC)
+resource = device / "resource0"
+LOCKDOWN = Path("/sys/kernel/security/lockdown")
+
+
+def lockdown_level():
+    """The level as `/sys/kernel/security/lockdown` prints it, or None."""
+    try:
+        return LOCKDOWN.read_text().strip() or None
+    except OSError:
+        return None
+
+
+def refusal(error):
+    """Why a read of BAR0 was refused, and what to use instead."""
+    if os.geteuid() != 0 and getattr(error, "errno", None) in (errno.EPERM, errno.EACCES):
+        return SystemExit(f"{resource}: permission denied; run this with sudo")
+    level = lockdown_level()
+    state = f" (lockdown is {level})" if level else ""
+    detail = getattr(error, "strerror", None) or error
+    if getattr(error, "errno", None) != errno.EPERM or not level or "[none]" in level:
+        return SystemExit(f"cannot map {resource}: {detail}{state}")
+    return SystemExit(
+        f"cannot map {resource}: {detail}{state}."
+        "\nThe kernel refuses direct PCI resource access from userspace "
+        "(pci_mmap_resource -> security_locked_down(LOCKDOWN_PCI_ACCESS)) before a driver "
+        "is involved, so this is lockdown, not GPU exclusivity: the same access fails for "
+        "a non-NVIDIA device."
+        "\nTake the baseline from the kernel side instead: nvidia_rs loads with "
+        "hardware_inventory=1 (tools/run_hardware_first_open.py sets it) and logs the same "
+        "offsets as `inventory <offset> <value>`."
+        "\nDo not disable Secure Boot or relax lockdown for this baseline.")
+
+
 try:
-    with mmap.mmap(descriptor, 0x1000000, mmap.MAP_SHARED, mmap.PROT_READ) as bar:
-        for first, count in INVENTORY:
-            for index in range(count):
-                offset = first + 4 * index
-                values[f"{offset:06x}"] = f"{struct.unpack_from('<I', bar, offset)[0]:08x}"
+    descriptor = os.open(resource, os.O_RDONLY | os.O_SYNC)
+except FileNotFoundError:
+    raise SystemExit(f"{resource} does not exist: check --pci and that BAR0 is present")
+except OSError as error:
+    raise refusal(error)
+try:
+    bar = mmap.mmap(descriptor, 0x1000000, mmap.MAP_SHARED, mmap.PROT_READ)
+except (OSError, ValueError) as error:
+    os.close(descriptor)
+    raise refusal(error)
+values = {}
+try:
+    for first, count in INVENTORY:
+        for index in range(count):
+            offset = first + 4 * index
+            values[f"{offset:06x}"] = f"{struct.unpack_from('<I', bar, offset)[0]:08x}"
 finally:
+    bar.close()
     os.close(descriptor)
 report = {"pci": arguments.pci, "driver": driver, "kernel": os.uname().release,
           "power_state": (device / "power_state").read_text().strip(),
