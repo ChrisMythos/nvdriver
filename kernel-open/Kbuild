@@ -1,4 +1,10 @@
 # Diagnostic module only. Deliberately does not produce NVIDIA driver names.
+# exclude_bars arrived in 6.19 and was backported earlier (6.18 stable). Key off
+# the declaration, the same way PCI_IRQ_INTX is keyed off the macro.
+NV_RS_PCI_H := $(srctree)/include/linux/pci.h
+ifeq ($(shell grep -A2 -E 'pci_resize_resource' $(NV_RS_PCI_H) 2>/dev/null | grep -q exclude_bars && echo y),y)
+ccflags-y += -DNV_RS_PCI_RESIZE_EXCLUDE_BARS
+endif
 obj-m += nvidia.o nvidia_uvm.o nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_drm.o nvidia_rs_peermem.o
 nvidia-y := nvidia_shim/nvidia_shim.o
 nvidia_uvm-y := nvidia_shim/nvidia_uvm_shim.o

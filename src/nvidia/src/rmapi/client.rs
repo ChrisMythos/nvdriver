@@ -80,8 +80,6 @@ pub const IMPLEMENTED: [u32; 20] = [
     CMD_SET_INHERITED_SHARE_POLICY,
 ];
 
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-
 /// Strings the original returns for 0x13e and 0x101 (read from its replies under emulation).
 /// A driver that presents the 580.178.04 interface has to report this identity: the
 /// userspace libraries compare the driver version string with their own.

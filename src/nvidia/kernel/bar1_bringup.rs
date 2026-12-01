@@ -732,7 +732,6 @@ pub(crate) fn run_runtime_hold(
                 pci,
                 main_ctx_size,
                 mapped.unwrap_or(0),
-                computed.usable,
                 nvlink_ready,
                 golden,
             );

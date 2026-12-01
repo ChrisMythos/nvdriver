@@ -148,9 +148,6 @@ pub fn version_check<const R620: bool>(bytes: &mut [u8]) -> i32 {
     request.reply = 1;
     let relaxed = request.cmd == u32::from(b'1');
     let query = request.cmd == u32::from(b'2');
-    let mut ver_buf = [0u8; 64];
-    let ver_len = nv_rs_core::rmapi::client::copy_driver_version(&mut ver_buf);
-    let active_ver = &ver_buf[..ver_len];
     let mut matched = false;
     if !query {
         for (i, &expected) in driver_version

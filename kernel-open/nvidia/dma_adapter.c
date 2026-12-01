@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-2.0
 #ifdef NV_RS_DMA_HOST_FIXTURE
 #include "dma_mock.h"
 #else

@@ -543,8 +543,7 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
 }
 
 /// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
-/// Returns `Ok((runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size))` or an
-/// RM error status (e.g. `INVALID_CHANNEL`, `NV_ERR_TIMEOUT` on pending CE retirement).
+/// Returns `(runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size)`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_channel(
     client: u32,
@@ -579,19 +578,6 @@ pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 3
             .by_gpu(gpu_id)
             .map_or([(0, 0, 0); 3], |eng| eng.global_ctx_buffers_phys())
     }
-}
-
-/// Resolves the GPU id of a channel object without mutating its context-bound state.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn channel_gpu_id(client: u32, handle: u32) -> Result<u32, nv_rs_abi::NvStatus> {
-    let ptr = RMAPI_NODE_PTR;
-    if ptr.is_null() {
-        return Err(nv_rs_core::rmapi::status::INVALID_STATE);
-    }
-    let Some(info) = (&*ptr).classes.channels.channel_info(client, handle) else {
-        return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
-    };
-    Ok(info.gpu)
 }
 
 /// Marks a channel context-bound (`bIsContextBound`) and promotes its virtual context
@@ -667,14 +653,13 @@ pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
     }
 }
 
-/// Activates the live GV100 engine and exposes the usable VRAM heap (`usable - 512 MiB`) when
+/// Activates the live GV100 engine and exposes the 31.5 GiB usable VRAM heap when
 /// `runtime_engines=1` reaches Level 9 + BAR1 ready.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_runtime(
     pci: *mut core::ffi::c_void,
     main_ctx_size: u64,
     bar1_base: u64,
-    vram_usable: u64,
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
 ) {
@@ -1950,52 +1935,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
     }
 }
 
-static mut DRIVER_VERSION_Z_BUF: [u8; 64] = [0; 64];
-static mut DRIVER_VERSION_Z_LEN: usize = 0;
-
-/// Sets an optional runtime override for the reported NVIDIA driver version string
-/// (default `580.178.04`, e.g. `driver_version=580.196.07` on newer 580.x userspace).
-///
-/// # Safety
-/// `ptr` must be valid for `len` bytes when `len != 0`. Called once during module init.
-#[no_mangle]
-pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usize) {
-    if ptr.is_null() || len == 0 {
-        nv_rs_core::rmapi::client::set_driver_version_override(&[]);
-        DRIVER_VERSION_Z_LEN = 0;
-        return;
-    }
-    let bytes = slice::from_raw_parts(ptr, len.min(63));
-    nv_rs_core::rmapi::client::set_driver_version_override(bytes);
-    let mut buf = [0u8; 64];
-    let out_len = nv_rs_core::rmapi::client::copy_driver_version(&mut buf);
-    let dst = ptr::addr_of_mut!(DRIVER_VERSION_Z_BUF).cast::<u8>();
-    let mut i = 0usize;
-    while i <= out_len {
-        ptr::write_volatile(dst.add(i), buf[i]);
-        i += 1;
-    }
-    DRIVER_VERSION_Z_LEN = out_len;
-}
-
 /// Sets the GSP-RM wire protocol ABI version (`620` = 620.70.06 MCTP+NVDM default,
 /// `580` = 580.178.04 legacy).
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        match nv_rs_core::gpu::gsp_rpc::GspAbiVersion::from_module_param(gsp_abi_ver) {
-            Some(abi) => {
-                crate::gsp_bringup::set_gsp_abi(abi);
-                true
-            }
-            None => false,
-        }
+        let abi = if gsp_abi_ver == 580 {
+            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580
+        } else {
+            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620
+        };
+        crate::gsp_bringup::set_gsp_abi(abi);
     }
     #[cfg(nv_rs_edu_guest)]
     {
         let _ = gsp_abi_ver;
-        true
     }
 }
 
