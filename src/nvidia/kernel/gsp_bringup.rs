@@ -757,7 +757,7 @@ fn retire_stopped_r620(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Resu
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-const R620_FRAME_BYTES: usize = 16 * MSG_PAGE_BYTES;
+const R620_FRAME_BYTES: usize = 128 * 1024;
 
 #[cfg(not(nv_rs_edu_guest))]
 struct R620Frame(NonNull<u8>);
@@ -952,7 +952,7 @@ const RM_MIRROR_MAX: usize = 256;
 #[cfg(not(nv_rs_edu_guest))]
 const RM_MIRROR_PARAMS: usize = 192;
 #[cfg(not(nv_rs_edu_guest))]
-const RM_SCRATCH_BYTES: usize = 0x4000;
+const RM_SCRATCH_BYTES: usize = 128 * 1024;
 #[cfg(not(nv_rs_edu_guest))]
 const RM_ROOT_CLASS: u32 = 0x41;
 const RM_ROOT_PARAMS: usize = 108;
@@ -4247,6 +4247,13 @@ mod tests {
         assert_eq!(rm_alloc_wire_len(0xa06c, 20), 32);
         assert_eq!(rm_alloc_wire_len(0xa06c, 32), 32);
         assert_eq!(rm_alloc_wire_len(0x40, 128), 128);
+    }
+
+    #[test]
+    fn r620_rm_transport_accepts_nvml_power_and_thermal_payloads() {
+        assert_eq!(R620_FRAME_BYTES, 128 * 1024);
+        assert!(RM_SCRATCH_BYTES >= 79_936 + RM_CONTROL_HEADER_BYTES);
+        assert!(R620_FRAME_BYTES >= 79_936 + RM_CONTROL_HEADER_BYTES);
     }
 
     #[test]
