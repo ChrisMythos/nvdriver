@@ -1238,6 +1238,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
             pr_debug("nvidia_rs: TRACE alloc 0x%x st=0x%x top=%*phN\n", hclass, st,
                      (int)min_t(size_t, request.size, 48), top);
+            pr_debug("nvidia_rs: TRACE alloc params 0x%x len=%zu p=%*phN\n", hclass, length,
+                     (int)min_t(size_t, length, 128), params);
             if (st != 0)
                 pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n", hclass, st);
         } else if (request.command == 0x4e && request.size >= 0x30) {

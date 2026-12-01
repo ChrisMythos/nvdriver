@@ -944,7 +944,7 @@ fn report_r620_status_queue(
 #[cfg(not(nv_rs_edu_guest))]
 const RM_STATUS_NOT_SUPPORTED: u32 = 0x56;
 #[cfg(not(nv_rs_edu_guest))]
-const RM_MIRROR_MAX: usize = 48;
+const RM_MIRROR_MAX: usize = 256;
 #[cfg(not(nv_rs_edu_guest))]
 const RM_MIRROR_PARAMS: usize = 192;
 #[cfg(not(nv_rs_edu_guest))]
@@ -1057,7 +1057,15 @@ fn rm_mirror_class(class: u32) -> Option<u32> {
 
 #[cfg(not(nv_rs_edu_guest))]
 impl RmForward {
-    fn record(&mut self, client: u32, parent: u32, object: u32, class: u32, params: &[u8]) {
+    fn record(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &[u8],
+        mirrored: bool,
+    ) {
         let slot = match self.entries.iter().position(|e| !e.used) {
             Some(slot) => slot,
             None => {
@@ -1076,7 +1084,7 @@ impl RmForward {
         self.next_order = order.wrapping_add(1);
         let entry = &mut self.entries[slot];
         entry.used = true;
-        entry.mirrored = false;
+        entry.mirrored = mirrored;
         entry.order = order;
         entry.client = client;
         entry.parent = parent;
@@ -1225,7 +1233,7 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                     } else {
                         (client, parent, object)
                     };
-                    state.record(client, parent, object, class, params);
+                    state.record(client, parent, object, class, params, false);
                 }
             } else if live && status == RM_STATUS_NOT_SUPPORTED {
                 state.request = RmRequest {
@@ -1240,6 +1248,9 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                 };
                 if unsafe { nv_rs_runtime_request_rm(state.pci) } == 0 {
                     wr_u32_le(top, status_off, state.request.status);
+                    if state.request.status == 0 {
+                        state.record(client, parent, object, class, params, true);
+                    }
                     // Local FB frames of a video object GSP-RM owns: offset and size come
                     // back in NV_MEMORY_ALLOCATION_PARAMS.
                     if state.request.status == 0 && class == 0x40 && params.len() >= 88 {
@@ -1293,7 +1304,7 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
             }
         }
         0x29 if top.len() >= 0x10 => {
-            if !live || rd_u32_le(top, 12) != 0 {
+            if !live {
                 return;
             }
             let (client, object) = (rd_u32_le(top, 0), rd_u32_le(top, 8));
@@ -1308,7 +1319,9 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                     params_len: 0,
                     status: 0,
                 };
-                let _ = unsafe { nv_rs_runtime_request_rm(state.pci) };
+                if unsafe { nv_rs_runtime_request_rm(state.pci) } == 0 && state.request.status == 0 {
+                    wr_u32_le(top, 12, 0);
+                }
             }
         }
         _ => {}
