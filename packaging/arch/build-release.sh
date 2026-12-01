@@ -41,6 +41,7 @@ rustc=$(rustup which --toolchain "$toolchain" rustc)
 # Rebuild Rust objects if this checkout previously used the default compiler.
 make -C src/nvidia clean
 make -j"$(nproc)" VGX_BUILD= VGX_KVM_BUILD= VGX_DEVICE_VM_BUILD= RUSTC="$rustc" CONFIG_DEBUG_INFO_BTF_MODULES= \
+    NV_RS_BUILD_MARKER_SHIMS=1 \
     modules KERNEL_SOURCES="$kernel_build"
 module_dir="$stage/usr/lib/modules/$kernel_release/extramodules"
 mkdir -p "$module_dir"
