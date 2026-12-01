@@ -29,3 +29,5 @@ __pycache__/
 
 /.geg/
 /.codegraph/
+captures/.build/
+captures/ours/

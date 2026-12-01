@@ -1,0 +1,3951 @@
+{
+"driver": "stock 620.73.04 (open modules, kernel 7.3.6, RTX 4060 Laptop)",
+"workloads": {
+"nvidia-smi-L": [
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 210,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 214,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 200,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 65,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 532,
+"size": 384,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 539,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 633,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 649,
+"size": 4,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 218,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 532,
+"size": 384,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 50752,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 1,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 75,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 39,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 2,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 533,
+"size": 132,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 513,
+"size": 128,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 215,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 517,
+"size": 32,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 128,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8389257,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 513,
+"size": 128,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 8320,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545260550,
+"size": 264,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545260550,
+"size": 264,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265409,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259850,
+"size": 268,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259792,
+"size": 68,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259850,
+"size": 268,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 534,
+"size": 128,
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+}
+],
+"nvidia-smi": [
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 210,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 214,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 200,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 65,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 532,
+"size": 384,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 539,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 633,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 649,
+"size": 4,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 218,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 532,
+"size": 384,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 50752,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 1,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 75,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 39,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 2,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 533,
+"size": 132,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 513,
+"size": 128,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 215,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 517,
+"size": 32,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 128,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8389257,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 513,
+"size": 128,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 8320,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545260550,
+"size": 264,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545260550,
+"size": 264,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265409,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259850,
+"size": 268,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 257,
+"size": 40,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259792,
+"size": 68,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265666,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265665,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8389256,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8389262,
+"size": 1,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8389268,
+"size": 4,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 8321,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545325320,
+"size": 1376,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 115,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536898,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536908,
+"size": 20,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536908,
+"size": 20,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536908,
+"size": 20,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536908,
+"size": 20,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259851,
+"size": 5,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259863,
+"size": 0,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545259851,
+"size": 5,
+"status": 87
+},
+{
+"kind": "control",
+"cmd": 545259851,
+"size": 5,
+"status": 87
+},
+{
+"kind": "control",
+"cmd": 545259851,
+"size": 5,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259851,
+"size": 5,
+"status": 87
+},
+{
+"kind": "control",
+"cmd": 545264471,
+"size": 4,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545293614,
+"size": 1432,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545293615,
+"size": 844,
+"status": 86
+},
+{
+"kind": "alloc",
+"class": 222,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3329,
+"size": 12,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 14548993,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 14548993,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545302040,
+"size": 20512,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545302034,
+"size": 54352,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 14548993,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264387,
+"size": 1028,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 15631,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 15631,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545296393,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545296484,
+"size": 520,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545296484,
+"size": 520,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545296484,
+"size": 520,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545296484,
+"size": 520,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259825,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8389266,
+"size": 804,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8389266,
+"size": 804,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259917,
+"size": 3812,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259917,
+"size": 3812,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259917,
+"size": 3812,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536898,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536908,
+"size": 20,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536908,
+"size": 20,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536908,
+"size": 20,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 7536908,
+"size": 20,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259917,
+"size": 3812,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259917,
+"size": 3812,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259917,
+"size": 3812,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 8335,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 546246917,
+"size": 8,
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 534,
+"size": 128,
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+}
+],
+"cuda-basic": [
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 214,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 200,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 65,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 257,
+"size": 40,
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 214,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 200,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 65,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3332,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3332,
+"size": 12,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 52019,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 496,
+"size": 4,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 1,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 75,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 39,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 532,
+"size": 384,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2564,
+"size": 2244,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 533,
+"size": 132,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3409117441,
+"size": 6,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 648,
+"size": 3076,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 517,
+"size": 32,
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 513,
+"size": 128,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 215,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 517,
+"size": 32,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 128,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8393730,
+"size": 3,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8389266,
+"size": 804,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8389248,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 513,
+"size": 128,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 514,
+"size": 40,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 8320,
+"size": 0,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 8321,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264387,
+"size": 1028,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264387,
+"size": 1028,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259850,
+"size": 268,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8389257,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545325320,
+"size": 1376,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264387,
+"size": 1028,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265409,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265699,
+"size": 420,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265665,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265699,
+"size": 420,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265667,
+"size": 200,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265706,
+"size": 112,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259823,
+"size": 1824,
+"status": 86
+},
+{
+"kind": "control",
+"cmd": 545264387,
+"size": 1028,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259888,
+"size": 340,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259801,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 635,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259778,
+"size": 588,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 206,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 545264129,
+"size": 32,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264170,
+"size": 24,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264171,
+"size": 24,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264171,
+"size": 24,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264171,
+"size": 24,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264167,
+"size": 48,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545270282,
+"size": 136,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545270274,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545270284,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545270274,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545270284,
+"size": 12,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259935,
+"size": 688,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264155,
+"size": 10264,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545273857,
+"size": 1928,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8393479,
+"size": 3,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264387,
+"size": 1028,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 50273,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3329,
+"size": 12,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 222,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3329,
+"size": 12,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 545273345,
+"size": 72,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 37105,
+"size": 0,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 37105,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259793,
+"size": 64,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259792,
+"size": 68,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259850,
+"size": 268,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259825,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545292633,
+"size": 332,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 310,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545268236,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545268240,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 314,
+"size": 1352,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545292642,
+"size": 1,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545265707,
+"size": 28,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545271810,
+"size": 27704,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 37,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 70,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 20640,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545273345,
+"size": 72,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545267722,
+"size": 8,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545259845,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 25,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 64,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 64,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 64,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 64,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 41068,
+"size": 0,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 36967,
+"size": 0,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 64,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3329,
+"size": 12,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 94,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3329,
+"size": 12,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51648,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264152,
+"size": 16,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3329,
+"size": 12,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51648,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264152,
+"size": 16,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51648,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264152,
+"size": 16,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51648,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264152,
+"size": 16,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51648,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264152,
+"size": 16,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51648,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264152,
+"size": 16,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51648,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264152,
+"size": 16,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51648,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264152,
+"size": 16,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 2691432705,
+"size": 3,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 206,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 121,
+"size": 0,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 41068,
+"size": 0,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 2691432705,
+"size": 3,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 206,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 121,
+"size": 0,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 41068,
+"size": 0,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 50543,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8394509,
+"size": 24,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 51125,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2423193857,
+"size": 16,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3278831880,
+"size": 4,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 27,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 2691432705,
+"size": 3,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 206,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 121,
+"size": 0,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3329,
+"size": 12,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 64,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 68,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 72,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3329,
+"size": 12,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 39,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 64,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 64,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 39,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 64,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 65,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 39,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 64,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3329,
+"size": 12,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 64,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 39,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 33758,
+"size": 0,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 62,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 3329,
+"size": 12,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 78,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 64,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 64,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 206,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 121,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 206,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 121,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 206,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 121,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 201,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 206,
+"status": "ok"
+},
+{
+"kind": "alloc",
+"class": 121,
+"size": 0,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2212365065,
+"size": 4,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545264144,
+"size": 32,
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2691432707,
+"size": 8,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 64,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 8395017,
+"size": 1,
+"status": 0
+},
+{
+"kind": "alloc",
+"class": 64,
+"size": 0,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 73,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 33,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 207,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 207,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 207,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 207,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2691432709,
+"size": 8,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 2691432709,
+"size": 8,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 8395017,
+"size": 1,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "control",
+"cmd": 545267722,
+"size": 8,
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 207,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 207,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "gpu",
+"nr": 207,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 28,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "ctl",
+"nr": 79,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "free",
+"status": 0
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 34,
+"status": "ok"
+},
+{
+"kind": "ioctl",
+"node": "uvm",
+"nr": 26,
+"status": "ok"
+},
+{
+"kind": "control",
+"cmd": 545259846,
+"size": 0,
+"status": 0
+}
+]
+}
+}
