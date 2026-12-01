@@ -4,6 +4,14 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0b. Open items after the reboot-free dev-mode work (2026-12-01, AD107)
+
+- **UVM bridge vs stock 620:** stock 620.73.04 `nvidia-uvm.ko` needs 79 `nvUvmInterface*` symbols; `nvidia_rs_uvm_bridge.ko` exports 89 but lacks `AccessBitsBufAlloc`, `AccessBitsBufFree`, `AccessBitsDump`, `RegisterUvmEvents`, `DeRegisterUvmEvents` (new in 620; repo targets 580's 76). `tools/check_uvm_symbol_conformance.py` cannot run on this laptop: no CONFIG_MODVERSIONS, no stock 580 modules (`nvidia`/`nvidia_uvm` here are our own marker shims). Run it where stock 580.178.04 modules exist.
+- **NVML N/A statuses to confirm with REA:** `0x2080014b`(0x57), `0x20800157`, `0x2080018d`, `0x20800802`, `0x20801357`, `0x3d0f`, `0x730108`, `0x90e70102`, `0xde0001` (0x56), `0x90e70113` (0x55).
+- **Skipped PR #75 review items (need stock-driver evidence):** GSP boot/teardown ordering, VRAM layout/golden context, NVENC staging address, UVM NVLink atomics and external sysmem PTEs.
+- **Reload tip:** if `dev_reload.sh` ends with `runtime initialization failed: -12`, DMA32 is fragmented by page cache: `sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory`, then reload (`tools/dev_health.sh post` now fails when no GPU is listed).
+- **CUDA context on Ada (0%):** BAR1/BAR2, GPFIFO channel as GSP client, `UNSET_PAGE_DIRECTORY` + `RM_ESC` 0x27/0x4a, work submit/events (see section on `cuCtxCreate` below).
+
 ## 0a. AD107 r99 follow-up (`[A]` static/upstream only, not yet seen on hardware)
 
 r99 passes the sysmem-flush failure; boot now stops at `InitRpc` with -22 because `init_rpc` required the
