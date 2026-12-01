@@ -49,6 +49,8 @@ We are building a clean-room Rust driver that matches the **exact behavior** of 
 
 ## 2. Machine safety rules (geodd03)
 
+> **Personal laptop override (user-approved 2026-12-01):** on the user's personal laptop (RTX 4060 Laptop, AD107, `0000:01:00.0`, desktop environment on the iGPU) the rules below that forbid reboot and module reload do not apply. Agents may try no-reboot tests (`rmmod`/`modprobe nvidia_rs`, then read `journalctl -k`) and may run `reboot` themselves when a reboot is the right next step. Prefer the no-reboot attempt first, tell the user before rebooting, and write results to disk first. The geodd03 data-center rules still apply on that machine.
+
 This machine (geodd03, eight Tesla V100s) is in a data center. A hang that needs a hard power cycle costs about four hours of human response time. These rules come from two incidents on 2026-11-18 and 2026-11-19 (details in `HANDOFF.md` and `reports/incident-2026-11-19-reboot-hang.md`).
 
 ### What went wrong
