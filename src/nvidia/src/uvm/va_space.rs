@@ -603,10 +603,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.range_groups[idx] = 0;
                 self.range_group_prevent_migration[idx] = false;
                 for range in self.ranges.iter_mut().flatten() {
-                    if let RangeKind::Managed { policy, .. } = &mut range.kind {
-                        if policy.range_group_id == id {
-                            policy.range_group_id = 0;
-                        }
+                    if let RangeKind::Managed { policy, .. } = &mut range.kind
+                        && policy.range_group_id == id
+                    {
+                        policy.range_group_id = 0;
                     }
                 }
                 status::OK
@@ -658,10 +658,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return st;
         }
         for range in self.ranges.iter_mut().flatten() {
-            if range.start >= base && range.end <= end {
-                if let RangeKind::Managed { policy, .. } = &mut range.kind {
-                    policy.range_group_id = group_id;
-                }
+            if range.start >= base
+                && range.end <= end
+                && let RangeKind::Managed { policy, .. } = &mut range.kind
+            {
+                policy.range_group_id = group_id;
             }
         }
         status::OK
@@ -1289,11 +1290,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         for slot in 0..MAX_GPUS {
             let Some(gpu) = self.gpus[slot] else { continue };
             result = backend.semaphore_pool_map_kernel(base, gpu.properties.id)?;
-            if result == status::OK {
-                if let Some(token) = gpu.va_space {
-                    result =
-                        self.map_pool_user(environment, backend, &range, &gpu.properties, token)?;
-                }
+            if result == status::OK
+                && let Some(token) = gpu.va_space
+            {
+                result =
+                    self.map_pool_user(environment, backend, &range, &gpu.properties, token)?;
             }
             if result != status::OK {
                 break;
@@ -1487,15 +1488,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     tsg,
                     descriptor,
                 } = &mut range.kind
+                    && *owner == gpu
+                    && *tsg == info.tsg
+                    && *runlist_id == info.runlist_id
+                    && *descriptor == resource.descriptor
                 {
-                    if *owner == gpu
-                        && *tsg == info.tsg
-                        && *runlist_id == info.runlist_id
-                        && *descriptor == resource.descriptor
-                    {
-                        *ref_count += 1;
-                        return Ok((range.start, false));
-                    }
+                    *ref_count += 1;
+                    return Ok((range.start, false));
                 }
             }
         }
@@ -1671,54 +1670,52 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         F: Fn(&ManagedPolicy) -> bool,
     {
         // Split left boundary if a managed range starts before `base`.
-        if let Some(idx) = self.find(base) {
-            if let Some(Range {
+        if let Some(idx) = self.find(base)
+            && let Some(Range {
                 start,
                 end: r_end,
                 kind: RangeKind::Managed { vma_base, policy },
             }) = self.ranges[idx]
-            {
-                if start < base && needs_split(&policy) {
-                    let Some(slot) = self.ranges.iter().position(Option::is_none) else {
-                        return Err(status::NO_MEMORY);
-                    };
-                    self.ranges[idx] = Some(Range {
-                        start,
-                        end: base - 1,
-                        kind: RangeKind::Managed { vma_base, policy },
-                    });
-                    self.ranges[slot] = Some(Range {
-                        start: base,
-                        end: r_end,
-                        kind: RangeKind::Managed { vma_base, policy },
-                    });
-                }
-            }
+            && start < base
+            && needs_split(&policy)
+        {
+            let Some(slot) = self.ranges.iter().position(Option::is_none) else {
+                return Err(status::NO_MEMORY);
+            };
+            self.ranges[idx] = Some(Range {
+                start,
+                end: base - 1,
+                kind: RangeKind::Managed { vma_base, policy },
+            });
+            self.ranges[slot] = Some(Range {
+                start: base,
+                end: r_end,
+                kind: RangeKind::Managed { vma_base, policy },
+            });
         }
         // Split right boundary if a managed range extends past `end`.
-        if let Some(idx) = self.find(end) {
-            if let Some(Range {
+        if let Some(idx) = self.find(end)
+            && let Some(Range {
                 start,
                 end: r_end,
                 kind: RangeKind::Managed { vma_base, policy },
             }) = self.ranges[idx]
-            {
-                if r_end > end && needs_split(&policy) {
-                    let Some(slot) = self.ranges.iter().position(Option::is_none) else {
-                        return Err(status::NO_MEMORY);
-                    };
-                    self.ranges[idx] = Some(Range {
-                        start,
-                        end,
-                        kind: RangeKind::Managed { vma_base, policy },
-                    });
-                    self.ranges[slot] = Some(Range {
-                        start: end + 1,
-                        end: r_end,
-                        kind: RangeKind::Managed { vma_base, policy },
-                    });
-                }
-            }
+            && r_end > end
+            && needs_split(&policy)
+        {
+            let Some(slot) = self.ranges.iter().position(Option::is_none) else {
+                return Err(status::NO_MEMORY);
+            };
+            self.ranges[idx] = Some(Range {
+                start,
+                end,
+                kind: RangeKind::Managed { vma_base, policy },
+            });
+            self.ranges[slot] = Some(Range {
+                start: end + 1,
+                end: r_end,
+                kind: RangeKind::Managed { vma_base, policy },
+            });
         }
         Ok(())
     }
@@ -1754,11 +1751,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return st;
         }
         for range in self.ranges.iter_mut().flatten() {
-            if range.start >= base && range.end <= end {
-                if let RangeKind::Managed { policy, .. } = &mut range.kind {
-                    policy.preferred_location = Some(loc);
-                    policy.preferred_nid = pref_nid;
-                }
+            if range.start >= base
+                && range.end <= end
+                && let RangeKind::Managed { policy, .. } = &mut range.kind
+            {
+                policy.preferred_location = Some(loc);
+                policy.preferred_nid = pref_nid;
             }
         }
         status::OK
@@ -1777,11 +1775,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return st;
         }
         for range in self.ranges.iter_mut().flatten() {
-            if range.start >= base && range.end <= end {
-                if let RangeKind::Managed { policy, .. } = &mut range.kind {
-                    policy.preferred_location = None;
-                    policy.preferred_nid = -1;
-                }
+            if range.start >= base
+                && range.end <= end
+                && let RangeKind::Managed { policy, .. } = &mut range.kind
+            {
+                policy.preferred_location = None;
+                policy.preferred_nid = -1;
             }
         }
         status::OK
@@ -1805,10 +1804,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return st;
         }
         for range in self.ranges.iter_mut().flatten() {
-            if range.start >= base && range.end <= end {
-                if let RangeKind::Managed { policy, .. } = &mut range.kind {
-                    policy.read_duplication = new_policy;
-                }
+            if range.start >= base
+                && range.end <= end
+                && let RangeKind::Managed { policy, .. } = &mut range.kind
+            {
+                policy.read_duplication = new_policy;
             }
         }
         status::OK
@@ -1855,16 +1855,17 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             policy.set_accessed_by(target, set_bit);
             let read_dup = policy.read_duplication == ReadDuplicationPolicy::Enabled;
             // uvm_va_block_set_accessed_by: read duplication takes precedence over SetAccessedBy.
-            if set_bit && !read_dup {
-                if let Some(token) = gpu_va_token {
-                    let st = backend.managed_prefetch_gpu(
-                        token,
-                        range.start,
-                        range.end - range.start + 1,
-                    )?;
-                    if st != status::OK {
-                        return Ok(st);
-                    }
+            if set_bit
+                && !read_dup
+                && let Some(token) = gpu_va_token
+            {
+                let st = backend.managed_prefetch_gpu(
+                    token,
+                    range.start,
+                    range.end - range.start + 1,
+                )?;
+                if st != status::OK {
+                    return Ok(st);
                 }
             }
         }
@@ -1942,10 +1943,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
             }
             for range in self.ranges.iter_mut().flatten() {
-                if range.start <= end && base <= range.end {
-                    if let RangeKind::Managed { policy, .. } = &mut range.kind {
-                        policy.last_prefetch = Some(dest_proc);
-                    }
+                if range.start <= end
+                    && base <= range.end
+                    && let RangeKind::Managed { policy, .. } = &mut range.kind
+                {
+                    policy.last_prefetch = Some(dest_proc);
                 }
             }
         }

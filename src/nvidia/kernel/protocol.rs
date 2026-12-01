@@ -1,6 +1,7 @@
 //! Safe copied-buffer control protocol. Never dereferences wire pointers.
 use nv_rs_abi::{
-    AllocOsEvent, FreeOsEvent, NvStatus, RmApiVersion, RmControl, Wire,
+    AllocOsEvent, FreeOsEvent, NvStatus, RmApiVersion, RmControl, Wire, DRIVER_VERSION,
+    R620_DRIVER_VERSION_Z,
 };
 use nv_rs_core::events::{EventError, EventTable, FileHandle};
 pub const OUTER_MAX: usize = 16_384;
@@ -90,7 +91,7 @@ impl Device {
         }
         match command {
             200 => nv_rs_core::inventory::card_info(bytes, &nv_rs_core::inventory::EmptyInventory),
-            210 => version_check(bytes),
+            210 => version_check::<false>(bytes),
             206 => {
                 let Ok(mut request) = AllocOsEvent::decode(bytes) else {
                     return EINVAL;
@@ -134,19 +135,25 @@ impl Device {
         }
     }
 }
-pub fn version_check(bytes: &mut [u8]) -> i32 {
+pub fn version_check<const R620: bool>(bytes: &mut [u8]) -> i32 {
+    // Specialize each profile so the kernel build can inline copies of the version.
+    let mut driver_version_buf = [0u8; 64];
+    let abi = if R620 {
+        nv_rs_core::rmapi::client::ClientAbi::R620
+    } else {
+        nv_rs_core::rmapi::client::ClientAbi::R580
+    };
+    let driver_version_len = nv_rs_core::rmapi::client::copy_driver_version(abi, &mut driver_version_buf);
+    let driver_version = &driver_version_buf[..driver_version_len];
     let Ok(mut request) = RmApiVersion::decode(bytes) else {
         return EINVAL;
     };
     request.reply = 1;
     let relaxed = request.cmd == u32::from(b'1');
     let query = request.cmd == u32::from(b'2');
-    let mut ver_buf = [0u8; 64];
-    let ver_len = nv_rs_core::rmapi::client::copy_driver_version(&mut ver_buf);
-    let active_ver = &ver_buf[..ver_len];
     let mut matched = false;
     if !query {
-        for (i, &expected) in active_ver
+        for (i, &expected) in driver_version
             .iter()
             .chain(core::iter::once(&0))
             .enumerate()
@@ -173,12 +180,12 @@ pub fn version_check(bytes: &mut [u8]) -> i32 {
         }
     }
     if query || !matched {
-        let mut i = 0usize;
-        while i < ver_len {
-            request.version_string[i] = core::hint::black_box(active_ver[i]);
-            i += 1;
+        let mut index = 0;
+        while index < driver_version.len() {
+            request.version_string[index] = core::hint::black_box(driver_version[index]);
+            index += 1;
         }
-        request.version_string[ver_len] = 0;
+        request.version_string[driver_version.len()] = 0;
     }
     if request.encode(bytes).is_err() {
         return EINVAL;

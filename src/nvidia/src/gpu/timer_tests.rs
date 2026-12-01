@@ -45,6 +45,33 @@ impl RegisterIo for Backend {
         panic!("timer sample must not directly write registers")
     }
 }
+
+#[test]
+fn ada_pf_time_retries_low_bits_and_high_rollover() {
+    let reads = [
+        (ADA_PF_TIME_HI, 1),
+        (ADA_PF_TIME_LO, u32::MAX),
+        (ADA_PF_TIME_LO, 0xffff_ffe0),
+        (ADA_PF_TIME_HI, 2),
+        (ADA_PF_TIME_HI, 2),
+        (ADA_PF_TIME_LO, 0x40),
+        (ADA_PF_TIME_HI, 2),
+    ];
+    let mut backend = Backend::new(&reads);
+    assert_eq!(read_ada_pf_time_ns(&mut backend), Ok(0x2_0000_0040));
+    assert_eq!(backend.consumed, reads.len());
+
+    let reads = [
+        (ADA_PF_TIME_HI, 2),
+        (ADA_PF_TIME_LO, 1),
+        (ADA_PF_TIME_LO, 2),
+        (ADA_PF_TIME_LO, 4),
+    ];
+    let mut backend = Backend::new(&reads);
+    assert_eq!(read_ada_pf_time_ns(&mut backend), Err(NvStatus(0x55)));
+    assert_eq!(backend.consumed, reads.len());
+}
+
 impl Io for Backend {
     fn bad_low_diagnostic(&mut self, low: u32) {
         self.calls.push((0, low));

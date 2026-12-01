@@ -67,10 +67,8 @@ pub fn service_legacy(
     callback: Option<impl FnOnce()>,
 ) -> Result<bool, NvStatus> {
     let handled = timer.with_lock(|io| acknowledge_pending(io, kind))?;
-    if handled {
-        if let Some(callback) = callback {
-            callback();
-        }
+    if handled && let Some(callback) = callback {
+        callback();
     }
     Ok(handled)
 }

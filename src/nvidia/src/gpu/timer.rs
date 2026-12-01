@@ -9,12 +9,36 @@ pub const TIME_LO: u32 = 0x9400;
 pub const TIME_HI: u32 = 0x9410;
 pub const USER_TIME_LO: u32 = 0x810080;
 pub const USER_TIME_HI: u32 = 0x810084;
+/// Turing through Ada physical-function timer aperture (TU102 dev_vm.h).
+pub const ADA_PF_TIME_LO: u32 = 0x00bb_0080;
+pub const ADA_PF_TIME_HI: u32 = 0x00bb_0084;
 pub mod alarm;
 pub mod delay;
 pub mod event;
 pub mod init;
 pub mod interrupt;
 pub mod load;
+
+/// Read the Ada PF timer with the GM107 sample order. If recovery would
+/// require reinitializing PTIMER, return NOT_READY to the caller. Bound
+/// repeated rollovers so a failed device cannot hold the RM lock indefinitely.
+pub fn read_ada_pf_time_ns(io: &mut impl RegisterIo) -> Result<u64, NvStatus> {
+    const NOT_READY: NvStatus = NvStatus(0x55);
+    'sample: for _ in 0..8 {
+        let high = io.read32(ADA_PF_TIME_HI)?;
+        for _ in 0..3 {
+            let low = io.read32(ADA_PF_TIME_LO)?;
+            if low & 31 == 0 {
+                if io.read32(ADA_PF_TIME_HI)? == high {
+                    return Ok(u64::from(high) << 32 | u64::from(low));
+                }
+                continue 'sample;
+            }
+        }
+        return Err(NOT_READY);
+    }
+    Err(NOT_READY)
+}
 
 /// Snapshot/fields belong to a locked timer/GPU owner, not userspace input.
 pub struct State {

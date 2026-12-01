@@ -15,6 +15,7 @@
 #include <linux/version.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/namei.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/poll.h>
@@ -347,8 +348,16 @@ static int nv_rs_proc_gpu_registry_show(struct seq_file *m, void *v)
 
 static void nv_rs_proc_init(void)
 {
+    struct path existing;
+
     if (!nv_rs_runtime_engines())
         return;
+    /* Stock nvidia.ko (or a leftover entry) already owns /proc/driver/nvidia. */
+    if (!kern_path("/proc/driver/nvidia", 0, &existing)) {
+        path_put(&existing);
+        pr_warn("nvidia_rs: /proc/driver/nvidia already exists; skipping procfs entries\n");
+        return;
+    }
     nv_rs_proc_nvidia = proc_mkdir("driver/nvidia", NULL);
     if (!nv_rs_proc_nvidia)
         return;

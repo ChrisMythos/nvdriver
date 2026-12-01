@@ -261,18 +261,18 @@ pub fn supplied<const N: usize, S: Storage, B: RegisterIo, D: RegisterIo>(
         return result;
     }
     let temporary = result.temporary.as_mut().unwrap();
-    if provided.len() > ACQUISITION_BYTES {
-        if let Err(e) = temporary.reallocate(provided.len()) {
-            result.temporary = None;
-            result.decision = match e {
-                ErrorOrMemory::Memory => {
-                    state.tail.fd8 = 5;
-                    Decision::Status(NvStatus(0x51))
-                }
-                ErrorOrMemory::Safety => Decision::Safety(Error::StorageBounds),
-            };
-            return result;
-        }
+    if provided.len() > ACQUISITION_BYTES
+        && let Err(e) = temporary.reallocate(provided.len())
+    {
+        result.temporary = None;
+        result.decision = match e {
+            ErrorOrMemory::Memory => {
+                state.tail.fd8 = 5;
+                Decision::Status(NvStatus(0x51))
+            }
+            ErrorOrMemory::Safety => Decision::Safety(Error::StorageBounds),
+        };
+        return result;
     }
     let data = temporary.buffer.as_mut().unwrap().as_mut();
     if data.len() < provided.len() {
@@ -627,18 +627,18 @@ impl<S: Storage> Attempt<S> {
             self.observed.cache_checksum_valid = Some(actual == checksum);
             if actual == checksum {
                 let temporary = self.temporary.as_mut().ok_or(Error::InvalidContinuation)?;
-                if bytes > ACQUISITION_BYTES {
-                    if let Err(error) = temporary.reallocate(bytes) {
-                        self.temporary = None;
-                        self.decision = match error {
-                            ErrorOrMemory::Memory => {
-                                state.tail.fd8 = 5;
-                                Decision::Status(NvStatus(0x51))
-                            }
-                            ErrorOrMemory::Safety => Decision::Safety(Error::StorageBounds),
-                        };
-                        return Ok(self.decision);
-                    }
+                if bytes > ACQUISITION_BYTES
+                    && let Err(error) = temporary.reallocate(bytes)
+                {
+                    self.temporary = None;
+                    self.decision = match error {
+                        ErrorOrMemory::Memory => {
+                            state.tail.fd8 = 5;
+                            Decision::Status(NvStatus(0x51))
+                        }
+                        ErrorOrMemory::Safety => Decision::Safety(Error::StorageBounds),
+                    };
+                    return Ok(self.decision);
                 }
                 let target = temporary
                     .buffer

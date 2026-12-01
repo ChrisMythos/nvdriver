@@ -102,11 +102,11 @@ fn failed_partial_close_retains_slot_across_unrelated_construction_until_retry()
                 return Err(NvStatus(0x40));
             }
             self.allocation_live = false;
-            if let Some(slot) = self.slot.take() {
-                if let Err(failure) = allocator.release_pending(slot) {
-                    self.slot = Some(failure.pending);
-                    return Err(failure.status);
-                }
+            if let Some(slot) = self.slot.take()
+                && let Err(failure) = allocator.release_pending(slot)
+            {
+                self.slot = Some(failure.pending);
+                return Err(failure.status);
             }
             Ok(())
         }

@@ -451,11 +451,12 @@ impl Recorder {
         if !self.recording {
             return;
         }
-        if let Some(last) = self.bar2.last_mut() {
-            if last.0 == kind && u64::from(last.1) + last.2 == u64::from(offset) {
-                last.2 += bytes;
-                return;
-            }
+        if let Some(last) = self.bar2.last_mut()
+            && last.0 == kind
+            && u64::from(last.1) + last.2 == u64::from(offset)
+        {
+            last.2 += bytes;
+            return;
         }
         self.bar2.push((kind, offset, bytes));
     }

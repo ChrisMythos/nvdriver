@@ -85,10 +85,10 @@ impl Mutex {
     /// _nv031522rm checks the live owner before selected _nv052361rm
     /// clears the lock and returns the ID. Retry only a known pending return.
     pub fn release(&mut self, io: &mut impl RegisterIo, incoming: u32) -> Result<(), NvStatus> {
-        if let Phase::ReturnPending(token) = self.phase {
-            if u32::from(token) == incoming {
-                return self.return_token(io, token);
-            }
+        if let Phase::ReturnPending(token) = self.phase
+            && u32::from(token) == incoming
+        {
+            return self.return_token(io, token);
         }
         let Phase::Held { token, references } = self.phase else {
             return Err(STATE);

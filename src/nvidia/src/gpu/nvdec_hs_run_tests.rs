@@ -403,7 +403,7 @@ fn loader_places_code_data_and_start() {
             .count(),
         2 + 65
     );
-    assert!(io.trace.contains(&"w:84184:3020100".to_string()));
+    assert!(io.trace.iter().any(|entry| entry == "w:84184:3020100"));
     // An empty data transfer is reported, not written.
     let layout = Layout([0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(

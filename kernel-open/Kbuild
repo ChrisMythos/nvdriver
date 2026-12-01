@@ -5,7 +5,9 @@ NV_RS_PCI_H := $(srctree)/include/linux/pci.h
 ifeq ($(shell grep -A2 -E 'pci_resize_resource' $(NV_RS_PCI_H) 2>/dev/null | grep -q exclude_bars && echo y),y)
 ccflags-y += -DNV_RS_PCI_RESIZE_EXCLUDE_BARS
 endif
-obj-m += nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_drm.o nvidia_rs_peermem.o
+obj-m += nvidia.o nvidia_uvm.o nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_drm.o nvidia_rs_peermem.o
+nvidia-y := nvidia_shim/nvidia_shim.o
+nvidia_uvm-y := nvidia_shim/nvidia_uvm_shim.o
 nvidia_rs_modeset-y := nvidia-modeset/nvidia_rs_modeset.o
 nvidia_rs_drm-y := nvidia-drm/nvidia_rs_drm.o
 nvidia_rs_peermem-y := nvidia-peermem/nvidia_rs_peermem.o

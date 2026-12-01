@@ -420,10 +420,10 @@ pub fn pmu_constructor_start<S: Registry>(
     }
     let profile = services.registry_dword(PMU_KEYS[0])?.unwrap_or(0);
     let mut falcon_650 = 0;
-    if let Some(value) = services.registry_dword(PMU_KEYS[1])? {
-        if value >> 8 & 0xf != 0 {
-            falcon_650 = value >> 8 & 0xf;
-        }
+    if let Some(value) = services.registry_dword(PMU_KEYS[1])?
+        && value >> 8 & 0xf != 0
+    {
+        falcon_650 = value >> 8 & 0xf;
     }
     let failed = if profile != 0 {
         Some(if profile == 4 {

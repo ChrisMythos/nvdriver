@@ -150,6 +150,7 @@ pub const CMD_PERF_GET_UTILIZATION: u32 = 0x2080_2069;
 pub const CMD_PERF_GET_PERF_DECREASE_INFO: u32 = 0x2080_206e;
 pub const CMD_MC_GET_MANUFACTURER: u32 = 0x2080_1703;
 pub const CMD_PCI_INFO: u32 = 0x2080_1801;
+pub(crate) const CMD_PCI_INFO_V2: u32 = 0x2080_183c;
 pub const CMD_C2C_INFO: u32 = 0x2080_182b;
 pub const CMD_GSP_FEATURES: u32 = 0x2080_3601;
 pub const CMD_BYTE_TABLE: u32 = 0x2080_8159;
@@ -224,6 +225,7 @@ pub const CMD_FB_SET_ZBC_REFERENCED: u32 = 0x80_1308;
 pub const CMD_PERF_SET_CUDA_LIMIT: u32 = 0x80_1909;
 pub const CMD_GPU_INFO_V2: u32 = 0x2080_0102;
 pub const CMD_GPU_NAME_STRING: u32 = 0x2080_0110;
+pub(crate) const R620_GPU_NAME_PARAMS_SIZE: u32 = 4 + 64;
 pub const CMD_GPU_SHORT_NAME_STRING: u32 = 0x2080_0111;
 pub const CMD_GPU_ECC_STATUS: u32 = 0x2080_012f;
 pub const CMD_GPU_GID_INFO: u32 = 0x2080_014a;
@@ -2463,6 +2465,8 @@ pub struct GpuFacts {
     pub pci_subsystem_id: u32,
     /// GPU+0xcf8: PCI revision, low byte of BAR0 0x88008.
     pub pci_revision: u32,
+    /// PCI base class, subclass and programming interface as packed by Linux PCI probe.
+    pub pci_class: Option<u32>,
     /// BAR0 0x1373a0 and 0x21c04 as the attach-time fuse query of the display engines read
     /// them; `None` while the driver has not read them from the GPU.
     pub display_fuse: Option<DisplayFuse>,
@@ -2490,6 +2494,8 @@ pub struct GpuFacts {
     pub gpu_initialized: bool,
     /// Hardware SHA-1 GPU UUID computed from `0x2125c..0x21274` + `0x0` + `0xa00` (`_nv048788rm`).
     pub uuid: [u8; 16],
+    /// Identity supplied by the active R620 firmware for this GPU.
+    pub r620_identity: crate::gpu::gsp_info::R620GpuIdentity,
     /// Live VBIOS revision from PROM BIT `'B'` (`BIOSDATA`) token (e.g. `0x8800_8000` + `0x01`).
     pub bios_version: u32,
     pub bios_oem_version: u8,
@@ -2650,6 +2656,7 @@ impl GpuFacts {
             pci_device_id: device_id,
             pci_subsystem_id: subsystem_id,
             pci_revision: revision as u32,
+            pci_class: None,
             display_fuse: None,
             swept: false,
             ce: CeState::NotLoaded,
@@ -2666,6 +2673,7 @@ impl GpuFacts {
             temp_celsius: 30,
             gpu_initialized: false,
             uuid: [0; 16],
+            r620_identity: crate::gpu::gsp_info::R620GpuIdentity::empty(),
             bios_version: 0x8800_4300,
             bios_oem_version: 0x03,
             live_gpc_khz: 0x0013_af10,  // 1290 MHz
@@ -2680,6 +2688,10 @@ impl GpuFacts {
             props: GpuProps::new(),
         }
     }
+    pub fn reported_uuid(&self) -> [u8; 16] {
+        self.r620_identity.gid().unwrap_or(self.uuid)
+    }
+
     /// State of the class database, when its inputs are known. After the sweep the display
     /// fuse decides which records are left; without a read of it the list is unavailable.
     pub fn class_stage(&self) -> Option<Stage> {
@@ -2835,6 +2847,18 @@ pub fn pci_info(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// 0x2080183c appends the three PCI class bytes to the v1 PCI identifiers.
+fn pci_info_v2(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    let Some(class) = gpu.pci_class else {
+        return status::NOT_SUPPORTED;
+    };
+    pci_info(gpu, params);
+    put(params, 16, class & 0xff);
+    put(params, 20, (class >> 8) & 0xff);
+    put(params, 24, (class >> 16) & 0xff);
+    status::OK
+}
+
 /// 0x20801803 `NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO` (`_nv057434rm` [A], 200 bytes):
 /// `params[0..4] = pciBarCount` (4 on GV100: BAR0, BAR1, BAR2, plus zero BAR3), entries at
 /// `8 + 24*i` = `{ flags: 0, barSize_MiB: size >> 20, barSizeBytes: u64, barOffset: u64 }`,
@@ -2860,10 +2884,14 @@ pub fn pci_bar_info(bars: &PciBars, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// 0x20800110 `NV2080_CTRL_CMD_GPU_GET_NAME_STRING` (`_nv057825rm` [A], 132 bytes).
+/// 0x20800110: R580 uses a 128-byte ASCII/UTF-16 union. R620 uses 64 bytes of ASCII.
 pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
-    let flags = get(params, 0);
-    let name: &[u8] = match gpu.pci_device_id >> 16 {
+    let flags = match params.len() {
+        len if len == R620_GPU_NAME_PARAMS_SIZE as usize => 0,
+        132 => get(params, 0),
+        _ => return status::INVALID_ARGUMENT,
+    };
+    let fallback: &[u8] = match gpu.pci_device_id >> 16 {
         0x1db5 => b"Tesla V100-SXM2-32GB",
         0x1db1 => b"Tesla V100-SXM2-16GB",
         0x1db4 => b"Tesla V100-PCIE-16GB",
@@ -2871,7 +2899,8 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         0x1db8 => b"Tesla V100-SXM3-32GB",
         _ => b"Tesla V100",
     };
-    for byte in &mut params[4..132] {
+    let name = gpu.r620_identity.name().unwrap_or(fallback);
+    for byte in &mut params[4..] {
         *byte = core::hint::black_box(0);
     }
     match flags {
@@ -2943,8 +2972,14 @@ pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
 
 /// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` with explicit 48-bit GPU PDI.
 pub fn gpu_info_v2_with_pdi(pdi: u64, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_ARGUMENT;
+    }
     let count = get(params, 0) as usize;
     if count == 0 || count > 70 {
+        return status::INVALID_ARGUMENT;
+    }
+    if params.len() < 4 + 8 * count {
         return status::INVALID_ARGUMENT;
     }
     for i in 0..count {
@@ -2982,8 +3017,14 @@ fn bus_info_lookup(gpu_id: u32, idx: u32) -> Option<u32> {
 
 /// 0x20801823 `NV2080_CTRL_CMD_BUS_GET_INFO_V2` (`_nv057427rm` -> `_nv029319rm` [D], 420 bytes).
 pub fn bus_info_v2(gpu_id: u32, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_ARGUMENT;
+    }
     let count = get(params, 0) as usize;
     if count == 0 || count > 0x33 {
+        return status::INVALID_ARGUMENT;
+    }
+    if params.len() < 4 + 8 * count {
         return status::INVALID_ARGUMENT;
     }
     for i in 0..count {
@@ -3000,6 +3041,14 @@ pub fn bus_info_v2(gpu_id: u32, params: &mut [u8]) -> NvStatus {
 /// `count * 8` nested list of `(index, data)` pairs).
 #[inline(never)]
 pub fn bus_info_v1(gpu_id: u32, params: &[u8], nested: &mut [u8]) -> NvStatus {
+    bus_info_v1_values(params, nested, |index| bus_info_lookup(gpu_id, index))
+}
+
+fn bus_info_v1_values(
+    params: &[u8],
+    nested: &mut [u8],
+    lookup: impl Fn(u32) -> Option<u32>,
+) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -3010,7 +3059,7 @@ pub fn bus_info_v1(gpu_id: u32, params: &[u8], nested: &mut [u8]) -> NvStatus {
     }
     for i in 0..count {
         let idx = get(nested, 8 * i);
-        let Some(val) = bus_info_lookup(gpu_id, idx) else {
+        let Some(val) = lookup(idx) else {
             return status::NOT_SUPPORTED;
         };
         put(nested, 8 * i + 4, val);
@@ -3164,8 +3213,9 @@ pub fn compute_gpu_uuid_from_fuses(
 /// 0x2080014a `NV2080_CTRL_CMD_GPU_GET_GID_INFO` (`_nv057810rm` [D], 268 bytes).
 pub fn gpu_gid_info(gpu_id: u32, gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     let flags = get(params, 4);
-    let uuid = if gpu.uuid != [0u8; 16] {
-        gpu.uuid
+    let reported = gpu.reported_uuid();
+    let uuid = if reported != [0u8; 16] {
+        reported
     } else {
         let mut fallback = [0u8; 16];
         let w0 = gpu.pci_device_id ^ 0x5631_3030;
@@ -3212,9 +3262,20 @@ pub fn gpu_gid_info(gpu_id: u32, gpu: &GpuFacts, params: &mut [u8]) -> NvStatus 
 /// 0x20801201 `NV2080_CTRL_CMD_GR_GET_INFO` (`_nv058173rm` [D] -> `_nv013957rm` [D],
 /// 58 GV100 entries observed [O] on Tesla V100-SXM2-32GB, derived from `GrFloorsweeping`).
 pub fn gr_info(fs: &GrFloorsweeping, params: &[u8], nested: &mut [u8]) -> NvStatus {
+    gr_info_for(fs, false, params, nested)
+}
+
+/// AD107 (RTX 4060 Laptop): 3 GPCs of 4 TPCs, 2 SMs per TPC, sm_89. Values that GSP-RM does
+/// not hand to the CPU side are the architecture constants of Ada.
+pub const AD107_FLOORSWEEPING: GrFloorsweeping = GrFloorsweeping {
+    gpc_mask: 0b111,
+    tpc_masks: [0xf, 0xf, 0xf, 0, 0, 0, 0, 0],
+};
+
+pub fn gr_info_for(fs: &GrFloorsweeping, ada: bool, params: &[u8], nested: &mut [u8]) -> NvStatus {
     let count = get(params, 0) as usize;
     let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
-    if list_ptr == 0 || count == 0 || count > 0x3a || nested.len() < 8 * count {
+    if list_ptr == 0 || count == 0 || count > 0x40 || nested.len() < 8 * count {
         return status::INVALID_ARGUMENT;
     }
     let gpc_count = fs.gpc_mask.count_ones();
@@ -3225,10 +3286,20 @@ pub fn gr_info(fs: &GrFloorsweeping, params: &[u8], nested: &mut [u8]) -> NvStat
     let sm_count = tpc_count * 2;
     for i in 0..count {
         let idx = get(nested, 8 * i);
-        if idx > 0x39 {
+        if idx > 0x3e {
             return status::INVALID_ARGUMENT;
         }
         let val: u32 = match idx {
+            0x0c if ada => 0x809,
+            0x0d if ada => 0x30,
+            0x13 if ada => 0x80,
+            0x14 if ada => gpc_count,
+            0x17 if ada => 4,
+            0x1c if ada => 2,
+            0x1d if ada => sm_count * 128,
+            0x1e if ada => 2,
+            0x22 if ada => sm_count,
+            0x23 if ada => sm_count * 4,
             0x00 => 0x8,
             0x03 => 0x200,
             0x05 => 0x10,
@@ -3625,7 +3696,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
     /// The device at or above an object.
-    fn ancestor_device(&self, client: u32, handle: u32) -> Option<Entry> {
+    pub fn ancestor_device(&self, client: u32, handle: u32) -> Option<Entry> {
         let mut entry = self.find(client, handle)?;
         for _ in 0..8 {
             if entry.kind == Kind::Device {
@@ -3864,14 +3935,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
-        if !self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100() || facts.is_ga10x())
-        {
-            // The format constants of `vaspace` are a GV100's (GA10x shares MMU v2).
-            return status::NOT_SUPPORTED;
-        }
+        // The format constants of `vaspace` are a GV100's; Turing through Ada use the same
+        // GMMU v2 layout.
         let default = (device.va_mode != 2 && device.va_plain).then_some(VaSpace::DEVICE_DEFAULT);
         if get(params, 0) == 3 && device.va_mode != 2 && !device.va_plain {
             return status::NOT_SUPPORTED;
@@ -3965,21 +4030,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             self.classes.remove(object.client, object.handle);
             return result;
         }
-        if gpu_a != gpu_b {
-            if let (Some(bar0_a), Some(bar1_a), Some(bar0_b), Some(bar1_b)) = (
+        if gpu_a != gpu_b
+            && let (Some(bar0_a), Some(bar1_a), Some(bar0_b), Some(bar1_b)) = (
                 self.gpus.bar0_phys(gpu_a),
                 self.gpus.bar1_phys(gpu_a),
                 self.gpus.bar0_phys(gpu_b),
                 self.gpus.bar1_phys(gpu_b),
-            ) {
-                if let Some((peer_a, peer_b)) = self
-                    .engine
-                    .p2p_mailbox_setup(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
-                {
-                    put(params, 8, 1u32 << peer_a);
-                    put(params, 12, 1u32 << peer_b);
-                }
-            }
+            )
+            && let Some((peer_a, peer_b)) = self
+                .engine
+                .p2p_mailbox_setup(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
+        {
+            put(params, 8, 1u32 << peer_a);
+            put(params, 12, 1u32 << peer_b);
         }
         result
     }
@@ -4060,10 +4123,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        if !self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100())
+        // The usermode window sits at BAR0+0x810000 from Volta through Ada.
+        if !write_only
+            && !self
+                .gpus
+                .facts_mut(device.gpu_id)
+                .is_some_and(|facts| facts.is_gv100())
         {
             return status::NOT_SUPPORTED;
         }
@@ -4093,10 +4158,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let region = match self.gpus.facts_mut(device.gpu_id) {
-            Some(facts) if facts.is_gv100() || facts.is_ga10x() => facts.video,
-            _ => None,
-        };
+        let region = self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .and_then(|facts| facts.video);
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
             return status::NOT_SUPPORTED;
@@ -4176,17 +4241,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             );
             return refused;
         }
-        if request.kernel_mapping {
-            if let Err(status) = self.os.kernel_map(device.gpu_id, pages, request.size) {
-                self.os.free_pages(
-                    device.gpu_id,
-                    pages,
-                    count,
-                    request.contiguous,
-                    request.cache,
-                );
-                return status;
-            }
+        if request.kernel_mapping
+            && let Err(status) = self.os.kernel_map(device.gpu_id, pages, request.size)
+        {
+            self.os.free_pages(
+                device.gpu_id,
+                pages,
+                count,
+                request.contiguous,
+                request.cache,
+            );
+            return status;
         }
         copy_block(&mut params[..memory::PARAMS], &reply);
         self.memory_entry(
@@ -4207,6 +4272,42 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 duped: false,
             },
         )
+    }
+
+    /// 0xde (`RM_USER_SHARED_DATA`): one page of the OS that GSP-RM fills, shared per GPU.
+    fn user_shared_data(&mut self, object: &ObjectRef) -> NvStatus {
+        let Some(device) = self.device_above(object) else {
+            return status::INVALID_OBJECT_PARENT;
+        };
+        if !self.classes.memory.has_room() {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        let pages = match self.os.shared_pages(device.gpu_id) {
+            Ok(pages) => pages,
+            Err(status) => return status,
+        };
+        let result = self.memory_entry(
+            object,
+            memory::Object {
+                client: object.client,
+                handle: object.handle,
+                gpu: device.gpu_id,
+                size: 0x1000,
+                backing: Backing::System {
+                    pages,
+                    contiguous: true,
+                    cache: 0,
+                    gpu_cacheable: false,
+                    kernel_mapped: false,
+                },
+                p2p: 0,
+                duped: false,
+            },
+        );
+        if result != status::OK {
+            self.os.free_pages(device.gpu_id, pages, 1, true, 0);
+        }
+        result
     }
 
     /// 0x50a0 (`memory::virtual_memory`): a range of an RM-managed address space.
@@ -4571,8 +4672,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(gpu) = self.gpus.facts_mut(gpu_id) else {
             return status::OBJECT_NOT_FOUND;
         };
-        let uuid = if gpu.uuid != [0u8; 16] {
-            gpu.uuid
+        let reported = gpu.reported_uuid();
+        let uuid = if reported != [0u8; 16] {
+            reported
         } else {
             let mut fallback = [0u8; 16];
             let w0 = gpu.pci_device_id ^ 0x5631_3030;
@@ -4800,10 +4902,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CLASS_SUBDEVICE => self.subdevice(object, params),
             0x2 => {
                 let st = self.child(object, Kind::ContextDma);
-                if st == status::OK && params.len() >= 12 {
-                    if let Some(entry) = self.classes.find_mut(object.client, object.handle) {
-                        entry.instance = get(params, 8);
-                    }
+                if st == status::OK
+                    && params.len() >= 12
+                    && let Some(entry) = self.classes.find_mut(object.client, object.handle)
+                {
+                    entry.instance = get(params, 8);
                 }
                 st
             }
@@ -4836,6 +4939,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CLASS_MEMORY_MULTICAST_FABRIC
             | CLASS_SEMAPHORE_SURFACE
             | 0x70
+            | 0x73
             | 0x90e0
             | 0x90e1
             | 0x90e7
@@ -4850,17 +4954,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_VIDEO => self.video_memory(object, params),
             memory::CLASS_SYSTEM => self.system_memory(object, params),
             memory::CLASS_VIRTUAL => self.virtual_memory(object, params),
+            memory::CLASS_USER_SHARED_DATA => self.user_shared_data(object),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
-            memory::CLASS_USERMODE => self.register_window(object, 0x81_0000, 0x1_0000, true),
-            // Turing / Ampere usermode window (`NV_VIRTUAL_FUNCTION + 0x30000`).
-            0xc461 | 0xc561 => self.register_window(object, 0xbb_0000, 0x1_0000, true),
-            // `RM_USER_SHARED_DATA` (`0xde`): 16 KiB shared-data sysmem buffer.
-            0xde => {
-                let mut synth = [0u8; memory::PARAMS];
-                put(&mut synth, 0, 0x4e56_5253);
-                put(&mut synth, 24, 0x2a00_0000);
-                put(&mut synth, 64, 0x4000);
-                self.system_memory(object, &mut synth)
+            memory::CLASS_USERMODE | 0xc461 => {
+                self.register_window(object, 0x81_0000, 0x1_0000, true)
             }
             memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
@@ -4910,16 +5007,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // The channel held a reference on the descriptor of its USERD memory: an
                 // object that was freed meanwhile gives its frames back with the last
                 // such channel.
-                if let Some(channel) = channel.filter(|channel| channel.userd_memory == 0) {
-                    if !self
+                if let Some(channel) = channel.filter(|channel| channel.userd_memory == 0)
+                    && !self
                         .classes
                         .channels
                         .userd_orphan(channel.gpu, channel.userd_base)
-                    {
-                        self.classes
-                            .memory
-                            .drop_video_orphan(channel.gpu, channel.userd_base);
-                    }
+                {
+                    self.classes
+                        .memory
+                        .drop_video_orphan(channel.gpu, channel.userd_base);
                 }
             }
             Some(Kind::ContextShare) => self
@@ -4939,10 +5035,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .flatten()
                     .find(|l| l.client == object.client && l.handle == object.handle)
                     .copied()
+                    && link.gpu_a != link.gpu_b
                 {
-                    if link.gpu_a != link.gpu_b {
-                        self.engine.p2p_mailbox_teardown(link.gpu_a, link.gpu_b);
-                    }
+                    self.engine.p2p_mailbox_teardown(link.gpu_a, link.gpu_b);
                 }
             }
             // An internal child of a channel-class constructor (no entry of its own).
@@ -4995,19 +5090,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         }
         // subdeviceDestruct: the client's compute-mode reservation goes with any of its
         // subdevices on that GPU.
-        if entry.kind == Kind::Subdevice {
-            if let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) {
-                if gpu.props.compute_reservation == object.client {
-                    gpu.props.compute_reservation = 0;
-                }
-                // subdeviceDestruct: its watchdog requests are released.
-                let mut requests = entry.watchdog;
-                kernel_rc::change_state(
-                    &mut gpu.props.watchdog,
-                    &mut requests,
-                    kernel_rc::OP_CLIENT_DESTRUCTION,
-                );
+        if entry.kind == Kind::Subdevice
+            && let Some(gpu) = self.gpus.facts_mut(entry.gpu_id)
+        {
+            if gpu.props.compute_reservation == object.client {
+                gpu.props.compute_reservation = 0;
             }
+            // subdeviceDestruct: its watchdog requests are released.
+            let mut requests = entry.watchdog;
+            kernel_rc::change_state(
+                &mut gpu.props.watchdog,
+                &mut requests,
+                kernel_rc::OP_CLIENT_DESTRUCTION,
+            );
         }
     }
 
@@ -5050,10 +5145,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         }
         let channels = &self.classes.channels;
         // Channel depends on its error notifier and on its context share.
-        if let Some(ch) = channels.channel(client, candidate.handle) {
-            if ch.notifier.is_some_and(|n| n.memory == object.handle) || ch.share == object.handle {
-                return true;
-            }
+        if let Some(ch) = channels.channel(client, candidate.handle)
+            && (ch.notifier.is_some_and(|n| n.memory == object.handle) || ch.share == object.handle)
+        {
+            return true;
         }
         // Physical channel (0xc572) depends on its channel (0xc36f).
         if candidate.class == channel::CLASS_PHYSICAL_CHANNEL
@@ -5085,13 +5180,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 return true;
             }
-            if let Some(ch) = channels.channel(client, candidate.handle) {
-                if channels
+            if let Some(ch) = channels.channel(client, candidate.handle)
+                && channels
                     .group(client, ch.group)
                     .is_some_and(|group| group.context == object.handle)
-                {
-                    return true;
-                }
+            {
+                return true;
             }
         }
         // P2P depends on its registered memory objects.
@@ -5220,8 +5314,75 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             return status::INVALID_STATE;
         };
         if !gpu.is_gv100() {
-            // The bodies below were established for a GV100 only.
-            return status::NOT_SUPPORTED;
+            let [architecture, _, _] = gpu.arch();
+            let ada = crate::gpu::chip_arch::ArchFamily::from_boot42_arch(architecture >> 4)
+                == Some(crate::gpu::chip_arch::ArchFamily::Ada);
+            if !ada || gpu.r620_identity.name().is_none() || gpu.r620_identity.gid().is_none() {
+                return status::NOT_SUPPORTED;
+            }
+            // Only controls backed by PCI probe facts or a running R620
+            // GSP session are shared with Ada. The GV100 engine handlers below
+            // require their own hardware state and stay behind this boundary.
+            match method.id {
+                CMD_VIRTUALIZATION_MODE
+                | CMD_GPU_NAME_STRING
+                | CMD_PCI_INFO
+                | CMD_PCI_INFO_V2
+                | CMD_BINARY_API_108
+                | CMD_INFOROM_BBX_GET_FLUSH_INFO
+                | 0x90e7_0102
+                | 0x0073_0102
+                | 0x0073_0107 => {}
+                CMD_PMGR_PWR_MONITOR_GET_STATUS | ctrl_ext4::CMD_PMGR_A637 => {
+                    return status::NOT_SUPPORTED;
+                }
+                CMD_GPU_GID_INFO if matches!(get(params, 4), 0 | 2) => {}
+                CMD_BUS_INFO => {
+                    return bus_info_v1_values(params, self.nested, |index| match index {
+                        // Type (PCIe), bus, device, and domain. Link metrics require
+                        // separate live PCIe data.
+                        0 | 0xf | 0x10 | 0x2c => bus_info_lookup(entry.gpu_id, index),
+                        _ => None,
+                    });
+                }
+                CMD_ARCH_INFO => {
+                    let (Some(boot42), Some(sub_revision)) = (
+                        gpu.r620_identity.boot42,
+                        gpu.r620_identity.chip_sub_revision,
+                    ) else {
+                        return status::NOT_READY;
+                    };
+                    let boot = crate::gpu::chip_arch::BootId::decode(gpu.boot0, boot42);
+                    put(params, 0, boot.architecture);
+                    put(params, 4, boot.implementation);
+                    put(params, 8, boot.major_rev << 4 | boot.minor_rev);
+                    params[12] = sub_revision;
+                    return status::OK;
+                }
+                CMD_GR_INFO => {
+                    return gr_info_for(&AD107_FLOORSWEEPING, true, params, self.nested);
+                }
+                // No NVLink on a laptop part: nothing enabled, nothing discovered.
+                CMD_NVLINK_STATUS => {
+                    clear(params);
+                    return status::OK;
+                }
+                CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO => {
+                    if params.len() != 264 {
+                        return status::INVALID_PARAM_STRUCT;
+                    }
+                    let count = usize::from(params[1]);
+                    if count > 16 || params[0] >> 4 > 1 {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    if params[0] != 1 {
+                        return status::NOT_SUPPORTED;
+                    }
+                    let (samples, _) = params[8..8 + count * 16].as_chunks_mut::<16>();
+                    return self.os.ada_os_time_samples(entry.gpu_id, samples);
+                }
+                _ => return status::NOT_SUPPORTED,
+            }
         }
         match method.id {
             // One GPU per device: this driver builds no multi-GPU devices.
@@ -5286,6 +5447,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_PCI_INFO => pci_info(gpu, params),
+            CMD_PCI_INFO_V2 => pci_info_v2(gpu, params),
             CMD_PCI_BAR_INFO => match &gpu.bars {
                 Some(bars) => pci_bar_info(bars, params),
                 None => status::NOT_SUPPORTED,
@@ -5982,9 +6144,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // No entries: the flag byte, the entry count and the trailing byte are cleared.
             CMD_BINARY_API_108 => {
-                params[0] = 0;
-                put(params, 0x84, 0);
-                params[0x3d8] = 0;
+                if params.len() > 0x3d8 {
+                    params[0] = 0;
+                    put(params, 0x84, 0);
+                    params[0x3d8] = 0;
+                }
                 status::OK
             }
             CMD_CLASS_LIST => match gpu.class_stage() {

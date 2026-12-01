@@ -89,7 +89,7 @@ pub fn gsp_abi() -> GspAbiVersion {
     unsafe { *ptr::addr_of!(GSP_ABI) }
 }
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_firmware_request(
         pci: *mut c_void,
         name: *const u8,

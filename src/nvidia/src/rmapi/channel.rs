@@ -2483,14 +2483,15 @@ impl<A: RmAlloc> Table<A> {
 
         // 1. Disable all channels in the faulting TSG and remove them from the runlist.
         for idx in 0..self.channels.len() {
-            if let Some(ch) = self.channels[idx].as_mut() {
-                if ch.client == client && ch.group == group_handle {
-                    let chid = ch.id;
-                    ch.enabled = false;
-                    ch.on_runlist = false;
-                    ch.disables = ch.disables.saturating_add(1);
-                    let _ = engine.disable(gpu, chid);
-                }
+            if let Some(ch) = self.channels[idx].as_mut()
+                && ch.client == client
+                && ch.group == group_handle
+            {
+                let chid = ch.id;
+                ch.enabled = false;
+                ch.on_runlist = false;
+                ch.disables = ch.disables.saturating_add(1);
+                let _ = engine.disable(gpu, chid);
             }
         }
 
@@ -2498,12 +2499,13 @@ impl<A: RmAlloc> Table<A> {
         //    and rebuild the runlist excluding it.
         let _ = engine.preempt_group(gpu, group_id, true, None);
         for idx in 0..self.channels.len() {
-            if let Some(ch) = self.channels[idx].as_mut() {
-                if ch.client == client && ch.group == group_handle {
-                    let chid = ch.id;
-                    ch.bound = false;
-                    let _ = engine.unbind(gpu, chid);
-                }
+            if let Some(ch) = self.channels[idx].as_mut()
+                && ch.client == client
+                && ch.group == group_handle
+            {
+                let chid = ch.id;
+                ch.bound = false;
+                let _ = engine.unbind(gpu, chid);
             }
         }
         let _ = self.submit_runlist(engine, gpu, runlist);
@@ -2879,14 +2881,14 @@ impl<A: RmAlloc> Table<A> {
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
             });
-            if engine.engine_runlist(gpu, ENGINE_GR0) == Some(runlist) {
-                if let Some(group_id) = group_id {
-                    self.for_each_member_in_order(client, group_handle, count, |member| {
-                        if member.id != id && member.enabled {
-                            engine.gr_clear_sibling(gpu, group_id, member.instance);
-                        }
-                    });
-                }
+            if engine.engine_runlist(gpu, ENGINE_GR0) == Some(runlist)
+                && let Some(group_id) = group_id
+            {
+                self.for_each_member_in_order(client, group_handle, count, |member| {
+                    if member.id != id && member.enabled {
+                        engine.gr_clear_sibling(gpu, group_id, member.instance);
+                    }
+                });
             }
         }
         // `_nv028129rm`: the release check.
@@ -2950,10 +2952,10 @@ impl<A: RmAlloc> Table<A> {
         engine.instance_free(channel.gpu, channel.id, channel.instance);
         self.channels[index] = None;
         // kchangrpRemoveChannel: an empty group has no runlist.
-        if self.member_count(client, channel.group) == 0 {
-            if let Some(group) = self.group_mut(client, channel.group) {
-                group.runlist_assigned = false;
-            }
+        if self.member_count(client, channel.group) == 0
+            && let Some(group) = self.group_mut(client, channel.group)
+        {
+            group.runlist_assigned = false;
         }
     }
 

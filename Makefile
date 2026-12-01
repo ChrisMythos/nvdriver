@@ -41,7 +41,7 @@ test:
 native-hello: $(ROOT)/target/hardware-hello/native-hello $(ROOT)/target/hardware-hello/native_hello.sm70.cubin
 $(ROOT)/target/hardware-hello/native-hello: $(ROOT)/tests/hardware/native_hello.rs
 	@mkdir -p $(dir $@)
-	cd $(ROOT) && $(RUSTC) --edition 2021 -D warnings $< -o $@
+	cd $(ROOT) && $(RUSTC) --edition 2024 -D warnings $< -o $@
 $(ROOT)/target/hardware-hello/native_hello.sm70.cubin: $(ROOT)/tests/hardware/native_hello.cu
 	@mkdir -p $(dir $@)
 	nvcc --cubin -arch=sm_70 $< -o $@

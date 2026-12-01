@@ -118,11 +118,11 @@ pub fn configure<B: LoadIo>(
     }
     let enabled = !s.l1ss.bif_95f;
     let mut learned = false;
-    if p.gpu_2457 {
-        if let Some(control) = upstream_control(io, &p.upstream, p.runtime_variant)? {
-            s.l1ss.capabilities = (control & 15) as u8;
-            learned = s.l1ss.capabilities != 0;
-        }
+    if p.gpu_2457
+        && let Some(control) = upstream_control(io, &p.upstream, p.runtime_variant)?
+    {
+        s.l1ss.capabilities = (control & 15) as u8;
+        learned = s.l1ss.capabilities != 0;
     }
     if !learned {
         if !p.gpu_4de6 || !p.power.gpu_94c || !s.bif_981 {

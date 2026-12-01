@@ -50,7 +50,7 @@ use nv_rs_core::{
     },
 };
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
     fn nv_rs_pci_bar2_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -732,7 +732,6 @@ pub(crate) fn run_runtime_hold(
                 pci,
                 main_ctx_size,
                 mapped.unwrap_or(0),
-                computed.usable,
                 nvlink_ready,
                 golden,
             );

@@ -37,6 +37,7 @@ pub const RM_CONTROL_IOCTL: u32 = 0xc020462a;
 pub const RM_ALLOC_IOCTL: u32 = 0xc030462b;
 pub const RM_FREE_IOCTL: u32 = 0xc0104629;
 pub const DRIVER_VERSION: &[u8] = b"580.178.04";
+pub const R620_DRIVER_VERSION_Z: &[u8; 10] = b"620.73.04\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]

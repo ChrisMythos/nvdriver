@@ -17,11 +17,13 @@ use std::{boxed::Box, string::String, vec, vec::Vec};
 type Extent = (char, u32, u32);
 
 fn push(list: &mut Vec<Extent>, kind: char, offset: u32, bytes: u32) {
-    if let Some(last) = list.last_mut() {
-        if matches!(kind, 'c' | 's') && last.0 == kind && last.1 + last.2 == offset {
-            last.2 += bytes;
-            return;
-        }
+    if let Some(last) = list.last_mut()
+        && matches!(kind, 'c' | 's')
+        && last.0 == kind
+        && last.1 + last.2 == offset
+    {
+        last.2 += bytes;
+        return;
     }
     list.push((kind, offset, bytes));
 }

@@ -33,6 +33,7 @@ use nv_rs_abi::NvStatus;
 
 pub const CLASS_VIDEO: u32 = 0x40;
 pub const CLASS_SYSTEM: u32 = 0x3e;
+pub const CLASS_USER_SHARED_DATA: u32 = 0xde;
 pub const CLASS_VIRTUAL: u32 = 0x50a0;
 pub const CLASS_OS_DESCRIPTOR: u32 = 0x71;
 /// 0xc361 `VOLTA_USERMODE_A`: BAR0+0x810000 (64 KiB write-only doorbell region; `_nv059710rm`).
@@ -426,10 +427,10 @@ fn free_blocks_sorted<R>(
             if extent.last < cursor || extent.base > last {
                 continue;
             }
-            if extent.base > cursor {
-                if let Some(result) = visit(cursor, extent.base - 1) {
-                    return Some(result);
-                }
+            if extent.base > cursor
+                && let Some(result) = visit(cursor, extent.base - 1)
+            {
+                return Some(result);
             }
             if extent.last >= last {
                 return None;
@@ -447,10 +448,10 @@ fn free_blocks_sorted<R>(
         if extent.base > cursor || extent.last < first {
             continue;
         }
-        if extent.last < cursor {
-            if let Some(result) = visit(extent.last + 1, cursor) {
-                return Some(result);
-            }
+        if extent.last < cursor
+            && let Some(result) = visit(extent.last + 1, cursor)
+        {
+            return Some(result);
         }
         if extent.base <= first {
             return None;
@@ -498,10 +499,10 @@ fn free_blocks<R>(
                     };
                 }
                 Some(extent) => {
-                    if extent.base > cursor {
-                        if let Some(result) = visit(cursor, extent.base - 1) {
-                            return Some(result);
-                        }
+                    if extent.base > cursor
+                        && let Some(result) = visit(cursor, extent.base - 1)
+                    {
+                        return Some(result);
                     }
                     if extent.last >= last {
                         return None;
@@ -533,10 +534,10 @@ fn free_blocks<R>(
                 };
             }
             Some(extent) => {
-                if extent.last < cursor {
-                    if let Some(result) = visit(extent.last + 1, cursor) {
-                        return Some(result);
-                    }
+                if extent.last < cursor
+                    && let Some(result) = visit(extent.last + 1, cursor)
+                {
+                    return Some(result);
                 }
                 if extent.base <= first {
                     return None;
@@ -1186,6 +1187,11 @@ pub struct MappingContext {
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
+    /// Pairs of CPU wall-clock microseconds and GPU nanoseconds, in wire order.
+    fn ada_os_time_samples(&mut self, _gpu: u32, _samples: &mut [[u8; 16]]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
     /// `nv_alloc_pages` of `count` 4 KiB pages in granules of `page` bytes (zeroed,
     /// encrypted as the host is; `node` is a NUMA node or -1).
     fn alloc_pages(
@@ -1197,6 +1203,11 @@ pub trait OsMemory {
         cache: u32,
         node: i32,
     ) -> Result<OsToken, NvStatus>;
+    /// The page GSP-RM fills with RM_USER_SHARED_DATA, shared by every object of the class.
+    /// Each call returns one use of the same allocation.
+    fn shared_pages(&mut self, _gpu: u32) -> Result<OsToken, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
     /// `nv_free_pages`.
     fn free_pages(&mut self, gpu: u32, pages: OsToken, count: u64, contiguous: bool, cache: u32);
     /// `nv_alloc_kernel_mapping` of `size` bytes from the start of the allocation.
@@ -1444,15 +1455,15 @@ impl<A: RmAlloc> Table<A> {
     ) -> Result<Video, NvStatus> {
         self.scratch.clear();
         for object in self.objects.iter().flatten() {
-            if let Backing::Video { offset, bytes, .. } = object.backing {
-                if object.gpu == gpu {
-                    let ext = Extent {
-                        base: offset,
-                        last: offset + (bytes - 1),
-                    };
-                    if !self.scratch.try_push(ext) {
-                        return Err(status::INSUFFICIENT_RESOURCES);
-                    }
+            if let Backing::Video { offset, bytes, .. } = object.backing
+                && object.gpu == gpu
+            {
+                let ext = Extent {
+                    base: offset,
+                    last: offset + (bytes - 1),
+                };
+                if !self.scratch.try_push(ext) {
+                    return Err(status::INSUFFICIENT_RESOURCES);
                 }
             }
         }
@@ -1473,10 +1484,11 @@ impl<A: RmAlloc> Table<A> {
                 space: owner,
                 range: Some(ext),
             } = object.backing
+                && object.client == client
+                && owner == space
+                && !self.scratch.try_push(ext)
             {
-                if object.client == client && owner == space && !self.scratch.try_push(ext) {
-                    return Err(status::INSUFFICIENT_RESOURCES);
-                }
+                return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
@@ -1622,11 +1634,12 @@ impl<A: RmAlloc> Table<A> {
     /// Removes the mappings of an object that is going away, handing each to `ended`.
     pub fn drop_mappings(&mut self, client: u32, memory: u32, mut ended: impl FnMut(&Mapping)) {
         for slot in self.mappings.iter_mut() {
-            if let Some(mapping) = slot {
-                if mapping.client == client && mapping.memory == memory {
-                    ended(mapping);
-                    *slot = None;
-                }
+            if let Some(mapping) = slot
+                && mapping.client == client
+                && mapping.memory == memory
+            {
+                ended(mapping);
+                *slot = None;
             }
         }
     }

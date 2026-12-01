@@ -78,11 +78,11 @@ impl DrmKmsManager {
             return NvStatus(0x1f);
         }
         for slot in self.objects.iter_mut() {
-            if let Some(obj) = slot.as_mut() {
-                if obj.handle == handle {
-                    obj.prime_fd = Some(fd);
-                    return NvStatus::OK;
-                }
+            if let Some(obj) = slot.as_mut()
+                && obj.handle == handle
+            {
+                obj.prime_fd = Some(fd);
+                return NvStatus::OK;
             }
         }
         NvStatus(0x57)
@@ -166,11 +166,11 @@ impl PeermemRegistry {
     /// Releases a registered RDMA peer-memory region.
     pub fn put_pages(&mut self, ticket: u64) -> NvStatus {
         for slot in self.registrations.iter_mut() {
-            if let Some(reg) = *slot {
-                if reg.ticket == ticket {
-                    *slot = None;
-                    return NvStatus::OK;
-                }
+            if let Some(reg) = *slot
+                && reg.ticket == ticket
+            {
+                *slot = None;
+                return NvStatus::OK;
             }
         }
         NvStatus(0x57)

@@ -1229,7 +1229,7 @@ pub static RESOURCES: [ResourceDescriptor; 279] = [
         class: 0xde,
         internal_class: 0x5e7d1f,
         parameter_size: 8,
-        required: true,
+        required: false, // the 620 NVML allocates it without parameters
         multi_instance: true,
         any_parent: false,
         flags: 0x1210c,

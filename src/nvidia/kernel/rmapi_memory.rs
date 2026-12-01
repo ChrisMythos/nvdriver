@@ -1,7 +1,7 @@
 //! Operating-system side of the RM API memory objects on the driver's own nodes
 //! (`rmapi::memory::OsMemory`), backed by `kernel-open/nvidia/rmapi_node.c`.
 //!
-//! No hardware is touched: pages come from the kernel's page allocator and are mapped into
+//! Page allocations come from the kernel's page allocator and are mapped into
 //! the CPU's address spaces only. What the original additionally does for the GPU (DMA/IOMMU
 //! mapping of pages, page-table memory, BAR1 mappings, the cache flush registers) is
 //! answered NOT_SUPPORTED or is a no-op here; each method says which.
@@ -12,7 +12,7 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
 
-extern "C" {
+unsafe extern "C" {
     fn nv_rs_rmapi_os_alloc_pages(
         count: u64,
         page: u64,

@@ -567,10 +567,10 @@ fn bootstrap_os<S: Io>(
         falcon.byte_3a3 = false;
     }
     // _nv037825rm on the interface's base object, when it has one.
-    if let Some(status) = service_status {
-        if status != NvStatus::OK {
-            return Ok(status);
-        }
+    if let Some(status) = service_status
+        && status != NvStatus::OK
+    {
+        return Ok(status);
     }
     let base = falcon.falcon.base;
     io.delay_us(1)?;

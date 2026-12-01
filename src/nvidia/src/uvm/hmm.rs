@@ -79,13 +79,13 @@ impl HmmContext {
         };
 
         for slot in self.blocks.iter_mut() {
-            if let Some(blk) = slot.as_mut() {
-                if blk.va_base == va_base {
-                    blk.residency = target;
-                    blk.mmu_notifier_seq = seq;
-                    blk.dirty = !read_only;
-                    return Ok(seq);
-                }
+            if let Some(blk) = slot.as_mut()
+                && blk.va_base == va_base
+            {
+                blk.residency = target;
+                blk.mmu_notifier_seq = seq;
+                blk.dirty = !read_only;
+                return Ok(seq);
             }
         }
         for slot in self.blocks.iter_mut() {

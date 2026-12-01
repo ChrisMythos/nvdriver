@@ -548,14 +548,14 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
             });
         }
         for i in 0..N {
-            if let Some(pin) = pins.pins[i].take() {
-                if let Err(e) = self.dma.unpin(pin) {
-                    pins.pins[i] = Some(e.pin);
-                    return Err(PinFailure {
-                        error: Error::Dma(e.error),
-                        pins,
-                    });
-                }
+            if let Some(pin) = pins.pins[i].take()
+                && let Err(e) = self.dma.unpin(pin)
+            {
+                pins.pins[i] = Some(e.pin);
+                return Err(PinFailure {
+                    error: Error::Dma(e.error),
+                    pins,
+                });
             }
         }
         self.state = State::Editable;

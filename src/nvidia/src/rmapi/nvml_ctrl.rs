@@ -146,29 +146,29 @@ pub fn gpu_oem_board_info_from_inforom(
     if st != status::OK {
         return st;
     }
-    if let Some(ir) = inforom {
-        if let Some(obd) = ir.obd {
-            put(params, 0x00, obd.build_date);
-            if obd.marketing_name[0] != 0 {
-                let mut i = 0usize;
-                while i < 24 {
-                    params[0x04 + i] = obd.marketing_name[i];
-                    i += 1;
-                }
+    if let Some(ir) = inforom
+        && let Some(obd) = ir.obd
+    {
+        put(params, 0x00, obd.build_date);
+        if obd.marketing_name[0] != 0 {
+            let mut i = 0usize;
+            while i < 24 {
+                params[0x04 + i] = obd.marketing_name[i];
+                i += 1;
             }
-            if obd.serial_number[0] != 0 {
-                let mut i = 0usize;
-                while i < 16 {
-                    params[0x1c + i] = obd.serial_number[i];
-                    i += 1;
-                }
+        }
+        if obd.serial_number[0] != 0 {
+            let mut i = 0usize;
+            while i < 16 {
+                params[0x1c + i] = obd.serial_number[i];
+                i += 1;
             }
-            if obd.part_number[0] != 0 {
-                let mut i = 0usize;
-                while i < 20 {
-                    params[0x44 + i] = obd.part_number[i];
-                    i += 1;
-                }
+        }
+        if obd.part_number[0] != 0 {
+            let mut i = 0usize;
+            while i < 20 {
+                params[0x44 + i] = obd.part_number[i];
+                i += 1;
             }
         }
     }

@@ -338,11 +338,11 @@ impl UvmInterfaceRegistry {
 
     /// Registers a probed GPU in the RM table so UVM can discover it by UUID.
     pub fn add_probed_gpu(&mut self, desc: UvmGpuDescriptor) -> Result<usize, NvStatus> {
-        if let Some(idx) = self.find_gpu_index(&desc.uuid) {
-            if let Some(slot) = self.gpus[idx].as_mut() {
-                slot.desc = desc;
-                return Ok(idx);
-            }
+        if let Some(idx) = self.find_gpu_index(&desc.uuid)
+            && let Some(slot) = self.gpus[idx].as_mut()
+        {
+            slot.desc = desc;
+            return Ok(idx);
         }
         for (idx, slot) in self.gpus.iter_mut().enumerate() {
             if slot.is_none() {
@@ -359,10 +359,10 @@ impl UvmInterfaceRegistry {
 
     fn find_gpu_index(&self, uuid: &[u8; 16]) -> Option<usize> {
         for (idx, slot) in self.gpus.iter().enumerate() {
-            if let Some(g) = slot {
-                if &g.desc.uuid == uuid {
-                    return Some(idx);
-                }
+            if let Some(g) = slot
+                && &g.desc.uuid == uuid
+            {
+                return Some(idx);
             }
         }
         None
@@ -403,10 +403,10 @@ impl UvmInterfaceRegistry {
 
     /// `nvUvmInterfaceUnregisterGpu` (`nv_uvm_interface.c:189-196`).
     pub fn unregister_gpu(&mut self, uuid: &[u8; 16]) {
-        if let Some(idx) = self.find_gpu_index(uuid) {
-            if let Some(gpu) = self.gpus[idx].as_mut() {
-                gpu.refcount = gpu.refcount.saturating_sub(1);
-            }
+        if let Some(idx) = self.find_gpu_index(uuid)
+            && let Some(gpu) = self.gpus[idx].as_mut()
+        {
+            gpu.refcount = gpu.refcount.saturating_sub(1);
         }
     }
 
@@ -495,10 +495,10 @@ impl UvmInterfaceRegistry {
             }
         }
         for idx in 0..MAX_UVM_ADDRESS_SPACES {
-            if let Some(vas) = self.address_spaces[idx] {
-                if vas.device_handle == device {
-                    let _ = self.address_space_destroy(vas.handle);
-                }
+            if let Some(vas) = self.address_spaces[idx]
+                && vas.device_handle == device
+            {
+                let _ = self.address_space_destroy(vas.handle);
             }
         }
     }
@@ -736,15 +736,15 @@ impl UvmInterfaceRegistry {
         }
         // Cascade-destroy TSGs and channels belonging to this VA space.
         for tsg in self.tsgs.iter_mut() {
-            if let Some(t) = *tsg {
-                if t.va_space_handle == va_space {
-                    for ch in self.channels.iter_mut() {
-                        if ch.is_some_and(|c| c.tsg_handle == t.handle) {
-                            *ch = None;
-                        }
+            if let Some(t) = *tsg
+                && t.va_space_handle == va_space
+            {
+                for ch in self.channels.iter_mut() {
+                    if ch.is_some_and(|c| c.tsg_handle == t.handle) {
+                        *ch = None;
                     }
-                    *tsg = None;
                 }
+                *tsg = None;
             }
         }
         NvStatus::OK
@@ -1703,17 +1703,17 @@ impl UvmInterfaceRegistry {
         hw_userd_phys: u64,
     ) -> Option<u16> {
         for (idx, slot) in self.channels.iter_mut().enumerate() {
-            if let Some(c) = slot.as_mut() {
-                if c.handle == channel {
-                    let hw_chid = (64 + idx) as u16;
-                    c.hw_gpu_id = gpu_id;
-                    c.hw_runlist = runlist;
-                    c.hw_tsg_id = hw_tsg_id;
-                    c.hw_chid = hw_chid;
-                    c.hw_inst_phys = hw_inst_phys;
-                    c.hw_userd_phys = hw_userd_phys;
-                    return Some(hw_chid);
-                }
+            if let Some(c) = slot.as_mut()
+                && c.handle == channel
+            {
+                let hw_chid = (64 + idx) as u16;
+                c.hw_gpu_id = gpu_id;
+                c.hw_runlist = runlist;
+                c.hw_tsg_id = hw_tsg_id;
+                c.hw_chid = hw_chid;
+                c.hw_inst_phys = hw_inst_phys;
+                c.hw_userd_phys = hw_userd_phys;
+                return Some(hw_chid);
             }
         }
         None

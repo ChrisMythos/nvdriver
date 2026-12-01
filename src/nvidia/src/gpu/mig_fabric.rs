@@ -108,15 +108,15 @@ impl MigManager {
     /// Destroys a MIG GPU Instance and frees its slices.
     pub fn destroy_gpu_instance(&mut self, swizz_id: u8) -> NvStatus {
         for entry in self.instances.iter_mut() {
-            if let Some(gi) = *entry {
-                if gi.swizz_id == swizz_id {
-                    if gi.active_ci_mask != 0 {
-                        return NvStatus(0x59); // NV_ERR_STATE_IN_USE
-                    }
-                    self.used_slice_mask &= !gi.slice_mask;
-                    *entry = None;
-                    return NvStatus::OK;
+            if let Some(gi) = *entry
+                && gi.swizz_id == swizz_id
+            {
+                if gi.active_ci_mask != 0 {
+                    return NvStatus(0x59); // NV_ERR_STATE_IN_USE
                 }
+                self.used_slice_mask &= !gi.slice_mask;
+                *entry = None;
+                return NvStatus::OK;
             }
         }
         NvStatus(0x57) // NV_ERR_OBJECT_NOT_FOUND
@@ -128,15 +128,15 @@ impl MigManager {
             return NvStatus(0x1f);
         }
         for entry in self.instances.iter_mut() {
-            if let Some(gi) = entry.as_mut() {
-                if gi.swizz_id == swizz_id {
-                    let bit = 1u8 << ci_id;
-                    if (gi.active_ci_mask & bit) != 0 {
-                        return NvStatus(0x59);
-                    }
-                    gi.active_ci_mask |= bit;
-                    return NvStatus::OK;
+            if let Some(gi) = entry.as_mut()
+                && gi.swizz_id == swizz_id
+            {
+                let bit = 1u8 << ci_id;
+                if (gi.active_ci_mask & bit) != 0 {
+                    return NvStatus(0x59);
                 }
+                gi.active_ci_mask |= bit;
+                return NvStatus::OK;
             }
         }
         NvStatus(0x57)

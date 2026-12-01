@@ -153,10 +153,10 @@ pub fn i2c_read_reg16_be<R: RegisterIo, D: FnMut(u32)>(
 
     wait_idle(regs, cntl_reg, &mut delay_us)?;
     // Clear PMU override bit (bit 2) so HW I2C controller owns the bus (`_nv036630rm`).
-    if let Ok(ovr) = regs.read32(ovr_reg) {
-        if (ovr & 0x04) != 0 {
-            let _ = regs.write32(ovr_reg, ovr & !0x04);
-        }
+    if let Ok(ovr) = regs.read32(ovr_reg)
+        && (ovr & 0x04) != 0
+    {
+        let _ = regs.write32(ovr_reg, ovr & !0x04);
     }
 
     let addr_val = (u32::from(addr_7bit) & ADDR_DAB_MASK) | (u32::from(reg) << ADDR_RAB_SHIFT);

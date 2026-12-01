@@ -1518,7 +1518,12 @@ fn nvml_client_escapes_and_rm_controls() {
     let ctrl = |node: &mut Node, cmd: u32, buf: &mut [u8]| -> u32 {
         let mut req = [0u8; 0x20];
         req[0..4].copy_from_slice(&h_client.to_le_bytes());
-        req[4..8].copy_from_slice(&h_sub.to_le_bytes());
+        let object = if cmd == CMD_VIRTUALIZATION_MODE {
+            h_dev
+        } else {
+            h_sub
+        };
+        req[4..8].copy_from_slice(&object.to_le_bytes());
         req[8..12].copy_from_slice(&cmd.to_le_bytes());
         req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
         req[24..28].copy_from_slice(&(buf.len() as u32).to_le_bytes());
@@ -1533,6 +1538,83 @@ fn nvml_client_escapes_and_rm_controls() {
         buf.copy_from_slice(&vec);
         word(&top, 28)
     };
+    let firmware_gid = [0xa5; 16];
+    node.gpus
+        .facts_mut(gpu_id)
+        .unwrap()
+        .r620_identity
+        .set_static_info(&crate::gpu::gsp_info::R620StaticInfo {
+            gpu_name: Some(b"NVIDIA GeForce RTX 4060"),
+            gpu_gid_sha1: Some(firmware_gid),
+            ..Default::default()
+        });
+    let mut name = [0; 132];
+    assert_eq!(ctrl(&mut node, CMD_GPU_NAME_STRING, &mut name), 0);
+    assert_eq!(&name[4..28], b"NVIDIA GeForce RTX 4060\0");
+    let mut r620_name = [0xa5; R620_GPU_NAME_PARAMS_SIZE as usize];
+    assert_eq!(ctrl(&mut node, CMD_GPU_NAME_STRING, &mut r620_name), 0);
+    assert_eq!(&r620_name[..4], &[0xa5; 4]);
+    assert_eq!(&r620_name[4..28], b"NVIDIA GeForce RTX 4060\0");
+    assert!(r620_name[28..].iter().all(|&byte| byte == 0));
+    let mut truncated_name = [0; R620_GPU_NAME_PARAMS_SIZE as usize - 1];
+    assert_eq!(
+        ctrl(&mut node, CMD_GPU_NAME_STRING, &mut truncated_name),
+        status::INVALID_ARGUMENT.0
+    );
+    let mut gid = [0; 268];
+    gid[4..8].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(ctrl(&mut node, CMD_GPU_GID_INFO, &mut gid), 0);
+    assert_eq!(&gid[12..28], &firmware_gid);
+    assert_eq!(node.gpus.find_by_uuid(&firmware_gid), Some((0, gpu_id)));
+
+    let mut pci_v2 = [0; 28];
+    assert_eq!(
+        ctrl(&mut node, CMD_PCI_INFO_V2, &mut pci_v2),
+        status::NOT_SUPPORTED.0
+    );
+    node.gpus.facts_mut(gpu_id).unwrap().pci_class = Some(0x03_02_01);
+    assert_eq!(ctrl(&mut node, CMD_PCI_INFO_V2, &mut pci_v2), 0);
+    assert_eq!(
+        [0, 4, 8, 12, 16, 20, 24].map(|offset| word(&pci_v2, offset)),
+        [0x1db5_10de, 0x1249_10de, 0xa1, 0x1db5, 1, 2, 3]
+    );
+    let mut pci_v1 = [0; 16];
+    assert_eq!(ctrl(&mut node, CMD_PCI_INFO, &mut pci_v1), 0);
+    assert_eq!(pci_v1, pci_v2[..16]);
+
+    let original_boot0 = node.gpus.facts_mut(gpu_id).unwrap().boot0;
+    node.gpus.facts_mut(gpu_id).unwrap().boot0 = 0x1970_00a1;
+    let mut mode = [0xa5; 8];
+    assert_eq!(ctrl(&mut node, CMD_VIRTUALIZATION_MODE, &mut mode), 0);
+    assert_eq!(word(&mode, 0), 0);
+    assert_eq!(ctrl(&mut node, CMD_GPU_NAME_STRING, &mut r620_name), 0);
+    assert_eq!(&r620_name[4..28], b"NVIDIA GeForce RTX 4060\0");
+    assert_eq!(ctrl(&mut node, CMD_GPU_GID_INFO, &mut gid), 0);
+    assert_eq!(&gid[12..28], &firmware_gid);
+    gid[4..8].fill(0);
+    assert_eq!(ctrl(&mut node, CMD_GPU_GID_INFO, &mut gid), 0);
+    assert_eq!(&gid[12..53], b"GPU-a5a5a5a5-a5a5-a5a5-a5a5-a5a5a5a5a5a5\0");
+    assert_eq!(ctrl(&mut node, CMD_PCI_INFO_V2, &mut pci_v2), 0);
+    let mut arch = [0xa5; 16];
+    assert_eq!(
+        ctrl(&mut node, CMD_ARCH_INFO, &mut arch),
+        status::NOT_READY.0
+    );
+    let identity = &mut node.gpus.facts_mut(gpu_id).unwrap().r620_identity;
+    identity.boot42 = Some(0x1971_2000);
+    identity.chip_sub_revision = Some(3);
+    assert_eq!(ctrl(&mut node, CMD_ARCH_INFO, &mut arch), 0);
+    assert_eq!(
+        [0, 4, 8].map(|offset| word(&arch, offset)),
+        [0x190, 7, 0x12]
+    );
+    assert_eq!(&arch[12..], &[3, 0xa5, 0xa5, 0xa5]);
+    let mut ada_perr = [0; 76];
+    assert_eq!(
+        ctrl(&mut node, CMD_BUS_GET_PCIE_ERROR_COUNTERS, &mut ada_perr),
+        status::NOT_SUPPORTED.0
+    );
+    node.gpus.facts_mut(gpu_id).unwrap().boot0 = original_boot0;
 
     // 0x208001b2 live GPU -> OK + 0 (NONE)
     let mut rec = [0xa5u8; 4];
@@ -2735,6 +2817,18 @@ fn ctrl_ext7_and_ext8_rea_verified_handlers() {
 }
 
 #[test]
+fn ad107_headless_display_queries_succeed_with_zero_masks() {
+    use crate::rmapi::{ctrl_ext9, status};
+
+    for cmd in [ctrl_ext9::CMD_DISP73_0102, ctrl_ext9::CMD_DISP73_0107] {
+        let mut params = [0xAAu8; 12];
+        params[..4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(ctrl_ext9::dispatch(cmd, &mut params), Some(status::OK));
+        assert_eq!(&params[4..12], &[0; 8]);
+    }
+}
+
+#[test]
 fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
     use crate::rmapi::{client, control_table, ctrl_ext10, ctrl_ext9, gpu};
     use std::collections::BTreeSet;
@@ -2819,6 +2913,13 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
         ctrl_ext9::dispatch(ctrl_ext9::CMD_DISP73_0102, &mut b0102),
         Some(status::INVALID_ARGUMENT)
     );
+    let mut b0107 = [0xAAu8; 12];
+    b0107[..4].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext9::dispatch(ctrl_ext9::CMD_DISP73_0107, &mut b0107),
+        Some(status::OK)
+    );
+    assert_eq!(&b0107[4..12], &[0; 8]);
 
     // 3. ctrl_ext10 Remaining Class controls REA-verified handlers
     let mut b2082 = 0xDEAD_BEEFu32.to_le_bytes();
@@ -2858,4 +2959,17 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
     // 4. Unknown command returns None
     assert_eq!(ctrl_ext9::dispatch(0xDEAD_BEEF, &mut []), None);
     assert_eq!(ctrl_ext10::dispatch(0xDEAD_BEEF, &mut []), None);
+}
+
+#[test]
+fn info_v2_short_buffers_are_rejected_without_panic() {
+    for len in [0usize, 1, 3, 4, 11] {
+        let mut storage = [0u8; 12];
+        let buffer = &mut storage[..len];
+        if len >= 4 {
+            buffer[0..4].copy_from_slice(&1u32.to_le_bytes());
+        }
+        assert_eq!(gpu_info_v2(buffer), status::INVALID_ARGUMENT);
+        assert_eq!(bus_info_v2(0, buffer), status::INVALID_ARGUMENT);
+    }
 }

@@ -250,7 +250,11 @@ impl GpuTable {
         self.gpus
             .iter()
             .flatten()
-            .find(|gpu| gpu.facts.as_ref().is_some_and(|f| &f.uuid == uuid))
+            .find(|gpu| {
+                gpu.facts
+                    .as_ref()
+                    .is_some_and(|f| &f.reported_uuid() == uuid)
+            })
             .map(|gpu| (gpu.card.minor_number, gpu.card.gpu_id))
     }
     /// PCI BAR0 physical base address of a GPU, if present and non-zero.

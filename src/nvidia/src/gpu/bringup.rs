@@ -173,10 +173,10 @@ mod tests {
             if self.unavailable == Some(d) {
                 return Err(NvStatus::NOT_SUPPORTED);
             }
-            if let Some((n, s)) = self.fail {
-                if n == d {
-                    return Ok(ExecutedStatus::completed(s));
-                }
+            if let Some((n, s)) = self.fail
+                && n == d
+            {
+                return Ok(ExecutedStatus::completed(s));
             }
             Ok(ExecutedStatus::completed(NvStatus::OK))
         }
@@ -186,10 +186,10 @@ mod tests {
             if self.unavailable == Some(d) {
                 return Err(NvStatus::NOT_SUPPORTED);
             }
-            if let Some((n, s)) = self.fail {
-                if n == d {
-                    return Ok(ExecutedStatus::completed(s));
-                }
+            if let Some((n, s)) = self.fail
+                && n == d
+            {
+                return Ok(ExecutedStatus::completed(s));
             }
             Ok(ExecutedStatus::completed(NvStatus::OK))
         }

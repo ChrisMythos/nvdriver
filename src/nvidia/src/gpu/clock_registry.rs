@@ -1403,7 +1403,7 @@ mod tests {
         }
     }
     macro_rules! with_factory {
-        ($source:expr,$frames:expr,$factory:ident,$body:block) => {{
+        ($source:expr_2021,$frames:expr_2021,$factory:ident,$body:block) => {{
             let mut data = $source;
             let mut objects = vec![None; 1100];
             let mut nodes = vec![None; 300];

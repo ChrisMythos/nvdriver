@@ -7,6 +7,7 @@ mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
 cp "${BUSYBOX:-/usr/bin/busybox}" "$FS/bin/busybox"
 cp "$ROOT/target/vm-module/nv_rs_edu_test.ko" "$FS/test.ko"
 cp "$ROOT/target/vm-module/rmapi_user_test" "$FS/rmapi_test"
+KERNEL_RELEASE=$(uname -r)
 # Kernel image: NV_RS_VMLINUZ if set, else the copy next to the modules (Arch family,
 # world-readable), else /boot/vmlinuz-<release> (Debian/Ubuntu/Fedora, root-only on some).
 if [ -n "${NV_RS_VMLINUZ:-}" ]; then cat "$NV_RS_VMLINUZ" > "$OUT/vmlinuz"

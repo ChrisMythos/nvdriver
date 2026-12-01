@@ -153,10 +153,10 @@ impl Fixture {
             if *byte != 0 && start.is_none() {
                 start = Some(offset);
             }
-            if *byte == 0 {
-                if let Some(begin) = start.take() {
-                    runs.push((begin, offset));
-                }
+            if *byte == 0
+                && let Some(begin) = start.take()
+            {
+                runs.push((begin, offset));
             }
         }
         if let Some(begin) = start {
@@ -969,20 +969,20 @@ fn compare_original_channel() {
                         .collect();
                     problems.push(context(format!("parameter words {words:?}")));
                 }
-                if let Some(expected) = freed {
-                    if node.classes.destroyed != expected {
-                        problems.push(context(format!(
-                            "destroyed {:x?}, the original {:x?}",
-                            node.classes.destroyed, expected
-                        )));
-                    }
+                if let Some(expected) = freed
+                    && node.classes.destroyed != expected
+                {
+                    problems.push(context(format!(
+                        "destroyed {:x?}, the original {:x?}",
+                        node.classes.destroyed, expected
+                    )));
                 }
-                if let Some((_, expected)) = list {
-                    if nested[..expected.len().min(nested.len())] != expected[..] {
-                        problems.push(context(format!(
-                            "channel list {nested:x?}, the original {expected:x?}"
-                        )));
-                    }
+                if let Some((_, expected)) = list
+                    && nested[..expected.len().min(nested.len())] != expected[..]
+                {
+                    problems.push(context(format!(
+                        "channel list {nested:x?}, the original {expected:x?}"
+                    )));
                 }
                 {
                     let fixture = fixture.borrow();

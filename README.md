@@ -84,6 +84,9 @@ make uvm-bridge && python3 tools/check_uvm_symbol_conformance.py
 make modeset-bridge && python3 tools/check_modeset_symbol_conformance.py
 ```
 
+Arch Linux x86_64 release builds and kernel compatibility are documented in
+[Arch Linux packaging](packaging/arch/README.md).
+
 ### Install & Useful Module Options
 Use `./install.sh` (supports Secure Boot MOK signing; on Volta `GV100` / Tesla V100 GPUs it also installs pinned [`volta-forever`](https://github.com/nbald/volta-forever) for CUDA 13 compatibility — pass `SKIP_VOLTA_FOREVER=1` to opt out) or configure `/etc/modprobe.d/nvidia_rs.conf`:
 
