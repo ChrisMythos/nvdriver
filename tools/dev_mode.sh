@@ -7,7 +7,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 RULE=/etc/udev/rules.d/62-nvdriver-dev.rules
-NODES="/sys/class/misc/nvidia-rs-rmapi-ctl /sys/class/misc/nvidia-rs-rmapi-gpu0 /sys/class/misc/nvidia-rs-uvm"
+NODES="/sys/class/misc/nvidia-rs-rmapi-ctl /sys/class/misc/nvidia-rs-rmapi-gpu[0-9]* /sys/class/misc/nvidia-rs-uvm"
 
 case "${1:-status}" in
 on)
@@ -24,7 +24,7 @@ off)
     ;;
 status)
     [ -e "$RULE" ] && echo "development mode: on" || echo "development mode: off"
-    ls -l /dev/nvidia-rs-rmapi-ctl /dev/nvidia-rs-rmapi-gpu0 /dev/nvidia-rs-uvm 2>/dev/null || true
+    ls -l /dev/nvidia-rs-rmapi-ctl /dev/nvidia-rs-rmapi-gpu[0-9]* /dev/nvidia-rs-uvm 2>/dev/null || true
     ;;
 *)
     echo "usage: $0 on|off|status" >&2

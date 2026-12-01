@@ -8,6 +8,7 @@
 # Exit 0 = healthy, 1 = stop all GPU work and report to the user, 2 = usage.
 set -u
 MODE=${1:-pre}
+case "$MODE" in pre|post) ;; *) echo "usage: $0 [pre|post]" >&2; exit 2 ;; esac
 BAD=0
 fail() { echo "FAIL: $*"; BAD=1; }
 warn() { echo "warn: $*"; }
@@ -33,15 +34,18 @@ if [ -x tools/dev_mode.sh ] && ! sh tools/dev_mode.sh status 2>/dev/null | grep 
 fi
 
 if [ "$MODE" = post ]; then
+    # A failed safety check above must not be followed by another GPU open.
+    [ "$BAD" -eq 0 ] || { echo "health ($MODE): FAILED before the probe; no node was opened"; exit 1; }
     [ -e /sys/module/nvidia_rs ] || fail "nvidia_rs is not loaded"
+fi
+if [ "$MODE" = post ] && [ "$BAD" -eq 0 ]; then
     # The sampled probe is the only step that opens a node; a timeout is a stop signal.
-    if ! timeout 30 sudo -n nvidia-smi -L >/tmp/dev_health.smi 2>&1; then
+    SMI=$(mktemp) || exit 1
+    trap 'rm -f "$SMI"' EXIT
+    if ! timeout -k 5 30 sudo -n nvidia-smi -L >"$SMI" 2>&1; then
         fail "nvidia-smi -L failed or timed out (30 s); GSP-RM may be wedged. Do not retry:"
-        cat /tmp/dev_health.smi
-    else
-        cat /tmp/dev_health.smi
     fi
-    rm -f /tmp/dev_health.smi
+    cat "$SMI"
     sudo -n dmesg --level=err,crit,alert,emerg 2>/dev/null | tail -5 | grep -i nvidia_rs && warn "nvidia_rs logged errors above"
 fi
 
