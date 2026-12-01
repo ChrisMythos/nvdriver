@@ -4,9 +4,10 @@
 #   sh tools/dev_reload.sh [path/to/nvidia_rs.ko] [extra module parameters...]
 #
 # Needs development mode (tools/dev_mode.sh on): any process holding a node pins the module.
-# A wedged GSP-RM makes rmmod wait forever; the script then reports it and leaves the
-# rmmod behind. Write 1 to /sys/module/nvidia_rs/parameters/r620_force_retire before
-# retrying only after reading its description.
+# The runtime thread keeps a module reference while a GPU is bound, so the script first
+# unbinds the GPUs from nvidia_rs (the driver's own remove/teardown path) and then rmmods.
+# A wedged GSP-RM makes unbind/rmmod wait forever; the script then reports it and leaves
+# the stuck command behind.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 KO=${1:-kernel-open/nvidia_rs.ko}
@@ -34,6 +35,9 @@ if [ -e /sys/module/nvidia_rs ]; then
         echo "$H"
         exit 1
     fi
+    for d in /sys/bus/pci/drivers/nvidia_rs/0000:*; do
+        [ -e "$d" ] && echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
+    done
     sudo rmmod nvidia_rs &
     RMMOD=$!
     i=0
