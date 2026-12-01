@@ -1,0 +1,53 @@
+#!/bin/sh
+# Replaces the loaded nvidia_rs with a fresh build, without a reboot.
+#
+#   sh tools/dev_reload.sh [path/to/nvidia_rs.ko] [extra module parameters...]
+#
+# Needs development mode (tools/dev_mode.sh on): any process holding a node pins the module.
+# A wedged GSP-RM makes rmmod wait forever; the script then reports it and leaves the
+# rmmod behind. Write 1 to /sys/module/nvidia_rs/parameters/r620_force_retire before
+# retrying only after reading its description.
+set -u
+cd "$(dirname "$0")/.." || exit 2
+KO=${1:-kernel-open/nvidia_rs.ko}
+[ $# -gt 0 ] && shift
+PARAMS="pci_target=* runtime_engines=1 rm_api=620 experimental_r620_ada=1 dyndbg=+p $*"
+STAMP=$(date '+%Y-%m-%d %H:%M:%S')
+
+[ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
+TAINT=$(cat /proc/sys/kernel/tainted)
+[ $((TAINT & 128)) -eq 0 ] || { echo "kernel has oopsed (taint $TAINT): reboot instead"; exit 1; }
+
+holders() {
+    for p in /proc/[0-9]*; do
+        if sudo ls -l "$p/fd" 2>/dev/null | grep -q 'nvidia-rs'; then
+            echo "  ${p#/proc/} $(cat "$p/comm" 2>/dev/null)"
+        fi
+    done
+}
+
+if [ -e /sys/module/nvidia_rs ]; then
+    sudo systemctl stop nvidia-persistenced 2>/dev/null
+    H=$(holders)
+    if [ -n "$H" ]; then
+        echo "these processes hold nvidia_rs nodes; close them first:"
+        echo "$H"
+        exit 1
+    fi
+    sudo rmmod nvidia_rs &
+    RMMOD=$!
+    i=0
+    while kill -0 "$RMMOD" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
+    if kill -0 "$RMMOD" 2>/dev/null; then
+        echo "rmmod nvidia_rs has not returned after 60 s (GSP-RM did not stop)."
+        sudo journalctl -k --no-pager --since "$STAMP" | tail -20
+        exit 1
+    fi
+    [ -e /sys/module/nvidia_rs ] && { echo "nvidia_rs is still loaded"; exit 1; }
+fi
+
+# shellcheck disable=SC2086
+sudo insmod "$KO" $PARAMS || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+sudo udevadm settle
+sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
+ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm 2>&1

@@ -4419,9 +4419,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::INVALID_OBJECT;
         }
         let Some(entry) = self.classes.find(client, handle) else {
-            // Objects owned by GSP-RM (the 0xc461 usermode window) are register windows.
-            put(params, 8, memory::ADDR_SPACE_REGMEM);
-            return status::OK;
+            return status::OBJECT_NOT_FOUND;
         };
         let kind = match entry.kind {
             Kind::Memory => match self

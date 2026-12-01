@@ -152,6 +152,7 @@ pub mod func {
     pub const DUP_OBJECT: u32 = 0x15;
     pub const IDLE_CHANNELS: u32 = 0x16;
     pub const UNLOADING_GUEST_DRIVER: u32 = 0x2f;
+    pub const SET_PAGE_DIRECTORY: u32 = 0x36;
     pub const GET_GSP_STATIC_INFO: u32 = 0x41;
     pub const UPDATE_BAR_PDE: u32 = 0x46;
     pub const CONTINUATION_RECORD: u32 = 0x47;
@@ -974,6 +975,43 @@ fn wr_u64(out: &mut [u8], off: usize, v: u64) {
 
 /// Fixed payload byte size of `ALLOC_ROOT` (`func::ALLOC_ROOT = 0x02`, `_nv054434rm`).
 pub const ALLOC_ROOT_PAYLOAD_BYTES: usize = 0x6c;
+/// `rpc_set_page_directory_v1E_05` (620.73.04 `g_rpc-structures.h`).
+pub const SET_PAGE_DIRECTORY_PAYLOAD_BYTES: usize = 48;
+/// Root entries of the GMMU v2 format: VA bits 48:47 (620.73.04 `kern_gmmu_fmt_gp10x.c`).
+/// GSP-RM rejects a larger count with INVALID_ARGUMENT (`gvaspaceExternalRootDirCommit`).
+pub const GMMU_V2_ROOT_ENTRIES: u32 = 4;
+
+/// `NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS` as `nvGpuOpsSetPageDirectory` fills it for a
+/// VA space without ATS: all channels, subdevice 1, PASID -1 (`uvm_va_space.c`).
+pub fn set_page_directory_params_620(
+    address: u64,
+    entries: u32,
+    sysmem: bool,
+    va_space: u32,
+) -> [u8; 32] {
+    let mut params = [0u8; 32];
+    wr_u64(&mut params, 0, address);
+    wr_u32(&mut params, 8, entries.min(GMMU_V2_ROOT_ENTRIES));
+    wr_u32(&mut params, 12, u32::from(sysmem) | 8);
+    wr_u32(&mut params, 16, va_space);
+    wr_u32(&mut params, 24, 1);
+    wr_u32(&mut params, 28, u32::MAX);
+    params
+}
+
+/// The `func::SET_PAGE_DIRECTORY` payload; its own `pasid` mirrors `params.pasid`.
+pub fn encode_set_page_directory_620(
+    payload: &mut [u8; SET_PAGE_DIRECTORY_PAYLOAD_BYTES],
+    client: u32,
+    device: u32,
+    params: &[u8; 32],
+) {
+    zero_slice(payload);
+    wr_u32(payload, 0, client);
+    wr_u32(payload, 4, device);
+    wr_u32(payload, 8, rd_u32(params, 28));
+    copy_slice(&mut payload[16..], params);
+}
 /// Fixed header byte size of `ALLOC_MEMORY` (`func::ALLOC_MEMORY = 0x04`, `_nv054409rm`).
 pub const ALLOC_MEMORY_HEADER_BYTES: usize = 0x38;
 /// Fixed payload byte size of `MAP_MEMORY_DMA` (`func::MAP_MEMORY_DMA = 0x0e`, `_nv054844rm`).
@@ -1626,6 +1664,31 @@ impl ContinuationAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_page_directory_matches_620_rpc_layout() {
+        let params = set_page_directory_params_620(0x1_2345_6000, 512, true, 0xcafe);
+        assert_eq!(rd_u64(&params, 0), 0x1_2345_6000);
+        // A 512-entry root would put the VA limit past bit 48.
+        assert_eq!(rd_u32(&params, 8), 4);
+        // SYSMEM_COH aperture, ALL_CHANNELS.
+        assert_eq!(rd_u32(&params, 12), 9);
+        assert_eq!(rd_u32(&params, 16), 0xcafe);
+        assert_eq!(rd_u32(&params, 20), 0);
+        assert_eq!(rd_u32(&params, 24), 1);
+        assert_eq!(rd_u32(&params, 28), u32::MAX);
+        let vidmem = set_page_directory_params_620(0, 2, false, 0);
+        assert_eq!((rd_u32(&vidmem, 8), rd_u32(&vidmem, 12)), (2, 8));
+
+        let mut payload = [0xeeu8; SET_PAGE_DIRECTORY_PAYLOAD_BYTES];
+        encode_set_page_directory_620(&mut payload, 0x1234, 0x5678, &params);
+        assert_eq!(rd_u32(&payload, 0), 0x1234);
+        assert_eq!(rd_u32(&payload, 4), 0x5678);
+        assert_eq!(rd_u32(&payload, 8), u32::MAX);
+        assert_eq!(rd_u32(&payload, 12), 0);
+        assert_eq!(&payload[16..], &params);
+        assert_eq!(func::SET_PAGE_DIRECTORY, 54);
+    }
 
     #[test]
     fn rpc_header_matches_nv054965rm_layout() {

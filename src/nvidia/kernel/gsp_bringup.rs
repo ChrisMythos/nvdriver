@@ -39,12 +39,14 @@ use nv_rs_core::{
         gsp_image,
         gsp_info::{R620GpuIdentity, R620PciInfo, R620StaticInfo, R620SystemInfo},
         gsp_rpc::{
-            event, func, ContinuationAssembler, RpcHeader, DupObjectPayload, FreePayload, GspAbiVersion,
+            encode_set_page_directory_620, event, func, set_page_directory_params_620,
+            ContinuationAssembler, RpcHeader, DupObjectPayload, FreePayload, GspAbiVersion,
             GspPostNocatRecord, MapMemoryDmaPayload, RmAllocHeader, RmControlHeader,
             UnloadingGuestDriverPayload, ALLOC_ROOT_PAYLOAD_BYTES, DEFAULT_GSP_ABI,
             DUP_OBJECT_PAYLOAD_BYTES, FREE_PAYLOAD_BYTES, MAP_MEMORY_DMA_PAYLOAD_BYTES,
             MSG_ELEM_HEADER_BYTES, MSG_ELEM_HDR_620_NO_ENC, MSG_PAGE_BYTES, RM_ALLOC_HEADER_BYTES,
-            RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, UNLOADING_GUEST_DRIVER_V1_BYTES,
+            RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, SET_PAGE_DIRECTORY_PAYLOAD_BYTES,
+            UNLOADING_GUEST_DRIVER_V1_BYTES,
         },
         gsp_sequencer::SequencerHost,
         gsp_transport::{
@@ -162,6 +164,8 @@ unsafe extern "C" {
     fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gsp_event_log(pci: *mut c_void, function: u32, a: u32, b: u32, text: *const u8, length: u32);
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
     fn nv_rs_dyn_bar1_p2p() -> bool;
@@ -1319,6 +1323,15 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
         }
         0x2a if top.len() >= 0x20 => {
             let cmd = rd_u32_le(top, 8);
+            // 0xd01 on an object only GSP-RM holds (the 0xc461 usermode window): a register window.
+            if live && cmd == 0xd01 && rd_u32_le(top, 28) == 0x57 && params.len() >= 12 {
+                let (client, handle) = (rd_u32_le(top, 0), rd_u32_le(params, 0));
+                if state.entries.iter().any(|e| e.used && e.mirrored && e.client == client && e.object == handle) {
+                    wr_u32_le(params, 8, nv_rs_core::rmapi::memory::ADDR_SPACE_REGMEM);
+                    wr_u32_le(top, 28, 0);
+                }
+                return;
+            }
             // Local V100-oriented answers that GSP-RM must provide on Ada.
             let gsp_owned = matches!(
                 cmd,
@@ -1406,9 +1419,77 @@ impl R620PreparedDma {
             LinuxClock.monotonic_ns().saturating_sub(start) < 10_000_000_000
         };
         queues.submit_rm_rpc(io, &mut memory, frame, &request, payload, deadline)?;
-        let (header, bytes) =
-            queues.wait_rm_reply(io, &mut memory, frame, &request, |_, _| Ok(()), deadline)?;
+        let pci = unsafe { (*ptr::addr_of!(RM_FORWARD)).pci };
+        let (header, bytes) = queues.wait_rm_reply(
+            io,
+            &mut memory,
+            frame,
+            &request,
+            |_, incoming| {
+                log_r620_incoming(pci, &incoming);
+                Ok(())
+            },
+            deadline,
+        )?;
         Ok((header.rpc_result, bytes))
+    }
+}
+
+/// Reports a firmware message nobody waits for. `OS_ERROR_LOG` carries the Xid and its text.
+#[cfg(not(nv_rs_edu_guest))]
+fn log_r620_incoming(pci: *mut c_void, incoming: &gsp_transport::R620Incoming<'_>) {
+    use gsp_transport::R620Incoming;
+    if pci.is_null() {
+        return;
+    }
+    match incoming {
+        R620Incoming::Rm(header, payload) => {
+            // UCODE_LIBOS_PRINT and NOCAT records are frequent and carry no decodable text.
+            if matches!(header.function, event::UCODE_LIBOS_PRINT | event::GSP_POST_NOCAT_RECORD) {
+                return;
+            }
+            let (a, b, text) = if header.function == event::OS_ERROR_LOG && payload.len() >= 16 {
+                let text = &payload[16..payload.len().min(16 + 0x100)];
+                let length = text.iter().position(|&byte| byte == 0).unwrap_or(text.len());
+                (rd_u32_le(payload, 0), rd_u32_le(payload, 12), &text[..length])
+            } else {
+                let word = |offset: usize| if payload.len() >= offset + 4 { rd_u32_le(payload, offset) } else { 0 };
+                (word(0), word(4), &[][..])
+            };
+            unsafe { nv_rs_gsp_event_log(pci, header.function, a, b, text.as_ptr(), text.len() as u32) };
+        }
+        R620Incoming::Gmc(header, _) => unsafe {
+            nv_rs_gsp_event_log(pci, 0x8000_0000 | header.command_id(), 0, 0, ptr::null(), 0);
+        },
+    }
+}
+
+/// Empties the status queue while no RPC is in flight, so events are reported when they
+/// happen and cannot fill the queue.
+#[cfg(not(nv_rs_edu_guest))]
+fn drain_r620_events(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) {
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        return;
+    };
+    let Ok(raw) = (unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }) else {
+        return;
+    };
+    let owner = unsafe { raw.cast::<R620PreparedDma>().as_mut() };
+    if owner.stop_phase != AdaStopPhase::Running {
+        return;
+    }
+    let Some(buffer) = owner.queues.shared.as_ref() else {
+        return;
+    };
+    let mut memory = LinuxR620Queue { dma: &mut owner.dma, buffer };
+    let Some(queues) = owner.linked.as_mut() else {
+        return;
+    };
+    for _ in 0..16 {
+        match queues.receive_status(&mut guard, &mut memory, frame, || false) {
+            Ok(incoming) => log_r620_incoming(pci, &incoming),
+            Err(_) => break,
+        }
     }
 }
 
@@ -1608,11 +1689,16 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
         rm_send_alloc(owner, &mut guard, frame, state, (client, parent, object, class_or_cmd), params)
     } else if kind == RM_REQ_SET_PAGE_DIRECTORY {
         let sequence = rm_next_sequence(state);
-        let mut payload = [0u8; 48];
-        encode_r620_set_page_directory(&mut payload, client, parent, params);
-        match owner.rm_rpc(&mut guard, frame, sequence, 54, &payload) {
-            Ok((result, _)) => result,
-            Err(status) => status.0,
+        let mut payload = [0u8; SET_PAGE_DIRECTORY_PAYLOAD_BYTES];
+        match <&[u8; 32]>::try_from(&*params) {
+            Ok(params) => {
+                encode_set_page_directory_620(&mut payload, client, parent, params);
+                match owner.rm_rpc(&mut guard, frame, sequence, func::SET_PAGE_DIRECTORY, &payload) {
+                    Ok((result, _)) => result,
+                    Err(status) => status.0,
+                }
+            }
+            Err(_) => NvStatus::INVALID_ARGUMENT.0,
         }
     } else {
         let sequence = rm_next_sequence(state);
@@ -1636,19 +1722,6 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
     0
 }
 
-#[cfg(not(nv_rs_edu_guest))]
-fn encode_r620_set_page_directory(
-    payload: &mut [u8; 48],
-    client: u32,
-    device: u32,
-    params: &[u8],
-) {
-    zero_bytes_novec(payload);
-    wr_u32_le(payload, 0, client);
-    wr_u32_le(payload, 4, device);
-    copy_bytes_novec(&mut payload[16..48], &params[..32]);
-}
-
 /// Parks the runtime worker, servicing forwarded client RM requests until stop.
 #[cfg(not(nv_rs_edu_guest))]
 fn r620_runtime_park(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) {
@@ -1662,7 +1735,7 @@ fn r620_runtime_park(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) {
                 let rc = service_r620_rm(lease, frame, pci);
                 unsafe { nv_rs_runtime_rm_complete(pci, rc) };
             }
-            _ => {}
+            _ => drain_r620_events(lease, frame, pci),
         }
     }
     rm_forward_publish(ptr::null_mut());
@@ -1682,12 +1755,7 @@ pub(crate) fn r620_set_page_directory(
     if state.pci.is_null() {
         return NvStatus::NOT_SUPPORTED;
     }
-    let mut params = [0u8; 32];
-    wr_u64_le(&mut params, 0, address);
-    wr_u32_le(&mut params, 8, entries);
-    wr_u32_le(&mut params, 12, u32::from(sysmem) | 8);
-    wr_u32_le(&mut params, 16, va_space);
-    wr_u32_le(&mut params, 24, 1);
+    let mut params = set_page_directory_params_620(address, entries, sysmem, va_space);
     state.request = RmRequest {
         kind: RM_REQ_SET_PAGE_DIRECTORY,
         client,
@@ -4146,17 +4214,6 @@ mod tests {
         cmdq_head_reg, msgq_head_reg, pack_message, unpack_message, AllocRootPayload,
         ContinuationSplitter, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
     };
-
-    #[test]
-    fn r620_set_page_directory_uses_dedicated_rpc_layout() {
-        let params = [0xa5u8; 32];
-        let mut payload = [0u8; 48];
-        encode_r620_set_page_directory(&mut payload, 0x1234, 0x5678, &params);
-        assert_eq!(rd_u32_le(&payload, 0), 0x1234);
-        assert_eq!(rd_u32_le(&payload, 4), 0x5678);
-        assert_eq!(&payload[8..16], &[0; 8]);
-        assert_eq!(&payload[16..], &params);
-    }
 
     #[test]
     fn r620_channel_group_alloc_pads_to_620_parameter_size() {

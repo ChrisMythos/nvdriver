@@ -11,6 +11,7 @@
 #define BUILD_BUG_ON(x) _Static_assert(!(x),"FFI layout mismatch")
 #define PAGE_SIZE 4096UL
 #define GFP_KERNEL 0
+#define __GFP_RETRY_MAYFAIL 0
 #define U64_MAX UINT64_MAX
 #define S64_MAX INT64_MAX
 typedef struct { atomic_llong value; } atomic64_t;

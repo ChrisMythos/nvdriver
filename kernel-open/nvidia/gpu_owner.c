@@ -451,6 +451,12 @@ void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
+/* A GSP-RM event nobody waited for. For OS_ERROR_LOG (0x1006), a is the Xid and b the channel. */
+void nv_rs_gsp_event_log(struct nv_rs_pci *pci, u32 function, u32 a, u32 b, const u8 *text, u32 length)
+{
+    dev_warn_ratelimited(nv_rs_pci_device(pci), "GSP event 0x%x a=0x%x b=0x%x %.*s\n",
+                         function, a, b, (int)min_t(u32, length, 256), length ? (const char *)text : "");
+}
 void nv_rs_hardware_inventory_log(struct nv_rs_pci *pci, u32 offset, u32 value)
 {
     dev_info(nv_rs_pci_device(pci), "inventory %06x %08x\n", offset, value);
