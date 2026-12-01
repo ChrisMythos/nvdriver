@@ -64,6 +64,9 @@
 #include <linux/mutex.h>
 #include <linux/reset.h>
 #include <linux/gpio.h>
+/* <linux/of_gpio.h> is gone from current headers (absent in 7.3, present in
+ * older trees); the legacy OF GPIO helpers live in <linux/gpio/consumer.h>.
+ * Probe instead of guessing a version, so distro backports keep working. */
 #if __has_include(<linux/of_gpio.h>)
 #include <linux/of_gpio.h>
 #else

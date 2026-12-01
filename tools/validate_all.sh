@@ -13,6 +13,7 @@ for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.
 step modules make CONFIG_DEBUG_INFO_BTF_MODULES= modules
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
+step review_regressions python3 tools/check_review_regressions.py
 step guest_build sh tools/vm/build_guest_test.sh
 step initramfs sh tools/vm/build_initramfs.sh
 step guest python3 tools/vm/run_guest.py

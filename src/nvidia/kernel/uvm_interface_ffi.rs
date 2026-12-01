@@ -28,7 +28,7 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_uvm_fault_poll_stop();
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_os_page_phys(token: u64, page_index: u64, phys: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
 }
 
 static mut UVM_IFACE: UvmInterfaceRegistry = UvmInterfaceRegistry::new(false, false);
@@ -60,31 +60,35 @@ unsafe fn iface_mut() -> &'static mut UvmInterfaceRegistry {
     }
 }
 
-/// Registers a live Tesla V100-SXM2-32GB GPU UUID in the RM↔UVM interface table.
+/// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
 ///
 /// # Safety
 /// Must be called while `nv_rs_rm_api_lock` is already held (e.g., from `activate_runtime`
 /// on `nvidia_rs_rt` while the opener thread holds `nv_rs_rm_api_lock`). Re-acquiring the
 /// lock here would self-deadlock.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn register_live_gv100(
     gpu_id: u32,
     uuid: [u8; 16],
+    pci_device_id: u32,
+    fb_size_bytes: u64,
     pci_dev_cookie: usize,
     bar0_vaddr: usize,
     fault_ring_cpu: usize,
     fault_ring_size: u32,
 ) {
     unsafe {
-        let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
         desc.gpu_id = gpu_id;
         desc.pci_dev_cookie = pci_dev_cookie;
         desc.bar0_vaddr = bar0_vaddr;
         desc.fault_ring_cpu = fault_ring_cpu;
         desc.fault_ring_size = fault_ring_size;
+        let pma_base = (desc.fb_size_bytes / 2) & !0x1f_ffff;
         let iface = iface_mut();
-        iface.set_pma_base(0x4_0000_0000);
         let _ = iface.add_probed_gpu(desc);
+        iface.set_gpu_pma_base(&uuid, pma_base);
     }
 }
 
@@ -1083,7 +1087,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
             Ok(h) => {
                 *retained_out = h;
                 #[cfg(not(nv_rs_edu_guest))]
-                let ch_lookup = crate::rmapi_node::lookup_channel(user_client, user_channel);
+                let ch_lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
+                    Ok(v) => Some(v),
+                    Err(st) if st == NvStatus(0x65) => {
+                        let _ = iface.release_channel(h);
+                        *retained_out = 0;
+                        return st.0;
+                    }
+                    Err(_) => None,
+                };
                 #[cfg(nv_rs_edu_guest)]
                 let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
                 let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
@@ -1408,7 +1420,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
         #[cfg(not(nv_rs_edu_guest))]
         if to_write > 0 {
             use nv_rs_core::uvm::mmu_v2;
-            use nv_rs_core::uvm::va_space::Protection;
             let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
             if let Some((_dev, user_client, user_obj)) = iface.duped_handle_info(duped_handle) {
                 if let Some((is_video, mem_gpu_id, token_or_vram, _total_sz, obj_kind)) =
@@ -1431,12 +1442,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                         is_video && !is_peer_vram,
                     );
                     if is_peer_vram {
-                        // Hardware GV100 PCIe P2P Mailbox (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`):
-                        // uncached in local L2 (`VOL=1`), PCIe atomics disabled (`ATOMIC_DISABLE=1`).
+                        // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
+                        // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
+                        // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
                         cached = false;
-                        if matches!(prot, Protection::ReadWriteAtomic) {
-                            prot = Protection::ReadWrite;
-                        }
+                        let has_nvlink = crate::rmapi_node::nvlink_link_count(vas_gpu_id, mem_gpu_id)
+                            > 0
+                            && crate::rmapi_node::nvlink_link_count(mem_gpu_id, vas_gpu_id) > 0;
+                        prot = mmu_v2::peer_protection(prot, has_nvlink);
                     }
                     let kind = if is_peer_vram {
                         mmu_v2::PTE_KIND_PITCH
@@ -1451,7 +1464,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                             token_or_vram + byte_off
                         } else {
                             let mut p = 0u64;
-                            if nv_rs_rmapi_os_page_phys(token_or_vram, byte_off / 4096, &mut p) != 0 {
+                            if nv_rs_rmapi_os_page_dma(vas_gpu_id, token_or_vram, byte_off / 4096, &mut p) != 0 {
                                 return NvStatus::INVALID_ARGUMENT.0;
                             }
                             p
@@ -1508,6 +1521,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
         };
         #[cfg(not(nv_rs_edu_guest))]
         if to_write > 0 {
+            let vas_gpu_id = iface.vas_hw_info(va_space).map_or(0, |(gid, _, _, _)| gid);
             if let Some((_dev, user_client, user_obj)) = iface.duped_handle_info(duped_handle) {
                 if let Some((is_video, _mem_gpu_id, token_or_vram, _total_sz, _kind)) =
                     crate::rmapi_node::lookup_memory(user_client, user_obj)
@@ -1518,7 +1532,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
                             token_or_vram + byte_off
                         } else {
                             let mut p = 0u64;
-                            if nv_rs_rmapi_os_page_phys(token_or_vram, byte_off / 4096, &mut p) != 0 {
+                            if nv_rs_rmapi_os_page_dma(vas_gpu_id, token_or_vram, byte_off / 4096, &mut p) != 0 {
                                 return NvStatus::INVALID_ARGUMENT.0;
                             }
                             p
