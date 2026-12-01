@@ -151,18 +151,7 @@ int nv_rs_ga10x_cfg_write32(struct nv_rs_pci *pci, u32 offset, u32 value)
 int nv_rs_ga10x_bar0_fill32(struct nv_rs_pci *pci, u64 offset, u32 value, u32 count);
 int nv_rs_ga10x_bar0_fill32(struct nv_rs_pci *pci, u64 offset, u32 value, u32 count)
 {
-    u64 mapped, physical, bytes;
-    void __iomem *p;
-    u32 i;
-
-    if (nv_rs_pci_bar0_info(pci, &mapped, &physical, &bytes))
-        return -ENODEV;
-    if ((offset & 3) || offset > bytes || (u64)count * 4 > bytes - offset)
-        return -ERANGE;
-    p = (void __iomem *)(unsigned long)mapped + offset;
-    for (i = 0; i < count; i++)
-        writel(value, p + 4 * i);
-    return 0;
+    return nv_rs_pci_bar0_fill32(pci, offset, value, count);
 }
 
 bool nv_rs_os_capable_admin(void);

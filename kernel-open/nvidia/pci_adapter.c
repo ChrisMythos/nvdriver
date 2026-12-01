@@ -170,7 +170,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                 pci_release_resource(pdev, bar1);
                 pci_release_resource(pdev, bar3);
                 for (;;) {
-#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0) || defined(UTS_UBUNTU_RELEASE_ABI)
+#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
                     r = pci_resize_resource(pdev, bar1, requested, 0);
 #else
                     r = pci_resize_resource(pdev, bar1, requested);
@@ -190,7 +190,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                 if ((pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET) ||
                     (pci_resource_flags(pdev, bar3) & IORESOURCE_UNSET)) {
                     if (requested != old_size) {
-#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0) || defined(UTS_UBUNTU_RELEASE_ABI)
+#if defined(NV_RS_PCI_RESIZE_EXCLUDE_BARS) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
                         (void)pci_resize_resource(pdev, bar1, old_size, 0);
 #else
                         (void)pci_resize_resource(pdev, bar1, old_size);
@@ -508,6 +508,24 @@ int nv_rs_pci_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 int nv_rs_pci_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_access(p, offset, &value, true);
+}
+int nv_rs_pci_bar0_fill32(struct nv_rs_pci *p, u64 offset, u32 value, u32 count)
+{
+    u32 i;
+    int error = 0;
+    if (!p || (offset & 3)) return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !p->bar0)
+        error = -ENODEV;
+    else if (offset > p->length || (u64)count * 4 > p->length - offset)
+        error = -ERANGE;
+    else {
+        char __iomem *dst = (char __iomem *)p->bar0 + offset;
+        for (i = 0; i < count; i++)
+            writel(value, dst + 4 * i);
+    }
+    mutex_unlock(&p->access);
+    return error;
 }
 /* Explicit readback for a caller-selected safe register, never unconditional
  * offset-zero reads after writes: register side effects are chip-specific. */

@@ -45,6 +45,7 @@ int nv_rs_pci_bar1_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_bar1_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
+int nv_rs_pci_bar0_fill32(struct nv_rs_pci *pci, u64 offset, u32 value, u32 count);
 /* Hardirq callers hold a PCI lease; close/synchronize IRQs before remove.
  * No sleeping or register-RMW serialization is provided by these primitives. */
 int nv_rs_pci_read32_irq(struct nv_rs_pci *pci, u64 offset, u32 *value);

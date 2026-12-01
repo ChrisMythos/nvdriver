@@ -968,12 +968,14 @@ pub(crate) unsafe fn update_live_telemetry(
     }
 }
 
-/// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine.
+/// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
+/// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_legacy_runtime(
     pci: *mut core::ffi::c_void,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
+    vram_bytes: u64,
 ) {
     unsafe {
         unsafe extern "C" {
@@ -988,13 +990,26 @@ pub(crate) unsafe fn activate_legacy_runtime(
         if gpu_id == u32::MAX {
             return;
         }
+        let total_vram = if vram_bytes >= 256 * 1024 * 1024 {
+            vram_bytes
+        } else {
+            16 * 1024 * 1024 * 1024
+        };
+        let reserved = (total_vram / 8).min(512 * 1024 * 1024);
+        let user_top = total_vram.saturating_sub(reserved);
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
-                last: 0x3_dfff_ffff,
+                last: user_top.saturating_sub(1),
             });
         }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(gpu_id, pci, profile, main_ctx_size);
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(
+            gpu_id,
+            pci,
+            profile,
+            main_ctx_size,
+            total_vram,
+        );
         crate::modeset_ffi::register_live_gpu(gpu_id);
     }
 }
@@ -1306,6 +1321,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             gpu.props.last_mmu_fault_info = 0x8012_0080;
         }
         let mut os = KernelOs;
+        // Classify ECC poison faults (Xid 94 contained vs Xid 95 uncontained) via EccPoisonController.
+        if xid_code == 94 || xid_code == 95 {
+            static mut POISON_CTRL: nv_rs_core::gpu::ecc_poison::EccPoisonController =
+                nv_rs_core::gpu::ecc_poison::EccPoisonController::new(true);
+            let source = if xid_code == 95 {
+                nv_rs_core::gpu::ecc_poison::PoisonSource::NvlinkTlcRx
+            } else {
+                nv_rs_core::gpu::ecc_poison::PoisonSource::FbDram
+            };
+            let _ = (&mut *ptr::addr_of_mut!(POISON_CTRL))
+                .handle_poison_event(source, Some((inst_ptr >> 12) as u32), inst_ptr);
+        }
         // First clear PGRAPH SM HWW exceptions so FECS can preempt the faulting TSG cleanly.
         eng.rc_clear_pgraph_exceptions();
         let res = node.classes.channels.rc_recover_by_instance(
@@ -1324,6 +1351,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_rc_recover_fault(
             ptr::write(diag_out.add(2), eng_st);
         }
         if let Some((chid, tsg_id, _rl, notified)) = res {
+            static mut RC_WD: nv_rs_core::gpu::rc_watchdog::RcWatchdog =
+                nv_rs_core::gpu::rc_watchdog::RcWatchdog::new();
+            let _ = (&mut *ptr::addr_of_mut!(RC_WD)).poll_channel(0, chid, xid_code, false);
             if !ch_out.is_null() {
                 ptr::write(ch_out, chid);
             }
@@ -1577,10 +1607,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
         {
             return EINVAL;
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        let caller_pid = {
+            unsafe extern "C" {
+                fn nv_rs_os_tgid() -> u32;
+            }
+            nv_rs_os_tgid()
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let caller_pid = 0u32;
         let call = Call {
             caller: Caller {
                 owner,
-                pid: 0,
+                pid: caller_pid,
                 admin,
                 gpu_access,
                 pinned: false,
@@ -1809,10 +1848,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 }
             }
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        let caller_pid = {
+            unsafe extern "C" {
+                fn nv_rs_os_tgid() -> u32;
+            }
+            nv_rs_os_tgid()
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let caller_pid = 0u32;
         let call = Call {
             caller: Caller {
                 owner,
-                pid: 0,
+                pid: caller_pid,
                 admin,
                 gpu_access,
                 pinned: false,
@@ -1992,7 +2040,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
             }
         }
         match (&mut *node).gpu_attach_registers(minor, &words) {
-            Ok(()) => 0,
+            Ok(()) => {
+                // Display not fused off (NV_FUSE_STATUS_OPT_DISPLAY 0x21c04 bit 0 == 0):
+                // configure live NVDisplay heads.
+                if (words[1] & 1) == 0 {
+                    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+                    crate::modeset_ffi::configure_live_display(words[0], words[1]);
+                }
+                0
+            }
             Err(error) => error,
         }
     }

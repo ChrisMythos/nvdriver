@@ -2514,11 +2514,13 @@ impl LiveEngine {
         if !self.active || pdb_phys == 0 {
             return;
         }
+        let pdb_in_vram = pdb_phys >= self.vram_floor && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
+        let pdb_is_sysmem = !pdb_in_vram;
         match self.arch_mode {
             EngineArchMode::Maxwell(_) => {
                 let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
                     pdb_phys,
-                    pdb_is_sysmem: true,
+                    pdb_is_sysmem,
                     all_va: true,
                     all_pdb: true,
                     hubtlb_only: false,
@@ -2535,7 +2537,7 @@ impl LiveEngine {
                 let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(
                     mmu_v2_pascal::TlbInvalidateParams {
                         pdb_phys,
-                        pdb_is_sysmem: true,
+                        pdb_is_sysmem,
                         all_va: true,
                         all_pdb: true,
                         replay_mode: 0,
@@ -2634,6 +2636,7 @@ impl LiveEngine {
         pci: *mut c_void,
         profile: &'static LegacyChipProfile,
         main_ctx_size: u64,
+        vram_bytes: u64,
     ) {
         self.gpu_id = gpu_id;
         self.pci = pci;
@@ -2643,8 +2646,14 @@ impl LiveEngine {
             EngineArchMode::Pascal(profile.id)
         };
         self.num_channels = profile.max_channels;
-        self.vram_cursor = 0x3_fd00_0000;
-        self.vram_floor = 0x3_e000_0000;
+        let total = if vram_bytes >= 256 * 1024 * 1024 {
+            vram_bytes
+        } else {
+            16 * 1024 * 1024 * 1024
+        };
+        let reserved = (total / 8).min(512 * 1024 * 1024);
+        self.vram_floor = total.saturating_sub(reserved);
+        self.vram_cursor = total.saturating_sub(48 * 1024 * 1024);
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
@@ -3799,6 +3808,7 @@ impl LiveEnginePool {
         pci: *mut c_void,
         profile: &'static LegacyChipProfile,
         main_ctx_size: u64,
+        vram_bytes: u64,
     ) {
         let slot = self
             .engines
@@ -3806,7 +3816,7 @@ impl LiveEnginePool {
             .position(|e| e.active && e.gpu_id == gpu_id)
             .or_else(|| self.engines.iter().position(|e| !e.active));
         if let Some(idx) = slot {
-            self.engines[idx].activate_legacy(gpu_id, pci, profile, main_ctx_size);
+            self.engines[idx].activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes);
         }
     }
 

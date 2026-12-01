@@ -154,6 +154,24 @@ impl PmState {
         }
     }
 
+    /// Evaluates RTD3 preservation policy via `nv_rs_core::gpu::rtd3_pm::Rtd3PmController`
+    /// and records the chosen `VramPreservationMode` in `flags[17:16]`
+    /// (1 = SelfRefresh, 2 = EvacuateToSysmem).
+    pub fn evaluate_rtd3_policy(&self, used_vram_bytes: u64, active_clients: u32) -> u32 {
+        let mut ctrl = nv_rs_core::gpu::rtd3_pm::Rtd3PmController::new();
+        let mode = match ctrl.evaluate_rtd3_entry(used_vram_bytes, active_clients) {
+            Ok(_) => match ctrl.preservation_mode {
+                nv_rs_core::gpu::rtd3_pm::VramPreservationMode::None => 0,
+                nv_rs_core::gpu::rtd3_pm::VramPreservationMode::SelfRefresh => 1,
+                nv_rs_core::gpu::rtd3_pm::VramPreservationMode::EvacuateToSysmem => 2,
+            },
+            Err(_) => 0,
+        };
+        let prev = self.flags.load(Ordering::Acquire);
+        self.flags.store((prev & !(0x3 << 16)) | ((mode & 0x3) << 16), Ordering::Release);
+        mode
+    }
+
     pub fn flags(&self) -> u32 {
         self.flags.load(Ordering::Acquire)
     }
@@ -1157,7 +1175,9 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
             return -19;
         }
         let refs = state & REFERENCES;
-        match (&*ptr::addr_of!((*storage).pm)).runtime_suspend(refs, runtime_was_active) {
+        let pm = &*ptr::addr_of!((*storage).pm);
+        let _ = pm.evaluate_rtd3_policy(0, refs);
+        match pm.runtime_suspend(refs, runtime_was_active) {
             Ok(RuntimeSuspendDecision::Noop) => 0,
             Ok(RuntimeSuspendDecision::Perform) => 1,
             Err(errno) => errno,

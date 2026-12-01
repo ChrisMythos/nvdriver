@@ -25,7 +25,33 @@ unsafe extern "C" {
 static mut MODESET_REG: ModesetRegistry = ModesetRegistry::new();
 static mut DISP_IRQS: DispIrqRegistry = DispIrqRegistry::new();
 static mut DISP_ENGINE: DisplayEngineState = DisplayEngineState::new_headless();
-static VERSION_CSTR: &[u8] = b"580.178.04\0";
+static mut VERSION_CSTR_BUF: [u8; 64] = *b"580.178.04\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+/// Configures the live `DisplayEngineState` when a GPU's `NV_FUSE_STATUS_OPT_DISPLAY`
+/// (`0x21c04`, REA `_nv030372rm`) reports display hardware is NOT fused off (`bit 0 == 0`).
+///
+/// # Safety
+/// Must be called while `nv_rs_rm_api_lock` is already held (identical to `register_live_gpu`).
+#[inline(never)]
+pub(crate) unsafe fn configure_live_display(boot0: u32, opt_display_fuse: u32) {
+    if (opt_display_fuse & 1) != 0 {
+        return;
+    }
+    use nv_rs_core::gpu::chip_arch::ArchFamily;
+    let arch_id = (boot0 >> 20) & 0x1ff;
+    let family = match arch_id {
+        0x140..=0x14f => ArchFamily::Volta,
+        0x160..=0x16f => ArchFamily::Turing,
+        0x170..=0x17f => ArchFamily::Ampere,
+        0x190..=0x19f => ArchFamily::Ada,
+        0x180..=0x18f => ArchFamily::Hopper,
+        0x1a0..=0x1af => ArchFamily::Blackwell1,
+        0x1b0..=0x1bf => ArchFamily::Blackwell2,
+        _ => ArchFamily::Volta,
+    };
+    // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
+    disp_mut().configure_display(family, 4, 0xff, 0x0f, &[]);
+}
 
 struct LockGuard;
 
@@ -412,7 +438,8 @@ pub unsafe extern "C" fn nv_rs_modeset_set_callbacks(cb: *const NvModesetCallbac
     }
 }
 
-/// Fills `nvidia_modeset_rm_ops_t` after validating `version_string == "580.178.04"`.
+/// Fills `nvidia_modeset_rm_ops_t` after validating `version_string` against the active
+/// `driver_version=` module parameter (default `"580.178.04"`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -> u32 {
     unsafe {
@@ -423,20 +450,35 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
         if ver_ptr.is_null() {
             return NvStatus(0x1f).0;
         }
-        let expected = NV_MODESET_VERSION_STRING.as_bytes();
+        let mut ver_buf = [0u8; 64];
+        let ver_len = nv_rs_core::rmapi::client::copy_driver_version(nv_rs_core::rmapi::client::ClientAbi::R580, &mut ver_buf);
+        let expected = if ver_len > 0 {
+            &ver_buf[..ver_len]
+        } else {
+            NV_MODESET_VERSION_STRING.as_bytes()
+        };
+        let dst = &mut *ptr::addr_of_mut!(VERSION_CSTR_BUF);
+        let copy_len = expected.len().min(63);
+        let mut k = 0;
+        while k < copy_len {
+            ptr::write_volatile(&mut dst[k], expected[k]);
+            k += 1;
+        }
+        ptr::write_volatile(&mut dst[copy_len], 0);
+
         let mut i = 0;
-        while i < expected.len() {
-            if *ver_ptr.add(i) != expected[i] {
-                (*rm_ops).version_string = VERSION_CSTR.as_ptr() as usize;
+        while i < copy_len {
+            if *ver_ptr.add(i) != dst[i] {
+                (*rm_ops).version_string = dst.as_ptr() as usize;
                 return NvStatus(0xffff).0; // NV_ERR_GENERIC (matches nv-modeset-interface.c)
             }
             i += 1;
         }
-        if *ver_ptr.add(expected.len()) != 0 {
-            (*rm_ops).version_string = VERSION_CSTR.as_ptr() as usize;
+        if *ver_ptr.add(copy_len) != 0 {
+            (*rm_ops).version_string = dst.as_ptr() as usize;
             return NvStatus(0xffff).0;
         }
-        (*rm_ops).version_string = VERSION_CSTR.as_ptr() as usize;
+        (*rm_ops).version_string = dst.as_ptr() as usize;
         (*rm_ops).system_info = NvModesetSystemInfo {
             allow_write_combining: 1,
         };

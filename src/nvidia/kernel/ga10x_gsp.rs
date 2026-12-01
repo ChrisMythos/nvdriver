@@ -1436,15 +1436,18 @@ impl Ga10xGsp {
         let (h, dma) = self.hs_and_dma(3);
         h.buf.free(dma);
         let err = self.rd(0x1438) >> 16;
+        let wpr2_lo = self.rd(0x1f_a824);
+        let wpr2_hi = self.rd(0x1f_a828);
         self.note(
             b"fwsec-frts: result, error, WPR2 lo, hi\0",
             r.err().unwrap_or(0) as u64,
             u64::from(err),
-            u64::from(self.rd(0x1f_a824)),
-            u64::from(self.rd(0x1f_a828)),
+            u64::from(wpr2_lo),
+            u64::from(wpr2_hi),
         );
         r?;
-        if err != 0 {
+        // Match `_nv041253rm` (`kgspExecuteFwsec`): verify both scratch error == 0 and WPR2 HI != 0.
+        if err != 0 || (wpr2_hi >> 4) == 0 {
             return Err(EIO);
         }
         Ok(())
@@ -1454,8 +1457,11 @@ impl Ga10xGsp {
     #[inline(never)]
     fn init(&mut self) -> Result<(), i32> {
         let boot0 = self.rd(0);
-        if (boot0 >> 20) & 0x1ff != 0x172 {
-            self.error(b"PMC_BOOT_0: not a GA102\0", u64::from(boot0), 0, 0, 0);
+        let chip = (boot0 >> 20) & 0x1ff;
+        // Accept all GA10x consumer/workstation chips (GA102=0x172, GA103=0x173, GA104=0x174,
+        // GA106=0x176, GA107=0x177).
+        if !matches!(chip, 0x172 | 0x173 | 0x174 | 0x176 | 0x177) {
+            self.error(b"PMC_BOOT_0: not a GA10x\0", u64::from(boot0), 0, 0, 0);
             return Err(EOPNOTSUPP);
         }
         self.note(
@@ -1525,7 +1531,7 @@ impl Ga10xGsp {
         self.gsprm_load()?;
         self.libos_init()?;
         self.system_info()?;
-        let boot_len = self.boot.backing.bytes.min(0x6000);
+        let boot_len = self.boot.backing.bytes;
         self.layout
             .place_wpr2(boot_len, self.image_len)
             .map_err(fw_errno)?;

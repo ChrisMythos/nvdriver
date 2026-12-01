@@ -556,7 +556,9 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
         return -EBADFD;
     shared_rw = (vma->vm_flags & (VM_SHARED | VM_READ | VM_WRITE)) ==
                 (VM_SHARED | VM_READ | VM_WRITE);
-#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
+    vma_flags_set_word(&vma->flags, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY);
+#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
     vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY);
 #else
     vma->vm_flags |= VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY;
@@ -600,6 +602,29 @@ int nv_rs_uvm_node_init(void)
     return misc_register(&nv_rs_uvm_device);
 }
 
+static void nv_rs_uvm_drain_cpu_dma_ht(void)
+{
+    unsigned long flags;
+    struct nv_rs_uvm_cpu_dma_entry *e;
+    struct hlist_node *tmp;
+    HLIST_HEAD(dead);
+    unsigned int bkt;
+
+    spin_lock_irqsave(&nv_rs_uvm_cpu_dma_lock, flags);
+    hash_for_each_safe(nv_rs_uvm_cpu_dma_ht, bkt, tmp, e, node) {
+        hash_del(&e->node);
+        hlist_add_head(&e->node, &dead);
+    }
+    spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
+
+    hlist_for_each_entry_safe(e, tmp, &dead, node) {
+        dma_unmap_page(e->dev, e->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        put_page(e->page);
+        put_device(e->dev);
+        kfree(e);
+    }
+}
+
 void nv_rs_uvm_node_exit(void)
 {
     nv_rs_uvm_fault_poll_stop();
@@ -607,4 +632,5 @@ void nv_rs_uvm_node_exit(void)
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_node_cleanup();
     mutex_unlock(&nv_rs_uvm_lock);
+    nv_rs_uvm_drain_cpu_dma_ht();
 }

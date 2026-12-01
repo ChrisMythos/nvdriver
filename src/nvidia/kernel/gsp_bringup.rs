@@ -489,7 +489,9 @@ fn stop_gsp_engine(lease: &GpuLease, family: ArchFamily) -> bool {
         return false;
     }
     unsafe { lease.lock_register_io() }
-        .map(|mut guard| reset_gsp_falcon(&mut guard).is_ok())
+        .map(|mut guard| {
+            nv_rs_core::gpu::gsp_boot::reset_gsp_falcon_for_family(&mut guard, family).is_ok()
+        })
         .unwrap_or(false)
 }
 

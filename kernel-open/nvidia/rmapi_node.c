@@ -237,6 +237,7 @@ struct nv_rs_rmapi_alloc {
     unsigned int users;
     bool user_pinned;
     bool writable;
+    bool freed;
     void *kernel;
     struct page *pages[];
 };
@@ -627,7 +628,7 @@ static struct nv_rs_rmapi_alloc *nv_rs_rmapi_alloc_find(u64 token)
 {
     struct nv_rs_rmapi_alloc *alloc;
     list_for_each_entry(alloc, &nv_rs_rmapi_allocs, link)
-        if (alloc->token == token)
+        if (!alloc->freed && alloc->token == token)
             return alloc;
     return NULL;
 }
@@ -639,12 +640,16 @@ static void nv_rs_rmapi_alloc_unmap(struct nv_rs_rmapi_alloc *alloc)
     alloc->kernel = NULL;
 }
 
-/* Drops one use; the last one frees the record and the allocator's page references. */
+/* Drops one use; the last one unlinks, frees the record, and releases page references. */
 static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
 {
     u64 index;
     if (--alloc->users)
         return;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    if (!list_empty(&alloc->link))
+        list_del_init(&alloc->link);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
     nv_rs_rmapi_alloc_unmap_dma(alloc);
     nv_rs_rmapi_alloc_unmap(alloc);
     if (alloc->user_pinned) {
@@ -784,14 +789,16 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     return 0;
 }
 
-/* nv_free_pages: the RM object is gone; the token names nothing from here on. */
+/* nv_free_pages: the RM object is gone; the token names nothing from here on,
+ * while remaining on nv_rs_rmapi_allocs until users == 0 so hot-unplug DMA
+ * teardown never misses a record still held by a file mapping context. */
 void nv_rs_rmapi_os_free_pages(u64 token)
 {
     struct nv_rs_rmapi_alloc *alloc;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
     if (alloc)
-        list_del(&alloc->link);
+        alloc->freed = true;
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!alloc)
         return;
@@ -1534,6 +1541,28 @@ static const struct vm_operations_struct nv_rs_rmapi_vm_operations = {
  *
  * The context is immutable once valid and holds a use of the allocation until the file is
  * released, so nothing is locked here. */
+static inline void nv_rs_vm_flags_set(struct vm_area_struct *vma, vm_flags_t flags)
+{
+#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
+    vma_flags_set_word(&vma->flags, flags);
+#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+    vm_flags_set(vma, flags);
+#else
+    vma->vm_flags |= flags;
+#endif
+}
+
+static inline void nv_rs_vm_flags_clear(struct vm_area_struct *vma, vm_flags_t flags)
+{
+#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
+    vma_flags_clear_word(&vma->flags, flags);
+#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+    vm_flags_clear(vma, flags);
+#else
+    vma->vm_flags &= ~flags;
+#endif
+}
+
 static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -1549,40 +1578,24 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         if (!size || size > mapping->io_bytes)
             return -ERANGE;
         if (!(mapping->protection & 2)) {
-#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-            vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
-#else
-            vma->vm_flags &= ~(VM_WRITE | VM_MAYWRITE);
-#endif
+            nv_rs_vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
             vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
         }
         if (mapping->caching == 2)
             vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
         else
             vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
-#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-        vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
-#else
-        vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
-#endif
+        nv_rs_vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
         return remap_pfn_range(vma, vma->vm_start, mapping->io_phys >> PAGE_SHIFT,
                                size, vma->vm_page_prot);
     }
     if (mapping->page_index + pages > mapping->alloc->count)
         return -ERANGE;
     if (!(mapping->protection & 2)) {
-#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-        vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
-#else
-        vma->vm_flags &= ~(VM_WRITE | VM_MAYWRITE);
-#endif
+        nv_rs_vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
         vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
     }
-#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-    vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
-#else
-    vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
-#endif
+    nv_rs_vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
     vma->vm_ops = &nv_rs_rmapi_vm_operations;
     for (index = mapping->page_index; index < mapping->page_index + pages; index++) {
         /* On failure the caller removes the area and with it the pages inserted so far. */

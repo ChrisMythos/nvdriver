@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.." || exit 2
 KO=kernel-open/nvidia_rs.ko
 # A leading name=value is a module parameter, not the module path.
 case "${1:-}" in ""|*=*) ;; *) KO=$1; shift ;; esac
-PARAMS="pci_target=* runtime_engines=1 rm_api=620 experimental_r620_ada=1 dyndbg=+p $*"
+set -- "pci_target=*" runtime_engines=1 rm_api=620 experimental_r620_ada=1 dyndbg=+p "$@"
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
@@ -29,15 +29,24 @@ holders() {
     done
 }
 
+REBIND=0
 if [ -e /sys/module/nvidia_rs ]; then
+    PERSISTED=0
+    systemctl is-active --quiet nvidia-persistenced 2>/dev/null && PERSISTED=1
     sudo systemctl stop nvidia-persistenced 2>/dev/null
     H=$(holders)
     if [ -n "$H" ]; then
         echo "these processes hold nvidia_rs nodes; close them first:"
         echo "$H"
+        # Nothing was torn down yet: put the service back.
+        [ "$PERSISTED" -eq 0 ] || sudo systemctl start nvidia-persistenced 2>/dev/null
         exit 1
     fi
-    for d in /sys/bus/pci/drivers/nvidia_rs/0000:*; do
+    # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
+    mountpoint -q /dev/nvidiactl 2>/dev/null && REBIND=1
+    sudo bash tools/bind_dev_nodes.sh --unbind
+    # Every PCI domain, not only 0000.
+    for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
         [ -e "$d" ] || continue
         echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null &
         UNBIND=$!
@@ -61,9 +70,9 @@ if [ -e /sys/module/nvidia_rs ]; then
     [ -e /sys/module/nvidia_rs ] && { echo "nvidia_rs is still loaded"; exit 1; }
 fi
 
-# shellcheck disable=SC2086
-sudo insmod "$KO" $PARAMS || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 sudo udevadm settle
+[ "$REBIND" -eq 0 ] || sudo bash tools/bind_dev_nodes.sh --bind
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm 2>&1
 sh tools/dev_health.sh post
