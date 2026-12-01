@@ -3,6 +3,7 @@
  * per GPU. User memory is copied here; every rule of the protocol lives in Rust
  * (src/nvidia/src/rmapi). */
 #include <linux/capability.h>
+#include <linux/device.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -24,6 +25,8 @@
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
+#include "pci_adapter.h"
+#include "uvm_node.h"
 #include "dmabuf_p2p.h"
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
@@ -126,6 +129,7 @@ struct nv_rs_rmapi_gpu_node {
     void *cookie;
     struct nv_rs_gpu_owner *owner;
     struct pci_dev *pdev;
+    u32 gpu_id;
     s32 numa_status;
     int minor_index;
 #ifdef CONFIG_PROC_FS
@@ -135,8 +139,50 @@ struct nv_rs_rmapi_gpu_node {
 #define NV_RS_RMAPI_ATTACH_REGISTERS 32
 /* Indexed by the minor number the Rust table gave the GPU; guarded by nv_rs_rmapi_lock. */
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
+static DEFINE_SPINLOCK(nv_rs_rmapi_gpu_dev_lock);
 static const struct file_operations nv_rs_rmapi_operations;
 static const struct file_operations nv_rs_rmapi_gpu_operations;
+
+struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
+{
+    struct device *dev = NULL;
+    unsigned long flags;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live &&
+            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
+            nv_rs_rmapi_gpu_nodes[i].pdev) {
+            dev = get_device(&nv_rs_rmapi_gpu_nodes[i].pdev->dev);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return dev;
+}
+
+void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
+{
+    struct nv_rs_pci *pci = NULL;
+    unsigned long flags;
+    int i;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        if (nv_rs_rmapi_gpu_nodes[i].live &&
+            nv_rs_rmapi_gpu_nodes[i].gpu_id == gpu_id &&
+            nv_rs_rmapi_gpu_nodes[i].owner) {
+            pci = nv_rs_gpu_owner_pci_get(nv_rs_rmapi_gpu_nodes[i].owner);
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (pci) {
+        (void)nv_rs_pci_negotiate_dma(pci, bits);
+        nv_rs_pci_put(pci);
+    }
+}
 
 static struct nv_rs_rmapi_file *nv_rs_rmapi_context(int gpu)
 {
@@ -1452,10 +1498,17 @@ int nv_rs_rmapi_node_gpu_add(struct pci_dev *pdev, u32 boot0)
     node->read32 = NULL;
     node->release = NULL;
     node->cookie = NULL;
-    node->pdev = pdev;
     node->numa_status = 0;
     node->minor_index = minor;
-    node->live = true;
+    {
+        unsigned long flags;
+        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+        node->pdev = pdev;
+        node->gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) |
+                       (u32)gpu.slot;
+        node->live = true;
+        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    }
     mutex_unlock(&nv_rs_rmapi_lock);
     result = misc_register(&node->misc);
     if (result) {
@@ -1516,7 +1569,10 @@ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, pci_domain_nr(pdev->bus),
                                   pdev->bus->number, PCI_SLOT(pdev->devfn));
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
+        unsigned long flags;
+        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         nv_rs_rmapi_gpu_nodes[minor].owner = owner;
+        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         minor = 0;
     } else {
         minor = -ENOENT;
@@ -1536,21 +1592,26 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
     int minor;
     if (!nv_rs_rmapi_state)
         return;
+    nv_rs_uvm_unmap_gpu_dev(&pdev->dev);
     mutex_lock(&nv_rs_rmapi_lock);
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, pci_domain_nr(pdev->bus),
                                   pdev->bus->number, PCI_SLOT(pdev->devfn));
     nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, pci_domain_nr(pdev->bus), pdev->bus->number,
                            PCI_SLOT(pdev->devfn));
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
+        unsigned long flags;
+        spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         nv_rs_rmapi_gpu_nodes[minor].live = false;
+        nv_rs_rmapi_gpu_nodes[minor].pdev = NULL;
+        owner = nv_rs_rmapi_gpu_nodes[minor].owner;
+        nv_rs_rmapi_gpu_nodes[minor].owner = NULL;
+        spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         nv_rs_rmapi_gpu_nodes[minor].generation++;
         release = nv_rs_rmapi_gpu_nodes[minor].release;
         cookie = nv_rs_rmapi_gpu_nodes[minor].cookie;
-        owner = nv_rs_rmapi_gpu_nodes[minor].owner;
         nv_rs_rmapi_gpu_nodes[minor].read32 = NULL;
         nv_rs_rmapi_gpu_nodes[minor].release = NULL;
         nv_rs_rmapi_gpu_nodes[minor].cookie = NULL;
-        nv_rs_rmapi_gpu_nodes[minor].owner = NULL;
     } else {
         minor = -1;
     }

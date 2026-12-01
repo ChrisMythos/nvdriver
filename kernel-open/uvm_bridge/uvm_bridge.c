@@ -11,6 +11,7 @@
 #include <linux/pci.h>
 #include <linux/string.h>
 #include <linux/types.h>
+#include <linux/version.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 
@@ -1582,6 +1583,14 @@ NV_STATUS nvUvmInterfaceCslLogEncryption(UvmCslContext *uvmCslContext,
 	return nv_rs_uvm_iface_csl_log_encryption(h2u(uvmCslContext->ctx), bufferSize);
 }
 EXPORT_SYMBOL(nvUvmInterfaceCslLogEncryption);
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+void nv_vma_start_write(struct vm_area_struct *vma)
+{
+	vma_start_write(vma);
+}
+EXPORT_SYMBOL(nv_vma_start_write);
+#endif
 
 static void __exit nv_rs_uvm_bridge_exit(void)
 {

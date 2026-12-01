@@ -3,6 +3,7 @@
  * all UVM ioctl and VA-space rules live in Rust (src/nvidia/src/uvm). */
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/dma-mapping.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/mm.h>
@@ -48,6 +49,51 @@ static const struct file_operations nv_rs_uvm_fops;
  * and UVM semaphore pools, plus 16 KiB contiguous ring for GV100 replayable faults. */
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out);
 void nv_rs_uvm_free_pt_page(void *cpu_ptr);
+void *nv_rs_uvm_dev_get(u32 gpu_id)
+{
+    struct device *dev = nv_rs_rmapi_gpu_device_get(gpu_id);
+    if (dev)
+        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
+    return dev;
+}
+void nv_rs_uvm_dev_put(void *dev_ptr)
+{
+    if (dev_ptr)
+        put_device(dev_ptr);
+}
+int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out)
+{
+    struct device *dev = dev_ptr;
+    dma_addr_t dma = 0;
+    void *cpu;
+
+    if (!dma_out || !cpu_out)
+        return -EINVAL;
+    if (!dev)
+        return nv_rs_uvm_alloc_pt_page(dma_out, cpu_out);
+    cpu = dma_alloc_coherent(dev, PAGE_SIZE, &dma, GFP_KERNEL);
+    if (!cpu)
+        return -ENOMEM;
+    memset(cpu, 0, PAGE_SIZE);
+    *dma_out = (u64)dma;
+    *cpu_out = cpu;
+    return 0;
+}
+void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
+{
+    if (!cpu_ptr)
+        return;
+    if (dev_ptr)
+        dma_free_coherent(dev_ptr, PAGE_SIZE, cpu_ptr, (dma_addr_t)dma_addr);
+    else
+        free_page((unsigned long)cpu_ptr);
+}
+void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+{
+    /* Current PT pages are allocated coherently and owned by their page-tree;
+     * there are no retained, lazily DMA-mapped shared pages to detach. */
+    (void)dev;
+}
 int nv_rs_uvm_alloc_fault_ring(u64 *phys_out, void **cpu_out, u32 *entries_out);
 void nv_rs_uvm_free_fault_ring(void *cpu_ptr);
 u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr);

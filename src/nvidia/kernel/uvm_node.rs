@@ -17,6 +17,14 @@ use nv_rs_core::uvm::va_space::{
 };
 
 unsafe extern "C" {
+    fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
+    fn nv_rs_uvm_dev_put(dev_ptr: *mut c_void);
+    fn nv_rs_uvm_alloc_pt_page_for_dev(
+        dev_ptr: *mut c_void,
+        dma_out: *mut u64,
+        cpu_out: *mut *mut c_void,
+    ) -> i32;
+    fn nv_rs_uvm_free_pt_page_for_dev(dev_ptr: *mut c_void, cpu_ptr: *mut c_void, dma: u64);
     fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32;
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
     fn nv_rs_uvm_cpu_to_phys(cpu_ptr: *mut c_void) -> u64;
@@ -65,6 +73,7 @@ struct SysmemPageTree {
     active: bool,
     token: u64,
     gpu_id: u32,
+    dev: *mut c_void,
     root_phys: u64,
     pages: KernelVec<PtPage>,
     /// Last child found under a parent of each level. A hint only: `find_child`
@@ -81,6 +90,7 @@ impl SysmemPageTree {
             active: false,
             token: 0,
             gpu_id: 0,
+            dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
             last_child: core::cell::Cell::new([0; 5]),
@@ -90,7 +100,7 @@ impl SysmemPageTree {
     fn alloc_page(&mut self, parent: u32, slot: u16, level: u8) -> Option<usize> {
         let mut phys = 0u64;
         let mut cpu: *mut c_void = ptr::null_mut();
-        if unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) } != 0 {
+        if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu) } != 0 {
             return None;
         }
         let Some(idx) = self.pages.push(PtPage {
@@ -100,7 +110,7 @@ impl SysmemPageTree {
             slot,
             _level: level,
         }) else {
-            unsafe { nv_rs_uvm_free_pt_page(cpu) };
+            unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys) };
             return None;
         };
         Some(idx)
@@ -110,6 +120,7 @@ impl SysmemPageTree {
         if self.active && self.token == token {
             return true;
         }
+        self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         if let Some(root) = self.alloc_page(u32::MAX, 0, 0) {
             self.token = token;
             self.gpu_id = gpu_id;
@@ -117,6 +128,10 @@ impl SysmemPageTree {
             self.active = true;
             true
         } else {
+            if !self.dev.is_null() {
+                unsafe { nv_rs_uvm_dev_put(self.dev) };
+                self.dev = ptr::null_mut();
+            }
             false
         }
     }
@@ -124,10 +139,16 @@ impl SysmemPageTree {
     fn destroy(&mut self) {
         for page in self.pages.iter() {
             if !page.cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page(page.cpu) };
+                unsafe {
+                    nv_rs_uvm_free_pt_page_for_dev(self.dev, page.cpu, page.phys);
+                };
             }
         }
         self.pages.clear_and_free();
+        if !self.dev.is_null() {
+            unsafe { nv_rs_uvm_dev_put(self.dev) };
+            self.dev = ptr::null_mut();
+        }
         self.token = 0;
         self.gpu_id = 0;
         self.root_phys = 0;

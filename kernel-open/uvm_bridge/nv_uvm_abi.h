@@ -64,7 +64,11 @@
 #include <linux/mutex.h>
 #include <linux/reset.h>
 #include <linux/gpio.h>
+#if __has_include(<linux/of_gpio.h>)
 #include <linux/of_gpio.h>
+#else
+#include <linux/gpio/consumer.h>
+#endif
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
 #include <linux/interconnect.h>
