@@ -6,6 +6,7 @@ These rules apply to every agent and subagent working in this directory. Put the
 
 - `docs/KERNEL_COMPAT.md` — kernel-version compat guards (read when a `kernel-open` build breaks on a removed kernel symbol or before adding a version guard).
 - `docs/FIRMWARE.md` — which GSP/Ada boot firmware versions each ABI loads, where they live, and how to change them (read before touching firmware paths or `rm_api`/`gsp_abi`).
+- `docs/OFFLINE_TESTING.md` — offline fuzz/property tests (and the fake GSP when merged): `cargo test --lib fuzz_`.
 - `docs/REPLAY_TESTING.md` — recorded stock-620.73.04 ioctl transcripts, the offline table test and the live replay gate (read before changing any RM control, alloc class or UVM ioctl).
 - `docs/PARITY_AND_UNLOCKS.md` — parity/unlock status vs stock 580.178.04 (read before claiming any parity).
 
