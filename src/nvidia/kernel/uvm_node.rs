@@ -73,6 +73,7 @@ struct SysmemPageTree {
     active: bool,
     globals_mapped: bool,
     token: u64,
+    owner: usize,
     gpu_id: u32,
     dev: *mut c_void,
     root_phys: u64,
@@ -91,6 +92,7 @@ impl SysmemPageTree {
             active: false,
             globals_mapped: false,
             token: 0,
+            owner: 0,
             gpu_id: 0,
             dev: ptr::null_mut(),
             root_phys: 0,
@@ -125,6 +127,7 @@ impl SysmemPageTree {
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
         if let Some(root) = self.alloc_page(u32::MAX, 0, 0) {
             self.token = token;
+            self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
             self.gpu_id = gpu_id;
             self.root_phys = self.pages.as_slice()[root].phys;
             self.active = true;
@@ -1361,7 +1364,16 @@ impl FaultPageMapper for ManagedFaultMapper {
         let mut target_pdb = 0u64;
         let mut active_trees = 0u32;
         for tree in trees.iter_mut() {
-            if tree.active {
+            if !tree.active {
+                continue;
+            }
+            if self.faulting_gpu_id != 0 && tree.gpu_id != self.faulting_gpu_id {
+                continue;
+            }
+            if range.owner != 0 && tree.owner != 0 && tree.owner != range.owner {
+                continue;
+            }
+            {
                 active_trees += 1;
                 let is_faulting =
                     self.faulting_gpu_id != 0 && tree.gpu_id == self.faulting_gpu_id;
