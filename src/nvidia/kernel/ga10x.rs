@@ -11,7 +11,9 @@ use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use crate::ga10x_events::Events;
-use crate::ga10x_gsp::{self, Ga10xGsp, Heap, PciInfo, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EREMOTEIO};
+use crate::ga10x_gsp::{
+    self, Ga10xGsp, Heap, PciInfo, EBUSY, EINVAL, EIO, ENODEV, ENOMEM, EREMOTEIO,
+};
 use crate::ga10x_mem::Ga10xMem;
 use crate::ga10x_objects::{GoldenTemps, Objects, SysPool};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
@@ -431,7 +433,9 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
     // instead of booting GSP-RM twice (SeqCst: each store is ordered before the other side's loads)
     slot.gpu_id.store(gpu_id, Ordering::SeqCst);
     let twin = SLOTS.iter().any(|o| {
-        !ptr::eq(o, slot) && o.state.load(Ordering::SeqCst) != FREE && o.gpu_id.load(Ordering::SeqCst) == gpu_id
+        !ptr::eq(o, slot)
+            && o.state.load(Ordering::SeqCst) != FREE
+            && o.gpu_id.load(Ordering::SeqCst) == gpu_id
     });
     if twin {
         slot.state.store(FREE, Ordering::Release);

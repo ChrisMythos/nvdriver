@@ -38,7 +38,7 @@ use nv_rs_core::{
             GspPostNocatRecord, MapMemoryDmaPayload, RmAllocHeader, RmControlHeader,
             UnloadingGuestDriverPayload, ALLOC_ROOT_PAYLOAD_BYTES, DEFAULT_GSP_ABI,
             DUP_OBJECT_PAYLOAD_BYTES, FREE_PAYLOAD_BYTES, MAP_MEMORY_DMA_PAYLOAD_BYTES,
-            MSG_ELEM_HEADER_BYTES, MSG_ELEM_HDR_620_NO_ENC, MSG_PAGE_BYTES, RM_ALLOC_HEADER_BYTES,
+            MSG_ELEM_HDR_620_NO_ENC, MSG_ELEM_HEADER_BYTES, MSG_PAGE_BYTES, RM_ALLOC_HEADER_BYTES,
             RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, UNLOADING_GUEST_DRIVER_V1_BYTES,
         },
         gsp_sequencer::SequencerHost,
@@ -177,33 +177,37 @@ struct LoadedGspFirmware {
 
 impl LoadedGspFirmware {
     unsafe fn request(pci: *mut c_void, family: GspFirmwareChipFamily) -> Result<Self, i32> {
-        // One candidate per release the session's ABI is defined for: R580 has one,
-        // R620 has 620.70.06 and then 620.73.04. A host installs one of them, so the
-        // first path that loads wins; -ENOENT on a missing one is expected.
-        let mut last = -95;
-        for release in gsp_image::releases_for_abi(gsp_abi()) {
-            let Some(name) = gsp_image::firmware_filename_cstr_for_release(family, *release)
-            else {
-                continue;
-            };
-            let mut data = ptr::null();
-            let mut size = 0usize;
-            let mut handle = ptr::null_mut();
-            let err = nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
-            if err != 0 {
-                last = err;
-                continue;
-            }
-            let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
-            else {
-                if !handle.is_null() {
-                    nv_rs_firmware_release(handle);
+        unsafe {
+            // One candidate per release the session's ABI is defined for: R580 has one,
+            // R620 has 620.70.06 and then 620.73.04. A host installs one of them, so the
+            // first path that loads wins; -ENOENT on a missing one is expected.
+            let mut last = -95;
+            for release in gsp_image::releases_for_abi(gsp_abi()) {
+                let Some(name) = gsp_image::firmware_filename_cstr_for_release(family, *release)
+                else {
+                    continue;
+                };
+                let mut data = ptr::null();
+                let mut size = 0usize;
+                let mut handle = ptr::null_mut();
+                let err =
+                    nv_rs_firmware_request(pci, name.as_ptr(), &mut data, &mut size, &mut handle);
+                if err != 0 {
+                    last = err;
+                    continue;
                 }
-                return Err(-5);
-            };
-            return Ok(Self { handle, data, size });
+                let (Some(handle), Some(data)) =
+                    (NonNull::new(handle), NonNull::new(data.cast_mut()))
+                else {
+                    if !handle.is_null() {
+                        nv_rs_firmware_release(handle);
+                    }
+                    return Err(-5);
+                };
+                return Ok(Self { handle, data, size });
+            }
+            Err(last)
         }
-        Err(last)
     }
 
     fn bytes(&self) -> &[u8] {
@@ -846,8 +850,7 @@ impl GspRpcEngine {
                         continue;
                     }
                     if rpc.function == event::GSP_POST_NOCAT_RECORD {
-                        if let Ok(rec) =
-                            GspPostNocatRecord::decode(&scratch[pstart..pstart + plen])
+                        if let Ok(rec) = GspPostNocatRecord::decode(&scratch[pstart..pstart + plen])
                         {
                             self.last_nocat = Some(rec);
                         }
@@ -1191,11 +1194,7 @@ impl LiveGspSession {
                 self.cmdq_dma.as_ref(),
                 self.msgq_dma.as_ref(),
             ) {
-                (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma {
-                    dma,
-                    cmdq,
-                    msgq,
-                }),
+                (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
                 _ => None,
             };
             let mut host = GspPciHost {
@@ -1377,7 +1376,11 @@ impl GspSessionPool {
         {
             let state = workspace.as_mut();
             slot.radix3_dma = state.radix3_dma.take();
-            for (dst, src) in slot.radix3_data.iter_mut().zip(state.radix3_data.iter_mut()) {
+            for (dst, src) in slot
+                .radix3_data
+                .iter_mut()
+                .zip(state.radix3_data.iter_mut())
+            {
                 *dst = src.take();
             }
             slot.signature_dma = state.signature_dma.take();
@@ -1456,11 +1459,7 @@ pub fn forward_escape(
         session.cmdq_dma.as_ref(),
         session.msgq_dma.as_ref(),
     ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma {
-            dma,
-            cmdq,
-            msgq,
-        }),
+        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma { dma, cmdq, msgq }),
         _ => None,
     };
     let mut host = GspPciHost {
@@ -1770,8 +1769,8 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             radix3_elf_dma: payload.0,
             // Always the bundled ucode image: `prepare_boot_payload_dma` refuses a family
             // that has none, so this never aliases the command or message queue.
-            bootloader_dma: payload.3.0,
-            bootloader_size: payload.3.1,
+            bootloader_dma: payload.3 .0,
+            bootloader_size: payload.3 .1,
             signature_dma: payload.1,
             crash_report_dma: payload.2,
             crash_report_size: gsp_transport::GSP_CRASH_REPORT_BYTES as u32,
@@ -1780,8 +1779,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             confidential_compute: false,
         };
         let state = ws.as_mut();
-        let plan = gsp_transport::prepare_gsp_boot(loaded.bytes(), &cfg, &mut state.wpr_meta, gsp_abi())
-            .map_err(status_errno)?;
+        let plan =
+            gsp_transport::prepare_gsp_boot(loaded.bytes(), &cfg, &mut state.wpr_meta, gsp_abi())
+                .map_err(status_errno)?;
         state
             .wpr_meta
             .write_le_bytes(&mut state.wpr_bytes)
@@ -1848,20 +1848,17 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                         unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
                         disable_ecc: unsafe { nv_rs_disable_ecc() },
                     };
-                    if let Ok(reg_len) = nv_rs_core::gpu::gsp_rpc::pack_unlock_registry(
-                        reg_cfg,
-                        &mut ws.tx_payload,
-                    ) {
+                    if let Ok(reg_len) =
+                        nv_rs_core::gpu::gsp_rpc::pack_unlock_registry(reg_cfg, &mut ws.tx_payload)
+                    {
                         let queue = match (
                             session.dma.as_mut(),
                             session.cmdq_dma.as_ref(),
                             session.msgq_dma.as_ref(),
                         ) {
-                            (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma {
-                                dma,
-                                cmdq,
-                                msgq,
-                            }),
+                            (Some(dma), Some(cmdq), Some(msgq)) => {
+                                Some(GspQueueDma { dma, cmdq, msgq })
+                            }
                             _ => None,
                         };
                         let mut host = GspPciHost {
@@ -1976,14 +1973,9 @@ mod tests {
         status: u32,
         payload: &[u8],
     ) {
-        let mut split = ContinuationSplitter::new(
-            func_id,
-            payload,
-            start_seq,
-            0,
-            GSP_PACKET_MAX_RPC_BYTES,
-        )
-        .unwrap();
+        let mut split =
+            ContinuationSplitter::new(func_id, payload, start_seq, 0, GSP_PACKET_MAX_RPC_BYTES)
+                .unwrap();
         let mut frame = [0u8; MSG_PAGE_BYTES];
         let mut first = true;
         while let Some((mut hdr, chunk)) = split.next_chunk() {
@@ -1991,13 +1983,9 @@ mod tests {
             hdr.rpc_result_private = 0;
             first = false;
             let (len, _) = pack_message(&mut frame, hdr.sequence, &hdr, chunk).unwrap();
-            *msgq_head = gsp_transport::write_ring_pages(
-                msgq,
-                GSP_RING_PAGES,
-                *msgq_head,
-                &frame[..len],
-            )
-            .unwrap();
+            *msgq_head =
+                gsp_transport::write_ring_pages(msgq, GSP_RING_PAGES, *msgq_head, &frame[..len])
+                    .unwrap();
             host.set_reg(msgq_head_reg(0).unwrap(), *msgq_head);
         }
     }
@@ -2044,7 +2032,10 @@ mod tests {
         // Verify TX frame in cmdq[0..MSG_PAGE_BYTES]
         let (_seq, tx_rpc, tx_body) = unpack_message(&cmdq[..MSG_PAGE_BYTES]).unwrap();
         assert_eq!(tx_rpc.function, func::ALLOC_ROOT);
-        assert_eq!(AllocRootPayload::decode(tx_body).unwrap().client, 0xc1d0_0001);
+        assert_eq!(
+            AllocRootPayload::decode(tx_body).unwrap().client,
+            0xc1d0_0001
+        );
 
         // 2. MAP_MEMORY_DMA (0x0e): synthetic GSP assigns GPU VA 0x7f00_1000_0000
         let mut mdma = MapMemoryDmaPayload {

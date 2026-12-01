@@ -57,12 +57,8 @@ unsafe extern "C" {
         descriptor: i32,
         address: *mut u64,
     ) -> u32;
-    fn nv_rs_rmapi_os_kernel_write(
-        token: u64,
-        offset: u64,
-        bytes: *const u8,
-        length: usize,
-    ) -> u32;
+    fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
+        -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
 }
@@ -235,15 +231,7 @@ impl OsMemory for KernelOs {
         }
     }
     fn unmap_register(&mut self, _: u32, _: u64) {}
-    fn kernel_write(
-        &mut self,
-        _gpu: u32,
-        pages: OsToken,
-        offset: u64,
-        bytes: &[u8],
-    ) -> NvStatus {
-        NvStatus(unsafe {
-            nv_rs_rmapi_os_kernel_write(pages, offset, bytes.as_ptr(), bytes.len())
-        })
+    fn kernel_write(&mut self, _gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
+        NvStatus(unsafe { nv_rs_rmapi_os_kernel_write(pages, offset, bytes.as_ptr(), bytes.len()) })
     }
 }
