@@ -19,7 +19,11 @@ GSP_INIT reply. feb116b implements it (`load_and_execute_hs_binary`, `[A]` from 
 `kgspExecuteCoreResume_TU102`); stage notes `0x47530010`-style cold stages 12..17 show progress
 (HsSuspendWait..HsDone). SEEN ON HARDWARE (feb116b, 2026-12-01 boot): stages 1..0x11 all pass, StaticInfo and
 stage-3 note reached, so GSP boots on AD107. nvidia-smi still fails in NVML: RM_ALLOC class=0x90f1 -> 0x56,
-RM_CONTROL 0x204 -> 0x56, RM_CONTROL 0x216 -> 0x1f. Next: REA what these objects/controls need (r620 RM client path). FBIF ctl bit7 is set like the FWSEC path (not in upstream).
+RM_CONTROL 0x204 -> 0x56, RM_CONTROL 0x216 -> 0x1f. Correction: those RM_ALLOC/CONTROL lines were boot-time, not nvidia-smi. Plain nvidia-smi fails because NVML
+checks /sys/module/nvidia/initstate (module is nvidia_rs) and never reaches an ioctl. Via the namespace launcher
+`sudo python3 tools/rmapi_namespace_launcher.py --gpu-node 0=/dev/nvidia-rs-rmapi-gpu0 --bdf 0=0000:01:00.0 --user 1000:984 -- nvidia-smi`
+nvidia-smi ENUMERATES the RTX 4060 (fields N/A/ERR!: controls 0x20800513/2068/1303/131, class 0xde, 0x800288 -> 0x56 NOT_SUPPORTED).
+Next: implement those controls; make stock nvidia-smi work without launcher (needs /sys/module/nvidia/initstate). FBIF ctl bit7 is set like the FWSEC path (not in upstream).
 
 ## 0. Latest status (2026-11-28 04:00 UTC)
 
