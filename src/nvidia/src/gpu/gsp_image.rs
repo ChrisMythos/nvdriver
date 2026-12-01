@@ -125,6 +125,12 @@ pub const fn r620_bindata_filename(family: GspFirmwareChipFamily) -> Option<&'st
     }
 }
 
+/// Architecture families whose R620 cold-boot sequence has been ported and
+/// verified. Ampere stays out until its gaps are closed (docs/AMPERE_R620.md).
+pub const fn r620_runtime_supported(family: ArchFamily) -> bool {
+    matches!(family, ArchFamily::Ada)
+}
+
 /// Returns the Linux `request_firmware` relative path for `family` (580.178.04 compat).
 pub const fn firmware_filename(family: GspFirmwareChipFamily) -> Option<&'static str> {
     firmware_filename_for_abi(family, GspAbiVersion::R580)
@@ -671,6 +677,44 @@ mod tests {
             assert_eq!(&cstr[..cstr.len() - 1], path.as_bytes());
             let ucodes = r620_bindata_filename(family).unwrap();
             assert!(ucodes.starts_with(dir.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn r620_runtime_family_set_is_ada_only() {
+        use crate::gpu::chip_arch::BootId;
+        let family = |chip_id: u32| BootId::from_pmc_boot(0, chip_id << 20).arch_family().unwrap();
+        for chip_id in [0x192, 0x197] {
+            assert!(r620_runtime_supported(family(chip_id)));
+        }
+        for chip_id in [0x172, 0x174, 0x176, 0x164, 0x140, 0x1b2, 0x1a2] {
+            assert!(!r620_runtime_supported(family(chip_id)), "{chip_id:#x}");
+        }
+    }
+
+    #[test]
+    fn r620_ga10x_and_ad10x_select_shared_bindata_but_distinct_signatures() {
+        use crate::gpu::chip_arch::BootId;
+        let ga104 = BootId::from_pmc_boot(0, 0x174 << 20);
+        let ga100 = BootId::from_pmc_boot(0, 0x170 << 20);
+        let ad107 = BootId::from_pmc_boot(0, 0x197 << 20);
+        assert_eq!(GspFirmwareChipFamily::from_boot_id(&ga104), GspFirmwareChipFamily::Ga10x);
+        assert_eq!(GspFirmwareChipFamily::from_boot_id(&ga100), GspFirmwareChipFamily::Ga100);
+        assert_eq!(GspFirmwareChipFamily::from_boot_id(&ad107), GspFirmwareChipFamily::Ad10x);
+        let ucodes = b"nvidia/620.70.06/ucodes_ga10x.bin\0".as_slice();
+        assert_eq!(r620_bindata_filename(GspFirmwareChipFamily::Ga10x), Some(ucodes));
+        assert_eq!(r620_bindata_filename(GspFirmwareChipFamily::Ad10x), Some(ucodes));
+        assert_eq!(
+            r620_bindata_filename(GspFirmwareChipFamily::Ga100),
+            Some(b"nvidia/620.70.06/ucodes_tu10x.bin\0".as_slice())
+        );
+        for (boot, section) in [
+            (ga104, ".fwsignature_ga10x"),
+            (ga100, ".fwsignature_ga100"),
+            (ad107, ".fwsignature_ad10x"),
+        ] {
+            let profile = boot.profile().unwrap();
+            assert_eq!(signature_section_name(&profile, false), Some(section));
         }
     }
 

@@ -450,7 +450,7 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
 void nv_rs_gsp_no_runtime(struct nv_rs_pci *pci, u32 family, int error)
 {
     dev_warn_once(nv_rs_pci_device(pci),
-                  "GSP-RM runtime unavailable (firmware family %u, error %d): the 620 runtime is Ada-only and needs rm_api=620 experimental_r620_ada=1; GPU bring-up unsupported\n",
+                  "GSP-RM runtime unavailable (firmware family %u, error %d): the 620 runtime is Ada-only (Ampere: see docs/AMPERE_R620.md) and needs rm_api=620 experimental_r620_ada=1; GPU bring-up unsupported\n",
                   family, error);
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
