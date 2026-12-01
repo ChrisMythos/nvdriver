@@ -152,6 +152,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bus_master(pci: *mut c_void, enable: bool) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_r620_ada_runtime_requested(pci: *mut c_void) -> bool;
+    fn nv_rs_gsp_no_runtime(pci: *mut c_void, family: u32, errno: i32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -4012,6 +4013,12 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         && family == ArchFamily::Ada
         && level >= 9
         && unsafe { nv_rs_r620_ada_runtime_requested(pci) };
+    // R620 has no software-only boot beyond the Ada runtime; don't reload the image on every open.
+    #[cfg(not(nv_rs_edu_guest))]
+    if abi == GspAbiVersion::R620 && level >= 9 && !runtime_requested {
+        unsafe { nv_rs_gsp_no_runtime(pci, fw_family as u32, -95) };
+        return Err(-95);
+    }
     #[cfg(not(nv_rs_edu_guest))]
     if runtime_requested {
         let mut guard = unsafe { lease.lock_register_io() }?;
