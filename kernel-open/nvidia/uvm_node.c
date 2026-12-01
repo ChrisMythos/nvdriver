@@ -361,7 +361,7 @@ static struct miscdevice nv_rs_uvm_device = {
     .minor = MISC_DYNAMIC_MINOR,
     .name = "nvidia-rs-uvm",
     .fops = &nv_rs_uvm_fops,
-    .mode = 0600,
+    .mode = 0666,
 };
 
 int nv_rs_uvm_node_init(void)
