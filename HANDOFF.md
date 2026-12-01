@@ -799,3 +799,10 @@ Expected order after `UVM_REGISTER_GPU_VASPACE`: `0xa06c` (validated), `0x9067` 
 5. `UNSET_PAGE_DIRECTORY` (RPC 79) is not sent on VA-space teardown; `RM_ESC 0x27`/`0x4a` from desktop GL clients answer -95.
 
 This is several hardware iterations per item. AD107 runs `cuInit`; it does not create a context yet. Tables above that say "untested on physical silicon" for Ada remain accurate apart from GSP boot, NVML enumeration and `cuInit`.
+
+## CUDA context on Ada (branch cuda-context-ada)
+
+- [O] Stock 620.73.04 + our build: `cuCtxCreate` failed at RM_ALLOC 0x9067 with 0x3b (INVALID_PARAMETER).
+- [A] Cause: `NV_CTXSHARE_ALLOCATION_PARAMETERS` is 16 bytes in 620 (`nvos.h:3237-3243`, trailing `reserved` handle) while libcuda sends the 12-byte 580 prefix. `rm_alloc_wire_len` now zero-extends 0x9067 12 -> 16 (like 0xa06c 20 -> 32). Verified on hardware: 0x9067 now returns 0.
+- [O] Next first divergence: alloc 0xc56f (AMPERE_CHANNEL_GPFIFO_A) returns 0x57 locally. Stock does this as a GSP client: CPU-RM picks the chid, allocates instance/RAMFC/USERD memory and sends `NV_RM_RPC_ALLOC_CHANNEL` (`kernel_channel.c:2639,2842`), then 0xc9c0/0xc7b5 children, TSG method-buffer promotion (`kernel_channel_group_api.c:~500`), BAR1/BAR2, UVM 0x1b. Not implemented.
+- [inferred] TSG alloc is sent with internalFlags=0 (stock sets TSG_ID/TSG_ID_VALID); GSP accepted it, but stock-faithful encoding is still to do.

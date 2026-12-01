@@ -1528,6 +1528,9 @@ fn rm_next_sequence(state: &mut RmForward) -> u32 {
 fn rm_alloc_wire_len(class: u32, params_len: usize) -> usize {
     if class == 0xa06c && params_len == 20 {
         32
+    } else if class == 0x9067 && params_len == 12 {
+        // NV_CTXSHARE_ALLOCATION_PARAMETERS gained a trailing `reserved` handle in 620.
+        16
     } else {
         params_len
     }
