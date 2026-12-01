@@ -12,6 +12,7 @@ is safe to run at any time and verifies the result through nvidia-smi. Nothing
 here loads the replacement driver. Run with sudo.
 """
 import argparse
+import glob
 import json
 import os
 from pathlib import Path
@@ -64,6 +65,23 @@ def compute_processes(bdf):
     return [line for line in out.splitlines() if line.split(",")[0].strip().lower().endswith(bdf)]
 
 
+def nvidia_fd_holders():
+    holders = []
+    for fd_dir in glob.glob("/proc/[0-9]*/fd"):
+        pid = fd_dir.split("/")[2]
+        if int(pid) == os.getpid():
+            continue
+        try:
+            for fd in os.listdir(fd_dir):
+                target = os.readlink(os.path.join(fd_dir, fd))
+                if target.startswith("/dev/nvidia"):
+                    holders.append(f"{pid}:{target}")
+                    break
+        except OSError:
+            continue
+    return holders
+
+
 def write(path, text):
     with open(path, "w") as handle:
         handle.write(text)
@@ -78,9 +96,11 @@ def release(bdf, report):
     row = smi_row(bdf)
     if row is None:
         raise SystemExit(f"nvidia-smi does not list {bdf}")
-    busy = compute_processes(bdf)
-    if busy or row["memory_used_mib"] != 0:
-        raise SystemExit(f"{bdf} is in use: {busy or row}")
+    # Liveness is a compute process or an open /dev/nvidia* node; memory.used alone
+    # also counts the driver's own reservation on an idle card.
+    busy = compute_processes(bdf) + nvidia_fd_holders()
+    if busy:
+        raise SystemExit(f"{bdf} is in use: {busy}")
     report["released"] = {"device": row, "bindings_before": before}
     write(ORIGINAL / "unbind", bdf)
     after = functions()

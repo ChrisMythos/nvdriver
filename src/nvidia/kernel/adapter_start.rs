@@ -1689,7 +1689,11 @@ fn boot_maxwell_pascal_pre_gsp(
     let fecs_ops =
         pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
     let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
-    let main_ctx_size = if fecs_size >= 0x1000 && fecs_size != u32::MAX {
+    // 0xbadfxxxx is the PRI bus-fault sentinel: FECS is not servicing methods.
+    let main_ctx_size = if fecs_size >= 0x1000
+        && fecs_size != u32::MAX
+        && (fecs_size & 0xffff_0000) != 0xbadf_0000
+    {
         u64::from(fecs_size)
     } else {
         0x18_0000

@@ -75,9 +75,9 @@ static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
 bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
-static unsigned int v100_hbm_ndiv = 82;
+static unsigned int v100_hbm_ndiv;
 module_param(v100_hbm_ndiv, uint, 0644);
-MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 0=stock 877.5MHz)");
+MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 0=stock 877.5MHz; opt-in 82=1107MHz V100S +26%, 80=1080MHz, 78=1053MHz; unstable on some cards, see issue #76)");
 u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us)
 {
@@ -86,9 +86,9 @@ void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us);
 }
-static unsigned int v100_p0_gpc_ndiv = 190;
+static unsigned int v100_p0_gpc_ndiv;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
-MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 190=1425MHz w/ PMU VOLT V/F scaling, auto-caps to 172=1290MHz if VOLT HS scaling unavailable; 204=1530MHz; 0=boot 555MHz)");
+MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 0=no boost, boot clocks left untouched; opt-in 172=1290MHz, 190=1425MHz needs PMU VOLT V/F scaling (auto-caps to 172 without it), 204=1530MHz)");
 u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
 static unsigned int v100_p0_volt_uv = 0;
 module_param(v100_p0_volt_uv, uint, 0444);
@@ -187,9 +187,11 @@ static int runtime_kthread_fn(void *data)
     err = nv_rs_gpu_first_open(&owner->key);
     WRITE_ONCE(owner->runtime_task, NULL);
     if (!owner->runtime_parked) {
-        owner->runtime_error = err ? err : -EIO;
-        dev_warn_ratelimited(nv_rs_pci_device(owner->pci),
-                             "runtime initialization failed: %d\n", owner->runtime_error);
+        /* A successful first open that never parks (legacy pre-GSP path) is not a failure. */
+        owner->runtime_error = err;
+        if (err)
+            dev_warn_ratelimited(nv_rs_pci_device(owner->pci),
+                                 "runtime initialization failed: %d\n", err);
         complete(&owner->runtime_ready);
     }
     mutex_lock(&runtime_owner_lock);

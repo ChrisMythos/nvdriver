@@ -66,7 +66,7 @@ parser.add_argument("--module-param", action="append", default=[], metavar="KEY=
                          "against `modinfo -p`; the four parameters this tool sets itself "
                          "(pci_target, hardware_inventory, bringup, bringup_bar1) are refused. "
                          "Use it for the V100-only knobs a GB207 run must override, e.g. "
-                         "--module-param v100_hbm_ndiv=0 --module-param nvlink=0")
+                         "--module-param nvlink=0 (v100_hbm_ndiv and v100_p0_gpc_ndiv default to stock 0)")
 arguments = parser.parse_args()
 # Validate the extra parameters before the root check: a wrong key or a duplicate
 # must fail whether or not the caller can load a module.
