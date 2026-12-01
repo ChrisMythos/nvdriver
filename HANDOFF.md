@@ -14,6 +14,11 @@ with NOT_SUPPORTED and records bringup notes `0x47530011` (nvdm type; 0x25 RM, 0
 shows up, those host callbacks must be implemented next (upstream `kgspLoadAndExecute*`).
 Module build here fails at BTF encoding (pre-existing on HEAD, needs nightly toolchain).
 
+Hardware (r99+e57dbd5): notes `0x47530011=0x26`, `0x47530012=0x10003` -> GSP asks for `EXEC_HS_BINARY` before the
+GSP_INIT reply. feb116b implements it (`load_and_execute_hs_binary`, `[A]` from `kgspLoadAndExecuteHsBinary_GA102` +
+`kgspExecuteCoreResume_TU102`); stage notes `0x47530010`-style cold stages 12..17 show progress
+(HsSuspendWait..HsDone). Not yet seen on hardware. FBIF ctl bit7 is set like the FWSEC path (not in upstream).
+
 ## 0. Latest status (2026-11-28 04:00 UTC)
 
 - **BUMPED `nvdriver`'S TURING–BLACKWELL–RUBIN GSP-RM PATH TO NVIDIA `620.70.06` (`nvidia_rs.ko` SHA-256 `eb330d03fd3e77f5d681986cde00c6c5520f50ab0e11d7381aabb7e43f708d6f`): `19/19` 620.70.06 C-HEADER PARITY ORACLE + `30/30 validate_all.sh` (`863` TESTS) + `119/119 mock_gv100_diff.py` (`0` DIFFS) + `76/76` UVM + `1/1` MODESET + `10/10` KERNEL ABI (`largest_stack: 1000`)!**
