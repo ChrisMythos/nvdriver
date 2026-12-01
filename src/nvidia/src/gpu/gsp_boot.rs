@@ -1502,6 +1502,98 @@ mod tests {
     }
 
     #[test]
+    fn gsp_hs_binary_callback_follows_ga102_load_then_core_resume() {
+        use super::super::registers::RegisterIo;
+        use nv_rs_abi::NvStatus;
+
+        struct Registers {
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for Registers {
+            fn read32(&mut self, address: u32) -> Result<u32, NvStatus> {
+                Ok(match address {
+                    0x1100f4 => 1 << 31,
+                    0x1103c0 => self.writes.last().map_or(0x20, |write| write.1),
+                    0x110118 | 0x110600 | 0x110624 => 2,
+                    0x110040 => 1 << 31,
+                    0x110100 => 1 << 4,
+                    0x111388 => 1 << 7,
+                    0x1180f8 => 1 << 26,
+                    0x840100 | 0x840040 => 0,
+                    _ => panic!("unexpected read {address:#x}"),
+                })
+            }
+            fn write32(&mut self, address: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((address, value));
+                Ok(())
+            }
+        }
+
+        let mut payload = [0u8; GspHsBinaryParams::BYTES];
+        let words: [(usize, u32); 9] = [
+            (32, 0x100),
+            (36, 0x200),
+            (40, 0x200),
+            (44, u32::MAX),
+            (48, 0x300),
+            (52, 0x100),
+            (56, 0x40),
+            (60, 0x7),
+            (64, 0x9),
+        ];
+        payload[0..8].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        payload[8..16].copy_from_slice(&0x1_0000_1000u64.to_le_bytes());
+        for (offset, value) in words {
+            payload[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let params = GspHsBinaryParams::decode(&payload).unwrap();
+        assert_eq!(params.imem_phys, 0x1_0000_0000);
+        assert_eq!(params.ucode_id, 9);
+        assert_eq!(
+            GspHsBinaryParams::decode(&payload[..79]),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        let mut regs = Registers {
+            writes: std::vec::Vec::new(),
+        };
+        let mut stages = std::vec::Vec::new();
+        load_and_execute_hs_binary(
+            &mut regs,
+            &params,
+            0x1234_5566_7788,
+            0x77,
+            0xabcd,
+            8,
+            &|_| false,
+            &mut |stage| stages.push(stage),
+        )
+        .unwrap();
+        assert_eq!(stages.last(), Some(&AdaBootStage::HsDone));
+        let w = &regs.writes;
+        let pos = |address: u32, value: u32| {
+            w.iter()
+                .position(|&write| write == (address, value))
+                .unwrap_or_else(|| panic!("missing write {address:#x}={value:#x}"))
+        };
+        // LOCAL_FB + PHYSICAL transcfg, then PKC, MAILBOX0 sentinel and BOOTVEC.
+        assert_eq!(w.iter().find(|x| x.0 == 0x110600).unwrap().1, 0x4);
+        let imem_dma = pos(0x110118, (6 << 8) | (1 << 4) | (1 << 2));
+        let pkc = pos(0x111210, 0x40);
+        let sentinel = pos(0x110040, 0xfe);
+        let bootvec = pos(0x110104, 0x100);
+        let start = pos(0x110100, 2);
+        let sec2_start = pos(0x840100, 2);
+        let fw_os = pos(0x110080, 0x77);
+        assert!(imem_dma < pkc && pkc < sentinel && sentinel < bootvec && bootvec < start);
+        assert!(start < pos(0x111668, 0x111));
+        assert!(pos(0x111668, 0x111) < sec2_start && sec2_start < fw_os);
+        assert!(w.contains(&(0x111198, 9)));
+        assert!(w.contains(&(0x11119c, 7)));
+        assert!(w.contains(&(0x111180, 1)));
+    }
+
+    #[test]
     fn ada_boot_accepts_active_or_processor_suspended() {
         use super::super::registers::RegisterIo;
         use nv_rs_abi::NvStatus;
@@ -2021,6 +2113,172 @@ pub fn verify_ada_riscv_started(
     Err(nv_rs_abi::NvStatus(0x55))
 }
 
+/// `GspLoadExecHsBinaryParams` (`rmgspseq.h`, `[A]`): the GSP asks the host to
+/// run a high-security binary on the GSP Falcon before its RISC-V resumes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspHsBinaryParams {
+    pub imem_phys: u64,
+    pub dmem_phys: u64,
+    pub imem_va: u32,
+    pub imem_pa: u32,
+    pub imem_size: u32,
+    pub dmem_va: u32,
+    pub dmem_pa: u32,
+    pub dmem_size: u32,
+    pub sig_dmem_addr: u32,
+    pub engine_id_mask: u32,
+    pub ucode_id: u32,
+}
+
+impl GspHsBinaryParams {
+    pub const BYTES: usize = 80;
+    /// `FLCN_DMEM_VA_INVALID`.
+    pub const DMEM_VA_INVALID: u32 = 0xffff_ffff;
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, nv_rs_abi::NvStatus> {
+        if bytes.len() != Self::BYTES {
+            return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+        }
+        let u32_at =
+            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        let u64_at = |o: usize| u64::from(u32_at(o)) | u64::from(u32_at(o + 4)) << 32;
+        Ok(Self {
+            imem_phys: u64_at(0),
+            dmem_phys: u64_at(8),
+            imem_va: u32_at(32),
+            imem_pa: u32_at(36),
+            imem_size: u32_at(40),
+            dmem_va: u32_at(44),
+            dmem_pa: u32_at(48),
+            dmem_size: u32_at(52),
+            sig_dmem_addr: u32_at(56),
+            engine_id_mask: u32_at(60),
+            ucode_id: u32_at(64),
+        })
+    }
+}
+
+/// Services `EXEC_HS_BINARY` like `kgspLoadAndExecuteHsBinary_GA102` followed by
+/// `kgspExecuteCoreResume_TU102` (`[A]`, open-gpu-kernel-modules 620).
+#[allow(clippy::too_many_arguments)]
+pub fn load_and_execute_hs_binary(
+    io: &mut impl super::registers::RegisterIo,
+    params: &GspHsBinaryParams,
+    libos_args_dma: u64,
+    app_version: u32,
+    chip_id0: u32,
+    poll_limit: u32,
+    retry: &impl Fn(AdaBootWait) -> bool,
+    progress: &mut impl FnMut(AdaBootStage),
+) -> Result<(), nv_rs_abi::NvStatus> {
+    use nv_rs_abi::NvStatus;
+    const GSP: u32 = 0x110000;
+    const SEC2: u32 = ADA_SEC2_FALCON_BASE;
+    const BSI_SECURE_SCRATCH_14: u32 = 0x0011_80f8;
+    const BOOT_STAGE_3_HANDOFF: u32 = 1 << 26;
+    const FLCN_ERR_BINARY_NOT_STARTED: u32 = 0xfe;
+    if poll_limit == 0 || params.dmem_va != GspHsBinaryParams::DMEM_VA_INVALID {
+        // A valid DMEM VA needs SET_DMTAG, which no observed request uses.
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    progress(AdaBootStage::HsSuspendWait);
+    while io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX0)? & (1 << 31) == 0 {
+        if !retry(AdaBootWait::HsSuspend) {
+            return Err(NvStatus(0x65));
+        }
+    }
+    progress(AdaBootStage::HsReset);
+    reset_ada_into_falcon(
+        io,
+        GSP,
+        chip_id0,
+        || retry(AdaBootWait::GspFalconPreReset),
+        poll_limit,
+    )?;
+    io.write32(GSP + 0x10c, 0)?;
+    let fbif = GSP + 0x600;
+    let ctl = io.read32(fbif + 0x24)?;
+    io.write32(fbif + 0x24, ctl | (1 << 7))?;
+    // TARGET=LOCAL_FB, MEM_TYPE=PHYSICAL, ENGINE_ID_FLAG=BAR2_FN0.
+    let transcfg = io.read32(fbif)?;
+    io.write32(fbif, (transcfg & !(3 | (1 << 16))) | (1 << 2))?;
+    progress(AdaBootStage::HsDma);
+    transfer_ga102_falcon_dma(
+        io,
+        GSP,
+        Ga102FalconDma {
+            source: params.imem_phys,
+            destination: params.imem_pa,
+            source_offset: params.imem_va,
+            bytes: params.imem_size,
+            secure_imem: true,
+        },
+        poll_limit,
+    )?;
+    transfer_ga102_falcon_dma(
+        io,
+        GSP,
+        Ga102FalconDma {
+            source: params.dmem_phys,
+            destination: params.dmem_pa,
+            source_offset: 0,
+            bytes: params.dmem_size,
+            secure_imem: false,
+        },
+        poll_limit,
+    )?;
+    let brom = GSP + 0x1000;
+    io.write32(brom + 0x210, params.sig_dmem_addr)?;
+    io.write32(brom + 0x19c, params.engine_id_mask)?;
+    io.write32(brom + 0x198, params.ucode_id & 0xff)?;
+    io.write32(brom + 0x180, 1)?; // RSA3K
+    io.write32(GSP + 0x40, FLCN_ERR_BINARY_NOT_STARTED)?;
+    io.write32(GSP + 0x104, params.imem_va)?;
+    progress(AdaBootStage::HsStart);
+    start_falcon_cpu(io, GSP)?;
+    while io.read32(GSP + 0x100)? & (1 << 4) == 0 {
+        if !retry(AdaBootWait::HsHalt) {
+            return Err(NvStatus(0x65));
+        }
+    }
+
+    progress(AdaBootStage::HsCoreResume);
+    prepare_ada_riscv_boot(
+        io,
+        libos_args_dma,
+        || retry(AdaBootWait::GspRiscvPreReset),
+        || retry(AdaBootWait::GspRiscvScrub),
+    )?;
+    start_falcon_cpu(io, SEC2)?;
+    while io.read32(BSI_SECURE_SCRATCH_14)? & BOOT_STAGE_3_HANDOFF == 0 {
+        if !retry(AdaBootWait::HsHandoff) {
+            return Err(NvStatus(0x65));
+        }
+    }
+    if io.read32(SEC2 + 0x40)? != 0 {
+        return Err(NvStatus(0x65));
+    }
+    io.write32(riscv_reg::NV_PGSP_FALCON_OS, app_version)?;
+    if io.read32(riscv_reg::NV_PRISCV_RISCV_CPUCTL)? & (1 << 7) == 0 {
+        return Err(NvStatus(0x55));
+    }
+    progress(AdaBootStage::HsDone);
+    Ok(())
+}
+
+/// `kflcnStartCpu_GA102`: uses the alias register when aliasing is enabled.
+fn start_falcon_cpu(
+    io: &mut impl super::registers::RegisterIo,
+    base: u32,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    let start = if io.read32(base + 0x100)? & (1 << 6) != 0 {
+        base + 0x130
+    } else {
+        base + 0x100
+    };
+    io.write32(start, 1 << 1)
+}
+
 /// DMA addresses and firmware descriptors retained by an Ada cold boot.
 pub struct AdaColdBoot<'a> {
     pub scrubber: Option<&'a super::gsp_image::AdaSec2Dma>,
@@ -2046,6 +2304,10 @@ pub enum AdaBootWait {
     Sec2PreReset,
     StatusQueue,
     InitRpc,
+    HsSuspend,
+    HsHalt,
+    HsDma,
+    HsHandoff,
 }
 
 /// Cold-boot steps recorded before execution, including register polling.
@@ -2063,6 +2325,12 @@ pub enum AdaBootStage {
     StatusQueue,
     InitRpc,
     StaticInfo,
+    HsSuspendWait,
+    HsReset,
+    HsDma,
+    HsStart,
+    HsCoreResume,
+    HsDone,
 }
 
 impl AdaColdBoot<'_> {
@@ -2164,6 +2432,19 @@ impl AdaColdBoot<'_> {
             self.init_sequence,
             || retry(AdaBootWait::InitRpc),
             unhandled,
+            |io, payload| {
+                let params = GspHsBinaryParams::decode(payload)?;
+                load_and_execute_hs_binary(
+                    io,
+                    &params,
+                    self.libos_args_dma,
+                    self.app_version,
+                    self.chip_id0,
+                    self.poll_limit,
+                    &retry,
+                    &mut progress,
+                )
+            },
         )?;
         progress(AdaBootStage::StaticInfo);
         let info = R620StaticInfo::decode(&frame[..size])?;

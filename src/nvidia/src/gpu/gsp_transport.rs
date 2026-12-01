@@ -444,15 +444,16 @@ impl R620LinkedQueues {
     /// `(nvdm_type, id)` and fails with `NOT_SUPPORTED` instead of being
     /// acknowledged without service.
     #[allow(clippy::too_many_arguments)]
-    pub fn init_rpc(
+    pub fn init_rpc<R: RegisterIo>(
         &mut self,
-        io: &mut impl RegisterIo,
+        io: &mut R,
         memory: &mut impl R620QueueMemory,
         frame: &mut [u8],
         system_info: &[u8],
         sequence: u64,
         mut retry: impl FnMut() -> bool,
         mut unhandled: impl FnMut(u32, u32),
+        mut exec_hs_binary: impl FnMut(&mut R, &[u8]) -> Result<(), NvStatus>,
     ) -> Result<usize, NvStatus> {
         use super::gsp_rpc::{gmcapi_cmd, GmcApiHeader, NVDM_TYPE_GMCAPI};
         const RESPONSE_CAPACITY: u32 = 48 * 1024;
@@ -490,6 +491,16 @@ impl R620LinkedQueues {
                 R620Incoming::Rm(rpc, _) => {
                     unhandled(NVDM_TYPE_RM_RPC.into(), rpc.function);
                     return Err(NvStatus::NOT_SUPPORTED);
+                }
+                // The handler is an event callback: it gets no response.
+                R620Incoming::Gmc(request, payload)
+                    if !request.is_response()
+                        && request.command_id() == gmcapi_cmd::EXEC_HS_BINARY =>
+                {
+                    exec_hs_binary(io, payload)?;
+                    if !retry() {
+                        return Err(NvStatus(0x65));
+                    }
                 }
                 R620Incoming::Gmc(other, _) => {
                     unhandled(NVDM_TYPE_GMCAPI.into(), other.command_id());
@@ -1674,7 +1685,8 @@ mod tests {
                 &system,
                 sequence,
                 || { false },
-                |_, _| panic!("unexpected callback")
+                |_, _| panic!("unexpected callback"),
+                |_, _| panic!("unexpected hs binary")
             ),
             Ok(response.len()),
         );
@@ -1764,7 +1776,8 @@ mod tests {
                     &system,
                     sequence,
                     || true,
-                    |_, _| panic!("event must be drained silently")
+                    |_, _| panic!("event must be drained silently"),
+                    |_, _| panic!("unexpected hs binary")
                 ),
                 Ok(16),
             );
@@ -1808,7 +1821,8 @@ mod tests {
                 &system,
                 sequence,
                 || false,
-                |kind, id| seen = Some((kind, id))
+                |kind, id| seen = Some((kind, id)),
+                |_, _| Err(NvStatus::NOT_SUPPORTED),
             ),
             Err(NvStatus::NOT_SUPPORTED),
         );
@@ -1826,8 +1840,8 @@ mod tests {
         regs.commanded = false;
         pack_gmcapi_620(
             &mut dma.0[0x42000..],
-            GmcApiHeader::request(gmcapi_cmd::EXEC_HS_BINARY, 0, 7, 0),
-            &[],
+            GmcApiHeader::request(gmcapi_cmd::EXEC_HS_BINARY, 80, 7, 0),
+            &[0x5a; 80],
         )
         .unwrap();
         let mut queue = R620LinkedQueues::link(
@@ -1847,6 +1861,7 @@ mod tests {
         )
         .unwrap();
         let mut seen = None;
+        let mut payload_len = 0;
         assert_eq!(
             queue.init_rpc(
                 &mut regs,
@@ -1855,17 +1870,16 @@ mod tests {
                 &system,
                 sequence,
                 || false,
-                |kind, id| { seen = Some((kind, id)) }
+                |kind, id| { seen = Some((kind, id)) },
+                |_, payload| {
+                    payload_len = payload.len();
+                    Err(NvStatus(0x42))
+                }
             ),
-            Err(NvStatus::NOT_SUPPORTED),
+            Err(NvStatus(0x42)),
         );
-        assert_eq!(
-            seen,
-            Some((
-                super::super::gsp_rpc::NVDM_TYPE_GMCAPI as u32,
-                gmcapi_cmd::EXEC_HS_BINARY
-            ))
-        );
+        assert_eq!(payload_len, 80);
+        assert_eq!(seen, None);
     }
 
     fn build_sim_gsp_elf(
