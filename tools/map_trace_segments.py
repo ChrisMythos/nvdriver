@@ -1008,9 +1008,11 @@ def main():
     parser.add_argument("--check", action="store_true", help="compare with the existing report")
     arguments = parser.parse_args()
     report = build()
+    if report["problems"]:
+        for problem in report["problems"]:
+            print("PROBLEM:", problem, file=sys.stderr)
+        return 1
     text = json.dumps(report, indent=1) + "\n"
-    for problem in report["problems"]:
-        print("PROBLEM:", problem, file=sys.stderr)
     if arguments.check:
         if not REPORT.exists():
             print("report is missing", file=sys.stderr)
@@ -1031,7 +1033,7 @@ def main():
     else:
         REPORT.write_text(text)
         print(f"wrote {REPORT.relative_to(ROOT)}: {len(report['segments'])} segments")
-    return 1 if report["problems"] else 0
+    return 0
 
 
 if __name__ == "__main__":
