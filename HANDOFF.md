@@ -25,6 +25,12 @@ checks /sys/module/nvidia/initstate (module is nvidia_rs) and never reaches an i
 nvidia-smi ENUMERATES the RTX 4060 (fields N/A/ERR!: controls 0x20800513/2068/1303/131, class 0xde, 0x800288 -> 0x56 NOT_SUPPORTED).
 Next: implement those controls; make stock nvidia-smi work without launcher (needs /sys/module/nvidia/initstate). FBIF ctl bit7 is set like the FWSEC path (not in upstream).
 
+
+### 0b. RM forwarding to GSP (installed, untested on hardware)
+
+`r620_post_execute` (gsp_bringup.rs) replays controls/allocs the local server answers NOT_SUPPORTED (0x56) on GSP-RM via the parked runtime worker (`nv_rs_runtime_request_rm`, park event 4). Root/device/subdevice are mirrored lazily. Notes `0x47530030/31` carry cmd/class then status. After reboot: `sudo modprobe nvidia; timeout 30 nvidia-smi; sudo journalctl -k -b -g nvidia_rs`. Resume with `copilot --continue`.
+
+
 ## 0. Latest status (2026-11-28 04:00 UTC)
 
 - **BUMPED `nvdriver`'S TURING–BLACKWELL–RUBIN GSP-RM PATH TO NVIDIA `620.70.06` (`nvidia_rs.ko` SHA-256 `eb330d03fd3e77f5d681986cde00c6c5520f50ab0e11d7381aabb7e43f708d6f`): `19/19` 620.70.06 C-HEADER PARITY ORACLE + `30/30 validate_all.sh` (`863` TESTS) + `119/119 mock_gv100_diff.py` (`0` DIFFS) + `76/76` UVM + `1/1` MODESET + `10/10` KERNEL ABI (`largest_stack: 1000`)!**
