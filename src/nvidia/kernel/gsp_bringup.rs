@@ -1443,13 +1443,13 @@ impl R620PreparedDma {
             unsafe { nv_rs_os_busy_us(10) };
             LinuxClock.monotonic_ns().saturating_sub(start) < 10_000_000_000
         };
-        queues.submit_rm_rpc(io, &mut memory, frame, &request, payload, deadline)?;
         let pci = unsafe { (*ptr::addr_of!(RM_FORWARD)).pci };
-        let (header, bytes) = queues.wait_rm_reply(
+        let (header, bytes) = queues.rm_rpc(
             io,
             &mut memory,
             frame,
             &request,
+            payload,
             |_, incoming| {
                 log_r620_incoming(pci, &incoming);
                 Ok(())
