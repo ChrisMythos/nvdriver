@@ -137,11 +137,14 @@ impl Device {
 }
 pub fn version_check<const R620: bool>(bytes: &mut [u8]) -> i32 {
     // Specialize each profile so the kernel build can inline copies of the version.
-    let driver_version: &[u8] = if R620 {
-        &R620_DRIVER_VERSION_Z[..R620_DRIVER_VERSION_Z.len() - 1]
+    let mut driver_version_buf = [0u8; 64];
+    let abi = if R620 {
+        nv_rs_core::rmapi::client::ClientAbi::R620
     } else {
-        DRIVER_VERSION
+        nv_rs_core::rmapi::client::ClientAbi::R580
     };
+    let driver_version_len = nv_rs_core::rmapi::client::copy_driver_version(abi, &mut driver_version_buf);
+    let driver_version = &driver_version_buf[..driver_version_len];
     let Ok(mut request) = RmApiVersion::decode(bytes) else {
         return EINVAL;
     };
@@ -177,7 +180,11 @@ pub fn version_check<const R620: bool>(bytes: &mut [u8]) -> i32 {
         }
     }
     if query || !matched {
-        request.version_string[..driver_version.len()].copy_from_slice(driver_version);
+        let mut index = 0;
+        while index < driver_version.len() {
+            request.version_string[index] = core::hint::black_box(driver_version[index]);
+            index += 1;
+        }
         request.version_string[driver_version.len()] = 0;
     }
     if request.encode(bytes).is_err() {

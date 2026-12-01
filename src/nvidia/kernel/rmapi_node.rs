@@ -1621,10 +1621,9 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             nested,
             &mut pending,
         );
-        for write in &pending.writes[..pending.count] {
+        for (index, write) in pending.writes[..pending.count].iter().enumerate() {
             let dst = write.address as *mut u8;
-            let src = write.text.as_ptr();
-            let len = write.text.len();
+            let (src, len) = unsafe { driver_write_bytes(write, index) };
             if !dst.is_null() && len != 0 && (dst as usize) != (src as usize) {
                 let mut i = 0;
                 while i < len {
@@ -1744,12 +1743,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         #[cfg(not(nv_rs_edu_guest))]
         crate::gsp_bringup::r620_post_execute(escape, top, block(params, params_length));
         for (index, write) in pending.writes[..pending.count].iter().enumerate() {
+            let (data, length) = unsafe { driver_write_bytes(write, index) };
             ptr::write(
                 writes.add(index),
                 RmapiWrite {
                     address: write.address,
-                    data: write.text.as_ptr(),
-                    length: write.text.len(),
+                    data,
+                    length,
                 },
             );
         }
@@ -1932,6 +1932,48 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
         }
         (&mut *node).gpus.force_p2p = force_p2p;
         0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        unsafe { publish_driver_version_override(&[]) };
+        return;
+    }
+    unsafe {
+        publish_driver_version_override(core::slice::from_raw_parts(ptr, len.min(63)));
+    }
+}
+
+static mut DRIVER_VERSION_Z_BUF: [u8; 64] = [0; 64];
+static mut DRIVER_VERSION_Z_LEN: usize = 0;
+
+unsafe fn publish_driver_version_override(bytes: &[u8]) {
+    nv_rs_core::rmapi::client::set_driver_version_override(bytes);
+    let mut copy = [0u8; 64];
+    let len = nv_rs_core::rmapi::client::copy_driver_version(ClientAbi::R580, &mut copy);
+    unsafe {
+        let dst = core::ptr::addr_of_mut!(DRIVER_VERSION_Z_BUF).cast::<u8>();
+        for index in 0..=len {
+            core::ptr::write_volatile(dst.add(index), copy[index]);
+        }
+        DRIVER_VERSION_Z_LEN = len;
+    }
+}
+
+unsafe fn driver_write_bytes(
+    write: &nv_rs_core::rmapi::client::UserWrite,
+    index: usize,
+) -> (*const u8, usize) {
+    let len = unsafe { DRIVER_VERSION_Z_LEN };
+    if index == 0 && len != 0 {
+        (
+            unsafe { core::ptr::addr_of!(DRIVER_VERSION_Z_BUF).cast::<u8>() },
+            len + 1,
+        )
+    } else {
+        (write.text.as_ptr(), write.text.len())
     }
 }
 

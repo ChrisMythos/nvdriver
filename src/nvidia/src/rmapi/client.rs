@@ -21,6 +21,7 @@
 //! The handlers read the GPU manager's probed table, its attached-GPU table and a few
 //! fields of each attached GPU object; [`SystemView`] supplies exactly those inputs.
 use crate::rmapi::status;
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use nv_rs_abi::NvStatus;
 
 pub const MAX_GPUS: usize = 32;
@@ -92,6 +93,56 @@ pub const CHANGELIST: u32 = 0x024a_e753;
 pub const DRIVER_VERSION_Z: &[u8] = b"580.178.04\0";
 pub const VERSION_Z: &[u8] = b"rel/gpu_drv/r580/r582_73-627\0";
 pub const TITLE_Z: &[u8] = b"Private r582_73 rel/gpu_drv/r580/r582_73-627 unknown\0";
+const MAX_DRIVER_VERSION_LEN: usize = 63;
+static DRIVER_VERSION_OVERRIDE: [AtomicU8; 64] = [const { AtomicU8::new(0) }; 64];
+static DRIVER_VERSION_OVERRIDE_LEN: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_driver_version_override(version: &[u8]) {
+    let mut len = 0;
+    for &byte in version.iter().take(MAX_DRIVER_VERSION_LEN) {
+        if byte == 0 {
+            break;
+        }
+        DRIVER_VERSION_OVERRIDE[len].store(byte, Ordering::Relaxed);
+        len += 1;
+    }
+    DRIVER_VERSION_OVERRIDE[len].store(0, Ordering::Relaxed);
+    DRIVER_VERSION_OVERRIDE_LEN.store(len, Ordering::Release);
+}
+
+pub fn copy_driver_version(abi: ClientAbi, out: &mut [u8; 64]) -> usize {
+    let len = DRIVER_VERSION_OVERRIDE_LEN
+        .load(Ordering::Acquire)
+        .min(MAX_DRIVER_VERSION_LEN);
+    if len == 0 {
+        match abi {
+            ClientAbi::R580 => {
+                let mut index = 0;
+                while index < DRIVER_VERSION.len() {
+                    out[index] = core::hint::black_box(DRIVER_VERSION[index]);
+                    index += 1;
+                }
+                out[DRIVER_VERSION.len()] = 0;
+                return DRIVER_VERSION.len();
+            }
+            ClientAbi::R620 => {
+                let version = &nv_rs_abi::R620_DRIVER_VERSION_Z[..9];
+                let mut index = 0;
+                while index < version.len() {
+                    out[index] = core::hint::black_box(version[index]);
+                    index += 1;
+                }
+                out[version.len()] = 0;
+                return version.len();
+            }
+        }
+    }
+    for index in 0..len {
+        out[index] = DRIVER_VERSION_OVERRIDE[index].load(Ordering::Relaxed);
+    }
+    out[len] = 0;
+    len
+}
 
 /// Linux userspace RM ABI, independent of the firmware RPC protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -686,7 +737,13 @@ pub fn build_version_v2(abi: ClientAbi, params: &mut [u8]) -> NvStatus {
     for byte in params.iter_mut() {
         *byte = core::hint::black_box(0);
     }
-    put_string(params, 0, identity.driver);
+    let mut driver = [0u8; 64];
+    let driver_len = copy_driver_version(abi, &mut driver);
+    let mut index = 0;
+    while index < driver_len {
+        params[index] = core::hint::black_box(driver[index]);
+        index += 1;
+    }
     put_string(params, 256, identity.version);
     put_string(params, 512, identity.branch);
     put_string(params, 768, identity.title);
@@ -985,6 +1042,19 @@ pub(crate) mod tests {
         }
         assert_eq!(&v2[512..520], b"r621_20\0");
         assert_eq!([get(&v2, 1024), get(&v2, 1028)], [39_357_056; 2]);
+    }
+    #[test]
+    fn driver_version_override_is_independent_of_client_abi() {
+        set_driver_version_override(b"555.42.02");
+        for abi in [ClientAbi::R580, ClientAbi::R620] {
+            let mut out = [0u8; 64];
+            assert_eq!(copy_driver_version(abi, &mut out), 9);
+            assert_eq!(&out[..10], b"555.42.02\0");
+            let mut params = [0u8; 1032];
+            assert_eq!(build_version_v2(abi, &mut params), status::OK);
+            assert_eq!(&params[..10], b"555.42.02\0");
+        }
+        set_driver_version_override(&[]);
     }
     #[test]
     fn share_policy_statuses() {
