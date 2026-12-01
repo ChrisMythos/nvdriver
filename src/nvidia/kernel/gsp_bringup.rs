@@ -39,7 +39,11 @@ use nv_rs_core::{
         gsp_image,
         gsp_info::{R620GpuIdentity, R620PciInfo, R620StaticInfo, R620SystemInfo},
         gsp_rpc::{
-            encode_set_page_directory_620, event, func, set_page_directory_params_620,
+            encode_channel_alloc_620, encode_set_page_directory_620, event, func,
+            promote_fault_method_buffers_params, set_page_directory_params_620,
+            ChannelAllocInputs, MemDescParams, ADDR_FBMEM, ADDR_SYSMEM,
+            CHANNEL_ALLOC_PARAMS_620, PROMOTE_FAULT_METHOD_BUFFERS_CMD,
+            PROMOTE_FAULT_METHOD_BUFFERS_PARAMS,
             ContinuationAssembler, RpcHeader, DupObjectPayload, FreePayload, GspAbiVersion,
             GspPostNocatRecord, MapMemoryDmaPayload, RmAllocHeader, RmControlHeader,
             UnloadingGuestDriverPayload, ALLOC_ROOT_PAYLOAD_BYTES, DEFAULT_GSP_ABI,
@@ -948,6 +952,8 @@ fn report_r620_status_queue(
 
 #[cfg(not(nv_rs_edu_guest))]
 const RM_STATUS_NOT_SUPPORTED: u32 = 0x56;
+const RM_STATUS_INVALID_STATE: u32 = 0x40;
+const RM_STATUS_INVALID_OBJECT_HANDLE: u32 = 0x33;
 #[cfg(not(nv_rs_edu_guest))]
 const RM_MIRROR_MAX: usize = 256;
 #[cfg(not(nv_rs_edu_guest))]
@@ -1009,6 +1015,25 @@ struct RmForward {
     usd_sent: bool,
     usd_params: [u8; 64],
     usd_fb: [u8; 1032],
+    chan_params: [u8; CHANNEL_ALLOC_PARAMS_620],
+    chan_ctl: [u8; PROMOTE_FAULT_METHOD_BUFFERS_PARAMS],
+    tsgs: [TsgMethodBuffers; RM_TSG_MAX],
+    next_chid: u32,
+    fb_top: u64,
+    next_internal: u32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const RM_TSG_MAX: usize = 16;
+
+/// The fault method buffers CPU-RM keeps for a channel group it forwarded to GSP-RM.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct TsgMethodBuffers {
+    used: bool,
+    client: u32,
+    tsg: u32,
+    buffers: [MemDescParams; 2],
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1046,6 +1071,19 @@ static mut RM_FORWARD: RmForward = RmForward {
     usd_sent: false,
     usd_params: [0; 64],
     usd_fb: [0; 1032],
+    chan_params: [0; CHANNEL_ALLOC_PARAMS_620],
+    chan_ctl: [0; PROMOTE_FAULT_METHOD_BUFFERS_PARAMS],
+    tsgs: [const {
+        TsgMethodBuffers {
+            used: false,
+            client: 0,
+            tsg: 0,
+            buffers: [MemDescParams { base: 0, size: 0, address_space: 0, cache_attrib: 0 }; 2],
+        }
+    }; RM_TSG_MAX],
+    next_chid: 0,
+    fb_top: 0,
+    next_internal: 0xfe00_0000,
 };
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1310,7 +1348,7 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                     state.record(client, parent, object, class, params, false);
                 }
             } else if live
-                && (status == RM_STATUS_NOT_SUPPORTED || (class == 0x9067 && status == 0x57))
+                && (status == RM_STATUS_NOT_SUPPORTED || (matches!(class, 0x9067 | 0xc56f) && status == 0x57))
             {
                 state.request = RmRequest {
                     kind: RM_REQ_ALLOC,
@@ -1532,6 +1570,8 @@ fn rm_alloc_wire_len(class: u32, params_len: usize) -> usize {
     } else if class == 0x9067 && params_len == 12 {
         // NV_CTXSHARE_ALLOCATION_PARAMETERS gained a trailing `reserved` handle in 620.
         16
+    } else if class == 0xc56f && params_len < 376 {
+        376
     } else {
         params_len
     }
@@ -1656,6 +1696,248 @@ fn rm_fb_fixup(params: &mut [u8]) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn rm_send_control(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    (client, object, cmd): (u32, u32, u32),
+    params: &mut [u8],
+) -> u32 {
+    let sequence = rm_next_sequence(state);
+    let total = RM_CONTROL_HEADER_BYTES + params.len();
+    if total > RM_SCRATCH_BYTES {
+        return NvStatus::INVALID_ARGUMENT.0;
+    }
+    let scratch = &mut state.scratch;
+    zero_bytes_novec(&mut scratch[..RM_CONTROL_HEADER_BYTES]);
+    wr_u32_le(scratch, 0x00, client);
+    wr_u32_le(scratch, 0x04, object);
+    wr_u32_le(scratch, 0x08, cmd);
+    wr_u32_le(scratch, 0x10, params.len() as u32);
+    copy_bytes_novec(&mut scratch[RM_CONTROL_HEADER_BYTES..total], params);
+    match owner.rm_rpc(io, frame, sequence, func::GSP_RM_CONTROL, &scratch[..total]) {
+        Ok((0, bytes)) if bytes >= RM_CONTROL_HEADER_BYTES => {
+            let reply = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+            let out = (bytes - RM_CONTROL_HEADER_BYTES).min(params.len());
+            copy_bytes_novec(
+                &mut params[..out],
+                &frame[reply + RM_CONTROL_HEADER_BYTES..reply + RM_CONTROL_HEADER_BYTES + out],
+            );
+            if cmd == 0x2080_1303 {
+                rm_fb_fixup(params);
+            }
+            rd_u32_le(&frame[reply..], 0x0c)
+        }
+        Ok((0, _)) => NvStatus::INVALID_ARGUMENT.0,
+        Ok((result, _)) => result,
+        Err(status) => status.0,
+    }
+}
+
+/// Takes `bytes` of framebuffer from the top of the region GSP-RM reported, and records it
+/// as a video object of the client so the local allocator does not hand it out again.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_fb_internal_alloc(state: &mut RmForward, client: u32, parent: u32, bytes: u64) -> Option<u64> {
+    let (base, last) = unsafe { crate::rmapi_node::r620_video_region(client, parent)? };
+    if state.fb_top == 0 || state.fb_top > last + 1 {
+        state.fb_top = (last + 1) & !0xfff;
+    }
+    let bytes = (bytes + 0xfff) & !0xfff;
+    let start = state.fb_top.checked_sub(bytes)?;
+    if start < base {
+        return None;
+    }
+    state.next_internal = state.next_internal.wrapping_add(1);
+    let handle = state.next_internal;
+    if !unsafe { crate::rmapi_node::register_forwarded_video(client, parent, handle, start, bytes, 0) } {
+        return None;
+    }
+    state.fb_top = start;
+    Some(start)
+}
+
+/// Zeroes framebuffer through the PRAMIN window (the CPU has no BAR1/BAR2 mapping yet).
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_fb_zero(io: &mut LockedGpuRegisters, address: u64, bytes: u64) -> bool {
+    const WINDOW: u32 = 0x1700;
+    const PRAMIN: u32 = 0x70_0000;
+    let Ok(saved) = io.read(WINDOW) else { return false };
+    let mut done = 0u64;
+    let mut ok = true;
+    while done < bytes && ok {
+        let at = address + done;
+        ok = io.write(WINDOW, (at >> 16) as u32).is_ok();
+        let mut offset = (at & 0xffff) as u32;
+        while ok && offset < 0x1_0000 && done < bytes {
+            ok = io.write(PRAMIN + offset, 0).is_ok();
+            offset += 4;
+            done += 4;
+        }
+    }
+    let _ = io.write(WINDOW, saved);
+    ok
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" {
+    fn nv_rs_rmapi_os_page_phys(token: u64, page_index: u64, phys: *mut u64) -> u32;
+}
+
+/// `memdescGetPhysAddr` for a client memory object: its aperture, base and size.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_client_memory(client: u32, handle: u32) -> Option<MemDescParams> {
+    let (video, _gpu, token, size, _kind) = unsafe { crate::rmapi_node::lookup_memory(client, handle)? };
+    if video {
+        return Some(MemDescParams { base: token, size, address_space: ADDR_FBMEM, cache_attrib: 1 });
+    }
+    let mut phys = 0u64;
+    if unsafe { nv_rs_rmapi_os_page_phys(token, 0, &mut phys) } != 0 {
+        return None;
+    }
+    Some(MemDescParams { base: phys, size, address_space: ADDR_SYSMEM, cache_attrib: 0 })
+}
+
+/// The channel group's fault method buffers, built and promoted to GSP-RM on first use
+/// (`kchangrpAllocFaultMethodBuffers_GV100`, `kchangrpapiConstruct`). They live in
+/// framebuffer here; the original puts them in cached system memory.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_tsg_method_buffers(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    (client, subdevice, tsg): (u32, u32, u32),
+) -> Result<[MemDescParams; 2], u32> {
+    if let Some(entry) = state.tsgs.iter().find(|t| t.used && t.client == client && t.tsg == tsg) {
+        return Ok(entry.buffers);
+    }
+    let mut size_params = [0u8; 4];
+    let status = rm_send_control(owner, io, frame, state, (client, subdevice, 0x2080_2a08), &mut size_params);
+    let size = u64::from(rd_u32_le(&size_params, 0));
+    if status != 0 || size == 0 {
+        return Err(if status != 0 { status } else { RM_STATUS_INVALID_STATE });
+    }
+    let mut buffers = [MemDescParams { base: 0, size, address_space: ADDR_FBMEM, cache_attrib: 0 }; 2];
+    for slot in buffers.iter_mut() {
+        let Some(base) = rm_fb_internal_alloc(state, client, subdevice, size) else {
+            return Err(NvStatus::INSUFFICIENT_RESOURCES.0);
+        };
+        if !rm_fb_zero(io, base, (size + 0xfff) & !0xfff) {
+            return Err(RM_STATUS_INVALID_STATE);
+        }
+        slot.base = base;
+    }
+    let encoded = promote_fault_method_buffers_params(&buffers);
+    copy_bytes_novec(&mut state.chan_ctl, &encoded);
+    let ctl = unsafe {
+        core::slice::from_raw_parts_mut(
+            ptr::addr_of_mut!(state.chan_ctl).cast::<u8>(),
+            PROMOTE_FAULT_METHOD_BUFFERS_PARAMS,
+        )
+    };
+    let status = rm_send_control(owner, io, frame, state, (client, tsg, PROMOTE_FAULT_METHOD_BUFFERS_CMD), ctl);
+    if status != 0 {
+        return Err(status);
+    }
+    if let Some(slot) = state.tsgs.iter_mut().find(|t| !t.used) {
+        *slot = TsgMethodBuffers { used: true, client, tsg, buffers };
+    }
+    Ok(buffers)
+}
+
+/// A GPFIFO channel (class 0xc56f) as CPU-RM forwards it to GSP-RM: the client's request
+/// plus the ChID, instance block, USERD, error notifier and method buffer CPU-RM owns
+/// (`_kchannelSendChannelAllocRpc`).
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_channel_alloc(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    (client, parent, object): (u32, u32, u32),
+    params: &mut [u8],
+) -> u32 {
+    let Some(subdevice) = state
+        .entries
+        .iter()
+        .find(|e| e.used && e.mirrored && e.client == client && e.class == 0x2080)
+        .map(|e| e.object)
+    else {
+        return RM_STATUS_INVALID_STATE;
+    };
+    if params.len() < 152 {
+        return NvStatus::INVALID_ARGUMENT.0;
+    }
+    let flags = rd_u32_le(params, 20);
+    let runqueue = ((flags >> 4) & 1) as usize;
+    let buffers = match rm_tsg_method_buffers(owner, io, frame, state, (client, subdevice, parent)) {
+        Ok(buffers) => buffers,
+        Err(status) => return status,
+    };
+    let Some(mut userd) = rm_client_memory(client, rd_u32_le(params, 36)) else {
+        return RM_STATUS_INVALID_OBJECT_HANDLE;
+    };
+    userd.base += rd_u64_le(params, 72);
+    userd.size = 512;
+    let error_handle = rd_u32_le(params, 0);
+    let error_notifier = if error_handle != 0 {
+        match rm_client_memory(client, error_handle) {
+            Some(mem) => Some(mem),
+            None => return RM_STATUS_INVALID_OBJECT_HANDLE,
+        }
+    } else {
+        None
+    };
+    let Some(instance_base) = rm_fb_internal_alloc(state, client, subdevice, 0x1000) else {
+        return NvStatus::INSUFFICIENT_RESOURCES.0;
+    };
+    if !rm_fb_zero(io, instance_base, 0x1000) {
+        return RM_STATUS_INVALID_STATE;
+    }
+    let instance = MemDescParams { base: instance_base, size: 0x1000, address_space: ADDR_FBMEM, cache_attrib: 1 };
+    let mut inputs = ChannelAllocInputs {
+        chid: state.next_chid,
+        instance,
+        ramfc: MemDescParams { size: 0x200, ..instance },
+        userd,
+        mthdbuf: buffers[runqueue],
+        error_notifier,
+        privilege: 0,
+        process_id: 0,
+    };
+    let mut status = RM_STATUS_INVALID_STATE;
+    for _ in 0..8 {
+        if encode_channel_alloc_620(
+            unsafe { &mut *ptr::addr_of_mut!(state.chan_params) },
+            params,
+            &inputs,
+        )
+        .is_err()
+        {
+            return NvStatus::INVALID_ARGUMENT.0;
+        }
+        let wire = unsafe {
+            core::slice::from_raw_parts_mut(
+                ptr::addr_of_mut!(state.chan_params).cast::<u8>(),
+                CHANNEL_ALLOC_PARAMS_620,
+            )
+        };
+        status = rm_send_alloc(owner, io, frame, state, (client, parent, object, 0xc56f), wire);
+        unsafe {
+            nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0xc400_0000 | inputs.chid);
+            nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, status);
+        }
+        inputs.chid += 1;
+        if status == 0 {
+            break;
+        }
+    }
+    state.next_chid = inputs.chid;
+    status
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 {
     let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
         return -19;
@@ -1684,36 +1966,9 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
     let status = if mirror != 0 {
         mirror
     } else if kind == RM_REQ_CONTROL {
-        let sequence = rm_next_sequence(state);
-        let total = RM_CONTROL_HEADER_BYTES + params.len();
-        if total > RM_SCRATCH_BYTES {
-            NvStatus::INVALID_ARGUMENT.0
-        } else {
-            let scratch = &mut state.scratch;
-            zero_bytes_novec(&mut scratch[..RM_CONTROL_HEADER_BYTES]);
-            wr_u32_le(scratch, 0x00, client);
-            wr_u32_le(scratch, 0x04, object);
-            wr_u32_le(scratch, 0x08, class_or_cmd);
-            wr_u32_le(scratch, 0x10, params.len() as u32);
-            copy_bytes_novec(&mut scratch[RM_CONTROL_HEADER_BYTES..total], params);
-            match owner.rm_rpc(&mut guard, frame, sequence, func::GSP_RM_CONTROL, &scratch[..total]) {
-                Ok((0, bytes)) if bytes >= RM_CONTROL_HEADER_BYTES => {
-                    let reply = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
-                    let out = (bytes - RM_CONTROL_HEADER_BYTES).min(params.len());
-                    copy_bytes_novec(
-                        &mut params[..out],
-                        &frame[reply + RM_CONTROL_HEADER_BYTES..reply + RM_CONTROL_HEADER_BYTES + out],
-                    );
-                    if class_or_cmd == 0x2080_1303 {
-                        rm_fb_fixup(params);
-                    }
-                    rd_u32_le(&frame[reply..], 0x0c)
-                }
-                Ok((0, _)) => NvStatus::INVALID_ARGUMENT.0,
-                Ok((result, _)) => result,
-                Err(status) => status.0,
-            }
-        }
+        rm_send_control(owner, &mut guard, frame, state, (client, object, class_or_cmd), params)
+    } else if kind == RM_REQ_ALLOC && class_or_cmd == 0xc56f {
+        rm_channel_alloc(owner, &mut guard, frame, state, (client, parent, object), params)
     } else if kind == RM_REQ_ALLOC {
         rm_send_alloc(owner, &mut guard, frame, state, (client, parent, object, class_or_cmd), params)
     } else if kind == RM_REQ_SET_PAGE_DIRECTORY {
