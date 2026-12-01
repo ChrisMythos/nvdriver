@@ -6,12 +6,15 @@
 # Needs development mode (tools/dev_mode.sh on): any process holding a node pins the module.
 # The runtime thread keeps a module reference while a GPU is bound, so the script first
 # unbinds the GPUs from nvidia_rs (the driver's own remove/teardown path) and then rmmods.
+# Module parameters default to the line below (modprobe.d is not read); pass overrides as
+# arguments, with or without a leading module path.
 # A wedged GSP-RM makes unbind/rmmod wait forever; the script then reports it and leaves
 # the stuck command behind.
 set -u
 cd "$(dirname "$0")/.." || exit 2
-KO=${1:-kernel-open/nvidia_rs.ko}
-[ $# -gt 0 ] && shift
+KO=kernel-open/nvidia_rs.ko
+# A leading name=value is a module parameter, not the module path.
+case "${1:-}" in ""|*=*) ;; *) KO=$1; shift ;; esac
 PARAMS="pci_target=* runtime_engines=1 rm_api=620 experimental_r620_ada=1 dyndbg=+p $*"
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
@@ -35,7 +38,16 @@ if [ -e /sys/module/nvidia_rs ]; then
         exit 1
     fi
     for d in /sys/bus/pci/drivers/nvidia_rs/0000:*; do
-        [ -e "$d" ] && echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
+        [ -e "$d" ] || continue
+        echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null &
+        UNBIND=$!
+        i=0
+        while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
+        if kill -0 "$UNBIND" 2>/dev/null; then
+            echo "unbind of ${d##*/} has not returned after 60 s; not attempting rmmod or insmod."
+            sudo journalctl -k --no-pager --since "$STAMP" | tail -20
+            exit 1
+        fi
     done
     sudo rmmod nvidia_rs &
     RMMOD=$!

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 // Presence marker only. nvidia-modprobe -u (run by libcuda) tests
 // /sys/module/nvidia_uvm/initstate before libcuda opens the UVM node, and the
-// Rust driver serves UVM from nvidia_rs. This module owns no hardware,
-// exports nothing and registers no devices.
+// Rust driver serves UVM from nvidia_rs. libcuda needs /dev/nvidia-uvm to exist
+// (or nvidia-uvm in /proc/devices); this module does not add it to /proc/devices,
+// so the udev rule provides the node. It owns no hardware and exports nothing.
 #include <linux/init.h>
 #include <linux/module.h>
 
