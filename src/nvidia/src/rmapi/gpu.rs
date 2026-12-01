@@ -4217,6 +4217,42 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         )
     }
 
+    /// 0xde (`RM_USER_SHARED_DATA`): one page of the OS that GSP-RM fills, shared per GPU.
+    fn user_shared_data(&mut self, object: &ObjectRef) -> NvStatus {
+        let Some(device) = self.device_above(object) else {
+            return status::INVALID_OBJECT_PARENT;
+        };
+        if !self.classes.memory.has_room() {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        let pages = match self.os.shared_pages(device.gpu_id) {
+            Ok(pages) => pages,
+            Err(status) => return status,
+        };
+        let result = self.memory_entry(
+            object,
+            memory::Object {
+                client: object.client,
+                handle: object.handle,
+                gpu: device.gpu_id,
+                size: 0x1000,
+                backing: Backing::System {
+                    pages,
+                    contiguous: true,
+                    cache: 0,
+                    gpu_cacheable: false,
+                    kernel_mapped: false,
+                },
+                p2p: 0,
+                duped: false,
+            },
+        );
+        if result != status::OK {
+            self.os.free_pages(device.gpu_id, pages, 1, true, 0);
+        }
+        result
+    }
+
     /// 0x50a0 (`memory::virtual_memory`): a range of an RM-managed address space.
     fn virtual_memory(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
         let Some(device) = self.device_above(object) else {
@@ -4860,6 +4896,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_VIDEO => self.video_memory(object, params),
             memory::CLASS_SYSTEM => self.system_memory(object, params),
             memory::CLASS_VIRTUAL => self.virtual_memory(object, params),
+            memory::CLASS_USER_SHARED_DATA => self.user_shared_data(object),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
             memory::CLASS_USERMODE => self.register_window(object, 0x81_0000, 0x1_0000, true),
             memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),

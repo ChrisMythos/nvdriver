@@ -157,6 +157,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_request_rm(pci: *mut c_void) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize) -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32);
@@ -995,6 +997,11 @@ struct RmForward {
     entries: [RmMirrorEntry; RM_MIRROR_MAX],
     scratch: [u8; RM_SCRATCH_BYTES],
     mirror_params: [u8; RM_MIRROR_PARAMS],
+    usd_token: u64,
+    usd_phys: u64,
+    usd_sent: bool,
+    usd_params: [u8; 64],
+    usd_fb: [u8; 1032],
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1027,6 +1034,11 @@ static mut RM_FORWARD: RmForward = RmForward {
     }; RM_MIRROR_MAX],
     scratch: [0; RM_SCRATCH_BYTES],
     mirror_params: [0; RM_MIRROR_PARAMS],
+    usd_token: 0,
+    usd_phys: 0,
+    usd_sent: false,
+    usd_params: [0; 64],
+    usd_fb: [0; 1032],
 };
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1090,7 +1102,103 @@ impl RmForward {
 /// Registers the runtime worker's PCI token for process-context forwarding.
 #[cfg(not(nv_rs_edu_guest))]
 fn rm_forward_publish(pci: *mut c_void) {
-    rm_forward().pci = pci;
+    let state = rm_forward();
+    state.pci = pci;
+    // A new runtime boots GSP-RM again; it knows nothing of the shared-data page yet.
+    state.usd_sent = false;
+}
+
+/// The shared-data page allocation (0 before the first RM_USER_SHARED_DATA object).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_usd_token() -> u64 {
+    rm_forward().usd_token
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_usd_register(token: u64, phys: u64) {
+    let state = rm_forward();
+    state.usd_token = token;
+    state.usd_phys = phys;
+    state.usd_sent = false;
+}
+
+/// One forwarded control on `object`; `params` points into `RmForward`.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_usd_control(state: &mut RmForward, ids: (u32, u32), cmd: u32, params: *mut u8, len: usize) -> bool {
+    state.request = RmRequest {
+        kind: RM_REQ_CONTROL,
+        client: ids.0,
+        parent: 0,
+        object: ids.1,
+        class_or_cmd: cmd,
+        params,
+        params_len: len,
+        status: 0,
+    };
+    unsafe { nv_rs_runtime_request_rm(state.pci) == 0 && state.request.status == 0 }
+}
+
+const RUSD_SEQ_VALID: u64 = 0xff00_0000_0000_0002;
+const FB_INFO_BAR1_SIZE: u32 = 0x05;
+const FB_INFO_HEAP_SIZE: u32 = 0x09;
+const FB_INFO_HEAP_FREE: u32 = 0x16;
+const FB_INFO_BAR1_AVAIL: u32 = 0x1d;
+
+/// The non-polled RUSD fields that CPU-RM owns (`_memmgrInitRUSDHeapSize`, the BAR1 size):
+/// taken from the heap numbers GSP-RM reports for the subdevice.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_usd_publish_memory(state: &mut RmForward, ids: (u32, u32)) {
+    const INDICES: [u32; 4] = [FB_INFO_HEAP_SIZE, FB_INFO_HEAP_FREE, FB_INFO_BAR1_SIZE, FB_INFO_BAR1_AVAIL];
+    zero_bytes_novec(&mut state.usd_fb);
+    wr_u32_le(&mut state.usd_fb, 0, INDICES.len() as u32);
+    for (slot, index) in INDICES.iter().enumerate() {
+        wr_u32_le(&mut state.usd_fb, 4 + slot * 8, *index);
+    }
+    let buffer = state.usd_fb.as_mut_ptr();
+    if !rm_usd_control(state, ids, 0x2080_1303, buffer, 1028) {
+        return;
+    }
+    let value = |slot: usize| u64::from(rd_u32_le(&state.usd_fb, 8 + slot * 8));
+    let (heap, free, bar1, bar1_free) = (value(0) << 10, value(1) << 10, value(2), value(3));
+    let record = &mut state.usd_params;
+    zero_bytes_novec(&mut record[..40]);
+    wr_u32_le(record, 8, bar1 as u32);
+    wr_u32_le(record, 12, bar1_free as u32);
+    record[24..32].copy_from_slice(&heap.to_le_bytes());
+    record[32..40].copy_from_slice(&free.to_le_bytes());
+    record[0..8].copy_from_slice(&RUSD_SEQ_VALID.to_le_bytes());
+    record[16..24].copy_from_slice(&RUSD_SEQ_VALID.to_le_bytes());
+    let (token, bytes) = (state.usd_token, state.usd_params.as_ptr());
+    unsafe {
+        nv_rs_rmapi_os_kernel_write(token, 0, bytes, 40);
+        // shadowErrCont and grInfo carry no data worth more than a valid stamp.
+        let stamp = RUSD_SEQ_VALID.to_le_bytes();
+        nv_rs_rmapi_os_kernel_write(token, 40, stamp.as_ptr(), 8);
+        nv_rs_rmapi_os_kernel_write(token, 56, stamp.as_ptr(), 8);
+    }
+}
+
+/// `_gpushareddataInitGsp` and the first data-poll request: GSP-RM learns the page and
+/// starts filling it for every field.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_usd_start(state: &mut RmForward, client: u32, subdevice: u32) {
+    let ids = (client, subdevice);
+    zero_bytes_novec(&mut state.usd_params);
+    state.usd_params[0] = 1;
+    let phys = state.usd_phys;
+    state.usd_params[8..16].copy_from_slice(&phys.to_le_bytes());
+    let buffer = state.usd_params.as_mut_ptr();
+    if !rm_usd_control(state, ids, 0x2080_0afe, buffer, 16) {
+        return;
+    }
+    state.usd_params[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    state.usd_params[8..12].copy_from_slice(&1000u32.to_le_bytes());
+    state.usd_params[12..16].copy_from_slice(&[0; 4]);
+    if !rm_usd_control(state, ids, 0x2080_0aff, buffer, 16) {
+        return;
+    }
+    state.usd_sent = true;
+    rm_usd_publish_memory(state, ids);
 }
 
 /// Called with the RM ioctl lock held after the local server answered `escape`.
@@ -1107,6 +1215,9 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
             let status_off = if top.len() >= 0x30 { 40 } else { 28 };
             let status = rd_u32_le(top, status_off);
             if status == 0 {
+                if class == 0xde && live && !state.usd_sent && state.usd_phys != 0 {
+                    rm_usd_start(state, client, parent);
+                }
                 if let Some(class) = rm_mirror_class(class) {
                     let (client, parent, object) = if class == RM_ROOT_CLASS {
                         let root = if object != 0 { object } else { client };
@@ -1134,6 +1245,11 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
         }
         0x2a if top.len() >= 0x20 => {
             if !live || rd_u32_le(top, 28) != RM_STATUS_NOT_SUPPORTED {
+                return;
+            }
+            // RM_USER_SHARED_DATA requests: every field is already polled (mask ~0).
+            if matches!(rd_u32_le(top, 8), 0x00de_0001 | 0x00de_0002) {
+                wr_u32_le(top, 28, 0);
                 return;
             }
             state.request = RmRequest {

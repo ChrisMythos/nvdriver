@@ -728,3 +728,7 @@ revisions and may be superseded by later entries in the same file.
 - Root (0x41), device (0x80), subdevice (0x2080) mirror to GSP-RM OK; forwarded 0x800288, 0x20800513, 0x20802068, 0x20801303, 0x20800131 all return 0. `nvidia-smi` shows name, 57C, 61MiB/8188MiB.
 - Remaining NOT_SUPPORTED (0x56, GSP also rejects): RM_ALLOC class 0xde (RM_USER_SHARED_DATA, CPU-RM-local, needs a local implementation with a mapped shared page) and control 0x3d0f. These likely cause the ERR!/N/A power/fan fields.
 - Stale `/dev/nvidiactl` char node after reboot: `sudo rm /dev/nvidiactl; sudo udevadm trigger --action=add /sys/class/misc/nvidia-rs-rmapi-ctl`.
+
+## 0e. RUSD (class 0xde)
+Local 0xde object (1 shared page); GSP gets INIT_USER_SHARED_DATA + SET_DATA_POLL; 0xde0001/2 answered locally; PMA/BAR1 non-polled fields written from FB_GET_INFO_V2.
+Open: nvidia-smi still shows FB Used 7948 / Free 19 MiB, BAR1/fan/power N/A. Next: dump the page, check what GSP reports for HEAP_FREE, strace NVML reads.

@@ -664,6 +664,16 @@ u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t l
     return 0;
 }
 
+/* Takes one more use of an allocation; the caller pairs it with nv_rs_rmapi_os_free_pages. */
+u32 nv_rs_rmapi_os_get_pages(u64 token)
+{
+    struct nv_rs_rmapi_alloc *alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    alloc->users++;
+    return 0;
+}
+
 /* Resolves the physical address of one 4 KiB page of a 0x3e system-memory allocation. */
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys)
 {

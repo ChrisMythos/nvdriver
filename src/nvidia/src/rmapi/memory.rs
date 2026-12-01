@@ -33,6 +33,7 @@ use nv_rs_abi::NvStatus;
 
 pub const CLASS_VIDEO: u32 = 0x40;
 pub const CLASS_SYSTEM: u32 = 0x3e;
+pub const CLASS_USER_SHARED_DATA: u32 = 0xde;
 pub const CLASS_VIRTUAL: u32 = 0x50a0;
 pub const CLASS_OS_DESCRIPTOR: u32 = 0x71;
 /// 0xc361 `VOLTA_USERMODE_A`: BAR0+0x810000 (64 KiB write-only doorbell region; `_nv059710rm`).
@@ -1202,6 +1203,11 @@ pub trait OsMemory {
         cache: u32,
         node: i32,
     ) -> Result<OsToken, NvStatus>;
+    /// The page GSP-RM fills with RM_USER_SHARED_DATA, shared by every object of the class.
+    /// Each call returns one use of the same allocation.
+    fn shared_pages(&mut self, _gpu: u32) -> Result<OsToken, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
     /// `nv_free_pages`.
     fn free_pages(&mut self, gpu: u32, pages: OsToken, count: u64, contiguous: bool, cache: u32);
     /// `nv_alloc_kernel_mapping` of `size` bytes from the start of the allocation.
