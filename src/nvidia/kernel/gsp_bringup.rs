@@ -1415,6 +1415,15 @@ fn rm_next_sequence(state: &mut RmForward) -> u32 {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn rm_alloc_wire_len(class: u32, params_len: usize) -> usize {
+    if class == 0xa06c && params_len == 20 {
+        32
+    } else {
+        params_len
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 fn rm_send_alloc(
     owner: &mut R620PreparedDma,
     io: &mut LockedGpuRegisters,
@@ -1425,7 +1434,10 @@ fn rm_send_alloc(
 ) -> u32 {
     let sequence = rm_next_sequence(state);
     let scratch = &mut state.scratch;
-    let total = RM_ALLOC_HEADER_BYTES + params.len();
+    // 620 extended the channel-group allocation block from 20 to 32 bytes with
+    // reserved2/internalFlags. libcuda still submits the 580-compatible prefix.
+    let wire_len = rm_alloc_wire_len(class, params.len());
+    let total = RM_ALLOC_HEADER_BYTES + wire_len;
     if total > scratch.len() {
         return NvStatus::INVALID_ARGUMENT.0;
     }
@@ -1434,8 +1446,12 @@ fn rm_send_alloc(
     wr_u32_le(scratch, 0x04, parent);
     wr_u32_le(scratch, 0x08, object);
     wr_u32_le(scratch, 0x0c, class);
-    wr_u32_le(scratch, 0x14, params.len() as u32);
-    copy_bytes_novec(&mut scratch[RM_ALLOC_HEADER_BYTES..total], params);
+    wr_u32_le(scratch, 0x14, wire_len as u32);
+    zero_bytes_novec(&mut scratch[RM_ALLOC_HEADER_BYTES..total]);
+    copy_bytes_novec(
+        &mut scratch[RM_ALLOC_HEADER_BYTES..RM_ALLOC_HEADER_BYTES + params.len()],
+        params,
+    );
     match owner.rm_rpc(io, frame, sequence, func::GSP_RM_ALLOC, &scratch[..total]) {
         Ok((0, bytes)) => {
             let reply = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
@@ -4068,6 +4084,13 @@ mod tests {
         cmdq_head_reg, msgq_head_reg, pack_message, unpack_message, AllocRootPayload,
         ContinuationSplitter, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
     };
+
+    #[test]
+    fn r620_channel_group_alloc_pads_to_620_parameter_size() {
+        assert_eq!(rm_alloc_wire_len(0xa06c, 20), 32);
+        assert_eq!(rm_alloc_wire_len(0xa06c, 32), 32);
+        assert_eq!(rm_alloc_wire_len(0x40, 128), 128);
+    }
 
     #[test]
     fn r620_fb_region_selects_largest_unreserved_range() {
