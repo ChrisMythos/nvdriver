@@ -1681,49 +1681,6 @@ void nv_vma_start_write(struct vm_area_struct *vma)
 EXPORT_SYMBOL(nv_vma_start_write);
 #endif
 
-/* R620 nvUvmInterface* extensions (5 new symbols for R620 nvidia-uvm.ko). */
-NV_STATUS nvUvmInterfaceAccessBitsBufAlloc(uvmGpuDeviceHandle device, void *buf_info)
-{
-	u64 handle = 0;
-	NV_STATUS st;
-
-	if (!buf_info)
-		return NV_ERR_INVALID_ARGUMENT;
-	st = nv_rs_uvm_iface_access_bits_buf_alloc(h2u(device), &handle);
-	if (st == NV_OK)
-		*(u64 *)buf_info = handle;
-	return st;
-}
-EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufAlloc);
-
-NV_STATUS nvUvmInterfaceAccessBitsBufFree(uvmGpuDeviceHandle device, void *buf_info)
-{
-	u64 handle = buf_info ? *(u64 *)buf_info : 0;
-
-	return nv_rs_uvm_iface_access_bits_buf_free(h2u(device), handle);
-}
-EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufFree);
-
-NV_STATUS nvUvmInterfaceAccessBitsBufDump(uvmGpuDeviceHandle device, void *buf_info, u32 *count_out)
-{
-	u64 handle = buf_info ? *(u64 *)buf_info : 0;
-
-	return nv_rs_uvm_iface_access_bits_buf_dump(h2u(device), handle, count_out);
-}
-EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufDump);
-
-NV_STATUS nvUvmInterfaceRegisterUvmEvents(void *events)
-{
-	return nv_rs_uvm_iface_register_uvm_events((size_t)(uintptr_t)events);
-}
-EXPORT_SYMBOL(nvUvmInterfaceRegisterUvmEvents);
-
-void nvUvmInterfaceDeRegisterUvmEvents(void)
-{
-	nv_rs_uvm_iface_deregister_uvm_events();
-}
-EXPORT_SYMBOL(nvUvmInterfaceDeRegisterUvmEvents);
-
 static void __exit nv_rs_uvm_bridge_exit(void)
 {
 	int i;
