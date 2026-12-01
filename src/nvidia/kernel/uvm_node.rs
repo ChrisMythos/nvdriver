@@ -24,17 +24,17 @@ unsafe extern "C" {
         dma_out: *mut u64,
         cpu_out: *mut *mut c_void,
     ) -> i32;
-    fn nv_rs_uvm_free_pt_page_for_dev(dev_ptr: *mut c_void, cpu_ptr: *mut c_void, dma: u64);
+    fn nv_rs_uvm_free_pt_page_for_dev(dev_ptr: *mut c_void, cpu_ptr: *mut c_void, dma_addr: u64);
     fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32;
     fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
-    fn nv_rs_uvm_cpu_to_phys(cpu_ptr: *mut c_void) -> u64;
+    fn nv_rs_uvm_cpu_to_dma(gpu_id: u32, cpu_ptr: *mut c_void) -> u64;
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_write64(cpu_ptr: *mut c_void, offset: u32, val: u64);
     fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
-    fn nv_rs_rmapi_os_page_phys(token: u64, page_index: u64, phys: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
 }
 
 const MAX_RANGES: usize = 4096;
@@ -71,6 +71,7 @@ struct PtPage {
 /// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE).
 struct SysmemPageTree {
     active: bool,
+    globals_mapped: bool,
     token: u64,
     gpu_id: u32,
     dev: *mut c_void,
@@ -88,6 +89,7 @@ impl SysmemPageTree {
     const fn new() -> Self {
         Self {
             active: false,
+            globals_mapped: false,
             token: 0,
             gpu_id: 0,
             dev: ptr::null_mut(),
@@ -137,22 +139,22 @@ impl SysmemPageTree {
     }
 
     fn destroy(&mut self) {
+        let dev = self.dev;
         for page in self.pages.iter() {
             if !page.cpu.is_null() {
-                unsafe {
-                    nv_rs_uvm_free_pt_page_for_dev(self.dev, page.cpu, page.phys);
-                };
+                unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys) };
             }
         }
         self.pages.clear_and_free();
-        if !self.dev.is_null() {
-            unsafe { nv_rs_uvm_dev_put(self.dev) };
+        if !dev.is_null() {
+            unsafe { nv_rs_uvm_dev_put(dev) };
             self.dev = ptr::null_mut();
         }
         self.token = 0;
         self.gpu_id = 0;
         self.root_phys = 0;
         self.active = false;
+        self.globals_mapped = false;
     }
 
     fn find_child(&self, parent: usize, slot: u16) -> Option<usize> {
@@ -481,7 +483,6 @@ impl SemPool {
 
 #[derive(Clone, Copy)]
 struct SemPage {
-    phys: u64,
     cpu: *mut c_void,
     pool: u32,
     index: u32,
@@ -490,7 +491,6 @@ struct SemPage {
 impl SemPage {
     const fn empty() -> Self {
         Self {
-            phys: 0,
             cpu: ptr::null_mut(),
             pool: u32::MAX,
             index: 0,
@@ -533,14 +533,13 @@ impl SemaphorePoolTable {
         let pool_id = pool_idx as u32;
         let mut search = 0usize;
         for allocated in 0..count {
-            let mut phys = 0u64;
+            let mut _phys = 0u64;
             let mut cpu: *mut c_void = ptr::null_mut();
-            if unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) } != 0 {
+            if unsafe { nv_rs_uvm_alloc_pt_page(&mut _phys, &mut cpu) } != 0 {
                 self.free_pool_pages(pool_id);
                 return status::NO_MEMORY;
             }
             let entry = SemPage {
-                phys,
                 cpu,
                 pool: pool_id,
                 index: allocated as u32,
@@ -728,12 +727,15 @@ impl Backend for KernelUvmBackend {
             pte_is_video,
         );
         if is_peer_vram {
-            // Hardware GV100 PCIe P2P Mailbox (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`):
-            // uncached in local L2 (`VOL=1`), PCIe atomics disabled (`ATOMIC_DISABLE=1`).
+            // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
+            // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
+            // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
             cached = false;
-            if matches!(prot, Protection::ReadWriteAtomic) {
-                prot = Protection::ReadWrite;
-            }
+            let has_nvlink = unsafe {
+                rmapi_node::nvlink_link_count(tree.gpu_id, mem_gpu_id) > 0
+                    && rmapi_node::nvlink_link_count(mem_gpu_id, tree.gpu_id) > 0
+            };
+            prot = mmu_v2::peer_protection(prot, has_nvlink);
         }
         let kind = if is_peer_vram {
             mmu_v2::PTE_KIND_PITCH
@@ -774,8 +776,9 @@ impl Backend for KernelUvmBackend {
                 tree.map_page_4k_kind(va, phys, true, prot, cached, kind)
             } else {
                 let mut p = 0u64;
-                if unsafe { nv_rs_rmapi_os_page_phys(token_or_vram, start_page + page_idx, &mut p) }
-                    != 0
+                if unsafe {
+                    nv_rs_rmapi_os_page_dma(tree.gpu_id, token_or_vram, start_page + page_idx, &mut p)
+                } != 0
                 {
                     return Ok(status::INVALID_ARGUMENT);
                 }
@@ -824,8 +827,8 @@ impl Backend for KernelUvmBackend {
         }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
             match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
-                Some(found) => found,
-                None => return Ok(status::INVALID_CHANNEL),
+                Ok(found) => found,
+                Err(st) => return Ok(st),
             };
         // channel_alloc already wrote the exact GV100 PDB words (0x200..0x20c, 0x298, 0x2a0..)
         // via channel_image::PdbWords using the PageDir committed in set_page_directory.
@@ -904,27 +907,26 @@ impl Backend for KernelUvmBackend {
         if let Some(st) = crate::gsp_route::ga10x_bind(client, handle, resources) {
             return Ok(NvStatus(st));
         }
-        let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
+        let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle) } {
+            Ok(id) => id,
+            Err(st) => return Ok(st),
+        };
         if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
             // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
-            // referenced by the saved golden context image into the client's V2 VA space.
-            if !resources.is_empty() {
+            // referenced by the saved golden context image once per V2 VA space, before
+            // promoting the channel context so OOM leaves channel state untouched and
+            // fails the current bind while preserving retry on a later bind.
+            if !resources.is_empty() && !tree.globals_mapped {
                 let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
-                for &(va, phys, size) in &globals {
-                    if va != 0 && phys != 0 && size != 0 {
-                        let pages = size / PAGE_4K;
-                        for i in 0..pages {
-                            let _ = tree.map_page_4k(
-                                va + i * PAGE_4K,
-                                phys + i * PAGE_4K,
-                                true,
-                                Protection::ReadWriteAtomic,
-                                true,
-                            );
-                        }
-                    }
+                if !map_global_ctx_buffers(tree, &globals) {
+                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    return Ok(status::NO_MEMORY);
                 }
+                tree.globals_mapped = true;
             }
+        }
+        let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
+        if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
         Ok(st)
@@ -971,7 +973,8 @@ impl Backend for KernelUvmBackend {
         for slot in table.pages.iter() {
             if slot.pool == pool_idx as u32 {
                 let va = base + u64::from(slot.index) * PAGE_4K;
-                if !tree.map_page_4k(va, slot.phys, false, protection, cached) {
+                let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, slot.cpu) };
+                if dma == 0 || !tree.map_page_4k(va, dma, false, protection, cached) {
                     return Ok(status::NO_MEMORY);
                 }
             }
@@ -1108,11 +1111,14 @@ impl Backend for KernelUvmBackend {
             }
             if !on_demand {
                 for tree in trees.iter_mut() {
-                    if tree.active
-                        && !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false)
-                    {
-                        failed = true;
-                        break;
+                    if tree.active {
+                        let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+                        if dma == 0
+                            || !tree.map_page_4k(va, dma, false, Protection::ReadWriteAtomic, false)
+                        {
+                            failed = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -1222,7 +1228,7 @@ impl Backend for KernelUvmBackend {
             if cpu.is_null() {
                 return Ok(status::INVALID_ADDRESS);
             }
-            let phys = unsafe { nv_rs_uvm_cpu_to_phys(cpu) };
+            let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
             if phys == 0 {
                 return Ok(status::INVALID_ADDRESS);
             }
@@ -1321,9 +1327,15 @@ fn free_managed_ranges_for_owner(owner: usize) {
 
 /// On-demand `FaultPageMapper` bridging GV100 replayable MMU faults to `MANAGED_RANGES`
 /// and active `PAGE_TREES`.
-struct ManagedFaultMapper;
+struct ManagedFaultMapper {
+    faulting_gpu_id: u32,
+}
 
 impl FaultPageMapper for ManagedFaultMapper {
+    fn set_faulting_gpu(&mut self, gpu_id: u32) {
+        self.faulting_gpu_id = gpu_id;
+    }
+
     fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
         let va = fault.page_va;
         let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
@@ -1340,70 +1352,78 @@ impl FaultPageMapper for ManagedFaultMapper {
         if cpu.is_null() {
             return FaultMapResult::Cancel;
         }
-        let phys = unsafe { nv_rs_uvm_cpu_to_phys(cpu) };
-        if phys == 0 {
-            return FaultMapResult::Cancel;
-        }
-
-        // Finding A (integrated / unified-memory THP preservation): if the
-        // faulting VA lies inside a 2 MiB-aligned sub-range whose 512 backing
-        // pages are physically contiguous and 2 MiB-aligned, install a single
-        // 2 MiB PDE0 entry instead of splitting into 512 x 4 KiB PTEs.
-        let mut huge_2m: Option<(u64, u64)> = None;
-        if let Some(aligned_va) =
-            nv_rs_core::uvm::replayable_faults::coalesce_2m_pmd_base(va, range.base, range.pages)
-        {
-            let base_idx = ((aligned_va - range.base) / PAGE_4K) as usize;
-            let base_cpu = unsafe { ptr::read(range.cpu_pages.add(base_idx)) };
-            if !base_cpu.is_null() {
-                let base_phys = unsafe { nv_rs_uvm_cpu_to_phys(base_cpu) };
-                if base_phys != 0 && (base_phys & (PAGE_2M - 1)) == 0 {
-                    let mut contiguous = true;
-                    for i in 1..512usize {
-                        let c = unsafe { ptr::read(range.cpu_pages.add(base_idx + i)) };
-                        if c.is_null()
-                            || unsafe { nv_rs_uvm_cpu_to_phys(c) }
-                                != base_phys + (i as u64) * PAGE_4K
-                        {
-                            contiguous = false;
-                            break;
-                        }
-                    }
-                    if contiguous {
-                        huge_2m = Some((aligned_va, base_phys));
-                    }
-                }
-            }
-        }
+        let aligned_va_opt =
+            nv_rs_core::uvm::replayable_faults::coalesce_2m_pmd_base(va, range.base, range.pages);
 
         let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
         let mut mapped_any = false;
+        let mut mapped_faulting = false;
         let mut target_pdb = 0u64;
         let mut active_trees = 0u32;
         for tree in trees.iter_mut() {
             if tree.active {
                 active_trees += 1;
-                if let Some((aligned_va, base_phys)) = huge_2m {
-                    let pte = mmu_v2::make_pte_4k_kind(
-                        base_phys,
-                        false,
-                        Protection::ReadWriteAtomic,
-                        false,
-                        mmu_v2::PTE_KIND_PITCH,
-                    );
-                    if tree.write_pte_2m(aligned_va, pte) == HugeMapResult::Mapped {
-                        mapped_any = true;
-                        target_pdb = tree.root_phys;
-                        continue;
+                let is_faulting =
+                    self.faulting_gpu_id != 0 && tree.gpu_id == self.faulting_gpu_id;
+                // Finding A (integrated / unified-memory THP preservation): if the
+                // faulting VA lies inside a 2 MiB-aligned sub-range whose 512 backing
+                // pages are DMA-contiguous and 2 MiB-aligned on this GPU, install a single
+                // 2 MiB PDE0 entry instead of splitting into 512 x 4 KiB PTEs.
+                if let Some(aligned_va) = aligned_va_opt {
+                    let base_idx = ((aligned_va - range.base) / PAGE_4K) as usize;
+                    let base_cpu = unsafe { ptr::read(range.cpu_pages.add(base_idx)) };
+                    if !base_cpu.is_null() {
+                        let base_dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, base_cpu) };
+                        if base_dma != 0 && (base_dma & (PAGE_2M - 1)) == 0 {
+                            let mut contiguous = true;
+                            for i in 1..512usize {
+                                let c = unsafe { ptr::read(range.cpu_pages.add(base_idx + i)) };
+                                if c.is_null()
+                                    || unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, c) }
+                                        != base_dma + (i as u64) * PAGE_4K
+                                {
+                                    contiguous = false;
+                                    break;
+                                }
+                            }
+                            if contiguous {
+                                let pte = mmu_v2::make_pte_4k_kind(
+                                    base_dma,
+                                    false,
+                                    Protection::ReadWriteAtomic,
+                                    false,
+                                    mmu_v2::PTE_KIND_PITCH,
+                                );
+                                if tree.write_pte_2m(aligned_va, pte) == HugeMapResult::Mapped {
+                                    mapped_any = true;
+                                    if is_faulting {
+                                        mapped_faulting = true;
+                                    }
+                                    target_pdb = tree.root_phys;
+                                    continue;
+                                }
+                            }
+                        }
                     }
                 }
-                if tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
+                let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+                if dma != 0
+                    && tree.map_page_4k(va, dma, false, Protection::ReadWriteAtomic, false)
+                {
                     mapped_any = true;
+                    if is_faulting {
+                        mapped_faulting = true;
+                    }
                     target_pdb = tree.root_phys;
                 }
             }
         }
-        if !mapped_any {
+        let ok = if self.faulting_gpu_id != 0 {
+            mapped_faulting
+        } else {
+            mapped_any
+        };
+        if !ok {
             return FaultMapResult::Cancel;
         }
         let pdb_phys = if active_trees == 1 { target_pdb } else { 0 };
@@ -1434,7 +1454,7 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
         if !cancelled_va_out.is_null() {
             ptr::write(cancelled_va_out, 0);
         }
-        let mut mapper = ManagedFaultMapper;
+        let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
         if let Some((summary, cancelled_gpu_id)) = rmapi_node::service_replayable_faults(&mut mapper) {
             if !pages_mapped_out.is_null() {
                 ptr::write(pages_mapped_out, summary.pages_mapped);

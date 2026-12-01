@@ -238,7 +238,7 @@ pub(crate) fn bar1_identity_bytes(gpu_id: u32) -> u64 {
             if e.bar1_identity_base == 0 {
                 0
             } else {
-                0x7fe0_0000
+                0x7fe0_0000 + e.bar1_ext_bytes
             }
         })
     }
@@ -596,27 +596,31 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
 }
 
 /// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
-/// Returns `(runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size)`.
+/// Returns `Ok((runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size))` or an
+/// RM error status (e.g. `INVALID_CHANNEL`, `NV_ERR_TIMEOUT` on pending CE retirement).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_channel(
     client: u32,
     handle: u32,
-) -> Option<(u32, u32, u32, u64, u64, u64)> {
+) -> Result<(u32, u32, u32, u64, u64, u64), nv_rs_abi::NvStatus> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
-            return None;
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
         }
-        let info = (&*ptr).classes.channels.channel_info(client, handle)?;
-        // only GR (runlist 0) channels own a context buffer; CE/video channels must not allocate one
+        let node = &*ptr;
+        let Some(info) = node.classes.channels.channel_info(client, handle) else {
+            return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
+        };
         let (ctx_vram, ctx_size) = if info.runlist == 0 {
-            (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-                .by_gpu_mut(info.gpu)
-                .map_or((0, 0), |eng| eng.gr_context_buffer_for_group(info.group_id))
+            match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
+                Some(eng) => eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?,
+                None => (0, 0),
+            }
         } else {
             (0, 0)
         };
-        Some((
+        Ok((
             info.runlist,
             info.group_id,
             info.id,
@@ -635,6 +639,21 @@ pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 3
         (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
             .map_or([(0, 0, 0); 3], |eng| eng.global_ctx_buffers_phys())
+    }
+}
+
+/// Resolves the GPU id of a channel object without mutating its context-bound state.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_gpu_id(client: u32, handle: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        let Some(info) = (&*ptr).classes.channels.channel_info(client, handle) else {
+            return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
+        };
+        Ok(info.gpu)
     }
 }
 
@@ -715,13 +734,14 @@ pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
     }
 }
 
-/// Activates the live GV100 engine and exposes the 31.5 GiB usable VRAM heap when
+/// Activates the live GV100 engine and exposes the usable VRAM heap (`usable - 512 MiB`) when
 /// `runtime_engines=1` reaches Level 9 + BAR1 ready.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn activate_runtime(
     pci: *mut core::ffi::c_void,
     main_ctx_size: u64,
     bar1_base: u64,
+    vram_usable: u64,
     nvlink_ready: bool,
     golden: &nv_rs_core::gpu::gr_golden::GoldenRegions<'_>,
 ) {
@@ -739,13 +759,22 @@ pub(crate) unsafe fn activate_runtime(
         if gpu_id == u32::MAX {
             return;
         }
+        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(vram_usable);
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: 0,
-                last: 0x7_dfff_ffff,
+                last: video_last,
             });
         }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(gpu_id, pci, main_ctx_size, bar1_base, golden);
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate(
+            gpu_id,
+            pci,
+            main_ctx_size,
+            bar1_base,
+            vram_usable,
+            golden,
+            &node.classes.channels,
+        );
         if nvlink_ready {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             engines.set_nvlink_ready_and_train(gpu_id);
@@ -801,6 +830,8 @@ pub(crate) unsafe fn activate_runtime(
             crate::uvm_interface_ffi::register_live_gv100(
                 gpu_id,
                 uuid,
+                f.pci_device_id,
+                vram_usable,
                 nv_rs_pci_pdev(pci) as usize,
                 bar0_mapped as usize,
                 fault_ring_cpu,
@@ -2049,20 +2080,26 @@ unsafe fn driver_write_bytes(
 
 /// Sets the GSP-RM wire protocol ABI version (`620` = 620.70.06 MCTP+NVDM default,
 /// `580` = 580.178.04 legacy).
+///
+/// Returns `false` when `gsp_abi_ver` is neither `580` nor `620`; the active ABI is
+/// then left unchanged, so an out-of-range `gsp_abi` module parameter keeps the
+/// default framing instead of silently selecting the 620 wire protocol.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) {
+pub extern "C" fn nv_rs_rmapi_set_gsp_abi(gsp_abi_ver: u32) -> bool {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        let abi = if gsp_abi_ver == 580 {
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580
-        } else {
-            nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620
-        };
-        crate::gsp_bringup::set_gsp_abi(abi);
+        match nv_rs_core::gpu::gsp_rpc::GspAbiVersion::from_module_param(gsp_abi_ver) {
+            Some(abi) => {
+                crate::gsp_bringup::set_gsp_abi(abi);
+                true
+            }
+            None => false,
+        }
     }
     #[cfg(nv_rs_edu_guest)]
     {
         let _ = gsp_abi_ver;
+        true
     }
 }
 
