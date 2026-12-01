@@ -64,7 +64,10 @@ restore)
         [ -e "/sys/module/$m" ] || continue
         bounded 120 sudo rmmod "$m" || exit 1
     done
+    # nvidia-modprobe made real nodes (major != nvidia_rs's misc 10) that would shadow our symlinks.
+    sudo rm -f /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia0 /dev/nvidiactl
     sh tools/dev_reload.sh
+    sudo udevadm trigger --action=add --subsystem-match=misc
     ;;
 *)
     echo "usage: $0 swap | run NAME -- CMD... | restore"; exit 2 ;;

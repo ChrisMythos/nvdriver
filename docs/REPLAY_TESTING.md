@@ -42,9 +42,9 @@ allocations fail with `runtime initialization failed: -12` otherwise.
 
 - Stock: `nvidia-smi` and a CUDA round trip (`cuInit` … `cuCtxDestroy`) succeed; the CUDA workload
   is 551 ioctls over 65 distinct controls and 18 allocation classes.
-- nvidia_rs: `nvidia-smi` works (38 divergences, mostly telemetry controls such as `0x2080852e` and
-  `0xde0001` that stock serves but we answer `NOT_SUPPORTED`); `cuInit` fails with 999 after 14
-  ioctls, so 537 steps of the CUDA transcript are still missing (context, channels, UVM).
+- nvidia_rs: `cuInit` and `cuDeviceGet` now succeed (121 of 551 steps replayed); `cuCtxCreate` fails at `RM_ALLOC` class `0x9067` (FERMI_CONTEXT_SHARE_A) with status `0x3b`. `nvidia-smi` works (34 divergences, mostly telemetry controls such as `0x2080852e` and
+  `0xde0001` that stock serves but we answer `NOT_SUPPORTED`);
+  the rest of the CUDA transcript (context, channels, UVM) is still missing.
 - The five `known-gaps.tsv` entries marked "real gap" (`0x101`, `0x3d0f`, `0x73010c`, `0x20800110`,
   `0x20801802`) are 620-vs-580 differences to check against the open-source 620 RM sources.
 - Not covered: nested pointers inside parameter buffers, mmap contents, GPU-side effects.

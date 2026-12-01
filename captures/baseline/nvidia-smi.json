@@ -32,9 +32,5 @@
 "nvidia-smi: missing in ours: control cmd=0x73010c status=0",
 "nvidia-smi: missing in ours: control cmd=0x73010c status=0",
 "nvidia-smi: missing in ours: control cmd=0x73010c status=0",
-"nvidia-smi: missing in ours: control cmd=0x73010c status=0",
-"nvidia-smi: missing in ours: ioctl node=uvm nr=1 status=ok",
-"nvidia-smi: missing in ours: ioctl node=uvm nr=2 status=ok",
-"nvidia-smi: missing in ours: ioctl node=uvm nr=39 status=ok",
-"nvidia-smi: missing in ours: ioctl node=uvm nr=75 status=ok"
+"nvidia-smi: missing in ours: control cmd=0x73010c status=0"
 ]
