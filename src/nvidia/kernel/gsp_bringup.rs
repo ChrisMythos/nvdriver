@@ -1240,6 +1240,18 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                 };
                 if unsafe { nv_rs_runtime_request_rm(state.pci) } == 0 {
                     wr_u32_le(top, status_off, state.request.status);
+                    // Local FB frames of a video object GSP-RM owns: offset and size come
+                    // back in NV_MEMORY_ALLOCATION_PARAMS.
+                    if state.request.status == 0 && class == 0x40 && params.len() >= 88 {
+                        let size = rd_u64_le(params, 64);
+                        let offset = rd_u64_le(params, 80);
+                        let kind = rd_u32_le(params, 32) as u8;
+                        unsafe {
+                            crate::rmapi_node::register_forwarded_video(
+                                client, parent, object, offset, size, kind,
+                            );
+                        }
+                    }
                 }
             }
         }

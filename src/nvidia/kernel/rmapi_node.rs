@@ -396,6 +396,65 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u3
     }
 }
 
+/// Records a video memory object that GSP-RM allocated (class 0x40 forwarded on a GPU
+/// without a local FB heap), so UVM can find its frames.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn register_forwarded_video(
+    client: u32,
+    parent: u32,
+    handle: u32,
+    offset: u64,
+    size: u64,
+    pte_kind: u8,
+) -> bool {
+    use nv_rs_core::rmapi::gpu::{Entry, Kind};
+    use nv_rs_core::rmapi::memory::{Backing, Object};
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        let node = &mut *ptr;
+        let Some(gpu_id) = node.classes.find(client, parent).map(|entry| entry.gpu_id) else {
+            return false;
+        };
+        let object = Object {
+            client,
+            handle,
+            gpu: gpu_id,
+            size,
+            backing: Backing::Video {
+                offset,
+                bytes: size,
+                page: 0x1000,
+                pte_kind,
+            },
+            p2p: 0,
+            duped: false,
+        };
+        if node.classes.memory.insert(object).is_err() {
+            return false;
+        }
+        let entry = Entry {
+            client,
+            handle,
+            parent,
+            kind: Kind::Memory,
+            gpu_id,
+            instance: 0,
+            cache_instance: None,
+            watchdog: Default::default(),
+            va_mode: 0,
+            va_plain: false,
+        };
+        if node.classes.insert_entry(entry).is_err() {
+            node.classes.memory.remove(client, handle);
+            return false;
+        }
+        true
+    }
+}
+
 /// Commits or revokes the UVM page directory on an externally owned `0x90f1` VA space.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn set_vaspace_page_directory(
