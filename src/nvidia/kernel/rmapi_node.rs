@@ -1642,6 +1642,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             block(nested, nested_length),
             &mut pending,
         );
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gsp_bringup::r620_post_execute(escape, top, block(params, params_length));
         for (index, write) in pending.writes[..pending.count].iter().enumerate() {
             ptr::write(
                 writes.add(index),

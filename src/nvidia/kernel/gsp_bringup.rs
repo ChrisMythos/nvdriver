@@ -39,7 +39,7 @@ use nv_rs_core::{
         gsp_image,
         gsp_info::{R620GpuIdentity, R620PciInfo, R620StaticInfo, R620SystemInfo},
         gsp_rpc::{
-            event, func, ContinuationAssembler, DupObjectPayload, FreePayload, GspAbiVersion,
+            event, func, ContinuationAssembler, RpcHeader, DupObjectPayload, FreePayload, GspAbiVersion,
             GspPostNocatRecord, MapMemoryDmaPayload, RmAllocHeader, RmControlHeader,
             UnloadingGuestDriverPayload, ALLOC_ROOT_PAYLOAD_BYTES, DEFAULT_GSP_ABI,
             DUP_OBJECT_PAYLOAD_BYTES, FREE_PAYLOAD_BYTES, MAP_MEMORY_DMA_PAYLOAD_BYTES,
@@ -151,7 +151,15 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_r620_ada_runtime_requested(pci: *mut c_void) -> bool;
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_runtime_park(pci: *mut c_void);
+    fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_rm_complete(pci: *mut c_void, rc: i32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_request_rm(pci: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_hshub_complete(pci: *mut c_void, rc: i32);
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
     fn nv_rs_dyn_bar1_p2p() -> bool;
@@ -863,7 +871,7 @@ fn run_r620_ada_runtime(
     drop(guard);
     // The runtime worker releases and reacquires the global RM API lock here.
     // Do not hold the per-device operation mutex while clients are admitted.
-    unsafe { nv_rs_runtime_park(pci) };
+    r620_runtime_park(lease, frame, pci);
 
     let mut guard = unsafe { lease.lock_register_io() }?;
     let mut raw = unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }?
@@ -923,6 +931,461 @@ fn report_r620_status_queue(
             }
         }
     }
+}
+
+// ---- Ada R620 client RM forwarding -------------------------------------------------------
+// The local RM server emulates part of the control surface. A call it answers
+// NOT_SUPPORTED is replayed on GSP-RM, after the client's root, device and
+// subdevice objects are mirrored there once. The runtime worker owns the queues, so
+// process context hands each request over through `nv_rs_runtime_request_rm`.
+
+#[cfg(not(nv_rs_edu_guest))]
+const RM_STATUS_NOT_SUPPORTED: u32 = 0x56;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_MIRROR_MAX: usize = 48;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_MIRROR_PARAMS: usize = 192;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_SCRATCH_BYTES: usize = 0x4000;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_ROOT_CLASS: u32 = 0x41;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_REQ_CONTROL: u32 = 1;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_REQ_ALLOC: u32 = 2;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_REQ_FREE: u32 = 3;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_RM_FWD_CONTROL: u32 = 0x4753_0030;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_RM_FWD_ALLOC: u32 = 0x4753_0031;
+
+#[cfg(not(nv_rs_edu_guest))]
+struct RmMirrorEntry {
+    used: bool,
+    mirrored: bool,
+    order: u32,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+    len: usize,
+    params: [u8; RM_MIRROR_PARAMS],
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct RmRequest {
+    kind: u32,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class_or_cmd: u32,
+    params: *mut u8,
+    params_len: usize,
+    status: u32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct RmForward {
+    pci: *mut c_void,
+    next_order: u32,
+    sequence: u32,
+    request: RmRequest,
+    entries: [RmMirrorEntry; RM_MIRROR_MAX],
+    scratch: [u8; RM_SCRATCH_BYTES],
+    mirror_params: [u8; RM_MIRROR_PARAMS],
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+static mut RM_FORWARD: RmForward = RmForward {
+    pci: ptr::null_mut(),
+    next_order: 1,
+    sequence: 0x1000,
+    request: RmRequest {
+        kind: 0,
+        client: 0,
+        parent: 0,
+        object: 0,
+        class_or_cmd: 0,
+        params: ptr::null_mut(),
+        params_len: 0,
+        status: 0,
+    },
+    entries: [const {
+        RmMirrorEntry {
+            used: false,
+            mirrored: false,
+            order: 0,
+            client: 0,
+            parent: 0,
+            object: 0,
+            class: 0,
+            len: 0,
+            params: [0; RM_MIRROR_PARAMS],
+        }
+    }; RM_MIRROR_MAX],
+    scratch: [0; RM_SCRATCH_BYTES],
+    mirror_params: [0; RM_MIRROR_PARAMS],
+};
+
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_forward() -> &'static mut RmForward {
+    unsafe { &mut *ptr::addr_of_mut!(RM_FORWARD) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_mirror_class(class: u32) -> Option<u32> {
+    match class {
+        0x0 | 0x1 | RM_ROOT_CLASS => Some(RM_ROOT_CLASS),
+        0x80 | 0x2080 => Some(class),
+        _ => None,
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl RmForward {
+    fn record(&mut self, client: u32, parent: u32, object: u32, class: u32, params: &[u8]) {
+        let slot = match self.entries.iter().position(|e| !e.used) {
+            Some(slot) => slot,
+            None => {
+                // Evict the oldest client; its objects are gone locally anyway.
+                let oldest = self.entries.iter().min_by_key(|e| e.order).map(|e| e.client).unwrap_or(0);
+                for entry in self.entries.iter_mut().filter(|e| e.client == oldest) {
+                    entry.used = false;
+                }
+                match self.entries.iter().position(|e| !e.used) {
+                    Some(slot) => slot,
+                    None => return,
+                }
+            }
+        };
+        let order = self.next_order;
+        self.next_order = order.wrapping_add(1);
+        let entry = &mut self.entries[slot];
+        entry.used = true;
+        entry.mirrored = false;
+        entry.order = order;
+        entry.client = client;
+        entry.parent = parent;
+        entry.object = object;
+        entry.class = class;
+        entry.len = params.len().min(RM_MIRROR_PARAMS);
+        copy_bytes_novec(&mut entry.params[..entry.len], params);
+    }
+
+    /// Returns the object handle to free on GSP, if the freed local object was mirrored.
+    fn forget(&mut self, client: u32, object: u32) -> bool {
+        let mut mirrored = false;
+        for entry in self.entries.iter_mut().filter(|e| e.used && e.client == client) {
+            if entry.object == object || object == client {
+                mirrored |= entry.mirrored && (entry.object == object || object == client);
+                entry.used = false;
+            }
+        }
+        mirrored
+    }
+}
+
+/// Registers the runtime worker's PCI token for process-context forwarding.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_forward_publish(pci: *mut c_void) {
+    rm_forward().pci = pci;
+}
+
+/// Called with the RM ioctl lock held after the local server answered `escape`.
+/// Replays NOT_SUPPORTED controls and allocations on GSP-RM and tracks mirror-able objects.
+#[cfg(not(nv_rs_edu_guest))]
+pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
+    let state = rm_forward();
+    if state.pci.is_null() {
+        return;
+    }
+    match escape {
+        0x2b if top.len() >= 0x20 => {
+            let (client, parent, object, class) =
+                (rd_u32_le(top, 0), rd_u32_le(top, 4), rd_u32_le(top, 8), rd_u32_le(top, 12));
+            let status_off = if top.len() >= 0x30 { 40 } else { 28 };
+            let status = rd_u32_le(top, status_off);
+            if status == 0 {
+                if let Some(class) = rm_mirror_class(class) {
+                    let (client, parent) = if class == RM_ROOT_CLASS {
+                        (if object != 0 { object } else { client }, 0)
+                    } else {
+                        (client, parent)
+                    };
+                    state.record(client, parent, object, class, params);
+                }
+            } else if status == RM_STATUS_NOT_SUPPORTED {
+                state.request = RmRequest {
+                    kind: RM_REQ_ALLOC,
+                    client,
+                    parent,
+                    object,
+                    class_or_cmd: class,
+                    params: params.as_mut_ptr(),
+                    params_len: params.len(),
+                    status: 0,
+                };
+                if unsafe { nv_rs_runtime_request_rm(state.pci) } == 0 {
+                    wr_u32_le(top, status_off, state.request.status);
+                }
+            }
+        }
+        0x2a if top.len() >= 0x20 => {
+            if rd_u32_le(top, 28) != RM_STATUS_NOT_SUPPORTED {
+                return;
+            }
+            state.request = RmRequest {
+                kind: RM_REQ_CONTROL,
+                client: rd_u32_le(top, 0),
+                parent: 0,
+                object: rd_u32_le(top, 4),
+                class_or_cmd: rd_u32_le(top, 8),
+                params: params.as_mut_ptr(),
+                params_len: params.len(),
+                status: 0,
+            };
+            if unsafe { nv_rs_runtime_request_rm(state.pci) } == 0 {
+                wr_u32_le(top, 28, state.request.status);
+            }
+        }
+        0x29 if top.len() >= 0x10 => {
+            if rd_u32_le(top, 12) != 0 {
+                return;
+            }
+            let (client, object) = (rd_u32_le(top, 0), rd_u32_le(top, 8));
+            if state.forget(client, object) {
+                state.request = RmRequest {
+                    kind: RM_REQ_FREE,
+                    client,
+                    parent: 0,
+                    object,
+                    class_or_cmd: 0,
+                    params: ptr::null_mut(),
+                    params_len: 0,
+                    status: 0,
+                };
+                let _ = unsafe { nv_rs_runtime_request_rm(state.pci) };
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl R620PreparedDma {
+    /// One unencrypted RM RPC. The reply payload is left in `frame` after the headers.
+    fn rm_rpc(
+        &mut self,
+        io: &mut LockedGpuRegisters,
+        frame: &mut [u8],
+        sequence: u32,
+        function: u32,
+        payload: &[u8],
+    ) -> Result<(u32, usize), NvStatus> {
+        let request = RpcHeader::request(function, payload.len() as u32, sequence, 0);
+        let mut memory = LinuxR620Queue {
+            dma: &mut self.dma,
+            buffer: self.queues.shared.as_ref().ok_or(NvStatus(0x40))?,
+        };
+        let queues = self.linked.as_mut().ok_or(NvStatus(0x40))?;
+        let start = LinuxClock.monotonic_ns();
+        let deadline = || {
+            unsafe { nv_rs_os_busy_us(10) };
+            LinuxClock.monotonic_ns().saturating_sub(start) < 10_000_000_000
+        };
+        queues.submit_rm_rpc(io, &mut memory, frame, &request, payload, deadline)?;
+        let (header, bytes) =
+            queues.wait_rm_reply(io, &mut memory, frame, &request, |_, _| Ok(()), deadline)?;
+        Ok((header.rpc_result, bytes))
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_next_sequence(state: &mut RmForward) -> u32 {
+    state.sequence = state.sequence.wrapping_add(1);
+    state.sequence
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_send_alloc(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    (client, parent, object, class): (u32, u32, u32, u32),
+    params: &mut [u8],
+) -> u32 {
+    let sequence = rm_next_sequence(state);
+    let scratch = &mut state.scratch;
+    if class == RM_ROOT_CLASS {
+        zero_bytes_novec(&mut scratch[..ALLOC_ROOT_PAYLOAD_BYTES]);
+        wr_u32_le(scratch, 0, client);
+        wr_u32_le(scratch, 4, 0x2a);
+        copy_bytes_novec(&mut scratch[8..8 + 9], b"nvidia-rs");
+        return match owner.rm_rpc(io, frame, sequence, func::ALLOC_ROOT, &scratch[..ALLOC_ROOT_PAYLOAD_BYTES]) {
+            Ok((result, _)) => result,
+            Err(status) => status.0,
+        };
+    }
+    let total = RM_ALLOC_HEADER_BYTES + params.len();
+    if total > scratch.len() {
+        return NvStatus::INVALID_ARGUMENT.0;
+    }
+    zero_bytes_novec(&mut scratch[..RM_ALLOC_HEADER_BYTES]);
+    wr_u32_le(scratch, 0x00, client);
+    wr_u32_le(scratch, 0x04, parent);
+    wr_u32_le(scratch, 0x08, object);
+    wr_u32_le(scratch, 0x0c, class);
+    wr_u32_le(scratch, 0x14, params.len() as u32);
+    copy_bytes_novec(&mut scratch[RM_ALLOC_HEADER_BYTES..total], params);
+    match owner.rm_rpc(io, frame, sequence, func::GSP_RM_ALLOC, &scratch[..total]) {
+        Ok((0, bytes)) => {
+            let reply = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+            if bytes < RM_ALLOC_HEADER_BYTES {
+                return NvStatus::INVALID_ARGUMENT.0;
+            }
+            let status = rd_u32_le(&frame[reply..], 0x10);
+            let out = (bytes - RM_ALLOC_HEADER_BYTES).min(params.len());
+            copy_bytes_novec(&mut params[..out], &frame[reply + RM_ALLOC_HEADER_BYTES..reply + RM_ALLOC_HEADER_BYTES + out]);
+            status
+        }
+        Ok((result, _)) => result,
+        Err(status) => status.0,
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_mirror_client(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    client: u32,
+) -> u32 {
+    loop {
+        let next = state
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.used && !e.mirrored && e.client == client)
+            .min_by_key(|(_, e)| e.order)
+            .map(|(index, _)| index);
+        let Some(index) = next else { return 0 };
+        let (ids, len) = {
+            let e = &state.entries[index];
+            ((e.client, e.parent, e.object, e.class), e.len)
+        };
+        copy_bytes_novec(&mut state.mirror_params[..len], &state.entries[index].params[..len]);
+        // `rm_send_alloc` only touches the scratch and sequence fields of `state`.
+        let params = unsafe {
+            core::slice::from_raw_parts_mut(ptr::addr_of_mut!(state.mirror_params).cast::<u8>(), len)
+        };
+        let status = rm_send_alloc(owner, io, frame, state, ids, params);
+        if status != 0 {
+            return status;
+        }
+        state.entries[index].mirrored = true;
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 {
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        return -19;
+    };
+    let Ok(raw) = (unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }) else {
+        return -2;
+    };
+    let owner = unsafe { raw.cast::<R620PreparedDma>().as_mut() };
+    if owner.stop_phase != AdaStopPhase::Running {
+        return -19;
+    }
+    let state = rm_forward();
+    let (kind, client, parent, object, class_or_cmd) = (
+        state.request.kind,
+        state.request.client,
+        state.request.parent,
+        state.request.object,
+        state.request.class_or_cmd,
+    );
+    let params: &mut [u8] = if state.request.params.is_null() {
+        &mut []
+    } else {
+        unsafe { core::slice::from_raw_parts_mut(state.request.params, state.request.params_len) }
+    };
+    let mirror = if kind == RM_REQ_FREE { 0 } else { rm_mirror_client(owner, &mut guard, frame, state, client) };
+    let status = if mirror != 0 {
+        mirror
+    } else if kind == RM_REQ_CONTROL {
+        let sequence = rm_next_sequence(state);
+        let total = RM_CONTROL_HEADER_BYTES + params.len();
+        if total > RM_SCRATCH_BYTES {
+            NvStatus::INVALID_ARGUMENT.0
+        } else {
+            let scratch = &mut state.scratch;
+            zero_bytes_novec(&mut scratch[..RM_CONTROL_HEADER_BYTES]);
+            wr_u32_le(scratch, 0x00, client);
+            wr_u32_le(scratch, 0x04, object);
+            wr_u32_le(scratch, 0x08, class_or_cmd);
+            wr_u32_le(scratch, 0x10, params.len() as u32);
+            copy_bytes_novec(&mut scratch[RM_CONTROL_HEADER_BYTES..total], params);
+            match owner.rm_rpc(&mut guard, frame, sequence, func::GSP_RM_CONTROL, &scratch[..total]) {
+                Ok((0, bytes)) if bytes >= RM_CONTROL_HEADER_BYTES => {
+                    let reply = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+                    let out = (bytes - RM_CONTROL_HEADER_BYTES).min(params.len());
+                    copy_bytes_novec(
+                        &mut params[..out],
+                        &frame[reply + RM_CONTROL_HEADER_BYTES..reply + RM_CONTROL_HEADER_BYTES + out],
+                    );
+                    rd_u32_le(&frame[reply..], 0x0c)
+                }
+                Ok((0, _)) => NvStatus::INVALID_ARGUMENT.0,
+                Ok((result, _)) => result,
+                Err(status) => status.0,
+            }
+        }
+    } else if kind == RM_REQ_ALLOC {
+        rm_send_alloc(owner, &mut guard, frame, state, (client, parent, object, class_or_cmd), params)
+    } else {
+        let sequence = rm_next_sequence(state);
+        let scratch = &mut state.scratch;
+        zero_bytes_novec(&mut scratch[..FREE_PAYLOAD_BYTES]);
+        wr_u32_le(scratch, 0x00, client);
+        wr_u32_le(scratch, 0x08, object);
+        match owner.rm_rpc(&mut guard, frame, sequence, func::FREE, &scratch[..FREE_PAYLOAD_BYTES]) {
+            Ok((result, _)) => result,
+            Err(status) => status.0,
+        }
+    };
+    let note = if kind == RM_REQ_CONTROL { NOTE_RM_FWD_CONTROL } else { NOTE_RM_FWD_ALLOC };
+    if kind != RM_REQ_FREE {
+        unsafe {
+            nv_rs_bringup_note(pci, note, class_or_cmd);
+            nv_rs_bringup_note(pci, note, status);
+        }
+    }
+    state.request.status = status;
+    0
+}
+
+/// Parks the runtime worker, servicing forwarded client RM requests until stop.
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_runtime_park(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) {
+    rm_forward_publish(pci);
+    loop {
+        match unsafe { nv_rs_runtime_park_wait(pci) } {
+            0 => break,
+            1 => unsafe { nv_rs_runtime_gr_reset_complete(pci, -38) },
+            3 => unsafe { nv_rs_runtime_hshub_complete(pci, -38) },
+            4 => {
+                let rc = service_r620_rm(lease, frame, pci);
+                unsafe { nv_rs_runtime_rm_complete(pci, rc) };
+            }
+            _ => {}
+        }
+    }
+    rm_forward_publish(ptr::null_mut());
 }
 
 #[cfg(not(nv_rs_edu_guest))]

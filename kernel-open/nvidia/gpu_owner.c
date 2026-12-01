@@ -40,6 +40,9 @@ struct nv_rs_gpu_owner {
     bool runtime_parked;
     bool runtime_stop_req;
     bool runtime_gr_reset_req;
+    bool runtime_rm_req;
+    struct completion runtime_rm_done;
+    int runtime_rm_rc;
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
     u32 runtime_hshub_cfg[4];
@@ -242,11 +245,16 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     wait_event_timeout(owner->runtime_wq,
                        READ_ONCE(owner->runtime_stop_req) ||
                            READ_ONCE(owner->runtime_gr_reset_req) ||
-                           READ_ONCE(owner->runtime_hshub_req),
+                           READ_ONCE(owner->runtime_hshub_req) ||
+                           READ_ONCE(owner->runtime_rm_req),
                        msecs_to_jiffies(1000));
     if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
         return 1;
+    }
+    if (READ_ONCE(owner->runtime_rm_req) && !READ_ONCE(owner->runtime_stop_req)) {
+        WRITE_ONCE(owner->runtime_rm_req, false);
+        return 4;
     }
     if (READ_ONCE(owner->runtime_hshub_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_hshub_req, false);
@@ -258,6 +266,32 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     return 0;
 }
 
+void nv_rs_runtime_rm_complete(struct nv_rs_pci *pci, int rc)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    if (!owner)
+        return;
+    owner->runtime_rm_rc = rc;
+    complete(&owner->runtime_rm_done);
+}
+
+/* Asks the parked runtime worker, which owns the GSP-RM queues, to service one request. */
+int nv_rs_runtime_request_rm(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    unsigned long left;
+    if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
+        return -ENODEV;
+    reinit_completion(&owner->runtime_rm_done);
+    owner->runtime_rm_rc = -EIO;
+    WRITE_ONCE(owner->runtime_rm_req, true);
+    wake_up(&owner->runtime_wq);
+    left = wait_for_completion_timeout(&owner->runtime_rm_done, msecs_to_jiffies(15000));
+    if (left == 0)
+        return -ETIMEDOUT;
+    return owner->runtime_rm_rc;
+}
+
 void nv_rs_runtime_park(struct nv_rs_pci *pci)
 {
     int ev;
@@ -266,6 +300,8 @@ void nv_rs_runtime_park(struct nv_rs_pci *pci)
             nv_rs_runtime_gr_reset_complete(pci, -ENOSYS);
         else if (ev == 3)
             nv_rs_runtime_hshub_complete(pci, -ENOSYS);
+        else if (ev == 4)
+            nv_rs_runtime_rm_complete(pci, -ENOSYS);
     }
 }
 
@@ -355,6 +391,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_parked = false;
     owner->runtime_stop_req = false;
     owner->runtime_gr_reset_req = false;
+    owner->runtime_rm_req = false;
+    init_completion(&owner->runtime_rm_done);
     owner->runtime_gr_reset_rc = 0;
     owner->runtime_error = 0;
     mutex_lock(&runtime_owner_lock);
