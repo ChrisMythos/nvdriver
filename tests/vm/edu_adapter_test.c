@@ -53,6 +53,11 @@ extern int vm_nano_timer(void *);
 extern int vm_os_event(void *);
 extern int vm_device_software(void *, struct nv_rs_pci *);
 extern int vm_first_open_cpu_state(void *);
+/* The guest module does not link uvm_node.c; the EDU function has no UVM mappings to drop. */
+void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+{
+    (void)dev;
+}
 int vm_pci_power_usage(struct nv_rs_pci *pci)
 {
 #ifdef CONFIG_PM

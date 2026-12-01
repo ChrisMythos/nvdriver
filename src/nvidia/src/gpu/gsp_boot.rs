@@ -2357,6 +2357,7 @@ pub struct GspRiscvBootstrapArgs {
 const GSP_PRE_RESET_POLL_ITERS: u32 = 150;
 /// `FLCN_RESET_PROPAGATION_DELAY_COUNT` (`falcon_common.h`): read cycles the reset signal
 /// needs to propagate after each `ENGINE.RESET` write.
+#[allow(dead_code)]
 const GSP_RESET_PROPAGATION_DELAY_READS: u32 = 10;
 /// Upper bound on the post-reset scrubber poll, matching the boot/RPC poll budget used by
 /// this driver.

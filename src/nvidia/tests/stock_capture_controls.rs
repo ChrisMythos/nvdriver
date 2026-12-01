@@ -10,7 +10,10 @@ use std::collections::BTreeSet;
 use std::fs;
 
 fn rows(name: &str) -> Vec<Vec<String>> {
-    let path = format!("{}/../../captures/golden/{name}", env!("CARGO_MANIFEST_DIR"));
+    let path = format!(
+        "{}/../../captures/golden/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
     fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("{path}: {e}"))
         .lines()
@@ -25,7 +28,10 @@ fn hex(s: &str) -> u32 {
 
 #[test]
 fn stock_controls_are_known_with_matching_sizes() {
-    let known: BTreeSet<String> = rows("known-gaps.tsv").into_iter().map(|r| r[0].clone()).collect();
+    let known: BTreeSet<String> = rows("known-gaps.tsv")
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect();
     let mut found = BTreeSet::new();
     for r in rows("controls.tsv") {
         if hex(&r[2]) != 0 {
@@ -34,18 +40,25 @@ fn stock_controls_are_known_with_matching_sizes() {
         let (cmd, size): (u32, u32) = (hex(&r[0]), r[1].parse().unwrap());
         let problem = match control_info(cmd) {
             None => Some(format!("unknown control {cmd:#x}")),
-            Some(m) if m.param_size != size => {
-                Some(format!("control {cmd:#x} stock size {size}, table size {}", m.param_size))
-            }
+            Some(m) if m.param_size != size => Some(format!(
+                "control {cmd:#x} stock size {size}, table size {}",
+                m.param_size
+            )),
             Some(_) => None,
         };
-        if problem.is_some() {
+        if let Some(problem) = problem {
             found.insert(format!("{cmd:#x}"));
-            eprintln!("{}", problem.unwrap());
+            eprintln!("{problem}");
         }
     }
     let new: Vec<_> = found.difference(&known).collect();
     let stale: Vec<_> = known.difference(&found).collect();
-    assert!(new.is_empty(), "new deviations from the stock transcript: {new:?}");
-    assert!(stale.is_empty(), "known-gaps.tsv lists fixed entries, remove them: {stale:?}");
+    assert!(
+        new.is_empty(),
+        "new deviations from the stock transcript: {new:?}"
+    );
+    assert!(
+        stale.is_empty(),
+        "known-gaps.tsv lists fixed entries, remove them: {stale:?}"
+    );
 }

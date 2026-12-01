@@ -1750,7 +1750,11 @@ pub fn encode_channel_alloc_620(
     put_memdesc(out, 200, &inputs.ramfc);
     put_memdesc(out, 224, &inputs.mthdbuf);
     // ERROR_NOTIFIER_TYPE: NONE = 1, MEMORY = 3; the ECC notifier type is NONE.
-    let error_type = if inputs.error_notifier.is_some() { 3 } else { 1 };
+    let error_type = if inputs.error_notifier.is_some() {
+        3
+    } else {
+        1
+    };
     wr_u32(out, 252, (inputs.privilege & 3) | error_type << 2 | 1 << 4);
     if let Some(mem) = inputs.error_notifier {
         put_memdesc(out, 256, &mem);
@@ -1791,14 +1795,25 @@ mod tests {
         request[20..24].copy_from_slice(&(1u32 << 11 | 1 << 1).to_le_bytes());
         request[36..40].copy_from_slice(&0x5c00_0014u32.to_le_bytes());
         request[72..80].copy_from_slice(&0x2000u64.to_le_bytes());
-        let mem = |base| MemDescParams { base, size: 0x1000, address_space: ADDR_FBMEM, cache_attrib: 1 };
+        let mem = |base| MemDescParams {
+            base,
+            size: 0x1000,
+            address_space: ADDR_FBMEM,
+            cache_attrib: 1,
+        };
         let inputs = ChannelAllocInputs {
             chid: 13,
             instance: mem(0x10_0000),
-            ramfc: MemDescParams { size: 0x200, ..mem(0x10_0000) },
+            ramfc: MemDescParams {
+                size: 0x200,
+                ..mem(0x10_0000)
+            },
             userd: mem(0x20_0000),
             mthdbuf: mem(0x30_0000),
-            error_notifier: Some(MemDescParams { address_space: ADDR_SYSMEM, ..mem(0x4000) }),
+            error_notifier: Some(MemDescParams {
+                address_space: ADDR_SYSMEM,
+                ..mem(0x4000)
+            }),
             privilege: 0,
             process_id: 77,
         };
@@ -1824,7 +1839,12 @@ mod tests {
 
     #[test]
     fn promote_fault_method_buffers_layout() {
-        let mem = |base| MemDescParams { base, size: 0x2000, address_space: ADDR_FBMEM, cache_attrib: 0 };
+        let mem = |base| MemDescParams {
+            base,
+            size: 0x2000,
+            address_space: ADDR_FBMEM,
+            cache_attrib: 0,
+        };
         let params = promote_fault_method_buffers_params(&[mem(0x1000), mem(0x5000)]);
         assert_eq!(rd_u64(&params, 0), 0x1000);
         assert_eq!(rd_u64(&params, 16), 1);

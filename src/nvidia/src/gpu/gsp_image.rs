@@ -683,7 +683,11 @@ mod tests {
     #[test]
     fn r620_runtime_family_set_is_ada_only() {
         use crate::gpu::chip_arch::BootId;
-        let family = |chip_id: u32| BootId::from_pmc_boot(0, chip_id << 20).arch_family().unwrap();
+        let family = |chip_id: u32| {
+            BootId::from_pmc_boot(0, chip_id << 20)
+                .arch_family()
+                .unwrap()
+        };
         for chip_id in [0x192, 0x197] {
             assert!(r620_runtime_supported(family(chip_id)));
         }
@@ -698,12 +702,27 @@ mod tests {
         let ga104 = BootId::from_pmc_boot(0, 0x174 << 20);
         let ga100 = BootId::from_pmc_boot(0, 0x170 << 20);
         let ad107 = BootId::from_pmc_boot(0, 0x197 << 20);
-        assert_eq!(GspFirmwareChipFamily::from_boot_id(&ga104), GspFirmwareChipFamily::Ga10x);
-        assert_eq!(GspFirmwareChipFamily::from_boot_id(&ga100), GspFirmwareChipFamily::Ga100);
-        assert_eq!(GspFirmwareChipFamily::from_boot_id(&ad107), GspFirmwareChipFamily::Ad10x);
+        assert_eq!(
+            GspFirmwareChipFamily::from_boot_id(&ga104),
+            GspFirmwareChipFamily::Ga10x
+        );
+        assert_eq!(
+            GspFirmwareChipFamily::from_boot_id(&ga100),
+            GspFirmwareChipFamily::Ga100
+        );
+        assert_eq!(
+            GspFirmwareChipFamily::from_boot_id(&ad107),
+            GspFirmwareChipFamily::Ad10x
+        );
         let ucodes = b"nvidia/620.70.06/ucodes_ga10x.bin\0".as_slice();
-        assert_eq!(r620_bindata_filename(GspFirmwareChipFamily::Ga10x), Some(ucodes));
-        assert_eq!(r620_bindata_filename(GspFirmwareChipFamily::Ad10x), Some(ucodes));
+        assert_eq!(
+            r620_bindata_filename(GspFirmwareChipFamily::Ga10x),
+            Some(ucodes)
+        );
+        assert_eq!(
+            r620_bindata_filename(GspFirmwareChipFamily::Ad10x),
+            Some(ucodes)
+        );
         assert_eq!(
             r620_bindata_filename(GspFirmwareChipFamily::Ga100),
             Some(b"nvidia/620.70.06/ucodes_tu10x.bin\0".as_slice())

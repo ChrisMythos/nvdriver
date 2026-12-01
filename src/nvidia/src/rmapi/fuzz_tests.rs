@@ -102,7 +102,12 @@ fn alloc(node: &mut Node, parent: u32, class: u32, params: &[u8]) -> u32 {
     let mut params = params.to_vec();
     if let Step::Copy { len, .. } = node.prepare(&call, &mut request) {
         params.resize(params.len().max(len), 0);
-        node.execute(&call, &mut request, &mut params[..len], &mut UserWrites::default());
+        node.execute(
+            &call,
+            &mut request,
+            &mut params[..len],
+            &mut UserWrites::default(),
+        );
     }
     assert_eq!(word(&request, 40), 0, "alloc class {class:#x}");
     word(&request, 8)
@@ -124,6 +129,7 @@ fn setup() -> (Box<Node>, [u32; 4]) {
 }
 
 /// One RM_CONTROL escape. Returns (escape result, status, params after).
+#[allow(clippy::too_many_arguments)]
 fn control(
     node: &mut Node,
     client: u32,
@@ -139,7 +145,11 @@ fn control(
     top[4..8].copy_from_slice(&object.to_le_bytes());
     top[8..12].copy_from_slice(&cmd.to_le_bytes());
     top[12..16].copy_from_slice(&flags.to_le_bytes());
-    top[16..24].copy_from_slice(&u64::from(nonnull).wrapping_mul(0x7000_0000_1000).to_le_bytes());
+    top[16..24].copy_from_slice(
+        &u64::from(nonnull)
+            .wrapping_mul(0x7000_0000_1000)
+            .to_le_bytes(),
+    );
     top[24..28].copy_from_slice(&size.to_le_bytes());
     let call = Call {
         caller: who(),
@@ -181,7 +191,13 @@ fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
     let mut commands: Vec<(u32, u32)> = METHODS.iter().map(|m| (m.id, m.param_size)).collect();
     commands.dedup();
     // Commands outside the table too (unknown, null, deprecated converters).
-    commands.extend([(0, 0), (0x101, 40), (0x80_1b01, 16), (0x2080_1802, 16), (0xdead_beef, 8)]);
+    commands.extend([
+        (0, 0),
+        (0x101, 40),
+        (0x80_1b01, 16),
+        (0x2080_1802, 16),
+        (0xdead_beef, 8),
+    ]);
     for (cmd, declared) in commands {
         for (index, &object) in objects.iter().enumerate() {
             let declared = declared as usize;
@@ -197,14 +213,29 @@ fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
                         _ => rng.fill(&mut payload),
                     }
                     let nonnull = size != 0 || rng.next() % 8 == 0;
-                    let flags = if rng.next() % 16 == 0 { rng.next() as u32 } else { 0 };
+                    let flags = if rng.next() % 16 == 0 {
+                        rng.next() as u32
+                    } else {
+                        0
+                    };
                     let outcome = catch_unwind(AssertUnwindSafe(|| {
-                        control(&mut node, objects[0], object, cmd, flags, size as u32, nonnull, &payload)
+                        control(
+                            &mut node,
+                            objects[0],
+                            object,
+                            cmd,
+                            flags,
+                            size as u32,
+                            nonnull,
+                            &payload,
+                        )
                     }));
                     match outcome {
                         Ok((result, st, out)) => {
                             if !defined(st) {
-                                failures.push(format!("{cmd:#x} obj{index} size {size}: status {st:#x}"));
+                                failures.push(format!(
+                                    "{cmd:#x} obj{index} size {size}: status {st:#x}"
+                                ));
                             }
                             fnv(&mut hash, &result.to_le_bytes());
                             fnv(&mut hash, &st.to_le_bytes());
@@ -228,7 +259,12 @@ fn fuzz_control_never_panics_and_is_deterministic() {
     let first = sweep(0x9e37_79b9_7f4a_7c15, iters());
     let second = sweep(0x9e37_79b9_7f4a_7c15, iters());
     std::panic::set_hook(prev);
-    assert!(first.1.is_empty(), "{} failures:\n{}", first.1.len(), first.1.join("\n"));
+    assert!(
+        first.1.is_empty(),
+        "{} failures:\n{}",
+        first.1.len(),
+        first.1.join("\n")
+    );
     assert_eq!(first.0, second.0, "same seed, different transcript");
 }
 
@@ -243,8 +279,16 @@ fn fuzz_wrong_buffer_length_is_rejected() {
         control_node: true,
     };
     let mut rng = Rng(7);
-    for m in METHODS.iter().filter(|m| m.param_size > 0 && (m.param_size as usize) < 4096) {
-        for len in [0usize, 1, m.param_size as usize - 1, m.param_size as usize + 1] {
+    for m in METHODS
+        .iter()
+        .filter(|m| m.param_size > 0 && (m.param_size as usize) < 4096)
+    {
+        for len in [
+            0usize,
+            1,
+            m.param_size as usize - 1,
+            m.param_size as usize + 1,
+        ] {
             let mut top = [0u8; 0x20];
             top[0..4].copy_from_slice(&objects[0].to_le_bytes());
             top[4..8].copy_from_slice(&objects[2].to_le_bytes());
@@ -266,7 +310,11 @@ fn fuzz_wrong_buffer_length_is_rejected() {
 fn fuzz_repeated_calls_are_stable() {
     let (mut node, objects) = setup();
     let mut rng = Rng(99);
-    for m in METHODS.iter().filter(|m| (m.param_size as usize) < 512).take(400) {
+    for m in METHODS
+        .iter()
+        .filter(|m| (m.param_size as usize) < 512)
+        .take(400)
+    {
         let mut payload = vec![0u8; m.param_size as usize];
         rng.fill(&mut payload);
         let mut seen = Vec::new();
@@ -298,8 +346,22 @@ fn fuzz_repeated_calls_are_stable() {
 #[test]
 fn fuzz_oversized_plan_is_capped() {
     let (mut node, objects) = setup();
-    for size in [MAX_PARAMS as u32, MAX_PARAMS as u32 + 1, u32::MAX, 0x8000_0000] {
-        let (_, st, params) = control(&mut node, objects[0], objects[2], 0xdead_beef, 0, size, true, &[]);
+    for size in [
+        MAX_PARAMS as u32,
+        MAX_PARAMS as u32 + 1,
+        u32::MAX,
+        0x8000_0000,
+    ] {
+        let (_, st, params) = control(
+            &mut node,
+            objects[0],
+            objects[2],
+            0xdead_beef,
+            0,
+            size,
+            true,
+            &[],
+        );
         assert!(defined(st));
         assert!(params.len() <= MAX_PARAMS);
     }
@@ -364,7 +426,11 @@ mod codec {
                         if arch != Architecture::Maxwell {
                             assert_eq!(back, pte, "{arch:?} {page:#x}");
                         }
-                        assert_eq!(encode_pte(arch, back, page), Ok(bits), "{arch:?} {page:#x} {pte:?}");
+                        assert_eq!(
+                            encode_pte(arch, back, page),
+                            Ok(bits),
+                            "{arch:?} {page:#x} {pte:?}"
+                        );
                     }
                 }
             }
@@ -391,18 +457,47 @@ mod codec {
     fn fuzz_pde_and_leaf_plan_never_panic() {
         let mut rng = Rng(5);
         for _ in 0..rounds() {
-            let _ = encode_volta_pde(rng.next(), Aperture::Video, (rng.next() % 8) as u8, rng.next() & 1 == 0);
-            let _ = encode_volta_pde(rng.next(), Aperture::SystemCoherent, (rng.next() % 8) as u8, true);
+            let _ = encode_volta_pde(
+                rng.next(),
+                Aperture::Video,
+                (rng.next() % 8) as u8,
+                rng.next() & 1 == 0,
+            );
+            let _ = encode_volta_pde(
+                rng.next(),
+                Aperture::SystemCoherent,
+                (rng.next() % 8) as u8,
+                true,
+            );
             let arch = ARCHS[(rng.next() % 8) as usize];
             let pages = arch.capability().page_sizes;
-            let page = if rng.next() % 8 == 0 { rng.next() } else { pages[(rng.next() as usize) % pages.len()] };
+            let page = if rng.next() % 8 == 0 {
+                rng.next()
+            } else {
+                pages[(rng.next() as usize) % pages.len()]
+            };
             if page == 0 {
                 continue;
             }
             let entries: Vec<u64> = (0..(rng.next() % 8)).map(|_| rng.next()).collect();
-            let mut journal = vec![PageWrite { va: 0, old: 0, new: 0 }; (rng.next() % 10) as usize];
+            let mut journal = vec![
+                PageWrite {
+                    va: 0,
+                    old: 0,
+                    new: 0
+                };
+                (rng.next() % 10) as usize
+            ];
             let mapping = (rng.next() & 1 == 0).then(|| random_pte(&mut rng, 4096));
-            let _ = plan_leaf_update(arch, &entries, rng.next(), (rng.next() % 12) as usize, page, mapping, &mut journal);
+            let _ = plan_leaf_update(
+                arch,
+                &entries,
+                rng.next(),
+                (rng.next() % 12) as usize,
+                page,
+                mapping,
+                &mut journal,
+            );
         }
     }
 
@@ -415,7 +510,11 @@ mod codec {
             rng.fill(&mut payload);
             let seq = rng.next() as u32;
             let rpc = RpcHeader::request(rng.next() as u32, n as u32, seq, 0);
-            let mut frame = vec![0u8; MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES + n + (rng.next() % 16) as usize];
+            let mut frame =
+                vec![
+                    0u8;
+                    MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES + n + (rng.next() % 16) as usize
+                ];
             let (total, count) = pack_message(&mut frame, seq, &rpc, &payload).unwrap();
             assert_eq!(total, MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES + n);
             assert_eq!(count as usize, total.div_ceil(MSG_PAGE_BYTES));
@@ -450,8 +549,13 @@ mod codec {
                 params_size: n as u32,
             };
             let total = ctl.encode(&params, &mut out).unwrap();
-            assert_eq!(RmControlHeader::decode(&out[..total]), Ok((ctl, &params[..])));
-            assert!(RmControlHeader::decode(&out[..total - n.max(1).min(total)]).is_err() || n == 0);
+            assert_eq!(
+                RmControlHeader::decode(&out[..total]),
+                Ok((ctl, &params[..]))
+            );
+            assert!(
+                RmControlHeader::decode(&out[..total - n.max(1).min(total)]).is_err() || n == 0
+            );
             let mut out = vec![0xaa; RM_ALLOC_HEADER_BYTES + n];
             let alloc = RmAllocHeader {
                 client: rng.next() as u32,
@@ -462,7 +566,10 @@ mod codec {
                 params_size: n as u32,
             };
             let total = alloc.encode(&params, &mut out).unwrap();
-            assert_eq!(RmAllocHeader::decode(&out[..total]), Ok((alloc, &params[..])));
+            assert_eq!(
+                RmAllocHeader::decode(&out[..total]),
+                Ok((alloc, &params[..]))
+            );
             let mut junk = vec![0u8; (rng.next() % 100) as usize];
             rng.fill(&mut junk);
             let _ = RmControlHeader::decode(&junk);
