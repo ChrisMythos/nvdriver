@@ -46,6 +46,7 @@ if [ "$MODE" = post ] && [ "$BAD" -eq 0 ]; then
         fail "nvidia-smi -L failed or timed out (30 s); GSP-RM may be wedged. Do not retry:"
     fi
     cat "$SMI"
+    grep -q '^GPU 0:' "$SMI" || fail "nvidia-smi lists no GPU; runtime init failed (journalctl -k; if -12/ENOMEM: sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory, then reload)"
     sudo -n dmesg --level=err,crit,alert,emerg 2>/dev/null | tail -5 | grep -i nvidia_rs && warn "nvidia_rs logged errors above"
 fi
 
