@@ -1594,10 +1594,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
         {
             return EINVAL;
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        let caller_pid = unsafe {
+            unsafe extern "C" {
+                fn nv_rs_os_tgid() -> u32;
+            }
+            nv_rs_os_tgid()
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let caller_pid = 0u32;
         let call = Call {
             caller: Caller {
                 owner,
-                pid: 0,
+                pid: caller_pid,
                 admin,
                 gpu_access,
                 pinned: false,
@@ -1833,10 +1842,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 }
             }
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        let caller_pid = unsafe {
+            unsafe extern "C" {
+                fn nv_rs_os_tgid() -> u32;
+            }
+            nv_rs_os_tgid()
+        };
+        #[cfg(nv_rs_edu_guest)]
+        let caller_pid = 0u32;
         let call = Call {
             caller: Caller {
                 owner,
-                pid: 0,
+                pid: caller_pid,
                 admin,
                 gpu_access,
                 pinned: false,

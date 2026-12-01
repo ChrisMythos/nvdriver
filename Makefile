@@ -16,8 +16,10 @@ modeset-bridge: modules
 	cd $(ROOT) && python3 tools/check_modeset_symbol_conformance.py
 # Staging is mandatory: this project must never replace the working driver.
 modules_install: modules
-	@test -n "$(INSTALL_MOD_PATH)" -a "$(INSTALL_MOD_PATH)" != "/" || { echo "Set INSTALL_MOD_PATH to a staging directory"; exit 2; }
-	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open INSTALL_MOD_PATH=$(abspath $(INSTALL_MOD_PATH)) DEPMOD=true modules_install
+	@stage=$(call nv_rs_shell_quote,$(INSTALL_MOD_PATH)); \
+	resolved=$$(python3 -c 'import os, sys; print(os.path.realpath(os.path.abspath(sys.argv[1])))' "$$stage") && \
+	test -n "$$stage" && test "$$resolved" != / || { echo "Set INSTALL_MOD_PATH to a staging directory" >&2; exit 2; }; \
+	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open INSTALL_MOD_PATH="$$resolved" DEPMOD=true modules_install
 clean:
 	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/modeset_bridge clean
 	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open/uvm_bridge clean

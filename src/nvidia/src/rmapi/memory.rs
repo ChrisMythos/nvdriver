@@ -1524,6 +1524,32 @@ impl<A: RmAlloc> Table<A> {
             })
             .and_then(Option::take)
     }
+    /// Returns `true` if any remaining live memory handle still references the same
+    /// OS system-page token or GPU VRAM region, preventing UAF when an original handle
+    /// is freed before its `NV_ESC_RM_DUP_OBJECT` / FD-imported alias.
+    pub fn has_backing_ref(&self, gpu: u32, backing: Backing) -> bool {
+        self.objects
+            .iter()
+            .flatten()
+            .any(|obj| match (backing, obj.backing) {
+                (Backing::System { pages: a, .. }, Backing::System { pages: b, .. }) => {
+                    a != 0 && a == b
+                }
+                (
+                    Backing::Video {
+                        offset: a,
+                        bytes: ab,
+                        ..
+                    },
+                    Backing::Video {
+                        offset: b,
+                        bytes: bb,
+                        ..
+                    },
+                ) => obj.gpu == gpu && a == b && ab == bb,
+                _ => false,
+            })
+    }
     /// Forgets the ranges of the address space `space` that no object holds (a space
     /// that is being destroyed).
     pub fn drop_orphans(&mut self, client: u32, space: u32) {

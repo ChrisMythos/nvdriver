@@ -100,7 +100,7 @@ static bool debug_trace;
 module_param(debug_trace, bool, 0644);
 #define UVM_TRACE(fmt, ...) do { if (debug_trace) pr_info("uvm_bridge: " fmt "\n", ##__VA_ARGS__); } while (0)
 
-#define MAX_BRIDGE_GPUS             8
+#define MAX_BRIDGE_GPUS             32
 #define NV_RS_BRIDGE_MAX_DEVS       64
 #define NV_RS_BRIDGE_MAX_VAS        64
 #define NV_RS_BRIDGE_MAX_TSGS       128
