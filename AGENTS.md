@@ -43,13 +43,11 @@ We are building a clean-room Rust driver that matches the **exact behavior** of 
    - Keep evidence categories strictly separate in notes and reports (`[T]`/`[O]` observed original behavior, `[A]`/`[D]`/`[E]` static/emulated analysis, guest QEMU tests, replacement hardware execution).
 
 4. **Validation gate.**
-   - Always pass 30/30 `tools/validate_all.sh` (including `check_kernel_module.py`: 0 GOT relocations, 0 `memcpy`/`memset`/`memmove`, stack <= 1,024 bytes, no SIMD) on a quiet tree before any hardware run.
+   - Always pass 31/31 `tools/validate_all.sh` (including `check_kernel_module.py`: 0 GOT relocations, 0 `memcpy`/`memset`/`memmove`, stack <= 1,024 bytes, no SIMD, and `tests/kernel-module-gate/test_gate_cases.py`: while IBT is enforced, every data relocation that resolves to code must resolve to an instruction boundary and a target's entity is identified from the ELF tables rather than from a printed name (including the header-0 escape fields for extended section numbering, and a raw reserved `st_shndx` read as a special value rather than a section reference), so a printed form belonging to two entities, a shared truncation or a duplicate full name, is refused as unattributable, and the export set counts only defined symbol-table entries so a name that is only referenced is not an export, and the gate test sets `NV_RS_KERNEL_IBT=1` rather than reading the host's kernel config so a refusal expectation holds on a non-IBT host; a green check with IBT not enforced means the rule was skipped, not that the targets resolved) on a quiet tree before any hardware run.
 
 ---
 
 ## 2. Machine safety rules (geodd03)
-
-> **Personal laptop override (user-approved 2026-12-01):** on the user's personal laptop (RTX 4060 Laptop, AD107, `0000:01:00.0`, desktop environment on the iGPU) the rules below that forbid reboot and module reload do not apply. Agents may try no-reboot tests (`rmmod`/`modprobe nvidia_rs`, then read `journalctl -k`) and may run `reboot` themselves when a reboot is the right next step. Prefer the no-reboot attempt first, tell the user before rebooting, and write results to disk first. The geodd03 data-center rules still apply on that machine.
 
 This machine (geodd03, eight Tesla V100s) is in a data center. A hang that needs a hard power cycle costs about four hours of human response time. These rules come from two incidents on 2026-11-18 and 2026-11-19 (details in `HANDOFF.md` and `reports/incident-2026-11-19-reboot-hang.md`).
 
