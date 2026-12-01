@@ -1687,7 +1687,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         {
             let params_slice = block(params, params_length);
             // Turing–Blackwell live GSP-RM RPC forwarding (`ALLOC`/`CONTROL`/`FREE`/`DUP_OBJECT`/`MAP_MEMORY_DMA`).
-            if crate::gsp_bringup::any_active_session()
+            if crate::gsp_bringup::uses_direct_rm_rpc_bridge()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
                 && crate::gsp_bringup::forward_escape(0, escape, top, params_slice).is_some()
             {

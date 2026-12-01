@@ -1240,6 +1240,23 @@ fn rm_install_fb_region(state: &mut RmForward, client: u32) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn r620_target_is_mirrorable(state: &RmForward, client: u32, object: u32) -> bool {
+    state
+        .entries
+        .iter()
+        .any(|entry| entry.used && entry.client == client && entry.object == object)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const fn should_r620_forward_control(
+    status: u32,
+    gsp_owned: bool,
+    target_is_mirrorable: bool,
+) -> bool {
+    target_is_mirrorable && (status == RM_STATUS_NOT_SUPPORTED || gsp_owned)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 fn parse_r620_fb_region(params: &[u8]) -> Option<(u64, u64)> {
     if params.len() < FB_REGION_PARAMS {
         return None;
@@ -1345,7 +1362,10 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                     | 0x2080_012f
                     | 0x2080_0102
             );
-            if !live || (rd_u32_le(top, 28) != RM_STATUS_NOT_SUPPORTED && !gsp_owned) {
+            let status = rd_u32_le(top, 28);
+            let target_is_mirrorable =
+                r620_target_is_mirrorable(state, rd_u32_le(top, 0), rd_u32_le(top, 4));
+            if !live || !should_r620_forward_control(status, gsp_owned, target_is_mirrorable) {
                 return;
             }
             // RM_USER_SHARED_DATA requests: every field is already polled (mask ~0).
@@ -3728,6 +3748,13 @@ pub fn any_active_session() -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).any_active() }
 }
 
+/// The legacy 580 queue bridge has no local-first CPU-RM mirror layer.  The R620
+/// path must answer CPU-owned objects locally and use `r620_post_execute` only
+/// after that lookup has completed.
+pub fn uses_direct_rm_rpc_bridge() -> bool {
+    gsp_abi() == GspAbiVersion::R580 && any_active_session()
+}
+
 /// Sends `UNLOADING_GUEST_DRIVER` (`0x2f`) and tears down the live GSP-RM session for `gpu_id`.
 #[inline(never)]
 pub fn teardown_gsp_rm(gpu_id: u32) {
@@ -4220,6 +4247,14 @@ mod tests {
         assert_eq!(rm_alloc_wire_len(0xa06c, 20), 32);
         assert_eq!(rm_alloc_wire_len(0xa06c, 32), 32);
         assert_eq!(rm_alloc_wire_len(0x40, 128), 128);
+    }
+
+    #[test]
+    fn r620_control_forwarding_requires_a_gsp_owned_object() {
+        assert!(should_r620_forward_control(RM_STATUS_NOT_SUPPORTED, false, true));
+        assert!(should_r620_forward_control(0x57, true, true));
+        assert!(!should_r620_forward_control(RM_STATUS_NOT_SUPPORTED, false, false));
+        assert!(!should_r620_forward_control(0x57, false, true));
     }
 
     #[test]
