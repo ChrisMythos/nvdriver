@@ -5,7 +5,9 @@ import argparse
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -16,10 +18,17 @@ parser.add_argument('--scope')
 options = parser.parse_args()
 obj = options.object
 def run(*args): return subprocess.check_output(args, text=True)
-assembly = run('objdump', '-drC', str(obj))
-relocations = run('readelf', '-rW', str(obj))
-sections = run('readelf', '-SW', str(obj))
-symbols = run('nm', '--defined-only', str(obj))
+# A concurrent rebuild can replace the input between binutils invocations.
+# Inspect and hash the same private snapshot for the entire report.
+with tempfile.TemporaryDirectory() as directory:
+    snapshot = Path(directory) / obj.name
+    shutil.copyfile(obj, snapshot)
+    assembly = run('objdump', '-drC', str(snapshot))
+    relocations = run('readelf', '-rW', str(snapshot))
+    sections = run('readelf', '-SW', str(snapshot))
+    symbols = run('nm', '--defined-only', str(snapshot))
+    undefined_symbols = run('nm', '-u', str(snapshot)).splitlines()
+    object_sha256 = hashlib.sha256(snapshot.read_bytes()).hexdigest()
 fn = ''
 frames = {}
 for line in assembly.splitlines():
@@ -40,8 +49,8 @@ checks = {
 report = {'passed': all(checks.values()), 'checks': checks,
           'largest_conservative_function_stack_bytes': max(frames.values(), default=0),
           'largest_functions': sorted(frames.items(), key=lambda item: item[1], reverse=True)[:20],
-          'object_sha256': hashlib.sha256(obj.read_bytes()).hexdigest(),
-          'undefined_symbols': run('nm', '-u', str(obj)).splitlines(),
+          'object_sha256': object_sha256,
+          'undefined_symbols': undefined_symbols,
           'scope': 'Compile-only retained production SmallVm prepare/freeze/close and native payload composition/writers plus VRAM owner methods firmware unpack/close, and native WPR policy/gather and selected LSF image construction/headers/boot descriptors and concrete shared BAR2 prepare/close/freeze/bind/retire/reference/insert/remove and its actual fault prepare/default/close/retire, and actual canonical timeout field reads/commits and named DWORD base/complete registry composition and cold PCI IRQ policy and GV100 stall programming/routing and engine discovery, with utils.mk production flags and no guest memcpy/memset threshold overrides. Conservative per-function frame accounting is not a complete call-chain stack proof. This object must never be loaded or executed.'}
 if options.scope: report['scope'] = options.scope
 report['required_entrypoints'] = options.entrypoint or ['NV_RS_AUDIT_' + n for n in required]

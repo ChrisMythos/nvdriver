@@ -39,4 +39,15 @@ sync
 poweroff -f
 INIT
 chmod +x "$FS/init"
-(cd "$FS" && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -n -1 > "$OUT/initramfs.cpio.gz")
+# Check each writer before publishing the archive. A POSIX pipeline only
+# returns the last command's status, so gzip can hide a failed archive build.
+stage=$(mktemp -d "$OUT/.initramfs.XXXXXXXX")
+trap 'rm -f "$stage/files" "$stage/archive" "$stage/archive.gz"; rmdir "$stage"' 0
+trap 'exit 1' HUP INT TERM
+(
+    cd "$FS"
+    find . -print0 > "$stage/files"
+    cpio --null -o -H newc < "$stage/files" > "$stage/archive"
+)
+gzip -n -1 < "$stage/archive" > "$stage/archive.gz"
+mv "$stage/archive.gz" "$OUT/initramfs.cpio.gz"

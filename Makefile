@@ -4,7 +4,7 @@ include $(ROOT)/utils.mk
 .PHONY: all modules uvm-bridge modeset-bridge modules_install clean help
 all: modules
 modules:
-	@test "$(NV_KERNEL_MODULES)" = "" -o "$(NV_KERNEL_MODULES)" = "nvidia_rs" || { echo "Only diagnostic nvidia_rs is implemented; NVIDIA GPU/UVM/DRM modules unsupported"; exit 2; }
+	@test "$(NV_KERNEL_MODULES)" = "" -o "$(NV_KERNEL_MODULES)" = "nvidia_rs" || { echo "modules builds nvidia_rs only; use uvm-bridge or modeset-bridge for those bridges"; exit 2; }
 	$(MAKE) -C $(ROOT)/src/nvidia all
 	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open modules
 	cd $(ROOT) && python3 tools/check_kernel_module.py
@@ -26,11 +26,15 @@ clean:
 	$(MAKE) -C $(KERNEL_OUTPUT) M=$(ROOT)/kernel-open clean
 	$(MAKE) -C $(ROOT)/src/nvidia clean
 help:
-	@echo "make modules: build nvidia_rs diagnostic module (no GPU/CUDA support)"
+	@echo "make modules: build the nvidia_rs kernel module"
+	@echo "make uvm-bridge: build nvidia_rs and the nvidia_rs_uvm_bridge module"
+	@echo "make modeset-bridge: build nvidia_rs and the nvidia_rs_modeset_bridge module"
+	@echo "make test: run the Rust workspace tests on the host"
 	@echo "make modules_install INSTALL_MOD_PATH=/absolute/staging: stage only"
 	@echo "make clean; override KERNEL_UNAME/KERNEL_SOURCES/KERNEL_OUTPUT as needed"
 
-CARGO ?= $(HOME)/.cargo/bin/cargo
+# Honor the active toolchain on PATH and retain the rustup fallback.
+CARGO ?= $(or $(shell command -v cargo),$(wildcard $(HOME)/.cargo/bin/cargo),cargo)
 REA_PYTHON ?= $(HOME)/.local/opt/rea-python/bin/python
 # Captured ioctl payloads of the original driver for the RM API replay test.
 RMAPI_CAPTURE_DIR ?= $(HOME)/nvidia-driver/analysis-580.178.04/reports
