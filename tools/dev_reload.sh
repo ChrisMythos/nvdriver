@@ -1,21 +1,36 @@
 #!/bin/sh
 # Replaces the loaded nvidia_rs with a fresh build, without a reboot.
 #
-#   sh tools/dev_reload.sh [path/to/nvidia_rs.ko] [extra module parameters...]
+#   NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh [path/to/nvidia_rs.ko] [extra module parameters...]
+#
+# NV_RS_DEV_RELOAD_BDF is required and names the only GPU this script may unbind; it also becomes
+# pci_target. Nothing else is bound or reset. Extra parameters are passed to insmod as given
+# (for example dyndbg=+p, which needs CONFIG_DYNAMIC_DEBUG).
 #
 # Needs development mode (tools/dev_mode.sh on): any process holding a node pins the module.
 # The runtime thread keeps a module reference while a GPU is bound, so the script first
-# unbinds the GPUs from nvidia_rs (the driver's own remove/teardown path) and then rmmods.
-# Module parameters default to the line below (modprobe.d is not read); pass overrides as
+# unbinds the GPU from nvidia_rs (the driver's own remove/teardown path) and then rmmods.
+# Only pci_target and runtime_engines are defaulted (modprobe.d is not read); pass overrides as
 # arguments, with or without a leading module path.
 # A wedged GSP-RM makes unbind/rmmod wait forever; the script then reports it and leaves
 # the stuck command behind.
 set -u
 cd "$(dirname "$0")/.." || exit 2
+# Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
+# On a multi-GPU or data-center host this script never runs unless that is set deliberately.
+NV_RS_DEV_RELOAD_BDF=${NV_RS_DEV_RELOAD_BDF:-}
+case "$NV_RS_DEV_RELOAD_BDF" in
+*:*:*.*) ;;
+*) echo "refusing: set NV_RS_DEV_RELOAD_BDF=<domain:bus:dev.fn> (the one GPU this reload may unbind)"; exit 2 ;;
+esac
+for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
+    [ -e "$d" ] || continue
+    [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
+done
 KO=kernel-open/nvidia_rs.ko
 # A leading name=value is a module parameter, not the module path.
 case "${1:-}" in ""|*=*) ;; *) KO=$1; shift ;; esac
-set -- "pci_target=*" runtime_engines=1 rm_api=620 experimental_r620_ada=1 dyndbg=+p "$@"
+set -- "pci_target=$NV_RS_DEV_RELOAD_BDF" runtime_engines=1 "$@"
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }

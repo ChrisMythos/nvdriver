@@ -163,9 +163,12 @@ if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
   done
 fi
 for m in nvidia_drm nvidia_modeset nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_uvm nvidia_rs_uvm_bridge nvidia_rs; do
-  if lsmod | grep -q "^$m "; then sudo rmmod "$m"; fi
+  # A short-circuiting grep can give lsmod SIGPIPE under pipefail.
+  module_list=$(lsmod)
+  if grep -q "^$m " <<<"$module_list"; then sudo rmmod "$m"; fi
 done
-if lsmod | grep -q '^nvidia_rs '; then
+module_list=$(lsmod)
+if grep -q '^nvidia_rs ' <<<"$module_list"; then
   echo "ABORT: nvidia_rs is still loaded (something holds /dev/nvidia*). Stop GPU users and rerun." >&2
   echo "       sudo fuser -v /dev/nvidia*" >&2
   exit 1

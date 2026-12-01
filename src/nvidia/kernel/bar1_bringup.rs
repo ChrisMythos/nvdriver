@@ -723,10 +723,7 @@ pub(crate) fn run_runtime_hold(
             )
             .ok()
             .and_then(Result::ok);
-        io.note(
-            NOTE_MAP,
-            mapped.map_or(u32::MAX, |va| (va >> 12) as u32),
-        );
+        io.note(NOTE_MAP, mapped.map_or(u32::MAX, |va| (va >> 12) as u32));
         unsafe {
             crate::rmapi_node::activate_runtime(
                 pci,

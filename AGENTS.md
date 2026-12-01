@@ -5,21 +5,7 @@ These rules apply to every agent and subagent working in this directory. Put the
 ## Docs pointer map
 
 - `docs/KERNEL_COMPAT.md` — kernel-version compat guards (read when a `kernel-open` build breaks on a removed kernel symbol or before adding a version guard).
-- `docs/FIRMWARE.md` — which GSP/Ada boot firmware versions each ABI loads, where they live, and how to change them (read before touching firmware paths or `rm_api`/`gsp_abi`).
-- `docs/OFFLINE_TESTING.md` — offline fuzz/property tests: `cargo test --lib fuzz_` and `cargo test --lib fake_gsp` (software GSP-RM with fault injection).
 - `docs/PARITY_AND_UNLOCKS.md` — parity/unlock status vs stock 580.178.04 (read before claiming any parity).
-
----
-
-## Code search: codegraph + geg (tested 2026-12-01)
-
-Use them in this order; fall back to `rg` for exact strings/regex.
-
-1. **codegraph** (`codegraph query <symbol>`, `codegraph explore "<question>"`, or the `codegraph_explore` MCP tool): exact definitions, callers/callees and source in one shot. First choice when you know or can guess a symbol name. Index lives in `.codegraph/` (`codegraph init -i` once, ~15 s; `codegraph sync` after large edits). Rust files with parse errors (e.g. `tests/oracles/*.rs`) contribute nothing.
-2. **geg** (semantic, local EmbeddingGemma; binary is `~/.cargo/bin/geg`, the mise shim does not work): for "where is behaviour X" when the name is unknown. Always scope to a subtree, e.g. `geg --jsonl --code -k 5 --no-progress 'GSP init-done handshake' src/nvidia/kernel`. Run on the whole `src/nvidia` the 32-candidate shortlist can miss the right file; widen with `--candidates 128` or use `geg index src/ && geg query --code ...`. Scores are not confidence: always open the hit and confirm.
-3. Then verify against current source and, for driver logic, with REA (section 1). Neither tool replaces REA evidence.
-
-`.geg/` and `.codegraph/` are local, git-ignored indexes (they hold absolute paths and source excerpts).
 
 ---
 
@@ -41,8 +27,6 @@ We are building a clean-room Rust driver that matches the **exact behavior** of 
    - Before writing or changing any RM control, RM class constructor/destructor, UVM ioctl, MMU/page-table format, FIFO/runlist/CCSR sequence, FECS/GPCCS/PMU/SEC2/ACR protocol, or GR context sequence, inspect the corresponding function(s) in the closed driver (`nv-kernel.o_binary`, `nvidia-uvm.ko`, `libcuda.so.580.178.04`) using the **REA MCP tools**.
    - Do **not** guess struct layouts, field offsets, bitfields, status codes, error ordering, or hardware register sequences.
 
-   - The REA MCP is not mandatory. When it is not available in a session, do the same inspection with the `leanrea` skill and the local tools it lists (`r2`, `ghidra`, `objdump`, `strings`) on the firmware and driver binaries. Mark every claim as seen (cite file:offset or symbol) or inferred, and keep it out of the `[T]`/`[O]` category.
-
 2. **Use the full REA toolset — not only Ghidra pseudocode.**
    - Combine the right REA tools for the question:
      - `procedure_pseudo_code` for high-level control flow and status ordering.
@@ -59,13 +43,11 @@ We are building a clean-room Rust driver that matches the **exact behavior** of 
    - Keep evidence categories strictly separate in notes and reports (`[T]`/`[O]` observed original behavior, `[A]`/`[D]`/`[E]` static/emulated analysis, guest QEMU tests, replacement hardware execution).
 
 4. **Validation gate.**
-   - Always pass 30/30 `tools/validate_all.sh` (including `check_kernel_module.py`: 0 GOT relocations, 0 `memcpy`/`memset`/`memmove`, stack <= 1,024 bytes, no SIMD) on a quiet tree before any hardware run.
+   - Always pass 31/31 `tools/validate_all.sh` (including `check_kernel_module.py`: 0 GOT relocations, 0 `memcpy`/`memset`/`memmove`, stack <= 1,024 bytes, no SIMD, and `tests/kernel-module-gate/test_gate_cases.py`: while IBT is enforced, every data relocation that resolves to code must resolve to an instruction boundary and a target's entity is identified from the ELF tables rather than from a printed name (including the header-0 escape fields for extended section numbering, and a raw reserved `st_shndx` read as a special value rather than a section reference), so a printed form belonging to two entities, a shared truncation or a duplicate full name, is refused as unattributable, and the export set counts only defined symbol-table entries so a name that is only referenced is not an export, and the gate test sets `NV_RS_KERNEL_IBT=1` rather than reading the host's kernel config so a refusal expectation holds on a non-IBT host; a green check with IBT not enforced means the rule was skipped, not that the targets resolved) on a quiet tree before any hardware run.
 
 ---
 
 ## 2. Machine safety rules (geodd03)
-
-> **Personal laptop override (user-approved 2026-12-01):** on the user's personal laptop (RTX 4060 Laptop, AD107, `0000:01:00.0`, desktop environment on the iGPU) the rules below that forbid reboot and module reload do not apply. Agents may try no-reboot tests (`rmmod`/`modprobe nvidia_rs`, then read `journalctl -k`) and may run `reboot` themselves when a reboot is the right next step. Prefer the no-reboot attempt first, tell the user before rebooting, and write results to disk first. The geodd03 data-center rules still apply on that machine.
 
 This machine (geodd03, eight Tesla V100s) is in a data center. A hang that needs a hard power cycle costs about four hours of human response time. These rules come from two incidents on 2026-11-18 and 2026-11-19 (details in `HANDOFF.md` and `reports/incident-2026-11-19-reboot-hang.md`).
 

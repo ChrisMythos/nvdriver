@@ -8,16 +8,23 @@ import re
 RMAPI_USER_CHECKS = 458
 
 
+def _exact_int(record, field, expected):
+    value = record.get(field)
+    return type(value) is int and value == expected
+
+
 def validate_guest_results(results, serial, iommu):
     errors = []
-    if len(results) != 2:
+    if not isinstance(results, (list, tuple)) or len(results) != 2:
         return ["expected one MSI and one INTx result"]
-    if [r.get("irq_mode") for r in results] != [2, 4]:
+    if not all(isinstance(result, dict) for result in results):
+        return ["expected both guest results to be JSON objects"]
+    if not all(_exact_int(result, "irq_mode", mode) for result, mode in zip(results, (2, 4))):
         errors.append("expected ordered MSI and INTx results")
     for index, result in enumerate(results):
         # Fixed probe, transfer, cold-policy and GPU/event lifetime assertions.
         # Variable DMA polling reads are counted separately.
-        if result.get("checks") != 144:
+        if not _exact_int(result, "checks", 144):
             errors.append(f"result {index}: expected 144 distinct assertions")
         for field, minimum in (("rust_backing_checks", 35),
                                ("gpu_cleanup_retries", 1), ("gpu_register_checks", 11),
@@ -46,12 +53,12 @@ def validate_guest_results(results, serial, iommu):
             errors.append(f"result {index}: missing/incomplete gpu_registry_cleanup_retries")
         if type(result.get("native_memory_checks")) is not int or result["native_memory_checks"] != 24:
             errors.append(f"result {index}: missing/incomplete native_memory_checks")
-        if result.get("thread_state_checks") != 12:
+        if not _exact_int(result, "thread_state_checks", 12):
             errors.append(f"result {index}: missing/incomplete thread_state_checks")
         for field,expected in (("rom_fw_uc_pages",133),("rom_fw_cached_pages",2),
                                 ("rom_fw_wb_pages",135),("rom_fw_wb_retries",1),
                                 ("rom_fw_dma_bytes",12305),("rom_fw_removed",1)):
-            if result.get(field)!=expected:
+            if not _exact_int(result, field, expected):
                 errors.append(f"result {index}: missing/incomplete {field}")
         if type(result.get("rom_fw_checks")) is not int or result["rom_fw_checks"]!=947:
             errors.append(f"result {index}: missing/incomplete rom_fw_checks")
@@ -59,7 +66,7 @@ def validate_guest_results(results, serial, iommu):
             errors.append(f"result {index}: unexpected DMA domain")
         if result.get("gpu_parity") is not False:
             errors.append(f"result {index}: invalid GPU parity claim")
-        if result.get("dma_roundtrip_bytes") != 64:
+        if not _exact_int(result, "dma_roundtrip_bytes", 64):
             errors.append(f"result {index}: missing DMA round trip")
     # RM API control node driven from guest userspace, once per module load.
     rmapi = re.findall(r"NV_RS_VM_RMAPI_PASS (\{[^\n]*\})", serial)
@@ -71,7 +78,8 @@ def validate_guest_results(results, serial, iommu):
         except ValueError:
             errors.append("unreadable RM API userspace result")
             continue
-        if record != {"checks": RMAPI_USER_CHECKS, "gpus": 1, "gpu_id": 1}:
+        expected = {"checks": RMAPI_USER_CHECKS, "gpus": 1, "gpu_id": 1}
+        if record != expected or any(type(value) is not int for value in record.values()):
             errors.append("missing/incomplete RM API userspace checks")
     if "NV_RS_VM_RMAPI_FAIL" in serial:
         errors.append("RM API userspace test failed")
