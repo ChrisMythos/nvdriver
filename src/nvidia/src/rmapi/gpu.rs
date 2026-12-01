@@ -3668,6 +3668,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 Constructed::DeviceDefault => VaSpace::DEVICE_DEFAULT,
             })
     }
+    /// The page directory recorded for an address space (`None`: none, or no such space).
+    pub fn page_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
+        self.spaces
+            .iter()
+            .flatten()
+            .find(|entry| entry.client == client && entry.handle == handle)
+            .and_then(|entry| entry.directory)
+    }
     /// Records (or with `None` forgets) the page directory of an externally owned
     /// address space: what `gvaspaceExternalRootDirCommit` `_nv034568rm` and
     /// `gvaspaceExternalRootDirRevoke` `_nv034570rm` leave in the space. The UVM side
@@ -4123,12 +4131,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        // The usermode window sits at BAR0+0x810000 from Volta through Ada.
+        // The usermode window sits at BAR0+0x810000 from Volta through Ada; on GA10x only the Turing / Ampere
+        // usermode (doorbell) windows `0xc461` / `0xc561` apply (0xc361's 0x81_0000 is not the window there).
         if !write_only
-            && !self
-                .gpus
-                .facts_mut(device.gpu_id)
-                .is_some_and(|facts| facts.is_gv100())
+            && !self.gpus.facts_mut(device.gpu_id).is_some_and(|facts| {
+                facts.is_gv100() || (facts.is_ga10x() && matches!(object.class, 0xc461 | 0xc561))
+            })
         {
             return status::NOT_SUPPORTED;
         }
@@ -4897,6 +4905,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         params: &mut [u8],
         scope: &Scope,
     ) -> NvStatus {
+        // On a GA10x GPU run by GSP-RM these live in GSP-RM (the kernel's gsp_route.rs makes them there, or fails the
+        // allocation); nvdriver keeps a plain child for the handle: channel groups, context shares, channels, compute
+        // and copy objects, and events below them.
+        if matches!(object.class, 0xa06c | 0x9067 | 0xc56f | 0xc7c0 | 0xc7b5)
+            || (object.class == 0x79
+                && self
+                    .classes
+                    .find(object.client, object.parent)
+                    .is_some_and(|p| matches!(p.kind, Kind::BinaryApi)))
+        {
+            if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
+                if self.gpus.facts_mut(d.gpu_id).is_some_and(|f| f.is_ga10x()) {
+                    return self.child(object, Kind::BinaryApi);
+                }
+            }
+        }
         match object.class {
             CLASS_DEVICE => self.device(object, params, scope),
             CLASS_SUBDEVICE => self.subdevice(object, params),

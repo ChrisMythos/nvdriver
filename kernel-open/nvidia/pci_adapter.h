@@ -23,6 +23,7 @@ int nv_rs_pci_power_get(struct nv_rs_pci *pci);
 void nv_rs_pci_power_put(struct nv_rs_pci *pci);
 int nv_rs_pci_negotiate_dma(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_dma_acquire(struct nv_rs_pci *pci, unsigned int bits);
+int nv_rs_pci_widen_dma(struct nv_rs_pci *pci, unsigned int bits);
 void nv_rs_pci_dma_release(struct nv_rs_pci *pci);
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
 /* Process-context metadata lookup only; acquires/releases the target PCI ref.

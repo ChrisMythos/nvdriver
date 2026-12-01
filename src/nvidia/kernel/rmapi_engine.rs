@@ -553,6 +553,21 @@ impl LiveEngine {
     /// Arms storm-guarded PGRAPH-only (`0x1000`) PCI interrupts when `live_pci_irq=1`.
     #[inline(never)]
     pub fn arm_pgraph_irq(&mut self) {
+        // with nvdriver's own interrupt service off, the GV100's engine non-stall interrupts still become RM events
+        // (ga10x_events.rs) on the GPU's cold IRQ owner
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.active
+            && !self.pci.is_null()
+            && !unsafe { nv_rs_live_pci_irq() }
+            && self.irq_handle.is_null()
+            && matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+        {
+            let raw = lookup_cold_irq_handle(self.pci);
+            if !raw.is_null() && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0 {
+                self.irq_handle = raw;
+            }
+            return;
+        }
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
             return;
         }
@@ -564,7 +579,20 @@ impl LiveEngine {
         if self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0 {
             let raw = lookup_cold_irq_handle(self.pci);
             if !raw.is_null() {
-                let err = unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, (self as *mut Self).cast()) };
+                let err = if matches!(self.arch_mode, EngineArchMode::VoltaGv100) && cfg!(not(nv_rs_edu_guest)) {
+                    // on a GV100 the GA10x event code's callbacks wrap these and add RM events from the engines'
+                    // non-stall interrupts (ga10x_events.rs)
+                    #[cfg(not(nv_rs_edu_guest))]
+                    {
+                        unsafe { crate::ga10x_events::gv100_chain(raw, self.pci, self.gpu_id, &LIVE_IRQ_OPS, (self as *mut Self).cast()) }
+                    }
+                    #[cfg(nv_rs_edu_guest)]
+                    {
+                        unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, (self as *mut Self).cast()) }
+                    }
+                } else {
+                    unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, (self as *mut Self).cast()) }
+                };
                 // -EBUSY (-16) means already bound to this LiveEngine.
                 if err == 0 || err == -16 {
                     self.irq_handle = raw;

@@ -23,6 +23,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
 #ifdef CONFIG_COMPAT
@@ -84,6 +85,24 @@ extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
 /* One lock for the whole node: it stands in for the original's RM API lock. User copies
  * are made outside it. */
 static DEFINE_MUTEX(nv_rs_rmapi_lock);
+/* The UVM node (uvm_node.c) and the GA10x code (src/nvidia/kernel/ga10x.rs) take this lock too where they change GPU
+ * state: the object tables, GSP-RM's RPC channel, video memory through the BAR0 window. Order: the UVM lock, then this
+ * one, never the other way round (nothing under this lock takes the UVM lock). */
+void nv_rs_rmapi_node_lock(void);
+void nv_rs_rmapi_node_lock(void)
+{
+    mutex_lock(&nv_rs_rmapi_lock);
+}
+int nv_rs_rmapi_node_trylock(void);
+int nv_rs_rmapi_node_trylock(void)
+{
+    return mutex_trylock(&nv_rs_rmapi_lock);
+}
+void nv_rs_rmapi_node_unlock(void);
+void nv_rs_rmapi_node_unlock(void)
+{
+    mutex_unlock(&nv_rs_rmapi_lock);
+}
 static void *nv_rs_rmapi_state;
 #define NV_RS_RMAPI_MAX_GPUS 32
 #define NV_RS_ESC_REGISTER_FD 0xc9
@@ -529,8 +548,12 @@ static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
     return live;
 }
 
-/* Negotiate the device DMA mask through the PCI adapter's access lock so active
- * DMA leases and `dma_bits` bookkeeping stay consistent across callers. */
+/* Raise the device's streaming DMA mask through the PCI adapter's access lock;
+ * the leases, their width (`dma_bits`) and the coherent mask stay as they are.
+ * The GPU's probe holds a 32-bit lease for its lifetime, so a plain
+ * renegotiation fails, and every page above 4 GiB that the DMA API then maps for
+ * the GPU is bounced through swiotlb (the GPU's writes never reach the page the
+ * CPU reads: libcuda waits forever at context creation). */
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
 {
     unsigned long flags;
@@ -548,7 +571,7 @@ void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     if (pci) {
-        (void)nv_rs_pci_negotiate_dma(pci, bits);
+        (void)nv_rs_pci_widen_dma(pci, bits);
         nv_rs_pci_put(pci);
     }
 }
@@ -1581,6 +1604,50 @@ void nv_rs_rmapi_file_post(u64 owner)
     wake_up_interruptible(&context->wait);
 }
 
+/* The engines' non-stall interrupts of `gpu` whose event slots are in `mask` happened (ga10x_events.rs, from an IRQ
+ * thread): the OS-event files registered for them are posted (nv_rs_gpu_events). The lock is only tried: -EBUSY while
+ * the node is busy (the caller tries again; it never waits, so stopping it under the lock cannot deadlock); otherwise
+ * the number of non-stall events registered on the GPU. */
+#ifndef NV_RS_PCI_TEST_EDU /* the guest test module has no GA10x / GV100 event code */
+int nv_rs_rmapi_engine_events(u32 gpu, u32 mask);
+int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
+{
+    extern u32 nv_rs_gpu_events(void *node, u32 gpu, u32 mask);
+    int n;
+
+    if (!mutex_trylock(&nv_rs_rmapi_lock))
+        return -EBUSY;
+    n = nv_rs_rmapi_state ? (int)nv_rs_gpu_events(nv_rs_rmapi_state, gpu, mask) : 0;
+    mutex_unlock(&nv_rs_rmapi_lock);
+    return n;
+}
+
+/* An IRQ thread ran out of tries (the node busy for ~200 ms in one go): the slots stay pending in the event code and
+ * this work posts them once the lock is free (nv_rs_gpu_events_retry), without waiting for another interrupt. It
+ * only tries the lock too (again every 5 ms), so a teardown holding the lock never waits for it; cancelled at node
+ * exit. */
+static void nv_rs_rmapi_events_retry_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_rmapi_events_retry, nv_rs_rmapi_events_retry_fn);
+static void nv_rs_rmapi_events_retry_fn(struct work_struct *work)
+{
+    extern void nv_rs_gpu_events_retry(void *node);
+
+    if (!mutex_trylock(&nv_rs_rmapi_lock)) {
+        schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(5));
+        return;
+    }
+    if (nv_rs_rmapi_state)
+        nv_rs_gpu_events_retry(nv_rs_rmapi_state);
+    mutex_unlock(&nv_rs_rmapi_lock);
+}
+
+void nv_rs_rmapi_engine_events_later(void);
+void nv_rs_rmapi_engine_events_later(void)
+{
+    schedule_delayed_work(&nv_rs_rmapi_events_retry, msecs_to_jiffies(1));
+}
+#endif
+
 static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -1910,6 +1977,10 @@ void nv_rs_rmapi_node_exit(void)
 {
     if (!nv_rs_rmapi_state)
         return;
+#ifndef NV_RS_PCI_TEST_EDU
+    /* the GPUs (and their interrupts) are gone: no IRQ thread schedules the RM-event retry any more */
+    cancel_delayed_work_sync(&nv_rs_rmapi_events_retry);
+#endif
     /* Deregistration waits for no one: open files pin the module, so none exist here. The
      * PCI driver removes its GPUs' device nodes before this runs; a node that is still
      * live is removed here. */

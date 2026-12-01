@@ -231,6 +231,8 @@ impl SysmemPageTree {
         }
         let slot_off = u32::from(i0) * 16;
         let p0_cpu = self.pages.as_slice()[p0].cpu;
+        #[cfg(not(nv_rs_edu_guest))]
+        let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
         unsafe {
             nv_rs_uvm_write64(p0_cpu, slot_off, pte);
             nv_rs_uvm_write64(p0_cpu, slot_off + 8, 0);
@@ -256,6 +258,8 @@ impl SysmemPageTree {
             return false;
         };
         let pt_cpu = self.pages.as_slice()[pt].cpu;
+        #[cfg(not(nv_rs_edu_guest))]
+        let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
         unsafe { nv_rs_uvm_write64(pt_cpu, u32::from(ip) * 8, pte) };
         true
     }
@@ -371,6 +375,71 @@ fn find_tree_by_client_and_gpu_mut(
     trees
         .iter_mut()
         .find(|t| t.active && (t.token >> 32) as u32 == client)
+}
+
+/// UVM peer mapping into a GA10x pair's BAR1 window: system-memory-aperture PTEs to the owner's BAR1 bus address,
+/// uncached, without atomics (PCIe), pitch kind; 2 MiB PTEs where the VA, the bus address and the length allow (as
+/// nvdriver's own video-memory path and NVIDIA's UVM for external memory), 4 KiB at the edges. With 4 KiB tables for
+/// 20 GiB of peer memory the V100's stores into it ran at a quarter of the speed.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn map_peer_bar1(tree: &mut SysmemPageTree, base: u64, bus: u64, length: u64, attributes: &MappingAttributes) -> NvStatus {
+    let (p, _) = mmu_v2::decode_external_attrs(attributes.mapping_type, attributes.caching_type, false);
+    let p = if matches!(p, Protection::ReadWriteAtomic) { Protection::ReadWrite } else { p };
+    let mut cur = 0u64;
+    while cur < length {
+        if (base + cur) & (PAGE_2M - 1) == 0 && (bus + cur) & (PAGE_2M - 1) == 0 && length - cur >= PAGE_2M {
+            let pte = mmu_v2::make_pte_4k_kind(bus + cur, false, p, false, mmu_v2::PTE_KIND_PITCH);
+            match tree.write_pte_2m(base + cur, pte) {
+                HugeMapResult::Mapped => {
+                    cur += PAGE_2M;
+                    continue;
+                }
+                HugeMapResult::NoMemory => return status::NO_MEMORY,
+                HugeMapResult::HasSubtable => {}
+            }
+        }
+        if !tree.map_page_4k_kind(base + cur, bus + cur, false, p, false, mmu_v2::PTE_KIND_PITCH) {
+            return status::NO_MEMORY;
+        }
+        cur += PAGE_4K;
+    }
+    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+    status::OK
+}
+
+/// Maps all 4 KiB pages of the 3 global GR circular buffers into `tree`.
+/// On OOM, unmaps every page mapped during this attempt and returns `false` so
+/// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry.
+#[inline(never)]
+fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+    for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
+        if va != 0 && phys != 0 && size != 0 {
+            let pages = size / PAGE_4K;
+            for i in 0..pages {
+                if !tree.map_page_4k(
+                    va + i * PAGE_4K,
+                    phys + i * PAGE_4K,
+                    true,
+                    Protection::ReadWriteAtomic,
+                    true,
+                ) {
+                    for j in 0..i {
+                        tree.unmap_page_4k(va + j * PAGE_4K);
+                    }
+                    for &(prev_va, prev_phys, prev_size) in &globals[..buf_idx] {
+                        if prev_va != 0 && prev_phys != 0 && prev_size != 0 {
+                            for j in 0..(prev_size / PAGE_4K) {
+                                tree.unmap_page_4k(prev_va + j * PAGE_4K);
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn alloc_tree(token: u64, gpu_id: u32) -> Option<&'static mut SysmemPageTree> {
@@ -602,7 +671,12 @@ impl Backend for KernelUvmBackend {
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
-        let _ = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
+        let _st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
+        // GA10x: when GSP-RM refused the UNSET, its channels may still walk the tree: it is kept (a leak, not a reuse)
+        #[cfg(not(nv_rs_edu_guest))]
+        if _st != status::OK && find_tree(gpu_va_space).is_some_and(|t| crate::gsp_route::ga10x_gpu(t.gpu_id)) {
+            return Ok(());
+        }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             tree.destroy();
         }
@@ -630,6 +704,14 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_STATE);
         };
         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
+        // a peer pair with a GA10x GPU: the owner's video memory through its BAR1 window, system-memory PTEs
+        // (uncached, no atomics, pitch): a PCIe write to the peer's BAR; no mailbox
+        #[cfg(not(nv_rs_edu_guest))]
+        if is_peer_vram {
+            if let Some(bus) = crate::gsp_route::ga10x_peer_bar1(tree.gpu_id, mem_gpu_id, token_or_vram + offset, length) {
+                return Ok(map_peer_bar1(tree, base, bus, length, attributes));
+            }
+        }
         let peer_id = if is_peer_vram {
             let Some(pid) = (unsafe { rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id) })
             else {
@@ -735,11 +817,16 @@ impl Backend for KernelUvmBackend {
         channel: &RmUserObject,
         out: &mut ChannelInfo,
     ) -> Result<NvStatus, Unavailable> {
-        let Some((runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size)) =
-            (unsafe { rmapi_node::lookup_channel(channel.client, channel.object) })
-        else {
-            return Ok(status::INVALID_CHANNEL);
-        };
+        // a GA10x channel lives in GSP-RM; its context buffers come from the kernel side (ga10x_objects.rs)
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {
+            return Ok(status::OK);
+        }
+        let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
+            match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
+                Some(found) => found,
+                None => return Ok(status::INVALID_CHANNEL),
+            };
         // channel_alloc already wrote the exact GV100 PDB words (0x200..0x20c, 0x298, 0x2a0..)
         // via channel_image::PdbWords using the PageDir committed in set_page_directory.
         out.token = (u64::from(channel.client) << 32) | u64::from(channel.object);
@@ -773,12 +860,14 @@ impl Backend for KernelUvmBackend {
         if resource.descriptor == 0 || resource.size == 0 {
             return Ok(status::OK);
         }
+        // bit 63 of a GA10x resource address marks system memory (the FECS event buffer)
+        let (descriptor, video) = (resource.descriptor & !(1u64 << 63), resource.descriptor >> 63 == 0);
         let pages = resource.size / PAGE_4K;
         for i in 0..pages {
             if !tree.map_page_4k(
                 va + i * PAGE_4K,
-                resource.descriptor + i * PAGE_4K,
-                true,
+                descriptor + i * PAGE_4K,
+                video,
                 Protection::ReadWriteAtomic,
                 true,
             ) {
@@ -810,6 +899,11 @@ impl Backend for KernelUvmBackend {
     ) -> Result<NvStatus, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
+        // GA10x: GSP-RM binds the buffers at UVM's VAs (PROMOTE_CTX); the mappings are in place
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(st) = crate::gsp_route::ga10x_bind(client, handle, resources) {
+            return Ok(NvStatus(st));
+        }
         let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
         if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
             // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
