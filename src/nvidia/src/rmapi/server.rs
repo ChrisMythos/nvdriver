@@ -236,6 +236,29 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
     METHODS.iter().find(|method| method.id == cmd)
 }
 
+pub(crate) const fn r620_resized_control(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        0x2080_012f
+            | 0x2081_0108
+            | 0x2080_0102
+            | 0x2080_121b
+            | 0x2080_019f
+            | 0x2080_3002
+            | 0x2080_8536
+            | 0x2080_853a
+            | 0x2080_853b
+            | 0x2080_a60b
+            | 0x2080_a610
+            | 0x2080_a612
+            | 0x2080_a613
+            | 0x2080_a616
+            | 0x2080_a618
+            | 0x2080_a61a
+            | 0x2080_a637
+    )
+}
+
 fn find_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
     // R620 Subdevice export. Keep it separate from the generated R580 catalog.
     const BUS_GET_PCI_INFO_V2: ControlMethod = ControlMethod {
@@ -1066,10 +1089,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let r620_gpu_name = request.cmd == crate::rmapi::gpu::CMD_GPU_NAME_STRING
             && request.params_size == crate::rmapi::gpu::R620_GPU_NAME_PARAMS_SIZE;
         // Parameter structures that grew between 580 and 620; GSP-RM validates them.
-        let r620_resized = matches!(
-            request.cmd,
-            0x2080_012f | 0x2081_0108 | 0x2080_0102 | 0x2080_121b | 0x2080_019f | 0x2080_3002
-        );
+        // The R620 NVML ABI grows these PMGR/thermal arrays. The 620.73.04
+        // library was seen issuing these sizes at 0xc1d76..0xc2600 and
+        // 0x107ffb..0x11583f; GSP-RM owns their validation and payloads.
+        let r620_resized =
+            self.client_abi == client::ClientAbi::R620 && r620_resized_control(request.cmd);
         if (!r620_gpu_name
             && !r620_resized
             && control_info(request.cmd)

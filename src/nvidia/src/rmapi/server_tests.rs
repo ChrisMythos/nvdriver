@@ -45,6 +45,59 @@ const EMPTY: Table = Table {
     imex: 0,
 };
 
+#[test]
+fn r620_accepts_resized_nvml_power_and_thermal_controls() {
+    for cmd in [
+        0x2080_8536,
+        0x2080_853a,
+        0x2080_853b,
+        0x2080_a612,
+        0x2080_a613,
+        0x2080_a618,
+        0x2080_a61a,
+        0x2080_a637,
+    ] {
+        assert!(r620_resized_control(cmd), "{cmd:#x}");
+    }
+    assert!(!r620_resized_control(0x2080_a61d));
+
+    let mut server = Server::<4, 16>::new();
+    server.set_client_abi(super::client::ClientAbi::R620);
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    assert_eq!(
+        server.control_plan(
+            &CALLER,
+            &Control {
+                client: root,
+                object: root,
+                cmd: 0x2080_a613,
+                flags: 0,
+                params_size: 79_936,
+                pointer_nonnull: true,
+            },
+        ),
+        ControlPlan::Copy(79_936)
+    );
+    server.set_client_abi(super::client::ClientAbi::R580);
+    assert_eq!(
+        server.control_plan(
+            &CALLER,
+            &Control {
+                client: root,
+                object: root,
+                cmd: 0x2080_a613,
+                flags: 0,
+                params_size: 79_936,
+                pointer_nonnull: true,
+            },
+        ),
+        ControlPlan::Done(status::INVALID_ARGUMENT)
+    );
+}
+
 fn client<const C: usize, const R: usize>(
     server: &mut Server<C, R>,
     objects: &mut AnyClass,
