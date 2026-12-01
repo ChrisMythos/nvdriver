@@ -1311,6 +1311,12 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                      (int)min_t(size_t, request.size, 48), top);
             pr_debug("nvidia_rs: TRACE alloc params 0x%x len=%zu p=%*phN\n", hclass, length,
                      (int)min_t(size_t, length, 128), params);
+            if (hclass == 0xc56f || hclass == 0xc9c0 || hclass == 0xc7b5) {
+                size_t off;
+                for (off = 64; off < length; off += 64)
+                    pr_debug("nvidia_rs: TRACE alloc params 0x%x +%zu p=%*phN\n", hclass, off,
+                             (int)min_t(size_t, length - off, 64), (u8 *)params + off);
+            }
             if (st != 0)
                 pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n", hclass, st);
         } else if (request.command == 0x4e && request.size >= 0x30) {

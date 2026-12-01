@@ -806,3 +806,10 @@ This is several hardware iterations per item. AD107 runs `cuInit`; it does not c
 - [A] Cause: `NV_CTXSHARE_ALLOCATION_PARAMETERS` is 16 bytes in 620 (`nvos.h:3237-3243`, trailing `reserved` handle) while libcuda sends the 12-byte 580 prefix. `rm_alloc_wire_len` now zero-extends 0x9067 12 -> 16 (like 0xa06c 20 -> 32). Verified on hardware: 0x9067 now returns 0.
 - [O] Next first divergence: alloc 0xc56f (AMPERE_CHANNEL_GPFIFO_A) returns 0x57 locally. Stock does this as a GSP client: CPU-RM picks the chid, allocates instance/RAMFC/USERD memory and sends `NV_RM_RPC_ALLOC_CHANNEL` (`kernel_channel.c:2639,2842`), then 0xc9c0/0xc7b5 children, TSG method-buffer promotion (`kernel_channel_group_api.c:~500`), BAR1/BAR2, UVM 0x1b. Not implemented.
 - [inferred] TSG alloc is sent with internalFlags=0 (stock sets TSG_ID/TSG_ID_VALID); GSP accepted it, but stock-faithful encoding is still to do.
+
+### CUDA on Ada: GPFIFO channel alloc 0xc56f (branch cuda-context-ada)
+- [O] Stock transcript: 0xc56f alloc -> control 0x80170d -> 0xc9c0 (seq 128+).
+- [A] CPU-RM side of NV_CHANNEL_ALLOC_PARAMS (376 B) per kernel_channel.c:2639-2850: instance/ramfc/userd/mthdbuf/error-notifier descriptors, ChID via USERD_INDEX/PAGE flags, internalFlags; forwarded as GSP_RM_ALLOC. GSP accepts it on hardware.
+- [A] Fault method buffers: CE_GET_FAULT_METHOD_BUFFER_SIZE (0x20802a08) + PROMOTE_FAULT_METHOD_BUFFERS (0xa06c010a) on first channel of a TSG.
+- Inferred/unverified: buffers/instance in FB (stock uses sysmem for method buffers), bump allocation from top of FB region, privilege 0, chid retry from 0, PRAMIN zeroing.
+- Next divergence: 0xc9c0 returns 0x57 (not forwarded); then 0x906f0101, 0xc7b5, 0xc36f0108, 0x20801218, UVM 0x1b/0x46.

@@ -508,6 +508,21 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     }
 }
 
+/// The framebuffer region GSP-RM reported for the GPU `parent` belongs to.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn r620_video_region(client: u32, parent: u32) -> Option<(u64, u64)> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let node = &mut *ptr;
+        let gpu_id = node.classes.find(client, parent)?.gpu_id;
+        let region = node.gpus.facts_mut(gpu_id)?.video?;
+        Some((region.base, region.last))
+    }
+}
+
 /// Publishes the usable framebuffer region GSP-RM reports for CPU-side allocations.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn register_r620_video_region(
