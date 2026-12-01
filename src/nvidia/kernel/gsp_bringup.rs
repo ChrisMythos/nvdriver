@@ -830,6 +830,24 @@ fn r620_ada_boot_retry(
     }
 }
 
+/// Opt-out Ada SM Speed-Select unlock; must run before GSP locks the feature PLM.
+fn apply_ada_tensor_unlock(pci: *mut c_void, guard: &mut LockedGpuRegisters) {
+    if !unsafe { nv_rs_unlock_ada_tensor() } {
+        return;
+    }
+    use nv_rs_core::gpu::ada_tensor_unlock::{try_unlock_ada_tensor, AdaUnlockStatus};
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    match try_unlock_ada_tensor(guard) {
+        AdaUnlockStatus::Unlocked { ss0_after, ss1_after, .. } => unsafe {
+            nv_rs_ada_tensor_unlock_log(gpu_id, 1, 0, ss0_after, ss1_after);
+        },
+        AdaUnlockStatus::AlreadyUnlocked => unsafe { nv_rs_ada_tensor_unlock_log(gpu_id, 2, 0, 0, 0) },
+        AdaUnlockStatus::PlmLocked { plm } => unsafe { nv_rs_ada_tensor_unlock_log(gpu_id, 3, plm, 0, 0) },
+        AdaUnlockStatus::UnsupportedArch { arch } => unsafe { nv_rs_ada_tensor_unlock_log(gpu_id, 4, arch, 0, 0) },
+        AdaUnlockStatus::BusError => unsafe { nv_rs_ada_tensor_unlock_log(gpu_id, 5, 0, 0, 0) },
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn run_r620_ada_runtime(
@@ -839,6 +857,7 @@ fn run_r620_ada_runtime(
     chip_id0: u32,
 ) -> Result<(), i32> {
     let pci = lease.pci_token();
+    apply_ada_tensor_unlock(pci, &mut guard);
     let mut raw = unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }?
         .cast::<R620PreparedDma>();
     let owner = unsafe { raw.as_mut() };
@@ -4104,31 +4123,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
 
     let outcome_res = (|| {
         let mut guard = unsafe { lease.lock_register_io() }?;
-        if unsafe { nv_rs_unlock_ada_tensor() } {
-            use nv_rs_core::gpu::ada_tensor_unlock::{try_unlock_ada_tensor, AdaUnlockStatus};
-            let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-            match try_unlock_ada_tensor(&mut guard) {
-                AdaUnlockStatus::Unlocked {
-                    ss0_after,
-                    ss1_after,
-                    ..
-                } => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 1, 0, ss0_after, ss1_after);
-                },
-                AdaUnlockStatus::AlreadyUnlocked => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 2, 0, 0, 0);
-                },
-                AdaUnlockStatus::PlmLocked { plm } => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 3, plm, 0, 0);
-                },
-                AdaUnlockStatus::UnsupportedArch { arch } => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 4, arch, 0, 0);
-                },
-                AdaUnlockStatus::BusError => unsafe {
-                    nv_rs_ada_tensor_unlock_log(gpu_id, 5, 0, 0, 0);
-                },
-            }
-        }
+        apply_ada_tensor_unlock(pci, &mut guard);
         let fb_mb = guard.read(REG_PFB_CSTATUS).unwrap_or(0) & 0x00ff_ffff;
         let fb_size = if fb_mb >= 64 {
             u64::from(fb_mb) << 20

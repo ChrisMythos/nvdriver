@@ -124,9 +124,9 @@ static bool nvlink = true;
 module_param(nvlink, bool, 0444);
 MODULE_PARM_DESC(nvlink, "Automatically bring up GV100 NVLink 2.0 (MINION + AN0 discovery + ACTIVE + HSHUB) on all NVLink GPUs (default: 1)");
 bool nv_rs_nvlink_enabled(void) { return nvlink; }
-static bool unlock_ada_tensor;
+static bool unlock_ada_tensor = true;
 module_param(unlock_ada_tensor, bool, 0444);
-MODULE_PARM_DESC(unlock_ada_tensor, "Opt-in Ada Lovelace (RTX 40-series) pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (SS0=0x88888888, SS1=0x8; default: 0)");
+MODULE_PARM_DESC(unlock_ada_tensor, "Opt-in Ada Lovelace (RTX 40-series) pre-GSP SM speed-select FP32-accumulate Tensor Core unlock (SS0=0x88888888, SS1=0x8; default: 1, PLM-guarded; set 0 to disable)");
 bool nv_rs_unlock_ada_tensor(void) { return unlock_ada_tensor; }
 void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1)
 {
