@@ -732,3 +732,5 @@ revisions and may be superseded by later entries in the same file.
 ## 0e. RUSD (class 0xde)
 Local 0xde object (1 shared page); GSP gets INIT_USER_SHARED_DATA + SET_DATA_POLL; 0xde0001/2 answered locally; PMA/BAR1 non-polled fields written from FB_GET_INFO_V2.
 Open: nvidia-smi still shows FB Used 7948 / Free 19 MiB, BAR1/fan/power N/A. Next: dump the page, check what GSP reports for HEAP_FREE, strace NVML reads.
+Update: 0xde alloc now accepts NULL params (620 NVML); FB_GET_INFO_V2 free is patched (GSP reports ~18 MiB heap free; CPU-RM would report PMA free) -> nvidia-smi shows 61 MiB used; temperature via RUSD works (55.9 C). DMA queue alloc uses __GFP_RETRY_MAYFAIL against fragmentation.
+Still N/A: power, fan, clocks, BAR1; control 0x2080a648 NOT_SUPPORTED (0x56). Untested: CUDA/UVM.

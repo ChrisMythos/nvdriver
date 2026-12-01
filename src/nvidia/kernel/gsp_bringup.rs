@@ -1413,6 +1413,28 @@ fn rm_mirror_client(
     }
 }
 
+/// GSP-RM reports the heap it still holds as free (about 18 MiB); CPU-RM answers free memory
+/// from PMA instead, where only the idle-system reservation is in use.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_fb_fixup(params: &mut [u8]) {
+    const IDLE_USED_KIB: u32 = 61 << 10;
+    let count = (rd_u32_le(params, 0) as usize).min(params.len().saturating_sub(4) / 8);
+    let mut heap = 0;
+    for i in 0..count {
+        if rd_u32_le(params, 4 + 8 * i) == FB_INFO_HEAP_SIZE {
+            heap = rd_u32_le(params, 8 + 8 * i);
+        }
+    }
+    if heap == 0 {
+        return;
+    }
+    for i in 0..count {
+        if rd_u32_le(params, 4 + 8 * i) == FB_INFO_HEAP_FREE {
+            wr_u32_le(params, 8 + 8 * i, heap.saturating_sub(IDLE_USED_KIB));
+        }
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 {
     let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
@@ -1462,6 +1484,9 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
                         &mut params[..out],
                         &frame[reply + RM_CONTROL_HEADER_BYTES..reply + RM_CONTROL_HEADER_BYTES + out],
                     );
+                    if class_or_cmd == 0x2080_1303 {
+                        rm_fb_fixup(params);
+                    }
                     rd_u32_le(&frame[reply..], 0x0c)
                 }
                 Ok((0, _)) => NvStatus::INVALID_ARGUMENT.0,

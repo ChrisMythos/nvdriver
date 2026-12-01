@@ -164,7 +164,7 @@ int nv_rs_dma_allocate(struct nv_rs_dma_context *ctx, u64 bytes, u64 alignment,
     for (i = 0; i < NV_RS_DMA_SLOTS && ctx->slots[i].cpu; ++i) {}
     if (i == NV_RS_DMA_SLOTS) { mutex_unlock(&ctx->lock); return -ENOSPC; }
     s = &ctx->slots[i];
-    s->cpu = dma_alloc_coherent(ctx->device, allocated, &s->dma, GFP_KERNEL);
+    s->cpu = dma_alloc_coherent(ctx->device, allocated, &s->dma, GFP_KERNEL | __GFP_RETRY_MAYFAIL);
     if (!s->cpu) { mutex_unlock(&ctx->lock); return -ENOMEM; }
     if (nv_rs_pci_is_removed(ctx->pci)) {
         dma_free_coherent(ctx->device, allocated, s->cpu, s->dma);
