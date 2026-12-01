@@ -17,7 +17,9 @@ Module build here fails at BTF encoding (pre-existing on HEAD, needs nightly too
 Hardware (r99+e57dbd5): notes `0x47530011=0x26`, `0x47530012=0x10003` -> GSP asks for `EXEC_HS_BINARY` before the
 GSP_INIT reply. feb116b implements it (`load_and_execute_hs_binary`, `[A]` from `kgspLoadAndExecuteHsBinary_GA102` +
 `kgspExecuteCoreResume_TU102`); stage notes `0x47530010`-style cold stages 12..17 show progress
-(HsSuspendWait..HsDone). Not yet seen on hardware. FBIF ctl bit7 is set like the FWSEC path (not in upstream).
+(HsSuspendWait..HsDone). SEEN ON HARDWARE (feb116b, 2026-12-01 boot): stages 1..0x11 all pass, StaticInfo and
+stage-3 note reached, so GSP boots on AD107. nvidia-smi still fails in NVML: RM_ALLOC class=0x90f1 -> 0x56,
+RM_CONTROL 0x204 -> 0x56, RM_CONTROL 0x216 -> 0x1f. Next: REA what these objects/controls need (r620 RM client path). FBIF ctl bit7 is set like the FWSEC path (not in upstream).
 
 ## 0. Latest status (2026-11-28 04:00 UTC)
 
