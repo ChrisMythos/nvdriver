@@ -1249,11 +1249,14 @@ fn r620_target_is_mirrorable(state: &RmForward, client: u32, object: u32) -> boo
 
 #[cfg(not(nv_rs_edu_guest))]
 const fn should_r620_forward_control(
+    cmd: u32,
     status: u32,
     gsp_owned: bool,
     target_is_mirrorable: bool,
 ) -> bool {
-    target_is_mirrorable && (status == RM_STATUS_NOT_SUPPORTED || gsp_owned)
+    target_is_mirrorable
+        && !matches!(cmd, 0x2080_a613 | 0x2080_a637)
+        && (status == RM_STATUS_NOT_SUPPORTED || gsp_owned)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1365,7 +1368,9 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
             let status = rd_u32_le(top, 28);
             let target_is_mirrorable =
                 r620_target_is_mirrorable(state, rd_u32_le(top, 0), rd_u32_le(top, 4));
-            if !live || !should_r620_forward_control(status, gsp_owned, target_is_mirrorable) {
+            if !live
+                || !should_r620_forward_control(cmd, status, gsp_owned, target_is_mirrorable)
+            {
                 return;
             }
             // RM_USER_SHARED_DATA requests: every field is already polled (mask ~0).
@@ -4258,10 +4263,32 @@ mod tests {
 
     #[test]
     fn r620_control_forwarding_requires_a_gsp_owned_object() {
-        assert!(should_r620_forward_control(RM_STATUS_NOT_SUPPORTED, false, true));
-        assert!(should_r620_forward_control(0x57, true, true));
-        assert!(!should_r620_forward_control(RM_STATUS_NOT_SUPPORTED, false, false));
-        assert!(!should_r620_forward_control(0x57, false, true));
+        assert!(should_r620_forward_control(
+            0x2080_a612,
+            RM_STATUS_NOT_SUPPORTED,
+            false,
+            true
+        ));
+        assert!(should_r620_forward_control(0x2080_a612, 0x57, true, true));
+        assert!(!should_r620_forward_control(
+            0x2080_a612,
+            RM_STATUS_NOT_SUPPORTED,
+            false,
+            false
+        ));
+        assert!(!should_r620_forward_control(0x2080_a612, 0x57, false, true));
+        assert!(!should_r620_forward_control(
+            0x2080_a613,
+            RM_STATUS_NOT_SUPPORTED,
+            false,
+            true
+        ));
+        assert!(!should_r620_forward_control(
+            0x2080_a637,
+            RM_STATUS_NOT_SUPPORTED,
+            false,
+            true
+        ));
     }
 
     #[test]

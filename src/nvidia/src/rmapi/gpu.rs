@@ -5321,6 +5321,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0x90e7_0102
                 | 0x0073_0102
                 | 0x0073_0107 => {}
+                CMD_PMGR_PWR_MONITOR_GET_STATUS | ctrl_ext4::CMD_PMGR_A637 => {
+                    return status::NOT_SUPPORTED;
+                }
                 CMD_GPU_GID_INFO if matches!(get(params, 4), 0 | 2) => {}
                 CMD_BUS_INFO => {
                     return bus_info_v1_values(params, self.nested, |index| match index {
