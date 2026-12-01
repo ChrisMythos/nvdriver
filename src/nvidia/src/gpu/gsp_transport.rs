@@ -1714,24 +1714,73 @@ mod tests {
             &super::super::gsp_rpc::MCTP_MAGIC_SEEN.to_le_bytes()
         );
 
-        // A LIBOS_PRINT event in slot 0 is drained before the reply in slot 1.
+        // Each bootup event in slot 0 is drained before the reply in slot 1.
+        for function in [
+            super::super::gsp_rpc::event::UCODE_LIBOS_PRINT,
+            super::super::gsp_rpc::event::GSP_LOCKDOWN_NOTICE,
+            super::super::gsp_rpc::event::GSP_POST_NOCAT_RECORD,
+            super::super::gsp_rpc::event::OS_ERROR_LOG,
+            super::super::gsp_rpc::event::PFM_REQ_HNDLR_STATE_SYNC_CALLBACK,
+        ] {
+            regs.commanded = false;
+            dma.0[0x42000..0x44000 + 4096 * 2].fill(0);
+            let event_header = RpcHeader::request(function, 8, 0, 0);
+            super::super::gsp_rpc::pack_message_620(
+                &mut dma.0[0x42000..],
+                NVDM_TYPE_RM_RPC,
+                &event_header,
+                &[0; 8],
+                false,
+                None,
+            )
+            .unwrap();
+            pack_gmcapi_620(
+                &mut dma.0[0x43000..],
+                GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 16, sequence, 0),
+                &[7; 16],
+            )
+            .unwrap();
+            let mut queue = R620LinkedQueues::link(
+                &mut regs,
+                |_, header| {
+                    for (out, value) in header
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip([2u32, 0x80000, 4096, 127, 4096])
+                    {
+                        *out = value.to_le_bytes();
+                    }
+                    Ok(())
+                },
+                || false,
+            )
+            .unwrap();
+            assert_eq!(
+                queue.init_rpc(
+                    &mut regs,
+                    &mut dma,
+                    &mut scratch,
+                    &system,
+                    sequence,
+                    || true,
+                    |_, _| panic!("event must be drained silently")
+                ),
+                Ok(16),
+            );
+            assert_eq!(&scratch[..16], &[7; 16]);
+        }
+
+        // Any other RM event is reported and fails.
         regs.commanded = false;
-        dma.0[0x42000..0x44000 + 4096 * 2].fill(0);
-        let event_header =
-            RpcHeader::request(super::super::gsp_rpc::event::UCODE_LIBOS_PRINT, 8, 0, 0);
+        let other = RpcHeader::request(super::super::gsp_rpc::event::POST_EVENT, 8, 0, 0);
         super::super::gsp_rpc::pack_message_620(
             &mut dma.0[0x42000..],
             NVDM_TYPE_RM_RPC,
-            &event_header,
+            &other,
             &[0; 8],
             false,
             None,
-        )
-        .unwrap();
-        pack_gmcapi_620(
-            &mut dma.0[0x43000..],
-            GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 16, sequence, 0),
-            &[7; 16],
         )
         .unwrap();
         let mut queue = R620LinkedQueues::link(
@@ -1750,6 +1799,7 @@ mod tests {
             || false,
         )
         .unwrap();
+        let mut seen = None;
         assert_eq!(
             queue.init_rpc(
                 &mut regs,
@@ -1757,12 +1807,20 @@ mod tests {
                 &mut scratch,
                 &system,
                 sequence,
-                || true,
-                |_, _| panic!("event must be drained silently")
+                || false,
+                |kind, id| seen = Some((kind, id))
             ),
-            Ok(16),
+            Err(NvStatus::NOT_SUPPORTED),
         );
-        assert_eq!(&scratch[..16], &[7; 16]);
+        assert_eq!(
+            seen,
+            Some((
+                NVDM_TYPE_RM_RPC as u32,
+                super::super::gsp_rpc::event::POST_EVENT
+            ))
+        );
+        // Restore slot 0 so the callback scenario starts from a clean slot.
+        dma.0[0x42000..0x43000].fill(0);
 
         // A host callback request before the GSP_INIT reply is reported, not acked.
         regs.commanded = false;
