@@ -26,3 +26,6 @@ __pycache__/
 
 /_stage/
 /tmp/
+
+/.geg/
+/.codegraph/

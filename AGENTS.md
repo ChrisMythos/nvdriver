@@ -9,6 +9,18 @@ These rules apply to every agent and subagent working in this directory. Put the
 
 ---
 
+## Code search: codegraph + geg (tested 2026-12-01)
+
+Use them in this order; fall back to `rg` for exact strings/regex.
+
+1. **codegraph** (`codegraph query <symbol>`, `codegraph explore "<question>"`, or the `codegraph_explore` MCP tool): exact definitions, callers/callees and source in one shot. First choice when you know or can guess a symbol name. Index lives in `.codegraph/` (`codegraph init -i` once, ~15 s; `codegraph sync` after large edits). Rust files with parse errors (e.g. `tests/oracles/*.rs`) contribute nothing.
+2. **geg** (semantic, local EmbeddingGemma; binary is `~/.cargo/bin/geg`, the mise shim does not work): for "where is behaviour X" when the name is unknown. Always scope to a subtree, e.g. `geg --jsonl --code -k 5 --no-progress 'GSP init-done handshake' src/nvidia/kernel`. Run on the whole `src/nvidia` the 32-candidate shortlist can miss the right file; widen with `--candidates 128` or use `geg index src/ && geg query --code ...`. Scores are not confidence: always open the hit and confirm.
+3. Then verify against current source and, for driver logic, with REA (section 1). Neither tool replaces REA evidence.
+
+`.geg/` and `.codegraph/` are local, git-ignored indexes (they hold absolute paths and source excerpts).
+
+---
+
 ## 1. Exact-logic parity with the original 580.178.04 driver (7-step REA-first loop)
 
 We are building a clean-room Rust driver that matches the **exact behavior** of NVIDIA 580.178.04 on GV100 (Tesla V100) and Maxwell–Blackwell — not approximations, guesses, or placeholder stubs.
