@@ -45,14 +45,18 @@ unsafe extern "C" fn destroy(raw: *mut c_void) {
     }
 }
 unsafe extern "C" fn retry(_: *mut c_void) {
-    panic!("unexpected retry")
+    unsafe { panic!("unexpected retry") }
 }
 unsafe extern "C" fn lock(_: *mut c_void) -> i32 {
-    assert_eq!(LOCKED.swap(1, Ordering::SeqCst), 0);
-    0
+    unsafe {
+        assert_eq!(LOCKED.swap(1, Ordering::SeqCst), 0);
+        0
+    }
 }
 unsafe extern "C" fn unlock(_: *mut c_void) {
-    assert_eq!(LOCKED.swap(0, Ordering::SeqCst), 1);
+    unsafe {
+        assert_eq!(LOCKED.swap(0, Ordering::SeqCst), 1);
+    }
 }
 unsafe fn prepare() -> (*mut gpu::KernelGpu, gpu::GpuLease) {
     unsafe {
@@ -180,7 +184,9 @@ fn actual_gpu_owner_lock_time_programming_partial_failure_and_removed_gate() {
                 assert_eq!(fixture_timer_offset(1), 0x9140);
                 fixture_timer_reset(1, 0x80);
                 let mut failed = State::from_owner(0xa5);
-                assert!(io.enable_callback_interrupt(&mut failed, Kind::Alarm).is_err());
+                assert!(io
+                    .enable_callback_interrupt(&mut failed, Kind::Alarm)
+                    .is_err());
                 assert_eq!(failed.alarm_enabled_byte(), 0xa5);
             }
             gpu::nv_rs_gpu_mark_removed(raw);

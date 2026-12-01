@@ -11,6 +11,33 @@ from guest_results import RMAPI_USER_CHECKS, validate_guest_results
 
 
 class ResultGate(unittest.TestCase):
+    def test_incomplete_and_differently_typed_json_records_are_rejected(self):
+        report = json.loads((ROOT / "reports/vm-adapter-validation.json").read_text())
+        serial = (ROOT / "reports/vm-adapter-serial.log").read_text()
+        results = report["guest_results"]
+
+        with self.subTest(row=None):
+            self.assertTrue(validate_guest_results([None, results[1]], serial, False))
+
+        for field, value in (
+            ("irq_mode", 2.0),
+            ("checks", 144.0),
+            ("thread_state_checks", 12.0),
+            ("rom_fw_removed", True),
+            ("rom_fw_uc_pages", 133.0),
+            ("rom_fw_wb_retries", True),
+            ("dma_roundtrip_bytes", 64.0),
+        ):
+            with self.subTest(field=field, value=value):
+                modified = copy.deepcopy(results)
+                modified[0][field] = value
+                self.assertTrue(validate_guest_results(modified, serial, False))
+
+        with self.subTest(rmapi="integer reported as a boolean"):
+            modified_serial = serial.replace('"gpus":1', '"gpus":true', 1)
+            self.assertNotEqual(modified_serial, serial)
+            self.assertTrue(validate_guest_results(results, modified_serial, False))
+
     def test_recorded_runs_and_tampered_evidence(self):
         for iommu, suffix in ((False, ""), (True, "-iommu")):
             report = json.loads((ROOT / f"reports/vm-adapter{suffix}-validation.json").read_text())

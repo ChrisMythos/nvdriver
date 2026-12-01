@@ -1,6 +1,8 @@
 //! Copied-buffer FFI for the isolated nvidia-rsctl control device.
 #![cfg_attr(not(feature = "host"), no_std)]
+mod acr_bringup;
 mod adapter_start;
+mod bar1_bringup;
 #[allow(dead_code)]
 mod bar2_tables;
 #[allow(dead_code)]
@@ -25,6 +27,7 @@ mod fault_ring;
 mod fault_thread;
 #[allow(dead_code)]
 mod fifo;
+mod fifo_bringup;
 #[allow(dead_code)]
 mod fifo_ids;
 #[allow(dead_code)]
@@ -40,31 +43,6 @@ mod fifo_reset;
 #[allow(dead_code)]
 mod firmware;
 mod firmware_pack;
-#[allow(dead_code)]
-mod gpu;
-#[allow(dead_code)]
-mod gpu_registry;
-#[allow(dead_code)]
-mod hypervisor;
-#[allow(dead_code)]
-mod instance;
-#[allow(dead_code)]
-mod irq;
-#[allow(dead_code)]
-mod lsf_image;
-#[allow(dead_code)]
-mod mmu_init;
-#[allow(dead_code)]
-mod nano_timer;
-#[allow(dead_code)]
-mod native_channel;
-#[allow(dead_code)]
-mod native_program;
-mod acr_bringup;
-mod bar1_bringup;
-mod fifo_bringup;
-mod gr_bringup;
-mod gsp_bringup;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x;
 #[cfg(not(nv_rs_edu_guest))]
@@ -75,31 +53,50 @@ mod ga10x_gsp;
 mod ga10x_mem;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_objects;
+#[allow(dead_code)]
+mod gpu;
+#[allow(dead_code)]
+mod gpu_registry;
+mod gr_bringup;
+mod gsp_bringup;
 #[cfg(not(nv_rs_edu_guest))]
 mod gsp_route;
+#[allow(dead_code)]
+mod hypervisor;
+#[allow(dead_code)]
+mod instance;
+#[allow(dead_code)]
+mod irq;
 mod kernel_vec;
+#[allow(dead_code)]
+mod lsf_image;
+#[allow(dead_code)]
+mod mmu_init;
+#[allow(dead_code)]
+mod modeset_ffi;
+#[allow(dead_code)]
+mod nano_timer;
+#[allow(dead_code)]
+mod native_channel;
+#[allow(dead_code)]
+mod native_program;
 mod nvdec_bringup;
-mod pmu_bringup;
 #[allow(dead_code)]
 mod page_tables;
 #[allow(dead_code)]
 mod pci;
 #[allow(dead_code)]
 mod pf_software;
+mod pmu_bringup;
 mod protocol;
-mod rmapi_engine;
-mod rmapi_node;
-#[allow(dead_code)]
-mod modeset_ffi;
-#[allow(dead_code)]
-mod uvm_interface_ffi;
-mod uvm_node;
 #[allow(dead_code)]
 mod registry;
 #[allow(dead_code)]
 mod rm_device_controls;
 #[allow(dead_code)]
 mod rm_devices;
+mod rmapi_engine;
+mod rmapi_node;
 #[allow(dead_code)]
 mod rom;
 #[allow(dead_code)]
@@ -137,6 +134,9 @@ mod timeout_runtime;
 mod timer;
 #[allow(dead_code)]
 mod timer_event;
+#[allow(dead_code)]
+mod uvm_interface_ffi;
+mod uvm_node;
 #[allow(dead_code)]
 mod vram;
 #[allow(dead_code)]

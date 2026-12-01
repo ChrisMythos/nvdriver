@@ -18,6 +18,8 @@ def normalize_payload(data,kind):
  if kind==0x2a and len(data)>=4:mapped(data,0)
  return data
 if len(original['records'])!=len(rust['records']):raise SystemExit('Request sequence lengths differ')
+if not original['records']:
+ raise SystemExit('No records to compare')
 for i,(old,new) in enumerate(zip(original['records'],rust['records'])):
  issues=[];req=int(old['request'],16);kind=req&255
  if req!=int(new['request'],16):issues.append('request ioctl differs')
