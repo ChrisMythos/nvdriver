@@ -48,3 +48,5 @@ allocations fail with `runtime initialization failed: -12` otherwise.
 - The five `known-gaps.tsv` entries marked "real gap" (`0x101`, `0x3d0f`, `0x73010c`, `0x20800110`,
   `0x20801802`) are 620-vs-580 differences to check against the open-source 620 RM sources.
 - Not covered: nested pointers inside parameter buffers, mmap contents, GPU-side effects.
+
+Offline UVM export check: `python3 tools/check_uvm_620_exports.py` confirms the stock 620.73.04 `nvidia-uvm.ko`'s 79 `nvUvmInterface*` imports are all defined by `nvidia_rs_uvm_bridge.ko` (build it with `make -C <kernel build> M=$PWD/kernel-open/uvm_bridge KBUILD_EXTRA_SYMBOLS=$PWD/kernel-open/Module.symvers modules`). The access-bits trio returns `NV_ERR_NOT_SUPPORTED` (inferred).
