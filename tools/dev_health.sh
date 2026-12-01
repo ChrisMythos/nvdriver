@@ -18,7 +18,7 @@ TAINT=$(cat /proc/sys/kernel/tainted)
 [ $((TAINT & 32)) -eq 0 ] || warn "bad page taint (taint $TAINT)"
 
 # nvidia_rs_rt* parks in D state by design; any other D-state nvidia thread is a hang.
-STUCK=$(ps -eo pid=,stat=,comm= | awk '$2 ~ /^D/ && $3 ~ /nv_open_q|nvidia|nv_queue|rmmod|insmod/ && $3 !~ /^nvidia_rs_rt/')
+STUCK=$(ps -eLo pid=,stat=,comm= | awk '$2 ~ /^D/ && $3 ~ /nv_open_q|nvidia|nv_queue|rmmod|insmod/ && $3 !~ /^nvidia_rs_rt/')
 [ -z "$STUCK" ] || fail "stuck nvidia tasks:
 $STUCK"
 
