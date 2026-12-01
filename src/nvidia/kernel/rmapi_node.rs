@@ -484,7 +484,9 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
         }
         let device = (&*ptr).classes.ancestor_device(client, handle);
         #[cfg(not(nv_rs_edu_guest))]
-        if let (Some(address), Some(device)) = (root_phys, device) {
+        if let (Some(address), Some(device), true) =
+            (root_phys, device, crate::gsp_bringup::r620_runtime_live())
+        {
             let status = crate::gsp_bringup::r620_set_page_directory(
                 client,
                 device.handle,

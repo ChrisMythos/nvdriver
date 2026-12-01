@@ -1766,6 +1766,11 @@ fn r620_runtime_park(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) {
     rm_forward_publish(ptr::null_mut());
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_runtime_live() -> bool {
+    !rm_forward().pci.is_null()
+}
+
 /// Mirrors an externally-owned VA space and installs its page directory in GSP-RM.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn r620_set_page_directory(
