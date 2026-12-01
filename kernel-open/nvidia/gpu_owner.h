@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 #ifndef NV_RS_GPU_OWNER_H
 #define NV_RS_GPU_OWNER_H
 #include "gpu_bridge.h"
@@ -22,6 +22,7 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *);
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *);
 /* Caller holds registry/removal serialization until acquiring its Rust lease. */
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *);
+struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *);
 unsigned int nv_rs_gpu_owner_pending(void);
 unsigned int nv_rs_gpu_owner_retries(void);
 /* Requires a retained owner. Diagnostic for operation/removal waiters. */

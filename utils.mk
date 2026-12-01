@@ -24,10 +24,12 @@ RUST_KERNEL_FLAGS := --edition=2024 --crate-type=lib --target=$(RUST_KERNEL_TARG
 # Auto-enable IBT flags when the target kernel has CONFIG_X86_KERNEL_IBT=y (override with NV_RS_KERNEL_IBT=0/1).
 # -Z cf-protection=branch emits ENDBR64 on indirect-call targets (matching stock nv-kernel.o_binary);
 # -C jump-tables=no avoids .rodata.<fn> switch tables that objtool rejects with CONFIG_OBJTOOL_WERROR=y.
-# Requires a nightly toolchain (e.g. RUSTUP_TOOLCHAIN=nightly-2026-11-29).
+# Export RUSTC_BOOTSTRAP=1 so stable/distro rustc (and rust-toolchain.toml 1.100.0) accepts
+# -Z cf-protection=branch without requiring users to install a nightly toolchain.
 NV_RS_KERNEL_IBT ?= $(if $(shell grep -q '^CONFIG_X86_KERNEL_IBT=y$$' $(KERNEL_OUTPUT)/.config 2>/dev/null && echo y),1,0)
 ifeq ($(NV_RS_KERNEL_IBT),1)
 RUST_KERNEL_FLAGS += -Z cf-protection=branch -C jump-tables=no
+export RUSTC_BOOTSTRAP := 1
 endif
 endif
 

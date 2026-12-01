@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT
 /*
  * Standalone kernel modeset module for QuixiAI/nvdriver (nvidia_rs_modeset.ko).
  *
@@ -73,5 +73,5 @@ static void __exit nv_rs_modeset_exit(void)
 
 module_init(nv_rs_modeset_init);
 module_exit(nv_rs_modeset_exit);
-MODULE_LICENSE("GPL");
+MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("nvdriver standalone modeset module (/dev/nvidia-rs-modeset)");

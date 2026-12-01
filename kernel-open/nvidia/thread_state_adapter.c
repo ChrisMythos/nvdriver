@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 /* OS allocation, IRQ-saving lock and task references only. Registry policy is Rust. */
 #include <linux/slab.h>
 #include <linux/spinlock.h>

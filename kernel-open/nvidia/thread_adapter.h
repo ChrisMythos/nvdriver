@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 #ifndef NV_RS_THREAD_ADAPTER_H
 #define NV_RS_THREAD_ADAPTER_H
 #include <linux/types.h>

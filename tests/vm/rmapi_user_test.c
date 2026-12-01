@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT
 /* Guest userspace test of the Rust RM API nodes: the client-level slice and the device,
  * subdevice, BinaryApi and confidential-compute classes driven end to end through the
  * character devices, with the QEMU EDU function as the one bound GPU (the test module

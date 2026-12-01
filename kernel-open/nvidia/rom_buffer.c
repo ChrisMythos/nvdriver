@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 #ifdef NV_RS_ROM_HOST_FIXTURE
 #include <stdlib.h>
 #define kvzalloc(bytes, flags) calloc(1, (bytes))

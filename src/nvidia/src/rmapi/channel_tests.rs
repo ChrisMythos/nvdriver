@@ -11,7 +11,7 @@
 //! stored as 0).
 use super::channel::{
     self, ContextBuffer, Engine, GrObject, Instance, KernelIds, MemoryInfo, PageDir, Phase,
-    RamfcPolicy, Resolver, SpaceInfo, Table, CONTEXT_BUFFERS, RUNQUEUES,
+    RamfcPolicy, Resolver, RunlistOwner, SpaceInfo, Table, CONTEXT_BUFFERS, RUNQUEUES,
 };
 use super::channel_image as image;
 use super::client::UserWrites;
@@ -57,6 +57,7 @@ pub(super) struct RecordingEngine {
     pub buffers: Vec<ContextBuffer>,
     /// The call with this name fails with the status.
     pub fail: Option<(&'static str, NvStatus)>,
+    pub scrub_rebuild_runlist: Option<u32>,
     pub timeslice: Option<(u8, u8)>,
     pub dummy: Option<u64>,
     instances: u64,
@@ -81,6 +82,7 @@ impl Default for RecordingEngine {
             words: BTreeMap::new(),
             buffers: Vec::new(),
             fail: None,
+            scrub_rebuild_runlist: None,
             timeslice: None,
             dummy: None,
             instances: 0,
@@ -329,6 +331,19 @@ impl Engine for RecordingEngine {
         }
         buffers[..self.buffers.len()].copy_from_slice(&self.buffers);
         Ok(self.buffers.len())
+    }
+    fn scrub_video_memory(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        bytes: u64,
+        runlists: &dyn RunlistOwner,
+    ) -> NvStatus {
+        if let Some(rl) = self.scrub_rebuild_runlist {
+            self.log.push(format!("scrub {offset:x} {bytes:x}"));
+            let _ = runlists.submit_runlist(self, gpu, rl);
+        }
+        self.result("scrub")
     }
 }
 
@@ -3501,6 +3516,91 @@ fn register_windows_usermode_and_subdevice_master() {
         );
         assert_eq!((rc, word(&out, 24)), (0, 0));
     }
+}
+
+/// When CE scrubbing times out during `NV01_MEMORY_LOCAL_USER` (`0x40`) allocation,
+/// rebuilding the shared CE3 runlist through `RunlistOwner` preserves already-scheduled RM
+/// CE3 channels (keeping `on_runlist` / `group.in_use` consistent), and `video_memory`
+/// fails closed without registering the memory object.
+#[test]
+fn scrub_teardown_preserves_scheduled_rm_ce3_channel_and_fails_closed() {
+    let mut world = World::new();
+    let client = world.client;
+    // Engine 12 = CE3 -> runlist 3 in `test_runlist`.
+    let ce3_rl = test_runlist(12).unwrap();
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 12)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world.channel(TSG, CH0, &ChannelParams::workload(0, 0, 0)).0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0060, channel::CLASS_COPY, &copy_params(1, 0xc))
+            .0,
+        0
+    );
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let sched_log = world.engine.take();
+    let expected_group = sched_log
+        .iter()
+        .find(|line| line.starts_with("runlist-group "))
+        .cloned()
+        .expect("scheduled CE3 group entry");
+    let expected_channel = sched_log
+        .iter()
+        .find(|line| line.starts_with("runlist-channel "))
+        .cloned()
+        .expect("scheduled CE3 channel entry");
+
+    // Simulate a CE scrub timeout that rebuilds the shared CE3 runlist through RunlistOwner.
+    world.engine.scrub_rebuild_runlist = Some(ce3_rl);
+    world.engine.fail = Some(("scrub", NvStatus(0x65)));
+    let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    put(&mut video, 0, client);
+    let scrub_handle = 0x5555_0040;
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE, scrub_handle, memory::CLASS_VIDEO, &video)
+            .0,
+        0x65
+    );
+    // The failed allocation must not have registered a memory object.
+    assert!(world
+        .node
+        .classes
+        .memory
+        .find(client, scrub_handle)
+        .is_none());
+    // The rebuilt runlist must still include the scheduled RM CE3 group & channel.
+    let rebuild_log = world.engine.take();
+    assert_eq!(
+        rebuild_log[1..],
+        [
+            format!("runlist-begin rl={ce3_rl:x}"),
+            expected_group,
+            expected_channel,
+            format!("runlist-submit rl={ce3_rl:x}"),
+        ]
+    );
+    assert!(
+        world
+            .node
+            .classes
+            .channels
+            .group(client, TSG)
+            .unwrap()
+            .in_use
+    );
 }
 
 /// The record of the original (`tools/check_rmapi_channel_binary.py`). Until that record

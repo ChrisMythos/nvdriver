@@ -499,6 +499,7 @@ pub const fn coalesce_2m_pmd_base(va: u64, range_base: u64, range_pages: u32) ->
 
 /// Callback trait connecting `ReplayableFaultRing` to the UVM page-table tree.
 pub trait FaultPageMapper {
+    fn set_faulting_gpu(&mut self, _gpu_id: u32) {}
     fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult;
 }
 

@@ -29,6 +29,8 @@ NVIDIA_RS_KO = ROOT / "kernel-open/nvidia_rs.ko"
 NVIDIA_RS_SYMVERS = ROOT / "kernel-open/Module.symvers"
 BRIDGE_KO = ROOT / "kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko"
 BRIDGE_SYMVERS = ROOT / "kernel-open/modeset_bridge/Module.symvers"
+UVM_BRIDGE_KO = ROOT / "kernel-open/uvm_bridge/nvidia_rs_uvm_bridge.ko"
+UVM_BRIDGE_SYMVERS = ROOT / "kernel-open/uvm_bridge/Module.symvers"
 REPORT_OUT = ROOT / "reports/modeset-symbol-conformance.json"
 
 
@@ -94,16 +96,31 @@ def main() -> int:
     bridge_def, bridge_und = parse_elf_symbols(BRIDGE_KO)
     bridge_modvers = parse_modversions(BRIDGE_KO)
 
+    # Shared kernel-compat helpers (e.g. nv_vma_start_write on Linux 7.0) are
+    # exported once by nvidia_rs_uvm_bridge.ko so both bridge modules can be
+    # loaded simultaneously without duplicate symbol collisions.
+    combined_symvers = dict(bridge_symvers)
+    combined_def = set(bridge_def)
+    if UVM_BRIDGE_SYMVERS.exists() and UVM_BRIDGE_KO.exists():
+        uvm_symvers = parse_symvers(UVM_BRIDGE_SYMVERS)
+        uvm_def, _ = parse_elf_symbols(UVM_BRIDGE_KO)
+        for sym, crc in uvm_symvers.items():
+            if sym not in combined_symvers and not sym.startswith("nvUvmInterface"):
+                combined_symvers[sym] = crc
+        for sym in uvm_def:
+            if not sym.startswith("nvUvmInterface"):
+                combined_def.add(sym)
+
     nv_rs_symvers = parse_symvers(NVIDIA_RS_SYMVERS)
     rust_def, _ = parse_elf_symbols(RUST_OBJ)
 
     missing_bridge_exports = [
-        s for s in required_from_nvidia if s not in bridge_symvers or s not in bridge_def
+        s for s in required_from_nvidia if s not in combined_symvers or s not in combined_def
     ]
     crc_mismatches = [
-        {"symbol": s, "stock_crc": stock_required_crcs.get(s), "bridge_crc": bridge_symvers.get(s)}
+        {"symbol": s, "stock_crc": stock_required_crcs.get(s), "bridge_crc": combined_symvers.get(s)}
         for s in required_from_nvidia
-        if stock_required_crcs.get(s) != bridge_symvers.get(s)
+        if stock_required_crcs.get(s) != combined_symvers.get(s)
     ]
 
     bridge_nv_rs_imports = sorted(s for s in bridge_und if s.startswith("nv_rs_modeset_"))
@@ -142,7 +159,7 @@ def main() -> int:
         "exact_crc_match_count": len(required_from_nvidia) - len(crc_mismatches),
         "rust_ffi_backing_count": len(bridge_nv_rs_imports),
         "symbol_crcs": {
-            s: {"stock": stock_required_crcs.get(s), "bridge": bridge_symvers.get(s)}
+            s: {"stock": stock_required_crcs.get(s), "bridge": combined_symvers.get(s)}
             for s in required_from_nvidia
         },
         "checks": checks,

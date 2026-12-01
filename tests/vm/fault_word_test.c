@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 /* Real Linux coherent-word accesses with an EDU-produced packet. This is not
  * an NVIDIA fault producer, IRQ HAL test, or complete Rust fault-ring VM run. */
 #include <linux/kernel.h>

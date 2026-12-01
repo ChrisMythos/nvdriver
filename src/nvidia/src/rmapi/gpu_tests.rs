@@ -1835,6 +1835,32 @@ fn nvml_complete_parity_controls() {
     );
     assert_eq!(u32::from_le_bytes(fb[16..20].try_into().unwrap()), 0);
 
+    // 4b. 0x20801303 FB_GET_INFO_V2 with explicit hardware VRAM size on 16 GiB PCIe (256 MiB BAR1)
+    let mut fb16 = [0u8; 1028];
+    fb16[0..4].copy_from_slice(&2u32.to_le_bytes());
+    fb16[4..8].copy_from_slice(&0x8u32.to_le_bytes()); // RAM size in KiB
+    fb16[12..16].copy_from_slice(&0x5u32.to_le_bytes()); // BAR1 size in KiB
+    let small_bar1 = PciBars {
+        bar0: 0,
+        bar0_size: 16 << 20,
+        bar1: 0,
+        bar1_size: 256 << 20,
+        bar2: 0,
+        bar2_size: 32 << 20,
+    };
+    assert_eq!(
+        fb_info_v2_with_usable(&small_bar1, 16u64 << 30, 0, &mut fb16),
+        status::OK
+    );
+    assert_eq!(
+        u32::from_le_bytes(fb16[8..12].try_into().unwrap()),
+        16 * 1024 * 1024
+    );
+    assert_eq!(
+        u32::from_le_bytes(fb16[16..20].try_into().unwrap()),
+        256 * 1024
+    );
+
     // 5. Thermal thresholds (0x20808546), policy (0x2080852a), memory channel (0x2080853a/3b)
     let mut tev = [0u8; 24];
     tev[0] = 0x16; // GPU Shutdown Temp = 90 C
@@ -1872,7 +1898,7 @@ fn nvml_complete_parity_controls() {
         31 << 8
     );
 
-    // 6. Power limits (0x2080a618 / 0x2080a61f) & draw (0x2080a613)
+    // 6. Power limits (0x2080a618 / 0x2080a61d / 0x2080a61f) & draw (0x2080a613)
     let mut ppol = std::vec![0u8; 8620];
     assert_eq!(nvml_ctrl::pmgr_pwr_policy_info(&mut ppol), status::OK);
     assert_eq!(
@@ -1882,6 +1908,21 @@ fn nvml_complete_parity_controls() {
     assert_eq!(
         u32::from_le_bytes(ppol[0x3f4..0x3f8].try_into().unwrap()),
         300_000
+    );
+    let mut plim_client = [0u8; 12];
+    plim_client[1] = 0xfd;
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get(&mut plim_client),
+        status::OK
+    );
+    assert_eq!(
+        u32::from_le_bytes(plim_client[4..8].try_into().unwrap()),
+        300_000
+    );
+    let mut plim_short = [0u8; 8];
+    assert_eq!(
+        nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get(&mut plim_short),
+        status::INVALID_PARAM_STRUCT
     );
     let mut plim = [0u8; 8];
     assert_eq!(nvml_ctrl::pmgr_pwr_policy_limit_get(&mut plim), status::OK);

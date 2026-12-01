@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 #ifdef NV_RS_ROM_FW_HOST_FIXTURE
 #include "rom_fw_mock.h"
 #else

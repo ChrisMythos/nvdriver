@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT
 /*
  * Standalone Linux DRM KMS/GEM/PRIME module for QuixiAI/nvdriver (nvidia_rs_drm.ko).
  *
@@ -92,5 +92,5 @@ static void __exit nv_rs_drm_exit(void)
 
 module_init(nv_rs_drm_init);
 module_exit(nv_rs_drm_exit);
-MODULE_LICENSE("GPL");
+MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("nvdriver DRM GEM/PRIME/KMS module");

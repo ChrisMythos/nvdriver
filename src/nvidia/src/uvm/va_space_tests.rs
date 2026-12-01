@@ -1750,6 +1750,38 @@ fn channels_follow_uvm_register_channel() {
     assert_eq!(log.len(), 9);
     assert_eq!(log[8], "release_channel 9060");
     assert_eq!(file.va_space().unwrap().registered_channels(), 3);
+    // A transient NO_MEMORY during bind_channel (e.g. global context PT OOM) unwinds cleanly
+    // and allows a subsequent bind retry to succeed.
+    mock.fail = Some(("bind_channel", status::NO_MEMORY));
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0570_0000,
+            0x10_0000
+        ),
+        status::NO_MEMORY.0
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 3);
+    mock.fail = None;
+    mock.taken();
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0570_0000,
+            0x10_0000
+        ),
+        0
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 4);
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x60), 0);
+    mock.taken();
+    assert_eq!(file.va_space().unwrap().registered_channels(), 3);
     // Unregistering the GPU VA space stops and releases what is left, then destroys it.
     assert_eq!(
         call(

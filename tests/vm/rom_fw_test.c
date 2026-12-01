@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 /* Guest-only measurement of actual PFNs/PTEs and read-only EDU DMA. */
 #include <linux/slab.h>
 #include <linux/mm.h>

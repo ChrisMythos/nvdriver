@@ -2018,8 +2018,12 @@ struct Start<'a, 'b> {
 const NVENC_UCODE_DESC: u32 = 0x114_acd0;
 #[cfg(not(nv_rs_edu_guest))]
 const NVENC_SEGMENTS_DESC: u32 = 0x114_ae08;
+
 #[cfg(not(nv_rs_edu_guest))]
-const NVENC_UCODE_VRAM: u64 = 0x7_fd00_0000;
+const fn nvenc_ucode_vram(vram_usable: u64) -> u64 {
+    let (cursor, _, _) = crate::rmapi_engine::gv100_vram_window(vram_usable);
+    cursor
+}
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -2114,6 +2118,7 @@ fn runtime_nvdec_boot(io: &mut PmuIo<'_, '_>, nvdec_wpr_addr: u64) {
 fn runtime_nvenc_boot_one(
     regs: &mut LockedGpuRegisters,
     base: u32,
+    ucode_vram: u64,
     os_code_off: u32,
     os_code_size: u32,
     os_data_off: u32,
@@ -2146,11 +2151,11 @@ fn runtime_nvenc_boot_one(
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
-    let _ = RegisterIo::write32(regs, base + 0x110, (NVENC_UCODE_VRAM >> 8) as u32);
+    let _ = RegisterIo::write32(regs, base + 0x110, (ucode_vram >> 8) as u32);
     let _ = RegisterIo::write32(
         regs,
         base + 0x128,
-        ((NVENC_UCODE_VRAM >> 40) & 0x1ff) as u32,
+        ((ucode_vram >> 40) & 0x1ff) as u32,
     );
     // Transfer OS DMEM (256 bytes, ctx=6, DMEM -> 0x6600).
     let _ = RegisterIo::write32(regs, base + 0x114, 0);
@@ -2282,7 +2287,7 @@ fn runtime_nvlink_boot(regs: &mut LockedGpuRegisters, firmware: &LoadedPack) -> 
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_nvenc_boot_all(regs: &mut LockedGpuRegisters, firmware: &LoadedPack) {
+fn runtime_nvenc_boot_all(regs: &mut LockedGpuRegisters, firmware: &LoadedPack, vram_usable: u64) {
     let notes = Notes(regs.pci_token());
     let Ok(pack) = firmware.pack() else {
         return;
@@ -2356,12 +2361,14 @@ fn runtime_nvenc_boot_all(regs: &mut LockedGpuRegisters, firmware: &LoadedPack) 
         notes.note(0x5649_000f, 3);
         return;
     }
-    pramin_copy_bytes(regs, NVENC_UCODE_VRAM, img_buf);
+    let ucode_vram = nvenc_ucode_vram(vram_usable);
+    pramin_copy_bytes(regs, ucode_vram, img_buf);
     drop(img_store);
     drop(ws_store);
 
     for (idx, &base) in [0x1c_8000u32, 0x1c_c000, 0x1d_0000].iter().enumerate() {
-        let cpuctl = runtime_nvenc_boot_one(regs, base, os_code_off, os_code_size, os_data_off);
+        let cpuctl =
+            runtime_nvenc_boot_one(regs, base, ucode_vram, os_code_off, os_code_size, os_data_off);
         notes.note(0x5649_0010 + idx as u32, cpuctl);
     }
 }
@@ -2491,7 +2498,11 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 }
                                 let mut nvlink_ready = false;
                                 if let Some(firmware) = self.firmware {
-                                    runtime_nvenc_boot_all(io.registers, firmware);
+                                    runtime_nvenc_boot_all(
+                                        io.registers,
+                                        firmware,
+                                        io.parts.computed.usable,
+                                    );
                                     nvlink_ready = runtime_nvlink_boot(io.registers, firmware);
                                 }
                                 let main_ctx_size = u64::from(field!(io, sizes).sizes[0]);

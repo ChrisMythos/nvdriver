@@ -13,6 +13,18 @@ const GENERIC: NvStatus = NvStatus(0xffff);
 pub trait RegisterIo {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus>;
+    /// Makes a command-queue update visible to the device before the producer
+    /// head register is rung. Hosts backed by non-coherent DMA must override
+    /// this; register-only mocks use the no-op default.
+    fn publish_cmdq(&mut self, _ring: &[u8]) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    /// Refreshes a message-queue ring from device-written DMA before it is
+    /// decoded. Hosts backed by non-coherent DMA must override this;
+    /// register-only mocks use the no-op default.
+    fn refresh_msgq(&mut self, _ring: &mut [u8]) -> Result<(), NvStatus> {
+        Ok(())
+    }
 }
 /// Selects only the verified BAR0 PCI-config-window HAL variant.
 pub struct ConfigWindow<B: RegisterIo> {

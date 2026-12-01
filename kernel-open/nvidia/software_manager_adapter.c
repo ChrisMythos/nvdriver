@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 #ifdef NV_RS_SOFTWARE_MANAGER_FIXTURE
 #include "fixture.h"
 #else

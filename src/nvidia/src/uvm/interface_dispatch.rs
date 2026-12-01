@@ -70,13 +70,31 @@ static ECC_ERROR_ZERO: u8 = 0;
 impl UvmGpuDescriptor {
     /// Helper for Tesla V100-SXM2-32GB (GV100).
     pub const fn tesla_v100_32gb(uuid: [u8; 16]) -> Self {
+        Self::tesla_v100(uuid, 0x1db5 << 16, 32 * 1024 * 1024 * 1024)
+    }
+
+    /// Helper for any GV100 Tesla V100 SKU (16 GiB or 32 GiB, SXM2/PCIe/SXM3).
+    pub const fn tesla_v100(uuid: [u8; 16], pci_device_id: u32, fb_size_bytes: u64) -> Self {
         let mut name = [0u8; UVM_GPU_NAME_LENGTH];
-        let src = b"Tesla V100-SXM2-32GB";
+        let src: &[u8] = match pci_device_id >> 16 {
+            0x1db1 => b"Tesla V100-SXM2-16GB",
+            0x1db4 => b"Tesla V100-PCIE-16GB",
+            0x1db5 => b"Tesla V100-SXM2-32GB",
+            0x1db6 => b"Tesla V100-PCIE-32GB",
+            0x1db8 => b"Tesla V100-SXM3-32GB",
+            _ if fb_size_bytes <= 16 * 1024 * 1024 * 1024 => b"Tesla V100-SXM2-16GB",
+            _ => b"Tesla V100-SXM2-32GB",
+        };
         let mut i = 0;
         while i < src.len() {
             name[i] = src[i];
             i += 1;
         }
+        let fb_size = if fb_size_bytes >= (1u64 << 30) {
+            fb_size_bytes
+        } else {
+            32 * 1024 * 1024 * 1024
+        };
         Self {
             uuid,
             name,
@@ -87,7 +105,7 @@ impl UvmGpuDescriptor {
             max_gpc_count: 6,
             tpc_count: 40,
             max_tpc_per_gpc_count: 7,
-            fb_size_bytes: 32 * 1024 * 1024 * 1024,
+            fb_size_bytes: fb_size,
             reserved_fb_bytes: 256 * 1024 * 1024,
             ecc_enabled: true,
             nvlink_recovery_enabled: false,
@@ -1257,6 +1275,18 @@ impl UvmInterfaceRegistry {
         }
     }
 
+    /// Sets the PMA physical VRAM allocation cursor base for one specific GPU (by UUID),
+    /// allowing 16 GiB and 32 GiB GPUs to keep PMA allocations within their own VRAM.
+    pub fn set_gpu_pma_base(&mut self, uuid: &[u8; 16], base: u64) {
+        if let Some(idx) = self.find_gpu_index(uuid) {
+            if let Some(gpu) = self.gpus[idx].as_mut() {
+                if gpu.pma_next_phys < base {
+                    gpu.pma_next_phys = base;
+                }
+            }
+        }
+    }
+
     /// Returns `(user_client, user_va_space)` for a duped user VA space, or `None` for
     /// UVM-internal VA spaces.
     pub fn vas_user_handles(&self, va_space: u64) -> Option<(u32, u32)> {
@@ -2403,5 +2433,41 @@ mod tests {
         ] {
             assert_eq!(usermode_time_bar0_offsets(fam), (0x00bb_0080, 0x00bb_0084));
         }
+    }
+
+    #[test]
+    fn tesla_v100_16gb_and_32gb_descriptors_and_per_gpu_pma_base() {
+        let uuid16 = [0x16u8; 16];
+        let uuid32 = [0x32u8; 16];
+        let d16 = UvmGpuDescriptor::tesla_v100(uuid16, 0x1db1 << 16, 16 * 1024 * 1024 * 1024);
+        let d32 = UvmGpuDescriptor::tesla_v100(uuid32, 0x1db5 << 16, 32 * 1024 * 1024 * 1024);
+        assert_eq!(d16.fb_size_bytes, 16 * 1024 * 1024 * 1024);
+        assert!(d16.name.starts_with(b"Tesla V100-SXM2-16GB\0"));
+        assert_eq!(d32.fb_size_bytes, 32 * 1024 * 1024 * 1024);
+        assert!(d32.name.starts_with(b"Tesla V100-SXM2-32GB\0"));
+
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        reg.add_probed_gpu(d32).unwrap();
+        reg.set_gpu_pma_base(&uuid32, 0x4_0000_0000);
+        reg.add_probed_gpu(d16).unwrap();
+        reg.set_gpu_pma_base(&uuid16, 0x2_0000_0000);
+
+        let (sess, _) = reg.session_create().unwrap();
+        let h32 = reg.device_create(sess, &uuid32).unwrap();
+        let h16 = reg.device_create(sess, &uuid16).unwrap();
+        assert_eq!(reg.get_fb_info(h16).unwrap().heap_size, 16 * 1024 * 1024);
+        assert_eq!(reg.get_fb_info(h32).unwrap().heap_size, 32 * 1024 * 1024);
+
+        let mut p16 = [0u64; 1];
+        let mut p32 = [0u64; 1];
+        assert_eq!(reg.pma_alloc_pages(h16, 0x20_0000, &mut p16), NvStatus::OK);
+        assert_eq!(reg.pma_alloc_pages(h32, 0x20_0000, &mut p32), NvStatus::OK);
+        assert_eq!(p16[0], 0x2_0000_0000);
+        assert_eq!(p32[0], 0x4_0000_0000);
+
+        // Re-applying the base on re-registration must not rewind past allocated pages.
+        reg.set_gpu_pma_base(&uuid16, 0x2_0000_0000);
+        assert_eq!(reg.pma_alloc_pages(h16, 0x20_0000, &mut p16), NvStatus::OK);
+        assert_eq!(p16[0], 0x2_0020_0000);
     }
 }

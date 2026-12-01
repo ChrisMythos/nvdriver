@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 #ifndef NV_RS_ROM_FW_ADAPTER_H
 #define NV_RS_ROM_FW_ADAPTER_H
 #ifndef NV_RS_ROM_FW_HOST_FIXTURE

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT
 /*
  * Native Linux dma-buf + P2PDMA export over GPU BAR1/VRAM bus addresses.
  *
@@ -18,7 +18,7 @@
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 MODULE_IMPORT_NS("DMA_BUF");
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0)
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0) || defined(RHEL_RELEASE_CODE)
 MODULE_IMPORT_NS(DMA_BUF);
 #endif
 
@@ -144,7 +144,7 @@ struct dma_buf *nv_rs_dmabuf_export_bar1(struct pci_dev *pdev,
     }
     return dmabuf;
 }
-EXPORT_SYMBOL_GPL(nv_rs_dmabuf_export_bar1);
+EXPORT_SYMBOL(nv_rs_dmabuf_export_bar1);
 
 int nv_rs_dmabuf_export_bar1_fd(struct pci_dev *pdev,
                                 u64 bar1_offset,
@@ -162,7 +162,7 @@ int nv_rs_dmabuf_export_bar1_fd(struct pci_dev *pdev,
         dma_buf_put(dmabuf);
     return fd;
 }
-EXPORT_SYMBOL_GPL(nv_rs_dmabuf_export_bar1_fd);
+EXPORT_SYMBOL(nv_rs_dmabuf_export_bar1_fd);
 
 int nv_rs_p2p_get_pages(struct pci_dev *pdev,
                         u64 bar1_offset,
@@ -217,7 +217,7 @@ int nv_rs_p2p_get_pages(struct pci_dev *pdev,
     *page_table = pt;
     return 0;
 }
-EXPORT_SYMBOL_GPL(nv_rs_p2p_get_pages);
+EXPORT_SYMBOL(nv_rs_p2p_get_pages);
 
 int nv_rs_p2p_free_page_table(struct nv_rs_p2p_page_table *page_table)
 {
@@ -232,10 +232,10 @@ int nv_rs_p2p_free_page_table(struct nv_rs_p2p_page_table *page_table)
     kfree(page_table);
     return 0;
 }
-EXPORT_SYMBOL_GPL(nv_rs_p2p_free_page_table);
+EXPORT_SYMBOL(nv_rs_p2p_free_page_table);
 
 int nv_rs_p2p_put_pages(struct nv_rs_p2p_page_table *page_table)
 {
     return nv_rs_p2p_free_page_table(page_table);
 }
-EXPORT_SYMBOL_GPL(nv_rs_p2p_put_pages);
+EXPORT_SYMBOL(nv_rs_p2p_put_pages);

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 /* Linux primitives only. Callback data and GPU/module lifetime belong to Rust. */
 #include <linux/slab.h>
 #include <linux/errno.h>

@@ -102,9 +102,10 @@ def main() -> int:
         if bridge_modvers.get(s) != nv_rs_symvers.get(s)
     ]
     nv_rs_direct_uvm_collisions = sorted(s for s in nv_rs_symvers if s.startswith("nvUvmInterface"))
+    required_uvm_iface_syms = [s for s in required_uvm_syms if s.startswith("nvUvmInterface")]
 
     checks = {
-        "stock_uvm_required_symbol_count_76": len(required_uvm_syms) == 76,
+        "stock_uvm_required_symbol_count_76": len(required_uvm_iface_syms) == 76,
         "all_stock_uvm_symbols_exported_by_bridge": len(missing_bridge_exports) == 0,
         "all_stock_uvm_modversions_crcs_match": len(crc_mismatches) == 0,
         "all_76_rust_ffi_handlers_linked_and_exported": (

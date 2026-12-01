@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT
 /* Linux IRQ lifetime adapter. Actual GPU interrupt semantics are HAL callbacks. */
 #ifdef NV_RS_IRQ_HOST_FIXTURE
 #include "irq_mock.h"
@@ -13,12 +13,12 @@
 #include "pci_adapter.h"
 #include "irq_adapter.h"
 
-/* PCI_IRQ_LEGACY was renamed to PCI_IRQ_INTX in 6.10; both be the same bit (1 << 0). */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
-#define NV_RS_PCI_IRQ_INTX PCI_IRQ_INTX
-#else
-#define NV_RS_PCI_IRQ_INTX PCI_IRQ_LEGACY
+/* PCI_IRQ_INTX replaced PCI_IRQ_LEGACY in 6.10 and was backported to RHEL 9.8 (5.14);
+ * both are the same bit (1 << 0). Keying on macro presence works on mainline and vendor trees. */
+#ifndef PCI_IRQ_INTX
+#define PCI_IRQ_INTX PCI_IRQ_LEGACY
 #endif
+#define NV_RS_PCI_IRQ_INTX PCI_IRQ_INTX
 struct nv_rs_irq_vector { struct nv_rs_irq *owner; unsigned int index; int linux_irq; bool requested; };
 struct nv_rs_irq {
     struct nv_rs_pci *pci;

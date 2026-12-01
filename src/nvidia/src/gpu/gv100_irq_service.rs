@@ -194,7 +194,7 @@ impl StormGuardedServicer {
         }
 
         if (self.active_mask & PMC_BIT_PGRAPH) != 0 {
-            for _ in 0..16 {
+            for _ in 0..64 {
                 let gr_intr = io.read32(PGRAPH_INTR)?;
                 if gr_intr == 0 {
                     break;
@@ -278,8 +278,17 @@ impl StormGuardedServicer {
             }
         }
 
-        // Storm breaker: any bit still asserted in NV_PMC_INTR_0 is quarantined out of active_mask.
-        let remaining = io.read32(PMC_INTR_0)? & self.active_mask;
+        // Storm breaker: any bit still asserted in NV_PMC_INTR_0 is quarantined out of
+        // active_mask, EXCEPT a newly arrived PGRAPH SW-method trap (`PGRAPH_INTR == 0x10`)
+        // that landed before the `PMC_INTR_0` recheck.
+        let _ = sw_methods_serviced;
+        let mut remaining = io.read32(PMC_INTR_0)? & self.active_mask;
+        if (remaining & PMC_BIT_PGRAPH) != 0 {
+            let fresh_gr = io.read32(PGRAPH_INTR)?;
+            if fresh_gr == 0x10 {
+                remaining &= !PMC_BIT_PGRAPH;
+            }
+        }
         if remaining != 0 {
             self.active_mask &= !remaining;
             self.stuck_mask |= remaining;
@@ -397,5 +406,96 @@ mod tests {
         assert_eq!(gpu.get(PMC_INTR_EN_0), PMC_BIT_PGRAPH);
         // Next top_half ignores the quarantined PFIFO bit completely -> zero storm!
         assert!(!svc.top_half(&mut gpu).unwrap());
+    }
+
+    #[test]
+    fn fresh_sw_method_at_recheck_does_not_quarantine_pgraph() {
+        struct RacingSwMethodGpu {
+            base: FakeGpu,
+            pgraph_reads: u32,
+        }
+        impl RegisterIo for RacingSwMethodGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PGRAPH_INTR {
+                    self.pgraph_reads += 1;
+                    // Read 1: SW method #1 pending; Read 2: drained (0);
+                    // Read 3 (during PMC_INTR_0 recheck): SW method #2 just arrived!
+                    if self.pgraph_reads == 2 {
+                        return Ok(0);
+                    }
+                    if self.pgraph_reads >= 3 {
+                        self.base.set(PGRAPH_INTR, 0x10);
+                    }
+                } else if offset == PMC_INTR_0 && self.pgraph_reads >= 2 {
+                    // SW method #2 arrived in the window between PGRAPH_INTR==0 and PMC_INTR_0!
+                    self.base.set(PGRAPH_INTR, 0x10);
+                }
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.base.write32(offset, value)
+            }
+        }
+        let mut gpu = RacingSwMethodGpu {
+            base: FakeGpu::new(),
+            pgraph_reads: 0,
+        };
+        gpu.base.set(PGRAPH_INTR, 0x10);
+        gpu.base.set(PGRAPH_TRAPPED_ADDR, 0x0250);
+        gpu.base.set(PGRAPH_TRAPPED_DATA_LO, 1);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.sw_methods_serviced, 1);
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
+    }
+
+    #[test]
+    fn truly_stuck_pgraph_pmc_bit_still_quarantines() {
+        let mut gpu = FakeGpu::new();
+        gpu.stuck_pmc = PMC_BIT_PGRAPH;
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.stuck_mask, PMC_BIT_PGRAPH);
+        assert_eq!(out.rearmed_mask, 0);
+        assert!(!svc.top_half(&mut gpu).unwrap());
+    }
+
+    #[test]
+    fn first_sw_method_arriving_during_pfifo_irq_does_not_quarantine_pgraph() {
+        struct FirstTrapRaceGpu {
+            base: FakeGpu,
+            pgraph_reads: u32,
+        }
+        impl RegisterIo for FirstTrapRaceGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PGRAPH_INTR {
+                    self.pgraph_reads += 1;
+                    if self.pgraph_reads == 1 {
+                        return Ok(0);
+                    }
+                    self.base.set(PGRAPH_INTR, 0x10);
+                } else if offset == PMC_INTR_0 && self.pgraph_reads >= 1 {
+                    self.base.set(PGRAPH_INTR, 0x10);
+                }
+                self.base.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.base.write32(offset, value)
+            }
+        }
+        let mut gpu = FirstTrapRaceGpu {
+            base: FakeGpu::new(),
+            pgraph_reads: 0,
+        };
+        gpu.base.set(PFIFO_INTR_0, 1);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.sw_methods_serviced, 0);
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.rearmed_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
     }
 }

@@ -151,6 +151,23 @@ pub const fn make_sparse_pte() -> u64 {
     PTE_VOL_TRUE
 }
 
+/// Computes the effective PTE protection for a peer VRAM mapping (`uvm_volta_mmu.c:178-251`):
+/// - NVLink 2.0 peers (`has_nvlink == true`): preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`),
+///   matching `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_V2` (`ATOMICS` bit).
+/// - PCIe P2P peers (`has_nvlink == false`): downgrade `ReadWriteAtomic` to `ReadWrite`
+///   (`ATOMIC_DISABLE=1`).
+#[inline]
+pub const fn peer_protection(prot: Protection, has_nvlink: bool) -> Protection {
+    if has_nvlink {
+        prot
+    } else {
+        match prot {
+            Protection::ReadWriteAtomic => Protection::ReadWrite,
+            other => other,
+        }
+    }
+}
+
 /// Maps `UvmGpuMappingAttributes` (`mapping_type`, `caching_type`) to `(Protection, cached)`
 /// matching `uvm_mem_translate_gpu_attributes` / `uvm_map_external_allocation_on_gpu`.
 #[inline]
@@ -226,14 +243,28 @@ mod tests {
         // phys = 0x1_2000_0000 -> (phys >> 12) << 8 = 0x1200_0000
         // peer_id = 3 -> 3 << 33 = 0x6_0000_0000
         // low byte = VALID(1) | PEER(2) | VOL(8) | ATOMIC_DISABLE(0x80) = 0x8b
-        let pte_peer = make_pte_peer_4k_kind(
+        let pte_peer_pcie = make_pte_peer_4k_kind(
             0x1_2000_0000,
             3,
-            Protection::ReadWrite,
+            peer_protection(Protection::ReadWriteAtomic, false),
             false,
             PTE_KIND_PITCH,
         );
-        assert_eq!(pte_peer, 0x0000_0006_1200_008b);
+        assert_eq!(pte_peer_pcie, 0x0000_0006_1200_008b);
+
+        // NVLink 2.0 peer memory PTE: VALID(1) | PEER(2) | VOL(8) | ATOMIC_DISABLE(0) = 0x0b
+        let pte_peer_nvlink = make_pte_peer_4k_kind(
+            0x1_2000_0000,
+            3,
+            peer_protection(Protection::ReadWriteAtomic, true),
+            false,
+            PTE_KIND_PITCH,
+        );
+        assert_eq!(pte_peer_nvlink, 0x0000_0006_1200_000b);
+        assert_eq!(
+            peer_protection(Protection::ReadOnly, true),
+            Protection::ReadOnly
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 #ifndef NV_RS_EVENT_WORK_ADAPTER_H
 #define NV_RS_EVENT_WORK_ADAPTER_H
 struct nv_rs_event_work;

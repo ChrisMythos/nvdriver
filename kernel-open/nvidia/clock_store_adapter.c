@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 /* CPU software-object storage only. GPU/module ownership belongs to Rust. */
 #include <linux/errno.h>
 #include <linux/interrupt.h>

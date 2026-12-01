@@ -828,7 +828,18 @@ pub fn pmgr_pwr_monitor_status(params: &mut [u8]) -> NvStatus {
     pmgr_pwr_monitor_status_with_mw(39_500, params)
 }
 
-/// 0x2080a61f `_nv058598rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET`,
+/// 0x2080a61d `_nv058596rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET`,
+/// 12 bytes): returns 300,000 mW (300.00 W) arbitrated input limit for the requested client.
+#[inline(never)]
+pub fn pmgr_pwr_policy_limit_arb_input_get(params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    put(params, 4, 0x493e0); // 300,000 mW
+    status::OK
+}
+
+/// 0x2080a61f `_nv058598rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`,
 /// 8 bytes): returns 300,000 mW (300.00 W) limit.
 #[inline(never)]
 pub fn pmgr_pwr_policy_limit_get(params: &mut [u8]) -> NvStatus {

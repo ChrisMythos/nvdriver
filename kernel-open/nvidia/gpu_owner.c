@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT
 /* OS allocation/workqueue adapters for Rust's final-reference cleanup protocol. */
 #include <linux/module.h>
 #include <linux/slab.h>
@@ -608,6 +608,12 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     return 0;
 }
 void *nv_rs_gpu_owner_state(struct nv_rs_gpu_owner *owner) { return owner->gpu; }
+struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner || !owner->pci)
+        return NULL;
+    return nv_rs_pci_get(owner->pci) ? owner->pci : NULL;
+}
 
 static int open_gpu(struct inode *inode, struct file *file)
 {

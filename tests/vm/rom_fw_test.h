@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 #include <linux/types.h>
 struct nv_rs_pci;
 struct nv_rs_rom_fw;

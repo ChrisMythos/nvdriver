@@ -505,6 +505,18 @@ pub trait Engine {
         status::NOT_SUPPORTED
     }
 
+    /// Hardware-scrubs (zeroes) a newly allocated user VRAM range (`NV01_MEMORY_LOCAL_USER` `0x40`)
+    /// matching stock 580.178.04 scrub-on-free/alloc guarantees (CE `0xC3B5` `LOCAL_FB` memset).
+    fn scrub_video_memory(
+        &mut self,
+        _gpu: u32,
+        _offset: u64,
+        _bytes: u64,
+        _runlists: &dyn RunlistOwner,
+    ) -> NvStatus {
+        status::OK
+    }
+
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
     /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->
     /// `_nv018646rm` / `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.
@@ -557,6 +569,13 @@ pub trait Engine {
     ) -> NvStatus {
         status::OK
     }
+}
+
+/// Complete owner of RM-scheduled runlist entries (`channel::Table`), passed into
+/// internal engine paths (such as CE scrubber setup/teardown) so rebuilding a shared
+/// runlist preserves all RM channels and keeps `on_runlist` / `group.in_use` consistent.
+pub trait RunlistOwner {
+    fn submit_runlist(&self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus;
 }
 
 /// No FIFO side: what the kernel node passes. Every channel-class constructor answers
@@ -3097,4 +3116,10 @@ fn ramfc(parameters: &RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> 
         return status::INVALID_ARGUMENT;
     }
     image::ramfc_words(&memory, parameters, sink)
+}
+
+impl<A: RmAlloc> RunlistOwner for Table<A> {
+    fn submit_runlist(&self, engine: &mut dyn Engine, gpu: u32, runlist: u32) -> NvStatus {
+        Table::submit_runlist(self, engine, gpu, runlist)
+    }
 }

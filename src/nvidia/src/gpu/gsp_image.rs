@@ -16,6 +16,55 @@ use nv_rs_abi::NvStatus;
 pub const EXPECTED_FW_VERSION: &str = "580.178.04";
 /// Expected `.fwversion` string embedded in NVIDIA 620.70.06 GSP-RM ELF containers.
 pub const EXPECTED_FW_VERSION_620: &str = "620.70.06";
+/// Expected `.fwversion` string embedded in NVIDIA 620.73.04 GSP-RM ELF containers.
+pub const EXPECTED_FW_VERSION_620_73: &str = "620.73.04";
+
+/// One GSP-RM firmware release: the `.fwversion` its containers carry and the
+/// `nvidia/<release>/` directory the stock driver loads them from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspFwRelease {
+    V580_178_04,
+    V620_70_06,
+    V620_73_04,
+}
+
+impl GspFwRelease {
+    /// The `.fwversion` string this release's containers carry.
+    pub const fn fw_version(self) -> &'static str {
+        match self {
+            Self::V580_178_04 => EXPECTED_FW_VERSION,
+            Self::V620_70_06 => EXPECTED_FW_VERSION_620,
+            Self::V620_73_04 => EXPECTED_FW_VERSION_620_73,
+        }
+    }
+
+    /// The `nvidia/<release>/` directory this release's containers live in.
+    pub const fn dir(self) -> &'static str {
+        match self {
+            Self::V580_178_04 => "580.178.04",
+            Self::V620_70_06 => "620.70.06",
+            Self::V620_73_04 => "620.73.04",
+        }
+    }
+}
+
+/// The releases a session speaking `abi` may load, preferred first. R620 carries both
+/// 620 patch releases it is defined for: 620.70.06 first, then 620.73.04, which is the
+/// release later 620 installs ship and the only one some workstations have on disk.
+pub const fn releases_for_abi(abi: GspAbiVersion) -> &'static [GspFwRelease] {
+    match abi {
+        GspAbiVersion::R580 => &[GspFwRelease::V580_178_04],
+        GspAbiVersion::R620 => &[GspFwRelease::V620_70_06, GspFwRelease::V620_73_04],
+    }
+}
+
+/// The `.fwversion` strings a container of `abi` may carry.
+pub const fn accepted_fw_versions(abi: GspAbiVersion) -> &'static [&'static str] {
+    match abi {
+        GspAbiVersion::R580 => &[EXPECTED_FW_VERSION],
+        GspAbiVersion::R620 => &[EXPECTED_FW_VERSION_620, EXPECTED_FW_VERSION_620_73],
+    }
+}
 
 /// Returns the expected `.fwversion` string for `abi`.
 pub const fn expected_fw_version(abi: GspAbiVersion) -> &'static str {
@@ -611,6 +660,13 @@ impl<'a> GspFirmware<'a> {
         bytes_eq(&raw[..end], expected.as_bytes())
     }
 
+    /// Whether `.fwversion` is one of `versions` (see [`accepted_fw_versions`]).
+    pub fn validate_version_any(&self, versions: &[&str]) -> bool {
+        versions
+            .iter()
+            .any(|expected| self.validate_version(expected))
+    }
+
     /// Returns the per-chip signature section for `profile` (and optional Confidential Compute mode).
     pub fn signature_for(
         &self,
@@ -920,6 +976,76 @@ mod tests {
         let tu102 = profile_for(0x16, 0x2).unwrap();
         assert_eq!(fw.signature_for(&tu102, false).unwrap(), &[0xa5u8; 64]);
         assert!(fw.signature_for(&tu102, true).is_none());
+    }
+
+    /// Opt-in check against a real container on disk, e.g.
+    /// `NV_RS_GSP_CONTAINER=/lib/firmware/nvidia/620.73.04/gsp_ga10x.bin`. Skipped when unset.
+    #[test]
+    fn real_container_parses_and_sizes() {
+        use super::{accepted_fw_versions, GspAbiVersion};
+        use crate::gpu::gsp_boot::GspRadix3Layout;
+        let Ok(path) = std::env::var("NV_RS_GSP_CONTAINER") else {
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("read container");
+        let fw = GspFirmware::parse(&bytes).expect("parse container");
+        let raw = fw.fwversion().expect("fwversion section");
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let version = core::str::from_utf8(&raw[..end]).expect("utf8 fwversion");
+        assert!(
+            fw.validate_version_any(accepted_fw_versions(GspAbiVersion::R620)),
+            "{version} is not an R620 release"
+        );
+        assert!(
+            !fw.validate_version_any(accepted_fw_versions(GspAbiVersion::R580)),
+            "{version} must not be loadable under R580"
+        );
+        let image = fw.fwimage().expect("fwimage section");
+        let layout = GspRadix3Layout::compute(image.len() as u64).expect("radix3 sizing");
+        std::eprintln!(
+            "{path}: fwversion={version} fwimage={} radix3_total={} sections={}",
+            image.len(),
+            layout.total_bytes(),
+            fw.section_count()
+        );
+    }
+
+    #[test]
+    fn r620_sessions_cover_both_620_patch_releases() {
+        use super::{
+            accepted_fw_versions, firmware_filename_for_abi, firmware_filename_for_release,
+            releases_for_abi, GspAbiVersion, GspFirmwareChipFamily, GspFwRelease,
+            EXPECTED_FW_VERSION_620_73,
+        };
+        assert_eq!(
+            releases_for_abi(GspAbiVersion::R620),
+            &[GspFwRelease::V620_70_06, GspFwRelease::V620_73_04]
+        );
+        assert_eq!(
+            releases_for_abi(GspAbiVersion::R580),
+            &[GspFwRelease::V580_178_04]
+        );
+        assert_eq!(
+            GspFwRelease::V620_73_04.fw_version(),
+            EXPECTED_FW_VERSION_620_73
+        );
+        assert_eq!(GspFwRelease::V620_73_04.dir(), "620.73.04");
+        // A GB20x (RTX 5050) workstation that ships only 620.73.04 still gets a path.
+        assert_eq!(
+            firmware_filename_for_release(GspFirmwareChipFamily::Gb20x, GspFwRelease::V620_73_04),
+            Some("nvidia/620.73.04/gsp_ga10x.bin")
+        );
+        assert_eq!(
+            firmware_filename_for_release(GspFirmwareChipFamily::Tu10x, GspFwRelease::V620_73_04),
+            Some("nvidia/620.73.04/gsp_tu10x.bin")
+        );
+        // The default R620 path stays 620.70.06, so existing installs are unaffected.
+        assert_eq!(
+            firmware_filename_for_abi(GspFirmwareChipFamily::Gb20x, GspAbiVersion::R620),
+            Some("nvidia/620.70.06/gsp_ga10x.bin")
+        );
+        assert!(accepted_fw_versions(GspAbiVersion::R620).contains(&EXPECTED_FW_VERSION_620_73));
+        assert_eq!(accepted_fw_versions(GspAbiVersion::R580), &["580.178.04"]);
     }
 
     #[test]

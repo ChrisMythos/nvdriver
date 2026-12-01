@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT
 /*
  * Standalone GPUDirect RDMA peermem shim for QuixiAI/nvdriver (nvidia_rs_peermem.ko).
  *
@@ -22,13 +22,13 @@ int nv_rs_peermem_acquire_bar1(struct pci_dev *pdev,
         return -EPERM;
     return nv_rs_p2p_get_pages(pdev, bar1_offset, length, out_pt);
 }
-EXPORT_SYMBOL_GPL(nv_rs_peermem_acquire_bar1);
+EXPORT_SYMBOL(nv_rs_peermem_acquire_bar1);
 
 int nv_rs_peermem_release_bar1(struct nv_rs_p2p_page_table *pt)
 {
     return nv_rs_p2p_put_pages(pt);
 }
-EXPORT_SYMBOL_GPL(nv_rs_peermem_release_bar1);
+EXPORT_SYMBOL(nv_rs_peermem_release_bar1);
 
 static int __init nv_rs_peermem_init(void)
 {
@@ -44,5 +44,5 @@ static void __exit nv_rs_peermem_exit(void)
 
 module_init(nv_rs_peermem_init);
 module_exit(nv_rs_peermem_exit);
-MODULE_LICENSE("GPL");
+MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("nvdriver GPUDirect RDMA peermem compatibility module");

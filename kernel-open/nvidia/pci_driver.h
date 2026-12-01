@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 #ifndef NV_RS_PCI_DRIVER_H
 #define NV_RS_PCI_DRIVER_H
 int nv_rs_pci_driver_register(void);

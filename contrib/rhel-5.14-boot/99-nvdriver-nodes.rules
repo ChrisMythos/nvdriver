@@ -1,0 +1,2 @@
+ACTION=="add", KERNEL=="nvidia-rs-rmapi-ctl", RUN+="/usr/bin/touch /run/nvdriver-udev"
+ACTION=="add", KERNEL=="nvidia-rs-rmapi-ctl", RUN+="/bin/systemctl restart --no-block nvdriver-nodes.service"

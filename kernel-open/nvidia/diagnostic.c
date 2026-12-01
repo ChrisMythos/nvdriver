@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT
 /* Native control protocol with opt-in owned PCI/GPU preparation. */
 #include <linux/init.h>
 #include <linux/module.h>

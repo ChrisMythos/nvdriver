@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 #ifdef NV_RS_COPY_HOST_FIXTURE
 #include <stddef.h>
 #include <string.h>

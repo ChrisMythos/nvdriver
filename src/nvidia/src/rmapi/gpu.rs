@@ -281,6 +281,7 @@ pub const CMD_PMGR_PWR_MONITOR_GET_INFO: u32 = 0x2080_a612;
 pub const CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_a613;
 pub const CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
 pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
+pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT: u32 = 0x2080_a61d;
 pub const CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET: u32 = 0x2080_a61f;
 pub const CMD_ECC_GET_AGGREGATE_ERROR_COUNTS: u32 = 0x2080_b400;
 pub const CMD_ECC_GET_DETAILED_ERROR_COUNTS: u32 = 0x2080_b402;
@@ -475,6 +476,7 @@ pub const IMPLEMENTED: [u32; 2077] = [
     CMD_PMGR_PWR_MONITOR_GET_STATUS,
     CMD_PMGR_PWR_POLICY_GET_INFO,
     CMD_PMGR_PWR_POLICY_GET_CONTROL,
+    CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT,
     CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET,
     CMD_ECC_GET_AGGREGATE_ERROR_COUNTS,
     CMD_ECC_GET_DETAILED_ERROR_COUNTS,
@@ -1009,7 +1011,6 @@ pub const IMPLEMENTED: [u32; 2077] = [
     ctrl_ext4::CMD_PMGR_A616,
     ctrl_ext4::CMD_PMGR_A619,
     ctrl_ext4::CMD_PMGR_A61C,
-    ctrl_ext4::CMD_PMGR_A61D,
     ctrl_ext4::CMD_PMGR_A620,
     ctrl_ext4::CMD_PMGR_A621,
     ctrl_ext4::CMD_PMGR_A624,
@@ -2726,6 +2727,11 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
+    /// An Ampere GA10x GPU (GA102..GA107), driven through GSP-RM.
+    pub fn is_ga10x(&self) -> bool {
+        let [architecture, implementation, _] = self.arch();
+        architecture == 0x170 && implementation >= 2
+    }
 }
 
 /// System-wide inputs of the commands above.
@@ -3051,11 +3057,24 @@ fn bus_info_v1_values(
 
 /// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` (`_nv057667rm`, 1028 bytes).
 pub fn fb_info_v2(bars: &PciBars, allocated_vram_bytes: u64, params: &mut [u8]) -> NvStatus {
+    fb_info_v2_with_usable(bars, 0, allocated_vram_bytes, params)
+}
+
+/// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` with explicit hardware-detected VRAM size
+/// (for cards where BAR1 is smaller than total framebuffer size, e.g. PCIe V100-16GB).
+pub fn fb_info_v2_with_usable(
+    bars: &PciBars,
+    usable_vram_bytes: u64,
+    allocated_vram_bytes: u64,
+    params: &mut [u8],
+) -> NvStatus {
     let count = get(params, 0) as usize;
     if count == 0 || count > 128 {
         return status::INVALID_ARGUMENT;
     }
-    let ram_kib = if bars.bar1_size >= (1u64 << 30) {
+    let ram_kib = if usable_vram_bytes >= (1u64 << 30) {
+        (usable_vram_bytes >> 10) as u32
+    } else if bars.bar1_size >= (1u64 << 30) {
         (bars.bar1_size >> 10) as u32
     } else {
         0x200_0000 // 32 GiB in KiB
@@ -4146,6 +4165,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(granted) => granted,
             Err(status) => return status,
         };
+        let scrub_status = self.engine.scrub_video_memory(
+            device.gpu_id,
+            granted.offset,
+            granted.size,
+            &self.classes.channels,
+        );
+        if scrub_status != status::OK {
+            return scrub_status;
+        }
         self.memory_entry(
             object,
             memory::Object {
@@ -5524,17 +5552,26 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PMGR_PWR_POLICY_GET_CONTROL => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control(params)
             }
+            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT => {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get(params)
+            }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get(params)
             }
             CMD_INFOROM_BBX_GET_FLUSH_INFO => NvStatus(0x55),
             CMD_GR_ECC_GET_ERRORS | CMD_FB_ECC_GET_ERRORS => status::OK,
             CMD_FB_INFO_V2 => match &gpu.bars {
-                Some(bars) => fb_info_v2(
-                    bars,
-                    self.classes.memory.video_allocated_bytes(entry.gpu_id),
-                    params,
-                ),
+                Some(bars) => {
+                    let usable_vram = gpu
+                        .video
+                        .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000));
+                    fb_info_v2_with_usable(
+                        bars,
+                        usable_vram,
+                        self.classes.memory.video_allocated_bytes(entry.gpu_id),
+                        params,
+                    )
+                }
                 None => status::NOT_SUPPORTED,
             },
             CMD_GPU_GID_INFO => gpu_gid_info(entry.gpu_id, gpu, params),

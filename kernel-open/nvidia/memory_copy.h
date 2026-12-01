@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 #ifndef NV_RS_MEMORY_COPY_H
 #define NV_RS_MEMORY_COPY_H
 #include <linux/types.h>

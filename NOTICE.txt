@@ -5,4 +5,8 @@ The supported-product metadata license is in licenses/supported-gpus.txt.
 NVIDIA class headers used by the external C oracle retain their original
 copyright notices in the evidence tree. They are not copied into this project.
 The kernel C shim declares GPL licensing. This repository does not contain
-NVIDIA's proprietary RM object, libcuda, or firmware binaries.
+NVIDIA's proprietary RM object, libcuda, or proprietary firmware binaries.
+The Turing GSP-RM boot ucode image in src/nvidia/src/gpu/ucode/ is derived from
+the MIT-licensed open-kernel source at tag 580.178.04 rather than from
+NVIDIA's firmware packages; its copyright and permission notice is in
+licenses/gsp-rm-boot-tu10x-mit.txt and is distributed with the image.

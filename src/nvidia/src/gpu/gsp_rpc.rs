@@ -65,6 +65,20 @@ pub enum GspAbiVersion {
 /// Default GSP-RM ABI for Turing–Blackwell–Rubin (`620.70.06`).
 pub const DEFAULT_GSP_ABI: GspAbiVersion = GspAbiVersion::R620;
 
+impl GspAbiVersion {
+    /// Parses the `gsp_abi` module parameter, which takes only `580` or `620`.
+    ///
+    /// Anything else is rejected rather than coerced: the value selects how bytes
+    /// are framed on the GSP queues, so a typo must not silently switch protocols.
+    pub const fn from_module_param(value: u32) -> Option<Self> {
+        match value {
+            580 => Some(Self::R580),
+            620 => Some(Self::R620),
+            _ => None,
+        }
+    }
+}
+
 /// 620.70.06 MCTP/NVDM framing constants (`mctp_format.h`, `nvdm_format.h`, `message_queue_priv.h`).
 pub const MCTP_MAGIC: u32 = 0x4d43_5450; // "MCTP"
 pub const MCTP_MAGIC_SEEN: u32 = 0x5345_454e; // "SEEN"
@@ -1983,6 +1997,25 @@ mod tests {
         assert!(asm.is_complete());
         assert_eq!(asm.primary_status(), NvStatus::OK);
         assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn gsp_abi_module_param_accepts_580_and_620_only() {
+        assert_eq!(
+            GspAbiVersion::from_module_param(580),
+            Some(GspAbiVersion::R580)
+        );
+        assert_eq!(
+            GspAbiVersion::from_module_param(620),
+            Some(GspAbiVersion::R620)
+        );
+        // Everything that is not 580 used to select R620 silently.
+        assert_eq!(GspAbiVersion::from_module_param(0), None);
+        assert_eq!(GspAbiVersion::from_module_param(1), None);
+        assert_eq!(GspAbiVersion::from_module_param(62_073), None);
+        assert_eq!(GspAbiVersion::from_module_param(u32::MAX), None);
+        // The module default stays 620.70.06 framing.
+        assert_eq!(DEFAULT_GSP_ABI, GspAbiVersion::R620);
     }
 
     #[test]

@@ -28,7 +28,7 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_uvm_fault_poll_stop();
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_os_page_phys(token: u64, page_index: u64, phys: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
 }
 
 static mut UVM_IFACE: UvmInterfaceRegistry = UvmInterfaceRegistry::new(false, false);
@@ -60,16 +60,19 @@ unsafe fn iface_mut() -> &'static mut UvmInterfaceRegistry {
     }
 }
 
-/// Registers a live Tesla V100-SXM2-32GB GPU UUID in the RM↔UVM interface table.
+/// Registers a live GV100 Tesla V100 GPU UUID (16 GiB or 32 GiB) in the RM↔UVM interface table.
 ///
 /// # Safety
 /// Must be called while `nv_rs_rm_api_lock` is already held (e.g., from `activate_runtime`
 /// on `nvidia_rs_rt` while the opener thread holds `nv_rs_rm_api_lock`). Re-acquiring the
 /// lock here would self-deadlock.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn register_live_gv100(
     gpu_id: u32,
     uuid: [u8; 16],
+    pci_device_id: u32,
+    fb_size_bytes: u64,
     pci_dev_cookie: usize,
     bar0_vaddr: usize,
     fault_ring_cpu: usize,

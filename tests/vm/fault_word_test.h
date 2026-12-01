@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 #include "dma_adapter.h"
 struct nv_rs_vm_fault_words {
     struct nv_rs_dma_context *context;

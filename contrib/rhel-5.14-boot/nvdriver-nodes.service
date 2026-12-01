@@ -1,0 +1,12 @@
+[Unit]
+Description=Present nvdriver nodes under NVIDIA-compatible names
+After=systemd-modules-load.service
+ConditionPathExists=/dev/nvidia-rs-rmapi-ctl
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/etc/nvdriver/nodes.sh
+
+[Install]
+WantedBy=multi-user.target

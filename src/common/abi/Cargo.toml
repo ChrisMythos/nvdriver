@@ -2,4 +2,5 @@
 name = "nv-rs-abi"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 rust-version.workspace = true

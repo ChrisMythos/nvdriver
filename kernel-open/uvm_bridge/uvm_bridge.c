@@ -11,6 +11,7 @@
 #include <linux/pci.h>
 #include <linux/string.h>
 #include <linux/types.h>
+#include <linux/version.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 
@@ -1228,21 +1229,21 @@ NV_STATUS nvUvmInterfaceGetExternalAllocPhysAddrs(uvmGpuAddressSpaceHandle vaSpa
 						  NvHandle hDupedMemory,
 						  NvU64 offset,
 						  NvU64 size,
-						  UvmGpuExternalPhysAddrInfo *gpuExternalPhysAddrsInfo)
+						  UvmGpuExternalPhysAddrInfo *gpuExternalPhysAddrInfo)
 {
 	u64 num_written = 0, num_remaining = 0;
 	NV_STATUS st;
 
-	if (!gpuExternalPhysAddrsInfo)
+	if (!gpuExternalPhysAddrInfo)
 		return NV_ERR_INVALID_ARGUMENT;
 	st = nv_rs_uvm_iface_get_external_alloc_phys_addrs(h2u(vaSpace), hDupedMemory, offset, size,
-							   gpuExternalPhysAddrsInfo->mappingPageSize,
-							   gpuExternalPhysAddrsInfo->physAddrBuffer,
-							   gpuExternalPhysAddrsInfo->physAddrBufferSize,
+							   gpuExternalPhysAddrInfo->mappingPageSize,
+							   gpuExternalPhysAddrInfo->physAddrBuffer,
+							   gpuExternalPhysAddrInfo->physAddrBufferSize,
 							   &num_written, &num_remaining);
 	if (st == NV_OK) {
-		gpuExternalPhysAddrsInfo->numWrittenPhysAddrs = num_written;
-		gpuExternalPhysAddrsInfo->numRemainingPhysAddrs = num_remaining;
+		gpuExternalPhysAddrInfo->numWrittenPhysAddrs = num_written;
+		gpuExternalPhysAddrInfo->numRemainingPhysAddrs = num_remaining;
 	}
 	return st;
 }
@@ -1582,6 +1583,18 @@ NV_STATUS nvUvmInterfaceCslLogEncryption(UvmCslContext *uvmCslContext,
 	return nv_rs_uvm_iface_csl_log_encryption(h2u(uvmCslContext->ctx), bufferSize);
 }
 EXPORT_SYMBOL(nvUvmInterfaceCslLogEncryption);
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+/* Stock 580.178.04+ exports nv_vma_start_write() from nvidia.ko when the kernel's
+ * __vma_start_write() is GPL-only (Linux 6.19+/7.0). Both stock nvidia-uvm.ko
+ * and stock nvidia-drm.ko import it. Exported here once so uvm_bridge and
+ * modeset_bridge can stay loaded together without duplicate symbols. */
+void nv_vma_start_write(struct vm_area_struct *vma)
+{
+	vma_start_write(vma);
+}
+EXPORT_SYMBOL(nv_vma_start_write);
+#endif
 
 static void __exit nv_rs_uvm_bridge_exit(void)
 {

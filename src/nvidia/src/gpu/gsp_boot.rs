@@ -793,6 +793,8 @@ impl LibosMemoryRegionInitArgument {
 mod tests {
     extern crate std;
     use super::*;
+    extern crate std;
+    use std::vec;
 
     #[test]
     fn tu102_wpr_layout_matches_nv041392rm_alignments() {
@@ -1785,6 +1787,59 @@ mod tests {
     }
 
     #[test]
+    fn reset_gsp_falcon_matches_kflcn_reset_tu102() {
+        extern crate std;
+        use std::collections::BTreeMap;
+        struct MockIo {
+            regs: BTreeMap<u32, u32>,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl crate::gpu::registers::RegisterIo for MockIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                Ok(self.regs.get(&offset).copied().unwrap_or(0))
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                self.regs.insert(offset, value);
+                self.writes.push((offset, value));
+                Ok(())
+            }
+        }
+
+        // A scrubber that never finishes must fail: the caller frees device-visible buffers
+        // only when this returns Ok.
+        let mut stuck = MockIo {
+            regs: BTreeMap::new(),
+            writes: std::vec::Vec::new(),
+        };
+        stuck.regs.insert(riscv_reg::NV_PGSP_FALCON_ENGINE, 0x2);
+        stuck.regs.insert(
+            riscv_reg::NV_PGSP_FALCON_DMACTL,
+            riscv_reg::FALCON_DMACTL_IMEM_SCRUBBING,
+        );
+        assert_eq!(reset_gsp_falcon(&mut stuck), Err(nv_rs_abi::NvStatus(0x65)));
+
+        // RESET_READY then scrubbers done: exactly two `ENGINE.RESET` writes, assert then
+        // release, with the other bits preserved.
+        let mut io = MockIo {
+            regs: BTreeMap::new(),
+            writes: std::vec::Vec::new(),
+        };
+        io.regs.insert(
+            riscv_reg::NV_PGSP_FALCON_HWCFG2,
+            riscv_reg::FALCON_HWCFG2_RESET_READY,
+        );
+        io.regs.insert(riscv_reg::NV_PGSP_FALCON_ENGINE, 0x2);
+        assert_eq!(reset_gsp_falcon(&mut io), Ok(()));
+        assert_eq!(
+            io.writes,
+            std::vec::Vec::from([
+                (riscv_reg::NV_PGSP_FALCON_ENGINE, 0x3),
+                (riscv_reg::NV_PGSP_FALCON_ENGINE, 0x2),
+            ])
+        );
+    }
+
+    #[test]
     fn libos_log_ring_decode_and_format_match_nv042398_and_nv042399() {
         // 8-qword ring (put + 7 data slots = 64 bytes).
         let mut buf = [0u8; 64];
@@ -1930,8 +1985,18 @@ pub mod riscv_reg {
     pub const BCR_CTRL_RISCV_BRFETCH: u32 = 0x0000_0111;
     /// `NV_PRISCV_RISCV_CPUCTL` start bit (`STARTCPU=1`).
     pub const RISCV_CPUCTL_STARTCPU: u32 = 0x0000_0001;
-    /// `NV_PGSP_FALCON_HWCFG2` bit 13 (`RISCV_BR_PRIV_LOCKDOWN` / `MEM_SCRUBBING`, `_nv013979rm`).
-    pub const FALCON_HWCFG2_MEM_SCRUBBING: u32 = 1 << 13;
+    pub const NV_PGSP_FALCON_DMACTL: u32 = 0x0011_010c;
+
+    /// `NV_PGSP_FALCON_HWCFG2` bit 13: `RISCV_BR_PRIV_LOCKDOWN`, which `_nv013979rm` tests
+    /// to decide the BCR boot finished. Published `dev_falcon_v4.h` puts `MEM_SCRUBBING` at
+    /// 12:12, so this bit is *not* a scrub status; the reset path polls `DMACTL` for that.
+    pub const FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN: u32 = 1 << 13;
+    /// `NV_PGSP_FALCON_HWCFG2` bit 31: `RESET_READY`, the pre-reset handshake.
+    pub const FALCON_HWCFG2_RESET_READY: u32 = 1 << 31;
+    /// `NV_PGSP_FALCON_DMACTL` bit 1: DMEM scrubbing still running while set.
+    pub const FALCON_DMACTL_DMEM_SCRUBBING: u32 = 1 << 1;
+    /// `NV_PGSP_FALCON_DMACTL` bit 2: IMEM scrubbing still running while set.
+    pub const FALCON_DMACTL_IMEM_SCRUBBING: u32 = 1 << 2;
 
     /// WPR2 & FRTS verification registers (`_nv041253rm` `[A]`).
     pub const NV_PBUS_VBIOS_SCRATCH_FRTS_ERR: u32 = 0x0000_1438;
@@ -1986,8 +2051,48 @@ pub struct GspRiscvBootstrapArgs {
     pub cc_scratch_val: u32,
 }
 
-/// Resets GSP Falcon/RISC-V engine via `NV_PGSP_FALCON_ENGINE` (`0x1103c0` bit 0),
-/// matching `_nv041420rm` (`kgspResetHw_TU102` `[A]`).
+/// Upper bound on the pre-reset handshake poll: `PRE_RESET_TIMEOUT_US` in
+/// `kernel_falcon_ga102.c`. Each iteration is one MMIO read of `HWCFG2`.
+const GSP_PRE_RESET_POLL_ITERS: u32 = 150;
+/// `FLCN_RESET_PROPAGATION_DELAY_COUNT` (`falcon_common.h`): read cycles the reset signal
+/// needs to propagate after each `ENGINE.RESET` write.
+const GSP_RESET_PROPAGATION_DELAY_READS: u32 = 10;
+/// Upper bound on the post-reset scrubber poll, matching the boot/RPC poll budget used by
+/// this driver.
+const GSP_RESET_SCRUB_POLL_ITERS: u32 = 100_000;
+/// `NV_ERR_TIMEOUT`.
+const NV_ERR_TIMEOUT: nv_rs_abi::NvStatus = nv_rs_abi::NvStatus(0x65);
+
+/// Whether [`reset_gsp_falcon`] is the reference sequence for `family`.
+///
+/// `kflcnReset_HAL` selects `kflcnReset_TU102` for every silicon chip, but its inner
+/// `kflcnResetHw` is virtual and implemented per family: `kgspResetHw_TU102` (Turing,
+/// Ampere, Ada) toggles `ENGINE.RESET` with propagation reads, while `kgspResetHw_GH100`
+/// and `kgspResetHw_GB100` also poll `ENGINE.RESET_STATUS` for ASSERTED and then
+/// DEASSERTED. Only the Turing sequence is implemented here, so a caller must treat any
+/// other family as "engine state unknown" and keep its GSP-visible buffers allocated
+/// rather than freeing them on a reset that does not prove the engine stopped.
+pub const fn reset_gsp_falcon_applies_to(family: super::chip_arch::ArchFamily) -> bool {
+    matches!(family, super::chip_arch::ArchFamily::Turing)
+}
+
+/// Resets and quiesces the GSP Falcon/RISC-V engine exactly as `kflcnReset_TU102` does —
+/// the primitive `kgspTeardown_TU102` reaches through `kflcnReset_HAL`, and the reason the
+/// reference can hand these buffers back to the allocator afterwards:
+///
+/// 1. `kflcnPreResetWait_GA102`: poll `HWCFG2[31]` (`RESET_READY`) for up to
+///    `PRE_RESET_TIMEOUT_US` (150 us) before asserting reset. The reference keeps going
+///    even when the bit never sets (bug 3419321), so a timeout here is not an error.
+/// 2. `kgspResetHw_TU102`: `ENGINE[0] = 1`, `FLCN_RESET_PROPAGATION_DELAY_COUNT` (10) read
+///    cycles, `ENGINE[0] = 0`, 10 more read cycles.
+/// 3. `kflcnWaitForResetToFinish_TU102`: poll `DMACTL[2:1]` until the IMEM and DMEM scrubbers
+///    both report done, returning `NV_ERR_TIMEOUT` otherwise. This is what proves the core
+///    is no longer issuing memory traffic, so a caller may free device-visible buffers only
+///    after this returns `Ok`.
+///
+/// `kflcnReset_TU102` finishes by writing `NV_PFALCON_FALCON_RM` (`0x110084`) with `chipId0`.
+/// That register is consumed by the FWSEC-SB and Booter Unload ucodes that follow teardown,
+/// which this driver does not execute, so it is deliberately not written here.
 pub fn reset_gsp_falcon(
     io: &mut impl super::registers::RegisterIo,
 ) -> Result<(), nv_rs_abi::NvStatus> {
@@ -2008,7 +2113,21 @@ fn reset_ga102_engine(
     for _ in 0..10 {
         let _ = io.read32(engine)?;
     }
-    Ok(())
+
+    for _ in 0..GSP_RESET_SCRUB_POLL_ITERS {
+        let dmactl = io.read32(riscv_reg::NV_PGSP_FALCON_DMACTL)?;
+        // A card that has fallen off the bus reads all ones; stop instead of spinning the
+        // full poll budget on a register that cannot change.
+        if dmactl == u32::MAX {
+            break;
+        }
+        let scrubbing =
+            riscv_reg::FALCON_DMACTL_DMEM_SCRUBBING | riscv_reg::FALCON_DMACTL_IMEM_SCRUBBING;
+        if dmactl & scrubbing == 0 {
+            return Ok(());
+        }
+    }
+    Err(NV_ERR_TIMEOUT)
 }
 
 fn reset_ga102_falcon(
@@ -2835,7 +2954,7 @@ pub fn poll_gh100_bcr_boot_done(
     let mb0 = io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX0)?;
     if mb0 == 0 {
         let hwcfg2 = io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)?;
-        return Ok((hwcfg2 & riscv_reg::FALCON_HWCFG2_MEM_SCRUBBING) == 0);
+        return Ok((hwcfg2 & riscv_reg::FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN) == 0);
     }
     if mb0 == (wpr_meta_dma as u32) {
         let mb1 = io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX1)?;

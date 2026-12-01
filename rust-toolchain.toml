@@ -1,5 +1,5 @@
 [toolchain]
-channel = "1.100.0"  # Default stable toolchain; for CONFIG_X86_KERNEL_IBT=y kernels build with RUSTUP_TOOLCHAIN=nightly-2026-11-29 (needed for -Z cf-protection=branch). See docs/KERNEL_COMPAT.md.
+channel = "1.100.0"  # Stable toolchain; utils.mk exports RUSTC_BOOTSTRAP=1 automatically for -Z cf-protection=branch on CONFIG_X86_KERNEL_IBT=y kernels. See docs/KERNEL_COMPAT.md.
 profile = "minimal"
 components = ["rustfmt", "clippy"]
 targets = ["x86_64-unknown-none"]

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: MIT */
 #ifndef NV_RS_FILE_CLEANUP_H
 #define NV_RS_FILE_CLEANUP_H
 /* Retained final-fput cleanup. Successful close destroys its complete context;
