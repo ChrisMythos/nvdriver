@@ -5,6 +5,7 @@ These rules apply to every agent and subagent working in this directory. Put the
 ## Docs pointer map
 
 - `docs/KERNEL_COMPAT.md` — kernel-version compat guards (read when a `kernel-open` build breaks on a removed kernel symbol or before adding a version guard).
+- `docs/FIRMWARE.md` — which GSP/Ada boot firmware versions each ABI loads, where they live, and how to change them (read before touching firmware paths or `rm_api`/`gsp_abi`).
 - `docs/PARITY_AND_UNLOCKS.md` — parity/unlock status vs stock 580.178.04 (read before claiming any parity).
 
 ---

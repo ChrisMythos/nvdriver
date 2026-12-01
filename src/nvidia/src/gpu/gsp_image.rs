@@ -656,6 +656,25 @@ mod tests {
     use std::vec::Vec;
 
     #[test]
+    fn r620_firmware_paths_stay_in_the_validated_version_directory() {
+        let dir = std::format!("nvidia/{}/", EXPECTED_FW_VERSION_620);
+        let families = [
+            GspFirmwareChipFamily::Tu10x,
+            GspFirmwareChipFamily::Ga10x,
+            GspFirmwareChipFamily::Ad10x,
+            GspFirmwareChipFamily::Gb20x,
+        ];
+        for family in families {
+            let path = firmware_filename_for_abi(family, GspAbiVersion::R620).unwrap();
+            let cstr = firmware_filename_cstr_for_abi(family, GspAbiVersion::R620).unwrap();
+            assert!(path.starts_with(&dir), "{path}");
+            assert_eq!(&cstr[..cstr.len() - 1], path.as_bytes());
+            let ucodes = r620_bindata_filename(family).unwrap();
+            assert!(ucodes.starts_with(dir.as_bytes()));
+        }
+    }
+
+    #[test]
     fn ada_boot_descriptor_validates_the_production_image_ranges() {
         let mut raw = [0; 84];
         let fields: [u32; 21] = [
