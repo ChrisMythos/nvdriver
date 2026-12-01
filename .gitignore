@@ -32,3 +32,5 @@ __pycache__/
 captures/.build/
 captures/ours/
 reports/emergency-*/
+reports/vm-rust-object-validation.json
+captures/stock/
