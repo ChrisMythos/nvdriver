@@ -1,16 +1,21 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: MIT
 /* Character-device adapter for /dev/nvidia-rs-uvm. User memory is copied here;
  * all UVM ioctl and VA-space rules live in Rust (src/nvidia/src/uvm). */
+#include <linux/device.h>
+#include <linux/dma-mapping.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/dma-mapping.h>
+#include <linux/hashtable.h>
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #ifdef CONFIG_COMPAT
@@ -40,6 +45,11 @@ extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *repla
                                                u64 *cancelled_va_out);
 
 static DEFINE_MUTEX(nv_rs_uvm_lock);
+/* rmapi_node.c's lock, taken after nv_rs_uvm_lock where GPU state changes: UVM calls reach the RM objects of a GPU
+ * run by GSP-RM (src/nvidia/kernel/gsp_route.rs) and GSP-RM's RPC channel, which the RM API node uses under its lock */
+void nv_rs_rmapi_node_lock(void);
+int nv_rs_rmapi_node_trylock(void);
+void nv_rs_rmapi_node_unlock(void);
 static atomic_t nv_rs_uvm_fault_poll_active = ATOMIC_INIT(0);
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_uvm_fault_work, nv_rs_uvm_fault_work_fn);
@@ -47,56 +57,17 @@ static const struct file_operations nv_rs_uvm_fops;
 
 /* Coherent zeroed 4 KiB sysmem page helpers for the 5-level GV100 GPU page-table tree
  * and UVM semaphore pools, plus 16 KiB contiguous ring for GV100 replayable faults. */
+void *nv_rs_uvm_dev_get(u32 gpu_id);
+void nv_rs_uvm_dev_put(void *dev_ptr);
+int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out);
+void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr);
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out);
 void nv_rs_uvm_free_pt_page(void *cpu_ptr);
-void *nv_rs_uvm_dev_get(u32 gpu_id)
-{
-    struct device *dev = nv_rs_rmapi_gpu_device_get(gpu_id);
-    if (dev)
-        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
-    return dev;
-}
-void nv_rs_uvm_dev_put(void *dev_ptr)
-{
-    if (dev_ptr)
-        put_device(dev_ptr);
-}
-int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out)
-{
-    struct device *dev = dev_ptr;
-    dma_addr_t dma = 0;
-    void *cpu;
-
-    if (!dma_out || !cpu_out)
-        return -EINVAL;
-    if (!dev)
-        return nv_rs_uvm_alloc_pt_page(dma_out, cpu_out);
-    cpu = dma_alloc_coherent(dev, PAGE_SIZE, &dma, GFP_KERNEL);
-    if (!cpu)
-        return -ENOMEM;
-    memset(cpu, 0, PAGE_SIZE);
-    *dma_out = (u64)dma;
-    *cpu_out = cpu;
-    return 0;
-}
-void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
-{
-    if (!cpu_ptr)
-        return;
-    if (dev_ptr)
-        dma_free_coherent(dev_ptr, PAGE_SIZE, cpu_ptr, (dma_addr_t)dma_addr);
-    else
-        free_page((unsigned long)cpu_ptr);
-}
-void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
-{
-    /* Current PT pages are allocated coherently and owned by their page-tree;
-     * there are no retained, lazily DMA-mapped shared pages to detach. */
-    (void)dev;
-}
-int nv_rs_uvm_alloc_fault_ring(u64 *phys_out, void **cpu_out, u32 *entries_out);
-void nv_rs_uvm_free_fault_ring(void *cpu_ptr);
+int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
+                               void **dev_out, u32 *entries_out);
+void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr);
 u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr);
+u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
 void nv_rs_uvm_fault_poll_start(void);
 void nv_rs_uvm_fault_poll_stop(void);
 void nv_rs_uvm_write64(void *cpu_ptr, u32 offset, u64 val);
@@ -117,10 +88,14 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
     if (!atomic_read(&nv_rs_uvm_fault_poll_active))
         return;
     if (mutex_trylock(&nv_rs_uvm_lock)) {
-        raw = nv_rs_uvm_service_replayable_faults(&mapped, &replays,
-                                                  &cancelled_gpu_id,
-                                                  &cancelled_inst_ptr,
-                                                  &cancelled_va);
+        /* only tried: the RM API side may stop this worker while it holds the lock */
+        if (nv_rs_rmapi_node_trylock()) {
+            raw = nv_rs_uvm_service_replayable_faults(&mapped, &replays,
+                                                      &cancelled_gpu_id,
+                                                      &cancelled_inst_ptr,
+                                                      &cancelled_va);
+            nv_rs_rmapi_node_unlock();
+        }
         mutex_unlock(&nv_rs_uvm_lock);
         if (raw > 0) {
             pr_info("nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=%u replays=%u\n",
@@ -147,25 +122,112 @@ void nv_rs_uvm_fault_poll_stop(void)
     cancel_delayed_work_sync(&nv_rs_uvm_fault_work);
 }
 
-int nv_rs_uvm_alloc_fault_ring(u64 *phys_out, void **cpu_out, u32 *entries_out)
+struct nv_rs_uvm_cpu_dma_entry {
+    struct hlist_node node;
+    void *cpu_ptr;
+    struct page *page;
+    u32 gpu_id;
+    struct device *dev;
+    dma_addr_t dma;
+};
+
+static DEFINE_HASHTABLE(nv_rs_uvm_cpu_dma_ht, 10);
+static DEFINE_SPINLOCK(nv_rs_uvm_cpu_dma_lock);
+
+void *nv_rs_uvm_dev_get(u32 gpu_id)
 {
-    struct page *p;
-    if (!phys_out || !cpu_out || !entries_out)
+    struct device *dev = nv_rs_rmapi_gpu_device_get(gpu_id);
+    if (dev)
+        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, 47);
+    return dev;
+}
+
+void nv_rs_uvm_dev_put(void *dev_ptr)
+{
+    if (dev_ptr)
+        put_device(dev_ptr);
+}
+
+int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out)
+{
+    struct device *dev = dev_ptr;
+    dma_addr_t dma = 0;
+    void *cpu;
+
+    if (!dma_out || !cpu_out)
         return -EINVAL;
+    if (dev) {
+        cpu = dma_alloc_coherent(dev, PAGE_SIZE, &dma, GFP_KERNEL);
+        if (!cpu)
+            return -ENOMEM;
+        memset(cpu, 0, PAGE_SIZE);
+        *dma_out = (u64)dma;
+        *cpu_out = cpu;
+        return 0;
+    }
+    return nv_rs_uvm_alloc_pt_page(dma_out, cpu_out);
+}
+
+void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
+{
+    struct device *dev = dev_ptr;
+    if (!cpu_ptr)
+        return;
+    if (dev)
+        dma_free_coherent(dev, PAGE_SIZE, cpu_ptr, (dma_addr_t)dma_addr);
+    else
+        free_page((unsigned long)cpu_ptr);
+}
+
+int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
+                               void **dev_out, u32 *entries_out)
+{
+    struct device *dev;
+    dma_addr_t dma = 0;
+    void *cpu;
+    struct page *p;
+
+    if (!dma_out || !cpu_out || !dev_out || !entries_out)
+        return -EINVAL;
+    dev = nv_rs_uvm_dev_get(gpu_id);
+    if (dev) {
+        cpu = dma_alloc_coherent(dev, 4 * PAGE_SIZE, &dma, GFP_KERNEL);
+        if (!cpu) {
+            put_device(dev);
+            return -ENOMEM;
+        }
+        memset(cpu, 0, 4 * PAGE_SIZE);
+        *dma_out = (u64)dma;
+        *cpu_out = cpu;
+        *dev_out = dev;
+        *entries_out = (4 * PAGE_SIZE) / 32;
+        return 0;
+    }
     /* Order 2 = 4 pages = 16 KiB = 512 x 32-byte NVC369_BUF_ENTRY slots. */
     p = alloc_pages(GFP_KERNEL | __GFP_ZERO, 2);
     if (!p)
         return -ENOMEM;
-    *phys_out = (u64)PFN_PHYS(page_to_pfn(p));
+    *dma_out = (u64)PFN_PHYS(page_to_pfn(p));
     *cpu_out = page_address(p);
+    *dev_out = NULL;
     *entries_out = (4 * PAGE_SIZE) / 32;
     return 0;
 }
 
-void nv_rs_uvm_free_fault_ring(void *cpu_ptr)
+void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
 {
-    if (cpu_ptr)
+    struct device *dev = dev_ptr;
+    if (!cpu_ptr) {
+        if (dev)
+            put_device(dev);
+        return;
+    }
+    if (dev) {
+        dma_free_coherent(dev, 4 * PAGE_SIZE, cpu_ptr, (dma_addr_t)dma_addr);
+        put_device(dev);
+    } else {
         __free_pages(virt_to_page(cpu_ptr), 2);
+    }
 }
 
 u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr)
@@ -173,6 +235,124 @@ u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr)
     if (!cpu_ptr)
         return 0;
     return (u64)PFN_PHYS(page_to_pfn(virt_to_page(cpu_ptr)));
+}
+
+u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
+{
+    unsigned long flags;
+    struct nv_rs_uvm_cpu_dma_entry *e, *fresh;
+    struct device *dev;
+    struct page *page;
+    dma_addr_t dma;
+    u64 key;
+
+    if (!cpu_ptr)
+        return 0;
+    key = (u64)(unsigned long)cpu_ptr;
+
+    spin_lock_irqsave(&nv_rs_uvm_cpu_dma_lock, flags);
+    hash_for_each_possible(nv_rs_uvm_cpu_dma_ht, e, node, key) {
+        if (e->cpu_ptr == cpu_ptr && e->gpu_id == gpu_id) {
+            dma = e->dma;
+            spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
+            return (u64)dma;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
+
+    page = virt_to_page(cpu_ptr);
+    dev = nv_rs_uvm_dev_get(gpu_id);
+    if (!dev)
+        return (u64)PFN_PHYS(page_to_pfn(page));
+    /* Hold a page reference across the lifetime of the DMA mapping so concurrent
+     * page release cannot reuse the page before dma_unmap_page() completes. */
+    get_page(page);
+    dma = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+    if (dma_mapping_error(dev, dma)) {
+        put_page(page);
+        put_device(dev);
+        return 0;
+    }
+    fresh = kmalloc(sizeof(*fresh), GFP_KERNEL);
+    if (!fresh) {
+        dma_unmap_page(dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        put_page(page);
+        put_device(dev);
+        return 0;
+    }
+    fresh->cpu_ptr = cpu_ptr;
+    fresh->page = page;
+    fresh->gpu_id = gpu_id;
+    fresh->dev = dev;
+    fresh->dma = dma;
+
+    spin_lock_irqsave(&nv_rs_uvm_cpu_dma_lock, flags);
+    hash_for_each_possible(nv_rs_uvm_cpu_dma_ht, e, node, key) {
+        if (e->cpu_ptr == cpu_ptr && e->gpu_id == gpu_id) {
+            dma_addr_t existing = e->dma;
+            spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
+            dma_unmap_page(dev, dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+            put_page(page);
+            put_device(dev);
+            kfree(fresh);
+            return (u64)existing;
+        }
+    }
+    hash_add(nv_rs_uvm_cpu_dma_ht, &fresh->node, key);
+    spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
+    return (u64)dma;
+}
+
+static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
+{
+    unsigned long flags;
+    struct nv_rs_uvm_cpu_dma_entry *e;
+    struct hlist_node *tmp;
+    HLIST_HEAD(dead);
+    u64 key = (u64)(unsigned long)cpu_ptr;
+
+    spin_lock_irqsave(&nv_rs_uvm_cpu_dma_lock, flags);
+    hash_for_each_possible_safe(nv_rs_uvm_cpu_dma_ht, e, tmp, node, key) {
+        if (e->cpu_ptr == cpu_ptr) {
+            hash_del(&e->node);
+            hlist_add_head(&e->node, &dead);
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
+
+    hlist_for_each_entry_safe(e, tmp, &dead, node) {
+        dma_unmap_page(e->dev, e->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        put_page(e->page);
+        put_device(e->dev);
+        kfree(e);
+    }
+}
+
+void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+{
+    unsigned long flags;
+    struct nv_rs_uvm_cpu_dma_entry *e;
+    struct hlist_node *tmp;
+    HLIST_HEAD(dead);
+    unsigned int bkt;
+
+    if (!dev)
+        return;
+    spin_lock_irqsave(&nv_rs_uvm_cpu_dma_lock, flags);
+    hash_for_each_safe(nv_rs_uvm_cpu_dma_ht, bkt, tmp, e, node) {
+        if (e->dev == dev) {
+            hash_del(&e->node);
+            hlist_add_head(&e->node, &dead);
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
+
+    hlist_for_each_entry_safe(e, tmp, &dead, node) {
+        dma_unmap_page(e->dev, e->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        put_page(e->page);
+        put_device(e->dev);
+        kfree(e);
+    }
 }
 
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val)
@@ -208,8 +388,10 @@ int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out)
 
 void nv_rs_uvm_free_pt_page(void *cpu_ptr)
 {
-    if (cpu_ptr)
-        free_page((unsigned long)cpu_ptr);
+    if (!cpu_ptr)
+        return;
+    nv_rs_uvm_unmap_cpu_dma(cpu_ptr);
+    free_page((unsigned long)cpu_ptr);
 }
 
 void nv_rs_uvm_write64(void *cpu_ptr, u32 offset, u64 val)
@@ -265,7 +447,9 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     if (!handle)
         return 0;
     mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_rmapi_node_lock();
     nv_rs_uvm_file_release(handle->state);
+    nv_rs_rmapi_node_unlock();
     mutex_unlock(&nv_rs_uvm_lock);
     kvfree(handle->state);
     kfree(handle);
@@ -312,7 +496,9 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         kvfree(buf);
         return -ERESTARTSYS;
     }
+    nv_rs_rmapi_node_lock();
     rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other);
+    nv_rs_rmapi_node_unlock();
     if (nv_rs_runtime_engines()) {
         size_t status_off = 0;
         u32 rm_st = 0;
@@ -371,7 +557,7 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
         return -EBADFD;
     shared_rw = (vma->vm_flags & (VM_SHARED | VM_READ | VM_WRITE)) ==
                 (VM_SHARED | VM_READ | VM_WRITE);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+#if defined(RHEL_RELEASE_CODE) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
     vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY);
 #else
     vma->vm_flags |= VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTCOPY;

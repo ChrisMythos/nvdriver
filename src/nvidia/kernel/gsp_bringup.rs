@@ -3986,6 +3986,11 @@ impl GspSessionPool {
             .any(|s| s.active && (gpu_id == 0 || s.gpu_id == gpu_id))
     }
 
+    /// Exact lookup: unlike [`Self::has_active`], `0` is a real GPU id and not a wildcard.
+    fn has_session(&self, gpu_id: u32) -> bool {
+        self.sessions.iter().any(|s| s.active && s.gpu_id == gpu_id)
+    }
+
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn install(
@@ -4029,6 +4034,13 @@ static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
 /// Returns `true` if `gpu_id` (or any GPU when `gpu_id == 0`) has an active live GSP-RM RPC session.
 pub fn has_active_session(gpu_id: u32) -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_active(gpu_id) }
+}
+
+/// Returns `true` if `gpu_id` (exact match, `0` included) has an active live GSP-RM
+/// session. `nv_rs_gpu_first_open` uses it to reuse a session instead of booting GSP a
+/// second time for a GPU that already owns one.
+pub fn has_session_for(gpu_id: u32) -> bool {
+    unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_session(gpu_id) }
 }
 
 /// Returns `true` if any Turing–Blackwell GPU has an active live GSP-RM RPC session.
@@ -4281,6 +4293,14 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     if level == 0 {
         return Err(-95);
     }
+    // GA10x boots through FWSEC-FRTS, Booter and the RISC-V bootloader, and talks to GSP-RM through its shared-memory
+    // queues (ga10x_gsp.rs); the GPU is run by GSP-RM with the kernel-side RM in ga10x*.rs and gsp_route.rs.
+    // `ga10x_gsp=0` leaves GA10x to the path below.
+    #[cfg(not(nv_rs_edu_guest))]
+    if fw_family == GspFirmwareChipFamily::Ga10x && crate::ga10x::gsp_enabled() {
+        return crate::ga10x::open(pci, level);
+    }
+
     let abi = gsp_abi();
     #[cfg(not(nv_rs_edu_guest))]
     let runtime_requested = abi == GspAbiVersion::R620
@@ -4304,6 +4324,13 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             Err(-2) => {}
             Err(error) => return Err(error),
         }
+    }
+    // A live session already owns this GPU's GSP, so a second open of the node must reuse
+    // it. Booting again would hand GSP a second set of payload addresses, and
+    // `GspSessionPool::install` would then tear down (reset included) the session it had
+    // just created, publishing a session whose engine is stopped.
+    if level >= 9 && has_session_for(unsafe { nv_rs_pci_gpu_id(pci) }) {
+        return Ok(());
     }
     unsafe {
         nv_rs_bringup_note(pci, NOTE_GSP_FAMILY, fw_family as u32);

@@ -65,6 +65,18 @@ mod bar1_bringup;
 mod fifo_bringup;
 mod gr_bringup;
 mod gsp_bringup;
+#[cfg(not(nv_rs_edu_guest))]
+mod ga10x;
+#[cfg(not(nv_rs_edu_guest))]
+mod ga10x_events;
+#[cfg(not(nv_rs_edu_guest))]
+mod ga10x_gsp;
+#[cfg(not(nv_rs_edu_guest))]
+mod ga10x_mem;
+#[cfg(not(nv_rs_edu_guest))]
+mod ga10x_objects;
+#[cfg(not(nv_rs_edu_guest))]
+mod gsp_route;
 mod kernel_vec;
 mod nvdec_bringup;
 mod pmu_bringup;

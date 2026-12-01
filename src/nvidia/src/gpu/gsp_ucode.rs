@@ -41,11 +41,30 @@ const TU10X: GspBootUcode = GspBootUcode {
     version: 4,
 };
 
+/// GA102..GA107: `g_bindata_kgspGetBinArchiveGspRmBoot_GA102.c` at tag 580.178.04 (MIT, the notice in
+/// `licenses/gsp-rm-boot-ga102-mit.txt`), 24576 bytes; `RM_RISCV_UCODE_DESC` version 5 with the monitor code at
+/// 0x1800, its data at 0x800 and the manifest at 0. Booted through Booter Load on SEC2 (`kernel/ga10x_gsp.rs`).
+const GA10X: GspBootUcode = GspBootUcode {
+    image: include_bytes!("ucode/gsp_rm_boot_ga102.bin"),
+    code_offset: 0x1800,
+    data_offset: 0x800,
+    manifest_offset: 0,
+    version: 5,
+};
+
+/// GA102 Booter Load / Unload (SEC2 heavy-secure ucode), as `nvfw_bin_hdr` + `nvfw_hs_header_v2` +
+/// `nvfw_hs_load_header_v2` with the production signatures: `g_bindata_kgspGetBinArchiveBooter{Load,Unload}Ucode_GA102.c`
+/// at tag 580.178.04 (MIT, `licenses/gsp-rm-boot-ga102-mit.txt`), in the layout nouveau and linux-firmware use.
+/// Parsed by `ga10x_gsp::parse_booter`.
+pub const BOOTER_LOAD_GA102: &[u8] = include_bytes!("ucode/booter_load_ga102.bin");
+pub const BOOTER_UNLOAD_GA102: &[u8] = include_bytes!("ucode/booter_unload_ga102.bin");
+
 /// Returns the bootloader ucode for a firmware family, or `None` when this tree does
 /// not carry that family's image yet.
 pub const fn bootloader_for(family: GspFirmwareChipFamily) -> Option<GspBootUcode> {
     match family {
         GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x => Some(TU10X),
+        GspFirmwareChipFamily::Ga10x => Some(GA10X),
         _ => None,
     }
 }
@@ -69,10 +88,19 @@ mod tests {
     }
 
     #[test]
+    fn ga102_bootloader_matches_580_bindata() {
+        let u = bootloader_for(GspFirmwareChipFamily::Ga10x).unwrap();
+        assert_eq!(u.image.len(), 24576);
+        assert_eq!(
+            (u.version, u.code_offset, u.data_offset, u.manifest_offset),
+            (5, 0x1800, 0x800, 0)
+        );
+    }
+
+    #[test]
     fn families_without_a_bundled_image_are_reported_unsupported() {
         for f in [
             GspFirmwareChipFamily::Ga100,
-            GspFirmwareChipFamily::Ga10x,
             GspFirmwareChipFamily::Ad10x,
             GspFirmwareChipFamily::Gh100,
             GspFirmwareChipFamily::Gb10x,

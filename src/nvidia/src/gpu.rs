@@ -63,6 +63,7 @@ pub mod firmware_pack;
 pub mod firmware_signature;
 pub mod firmware_unpack;
 pub mod fwsec_vbios;
+pub mod ga10x_gsp;
 pub mod gmmu_fault_buffer_size;
 pub mod gr_fecs_start;
 pub mod gr_golden;
