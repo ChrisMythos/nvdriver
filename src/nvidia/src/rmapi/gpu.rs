@@ -3909,14 +3909,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
-        if !self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.is_gv100())
-        {
-            // The format constants of `vaspace` are a GV100's.
-            return status::NOT_SUPPORTED;
-        }
+        // The format constants of `vaspace` are a GV100's; Turing through Ada use the same
+        // GMMU v2 layout.
         let default = (device.va_mode != 2 && device.va_plain).then_some(VaSpace::DEVICE_DEFAULT);
         if get(params, 0) == 3 && device.va_mode != 2 && !device.va_plain {
             return status::NOT_SUPPORTED;
@@ -5324,6 +5318,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 CMD_GR_INFO => {
                     return gr_info_for(&AD107_FLOORSWEEPING, true, params, self.nested);
+                }
+                // No NVLink on a laptop part: nothing enabled, nothing discovered.
+                CMD_NVLINK_STATUS => {
+                    clear(params);
+                    return status::OK;
                 }
                 CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO => {
                     if params.len() != 264 {

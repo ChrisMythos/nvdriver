@@ -1066,7 +1066,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let r620_gpu_name = request.cmd == crate::rmapi::gpu::CMD_GPU_NAME_STRING
             && request.params_size == crate::rmapi::gpu::R620_GPU_NAME_PARAMS_SIZE;
         // Parameter structures that grew between 580 and 620; GSP-RM validates them.
-        let r620_resized = matches!(request.cmd, 0x2080_012f | 0x2081_0108 | 0x2080_0102 | 0x2080_121b | 0x2080_019f);
+        let r620_resized = matches!(request.cmd, 0x2080_012f | 0x2081_0108 | 0x2080_0102 | 0x2080_121b | 0x2080_019f | 0x2080_3002);
         if (!r620_gpu_name
             && !r620_resized
             && control_info(request.cmd)
