@@ -264,9 +264,8 @@ int nv_rs_dma_read(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing
     mutex_lock(&ctx->lock); s = lookup(ctx, b);
     if (!s || end > s->bytes) { mutex_unlock(&ctx->lock); return -EINVAL; }
     if (bytes) {
-#if defined(CONFIG_ARM64) && !defined(NV_RS_DMA_HOST_FIXTURE)
-        dma_sync_single_for_cpu(ctx->device, s->dma + offset, (size_t)bytes, DMA_FROM_DEVICE);
-#endif
+        /* Coherent DMA allocations are already mapped non-cacheable/coherent on
+         * non-coherent ARM64; only memory barriers are valid (never dma_sync_single_*). */
         dma_rmb();
         memcpy(destination, (char *)s->cpu + offset, (size_t)bytes);
     }
@@ -284,9 +283,6 @@ int nv_rs_dma_write(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backin
     if (bytes) {
         memcpy((char *)s->cpu + offset, source, (size_t)bytes);
         dma_wmb();
-#if defined(CONFIG_ARM64) && !defined(NV_RS_DMA_HOST_FIXTURE)
-        dma_sync_single_for_device(ctx->device, s->dma + offset, (size_t)bytes, DMA_TO_DEVICE);
-#endif
     }
     mutex_unlock(&ctx->lock); return 0;
 }
@@ -324,11 +320,8 @@ int nv_rs_dma_flush_sysmem(struct nv_rs_dma_context *ctx, const struct nv_rs_dma
     if (!ctx) return -EINVAL;
     mutex_lock(&ctx->lock); s = lookup(ctx, b);
     if (!s || !s->mapped) { mutex_unlock(&ctx->lock); return -EINVAL; }
-    /* Exact580 SYSTEM_MEMORY kbusFlushSingle path: full CPU fence, plus explicit
-     * cache clean on non-coherent ARM64 SBCs (e.g. RK3588). */
+    /* Exact580 SYSTEM_MEMORY kbusFlushSingle path: full CPU fence. Coherent DMA
+     * allocations are already non-cacheable/coherent on ARM64. */
     mb();
-#if defined(CONFIG_ARM64) && !defined(NV_RS_DMA_HOST_FIXTURE)
-    dma_sync_single_for_device(ctx->device, s->dma, (size_t)s->bytes, DMA_BIDIRECTIONAL);
-#endif
     mutex_unlock(&ctx->lock); return 0;
 }

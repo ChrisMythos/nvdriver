@@ -26,7 +26,7 @@ unsafe extern "C" {
     );
     fn nv_rs_ga10x_route_trace() -> bool;
     fn nv_rs_os_capable_admin() -> bool;
-    fn nv_rs_rmapi_os_page_phys(token: u64, page_index: u64, phys: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
     fn nv_rs_rmapi_file_post(owner: u64);
 }
 
@@ -40,6 +40,28 @@ const ST_NO_MEMORY: u32 = 0x51;
 const RMCTRL_PRIVILEGED: u32 = 0x4;
 const RMCTRL_NON_PRIVILEGED: u32 = 0x8;
 const RMCTRL_INTERNAL: u32 = 0x80;
+
+/// Multi-generation GSP-RM channel (GPFIFO) classes (Turing through Blackwell).
+#[inline]
+fn is_gsp_channel_class(class: u32) -> bool {
+    matches!(class, 0xc46f | 0xc56f | 0xc86f | 0xc96f | 0xca6f)
+}
+
+/// Multi-generation GSP-RM GR compute / 3D classes (Turing through Blackwell).
+#[inline]
+fn is_gsp_gr_class(class: u32) -> bool {
+    matches!(
+        class,
+        0xc5c0 | 0xc6c0 | 0xc7c0 | 0xc9c0 | 0xcbc0 | 0xcdc0 | 0xcec0
+            | 0xc597 | 0xc697 | 0xc797 | 0xc997 | 0xcb97 | 0xcd97 | 0xce97
+    )
+}
+
+/// Multi-generation GSP-RM copy engine classes (Turing through Blackwell).
+#[inline]
+fn is_gsp_copy_class(class: u32) -> bool {
+    matches!(class, 0xc5b5 | 0xc6b5 | 0xc7b5 | 0xc8b5 | 0xc9b5 | 0xcab5)
+}
 
 fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
     unsafe {
@@ -339,7 +361,7 @@ pub(crate) fn pre(
     }
     match cmd {
         // NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN
-        0xc36f_0108 if m.class == 0xc56f && params.len() >= 4 => {
+        0xc36f_0108 if is_gsp_channel_class(m.class) && params.len() >= 4 => {
             if let Some(token) = objs::work_submit_token(g, client, object) {
                 wr(params, 0, token);
                 wr(top, 28, 0);
@@ -648,10 +670,14 @@ fn post_alloc(
             }
             Some(0)
         }
-        // Channel group, context share, channel, compute and copy objects: GSP-RM's, with the kernel-side parts.
-        0xa06c | 0x9067 | 0xc56f | 0xc7c0 | 0xc7b5 => {
+        // Channel group, context share, channel, compute/3D and copy objects: GSP-RM's, with the kernel-side parts.
+        c if matches!(c, 0xa06c | 0x9067)
+            || is_gsp_channel_class(c)
+            || is_gsp_gr_class(c)
+            || is_gsp_copy_class(c) =>
+        {
             let Some(par) = find(client, parent) else {
-                // a GA10x placeholder without a GSP-RM parent: refuse it rather than leave a handle with no object
+                // a GSP-RM placeholder without a GSP-RM parent: refuse it rather than leave a handle with no object
                 return node
                     .classes
                     .find(client, object)
@@ -662,15 +688,19 @@ fn post_alloc(
             let len = params.len().min(0x400);
             let p = scratch(len);
             fw::copy(p, &params[..len]);
-            let r = match class {
-                0xa06c => objs::tsg_alloc(g, client, parent, object, p),
-                0x9067 => objs::ctxshare_alloc(g, client, parent, object, p),
-                0xc56f => channel(node, g, client, parent, object, p),
-                0xc7c0 => match subdevice_of(client, par.gpu) {
+            let r = if class == 0xa06c {
+                objs::tsg_alloc(g, client, parent, object, p)
+            } else if class == 0x9067 {
+                objs::ctxshare_alloc(g, client, parent, object, p)
+            } else if is_gsp_channel_class(class) {
+                channel(node, g, client, parent, object, p)
+            } else if is_gsp_gr_class(class) {
+                match subdevice_of(client, par.gpu) {
                     Some(sub) => objs::gr_object_alloc(g, client, sub, parent, object, class, p),
                     None => Ok(ST_INVALID_STATE),
-                },
-                _ => g.rm_alloc(client, parent, object, class, p),
+                }
+            } else {
+                g.rm_alloc(client, parent, object, class, p)
             };
             trace(
                 b"alloc (client, object, class, status)\0",
@@ -684,10 +714,10 @@ fn post_alloc(
             }
             // back to the caller: the context share's subcontext id, a channel's ChID only (the kernel-side fields
             // of NV_CHANNEL_ALLOC_PARAMS stay ours, as with NVIDIA's kernel side)
-            match class {
-                0xc56f => wr(params, 0x84, rd(p, 0x84)),
-                0x9067 => wr(params, 8, rd(p, 8)),
-                _ => {}
+            if is_gsp_channel_class(class) {
+                wr(params, 0x84, rd(p, 0x84));
+            } else if class == 0x9067 {
+                wr(params, 8, rd(p, 8));
             }
             Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
         }
@@ -808,7 +838,7 @@ fn channel(
     let (mut err_pa, mut err_token) = (0u64, 0u64);
     if let Some(m) = node.classes.memory.find(client, rd(p, 0)) {
         if let nv_rs_core::rmapi::memory::Backing::System { pages, .. } = m.backing {
-            if unsafe { nv_rs_rmapi_os_page_phys(pages, 0, &mut err_pa) } == 0 {
+            if unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, pages, 0, &mut err_pa) } == 0 {
                 err_token = pages;
             } else {
                 err_pa = 0;

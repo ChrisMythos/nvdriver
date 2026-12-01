@@ -94,13 +94,19 @@ extern u32 nv_rs_uvm_iface_csl_encrypt(u64 csl_ctx, const u8 *input, u8 *output,
 extern u32 nv_rs_uvm_iface_csl_decrypt(u64 csl_ctx, const u8 *input, u8 *output, size_t len);
 extern u32 nv_rs_uvm_iface_get_p2p_caps(u64 dev_a, u64 dev_b, void *out_caps);
 extern u32 nv_rs_uvm_iface_csl_sign(u64 csl_ctx, const u8 *input, size_t len, u8 *auth_tag_out);
+/* R620 nvUvmInterface* extensions (5 new symbols). */
+extern u32 nv_rs_uvm_iface_access_bits_buf_alloc(u64 device, u64 *handle_out);
+extern u32 nv_rs_uvm_iface_access_bits_buf_free(u64 device, u64 handle);
+extern u32 nv_rs_uvm_iface_access_bits_buf_dump(u64 device, u64 handle, u32 *count_out);
+extern u32 nv_rs_uvm_iface_register_uvm_events(size_t cookie);
+extern void nv_rs_uvm_iface_deregister_uvm_events(void);
 
 static UvmPmaStatistics g_pma_stats;
 static bool debug_trace;
 module_param(debug_trace, bool, 0644);
 #define UVM_TRACE(fmt, ...) do { if (debug_trace) pr_info("uvm_bridge: " fmt "\n", ##__VA_ARGS__); } while (0)
 
-#define MAX_BRIDGE_GPUS             8
+#define MAX_BRIDGE_GPUS             32
 #define NV_RS_BRIDGE_MAX_DEVS       64
 #define NV_RS_BRIDGE_MAX_VAS        64
 #define NV_RS_BRIDGE_MAX_TSGS       128
@@ -1674,6 +1680,49 @@ void nv_vma_start_write(struct vm_area_struct *vma)
 }
 EXPORT_SYMBOL(nv_vma_start_write);
 #endif
+
+/* R620 nvUvmInterface* extensions (5 new symbols for R620 nvidia-uvm.ko). */
+NV_STATUS nvUvmInterfaceAccessBitsBufAlloc(uvmGpuDeviceHandle device, void *buf_info)
+{
+	u64 handle = 0;
+	NV_STATUS st;
+
+	if (!buf_info)
+		return NV_ERR_INVALID_ARGUMENT;
+	st = nv_rs_uvm_iface_access_bits_buf_alloc(h2u(device), &handle);
+	if (st == NV_OK)
+		*(u64 *)buf_info = handle;
+	return st;
+}
+EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufAlloc);
+
+NV_STATUS nvUvmInterfaceAccessBitsBufFree(uvmGpuDeviceHandle device, void *buf_info)
+{
+	u64 handle = buf_info ? *(u64 *)buf_info : 0;
+
+	return nv_rs_uvm_iface_access_bits_buf_free(h2u(device), handle);
+}
+EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufFree);
+
+NV_STATUS nvUvmInterfaceAccessBitsBufDump(uvmGpuDeviceHandle device, void *buf_info, u32 *count_out)
+{
+	u64 handle = buf_info ? *(u64 *)buf_info : 0;
+
+	return nv_rs_uvm_iface_access_bits_buf_dump(h2u(device), handle, count_out);
+}
+EXPORT_SYMBOL(nvUvmInterfaceAccessBitsBufDump);
+
+NV_STATUS nvUvmInterfaceRegisterUvmEvents(void *events)
+{
+	return nv_rs_uvm_iface_register_uvm_events((size_t)(uintptr_t)events);
+}
+EXPORT_SYMBOL(nvUvmInterfaceRegisterUvmEvents);
+
+void nvUvmInterfaceDeRegisterUvmEvents(void)
+{
+	nv_rs_uvm_iface_deregister_uvm_events();
+}
+EXPORT_SYMBOL(nvUvmInterfaceDeRegisterUvmEvents);
 
 static void __exit nv_rs_uvm_bridge_exit(void)
 {
