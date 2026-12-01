@@ -774,7 +774,7 @@ The loaded module was the 19:15 boot's (srcversion `B60A63CE…`); the desktop h
 `/etc/udev/rules.d/62-nvdriver-dev.rules` makes the three nvdriver nodes `root:root 0600` without the `uaccess` tag, so no desktop process opens them and the module can be replaced without a reboot. Unprivileged `nvidia-smi` and CUDA need `sudo` while it is on; `nvidia-persistenced` cannot open the nodes.
 
 - `sh tools/dev_mode.sh on|off|status`
-- `sh tools/dev_reload.sh [module.ko] [params]`: stops persistenced, refuses if any process holds a node, `rmmod` with a 60 s watch, `insmod` with the modprobe.d parameters plus `dyndbg=+p`.
+- `sh tools/dev_reload.sh [module.ko] [params]`: stops persistenced, refuses if any process holds a node, `rmmod` with a 60 s watch, `insmod` with built-in defaults (`pci_target=* runtime_engines=1 rm_api=620 experimental_r620_ada=1 dyndbg=+p`; modprobe.d is not read, pass overrides as `name=value` arguments).
 - `sudo target/cuda_accept` (`tools/cuda_accept.c`): context, 4-byte alloc, H2D/D2H round trip. Exit 0 only when the word matches.
 - First check after the reboot: `sh tools/dev_mode.sh status` shows `crw-------`, `lsmod | grep nvidia_rs` shows 0 users, then `sudo target/cuda_accept; sudo journalctl -k -b -g 'rt UVM|GSP event|TRACE (ctl|alloc) 0x[0-9a-f]+ st=0x[1-9a-f]'`.
 
