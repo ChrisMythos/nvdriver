@@ -1,0 +1,49 @@
+#!/bin/sh
+# Health gate for the reboot-free dev loop.
+#
+#   sh tools/dev_health.sh [pre|post]
+#
+# pre  (default): safe to touch the GPU/module? No GPU node is opened.
+# post: the freshly loaded module answers (opens a node, so it runs under a timeout).
+# Exit 0 = healthy, 1 = stop all GPU work and report to the user, 2 = usage.
+set -u
+MODE=${1:-pre}
+BAD=0
+fail() { echo "FAIL: $*"; BAD=1; }
+warn() { echo "warn: $*"; }
+
+TAINT=$(cat /proc/sys/kernel/tainted)
+[ $((TAINT & 128)) -eq 0 ] || fail "kernel has oopsed (taint $TAINT); reboot is the only clean recovery"
+[ $((TAINT & 32)) -eq 0 ] || warn "bad page taint (taint $TAINT)"
+
+# nvidia_rs_rt* parks in D state by design; any other D-state nvidia thread is a hang.
+STUCK=$(ps -eo pid=,stat=,comm= | awk '$2 ~ /^D/ && $3 ~ /nv_open_q|nvidia|nv_queue|rmmod|insmod/ && $3 !~ /^nvidia_rs_rt/')
+[ -z "$STUCK" ] || fail "stuck nvidia tasks:
+$STUCK"
+
+# /sys/module/nvidia is nvidia_rs's own marker module; stock shows up as a PCI driver.
+if [ -d /sys/bus/pci/drivers/nvidia ]; then
+    fail "stock nvidia driver is registered; do not mix it with nvidia_rs"
+fi
+
+sudo -n true 2>/dev/null || fail "passwordless sudo is not available"
+
+if [ -x tools/dev_mode.sh ] && ! sh tools/dev_mode.sh status 2>/dev/null | grep -q ': on'; then
+    warn "dev mode is off: desktop processes can pin the module (sh tools/dev_mode.sh on)"
+fi
+
+if [ "$MODE" = post ]; then
+    [ -e /sys/module/nvidia_rs ] || fail "nvidia_rs is not loaded"
+    # The sampled probe is the only step that opens a node; a timeout is a stop signal.
+    if ! timeout 30 sudo -n nvidia-smi -L >/tmp/dev_health.smi 2>&1; then
+        fail "nvidia-smi -L failed or timed out (30 s); GSP-RM may be wedged. Do not retry:"
+        cat /tmp/dev_health.smi
+    else
+        cat /tmp/dev_health.smi
+    fi
+    rm -f /tmp/dev_health.smi
+    sudo -n dmesg --level=err,crit,alert,emerg 2>/dev/null | tail -5 | grep -i nvidia_rs && warn "nvidia_rs logged errors above"
+fi
+
+[ "$BAD" -eq 0 ] && echo "health ($MODE): ok"
+exit "$BAD"

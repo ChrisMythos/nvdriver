@@ -16,8 +16,7 @@ PARAMS="pci_target=* runtime_engines=1 rm_api=620 experimental_r620_ada=1 dyndbg
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
-TAINT=$(cat /proc/sys/kernel/tainted)
-[ $((TAINT & 128)) -eq 0 ] || { echo "kernel has oopsed (taint $TAINT): reboot instead"; exit 1; }
+sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted"; exit 1; }
 
 holders() {
     for p in /proc/[0-9]*; do
@@ -55,3 +54,4 @@ sudo insmod "$KO" $PARAMS || { echo "insmod failed"; sudo journalctl -k --no-pag
 sudo udevadm settle
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 ls -l /dev/nvidiactl /dev/nvidia0 /dev/nvidia-uvm 2>&1
+sh tools/dev_health.sh post
