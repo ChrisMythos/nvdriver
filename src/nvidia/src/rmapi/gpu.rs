@@ -3665,7 +3665,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
     }
     /// The device at or above an object.
-    fn ancestor_device(&self, client: u32, handle: u32) -> Option<Entry> {
+    pub fn ancestor_device(&self, client: u32, handle: u32) -> Option<Entry> {
         let mut entry = self.find(client, handle)?;
         for _ in 0..8 {
             if entry.kind == Kind::Device {

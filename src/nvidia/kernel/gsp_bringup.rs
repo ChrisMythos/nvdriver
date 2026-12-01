@@ -1050,7 +1050,7 @@ fn rm_forward() -> &'static mut RmForward {
 fn rm_mirror_class(class: u32) -> Option<u32> {
     match class {
         0x0 | 0x1 | RM_ROOT_CLASS => Some(RM_ROOT_CLASS),
-        0x80 | 0x2080 => Some(class),
+        0x80 | 0x2080 | 0x90f1 => Some(class),
         _ => None,
     }
 }
@@ -1282,7 +1282,9 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                     };
                     state.record(client, parent, object, class, params, false);
                 }
-            } else if live && status == RM_STATUS_NOT_SUPPORTED {
+            } else if live
+                && (status == RM_STATUS_NOT_SUPPORTED || (class == 0x9067 && status == 0x57))
+            {
                 state.request = RmRequest {
                     kind: RM_REQ_ALLOC,
                     client,
@@ -1641,6 +1643,43 @@ fn r620_runtime_park(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) {
         }
     }
     rm_forward_publish(ptr::null_mut());
+}
+
+/// Mirrors an externally-owned VA space and installs its page directory in GSP-RM.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_set_page_directory(
+    client: u32,
+    device: u32,
+    va_space: u32,
+    address: u64,
+    entries: u32,
+    sysmem: bool,
+) -> NvStatus {
+    let state = rm_forward();
+    if state.pci.is_null() {
+        return NvStatus::NOT_SUPPORTED;
+    }
+    let mut params = [0u8; 32];
+    wr_u64_le(&mut params, 0, address);
+    wr_u32_le(&mut params, 8, entries);
+    wr_u32_le(&mut params, 12, u32::from(sysmem) | 8);
+    wr_u32_le(&mut params, 16, va_space);
+    wr_u32_le(&mut params, 24, 1);
+    state.request = RmRequest {
+        kind: RM_REQ_CONTROL,
+        client,
+        parent: 0,
+        object: device,
+        class_or_cmd: 0x0080_1813,
+        params: params.as_mut_ptr(),
+        params_len: params.len(),
+        status: 0,
+    };
+    if unsafe { nv_rs_runtime_request_rm(state.pci) } != 0 {
+        NvStatus(0x0f)
+    } else {
+        NvStatus(state.request.status)
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]

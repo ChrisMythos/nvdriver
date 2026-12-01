@@ -482,6 +482,21 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
         if ptr.is_null() {
             return nv_rs_core::rmapi::status::INVALID_STATE;
         }
+        let device = (&*ptr).classes.ancestor_device(client, handle);
+        #[cfg(not(nv_rs_edu_guest))]
+        if let (Some(address), Some(device)) = (root_phys, device) {
+            let status = crate::gsp_bringup::r620_set_page_directory(
+                client,
+                device.handle,
+                handle,
+                address,
+                entries,
+                sysmem,
+            );
+            if status != nv_rs_core::rmapi::status::OK {
+                return status;
+            }
+        }
         let dir = root_phys.map(|address| nv_rs_core::rmapi::channel::PageDir {
             address,
             entries,
