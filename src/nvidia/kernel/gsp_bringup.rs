@@ -959,6 +959,8 @@ const RM_REQ_ALLOC: u32 = 2;
 #[cfg(not(nv_rs_edu_guest))]
 const RM_REQ_FREE: u32 = 3;
 #[cfg(not(nv_rs_edu_guest))]
+const RM_REQ_SET_PAGE_DIRECTORY: u32 = 4;
+#[cfg(not(nv_rs_edu_guest))]
 const NOTE_RM_FWD_CONTROL: u32 = 0x4753_0030;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_RM_FWD_ALLOC: u32 = 0x4753_0031;
@@ -1604,6 +1606,14 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
         }
     } else if kind == RM_REQ_ALLOC {
         rm_send_alloc(owner, &mut guard, frame, state, (client, parent, object, class_or_cmd), params)
+    } else if kind == RM_REQ_SET_PAGE_DIRECTORY {
+        let sequence = rm_next_sequence(state);
+        let mut payload = [0u8; 48];
+        encode_r620_set_page_directory(&mut payload, client, parent, params);
+        match owner.rm_rpc(&mut guard, frame, sequence, 54, &payload) {
+            Ok((result, _)) => result,
+            Err(status) => status.0,
+        }
     } else {
         let sequence = rm_next_sequence(state);
         let scratch = &mut state.scratch;
@@ -1616,7 +1626,7 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
         }
     };
     let note = if kind == RM_REQ_CONTROL { NOTE_RM_FWD_CONTROL } else { NOTE_RM_FWD_ALLOC };
-    if kind != RM_REQ_FREE {
+    if kind != RM_REQ_FREE && kind != RM_REQ_SET_PAGE_DIRECTORY {
         unsafe {
             nv_rs_bringup_note(pci, note, class_or_cmd);
             nv_rs_bringup_note(pci, note, status);
@@ -1624,6 +1634,19 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
     }
     state.request.status = status;
     0
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn encode_r620_set_page_directory(
+    payload: &mut [u8; 48],
+    client: u32,
+    device: u32,
+    params: &[u8],
+) {
+    zero_bytes_novec(payload);
+    wr_u32_le(payload, 0, client);
+    wr_u32_le(payload, 4, device);
+    copy_bytes_novec(&mut payload[16..48], &params[..32]);
 }
 
 /// Parks the runtime worker, servicing forwarded client RM requests until stop.
@@ -1666,11 +1689,11 @@ pub(crate) fn r620_set_page_directory(
     wr_u32_le(&mut params, 16, va_space);
     wr_u32_le(&mut params, 24, 1);
     state.request = RmRequest {
-        kind: RM_REQ_CONTROL,
+        kind: RM_REQ_SET_PAGE_DIRECTORY,
         client,
-        parent: 0,
-        object: device,
-        class_or_cmd: 0x0080_1813,
+        parent: device,
+        object: va_space,
+        class_or_cmd: 0,
         params: params.as_mut_ptr(),
         params_len: params.len(),
         status: 0,
@@ -4123,6 +4146,17 @@ mod tests {
         cmdq_head_reg, msgq_head_reg, pack_message, unpack_message, AllocRootPayload,
         ContinuationSplitter, NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0,
     };
+
+    #[test]
+    fn r620_set_page_directory_uses_dedicated_rpc_layout() {
+        let params = [0xa5u8; 32];
+        let mut payload = [0u8; 48];
+        encode_r620_set_page_directory(&mut payload, 0x1234, 0x5678, &params);
+        assert_eq!(rd_u32_le(&payload, 0), 0x1234);
+        assert_eq!(rd_u32_le(&payload, 4), 0x5678);
+        assert_eq!(&payload[8..16], &[0; 8]);
+        assert_eq!(&payload[16..], &params);
+    }
 
     #[test]
     fn r620_channel_group_alloc_pads_to_620_parameter_size() {
