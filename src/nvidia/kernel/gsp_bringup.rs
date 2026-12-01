@@ -1108,10 +1108,11 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
             let status = rd_u32_le(top, status_off);
             if status == 0 {
                 if let Some(class) = rm_mirror_class(class) {
-                    let (client, parent) = if class == RM_ROOT_CLASS {
-                        (if object != 0 { object } else { client }, 0)
+                    let (client, parent, object) = if class == RM_ROOT_CLASS {
+                        let root = if object != 0 { object } else { client };
+                        (root, root, root)
                     } else {
-                        (client, parent)
+                        (client, parent, object)
                     };
                     state.record(client, parent, object, class, params);
                 }
@@ -1218,16 +1219,6 @@ fn rm_send_alloc(
 ) -> u32 {
     let sequence = rm_next_sequence(state);
     let scratch = &mut state.scratch;
-    if class == RM_ROOT_CLASS {
-        zero_bytes_novec(&mut scratch[..ALLOC_ROOT_PAYLOAD_BYTES]);
-        wr_u32_le(scratch, 0, client);
-        wr_u32_le(scratch, 4, 0x2a);
-        copy_bytes_novec(&mut scratch[8..8 + 9], b"nvidia-rs");
-        return match owner.rm_rpc(io, frame, sequence, func::ALLOC_ROOT, &scratch[..ALLOC_ROOT_PAYLOAD_BYTES]) {
-            Ok((result, _)) => result,
-            Err(status) => status.0,
-        };
-    }
     let total = RM_ALLOC_HEADER_BYTES + params.len();
     if total > scratch.len() {
         return NvStatus::INVALID_ARGUMENT.0;
@@ -1283,6 +1274,10 @@ fn rm_mirror_client(
         };
         let status = rm_send_alloc(owner, io, frame, state, ids, params);
         if status != 0 {
+            unsafe {
+                nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0xdead_0000 | ids.3);
+                nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, status);
+            }
             return status;
         }
         state.entries[index].mirrored = true;
