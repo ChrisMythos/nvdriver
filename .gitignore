@@ -29,5 +29,8 @@ __pycache__/
 
 /.geg/
 /.codegraph/
+captures/.build/
+captures/ours/
 reports/emergency-*/
 reports/vm-rust-object-validation.json
+captures/stock/

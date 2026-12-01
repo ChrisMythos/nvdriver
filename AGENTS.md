@@ -7,6 +7,7 @@ These rules apply to every agent and subagent working in this directory. Put the
 - `docs/KERNEL_COMPAT.md` — kernel-version compat guards (read when a `kernel-open` build breaks on a removed kernel symbol or before adding a version guard).
 - `docs/FIRMWARE.md` — which GSP/Ada boot firmware versions each ABI loads, where they live, and how to change them (read before touching firmware paths or `rm_api`/`gsp_abi`).
 - `docs/OFFLINE_TESTING.md` — offline fuzz/property tests: `cargo test --lib fuzz_` and `cargo test --lib fake_gsp` (software GSP-RM with fault injection).
+- `docs/REPLAY_TESTING.md` — recorded stock-620.73.04 ioctl transcripts, the offline table test and the live replay gate (read before changing any RM control, alloc class or UVM ioctl).
 - `docs/PARITY_AND_UNLOCKS.md` — parity/unlock status vs stock 580.178.04 (read before claiming any parity).
 
 ---
@@ -20,6 +21,17 @@ Use them in this order; fall back to `rg` for exact strings/regex.
 3. Then verify against current source and, for driver logic, with REA (section 1). Neither tool replaces REA evidence.
 
 `.geg/` and `.codegraph/` are local, git-ignored indexes (they hold absolute paths and source excerpts).
+
+---
+
+## Replay testing against the stock driver
+
+Real stock 620.73.04 transcripts live in `captures/` (details: `docs/REPLAY_TESTING.md`).
+
+- Before committing a change to RM control/alloc/UVM handling: `cd src/nvidia && cargo test --test stock_capture_controls` (offline, no GPU).
+- After hot-swapping a new `nvidia_rs`: `sh tools/ioctl_capture/replay_live.sh`. It fails on any divergence from the stock transcript that is not in `captures/baseline/`. When you fix a divergence, run it with `--update` and commit the smaller baseline. Never grow a baseline to make the gate pass without saying why.
+- Evidence category: a stock recording is `[O]` (observed original behaviour), but only for the 620.73.04 userspace and firmware on this laptop; it is not 580.178.04 evidence.
+- Re-recording needs `tools/ioctl_capture/capture_stock.sh swap`, which unloads `nvidia_rs` and loads the stock modules. Do it only with the user's explicit yes for that run, never reset the GPU, and always `restore` afterwards (health check: `sudo nvidia-smi -L`, taint unchanged).
 
 ---
 
