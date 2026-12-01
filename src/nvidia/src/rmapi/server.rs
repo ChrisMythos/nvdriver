@@ -566,7 +566,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Ok(size) => size as usize,
             Err(status) => return status,
         };
-        if params.len() != expected {
+        // The 620 userspace allocates RM_USER_SHARED_DATA both without and with parameters.
+        if params.len() != expected && request.class != 0xde {
             return status::INVALID_ARGUMENT;
         }
         if request.flags & ALLOC_FLAG_SERIALIZED != 0 {
@@ -1064,7 +1065,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         let r620_gpu_name = request.cmd == crate::rmapi::gpu::CMD_GPU_NAME_STRING
             && request.params_size == crate::rmapi::gpu::R620_GPU_NAME_PARAMS_SIZE;
+        // Parameter structures that grew between 580 and 620; GSP-RM validates them.
+        let r620_resized = matches!(request.cmd, 0x2080_012f | 0x2081_0108 | 0x2080_0102);
         if (!r620_gpu_name
+            && !r620_resized
             && control_info(request.cmd)
                 .is_some_and(|method| method.param_size != request.params_size))
             || (request.params_size != 0) != request.pointer_nonnull

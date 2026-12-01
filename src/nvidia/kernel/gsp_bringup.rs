@@ -1244,7 +1244,21 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
             }
         }
         0x2a if top.len() >= 0x20 => {
-            if !live || rd_u32_le(top, 28) != RM_STATUS_NOT_SUPPORTED {
+            let cmd = rd_u32_le(top, 8);
+            // Local V100-oriented answers that GSP-RM must provide on Ada.
+            let gsp_owned = matches!(
+                cmd,
+                0x0080_0289
+                    | 0x2080_014a
+                    | 0x2080_1701
+                    | 0x2080_1801
+                    | 0x2080_1803
+                    | 0x2080_1823
+                    | 0x2080_182a
+                    | 0x2080_012f
+                    | 0x2080_0102
+            );
+            if !live || (rd_u32_le(top, 28) != RM_STATUS_NOT_SUPPORTED && !gsp_owned) {
                 return;
             }
             // RM_USER_SHARED_DATA requests: every field is already polled (mask ~0).

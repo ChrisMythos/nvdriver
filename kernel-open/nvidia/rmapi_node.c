@@ -1168,8 +1168,11 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         result = step;
         goto out;
     }
-    if (step == 1)
+    if (step == 1) {
+        if (request.command == 0x2a && request.size >= 0x20)
+            pr_debug("nvidia_rs: TRACE early ctl 0x%x st=0x%x res=%ld\n", *(u32 *)(top + 8), *(u32 *)(top + 28), result);
         goto copy_top;
+    }
     if (length) {
         params = kvmalloc(length, GFP_KERNEL);
         if (!params) {
@@ -1227,11 +1230,13 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         if (request.command == 0x2b && request.size >= 0x20) {
             u32 hclass = *(u32 *)(top + 12);
             u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
+            pr_debug("nvidia_rs: TRACE alloc 0x%x st=0x%x\n", hclass, st);
             if (st != 0)
                 pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n", hclass, st);
         } else if (request.command == 0x2a && request.size >= 0x20) {
             u32 cmd = *(u32 *)(top + 8);
             u32 st = *(u32 *)(top + 28);
+            pr_debug("nvidia_rs: TRACE ctl 0x%x st=0x%x len=%zu p=%*phN\n", cmd, st, length, (int)min_t(size_t, length, 40), params);
             if (st != 0 && cmd != 0x2080182a)
                 pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x\n", cmd, st);
         }

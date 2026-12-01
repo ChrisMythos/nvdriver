@@ -6056,9 +6056,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // No entries: the flag byte, the entry count and the trailing byte are cleared.
             CMD_BINARY_API_108 => {
-                params[0] = 0;
-                put(params, 0x84, 0);
-                params[0x3d8] = 0;
+                if params.len() > 0x3d8 {
+                    params[0] = 0;
+                    put(params, 0x84, 0);
+                    params[0x3d8] = 0;
+                }
                 status::OK
             }
             CMD_CLASS_LIST => match gpu.class_stage() {

@@ -734,3 +734,10 @@ Local 0xde object (1 shared page); GSP gets INIT_USER_SHARED_DATA + SET_DATA_POL
 Open: nvidia-smi still shows FB Used 7948 / Free 19 MiB, BAR1/fan/power N/A. Next: dump the page, check what GSP reports for HEAP_FREE, strace NVML reads.
 Update: 0xde alloc now accepts NULL params (620 NVML); FB_GET_INFO_V2 free is patched (GSP reports ~18 MiB heap free; CPU-RM would report PMA free) -> nvidia-smi shows 61 MiB used; temperature via RUSD works (55.9 C). DMA queue alloc uses __GFP_RETRY_MAYFAIL against fragmentation.
 Still N/A: power, fan, clocks, BAR1; control 0x2080a648 NOT_SUPPORTED (0x56). Untested: CUDA/UVM.
+
+## CUDA bring-up (AD107, r620) — status
+
+- `nvidia_uvm` presence-marker module added (libcuda's `nvidia-modprobe -u` needs `/sys/module/nvidia_uvm/initstate`).
+- libcuda 620 uses larger parameter structs than 580 for `0x2080012f`, `0x20810108`, `0x20800102`; the 580 size table rejected them with 0x1f, so libcuda stopped after `0x2080182a`. These sizes are now exempt (`control_plan`) and `0x2080012f`/`0x20800102` are forwarded to GSP (`gsp_owned` list in `r620_post_execute`).
+- Next failure: `0x20801201` (GR_GET_INFO) made GSP-RM stop answering (every later RPC 0x65 timeout), and `rmmod` then hangs in `nv_rs_gpu_owner_queue_destroy` (needs a reboot). Next step: check the 620 `0x20801201` params size/layout before forwarding; `0x20810108` forwards to GSP and gets 0x57 (answer it locally instead).
+- `pr_debug("TRACE ctl/alloc ...")` lines in `rmapi_node.c` give a per-control reply log (enable via dynamic debug).

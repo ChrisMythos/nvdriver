@@ -44,7 +44,7 @@ make -j"$(nproc)" VGX_BUILD= VGX_KVM_BUILD= VGX_DEVICE_VM_BUILD= RUSTC="$rustc" 
     modules KERNEL_SOURCES="$kernel_build"
 module_dir="$stage/usr/lib/modules/$kernel_release/extramodules"
 mkdir -p "$module_dir"
-for module in nvidia_rs nvidia_rs_modeset nvidia_rs_drm nvidia_rs_peermem; do
+for module in nvidia_rs nvidia_uvm nvidia_rs_modeset nvidia_rs_drm nvidia_rs_peermem; do
     file="kernel-open/$module.ko"
     vermagic=$(modinfo -F vermagic "$file")
     [[ ${vermagic%% *} == "$kernel_release" ]]
