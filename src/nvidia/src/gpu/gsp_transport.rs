@@ -482,7 +482,11 @@ impl R620LinkedQueues {
                 {
                     break (response.param, payload.len());
                 }
-                R620Incoming::Rm(rpc, _) if is_r620_bootup_event(rpc.function) => {}
+                R620Incoming::Rm(rpc, _) if is_r620_bootup_event(rpc.function) => {
+                    if !retry() {
+                        return Err(NvStatus(0x65));
+                    }
+                }
                 R620Incoming::Rm(rpc, _) => {
                     unhandled(NVDM_TYPE_RM_RPC.into(), rpc.function);
                     return Err(NvStatus::NOT_SUPPORTED);
@@ -1709,6 +1713,56 @@ mod tests {
             &dma.0[0x42000..0x42004],
             &super::super::gsp_rpc::MCTP_MAGIC_SEEN.to_le_bytes()
         );
+
+        // A LIBOS_PRINT event in slot 0 is drained before the reply in slot 1.
+        regs.commanded = false;
+        dma.0[0x42000..0x44000 + 4096 * 2].fill(0);
+        let event_header =
+            RpcHeader::request(super::super::gsp_rpc::event::UCODE_LIBOS_PRINT, 8, 0, 0);
+        super::super::gsp_rpc::pack_message_620(
+            &mut dma.0[0x42000..],
+            NVDM_TYPE_RM_RPC,
+            &event_header,
+            &[0; 8],
+            false,
+            None,
+        )
+        .unwrap();
+        pack_gmcapi_620(
+            &mut dma.0[0x43000..],
+            GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 16, sequence, 0),
+            &[7; 16],
+        )
+        .unwrap();
+        let mut queue = R620LinkedQueues::link(
+            &mut regs,
+            |_, header| {
+                for (out, value) in header
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip([2u32, 0x80000, 4096, 127, 4096])
+                {
+                    *out = value.to_le_bytes();
+                }
+                Ok(())
+            },
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            queue.init_rpc(
+                &mut regs,
+                &mut dma,
+                &mut scratch,
+                &system,
+                sequence,
+                || true,
+                |_, _| panic!("event must be drained silently")
+            ),
+            Ok(16),
+        );
+        assert_eq!(&scratch[..16], &[7; 16]);
 
         // A host callback request before the GSP_INIT reply is reported, not acked.
         regs.commanded = false;
