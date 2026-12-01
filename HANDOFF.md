@@ -741,3 +741,15 @@ Still N/A: power, fan, clocks, BAR1; control 0x2080a648 NOT_SUPPORTED (0x56). Un
 - libcuda 620 uses larger parameter structs than 580 for `0x2080012f`, `0x20810108`, `0x20800102`; the 580 size table rejected them with 0x1f, so libcuda stopped after `0x2080182a`. These sizes are now exempt (`control_plan`) and `0x2080012f`/`0x20800102` are forwarded to GSP (`gsp_owned` list in `r620_post_execute`).
 - Next failure: `0x20801201` (GR_GET_INFO) made GSP-RM stop answering (every later RPC 0x65 timeout), and `rmmod` then hangs in `nv_rs_gpu_owner_queue_destroy` (needs a reboot). Next step: check the 620 `0x20801201` params size/layout before forwarding; `0x20810108` forwards to GSP and gets 0x57 (answer it locally instead).
 - `pr_debug("TRACE ctl/alloc ...")` lines in `rmapi_node.c` give a per-control reply log (enable via dynamic debug).
+
+### Update (2026-12-01 late): `cuInit` and `cuDeviceGet*` work on AD107
+
+- `GR_GET_INFO` (0x20801201) is answered locally on Ada (`AD107_FLOORSWEEPING`, 24 SMs); never forward it (embedded user pointer, GSP stops answering).
+- More 620 size drift exempted in `control_plan`: `0x2080121b`, `0x2080019f`, `0x20803002`. `NVLINK_STATUS` answers zeros on Ada.
+- `0xc461` (Ada usermode window, BAR0+0x810000) is a local register window; 0xd01 answers REGMEM for GSP-owned objects.
+- `0x90f1` VA space and `0x50a0` virtual memory run locally on Ada (GMMU v2 layout shared with Volta).
+- RUSD page: `nv_rs_rmapi_os_free_pages` must not unlist the shared page (it made every later 0xde alloc fail with 0x1f); fixed with the `shared` flag.
+- Class 0x40 video memory is allocated by GSP-RM (forwarded); `register_forwarded_video` records offset/size locally so `UVM_MAP_EXTERNAL_ALLOCATION` works.
+- Result: `cuInit`=0, device name "NVIDIA GeForce RTX 4060 Laptop GPU", 24 SMs.
+- **Next failure (`cuCtxCreate`)**: forwarded `alloc 0xa06c` (KEPLER_CHANNEL_GROUP_A) -> GSP 0x3b INVALID_PARAMETER. The params reference objects that only exist locally (0x90f1 VA space, 0x3e/0x40 memory). GSP-RM needs those objects mirrored (VA space with externally-managed flag + page directory, memory objects), then 0xc36f/0xc7c0 channels, work-submit token (0xc461 doorbell), and UVM channel retain. This is the remaining big piece for kernel launches.
+- Check `check_kernel_module.py` after every build: `slice::fill` emits a `memset` GOT reloc and the module then fails to load ("Unknown rela relocation: 9"). Use `clear()` (black_box loop).

@@ -3241,12 +3241,7 @@ pub const AD107_FLOORSWEEPING: GrFloorsweeping = GrFloorsweeping {
     tpc_masks: [0xf, 0xf, 0xf, 0, 0, 0, 0, 0],
 };
 
-pub fn gr_info_for(
-    fs: &GrFloorsweeping,
-    ada: bool,
-    params: &[u8],
-    nested: &mut [u8],
-) -> NvStatus {
+pub fn gr_info_for(fs: &GrFloorsweeping, ada: bool, params: &[u8], nested: &mut [u8]) -> NvStatus {
     let count = get(params, 0) as usize;
     let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
     if list_ptr == 0 || count == 0 || count > 0x40 || nested.len() < 8 * count {
@@ -4922,7 +4917,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_VIRTUAL => self.virtual_memory(object, params),
             memory::CLASS_USER_SHARED_DATA => self.user_shared_data(object),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
-            memory::CLASS_USERMODE | 0xc461 => self.register_window(object, 0x81_0000, 0x1_0000, true),
+            memory::CLASS_USERMODE | 0xc461 => {
+                self.register_window(object, 0x81_0000, 0x1_0000, true)
+            }
             memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
