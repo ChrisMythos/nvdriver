@@ -455,7 +455,8 @@ impl Ga10xMem {
             return Err(EINVAL);
         }
         let root = self.info.bar1_pde;
-        let old = self.rd64(root);
+        // the entry a rollback restores: a read that failed gives nothing to restore
+        let old = self.try_rd64(root)?;
         let pd2 = self.alloc(0x1000, 0x1000);
         let pd1 = self.alloc(0x1000, 0x1000);
         let pd0 = self.alloc((n_pd0 as u64) << 12, 0x1000);
@@ -483,10 +484,13 @@ impl Ga10xMem {
         if let Err(e) = r {
             // The old root goes back, which removes the new translations: a downgrade
             // (`kgmmuInvalidateTlb_GM107` gives a non-BAR2 PTE downgrade the membar WAR,
-            // kern_gmmu_gm107.c:231-236). The tables are reused only once the TLBs dropped them;
-            // when that invalidate fails they stay allocated (a leak, not a reuse).
-            self.wr64(root, old);
-            if self.tlb_invalidate_after(0, PteUpdate::Downgrade).is_ok() {
+            // kern_gmmu_gm107.c:231-236). The tables are reused only once the root no longer
+            // points at them and the TLBs dropped them; when the write is not confirmed or that
+            // invalidate fails they stay allocated (a leak, not a reuse).
+            let restored = self
+                .try_wr64(root, old)
+                .and_then(|()| self.tlb_invalidate_after(0, PteUpdate::Downgrade));
+            if restored.is_ok() {
                 self.free(pd0, (n_pd0 as u64) << 12);
                 self.free(pd1, 0x1000);
                 self.free(pd2, 0x1000);
