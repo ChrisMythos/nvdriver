@@ -1637,6 +1637,11 @@ struct RmForward {
     sequence: u32,
     request: RmRequest,
     entries: [RmMirrorEntry; RM_MIRROR_MAX],
+    /// One past the highest entry in use: every entry from here on is unused, so the scans of the records
+    /// ([`RmForward::live`]) stop here. Only [`RmForward::record`] (the one place that sets `used`) raises it, and it and
+    /// [`RmForward::forget`] (the only places that clear `used`) trim it; both run under the RM API node's lock. The
+    /// worker only reads it, while a requester holding that lock waits.
+    live_hw: usize,
     scratch: [u8; RM_SCRATCH_BYTES],
     mirror_params: [u8; RM_MIRROR_PARAMS],
     usd_token: u64,
@@ -1696,6 +1701,7 @@ static mut RM_FORWARD: RmForward = RmForward {
             params: [0; RM_MIRROR_PARAMS],
         }
     }; RM_MIRROR_MAX],
+    live_hw: 0,
     scratch: [0; RM_SCRATCH_BYTES],
     mirror_params: [0; RM_MIRROR_PARAMS],
     usd_token: 0,
@@ -1762,6 +1768,21 @@ fn rm_mirror_class(class: u32) -> Option<u32> {
 
 #[cfg(not(nv_rs_edu_guest))]
 impl RmForward {
+    /// The entries that can be in use ([`Self::live_hw`]): what every scan of the records goes over. Entries are still
+    /// visited in index order, so every first match (and `min_by_key`'s pick) is the one a scan of all entries finds.
+    fn live(&self) -> &[RmMirrorEntry] {
+        &self.entries[..self.live_hw.min(RM_MIRROR_MAX)]
+    }
+
+    /// Lowers [`Self::live_hw`] past the unused entries at its end, after entries were dropped.
+    fn trim(&mut self) {
+        let mut hw = self.live_hw.min(RM_MIRROR_MAX);
+        while hw > 0 && !self.entries[hw - 1].used {
+            hw -= 1;
+        }
+        self.live_hw = hw;
+    }
+
     fn record(
         &mut self,
         client: u32,
@@ -1771,8 +1792,15 @@ impl RmForward {
         params: &[u8],
         mirrored: bool,
     ) {
-        let slot = match self.entries.iter().position(|e| !e.used) {
+        // The lowest unused entry, the one a search of all entries finds: a hole below `live_hw`, else the entry at
+        // `live_hw` (which moves up); only with every entry in use does the eviction below run, unchanged.
+        let hw = self.live_hw.min(RM_MIRROR_MAX);
+        let slot = match self.entries[..hw].iter().position(|e| !e.used) {
             Some(slot) => slot,
+            None if hw < RM_MIRROR_MAX => {
+                self.live_hw = hw + 1;
+                hw
+            }
             None => {
                 // Evict the oldest client; its objects are gone locally anyway.
                 let oldest = self.entries.iter().min_by_key(|e| e.order).map(|e| e.client).unwrap_or(0);
@@ -1798,25 +1826,37 @@ impl RmForward {
         entry.class = class;
         entry.len = params.len().min(RM_MIRROR_PARAMS);
         copy_bytes_novec(&mut entry.params[..entry.len], params);
+        // after an eviction the evicted client's entries may end the table; otherwise the last entry is in use and
+        // this stops at once
+        self.trim();
     }
 
-    /// Whether [`Self::forget`] would drop the record of an object GSP-RM has (`client`'s `object`, or any of the
-    /// client's when `object == client`); nothing changes.
-    fn has_mirror(&self, client: u32, object: u32) -> bool {
-        self.entries
-            .iter()
-            .any(|e| e.used && e.mirrored && e.client == client && (e.object == object || object == client))
+    /// What [`Self::forget`] would drop (`client`'s `object`, or every record of the client when `object == client`):
+    /// `(any record, any of them one GSP-RM has)`; nothing changes.
+    fn mirror_state(&self, client: u32, object: u32) -> (bool, bool) {
+        let mut any = false;
+        for e in self.live() {
+            if e.used && e.client == client && (e.object == object || object == client) {
+                if e.mirrored {
+                    return (true, true);
+                }
+                any = true;
+            }
+        }
+        (any, false)
     }
 
     /// Returns the object handle to free on GSP, if the freed local object was mirrored.
     fn forget(&mut self, client: u32, object: u32) -> bool {
+        let hw = self.live_hw.min(RM_MIRROR_MAX);
         let mut mirrored = false;
-        for entry in self.entries.iter_mut().filter(|e| e.used && e.client == client) {
+        for entry in self.entries[..hw].iter_mut().filter(|e| e.used && e.client == client) {
             if entry.object == object || object == client {
                 mirrored |= entry.mirrored && (entry.object == object || object == client);
                 entry.used = false;
             }
         }
+        self.trim();
         mirrored
     }
 }
@@ -2154,7 +2194,7 @@ fn rm_usd_start(state: &mut RmForward, client: u32, subdevice: u32) {
 #[cfg(not(nv_rs_edu_guest))]
 fn rm_install_fb_region(state: &mut RmForward, client: u32) -> bool {
     let Some(subdevice) = state
-        .entries
+        .live()
         .iter()
         .find(|entry| entry.used && entry.mirrored && entry.client == client && entry.class == 0x2080)
         .map(|entry| entry.object)
@@ -2188,7 +2228,7 @@ fn rm_install_fb_region(state: &mut RmForward, client: u32) -> bool {
 #[cfg(not(nv_rs_edu_guest))]
 fn r620_target_class(state: &RmForward, client: u32, object: u32) -> Option<u32> {
     state
-        .entries
+        .live()
         .iter()
         .find(|entry| entry.used && entry.client == client && entry.object == object)
         .map(|entry| entry.class)
@@ -2251,7 +2291,7 @@ pub(crate) fn r620_forget(client: u32, object: u32) -> bool {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn r620_mirrored(client: u32, object: u32) -> bool {
     rm_forward()
-        .entries
+        .live()
         .iter()
         .any(|e| e.used && e.mirrored && e.client == client && e.object == object)
 }
@@ -2343,7 +2383,7 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
             // 0xd01 on an object only GSP-RM holds (the 0xc461 usermode window): a register window.
             if live && cmd == 0xd01 && rd_u32_le(top, 28) == 0x57 && params.len() >= 12 {
                 let (client, handle) = (rd_u32_le(top, 0), rd_u32_le(params, 0));
-                if state.entries.iter().any(|e| e.used && e.mirrored && e.client == client && e.object == handle) {
+                if state.live().iter().any(|e| e.used && e.mirrored && e.client == client && e.object == handle) {
                     wr_u32_le(params, 8, nv_rs_core::rmapi::memory::ADDR_SPACE_REGMEM);
                     wr_u32_le(top, 28, 0);
                 }
@@ -2402,10 +2442,13 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                 return;
             }
             let (client, object) = (rd_u32_le(top, 0), rd_u32_le(top, 8));
-            if !state.has_mirror(client, object) {
+            // One scan, which changes nothing. Without a record (most frees: the local server's memory objects are
+            // never recorded) there is nothing to forget.
+            let (recorded, mirrored) = state.mirror_state(client, object);
+            if recorded && !mirrored {
                 // GSP-RM never got it: only the records go
                 state.forget(client, object);
-            } else {
+            } else if mirrored {
                 let request = RmRequest {
                     kind: RM_REQ_FREE,
                     client,
@@ -2717,7 +2760,7 @@ fn rm_mirror_client(
 ) -> u32 {
     loop {
         let next = state
-            .entries
+            .live()
             .iter()
             .enumerate()
             .filter(|(_, e)| e.used && !e.mirrored && e.client == client)
