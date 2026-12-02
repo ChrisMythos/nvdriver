@@ -5952,11 +5952,20 @@ mod tests {
         assert_eq!(rm_alloc_wire_len(0x2080, 4), 4);
     }
 
+    /// The buffers hold the largest control the forwarder sends (`control_route` refuses larger
+    /// ones, such as the 79,936-byte NVML power/thermal block, with NOT_SUPPORTED: one element
+    /// cannot carry them and continuation records are not sent). The transport itself is
+    /// exercised with that size in both directions by the core crate's
+    /// `fake_gsp::tests::largest_forwarded_control_roundtrips_and_a_larger_one_is_refused_unsent`.
     #[test]
-    fn r620_rm_transport_accepts_nvml_power_and_thermal_payloads() {
+    fn r620_rm_buffers_hold_the_largest_forwarded_control() {
+        use nv_rs_core::rmapi::r620::MAX_FLAT_PARAMS;
         assert_eq!(R620_FRAME_BYTES, 128 * 1024);
-        assert!(RM_SCRATCH_BYTES >= 79_936 + RM_CONTROL_HEADER_BYTES);
-        assert!(R620_FRAME_BYTES >= 79_936 + RM_CONTROL_HEADER_BYTES);
+        assert!(RM_SCRATCH_BYTES >= MAX_FLAT_PARAMS + RM_CONTROL_HEADER_BYTES);
+        assert!(
+            R620_FRAME_BYTES
+                >= MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES + RM_CONTROL_HEADER_BYTES + MAX_FLAT_PARAMS
+        );
     }
 
     #[test]

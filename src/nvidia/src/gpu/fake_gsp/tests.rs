@@ -4,6 +4,7 @@ use crate::gpu::gsp_transport::{
     recv_rpc, recv_rpc_reassembled, send_rpc, send_rpc_fragmented, wait_for_rm_init_done,
     RingIndices, NV_ERR_RESET_REQUIRED,
 };
+use crate::rmapi::r620::MAX_FLAT_PARAMS;
 
 const CTRL_CMD: u32 = 0x2080_0101;
 
@@ -233,6 +234,41 @@ fn reply_bigger_than_the_link_limit_or_the_frame_is_an_error() {
         NvStatus::INSUFFICIENT_RESOURCES
     );
     assert!(!host.queues.status_broken());
+}
+
+#[test]
+fn largest_forwarded_control_roundtrips_and_a_larger_one_is_refused_unsent() {
+    // The R620 forwarder sends a control flat, in one element, up to `MAX_FLAT_PARAMS` of
+    // parameters (`rmapi::r620::control_route`); the request and the echoed reply then fill
+    // RPC_MAX_LENGTH exactly.
+    let gsp = FakeGsp::new();
+    let mut host = Host::new(&gsp);
+    let payload = control_payload(MAX_FLAT_PARAMS);
+    assert_eq!(RPC_HEADER_BYTES + payload.len(), 0xffd0);
+    let (header, bytes) = host.rpc(func::GSP_RM_CONTROL, &payload, 4).unwrap();
+    assert_eq!((header.rpc_result, bytes), (0, payload.len()));
+    assert_eq!(
+        host.reply_payload(bytes)[RM_CONTROL_HEADER_BYTES..],
+        payload[RM_CONTROL_HEADER_BYTES..]
+    );
+    assert_eq!(gsp.requests()[0].payload, payload);
+    assert_eq!(gsp.requests()[0].pages, 16);
+    gsp.assert_balanced();
+
+    // One byte more, or the 79,936-byte NVML power/thermal block (which needs continuation
+    // records, not sent yet): refused before anything reaches the queue.
+    for params in [MAX_FLAT_PARAMS + 1, 79_936] {
+        let gsp = FakeGsp::new();
+        let mut host = Host::new(&gsp);
+        assert_eq!(
+            host.rpc(func::GSP_RM_CONTROL, &control_payload(params), 4)
+                .unwrap_err(),
+            NvStatus::INVALID_ARGUMENT,
+            "{params}"
+        );
+        assert_eq!(gsp.cursors(), (0, 0, 0, 0), "{params}");
+        assert!(!host.queues.status_broken());
+    }
 }
 
 #[test]
