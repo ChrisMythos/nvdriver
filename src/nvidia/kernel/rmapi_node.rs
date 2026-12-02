@@ -2038,7 +2038,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             return 0;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        crate::gsp_route::close(owner);
+        crate::gsp_route::close(&mut *node, owner);
         #[cfg(not(nv_rs_edu_guest))]
         {
             (&mut *node).close_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), owner) as i32

@@ -732,8 +732,9 @@ pub(crate) unsafe fn end_r620_objects(p: *mut Ga10xGpu) {
     unsafe { &mut *p }.teardown_objects();
 }
 
-/// An R620 GPU's layer goes, after GSP-RM's unload: its system memory is freed when GSP-RM confirmed the stop
-/// (`gsp_stopped`; otherwise it is kept, as the GA10x teardown keeps it), then the rest.
+/// An R620 GPU's layer goes, after GSP-RM's unload: its system memory, and the client pages its last channels held
+/// (`ga10x_objects::drop_stale_pins`), are freed when GSP-RM confirmed the stop (`gsp_stopped`; otherwise they are
+/// kept, as the GA10x teardown keeps its memory), then the rest.
 ///
 /// # Safety
 /// `p` came from [`new_r620`], went through [`end_r620_objects`] and is not used again.
@@ -742,6 +743,7 @@ pub(crate) unsafe fn end_r620(p: *mut Ga10xGpu, gsp_stopped: bool) {
     if let Some(mut h) = unsafe { Heap::from_raw(p) } {
         let g = h.get();
         if gsp_stopped {
+            crate::ga10x_objects::drop_stale_pins(g);
             g.sys.close();
         } else if g.sys.is_open() {
             ga10x_gsp::error(

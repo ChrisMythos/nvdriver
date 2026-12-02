@@ -19,6 +19,8 @@ use nv_rs_core::gpu::gsp_rpc::{MemDescParams, ADDR_FBMEM, ADDR_SYSMEM};
 unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
         -> u32;
+    fn nv_rs_rmapi_os_get_pages(token: u64) -> u32;
+    fn nv_rs_rmapi_os_free_pages(token: u64);
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_tgid() -> u32;
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
@@ -73,10 +75,18 @@ struct Chan {
     inst: u64,
     /// The error notifier's system-memory allocation (nvdriver's OS token), 0 = none.
     err: u64,
-    /// The client's memory objects GSP-RM has the addresses of: USERD (`hUserdMemory[0]`) and the error notifier
-    /// (`hObjectError`, 0 = none). The channel goes before either of them (`channel_using_memory`).
+    /// The client's memory objects GSP-RM has the addresses of: USERD (`hUserdMemory[0]`), the error notifier
+    /// (`hObjectError`) and, on the R620 session, the ECC error notifier (`hObjectEccError`); 0 = none. The channel
+    /// goes before any of them (`channel_using_memory`), as stock makes the channel a dependant of its error and ECC
+    /// contexts (`refAddDependant`, kernel_channel.c:565-600).
     userd_mem: u32,
     err_mem: u32,
+    ecc_mem: u32,
+    /// R620: the system-memory allocations (nvdriver's OS tokens) of USERD, the error notifier and the ECC notifier, on
+    /// each of which the channel holds a use of its own (`nv_rs_rmapi_os_get_pages`) from its creation until GSP-RM
+    /// confirmed its free: the pages and their DMA mapping outlive the memory objects whatever order the frees come
+    /// in, and stay for good when GSP-RM never let the channel go. 0 = none.
+    pins: [u64; 3],
     /// `NVOS04_FLAGS_GROUP_CHANNEL_RUNQUEUE` of the channel (R620: its method buffer and GRCE partner).
     runqueue: u8,
 }
@@ -398,6 +408,19 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
 }
 
 // ---- channel groups, context shares, channels ----
+/// GSP-RM confirmed the free of channel `i` (alone, or with its client): the uses it held on the system memory of its
+/// USERD and notifiers go (`Chan::pins`), the last one frees the pages. Before [`chan_release`].
+fn chan_unpin(g: &mut Ga10xGpu, i: usize) {
+    for pin in g.objs.chan[i].pins.iter_mut() {
+        if *pin != 0 {
+            unsafe { nv_rs_rmapi_os_free_pages(*pin) };
+            *pin = 0;
+        }
+    }
+}
+
+/// Channel `i`'s kernel-side state goes. Uses it still holds on client memory (`Chan::pins`) are left behind for good:
+/// without [`chan_unpin`] first, GSP-RM never confirmed the channel's free.
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
     let old = g.objs.chan[i];
@@ -408,6 +431,8 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.err = 0;
     c.userd_mem = 0;
     c.err_mem = 0;
+    c.ecc_mem = 0;
+    c.pins = [0; 3];
     c.runqueue = 0;
     g.mem.free(c.inst, 0x1000);
     // the engine objects below it went with it in GSP-RM
@@ -683,6 +708,9 @@ pub(crate) fn channel_alloc(
         } else {
             0
         };
+        // GSP-RM 580 gets no ECC notifier from this layer, and the GA10x channel holds no pages of its own
+        c.ecc_mem = 0;
+        c.pins = [0; 3];
     }
     g.objs.chid_set(chid as usize, true);
     if user.len() >= 0x88 {
@@ -1126,7 +1154,8 @@ pub(crate) fn gr_object_alloc(
 }
 
 // ---- channel queries and controls the kernel side answers ----
-/// A channel of `client` whose USERD or error notifier is the client's memory object `memory`: `(channel, group)`.
+/// A channel of `client` whose USERD, error notifier or ECC error notifier is the client's memory object `memory`:
+/// `(channel, group)`.
 pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Option<(u32, u32)> {
     if memory == 0 {
         return None;
@@ -1135,9 +1164,23 @@ pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Op
         .chan
         .iter()
         .find(|c| {
-            c.handle != 0 && c.client == client && (c.userd_mem == memory || c.err_mem == memory)
+            c.handle != 0
+                && c.client == client
+                && (c.userd_mem == memory || c.err_mem == memory || c.ecc_mem == memory)
         })
         .map(|c| (c.handle, c.tsg))
+}
+
+/// The client memory objects (USERD, error notifier, ECC error notifier) of `client`'s channels in the layer, one per
+/// call of `each`: what GSP-RM still has the addresses of while those channels live.
+pub(crate) fn channel_memory(g: &Ga10xGpu, client: u32, mut each: impl FnMut(u32)) {
+    for c in g.objs.chan.iter().filter(|c| c.handle != 0 && c.client == client) {
+        for memory in [c.userd_mem, c.err_mem, c.ecc_mem] {
+            if memory != 0 {
+                each(memory);
+            }
+        }
+    }
 }
 
 #[inline(never)]
@@ -1647,7 +1690,9 @@ pub(crate) fn ctxshare_alloc_620(
 /// GSP-RM's ChID 0 never; the golden channel's below 8), a 4 KiB instance block in the kernel-side video memory
 /// (uncached, zeroed; RAMFC its first 0x200 bytes: `kchannelAllocMem_GM107`), the method buffer of the channel's
 /// runqueue, USERD and the notifiers as the caller described them, PRIVILEGE ADMIN for a CAP_SYS_ADMIN process else
-/// USER, ProcessID = tgid. The client gets CPU-RM's channel id back in `cid` (kernel_channel.c:226-229).
+/// USER, ProcessID = tgid. The client gets CPU-RM's channel id back in `cid` (kernel_channel.c:226-229). Each memory
+/// comes with its system-memory OS token (0: video memory); once GSP-RM has the channel, the channel holds a use of
+/// each (`Chan::pins`).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn channel_alloc_620(
@@ -1657,9 +1702,9 @@ pub(crate) fn channel_alloc_620(
     object: u32,
     class: u32,
     user: &mut [u8],
-    userd: MemDescParams,
+    (userd, userd_token): (MemDescParams, u64),
     err: Option<(MemDescParams, u64)>,
-    ecc: Option<MemDescParams>,
+    ecc: Option<(MemDescParams, u64)>,
 ) -> Result<u32, i32> {
     use objabi::channel_620 as c;
     let t = g.objs.tsg(client, parent).ok_or(EINVAL)?;
@@ -1701,7 +1746,7 @@ pub(crate) fn channel_alloc_620(
             cache_attrib: 0,
         },
         error_notifier: err.map(|(m, _)| m),
-        ecc_error_notifier: ecc,
+        ecc_error_notifier: ecc.map(|(m, _)| m),
         privilege: if admin {
             objabi::PRIVILEGE_ADMIN
         } else {
@@ -1755,6 +1800,26 @@ pub(crate) fn channel_alloc_620(
         } else {
             0
         };
+        // `kchannelConstruct` makes the channel a dependant of its error and ECC contexts (kernel_channel.c:565-600):
+        // the memory cannot go before the channel. Here the channel holds a use of each system-memory allocation
+        // instead, so that the pages GSP-RM writes outlive every order of frees (dropped by `chan_unpin`).
+        ch.ecc_mem = if ecc.is_some() {
+            fw::rd32(user, c::H_OBJECT_ECC_ERROR).unwrap_or(0)
+        } else {
+            0
+        };
+        let tokens = [
+            userd_token,
+            err.map_or(0, |(_, token)| token),
+            ecc.map_or(0, |(_, token)| token),
+        ];
+        for (pin, token) in ch.pins.iter_mut().zip(tokens) {
+            *pin = if token != 0 && unsafe { nv_rs_rmapi_os_get_pages(token) } == 0 {
+                token
+            } else {
+                0
+            };
+        }
         ch.runqueue = runqueue as u8;
     }
     g.objs.chid_set(chid as usize, true);
@@ -2465,6 +2530,7 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
         g.objs.obj[o].handle = 0;
     }
     if let Some(c) = g.objs.chan(client, object) {
+        chan_unpin(g, c);
         chan_release(g, c);
     }
     if let Some(i) = g
@@ -2498,6 +2564,7 @@ pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
     }
     for i in 0..MAX_CHAN {
         if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
+            chan_unpin(g, i);
             chan_release(g, i);
         }
     }
@@ -2518,7 +2585,10 @@ pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
     }
 }
 
-/// The GPU's GSP-RM session ends: all kernel-side object state goes.
+/// The GPU's GSP-RM session ends: all kernel-side object state goes. This runs before GSP-RM unloads, and a channel
+/// still here is one whose free GSP-RM never confirmed (or whose client outlives the session: suspend, removal): the
+/// uses such a channel holds on client memory (`Chan::pins`) stay behind in its free slot until [`drop_stale_pins`]
+/// once GSP-RM confirmed its unload, for good otherwise.
 #[inline(never)]
 pub(crate) fn release_all(g: &mut Ga10xGpu) {
     for i in 0..MAX_OBJ {
@@ -2526,7 +2596,9 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
     }
     for i in 0..MAX_CHAN {
         if g.objs.chan[i].handle != 0 {
+            let pins = g.objs.chan[i].pins;
             chan_release(g, i);
+            g.objs.chan[i].pins = pins;
         }
     }
     for i in 0..MAX_TSG {
@@ -2547,4 +2619,15 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
     let fecs = g.gr_global_pa[9];
     g.sys.free(fecs, g.gr_global_size[9]);
     g.gr_global_pa[9] = 0;
+}
+
+/// GSP-RM confirmed its unload: the uses the session's last channels held on client memory (left by [`release_all`])
+/// go, as stock frees what a channel used once GSP-RM is gone. Nothing allocates channels any more.
+#[inline(never)]
+pub(crate) fn drop_stale_pins(g: &mut Ga10xGpu) {
+    for i in 0..MAX_CHAN {
+        if g.objs.chan[i].handle == 0 {
+            chan_unpin(g, i);
+        }
+    }
 }

@@ -384,13 +384,22 @@ pub(crate) fn pre(
     nested: &mut [u8],
 ) -> Option<i32> {
     if escape == 0x29 && top.len() >= 16 {
-        // NVOS00: hRoot, hObjectParent, hObjectOld, status
+        // NVOS00: hRoot, hObjectParent, hObjectOld, status. GSP-RM's channels go before the memory they use: before a
+        // memory object, the channels using it; before an R620 client, device, subdevice or VA space (the native free
+        // takes the whole subtree, memory objects included), its GSP-RM side
         let (client, object) = (rd(top, 0), rd(top, 8));
-        if object != client && find(client, object).is_none() {
-            if let Some(st) = free_memory_users(client, owner, object) {
-                wr(top, 12, st);
-                return Some(0);
+        let refused = if object == client {
+            r620_free_client_first(client, owner)
+        } else {
+            match find(client, object) {
+                None => free_memory_users(client, owner, object),
+                Some(m) if m.lazy => r620_free_lazy_first(m, client, object, owner),
+                Some(_) => None,
             }
+        };
+        if let Some(st) = refused {
+            wr(top, 12, st);
+            return Some(0);
         }
         return None;
     }
@@ -817,7 +826,8 @@ pub(crate) fn post(
             }
             let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
             if object == root {
-                free_client(root);
+                // an R620 client that GSP-RM had was freed there in `pre` already (`r620_free_client_first`)
+                free_client(None, root);
             } else if let Some(m) = find(root, object).filter(|m| m.lazy) {
                 r620_free_lazy(m, root, parent, object);
             } else if let Some(m) = find(root, object) {
@@ -866,6 +876,101 @@ fn r620_free_lazy(m: Mirror, client: u32, parent: u32, object: u32) {
     );
     let ok = r.0 == Ok(0);
     drop_subtree(if ok { r.1 } else { None }, m.gpu, client, object);
+}
+
+/// Before nvdriver frees an R620 object the forwarder mirrored (device, subdevice, VA space) with everything below it:
+/// its GSP-RM side goes first, the layer's channels there with it, so GSP-RM no longer has the addresses of the memory
+/// objects nvdriver frees next (stock frees a channel before its error and ECC contexts, which it is a dependant of:
+/// `refAddDependant`, kernel_channel.c:565-600). `Some(status)`: GSP-RM refused, the free fails and everything stays,
+/// as `free_memory_users` does. Only for the caller's own client (nvdriver's free refuses another file's); an object
+/// GSP-RM never got is left to `post`, as before.
+#[inline(never)]
+fn r620_free_lazy_first(m: Mirror, client: u32, object: u32, owner: u64) -> Option<u32> {
+    if find_root(m.gpu, client).is_none_or(|r| r.owner != owner)
+        || !crate::gsp_bringup::r620_mirrored(client, object)
+    {
+        return None;
+    }
+    let g = layer(m.gpu)?;
+    // nvdriver's free does not look at NVOS00's hObjectParent: the parent GSP-RM gets is the recorded one
+    let r = g.rm_free(client, m.parent, object);
+    trace(
+        b"R620 free before nvdriver's (client, object, class, status)\0",
+        client,
+        object,
+        m.class,
+        err(r),
+    );
+    if r != Ok(0) {
+        return Some(status(r));
+    }
+    crate::gsp_bringup::r620_forget(client, object);
+    drop_subtree(Some(g), m.gpu, client, object);
+    recount_r620_events();
+    None
+}
+
+/// Before nvdriver frees a client of the caller that the R620 forwarder created in GSP-RM: the client goes in GSP-RM
+/// first, with every object there (the reason is `r620_free_lazy_first`'s). `Some(status)`: GSP-RM refused, the free
+/// fails and everything stays. A client GSP-RM never got is left to `post`.
+#[inline(never)]
+fn r620_free_client_first(client: u32, owner: u64) -> Option<u32> {
+    let root = table()
+        .iter()
+        .find(|m| m.used && m.class == CLASS_ROOT && m.client == client && m.lazy && m.owner == owner)
+        .copied()?;
+    if !crate::gsp_bringup::r620_mirrored(client, client) {
+        return None;
+    }
+    let g = layer(root.gpu)?;
+    let r = g.rm_free(client, 0, client);
+    trace(
+        b"R620 free client before nvdriver's (client, gpu, status)\0",
+        client,
+        root.gpu,
+        err(r),
+        0,
+    );
+    if r != Ok(0) {
+        return Some(status(r));
+    }
+    crate::gsp_bringup::r620_forget(client, client);
+    objs::client_free(g, client);
+    drop_client(root.gpu, client);
+    recount_r620_events();
+    None
+}
+
+/// GSP-RM did not free `client`, whose channels there keep the addresses of its USERD and notifiers, and nvdriver frees
+/// its memory objects next (the file's close): their video memory stays allocated for good, as a range no client owns,
+/// so the allocator never hands those frames out again. Their system memory needs nothing: the channels hold uses of
+/// their own (`ga10x_objects::Chan::pins`). A leak, not a reuse.
+#[inline(never)]
+fn keep_channel_video(node: &mut Node, g: &Ga10xGpu, client: u32) {
+    use nv_rs_core::rmapi::memory::{Backing, Object};
+    objs::channel_memory(g, client, |handle| {
+        let Some(m) = node.classes.memory.find(client, handle) else {
+            return;
+        };
+        if !matches!(m.backing, Backing::Video { .. }) {
+            return;
+        }
+        let kept = Object {
+            client: 0,
+            handle: 0,
+            p2p: 0,
+            duped: true,
+            ..m
+        };
+        let st = node.classes.memory.insert(kept).err().map_or(0, |s| s.0);
+        trace(
+            b"R620 client not freed: its channel's video memory kept (client, memory, status)\0",
+            client,
+            handle,
+            st,
+            0,
+        );
+    });
 }
 
 /// The classes that live in GSP-RM on a GA10x GPU (nvdriver keeps a placeholder for the handle).
@@ -1361,7 +1466,7 @@ fn r620_channel(
     }
     let gpu = g.gpu_id;
     let userd_off = fw::rd64(p, c::USERD_OFFSET).unwrap_or(u64::MAX);
-    let Some((userd, _)) = r620_memdesc(
+    let Some(userd) = r620_memdesc(
         node,
         gpu,
         client,
@@ -1384,7 +1489,7 @@ fn r620_channel(
     let ecc_handle = rd(p, c::H_OBJECT_ECC_ERROR);
     let ecc = if ecc_handle != 0 {
         match r620_memdesc(node, gpu, client, ecc_handle, 0, None) {
-            Some((m, _)) => Some(m),
+            Some(e) => Some(e),
             None => return Ok(ST_INVALID_OBJECT_HANDLE),
         }
     } else {
@@ -1392,8 +1497,8 @@ fn r620_channel(
     };
     trace(
         b"R620 channel memory (USERD, error notifier)\0",
-        userd.base as u32,
-        (userd.base >> 32) as u32,
+        userd.0.base as u32,
+        (userd.0.base >> 32) as u32,
         err.map_or(0, |(m, _)| m.base as u32),
         err.map_or(0, |(m, _)| (m.base >> 32) as u32),
     );
@@ -1493,8 +1598,10 @@ fn subdevice_of(client: u32, gpu: u32) -> Option<u32> {
         .find(|m| m.used && m.client == client && m.class == 0x2080 && m.gpu == gpu)
         .map(|m| m.object)
 }
+/// `client` goes in GSP-RM on every GPU it was mirrored to, after nvdriver freed it or before nvdriver frees it (a
+/// file's close: `node` is given then, for what an R620 client GSP-RM did not free must keep).
 #[inline(never)]
-fn free_client(client: u32) {
+fn free_client(mut node: Option<&mut Node>, client: u32) {
     let roots: [Option<(u32, bool)>; 8] = {
         let mut r = [None; 8];
         let mut n = 0;
@@ -1519,6 +1626,9 @@ fn free_client(client: u32) {
                     };
                     if r == Ok(0) {
                         objs::client_free(g, client);
+                    } else if let Some(node) = node.as_deref_mut() {
+                        // the layer keeps the channels' state (a leak, not a reuse); nvdriver frees the memory next
+                        keep_channel_video(node, g, client);
                     }
                     r
                 }
@@ -1551,15 +1661,15 @@ fn free_client(client: u32) {
     }
 }
 
-/// A file was released: its clients go, in GSP-RM too.
+/// A file was released: its clients go, in GSP-RM too, before nvdriver frees them (`close_full`) with their memory.
 #[inline(never)]
-pub(crate) fn close(owner: u64) {
+pub(crate) fn close(node: &mut Node, owner: u64) {
     while let Some(c) = table()
         .iter()
         .find(|e| e.used && e.class == CLASS_ROOT && e.owner == owner)
         .map(|e| e.client)
     {
-        free_client(c);
+        free_client(Some(&mut *node), c);
     }
 }
 

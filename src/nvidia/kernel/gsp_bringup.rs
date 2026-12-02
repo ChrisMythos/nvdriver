@@ -1716,6 +1716,16 @@ pub(crate) fn r620_forget(client: u32, object: u32) -> bool {
     rm_forward().forget(client, object)
 }
 
+/// Whether the forwarder created `client`'s `object` (the client's root when `object == client`) in GSP-RM; nothing
+/// changes. Under the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_mirrored(client: u32, object: u32) -> bool {
+    rm_forward()
+        .entries
+        .iter()
+        .any(|e| e.used && e.mirrored && e.client == client && e.object == object)
+}
+
 /// Called with the RM ioctl lock held after the local server answered `escape`.
 /// Replays NOT_SUPPORTED controls and allocations on GSP-RM and tracks mirror-able objects.
 #[cfg(not(nv_rs_edu_guest))]
