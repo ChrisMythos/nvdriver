@@ -2485,6 +2485,53 @@ fn userd_frames_outlive_their_memory_object() {
     assert_eq!(extents(&world), 0);
 }
 
+/// The kind a `0x40` allocation reports: the GV100 model's (PITCH for a pitch surface,
+/// GENERIC_16BX2 with BLOCK_LINEAR) on a Volta, and `memmgrChooseKind_TU102`'s
+/// GENERIC_MEMORY on an Ada GPU run by GSP-RM 620, for both formats.
+#[test]
+fn video_memory_kind_follows_the_memory_manager_of_the_gpu() {
+    use crate::rmapi::memory::Backing;
+    let video_kind =
+        |world: &World, handle: u32| match world.node.classes.memory.find(world.client, handle) {
+            Some(object) => match object.backing {
+                Backing::Video { pte_kind, .. } => Some(pte_kind),
+                _ => None,
+            },
+            None => None,
+        };
+    // the workload's 2 MiB request (capture record 724), pitch; then the same as BLOCK_LINEAR
+    let pitch = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    let mut block_linear = pitch.clone();
+    put(&mut block_linear, 24, word(&pitch, 24) | 2 << 16);
+    for ada in [false, true] {
+        let mut world = World::bare();
+        if ada {
+            world.node.gpus.facts_mut(GPU).unwrap().r620_identity.boot42 = Some(0x1920_0000);
+        }
+        let client = world.client;
+        let mut device = [0u8; 56];
+        put(&mut device, 4, client);
+        device[48] = 2;
+        assert_eq!(world.alloc(client, DEVICE, 0x80, &device).0, 0);
+        for (handle, request, volta_kind) in [
+            (0x5c00_0071, &pitch, 0x00),
+            (0x5c00_0072, &block_linear, 0xfe),
+        ] {
+            let mut request = request.clone();
+            put(&mut request, 0, client);
+            let (status, reply) = world.alloc(DEVICE, handle, memory::CLASS_VIDEO, &request);
+            assert_eq!(status, 0);
+            let kind = if ada { 0x06 } else { volta_kind };
+            assert_eq!(word(&reply, 32), u32::from(kind), "format, ada={ada}");
+            assert_eq!(
+                video_kind(&world, handle),
+                Some(kind),
+                "PTE kind, ada={ada}"
+            );
+        }
+    }
+}
+
 fn os_event(client: u32, fd: u32) -> [u8; 16] {
     let mut top = [0u8; 16];
     put(&mut top, 0, client);

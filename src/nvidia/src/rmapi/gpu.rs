@@ -4197,10 +4197,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(device) = self.device_above(object) else {
             return status::INVALID_OBJECT_PARENT;
         };
-        let region = self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .and_then(|facts| facts.video);
+        let facts = self.gpus.facts_mut(device.gpu_id);
+        let region = facts.as_ref().and_then(|facts| facts.video);
+        // An Ada GPU run by GSP-RM 620 (its R620 identity was copied at open) has the Turing
+        // memory manager, which picks the kind itself (`memmgrChooseKind_TU102`).
+        let turing_kinds = facts.is_some_and(|facts| facts.r620_identity.boot42.is_some());
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
             return status::NOT_SUPPORTED;
@@ -4208,7 +4209,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
-        let granted = match self
+        let mut granted = match self
             .classes
             .memory
             .video_alloc(device.gpu_id, params, &region)
@@ -4216,6 +4217,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(granted) => granted,
             Err(status) => return status,
         };
+        // `memmgrAllocHal_GM107` returns the chosen kind as the format (mem_mgr_gm107.c:477,
+        // mem_utils.c:1575): GENERIC_MEMORY for an uncompressed colour surface on Turing+
+        // (mem_mgr_tu102.c:230-247), where the GV100 model answers PITCH or GENERIC_16BX2. The
+        // object's PTE kind follows, so UVM maps it with a kind the GPU supports.
+        if turing_kinds
+            && let Some(kind) = crate::gpu::gsp_client::turing_alloc_kind(get(params, 4))
+        {
+            put(params, 32, u32::from(kind));
+            granted.pte_kind = kind;
+        }
         let scrub_status = self.engine.scrub_video_memory(
             device.gpu_id,
             granted.offset,
