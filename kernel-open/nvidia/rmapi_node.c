@@ -990,6 +990,8 @@ static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct pag
         return false;
     }
     dm->sg_mapped = true;
+    pr_debug("nvidia_rs: DMA map of %llu pages: %u CPU segments, %u DMA segments, first DMA address %pad\n",
+             dm->count, dm->sgt.orig_nents, dm->sgt.nents, &sg_dma_address(dm->sgt.sgl));
     return true;
 }
 
