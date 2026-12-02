@@ -3062,6 +3062,64 @@ fn v1_list_count(params: &[u8], nested: &[u8], max: usize) -> Result<usize, NvSt
     Ok(count)
 }
 
+/// `getBusInfos` (kern_bus_ctrl.c:263-578) over the `{ index, data }` pairs of `list` for the
+/// R620 Ada GPU `gpu_id`, as stock CPU-RM answers them for a GSP client
+/// (`r620::bus_info_source`): index by index, the first error ends the list and is the status.
+/// The link registers are read once, when the first index needs them.
+#[inline(never)]
+fn ada_bus_info_list(
+    os: &mut dyn OsMemory,
+    gpu_id: u32,
+    client: u32,
+    subdevice: u32,
+    list: &mut [u8],
+) -> NvStatus {
+    use crate::rmapi::r620::{self, BusInfoSource};
+    let mut link: Option<[u32; 4]> = None;
+    // One index on GSP-RM: BUS_GET_INFO_V2 with a list of one (`kbusSendBusInfo`).
+    let on_gsp = |os: &mut dyn OsMemory, index: u32| -> Result<u32, NvStatus> {
+        let mut pair = [0u8; 8];
+        put(&mut pair, 0, index);
+        match os.ada_gsp_list_control(
+            gpu_id,
+            client,
+            subdevice,
+            r620::CMD_BUS_GET_INFO_V2,
+            r620::BUS_GET_INFO_V2_PARAMS,
+            &mut pair,
+        ) {
+            status::OK => Ok(get(&pair, 4)),
+            error => Err(error),
+        }
+    };
+    for pair in list.as_chunks_mut::<8>().0 {
+        let index = get(pair, 0);
+        let data = match r620::bus_info_source(index) {
+            BusInfoSource::Value(value) => Ok(value),
+            BusInfoSource::Address => {
+                bus_info_lookup(gpu_id, index).ok_or(status::INVALID_ARGUMENT)
+            }
+            BusInfoSource::Link(register) => match link {
+                Some(regs) => Ok(regs[register]),
+                None => os.ada_pcie_link_regs(gpu_id).map(|regs| {
+                    link = Some(regs);
+                    regs[register]
+                }),
+            },
+            BusInfoSource::Gsp => on_gsp(&mut *os, index),
+            BusInfoSource::GspGenInfo => {
+                Ok(on_gsp(&mut *os, r620::BUS_INFO_INDEX_PCIE_GEN_INFO).unwrap_or(0))
+            }
+            BusInfoSource::Invalid => Err(status::INVALID_ARGUMENT),
+        };
+        match data {
+            Ok(data) => put(pair, 4, data),
+            Err(error) => return error,
+        }
+    }
+    status::OK
+}
+
 fn bus_info_lookup(gpu_id: u32, idx: u32) -> Option<u32> {
     let domain = gpu_id >> 16;
     let bus = (gpu_id >> 8) & 0xff;
@@ -5496,13 +5554,44 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0x0073_0102
                 | 0x0073_0107 => {}
                 CMD_GPU_GID_INFO if matches!(get(params, 4), 0 | 2) => {}
+                // BUS_GET_INFO v1: stock converts it to V2 in CPU-RM
+                // (`V2_CONVERTER(_NV2080_CTRL_CMD_BUS_GET_INFO)`, rmapi_deprecated_control.c:566-582)
+                // and the V2 handler takes a zero count as INVALID_ARGUMENT
+                // (`subdeviceCtrlCmdBusGetInfoV2_IMPL`, kern_bus_ctrl.c:599-613).
                 CMD_BUS_INFO => {
-                    return bus_info_v1_values(params, self.nested, |index| match index {
-                        // Type (PCIe), bus, device, and domain. Link metrics require
-                        // separate live PCIe data.
-                        0 | 0xf | 0x10 | 0x2c => bus_info_lookup(entry.gpu_id, index),
-                        _ => None,
-                    });
+                    let count = match v1_list_count(
+                        params,
+                        self.nested,
+                        crate::rmapi::r620::BUS_INFO_MAX_LIST_SIZE,
+                    ) {
+                        Ok(0) => return status::INVALID_ARGUMENT,
+                        Ok(count) => count,
+                        Err(error) => return error,
+                    };
+                    return ada_bus_info_list(
+                        &mut *self.os,
+                        entry.gpu_id,
+                        object.client,
+                        object.handle,
+                        &mut self.nested[..8 * count],
+                    );
+                }
+                // BUS_GET_INFO_V2 (flags 0x10118: CPU-RM answers, g_subdevice_nvoc.c:11002-11005).
+                CMD_BUS_INFO_V2 => {
+                    if params.len() < crate::rmapi::r620::BUS_GET_INFO_V2_PARAMS {
+                        return status::INVALID_PARAM_STRUCT;
+                    }
+                    let count = get(params, 0) as usize;
+                    if count == 0 || count > crate::rmapi::r620::BUS_INFO_MAX_LIST_SIZE {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    return ada_bus_info_list(
+                        &mut *self.os,
+                        entry.gpu_id,
+                        object.client,
+                        object.handle,
+                        &mut params[4..4 + 8 * count],
+                    );
                 }
                 // The deprecated v1 BIOS_GET_INFO: stock converts it in CPU-RM
                 // (`V2_CONVERTER(_NV2080_CTRL_CMD_BIOS_GET_INFO)`, rmapi_deprecated_control.c:546-562)

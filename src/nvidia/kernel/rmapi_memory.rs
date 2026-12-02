@@ -84,6 +84,10 @@ impl OsMemory for KernelOs {
         crate::gsp_bringup::r620_usd_polling(gpu)
     }
 
+    fn ada_pcie_link_regs(&mut self, gpu: u32) -> Result<[u32; 4], NvStatus> {
+        crate::gsp_bringup::r620_pcie_link_regs(gpu)
+    }
+
     fn ada_gsp_list_control(
         &mut self,
         gpu: u32,

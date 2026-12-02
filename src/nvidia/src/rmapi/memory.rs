@@ -1213,6 +1213,13 @@ pub trait OsMemory {
         false
     }
 
+    /// The PCIe Link Capabilities and Link Control | Link Status << 16 registers of the GPU and
+    /// of the PCIe root port above it, in that order, from config space (stock CPU-RM's
+    /// `kbifControlGetPCIEInfo`, kernel_bif.c:1427-1720); 0 for a register that cannot be read.
+    fn ada_pcie_link_regs(&mut self, _gpu: u32) -> Result<[u32; 4], NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+
     /// One flat control on GSP-RM 620 of this GPU whose parameter structure is
     /// `{ NvU32 count; { NvU32 index; NvU32 data; } list[]; }` of `struct_len` bytes: the
     /// structure is built from `list` (count = `list.len() / 8`, the rest zero), sent on the

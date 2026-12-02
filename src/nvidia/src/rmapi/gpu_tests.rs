@@ -3126,11 +3126,20 @@ struct AdaOs {
     gsp: Vec<(u32, usize, Vec<u8>)>,
     /// GSP-RM's status for every list control (0: it answers).
     gsp_status: u32,
+    /// The PCIe link registers (GPU LNKCAP, GPU LNKCTL | LNKSTA << 16, root LNKCAP, root
+    /// LNKCTL | LNKSTA << 16) and how often they were read.
+    link: Option<[u32; 4]>,
+    link_reads: usize,
 }
 
 impl super::memory::OsMemory for AdaOs {
     fn ada_rusd_polling(&mut self, _gpu: u32) -> bool {
         self.polling
+    }
+    fn ada_pcie_link_regs(&mut self, gpu: u32) -> Result<[u32; 4], nv_rs_abi::NvStatus> {
+        assert_eq!(gpu, 0x0b00);
+        self.link_reads += 1;
+        self.link.ok_or(status::GPU_IS_LOST)
     }
     /// GSP-RM of the stock capture's 4090: VBIOS 95.02.3C.00.EA (REVISION 0x95023c00,
     /// OEM_REVISION 0xea), BUS_GET_INFO_V2 GEN_INFO 0x333000 (cuda-probe seq 46).
@@ -3149,7 +3158,7 @@ impl super::memory::OsMemory for AdaOs {
         if self.gsp_status != 0 {
             return nv_rs_abi::NvStatus(self.gsp_status);
         }
-        for pair in list.chunks_exact_mut(8) {
+        for pair in list.as_chunks_mut::<8>().0 {
             let index = word(pair, 0);
             let data = match (cmd, index) {
                 (0x2080_0810, 0) => 0x9502_3c00,
@@ -3392,4 +3401,194 @@ fn ada_bios_info_v1_goes_to_gsp_as_v2() {
         status::NOT_SUPPORTED.0
     );
     assert_eq!(nested, index_list(&[0, 1]));
+}
+
+/// The 4090's link registers on the stock capture's host: LNKCAP 0x457904 (Gen4 x16) under a
+/// root port with LNKCAP 0x737904 [cuda-probe seq 46]; link control/status Gen4 x16.
+const ADA_LINK: [u32; 4] = [0x0045_7904, 0x7104_0040, 0x0073_7904, 0x7104_0040];
+
+/// `{ count; { index, data }[0x34] }` of `indices`.
+fn bus_v2(indices: &[u32]) -> Vec<u8> {
+    let mut params = std::vec![0u8; 420];
+    params[0..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
+    for (slot, &index) in indices.iter().enumerate() {
+        params[4 + 8 * slot..8 + 8 * slot].copy_from_slice(&index.to_le_bytes());
+    }
+    params
+}
+
+fn bus_v2_data(params: &[u8], count: usize) -> Vec<u32> {
+    (0..count).map(|slot| word(params, 8 + 8 * slot)).collect()
+}
+
+/// BUS_GET_INFO_V2 as stock CPU-RM answers libcuda on this host [cuda-probe seq 44 and 46]:
+/// constants and the address locally, the link capabilities from config space, GEN_INFO from
+/// GSP-RM with a list of one (`kbusSendBusInfo`).
+#[test]
+fn ada_bus_info_v2_matches_the_stock_capture() {
+    let mut ada = ada();
+    let sub = ada.subdevice;
+    let mut os = AdaOs {
+        link: Some(ADA_LINK),
+        ..Default::default()
+    };
+    let mut params = bus_v2(&[0, 2, 0xb]);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO_V2, &mut params, &mut []),
+        0
+    );
+    assert_eq!(bus_v2_data(&params, 3), [3, 0, 5]);
+    assert!(os.gsp.is_empty());
+    assert_eq!(os.link_reads, 0);
+    let mut params = bus_v2(&[0xf, 0x10, 0x2c, 0x2d, 3, 6]);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO_V2, &mut params, &mut []),
+        0
+    );
+    assert_eq!(
+        bus_v2_data(&params, 6),
+        [0xb, 0, 0, 0x0033_3000, 0x0045_7904, 0x0073_7904]
+    );
+    assert_eq!(
+        os.gsp,
+        [(0x2080_1823, 420, std::vec![0x2d, 0, 0, 0, 0, 0, 0, 0])]
+    );
+    assert_eq!(os.link_reads, 1);
+    // link control/status of the GPU and the root port, the board's and upstream are the GPU's
+    let mut params = bus_v2(&[7, 8, 9, 0xa, 0x16, 0x17, 5, 4]);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO_V2, &mut params, &mut []),
+        0
+    );
+    assert_eq!(
+        bus_v2_data(&params, 8),
+        [
+            0x7104_0040,
+            0x7104_0040,
+            0x7104_0040,
+            0x7104_0040,
+            0x0045_7904,
+            0x7104_0040,
+            0x0045_7904,
+            0x0073_7904
+        ]
+    );
+    // the count: 1..=0x34 (subdeviceCtrlCmdBusGetInfoV2_IMPL)
+    let mut params = bus_v2(&[]);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO_V2, &mut params, &mut []),
+        status::INVALID_ARGUMENT.0
+    );
+    params[0..4].copy_from_slice(&0x35u32.to_le_bytes());
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO_V2, &mut params, &mut []),
+        status::INVALID_ARGUMENT.0
+    );
+    let mut full = bus_v2(&[0; 0x34]);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO_V2, &mut full, &mut []),
+        0
+    );
+    assert_eq!(bus_v2_data(&full, 0x34), [3; 0x34]);
+}
+
+/// The first failing index ends the list with its status (getBusInfos :563-574): an unknown
+/// index, a GSP-RM error; UPSTREAM / BOARD GEN_INFO squash GSP-RM's error to 0.
+#[test]
+fn ada_bus_info_errors_follow_get_bus_infos() {
+    let mut ada = ada();
+    let sub = ada.subdevice;
+    let mut os = AdaOs {
+        link: Some(ADA_LINK),
+        ..Default::default()
+    };
+    let mut params = bus_v2(&[0, 0x40, 2]);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO_V2, &mut params, &mut []),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(word(&params, 8), 3);
+    assert_eq!(word(&params, 24), 0);
+    os.gsp_status = status::NOT_SUPPORTED.0;
+    let mut params = bus_v2(&[0x2f, 0x30, 0]);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO_V2, &mut params, &mut []),
+        0
+    );
+    assert_eq!(bus_v2_data(&params, 3), [0, 0, 3]);
+    assert_eq!(os.gsp.len(), 2);
+    assert!(os.gsp.iter().all(|call| call.2[..4] == [0x2d, 0, 0, 0]));
+    let mut params = bus_v2(&[0, 0x1c, 2]);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO_V2, &mut params, &mut []),
+        status::NOT_SUPPORTED.0
+    );
+    // NONCOHERENT_DMA_FLAGS and the other CPU-RM indices nvdriver leaves to GSP-RM
+    os.gsp_status = 0;
+    os.gsp.clear();
+    let mut params = bus_v2(&[0xc, 0x33]);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO_V2, &mut params, &mut []),
+        0
+    );
+    assert_eq!(bus_v2_data(&params, 2), [0x5a5a_000c, 0x5a5a_0033]);
+    assert_eq!(os.gsp.len(), 2);
+    // without the link registers (the GPU went away) the error is the answer
+    os.link = None;
+    let mut params = bus_v2(&[0, 3]);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO_V2, &mut params, &mut []),
+        status::GPU_IS_LOST.0
+    );
+}
+
+/// BUS_GET_INFO v1 goes the V2 way (`V2_CONVERTER(_NV2080_CTRL_CMD_BUS_GET_INFO)`): the nested
+/// list is answered in place; a count above 0x34 is OUT_OF_RANGE, a zero count INVALID_ARGUMENT.
+#[test]
+fn ada_bus_info_v1_converts_to_v2() {
+    let mut ada = ada();
+    let sub = ada.subdevice;
+    let mut os = AdaOs {
+        link: Some(ADA_LINK),
+        ..Default::default()
+    };
+    let mut nested = index_list(&[7]);
+    let mut params = v1_block(1, 0x7fff_0000_1000);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO, &mut params, &mut nested),
+        0
+    );
+    assert_eq!(word(&nested, 4), 0x7104_0040);
+    let mut nested = index_list(&[0x2d, 6, 3]);
+    let mut params = v1_block(3, 0x7fff_0000_1000);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO, &mut params, &mut nested),
+        0
+    );
+    assert_eq!(
+        [4, 12, 20].map(|offset| word(&nested, offset)),
+        [0x0033_3000, 0x0073_7904, 0x0045_7904]
+    );
+    let mut nested = index_list(&[0; 0x34]);
+    let mut params = v1_block(0x34, 0x7fff_0000_1000);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO, &mut params, &mut nested),
+        0
+    );
+    assert_eq!(word(&nested, 0x33 * 8 + 4), 3);
+    let mut params = v1_block(0x35, 0x7fff_0000_1000);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO, &mut params, &mut nested),
+        status::OUT_OF_RANGE.0
+    );
+    let mut params = v1_block(0, 0x7fff_0000_1000);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO, &mut params, &mut nested),
+        status::INVALID_ARGUMENT.0
+    );
+    let mut params = v1_block(1, 0);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BUS_INFO, &mut params, &mut nested),
+        status::INVALID_ARGUMENT.0
+    );
 }

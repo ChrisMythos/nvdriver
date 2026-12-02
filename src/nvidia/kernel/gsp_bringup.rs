@@ -178,6 +178,7 @@ struct LinuxGspPciInfo {
 
 unsafe extern "C" {
     fn nv_rs_pci_gsp_info(pci: *mut c_void, info: *mut LinuxGspPciInfo) -> i32;
+    fn nv_rs_pci_link_regs(pci: *mut c_void, regs: *mut u32) -> i32;
     fn nv_rs_firmware_request(
         pci: *mut c_void,
         name: *const u8,
@@ -772,6 +773,21 @@ pub(crate) fn copy_r620_gpu_identity(pci: *mut c_void, gpu_id: u32, out: &mut R6
         {
             out.usermode_legacy = unsafe { nv_rs_r620_usermode_legacy() };
         }
+    }
+}
+
+/// The PCIe link registers of `gpu_id` and of its root port (`nv_rs_pci_link_regs`: GPU LNKCAP, GPU
+/// LNKCTL | LNKSTA << 16, root LNKCAP, root LNKCTL | LNKSTA << 16; 0 where unreadable), read from config space as
+/// stock CPU-RM's `kbifControlGetPCIEInfo` does (kernel_bif.c:1427-1720). GPU_IS_LOST once the GPU is gone.
+#[inline(never)]
+pub(crate) fn r620_pcie_link_regs(gpu_id: u32) -> Result<[u32; 4], NvStatus> {
+    use nv_rs_core::rmapi::status;
+
+    let lease = unsafe { crate::gpu_registry::acquire_gpu_id(gpu_id) }.map_err(|_| status::GPU_IS_LOST)?;
+    let mut regs = [0u32; 4];
+    match unsafe { nv_rs_pci_link_regs(lease.pci_token(), regs.as_mut_ptr()) } {
+        0 => Ok(regs),
+        _ => Err(status::GPU_IS_LOST),
     }
 }
 

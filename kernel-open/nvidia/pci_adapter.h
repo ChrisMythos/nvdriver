@@ -26,6 +26,8 @@ struct nv_rs_pci_gsp_info {
     u32 pcie_link_cap;
 };
 int nv_rs_pci_gsp_info(struct nv_rs_pci *pci, struct nv_rs_pci_gsp_info *info);
+/* GPU and root-port PCIe LNKCAP, LNKCTL | LNKSTA << 16 (regs[4]); 0 where unreadable. */
+int nv_rs_pci_link_regs(struct nv_rs_pci *pci, u32 *regs);
 /* Caller quiesces engines/IRQs first; leases retain OS resources until drained. */
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci);
 int nv_rs_pci_power_get(struct nv_rs_pci *pci);

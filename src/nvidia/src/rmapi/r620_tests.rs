@@ -115,5 +115,46 @@ fn other_controls_follow_the_local_status() {
     assert_eq!(control_route(0x00de_0001, NS, None, 8), Route::Local);
     // GSP-RM's answer replaces the local one
     assert_eq!(control_route(0x0080_0289, 0, DEV, 8), Route::Gsp);
+    // CPU-RM's own answer is final, whatever it is
+    for status in [0, NS, 0x1f] {
+        assert_eq!(control_route(0x2080_1823, status, SUB, 420), Route::Local);
+        assert_eq!(control_route(0x2080_01a3, status, SUB, 320), Route::Local);
+        assert_eq!(
+            control_route(0x00de_0001, status, Some(0xde), 8),
+            Route::Local
+        );
+    }
     assert_eq!(control_route(0x2080_012f, 0, SUB, 1824), Route::Gsp);
+}
+
+/// `getBusInfos` (kern_bus_ctrl.c:263-578) for a GSP client, index by index: what goes to GSP-RM
+/// one index at a time, what comes from PCIe config space, what is a constant.
+#[test]
+fn bus_info_sources_follow_get_bus_infos() {
+    use BusInfoSource::*;
+    let expected = |index: u32| match index {
+        0x00 | 0x13 | 0x2e => Value(3),
+        0x02 => Value(0),
+        0x0b => Value(5),
+        0x03 | 0x05 | 0x16 => Link(LINK_GPU_CAPS),
+        0x04 | 0x06 => Link(LINK_ROOT_CAPS),
+        0x07 | 0x09 | 0x17 => Link(LINK_GPU_CTRL_STATUS),
+        0x08 | 0x0a => Link(LINK_ROOT_CTRL_STATUS),
+        0x0f | 0x10 | 0x2c => Address,
+        0x2f | 0x30 => GspGenInfo,
+        0x34.. => Invalid,
+        _ => Gsp,
+    };
+    for index in 0..0x40 {
+        assert_eq!(bus_info_source(index), expected(index), "{index:#x}");
+    }
+    assert_eq!(bus_info_source(u32::MAX), Invalid);
+    // the bSendRpc set for a GSP client (kern_bus_ctrl.c:279-310)
+    for index in [
+        0x2d, 0x14, 0x19, 0x1a, 0x1b, 0x20, 0x21, 0x22, 0x23, 0x28, 0x29, 0x2a, 0x2b, 0x18, 0x1c,
+        0x1d, 0x1e, 0x1f, 0x24, 0x25, 0x26, 0x27,
+    ] {
+        assert_eq!(bus_info_source(index), Gsp, "{index:#x}");
+    }
+    assert_eq!(BUS_GET_INFO_V2_PARAMS, 4 + 8 * BUS_INFO_MAX_LIST_SIZE);
 }

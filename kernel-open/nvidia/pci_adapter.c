@@ -120,6 +120,45 @@ int nv_rs_pci_gsp_info(struct nv_rs_pci *p, struct nv_rs_pci_gsp_info *info)
     mutex_unlock(&p->access);
     return error;
 }
+/* The PCIe link registers stock CPU-RM reads for NV2080_CTRL_CMD_BUS_GET_INFO_V2
+ * (kbifControlGetPCIEInfo, 620.73.04 kernel_bif.c:1427-1720): regs[0] the GPU's
+ * Link Capabilities, regs[1] its Link Control | Link Status << 16 (one dword at
+ * LNKCTL, as kbifGetGpuLinkCapabilities / kbifGetGpuLinkControlStatus read them,
+ * :1256-1312), regs[2] and regs[3] the same of the PCIe root port above the GPU
+ * (clPcieReadPortConfigReg on gpuClData.rootPort, :1583-1675). A register that
+ * cannot be read, or a missing root port, reads 0, as stock squashes those reads.
+ * Config space only: no BAR access. */
+int nv_rs_pci_link_regs(struct nv_rs_pci *p, u32 *regs)
+{
+    struct pci_dev *pdev, *root;
+    int i;
+
+    if (!p || !regs)
+        return -EINVAL;
+    for (i = 0; i < 4; i++)
+        regs[i] = 0;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) {
+        mutex_unlock(&p->access);
+        return -ENODEV;
+    }
+    pdev = p->pdev;
+    if (pci_is_pcie(pdev)) {
+        if (pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &regs[0]))
+            regs[0] = 0;
+        if (pcie_capability_read_dword(pdev, PCI_EXP_LNKCTL, &regs[1]))
+            regs[1] = 0;
+    }
+    root = pcie_find_root_port(pdev);
+    if (root) {
+        if (pcie_capability_read_dword(root, PCI_EXP_LNKCAP, &regs[2]))
+            regs[2] = 0;
+        if (pcie_capability_read_dword(root, PCI_EXP_LNKCTL, &regs[3]))
+            regs[3] = 0;
+    }
+    mutex_unlock(&p->access);
+    return 0;
+}
 /* Temporary access reference for a sleepable adapter operation. The caller
  * pins this PCI owner and drains its operation before removal. A PCI resume
  * may sleep, so it runs outside the BAR-access mutex. */
