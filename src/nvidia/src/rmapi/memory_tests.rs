@@ -17,7 +17,9 @@
 use super::client::UserWrites;
 use super::escape;
 use super::gpu::GpuFacts;
-use super::memory::{MappingContext, OsMemory, OsToken, VideoRegion};
+use super::memory::{
+    Backing, Extent, MappingContext, Object, OsMemory, OsToken, Table, VideoRegion, PARAMS,
+};
 use super::node::{Call, ControlNode, Step};
 use super::server::Caller;
 use super::status;
@@ -50,6 +52,8 @@ struct Recorder {
     flushes: usize,
     context_status: u32,
     lock_status: u32,
+    /// What `video_reuse_blocked` answers (the oracle's fixture has no stale TLBs: false).
+    reuse_blocked: bool,
 }
 
 impl Recorder {
@@ -201,6 +205,9 @@ impl OsMemory for Recorder {
         Err(status::NO_MEMORY)
     }
     fn unmap_video(&mut self, _: u32, _: u64) {}
+    fn video_reuse_blocked(&mut self, _: u32) -> bool {
+        self.reuse_blocked
+    }
 }
 
 fn v100() -> Gpu {
@@ -486,4 +493,216 @@ fn original_memory_record() {
         counts["D"],
         counts["G"]
     );
+}
+
+// ---- release_backing and export pins (VRAM scrub plan S1) ----
+
+const GPU: u32 = 7;
+const REGION: VideoRegion = VideoRegion {
+    base: 0x20_0000,
+    last: 0x3fff_ffff,
+};
+
+/// A 4 MiB video memory request at 2 MiB alignment (the first request of the captured CUDA run, as
+/// `memory::tests::workload_video_request` builds it).
+fn video_request() -> [u8; PARAMS] {
+    let mut block = [0u8; PARAMS];
+    block[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+    block[8..12].copy_from_slice(&0x1_c101u32.to_le_bytes());
+    block[24..28].copy_from_slice(&0x1800_0000u32.to_le_bytes());
+    block[64..72].copy_from_slice(&0x28_0000u64.to_le_bytes());
+    block[72..80].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    block
+}
+
+/// Grants a request on `gpu` and records it as object `(client, handle)`.
+fn grant(table: &mut Table, gpu: u32, client: u32, handle: u32) -> Object {
+    let mut block = video_request();
+    let granted = table.video_alloc(gpu, &mut block, &REGION).unwrap();
+    let object = Object {
+        client,
+        handle,
+        gpu,
+        size: granted.size,
+        backing: Backing::Video {
+            offset: granted.offset,
+            bytes: granted.size,
+            page: granted.page,
+            pte_kind: granted.pte_kind,
+        },
+        p2p: 0,
+        duped: false,
+    };
+    table.insert(object).unwrap();
+    object
+}
+
+fn next_offset(table: &mut Table, gpu: u32) -> u64 {
+    let mut block = video_request();
+    table.video_alloc(gpu, &mut block, &REGION).unwrap().offset
+}
+
+fn extent(object: &Object) -> Extent {
+    let Backing::Video { offset, bytes, .. } = object.backing else {
+        unreachable!()
+    };
+    Extent {
+        base: offset,
+        last: offset + bytes - 1,
+    }
+}
+
+/// An extent only an export slot pins (its handle and every alias freed) is still allocated: `video_alloc` never
+/// hands it out and the statistics count it, as stock keeps the export client's dup (rmobjexportimport.c:499-540).
+/// Once the pin goes and the backing is released, the frames are allocatable again.
+#[test]
+fn export_pinned_video_is_never_granted_and_counts_as_allocated() {
+    let mut table: Table = Table::new();
+    let mut os = Recorder::default();
+    let a = grant(&mut table, GPU, 1, 10);
+    assert_eq!(extent(&a).base, REGION.base);
+    let alias = Object {
+        client: 2,
+        handle: 20,
+        duped: true,
+        ..a
+    };
+    table.insert(alias).unwrap();
+    assert!(table.pin_export(a.gpu, a.backing));
+    // the handle and its alias go: only the pin holds the frames
+    for (client, handle) in [(1, 10), (2, 20)] {
+        let removed = table.remove(client, handle).unwrap();
+        assert!(table.release_backing(&removed, &mut os), "pinned: kept");
+    }
+    assert!(table.objects.iter().flatten().next().is_none());
+    let size = extent(&a).last - extent(&a).base + 1;
+    assert_eq!(table.video_allocated_bytes(GPU), Ok(size));
+    let region = Extent {
+        base: REGION.base,
+        last: REGION.last,
+    };
+    assert_eq!(
+        table.video_heap_stats(GPU, region),
+        Ok((size, REGION.last - extent(&a).last))
+    );
+    let b = next_offset(&mut table, GPU);
+    assert!(b > extent(&a).last, "a pinned extent is never granted");
+    // the export goes: unpin, then release
+    table.unpin_export(a.gpu, a.backing);
+    assert!(!table.release_backing(&a, &mut os));
+    assert_eq!(table.video_allocated_bytes(GPU), Ok(0));
+    assert_eq!(next_offset(&mut table, GPU), extent(&a).base);
+    assert!(os.events.is_empty(), "video memory asks nothing of the OS");
+}
+
+/// Pins of another GPU's video memory, and pins of other backing kinds, do not hold this GPU's frames.
+#[test]
+fn export_pins_of_other_gpus_and_kinds_are_ignored() {
+    let mut table: Table = Table::new();
+    let first = next_offset(&mut table, GPU);
+    assert!(table.pin_export(
+        GPU + 1,
+        Backing::Video {
+            offset: first,
+            bytes: 0x40_0000,
+            page: 0x20_0000,
+            pte_kind: 0,
+        }
+    ));
+    assert!(table.pin_export(
+        GPU,
+        Backing::System {
+            pages: 3,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+        }
+    ));
+    assert_eq!(next_offset(&mut table, GPU), first);
+    assert_eq!(table.video_allocated_bytes(GPU), Ok(0));
+    assert_eq!(table.video_allocated_bytes(GPU + 1), Ok(0x40_0000));
+}
+
+/// `release_backing` releases nothing while an alias or an export pin lives, and releases system pages exactly
+/// once when the last reference goes.
+#[test]
+fn release_backing_waits_for_the_last_alias_or_pin() {
+    let mut table: Table = Table::new();
+    // token 0 names no pages (`backing_shares_resource`): start the fixture's numbering at 5
+    let mut os = Recorder {
+        next: 5,
+        ..Recorder::default()
+    };
+    let pages = os.alloc_pages(GPU, 1, 0x1000, false, 0, -1).unwrap();
+    os.events.clear();
+    let system = Object {
+        client: 1,
+        handle: 11,
+        gpu: GPU,
+        size: 0x1000,
+        backing: Backing::System {
+            pages,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+        },
+        p2p: 0,
+        duped: false,
+    };
+    table.insert(system).unwrap();
+    table
+        .insert(Object {
+            client: 2,
+            handle: 21,
+            duped: true,
+            ..system
+        })
+        .unwrap();
+    assert!(table.pin_export(GPU, system.backing));
+    let removed = table.remove(1, 11).unwrap();
+    assert!(table.release_backing(&removed, &mut os));
+    let removed = table.remove(2, 21).unwrap();
+    assert!(table.release_backing(&removed, &mut os));
+    assert!(os.events.is_empty());
+    table.unpin_export(GPU, system.backing);
+    assert!(!table.release_backing(&system, &mut os));
+    assert_eq!(os.events, ["os free-pages 5 1 0 0"]);
+}
+
+/// While a GPU TLB may still reach freed video memory (`OsMemory::video_reuse_blocked`), the frames of the last
+/// object are kept as a row no client owns and are not handed out again; afterwards frees reuse normally.
+#[test]
+fn stale_tlb_video_is_quarantined_not_reused() {
+    let mut table: Table = Table::new();
+    let mut os = Recorder {
+        reuse_blocked: true,
+        ..Recorder::default()
+    };
+    let a = grant(&mut table, GPU, 1, 10);
+    let removed = table.remove(1, 10).unwrap();
+    assert!(table.release_backing(&removed, &mut os));
+    let kept: Vec<Object> = table.objects.iter().flatten().copied().collect();
+    assert_eq!(
+        kept,
+        [Object {
+            client: 0,
+            handle: 0,
+            p2p: 0,
+            duped: true,
+            ..a
+        }]
+    );
+    assert!(next_offset(&mut table, GPU) > extent(&a).last);
+    // a second free of the same range while quarantined adds no second row
+    assert!(table.release_backing(&a, &mut os));
+    assert_eq!(table.objects.iter().flatten().count(), 1);
+    // with clean TLBs a freed range goes back to the allocator
+    os.reuse_blocked = false;
+    let b = grant(&mut table, GPU, 1, 12);
+    let removed = table.remove(1, 12).unwrap();
+    assert!(!table.release_backing(&removed, &mut os));
+    assert_eq!(next_offset(&mut table, GPU), extent(&b).base);
+    assert!(os.events.is_empty());
 }

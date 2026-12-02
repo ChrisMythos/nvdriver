@@ -331,6 +331,16 @@ impl OsMemory for KernelOs {
     fn kernel_write(&mut self, _gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         NvStatus(unsafe { nv_rs_rmapi_os_kernel_write(pages, offset, bytes.as_ptr(), bytes.len()) })
     }
+    /// The R620 GPU's TLBs may be stale (a downgrade invalidate failed and none succeeded since,
+    /// `gsp_client::r620_tlb_stale`): video memory its last object gives back is kept for good, the policy
+    /// [`Self::free_pages`] applies to system memory.
+    fn video_reuse_blocked(&mut self, _gpu: u32) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::gsp_client::r620_tlb_stale(_gpu) {
+            return true;
+        }
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------

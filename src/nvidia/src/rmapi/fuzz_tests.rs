@@ -375,6 +375,228 @@ fn fuzz_oversized_plan_is_capped() {
     }
 }
 
+/// The video memory table under random grants, dups, export pins, unpins and frees (with and without the stale-TLB
+/// quarantine), on two GPUs: a granted extent never overlaps a live object or an export pin of its GPU (VRAM scrub
+/// plan S1: an export pin keeps its frames, `Table::release_backing` is the one release path).
+mod video_table {
+    use super::super::memory::{self, Backing, Extent, MappingContext, Object, OsMemory, OsToken};
+    use super::{iters, Rng};
+    use nv_rs_abi::NvStatus;
+    extern crate std;
+    use std::vec::Vec;
+
+    /// No OS behind it; `video_reuse_blocked` answers `blocked`.
+    struct FuzzOs {
+        blocked: bool,
+    }
+    impl OsMemory for FuzzOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            Err(super::status::NOT_SUPPORTED)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Err(super::status::NOT_SUPPORTED)
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Err(super::status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            super::status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(super::status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            super::status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(super::status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            super::status::NOT_SUPPORTED
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(super::status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn video_reuse_blocked(&mut self, _: u32) -> bool {
+            self.blocked
+        }
+    }
+
+    fn extent(backing: Backing) -> Option<Extent> {
+        match backing {
+            Backing::Video { offset, bytes, .. } => Some(Extent {
+                base: offset,
+                last: offset + bytes - 1,
+            }),
+            _ => None,
+        }
+    }
+
+    fn overlaps(a: Extent, b: Extent) -> bool {
+        a.base <= b.last && b.base <= a.last
+    }
+
+    #[test]
+    fn fuzz_video_grants_never_overlap_live_objects_or_pins() {
+        let region = memory::VideoRegion {
+            base: 0x20_0000,
+            last: 0x1000_0000 - 1,
+        };
+        for seed in 1..=(8 * iters() as u64) {
+            let mut rng = Rng(0x5eed_0000_0000 ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut table: memory::Table = memory::Table::new();
+            let mut os = FuzzOs { blocked: false };
+            let mut pins: Vec<(u32, Backing)> = Vec::new();
+            let mut handle = 1u32;
+            let mut grants = 0usize;
+            for _ in 0..400 {
+                let live: Vec<Object> = table.objects.iter().flatten().copied().collect();
+                match rng.next() % 6 {
+                    0 | 1 => {
+                        // a grant of 4 KiB to 32 MiB at 64 KiB or 2 MiB alignment on GPU 1 or 2
+                        let gpu = 1 + (rng.next() % 2) as u32;
+                        let size = 0x1000 + rng.next() % 0x200_0000;
+                        let align = if rng.next().is_multiple_of(2) {
+                            0x1_0000u64
+                        } else {
+                            0x20_0000
+                        };
+                        let mut block = [0u8; memory::PARAMS];
+                        block[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+                        block[8..12].copy_from_slice(&0x1_c101u32.to_le_bytes());
+                        block[24..28].copy_from_slice(&0x1800_0000u32.to_le_bytes());
+                        block[64..72].copy_from_slice(&size.to_le_bytes());
+                        block[72..80].copy_from_slice(&align.to_le_bytes());
+                        let Ok(granted) = table.video_alloc(gpu, &mut block, &region) else {
+                            continue;
+                        };
+                        let new = Extent {
+                            base: granted.offset,
+                            last: granted.offset + granted.size - 1,
+                        };
+                        assert!(new.base >= region.base && new.last <= region.last);
+                        for object in live.iter().filter(|o| o.gpu == gpu) {
+                            if let Some(held) = extent(object.backing) {
+                                assert!(
+                                    !overlaps(new, held),
+                                    "seed {seed}: {new:x?} overlaps object {object:x?}"
+                                );
+                            }
+                        }
+                        for &(pin_gpu, backing) in pins.iter().filter(|(g, _)| *g == gpu) {
+                            if let Some(held) = extent(backing) {
+                                assert!(
+                                    !overlaps(new, held),
+                                    "seed {seed}: {new:x?} overlaps pin {backing:x?}"
+                                );
+                            }
+                            assert_eq!(pin_gpu, gpu);
+                        }
+                        grants += 1;
+                        handle += 1;
+                        table
+                            .insert(Object {
+                                client: 1,
+                                handle,
+                                gpu,
+                                size: granted.size,
+                                backing: Backing::Video {
+                                    offset: granted.offset,
+                                    bytes: granted.size,
+                                    page: granted.page,
+                                    pte_kind: granted.pte_kind,
+                                },
+                                p2p: 0,
+                                duped: false,
+                            })
+                            .unwrap();
+                    }
+                    2 if !live.is_empty() => {
+                        // a dup or an import of a live object
+                        let source = live[(rng.next() % live.len() as u64) as usize];
+                        handle += 1;
+                        table
+                            .insert(Object {
+                                client: 2,
+                                handle,
+                                duped: true,
+                                ..source
+                            })
+                            .unwrap();
+                    }
+                    3 if !live.is_empty() => {
+                        // an export pins a live object
+                        let source = live[(rng.next() % live.len() as u64) as usize];
+                        if table.pin_export(source.gpu, source.backing) {
+                            pins.push((source.gpu, source.backing));
+                        }
+                    }
+                    4 if !pins.is_empty() => {
+                        // an export goes
+                        let at = (rng.next() % pins.len() as u64) as usize;
+                        let (gpu, backing) = pins.swap_remove(at);
+                        table.unpin_export(gpu, backing);
+                        os.blocked = rng.next().is_multiple_of(4);
+                        let copy = Object {
+                            client: 1,
+                            handle: 0,
+                            gpu,
+                            size: extent(backing).map_or(0, |e| e.last - e.base + 1),
+                            backing,
+                            p2p: 0,
+                            duped: false,
+                        };
+                        table.release_backing(&copy, &mut os);
+                    }
+                    5 if !live.is_empty() => {
+                        // a handle is freed (rows no client owns, the quarantined ones, stay)
+                        let victim = live[(rng.next() % live.len() as u64) as usize];
+                        if victim.client == 0 {
+                            continue;
+                        }
+                        let removed = table.remove(victim.client, victim.handle).unwrap();
+                        os.blocked = rng.next().is_multiple_of(4);
+                        table.release_backing(&removed, &mut os);
+                    }
+                    _ => {}
+                }
+            }
+            assert!(grants > 10, "seed {seed}: only {grants} grants");
+        }
+    }
+}
+
 mod codec {
     use super::{iters, Rng};
     use crate::gpu::gsp_rpc::*;

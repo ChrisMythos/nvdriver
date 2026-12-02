@@ -27,6 +27,15 @@ previous owner left. The fix follows the staged plan in `nvdriver-work/notes/scr
   table (base, limit, reserved; flags (compression 0, ISO 1, protected 2), tag, performance; keys from
   gmcapi_gsp_config.h:44-58, 118-120). These answer unknown H3 (does the client heap overlap memory GSP-RM keeps).
 
+**S1 (core allocator prerequisites, offline-tested only):** every release site goes through
+`memory::Table::release_backing` (Gpu::destruct, close_full's orphaned export, and now export-slot replacement, which
+used to unpin without releasing: System/UserPages pages leaked). Frames only an FD export slot pins (handle freed
+before the import) count as allocated in `video_alloc`, `video_allocated_bytes` and `video_heap_stats`, as stock's
+dup into `hObjExportRmClient` keeps them (rmobjexportimport.c:499-540); before this, `video_alloc` could hand them to
+another client while the export still referenced them. While the R620 GPU's TLBs may be stale
+(`r620_tlb_stale`, new `OsMemory::video_reuse_blocked`), video frames the last object gives back are quarantined for
+good as a client-0 row, the policy `KernelOs::free_pages` already applies to system memory.
+
 **Next hardware run (S0 baseline, same procedure as run 030 with `STOCK_TESTS_AFTER`):** update the run scripts to
 pass the writer's marker to the reader (`M=$(vram_leak write | sed -n 's/^leak marker //p')`, then `vram_leak read
 $M`). Expected: nvidia_rs FAILs (bug reproduced), stock PASSes; record stock's non-zero word count as the baseline

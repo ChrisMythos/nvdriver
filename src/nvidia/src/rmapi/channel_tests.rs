@@ -353,6 +353,10 @@ impl Engine for RecordingEngine {
 pub(super) struct TestOs {
     tokens: u64,
     pub stored: BTreeMap<(OsToken, u64), Vec<u8>>,
+    /// The pages `free_pages` released, in order.
+    pub freed: Vec<OsToken>,
+    /// The control-node file a descriptor names (`ctl_fd_owner`), for the FD export controls.
+    pub fd_owner: Option<(i32, u64)>,
 }
 
 impl OsMemory for TestOs {
@@ -368,7 +372,13 @@ impl OsMemory for TestOs {
         self.tokens += 1;
         Ok(self.tokens)
     }
-    fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+    fn free_pages(&mut self, _: u32, pages: OsToken, _: u64, _: bool, _: u32) {
+        self.freed.push(pages);
+    }
+    fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
+        self.fd_owner
+            .and_then(|(known, owner)| (known == fd).then_some(owner))
+    }
     fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
         Ok(())
     }
@@ -3929,4 +3939,67 @@ fn a_video_record_kept_in_place_outlives_its_client() {
         .flatten()
         .next()
         .is_none());
+}
+
+/// `NV0000_CTRL_CMD_OS_UNIX_EXPORT_OBJECTS_TO_FD` parameters (2128 bytes): `fd`, `hDevice`, `maxObjects`, one object
+/// handle at `index`.
+fn export_objects_params(
+    fd: i32,
+    device: u32,
+    max_objects: u16,
+    index: u16,
+    object: u32,
+) -> Vec<u8> {
+    let mut params = vec![0u8; 2128];
+    put(&mut params, 0, fd as u32);
+    put(&mut params, 4, device);
+    params[8..10].copy_from_slice(&max_objects.to_le_bytes());
+    put(&mut params, 0x4c, object);
+    params[0x84c..0x84e].copy_from_slice(&1u16.to_le_bytes());
+    params[0x84e..0x850].copy_from_slice(&index.to_le_bytes());
+    params
+}
+
+/// An export slot that is overwritten gives up its pin, and the object it pinned is released when nothing else
+/// references it: system pages whose handle was freed while only the export held them go back to the OS exactly once
+/// (before the fix they leaked: the replacement only unpinned). Stock frees the export client's dup of the replaced
+/// object (rmobjexportimport.c:499-540 dups at export). Closing the export file then releases nothing that a live
+/// handle still holds.
+#[test]
+fn export_slot_replacement_releases_the_replaced_backing_once() {
+    const FD: i32 = 7;
+    const FD_FILE: u64 = 0x2000;
+    const EXPORTED: u32 = 0x5c00_0090;
+    let mut world = World::new();
+    let client = world.client;
+    world.os.fd_owner = Some((FD, FD_FILE));
+    assert_eq!(world.notifier(client, EXPORTED, 0x1000), 0);
+    let token = |world: &World, handle: u32| match world
+        .node
+        .classes
+        .memory
+        .find(client, handle)
+        .map(|m| m.backing)
+    {
+        Some(Backing::System { pages, .. }) => pages,
+        other => panic!("{other:?}"),
+    };
+    let (exported, kept) = (token(&world, EXPORTED), token(&world, NOTIFIER));
+    let cmd = 0x3d0b;
+    let params = export_objects_params(FD, DEVICE, 1, 0, EXPORTED);
+    assert_eq!(world.control(client, cmd, &params).0, 0);
+    // the handle goes; the export still pins its pages
+    assert_eq!(world.free(EXPORTED), 0);
+    assert!(world.os.freed.is_empty());
+    // slot 0 now exports another object: the replaced pin goes and its pages with it, once
+    let params = export_objects_params(FD, DEVICE, 1, 0, NOTIFIER);
+    assert_eq!(world.control(client, cmd, &params).0, 0);
+    assert_eq!(world.os.freed, [exported]);
+    // the export file closes: the notifier still has its handle, so nothing is released
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, FD_FILE);
+    assert_eq!(world.os.freed, [exported]);
+    assert_eq!(world.free(NOTIFIER), 0);
+    assert_eq!(world.os.freed, [exported, kept]);
 }

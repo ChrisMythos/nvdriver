@@ -1351,6 +1351,13 @@ pub trait OsMemory {
     ) -> NvStatus {
         status::NOT_SUPPORTED
     }
+    /// Whether video memory of `gpu` that its last object gives back must be kept rather than reused: a GPU TLB may
+    /// still translate to it (on the R620 GPU, a downgrade invalidate failed and none succeeded since). The frames
+    /// then stay allocated for good ([`Table::release_backing`]), as [`Self::free_pages`] keeps system memory in
+    /// that state. No provider here has such TLBs: the default reuses.
+    fn video_reuse_blocked(&mut self, _gpu: u32) -> bool {
+        false
+    }
 }
 
 /// No operating-system side: page allocation and pinning are unavailable.
@@ -1544,21 +1551,27 @@ impl<A: RmAlloc> Table<A> {
             *slot = None;
         }
     }
-    /// Allocates a video-memory extent in O(N log N) using `self.scratch`.
-    pub fn video_alloc(
-        &mut self,
-        gpu: u32,
-        block: &mut [u8],
-        region: &VideoRegion,
-    ) -> Result<Video, NvStatus> {
+    /// Fills `self.scratch` with every allocated video extent of `gpu`, sorted by base: the frames of each memory
+    /// object, and the frames an FD export slot pins after the exported handle was freed. Stock's `RmExportObject`
+    /// dups the exported object into its export client (`hObjExportRmClient`, rmobjexportimport.c:324, 499-540), so
+    /// those frames stay allocated until the export goes. Aliases (dups, imports, pins of live objects) give the same
+    /// extent more than once; the callers merge or skip overlaps.
+    fn collect_video_extents(&mut self, gpu: u32) -> Result<(), NvStatus> {
         self.scratch.clear();
-        for object in self.objects.iter().flatten() {
-            if let Backing::Video { offset, bytes, .. } = object.backing
-                && object.gpu == gpu
+        let objects = self
+            .objects
+            .iter()
+            .flatten()
+            .map(|object| (object.gpu, object.backing));
+        let pinned = self.export_pins.iter().flatten().copied();
+        for (owner, backing) in objects.chain(pinned) {
+            if let Backing::Video { offset, bytes, .. } = backing
+                && owner == gpu
+                && bytes != 0
             {
                 let ext = Extent {
                     base: offset,
-                    last: offset + (bytes - 1),
+                    last: offset.saturating_add(bytes - 1),
                 };
                 if !self.scratch.try_push(ext) {
                     return Err(status::INSUFFICIENT_RESOURCES);
@@ -1566,6 +1579,17 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
+        Ok(())
+    }
+    /// Allocates a video-memory extent in O(N log N) using `self.scratch`. Frames held by an object or pinned by an
+    /// export slot are never handed out ([`Self::collect_video_extents`]).
+    pub fn video_alloc(
+        &mut self,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+    ) -> Result<Video, NvStatus> {
+        self.collect_video_extents(gpu)?;
         video_sorted(block, region, self.scratch.as_slice())
     }
     /// Allocates a virtual-memory extent in O(N log N) using `self.scratch`.
@@ -1649,8 +1673,35 @@ impl<A: RmAlloc> Table<A> {
             }
         }
     }
+    /// Gives back what `object` held, once it is gone from the table (or, for an export slot's copy, once its pin is
+    /// gone), unless something still references the same backing: another object (a dup or an import) or an export
+    /// pin ([`Self::has_backing_ref`]). Every release site goes through here. Video memory needs nothing from the
+    /// OS: its frames return to the allocator with the last row or pin that covers them. While the provider says a
+    /// GPU TLB may still reach them ([`OsMemory::video_reuse_blocked`]) they are kept for good instead, as a row no
+    /// client owns (client 0, handle 0, duped, as `gsp_route::keep_channel_video` keeps a channel's memory); when the
+    /// table has no room for that row, as an export pin (the callers just freed a row or a pin). Returns whether the
+    /// backing was kept (still referenced, or quarantined) rather than released.
+    pub fn release_backing(&mut self, object: &Object, os: &mut dyn OsMemory) -> bool {
+        if self.has_backing_ref(object.gpu, object.backing) {
+            return true;
+        }
+        if matches!(object.backing, Backing::Video { .. }) && os.video_reuse_blocked(object.gpu) {
+            let kept = Object {
+                client: 0,
+                handle: 0,
+                p2p: 0,
+                duped: true,
+                ..*object
+            };
+            return self.insert(kept).is_ok() || self.pin_export(object.gpu, object.backing);
+        }
+        release(object, os);
+        false
+    }
     /// Forgets the video memory range at `offset` that no object holds any more (the
-    /// frames a channel kept for its USERD after their object was freed).
+    /// frames a channel kept for its USERD after their object was freed). Stage 1 of the VRAM scrub leaves this as it
+    /// is: the R620 path zeroes frames when they are next granted; a scrub-on-free (Stage 2) makes this return the
+    /// extents it removed so they can be scrubbed.
     pub fn drop_video_orphan(&mut self, gpu: u32, offset: u64) {
         for slot in self.objects.iter_mut() {
             if slot.is_some_and(|object| {
@@ -1664,23 +1715,10 @@ impl<A: RmAlloc> Table<A> {
     }
     /// Total distinct bytes of video memory currently allocated on `gpu` in O(N log N)
     /// using `self.scratch` (merging duplicate/overlapping physical ranges so duped or
-    /// IPC-aliased handles are counted once).
+    /// IPC-aliased handles are counted once). Frames only an export slot pins count as
+    /// allocated, as stock's dup into the export client keeps them (rmobjexportimport.c:499-540).
     pub fn video_allocated_bytes(&mut self, gpu: u32) -> Result<u64, NvStatus> {
-        self.scratch.clear();
-        for object in self.objects.iter().flatten() {
-            if let Backing::Video { offset, bytes, .. } = object.backing {
-                if object.gpu == gpu && bytes != 0 {
-                    let ext = Extent {
-                        base: offset,
-                        last: offset.saturating_add(bytes - 1),
-                    };
-                    if !self.scratch.try_push(ext) {
-                        return Err(status::INSUFFICIENT_RESOURCES);
-                    }
-                }
-            }
-        }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        self.collect_video_extents(gpu)?;
         let mut total = 0u64;
         let mut current: Option<Extent> = None;
         for &ext in self.scratch.as_slice() {
@@ -1705,26 +1743,13 @@ impl<A: RmAlloc> Table<A> {
     }
     /// Returns `(allocated_bytes, largest_free_bytes)` within `region` on `gpu` in
     /// O(N log N) using `self.scratch`, merging duplicate/overlapping physical ranges
-    /// so duped or IPC-aliased handles are counted once.
+    /// so duped or IPC-aliased handles are counted once, and counting frames only an
+    /// export slot pins as allocated ([`Self::video_allocated_bytes`]).
     pub fn video_heap_stats(&mut self, gpu: u32, region: Extent) -> Result<(u64, u64), NvStatus> {
         if region.base > region.last {
             return Ok((0, 0));
         }
-        self.scratch.clear();
-        for object in self.objects.iter().flatten() {
-            if let Backing::Video { offset, bytes, .. } = object.backing {
-                if object.gpu == gpu && bytes != 0 {
-                    let ext = Extent {
-                        base: offset,
-                        last: offset.saturating_add(bytes - 1),
-                    };
-                    if !self.scratch.try_push(ext) {
-                        return Err(status::INSUFFICIENT_RESOURCES);
-                    }
-                }
-            }
-        }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        self.collect_video_extents(gpu)?;
         let mut cursor = region.base;
         let mut used = 0u64;
         let mut largest_free = 0u64;

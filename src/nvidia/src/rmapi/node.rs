@@ -1597,9 +1597,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
-    /// Snapshots `(client, h_object)` into export slot `(fd_owner, index)` (`_nv000759rm`).
+    /// Snapshots `(client, h_object)` into export slot `(fd_owner, index)` (`_nv000759rm`). A slot that already
+    /// held an object gives up its pin, and that object's backing is released when nothing else references it
+    /// (`Table::release_backing`): stock frees the export client's dup of the replaced object.
     #[inline(never)]
-    fn export_slot(&mut self, fd_owner: u64, index: u16, client: u32, h_object: u32) -> NvStatus {
+    fn export_slot(
+        &mut self,
+        os: &mut dyn OsMemory,
+        fd_owner: u64,
+        index: u16,
+        client: u32,
+        h_object: u32,
+    ) -> NvStatus {
         let Some((class, internal_class, high_priority)) =
             self.server.resource_meta(client, h_object)
         else {
@@ -1630,6 +1639,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 self.classes
                     .memory
                     .unpin_export(old_mem.gpu, old_mem.backing);
+                self.classes.memory.release_backing(&old_mem, os);
             }
         }
         self.exports.slots[slot_idx] = Some(ExportedObject {
@@ -1698,7 +1708,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     #[inline(never)]
     fn handle_os_unix_fd_control(
         &mut self,
-        os: &dyn OsMemory,
+        os: &mut dyn OsMemory,
         caller: &Caller,
         request: &Control,
         params: &mut [u8],
@@ -1726,7 +1736,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if st != status::OK {
                     return st;
                 }
-                let st = self.export_slot(fd_owner, 0, request.client, h_object);
+                let st = self.export_slot(os, fd_owner, 0, request.client, h_object);
                 if st != status::OK {
                     self.exports.purge_owner(fd_owner);
                 }
@@ -1852,7 +1862,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 while i < num_objects {
                     let h_obj = word(params, 0x4c + 4 * usize::from(i));
                     if h_obj != 0 {
-                        let st = self.export_slot(fd_owner, index + i, request.client, h_obj);
+                        let st = self.export_slot(os, fd_owner, index + i, request.client, h_obj);
                         if st != status::OK {
                             return st;
                         }
@@ -1946,9 +1956,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if let Some(exp) = slot.take() {
                     if let Some(mem) = exp.mem {
                         self.classes.memory.unpin_export(mem.gpu, mem.backing);
-                        if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
-                            memory::release(&mem, os);
-                        }
+                        self.classes.memory.release_backing(&mem, os);
                     }
                 }
             }

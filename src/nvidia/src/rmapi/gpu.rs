@@ -5536,13 +5536,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         _ => {}
                     }
                 });
-            if !self
-                .classes
-                .memory
-                .has_backing_ref(memory.gpu, memory.backing)
-            {
-                memory::release(&memory, self.os);
-            }
+            // the backing goes with the last object or export pin that covers it, and video memory a GPU TLB may still
+            // reach is kept (`Table::release_backing`)
+            self.classes.memory.release_backing(&memory, self.os);
         }
         let Some(entry) = self.classes.remove(object.client, object.handle) else {
             return;
