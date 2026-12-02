@@ -774,6 +774,43 @@ impl UvmInterfaceRegistry {
         Err(NV_ERR_INVALID_OBJECT_HANDLE)
     }
 
+    /// The directory [`Self::set_page_directory`] recorded for `va_space`:
+    /// `(phys_address, num_entries, vidmem_aperture, pasid)`, `None` when none is set or the
+    /// handle is unknown.
+    pub fn page_directory(&self, va_space: u64) -> Option<(u64, u32, bool, u32)> {
+        let slot = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|slot| slot.handle == va_space)?;
+        let phys = slot.page_dir_phys?;
+        Some((
+            phys,
+            slot.page_dir_entries,
+            slot.page_dir_vidmem,
+            slot.page_dir_pasid,
+        ))
+    }
+
+    /// Puts back what [`Self::page_directory`] returned before a [`Self::set_page_directory`]
+    /// whose root RM then refused to bind: RM keeps the old root, so the space keeps the
+    /// directory it had (none for `None`).
+    pub fn restore_page_directory(
+        &mut self,
+        va_space: u64,
+        previous: Option<(u64, u32, bool, u32)>,
+    ) {
+        for slot in self.address_spaces.iter_mut().flatten() {
+            if slot.handle == va_space {
+                slot.page_dir_phys = previous.map(|(phys, ..)| phys);
+                slot.page_dir_entries = previous.map_or(0, |(_, entries, ..)| entries);
+                slot.page_dir_vidmem = previous.is_some_and(|(_, _, vidmem, _)| vidmem);
+                slot.page_dir_pasid = previous.map_or(0, |(.., pasid)| pasid);
+                return;
+            }
+        }
+    }
+
     /// `nvUvmInterfaceUnsetPageDirectory` (`nv_uvm_interface.c:714-724`).
     pub fn unset_page_directory(&mut self, va_space: u64) -> NvStatus {
         for slot in self.address_spaces.iter_mut().flatten() {
@@ -2452,6 +2489,44 @@ mod tests {
             reg.query_copy_engines_caps_into(0x9999, &mut out),
             NV_ERR_INVALID_OBJECT_HANDLE
         );
+    }
+
+    #[test]
+    fn a_refused_page_directory_bind_restores_the_previous_record() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x43u8; 16];
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(uuid))
+            .unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &uuid).unwrap();
+        let (vas, _) = reg.address_space_create(dev, 0, 1 << 40, false).unwrap();
+        assert_eq!(reg.page_directory(vas), None);
+        assert_eq!(reg.page_directory(0x9999), None);
+
+        // first root refused: no directory again
+        let previous = reg.page_directory(vas);
+        assert_eq!(
+            reg.set_page_directory(vas, 0x10_0000, 512, true, 7),
+            Ok(0x10_0000)
+        );
+        assert_eq!(reg.page_directory(vas), Some((0x10_0000, 512, true, 7)));
+        reg.restore_page_directory(vas, previous);
+        assert_eq!(reg.page_directory(vas), None);
+
+        // a second root refused: the first one stays
+        reg.set_page_directory(vas, 0x10_0000, 512, true, 7)
+            .unwrap();
+        let previous = reg.page_directory(vas);
+        reg.set_page_directory(vas, 0x20_0000, 4, false, 0).unwrap();
+        assert_eq!(reg.page_directory(vas), Some((0x20_0000, 4, false, 0)));
+        reg.restore_page_directory(vas, previous);
+        assert_eq!(reg.page_directory(vas), Some((0x10_0000, 512, true, 7)));
+
+        // an unknown handle changes nothing
+        reg.restore_page_directory(0x9999, None);
+        assert_eq!(reg.page_directory(vas), Some((0x10_0000, 512, true, 7)));
+        assert_eq!(reg.unset_page_directory(vas), NvStatus::OK);
+        assert_eq!(reg.page_directory(vas), None);
     }
 
     #[test]

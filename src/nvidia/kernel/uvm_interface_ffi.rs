@@ -489,6 +489,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         let iface = iface_mut();
         let prev_hw = iface.vas_hw_info(va_space);
         let user_vas = iface.vas_user_handles(va_space);
+        let prev_dir = iface.page_directory(va_space);
         match iface.set_page_directory(
             va_space,
             phys_address,
@@ -498,13 +499,25 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
         ) {
             Ok(addr) => {
                 if let Some((user_client, user_va_space)) = user_vas {
-                    let _ = crate::rmapi_node::set_vaspace_page_directory_full(
+                    let bound = crate::rmapi_node::set_vaspace_page_directory_full(
                         user_client,
                         user_va_space,
                         Some(phys_address),
                         num_entries,
                         !vidmem_aperture,
                     );
+                    // RM refused the root and kept the old one: the space keeps the directory it
+                    // had and UVM gets the control's status without a DMA address, as from
+                    // nvGpuOpsSetPageDirectory (620.73.04 nv_gpu_ops.c:9179-9205). GPU_IS_LOST is
+                    // what an R620 request reports when the worker did not answer it
+                    // (`rm_device_control`): GSP-RM may have taken the root, so it is handled as
+                    // committed below and UVM keeps the tree.
+                    if bound != nv_rs_core::rmapi::status::OK
+                        && bound != nv_rs_core::rmapi::status::GPU_IS_LOST
+                    {
+                        iface.restore_page_directory(va_space, prev_dir);
+                        return bound.0;
+                    }
                     if vidmem_aperture {
                         iface.set_vas_hw_pde3(va_space, phys_address);
                     }
