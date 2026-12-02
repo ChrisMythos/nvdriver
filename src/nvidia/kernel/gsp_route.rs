@@ -278,8 +278,7 @@ fn drop_subtree(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, object: u32) {
             release_mirror(g.as_deref_mut(), gpu, client, e);
         }
     }
-    if t
-        .iter()
+    if t.iter()
         .any(|p| p.used && p.gpu == gpu && p.client == client && p.object == object)
     {
         return;

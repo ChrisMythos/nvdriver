@@ -373,11 +373,7 @@ fn find_method(abi: client::ClientAbi, class: u32, cmd: u32) -> Option<&'static 
 }
 
 /// The object's class first, then its ancestors, as `resControlLookup` walks them.
-fn object_method(
-    abi: client::ClientAbi,
-    class: u32,
-    cmd: u32,
-) -> Option<&'static ControlMethod> {
+fn object_method(abi: client::ClientAbi, class: u32, cmd: u32) -> Option<&'static ControlMethod> {
     if let Some(method) = find_method(abi, class, cmd) {
         return Some(method);
     }
@@ -1256,8 +1252,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             // 0x107ffb..0x11583f; GSP-RM owns their validation and payloads.
             let expected = match r620_control_size(request.cmd) {
                 Some(size) => Some(size),
-                None => control_info_for(self.client_abi, request.cmd)
-                    .map(|method| method.param_size),
+                None => {
+                    control_info_for(self.client_abi, request.cmd).map(|method| method.param_size)
+                }
             };
             r620_gpu_name
                 || r620_any_size_control(request.cmd)
