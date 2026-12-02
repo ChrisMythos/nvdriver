@@ -270,6 +270,27 @@ pub(crate) fn vas_kernel_side(
     Ok((0, pd[0]))
 }
 
+/// A kernel-managed VA space whose directories `vas_server_pdes` built and GSP-RM accepted outside
+/// [`vas_kernel_side`] (the R620 runtime sends the control on its worker, `gsp_bringup.rs`): recorded the same way, so
+/// [`obj_free`] / [`client_free`] free them once GSP-RM freed the space. `false`: no free slot (the tables stay: GSP-RM
+/// has their addresses).
+pub(crate) fn record_kernel_vas(g: &mut Ga10xGpu, client: u32, object: u32, root: u64) -> bool {
+    let Some(slot) = g.objs.vas.iter().position(|v| v.handle == 0) else {
+        return false;
+    };
+    g.objs.vas[slot] = Vas {
+        client,
+        handle: object,
+        root,
+    };
+    true
+}
+
+/// Directories `vas_server_pdes` built for a VA space GSP-RM refused them for: freed.
+pub(crate) fn drop_kernel_vas_tables(g: &mut Ga10xGpu, root: u64) {
+    free_tree(g, root, 0);
+}
+
 /// Frees a kernel-managed space's tables: every directory and page table reached from `table` that is in the
 /// kernel-side area (GSP-RM's own tables below its reserved range are not ours and stay). `level` 0 = PD3.
 #[inline(never)]

@@ -25,6 +25,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use crate::ga10x::{self, Ga10xGpu};
 use crate::ga10x_gsp::{self, PciInfo, EBUSY, ENODEV};
 use crate::ga10x_mem::MemOp;
+use crate::ga10x_objects as objs;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gsp_client::{self as client, mmu_v2_pde_target};
 
@@ -418,4 +419,56 @@ pub(crate) fn r620_unpublish() -> *mut Ga10xGpu {
     }
     unsafe { nv_rs_rmapi_node_unlock() };
     p
+}
+
+/// GSP-RM confirmed the free of `client`'s `object`, or of the whole client (`object == client`): the layer's
+/// kernel-side state for it goes (a kernel-managed VA space's directories). The caller holds the RM API node's lock.
+pub(crate) fn r620_freed(client: u32, object: u32) {
+    let Some(g) = r620_any() else { return };
+    if object == client {
+        objs::client_free(g, client);
+    } else {
+        objs::obj_free(g, client, object);
+    }
+}
+
+/// The directories of a VA space GSP-RM just allocated that UVM does not own, from the layer's kernel-side memory
+/// (`Ga10xMem::vas_server_pdes`: PD3 down to the PD0 of GSP-RM's range), and their
+/// `NV90F1_CTRL_VASPACE_COPY_SERVER_RESERVED_PDES_PARAMS` in `params`. `None`: no layer or no memory. Runs on the runtime
+/// worker, which sends the control and then calls [`r620_vas_server_pdes_done`].
+pub(crate) fn r620_vas_server_pdes(params: &mut [u8]) -> Option<u64> {
+    let g = r620_any()?;
+    let mut pd = [0u64; 4];
+    match g.mem.vas_server_pdes(params, &mut pd) {
+        Ok(()) => Some(pd[0]),
+        Err(e) => {
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 VA space directories (error)\0",
+                e as u64,
+                0,
+                0,
+                0,
+            );
+            None
+        }
+    }
+}
+
+/// GSP-RM answered `COPY_SERVER_RESERVED_PDES` for the directories under `root`: accepted, they belong to the VA space
+/// until GSP-RM frees it ([`r620_freed`]); refused, they go now.
+pub(crate) fn r620_vas_server_pdes_done(client: u32, vas: u32, root: u64, accepted: bool) {
+    let Some(g) = r620_any() else { return };
+    if !accepted {
+        objs::drop_kernel_vas_tables(g, root);
+    } else if !objs::record_kernel_vas(g, client, vas, root) {
+        ga10x_gsp::error(
+            g.pci,
+            b"R620 VA space table full: directories kept (client, VA space)\0",
+            u64::from(client),
+            u64::from(vas),
+            0,
+            0,
+        );
+    }
 }

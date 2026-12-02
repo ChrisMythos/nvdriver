@@ -691,9 +691,10 @@ impl Backend for KernelUvmBackend {
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
         let _st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
-        // GA10x: when GSP-RM refused the UNSET, its channels may still walk the tree: it is kept (a leak, not a reuse)
+        // A GSP-client GPU (GA10x, R620 Ada): when GSP-RM refused the UNSET, its channels may still walk the tree: it is
+        // kept (a leak, not a reuse)
         #[cfg(not(nv_rs_edu_guest))]
-        if _st != status::OK && find_tree(gpu_va_space).is_some_and(|t| crate::gsp_route::ga10x_gpu(t.gpu_id)) {
+        if _st != status::OK && find_tree(gpu_va_space).is_some_and(|t| crate::gsp_client::is_gsp_client(t.gpu_id)) {
             return Ok(());
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {

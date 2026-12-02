@@ -38,6 +38,10 @@ use nv_rs_core::{
             AdaWprPolicy, GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout,
             LibosMemoryRegionInitArgument, LibosMemoryRegionKind, LibosMemoryRegionLoc,
         },
+        gsp_client::{
+            unset_page_directory_params, COPY_SERVER_RESERVED_PDES_CMD,
+            COPY_SERVER_RESERVED_PDES_PARAMS, SET_PAGE_DIRECTORY_CMD, UNSET_PAGE_DIRECTORY_CMD,
+        },
         gsp_image,
         gsp_info::{R620ClientInfo, R620GpuIdentity, R620PciInfo, R620StaticInfo, R620SystemInfo},
         gsp_rpc::{
@@ -124,6 +128,17 @@ const NOTE_GSP_CLIENT_AREA_MB: u32 = 0x4753_0041;
 const NOTE_GSP_CLIENT_HEAP_LAST_MB: u32 = 0x4753_0042;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GSP_CLIENT_BAR1_MB: u32 = 0x4753_0043;
+/// Page directories: the generic `SET_PAGE_DIRECTORY` control's RM status, the status of the dedicated RPC tried after
+/// a refusal, the `UNSET_PAGE_DIRECTORY` status, and the `COPY_SERVER_RESERVED_PDES` status of a VA space UVM does not
+/// own (all ones: no directories could be built).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_CLIENT_SET_PD: u32 = 0x4753_0044;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_CLIENT_SET_PD_RPC: u32 = 0x4753_0045;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_CLIENT_UNSET_PD: u32 = 0x4753_0046;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_CLIENT_SERVER_PDES: u32 = 0x4753_0049;
 /// A runtime request timed out (the errno): the session is treated as wedged, no further request is issued.
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GSP_RUNTIME_WEDGED: u32 = 0x4753_004a;
@@ -1164,6 +1179,8 @@ struct RmForward {
     client_heap: Option<(u64, u64)>,
     client_rpc: ClientRpc,
     client_mem: ClientMem,
+    /// `COPY_SERVER_RESERVED_PDES` parameters, built on the worker.
+    vas_params: [u8; COPY_SERVER_RESERVED_PDES_PARAMS],
     /// A request timed out: the worker may still be serving it, with this state. No request is issued until the next
     /// runtime publishes itself (`rm_forward_publish`).
     wedged: bool,
@@ -1248,6 +1265,7 @@ static mut RM_FORWARD: RmForward = RmForward {
         value: 0,
         errno: 0,
     },
+    vas_params: [0; COPY_SERVER_RESERVED_PDES_PARAMS],
     wedged: false,
 };
 
@@ -1748,6 +1766,8 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                 };
                 if rm_request(state, request) == Ok(0) {
                     wr_u32_le(top, 12, 0);
+                    // GSP-RM no longer has the object: the GSP-client layer's memory for it goes
+                    crate::gsp_client::r620_freed(client, object);
                 }
             }
         }
@@ -1965,7 +1985,51 @@ fn rm_mirror_client(
         }
         unsafe { nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0xa110_0000 | ids.3) };
         state.entries[index].mirrored = true;
+        // NV_VASPACE_ALLOCATION_PARAMETERS.flags (+4) without IS_EXTERNALLY_OWNED (bit 3, nvos.h:3178)
+        if ids.3 == 0x90f1 && len >= 8 && rd_u32_le(&state.mirror_params, 4) & 0x8 == 0 {
+            rm_vas_server_pdes(owner, io, frame, state, ids.0, ids.2);
+        }
     }
+}
+
+/// `gvaspaceConstruct` on a GSP client (gpu_vaspace.c:542-557 -> 300-361, 3460-3550): right
+/// after GSP-RM allocated a VA space UVM does not own, CPU-RM reserves GSP-RM's range
+/// ([4 GiB, 4.5 GiB)) down to PD0 and hands GSP-RM those directories with
+/// `NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES` on the VA space. The directories come
+/// from the GSP-client layer's kernel-side memory (`Ga10xMem::vas_server_pdes`, as the GA10x
+/// layer builds them for such a space) and stay until GSP-RM confirms the VA space's free
+/// (`gsp_client::r620_freed`). Unlike stock a refusal only logs: the client was given the VA
+/// space before, when the local server answered its allocation.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_vas_server_pdes(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+    client: u32,
+    va_space: u32,
+) {
+    // `rm_send_control` uses the scratch and sequence fields of `state`, not these parameters.
+    let params = unsafe {
+        core::slice::from_raw_parts_mut(
+            ptr::addr_of_mut!(state.vas_params).cast::<u8>(),
+            COPY_SERVER_RESERVED_PDES_PARAMS,
+        )
+    };
+    let Some(root) = crate::gsp_client::r620_vas_server_pdes(params) else {
+        unsafe { nv_rs_bringup_note(state.pci, NOTE_GSP_CLIENT_SERVER_PDES, u32::MAX) };
+        return;
+    };
+    let status = rm_send_control(
+        owner,
+        io,
+        frame,
+        state,
+        (client, va_space, COPY_SERVER_RESERVED_PDES_CMD),
+        params,
+    );
+    unsafe { nv_rs_bringup_note(state.pci, NOTE_GSP_CLIENT_SERVER_PDES, status) };
+    crate::gsp_client::r620_vas_server_pdes_done(client, va_space, root, status == 0);
 }
 
 /// `NV2080_CTRL_CMD_FB_GET_INFO_V2` heap entries as CPU-RM answers them on a GSP-RM GPU
@@ -2404,12 +2468,38 @@ fn r620_runtime_park(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) {
     rm_forward_publish(ptr::null_mut());
 }
 
+/// One control on a device of `client`, as CPU-RM forwards one (`RM_REQ_CONTROL`: the client's
+/// objects are mirrored first). The RM status, or `NV_ERR_GENERIC` (0x0f) when the request
+/// did not reach the worker.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn r620_runtime_live() -> bool {
-    !rm_forward().pci.is_null()
+fn rm_device_control(
+    state: &mut RmForward,
+    client: u32,
+    device: u32,
+    cmd: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    let request = RmRequest {
+        kind: RM_REQ_CONTROL,
+        client,
+        parent: 0,
+        object: device,
+        class_or_cmd: cmd,
+        params: params.as_mut_ptr(),
+        params_len: params.len(),
+        status: 0,
+    };
+    NvStatus(rm_request(state, request).unwrap_or(0x0f))
 }
 
-/// Mirrors an externally-owned VA space and installs its page directory in GSP-RM.
+/// Mirrors an externally-owned VA space and installs its page directory in GSP-RM. On a GSP
+/// client CPU-RM sends `NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY` as a plain RM control
+/// (`deviceCtrlCmdDmaSetPageDirectory_IMPL`, dma.c:422-431), which for a firmware client is a
+/// generic `GSP_RM_CONTROL` (`NV_RM_RPC_CONTROL`, rpc.h:218-235); the GA10x layer does the same
+/// on GSP-RM 580 (`ga10x_objects::set_page_directory`). This runtime used the dedicated
+/// `SET_PAGE_DIRECTORY` RPC (the non-firmware vGPU path, rpc.c:5310-5314) before, which
+/// GSP-RM 620.70.06 accepted on AD107 and the 4090: if GSP-RM refuses the control, that RPC is
+/// tried once more. Both statuses are noted.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn r620_set_page_directory(
     client: u32,
@@ -2424,6 +2514,13 @@ pub(crate) fn r620_set_page_directory(
         return NvStatus::NOT_SUPPORTED;
     }
     let mut params = set_page_directory_params_620(address, entries, sysmem, va_space);
+    let control = rm_device_control(state, client, device, SET_PAGE_DIRECTORY_CMD, &mut params);
+    unsafe { nv_rs_bringup_note(state.pci, NOTE_GSP_CLIENT_SET_PD, control.0) };
+    if control.0 == 0 || control.0 == 0x0f {
+        return control;
+    }
+    // the refused control may have written its parameters back
+    let mut params = set_page_directory_params_620(address, entries, sysmem, va_space);
     let request = RmRequest {
         kind: RM_REQ_SET_PAGE_DIRECTORY,
         client,
@@ -2434,7 +2531,25 @@ pub(crate) fn r620_set_page_directory(
         params_len: params.len(),
         status: 0,
     };
-    NvStatus(rm_request(state, request).unwrap_or(0x0f))
+    let status = NvStatus(rm_request(state, request).unwrap_or(0x0f));
+    unsafe { nv_rs_bringup_note(state.pci, NOTE_GSP_CLIENT_SET_PD_RPC, status.0) };
+    status
+}
+
+/// Revokes the page directory UVM installed for `va_space` before UVM frees it:
+/// `NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY` {hVASpace, subDeviceId 1} on the device
+/// (`nvGpuOpsUnsetPageDirectory`, nv_gpu_ops.c:9208-9293), sent as a plain control like SET
+/// (dma.c:500-510). A failure means GSP-RM may still walk the directory: the caller keeps it.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_unset_page_directory(client: u32, device: u32, va_space: u32) -> NvStatus {
+    let state = rm_forward();
+    if state.pci.is_null() {
+        return NvStatus::NOT_SUPPORTED;
+    }
+    let mut params = unset_page_directory_params(va_space);
+    let status = rm_device_control(state, client, device, UNSET_PAGE_DIRECTORY_CMD, &mut params);
+    unsafe { nv_rs_bringup_note(state.pci, NOTE_GSP_CLIENT_UNSET_PD, status.0) };
+    status
 }
 
 /// A GSP-RM RPC of the GSP-client layer (`Ga10xGpu::rpc_scratch` on the R620 GPU `pci`):

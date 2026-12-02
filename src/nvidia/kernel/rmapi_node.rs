@@ -516,18 +516,24 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
             return nv_rs_core::rmapi::status::INVALID_STATE;
         }
         let device = (&*ptr).classes.ancestor_device(client, handle);
+        // the R620 Ada GPU: GSP-RM binds channels to the directory (SET), and must let go of it before UVM frees it
+        // (UNSET; only for a directory GSP-RM got, and on a refusal the caller keeps the tree)
         #[cfg(not(nv_rs_edu_guest))]
-        if let (Some(address), Some(device), true) =
-            (root_phys, device, crate::gsp_bringup::r620_runtime_live())
-        {
-            let status = crate::gsp_bringup::r620_set_page_directory(
-                client,
-                device.handle,
-                handle,
-                address,
-                entries,
-                sysmem,
-            );
+        if let Some(device) = device.filter(|device| crate::gsp_client::r620_gpu(device.gpu_id)) {
+            let status = match root_phys {
+                Some(address) => crate::gsp_bringup::r620_set_page_directory(
+                    client,
+                    device.handle,
+                    handle,
+                    address,
+                    entries,
+                    sysmem,
+                ),
+                None if (&*ptr).classes.page_directory(client, handle).is_some() => {
+                    crate::gsp_bringup::r620_unset_page_directory(client, device.handle, handle)
+                }
+                None => nv_rs_core::rmapi::status::OK,
+            };
             if status != nv_rs_core::rmapi::status::OK {
                 return status;
             }
