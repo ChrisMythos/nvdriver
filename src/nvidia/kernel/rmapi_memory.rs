@@ -150,7 +150,10 @@ impl OsMemory for KernelOs {
         // SAFETY: the out pointer is a live local; node mutex held.
         let found = unsafe { nv_rs_rmapi_os_page_dma(gpu, token, 0, &mut dma) };
         if found != 0 || unsafe { nv_rs_rmapi_os_get_pages(token) } != 0 {
-            self.free_pages(gpu, token, 1, true, 0);
+            // Neither the token nor the DMA address reached GSP-RM, so the GPU cannot reach the page: its one hold
+            // goes straight back to the OS (`free_pages` keeps pages while the GPU's TLBs may be stale).
+            // SAFETY: the token came from `alloc_pages` above and nothing else holds it; node mutex held.
+            unsafe { nv_rs_rmapi_os_free_pages(token) };
             return Err(NvStatus(if found != 0 { found } else { 0x51 }));
         }
         crate::gsp_bringup::r620_usd_register(token, dma);
