@@ -3259,6 +3259,78 @@ fn initialize_620_accepts_disable_pageable_access() {
 }
 
 #[test]
+fn disable_pageable_access_620_turns_off_both_pageable_queries_but_not_the_mm() {
+    // uvm_va_space_init_pageable_mem_access_enabled (620.73.04 uvm_va_space.c:189-202): an
+    // mm association, no UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS, ATS or HMM. Both queries
+    // report va_space->pageable.access_enabled (uvm.c:1003-1008, uvm_gpu.c:4228-4248).
+    const MM_ENV_620: Environment = Environment {
+        va_space_mm: true,
+        pageable_memory: true,
+        ..Environment::for_client_abi(ClientAbi::R620)
+    };
+    for (flags, access) in [(0u64, 1u8), (ioctl::INIT_FLAGS_DISABLE_PAGEABLE_ACCESS, 0)] {
+        let (mut file, mut mock) = (TestFile::open(), Mock::default());
+        let init = [(0, &flags.to_le_bytes()[..])];
+        let call = |file: &mut TestFile, mock: &mut Mock, command, fill: &[(usize, &[u8])]| {
+            call_in(&MM_ENV_620, file, mock, command, fill)
+        };
+        assert_eq!(
+            call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &init).0,
+            0
+        );
+        let (result, block) = call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS,
+            &[(0, &[0xff])],
+        );
+        assert_eq!((result, block[0]), (0, access), "flags {flags}");
+        let fd = (-1i32).to_le_bytes();
+        let register = [(0, &UUID_A[..]), (0x18, &fd[..])];
+        assert_eq!(
+            call(&mut file, &mut mock, ioctl::UVM_REGISTER_GPU, &register).0,
+            0
+        );
+        let (result, block) = call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU,
+            &[(0, &UUID_A), (16, &[0xff])],
+        );
+        assert_eq!((result, block[16]), (0, access), "flags {flags}");
+        // The flag disables pageable access, not the mm association (uvm_va_space_mm_enabled).
+        let mut mm_file = TestFile::open();
+        let mut block = [0u8; 8];
+        assert_eq!(
+            mm_file.ioctl(
+                &MM_ENV_620,
+                &mut mock,
+                ioctl::UVM_MM_INITIALIZE,
+                &mut block,
+                MmTarget::Other(&mut file)
+            ),
+            Ok(0)
+        );
+        assert_eq!(ioctl::get32(&block, 4), 0, "flags {flags}");
+        assert!(matches!(mm_file, File::Mm));
+    }
+    // Without ATS or HMM nothing is pageable, with or without the flag.
+    let (mut file, mut mock) = (TestFile::open(), Mock::default());
+    assert_eq!(
+        call_in(&ENV_620, &mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0,
+        0
+    );
+    let (result, block) = call_in(
+        &ENV_620,
+        &mut file,
+        &mut mock,
+        ioctl::UVM_PAGEABLE_MEM_ACCESS,
+        &[(0, &[0xff])],
+    );
+    assert_eq!((result, block[0]), (0, 0));
+}
+
+#[test]
 fn free_620_frees_the_range_that_starts_at_base() {
     // uvm_api_free -> uvm_free (uvm_va_range.c:812-888): no length, no alignment check;
     // the range found at base must start there.

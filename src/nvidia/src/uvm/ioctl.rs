@@ -146,6 +146,9 @@ pub const INIT_FLAGS_MASK: u64 = 3;
 /// (`uvm_types.h:64-69`).
 pub const INIT_FLAGS_MASK_620: u64 = 7;
 pub const INIT_FLAGS_MULTI_PROCESS_SHARING_MODE: u64 = 2;
+/// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS` (620.73.04 `uvm_types.h:68`); outside the 580.178.04
+/// mask, so only an R620 VA space can carry it.
+pub const INIT_FLAGS_DISABLE_PAGEABLE_ACCESS: u64 = 4;
 
 /// `UVM_INIT_FLAGS_MASK` of the userspace release `abi`; `uvm_va_space_create` refuses
 /// any other bit with `NV_ERR_INVALID_ARGUMENT` (620.73.04 `uvm_va_space.c:253-256`).

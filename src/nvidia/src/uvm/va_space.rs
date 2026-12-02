@@ -541,6 +541,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.flags & ioctl::INIT_FLAGS_MULTI_PROCESS_SHARING_MODE == 0 && environment.va_space_mm
     }
 
+    /// `va_space->pageable.access_enabled` (620.73.04 `uvm_va_space_init_pageable_mem_access_enabled`,
+    /// `uvm_va_space.c:189-202`), which `UVM_PAGEABLE_MEM_ACCESS` and `UVM_PAGEABLE_MEM_ACCESS_ON_GPU`
+    /// report: an mm association, no `UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS`, and ATS or HMM. The
+    /// flag leaves the mm association itself alone.
+    fn pageable_access_enabled(&self, environment: &Environment) -> bool {
+        self.mm_enabled(environment)
+            && self.flags & ioctl::INIT_FLAGS_DISABLE_PAGEABLE_ACCESS == 0
+            && environment.pageable_memory
+    }
+
     pub fn ranges(&self) -> impl Iterator<Item = &Range> {
         self.ranges.iter().flatten()
     }
@@ -2660,7 +2670,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(match command {
             ioctl::UVM_PAGEABLE_MEM_ACCESS => {
                 // uvm_va_space_pageable_mem_access_supported.
-                block[0] = u8::from(self.mm_enabled(environment) && environment.pageable_memory);
+                block[0] = u8::from(self.pageable_access_enabled(environment));
                 status::OK
             }
             ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU => {
@@ -2668,8 +2678,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if self.gpu_by_uuid(&uuid(block, 0)).is_none() {
                     status::INVALID_DEVICE
                 } else {
-                    block[16] =
-                        u8::from(self.mm_enabled(environment) && environment.pageable_memory);
+                    block[16] = u8::from(self.pageable_access_enabled(environment));
                     status::OK
                 }
             }
