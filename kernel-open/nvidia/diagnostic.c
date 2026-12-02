@@ -256,7 +256,14 @@ static void __exit nvidia_rs_exit(void)
 module_init(nvidia_rs_init);
 module_exit(nvidia_rs_exit);
 MODULE_LICENSE("Dual MIT/GPL");
+#ifdef NV_RS_BUILD_MARKER_SHIMS
+/*
+ * Load the nvidia.ko presence marker first. Only marker builds declare this: in a default
+ * build the name resolves to the stock nvidia.ko, which modprobe would then load ahead of
+ * nvidia_rs and which can take an unbound supported GPU first.
+ */
 MODULE_SOFTDEP("pre: nvidia");
+#endif
 MODULE_DESCRIPTION("Clean-room Rust NVIDIA GPU driver (Maxwell-Blackwell)");
 MODULE_AUTHOR("nvidia-driver-rs reconstruction project");
 MODULE_VERSION("0.2.0");

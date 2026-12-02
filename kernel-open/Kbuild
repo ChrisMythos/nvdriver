@@ -6,6 +6,8 @@ obj-m += nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_peermem.o
 # `make marker-shims` and by DKMS/package builds).
 ifneq ($(NV_RS_BUILD_MARKER_SHIMS),)
 obj-m += nvidia.o nvidia_uvm.o
+# nvidia/diagnostic.c declares the modprobe pre-dependency on the nvidia marker only here.
+ccflags-y += -DNV_RS_BUILD_MARKER_SHIMS
 endif
 ifneq ($(CONFIG_DRM),)
 obj-m += nvidia_rs_drm.o
