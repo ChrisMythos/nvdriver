@@ -2266,6 +2266,14 @@ pub(crate) fn r620_mirror_client(client: u32) -> u32 {
     if state.pci.is_null() {
         return RM_STATUS_INVALID_STATE;
     }
+    // Every record of `client` is mirrored already: the worker's `rm_mirror_client` would find nothing to send (it
+    // mirrors exactly the `used && !mirrored` records of the client) and answer 0, so the hand-over is skipped. The
+    // records change only under the RM API node's lock, which the caller holds (`record`, `forget`), or on the worker
+    // while a holder of it waits (`mirrored`), so this scan sees what the worker would. A wedged session still takes
+    // the hand-over, which fails as before, and nothing here reads records a timed-out worker may still be changing.
+    if !state.wedged && !state.live().iter().any(|e| e.used && !e.mirrored && e.client == client) {
+        return 0;
+    }
     let request = RmRequest {
         kind: RM_REQ_MIRROR,
         client,
