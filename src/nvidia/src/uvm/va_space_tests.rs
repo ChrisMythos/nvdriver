@@ -43,6 +43,8 @@ struct Mock {
     samples_status: Option<NvStatus>,
     numa_nodes: Option<u32>,
     managed_pages: Vec<(u64, u64, i32)>,
+    /// `flush_channel_maps` calls: the GPU VA space and how many `log` entries preceded it.
+    channel_flushes: Vec<(u64, usize)>,
 }
 
 impl Mock {
@@ -174,6 +176,10 @@ impl Backend for Mock {
             "map_channel_resource",
             format!("map_channel_resource {token:x} {} {va:x}", resource.id),
         ))
+    }
+    fn flush_channel_maps(&mut self, token: u64) -> Result<(), Unavailable> {
+        self.channel_flushes.push((token, self.log.len()));
+        Ok(())
     }
     fn unmap_channel_resource(
         &mut self,
@@ -1895,6 +1901,78 @@ fn channels_follow_uvm_register_channel() {
     assert_eq!(log.last().unwrap(), "destroy_gpu_va_space 101");
     assert_eq!(file.va_space().unwrap().registered_channels(), 0);
     assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+}
+
+#[test]
+fn channel_registration_invalidates_once_after_all_of_its_maps() {
+    let (mut file, mut mock) = ready();
+    let buffers = vec![
+        resource(0, 0x1000, 0x2345, 0x1000),
+        resource(2, 0x1_0000, 0x1000, 0x1000),
+        resource(4, 0x1000, 0x1_0001, 0x1_0000),
+    ];
+    mock.channels = vec![
+        (0x60, Some(5), buffers.clone()),
+        (0x66, Some(5), buffers.clone()),
+        (0x70, None, buffers),
+    ];
+    let (base, length) = (0x2_0560_0000, 0x10_0000);
+    // A channel without resources maps nothing and invalidates nothing.
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x84, 0, 0),
+        0
+    );
+    assert!(mock.channel_flushes.is_empty());
+    mock.taken();
+    // Three new resources: three maps, one invalidate, then the bind
+    // (uvm_user_channel_map_resources waits once, before bind_channel_resources).
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x60, base, length),
+        0
+    );
+    let log = mock.taken();
+    assert_eq!(log.len(), 5);
+    assert!(log[1..4]
+        .iter()
+        .all(|entry| entry.starts_with("map_channel_resource 101 ")));
+    assert!(log[4].starts_with("bind_channel 9060 "));
+    assert_eq!(mock.channel_flushes, [(0x101, 4)]);
+    // The group's second channel maps nothing new: no invalidate.
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x66, base, length),
+        0
+    );
+    assert_eq!(mock.channel_flushes.len(), 1);
+    mock.taken();
+    // A failed map skips it; the teardown unmaps every range it created.
+    mock.fail = Some(("map_channel_resource", status::NO_MEMORY));
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x70, base, length),
+        status::NO_MEMORY.0
+    );
+    assert_eq!(mock.channel_flushes.len(), 1);
+    let log = mock.taken();
+    assert_eq!(
+        log.iter()
+            .filter(|entry| entry.starts_with("unmap_channel_resource 101 "))
+            .count(),
+        3
+    );
+    // The invalidate precedes the bind, so a failed bind comes after it.
+    mock.fail = Some(("bind_channel", status::NOT_SUPPORTED));
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x70, base, length),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(mock.channel_flushes, [(0x101, 4), (0x101, 4)]);
+    mock.fail = None;
+    mock.taken();
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x70, base, length),
+        0
+    );
+    assert_eq!(mock.channel_flushes.len(), 3);
+    assert_eq!(file.va_space().unwrap().registered_channels(), 4);
 }
 
 #[test]

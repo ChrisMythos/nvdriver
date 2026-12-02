@@ -229,6 +229,15 @@ pub trait Backend {
         resource: &ChannelResource,
         va: u64,
     ) -> Result<NvStatus, Unavailable>;
+    /// The TLB invalidate for the resources one `uvm_user_channel_map_resources` mapped: the
+    /// module queues every resource's map on one tracker and waits for it once
+    /// (uvm_user_channel.c:490-539), then binds them (:678-688). Called once per registration,
+    /// after every new resource mapped successfully and before `bind_channel`; a failed map
+    /// skips it, and the teardown's `unmap_channel_resource` invalidates instead. A backend
+    /// that invalidates inside `map_channel_resource` keeps this no-op.
+    fn flush_channel_maps(&mut self, _gpu_va_space: u64) -> Result<(), Unavailable> {
+        Ok(())
+    }
     /// Teardown of a channel resource mapping whose last user left.
     fn unmap_channel_resource(
         &mut self,
@@ -1947,12 +1956,19 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     ) -> Result<NvStatus, Unavailable> {
         let count = ranges.len();
         let mut result = status::OK;
+        let mut mapped = false;
         let mut bindings = [(0u32, 0u64); MAX_CHANNEL_RESOURCES];
         for (index, resource) in info.resources[..count].iter().enumerate() {
             bindings[index] = (resource.id, ranges[index]);
             if created[index] && result == status::OK {
                 result = backend.map_channel_resource(token, resource, ranges[index])?;
+                mapped = true;
             }
+        }
+        // uvm_user_channel_map_resources waits once for all of the maps (uvm_tracker_wait_deinit,
+        // uvm_user_channel.c:538), before bind_channel_resources (:688).
+        if result == status::OK && mapped {
+            backend.flush_channel_maps(token)?;
         }
         if result == status::OK {
             result = backend.bind_channel(info.token, &bindings[..count])?;

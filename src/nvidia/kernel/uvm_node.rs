@@ -1018,8 +1018,29 @@ impl Backend for KernelUvmBackend {
                 return Ok(status::NO_MEMORY);
             }
         }
+        // the R620 GPU: one invalidate for all of the registration's new resources (flush_channel_maps); the GV100 and
+        // GA10x paths keep theirs per resource
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::gsp_client::r620_gpu(tree.gpu_id) {
+            return Ok(status::OK);
+        }
         unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
         Ok(status::OK)
+    }
+
+    /// The R620 GPU's invalidate after `register_channel` mapped every new resource, before the bind: stock waits once
+    /// for all of them (uvm_user_channel_map_resources, uvm_user_channel.c:490-539). A failed map skips it; the
+    /// teardown's `unmap_channel_resource` then invalidates (Downgrade) before anything goes.
+    fn flush_channel_maps(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(tree) = find_tree(gpu_va_space)
+            && crate::gsp_client::r620_gpu(tree.gpu_id)
+        {
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = gpu_va_space;
+        Ok(())
     }
 
     fn unmap_channel_resource(
