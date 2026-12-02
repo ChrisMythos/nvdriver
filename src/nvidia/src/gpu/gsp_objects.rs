@@ -576,7 +576,10 @@ pub const SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX_CMD: u32 = 0xc36f_010a;
 /// work-submit slot, or the status stock fails with. The error slot is refused, then an index whose
 /// `NvNotification` would end past the memory (OUT_OF_RANGE), then a missing notifier
 /// (OBJECT_NOT_FOUND from `memGetByHandleAndDevice` and `ctxdmaGetByHandle`).
-pub fn work_submit_notif_index(index: u32, notifier_length: Option<u64>) -> core::result::Result<u32, u32> {
+pub fn work_submit_notif_index(
+    index: u32,
+    notifier_length: Option<u64>,
+) -> core::result::Result<u32, u32> {
     const INVALID_ARGUMENT: u32 = 0x1f;
     const OBJECT_NOT_FOUND: u32 = 0x57;
     const OUT_OF_RANGE: u32 = 0x5b;
@@ -817,7 +820,10 @@ impl NotifyActions {
 
     /// Every notifier is DISABLE.
     pub fn is_empty(&self) -> bool {
-        self.single.iter().chain(self.repeat.iter()).all(|w| *w == 0)
+        self.single
+            .iter()
+            .chain(self.repeat.iter())
+            .all(|w| *w == 0)
     }
 
     /// The action switch of `subdeviceCtrlCmdEventSetNotification` (subdevice_ctrl_event_kernel.c:

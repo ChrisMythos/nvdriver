@@ -536,7 +536,13 @@ fn nvp64_controls_are_sorted_and_stay_cpu_side() {
     for &cmd in POINTER_CONTROLS.iter() {
         assert!(NVP64_CONTROLS_620.binary_search(&cmd).is_err(), "{cmd:#x}");
     }
-    for cmd in [0x2080_0122, 0x2080_1310, 0x2080_110b, 0x0080_1104, 0x83de_0326] {
+    for cmd in [
+        0x2080_0122,
+        0x2080_1310,
+        0x2080_110b,
+        0x0080_1104,
+        0x83de_0326,
+    ] {
         assert_eq!(object_control(cmd), ObjectControl::NeverForward, "{cmd:#x}");
     }
     // the channel list carries a pointer and CPU-RM answers it: CPU-RM's own route wins
@@ -854,7 +860,10 @@ fn set_notification_checks_follow_cpu_rm() {
     assert_eq!(set_notification_check(false, 1000), Err(0x40));
     assert_eq!(set_notification_check(true, NOTIFIERS_MAXCOUNT), Err(0x1f));
     assert_eq!(set_notification_check(true, NOTIFIERS_TIMER), Err(0x1f));
-    assert_eq!(set_notification_check(true, NV2080_NOTIFIERS_RC_ERROR), Ok(()));
+    assert_eq!(
+        set_notification_check(true, NV2080_NOTIFIERS_RC_ERROR),
+        Ok(())
+    );
     assert_eq!(set_notification_check(true, NOTIFIERS_MAXCOUNT - 1), Ok(()));
     assert_eq!(
         crate::rmapi::server::control_info(SET_NOTIFICATION_CMD)
