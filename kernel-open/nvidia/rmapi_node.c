@@ -21,6 +21,7 @@
 #include <linux/pci.h>
 #include <linux/poll.h>
 #include <linux/proc_fs.h>
+#include <linux/scatterlist.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -265,6 +266,11 @@ struct nv_rs_rmapi_dma_map {
     struct device *dev;
     u32 gpu_id;
     u64 count;
+    /* The whole allocation mapped in one scatterlist (`sg_mapped`), as stock maps every multi-page allocation
+     * (nv_dma_map_pages -> nv_dma_map_scatterlist, nv-dma.c:486-545): one IOVA range for all of it. Otherwise the
+     * pages are mapped one by one as they are first asked for. */
+    struct sg_table sgt;
+    bool sg_mapped;
     u64 encoded[]; /* 0 = unmapped; otherwise (u64)dma_addr + 1 */
 };
 struct nv_rs_rmapi_alloc {
@@ -554,6 +560,7 @@ u32 nv_rs_rmapi_os_map_video(u64 offset, u64 length, s32 descriptor, u64 *addres
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
+u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 first, u32 count, u64 *dma_out);
 void nv_rs_rmapi_os_flush_gpu_cache(void);
 
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id)
@@ -626,14 +633,59 @@ void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
 static void nv_rs_rmapi_dma_map_destroy(struct nv_rs_rmapi_dma_map *dm)
 {
     u64 i;
-    for (i = 0; i < dm->count; i++) {
-        if (dm->encoded[i]) {
-            dma_unmap_page(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
-                           PAGE_SIZE, DMA_BIDIRECTIONAL);
+    if (dm->sg_mapped) {
+        dma_unmap_sgtable(dm->dev, &dm->sgt, DMA_BIDIRECTIONAL, 0);
+        sg_free_table(&dm->sgt);
+    } else {
+        for (i = 0; i < dm->count; i++) {
+            if (dm->encoded[i]) {
+                dma_unmap_page(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
+                               PAGE_SIZE, DMA_BIDIRECTIONAL);
+            }
         }
     }
     put_device(dm->dev);
     kvfree(dm);
+}
+
+/* NV_DMA_MAX_SEGMENT_SIZE (nv-linux.h:1059): a scatterlist segment's length is an unsigned int. */
+#define NV_RS_DMA_MAX_SEGMENT_SIZE 0x80000000u
+
+/* nv_dma_map_scatterlist (nv-dma.c:356-395): the allocation's pages in one scatterlist
+ * (sg_alloc_table_from_pages_segment, nv-linux.h:1060-1068), mapped with one dma_map_sg, every page's DMA address
+ * read back from the (possibly merged) DMA segments as nv_load_dma_map_scatterlist does (nv-dma.c:327-354). Behind an
+ * IOMMU the allocation gets one IOVA range instead of one per page. False leaves nothing mapped: the caller maps page
+ * by page. Called with nv_rs_rmapi_alloc_lock held, on a record not yet visible to anyone else. */
+static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct page **pages)
+{
+    struct scatterlist *sg;
+    unsigned int i, off;
+    u64 page = 0;
+
+    /* nv_dma_map_pages maps a single page without a scatterlist */
+    if (dm->count < 2 || dm->count > (u64)(UINT_MAX >> PAGE_SHIFT))
+        return false;
+    if (sg_alloc_table_from_pages_segment(&dm->sgt, pages, (unsigned int)dm->count, 0,
+                                          (unsigned long)dm->count << PAGE_SHIFT,
+                                          NV_RS_DMA_MAX_SEGMENT_SIZE, GFP_KERNEL))
+        return false;
+    if (dma_map_sgtable(dm->dev, &dm->sgt, DMA_BIDIRECTIONAL, 0)) {
+        sg_free_table(&dm->sgt);
+        return false;
+    }
+    for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
+        for (off = 0; off < sg_dma_len(sg) && page < dm->count; off += PAGE_SIZE)
+            dm->encoded[page++] = (u64)sg_dma_address(sg) + off + 1;
+    }
+    if (page != dm->count) {
+        /* page-aligned segments always cover every page; never use a partial table */
+        dma_unmap_sgtable(dm->dev, &dm->sgt, DMA_BIDIRECTIONAL, 0);
+        sg_free_table(&dm->sgt);
+        memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
+        return false;
+    }
+    dm->sg_mapped = true;
+    return true;
 }
 
 static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
@@ -974,16 +1026,19 @@ u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys)
     return rc;
 }
 
-/* Resolves (and lazily IOMMU/DMA-maps) one 4 KiB page of a system-memory allocation for `gpu_id`. */
-u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
+/* Resolves the DMA addresses of `count` consecutive 4 KiB pages of a system-memory allocation for `gpu_id`, from
+ * page `first` on, into `dma_out`. The first request for a GPU maps the whole allocation (nv_rs_rmapi_dma_map_whole);
+ * when that fails, each page is mapped as it is first asked for. */
+u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 first, u32 count, u64 *dma_out)
 {
     struct nv_rs_rmapi_alloc *alloc;
     struct nv_rs_rmapi_dma_map *dm = NULL;
     struct device *dev;
     dma_addr_t dma;
     u32 rc = 0;
+    u32 i;
 
-    if (!dma_out)
+    if (!dma_out || !count)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     dev = nv_rs_rmapi_gpu_device_get(gpu_id);
     if (dev)
@@ -991,14 +1046,15 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
 
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
-    if (!alloc || page_index >= alloc->count) {
+    if (!alloc || first >= alloc->count || count > alloc->count - first) {
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         if (dev)
             put_device(dev);
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
     if (!dev) {
-        *dma_out = (u64)page_to_phys(alloc->pages[page_index]);
+        for (i = 0; i < count; i++)
+            dma_out[i] = (u64)page_to_phys(alloc->pages[first + i]);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
         return 0;
     }
@@ -1020,26 +1076,34 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         dm->dev = dev;
         dm->gpu_id = gpu_id;
         dm->count = alloc->count;
+        (void)nv_rs_rmapi_dma_map_whole(dm, alloc->pages);
         if (!nv_rs_dma_reg_insert(alloc, gpu_id, dev, dm)) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
-            put_device(dev);
-            kvfree(dm);
+            /* drops the mapping and the device reference */
+            nv_rs_rmapi_dma_map_destroy(dm);
             return NV_RS_STATUS_NO_MEMORY;
         }
     }
-    if (!dm->encoded[page_index]) {
-        dma = dma_map_page(dm->dev, alloc->pages[page_index], 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
-        if (dma_mapping_error(dm->dev, dma)) {
-            rc = NV_RS_STATUS_NO_MEMORY;
-        } else {
+    for (i = 0; i < count; i++) {
+        u64 page_index = first + i;
+        if (!dm->encoded[page_index]) {
+            dma = dma_map_page(dm->dev, alloc->pages[page_index], 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
+            if (dma_mapping_error(dm->dev, dma)) {
+                rc = NV_RS_STATUS_NO_MEMORY;
+                break;
+            }
             dm->encoded[page_index] = (u64)dma + 1;
-            *dma_out = (u64)dma;
         }
-    } else {
-        *dma_out = dm->encoded[page_index] - 1;
+        dma_out[i] = dm->encoded[page_index] - 1;
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return rc;
+}
+
+/* Resolves (and DMA-maps, see nv_rs_rmapi_os_pages_dma) one 4 KiB page of a system-memory allocation for `gpu_id`. */
+u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
+{
+    return nv_rs_rmapi_os_pages_dma(gpu_id, token, page_index, 1, dma_out);
 }
 
 /* nv_alloc_user_mapping: the physical address of the page plus the offset in it. */

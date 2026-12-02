@@ -38,10 +38,13 @@ unsafe extern "C" {
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
     fn nv_rs_uvm_page_nid(cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_nr_node_ids() -> u32;
-    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_pages_dma(gpu_id: u32, token: u64, first: u64, count: u32, dma_out: *mut u64)
+        -> u32;
 }
 
 const MAX_RANGES: usize = 4096;
+/// System-memory pages `map_external` resolves per `nv_rs_rmapi_os_pages_dma` call.
+const DMA_BATCH: usize = 16;
 const MAX_CHANNELS: usize = 1024;
 const MAX_MANAGED_BYTES: u64 = 256 * 1024 * 1024;
 const PAGE_4K: u64 = mmu_v2::PAGE_4K;
@@ -822,6 +825,10 @@ impl Backend for KernelUvmBackend {
             u64::from(obj_pte_kind)
         };
         let start_page = offset / PAGE_4K;
+        let last_page = start_page + (length - 1) / PAGE_4K;
+        // DMA addresses of system-memory pages `dma_first..dma_first + DMA_BATCH`, fetched a batch at a time (none yet)
+        let mut dma_batch = core::mem::MaybeUninit::<[u64; DMA_BATCH]>::uninit();
+        let mut dma_first = u64::MAX;
         let mut cur = 0u64;
         while cur < length {
             let va = base + cur;
@@ -852,13 +859,25 @@ impl Backend for KernelUvmBackend {
                 let phys = token_or_vram + offset + cur;
                 tree.map_page_4k_kind(va, phys, true, prot, cached, kind)
             } else {
-                let mut p = 0u64;
-                if unsafe {
-                    nv_rs_rmapi_os_page_dma(tree.gpu_id, token_or_vram, start_page + page_idx, &mut p)
-                } != 0
-                {
-                    return Ok(status::INVALID_ARGUMENT);
+                let page = start_page + page_idx;
+                if dma_first == u64::MAX || page >= dma_first + DMA_BATCH as u64 {
+                    let count = (last_page - page + 1).min(DMA_BATCH as u64) as u32;
+                    if unsafe {
+                        nv_rs_rmapi_os_pages_dma(
+                            tree.gpu_id,
+                            token_or_vram,
+                            page,
+                            count,
+                            dma_batch.as_mut_ptr().cast::<u64>(),
+                        )
+                    } != 0
+                    {
+                        return Ok(status::INVALID_ARGUMENT);
+                    }
+                    dma_first = page;
                 }
+                // filled for `page` by the call above (pages ascend one at a time)
+                let p = unsafe { dma_batch.as_ptr().cast::<u64>().add((page - dma_first) as usize).read() };
                 tree.map_page_4k_kind(va, p, false, prot, cached, kind)
             };
             if !mapped {

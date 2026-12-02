@@ -292,6 +292,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     error = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
     if (error) goto fail_mapping;
     p->dma_bits = 32;
+    /* as the original probe (nv-pci.c:1277): scatterlist DMA segments may be as long as the mapping needs */
+    dma_set_max_seg_size(&pdev->dev, U32_MAX);
     mutex_init(&p->access);
     raw_spin_lock_init(&p->timer_irq);
     raw_spin_lock_init(&p->fifo_irq);
