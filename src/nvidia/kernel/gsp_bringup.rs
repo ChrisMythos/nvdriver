@@ -24,7 +24,7 @@ use crate::{
     gpu::{GpuLease, LockedGpuRegisters, SoftwareOperations, SoftwareOwner},
 };
 #[cfg(not(nv_rs_edu_guest))]
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::{ffi::c_void, mem, ptr, ptr::NonNull};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
@@ -203,7 +203,9 @@ unsafe extern "C" {
     fn nv_rs_r620_ada_runtime_requested(pci: *mut c_void) -> bool;
     fn nv_rs_gsp_no_runtime(pci: *mut c_void, family: u32, errno: i32);
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32;
+    fn nv_rs_runtime_park_wait_ms(pci: *mut c_void, ms: u32) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_engine_events_later();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_tgid() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -998,6 +1000,7 @@ fn run_r620_ada_runtime(
     if !layer.is_null() {
         unsafe { crate::ga10x::end_r620_objects(layer) };
     }
+    r620_events_reset();
     let mut guard = match guard {
         Ok(guard) => guard,
         Err(error) => {
@@ -1855,6 +1858,104 @@ impl R620PreparedDma {
     }
 }
 
+/// GSP-RM's events for the GSP-client layer (`POST_EVENT`, `RC_TRIGGERED`): the runtime worker queues them as they
+/// arrive (one producer), the deferred event work delivers them under the RM API node's lock
+/// (`gsp_route::deliver_r620_events`; one consumer), as CPU-RM's `_kgspProcessRpcEvent` hands them on
+/// (kernel_gsp.c:1663-1800). Each record keeps the session it came from; a stopped session's records are dropped.
+#[cfg(not(nv_rs_edu_guest))]
+const R620_EVENT_SLOTS: usize = 64;
+/// Payload bytes kept per event: `rpc_rc_triggered_v17_02` up to its journal (68), `rpc_post_event_v17_00` up to its
+/// event data (29).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) const R620_EVENT_BYTES: usize = 72;
+
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct R620EventSlot {
+    function: u32,
+    session: u32,
+    len: u32,
+    payload: [u8; R620_EVENT_BYTES],
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct R620EventRing {
+    head: AtomicU32,
+    tail: AtomicU32,
+    session: AtomicU32,
+    dropped: AtomicU32,
+    slots: core::cell::UnsafeCell<[R620EventSlot; R620_EVENT_SLOTS]>,
+}
+
+// One producer (the runtime worker) and one consumer (the deferred event work, under the node lock); a slot is
+// written only between the consumer's release of it (`tail`) and the producer's publication (`head`).
+#[cfg(not(nv_rs_edu_guest))]
+unsafe impl Sync for R620EventRing {}
+
+#[cfg(not(nv_rs_edu_guest))]
+static R620_EVENTS: R620EventRing = R620EventRing {
+    head: AtomicU32::new(0),
+    tail: AtomicU32::new(0),
+    session: AtomicU32::new(0),
+    dropped: AtomicU32::new(0),
+    slots: core::cell::UnsafeCell::new(
+        [R620EventSlot { function: 0, session: 0, len: 0, payload: [0; R620_EVENT_BYTES] }; R620_EVENT_SLOTS],
+    ),
+};
+
+/// Queues one event of the running session and schedules its delivery; a full queue drops it (counted).
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_event_push(function: u32, payload: &[u8]) {
+    let ring = &R620_EVENTS;
+    let head = ring.head.load(Ordering::Relaxed);
+    let tail = ring.tail.load(Ordering::Acquire);
+    if head.wrapping_sub(tail) as usize >= R620_EVENT_SLOTS {
+        ring.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let len = payload.len().min(R620_EVENT_BYTES);
+    unsafe {
+        let slot = &mut (*ring.slots.get())[head as usize % R620_EVENT_SLOTS];
+        slot.function = function;
+        slot.session = ring.session.load(Ordering::Relaxed);
+        slot.len = len as u32;
+        zero_bytes_novec(&mut slot.payload);
+        copy_bytes_novec(&mut slot.payload[..len], &payload[..len]);
+    }
+    ring.head.store(head.wrapping_add(1), Ordering::Release);
+    unsafe { nv_rs_rmapi_engine_events_later() };
+}
+
+/// The next queued event of the running session: (function, payload length); its payload in `out`. Under the RM API
+/// node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_event_pop(out: &mut [u8; R620_EVENT_BYTES]) -> Option<(u32, usize)> {
+    let ring = &R620_EVENTS;
+    loop {
+        let tail = ring.tail.load(Ordering::Relaxed);
+        if tail == ring.head.load(Ordering::Acquire) {
+            return None;
+        }
+        // read in place (no slot copy), then the slot goes back to the producer
+        let slot = unsafe { &(*ring.slots.get())[tail as usize % R620_EVENT_SLOTS] };
+        let (function, session, len) = (slot.function, slot.session, slot.len as usize);
+        let current = session == ring.session.load(Ordering::Relaxed);
+        if current {
+            copy_bytes_novec(out, &slot.payload);
+        }
+        ring.tail.store(tail.wrapping_add(1), Ordering::Release);
+        if current {
+            return Some((function, len));
+        }
+    }
+}
+
+/// The events queued so far belong to a session that stopped: they are never delivered.
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_events_reset() {
+    R620_EVENTS.session.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Reports a firmware message nobody waits for. `OS_ERROR_LOG` carries the Xid and its text.
 #[cfg(not(nv_rs_edu_guest))]
 fn log_r620_incoming(pci: *mut c_void, incoming: &gsp_transport::R620Incoming<'_>) {
@@ -1864,6 +1965,12 @@ fn log_r620_incoming(pci: *mut c_void, incoming: &gsp_transport::R620Incoming<'_
     }
     match incoming {
         R620Incoming::Rm(header, payload) => {
+            // events CPU-RM hands on to its clients: queued for the GSP-client layer while it runs
+            if matches!(header.function, event::POST_EVENT | event::RC_TRIGGERED)
+                && crate::gsp_client::r620_running()
+            {
+                r620_event_push(header.function, payload);
+            }
             // UCODE_LIBOS_PRINT and NOCAT records are frequent and carry no decodable text.
             if matches!(header.function, event::UCODE_LIBOS_PRINT | event::GSP_POST_NOCAT_RECORD) {
                 return;
@@ -2306,7 +2413,10 @@ fn r620_runtime_park(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) {
         nv_rs_bringup_note(pci, NOTE_GSP_ADA_HEAP_LAST_MB, heap_last);
     }
     loop {
-        match unsafe { nv_rs_runtime_park_wait(pci) } {
+        // GSP-RM's message queue is drained on every idle wake-up; while events GSP-RM posts back
+        // exist (`NV01_EVENT_CLIENT_RM`), that is every 10 ms instead of every second.
+        let idle_ms = if crate::gsp_route::r620_events_live() { 10 } else { 1000 };
+        match unsafe { nv_rs_runtime_park_wait_ms(pci, idle_ms) } {
             0 => break,
             1 => unsafe { nv_rs_runtime_gr_reset_complete(pci, -38) },
             3 => unsafe { nv_rs_runtime_hshub_complete(pci, -38) },

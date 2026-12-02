@@ -237,6 +237,13 @@ bool nv_rs_r620_ada_runtime_requested(struct nv_rs_pci *pci)
 
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
+    return nv_rs_runtime_park_wait_ms(pci, 1000);
+}
+
+/* nv_rs_runtime_park_wait with the idle wake-up after `ms` milliseconds instead of one second (an R620 session drains
+ * GSP-RM's message queue that often while events GSP-RM posts back exist). */
+int nv_rs_runtime_park_wait_ms(struct nv_rs_pci *pci, unsigned int ms)
+{
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     if (!owner)
         return 0;
@@ -253,7 +260,7 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
                            READ_ONCE(owner->runtime_gr_reset_req) ||
                            READ_ONCE(owner->runtime_hshub_req) ||
                            READ_ONCE(owner->runtime_rm_req),
-                       msecs_to_jiffies(1000));
+                       msecs_to_jiffies(ms ? ms : 1000));
     if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
         return 1;

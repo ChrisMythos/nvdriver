@@ -2393,6 +2393,69 @@ fn golden_run_620(
     Ok(())
 }
 
+/// GSP-RM reported an RC on `chid` (`RC_TRIGGERED`): the `k`-th R620 channel CPU-RM notifies (`krcErrorSetNotifier`
+/// and `_krcErrorSendChannelEventNotifications`, kernel_rc_notification.c:235-345 and 385-470: the channel, or with
+/// scope TSG every channel of its group), as (client, handle, OS token of the error notifier or 0). ChIDs are unique
+/// across runlists here, so the ChID names the channel.
+pub(crate) fn rc_channel_620(
+    g: &mut Ga10xGpu,
+    chid: u32,
+    tsg_scope: bool,
+    k: usize,
+) -> Option<(u32, u32, u64)> {
+    let c = g
+        .objs
+        .chan
+        .iter()
+        .position(|c| c.handle != 0 && c.chid == chid)?;
+    let ch = g.objs.chan[c];
+    g.objs
+        .chan
+        .iter()
+        .filter(|o| {
+            o.handle != 0
+                && o.client == ch.client
+                && if tsg_scope {
+                    o.tsg == ch.tsg
+                } else {
+                    o.handle == ch.handle
+                }
+        })
+        .nth(k)
+        .map(|o| (o.client, o.handle, o.err))
+}
+
+/// Slot 0 of an R620 channel's error notifier (OS token `token`) as CPU-RM writes it after an RC
+/// (`_krcErrorWriteNotifierCpuMemHelper` -> `notifyFillNotifierMemory`, kernel_rc_notification.c:43-83, index 0):
+/// info32 the exception type, info16 the NV2080 engine type, status 0xffff written last.
+pub(crate) fn write_rc_notifier_620(g: &Ga10xGpu, token: u64, except_type: u32, engine: u32) {
+    if token == 0 {
+        return;
+    }
+    let rec = objabi::nv_notification(
+        ptimer(g),
+        except_type,
+        engine as u16,
+        objabi::RC_NOTIFIER_STATUS,
+    );
+    let at = objabi::NOTIFICATION_ERROR * objabi::NV_NOTIFICATION_BYTES as u64;
+    unsafe {
+        nv_rs_rmapi_os_kernel_write(token, at, rec.as_ptr(), 14);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        nv_rs_rmapi_os_kernel_write(token, at + 14, rec.as_ptr().add(14), 2);
+    }
+}
+
+/// The ChID of the R620 channel whose instance block is at `inst` (video memory): `RC_TRIGGERED` with an instance
+/// block instead of a ChID (`kfifoConvertInstToKernelChannel_HAL`).
+pub(crate) fn chid_of_instance_620(g: &mut Ga10xGpu, inst: u64) -> Option<u32> {
+    g.objs
+        .chan
+        .iter()
+        .find(|c| c.handle != 0 && c.inst == inst)
+        .map(|c| c.chid)
+}
+
 // ---- object lifetime ----
 
 /// An object of the GPU went away in GSP-RM: its kernel-side state and memory go.

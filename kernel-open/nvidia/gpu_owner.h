@@ -42,6 +42,7 @@ void nv_rs_runtime_park(struct nv_rs_pci *pci);
 bool nv_rs_r620_ada_runtime_requested(struct nv_rs_pci *pci);
 void nv_rs_gsp_no_runtime(struct nv_rs_pci *pci, u32 family, int error);
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci);
+int nv_rs_runtime_park_wait_ms(struct nv_rs_pci *pci, unsigned int ms);
 void nv_rs_runtime_rm_complete(struct nv_rs_pci *pci, int rc);
 int nv_rs_runtime_request_rm(struct nv_rs_pci *pci);
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc);

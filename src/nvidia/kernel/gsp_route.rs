@@ -19,6 +19,8 @@
 //! the debugger, events below them) are created here after the forwarder mirrored their client, freed here, and their
 //! controls answered as NVIDIA's CPU-RM does (`gsp_objects::object_control`). A failed GSP-RM allocation takes the
 //! local placeholder back, as stock never creates the object.
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use crate::ga10x::{self, Ga10xGpu};
 use crate::ga10x_objects as objs;
 use crate::gsp_client;
@@ -162,6 +164,24 @@ pub(crate) fn active() -> bool {
     ga10x::any_active() || gsp_client::r620_running()
 }
 
+/// R620 events forwarded with `NV01_EVENT_CLIENT_RM` that GSP-RM may post back: while there are any, the runtime
+/// worker drains GSP-RM's message queue often (`gsp_bringup::r620_runtime_park`).
+static R620_EVENTS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether R620 events GSP-RM posts back exist (read by the runtime worker without the node lock).
+pub(crate) fn r620_events_live() -> bool {
+    R620_EVENTS.load(Ordering::Relaxed) != 0
+}
+
+/// Recounts the R620 event mirrors after the table changed.
+fn recount_r620_events() {
+    let n = table()
+        .iter()
+        .filter(|m| m.used && m.class == 0x79 && gsp_client::r620_gpu(m.gpu))
+        .count();
+    R620_EVENTS.store(n as u32, Ordering::Relaxed);
+}
+
 /// The classes only GSP-RM runs on the R620 session, created by this layer: the ones nvdriver's server keeps a
 /// `GspObject` placeholder for (channel group, context share, AMPERE_CHANNEL_GPFIFO_A, ADA_COMPUTE_A, ADA_A,
 /// AMPERE_DMA_COPY_B; `rmapi::gpu::r620_gsp_object_class`).
@@ -282,6 +302,7 @@ pub(crate) fn forget_gpu(gpu: u32) {
             e.used = false;
         }
     }
+    recount_r620_events();
 }
 #[inline(never)]
 fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
@@ -780,6 +801,7 @@ pub(crate) fn post(
                         };
                         wr(top, st_off, st);
                     }
+                    recount_r620_events();
                     return;
                 }
             }
@@ -815,6 +837,9 @@ pub(crate) fn post(
                     }
                     None => drop_subtree(None, m.gpu, root, object),
                 }
+            }
+            if gsp_client::r620_running() {
+                recount_r620_events();
             }
         }
         _ => {}
@@ -1173,6 +1198,56 @@ fn r620_post_alloc(
             }
             Some(record(g, entry(gpu, false)).err().unwrap_or(0))
         }
+        0x79 => {
+            // `eventapiConstruct` (event_api.c:90-163): CPU-RM gives GSP-RM the event only when its source is a
+            // subdevice, a channel descendant or a debugger session (`_eventRpcForType`, 655-680) of the same client,
+            // below the source, with hParentClient, hClass, notifyIndex | CLIENT_RM and data 0
+            // (`NV_RM_RPC_ALLOC_EVENT`, rpc.h:332-352). nvdriver's own event stays either way (CPU-RM posts it).
+            let par = par?;
+            let rpc_source = par.class == 0x2080
+                || is_gsp_gr_class(par.class)
+                || is_gsp_copy_class(par.class)
+                || par.class == 0x83de;
+            if !rpc_source || params.len() < objabi::EVENT_ALLOC_PARAMS {
+                return None;
+            }
+            let parent_client = match rd(params, 0) {
+                0 => client,
+                c => c,
+            };
+            if parent_client != client {
+                return None;
+            }
+            let g = layer(gpu)?;
+            let st = crate::gsp_bringup::r620_mirror_client(client);
+            if st != 0 {
+                trace(
+                    b"R620 event: client not mirrored (object, status)\0",
+                    object,
+                    st,
+                    0,
+                    0,
+                );
+                return Some(0);
+            }
+            let mut p = [0u8; objabi::EVENT_ALLOC_PARAMS];
+            if objabi::encode_event_alloc(&mut p, parent_client, class, rd(params, 12)).is_err() {
+                return None;
+            }
+            let r = g.rm_alloc(client, parent, object, class, &mut p);
+            trace(
+                b"R620 event -> GSP-RM (object, source class, notify index, status)\0",
+                object,
+                par.class,
+                rd(params, 12),
+                err(r),
+            );
+            if r != Ok(0) {
+                // a refusal keeps nvdriver's own event (as the GA10x layer)
+                return Some(0);
+            }
+            Some(record(g, entry(gpu, false)).err().unwrap_or(0))
+        }
         0x83de => {
             // GT200_DEBUGGER below a mirrored object: forwarded as the GA10x layer forwards it
             let _par = par?;
@@ -1471,6 +1546,9 @@ fn free_client(client: u32) {
         }
         drop_client(gpu, client);
     }
+    if gsp_client::r620_running() {
+        recount_r620_events();
+    }
 }
 
 /// A file was released: its clients go, in GSP-RM too.
@@ -1528,12 +1606,168 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
 // ---- RM events (GA10x and GV100) ----
 
 /// The deferred retry of RM events (rmapi_node.c's work item, under the RM API node's lock): what the IRQ threads
-/// could not post because the node stayed busy is posted now.
+/// could not post because the node stayed busy is posted now, and the events GSP-RM sent the R620 session.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_events_retry(node: *mut core::ffi::c_void) {
     crate::ga10x_events::retry(|gpu, mask| {
         unsafe { nv_rs_gpu_events(node, gpu, mask) };
     });
+    if !node.is_null() {
+        deliver_r620_events(unsafe { &*(node as *mut Node) });
+    }
+}
+
+// ---- GSP-RM's events on the R620 session ----
+
+/// `NVC56F_NOTIFIERS_RC` (clc56fsw.h:29): the channel event CPU-RM posts after an RC.
+const CHANNEL_NOTIFIER_RC: u32 = 0;
+
+/// Posts the OS event of nvdriver's event record `record` (dataless, as the non-stall events).
+fn post_record(node: &Node, record: u64) -> bool {
+    match node
+        .classes
+        .events
+        .os
+        .iter()
+        .flatten()
+        .find(|o| o.serial == record)
+    {
+        Some(os) => {
+            unsafe { nv_rs_rmapi_file_post(os.file) };
+            true
+        }
+        None => false,
+    }
+}
+
+/// Every event registered on `client`'s `source` for `index` (`notifyEvents` / `osEventNotificationWithInfo` over
+/// the source's list). The number posted.
+fn post_source_events(node: &Node, client: u32, source: u32, index: u32) -> u32 {
+    let mut n = 0;
+    for e in node.classes.events.events.iter().flatten() {
+        if e.client == client
+            && e.source == source
+            && e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK == index
+            && post_record(node, e.record)
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// `gpuNotifySubDeviceEvent`: every event registered for `index` on a subdevice of `gpu`, whichever client. The
+/// number posted.
+fn post_subdevice_events(node: &Node, gpu: u32, index: u32) -> u32 {
+    let mut n = 0;
+    for e in node.classes.events.events.iter().flatten() {
+        if e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK != index {
+            continue;
+        }
+        let on_gpu = node
+            .classes
+            .find(e.client, e.source)
+            .is_some_and(|s| s.gpu_id == gpu && s.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice);
+        if on_gpu && post_record(node, e.record) {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// GSP-RM's `POST_EVENT` and `RC_TRIGGERED` on the R620 session, handed on as CPU-RM does. Under the RM API node's
+/// lock (the deferred event work); no RM request is made here.
+///  - `POST_EVENT` (`_kgspRpcPostEvent`, kernel_gsp.c:670-746): with bNotifyList every event of the event's source
+///    for that index (on a subdevice, every subdevice event of the GPU), else that event;
+///  - `RC_TRIGGERED` (`_kgspRpcRCTriggered`, 811-950): the channel (by ChID or instance block), or every channel of
+///    its group with scope TSG, gets its error notifier written (`krcErrorSetNotifier`) and its RC event posted
+///    (`_krcErrorSendChannelEventNotifications`), then the GPU's subdevice RC_ERROR events
+///    (`krcErrorNotifyClients_KERNEL`); an unknown channel ends it there, as stock returns INVALID_CHANNEL.
+#[inline(never)]
+fn deliver_r620_events(node: &Node) {
+    let mut payload = [0u8; crate::gsp_bringup::R620_EVENT_BYTES];
+    while let Some((function, len)) = crate::gsp_bringup::r620_event_pop(&mut payload) {
+        let Some(g) = gsp_client::r620_any() else {
+            continue;
+        };
+        let payload = &payload[..len];
+        if function == nv_rs_core::gpu::gsp_rpc::event::POST_EVENT {
+            let Some(e) = objabi::decode_post_event(payload) else {
+                continue;
+            };
+            let found = node
+                .classes
+                .events
+                .events
+                .iter()
+                .flatten()
+                .find(|x| x.client == e.client && x.handle == e.event)
+                .copied();
+            let posted = match found {
+                None => 0,
+                Some(x) if e.notify_list => {
+                    let index = e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK;
+                    let subdevice = node
+                        .classes
+                        .find(x.client, x.source)
+                        .is_some_and(|s| s.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice);
+                    if subdevice {
+                        post_subdevice_events(node, g.gpu_id, index)
+                    } else {
+                        post_source_events(node, x.client, x.source, index)
+                    }
+                }
+                Some(x) => u32::from(post_record(node, x.record)),
+            };
+            trace(
+                b"R620 POST_EVENT (event, notify index, list, posted)\0",
+                e.event,
+                e.notify_index,
+                u32::from(e.notify_list),
+                posted,
+            );
+        } else if function == nv_rs_core::gpu::gsp_rpc::event::RC_TRIGGERED {
+            let Some(rc) = objabi::decode_rc_triggered(payload) else {
+                continue;
+            };
+            if rc.gfid != 0 {
+                continue;
+            }
+            let chid = if rc.info_type == 0 {
+                Some(rc.chid)
+            } else {
+                objs::chid_of_instance_620(g, rc.instblk)
+            };
+            let tsg_scope = rc.scope == objabi::RC_SCOPE_TSG;
+            // krcErrorSetNotifier: every listed channel's error notifier first, then their events
+            let mut n = 0usize;
+            while let Some((_, _, token)) =
+                chid.and_then(|chid| objs::rc_channel_620(g, chid, tsg_scope, n))
+            {
+                objs::write_rc_notifier_620(g, token, rc.except_type, rc.engine);
+                n += 1;
+            }
+            crate::ga10x_gsp::error(
+                g.pci,
+                b"R620 RC (ChID, exception, engine, channels notified)\0",
+                u64::from(chid.unwrap_or(u32::MAX)),
+                u64::from(rc.except_type),
+                u64::from(rc.engine),
+                n as u64,
+            );
+            if n == 0 {
+                continue;
+            }
+            let mut k = 0usize;
+            while let Some((client, channel, _)) =
+                chid.and_then(|chid| objs::rc_channel_620(g, chid, tsg_scope, k))
+            {
+                post_source_events(node, client, channel, CHANNEL_NOTIFIER_RC);
+                k += 1;
+            }
+            post_subdevice_events(node, g.gpu_id, objabi::NV2080_NOTIFIERS_RC_ERROR);
+        }
+    }
 }
 
 /// The non-stall interrupts of nvdriver's GPU `gpu` whose slots are in `mask` happened: every OS-event file with a
