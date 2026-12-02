@@ -16,6 +16,12 @@
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/firmware.h>
+#include <linux/processor.h>
+#include <linux/rcupdate.h>
+#include <linux/sched.h>
+#include <linux/sched/clock.h>
+#include <linux/sched/stat.h>
+#include <linux/smp.h>
 #include "pci_adapter.h"
 #include "gpu_owner.h"
 struct nv_rs_gpu_owner {
@@ -43,6 +49,9 @@ struct nv_rs_gpu_owner {
     bool runtime_rm_req;
     struct completion runtime_rm_done;
     int runtime_rm_rc;
+    /* local_clock() until which the parked R620 worker watches for the next request before it sleeps; 0: no watch.
+     * Only the worker reads or writes it. */
+    u64 runtime_poll_until;
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
     u32 runtime_hshub_cfg[4];
@@ -302,6 +311,30 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     return nv_rs_runtime_park_wait_ms(pci, 1000);
 }
 
+/* How long a requester spins on the worker's answer before it sleeps on it, and how long the R620 worker watches for
+ * the next request after it answered one before it sleeps. */
+#define NV_RS_RUNTIME_REQUESTER_SPIN_NS (300 * NSEC_PER_USEC)
+#define NV_RS_RUNTIME_WORKER_POLL_NS (100 * NSEC_PER_USEC)
+
+/* After it answered a request, the R620 worker watches for the next one for a short while before it sleeps: libcuda
+ * sends requests in bursts, and a sleeping worker costs each of them a cross-CPU wake-up. Stock has no worker: it
+ * sends each RPC and spins for the reply in the calling thread (kgspSendRpc_IMPL, kernel_gsp.c:502-552). The watch
+ * holds no lock (service_r620_rm dropped the register lock before the answer), and it ends at any request or stop and
+ * as soon as this CPU is wanted by another task. Only nv_rs_runtime_rm_complete arms it, and only the R620 park calls
+ * that, so the other parks never watch. */
+static void runtime_poll_for_request(struct nv_rs_gpu_owner *owner)
+{
+    u64 until = READ_ONCE(owner->runtime_poll_until);
+
+    if (!until)
+        return;
+    WRITE_ONCE(owner->runtime_poll_until, 0);
+    while (local_clock() < until && !need_resched() && single_task_running() &&
+           !smp_load_acquire(&owner->runtime_rm_req) && !READ_ONCE(owner->runtime_stop_req) &&
+           !READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_hshub_req))
+        cpu_relax();
+}
+
 /* nv_rs_runtime_park_wait with the idle wake-up after `ms` milliseconds instead of one second (an R620 session drains
  * GSP-RM's message queue that often while events GSP-RM posts back exist). */
 int nv_rs_runtime_park_wait_ms(struct nv_rs_pci *pci, unsigned int ms)
@@ -317,6 +350,7 @@ int nv_rs_runtime_park_wait_ms(struct nv_rs_pci *pci, unsigned int ms)
         nv_rs_rm_api_unlock();
         complete(&owner->runtime_ready);
     }
+    runtime_poll_for_request(owner);
     wait_event_timeout(owner->runtime_wq,
                        READ_ONCE(owner->runtime_stop_req) ||
                            READ_ONCE(owner->runtime_gr_reset_req) ||
@@ -327,7 +361,9 @@ int nv_rs_runtime_park_wait_ms(struct nv_rs_pci *pci, unsigned int ms)
         WRITE_ONCE(owner->runtime_gr_reset_req, false);
         return 1;
     }
-    if (READ_ONCE(owner->runtime_rm_req) && !READ_ONCE(owner->runtime_stop_req)) {
+    /* Pairs with the requester's smp_store_release: the request state it staged is visible from here on, also when
+     * the flag was seen without sleeping (wait_event_timeout's first check, or the watch above). */
+    if (smp_load_acquire(&owner->runtime_rm_req) && !READ_ONCE(owner->runtime_stop_req)) {
         WRITE_ONCE(owner->runtime_rm_req, false);
         return 4;
     }
@@ -341,13 +377,52 @@ int nv_rs_runtime_park_wait_ms(struct nv_rs_pci *pci, unsigned int ms)
     return 0;
 }
 
-void nv_rs_runtime_rm_complete(struct nv_rs_pci *pci, int rc)
+/* Answers the request the worker took; `watch` arms the worker's short watch for the next request
+ * (runtime_poll_for_request). */
+static void runtime_rm_answer(struct nv_rs_pci *pci, int rc, bool watch)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     if (!owner)
         return;
+    if (IS_ENABLED(CONFIG_SMP) && watch)
+        WRITE_ONCE(owner->runtime_poll_until, local_clock() + NV_RS_RUNTIME_WORKER_POLL_NS);
     owner->runtime_rm_rc = rc;
     complete(&owner->runtime_rm_done);
+}
+
+/* The R620 park's answer (r620_runtime_park); the worker then watches for the next request before it sleeps. */
+void nv_rs_runtime_rm_complete(struct nv_rs_pci *pci, int rc)
+{
+    runtime_rm_answer(pci, rc, true);
+}
+
+/* Spins the requester on the worker's answer for a short while before it sleeps on it, as stock spins the caller for
+ * the reply (kgspSendRpc_IMPL, kernel_gsp.c:502-552; kgspRecvPoll_IMPL's for(;;) at kernel_gsp.c:4012-4106 ends each
+ * pass with osSpinLoop(), which is empty, os.c:810-813): a requester that sleeps through the request pays a cross-CPU
+ * wake-up for the answer. It stops when this CPU is wanted by another task, when there is no worker, and when the
+ * worker waits for this very CPU (placed here without running), so it never holds back its own worker. The sleeping
+ * wait after it is unchanged and consumes the answer. */
+static void runtime_rm_spin(struct nv_rs_gpu_owner *owner)
+{
+#ifdef CONFIG_SMP
+    u64 until = local_clock() + NV_RS_RUNTIME_REQUESTER_SPIN_NS;
+
+    while (!completion_done(&owner->runtime_rm_done)) {
+        struct task_struct *worker;
+        bool waits_here;
+
+        if (need_resched() || !single_task_running() || local_clock() >= until)
+            break;
+        /* The worker clears runtime_task before it exits; its task_struct is freed after an RCU grace period. */
+        rcu_read_lock();
+        worker = READ_ONCE(owner->runtime_task);
+        waits_here = worker && task_cpu(worker) == raw_smp_processor_id() && !READ_ONCE(worker->on_cpu);
+        rcu_read_unlock();
+        if (!worker || waits_here)
+            break;
+        cpu_relax();
+    }
+#endif
 }
 
 /* Asks the parked runtime worker, which owns the GSP-RM queues, to service one request. */
@@ -359,8 +434,11 @@ int nv_rs_runtime_request_rm(struct nv_rs_pci *pci)
         return -ENODEV;
     reinit_completion(&owner->runtime_rm_done);
     owner->runtime_rm_rc = -EIO;
-    WRITE_ONCE(owner->runtime_rm_req, true);
+    /* Publishes the request with everything stored before it (the request state the caller staged, rc above) to a
+     * worker that may see the flag without sleeping; nv_rs_runtime_park_wait_ms reads it with smp_load_acquire. */
+    smp_store_release(&owner->runtime_rm_req, true);
     wake_up(&owner->runtime_wq);
+    runtime_rm_spin(owner);
     left = wait_for_completion_timeout(&owner->runtime_rm_done, msecs_to_jiffies(15000));
     if (left == 0)
         return -ETIMEDOUT;
@@ -376,7 +454,7 @@ void nv_rs_runtime_park(struct nv_rs_pci *pci)
         else if (ev == 3)
             nv_rs_runtime_hshub_complete(pci, -ENOSYS);
         else if (ev == 4)
-            nv_rs_runtime_rm_complete(pci, -ENOSYS);
+            runtime_rm_answer(pci, -ENOSYS, false);
     }
 }
 
@@ -467,6 +545,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_stop_req = false;
     owner->runtime_gr_reset_req = false;
     owner->runtime_rm_req = false;
+    owner->runtime_poll_until = 0;
     init_completion(&owner->runtime_rm_done);
     owner->runtime_gr_reset_rc = 0;
     owner->runtime_error = 0;
