@@ -5780,16 +5780,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if gpu.boot0 == 0 {
             return status::NOT_SUPPORTED;
         }
-        // An Ada GPU of the R620 GSP-RM session (the name and GID GSP-RM reported were copied at open):
-        // CPU-RM's own answers below, the rest is NOT_SUPPORTED here (the R620 forwarder sends it to
-        // GSP-RM). Every other GPU takes the multi-architecture dispatch after this block.
-        let [architecture, _, _] = gpu.arch();
-        let r620_ada = !gpu.is_gv100()
-            && crate::gpu::chip_arch::ArchFamily::from_boot42_arch(architecture >> 4)
-                == Some(crate::gpu::chip_arch::ArchFamily::Ada)
-            && gpu.r620_identity.name().is_some()
-            && gpu.r620_identity.gid().is_some();
-        if r620_ada {
+        // An Ada GPU of the R620 GSP-RM session (`GpuFacts::r620_session`, the same test the allocation
+        // routing makes: `channel_device`, `object_on_r620_ada`): CPU-RM's own answers below, the rest
+        // is NOT_SUPPORTED here (the R620 forwarder sends it to GSP-RM). Every other GPU takes the
+        // multi-architecture dispatch after this block.
+        if !gpu.is_gv100() && gpu.r620_session() {
             // Only controls backed by PCI probe facts or a running R620
             // GSP session are shared with Ada. The GV100 engine handlers below
             // require their own hardware state and stay behind this boundary.
@@ -5800,9 +5795,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | CMD_PCI_INFO_V2
                 | CMD_BINARY_API_108
                 | CMD_INFOROM_BBX_GET_FLUSH_INFO
-                | 0x90e7_0102
-                | 0x0073_0102
-                | 0x0073_0107 => {}
+                | 0x90e7_0102 => {}
+                // GET_NUM_HEADS / GET_SUPPORTED of the display-less laptop part: no heads, no displays.
+                // Answered here: the shared `ctrl_ext9` handlers keep the GV100 answers.
+                ctrl_ext9::CMD_DISP73_0102 | ctrl_ext9::CMD_DISP73_0107 => {
+                    return ctrl_ext9::r620_ada_headless_display(params);
+                }
                 CMD_GPU_GID_INFO if matches!(get(params, 4), 0 | 2) => {}
                 // BUS_GET_INFO v1: stock converts it to V2 in CPU-RM
                 // (`V2_CONVERTER(_NV2080_CTRL_CMD_BUS_GET_INFO)`, rmapi_deprecated_control.c:566-582)

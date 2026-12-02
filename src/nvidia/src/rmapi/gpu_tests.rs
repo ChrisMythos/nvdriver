@@ -2855,12 +2855,22 @@ fn ctrl_ext7_and_ext8_rea_verified_handlers() {
 fn ad107_headless_display_queries_succeed_with_zero_masks() {
     use crate::rmapi::{ctrl_ext9, status};
 
-    for cmd in [ctrl_ext9::CMD_DISP73_0102, ctrl_ext9::CMD_DISP73_0107] {
-        let mut params = [0xAAu8; 12];
-        params[..4].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(ctrl_ext9::dispatch(cmd, &mut params), Some(status::OK));
-        assert_eq!(&params[4..12], &[0; 8]);
-    }
+    let mut params = [0xAAu8; 12];
+    params[..4].copy_from_slice(&0u32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext9::r620_ada_headless_display(&mut params),
+        status::OK
+    );
+    assert_eq!(&params[4..12], &[0; 8]);
+    params[..4].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext9::r620_ada_headless_display(&mut params),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        ctrl_ext9::r620_ada_headless_display(&mut [0u8; 8]),
+        status::INVALID_PARAM_STRUCT
+    );
 }
 
 #[test]
@@ -2938,11 +2948,15 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
     );
     assert_eq!(&b1153_bad[8..12], &[0xAA; 4]);
 
-    let mut b0102 = [0u8; 12];
+    // GV100: 0x730102 subdevice 0 is OK and writes nothing, 0x730107 is NOT_SUPPORTED (the R620
+    // Ada answers are `ctrl_ext9::r620_ada_headless_display`, from gpu.rs's R620 branch only)
+    let mut b0102 = [0xAAu8; 12];
+    b0102[..4].copy_from_slice(&0u32.to_le_bytes());
     assert_eq!(
         ctrl_ext9::dispatch(ctrl_ext9::CMD_DISP73_0102, &mut b0102),
         Some(status::OK)
     );
+    assert_eq!(&b0102[4..12], &[0xAA; 8]);
     b0102[0] = 1;
     assert_eq!(
         ctrl_ext9::dispatch(ctrl_ext9::CMD_DISP73_0102, &mut b0102),
@@ -2952,9 +2966,9 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
     b0107[..4].copy_from_slice(&0u32.to_le_bytes());
     assert_eq!(
         ctrl_ext9::dispatch(ctrl_ext9::CMD_DISP73_0107, &mut b0107),
-        Some(status::OK)
+        Some(status::NOT_SUPPORTED)
     );
-    assert_eq!(&b0107[4..12], &[0; 8]);
+    assert_eq!(&b0107[4..12], &[0xAA; 8]);
 
     // 3. ctrl_ext10 Remaining Class controls REA-verified handlers
     let mut b2082 = 0xDEAD_BEEFu32.to_le_bytes();
@@ -3319,6 +3333,27 @@ impl Ada {
 /// NV00DE_CTRL_CMD_REQUEST_DATA_POLL on the shared-data object: CPU-RM's own control, OK
 /// without an RPC while every field is polled (FORCE_ENABLE, gpu_user_shared_data.c:761-764),
 /// NOT_SUPPORTED while nothing polls (:758-759).
+/// NV0073 GET_NUM_HEADS / GET_SUPPORTED on the R620 Ada GPU: the display-less answer of the R620
+/// branch (OK, both output words zero), not the shared GV100 handlers in `ctrl_ext9`.
+#[test]
+fn ada_display_common_reports_no_heads_and_no_displays() {
+    let mut ada = ada();
+    let mut os = AdaOs::default();
+    let device = ada.device;
+    let (res, display) = ada.alloc(&mut os, device, 0x73, &mut []);
+    assert_eq!(res, 0);
+    for cmd in [0x0073_0102, 0x0073_0107] {
+        let mut params = [0xaau8; 12];
+        params[..4].fill(0);
+        assert_eq!(
+            ada.control(&mut os, display, cmd, &mut params, &mut []),
+            0,
+            "{cmd:#x}"
+        );
+        assert_eq!(&params[4..], &[0; 8], "{cmd:#x}");
+    }
+}
+
 #[test]
 fn ada_rusd_request_data_poll_is_answered_by_cpu_rm() {
     let mut ada = ada();
