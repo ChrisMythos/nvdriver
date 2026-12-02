@@ -110,6 +110,27 @@ fn r620_grown_controls_are_checked_at_their_620_size() {
     assert_eq!(r620_control_size(0x0073_010c), None);
 }
 
+/// RM_USER_SHARED_DATA (0xde) is RS_REQUIRED: a NULL parameter pointer is INVALID_ARGUMENT for the
+/// R580 client ABI (580.178.04); only the R620 ABI takes it as no parameters (the 620 NVML).
+#[test]
+fn user_shared_data_without_parameters_only_for_the_r620_abi() {
+    use super::client::ClientAbi;
+    assert_eq!(
+        alloc_parameter_size(ClientAbi::R580, 0xde, false),
+        Err(status::INVALID_ARGUMENT)
+    );
+    assert_eq!(alloc_parameter_size(ClientAbi::R580, 0xde, true), Ok(8));
+    assert_eq!(alloc_parameter_size(ClientAbi::R620, 0xde, false), Ok(0));
+    assert_eq!(alloc_parameter_size(ClientAbi::R620, 0xde, true), Ok(8));
+    // the exception is that class's only
+    for abi in [ClientAbi::R580, ClientAbi::R620] {
+        assert_eq!(
+            alloc_parameter_size(abi, 0xc36f, false),
+            Err(status::INVALID_ARGUMENT)
+        );
+    }
+}
+
 /// `RmGssLegacyRpcCmd` (rmapi_gss_legacy_control.c:57-95): with the R620 ABI a command with bit
 /// 15 set is checked for privilege, pointer/size and the copy limit only; the 580 table's sizes
 /// do not apply. The R580 ABI (GV100, GA10x) keeps the table.

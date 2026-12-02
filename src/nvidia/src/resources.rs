@@ -1229,7 +1229,9 @@ pub static RESOURCES: [ResourceDescriptor; 279] = [
         class: 0xde,
         internal_class: 0x5e7d1f,
         parameter_size: 8,
-        required: false, // the 620 NVML allocates it without parameters
+        // RS_REQUIRED (resource_list.h): a NULL pointer is INVALID_ARGUMENT. The R620 client ABI's
+        // exception lives in `rmapi::server::alloc_parameter_size`.
+        required: true,
         multi_instance: true,
         any_parent: false,
         flags: 0x1210c,
@@ -3676,6 +3678,9 @@ mod tests {
             parameter_size(0xffffffff, true),
             Err(NvStatus::INVALID_CLASS)
         );
+        // RM_USER_SHARED_DATA: RS_REQUIRED, as 580 (and 620) declare it
+        assert_eq!(parameter_size(0xde, true), Ok(8));
+        assert_eq!(parameter_size(0xde, false), Err(NvStatus::INVALID_ARGUMENT));
     }
     #[test]
     fn all_classes_unique() {

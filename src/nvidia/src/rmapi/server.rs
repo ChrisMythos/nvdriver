@@ -228,6 +228,25 @@ pub const fn is_null_command(cmd: u32) -> bool {
     cmd & 0x3fff == 0
 }
 
+/// The parameter block `NV_ESC_RM_ALLOC` copies for `class` under the client ABI `abi`
+/// (`resources::parameter_size`, `rmapiGetClassAllocParamSize` + `rmapiParamsCopyInit`), with one
+/// R620 exception: the 620 NVML allocates `RM_USER_SHARED_DATA` (0xde) with a NULL parameter
+/// pointer, which the R620 runtime takes as no parameters. The R580 ABI keeps the descriptor's
+/// RS_REQUIRED: NULL is INVALID_ARGUMENT, as on 580.178.04.
+pub fn alloc_parameter_size(
+    abi: client::ClientAbi,
+    class: u32,
+    pointer_nonnull: bool,
+) -> Result<u32, NvStatus> {
+    if abi == client::ClientAbi::R620
+        && class == crate::rmapi::memory::CLASS_USER_SHARED_DATA
+        && !pointer_nonnull
+    {
+        return Ok(0);
+    }
+    resources::parameter_size(class, pointer_nonnull)
+}
+
 /// R620 (620.73.04) resized RM controls whose parameter struct size changed relative to
 /// the 580.178.04 export table (`captures/golden/controls.tsv`).
 pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
@@ -685,8 +704,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// `NV_ESC_RM_ALLOC` after the dispatcher. `pointer_nonnull` says whether the caller
     /// passed a parameter pointer; `params` is the copied-in block, whose length is
     /// `resources::parameter_size(class, pointer_nonnull)` (empty when that fails: the
-    /// failure is reported from here). The size field of NVOS64 is not consulted, as in the
-    /// original.
+    /// failure, or the R620 exception of [`alloc_parameter_size`], is decided here). The size
+    /// field of NVOS64 is not consulted, as in the original.
     pub fn alloc<O: Objects>(
         &mut self,
         caller: &Caller,
@@ -696,7 +715,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         objects: &mut O,
     ) -> NvStatus {
         // serverAllocApiCopyIn (_nv056291rm): class and parameter rules come first.
-        let expected = match resources::parameter_size(request.class, pointer_nonnull) {
+        let expected = match alloc_parameter_size(self.client_abi, request.class, pointer_nonnull) {
             Ok(size) => size as usize,
             Err(status) => return status,
         };
