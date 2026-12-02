@@ -56,6 +56,10 @@ int main(void)
         return 2;
     r = d2h(&out, p, 4);
     printf("d2h=%d out=%08x match=%d\n", r, out, out == in);
-    printf("free=%d destroy=%d\n", freep(p), destroy(c));
-    return r || out != in ? 2 : 0;
+    // Free before destroying the context that owns the allocation (separate statements:
+    // printf's argument evaluation order is unspecified), and count both in the result.
+    R f = freep(p);
+    R x = destroy(c);
+    printf("free=%d destroy=%d\n", f, x);
+    return r || out != in || f || x ? 2 : 0;
 }
