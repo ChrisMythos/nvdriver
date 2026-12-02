@@ -2187,8 +2187,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             block(nested, nested_length),
             &mut pending,
         );
+        // Only a request the local server dispatched has a status it wrote. A refused escape (EINVAL: a control on a
+        // device node, a bad size) leaves the caller's block as it came, so its status field is the caller's and
+        // must not route anything to GSP-RM.
         #[cfg(not(nv_rs_edu_guest))]
-        crate::gsp_bringup::r620_post_execute(escape, top, block(params, params_length));
+        if value == 0 {
+            crate::gsp_bringup::r620_post_execute(escape, top, block(params, params_length));
+        }
         for (index, write) in pending.writes[..pending.count].iter().enumerate() {
             let (data, length) = unsafe { driver_write_bytes(write, index) };
             ptr::write(
