@@ -668,7 +668,8 @@ fn r620_pre_lazy(
 }
 
 /// A control on an object only GSP-RM runs on the R620 session (`gsp_objects::object_control`): the ones CPU-RM
-/// answers itself are answered here (work-submit token with its notifier write, class / engine id); the ones that
+/// answers itself are answered here (work-submit token with its notifier write and slot, class / engine id, context
+/// id, error notifier); the ones that
 /// carry user pointers never reach GSP-RM; the rest go to GSP-RM after CPU-RM's checks, and GSP-RM's status is the
 /// answer (nvdriver has no object to answer for).
 #[inline(never)]
@@ -730,6 +731,29 @@ fn r620_pre_object(
                         }
                         Err(st) => st,
                     }
+                }
+                objabi::GET_CONTEXT_ID_CMD if is_gsp_channel_class(m.class) && params.len() >= 4 => {
+                    match objs::context_id_620(g, client, object) {
+                        Ok(cid) => {
+                            wr(params, 0, cid);
+                            0
+                        }
+                        Err(st) => st,
+                    }
+                }
+                objabi::SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX_CMD
+                    if is_gsp_channel_class(m.class) && params.len() >= 4 =>
+                {
+                    let index = rd(params, 0);
+                    objs::set_work_submit_notif_index_620(g, client, object, index)
+                        .err()
+                        .unwrap_or(0)
+                }
+                objabi::SET_ERROR_NOTIFIER_CMD if is_gsp_channel_class(m.class) && !params.is_empty() => {
+                    // NvBool bNotifyEachChannelInTSG
+                    objs::set_error_notifier_620(g, client, object, params[0] != 0)
+                        .err()
+                        .unwrap_or(0)
                 }
                 _ => return None,
             };
@@ -1502,7 +1526,12 @@ fn r620_channel(
         err.map_or(0, |(m, _)| m.base as u32),
         err.map_or(0, |(m, _)| (m.base >> 32) as u32),
     );
-    objs::channel_alloc_620(g, client, parent, object, class, p, userd, err, ecc)
+    // the work-submit slot moves only within the error notifier's memory object (`Memory::Length`)
+    let err_size = match err {
+        Some(_) => node.classes.memory.find(client, err_handle).map_or(0, |m| m.size),
+        None => 0,
+    };
+    objs::channel_alloc_620(g, client, parent, object, class, p, userd, err, err_size, ecc)
 }
 
 /// Before nvdriver frees `client`'s object `object` (not a GSP-RM one): a GA10x channel that uses it as USERD or

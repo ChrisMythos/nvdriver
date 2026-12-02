@@ -555,6 +555,46 @@ pub fn encode_class_engine_id(out: &mut [u8], object: u32, class: u32, engine: u
 /// pChannelList): its lists are behind user pointers.
 pub const CHANNEL_LIST_CMD: u32 = 0x0080_170d;
 
+/// `NVA06F_CTRL_CMD_GET_CONTEXT_ID` (ctrla06fgpfifo.h:254-260; 4 bytes: contextId):
+/// `kchannelCtrlCmdGetContextId` answers CPU-RM's own cid of the channel (kernel_channel.c:
+/// 2935-2943), the one the allocation returned (`kchannelConstruct`, 226-229).
+pub const GET_CONTEXT_ID_CMD: u32 = 0xa06f_0113;
+/// `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER` (ctrla06fgpfifo.h:115-121; 1 byte:
+/// bNotifyEachChannelInTSG): `kchannelCtrlCmdSetErrorNotifier` (kernel_channel.c:3161-3186) writes
+/// the notifiers itself (`krcErrorSetNotifier` with ROBUST_CHANNEL_GR_EXCEPTION and the
+/// channel's engine; every channel of the group with the flag set, as subcontexts exist).
+pub const SET_ERROR_NOTIFIER_CMD: u32 = 0xa06f_0108;
+/// `ROBUST_CHANNEL_GR_EXCEPTION` (nverror.h:37).
+pub const ROBUST_CHANNEL_GR_EXCEPTION: u32 = 13;
+/// `NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX` (ctrlc36f.h:132-138; 4 bytes:
+/// index): "Notification is done in CPU-RM, so RPC is not made to FW-RM" (kernel_channel.c:
+/// 3388-3413); the work-submit token then goes to that `NvNotification` of the error notifier.
+pub const SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX_CMD: u32 = 0xc36f_010a;
+
+/// `kchannelUpdateWorkSubmitTokenNotifIndex` (kernel_channel.c:4198-4284) for an error notifier
+/// that is a memory object of `notifier_length` bytes (`None`: the channel has none): the new
+/// work-submit slot, or the status stock fails with. The error slot is refused, then an index whose
+/// `NvNotification` would end past the memory (OUT_OF_RANGE), then a missing notifier
+/// (OBJECT_NOT_FOUND from `memGetByHandleAndDevice` and `ctxdmaGetByHandle`).
+pub fn work_submit_notif_index(index: u32, notifier_length: Option<u64>) -> core::result::Result<u32, u32> {
+    const INVALID_ARGUMENT: u32 = 0x1f;
+    const OBJECT_NOT_FOUND: u32 = 0x57;
+    const OUT_OF_RANGE: u32 = 0x5b;
+    if u64::from(index) == NOTIFICATION_ERROR {
+        return Err(INVALID_ARGUMENT);
+    }
+    // (index + 1) < index: the NvU32 sum wraps
+    let Some(slots) = index.checked_add(1) else {
+        return Err(OUT_OF_RANGE);
+    };
+    let needed = u64::from(slots) * NV_NOTIFICATION_BYTES as u64;
+    match notifier_length {
+        None => Err(OBJECT_NOT_FOUND),
+        Some(length) if length < needed => Err(OUT_OF_RANGE),
+        Some(_) => Ok(index),
+    }
+}
+
 // ---- the device info table ----
 
 /// `NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE` in 620 (ctrl2080fifo.h:515-556, compiled):
@@ -738,12 +778,18 @@ pub enum ObjectControl {
 
 /// The controls of [`ObjectControl::CpuRm`]: work-submit token (kernel_channel.c:3307-3369),
 /// class/engine id (2946-3010), channel list (`deviceCtrlCmdFifoGetChannelList`, flags 0x109),
-/// context buffer size (kernel_graphics.c:4198-4296, flags 0x18).
-pub const CPU_RM_CONTROLS: [u32; 4] = [
+/// context buffer size (kernel_graphics.c:4198-4296, flags 0x18), and the KernelChannel methods
+/// without ROUTE_TO_PHYSICAL whose CPU-RM implementations send no RPC: GET_CONTEXT_ID (flags
+/// 0x109, g_kernel_channel_nvoc.c:566-568), SET_ERROR_NOTIFIER (0x8, 506-508) and
+/// SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX (0x8, 731-733).
+pub const CPU_RM_CONTROLS: [u32; 7] = [
     WORK_SUBMIT_TOKEN_CMD,
     CLASS_ENGINEID_CMD,
     CHANNEL_LIST_CMD,
     CTX_BUFFER_SIZE_CMD,
+    GET_CONTEXT_ID_CMD,
+    SET_ERROR_NOTIFIER_CMD,
+    SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX_CMD,
 ];
 
 /// Every control the RM of 620.73.04 exports (the NVOC method tables, `generated/g_*_nvoc.c`)

@@ -564,6 +564,30 @@ fn cpu_rm_controls_are_cpu_side_in_stock() {
             .param_size as usize,
         CTX_BUFFER_SIZE_PARAMS
     );
+    // contextId, bNotifyEachChannelInTSG, index
+    for (cmd, size) in [
+        (GET_CONTEXT_ID_CMD, 4),
+        (SET_ERROR_NOTIFIER_CMD, 1),
+        (SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX_CMD, 4),
+    ] {
+        let method = crate::rmapi::server::control_info(cmd).expect("in the control table");
+        assert_eq!(method.param_size, size, "{cmd:#x}");
+    }
+}
+
+/// `kchannelUpdateWorkSubmitTokenNotifIndex` (kernel_channel.c:4198-4284): the error slot is
+/// refused first, then a wrapping index, then a notifier too small for the slot, then a missing
+/// notifier.
+#[test]
+fn work_submit_notif_index_follows_cpu_rm() {
+    assert_eq!(work_submit_notif_index(0, Some(0x1000)), Err(0x1f));
+    assert_eq!(work_submit_notif_index(0, None), Err(0x1f));
+    assert_eq!(work_submit_notif_index(u32::MAX, Some(u64::MAX)), Err(0x5b));
+    // slot 3 ends at 64 bytes
+    assert_eq!(work_submit_notif_index(3, Some(64)), Ok(3));
+    assert_eq!(work_submit_notif_index(3, Some(63)), Err(0x5b));
+    assert_eq!(work_submit_notif_index(1, Some(32)), Ok(1));
+    assert_eq!(work_submit_notif_index(1, None), Err(0x57));
 }
 
 /// What libcuda 620.73.04 sends to these objects in the stock AD102 capture and stock CPU-RM

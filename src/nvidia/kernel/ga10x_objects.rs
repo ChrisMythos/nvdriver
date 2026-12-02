@@ -87,6 +87,13 @@ struct Chan {
     /// confirmed its free: the pages and their DMA mapping outlive the memory objects whatever order the frees come
     /// in, and stay for good when GSP-RM never let the channel go. 0 = none.
     pins: [u64; 3],
+    /// R620: CPU-RM's channel id, as the allocation returned it (`NVA06F_CTRL_CMD_GET_CONTEXT_ID`).
+    cid: u32,
+    /// R620: the length of the error notifier's memory object (0: none), and the `NvNotification` slot of it the
+    /// work-submit token goes to (`notifyIndex[NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN]`, 1 until
+    /// `NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX` moves it; kernel_channel.c:525-528).
+    err_size: u64,
+    notif_index: u32,
     /// `NVOS04_FLAGS_GROUP_CHANNEL_RUNQUEUE` of the channel (R620: its method buffer and GRCE partner).
     runqueue: u8,
 }
@@ -433,6 +440,9 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.err_mem = 0;
     c.ecc_mem = 0;
     c.pins = [0; 3];
+    c.cid = 0;
+    c.err_size = 0;
+    c.notif_index = 0;
     c.runqueue = 0;
     g.mem.free(c.inst, 0x1000);
     // the engine objects below it went with it in GSP-RM
@@ -711,6 +721,9 @@ pub(crate) fn channel_alloc(
         // GSP-RM 580 gets no ECC notifier from this layer, and the GA10x channel holds no pages of its own
         c.ecc_mem = 0;
         c.pins = [0; 3];
+        c.cid = 0;
+        c.err_size = 0;
+        c.notif_index = 0;
     }
     g.objs.chid_set(chid as usize, true);
     if user.len() >= 0x88 {
@@ -1704,6 +1717,7 @@ pub(crate) fn channel_alloc_620(
     user: &mut [u8],
     (userd, userd_token): (MemDescParams, u64),
     err: Option<(MemDescParams, u64)>,
+    err_size: u64,
     ecc: Option<(MemDescParams, u64)>,
 ) -> Result<u32, i32> {
     use objabi::channel_620 as c;
@@ -1821,9 +1835,12 @@ pub(crate) fn channel_alloc_620(
             };
         }
         ch.runqueue = runqueue as u8;
+        ch.err_size = if err.is_some() { err_size } else { 0 };
+        ch.notif_index = objabi::NOTIFICATION_WORK_SUBMIT_TOKEN as u32;
     }
     g.objs.chid_set(chid as usize, true);
     g.next_cid = g.next_cid.wrapping_add(1).max(1);
+    g.objs.chan[slot].cid = g.next_cid;
     let _ = fw::wr32(user, c::CID, g.next_cid);
     Ok(0)
 }
@@ -2040,8 +2057,9 @@ pub(crate) fn class_engine_id_620(
 
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN` on GSP-RM 620 (`kfifoGenerateWorkSubmitTokenHal_GA100`, then
 /// `kchannelNotifyWorkSubmitToken`): RUNLIST_ID of the channel group's engine | ChID; the token also goes into the
-/// error notifier's `NvNotification` slot 1 as `notifyFillNvNotification` writes it (time high word first), the
-/// status last. `Err`: the runlist is unknown (stock: INVALID_STATE).
+/// error notifier's work-submit `NvNotification` (slot 1 unless SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX moved it) as
+/// `notifyFillNvNotification` writes it (time high word first), the status last. `Err`: the runlist is unknown
+/// (stock: INVALID_STATE).
 #[inline(never)]
 pub(crate) fn work_submit_token_620(
     g: &mut Ga10xGpu,
@@ -2056,9 +2074,11 @@ pub(crate) fn work_submit_token_620(
         return Err(ST_INVALID_STATE);
     }
     let token = objabi::work_submit_token(u32::from(g.runlist[engine]), ch.chid);
-    if ch.err != 0 {
+    // `kchannelUpdateNotifierMem` (kernel_channel.c:1827-1863): the channel's work-submit slot, left alone when the
+    // notifier is too small for it ("so as not to regress older clients")
+    let at = u64::from(ch.notif_index) * objabi::NV_NOTIFICATION_BYTES as u64;
+    if ch.err != 0 && ch.err_size >= at + objabi::NV_NOTIFICATION_BYTES as u64 {
         let rec = objabi::nv_notification(ptimer(g), token, 0, objabi::WORK_SUBMIT_TOKEN_STATUS);
-        let at = objabi::NOTIFICATION_WORK_SUBMIT_TOKEN * objabi::NV_NOTIFICATION_BYTES as u64;
         unsafe {
             nv_rs_rmapi_os_kernel_write(ch.err, at, rec.as_ptr(), 14);
             core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
@@ -2066,6 +2086,66 @@ pub(crate) fn work_submit_token_620(
         }
     }
     Ok(token)
+}
+
+/// `NVA06F_CTRL_CMD_GET_CONTEXT_ID` on an R620 channel: CPU-RM's cid of it, the one its allocation returned
+/// (`kchannelCtrlCmdGetContextId`, kernel_channel.c:2935-2943). GSP-RM's own channel has a cid of GSP-RM's counter.
+pub(crate) fn context_id_620(g: &mut Ga10xGpu, client: u32, channel: u32) -> Result<u32, u32> {
+    let c = g.objs.chan(client, channel).ok_or(ST_INVALID_STATE)?;
+    Ok(g.objs.chan[c].cid)
+}
+
+/// `NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX` on an R620 channel: CPU-RM keeps the slot itself, no RPC
+/// (kernel_channel.c:3388-3413), after `kchannelUpdateWorkSubmitTokenNotifIndex`'s checks against the error notifier
+/// (`gsp_objects::work_submit_notif_index`); [`work_submit_token_620`] writes the token there from now on.
+pub(crate) fn set_work_submit_notif_index_620(
+    g: &mut Ga10xGpu,
+    client: u32,
+    channel: u32,
+    index: u32,
+) -> Result<(), u32> {
+    let c = g.objs.chan(client, channel).ok_or(ST_INVALID_STATE)?;
+    let ch = &mut g.objs.chan[c];
+    let length = (ch.err_mem != 0).then_some(ch.err_size);
+    ch.notif_index = objabi::work_submit_notif_index(index, length)?;
+    Ok(())
+}
+
+/// `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER` on an R620 channel (`kchannelCtrlCmdSetErrorNotifier`, kernel_channel.c:
+/// 3161-3186 -> `krcErrorSetNotifier`, kernel_rc_notification.c:235-345): slot 0 of the error notifier of the channel,
+/// or with `each_in_group` of every channel of its group (Ada has subcontexts), gets ROBUST_CHANNEL_GR_EXCEPTION, the
+/// channel's engine (its group's, kernel_channel.c:805) and status 0xffff, written by CPU-RM, no RPC. A listed
+/// channel without an error notifier ends it with OBJECT_NOT_FOUND (`memGetByHandleAndDevice` of handle 0), as stock
+/// stops at the first channel that fails. A notifier in video memory is not written, as on an RC
+/// ([`write_rc_notifier_620`] writes system memory only).
+pub(crate) fn set_error_notifier_620(
+    g: &mut Ga10xGpu,
+    client: u32,
+    channel: u32,
+    each_in_group: bool,
+) -> Result<(), u32> {
+    let c = g.objs.chan(client, channel).ok_or(ST_INVALID_STATE)?;
+    let ch = g.objs.chan[c];
+    let t = g.objs.tsg(client, ch.tsg).ok_or(ST_INVALID_STATE)?;
+    let engine = g.objs.tsg[t].engine;
+    for i in 0..MAX_CHAN {
+        let o = g.objs.chan[i];
+        let listed = o.handle != 0
+            && o.client == ch.client
+            && if each_in_group {
+                o.tsg == ch.tsg
+            } else {
+                o.handle == ch.handle
+            };
+        if !listed {
+            continue;
+        }
+        if o.err_mem == 0 {
+            return Err(ST_OBJECT_NOT_FOUND);
+        }
+        write_rc_notifier_620(g, o.err, objabi::ROBUST_CHANNEL_GR_EXCEPTION, engine);
+    }
+    Ok(())
 }
 
 /// The context buffers of an R620 channel for UVM and `GR_GET_CTX_BUFFER_SIZE`: MAIN, PM, PATCH of its group (4 KiB
