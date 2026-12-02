@@ -35,7 +35,13 @@ optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_kernel_archive python3 tests/kernel-module-gate/test_kernel_archive.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
-step modules make CONFIG_DEBUG_INFO_BTF_MODULES= modules
+# Plain make modules, so the gate exercises module BTF generation where the kernel has it.
+# Skip BTF only where pahole cannot encode the linked module: on request
+# (NV_RS_SKIP_MODULE_BTF=1) or by default on Arch kernels (*-arch*, as build_guest_test.sh).
+case "${NV_RS_SKIP_MODULE_BTF:-auto}:${KERNEL_UNAME:-$(uname -r)}" in
+    1:* | auto:*-arch*) step modules make CONFIG_DEBUG_INFO_BTF_MODULES= modules ;;
+    *) step modules make modules ;;
+esac
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
 step review_regressions python3 tools/check_review_regressions.py
