@@ -872,6 +872,8 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
 void nv_rs_rmapi_os_unlock_user_pages(u64 token);
 u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size);
 void nv_rs_rmapi_os_kernel_unmap(u64 token);
+u32 nv_rs_rmapi_os_pages_uc(u64 token, bool *uc);
+void *nv_rs_rmapi_os_kernel_addr(u64 token);
 u32 nv_rs_rmapi_os_user_map(u64 token, u64 page_index, u32 page_offset, u64 *address);
 u32 nv_rs_rmapi_os_match_offset(u64 token, u64 address, u64 *page_index);
 u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 page_index,
@@ -1346,6 +1348,45 @@ void nv_rs_rmapi_os_kernel_unmap(u64 token)
     if (alloc)
         nv_rs_rmapi_alloc_unmap(alloc);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
+}
+
+/* Whether the kernel's own mapping of an allocation's pages was made uncached: `cache` asked for uncached or
+ * write-combined pages and set_pages_array_uc succeeded (alloc->kernel_uc, nv_rs_rmapi_os_alloc_pages). The VRAM
+ * scrubber's pushbuffer (scrub plan S10) is mapped for the GPU by this answer: stock's CeUtils pushbuffer is PCI
+ * UNCACHED and so SYS_NONCOH (mem_utils_gm107.c:139-152, kern_gmmu.c:622-642), which only uncached pages allow; pages
+ * the conversion left cached must be mapped coherent. */
+u32 nv_rs_rmapi_os_pages_uc(u64 token, bool *uc)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    u32 rc = 0;
+
+    if (!uc)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc)
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    else
+        *uc = alloc->kernel_uc;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
+}
+
+/* The kernel mapping nv_rs_rmapi_os_kernel_map made of the whole allocation (vmap, PAGE_KERNEL_NOCACHE for uncached
+ * pages; the page's own address for one page), or NULL when there is none. It stays valid until the allocation's
+ * nv_rs_rmapi_os_free_pages or nv_rs_rmapi_os_kernel_unmap: the caller owns the allocation and must not use the
+ * address past either. */
+void *nv_rs_rmapi_os_kernel_addr(u64 token)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    void *kernel = NULL;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (alloc)
+        kernel = alloc->kernel;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return kernel;
 }
 
 /* Kernel write into a system-memory allocation (e.g. 0xc36f0108 notifier update). */
