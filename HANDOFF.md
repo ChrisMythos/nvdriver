@@ -279,6 +279,66 @@ fill read; pass M through stock-tests.sh): 0 marker words; dmesg shows `R620 tea
 duration of about touched bytes / throughput; the stock reload is healthy (`sudo nvidia-smi -L` under a timeout,
 taint unchanged).
 
+### Stage 2: stock CE scrub-on-free (plan S8-S13, branch `scrub-s2` from `night-int` 25eaec8)
+
+Every piece that touches the GPU stays behind the module parameter `r620_scrub_ce` (added in S10): 0 (default) never
+builds the scrubber and the module behaves as `night-int`; 1 builds it and runs its self-test on a kernel-area page
+only; 2 uses it for scrub-on-free (S12). The default does not change before hardware validated S10-S12 (plan S13(b)
+is held back). Until the scrubber is Ready, Stage 1's zero on allocation stays the scrub, and it remains the fallback
+whenever the scrubber is not Ready.
+
+**S8 (on `night-int`):** `nv_rs_core::gpu::ce_utils`: the stock CeUtils memset method stream, GP entry, progress,
+chunking, scrub runs, `scrubCheckAndWaitForSize` target and copy-engine choice as pure code, checked dword for dword
+against the stock functions compiled by `tools/gen_ce_memset_vectors.py` (C-oracle vectors, `make check`).
+
+**S9 (kernel prerequisites for a kernel-owned CE channel, offline-tested only; nothing calls the new pieces before
+S10/S11, so with any `r620_scrub_ce` value the module behaves as `night-int`):**
+- (a) `Ga10xMem::map4k_range`, its per-table `pte_run` and `MemOp::PteRun` take `gsp_client::Aperture` {Video, SysCoh,
+  SysNonCoh} instead of `sys: bool`: the aperture `kgmmuGetMemAperture_IMPL` gives a memdesc (kern_gmmu.c:622-642;
+  PTE values video 0, SYS_COH 2, SYS_NONCOH 3, kern_gmmu_fmt_gm10x.c:50-67), `VOL` for system memory
+  (virt_mem_allocator_gm107.c:270-293, mem.c:1080-1095). The golden context's mappings (GA10x and R620) are bit for bit
+  unchanged (test `mmu_v2_4k_ptes_keep_the_golden_encodings`); SysNonCoh is for the scrubber's uncached pushbuffer.
+- (b) `golden_620` takes its ChID with `gsp_objects::kernel_chid` (first free in [1, 8)) and marks it in the ChID bitmap
+  at once (stock allocates the ChID before the channel, kernel_channel.c:884-899, and frees it with it, :1353);
+  `golden_release` clears it, so a held golden client (`golden_held`, free not confirmed) keeps it. Before, the golden
+  ChID was never marked and a second kernel channel could have been given it. Route-trace note `R620 golden: ChID and
+  TSG id marked in use (ChID, TSG id)`. GA10x golden unchanged.
+- (c) `MemOp::ScrubKick {userd, put, token, doorbell}` (`Ga10xMem::scrub_kick`, R620 only), one worker request: fence,
+  GPPut (USERD +0x8C) = put through the PRAMIN window (channel_utils.c:507-519), a read of the PRAMIN window as the
+  flush (`kbusFlushSingle_GV100` BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW, kern_bus_gv100.c:261-272), fence, then the
+  token to `NVC361_NOTIFY_CHANNEL_PENDING` + the usermode base (`kfifoUpdateUsermodeDoorbell_IMPL`,
+  kernel_fifo.c:4180-4209; 0xbb0090, or 0x810090 with `r620_usermode_legacy`, `rmapi::gpu::r620_usermode_base`). A
+  register access the PCI adapter refuses is the error; `put` must be below 4096 and the doorbell one of the two.
+  Deviation: stock writes GPPut through a BAR1 mapping and needs only the write-combine flush; the PRAMIN write and
+  its read flush are the layer's (plan deviation (b)).
+- (d) New module `ga10x_scrub` (R620 only) with `ScrubCe` {state Off/Ready/Invalid, ChID, instance block} in
+  `Ga10xGpu` (all-zero = Off, no channel). Every PF `RC_TRIGGERED` is first checked against it
+  (`RcTriggered::names`: by ChID, or by instance block, as `_kgspRpcRCTriggered` finds a kernel channel,
+  kernel_gsp.c:847-866): an RC on the scrubber's channel logs `R620 scrubber channel RC: scrubber invalid (ChID,
+  exception, engine, state before)`, sets Invalid, posts `NV2080_NOTIFIERS_RC_ERROR` to the subdevices as
+  `krcErrorNotifyClients_KERNEL` does (kernel_rc_notification.c:553-558) and goes to no client channel. Deviation
+  (fail-safe): stock also writes the kernel channel's own error notifier and lets its scrubber run into the next
+  wait's timeout. The check sits in `gsp_route::deliver_r620_events`, not in `rc_channel_620` (the scrubber is in no
+  client table). ChID 0 / instance block 0 never match, so RC handling is unchanged while no scrubber exists.
+- (e) `Ga10xGpu::r620_devinfo()`: only the device-info stage of `r620_prepare` (which now calls it), so S10 can choose
+  the CE without `gr_buffer_info` (context-buffer info and the global GR buffers).
+- (f) `rmapi_node.c`: `nv_rs_rmapi_os_pages_uc(token, &uc)` (`alloc->kernel_uc`: the uncached conversion of
+  `nv_rs_rmapi_os_alloc_pages` really happened, so the pushbuffer may be mapped SysNonCoh; otherwise SysCoh, the plan's
+  deviation (h)) and `nv_rs_rmapi_os_kernel_addr(token)` (the kernel vmap of `nv_rs_rmapi_os_kernel_map`). No Rust
+  `#[no_mangle]` export was added (Makefile `-u` list unchanged).
+- Offline (S9): `cargo test --workspace`, `cargo clippy --workspace --all-targets -D warnings`, `cargo fmt --check`,
+  `make modules` (gate passes, largest stack 984, no new Rust warnings), `make check`, `tools/test_pci_bridge.sh`,
+  `tools/vm/run_guest.py` with and without `--iommu`. The plan's "fake_gsp: golden marks its ChID" check is a core model
+  of the ChID bitmap (`kernel_chids_skip_a_live_or_held_golden_channel`): the fake GSP models only the RPC queues and
+  the kernel crate does not build on the host, so the kernel bookkeeping itself is confirmed on hardware.
+- For S10 to use: the scrubber takes its ChID with `kernel_chid` + `chid_set` (and clears it only after a confirmed
+  free, like golden), sets `ScrubCe.chid`/`inst` before its channel RPC, maps its pushbuffer with the aperture
+  `nv_rs_rmapi_os_pages_uc` allows, and picks its CE after `r620_devinfo`.
+- Hardware still to confirm (rides on the S10 run with `r620_scrub_ce=1` and the full regression set; nothing of S9
+  has run): golden context status 0 as before, and with `gsp_route_trace=1` the note `R620 golden: ChID and TSG id
+  marked in use` with ChID 1 (and the scrubber, once built, a different ChID below 8). The ScrubKick ordering (H12)
+  and the scrubber RC path (H14) can only be seen once S10/S11 submit work.
+
 ## 0. Latest status (2026-12-02): CUDA on RTX 4090 (AD102) through the R620 Ada runtime
 
 Branch `ada-ad102`: LIghtJUNction `master` c270905 (upstream draft PRs #88-#90), our commits on top, then a merge of upstream master db720ba (0b5bd94; the merge keeps the R620 path's behaviour and master's everywhere else, see its commit message). All results below are
