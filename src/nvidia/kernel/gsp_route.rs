@@ -580,6 +580,13 @@ pub(crate) fn pre(
         return None;
     }
     let (client, object, cmd) = (rd(top, 0), rd(top, 4), rd(top, 8));
+    // A control on hClient (every NV0000 one) has no mirror, so it skips the scan: `find` skips the roots, and no other
+    // mirror has the client's handle. nvdriver's server refuses an object handle equal to its client's on alloc and
+    // dup with INVALID_OBJECT_HANDLE, as stock's `clientValidateNewResourceHandle` does (rs_client.c:1414-1418), and
+    // mirrors are added only in `post`, after the local alloc succeeded.
+    if object == client {
+        return None;
+    }
     let m = find(client, object)?;
     // the caller must own the client (nvdriver's server answers otherwise)
     if find_root(m.gpu, client).is_none_or(|r| r.owner != owner) {
@@ -1117,24 +1124,27 @@ pub(crate) fn post(
             if object == root {
                 // an R620 client that GSP-RM had was freed there in `pre` already (`r620_free_client_first`)
                 free_client(None, root);
-            } else if let Some(m) = find(root, object).filter(|m| m.lazy) {
-                r620_free_lazy(m, root, parent, object);
-            } else if let Some(m) = find(root, object) {
-                match layer(m.gpu) {
-                    Some(g) => {
-                        let r = g.rm_free(root, parent, object);
-                        trace(
-                            b"free (client, object, class, status)\0",
-                            root,
-                            object,
-                            m.class,
-                            err(r),
-                        );
-                        // kernel-side state (and memory) goes only once GSP-RM freed the object; after a failure
-                        // GSP-RM may still use it, so that stays (a leak, not a reuse)
-                        drop_subtree(if r == Ok(0) { Some(g) } else { None }, m.gpu, root, object);
-                    }
-                    None => drop_subtree(None, m.gpu, root, object),
+            } else {
+                // one lookup: nothing changes the table between a lazy and a non-lazy check
+                match find(root, object) {
+                    Some(m) if m.lazy => r620_free_lazy(m, root, parent, object),
+                    Some(m) => match layer(m.gpu) {
+                        Some(g) => {
+                            let r = g.rm_free(root, parent, object);
+                            trace(
+                                b"free (client, object, class, status)\0",
+                                root,
+                                object,
+                                m.class,
+                                err(r),
+                            );
+                            // kernel-side state (and memory) goes only once GSP-RM freed the object; after a failure
+                            // GSP-RM may still use it, so that stays (a leak, not a reuse)
+                            drop_subtree(if r == Ok(0) { Some(g) } else { None }, m.gpu, root, object);
+                        }
+                        None => drop_subtree(None, m.gpu, root, object),
+                    },
+                    None => {}
                 }
             }
             if gsp_client::r620_running() {
