@@ -2061,6 +2061,44 @@ fn a_full_table_answers_no_memory() {
     }
 }
 
+/// `UvmGpuMappingAttributes` as `MappingAttributes::read` takes it apart: (field, offset,
+/// size) in header order, the order of the `attribute` records of
+/// `tools/check_uvm_ioctl_layout.py`.
+const ATTRIBUTE_LAYOUT: [(&str, usize, usize); 6] = [
+    ("gpuUuid", 0, 16),
+    ("gpuMappingType", 0x10, 4),
+    ("gpuCachingType", 0x14, 4),
+    ("gpuFormatType", 0x18, 4),
+    ("gpuElementBits", 0x1c, 4),
+    ("gpuCompressionType", 0x20, 4),
+];
+
+#[test]
+fn mapping_attributes_read_follows_the_attribute_layout() {
+    // Distinct bytes in every field: read() must take each member from its own offset.
+    let base = 8;
+    let mut block = vec![0u8; base + ioctl::ATTRIBUTES_SIZE];
+    for (index, (_, offset, size)) in ATTRIBUTE_LAYOUT.iter().enumerate() {
+        for byte in 0..*size {
+            block[base + offset + byte] = 0x10 * (index as u8 + 1) + byte as u8;
+        }
+    }
+    let field = |index: usize| {
+        let (_, offset, size) = ATTRIBUTE_LAYOUT[index];
+        block[base + offset..base + offset + size].to_vec()
+    };
+    let read = MappingAttributes::read(&block, base);
+    assert_eq!(read.gpu_uuid.to_vec(), field(0));
+    assert_eq!(read.mapping_type.to_le_bytes().to_vec(), field(1));
+    assert_eq!(read.caching_type.to_le_bytes().to_vec(), field(2));
+    assert_eq!(read.format_type.to_le_bytes().to_vec(), field(3));
+    assert_eq!(read.element_bits.to_le_bytes().to_vec(), field(4));
+    assert_eq!(read.compression_type.to_le_bytes().to_vec(), field(5));
+    // The members tile the structure.
+    let (_, last, size) = ATTRIBUTE_LAYOUT[5];
+    assert_eq!(last + size, ioctl::ATTRIBUTES_SIZE);
+}
+
 #[test]
 #[ignore = "needs NV_RS_UVM_IOCTL_LAYOUT (target/uvm/ioctl-layout.txt)"]
 fn ioctl_layout_matches_the_public_headers() {
@@ -2174,16 +2212,8 @@ fn ioctl_layout_matches_the_public_headers() {
             }
             "attributes" => assert_eq!(hex(field[1]), ioctl::ATTRIBUTES_SIZE),
             "attribute" => {
-                let offsets = [
-                    ("gpuUuid", 0, 16),
-                    ("gpuMappingType", 0x10, 4),
-                    ("gpuCachingType", 0x14, 4),
-                    ("gpuFormatType", 0x18, 4),
-                    ("gpuElementBits", 0x1c, 4),
-                    ("gpuCompressionType", 0x20, 4),
-                ];
                 assert!(
-                    offsets.contains(&(field[1], hex(field[2]), hex(field[3]))),
+                    ATTRIBUTE_LAYOUT.contains(&(field[1], hex(field[2]), hex(field[3]))),
                     "{line}"
                 );
                 attribute_fields += 1;
@@ -3961,7 +3991,19 @@ fn ioctl_layout_620_matches_the_public_headers() {
                 fields += 1;
             }
             "attributes" => assert_eq!(hex(field[1]), ioctl::ATTRIBUTES_SIZE),
-            "attribute" => attribute_fields += 1,
+            "attribute" => {
+                // Each record, in header order, against the layout MappingAttributes::read
+                // takes apart (mapping_attributes_read_follows_the_attribute_layout).
+                let expected = ATTRIBUTE_LAYOUT
+                    .get(attribute_fields)
+                    .unwrap_or_else(|| panic!("{line}: more than six attribute records"));
+                assert_eq!(
+                    (field[1], hex(field[2]), hex(field[3])),
+                    *expected,
+                    "{line}"
+                );
+                attribute_fields += 1;
+            }
             "constant" => {
                 let value = u64::from_str_radix(field[2], 16).unwrap();
                 let expected = match field[1] {
