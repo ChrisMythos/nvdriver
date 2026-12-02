@@ -1378,7 +1378,7 @@ pub(crate) fn bind_channel(
 /// caps, and the stock AD102 answer carries no SYSMEM_READ/WRITE (captures/stock-ad102): GSP-RM's caps stand.
 #[inline(never)]
 pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
-    if g.mem.info.engine_caps[0] == 0 {
+    if !g.r620 && g.mem.info.engine_caps[0] == 0 {
         return;
     }
     if cmd == 0x2080_0170 && p.len() >= 4 {
