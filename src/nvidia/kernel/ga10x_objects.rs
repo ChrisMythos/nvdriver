@@ -24,6 +24,13 @@ unsafe extern "C" {
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_tgid() -> u32;
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
+    fn nv_rs_ga10x_route_trace() -> bool;
+}
+
+/// Whether the GSP-RM routing trace is on (`gsp_route_trace`, runtime-switchable): the layer's success notes on the
+/// object paths are trace lines; failures are always noted.
+fn route_trace() -> bool {
+    unsafe { nv_rs_ga10x_route_trace() }
 }
 
 const MAX_TSG: usize = 128;
@@ -1051,10 +1058,8 @@ fn golden_run(
                 id == 9,
             ),
         };
-        let mut off = 0u64;
-        while off < sz && pa != 0 {
-            g.mem.map4k(root, gva[i] + off, pa + off, sys)?;
-            off += 0x1000;
+        if pa != 0 {
+            g.mem.map4k_range(root, gva[i], pa, sz, sys)?;
         }
     }
     g.mem.tlb_invalidate(0)?;
@@ -2489,6 +2494,18 @@ fn golden_run_620(
     fw::zero(pp);
     let mut n = 0usize;
     let mut va = GOLD_VA_BASE;
+    // the mapping loop's bracket (with the kernel log's timestamps): how long it takes, and how much it maps
+    if route_trace() {
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 golden: mapping the buffers (VA from, root)\0",
+            va,
+            root,
+            0,
+            0,
+        );
+    }
+    let mut mapped = 0u64;
     for &id in IDS.iter() {
         let (pa, size, sys, align) = match id {
             buffer_id::MAIN => (b.main, b.sizes[0], false, 0x1000),
@@ -2519,19 +2536,26 @@ fn golden_run_620(
         };
         if align != 0 {
             va = fw::align_up(va, align.max(0x1_0000));
-            let mut off = 0u64;
-            while off < size {
-                g.mem.map4k(root, va + off, pa + off, sys)?;
-                off += 0x1000;
-            }
+            g.mem.map4k_range(root, va, pa, size, sys)?;
             e.virt = va;
             e.nonmapped = false;
             va += fw::align_up(size, 0x1000);
+            mapped += fw::align_up(size, 0x1000);
         } else {
             e.nonmapped = true;
         }
         objabi::encode_promote_entry(pp, n, &e).map_err(|_| EINVAL)?;
         n += 1;
+    }
+    if route_trace() {
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 golden: buffers mapped (VA to, bytes mapped, entries)\0",
+            va,
+            mapped,
+            n as u64,
+            0,
+        );
     }
     g.mem.tlb_invalidate(0)?;
     // the bare channel: GPFIFO none, 32 entries, the VA space, engine GR0, kernel privilege, no notifiers; its

@@ -198,6 +198,29 @@ pub(crate) fn fb_zero(regs: Regs, mut fb: u64, mut bytes: u64) -> Result<(), i32
     Ok(())
 }
 
+/// The run of `count` 4 KiB PTEs from entry `index` of the page table at `pt`: page `k` maps `pa + k * 4 KiB`
+/// (`gsp_client::mmu_v2_pte_4k`), written through the PRAMIN window in entry order. The run stays inside the table
+/// (`index + count <= 512`), so inside one 64 KiB window step. Stock writes the entries of one level instance per
+/// transfer the same way (`_gmmuWalkCBMapNextEntries_RmAperture`, virt_mem_allocator_gm107.c:1894-1944, called once
+/// per level instance by mmu_walk_map.c:163-169).
+#[inline(never)]
+fn fb_pte_run(regs: Regs, pt: u64, index: u64, count: u64, pa: u64, sys: bool) -> Result<(), i32> {
+    let end = index.checked_add(count).ok_or(EINVAL)?;
+    if end > client::MMU_V2_PT_ENTRIES || pt & 0xfff != 0 {
+        return Err(EINVAL);
+    }
+    // the last page's address must not wrap
+    pa.checked_add(count << 12).ok_or(EINVAL)?;
+    for k in 0..count {
+        fb_wr64(
+            regs,
+            pt + (index + k) * 8,
+            client::mmu_v2_pte_4k(pa + (k << 12), sys),
+        );
+    }
+    Ok(())
+}
+
 fn invalidate_wait(regs: Regs) -> Result<(), i32> {
     if crate::ga10x_gsp::poll_busy(200_000, || {
         regs.rd(VF_MMU_INVALIDATE) & client::VF_MMU_INVALIDATE_TRIGGER == 0
@@ -251,6 +274,15 @@ pub(crate) enum MemOp {
     },
     /// The page directory (0: every one) and what the page-table change did.
     TlbInvalidate(u64, PteUpdate),
+    /// A run of 4 KiB PTEs in one page table ([`fb_pte_run`]): plain values only, so a worker that serves it after
+    /// its caller gave up touches no caller memory.
+    PteRun {
+        pt: u64,
+        index: u64,
+        count: u64,
+        pa: u64,
+        sys: bool,
+    },
 }
 
 impl MemOp {
@@ -284,6 +316,13 @@ impl MemOp {
                 fb, value, bytes, ..
             } => fb_fill(regs, fb, value, bytes).map(|()| 0),
             Self::TlbInvalidate(pdb, update) => tlb_invalidate(regs, pdb, update).map(|()| 0),
+            Self::PteRun {
+                pt,
+                index,
+                count,
+                pa,
+                sys,
+            } => fb_pte_run(regs, pt, index, count, pa, sys).map(|()| 0),
         }
     }
 }
@@ -741,18 +780,70 @@ impl Ga10xMem {
         Ok(child)
     }
 
-    /// Maps one 4 KiB page at `va` in the kernel-managed space with root `root` (PD3): PD3 (4 x 8 B, VA 48:47), PD2
-    /// (512 x 8 B, 46:38), PD1 (512 x 8 B, 37:29), PD0 (256 x 16 B, 28:21; the small-page table in the upper 8
-    /// bytes), PT (512 x 8 B, 20:12). `sys`: coherent system memory.
+    /// Maps `bytes` (whole 4 KiB pages, the last one partial) from `va` to `pa` in the kernel-managed space with root
+    /// `root` (PD3): PD3 (4 x 8 B, VA 48:47), PD2 (512 x 8 B, 46:38), PD1 (512 x 8 B, 37:29), PD0 (256 x 16 B,
+    /// 28:21; the small-page table in the upper 8 bytes), PT (512 x 8 B, 20:12). `sys`: coherent system memory.
+    ///
+    /// The directories are walked (and missing tables made, [`Self::pde_child`]) here on the caller, once per page
+    /// table, redoing only the levels the next table does not share (`gsp_client::mmu_v2_walk_shared`); each table's
+    /// PTEs then go as one run ([`MemOp::PteRun`]), as stock's walker maps the entries of one level instance at a
+    /// time (mmu_walk_map.c:163-169, virt_mem_allocator_gm107.c:1894-1944). The tables found are kept only for this
+    /// call: freed tables' addresses are reused. The entries written are the ones a page-by-page walk writes.
     #[inline(never)]
-    pub fn map4k(&mut self, root: u64, va: u64, pa: u64, sys: bool) -> Result<(), i32> {
-        let pd2 = self.pde_child(root, ((va >> 47) & 3) * 8)?;
-        let pd1 = self.pde_child(pd2, ((va >> 38) & 0x1ff) * 8)?;
-        let pd0 = self.pde_child(pd1, ((va >> 29) & 0x1ff) * 8)?;
-        let pt = self.pde_child(pd0, ((va >> 21) & 0xff) * 16 + 8)?;
-        // PTE: valid, aperture 0 video / 2 coherent system (+ VOL), address 53:8, kind 0
-        let pte = (pa >> 4) | 1 | if sys { (2 << 1) | (1 << 3) } else { 0 };
-        self.try_wr64(pt + ((va >> 12) & 0x1ff) * 8, pte)
+    pub fn map4k_range(
+        &mut self,
+        root: u64,
+        va: u64,
+        pa: u64,
+        bytes: u64,
+        sys: bool,
+    ) -> Result<(), i32> {
+        let pages = bytes.div_ceil(0x1000);
+        // PD2, PD1, PD0, PT of the last table walked, and a VA it maps
+        let mut walked: Option<(u64, [u64; 4])> = None;
+        let mut done = 0u64;
+        while done < pages {
+            let off = done << 12;
+            let v = va.checked_add(off).ok_or(EINVAL)?;
+            let p = pa.checked_add(off).ok_or(EINVAL)?;
+            let (keep, mut t) = match walked {
+                Some((prev, t)) => (client::mmu_v2_walk_shared(prev, v), t),
+                None => (0, [0; 4]),
+            };
+            if keep < 1 {
+                t[0] = self.pde_child(root, ((v >> 47) & 3) * 8)?;
+            }
+            if keep < 2 {
+                t[1] = self.pde_child(t[0], ((v >> 38) & 0x1ff) * 8)?;
+            }
+            if keep < 3 {
+                t[2] = self.pde_child(t[1], ((v >> 29) & 0x1ff) * 8)?;
+            }
+            if keep < 4 {
+                t[3] = self.pde_child(t[2], ((v >> 21) & 0xff) * 16 + 8)?;
+            }
+            walked = Some((v, t));
+            let count = client::mmu_v2_pte_run(v, pages - done);
+            self.pte_run(t[3], (v >> 12) & 0x1ff, count, p, sys)?;
+            done += count;
+        }
+        Ok(())
+    }
+
+    /// One page table's run of PTEs ([`fb_pte_run`]); on an R620 session from another thread, one request to the
+    /// runtime worker. A run the worker did not confirm is an error.
+    fn pte_run(&self, pt: u64, index: u64, count: u64, pa: u64, sys: bool) -> Result<(), i32> {
+        let op = MemOp::PteRun {
+            pt,
+            index,
+            count,
+            pa,
+            sys,
+        };
+        if let Some(r) = self.remote(op) {
+            return r.map(|_| ());
+        }
+        op.run(self.regs).map(|_| ())
     }
 
     /// `GspStaticConfigInfo.engineCaps` by `NV2080_ENGINE_TYPE` (on an RTX 3090: GR0 1, COPY0..4 9..0xd, NVDEC0

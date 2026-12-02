@@ -236,6 +236,49 @@ pub const fn mmu_v2_pde_target(entry: u64) -> Option<(u32, u64)> {
     Some((aperture, ((entry >> 8) & ((1 << 46) - 1)) << 12))
 }
 
+// ---- 4 KiB mappings in a kernel-managed MMU v2 tree ----
+//
+// The levels a 4 KiB page at `va` goes through: PD3 entry (va >> 47) & 3 -> PD2, PD2 entry (va >> 38) & 0x1ff ->
+// PD1, PD1 entry (va >> 29) & 0x1ff -> PD0, PD0 entry (va >> 21) & 0xff (its small-page half) -> PT, PT entry
+// (va >> 12) & 0x1ff -> the PTE (`Ga10xMem::map4k_range`).
+
+/// Entries of one MMU v2 4 KiB page table (`NV_MMU_VER2_PTE__SIZE` 8 bytes each, 4 KiB).
+pub const MMU_V2_PT_ENTRIES: u64 = 512;
+
+/// How many directory levels below the root a 4 KiB walk to `va` shares with the walk to `prev`: 0 none (another
+/// PD3 entry), 1 the PD2, 2 the PD1 too, 3 the PD0 too, 4 the page table too. A range mapping redoes only the levels
+/// below the shared ones, as stock's walker maps the entries of one level instance per call
+/// (mmu_walk_map.c:163-169).
+pub const fn mmu_v2_walk_shared(prev: u64, va: u64) -> u32 {
+    if prev >> 47 != va >> 47 {
+        0
+    } else if prev >> 38 != va >> 38 {
+        1
+    } else if prev >> 29 != va >> 29 {
+        2
+    } else if prev >> 21 != va >> 21 {
+        3
+    } else {
+        4
+    }
+}
+
+/// The 4 KiB PTEs of a run from `va` that its page table holds: up to the table's end, at most `pages`.
+pub const fn mmu_v2_pte_run(va: u64, pages: u64) -> u64 {
+    let room = MMU_V2_PT_ENTRIES - ((va >> 12) & (MMU_V2_PT_ENTRIES - 1));
+    if pages < room {
+        pages
+    } else {
+        room
+    }
+}
+
+/// An MMU v2 4 KiB PTE (pascal/gp100/dev_mmu.h:120-140): `VALID`, `ADDRESS` 53:8 = `pa >> 12`, kind 0, and
+/// `APERTURE` video memory (0), or coherent system memory (2) with `VOL` for `sys`.
+pub const fn mmu_v2_pte_4k(pa: u64, sys: bool) -> u64 {
+    (pa >> 4) | 1 | if sys { (2 << 1) | (1 << 3) } else { 0 }
+}
+
 // ---- the kernel side's own video memory ----
 
 /// The kernel side keeps 512 MiB at the top of the client heap for instance blocks, page
@@ -497,6 +540,80 @@ mod tests {
         assert_eq!(mmu_v2_pde_target(0), None);
         // a 2 MiB PTE in a PD0 (Ga10xMem::pte_vid) is not a directory
         assert_eq!(mmu_v2_pde_target((0x20_0000 >> 4) | 1), None);
+    }
+
+    #[test]
+    fn mmu_v2_walk_shares_the_levels_of_one_table() {
+        // the R620 golden VA (PD1 index 9) and pages inside one 2 MiB page table
+        let va = 0x1_2002_0000u64;
+        assert_eq!(mmu_v2_walk_shared(va, va + 0x1000), 4);
+        assert_eq!(mmu_v2_walk_shared(va, 0x1_201f_f000), 4);
+        // the next page table (bit 21 changes), same PD0
+        assert_eq!(mmu_v2_walk_shared(0x1_201f_f000, 0x1_2020_0000), 3);
+        // the next PD0 (bit 29 changes), same PD1
+        assert_eq!(mmu_v2_walk_shared(0x1_1fff_f000, 0x1_2000_0000), 2);
+        // the next PD1 (bit 38 changes), same PD2
+        assert_eq!(mmu_v2_walk_shared(0x3f_ffff_f000, 0x40_0000_0000), 1);
+        // another PD3 entry (bit 47)
+        assert_eq!(mmu_v2_walk_shared(0x7fff_ffff_f000, 0x8000_0000_0000), 0);
+        // only the shifted bits count: a lower page in the same table shares it too
+        assert_eq!(mmu_v2_walk_shared(0x1_2020_1000, 0x1_2020_0000), 4);
+    }
+
+    #[test]
+    fn mmu_v2_pte_runs_end_at_the_page_table() {
+        // a run from the first entry fills the table, or stops at the pages left
+        assert_eq!(mmu_v2_pte_run(0x1_2000_0000, 10_000), 512);
+        assert_eq!(mmu_v2_pte_run(0x1_2000_0000, 3), 3);
+        // from GOLD_VA_BASE (entry 0x20) to the table's end
+        assert_eq!(mmu_v2_pte_run(0x1_2002_0000, 10_000), 512 - 0x20);
+        // the last entry of a table
+        assert_eq!(mmu_v2_pte_run(0x1_201f_f000, 2), 1);
+        assert_eq!(mmu_v2_pte_run(0x1_201f_f000, 0), 0);
+        // index + count never passes 512
+        for index in [0u64, 1, 0x20, 0x1ff] {
+            for pages in [0u64, 1, 0x1e0, 0x1ff, 0x200, 0x201, u64::MAX] {
+                let va = 0x1_2000_0000 + (index << 12);
+                let n = mmu_v2_pte_run(va, pages);
+                assert!(n <= pages && index + n <= MMU_V2_PT_ENTRIES);
+                assert!(n == pages || index + n == MMU_V2_PT_ENTRIES);
+            }
+        }
+        // a range that crosses page tables, PD0s and a PD1 is covered exactly, run by run
+        for (start, pages) in [
+            (0x1_2002_0000u64, 0x256u64),
+            (0x1_1ff0_0000, 0x300),
+            (0x3f_fff0_0000, 0x1000),
+        ] {
+            let (mut va, mut left, mut runs) = (start, pages, 0u32);
+            while left > 0 {
+                let n = mmu_v2_pte_run(va, left);
+                assert!(n > 0);
+                if runs > 0 {
+                    // every run after the first starts a new page table
+                    assert_eq!((va >> 12) & 0x1ff, 0);
+                    assert!(mmu_v2_walk_shared(va - 0x1000, va) < 4);
+                }
+                va += n << 12;
+                left -= n;
+                runs += 1;
+            }
+            assert_eq!(va, start + (pages << 12));
+        }
+    }
+
+    #[test]
+    fn mmu_v2_4k_ptes_as_map4k_wrote_them() {
+        // video memory: valid, aperture 0, address 53:8
+        assert_eq!(
+            mmu_v2_pte_4k(0x5_d040_1000, false),
+            (0x5_d040_1000 >> 4) | 1
+        );
+        // coherent system memory: aperture 2 and VOL
+        assert_eq!(
+            mmu_v2_pte_4k(0x1_2345_6000, true),
+            (0x1_2345_6000 >> 4) | 1 | 4 | 8
+        );
     }
 
     #[test]
