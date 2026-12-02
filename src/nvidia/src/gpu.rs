@@ -81,6 +81,7 @@ pub mod gsp_boot;
 pub mod gsp_client;
 pub mod gsp_image;
 pub mod gsp_info;
+pub mod gsp_objects;
 pub mod gsp_live;
 pub mod gsp_rpc;
 pub mod gsp_sequencer;
