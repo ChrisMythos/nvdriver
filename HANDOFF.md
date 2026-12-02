@@ -4,7 +4,7 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
-## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security, in progress, branch `scrub-s1`)
+## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 code complete and offline-tested, hardware acceptance pending; branches `scrub-s1` S0-S4, `scrub-s1b` S5-S7)
 
 Found in run 030 (`[R]`, RTX 4090): a new process reads the previous process's VRAM on nvidia_rs (268,435,456
 marker words visible to `vram_leak read`); stock 620.73.04 shows 0. Stock scrubs on free: PMA reports every frame
@@ -13,6 +13,50 @@ freed. On nvidia_rs `memory::release` is a no-op for `Backing::Video`, so a `0x4
 previous owner left. The fix follows the staged plan in `nvdriver-work/notes/scrub-plan.json` (design journal:
 `scrub-design-journal.json`); Stage 1 (S0-S7) closes the leak with a synchronous CPU zero at allocation, Stage 2
 (S8-S13) moves to stock's CE scrub-on-free.
+
+**Stage 1 status (S7, 2026-12-02): all code is in (S0-S6), offline-tested only. Nothing of it has run on hardware.**
+The leak is not claimed closed until the acceptance runs below pass: two clean harness runs, then Stage 1 ships. Every
+hardware result in this section is pending; none exists yet.
+
+Deviations from stock that Stage 1 makes on purpose (each is documented at its code site):
+- Mechanism: a synchronous CPU zero through a write-combined BAR1 mapping when a `0x40` grant is made
+  (`OsMemory::zero_video` -> `KernelOs::zero_video` -> `gsp_client::r620_zero_client_video`), instead of stock's
+  asynchronous CeUtils scrub on free (PMA, `PMA_ALLOCATE_RESULT_IS_ZERO`, phys_mem_allocator.c:686-693; stock's
+  allocation hook `memmgrScrubMemory_HAL`, video_mem.c:1396-1400, is an empty stub). Fail closed: a grant that cannot
+  be zeroed is refused with INVALID_STATE, stock's status while its scrubber is invalid (phys_mem_allocator.c:777-788).
+- Timing: `0x40` allocation slows by about size / write-combined throughput (the plan's estimate: about 47-215 ms
+  per GiB; unknown H1, unmeasured); frees are unchanged. Stage 2 brings stock timing back.
+- Lock: the zero runs with the RM API node lock held, so other RM ioctls and UVM fault servicing wait during a large
+  allocation (unknown H7).
+- Teardown sweep (S6): the session's end zeroes the touched client granules no row still holds, at most 4 s, so the
+  next driver (stock reports IS_ZERO and has no non-ECC boot scrub) does not get nvidia_rs users' data. Not a stock
+  mechanism; it restores stock's end-of-session state (scrubberDestruct, mem_scrub.c:247-320).
+- `r620_vram_zero` module parameter (default 1): 0 skips the zero, UNSAFE, for A/B timing only, as stock's
+  RMDisableScrubOnFree (mem_mgr.c:243-251).
+- R620 GPU without a BAR1 window (no resizable BAR): every `0x40` is refused until Stage 2 (fail closed).
+
+Holes Stage 1 leaves on purpose:
+- Stale CPU BAR1 user mappings after a free: `unmap_video` is a no-op, so an earlier mmap can still reach freed (and
+  later reallocated) frames. Claimed to match stock on a static BAR1, where stock also skips the aperture unmap
+  (mapping_cpu.c:772-791; `osUnmapPciMemoryUser` is empty, os.c:1330-1337); "expected parity" only, pending
+  unknown H4.
+- The GA10x / GSP-RM 580 path has the same missing scrub; out of scope here.
+- The 512 MiB kernel-side area (GR contexts, page tables) is zeroed when the kernel allocates from it and never swept.
+- Data earlier, unscrubbed nvidia_rs sessions left in frames this session never grants (unknown H18): the zero on
+  grant covers nvidia_rs users; a stock load after them can still see it until Stage 2's dirty drain.
+- Rows alive at the session's end (kept channel memory, stale-TLB quarantine, leaked pins) are not swept; the sweep
+  note counts their bytes.
+- The sweep's 4 s budget: at a throughput below about 6 GB/s a full 23 GiB heap is not swept completely (error note).
+
+Acceptance (pending; plan S7, all in one clean harness run, then a second run confirms):
+- every `vram_leak` variant (default x5, `kill`, `big`, `fill`) reads 0 marker words, and non-zero words at or below
+  stock's S0 baseline;
+- the cross-driver test (nvidia_rs writes marker M plus a `fill`, harness unloads, FLRs, loads stock, stock reads M)
+  reads 0;
+- regression set and `sh tools/ioctl_capture/replay_live.sh` clean;
+- no dmesg warnings (no `x86/PAT`/`conflicting memory types`, hung-task, soft-lockup, RCU stall, R620 worker
+  timeout; the teardown sweep note with error 0; `UVM external mapping pins outstanding` 0).
+A run directory under `nvdriver-work/runs/` is added by that run; none exists for Stage 1 yet.
 
 **S0 (baseline, read-only diagnostics, no behaviour change):**
 - `nvdriver-work/tests/vram_leak.c` (outside the repo; binary `nvdriver-work/bin/vram_leak`): `write [MARKER]
@@ -138,14 +182,20 @@ frames scrubbed, scrubberDestruct, mem_scrub.c:247-320). Not a stock mechanism; 
 - Offline: cargo test (pure helpers, `Table::video_extents`), make modules (gate passes; frames: sweep_touched 0xa8,
   r620_teardown_sweep 0x28), tools/vm/run_guest.py with and without --iommu.
 
-**Hardware run for S1-S4 (the plan's S3 run; HANDOFF first, AGENTS.md section 2 health checks, every /dev/nvidia*
-command under its own timeout, `unlock_ada_tensor=0`, `PANIC_ON_OOPS=0` for the first run):** vram_leak with a random
-marker (default x5, `kill`, `big`, `fill`): 0 marker words, non-zero words at or below stock's S0 baseline; dmesg:
-the WC note covers `[heap_base, int_top)` with error 0, the throughput note (H1), no `x86/PAT` or `conflicting memory
-types` line (H2), no hung-task/soft-lockup/RCU stall, no R620 worker timeout; harness PAT dump shows one
-write-combining range for it; api_bench memalloc/memfree 4k/1m/64m/1g and ctx_create vs run 030 and stock (expect
-memalloc up by size/throughput, memfree unchanged); launch_bench while another process loops 16 GiB alloc/free (H7);
-full regression set and `sh tools/ioctl_capture/replay_live.sh`.
+**Hardware run for S1-S6 (pending, not run yet; the plan's S3 run plus S5 and S6; HANDOFF first, AGENTS.md section 2
+health checks, every /dev/nvidia* command under its own timeout, `unlock_ada_tensor=0`, `PANIC_ON_OOPS=0` for the
+first run):** vram_leak with a random marker (default x5, `kill`, `big`, `fill`): 0 marker words, non-zero words at
+or below stock's S0 baseline; dmesg: the WC note covers `[heap_base, int_top)` with error 0, the throughput note (H1),
+no `x86/PAT` or `conflicting memory types` line (H2), no hung-task/soft-lockup/RCU stall, no R620 worker timeout;
+harness PAT dump shows one write-combining range for it; api_bench memalloc/memfree 4k/1m/64m/1g and ctx_create vs
+run 030 and stock (expect memalloc up by size/throughput, memfree unchanged); launch_bench while another process loops
+16 GiB alloc/free (H7); full regression set (cuda_probe, the 25-step test, torch_test, 48 contexts, ctx_churn,
+cuda_mt_stress_parity) and `sh tools/ioctl_capture/replay_live.sh`. S5: `UVM external mapping pins outstanding` reads
+0 at teardown, nvidia-smi used memory returns to baseline after the processes exit. S6: the cross-driver test
+(nvidia_rs `vram_leak write M` plus a `fill` write, harness unload, FLR, stock load, stock `vram_leak read M` and the
+fill read; pass M through stock-tests.sh): 0 marker words; dmesg shows `R620 teardown sweep (...)` with error 0 and a
+duration of about touched bytes / throughput; the stock reload is healthy (`sudo nvidia-smi -L` under a timeout,
+taint unchanged).
 
 ## 0. Latest status (2026-12-02): CUDA on RTX 4090 (AD102) through the R620 Ada runtime
 

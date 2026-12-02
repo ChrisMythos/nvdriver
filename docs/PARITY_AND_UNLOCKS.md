@@ -27,6 +27,25 @@ Comparison of all **43 discrete GPU chip tuples** in NVIDIA **580.178.04** (`src
 
 ---
 
+## Freed-VRAM Scrub on the R620 Ada Path (RTX 4090): Status
+
+Run 030 (RTX 4090, replacement driver on hardware) showed that a new process could read the previous process's video memory on `nvidia_rs` (268,435,456 marker words visible); stock 620.73.04 showed 0. Stage 1 of the fix (`nvdriver-work/notes/scrub-plan.json`, steps S0-S7, branches `scrub-s1` and `scrub-s1b`) is written and **verified offline only**. **No hardware result exists for it yet**: the leak is not claimed closed until two clean acceptance runs pass (see `HANDOFF.md`, section 0-scrub). Stock citations are to open-gpu-kernel-modules 620.73.04.
+
+| Aspect | Stock 620.73.04 | `nvidia_rs.ko` Stage 1 | Verification |
+|---|---|---|---|
+| **Content of a new video memory grant** | PMA scrubs frames on free with CeUtils and reports every frame `PMA_ALLOCATE_RESULT_IS_ZERO` (`phys_mem_allocator.c:686-693`) | **Deviation (mechanism):** each `0x40` grant is zeroed by the CPU through a write-combined BAR1 mapping before the object exists; a grant that cannot be zeroed is refused with `INVALID_STATE`, stock's status while its scrubber is invalid (`phys_mem_allocator.c:777-788`) | Offline only; hardware **pending** |
+| **Allocation and free timing** | Allocation takes pre-scrubbed frames; scrubbing is asynchronous after free | **Deviation (timing):** allocation slower by about size / write-combined throughput (unmeasured, unknown H1); free unchanged. Stage 2 (CE scrub-on-free) is planned to restore stock timing | **Pending** |
+| **Locking during the zero** | Scrub runs on the copy engine, outside the allocation path | **Deviation:** the zero holds the RM API node lock, so other RM ioctls and UVM fault servicing wait during a large allocation (unknown H7) | **Pending** |
+| **UVM external mappings** | UVM dups the RM memory it maps; the last mapping piece frees the dup (`uvm_map_external.c:896-922, 760-762, 1241-1242`) | Same semantics: a refcounted pin per mapping, shared by split pieces, released by the last piece after its PTE clear and TLB invalidate (all GPU families) | Offline only |
+| **FD-exported memory** | The export dups the object into its export client (`rmobjexportimport.c:499-540`) | Frames an export pins stay allocated and are counted as used | Offline only |
+| **End of session** | Unload waits for pending scrubs (`scrubberDestruct`, `mem_scrub.c:247-320`); no boot scrub without ECC (`mem_mgr.c:3638-3647`) | **Not a stock mechanism:** a teardown sweep zeroes the client granules the session touched that no row still holds, bounded to 4 s, so a following stock load does not see `nvidia_rs` users' data | Offline only; cross-driver test **pending** |
+| **`r620_vram_zero=0`** | `RMDisableScrubOnFree` regkey (`mem_mgr.c:243-251`) | Skips the zero; unsafe, for A/B timing only (default 1) | — |
+| **Stale CPU BAR1 user mappings after a free** | On a static BAR1 the aperture unmap is skipped (`mapping_cpu.c:772-791`; `osUnmapPciMemoryUser` is empty, `os.c:1330-1337`) | `unmap_video` is a no-op: an earlier mmap still reaches the frames. **Expected** parity only, pending unknown H4 | **Pending** |
+| **GPU without a BAR1 window (no resizable BAR)** | Scrubs with the copy engine | Every `0x40` allocation is refused until Stage 2 (fail closed) | Offline only |
+| **GA10x on GSP-RM 580** | — | Same missing scrub; out of scope for this fix | Not addressed |
+
+---
+
 ## Verified Workloads & Subsystem Parity (GV100 Tesla V100)
 
 All live hardware workloads below were verified side-by-side against stock NVIDIA **580.178.04** on **8× physical Tesla V100-SXM2-32GB (256 GiB VRAM)** inside disposable VFIO QEMU/KVM VMs and bare-metal Linux:
