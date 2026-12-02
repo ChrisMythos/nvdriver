@@ -295,10 +295,17 @@ const SYNTH_CMD_2080_1802: ControlMethod = ControlMethod {
 };
 
 /// `_nv054283rm` (rmapiutilGetControlInfo): the class is named by the command's upper half
-/// and only that class's own export table is searched.
+/// and only that class's own export table is searched. The 580 export tables; an R620 client's
+/// view is [`control_info_for`].
 pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
+    control_info_for(client::ClientAbi::R580, cmd)
+}
+
+/// [`control_info`] as a client of `abi` sees the tables: the R620 ABI also has the 620-only
+/// methods ([`find_method`]).
+pub fn control_info_for(abi: client::ClientAbi, cmd: u32) -> Option<&'static ControlMethod> {
     if let Some(desc) = resources::lookup(cmd >> 16)
-        && let Some(method) = object_method(desc.internal_class, cmd)
+        && let Some(method) = object_method(abi, desc.internal_class, cmd)
     {
         return Some(method);
     }
@@ -340,7 +347,10 @@ pub(crate) const fn r620_control_size(cmd: u32) -> Option<u32> {
     }
 }
 
-fn find_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
+/// The export-table entry of `cmd` in `class`, for a client of `abi`: the generated 580 catalog,
+/// and for the R620 ABI also the 620 Subdevice's `BUS_GET_PCI_INFO_V2`, which 580 does not export
+/// (an R580 client gets NOT_SUPPORTED for it, as from 580.178.04).
+fn find_method(abi: client::ClientAbi, class: u32, cmd: u32) -> Option<&'static ControlMethod> {
     // R620 Subdevice export. Keep it separate from the generated R580 catalog.
     const BUS_GET_PCI_INFO_V2: ControlMethod = ControlMethod {
         class: 0x4b01b3,
@@ -350,7 +360,10 @@ fn find_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
         param_size: 28,
         handler: 0,
     };
-    if class == BUS_GET_PCI_INFO_V2.class && cmd == BUS_GET_PCI_INFO_V2.id {
+    if abi == client::ClientAbi::R620
+        && class == BUS_GET_PCI_INFO_V2.class
+        && cmd == BUS_GET_PCI_INFO_V2.id
+    {
         return Some(&BUS_GET_PCI_INFO_V2);
     }
     METHODS
@@ -360,8 +373,12 @@ fn find_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
 }
 
 /// The object's class first, then its ancestors, as `resControlLookup` walks them.
-fn object_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
-    if let Some(method) = find_method(class, cmd) {
+fn object_method(
+    abi: client::ClientAbi,
+    class: u32,
+    cmd: u32,
+) -> Option<&'static ControlMethod> {
+    if let Some(method) = find_method(abi, class, cmd) {
         return Some(method);
     }
     let ancestors = ANCESTORS
@@ -370,7 +387,7 @@ fn object_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
         .map(|index| ANCESTORS[index].1)?;
     ancestors
         .iter()
-        .find_map(|ancestor| find_method(*ancestor, cmd))
+        .find_map(|ancestor| find_method(abi, *ancestor, cmd))
 }
 
 impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
@@ -1239,7 +1256,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             // 0x107ffb..0x11583f; GSP-RM owns their validation and payloads.
             let expected = match r620_control_size(request.cmd) {
                 Some(size) => Some(size),
-                None => control_info(request.cmd).map(|method| method.param_size),
+                None => control_info_for(self.client_abi, request.cmd)
+                    .map(|method| method.param_size),
             };
             r620_gpu_name
                 || r620_any_size_control(request.cmd)
@@ -1351,7 +1369,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             };
         }
         let synth;
-        let method = if let Some(method) = object_method(object.internal_class, request.cmd) {
+        let method = if let Some(method) =
+            object_method(self.client_abi, object.internal_class, request.cmd)
+        {
             method
         } else if ((request.cmd == crate::rmapi::gpu::CMD_BUS_INFO
             || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO)

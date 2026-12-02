@@ -373,7 +373,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return None;
         }
-        let method = server::control_info(request.cmd)?;
+        let method = server::control_info_for(self.server.client_abi(), request.cmd)?;
         if !cache::cacheable(method, self.cache.mode)
             || request.params_size != method.param_size
             || !request.pointer_nonnull

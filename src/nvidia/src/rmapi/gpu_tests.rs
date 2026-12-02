@@ -1567,13 +1567,24 @@ fn nvml_client_escapes_and_rm_controls() {
     assert_eq!(&gid[12..28], &firmware_gid);
     assert_eq!(node.gpus.find_by_uuid(&firmware_gid), Some((0, gpu_id)));
 
+    // BUS_GET_PCI_INFO_V2 is a 620 Subdevice export only: an R580 client is refused as 580.178.04
+    // refuses it (not in its export table), whatever the GPU knows
     let mut pci_v2 = [0; 28];
+    node.gpus.facts_mut(gpu_id).unwrap().pci_class = Some(0x03_02_01);
+    assert_eq!(
+        ctrl(&mut node, CMD_PCI_INFO_V2, &mut pci_v2),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(pci_v2, [0; 28]);
+    node.gpus.facts_mut(gpu_id).unwrap().pci_class = None;
+    node.server.set_client_abi(client::ClientAbi::R620);
     assert_eq!(
         ctrl(&mut node, CMD_PCI_INFO_V2, &mut pci_v2),
         status::NOT_SUPPORTED.0
     );
     node.gpus.facts_mut(gpu_id).unwrap().pci_class = Some(0x03_02_01);
     assert_eq!(ctrl(&mut node, CMD_PCI_INFO_V2, &mut pci_v2), 0);
+    node.server.set_client_abi(client::ClientAbi::R580);
     assert_eq!(
         [0, 4, 8, 12, 16, 20, 24].map(|offset| word(&pci_v2, offset)),
         [0x1db5_10de, 0x1249_10de, 0xa1, 0x1db5, 1, 2, 3]
@@ -1594,7 +1605,9 @@ fn nvml_client_escapes_and_rm_controls() {
     gid[4..8].fill(0);
     assert_eq!(ctrl(&mut node, CMD_GPU_GID_INFO, &mut gid), 0);
     assert_eq!(&gid[12..53], b"GPU-a5a5a5a5-a5a5-a5a5-a5a5-a5a5a5a5a5a5\0");
+    node.server.set_client_abi(client::ClientAbi::R620);
     assert_eq!(ctrl(&mut node, CMD_PCI_INFO_V2, &mut pci_v2), 0);
+    node.server.set_client_abi(client::ClientAbi::R580);
     let mut arch = [0xa5; 16];
     assert_eq!(
         ctrl(&mut node, CMD_ARCH_INFO, &mut arch),

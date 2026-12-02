@@ -124,6 +124,26 @@ fn r620_grown_controls_are_checked_at_their_620_size() {
     }
 }
 
+/// `NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2` (0x2080183c) is in the 620 Subdevice export table only:
+/// the R580 client ABI does not see it, the R620 ABI sees it at 28 bytes.
+#[test]
+fn pci_info_v2_is_an_r620_export_only() {
+    use super::client::ClientAbi;
+    assert!(control_info(0x2080_183c).is_none());
+    assert!(control_info_for(ClientAbi::R580, 0x2080_183c).is_none());
+    assert_eq!(
+        control_info_for(ClientAbi::R620, 0x2080_183c).map(|m| m.param_size),
+        Some(28)
+    );
+    // the 580 catalog is the same for both
+    for cmd in [0x2080_1801, 0x2080_1802, 0x0000_3d0f] {
+        assert_eq!(
+            control_info_for(ClientAbi::R620, cmd).map(|m| (m.class, m.param_size)),
+            control_info(cmd).map(|m| (m.class, m.param_size))
+        );
+    }
+}
+
 /// RM_USER_SHARED_DATA (0xde) is RS_REQUIRED: a NULL parameter pointer is INVALID_ARGUMENT for the
 /// R580 client ABI (580.178.04); only the R620 ABI takes it as no parameters (the 620 NVML).
 #[test]
