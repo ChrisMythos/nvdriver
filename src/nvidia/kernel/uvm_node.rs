@@ -7,6 +7,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
+use nv_rs_core::gpu::gsp_client::PteUpdate;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, ClientAbi, MappingAttributes};
 use nv_rs_core::uvm::mmu_v2;
@@ -426,7 +427,7 @@ fn map_peer_bar1(tree: &mut SysmemPageTree, base: u64, bus: u64, length: u64, at
         }
         cur += PAGE_4K;
     }
-    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
     status::OK
 }
 
@@ -488,6 +489,9 @@ struct SemPool {
     owner: usize,
     base: u64,
     length: u64,
+    /// The invalidate after the pool's GPU unmap failed: a GPU TLB may still reach its pages, so they are kept when
+    /// the pool goes.
+    gpu_stale: bool,
 }
 
 impl SemPool {
@@ -497,6 +501,7 @@ impl SemPool {
             owner: 0,
             base: 0,
             length: 0,
+            gpu_stale: false,
         }
     }
 }
@@ -592,6 +597,7 @@ impl SemaphorePoolTable {
             owner,
             base,
             length,
+            gpu_stale: false,
         };
         status::OK
     }
@@ -607,10 +613,27 @@ impl SemaphorePoolTable {
         }
     }
 
+    /// The pool's pages leave the table without being freed: a GPU may still reach them (`SemPool::gpu_stale`).
+    fn keep_pool_pages(&mut self, pool_idx: u32) {
+        for slot in self.pages.iter_mut() {
+            if slot.pool == pool_idx {
+                *slot = SemPage::empty();
+            }
+        }
+    }
+
+    fn release_pool(&mut self, pool_idx: usize) {
+        if self.pools.as_slice()[pool_idx].gpu_stale {
+            self.keep_pool_pages(pool_idx as u32);
+        } else {
+            self.free_pool_pages(pool_idx as u32);
+        }
+        self.pools.as_mut_slice()[pool_idx] = SemPool::empty();
+    }
+
     fn free(&mut self, owner: usize, base: u64) {
         if let Some(pool_idx) = self.find_pool(owner, base) {
-            self.free_pool_pages(pool_idx as u32);
-            self.pools.as_mut_slice()[pool_idx] = SemPool::empty();
+            self.release_pool(pool_idx);
         }
     }
 
@@ -619,8 +642,7 @@ impl SemaphorePoolTable {
             if self.pools.as_slice()[pool_idx].active
                 && self.pools.as_slice()[pool_idx].owner == owner
             {
-                self.free_pool_pages(pool_idx as u32);
-                self.pools.as_mut_slice()[pool_idx] = SemPool::empty();
+                self.release_pool(pool_idx);
             }
         }
     }
@@ -810,7 +832,7 @@ impl Backend for KernelUvmBackend {
             }
             cur += PAGE_4K;
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
         Ok(status::OK)
     }
 
@@ -822,7 +844,9 @@ impl Backend for KernelUvmBackend {
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree(gpu_va_space) {
             tree.unmap_range(base, length);
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            // the memory is the client's RM object: when this invalidate fails, the R620 GPU counts as holding stale
+            // translations and RM keeps the system memory freed meanwhile (`gsp_client::r620_tlb_stale`)
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade) };
         }
         Ok(())
     }
@@ -898,7 +922,7 @@ impl Backend for KernelUvmBackend {
                 return Ok(status::NO_MEMORY);
             }
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
         Ok(status::OK)
     }
 
@@ -912,6 +936,10 @@ impl Backend for KernelUvmBackend {
             for i in 0..(size / PAGE_4K) {
                 tree.unmap_page_4k(va + i * PAGE_4K);
             }
+            // the R620 GPU: a downgrade is invalidated before the context buffers can go (the GV100 and GA10x paths
+            // keep theirs as they were)
+            #[cfg(not(nv_rs_edu_guest))]
+            let _ = crate::gsp_client::r620_flush_tlb(tree.gpu_id, PteUpdate::Downgrade);
         }
         Ok(())
     }
@@ -940,7 +968,7 @@ impl Backend for KernelUvmBackend {
             if !resources.is_empty() && !tree.globals_mapped {
                 let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
                 if !map_global_ctx_buffers(tree, &globals) {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
                     return Ok(status::NO_MEMORY);
                 }
                 tree.globals_mapped = true;
@@ -948,7 +976,7 @@ impl Backend for KernelUvmBackend {
         }
         let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
         if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
         }
         Ok(st)
     }
@@ -1000,7 +1028,7 @@ impl Backend for KernelUvmBackend {
                 }
             }
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
         Ok(status::OK)
     }
 
@@ -1010,14 +1038,18 @@ impl Backend for KernelUvmBackend {
         gpu_va_space: u64,
     ) -> Result<(), Unavailable> {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
-        let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
+        let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
         if let Some(pool_idx) = table.find_pool(owner, base) {
             let length = table.pools.as_slice()[pool_idx].length;
             if let Some(tree) = find_tree(gpu_va_space) {
                 for i in 0..(length / PAGE_4K) {
                     tree.unmap_page_4k(base + i * PAGE_4K);
                 }
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                // a failed invalidate leaves translations to the pool's pages in the GPU's TLBs: they are kept when
+                // the pool goes (a leak, not a reuse), as a refused UNSET_PAGE_DIRECTORY keeps the page tree
+                if !unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade) } {
+                    table.pools.as_mut_slice()[pool_idx].gpu_stale = true;
+                }
             }
         }
         Ok(())
@@ -1066,7 +1098,7 @@ impl Backend for KernelUvmBackend {
                 return Ok(status::NO_MEMORY);
             }
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
         Ok(status::OK)
     }
 
@@ -1080,7 +1112,7 @@ impl Backend for KernelUvmBackend {
             for i in 0..(length / PAGE_4K) {
                 tree.unmap_page_4k(base + i * PAGE_4K);
             }
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade) };
         }
         Ok(())
     }
@@ -1148,33 +1180,40 @@ impl Backend for KernelUvmBackend {
             }
         }
         if failed {
-            for i in 0..allocated {
-                if !on_demand {
+            // the GPU mappings go and are invalidated before the pages go; pages a GPU may still reach (its
+            // invalidate failed) are kept, a leak rather than a reuse
+            let mut invalidated = true;
+            if !on_demand {
+                for i in 0..allocated {
                     for tree in trees.iter() {
                         if tree.active {
                             tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
                         }
                     }
                 }
-                let cpu = unsafe { ptr::read(ptr_array.add(i)) };
-                if !cpu.is_null() {
-                    unsafe { nv_rs_uvm_free_pt_page(cpu) };
-                }
-            }
-            unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
-            if !on_demand {
                 for tree in trees.iter() {
                     if tree.active {
-                        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                        invalidated &= unsafe {
+                            rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade)
+                        };
                     }
                 }
             }
+            if invalidated {
+                for i in 0..allocated {
+                    let cpu = unsafe { ptr::read(ptr_array.add(i)) };
+                    if !cpu.is_null() {
+                        unsafe { nv_rs_uvm_free_pt_page(cpu) };
+                    }
+                }
+            }
+            unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
             return Ok(status::NO_MEMORY);
         }
         if !on_demand {
             for tree in trees.iter() {
                 if tree.active {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
                 }
             }
         }
@@ -1257,7 +1296,7 @@ impl Backend for KernelUvmBackend {
                 return Ok(status::NO_MEMORY);
             }
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
         Ok(status::OK)
     }
 
@@ -1276,7 +1315,8 @@ impl Backend for KernelUvmBackend {
             for i in 0..pages {
                 tree.unmap_page_4k(base + i * PAGE_4K);
             }
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            // the pages stay with the managed range; it invalidates again before they go
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade) };
         }
         Ok(())
     }
@@ -1319,20 +1359,27 @@ fn free_managed_range_slot(slot: &mut ManagedRange) {
                 tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
             }
         }
-        if !ptr_array.is_null() {
-            let cpu = unsafe { ptr::read(ptr_array.add(i)) };
-            if !cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page(cpu) };
-            }
+    }
+    // the pages go only once no GPU can reach them: after the invalidate, and not at all when it failed (a leak, not
+    // a reuse). Stock likewise frees what an unmap released only after its invalidate (`_gvaspaceInternalFree`,
+    // gpu_vaspace.c:1403-1409)
+    let mut invalidated = true;
+    for tree in trees.iter() {
+        if tree.active {
+            invalidated &=
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade) };
         }
     }
     if !ptr_array.is_null() {
-        unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
-    }
-    for tree in trees.iter() {
-        if tree.active {
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        if invalidated {
+            for i in 0..pages {
+                let cpu = unsafe { ptr::read(ptr_array.add(i)) };
+                if !cpu.is_null() {
+                    unsafe { nv_rs_uvm_free_pt_page(cpu) };
+                }
+            }
         }
+        unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
     }
     *slot = ManagedRange::empty();
 }

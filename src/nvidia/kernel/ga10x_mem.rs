@@ -23,7 +23,7 @@ use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
 use nv_rs_core::gpu::ga10x_gsp as fw;
-use nv_rs_core::gpu::gsp_client::{self as client, InvalidateScope, ServerPdeLevel};
+use nv_rs_core::gpu::gsp_client::{self as client, InvalidateScope, PteUpdate, ServerPdeLevel};
 
 unsafe extern "C" {
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
@@ -139,10 +139,10 @@ fn invalidate_wait(regs: Regs) -> Result<(), i32> {
     }
 }
 
-/// TLB invalidate of `pdb` (0 = every PDB; else a page directory in video memory): `kgmmuInvalidateTlb_GM107` as
-/// `kgmmuCommitTlbInvalidate_TU102` commits it (`gsp_client::vf_tlb_invalidate`).
+/// TLB invalidate of `pdb` (0 = every PDB; else a page directory in video memory) after a page-table change of kind
+/// `update`: `kgmmuInvalidateTlb_GM107` as `kgmmuCommitTlbInvalidate_TU102` commits it (`gsp_client::vf_tlb_invalidate`).
 #[inline(never)]
-pub(crate) fn tlb_invalidate(regs: Regs, pdb: u64) -> Result<(), i32> {
+pub(crate) fn tlb_invalidate(regs: Regs, pdb: u64, update: PteUpdate) -> Result<(), i32> {
     let scope = if pdb != 0 {
         InvalidateScope::Pdb {
             address: pdb,
@@ -151,7 +151,7 @@ pub(crate) fn tlb_invalidate(regs: Regs, pdb: u64) -> Result<(), i32> {
     } else {
         InvalidateScope::AllPdbs
     };
-    let op = client::vf_tlb_invalidate(scope);
+    let op = client::vf_tlb_invalidate(scope, update);
     invalidate_wait(regs)?;
     if let Some((low, high)) = op.pdb {
         regs.wr(VF_MMU_INVALIDATE_PDB, low);
@@ -177,7 +177,8 @@ pub(crate) enum MemOp {
         value: u32,
         bytes: u64,
     },
-    TlbInvalidate(u64),
+    /// The page directory (0: every one) and what the page-table change did.
+    TlbInvalidate(u64, PteUpdate),
 }
 
 impl MemOp {
@@ -201,7 +202,7 @@ impl MemOp {
                 Ok(0)
             }
             Self::Fill { fb, value, bytes } => fb_fill(regs, fb, value, bytes).map(|()| 0),
-            Self::TlbInvalidate(pdb) => tlb_invalidate(regs, pdb).map(|()| 0),
+            Self::TlbInvalidate(pdb, update) => tlb_invalidate(regs, pdb, update).map(|()| 0),
         }
     }
 }
@@ -405,13 +406,14 @@ impl Ga10xMem {
 
     // ---- TLB ----
 
-    /// TLB invalidate of `pdb` (0 = every PDB).
+    /// TLB invalidate of `pdb` (0 = every PDB) after the layer's own mappings (BAR1, kernel-side contexts and
+    /// directories), which only add translations.
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
-        if let Some(r) = self.remote(MemOp::TlbInvalidate(pdb)) {
+        if let Some(r) = self.remote(MemOp::TlbInvalidate(pdb, PteUpdate::Upgrade)) {
             return r.map(|_| ());
         }
-        tlb_invalidate(self.regs, pdb)
+        tlb_invalidate(self.regs, pdb, PteUpdate::Upgrade)
     }
 
     // ---- BAR1 ----

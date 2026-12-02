@@ -511,7 +511,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                     #[cfg(not(nv_rs_edu_guest))]
                     if let Some((gpu_id, _, _, _)) = prev_hw {
                         if gpu_id != 0 {
-                            crate::rmapi_node::flush_gpu_tlb(gpu_id, phys_address);
+                            // a new root: the old translations go (`gvaspaceExternalRootDirCommit`
+                            // invalidates as a PTE_DOWNGRADE, gpu_vaspace.c:2728)
+                            crate::rmapi_node::flush_gpu_tlb(
+                                gpu_id,
+                                phys_address,
+                                nv_rs_core::gpu::gsp_client::PteUpdate::Downgrade,
+                            );
                         }
                     }
                 } else if let Some((gpu_id, _bar0, old_pde3, _pde0)) = prev_hw {

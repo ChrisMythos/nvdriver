@@ -1268,7 +1268,7 @@ static mut RM_FORWARD: RmForward = RmForward {
         errno: 0,
     },
     client_mem: ClientMem {
-        op: crate::ga10x_mem::MemOp::TlbInvalidate(0),
+        op: crate::ga10x_mem::MemOp::TlbInvalidate(0, nv_rs_core::gpu::gsp_client::PteUpdate::Upgrade),
         value: 0,
         errno: 0,
     },

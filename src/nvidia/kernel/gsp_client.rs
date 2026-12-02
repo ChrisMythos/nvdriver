@@ -20,14 +20,14 @@
 //! it: which GPUs are GSP clients (Turing+ PTE kinds, TLB invalidates), the BAR1 window, the kernel-side video memory.
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use crate::ga10x::{self, Ga10xGpu};
 use crate::ga10x_gsp::{self, PciInfo, EBUSY, ENODEV};
 use crate::ga10x_mem::MemOp;
 use crate::ga10x_objects as objs;
 use nv_rs_core::gpu::ga10x_gsp as fw;
-use nv_rs_core::gpu::gsp_client::{self as client, mmu_v2_pde_target};
+use nv_rs_core::gpu::gsp_client::{self as client, mmu_v2_pde_target, PteUpdate};
 
 unsafe extern "C" {
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
@@ -206,29 +206,52 @@ pub(crate) fn r620_bar1_window(gpu_id: u32) -> Option<u64> {
     Some(r620_get(gpu_id).map_or(0, |g| g.mem.bar1_mapped))
 }
 
-/// TLB invalidate of every PDB of the R620 GPU `gpu_id`, after page-table changes (`kgmmuInvalidateTlb_GM107` with no
-/// root, committed as `kgmmuCommitTlbInvalidate_TU102`). `None`: not the R620 GPU; `Some(false)`: it failed.
-pub(crate) fn r620_flush_tlb(gpu_id: u32) -> Option<bool> {
+/// A downgrade invalidate of the R620 GPU failed and none has succeeded since: a GPU TLB may still translate to memory
+/// that an unmap released ([`r620_tlb_stale`]). Cleared by the next session's start.
+static R620_TLB_STALE: AtomicBool = AtomicBool::new(false);
+
+/// TLB invalidate of every PDB of the R620 GPU `gpu_id`, after page-table changes of kind `update`
+/// (`kgmmuInvalidateTlb_GM107` with no root, committed as `kgmmuCommitTlbInvalidate_TU102`; a downgrade with the
+/// membar WAR, `gsp_client::vf_tlb_invalidate`). `None`: not the R620 GPU; `Some(false)`: it failed. A failed
+/// downgrade leaves the GPU's TLBs stale until a later downgrade invalidate succeeds; meanwhile RM keeps the system
+/// memory it would free on this GPU ([`r620_tlb_stale`]).
+pub(crate) fn r620_flush_tlb(gpu_id: u32, update: PteUpdate) -> Option<bool> {
     if !r620_gpu(gpu_id) {
         return None;
     }
     let pci = R620.pci.load(Ordering::Relaxed);
     // stateless: needs no layer, only the worker (or, on the worker, the register lock it holds)
-    let r = match crate::gsp_bringup::r620_mem_op(pci, MemOp::TlbInvalidate(0)) {
+    let r = match crate::gsp_bringup::r620_mem_op(pci, MemOp::TlbInvalidate(0, update)) {
         Some(r) => r.map(|_| ()),
-        None => crate::ga10x_mem::tlb_invalidate(ga10x_gsp::Regs(pci), 0),
+        None => crate::ga10x_mem::tlb_invalidate(ga10x_gsp::Regs(pci), 0, update),
     };
-    if let Err(e) = r {
-        ga10x_gsp::error(
-            pci,
-            b"R620 TLB invalidate failed (error)\0",
-            e as u64,
-            0,
-            0,
-            0,
-        );
+    match r {
+        Err(e) => {
+            let downgrade = update == PteUpdate::Downgrade;
+            let newly_stale = downgrade && !R620_TLB_STALE.swap(true, Ordering::AcqRel);
+            ga10x_gsp::error(
+                pci,
+                b"R620 TLB invalidate failed (error, downgrade, TLBs now stale)\0",
+                e as u64,
+                u64::from(downgrade),
+                u64::from(newly_stale),
+                0,
+            );
+        }
+        Ok(()) if update == PteUpdate::Downgrade => {
+            if R620_TLB_STALE.swap(false, Ordering::AcqRel) {
+                ga10x_gsp::note(pci, b"R620 TLB invalidate succeeded again: TLBs clean\0", 0, 0, 0, 0);
+            }
+        }
+        Ok(()) => {}
     }
     Some(r.is_ok())
+}
+
+/// Whether memory of the R620 GPU `gpu_id` must be kept rather than freed: a downgrade invalidate failed and none
+/// succeeded since, so a GPU TLB may still reach it (the GPU keeps DMAing through a translation the unmap removed).
+pub(crate) fn r620_tlb_stale(gpu_id: u32) -> bool {
+    r620_gpu(gpu_id) && R620_TLB_STALE.load(Ordering::Acquire)
 }
 
 /// The part of the R620 heap clients allocate from (`0x40`), once the layer split its kernel-side memory off the top.
@@ -257,6 +280,7 @@ pub(crate) fn r620_start(
     }
     R620.gpu_id.store(gpu_id, Ordering::Relaxed);
     R620.pci.store(pci, Ordering::Relaxed);
+    R620_TLB_STALE.store(false, Ordering::Release);
     ga10x_gsp::note(
         pci,
         b"R620 static info: internal client, device, subdevice, BAR1 root\0",

@@ -129,8 +129,15 @@ impl OsMemory for KernelOs {
         Ok(token)
     }
     /// Drops the object's hold on the pages. A file that carries a mapping context of the
-    /// allocation keeps the record, and user mappings keep their pages, until they go.
+    /// allocation keeps the record, and user mappings keep their pages, until they go. On the
+    /// R620 GPU while its TLBs may be stale (a downgrade invalidate failed after an unmap, e.g. of a
+    /// UVM external mapping of this memory: `gsp_client::r620_tlb_stale`) the hold stays: the GPU
+    /// may still reach the pages, so they are kept for good rather than reused.
     fn free_pages(&mut self, _gpu: u32, pages: OsToken, _: u64, _: bool, _: u32) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::gsp_client::r620_tlb_stale(_gpu) {
+            return;
+        }
         // SAFETY: tokens are looked up, not dereferenced; node mutex held.
         unsafe { nv_rs_rmapi_os_free_pages(pages) }
     }

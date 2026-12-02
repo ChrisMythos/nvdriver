@@ -67,6 +67,20 @@ pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 pub const VF_MMU_INVALIDATE_TRIGGER: u32 = 1 << 31;
 const VF_MMU_INVALIDATE_ALL_VA: u32 = 1 << 0;
 const VF_MMU_INVALIDATE_ALL_PDB: u32 = 1 << 1;
+/// `_INVALIDATE_SYS_MEMBAR` (6:6) `_TRUE` and `_INVALIDATE_ACK` (8:7) `_GLOBALLY` (1)
+/// (tu102/dev_vm.h:148-154).
+pub const VF_MMU_INVALIDATE_SYS_MEMBAR: u32 = 1 << 6;
+pub const VF_MMU_INVALIDATE_ACK_GLOBALLY: u32 = 1 << 7;
+
+/// `VAS_PTE_UPDATE_TYPE`: what a page-table change did to the translations an invalidate
+/// follows. `Upgrade`: only added or widened some (a map). `Downgrade`: removed or narrowed
+/// some (an unmap, a protection cut, a new root); the GPU may hold accesses in flight through
+/// the old translations, which the invalidate must flush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PteUpdate {
+    Upgrade,
+    Downgrade,
+}
 
 /// The address spaces one invalidate covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,14 +101,23 @@ pub struct VfInvalidate {
     pub invalidate: u32,
 }
 
-/// `kgmmuInvalidateTlb_GM107` (kern_gmmu_gm107.c:183-212): TRIGGER, ALL_VA (no range
+/// `kgmmuInvalidateTlb_GM107` (kern_gmmu_gm107.c:189-237): TRIGGER, ALL_VA (no range
 /// invalidate) and ALL_PDB or one PDB, committed by `kgmmuCommitTlbInvalidate_TU102` and
 /// `kgmmuSetPdbToInvalidate_TU102` (kern_gmmu_tu102.c:95-152): PDB ADDR (31:4) = address >> 12,
 /// APERTURE (1:1) 0 video / 1 system, UPPER_PDB ADDR (19:0) = the address bits above those.
-/// No membar or ack fields: the hardware-proven GA10x invalidate (`Ga10xMem::tlb_invalidate`)
-/// sets none either.
-pub const fn vf_tlb_invalidate(scope: InvalidateScope) -> VfInvalidate {
-    let base = VF_MMU_INVALIDATE_TRIGGER | VF_MMU_INVALIDATE_ALL_VA;
+/// A `Downgrade` of a space that is not BAR2 also gets the membar WAR (kern_gmmu_gm107.c:
+/// 231-236), on AD102 and GA10x `kgmmuSetTlbInvalidateMembarWarParameters_TU102`
+/// (g_kern_gmmu_nvoc.c:513-521, kern_gmmu_tu102.c:173-185): SYS_MEMBAR and ACK GLOBALLY, so the
+/// invalidate completes only once every TLB dropped the translations and the accesses made
+/// through them reached memory. An `Upgrade` sets neither, as the hardware-proven GA10x
+/// invalidate (`Ga10xMem::tlb_invalidate`) always does.
+pub const fn vf_tlb_invalidate(scope: InvalidateScope, update: PteUpdate) -> VfInvalidate {
+    let base = VF_MMU_INVALIDATE_TRIGGER
+        | VF_MMU_INVALIDATE_ALL_VA
+        | match update {
+            PteUpdate::Upgrade => 0,
+            PteUpdate::Downgrade => VF_MMU_INVALIDATE_SYS_MEMBAR | VF_MMU_INVALIDATE_ACK_GLOBALLY,
+        };
     match scope {
         InvalidateScope::AllPdbs => VfInvalidate {
             pdb: None,
@@ -324,7 +347,7 @@ mod tests {
     fn vf_tlb_invalidate_values() {
         // every space: what Ga10xMem::tlb_invalidate(0) writes
         assert_eq!(
-            vf_tlb_invalidate(InvalidateScope::AllPdbs),
+            vf_tlb_invalidate(InvalidateScope::AllPdbs, PteUpdate::Upgrade),
             VfInvalidate {
                 pdb: None,
                 invalidate: 0x8000_0003
@@ -332,23 +355,50 @@ mod tests {
         );
         // one space in video memory: ADDR 31:4 = address >> 12, APERTURE 1:1 = 0, UPPER = bits 59:40
         assert_eq!(
-            vf_tlb_invalidate(InvalidateScope::Pdb {
-                address: 0x1_2345_6000,
-                sysmem: false
-            }),
+            vf_tlb_invalidate(
+                InvalidateScope::Pdb {
+                    address: 0x1_2345_6000,
+                    sysmem: false
+                },
+                PteUpdate::Upgrade
+            ),
             VfInvalidate {
                 pdb: Some((0x0123_4560, 0)),
                 invalidate: 0x8000_0001
             }
         );
         assert_eq!(
-            vf_tlb_invalidate(InvalidateScope::Pdb {
-                address: 0x7f_1234_5678_9000,
-                sysmem: true
-            }),
+            vf_tlb_invalidate(
+                InvalidateScope::Pdb {
+                    address: 0x7f_1234_5678_9000,
+                    sysmem: true
+                },
+                PteUpdate::Upgrade
+            ),
             VfInvalidate {
                 pdb: Some((0x3456_7892, 0x7f12)),
                 invalidate: 0x8000_0001
+            }
+        );
+        // a downgrade adds SYS_MEMBAR (6:6) TRUE and ACK (8:7) GLOBALLY = 1 to the same fields
+        assert_eq!(
+            vf_tlb_invalidate(InvalidateScope::AllPdbs, PteUpdate::Downgrade),
+            VfInvalidate {
+                pdb: None,
+                invalidate: 0x8000_00c3
+            }
+        );
+        assert_eq!(
+            vf_tlb_invalidate(
+                InvalidateScope::Pdb {
+                    address: 0x1_2345_6000,
+                    sysmem: false
+                },
+                PteUpdate::Downgrade
+            ),
+            VfInvalidate {
+                pdb: Some((0x0123_4560, 0)),
+                invalidate: 0x8000_00c1
             }
         );
         assert_eq!(VF_MMU_INVALIDATE, 0xb8_0000 + 0x30b0);

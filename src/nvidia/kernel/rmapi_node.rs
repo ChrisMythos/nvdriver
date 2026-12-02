@@ -1074,18 +1074,26 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
 }
 
 /// Issues an exact GV100 GPU MMU TLB invalidate (`0x100cb8/0x100cec/0x100cbc`) + FB flush
-/// on `gpu_id` (or all active GPUs if `gpu_id == 0`).
+/// on `gpu_id` (or all active GPUs if `gpu_id == 0`), after page-table changes of kind `update`.
+/// Returns false only when the R620 GPU's invalidate failed: its TLBs may still translate what the
+/// changes removed, so what those translations reach must not be freed (the caller keeps it). The
+/// GV100 and GA10x invalidates behave as before (the GA10x one plain, its failure only logged).
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
+pub(crate) unsafe fn flush_gpu_tlb(
+    gpu_id: u32,
+    pdb_phys: u64,
+    update: nv_rs_core::gpu::gsp_client::PteUpdate,
+) -> bool {
     unsafe {
         if crate::gsp_route::ga10x_flush(gpu_id).is_some() {
-            return;
+            return true;
         }
         // the R620 Ada GPU: the VF MMU invalidate of every PDB, on its runtime worker
-        if crate::gsp_client::r620_flush_tlb(gpu_id).is_some() {
-            return;
+        if let Some(done) = crate::gsp_client::r620_flush_tlb(gpu_id, update) {
+            return done;
         }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);
+        true
     }
 }
 
