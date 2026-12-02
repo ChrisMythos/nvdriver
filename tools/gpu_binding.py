@@ -66,6 +66,8 @@ def compute_processes(bdf):
 
 
 def nvidia_fd_holders():
+    # Only ENOENT means the process exited or the descriptor closed. Any other error
+    # (EACCES, EIO, ...) leaves a process uninspected, which must not count as idle.
     holders = []
     for fd_dir in glob.glob("/proc/[0-9]*/fd"):
         pid = fd_dir.split("/")[2]
@@ -73,15 +75,19 @@ def nvidia_fd_holders():
             continue
         try:
             fds = os.listdir(fd_dir)
-        except OSError:
+        except FileNotFoundError:
             continue  # the process exited
+        except OSError as error:
+            raise SystemExit(f"cannot inspect the descriptors of pid {pid}: {error}")
         for fd in fds:
             # A descriptor closed after listdir skips only that descriptor, not the
             # process: a later one may still hold /dev/nvidia*.
             try:
                 target = os.readlink(os.path.join(fd_dir, fd))
-            except OSError:
+            except FileNotFoundError:
                 continue
+            except OSError as error:
+                raise SystemExit(f"cannot inspect descriptor {fd} of pid {pid}: {error}")
             if target.startswith("/dev/nvidia"):
                 holders.append(f"{pid}:{target}")
                 break
