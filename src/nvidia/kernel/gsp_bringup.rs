@@ -2354,8 +2354,15 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
             }
             // Pointer controls stay local, GSS-legacy commands go to their device or subdevice, the rest goes when the
             // local server does not support it or GSP-RM owns the answer (`nv_rs_core::rmapi::r620::control_route`).
-            let target = r620_target_class(state, rd_u32_le(top, 0), rd_u32_le(top, 4));
-            match nv_rs_core::rmapi::r620::control_route(cmd, rd_u32_le(top, 28), target, params.len()) {
+            // The target is looked up only when the route can depend on it (`may_forward`, `control_route`'s own
+            // short-circuit): most controls keep their local answer whatever the target.
+            let local_status = rd_u32_le(top, 28);
+            let target = if nv_rs_core::rmapi::r620::may_forward(cmd, local_status) {
+                r620_target_class(state, rd_u32_le(top, 0), rd_u32_le(top, 4))
+            } else {
+                None
+            };
+            match nv_rs_core::rmapi::r620::control_route(cmd, local_status, target, params.len()) {
                 nv_rs_core::rmapi::r620::Route::Local => return,
                 nv_rs_core::rmapi::r620::Route::Refuse(status) => {
                     wr_u32_le(top, 28, status);

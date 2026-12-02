@@ -154,6 +154,16 @@ pub enum Route {
     Refuse(u32),
 }
 
+/// Whether [`control_route`] can send `cmd` to GSP-RM after the local server answered
+/// `local_status`, for some target: a flat-forwardable control CPU-RM does not answer alone that
+/// the local server does not support or GSP-RM owns. When this is false the route is
+/// [`Route::Local`] whatever the target, so the forwarder skips looking the target up.
+pub fn may_forward(cmd: u32, local_status: u32) -> bool {
+    matches!(object_control(cmd), ObjectControl::Forward)
+        && !cpu_rm_answers(cmd)
+        && (local_status == status::NOT_SUPPORTED.0 || gsp_owned(cmd))
+}
+
 /// The route of `cmd` on a target the forwarder recorded with `target_class` (`None`: an object
 /// GSP-RM does not know), after the local server answered `local_status`.
 ///
@@ -173,7 +183,7 @@ pub fn control_route(
     target_class: Option<u32>,
     params_len: usize,
 ) -> Route {
-    if object_control(cmd) != ObjectControl::Forward || cpu_rm_answers(cmd) {
+    if !may_forward(cmd, local_status) {
         return Route::Local;
     }
     let not_supported = local_status == status::NOT_SUPPORTED.0;
