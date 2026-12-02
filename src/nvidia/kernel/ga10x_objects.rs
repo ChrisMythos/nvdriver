@@ -1371,6 +1371,11 @@ pub(crate) fn bind_channel(
 /// Controls whose answer NVIDIA's kernel side shapes from GSP-RM's: `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`
 /// (0x20800170: only the engines it exposes) and `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (0x20802a0a: the exposed CEs
 /// present, the first two non-GR CEs given SYSMEM_READ and SYSMEM_WRITE).
+///
+/// R620 (Ada): GSP-RM runs no KernelCE, so its own CE_GET_ALL_CAPS answer has `present` 0; CPU-RM sets it from its
+/// non-stubbed KernelCEs (`subdeviceCtrlCmdCeGetAllCaps_IMPL`, kernel_ce_shared.c:283-326). Its per-CE
+/// `kceAssignCeCaps_HAL` on AD10x is `kceAssignCeCaps_GP100` (g_kernel_ce_nvoc.c:386-389), which adds only NVLink
+/// caps, and the stock AD102 answer carries no SYSMEM_READ/WRITE (captures/stock-ad102): GSP-RM's caps stand.
 #[inline(never)]
 pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
     if g.mem.info.engine_caps[0] == 0 {
@@ -1402,7 +1407,7 @@ pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
                 continue;
             }
             present |= 1 << i;
-            if p[2 * i] & 0x01 == 0 {
+            if !g.r620 && p[2 * i] & 0x01 == 0 {
                 if rd.is_none() {
                     rd = Some(i);
                 } else if wr.is_none() {

@@ -277,6 +277,24 @@ pub const fn rm_engine_type_from_gmc(gmc_type: u32, index: u32) -> Option<u32> {
     }
 }
 
+/// `gpuGetRmEngineType` (gpu_engine_type.c:146-157) over `_NV_ENGINE_MAPPINGS` (gpu_engine_type.c:36-104,
+/// normal and COMP_DECOMP_COPY entries): the `RM_ENGINE_TYPE` of client-facing `NV2080_ENGINE_TYPE` `t`
+/// (cl2080_notification.h), `None` for NULL or a value past `NV2080_ENGINE_TYPE_LAST` (0x54). The two
+/// numberings agree only for GR0..GR7 and COPY0..COPY9; NVDEC, NVENC, SW, SEC2, OFA and COPY10+ differ.
+pub const fn rm_engine_type_from_nv2080(t: u32) -> Option<u32> {
+    match t {
+        0x01..=0x12 => Some(t),               // GR0..GR7, COPY0..COPY9
+        0x13..=0x1d => Some(t - 0x13 + 0x1d), // NVDEC0..NVDEC7 (BSP), NVENC0..NVENC2 (MSENC)
+        0x1e..=0x33 => Some(t - 0x1e + 0x29), // VP, ME, PPP, MPEG, SW, TSEC, VIC, MP, SEC2, HOST, DPU, PMU,
+        //                                       FBFLCN, NVJPEG0..NVJPEG7, OFA0
+        0x34..=0x3d => Some(t - 0x34 + 0x13), // COPY10..COPY19
+        0x3e => Some(0x3f),                   // OFA1
+        0x3f => Some(0x28),                   // NVENC3
+        0x40..=0x53 => Some(t - 0x40 + 0x09), // COMP_DECOMP_COPY0..19 -> COPY0..COPY19
+        _ => None,
+    }
+}
+
 /// One value of a single-value key: index 0 and exactly one value of the key's type, else the
 /// key is malformed (`_NVKV_VALIDATE_SINGLE_VALUE`, nvkv.h:501-506; a failed check makes
 /// `_kgspStaticInfoKeyHandler` reject the whole static info). An IMM32 / SEQ32 entry or an
@@ -852,6 +870,52 @@ mod tests {
         let mut long = [0u8; 24];
         let bytes = words_to_bytes([nvkv(2, 5, 0, 0x1020), 1, 2], &mut long);
         assert_eq!(R620StaticInfo::decode(&long[..bytes]), Err(INVALID));
+    }
+
+    #[test]
+    fn nv2080_engine_types_map_to_rm_engine_types_as_the_engine_table() {
+        // (NV2080_ENGINE_TYPE, RM_ENGINE_TYPE) from cl2080_notification.h and gpu_engine_type.h
+        let cases = [
+            (0x00, None),       // NULL
+            (0x01, Some(0x01)), // GR0
+            (0x08, Some(0x08)), // GR7
+            (0x09, Some(0x09)), // COPY0
+            (0x0d, Some(0x0d)), // COPY4
+            (0x12, Some(0x12)), // COPY9
+            (0x13, Some(0x1d)), // NVDEC0 (BSP)
+            (0x1a, Some(0x24)), // NVDEC7
+            (0x1b, Some(0x25)), // NVENC0 (MSENC)
+            (0x1c, Some(0x26)), // NVENC1
+            (0x1d, Some(0x27)), // NVENC2
+            (0x1e, Some(0x29)), // VP
+            (0x22, Some(0x2d)), // SW
+            (0x26, Some(0x31)), // SEC2
+            (0x27, Some(0x32)), // HOST
+            (0x2a, Some(0x35)), // FBFLCN
+            (0x2b, Some(0x36)), // NVJPEG0 (NVJPG)
+            (0x32, Some(0x3d)), // NVJPEG7
+            (0x33, Some(0x3e)), // OFA0
+            (0x34, Some(0x13)), // COPY10
+            (0x3d, Some(0x1c)), // COPY19
+            (0x3e, Some(0x3f)), // OFA1
+            (0x3f, Some(0x28)), // NVENC3
+            (0x40, Some(0x09)), // COMP_DECOMP_COPY0
+            (0x53, Some(0x1c)), // COMP_DECOMP_COPY19
+            (0x54, None),       // NV2080_ENGINE_TYPE_LAST
+        ];
+        for (nv2080, rm) in cases {
+            assert_eq!(rm_engine_type_from_nv2080(nv2080), rm, "NV2080 engine type {nv2080:#x}");
+        }
+        // The stock AD102 GET_ENGINES_V2 list (captures/stock-ad102, cuda-probe) in RM numbering.
+        let stock = [0x01, 0x09, 0x0a, 0x0b, 0x0c, 0x13, 0x1c, 0x1d, 0x22, 0x33];
+        let rm = stock.map(|t| rm_engine_type_from_nv2080(t).unwrap());
+        assert_eq!(rm, [0x01, 0x09, 0x0a, 0x0b, 0x0c, 0x1d, 0x26, 0x27, 0x2d, 0x3e]);
+        // Every NV2080 value maps back through the GMC table's RM numbering of the same engine.
+        assert_eq!(rm_engine_type_from_nv2080(0x13), rm_engine_type_from_gmc(0x03, 0));
+        assert_eq!(rm_engine_type_from_nv2080(0x1b), rm_engine_type_from_gmc(0x04, 0));
+        assert_eq!(rm_engine_type_from_nv2080(0x26), rm_engine_type_from_gmc(0x0d, 0));
+        assert_eq!(rm_engine_type_from_nv2080(0x33), rm_engine_type_from_gmc(0x13, 0));
+        assert_eq!(rm_engine_type_from_nv2080(0x34), rm_engine_type_from_gmc(0x02, 10));
     }
 
     #[test]

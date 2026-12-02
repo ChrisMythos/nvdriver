@@ -598,10 +598,22 @@ impl Ga10xMem {
     /// `GspStaticConfigInfo.engineCaps` by `NV2080_ENGINE_TYPE` (on an RTX 3090: GR0 1, COPY0..4 9..0xd, NVDEC0
     /// 0x13, NVENC0 0x1b, SW 0x22, SEC2 0x26, OFA 0x33). NVIDIA's kernel side exposes all but SEC2 and COPY4 (its
     /// GET_ENGINES_V2 and CE_GET_ALL_CAPS answers on this card; CE4 work faults with RC 71 when a client uses it).
+    /// The stock 620.73.04 answers on an RTX 4090 (AD102) leave out the same two (captures/stock-ad102). The R620
+    /// session's caps come from the NVKV static info indexed by `RM_ENGINE_TYPE` (`R620StaticInfo::client_info`), so
+    /// the client's `NV2080_ENGINE_TYPE` `t` is converted first (`gpuGetRmEngineType`): the two numberings differ
+    /// for NVDEC, NVENC, SW and OFA.
     pub fn engine_exposed(&self, t: u32) -> bool {
         if t == 0x26 || t == 0xd || t >= 96 {
             return false;
         }
+        let t = if self.r620 {
+            match nv_rs_core::gpu::gsp_info::rm_engine_type_from_nv2080(t) {
+                Some(rm) if rm < 96 => rm,
+                _ => return false,
+            }
+        } else {
+            t
+        };
         self.info.engine_caps[(t / 32) as usize] & (1 << (t % 32)) != 0
     }
 }

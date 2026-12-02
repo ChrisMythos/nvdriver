@@ -1849,6 +1849,14 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                     let _ = rm_install_fb_region(state, client);
                     rm_fb_heap_override(params, unsafe { crate::rmapi_node::r620_video_heap(client, object) });
                 }
+                // GET_ENGINES_V2 and CE_GET_ALL_CAPS: CPU-RM answers from its own engine table and KernelCEs
+                // (subdevice_ctrl_gpu_kernel.c:1461-1540, kernel_ce_shared.c:283-326); GSP-RM's answer lists every
+                // engine it runs (SEC2, the PCE-less COPY4) and no CE as present. The client sees CPU-RM's view.
+                if status == 0 && (cmd == 0x2080_0170 || cmd == 0x2080_2a0a) {
+                    if let Some(g) = crate::gsp_client::r620_any() {
+                        crate::ga10x_objects::kernel_view(g, cmd, params);
+                    }
+                }
             }
         }
         0x29 if top.len() >= 0x10 => {
