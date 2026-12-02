@@ -3860,3 +3860,73 @@ fn usermode_window_base_follows_the_gpu() {
         Some((0x81_0000, 0x1_0000, true))
     );
 }
+
+/// What `gsp_route::keep_channel_video` falls back to when the memory table has no slot for
+/// the kept copy (GSP-RM did not free a client whose channels still use its USERD): the
+/// client's own record becomes the unowned one and its CPU mapping records are dropped.
+/// Closing the file then frees the client without giving the frames back to the video
+/// allocator.
+#[test]
+fn a_video_record_kept_in_place_outlives_its_client() {
+    let mut world = World::new();
+    let client = world.client;
+    let userd = world.node.classes.memory.find(client, USERD).unwrap();
+    let Backing::Video { bytes, .. } = userd.backing else {
+        unreachable!()
+    };
+    assert_eq!(
+        world.node.classes.memory.video_allocated_bytes(GPU),
+        Ok(bytes)
+    );
+    assert!(world
+        .node
+        .classes
+        .memory
+        .mappings
+        .insert(memory::Mapping {
+            client,
+            memory: USERD,
+            address: 0x7f00_0000_0000,
+            video: true,
+        })
+        .is_some());
+    let kept = memory::Object {
+        client: 0,
+        handle: 0,
+        p2p: 0,
+        duped: true,
+        ..userd
+    };
+    *world.node.classes.memory.find_mut(client, USERD).unwrap() = kept;
+    world
+        .node
+        .classes
+        .memory
+        .drop_mappings(client, USERD, |_| {});
+    assert_eq!(
+        world
+            .node
+            .close_full(&mut world.os, &mut world.engine, 0x1000),
+        1
+    );
+    assert_eq!(world.node.server.client_owner(client), None);
+    assert_eq!(world.node.classes.memory.find(client, USERD), None);
+    assert_eq!(
+        world.node.classes.memory.find(0, 0),
+        Some(kept),
+        "the range stays allocated, owned by no client"
+    );
+    assert_eq!(
+        world.node.classes.memory.video_allocated_bytes(GPU),
+        Ok(bytes)
+    );
+    assert!(world
+        .node
+        .classes
+        .memory
+        .mappings
+        .iter()
+        .flatten()
+        .next()
+        .is_none());
+}

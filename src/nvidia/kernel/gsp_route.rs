@@ -1230,7 +1230,19 @@ fn keep_channel_video(node: &mut Node, g: &Ga10xGpu, client: u32) {
             duped: true,
             ..m
         };
-        let st = node.classes.memory.insert(kept).err().map_or(0, |s| s.0);
+        let st = match node.classes.memory.insert(kept) {
+            Ok(()) => 0,
+            Err(s) => {
+                // no slot for the copy (the table could not grow): the client's own record becomes the kept one, so
+                // the close that follows finds nothing of the object to free and the range stays allocated. Its CPU
+                // mappings end here as that free would end them (unmapping video memory asks nothing of the OS)
+                if let Some(o) = node.classes.memory.find_mut(client, handle) {
+                    *o = kept;
+                }
+                node.classes.memory.drop_mappings(client, handle, |_| {});
+                s.0
+            }
+        };
         trace(
             b"R620 client not freed: its channel's video memory kept (client, memory, status)\0",
             client,
