@@ -2973,3 +2973,145 @@ fn info_v2_short_buffers_are_rejected_without_panic() {
         assert_eq!(bus_info_v2(0, buffer), status::INVALID_ARGUMENT);
     }
 }
+
+// ---- R620 Ada (RTX 4090, GSP-RM 620) controls CPU-RM answers ----
+
+/// An RTX 4090 fixture: the V100 record with an Ada BOOT0 and the static-info identity of a
+/// running GSP-RM session, the R620 client ABI, and a client with device and subdevice.
+struct Ada {
+    node: Box<Node>,
+    who: Caller,
+    client: u32,
+    device: u32,
+    subdevice: u32,
+    gpu_id: u32,
+}
+
+fn ada() -> Ada {
+    let mut node = Box::new(Node::new());
+    node.server.set_client_abi(super::client::ClientAbi::R620);
+    let mut gpu = v100(0);
+    // 0b:00.0, as the stock capture's 4090
+    gpu.card.pci_info.bus = 0x0b;
+    gpu.card.gpu_id = 0x0b00;
+    let gpu_id = gpu.card.gpu_id;
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let facts = node.gpus.facts_mut(gpu_id).unwrap();
+    facts.boot0 = 0x1920_00a1;
+    facts
+        .r620_identity
+        .set_static_info(&crate::gpu::gsp_info::R620StaticInfo {
+            gpu_name: Some(b"NVIDIA GeForce RTX 4090"),
+            gpu_gid_sha1: Some([0xa5; 16]),
+            ..Default::default()
+        });
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(res, 0);
+    let (res, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(res, 0);
+    Ada {
+        node,
+        who,
+        client,
+        device,
+        subdevice,
+        gpu_id,
+    }
+}
+
+impl Ada {
+    /// One control as the adapter drives it: the plan, the parameter copy, the nested buffer
+    /// `Node::nested_plan` asks for (from `nested`), and the call with `os`. The status.
+    fn control(
+        &mut self,
+        os: &mut dyn crate::rmapi::memory::OsMemory,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+        nested: &mut [u8],
+    ) -> u32 {
+        let mut top = [0u8; 0x20];
+        top[0..4].copy_from_slice(&self.client.to_le_bytes());
+        top[4..8].copy_from_slice(&object.to_le_bytes());
+        top[8..12].copy_from_slice(&cmd.to_le_bytes());
+        if !params.is_empty() {
+            top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        }
+        top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: self.who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        match self.node.prepare(&call, &mut top) {
+            Step::Finish(result) => assert_eq!(result, 0),
+            Step::Copy { len, .. } => {
+                assert_eq!(len, params.len());
+                let nested_len = Node::nested_plan(&top, params).map_or(0, |plan| plan.len);
+                assert!(nested_len <= nested.len());
+                let mut writes = UserWrites::default();
+                let result = self.node.execute_full(
+                    os,
+                    &mut super::channel::NoEngine,
+                    &call,
+                    &mut top,
+                    params,
+                    &mut nested[..nested_len],
+                    &mut writes,
+                );
+                assert_eq!(result, 0);
+            }
+        }
+        word(&top, 28)
+    }
+}
+
+/// `subdeviceCtrlCmdGetGpuFabricProbeInfo_IMPL` without fabric probe support
+/// (subdevice_ctrl_gpu_kernel.c:3290-3295): OK with state UNSUPPORTED (0), nothing else written;
+/// the 620 block is 320 bytes, the 580 one (56) is refused by the size check.
+#[test]
+fn ada_fabric_probe_is_unsupported() {
+    let mut ada = ada();
+    let sub = ada.subdevice;
+    let mut params = [0xa5u8; 320];
+    let mut os = super::memory::NoOs;
+    assert_eq!(
+        ada.control(&mut os, sub, 0x2080_01a3, &mut params, &mut []),
+        0
+    );
+    assert_eq!(params[0], 0);
+    assert!(params[1..].iter().all(|&b| b == 0xa5));
+    let mut old = [0u8; 56];
+    assert_eq!(
+        ada.control(&mut os, sub, 0x2080_01a3, &mut old, &mut []),
+        status::INVALID_ARGUMENT.0
+    );
+}
+
+/// REMAPPED_BANKS and NVLINK_GET_PLATFORM_INFO (ROUTE_TO_PHYSICAL) pass the size check at their
+/// 620 size and are left to GSP-RM: the local server does not support them on Ada.
+#[test]
+fn ada_route_to_physical_controls_are_left_to_gsp() {
+    let mut ada = ada();
+    let sub = ada.subdevice;
+    let mut os = super::memory::NoOs;
+    let mut banks = std::vec![0u8; 8208];
+    assert_eq!(
+        ada.control(&mut os, sub, 0x2080_1361, &mut banks, &mut []),
+        status::NOT_SUPPORTED.0
+    );
+    let mut platform = [0u8; 40];
+    assert_eq!(
+        ada.control(&mut os, sub, 0x2080_3083, &mut platform, &mut []),
+        status::NOT_SUPPORTED.0
+    );
+    let mut old = [0u8; 16];
+    assert_eq!(
+        ada.control(&mut os, sub, 0x2080_1361, &mut old, &mut []),
+        status::INVALID_ARGUMENT.0
+    );
+    let _ = (ada.device, ada.gpu_id);
+}

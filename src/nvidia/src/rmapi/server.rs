@@ -240,12 +240,28 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
 }
 
 /// Non-legacy controls whose parameter structure grew between 580 and 620 (the GSS-legacy ones,
-/// command bit 15, are sized by nobody but GSP-RM: [`Server::control_plan`]).
+/// command bit 15, are sized by nobody but GSP-RM: [`Server::control_plan`]). Any size passes:
+/// nvdriver's own callers (`uvm::gpu_ops`, `uvm::device`) still send some of them at their 580
+/// size.
 pub(crate) const fn r620_resized_control(cmd: u32) -> bool {
     matches!(
         cmd,
         0x2080_012f | 0x2081_0108 | 0x2080_0102 | 0x2080_121b | 0x2080_019f | 0x2080_3002
     )
+}
+
+/// `sizeof` of the 620.73.04 parameter structure of a control whose 580 size differs, where the
+/// size check stays exact (the NVOC export tables, `generated/g_subdevice_nvoc.c`):
+/// `NV2080_CTRL_FB_GET_REMAPPED_BANKS_PARAMS` (8208, ctrl2080fb.h),
+/// `NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS` (40, ctrl2080nvlink.h) and
+/// `NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS` (320, ctrl2080gpu.h:4303-4316).
+pub(crate) const fn r620_control_size(cmd: u32) -> Option<u32> {
+    match cmd {
+        0x2080_1361 => Some(8208),
+        0x2080_3083 => Some(40),
+        0x2080_01a3 => Some(320),
+        _ => None,
+    }
 }
 
 fn find_method(class: u32, cmd: u32) -> Option<&'static ControlMethod> {
@@ -1140,12 +1156,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // The R620 NVML ABI grows these PMGR/thermal arrays. The 620.73.04
         // library was seen issuing these sizes at 0xc1d76..0xc2600 and
         // 0x107ffb..0x11583f; GSP-RM owns their validation and payloads.
-        let r620_resized =
-            self.client_abi == client::ClientAbi::R620 && r620_resized_control(request.cmd);
+        let r620 = self.client_abi == client::ClientAbi::R620;
+        let r620_resized = r620 && r620_resized_control(request.cmd);
+        let expected = match r620_control_size(request.cmd) {
+            Some(size) if r620 => Some(size),
+            _ => control_info(request.cmd).map(|method| method.param_size),
+        };
         if (!r620_gpu_name
             && !r620_resized
-            && control_info(request.cmd)
-                .is_some_and(|method| method.param_size != request.params_size))
+            && expected.is_some_and(|size| size != request.params_size))
             || (request.params_size != 0) != request.pointer_nonnull
         {
             return ControlPlan::Done(status::INVALID_ARGUMENT);

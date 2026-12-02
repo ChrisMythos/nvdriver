@@ -5501,6 +5501,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         }
                     });
                 }
+                // `subdeviceCtrlCmdGetGpuFabricProbeInfo_IMPL` (flags 0x118: CPU-RM answers;
+                // subdevice_ctrl_gpu_kernel.c:3290-3295): Ada has no KernelNvlink, so
+                // `gpuFabricProbeIsSupported` is false (gpu_fabric_probe.c:2262-2265) and only
+                // `state` becomes NV2080_CTRL_GPU_FABRIC_PROBE_STATE_UNSUPPORTED (0, ctrl2080gpu.h:4174);
+                // the rest of the block is left as the caller sent it.
+                CMD_GPU_GET_FABRIC_PROBE_STATE => {
+                    let Some(state) = params.first_mut() else {
+                        return status::INVALID_PARAM_STRUCT;
+                    };
+                    *state = 0;
+                    return status::OK;
+                }
                 // No NVLink on a laptop part: nothing enabled, nothing discovered.
                 CMD_NVLINK_STATUS => {
                     clear(params);

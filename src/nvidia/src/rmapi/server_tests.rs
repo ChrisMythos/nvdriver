@@ -74,6 +74,42 @@ fn r620_accepts_resized_controls() {
     assert!(!r620_resized_control(0x2080_a613));
 }
 
+/// The controls NVML 620 sends at a size the 580 table does not have and stock checks exactly
+/// (the 620 NVOC export tables): REMAPPED_BANKS 8208, NVLINK_GET_PLATFORM_INFO 40,
+/// GET_GPU_FABRIC_PROBE_INFO 320. The R580 ABI keeps 16 / 39 / 56.
+#[test]
+fn r620_grown_controls_are_checked_at_their_620_size() {
+    let mut server = Server::<4, 16>::new();
+    server.set_client_abi(super::client::ClientAbi::R620);
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let root = client(&mut server, &mut objects);
+    let plan = |server: &Server<4, 16>, cmd: u32, size: u32| {
+        server.control_plan(&CALLER, &legacy(root, root, cmd, size))
+    };
+    for (cmd, size, old) in [
+        (0x2080_1361, 8208, 16),
+        (0x2080_3083, 40, 39),
+        (0x2080_01a3, 320, 56),
+    ] {
+        assert_eq!(r620_control_size(cmd), Some(size));
+        assert_eq!(plan(&server, cmd, size), ControlPlan::Copy(size as usize));
+        assert_eq!(
+            plan(&server, cmd, old),
+            ControlPlan::Done(status::INVALID_ARGUMENT)
+        );
+        server.set_client_abi(super::client::ClientAbi::R580);
+        assert_eq!(plan(&server, cmd, old), ControlPlan::Copy(old as usize));
+        assert_eq!(
+            plan(&server, cmd, size),
+            ControlPlan::Done(status::INVALID_ARGUMENT)
+        );
+        server.set_client_abi(super::client::ClientAbi::R620);
+    }
+    assert_eq!(r620_control_size(0x0073_010c), None);
+}
+
 /// `RmGssLegacyRpcCmd` (rmapi_gss_legacy_control.c:57-95): with the R620 ABI a command with bit
 /// 15 set is checked for privilege, pointer/size and the copy limit only; the 580 table's sizes
 /// do not apply. The R580 ABI (GV100, GA10x) keeps the table.
