@@ -1021,18 +1021,14 @@ pub(crate) fn ga10x_gpu(gpu: u32) -> bool {
     ga10x::is_ga10x(gpu)
 }
 
-/// A leaf PTE for a GA10x GPU: the Volta kinds UVM uses mapped to Ampere's (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06,
-/// SMSKED_MESSAGE 0xca -> 0x0f; NVIDIA's Ampere `dev_mmu.h`).
+/// A leaf PTE for a GPU a GSP-client layer runs (a GA10x on GSP-RM 580, or the R620 Ada session; Turing+ either way):
+/// the Volta kinds UVM uses mapped to Turing's (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06, SMSKED_MESSAGE 0xca ->
+/// 0x0f; `gsp_client::turing_pte_kind`). Other GPUs keep theirs.
 pub(crate) fn ga10x_kind(gpu: u32, pte: u64) -> u64 {
-    if pte & 1 == 0 || !ga10x_gpu(gpu) {
+    if !crate::gsp_client::is_gsp_client(gpu) {
         return pte;
     }
-    let kind = match (pte >> 56) & 0xff {
-        0xfe => 0x06,
-        0xca => 0x0f,
-        k => k,
-    };
-    (pte & !(0xffu64 << 56)) | (kind << 56)
+    nv_rs_core::gpu::gsp_client::turing_pte_kind(pte)
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.

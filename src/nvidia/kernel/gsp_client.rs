@@ -16,14 +16,15 @@
 //!
 //! The R620 runtime runs one GPU; its layer instance is published here with the GA10x slot protocol (reserved, filled,
 //! then marked active with release ordering) and read under the RM API node's lock, which the runtime stop also takes
-//! before it frees the instance. This file also answers, for the RM API node, the questions that depend on it: the
-//! BAR1 window, the kernel-side video memory.
+//! before it frees the instance. This file also answers, for the RM API and UVM nodes, the questions that depend on
+//! it: which GPUs are GSP clients (Turing+ PTE kinds, TLB invalidates), the BAR1 window, the kernel-side video memory.
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use crate::ga10x::{self, Ga10xGpu};
 use crate::ga10x_gsp::{self, PciInfo, EBUSY, ENODEV};
+use crate::ga10x_mem::MemOp;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gsp_client::{self as client, mmu_v2_pde_target};
 
@@ -184,6 +185,12 @@ fn r620_any() -> Option<&'static mut Ga10xGpu> {
     r620_get(R620.gpu_id.load(Ordering::Relaxed))
 }
 
+/// Any GPU a GSP-client layer runs: GA10x on GSP-RM 580, and the R620 Ada session. These are Turing+ GPUs: their PTE
+/// kinds and TLB invalidates follow Turing (`gsp_client::turing_pte_kind`, `vf_tlb_invalidate`).
+pub(crate) fn is_gsp_client(gpu_id: u32) -> bool {
+    ga10x::is_ga10x(gpu_id) || r620_gpu(gpu_id)
+}
+
 /// The BAR1 window of an R620 GPU: `Some(bytes of video memory from 0 that BAR1 maps 1:1)`, 0 when there is none.
 /// `None`: not the R620 GPU.
 pub(crate) fn r620_bar1_window(gpu_id: u32) -> Option<u64> {
@@ -191,6 +198,31 @@ pub(crate) fn r620_bar1_window(gpu_id: u32) -> Option<u64> {
         return None;
     }
     Some(r620_get(gpu_id).map_or(0, |g| g.mem.bar1_mapped))
+}
+
+/// TLB invalidate of every PDB of the R620 GPU `gpu_id`, after page-table changes (`kgmmuInvalidateTlb_GM107` with no
+/// root, committed as `kgmmuCommitTlbInvalidate_TU102`). `None`: not the R620 GPU; `Some(false)`: it failed.
+pub(crate) fn r620_flush_tlb(gpu_id: u32) -> Option<bool> {
+    if !r620_gpu(gpu_id) {
+        return None;
+    }
+    let pci = R620.pci.load(Ordering::Relaxed);
+    // stateless: needs no layer, only the worker (or, on the worker, the register lock it holds)
+    let r = match crate::gsp_bringup::r620_mem_op(pci, MemOp::TlbInvalidate(0)) {
+        Some(r) => r.map(|_| ()),
+        None => crate::ga10x_mem::tlb_invalidate(ga10x_gsp::Regs(pci), 0),
+    };
+    if let Err(e) = r {
+        ga10x_gsp::error(
+            pci,
+            b"R620 TLB invalidate failed (error)\0",
+            e as u64,
+            0,
+            0,
+            0,
+        );
+    }
+    Some(r.is_ok())
 }
 
 /// The part of the R620 heap clients allocate from (`0x40`), once the layer split its kernel-side memory off the top.

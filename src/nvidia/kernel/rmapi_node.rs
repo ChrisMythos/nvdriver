@@ -1075,6 +1075,10 @@ pub(crate) unsafe fn flush_gpu_tlb(gpu_id: u32, pdb_phys: u64) {
         if crate::gsp_route::ga10x_flush(gpu_id).is_some() {
             return;
         }
+        // the R620 Ada GPU: the VF MMU invalidate of every PDB, on its runtime worker
+        if crate::gsp_client::r620_flush_tlb(gpu_id).is_some() {
+            return;
+        }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).flush_gpu_tlb(gpu_id, pdb_phys);
     }
 }
