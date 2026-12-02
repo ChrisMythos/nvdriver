@@ -1211,14 +1211,15 @@ fn keep_channel_video(node: &mut Node, g: &Ga10xGpu, client: u32) {
             return;
         }
         // one kept copy per range: the USERD of a workload's channels often share one object, and a client whose
-        // free failed again must not take a slot per reference each time
+        // free failed again must not take a slot per reference each time. A range is one GPU's: the same offset on
+        // another GPU is other memory.
         if node
             .classes
             .memory
             .objects
             .iter()
             .flatten()
-            .any(|o| o.client == 0 && o.duped && o.backing == m.backing)
+            .any(|o| o.client == 0 && o.duped && o.gpu == m.gpu && o.backing == m.backing)
         {
             return;
         }
