@@ -71,6 +71,10 @@ bool nv_rs_runtime_engines(void) { return runtime_engines; }
 static bool experimental_r620_ada;
 module_param(experimental_r620_ada, bool, 0400);
 MODULE_PARM_DESC(experimental_r620_ada, "Opt in to the Ada R620 GSP startup and shutdown experiment");
+static bool r620_usermode_legacy;
+module_param(r620_usermode_legacy, bool, 0444);
+MODULE_PARM_DESC(r620_usermode_legacy, "Ada on GSP-RM 620: map the usermode (doorbell) window at BAR0 0x810000 (NV_USERMODE) instead of the VF registers at 0xbb0000 NVIDIA's driver maps (default: 0)");
+bool nv_rs_r620_usermode_legacy(void) { return r620_usermode_legacy; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");

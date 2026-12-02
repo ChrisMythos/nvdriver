@@ -2732,7 +2732,30 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         architecture == 0x170 && implementation >= 2
     }
+    /// An Ada GPU run by GSP-RM 620 (its R620 identity was copied at open).
+    pub fn is_r620_ada(&self) -> bool {
+        self.r620_identity.boot42.is_some()
+    }
+    /// The BAR0 offset of the usermode (doorbell) window: `NV_USERMODE` (0x810000) from Volta on, except on an Ada GPU
+    /// of the GSP-RM 620 session, where CPU-RM maps the VF registers so the doorbell reaches GSP-RM
+    /// (`gpuGetRegBaseOffset_TU102` NV_REG_BASE_USERMODE = `NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET` 0xb80000 +
+    /// `NV_VIRTUAL_FUNCTION` 0x30000, kern_gpu_tu102.c:99-106 and 283-299; `kfifoConstructUsermodeMemdescs_TU102`,
+    /// kernel_fifo_tu102.c:1296-1319), unless the module asked for the legacy window.
+    pub fn usermode_base(&self) -> u64 {
+        if self.is_r620_ada() && !self.r620_identity.usermode_legacy {
+            R620_USERMODE_BASE
+        } else {
+            LEGACY_USERMODE_BASE
+        }
+    }
 }
+
+/// `NV_USERMODE` (dev_usermode.h, NVC361 0x810000).
+pub const LEGACY_USERMODE_BASE: u64 = 0x81_0000;
+/// The usermode window of an Ada GPU on GSP-RM 620 (`GPU_GET_VREG_OFFSET(DRF_BASE(NV_VIRTUAL_FUNCTION))`).
+pub const R620_USERMODE_BASE: u64 = 0xbb_0000;
+/// `DRF_SIZE(NVC361)`.
+pub const USERMODE_BYTES: u64 = 0x1_0000;
 
 /// System-wide inputs of the commands above.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5023,7 +5046,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             memory::CLASS_USER_SHARED_DATA => self.user_shared_data(object),
             memory::CLASS_OS_DESCRIPTOR => self.os_descriptor_memory(object, params, scope),
             memory::CLASS_USERMODE | 0xc461 => {
-                self.register_window(object, 0x81_0000, 0x1_0000, true)
+                let base = self
+                    .device_above(object)
+                    .and_then(|d| self.gpus.facts_mut(d.gpu_id).map(|f| f.usermode_base()))
+                    .unwrap_or(LEGACY_USERMODE_BASE);
+                self.register_window(object, base, USERMODE_BYTES, true)
             }
             memory::CLASS_SUBDEVICE_MASTER => self.register_window(object, 0, 0x1000, false),
             channel::CLASS_GROUP => self.channel_group(object, params, scope),

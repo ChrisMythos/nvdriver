@@ -35,6 +35,7 @@ bool nv_rs_unlock_ada_tensor(void);
 bool nv_rs_dyn_bar1_p2p(void);
 bool nv_rs_disable_ecc(void);
 bool nv_rs_unpriv_profiling(void);
+bool nv_rs_r620_usermode_legacy(void);
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 void nv_rs_runtime_park(struct nv_rs_pci *pci);

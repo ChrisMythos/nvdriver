@@ -3663,3 +3663,48 @@ fn compare_original_channel() {
          rmapi-implementation-notes.md 11.8"
     );
 }
+
+/// The usermode (doorbell) window: BAR0 0x810000 (`NV_USERMODE`), except on an Ada GPU of the GSP-RM 620 session,
+/// where CPU-RM maps the VF registers at 0xb80000 + 0x30000 (`gpuGetRegBaseOffset_TU102`, kern_gpu_tu102.c:283-299);
+/// the module's fallback restores 0x810000 there.
+#[test]
+fn usermode_window_base_follows_the_gpu() {
+    let window = |world: &World, handle: u32| match world
+        .node
+        .classes
+        .memory
+        .find(world.client, handle)
+        .map(|m| m.backing)
+    {
+        Some(Backing::Register {
+            offset,
+            bytes,
+            write_only,
+        }) => Some((offset, bytes, write_only)),
+        _ => None,
+    };
+    let mut world = World::new();
+    assert_eq!(world.alloc(SUBDEVICE, 0x5c00_0040, 0xc461, &[]).0, 0);
+    assert_eq!(
+        window(&world, 0x5c00_0040),
+        Some((0x81_0000, 0x1_0000, true))
+    );
+    world.node.gpus.facts_mut(GPU).unwrap().r620_identity.boot42 = Some(0x1920_0000);
+    assert_eq!(world.alloc(SUBDEVICE, 0x5c00_0041, 0xc461, &[]).0, 0);
+    assert_eq!(
+        window(&world, 0x5c00_0041),
+        Some((0xbb_0000, 0x1_0000, true))
+    );
+    world
+        .node
+        .gpus
+        .facts_mut(GPU)
+        .unwrap()
+        .r620_identity
+        .usermode_legacy = true;
+    assert_eq!(world.alloc(SUBDEVICE, 0x5c00_0042, 0xc461, &[]).0, 0);
+    assert_eq!(
+        window(&world, 0x5c00_0042),
+        Some((0x81_0000, 0x1_0000, true))
+    );
+}

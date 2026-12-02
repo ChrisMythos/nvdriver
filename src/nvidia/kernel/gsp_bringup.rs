@@ -225,6 +225,8 @@ unsafe extern "C" {
     fn nv_rs_dyn_bar1_p2p() -> bool;
     fn nv_rs_unpriv_profiling() -> bool;
     fn nv_rs_disable_ecc() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_r620_usermode_legacy() -> bool;
 }
 
 #[inline]
@@ -765,6 +767,11 @@ pub(crate) fn copy_r620_gpu_identity(pci: *mut c_void, gpu_id: u32, out: &mut R6
     if owner.stop_phase == AdaStopPhase::Running {
         out.copy_from(&owner.identity);
         out.boot42 = Some(boot.boot42);
+        // the module's fallback for the usermode (doorbell) window (`GpuFacts::usermode_base`)
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            out.usermode_legacy = unsafe { nv_rs_r620_usermode_legacy() };
+        }
     }
 }
 

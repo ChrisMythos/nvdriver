@@ -476,6 +476,9 @@ pub struct R620GpuIdentity {
     /// the top of it for instance blocks, page tables and context buffers. `None` until the
     /// layer made that split; the whole heap is then the clients'.
     pub client_heap: Option<(u64, u64)>,
+    /// The usermode (doorbell) window at BAR0 0x810000 (`NV_USERMODE`) instead of the VF registers stock maps
+    /// (0xbb0000): the module's fallback, set when the identity is copied.
+    pub usermode_legacy: bool,
 }
 
 impl R620GpuIdentity {
@@ -487,6 +490,7 @@ impl R620GpuIdentity {
             chip_sub_revision: None,
             fb_heap: None,
             client_heap: None,
+            usermode_legacy: false,
         }
     }
 
@@ -515,6 +519,7 @@ impl R620GpuIdentity {
         self.chip_sub_revision = source.chip_sub_revision;
         self.fb_heap = source.fb_heap;
         self.client_heap = source.client_heap;
+        self.usermode_legacy = source.usermode_legacy;
     }
 
     pub fn clear(&mut self) {
@@ -523,6 +528,7 @@ impl R620GpuIdentity {
         self.chip_sub_revision = None;
         self.fb_heap = None;
         self.client_heap = None;
+        self.usermode_legacy = false;
     }
 
     pub fn gid(&self) -> Option<[u8; 16]> {
