@@ -1511,6 +1511,8 @@ fn report_r620_status_queue(
 #[cfg(not(nv_rs_edu_guest))]
 const RM_STATUS_NOT_SUPPORTED: u32 = 0x56;
 const RM_STATUS_INVALID_STATE: u32 = 0x40;
+#[cfg(not(nv_rs_edu_guest))]
+const RM_STATUS_NO_MEMORY: u32 = 0x51;
 /// Roots, devices, subdevices, VA spaces and every forwarded allocation (video memory included). When full, the
 /// oldest client's records are dropped, so its frees no longer reach GSP-RM: 256 entries overflowed with about 15
 /// video allocations per CUDA context; 2048 hold over 100 contexts.
@@ -2258,10 +2260,29 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                         let size = rd_u64_le(params, 64);
                         let offset = rd_u64_le(params, 80);
                         let kind = rd_u32_le(params, 32) as u8;
-                        unsafe {
+                        let registered = unsafe {
                             crate::rmapi_node::register_forwarded_video(
                                 client, parent, object, offset, size, kind,
-                            );
+                            )
+                        };
+                        // Frames nvdriver does not track (no node, unknown parent, table full) must not be handed out:
+                        // the allocation is undone in GSP-RM and fails. If that free fails, the mirror record stays
+                        // so the client's free or the client teardown can still reach GSP-RM.
+                        if !registered {
+                            let free = RmRequest {
+                                kind: RM_REQ_FREE,
+                                client,
+                                parent: 0,
+                                object,
+                                class_or_cmd: 0,
+                                params: ptr::null_mut(),
+                                params_len: 0,
+                                status: 0,
+                            };
+                            if rm_request(state, free) == Ok(0) {
+                                state.forget(client, object);
+                            }
+                            wr_u32_le(top, status_off, RM_STATUS_NO_MEMORY);
                         }
                     }
                 }
