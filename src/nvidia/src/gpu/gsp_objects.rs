@@ -674,6 +674,48 @@ pub fn grce_partner(engines: &[DeviceInfoEngine], gr: u32, runqueue: u32) -> Opt
     Some(first.rm_engine_type)
 }
 
+/// `RM_ENGINE_TYPE_IS_GR` (gpu_engine_type.h:164-165, GR0..GR7 = 1..8); `NV2080_ENGINE_TYPE_IS_GR`
+/// (cl2080_notification.h:288-296, 423) uses the same numbers.
+pub const fn is_gr_engine(rm_engine_type: u32) -> bool {
+    rm_engine_type >= 0x01 && rm_engine_type <= 0x08
+}
+
+/// `ceIsCeGrce` (kernel_ce_shared.c:38-136) on a GPU without a GRCE mask register: AD102's
+/// `kceGetGrceMaskReg` is the NOT_SUPPORTED stub (g_kernel_ce_nvoc.c:862-871,
+/// g_kernel_ce_nvoc.h:1110-1112), so stock asks `kfifoGetEnginePartnerList_GM107`
+/// (g_kernel_fifo_nvoc.c:663-671; kernel_fifo_gm107.c:940-1038) for the partners of `ce` at
+/// runqueue 0 (the zeroed params, kernel_ce_shared.c:40, 85-89): the engines on `ce`'s runlist
+/// whose PBDMA list contains `ce`'s first PBDMA, other than `ce`. `ce` is a GRCE iff a partner is
+/// a GR engine (kernel_ce_shared.c:126-133). When that lookup fails (`ce` missing from the table
+/// or without a PBDMA, kernel_fifo_gm107.c:963-981) stock falls back to every engine of the
+/// engine table except `ce` (kernel_ce_shared.c:90-124), which is a GRCE answer whenever a GR
+/// engine exists. Stock lists only engines with classes (kernel_fifo_gm107.c:994-1001); a GR
+/// engine always has some, so the device info table stands in for both lists. Not a copy engine:
+/// false (kernel_ce_shared.c:46).
+pub fn ce_is_grce(engines: &[DeviceInfoEngine], ce: u32) -> bool {
+    if !is_copy_engine(ce) {
+        return false;
+    }
+    let src = engines
+        .iter()
+        .find(|e| e.rm_engine_type == ce)
+        .filter(|e| e.num_pbdmas >= 1);
+    match src {
+        Some(src) => {
+            let pbdma = src.pbdma[0];
+            engines.iter().any(|e| {
+                e.rm_engine_type != ce
+                    && is_gr_engine(e.rm_engine_type)
+                    && e.runlist == src.runlist
+                    && e.pbdma[..(e.num_pbdmas.min(2) as usize)].contains(&pbdma)
+            })
+        }
+        None => engines
+            .iter()
+            .any(|e| e.rm_engine_type != ce && is_gr_engine(e.rm_engine_type)),
+    }
+}
+
 // ---- events ----
 
 /// `NV01_EVENT_CLIENT_RM` (nvos.h:445): set on the notify index of an event CPU-RM forwards

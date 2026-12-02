@@ -400,6 +400,11 @@ fn device_info_620_entries_and_grce_partners() {
     assert_eq!(grce_partner(&engines, ENGINE_GR0, 0), Some(9));
     assert_eq!(grce_partner(&engines, ENGINE_GR0, 1), Some(0xa));
     assert_eq!(grce_partner(&engines, ENGINE_GR0, 2), None);
+    // ceIsCeGrce's partner-list rule: the two GR partners are GRCEs, the CEs on their own runlists
+    // are not (the scrubber takes the first of those, ce_utils::select_scrub_ce)
+    assert!(ce_is_grce(&engines, 9) && ce_is_grce(&engines, 0xa));
+    assert!(!ce_is_grce(&engines, 0xb) && !ce_is_grce(&engines, 0xc));
+    assert!(is_gr_engine(ENGINE_GR0) && !is_gr_engine(9) && !is_gr_engine(0));
     assert_eq!(
         grce_partner(&engines, 0xb, 0),
         None,
