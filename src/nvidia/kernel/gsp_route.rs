@@ -143,7 +143,11 @@ const EMPTY: Mirror = Mirror {
     class: 0,
     lazy: false,
 };
-const MAX_MIRRORS: usize = 1024;
+// One CUDA context makes about 86 GSP-RM objects (3 TSGs, 3 context shares, 32 channels, 16 compute and 32 copy
+// objects; RTX 4090, libcuda 620.73.04), so 1024 entries capped a process at about 11 contexts and
+// cuda_dynamic_scale_stress (24 at once) failed with NO_MEMORY. Stock RM has no such limit; 8192 entries (about
+// 40 bytes each) allow about 95 contexts on the R620 GPU.
+const MAX_MIRRORS: usize = 8192;
 static mut MIRRORS: [Mirror; MAX_MIRRORS] = [EMPTY; MAX_MIRRORS];
 
 fn table() -> &'static mut [Mirror; MAX_MIRRORS] {

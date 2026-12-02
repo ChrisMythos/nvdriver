@@ -1100,8 +1100,11 @@ fn report_r620_status_queue(
 #[cfg(not(nv_rs_edu_guest))]
 const RM_STATUS_NOT_SUPPORTED: u32 = 0x56;
 const RM_STATUS_INVALID_STATE: u32 = 0x40;
+/// Roots, devices, subdevices, VA spaces and every forwarded allocation (video memory included). When full, the
+/// oldest client's records are dropped, so its frees no longer reach GSP-RM: 256 entries overflowed with about 15
+/// video allocations per CUDA context; 2048 hold over 100 contexts.
 #[cfg(not(nv_rs_edu_guest))]
-const RM_MIRROR_MAX: usize = 256;
+const RM_MIRROR_MAX: usize = 2048;
 #[cfg(not(nv_rs_edu_guest))]
 const RM_MIRROR_PARAMS: usize = 192;
 #[cfg(not(nv_rs_edu_guest))]
