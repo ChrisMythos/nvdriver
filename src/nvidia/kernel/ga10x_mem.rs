@@ -19,6 +19,8 @@
 //! The same layer serves the R620 Ada session (`gsp_client.rs`): there the runtime worker owns the GPU's registers
 //! between requests, so the PRAMIN window and the TLB invalidate (`Ga10xMem::r620`) run on that worker, under the
 //! register lock it holds while it serves one (`gsp_bringup::r620_mem_op`). The bookkeeping stays with the caller.
+//! Its zero fills of the kernel-side area go through a write-combined BAR1 mapping of the area once the BAR1 window
+//! covers it ([`fb_zero`]), as stock CPU-RM writes video memory from the CPU through a write-combined BAR.
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
@@ -31,11 +33,22 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_bar1_int_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
+    fn nv_rs_pci_bar1_int_unmap(pci: *mut c_void);
+    fn nv_rs_pci_bar1_int_zero(pci: *mut c_void, offset: u64, bytes: u64, bar0_flush: u64) -> i32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
 }
 
 const PBUS_BAR0_WINDOW: u32 = 0x1700;
 const PRAMIN: u32 = 0x70_0000;
+/// `nv_rs_pci_bar1_int_zero`: the range is not in the write-combined BAR1 mapping (nothing was written).
+const ENOENT: i32 = -2;
+/// Fills from this size on go through BAR1 ([`Ga10xMem::bar1_zero`]); smaller ones (instance blocks, page
+/// directories, USERD) stay on the PRAMIN window.
+const BAR1_ZERO_MIN: u64 = 0x1_0000;
+/// The most one call writes through BAR1: bounds how long it holds the PCI adapter's access mutex, as the PRAMIN path's
+/// 1 MiB pieces do.
+const BAR1_ZERO_PIECE: u64 = 0x40_0000;
 const VF_MMU_INVALIDATE_PDB: u32 = client::VF_MMU_INVALIDATE_PDB;
 const VF_MMU_INVALIDATE_UPDB: u32 = client::VF_MMU_INVALIDATE_UPPER_PDB;
 const VF_MMU_INVALIDATE: u32 = client::VF_MMU_INVALIDATE;
@@ -73,6 +86,9 @@ pub(crate) struct Ga10xMem {
     pub int_peak: u64,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
+    /// The kernel-side area [int_floor, int_top) is mapped write-combined through BAR1 (R620 only:
+    /// [`Self::map_kernel_area_wc`]); its zero fills go that way ([`fb_zero`]).
+    pub bar1_wc: bool,
     /// The R620 Ada session's memory side (`gsp_client.rs`): the register primitives below go to the runtime worker
     /// unless the caller is that worker. False (all-zero) on a GA10x.
     pub r620: bool,
@@ -138,7 +154,7 @@ pub(crate) fn fb_wr64(regs: Regs, fb: u64, v: u64) {
     regs.wr(a + 4, (v >> 32) as u32);
 }
 
-/// `bytes` (4-byte multiple) of `v` from `fb`.
+/// `bytes` (4-byte multiple) of `v` from `fb` through the PRAMIN window.
 #[inline(never)]
 pub(crate) fn fb_fill(regs: Regs, mut fb: u64, v: u32, mut bytes: u64) -> Result<(), i32> {
     while bytes > 0 {
@@ -150,6 +166,30 @@ pub(crate) fn fb_fill(regs: Regs, mut fb: u64, v: u32, mut bytes: u64) -> Result
         }
         fb += n;
         bytes -= n;
+    }
+    Ok(())
+}
+
+/// `bytes` (4-byte multiple) of zeros from `fb` through the kernel-side area's write-combined BAR1 mapping
+/// (`nv_rs_pci_bar1_int_zero`; the 1:1 window makes the BAR1 offset the FB offset), in pieces that each end with the
+/// write-combine flush and a read back through BAR1, after a PRAMIN read that flushes earlier window writes. That is
+/// how stock CPU-RM sets video memory from the CPU (`memmgrMemSet` with `TRANSFER_TYPE_PROCESSOR`, mem_utils.c:714-720,
+/// through the write-combined BAR mapping, kern_bus_gm107.c:1550-1554; flushed by `osFlushCpuWriteCombineBuffer` and
+/// `kbusFlushSingle_GV100`'s read-to-flush, kern_bus_gm107.c:2778-2784, kern_bus_gv100.c:246-249 and :261-272). What
+/// the mapping does not cover goes through the PRAMIN window ([`fb_fill`]). Run where [`fb_fill`] runs: the PRAMIN
+/// read needs the window the register lock keeps.
+#[inline(never)]
+pub(crate) fn fb_zero(regs: Regs, mut fb: u64, mut bytes: u64) -> Result<(), i32> {
+    while bytes > 0 {
+        let n = bytes.min(BAR1_ZERO_PIECE);
+        match unsafe { nv_rs_pci_bar1_int_zero(regs.0, fb, n, u64::from(PRAMIN)) } {
+            0 => {
+                fb += n;
+                bytes -= n;
+            }
+            ENOENT => return fb_fill(regs, fb, 0, bytes),
+            e => return Err(e),
+        }
     }
     Ok(())
 }
@@ -197,10 +237,13 @@ pub(crate) enum MemOp {
     Wr32(u64, u32),
     Rd64(u64),
     Wr64(u64, u64),
+    /// `bar1`: zeros the caller found inside the write-combined BAR1 mapping ([`Ga10xMem::bar1_zero`], [`fb_zero`]);
+    /// otherwise the PRAMIN window ([`fb_fill`]).
     Fill {
         fb: u64,
         value: u32,
         bytes: u64,
+        bar1: bool,
     },
     /// The page directory (0: every one) and what the page-table change did.
     TlbInvalidate(u64, PteUpdate),
@@ -227,7 +270,15 @@ impl MemOp {
                 fb_wr64(regs, fb, v);
                 Ok(0)
             }
-            Self::Fill { fb, value, bytes } => fb_fill(regs, fb, value, bytes).map(|()| 0),
+            Self::Fill {
+                fb,
+                value: 0,
+                bytes,
+                bar1: true,
+            } => fb_zero(regs, fb, bytes).map(|()| 0),
+            Self::Fill {
+                fb, value, bytes, ..
+            } => fb_fill(regs, fb, value, bytes).map(|()| 0),
             Self::TlbInvalidate(pdb, update) => tlb_invalidate(regs, pdb, update).map(|()| 0),
         }
     }
@@ -261,7 +312,10 @@ impl Ga10xMem {
         Ok(())
     }
 
+    /// The memory side ends: the write-combined BAR1 mapping goes first (before the window under it can), then the
+    /// allocator.
     pub fn fini(&mut self) {
+        self.unmap_kernel_area_wc();
         if !self.map.is_null() {
             crate::ga10x_gsp::free(self.map.cast());
             self.map = core::ptr::null_mut();
@@ -341,17 +395,65 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// `bytes` (4-byte multiple) of `v` from `fb`.
+    /// `bytes` (4-byte multiple) of `v` from `fb`. Complete when it returns (written and flushed): callers write the
+    /// same pages through the PRAMIN window next.
     #[inline(never)]
     pub fn fill(&self, fb: u64, v: u32, bytes: u64) -> Result<(), i32> {
-        if let Some(r) = self.remote(MemOp::Fill {
+        let op = MemOp::Fill {
             fb,
             value: v,
             bytes,
-        }) {
+            bar1: self.bar1_zero(fb, v, bytes),
+        };
+        if let Some(r) = self.remote(op) {
             return r.map(|_| ());
         }
-        fb_fill(self.regs, fb, v, bytes)
+        op.run(self.regs).map(|_| ())
+    }
+
+    /// Whether a fill goes through the write-combined BAR1 mapping ([`fb_zero`]): zeros of at least
+    /// [`BAR1_ZERO_MIN`] bytes, all inside both the mapped kernel-side area and the BAR1 window. An R620 session
+    /// only (it alone maps the area); every other fill keeps the PRAMIN window, as does each fill before the mapping
+    /// exists (the BAR1 window's own tables).
+    fn bar1_zero(&self, fb: u64, v: u32, bytes: u64) -> bool {
+        self.r620
+            && self.bar1_wc
+            && v == 0
+            && bytes >= BAR1_ZERO_MIN
+            && fb >= self.int_floor
+            && fb
+                .checked_add(bytes)
+                .is_some_and(|end| end <= self.int_top && end <= self.bar1_mapped)
+    }
+
+    /// Maps the kernel-side area [int_floor, int_top) through BAR1 write-combined for its zero fills ([`fb_zero`]).
+    /// Only once the BAR1 window maps all of it (`bar1_identity`: BAR1 offset = FB offset), and only for an R620
+    /// session. Clients never get a mapping of the area (`rmapi_memory.rs` `map_video`), so the write-combined range
+    /// is the kernel's alone. Undone by [`Self::fini`].
+    #[inline(never)]
+    pub fn map_kernel_area_wc(&mut self) -> Result<(), i32> {
+        if !self.r620
+            || self.bar1_wc
+            || self.int_floor >= self.int_top
+            || self.int_top > self.bar1_mapped
+        {
+            return Err(EINVAL);
+        }
+        let bytes = self.int_top - self.int_floor;
+        match unsafe { nv_rs_pci_bar1_int_map(self.regs.0, self.int_floor, bytes) } {
+            0 => {
+                self.bar1_wc = true;
+                Ok(())
+            }
+            e => Err(e),
+        }
+    }
+
+    fn unmap_kernel_area_wc(&mut self) {
+        if self.bar1_wc {
+            unsafe { nv_rs_pci_bar1_int_unmap(self.regs.0) };
+            self.bar1_wc = false;
+        }
     }
 
     // ---- kernel-side video memory: 4 KiB pages, first fit ----

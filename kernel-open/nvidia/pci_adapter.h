@@ -57,6 +57,11 @@ int nv_rs_pci_bar1_map(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 void nv_rs_pci_bar1_unmap(struct nv_rs_pci *pci);
 int nv_rs_pci_bar1_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_bar1_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
+/* A persistent write-combined BAR1 range of its own (not the bar1 slot above),
+ * for zeroing video memory: the caller flushes the PRAMIN window at bar0_flush. */
+int nv_rs_pci_bar1_int_map(struct nv_rs_pci *pci, u64 offset, u64 bytes);
+void nv_rs_pci_bar1_int_unmap(struct nv_rs_pci *pci);
+int nv_rs_pci_bar1_int_zero(struct nv_rs_pci *pci, u64 offset, u64 bytes, u64 bar0_flush);
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
 int nv_rs_pci_bar0_fill32(struct nv_rs_pci *pci, u64 offset, u32 value, u32 count);

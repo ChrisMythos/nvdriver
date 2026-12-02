@@ -32,6 +32,11 @@ struct nv_rs_pci {
     resource_size_t bar2_length;
     void __iomem *bar1;
     resource_size_t bar1_length;
+    /* The GSP-client layer's kernel-side video memory through BAR1, write-combined
+     * (nv_rs_pci_bar1_int_map); separate from the single-use bar1 slot above. */
+    void __iomem *bar1_int;
+    u64 bar1_int_offset;
+    u64 bar1_int_length;
     struct mutex access;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
@@ -50,6 +55,7 @@ static void nv_rs_pci_release(struct kref *ref)
     pci_clear_master(p->pdev);
     if (p->bar2) pci_iounmap(p->pdev, p->bar2);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
+    if (p->bar1_int) pci_iounmap(p->pdev, p->bar1_int);
     pci_iounmap(p->pdev, p->bar0);
     pci_release_region(p->pdev, 0);
     pci_disable_device(p->pdev);
@@ -622,6 +628,95 @@ int nv_rs_pci_bar1_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 int nv_rs_pci_bar1_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_bar1_access(p, offset, &value, true);
+}
+/* The GSP-client layer's kernel-side video memory through BAR1: `bytes` of the
+ * BAR1 aperture from `offset`, mapped write-combined as stock CPU-RM maps the BAR
+ * it writes video memory through (osMapPciMemoryKernelOld(..,
+ * NV_MEMORY_WRITECOMBINED), 620.73.04 kern_bus_gm107.c:1550-1554; nv_ioremap_wc,
+ * nv-linux.h:387-399). The caller maps only a range its BAR1 window maps and no
+ * client can map. Its own slot, kept until unmap or the lease drop: the bar1
+ * slot above is the single-use bring-up check's. */
+int nv_rs_pci_bar1_int_map(struct nv_rs_pci *p, u64 offset, u64 bytes)
+{
+    int error = -ENODEV;
+    if (!p || !bytes || ((offset | bytes) & 0xfff)) return -EINVAL;
+#if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
+    return error;
+#else
+    error = 0;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p)) error = -ENODEV;
+    else if (p->bar1_int) error = -EBUSY;
+    else if (!(pci_resource_flags(p->pdev, 1) & IORESOURCE_MEM) ||
+             !pci_resource_start(p->pdev, 1) || pci_resource_len(p->pdev, 1) < bytes ||
+             offset > pci_resource_len(p->pdev, 1) - bytes)
+        error = -ENXIO;
+    else {
+        p->bar1_int = pci_iomap_wc_range(p->pdev, 1, offset, bytes);
+        if (!p->bar1_int) error = -ENOMEM;
+        else {
+            p->bar1_int_offset = offset;
+            p->bar1_int_length = bytes;
+        }
+    }
+    mutex_unlock(&p->access);
+    return error;
+#endif
+}
+void nv_rs_pci_bar1_int_unmap(struct nv_rs_pci *p)
+{
+    if (!p) return;
+    mutex_lock(&p->access);
+    if (p->bar1_int) pci_iounmap(p->pdev, p->bar1_int);
+    p->bar1_int = NULL;
+    p->bar1_int_offset = 0;
+    p->bar1_int_length = 0;
+    mutex_unlock(&p->access);
+}
+/* Zeroes BAR1 [offset, offset + bytes) through the write-combined mapping, as
+ * stock CPU-RM sets video memory from the CPU (memmgrMemSet,
+ * TRANSFER_TYPE_PROCESSOR: portMemSet on the BAR mapping, mem_utils.c:714-720)
+ * and then pushes the writes out: the write-combine buffers drained
+ * (osFlushCpuWriteCombineBuffer: sfence / dsb st, os-interface.c:1279-1288,
+ * which wmb() is on x86-64 and arm64; mb() also keeps the read below behind the
+ * stores), then a read through the same BAR (kbusFlushSingle_GV100's
+ * read-to-flush, kern_bus_gv100.c:246-249; that order after CPU writes through
+ * the WC BAR2 aperture: kern_bus_gm107.c:2778-2784). Before the stores, a BAR0 read at
+ * `bar0_flush` (the caller's PRAMIN window: BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW,
+ * kern_bus_gv100.c:261-272) flushes earlier writes made through that window to
+ * the pages being reused. All of it before returning: the caller may write the
+ * same pages through the PRAMIN window next. -ENOENT: the mapping does not cover
+ * the range, nothing was written. */
+int nv_rs_pci_bar1_int_zero(struct nv_rs_pci *p, u64 offset, u64 bytes, u64 bar0_flush)
+{
+    int error = -ENODEV;
+    if (!p || !bytes || ((offset | bytes | bar0_flush) & 3)) return -EINVAL;
+#if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
+    return error;
+#else
+    error = 0;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || !p->bar0)
+        error = -ENODEV;
+    else if (p->length < 4 || bar0_flush > p->length - 4)
+        error = -ERANGE;
+    else if (!p->bar1_int || offset < p->bar1_int_offset ||
+             offset - p->bar1_int_offset > p->bar1_int_length ||
+             bytes > p->bar1_int_length - (offset - p->bar1_int_offset))
+        error = -ENOENT;
+    else {
+        char __iomem *dst = (char __iomem *)p->bar1_int + (offset - p->bar1_int_offset);
+        (void)readl((char __iomem *)p->bar0 + bar0_flush);
+        memset_io(dst, 0, bytes);
+        wmb();
+        mb();
+        /* all ones: the GPU fell off the bus, the zeros may not have landed */
+        if (readl(dst + bytes - 4) == U32_MAX)
+            error = -EIO;
+    }
+    mutex_unlock(&p->access);
+    return error;
+#endif
 }
 int nv_rs_pci_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 {

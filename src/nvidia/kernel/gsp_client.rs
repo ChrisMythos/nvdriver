@@ -254,6 +254,13 @@ pub(crate) fn r620_tlb_stale(gpu_id: u32) -> bool {
     r620_gpu(gpu_id) && R620_TLB_STALE.load(Ordering::Acquire)
 }
 
+/// The R620 layer's kernel-side video memory `[from, to)` (`Ga10xMem::init`): never a client's to map, its BAR1 range is
+/// the layer's write-combined mapping (`Ga10xMem::map_kernel_area_wc`). `None`: not the R620 GPU, or no layer.
+pub(crate) fn r620_kernel_area(gpu_id: u32) -> Option<(u64, u64)> {
+    let g = r620_get(gpu_id)?;
+    Some((g.mem.int_floor, g.mem.int_top))
+}
+
 /// The part of the R620 heap clients allocate from (`0x40`), once the layer split its kernel-side memory off the top.
 pub(crate) fn r620_client_heap(gpu_id: u32) -> Option<(u64, u64)> {
     let g = r620_get(gpu_id)?;
@@ -430,14 +437,29 @@ fn bar1(g: &mut Ga10xGpu, bar1_root: bool) {
     }
     log_bar1_root(g);
     match g.mem.bar1_identity() {
-        Ok(()) => ga10x_gsp::note(
-            pci,
-            b"R620 BAR1 window: bytes, PD0 tables\0",
-            g.mem.bar1_mapped,
-            pd0,
-            0,
-            0,
-        ),
+        Ok(()) => {
+            ga10x_gsp::note(
+                pci,
+                b"R620 BAR1 window: bytes, PD0 tables\0",
+                g.mem.bar1_mapped,
+                pd0,
+                0,
+                0,
+            );
+            // The kernel-side area through the window, write-combined, for its zero fills (`Ga10xMem::fill`): stock
+            // CPU-RM writes video memory from the CPU through a write-combined BAR (kern_bus_gm107.c:1550-1554,
+            // mem_utils.c:714-720). The window's own tables above were zeroed through PRAMIN; without this mapping
+            // every fill stays there.
+            let wc = g.mem.map_kernel_area_wc();
+            ga10x_gsp::note(
+                pci,
+                b"R620 kernel-side video memory through BAR1 write-combined (from, to, error)\0",
+                g.mem.int_floor,
+                g.mem.int_top,
+                wc.err().unwrap_or(0) as u64,
+                0,
+            );
+        }
         Err(e) => ga10x_gsp::error(pci, b"R620 BAR1 window failed (error)\0", e as u64, 0, 0, 0),
     }
 }
