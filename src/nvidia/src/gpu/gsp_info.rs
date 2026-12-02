@@ -218,7 +218,7 @@ pub struct R620StaticInfo<'a> {
     pub gpu_name: Option<&'a [u8]>,
     pub gpu_gid_sha1: Option<[u8; 16]>,
     /// The CPU-side heap: the largest FB region of the static-info region table that GSP-RM
-    /// reserves nothing in, as `(base, last)` bytes. See [`FbRegionScan`].
+    /// reserves nothing in, as `(base, last)` bytes. See [`fb_heap`].
     pub fb_heap: Option<(u64, u64)>,
     /// The whole NVKV stream [`Self::decode`] validated. The GSP-client facts are decoded from
     /// it on demand ([`Self::client_info`]) so this record stays small: it is returned by value
@@ -424,61 +424,52 @@ const FB_REGION_MAX: u16 = 16;
 /// `memmgrInitFbRegionsHal` on a GSP-RM client (mem_mgr_gsp_client.c, 620.73.04) applied to
 /// the `fbRegionInfoParams` that GSP-RM hands over in its static info: a region with
 /// `reserved != 0` is GSP-RM's (bRsvdRegion); the others form the heap CPU-RM's PMA manages.
-/// This driver keeps one contiguous heap, so it takes the largest such region. Records of a
-/// region arrive together (one SEQ64 run base/limit/reserved at the region's index); a
-/// region is judged when the next region's records start or the table ends, and an absent
-/// `reserved` key reads as 0. The runtime `FB_GET_FB_REGION_INFO` control cannot replace
-/// this: GSP-RM answers it with its own ~29 MiB internal heap.
-#[derive(Default)]
-struct FbRegionScan {
-    index: Option<u16>,
-    base: Option<u64>,
-    limit: Option<u64>,
-    reserved: u64,
-    best: Option<(u64, u64)>,
+/// This driver keeps one contiguous heap, so it takes the largest such region (the lowest
+/// index on a tie). Records of a region usually arrive together (one SEQ64 run
+/// base/limit/reserved at the region's index), but nothing requires it: each region is judged
+/// from all of its records in the whole table (an absent `reserved` key reads as 0, a repeated
+/// key keeps its last value), one scan per region so that no per-region table is needed. The
+/// runtime `FB_GET_FB_REGION_INFO` control cannot replace this: GSP-RM answers it with its own
+/// ~29 MiB internal heap. `input` is a table [`decode_nvkv`] accepts.
+fn fb_heap(input: &[u8]) -> Option<(u64, u64)> {
+    let mut best: Option<(u64, u64)> = None;
+    for region in 0..FB_REGION_MAX {
+        let (mut base, mut limit, mut reserved) = (None, None, 0);
+        decode_nvkv(input, |index, key, value| {
+            if let (true, Value::U64(value)) = (index == region, value) {
+                match key {
+                    SC_FB_REGION_BASE => base = Some(value),
+                    SC_FB_REGION_LIMIT => limit = Some(value),
+                    SC_FB_REGION_RESERVED => reserved = value,
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+        .ok()?;
+        if let (Some(base), Some(last)) = (base, limit)
+            && reserved == 0
+            && base <= last
+            && best.is_none_or(|(best_base, best_last)| last - base > best_last - best_base)
+        {
+            best = Some((base, last));
+        }
+    }
+    best
 }
 
-impl FbRegionScan {
-    fn finish_region(&mut self) {
-        if let (Some(base), Some(last)) = (self.base, self.limit)
-            && self.reserved == 0
-            && base <= last
-            && self
-                .best
-                .is_none_or(|(best_base, best_last)| last - base > best_last - best_base)
-        {
-            self.best = Some((base, last));
-        }
-        self.index = None;
-        self.base = None;
-        self.limit = None;
-        self.reserved = 0;
+/// The checks `decode` makes on a region record: a 64-bit value at a region index.
+fn check_fb_region_record(index: u16, key: u16, value: Value<'_>) -> Result<(), NvStatus> {
+    if !matches!(
+        key,
+        SC_FB_REGION_BASE | SC_FB_REGION_LIMIT | SC_FB_REGION_RESERVED
+    ) {
+        return Ok(());
     }
-
-    fn visit(&mut self, index: u16, key: u16, value: Value<'_>) -> Result<(), NvStatus> {
-        if !matches!(
-            key,
-            SC_FB_REGION_BASE | SC_FB_REGION_LIMIT | SC_FB_REGION_RESERVED
-        ) {
-            return Ok(());
-        }
-        let Value::U64(value) = value else {
-            return Err(INVALID);
-        };
-        if index >= FB_REGION_MAX {
-            return Err(INVALID);
-        }
-        if self.index != Some(index) {
-            self.finish_region();
-            self.index = Some(index);
-        }
-        match key {
-            SC_FB_REGION_BASE => self.base = Some(value),
-            SC_FB_REGION_LIMIT => self.limit = Some(value),
-            _ => self.reserved = value,
-        }
-        Ok(())
+    if !matches!(value, Value::U64(_)) || index >= FB_REGION_MAX {
+        return Err(INVALID);
     }
+    Ok(())
 }
 
 /// GPU identity retained by RM after the GSP_INIT response buffer is reused.
@@ -562,12 +553,11 @@ impl R620GpuIdentity {
 impl<'a> R620StaticInfo<'a> {
     pub fn decode(input: &'a [u8]) -> Result<Self, NvStatus> {
         let mut facts = Self::default();
-        let mut regions = FbRegionScan::default();
         // The client keys are checked here as stock checks them, so a malformed one fails the
         // boot; their values are decoded again by `client_info`.
         let mut client = R620ClientInfo::EMPTY;
         decode_nvkv(input, |index, key, value| {
-            regions.visit(index, key, value)?;
+            check_fb_region_record(index, key, value)?;
             client.visit(index, key, value)?;
             if index == 0 {
                 match (key, value) {
@@ -588,8 +578,7 @@ impl<'a> R620StaticInfo<'a> {
             }
             Ok(())
         })?;
-        regions.finish_region();
-        facts.fb_heap = regions.best;
+        facts.fb_heap = fb_heap(input);
         facts.nvkv = input;
         Ok(facts)
     }
@@ -723,6 +712,39 @@ mod tests {
             *output = word.to_le_bytes();
         }
         assert_eq!(R620StaticInfo::decode(&input).unwrap().fb_heap, None);
+
+        // Records of one region need not be contiguous: region 0's RESERVED record after
+        // region 1's records still takes the larger region 0 out of the choice.
+        let interleaved = [
+            nvkv(2, 2, 0, 0x1011),
+            0x0020_0000,
+            0x5_f47f_ffff,
+            nvkv(2, 2, 1, 0x1011),
+            0x5_ff40_0000,
+            0x5_ff4f_ffff,
+            nvkv(1, 2, 0, 0x1013),
+            0xab_0000,
+        ];
+        let mut input = [0u8; 64];
+        for (word, output) in interleaved.into_iter().zip(input.as_chunks_mut::<8>().0) {
+            *output = word.to_le_bytes();
+        }
+        assert_eq!(
+            R620StaticInfo::decode(&input).unwrap().fb_heap,
+            Some((0x5_ff40_0000, 0x5_ff4f_ffff))
+        );
+        // A later RESERVED = 0 for the same region gives it back (the last value counts).
+        let mut words = [0u64; 10];
+        words[..8].copy_from_slice(&interleaved);
+        words[8..].copy_from_slice(&[nvkv(1, 2, 0, 0x1013), 0]);
+        let mut input = [0u8; 80];
+        for (word, output) in words.into_iter().zip(input.as_chunks_mut::<8>().0) {
+            *output = word.to_le_bytes();
+        }
+        assert_eq!(
+            R620StaticInfo::decode(&input).unwrap().fb_heap,
+            Some((0x0020_0000, 0x5_f47f_ffff))
+        );
 
         // A region key that is not a 64-bit value is malformed.
         let bad = nvkv(0x1000, 0, 0, 0x1011).to_le_bytes();
