@@ -512,8 +512,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                     if let Some((gpu_id, _, _, _)) = prev_hw {
                         if gpu_id != 0 {
                             // a new root: the old translations go (`gvaspaceExternalRootDirCommit`
-                            // invalidates as a PTE_DOWNGRADE, gpu_vaspace.c:2728)
-                            crate::rmapi_node::flush_gpu_tlb(
+                            // invalidates as a PTE_DOWNGRADE, gpu_vaspace.c:2728). Its status is
+                            // ignored there as here: the commit returns the root migration's status
+                            // (620.73.04 gpu_vaspace.c:2728-2747), and failing after RM took the new
+                            // root would make UVM free a page tree the GPU walks. A failed R620
+                            // invalidate marks the GPU's TLBs stale instead, which holds back
+                            // the system memory RM frees until one succeeds (`r620_flush_tlb`).
+                            let _ = crate::rmapi_node::flush_gpu_tlb(
                                 gpu_id,
                                 phys_address,
                                 nv_rs_core::gpu::gsp_client::PteUpdate::Downgrade,
