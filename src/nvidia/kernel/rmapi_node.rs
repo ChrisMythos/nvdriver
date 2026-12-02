@@ -2460,8 +2460,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usi
 static mut DRIVER_VERSION_Z_BUF: [u8; 64] = [0; 64];
 static mut DRIVER_VERSION_Z_LEN: usize = 0;
 
+/// Publishes the `driver_version` override for 0x101's first string copy. Without an override nothing replaces
+/// it: each client ABI keeps its own version text (`client::build_version`).
 unsafe fn publish_driver_version_override(bytes: &[u8]) {
     nv_rs_core::rmapi::client::set_driver_version_override(bytes);
+    if !nv_rs_core::rmapi::client::driver_version_overridden() {
+        unsafe { DRIVER_VERSION_Z_LEN = 0 };
+        return;
+    }
     let mut copy = [0u8; 64];
     let len = nv_rs_core::rmapi::client::copy_driver_version(ClientAbi::R580, &mut copy);
     unsafe {

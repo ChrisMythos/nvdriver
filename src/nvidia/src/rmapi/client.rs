@@ -110,10 +110,31 @@ pub fn set_driver_version_override(version: &[u8]) {
     DRIVER_VERSION_OVERRIDE_LEN.store(len, Ordering::Release);
 }
 
+/// Whether a `driver_version` override is set ([`set_driver_version_override`]).
+pub fn driver_version_overridden() -> bool {
+    DRIVER_VERSION_OVERRIDE_LEN.load(Ordering::Acquire) != 0
+}
+
 pub fn copy_driver_version(abi: ClientAbi, out: &mut [u8; 64]) -> usize {
-    let len = DRIVER_VERSION_OVERRIDE_LEN
-        .load(Ordering::Acquire)
-        .min(MAX_DRIVER_VERSION_LEN);
+    let len = DRIVER_VERSION_OVERRIDE_LEN.load(Ordering::Acquire);
+    driver_version_text(
+        abi,
+        len,
+        |index| DRIVER_VERSION_OVERRIDE[index].load(Ordering::Relaxed),
+        out,
+    )
+}
+
+/// The driver version into `out`, terminated; its length. The override `byte(0..len)` when there
+/// is one (`len != 0`), whatever the client ABI; else the ABI's own version. No global state, so
+/// the rules are testable while other tests read the process-wide override.
+fn driver_version_text(
+    abi: ClientAbi,
+    len: usize,
+    byte: impl Fn(usize) -> u8,
+    out: &mut [u8; 64],
+) -> usize {
+    let len = len.min(MAX_DRIVER_VERSION_LEN);
     if len == 0 {
         match abi {
             ClientAbi::R580 => {
@@ -137,8 +158,8 @@ pub fn copy_driver_version(abi: ClientAbi, out: &mut [u8; 64]) -> usize {
             }
         }
     }
-    for index in 0..len {
-        out[index] = DRIVER_VERSION_OVERRIDE[index].load(Ordering::Relaxed);
+    for (index, slot) in out.iter_mut().enumerate().take(len) {
+        *slot = byte(index);
     }
     out[len] = 0;
     len
@@ -742,14 +763,19 @@ fn put_string(params: &mut [u8], offset: usize, text: &[u8]) {
 /// 0x13e `NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION_V2` (1032 bytes). The original clears
 /// the block before filling the four 256-byte strings and the two changelist numbers.
 pub fn build_version_v2(abi: ClientAbi, params: &mut [u8]) -> NvStatus {
+    let mut driver = [0u8; 64];
+    let driver_len = copy_driver_version(abi, &mut driver);
+    fill_build_version_v2(abi, &driver[..driver_len], params)
+}
+
+/// [`build_version_v2`] with the driver version `driver` (without its terminator).
+fn fill_build_version_v2(abi: ClientAbi, driver: &[u8], params: &mut [u8]) -> NvStatus {
     let identity = abi.build_identity();
     for byte in params.iter_mut() {
         *byte = core::hint::black_box(0);
     }
-    let mut driver = [0u8; 64];
-    let driver_len = copy_driver_version(abi, &mut driver);
     let mut index = 0;
-    while index < driver_len {
+    while index < driver.len() {
         params[index] = core::hint::black_box(driver[index]);
         index += 1;
     }
@@ -1054,16 +1080,37 @@ pub(crate) mod tests {
     }
     #[test]
     fn driver_version_override_is_independent_of_client_abi() {
-        set_driver_version_override(b"555.42.02");
-        for abi in [ClientAbi::R580, ClientAbi::R620] {
+        // Through the helpers, not the process-wide override: every test that builds a version
+        // reply reads that one, and cargo runs the tests in parallel.
+        let version = b"555.42.02";
+        for (abi, own) in [
+            (ClientAbi::R580, &b"580.178.04\0"[..]),
+            (ClientAbi::R620, &b"620.73.04\0"[..]),
+        ] {
             let mut out = [0u8; 64];
-            assert_eq!(copy_driver_version(abi, &mut out), 9);
+            assert_eq!(driver_version_text(abi, 9, |i| version[i], &mut out), 9);
             assert_eq!(&out[..10], b"555.42.02\0");
             let mut params = [0u8; 1032];
-            assert_eq!(build_version_v2(abi, &mut params), status::OK);
+            assert_eq!(
+                fill_build_version_v2(abi, &out[..9], &mut params),
+                status::OK
+            );
             assert_eq!(&params[..10], b"555.42.02\0");
+            // without an override each client ABI reports its own version
+            let mut out = [0xa5u8; 64];
+            assert_eq!(
+                driver_version_text(abi, 0, |_| unreachable!(), &mut out),
+                own.len() - 1
+            );
+            assert_eq!(&out[..own.len()], own);
         }
-        set_driver_version_override(&[]);
+        // an override longer than the field keeps its first 63 bytes
+        let mut out = [0u8; 64];
+        assert_eq!(
+            driver_version_text(ClientAbi::R620, 80, |_| b'9', &mut out),
+            63
+        );
+        assert_eq!(out[63], 0);
     }
     #[test]
     fn share_policy_statuses() {
