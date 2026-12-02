@@ -14,6 +14,7 @@
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/mm.h>
+#include <linux/mmzone.h>
 #include <linux/module.h>
 #include <linux/namei.h>
 #include <linux/mutex.h>
@@ -26,8 +27,10 @@
 #include <asm/set_memory.h>
 #endif
 #include <linux/seq_file.h>
+#include <linux/shrinker.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/vmstat.h>
 #include <linux/workqueue.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
@@ -285,6 +288,9 @@ struct nv_rs_rmapi_alloc {
      * (nv_rs_rmapi_pages_set_uc): user mappings then carry `cache`, and the pages get their cached type back
      * before they are freed or pooled. */
     bool kernel_uc;
+    /* at->flags.pool of nv_alloc_system_pages (nv-vm.c:1001-1006), decided once at allocation: the pages were taken
+     * from, and on free may go back to, the system-memory page pool. */
+    bool pool;
     /* Uses taken by nv_rs_rmapi_os_get_pages (a GSP-RM channel's hold, the RUSD page's
      * own hold), each a reference in the Rust registry and each released by one more
      * nv_rs_rmapi_os_free_pages / nv_rs_rmapi_os_unlock_user_pages. While any is left the
@@ -297,20 +303,17 @@ static unsigned long nv_rs_rmapi_gpu_cache_flushes;
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
 
 /*
- * System memory page pool with client-close trimming (ported from
- * NVreg_SystemMemoryPoolRetainMB).
- *
- * Pooled pages are subtracted from MemAvailable until reclaimed, so on
- * unified-memory systems (where every GPU allocation is system memory) a
- * large pool left behind after a CUDA process exits looks like a leak.
- *   0 (default): return all pooled pages to the OS immediately / on client close.
- *  -1: disable trimming on client close (pool grows for reuse until unload).
- *  >0: retain up to this many MiB across client closes.
+ * Cap on the system-memory page pool (nv_rs_sysmem_pool below). Not a stock parameter: stock keeps its 4 KiB pools on
+ * by default (NVreg_EnableSystemMemoryPools, NV_ENABLE_SYSTEM_MEMORY_POOLS_DEFAULT 0x211, nv-reg.h:1013) and only its
+ * shrinker returns their pages, which count as NR_KERNEL_MISC_RECLAIMABLE so MemAvailable stays right.
+ *  -1 (default): no cap, as stock; the shrinker gives the pages back under memory pressure.
+ *   0: pool off; freed pages go straight back to the kernel (pages already pooled are still used and reclaimed).
+ *  >0: pool at most this many MiB; pages freed beyond it go back to the kernel.
  */
-static int system_memory_pool_retain_mb;
+static int system_memory_pool_retain_mb = -1;
 module_param(system_memory_pool_retain_mb, int, 0644);
 MODULE_PARM_DESC(system_memory_pool_retain_mb,
-                 "MiB of freed system memory pages to retain in pool on client close (0=trim all, -1=disable trim)");
+                 "MiB of freed system memory pages kept for reuse (-1=no cap, reclaimed by the shrinker [default], 0=pool off)");
 module_param_named(NVreg_SystemMemoryPoolRetainMB, system_memory_pool_retain_mb, int, 0644);
 
 /*
@@ -350,9 +353,34 @@ module_param(driver_version, charp, 0444);
 MODULE_PARM_DESC(driver_version,
                  "Reported NVIDIA userspace driver version; independent of rm_api and gsp_abi");
 
-static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
-static LIST_HEAD(nv_rs_sysmem_pool);
-static unsigned long nv_rs_sysmem_pool_pages;
+/* The order-0 system-memory page pool of nv-vm.c (nv_page_pool_t, nv-vm.c:332-349): one per memory node, made at
+ * load (nv_init_page_pools, nv-vm.c:812-836). Freed pages go on `dirty` and a work item clears them onto `clean`;
+ * an allocation takes clean pages first, then dirty ones it clears itself, and gets the rest from the kernel. Pages
+ * are linked through page->lru (order-0 pages this driver owns, never on an LRU). `pages_owned` counts both lists and
+ * the page the work item is clearing, as stock's does; it is what the shrinker reports. */
+#if defined(NV_RS_HAVE_SHRINKER_ALLOC) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+#define NV_RS_SHRINKER_ALLOC 1 /* shrinker_alloc/shrinker_register/shrinker_free (stock: NV_SHRINKER_ALLOC_PRESENT) */
+#else
+#define NV_RS_SHRINKER_ALLOC 0 /* register_shrinker/unregister_shrinker on an embedded shrinker */
+#endif
+struct nv_rs_sysmem_pool {
+    struct mutex lock;
+    struct list_head clean;
+    struct list_head dirty;
+    unsigned long pages_owned;
+    int node;
+    struct work_struct scrub;
+    struct shrinker *shrinker;
+#if !NV_RS_SHRINKER_ALLOC
+    struct shrinker shrinker_storage;
+#endif
+};
+static struct nv_rs_sysmem_pool *nv_rs_sysmem_pools[MAX_NUMNODES];
+/* Stock clears with one kthread per pool (nv_kthread_q_init_on_node, nv-vm.c:702); here one unbound workqueue, each
+ * pool's item queued on its node. */
+static struct workqueue_struct *nv_rs_sysmem_scrub_wq;
+/* Pages in all pools together, for the admission budget (nv_rs_alloc_reg_can_admit). */
+static atomic_long_t nv_rs_sysmem_pool_pages = ATOMIC_LONG_INIT(0);
 
 #ifdef CONFIG_PROC_FS
 static struct proc_dir_entry *nv_rs_proc_nvidia;
@@ -481,75 +509,317 @@ static bool nv_rs_rmapi_pages_set_uc(struct page **pages, u64 count)
 #endif
 }
 
-/* nv_set_memory_type(at, NV_TRUE) before stock frees the pages (nv_free_system_pages). */
-static void nv_rs_rmapi_pages_set_wb(struct page **pages, u64 count)
+/* nv_set_memory_type(at, NV_TRUE) before stock frees the pages (nv_free_system_pages, nv-vm.c:942-945). False when the
+ * kernel's mapping could not be made cached again: such pages are not pooled. */
+static bool nv_rs_rmapi_pages_set_wb(struct page **pages, u64 count)
 {
 #ifdef CONFIG_X86
-    (void)set_pages_array_wb(pages, (int)count);
+    return count <= INT_MAX && set_pages_array_wb(pages, (int)count) == 0;
+#else
+    return true;
 #endif
 }
 
-static struct page *nv_rs_sysmem_pool_pop(void)
+/* nv_mem_pool_mod_misc_reclaimable (nv-vm.c:406-418): pooled pages are reclaimable non-slab kernel memory, so
+ * si_mem_available() counts them in MemAvailable. */
+static void nv_rs_sysmem_pool_account(struct nv_rs_sysmem_pool *pool, long delta)
 {
-    struct page *page = NULL;
-    mutex_lock(&nv_rs_sysmem_pool_lock);
-    if (!list_empty(&nv_rs_sysmem_pool)) {
-        page = list_first_entry(&nv_rs_sysmem_pool, struct page, lru);
-        list_del_init(&page->lru);
-        nv_rs_sysmem_pool_pages--;
+    if (!delta)
+        return;
+    mod_node_page_state(NODE_DATA(pool->node), NR_KERNEL_MISC_RECLAIMABLE, delta);
+    atomic_long_add(delta, &nv_rs_sysmem_pool_pages);
+}
+
+static u64 nv_rs_sysmem_pool_total(void)
+{
+    long pages = atomic_long_read(&nv_rs_sysmem_pool_pages);
+    return pages > 0 ? (u64)pages : 0;
+}
+
+/* nv_mem_pool_get (nv-vm.c:853-864): the pool of `node`, NULL for a node without one. */
+static struct nv_rs_sysmem_pool *nv_rs_sysmem_pool_get(int node)
+{
+    if (node < 0 || node >= MAX_NUMNODES)
+        return NULL;
+    return READ_ONCE(nv_rs_sysmem_pools[node]);
+}
+
+/* nv_mem_pool_move_pages (nv-vm.c:420-440): up to `max` pages from the head of `src` onto `dst`; returns how many. */
+static unsigned long nv_rs_sysmem_pool_move(struct list_head *dst, struct list_head *src, unsigned long max)
+{
+    unsigned long moved = 0;
+    while (moved < max && !list_empty(src)) {
+        list_move(src->next, dst);
+        moved++;
     }
-    mutex_unlock(&nv_rs_sysmem_pool_lock);
-    if (page)
-        clear_highpage(page);
-    return page;
+    return moved;
 }
 
-static void nv_rs_sysmem_pool_push(struct page *page)
+/* nv_mem_pool_free_page_list (nv-vm.c:442-455) */
+static void nv_rs_sysmem_free_list(struct list_head *list)
 {
-    mutex_lock(&nv_rs_sysmem_pool_lock);
-    list_add(&page->lru, &nv_rs_sysmem_pool);
-    nv_rs_sysmem_pool_pages++;
-    mutex_unlock(&nv_rs_sysmem_pool_lock);
-}
-
-/*
- * Trim pooled system memory pages down to at most retain_pages order-0 pages.
- * Runs outside nv_rs_rmapi_lock in a sleepable context.
- */
-static void nv_rs_rmapi_trim_page_pools(unsigned long retain_pages)
-{
-    LIST_HEAD(reclaim);
     struct page *page, *tmp;
-
-    mutex_lock(&nv_rs_sysmem_pool_lock);
-    while (nv_rs_sysmem_pool_pages > retain_pages && !list_empty(&nv_rs_sysmem_pool)) {
-        page = list_last_entry(&nv_rs_sysmem_pool, struct page, lru);
-        list_move(&page->lru, &reclaim);
-        nv_rs_sysmem_pool_pages--;
-    }
-    mutex_unlock(&nv_rs_sysmem_pool_lock);
-
-    list_for_each_entry_safe(page, tmp, &reclaim, lru) {
+    list_for_each_entry_safe(page, tmp, list, lru) {
         list_del_init(&page->lru);
         __free_page(page);
     }
 }
 
-/*
- * Called on both control-fd and per-GPU device-fd close after nv_rs_rmapi_lock
- * is dropped, returning pooled system pages to the OS per
- * system_memory_pool_retain_mb.
- */
-static void nv_rs_rmapi_trim_page_pools_on_client_close(void)
+/* The reclaim of nv_mem_pool_shrinker_scan (nv-vm.c:492-525): up to `max` pooled pages back to the kernel, dirty
+ * ones first, then clean ones. Returns how many. */
+static unsigned long nv_rs_sysmem_pool_shrink(struct nv_rs_sysmem_pool *pool, unsigned long max)
 {
+    LIST_HEAD(reclaim);
+    unsigned long freed;
+
+    mutex_lock(&pool->lock);
+    freed = nv_rs_sysmem_pool_move(&reclaim, &pool->dirty, max);
+    freed += nv_rs_sysmem_pool_move(&reclaim, &pool->clean, max - freed);
+    pool->pages_owned -= freed;
+    mutex_unlock(&pool->lock);
+    nv_rs_sysmem_pool_account(pool, -(long)freed);
+    nv_rs_sysmem_free_list(&reclaim);
+    return freed;
+}
+
+static struct nv_rs_sysmem_pool *nv_rs_sysmem_pool_from_shrinker(struct shrinker *shrinker)
+{
+#if NV_RS_SHRINKER_ALLOC
+    return shrinker->private_data;
+#else
+    return container_of(shrinker, struct nv_rs_sysmem_pool, shrinker_storage);
+#endif
+}
+
+/* nv_mem_pool_shrinker_count (nv-vm.c:457-490): the pool's pages for its own node, the page being cleared included. */
+static unsigned long nv_rs_sysmem_pool_count(struct shrinker *shrinker, struct shrink_control *sc)
+{
+    struct nv_rs_sysmem_pool *pool = nv_rs_sysmem_pool_from_shrinker(shrinker);
+    unsigned long owned = 0;
+
+    if (sc->nid == pool->node) {
+        mutex_lock(&pool->lock);
+        owned = pool->pages_owned;
+        mutex_unlock(&pool->lock);
+    }
+    return owned ? owned : SHRINK_EMPTY;
+}
+
+/* nv_mem_pool_shrinker_scan (nv-vm.c:492-525) */
+static unsigned long nv_rs_sysmem_pool_scan(struct shrinker *shrinker, struct shrink_control *sc)
+{
+    struct nv_rs_sysmem_pool *pool = nv_rs_sysmem_pool_from_shrinker(shrinker);
+    unsigned long freed;
+
+    if (sc->nid != pool->node)
+        return SHRINK_STOP;
+    freed = nv_rs_sysmem_pool_shrink(pool, sc->nr_to_scan);
+    return freed ? freed : SHRINK_STOP;
+}
+
+/* nv_mem_pool_worker (nv-vm.c:617-645): the dirty pages one at a time, each cleared outside the lock and then put on
+ * the clean list. */
+static void nv_rs_sysmem_pool_scrub(struct work_struct *work)
+{
+    struct nv_rs_sysmem_pool *pool = container_of(work, struct nv_rs_sysmem_pool, scrub);
+    struct page *page = NULL;
+
+    for (;;) {
+        mutex_lock(&pool->lock);
+        if (page)
+            list_add(&page->lru, &pool->clean);
+        page = list_first_entry_or_null(&pool->dirty, struct page, lru);
+        if (page)
+            list_del_init(&page->lru);
+        mutex_unlock(&pool->lock);
+        if (!page)
+            break;
+        clear_highpage(page);
+        cond_resched();
+    }
+}
+
+/* nv_mem_pool_alloc_pages (nv-vm.c:539-608): up to `count` pages in one hold of the lock, clean ones first, then
+ * dirty ones, which are cleared here before anyone sees them. Returns how many were stored in `pages`. */
+static u64 nv_rs_sysmem_pool_take(struct nv_rs_sysmem_pool *pool, struct page **pages, u64 count)
+{
+    LIST_HEAD(clean);
+    LIST_HEAD(dirty);
+    struct page *page, *tmp;
+    unsigned long want = (unsigned long)min_t(u64, count, ULONG_MAX);
+    unsigned long taken;
+    u64 index = 0;
+
+    mutex_lock(&pool->lock);
+    taken = nv_rs_sysmem_pool_move(&clean, &pool->clean, want);
+    taken += nv_rs_sysmem_pool_move(&dirty, &pool->dirty, want - taken);
+    pool->pages_owned -= taken;
+    mutex_unlock(&pool->lock);
+    nv_rs_sysmem_pool_account(pool, -(long)taken);
+
+    list_for_each_entry_safe(page, tmp, &clean, lru) {
+        list_del_init(&page->lru);
+        pages[index++] = page;
+    }
+    list_for_each_entry_safe(page, tmp, &dirty, lru) {
+        list_del_init(&page->lru);
+        clear_highpage(page);
+        pages[index++] = page;
+    }
+    return index;
+}
+
+/* The pages of an allocation go back as nv_free_system_pages (nv-vm.c:921-981) and nv_mem_pool_free_pages
+ * (nv-vm.c:731-808) return them: an allocation that may pool (`pool_ok`, at->flags.pool) gives its pages to the pool
+ * of its first page's node, and a page of another node goes to the kernel. The pooled pages are spliced onto the
+ * dirty list in one hold of the lock, and the clearing work is queued only when that list was empty (a non-empty list
+ * has it queued already).
+ *
+ * Stricter than stock, a page is pooled only while this driver holds its only reference: a user mapping that outlives
+ * the record (vm_insert_page's reference), a GUP pin or a pipe would otherwise keep reading or writing a page the pool
+ * hands to another allocation. Such a page, and every page past the system_memory_pool_retain_mb cap, goes to the
+ * kernel as before. */
+static void nv_rs_rmapi_free_system_pages(struct page **pages, u64 count, bool pool_ok)
+{
+    struct nv_rs_sysmem_pool *pool = NULL;
     int retain_mb = READ_ONCE(system_memory_pool_retain_mb);
-    u64 retain_pages;
+    u64 index, added = 0, room = U64_MAX;
+    LIST_HEAD(freed);
+    bool queue;
 
-    if (retain_mb < 0)
+    if (pool_ok && retain_mb != 0 && count)
+        pool = nv_rs_sysmem_pool_get(page_to_nid(pages[0]));
+    if (pool && retain_mb > 0) {
+        u64 cap = ((u64)(unsigned int)retain_mb << 20) >> PAGE_SHIFT;
+        u64 total = nv_rs_sysmem_pool_total();
+        room = cap > total ? cap - total : 0;
+    }
+    for (index = 0; index < count; index++) {
+        struct page *page = pages[index];
+        if (pool && added < room && page_to_nid(page) == pool->node && page_ref_count(page) == 1) {
+            list_add(&page->lru, &freed);
+            added++;
+        } else {
+            __free_page(page);
+        }
+    }
+    if (!added)
         return;
+    mutex_lock(&pool->lock);
+    queue = list_empty(&pool->dirty);
+    list_splice_init(&freed, &pool->dirty);
+    pool->pages_owned += added;
+    mutex_unlock(&pool->lock);
+    nv_rs_sysmem_pool_account(pool, (long)added);
+    if (queue)
+        queue_work_node(pool->node, nv_rs_sysmem_scrub_wq, &pool->scrub);
+}
 
-    retain_pages = ((u64)(unsigned int)retain_mb << 20) >> PAGE_SHIFT;
-    nv_rs_rmapi_trim_page_pools((unsigned long)retain_pages);
+/* Every pooled page back to the kernel, as the shrinkers would give them under pressure. */
+static void nv_rs_rmapi_trim_page_pools(void)
+{
+    int node;
+    for_each_node(node) {
+        struct nv_rs_sysmem_pool *pool = nv_rs_sysmem_pool_get(node);
+        if (pool)
+            nv_rs_sysmem_pool_shrink(pool, ULONG_MAX);
+    }
+}
+
+/* nv_mem_pool_destroy (nv-vm.c:647-676): no reclaim and no clearing left running, then every page to the kernel. */
+static void nv_rs_sysmem_pool_destroy(struct nv_rs_sysmem_pool *pool)
+{
+    if (pool->shrinker) {
+#if NV_RS_SHRINKER_ALLOC
+        shrinker_free(pool->shrinker);
+#else
+        unregister_shrinker(pool->shrinker);
+#endif
+    }
+    cancel_work_sync(&pool->scrub);
+    nv_rs_sysmem_pool_shrink(pool, ULONG_MAX);
+    WARN_ON(pool->pages_owned != 0);
+    mutex_destroy(&pool->lock);
+    kfree(pool);
+}
+
+/* nv_mem_pool_init (nv-vm.c:678-729): lists, clearing work and a NUMA-aware shrinker (seeks 1) under stock's name. */
+static struct nv_rs_sysmem_pool *nv_rs_sysmem_pool_create(int node)
+{
+    struct nv_rs_sysmem_pool *pool = kzalloc(sizeof(*pool), GFP_KERNEL);
+    struct shrinker *shrinker;
+
+    if (!pool)
+        return NULL;
+    mutex_init(&pool->lock);
+    INIT_LIST_HEAD(&pool->clean);
+    INIT_LIST_HEAD(&pool->dirty);
+    pool->node = node;
+    INIT_WORK(&pool->scrub, nv_rs_sysmem_pool_scrub);
+#if NV_RS_SHRINKER_ALLOC
+    shrinker = shrinker_alloc(SHRINKER_NUMA_AWARE, "nv-sysmem-alloc-node-%d-order-%u", node, 0u);
+    if (!shrinker) {
+        nv_rs_sysmem_pool_destroy(pool);
+        return NULL;
+    }
+    shrinker->count_objects = nv_rs_sysmem_pool_count;
+    shrinker->scan_objects = nv_rs_sysmem_pool_scan;
+    shrinker->seeks = 1;
+    shrinker->private_data = pool;
+    shrinker_register(shrinker);
+#else
+    shrinker = &pool->shrinker_storage;
+    shrinker->count_objects = nv_rs_sysmem_pool_count;
+    shrinker->scan_objects = nv_rs_sysmem_pool_scan;
+    shrinker->seeks = 1;
+    shrinker->flags = SHRINKER_NUMA_AWARE;
+#if defined(NV_RS_HAVE_REGISTER_SHRINKER_FMT) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+    if (register_shrinker(shrinker, "nv-sysmem-alloc-node-%d-order-%u", node, 0u)) {
+#else
+    if (register_shrinker(shrinker)) {
+#endif
+        nv_rs_sysmem_pool_destroy(pool);
+        return NULL;
+    }
+#endif
+    pool->shrinker = shrinker;
+    return pool;
+}
+
+/* nv_destroy_page_pools (nv-vm.c:838-850) */
+static void nv_rs_sysmem_pools_destroy(void)
+{
+    int node;
+    for_each_node(node) {
+        struct nv_rs_sysmem_pool *pool = nv_rs_sysmem_pools[node];
+        if (!pool)
+            continue;
+        WRITE_ONCE(nv_rs_sysmem_pools[node], NULL);
+        nv_rs_sysmem_pool_destroy(pool);
+    }
+    if (nv_rs_sysmem_scrub_wq) {
+        destroy_workqueue(nv_rs_sysmem_scrub_wq);
+        nv_rs_sysmem_scrub_wq = NULL;
+    }
+}
+
+/* nv_init_page_pools (nv-vm.c:812-836): a pool for every node with memory. As stock's (nv.c:610-614), a failure fails
+ * the load. */
+static int nv_rs_sysmem_pools_init(void)
+{
+    int node;
+    nv_rs_sysmem_scrub_wq = alloc_workqueue("nv_rs_sysmem_scrub", WQ_UNBOUND, 0);
+    if (!nv_rs_sysmem_scrub_wq)
+        return -ENOMEM;
+    for_each_node_state(node, N_MEMORY) {
+        struct nv_rs_sysmem_pool *pool = nv_rs_sysmem_pool_create(node);
+        if (!pool) {
+            nv_rs_sysmem_pools_destroy();
+            return -ENOMEM;
+        }
+        WRITE_ONCE(nv_rs_sysmem_pools[node], pool);
+    }
+    return 0;
 }
 
 void *nv_rs_rmapi_kvzalloc(size_t size);
@@ -761,23 +1031,44 @@ static void nv_rs_rmapi_alloc_unmap(struct nv_rs_rmapi_alloc *alloc)
  * after Rust's AllocLedger has dropped its final reference. */
 static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc)
 {
-    u64 index;
     nv_rs_rmapi_alloc_unmap_dma(alloc);
     nv_rs_rmapi_alloc_unmap(alloc);
     if (alloc->user_pinned) {
         unpin_user_pages_dirty_lock(alloc->pages, alloc->count, alloc->writable);
     } else {
-        int retain_mb = READ_ONCE(system_memory_pool_retain_mb);
-        if (alloc->kernel_uc)
-            nv_rs_rmapi_pages_set_wb(alloc->pages, alloc->count);
-        for (index = 0; index < alloc->count; index++) {
-            if (retain_mb != 0)
-                nv_rs_sysmem_pool_push(alloc->pages[index]);
-            else
-                __free_page(alloc->pages[index]);
-        }
+        /* nv_free_system_pages: the cached type back first (nv-vm.c:942-945), then the pool or the kernel. A page
+         * whose kernel mapping is still uncached is not pooled. */
+        bool cached = !alloc->kernel_uc || nv_rs_rmapi_pages_set_wb(alloc->pages, alloc->count);
+        nv_rs_rmapi_free_system_pages(alloc->pages, alloc->count, alloc->pool && cached);
     }
     kvfree(alloc);
+}
+
+/* The 7/8-of-RAM ceiling of nv_rs_alloc_reg_can_admit counts pooled pages as used; stock has no such ceiling and its
+ * pooled pages are reclaimable (nv-vm.c:406-418). When only the pool stands in the way, the pool goes back to the
+ * kernel and the request is asked once more, so pages kept from earlier frees never turn into NO_MEMORY (a large
+ * cudaHostRegister after a large free). Called without nv_rs_rmapi_alloc_lock. */
+static bool nv_rs_rmapi_admit(u64 count, bool user_pinned)
+{
+    u64 pool = nv_rs_sysmem_pool_total();
+    bool ok, without_pool = false;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    ok = nv_rs_alloc_reg_can_admit(count, user_pinned, pool, nv_rs_rmapi_total_max_pages(),
+                                   nv_rs_rmapi_memory_max_pages());
+    if (!ok && pool)
+        without_pool = nv_rs_alloc_reg_can_admit(count, user_pinned, 0, nv_rs_rmapi_total_max_pages(),
+                                                 nv_rs_rmapi_memory_max_pages());
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (ok || !without_pool)
+        return ok;
+    nv_rs_rmapi_trim_page_pools();
+    pool = nv_rs_sysmem_pool_total();
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    ok = nv_rs_alloc_reg_can_admit(count, user_pinned, pool, nv_rs_rmapi_total_max_pages(),
+                                   nv_rs_rmapi_memory_max_pages());
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return ok;
 }
 
 static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
@@ -797,7 +1088,6 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
 {
     struct nv_rs_rmapi_alloc *alloc;
     u64 pinned = 0;
-    u64 pool;
     u64 tok = 0;
     bool ok;
     unsigned int gup_flags = writable ? FOLL_WRITE : 0;
@@ -808,13 +1098,7 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
 
     if (!count || !token || (address & (PAGE_SIZE - 1)))
         return NV_RS_STATUS_INVALID_ARGUMENT;
-    pool = READ_ONCE(nv_rs_sysmem_pool_pages);
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    ok = nv_rs_alloc_reg_can_admit(count, true, pool,
-                                   nv_rs_rmapi_total_max_pages(),
-                                   nv_rs_rmapi_memory_max_pages());
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    if (!ok)
+    if (!nv_rs_rmapi_admit(count, true))
         return NV_RS_STATUS_NO_MEMORY;
     alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
     if (!alloc)
@@ -885,32 +1169,33 @@ void nv_rs_rmapi_os_unlock_user_pages(u64 token)
 u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, u64 *token)
 {
     struct nv_rs_rmapi_alloc *alloc;
-    u64 index;
-    u64 pool;
+    struct nv_rs_sysmem_pool *pool = NULL;
+    u64 index = 0;
     u64 tok = 0;
     bool ok;
     if (!count || cache > 2)
         return NV_RS_STATUS_INVALID_ARGUMENT;
     if (page != PAGE_SIZE || (contiguous && count != 1))
         return NV_RS_STATUS_NOT_SUPPORTED;
-    pool = READ_ONCE(nv_rs_sysmem_pool_pages);
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    ok = nv_rs_alloc_reg_can_admit(count, false, pool,
-                                   nv_rs_rmapi_total_max_pages(),
-                                   nv_rs_rmapi_memory_max_pages());
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    if (!ok)
+    if (!nv_rs_rmapi_admit(count, false))
         return NV_RS_STATUS_NO_MEMORY;
     alloc = kvzalloc(struct_size(alloc, pages, count), GFP_KERNEL);
     if (!alloc)
         return NV_RS_STATUS_NO_MEMORY;
-    for (index = 0; index < count; index++) {
-        alloc->pages[index] = nv_rs_sysmem_pool_pop();
-        if (!alloc->pages[index])
-            alloc->pages[index] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+    /* nv_alloc_system_pages (nv-vm.c:985-1068): at->flags.pool = !DMA32 && zeroed && (cached || one online node)
+     * (nv-vm.c:1001-1006). These pages are never DMA32 and always zeroed (stock's default
+     * PDB_PROP_SYS_INITIALIZE_SYSTEM_MEMORY_ALLOCATIONS). Pages come from the pool of the CPU's node first
+     * (numa_mem_id, nv-vm.c:997-999 and 1011-1014), the rest from the kernel; a failure frees what was taken
+     * through nv_free_system_pages (nv-vm.c:1063-1066). */
+    alloc->pool = cache == 0 || num_online_nodes() <= 1;
+    if (alloc->pool)
+        pool = nv_rs_sysmem_pool_get(numa_mem_id());
+    if (pool)
+        index = nv_rs_sysmem_pool_take(pool, alloc->pages, count);
+    for (; index < count; index++) {
+        alloc->pages[index] = alloc_page(GFP_KERNEL | __GFP_ZERO);
         if (!alloc->pages[index]) {
-            while (index--)
-                __free_page(alloc->pages[index]);
+            nv_rs_rmapi_free_system_pages(alloc->pages, index, alloc->pool);
             kvfree(alloc);
             return NV_RS_STATUS_NO_MEMORY;
         }
@@ -925,10 +1210,8 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     ok = nv_rs_alloc_reg_insert(alloc, count, false, &tok);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!ok) {
-        if (alloc->kernel_uc)
-            nv_rs_rmapi_pages_set_wb(alloc->pages, count);
-        for (index = 0; index < count; index++)
-            __free_page(alloc->pages[index]);
+        bool cached = !alloc->kernel_uc || nv_rs_rmapi_pages_set_wb(alloc->pages, count);
+        nv_rs_rmapi_free_system_pages(alloc->pages, count, alloc->pool && cached);
         kvfree(alloc);
         return NV_RS_STATUS_NO_MEMORY;
     }
@@ -1442,9 +1725,8 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     if (context->control)
         fput(context->control);
     kfree(context);
-    /* Return pooled system pages to the OS after client teardown (both control-fd
-     * and per-GPU device-fd closes run through here), outside nv_rs_rmapi_lock. */
-    nv_rs_rmapi_trim_page_pools_on_client_close();
+    /* Pooled system pages stay pooled across the close, as stock's (its pages go back only through the shrinker,
+     * nv-vm.c:492-525, or at unload). */
     return 0;
 }
 
@@ -2295,6 +2577,95 @@ u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_
     return notified;
 }
 
+#ifdef NV_RS_PCI_TEST_EDU
+/* Guest-only check of the system-memory pool (QEMU EDU guest, tools/vm): a page someone else still references goes to
+ * the kernel and not into the pool, no pooled page comes back uncleared (from the clean list or cleared on the way
+ * out of the dirty list), the retain cap 0 turns pooling off, and the shrinker gives every pooled page back. A
+ * failed check prints NV_RS_VM_FAIL and fails the load. */
+#define NV_RS_POOL_TEST_PAGES 4
+static int nv_rs_sysmem_pool_selftest(void)
+{
+    struct page *pages[NV_RS_POOL_TEST_PAGES] = { NULL };
+    struct page *taken[NV_RS_POOL_TEST_PAGES] = { NULL };
+    struct nv_rs_sysmem_pool *pool;
+    struct shrink_control sc = { .gfp_mask = GFP_KERNEL };
+    int retain_mb = READ_ONCE(system_memory_pool_retain_mb);
+    unsigned int checks = 0, round, i;
+    u64 got;
+
+#define NV_RS_POOL_CHECK(cond)                                                                   \
+    do {                                                                                         \
+        checks++;                                                                                \
+        if (!(cond)) {                                                                           \
+            pr_err("NV_RS_VM_FAIL sysmem pool self-test check %u (line %d)\n", checks, __LINE__); \
+            goto fail;                                                                           \
+        }                                                                                        \
+    } while (0)
+
+    WRITE_ONCE(system_memory_pool_retain_mb, -1);
+    for (round = 0; round < 2; round++) {
+        for (i = 0; i < NV_RS_POOL_TEST_PAGES; i++) {
+            pages[i] = alloc_page(GFP_KERNEL);
+            NV_RS_POOL_CHECK(pages[i] != NULL);
+            memset(page_address(pages[i]), 0xa5, PAGE_SIZE);
+            NV_RS_POOL_CHECK(page_to_nid(pages[i]) == page_to_nid(pages[0]));
+        }
+        pool = nv_rs_sysmem_pool_get(page_to_nid(pages[0]));
+        NV_RS_POOL_CHECK(pool != NULL && pool->pages_owned == 0 && nv_rs_sysmem_pool_total() == 0);
+        /* a second reference (a user mapping, a GUP pin) keeps page 1 out of the pool */
+        get_page(pages[1]);
+        nv_rs_rmapi_free_system_pages(pages, NV_RS_POOL_TEST_PAGES, true);
+        NV_RS_POOL_CHECK(page_ref_count(pages[1]) == 1);
+        put_page(pages[1]);
+        NV_RS_POOL_CHECK(pool->pages_owned == NV_RS_POOL_TEST_PAGES - 1);
+        NV_RS_POOL_CHECK(nv_rs_sysmem_pool_total() == NV_RS_POOL_TEST_PAGES - 1);
+        /* round 0: the clearing work has run (clean list); round 1: it is cancelled before it starts if it can be, so
+         * dirty pages are cleared on the way out */
+        if (round == 0)
+            flush_work(&pool->scrub);
+        else
+            cancel_work_sync(&pool->scrub);
+        got = nv_rs_sysmem_pool_take(pool, taken, NV_RS_POOL_TEST_PAGES);
+        NV_RS_POOL_CHECK(got == NV_RS_POOL_TEST_PAGES - 1);
+        NV_RS_POOL_CHECK(pool->pages_owned == 0 && nv_rs_sysmem_pool_total() == 0);
+        for (i = 0; i < got; i++) {
+            NV_RS_POOL_CHECK(taken[i] != pages[1]);
+            NV_RS_POOL_CHECK(memchr_inv(page_address(taken[i]), 0, PAGE_SIZE) == NULL);
+            memset(page_address(taken[i]), 0x5a, PAGE_SIZE);
+        }
+        /* back into the pool, cleared, then all of it out through the shrinker */
+        nv_rs_rmapi_free_system_pages(taken, got, true);
+        flush_work(&pool->scrub);
+        sc.nid = pool->node;
+        NV_RS_POOL_CHECK(nv_rs_sysmem_pool_count(pool->shrinker, &sc) == got);
+        sc.nid = pool->node + 1;
+        NV_RS_POOL_CHECK(nv_rs_sysmem_pool_count(pool->shrinker, &sc) == SHRINK_EMPTY);
+        NV_RS_POOL_CHECK(nv_rs_sysmem_pool_scan(pool->shrinker, &sc) == SHRINK_STOP);
+        sc.nid = pool->node;
+        sc.nr_to_scan = got;
+        NV_RS_POOL_CHECK(nv_rs_sysmem_pool_scan(pool->shrinker, &sc) == got);
+        NV_RS_POOL_CHECK(pool->pages_owned == 0 && nv_rs_sysmem_pool_total() == 0);
+        NV_RS_POOL_CHECK(nv_rs_sysmem_pool_count(pool->shrinker, &sc) == SHRINK_EMPTY);
+        NV_RS_POOL_CHECK(nv_rs_sysmem_pool_scan(pool->shrinker, &sc) == SHRINK_STOP);
+    }
+    /* cap 0: the pool is off and every page goes to the kernel */
+    WRITE_ONCE(system_memory_pool_retain_mb, 0);
+    for (i = 0; i < NV_RS_POOL_TEST_PAGES; i++) {
+        pages[i] = alloc_page(GFP_KERNEL);
+        NV_RS_POOL_CHECK(pages[i] != NULL);
+    }
+    nv_rs_rmapi_free_system_pages(pages, NV_RS_POOL_TEST_PAGES, true);
+    NV_RS_POOL_CHECK(nv_rs_sysmem_pool_total() == 0);
+    WRITE_ONCE(system_memory_pool_retain_mb, retain_mb);
+    pr_info("nvidia_rs: sysmem pool self-test: %u checks passed\n", checks);
+    return 0;
+fail:
+    WRITE_ONCE(system_memory_pool_retain_mb, retain_mb);
+    return -EIO;
+#undef NV_RS_POOL_CHECK
+}
+#endif
+
 int nv_rs_rmapi_node_init(void)
 {
     void *state;
@@ -2327,10 +2698,21 @@ int nv_rs_rmapi_node_init(void)
         if (driver_version && *driver_version)
             nv_rs_rmapi_set_driver_version(driver_version, strlen(driver_version));
     }
+    result = nv_rs_sysmem_pools_init();
+#ifdef NV_RS_PCI_TEST_EDU
+    if (!result)
+        result = nv_rs_sysmem_pool_selftest();
+#endif
+    if (result) {
+        nv_rs_sysmem_pools_destroy();
+        kvfree(state);
+        return result;
+    }
     nv_rs_rmapi_state = state;
     result = misc_register(&nv_rs_rmapi_device);
     if (result) {
         nv_rs_rmapi_state = NULL;
+        nv_rs_sysmem_pools_destroy();
         kvfree(state);
     } else {
         nv_rs_proc_init();
@@ -2378,7 +2760,9 @@ void nv_rs_rmapi_node_exit(void)
         nv_rs_alloc_reg_release_storage();
     }
     nv_rs_rmapi_close(nv_rs_rmapi_state, U64_MAX);
-    nv_rs_rmapi_trim_page_pools(0);
+    /* Every allocation is gone: the pools' shrinkers and clearing work stop, then their pages go back to the kernel
+     * (nv_destroy_page_pools at unload, nv.c:586). */
+    nv_rs_sysmem_pools_destroy();
     kvfree(nv_rs_rmapi_state);
     nv_rs_rmapi_state = NULL;
     if (atomic64_read(&nv_rs_rmapi_kvalloc_live) != 0)
