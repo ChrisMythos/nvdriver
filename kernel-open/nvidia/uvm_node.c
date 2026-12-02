@@ -89,6 +89,7 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
 void nv_rs_uvm_fault_poll_start(void);
 void nv_rs_uvm_fault_poll_stop(void);
 void nv_rs_uvm_write64(void *cpu_ptr, u32 offset, u64 val);
+u64 nv_rs_uvm_read64(const void *cpu_ptr, u32 offset);
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_kvzalloc(size_t size);
@@ -447,6 +448,14 @@ void nv_rs_uvm_write64(void *cpu_ptr, u32 offset, u64 val)
 {
     if (cpu_ptr && offset <= PAGE_SIZE - sizeof(u64))
         WRITE_ONCE(*(u64 *)((u8 *)cpu_ptr + offset), val);
+}
+
+/* The entry nv_rs_uvm_write64 last wrote at offset of a page-table page (0 for an argument it would refuse). */
+u64 nv_rs_uvm_read64(const void *cpu_ptr, u32 offset)
+{
+    if (cpu_ptr && offset <= PAGE_SIZE - sizeof(u64))
+        return READ_ONCE(*(const u64 *)((const u8 *)cpu_ptr + offset));
+    return 0;
 }
 
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)

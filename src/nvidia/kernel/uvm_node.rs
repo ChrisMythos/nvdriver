@@ -32,6 +32,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_cpu_to_dma(gpu_id: u32, cpu_ptr: *mut c_void) -> u64;
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_write64(cpu_ptr: *mut c_void, offset: u32, val: u64);
+    fn nv_rs_uvm_read64(cpu_ptr: *const c_void, offset: u32) -> u64;
     fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
@@ -297,28 +298,41 @@ impl SysmemPageTree {
         HugeMapResult::Mapped
     }
 
-    fn write_pte_4k(&mut self, va: u64, pte: u64) -> bool {
+    /// The 4 KiB page table holding `va`'s PTE, allocated as needed, and the PTE's byte offset in it.
+    fn pte_slot_4k(&mut self, va: u64) -> Option<(*mut c_void, u32)> {
         if !self.active {
-            return false;
+            return None;
         }
         let (i3, i2, i1, i0, ip) = mmu_v2::va_indices_4k(va);
-        let Some(p2) = self.find_or_alloc_child(0, i3, 1) else {
+        let p2 = self.find_or_alloc_child(0, i3, 1)?;
+        let p1 = self.find_or_alloc_child(p2, i2, 2)?;
+        let p0 = self.find_or_alloc_child(p1, i1, 3)?;
+        let pt = self.find_or_alloc_child(p0, i0, 4)?;
+        Some((self.pages.as_slice()[pt].cpu, u32::from(ip) * 8))
+    }
+
+    fn write_pte_4k(&mut self, va: u64, pte: u64) -> bool {
+        let Some((pt_cpu, offset)) = self.pte_slot_4k(va) else {
             return false;
         };
-        let Some(p1) = self.find_or_alloc_child(p2, i2, 2) else {
-            return false;
-        };
-        let Some(p0) = self.find_or_alloc_child(p1, i1, 3) else {
-            return false;
-        };
-        let Some(pt) = self.find_or_alloc_child(p0, i0, 4) else {
-            return false;
-        };
-        let pt_cpu = self.pages.as_slice()[pt].cpu;
         #[cfg(not(nv_rs_edu_guest))]
         let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
-        unsafe { nv_rs_uvm_write64(pt_cpu, u32::from(ip) * 8, pte) };
+        unsafe { nv_rs_uvm_write64(pt_cpu, offset, pte) };
         true
+    }
+
+    /// [`Self::write_pte_4k`] that leaves a PTE already holding `pte` alone: `Some(true)` when it
+    /// wrote the PTE, `Some(false)` when it was already there, `None` when a table could not be
+    /// allocated.
+    fn update_pte_4k(&mut self, va: u64, pte: u64) -> Option<bool> {
+        let (pt_cpu, offset) = self.pte_slot_4k(va)?;
+        #[cfg(not(nv_rs_edu_guest))]
+        let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
+        if unsafe { nv_rs_uvm_read64(pt_cpu, offset) } == pte {
+            return Some(false);
+        }
+        unsafe { nv_rs_uvm_write64(pt_cpu, offset, pte) };
+        Some(true)
     }
 
     fn map_page_4k_kind(
@@ -1359,19 +1373,30 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_STATE);
         };
         let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+        // Only the tree owner's ranges: managed_map_cpu_gpu maps a range into its owner's trees only, and another
+        // process's range at the same VA must not land in this one.
+        let owner = tree.owner;
+        let contains = |r: &ManagedRange, va: u64| {
+            r.active && r.owner == owner && va >= r.base && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
+        };
         let pages = length / PAGE_4K;
+        // The range of the previous page: [base, base + length) may cross several adjacent mmaps, each
+        // looked up once.
+        let mut range: Option<&ManagedRange> = None;
+        let mut changed = false;
         for i in 0..pages {
             let va = base + i * PAGE_4K;
-            let Some(range) = table.iter().find(|r| {
-                r.active && va >= r.base && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
-            }) else {
+            if !range.is_some_and(|r| contains(r, va)) {
+                range = table.iter().find(|r| contains(*r, va));
+            }
+            let Some(r) = range else {
                 return Ok(status::INVALID_ADDRESS);
             };
-            let page_idx = ((va - range.base) / PAGE_4K) as usize;
-            if range.cpu_pages.is_null() || page_idx >= range.pages as usize {
+            let page_idx = ((va - r.base) / PAGE_4K) as usize;
+            if r.cpu_pages.is_null() || page_idx >= r.pages as usize {
                 return Ok(status::INVALID_ADDRESS);
             }
-            let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
+            let cpu = unsafe { ptr::read(r.cpu_pages.add(page_idx)) };
             if cpu.is_null() {
                 return Ok(status::INVALID_ADDRESS);
             }
@@ -1379,11 +1404,24 @@ impl Backend for KernelUvmBackend {
             if phys == 0 {
                 return Ok(status::INVALID_ADDRESS);
             }
-            if !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
-                return Ok(status::NO_MEMORY);
+            let pte = mmu_v2::make_pte_4k_kind(
+                phys,
+                false,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v2::PTE_KIND_PITCH,
+            );
+            match tree.update_pte_4k(va, pte) {
+                Some(written) => changed |= written,
+                None => return Ok(status::NO_MEMORY),
             }
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
+        // Only a PTE this call wrote needs the invalidate: one still mapped from managed_map_cpu_gpu or an earlier
+        // prefetch is unchanged. One cleared by managed_unmap_gpu, or never written (a tree created after the
+        // mmap), is written here and invalidated.
+        if changed {
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
+        }
         Ok(status::OK)
     }
 
