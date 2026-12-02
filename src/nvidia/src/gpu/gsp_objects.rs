@@ -652,22 +652,26 @@ pub const fn is_copy_engine(rm_engine_type: u32) -> bool {
 /// channel_descendant.c:131-145): the partner of `gr` for the channel's runqueue,
 /// `kfifoGetEnginePartnerList_GM107` (kernel_fifo_gm107.c:940-1038): the engine on `gr`'s
 /// runlist, other than `gr`, whose PBDMAs include `gr`'s PBDMA of that runqueue. Only copy
-/// engines are considered (the GRCE case needs one).
+/// engines are considered (the GRCE case needs one). `None` unless exactly one engine
+/// qualifies: stock fails the allocation with INVALID_STATE otherwise
+/// (`NV_ASSERT_OR_RETURN(partnerParams.numPartners == 1, ...)`, channel_descendant.c:143).
 pub fn grce_partner(engines: &[DeviceInfoEngine], gr: u32, runqueue: u32) -> Option<u32> {
     let src = engines.iter().find(|e| e.rm_engine_type == gr)?;
     if runqueue >= 2 || runqueue >= src.num_pbdmas {
         return None;
     }
     let pbdma = src.pbdma[runqueue as usize];
-    engines
-        .iter()
-        .find(|e| {
-            e.rm_engine_type != gr
-                && is_copy_engine(e.rm_engine_type)
-                && e.runlist == src.runlist
-                && e.pbdma[..(e.num_pbdmas.min(2) as usize)].contains(&pbdma)
-        })
-        .map(|e| e.rm_engine_type)
+    let mut partners = engines.iter().filter(|e| {
+        e.rm_engine_type != gr
+            && is_copy_engine(e.rm_engine_type)
+            && e.runlist == src.runlist
+            && e.pbdma[..(e.num_pbdmas.min(2) as usize)].contains(&pbdma)
+    });
+    let first = partners.next()?;
+    if partners.next().is_some() {
+        return None;
+    }
+    Some(first.rm_engine_type)
 }
 
 // ---- events ----

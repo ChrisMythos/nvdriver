@@ -2062,12 +2062,12 @@ pub(crate) fn ce_object_alloc_620(
         .ok_or(ENOSPC)?;
     let tsg_engine = g.objs.tsg[t].engine;
     let engine = if (1..=8).contains(&tsg_engine) {
-        objabi::grce_partner(
-            &g.engines[..g.num_engines],
-            tsg_engine,
-            u32::from(ch.runqueue),
-        )
-        .unwrap_or(0)
+        // A copy object on a GR channel needs exactly one GRCE partner (channel_descendant.c:142-143); stock fails
+        // before GSP-RM sees the object.
+        match objabi::grce_partner(&g.engines[..g.num_engines], tsg_engine, u32::from(ch.runqueue)) {
+            Some(engine) => engine,
+            None => return Ok(ST_INVALID_STATE),
+        }
     } else {
         tsg_engine
     };

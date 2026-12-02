@@ -405,6 +405,17 @@ fn device_info_620_entries_and_grce_partners() {
         None,
         "a copy engine has no GRCE"
     );
+    // two copy engines sharing the PBDMA: stock's numPartners == 1 check fails (channel_descendant.c:143)
+    let mut ambiguous = engines;
+    let mut twin = *engines.iter().find(|e| e.rm_engine_type == 9).unwrap();
+    twin.rm_engine_type = 0x0c;
+    if let Some(spare) = ambiguous.iter_mut().find(|e| e.rm_engine_type == 0) {
+        *spare = twin;
+    } else {
+        ambiguous[5] = twin;
+    }
+    assert_eq!(grce_partner(&ambiguous, ENGINE_GR0, 0), None);
+    assert_eq!(grce_partner(&ambiguous, ENGINE_GR0, 1), Some(0xa));
     assert!(device_info_entry(&table, DEVICE_INFO_ENTRIES).is_none());
     assert!(
         is_copy_engine(9) && is_copy_engine(0x1c) && !is_copy_engine(0x1d) && !is_copy_engine(1)
