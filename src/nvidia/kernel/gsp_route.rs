@@ -1211,6 +1211,18 @@ fn keep_channel_video(node: &mut Node, g: &Ga10xGpu, client: u32) {
         if !matches!(m.backing, Backing::Video { .. }) {
             return;
         }
+        // one kept copy per range: the USERD of a workload's channels often share one object, and a client whose
+        // free failed again must not take a slot per reference each time
+        if node
+            .classes
+            .memory
+            .objects
+            .iter()
+            .flatten()
+            .any(|o| o.client == 0 && o.duped && o.backing == m.backing)
+        {
+            return;
+        }
         let kept = Object {
             client: 0,
             handle: 0,
