@@ -5589,7 +5589,13 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         match unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) } {
             Ok(raw) => {
                 let owner = unsafe { raw.cast::<R620PreparedDma>().as_ref() };
-                return Err(owner.start_error.unwrap_or(-16));
+                if let Some(error) = owner.start_error {
+                    return Err(error);
+                }
+                // A runtime that stopped but could not be retired (`run_r620_ada_runtime`: the PCI
+                // adapter did not confirm the DMA quiesce) is retired now, under the same lock, and
+                // a fresh runtime boots. An owner that did not complete its stop keeps the GPU busy.
+                retire_stopped_r620(lease, &mut guard).map_err(|_| -16)?;
             }
             Err(-2) => {}
             Err(error) => return Err(error),
