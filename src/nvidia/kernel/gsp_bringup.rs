@@ -2454,8 +2454,12 @@ impl R620PreparedDma {
         };
         let queues = self.linked.as_mut().ok_or((NvStatus(0x40), false))?;
         let start = LinuxClock.monotonic_ns();
+        // Re-poll at once, as stock's reply wait does: kgspRecvPoll_IMPL's for(;;) (kernel_gsp.c:4012-4106) ends each
+        // pass with osSpinLoop(), which is empty (os.c:810-813), and a GSP client's OSTIMER timeout only reads the clock
+        // (gpu_timeout.c:64-77, 367-378). The queue-cursor read in `status_pending` paces the loop; the deadline is
+        // checked on every pass, as `r620_ada_boot_retry` does.
         let deadline = || {
-            unsafe { nv_rs_os_busy_us(10) };
+            core::hint::spin_loop();
             LinuxClock.monotonic_ns().saturating_sub(start) < 10_000_000_000
         };
         let pci = unsafe { (*ptr::addr_of!(RM_FORWARD)).pci };
