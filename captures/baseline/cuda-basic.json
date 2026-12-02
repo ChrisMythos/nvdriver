@@ -1,5 +1,4 @@
 [
-"cuda-basic: alloc class=0xc9c0: stock status=0 size=0 ours status=87 size=0",
 "cuda-basic: extra in ours: control cmd=0x2080200a status=0",
 "cuda-basic: missing in ours: alloc class=0x3e status=0",
 "cuda-basic: missing in ours: alloc class=0x3e status=0",

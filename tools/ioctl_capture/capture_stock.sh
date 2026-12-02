@@ -66,7 +66,9 @@ run)
     # CAPTURE_SUDO=sudo is needed against nvidia_rs when dev mode makes the nodes root-only.
     ${CAPTURE_SUDO:-} env NV_CAPTURE_OUT="$(pwd)/$out" LD_PRELOAD="$(pwd)/$SHIM_DIR/nv_ioctl_capture.so" timeout -k 5 120 "$@" \
         > "captures/$name.stdout" 2> "captures/$name.stderr"
-    echo "exit=$? records=$(wc -l < "$out")"
+    st=$? # the workload's status: replay_live.sh must fail when the workload fails
+    echo "exit=$st records=$(wc -l < "$out")"
+    exit "$st"
     ;;
 restore)
     sync; sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'
