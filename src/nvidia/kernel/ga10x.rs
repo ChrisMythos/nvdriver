@@ -58,10 +58,15 @@ static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 pub(crate) const GR_ENGINE_IDS: usize = 0x1a;
 
 /// One GA10x GPU. Valid all-zero.
+///
+/// The same state serves the R620 Ada session (`gsp_client.rs`, `new_r620`): then `r620` is set, `gsp` is null and the
+/// RPCs go to that session's runtime worker, which owns the GSP-RM queues (`gsp_bringup::r620_rpc`).
 pub(crate) struct Ga10xGpu {
     pub gpu_id: u32,
     pub pci: *mut c_void,
     gsp: *mut Ga10xGsp,
+    /// The GPU is run by the R620 runtime (`gsp_client.rs`), not by this file's GSP-RM 580 boot.
+    pub r620: bool,
     pub mem: Ga10xMem,
     pub sys: SysPool,
     pub objs: Objects,
@@ -97,6 +102,17 @@ impl Ga10xGpu {
 
     /// The RPC with the payload in `scratch[..tx_len]`; the reply replaces it. `(rpc_result, reply bytes)`.
     fn rpc_scratch(&mut self, function: u32, tx_len: usize) -> Result<(u32, usize), i32> {
+        if self.r620 {
+            // the R620 runtime worker sends it and writes the reply into the scratch buffer (no slice of it is live
+            // here while the worker does)
+            return crate::gsp_bringup::r620_rpc(
+                self.pci,
+                function,
+                self.scratch,
+                SCRATCH_BYTES,
+                tx_len,
+            );
+        }
         let s = unsafe { core::slice::from_raw_parts_mut(self.scratch, SCRATCH_BYTES) };
         let gsp = unsafe { &mut *self.gsp };
         gsp.rpc_inplace(function, s, tx_len)
@@ -167,9 +183,10 @@ impl Ga10xGpu {
         Ok(st)
     }
 
-    /// `FREE` (`rpc_free_v03_00`): the RM status.
+    /// `FREE` (`rpc_free_v03_00`): the RM status. 620 CPU-RM sends no parent (`rpcRmApiFree_GSP`, rpc.c:11917-11920).
     #[inline(never)]
     pub fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
+        let parent = if self.r620 { 0 } else { parent };
         let b = self.scratch(FREE_PAYLOAD_BYTES)?;
         for (o, v) in [(0usize, client), (4, parent), (8, object)] {
             fw::wr32(b, o, v).map_err(|_| EINVAL)?;
@@ -185,7 +202,7 @@ impl Ga10xGpu {
 
     /// A control on GSP-RM's internal subdevice (the kernel side's own queries); RM errors as `EREMOTEIO`.
     #[inline(never)]
-    fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(), i32> {
+    pub(crate) fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(), i32> {
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
         match self.rm_control(c, s, cmd, params)? {
             0 => Ok(()),
@@ -529,6 +546,50 @@ pub(crate) fn end(gpu_id: u32) {
             drop(h);
         }
         s.state.store(FREE, Ordering::Release);
+    }
+}
+
+/// The kernel-side layer of a GPU the R620 runtime runs (`gsp_client.rs`): the same state as a GA10x one, with the
+/// R620 static info (`R620ClientInfo::ga10x_static_info`) and the runtime worker as transport. Only the memory side
+/// is set up here: the kernel-side video memory split off the top of the heap (`Ga10xMem::init`). The object tables
+/// start empty; the GR buffers, the device info, the golden context and the events come with the objects routed
+/// through this layer. Runs on the runtime worker. On an error nothing is left.
+#[inline(never)]
+pub(crate) fn new_r620(
+    pci: *mut c_void,
+    gpu_id: u32,
+    info: fw::StaticInfo,
+    bar1_phys: u64,
+    bar1_size: u64,
+) -> Result<*mut Ga10xGpu, i32> {
+    // Safety: Ga10xGpu is valid all-zero (integers, bools, raw pointers, and the all-zero parts below).
+    let mut h = unsafe { Heap::<Ga10xGpu>::zeroed() }.ok_or(ENOMEM)?;
+    let g = h.get();
+    g.gpu_id = gpu_id;
+    g.pci = pci;
+    g.r620 = true;
+    g.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
+    if g.scratch.is_null() {
+        return Err(ENOMEM);
+    }
+    g.mem.r620 = true;
+    if let Err(e) = g.mem.init(pci, info, bar1_phys, bar1_size) {
+        g.teardown();
+        return Err(e);
+    }
+    Ok(h.into_raw())
+}
+
+/// An R620 GPU's layer goes (the runtime stops): its kernel-side state is freed. The video memory it handed GSP-RM is
+/// not touched (GSP-RM unloads next); nothing allocates from it again.
+///
+/// # Safety
+/// `p` came from [`new_r620`], is no longer published and is not used again.
+#[inline(never)]
+pub(crate) unsafe fn end_r620(p: *mut Ga10xGpu) {
+    if let Some(mut h) = unsafe { Heap::from_raw(p) } {
+        h.get().teardown();
+        drop(h);
     }
 }
 

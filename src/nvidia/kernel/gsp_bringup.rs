@@ -23,6 +23,8 @@ use crate::{
     dma::LinuxDma,
     gpu::{GpuLease, LockedGpuRegisters, SoftwareOperations, SoftwareOwner},
 };
+#[cfg(not(nv_rs_edu_guest))]
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::{ffi::c_void, mem, ptr, ptr::NonNull};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
@@ -37,7 +39,7 @@ use nv_rs_core::{
             LibosMemoryRegionInitArgument, LibosMemoryRegionKind, LibosMemoryRegionLoc,
         },
         gsp_image,
-        gsp_info::{R620GpuIdentity, R620PciInfo, R620StaticInfo, R620SystemInfo},
+        gsp_info::{R620ClientInfo, R620GpuIdentity, R620PciInfo, R620StaticInfo, R620SystemInfo},
         gsp_rpc::{
             encode_channel_alloc_620, encode_set_page_directory_620, event, func,
             promote_fault_method_buffers_params, set_page_directory_params_620,
@@ -112,6 +114,19 @@ const NOTE_GSP_ADA_SUSPEND_FAILED: u32 = 0x4753_0013;
 const NOTE_GSP_ADA_GFW_BOOT: u32 = 0x4753_0014;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GSP_ADA_GFW_WAIT_US: u32 = 0x4753_0015;
+/// GSP-client layer of the R620 session (`gsp_client.rs`): its start (0 or errno), the kernel-side area's floor and
+/// the last byte of the client heap (MiB), the BAR1 window (MiB mapped from VRAM 0; 0: none).
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_CLIENT_START: u32 = 0x4753_0040;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_CLIENT_AREA_MB: u32 = 0x4753_0041;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_CLIENT_HEAP_LAST_MB: u32 = 0x4753_0042;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_CLIENT_BAR1_MB: u32 = 0x4753_0043;
+/// A runtime request timed out (the errno): the session is treated as wedged, no further request is issued.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GSP_RUNTIME_WEDGED: u32 = 0x4753_004a;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_GSP_ADA_STATUS_HEADER: u32 = 0x4753_0020;
 #[cfg(not(nv_rs_edu_guest))]
@@ -613,10 +628,16 @@ impl R620PreparedDma {
         self.linked = Some(queues);
         self.identity.set_static_info(&info);
         // The heap CPU-RM manages, from the static-info FB region table; the RM forwarder
-        // installs it for the RM API (`rm_install_fb_region`).
+        // installs it for the RM API (`rm_install_fb_region`). The GSP-client facts (internal
+        // handles, BAR1 root, engines) and the FB length are for the GSP-client layer, which
+        // the runtime sets up next (`r620_client_start`).
         #[cfg(not(nv_rs_edu_guest))]
         {
-            rm_forward().static_fb_heap = info.fb_heap;
+            let state = rm_forward();
+            state.static_fb_heap = info.fb_heap;
+            state.client_info = info.client_info();
+            state.fb_length = info.framebuffer_bytes.unwrap_or(0);
+            state.client_heap = None;
         }
         self.chip_id0 = chip_id0;
         self.poll_limit = poll_limit;
@@ -940,12 +961,22 @@ fn run_r620_ada_runtime(
         return Err(error);
     }
     unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 3) };
+    // The GSP-client layer before any client exists: its kernel-side video memory and the
+    // BAR1 window, register work this worker does with the register lock held.
+    r620_client_start(pci, owner);
     drop(guard);
     // The runtime worker releases and reacquires the global RM API lock here.
     // Do not hold the per-device operation mutex while clients are admitted.
     r620_runtime_park(lease, frame, pci);
 
-    let mut guard = unsafe { lease.lock_register_io() }?;
+    // The layer goes before GSP-RM: unpublished under the RM API node's lock (its users hold
+    // it), then freed with the registers held (freeing a VA space's directories reads them).
+    let layer = crate::gsp_client::r620_unpublish();
+    let guard = unsafe { lease.lock_register_io() };
+    if !layer.is_null() {
+        unsafe { crate::ga10x::end_r620(layer) };
+    }
+    let mut guard = guard?;
     let mut raw = unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) }?
         .cast::<R620PreparedDma>();
     let stop_ns = LinuxClock.monotonic_ns();
@@ -1047,6 +1078,12 @@ const RM_REQ_ALLOC: u32 = 2;
 const RM_REQ_FREE: u32 = 3;
 #[cfg(not(nv_rs_edu_guest))]
 const RM_REQ_SET_PAGE_DIRECTORY: u32 = 4;
+/// A raw GSP-RM RPC of the GSP-client layer (`RmForward::client_rpc`): no mirroring, no rewriting.
+#[cfg(not(nv_rs_edu_guest))]
+const RM_REQ_RPC: u32 = 5;
+/// A register primitive of the GSP-client layer's memory side (`RmForward::client_mem`).
+#[cfg(not(nv_rs_edu_guest))]
+const RM_REQ_MEM: u32 = 6;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_RM_FWD_CONTROL: u32 = 0x4753_0030;
 #[cfg(not(nv_rs_edu_guest))]
@@ -1077,6 +1114,27 @@ struct RmRequest {
     status: u32,
 }
 
+/// One `RM_REQ_RPC`: the payload is `buffer[..tx_len]`; the worker writes the reply payload there (at most `capacity`
+/// bytes), its length, the RPC result, and 0 or the transport's errno.
+#[cfg(not(nv_rs_edu_guest))]
+struct ClientRpc {
+    function: u32,
+    buffer: *mut u8,
+    capacity: usize,
+    tx_len: usize,
+    reply_len: usize,
+    result: u32,
+    errno: i32,
+}
+
+/// One `RM_REQ_MEM`: the primitive, then what it read and 0 or its errno.
+#[cfg(not(nv_rs_edu_guest))]
+struct ClientMem {
+    op: crate::ga10x_mem::MemOp,
+    value: u64,
+    errno: i32,
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 struct RmForward {
     pci: *mut c_void,
@@ -1099,8 +1157,16 @@ struct RmForward {
     chan_ctl: [u8; PROMOTE_FAULT_METHOD_BUFFERS_PARAMS],
     tsgs: [TsgMethodBuffers; RM_TSG_MAX],
     next_chid: u32,
-    fb_top: u64,
-    next_internal: u32,
+    /// The GSP-client facts of the running session's static info (`R620StaticInfo::client_info`) and its FB length.
+    client_info: R620ClientInfo,
+    fb_length: u64,
+    /// The heap clients allocate from once the GSP-client layer split its own memory off (`gsp_client.rs`).
+    client_heap: Option<(u64, u64)>,
+    client_rpc: ClientRpc,
+    client_mem: ClientMem,
+    /// A request timed out: the worker may still be serving it, with this state. No request is issued until the next
+    /// runtime publishes itself (`rm_forward_publish`).
+    wedged: bool,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1165,8 +1231,24 @@ static mut RM_FORWARD: RmForward = RmForward {
         }
     }; RM_TSG_MAX],
     next_chid: 0,
-    fb_top: 0,
-    next_internal: 0xfe00_0000,
+    client_info: R620ClientInfo::EMPTY,
+    fb_length: 0,
+    client_heap: None,
+    client_rpc: ClientRpc {
+        function: 0,
+        buffer: ptr::null_mut(),
+        capacity: 0,
+        tx_len: 0,
+        reply_len: 0,
+        result: 0,
+        errno: 0,
+    },
+    client_mem: ClientMem {
+        op: crate::ga10x_mem::MemOp::TlbInvalidate(0),
+        value: 0,
+        errno: 0,
+    },
+    wedged: false,
 };
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1244,6 +1326,76 @@ fn rm_forward_publish(pci: *mut c_void) {
     state.usd_sent = false;
     // Static GR info belongs to the GSP-RM session that reported it.
     state.gr_valid = false;
+    state.wedged = false;
+}
+
+/// One runtime request at a time: `RmForward::request` and the GSP-client layer's request state are shared by every
+/// requester. Requesters normally hold the RM API node's lock and never wait here; the UVM node's mmap and VMA-close
+/// paths do not hold it and can reach the TLB invalidate (managed ranges).
+#[cfg(not(nv_rs_edu_guest))]
+static RM_REQUEST_SLOT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(not(nv_rs_edu_guest))]
+struct RmRequestSlot;
+
+#[cfg(not(nv_rs_edu_guest))]
+impl RmRequestSlot {
+    /// Sleeps until the slot is free, for longer than a request can take (15 s); `None` after that.
+    fn acquire() -> Option<Self> {
+        let start = LinuxClock.monotonic_ns();
+        while RM_REQUEST_SLOT
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            if LinuxClock.monotonic_ns().saturating_sub(start) > 20_000_000_000 {
+                return None;
+            }
+            unsafe { nv_rs_os_sleep_us(50) };
+        }
+        Some(Self)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for RmRequestSlot {
+    fn drop(&mut self) {
+        RM_REQUEST_SLOT.store(false, Ordering::Release);
+    }
+}
+
+/// Hands `request` to the runtime worker and waits for it (`nv_rs_runtime_request_rm`), holding the request slot:
+/// `setup` writes request state beside `RmForward::request` first, `finish` reads the results before the slot goes.
+/// `Ok((request status, finish's value))`, or the errno of the hand-over. After a timeout the worker may still be
+/// serving that request with this state, so the session counts as wedged: later requests fail with -EIO instead of
+/// overwriting it (the analysis's "worker timeout leaves a dangling parameter pointer"). Never call it on the worker.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_request_with<T>(
+    state: &mut RmForward,
+    request: RmRequest,
+    setup: impl FnOnce(&mut RmForward),
+    finish: impl FnOnce(&RmForward) -> T,
+) -> Result<(u32, T), i32> {
+    let _slot = RmRequestSlot::acquire().ok_or(-16)?;
+    if state.wedged {
+        return Err(-5);
+    }
+    setup(state);
+    state.request = request;
+    let rc = unsafe { nv_rs_runtime_request_rm(state.pci) };
+    if rc == -110 {
+        state.wedged = true;
+        unsafe { nv_rs_bringup_note(state.pci, NOTE_GSP_RUNTIME_WEDGED, rc as u32) };
+    }
+    if rc != 0 {
+        return Err(rc);
+    }
+    Ok((state.request.status, finish(state)))
+}
+
+/// [`rm_request_with`] for a plain request: its status.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_request(state: &mut RmForward, request: RmRequest) -> Result<u32, i32> {
+    rm_request_with(state, request, |_| {}, |_| ()).map(|(status, ())| status)
 }
 
 /// The shared-data page allocation (0 before the first RM_USER_SHARED_DATA object).
@@ -1260,10 +1412,11 @@ pub(crate) fn r620_usd_register(token: u64, dma: u64) {
     state.usd_sent = false;
 }
 
-/// One forwarded control on `object`; `params` points into `RmForward`.
+/// One forwarded control on `object`; `params` points into `RmForward`. The RM status, or
+/// `RM_STATUS_INVALID_STATE` when the request did not reach the worker.
 #[cfg(not(nv_rs_edu_guest))]
-fn rm_usd_control(state: &mut RmForward, ids: (u32, u32), cmd: u32, params: *mut u8, len: usize) -> bool {
-    state.request = RmRequest {
+fn rm_usd_control(state: &mut RmForward, ids: (u32, u32), cmd: u32, params: *mut u8, len: usize) -> u32 {
+    let request = RmRequest {
         kind: RM_REQ_CONTROL,
         client: ids.0,
         parent: 0,
@@ -1273,7 +1426,7 @@ fn rm_usd_control(state: &mut RmForward, ids: (u32, u32), cmd: u32, params: *mut
         params_len: len,
         status: 0,
     };
-    unsafe { nv_rs_runtime_request_rm(state.pci) == 0 && state.request.status == 0 }
+    rm_request(state, request).unwrap_or(RM_STATUS_INVALID_STATE)
 }
 
 /// `NV2080_CTRL_INTERNAL_STATIC_GR_GET_INFO_PARAMS` (620.73.04 ctrl2080internal.h):
@@ -1301,9 +1454,9 @@ pub(crate) fn r620_ada_gr_info(_gpu: u32, client: u32, subdevice: u32, index: u3
         }
         zero_bytes_novec(&mut state.gr_params);
         let buffer = state.gr_params.as_mut_ptr();
-        if !rm_usd_control(state, (client, subdevice), CMD_INTERNAL_STATIC_KGR_GET_INFO, buffer, GR_STATIC_INFO_PARAMS) {
-            let status = state.request.status;
-            return NvStatus(if status != 0 { status } else { RM_STATUS_INVALID_STATE });
+        let status = rm_usd_control(state, (client, subdevice), CMD_INTERNAL_STATIC_KGR_GET_INFO, buffer, GR_STATIC_INFO_PARAMS);
+        if status != 0 {
+            return NvStatus(status);
         }
         state.gr_valid = true;
     }
@@ -1339,7 +1492,7 @@ fn rm_usd_publish_memory(state: &mut RmForward, ids: (u32, u32)) {
         wr_u32_le(&mut state.usd_fb, 4 + slot * 8, *index);
     }
     let buffer = state.usd_fb.as_mut_ptr();
-    if !rm_usd_control(state, ids, 0x2080_1303, buffer, 1028) {
+    if rm_usd_control(state, ids, 0x2080_1303, buffer, 1028) != 0 {
         return;
     }
     rm_fb_heap_override(&mut state.usd_fb, unsafe { crate::rmapi_node::r620_video_heap(ids.0, ids.1) });
@@ -1373,13 +1526,13 @@ fn rm_usd_start(state: &mut RmForward, client: u32, subdevice: u32) {
     let dma = state.usd_dma;
     state.usd_params[8..16].copy_from_slice(&dma.to_le_bytes());
     let buffer = state.usd_params.as_mut_ptr();
-    if !rm_usd_control(state, ids, 0x2080_0afe, buffer, 16) {
+    if rm_usd_control(state, ids, 0x2080_0afe, buffer, 16) != 0 {
         return;
     }
     state.usd_params[..8].copy_from_slice(&u64::MAX.to_le_bytes());
     state.usd_params[8..12].copy_from_slice(&1000u32.to_le_bytes());
     state.usd_params[12..16].copy_from_slice(&[0; 4]);
-    if !rm_usd_control(state, ids, 0x2080_0aff, buffer, 16) {
+    if rm_usd_control(state, ids, 0x2080_0aff, buffer, 16) != 0 {
         return;
     }
     state.usd_sent = true;
@@ -1398,10 +1551,11 @@ fn rm_install_fb_region(state: &mut RmForward, client: u32) -> bool {
         return false;
     };
     // The heap is the static-info region table's (`R620StaticInfo::fb_heap`, what
-    // `memmgrInitFbRegionsHal` uses). The runtime answer is only a fallback for a session
+    // `memmgrInitFbRegionsHal` uses), less the top the GSP-client layer keeps for its own
+    // objects (`client_heap`). The runtime answer is only a fallback for a session
     // without one: GSP-RM reports just its own internal heap there (0x2a0000..0x1fcffff,
     // ~29 MiB, on an RTX 4090).
-    if let Some((base, last)) = state.static_fb_heap {
+    if let Some((base, last)) = state.client_heap.or(state.static_fb_heap) {
         return unsafe { crate::rmapi_node::register_r620_video_region(client, subdevice, base, last) };
     }
     if unsafe { crate::rmapi_node::r620_video_heap(client, subdevice) }.is_some() {
@@ -1409,7 +1563,7 @@ fn rm_install_fb_region(state: &mut RmForward, client: u32) -> bool {
     }
     zero_bytes_novec(&mut state.usd_fb[..FB_REGION_PARAMS]);
     let buffer = state.usd_fb.as_mut_ptr();
-    if !rm_usd_control(state, (client, subdevice), 0x2080_1320, buffer, FB_REGION_PARAMS) {
+    if rm_usd_control(state, (client, subdevice), 0x2080_1320, buffer, FB_REGION_PARAMS) != 0 {
         return false;
     }
     let Some((base, last)) = parse_r620_fb_region(&state.usd_fb) else {
@@ -1490,7 +1644,7 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
             } else if live
                 && (status == RM_STATUS_NOT_SUPPORTED || (matches!(class, 0x9067 | 0xc56f) && status == 0x57))
             {
-                state.request = RmRequest {
+                let request = RmRequest {
                     kind: RM_REQ_ALLOC,
                     client,
                     parent,
@@ -1500,14 +1654,14 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                     params_len: params.len(),
                     status: 0,
                 };
-                if unsafe { nv_rs_runtime_request_rm(state.pci) } == 0 {
-                    wr_u32_le(top, status_off, state.request.status);
-                    if state.request.status == 0 {
+                if let Ok(status) = rm_request(state, request) {
+                    wr_u32_le(top, status_off, status);
+                    if status == 0 {
                         state.record(client, parent, object, class, params, true);
                     }
                     // Local FB frames of a video object GSP-RM owns: offset and size come
                     // back in NV_MEMORY_ALLOCATION_PARAMS.
-                    if state.request.status == 0 && class == 0x40 && params.len() >= 88 {
+                    if status == 0 && class == 0x40 && params.len() >= 88 {
                         let size = rd_u64_le(params, 64);
                         let offset = rd_u64_le(params, 80);
                         let kind = rd_u32_le(params, 32) as u8;
@@ -1557,7 +1711,7 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                 wr_u32_le(top, 28, 0);
                 return;
             }
-            state.request = RmRequest {
+            let request = RmRequest {
                 kind: RM_REQ_CONTROL,
                 client: rd_u32_le(top, 0),
                 parent: 0,
@@ -1567,8 +1721,7 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                 params_len: params.len(),
                 status: 0,
             };
-            if unsafe { nv_rs_runtime_request_rm(state.pci) } == 0 {
-                let status = state.request.status;
+            if let Ok(status) = rm_request(state, request) {
                 wr_u32_le(top, 28, status);
                 if status == 0 && cmd == 0x2080_1303 {
                     let (client, object) = (rd_u32_le(top, 0), rd_u32_le(top, 4));
@@ -1583,7 +1736,7 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
             }
             let (client, object) = (rd_u32_le(top, 0), rd_u32_le(top, 8));
             if state.forget(client, object) {
-                state.request = RmRequest {
+                let request = RmRequest {
                     kind: RM_REQ_FREE,
                     client,
                     parent: 0,
@@ -1593,7 +1746,7 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                     params_len: 0,
                     status: 0,
                 };
-                if unsafe { nv_rs_runtime_request_rm(state.pci) } == 0 && state.request.status == 0 {
+                if rm_request(state, request) == Ok(0) {
                     wr_u32_le(top, 12, 0);
                 }
             }
@@ -1874,48 +2027,13 @@ fn rm_send_control(
     }
 }
 
-/// Takes `bytes` of framebuffer from the top of the region GSP-RM reported, and records it
-/// as a video object of the client so the local allocator does not hand it out again.
+/// Video memory for the forwarder's own GSP-RM objects (instance blocks, method buffers): zeroed,
+/// from the GSP-client layer's kernel-side area (`gsp_client::r620_kernel_fb_alloc`), which the
+/// heap clients allocate from does not include, so no client object can overlap it. Never
+/// freed: the forwarder does not learn when GSP-RM stops using it. Runs on the worker.
 #[cfg(not(nv_rs_edu_guest))]
-fn rm_fb_internal_alloc(state: &mut RmForward, client: u32, parent: u32, bytes: u64) -> Option<u64> {
-    let (base, last) = unsafe { crate::rmapi_node::r620_video_region(client, parent)? };
-    if state.fb_top == 0 || state.fb_top > last + 1 {
-        state.fb_top = (last + 1) & !0xfff;
-    }
-    let bytes = (bytes + 0xfff) & !0xfff;
-    let start = state.fb_top.checked_sub(bytes)?;
-    if start < base {
-        return None;
-    }
-    state.next_internal = state.next_internal.wrapping_add(1);
-    let handle = state.next_internal;
-    if !unsafe { crate::rmapi_node::register_forwarded_video(client, parent, handle, start, bytes, 0) } {
-        return None;
-    }
-    state.fb_top = start;
-    Some(start)
-}
-
-/// Zeroes framebuffer through the PRAMIN window (the CPU has no BAR1/BAR2 mapping yet).
-#[cfg(not(nv_rs_edu_guest))]
-fn rm_fb_zero(io: &mut LockedGpuRegisters, address: u64, bytes: u64) -> bool {
-    const WINDOW: u32 = 0x1700;
-    const PRAMIN: u32 = 0x70_0000;
-    let Ok(saved) = io.read(WINDOW) else { return false };
-    let mut done = 0u64;
-    let mut ok = true;
-    while done < bytes && ok {
-        let at = address + done;
-        ok = io.write(WINDOW, (at >> 16) as u32).is_ok();
-        let mut offset = (at & 0xffff) as u32;
-        while ok && offset < 0x1_0000 && done < bytes {
-            ok = io.write(PRAMIN + offset, 0).is_ok();
-            offset += 4;
-            done += 4;
-        }
-    }
-    let _ = io.write(WINDOW, saved);
-    ok
+fn rm_fb_internal_alloc(bytes: u64) -> Option<u64> {
+    crate::gsp_client::r620_kernel_fb_alloc(bytes, 0x1000)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1984,12 +2102,9 @@ fn rm_tsg_method_buffers(
     }
     let mut buffers = [MemDescParams { base: 0, size, address_space: ADDR_FBMEM, cache_attrib: 0 }; 2];
     for slot in buffers.iter_mut() {
-        let Some(base) = rm_fb_internal_alloc(state, client, subdevice, size) else {
+        let Some(base) = rm_fb_internal_alloc(size) else {
             return Err(NvStatus::INSUFFICIENT_RESOURCES.0);
         };
-        if !rm_fb_zero(io, base, (size + 0xfff) & !0xfff) {
-            return Err(RM_STATUS_INVALID_STATE);
-        }
         slot.base = base;
     }
     let encoded = promote_fault_method_buffers_params(&buffers);
@@ -2054,12 +2169,9 @@ fn rm_channel_alloc(
     } else {
         None
     };
-    let Some(instance_base) = rm_fb_internal_alloc(state, client, subdevice, 0x1000) else {
+    let Some(instance_base) = rm_fb_internal_alloc(0x1000) else {
         return NvStatus::INSUFFICIENT_RESOURCES.0;
     };
-    if !rm_fb_zero(io, instance_base, 0x1000) {
-        return RM_STATUS_INVALID_STATE;
-    }
     let instance = MemDescParams { base: instance_base, size: 0x1000, address_space: ADDR_FBMEM, cache_attrib: 1 };
     let mut inputs = ChannelAllocInputs {
         chid: state.next_chid,
@@ -2102,6 +2214,41 @@ fn rm_channel_alloc(
     status
 }
 
+/// `RM_REQ_RPC` on the worker: the GSP-client layer's RPC, its reply payload copied into the
+/// requester's buffer. The buffer is the layer's scratch (`Ga10xGpu`), heap memory that
+/// outlives a request the requester stopped waiting for.
+#[cfg(not(nv_rs_edu_guest))]
+fn service_client_rpc(
+    owner: &mut R620PreparedDma,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    state: &mut RmForward,
+) {
+    let sequence = rm_next_sequence(state);
+    let rpc = &mut state.client_rpc;
+    if rpc.buffer.is_null() || rpc.tx_len > rpc.capacity {
+        rpc.errno = -22;
+        return;
+    }
+    let buffer = unsafe { core::slice::from_raw_parts_mut(rpc.buffer, rpc.capacity) };
+    match owner.rm_rpc(io, frame, sequence, rpc.function, &buffer[..rpc.tx_len]) {
+        Ok((result, bytes)) => {
+            let reply = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+            let length = bytes
+                .min(rpc.capacity)
+                .min(frame.len().saturating_sub(reply));
+            copy_bytes_novec(&mut buffer[..length], &frame[reply..reply + length]);
+            rpc.reply_len = length;
+            rpc.result = result;
+            rpc.errno = 0;
+        }
+        Err(status) => {
+            rpc.result = status.0;
+            rpc.errno = -5;
+        }
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 {
     let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
@@ -2127,9 +2274,32 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
     } else {
         unsafe { core::slice::from_raw_parts_mut(state.request.params, state.request.params_len) }
     };
-    let mirror = if kind == RM_REQ_FREE { 0 } else { rm_mirror_client(owner, &mut guard, frame, state, client) };
+    // The forwarded client requests mirror the client's objects first; the GSP-client layer's
+    // own RPCs and register primitives concern no client object.
+    let mirror = if matches!(
+        kind,
+        RM_REQ_CONTROL | RM_REQ_ALLOC | RM_REQ_SET_PAGE_DIRECTORY
+    ) {
+        rm_mirror_client(owner, &mut guard, frame, state, client)
+    } else {
+        0
+    };
     let status = if mirror != 0 {
         mirror
+    } else if kind == RM_REQ_RPC {
+        service_client_rpc(owner, &mut guard, frame, state);
+        0
+    } else if kind == RM_REQ_MEM {
+        // under the register lock taken above, like this worker's own PRAMIN use
+        let mem = &mut state.client_mem;
+        match mem.op.run(crate::ga10x_gsp::Regs(pci)) {
+            Ok(value) => {
+                mem.value = value;
+                mem.errno = 0;
+            }
+            Err(errno) => mem.errno = errno,
+        }
+        0
     } else if kind == RM_REQ_CONTROL {
         rm_send_control(owner, &mut guard, frame, state, (client, object, class_or_cmd), params)
     } else if kind == RM_REQ_ALLOC && class_or_cmd == 0xc56f {
@@ -2161,7 +2331,7 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
         }
     };
     let note = if kind == RM_REQ_CONTROL { NOTE_RM_FWD_CONTROL } else { NOTE_RM_FWD_ALLOC };
-    if kind != RM_REQ_FREE && kind != RM_REQ_SET_PAGE_DIRECTORY {
+    if matches!(kind, RM_REQ_CONTROL | RM_REQ_ALLOC) {
         unsafe {
             nv_rs_bringup_note(pci, note, class_or_cmd);
             nv_rs_bringup_note(pci, note, status);
@@ -2169,6 +2339,42 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
     }
     state.request.status = status;
     0
+}
+
+/// Sets up the GSP-client layer of this session (`gsp_client::r620_start`) from its static info, and publishes the
+/// heap clients allocate from: the static-info heap less the kernel-side area at its top. Runs on the worker with the
+/// GPU's register lock held, before the runtime admits clients. A failure leaves the session without the layer (no
+/// kernel-side memory, no BAR1 window); the heap then stays whole, as before.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn r620_client_start(pci: *mut c_void, owner: &mut R620PreparedDma) {
+    let state = rm_forward();
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    let client = state.client_info;
+    let info =
+        client.ga10x_static_info(state.fb_length, state.static_fb_heap, owner.identity.gid());
+    let started = crate::gsp_client::r620_start(pci, gpu_id, info, client.bar1_pde_base.is_some());
+    state.client_heap = crate::gsp_client::r620_client_heap(gpu_id);
+    owner.identity.client_heap = state.client_heap;
+    let floor =
+        crate::gsp_client::r620_get(gpu_id).map_or(u32::MAX, |g| (g.mem.int_floor >> 20) as u32);
+    let bar1 = crate::gsp_client::r620_bar1_window(gpu_id).unwrap_or(0);
+    unsafe {
+        nv_rs_bringup_note(
+            pci,
+            NOTE_GSP_CLIENT_START,
+            started.err().unwrap_or(0) as u32,
+        );
+        nv_rs_bringup_note(pci, NOTE_GSP_CLIENT_AREA_MB, floor);
+        nv_rs_bringup_note(
+            pci,
+            NOTE_GSP_CLIENT_HEAP_LAST_MB,
+            state
+                .client_heap
+                .map_or(u32::MAX, |(_, last)| (last >> 20) as u32),
+        );
+        nv_rs_bringup_note(pci, NOTE_GSP_CLIENT_BAR1_MB, (bar1 >> 20) as u32);
+    }
 }
 
 /// Parks the runtime worker, servicing forwarded client RM requests until stop.
@@ -2218,7 +2424,7 @@ pub(crate) fn r620_set_page_directory(
         return NvStatus::NOT_SUPPORTED;
     }
     let mut params = set_page_directory_params_620(address, entries, sysmem, va_space);
-    state.request = RmRequest {
+    let request = RmRequest {
         kind: RM_REQ_SET_PAGE_DIRECTORY,
         client,
         parent: device,
@@ -2228,11 +2434,117 @@ pub(crate) fn r620_set_page_directory(
         params_len: params.len(),
         status: 0,
     };
-    if unsafe { nv_rs_runtime_request_rm(state.pci) } != 0 {
-        NvStatus(0x0f)
-    } else {
-        NvStatus(state.request.status)
+    NvStatus(rm_request(state, request).unwrap_or(0x0f))
+}
+
+/// A GSP-RM RPC of the GSP-client layer (`Ga10xGpu::rpc_scratch` on the R620 GPU `pci`):
+/// `buffer[..tx_len]` is the payload, the reply payload replaces it (at most `capacity` bytes).
+/// `(RPC result, reply bytes)` as `Ga10xGsp::rpc_inplace` returns them. The runtime worker
+/// sends it; on the worker itself, which sends its RPCs directly, it fails with -EDEADLK.
+/// The caller holds the RM API node's lock (one request at a time).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_rpc(
+    pci: *mut c_void,
+    function: u32,
+    buffer: *mut u8,
+    capacity: usize,
+    tx_len: usize,
+) -> Result<(u32, usize), i32> {
+    let state = rm_forward();
+    if pci.is_null() || state.pci != pci {
+        return Err(-19);
     }
+    if unsafe { nv_rs_r620_ada_runtime_requested(pci) } {
+        return Err(-35);
+    }
+    if buffer.is_null() || tx_len > capacity {
+        return Err(-22);
+    }
+    let request = RmRequest {
+        kind: RM_REQ_RPC,
+        client: 0,
+        parent: 0,
+        object: 0,
+        class_or_cmd: function,
+        params: ptr::null_mut(),
+        params_len: 0,
+        status: 0,
+    };
+    let (_, (result, reply_len, errno)) = rm_request_with(
+        state,
+        request,
+        |state| {
+            state.client_rpc = ClientRpc {
+                function,
+                buffer,
+                capacity,
+                tx_len,
+                reply_len: 0,
+                result: 0,
+                errno: -5,
+            }
+        },
+        |state| {
+            (
+                state.client_rpc.result,
+                state.client_rpc.reply_len,
+                state.client_rpc.errno,
+            )
+        },
+    )?;
+    if errno != 0 {
+        return Err(errno);
+    }
+    Ok((result, reply_len))
+}
+
+/// A register primitive of the GSP-client layer's memory side on the R620 GPU `pci`
+/// (`Ga10xMem::r620`). `None` on the runtime worker: it holds the GPU's register lock while it
+/// runs, so the caller does the access itself. Otherwise the worker does it under that lock,
+/// serialized with its own register and PRAMIN use: `Some(value read, or errno)`. The caller
+/// holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_mem_op(
+    pci: *mut c_void,
+    op: crate::ga10x_mem::MemOp,
+) -> Option<Result<u64, i32>> {
+    if pci.is_null() {
+        return Some(Err(-19));
+    }
+    if unsafe { nv_rs_r620_ada_runtime_requested(pci) } {
+        return None;
+    }
+    let state = rm_forward();
+    if state.pci != pci {
+        return Some(Err(-19));
+    }
+    let request = RmRequest {
+        kind: RM_REQ_MEM,
+        client: 0,
+        parent: 0,
+        object: 0,
+        class_or_cmd: 0,
+        params: ptr::null_mut(),
+        params_len: 0,
+        status: 0,
+    };
+    let done = rm_request_with(
+        state,
+        request,
+        |state| {
+            state.client_mem = ClientMem {
+                op,
+                value: 0,
+                errno: -5,
+            }
+        },
+        |state| (state.client_mem.value, state.client_mem.errno),
+    );
+    Some(match done {
+        Ok((_, (value, 0))) => Ok(value),
+        Ok((_, (_, errno))) => Err(errno),
+        Err(errno) => Err(errno),
+    })
 }
 
 /// One poll of the unload wait (`kgspWaitForProcessorSuspend(bProcessRpcs = NV_TRUE)`):

@@ -241,8 +241,18 @@ impl OsMemory for KernelOs {
         descriptor: i32,
     ) -> Result<u64, NvStatus> {
         let mut address = 0u64;
+        // The R620 Ada GPU: video memory is CPU-visible only through the BAR1 window its GSP-client layer mapped (VRAM 1:1
+        // from 0, `gsp_client::r620_bar1_window`); outside it, or without one, BAR1 maps nothing.
         #[cfg(not(nv_rs_edu_guest))]
-        let bar1_offset = offset.wrapping_add(super::bar1_identity_base(gpu));
+        let bar1_offset = match crate::gsp_client::r620_bar1_window(gpu) {
+            Some(window) => {
+                if offset.checked_add(length).is_none_or(|end| end > window) {
+                    return Err(nv_rs_core::rmapi::status::NO_MEMORY);
+                }
+                offset
+            }
+            None => offset.wrapping_add(super::bar1_identity_base(gpu)),
+        };
         #[cfg(nv_rs_edu_guest)]
         let bar1_offset = {
             let _ = gpu;

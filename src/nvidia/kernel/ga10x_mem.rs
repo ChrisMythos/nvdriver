@@ -15,10 +15,15 @@
 //!  - VA spaces whose page tables the kernel side owns, with GSP-RM's server-reserved range.
 //!
 //! Callers hold the RM API node's lock, or are the boot before the GPU is published.
+//!
+//! The same layer serves the R620 Ada session (`gsp_client.rs`): there the runtime worker owns the GPU's registers
+//! between requests, so the PRAMIN window and the TLB invalidate (`Ga10xMem::r620`) run on that worker, under the
+//! register lock it holds while it serves one (`gsp_bringup::r620_mem_op`). The bookkeeping stays with the caller.
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::gpu::gsp_client::{self as client, InvalidateScope, ServerPdeLevel};
 
 unsafe extern "C" {
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
@@ -30,17 +35,17 @@ unsafe extern "C" {
 
 const PBUS_BAR0_WINDOW: u32 = 0x1700;
 const PRAMIN: u32 = 0x70_0000;
-const VF_MMU_INVALIDATE_PDB: u32 = 0xb8_0000 + 0x30a0;
-const VF_MMU_INVALIDATE_UPDB: u32 = 0xb8_0000 + 0x30a4;
-const VF_MMU_INVALIDATE: u32 = 0xb8_0000 + 0x30b0;
+const VF_MMU_INVALIDATE_PDB: u32 = client::VF_MMU_INVALIDATE_PDB;
+const VF_MMU_INVALIDATE_UPDB: u32 = client::VF_MMU_INVALIDATE_UPPER_PDB;
+const VF_MMU_INVALIDATE: u32 = client::VF_MMU_INVALIDATE;
 
 /// Kernel-side video memory: 512 MiB at the top of the client heap.
-pub(crate) const INTERNAL_BYTES: u64 = 512 << 20;
+pub(crate) const INTERNAL_BYTES: u64 = client::KERNEL_AREA_BYTES;
 const INTERNAL_PAGES: usize = (INTERNAL_BYTES >> 12) as usize;
 
-/// `SPLIT_VAS_SERVER_RM_MANAGED_VA_START` / `_SIZE`: GSP-RM's range in a kernel-managed VA space.
-pub(crate) const SPLIT_VAS_START: u64 = 0x1_0000_0000;
-pub(crate) const SPLIT_VAS_SIZE: u64 = 0x2000_0000;
+/// `SPLIT_VAS_SERVER_RM_MANAGED_VA_START`: GSP-RM's range in a kernel-managed VA space starts here (its size is
+/// `gsp_client::SPLIT_VAS_SERVER_RM_MANAGED_VA_SIZE`).
+pub(crate) const SPLIT_VAS_START: u64 = client::SPLIT_VAS_SERVER_RM_MANAGED_VA_START;
 
 /// MMU v2 PDE to video memory: address 53:8 = pa >> 12 (pa >> 4), aperture 2:1 = 1.
 pub(crate) const fn pde_vid(pa: u64) -> u64 {
@@ -67,6 +72,138 @@ pub(crate) struct Ga10xMem {
     pub int_peak: u64,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
+    /// The R620 Ada session's memory side (`gsp_client.rs`): the register primitives below go to the runtime worker
+    /// unless the caller is that worker. False (all-zero) on a GA10x.
+    pub r620: bool,
+}
+
+// ---- the register primitives: the PRAMIN window and the TLB invalidate ----
+//
+// Direct BAR0 accesses. Every caller serializes them: a GA10x through the RM API node's lock (or the boot), the R620
+// runtime worker by holding the GPU's register lock.
+
+/// Points the 1 MiB window at `fb` (64 KiB steps); returns the BAR0 offset of `fb`.
+fn window(regs: Regs, fb: u64) -> u32 {
+    let want = (fb >> 16) as u32; // TARGET (25:24) 0: video memory
+    if regs.rd(PBUS_BAR0_WINDOW) != want {
+        regs.wr(PBUS_BAR0_WINDOW, want);
+        let _ = regs.rd(PBUS_BAR0_WINDOW);
+    }
+    PRAMIN + (fb & 0xffff) as u32
+}
+
+pub(crate) fn fb_rd32(regs: Regs, fb: u64) -> u32 {
+    let a = window(regs, fb);
+    regs.rd(a)
+}
+
+pub(crate) fn fb_wr32(regs: Regs, fb: u64, v: u32) {
+    let a = window(regs, fb);
+    regs.wr(a, v);
+}
+
+pub(crate) fn fb_rd64(regs: Regs, fb: u64) -> u64 {
+    let a = window(regs, fb);
+    u64::from(regs.rd(a)) | u64::from(regs.rd(a + 4)) << 32
+}
+
+pub(crate) fn fb_wr64(regs: Regs, fb: u64, v: u64) {
+    let a = window(regs, fb);
+    regs.wr(a, v as u32);
+    regs.wr(a + 4, (v >> 32) as u32);
+}
+
+/// `bytes` (4-byte multiple) of `v` from `fb`.
+#[inline(never)]
+pub(crate) fn fb_fill(regs: Regs, mut fb: u64, v: u32, mut bytes: u64) -> Result<(), i32> {
+    while bytes > 0 {
+        let a = window(regs, fb);
+        let n = bytes.min(0x10_0000 - (fb & 0xffff));
+        let rc = unsafe { nv_rs_ga10x_bar0_fill32(regs.0, u64::from(a), v, (n / 4) as u32) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        fb += n;
+        bytes -= n;
+    }
+    Ok(())
+}
+
+fn invalidate_wait(regs: Regs) -> Result<(), i32> {
+    if crate::ga10x_gsp::poll_busy(200_000, || {
+        regs.rd(VF_MMU_INVALIDATE) & client::VF_MMU_INVALIDATE_TRIGGER == 0
+    }) {
+        Ok(())
+    } else {
+        Err(ETIMEDOUT)
+    }
+}
+
+/// TLB invalidate of `pdb` (0 = every PDB; else a page directory in video memory): `kgmmuInvalidateTlb_GM107` as
+/// `kgmmuCommitTlbInvalidate_TU102` commits it (`gsp_client::vf_tlb_invalidate`).
+#[inline(never)]
+pub(crate) fn tlb_invalidate(regs: Regs, pdb: u64) -> Result<(), i32> {
+    let scope = if pdb != 0 {
+        InvalidateScope::Pdb {
+            address: pdb,
+            sysmem: false,
+        }
+    } else {
+        InvalidateScope::AllPdbs
+    };
+    let op = client::vf_tlb_invalidate(scope);
+    invalidate_wait(regs)?;
+    if let Some((low, high)) = op.pdb {
+        regs.wr(VF_MMU_INVALIDATE_PDB, low);
+        regs.wr(VF_MMU_INVALIDATE_UPDB, high);
+    }
+    regs.wr(VF_MMU_INVALIDATE, op.invalidate);
+    invalidate_wait(regs)
+}
+
+/// One register primitive of the memory side, as the R620 runtime worker runs it for a caller on another thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemOp {
+    /// A BAR0 register.
+    RegRd(u32),
+    RegWr(u32, u32),
+    /// Video memory through the PRAMIN window.
+    Rd32(u64),
+    Wr32(u64, u32),
+    Rd64(u64),
+    Wr64(u64, u64),
+    Fill {
+        fb: u64,
+        value: u32,
+        bytes: u64,
+    },
+    TlbInvalidate(u64),
+}
+
+impl MemOp {
+    /// Runs the primitive directly; the caller holds the GPU's register lock. Reads return the value read.
+    #[inline(never)]
+    pub(crate) fn run(self, regs: Regs) -> Result<u64, i32> {
+        match self {
+            Self::RegRd(offset) => Ok(u64::from(regs.rd(offset))),
+            Self::RegWr(offset, v) => {
+                regs.wr(offset, v);
+                Ok(0)
+            }
+            Self::Rd32(fb) => Ok(u64::from(fb_rd32(regs, fb))),
+            Self::Wr32(fb, v) => {
+                fb_wr32(regs, fb, v);
+                Ok(0)
+            }
+            Self::Rd64(fb) => Ok(fb_rd64(regs, fb)),
+            Self::Wr64(fb, v) => {
+                fb_wr64(regs, fb, v);
+                Ok(0)
+            }
+            Self::Fill { fb, value, bytes } => fb_fill(regs, fb, value, bytes).map(|()| 0),
+            Self::TlbInvalidate(pdb) => tlb_invalidate(regs, pdb).map(|()| 0),
+        }
+    }
 }
 
 impl Ga10xMem {
@@ -82,13 +219,13 @@ impl Ga10xMem {
         self.info = info;
         self.bar1_phys = bar1_phys;
         self.bar1_size = bar1_size;
-        let heap = info.heap_limit - info.heap_base + 1;
-        if heap < 2 * INTERNAL_BYTES {
+        let Some(area) = client::kernel_area(info.heap_base, info.heap_limit, INTERNAL_BYTES)
+        else {
             return Err(ENOSPC);
-        }
-        self.int_top = (info.heap_limit + 1) & !0x1f_ffff;
-        self.int_floor = self.int_top - INTERNAL_BYTES;
-        self.client_last = self.int_floor - 1;
+        };
+        self.int_top = area.top;
+        self.int_floor = area.floor;
+        self.client_last = area.client_last;
         let p = crate::ga10x_gsp::alloc_zeroed(INTERNAL_PAGES / 8).cast::<u64>();
         if p.is_null() {
             return Err(ENOMEM);
@@ -106,52 +243,69 @@ impl Ga10xMem {
 
     // ---- video memory through the BAR0 window ----
 
-    /// Points the 1 MiB window at `fb` (64 KiB steps); returns the BAR0 offset of `fb`.
-    fn window(&self, fb: u64) -> u32 {
-        let want = (fb >> 16) as u32; // TARGET (25:24) 0: video memory
-        if self.regs.rd(PBUS_BAR0_WINDOW) != want {
-            self.regs.wr(PBUS_BAR0_WINDOW, want);
-            let _ = self.regs.rd(PBUS_BAR0_WINDOW);
+    /// An R620 session's primitive, run by its runtime worker: `None` on a GA10x and on the worker itself (direct).
+    fn remote(&self, op: MemOp) -> Option<Result<u64, i32>> {
+        if !self.r620 {
+            return None;
         }
-        PRAMIN + (fb & 0xffff) as u32
+        crate::gsp_bringup::r620_mem_op(self.regs.0, op)
     }
 
+    /// A BAR0 register of the GPU (all ones when a remote read failed).
+    pub fn reg_rd(&self, offset: u32) -> u32 {
+        if let Some(r) = self.remote(MemOp::RegRd(offset)) {
+            return r.map_or(u32::MAX, |v| v as u32);
+        }
+        self.regs.rd(offset)
+    }
+
+    pub fn reg_wr(&self, offset: u32, v: u32) {
+        if self.remote(MemOp::RegWr(offset, v)).is_some() {
+            return;
+        }
+        self.regs.wr(offset, v)
+    }
+
+    /// A failed remote read reads as all ones, as a read of a GPU that fell off the bus.
     pub fn rd32(&self, fb: u64) -> u32 {
-        let a = self.window(fb);
-        self.regs.rd(a)
+        if let Some(r) = self.remote(MemOp::Rd32(fb)) {
+            return r.map_or(u32::MAX, |v| v as u32);
+        }
+        fb_rd32(self.regs, fb)
     }
 
     pub fn wr32(&self, fb: u64, v: u32) {
-        let a = self.window(fb);
-        self.regs.wr(a, v);
+        if self.remote(MemOp::Wr32(fb, v)).is_some() {
+            return;
+        }
+        fb_wr32(self.regs, fb, v)
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
-        let a = self.window(fb);
-        u64::from(self.regs.rd(a)) | u64::from(self.regs.rd(a + 4)) << 32
+        if let Some(r) = self.remote(MemOp::Rd64(fb)) {
+            return r.unwrap_or(u64::MAX);
+        }
+        fb_rd64(self.regs, fb)
     }
 
     pub fn wr64(&self, fb: u64, v: u64) {
-        let a = self.window(fb);
-        self.regs.wr(a, v as u32);
-        self.regs.wr(a + 4, (v >> 32) as u32);
+        if self.remote(MemOp::Wr64(fb, v)).is_some() {
+            return;
+        }
+        fb_wr64(self.regs, fb, v)
     }
 
     /// `bytes` (4-byte multiple) of `v` from `fb`.
     #[inline(never)]
-    pub fn fill(&self, mut fb: u64, v: u32, mut bytes: u64) -> Result<(), i32> {
-        while bytes > 0 {
-            let a = self.window(fb);
-            let n = bytes.min(0x10_0000 - (fb & 0xffff));
-            let rc =
-                unsafe { nv_rs_ga10x_bar0_fill32(self.regs.0, u64::from(a), v, (n / 4) as u32) };
-            if rc != 0 {
-                return Err(rc);
-            }
-            fb += n;
-            bytes -= n;
+    pub fn fill(&self, fb: u64, v: u32, bytes: u64) -> Result<(), i32> {
+        if let Some(r) = self.remote(MemOp::Fill {
+            fb,
+            value: v,
+            bytes,
+        }) {
+            return r.map(|_| ());
         }
-        Ok(())
+        fb_fill(self.regs, fb, v, bytes)
     }
 
     // ---- kernel-side video memory: 4 KiB pages, first fit ----
@@ -251,31 +405,13 @@ impl Ga10xMem {
 
     // ---- TLB ----
 
-    fn invalidate_wait(&self) -> Result<(), i32> {
-        if crate::ga10x_gsp::poll_busy(200_000, || self.regs.rd(VF_MMU_INVALIDATE) & (1 << 31) == 0)
-        {
-            Ok(())
-        } else {
-            Err(ETIMEDOUT)
-        }
-    }
-
     /// TLB invalidate of `pdb` (0 = every PDB).
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
-        let mut v = (1u32 << 31) | 1; // TRIGGER, ALL_VA
-        self.invalidate_wait()?;
-        if pdb != 0 {
-            // PDB ADDR 31:4 = address >> 12, aperture 1:1 = video memory; upper bits 19:0
-            self.regs
-                .wr(VF_MMU_INVALIDATE_PDB, ((pdb >> 12) as u32) << 4);
-            self.regs
-                .wr(VF_MMU_INVALIDATE_UPDB, ((pdb >> 40) as u32) & 0xf_ffff);
-        } else {
-            v |= 1 << 1; // ALL_PDB
+        if let Some(r) = self.remote(MemOp::TlbInvalidate(pdb)) {
+            return r.map(|_| ());
         }
-        self.regs.wr(VF_MMU_INVALIDATE, v);
-        self.invalidate_wait()
+        tlb_invalidate(self.regs, pdb)
     }
 
     // ---- BAR1 ----
@@ -410,20 +546,18 @@ impl Ga10xMem {
             let index = (va >> SHIFT[i]) & if i == 0 { 0x3 } else { 0x1ff };
             self.wr64(pd[i] + 8 * index, pde_vid(pd[i + 1]));
         }
-        fw::zero(&mut params[..0xb8]);
-        let w = |p: &mut [u8], o: usize, v: u64| fw::wr64(p, o, v).map_err(|_| EINVAL);
-        w(params, 0x08, 0x20_0000)?;
-        w(params, 0x10, va)?;
-        w(params, 0x18, va + SPLIT_VAS_SIZE - 1)?;
-        fw::wr32(params, 0x20, 4).map_err(|_| EINVAL)?;
-        for i in 0..4 {
-            let l = 0x28 + 24 * i;
-            w(params, l, pd[i])?;
-            w(params, l + 8, SIZE[i])?;
-            fw::wr32(params, l + 16, 1).map_err(|_| EINVAL)?;
-            fw::wr32(params, l + 20, SHIFT[i]).map_err(|_| EINVAL)?;
-        }
-        Ok(())
+        let level = |i: usize| ServerPdeLevel {
+            address: pd[i],
+            size: SIZE[i],
+            aperture: client::GMMU_APERTURE_VIDEO,
+            page_shift: SHIFT[i] as u8,
+        };
+        client::encode_copy_server_reserved_pdes(
+            params,
+            va,
+            &[level(0), level(1), level(2), level(3)],
+        )
+        .map_err(|_| EINVAL)
     }
 
     /// The child table an MMU v2 directory entry points to, made (zeroed, from the kernel-side area) when absent.

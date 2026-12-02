@@ -561,21 +561,6 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
     }
 }
 
-/// The framebuffer region GSP-RM reported for the GPU `parent` belongs to.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn r620_video_region(client: u32, parent: u32) -> Option<(u64, u64)> {
-    unsafe {
-        let ptr = RMAPI_NODE_PTR;
-        if ptr.is_null() {
-            return None;
-        }
-        let node = &mut *ptr;
-        let gpu_id = node.classes.find(client, parent)?.gpu_id;
-        let region = node.gpus.facts_mut(gpu_id)?.video?;
-        Some((region.base, region.last))
-    }
-}
-
 /// The CPU-side heap of the GPU that owns `parent`: total bytes of the usable framebuffer
 /// region (what PMA manages on the original: `pmaGetTotalMemory`) and the bytes still free
 /// in it (`memmgrGetHeapFreeBytes`). None until GSP-RM has reported the region.
@@ -588,10 +573,18 @@ pub(crate) unsafe fn r620_video_heap(client: u32, parent: u32) -> Option<(u64, u
         }
         let node = &mut *ptr;
         let gpu_id = node.classes.find(client, parent)?.gpu_id;
-        let region = node.gpus.facts_mut(gpu_id)?.video?;
-        let total = region.last.checked_sub(region.base)?.checked_add(1)?;
+        let facts = node.gpus.facts_mut(gpu_id)?;
+        let region = facts.video?;
+        let clients = region.last.checked_sub(region.base)?.checked_add(1)?;
+        // PMA's total is the whole heap, the kernel side's area at its top included (stock allocates its own objects
+        // from the same PMA); what clients can still get is the free part of their region
+        let total = facts
+            .r620_identity
+            .fb_heap
+            .and_then(|(base, last)| last.checked_sub(base)?.checked_add(1))
+            .map_or(clients, |heap| heap.max(clients));
         let used = node.classes.memory.video_allocated_bytes(gpu_id);
-        Some((total, total.saturating_sub(used)))
+        Some((total, clients.saturating_sub(used)))
     }
 }
 
@@ -2026,9 +2019,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32, pci: 
         {
             crate::gsp_bringup::copy_r620_gpu_identity(pci, gpu_id, &mut facts.r620_identity);
             // The CPU-side heap is the static-info FB region GSP-RM leaves to CPU-RM
-            // (`memmgrInitFbRegionsHal`), known as soon as GSP-RM is up. It replaces a region
+            // (`memmgrInitFbRegionsHal`), known as soon as GSP-RM is up, less the top the
+            // GSP-client layer keeps for its own objects (`client_heap`). It replaces a region
             // learnt before boot from the runtime control (GSP-RM's own small heap).
-            if let Some((base, last)) = facts.r620_identity.fb_heap {
+            let identity = &facts.r620_identity;
+            if let Some((base, last)) = identity.client_heap.or(identity.fb_heap) {
                 facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
             }
         }

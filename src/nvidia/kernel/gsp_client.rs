@@ -1,0 +1,389 @@
+//! The transport abstraction of the GSP-client layer, and the R620 Ada session's instance of that layer.
+//!
+//! On a GPU run by GSP-RM, NVIDIA's kernel side (CPU-RM) keeps client video memory, page tables, CPU mappings and the
+//! memory of the objects GSP-RM runs; GSP-RM runs the engines. This driver's hardware-proven version of that kernel
+//! side is the GA10x one (`ga10x.rs`, `ga10x_mem.rs`, `ga10x_objects.rs`, `gsp_route.rs`; GSP-RM 580 on an RTX 3090).
+//! [`GspClient`] is what that layer needs from the GSP-RM session under it: the RM RPCs (`GSP_RM_ALLOC`,
+//! `GSP_RM_CONTROL`, `FREE`, controls on GSP-RM's internal subdevice) and the register services (BAR0, video memory
+//! through the PRAMIN window, the VF MMU TLB invalidate). Both sessions provide it through the layer's state,
+//! `Ga10xGpu`:
+//!  - GA10x: the GSP-RM 580 queue this driver boots (`ga10x_gsp.rs`) and BAR0 directly, serialized by the RM API
+//!    node's lock;
+//!  - R620 Ada (`r620_start`): the runtime worker owns the GSP-RM queues and, while it serves a request, the GPU's
+//!    register lock. The RPCs and the register primitives are runtime requests (`gsp_bringup::r620_rpc`,
+//!    `gsp_bringup::r620_mem_op`) the worker runs under that lock, so the PRAMIN window, BAR0 and the queues stay
+//!    serialized with everything else the runtime does. On the worker itself the primitives run directly.
+//!
+//! The R620 runtime runs one GPU; its layer instance is published here with the GA10x slot protocol (reserved, filled,
+//! then marked active with release ordering) and read under the RM API node's lock, which the runtime stop also takes
+//! before it frees the instance. This file also answers, for the RM API node, the questions that depend on it: the
+//! BAR1 window, the kernel-side video memory.
+use core::ffi::c_void;
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+
+use crate::ga10x::{self, Ga10xGpu};
+use crate::ga10x_gsp::{self, PciInfo, EBUSY, ENODEV};
+use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::gpu::gsp_client::{self as client, mmu_v2_pde_target};
+
+unsafe extern "C" {
+    fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
+    fn nv_rs_rmapi_node_lock();
+    fn nv_rs_rmapi_node_unlock();
+}
+
+/// What the GSP-client layer needs from the GSP-RM session under it. Status results: `Ok(RM status)`, `Err(errno)`
+/// for a transport failure. Video-memory addresses are FB offsets.
+#[allow(dead_code)] // the object layer moves onto the trait as the R620 objects are routed through it
+pub(crate) trait GspClient {
+    /// The GPU, for logging.
+    fn pci(&self) -> *mut c_void;
+    /// `GSP_RM_ALLOC` (`rpc_gsp_rm_alloc_v03_00`); GSP-RM's parameters come back in `params`.
+    fn rm_alloc(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<u32, i32>;
+    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`); the parameters come back only on success.
+    fn rm_control(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<u32, i32>;
+    /// `FREE` (`rpc_free_v03_00`).
+    fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32>;
+    /// A control on GSP-RM's internal client and subdevice (the static info's handles); an RM error is `EREMOTEIO`.
+    fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(), i32>;
+    /// BAR0 registers.
+    fn bar0_rd32(&mut self, offset: u32) -> u32;
+    fn bar0_wr32(&mut self, offset: u32, value: u32);
+    /// Video memory through the PRAMIN window.
+    fn fb_rd32(&mut self, fb: u64) -> u32;
+    fn fb_wr32(&mut self, fb: u64, value: u32);
+    fn fb_rd64(&mut self, fb: u64) -> u64;
+    fn fb_wr64(&mut self, fb: u64, value: u64);
+    fn fb_fill(&mut self, fb: u64, value: u32, bytes: u64) -> Result<(), i32>;
+    /// VF MMU TLB invalidate of the page directory at `pdb` in video memory (0: every PDB).
+    fn tlb_invalidate(&mut self, pdb: u64) -> Result<(), i32>;
+}
+
+/// The layer's state is its own client: its RPC methods already pick the transport (`Ga10xGpu::rpc_scratch`), and
+/// its memory side the register path (`Ga10xMem::r620`).
+impl GspClient for Ga10xGpu {
+    fn pci(&self) -> *mut c_void {
+        self.pci
+    }
+    fn rm_alloc(
+        &mut self,
+        client: u32,
+        parent: u32,
+        object: u32,
+        class: u32,
+        params: &mut [u8],
+    ) -> Result<u32, i32> {
+        Ga10xGpu::rm_alloc(self, client, parent, object, class, params)
+    }
+    fn rm_control(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<u32, i32> {
+        Ga10xGpu::rm_control(self, client, object, cmd, params)
+    }
+    fn rm_free(&mut self, client: u32, parent: u32, object: u32) -> Result<u32, i32> {
+        Ga10xGpu::rm_free(self, client, parent, object)
+    }
+    fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(), i32> {
+        Ga10xGpu::internal_control(self, cmd, params)
+    }
+    fn bar0_rd32(&mut self, offset: u32) -> u32 {
+        self.mem.reg_rd(offset)
+    }
+    fn bar0_wr32(&mut self, offset: u32, value: u32) {
+        self.mem.reg_wr(offset, value)
+    }
+    fn fb_rd32(&mut self, fb: u64) -> u32 {
+        self.mem.rd32(fb)
+    }
+    fn fb_wr32(&mut self, fb: u64, value: u32) {
+        self.mem.wr32(fb, value)
+    }
+    fn fb_rd64(&mut self, fb: u64) -> u64 {
+        self.mem.rd64(fb)
+    }
+    fn fb_wr64(&mut self, fb: u64, value: u64) {
+        self.mem.wr64(fb, value)
+    }
+    fn fb_fill(&mut self, fb: u64, value: u32, bytes: u64) -> Result<(), i32> {
+        self.mem.fill(fb, value, bytes)
+    }
+    fn tlb_invalidate(&mut self, pdb: u64) -> Result<(), i32> {
+        self.mem.tlb_invalidate(pdb)
+    }
+}
+
+// ---- the R620 session's layer ----
+
+const FREE: u32 = 0;
+const BOOTING: u32 = 1;
+const ACTIVE: u32 = 2;
+const ENDING: u32 = 3;
+
+struct R620Slot {
+    state: AtomicU32,
+    gpu_id: AtomicU32,
+    pci: AtomicPtr<c_void>,
+    /// Null when the layer could not be set up; the GPU is still an R620 GSP client.
+    gpu: AtomicPtr<Ga10xGpu>,
+}
+
+static R620: R620Slot = R620Slot {
+    state: AtomicU32::new(FREE),
+    gpu_id: AtomicU32::new(0),
+    pci: AtomicPtr::new(ptr::null_mut()),
+    gpu: AtomicPtr::new(ptr::null_mut()),
+};
+
+fn active(gpu_id: u32) -> bool {
+    R620.state.load(Ordering::Acquire) == ACTIVE && R620.gpu_id.load(Ordering::Relaxed) == gpu_id
+}
+
+/// Whether `gpu_id` is the GPU of the running R620 session (from its start to its stop, whether or not its layer could
+/// be set up).
+pub(crate) fn r620_gpu(gpu_id: u32) -> bool {
+    active(gpu_id)
+}
+
+/// The layer of the R620 GPU `gpu_id`. The caller holds the RM API node's lock (the stop unpublishes under it), or is
+/// the runtime worker (the start, or a request of a caller that holds the lock).
+pub(crate) fn r620_get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
+    if !active(gpu_id) {
+        return None;
+    }
+    let p = R620.gpu.load(Ordering::Relaxed);
+    if p.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *p })
+    }
+}
+
+/// The layer of the running R620 session, whichever GPU it runs.
+fn r620_any() -> Option<&'static mut Ga10xGpu> {
+    if R620.state.load(Ordering::Acquire) != ACTIVE {
+        return None;
+    }
+    r620_get(R620.gpu_id.load(Ordering::Relaxed))
+}
+
+/// The BAR1 window of an R620 GPU: `Some(bytes of video memory from 0 that BAR1 maps 1:1)`, 0 when there is none.
+/// `None`: not the R620 GPU.
+pub(crate) fn r620_bar1_window(gpu_id: u32) -> Option<u64> {
+    if !r620_gpu(gpu_id) {
+        return None;
+    }
+    Some(r620_get(gpu_id).map_or(0, |g| g.mem.bar1_mapped))
+}
+
+/// The part of the R620 heap clients allocate from (`0x40`), once the layer split its kernel-side memory off the top.
+pub(crate) fn r620_client_heap(gpu_id: u32) -> Option<(u64, u64)> {
+    let g = r620_get(gpu_id)?;
+    Some((g.mem.info.heap_base, g.mem.client_last))
+}
+
+/// Video memory for the R620 forwarder's own GSP-RM objects (instance blocks, method buffers): zeroed, from the layer's
+/// kernel-side area, outside the heap clients allocate from. Runs on the runtime worker.
+pub(crate) fn r620_kernel_fb_alloc(bytes: u64, align: u64) -> Option<u64> {
+    r620_any()?.mem.alloc(bytes, align)
+}
+
+/// The R620 runtime started (its static info is in, no client exists yet): the layer for `gpu_id` is set up and
+/// published. Its kernel-side video memory is split off the top of the heap (`Ga10xMem::init`), then BAR1 maps video
+/// memory 1:1 (`bar1`). Runs on the runtime worker, which holds the GPU's register lock. The GPU counts as an R620 GSP
+/// client from here on even when the layer could not be set up (`Err`): its kinds and TLB invalidates need no layer.
+#[inline(never)]
+pub(crate) fn r620_start(
+    pci: *mut c_void,
+    gpu_id: u32,
+    info: fw::StaticInfo,
+    bar1_root: bool,
+) -> Result<(), i32> {
+    if R620
+        .state
+        .compare_exchange(FREE, BOOTING, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return Err(EBUSY);
+    }
+    R620.gpu_id.store(gpu_id, Ordering::Relaxed);
+    R620.pci.store(pci, Ordering::Relaxed);
+    ga10x_gsp::note(
+        pci,
+        b"R620 static info: internal client, device, subdevice, BAR1 root\0",
+        u64::from(info.client),
+        u64::from(info.device),
+        u64::from(info.subdevice),
+        info.bar1_pde,
+    );
+    ga10x_gsp::note(
+        pci,
+        b"R620 static info: BAR2 root, split VAS, engineCaps[0], engineCaps[1]\0",
+        info.bar2_pde,
+        u64::from(info.split_vas),
+        u64::from(info.engine_caps[0]),
+        u64::from(info.engine_caps[1]),
+    );
+    let made = (|| {
+        let mut pci_info = PciInfo::default();
+        if unsafe { nv_rs_ga10x_pci_info(pci, &mut pci_info) } != 0 {
+            return Err(ENODEV);
+        }
+        ga10x::new_r620(pci, gpu_id, info, pci_info.bar[1], pci_info.bar_len[1])
+    })();
+    if let Ok(p) = made {
+        let g = unsafe { &mut *p };
+        ga10x_gsp::note(
+            pci,
+            b"R620 GSP-client layer: client heap to, kernel-side from, to, BAR1 size\0",
+            g.mem.client_last,
+            g.mem.int_floor,
+            g.mem.int_top,
+            g.mem.bar1_size,
+        );
+        bar1(g, bar1_root);
+        R620.gpu.store(p, Ordering::Relaxed);
+    }
+    R620.state.store(ACTIVE, Ordering::Release);
+    made.map(|_| ())
+}
+
+/// Logs what GSP-RM's BAR1 root maps before the layer rewrites it: its four PD3 entries, and the walk to the entry of
+/// BAR1 offset 0 (a console mapping would be there). Only video-memory directories inside the framebuffer are followed.
+fn log_bar1_root(g: &Ga10xGpu) {
+    let m = &g.mem;
+    let root = m.info.bar1_pde;
+    let pd3 = [
+        m.rd64(root),
+        m.rd64(root + 8),
+        m.rd64(root + 16),
+        m.rd64(root + 24),
+    ];
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 BAR1 root before: PD3[0..3]\0",
+        pd3[0],
+        pd3[1],
+        pd3[2],
+        pd3[3],
+    );
+    let fb = m.info.fb_length;
+    let next = |entry: u64| match mmu_v2_pde_target(entry) {
+        Some((1, table)) if table < fb => Some(table),
+        _ => None,
+    };
+    let mut walk = [0u64; 4];
+    if let Some(pd2) = next(pd3[0]) {
+        walk[0] = m.rd64(pd2);
+        if let Some(pd1) = next(walk[0]) {
+            walk[1] = m.rd64(pd1);
+            if let Some(pd0) = next(walk[1]) {
+                walk[2] = m.rd64(pd0);
+                walk[3] = m.rd64(pd0 + 8);
+            }
+        }
+    }
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 BAR1 offset 0 before: PD2[0], PD1[0], PD0[0] big/2M, PD0[0] small\0",
+        walk[0],
+        walk[1],
+        walk[2],
+        walk[3],
+    );
+}
+
+/// The BAR1 window, as the GA10x layer makes it (`Ga10xMem::bar1_identity`): video memory 1:1 under GSP-RM's BAR1 root
+/// (`NVGMC_SC_BAR1_PDE_BASE`) with 2 MiB pages, the TLB invalidated, then a word checked both ways (window->BAR1,
+/// BAR1->window). Stock CPU-RM likewise takes over GSP-RM's BAR1 root (`kbusPatchBar1Pdb_GSPCLIENT`, kern_bus.c:769-829)
+/// and maps all client video memory with 2 MiB pages when BAR1 can hold it (`kbusEnableStaticBar1Mapping_TU102`,
+/// kern_bus_tu102.c:525-615); this window keeps BAR1 offset = FB offset. Without a root, or when BAR1 cannot hold one
+/// whole PD0 (512 MiB), there is no window and video memory is not CPU-mapped (`rmapi_memory.rs`).
+#[inline(never)]
+fn bar1(g: &mut Ga10xGpu, bar1_root: bool) {
+    let pci = g.pci;
+    if !bar1_root {
+        ga10x_gsp::error(
+            pci,
+            b"R620 BAR1: GSP-RM reported no BAR1 root, no window\0",
+            0,
+            0,
+            0,
+            0,
+        );
+        return;
+    }
+    let fb = g.mem.info.fb_length;
+    let Some((bytes, pd0)) = client::bar1_identity_extent(g.mem.bar1_size, fb) else {
+        ga10x_gsp::error(
+            pci,
+            b"R620 BAR1: too small for a window (BAR1, FB)\0",
+            g.mem.bar1_size,
+            fb,
+            0,
+            0,
+        );
+        return;
+    };
+    // `bar1_identity` maps BAR1 or all of VRAM rounded up to 512 MiB, whichever is smaller; it allocates whole PD0s, so
+    // that must be whole PD0s too
+    if bytes != g.mem.bar1_size.min(fw::align_up(fb, 512 << 20)) {
+        ga10x_gsp::error(
+            pci,
+            b"R620 BAR1: not a whole number of PD0s (BAR1, FB)\0",
+            g.mem.bar1_size,
+            fb,
+            0,
+            0,
+        );
+        return;
+    }
+    log_bar1_root(g);
+    match g.mem.bar1_identity() {
+        Ok(()) => ga10x_gsp::note(
+            pci,
+            b"R620 BAR1 window: bytes, PD0 tables\0",
+            g.mem.bar1_mapped,
+            pd0,
+            0,
+            0,
+        ),
+        Err(e) => ga10x_gsp::error(pci, b"R620 BAR1 window failed (error)\0", e as u64, 0, 0, 0),
+    }
+}
+
+/// The R620 runtime stops: the layer is unpublished under the RM API node's lock (every user holds it), and returned
+/// for [`ga10x::end_r620`], which the runtime worker runs with the GPU's register lock held. Null: there was none.
+#[inline(never)]
+pub(crate) fn r620_unpublish() -> *mut Ga10xGpu {
+    unsafe { nv_rs_rmapi_node_lock() };
+    let mut p = ptr::null_mut();
+    if R620
+        .state
+        .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        p = R620.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+        R620.pci.store(ptr::null_mut(), Ordering::Relaxed);
+        R620.state.store(FREE, Ordering::Release);
+    }
+    unsafe { nv_rs_rmapi_node_unlock() };
+    p
+}

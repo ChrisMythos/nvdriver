@@ -60,6 +60,8 @@ mod gpu_registry;
 mod gr_bringup;
 mod gsp_bringup;
 #[cfg(not(nv_rs_edu_guest))]
+mod gsp_client;
+#[cfg(not(nv_rs_edu_guest))]
 mod gsp_route;
 #[allow(dead_code)]
 mod hypervisor;
