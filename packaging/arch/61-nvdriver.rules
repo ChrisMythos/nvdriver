@@ -1,7 +1,12 @@
 # Expose the nvdriver RM and UVM nodes under NVIDIA userspace's standard paths.
 # nvidia-modprobe/nvidia-persistenced may have mknod'ed a real /dev/nvidiactl before this
-# module loaded; udev cannot replace it with a symlink, so the RUN step removes the stale
-# character node and recreates the links.
-SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl", GROUP="video", MODE="0660", TAG+="uaccess", SYMLINK+="nvidiactl char/195:255", RUN+="/bin/sh -c 'if [ -c /dev/nvidiactl ]; then rm -f /dev/nvidiactl; ln -s nvidia-rs-rmapi-ctl /dev/nvidiactl; fi'"
-SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", GROUP="video", MODE="0660", TAG+="uaccess", SYMLINK+="nvidia%n char/195:%n", RUN+="/bin/sh -c 'if [ -c /dev/nvidia%n ]; then rm -f /dev/nvidia%n; ln -s nvidia-rs-rmapi-gpu%n /dev/nvidia%n; fi'"
-SUBSYSTEM=="misc", KERNEL=="nvidia-rs-uvm", GROUP="video", MODE="0660", TAG+="uaccess", SYMLINK+="nvidia-uvm", RUN+="/bin/sh -c 'if [ -c /dev/nvidia-uvm ]; then rm -f /dev/nvidia-uvm; ln -s nvidia-rs-uvm /dev/nvidia-uvm; fi'"
+# module loaded; udev does not replace a real node with a symlink, so the RUN step replaces
+# it, but only when it is stale: a character node whose major no NVIDIA driver has
+# registered in /proc/devices. The node of a loaded stock nvidia.ko (major 195) or
+# nvidia-uvm.ko is left alone, so a stock driver that still owns another GPU keeps its
+# nodes. (The stock modules register their majors with cdev_add and create no devtmpfs
+# nodes: ogkm-620.73.04 kernel-open/nvidia/nv.c:836-860, nvidia-uvm/uvm.c:1161.)
+# RUN arguments: $1 = standard path, $2 = link target. udev escapes: $$ is $, %% is %.
+SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl", GROUP="video", MODE="0660", TAG+="uaccess", SYMLINK+="nvidiactl char/195:255", RUN+="/bin/sh -c 'live() { while read -r a b; do [ x$$a = xBlock ] && return 1; [ x$$a = x$$1 ] && case $$b in nvidia*) return 0;; esac; done < /proc/devices; return 1; }; [ -c $$1 ] && [ ! -L $$1 ] || exit 0; live $$((0x$$(stat -c %%t $$1))) && exit 0; rm -f $$1; ln -s $$2 $$1' nvdriver-heal /dev/nvidiactl nvidia-rs-rmapi-ctl"
+SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", GROUP="video", MODE="0660", TAG+="uaccess", SYMLINK+="nvidia%n char/195:%n", RUN+="/bin/sh -c 'live() { while read -r a b; do [ x$$a = xBlock ] && return 1; [ x$$a = x$$1 ] && case $$b in nvidia*) return 0;; esac; done < /proc/devices; return 1; }; [ -c $$1 ] && [ ! -L $$1 ] || exit 0; live $$((0x$$(stat -c %%t $$1))) && exit 0; rm -f $$1; ln -s $$2 $$1' nvdriver-heal /dev/nvidia%n nvidia-rs-rmapi-gpu%n"
+SUBSYSTEM=="misc", KERNEL=="nvidia-rs-uvm", GROUP="video", MODE="0660", TAG+="uaccess", SYMLINK+="nvidia-uvm", RUN+="/bin/sh -c 'live() { while read -r a b; do [ x$$a = xBlock ] && return 1; [ x$$a = x$$1 ] && case $$b in nvidia*) return 0;; esac; done < /proc/devices; return 1; }; [ -c $$1 ] && [ ! -L $$1 ] || exit 0; live $$((0x$$(stat -c %%t $$1))) && exit 0; rm -f $$1; ln -s $$2 $$1' nvdriver-heal /dev/nvidia-uvm nvidia-rs-uvm"
