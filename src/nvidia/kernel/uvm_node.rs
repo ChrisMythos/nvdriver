@@ -749,6 +749,10 @@ impl Backend for KernelUvmBackend {
         }) {
             return Ok(());
         }
+        // what the tree owes goes before it does; a failed invalidate keeps it (a leak, not a reuse)
+        if !invalidate_before_destroy(gpu_va_space) {
+            return Ok(());
+        }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             tree.destroy();
         }
@@ -1507,7 +1511,8 @@ fn retire_managed_range(slot: &mut ManagedRange, flush: TlbFlush) {
 /// Runs the invalidate `flush_tree_tlb_nonblocking` deferred, on every page tree, then frees what the
 /// ranges retired for it held. `blocking`: the caller holds the RM API lock (the UVM ioctl and release);
 /// otherwise each tree's invalidate runs only if the lock is free, and the ranges wait again if one
-/// is deferred.
+/// is deferred. Only the active trees count: a tree that is gone ran what it owed before it went
+/// ([`invalidate_before_destroy`]).
 fn run_deferred_tlb_flush(blocking: bool) {
     if !TLB_FLUSH_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
         return;
@@ -1534,6 +1539,9 @@ fn run_deferred_tlb_flush(blocking: bool) {
     }
 }
 
+/// Unmaps an active managed range from its owner's page trees and retires it after their invalidate. With
+/// none of them active the pages go at once: a tree that went while the range was mapped through it was
+/// invalidated first ([`invalidate_before_destroy`]).
 fn free_managed_range_slot(slot: &mut ManagedRange) {
     if !slot.active {
         return;
@@ -1556,6 +1564,28 @@ fn free_managed_range_slot(slot: &mut ManagedRange) {
         }
     }
     retire_managed_range(slot, flush);
+}
+
+/// What the page tree `token` owes before [`SysmemPageTree::destroy`] frees it. No invalidate reaches a
+/// tree once it is gone, and freeing pages later looks only at the active trees
+/// ([`run_deferred_tlb_flush`], [`free_managed_range_slot`]), so a missing tree must not hold
+/// translations to pages something still frees. A deferred invalidate runs now, while the tree is still
+/// active (it covers every active tree); and while a managed range of the tree's owner is still mapped
+/// through it (`va_space` destroys a file's GPU VA spaces before it unmaps its managed ranges), this tree
+/// is invalidated too. The caller holds the RM API lock (the UVM ioctl and file release). False: that
+/// invalidate failed, and the tree must stay (a leak, not a reuse): freeing the range later unmaps and
+/// invalidates it again. The R620 invalidate is never deferred, and a file's managed ranges normally end
+/// with their VMAs before its release, so on the R620 GPU this usually does nothing.
+fn invalidate_before_destroy(token: u64) -> bool {
+    run_deferred_tlb_flush(true);
+    let Some(tree) = find_tree(token) else {
+        return true;
+    };
+    let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+    if !ranges.iter().any(|r| r.active && r.owner == tree.owner) {
+        return true;
+    }
+    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade) }
 }
 
 fn free_managed_ranges_for_owner(owner: usize) {
