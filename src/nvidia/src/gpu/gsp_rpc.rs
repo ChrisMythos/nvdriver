@@ -1675,8 +1675,6 @@ impl ContinuationAssembler {
     }
 }
 
-/// Bytes of `NV_CHANNEL_ALLOC_PARAMS` in 620 (`alloc_channel.h:296-347`).
-pub const CHANNEL_ALLOC_PARAMS_620: usize = 376;
 /// Bytes of `NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_PARAMS` (`ctrla06c.h:368`).
 pub const PROMOTE_FAULT_METHOD_BUFFERS_PARAMS: usize = 88;
 pub const PROMOTE_FAULT_METHOD_BUFFERS_CMD: u32 = 0xa06c_010a;
@@ -1690,77 +1688,6 @@ pub struct MemDescParams {
     pub size: u64,
     pub address_space: u32,
     pub cache_attrib: u32,
-}
-
-/// What CPU-RM adds to a client's GPFIFO allocation before forwarding it to GSP-RM
-/// (`_kchannelSendChannelAllocRpc`, `kernel_channel.c:2639-2850`).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ChannelAllocInputs {
-    pub chid: u32,
-    pub instance: MemDescParams,
-    pub ramfc: MemDescParams,
-    pub userd: MemDescParams,
-    pub mthdbuf: MemDescParams,
-    pub error_notifier: Option<MemDescParams>,
-    pub privilege: u32,
-    pub process_id: u32,
-}
-
-fn put_memdesc(out: &mut [u8], at: usize, mem: &MemDescParams) {
-    wr_u64(out, at, mem.base);
-    wr_u64(out, at + 8, mem.size);
-    wr_u32(out, at + 16, mem.address_space);
-    wr_u32(out, at + 20, mem.cache_attrib);
-}
-
-/// Builds the GSP-RM form of a channel allocation from the client's `NV_CHANNEL_ALLOC_PARAMS`
-/// prefix (at least up to `hObjectEccError`, offset 152): the fields the kernel copies are taken
-/// from `request`, everything else comes from `inputs`.
-pub fn encode_channel_alloc_620(
-    out: &mut [u8; CHANNEL_ALLOC_PARAMS_620],
-    request: &[u8],
-    inputs: &ChannelAllocInputs,
-) -> Result<(), Error> {
-    // (start, end) of the request fields CPU-RM copies; hObjectBuffer (4) is not one.
-    static COPIED: [(usize, usize); 9] = [
-        (0, 4),
-        (8, 16),
-        (16, 20),
-        (20, 24),
-        (24, 28),
-        (28, 32),
-        (36, 68),
-        (72, 136),
-        (136, 152),
-    ];
-    if request.len() < 152 {
-        return Err(Error::BadLength);
-    }
-    zero_slice(out);
-    for &(start, end) in COPIED.iter() {
-        copy_slice(&mut out[start..end], &request[start..end]);
-    }
-    // GSP-RM takes the ChID CPU-RM chose through the USERD index fields.
-    let mut flags = rd_u32(request, 20);
-    flags &= !((1 << 11) | (7 << 8) | (1 << 21) | (0x1ff << 12));
-    flags |= (inputs.chid % 8) << 8 | 1 << 21 | (inputs.chid / 8) << 12;
-    wr_u32(out, 20, flags);
-    put_memdesc(out, 152, &inputs.instance);
-    put_memdesc(out, 176, &inputs.userd);
-    put_memdesc(out, 200, &inputs.ramfc);
-    put_memdesc(out, 224, &inputs.mthdbuf);
-    // ERROR_NOTIFIER_TYPE: NONE = 1, MEMORY = 3; the ECC notifier type is NONE.
-    let error_type = if inputs.error_notifier.is_some() {
-        3
-    } else {
-        1
-    };
-    wr_u32(out, 252, (inputs.privilege & 3) | error_type << 2 | 1 << 4);
-    if let Some(mem) = inputs.error_notifier {
-        put_memdesc(out, 256, &mem);
-    }
-    wr_u32(out, 304, inputs.process_id);
-    Ok(())
 }
 
 /// `NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_PARAMS` for per-runqueue buffers.
@@ -1784,58 +1711,6 @@ pub fn promote_fault_method_buffers_params(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn channel_alloc_620_layout() {
-        let mut request = [0u8; 368];
-        request[0..4].copy_from_slice(&0x5c00_0018u32.to_le_bytes());
-        request[4..8].copy_from_slice(&0x1111u32.to_le_bytes());
-        request[8..16].copy_from_slice(&0x2_0020_0000u64.to_le_bytes());
-        request[16..20].copy_from_slice(&0x400u32.to_le_bytes());
-        request[20..24].copy_from_slice(&(1u32 << 11 | 1 << 1).to_le_bytes());
-        request[36..40].copy_from_slice(&0x5c00_0014u32.to_le_bytes());
-        request[72..80].copy_from_slice(&0x2000u64.to_le_bytes());
-        let mem = |base| MemDescParams {
-            base,
-            size: 0x1000,
-            address_space: ADDR_FBMEM,
-            cache_attrib: 1,
-        };
-        let inputs = ChannelAllocInputs {
-            chid: 13,
-            instance: mem(0x10_0000),
-            ramfc: MemDescParams {
-                size: 0x200,
-                ..mem(0x10_0000)
-            },
-            userd: mem(0x20_0000),
-            mthdbuf: mem(0x30_0000),
-            error_notifier: Some(MemDescParams {
-                address_space: ADDR_SYSMEM,
-                ..mem(0x4000)
-            }),
-            privilege: 0,
-            process_id: 77,
-        };
-        let mut out = [0xeeu8; CHANNEL_ALLOC_PARAMS_620];
-        encode_channel_alloc_620(&mut out, &request, &inputs).unwrap();
-        assert_eq!(rd_u32(&out, 0), 0x5c00_0018);
-        assert_eq!(rd_u32(&out, 4), 0);
-        assert_eq!(rd_u64(&out, 8), 0x2_0020_0000);
-        // USERD index 13 % 8 = 5, page 13 / 8 = 1, page fixed, index not fixed; other bits kept.
-        assert_eq!(rd_u32(&out, 20), 1 << 1 | 5 << 8 | 1 << 12 | 1 << 21);
-        assert_eq!(rd_u32(&out, 36), 0x5c00_0014);
-        assert_eq!(rd_u64(&out, 72), 0x2000);
-        assert_eq!(rd_u64(&out, 152), 0x10_0000);
-        assert_eq!(rd_u64(&out, 200 + 8), 0x200);
-        assert_eq!(rd_u64(&out, 224), 0x30_0000);
-        assert_eq!(rd_u32(&out, 252), 3 << 2 | 1 << 4);
-        assert_eq!(rd_u64(&out, 256), 0x4000);
-        assert_eq!(rd_u32(&out, 256 + 16), ADDR_SYSMEM);
-        assert_eq!(rd_u32(&out, 304), 77);
-        assert_eq!(rd_u32(&out, 368), 0);
-        assert!(encode_channel_alloc_620(&mut out, &request[..100], &inputs).is_err());
-    }
 
     #[test]
     fn promote_fault_method_buffers_layout() {
