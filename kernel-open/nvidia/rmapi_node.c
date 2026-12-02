@@ -499,18 +499,26 @@ static inline void nv_rs_proc_exit(void) {}
 
 /* nv_set_memory_type (nv-vm.c:61-138), which nv_alloc_system_pages applies to every allocation RM does not want
  * cached (nv-vm.c:1056-1059): the kernel's mapping of the pages becomes uncached, so a write-combined or uncached
- * user mapping of them has no cached alias. x86 only, as stock's set_pages_array_* calls (conftest-guarded). */
-static bool nv_rs_rmapi_pages_set_uc(struct page **pages, u64 count)
+ * user mapping of them has no cached alias. x86 only, as stock's set_pages_array_* calls (conftest-guarded).
+ * 0: the pages are uncached. 1: they stayed (or are again) cached everywhere, and the caller keeps them cached.
+ * -1: a failed change could not be undone, so part of their linear mapping may still be uncached: they must never be
+ * used cached, freed or pooled, and the caller leaks them. set_pages_array_uc can fail after it changed the
+ * attribute of some pages (it releases only the memtype reservations), hence the explicit write-back restore. */
+static int nv_rs_rmapi_pages_set_uc(struct page **pages, u64 count)
 {
 #ifdef CONFIG_X86
-    return count <= INT_MAX && set_pages_array_uc(pages, (int)count) == 0;
+    if (count > INT_MAX)
+        return 1;
+    if (set_pages_array_uc(pages, (int)count) == 0)
+        return 0;
+    return set_pages_array_wb(pages, (int)count) == 0 ? 1 : -1;
 #else
-    return false;
+    return 1;
 #endif
 }
 
-/* nv_set_memory_type(at, NV_TRUE) before stock frees the pages (nv_free_system_pages, nv-vm.c:942-945). False when the
- * kernel's mapping could not be made cached again: such pages are not pooled. */
+/* nv_set_memory_type(at, NV_TRUE) before stock frees the pages (nv_free_system_pages, nv-vm.c:942-945). False: the
+ * pages may still be uncached in the linear mapping, so the caller must neither pool nor free them. */
 static bool nv_rs_rmapi_pages_set_wb(struct page **pages, u64 count)
 {
 #ifdef CONFIG_X86
@@ -1036,10 +1044,13 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc)
     if (alloc->user_pinned) {
         unpin_user_pages_dirty_lock(alloc->pages, alloc->count, alloc->writable);
     } else {
-        /* nv_free_system_pages: the cached type back first (nv-vm.c:942-945), then the pool or the kernel. A page
-         * whose kernel mapping is still uncached is not pooled. */
-        bool cached = !alloc->kernel_uc || nv_rs_rmapi_pages_set_wb(alloc->pages, alloc->count);
-        nv_rs_rmapi_free_system_pages(alloc->pages, alloc->count, alloc->pool && cached);
+        /* nv_free_system_pages: the cached type back first (nv-vm.c:942-945), then the pool or the kernel. Pages whose
+         * kernel mapping may still be uncached are leaked: never pooled, never handed back to the page allocator. */
+        if (alloc->kernel_uc && !nv_rs_rmapi_pages_set_wb(alloc->pages, alloc->count))
+            pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
+                                alloc->count);
+        else
+            nv_rs_rmapi_free_system_pages(alloc->pages, alloc->count, alloc->pool);
     }
     kvfree(alloc);
 }
@@ -1204,14 +1215,24 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     alloc->cache = cache;
     /* nv_alloc_system_pages: not cached -> nv_set_memory_type(at, NV_FALSE) (nv-vm.c:1056-1059). When that fails the
      * pages stay cached everywhere, user mappings included. */
-    if (cache != 0)
-        alloc->kernel_uc = nv_rs_rmapi_pages_set_uc(alloc->pages, count);
+    if (cache != 0) {
+        int uc = nv_rs_rmapi_pages_set_uc(alloc->pages, count);
+        if (uc < 0) {
+            /* pages whose attribute could not be restored are leaked, never reused */
+            pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
+                                count);
+            kvfree(alloc);
+            return NV_RS_STATUS_NO_MEMORY;
+        }
+        alloc->kernel_uc = uc == 0;
+    }
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     ok = nv_rs_alloc_reg_insert(alloc, count, false, &tok);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!ok) {
-        bool cached = !alloc->kernel_uc || nv_rs_rmapi_pages_set_wb(alloc->pages, count);
-        nv_rs_rmapi_free_system_pages(alloc->pages, count, alloc->pool && cached);
+        /* as on free: pages that may still be uncached are leaked, never pooled or freed */
+        if (!alloc->kernel_uc || nv_rs_rmapi_pages_set_wb(alloc->pages, count))
+            nv_rs_rmapi_free_system_pages(alloc->pages, count, alloc->pool);
         kvfree(alloc);
         return NV_RS_STATUS_NO_MEMORY;
     }
