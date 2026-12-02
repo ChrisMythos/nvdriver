@@ -45,6 +45,23 @@ struct Mock {
     managed_pages: Vec<(u64, u64, i32)>,
     /// `flush_channel_maps` calls: the GPU VA space and how many `log` entries preceded it.
     channel_flushes: Vec<(u64, usize)>,
+    /// The references external mappings hold, by pin (pin `n` is entry `n - 1`): the RM memory
+    /// object each dups and how many mapping pieces share it. Kept out of `log`.
+    pins: Vec<(u32, u32)>,
+    /// The pins whose last reference went (`FreeDupedHandle`), in order, with the `log` length at
+    /// that moment (the unmap of the last piece is logged before).
+    freed_pins: Vec<(u32, usize)>,
+}
+
+impl Mock {
+    /// References of `pin` still held.
+    fn refs(&self, pin: u32) -> u32 {
+        self.pins[pin as usize - 1].1
+    }
+    /// Pins with references still held.
+    fn live_pins(&self) -> usize {
+        self.pins.iter().filter(|(_, refs)| *refs != 0).count()
+    }
 }
 
 impl Mock {
@@ -124,18 +141,38 @@ impl Backend for Mock {
         length: u64,
         offset: u64,
         attributes: &MappingAttributes,
-    ) -> Result<NvStatus, Unavailable> {
-        Ok(self.step(
+    ) -> Result<Result<u32, NvStatus>, Unavailable> {
+        let result = self.step(
             "map_external",
             format!(
                 "map_external {token:x} {:x} {base:x} {length:x} {offset:x} {}",
                 memory.object, attributes.mapping_type
             ),
-        ))
+        );
+        if result != status::OK {
+            return Ok(Err(result));
+        }
+        self.pins.push((memory.object, 1));
+        Ok(Ok(self.pins.len() as u32))
     }
     fn unmap_external(&mut self, token: u64, base: u64, length: u64) -> Result<(), Unavailable> {
         self.log
             .push(format!("unmap_external {token:x} {base:x} {length:x}"));
+        Ok(())
+    }
+    fn retain_external(&mut self, pin: u32) -> Result<(), Unavailable> {
+        let entry = &mut self.pins[pin as usize - 1];
+        assert_ne!(entry.1, 0, "retain of freed pin {pin}");
+        entry.1 += 1;
+        Ok(())
+    }
+    fn release_external(&mut self, pin: u32) -> Result<(), Unavailable> {
+        let entry = &mut self.pins[pin as usize - 1];
+        assert_ne!(entry.1, 0, "release of freed pin {pin}");
+        entry.1 -= 1;
+        if entry.1 == 0 {
+            self.freed_pins.push((pin, self.log.len()));
+        }
         Ok(())
     }
     fn retain_channel(
@@ -2401,6 +2438,172 @@ fn a_hole_punched_mapping_is_found_past_the_old_reach() {
             "unmap_external 101 20040000 10000"
         ]
     );
+}
+
+/// UVM_UNMAP_EXTERNAL of `[base, base + length)` on GPU A.
+fn unmap_a(file: &mut TestFile, mock: &mut Mock, base: u64, length: u64) -> u32 {
+    call(
+        file,
+        mock,
+        ioctl::UVM_UNMAP_EXTERNAL,
+        &[
+            (0, &base.to_le_bytes()),
+            (8, &length.to_le_bytes()),
+            (0x10, &UUID_A),
+        ],
+    )
+    .0
+}
+
+/// The reference an external mapping holds on its RM memory (stock: the dup `mem_handle`,
+/// uvm_map_external.c:896-922): one per mapping; a hole punch makes two pieces that share it
+/// (uvm_ext_gpu_map_split's nv_kref_get, 760-762); trims keep one piece and one reference; it goes
+/// exactly once, after the PTEs of the last piece are cleared (uvm_ext_gpu_map_destroy, then
+/// nv_kref_put, 1241-1242).
+#[test]
+fn external_mappings_share_one_reference_across_their_pieces() {
+    let (mut file, mut mock) = ready();
+    let entry = [attributes(&UUID_A, [0; 5])];
+    let base = 0x2000_0000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x10_0000
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, 0x10_0000, &entry, 1), 0);
+    assert_eq!((mock.pins.len(), mock.refs(1)), (1, 1));
+    // a trim keeps one piece and one reference
+    assert_eq!(unmap_a(&mut file, &mut mock, base + 0xf_0000, 0x1_0000), 0);
+    assert_eq!(mock.refs(1), 1);
+    // a hole in the middle: two pieces share it
+    assert_eq!(unmap_a(&mut file, &mut mock, base + 0x4_0000, 0x1_0000), 0);
+    assert_eq!(mock.refs(1), 2);
+    assert!(mock.freed_pins.is_empty());
+    // one piece goes: the other still holds the memory
+    assert_eq!(unmap_a(&mut file, &mut mock, base, 0x4_0000), 0);
+    assert_eq!(mock.refs(1), 1);
+    assert!(mock.freed_pins.is_empty());
+    // the last piece goes: the reference goes once, after that piece's PTEs
+    mock.taken();
+    assert_eq!(unmap_a(&mut file, &mut mock, base + 0x5_0000, 0xa_0000), 0);
+    assert_eq!(mock.refs(1), 0);
+    assert_eq!(mock.freed_pins, [(1, 1)]);
+    assert_eq!(mock.taken(), ["unmap_external 101 20050000 a0000"]);
+    // nothing is left to unmap; the range itself frees with no further put
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, base, 0x10_0000),
+        0
+    );
+    assert_eq!(mock.freed_pins.len(), 1);
+    assert_eq!(mock.live_pins(), 0);
+}
+
+/// Mapping over an existing mapping: the parts it covers give their pieces up (a piece split
+/// off the old mapping shares its reference), the new mapping holds its own; UVM_FREE then
+/// puts every reference exactly once.
+#[test]
+fn remapping_and_free_put_every_reference_once() {
+    let (mut file, mut mock) = ready();
+    let entry = [attributes(&UUID_A, [0; 5])];
+    let base = 0x2000_0000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x10_0000
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, 0x10_0000, &entry, 1), 0);
+    assert_eq!(
+        map(&mut file, &mut mock, base + 0x4_0000, 0x1_0000, &entry, 1),
+        0
+    );
+    assert_eq!((mock.refs(1), mock.refs(2)), (2, 1));
+    // a mapping covering the whole old one replaces both of its pieces
+    assert_eq!(map(&mut file, &mut mock, base, 0x8_0000, &entry, 1), 0);
+    assert_eq!((mock.refs(1), mock.refs(2), mock.refs(3)), (1, 0, 1));
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, base, 0x10_0000),
+        0
+    );
+    assert_eq!(mock.live_pins(), 0);
+    let mut freed: Vec<u32> = mock.freed_pins.iter().map(|(pin, _)| *pin).collect();
+    freed.sort_unstable();
+    assert_eq!(freed, [1, 2, 3]);
+}
+
+/// A failed mapping holds no reference (the backend's error path drops its own); when a second
+/// GPU of the same request fails, the first GPU's mapping gives its reference back.
+#[test]
+fn failed_external_mappings_hold_no_reference() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2000_0000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x10_0000
+        ),
+        0
+    );
+    mock.fail = Some(("map_external", NvStatus(0x51)));
+    let entry = [attributes(&UUID_A, [0; 5])];
+    assert_eq!(map(&mut file, &mut mock, base, 0x1000, &entry, 1), 0x51);
+    mock.fail = None;
+    assert!(mock.pins.is_empty());
+    let two = [attributes(&UUID_A, [0; 5]), attributes(&UUID_C, [0; 5])];
+    assert_eq!(map(&mut file, &mut mock, base, 0x1000, &two, 2), DEVICE);
+    assert_eq!(mock.pins.len(), 1);
+    assert_eq!(mock.live_pins(), 0);
+    assert_eq!(mock.freed_pins.len(), 1);
+}
+
+/// Every teardown path puts every reference: unregistering the GPU VA space, unregistering the
+/// GPU, and closing the file (`uvm_va_space_destroy`).
+#[test]
+fn teardown_paths_put_every_reference() {
+    let entry = [attributes(&UUID_A, [0; 5])];
+    let base = 0x2000_0000u64;
+    let mapped = |file: &mut TestFile, mock: &mut Mock| {
+        assert_eq!(
+            range(
+                file,
+                mock,
+                ioctl::UVM_CREATE_EXTERNAL_RANGE,
+                base,
+                0x10_0000
+            ),
+            0
+        );
+        assert_eq!(map(file, mock, base, 0x10_0000, &entry, 1), 0);
+        assert_eq!(map(file, mock, base + 0x4_0000, 0x1_0000, &entry, 1), 0);
+        assert_eq!(mock.live_pins(), 2);
+    };
+    for command in [
+        Some(ioctl::UVM_UNREGISTER_GPU_VASPACE),
+        Some(ioctl::UVM_UNREGISTER_GPU),
+        None,
+    ] {
+        let (mut file, mut mock) = ready();
+        mapped(&mut file, &mut mock);
+        match command {
+            Some(command) => assert_eq!(call(&mut file, &mut mock, command, &[(0, &UUID_A)]).0, 0),
+            None => file.release(&mut mock).unwrap(),
+        }
+        assert_eq!(mock.live_pins(), 0, "{command:?}");
+        // three pieces (two of them sharing the first reference), two references, each put once
+        assert_eq!(mock.freed_pins.len(), 2, "{command:?}");
+    }
 }
 
 #[test]

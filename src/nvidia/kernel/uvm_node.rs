@@ -796,6 +796,149 @@ fn valid(file: *mut UvmFile) -> bool {
     !file.is_null() && (file as usize).is_multiple_of(mem::align_of::<UvmFile>())
 }
 
+/// The RM memory object an external mapping maps (`rmapi_node::lookup_memory`).
+struct External {
+    is_video: bool,
+    /// The GPU that owns the memory.
+    gpu_id: u32,
+    /// The OS pages token of system memory, the VRAM offset of video memory.
+    token_or_vram: u64,
+    pte_kind: u8,
+}
+
+/// The PTE writes of `map_external` (`uvm_va_range_map_rm_allocation`) and, on success, the upgrade TLB invalidate.
+/// On an error status some PTEs may be written: the caller clears the range.
+#[inline(never)]
+fn write_external_ptes(
+    tree: &mut SysmemPageTree,
+    source: &External,
+    base: u64,
+    length: u64,
+    offset: u64,
+    attributes: &MappingAttributes,
+) -> NvStatus {
+    let (is_video, mem_gpu_id, token_or_vram, obj_pte_kind) =
+        (source.is_video, source.gpu_id, source.token_or_vram, source.pte_kind);
+    let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
+    // a peer pair with a GA10x GPU: the owner's video memory through its BAR1 window, system-memory PTEs
+    // (uncached, no atomics, pitch): a PCIe write to the peer's BAR; no mailbox
+    #[cfg(not(nv_rs_edu_guest))]
+    if is_peer_vram {
+        if let Some(bus) = crate::gsp_route::ga10x_peer_bar1(tree.gpu_id, mem_gpu_id, token_or_vram + offset, length) {
+            return map_peer_bar1(tree, base, bus, length, attributes);
+        }
+    }
+    let peer_id = if is_peer_vram {
+        let Some(pid) = (unsafe { rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id) })
+        else {
+            return status::INVALID_STATE;
+        };
+        pid
+    } else {
+        0
+    };
+    let pte_is_video = is_video && !is_peer_vram;
+    let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
+        attributes.mapping_type,
+        attributes.caching_type,
+        pte_is_video,
+    );
+    if is_peer_vram {
+        // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
+        // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
+        // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
+        cached = false;
+        let has_nvlink = unsafe {
+            rmapi_node::nvlink_link_count(tree.gpu_id, mem_gpu_id) > 0
+                && rmapi_node::nvlink_link_count(mem_gpu_id, tree.gpu_id) > 0
+        };
+        prot = mmu_v2::peer_protection(prot, has_nvlink);
+    }
+    let kind = if is_peer_vram {
+        mmu_v2::PTE_KIND_PITCH
+    } else if attributes.format_type == 1 {
+        mmu_v2::PTE_KIND_GENERIC_16BX2
+    } else {
+        u64::from(obj_pte_kind)
+    };
+    let start_page = offset / PAGE_4K;
+    let last_page = start_page + (length - 1) / PAGE_4K;
+    // System memory: one leaf-table walk and one DMA lookup per page table instead of per page
+    if !is_video && !is_peer_vram {
+        if let Some(st) =
+            map_sysmem_runs(tree, base, length, start_page, token_or_vram, prot, cached, kind)
+        {
+            if st != status::OK {
+                return st;
+            }
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
+            return status::OK;
+        }
+        // no buffer for a run's DMA addresses: page by page below
+    }
+    // DMA addresses of system-memory pages `dma_first..dma_first + DMA_BATCH`, fetched a batch at a time (none yet)
+    let mut dma_batch = core::mem::MaybeUninit::<[u64; DMA_BATCH]>::uninit();
+    let mut dma_first = u64::MAX;
+    let mut cur = 0u64;
+    while cur < length {
+        let va = base + cur;
+        if is_video && (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
+            let phys = token_or_vram + offset + cur;
+            if (phys & (PAGE_2M - 1)) == 0 {
+                let pte = if is_peer_vram {
+                    mmu_v2::make_pte_peer_4k_kind(phys, peer_id, prot, cached, kind)
+                } else {
+                    mmu_v2::make_pte_4k_kind(phys, true, prot, cached, kind)
+                };
+                match tree.write_pte_2m(va, pte) {
+                    HugeMapResult::Mapped => {
+                        cur += PAGE_2M;
+                        continue;
+                    }
+                    HugeMapResult::NoMemory => return status::NO_MEMORY,
+                    HugeMapResult::HasSubtable => {}
+                }
+            }
+        }
+        let page_idx = cur / PAGE_4K;
+        let mapped = if is_peer_vram {
+            let phys = token_or_vram + offset + cur;
+            let pte = mmu_v2::make_pte_peer_4k_kind(phys, peer_id, prot, cached, kind);
+            tree.write_pte_4k(va, pte)
+        } else if is_video {
+            let phys = token_or_vram + offset + cur;
+            tree.map_page_4k_kind(va, phys, true, prot, cached, kind)
+        } else {
+            let page = start_page + page_idx;
+            if dma_first == u64::MAX || page >= dma_first + DMA_BATCH as u64 {
+                let count = (last_page - page + 1).min(DMA_BATCH as u64) as u32;
+                if unsafe {
+                    nv_rs_rmapi_os_pages_dma(
+                        tree.gpu_id,
+                        token_or_vram,
+                        page,
+                        count,
+                        dma_batch.as_mut_ptr().cast::<u64>(),
+                    )
+                } != 0
+                {
+                    return status::INVALID_ARGUMENT;
+                }
+                dma_first = page;
+            }
+            // filled for `page` by the call above (pages ascend one at a time)
+            let p = unsafe { dma_batch.as_ptr().cast::<u64>().add((page - dma_first) as usize).read() };
+            tree.map_page_4k_kind(va, p, false, prot, cached, kind)
+        };
+        if !mapped {
+            return status::NO_MEMORY;
+        }
+        cur += PAGE_4K;
+    }
+    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
+    status::OK
+}
+
 /// Kernel UVM backend bridging `va_space::KernelFile` to the 5-level GV100 sysmem page tree
 /// and the RM API node.
 struct KernelUvmBackend;
@@ -869,136 +1012,42 @@ impl Backend for KernelUvmBackend {
         length: u64,
         offset: u64,
         attributes: &MappingAttributes,
-    ) -> Result<NvStatus, Unavailable> {
+    ) -> Result<Result<u32, NvStatus>, Unavailable> {
         let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind)) =
             (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
         else {
-            return Ok(status::INVALID_ARGUMENT);
+            return Ok(Err(status::INVALID_ARGUMENT));
         };
         if offset.checked_add(length).is_none_or(|end| end > size) {
-            return Ok(status::INVALID_ARGUMENT);
+            return Ok(Err(status::INVALID_ARGUMENT));
         }
         let Some(tree) = find_tree_mut(gpu_va_space) else {
-            return Ok(status::INVALID_STATE);
+            return Ok(Err(status::INVALID_STATE));
         };
-        let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
-        // a peer pair with a GA10x GPU: the owner's video memory through its BAR1 window, system-memory PTEs
-        // (uncached, no atomics, pitch): a PCIe write to the peer's BAR; no mailbox
-        #[cfg(not(nv_rs_edu_guest))]
-        if is_peer_vram {
-            if let Some(bus) = crate::gsp_route::ga10x_peer_bar1(tree.gpu_id, mem_gpu_id, token_or_vram + offset, length) {
-                return Ok(map_peer_bar1(tree, base, bus, length, attributes));
-            }
-        }
-        let peer_id = if is_peer_vram {
-            let Some(pid) = (unsafe { rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id) })
-            else {
-                return Ok(status::INVALID_STATE);
-            };
-            pid
-        } else {
-            0
+        // `nvUvmInterfaceDupMemory` before any PTE (uvm_map_external.c:896-922): the mapping holds a reference on the
+        // RM memory, so freeing the handle keeps the frames (or pages) allocated until the last piece is unmapped
+        let Some(pin) = (unsafe { rmapi_node::uvm_pin(memory.client, memory.object) }) else {
+            return Ok(Err(status::NO_MEMORY));
         };
-        let pte_is_video = is_video && !is_peer_vram;
-        let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
-            attributes.mapping_type,
-            attributes.caching_type,
-            pte_is_video,
-        );
-        if is_peer_vram {
-            // Peer VRAM (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`): uncached in local L2 (`VOL=1`).
-            // Preserve `ReadWriteAtomic` (`ATOMIC_DISABLE=0`) over NVLink 2.0 peers (`uvm_volta_mmu.c:178-251`),
-            // and downgrade to `ReadWrite` (`ATOMIC_DISABLE=1`) only for PCIe P2P peers.
-            cached = false;
-            let has_nvlink = unsafe {
-                rmapi_node::nvlink_link_count(tree.gpu_id, mem_gpu_id) > 0
-                    && rmapi_node::nvlink_link_count(mem_gpu_id, tree.gpu_id) > 0
-            };
-            prot = mmu_v2::peer_protection(prot, has_nvlink);
-        }
-        let kind = if is_peer_vram {
-            mmu_v2::PTE_KIND_PITCH
-        } else if attributes.format_type == 1 {
-            mmu_v2::PTE_KIND_GENERIC_16BX2
-        } else {
-            u64::from(obj_pte_kind)
+        let source = External {
+            is_video,
+            gpu_id: mem_gpu_id,
+            token_or_vram,
+            pte_kind: obj_pte_kind,
         };
-        let start_page = offset / PAGE_4K;
-        let last_page = start_page + (length - 1) / PAGE_4K;
-        // System memory: one leaf-table walk and one DMA lookup per page table instead of per page
-        if !is_video && !is_peer_vram {
-            if let Some(st) =
-                map_sysmem_runs(tree, base, length, start_page, token_or_vram, prot, cached, kind)
-            {
-                if st != status::OK {
-                    return Ok(st);
-                }
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
-                return Ok(status::OK);
+        let st = write_external_ptes(tree, &source, base, length, offset, attributes);
+        if st != status::OK {
+            // stock's error path, uvm_ext_gpu_map_destroy (uvm_map_external.c:977-979): the PTEs written so far are
+            // cleared and invalidated (the range held no other mapping: uvm_unmap_external_in_range emptied it), then
+            // the reference goes
+            tree.unmap_range(base, length);
+            unsafe {
+                rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade);
+                rmapi_node::uvm_pin_put(pin);
             }
-            // no buffer for a run's DMA addresses: page by page below
+            return Ok(Err(st));
         }
-        // DMA addresses of system-memory pages `dma_first..dma_first + DMA_BATCH`, fetched a batch at a time (none yet)
-        let mut dma_batch = core::mem::MaybeUninit::<[u64; DMA_BATCH]>::uninit();
-        let mut dma_first = u64::MAX;
-        let mut cur = 0u64;
-        while cur < length {
-            let va = base + cur;
-            if is_video && (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
-                let phys = token_or_vram + offset + cur;
-                if (phys & (PAGE_2M - 1)) == 0 {
-                    let pte = if is_peer_vram {
-                        mmu_v2::make_pte_peer_4k_kind(phys, peer_id, prot, cached, kind)
-                    } else {
-                        mmu_v2::make_pte_4k_kind(phys, true, prot, cached, kind)
-                    };
-                    match tree.write_pte_2m(va, pte) {
-                        HugeMapResult::Mapped => {
-                            cur += PAGE_2M;
-                            continue;
-                        }
-                        HugeMapResult::NoMemory => return Ok(status::NO_MEMORY),
-                        HugeMapResult::HasSubtable => {}
-                    }
-                }
-            }
-            let page_idx = cur / PAGE_4K;
-            let mapped = if is_peer_vram {
-                let phys = token_or_vram + offset + cur;
-                let pte = mmu_v2::make_pte_peer_4k_kind(phys, peer_id, prot, cached, kind);
-                tree.write_pte_4k(va, pte)
-            } else if is_video {
-                let phys = token_or_vram + offset + cur;
-                tree.map_page_4k_kind(va, phys, true, prot, cached, kind)
-            } else {
-                let page = start_page + page_idx;
-                if dma_first == u64::MAX || page >= dma_first + DMA_BATCH as u64 {
-                    let count = (last_page - page + 1).min(DMA_BATCH as u64) as u32;
-                    if unsafe {
-                        nv_rs_rmapi_os_pages_dma(
-                            tree.gpu_id,
-                            token_or_vram,
-                            page,
-                            count,
-                            dma_batch.as_mut_ptr().cast::<u64>(),
-                        )
-                    } != 0
-                    {
-                        return Ok(status::INVALID_ARGUMENT);
-                    }
-                    dma_first = page;
-                }
-                // filled for `page` by the call above (pages ascend one at a time)
-                let p = unsafe { dma_batch.as_ptr().cast::<u64>().add((page - dma_first) as usize).read() };
-                tree.map_page_4k_kind(va, p, false, prot, cached, kind)
-            };
-            if !mapped {
-                return Ok(status::NO_MEMORY);
-            }
-            cur += PAGE_4K;
-        }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
-        Ok(status::OK)
+        Ok(Ok(pin))
     }
 
     fn unmap_external(
@@ -1010,9 +1059,27 @@ impl Backend for KernelUvmBackend {
         if let Some(tree) = find_tree(gpu_va_space) {
             tree.unmap_range(base, length);
             // the memory is the client's RM object: when this invalidate fails, the R620 GPU counts as holding stale
-            // translations and RM keeps the system memory freed meanwhile (`gsp_client::r620_tlb_stale`)
+            // translations and RM keeps the memory freed meanwhile (`gsp_client::r620_tlb_stale`: system pages in
+            // `KernelOs::free_pages`, video frames in `Table::release_backing`), including the frames whose last
+            // reference `release_external` drops right after this
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade) };
         }
+        Ok(())
+    }
+
+    fn retain_external(&mut self, pin: u32) -> Result<(), Unavailable> {
+        if unsafe { rmapi_node::uvm_pin_get(pin) } {
+            Ok(())
+        } else {
+            // the split is not made: the mapping keeps its one piece and its reference
+            Err(Unavailable("UVM external mapping reference missing"))
+        }
+    }
+
+    fn release_external(&mut self, pin: u32) -> Result<(), Unavailable> {
+        // after the PTE clear and the downgrade invalidate of `unmap_external` (uvm_ext_gpu_map_destroy, then
+        // uvm_ext_gpu_map_free_internal's kref put, uvm_map_external.c:1241-1242)
+        unsafe { rmapi_node::uvm_pin_put(pin) };
         Ok(())
     }
 

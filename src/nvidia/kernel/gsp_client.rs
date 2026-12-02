@@ -588,6 +588,20 @@ fn bar1(g: &mut Ga10xGpu, bar1_root: bool) {
 pub(crate) fn r620_unpublish() -> *mut Ga10xGpu {
     unsafe { nv_rs_rmapi_node_lock() };
     let mut p = ptr::null_mut();
+    if R620.state.load(Ordering::Acquire) == ACTIVE {
+        // each UVM external mapping holds a reference on its RM memory (stock's DupMemory, uvm_map_external.c:896-922),
+        // dropped with its last piece: none should be left once the session's files are closed
+        let gpu_id = R620.gpu_id.load(Ordering::Relaxed);
+        let pins = unsafe { crate::rmapi_node::uvm_pin_count(gpu_id) };
+        ga10x_gsp::note(
+            R620.pci.load(Ordering::Relaxed),
+            b"R620 teardown: UVM external mapping pins outstanding (count)\0",
+            pins as u64,
+            0,
+            0,
+            0,
+        );
+    }
     if R620
         .state
         .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)

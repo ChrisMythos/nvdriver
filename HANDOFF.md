@@ -90,6 +90,29 @@ never scrubs (mem_mgr_ga100.c:119-133); stock bare metal never forwards a `0x40`
 In practice this path has no layer and fails closed. Not reachable while the layer is up: in the hardware run, confirm
 no forwarded-video registration happens during the CUDA tests.
 
+**S5 (UVM external mappings hold a reference, all GPU families, offline-tested only):** stock UVM dups the RM memory it
+maps (`nvUvmInterfaceDupMemory`, uvm_map_external.c:896-922), the pieces a split makes share that dup
+(`nv_kref_get`, 760-762) and the last piece frees it (`nv_kref_put` -> `FreeDupedHandle`, 1241-1242, 580-592). The
+integrated UVM node took no reference, so an RM free while UVM still mapped the memory returned the frames (or system
+pages) to the allocator while GPU PTEs still reached them. Now:
+- `memory::Table::uvm_pin`/`uvm_pin_get`/`uvm_pin_put` (refcounted copy of the object); `has_backing_ref`,
+  `video_alloc`, `video_allocated_bytes` and `video_heap_stats` count UVM pins as they count export pins; the last put
+  goes through `release_backing` (so a stale-TLB put quarantines the frames).
+- `va_space::Backend::map_external` returns the pin; new `retain_external` (hole punch, taken before the middle's PTEs
+  go) and `release_external` (after a piece's PTE clear and downgrade invalidate). Every piece removal (UVM_FREE,
+  UVM_UNMAP_EXTERNAL, remapping over it, a failed multi-GPU map, unregistering the GPU VA space or the GPU, file
+  release) puts once. The API splits stock's `uvm_ext_gpu_map_destroy` into the PTE half (`unmap_external`, unchanged)
+  and the reference half (`release_external`), instead of the plan's pin argument on `unmap_external`; same order.
+- Kernel `map_external` takes the pin after the handle, size and tree checks and before any PTE (a failed pin is
+  NO_MEMORY); a failed PTE write now clears the range, invalidates (downgrade) and drops the pin, as stock's error
+  path does (`uvm_ext_gpu_map_destroy`, uvm_map_external.c:977-979; before, partially written PTEs stayed).
+- klog at R620 teardown: `R620 teardown: UVM external mapping pins outstanding (count)`; 0 expected.
+- Offline: memory_tests (handle freed while mapped: never granted, counted, released by the last put only; system pages
+  freed once; stale-TLB quarantine on the last put), va_space_tests (one reference per mapping, shared across a hole
+  punch, put once by every teardown path, none held by a failed map), the fuzz_ video table test with UVM pins
+  (fails without the allocator change). The adversarial order (RM free first, UVM map kept) needs raw ioctls; it is
+  covered offline only.
+
 **Hardware run for S1-S4 (the plan's S3 run; HANDOFF first, AGENTS.md section 2 health checks, every /dev/nvidia*
 command under its own timeout, `unlock_ada_tensor=0`, `PANIC_ON_OOPS=0` for the first run):** vram_leak with a random
 marker (default x5, `kill`, `big`, `fill`): 0 marker words, non-zero words at or below stock's S0 baseline; dmesg:

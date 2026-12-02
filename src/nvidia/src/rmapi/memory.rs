@@ -1501,6 +1501,11 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Backings currently pinned by in-flight FD export slots (prevents premature release
     /// when the exporting handle is freed before the peer imports the FD).
     export_pins: Slab<(u32, Backing), 0, A>,
+    /// The references UVM external mappings hold on memory objects ([`Self::uvm_pin`]): a copy of the object and how
+    /// many mappings share it. Stock UVM dups the memory when it maps it (`nvUvmInterfaceDupMemory`,
+    /// uvm_map_external.c:896-922) and frees the dup with the last mapping that shares it (`uvm_release_rm_handle`,
+    /// 580-592), so the frames stay allocated while the GPU can still reach them.
+    uvm_pins: Slab<(Object, u32), 0, A>,
     scratch: DynVec<Extent, A>,
 }
 
@@ -1542,6 +1547,7 @@ impl<A: RmAlloc> Table<A> {
             objects: Slab::new(),
             mappings: Slab::new(),
             export_pins: Slab::new(),
+            uvm_pins: Slab::new(),
             scratch: DynVec::new(),
         }
     }
@@ -1566,11 +1572,84 @@ impl<A: RmAlloc> Table<A> {
             *slot = None;
         }
     }
+
+    /// `nvUvmInterfaceDupMemory` for a UVM external mapping (uvm_map_external.c:896-922): a reference on the memory
+    /// object `(client, handle)` that keeps its backing (video frames, system pages, locked user pages) allocated
+    /// after the handle is freed, until the last mapping that shares the reference goes ([`Self::uvm_pin_put`]).
+    /// Returns the pin (never 0) holding one reference; `None` when there is no such object or no room (stock's
+    /// failed dup or allocation, which fails the mapping before any PTE is written).
+    pub fn uvm_pin(&mut self, client: u32, handle: u32) -> Option<u32> {
+        let object = self.find(client, handle)?;
+        let slot = self.uvm_pins.alloc_slot()?;
+        let pin = u32::try_from(slot).ok()?.checked_add(1)?;
+        self.uvm_pins[slot] = Some((
+            Object {
+                duped: true,
+                ..object
+            },
+            1,
+        ));
+        Some(pin)
+    }
+
+    /// `uvm_ext_gpu_map_split`: one more mapping shares `pin` (`nv_kref_get` of the dup, uvm_map_external.c:760-762).
+    /// False when `pin` names no pin (or its count would overflow): the caller splits nothing.
+    pub fn uvm_pin_get(&mut self, pin: u32) -> bool {
+        let Some(Some((_, refs))) = self.uvm_pin_slot(pin) else {
+            return false;
+        };
+        match refs.checked_add(1) {
+            Some(more) => {
+                *refs = more;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `uvm_ext_gpu_map_destroy` then `uvm_ext_gpu_map_free_internal`: one mapping of `pin` is gone, after its PTEs
+    /// were cleared and the TLB invalidated, and its reference goes (`nv_kref_put`, uvm_map_external.c:1241-1242). The
+    /// last one frees the dup (`uvm_release_rm_handle` -> `FreeDupedHandle`, 580-592): the backing goes back through
+    /// [`Self::release_backing`], which releases nothing while another object or pin still references it and keeps
+    /// video memory a GPU TLB may still reach. False when `pin` names no pin.
+    pub fn uvm_pin_put(&mut self, pin: u32, os: &mut dyn OsMemory) -> bool {
+        let Some(entry) = self.uvm_pin_slot(pin) else {
+            return false;
+        };
+        let Some((object, refs)) = entry else {
+            return false;
+        };
+        if *refs > 1 {
+            *refs -= 1;
+            return true;
+        }
+        let object = *object;
+        *entry = None;
+        self.release_backing(&object, os);
+        true
+    }
+
+    /// How many UVM pins of `gpu`'s memory are outstanding (0 once every UVM file is closed).
+    pub fn uvm_pin_count(&self, gpu: u32) -> usize {
+        self.uvm_pins
+            .iter()
+            .flatten()
+            .filter(|(object, _)| object.gpu == gpu)
+            .count()
+    }
+
+    fn uvm_pin_slot(&mut self, pin: u32) -> Option<&mut Option<(Object, u32)>> {
+        let slot = usize::try_from(pin).ok()?.checked_sub(1)?;
+        self.uvm_pins.get_mut(slot)
+    }
+
     /// Fills `self.scratch` with every allocated video extent of `gpu`, sorted by base: the frames of each memory
-    /// object, and the frames an FD export slot pins after the exported handle was freed. Stock's `RmExportObject`
-    /// dups the exported object into its export client (`hObjExportRmClient`, rmobjexportimport.c:324, 499-540), so
-    /// those frames stay allocated until the export goes. Aliases (dups, imports, pins of live objects) give the same
-    /// extent more than once; the callers merge or skip overlaps.
+    /// object, the frames an FD export slot pins after the exported handle was freed, and the frames a UVM external
+    /// mapping pins ([`Self::uvm_pin`]). Stock's `RmExportObject` dups the exported object into its export client
+    /// (`hObjExportRmClient`, rmobjexportimport.c:324, 499-540), and stock UVM dups the memory it maps
+    /// (uvm_map_external.c:896-922), so those frames stay allocated until the export or the last mapping goes.
+    /// Aliases (dups, imports, pins of live objects) give the same extent more than once; the callers merge or skip
+    /// overlaps.
     fn collect_video_extents(&mut self, gpu: u32) -> Result<(), NvStatus> {
         self.scratch.clear();
         let objects = self
@@ -1579,7 +1658,12 @@ impl<A: RmAlloc> Table<A> {
             .flatten()
             .map(|object| (object.gpu, object.backing));
         let pinned = self.export_pins.iter().flatten().copied();
-        for (owner, backing) in objects.chain(pinned) {
+        let mapped = self
+            .uvm_pins
+            .iter()
+            .flatten()
+            .map(|(object, _)| (object.gpu, object.backing));
+        for (owner, backing) in objects.chain(pinned).chain(mapped) {
             if let Backing::Video { offset, bytes, .. } = backing
                 && owner == gpu
                 && bytes != 0
@@ -1596,8 +1680,8 @@ impl<A: RmAlloc> Table<A> {
         sort_extents_by_base(self.scratch.as_mut_slice());
         Ok(())
     }
-    /// Allocates a video-memory extent in O(N log N) using `self.scratch`. Frames held by an object or pinned by an
-    /// export slot are never handed out ([`Self::collect_video_extents`]).
+    /// Allocates a video-memory extent in O(N log N) using `self.scratch`. Frames held by an object, pinned by an
+    /// export slot or pinned by a UVM external mapping are never handed out ([`Self::collect_video_extents`]).
     pub fn video_alloc(
         &mut self,
         gpu: u32,
@@ -1661,9 +1745,10 @@ impl<A: RmAlloc> Table<A> {
             })
             .and_then(Option::take)
     }
-    /// Returns `true` if any remaining live memory handle or FD export slot still references
-    /// the same OS system-page token, pinned user range or GPU VRAM region, preventing UAF
-    /// when an original handle is freed before its `NV_ESC_RM_DUP_OBJECT` / FD-imported alias.
+    /// Returns `true` if any remaining live memory handle, FD export slot or UVM external mapping
+    /// ([`Self::uvm_pin`]) still references the same OS system-page token, pinned user range or GPU
+    /// VRAM region, preventing UAF when an original handle is freed before its
+    /// `NV_ESC_RM_DUP_OBJECT` / FD-imported alias or before UVM unmaps it.
     pub fn has_backing_ref(&self, gpu: u32, backing: Backing) -> bool {
         self.objects
             .iter()
@@ -1674,6 +1759,11 @@ impl<A: RmAlloc> Table<A> {
                 .iter()
                 .flatten()
                 .any(|&(g, b)| backing_shares_resource(g, b, gpu, backing))
+            || self
+                .uvm_pins
+                .iter()
+                .flatten()
+                .any(|(obj, _)| backing_shares_resource(obj.gpu, obj.backing, gpu, backing))
     }
     /// Forgets the ranges of the address space `space` that no object holds (a space
     /// that is being destroyed).
@@ -1730,8 +1820,10 @@ impl<A: RmAlloc> Table<A> {
     }
     /// Total distinct bytes of video memory currently allocated on `gpu` in O(N log N)
     /// using `self.scratch` (merging duplicate/overlapping physical ranges so duped or
-    /// IPC-aliased handles are counted once). Frames only an export slot pins count as
-    /// allocated, as stock's dup into the export client keeps them (rmobjexportimport.c:499-540).
+    /// IPC-aliased handles are counted once). Frames only an export slot or a UVM external
+    /// mapping pins count as allocated, as stock's dup into the export client
+    /// (rmobjexportimport.c:499-540) and UVM's dup of the memory it maps
+    /// (uvm_map_external.c:896-922) keep them.
     pub fn video_allocated_bytes(&mut self, gpu: u32) -> Result<u64, NvStatus> {
         self.collect_video_extents(gpu)?;
         let mut total = 0u64;
@@ -1759,7 +1851,7 @@ impl<A: RmAlloc> Table<A> {
     /// Returns `(allocated_bytes, largest_free_bytes)` within `region` on `gpu` in
     /// O(N log N) using `self.scratch`, merging duplicate/overlapping physical ranges
     /// so duped or IPC-aliased handles are counted once, and counting frames only an
-    /// export slot pins as allocated ([`Self::video_allocated_bytes`]).
+    /// export slot or a UVM external mapping pins as allocated ([`Self::video_allocated_bytes`]).
     pub fn video_heap_stats(&mut self, gpu: u32, region: Extent) -> Result<(u64, u64), NvStatus> {
         if region.base > region.last {
             return Ok((0, 0));

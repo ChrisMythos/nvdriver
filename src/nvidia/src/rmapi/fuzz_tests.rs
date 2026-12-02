@@ -375,9 +375,10 @@ fn fuzz_oversized_plan_is_capped() {
     }
 }
 
-/// The video memory table under random grants, dups, export pins, unpins and frees (with and without the stale-TLB
-/// quarantine), on two GPUs: a granted extent never overlaps a live object or an export pin of its GPU (VRAM scrub
-/// plan S1: an export pin keeps its frames, `Table::release_backing` is the one release path).
+/// The video memory table under random grants, dups, export pins, unpins, UVM mapping pins (taken, shared, put) and
+/// frees (with and without the stale-TLB quarantine), on two GPUs: a granted extent never overlaps a live object, an
+/// export pin or a UVM pin of its GPU (VRAM scrub plan S1: an export pin keeps its frames, `Table::release_backing`
+/// is the one release path; S5: a UVM external mapping keeps its frames until its last piece goes).
 mod video_table {
     use super::super::memory::{self, Backing, Extent, MappingContext, Object, OsMemory, OsToken};
     use super::{iters, Rng};
@@ -478,11 +479,13 @@ mod video_table {
             let mut table: memory::Table = memory::Table::new();
             let mut os = FuzzOs { blocked: false };
             let mut pins: Vec<(u32, Backing)> = Vec::new();
+            // UVM external mapping pins (scrub plan S5): pin, GPU, backing, references
+            let mut uvm: Vec<(u32, u32, Backing, u32)> = Vec::new();
             let mut handle = 1u32;
             let mut grants = 0usize;
             for _ in 0..400 {
                 let live: Vec<Object> = table.objects.iter().flatten().copied().collect();
-                match rng.next() % 6 {
+                match rng.next() % 8 {
                     0 | 1 => {
                         // a grant of 4 KiB to 32 MiB at 64 KiB or 2 MiB alignment on GPU 1 or 2
                         let gpu = 1 + (rng.next() % 2) as u32;
@@ -522,6 +525,14 @@ mod video_table {
                                 );
                             }
                             assert_eq!(pin_gpu, gpu);
+                        }
+                        for &(_, _, backing, _) in uvm.iter().filter(|entry| entry.1 == gpu) {
+                            if let Some(held) = extent(backing) {
+                                assert!(
+                                    !overlaps(new, held),
+                                    "seed {seed}: {new:x?} overlaps UVM pin {backing:x?}"
+                                );
+                            }
                         }
                         grants += 1;
                         handle += 1;
@@ -589,7 +600,44 @@ mod video_table {
                         os.blocked = rng.next().is_multiple_of(4);
                         table.release_backing(&removed, &mut os);
                     }
+                    6 if !live.is_empty() => {
+                        // UVM maps a live object (the dup of uvm_map_external.c:896-922); quarantined rows (client 0,
+                        // handle 0, not unique) have no handle a client could name
+                        let source = live[(rng.next() % live.len() as u64) as usize];
+                        if source.client == 0 {
+                            continue;
+                        }
+                        if let Some(pin) = table.uvm_pin(source.client, source.handle) {
+                            assert!(
+                                uvm.iter().all(|entry| entry.0 != pin),
+                                "seed {seed}: pin reused"
+                            );
+                            uvm.push((pin, source.gpu, source.backing, 1));
+                        }
+                    }
+                    7 if !uvm.is_empty() => {
+                        // a hole punch shares a pin, or a mapping piece goes
+                        let at = (rng.next() % uvm.len() as u64) as usize;
+                        if rng.next().is_multiple_of(3) {
+                            assert!(table.uvm_pin_get(uvm[at].0));
+                            uvm[at].3 += 1;
+                        } else {
+                            os.blocked = rng.next().is_multiple_of(4);
+                            assert!(table.uvm_pin_put(uvm[at].0, &mut os));
+                            uvm[at].3 -= 1;
+                            if uvm[at].3 == 0 {
+                                uvm.swap_remove(at);
+                            }
+                        }
+                    }
                     _ => {}
+                }
+                for gpu in [1, 2] {
+                    assert_eq!(
+                        table.uvm_pin_count(gpu),
+                        uvm.iter().filter(|entry| entry.1 == gpu).count(),
+                        "seed {seed}"
+                    );
                 }
             }
             assert!(grants > 10, "seed {seed}: only {grants} grants");

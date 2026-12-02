@@ -431,6 +431,57 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<(bool, u3
     }
 }
 
+/// `nvUvmInterfaceDupMemory` for an external mapping of `/dev/nvidia-rs-uvm` (uvm_map_external.c:896-922): a
+/// reference on the memory object `(client, handle)` that keeps its backing allocated after the handle is freed,
+/// until the last mapping piece sharing it goes ([`uvm_pin_put`]). `None`: no such object, or no room. The caller
+/// (a UVM ioctl) holds the RM API node's lock (uvm_node.c).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_pin(client: u32, handle: u32) -> Option<u32> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        (&mut *ptr).classes.memory.uvm_pin(client, handle)
+    }
+}
+
+/// `uvm_ext_gpu_map_split`: one more mapping piece shares `pin` (`nv_kref_get`). False: no such pin. The caller holds
+/// the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_pin_get(pin: u32) -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        !ptr.is_null() && (&mut *ptr).classes.memory.uvm_pin_get(pin)
+    }
+}
+
+/// One mapping piece of `pin` is gone, after its PTEs were cleared and the TLB invalidated (`nv_kref_put`,
+/// uvm_map_external.c:1241-1242); the last reference gives the backing back through `Table::release_backing`
+/// (`FreeDupedHandle`): frames a GPU TLB may still reach stay quarantined. The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_pin_put(pin: u32) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr).classes.memory.uvm_pin_put(pin, &mut KernelOs);
+        }
+    }
+}
+
+/// UVM pins of `gpu_id`'s memory still outstanding (0 once every UVM file is closed). The caller holds the RM API
+/// node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_pin_count(gpu_id: u32) -> usize {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return 0;
+        }
+        (&*ptr).classes.memory.uvm_pin_count(gpu_id)
+    }
+}
+
 /// Records a video memory object that GSP-RM allocated (class 0x40 forwarded on a GPU
 /// without a local FB heap), so UVM can find its frames.
 #[cfg(not(nv_rs_edu_guest))]

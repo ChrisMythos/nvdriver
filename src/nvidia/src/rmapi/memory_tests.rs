@@ -706,3 +706,132 @@ fn stale_tlb_video_is_quarantined_not_reused() {
     assert_eq!(next_offset(&mut table, GPU), extent(&b).base);
     assert!(os.events.is_empty());
 }
+
+// ---- UVM external mapping pins (VRAM scrub plan S5, stock DupMemory) ----
+
+/// A UVM external mapping holds a reference on the RM memory it maps (stock dups it, uvm_map_external.c:896-922):
+/// freeing the RM handle while the mapping lives keeps the frames allocated (`video_alloc` never hands them out, the
+/// statistics count them), a split piece shares the reference, and the frames come back only with the last piece's
+/// put (`uvm_release_rm_handle`, 580-592).
+#[test]
+fn uvm_pinned_video_outlives_its_handle_until_the_last_unmap() {
+    let mut table: Table = Table::new();
+    let mut os = Recorder::default();
+    let a = grant(&mut table, GPU, 1, 10);
+    let size = extent(&a).last - extent(&a).base + 1;
+    assert_eq!(table.uvm_pin(1, 99), None, "no such object: no dup");
+    let pin = table.uvm_pin(1, 10).unwrap();
+    assert_ne!(pin, 0);
+    assert_eq!(table.uvm_pin_count(GPU), 1);
+    assert_eq!(table.uvm_pin_count(GPU + 1), 0);
+    // the RM handle is freed while UVM still maps it
+    let removed = table.remove(1, 10).unwrap();
+    assert!(table.release_backing(&removed, &mut os), "mapped: kept");
+    assert!(table.objects.iter().flatten().next().is_none());
+    assert_eq!(table.video_allocated_bytes(GPU), Ok(size));
+    let region = Extent {
+        base: REGION.base,
+        last: REGION.last,
+    };
+    assert_eq!(table.video_heap_stats(GPU, region).map(|s| s.0), Ok(size));
+    assert!(
+        next_offset(&mut table, GPU) > extent(&a).last,
+        "never granted while mapped"
+    );
+    // a split piece shares the reference; putting one piece keeps the frames
+    assert!(table.uvm_pin_get(pin));
+    assert!(table.uvm_pin_put(pin, &mut os));
+    assert!(next_offset(&mut table, GPU) > extent(&a).last);
+    assert_eq!(table.uvm_pin_count(GPU), 1);
+    // the last piece goes: the frames are allocatable again, and the pin is gone
+    assert!(table.uvm_pin_put(pin, &mut os));
+    assert_eq!(table.uvm_pin_count(GPU), 0);
+    assert_eq!(table.video_allocated_bytes(GPU), Ok(0));
+    assert_eq!(next_offset(&mut table, GPU), extent(&a).base);
+    assert!(
+        !table.uvm_pin_put(pin, &mut os),
+        "a freed pin names nothing"
+    );
+    assert!(!table.uvm_pin_get(pin));
+    assert!(!table.uvm_pin_put(0, &mut os));
+    assert!(os.events.is_empty(), "video memory asks nothing of the OS");
+}
+
+/// Mapped while the RM handle outlives every mapping: the pins go first and release nothing (the object still holds
+/// the frames); the handle's free then releases as before.
+#[test]
+fn uvm_pins_of_a_live_object_release_nothing() {
+    let mut table: Table = Table::new();
+    let mut os = Recorder::default();
+    let a = grant(&mut table, GPU, 1, 10);
+    let first = table.uvm_pin(1, 10).unwrap();
+    let second = table.uvm_pin(1, 10).unwrap();
+    assert_ne!(first, second);
+    assert!(table.uvm_pin_put(first, &mut os));
+    assert!(table.uvm_pin_put(second, &mut os));
+    assert!(
+        next_offset(&mut table, GPU) > extent(&a).last,
+        "the object still holds it"
+    );
+    let removed = table.remove(1, 10).unwrap();
+    assert!(!table.release_backing(&removed, &mut os));
+    assert_eq!(next_offset(&mut table, GPU), extent(&a).base);
+}
+
+/// System pages a UVM mapping pins are freed exactly once, by the last put after the handle went.
+#[test]
+fn uvm_pinned_system_pages_are_freed_once_by_the_last_put() {
+    let mut table: Table = Table::new();
+    let mut os = Recorder {
+        next: 5,
+        ..Recorder::default()
+    };
+    let pages = os.alloc_pages(GPU, 2, 0x1000, false, 0, -1).unwrap();
+    os.events.clear();
+    let system = Object {
+        client: 1,
+        handle: 11,
+        gpu: GPU,
+        size: 0x2000,
+        backing: Backing::System {
+            pages,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+        },
+        p2p: 0,
+        duped: false,
+    };
+    table.insert(system).unwrap();
+    let pin = table.uvm_pin(1, 11).unwrap();
+    assert!(table.uvm_pin_get(pin));
+    let removed = table.remove(1, 11).unwrap();
+    assert!(table.release_backing(&removed, &mut os));
+    assert!(table.uvm_pin_put(pin, &mut os));
+    assert!(os.events.is_empty(), "one piece still maps the pages");
+    assert!(table.uvm_pin_put(pin, &mut os));
+    assert_eq!(os.events, ["os free-pages 5 2 0 0"]);
+}
+
+/// The last put while a GPU TLB may still reach the frames (a failed downgrade invalidate) quarantines them, as the
+/// RM free path does (`release_backing`).
+#[test]
+fn uvm_last_put_with_stale_tlbs_quarantines_the_frames() {
+    let mut table: Table = Table::new();
+    let mut os = Recorder::default();
+    let a = grant(&mut table, GPU, 1, 10);
+    let pin = table.uvm_pin(1, 10).unwrap();
+    let removed = table.remove(1, 10).unwrap();
+    assert!(table.release_backing(&removed, &mut os));
+    os.reuse_blocked = true;
+    assert!(table.uvm_pin_put(pin, &mut os));
+    assert_eq!(table.uvm_pin_count(GPU), 0);
+    let kept: Vec<Object> = table.objects.iter().flatten().copied().collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        (kept[0].client, kept[0].handle, kept[0].backing),
+        (0, 0, a.backing)
+    );
+    assert!(next_offset(&mut table, GPU) > extent(&a).last);
+}

@@ -183,7 +183,11 @@ pub trait Backend {
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable>;
     /// `uvm_map_external_allocation_on_gpu` after its two address checks and the removal
     /// of overlapping mappings: `DupMemory`, placement and size checks,
-    /// `GetExternalAllocPtes`, page-table writes and the TLB invalidate.
+    /// `GetExternalAllocPtes`, page-table writes and the TLB invalidate. `Ok(pin)`: the
+    /// mapping holds one reference on the RM memory, the dup (`ext_gpu_map->mem_handle`,
+    /// uvm_map_external.c:896-922), named `pin`; it goes back through
+    /// [`Self::release_external`]. On an error status nothing stays mapped and no reference
+    /// is held (the error path's `uvm_ext_gpu_map_destroy`, 977-979).
     fn map_external(
         &mut self,
         gpu_va_space: u64,
@@ -192,14 +196,23 @@ pub trait Backend {
         length: u64,
         offset: u64,
         attributes: &MappingAttributes,
-    ) -> Result<NvStatus, Unavailable>;
-    /// `uvm_ext_gpu_map_destroy` and the deferred `FreeDupedHandle`.
+    ) -> Result<Result<u32, NvStatus>, Unavailable>;
+    /// `uvm_ext_gpu_map_destroy`'s PTE clear and TLB invalidate for `[base, base + length)`;
+    /// the reference of the mapping goes separately ([`Self::release_external`]), once its
+    /// last piece is gone.
     fn unmap_external(
         &mut self,
         gpu_va_space: u64,
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable>;
+    /// `uvm_ext_gpu_map_split`: a new mapping piece shares the reference `pin`
+    /// (`nv_kref_get`, uvm_map_external.c:760-762).
+    fn retain_external(&mut self, pin: u32) -> Result<(), Unavailable>;
+    /// `uvm_ext_gpu_map_free_internal`: a mapping piece is gone (after its PTEs were cleared
+    /// and the TLB invalidated) and its reference `pin` goes (`nv_kref_put`, 1241-1242); the
+    /// last one frees the dup (`uvm_release_rm_handle` -> `FreeDupedHandle`, 580-592).
+    fn release_external(&mut self, pin: u32) -> Result<(), Unavailable>;
     /// `nvUvmInterfaceRetainChannel`.
     fn retain_channel(
         &mut self,
@@ -458,6 +471,9 @@ pub struct Range {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ExternalMap {
     gpu: u8,
+    /// The reference on the RM memory the mapping holds (`mem_handle`), shared by the pieces a
+    /// split makes ([`Backend::map_external`]).
+    pin: u32,
     start: u64,
     end: u64,
 }
@@ -1139,6 +1155,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             if let Some(map) = self.maps[slot].filter(|map| map.gpu == gpu) {
                 backend.unmap_external(token, map.start, map.end - map.start + 1)?;
                 self.maps.clear(slot);
+                backend.release_external(map.pin)?;
             }
         }
         for range in self.ranges.iter_mut() {
@@ -1255,14 +1272,19 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = status::NO_MEMORY;
                 break;
             };
-            result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
-            if result != status::OK {
-                break;
-            }
+            let pin =
+                match backend.map_external(token, &memory, base, length, offset, &attributes)? {
+                    Ok(pin) => pin,
+                    Err(failed) => {
+                        result = failed;
+                        break;
+                    }
+                };
             self.maps.put(
                 slot,
                 ExternalMap {
                     gpu: gpu.id,
+                    pin,
                     start: base,
                     end,
                 },
@@ -1281,6 +1303,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     backend.unmap_external(token, map.start, map.end - map.start + 1)?;
                 }
                 self.maps.clear(slot);
+                backend.release_external(map.pin)?;
             }
         }
         Ok(result)
@@ -1332,6 +1355,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         backend.unmap_external(token, map.start, map.end - map.start + 1)?;
                     }
                     self.maps.clear(slot);
+                    backend.release_external(map.pin)?;
                 }
             }
             // The user mapping must be gone before the pool can be freed.
@@ -1374,53 +1398,58 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let unmap_end = map.end.min(end);
             let unmap_len = unmap_end - unmap_start + 1;
             if map.start < base && map.end > end {
-                // Hole punched in the middle: keep [map.start, base - 1] and [end + 1, map.end].
+                // Hole punched in the middle: keep [map.start, base - 1] and [end + 1, map.end]. The upper piece
+                // shares the lower one's reference (uvm_ext_gpu_map_split's nv_kref_get, uvm_map_external.c:760-762),
+                // taken before the middle's PTEs go; the middle keeps none of its own, so none is put here.
                 let Some(free_slot) = self.maps.free_slot() else {
                     return Ok(status::NO_MEMORY);
                 };
+                backend.retain_external(map.pin)?;
                 backend.unmap_external(token, unmap_start, unmap_len)?;
                 self.maps.put(
                     slot,
                     ExternalMap {
-                        gpu: gpu_id,
                         start: map.start,
                         end: base - 1,
+                        ..map
                     },
                 );
                 self.maps.put(
                     free_slot,
                     ExternalMap {
-                        gpu: gpu_id,
                         start: end + 1,
                         end: map.end,
+                        ..map
                     },
                 );
             } else if map.start < base {
-                // Trim right tail: keep [map.start, base - 1].
+                // Trim right tail: keep [map.start, base - 1] (one piece, one reference).
                 backend.unmap_external(token, unmap_start, unmap_len)?;
                 self.maps.put(
                     slot,
                     ExternalMap {
-                        gpu: gpu_id,
                         start: map.start,
                         end: base - 1,
+                        ..map
                     },
                 );
             } else if map.end > end {
-                // Trim left head: keep [end + 1, map.end].
+                // Trim left head: keep [end + 1, map.end] (one piece, one reference).
                 backend.unmap_external(token, unmap_start, unmap_len)?;
                 self.maps.put(
                     slot,
                     ExternalMap {
-                        gpu: gpu_id,
                         start: end + 1,
                         end: map.end,
+                        ..map
                     },
                 );
             } else {
-                // Fully covered by [base, end].
+                // Fully covered by [base, end]: the piece goes, then its reference (uvm_ext_gpu_map_destroy,
+                // uvm_map_external.c:1257-1330).
                 backend.unmap_external(token, map.start, map.end - map.start + 1)?;
                 self.maps.clear(slot);
+                backend.release_external(map.pin)?;
             }
         }
         Ok(status::OK)
