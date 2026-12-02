@@ -5635,6 +5635,10 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             None
         };
         let prepared = prepare_r620_firmware_dma(lease, boot_id, loaded.bytes(), bindata.bytes())?;
+        // The prepared runtime owns DMA copies of both images and keeps no reference to the
+        // sources, which would otherwise stay loaded for the whole GSP-RM session.
+        drop(bindata);
+        drop(loaded);
         #[cfg(not(nv_rs_edu_guest))]
         let _api = runtime.as_ref().map(|_| unsafe { crate::adapter_start::ApiGuard::acquire() });
         let mut guard = match unsafe { lease.lock_register_io() } {
