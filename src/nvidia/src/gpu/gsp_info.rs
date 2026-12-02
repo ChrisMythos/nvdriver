@@ -220,6 +220,179 @@ pub struct R620StaticInfo<'a> {
     /// The CPU-side heap: the largest FB region of the static-info region table that GSP-RM
     /// reserves nothing in, as `(base, last)` bytes. See [`FbRegionScan`].
     pub fb_heap: Option<(u64, u64)>,
+    /// The whole NVKV stream [`Self::decode`] validated. The GSP-client facts are decoded from
+    /// it on demand ([`Self::client_info`]) so this record stays small: it is returned by value
+    /// through the boot, and a large move lowers to a `memcpy` call the module gate refuses.
+    pub nvkv: &'a [u8],
+}
+
+/// `NVGMC_SC_INTERNAL_{CLIENT,DEVICE,SUBDEVICE}_HANDLE` (620.73.04 gmcapi_gsp_config.h:82-84).
+const SC_INTERNAL_CLIENT_HANDLE: u16 = 0x0ff0;
+const SC_INTERNAL_SUBDEVICE_HANDLE: u16 = 0x0ff2;
+/// `NVGMC_SC_MISC_FEATURES` (gmcapi_gsp_config.h:98).
+const SC_MISC_FEATURES: u16 = 0x1001;
+/// `NVGMC_SC_BAR1_PDE_BASE` / `NVGMC_SC_BAR2_PDE_BASE` (gmcapi_gsp_config.h:134-135).
+const SC_BAR1_PDE_BASE: u16 = 0x1020;
+const SC_BAR2_PDE_BASE: u16 = 0x1021;
+/// `NVGMC_SC_ENGINE_MASK` (gmcapi_gsp_config.h:129): per NVGMC engine type (the key index is
+/// the first type), a 64-bit mask of the engine indices present.
+const SC_ENGINE_MASK: u16 = 0x1100;
+/// `NVGMC_SC_MISC_FEATURES_IS_SPLIT_VAS_BETWEEN_SERVER_CLIENT_RM` (7:7).
+pub const MISC_FEATURES_SPLIT_VAS: u64 = 1 << 7;
+/// `NVGPU_ENGINE_CAPS_MASK_ARRAY_MAX`: `(RM_ENGINE_TYPE_LAST - 1) / 32 + 1` with
+/// `RM_ENGINE_TYPE_LAST` 0x54 (620.73.04 nvbitmask.h:35, gpu_engine_type.h:117).
+pub const ENGINE_CAPS_WORDS: usize = 3;
+
+/// The `GspStaticConfigInfo` fields CPU-RM's GSP-client layer keeps (`hInternalClient`,
+/// `hInternalDevice`, `hInternalSubdevice`, `bar1PdeBase`, `bar2PdeBase`, the misc-feature bits,
+/// `engineCaps`), as 620 sends them in its NVKV static info (`_kgspStaticInfoKeyHandler`,
+/// kernel_gsp.c:9235-9372). With `fb_length`, the GID and the heap these are what the GA10x
+/// kernel side reads from the 580 struct (`ga10x_gsp::StaticInfo`, [`Self::ga10x_static_info`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct R620ClientInfo {
+    /// Internal client, device and subdevice handles; 0 when GSP-RM did not send one (stock
+    /// starts from a zeroed `GspStaticConfigInfo`, kernel_gsp.c:9384).
+    pub internal: [u32; 3],
+    /// `engineCaps`: bit `t` set for every `RM_ENGINE_TYPE` `t` GSP-RM reported.
+    pub engine_caps: [u32; ENGINE_CAPS_WORDS],
+    pub bar1_pde_base: Option<u64>,
+    pub bar2_pde_base: Option<u64>,
+    /// `NVGMC_SC_MISC_FEATURES`; 0 when not sent.
+    pub misc_features: u64,
+}
+
+/// `gpuGetRmEngineTypeFromGMCEngineId` (gpu_engine_type.c:241-249) over the normal entries of
+/// `_NV_ENGINE_MAPPINGS` (gpu_engine_type.c:36-104): the `RM_ENGINE_TYPE` of NVGMC engine
+/// `index` of NVGMC type `gmc_type` (gmcapi_engine_types.h:29-51), `None` for `RM_ENGINE_TYPE_NULL`.
+pub const fn rm_engine_type_from_gmc(gmc_type: u32, index: u32) -> Option<u32> {
+    match (gmc_type, index) {
+        (0x01, 0..=7) => Some(0x01 + index),       // GR0..GR7
+        (0x02, 0..=19) => Some(0x09 + index),      // COPY0..COPY19
+        (0x03, 0..=7) => Some(0x1d + index),       // NVDEC0..NVDEC7
+        (0x04, 0..=3) => Some(0x25 + index),       // NVENC0..NVENC3
+        (0x05..=0x11, 0) => Some(0x24 + gmc_type), // VP 0x29 .. FBFLCN 0x35
+        (0x12, 0..=7) => Some(0x36 + index),       // NVJPEG0..NVJPEG7
+        (0x13, 0..=1) => Some(0x3e + index),       // OFA0, OFA1
+        _ => None,
+    }
+}
+
+/// One value of a single-value key: index 0 and exactly one value of the key's type, else the
+/// key is malformed (`_NVKV_VALIDATE_SINGLE_VALUE`, nvkv.h:501-506; a failed check makes
+/// `_kgspStaticInfoKeyHandler` reject the whole static info). An IMM32 / SEQ32 entry or an
+/// ARRAY32 of one value is a U32; a SEQ64 entry or an ARRAY64 of one value is a U64.
+fn single_u32(index: u16, value: Value<'_>) -> Result<u32, NvStatus> {
+    match (index, value) {
+        (0, Value::U32(word)) => Ok(word),
+        (0, Value::Array { width: 4, bytes }) => {
+            Ok(u32::from_le_bytes(bytes.try_into().map_err(|_| INVALID)?))
+        }
+        _ => Err(INVALID),
+    }
+}
+
+fn single_u64(index: u16, value: Value<'_>) -> Result<u64, NvStatus> {
+    match (index, value) {
+        (0, Value::U64(word)) => Ok(word),
+        (0, Value::Array { width: 8, bytes }) => {
+            Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| INVALID)?))
+        }
+        _ => Err(INVALID),
+    }
+}
+
+impl R620ClientInfo {
+    pub const EMPTY: Self = Self {
+        internal: [0; 3],
+        engine_caps: [0; ENGINE_CAPS_WORDS],
+        bar1_pde_base: None,
+        bar2_pde_base: None,
+        misc_features: 0,
+    };
+
+    /// The client facts of a static-info NVKV stream; other keys are ignored.
+    pub fn decode(input: &[u8]) -> Result<Self, NvStatus> {
+        let mut info = Self::EMPTY;
+        decode_nvkv(input, |index, key, value| info.visit(index, key, value))?;
+        Ok(info)
+    }
+
+    fn visit(&mut self, index: u16, key: u16, value: Value<'_>) -> Result<(), NvStatus> {
+        match key {
+            SC_INTERNAL_CLIENT_HANDLE..=SC_INTERNAL_SUBDEVICE_HANDLE => {
+                self.internal[usize::from(key - SC_INTERNAL_CLIENT_HANDLE)] =
+                    single_u32(index, value)?;
+            }
+            SC_MISC_FEATURES => self.misc_features = single_u64(index, value)?,
+            SC_BAR1_PDE_BASE => self.bar1_pde_base = Some(single_u64(index, value)?),
+            SC_BAR2_PDE_BASE => self.bar2_pde_base = Some(single_u64(index, value)?),
+            SC_ENGINE_MASK => match value {
+                // `NVKV_CASE(ENGINE_MASK)` takes any U64 value: the masks of `valueCount`
+                // engine types starting at the key index (kernel_gsp.c:9351-9357).
+                Value::U64(mask) => self.add_engine_mask(u32::from(index), mask),
+                Value::Array { width: 8, bytes } => {
+                    let mut gmc_type = u32::from(index);
+                    for chunk in bytes.as_chunks::<8>().0 {
+                        self.add_engine_mask(gmc_type, u64::from_le_bytes(*chunk));
+                        gmc_type = gmc_type.saturating_add(1);
+                    }
+                }
+                _ => return Err(INVALID),
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// `gpuGetRmEngineTypeCapsFromGMCEngineIdMasks` (gpu_engine_type.c:255-276) for one type.
+    fn add_engine_mask(&mut self, gmc_type: u32, mask: u64) {
+        for index in 0..64u32 {
+            if mask >> index & 1 == 0 {
+                continue;
+            }
+            if let Some(rm) = rm_engine_type_from_gmc(gmc_type, index) {
+                self.engine_caps[(rm / 32) as usize] |= 1 << (rm % 32);
+            }
+        }
+    }
+
+    /// `bSplitVasBetweenServerClientRm` (kernel_gsp.c:9338).
+    pub const fn split_vas(&self) -> bool {
+        self.misc_features & MISC_FEATURES_SPLIT_VAS != 0
+    }
+
+    /// Whether `RM_ENGINE_TYPE` `engine` was reported (`NVGPU_GET_ENGINE_CAPS_MASK`).
+    pub const fn has_engine(&self, engine: u32) -> bool {
+        let word = (engine / 32) as usize;
+        word < ENGINE_CAPS_WORDS && self.engine_caps[word] >> (engine % 32) & 1 != 0
+    }
+
+    /// The GA10x kernel side's static-info record for this R620 session: what the GA10x memory
+    /// layer (`kernel/ga10x_mem.rs`) and object layer read from `GET_GSP_STATIC_INFO` on 580.
+    /// The heap is the static-info region CPU-RM manages (`R620StaticInfo::fb_heap`); without
+    /// one it is empty (base 0, limit 0), which the kernel-side split refuses. A missing BAR1
+    /// root reads as 0 here: callers check [`Self::bar1_pde_base`] before using it.
+    pub fn ga10x_static_info(
+        &self,
+        fb_length: u64,
+        heap: Option<(u64, u64)>,
+        uuid: Option<[u8; 16]>,
+    ) -> super::ga10x_gsp::StaticInfo {
+        let (heap_base, heap_limit) = heap.unwrap_or((0, 0));
+        super::ga10x_gsp::StaticInfo {
+            fb_length,
+            bar1_pde: self.bar1_pde_base.unwrap_or(0),
+            bar2_pde: self.bar2_pde_base.unwrap_or(0),
+            split_vas: self.split_vas(),
+            client: self.internal[0],
+            device: self.internal[1],
+            subdevice: self.internal[2],
+            engine_caps: self.engine_caps,
+            uuid,
+            heap_base,
+            heap_limit,
+        }
+    }
 }
 
 /// `NVGMC_SC_FB_REGION_{BASE,LIMIT,RESERVED}` (620.73.04 gmcapi_gsp_config.h): per-region
@@ -252,7 +425,9 @@ impl FbRegionScan {
         if let (Some(base), Some(last)) = (self.base, self.limit)
             && self.reserved == 0
             && base <= last
-            && self.best.is_none_or(|(best_base, best_last)| last - base > best_last - best_base)
+            && self
+                .best
+                .is_none_or(|(best_base, best_last)| last - base > best_last - best_base)
         {
             self.best = Some((base, last));
         }
@@ -263,7 +438,10 @@ impl FbRegionScan {
     }
 
     fn visit(&mut self, index: u16, key: u16, value: Value<'_>) -> Result<(), NvStatus> {
-        if !matches!(key, SC_FB_REGION_BASE | SC_FB_REGION_LIMIT | SC_FB_REGION_RESERVED) {
+        if !matches!(
+            key,
+            SC_FB_REGION_BASE | SC_FB_REGION_LIMIT | SC_FB_REGION_RESERVED
+        ) {
             return Ok(());
         }
         let Value::U64(value) = value else {
@@ -294,6 +472,10 @@ pub struct R620GpuIdentity {
     pub chip_sub_revision: Option<u8>,
     /// The CPU-side heap from the static info (`R620StaticInfo::fb_heap`).
     pub fb_heap: Option<(u64, u64)>,
+    /// The part of that heap the RM API hands to clients (`0x40`): the GSP-client layer keeps
+    /// the top of it for instance blocks, page tables and context buffers. `None` until the
+    /// layer made that split; the whole heap is then the clients'.
+    pub client_heap: Option<(u64, u64)>,
 }
 
 impl R620GpuIdentity {
@@ -304,6 +486,7 @@ impl R620GpuIdentity {
             boot42: None,
             chip_sub_revision: None,
             fb_heap: None,
+            client_heap: None,
         }
     }
 
@@ -322,6 +505,8 @@ impl R620GpuIdentity {
         self.set(name, info.gpu_gid_sha1.unwrap_or_default());
         self.chip_sub_revision = info.chip_sub_revision;
         self.fb_heap = info.fb_heap;
+        // A new session: its GSP-client layer makes its own split (or none).
+        self.client_heap = None;
     }
 
     pub fn copy_from(&mut self, source: &Self) {
@@ -329,6 +514,7 @@ impl R620GpuIdentity {
         self.boot42 = source.boot42;
         self.chip_sub_revision = source.chip_sub_revision;
         self.fb_heap = source.fb_heap;
+        self.client_heap = source.client_heap;
     }
 
     pub fn clear(&mut self) {
@@ -336,6 +522,7 @@ impl R620GpuIdentity {
         self.boot42 = None;
         self.chip_sub_revision = None;
         self.fb_heap = None;
+        self.client_heap = None;
     }
 
     pub fn gid(&self) -> Option<[u8; 16]> {
@@ -352,8 +539,12 @@ impl<'a> R620StaticInfo<'a> {
     pub fn decode(input: &'a [u8]) -> Result<Self, NvStatus> {
         let mut facts = Self::default();
         let mut regions = FbRegionScan::default();
+        // The client keys are checked here as stock checks them, so a malformed one fails the
+        // boot; their values are decoded again by `client_info`.
+        let mut client = R620ClientInfo::EMPTY;
         decode_nvkv(input, |index, key, value| {
             regions.visit(index, key, value)?;
+            client.visit(index, key, value)?;
             if index == 0 {
                 match (key, value) {
                     (0x0004, Value::U32(revision)) => {
@@ -375,7 +566,14 @@ impl<'a> R620StaticInfo<'a> {
         })?;
         regions.finish_region();
         facts.fb_heap = regions.best;
+        facts.nvkv = input;
         Ok(facts)
+    }
+
+    /// The GSP-client facts of this static info ([`R620ClientInfo`]). `decode` already checked
+    /// their keys, so this cannot fail on a record `decode` accepted.
+    pub fn client_info(&self) -> R620ClientInfo {
+        R620ClientInfo::decode(self.nvkv).unwrap_or_default()
     }
 }
 
@@ -530,5 +728,178 @@ mod tests {
             Some(&input[40..])
         );
         assert_eq!(R620StaticInfo::decode(&input[..48]), Err(INVALID));
+    }
+
+    fn words_to_bytes<const N: usize>(words: [u64; N], out: &mut [u8]) -> usize {
+        for (word, output) in words.into_iter().zip(out.as_chunks_mut::<8>().0) {
+            *output = word.to_le_bytes();
+        }
+        8 * N
+    }
+
+    #[test]
+    fn static_info_decodes_the_gsp_client_keys() {
+        // As GSP-RM 620 can encode them: the three internal handles as one SEQ32 run, both BAR
+        // roots as one SEQ64 run, MISC_FEATURES on its own, ENGINE_MASK once as an ARRAY64 of
+        // two types starting at GR (index 1) and once as a SEQ64 entry at index SEC2 (0xd).
+        let words = [
+            nvkv(3, 1, 0, 0x0ff0),
+            0xc1e0_0002_c1d0_0001, // client, device
+            0x5c00_0003,           // subdevice (+ padding)
+            nvkv(2, 2, 0, 0x1020),
+            0x5_ff80_0000,
+            0x5_ff90_0000,
+            nvkv(1, 2, 0, 0x1001),
+            MISC_FEATURES_SPLIT_VAS | 1,
+            nvkv(2, 5, 1, 0x1100),
+            0x1,  // GR0
+            0x1f, // COPY0..COPY4
+            nvkv(1, 2, 0xd, 0x1100),
+            0x1, // SEC2
+            nvkv(1, 2, 3, 0x1100),
+            0x3, // NVDEC0, NVDEC1
+            nvkv(3, 5, 0x12, 0x1100),
+            0x1, // NVJPEG0
+            0x1, // OFA0
+            0x1, // type 0x14: no RM engine
+        ];
+        let mut input = [0u8; 8 * 19];
+        let bytes = words_to_bytes(words, &mut input);
+        let facts = R620StaticInfo::decode(&input[..bytes]).unwrap();
+        assert_eq!(facts.nvkv.len(), bytes);
+        let client = facts.client_info();
+        assert_eq!(client.internal, [0xc1d0_0001, 0xc1e0_0002, 0x5c00_0003]);
+        assert_eq!(client.bar1_pde_base, Some(0x5_ff80_0000));
+        assert_eq!(client.bar2_pde_base, Some(0x5_ff90_0000));
+        assert!(client.split_vas());
+        // RM_ENGINE_TYPE: GR0 1, COPY0..4 9..0xd, NVDEC0/1 0x1d/0x1e, SEC2 0x31, NVJPEG0 0x36,
+        // OFA0 0x3e.
+        assert_eq!(client.engine_caps[0], (1 << 1) | (0x1f << 9) | (3 << 0x1d));
+        assert_eq!(
+            client.engine_caps[1],
+            (1 << (0x31 - 32)) | (1 << (0x36 - 32)) | (1 << (0x3e - 32))
+        );
+        assert_eq!(client.engine_caps[2], 0);
+        assert!(client.has_engine(0x0d) && !client.has_engine(0x0e) && !client.has_engine(0x60));
+
+        // What the GA10x layer gets from it.
+        let info = client.ga10x_static_info(
+            0x6_0000_0000,
+            Some((0x20_0000, 0x5_f47f_ffff)),
+            Some([7; 16]),
+        );
+        assert_eq!(
+            info,
+            crate::gpu::ga10x_gsp::StaticInfo {
+                fb_length: 0x6_0000_0000,
+                bar1_pde: 0x5_ff80_0000,
+                bar2_pde: 0x5_ff90_0000,
+                split_vas: true,
+                client: 0xc1d0_0001,
+                device: 0xc1e0_0002,
+                subdevice: 0x5c00_0003,
+                engine_caps: client.engine_caps,
+                uuid: Some([7; 16]),
+                heap_base: 0x20_0000,
+                heap_limit: 0x5_f47f_ffff,
+            }
+        );
+        // Without the keys nothing is invented: no roots, no handles, no heap.
+        let empty = R620ClientInfo::default().ga10x_static_info(0, None, None);
+        assert_eq!(
+            (
+                empty.bar1_pde,
+                empty.client,
+                empty.heap_base,
+                empty.heap_limit
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(
+            R620StaticInfo::decode(&[]).unwrap().client_info(),
+            R620ClientInfo::EMPTY
+        );
+    }
+
+    #[test]
+    fn static_info_refuses_malformed_gsp_client_keys() {
+        let mut input = [0u8; 16];
+        // A handle at a non-zero index, a 32-bit BAR root, a 32-bit engine mask.
+        for word in [
+            nvkv(7, 0, 1, 0x0ff0),
+            nvkv(7, 0, 0, 0x1020),
+            nvkv(1, 0, 1, 0x1100),
+        ] {
+            input[..8].copy_from_slice(&word.to_le_bytes());
+            assert_eq!(R620StaticInfo::decode(&input[..8]), Err(INVALID));
+        }
+        // An ARRAY64 of one value is a single 64-bit value (`_NVKV_VALIDATE_SINGLE_VALUE`).
+        let bytes = words_to_bytes([nvkv(1, 5, 0, 0x1020), 0x4_0000_0000], &mut input);
+        assert_eq!(
+            R620StaticInfo::decode(&input[..bytes])
+                .unwrap()
+                .client_info()
+                .bar1_pde_base,
+            Some(0x4_0000_0000)
+        );
+        // An ARRAY64 of two values is not.
+        let mut long = [0u8; 24];
+        let bytes = words_to_bytes([nvkv(2, 5, 0, 0x1020), 1, 2], &mut long);
+        assert_eq!(R620StaticInfo::decode(&long[..bytes]), Err(INVALID));
+    }
+
+    #[test]
+    fn gmc_engine_ids_map_to_rm_engine_types_as_the_engine_table() {
+        let cases = [
+            ((0x01, 0), Some(0x01)),
+            ((0x01, 7), Some(0x08)),
+            ((0x01, 8), None),
+            ((0x02, 0), Some(0x09)),
+            ((0x02, 19), Some(0x1c)),
+            ((0x02, 20), None),
+            ((0x03, 0), Some(0x1d)),
+            ((0x03, 7), Some(0x24)),
+            ((0x04, 0), Some(0x25)),
+            ((0x04, 3), Some(0x28)),
+            ((0x04, 4), None),
+            ((0x05, 0), Some(0x29)), // VP
+            ((0x09, 0), Some(0x2d)), // SW
+            ((0x0d, 0), Some(0x31)), // SEC2
+            ((0x0e, 0), Some(0x32)), // HOST
+            ((0x11, 0), Some(0x35)), // FBFLCN
+            ((0x11, 1), None),
+            ((0x12, 0), Some(0x36)),
+            ((0x12, 7), Some(0x3d)),
+            ((0x13, 0), Some(0x3e)),
+            ((0x13, 1), Some(0x3f)),
+            ((0x13, 2), None),
+            ((0x00, 0), None), // NONE
+            ((0x14, 0), None),
+        ];
+        for ((gmc, index), rm) in cases {
+            assert_eq!(
+                rm_engine_type_from_gmc(gmc, index),
+                rm,
+                "type {gmc:#x} index {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn identity_client_heap_follows_the_session() {
+        let mut identity = R620GpuIdentity::empty();
+        identity.set_static_info(&R620StaticInfo {
+            fb_heap: Some((0, 0x3fff_ffff)),
+            ..Default::default()
+        });
+        identity.client_heap = Some((0, 0x1fff_ffff));
+        let mut copy = R620GpuIdentity::empty();
+        copy.copy_from(&identity);
+        assert_eq!(copy.client_heap, Some((0, 0x1fff_ffff)));
+        // A new session's static info drops the old split.
+        identity.set_static_info(&R620StaticInfo::default());
+        assert_eq!(identity.client_heap, None);
+        copy.clear();
+        assert_eq!(copy.client_heap, None);
     }
 }
