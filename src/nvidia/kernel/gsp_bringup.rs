@@ -2983,7 +2983,19 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
         }
     };
     let note = if kind == RM_REQ_CONTROL { NOTE_RM_FWD_CONTROL } else { NOTE_RM_FWD_ALLOC };
-    if matches!(kind, RM_REQ_CONTROL | RM_REQ_ALLOC) {
+    // Stock logs no successful RPC. A failed alloc prints "GspRmAlloc failed" at LEVEL_ERROR whatever the status
+    // (rpc.c:11822-11824); a failed control prints "GspRmControl failed" at LEVEL_WARNING, or only at LEVEL_INFO for
+    // NV_ERR_NOT_SUPPORTED and NV_ERR_OBJECT_NOT_FOUND (rpc.c:11683-11695). This pair prints on the worker before the
+    // requester is completed, so it is kept for the failures stock reports above LEVEL_INFO, and for every request
+    // under the gsp_route_trace parameter.
+    unsafe extern "C" {
+        fn nv_rs_ga10x_route_trace() -> bool;
+    }
+    // NV_ERR_NOT_SUPPORTED (0x56), NV_ERR_OBJECT_NOT_FOUND (0x57): nvstatuscodes.h:115-116.
+    let quiet = kind == RM_REQ_CONTROL && (status == NvStatus::NOT_SUPPORTED.0 || status == 0x57);
+    if matches!(kind, RM_REQ_CONTROL | RM_REQ_ALLOC)
+        && ((status != 0 && !quiet) || unsafe { nv_rs_ga10x_route_trace() })
+    {
         unsafe {
             nv_rs_bringup_note(pci, note, class_or_cmd);
             nv_rs_bringup_note(pci, note, status);
