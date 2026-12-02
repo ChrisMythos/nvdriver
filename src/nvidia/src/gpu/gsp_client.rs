@@ -358,6 +358,15 @@ pub const fn client_zero_ok(
     }
 }
 
+/// Whether a `0x40` allocation GSP-RM made for a client (the R620 forwarder's path, taken when the GPU has no client
+/// heap of its own) stands: its frames become the client's only when they were zeroed first (`zeroed`) and then
+/// recorded (`register`). `register` runs only after a successful zero, so a refused zero leaves no record behind and
+/// the caller's undo (the free in GSP-RM) is complete. GSP-RM never scrubs itself, scrubbing is CPU-RM's
+/// (mem_mgr_ga100.c:119-133). `false`: the caller undoes the allocation.
+pub fn forwarded_video_stands(zeroed: bool, register: impl FnOnce() -> bool) -> bool {
+    zeroed && register()
+}
+
 /// The root level of an MMU version 2 tree: PD3, 4 entries of 8 bytes (VA bits 48:47).
 pub const MMU_V2_PD3_BYTES: u64 = 32;
 
@@ -652,6 +661,27 @@ mod tests {
         assert_eq!(kernel_area(0, 0, KERNEL_AREA_BYTES), None);
         assert_eq!(kernel_area(5, 4, KERNEL_AREA_BYTES), None);
         assert_eq!(kernel_area(0, u64::MAX, KERNEL_AREA_BYTES), None);
+    }
+
+    #[test]
+    fn forwarded_video_is_recorded_only_after_its_zero() {
+        // zeroed: recorded, and the allocation stands only if the record was made
+        let mut calls = 0;
+        assert!(forwarded_video_stands(true, || {
+            calls += 1;
+            true
+        }));
+        assert!(!forwarded_video_stands(true, || {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 2);
+        // not zeroed: never recorded, undone
+        assert!(!forwarded_video_stands(false, || {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 2);
     }
 
     #[test]

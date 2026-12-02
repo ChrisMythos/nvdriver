@@ -81,6 +81,15 @@ the zero and is UNSAFE, for A/B timing only. At the S2 commit alone `KernelOs::z
   argument checks), tools/vm/run_guest.py with and without --iommu. Not done here: ARCH=arm64 make modules (this
   machine has no aarch64 Rust target or arm64 kernel tree).
 
+**S4 (forwarded `0x40`, offline-tested only):** when the GPU has no client heap of its own (`facts.video` None) a
+`0x40` goes to GSP-RM (`gsp_bringup::r620_post_execute`). Its frames are now zeroed
+(`gsp_client::r620_zero_forwarded_video`, same bounds and WC path) before `register_forwarded_video` records them;
+a refused zero takes the existing undo (RM free in GSP-RM, forget on success, NO_MEMORY), which is complete because no
+row exists yet (the decision is `nv_rs_core::gpu::gsp_client::forwarded_video_stands`, tested both ways). GSP-RM
+never scrubs (mem_mgr_ga100.c:119-133); stock bare metal never forwards a `0x40` (video_mem.c:900-920, mem.c:1173-1179).
+In practice this path has no layer and fails closed. Not reachable while the layer is up: in the hardware run, confirm
+no forwarded-video registration happens during the CUDA tests.
+
 **Hardware run for S1-S4 (the plan's S3 run; HANDOFF first, AGENTS.md section 2 health checks, every /dev/nvidia*
 command under its own timeout, `unlock_ada_tensor=0`, `PANIC_ON_OOPS=0` for the first run):** vram_leak with a random
 marker (default x5, `kill`, `big`, `fill`): 0 marker words, non-zero words at or below stock's S0 baseline; dmesg:

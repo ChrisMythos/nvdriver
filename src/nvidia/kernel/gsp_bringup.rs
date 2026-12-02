@@ -2361,14 +2361,23 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                         let size = rd_u64_le(params, 64);
                         let offset = rd_u64_le(params, 80);
                         let kind = rd_u32_le(params, 32) as u8;
-                        let registered = unsafe {
-                            crate::rmapi_node::register_forwarded_video(
-                                client, parent, object, offset, size, kind,
-                            )
-                        };
-                        // Frames nvdriver does not track (no node, unknown parent, table full) must not be handed out:
-                        // the allocation is undone in GSP-RM and fails. If that free fails, the mirror record stays
-                        // so the client's free or the client teardown can still reach GSP-RM.
+                        // The frames are zeroed before they are recorded (GSP-RM never scrubs them): a refused zero
+                        // leaves no row behind, so the undo below is complete (VRAM scrub plan Stage 1).
+                        let zeroed =
+                            crate::gsp_client::r620_zero_forwarded_video(offset, size, kind)
+                                == NvStatus::OK;
+                        let registered = nv_rs_core::gpu::gsp_client::forwarded_video_stands(
+                            zeroed,
+                            || unsafe {
+                                crate::rmapi_node::register_forwarded_video(
+                                    client, parent, object, offset, size, kind,
+                                )
+                            },
+                        );
+                        // Frames nvdriver did not zero or does not track (no layer, no node, unknown parent, table
+                        // full) must not be handed out: the allocation is undone in GSP-RM and fails. If that free
+                        // fails, the mirror record stays so the client's free or the client teardown can still
+                        // reach GSP-RM.
                         if !registered {
                             let free = RmRequest {
                                 kind: RM_REQ_FREE,

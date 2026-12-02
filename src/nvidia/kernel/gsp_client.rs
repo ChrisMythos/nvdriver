@@ -356,6 +356,20 @@ pub(crate) fn r620_zero_client_video(gpu_id: u32, offset: u64, bytes: u64, kind:
     status::OK
 }
 
+/// Zeroes the frames of a `0x40` allocation GSP-RM made for a client (`gsp_bringup::r620_post_execute` forwards one
+/// when the GPU has no client heap of its own) before they are recorded as the client's: the running session's GPU,
+/// the same bounds and the same write-combined path as a local grant ([`r620_zero_client_video`]). GSP-RM never
+/// scrubs; its scrub-on-free is off because CPU-RM scrubs (mem_mgr_ga100.c:119-133), and stock bare metal never
+/// forwards a `0x40` (video_mem.c:900-920 only for `memNeedRpcAlloc`, i.e. a virtual GPU, mem.c:1173-1179). The path
+/// runs only without a client heap, so in practice it fails closed: without a layer nothing can be zeroed. Requester
+/// context, the RM API node's lock held.
+pub(crate) fn r620_zero_forwarded_video(offset: u64, bytes: u64, kind: u8) -> NvStatus {
+    if R620.state.load(Ordering::Acquire) != ACTIVE {
+        return status::INVALID_STATE;
+    }
+    r620_zero_client_video(R620.gpu_id.load(Ordering::Relaxed), offset, bytes, kind)
+}
+
 /// The R620 runtime started (its static info is in, no client exists yet): the layer for `gpu_id` is set up and
 /// published. Its kernel-side video memory is split off the top of the heap (`Ga10xMem::init`), then BAR1 maps video
 /// memory 1:1 (`bar1`). Runs on the runtime worker, which holds the GPU's register lock. The GPU counts as an R620 GSP
