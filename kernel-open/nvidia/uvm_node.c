@@ -502,18 +502,29 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
 /* UVM_QUERY_RESIDENCY copies numSamples entries of pageAddresses (u64) and pageStatus (s32) in before it looks at the
  * VA space (620.73.04 uvm_va_range.c:1176-1212). They are copied here, before the locks: a fault on user memory takes
  * mmap_lock, which .mmap holds when it takes nv_rs_uvm_lock. Rust checks the parameters first, as the module does,
- * then answers a failed allocation with NV_ERR_NO_MEMORY and a failed copy with NV_ERR_INVALID_ARGUMENT. */
+ * then answers a failed allocation with NV_ERR_NO_MEMORY and a failed copy with NV_ERR_INVALID_ARGUMENT.
+ * The module caps numSamples only through its allocations (uvm_kvmalloc(numSamples * sizeof(void *)), then
+ * numSamples * sizeof(int)), which it makes only after uvm_api_range_invalid and the sampling checks pass, the second
+ * only after the first succeeded (uvm_va_range.c:1164-1200). So nothing is allocated here for a request Rust rejects
+ * before the samples (the same checks, with its 4 KiB page), and kvmalloc_array fails a count whose size overflows
+ * or exceeds INT_MAX instead of attempting more than the module would. */
 static void nv_rs_uvm_residency_copy_in(const u8 *params, struct nv_rs_uvm_residency_samples *samples)
 {
-    u64 addresses, status;
+    u64 base, length, stride, addresses, status;
 
+    memcpy(&base, params + 0x00, sizeof(base));
+    memcpy(&length, params + 0x08, sizeof(length));
+    memcpy(&stride, params + 0x10, sizeof(stride));
     memcpy(&samples->count, params + 0x20, sizeof(samples->count));
     memcpy(&addresses, params + 0x28, sizeof(addresses));
     memcpy(&status, params + 0x30, sizeof(status));
-    if (samples->count == 0)
+    if (base == 0 || length == 0 || ((base | length) & 0xfff) || base + length < base)
+        return;
+    if (stride == 0 || (stride & 0xfff) || samples->count == 0)
         return;
     samples->addresses = kvmalloc_array(samples->count, sizeof(*samples->addresses), GFP_KERNEL | __GFP_NOWARN);
-    samples->status = kvmalloc_array(samples->count, sizeof(*samples->status), GFP_KERNEL | __GFP_NOWARN);
+    if (samples->addresses)
+        samples->status = kvmalloc_array(samples->count, sizeof(*samples->status), GFP_KERNEL | __GFP_NOWARN);
     if (!samples->addresses || !samples->status)
         samples->result = 1;
     else if (copy_from_user(samples->addresses, u64_to_user_ptr(addresses),
