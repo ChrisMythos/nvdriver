@@ -1667,7 +1667,19 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         result = 0;
         goto copy_top;
     }
-    iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);
+    /* Stock walks the process's descriptors (nv_is_gpu_accessible, nv.c:6150-6156) only for osIsGpuAccessible
+     * (os.c:6460-6466), whose RM caller is deviceConstruct (device.c:138-146); nvidia_ioctl does no walk. The mask is
+     * read only by the device class's constructor (Caller.gpu_access -> GpuTable::accessible,
+     * src/nvidia/src/rmapi/system.rs), and a device (NV01_DEVICE_0, the one Device class in resource_list.h:194-204)
+     * is made only through NV_ESC_RM_ALLOC (0x2b) or NV_ESC_RM_ALLOC_OBJECT (0x28), hClass at offset 12 of
+     * NVOS21/NVOS64/NVOS05. Every other request leaves the mask 0: a reader added later fails closed. The class is read
+     * from the kernel copy the Rust side parses, after the size check. */
+    if ((request.command == 0x2b || request.command == 0x28) && request.size >= 16) {
+        u32 hclass;
+        memcpy(&hclass, top + 12, sizeof(hclass));
+        if (hclass == 0x80)
+            iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);
+    }
     if (mutex_lock_interruptible(&nv_rs_rmapi_lock)) {
         kfree(top);
         return -ERESTARTSYS;
