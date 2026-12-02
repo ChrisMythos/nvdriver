@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
 }
 
 const PBUS_BAR0_WINDOW: u32 = 0x1700;
@@ -105,6 +106,30 @@ pub(crate) fn fb_wr32(regs: Regs, fb: u64, v: u32) {
 pub(crate) fn fb_rd64(regs: Regs, fb: u64) -> u64 {
     let a = window(regs, fb);
     u64::from(regs.rd(a)) | u64::from(regs.rd(a + 4)) << 32
+}
+
+/// A BAR0 register read that reports a read the PCI adapter refused (`nv_rs_pci_read32_irq`'s status: the GPU was
+/// removed or disconnected). All ones from a GPU the adapter still reads is a value, not a failure: a read that
+/// fails on the bus without the adapter knowing it is not detected here.
+fn try_reg_rd(regs: Regs, offset: u32) -> Result<u32, i32> {
+    let mut v = u32::MAX;
+    match unsafe { nv_rs_pci_read32_irq(regs.0, u64::from(offset), &mut v) } {
+        0 => Ok(v),
+        e => Err(e),
+    }
+}
+
+fn fb_try_rd32(regs: Regs, fb: u64) -> Result<u32, i32> {
+    let a = window(regs, fb);
+    try_reg_rd(regs, a)
+}
+
+/// [`fb_rd64`] with [`try_reg_rd`]'s failure.
+fn fb_try_rd64(regs: Regs, fb: u64) -> Result<u64, i32> {
+    let a = window(regs, fb);
+    let low = try_reg_rd(regs, a)?;
+    let high = try_reg_rd(regs, a + 4)?;
+    Ok(u64::from(low) | u64::from(high) << 32)
 }
 
 pub(crate) fn fb_wr64(regs: Regs, fb: u64, v: u64) {
@@ -182,21 +207,22 @@ pub(crate) enum MemOp {
 }
 
 impl MemOp {
-    /// Runs the primitive directly; the caller holds the GPU's register lock. Reads return the value read.
+    /// Runs the primitive directly; the caller holds the GPU's register lock. Reads return the value read, or the
+    /// PCI adapter's error when it refused the read ([`try_reg_rd`]).
     #[inline(never)]
     pub(crate) fn run(self, regs: Regs) -> Result<u64, i32> {
         match self {
-            Self::RegRd(offset) => Ok(u64::from(regs.rd(offset))),
+            Self::RegRd(offset) => try_reg_rd(regs, offset).map(u64::from),
             Self::RegWr(offset, v) => {
                 regs.wr(offset, v);
                 Ok(0)
             }
-            Self::Rd32(fb) => Ok(u64::from(fb_rd32(regs, fb))),
+            Self::Rd32(fb) => fb_try_rd32(regs, fb).map(u64::from),
             Self::Wr32(fb, v) => {
                 fb_wr32(regs, fb, v);
                 Ok(0)
             }
-            Self::Rd64(fb) => Ok(fb_rd64(regs, fb)),
+            Self::Rd64(fb) => fb_try_rd64(regs, fb),
             Self::Wr64(fb, v) => {
                 fb_wr64(regs, fb, v);
                 Ok(0)
@@ -296,13 +322,13 @@ impl Ga10xMem {
         fb_wr64(self.regs, fb, v)
     }
 
-    /// [`Self::rd64`] for a page-table walk: a failed remote read is an error, never a value to decode as an
-    /// entry (all ones reads as a present PDE).
+    /// [`Self::rd64`] for a page-table walk: a failed read (remote, or one the PCI adapter refused) is an error,
+    /// never a value to decode as an entry (all ones reads as a present PDE).
     fn try_rd64(&self, fb: u64) -> Result<u64, i32> {
         if let Some(r) = self.remote(MemOp::Rd64(fb)) {
             return r;
         }
-        Ok(fb_rd64(self.regs, fb))
+        fb_try_rd64(self.regs, fb)
     }
 
     /// [`Self::wr64`] for a page-table entry: a write the runtime worker did not confirm is an error. Direct access
