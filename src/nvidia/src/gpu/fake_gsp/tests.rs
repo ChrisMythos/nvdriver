@@ -366,9 +366,11 @@ fn doorbell_and_ack_register_failures_do_not_advance_driver_cursors() {
         NvStatus(0xffff)
     );
     gsp.0.borrow_mut().fail_reg_write = None;
-    // The unacknowledged page is marked seen, so it is skipped, not replayed.
+    // The unacknowledged page is marked seen, so it is skipped, not replayed: it never reaches
+    // the dispatcher as a stale reply.
     host.rpc(func::GSP_RM_CONTROL, &control_payload(8), 4)
         .unwrap();
+    assert!(host.events.is_empty());
     gsp.assert_balanced();
 }
 
