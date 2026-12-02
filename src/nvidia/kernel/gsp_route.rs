@@ -149,9 +149,31 @@ const EMPTY: Mirror = Mirror {
 // 40 bytes each) allow about 95 contexts on the R620 GPU.
 const MAX_MIRRORS: usize = 8192;
 static mut MIRRORS: [Mirror; MAX_MIRRORS] = [EMPTY; MAX_MIRRORS];
+/// One past the highest slot of [`MIRRORS`] in use: every slot from here on is unused, so the scans of the table
+/// ([`live`]) stop here instead of walking all 8192 slots for a few hundred mirrors. [`add`], the only place that sets
+/// `used`, raises it; [`trim_mirrors`] lowers it after every clear. Both run under the RM API node's lock, as every
+/// other use of the table does.
+static mut MIRRORS_HWM: usize = 0;
 
 fn table() -> &'static mut [Mirror; MAX_MIRRORS] {
     unsafe { &mut *core::ptr::addr_of_mut!(MIRRORS) }
+}
+
+/// The slots of [`MIRRORS`] that can be in use ([`MIRRORS_HWM`]): what every scan of the table goes over. Slots are
+/// still found in index order, so every first match is the one a scan of the whole table finds.
+fn live() -> &'static mut [Mirror] {
+    let n = unsafe { MIRRORS_HWM }.min(MAX_MIRRORS);
+    &mut table()[..n]
+}
+
+/// Lowers [`MIRRORS_HWM`] past the unused slots at its end, after mirrors were dropped.
+fn trim_mirrors() {
+    let t = table();
+    let mut n = unsafe { MIRRORS_HWM }.min(MAX_MIRRORS);
+    while n > 0 && !t[n - 1].used {
+        n -= 1;
+    }
+    unsafe { MIRRORS_HWM = n };
 }
 
 fn rd(b: &[u8], off: usize) -> u32 {
@@ -179,7 +201,7 @@ pub(crate) fn r620_events_live() -> bool {
 
 /// Recounts the R620 event mirrors after the table changed.
 fn recount_r620_events() {
-    let n = table()
+    let n = live()
         .iter()
         .filter(|m| m.used && m.class == 0x79 && gsp_client::r620_gpu(m.gpu))
         .count();
@@ -209,27 +231,34 @@ fn scratch(len: usize) -> &'static mut [u8] {
 
 /// A mirrored object (not a client root).
 fn find(client: u32, object: u32) -> Option<Mirror> {
-    table()
+    live()
         .iter()
         .find(|m| m.used && m.client == client && m.object == object && m.class != CLASS_ROOT)
         .copied()
 }
 
 fn find_root(gpu: u32, client: u32) -> Option<Mirror> {
-    table()
+    live()
         .iter()
         .find(|m| m.used && m.class == CLASS_ROOT && m.gpu == gpu && m.client == client)
         .copied()
 }
 
+/// Takes the lowest unused slot, the one a scan of the whole table finds: a hole below [`MIRRORS_HWM`], else the slot
+/// at the mark (which moves up), else none (the table is full).
 fn add(m: Mirror) -> bool {
-    match table().iter_mut().find(|e| !e.used) {
-        Some(slot) => {
-            *slot = Mirror { used: true, ..m };
-            true
+    let hwm = unsafe { MIRRORS_HWM }.min(MAX_MIRRORS);
+    let t = table();
+    let slot = match t[..hwm].iter().position(|e| !e.used) {
+        Some(slot) => slot,
+        None if hwm < MAX_MIRRORS => {
+            unsafe { MIRRORS_HWM = hwm + 1 };
+            hwm
         }
-        None => false,
-    }
+        None => return false,
+    };
+    t[slot] = Mirror { used: true, ..m };
+    true
 }
 
 /// Records a new GSP-RM object; with the table full it is freed in GSP-RM again and the escape fails.
@@ -264,7 +293,8 @@ fn release_mirror(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, e: &Mirror) {
 /// go only when no mirror of that handle is left (a client's root keeps its devices).
 #[inline(never)]
 fn drop_subtree(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, object: u32) {
-    let t = table();
+    // nothing below adds a mirror, so the slots in use stay inside this snapshot of the mark
+    let t = live();
     let dropped = unsafe { &mut *core::ptr::addr_of_mut!(DROPPED) };
     let mut g = g;
     for e in t.iter_mut() {
@@ -281,6 +311,7 @@ fn drop_subtree(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, object: u32) {
     if t.iter()
         .any(|p| p.used && p.gpu == gpu && p.client == client && p.object == object)
     {
+        trim_mirrors();
         return;
     }
     // dropped[start..end]: the handles the last pass removed; this pass appends the ones it removes
@@ -307,24 +338,27 @@ fn drop_subtree(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, object: u32) {
         }
         (start, end) = (end, next);
     }
+    trim_mirrors();
 }
 
 fn drop_client(gpu: u32, client: u32) {
-    for e in table().iter_mut() {
+    for e in live().iter_mut() {
         if e.used && e.gpu == gpu && e.client == client {
             e.used = false;
         }
     }
+    trim_mirrors();
     forget_actions(gpu, client, None);
 }
 
 /// Forgets every mirror of `gpu` (its GSP-RM session ended). Under the RM API node's lock.
 pub(crate) fn forget_gpu(gpu: u32) {
-    for e in table().iter_mut() {
+    for e in live().iter_mut() {
         if e.used && e.gpu == gpu {
             e.used = false;
         }
     }
+    trim_mirrors();
     for a in actions().iter_mut() {
         if a.gpu == gpu {
             a.used = false;
@@ -1170,7 +1204,7 @@ fn r620_free_lazy_first(m: Mirror, client: u32, object: u32, owner: u64) -> Opti
 /// fails and everything stays. A client GSP-RM never got is left to `post`.
 #[inline(never)]
 fn r620_free_client_first(client: u32, owner: u64) -> Option<u32> {
-    let root = table()
+    let root = live()
         .iter()
         .find(|m| m.used && m.class == CLASS_ROOT && m.client == client && m.lazy && m.owner == owner)
         .copied()?;
@@ -1803,7 +1837,7 @@ fn r620_channel(
 fn free_memory_users(client: u32, owner: u64, object: u32) -> Option<u32> {
     let mut gpus = [u32::MAX; 8];
     let mut n = 0;
-    for m in table().iter() {
+    for m in live().iter() {
         if m.used
             && m.class == CLASS_ROOT
             && m.client == client
@@ -1883,7 +1917,7 @@ fn channel(
 }
 
 fn subdevice_of(client: u32, gpu: u32) -> Option<u32> {
-    table()
+    live()
         .iter()
         .find(|m| m.used && m.client == client && m.class == 0x2080 && m.gpu == gpu)
         .map(|m| m.object)
@@ -1895,7 +1929,7 @@ fn free_client(mut node: Option<&mut Node>, client: u32) {
     let roots: [Option<(u32, bool)>; 8] = {
         let mut r = [None; 8];
         let mut n = 0;
-        for m in table().iter() {
+        for m in live().iter() {
             if m.used && m.class == CLASS_ROOT && m.client == client && n < 8 {
                 r[n] = Some((m.gpu, m.lazy));
                 n += 1;
@@ -1954,7 +1988,7 @@ fn free_client(mut node: Option<&mut Node>, client: u32) {
 /// A file was released: its clients go, in GSP-RM too, before nvdriver frees them (`close_full`) with their memory.
 #[inline(never)]
 pub(crate) fn close(node: &mut Node, owner: u64) {
-    while let Some(c) = table()
+    while let Some(c) = live()
         .iter()
         .find(|e| e.used && e.class == CLASS_ROOT && e.owner == owner)
         .map(|e| e.client)
@@ -1971,7 +2005,7 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
         return;
     }
     loop {
-        let gone = table()
+        let gone = live()
             .iter()
             .find(|m| {
                 m.used
