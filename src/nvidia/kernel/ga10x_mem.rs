@@ -429,10 +429,15 @@ impl Ga10xMem {
     /// directories), which only add translations.
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
-        if let Some(r) = self.remote(MemOp::TlbInvalidate(pdb, PteUpdate::Upgrade)) {
+        self.tlb_invalidate_after(pdb, PteUpdate::Upgrade)
+    }
+
+    /// TLB invalidate of `pdb` (0 = every PDB) after a page-table change of kind `update`.
+    fn tlb_invalidate_after(&self, pdb: u64, update: PteUpdate) -> Result<(), i32> {
+        if let Some(r) = self.remote(MemOp::TlbInvalidate(pdb, update)) {
             return r.map(|_| ());
         }
-        tlb_invalidate(self.regs, pdb, PteUpdate::Upgrade)
+        tlb_invalidate(self.regs, pdb, update)
     }
 
     // ---- BAR1 ----
@@ -476,11 +481,16 @@ impl Ga10xMem {
         let _ = self.rd32(root);
         let r = self.tlb_invalidate(0).and_then(|()| self.bar1_check());
         if let Err(e) = r {
+            // The old root goes back, which removes the new translations: a downgrade
+            // (`kgmmuInvalidateTlb_GM107` gives a non-BAR2 PTE downgrade the membar WAR,
+            // kern_gmmu_gm107.c:231-236). The tables are reused only once the TLBs dropped them;
+            // when that invalidate fails they stay allocated (a leak, not a reuse).
             self.wr64(root, old);
-            let _ = self.tlb_invalidate(0);
-            self.free(pd0, (n_pd0 as u64) << 12);
-            self.free(pd1, 0x1000);
-            self.free(pd2, 0x1000);
+            if self.tlb_invalidate_after(0, PteUpdate::Downgrade).is_ok() {
+                self.free(pd0, (n_pd0 as u64) << 12);
+                self.free(pd1, 0x1000);
+                self.free(pd2, 0x1000);
+            }
             crate::ga10x_gsp::error(
                 self.regs.0,
                 b"BAR1 window: check failed, taken back (error)\0",
