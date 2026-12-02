@@ -242,11 +242,30 @@ fn record(g: &mut Ga10xGpu, m: Mirror) -> Result<(), u32> {
     Err(ST_NO_MEMORY)
 }
 
-/// Drops `object` of `client` on `gpu` and every mirror below it (repeated passes: no temporaries); their kernel-side
-/// state goes too when `release` (GSP-RM confirmed the free).
+/// The handles [`drop_subtree`] removed, level by level: at most every mirror once, and the dropped object. All
+/// callers hold the RM API node's lock.
+static mut DROPPED: [u32; MAX_MIRRORS + 1] = [0; MAX_MIRRORS + 1];
+
+/// What goes with the mirror `e` of `client` on `gpu`: the forwarder's record and the notification actions of a
+/// lazy one, and its kernel-side state when `g` is given (GSP-RM confirmed the free).
+fn release_mirror(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, e: &Mirror) {
+    if e.lazy {
+        crate::gsp_bringup::r620_forget(client, e.object);
+        forget_actions(gpu, client, Some(e.object));
+    }
+    if let Some(g) = g {
+        objs::obj_free(g, client, e.object);
+    }
+}
+
+/// Drops `object` of `client` on `gpu` and every mirror below it; their kernel-side state goes too when `g` is given
+/// (GSP-RM confirmed the free). Level by level: each pass removes the mirrors whose parent the previous pass removed,
+/// so a free costs a few scans of the table, not one scan of it per mirror of the client. The children of `object`
+/// go only when no mirror of that handle is left (a client's root keeps its devices).
 #[inline(never)]
 fn drop_subtree(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, object: u32) {
     let t = table();
+    let dropped = unsafe { &mut *core::ptr::addr_of_mut!(DROPPED) };
     let mut g = g;
     for e in t.iter_mut() {
         if e.used
@@ -256,40 +275,38 @@ fn drop_subtree(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, object: u32) {
             && e.class != CLASS_ROOT
         {
             e.used = false;
-            if e.lazy {
-                crate::gsp_bringup::r620_forget(client, object);
-                forget_actions(gpu, client, Some(object));
-            }
-            if let Some(g) = g.as_deref_mut() {
-                objs::obj_free(g, client, object);
-            }
+            release_mirror(g.as_deref_mut(), gpu, client, e);
         }
     }
-    loop {
-        let mut changed = false;
+    if t
+        .iter()
+        .any(|p| p.used && p.gpu == gpu && p.client == client && p.object == object)
+    {
+        return;
+    }
+    // dropped[start..end]: the handles the last pass removed; this pass appends the ones it removes
+    dropped[0] = object;
+    let (mut start, mut end) = (0, 1);
+    while start < end {
+        let mut next = end;
         for i in 0..t.len() {
             let e = t[i];
-            if !e.used || e.gpu != gpu || e.client != client || e.class == CLASS_ROOT {
+            if !e.used
+                || e.gpu != gpu
+                || e.client != client
+                || e.class == CLASS_ROOT
+                || !dropped[start..end].contains(&e.parent)
+            {
                 continue;
             }
-            let parent_present = t
-                .iter()
-                .any(|p| p.used && p.gpu == gpu && p.client == client && p.object == e.parent);
-            if !parent_present {
-                t[i].used = false;
-                if e.lazy {
-                    crate::gsp_bringup::r620_forget(client, e.object);
-                    forget_actions(gpu, client, Some(e.object));
-                }
-                if let Some(g) = g.as_deref_mut() {
-                    objs::obj_free(g, client, e.object);
-                }
-                changed = true;
+            t[i].used = false;
+            release_mirror(g.as_deref_mut(), gpu, client, &e);
+            if next < dropped.len() {
+                dropped[next] = e.object;
+                next += 1;
             }
         }
-        if !changed {
-            break;
-        }
+        (start, end) = (end, next);
     }
 }
 
