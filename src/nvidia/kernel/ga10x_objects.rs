@@ -1691,14 +1691,16 @@ pub(crate) fn tsg_alloc_620(
     let mut p = [0u8; objabi::TSG_ALLOC_PARAMS_620];
     objabi::encode_tsg_alloc_620(&mut p, params, grp).map_err(|_| EINVAL)?;
     let st = g.rm_alloc(client, parent, object, 0xa06c, &mut p)?;
-    ga10x_gsp::note(
-        g.pci,
-        b"R620 channel group (handle, TSG id, engine, status)\0",
-        u64::from(object),
-        u64::from(grp),
-        u64::from(objabi::tsg_engine_type(params)),
-        u64::from(st),
-    );
+    if st != 0 || route_trace() {
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 channel group (handle, TSG id, engine, status)\0",
+            u64::from(object),
+            u64::from(grp),
+            u64::from(objabi::tsg_engine_type(params)),
+            u64::from(st),
+        );
+    }
     if st != 0 {
         return Ok(st);
     }
@@ -1883,14 +1885,16 @@ pub(crate) fn channel_alloc_620(
             return Err(err);
         }
     };
-    ga10x_gsp::note(
-        g.pci,
-        b"R620 channel (handle, ChID, runqueue, status)\0",
-        u64::from(object),
-        u64::from(chid),
-        runqueue as u64,
-        u64::from(st),
-    );
+    if st != 0 || route_trace() {
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 channel (handle, ChID, runqueue, status)\0",
+            u64::from(object),
+            u64::from(chid),
+            runqueue as u64,
+            u64::from(st),
+        );
+    }
     if st != 0 {
         g.mem.free(inst, 0x1000);
         return Ok(st);
@@ -2047,14 +2051,16 @@ pub(crate) fn gr_object_alloc_620(
             Ok(()) => g.rm_control(client, subdevice, objabi::PROMOTE_CTX_CMD, p),
             Err(_) => Ok(ST_INVALID_ARGUMENT),
         };
-        ga10x_gsp::note(
-            g.pci,
-            b"R620 GR context promote (channel, MAIN bytes, entries, status)\0",
-            u64::from(parent),
-            sizes[0],
-            n as u64,
-            u64::from(*st.as_ref().unwrap_or(&u32::MAX)),
-        );
+        if st != Ok(0) || route_trace() {
+            ga10x_gsp::note(
+                g.pci,
+                b"R620 GR context promote (channel, MAIN bytes, entries, status)\0",
+                u64::from(parent),
+                sizes[0],
+                n as u64,
+                u64::from(*st.as_ref().unwrap_or(&u32::MAX)),
+            );
+        }
         if st != Ok(0) {
             for (a, sz) in pa.into_iter().zip(sizes) {
                 if a != 0 {
