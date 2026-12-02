@@ -71,6 +71,9 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_get_pages(token: u64) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
+    /// The `r620_vram_zero` module parameter (rmapi_node.c).
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_r620_vram_zero() -> bool;
 }
 
 /// The kernel's memory services for the RM API nodes. Use only under the node mutex.
@@ -340,6 +343,20 @@ impl OsMemory for KernelOs {
             return true;
         }
         false
+    }
+    /// Zeroes a client video memory grant of the R620 GPU before it is handed out (`OsMemory::zero_video`; the core
+    /// asks only for a GPU of the R620 session). Fails closed: a grant that cannot be zeroed is refused with
+    /// INVALID_STATE, stock's status while its scrubber is invalid (phys_mem_allocator.c:777-788). The
+    /// `r620_vram_zero=0` module parameter (A/B timing only, unsafe) skips the zero, as stock's RMDisableScrubOnFree
+    /// skips its scrub (mem_mgr.c:243-251).
+    fn zero_video(&mut self, _gpu: u32, _offset: u64, _bytes: u64, _pte_kind: u8) -> NvStatus {
+        #[cfg(not(nv_rs_edu_guest))]
+        if !unsafe { nv_rs_rmapi_r620_vram_zero() } {
+            return status::OK;
+        }
+        // The zeroing path (CPU writes through the write-combined BAR1 mapping) is not wired yet: no grant can be
+        // zeroed, so none is handed out.
+        status::INVALID_STATE
     }
 }
 

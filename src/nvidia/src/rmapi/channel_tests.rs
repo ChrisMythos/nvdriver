@@ -357,6 +357,9 @@ pub(super) struct TestOs {
     pub freed: Vec<OsToken>,
     /// The control-node file a descriptor names (`ctl_fd_owner`), for the FD export controls.
     pub fd_owner: Option<(i32, u64)>,
+    /// Every `zero_video` request (gpu, offset, bytes, kind), and what it answers (OK when `None`).
+    pub zeroed: Vec<(u32, u64, u64, u8)>,
+    pub zero_status: Option<NvStatus>,
 }
 
 impl OsMemory for TestOs {
@@ -378,6 +381,10 @@ impl OsMemory for TestOs {
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
         self.fd_owner
             .and_then(|(known, owner)| (known == fd).then_some(owner))
+    }
+    fn zero_video(&mut self, gpu: u32, offset: u64, bytes: u64, pte_kind: u8) -> NvStatus {
+        self.zeroed.push((gpu, offset, bytes, pte_kind));
+        self.zero_status.unwrap_or(status::OK)
     }
     fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
         Ok(())
@@ -4002,4 +4009,72 @@ fn export_slot_replacement_releases_the_replaced_backing_once() {
     assert_eq!(world.os.freed, [exported]);
     assert_eq!(world.free(NOTIFIER), 0);
     assert_eq!(world.os.freed, [exported, kept]);
+}
+
+/// The workload's 2 MiB video memory request (capture record 724) of `client`.
+fn video_params(client: u32) -> Vec<u8> {
+    let mut video = hex("6303d0c10000000001c101000000000000000000000000000000001800000000000000000000000000000000000000000000000000000000000000000000000000002000000000000000200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+    put(&mut video, 0, client);
+    video
+}
+
+/// A `0x40` grant of a GPU of the R620 session is zeroed exactly once, with the granted extent and the kind the
+/// object gets, before the object exists (VRAM scrub plan Stage 1; stock hands out only scrubbed frames,
+/// phys_mem_allocator.c:686-693). A grant that cannot be zeroed is refused with the provider's status (INVALID_STATE,
+/// stock's while its scrubber is invalid, phys_mem_allocator.c:777-788): no memory row, no resource, and the frames
+/// stay free, so the retry gets the same offset. A GPU outside the R620 session (this V100) is never asked.
+#[test]
+fn r620_video_grants_are_zeroed_before_they_exist_and_fail_closed() {
+    let mut world = World::new();
+    let client = world.client;
+    // the V100's own grants (the USERD block of `populate`, and one more) ask for nothing
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                0x5c00_00a0,
+                memory::CLASS_VIDEO,
+                &video_params(client)
+            )
+            .0,
+        0
+    );
+    assert!(world.os.zeroed.is_empty());
+    world.node.gpus.facts_mut(GPU).unwrap().r620_identity.boot42 = Some(0x1920_0000);
+    // refused: nothing is recorded
+    world.os.zero_status = Some(status::INVALID_STATE);
+    let refused = 0x5c00_00a1;
+    assert_eq!(
+        world
+            .alloc(DEVICE, refused, memory::CLASS_VIDEO, &video_params(client))
+            .0,
+        status::INVALID_STATE.0
+    );
+    assert_eq!(world.os.zeroed.len(), 1);
+    let (gpu, offset, bytes, _) = world.os.zeroed[0];
+    assert_eq!(gpu, GPU);
+    assert!(world.node.classes.memory.find(client, refused).is_none());
+    assert!(world.node.classes.find(client, refused).is_none());
+    // zeroed: the retry is granted the same frames, zeroed once more, and recorded with that kind
+    world.os.zero_status = None;
+    let granted = 0x5c00_00a2;
+    assert_eq!(
+        world
+            .alloc(DEVICE, granted, memory::CLASS_VIDEO, &video_params(client))
+            .0,
+        0
+    );
+    assert_eq!(world.os.zeroed.len(), 2);
+    let object = world.node.classes.memory.find(client, granted).unwrap();
+    let Backing::Video {
+        offset: at,
+        bytes: size,
+        pte_kind,
+        ..
+    } = object.backing
+    else {
+        panic!("{object:?}")
+    };
+    assert_eq!((at, size), (offset, bytes));
+    assert_eq!(world.os.zeroed[1], (GPU, at, size, pte_kind));
 }

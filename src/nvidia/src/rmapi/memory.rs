@@ -1358,6 +1358,21 @@ pub trait OsMemory {
     fn video_reuse_blocked(&mut self, _gpu: u32) -> bool {
         false
     }
+    /// Zeroes `bytes` of video memory at FB offset `offset` of `gpu`, a grant of the physical allocator that is about
+    /// to become a client's `0x40` object (`pte_kind` is the kind it will be mapped with). Asked only for a GPU of
+    /// the R620 session (`GpuFacts::r620_session`), before the object exists; anything but OK fails the allocation
+    /// with that status and nothing is recorded.
+    ///
+    /// Stock hands out only zeroed frames: PMA scrubs on free and reports `PMA_ALLOCATE_RESULT_IS_ZERO` for every
+    /// frame it scrubbed (phys_mem_allocator.c:686-693), and refuses to allocate (INVALID_STATE) while its scrubber
+    /// is not valid (phys_mem_allocator.c:777-788). Its allocation-time hook `memmgrScrubMemory_HAL`
+    /// (video_mem.c:1396-1400) is the empty `_d44104` stub (g_mem_mgr_nvoc.h:1289-1293) for that reason. This hook
+    /// is an interim deviation (VRAM scrub plan Stage 1): zero on allocation instead of scrubbing on free, until a
+    /// copy-engine scrubber exists. The default zeroes nothing and records nothing (no `os` line), so providers
+    /// without R620 GPUs, the memory oracle and the replay tests are unchanged.
+    fn zero_video(&mut self, _gpu: u32, _offset: u64, _bytes: u64, _pte_kind: u8) -> NvStatus {
+        status::OK
+    }
 }
 
 /// No operating-system side: page allocation and pinning are unavailable.

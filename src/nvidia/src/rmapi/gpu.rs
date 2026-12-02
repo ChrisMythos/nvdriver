@@ -4486,10 +4486,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::INVALID_OBJECT_PARENT;
         };
         // An Ada GPU run by GSP-RM 620 (its R620 identity was copied at open) has the Turing
-        // memory manager, which picks the kind itself (`memmgrChooseKind_TU102`).
-        let (region, turing_kinds) = match self.gpus.facts_mut(device.gpu_id) {
-            Some(facts) if facts.boot0 != 0 => (facts.video, facts.r620_identity.boot42.is_some()),
-            _ => (None, false),
+        // memory manager, which picks the kind itself (`memmgrChooseKind_TU102`). A GPU of the R620
+        // session gets its grants zeroed before they are handed out (`OsMemory::zero_video`).
+        let (region, turing_kinds, r620) = match self.gpus.facts_mut(device.gpu_id) {
+            Some(facts) if facts.boot0 != 0 => (
+                facts.video,
+                facts.r620_identity.boot42.is_some(),
+                facts.r620_session(),
+            ),
+            _ => (None, false, false),
         };
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
@@ -4526,6 +4531,22 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         );
         if scrub_status != status::OK {
             return scrub_status;
+        }
+        // Stock hands out only frames its PMA scrubbed on free (PMA_ALLOCATE_RESULT_IS_ZERO,
+        // phys_mem_allocator.c:686-693); the R620 path has no scrubber yet, so the frames are zeroed
+        // here, before any object or reply exists. A grant that cannot be zeroed is refused (stock's
+        // INVALID_STATE while its scrubber is invalid, phys_mem_allocator.c:777-788): nothing was
+        // recorded, so the frames simply stay free.
+        if r620 {
+            let zeroed = self.os.zero_video(
+                device.gpu_id,
+                granted.offset,
+                granted.size,
+                granted.pte_kind,
+            );
+            if zeroed != status::OK {
+                return zeroed;
+            }
         }
         let rc = self.memory_entry(
             object,

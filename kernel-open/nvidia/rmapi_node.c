@@ -353,6 +353,23 @@ module_param(driver_version, charp, 0444);
 MODULE_PARM_DESC(driver_version,
                  "Reported NVIDIA userspace driver version; independent of rm_api and gsp_abi");
 
+/*
+ * Ada on GSP-RM 620: zero every client video memory grant (0x40) before it is handed out (VRAM scrub plan Stage 1,
+ * rmapi_memory.rs KernelOs::zero_video). Stock scrubs freed frames instead (PMA scrub-on-free,
+ * phys_mem_allocator.c:686-693); its RMDisableScrubOnFree regkey turns that off (mem_mgr.c:243-251). This is the same
+ * switch, for A/B timing only: 0 is UNSAFE, a new process can then read what the previous one left in VRAM.
+ * Read-only after load.
+ */
+static bool r620_vram_zero = true;
+module_param(r620_vram_zero, bool, 0444);
+MODULE_PARM_DESC(r620_vram_zero,
+                 "Ada on GSP-RM 620: zero client VRAM before it is handed out (1 [default]; 0 is UNSAFE: VRAM of a previous process becomes readable, A/B timing only)");
+bool nv_rs_rmapi_r620_vram_zero(void);
+bool nv_rs_rmapi_r620_vram_zero(void)
+{
+    return r620_vram_zero;
+}
+
 /* The order-0 system-memory page pool of nv-vm.c (nv_page_pool_t, nv-vm.c:332-349): one per memory node, made at
  * load (nv_init_page_pools, nv-vm.c:812-836). Freed pages go on `dirty` and a work item clears them onto `clean`;
  * an allocation takes clean pages first, then dirty ones it clears itself, and gets the rest from the kernel. Pages

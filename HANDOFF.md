@@ -36,6 +36,17 @@ another client while the export still referenced them. While the R620 GPU's TLBs
 (`r620_tlb_stale`, new `OsMemory::video_reuse_blocked`), video frames the last object gives back are quarantined for
 good as a client-0 row, the policy `KernelOs::free_pages` already applies to system memory.
 
+**S2 (core zero-on-alloc hook, offline-tested only):** `Gpu::video_memory` asks the new `OsMemory::zero_video` to
+zero every `0x40` grant of a GPU whose facts say `r620_session()` (the core fact, which stays true until
+`deactivate_runtime`, not `gsp_client::r620_gpu()`), after placement and before any row or reply exists; anything
+but OK fails the allocation with that status and the frames stay free. **Deviation from stock, documented in
+code:** stock scrubs on free (PMA scrub-on-free, `PMA_ALLOCATE_RESULT_IS_ZERO`, phys_mem_allocator.c:686-693; its
+allocation hook `memmgrScrubMemory_HAL`, video_mem.c:1396-1400, is the empty stub) and refuses allocations while its
+scrubber is invalid (INVALID_STATE, phys_mem_allocator.c:777-788); Stage 1 zeroes on allocation instead. New module
+parameter `r620_vram_zero` (default 1, read-only) mirrors stock's RMDisableScrubOnFree (mem_mgr.c:243-251): 0 skips
+the zero and is UNSAFE, for A/B timing only. At the S2 commit alone `KernelOs::zero_video` refuses every grant
+(INVALID_STATE, fail closed): S2 must not ship without S3.
+
 **Next hardware run (S0 baseline, same procedure as run 030 with `STOCK_TESTS_AFTER`):** update the run scripts to
 pass the writer's marker to the reader (`M=$(vram_leak write | sed -n 's/^leak marker //p')`, then `vram_leak read
 $M`). Expected: nvidia_rs FAILs (bug reproduced), stock PASSes; record stock's non-zero word count as the baseline
