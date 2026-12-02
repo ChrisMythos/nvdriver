@@ -2390,7 +2390,7 @@ fn golden_620(g: &mut Ga10xGpu) -> Result<(), i32> {
     let inst = g.mem.alloc(0x1000, 0x1000);
     let userd = g.mem.alloc(0x1000, 0x1000);
     // the ChID is the golden channel's from here until GSP-RM confirmed its client's free (golden_release): stock
-    // allocates a channel's ChID before the channel (kchannelAllocHwID_HAL, kernel_channel.c:884-899) and frees it
+    // allocates a channel's ChID before the channel (kchannelAllocHwID_HAL, kernel_channel.c:884-900) and frees it
     // with the channel (kernel_channel.c:1353), so no other kernel channel (the VRAM scrubber's) can take it meanwhile
     let chid = objabi::kernel_chid(|c| g.objs.chid_used(c as usize));
     if let Some(chid) = chid {

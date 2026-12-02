@@ -76,7 +76,7 @@ pub const KERNEL_CHID_LIMIT: u32 = 8;
 /// The ChID of a channel the kernel side makes for itself: the lowest one at or above [`GSP_RESERVED_CHANNELS`]
 /// and below [`KERNEL_CHID_LIMIT`] that `in_use` says is free, as a GSP client's `kfifoChidMgrAllocChid` takes the
 /// first free ChID past the reserved one (kernel_fifo.c:819-832). The caller marks it in use before the channel's
-/// allocation (stock allocates the ChID first, `kchannelAllocHwID_HAL`, kernel_channel.c:884-899) and clears it once
+/// allocation (stock allocates the ChID first, `kchannelAllocHwID_HAL`, kernel_channel.c:884-900) and clears it once
 /// GSP-RM confirmed the channel's free (kernel_channel.c:1353): a ChID another kernel channel holds, live or kept
 /// after a free GSP-RM did not confirm, is never handed out twice.
 pub fn kernel_chid(in_use: impl Fn(u32) -> bool) -> Option<u32> {

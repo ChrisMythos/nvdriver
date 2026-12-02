@@ -299,7 +299,7 @@ S10/S11, so with any `r620_scrub_ce` value the module behaves as `night-int`):**
   (virt_mem_allocator_gm107.c:270-293, mem.c:1080-1095). The golden context's mappings (GA10x and R620) are bit for bit
   unchanged (test `mmu_v2_4k_ptes_keep_the_golden_encodings`); SysNonCoh is for the scrubber's uncached pushbuffer.
 - (b) `golden_620` takes its ChID with `gsp_objects::kernel_chid` (first free in [1, 8)) and marks it in the ChID bitmap
-  at once (stock allocates the ChID before the channel, kernel_channel.c:884-899, and frees it with it, :1353);
+  at once (stock allocates the ChID before the channel, kernel_channel.c:884-900, and frees it with it, :1353);
   `golden_release` clears it, so a held golden client (`golden_held`, free not confirmed) keeps it. Before, the golden
   ChID was never marked and a second kernel channel could have been given it. Route-trace note `R620 golden: ChID and
   TSG id marked in use (ChID, TSG id)`. GA10x golden unchanged.
