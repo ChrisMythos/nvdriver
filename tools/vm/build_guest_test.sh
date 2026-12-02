@@ -14,15 +14,22 @@ cp "$ROOT/tests/vm/edu_adapter_test.c" "$ROOT/tests/vm/rom_fw_test.c" "$ROOT/tes
 cp "$ROOT/tests/vm/rom_cpu_test.c" "$ROOT/tests/vm/fault_word_test.c" "$ROOT/tests/vm/fault_word_test.h" "$OUT/"
 cp "$ROOT/tests/dma-mock/page_table_oracle.c" "$ROOT/abi/mmu/volta_dev_mmu.h" "$ROOT/abi/mmu/gp100_dev_ram.h" "$ROOT/abi/mmu/gv100_dev_ram.h" "$OUT/"
 cd "$ROOT"
-KERNEL_RELEASE=$(uname -r)
-KERNEL_BUILD="/lib/modules/$KERNEL_RELEASE/build"
+# The target kernel tree, resolved as utils.mk resolves it for the production build
+# (KERNEL_UNAME, KERNEL_SOURCES/KDIR/SYSSRC, KERNEL_OUTPUT/SYSOUT; default: the running
+# kernel). Its .config selects the Rust flags below, and make builds against it.
+KERNEL_UNAME=${KERNEL_UNAME:-$(uname -r)}
+KERNEL_SOURCES=${KERNEL_SOURCES:-${KDIR:-${SYSSRC:-/lib/modules/$KERNEL_UNAME/build}}}
+KERNEL_BUILD=${KERNEL_OUTPUT:-${SYSOUT:-$KERNEL_SOURCES}}
+KERNEL_RELEASE=$(cat "$KERNEL_BUILD/include/config/kernel.release" 2>/dev/null || echo "$KERNEL_UNAME")
+# IBT as in utils.mk: auto-detected from the target .config, overridable with NV_RS_KERNEL_IBT=0/1.
+if [ -z "${NV_RS_KERNEL_IBT:-}" ]; then
+    NV_RS_KERNEL_IBT=0
+    if grep -qx 'CONFIG_X86_KERNEL_IBT=y' "$KERNEL_BUILD/.config" 2>/dev/null; then NV_RS_KERNEL_IBT=1; fi
+fi
+# The repository toolchain (rust-toolchain.toml), as for the production build; RUSTC overrides.
 if [ -z "${RUSTC:-}" ]; then
     if command -v rustup >/dev/null 2>&1; then
-        if grep -qx 'CONFIG_X86_KERNEL_IBT=y' "$KERNEL_BUILD/.config"; then
-            RUSTC=$(rustup which --toolchain nightly-2026-11-29 rustc)
-        else
-            RUSTC=$(rustup which rustc)
-        fi
+        RUSTC=$(rustup which rustc)
     else
         RUSTC=$(command -v rustc || echo "$HOME/.cargo/bin/rustc")
     fi
@@ -48,8 +55,12 @@ if [ -n "${NV_RS_R620_TEST_BINDATA:-}" ]; then
     export NV_RS_R620_TEST_BINDATA
     RUSTFLAGS="$RUSTFLAGS --cfg=nv_rs_edu_r620_bindata"
 fi
-if grep -qx 'CONFIG_X86_KERNEL_IBT=y' "$KERNEL_BUILD/.config"; then
+if [ "$NV_RS_KERNEL_IBT" = 1 ]; then
     RUSTFLAGS="$RUSTFLAGS -Z cf-protection=branch -C jump-tables=no"
+    # As utils.mk does: the stable toolchain accepts -Z cf-protection with RUSTC_BOOTSTRAP=1,
+    # so no nightly is needed.
+    RUSTC_BOOTSTRAP=1
+    export RUSTC_BOOTSTRAP
 fi
 "$RUSTC" $RUSTFLAGS --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$OUT/libnv_rs_abi.rlib"
 "$RUSTC" $RUSTFLAGS --crate-name nv_rs_core --crate-type=rlib src/nvidia/src/lib.rs --extern nv_rs_abi="$OUT/libnv_rs_abi.rlib" -o "$OUT/libnv_rs_core.rlib"
@@ -70,8 +81,6 @@ targets += rust_backing.o
 $(obj)/rust_backing.o: $(src)/rust_backing.o_binary FORCE
 	$(call if_changed,rustcopy)
 MAKEFILE
-# Same header tree as the production build (utils.mk: SYSOUT / SYSSRC / KERNEL_OUTPUT).
-KERNEL_BUILD=${KERNEL_OUTPUT:-${SYSOUT:-${SYSSRC:-/lib/modules/$(uname -r)/build}}}
 # clang-built kernels need LLVM=1 for external modules (see utils.mk).
 if [ -z "${LLVM+x}" ] && grep -q '^CONFIG_CC_IS_CLANG=y$' "$KERNEL_BUILD/.config" 2>/dev/null; then export LLVM=1; fi
 # Arch's packaged pahole cannot encode the linked guest Rust DWARF.
