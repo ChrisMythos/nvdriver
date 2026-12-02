@@ -4,6 +4,76 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0. Latest status (2026-12-02): CUDA on RTX 4090 (AD102) through the R620 Ada runtime
+
+Branch `ada-ad102`: LIghtJUNction `master` c270905 (upstream draft PRs #88-#90), our commits on top, then a merge of upstream master db720ba (0b5bd94; the merge keeps the R620 path's behaviour and master's everywhere else, see its commit message). All results below are
+`[R]` replacement-driver hardware runs on one RTX 4090 (10de:2684, 0000:0b:00.0, 24 GiB, AMD host with the IOMMU
+translating), GSP-RM 620.70.06, userspace 620.73.04, kernel 7.3.6. Stock 620.73.04 transcripts of the same card
+(`nvidia-smi`, `-q`, cuda-probe, cuda-basic) were the oracle for every control and class.
+
+**What works (runs 019/021 before the merge, 022 on the merged branch; module params below):**
+
+| Workload | Result |
+| --- | --- |
+| GSP-RM boot, nvidia-smi / -L / -q | OK; FB 24564 MiB, BAR1 32 GiB; VBIOS, PCIe gen/width, temperature, T.Limit, power (after GSP's first samples), fan, max clocks, module id as in stock |
+| cuda_probe (ctx, 3x64 MiB, 64 MiB H2D/D2H verified, PTX saxpy 16M, memset/DtoD, events, primary ctx) | all PASS |
+| cuda_probe with 20 GiB VRAM fill | PASS |
+| PyTorch 2.15 cu132 (fp32/fp16/bf16 matmul accuracy, conv2d, 15 GiB alloc, training, streams) | all PASS; fp16 178.9, bf16 188.9 TFLOPS (stock 184/195) |
+| cuda_mt_stress_parity | PASS, thread digests identical to stock |
+| cuda_dynamic_scale_stress (640 buffers, 48 managed ranges, 2x24 concurrent contexts) | PASS, digest identical to stock (0x320e6994b0dc89b4) |
+| 2 and 4 concurrent cuda_probe processes, 3 sequential repeats | PASS |
+| IOMMU faults over all runs | 0 |
+| unload, FLR, stock reload after every run | clean |
+
+Bandwidth (bw_test, 256 MiB, merged branch): H2D 24.6 GB/s (stock 24.9), SM zero-copy writes to host 22.4 GB/s
+(stock 21.5), **D2H through the copy engine 20.0 GB/s (stock 25.0; 16.1 before the merge)**: open item, see below.
+
+Module parameters: `pci_target=0000:0b:00.0 runtime_engines=1 rm_api=620 gsp_abi=620 driver_version=620.73.04
+experimental_r620_ada=1 unlock_ada_tensor=0 enable_resizable_bar=0 dyn_bar1_p2p=0 force_p2p=0 unpriv_profiling=0`
+(`gsp_route_trace=1` for routing traces). Firmware: `nvidia/620.70.06/` (see docs/FIRMWARE.md).
+
+**How it is built (commits since c270905, each cites ogkm 620.73.04 file:line):**
+- AD102 bring-up: Ada WPR placement without the GA100 MMU lock, CPU heap from the static-info FB region table, GR
+  info from `INTERNAL_STATIC_KGR_GET_INFO`, DMA (IOMMU) addresses for RUSD/USERD/notifiers.
+- UVM speaks the 620.73.04 ioctl ABI when `rm_api=620`; unload like `kgspUnloadRm`; GFW-boot wait.
+- The hardware-proven GA10x CPU-RM layer (`ga10x_*.rs`) runs on the R620 session (`gsp_client.rs`): BAR1 1:1
+  window, kernel FB area, TLB invalidates, Turing+ PTE kinds, page directories, CUDA's GSP objects (TSG, context
+  share, channel, golden context with ADA_A, PROMOTE_CTX, ADA_COMPUTE_A, copy objects) with the 620 parameter
+  blocks, usermode at the VF window, POST_EVENT/RC delivery.
+- Review fixes: staged worker params, no NvP64 control forwarded flat (`gsp_objects::NVP64_CONTROLS_620`,
+  `tools/check_pointer_controls_620.py`), channels freed before their memory, downgrade invalidates with the
+  membar WAR, CPU-side channel controls, subdevice notification actions.
+- Found on hardware:
+  - CE_GET_ALL_CAPS/GET_ENGINES_V2 answered as CPU-RM does (GSP-RM's own answer has `present` 0, so libcuda
+    allocated copy class 0);
+  - `nv_rs_rmapi_os_unlock_user_pages` poisoned the record's list link before the last put's `list_del_init`
+    (LIST_HARDENED GPF on every cuMemFreeHost; with panic_on_oops the host rebooted with no log). Pre-existing
+    in c270905;
+  - the GSP-object mirror table (1024) and forwarder record table (256) were too small for real workloads
+    (86 GSP objects per CUDA context).
+
+**Testing method (deviates from §2's V100 rules, on the owner's own desktop with their permission):**
+`nvdriver-work/harness/cycle.sh` (outside the repo) stops the desktop, unloads stock nvidia, resets the GPU with a
+function-level reset (sysfs `reset`), loads nvidia_rs, runs the tests, unloads, FLRs again and reloads stock.
+On this card FLR clears WPR2 and stock re-initialises cleanly every time (20+ cycles). Safety nets: panic on
+oops/lockup with auto-reboot, SP5100 watchdog, a SysRq dead-man, an fsync'd kernel-log tap; `PANIC_ON_OOPS=0` and
+a per-step fsync'd CUDA test (`cuda_steps`) were what located the OS-descriptor oops. Once (run 022, after
+nvidia_rs was unloaded) the kernel oopsed in `fbcon_cursor` while the harness re-bound the text console to stock
+nvidia-drm's framebuffer; the console lock stayed held and the desktop needed a reboot. That is a kernel fbcon issue,
+not nvidia_rs, but the harness should not re-bind fbcon.
+
+**Open items:**
+- D2H through the copy engine is at 80% of stock (SM writes to host and H2D are at parity, PCE masks and CE caps
+  match stock): look at what CPU-RM's CE state load (`kceTopLevelPceLceMappingsUpdate`, GRCE config) or the
+  channel setup does differently.
+- The static-info engine caps decode as GSP-RM's NV2080 list, not the RM numbering
+  `gpuGetRmEngineTypeCapsFromGMCEngineIdMasks` should give; the client view no longer depends on them.
+- Instance blocks and method buffers come from fixed pools (512 MiB kernel area, 32 MiB SysPool); stock
+  allocates them per object.
+- `rmapi memory: 1 pages still allocated at node exit`: the RUSD page's own hold, freed at exit.
+- Not covered: display (nvidia_rs_drm/modeset on Ada), NVENC/NVDEC, P2P, MIG, CC, the AD107 laptop path (not
+  live-tested after the GSP-client layer change), GSP-RM 620.73.04 firmware.
+
 ## 0b. Open items after the reboot-free dev-mode work (2026-12-01, AD107)
 
 - **UVM bridge vs stock 620:** stock 620.73.04 `nvidia-uvm.ko` needs 79 `nvUvmInterface*` symbols; `nvidia_rs_uvm_bridge.ko` exports 89 but lacks (now added; was: `AccessBitsBufAlloc`, `AccessBitsBufFree`, `AccessBitsDump`, `RegisterUvmEvents`, `DeRegisterUvmEvents`; new in 620; repo targets 580's 76). `tools/check_uvm_symbol_conformance.py` cannot run on this laptop: no CONFIG_MODVERSIONS, no stock 580 modules (`nvidia`/`nvidia_uvm` here are our own marker shims). Run it where stock 580.178.04 modules exist.
