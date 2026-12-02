@@ -1097,6 +1097,9 @@ static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
 /* Pins `count` user-space 4 KiB pages starting at `address` for class 0x71
  * (NV01_MEMORY_SYSTEM_OS_DESCRIPTOR) so UVM/GPU page tables can reference their physical
  * addresses directly. */
+/* NV_NUM_PIN_PAGES_PER_ITERATION (os-mlock.c:32) */
+#define NV_RS_PIN_PAGES_PER_ITERATION 0x80000L
+
 u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *token)
 {
     struct nv_rs_rmapi_alloc *alloc;
@@ -1117,18 +1120,30 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     if (!alloc)
         return NV_RS_STATUS_NO_MEMORY;
 
+    /* os_lock_user_pages (os-mlock.c:230-320): one pin_user_pages call for the whole range under mmap_read_lock, so
+     * GUP faults the range in a single walk; chunks of NV_NUM_PIN_PAGES_PER_ITERATION (os-mlock.c:32) only when that
+     * call cannot take the whole range (ENOMEM, or a count past what one call accepts). */
+    mmap_read_lock(current->mm);
+    if (count <= (u64)LONG_MAX) {
+        long got = pin_user_pages((unsigned long)address, (unsigned long)count, gup_flags, alloc->pages);
+        if (got > 0)
+            pinned = (u64)got;
+    }
     while (pinned < count) {
         u64 remain = count - pinned;
-        int chunk = remain > 1024 ? 1024 : (int)remain;
-        int got = pin_user_pages_fast((unsigned long)(address + (pinned << PAGE_SHIFT)),
-                                      chunk, gup_flags, &alloc->pages[pinned]);
-        if (got <= 0) {
-            if (pinned > 0)
-                unpin_user_pages(alloc->pages, pinned);
-            kvfree(alloc);
-            return NV_RS_STATUS_INVALID_ADDRESS;
-        }
+        long chunk = remain > NV_RS_PIN_PAGES_PER_ITERATION ? NV_RS_PIN_PAGES_PER_ITERATION : (long)remain;
+        long got = pin_user_pages((unsigned long)(address + (pinned << PAGE_SHIFT)), (unsigned long)chunk,
+                                  gup_flags, &alloc->pages[pinned]);
+        if (got <= 0)
+            break;
         pinned += (u64)got;
+    }
+    mmap_read_unlock(current->mm);
+    if (pinned < count) {
+        if (pinned > 0)
+            unpin_user_pages(alloc->pages, pinned);
+        kvfree(alloc);
+        return NV_RS_STATUS_INVALID_ADDRESS;
     }
 
     alloc->count = count;
