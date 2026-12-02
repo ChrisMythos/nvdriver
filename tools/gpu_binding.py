@@ -72,13 +72,19 @@ def nvidia_fd_holders():
         if int(pid) == os.getpid():
             continue
         try:
-            for fd in os.listdir(fd_dir):
-                target = os.readlink(os.path.join(fd_dir, fd))
-                if target.startswith("/dev/nvidia"):
-                    holders.append(f"{pid}:{target}")
-                    break
+            fds = os.listdir(fd_dir)
         except OSError:
-            continue
+            continue  # the process exited
+        for fd in fds:
+            # A descriptor closed after listdir skips only that descriptor, not the
+            # process: a later one may still hold /dev/nvidia*.
+            try:
+                target = os.readlink(os.path.join(fd_dir, fd))
+            except OSError:
+                continue
+            if target.startswith("/dev/nvidia"):
+                holders.append(f"{pid}:{target}")
+                break
     return holders
 
 
