@@ -438,8 +438,9 @@ impl Ga10xMem {
         Ok(())
     }
 
-    /// `bytes` (4-byte multiple) of `v` from `fb`. Complete when it returns (written and flushed): callers write the
-    /// same pages through the PRAMIN window next.
+    /// `bytes` (4-byte multiple) of `v` from `fb`. Callers write the same pages through the PRAMIN window next: a fill
+    /// through BAR1 is written and flushed when this returns ([`fb_zero`]); one through the PRAMIN window is ordered
+    /// before those writes by taking the same path.
     #[inline(never)]
     pub fn fill(&self, fb: u64, v: u32, bytes: u64) -> Result<(), i32> {
         let op = MemOp::Fill {
