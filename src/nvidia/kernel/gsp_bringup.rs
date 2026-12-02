@@ -2924,6 +2924,9 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
     } else {
         0
     };
+    // Only the requested control or SET RPC may mark the request unanswered: mirroring sends controls of its own (the
+    // preliminary `rm_vas_server_pdes` copy), whose outcome is only logged.
+    state.unanswered = false;
     let status = if mirror != 0 {
         mirror
     } else if kind == RM_REQ_RPC {
