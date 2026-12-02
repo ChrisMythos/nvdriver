@@ -478,6 +478,127 @@ pub enum MmState {
     Released,
 }
 
+/// A table of `R` slots (the VA ranges, the external mappings) that knows how far its
+/// entries reach: every occupied slot lies below `hwm`, so lookups and walks stop there
+/// instead of visiting all `R` slots on every ioctl (the module keeps these objects in
+/// red-black trees, `uvm_range_tree_add`/`uvm_range_tree_find`, uvm_range_tree.c:105, 211).
+/// A new entry still takes the lowest free slot of the whole table, so slot numbers and the
+/// `NV_ERR_NO_MEMORY` of a full table are what they were. Entries are written only through
+/// these methods, which keep the mark.
+#[derive(Clone, Debug)]
+pub struct SlotTable<T: Copy, const R: usize> {
+    slots: [Option<T>; R],
+    /// One past the highest slot that may be occupied (`<= R`).
+    hwm: usize,
+}
+
+impl<T: Copy, const R: usize> SlotTable<T, R> {
+    pub const fn new() -> Self {
+        Self {
+            slots: [None; R],
+            hwm: 0,
+        }
+    }
+
+    /// One past the highest slot that may be occupied: a walk of the slots ends here.
+    pub fn bound(&self) -> usize {
+        self.hwm.min(R)
+    }
+
+    fn live(&self) -> &[Option<T>] {
+        self.slots.get(..self.bound()).unwrap_or(&[])
+    }
+
+    fn live_mut(&mut self) -> &mut [Option<T>] {
+        let bound = self.bound();
+        self.slots.get_mut(..bound).unwrap_or(&mut [])
+    }
+
+    /// The entry in `slot`, if it is occupied.
+    pub fn get(&self, slot: usize) -> Option<&T> {
+        self.live().get(slot)?.as_ref()
+    }
+
+    /// The entry in `slot` to change in place, if it is occupied.
+    pub fn get_mut(&mut self, slot: usize) -> Option<&mut T> {
+        self.live_mut().get_mut(slot)?.as_mut()
+    }
+
+    /// The entries in slot order.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.live().iter().flatten()
+    }
+
+    /// The entries in slot order, to change in place.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.live_mut().iter_mut().flatten()
+    }
+
+    /// The lowest occupied slot whose entry satisfies `predicate`.
+    pub fn position(&self, mut predicate: impl FnMut(&T) -> bool) -> Option<usize> {
+        self.live()
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(&mut predicate))
+    }
+
+    /// The lowest free slot of the whole table, as the plain array search found it.
+    pub fn free_slot(&self) -> Option<usize> {
+        self.slots.iter().position(Option::is_none)
+    }
+
+    /// Writes `value` into `slot` (a free one from [`Self::free_slot`], or an occupied one it
+    /// replaces) and raises the mark over it.
+    pub fn put(&mut self, slot: usize, value: T) {
+        if let Some(entry) = self.slots.get_mut(slot) {
+            *entry = Some(value);
+            self.hwm = self.hwm.max(slot + 1);
+        }
+    }
+
+    /// [`Self::put`] into [`Self::free_slot`]; `None` when the table is full.
+    pub fn alloc(&mut self, value: T) -> Option<usize> {
+        let slot = self.free_slot()?;
+        self.put(slot, value);
+        Some(slot)
+    }
+
+    /// Empties `slot`, then lowers the mark over the empty slots at its top.
+    pub fn clear(&mut self, slot: usize) {
+        if let Some(entry) = self.slots.get_mut(slot) {
+            *entry = None;
+        }
+        while let Some(top) = self.hwm.checked_sub(1)
+            && self.slots.get(top).is_none_or(Option::is_none)
+        {
+            self.hwm = top;
+        }
+    }
+
+    /// Empties every slot whose entry satisfies `predicate`.
+    pub fn clear_where(&mut self, mut predicate: impl FnMut(&T) -> bool) {
+        for slot in 0..self.bound() {
+            if self.get(slot).is_some_and(&mut predicate) {
+                self.clear(slot);
+            }
+        }
+    }
+}
+
+impl<T: Copy, const R: usize> Default for SlotTable<T, R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Reads a slot as the plain array did: `None` when it is free.
+impl<T: Copy, const R: usize> core::ops::Index<usize> for SlotTable<T, R> {
+    type Output = Option<T>;
+
+    fn index(&self, slot: usize) -> &Option<T> {
+        &self.slots[slot]
+    }
+}
+
 /// `uvm_va_space_t`: capacity `R` for ranges, external mappings and range groups each,
 /// `C` for registered channels. A full table answers `NV_ERR_NO_MEMORY`, the status of
 /// the module's failed allocation at the same point.
@@ -485,8 +606,8 @@ pub enum MmState {
 pub struct VaSpace<const R: usize, const C: usize> {
     flags: u64,
     mm_state: MmState,
-    ranges: [Option<Range>; R],
-    maps: [Option<ExternalMap>; R],
+    ranges: SlotTable<Range, R>,
+    maps: SlotTable<ExternalMap, R>,
     range_group_counter: u64,
     range_groups: [u64; R],
     range_group_prevent_migration: [bool; R],
@@ -565,8 +686,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Self {
             flags,
             mm_state: MmState::Uninitialized,
-            ranges: [None; R],
-            maps: [None; R],
+            ranges: SlotTable::new(),
+            maps: SlotTable::new(),
             range_group_counter: 0,
             range_groups: [0; R],
             range_group_prevent_migration: [false; R],
@@ -599,7 +720,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     pub fn ranges(&self) -> impl Iterator<Item = &Range> {
-        self.ranges.iter().flatten()
+        self.ranges.iter()
     }
 
     pub fn registered_channels(&self) -> usize {
@@ -609,15 +730,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     /// `uvm_va_range_find`: the range containing `address`.
     fn find(&self, address: u64) -> Option<usize> {
         self.ranges
-            .iter()
-            .position(|range| range.is_some_and(|r| r.start <= address && address <= r.end))
+            .position(|r| r.start <= address && address <= r.end)
     }
 
     /// `uvm_va_space_iter_first`: the lowest range intersecting [start, end].
     fn first_in(&self, start: u64, end: u64) -> Option<Range> {
         self.ranges
             .iter()
-            .flatten()
             .filter(|range| range.start <= end && start <= range.end)
             .min_by_key(|range| range.start)
             .copied()
@@ -625,13 +744,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// Allocation of the range object, then `uvm_range_tree_add`.
     fn insert(&mut self, start: u64, end: u64, kind: RangeKind) -> Result<usize, NvStatus> {
-        let Some(slot) = self.ranges.iter().position(Option::is_none) else {
+        let Some(slot) = self.ranges.free_slot() else {
             return Err(status::NO_MEMORY);
         };
         if self.first_in(start, end).is_some() {
             return Err(status::UVM_ADDRESS_IN_USE);
         }
-        self.ranges[slot] = Some(Range { start, end, kind });
+        self.ranges.put(slot, Range { start, end, kind });
         Ok(slot)
     }
 
@@ -678,7 +797,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             Some(idx) => {
                 self.range_groups[idx] = 0;
                 self.range_group_prevent_migration[idx] = false;
-                for range in self.ranges.iter_mut().flatten() {
+                for range in self.ranges.iter_mut() {
                     if let RangeKind::Managed { policy, .. } = &mut range.kind
                         && policy.range_group_id == id
                     {
@@ -733,7 +852,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if let Err(st) = self.split_managed_span(base, end, |p| p.range_group_id != group_id) {
             return st;
         }
-        for range in self.ranges.iter_mut().flatten() {
+        for range in self.ranges.iter_mut() {
             if range.start >= base
                 && range.end <= end
                 && let RangeKind::Managed { policy, .. } = &mut range.kind
@@ -816,7 +935,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             va_space: None,
         });
         // uvm_va_range_register_gpu: only semaphore pools act.
-        for index in 0..R {
+        for index in 0..self.ranges.bound() {
             let Some(Range {
                 start,
                 kind: RangeKind::SemaphorePool { .. },
@@ -853,7 +972,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             self.remove_gpu_va_space(backend, id)?;
         }
         self.gpus[usize::from(id)] = None;
-        for range in self.ranges.iter_mut().flatten() {
+        for range in self.ranges.iter_mut() {
             match &mut range.kind {
                 RangeKind::SemaphorePool {
                     read_write,
@@ -933,7 +1052,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ..gpu
         });
         // uvm_va_range_add_gpu_va_space: semaphore pools appear in the GPU VA space.
-        for index in 0..R {
+        for index in 0..self.ranges.bound() {
             let Some(range) = self.ranges[index] else {
                 continue;
             };
@@ -1007,13 +1126,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.detach_channel(backend, index)?;
             }
         }
-        for entry in self.maps.iter_mut() {
-            if let Some(map) = entry.filter(|map| map.gpu == gpu) {
+        for slot in 0..self.maps.bound() {
+            if let Some(map) = self.maps[slot].filter(|map| map.gpu == gpu) {
                 backend.unmap_external(token, map.start, map.end - map.start + 1)?;
-                *entry = None;
+                self.maps.clear(slot);
             }
         }
-        for range in self.ranges.iter_mut().flatten() {
+        for range in self.ranges.iter_mut() {
             let length = range.end - range.start + 1;
             match &mut range.kind {
                 RangeKind::SkedReflected { gpu: owner } if *owner == Some(gpu) => {
@@ -1123,7 +1242,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = split_status;
                 break;
             }
-            let Some(slot) = self.maps.iter().position(Option::is_none) else {
+            let Some(slot) = self.maps.free_slot() else {
                 result = status::NO_MEMORY;
                 break;
             };
@@ -1131,16 +1250,19 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             if result != status::OK {
                 break;
             }
-            self.maps[slot] = Some(ExternalMap {
-                gpu: gpu.id,
-                start: base,
-                end,
-            });
+            self.maps.put(
+                slot,
+                ExternalMap {
+                    gpu: gpu.id,
+                    start: base,
+                    end,
+                },
+            );
             mapped |= 1 << gpu.id;
         }
         if result != status::OK {
             // Tear down only the mappings this call created.
-            for slot in 0..R {
+            for slot in 0..self.maps.bound() {
                 let Some(map) = self.maps[slot].filter(|map| {
                     mapped >> map.gpu & 1 != 0 && map.start >= base && map.end <= end
                 }) else {
@@ -1149,7 +1271,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if let Some(token) = self.gpu_va_space(map.gpu) {
                     backend.unmap_external(token, map.start, map.end - map.start + 1)?;
                 }
-                self.maps[slot] = None;
+                self.maps.clear(slot);
             }
         }
         Ok(result)
@@ -1191,7 +1313,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let length = range.end - range.start + 1;
         match range.kind {
             RangeKind::External => {
-                for slot in 0..R {
+                for slot in 0..self.maps.bound() {
                     let Some(map) = self.maps[slot]
                         .filter(|map| map.start >= range.start && map.end <= range.end)
                     else {
@@ -1200,7 +1322,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     if let Some(token) = self.gpu_va_space(map.gpu) {
                         backend.unmap_external(token, map.start, map.end - map.start + 1)?;
                     }
-                    self.maps[slot] = None;
+                    self.maps.clear(slot);
                 }
             }
             // The user mapping must be gone before the pool can be freed.
@@ -1217,7 +1339,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 return Ok(status::INVALID_ADDRESS)
             }
         }
-        self.ranges[index] = None;
+        self.ranges.clear(index);
         Ok(status::OK)
     }
 
@@ -1232,7 +1354,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         base: u64,
         end: u64,
     ) -> Result<NvStatus, Unavailable> {
-        for slot in 0..R {
+        // The bound is read once: a mapping a hole punch adds past it starts at end + 1, outside [base, end].
+        for slot in 0..self.maps.bound() {
             let Some(map) = self.maps[slot]
                 .filter(|map| map.gpu == gpu_id && map.start <= end && base <= map.end)
             else {
@@ -1243,40 +1366,52 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let unmap_len = unmap_end - unmap_start + 1;
             if map.start < base && map.end > end {
                 // Hole punched in the middle: keep [map.start, base - 1] and [end + 1, map.end].
-                let Some(free_slot) = self.maps.iter().position(Option::is_none) else {
+                let Some(free_slot) = self.maps.free_slot() else {
                     return Ok(status::NO_MEMORY);
                 };
                 backend.unmap_external(token, unmap_start, unmap_len)?;
-                self.maps[slot] = Some(ExternalMap {
-                    gpu: gpu_id,
-                    start: map.start,
-                    end: base - 1,
-                });
-                self.maps[free_slot] = Some(ExternalMap {
-                    gpu: gpu_id,
-                    start: end + 1,
-                    end: map.end,
-                });
+                self.maps.put(
+                    slot,
+                    ExternalMap {
+                        gpu: gpu_id,
+                        start: map.start,
+                        end: base - 1,
+                    },
+                );
+                self.maps.put(
+                    free_slot,
+                    ExternalMap {
+                        gpu: gpu_id,
+                        start: end + 1,
+                        end: map.end,
+                    },
+                );
             } else if map.start < base {
                 // Trim right tail: keep [map.start, base - 1].
                 backend.unmap_external(token, unmap_start, unmap_len)?;
-                self.maps[slot] = Some(ExternalMap {
-                    gpu: gpu_id,
-                    start: map.start,
-                    end: base - 1,
-                });
+                self.maps.put(
+                    slot,
+                    ExternalMap {
+                        gpu: gpu_id,
+                        start: map.start,
+                        end: base - 1,
+                    },
+                );
             } else if map.end > end {
                 // Trim left head: keep [end + 1, map.end].
                 backend.unmap_external(token, unmap_start, unmap_len)?;
-                self.maps[slot] = Some(ExternalMap {
-                    gpu: gpu_id,
-                    start: end + 1,
-                    end: map.end,
-                });
+                self.maps.put(
+                    slot,
+                    ExternalMap {
+                        gpu: gpu_id,
+                        start: end + 1,
+                        end: map.end,
+                    },
+                );
             } else {
                 // Fully covered by [base, end].
                 backend.unmap_external(token, map.start, map.end - map.start + 1)?;
-                self.maps[slot] = None;
+                self.maps.clear(slot);
             }
         }
         Ok(status::OK)
@@ -1512,7 +1647,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 last: u64::MAX,
                 managed: false,
             };
-            for range in self.ranges.iter().flatten() {
+            for range in self.ranges.iter() {
                 if range.start <= address && address <= range.end {
                     found.first = range.start;
                     found.last = range.end;
@@ -1564,7 +1699,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         let result = backend.map_sked_reflected(token, base, length)?;
         if result != status::OK {
-            self.ranges[index] = None;
+            self.ranges.clear(index);
         }
         Ok(result)
     }
@@ -1599,18 +1734,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let attributes = MappingAttributes::read(block, 0x10 + ioctl::ATTRIBUTES_SIZE * entry);
             // uvm_mem_translate_gpu_attributes: types first, then the GPU.
             if attributes.mapping_type > 3 || attributes.caching_type > 2 {
-                self.ranges[index] = None;
+                self.ranges.clear(index);
                 return Ok(status::INVALID_ARGUMENT);
             }
             let Some(gpu) = self.gpu_by_uuid(&attributes.gpu_uuid) else {
-                self.ranges[index] = None;
+                self.ranges.clear(index);
                 return Ok(status::INVALID_DEVICE);
             };
             let bit = 1u32 << gpu.properties.id;
             if attributes.caching_type == 2 {
                 // At most one GPU may cache the pool.
                 if owner.is_some() {
-                    self.ranges[index] = None;
+                    self.ranges.clear(index);
                     return Ok(status::INVALID_ARGUMENT);
                 }
                 owner = Some(gpu.properties.id);
@@ -1635,10 +1770,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             end: base + length - 1,
             kind,
         };
-        self.ranges[index] = Some(range);
+        self.ranges.put(index, range);
         let mut result = backend.semaphore_pool_alloc(base, length)?;
         if result != status::OK {
-            self.ranges[index] = None;
+            self.ranges.clear(index);
             return Ok(result);
         }
         // for_each_va_space_gpu: kernel mapping, then the user mapping where a GPU VA
@@ -1658,7 +1793,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         if result != status::OK {
             backend.semaphore_pool_free(base)?;
-            self.ranges[index] = None;
+            self.ranges.clear(index);
         }
         Ok(result)
     }
@@ -1836,7 +1971,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         end: u64,
     ) -> Result<(u64, bool), NvStatus> {
         if info.tsg.is_some() {
-            for range in self.ranges.iter_mut().flatten() {
+            for range in self.ranges.iter_mut() {
                 if let RangeKind::Channel {
                     gpu: owner,
                     ref_count,
@@ -1908,9 +2043,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         range.end - range.start + 1,
                     )?;
                 }
-                self.ranges[index] = None;
+                self.ranges.clear(index);
             } else {
-                self.ranges[index] = Some(range);
+                self.ranges.put(index, range);
             }
         }
         Ok(())
@@ -1947,9 +2082,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         range.end - range.start + 1,
                     )?;
                 }
-                self.ranges[range_idx] = None;
+                self.ranges.clear(range_idx);
             } else {
-                self.ranges[range_idx] = Some(range);
+                self.ranges.put(range_idx, range);
             }
         }
         self.channels[index] = None;
@@ -2043,19 +2178,25 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             && start < base
             && needs_split(&policy)
         {
-            let Some(slot) = self.ranges.iter().position(Option::is_none) else {
+            let Some(slot) = self.ranges.free_slot() else {
                 return Err(status::NO_MEMORY);
             };
-            self.ranges[idx] = Some(Range {
-                start,
-                end: base - 1,
-                kind: RangeKind::Managed { vma_base, policy },
-            });
-            self.ranges[slot] = Some(Range {
-                start: base,
-                end: r_end,
-                kind: RangeKind::Managed { vma_base, policy },
-            });
+            self.ranges.put(
+                idx,
+                Range {
+                    start,
+                    end: base - 1,
+                    kind: RangeKind::Managed { vma_base, policy },
+                },
+            );
+            self.ranges.put(
+                slot,
+                Range {
+                    start: base,
+                    end: r_end,
+                    kind: RangeKind::Managed { vma_base, policy },
+                },
+            );
         }
         // Split right boundary if a managed range extends past `end`.
         if let Some(idx) = self.find(end)
@@ -2067,19 +2208,25 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             && r_end > end
             && needs_split(&policy)
         {
-            let Some(slot) = self.ranges.iter().position(Option::is_none) else {
+            let Some(slot) = self.ranges.free_slot() else {
                 return Err(status::NO_MEMORY);
             };
-            self.ranges[idx] = Some(Range {
-                start,
-                end,
-                kind: RangeKind::Managed { vma_base, policy },
-            });
-            self.ranges[slot] = Some(Range {
-                start: end + 1,
-                end: r_end,
-                kind: RangeKind::Managed { vma_base, policy },
-            });
+            self.ranges.put(
+                idx,
+                Range {
+                    start,
+                    end,
+                    kind: RangeKind::Managed { vma_base, policy },
+                },
+            );
+            self.ranges.put(
+                slot,
+                Range {
+                    start: end + 1,
+                    end: r_end,
+                    kind: RangeKind::Managed { vma_base, policy },
+                },
+            );
         }
         Ok(())
     }
@@ -2114,7 +2261,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }) {
             return st;
         }
-        for range in self.ranges.iter_mut().flatten() {
+        for range in self.ranges.iter_mut() {
             if range.start >= base
                 && range.end <= end
                 && let RangeKind::Managed { policy, .. } = &mut range.kind
@@ -2138,7 +2285,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if let Err(st) = self.split_managed_span(base, end, |p| p.preferred_location.is_some()) {
             return st;
         }
-        for range in self.ranges.iter_mut().flatten() {
+        for range in self.ranges.iter_mut() {
             if range.start >= base
                 && range.end <= end
                 && let RangeKind::Managed { policy, .. } = &mut range.kind
@@ -2167,7 +2314,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if let Err(st) = self.split_managed_span(base, end, |p| p.read_duplication != new_policy) {
             return st;
         }
-        for range in self.ranges.iter_mut().flatten() {
+        for range in self.ranges.iter_mut() {
             if range.start >= base
                 && range.end <= end
                 && let RangeKind::Managed { policy, .. } = &mut range.kind
@@ -2209,7 +2356,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         {
             return Ok(st);
         }
-        for range in self.ranges.iter_mut().flatten() {
+        for range in self.ranges.iter_mut() {
             if range.start < base || range.end > end {
                 continue;
             }
@@ -2306,7 +2453,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     }
                 }
             }
-            for range in self.ranges.iter_mut().flatten() {
+            for range in self.ranges.iter_mut() {
                 if range.start <= end
                     && base <= range.end
                     && let RangeKind::Managed { policy, .. } = &mut range.kind
@@ -2347,7 +2494,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             Some((props, _)) => ProcessorId::Gpu(props.id),
             None => ProcessorId::Cpu,
         };
-        for range in self.ranges.iter_mut().flatten() {
+        for range in self.ranges.iter_mut() {
             let RangeKind::Managed { policy, .. } = &mut range.kind else {
                 continue;
             };
@@ -2380,8 +2527,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         for gpu in 0..MAX_GPUS as u8 {
             self.remove_gpu_va_space(backend, gpu)?;
         }
-        for entry in self.ranges.iter_mut() {
-            match *entry {
+        for slot in 0..self.ranges.bound() {
+            match self.ranges[slot] {
                 Some(Range {
                     start,
                     kind: RangeKind::SemaphorePool { .. },
@@ -2398,7 +2545,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
                 _ => {}
             }
-            *entry = None;
+            // the last clear takes the mark back to 0
+            self.ranges.clear(slot);
         }
         for (gpu, entry) in self.gpus.iter_mut().enumerate() {
             if entry.take().is_some() {
@@ -2637,13 +2785,13 @@ impl<const R: usize, const C: usize> File<R, C> {
             Ok(idx) => {
                 let st = backend.managed_map_cpu_gpu(start, end - start)?;
                 if st != status::OK {
-                    va_space.ranges[idx] = None;
+                    va_space.ranges.clear(idx);
                 }
                 st
             }
             Err(status::UVM_ADDRESS_IN_USE) => {
                 let existing = va_space.find(start);
-                match existing.and_then(|index| va_space.ranges[index].as_mut()) {
+                match existing.and_then(|index| va_space.ranges.get_mut(index)) {
                     Some(Range {
                         start: s,
                         end: e,
@@ -2669,7 +2817,7 @@ impl<const R: usize, const C: usize> File<R, C> {
         let Some(index) = va_space.find(start) else {
             return;
         };
-        match &mut va_space.ranges[index] {
+        match va_space.ranges.get_mut(index) {
             Some(Range {
                 kind: RangeKind::SemaphorePool { cpu_mapped, .. },
                 ..
@@ -2679,17 +2827,9 @@ impl<const R: usize, const C: usize> File<R, C> {
                 ..
             }) => {
                 let base = *vma_base;
-                for slot in va_space.ranges.iter_mut() {
-                    if matches!(
-                        slot,
-                        Some(Range {
-                            kind: RangeKind::Managed { vma_base: vb, .. },
-                            ..
-                        }) if *vb == base
-                    ) {
-                        *slot = None;
-                    }
-                }
+                va_space.ranges.clear_where(|range| {
+                    matches!(range.kind, RangeKind::Managed { vma_base: vb, .. } if vb == base)
+                });
             }
             _ => {}
         }
@@ -2846,13 +2986,13 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             Ok(idx) => {
                 let st = backend.managed_map_cpu_gpu(start, end - start)?;
                 if st != status::OK {
-                    self.va_space.ranges[idx] = None;
+                    self.va_space.ranges.clear(idx);
                 }
                 st
             }
             Err(status::UVM_ADDRESS_IN_USE) => {
                 let existing = self.va_space.find(start);
-                match existing.and_then(|index| self.va_space.ranges[index].as_mut()) {
+                match existing.and_then(|index| self.va_space.ranges.get_mut(index)) {
                     Some(Range {
                         start: s,
                         end: e,
@@ -2877,7 +3017,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         let Some(index) = self.va_space.find(start) else {
             return;
         };
-        match &mut self.va_space.ranges[index] {
+        match self.va_space.ranges.get_mut(index) {
             Some(Range {
                 kind: RangeKind::SemaphorePool { cpu_mapped, .. },
                 ..
@@ -2888,17 +3028,9 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             }) => {
                 let base = *vma_base;
                 let _ = backend.managed_unmap(base);
-                for slot in self.va_space.ranges.iter_mut() {
-                    if matches!(
-                        slot,
-                        Some(Range {
-                            kind: RangeKind::Managed { vma_base: vb, .. },
-                            ..
-                        }) if *vb == base
-                    ) {
-                        *slot = None;
-                    }
-                }
+                self.va_space.ranges.clear_where(|range| {
+                    matches!(range.kind, RangeKind::Managed { vma_base: vb, .. } if vb == base)
+                });
             }
             _ => {}
         }

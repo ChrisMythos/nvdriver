@@ -2099,6 +2099,323 @@ fn a_full_table_answers_no_memory() {
     }
 }
 
+/// One 580 request on a file of any size; returns `rmStatus`.
+fn request_on<const R: usize, const C: usize>(
+    file: &mut File<R, C>,
+    mock: &mut Mock,
+    command: u32,
+    fill: &[(usize, &[u8])],
+) -> u32 {
+    let route = ioctl::route_of(command).unwrap();
+    let mut block = vec![0u8; route.size];
+    for (offset, bytes) in fill {
+        block[*offset..*offset + bytes.len()].copy_from_slice(bytes);
+    }
+    assert_eq!(
+        file.ioctl(&ENV, mock, command, &mut block, MmTarget::NotUvm),
+        Ok(0)
+    );
+    ioctl::get32(&block, route.status)
+}
+
+/// The same request on a `KernelFile`.
+fn kernel_request<const R: usize, const C: usize>(
+    file: &mut KernelFile<R, C>,
+    mock: &mut Mock,
+    command: u32,
+    fill: &[(usize, &[u8])],
+) -> u32 {
+    let route = ioctl::route_of(command).unwrap();
+    let mut block = vec![0u8; route.size];
+    for (offset, bytes) in fill {
+        block[*offset..*offset + bytes.len()].copy_from_slice(bytes);
+    }
+    assert_eq!(
+        file.ioctl(&ENV, mock, command, &mut block, false, None),
+        Ok(0)
+    );
+    ioctl::get32(&block, route.status)
+}
+
+#[test]
+fn slot_table_reuses_the_lowest_free_slot_and_tracks_its_reach() {
+    let mut table = SlotTable::<u32, 4>::new();
+    assert_eq!((table.bound(), table.position(|_| true)), (0, None));
+    // Entries take the lowest free slot, as the search over the plain array placed them.
+    for (slot, value) in [(0, 10), (1, 11), (2, 12), (3, 13)] {
+        assert_eq!(table.alloc(value), Some(slot));
+        assert_eq!(table.bound(), slot + 1);
+    }
+    // A full table: no slot, nothing written.
+    assert_eq!((table.alloc(14), table.free_slot()), (None, None));
+    // A slot freed below the top keeps the mark, and the next entry takes it again.
+    table.clear(1);
+    assert_eq!((table.bound(), table.get(1), table[1]), (4, None, None));
+    assert_eq!(table.alloc(21), Some(1));
+    assert_eq!(table.get(1), Some(&21));
+    // Freeing the top lowers the mark over the free slots below it.
+    table.clear(2);
+    assert_eq!(table.bound(), 4);
+    table.clear(3);
+    assert_eq!(table.bound(), 2);
+    table.clear(1);
+    assert_eq!(table.bound(), 1);
+    assert_eq!(table.iter().copied().collect::<Vec<_>>(), [10]);
+    // A put past the mark raises it; get_mut reaches only occupied slots.
+    table.put(3, 33);
+    assert_eq!(table.bound(), 4);
+    assert_eq!(table.get_mut(2), None);
+    *table.get_mut(3).unwrap() += 1;
+    assert_eq!(table.iter().copied().collect::<Vec<_>>(), [10, 34]);
+    assert_eq!(table.position(|value| *value == 34), Some(3));
+    for value in table.iter_mut() {
+        *value += 1;
+    }
+    assert_eq!(table.iter().copied().collect::<Vec<_>>(), [11, 35]);
+    // clear_where empties what matches and takes the mark down with it.
+    table.clear_where(|value| *value > 20);
+    assert_eq!(table.bound(), 1);
+    table.clear(0);
+    assert_eq!((table.bound(), table.iter().count()), (0, 0));
+    // Slots past the table are ignored, not a panic.
+    table.put(4, 1);
+    table.clear(9);
+    assert_eq!((table.bound(), table.free_slot()), (0, Some(0)));
+}
+
+#[test]
+fn managed_splits_and_freed_slots_stay_visible_past_the_old_reach() {
+    let (mut file, mut mock) = (File::<4, 1>::open(), Mock::default());
+    assert_eq!(
+        request_on(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]),
+        0
+    );
+    let base = 0x4000_0000u64;
+    let vma = Vma {
+        start: base,
+        end: base + 0x30_0000,
+        offset: base,
+        shared_rw: true,
+        same_mm: true,
+    };
+    let create = |file: &mut File<4, 1>, mock: &mut Mock, at: u64| {
+        let fill: [(usize, &[u8]); 2] = [(0, &at.to_le_bytes()), (8, &0x1000u64.to_le_bytes())];
+        request_on(file, mock, ioctl::UVM_CREATE_EXTERNAL_RANGE, &fill)
+    };
+    let free = |file: &mut File<4, 1>, mock: &mut Mock, at: u64, length: u64| {
+        let fill: [(usize, &[u8]); 2] = [(0, &at.to_le_bytes()), (8, &length.to_le_bytes())];
+        request_on(file, mock, ioctl::UVM_FREE, &fill)
+    };
+    // Slot 0: the managed range; slot 1: an external range.
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(0));
+    assert_eq!(create(&mut file, &mut mock, 0x1000_0000), 0);
+    // A preferred location on the middle MiB splits the managed range at both ends
+    // (split_span_as_needed): the pieces take slots 2 and 3, past where the table reached.
+    let (middle, mib) = (base + 0x10_0000, 0x10_0000u64);
+    assert_eq!(
+        request_on(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &[
+                (0, &middle.to_le_bytes()),
+                (8, &mib.to_le_bytes()),
+                (16, &CPU_UUID)
+            ]
+        ),
+        0
+    );
+    assert_eq!(file.va_space().unwrap().ranges().count(), 4);
+    // Every piece is found: each one validates on its own, and together they are one
+    // contiguous managed span for UVM_MIGRATE.
+    for start in [base, middle, base + 0x20_0000] {
+        let fill: [(usize, &[u8]); 2] = [(0, &start.to_le_bytes()), (8, &mib.to_le_bytes())];
+        assert_eq!(
+            request_on(&mut file, &mut mock, ioctl::UVM_VALIDATE_VA_RANGE, &fill),
+            0
+        );
+    }
+    let span = 0x30_0000u64;
+    assert_eq!(
+        request_on(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_MIGRATE,
+            &[
+                (0, &base.to_le_bytes()),
+                (8, &span.to_le_bytes()),
+                (16, &CPU_UUID)
+            ]
+        ),
+        0
+    );
+    // A full table is still NV_ERR_NO_MEMORY.
+    assert_eq!(
+        create(&mut file, &mut mock, 0x1100_0000),
+        status::NO_MEMORY.0
+    );
+    // Closing the VMA drops every piece; the external range stays.
+    file.vma_closed(base);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+    // The freed slots are taken again, then the table is full again.
+    for at in [0x1100_0000, 0x1200_0000, 0x1300_0000] {
+        assert_eq!(create(&mut file, &mut mock, at), 0);
+    }
+    assert_eq!(
+        create(&mut file, &mut mock, 0x1400_0000),
+        status::NO_MEMORY.0
+    );
+    // Each range is found and freed, and the emptied table takes four ranges again.
+    for at in [0x1300_0000, 0x1000_0000, 0x1200_0000, 0x1100_0000] {
+        assert_eq!(free(&mut file, &mut mock, at, 0x1000), 0);
+        assert_eq!(free(&mut file, &mut mock, at, 0x1000), ADDRESS);
+    }
+    assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+    for at in [0x1500_0000, 0x1600_0000, 0x1700_0000, 0x1800_0000] {
+        assert_eq!(create(&mut file, &mut mock, at), 0);
+    }
+    assert_eq!(
+        create(&mut file, &mut mock, 0x1900_0000),
+        status::NO_MEMORY.0
+    );
+}
+
+#[test]
+fn a_hole_punched_mapping_is_found_past_the_old_reach() {
+    let (mut file, mut mock) = ready();
+    let entry = [attributes(&UUID_A, [0; 5])];
+    let base = 0x2000_0000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            0x10_0000
+        ),
+        0
+    );
+    assert_eq!(map(&mut file, &mut mock, base, 0x10_0000, &entry, 1), 0);
+    mock.taken();
+    // Mapping the middle punches a hole (uvm_ext_gpu_map_split): the head stays in slot 0, the
+    // tail takes slot 1 and the new mapping slot 2, both past where the map table reached.
+    assert_eq!(
+        map(&mut file, &mut mock, base + 0x4_0000, 0x1_0000, &entry, 1),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 20040000 10000",
+            "map_external 101 5c000052 20040000 10000 0 0"
+        ]
+    );
+    // UVM_FREE finds all three, in slot order.
+    assert_eq!(
+        range(&mut file, &mut mock, ioctl::UVM_FREE, base, 0x10_0000),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 20000000 40000",
+            "unmap_external 101 20050000 b0000",
+            "unmap_external 101 20040000 10000"
+        ]
+    );
+}
+
+#[test]
+fn release_empties_the_range_and_map_tables() {
+    let (mut file, mut mock) = (KernelFile::<4, 1>::new(), Mock::default());
+    let fd = (-1i32).to_le_bytes();
+    let handles = [
+        8u32.to_le_bytes(),
+        0xc1d0_0001u32.to_le_bytes(),
+        0x5c00_0038u32.to_le_bytes(),
+    ];
+    let open = |file: &mut KernelFile<4, 1>, mock: &mut Mock| {
+        assert_eq!(kernel_request(file, mock, ioctl::UVM_INITIALIZE, &[]), 0);
+        assert_eq!(
+            kernel_request(
+                file,
+                mock,
+                ioctl::UVM_REGISTER_GPU,
+                &[(0, &UUID_A), (0x18, &fd)]
+            ),
+            0
+        );
+        let fill: [(usize, &[u8]); 4] = [
+            (0, &UUID_A),
+            (0x10, &handles[0]),
+            (0x14, &handles[1]),
+            (0x18, &handles[2]),
+        ];
+        assert_eq!(
+            kernel_request(file, mock, ioctl::UVM_REGISTER_GPU_VASPACE, &fill),
+            0
+        );
+    };
+    let create = |file: &mut KernelFile<4, 1>, mock: &mut Mock, at: u64| {
+        let fill: [(usize, &[u8]); 2] = [(0, &at.to_le_bytes()), (8, &0x1000u64.to_le_bytes())];
+        kernel_request(file, mock, ioctl::UVM_CREATE_EXTERNAL_RANGE, &fill)
+    };
+    let map_one = |file: &mut KernelFile<4, 1>, mock: &mut Mock, at: u64| {
+        let route = ioctl::route_of(ioctl::UVM_MAP_EXTERNAL_ALLOCATION).unwrap();
+        let mut block = vec![0u8; route.size];
+        put64(&mut block, 0, at);
+        put64(&mut block, 8, 0x1000);
+        block[0x18..0x18 + 0x24].copy_from_slice(&attributes(&UUID_A, [0; 5]));
+        put64(&mut block, 0x2418, 1);
+        assert_eq!(
+            file.ioctl(&ENV, mock, route.command, &mut block, false, None),
+            Ok(0)
+        );
+        ioctl::get32(&block, route.status)
+    };
+    open(&mut file, &mut mock);
+    for at in [0x1000_0000, 0x1100_0000, 0x1200_0000, 0x1300_0000] {
+        assert_eq!(create(&mut file, &mut mock, at), 0);
+        assert_eq!(map_one(&mut file, &mut mock, at), 0);
+    }
+    assert_eq!(
+        create(&mut file, &mut mock, 0x1400_0000),
+        status::NO_MEMORY.0
+    );
+    // uvm_va_space_destroy: the mappings go with the GPU VA space, then every range.
+    file.release(&mut mock).unwrap();
+    // The kernel file keeps its storage: initialized again, its tables start empty.
+    open(&mut file, &mut mock);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+    for at in [0x1500_0000, 0x1600_0000, 0x1700_0000, 0x1800_0000] {
+        assert_eq!(create(&mut file, &mut mock, at), 0);
+        assert_eq!(map_one(&mut file, &mut mock, at), 0);
+    }
+    assert_eq!(
+        create(&mut file, &mut mock, 0x1900_0000),
+        status::NO_MEMORY.0
+    );
+    mock.taken();
+    // A freed range unmaps only its own mapping: none survived the release.
+    assert_eq!(
+        kernel_request(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &[
+                (0, &0x1600_0000u64.to_le_bytes()),
+                (8, &0x1000u64.to_le_bytes())
+            ]
+        ),
+        0
+    );
+    let token = mock.next_token + 0x100;
+    assert_eq!(
+        mock.taken(),
+        [format!("unmap_external {token:x} 16000000 1000")]
+    );
+}
+
 /// `UvmGpuMappingAttributes` as `MappingAttributes::read` takes it apart: (field, offset,
 /// size) in header order, the order of the `attribute` records of
 /// `tools/check_uvm_ioctl_layout.py`.
