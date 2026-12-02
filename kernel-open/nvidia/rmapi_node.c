@@ -748,13 +748,24 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     return 0;
 }
 
+/* The 0x71 object is gone: released like nv_rs_rmapi_os_free_pages. A shared record (a
+ * channel's use, see nv_rs_rmapi_os_get_pages) stays findable for that use's own release;
+ * otherwise the token names nothing from here on and the last put unlinks the record.
+ * It must not be unlinked here with list_del: that poisons the link, and the put's
+ * list_del_init on it then faults (LIST_HARDENED dereferences LIST_POISON2), which was an
+ * oops on every cuMemFreeHost. */
 void nv_rs_rmapi_os_unlock_user_pages(u64 token)
 {
     struct nv_rs_rmapi_alloc *alloc;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     alloc = nv_rs_rmapi_alloc_find(token);
+    if (alloc && alloc->shared && alloc->users > 1) {
+        alloc->users--;
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        return;
+    }
     if (alloc)
-        list_del(&alloc->link);
+        alloc->freed = true;
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!alloc)
         return;
