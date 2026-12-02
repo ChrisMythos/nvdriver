@@ -825,6 +825,11 @@ struct R620PreparedDma {
     app_version: u32,
     system_info: [u8; 512],
     system_info_bytes: usize,
+    /// The GSP-client layer of a runtime whose stop was not confirmed (`run_r620_ada_runtime`), with the system
+    /// memory GSP-RM was given for its objects. [`retire_stopped_r620`] releases it once the DMA quiesce is
+    /// confirmed. Null: none.
+    #[cfg(not(nv_rs_edu_guest))]
+    stopped_layer: *mut crate::ga10x::Ga10xGpu,
 }
 
 struct R620RadixDma {
@@ -934,6 +939,8 @@ impl R620PreparedDma {
             ptr::addr_of_mut!((*p).app_version).write(0);
             // system_info is a byte array in kvzalloc storage.
             ptr::addr_of_mut!((*p).system_info_bytes).write(0);
+            #[cfg(not(nv_rs_edu_guest))]
+            ptr::addr_of_mut!((*p).stopped_layer).write(ptr::null_mut());
         }
         // Each Radix3 owner records which DMA parts have been allocated.
         Ok(raw)
@@ -1254,6 +1261,15 @@ fn retire_stopped_r620(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Resu
         let status = unsafe { nv_rs_pci_quiesce_dma(lease.pci_token()) };
         if status == 0 { Ok(()) } else { Err(status) }
     })?;
+    // GSP-RM is stopped and the device no longer initiates DMA: the layer an unconfirmed stop
+    // kept goes now, with the system memory GSP-RM had, before another runtime boots.
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let layer = mem::replace(&mut owner.stopped_layer, ptr::null_mut());
+        if !layer.is_null() {
+            unsafe { crate::ga10x::end_r620(layer, true) };
+        }
+    }
     unsafe { lease.close_software(guard, &R620_OWNER_OPS) }
 }
 
@@ -1453,8 +1469,22 @@ fn run_r620_ada_runtime(
         let _ = unsafe { nv_rs_pci_quiesce_dma(pci) };
     }
     // GSP-RM's unload confirmed (WPR2 down, the owner retired): the system memory GSP-RM was
-    // given for the layer's objects can go; otherwise it is kept.
-    unsafe { crate::ga10x::end_r620(layer, retired.is_ok()) };
+    // given for the layer's objects can go. Otherwise the retained owner keeps the layer (a failed
+    // retire leaves the owner allocated): its system memory goes when a later open retires the
+    // owner with the DMA quiesce confirmed (`retire_stopped_r620`).
+    if retired.is_ok() {
+        unsafe { crate::ga10x::end_r620(layer, true) };
+    } else if !layer.is_null() {
+        unsafe { raw.as_mut() }.stopped_layer = layer;
+        crate::ga10x_gsp::error(
+            pci,
+            b"R620 stop not confirmed: the layer's system memory is kept until the owner is retired\0",
+            0,
+            0,
+            0,
+            0,
+        );
+    }
     unsafe { nv_rs_bringup_note(pci, NOTE_GSP_UNLOAD, retired.as_ref().err().copied().unwrap_or(0) as u32) };
     retired
 }
