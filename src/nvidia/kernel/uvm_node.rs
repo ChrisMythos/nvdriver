@@ -1156,7 +1156,7 @@ impl Backend for KernelUvmBackend {
         }
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-        let slot_idx = if let Some(idx) = table.iter().position(|e| !e.active) {
+        let slot_idx = if let Some(idx) = table.iter().position(|e| !e.active && !e.retired) {
             idx
         } else {
             let Some(idx) = table.push(ManagedRange::empty()) else {
@@ -1209,8 +1209,9 @@ impl Backend for KernelUvmBackend {
         }
         if failed {
             // the GPU mappings go and are invalidated before the pages go; pages a GPU may still reach (its
-            // invalidate failed) are kept, a leak rather than a reuse
-            let mut invalidated = true;
+            // invalidate failed) are kept, a leak rather than a reuse, and a deferred invalidate keeps them in the
+            // slot until it ran
+            let mut flush = TlbFlush::Done;
             if !on_demand {
                 for i in 0..allocated {
                     for tree in trees.iter() {
@@ -1221,19 +1222,20 @@ impl Backend for KernelUvmBackend {
                 }
                 for tree in trees.iter() {
                     if tree.active && tree.owner == owner {
-                        invalidated &= flush_tree_tlb_nonblocking(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade);
+                        flush = flush.max(flush_tree_tlb_nonblocking(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade));
                     }
                 }
             }
-            if invalidated {
-                for i in 0..allocated {
-                    let cpu = unsafe { ptr::read(ptr_array.add(i)) };
-                    if !cpu.is_null() {
-                        unsafe { nv_rs_uvm_free_pt_page(cpu) };
-                    }
-                }
-            }
-            unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
+            let range = &mut table.as_mut_slice()[slot_idx];
+            *range = ManagedRange {
+                active: false,
+                retired: false,
+                owner,
+                base,
+                pages: pages as u32,
+                cpu_pages: ptr_array,
+            };
+            retire_managed_range(range, flush);
             return Ok(status::NO_MEMORY);
         }
         if !on_demand {
@@ -1245,6 +1247,7 @@ impl Backend for KernelUvmBackend {
         }
         table.as_mut_slice()[slot_idx] = ManagedRange {
             active: true,
+            retired: false,
             owner,
             base,
             pages: pages as u32,
@@ -1418,6 +1421,9 @@ impl Backend for KernelUvmBackend {
 #[derive(Clone, Copy)]
 struct ManagedRange {
     active: bool,
+    /// Unmapped, but a GPU's invalidate was deferred (`TLB_FLUSH_PENDING`): the slot keeps the pages and
+    /// `cpu_pages` until [`run_deferred_tlb_flush`] ran it, and is not reused before.
+    retired: bool,
     owner: usize,
     base: u64,
     pages: u32,
@@ -1428,6 +1434,7 @@ impl ManagedRange {
     const fn empty() -> Self {
         Self {
             active: false,
+            retired: false,
             owner: 0,
             base: 0,
             pages: 0,
@@ -1440,49 +1447,49 @@ static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
 static TLB_FLUSH_PENDING: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// What became of a TLB invalidate, worst last: the outcome of several trees is their `max`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TlbFlush {
+    Done,
+    /// The RM API lock was busy: the next UVM ioctl runs it (`TLB_FLUSH_PENDING`).
+    Deferred,
+    /// The R620 invalidate failed.
+    Failed,
+}
+
 /// The TLB invalidate of one page tree after page-table changes of kind `update`, from a path that may
 /// run under `mmap_lock` (`.mmap`, `vm_ops->close`) and so must not block on the RM API lock (lock
 /// order: RM API lock, then `mmap_lock`, then the UVM lock). The R620 GPU's invalidate needs no RM
 /// API lock (its runtime worker runs it) and always runs here; another GPU's runs when the lock is
-/// free and is otherwise deferred to the next UVM ioctl (`TLB_FLUSH_PENDING`). Returns false only
-/// when the R620 invalidate failed: what the changes removed must then be kept, not freed.
-fn flush_tree_tlb_nonblocking(gpu_id: u32, root_phys: u64, update: PteUpdate) -> bool {
+/// free and is otherwise deferred to the next UVM ioctl (`TLB_FLUSH_PENDING`). What the changes
+/// removed may be freed only after `Done`: it waits for a deferred invalidate and is kept after a
+/// failed one.
+fn flush_tree_tlb_nonblocking(gpu_id: u32, root_phys: u64, update: PteUpdate) -> TlbFlush {
     match unsafe { rmapi_node::flush_gpu_tlb_trylock(gpu_id, root_phys, update) } {
-        Some(done) => done,
+        Some(true) => TlbFlush::Done,
+        Some(false) => TlbFlush::Failed,
         None => {
             TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-            true
+            TlbFlush::Deferred
         }
     }
 }
 
-fn free_managed_range_slot(slot: &mut ManagedRange) {
-    if !slot.active {
+/// Frees what an unmapped managed range held, after the invalidate that removed its GPU mappings
+/// ended as `flush`: the pages once no GPU can reach them, and not at all when the invalidate failed
+/// (a leak, not a reuse); a deferred invalidate leaves everything in the slot, retired, for
+/// [`run_deferred_tlb_flush`]. Stock likewise frees what an unmap released only after its invalidate
+/// (`_gvaspaceInternalFree`, gpu_vaspace.c:1403-1409).
+fn retire_managed_range(slot: &mut ManagedRange, flush: TlbFlush) {
+    if flush == TlbFlush::Deferred {
+        slot.active = false;
+        slot.retired = true;
         return;
     }
-    let owner = slot.owner;
     let pages = slot.pages as usize;
     let ptr_array = slot.cpu_pages;
-    let base = slot.base;
-    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
-    for i in 0..pages {
-        for tree in trees.iter() {
-            if tree.active && tree.owner == owner {
-                tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
-            }
-        }
-    }
-    // the pages go only once no GPU can reach them: after the invalidate, and not at all when it failed (a leak, not
-    // a reuse). Stock likewise frees what an unmap released only after its invalidate (`_gvaspaceInternalFree`,
-    // gpu_vaspace.c:1403-1409)
-    let mut invalidated = true;
-    for tree in trees.iter() {
-        if tree.active && tree.owner == owner {
-            invalidated &= flush_tree_tlb_nonblocking(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade);
-        }
-    }
     if !ptr_array.is_null() {
-        if invalidated {
+        if flush == TlbFlush::Done {
             for i in 0..pages {
                 let cpu = unsafe { ptr::read(ptr_array.add(i)) };
                 if !cpu.is_null() {
@@ -1493,6 +1500,60 @@ fn free_managed_range_slot(slot: &mut ManagedRange) {
         unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
     }
     *slot = ManagedRange::empty();
+}
+
+/// Runs the invalidate `flush_tree_tlb_nonblocking` deferred, on every page tree, then frees what the
+/// ranges retired for it held. `blocking`: the caller holds the RM API lock (the UVM ioctl and release);
+/// otherwise each tree's invalidate runs only if the lock is free, and the ranges wait again if one
+/// is deferred.
+fn run_deferred_tlb_flush(blocking: bool) {
+    if !TLB_FLUSH_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    let mut flush = TlbFlush::Done;
+    for tree in trees.iter() {
+        if !tree.active {
+            continue;
+        }
+        flush = flush.max(if !blocking {
+            flush_tree_tlb_nonblocking(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade)
+        } else if unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade) } {
+            TlbFlush::Done
+        } else {
+            TlbFlush::Failed
+        });
+    }
+    let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+    for slot in table.iter_mut() {
+        if slot.retired {
+            retire_managed_range(slot, flush);
+        }
+    }
+}
+
+fn free_managed_range_slot(slot: &mut ManagedRange) {
+    if !slot.active {
+        return;
+    }
+    let owner = slot.owner;
+    let pages = slot.pages as usize;
+    let base = slot.base;
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    for i in 0..pages {
+        for tree in trees.iter() {
+            if tree.active && tree.owner == owner {
+                tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
+            }
+        }
+    }
+    let mut flush = TlbFlush::Done;
+    for tree in trees.iter() {
+        if tree.active && tree.owner == owner {
+            flush = flush.max(flush_tree_tlb_nonblocking(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade));
+        }
+    }
+    retire_managed_range(slot, flush);
 }
 
 fn free_managed_ranges_for_owner(owner: usize) {
@@ -1757,14 +1818,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         if !valid(file) || (block.is_null() && length != 0) {
             return EINVAL;
         }
-        if TLB_FLUSH_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
-            let trees = &*ptr::addr_of!(PAGE_TREES);
-            for tree in trees.iter() {
-                if tree.active {
-                    rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade);
-                }
-            }
-        }
+        run_deferred_tlb_flush(true);
         let slice = if length == 0 {
             &mut []
         } else {
@@ -1878,6 +1932,8 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         let _ = (&mut *file).release(&mut backend);
         (&mut *ptr::addr_of_mut!(SEM_POOLS)).free_all_for_owner(owner);
         free_managed_ranges_for_owner(owner);
+        // the caller holds the RM API lock, so what the release deferred runs now instead of at another file's ioctl
+        run_deferred_tlb_flush(true);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
 }
@@ -1892,6 +1948,13 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
         let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
         for slot in ranges.iter_mut() {
             free_managed_range_slot(slot);
+        }
+        // what a deferred invalidate still holds: freed if it can run now, else its pages stay (a leak)
+        run_deferred_tlb_flush(false);
+        for slot in ranges.iter_mut() {
+            if slot.retired {
+                retire_managed_range(slot, TlbFlush::Failed);
+            }
         }
         ranges.clear_and_free();
 
