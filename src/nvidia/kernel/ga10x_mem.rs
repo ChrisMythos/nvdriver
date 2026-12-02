@@ -296,6 +296,25 @@ impl Ga10xMem {
         fb_wr64(self.regs, fb, v)
     }
 
+    /// [`Self::rd64`] for a page-table walk: a failed remote read is an error, never a value to decode as an
+    /// entry (all ones reads as a present PDE).
+    fn try_rd64(&self, fb: u64) -> Result<u64, i32> {
+        if let Some(r) = self.remote(MemOp::Rd64(fb)) {
+            return r;
+        }
+        Ok(fb_rd64(self.regs, fb))
+    }
+
+    /// [`Self::wr64`] for a page-table entry: a write the runtime worker did not confirm is an error. Direct access
+    /// only when there is no worker to ask (a GA10x, or the worker itself).
+    fn try_wr64(&self, fb: u64, v: u64) -> Result<(), i32> {
+        if let Some(r) = self.remote(MemOp::Wr64(fb, v)) {
+            return r.map(|_| ());
+        }
+        fb_wr64(self.regs, fb, v);
+        Ok(())
+    }
+
     /// `bytes` (4-byte multiple) of `v` from `fb`.
     #[inline(never)]
     pub fn fill(&self, fb: u64, v: u32, bytes: u64) -> Result<(), i32> {
@@ -563,15 +582,17 @@ impl Ga10xMem {
     }
 
     /// The child table an MMU v2 directory entry points to, made (zeroed, from the kernel-side area) when absent.
+    /// A failed read or write of the entry is the error: nothing is decoded from a read that did not happen. A new
+    /// child whose entry write failed stays allocated (the worker may still have written it: a leak, not a reuse).
     #[inline(never)]
-    fn pde_child(&mut self, table: u64, off: u64) -> Option<u64> {
-        let e = self.rd64(table + off);
+    fn pde_child(&mut self, table: u64, off: u64) -> Result<u64, i32> {
+        let e = self.try_rd64(table + off)?;
         if (e >> 1) & 3 != 0 {
-            return Some(((e >> 8) & ((1 << 46) - 1)) << 12);
+            return Ok(((e >> 8) & ((1 << 46) - 1)) << 12);
         }
-        let child = self.alloc(0x1000, 0x1000)?;
-        self.wr64(table + off, pde_vid(child));
-        Some(child)
+        let child = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+        self.try_wr64(table + off, pde_vid(child))?;
+        Ok(child)
     }
 
     /// Maps one 4 KiB page at `va` in the kernel-managed space with root `root` (PD3): PD3 (4 x 8 B, VA 48:47), PD2
@@ -579,20 +600,13 @@ impl Ga10xMem {
     /// bytes), PT (512 x 8 B, 20:12). `sys`: coherent system memory.
     #[inline(never)]
     pub fn map4k(&mut self, root: u64, va: u64, pa: u64, sys: bool) -> Result<(), i32> {
-        let pd2 = self.pde_child(root, ((va >> 47) & 3) * 8).ok_or(ENOMEM)?;
-        let pd1 = self
-            .pde_child(pd2, ((va >> 38) & 0x1ff) * 8)
-            .ok_or(ENOMEM)?;
-        let pd0 = self
-            .pde_child(pd1, ((va >> 29) & 0x1ff) * 8)
-            .ok_or(ENOMEM)?;
-        let pt = self
-            .pde_child(pd0, ((va >> 21) & 0xff) * 16 + 8)
-            .ok_or(ENOMEM)?;
+        let pd2 = self.pde_child(root, ((va >> 47) & 3) * 8)?;
+        let pd1 = self.pde_child(pd2, ((va >> 38) & 0x1ff) * 8)?;
+        let pd0 = self.pde_child(pd1, ((va >> 29) & 0x1ff) * 8)?;
+        let pt = self.pde_child(pd0, ((va >> 21) & 0xff) * 16 + 8)?;
         // PTE: valid, aperture 0 video / 2 coherent system (+ VOL), address 53:8, kind 0
         let pte = (pa >> 4) | 1 | if sys { (2 << 1) | (1 << 3) } else { 0 };
-        self.wr64(pt + ((va >> 12) & 0x1ff) * 8, pte);
-        Ok(())
+        self.try_wr64(pt + ((va >> 12) & 0x1ff) * 8, pte)
     }
 
     /// `GspStaticConfigInfo.engineCaps` by `NV2080_ENGINE_TYPE` (on an RTX 3090: GR0 1, COPY0..4 9..0xd, NVDEC0
