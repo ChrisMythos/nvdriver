@@ -26,6 +26,12 @@ previous owner left. The fix follows the staged plan in `nvdriver-work/notes/scr
   kernel-side from, to` note; and two `R620 static-info FB region` notes per region of the static-info region
   table (base, limit, reserved; flags (compression 0, ISO 1, protected 2), tag, performance; keys from
   gmcapi_gsp_config.h:44-58, 118-120). These answer unknown H3 (does the client heap overlap memory GSP-RM keeps).
+- S0 baseline hardware run (not done yet; same procedure as run 030 with `STOCK_TESTS_AFTER`, on a build of commit
+  a590f2e, before S2 changes allocation behaviour): the run scripts must hand the writer's marker to the reader,
+  e.g. `M=$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')`, then `vram_leak write $M` and `vram_leak read $M` (pass `$M`
+  through stock-tests.sh for the stock half). Expected: nvidia_rs FAILs (bug reproduced), stock PASSes; record
+  stock's non-zero word count as the baseline for later "non-zero words" criteria; read the heap and FB region notes
+  in dmesg (H3).
 
 **S1 (core allocator prerequisites, offline-tested only):** every release site goes through
 `memory::Table::release_backing` (Gpu::destruct, close_full's orphaned export, and now export-slot replacement, which
@@ -47,10 +53,42 @@ parameter `r620_vram_zero` (default 1, read-only) mirrors stock's RMDisableScrub
 the zero and is UNSAFE, for A/B timing only. At the S2 commit alone `KernelOs::zero_video` refuses every grant
 (INVALID_STATE, fail closed): S2 must not ship without S3.
 
-**Next hardware run (S0 baseline, same procedure as run 030 with `STOCK_TESTS_AFTER`):** update the run scripts to
-pass the writer's marker to the reader (`M=$(vram_leak write | sed -n 's/^leak marker //p')`, then `vram_leak read
-$M`). Expected: nvidia_rs FAILs (bug reproduced), stock PASSes; record stock's non-zero word count as the baseline
-for later "non-zero words" criteria; read the heap and FB region notes in dmesg.
+**S3 (BAR1 write-combined zero, offline-tested only; nothing of it has run on hardware):**
+- The layer's persistent write-combined BAR1 slot now maps `[heap_base & !0xfff, int_top)`, the client heap plus the
+  kernel-side area (`Ga10xMem::map_bar1_wc`, was `map_kernel_area_wc` over `[int_floor, int_top)`): still one PAT
+  reservation and one unmap (`Ga10xMem::fini`, `nv_rs_pci_release`). The kernel-area fills keep their
+  `[int_floor, int_top)` eligibility. klog: `R620 client heap and kernel-side video memory through BAR1
+  write-combined (from, to, error)`.
+- `KernelOs::zero_video` -> `gsp_client::r620_zero_client_video` -> `Ga10xMem::zero_client` -> new C
+  `nv_rs_pci_bar1_int_zero_client`: `memset_io` in 16 MiB pieces, each followed by `wmb(); mb();` and a read back
+  through the same BAR (stock: memmgrMemSet TRANSFER_TYPE_PROCESSOR, mem_utils.c:714-720;
+  osFlushCpuWriteCombineBuffer, os-interface.c:1279-1288; kbusFlushSingle_GV100, kern_bus_gv100.c:235-258), then
+  `cond_resched()` and a fatal-signal check. `p->access` is held only to check the range; the RM API node lock keeps
+  the mapping alive (argument in the C comment). A read back of all ones refuses the allocation (-ENODEV/-EIO);
+  other non-zero read backs are only counted (a stale GPU writer; refusing would be a denial of service).
+- Bounds: `gsp_client::client_zero_ok` (pure, unit-tested) allows only 4-byte-aligned ranges inside
+  `[heap_base, client_last]` and below `bar1_mapped`: never the kernel-side area or GSP-RM memory above it.
+- Fail closed: no layer, no BAR1 window, a range outside the bounds, or a GPU that stopped answering -> the `0x40`
+  allocation fails with INVALID_STATE and klog `R620 client VRAM zero failed: allocation refused (offset, bytes,
+  errno)`. **Known limitation:** an R620 GPU without a BAR1 window (BAR1 smaller than 512 MiB, i.e. no resizable BAR)
+  now refuses every `0x40` allocation until Stage 2's CE scrubber exists; before, it handed out unzeroed memory.
+- klog notes once per session: `first of 64 MiB or more (bytes, ns, pieces read back non-zero)` (unknown H1,
+  throughput), `a piece read back non-zero after its flush`, `a kind other than GENERIC_MEMORY or PITCH` (H6); every
+  zero with `gsp_route_trace=1`.
+- User BAR1 mappings must stay write-combined (rmapi_node.c comments): PAT would silently retype an uncached one to
+  the kernel mapping's type.
+- Offline: cargo test (client_zero_ok bounds), make modules + check_kernel_module.py, tools/test_pci_bridge.sh (stub
+  argument checks), tools/vm/run_guest.py with and without --iommu. Not done here: ARCH=arm64 make modules (this
+  machine has no aarch64 Rust target or arm64 kernel tree).
+
+**Hardware run for S1-S4 (the plan's S3 run; HANDOFF first, AGENTS.md section 2 health checks, every /dev/nvidia*
+command under its own timeout, `unlock_ada_tensor=0`, `PANIC_ON_OOPS=0` for the first run):** vram_leak with a random
+marker (default x5, `kill`, `big`, `fill`): 0 marker words, non-zero words at or below stock's S0 baseline; dmesg:
+the WC note covers `[heap_base, int_top)` with error 0, the throughput note (H1), no `x86/PAT` or `conflicting memory
+types` line (H2), no hung-task/soft-lockup/RCU stall, no R620 worker timeout; harness PAT dump shows one
+write-combining range for it; api_bench memalloc/memfree 4k/1m/64m/1g and ctx_create vs run 030 and stock (expect
+memalloc up by size/throughput, memfree unchanged); launch_bench while another process loops 16 GiB alloc/free (H7);
+full regression set and `sh tools/ioctl_capture/replay_live.sh`.
 
 ## 0. Latest status (2026-12-02): CUDA on RTX 4090 (AD102) through the R620 Ada runtime
 

@@ -62,6 +62,10 @@ int nv_rs_pci_bar1_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
 int nv_rs_pci_bar1_int_map(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 void nv_rs_pci_bar1_int_unmap(struct nv_rs_pci *pci);
 int nv_rs_pci_bar1_int_zero(struct nv_rs_pci *pci, u64 offset, u64 bytes, u64 bar0_flush);
+/* Zeroes client video memory in that range without holding the access mutex
+ * across the stores (the caller holds the RM API node's lock, which keeps the
+ * mapping alive); *nonzero counts pieces whose read back was not zero. */
+int nv_rs_pci_bar1_int_zero_client(struct nv_rs_pci *pci, u64 offset, u64 bytes, u64 *nonzero);
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
 int nv_rs_pci_bar0_fill32(struct nv_rs_pci *pci, u64 offset, u32 value, u32 count);

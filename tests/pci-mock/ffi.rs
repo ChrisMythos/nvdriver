@@ -90,6 +90,12 @@ unsafe extern "C" {
     fn nv_rs_fixture_pmu_init_finish() -> u32;
     fn nv_rs_fixture_pmu_irq_set() -> u32;
     fn nv_rs_fixture_pmu_irq_clear() -> u32;
+    fn nv_rs_pci_bar1_int_zero_client(
+        pci: *mut c_void,
+        offset: u64,
+        bytes: u64,
+        nonzero: *mut u64,
+    ) -> i32;
 }
 #[test]
 fn actual_pci_and_fifo_owners_preserve_reference_and_irq_boundaries() {
@@ -153,6 +159,23 @@ fn actual_pci_and_fifo_owners_preserve_reference_and_irq_boundaries() {
     assert_eq!(owner.pci_function_present(address), Ok(false));
     assert_eq!(owner.read_function_config32(address, 0), Err(-19));
     assert!(unsafe { nv_rs_fixture_balanced() && nv_rs_fixture_no_access() });
+    // the client VRAM zero (scrub Stage 1): arguments are checked first, and the host fixture has no BAR1 mapping
+    let (reads, writes) = unsafe { (nv_rs_fixture_reads(), nv_rs_fixture_writes()) };
+    let mut nonzero = 7u64;
+    let zero = |pci: *mut c_void, offset: u64, bytes: u64, nonzero: *mut u64| unsafe {
+        nv_rs_pci_bar1_int_zero_client(pci, offset, bytes, nonzero)
+    };
+    assert_eq!(zero(owner.token(), 0x20_0000, 0, &mut nonzero), -22);
+    assert_eq!(zero(owner.token(), 0x20_0002, 0x1000, &mut nonzero), -22);
+    assert_eq!(zero(owner.token(), 0x20_0000, 0x1002, &mut nonzero), -22);
+    assert_eq!(zero(core::ptr::null_mut(), 0x20_0000, 0x1000, &mut nonzero), -22);
+    assert_eq!(zero(owner.token(), 0x20_0000, 0x1000, core::ptr::null_mut()), -22);
+    assert_eq!(zero(owner.token(), 0x20_0000, 0x1000, &mut nonzero), -19);
+    assert_eq!(nonzero, 7);
+    assert_eq!(
+        unsafe { (nv_rs_fixture_reads(), nv_rs_fixture_writes()) },
+        (reads, writes)
+    );
     let queries = unsafe { nv_rs_fixture_queries() };
     unsafe { owner.mark_removed() };
     assert_eq!(owner.pci_function_present(address), Err(-19));

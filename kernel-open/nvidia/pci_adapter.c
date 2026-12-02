@@ -17,6 +17,8 @@
 #include <linux/dma-mapping.h>
 #include <linux/pm_runtime.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
+#include <linux/overflow.h>
 #endif
 #include "pci_adapter.h"
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
@@ -716,6 +718,78 @@ int nv_rs_pci_bar1_int_zero(struct nv_rs_pci *p, u64 offset, u64 bytes, u64 bar0
     }
     mutex_unlock(&p->access);
     return error;
+#endif
+}
+/* The most one piece of nv_rs_pci_bar1_int_zero_client writes before its flush,
+ * its read back and a reschedule point. */
+#define NV_RS_PCI_CLIENT_ZERO_PIECE (16ULL << 20)
+/* Zeroes client video memory BAR1 [offset, offset + bytes) through the persistent
+ * write-combined mapping before the frames are handed to a client (the R620 VRAM
+ * scrub, Stage 1: zero on allocation). Each piece is set from the CPU as stock
+ * CPU-RM sets video memory (memmgrMemSet, TRANSFER_TYPE_PROCESSOR: portMemSet on
+ * the write-combined BAR mapping, mem_utils.c:714-720) and pushed out: the
+ * write-combine buffers drained (osFlushCpuWriteCombineBuffer, os-interface.c:1279-1288,
+ * wmb()), then a read through the same BAR (kbusFlushSingle_GV100's read-to-flush,
+ * kern_bus_gv100.c:235-258). Unlike nv_rs_pci_bar1_int_zero there is no PRAMIN read
+ * first: client frames are never written through the PRAMIN window.
+ *
+ * p->access is held only to check the range and take the address, not across the
+ * stores: holding it would stall every BAR0 access of the runtime worker for the
+ * whole zero. The mapping cannot go meanwhile. The caller holds the RM API node's
+ * lock (nv_rs_rmapi_node_lock) and found the GSP-client layer published under it;
+ * the only unmap (Ga10xMem::fini, nv_rs_pci_bar1_int_unmap) runs after
+ * gsp_client::r620_unpublish has taken that same lock to unpublish the layer, and
+ * the last kref put (nv_rs_pci_release) needs the runtime's lease, which is held
+ * until after that unpublish.
+ *
+ * A read back of all ones is a GPU that fell off the bus (-ENODEV once the adapter
+ * knows it, -EIO otherwise): the zeros may not have landed and the caller refuses
+ * the allocation. Any other non-zero read back is not an error: a GPU writer that
+ * still reaches the frames through a stale translation raced the zero, and
+ * refusing would turn it into a denial of service; it is counted in *nonzero.
+ * A fatal signal stops the loop (-EINTR). -ENOENT: the mapping does not cover the
+ * range, nothing was written. */
+int nv_rs_pci_bar1_int_zero_client(struct nv_rs_pci *p, u64 offset, u64 bytes, u64 *nonzero)
+{
+    if (!p || !nonzero || !bytes || ((offset | bytes) & 3)) return -EINVAL;
+#if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
+    return -ENODEV;
+#else
+    {
+        char __iomem *dst = NULL;
+        u64 end, done = 0;
+        int error = 0;
+        if (check_add_overflow(offset, bytes, &end)) return -EINVAL;
+        mutex_lock(&p->access);
+        if (nv_rs_pci_is_removed(p))
+            error = -ENODEV;
+        else if (!p->bar1_int || offset < p->bar1_int_offset ||
+                 offset - p->bar1_int_offset > p->bar1_int_length ||
+                 bytes > p->bar1_int_length - (offset - p->bar1_int_offset))
+            error = -ENOENT;
+        else
+            dst = (char __iomem *)p->bar1_int + (offset - p->bar1_int_offset);
+        mutex_unlock(&p->access);
+        if (error) return error;
+        *nonzero = 0;
+        while (done < bytes) {
+            u64 n = min_t(u64, bytes - done, NV_RS_PCI_CLIENT_ZERO_PIECE);
+            u32 back;
+            memset_io(dst + done, 0, n);
+            wmb();
+            mb();
+            back = readl(dst + done + n - 4);
+            if (back == U32_MAX)
+                return nv_rs_pci_is_removed(p) ? -ENODEV : -EIO;
+            if (back)
+                (*nonzero)++;
+            done += n;
+            cond_resched();
+            if (fatal_signal_pending(current))
+                return -EINTR;
+        }
+        return 0;
+    }
 #endif
 }
 int nv_rs_pci_read32(struct nv_rs_pci *p, u64 offset, u32 *value)

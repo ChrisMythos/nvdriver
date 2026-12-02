@@ -337,6 +337,27 @@ pub const fn bar1_identity_extent(bar1_size: u64, fb_length: u64) -> Option<(u64
     Some((bytes, bytes / PD0_SPAN))
 }
 
+/// Whether the kernel side may zero `[offset, offset + bytes)` as client video memory through its
+/// write-combined BAR1 mapping (the R620 VRAM scrub, Stage 1): a non-empty, 4-byte aligned range
+/// inside the client heap `[heap_base, client_last]` and inside the BAR1 window `[0, bar1_mapped)`
+/// (BAR1 offset = FB offset), without wrapping. It never reaches the kernel-side area
+/// `[client_last + 1, top)` nor memory GSP-RM keeps above it.
+pub const fn client_zero_ok(
+    heap_base: u64,
+    client_last: u64,
+    bar1_mapped: u64,
+    offset: u64,
+    bytes: u64,
+) -> bool {
+    if bytes == 0 || (offset | bytes) & 3 != 0 || offset < heap_base {
+        return false;
+    }
+    match offset.checked_add(bytes - 1) {
+        Some(last) => last <= client_last && last < bar1_mapped,
+        None => false,
+    }
+}
+
 /// The root level of an MMU version 2 tree: PD3, 4 entries of 8 bytes (VA bits 48:47).
 pub const MMU_V2_PD3_BYTES: u64 = 32;
 
@@ -631,6 +652,39 @@ mod tests {
         assert_eq!(kernel_area(0, 0, KERNEL_AREA_BYTES), None);
         assert_eq!(kernel_area(5, 4, KERNEL_AREA_BYTES), None);
         assert_eq!(kernel_area(0, u64::MAX, KERNEL_AREA_BYTES), None);
+    }
+
+    #[test]
+    fn client_zero_stays_in_the_client_heap_and_the_bar1_window() {
+        // the RTX 4090's numbers: heap from 2 MiB, kernel-side area from int_floor, BAR1 window 24 GiB
+        let area = kernel_area(0x20_0000, 0x5_f47f_ffff, KERNEL_AREA_BYTES).unwrap();
+        let (base, last, mapped) = (0x20_0000, area.client_last, 0x6_0000_0000);
+        let ok = |offset, bytes| client_zero_ok(base, last, mapped, offset, bytes);
+        // the first and the last byte of the heap
+        assert!(ok(base, 0x1000));
+        assert!(ok(last + 1 - 0x20_0000, 0x20_0000));
+        assert!(ok(base, last + 1 - base));
+        // nothing, misaligned, below the heap
+        assert!(!ok(base, 0));
+        assert!(!ok(base + 2, 0x1000));
+        assert!(!ok(base, 0x1002));
+        assert!(!ok(base - 0x1000, 0x2000));
+        assert!(!ok(0, 4));
+        // one byte (one word) into the kernel-side area
+        assert_eq!(area.floor, last + 1);
+        assert!(!ok(last + 1 - 0x1000, 0x1004));
+        assert!(!ok(area.floor, 0x1000));
+        // the BAR1 window ends first
+        let small = |offset, bytes| client_zero_ok(base, last, 0x4000_0000, offset, bytes);
+        assert!(small(0x3fff_f000, 0x1000));
+        assert!(!small(0x3fff_f000, 0x1004));
+        assert!(!small(0x4000_0000, 0x1000));
+        // no window at all
+        assert!(!client_zero_ok(base, last, 0, base, 0x1000));
+        // wrapping
+        assert!(!ok(u64::MAX - 3, 4));
+        assert!(!ok(!3, 8));
+        assert!(!client_zero_ok(0, u64::MAX, u64::MAX, 4, !3));
     }
 
     #[test]

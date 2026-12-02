@@ -345,18 +345,25 @@ impl OsMemory for KernelOs {
         false
     }
     /// Zeroes a client video memory grant of the R620 GPU before it is handed out (`OsMemory::zero_video`; the core
-    /// asks only for a GPU of the R620 session). Fails closed: a grant that cannot be zeroed is refused with
-    /// INVALID_STATE, stock's status while its scrubber is invalid (phys_mem_allocator.c:777-788). The
+    /// asks only for a GPU of the R620 session): CPU stores through the GSP-client layer's write-combined BAR1
+    /// mapping, on this thread (`gsp_client::r620_zero_client_video`). Fails closed: a grant that cannot be zeroed is
+    /// refused with INVALID_STATE, stock's status while its scrubber is invalid (phys_mem_allocator.c:777-788). The
     /// `r620_vram_zero=0` module parameter (A/B timing only, unsafe) skips the zero, as stock's RMDisableScrubOnFree
     /// skips its scrub (mem_mgr.c:243-251).
-    fn zero_video(&mut self, _gpu: u32, _offset: u64, _bytes: u64, _pte_kind: u8) -> NvStatus {
+    fn zero_video(&mut self, gpu: u32, offset: u64, bytes: u64, pte_kind: u8) -> NvStatus {
         #[cfg(not(nv_rs_edu_guest))]
-        if !unsafe { nv_rs_rmapi_r620_vram_zero() } {
-            return status::OK;
+        {
+            if !unsafe { nv_rs_rmapi_r620_vram_zero() } {
+                return status::OK;
+            }
+            crate::gsp_client::r620_zero_client_video(gpu, offset, bytes, pte_kind)
         }
-        // The zeroing path (CPU writes through the write-combined BAR1 mapping) is not wired yet: no grant can be
-        // zeroed, so none is handed out.
-        status::INVALID_STATE
+        // the guest test build has no R620 session and no layer: nothing can be zeroed, so nothing is handed out
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, offset, bytes, pte_kind);
+            status::INVALID_STATE
+        }
     }
 }
 

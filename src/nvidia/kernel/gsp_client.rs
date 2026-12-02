@@ -26,13 +26,16 @@ use crate::ga10x::{self, Ga10xGpu};
 use crate::ga10x_gsp::{self, PciInfo, EBUSY, ENODEV};
 use crate::ga10x_mem::MemOp;
 use crate::ga10x_objects as objs;
+use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gsp_client::{self as client, mmu_v2_pde_target, PteUpdate};
+use nv_rs_core::rmapi::status;
 
 unsafe extern "C" {
     fn nv_rs_ga10x_pci_info(pci: *mut c_void, info: *mut PciInfo) -> i32;
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
+    fn nv_rs_ga10x_route_trace() -> bool;
 }
 
 /// What the GSP-client layer needs from the GSP-RM session under it. Status results: `Ok(RM status)`, `Err(errno)`
@@ -255,7 +258,7 @@ pub(crate) fn r620_tlb_stale(gpu_id: u32) -> bool {
 }
 
 /// The R620 layer's kernel-side video memory `[from, to)` (`Ga10xMem::init`): never a client's to map, its BAR1 range is
-/// the layer's write-combined mapping (`Ga10xMem::map_kernel_area_wc`). `None`: not the R620 GPU, or no layer.
+/// part of the layer's write-combined mapping (`Ga10xMem::map_bar1_wc`). `None`: not the R620 GPU, or no layer.
 pub(crate) fn r620_kernel_area(gpu_id: u32) -> Option<(u64, u64)> {
     let g = r620_get(gpu_id)?;
     Some((g.mem.int_floor, g.mem.int_top))
@@ -265,6 +268,92 @@ pub(crate) fn r620_kernel_area(gpu_id: u32) -> Option<(u64, u64)> {
 pub(crate) fn r620_client_heap(gpu_id: u32) -> Option<(u64, u64)> {
     let g = r620_get(gpu_id)?;
     Some((g.mem.info.heap_base, g.mem.client_last))
+}
+
+/// One-time notes of the client VRAM zero, once per session ([`r620_start`] clears them): the first zero of 64 MiB or
+/// more (throughput), the first piece that read back non-zero, the first grant of an unexpected kind.
+static R620_ZERO_TIMED: AtomicBool = AtomicBool::new(false);
+static R620_ZERO_RACE_NOTED: AtomicBool = AtomicBool::new(false);
+static R620_ZERO_KIND_NOTED: AtomicBool = AtomicBool::new(false);
+
+/// Zeroes the client video memory grant `[offset, offset + bytes)` of the R620 GPU `gpu_id` before it becomes a
+/// client's `0x40` object (`KernelOs::zero_video`; VRAM scrub plan Stage 1), through the layer's write-combined BAR1
+/// mapping, on the caller's thread. The caller holds the RM API node's lock. Fails closed with INVALID_STATE, stock's
+/// status while its scrubber is invalid (phys_mem_allocator.c:777-788): without a layer (the core's R620 fact
+/// outlives it until `deactivate_runtime`), without the mapping (no BAR1 window), for a range outside the client heap
+/// or the window, or when the GPU stopped answering. Stock zeroes on free instead and never at allocation
+/// (`PMA_ALLOCATE_RESULT_IS_ZERO`, phys_mem_allocator.c:686-693): this is the documented interim deviation.
+#[inline(never)]
+pub(crate) fn r620_zero_client_video(gpu_id: u32, offset: u64, bytes: u64, kind: u8) -> NvStatus {
+    if bytes == 0 {
+        return status::OK;
+    }
+    let Some(g) = r620_get(gpu_id) else {
+        return status::INVALID_STATE;
+    };
+    let start = ga10x_gsp::now_ns();
+    let nonzero = match g.mem.zero_client(offset, bytes) {
+        Ok(nonzero) => nonzero,
+        Err(e) => {
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 client VRAM zero failed: allocation refused (offset, bytes, errno)\0",
+                offset,
+                bytes,
+                e as u64,
+                0,
+            );
+            return status::INVALID_STATE;
+        }
+    };
+    let ns = ga10x_gsp::now_ns().saturating_sub(start);
+    if bytes >= 64 << 20 && !R620_ZERO_TIMED.swap(true, Ordering::Relaxed) {
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 client VRAM zero through BAR1 write-combined, first of 64 MiB or more (bytes, ns, pieces read back non-zero)\0",
+            bytes,
+            ns,
+            nonzero,
+            0,
+        );
+    }
+    if nonzero != 0 && !R620_ZERO_RACE_NOTED.swap(true, Ordering::Relaxed) {
+        // a GPU writer still reaching the frames through a stale translation: the zero completed, the frames are
+        // handed out (refusing would only turn the race into a denial of service)
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 client VRAM zero: a piece read back non-zero after its flush (offset, bytes, pieces)\0",
+            offset,
+            bytes,
+            nonzero,
+            0,
+        );
+    }
+    if kind != client::PTE_KIND_GENERIC_MEMORY
+        && kind != client::PTE_KIND_PITCH
+        && !R620_ZERO_KIND_NOTED.swap(true, Ordering::Relaxed)
+    {
+        // a compressible kind would carry comptag state the BAR1 kind-0 zero does not clear (scrub plan unknown H6)
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 client VRAM zero of a kind other than GENERIC_MEMORY or PITCH (offset, bytes, kind)\0",
+            offset,
+            bytes,
+            u64::from(kind),
+            0,
+        );
+    }
+    if unsafe { nv_rs_ga10x_route_trace() } {
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 client VRAM zero (offset, bytes, ns, pieces read back non-zero)\0",
+            offset,
+            bytes,
+            ns,
+            nonzero,
+        );
+    }
+    status::OK
 }
 
 /// The R620 runtime started (its static info is in, no client exists yet): the layer for `gpu_id` is set up and
@@ -288,6 +377,9 @@ pub(crate) fn r620_start(
     R620.gpu_id.store(gpu_id, Ordering::Relaxed);
     R620.pci.store(pci, Ordering::Relaxed);
     R620_TLB_STALE.store(false, Ordering::Release);
+    R620_ZERO_TIMED.store(false, Ordering::Relaxed);
+    R620_ZERO_RACE_NOTED.store(false, Ordering::Relaxed);
+    R620_ZERO_KIND_NOTED.store(false, Ordering::Relaxed);
     ga10x_gsp::note(
         pci,
         b"R620 static info: internal client, device, subdevice, BAR1 root\0",
@@ -457,15 +549,16 @@ fn bar1(g: &mut Ga10xGpu, bar1_root: bool) {
                 0,
                 0,
             );
-            // The kernel-side area through the window, write-combined, for its zero fills (`Ga10xMem::fill`): stock
-            // CPU-RM writes video memory from the CPU through a write-combined BAR (kern_bus_gm107.c:1550-1554,
+            // The client heap and the kernel-side area through the window, write-combined: the area's zero fills
+            // (`Ga10xMem::fill`) and the zero of every client grant (`Ga10xMem::zero_client`, VRAM scrub Stage 1).
+            // Stock CPU-RM writes video memory from the CPU through a write-combined BAR (kern_bus_gm107.c:1550-1554,
             // mem_utils.c:714-720). The window's own tables above were zeroed through PRAMIN; without this mapping
-            // every fill stays there.
-            let wc = g.mem.map_kernel_area_wc();
+            // every fill stays there and no client grant can be zeroed, so every 0x40 allocation is refused.
+            let wc = g.mem.map_bar1_wc();
             ga10x_gsp::note(
                 pci,
-                b"R620 kernel-side video memory through BAR1 write-combined (from, to, error)\0",
-                g.mem.int_floor,
+                b"R620 client heap and kernel-side video memory through BAR1 write-combined (from, to, error)\0",
+                g.mem.info.heap_base & !0xfff,
                 g.mem.int_top,
                 wc.err().unwrap_or(0) as u64,
                 0,

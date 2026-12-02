@@ -1642,6 +1642,9 @@ u32 nv_rs_rmapi_os_map_video(u64 offset, u64 length, s32 descriptor, u64 *addres
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else {
         int rc;
+        /* Caching 2 (write-combined) is required, not a preference: on an R620 GPU the kernel holds a
+         * write-combined mapping of the whole client heap (Ga10xMem::map_bar1_wc, for the zero of every grant),
+         * and x86 PAT would silently retype an uncached user mapping of the same range to that type. */
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         rc = nv_rs_file_map_insert_io(context->owner, io_phys, aligned_len, 3, 2);
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -2239,6 +2242,9 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
             nv_rs_vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
             vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
         }
+        /* BAR1 video memory comes here with caching 2 (nv_rs_rmapi_os_map_video): on an R620 GPU it must stay
+         * write-combined, the type of the kernel's own mapping of the client heap (Ga10xMem::map_bar1_wc); PAT
+         * would silently retype an uncached mapping of that range. BAR0 register windows stay uncached. */
         if (mapping.caching == 2)
             vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
         else

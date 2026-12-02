@@ -19,8 +19,9 @@
 //! The same layer serves the R620 Ada session (`gsp_client.rs`): there the runtime worker owns the GPU's registers
 //! between requests, so the PRAMIN window and the TLB invalidate (`Ga10xMem::r620`) run on that worker, under the
 //! register lock it holds while it serves one (`gsp_bringup::r620_mem_op`). The bookkeeping stays with the caller.
-//! Its zero fills of the kernel-side area go through a write-combined BAR1 mapping of the area once the BAR1 window
-//! covers it ([`fb_zero`]), as stock CPU-RM writes video memory from the CPU through a write-combined BAR.
+//! Its zero fills of the kernel-side area go through a write-combined BAR1 mapping of the client heap and the area
+//! once the BAR1 window covers it ([`fb_zero`]), as stock CPU-RM writes video memory from the CPU through a
+//! write-combined BAR; the same mapping zeroes every client grant before it is handed out ([`Ga10xMem::zero_client`]).
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
@@ -36,6 +37,12 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_int_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
     fn nv_rs_pci_bar1_int_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_int_zero(pci: *mut c_void, offset: u64, bytes: u64, bar0_flush: u64) -> i32;
+    fn nv_rs_pci_bar1_int_zero_client(
+        pci: *mut c_void,
+        offset: u64,
+        bytes: u64,
+        nonzero: *mut u64,
+    ) -> i32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
 }
 
@@ -90,8 +97,9 @@ pub(crate) struct Ga10xMem {
     pub int_peak: u64,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
-    /// The kernel-side area [int_floor, int_top) is mapped write-combined through BAR1 (R620 only:
-    /// [`Self::map_kernel_area_wc`]); its zero fills go that way ([`fb_zero`]).
+    /// The client heap and the kernel-side area, [heap_base & !0xfff, int_top), are mapped write-combined through
+    /// BAR1 (R620 only: [`Self::map_bar1_wc`]): the kernel-side area's zero fills ([`fb_zero`]) and the zero of every
+    /// client grant ([`Self::zero_client`]) go that way.
     pub bar1_wc: bool,
     /// The R620 Ada session's memory side (`gsp_client.rs`): the register primitives below go to the runtime worker
     /// unless the caller is that worker. False (all-zero) on a GA10x.
@@ -358,7 +366,7 @@ impl Ga10xMem {
     /// The memory side ends: the write-combined BAR1 mapping goes first (before the window under it can), then the
     /// allocator.
     pub fn fini(&mut self) {
-        self.unmap_kernel_area_wc();
+        self.unmap_bar1_wc();
         if !self.map.is_null() {
             crate::ga10x_gsp::free(self.map.cast());
             self.map = core::ptr::null_mut();
@@ -470,21 +478,21 @@ impl Ga10xMem {
                 .is_some_and(|end| end <= self.int_top && end <= self.bar1_mapped)
     }
 
-    /// Maps the kernel-side area [int_floor, int_top) through BAR1 write-combined for its zero fills ([`fb_zero`]).
-    /// Only once the BAR1 window maps all of it (`bar1_identity`: BAR1 offset = FB offset), and only for an R620
-    /// session. Clients never get a mapping of the area (`rmapi_memory.rs` `map_video`), so the write-combined range
-    /// is the kernel's alone. Undone by [`Self::fini`].
+    /// Maps the client heap and the kernel-side area, [heap_base & !0xfff, int_top) (contiguous: the area is split off
+    /// the heap's top, `gsp_client::kernel_area`), through BAR1 write-combined: the area's zero fills ([`fb_zero`])
+    /// and the zero of every client grant ([`Self::zero_client`]). Only once the BAR1 window maps all of it
+    /// (`bar1_identity`: BAR1 offset = FB offset), and only for an R620 session. One mapping, so one PAT reservation
+    /// (write-combining), made before any client exists; the client mappings of the heap that `map_video` hands out
+    /// are write-combined too (rmapi_node.c), so none conflicts with it. The UC- probe of `bar1_check` is unmapped
+    /// before this runs. Undone by [`Self::fini`], or with the PCI lease (`nv_rs_pci_release`).
     #[inline(never)]
-    pub fn map_kernel_area_wc(&mut self) -> Result<(), i32> {
-        if !self.r620
-            || self.bar1_wc
-            || self.int_floor >= self.int_top
-            || self.int_top > self.bar1_mapped
-        {
+    pub fn map_bar1_wc(&mut self) -> Result<(), i32> {
+        let from = self.info.heap_base & !0xfff;
+        if !self.r620 || self.bar1_wc || from >= self.int_top || self.int_top > self.bar1_mapped {
             return Err(EINVAL);
         }
-        let bytes = self.int_top - self.int_floor;
-        match unsafe { nv_rs_pci_bar1_int_map(self.regs.0, self.int_floor, bytes) } {
+        let bytes = self.int_top - from;
+        match unsafe { nv_rs_pci_bar1_int_map(self.regs.0, from, bytes) } {
             0 => {
                 self.bar1_wc = true;
                 Ok(())
@@ -493,7 +501,35 @@ impl Ga10xMem {
         }
     }
 
-    fn unmap_kernel_area_wc(&mut self) {
+    /// Zeroes `bytes` of client video memory at `fb` through the write-combined BAR1 mapping before the frames
+    /// become a client's (the R620 VRAM scrub, Stage 1: `KernelOs::zero_video`). Runs on the requester's thread:
+    /// CPU stores through BAR1 need neither the runtime worker nor the GPU's register lock, and the caller holds the
+    /// RM API node's lock, which keeps the mapping alive (`nv_rs_pci_bar1_int_zero_client`). `Ok(pieces)`: how many
+    /// 16 MiB pieces read back non-zero after their flush (a GPU writer racing through a stale translation; the
+    /// zero itself completed). ENOENT: no mapping; EINVAL: not a client-heap range inside the window
+    /// (`gsp_client::client_zero_ok`), so the kernel-side area and GSP-RM's memory above it are never written here.
+    #[inline(never)]
+    pub fn zero_client(&self, fb: u64, bytes: u64) -> Result<u64, i32> {
+        if !self.bar1_wc {
+            return Err(ENOENT);
+        }
+        if !client::client_zero_ok(
+            self.info.heap_base,
+            self.client_last,
+            self.bar1_mapped,
+            fb,
+            bytes,
+        ) {
+            return Err(EINVAL);
+        }
+        let mut nonzero = 0u64;
+        match unsafe { nv_rs_pci_bar1_int_zero_client(self.regs.0, fb, bytes, &mut nonzero) } {
+            0 => Ok(nonzero),
+            e => Err(e),
+        }
+    }
+
+    fn unmap_bar1_wc(&mut self) {
         if self.bar1_wc {
             unsafe { nv_rs_pci_bar1_int_unmap(self.regs.0) };
             self.bar1_wc = false;
