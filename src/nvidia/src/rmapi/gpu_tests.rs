@@ -3367,6 +3367,39 @@ fn ada_display_common_reports_no_heads_and_no_displays() {
     }
 }
 
+/// BINARY_API 0x20810108 has no entries: the flag byte (0), the entry count (0x84) and the
+/// trailing byte (0x3d8) are cleared wherever the block holds them. An R620 client may send any
+/// size (`r620_any_size_control`), so a short block still gets its flag and count cleared.
+#[test]
+fn ada_binary_api_108_clears_what_the_block_holds() {
+    let mut ada = ada();
+    let (res, bin) = alloc(
+        &mut ada.node,
+        &ada.who,
+        ada.subdevice,
+        CLASS_BINARY_API,
+        &[0; 4],
+    );
+    assert_eq!(res, 0);
+    let mut os = super::memory::NoOs;
+    for len in [1usize, 0x40, 0x87, 0x88, 0x3d8, 0x3d9, 992, 1376] {
+        let mut params = std::vec![0xa5u8; len];
+        assert_eq!(
+            ada.control(&mut os, bin, CMD_BINARY_API_108, &mut params, &mut []),
+            0,
+            "{len:#x}"
+        );
+        for (i, &b) in params.iter().enumerate() {
+            let cleared = i == 0 || (len >= 0x88 && (0x84..0x88).contains(&i)) || i == 0x3d8;
+            assert_eq!(
+                b,
+                if cleared { 0 } else { 0xa5 },
+                "len {len:#x} byte {i:#x}"
+            );
+        }
+    }
+}
+
 #[test]
 fn ada_rusd_request_data_poll_is_answered_by_cpu_rm() {
     let mut ada = ada();
