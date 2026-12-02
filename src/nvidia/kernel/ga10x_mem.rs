@@ -104,6 +104,25 @@ pub(crate) struct Ga10xMem {
     /// The R620 Ada session's memory side (`gsp_client.rs`): the register primitives below go to the runtime worker
     /// unless the caller is that worker. False (all-zero) on a GA10x.
     pub r620: bool,
+    /// R620 only: one bit per 2 MiB granule of the client heap [heap_base, client_last] that a client grant zeroed
+    /// ([`Self::zero_client`]) touched, `touched_words` words on the heap (`gsp_client::touched_words`); the session's
+    /// end zeroes what no row still holds ([`Self::sweep_touched`]).
+    touched: *mut u64,
+    touched_words: usize,
+}
+
+/// The teardown sweep zeroes at most this much per call of the BAR1 zero, then checks its deadline
+/// ([`Ga10xMem::sweep_touched`]): 256 MiB, tens of milliseconds at the expected write-combined rate.
+pub(crate) const SWEEP_CHUNK: u64 = 256 << 20;
+
+/// What the R620 teardown sweep did ([`Ga10xMem::sweep_touched`]).
+pub(crate) struct Sweep {
+    /// Bytes zeroed.
+    pub zeroed: u64,
+    /// Bytes of touched granules a row or pin still holds: not zeroed.
+    pub live: u64,
+    /// The errno that stopped the sweep (or of the last range it skipped), 0 when none.
+    pub error: i32,
 }
 
 // ---- the register primitives: the PRAMIN window and the TLB invalidate ----
@@ -360,6 +379,17 @@ impl Ga10xMem {
             return Err(ENOMEM);
         }
         self.map = p;
+        // R620: the granules of the client heap that grants touch, for the teardown sweep. Without it no grant could
+        // be swept at the session's end, so the layer is not set up and every 0x40 allocation is refused (fail closed)
+        if self.r620 {
+            let words = client::touched_words(info.heap_base, self.client_last).ok_or(ENOSPC)?;
+            let t = crate::ga10x_gsp::alloc_zeroed(words.checked_mul(8).ok_or(ENOSPC)?).cast::<u64>();
+            if t.is_null() {
+                return Err(ENOMEM);
+            }
+            self.touched = t;
+            self.touched_words = words;
+        }
         Ok(())
     }
 
@@ -371,6 +401,27 @@ impl Ga10xMem {
             crate::ga10x_gsp::free(self.map.cast());
             self.map = core::ptr::null_mut();
         }
+        if !self.touched.is_null() {
+            crate::ga10x_gsp::free(self.touched.cast());
+            self.touched = core::ptr::null_mut();
+            self.touched_words = 0;
+        }
+    }
+
+    /// The touched bitmap, empty when there is none.
+    fn touched(&self) -> &[u64] {
+        if self.touched.is_null() {
+            return &[];
+        }
+        // `touched_words` words allocated in `init`, freed only in `fini`
+        unsafe { core::slice::from_raw_parts(self.touched, self.touched_words) }
+    }
+
+    fn touched_mut(&mut self) -> &mut [u64] {
+        if self.touched.is_null() {
+            return &mut [];
+        }
+        unsafe { core::slice::from_raw_parts_mut(self.touched, self.touched_words) }
     }
 
     // ---- video memory through the BAR0 window ----
@@ -508,8 +559,19 @@ impl Ga10xMem {
     /// 16 MiB pieces read back non-zero after their flush (a GPU writer racing through a stale translation; the
     /// zero itself completed). ENOENT: no mapping; EINVAL: not a client-heap range inside the window
     /// (`gsp_client::client_zero_ok`), so the kernel-side area and GSP-RM's memory above it are never written here.
+    /// A zeroed range marks its granules touched: a client owns them next, and the session's end sweeps them
+    /// ([`Self::sweep_touched`]).
     #[inline(never)]
-    pub fn zero_client(&self, fb: u64, bytes: u64) -> Result<u64, i32> {
+    pub fn zero_client(&mut self, fb: u64, bytes: u64) -> Result<u64, i32> {
+        let nonzero = self.zero_range(fb, bytes)?;
+        let (base, last) = (self.info.heap_base, self.client_last);
+        // inside the heap and the bitmap: client_zero_ok held, and the bitmap spans the heap
+        let _ = client::touched_mark(self.touched_mut(), base, last, fb, bytes);
+        Ok(nonzero)
+    }
+
+    /// The bounds check and the zero of [`Self::zero_client`], without the mark.
+    fn zero_range(&self, fb: u64, bytes: u64) -> Result<u64, i32> {
         if !self.bar1_wc {
             return Err(ENOENT);
         }
@@ -527,6 +589,56 @@ impl Ga10xMem {
             0 => Ok(nonzero),
             e => Err(e),
         }
+    }
+
+    /// The R620 session ends (`gsp_client::r620_unpublish`, VRAM scrub Stage 1): zeroes every granule a client grant
+    /// touched ([`Self::zero_client`]) that no row or pin in `live` (sorted by base) still holds, so freed client data
+    /// does not outlive the session in video memory (`gsp_client::sweep_run`). Same path and bounds as a grant's zero,
+    /// on the caller's thread, which holds the RM API node's lock (the mapping stays). A range the bounds refuse
+    /// (EINVAL) is skipped; any other error (the GPU stopped answering: ENODEV, EIO) ends the sweep, and so does
+    /// `deadline_ns` (monotonic; ETIMEDOUT), checked every [`SWEEP_CHUNK`] bytes: the sweep runs inside the runtime's
+    /// stop, which its caller waits for only a bounded time.
+    #[inline(never)]
+    pub fn sweep_touched(&self, live: &[nv_rs_core::rmapi::memory::Extent], deadline_ns: u64) -> Sweep {
+        let (base, last) = (self.info.heap_base, self.client_last);
+        let bits = self.touched();
+        let mut sweep = Sweep {
+            zeroed: 0,
+            live: client::touched_bytes(bits, base, last),
+            error: 0,
+        };
+        let mut from = base;
+        while let Some((first, run_last)) = client::sweep_run(bits, base, last, live, from) {
+            sweep.live = sweep.live.saturating_sub(run_last - first + 1);
+            // the zero takes 4-byte aligned ranges (the edges a live extent cuts are page aligned anyway)
+            let stop = run_last.checked_add(1).map_or(u64::MAX & !3, |stop| stop & !3);
+            let mut at = first.checked_next_multiple_of(4).unwrap_or(stop);
+            while at < stop {
+                if crate::ga10x_gsp::now_ns() >= deadline_ns {
+                    sweep.error = ETIMEDOUT;
+                    return sweep;
+                }
+                let n = (stop - at).min(SWEEP_CHUNK);
+                match self.zero_range(at, n) {
+                    Ok(_) => sweep.zeroed = sweep.zeroed.saturating_add(n),
+                    Err(EINVAL) => {
+                        // the rest of this run is skipped
+                        sweep.error = EINVAL;
+                        break;
+                    }
+                    Err(e) => {
+                        sweep.error = e;
+                        return sweep;
+                    }
+                }
+                at += n;
+            }
+            match run_last.checked_add(1) {
+                Some(next) => from = next,
+                None => break,
+            }
+        }
+        sweep
     }
 
     fn unmap_bar1_wc(&mut self) {

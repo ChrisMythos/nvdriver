@@ -1680,6 +1680,13 @@ impl<A: RmAlloc> Table<A> {
         sort_extents_by_base(self.scratch.as_mut_slice());
         Ok(())
     }
+    /// Every video extent of `gpu` that a row or a pin still holds, sorted by base (aliases appear more than once and
+    /// may overlap): what the R620 teardown sweep must not zero (`gpu::gsp_client::sweep_run`). Valid until the next
+    /// call that uses `self.scratch`.
+    pub fn video_extents(&mut self, gpu: u32) -> Result<&[Extent], NvStatus> {
+        self.collect_video_extents(gpu)?;
+        Ok(self.scratch.as_slice())
+    }
     /// Allocates a video-memory extent in O(N log N) using `self.scratch`. Frames held by an object, pinned by an
     /// export slot or pinned by a UVM external mapping are never handed out ([`Self::collect_video_extents`]).
     pub fn video_alloc(

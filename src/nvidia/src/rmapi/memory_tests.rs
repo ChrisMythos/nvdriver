@@ -835,3 +835,39 @@ fn uvm_last_put_with_stale_tlbs_quarantines_the_frames() {
     );
     assert!(next_offset(&mut table, GPU) > extent(&a).last);
 }
+
+/// What the R620 teardown sweep must leave alone (scrub plan S6): every extent of the GPU that a row, an export pin
+/// or a UVM pin still holds, sorted by base, other GPUs' and other kinds' left out.
+#[test]
+fn video_extents_list_rows_and_pins_of_one_gpu_by_base() {
+    let mut table: Table = Table::new();
+    let mut os = Recorder::default();
+    let a = grant(&mut table, GPU, 1, 10);
+    let b = grant(&mut table, GPU, 1, 11);
+    let c = grant(&mut table, GPU, 1, 12);
+    let other = grant(&mut table, GPU + 1, 1, 13);
+    // b only an export pins, c only a UVM mapping
+    assert!(table.pin_export(b.gpu, b.backing));
+    let pin = table.uvm_pin(1, 12).unwrap();
+    for handle in [11, 12] {
+        let removed = table.remove(1, handle).unwrap();
+        assert!(table.release_backing(&removed, &mut os));
+    }
+    assert!(table.pin_export(
+        GPU,
+        Backing::System {
+            pages: 3,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+        }
+    ));
+    assert_eq!(
+        table.video_extents(GPU).unwrap(),
+        [extent(&a), extent(&b), extent(&c)]
+    );
+    assert_eq!(table.video_extents(GPU + 1).unwrap(), [extent(&other)]);
+    assert!(table.uvm_pin_put(pin, &mut os));
+    assert_eq!(table.video_extents(GPU).unwrap(), [extent(&a), extent(&b)]);
+}

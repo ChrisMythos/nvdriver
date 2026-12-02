@@ -469,6 +469,24 @@ pub(crate) unsafe fn uvm_pin_put(pin: u32) {
     }
 }
 
+/// Runs `f` with every video extent of `gpu_id` that a memory row or pin (export or UVM) still holds, sorted by base
+/// (`Table::video_extents`): what the R620 teardown sweep leaves alone. `None`: the table could not list them (its
+/// scratch could not grow). The caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn with_video_extents<R>(
+    gpu_id: u32,
+    f: impl FnOnce(&[nv_rs_core::rmapi::memory::Extent]) -> R,
+) -> Option<R> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return Some(f(&[]));
+        }
+        let live = (&mut *ptr).classes.memory.video_extents(gpu_id).ok()?;
+        Some(f(live))
+    }
+}
+
 /// UVM pins of `gpu_id`'s memory still outstanding (0 once every UVM file is closed). The caller holds the RM API
 /// node's lock.
 #[cfg(not(nv_rs_edu_guest))]

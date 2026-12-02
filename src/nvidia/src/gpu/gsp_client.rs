@@ -367,6 +367,150 @@ pub fn forwarded_video_stands(zeroed: bool, register: impl FnOnce() -> bool) -> 
     zeroed && register()
 }
 
+// ---- the R620 teardown sweep (VRAM scrub Stage 1) ----
+//
+// Stage 1 zeroes client video memory when it is granted, not when it is freed, so freed frames keep their last owner's
+// data until the next grant. Stock leaves every freed frame scrubbed (PMA scrubs on free and reports
+// PMA_ALLOCATE_RESULT_IS_ZERO for every frame, phys_mem_allocator.c:686-693; its unload waits for the pending scrubs,
+// scrubberDestruct, mem_scrub.c:247-320) and does no boot scrub without ECC (mem_mgr.c:3638-3647), so a stock load
+// after nvidia_rs would hand that data out. The kernel side records which granules of the client heap it ever zeroed
+// for a grant and, when the session ends, zeroes those that no row or pin still holds. This is not a stock mechanism;
+// it restores stock's end-of-session state.
+
+/// Granule of the touched-frames bitmap: 2 MiB of the client heap per bit.
+pub const TOUCHED_GRANULE: u64 = 0x20_0000;
+
+/// The granules `[heap_base, client_last]` spans, counted from the one that holds `heap_base`; `None` for an empty heap.
+const fn touched_granules(heap_base: u64, client_last: u64) -> Option<u64> {
+    if client_last < heap_base {
+        return None;
+    }
+    Some(client_last / TOUCHED_GRANULE - heap_base / TOUCHED_GRANULE + 1)
+}
+
+/// `u64` words of a touched bitmap over the client heap `[heap_base, client_last]` (bit `g` of word `g / 64` stands
+/// for the `g`th 2 MiB granule from the one holding `heap_base`). `None` for an empty heap.
+pub const fn touched_words(heap_base: u64, client_last: u64) -> Option<usize> {
+    match touched_granules(heap_base, client_last) {
+        Some(granules) => Some(granules.div_ceil(64) as usize),
+        None => None,
+    }
+}
+
+fn touched_bit(bits: &[u64], granule: u64) -> bool {
+    usize::try_from(granule / 64)
+        .ok()
+        .and_then(|word| bits.get(word))
+        .is_some_and(|word| word >> (granule % 64) & 1 != 0)
+}
+
+/// Marks every granule `[offset, offset + bytes)` overlaps inside the client heap (a grant the kernel side just
+/// zeroed). False, marking nothing, when the range is empty, wraps, lies wholly outside the heap or reaches past
+/// `bits`.
+pub fn touched_mark(
+    bits: &mut [u64],
+    heap_base: u64,
+    client_last: u64,
+    offset: u64,
+    bytes: u64,
+) -> bool {
+    if bytes == 0 || client_last < heap_base {
+        return false;
+    }
+    let Some(last) = offset.checked_add(bytes - 1) else {
+        return false;
+    };
+    let (first, last) = (offset.max(heap_base), last.min(client_last));
+    if first > last {
+        return false;
+    }
+    let g0 = heap_base / TOUCHED_GRANULE;
+    let (from, to) = (first / TOUCHED_GRANULE - g0, last / TOUCHED_GRANULE - g0);
+    if usize::try_from(to / 64).map_or(true, |word| word >= bits.len()) {
+        return false;
+    }
+    for granule in from..=to {
+        // in bounds: granule <= to
+        if let Some(word) = bits.get_mut((granule / 64) as usize) {
+            *word |= 1 << (granule % 64);
+        }
+    }
+    true
+}
+
+/// Bytes of the client heap `[heap_base, client_last]` the marked granules cover.
+pub fn touched_bytes(bits: &[u64], heap_base: u64, client_last: u64) -> u64 {
+    let Some(granules) = touched_granules(heap_base, client_last) else {
+        return 0;
+    };
+    let g0 = heap_base / TOUCHED_GRANULE;
+    let mut total = 0u64;
+    for granule in 0..granules {
+        if touched_bit(bits, granule) {
+            let first = ((g0 + granule) * TOUCHED_GRANULE).max(heap_base);
+            let last = ((g0 + granule) * TOUCHED_GRANULE)
+                .saturating_add(TOUCHED_GRANULE - 1)
+                .min(client_last);
+            total = total.saturating_add(last - first + 1);
+        }
+    }
+    total
+}
+
+/// The next range the teardown sweep zeroes, at or above `from`: marked granules, clipped to the client heap
+/// `[heap_base, client_last]`, minus every extent in `live` (the video memory rows and pins that still hold frames,
+/// sorted by base, possibly overlapping, as `memory::Table::video_extents` gives them). `(first, last)`, inclusive;
+/// the caller continues from `last + 1`. `None`: nothing left.
+pub fn sweep_run(
+    bits: &[u64],
+    heap_base: u64,
+    client_last: u64,
+    live: &[crate::rmapi::memory::Extent],
+    from: u64,
+) -> Option<(u64, u64)> {
+    let granules = touched_granules(heap_base, client_last)?;
+    let g0 = heap_base / TOUCHED_GRANULE;
+    let mut from = from.max(heap_base);
+    while from <= client_last {
+        // the first marked granule at or after `from`, and the marked granules right after it
+        let mut granule = from / TOUCHED_GRANULE - g0;
+        while granule < granules && !touched_bit(bits, granule) {
+            granule += 1;
+        }
+        if granule >= granules {
+            return None;
+        }
+        let mut end = granule;
+        while end + 1 < granules && touched_bit(bits, end + 1) {
+            end += 1;
+        }
+        let run_first = from.max((g0 + granule) * TOUCHED_GRANULE);
+        let run_last = ((g0 + end) * TOUCHED_GRANULE)
+            .saturating_add(TOUCHED_GRANULE - 1)
+            .min(client_last);
+        // past every live extent that covers the start (sorted by base: one pass)
+        let mut first = run_first;
+        let mut next = 0;
+        while let Some(held) = live.get(next).filter(|held| held.base <= first) {
+            if held.last >= first {
+                first = held.last.checked_add(1)?;
+            }
+            next += 1;
+        }
+        if first > run_last {
+            from = run_last.checked_add(1)?;
+            continue;
+        }
+        // up to the next live extent
+        let last = match live.get(next) {
+            Some(held) if held.base <= run_last => held.base - 1,
+            _ => run_last,
+        };
+        return Some((first, last));
+    }
+    None
+}
+
 /// The root level of an MMU version 2 tree: PD3, 4 entries of 8 bytes (VA bits 48:47).
 pub const MMU_V2_PD3_BYTES: u64 = 32;
 
@@ -682,6 +826,156 @@ mod tests {
             true
         }));
         assert_eq!(calls, 2);
+    }
+
+    /// Every run `sweep_run` gives for the whole heap, in order.
+    fn sweep_all(
+        bits: &[u64],
+        heap_base: u64,
+        client_last: u64,
+        live: &[crate::rmapi::memory::Extent],
+    ) -> ([(u64, u64); 16], usize) {
+        let mut runs = [(0u64, 0u64); 16];
+        let mut count = 0;
+        let mut from = heap_base;
+        while let Some((first, last)) = sweep_run(bits, heap_base, client_last, live, from) {
+            assert!(first >= from && first <= last && last <= client_last);
+            runs[count] = (first, last);
+            count += 1;
+            match last.checked_add(1) {
+                Some(next) => from = next,
+                None => break,
+            }
+        }
+        (runs, count)
+    }
+
+    const G: u64 = TOUCHED_GRANULE;
+
+    fn held(base: u64, last: u64) -> crate::rmapi::memory::Extent {
+        crate::rmapi::memory::Extent { base, last }
+    }
+
+    #[test]
+    fn touched_bitmap_marks_the_granules_a_grant_overlaps() {
+        // the RTX 4090's heap: from 2 MiB to the kernel-side area
+        let area = kernel_area(0x20_0000, 0x5_f47f_ffff, KERNEL_AREA_BYTES).unwrap();
+        let (base, last) = (0x20_0000, area.client_last);
+        let words = touched_words(base, last).unwrap();
+        assert_eq!(words, ((last / G - base / G + 1) as usize).div_ceil(64));
+        assert!(words * 8 <= 2048, "about 12k granules: {words} words");
+        assert_eq!(touched_words(5, 4), None);
+        let mut bits = [0u64; 200];
+        assert!(words <= bits.len());
+        let bits = &mut bits[..words];
+        assert_eq!(touched_bytes(bits, base, last), 0);
+        // one page inside the first granule marks all of it; a grant across a granule edge marks both
+        assert!(touched_mark(bits, base, last, base + 0x1000, 0x1000));
+        assert_eq!(bits[0], 1);
+        assert!(touched_mark(
+            bits,
+            base,
+            last,
+            base + 3 * G - 0x1000,
+            0x2000
+        ));
+        assert_eq!(bits[0], 0b1101);
+        assert_eq!(touched_bytes(bits, base, last), 3 * G);
+        // the last granule of the heap, clipped to client_last
+        assert!(touched_mark(bits, base, last, last + 1 - 0x1000, 0x1000));
+        let top = last / G - base / G;
+        assert!(bits[(top / 64) as usize] >> (top % 64) & 1 != 0);
+        // nothing, wrapping, wholly outside the heap: no mark
+        assert!(!touched_mark(bits, base, last, base, 0));
+        assert!(!touched_mark(bits, base, last, u64::MAX, 2));
+        assert!(!touched_mark(bits, base, last, 0, 0x1000));
+        assert!(!touched_mark(bits, base, last, last + 1, 0x1000));
+        // a bitmap too short for the range marks nothing
+        let mut short = [0u64; 1];
+        assert!(!touched_mark(&mut short, base, last, base + 64 * G, 0x1000));
+        assert_eq!(short, [0]);
+    }
+
+    #[test]
+    fn sweep_runs_cover_touched_granules_minus_live_extents() {
+        let (base, last) = (0x20_0000u64, 0x20_0000 + 16 * G - 1);
+        let mut bits = [0u64; 1];
+        // nothing touched: nothing to sweep
+        assert_eq!(sweep_all(&bits, base, last, &[]).1, 0);
+        // granules 1-3 and 6
+        for granule in [1u64, 2, 3, 6] {
+            assert!(touched_mark(&mut bits, base, last, base + granule * G, G));
+        }
+        let (runs, count) = sweep_all(&bits, base, last, &[]);
+        assert_eq!(
+            &runs[..count],
+            [
+                (base + G, base + 4 * G - 1),
+                (base + 6 * G, base + 7 * G - 1)
+            ]
+        );
+        assert_eq!(touched_bytes(&bits, base, last), 4 * G);
+        // live extents split a run, cover a run's start, overlap each other (aliases), and reach past the heap
+        let live = [
+            held(0, base + G + 0xfff),
+            held(base + 2 * G, base + 2 * G + 0x1_ffff),
+            held(base + 2 * G, base + 2 * G + 0xffff),
+            held(base + 6 * G, u64::MAX),
+        ];
+        let (runs, count) = sweep_all(&bits, base, last, &live);
+        assert_eq!(
+            &runs[..count],
+            [
+                (base + G + 0x1000, base + 2 * G - 1),
+                (base + 2 * G + 0x2_0000, base + 4 * G - 1)
+            ]
+        );
+        // a start in the middle of a run
+        assert_eq!(
+            sweep_run(&bits, base, last, &[], base + 2 * G + 0x1000),
+            Some((base + 2 * G + 0x1000, base + 4 * G - 1))
+        );
+        // a live extent that covers everything
+        assert_eq!(sweep_all(&bits, base, last, &[held(0, u64::MAX)]).1, 0);
+    }
+
+    #[test]
+    fn sweep_clips_to_a_heap_that_is_not_granule_aligned() {
+        // heap from 2 MiB + 4 KiB to 4 KiB below the end of its fourth granule
+        let (base, last) = (G + 0x1000, 4 * G - 0x1001);
+        assert_eq!(touched_words(base, last), Some(1));
+        let mut bits = [0u64; 1];
+        assert!(touched_mark(&mut bits, base, last, base, 0x1000));
+        assert!(touched_mark(
+            &mut bits,
+            base,
+            last,
+            last + 1 - 0x1000,
+            0x1000
+        ));
+        assert_eq!(bits, [0b101]);
+        let (runs, count) = sweep_all(&bits, base, last, &[]);
+        assert_eq!(&runs[..count], [(base, 2 * G - 1), (3 * G, last)]);
+        assert_eq!(
+            touched_bytes(&bits, base, last),
+            (G - 0x1000) + (G - 0x1000)
+        );
+        // a grant that starts below the heap marks only the heap's part
+        let mut bits = [0u64; 1];
+        assert!(touched_mark(&mut bits, base, last, 0, base + 1));
+        assert_eq!(bits, [1]);
+        // a heap at the very top of the address space
+        let top = u64::MAX - G + 1;
+        let mut bits = [0u64; 1];
+        assert!(touched_mark(
+            &mut bits,
+            top,
+            u64::MAX,
+            u64::MAX - 0xfff,
+            0x1000
+        ));
+        assert_eq!(sweep_all(&bits, top, u64::MAX, &[]).0[0], (top, u64::MAX));
+        assert_eq!(touched_bytes(&bits, top, u64::MAX), G);
     }
 
     #[test]

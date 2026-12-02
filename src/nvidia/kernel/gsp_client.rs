@@ -282,7 +282,9 @@ static R620_ZERO_KIND_NOTED: AtomicBool = AtomicBool::new(false);
 /// status while its scrubber is invalid (phys_mem_allocator.c:777-788): without a layer (the core's R620 fact
 /// outlives it until `deactivate_runtime`), without the mapping (no BAR1 window), for a range outside the client heap
 /// or the window, or when the GPU stopped answering. Stock zeroes on free instead and never at allocation
-/// (`PMA_ALLOCATE_RESULT_IS_ZERO`, phys_mem_allocator.c:686-693): this is the documented interim deviation.
+/// (`PMA_ALLOCATE_RESULT_IS_ZERO`, phys_mem_allocator.c:686-693): this is the documented interim deviation. A zeroed
+/// grant marks its granules touched (`Ga10xMem::zero_client`): the session's end zeroes them again unless a row still
+/// holds them ([`r620_teardown_sweep`]).
 #[inline(never)]
 pub(crate) fn r620_zero_client_video(gpu_id: u32, offset: u64, bytes: u64, kind: u8) -> NvStatus {
     if bytes == 0 {
@@ -582,8 +584,62 @@ fn bar1(g: &mut Ga10xGpu, bar1_root: bool) {
     }
 }
 
+/// The longest the teardown sweep may take: it runs inside the runtime's stop, which `nv_rs_gpu_owner_runtime_stop`
+/// waits for only 10 s (gpu_owner.c) before teardown goes on without the worker, and GSP-RM's unload after it has 4 s
+/// deadlines of its own (`r620_poll_before`). 4 s zero about 20-60 GiB at the expected 5-15 GB/s write-combined rate
+/// (scrub plan unknown H1); a slower rate leaves the rest unswept, with an error note.
+const R620_SWEEP_BUDGET_NS: u64 = 4_000_000_000;
+
+/// The R620 session's end, VRAM scrub Stage 1 (its teardown sweep): every 2 MiB granule of the client heap a grant was
+/// zeroed in this session ([`r620_zero_client_video`], the forwarded `0x40` included) is zeroed again unless a memory
+/// row or pin still holds it, through the same write-combined BAR1 path and bounds, so freed client data does not stay
+/// in video memory for the next driver. Stock leaves every freed frame scrubbed: PMA scrubs on free and reports
+/// `PMA_ALLOCATE_RESULT_IS_ZERO` (phys_mem_allocator.c:686-693), its unload waits for pending scrubs (scrubberDestruct,
+/// mem_scrub.c:247-320), and it does no boot scrub without ECC (mem_mgr.c:3638-3647), so a stock load after nvidia_rs
+/// would hand that data out. Runs on the runtime worker with the RM API node's lock held (rows cannot change, the
+/// mapping cannot go); CPU stores need no register lock. Frames still held (kept channel memory, quarantined rows,
+/// outstanding pins) are left alone and counted. Bounded by [`R620_SWEEP_BUDGET_NS`]: what is left then stays, and is
+/// reported.
+#[inline(never)]
+fn r620_teardown_sweep(g: &Ga10xGpu) {
+    let start = ga10x_gsp::now_ns();
+    let deadline = start.saturating_add(R620_SWEEP_BUDGET_NS);
+    let mem = &g.mem;
+    let swept =
+        unsafe { crate::rmapi_node::with_video_extents(g.gpu_id, |live| mem.sweep_touched(live, deadline)) };
+    let ns = ga10x_gsp::now_ns().saturating_sub(start);
+    match swept {
+        Some(s) if s.error == 0 => ga10x_gsp::note(
+            g.pci,
+            b"R620 teardown sweep (bytes zeroed, bytes skipped for live rows, ns, error)\0",
+            s.zeroed,
+            s.live,
+            ns,
+            0,
+        ),
+        Some(s) => ga10x_gsp::error(
+            g.pci,
+            b"R620 teardown sweep incomplete: freed client data may stay in video memory (bytes zeroed, bytes skipped for live rows, ns, errno)\0",
+            s.zeroed,
+            s.live,
+            ns,
+            s.error as u64,
+        ),
+        None => ga10x_gsp::error(
+            g.pci,
+            b"R620 teardown sweep not run: the live video memory rows could not be listed\0",
+            0,
+            0,
+            0,
+            0,
+        ),
+    }
+}
+
 /// The R620 runtime stops: the layer is unpublished under the RM API node's lock (every user holds it), and returned
 /// for [`ga10x::end_r620`], which the runtime worker runs with the GPU's register lock held. Null: there was none.
+/// First, while everything is still up, the teardown sweep zeroes the client frames no row still holds
+/// ([`r620_teardown_sweep`]).
 #[inline(never)]
 pub(crate) fn r620_unpublish() -> *mut Ga10xGpu {
     unsafe { nv_rs_rmapi_node_lock() };
@@ -601,6 +657,10 @@ pub(crate) fn r620_unpublish() -> *mut Ga10xGpu {
             0,
             0,
         );
+        // while the BAR1 window, the write-combined mapping and GSP-RM are all still up
+        if let Some(g) = r620_get(gpu_id) {
+            r620_teardown_sweep(g);
+        }
     }
     if R620
         .state

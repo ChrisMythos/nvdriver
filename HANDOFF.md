@@ -113,6 +113,31 @@ pages) to the allocator while GPU PTEs still reached them. Now:
   (fails without the allocator change). The adversarial order (RM free first, UVM map kept) needs raw ioctls; it is
   covered offline only.
 
+**S6 (R620 teardown sweep, offline-tested only):** with zero-on-alloc alone, freed client data stays in VRAM after the
+session, and a stock load would hand it out (stock reports `PMA_ALLOCATE_RESULT_IS_ZERO` for every frame,
+phys_mem_allocator.c:686-693, and does no boot scrub without ECC, mem_mgr.c:3638-3647; stock's own unload leaves freed
+frames scrubbed, scrubberDestruct, mem_scrub.c:247-320). Not a stock mechanism; it restores stock's end state.
+- `Ga10xMem` (R620 only) keeps a heap bitmap of 2 MiB granules over `[heap_base, client_last]` (about 12k bits,
+  1.5 KiB on the 4090); `Ga10xMem::zero_client` marks every granule a successful grant zero overlaps (the forwarded
+  `0x40` too). No bitmap (allocation failed) means no layer, so every `0x40` is refused (fail closed).
+- `gsp_client::r620_unpublish`, under the RM API node lock and before the ACTIVE -> ENDING swap (BAR1 window, WC
+  mapping and GSP-RM still up): `r620_teardown_sweep` zeroes the touched granules, clipped to the client heap, minus
+  every extent a memory row, export pin or UVM pin still holds (`Table::video_extents`), through the same
+  `client_zero_ok`-bounded WC path. The run/clip/subtract computation is pure: `nv_rs_core::gpu::gsp_client::
+  {touched_words, touched_mark, touched_bytes, sweep_run}`, unit-tested (granule edges, a heap base that is not 2 MiB
+  aligned, live rows splitting and covering runs, overlapping aliases, an empty bitmap, the top of the address space).
+- Bounded: it runs inside the runtime stop, which `nv_rs_gpu_owner_runtime_stop` waits for only 10 s before teardown
+  goes on (gpu_owner.c), so it zeroes in 256 MiB chunks and stops at a 4 s budget (`R620_SWEEP_BUDGET_NS`; 20-60 GiB
+  at the estimated 5-15 GB/s, unknown H1). An EINVAL range is skipped; ENODEV/EIO (GPU gone) or the budget ends it.
+- klog: `R620 teardown sweep (bytes zeroed, bytes skipped for live rows, ns, error)`; an error variant `R620 teardown
+  sweep incomplete: freed client data may stay in video memory (...)`, and `R620 teardown sweep not run` when the rows
+  cannot be listed. Rows still alive at the end (kept channel memory, stale-TLB quarantine, leaked pins) are not
+  zeroed: their bytes are the "skipped for live rows" figure.
+- Not covered: frames of the 512 MiB kernel-side area (zeroed on allocation, never swept: GR contexts, page tables),
+  and data an earlier, unscrubbed nvidia_rs session left in frames this session never granted (H18).
+- Offline: cargo test (pure helpers, `Table::video_extents`), make modules (gate passes; frames: sweep_touched 0xa8,
+  r620_teardown_sweep 0x28), tools/vm/run_guest.py with and without --iommu.
+
 **Hardware run for S1-S4 (the plan's S3 run; HANDOFF first, AGENTS.md section 2 health checks, every /dev/nvidia*
 command under its own timeout, `unlock_ada_tensor=0`, `PANIC_ON_OOPS=0` for the first run):** vram_leak with a random
 marker (default x5, `kill`, `big`, `fill`): 0 marker words, non-zero words at or below stock's S0 baseline; dmesg:
