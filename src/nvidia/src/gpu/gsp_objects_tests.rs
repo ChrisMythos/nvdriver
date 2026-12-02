@@ -47,6 +47,56 @@ fn tsg_alloc_620_carries_the_tsg_id_cpu_rm_chose() {
     assert_eq!(first_free_id(|_| true, GSP_RESERVED_TSGS, 8), None);
 }
 
+/// The kernel side's own channels share [GSP_RESERVED_CHANNELS, KERNEL_CHID_LIMIT) through one ChID bitmap, as the
+/// layer's `Objects::chids` keeps it: the golden context marks its ChID when it takes it and clears it only once
+/// GSP-RM confirmed the golden client's free, so the VRAM scrubber (or a later golden attempt) never gets a ChID that
+/// a live or held golden channel has.
+#[test]
+fn kernel_chids_skip_a_live_or_held_golden_channel() {
+    use core::cell::Cell;
+    let chids = Cell::new(0u64);
+    let used = |id: u32| chids.get() >> id & 1 != 0;
+    let set = |id: u32, on: bool| {
+        let bit = 1u64 << id;
+        chids.set(if on {
+            chids.get() | bit
+        } else {
+            chids.get() & !bit
+        });
+    };
+    // ChID 0 is GSP-RM's: the first kernel channel gets 1
+    let golden = kernel_chid(used).unwrap();
+    assert_eq!(golden, GSP_RESERVED_CHANNELS);
+    set(golden, true);
+    // the scrubber, built while the golden channel lives, gets the next one
+    let scrub = kernel_chid(used).unwrap();
+    assert_eq!(scrub, golden + 1);
+    set(scrub, true);
+    // the golden client's free failed (golden_held): its ChID stays marked and is never handed out
+    for _ in 0..3 {
+        let next = kernel_chid(used).unwrap();
+        assert!(next != golden && next != scrub);
+    }
+    // GSP-RM confirmed the held client's free: the ChID is free again
+    set(golden, false);
+    assert_eq!(kernel_chid(used), Some(golden));
+    // never ChID 0, never a client's range
+    for mask in [0u64, !0, 0xfe, 0x7e, 0x3e] {
+        chids.set(mask);
+        match kernel_chid(used) {
+            Some(id) => {
+                assert!((GSP_RESERVED_CHANNELS..KERNEL_CHID_LIMIT).contains(&id));
+                assert!(!used(id));
+                assert!((GSP_RESERVED_CHANNELS..id).all(used));
+            }
+            None => assert!((GSP_RESERVED_CHANNELS..KERNEL_CHID_LIMIT).all(used)),
+        }
+    }
+    // all kernel ChIDs taken: none, even with the client range free
+    chids.set(0xff);
+    assert_eq!(kernel_chid(used), None);
+}
+
 #[test]
 fn context_share_veids_follow_kctxshare_init_common() {
     let max = MAX_SUBCONTEXTS;

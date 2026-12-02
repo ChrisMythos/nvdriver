@@ -40,7 +40,9 @@ const MAX_SHARE: usize = 256;
 const MAX_VAS: usize = 64;
 const MAX_OBJ: usize = 1024;
 const CHIDS: usize = 2048;
-const CHID_MIN: usize = 8;
+/// A client's channel gets a ChID from here on; the ones below are the kernel side's own channels
+/// (`gsp_objects::kernel_chid`).
+const CHID_MIN: usize = objabi::KERNEL_CHID_LIMIT as usize;
 /// TSG ids the R620 session hands out (`kfifoChidMgrAllocChannelGroupHwID`, from `GSP_RESERVED_TSGS`); one per
 /// channel group table entry is enough.
 const TSG_IDS: usize = 256;
@@ -835,6 +837,9 @@ pub(crate) struct GoldenTemps {
     mthd_size: u64,
     /// The R620 golden channel's internal TSG id (0: none).
     tsg_id: u32,
+    /// The R620 golden channel's ChID, marked in use from its choice until GSP-RM confirmed the golden client's
+    /// free (0: none; the GA10x golden channel does not mark its ChID).
+    chid: u32,
 }
 
 /// The golden context. Before any client's GR context, NVIDIA's kernel side makes one GR channel of its own during
@@ -928,6 +933,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
         mthd: mthd.unwrap_or(0),
         mthd_size: size,
         tsg_id: 0,
+        chid: 0,
     };
     // all of it was GSP-RM's to keep only until the free of its client; without a client GSP-RM never had any of it.
     // A failed free keeps it all, and the next attempt frees that client first
@@ -983,6 +989,10 @@ fn golden_release(g: &mut Ga10xGpu, t: GoldenTemps) {
         g.sys.free(t.mthd, t.mthd_size);
     }
     g.objs.tsg_id_set(t.tsg_id, false);
+    // ChID 0 is GSP-RM's, never one of ours
+    if t.chid != 0 {
+        g.objs.chid_set(t.chid as usize, false);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2379,13 +2389,26 @@ fn golden_620(g: &mut Ga10xGpu) -> Result<(), i32> {
     let patch = g.mem.alloc(sizes[2], 0x1000);
     let inst = g.mem.alloc(0x1000, 0x1000);
     let userd = g.mem.alloc(0x1000, 0x1000);
-    let chid = g
-        .objs
-        .free_chid(objabi::GSP_RESERVED_CHANNELS as usize)
-        .filter(|&c| c < CHID_MIN);
+    // the ChID is the golden channel's from here until GSP-RM confirmed its client's free (golden_release): stock
+    // allocates a channel's ChID before the channel (kchannelAllocHwID_HAL, kernel_channel.c:884-899) and frees it
+    // with the channel (kernel_channel.c:1353), so no other kernel channel (the VRAM scrubber's) can take it meanwhile
+    let chid = objabi::kernel_chid(|c| g.objs.chid_used(c as usize));
+    if let Some(chid) = chid {
+        g.objs.chid_set(chid as usize, true);
+    }
     let grp = g.objs.free_tsg_id();
     if let Some(grp) = grp {
         g.objs.tsg_id_set(grp, true);
+    }
+    if route_trace() {
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 golden: ChID and TSG id marked in use (ChID, TSG id)\0",
+            u64::from(chid.unwrap_or(u32::MAX)),
+            u64::from(grp.unwrap_or(u32::MAX)),
+            0,
+            0,
+        );
     }
     let mut size = [0u8; 4];
     let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
@@ -2417,13 +2440,13 @@ fn golden_620(g: &mut Ga10xGpu) -> Result<(), i32> {
                 mthd_size: size,
                 sizes,
             };
-            golden_run_620(g, &temps, chid as u32, grp, &mut client)
+            golden_run_620(g, &temps, chid, grp, &mut client)
         }
         _ => {
             ga10x_gsp::error(
                 g.pci,
                 b"R620 golden: setup (chid, TSG id, method buffer size)\0",
-                chid.unwrap_or(usize::MAX) as u64,
+                u64::from(chid.unwrap_or(u32::MAX)),
                 u64::from(grp.unwrap_or(u32::MAX)),
                 size,
                 0,
@@ -2443,6 +2466,7 @@ fn golden_620(g: &mut Ga10xGpu) -> Result<(), i32> {
         mthd: mthd.unwrap_or(0),
         mthd_size: size,
         tsg_id: grp.unwrap_or(0),
+        chid: chid.unwrap_or(0),
     };
     if !client {
         golden_release(g, t);

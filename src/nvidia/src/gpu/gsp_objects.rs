@@ -68,6 +68,21 @@ pub fn first_free_id(in_use: impl Fn(u32) -> bool, from: u32, limit: u32) -> Opt
     (from..limit).find(|&id| !in_use(id))
 }
 
+/// The first ChID the GSP-client layer gives a client's channel (`ga10x_objects` `CHID_MIN`). The ChIDs below it,
+/// from [`GSP_RESERVED_CHANNELS`] on, are for the channels the kernel side makes for itself: the golden context's
+/// and the VRAM scrubber's. Not a stock value: the layer keeps one ChID space across runlists and splits it so.
+pub const KERNEL_CHID_LIMIT: u32 = 8;
+
+/// The ChID of a channel the kernel side makes for itself: the lowest one at or above [`GSP_RESERVED_CHANNELS`]
+/// and below [`KERNEL_CHID_LIMIT`] that `in_use` says is free, as a GSP client's `kfifoChidMgrAllocChid` takes the
+/// first free ChID past the reserved one (kernel_fifo.c:819-832). The caller marks it in use before the channel's
+/// allocation (stock allocates the ChID first, `kchannelAllocHwID_HAL`, kernel_channel.c:884-899) and clears it once
+/// GSP-RM confirmed the channel's free (kernel_channel.c:1353): a ChID another kernel channel holds, live or kept
+/// after a free GSP-RM did not confirm, is never handed out twice.
+pub fn kernel_chid(in_use: impl Fn(u32) -> bool) -> Option<u32> {
+    first_free_id(in_use, GSP_RESERVED_CHANNELS, KERNEL_CHID_LIMIT)
+}
+
 // ---- context shares (FERMI_CONTEXT_SHARE_A) ----
 
 /// `sizeof(NV_CTXSHARE_ALLOCATION_PARAMETERS)` in 620: hVASpace 0, flags 4, subctxId 8, reserved
