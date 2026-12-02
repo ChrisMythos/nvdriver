@@ -489,11 +489,11 @@ fn gsp_event_messages_decode() {
 
 // ---- the deny-list ----
 
-/// Every control whose parameters carry user pointers stays away from GSP-RM: the FINN list and
-/// the controls nvdriver copies a nested buffer for.
+/// Every control whose parameters carry user pointers stays away from GSP-RM: the 620 controls
+/// with an `NvP64`, the FINN list and the controls nvdriver copies a nested buffer for.
 #[test]
 fn pointer_controls_are_never_forwarded() {
-    for &cmd in POINTER_CONTROLS.iter() {
+    for &cmd in NVP64_CONTROLS_620.iter().chain(POINTER_CONTROLS.iter()) {
         assert_ne!(object_control(cmd), ObjectControl::Forward, "{cmd:#x}");
     }
     // every control the RM API node copies a nested buffer for is on the list
@@ -524,6 +524,23 @@ fn pointer_controls_are_never_forwarded() {
         }
     }
     assert!(nested >= 7, "the nested-buffer plans moved: {nested}");
+}
+
+/// `object_control` binary-searches the 620 list, so it is sorted and unique; the second list
+/// holds only what the first does not. GPU_EXEC_REG_OPS (stock: the dedicated
+/// `NV_RM_RPC_GPU_EXEC_REG_OPS`, subdevice_ctrl_gpu_regops.c:204-231) and FB_GET_BAR1_OFFSET
+/// (stock: CPU-RM alone, mem_mgr_ctrl.c:312-318) carry an `NvP64` and were forwarded flat before.
+#[test]
+fn nvp64_controls_are_sorted_and_stay_cpu_side() {
+    assert!(NVP64_CONTROLS_620.windows(2).all(|w| w[0] < w[1]));
+    for &cmd in POINTER_CONTROLS.iter() {
+        assert!(NVP64_CONTROLS_620.binary_search(&cmd).is_err(), "{cmd:#x}");
+    }
+    for cmd in [0x2080_0122, 0x2080_1310, 0x2080_110b, 0x0080_1104, 0x83de_0326] {
+        assert_eq!(object_control(cmd), ObjectControl::NeverForward, "{cmd:#x}");
+    }
+    // the channel list carries a pointer and CPU-RM answers it: CPU-RM's own route wins
+    assert_eq!(object_control(CHANNEL_LIST_CMD), ObjectControl::CpuRm);
 }
 
 /// The controls CPU-RM answers itself are known to the control tables and none of them is routed

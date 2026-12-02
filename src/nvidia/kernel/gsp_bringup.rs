@@ -1806,8 +1806,9 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
             let status = rd_u32_le(top, 28);
             let target_is_mirrorable =
                 r620_target_is_mirrorable(state, rd_u32_le(top, 0), rd_u32_le(top, 4));
-            // Controls CPU-RM answers itself, and those whose parameters carry user pointers (CPU-RM sends them
-            // FINN-serialized, rpc.c:11500-11508), never go to GSP-RM flat (`gsp_objects::object_control`).
+            // Controls CPU-RM answers itself, and every one whose parameters hold an NvP64 (stock FINN-serializes them,
+            // rpc.c:11500-11508, sends a dedicated RPC or answers them alone; `gsp_objects::NVP64_CONTROLS_620`), never
+            // go to GSP-RM flat (`gsp_objects::object_control`): nvdriver's own answer stands.
             let flat = nv_rs_core::gpu::gsp_objects::object_control(cmd)
                 == nv_rs_core::gpu::gsp_objects::ObjectControl::Forward;
             if !live

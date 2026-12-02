@@ -50,3 +50,5 @@ allocations fail with `runtime initialization failed: -12` otherwise.
 - Not covered: nested pointers inside parameter buffers, mmap contents, GPU-side effects.
 
 Offline UVM export check: `python3 tools/check_uvm_620_exports.py` confirms the stock 620.73.04 `nvidia-uvm.ko`'s 79 `nvUvmInterface*` imports are all defined by `nvidia_rs_uvm_bridge.ko` (build it with `make -C <kernel build> M=$PWD/kernel-open/uvm_bridge KBUILD_EXTRA_SYMBOLS=$PWD/kernel-open/Module.symvers modules`). The access-bits trio returns `NV_ERR_NOT_SUPPORTED` (inferred).
+
+Offline pointer-control check: `python3 tools/check_pointer_controls_620.py` recomputes, from the open-source 620 tree (`$NV_RS_OGKM_620`, default `../nvdriver-refs/ogkm-620.73.04`), every exported RM control whose parameters hold an `NvP64` and fails unless `gsp_objects::NVP64_CONTROLS_620` lists exactly those and every FINN-serialized control is on it or on `POINTER_CONTROLS`. The R620 forwarder and the GSP-client layer never send such a control to GSP-RM flat.

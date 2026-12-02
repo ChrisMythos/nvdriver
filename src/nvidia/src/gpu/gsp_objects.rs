@@ -746,51 +746,99 @@ pub const CPU_RM_CONTROLS: [u32; 4] = [
     CTX_BUFFER_SIZE_CMD,
 ];
 
-/// Controls whose parameters hold user pointers: every one the 620 FINN serializer handles
-/// (`finnUnserializedInterfaceSize_*`, interface/rmapi/src/g_finn_rm_api.c), and every one
-/// nvdriver copies a nested buffer for (`rmapi::node::Node::nested_plan`).
-pub const POINTER_CONTROLS: [u32; 31] = [
-    // FINN-serialized (620.73.04)
+/// Every control the RM of 620.73.04 exports (the NVOC method tables, `generated/g_*_nvoc.c`)
+/// whose parameter struct holds an `NvP64`, directly or in a nested struct or union: 56
+/// commands, the same in 620.70.06, sorted. Stock never hands such a block to GSP-RM flat: rmapi
+/// copies the embedded buffers in (embedded_param_copy.c) and CPU-RM either FINN-serializes the
+/// control (rpc.c:11500-11508), sends a dedicated RPC (`NV2080_CTRL_CMD_GPU_EXEC_REG_OPS` as
+/// `NV_RM_RPC_GPU_EXEC_REG_OPS` with the ops inline, subdevice_ctrl_gpu_regops.c:204-231) or
+/// answers it alone (`NV2080_CTRL_CMD_FB_GET_BAR1_OFFSET` from its own CPU mappings,
+/// mem_mgr_ctrl.c:312-318). GSP-RM's handler of a flat block dereferences the client's pointer
+/// (EXEC_REG_OPS: `initRegStatus` / `gpuValidateRegOps`, subdevice_ctrl_gpu_regops.c:187-196);
+/// GR_GET_INFO forwarded flat made GSP-RM stop answering (HANDOFF.md). Recomputed from the 620
+/// tree by `tools/check_pointer_controls_620.py`.
+pub const NVP64_CONTROLS_620: [u32; 56] = [
+    0x0000_0127, // NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS
+    0x0000_0130, // NV0000_CTRL_CMD_SYSTEM_EXECUTE_ACPI_METHOD
+    0x0000_013b, // NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO
+    0x0000_0202, // NV0000_CTRL_CMD_GPU_GET_ID_INFO
+    0x0000_0283, // NV0000_CTRL_CMD_IDLE_CHANNELS
+    0x0000_0285, // NV0000_CTRL_CMD_PUSH_UCODE_IMAGE
     0x0000_0602, // NV0000_CTRL_CMD_NVD_GET_DUMP
-    0x0080_180f, // NV0080_CTRL_CMD_DMA_UPDATE_PDE_2
-    0x0080_1301, // NV0080_CTRL_CMD_FB_GET_CAPS
-    0x0080_1701, // NV0080_CTRL_CMD_FIFO_GET_CAPS
-    0x0080_170d, // NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST
+    0x003e_0103, // NV003E_CTRL_CMD_GET_SURFACE_PHYS_PAGES
+    0x0041_0110, // NV0041_CTRL_CMD_GET_SURFACE_INFO
+    0x0073_0120, // NV0073_CTRL_CMD_SYSTEM_EXECUTE_ACPI_METHOD
     0x0080_0201, // NV0080_CTRL_CMD_GPU_GET_CLASSLIST
     0x0080_1102, // NV0080_CTRL_CMD_GR_GET_CAPS
+    0x0080_1104, // NV0080_CTRL_CMD_GR_GET_INFO
+    0x0080_1301, // NV0080_CTRL_CMD_FB_GET_CAPS
     0x0080_1401, // NV0080_CTRL_CMD_HOST_GET_CAPS
-    0x0080_1b01, // NV0080_CTRL_CMD_NVENC_GET_CAPS
-    0x2080_0806, // NV2080_CTRL_CMD_BIOS_GET_NBSI_OBJ
-    0x2080_2a01, // NV2080_CTRL_CMD_CE_GET_CAPS
+    0x0080_1701, // NV0080_CTRL_CMD_FIFO_GET_CAPS
+    0x0080_170d, // NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST
+    0x0080_180f, // NV0080_CTRL_CMD_DMA_UPDATE_PDE_2
+    0x00fd_0103, // NV00FD_CTRL_CMD_REGISTER_EVENT
+    0x2080_0122, // NV2080_CTRL_CMD_GPU_EXEC_REG_OPS
     0x2080_0123, // NV2080_CTRL_CMD_GPU_GET_ENGINES
     0x2080_0124, // NV2080_CTRL_CMD_GPU_GET_ENGINE_CLASSLIST
+    0x2080_016e, // NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_INFO
     0x2080_01e8, // NV2080_CTRL_CMD_GPU_RPC_GSP_TEST
     0x2080_01f2, // NV2080_CTRL_CMD_GSP_CRYPTO_CONTROL
-    0x2080_0610, // NV2080_CTRL_CMD_I2C_ACCESS
-    0x2080_2402, // NV2080_CTRL_CMD_NVD_GET_DUMP
+    0x2080_110b, // NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS
+    0x2080_1201, // NV2080_CTRL_CMD_GR_GET_INFO
+    0x2080_1219, // NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_INFO (in NV2080_CTRL_GR_CTX_BUFFER_INFO)
+    0x2080_1310, // NV2080_CTRL_CMD_FB_GET_BAR1_OFFSET
     0x2080_2204, // NV2080_CTRL_CMD_RC_READ_VIRTUAL_MEM
+    0x2080_2402, // NV2080_CTRL_CMD_NVD_GET_DUMP
+    0x2080_2a01, // NV2080_CTRL_CMD_CE_GET_CAPS
+    0x2080_3124, // NV2080_CTRL_CMD_FLCN_GET_CTX_BUFFER_INFO
     0x402c_0102, // NV402C_CTRL_CMD_I2C_INDEXED
-    0x402c_0105, // NV402C_CTRL_CMD_I2C_TRANSACTION
+    0x402c_0105, // NV402C_CTRL_CMD_I2C_TRANSACTION (in NV402C_CTRL_I2C_TRANSACTION_DATA)
+    0x5080_0101, // NV5080_CTRL_CMD_DEFERRED_API (in NV0080_CTRL_DMA_FILL_PTE_MEM_PARAMS)
+    0x5080_0103, // NV5080_CTRL_CMD_DEFERRED_API_V2 (in NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS)
+    0x5080_0104, // NV5080_CTRL_CMD_DEFERRED_API_INTERNAL (the same)
     0x83de_0315, // NV83DE_CTRL_CMD_DEBUG_READ_MEMORY
     0x83de_0316, // NV83DE_CTRL_CMD_DEBUG_WRITE_MEMORY
-    0xb06f_0112, // NVB06F_CTRL_CMD_RESTORE_ENGINE_CTX_DATA
+    0x83de_031a, // NV83DE_CTRL_CMD_READ_SURFACE (in NV83DE_CTRL_DEBUG_ACCESS_OP)
+    0x83de_031b, // NV83DE_CTRL_CMD_WRITE_SURFACE (in NV83DE_CTRL_DEBUG_ACCESS_OP)
+    0x83de_0326, // NV83DE_CTRL_CMD_DEBUG_READ_BATCH_MEMORY
+    0x83de_0327, // NV83DE_CTRL_CMD_DEBUG_WRITE_BATCH_MEMORY
+    0x90f1_0101, // NV90F1_CTRL_CMD_VASPACE_GET_GMMU_FORMAT
+    0xa080_0301, // NVA080_CTRL_CMD_VGPU_GET_CONFIG
+    0xa083_0103, // NVA083_CTRL_CMD_VIRTUAL_DISPLAY_GET_DEFAULT_EDID
+    0xa0bc_0101, // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO
+    0xb069_0106, // NVB069_CTRL_CMD_FAULTBUFFER_GET_REGISTER_MAPPINGS
     0xb06f_010c, // NVB06F_CTRL_CMD_GET_ENGINE_CTX_DATA
-    0xb06f_0111, // NVB06F_CTRL_CMD_SAVE_ENGINE_CTX_DATA
-    // nvdriver's nested buffers
-    0x2080_1201, // NV2080_CTRL_CMD_GR_GET_INFO
-    0x2080_1802, // NV2080_CTRL_CMD_BUS_GET_INFO
-    0x2080_0802, // NV2080_CTRL_CMD_BIOS_GET_INFO
-    0x0041_0110, // NV0041_CTRL_CMD_GET_SURFACE_INFO
-    0x0080_0201, // NV0080_CTRL_CMD_GPU_GET_CLASSLIST (also FINN)
-    0x0080_1b01, // NV0080_CTRL_CMD_NVENC_GET_CAPS (also FINN)
+    0xb06f_010d, // NVB06F_CTRL_CMD_MIGRATE_ENGINE_CTX_DATA
+    0xc365_0106, // NVC365_CTRL_CMD_ACCESS_CNTR_BUFFER_GET_REGISTER_MAPPINGS
+    0xc369_0101, // NVC369_CTRL_CMD_MMU_FAULT_BUFFER_REGISTER_NON_REPLAY_BUF
+    0xc369_0102, // NVC369_CTRL_CMD_MMU_FAULT_BUFFER_UNREGISTER_NON_REPLAY_BUF
+    0xc369_0103, // NVC369_CTRL_CMD_MMU_FAULT_BUFFER_REGISTER_REPLAY_BUF
+    0xc369_0104, // NVC369_CTRL_CMD_MMU_FAULT_BUFFER_UNREGISTER_REPLAY_BUF
 ];
 
-/// The route of `cmd` on a GSP-client object: CPU-RM's own first, then the pointer deny-list,
+/// The other controls that never go to GSP-RM flat: the rest of the 620 FINN serializer's list
+/// (`finnUnserializedInterfaceSize_*`, interface/rmapi/src/g_finn_rm_api.c), whose commands 620's
+/// RM no longer exports or whose buffer is inline (SAVE / RESTORE_ENGINE_CTX_DATA), and the older
+/// controls nvdriver copies a nested buffer for (`rmapi::node::Node::nested_plan`).
+pub const POINTER_CONTROLS: [u32; 8] = [
+    // FINN-serialized (620.73.04)
+    0x0080_1b01, // NV0080_CTRL_CMD_NVENC_GET_CAPS (also a nested buffer)
+    0x2080_0610, // NV2080_CTRL_CMD_I2C_ACCESS
+    0x2080_0806, // NV2080_CTRL_CMD_BIOS_GET_NBSI_OBJ
+    0x2080_2083, // NV2080_CTRL_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_PARAM (message 0x83, ctrl2080perf.h:524-526)
+    0xb06f_0111, // NVB06F_CTRL_CMD_SAVE_ENGINE_CTX_DATA
+    0xb06f_0112, // NVB06F_CTRL_CMD_RESTORE_ENGINE_CTX_DATA
+    // nvdriver's nested buffers
+    0x2080_0802, // NV2080_CTRL_CMD_BIOS_GET_INFO
+    0x2080_1802, // NV2080_CTRL_CMD_BUS_GET_INFO
+];
+
+/// The route of `cmd` on a GSP-client object: CPU-RM's own first, then the pointer deny-lists,
 /// everything else forwarded (after the caller's privilege and size checks).
 pub fn object_control(cmd: u32) -> ObjectControl {
     if CPU_RM_CONTROLS.contains(&cmd) {
         ObjectControl::CpuRm
-    } else if POINTER_CONTROLS.contains(&cmd) {
+    } else if NVP64_CONTROLS_620.binary_search(&cmd).is_ok() || POINTER_CONTROLS.contains(&cmd) {
         ObjectControl::NeverForward
     } else {
         ObjectControl::Forward
