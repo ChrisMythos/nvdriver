@@ -184,6 +184,7 @@ fn channel_alloc_620_offsets_follow_the_compiled_header() {
         userd: mem(0x5_d000_2000, 0x200, 2, 1),
         mthdbuf: mem(0xfe00_0000, 0x6000, 1, 0),
         error_notifier: Some(mem(0xfd00_0000, 0x1000, 1, 0)),
+        error_notifier_ctxdma: false,
         ecc_error_notifier: None,
         privilege: PRIVILEGE_ADMIN,
         process_id: 4242,
@@ -258,6 +259,26 @@ fn channel_alloc_620_offsets_follow_the_compiled_header() {
         rd(&out, c::INTERNAL_FLAGS),
         2 | 1 << 2 | 1 << 4 | 2 << 8 | 1 << 24
     );
+    // a GPU-VA error context (the CeUtils channel's hObjectError): ERROR_NOTIFIER CTXDMA, the same descriptor
+    let ctxdma = ChannelInputs {
+        privilege: PRIVILEGE_KERNEL,
+        error_notifier_ctxdma: true,
+        internal_tsg: Some((0xcaf0_0012, 1)),
+        ..inputs
+    };
+    encode_channel_alloc_620(&mut out, &request, &ctxdma).unwrap();
+    assert_eq!(
+        rd(&out, c::INTERNAL_FLAGS),
+        2 | ERROR_NOTIFIER_CTXDMA << 2 | 1 << 4 | 1 << 8 | 1 << 24
+    );
+    assert_eq!(rd64(&out, c::ERROR_NOTIFIER_MEM), 0xfd00_0000);
+    // without a notifier the flag says nothing: NONE
+    let none = ChannelInputs {
+        error_notifier: None,
+        ..ctxdma
+    };
+    encode_channel_alloc_620(&mut out, &request, &none).unwrap();
+    assert_eq!((rd(&out, c::INTERNAL_FLAGS) >> 2) & 3, ERROR_NOTIFIER_NONE);
     let plain = ChannelInputs {
         privilege: PRIVILEGE_USER,
         ..inputs
@@ -838,6 +859,7 @@ fn r620_object_sequence_over_the_linked_queues() {
         userd: mem(0x3_0000_0000, 0x200, ADDR_FBMEM, 1),
         mthdbuf: buffers[0],
         error_notifier: Some(mem(0x2_0000_0000, 0x1000, ADDR_SYSMEM, 0)),
+        error_notifier_ctxdma: false,
         ecc_error_notifier: None,
         privilege: PRIVILEGE_USER,
         process_id: 4242,

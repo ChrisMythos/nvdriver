@@ -199,6 +199,9 @@ pub const PRIVILEGE_ADMIN: u32 = 1;
 pub const PRIVILEGE_KERNEL: u32 = 2;
 /// `ErrorNotifierType` (g_kernel_channel_nvoc.h:95-111).
 pub const ERROR_NOTIFIER_NONE: u32 = 1;
+/// A GPU-VA error context (`kchannelGetNotifierInfo`: a memory object in `ADDR_VIRTUAL` is taken
+/// through its DMA mapping and typed CTXDMA, kernel_channel.c:1997-2043).
+pub const ERROR_NOTIFIER_CTXDMA: u32 = 2;
 pub const ERROR_NOTIFIER_MEMORY: u32 = 3;
 pub const INTERNAL_TSG_ID_SHIFT: u32 = 8;
 pub const INTERNAL_TSG_ID_VALID: u32 = 1 << 24;
@@ -214,6 +217,11 @@ pub struct ChannelInputs {
     pub userd: MemDescParams,
     pub mthdbuf: MemDescParams,
     pub error_notifier: Option<MemDescParams>,
+    /// The error context is a GPU-VA object (a virtual memory handle mapped onto the notifier
+    /// memory, as stock's CeUtils channel gives `hObjectError`, mem_utils_gm107.c:740-752 and
+    /// 1142): its type is CTXDMA rather than MEMORY (`kchannelGetNotifierInfo`,
+    /// kernel_channel.c:1997-2043; forwarded in internalFlags, :648-650).
+    pub error_notifier_ctxdma: bool,
     pub ecc_error_notifier: Option<MemDescParams>,
     /// [`PRIVILEGE_USER`], [`PRIVILEGE_ADMIN`] or [`PRIVILEGE_KERNEL`].
     pub privilege: u32,
@@ -275,16 +283,14 @@ pub fn encode_channel_alloc_620(
     put_memdesc(out, c::USERD_MEM, &inputs.userd)?;
     put_memdesc(out, c::RAMFC_MEM, &inputs.ramfc)?;
     put_memdesc(out, c::MTHDBUF_MEM, &inputs.mthdbuf)?;
-    let notifier_type = |mem: &Option<MemDescParams>| {
-        if mem.is_some() {
-            ERROR_NOTIFIER_MEMORY
-        } else {
-            ERROR_NOTIFIER_NONE
-        }
+    let notifier_type = |mem: &Option<MemDescParams>, ctxdma: bool| match (mem, ctxdma) {
+        (None, _) => ERROR_NOTIFIER_NONE,
+        (Some(_), true) => ERROR_NOTIFIER_CTXDMA,
+        (Some(_), false) => ERROR_NOTIFIER_MEMORY,
     };
     let mut internal = (inputs.privilege & 3)
-        | notifier_type(&inputs.error_notifier) << 2
-        | notifier_type(&inputs.ecc_error_notifier) << 4;
+        | notifier_type(&inputs.error_notifier, inputs.error_notifier_ctxdma) << 2
+        | notifier_type(&inputs.ecc_error_notifier, false) << 4;
     if let Some((handle, tsg_id)) = inputs.internal_tsg {
         if tsg_id > 0xffff {
             return Err(Error::BadLayout);

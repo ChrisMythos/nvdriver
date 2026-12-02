@@ -1903,6 +1903,7 @@ pub(crate) fn channel_alloc_620(
             cache_attrib: 0,
         },
         error_notifier: err.map(|(m, _)| m),
+        error_notifier_ctxdma: false,
         ecc_error_notifier: ecc.map(|(m, _)| m),
         privilege: if admin {
             objabi::PRIVILEGE_ADMIN
@@ -2660,6 +2661,7 @@ fn golden_run_620(
                 cache_attrib: 0,
             },
             error_notifier: None,
+            error_notifier_ctxdma: false,
             ecc_error_notifier: None,
             privilege: objabi::PRIVILEGE_KERNEL,
             process_id: unsafe { nv_rs_os_tgid() },
