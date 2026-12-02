@@ -61,6 +61,10 @@ const INTERNAL_PAGES: usize = (INTERNAL_BYTES >> 12) as usize;
 /// `gsp_client::SPLIT_VAS_SERVER_RM_MANAGED_VA_SIZE`).
 pub(crate) const SPLIT_VAS_START: u64 = client::SPLIT_VAS_SERVER_RM_MANAGED_VA_START;
 
+/// The directories [`Ga10xMem::vas_server_pdes`] builds for one kernel-managed VA space: PD3, PD2, PD1 and PD0, one
+/// 4 KiB page each, allocated as one block from the root.
+pub(crate) const SERVER_PDE_TABLES: u64 = 4 << 12;
+
 /// MMU v2 PDE to video memory: address 53:8 = pa >> 12 (pa >> 4), aperture 2:1 = 1.
 pub(crate) const fn pde_vid(pa: u64) -> u64 {
     (pa >> 4) | 0x2
@@ -684,7 +688,9 @@ impl Ga10xMem {
     /// The page directories of a new kernel-managed VA space down to the PD0 that covers GSP-RM's reserved range,
     /// and `NV90F1_CTRL_VASPACE_COPY_SERVER_RESERVED_PDES_PARAMS` (0xb8 bytes) for them: levels PD3 0x20 bytes
     /// (shift 47), PD2 / PD1 / PD0 0x1000 bytes (38 / 29 / 21), video memory, 2 MiB pages, as NVIDIA's kernel side
-    /// sent them on this card. `pd[0]` is the root.
+    /// sent them on this card. `pd[0]` is the root. The four are one [`SERVER_PDE_TABLES`] block from the root
+    /// (`pd[i] = pd[0] + i * 0x1000`), so a space that nothing else extends goes back with one free of the root
+    /// and no read of its entries (`ga10x_objects::vas_release`). On an error nothing is left.
     #[inline(never)]
     pub fn vas_server_pdes(&mut self, params: &mut [u8], pd: &mut [u64; 4]) -> Result<(), i32> {
         const SHIFT: [u32; 4] = [47, 38, 29, 21];
@@ -693,16 +699,9 @@ impl Ga10xMem {
         if params.len() < 0xb8 {
             return Err(EINVAL);
         }
-        for i in 0..4 {
-            match self.alloc(0x1000, 0x1000) {
-                Some(p) => pd[i] = p,
-                None => {
-                    for &p in pd[..i].iter() {
-                        self.free(p, 0x1000);
-                    }
-                    return Err(ENOMEM);
-                }
-            }
+        let root = self.alloc(SERVER_PDE_TABLES, 0x1000).ok_or(ENOMEM)?;
+        for (i, p) in pd.iter_mut().enumerate() {
+            *p = root + ((i as u64) << 12);
         }
         // PD3[48:47] -> PD2, PD2[46:38] -> PD1, PD1[37:29] -> PD0 (PD0's entries are GSP-RM's)
         for i in 0..3 {
@@ -715,12 +714,17 @@ impl Ga10xMem {
             aperture: client::GMMU_APERTURE_VIDEO,
             page_shift: SHIFT[i] as u8,
         };
-        client::encode_copy_server_reserved_pdes(
+        let r = client::encode_copy_server_reserved_pdes(
             params,
             va,
             &[level(0), level(1), level(2), level(3)],
-        )
-        .map_err(|_| EINVAL)
+        );
+        if r.is_err() {
+            // nobody got the addresses
+            self.free(root, SERVER_PDE_TABLES);
+            return Err(EINVAL);
+        }
+        Ok(())
     }
 
     /// The child table an MMU v2 directory entry points to, made (zeroed, from the kernel-side area) when absent.

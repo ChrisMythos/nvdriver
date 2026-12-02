@@ -149,12 +149,24 @@ struct Share {
     id: u32,
 }
 
+/// A kernel-managed VA space: its directories are the [`crate::ga10x_mem::SERVER_PDE_TABLES`] block at `root`
+/// (`Ga10xMem::vas_server_pdes`). `walk`: tables were added below them (the golden context's mappings, `map4k_range`),
+/// so its release walks the tree ([`free_tree`]); otherwise the block goes without a read.
 #[derive(Clone, Copy)]
 struct Vas {
     client: u32,
     handle: u32,
     root: u64,
+    walk: bool,
 }
+
+/// An empty VA-space slot.
+const VAS_FREE: Vas = Vas {
+    client: 0,
+    handle: 0,
+    root: 0,
+    walk: false,
+};
 
 /// The kernel-side object tables of one GA10x GPU. Valid all-zero.
 pub(crate) struct Objects {
@@ -366,20 +378,32 @@ pub(crate) fn vas_kernel_side(
     let st = match g.rm_control(client, object, 0x90f1_0106, &mut p.get()[..0xb8]) {
         Ok(st) => st,
         Err(e) => {
-            free_tree(g, pd[0], 0);
+            free_server_pde_tables(g, pd[0]);
             return Err(e);
         }
     };
     if st != 0 {
-        free_tree(g, pd[0], 0);
+        free_server_pde_tables(g, pd[0]);
         return Ok((st, 0));
     }
     g.objs.vas[slot] = Vas {
         client,
         handle: object,
         root: pd[0],
+        walk: false,
     };
     Ok((0, pd[0]))
+}
+
+/// The golden context's VA space (`vas_kernel_side`) is about to get its mappings (`map4k_range` adds tables below
+/// its directories): its release walks the tree from now on, on every path (`golden_release`, `release_all`,
+/// `client_free`).
+fn vas_mark_walk(g: &mut Ga10xGpu, client: u32, object: u32) {
+    for v in g.objs.vas.iter_mut() {
+        if v.handle == object && v.client == client {
+            v.walk = true;
+        }
+    }
 }
 
 /// A kernel-managed VA space whose directories `vas_server_pdes` built and GSP-RM accepted outside
@@ -394,13 +418,23 @@ pub(crate) fn record_kernel_vas(g: &mut Ga10xGpu, client: u32, object: u32, root
         client,
         handle: object,
         root,
+        walk: false,
     };
     true
 }
 
 /// Directories `vas_server_pdes` built for a VA space GSP-RM refused them for: freed.
 pub(crate) fn drop_kernel_vas_tables(g: &mut Ga10xGpu, root: u64) {
-    free_tree(g, root, 0);
+    free_server_pde_tables(g, root);
+}
+
+/// The directory block `vas_server_pdes` allocated at `root` goes back without a read of its entries: only that
+/// function wrote them (PD3 -> PD2 -> PD1 -> PD0; PD0's entries are GSP-RM's own tables), so they hold nothing else of
+/// the kernel side. As stock releases GSP-RM's reserved range from its walker state, never reading the tables back
+/// (`_gvaspaceReleaseVaForServerRm` -> `mmuWalkReleaseEntries`, gpu_vaspace.c:787-807 and :856;
+/// mmu_walk_reserve.c:172-206).
+fn free_server_pde_tables(g: &mut Ga10xGpu, root: u64) {
+    g.mem.free(root, crate::ga10x_mem::SERVER_PDE_TABLES);
 }
 
 /// Frees a kernel-managed space's tables: every directory and page table reached from `table` that is in the
@@ -435,15 +469,17 @@ fn free_tree(g: &mut Ga10xGpu, table: u64, level: u32) {
     }
     g.mem.free(table, 0x1000);
 }
+/// VA space `i` goes, once GSP-RM confirmed its free: a space the golden context mapped into is walked
+/// ([`free_tree`]); every other one has only its directory block ([`free_server_pde_tables`]).
 #[inline(never)]
 fn vas_release(g: &mut Ga10xGpu, i: usize) {
-    let root = g.objs.vas[i].root;
-    g.objs.vas[i] = Vas {
-        client: 0,
-        handle: 0,
-        root: 0,
-    };
-    free_tree(g, root, 0);
+    let Vas { root, walk, .. } = g.objs.vas[i];
+    g.objs.vas[i] = VAS_FREE;
+    if walk {
+        free_tree(g, root, 0);
+    } else {
+        free_server_pde_tables(g, root);
+    }
 }
 
 // ---- channel groups, context shares, channels ----
@@ -1000,6 +1036,7 @@ fn golden_run(
     if st != 0 {
         return fail(g, b"golden: VA space directories (status)\0", st);
     }
+    vas_mark_walk(g, GOLD_CLIENT, GOLD_VAS);
     // the buffers at their VAs, 4 KiB pages in the space's tables
     for i in 0..9 {
         if gva[i] == 0 {
@@ -2442,6 +2479,7 @@ fn golden_run_620(
     if st != 0 {
         return fail(g, b"R620 golden: VA space directories (status)\0", st);
     }
+    vas_mark_walk(g, GOLD_CLIENT, GOLD_VAS);
     // the buffers one after another above GSP-RM's range, each at its alignment (64 KiB at least); the priv access
     // map is promoted unmapped, as NVIDIA's kernel side sent it on GA102
     const IDS: [u16; 9] = [buffer_id::MAIN, buffer_id::PATCH, 3, 4, 5, 6, 9, 10, 11];
