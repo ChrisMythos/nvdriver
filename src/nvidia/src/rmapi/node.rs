@@ -234,18 +234,32 @@ fn set_word(bytes: &mut [u8], offset: usize, value: u32) {
 /// Offset of the NV status in the escape block, by escape and block size.
 pub fn status_offset(escape: u32, size: usize) -> Option<usize> {
     match (escape, size) {
+        (escape::RM_ALLOC_MEMORY, 0x38) => Some(40),
+        (escape::RM_ALLOC_OBJECT, 0x14) => Some(0x10),
         (escape::RM_FREE, 0x10) => Some(12),
         (escape::RM_CONTROL, 0x20) => Some(28),
         (escape::RM_ALLOC, 0x20) => Some(28),
         (escape::RM_ALLOC, 0x30) => Some(40),
+        (escape::RM_CONFIG_GET, 0x14) => Some(0x10),
+        (escape::RM_CONFIG_SET, 0x18) => Some(0x14),
         (escape::RM_DUP_OBJECT, 0x1c) => Some(24),
         (escape::RM_SHARE, 0x18) => Some(20),
-        (escape::RM_ALLOC_MEMORY, 0x38) => Some(40),
+        (escape::RM_CONFIG_GET_EX, 0x20) => Some(0x18),
+        (escape::RM_CONFIG_SET_EX, 0x20) => Some(0x18),
+        (escape::RM_I2C_ACCESS, 0x20) => Some(0x18),
+        (escape::RM_IDLE_CHANNELS, 0x38) => Some(0x30),
+        (escape::RM_VID_HEAP_CONTROL, 0xb8) => Some(0x14),
+        (escape::RM_ACCESS_REGISTRY, 0x48) => Some(0x40),
         (escape::RM_MAP_MEMORY, 0x38) => Some(40),
         (escape::RM_UNMAP_MEMORY, 0x20) => Some(24),
+        (escape::RM_GET_EVENT_DATA, 0x10) => Some(0x0c),
+        (escape::RM_ALLOC_CONTEXT_DMA2, 0x38) => Some(0x30),
         (0x57, 0x40) => Some(0x38),
         (0x58, 0x30) => Some(0x28),
+        (escape::RM_BIND_CONTEXT_DMA, 0x10) => Some(0x0c),
         (escape::RM_UPDATE_DEVICE_MAPPING_INFO, 0x28) => Some(32),
+        (escape::LOCKLESS_DIAGNOSTIC, 0x3c34) => Some(0x04),
+        (escape::STATUS_CODE, 0xc) => Some(8),
         _ => None,
     }
 }
@@ -289,6 +303,61 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             cache: ControlCache::new(),
             memblock_size: 0,
             exports: ExportFdTable::new(),
+        }
+    }
+
+    /// Resolves the target `gpu_id` for a GPU-scoped RM escape (`0x29`/`0x2a`/`0x2b`/`0x34`/`0x57`)
+    /// so mixed Pre-GSP (e.g. GV100) + GSP-RM (e.g. Blackwell) hosts only forward escapes
+    /// belonging to a GPU with an active GSP-RM session (#127).
+    pub fn escape_target_gpu_id(&self, escape: u32, top: &[u8], params: &[u8]) -> Option<u32> {
+        if top.len() < 12 {
+            return None;
+        }
+        let client = word(top, 0);
+        match escape {
+            // NV_ESC_RM_ALLOC (0x2b): [0]=hRoot, [4]=hParent, [8]=hObjectNew, [12]=hClass.
+            0x2b if top.len() >= 16 => {
+                let parent = word(top, 4);
+                let class = word(top, 12);
+                if class == 0x80 && params.len() >= 4 {
+                    let instance = word(params, 0);
+                    return self
+                        .gpus
+                        .gpu_id_of_instance(instance)
+                        .or_else(|| self.gpus.gpu_id_of_minor(instance));
+                }
+                self.classes.find(client, parent).map(|e| e.gpu_id)
+            }
+            // NV_ESC_RM_FREE (0x29): [0]=hRoot, [4]=hParent, [8]=hObjectOld.
+            0x29 => {
+                let obj = word(top, 8);
+                let parent = word(top, 4);
+                self.classes
+                    .find(client, obj)
+                    .or_else(|| self.classes.find(client, parent))
+                    .map(|e| e.gpu_id)
+            }
+            // NV_ESC_RM_CONTROL (0x2a): [0]=hClient, [4]=hObject.
+            0x2a => {
+                let obj = word(top, 4);
+                self.classes.find(client, obj).map(|e| e.gpu_id)
+            }
+            // NV_ESC_RM_DUP_OBJECT (0x34): [0]=hClient, [4]=hParent, [12]=hClientSrc, [16]=hObjectSrc.
+            0x34 if top.len() >= 20 => {
+                let parent = word(top, 4);
+                let src_client = word(top, 12);
+                let src_obj = word(top, 16);
+                self.classes
+                    .find(client, parent)
+                    .or_else(|| self.classes.find(src_client, src_obj))
+                    .map(|e| e.gpu_id)
+            }
+            // NV_ESC_RM_MAP_MEMORY_DMA (0x57): [0]=hClient, [4]=hDevice.
+            0x57 => {
+                let dev = word(top, 4);
+                self.classes.find(client, dev).map(|e| e.gpu_id)
+            }
+            _ => None,
         }
     }
 
@@ -583,6 +652,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 Some(object) => object,
                 None => return status::INVALID_STATE,
             },
+            // Maxwell (`0xb06f`) / Pascal (`0xc06f`) pre-Volta CUDA maps the channel handle
+            // directly via NV_ESC_RM_MAP_MEMORY to get its BAR1 USERD doorbell page.
+            Kind::Channel => match self.classes.channels.channel_userd(client, handle) {
+                Some((gpu, userd)) if userd != 0 => memory::Object {
+                    client,
+                    handle,
+                    gpu,
+                    size: 0x1000,
+                    backing: Backing::Video {
+                        offset: userd & !0x1ff,
+                        bytes: 0x1000,
+                        page: 0x1000,
+                        pte_kind: 0,
+                    },
+                    p2p: 0,
+                    duped: false,
+                },
+                _ => return status::NOT_SUPPORTED,
+            },
             Kind::Device | Kind::Subdevice => return status::INVALID_OBJECT_PARENT,
             // A class without a CPU mapping.
             _ => return status::NOT_SUPPORTED,
@@ -630,7 +718,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 };
                 let result = os.add_context(&MappingContext {
                     descriptor,
-                    protection: 3,
+                    protection: memory::map_protection(flags),
                     pages,
                     page_index,
                     address,
@@ -1214,6 +1302,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }
                 result
             }
+            // NV_ESC_STATUS_CODE (0xd1): the 12-byte block is its own request and reply
+            // — domain/bus/slot at 0/4/5, the adapter state word at 8. The original
+            // answers a PCI-address miss at the rm_ioctl level (`nv_get_adapter_state`
+            // -> 0x1f, block untouched; oracle record), and the state word reads
+            // NV_ERR_INVALID_STATE until the device node opens and NV_OK after it
+            // (stock 580.159 recording: 0x40 before the open of /dev/nvidia0, 0x0
+            // after — reports/vfio-guest-0000_29_00_0-stock.log).
+            escape::STATUS_CODE => {
+                let domain = word(top, 0);
+                let Some(gpu) = self.gpus.find_by_pci(domain, top[4], top[5]) else {
+                    return EINVAL;
+                };
+                if gpu.attached.is_some() {
+                    status::OK
+                } else {
+                    status::INVALID_STATE
+                }
+            }
             escape::RM_DUP_OBJECT => self.dup_object(caller, top),
             escape::RM_SHARE => self.share_object(caller, top),
             escape::RM_MAP_MEMORY => self.map_memory(os, caller, top),
@@ -1228,6 +1334,135 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if matches!(word(top, 12), memory::CLASS_SYSTEM | memory::CLASS_VIDEO) =>
             {
                 self.alloc_legacy_memory(os, engine, caller, top)
+            }
+            escape::RM_ALLOC_MEMORY => status::INVALID_CLASS,
+            // 0x28 NV_ESC_RM_ALLOC_OBJECT (`_nv000637rm`): NVOS05_PARAMETERS { hRoot, hParent, hNew, hClass, status }.
+            escape::RM_ALLOC_OBJECT => {
+                let mut req = Alloc {
+                    root: word(top, 0),
+                    parent: word(top, 4),
+                    new: word(top, 8),
+                    class: word(top, 12),
+                    flags: 0,
+                };
+                let mut bound = Bound {
+                    classes: &mut self.classes,
+                    gpus: &mut self.gpus,
+                    os,
+                    engine,
+                    nested: &mut [],
+                };
+                let rc = self
+                    .server
+                    .alloc(caller, &mut req, false, &mut [], &mut bound);
+                set_word(top, 8, req.new);
+                rc
+            }
+            // 0x4a NV_ESC_RM_VID_HEAP_CONTROL (`_nv000669rm` -> `_nv000749rm`): NVOS32_PARAMETERS (0xb8 B, status at +0x14).
+            escape::RM_VID_HEAP_CONTROL => {
+                let h_root = word(top, 0);
+                let h_parent = word(top, 4);
+                let func = word(top, 8);
+                if self.server.client_owner(h_root) != Some(caller.owner) {
+                    status::INVALID_CLIENT
+                } else {
+                    match func {
+                        // NVOS32_FUNCTION_FREE (3): hMemory at +0x24.
+                        3 => {
+                            let h_mem = word(top, 0x24);
+                            let mut bound = Bound {
+                                classes: &mut self.classes,
+                                gpus: &mut self.gpus,
+                                os,
+                                engine,
+                                nested: &mut [],
+                            };
+                            self.server.free(caller, h_root, h_mem, &mut bound).status
+                        }
+                        // NVOS32_FUNCTION_INFO (5): query VRAM heap size/free/largestFree.
+                        5 => {
+                            if let Some(dev) = self.classes.find(h_root, h_parent) {
+                                let res = if let Some(v) =
+                                    self.gpus.facts_mut(dev.gpu_id).and_then(|f| f.video)
+                                {
+                                    let tot = if v.base <= v.last {
+                                        v.last.saturating_sub(v.base).saturating_add(1)
+                                    } else {
+                                        0
+                                    };
+                                    let region = super::memory::Extent {
+                                        base: v.base,
+                                        last: v.last,
+                                    };
+                                    self.classes
+                                        .memory
+                                        .video_heap_stats(dev.gpu_id, region)
+                                        .map(|(used, largest_free)| {
+                                            (tot, tot.saturating_sub(used), largest_free)
+                                        })
+                                } else {
+                                    Ok((0, 0, 0))
+                                };
+                                match res {
+                                    Ok((total, free, largest_free)) => {
+                                        // NVOS32_PARAMETERS.data.Info: attr(+0x20), offset(+0x28), size(+0x30),
+                                        // free(+0x38), total(+0x40).
+                                        top[0x30..0x38]
+                                            .copy_from_slice(&largest_free.to_le_bytes());
+                                        top[0x38..0x40].copy_from_slice(&free.to_le_bytes());
+                                        top[0x40..0x48].copy_from_slice(&total.to_le_bytes());
+                                        status::OK
+                                    }
+                                    Err(st) => st,
+                                }
+                            } else {
+                                status::INVALID_OBJECT_PARENT
+                            }
+                        }
+                        _ => status::NOT_SUPPORTED,
+                    }
+                }
+            }
+            // 0x4d NV_ESC_RM_ACCESS_REGISTRY (`_nv054151rm`): NVOS38_PARAMETERS (0x48 B, status at +0x40).
+            escape::RM_ACCESS_REGISTRY => {
+                let h_client = word(top, 0);
+                if self.server.client_owner(h_client) != Some(caller.owner) {
+                    status::INVALID_CLIENT
+                } else {
+                    status::OBJECT_NOT_FOUND
+                }
+            }
+            // 0x41 NV_ESC_RM_IDLE_CHANNELS (`_nv000657rm`): NVOS30_PARAMETERS (0x38 B, status at +0x30).
+            escape::RM_IDLE_CHANNELS => {
+                let h_client = word(top, 0);
+                if self.server.client_owner(h_client) != Some(caller.owner) {
+                    status::INVALID_CLIENT
+                } else {
+                    status::OK
+                }
+            }
+            // Legacy config / I2C / context-DMA escapes (`_nv000638rm`..`_nv000656rm`, `_nv000644rm`, `_nv000649rm`).
+            escape::RM_CONFIG_GET
+            | escape::RM_CONFIG_SET
+            | escape::RM_CONFIG_GET_EX
+            | escape::RM_CONFIG_SET_EX
+            | escape::RM_I2C_ACCESS
+            | escape::RM_ALLOC_CONTEXT_DMA2
+            | escape::RM_BIND_CONTEXT_DMA => {
+                let h_client = word(top, 0);
+                if self.server.client_owner(h_client) != Some(caller.owner) {
+                    status::INVALID_CLIENT
+                } else {
+                    status::NOT_SUPPORTED
+                }
+            }
+            // 0x5f NV_ESC_RM_LOCKLESS_DIAGNOSTIC (0x3c34 B, status at +0x04): admin-only.
+            escape::LOCKLESS_DIAGNOSTIC => {
+                if !caller.admin {
+                    status::INSUFFICIENT_PERMISSIONS
+                } else {
+                    status::NOT_SUPPORTED
+                }
             }
             _ => return EOPNOTSUPP,
         };
@@ -1385,6 +1620,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             return status::INSUFFICIENT_RESOURCES;
         };
+        if let Some(mem_obj) = mem {
+            if !self.classes.memory.pin_export(mem_obj.gpu, mem_obj.backing) {
+                return status::INSUFFICIENT_RESOURCES;
+            }
+        }
+        if let Some(old_exp) = self.exports.slots[slot_idx].take() {
+            if let Some(old_mem) = old_exp.mem {
+                self.classes
+                    .memory
+                    .unpin_export(old_mem.gpu, old_mem.backing);
+            }
+        }
         self.exports.slots[slot_idx] = Some(ExportedObject {
             fd_owner,
             index,
@@ -1692,6 +1939,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         self.classes.events.purge_file(owner);
+        // Unpin any exported memory backings held by this closing FD owner; release any
+        // orphaned backing whose source handle was already freed before import.
+        for slot in self.exports.slots.iter_mut() {
+            if slot.is_some_and(|s| s.fd_owner == owner) {
+                if let Some(exp) = slot.take() {
+                    if let Some(mem) = exp.mem {
+                        self.classes.memory.unpin_export(mem.gpu, mem.backing);
+                        if !self.classes.memory.has_backing_ref(mem.gpu, mem.backing) {
+                            memory::release(&mem, os);
+                        }
+                    }
+                }
+            }
+        }
         self.exports.purge_owner(owner);
         let mut bound = Bound {
             classes: &mut self.classes,
@@ -1724,12 +1985,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// Whether the GPU's attach-time registers (`class_db::REGISTERS`) are still to be
-    /// read: a GV100 whose display fuse this driver has not read yet.
+    /// read: any pre-GSP GPU (Maxwell, Pascal, Volta) whose display fuse has not been read yet.
     pub fn gpu_needs_attach_registers(&mut self, minor: u32) -> bool {
         self.gpus
             .gpu_id_of_minor(minor)
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
-            .is_some_and(|facts| facts.is_gv100() && facts.display_fuse.is_none())
+            .is_some_and(|facts| facts.is_pre_gsp() && facts.display_fuse.is_none())
     }
 
     /// The values the adapter read from [`ATTACH_REGISTERS`], in that order.
@@ -1758,7 +2019,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         facts.gr_fs = Some(crate::rmapi::gpu::GrFloorsweeping::from_registers(
             &fs_words,
         ));
-        facts.ecc_enabled = (values[22] & 1) != 0;
+        facts.ecc_enabled = (values[22] >> 20) != 0xbad && (values[22] & 1) != 0;
         let mut active_nvlink_mask = 0u32;
         for (link, &val) in values[23..29].iter().enumerate() {
             if (val >> 20) != 0xbad && (val & 0xff) == 3 {
@@ -1766,9 +2027,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         facts.active_nvlink_mask = active_nvlink_mask;
+        // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         let tsense = values[29];
-        if (tsense >> 20) != 0xbad {
-            let c = crate::gpu::thermal_power::NvTemp::from_tsense_raw(tsense).whole_celsius();
+        if (tsense >> 20) != 0xbad && tsense != u32::MAX {
+            let c = (tsense & 0x1ff) as i32;
             if (1..=125).contains(&c) {
                 facts.temp_celsius = c;
             }

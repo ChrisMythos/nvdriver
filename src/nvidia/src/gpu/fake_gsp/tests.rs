@@ -462,11 +462,11 @@ fn legacy_ring_send_recv_wraps_and_validates_checksum_and_sequence() {
             &legacy_rpc(func::GSP_RM_CONTROL, seq, &payload),
             &payload,
         );
-        let (rseq, rpc, len) = recv_rpc(&mut gsp, &mut idx, 0, &msgq, &mut scratch)
+        let (rseq, rpc, len) = recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
             .unwrap()
             .unwrap();
         assert_eq!((rseq, rpc.sequence, len), (seq, seq, payload.len()));
-        assert!(recv_rpc(&mut gsp, &mut idx, 0, &msgq, &mut scratch)
+        assert!(recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch)
             .unwrap()
             .is_none());
     }
@@ -488,7 +488,7 @@ fn legacy_ring_bad_checksum_is_rejected_without_consuming() {
     frame[0x34] ^= 0x10;
     gsp.write_raw(&mut msgq, &frame[..total]);
     assert_eq!(
-        recv_rpc(&mut gsp, &mut idx, 0, &msgq, &mut scratch).unwrap_err(),
+        recv_rpc(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch).unwrap_err(),
         NvStatus(0x2f)
     );
     assert_eq!(gsp.msg_tail, 0);
@@ -591,7 +591,7 @@ fn legacy_fragmented_send_and_reassembled_reply_with_faults() {
         &mut gsp,
         &mut idx,
         0,
-        &msgq,
+        &mut msgq,
         &mut scratch,
         func::GSP_RM_CONTROL,
         100,
@@ -617,7 +617,7 @@ fn legacy_fragmented_send_and_reassembled_reply_with_faults() {
             &mut gsp,
             &mut idx,
             0,
-            &msgq,
+            &mut msgq,
             &mut scratch,
             func::GSP_RM_CONTROL,
             100,
@@ -636,7 +636,7 @@ fn legacy_fragmented_send_and_reassembled_reply_with_faults() {
             &mut gsp,
             &mut idx,
             0,
-            &msgq,
+            &mut msgq,
             &mut scratch,
             func::GSP_RM_CONTROL,
             100,
@@ -656,7 +656,7 @@ fn legacy_init_done_wait_times_out_and_reports_failure() {
     let mut gsp = LegacyGsp::new(PAGES);
     let mut idx = RingIndices::new(PAGES);
     assert_eq!(
-        wait_for_rm_init_done(&mut gsp, &mut idx, 0, &msgq, &mut scratch, 8).unwrap_err(),
+        wait_for_rm_init_done(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch, 8).unwrap_err(),
         NV_ERR_TIMEOUT
     );
 
@@ -664,7 +664,7 @@ fn legacy_init_done_wait_times_out_and_reports_failure() {
     let mut idx = RingIndices::new(PAGES);
     let hdr = legacy_rpc(event::GSP_INIT_DONE, 0, &[0; 8]);
     gsp.reply(&mut msgq, 0, &hdr, &[0; 8]);
-    wait_for_rm_init_done(&mut gsp, &mut idx, 0, &msgq, &mut scratch, 8).unwrap();
+    wait_for_rm_init_done(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch, 8).unwrap();
 
     let mut gsp = LegacyGsp::new(PAGES);
     let mut idx = RingIndices::new(PAGES);
@@ -674,7 +674,7 @@ fn legacy_init_done_wait_times_out_and_reports_failure() {
     };
     gsp.reply(&mut msgq, 0, &hdr, &[0; 8]);
     assert_eq!(
-        wait_for_rm_init_done(&mut gsp, &mut idx, 0, &msgq, &mut scratch, 8).unwrap_err(),
+        wait_for_rm_init_done(&mut gsp, &mut idx, 0, &mut msgq, &mut scratch, 8).unwrap_err(),
         NvStatus(0x57)
     );
 }

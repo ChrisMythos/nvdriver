@@ -176,36 +176,15 @@ pub fn gpu_oem_board_info_from_inforom(
 }
 
 /// 0x2080013f `_nv057831rm` (`NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO`, 136 bytes).
+/// Returns `NOT_SUPPORTED` when no live InfoROM OBD object is available instead of
+/// fabricating a single-board V100-SXM2 serial number (`0322718017841`).
 #[inline(never)]
 pub fn gpu_oem_board_info(params: &mut [u8]) -> NvStatus {
     if params.len() < 136 {
         return status::INVALID_PARAM_STRUCT;
     }
     zero_slice(params);
-    // GV100-SXM2-32GB InfoROM OBD board info layout (verified against 580.178.04).
-    const WORDS: [(usize, u32); 19] = [
-        (0x00, 0x2018_0702), // buildDate
-        (0x04, 0x6c73_6554), // "Tesl"
-        (0x08, 0x3156_2061), // "a V1"
-        (0x0c, 0x532d_3030), // "00-S"
-        (0x10, 0x2d32_4d58), // "XM2-"
-        (0x14, 0x4247_3233), // "32GB"
-        (0x1c, 0x3232_3330), // serial "0322"
-        (0x20, 0x3038_3137), // "7180"
-        (0x24, 0x3438_3731), // "1784"
-        (0x28, 0x0000_0031), // "1\0"
-        (0x44, 0x3900_0000), // boardPartNum: "9"
-        (0x48, 0x322d_3030), // "00-2"
-        (0x4c, 0x3330_3547), // "G503"
-        (0x50, 0x3130_302d), // "-001"
-        (0x54, 0x3030_2d30), // "0-00"
-        (0x58, 0x4100_0030), // "0\0\0A"
-        (0x5c, 0x3650_3230), // project/SKU
-        (0x60, 0x322d_3939),
-        (0x64, 0x3330_3547),
-    ];
-    apply_words(params, &WORDS);
-    status::OK
+    status::NOT_SUPPORTED
 }
 
 /// 0x208001a4 `_nv057788rm` -> `_nv030456rm` (`NV2080_CTRL_CMD_GPU_GET_ID_INFO` /
@@ -244,24 +223,19 @@ pub fn gpu_inforom_image_version_from_inforom(
             return status::OK;
         }
     }
-    gpu_inforom_image_version(params)
+    zero_slice(params);
+    status::NOT_SUPPORTED
 }
 
 /// 0x20800156 `_nv057818rm` -> `_nv037086rm` (`NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION`,
-/// 16 bytes): `"G503.0203.00.04\0"`.
+/// 16 bytes): returns `NOT_SUPPORTED` when no live InfoROM `IMG` object was read.
 #[inline(never)]
 pub fn gpu_inforom_image_version(params: &mut [u8]) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
-    const WORDS: [(usize, u32); 4] = [
-        (0x00, 0x3330_3547), // "G503"
-        (0x04, 0x3032_302e), // ".020"
-        (0x08, 0x3030_2e33), // "3.00"
-        (0x0c, 0x0034_302e), // ".04\0"
-    ];
-    apply_words(params, &WORDS);
-    status::OK
+    zero_slice(params);
+    status::NOT_SUPPORTED
 }
 
 /// 0x2080014b `_nv057819rm` -> `_nv037095rm` (`NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION`,
@@ -299,6 +273,17 @@ pub fn gpu_query_ecc_configuration(ecc_enabled: bool, params: &mut [u8]) -> NvSt
 /// 0x2080b400 (`NV2080_CTRL_CMD_ECC_GET_AGGREGATE_ERROR_COUNTS`, 1440 bytes).
 #[inline(never)]
 pub fn ecc_aggregate_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
+    ecc_aggregate_error_counts_with_dram(ecc_enabled, 0, 0, params)
+}
+
+/// 0x2080b400 with live BAR0 FBPA DRAM SBE/DBE aggregate counts.
+#[inline(never)]
+pub fn ecc_aggregate_error_counts_with_dram(
+    ecc_enabled: bool,
+    dram_sbe: u64,
+    dram_dbe: u64,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 1440 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -313,6 +298,14 @@ pub fn ecc_aggregate_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvSta
             (0x168, 0x1),
         ];
         apply_words(params, &WORDS);
+        put(params, 0x008, dram_sbe as u32);
+        put(params, 0x00c, (dram_sbe >> 32) as u32);
+        put(params, 0x010, dram_dbe as u32);
+        put(params, 0x014, (dram_dbe >> 32) as u32);
+        put(params, 0x018, dram_sbe as u32);
+        put(params, 0x01c, (dram_sbe >> 32) as u32);
+        put(params, 0x020, dram_dbe as u32);
+        put(params, 0x024, (dram_dbe >> 32) as u32);
     }
     status::OK
 }
@@ -320,6 +313,17 @@ pub fn ecc_aggregate_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvSta
 /// 0x2080b402 (`NV2080_CTRL_CMD_ECC_GET_DETAILED_ERROR_COUNTS`, 56 bytes).
 #[inline(never)]
 pub fn ecc_detailed_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
+    ecc_detailed_error_counts_with_dram(ecc_enabled, &[0; 16], &[0; 16], params)
+}
+
+/// 0x2080b402 with live per-partition BAR0 FBPA DRAM SBE/DBE counts.
+#[inline(never)]
+pub fn ecc_detailed_error_counts_with_dram(
+    ecc_enabled: bool,
+    per_fbpa_sbe: &[u16; 16],
+    per_fbpa_dbe: &[u16; 16],
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 56 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -332,6 +336,47 @@ pub fn ecc_detailed_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStat
     put(params, 8, subloc);
     if ecc_enabled {
         put(params, 0x10, 0x3);
+        if unit == 0 && (loc as usize) < per_fbpa_sbe.len() {
+            let sbe = u32::from(per_fbpa_sbe[loc as usize]);
+            let dbe = u32::from(per_fbpa_dbe[loc as usize]);
+            put(params, 0x18, sbe);
+            put(params, 0x20, dbe);
+            put(params, 0x28, sbe);
+            put(params, 0x30, dbe);
+        }
+    }
+    status::OK
+}
+
+/// 0xc3e10101 `_nv029277rm` (`NVC3E1_CTRL_CMD_FB_GET_ECC_COUNTS`, 1552 = 0x610 bytes).
+/// Exact 580.178.04 layout: zeroes all 1552 bytes, sets header `sliceCount=4`,
+/// `subPartitionCount=2`, `partitionCount=16`, and populates DRAM entries at
+/// `(5 + partition * 6 + subpartition) * 16` (`{ u64 corrected, u64 uncorrected }`).
+#[inline(never)]
+pub fn fb_ecc_get_errors_with_dram(
+    ecc_enabled: bool,
+    per_fbpa_sbe: &[u16; 16],
+    per_fbpa_dbe: &[u16; 16],
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 0x610 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    zero_slice(params);
+    put(params, 0x00, 4); // sliceCount
+    put(params, 0x04, 2); // subPartitionCount
+    put(params, 0x08, 16); // partitionCount
+    put(params, 0x0c, 0); // flags
+    if ecc_enabled {
+        let mut part = 0usize;
+        while part < 16 {
+            let off = (5 + part * 6) * 16;
+            if off + 16 <= params.len() {
+                put(params, off, u32::from(per_fbpa_sbe[part]));
+                put(params, off + 8, u32::from(per_fbpa_dbe[part]));
+            }
+            part += 1;
+        }
     }
     status::OK
 }
@@ -815,6 +860,9 @@ pub fn pmgr_pwr_monitor_status_with_mw(power_mw: u32, params: &mut [u8]) -> NvSt
         (0xe38, 0x455),
     ];
     apply_words(params, &WORDS);
+    if power_mw == 0 {
+        return status::NOT_SUPPORTED;
+    }
     let mw = power_mw.clamp(25_000, 300_000);
     put(params, 0x008, mw);
     put(params, 0x010, mw);
@@ -828,31 +876,82 @@ pub fn pmgr_pwr_monitor_status(params: &mut [u8]) -> NvStatus {
     pmgr_pwr_monitor_status_with_mw(39_500, params)
 }
 
-/// 0x2080a61d `_nv058596rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET`,
-/// 12 bytes): returns 300,000 mW (300.00 W) arbitrated input limit for the requested client.
+pub const PMGR_PWR_LIMIT_MIN_MW: u32 = 150_000;
+pub const PMGR_PWR_LIMIT_DEFAULT_MW: u32 = 300_000;
+pub const PMGR_PWR_LIMIT_MAX_MW: u32 = 300_000;
+
+/// 0x2080e61e `_nv058597rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET`,
+/// 12 bytes): validates policy index (`<= 0x12`), client index, and `[min, max]` mW bounds
+/// (or `0xffff_ffff` reset when `client_idx != 0xfe`) and updates `limit_mw_slot`.
 #[inline(never)]
-pub fn pmgr_pwr_policy_limit_arb_input_get(params: &mut [u8]) -> NvStatus {
+pub fn pmgr_pwr_policy_limit_arb_input_set(limit_mw_slot: &mut u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
-    put(params, 4, 0x493e0); // 300,000 mW
+    let policy_idx = params[0];
+    let client_idx = params[1];
+    if policy_idx > 0x12 {
+        return status::NOT_SUPPORTED;
+    }
+    let req_mw = get(params, 4);
+    if req_mw == 0xffff_ffff && client_idx != 0xfe {
+        *limit_mw_slot = PMGR_PWR_LIMIT_DEFAULT_MW;
+        return status::OK;
+    }
+    if !(PMGR_PWR_LIMIT_MIN_MW..=PMGR_PWR_LIMIT_MAX_MW).contains(&req_mw) {
+        return status::INVALID_ARGUMENT;
+    }
+    *limit_mw_slot = req_mw;
     status::OK
 }
 
-/// 0x2080a61f `_nv058598rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`,
-/// 8 bytes): returns 300,000 mW (300.00 W) limit.
+/// 0x2080a61d `_nv058596rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET`,
+/// 12 bytes): returns the active arbitrated input limit in mW.
 #[inline(never)]
-pub fn pmgr_pwr_policy_limit_get(params: &mut [u8]) -> NvStatus {
+pub fn pmgr_pwr_policy_limit_arb_input_get_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let mw = if limit_mw == 0 {
+        PMGR_PWR_LIMIT_DEFAULT_MW
+    } else {
+        limit_mw
+    };
+    put(params, 4, mw);
+    status::OK
+}
+
+/// 0x2080a61d with default 300,000 mW limit.
+#[inline(never)]
+pub fn pmgr_pwr_policy_limit_arb_input_get(params: &mut [u8]) -> NvStatus {
+    pmgr_pwr_policy_limit_arb_input_get_mw(PMGR_PWR_LIMIT_DEFAULT_MW, params)
+}
+
+/// 0x2080a61f `_nv058598rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`,
+/// 8 bytes): returns the active power policy limit in mW.
+#[inline(never)]
+pub fn pmgr_pwr_policy_limit_get_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return status::INVALID_PARAM_STRUCT;
     }
-    put(params, 4, 0x493e0); // 300,000 mW
+    let mw = if limit_mw == 0 {
+        PMGR_PWR_LIMIT_DEFAULT_MW
+    } else {
+        limit_mw
+    };
+    put(params, 4, mw);
     status::OK
+}
+
+/// 0x2080a61f with default 300,000 mW limit.
+#[inline(never)]
+pub fn pmgr_pwr_policy_limit_get(params: &mut [u8]) -> NvStatus {
+    pmgr_pwr_policy_limit_get_mw(PMGR_PWR_LIMIT_DEFAULT_MW, params)
 }
 
 /// 0x2080a61a `_nv058592rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_CONTROL`, 4432 bytes).
 #[inline(never)]
-pub fn pmgr_pwr_policy_control(params: &mut [u8]) -> NvStatus {
+pub fn pmgr_pwr_policy_control_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 4432 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -861,8 +960,19 @@ pub fn pmgr_pwr_policy_control(params: &mut [u8]) -> NvStatus {
     put(params, 0x0c, 0xff);
     put(params, 0x10, if mask != 0 { mask } else { 0x10 });
     put(params, 0x204, 0x3);
-    put(params, 0x208, 0x493e0); // 300,000 mW
+    let mw = if limit_mw == 0 {
+        PMGR_PWR_LIMIT_DEFAULT_MW
+    } else {
+        limit_mw
+    };
+    put(params, 0x208, mw);
     status::OK
+}
+
+/// 0x2080a61a with default 300,000 mW limit.
+#[inline(never)]
+pub fn pmgr_pwr_policy_control(params: &mut [u8]) -> NvStatus {
+    pmgr_pwr_policy_control_mw(PMGR_PWR_LIMIT_DEFAULT_MW, params)
 }
 
 /// 0x2080a0a7 `_nv058503rm` (`NV2080_CTRL_CMD_PERF_PSTATES_GET_INFO`, 14988 bytes):

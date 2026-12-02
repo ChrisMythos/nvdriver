@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Compile pinned020153 inference into safe, fixed-width owned-image operations.
 Unsupported syntax fails; all memory/provider effects remain checked Rust.
 Original machine-instruction image comparisons validate the resulting program.

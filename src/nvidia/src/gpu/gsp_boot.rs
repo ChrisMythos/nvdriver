@@ -7,6 +7,8 @@
 //! - `_nv041392rm` (`kgspInitWprMeta_TU102`: Turing / Ampere / Ada)
 //! - `_nv041391rm` (`kgspInitWprMeta_GH100`: Hopper / Blackwell)
 
+use nv_rs_abi::NvStatus;
+
 pub const GSP_FW_WPR_META_MAGIC: u64 = 0xdc3a_ae21_371a_60b3;
 pub const GSP_FW_WPR_META_REVISION: u64 = 1;
 pub const GSP_FW_WPR_META_VERIFIED: u64 = 0xa0a0_a0a0_a0a0_a0a0;
@@ -766,6 +768,166 @@ impl GspRadix3Layout {
         })
     }
 
+    /// Offset of the level-1 page directory inside the radix3 buffer (`radix3[1].offset`).
+    pub const fn lvl1_offset(&self) -> u64 {
+        self.lvl0_pages * 0x1000
+    }
+
+    /// Offset of the level-2 page directory (`radix3[2].offset`).
+    pub const fn lvl2_offset(&self) -> u64 {
+        (self.lvl0_pages + self.lvl1_pages) * 0x1000
+    }
+
+    /// Offset of the first data page (`radix3[3].offset`), equal to `pt_bytes`.
+    pub const fn data_offset(&self) -> u64 {
+        self.pt_bytes
+    }
+
+    /// Total sysmem this layout needs: page tables plus the firmware data pages.
+    pub const fn total_bytes(&self) -> u64 {
+        self.pt_bytes + self.num_pages * 0x1000
+    }
+
+    /// Fills the three page-table levels with the device addresses of the pages they map,
+    /// matching `kgspCreateRadix3_IMPL` (`nv-kernel.o` 580.178.04).
+    ///
+    /// Level 0 maps the level-1 directory pages, level 1 maps the level-2 directory pages,
+    /// and level 2 maps the data pages that follow the page tables. `base_dma` is the device
+    /// address of `buf[0]`; the pages are assumed physically contiguous, so each entry is
+    /// `base_dma + page_offset`. Returns `None` when `buf` is not exactly [`Self::total_bytes`]
+    /// long or `base_dma` is not page aligned.
+    pub fn build(&self, buf: &mut [u8], base_dma: u64) -> Option<()> {
+        if (buf.len() as u64) != self.total_bytes() {
+            return None;
+        }
+        let data = PageRun::new(
+            base_dma.checked_add(self.data_offset())?,
+            self.num_pages.checked_mul(0x1000)?,
+        );
+        let pt_bytes = self.pt_bytes as usize;
+        self.build_page_tables(&mut buf[..pt_bytes], base_dma, &[data])
+    }
+
+    /// Fills only the page-table region (`pt_bytes`, everything before [`Self::data_offset`])
+    /// from explicitly supplied address of the data pages.
+    ///
+    /// 580.178.04 backs radix3 with one `NV_MEMORY_NONCONTIGUOUS` descriptor and fills every
+    /// entry with `memdescGetPhysAddrs`, so a level-2 entry is the real address of that data
+    /// page. [`PageRun`] is that descriptor's page addresses coalesced into the runs the
+    /// allocator returned, which is why the firmware image never has to be contiguous.
+    pub fn build_page_tables(
+        &self,
+        out: &mut [u8],
+        pte_base_dma: u64,
+        data_runs: &[PageRun],
+    ) -> Option<()> {
+        if (out.len() as u64) != self.pt_bytes || (pte_base_dma & 0xfff) != 0 {
+            return None;
+        }
+        if page_run_bytes(data_runs) < self.num_pages.checked_mul(0x1000)? {
+            return None;
+        }
+        for level in 0..3usize {
+            let pages = self.level_pages(level);
+            let table = self.level_offset(level);
+            for page in 0..pages {
+                let at = (table + page * 0x1000) as usize;
+                self.pte_page_paged(
+                    level,
+                    page,
+                    pte_base_dma,
+                    data_runs,
+                    &mut out[at..at + 0x1000],
+                )?;
+            }
+        }
+        Some(())
+    }
+
+    /// Byte offset of page-table `level` (0, 1 or 2) inside the radix3 buffer.
+    pub const fn level_offset(&self, level: usize) -> u64 {
+        match level {
+            0 => 0,
+            1 => self.lvl1_offset(),
+            _ => self.lvl2_offset(),
+        }
+    }
+
+    /// Number of entries in page-table `level`.
+    pub const fn level_pages(&self, level: usize) -> u64 {
+        match level {
+            0 => self.lvl0_pages,
+            1 => self.lvl1_pages,
+            _ => self.lvl2_pages,
+        }
+    }
+
+    /// Fills one 4 KiB page-table page with the device addresses it maps.
+    ///
+    /// Level 0 maps the level-1 directory pages, level 1 maps the level-2 directory pages,
+    /// and level 2 maps the data pages. Entries beyond the mapped count stay zero.
+    pub fn pte_page(&self, level: usize, page: u64, base_dma: u64, out: &mut [u8]) -> Option<()> {
+        let data = PageRun::new(
+            base_dma.checked_add(self.data_offset())?,
+            self.num_pages.checked_mul(0x1000)?,
+        );
+        self.pte_page_paged(level, page, base_dma, &[data], out)
+    }
+
+    /// Fills one page-table page from per-page device addresses.
+    ///
+    /// The page tables themselves stay one contiguous allocation, so levels 0 and 1 map them
+    /// arithmetically from `pte_base_dma`. Level 2 maps the firmware data pages and takes each
+    /// entry from `data_runs`, exactly as `kgspCreateRadix3_IMPL` gets them from
+    /// `memdescGetPhysAddrs` over a `NV_MEMORY_NONCONTIGUOUS` descriptor.
+    pub fn pte_page_paged(
+        &self,
+        level: usize,
+        page: u64,
+        pte_base_dma: u64,
+        data_runs: &[PageRun],
+        out: &mut [u8],
+    ) -> Option<()> {
+        if level > 2 || out.len() != 0x1000 || (pte_base_dma & 0xfff) != 0 {
+            return None;
+        }
+        let total = self.level_pages(level);
+        if page >= total {
+            return None;
+        }
+        // Zero with 64-bit stores: a `fill` would emit a `memset` call, which the
+        // kernel-module codegen gate rejects.
+        // `black_box` stops the compiler folding this loop into a `memset` call, which the
+        // kernel-module codegen gate rejects.
+        let (words, _) = out.as_chunks_mut::<8>();
+        for word in words {
+            *word = core::hint::black_box(0u64).to_le_bytes();
+        }
+
+        // Each entry in this page points at the next level down; level 2 points at data.
+        let (first, count, next_offset) = if level == 2 {
+            let first = page * 512;
+            let count = self.num_pages.saturating_sub(first).min(512);
+            (first, count, self.data_offset())
+        } else {
+            let first = page * 512;
+            let count = self.level_pages(level + 1).saturating_sub(first).min(512);
+            (first, count, self.level_offset(level + 1))
+        };
+        for i in 0..count {
+            let addr = if level == 2 {
+                page_run_address(data_runs, first + i)?
+            } else {
+                pte_base_dma
+                    .checked_add(next_offset)?
+                    .checked_add((first + i) * 0x1000)?
+            };
+            let at = (i as usize) * 8;
+            out[at..at + 8].copy_from_slice(&addr.to_le_bytes());
+        }
+        Some(())
+    }
+
     /// Initializes the contiguous DMA variant of the firmware Radix3 allocation.
     ///
     /// The GPU-visible base must identify the first byte of `out`. Directories
@@ -878,6 +1040,49 @@ impl GspRadix3Layout {
     }
 }
 
+/// One physically contiguous run of 4 KiB pages backing part of a linear buffer.
+///
+/// 580.178.04 hands GSP one `NV_MEMORY_NONCONTIGUOUS` radix3 descriptor and fills every entry
+/// with the page's own address from `memdescGetPhysAddrs`, so nothing about the layout
+/// requires the buffer to be physically contiguous. A run list is that descriptor's page
+/// addresses collapsed into the contiguous pieces the allocator actually returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageRun {
+    /// Device address of this run's first byte; 4 KiB aligned.
+    pub dma: u64,
+    /// Length in bytes; a multiple of 4 KiB.
+    pub bytes: u64,
+}
+
+impl PageRun {
+    pub const fn new(dma: u64, bytes: u64) -> Self {
+        Self { dma, bytes }
+    }
+}
+
+/// Total bytes covered by `runs`.
+pub fn page_run_bytes(runs: &[PageRun]) -> u64 {
+    runs.iter()
+        .fold(0u64, |total, run| total.saturating_add(run.bytes))
+}
+
+/// Device address of linear 4 KiB page `page` within `runs`.
+///
+/// Returns `None` when the runs do not reach that page, so a short page list fails closed
+/// instead of writing a PTE that points outside the allocation.
+pub fn page_run_address(runs: &[PageRun], page: u64) -> Option<u64> {
+    let byte = page.checked_mul(0x1000)?;
+    let mut base = 0u64;
+    for run in runs {
+        let end = base.checked_add(run.bytes)?;
+        if byte < end {
+            return run.dma.checked_add(byte - base);
+        }
+        base = end;
+    }
+    None
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LibosMemoryRegionKind {
@@ -954,10 +1159,242 @@ impl LibosMemoryRegionInitArgument {
     }
 }
 
+/// SEC2 Falcon register base (`NV_PSEC_BASE`) for Turing (`TU10x`/`TU11x`),
+/// Ampere (`GA100`/`GA10x`), and Ada (`AD10x`) HS Booter Load/Unload.
+pub const NV_PSEC_BASE: u32 = 0x0084_0000;
+pub const NV_PSEC_FALCON_MAILBOX0: u32 = NV_PSEC_BASE + 0x0040;
+pub const NV_PSEC_FALCON_MAILBOX1: u32 = NV_PSEC_BASE + 0x0044;
+pub const NV_PSEC_FALCON_CPUCTL: u32 = NV_PSEC_BASE + 0x0100;
+pub const NV_PSEC_FALCON_BOOTVEC: u32 = NV_PSEC_BASE + 0x0104;
+pub const NV_PSEC_FALCON_DMACTL: u32 = NV_PSEC_BASE + 0x010c;
+pub const NV_PSEC_FALCON_DMATRFBASE: u32 = NV_PSEC_BASE + 0x0110;
+pub const NV_PSEC_FALCON_DMATRFMOFFS: u32 = NV_PSEC_BASE + 0x0114;
+pub const NV_PSEC_FALCON_DMATRFCMD: u32 = NV_PSEC_BASE + 0x0118;
+pub const NV_PSEC_FALCON_DMATRFFBOFFS: u32 = NV_PSEC_BASE + 0x011c;
+pub const NV_PSEC_FALCON_DMATRFBASE1: u32 = NV_PSEC_BASE + 0x0128;
+pub const NV_PSEC_FBIF_TRANSCFG0: u32 = NV_PSEC_BASE + 0x0600;
+pub const NV_PSEC_FBIF_CTL: u32 = NV_PSEC_BASE + 0x0624;
+
+/// SEC2 HS Booter Load descriptor (matches `ga10x_gsp.rs` + 580.178.04 `kgspExecuteBooterLoad`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sec2BooterLoadDesc {
+    /// Sysmem DMA address of the patched HS booter image (256-byte aligned).
+    pub image_dma: u64,
+    /// Byte length of the non-secure/secure IMEM code segment (256-byte aligned).
+    pub imem_size: u32,
+    /// Offset in `image_dma` of the IMEM code segment.
+    pub imem_offset: u32,
+    /// Byte offset inside IMEM where secure code starts (`sec_imem_offset`).
+    pub sec_imem_offset: u32,
+    /// Byte length of the DMEM data segment (256-byte aligned).
+    pub dmem_size: u32,
+    /// Offset in `image_dma` of the DMEM data segment.
+    pub dmem_offset: u32,
+    /// Sysmem DMA address of the `GspFwWprMeta` structure passed in `MAILBOX0/1`.
+    pub wpr_meta_dma: u64,
+    /// Maximum poll iterations for DMA transfers and Falcon halt.
+    pub max_poll_iters: u32,
+}
+
+/// Executes SEC2 HS Booter Load on Turing (`TU10x`/`TU11x`), Ampere (`GA10x`), and
+/// Ada (`AD10x`) GPUs so SEC2 builds WPR2 and hands off to the GSP RISC-V bootloader.
+/// Returns `Ok(mailbox0)` on halt with `MAILBOX0 == 0`, or `Err(NvStatus)` on failure.
+pub fn execute_sec2_booter_load<R: crate::gpu::registers::RegisterIo>(
+    regs: &mut R,
+    desc: &Sec2BooterLoadDesc,
+) -> Result<u32, NvStatus> {
+    const ERR_GENERIC: NvStatus = NvStatus(0xffff);
+    const ERR_TIMEOUT: NvStatus = NvStatus(0x65);
+    if (desc.image_dma & 0xff) != 0 || desc.imem_size == 0 || desc.dmem_size == 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let limit = desc.max_poll_iters.max(1);
+    // 1. Configure SEC2 FBIF aperture 0 for coherent sysmem physical DMA.
+    regs.write32(NV_PSEC_FBIF_CTL, 0x80)
+        .map_err(|_| ERR_GENERIC)?;
+    regs.write32(NV_PSEC_FBIF_TRANSCFG0, 0x0000_0006)
+        .map_err(|_| ERR_GENERIC)?;
+    regs.write32(NV_PSEC_FALCON_DMACTL, 0)
+        .map_err(|_| ERR_GENERIC)?;
+
+    // 2. Program DMATRFBASE / DMATRFBASE1 (shifted right by 8 bits).
+    let base_shifted = desc.image_dma >> 8;
+    regs.write32(NV_PSEC_FALCON_DMATRFBASE, base_shifted as u32)
+        .map_err(|_| ERR_GENERIC)?;
+    regs.write32(NV_PSEC_FALCON_DMATRFBASE1, (base_shifted >> 32) as u32)
+        .map_err(|_| ERR_GENERIC)?;
+
+    // 3. DMA-load IMEM in 256-byte chunks (marking secure pages >= sec_imem_offset).
+    let mut off = 0u32;
+    while off < desc.imem_size {
+        regs.write32(NV_PSEC_FALCON_DMATRFMOFFS, off)
+            .map_err(|_| ERR_GENERIC)?;
+        regs.write32(NV_PSEC_FALCON_DMATRFFBOFFS, desc.imem_offset + off)
+            .map_err(|_| ERR_GENERIC)?;
+        let mut cmd = (0x6 << 8) | (1 << 4); // 256B + IMEM
+        if off >= desc.sec_imem_offset {
+            cmd |= 1 << 2; // SECURE
+        }
+        regs.write32(NV_PSEC_FALCON_DMATRFCMD, cmd)
+            .map_err(|_| ERR_GENERIC)?;
+        let mut ok = false;
+        for _ in 0..limit {
+            if (regs
+                .read32(NV_PSEC_FALCON_DMATRFCMD)
+                .map_err(|_| ERR_GENERIC)?
+                & 0x2)
+                != 0
+            {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            return Err(ERR_TIMEOUT);
+        }
+        off += 256;
+    }
+
+    // 4. DMA-load DMEM in 256-byte chunks.
+    let mut doff = 0u32;
+    while doff < desc.dmem_size {
+        regs.write32(NV_PSEC_FALCON_DMATRFMOFFS, doff)
+            .map_err(|_| ERR_GENERIC)?;
+        regs.write32(NV_PSEC_FALCON_DMATRFFBOFFS, desc.dmem_offset + doff)
+            .map_err(|_| ERR_GENERIC)?;
+        regs.write32(NV_PSEC_FALCON_DMATRFCMD, 0x6 << 8)
+            .map_err(|_| ERR_GENERIC)?;
+        let mut ok = false;
+        for _ in 0..limit {
+            if (regs
+                .read32(NV_PSEC_FALCON_DMATRFCMD)
+                .map_err(|_| ERR_GENERIC)?
+                & 0x2)
+                != 0
+            {
+                ok = true;
+                break;
+            }
+        }
+        if !ok {
+            return Err(ERR_TIMEOUT);
+        }
+        doff += 256;
+    }
+
+    // 5. Pass WPR2 metadata DMA address in MAILBOX0/1, set BOOTVEC = 0, and start SEC2.
+    regs.write32(NV_PSEC_FALCON_MAILBOX0, desc.wpr_meta_dma as u32)
+        .map_err(|_| ERR_GENERIC)?;
+    regs.write32(NV_PSEC_FALCON_MAILBOX1, (desc.wpr_meta_dma >> 32) as u32)
+        .map_err(|_| ERR_GENERIC)?;
+    regs.write32(NV_PSEC_FALCON_BOOTVEC, 0)
+        .map_err(|_| ERR_GENERIC)?;
+    regs.write32(NV_PSEC_FALCON_CPUCTL, 0x2)
+        .map_err(|_| ERR_GENERIC)?;
+
+    // 6. Poll CPUCTL.HALTED (bit 4) and verify MAILBOX0 == 0.
+    for _ in 0..limit {
+        let cpuctl = regs
+            .read32(NV_PSEC_FALCON_CPUCTL)
+            .map_err(|_| ERR_GENERIC)?;
+        if (cpuctl & 0x10) != 0 {
+            let mbox0 = regs
+                .read32(NV_PSEC_FALCON_MAILBOX0)
+                .map_err(|_| ERR_GENERIC)?;
+            return if mbox0 == 0 { Ok(0) } else { Err(ERR_GENERIC) };
+        }
+    }
+    Err(ERR_TIMEOUT)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
+    use std::vec;
+
+    #[test]
+    fn radix3_build_links_levels_and_spans_lvl2_pages() {
+        // 600 data pages -> lvl0=1, lvl1=1, lvl2=2, three PDE pages then the data.
+        let r3 = GspRadix3Layout::compute(600 * 0x1000).unwrap();
+        assert_eq!((r3.lvl0_pages, r3.lvl1_pages, r3.lvl2_pages), (1, 1, 2));
+        assert_eq!(r3.pt_bytes, 4 * 0x1000);
+        assert_eq!(r3.total_bytes(), 4 * 0x1000 + 600 * 0x1000);
+
+        let base = 0x0000_0002_0000_0000u64;
+        let mut buf = vec![0xffu8; r3.total_bytes() as usize];
+        r3.build(&mut buf, base).unwrap();
+
+        let entry = |buf: &[u8], index: usize| {
+            u64::from_le_bytes(buf[index * 8..index * 8 + 8].try_into().unwrap())
+        };
+        assert_eq!(entry(&buf, 0), base + 0x1000);
+        assert_eq!(entry(&buf[0x1000..], 0), base + 0x2000);
+        assert_eq!(entry(&buf[0x1000..], 1), base + 0x3000);
+        // First lvl2 page maps data pages 0..512, the second maps the last 88.
+        assert_eq!(entry(&buf[0x2000..], 0), base + 0x4000);
+        assert_eq!(entry(&buf[0x2000..], 511), base + 0x4000 + 511 * 0x1000);
+        assert_eq!(entry(&buf[0x3000..], 0), base + 0x4000 + 512 * 0x1000);
+        assert_eq!(entry(&buf[0x3000..], 87), base + 0x4000 + 599 * 0x1000);
+        assert_eq!(entry(&buf[0x3000..], 88), 0);
+    }
+
+    #[test]
+    fn radix3_build_rejects_misaligned_or_wrong_sized_buffers() {
+        let r3 = GspRadix3Layout::compute(0x4000).unwrap();
+        let mut ok = vec![0u8; r3.total_bytes() as usize];
+        assert!(r3.build(&mut ok, 0x1_0000).is_some());
+        assert!(r3.build(&mut ok, 0x1_0800).is_none());
+        let mut short = vec![0u8; r3.total_bytes() as usize - 1];
+        assert!(r3.build(&mut short, 0x1_0000).is_none());
+    }
+
+    #[test]
+    fn radix3_level2_entries_use_scattered_data_page_addresses() {
+        // 600 data pages in three runs, deliberately out of address order and not aligned to
+        // the 512-entry level-2 page span, so run boundaries fall mid-table.
+        let r3 = GspRadix3Layout::compute(600 * 0x1000).unwrap();
+        assert_eq!((r3.lvl1_pages, r3.lvl2_pages), (1, 2));
+        let mut pt = vec![0xffu8; r3.pt_bytes as usize];
+        let runs = [
+            PageRun::new(0x10_0000_0000, 200 * 0x1000),
+            PageRun::new(0x40_0000_0000, 300 * 0x1000),
+            PageRun::new(0x20_0000_0000, 100 * 0x1000),
+        ];
+        r3.build_page_tables(&mut pt, 0x2_0000_0000, &runs).unwrap();
+
+        let entry = |buf: &[u8], index: usize| {
+            u64::from_le_bytes(buf[index * 8..index * 8 + 8].try_into().unwrap())
+        };
+        // The directories map their own contiguous pages arithmetically.
+        assert_eq!(entry(&pt, 0), 0x2_0000_1000);
+        assert_eq!(entry(&pt[0x1000..], 0), 0x2_0000_2000);
+        assert_eq!(entry(&pt[0x1000..], 1), 0x2_0000_3000);
+
+        // Level 2 follows the page list across every run boundary.
+        let lvl2 = &pt[0x2000..];
+        assert_eq!(entry(lvl2, 0), 0x10_0000_0000);
+        assert_eq!(entry(lvl2, 199), 0x10_0000_0000 + 199 * 0x1000);
+        assert_eq!(entry(lvl2, 200), 0x40_0000_0000);
+        assert_eq!(entry(lvl2, 499), 0x40_0000_0000 + 299 * 0x1000);
+        // The third run starts mid-table, at data page 500.
+        assert_eq!(entry(lvl2, 500), 0x20_0000_0000);
+        assert_eq!(entry(lvl2, 511), 0x20_0000_0000 + 11 * 0x1000);
+        let lvl2b = &pt[0x3000..];
+        assert_eq!(entry(lvl2b, 0), 0x20_0000_0000 + 12 * 0x1000);
+        assert_eq!(entry(lvl2b, 87), 0x20_0000_0000 + 99 * 0x1000);
+        assert_eq!(entry(lvl2b, 88), 0);
+
+        // A page list that cannot reach the last data page fails closed instead of
+        // emitting a PTE that points outside the allocation.
+        let short = [PageRun::new(0x10_0000_0000, 599 * 0x1000)];
+        assert!(r3
+            .build_page_tables(&mut pt, 0x2_0000_0000, &short)
+            .is_none());
+        assert!(page_run_address(&short, 599).is_none());
+        assert_eq!(page_run_address(&runs, 500), Some(0x20_0000_0000));
+        assert_eq!(page_run_bytes(&runs), 600 * 0x1000);
+    }
 
     #[test]
     fn tu102_wpr_layout_matches_nv041392rm_alignments() {
@@ -2431,7 +2868,29 @@ pub enum GspFirmwareChipFamily {
     Gb20y = 12,
 }
 
+/// Hardware boot mechanism used by a GSP-RM chip family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspBootMode {
+    /// VBIOS PROM FWSEC-FRTS + SEC2 Booter Load + RISC-V bootloader (Turing, Ampere, Ada).
+    FwsecBooter,
+    /// Direct RISC-V FMC BootROM handshake (Hopper, Blackwell).
+    Fmc,
+}
+
 impl GspFirmwareChipFamily {
+    /// Returns the hardware boot mechanism for this GSP-RM family, or `None` for `Null`.
+    pub const fn boot_mode(self) -> Option<GspBootMode> {
+        match self {
+            Self::Null => None,
+            Self::Tu10x | Self::Tu11x | Self::Ga100 | Self::Ga10x | Self::Ad10x => {
+                Some(GspBootMode::FwsecBooter)
+            }
+            Self::Gh100 | Self::Gb10x | Self::Gb20x | Self::Gb10y | Self::Gb20y => {
+                Some(GspBootMode::Fmc)
+            }
+        }
+    }
+
     /// Resolves the 580.178.04 `nv_firmware_chip_family_t` from a decoded [`super::chip_arch::BootId`].
     pub const fn from_boot_id(boot: &super::chip_arch::BootId) -> Self {
         use super::chip_arch::ArchFamily;

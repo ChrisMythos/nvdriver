@@ -32,6 +32,8 @@ unsafe extern "C" {
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_vram_limit_mb() -> u32;
+    fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_pci_bar2_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
@@ -1599,6 +1601,179 @@ const NOTE_LEGACY_CHIP: u32 = 0x4c47_0001;
 const NOTE_LEGACY_STAGE: u32 = 0x4c47_0002;
 const NOTE_LEGACY_ACR: u32 = 0x4c47_0003;
 const NOTE_LEGACY_FECS_SZ: u32 = 0x4c47_0004;
+const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
+const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
+
+const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
+
+struct LegacyAcrScratch {
+    ws: nv_rs_core::gpu::firmware_unpack::Workspace,
+    image: [u8; LEGACY_ACR_MAX_IMAGE],
+    meta: [u8; 64],
+}
+
+/// Loads and runs the REA-verified Maxwell/Pascal ACR HS Falcon binary from the packed
+/// `gm20x.fw` / `gp100.fw` / `gp10x.fw` container onto `falcon_base` (`0x10a000` PMU or
+/// `0x087000` SEC2), returning `MAILBOX0` after Falcon halt.
+#[inline(never)]
+fn run_legacy_acr_hs_falcon(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    falcon_base: u32,
+) -> Result<u32, i32> {
+    use nv_rs_core::gpu::firmware_unpack::{self, Limits};
+
+    unsafe extern "C" {
+        fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
+        fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+    }
+
+    let Some((acr_bundle, sig_bundle)) = chip_id.acr_firmware_bundles() else {
+        return Ok(0);
+    };
+
+    let img_rec = pack.tagged(acr_bundle, 0x23).ok_or(-2)?;
+    let hdr_rec = pack.tagged(acr_bundle, 0x18).ok_or(-2)?;
+    let ptr = unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<LegacyAcrScratch>()) };
+    if ptr.is_null() {
+        return Err(-12);
+    }
+    struct ScratchGuard(*mut core::ffi::c_void);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            unsafe extern "C" {
+                fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+            }
+            let _ = unsafe { nv_rs_clock_store_free(self.0) };
+        }
+    }
+    let _free = ScratchGuard(ptr);
+    let scratch = unsafe { &mut *ptr.cast::<LegacyAcrScratch>() };
+
+    let limits = Limits {
+        max_output: LEGACY_ACR_MAX_IMAGE,
+        max_blocks: 1024,
+        max_symbols: 1_000_000,
+    };
+    let img_len = firmware_unpack::unpack(
+        img_rec.header,
+        img_rec.stored,
+        &mut scratch.image,
+        &mut scratch.ws,
+        limits,
+    )
+    .map_err(|_| -22)?
+    .bytes();
+    let hdr_len = firmware_unpack::unpack(
+        hdr_rec.header,
+        hdr_rec.stored,
+        &mut scratch.meta,
+        &mut scratch.ws,
+        Limits {
+            max_output: 64,
+            max_blocks: 64,
+            max_symbols: 4096,
+        },
+    )
+    .map_err(|_| -22)?
+    .bytes();
+    if hdr_len < 36 {
+        return Err(-22);
+    }
+
+    let rd32 = |buf: &[u8], off: usize| -> u32 {
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+    let os_code_off = rd32(&scratch.meta, 0) as usize;
+    let os_code_sz = rd32(&scratch.meta, 4) as usize;
+    let os_data_off = rd32(&scratch.meta, 8) as usize;
+    let os_data_sz = rd32(&scratch.meta, 12) as usize;
+    let app_code_off = rd32(&scratch.meta, 20) as usize;
+    let app_code_sz = rd32(&scratch.meta, 24) as usize;
+
+    // Patch 16-byte HS signature (prod tag 0x3d when SCP debug-mode bit is clear, else dbg 0x39).
+    if let Some(loc_rec) = pack.tagged(sig_bundle, 0x3b) {
+        if loc_rec.stored.len() >= 4 {
+            let patch_loc = rd32(loc_rec.stored, 0) as usize;
+            let scp_ctl = guard.read(falcon_base + 0x1008).unwrap_or(0);
+            let is_debug = (scp_ctl & (1 << 20)) != 0;
+            let sig_rec = if is_debug {
+                pack.tagged(sig_bundle, 0x39)
+                    .or_else(|| pack.tagged(sig_bundle, 0x3d))
+            } else {
+                pack.tagged(sig_bundle, 0x3d)
+                    .or_else(|| pack.tagged(sig_bundle, 0x39))
+            };
+            if let Some(sig) = sig_rec {
+                if sig.stored.len() >= 16 && patch_loc + 16 <= img_len {
+                    for i in 0..16 {
+                        scratch.image[patch_loc + i] = sig.stored[i];
+                    }
+                }
+            }
+        }
+    }
+
+    // Wait for Falcon IMEM/DMEM scrubbing idle (`DMACTL` bits 2:1).
+    for _ in 0..10_000 {
+        let dma = guard.read(falcon_base + 0x10c)?;
+        if (dma & 0x6) == 0 {
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+
+    // Helper: upload a 4-byte aligned IMEM slice (with optional SEC bit for HS app code).
+    let mut load_imem = |dst_off: usize, src_off: usize, len: usize, sec: bool| -> Result<(), i32> {
+        if src_off + len > img_len {
+            return Err(-22);
+        }
+        let sec_bit = if sec { 1u32 << 28 } else { 0 };
+        guard.write(
+            falcon_base + 0x180,
+            (dst_off as u32 & 0xffff) | (1 << 24) | sec_bit,
+        )?;
+        let mut off = 0usize;
+        while off < len {
+            if (dst_off + off) % 256 == 0 {
+                guard.write(falcon_base + 0x188, ((dst_off + off) >> 8) as u32)?;
+            }
+            let w = rd32(&scratch.image, src_off + off);
+            guard.write(falcon_base + 0x184, w)?;
+            off += 4;
+        }
+        Ok(())
+    };
+
+    load_imem(os_code_off, os_code_off, os_code_sz, false)?;
+    load_imem(app_code_off, app_code_off, app_code_sz, true)?;
+
+    // Upload OS/app data into DMEM (`DMEMC` +0x1c0 auto-inc, `DMEMD` +0x1c4).
+    if os_data_off + os_data_sz > img_len {
+        return Err(-22);
+    }
+    guard.write(falcon_base + 0x1c0, 1 << 24)?;
+    let mut off = 0usize;
+    while off < os_data_sz {
+        let w = rd32(&scratch.image, os_data_off + off);
+        guard.write(falcon_base + 0x1c4, w)?;
+        off += 4;
+    }
+
+    // Kick Falcon HS execution at BOOTVEC=0 and wait for CPUCTL.HALTED (bit 4).
+    guard.write(falcon_base + 0x040, 0)?;
+    guard.write(falcon_base + 0x104, 0)?;
+    guard.write(falcon_base + 0x100, 0x2)?;
+    for _ in 0..200_000 {
+        let cpuctl = guard.read(falcon_base + 0x100)?;
+        if (cpuctl & 0x10) != 0 {
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    guard.read(falcon_base + 0x040)
+}
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
 /// returning the last read value (if any).
@@ -1644,6 +1819,10 @@ fn boot_maxwell_pascal_pre_gsp(
 
     let pci = lease.pci_token();
     unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
+        }
+        let _ = nv_rs_pci_bus_master(pci, true);
         nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 1);
     }
@@ -1651,27 +1830,70 @@ fn boot_maxwell_pascal_pre_gsp(
         return Err(-95);
     }
 
+    // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
+    // sleepable context before locking BAR0 register I/O.
+    let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
+    match &legacy_fw {
+        Ok(loaded) => {
+            let count = loaded.pack().map(|p| p.len()).unwrap_or(0);
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_FW, count) };
+        }
+        Err(_) => {
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_FW, 0) };
+        }
+    }
+
     let mut guard = unsafe { lease.lock_register_io() }?;
 
-    // 0. Real VRAM sizing (`_nv041678rm`: NV_PFB_CSTATUS 0x1183a4 << 20),
-    //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) probe.
-    let vram_cstatus = guard
-        .read(nv_rs_core::gpu::legacy_hal::mmu_v1::NV_PFB_CSTATUS_VRAM_MB)
-        .unwrap_or(0);
-    let vram_bytes = nv_rs_core::gpu::legacy_hal::mmu_v1::vram_bytes_from_cstatus(vram_cstatus)
-        .unwrap_or(16 * 1024 * 1024 * 1024);
+    // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
+    //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
+    let family = if profile.id.is_pascal() {
+        nv_rs_core::gpu::chip_arch::ArchFamily::Pascal
+    } else if profile.hal_index <= 1 {
+        nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell1
+    } else {
+        nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
+    };
+    let raw_vram_bytes = nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| {
+        guard.read(reg).ok()
+    })
+    .unwrap_or(16 * 1024 * 1024 * 1024);
+    let vram_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(
+        raw_vram_bytes,
+        unsafe { nv_rs_vram_limit_mb() },
+    );
+    // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
+    let req_gen = unsafe { nv_rs_force_pcie_gen() };
+    if let Some(target) = nv_rs_core::gpu::pcie_bif::PcieSpeed::from_raw(req_gen as u8) {
+        if target >= nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen2 {
+            let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
+                nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+            );
+            let _ = bif.force_link_speed_with_retrain(&mut guard, target, target, |us| unsafe {
+                nv_rs_os_busy_us(us);
+            });
+        }
+    }
     let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
-    let _ptop_info0 = guard
-        .read(nv_rs_core::gpu::legacy_hal::mmu_v1::NV_PTOP_DEVICE_INFO_BASE)
-        .unwrap_or(0);
+    let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
 
     // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
-    //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query.
+    //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
+    //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
     match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
         Ok(plan) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
             let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
             let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
+            if let Ok(loaded) = &legacy_fw {
+                if let Ok(pack) = loaded.pack() {
+                    if let Ok(mb0) =
+                        run_legacy_acr_hs_falcon(&mut guard, &pack, profile.id, plan.falcon_base)
+                    {
+                        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+                    }
+                }
+            }
         }
         Err(_) => {
             // GM107/GM108: ACR not supported (`0x56`), proceed cleanly without ACR.
@@ -1706,6 +1928,10 @@ fn boot_maxwell_pascal_pre_gsp(
         && fecs_size != u32::MAX
         && (fecs_size & 0xffff_0000) != 0xbadf_0000
     {
+        // Trigger golden GR context save via FECS when FECS responded with a valid image size.
+        let save_ops =
+            pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_GOLDEN_IMAGE_SAVE, 0);
+        let _ = exec_legacy_mmio_ops(&mut guard, &save_ops);
         u64::from(fecs_size)
     } else {
         0x18_0000
@@ -1719,10 +1945,41 @@ fn boot_maxwell_pascal_pre_gsp(
 
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
-        unsafe {
-            crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size, vram_bytes);
+        unsafe extern "C" {
+            fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
+            fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
+            fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
         }
-        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3) };
+        unsafe {
+            // `nv_rs_runtime_park_wait` drops the RM API lock while parked and takes it
+            // again at stop, so the caller must own it across activate, park and
+            // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
+            // it this thread exits holding the lock and the next remove deadlocks.
+            let _api = ApiGuard::acquire();
+            crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size, vram_bytes);
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+            nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            loop {
+                match nv_rs_runtime_park_wait(pci) {
+                    0 => break,
+                    1 => nv_rs_runtime_gr_reset_complete(pci, -95),
+                    2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
+                    3 => nv_rs_runtime_hshub_complete(pci, -95),
+                    _ => break,
+                }
+            }
+            if profile.id.is_pascal() {
+                if let Ok(mut g) = lease.lock_register_io() {
+                    if let Ok(op) = mmu_v2_pascal::fault_intr_mmio(
+                        mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
+                        false,
+                    ) {
+                        let _ = exec_legacy_mmio_ops(&mut g, &[op]);
+                    }
+                }
+            }
+            crate::rmapi_node::deactivate_runtime(pci);
+        }
         return Ok(());
     }
 
@@ -1731,6 +1988,21 @@ fn boot_maxwell_pascal_pre_gsp(
     } else {
         Err(-95)
     }
+}
+
+/// Resolves `(runtime_engines, bringup_level)` uniformly across GSP-RM, Maxwell/Pascal,
+/// and GV100 bring-up: an explicit `bringup=N` (`N > 0`) diagnostic staging request always
+/// takes precedence over the default `runtime_engines=1` runtime mode.
+#[inline]
+unsafe fn resolve_bringup_mode() -> (bool, u32) {
+    let bringup_req = unsafe { nv_rs_bringup_level() };
+    let runtime = if bringup_req > 0 {
+        false
+    } else {
+        unsafe { nv_rs_runtime_engines() }
+    };
+    let level = if runtime { 9 } else { bringup_req };
+    (runtime, level)
 }
 
 /// # Safety
@@ -1756,23 +2028,13 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     if unsafe { nv_rs_hardware_inventory() } {
                         log_register_inventory(&lease)?;
                     }
-                    let runtime = nv_rs_runtime_engines();
-                    let level = if runtime {
-                        9
-                    } else {
-                        nv_rs_bringup_level()
-                    };
+                    let (_runtime, level) = resolve_bringup_mode();
                     return crate::gsp_bringup::boot_gsp_rm(&lease, boot_id, level);
                 }
                 if let Some(legacy_profile) =
                     nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)
                 {
-                    let runtime = nv_rs_runtime_engines();
-                    let level = if runtime {
-                        9
-                    } else {
-                        nv_rs_bringup_level()
-                    };
+                    let (runtime, level) = resolve_bringup_mode();
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }
                 let (pci_token, _irq) = {
@@ -1823,12 +2085,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     })?;
                     drop(guard);
                     let inventory = nv_rs_hardware_inventory();
-                    let runtime = nv_rs_runtime_engines();
-                    let level = if runtime {
-                        9
-                    } else {
-                        nv_rs_bringup_level()
-                    };
+                    let (runtime, level) = resolve_bringup_mode();
                     run_first_open_stages(&lease, inventory, runtime, level)
                 })?
             })?

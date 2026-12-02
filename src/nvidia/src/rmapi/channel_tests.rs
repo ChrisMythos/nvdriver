@@ -1231,6 +1231,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
             &resolver,
             &owner_of,
             &mut channel::ChannelRequest {
+                class: channel::CLASS_CHANNEL,
                 client: 1,
                 handle,
                 parent: 0x10,
@@ -1966,6 +1967,7 @@ fn work_submit_token_writes_the_notifier() {
             &resolver,
             &|_| Some(1),
             &mut channel::ChannelRequest {
+                class: channel::CLASS_CHANNEL,
                 client: 1,
                 handle: 0x20,
                 parent: 0x10,
@@ -3333,6 +3335,56 @@ fn kernel_node_exposure_sequence() {
     assert!(world.engine.log.is_empty());
 }
 
+#[test]
+fn gpu_release_full_stops_and_unbinds_scheduled_channel() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    let client = world.client;
+    assert!(world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.log.clear();
+
+    let freed = world
+        .node
+        .gpu_release_full(&mut world.os, &mut world.engine, 0);
+    assert!(freed > 0);
+    assert!(
+        world.engine.log.iter().any(|e| e.contains("disable ch=0")),
+        "gpu_release_full must disable scheduled channel hardware on last device-node close: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world
+            .engine
+            .log
+            .iter()
+            .any(|e| e.contains("preempt group=0")),
+        "gpu_release_full must preempt scheduled group on last device-node close: {:?}",
+        world.engine.log
+    );
+    assert!(
+        world.engine.log.iter().any(|e| e.contains("unbind ch=0")),
+        "gpu_release_full must unbind scheduled channel hardware on last device-node close: {:?}",
+        world.engine.log
+    );
+}
+
 /// Generated handles for tests that drive the channel table without a resource server.
 fn generated(_: u32, _: u32) -> Option<u32> {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -3763,9 +3815,10 @@ fn r620_ada_gsp_objects_are_placeholders_with_notifier_events() {
     assert_eq!(entry.kind, gpu::Kind::ChannelGroup);
 }
 
-/// The usermode (doorbell) window: BAR0 0x810000 (`NV_USERMODE`), except on an Ada GPU of the GSP-RM 620 session,
-/// where CPU-RM maps the VF registers at 0xb80000 + 0x30000 (`gpuGetRegBaseOffset_TU102`, kern_gpu_tu102.c:283-299);
-/// the module's fallback restores 0x810000 there.
+/// The usermode (doorbell) window: TURING_USERMODE_A outside the R620 session is the Turing / Ampere VF window
+/// (0xbb0000, as the GA10x path maps it); on an Ada GPU of the GSP-RM 620 session CPU-RM maps the VF registers at
+/// 0xb80000 + 0x30000 (`gpuGetRegBaseOffset_TU102`, kern_gpu_tu102.c:283-299); the module's fallback restores
+/// 0x810000 there.
 #[test]
 fn usermode_window_base_follows_the_gpu() {
     let window = |world: &World, handle: u32| match world
@@ -3786,7 +3839,7 @@ fn usermode_window_base_follows_the_gpu() {
     assert_eq!(world.alloc(SUBDEVICE, 0x5c00_0040, 0xc461, &[]).0, 0);
     assert_eq!(
         window(&world, 0x5c00_0040),
-        Some((0x81_0000, 0x1_0000, true))
+        Some((0xbb_0000, 0x1_0000, true))
     );
     world.node.gpus.facts_mut(GPU).unwrap().r620_identity.boot42 = Some(0x1920_0000);
     assert_eq!(world.alloc(SUBDEVICE, 0x5c00_0041, 0xc461, &[]).0, 0);

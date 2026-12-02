@@ -228,6 +228,53 @@ pub const fn is_null_command(cmd: u32) -> bool {
     cmd & 0x3fff == 0
 }
 
+/// R620 (620.73.04) resized RM controls whose parameter struct size changed relative to
+/// the 580.178.04 export table (`captures/golden/controls.tsv`).
+pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
+    match cmd {
+        0x0073_010c => Some(20),
+        0x2080_0102 => Some(588),
+        0x2080_0110 => Some(68),
+        0x2080_019f => Some(688),
+        0x2080_121b => Some(10_264),
+        0x2080_3002 => Some(27_704),
+        0x2080_852e => Some(1_432),
+        0x2080_a612 => Some(54_352),
+        0x2080_a618 => Some(20_512),
+        0x2081_0108 => Some(1_376),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `size` matches either the 580.178.04 table size, the 620.73.04
+/// resized control size, or the deprecated `0x101` (40-byte) build-version converter.
+pub fn control_size_matches(cmd: u32, size: u32) -> bool {
+    if cmd == client::CMD_BUILD_VERSION {
+        return size == 40;
+    }
+    control_info(cmd)
+        .is_some_and(|m| m.param_size == size || r620_resized_control(cmd) == Some(size))
+}
+
+/// Static synthetic descriptors for controls handled outside the 580 class export table
+/// (`0x3d0f` OS-Unix 620 control, `0x20801802` bus info v1).
+const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
+    class: 0,
+    id: 0x0000_3d0f,
+    flags: 0x48,
+    access_right: 0,
+    param_size: 4,
+    handler: 0,
+};
+const SYNTH_CMD_2080_1802: ControlMethod = ControlMethod {
+    class: 0x4b01b3,
+    id: 0x2080_1802,
+    flags: 0x48,
+    access_right: 0,
+    param_size: 16,
+    handler: 0,
+};
+
 /// `_nv054283rm` (rmapiutilGetControlInfo): the class is named by the command's upper half
 /// and only that class's own export table is searched.
 pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
@@ -236,14 +283,21 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
     {
         return Some(method);
     }
-    METHODS.iter().find(|method| method.id == cmd)
+    if let Some(method) = METHODS.iter().find(|method| method.id == cmd) {
+        return Some(method);
+    }
+    match cmd {
+        0x0000_3d0f => Some(&SYNTH_CMD_3D0F),
+        0x2080_1802 => Some(&SYNTH_CMD_2080_1802),
+        _ => None,
+    }
 }
 
 /// Non-legacy controls whose parameter structure grew between 580 and 620 (the GSS-legacy ones,
 /// command bit 15, are sized by nobody but GSP-RM: [`Server::control_plan`]). Any size passes:
 /// nvdriver's own callers (`uvm::gpu_ops`, `uvm::device`) still send some of them at their 580
 /// size.
-pub(crate) const fn r620_resized_control(cmd: u32) -> bool {
+pub(crate) const fn r620_any_size_control(cmd: u32) -> bool {
     matches!(
         cmd,
         0x2080_012f | 0x2081_0108 | 0x2080_0102 | 0x2080_121b | 0x2080_019f | 0x2080_3002
@@ -1150,23 +1204,31 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if self.clients[slot].is_some_and(|client| client.owner != caller.owner) {
             return ControlPlan::Done(status::INVALID_CLIENT);
         }
-        let r620_gpu_name = request.cmd == crate::rmapi::gpu::CMD_GPU_NAME_STRING
-            && request.params_size == crate::rmapi::gpu::R620_GPU_NAME_PARAMS_SIZE;
-        // Parameter structures that grew between 580 and 620; GSP-RM validates them.
-        // The R620 NVML ABI grows these PMGR/thermal arrays. The 620.73.04
-        // library was seen issuing these sizes at 0xc1d76..0xc2600 and
-        // 0x107ffb..0x11583f; GSP-RM owns their validation and payloads.
-        let r620 = self.client_abi == client::ClientAbi::R620;
-        let r620_resized = r620 && r620_resized_control(request.cmd);
-        let expected = match r620_control_size(request.cmd) {
-            Some(size) if r620 => Some(size),
-            _ => control_info(request.cmd).map(|method| method.param_size),
+        // R620 client ABI (rm_api=620, the hardware-verified Ada runtime): the 620.73.04 sizes
+        // checked here, the GPU name at its 620 size, and the controls GSP-RM validates itself.
+        // R580 client ABI: the 580 table size, or the 620.73.04 size of a resized control
+        // (`r620_resized_control`, the sizes the stock 620 transcript served).
+        let size_ok = if self.client_abi == client::ClientAbi::R620 {
+            let r620_gpu_name = request.cmd == crate::rmapi::gpu::CMD_GPU_NAME_STRING
+                && request.params_size == crate::rmapi::gpu::R620_GPU_NAME_PARAMS_SIZE;
+            // Parameter structures that grew between 580 and 620; GSP-RM validates them.
+            // The R620 NVML ABI grows these PMGR/thermal arrays. The 620.73.04
+            // library was seen issuing these sizes at 0xc1d76..0xc2600 and
+            // 0x107ffb..0x11583f; GSP-RM owns their validation and payloads.
+            let expected = match r620_control_size(request.cmd) {
+                Some(size) => Some(size),
+                None => control_info(request.cmd).map(|method| method.param_size),
+            };
+            r620_gpu_name
+                || r620_any_size_control(request.cmd)
+                || expected.is_none_or(|size| size == request.params_size)
+        } else {
+            !control_info(request.cmd).is_some_and(|method| {
+                method.param_size != request.params_size
+                    && r620_resized_control(request.cmd) != Some(request.params_size)
+            })
         };
-        if (!r620_gpu_name
-            && !r620_resized
-            && expected.is_some_and(|size| size != request.params_size))
-            || (request.params_size != 0) != request.pointer_nonnull
-        {
+        if !size_ok || (request.params_size != 0) != request.pointer_nonnull {
             return ControlPlan::Done(status::INVALID_ARGUMENT);
         }
         ControlPlan::Copy(request.params_size as usize)

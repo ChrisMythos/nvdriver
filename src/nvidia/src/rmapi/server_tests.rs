@@ -67,11 +67,11 @@ fn r620_accepts_resized_controls() {
         0x2080_019f,
         0x2080_3002,
     ] {
-        assert!(r620_resized_control(cmd), "{cmd:#x}");
+        assert!(r620_any_size_control(cmd), "{cmd:#x}");
     }
     // legacy commands are sized by GSP-RM alone, not by this list
-    assert!(!r620_resized_control(0x2080_852e));
-    assert!(!r620_resized_control(0x2080_a613));
+    assert!(!r620_any_size_control(0x2080_852e));
+    assert!(!r620_any_size_control(0x2080_a613));
 }
 
 /// The controls NVML 620 sends at a size the 580 table does not have and stock checks exactly

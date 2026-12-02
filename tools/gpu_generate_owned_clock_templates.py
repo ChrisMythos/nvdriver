@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Immutable original clock templates and exact native constructor identities."""
 from pathlib import Path
 import json,argparse,hashlib,subprocess,re

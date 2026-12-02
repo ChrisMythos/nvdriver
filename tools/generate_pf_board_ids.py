@@ -1,4 +1,4 @@
-#!/home/geodd/.local/opt/rea-python/bin/python
+#!/usr/bin/env python3
 """Recover PF board policy from original Load instruction relocation operands."""
 from pathlib import Path
 import argparse,hashlib,json,struct,subprocess

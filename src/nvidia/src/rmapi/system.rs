@@ -222,6 +222,14 @@ impl GpuTable {
         gpu.facts = Some(facts);
         Ok(())
     }
+    /// GPU ID of an attached GPU instance (`device_id` in class `0x80` alloc params).
+    pub fn gpu_id_of_instance(&self, instance: u32) -> Option<u32> {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.attached.is_some_and(|a| a.gpu_instance == instance))
+            .map(|gpu| gpu.card.gpu_id)
+    }
     /// GPU instance of an attached GPU.
     pub fn instance_of(&self, gpu_id: u32) -> Option<u32> {
         self.gpus
@@ -244,6 +252,15 @@ impl GpuTable {
             .flatten()
             .find(|gpu| gpu.card.gpu_id == gpu_id)
             .map(|gpu| gpu.card.minor_number)
+    }
+    /// Finds a GPU by PCI address: the `nv_get_adapter_state(domain, bus, slot)` lookup
+    /// of the original (nv.c:4925), which walks its adapter list comparing `pci_info`.
+    pub fn find_by_pci(&self, domain: u32, bus: u8, slot: u8) -> Option<&Gpu> {
+        self.gpus.iter().flatten().find(|gpu| {
+            gpu.card.pci_info.domain == domain
+                && gpu.card.pci_info.bus == bus
+                && gpu.card.pci_info.slot == slot
+        })
     }
     /// Finds a GPU by its 16-byte UUID, returning `(minor_number, gpu_id)`.
     pub fn find_by_uuid(&self, uuid: &[u8; 16]) -> Option<(u32, u32)> {

@@ -716,7 +716,9 @@ impl Backend for KernelUvmBackend {
         // A GSP-client GPU (GA10x, R620 Ada): when GSP-RM refused the UNSET, its channels may still walk the tree: it is
         // kept (a leak, not a reuse)
         #[cfg(not(nv_rs_edu_guest))]
-        if _st != status::OK && find_tree(gpu_va_space).is_some_and(|t| crate::gsp_client::is_gsp_client(t.gpu_id)) {
+        if _st != status::OK && find_tree(gpu_va_space).is_some_and(|t| {
+            crate::gsp_route::ga10x_gpu(t.gpu_id) || crate::gsp_client::is_gsp_client(t.gpu_id)
+        }) {
             return Ok(());
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
@@ -1164,7 +1166,7 @@ impl Backend for KernelUvmBackend {
             }
             if !on_demand {
                 for tree in trees.iter_mut() {
-                    if tree.active {
+                    if tree.active && tree.owner == owner {
                         let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
                         if dma == 0
                             || !tree.map_page_4k(va, dma, false, Protection::ReadWriteAtomic, false)
@@ -1186,16 +1188,14 @@ impl Backend for KernelUvmBackend {
             if !on_demand {
                 for i in 0..allocated {
                     for tree in trees.iter() {
-                        if tree.active {
+                        if tree.active && tree.owner == owner {
                             tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
                         }
                     }
                 }
                 for tree in trees.iter() {
-                    if tree.active {
-                        invalidated &= unsafe {
-                            rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade)
-                        };
+                    if tree.active && tree.owner == owner {
+                        invalidated &= flush_tree_tlb_nonblocking(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade);
                     }
                 }
             }
@@ -1212,8 +1212,8 @@ impl Backend for KernelUvmBackend {
         }
         if !on_demand {
             for tree in trees.iter() {
-                if tree.active {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
+                if tree.active && tree.owner == owner {
+                    flush_tree_tlb_nonblocking(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade);
                 }
             }
         }
@@ -1231,8 +1231,12 @@ impl Backend for KernelUvmBackend {
     }
 
     fn managed_unmap(&mut self, base: u64) -> Result<(), Unavailable> {
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-        if let Some(slot) = table.iter_mut().find(|e| e.active && e.base == base) {
+        if let Some(slot) = table
+            .iter_mut()
+            .find(|e| e.active && e.owner == owner && e.base == base)
+        {
             free_managed_range_slot(slot);
         }
         Ok(())
@@ -1344,18 +1348,37 @@ impl ManagedRange {
 }
 
 static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
+static TLB_FLUSH_PENDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// The TLB invalidate of one page tree after page-table changes of kind `update`, from a path that may
+/// run under `mmap_lock` (`.mmap`, `vm_ops->close`) and so must not block on the RM API lock (lock
+/// order: RM API lock, then `mmap_lock`, then the UVM lock). The R620 GPU's invalidate needs no RM
+/// API lock (its runtime worker runs it) and always runs here; another GPU's runs when the lock is
+/// free and is otherwise deferred to the next UVM ioctl (`TLB_FLUSH_PENDING`). Returns false only
+/// when the R620 invalidate failed: what the changes removed must then be kept, not freed.
+fn flush_tree_tlb_nonblocking(gpu_id: u32, root_phys: u64, update: PteUpdate) -> bool {
+    match unsafe { rmapi_node::flush_gpu_tlb_trylock(gpu_id, root_phys, update) } {
+        Some(done) => done,
+        None => {
+            TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+            true
+        }
+    }
+}
 
 fn free_managed_range_slot(slot: &mut ManagedRange) {
     if !slot.active {
         return;
     }
+    let owner = slot.owner;
     let pages = slot.pages as usize;
     let ptr_array = slot.cpu_pages;
     let base = slot.base;
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     for i in 0..pages {
         for tree in trees.iter() {
-            if tree.active {
+            if tree.active && tree.owner == owner {
                 tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
             }
         }
@@ -1365,9 +1388,8 @@ fn free_managed_range_slot(slot: &mut ManagedRange) {
     // gpu_vaspace.c:1403-1409)
     let mut invalidated = true;
     for tree in trees.iter() {
-        if tree.active {
-            invalidated &=
-                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade) };
+        if tree.active && tree.owner == owner {
+            invalidated &= flush_tree_tlb_nonblocking(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade);
         }
     }
     if !ptr_array.is_null() {
@@ -1643,6 +1665,14 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
     unsafe {
         if !valid(file) || (block.is_null() && length != 0) {
             return EINVAL;
+        }
+        if TLB_FLUSH_PENDING.swap(false, core::sync::atomic::Ordering::AcqRel) {
+            let trees = &*ptr::addr_of!(PAGE_TREES);
+            for tree in trees.iter() {
+                if tree.active {
+                    rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade);
+                }
+            }
         }
         let slice = if length == 0 {
             &mut []

@@ -4,7 +4,7 @@ TASK_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$TASK_ROOT"
 TASK_OUT="$TASK_ROOT/target/pci-bridge"
 mkdir -p "$TASK_OUT"
-RUSTC=${RUSTC:-$HOME/.cargo/bin/rustc}
+RUSTC=${RUSTC:-$(command -v rustc || echo "$HOME/.cargo/bin/rustc")}
 cc -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o "$TASK_OUT/c-fixture"
 "$TASK_OUT/c-fixture"
 cc -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel -c tests/pci-mock/ffi.c -o "$TASK_OUT/c-adapter.o"

@@ -161,6 +161,20 @@ pub mod chip {
             }
         }
 
+        /// REA-verified 580.178.04 `(acr_hs_bundle, acr_sig_bundle)` pair for Maxwell/Pascal
+        /// (`_nv016827rm`/`_nv016823rm` GM20x, `_nv016828rm`/`_nv016825rm` GP100, `_nv016888rm` GP10x),
+        /// or `None` on GM107/GM108 which do not support ACR (`_nv016915rm`).
+        pub const fn acr_firmware_bundles(self) -> Option<(u32, u32)> {
+            match self {
+                Self::Gm107 | Self::Gm108 => None,
+                Self::Gm200 | Self::Gm204 | Self::Gm206 => Some((0x0114_32b8, 0x0114_3200)),
+                Self::Gp100 => Some((0x0114_3290, 0x0114_31b8)),
+                Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108 => {
+                    Some((0x0114_3150, 0x0114_3150))
+                }
+            }
+        }
+
         pub const fn is_maxwell_gen2(self) -> bool {
             matches!(self, Self::Gm200 | Self::Gm204 | Self::Gm206)
         }
@@ -1218,9 +1232,12 @@ pub mod pre_gsp_boot {
     pub const FALCON_MEMC_AINCR: u32 = 0x0200_0000;
     pub const FALCON_MEMC_SECURE: u32 = 0x1000_0000;
 
-    // MMU WPR registers
-    pub const NV_PFB_PRI_MMU_WPR_INFO_INDEX: u32 = 0x0010_0cd0;
-    pub const NV_PFB_PRI_MMU_WPR_INFO_DATA: u32 = 0x0010_0cd4;
+    // MMU VPR/WPR registers (`_nv016745rm`/`_nv016948rm`):
+    // 0x100cd0 is VPR_INFO; 0x100cd4 is self-indexed WPR_INFO (write index&0xf, read data).
+    pub const NV_PFB_PRI_MMU_VPR_INFO: u32 = 0x0010_0cd0;
+    pub const NV_PFB_PRI_MMU_WPR_INFO: u32 = 0x0010_0cd4;
+    pub const NV_PFB_PRI_MMU_WPR_INFO_INDEX: u32 = NV_PFB_PRI_MMU_WPR_INFO;
+    pub const NV_PFB_PRI_MMU_WPR_INFO_DATA: u32 = NV_PFB_PRI_MMU_WPR_INFO;
     pub const WPR_INFO_INDEX_ALLOW_READ: u32 = 0;
     pub const WPR_INFO_INDEX_ALLOW_WRITE: u32 = 1;
     pub const WPR_INFO_INDEX_WPR1_ADDR_LO: u32 = 2;
@@ -1268,25 +1285,96 @@ pub mod pre_gsp_boot {
         }
     }
 
-    /// Encode WPR1 region programming / query via `NV_PFB_PRI_MMU_WPR_INFO_INDEX/DATA`.
-    /// `wpr_lo_addr` and `wpr_hi_addr` are 4 KiB-aligned FB physical addresses (encoded >> 12).
+    /// Encode WPR1 region query via self-indexed `NV_PFB_PRI_MMU_WPR_INFO` (`0x100cd4`,
+    /// REA `_nv016745rm`/`_nv016948rm`).
     pub fn encode_wpr_query_mmio() -> [MmioOp; 4] {
         [
             MmioOp::Write32 {
-                reg: NV_PFB_PRI_MMU_WPR_INFO_INDEX,
+                reg: NV_PFB_PRI_MMU_WPR_INFO,
                 val: WPR_INFO_INDEX_WPR1_ADDR_LO,
             },
             MmioOp::Read32 {
-                reg: NV_PFB_PRI_MMU_WPR_INFO_DATA,
+                reg: NV_PFB_PRI_MMU_WPR_INFO,
             },
             MmioOp::Write32 {
-                reg: NV_PFB_PRI_MMU_WPR_INFO_INDEX,
+                reg: NV_PFB_PRI_MMU_WPR_INFO,
                 val: WPR_INFO_INDEX_WPR1_ADDR_HI,
             },
             MmioOp::Read32 {
-                reg: NV_PFB_PRI_MMU_WPR_INFO_DATA,
+                reg: NV_PFB_PRI_MMU_WPR_INFO,
             },
         ]
+    }
+
+    /// Decodes `(start, end_inclusive)` bytes from raw `NV_PFB_PRI_MMU_WPR_INFO` (`0x100cd4`)
+    /// `ADDR_LO` (`index=2`) and `ADDR_HI` (`index=3`) words (`_nv016745rm`).
+    pub const fn decode_wpr_bounds(lo_raw: u32, hi_raw: u32) -> Option<(u64, u64)> {
+        if (lo_raw & 0xf) != WPR_INFO_INDEX_WPR1_ADDR_LO
+            || (hi_raw & 0xf) != WPR_INFO_INDEX_WPR1_ADDR_HI
+        {
+            return None;
+        }
+        let start = ((lo_raw >> 4) as u64) << 12;
+        let last_base = ((hi_raw >> 4) as u64) << 12;
+        if start == 0 || last_base < start {
+            return None;
+        }
+        Some((start, last_base + 0x1_ffff))
+    }
+
+    /// Discovered GR & CE runlist IDs from `NV_PTOP_DEVICE_INFO` (`0x22700`, `_nv028142rm`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PtopRunlistDiscovery {
+        pub gr_runlist: u32,
+        pub ce_runlist: u32,
+        pub entries_scanned: u32,
+    }
+
+    /// Parses up to 64 `NV_PTOP_DEVICE_INFO` entries (`0x22700 + i*4`, `_nv028142rm`) to
+    /// extract real GR and CE runlist IDs on Maxwell/Pascal.
+    pub fn parse_ptop_device_info(
+        mut read32: impl FnMut(u32) -> Option<u32>,
+    ) -> PtopRunlistDiscovery {
+        let mut gr_runlist = 0u32;
+        let mut ce_runlist = 1u32;
+        let mut entries_scanned = 0u32;
+        let mut current_engine_type: Option<u32> = None;
+        let mut i = 0u32;
+        while i < 64 {
+            let Some(word) = read32(0x0002_2700 + i * 4) else {
+                break;
+            };
+            if word == 0 || word == 0xffff_ffff || (word >> 20) == 0xbad {
+                break;
+            }
+            entries_scanned += 1;
+            let entry_type = word & 0x3;
+            match entry_type {
+                // ENTRY_ENGINE_TYPE (3): engine enum in bits [30:26]
+                3 => {
+                    current_engine_type = Some((word >> 26) & 0x1f);
+                }
+                // ENTRY_DATA (1): runlist_id valid when bit 28 set, runlist in bits [13:9]
+                1 if (word & (1 << 28)) != 0 => {
+                    let rl = (word >> 9) & 0x1f;
+                    match current_engine_type {
+                        Some(0) => gr_runlist = rl,     // GR
+                        Some(1..=3) => ce_runlist = rl, // CE0..CE2
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            if (word & (1 << 31)) == 0 {
+                current_engine_type = None;
+            }
+            i += 1;
+        }
+        PtopRunlistDiscovery {
+            gr_runlist,
+            ce_runlist,
+            entries_scanned,
+        }
     }
 
     /// Exact `OBJPMU` reset (`_nv006032rm +0x78`):

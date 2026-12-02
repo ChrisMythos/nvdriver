@@ -1,14 +1,1 @@
 # cmd	reason (stock 620.73.04 served it successfully; our 580-derived table differs)
-0x101	real gap: unknown to the 580 table (stock 620 serves it, size 40)
-0x3d0f	real gap: unknown to the 580 table
-0x73010c	real gap: 620 params are 20 bytes, table has 16 (not in r620_resized_control)
-0x20800102	R620 resized control: accepted via r620_resized_control, size differs from the 580 table
-0x20800110	real gap: 620 params are 68 bytes, table has 132 (not in r620_resized_control)
-0x2080019f	R620 resized control: accepted via r620_resized_control, size differs from the 580 table
-0x2080121b	R620 resized control: accepted via r620_resized_control, size differs from the 580 table
-0x20801802	real gap: unknown to the 580 table
-0x20803002	R620 resized control: accepted via r620_resized_control, size differs from the 580 table
-0x2080852e	R620 resized control: accepted via r620_resized_control, size differs from the 580 table
-0x2080a612	R620 resized control: accepted via r620_resized_control, size differs from the 580 table
-0x2080a618	R620 resized control: accepted via r620_resized_control, size differs from the 580 table
-0x20810108	R620 resized control: accepted via r620_resized_control, size differs from the 580 table

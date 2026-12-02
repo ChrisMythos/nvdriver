@@ -34,23 +34,25 @@ static mut VERSION_CSTR_BUF: [u8; 64] = *b"580.178.04\0\0\0\0\0\0\0\0\0\0\0\0\0\
 /// Must be called while `nv_rs_rm_api_lock` is already held (identical to `register_live_gpu`).
 #[inline(never)]
 pub(crate) unsafe fn configure_live_display(boot0: u32, opt_display_fuse: u32) {
-    if (opt_display_fuse & 1) != 0 {
-        return;
+    unsafe {
+        if (opt_display_fuse & 1) != 0 {
+            return;
+        }
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        let arch_id = (boot0 >> 20) & 0x1ff;
+        let family = match arch_id {
+            0x140..=0x14f => ArchFamily::Volta,
+            0x160..=0x16f => ArchFamily::Turing,
+            0x170..=0x17f => ArchFamily::Ampere,
+            0x190..=0x19f => ArchFamily::Ada,
+            0x180..=0x18f => ArchFamily::Hopper,
+            0x1a0..=0x1af => ArchFamily::Blackwell1,
+            0x1b0..=0x1bf => ArchFamily::Blackwell2,
+            _ => ArchFamily::Volta,
+        };
+        // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
+        disp_mut().configure_display(family, 4, 0xff, 0x0f, &[]);
     }
-    use nv_rs_core::gpu::chip_arch::ArchFamily;
-    let arch_id = (boot0 >> 20) & 0x1ff;
-    let family = match arch_id {
-        0x140..=0x14f => ArchFamily::Volta,
-        0x160..=0x16f => ArchFamily::Turing,
-        0x170..=0x17f => ArchFamily::Ampere,
-        0x190..=0x19f => ArchFamily::Ada,
-        0x180..=0x18f => ArchFamily::Hopper,
-        0x1a0..=0x1af => ArchFamily::Blackwell1,
-        0x1b0..=0x1bf => ArchFamily::Blackwell2,
-        _ => ArchFamily::Volta,
-    };
-    // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
-    disp_mut().configure_display(family, 4, 0xff, 0x0f, &[]);
 }
 
 struct LockGuard;
@@ -74,23 +76,17 @@ impl Drop for LockGuard {
 
 #[inline(always)]
 unsafe fn reg_mut() -> &'static mut ModesetRegistry {
-    unsafe {
-        &mut *ptr::addr_of_mut!(MODESET_REG)
-    }
+    unsafe { &mut *ptr::addr_of_mut!(MODESET_REG) }
 }
 
 #[inline(always)]
 unsafe fn irqs_mut() -> &'static mut DispIrqRegistry {
-    unsafe {
-        &mut *ptr::addr_of_mut!(DISP_IRQS)
-    }
+    unsafe { &mut *ptr::addr_of_mut!(DISP_IRQS) }
 }
 
 #[inline(always)]
 unsafe fn disp_mut() -> &'static mut DisplayEngineState {
-    unsafe {
-        &mut *ptr::addr_of_mut!(DISP_ENGINE)
-    }
+    unsafe { &mut *ptr::addr_of_mut!(DISP_ENGINE) }
 }
 
 /// Registers a live probed GPU in the `nvidia-modeset` RM registry.
@@ -230,7 +226,14 @@ pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
             _ => return -22,
         };
         let _guard = LockGuard::acquire();
-        match irqs_mut().register(ev, gpu_id, head_or_dpy_mask, rg_line_num, callback_fn, user_data) {
+        match irqs_mut().register(
+            ev,
+            gpu_id,
+            head_or_dpy_mask,
+            rg_line_num,
+            callback_fn,
+            user_data,
+        ) {
             Ok(slot) => slot as i32,
             Err(_) => -22,
         }
@@ -267,7 +270,9 @@ pub unsafe extern "C" fn nv_rs_modeset_dispatch_irq(
         let count = {
             let _guard = LockGuard::acquire();
             match ev {
-                DispIrqEventKind::Hotplug => irqs_mut().record_hotplug(head_or_dpy, extra_unplug_mask),
+                DispIrqEventKind::Hotplug => {
+                    irqs_mut().record_hotplug(head_or_dpy, extra_unplug_mask)
+                }
                 DispIrqEventKind::Vblank => {
                     let _ = irqs_mut().increment_vblank(head_or_dpy);
                 }
@@ -451,7 +456,10 @@ pub unsafe extern "C" fn nv_rs_modeset_get_rm_ops(rm_ops: *mut NvModesetRmOps) -
             return NvStatus(0x1f).0;
         }
         let mut ver_buf = [0u8; 64];
-        let ver_len = nv_rs_core::rmapi::client::copy_driver_version(nv_rs_core::rmapi::client::ClientAbi::R580, &mut ver_buf);
+        let ver_len = nv_rs_core::rmapi::client::copy_driver_version(
+            nv_rs_core::rmapi::client::ClientAbi::R580,
+            &mut ver_buf,
+        );
         let expected = if ver_len > 0 {
             &ver_buf[..ver_len]
         } else {

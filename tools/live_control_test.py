@@ -1,9 +1,19 @@
 #!/usr/bin/env python3
 """Test only the isolated Rust control node; never opens a GPU device."""
-import os,fcntl,struct,errno,json,hashlib,pathlib
+import ctypes,os,struct,errno,json,hashlib,pathlib
+_LIBC=ctypes.CDLL(None,use_errno=True)
+_LIBC.ioctl.argtypes=[ctypes.c_int,ctypes.c_ulong,ctypes.c_void_p]
+_LIBC.ioctl.restype=ctypes.c_int
 R=pathlib.Path(__file__).resolve().parent.parent;checks=[]
 def req(n,size):return 0xc0004600|(size<<16)|n
-def call(fd,n,buf):fcntl.ioctl(fd,req(n,len(buf)),buf,True);return buf
+def call(fd,n,buf):
+ arr=(ctypes.c_char*len(buf)).from_buffer(buf) if len(buf) else None
+ ptr=ctypes.addressof(arr) if arr is not None else 0
+ ctypes.set_errno(0)
+ if _LIBC.ioctl(fd,req(n,len(buf)),ptr)<0:
+  err=ctypes.get_errno()
+  raise OSError(err,os.strerror(err))
+ return buf
 
 def check(name,value):
  checks.append({'check':name,'passed':bool(value)});assert value,name

@@ -4,7 +4,7 @@ TASK_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$TASK_ROOT"
 TASK_OUT="$TASK_ROOT/target/dma-bridge"
 mkdir -p "$TASK_OUT"
-RUSTC=${RUSTC:-$HOME/.cargo/bin/rustc}
+RUSTC=${RUSTC:-$(command -v rustc || echo "$HOME/.cargo/bin/rustc")}
 cc -std=c11 -Wall -Wextra -Werror -pthread -Itests/dma-mock tests/dma-mock/fixture.c -o "$TASK_OUT/c-fixture"
 "$TASK_OUT/c-fixture"
 cc -std=c11 -Wall -Wextra -Werror -pthread -Itests/dma-mock -c tests/dma-mock/ffi.c -o "$TASK_OUT/c-adapter.o"

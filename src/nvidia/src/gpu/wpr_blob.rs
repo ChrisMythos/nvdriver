@@ -497,8 +497,35 @@ pub fn compose_gv100_into(
     .map_err(Error::Netlist)?;
     let images = Images::from_selected(&netlist, gv100::NETLIST_SLOT, Architecture::Falcon)
         .map_err(Error::Images)?;
-    let fecs = Plan::selected_gv100(
+    gv100_gr_clients(
+        pack,
+        inputs,
         &images,
+        (fecs_bootloader, gpccs_bootloader),
+        (nvdec_segments, pmu_loader, sec2_loader),
+        workspace,
+        output,
+        composed,
+    )
+}
+
+/// The FECS and GPCCS plans, then the clients (`gv100_clients`), on a frame of their own: with
+/// the plans in `compose_gv100_into`'s frame the kernel build can pass the 1,024-byte stack
+/// budget (the guest build did, at 1,032 bytes).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn gv100_gr_clients<'a>(
+    pack: &Pack<'a>,
+    inputs: &Gv100Inputs,
+    images: &Images<'a>,
+    (fecs_bootloader, gpccs_bootloader): (&'a [u8], &'a [u8]),
+    (nvdec_segments, pmu_loader, sec2_loader): (Segments, Loader, Loader),
+    workspace: &mut Workspace,
+    output: &mut [u8],
+    composed: &mut Composed,
+) -> Result<(), Error> {
+    let fecs = Plan::selected_gv100(
+        images,
         Kind::Fecs,
         Assets {
             bootloader: fecs_bootloader,
@@ -510,7 +537,7 @@ pub fn compose_gv100_into(
     )
     .map_err(Error::Image)?;
     let gpccs = Plan::selected_gv100(
-        &images,
+        images,
         Kind::Gpccs,
         Assets {
             bootloader: gpccs_bootloader,

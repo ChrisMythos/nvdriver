@@ -4,7 +4,7 @@ TASK_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$TASK_ROOT"
 TASK_OUT="$TASK_ROOT/target/pf-software"
 mkdir -p "$TASK_OUT"
-RUSTC=${RUSTC:-$HOME/.cargo/bin/rustc}
+RUSTC=${RUSTC:-$(command -v rustc || echo "$HOME/.cargo/bin/rustc")}
 cc -std=c11 -Wall -Wextra -Werror -c tests/pf-software/ffi.c -o "$TASK_OUT/adapter.o"
 cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -c tests/pf-software/registry.c -o "$TASK_OUT/registry.o"
 "$RUSTC" --edition=2024 --crate-name nv_rs_abi --crate-type=rlib src/common/abi/src/lib.rs -o "$TASK_OUT/libnv_rs_abi.rlib"

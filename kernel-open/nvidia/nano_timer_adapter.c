@@ -66,7 +66,7 @@ static int create(nv_rs_nano_callback callback,void *payload,
     owner->callback=callback;owner->payload=payload;
     owner->jiffy=jiffy;
     if(jiffy)timer_setup(&owner->jiffy_timer,fire_jiffy,0);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+#if defined(NV_RS_HAVE_HRTIMER_SETUP) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
     else hrtimer_setup(&owner->timer,fire,CLOCK_MONOTONIC,HRTIMER_MODE_REL);
 #else
     else {hrtimer_init(&owner->timer,CLOCK_MONOTONIC,HRTIMER_MODE_REL);owner->timer.function=fire;}

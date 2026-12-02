@@ -9,7 +9,7 @@
 # like any CUDA program; it never swaps drivers.
 set -u
 cd "$(dirname "$0")/../.." || exit 2
-sh tools/dev_health.sh pre >/dev/null 2>&1 || { echo "dev_health pre failed; not replaying"; exit 1; }
+[ ! -f tools/dev_health.sh ] || sh tools/dev_health.sh pre >/dev/null 2>&1 || { echo "dev_health pre failed; not replaying"; exit 1; }
 [ -d /sys/module/nvidia_rs ] || { echo "nvidia_rs is not loaded"; exit 1; }
 UPDATE=
 [ "${1:-}" = "--update" ] && UPDATE=--update-baseline

@@ -4,11 +4,7 @@ TASK_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$TASK_ROOT"
 TASK_OUT="$TASK_ROOT/target/timeout-runtime"
 mkdir -p "$TASK_OUT"
-RUSTC=${RUSTC:-$HOME/.cargo/bin/rustc}
-# ripgrep is optional; fall back to POSIX grep -E for these simple patterns.
-has() {
-    if command -v rg >/dev/null 2>&1; then rg -q "$1" "$2"; else grep -Eq "$1" "$2"; fi
-}
+RUSTC=${RUSTC:-$(command -v rustc || echo "$HOME/.cargo/bin/rustc")}
 cc -std=c11 -Wall -Wextra -Werror -c tests/timeout-runtime/ffi.c -o "$TASK_OUT/cpu.o"
 cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -c tests/pf-software/registry.c -o "$TASK_OUT/registry.o"
 cc -std=c11 -pthread -Wall -Wextra -Werror -c tests/thread-state/ffi.c -o "$TASK_OUT/thread.o"
@@ -25,7 +21,7 @@ for negative in identity record; do
         echo "ERROR: escaping $negative borrow was accepted" >&2
         exit 1
     fi
-    has 'error\[E0515\]' "$TASK_OUT/invalid-$negative.log"
-    has "local variable .*${invalid_local}" "$TASK_OUT/invalid-$negative.log"
+    grep -Eq 'error\[E0515\]' "$TASK_OUT/invalid-$negative.log"
+    grep -Eq "local variable .*${invalid_local}" "$TASK_OUT/invalid-$negative.log"
     echo "Scoped $negative compile-fail check passed"
 done

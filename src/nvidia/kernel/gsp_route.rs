@@ -459,7 +459,9 @@ fn validate(cmd: u32, params_len: usize) -> Result<(), u32> {
     let Some(m) = nv_rs_core::rmapi::server::control_info(cmd) else {
         return Err(ST_NOT_SUPPORTED);
     };
-    if m.param_size as usize != params_len {
+    if m.param_size as usize != params_len
+        && nv_rs_core::rmapi::server::r620_resized_control(cmd) != Some(params_len as u32)
+    {
         return Err(ST_INVALID_ARGUMENT);
     }
     if m.flags & RMCTRL_INTERNAL != 0 {
@@ -488,7 +490,7 @@ fn validate(cmd: u32, params_len: usize) -> Result<(), u32> {
 /// kernel side's own. `Some(ioctl result)` when handled.
 #[inline(never)]
 pub(crate) fn pre(
-    node: &Node,
+    node: &mut Node,
     owner: u64,
     escape: u32,
     top: &mut [u8],
@@ -691,13 +693,27 @@ pub(crate) fn pre(
         params.len() as u32,
         err(r),
     );
-    // a GSP-RM refusal: nvdriver's own answer
-    if r != Ok(0) {
-        return None;
+    // Only fall back to nvdriver's native server when GSP-RM explicitly reports NOT_SUPPORTED
+    // (or a transport error occurs); return real GSP-RM status codes (e.g. INVALID_ARGUMENT) directly.
+    match r {
+        Ok(0) => {}
+        Ok(ST_NOT_SUPPORTED) | Err(_) => return None,
+        Ok(st) => {
+            wr(top, 28, st);
+            return Some(0);
+        }
     }
     if cmd == 0x2080_0170 || cmd == 0x2080_2a0a {
         // answers NVIDIA's kernel side shapes from GSP-RM's (the engines it exposes, CE roles)
         objs::kernel_view(g, cmd, params);
+    } else if cmd == 0x2080_1303 && params.len() >= 4 {
+        // NV2080_CTRL_CMD_FB_GET_INFO_V2: client VRAM lives in the kernel-side heap, so
+        // HEAP_SIZE (0x09), LARGEST_FREE_REGION_SIZE_KB (0x12), and HEAP_FREE (0x16)
+        // must come from `Node`'s VRAM allocator.
+        if let Err(st) = patch_fb_info_v2_heap(g, node, m.gpu, params) {
+            wr(top, 28, st);
+            return Some(0);
+        }
     }
     wr(top, 28, 0);
     Some(0)
@@ -929,6 +945,69 @@ fn r620_pre_object(
     }
 }
 
+/// Overrides client-VRAM heap indices (`HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12,
+/// `HEAP_FREE` 0x16) in a `0x2080_1303` (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) reply using the
+/// kernel-side client heap `[heap_base, client_last]` and `Node`'s live video-memory accounting.
+#[inline(never)]
+fn patch_fb_info_v2_heap(
+    g: &Ga10xGpu,
+    node: &mut Node,
+    gpu_id: u32,
+    params: &mut [u8],
+) -> Result<(), u32> {
+    let count = (rd(params, 0) as usize).min(128);
+    if params.len() < 4 + count * 8 {
+        return Ok(());
+    }
+    let mut needs_total = false;
+    let mut needs_free = false;
+    let mut needs_largest_free = false;
+    for i in 0..count {
+        match rd(params, 4 + i * 8) {
+            0x09 => needs_total = true,
+            0x12 => needs_largest_free = true,
+            0x16 => needs_free = true,
+            _ => {}
+        }
+    }
+    if !needs_total && !needs_free && !needs_largest_free {
+        return Ok(());
+    }
+    let region = nv_rs_core::rmapi::memory::Extent {
+        base: g.mem.info.heap_base,
+        last: g.mem.client_last,
+    };
+    let total = if region.base <= region.last {
+        region.last.saturating_sub(region.base).saturating_add(1)
+    } else {
+        0
+    };
+    let total_kib = (total >> 10).min(u64::from(u32::MAX)) as u32;
+    let (free_kib, largest_free_kib) = if needs_free || needs_largest_free {
+        let (used, largest_free) = node
+            .classes
+            .memory
+            .video_heap_stats(gpu_id, region)
+            .map_err(|st| st.0)?;
+        let free = total.saturating_sub(used);
+        (
+            (free >> 10).min(u64::from(u32::MAX)) as u32,
+            (largest_free >> 10).min(u64::from(u32::MAX)) as u32,
+        )
+    } else {
+        (0, 0)
+    };
+    for i in 0..count {
+        match rd(params, 4 + i * 8) {
+            0x09 => wr(params, 8 + i * 8, total_kib),
+            0x12 => wr(params, 8 + i * 8, largest_free_kib),
+            0x16 => wr(params, 8 + i * 8, free_kib),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// After a successful native execution: device / subdevice allocations and frees mirrored into GSP-RM, and the
 /// GSP-RM objects of a GA10x GPU given their kernel-side parts. A GSP-RM failure is returned in the escape's status.
 #[inline(never)]
@@ -1124,9 +1203,12 @@ fn keep_channel_video(node: &mut Node, g: &Ga10xGpu, client: u32) {
     });
 }
 
-/// The classes that live in GSP-RM on a GA10x GPU (nvdriver keeps a placeholder for the handle).
+/// The classes that live in GSP-RM on Turing–Blackwell GPUs (nvdriver keeps a placeholder for the handle).
 fn gsp_only(class: u32) -> bool {
-    matches!(class, 0xa06c | 0x9067 | 0xc56f | 0xc7c0 | 0xc7b5 | 0x2081)
+    matches!(class, 0xa06c | 0x9067 | 0x2081)
+        || is_gsp_channel_class(class)
+        || is_gsp_gr_class(class)
+        || is_gsp_copy_class(class)
 }
 
 /// The mirror of an allocation; `Some(status)` when it concerned a GA10x GPU (non-zero: the escape fails).
@@ -1258,7 +1340,7 @@ fn post_alloc(
             } else if class == 0x9067 {
                 objs::ctxshare_alloc(g, client, parent, object, p)
             } else if is_gsp_channel_class(class) {
-                channel(node, g, client, parent, object, p)
+                channel(node, g, client, parent, object, class, p)
             } else if is_gsp_gr_class(class) {
                 match subdevice_of(client, par.gpu) {
                     Some(sub) => objs::gr_object_alloc(g, client, sub, parent, object, class, p),
@@ -1706,12 +1788,14 @@ fn free_memory_users(client: u32, owner: u64, object: u32) -> Option<u32> {
 /// `AMPERE_CHANNEL_GPFIFO_A`: USERD = hUserdMemory[0] (+0x20) + userdOffset[0] (+0x40), which must be video memory
 /// with the 512-byte USERD inside it; the error notifier = hObjectError (+0), its first system-memory page.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn channel(
     node: &mut Node,
     g: &mut Ga10xGpu,
     client: u32,
     parent: u32,
     object: u32,
+    class: u32,
     p: &mut [u8],
 ) -> Result<u32, i32> {
     let userd_off = u64::from(rd(p, 0x40)) | u64::from(rd(p, 0x44)) << 32;
@@ -1745,7 +1829,7 @@ fn channel(
         err_pa as u32,
         (err_pa >> 32) as u32,
     );
-    objs::channel_alloc(g, client, parent, object, p, userd_pa, err_pa, err_token)
+    objs::channel_alloc(g, client, parent, object, class, p, userd_pa, err_pa, err_token)
 }
 
 fn subdevice_of(client: u32, gpu: u32) -> Option<u32> {
@@ -2093,7 +2177,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
 #[inline(never)]
 pub(crate) fn ga10x_stop_channel(client: u32, handle: u32) -> Option<u32> {
     let m = find(client, handle)?;
-    if m.class != 0xc56f {
+    if !is_gsp_channel_class(m.class) {
         return None;
     }
     let g = layer(m.gpu)?;
@@ -2101,16 +2185,17 @@ pub(crate) fn ga10x_stop_channel(client: u32, handle: u32) -> Option<u32> {
     Some(status(objs::stop_channel(g, client, sub, handle)))
 }
 
-/// True when `gpu` is a GA10x GPU run by GSP-RM.
+/// True when `gpu` is a Turing–Blackwell GPU run by GSP-RM.
 pub(crate) fn ga10x_gpu(gpu: u32) -> bool {
-    ga10x::is_ga10x(gpu)
+    ga10x::is_ga10x(gpu) || crate::gsp_bringup::has_active_session(gpu)
 }
 
 /// A leaf PTE for a GPU a GSP-client layer runs (a GA10x on GSP-RM 580, or the R620 Ada session; Turing+ either way):
 /// the Volta kinds UVM uses mapped to Turing's (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06, SMSKED_MESSAGE 0xca ->
 /// 0x0f; `gsp_client::turing_pte_kind`). Other GPUs keep theirs.
 pub(crate) fn ga10x_kind(gpu: u32, pte: u64) -> u64 {
-    if !crate::gsp_client::is_gsp_client(gpu) {
+    // `ga10x_gpu` keeps the GPUs of a live legacy GSP-RM session (`gsp_bringup`) in, as before.
+    if !(ga10x_gpu(gpu) || crate::gsp_client::is_gsp_client(gpu)) {
         return pte;
     }
     nv_rs_core::gpu::gsp_client::turing_pte_kind(pte)
@@ -2170,7 +2255,7 @@ pub(crate) fn ga10x_retain_into(
     let Some(m) = find(client, object) else {
         return false;
     };
-    if m.class != 0xc56f {
+    if !is_gsp_channel_class(m.class) {
         return false;
     }
     let Some(g) = layer(m.gpu) else {
@@ -2255,7 +2340,7 @@ fn r620_retain_into(
 #[inline(never)]
 pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> Option<u32> {
     let m = find(client, handle)?;
-    if m.class != 0xc56f {
+    if !is_gsp_channel_class(m.class) {
         return None;
     }
     let g = layer(m.gpu)?;

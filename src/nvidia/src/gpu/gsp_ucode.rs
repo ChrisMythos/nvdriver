@@ -60,11 +60,78 @@ pub const BOOTER_LOAD_GA102: &[u8] = include_bytes!("ucode/booter_load_ga102.bin
 pub const BOOTER_UNLOAD_GA102: &[u8] = include_bytes!("ucode/booter_unload_ga102.bin");
 
 /// Returns the bootloader ucode for a firmware family, or `None` when this tree does
-/// not carry that family's image yet.
+/// not carry an embedded image for that family (use [`bootloader_firmware_name`] to load
+/// via `request_firmware` from `/lib/firmware/nvidia/`).
 pub const fn bootloader_for(family: GspFirmwareChipFamily) -> Option<GspBootUcode> {
     match family {
         GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x => Some(TU10X),
         GspFirmwareChipFamily::Ga10x => Some(GA10X),
+        _ => None,
+    }
+}
+
+/// Firmware filename for external `request_firmware` loading of `gsp_rm_boot` across all
+/// GSP-RM generations (`TU10x`/`TU11x`, `GA100`, `GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`).
+pub const fn bootloader_firmware_name(family: GspFirmwareChipFamily) -> &'static str {
+    match family {
+        GspFirmwareChipFamily::Tu10x | GspFirmwareChipFamily::Tu11x => {
+            "nvidia/tu102/gsp/bootloader-580.bin"
+        }
+        GspFirmwareChipFamily::Ga100 => "nvidia/ga100/gsp/bootloader-580.bin",
+        GspFirmwareChipFamily::Ga10x => "nvidia/ga102/gsp/bootloader-580.bin",
+        GspFirmwareChipFamily::Ad10x => "nvidia/ad102/gsp/bootloader-580.bin",
+        GspFirmwareChipFamily::Gh100 => "nvidia/gh100/gsp/bootloader-580.bin",
+        GspFirmwareChipFamily::Gb10x | GspFirmwareChipFamily::Gb10y => {
+            "nvidia/gb100/gsp/bootloader-580.bin"
+        }
+        GspFirmwareChipFamily::Gb20x | GspFirmwareChipFamily::Gb20y => {
+            "nvidia/gb202/gsp/bootloader-580.bin"
+        }
+        GspFirmwareChipFamily::Null => "",
+    }
+}
+
+/// Firmware filename pair `(booter_load, booter_unload)` for SEC2 HS Booter Load/Unload
+/// across all GSP-RM generations.
+pub const fn booter_firmware_names(
+    family: GspFirmwareChipFamily,
+) -> Option<(&'static str, &'static str)> {
+    match family {
+        GspFirmwareChipFamily::Tu10x => Some((
+            "nvidia/tu102/gsp/booter_load-580.bin",
+            "nvidia/tu102/gsp/booter_unload-580.bin",
+        )),
+        GspFirmwareChipFamily::Tu11x => Some((
+            "nvidia/tu116/gsp/booter_load-580.bin",
+            "nvidia/tu116/gsp/booter_unload-580.bin",
+        )),
+        GspFirmwareChipFamily::Ga100 => Some((
+            "nvidia/ga100/gsp/booter_load-580.bin",
+            "nvidia/ga100/gsp/booter_unload-580.bin",
+        )),
+        GspFirmwareChipFamily::Ga10x => Some((
+            "nvidia/ga102/gsp/booter_load-580.bin",
+            "nvidia/ga102/gsp/booter_unload-580.bin",
+        )),
+        GspFirmwareChipFamily::Ad10x => Some((
+            "nvidia/ad102/gsp/booter_load-580.bin",
+            "nvidia/ad102/gsp/booter_unload-580.bin",
+        )),
+        // GH100 / GB10x / GB20x boot GSP directly via FMC (no SEC2 Booter Load).
+        GspFirmwareChipFamily::Gh100
+        | GspFirmwareChipFamily::Gb10x
+        | GspFirmwareChipFamily::Gb10y
+        | GspFirmwareChipFamily::Gb20x
+        | GspFirmwareChipFamily::Gb20y
+        | GspFirmwareChipFamily::Null => None,
+    }
+}
+
+/// Firmware filename for cold-boot AD10x SEC2 Scrubber ucode (`SecurescrubUcode_AD10X`),
+/// matching standard `linux-firmware` placement under `nvidia/ad102/gsp/`.
+pub const fn scrubber_firmware_name(family: GspFirmwareChipFamily) -> Option<&'static str> {
+    match family {
+        GspFirmwareChipFamily::Ad10x => Some("nvidia/ad102/gsp/scrubber-580.bin"),
         _ => None,
     }
 }

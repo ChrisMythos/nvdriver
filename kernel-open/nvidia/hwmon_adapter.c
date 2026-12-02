@@ -96,7 +96,10 @@ static int nv_rs_hwmon_read(struct device *dev,
         return -EOPNOTSUPP;
     case hwmon_power:
         if (attr == hwmon_power_average) {
-            *val = (long)atomic_read(&slot->power_uw);
+            int uw = atomic_read(&slot->power_uw);
+            if (uw <= 0)
+                return -ENODATA;
+            *val = (long)uw;
             return 0;
         }
         if (attr == hwmon_power_cap) {
@@ -241,13 +244,15 @@ void nv_rs_hwmon_unregister(struct pci_dev *pdev)
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
         if (nv_rs_hwmon_slots[i].in_use && nv_rs_hwmon_slots[i].pdev == pdev) {
             struct device *hwmon = nv_rs_hwmon_slots[i].hwmon_dev;
-            nv_rs_hwmon_slots[i].in_use = false;
             nv_rs_hwmon_slots[i].hwmon_dev = NULL;
             nv_rs_hwmon_slots[i].pdev = NULL;
             nv_rs_hwmon_slots[i].gpu_id = 0;
             mutex_unlock(&nv_rs_hwmon_lock);
             if (hwmon)
                 hwmon_device_unregister(hwmon);
+            mutex_lock(&nv_rs_hwmon_lock);
+            nv_rs_hwmon_slots[i].in_use = false;
+            mutex_unlock(&nv_rs_hwmon_lock);
             return;
         }
     }

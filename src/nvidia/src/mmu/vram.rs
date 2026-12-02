@@ -56,6 +56,65 @@ impl Discovered {
         self.wpr
     }
 }
+/// 3-tier VRAM sizing across Maxwell–Blackwell (`_nv005925rm`):
+/// - Maxwell (`GM10x`/`GM20x`, `_nv041677rm`): `NV_PFB_FBPA_CSTATUS` (`0x10f20c`, MB in `[19:0]`).
+/// - Pascal/Volta/Turing (`GP10x`/`GV100`/`TU10x`, `_nv041679rm`): `0x100ce0` bitfield (`usable_bytes`).
+/// - Ampere+ (`GA100+`, `_nv041678rm`): `0x1183a4` (MB in `[19:0]` `<< 20`).
+pub fn read_vram_bytes_for_family(
+    family: crate::gpu::chip_arch::ArchFamily,
+    mut read32: impl FnMut(u32) -> Option<u32>,
+) -> Option<u64> {
+    use crate::gpu::chip_arch::ArchFamily;
+    let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
+    let bytes = match family {
+        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => {
+            if let Some(raw) = read32(0x0010_f20c).filter(|&v| valid(v)) {
+                let mb = u64::from(raw & 0x000f_ffff);
+                if mb >= 64 {
+                    mb << 20
+                } else {
+                    usable_bytes(read32(0x0010_0ce0).filter(|&v| valid(v))?)
+                }
+            } else {
+                usable_bytes(read32(0x0010_0ce0).filter(|&v| valid(v))?)
+            }
+        }
+        ArchFamily::Pascal | ArchFamily::Volta | ArchFamily::Turing => {
+            usable_bytes(read32(0x0010_0ce0).filter(|&v| valid(v))?)
+        }
+        ArchFamily::Ampere
+        | ArchFamily::Ada
+        | ArchFamily::Hopper
+        | ArchFamily::Blackwell1
+        | ArchFamily::Blackwell2
+        | ArchFamily::Rubin => {
+            let raw = read32(0x0011_83a4).filter(|&v| valid(v))?;
+            u64::from(raw & 0x000f_ffff) << 20
+        }
+    };
+    if (0x0400_0000..=(1u64 << 42)).contains(&bytes) {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+/// Clamps detected physical VRAM size downward when an opt-in `vram_limit_mb` override is set
+/// (`#174`: allows unlocked CMP 100-100 / CMP 170HX cards with defective upper HBM banks to clamp
+/// cleanly to their verified good ceiling as a single source of truth; never exceeds `detected_bytes`).
+#[inline]
+pub const fn clamp_vram_bytes(detected_bytes: u64, limit_mb: u32) -> u64 {
+    if limit_mb == 0 {
+        return detected_bytes;
+    }
+    let limit_bytes = (limit_mb as u64) << 20;
+    if limit_bytes < detected_bytes {
+        limit_bytes
+    } else {
+        detected_bytes
+    }
+}
+
 #[derive(Default)]
 pub struct Probe {
     wpr_selector: Option<u32>,
@@ -414,5 +473,19 @@ mod tests {
         assert_eq!(probe.discover(&mut io), Err(Error::VprScrubRequired));
         assert!(!probe.recovery_required());
         assert_eq!((io.wpr, io.vpr), (5, 7));
+    }
+
+    #[test]
+    fn clamp_vram_bytes_preserves_unlocked_cmp_and_clamps_downward_only() {
+        let g12 = 12u64 << 30;
+        let g64 = 64u64 << 30;
+        let g80 = 80u64 << 30;
+        // 0 = unclamped (preserves full 12 GiB CMP 100-100 / 64 GiB CMP 170HX).
+        assert_eq!(clamp_vram_bytes(g12, 0), g12);
+        assert_eq!(clamp_vram_bytes(g64, 0), g64);
+        // Clamps 80 GiB CMP 170HX safely down to 40 GiB (40960 MiB).
+        assert_eq!(clamp_vram_bytes(g80, 40960), 40u64 << 30);
+        // Never exceeds physical detected VRAM.
+        assert_eq!(clamp_vram_bytes(g12, 65536), g12);
     }
 }

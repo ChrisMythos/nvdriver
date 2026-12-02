@@ -331,6 +331,31 @@ pub const fn arch_uvm_classes(family: ArchFamily) -> (u32, u32, u32, u32) {
     }
 }
 
+/// Exact per-chip UVM class lookup splitting Pascal `GP100` (`0x130` -> `0xc0b5`/`0xc0c0`)
+/// from `GP102..GP108` (`0x131..=0x13f` -> `0xc1b5`/`0xc1c0`).
+pub const fn arch_uvm_classes_for_boot0(boot0: u32) -> (u32, u32, u32, u32) {
+    let arch = (boot0 >> 20) & 0x1ff;
+    match arch {
+        0x130 => (0xc06f, 0xc0b5, 0xc0c0, 0),
+        0x131..=0x13f => (0xc06f, 0xc1b5, 0xc1c0, 0),
+        _ => {
+            let family = match arch {
+                0x110..=0x11f => ArchFamily::Maxwell1,
+                0x120..=0x12f => ArchFamily::Maxwell2,
+                0x140..=0x14f => ArchFamily::Volta,
+                0x160..=0x16f => ArchFamily::Turing,
+                0x170..=0x17f => ArchFamily::Ampere,
+                0x180..=0x18f => ArchFamily::Hopper,
+                0x190..=0x19f => ArchFamily::Ada,
+                0x1a0..=0x1af => ArchFamily::Blackwell1,
+                0x1b0..=0x1bf => ArchFamily::Blackwell2,
+                _ => ArchFamily::Volta,
+            };
+            arch_uvm_classes(family)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

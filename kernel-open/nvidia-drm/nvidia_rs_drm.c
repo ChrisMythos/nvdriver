@@ -150,7 +150,7 @@ static struct drm_driver nv_rs_drm_driver = {
     .prime_fd_to_handle = drm_gem_prime_fd_to_handle,
     .name = "nvidia-rs-drm",
     .desc = "nvdriver clean-room Rust DRM GEM/PRIME/Syncobj/KMS driver",
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 14, 0)
+#if defined(NV_RS_HAVE_DRM_DRIVER_DATE) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 14, 0))
     .date = "20261201",
 #endif
     .major = 1,

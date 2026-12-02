@@ -261,6 +261,564 @@ pub fn restore_gv100_hbm(
     program_coeff(io, original, delay_us).is_some()
 }
 
+/// Programs GV100 HBM2 PLL to `target_ndiv` in `[MIN_STOCK_NDIV, MAX_SAFE_NDIV]`
+/// (supporting both upward unlock and downward stability backoff / live sysfs step-down).
+pub fn set_gv100_hbm_ndiv(
+    io: &mut impl RegisterIo,
+    target_ndiv: u8,
+    mut delay_us: impl FnMut(u32),
+) -> HbmUnlockStatus {
+    if target_ndiv == 0 {
+        return HbmUnlockStatus::Skipped;
+    }
+    let target = target_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV);
+    let Some(from) = survey_gv100_hbm(io) else {
+        return HbmUnlockStatus::FailedRolledBack;
+    };
+    if from.mdiv() != STOCK_MDIV
+        || from.pldiv() != STOCK_PLDIV
+        || from.ndiv() < MIN_STOCK_NDIV
+        || from.ndiv() > MAX_SAFE_NDIV
+    {
+        return HbmUnlockStatus::Skipped;
+    }
+    if from.ndiv() == target {
+        return HbmUnlockStatus::AlreadyAtOrAbove { current: from };
+    }
+    let to = from.with_ndiv(target);
+    match program_coeff(io, to, &mut delay_us) {
+        Some(lock_us) => HbmUnlockStatus::Unlocked { from, to, lock_us },
+        None => {
+            let _ = program_coeff(io, from, &mut delay_us);
+            HbmUnlockStatus::FailedRolledBack
+        }
+    }
+}
+
+/// Stock GV100 Tesla V100 HBM2 NDIV (`65` = 877.5 MHz at 27 MHz XTAL / 2).
+pub const STOCK_V100_NDIV: u8 = 65;
+
+/// Deterministic GV100 HBM2 stability backoff ladder (NDIV -> MHz at 27 MHz XTAL / 2):
+/// `82` (1107.0 MHz) -> `78` (1053.0 MHz) -> `74` (999.0 MHz) -> `70` (945.0 MHz)
+/// -> `67` (904.5 MHz) -> `65` (877.5 MHz stock).
+pub const HBM_BACKOFF_LADDER: [u8; 6] = [82, 78, 74, 70, 67, STOCK_V100_NDIV];
+
+/// Returns the next lower stability rung strictly below `current_ndiv`, or `None` if already
+/// at or below stock (`65` = 877.5 MHz).
+#[inline]
+pub const fn next_lower_hbm_ndiv(current_ndiv: u8) -> Option<u8> {
+    let mut i = 0usize;
+    while i < HBM_BACKOFF_LADDER.len() {
+        let rung = HBM_BACKOFF_LADDER[i];
+        if rung < current_ndiv {
+            return Some(rung);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Adaptive HBM2 stability backoff controller: starts at flagship `82` (1107 MHz) and
+/// automatically steps down on CE timeout, ECC poison/error, or RC fault until stable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HbmAutoBackoff {
+    pub user_ndiv: u8,
+    pub active_ndiv: u8,
+    pub ceiling_ndiv: u8,
+    pub backoff_count: u32,
+}
+
+impl HbmAutoBackoff {
+    pub const fn new(initial_ndiv: u8) -> Self {
+        Self {
+            user_ndiv: initial_ndiv,
+            active_ndiv: initial_ndiv,
+            ceiling_ndiv: MAX_SAFE_NDIV,
+            backoff_count: 0,
+        }
+    }
+
+    /// Called when an instability signal (CE scrub timeout, ECC error, or RC fault) occurs.
+    /// Returns `Some(new_ndiv)` when HBM2 should be stepped down to the next lower rung.
+    pub fn on_instability(&mut self) -> Option<u8> {
+        if self.active_ndiv <= STOCK_V100_NDIV {
+            return None;
+        }
+        let next = next_lower_hbm_ndiv(self.active_ndiv)?;
+        self.active_ndiv = next;
+        self.ceiling_ndiv = next;
+        self.backoff_count = self.backoff_count.saturating_add(1);
+        Some(next)
+    }
+
+    /// Called when the user explicitly writes a new `v100_hbm_ndiv` via sysfs.
+    /// Returns `Some(target)` if the PLL should be reprogrammed.
+    pub fn on_user_request(&mut self, requested_ndiv: u8) -> Option<u8> {
+        if requested_ndiv == self.user_ndiv {
+            return None;
+        }
+        self.user_ndiv = requested_ndiv;
+        let target = if requested_ndiv == 0 {
+            STOCK_V100_NDIV
+        } else {
+            requested_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV)
+        };
+        self.ceiling_ndiv = target;
+        if target != self.active_ndiv {
+            self.active_ndiv = target;
+            Some(target)
+        } else {
+            None
+        }
+    }
+}
+
+/// GV100 FBPA ECC register offsets (16 partitions at `0x0090_0000 + i * 0x4000`,
+/// 2 subpartitions per partition at `+4 * s`, matching 580.178.04 `dev_fbpa.h` and
+/// physical Tesla V100 BAR0 readback):
+/// - `+0x0478 + 4*s`: `NV_PFB_FBPA_ECC_STATUS`
+/// - `+0x0480 + 4*s`: `NV_PFB_FBPA_ECC_SEC_COUNT`
+/// - `+0x0488 + 4*s`: `NV_PFB_FBPA_ECC_DED_COUNT`
+pub const FBPA_ECC_BASE: u32 = 0x0090_0000;
+pub const FBPA_ECC_STRIDE: u32 = 0x0000_4000;
+pub const FBPA_ECC_SUBPARTITIONS: u32 = 2;
+pub const FBPA_ECC_SUBP_STRIDE: u32 = 4;
+pub const FBPA_ECC_STATUS_OFF: u32 = 0x0478;
+pub const FBPA_ECC_SEC_COUNT_OFF: u32 = 0x0480;
+pub const FBPA_ECC_DED_COUNT_OFF: u32 = 0x0488;
+
+/// Live snapshot of GV100 BAR0 FBPA DRAM ECC counters across all 16 partitions.
+/// GV100 FBPA hardware ECC counters are 16-bit saturating (`& 0xffff`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FbpaEccSnapshot {
+    pub total_sbe: u64,
+    pub total_dbe: u64,
+    pub per_fbpa_sbe: [u16; FBPA_COUNT],
+    pub per_fbpa_dbe: [u16; FBPA_COUNT],
+    pub valid_partitions: u32,
+}
+
+impl FbpaEccSnapshot {
+    pub const fn zero() -> Self {
+        Self {
+            total_sbe: 0,
+            total_dbe: 0,
+            per_fbpa_sbe: [0; FBPA_COUNT],
+            per_fbpa_dbe: [0; FBPA_COUNT],
+            valid_partitions: 0,
+        }
+    }
+}
+
+#[inline]
+fn is_valid_bar0_word(v: u32) -> bool {
+    v != 0xffff_ffff && (v >> 20) != 0xbad
+}
+
+/// Polls all 16 GV100 FBPA ECC partitions across both subpartitions
+/// (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488} + 4*s`).
+/// Floorswept or `0xbadf` partitions are skipped safely.
+pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
+    let mut snap = FbpaEccSnapshot {
+        total_sbe: 0,
+        total_dbe: 0,
+        per_fbpa_sbe: [core::hint::black_box(0u16); FBPA_COUNT],
+        per_fbpa_dbe: [core::hint::black_box(0u16); FBPA_COUNT],
+        valid_partitions: 0,
+    };
+    for i in 0..FBPA_COUNT {
+        let base = FBPA_ECC_BASE + (i as u32) * FBPA_ECC_STRIDE;
+        let mut part_valid = false;
+        let mut part_sbe = 0u16;
+        let mut part_dbe = 0u16;
+        for s in 0..FBPA_ECC_SUBPARTITIONS {
+            let subp = s * FBPA_ECC_SUBP_STRIDE;
+            let Ok(status) = io.read32(base + FBPA_ECC_STATUS_OFF + subp) else {
+                continue;
+            };
+            if !is_valid_bar0_word(status) {
+                continue;
+            }
+            let Ok(sec) = io.read32(base + FBPA_ECC_SEC_COUNT_OFF + subp) else {
+                continue;
+            };
+            let Ok(ded) = io.read32(base + FBPA_ECC_DED_COUNT_OFF + subp) else {
+                continue;
+            };
+            if !is_valid_bar0_word(sec) || !is_valid_bar0_word(ded) {
+                continue;
+            }
+            part_valid = true;
+            // Lower 16 bits hold the saturated subpartition error counter on GV100 FBPA.
+            part_sbe = part_sbe.saturating_add((sec & 0xffff) as u16);
+            part_dbe = part_dbe.saturating_add((ded & 0xffff) as u16);
+        }
+        if part_valid {
+            snap.per_fbpa_sbe[i] = part_sbe;
+            snap.per_fbpa_dbe[i] = part_dbe;
+            snap.total_sbe = snap.total_sbe.saturating_add(u64::from(part_sbe));
+            snap.total_dbe = snap.total_dbe.saturating_add(u64::from(part_dbe));
+            snap.valid_partitions += 1;
+        }
+    }
+    snap
+}
+
+/// Lifecycle state of an [`HbmSession`]. Any state other than [`HbmSessionState::Ready`]
+/// inhibits further HBMPLL register writes to protect the card from blind stepping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HbmSessionState {
+    Ready,
+    SurveyFailed,
+    RolledBack,
+    ClockUnknown,
+}
+
+/// Safe HBM2 clock management session combining verified baseline survey/restore
+/// (`SurveyFailed`/`RolledBack`/`ClockUnknown` write-inhibit) with [`HbmAutoBackoff`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HbmSession {
+    pub state: HbmSessionState,
+    pub baseline: Option<HbmCoeff>,
+    pub current_khz: u32,
+    pub backoff: HbmAutoBackoff,
+}
+
+impl HbmSession {
+    /// Surveys the card's HBM2 PLL baseline and, when `target_ndiv > 0`, attempts the
+    /// initial flagship unlock. If survey fails, enters `SurveyFailed` (`current_khz = 0`).
+    pub fn begin(
+        io: &mut impl RegisterIo,
+        target_ndiv: u8,
+        mut delay_us: impl FnMut(u32),
+    ) -> (Self, HbmUnlockStatus) {
+        let Some(base) = survey_gv100_hbm(io) else {
+            let mut backoff = HbmAutoBackoff::new(STOCK_V100_NDIV);
+            backoff.user_ndiv = target_ndiv;
+            return (
+                Self {
+                    state: HbmSessionState::SurveyFailed,
+                    baseline: None,
+                    current_khz: 0,
+                    backoff,
+                },
+                HbmUnlockStatus::FailedRolledBack,
+            );
+        };
+        let mut backoff = HbmAutoBackoff::new(base.ndiv());
+        backoff.user_ndiv = target_ndiv;
+        let st = unlock_gv100_hbm(io, target_ndiv, &mut delay_us);
+        match st {
+            HbmUnlockStatus::Unlocked { from, to, .. } => {
+                backoff.active_ndiv = to.ndiv();
+                (
+                    Self {
+                        state: HbmSessionState::Ready,
+                        baseline: Some(from),
+                        current_khz: to.khz(),
+                        backoff,
+                    },
+                    st,
+                )
+            }
+            HbmUnlockStatus::AlreadyAtOrAbove { current } => {
+                backoff.active_ndiv = current.ndiv();
+                (
+                    Self {
+                        state: HbmSessionState::Ready,
+                        baseline: Some(base),
+                        current_khz: current.khz(),
+                        backoff,
+                    },
+                    st,
+                )
+            }
+            HbmUnlockStatus::Skipped => (
+                Self {
+                    state: HbmSessionState::Ready,
+                    baseline: Some(base),
+                    current_khz: base.khz(),
+                    backoff,
+                },
+                st,
+            ),
+            HbmUnlockStatus::FailedRolledBack => {
+                let (state, khz) = match survey_gv100_hbm(io) {
+                    Some(cur) => (HbmSessionState::RolledBack, cur.khz()),
+                    None => (HbmSessionState::ClockUnknown, 0),
+                };
+                (
+                    Self {
+                        state,
+                        baseline: Some(base),
+                        current_khz: khz,
+                        backoff,
+                    },
+                    st,
+                )
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn write_inhibited(&self) -> bool {
+        !matches!(self.state, HbmSessionState::Ready)
+    }
+
+    /// Programs a new NDIV target if not write-inhibited. On lock failure, rolls back
+    /// and inhibits further writes (`RolledBack` or `ClockUnknown`).
+    pub fn step_to(
+        &mut self,
+        io: &mut impl RegisterIo,
+        target_ndiv: u8,
+        mut delay_us: impl FnMut(u32),
+    ) -> HbmUnlockStatus {
+        if self.write_inhibited() {
+            return HbmUnlockStatus::Skipped;
+        }
+        let st = set_gv100_hbm_ndiv(io, target_ndiv, &mut delay_us);
+        match st {
+            HbmUnlockStatus::Unlocked { to, .. } => {
+                self.backoff.active_ndiv = to.ndiv();
+                self.current_khz = to.khz();
+            }
+            HbmUnlockStatus::AlreadyAtOrAbove { current } => {
+                self.backoff.active_ndiv = current.ndiv();
+                self.current_khz = current.khz();
+            }
+            HbmUnlockStatus::FailedRolledBack => match survey_gv100_hbm(io) {
+                Some(cur) => {
+                    self.state = HbmSessionState::RolledBack;
+                    self.backoff.active_ndiv = cur.ndiv();
+                    self.current_khz = cur.khz();
+                }
+                None => {
+                    self.state = HbmSessionState::ClockUnknown;
+                    self.current_khz = 0;
+                }
+            },
+            HbmUnlockStatus::Skipped => {}
+        }
+        st
+    }
+
+    /// Steps down one rung on instability (CE timeout / ECC error / RC fault).
+    pub fn on_instability(
+        &mut self,
+        io: &mut impl RegisterIo,
+        delay_us: impl FnMut(u32),
+    ) -> Option<HbmUnlockStatus> {
+        if self.write_inhibited() {
+            return None;
+        }
+        let next = self.backoff.on_instability()?;
+        Some(self.step_to(io, next, delay_us))
+    }
+
+    /// Applies an explicit sysfs `v100_hbm_ndiv` update if not write-inhibited.
+    /// Writing `0` actively restores the surveyed hardware baseline NDIV.
+    pub fn on_user_request(
+        &mut self,
+        io: &mut impl RegisterIo,
+        requested_ndiv: u8,
+        delay_us: impl FnMut(u32),
+    ) -> Option<HbmUnlockStatus> {
+        if self.write_inhibited() {
+            return None;
+        }
+        let mut target = self.backoff.on_user_request(requested_ndiv)?;
+        if requested_ndiv == 0 {
+            if let Some(base) = self.baseline {
+                target = base.ndiv();
+                self.backoff.ceiling_ndiv = target;
+                self.backoff.active_ndiv = target;
+            }
+        }
+        Some(self.step_to(io, target, delay_us))
+    }
+
+    /// Restores the verified baseline HBM2 PLL coefficient on teardown and verifies readback.
+    pub fn restore(&mut self, io: &mut impl RegisterIo, mut delay_us: impl FnMut(u32)) -> bool {
+        let Some(base) = self.baseline else {
+            return false;
+        };
+        if !restore_gv100_hbm(io, base, &mut delay_us) {
+            self.state = HbmSessionState::ClockUnknown;
+            self.current_khz = 0;
+            return false;
+        }
+        match survey_gv100_hbm(io) {
+            Some(cur) if cur.ndiv() == base.ndiv() => {
+                self.current_khz = cur.khz();
+                self.backoff.active_ndiv = cur.ndiv();
+                true
+            }
+            _ => {
+                self.state = HbmSessionState::ClockUnknown;
+                self.current_khz = 0;
+                false
+            }
+        }
+    }
+}
+
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if b.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if b.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn parse_dec_u32(s: &[u8]) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut acc = 0u32;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+fn parse_hex_u16(s: &[u8]) -> Option<u16> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut acc = 0u16;
+    for &b in s {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        acc = acc.checked_mul(16)?.checked_add(u16::from(d))?;
+    }
+    Some(acc)
+}
+
+fn find_byte(s: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_byte(s: &[u8], needle: u8) -> Option<usize> {
+    let mut i = s.len();
+    while i > 0 {
+        i -= 1;
+        if s[i] == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Pure byte-slice parser for comma-separated per-PCI-BDF clock overrides such as
+/// `b"0000:81:00.0=67,82:00.0=82"` (avoids pulling prebuilt `libcore` `from_utf8`/`memchr`
+/// into `#![no_std]` kernel objects under `-Z function-return=thunk-extern`).
+pub fn parse_bdf_clock_override_bytes(
+    spec: &[u8],
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> Option<u32> {
+    let mut matched = None;
+    let mut rest = spec;
+    while !rest.is_empty() {
+        let (entry_raw, next) = match find_byte(rest, b',') {
+            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+            None => (rest, &[][..]),
+        };
+        rest = next;
+        let entry = trim_ascii_bytes(entry_raw);
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(eq_pos) = find_byte(entry, b'=') else {
+            continue;
+        };
+        let bdf = trim_ascii_bytes(&entry[..eq_pos]);
+        let Some(val) = parse_dec_u32(trim_ascii_bytes(&entry[eq_pos + 1..])) else {
+            continue;
+        };
+        let Some(dot_pos) = rfind_byte(bdf, b'.') else {
+            continue;
+        };
+        let Some(f) = parse_hex_u16(&bdf[dot_pos + 1..]).and_then(|v| u8::try_from(v).ok()) else {
+            continue;
+        };
+        if f != func {
+            continue;
+        }
+        let dev_part = &bdf[..dot_pos];
+        let Some(c1) = find_byte(dev_part, b':') else {
+            continue;
+        };
+        let after_c1 = &dev_part[c1 + 1..];
+        let (dom_ok, b_bytes, d_bytes) = match find_byte(after_c1, b':') {
+            Some(c2) => {
+                let d_tail = &after_c1[c2 + 1..];
+                if find_byte(d_tail, b':').is_some() {
+                    continue;
+                }
+                let Some(dom) = parse_hex_u16(&dev_part[..c1]) else {
+                    continue;
+                };
+                (dom == domain, &after_c1[..c2], d_tail)
+            }
+            None => (true, &dev_part[..c1], after_c1),
+        };
+        if !dom_ok {
+            continue;
+        }
+        let (Some(b), Some(d)) = (
+            parse_hex_u16(b_bytes).and_then(|v| u8::try_from(v).ok()),
+            parse_hex_u16(d_bytes).and_then(|v| u8::try_from(v).ok()),
+        ) else {
+            continue;
+        };
+        if b == bus && d == dev {
+            matched = Some(val);
+        }
+    }
+    matched
+}
+
+/// Parses a comma-separated per-PCI-BDF clock override specification such as
+/// `"0000:81:00.0=67,82:00.0=82"` (case-insensitive hex BDF, decimal NDIV value)
+/// and returns the override for `(domain, bus, dev, func)` if present.
+/// Supports both full `dddd:bb:dd.f=val` and short `bb:dd.f=val` (matches any domain).
+pub fn parse_bdf_clock_override(
+    spec: &str,
+    domain: u16,
+    bus: u8,
+    dev: u8,
+    func: u8,
+) -> Option<u32> {
+    parse_bdf_clock_override_bytes(spec.as_bytes(), domain, bus, dev, func)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +911,142 @@ mod tests {
             HbmUnlockStatus::Skipped
         );
         assert_eq!(other.writes, 0);
+    }
+
+    #[test]
+    fn adaptive_hbm_backoff_ladder_and_bidirectional_step_down() {
+        let mut backoff = HbmAutoBackoff::new(82);
+        assert_eq!(backoff.on_instability(), Some(78));
+        assert_eq!(backoff.on_instability(), Some(74));
+        assert_eq!(backoff.on_instability(), Some(70));
+        assert_eq!(backoff.on_instability(), Some(67));
+        assert_eq!(backoff.on_instability(), Some(65));
+        assert_eq!(backoff.on_instability(), None);
+        assert_eq!(backoff.backoff_count, 5);
+
+        // User can explicitly override via sysfs (both up and down to stock 0 -> 65).
+        assert_eq!(backoff.on_user_request(78), Some(78));
+        assert_eq!(backoff.on_user_request(0), Some(65));
+
+        // Bidirectional hardware PLL programming: 65 -> 82 -> 67 -> 65.
+        let mut gpu = MockGv100::new(65);
+        assert!(matches!(
+            set_gv100_hbm_ndiv(&mut gpu, 82, |_| {}),
+            HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 82
+        ));
+        assert!(matches!(
+            set_gv100_hbm_ndiv(&mut gpu, 67, |_| {}),
+            HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 82 && to.ndiv() == 67
+        ));
+        assert!(matches!(
+            set_gv100_hbm_ndiv(&mut gpu, 65, |_| {}),
+            HbmUnlockStatus::Unlocked { from, to, .. } if from.ndiv() == 67 && to.ndiv() == 65
+        ));
+    }
+
+    #[test]
+    fn hbm_session_survey_backoff_inhibit_and_fbpa_ecc_poll() {
+        // 1. Normal session: survey 65 -> unlock 82 -> instability step-down 78 -> verified restore 65.
+        let mut gpu = MockGv100::new(65);
+        let (mut sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
+        assert_eq!(sess.state, HbmSessionState::Ready);
+        assert_eq!(sess.current_khz, 1_107_000);
+        assert!(matches!(st, HbmUnlockStatus::Unlocked { to, .. } if to.ndiv() == 82));
+        let st2 = sess.on_instability(&mut gpu, |_| {});
+        assert!(matches!(st2, Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() == 78));
+        assert_eq!(sess.current_khz, 1_053_000);
+        assert!(sess.restore(&mut gpu, |_| {}));
+        assert_eq!(sess.current_khz, 877_500);
+
+        // 1b. Non-65 surveyed hardware baseline is restored verbatim when user writes 0.
+        let mut custom_gpu = MockGv100::new(66);
+        let (mut custom_sess, _) = HbmSession::begin(&mut custom_gpu, 80, |_| {});
+        assert_eq!(custom_sess.current_khz, 1_080_000);
+        let st_zero = custom_sess.on_user_request(&mut custom_gpu, 0, |_| {});
+        assert!(matches!(
+            st_zero,
+            Some(HbmUnlockStatus::Unlocked { to, .. }) if to.ndiv() == 66
+        ));
+        assert_eq!(custom_sess.current_khz, 891_000);
+
+        // 2. Survey failure enters SurveyFailed with write-inhibit and current_khz == 0.
+        let mut bad = MockGv100::new(65);
+        bad.cfg[0] = 0; // unlocked PLL -> survey_gv100_hbm returns None
+        let (mut bad_sess, _) = HbmSession::begin(&mut bad, 82, |_| {});
+        assert_eq!(bad_sess.state, HbmSessionState::SurveyFailed);
+        assert!(bad_sess.write_inhibited());
+        assert_eq!(bad_sess.current_khz, 0);
+        let writes_before = bad.writes;
+        assert!(bad_sess.on_user_request(&mut bad, 78, |_| {}).is_none());
+        assert!(bad_sess.on_instability(&mut bad, |_| {}).is_none());
+        assert_eq!(bad.writes, writes_before);
+
+        // 3. FBPA ECC register polling skips 0xbadf partitions and sums both subpartitions
+        //    at exact GV100 offsets: +0x478/+0x47c status, +0x480/+0x484 SEC, +0x488/+0x48c DED.
+        assert_eq!(FBPA_ECC_STATUS_OFF, 0x0478);
+        assert_eq!(FBPA_ECC_SEC_COUNT_OFF, 0x0480);
+        assert_eq!(FBPA_ECC_DED_COUNT_OFF, 0x0488);
+        struct MockEcc {
+            sbe: [[u32; 2]; FBPA_COUNT],
+            dbe: [[u32; 2]; FBPA_COUNT],
+            floorswept_mask: u16,
+        }
+        impl RegisterIo for MockEcc {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset >= FBPA_ECC_BASE {
+                    let idx = ((offset - FBPA_ECC_BASE) / FBPA_ECC_STRIDE) as usize;
+                    let reg = (offset - FBPA_ECC_BASE) % FBPA_ECC_STRIDE;
+                    if idx < FBPA_COUNT {
+                        if (self.floorswept_mask & (1u16 << idx)) != 0 {
+                            return Ok(0xbadf_5040);
+                        }
+                        return Ok(match reg {
+                            0x0478 | 0x047c => 0x0000_0002,
+                            0x0480 => self.sbe[idx][0],
+                            0x0484 => self.sbe[idx][1],
+                            0x0488 => self.dbe[idx][0],
+                            0x048c => self.dbe[idx][1],
+                            _ => 0,
+                        });
+                    }
+                }
+                Ok(0)
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+        let mut mock_ecc = MockEcc {
+            sbe: [[0; 2]; FBPA_COUNT],
+            dbe: [[0; 2]; FBPA_COUNT],
+            floorswept_mask: 1u16 << 15,
+        };
+        mock_ecc.sbe[0][0] = 3;
+        mock_ecc.sbe[6][0] = 137;
+        mock_ecc.sbe[6][1] = 2;
+        mock_ecc.sbe[7][0] = 5;
+        mock_ecc.dbe[7][1] = 1;
+        mock_ecc.sbe[15][0] = 99; // floorswept -> ignored
+        let snap = poll_gv100_fbpa_ecc(&mut mock_ecc);
+        assert_eq!(snap.valid_partitions, 15);
+        assert_eq!(snap.total_sbe, 147);
+        assert_eq!(snap.total_dbe, 1);
+        assert_eq!(snap.per_fbpa_sbe[0], 3);
+        assert_eq!(snap.per_fbpa_sbe[6], 139);
+        assert_eq!(snap.per_fbpa_sbe[7], 5);
+        assert_eq!(snap.per_fbpa_dbe[7], 1);
+        assert_eq!(snap.per_fbpa_sbe[15], 0);
+    }
+
+    #[test]
+    fn per_bdf_clock_override_parses_full_and_short_bdfs() {
+        let spec = "0000:81:00.0=67, 82:00.0=82, 0001:b3:00.0=0, bogus, 81:00.1=74";
+        assert_eq!(parse_bdf_clock_override(spec, 0, 0x81, 0, 0), Some(67));
+        assert_eq!(parse_bdf_clock_override(spec, 0, 0x82, 0, 0), Some(82));
+        assert_eq!(parse_bdf_clock_override(spec, 1, 0xb3, 0, 0), Some(0));
+        assert_eq!(parse_bdf_clock_override(spec, 0, 0xb3, 0, 0), None);
+        assert_eq!(parse_bdf_clock_override(spec, 0, 0x81, 0, 1), Some(74));
+        assert_eq!(parse_bdf_clock_override(spec, 0, 0xc1, 0, 0), None);
+        assert_eq!(parse_bdf_clock_override("", 0, 0x81, 0, 0), None);
     }
 }

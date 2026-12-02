@@ -478,10 +478,12 @@ pub struct LiveEngine {
     pub bound_irq_gen: u64,
     /// Internal GV100 Copy Engine (`0xC3B5`) VRAM scrubber & golden-ctx copier channel.
     pub scrub_ce: ScrubCeState,
+    /// Packed key of the last GV100 `NV_CE_PCE2LCE_CONFIG(0..8)` map programmed after NVLink training.
+    pub ce_pce2lce_key: u64,
     /// BAR1 PDE1 VRAM address & extended directory range `[4..bar1_ext_dir_end)` for cleanup.
     pub bar1_ext_pde1: u64,
     pub bar1_ext_dir_end: u32,
-    /// Bytes `extend_bar1_identity_map` added beyond the first 2 GiB - 2 MiB window.
+    /// VRAM bytes the extended BAR1 identity window maps from 0 (0: only bar1_bringup's window).
     pub bar1_ext_bytes: u64,
     /// GV100 hardware replayable MMU fault buffer ring (`0x100e38..0x100e48`).
     pub fault_ring: ReplayableFaultRing,
@@ -548,6 +550,7 @@ impl LiveEngine {
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
             scrub_ce: ScrubCeState::empty(),
+            ce_pce2lce_key: u64::MAX,
             bar1_ext_pde1: 0,
             bar1_ext_dir_end: 0,
             bar1_ext_bytes: 0,
@@ -713,8 +716,11 @@ impl LiveEngine {
             && self.irq_handle.is_null()
             && matches!(self.arch_mode, EngineArchMode::VoltaGv100)
         {
-            let (raw, _) = lookup_cold_irq_handle(self.pci);
-            if !raw.is_null() && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0 {
+            let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
+            if !raw.is_null()
+                && r#gen != 0
+                && unsafe { crate::ga10x_events::gv100_alone(raw, self.pci, self.gpu_id) } == 0
+            {
                 self.irq_handle = raw;
             }
             return;
@@ -1633,6 +1639,11 @@ impl LiveEngine {
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.arch_mode = EngineArchMode::VoltaGv100;
+        let mut hw_pce_key = 0u64;
+        for i in 0..9u64 {
+            hw_pce_key |= u64::from(self.rd32(0x10_4040 + i * 4) & 0xf) << (i * 4);
+        }
+        self.ce_pce2lce_key = hw_pce_key;
         self.reset_mig_and_pmu_defaults(false);
         self.bar1_identity_base = bar1_base;
         let (vram_cursor, vram_floor, _) = gv100_vram_window(vram_usable);
@@ -1813,6 +1824,13 @@ impl LiveEngine {
         }
         self.bar1_ext_pde1 = pde1;
         self.bar1_ext_dir_end = max_dir;
+        // what the installed directories map from VRAM 0 (a failed allocation ends the loop early); none installed:
+        // 0, bar1_bringup's window applies
+        self.bar1_ext_bytes = if max_dir > 4 {
+            (u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base
+        } else {
+            0
+        };
         self.flush_bus();
         // Invalidate BAR1 MMU TLB (VID_MEM PDB aperture = 0, INVALIDATE_ENTRIES = 0x8000_00c5).
         for _ in 0..10_000 {
@@ -1829,9 +1847,7 @@ impl LiveEngine {
             }
         }
         self.flush_bus();
-        let mapped_bytes = (u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base;
-        self.bar1_ext_bytes = mapped_bytes.saturating_sub(0x7fe0_0000);
-        let mapped_mib = mapped_bytes >> 20;
+        let mapped_mib = ((u64::from(max_dir) << 29).min(end_va) - self.bar1_identity_base) >> 20;
         unsafe { nv_rs_bringup_note(self.pci, NOTE_BAR1_EXTEND, mapped_mib as u32) };
     }
 
@@ -1982,12 +1998,19 @@ impl LiveEngine {
                 if self.scrub_ce_submit(n, seq, 100_000, runlists) == ScrubCeOutcome::Done {
                     self.scrub_ce.seq = seq;
                     unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0) };
+                } else {
+                    // Self-test never touched any user VRAM (only internal SCRUB_SEM_VA).
+                    // Disable CE scrubber cleanly and fall back to PRAMIN CPU scrub instead of
+                    // leaving `retire_pending = true` permanently (fixes #134 after stock unload).
+                    self.scrub_ce.active = false;
+                    self.scrub_ce.retire_pending = false;
                 }
             }
             _ => {
-                if self.stop_scrub_ce(runlists) {
-                    unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 9) };
-                }
+                let _ = self.stop_scrub_ce(runlists);
+                self.scrub_ce.active = false;
+                self.scrub_ce.retire_pending = false;
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 9) };
             }
         }
     }
@@ -2061,17 +2084,41 @@ impl LiveEngine {
         }
         let submit_st = runlists.submit_runlist(self, gpu_id, SCRUB_RUNLIST);
         self.runlist_flush(gpu_id);
-        if submit_st != status::OK || (self.rd32(eng_rl_reg) & (1 << 20)) != 0 {
+        if submit_st != status::OK {
             self.flush_bus();
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0003) };
             return false;
         }
-        let ch_flags = nv_rs_core::mmu::gv100_channel::channel_status_flags(
-            self.channel_status(gpu_id, u32::from(SCRUB_CHID)),
-        );
-        // Never unbind CCSR if the channel still reports BUSY (bit 1) or active/loaded on
-        // PBDMA/engine (bits 2, 3, 6).
-        if (ch_flags & (2 | 4 | 8 | 64)) != 0 {
+        // Poll NV_PFIFO_ENG_RUNLIST(SCRUB_RUNLIST) PENDING bit (bit 20) after submit_runlist
+        // so PFIFO finishes latching the updated runlist before we inspect channel status.
+        if (self.rd32(eng_rl_reg) & (1 << 20)) != 0 {
+            let mut cleared = false;
+            for _ in 0..50_000 {
+                if (self.rd32(eng_rl_reg) & (1 << 20)) == 0 {
+                    cleared = true;
+                    break;
+                }
+                unsafe { nv_rs_os_busy_us(1) };
+            }
+            if !cleared {
+                self.flush_bus();
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0003) };
+                return false;
+            }
+        }
+        // Poll CCSR until BUSY (bit 1) and PBDMA/engine loaded bits (2, 3, 6) clear.
+        let mut idle = false;
+        for _ in 0..50_000 {
+            let ch_flags = nv_rs_core::mmu::gv100_channel::channel_status_flags(
+                self.channel_status(gpu_id, u32::from(SCRUB_CHID)),
+            );
+            if (ch_flags & (2 | 4 | 8 | 64)) == 0 {
+                idle = true;
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(1) };
+        }
+        if !idle {
             self.flush_bus();
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0004) };
             return false;
@@ -2146,6 +2193,7 @@ impl LiveEngine {
             }
         }
         // Fail-closed: stop/preempt/unbind CE scrubber so timed-out work cannot zero live VRAM later.
+        crate::rmapi_node::signal_hbm_instability(self.gpu_id);
         if self.stop_scrub_ce(runlists) {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_SCRUB_CE, 0xdead_0001) };
             ScrubCeOutcome::Unavailable
@@ -2351,6 +2399,7 @@ impl LiveEngine {
     #[inline(never)]
     pub fn deactivate(&mut self) {
         self.scrub_ce.active = false;
+        self.scrub_ce.retire_pending = false;
         self.restore_bar1_extended_pde1();
         self.disable_replayable_fault_buffer();
         self.disarm_pgraph_irq();
@@ -2425,6 +2474,31 @@ impl LiveEngine {
                     }
                 }
             }
+            // If a non-replayable HUB MMU fault (`0x100e60` VALID bit 31) or a stuck TSG
+            // preempt (`0x2634` PENDING bit 20) is latched, reset CE0..CE8 via `NV_PMC_ENABLE`
+            // and clear PFIFO/PBDMA/MMU fault status so PMU unbind (`_nv052303rm`) and ACR
+            // WPR unlock never time out and leave BAR0 leaked across module reloads.
+            if (self.rd32(0x10_0e60) & 0x8000_0000) != 0
+                || (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0
+            {
+                const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
+                    | (1 << 7)
+                    | (1 << 9)
+                    | (1 << 10)
+                    | (1 << 11)
+                    | (1 << 21)
+                    | (1 << 22)
+                    | (1 << 23)
+                    | (1 << 24);
+                let pmc = self.rd32(0x200);
+                self.wr32(0x200, pmc & !PMC_ENABLE_ALL_CE);
+                let _ = self.rd32(0x200);
+                unsafe { nv_rs_os_busy_us(20) };
+                self.wr32(0x200, pmc | PMC_ENABLE_ALL_CE);
+                let _ = self.rd32(0x200);
+                unsafe { nv_rs_os_busy_us(20) };
+            }
+            self.clear_pfifo_pbdma_intrs();
             // Acknowledge any pending FIFO runlist/PGRAPH interrupts so PGRAPH can go idle.
             let rl_evt = self.rd32(0x2a00);
             if rl_evt != 0 {
@@ -3411,9 +3485,11 @@ impl Engine for LiveEngine {
         let base = buf + u64::from(self.runlist_write_pos);
         if self.arch_mode.is_legacy_8b_runlist() {
             // Maxwell & Pascal (`_nv040406rm`): 8-byte TSG header entry.
-            let tsg_len = ((header[0] >> 16) & 0xff) as u8;
-            let ts_timeout = ((header[0] >> 8) & 0xf) as u8;
-            let ts_scale = ((header[0] >> 12) & 0xf) as u8;
+            // `channel_image::runlist_header`: header[1] = length, header[0][19:16] = scale,
+            // header[0][31:24] = timeout.
+            let tsg_len = (header[1] & 0xff) as u8;
+            let ts_scale = ((header[0] >> 16) & 0xf) as u8;
+            let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
             let v1 = legacy_fifo::encode_runlist_tsg_v1(tsg_id, tsg_len, ts_scale, ts_timeout);
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);
@@ -3434,7 +3510,8 @@ impl Engine for LiveEngine {
         let base = buf + u64::from(self.runlist_write_pos);
         if self.arch_mode.is_legacy_8b_runlist() {
             // Maxwell & Pascal (`_nv040406rm`): 8-byte CHID runlist entry.
-            let chid = entry[0] & 0x0fff;
+            // `fifo::single_channel_runlist`: CHID lives in entry[2][11:0].
+            let chid = entry[2] & 0x0fff;
             let v1 = legacy_fifo::encode_runlist_channel_v1(chid);
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);
@@ -3879,8 +3956,9 @@ impl LiveEnginePool {
                 let dom = u32::from_le_bytes([params[0], params[1], params[2], params[3]]);
                 Some(eng.pmu_validate_clock_domain(dom))
             }
-            // NV2080_CTRL_CMD_GPU_GET_MIG_MODE / KMIGMGR active query (`_nv041838rm`)
-            0x2080_3801 if params.len() >= 4 => {
+            // NV2080_CTRL_CMD_GPU_GET_MIG_MODE / KMIGMGR active query (`_nv041838rm`, 4 bytes)
+            // Must NOT hijack 1928-byte `NV2080_CTRL_CMD_GRMGR_GET_GR_FS_INFO` (`_nv057954rm`).
+            0x2080_3801 if params.len() == 4 => {
                 let flags = u32::from(eng.mig_mgr.is_mig_active())
                     | (u32::from(eng.mig_mgr.hw_supported) << 1);
                 let b = flags.to_le_bytes();
@@ -3917,7 +3995,7 @@ impl LiveEnginePool {
     /// Marks `gpu_id` as MINION-ready and automatically discovers & trains all GV100
     /// NVLink 2.0 peer links across all currently active `nvlink_ready` GPUs.
     #[inline(never)]
-    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32) {
+    pub fn set_nvlink_ready_and_train(&mut self, gpu_id: u32, runlists: &dyn RunlistOwner) {
         use nv_rs_core::gpu::nvlink_gv100 as nvl;
         if let Some(eng) = self.by_gpu_mut(gpu_id) {
             eng.nvlink_ready = true;
@@ -4252,6 +4330,78 @@ impl LiveEnginePool {
                             u32::from(st),
                             u32::from(nvl::LINK_STATE_ACTIVE),
                         );
+                    }
+                }
+            }
+            // Reprogram GV100 CE PCE2LCE topology for the actual discovered peer count.
+            let mut peer_ids = [0u32; 6];
+            let mut peer_counts = [0u32; 6];
+            let mut num_peers = 0usize;
+            for link in 0..6usize {
+                let info = eng.nvlink_links[link];
+                if info.active && info.remote_gpu_id != 0 {
+                    let mut found = false;
+                    for p in 0..num_peers {
+                        if peer_ids[p] == info.remote_gpu_id {
+                            peer_counts[p] += 1;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found && num_peers < 6 {
+                        peer_ids[num_peers] = info.remote_gpu_id;
+                        peer_counts[num_peers] = 1;
+                        num_peers += 1;
+                    }
+                }
+            }
+            if num_peers > 0 {
+                let mut max_links = 0u32;
+                for p in 0..num_peers {
+                    if peer_counts[p] > max_links {
+                        max_links = peer_counts[p];
+                    }
+                }
+                let fused_off = nvl::nvlink_is_fused_off(eng);
+                let topo = nvl::select_gv100_pce2lce_topology(
+                    fused_off,
+                    0,
+                    max_links,
+                    num_peers as u32,
+                );
+                let mut topo_key = 0u64;
+                for i in 0..9usize {
+                    topo_key |= u64::from(topo.pce2lce[i] & 0xf) << (i * 4);
+                }
+                if eng.ce_pce2lce_key != topo_key {
+                    // Quiesce & unbind the internal CE3 scrubber, then reset CE0..CE8 in
+                    // NV_PMC_ENABLE (0x200) before changing PCE2LCE so newly-bonded PCEs
+                    // (notably PCE8 -> LCE3) latch the updated PCE-to-LCE mapping cleanly
+                    // instead of faulting with UNBOUND_INST_BLOCK.
+                    let had_scrub = eng.scrub_ce.active;
+                    let quiesced = !had_scrub || eng.stop_scrub_ce(runlists);
+                    if quiesced {
+                        const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
+                            | (1 << 7)
+                            | (1 << 9)
+                            | (1 << 10)
+                            | (1 << 11)
+                            | (1 << 21)
+                            | (1 << 22)
+                            | (1 << 23)
+                            | (1 << 24);
+                        let pmc = eng.rd32(0x200);
+                        eng.wr32(0x200, pmc & !PMC_ENABLE_ALL_CE);
+                        let _ = eng.rd32(0x200);
+                        unsafe { nv_rs_os_busy_us(20) };
+                        eng.wr32(0x200, pmc | PMC_ENABLE_ALL_CE);
+                        let _ = eng.rd32(0x200);
+                        unsafe { nv_rs_os_busy_us(20) };
+                        let _ = nvl::configure_gv100_ce_pce2lce_for_topology(eng, topo);
+                        eng.ce_pce2lce_key = topo_key;
+                        if had_scrub {
+                            eng.init_scrub_ce(runlists);
+                        }
                     }
                 }
             }

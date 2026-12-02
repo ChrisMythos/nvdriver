@@ -17,6 +17,56 @@ pub const EXPECTED_FW_VERSION: &str = "580.178.04";
 /// Expected `.fwversion` string embedded in NVIDIA 620.70.06 GSP-RM ELF containers.
 pub const EXPECTED_FW_VERSION_620: &str = "620.70.06";
 
+/// Expected `.fwversion` string embedded in NVIDIA 620.73.04 GSP-RM ELF containers.
+pub const EXPECTED_FW_VERSION_620_73: &str = "620.73.04";
+
+/// One GSP-RM firmware release: the `.fwversion` its containers carry and the
+/// `nvidia/<release>/` directory the stock driver loads them from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspFwRelease {
+    V580_178_04,
+    V620_70_06,
+    V620_73_04,
+}
+
+impl GspFwRelease {
+    /// The `.fwversion` string this release's containers carry.
+    pub const fn fw_version(self) -> &'static str {
+        match self {
+            Self::V580_178_04 => EXPECTED_FW_VERSION,
+            Self::V620_70_06 => EXPECTED_FW_VERSION_620,
+            Self::V620_73_04 => EXPECTED_FW_VERSION_620_73,
+        }
+    }
+
+    /// The `nvidia/<release>/` directory this release's containers live in.
+    pub const fn dir(self) -> &'static str {
+        match self {
+            Self::V580_178_04 => "580.178.04",
+            Self::V620_70_06 => "620.70.06",
+            Self::V620_73_04 => "620.73.04",
+        }
+    }
+}
+
+/// The releases a legacy GSP-RM session (`gsp_bringup::boot_gsp_rm`, not the R620 Ada runtime) speaking `abi` may load, preferred first. R620 carries both
+/// 620 patch releases it is defined for: 620.70.06 first, then 620.73.04, which is the
+/// release later 620 installs ship and the only one some workstations have on disk.
+pub const fn releases_for_abi(abi: GspAbiVersion) -> &'static [GspFwRelease] {
+    match abi {
+        GspAbiVersion::R580 => &[GspFwRelease::V580_178_04],
+        GspAbiVersion::R620 => &[GspFwRelease::V620_70_06, GspFwRelease::V620_73_04],
+    }
+}
+
+/// The `.fwversion` strings a container of `abi` may carry.
+pub const fn accepted_fw_versions(abi: GspAbiVersion) -> &'static [&'static str] {
+    match abi {
+        GspAbiVersion::R580 => &[EXPECTED_FW_VERSION],
+        GspAbiVersion::R620 => &[EXPECTED_FW_VERSION_620, EXPECTED_FW_VERSION_620_73],
+    }
+}
+
 /// Returns the expected `.fwversion` string for `abi`.
 pub const fn expected_fw_version(abi: GspAbiVersion) -> &'static str {
     match abi {
@@ -129,6 +179,122 @@ pub const fn r620_bindata_filename(family: GspFirmwareChipFamily) -> Option<&'st
 /// verified. Ampere stays out until its gaps are closed (docs/AMPERE_R620.md).
 pub const fn r620_runtime_supported(family: ArchFamily) -> bool {
     matches!(family, ArchFamily::Ada)
+}
+
+/// Returns the Linux `request_firmware` relative path for `(family, release)`.
+pub const fn firmware_filename_for_release(
+    family: GspFirmwareChipFamily,
+    release: GspFwRelease,
+) -> Option<&'static str> {
+    match (family, release) {
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspFwRelease::V580_178_04,
+        ) => Some("nvidia/580.178.04/gsp_tu10x.bin"),
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspFwRelease::V620_70_06,
+        ) => Some("nvidia/620.70.06/gsp_tu10x.bin"),
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspFwRelease::V620_73_04,
+        ) => Some("nvidia/620.73.04/gsp_tu10x.bin"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspFwRelease::V580_178_04,
+        ) => Some("nvidia/580.178.04/gsp_ga10x.bin"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspFwRelease::V620_70_06,
+        ) => Some("nvidia/620.70.06/gsp_ga10x.bin"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspFwRelease::V620_73_04,
+        ) => Some("nvidia/620.73.04/gsp_ga10x.bin"),
+        (GspFirmwareChipFamily::Null, _) => None,
+    }
+}
+
+/// Returns the NUL-terminated firmware path for direct C `request_firmware` FFI.
+pub const fn firmware_filename_cstr_for_release(
+    family: GspFirmwareChipFamily,
+    release: GspFwRelease,
+) -> Option<&'static [u8]> {
+    match (family, release) {
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspFwRelease::V580_178_04,
+        ) => Some(b"nvidia/580.178.04/gsp_tu10x.bin\0"),
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspFwRelease::V620_70_06,
+        ) => Some(b"nvidia/620.70.06/gsp_tu10x.bin\0"),
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspFwRelease::V620_73_04,
+        ) => Some(b"nvidia/620.73.04/gsp_tu10x.bin\0"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspFwRelease::V580_178_04,
+        ) => Some(b"nvidia/580.178.04/gsp_ga10x.bin\0"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspFwRelease::V620_70_06,
+        ) => Some(b"nvidia/620.70.06/gsp_ga10x.bin\0"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspFwRelease::V620_73_04,
+        ) => Some(b"nvidia/620.73.04/gsp_ga10x.bin\0"),
+        (GspFirmwareChipFamily::Null, _) => None,
+    }
 }
 
 /// Returns the Linux `request_firmware` relative path for `family` (580.178.04 compat).
@@ -617,6 +783,13 @@ impl<'a> GspFirmware<'a> {
         bytes_eq(&raw[..end], expected.as_bytes())
     }
 
+    /// Whether `.fwversion` is one of `versions` (see [`accepted_fw_versions`]).
+    pub fn validate_version_any(&self, versions: &[&str]) -> bool {
+        versions
+            .iter()
+            .any(|expected| self.validate_version(expected))
+    }
+
     /// Returns the per-chip signature section for `profile` (and optional Confidential Compute mode).
     pub fn signature_for(
         &self,
@@ -1027,5 +1200,43 @@ mod tests {
             signature_section_name(&gh100, true),
             Some(".fwsignature_cc_gh100")
         );
+    }
+
+    #[test]
+    fn r620_sessions_cover_both_620_patch_releases() {
+        use super::{
+            accepted_fw_versions, firmware_filename_for_abi, firmware_filename_for_release,
+            releases_for_abi, GspAbiVersion, GspFirmwareChipFamily, GspFwRelease,
+            EXPECTED_FW_VERSION_620_73,
+        };
+        assert_eq!(
+            releases_for_abi(GspAbiVersion::R620),
+            &[GspFwRelease::V620_70_06, GspFwRelease::V620_73_04]
+        );
+        assert_eq!(
+            releases_for_abi(GspAbiVersion::R580),
+            &[GspFwRelease::V580_178_04]
+        );
+        assert_eq!(
+            GspFwRelease::V620_73_04.fw_version(),
+            EXPECTED_FW_VERSION_620_73
+        );
+        assert_eq!(GspFwRelease::V620_73_04.dir(), "620.73.04");
+        // A GB20x (RTX 5050) workstation that ships only 620.73.04 still gets a path.
+        assert_eq!(
+            firmware_filename_for_release(GspFirmwareChipFamily::Gb20x, GspFwRelease::V620_73_04),
+            Some("nvidia/620.73.04/gsp_ga10x.bin")
+        );
+        assert_eq!(
+            firmware_filename_for_release(GspFirmwareChipFamily::Tu10x, GspFwRelease::V620_73_04),
+            Some("nvidia/620.73.04/gsp_tu10x.bin")
+        );
+        // The default R620 path stays 620.70.06, so existing installs are unaffected.
+        assert_eq!(
+            firmware_filename_for_abi(GspFirmwareChipFamily::Gb20x, GspAbiVersion::R620),
+            Some("nvidia/620.70.06/gsp_ga10x.bin")
+        );
+        assert!(accepted_fw_versions(GspAbiVersion::R620).contains(&EXPECTED_FW_VERSION_620_73));
+        assert_eq!(accepted_fw_versions(GspAbiVersion::R580), &["580.178.04"]);
     }
 }

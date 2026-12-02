@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 from pathlib import Path
-import subprocess,json,hashlib,re,argparse,os
+import subprocess,json,hashlib,re,argparse,os,pwd
 from guest_results import validate_guest_results
 parser=argparse.ArgumentParser();parser.add_argument("--iommu",action="store_true");options=parser.parse_args()
-R=Path(__file__).resolve().parents[2];O=R/'target/vm';qemu=['qemu-system-x86_64'] if os.access('/dev/kvm',os.R_OK|os.W_OK) else ['sudo','-n','-u',os.environ.get('NV_RS_GUEST_USER') or os.environ.get('SUDO_USER') or __import__('getpass').getuser(),'-g','kvm','qemu-system-x86_64'];args=qemu+['-machine','q35,accel=kvm','-cpu','host','-m','512','-smp','2','-nodefaults','-display','none','-serial','stdio','-monitor','none','-no-reboot','-nic','none','-device','edu,addr=01.0,dma_mask=4294967295','-kernel',str(O/'vmlinuz'),'-initrd',str(O/'initramfs.cpio.gz'),'-append','console=ttyS0 loglevel=7 rdinit=/init panic=-1 nokaslr ignore_loglevel']
+R=Path(__file__).resolve().parents[2];O=R/'target/vm';user=os.environ.get('NV_RS_GUEST_USER') or os.environ.get('SUDO_USER') or pwd.getpwuid(os.getuid()).pw_name;ram_mb=os.environ.get('NV_RS_VM_RAM_MB','1024');qemu=['qemu-system-x86_64'] if os.access('/dev/kvm',os.R_OK|os.W_OK) else ['sudo','-n','-u',user,'-g','kvm','qemu-system-x86_64'];args=qemu+['-machine','q35,accel=kvm','-cpu','host','-m',ram_mb,'-smp','2','-nodefaults','-display','none','-serial','stdio','-monitor','none','-no-reboot','-nic','none','-device','edu,addr=01.0,dma_mask=4294967295','-kernel',str(O/'vmlinuz'),'-initrd',str(O/'initramfs.cpio.gz'),'-append','console=ttyS0 loglevel=7 rdinit=/init panic=-1 nokaslr ignore_loglevel']
 if options.iommu:
  args[args.index('-append')+1]+=' intel_iommu=on iommu.strict=1'
  args+=['-device','intel-iommu,intremap=off,caching-mode=on']

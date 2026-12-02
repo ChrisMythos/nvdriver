@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 TASK_OUT=target/registry
 mkdir -p "$TASK_OUT"
-RUSTC=${RUSTC:-$HOME/.cargo/bin/rustc}
+RUSTC=${RUSTC:-$(command -v rustc || echo "$HOME/.cargo/bin/rustc")}
 cc -std=c11 -Wall -Wextra -Werror tests/registry/adapter.c -o "$TASK_OUT/c-fixture"
 "$TASK_OUT/c-fixture"
 cc -std=c11 -Wall -Wextra -Werror -c tests/registry/ffi.c -o "$TASK_OUT/registry.o"
