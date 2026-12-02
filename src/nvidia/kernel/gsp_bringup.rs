@@ -1796,6 +1796,14 @@ impl RmForward {
         copy_bytes_novec(&mut entry.params[..entry.len], params);
     }
 
+    /// Whether [`Self::forget`] would drop the record of an object GSP-RM has (`client`'s `object`, or any of the
+    /// client's when `object == client`); nothing changes.
+    fn has_mirror(&self, client: u32, object: u32) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.used && e.mirrored && e.client == client && (e.object == object || object == client))
+    }
+
     /// Returns the object handle to free on GSP, if the freed local object was mirrored.
     fn forget(&mut self, client: u32, object: u32) -> bool {
         let mut mirrored = false;
@@ -2375,7 +2383,10 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                 return;
             }
             let (client, object) = (rd_u32_le(top, 0), rd_u32_le(top, 8));
-            if state.forget(client, object) {
+            if !state.has_mirror(client, object) {
+                // GSP-RM never got it: only the records go
+                state.forget(client, object);
+            } else {
                 let request = RmRequest {
                     kind: RM_REQ_FREE,
                     client,
@@ -2386,7 +2397,9 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                     params_len: 0,
                     status: 0,
                 };
+                // the mirror stays until GSP-RM accepted the free: a retry still finds the object
                 if rm_request(state, request) == Ok(0) {
+                    state.forget(client, object);
                     wr_u32_le(top, 12, 0);
                     // GSP-RM no longer has the object: the GSP-client layer's memory for it goes
                     crate::gsp_client::r620_freed(client, object);
