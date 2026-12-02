@@ -649,10 +649,12 @@ impl SemaphorePoolTable {
         }
     }
 
+    /// Module unload: every pool goes as `release_pool` lets it go, so a stale pool's pages are kept (a GPU TLB may
+    /// still reach them); the records go with the tables.
     fn destroy_all(&mut self) {
-        for slot in self.pages.iter() {
-            if !slot.cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page(slot.cpu) };
+        for pool_idx in 0..self.pools.len() {
+            if self.pools.as_slice()[pool_idx].active {
+                self.release_pool(pool_idx);
             }
         }
         self.pages.clear_and_free();
