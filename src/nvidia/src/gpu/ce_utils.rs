@@ -63,6 +63,25 @@ pub const USERD_GP_PUT: u32 = 0x8C;
 /// `kfifoUpdateUsermodeDoorbell` writes the token to (channel_utils.c:566-567).
 pub const NOTIFY_CHANNEL_PENDING: u32 = 0x90;
 
+/// Where GPPut of the channel's USERD at `userd` is: the word stock writes the put index to
+/// (`pControlGPFifo->GPPut`, channel_utils.c:519; +0x8C, clc56f.h:62). `None` past the address
+/// space.
+pub const fn gp_put_address(userd: u64) -> Option<u64> {
+    userd.checked_add(USERD_GP_PUT as u64)
+}
+
+/// The BAR0 register a kernel channel's doorbell is rung at: `NVC361_NOTIFY_CHANNEL_PENDING` +
+/// `vfPageOffset` (`kfifoUpdateUsermodeDoorbell_IMPL`, kernel_fifo.c:4187 and 4202; Ada has no BAR1
+/// doorbell, so the GPU_REG_WR32 branch), `vfPageOffset` being the usermode window
+/// `usermode_base` (`kfifoConstructUsermodeMemdescs_TU102`, kernel_fifo_tu102.c:1311-1318;
+/// `rmapi::gpu::r620_usermode_base`). `None` when that is not a 32-bit BAR0 offset.
+pub const fn doorbell_register(usermode_base: u64) -> Option<u32> {
+    match usermode_base.checked_add(NOTIFY_CHANNEL_PENDING as u64) {
+        Some(reg) if reg <= u32::MAX as u64 => Some(reg as u32),
+        _ => None,
+    }
+}
+
 // ---- the scrubber (mem_scrub.h) and CeUtils limits ----
 
 /// `MAX_SCRUB_ITEMS` (mem_scrub.h:56): the scrub list's ring of outstanding work items.

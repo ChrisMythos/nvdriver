@@ -3414,6 +3414,14 @@ pub(crate) fn r620_mem_op(
     })
 }
 
+/// The usermode (doorbell) window of the R620 Ada session: the VF registers, or `NV_USERMODE` with the module's
+/// `r620_usermode_legacy` (`nv_rs_core::rmapi::gpu::r620_usermode_base`, the window `GpuFacts::usermode_base` gives
+/// the session's clients). The kernel side's own channels ring their doorbell there (`Ga10xMem::scrub_kick`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_usermode_base() -> u64 {
+    nv_rs_core::rmapi::gpu::r620_usermode_base(unsafe { nv_rs_r620_usermode_legacy() })
+}
+
 /// One poll of the unload wait (`kgspWaitForProcessorSuspend(bProcessRpcs = NV_TRUE)`):
 /// every RM event and GMCAPI message GSP-RM sends while it suspends is consumed and
 /// reported through the incoming-message log, as stock handles or logs and ignores it.

@@ -2785,11 +2785,23 @@ impl GpuFacts {
     /// `NV_VIRTUAL_FUNCTION` 0x30000, kern_gpu_tu102.c:99-106 and 283-299; `kfifoConstructUsermodeMemdescs_TU102`,
     /// kernel_fifo_tu102.c:1296-1319), unless the module asked for the legacy window.
     pub fn usermode_base(&self) -> u64 {
-        if self.is_r620_ada() && !self.r620_identity.usermode_legacy {
-            R620_USERMODE_BASE
+        if self.is_r620_ada() {
+            r620_usermode_base(self.r620_identity.usermode_legacy)
         } else {
             LEGACY_USERMODE_BASE
         }
+    }
+}
+
+/// The usermode (doorbell) window of an Ada GPU of the GSP-RM 620 session ([`GpuFacts::usermode_base`]): the VF
+/// registers, or `NV_USERMODE` when the module asked for the legacy window (`r620_usermode_legacy`). The kernel side's
+/// own channels ring their doorbell there too (`kfifoUpdateUsermodeDoorbell_IMPL` writes at `vfPageOffset`, the same
+/// base, kernel_fifo.c:4180-4209 and kernel_fifo_tu102.c:1311-1318).
+pub const fn r620_usermode_base(legacy: bool) -> u64 {
+    if legacy {
+        LEGACY_USERMODE_BASE
+    } else {
+        R620_USERMODE_BASE
     }
 }
 

@@ -201,6 +201,25 @@ fn gp_entries_match_channel_fill_gp_fifo() {
 }
 
 #[test]
+fn kick_writes_gp_put_then_rings_the_usermode_doorbell() {
+    use crate::rmapi::gpu::{r620_usermode_base, LEGACY_USERMODE_BASE, R620_USERMODE_BASE};
+    // GPPut of Nvc56fControl (clc56f.h:62), in a USERD page of the kernel-side area
+    assert_eq!(gp_put_address(0x5_d040_0000), Some(0x5_d040_008c));
+    assert_eq!(gp_put_address(u64::MAX - 0x8b), None);
+    // NVC361_NOTIFY_CHANNEL_PENDING + vfPageOffset: the VF registers stock maps on the R620 Ada session,
+    // or NV_USERMODE with r620_usermode_legacy
+    assert_eq!(r620_usermode_base(false), R620_USERMODE_BASE);
+    assert_eq!(r620_usermode_base(true), LEGACY_USERMODE_BASE);
+    assert_eq!(
+        doorbell_register(r620_usermode_base(false)),
+        Some(0xbb_0090)
+    );
+    assert_eq!(doorbell_register(r620_usermode_base(true)), Some(0x81_0090));
+    assert_eq!(doorbell_register(u64::from(u32::MAX)), None);
+    assert_eq!(doorbell_register(u64::MAX), None);
+}
+
+#[test]
 fn progress_extends_like_ceutils_update_progress() {
     for &(last, hw, want) in PROGRESS {
         assert_eq!(extend_progress(last, hw), want, "last {last:#x} hw {hw:#x}");

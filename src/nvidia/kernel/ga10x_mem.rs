@@ -25,6 +25,7 @@
 use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
+use nv_rs_core::gpu::ce_utils;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gsp_client::{
     self as client, Aperture, InvalidateScope, PteUpdate, ServerPdeLevel,
@@ -46,6 +47,7 @@ unsafe extern "C" {
         nonzero: *mut u64,
     ) -> i32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
 }
 
 const PBUS_BAR0_WINDOW: u32 = 0x1700;
@@ -168,6 +170,14 @@ fn try_reg_rd(regs: Regs, offset: u32) -> Result<u32, i32> {
     }
 }
 
+/// A BAR0 register write that reports a write the PCI adapter refused ([`try_reg_rd`]'s write side).
+fn try_reg_wr(regs: Regs, offset: u32, v: u32) -> Result<(), i32> {
+    match unsafe { nv_rs_pci_write32_irq(regs.0, u64::from(offset), v) } {
+        0 => Ok(()),
+        e => Err(e),
+    }
+}
+
 fn fb_try_rd32(regs: Regs, fb: u64) -> Result<u32, i32> {
     let a = window(regs, fb);
     try_reg_rd(regs, a)
@@ -257,6 +267,45 @@ fn fb_pte_run(
     Ok(())
 }
 
+/// Whether `reg` is the doorbell of one of the usermode windows the R620 session uses (`ce_utils::doorbell_register`
+/// of the VF registers or of `NV_USERMODE`): the only registers a [`MemOp::ScrubKick`] writes besides the PRAMIN
+/// window.
+fn scrub_doorbell_ok(reg: u32) -> bool {
+    use nv_rs_core::rmapi::gpu::r620_usermode_base;
+    [false, true]
+        .into_iter()
+        .any(|legacy| ce_utils::doorbell_register(r620_usermode_base(legacy)) == Some(reg))
+}
+
+/// Starts the R620 VRAM scrubber's copy-engine channel on its GPFIFO entries up to `put` (scrub plan S9-S11): what
+/// stock's `channelFillGpFifo` does once the GP entry is written (channel_utils.c:507-567), with the channel's USERD
+/// in the kernel-side video memory written through the PRAMIN window where stock writes it through a BAR1 mapping:
+///  1. GPPut (`ce_utils::gp_put_address`) = `put` (channel_utils.c:519), after the flush that ends the GP entry's
+///     writes (`osFlushCpuWriteCombineBuffer`, :507; here a full fence: the entry is in system memory the caller
+///     wrote);
+///  2. a read of the PRAMIN window, so the window write is in video memory before the doorbell can make host read
+///     GPPut (`kbusFlushSingle_GV100` with BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW, kern_bus_gv100.c:261-272: a
+///     window write is snooped and redirected, not ordered with register writes). Stock's BAR1 store needs only the
+///     write-combine flush (:530); this read is the layer's, for its PRAMIN write;
+///  3. the work-submit `token` to the usermode `doorbell` (`kfifoUpdateUsermodeDoorbell_IMPL`, kernel_fifo.c:4180-4209:
+///     a write-combine flush, then GPU_REG_WR32 of NVC361_NOTIFY_CHANNEL_PENDING + vfPageOffset).
+/// Plain values only, so a worker that serves it after its caller gave up touches no caller memory. `put` must be a
+/// GPFIFO index (channel_utils.c:473) and `doorbell` a usermode doorbell ([`scrub_doorbell_ok`]); a write or read the
+/// PCI adapter refused is the error, and nothing after it happens.
+#[inline(never)]
+fn scrub_kick(regs: Regs, userd: u64, put: u32, token: u32, doorbell: u32) -> Result<(), i32> {
+    let gp_put = ce_utils::gp_put_address(userd).ok_or(EINVAL)?;
+    if put >= ce_utils::NUM_COPY_BLOCKS || gp_put & 3 != 0 || !scrub_doorbell_ok(doorbell) {
+        return Err(EINVAL);
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    let a = window(regs, gp_put);
+    try_reg_wr(regs, a, put)?;
+    try_reg_rd(regs, PRAMIN)?;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    try_reg_wr(regs, doorbell, token)
+}
+
 fn invalidate_wait(regs: Regs) -> Result<(), i32> {
     if crate::ga10x_gsp::poll_busy(200_000, || {
         regs.rd(VF_MMU_INVALIDATE) & client::VF_MMU_INVALIDATE_TRIGGER == 0
@@ -319,6 +368,14 @@ pub(crate) enum MemOp {
         pa: u64,
         aperture: Aperture,
     },
+    /// The R620 VRAM scrubber's submission ([`scrub_kick`]): GPPut of the USERD at `userd` = `put`, the PRAMIN read
+    /// flush, then `token` to the usermode `doorbell` register.
+    ScrubKick {
+        userd: u64,
+        put: u32,
+        token: u32,
+        doorbell: u32,
+    },
 }
 
 impl MemOp {
@@ -359,6 +416,12 @@ impl MemOp {
                 pa,
                 aperture,
             } => fb_pte_run(regs, pt, index, count, pa, aperture).map(|()| 0),
+            Self::ScrubKick {
+                userd,
+                put,
+                token,
+                doorbell,
+            } => scrub_kick(regs, userd, put, token, doorbell).map(|()| 0),
         }
     }
 }
@@ -1006,6 +1069,29 @@ impl Ga10xMem {
             count,
             pa,
             aperture,
+        };
+        if let Some(r) = self.remote(op) {
+            return r.map(|_| ());
+        }
+        op.run(self.regs).map(|_| ())
+    }
+
+    /// Rings the R620 VRAM scrubber's channel (scrub plan S11): GPPut of its USERD at `userd` (kernel-side video
+    /// memory) = `put`, then its work-submit `token` to the session's usermode doorbell ([`scrub_kick`]); from another
+    /// thread one request to the runtime worker, which owns the registers and the PRAMIN window, directly on the
+    /// worker. A kick the worker did not confirm is an error. R620 only.
+    #[allow(dead_code)] // the scrubber's submit calls it (scrub plan S11)
+    pub fn scrub_kick(&self, userd: u64, put: u32, token: u32) -> Result<(), i32> {
+        if !self.r620 {
+            return Err(EINVAL);
+        }
+        let base = crate::gsp_bringup::r620_usermode_base();
+        let doorbell = ce_utils::doorbell_register(base).ok_or(EINVAL)?;
+        let op = MemOp::ScrubKick {
+            userd,
+            put,
+            token,
+            doorbell,
         };
         if let Some(r) = self.remote(op) {
             return r.map(|_| ());
