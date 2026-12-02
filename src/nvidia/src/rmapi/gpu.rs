@@ -2757,6 +2757,19 @@ pub const R620_USERMODE_BASE: u64 = 0xbb_0000;
 /// `DRF_SIZE(NVC361)`.
 pub const USERMODE_BYTES: u64 = 0x1_0000;
 
+/// The classes only GSP-RM runs on an Ada GPU of the GSP-RM 620 session, for which nvdriver keeps a
+/// [`Kind::GspObject`] placeholder: KEPLER_CHANNEL_GROUP_A, FERMI_CONTEXT_SHARE_A, AMPERE_CHANNEL_GPFIFO_A,
+/// ADA_COMPUTE_A, ADA_A and AMPERE_DMA_COPY_B (the AD10x class list, g_gpu_class_list.c).
+pub fn r620_gsp_object_class(class: u32) -> bool {
+    matches!(class, 0xa06c | 0x9067 | 0xc56f | 0xc9c0 | 0xc997 | 0xc7b5)
+}
+
+/// Whether a [`Kind::GspObject`] of `class` implements `INotifier` (events can be registered on it): channels and
+/// their descendants (`KernelChannel`, `ChannelDescendant`); channel groups and context shares do not.
+pub fn r620_gsp_object_notifies(class: u32) -> bool {
+    matches!(class, 0xc56f | 0xc9c0 | 0xc997 | 0xc7b5)
+}
+
 /// System-wide inputs of the commands above.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SystemProps {
@@ -3579,6 +3592,10 @@ pub enum Kind {
     EngineObject,
     /// 0x79; its registration is in the event table.
     Event,
+    /// An object only GSP-RM runs on an Ada GPU of the GSP-RM 620 session (channel group, context share, channel,
+    /// GR or copy object): the kernel's GSP-client layer (`gsp_route.rs`) creates it there with CPU-RM's kernel-side
+    /// parts and answers its controls. `instance` is the class.
+    GspObject,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4860,6 +4877,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             match entry.kind {
                 Kind::Subdevice => Some(event::Source::Subdevice),
                 Kind::Channel | Kind::EngineObject => Some(event::Source::Notifier),
+                Kind::GspObject if r620_gsp_object_notifies(entry.instance) => {
+                    Some(event::Source::Notifier)
+                }
                 _ => None,
             }
         };
@@ -4983,6 +5003,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
                 if self.gpus.facts_mut(d.gpu_id).is_some_and(|f| f.is_ga10x()) {
                     return self.child(object, Kind::BinaryApi);
+                }
+            }
+        }
+        // On an Ada GPU of the GSP-RM 620 session the same objects live in GSP-RM; their placeholder keeps the class,
+        // and events below a channel or its descendants stay nvdriver's own (CPU-RM posts them: RC, POST_EVENT).
+        if r620_gsp_object_class(object.class) {
+            if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
+                if self
+                    .gpus
+                    .facts_mut(d.gpu_id)
+                    .is_some_and(|f| f.is_r620_ada())
+                {
+                    let st = self.child(object, Kind::GspObject);
+                    if st == status::OK
+                        && let Some(entry) = self.classes.find_mut(object.client, object.handle)
+                    {
+                        entry.instance = object.class;
+                    }
+                    return st;
                 }
             }
         }

@@ -13,6 +13,8 @@ use crate::dma::LinuxDma;
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, DmaBuf, EINVAL, ENOMEM, ENOSPC};
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::gpu::gsp_objects::{self as objabi, buffer_id, CtxBuffer, PromoteEntry};
+use nv_rs_core::gpu::gsp_rpc::{MemDescParams, ADDR_FBMEM, ADDR_SYSMEM};
 
 unsafe extern "C" {
     fn nv_rs_rmapi_os_kernel_write(token: u64, offset: u64, bytes: *const u8, length: usize)
@@ -26,8 +28,12 @@ const MAX_TSG: usize = 128;
 const MAX_CHAN: usize = 512;
 const MAX_SHARE: usize = 256;
 const MAX_VAS: usize = 64;
+const MAX_OBJ: usize = 1024;
 const CHIDS: usize = 2048;
 const CHID_MIN: usize = 8;
+/// TSG ids the R620 session hands out (`kfifoChidMgrAllocChannelGroupHwID`, from `GSP_RESERVED_TSGS`); one per
+/// channel group table entry is enough.
+const TSG_IDS: usize = 256;
 
 /// GR context buffers a channel group gets at its first GR object (PROMOTE_CTX MAIN, PM, PATCH), as NVIDIA's kernel
 /// side sized them on a GA102 with GSP-RM 580.178.04.
@@ -38,6 +44,8 @@ const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
 const ST_INVALID_STATE: u32 = 0x40;
 const ST_NOT_SUPPORTED: u32 = 0x56;
+const ST_NO_FREE_FIFOS: u32 = 0x4f;
+const ST_OBJECT_NOT_FOUND: u32 = 0x57;
 
 #[derive(Clone, Copy)]
 struct Tsg {
@@ -48,8 +56,12 @@ struct Tsg {
     mthd: [u64; 2],
     ctx_promoted: bool,
     ctx: [u64; 3],
+    /// Sizes of `ctx` (MAIN, PM, PATCH; 0 = not allocated).
+    ctx_size: [u64; 3],
     /// The 64 subcontext ids in use.
     subctx: u64,
+    /// The R620 session's TSG id (0: the GA10x layer, which lets GSP-RM 580 choose).
+    grp_id: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +77,19 @@ struct Chan {
     /// (`hObjectError`, 0 = none). The channel goes before either of them (`channel_using_memory`).
     userd_mem: u32,
     err_mem: u32,
+    /// `NVOS04_FLAGS_GROUP_CHANNEL_RUNQUEUE` of the channel (R620: its method buffer and GRCE partner).
+    runqueue: u8,
+}
+
+/// An R620 engine object (GR / copy) under a channel: what `NV906F_CTRL_CMD_GET_CLASS_ENGINEID` reports.
+#[derive(Clone, Copy)]
+struct EngObj {
+    client: u32,
+    handle: u32,
+    channel: u32,
+    class: u32,
+    /// `NV2080_ENGINE_TYPE` the object runs on.
+    engine: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +114,8 @@ pub(crate) struct Objects {
     share: [Share; MAX_SHARE],
     vas: [Vas; MAX_VAS],
     chids: [u64; CHIDS / 64],
+    obj: [EngObj; MAX_OBJ],
+    tsg_ids: [u64; TSG_IDS / 64],
 }
 
 impl Objects {
@@ -118,6 +145,38 @@ impl Objects {
 
     fn free_chid(&self, from: usize) -> Option<usize> {
         (from..CHIDS).find(|&i| !self.chid_used(i))
+    }
+
+    fn tsg_id_used(&self, i: u32) -> bool {
+        let i = i as usize;
+        i < TSG_IDS && self.tsg_ids[i / 64] >> (i % 64) & 1 != 0
+    }
+
+    fn tsg_id_set(&mut self, i: u32, on: bool) {
+        let i = i as usize;
+        if i == 0 || i >= TSG_IDS {
+            return;
+        }
+        if on {
+            self.tsg_ids[i / 64] |= 1 << (i % 64);
+        } else {
+            self.tsg_ids[i / 64] &= !(1 << (i % 64));
+        }
+    }
+
+    /// The lowest free TSG id from `GSP_RESERVED_TSGS` (TSG 0 is GSP-RM's).
+    fn free_tsg_id(&self) -> Option<u32> {
+        objabi::first_free_id(
+            |i| self.tsg_id_used(i),
+            objabi::GSP_RESERVED_TSGS,
+            TSG_IDS as u32,
+        )
+    }
+
+    fn eng_obj(&self, client: u32, handle: u32) -> Option<usize> {
+        self.obj
+            .iter()
+            .position(|o| o.handle != 0 && o.client == client && o.handle == handle)
     }
 }
 
@@ -151,6 +210,10 @@ impl SysPool {
         self.dma = dma.map_err(|e| e.0)?;
         self.open = true;
         Ok(())
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
     }
 
     fn used(&self, c: usize, i: usize) -> bool {
@@ -337,15 +400,22 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
 // ---- channel groups, context shares, channels ----
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
-    let c = g.objs.chan[i];
-    g.objs.chid_set(c.chid as usize, false);
+    let old = g.objs.chan[i];
+    g.objs.chid_set(old.chid as usize, false);
     let c = &mut g.objs.chan[i];
     c.handle = 0;
     c.client = 0;
     c.err = 0;
     c.userd_mem = 0;
     c.err_mem = 0;
+    c.runqueue = 0;
     g.mem.free(c.inst, 0x1000);
+    // the engine objects below it went with it in GSP-RM
+    for o in g.objs.obj.iter_mut() {
+        if o.handle != 0 && o.client == old.client && o.channel == old.handle {
+            o.handle = 0;
+        }
+    }
 }
 #[inline(never)]
 fn tsg_release(g: &mut Ga10xGpu, i: usize) {
@@ -355,15 +425,18 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     }
     if t.ctx_promoted {
         for k in 0..3 {
-            g.mem.free(t.ctx[k], CTX_SIZE[k]);
+            g.mem.free(t.ctx[k], t.ctx_size[k]);
         }
     }
+    g.objs.tsg_id_set(t.grp_id, false);
     let t = &mut g.objs.tsg[i];
     t.handle = 0;
     t.client = 0;
     t.ctx_promoted = false;
+    t.ctx_size = [0; 3];
     t.subctx = 0;
     t.mthd = [0; 2];
+    t.grp_id = 0;
 }
 #[inline(never)]
 fn share_release(g: &mut Ga10xGpu, i: usize) {
@@ -437,7 +510,9 @@ pub(crate) fn tsg_alloc(
         t.mthd = [0; 2];
         t.ctx_promoted = false;
         t.ctx = [0; 3];
+        t.ctx_size = [0; 3];
         t.subctx = 0;
+        t.grp_id = 0;
     }
     let mut p = [0u8; 0x58];
     let mut r = Ok(0u32);
@@ -633,8 +708,12 @@ const GOLD_GR: u32 = 0xbaba_0046;
 pub(crate) struct GoldenTemps {
     held: bool,
     vid: [u64; 4],
+    /// Sizes of `vid` (the GA10x layer's are `CTX_SIZE` main / patch and two pages).
+    vid_size: [u64; 4],
     mthd: u64,
     mthd_size: u64,
+    /// The R620 golden channel's internal TSG id (0: none).
+    tsg_id: u32,
 }
 
 /// The golden context. Before any client's GR context, NVIDIA's kernel side makes one GR channel of its own during
@@ -722,8 +801,10 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
             inst.unwrap_or(0),
             userd.unwrap_or(0),
         ],
+        vid_size: [CTX_SIZE[0], CTX_SIZE[2], 0x1000, 0x1000],
         mthd: mthd.unwrap_or(0),
         mthd_size: size,
+        tsg_id: 0,
     };
     // all of it was GSP-RM's to keep only until the free of its client; without a client GSP-RM never had any of it.
     // A failed free keeps it all, and the next attempt frees that client first
@@ -759,11 +840,7 @@ fn golden_release(g: &mut Ga10xGpu, t: GoldenTemps) {
     {
         vas_release(g, i);
     }
-    for (pa, sz) in t
-        .vid
-        .into_iter()
-        .zip([CTX_SIZE[0], CTX_SIZE[2], 0x1000, 0x1000])
-    {
+    for (pa, sz) in t.vid.into_iter().zip(t.vid_size) {
         if pa != 0 {
             g.mem.free(pa, sz);
         }
@@ -771,6 +848,7 @@ fn golden_release(g: &mut Ga10xGpu, t: GoldenTemps) {
     if t.mthd != 0 {
         g.sys.free(t.mthd, t.mthd_size);
     }
+    g.objs.tsg_id_set(t.tsg_id, false);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1042,6 +1120,7 @@ pub(crate) fn gr_object_alloc(
         g.gr_global_init = true;
         g.objs.tsg[t].ctx_promoted = true;
         g.objs.tsg[t].ctx = pa;
+        g.objs.tsg[t].ctx_size = CTX_SIZE;
     }
     g.rm_alloc(client, parent, object, class, params)
 }
@@ -1377,11 +1456,951 @@ pub(crate) fn time_correlation(g: &mut Ga10xGpu, p: &mut [u8]) -> Option<u32> {
     Some(0)
 }
 
+// ---- the R620 session (GSP-RM 620, Ada) ----
+//
+// The same objects with 620's parameter blocks (`nv_rs_core::gpu::gsp_objects`): channel groups with CPU-RM's TSG id,
+// context shares with `kctxshareInitCommon`'s VEID choice, 376-byte channels, context buffers sized from GSP-RM's
+// context-buffer info and the subcontext headers, the golden context on ADA_A, and the controls CPU-RM answers. The
+// caller ran `Ga10xGpu::r620_prepare` first.
+
+/// `NV_VASPACE_ALLOCATION_FLAGS_PTETABLE_HEAP_MANAGED` (nvos.h:3186): the golden channel's VA space
+/// (kernel_graphics.c:2325-2330).
+const GOLD_VAS_FLAGS_620: u32 = 1 << 13;
+/// Where the golden VA space's buffers start: above GSP-RM's server range ([4 GiB, 4.5 GiB)), as the GA10x layer saw
+/// NVIDIA's kernel side place them.
+const GOLD_VA_BASE: u64 = 0x1_2002_0000;
+/// `ADA_A`, the 3D class `kgraphicsCreateGoldenImageChannel` allocates on AD10x (kernel_graphics.c:2142-2595).
+const GOLD_3D_CLASS_620: u32 = 0xc997;
+/// `AMPERE_CHANNEL_GPFIFO_A`, `kfifoGetChannelClassId` on AD10x.
+const GOLD_CHANNEL_CLASS_620: u32 = 0xc56f;
+
+/// MAIN (with the per-subcontext headers), PM and PATCH of one R620 channel group, from GSP-RM's context-buffer info
+/// (`kgrctxAllocMainCtxBuffer` / `kgrctxAllocPmBuffer` / `kgrctxAllocPatchBuffer`, kernel_graphics_context.c:
+/// 1119-1380): never GA102's sizes on an AD102.
+fn r620_ctx_sizes(g: &Ga10xGpu) -> [u64; 3] {
+    [
+        objabi::main_ctx_buffer_size(g.gr_size[objabi::ctx_engine::GRAPHICS], g.max_subctx),
+        fw::align_up(
+            u64::from(g.gr_size[objabi::ctx_engine::GRAPHICS_PM]),
+            0x1000,
+        ),
+        fw::align_up(
+            u64::from(g.gr_size[objabi::ctx_engine::GRAPHICS_PATCH]),
+            0x1000,
+        ),
+    ]
+}
+
+/// The context-buffer info entry of a global buffer by PROMOTE_CTX id (`GR_ENGINE_IDS` index).
+fn global_engine(id: usize) -> usize {
+    match id {
+        3 => objabi::ctx_engine::GRAPHICS_BUNDLE_CB,
+        4 => objabi::ctx_engine::GRAPHICS_PAGEPOOL_GLOBAL,
+        5 => objabi::ctx_engine::GRAPHICS_ATTRIBUTE_CB,
+        6 => objabi::ctx_engine::GRAPHICS_RTV_CB_GLOBAL,
+        9 => objabi::ctx_engine::GRAPHICS_FECS_EVENT,
+        _ => objabi::ctx_engine::GRAPHICS_PRIV_ACCESS_MAP,
+    }
+}
+
+/// The alignment a global buffer is allocated and mapped with: GSP-RM's, at least the 4 KiB page
+/// (`kgrctxFillCtxBufferInfo`, kernel_graphics_context.c:437-442).
+fn global_align(g: &Ga10xGpu, id: usize) -> u64 {
+    u64::from(g.gr_align[global_engine(id)]).max(0x1000)
+}
+
+/// `KEPLER_CHANNEL_GROUP_A` on GSP-RM 620 (`kchangrpapiConstruct`, kernel_channel_group_api.c:50-560): the method
+/// buffer size from `CE_GET_FAULT_METHOD_BUFFER_SIZE`, a TSG id from 1, the 32-byte parameters with
+/// TSG_ID | TSG_ID_VALID, the alloc, then two method buffers in cached system memory promoted with
+/// `NVA06C_CTRL_CMD_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS` (alignment 1, the GPU's view of the pages).
+#[inline(never)]
+pub(crate) fn tsg_alloc_620(
+    g: &mut Ga10xGpu,
+    client: u32,
+    parent: u32,
+    object: u32,
+    params: &[u8],
+) -> Result<u32, i32> {
+    let slot = g
+        .objs
+        .tsg
+        .iter()
+        .position(|t| t.handle == 0)
+        .ok_or(ENOSPC)?;
+    let mut size = [0u8; 4];
+    let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
+    let st = g.rm_control(ic, is, 0x2080_2a08, &mut size)?;
+    let size = u32::from_le_bytes(size);
+    if st != 0 || size == 0 || size > 0x4_0000 {
+        return Ok(if st != 0 { st } else { ST_INVALID_STATE });
+    }
+    let Some(grp) = g.objs.free_tsg_id() else {
+        return Ok(ST_NO_FREE_FIFOS);
+    };
+    let mut p = [0u8; objabi::TSG_ALLOC_PARAMS_620];
+    objabi::encode_tsg_alloc_620(&mut p, params, grp).map_err(|_| EINVAL)?;
+    let st = g.rm_alloc(client, parent, object, 0xa06c, &mut p)?;
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 channel group (handle, TSG id, engine, status)\0",
+        u64::from(object),
+        u64::from(grp),
+        u64::from(objabi::tsg_engine_type(params)),
+        u64::from(st),
+    );
+    if st != 0 {
+        return Ok(st);
+    }
+    g.objs.tsg_id_set(grp, true);
+    {
+        let t = &mut g.objs.tsg[slot];
+        t.client = client;
+        t.handle = object;
+        t.engine = objabi::tsg_engine_type(params);
+        t.mthd_size = size;
+        t.mthd = [0; 2];
+        t.ctx_promoted = false;
+        t.ctx = [0; 3];
+        t.ctx_size = [0; 3];
+        t.subctx = 0;
+        t.grp_id = grp;
+    }
+    let mut r = Ok(0u32);
+    for i in 0..2 {
+        match g.sys.alloc(u64::from(size)) {
+            Ok(a) => g.objs.tsg[slot].mthd[i] = a,
+            Err(_) => r = Ok(ST_NO_MEMORY),
+        }
+    }
+    if r == Ok(0) {
+        let t = g.objs.tsg[slot];
+        let buffers = [0, 1].map(|i| MemDescParams {
+            base: t.mthd[i],
+            size: u64::from(size),
+            address_space: ADDR_SYSMEM,
+            cache_attrib: 0, // NV_MEMORY_CACHED
+        });
+        let mut p = nv_rs_core::gpu::gsp_rpc::promote_fault_method_buffers_params(&buffers);
+        r = g.rm_control(client, object, 0xa06c_010a, &mut p);
+    }
+    match r {
+        Ok(0) => Ok(0),
+        other => {
+            let freed = g.rm_free(client, parent, object);
+            if freed == Ok(0) {
+                tsg_release(g, slot);
+            }
+            other
+        }
+    }
+}
+
+/// `FERMI_CONTEXT_SHARE_A` on GSP-RM 620: the VEID `kctxshareInitCommon` picks (every flag value as stock handles it,
+/// `gsp_objects::choose_subctx`), written into the client's parameters, then the 16-byte alloc. The client gets the
+/// subctxId back (with the ASYNC_PREFER_LOWER success bit when it asked for that).
+#[inline(never)]
+pub(crate) fn ctxshare_alloc_620(
+    g: &mut Ga10xGpu,
+    client: u32,
+    parent: u32,
+    object: u32,
+    params: &mut [u8],
+) -> Result<u32, i32> {
+    let t = g.objs.tsg(client, parent).ok_or(EINVAL)?;
+    let slot = g
+        .objs
+        .share
+        .iter()
+        .position(|s| s.handle == 0)
+        .ok_or(ENOSPC)?;
+    if params.len() < 12 {
+        return Err(EINVAL);
+    }
+    let flags = fw::rd32(params, objabi::CTXSHARE_FLAGS_OFFSET).unwrap_or(0);
+    let requested = fw::rd32(params, objabi::CTXSHARE_SUBCTX_ID_OFFSET).unwrap_or(0);
+    let max = if g.max_subctx != 0 {
+        g.max_subctx
+    } else {
+        objabi::MAX_SUBCONTEXTS
+    };
+    let (veid, field) = match objabi::choose_subctx(g.objs.tsg[t].subctx, max, flags, requested) {
+        Ok(v) => v,
+        Err(st) => return Ok(st.0),
+    };
+    let mut p = [0u8; objabi::CTXSHARE_ALLOC_PARAMS_620];
+    objabi::encode_ctxshare_alloc_620(&mut p, params, field).map_err(|_| EINVAL)?;
+    let st = g.rm_alloc(client, parent, object, 0x9067, &mut p)?;
+    if st == 0 {
+        g.objs.tsg[t].subctx |= 1 << veid;
+        g.objs.share[slot] = Share {
+            client,
+            handle: object,
+            tsg: parent,
+            id: veid,
+        };
+        fw::wr32(params, objabi::CTXSHARE_SUBCTX_ID_OFFSET, field).map_err(|_| EINVAL)?;
+    }
+    Ok(st)
+}
+
+/// A channel on GSP-RM 620 (`kchannelConstruct` + `_kchannelSendChannelAllocRpc`): a ChID from the bitmap (from 8,
+/// GSP-RM's ChID 0 never; the golden channel's below 8), a 4 KiB instance block in the kernel-side video memory
+/// (uncached, zeroed; RAMFC its first 0x200 bytes: `kchannelAllocMem_GM107`), the method buffer of the channel's
+/// runqueue, USERD and the notifiers as the caller described them, PRIVILEGE ADMIN for a CAP_SYS_ADMIN process else
+/// USER, ProcessID = tgid. The client gets CPU-RM's channel id back in `cid` (kernel_channel.c:226-229).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn channel_alloc_620(
+    g: &mut Ga10xGpu,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+    user: &mut [u8],
+    userd: MemDescParams,
+    err: Option<(MemDescParams, u64)>,
+    ecc: Option<MemDescParams>,
+) -> Result<u32, i32> {
+    use objabi::channel_620 as c;
+    let t = g.objs.tsg(client, parent).ok_or(EINVAL)?;
+    let slot = g
+        .objs
+        .chan
+        .iter()
+        .position(|c| c.handle == 0)
+        .ok_or(ENOSPC)?;
+    let Some(chid) = g.objs.free_chid(CHID_MIN) else {
+        return Ok(ST_NO_FREE_FIFOS);
+    };
+    let chid = chid as u32;
+    let runqueue = objabi::channel_runqueue(user) as usize;
+    let tsg = g.objs.tsg[t];
+    if tsg.mthd[runqueue] == 0 {
+        return Ok(ST_INVALID_STATE);
+    }
+    let inst = g.mem.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+    let instance = MemDescParams {
+        base: inst,
+        size: 0x1000,
+        address_space: ADDR_FBMEM,
+        cache_attrib: 1, // NV_MEMORY_UNCACHED
+    };
+    let admin = unsafe { nv_rs_os_capable_admin() };
+    let inputs = objabi::ChannelInputs {
+        chid,
+        instance,
+        ramfc: MemDescParams {
+            size: 0x200,
+            ..instance
+        },
+        userd,
+        mthdbuf: MemDescParams {
+            base: tsg.mthd[runqueue],
+            size: u64::from(tsg.mthd_size),
+            address_space: ADDR_SYSMEM,
+            cache_attrib: 0,
+        },
+        error_notifier: err.map(|(m, _)| m),
+        ecc_error_notifier: ecc,
+        privilege: if admin {
+            objabi::PRIVILEGE_ADMIN
+        } else {
+            objabi::PRIVILEGE_USER
+        },
+        process_id: unsafe { nv_rs_os_tgid() },
+        internal_tsg: None,
+    };
+    let mut pb = match crate::ga10x_mem::params(c::SIZE) {
+        Ok(pb) => pb,
+        Err(e) => {
+            g.mem.free(inst, 0x1000);
+            return Err(e);
+        }
+    };
+    let p = &mut pb.get()[..c::SIZE];
+    if objabi::encode_channel_alloc_620(p, user, &inputs).is_err() {
+        g.mem.free(inst, 0x1000);
+        return Ok(ST_INVALID_ARGUMENT);
+    }
+    let st = match g.rm_alloc(client, parent, object, class, p) {
+        Ok(st) => st,
+        Err(err) => {
+            g.mem.free(inst, 0x1000);
+            return Err(err);
+        }
+    };
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 channel (handle, ChID, runqueue, status)\0",
+        u64::from(object),
+        u64::from(chid),
+        runqueue as u64,
+        u64::from(st),
+    );
+    if st != 0 {
+        g.mem.free(inst, 0x1000);
+        return Ok(st);
+    }
+    {
+        let ch = &mut g.objs.chan[slot];
+        ch.client = client;
+        ch.handle = object;
+        ch.tsg = parent;
+        ch.chid = chid;
+        ch.inst = inst;
+        ch.err = err.map_or(0, |(_, token)| token);
+        ch.userd_mem = fw::rd32(user, c::H_USERD_MEMORY).unwrap_or(0);
+        ch.err_mem = if err.is_some() {
+            fw::rd32(user, c::H_OBJECT_ERROR).unwrap_or(0)
+        } else {
+            0
+        };
+        ch.runqueue = runqueue as u8;
+    }
+    g.objs.chid_set(chid as usize, true);
+    g.next_cid = g.next_cid.wrapping_add(1).max(1);
+    let _ = fw::wr32(user, c::CID, g.next_cid);
+    Ok(0)
+}
+
+/// A GR (compute / 3D) object on GSP-RM 620 (`_kgrAlloc`, kernel_graphics_object.c:173-240): the golden context once
+/// per session, then at the channel group's first GR object its context buffers (MAIN with the subcontext headers,
+/// PM, PATCH; zeroed video memory) and PROMOTE_CTX of their physical copies with bInitialize | bNonmapped
+/// (`kgrobjGetPromoteIds_FWCLIENT`'s non-3D list, kernel_graphics_object.c:595-602; the GPU's FECS event buffer and
+/// priv access maps the first time), the VAs being UVM's (`bind_channel`); only then the GSP_RM_ALLOC of the object.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gr_object_alloc_620(
+    g: &mut Ga10xGpu,
+    client: u32,
+    subdevice: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+    params: &mut [u8],
+) -> Result<u32, i32> {
+    let c = g.objs.chan(client, parent).ok_or(EINVAL)?;
+    let tsg_handle = g.objs.chan[c].tsg;
+    let t = g.objs.tsg(client, tsg_handle).ok_or(EINVAL)?;
+    let slot = g
+        .objs
+        .obj
+        .iter()
+        .position(|o| o.handle == 0)
+        .ok_or(ENOSPC)?;
+    if !g.golden_done || g.golden_held.held {
+        if let Err(e) = golden_620(g) {
+            ga10x_gsp::error(g.pci, b"R620 golden context (error)\0", e as u64, 0, 0, 0);
+            return Ok(if e == ENOMEM {
+                ST_NO_MEMORY
+            } else {
+                ST_INVALID_STATE
+            });
+        }
+    }
+    if !g.objs.tsg[t].ctx_promoted {
+        let sizes = r620_ctx_sizes(g);
+        let mut pa = [0u64; 3];
+        for k in 0..3 {
+            if sizes[k] == 0 {
+                continue;
+            }
+            match g.mem.alloc(sizes[k], 0x1000) {
+                Some(a) => pa[k] = a,
+                None => {
+                    for (a, sz) in pa.into_iter().zip(sizes) {
+                        if a != 0 {
+                            g.mem.free(a, sz);
+                        }
+                    }
+                    return Ok(ST_NO_MEMORY);
+                }
+            }
+        }
+        // the entries go straight into the (heap) parameter block: no entry array on the stack
+        let mut pb = match crate::ga10x_mem::params(objabi::PROMOTE_CTX_PARAMS) {
+            Ok(pb) => pb,
+            Err(e) => {
+                for (a, sz) in pa.into_iter().zip(sizes) {
+                    if a != 0 {
+                        g.mem.free(a, sz);
+                    }
+                }
+                return Err(e);
+            }
+        };
+        let p = &mut pb.get()[..objabi::PROMOTE_CTX_PARAMS];
+        fw::zero(p);
+        let mut n = 0usize;
+        let mut enc = Ok(());
+        for (k, id) in [buffer_id::MAIN, buffer_id::PM, buffer_id::PATCH]
+            .into_iter()
+            .enumerate()
+        {
+            if pa[k] != 0 {
+                enc = enc.and(objabi::encode_promote_entry(
+                    p,
+                    n,
+                    &PromoteEntry::initialize(id, pa[k], sizes[k], false),
+                ));
+                n += 1;
+            }
+        }
+        if !g.gr_global_init {
+            for id in [
+                buffer_id::FECS_EVENT,
+                buffer_id::PRIV_ACCESS_MAP,
+                buffer_id::UNRESTRICTED_PRIV_ACCESS_MAP,
+            ] {
+                let (gpa, gsz) = (g.gr_global_pa[id as usize], g.gr_global_size[id as usize]);
+                if gpa != 0 {
+                    let e = PromoteEntry::initialize(id, gpa, gsz, id == buffer_id::FECS_EVENT);
+                    enc = enc.and(objabi::encode_promote_entry(p, n, &e));
+                    n += 1;
+                }
+            }
+        }
+        let st = match enc.and(objabi::encode_promote_header(
+            p,
+            objabi::ENGINE_GR0,
+            client,
+            parent,
+            n,
+        )) {
+            Ok(()) => g.rm_control(client, subdevice, objabi::PROMOTE_CTX_CMD, p),
+            Err(_) => Ok(ST_INVALID_ARGUMENT),
+        };
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 GR context promote (channel, MAIN bytes, entries, status)\0",
+            u64::from(parent),
+            sizes[0],
+            n as u64,
+            u64::from(*st.as_ref().unwrap_or(&u32::MAX)),
+        );
+        if st != Ok(0) {
+            for (a, sz) in pa.into_iter().zip(sizes) {
+                if a != 0 {
+                    g.mem.free(a, sz);
+                }
+            }
+            return st;
+        }
+        g.gr_global_init = true;
+        let tg = &mut g.objs.tsg[t];
+        tg.ctx_promoted = true;
+        tg.ctx = pa;
+        tg.ctx_size = sizes;
+    }
+    let st = g.rm_alloc(client, parent, object, class, params)?;
+    if st == 0 {
+        g.objs.obj[slot] = EngObj {
+            client,
+            handle: object,
+            channel: parent,
+            class,
+            engine: objabi::ENGINE_GR0,
+        };
+    }
+    Ok(st)
+}
+
+/// A copy object on GSP-RM 620. Its engine, for `GET_CLASS_ENGINEID`: on a GR channel the GR engine's partner for the
+/// channel's runqueue (`chandesConstruct`, channel_descendant.c:131-145), else the channel group's engine.
+#[inline(never)]
+pub(crate) fn ce_object_alloc_620(
+    g: &mut Ga10xGpu,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+    params: &mut [u8],
+) -> Result<u32, i32> {
+    let c = g.objs.chan(client, parent).ok_or(EINVAL)?;
+    let ch = g.objs.chan[c];
+    let t = g.objs.tsg(client, ch.tsg).ok_or(EINVAL)?;
+    let slot = g
+        .objs
+        .obj
+        .iter()
+        .position(|o| o.handle == 0)
+        .ok_or(ENOSPC)?;
+    let tsg_engine = g.objs.tsg[t].engine;
+    let engine = if (1..=8).contains(&tsg_engine) {
+        objabi::grce_partner(
+            &g.engines[..g.num_engines],
+            tsg_engine,
+            u32::from(ch.runqueue),
+        )
+        .unwrap_or(0)
+    } else {
+        tsg_engine
+    };
+    let st = g.rm_alloc(client, parent, object, class, params)?;
+    if st == 0 {
+        g.objs.obj[slot] = EngObj {
+            client,
+            handle: object,
+            channel: parent,
+            class,
+            engine,
+        };
+    }
+    Ok(st)
+}
+
+/// `NV906F_CTRL_CMD_GET_CLASS_ENGINEID` on an R620 channel (`kchannelCtrlCmdGetClassEngineid`,
+/// kernel_channel.c:2946-3010): `Err(status)` as stock fails it (hObject 0 or not a child of the channel:
+/// OBJECT_NOT_FOUND; the client handle: INVALID_ARGUMENT).
+#[inline(never)]
+pub(crate) fn class_engine_id_620(
+    g: &mut Ga10xGpu,
+    client: u32,
+    channel: u32,
+    object: u32,
+) -> Result<(u32, u32), u32> {
+    if object == 0 {
+        return Err(ST_OBJECT_NOT_FOUND);
+    }
+    if object == client {
+        return Err(ST_INVALID_ARGUMENT);
+    }
+    let o = g.objs.eng_obj(client, object).ok_or(ST_OBJECT_NOT_FOUND)?;
+    let o = g.objs.obj[o];
+    if o.channel != channel {
+        return Err(ST_OBJECT_NOT_FOUND);
+    }
+    Ok((o.class, o.engine))
+}
+
+/// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN` on GSP-RM 620 (`kfifoGenerateWorkSubmitTokenHal_GA100`, then
+/// `kchannelNotifyWorkSubmitToken`): RUNLIST_ID of the channel group's engine | ChID; the token also goes into the
+/// error notifier's `NvNotification` slot 1 as `notifyFillNvNotification` writes it (time high word first), the
+/// status last. `Err`: the runlist is unknown (stock: INVALID_STATE).
+#[inline(never)]
+pub(crate) fn work_submit_token_620(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+) -> Result<u32, u32> {
+    let c = g.objs.chan(client, object).ok_or(ST_INVALID_STATE)?;
+    let ch = g.objs.chan[c];
+    let t = g.objs.tsg(client, ch.tsg).ok_or(ST_INVALID_STATE)?;
+    let engine = g.objs.tsg[t].engine as usize;
+    if engine >= g.runlist.len() || !g.runlist_valid[engine] {
+        return Err(ST_INVALID_STATE);
+    }
+    let token = objabi::work_submit_token(u32::from(g.runlist[engine]), ch.chid);
+    if ch.err != 0 {
+        let rec = objabi::nv_notification(ptimer(g), token, 0, objabi::WORK_SUBMIT_TOKEN_STATUS);
+        let at = objabi::NOTIFICATION_WORK_SUBMIT_TOKEN * objabi::NV_NOTIFICATION_BYTES as u64;
+        unsafe {
+            nv_rs_rmapi_os_kernel_write(ch.err, at, rec.as_ptr(), 14);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            nv_rs_rmapi_os_kernel_write(ch.err, at + 14, rec.as_ptr().add(14), 2);
+        }
+    }
+    Ok(token)
+}
+
+/// The context buffers of an R620 channel for UVM and `GR_GET_CTX_BUFFER_SIZE`: MAIN, PM, PATCH of its group (4 KiB
+/// alignment, `kgrctxAllocMainCtxBuffer` & co.) and the GPU's global buffers (GSP-RM's alignment) in `bufs`, with
+/// their addresses in `pa` when given (bit 63: system memory). `(runlist, TSG id, count)`; count 0 before the group's
+/// GR context exists (stock: `kgrctxFromKernelChannel` fails). `None`: not an R620 channel.
+#[inline(never)]
+pub(crate) fn channel_buffers_620(
+    g: &mut Ga10xGpu,
+    client: u32,
+    handle: u32,
+    bufs: &mut [CtxBuffer; 12],
+    mut pa: Option<&mut [u64; 12]>,
+) -> Option<(u32, u32, usize)> {
+    let c = g.objs.chan(client, handle)?;
+    let t = g.objs.tsg(client, g.objs.chan[c].tsg)?;
+    let tsg = g.objs.tsg[t];
+    let engine = tsg.engine as usize;
+    let runlist = if engine < g.runlist.len() {
+        u32::from(g.runlist[engine])
+    } else {
+        0
+    };
+    if !tsg.ctx_promoted {
+        return Some((runlist, tsg.grp_id, 0));
+    }
+    let mut k = 0usize;
+    for (i, id) in [buffer_id::MAIN, buffer_id::PM, buffer_id::PATCH]
+        .into_iter()
+        .enumerate()
+    {
+        if tsg.ctx[i] == 0 {
+            continue;
+        }
+        bufs[k] = CtxBuffer {
+            id,
+            size: tsg.ctx_size[i],
+            alignment: 0x1000,
+        };
+        if let Some(pa) = pa.as_deref_mut() {
+            pa[k] = tsg.ctx[i];
+        }
+        k += 1;
+    }
+    for id in [3usize, 4, 5, 6, 9, 10, 11] {
+        let addr = g.gr_global_pa[id];
+        if addr == 0 || k >= bufs.len() {
+            continue;
+        }
+        bufs[k] = CtxBuffer {
+            id: id as u16,
+            size: g.gr_global_size[id],
+            alignment: global_align(g, id),
+        };
+        if let Some(pa) = pa.as_deref_mut() {
+            pa[k] = addr | if id == 9 { 1 << 63 } else { 0 };
+        }
+        k += 1;
+    }
+    Some((runlist, tsg.grp_id, k))
+}
+
+/// The golden context on GSP-RM 620 (`kgraphicsCreateGoldenImageChannel`, kernel_graphics.c:2142-2595), as the GA10x
+/// layer makes it ([`golden`]) with 620's channel parameters, the PTETABLE_HEAP_MANAGED VA space, an internal TSG id
+/// for the bare channel (kernel_channel.c:375-428, 2818-2828), buffers sized from GSP-RM and laid out one after
+/// another, and ADA_A.
+#[inline(never)]
+fn golden_620(g: &mut Ga10xGpu) -> Result<(), i32> {
+    if g.golden_held.held {
+        if g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT) != Ok(0) {
+            return if g.golden_done {
+                Ok(())
+            } else {
+                Err(ga10x_gsp::EBUSY)
+            };
+        }
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 golden: earlier client freed, its memory released\0",
+            0,
+            0,
+            0,
+            0,
+        );
+        let t = g.golden_held;
+        g.golden_held.held = false;
+        golden_release(g, t);
+    }
+    if g.golden_done {
+        return Ok(());
+    }
+    let sizes = r620_ctx_sizes(g);
+    let main = g.mem.alloc(sizes[0], 0x1000);
+    let patch = g.mem.alloc(sizes[2], 0x1000);
+    let inst = g.mem.alloc(0x1000, 0x1000);
+    let userd = g.mem.alloc(0x1000, 0x1000);
+    let chid = g
+        .objs
+        .free_chid(objabi::GSP_RESERVED_CHANNELS as usize)
+        .filter(|&c| c < CHID_MIN);
+    let grp = g.objs.free_tsg_id();
+    if let Some(grp) = grp {
+        g.objs.tsg_id_set(grp, true);
+    }
+    let mut size = [0u8; 4];
+    let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
+    let st = g.rm_control(ic, is, 0x2080_2a08, &mut size);
+    let size = u64::from(u32::from_le_bytes(size));
+    let mthd = if size != 0 {
+        g.sys.alloc(size).ok()
+    } else {
+        None
+    };
+    let mut client = false;
+    let r = match (main, patch, inst, userd, chid, grp, st, mthd) {
+        (
+            Some(main),
+            Some(patch),
+            Some(inst),
+            Some(userd),
+            Some(chid),
+            Some(grp),
+            Ok(0),
+            Some(mthd),
+        ) => {
+            let temps = GoldenBuffers {
+                main,
+                patch,
+                inst,
+                userd,
+                mthd,
+                mthd_size: size,
+                sizes,
+            };
+            golden_run_620(g, &temps, chid as u32, grp, &mut client)
+        }
+        _ => {
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 golden: setup (chid, TSG id, method buffer size)\0",
+                chid.unwrap_or(usize::MAX) as u64,
+                u64::from(grp.unwrap_or(u32::MAX)),
+                size,
+                0,
+            );
+            Err(ENOMEM)
+        }
+    };
+    let t = GoldenTemps {
+        held: false,
+        vid: [
+            main.unwrap_or(0),
+            patch.unwrap_or(0),
+            inst.unwrap_or(0),
+            userd.unwrap_or(0),
+        ],
+        vid_size: [sizes[0], sizes[2], 0x1000, 0x1000],
+        mthd: mthd.unwrap_or(0),
+        mthd_size: size,
+        tsg_id: grp.unwrap_or(0),
+    };
+    if !client {
+        golden_release(g, t);
+    } else {
+        let freed = g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT);
+        if freed == Ok(0) {
+            golden_release(g, t);
+        } else {
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 golden: client free (status, error), its memory kept\0",
+                u64::from(freed.unwrap_or(u32::MAX)),
+                freed.err().unwrap_or(0) as u64,
+                0,
+                0,
+            );
+            g.golden_held = GoldenTemps { held: true, ..t };
+        }
+    }
+    r
+}
+
+/// The golden attempt's own buffers.
+struct GoldenBuffers {
+    main: u64,
+    patch: u64,
+    inst: u64,
+    userd: u64,
+    mthd: u64,
+    mthd_size: u64,
+    sizes: [u64; 3],
+}
+
+#[inline(never)]
+fn golden_run_620(
+    g: &mut Ga10xGpu,
+    b: &GoldenBuffers,
+    chid: u32,
+    grp: u32,
+    client: &mut bool,
+) -> Result<(), i32> {
+    use objabi::channel_620 as c;
+    let mut pb = crate::ga10x_mem::params(c::SIZE)?;
+    let fail = |g: &Ga10xGpu, what: &'static [u8], st: u32| {
+        ga10x_gsp::error(g.pci, what, u64::from(st), 0, 0, 0);
+        Err(ga10x_gsp::EIO)
+    };
+    {
+        // NV0000_ALLOC_PARAMETERS: hClient, processID (120 bytes)
+        let p = &mut pb.get()[..120];
+        fw::zero(p);
+        fw::wr32(p, 0, GOLD_CLIENT).map_err(|_| EINVAL)?;
+        fw::wr32(p, 4, u32::MAX).map_err(|_| EINVAL)?;
+        *client = true;
+        let st = g.rm_alloc(GOLD_CLIENT, 0, GOLD_CLIENT, 0, p)?;
+        if st != 0 {
+            *client = false;
+            return fail(g, b"R620 golden: client (status)\0", st);
+        }
+    }
+    for (parent, object, class, len, flags) in [
+        (GOLD_CLIENT, GOLD_DEVICE, 0x80u32, 0x38usize, 0u32),
+        (GOLD_DEVICE, GOLD_SUBDEV, 0x2080, 4, 0),
+        (GOLD_DEVICE, GOLD_VAS, 0x90f1, 0x38, GOLD_VAS_FLAGS_620),
+    ] {
+        let p = &mut pb.get()[..len];
+        fw::zero(p);
+        if class == 0x90f1 {
+            fw::wr32(p, 4, flags).map_err(|_| EINVAL)?;
+        }
+        let st = g.rm_alloc(GOLD_CLIENT, parent, object, class, p)?;
+        if st != 0 {
+            return fail(
+                g,
+                b"R620 golden: device / subdevice / VA space (status)\0",
+                st,
+            );
+        }
+    }
+    let (st, root) = vas_kernel_side(g, GOLD_CLIENT, GOLD_VAS)?;
+    if st != 0 {
+        return fail(g, b"R620 golden: VA space directories (status)\0", st);
+    }
+    // the buffers one after another above GSP-RM's range, each at its alignment (64 KiB at least); the priv access
+    // map is promoted unmapped, as NVIDIA's kernel side sent it on GA102
+    const IDS: [u16; 9] = [buffer_id::MAIN, buffer_id::PATCH, 3, 4, 5, 6, 9, 10, 11];
+    // the PROMOTE_CTX entries go straight into their own (heap) parameter block
+    let mut promote = crate::ga10x_mem::params(objabi::PROMOTE_CTX_PARAMS)?;
+    let pp = &mut promote.get()[..objabi::PROMOTE_CTX_PARAMS];
+    fw::zero(pp);
+    let mut n = 0usize;
+    let mut va = GOLD_VA_BASE;
+    for &id in IDS.iter() {
+        let (pa, size, sys, align) = match id {
+            buffer_id::MAIN => (b.main, b.sizes[0], false, 0x1000),
+            buffer_id::PATCH => (b.patch, b.sizes[2], false, 0x1000),
+            buffer_id::PRIV_ACCESS_MAP => (g.gr_global_pa[10], g.gr_global_size[10], false, 0),
+            id => {
+                let i = id as usize;
+                (
+                    g.gr_global_pa[i],
+                    g.gr_global_size[i],
+                    id == buffer_id::FECS_EVENT,
+                    global_align(g, i),
+                )
+            }
+        };
+        if pa == 0 || size == 0 {
+            continue;
+        }
+        // CPU-RM initializes MAIN, PATCH, FECS and the priv maps; the circular buffers are physical RM's
+        // (kgrctxPrepareInitializeCtxBuffer, kernel_graphics_context.c:1776-1786)
+        let mut e = if matches!(id, 0 | 2 | 9 | 10 | 11) {
+            PromoteEntry::initialize(id, pa, size, sys)
+        } else {
+            PromoteEntry {
+                buffer_id: id,
+                ..PromoteEntry::default()
+            }
+        };
+        if align != 0 {
+            va = fw::align_up(va, align.max(0x1_0000));
+            let mut off = 0u64;
+            while off < size {
+                g.mem.map4k(root, va + off, pa + off, sys)?;
+                off += 0x1000;
+            }
+            e.virt = va;
+            e.nonmapped = false;
+            va += fw::align_up(size, 0x1000);
+        } else {
+            e.nonmapped = true;
+        }
+        objabi::encode_promote_entry(pp, n, &e).map_err(|_| EINVAL)?;
+        n += 1;
+    }
+    g.mem.tlb_invalidate(0)?;
+    // the bare channel: GPFIFO none, 32 entries, the VA space, engine GR0, kernel privilege, no notifiers; its
+    // internal TSG named by handle and id
+    {
+        let mut rq = crate::ga10x_mem::params(c::REQUEST_MIN)?;
+        let req = &mut rq.get()[..c::REQUEST_MIN];
+        fw::zero(req);
+        fw::wr32(req, c::GPFIFO_ENTRIES, 0x20).map_err(|_| EINVAL)?;
+        fw::wr32(req, c::H_VA_SPACE, GOLD_VAS).map_err(|_| EINVAL)?;
+        fw::wr32(req, c::ENGINE_TYPE, objabi::ENGINE_GR0).map_err(|_| EINVAL)?;
+        let p = &mut pb.get()[..c::SIZE];
+        let instance = MemDescParams {
+            base: b.inst,
+            size: 0x1000,
+            address_space: ADDR_FBMEM,
+            cache_attrib: 1,
+        };
+        let inputs = objabi::ChannelInputs {
+            chid,
+            instance,
+            ramfc: MemDescParams {
+                size: 0x200,
+                ..instance
+            },
+            userd: MemDescParams {
+                base: b.userd,
+                size: 0x200,
+                address_space: ADDR_FBMEM,
+                cache_attrib: 1,
+            },
+            mthdbuf: MemDescParams {
+                base: b.mthd,
+                size: b.mthd_size,
+                address_space: ADDR_SYSMEM,
+                cache_attrib: 0,
+            },
+            error_notifier: None,
+            ecc_error_notifier: None,
+            privilege: objabi::PRIVILEGE_KERNEL,
+            process_id: unsafe { nv_rs_os_tgid() },
+            internal_tsg: Some((GOLD_GROUP, grp)),
+        };
+        objabi::encode_channel_alloc_620(p, req, &inputs).map_err(|_| EINVAL)?;
+        let st = g.rm_alloc(
+            GOLD_CLIENT,
+            GOLD_DEVICE,
+            GOLD_CHAN,
+            GOLD_CHANNEL_CLASS_620,
+            p,
+        )?;
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 golden: channel (chid, TSG id, root, status)\0",
+            u64::from(chid),
+            u64::from(grp),
+            root,
+            u64::from(st),
+        );
+        if st != 0 {
+            return fail(g, b"R620 golden: channel (status)\0", st);
+        }
+    }
+    {
+        let p = &mut promote.get()[..objabi::PROMOTE_CTX_PARAMS];
+        objabi::encode_promote_header(p, objabi::ENGINE_GR0, GOLD_CLIENT, GOLD_CHAN, n)
+            .map_err(|_| EINVAL)?;
+        let st = g.rm_control(GOLD_CLIENT, GOLD_SUBDEV, objabi::PROMOTE_CTX_CMD, p)?;
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 golden: promote (buffers, status)\0",
+            n as u64,
+            u64::from(st),
+            0,
+            0,
+        );
+        if st != 0 {
+            return fail(g, b"R620 golden: promote (status)\0", st);
+        }
+    }
+    let st = g.rm_alloc(GOLD_CLIENT, GOLD_CHAN, GOLD_GR, GOLD_3D_CLASS_620, &mut [])?;
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 golden: ADA_A (status)\0",
+        u64::from(st),
+        0,
+        0,
+        0,
+    );
+    if st != 0 {
+        return fail(g, b"R620 golden: ADA_A (status)\0", st);
+    }
+    g.golden_done = true;
+    g.gr_global_init = true;
+    Ok(())
+}
+
 // ---- object lifetime ----
 
 /// An object of the GPU went away in GSP-RM: its kernel-side state and memory go.
 #[inline(never)]
 pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
+    if let Some(o) = g.objs.eng_obj(client, object) {
+        g.objs.obj[o].handle = 0;
+    }
     if let Some(c) = g.objs.chan(client, object) {
         chan_release(g, c);
     }
@@ -1409,6 +2428,11 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
 /// A client went away in GSP-RM (with everything below it).
 #[inline(never)]
 pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
+    for i in 0..MAX_OBJ {
+        if g.objs.obj[i].handle != 0 && g.objs.obj[i].client == client {
+            g.objs.obj[i].handle = 0;
+        }
+    }
     for i in 0..MAX_CHAN {
         if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
             chan_release(g, i);
@@ -1434,6 +2458,9 @@ pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
 /// The GPU's GSP-RM session ends: all kernel-side object state goes.
 #[inline(never)]
 pub(crate) fn release_all(g: &mut Ga10xGpu) {
+    for i in 0..MAX_OBJ {
+        g.objs.obj[i].handle = 0;
+    }
     for i in 0..MAX_CHAN {
         if g.objs.chan[i].handle != 0 {
             chan_release(g, i);

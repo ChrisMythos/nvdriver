@@ -1865,8 +1865,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         #[cfg(not(nv_rs_edu_guest))]
         {
             let params_slice = block(params, params_length);
-            // GA10x GPUs run by GSP-RM are routed per GPU (gsp_route.rs)
-            if crate::ga10x::any_active() {
+            // GPUs run by a GSP-client layer (GA10x, the R620 Ada session) are routed per GPU (gsp_route.rs)
+            if crate::gsp_route::active() {
                 if let Some(v) = crate::gsp_route::pre(owner, escape, top, params_slice, block(nested, nested_length)) {
                     return v;
                 }
@@ -1926,7 +1926,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             &mut pending,
         );
         #[cfg(not(nv_rs_edu_guest))]
-        if crate::ga10x::any_active() {
+        if crate::gsp_route::active() {
             crate::gsp_route::post(&mut *node, escape, top, block(params, params_length), owner, value);
         }
         #[cfg(nv_rs_edu_guest)]
@@ -1955,6 +1955,46 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         ptr::write(write_count, pending.count as u32);
         value
     }
+}
+
+/// Takes back the local placeholder of an allocation GSP-RM refused (`gsp_route.rs`): stock never creates such an
+/// object, so nvdriver's server frees it again, as the allocating file. No GSP-client hook runs for this free.
+///
+/// # Safety
+/// The caller holds the RM API node's lock (inside the escape that allocated the object).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn undo_alloc(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) {
+    let mut top = [0u8; 16];
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&parent.to_le_bytes());
+    top[8..12].copy_from_slice(&object.to_le_bytes());
+    let call = Call {
+        caller: Caller {
+            owner,
+            pid: 0,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        },
+        escape: 0x29,
+        control_node: true,
+    };
+    if let Step::Finish(_) = node.prepare(&call, &mut top) {
+        return;
+    }
+    let mut pending = UserWrites::default();
+    let _ = unsafe {
+        node.execute_full(
+            &mut KernelOs,
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            &call,
+            &mut top,
+            &mut [],
+            &mut [],
+            &mut pending,
+        )
+    };
 }
 
 /// A parameter or string copy faulted; see `ControlNode::copy_fault`.

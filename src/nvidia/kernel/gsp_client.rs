@@ -164,6 +164,11 @@ pub(crate) fn r620_gpu(gpu_id: u32) -> bool {
     active(gpu_id)
 }
 
+/// Whether an R620 session runs (its GPU may have a GSP-client layer).
+pub(crate) fn r620_running() -> bool {
+    R620.state.load(Ordering::Acquire) == ACTIVE
+}
+
 /// The layer of the R620 GPU `gpu_id`. The caller holds the RM API node's lock (the stop unpublishes under it), or is
 /// the runtime worker (the start, or a request of a caller that holds the lock).
 pub(crate) fn r620_get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
@@ -179,7 +184,7 @@ pub(crate) fn r620_get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
 }
 
 /// The layer of the running R620 session, whichever GPU it runs.
-fn r620_any() -> Option<&'static mut Ga10xGpu> {
+pub(crate) fn r620_any() -> Option<&'static mut Ga10xGpu> {
     if R620.state.load(Ordering::Acquire) != ACTIVE {
         return None;
     }
@@ -230,12 +235,6 @@ pub(crate) fn r620_flush_tlb(gpu_id: u32) -> Option<bool> {
 pub(crate) fn r620_client_heap(gpu_id: u32) -> Option<(u64, u64)> {
     let g = r620_get(gpu_id)?;
     Some((g.mem.info.heap_base, g.mem.client_last))
-}
-
-/// Video memory for the R620 forwarder's own GSP-RM objects (instance blocks, method buffers): zeroed, from the layer's
-/// kernel-side area, outside the heap clients allocate from. Runs on the runtime worker.
-pub(crate) fn r620_kernel_fb_alloc(bytes: u64, align: u64) -> Option<u64> {
-    r620_any()?.mem.alloc(bytes, align)
 }
 
 /// The R620 runtime started (its static info is in, no client exists yet): the layer for `gpu_id` is set up and
@@ -432,6 +431,8 @@ pub(crate) fn r620_unpublish() -> *mut Ga10xGpu {
     {
         p = R620.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
         R620.pci.store(ptr::null_mut(), Ordering::Relaxed);
+        // the session's GSP-RM objects end with it: the routing layer forgets their mirrors
+        crate::gsp_route::forget_gpu(R620.gpu_id.load(Ordering::Relaxed));
         R620.state.store(FREE, Ordering::Release);
     }
     unsafe { nv_rs_rmapi_node_unlock() };

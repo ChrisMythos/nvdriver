@@ -10,10 +10,21 @@
 //! controls marked neither NON_PRIVILEGED nor PRIVILEGED kernel-only; the parameter size; the caller owns the
 //! client); the controls that are the kernel side's own are answered here; when GSP-RM refuses one, nvdriver's own
 //! answer is used. Frees and file closes are mirrored. All entry points run under the RM API node's lock.
+//!
+//! The R620 Ada session (`gsp_client.rs`) goes through the same layer with GSP-RM 620's parameter blocks
+//! (`nv_rs_core::gpu::gsp_objects`). Its client roots, devices, subdevices and VA spaces are mirrored by the R620
+//! forwarder (`gsp_bringup::r620_post_execute`, lazily, before its first request for the client); here they are *lazy*
+//! mirrors that anchor the objects only GSP-RM runs, and their controls stay with the forwarder except the few the
+//! kernel side answers. The objects only GSP-RM runs (channel groups, context shares, channels, GR and copy objects,
+//! the debugger, events below them) are created here after the forwarder mirrored their client, freed here, and their
+//! controls answered as NVIDIA's CPU-RM does (`gsp_objects::object_control`). A failed GSP-RM allocation takes the
+//! local placeholder back, as stock never creates the object.
 use crate::ga10x::{self, Ga10xGpu};
 use crate::ga10x_objects as objs;
+use crate::gsp_client;
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::gpu::gsp_objects::{self as objabi, ObjectControl};
 
 unsafe extern "C" {
     fn nv_rs_ga10x_note(
@@ -31,6 +42,7 @@ unsafe extern "C" {
 }
 
 const CLASS_ROOT: u32 = 0;
+const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
 const ST_INVALID_STATE: u32 = 0x40;
@@ -114,6 +126,9 @@ struct Mirror {
     parent: u32,
     object: u32,
     class: u32,
+    /// An object of the R620 session the R620 forwarder mirrors (root, device, subdevice, VA space): its GSP-RM side
+    /// is created by the forwarder and freed through it ([`r620_free_lazy`]).
+    lazy: bool,
 }
 
 const EMPTY: Mirror = Mirror {
@@ -124,6 +139,7 @@ const EMPTY: Mirror = Mirror {
     parent: 0,
     object: 0,
     class: 0,
+    lazy: false,
 };
 const MAX_MIRRORS: usize = 1024;
 static mut MIRRORS: [Mirror; MAX_MIRRORS] = [EMPTY; MAX_MIRRORS];
@@ -134,6 +150,23 @@ fn table() -> &'static mut [Mirror; MAX_MIRRORS] {
 
 fn rd(b: &[u8], off: usize) -> u32 {
     fw::rd32(b, off).unwrap_or(0)
+}
+
+/// The GSP-client layer of `gpu`: a GA10x GPU, or the R620 session's GPU when its layer is up.
+fn layer(gpu: u32) -> Option<&'static mut Ga10xGpu> {
+    ga10x::get(gpu).or_else(|| gsp_client::r620_get(gpu))
+}
+
+/// Whether escapes go through this file: a GA10x GPU is up, or an R620 session runs.
+pub(crate) fn active() -> bool {
+    ga10x::any_active() || gsp_client::r620_running()
+}
+
+/// The classes only GSP-RM runs on the R620 session, created by this layer: the ones nvdriver's server keeps a
+/// `GspObject` placeholder for (channel group, context share, AMPERE_CHANNEL_GPFIFO_A, ADA_COMPUTE_A, ADA_A,
+/// AMPERE_DMA_COPY_B; `rmapi::gpu::r620_gsp_object_class`).
+pub(crate) fn r620_layer_class(class: u32) -> bool {
+    nv_rs_core::rmapi::gpu::r620_gsp_object_class(class)
 }
 
 fn wr(b: &mut [u8], off: usize, v: u32) {
@@ -199,6 +232,9 @@ fn drop_subtree(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, object: u32) {
             && e.class != CLASS_ROOT
         {
             e.used = false;
+            if e.lazy {
+                crate::gsp_bringup::r620_forget(client, object);
+            }
             if let Some(g) = g.as_deref_mut() {
                 objs::obj_free(g, client, object);
             }
@@ -216,6 +252,9 @@ fn drop_subtree(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, object: u32) {
                 .any(|p| p.used && p.gpu == gpu && p.client == client && p.object == e.parent);
             if !parent_present {
                 t[i].used = false;
+                if e.lazy {
+                    crate::gsp_bringup::r620_forget(client, e.object);
+                }
                 if let Some(g) = g.as_deref_mut() {
                     objs::obj_free(g, client, e.object);
                 }
@@ -236,7 +275,7 @@ fn drop_client(gpu: u32, client: u32) {
     }
 }
 
-/// Forgets every mirror of `gpu` (its GSP-RM session ended).
+/// Forgets every mirror of `gpu` (its GSP-RM session ended). Under the RM API node's lock.
 pub(crate) fn forget_gpu(gpu: u32) {
     for e in table().iter_mut() {
         if e.used && e.gpu == gpu {
@@ -273,6 +312,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         parent: 0,
         object: client,
         class: CLASS_ROOT,
+        lazy: false,
     };
     if add(root) {
         return true;
@@ -349,7 +389,13 @@ pub(crate) fn pre(
         );
         return None;
     }
-    let g = ga10x::get(m.gpu)?;
+    if m.lazy {
+        return r620_pre_lazy(m, client, object, cmd, top, params, nested);
+    }
+    let g = layer(m.gpu)?;
+    if g.r620 {
+        return r620_pre_object(g, m, client, object, cmd, top, params, nested);
+    }
     if let Err(st) = validate(cmd, params.len()) {
         if st == ST_NOT_SUPPORTED && nv_rs_core::rmapi::server::control_info(cmd).is_none() {
             trace(
@@ -515,6 +561,193 @@ pub(crate) fn pre(
     Some(0)
 }
 
+/// A control on an R620 object the forwarder mirrors (root, device, subdevice, VA space): only the controls CPU-RM
+/// answers from the objects this layer runs are answered here (the channel list on the device, the context buffer
+/// size on the subdevice); everything else stays with nvdriver's server and the R620 forwarder.
+#[inline(never)]
+fn r620_pre_lazy(
+    m: Mirror,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    top: &mut [u8],
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> Option<i32> {
+    let g = layer(m.gpu)?;
+    match cmd {
+        // NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST (`deviceCtrlCmdFifoGetChannelList`, kernel_fifo_ctrl.c:85-135): the
+        // ChID of each listed channel, INVALID_CHANNEL for a handle that is none
+        objabi::CHANNEL_LIST_CMD if m.class == 0x80 && params.len() >= 4 => {
+            let count = rd(params, 0) as usize;
+            if count == 0 || nested.len() < count * 4 {
+                return None;
+            }
+            for i in 0..count {
+                let h = rd(nested, 4 * i);
+                wr(
+                    nested,
+                    4 * i,
+                    objs::channel_chid(g, client, h).unwrap_or(u32::MAX),
+                );
+            }
+            wr(top, 28, 0);
+            trace(
+                b"R620 kernel-side: channel list (count, first ChID)\0",
+                count as u32,
+                rd(nested, 0),
+                0,
+                0,
+            );
+            Some(0)
+        }
+        // NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE (`subdeviceCtrlCmdKGrGetCtxBufferSize`, kernel_graphics.c:
+        // 4198-4296): over the buffers UVM maps for the channel, with the same alignments
+        objabi::CTX_BUFFER_SIZE_CMD
+            if m.class == 0x2080 && params.len() >= objabi::CTX_BUFFER_SIZE_PARAMS =>
+        {
+            let channel = rd(params, 0);
+            let mut bufs = [objabi::CtxBuffer::default(); 12];
+            let (_, _, n) = objs::channel_buffers_620(g, client, channel, &mut bufs, None)?;
+            let st = if n == 0 {
+                ST_INVALID_STATE
+            } else {
+                match objabi::ctx_buffer_total(&mut bufs[..n]) {
+                    Some(total) => {
+                        let _ = fw::wr64(params, 8, total);
+                        0
+                    }
+                    None => ST_INVALID_ARGUMENT,
+                }
+            };
+            wr(top, 28, st);
+            trace(
+                b"R620 kernel-side: context buffer size (channel, buffers, bytes, status)\0",
+                channel,
+                n as u32,
+                rd(params, 8),
+                st,
+            );
+            Some(0)
+        }
+        _ => {
+            let _ = object;
+            None
+        }
+    }
+}
+
+/// A control on an object only GSP-RM runs on the R620 session (`gsp_objects::object_control`): the ones CPU-RM
+/// answers itself are answered here (work-submit token with its notifier write, class / engine id); the ones that
+/// carry user pointers never reach GSP-RM; the rest go to GSP-RM after CPU-RM's checks, and GSP-RM's status is the
+/// answer (nvdriver has no object to answer for).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn r620_pre_object(
+    g: &mut Ga10xGpu,
+    m: Mirror,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    top: &mut [u8],
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> Option<i32> {
+    if let Err(st) = validate(cmd, params.len()) {
+        if st == ST_NOT_SUPPORTED && nv_rs_core::rmapi::server::control_info(cmd).is_none() {
+            trace(
+                b"R620 control unknown to the tables: nvdriver's (object, command)\0",
+                object,
+                cmd,
+                0,
+                0,
+            );
+            return None;
+        }
+        wr(top, 28, st);
+        trace(
+            b"R620 control refused (object, command, status)\0",
+            object,
+            cmd,
+            st,
+            0,
+        );
+        return Some(0);
+    }
+    match objabi::object_control(cmd) {
+        ObjectControl::CpuRm => {
+            let st = match cmd {
+                objabi::WORK_SUBMIT_TOKEN_CMD
+                    if is_gsp_channel_class(m.class) && params.len() >= 4 =>
+                {
+                    match objs::work_submit_token_620(g, client, object) {
+                        Ok(token) => {
+                            wr(params, 0, token);
+                            0
+                        }
+                        Err(st) => st,
+                    }
+                }
+                objabi::CLASS_ENGINEID_CMD
+                    if is_gsp_channel_class(m.class)
+                        && params.len() >= objabi::CLASS_ENGINEID_PARAMS =>
+                {
+                    let h = rd(params, 0);
+                    match objs::class_engine_id_620(g, client, object, h) {
+                        Ok((class, engine)) => {
+                            let _ = objabi::encode_class_engine_id(params, h, class, engine);
+                            0
+                        }
+                        Err(st) => st,
+                    }
+                }
+                _ => return None,
+            };
+            wr(top, 28, st);
+            trace(
+                b"R620 kernel-side control (object, command, first word, status)\0",
+                object,
+                cmd,
+                rd(params, 0),
+                st,
+            );
+            Some(0)
+        }
+        ObjectControl::NeverForward => {
+            trace(
+                b"R620 control with user pointers: nvdriver's (object, command)\0",
+                object,
+                cmd,
+                0,
+                0,
+            );
+            None
+        }
+        ObjectControl::Forward => {
+            if !nested.is_empty() {
+                trace(
+                    b"R620 control with a nested buffer: nvdriver's (object, command)\0",
+                    object,
+                    cmd,
+                    0,
+                    0,
+                );
+                return None;
+            }
+            let r = g.rm_control(client, object, cmd, params);
+            trace(
+                b"R620 control -> GSP-RM (object, command, size, status)\0",
+                object,
+                cmd,
+                params.len() as u32,
+                err(r),
+            );
+            wr(top, 28, status(r));
+            Some(0)
+        }
+    }
+}
+
 /// After a successful native execution: device / subdevice allocations and frees mirrored into GSP-RM, and the
 /// GSP-RM objects of a GA10x GPU given their kernel-side parts. A GSP-RM failure is returned in the escape's status.
 #[inline(never)]
@@ -536,6 +769,20 @@ pub(crate) fn post(
                 return;
             }
             let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
+            if gsp_client::r620_running() {
+                if let Some(st) =
+                    r620_post_alloc(node, client, parent, object, class, params, owner)
+                {
+                    if st != 0 {
+                        // stock never creates an object GSP-RM refused: the local placeholder goes again
+                        unsafe {
+                            crate::rmapi_node::undo_alloc(node, owner, client, parent, object)
+                        };
+                        wr(top, st_off, st);
+                    }
+                    return;
+                }
+            }
             if let Some(st) = post_alloc(node, client, parent, object, class, params, owner) {
                 if st != 0 {
                     wr(top, st_off, st);
@@ -549,8 +796,10 @@ pub(crate) fn post(
             let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
             if object == root {
                 free_client(root);
+            } else if let Some(m) = find(root, object).filter(|m| m.lazy) {
+                r620_free_lazy(m, root, parent, object);
             } else if let Some(m) = find(root, object) {
-                match ga10x::get(m.gpu) {
+                match layer(m.gpu) {
                     Some(g) => {
                         let r = g.rm_free(root, parent, object);
                         trace(
@@ -570,6 +819,28 @@ pub(crate) fn post(
         }
         _ => {}
     }
+}
+
+/// The free of an R620 object the forwarder mirrored: sent to GSP-RM here (and the forwarder forgets it, so it sends
+/// none) when GSP-RM has it; then the mirrors below it go, with their kernel-side state once GSP-RM confirmed.
+#[inline(never)]
+fn r620_free_lazy(m: Mirror, client: u32, parent: u32, object: u32) {
+    let mirrored = crate::gsp_bringup::r620_forget(client, object);
+    let g = layer(m.gpu);
+    let r = match (mirrored, g) {
+        (false, g) => (Ok(0), g),
+        (true, Some(g)) => (g.rm_free(client, parent, object), Some(g)),
+        (true, None) => (Err(-19), None),
+    };
+    trace(
+        b"R620 free (client, object, class, status)\0",
+        client,
+        object,
+        m.class,
+        err(r.0),
+    );
+    let ok = r.0 == Ok(0);
+    drop_subtree(if ok { r.1 } else { None }, m.gpu, client, object);
 }
 
 /// The classes that live in GSP-RM on a GA10x GPU (nvdriver keeps a placeholder for the handle).
@@ -596,6 +867,7 @@ fn post_alloc(
         parent,
         object,
         class,
+        lazy: false,
     };
     match class {
         0x80 => {
@@ -780,6 +1052,279 @@ fn post_alloc(
     }
 }
 
+/// The R620 session's allocations. `None` when the allocation does not concern its GPU (the GA10x path decides), else
+/// `Some(status)`; non-zero fails the escape and takes the local placeholder back.
+///  - a device on the R620 GPU, and the subdevices and VA spaces below it: lazy mirrors (the forwarder creates them in
+///    GSP-RM before the client's first request);
+///  - channel groups, context shares, channels, GR and copy objects: the client is mirrored first, then the object is
+///    created in GSP-RM with its kernel-side parts (`ga10x_objects::*_620`);
+///  - events (`NV_RM_RPC_ALLOC_EVENT`: CLIENT_RM set, data 0; a refusal keeps nvdriver's own event) and the debugger
+///    below mirrored objects.
+#[inline(never)]
+fn r620_post_alloc(
+    node: &mut Node,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+    params: &mut [u8],
+    owner: u64,
+) -> Option<u32> {
+    let entry = |gpu: u32, lazy: bool| Mirror {
+        used: true,
+        gpu,
+        owner,
+        client,
+        parent,
+        object,
+        class,
+        lazy,
+    };
+    if class == 0x80 {
+        let gpu = node.classes.find(client, object)?.gpu_id;
+        if !gsp_client::r620_gpu(gpu) || layer(gpu).is_none() {
+            return None;
+        }
+        if find_root(gpu, client).is_none()
+            && !add(Mirror {
+                parent: 0,
+                object: client,
+                class: CLASS_ROOT,
+                ..entry(gpu, true)
+            })
+        {
+            return Some(ST_NO_MEMORY);
+        }
+        return Some(if add(entry(gpu, true)) {
+            0
+        } else {
+            ST_NO_MEMORY
+        });
+    }
+    let par = find(client, parent);
+    let gpu = match par {
+        Some(p) => p.gpu,
+        None => node.classes.find(client, object)?.gpu_id,
+    };
+    if !gsp_client::r620_gpu(gpu) {
+        return None;
+    }
+    match class {
+        0x2080 | 0x90f1 => {
+            let par = par.filter(|p| p.lazy)?;
+            let _ = par;
+            Some(if add(entry(gpu, true)) {
+                0
+            } else {
+                ST_NO_MEMORY
+            })
+        }
+        c if r620_layer_class(c) => {
+            // an object only GSP-RM can run, below nothing GSP-RM knows: refused rather than a handle with no object
+            let Some(par) = par else {
+                return Some(ST_INVALID_STATE);
+            };
+            let Some(g) = layer(gpu) else {
+                return Some(ST_INSUFFICIENT_RESOURCES);
+            };
+            if g.r620_prepare().is_err() {
+                return Some(ST_INSUFFICIENT_RESOURCES);
+            }
+            let st = crate::gsp_bringup::r620_mirror_client(client);
+            if st != 0 {
+                trace(
+                    b"R620 alloc: client not mirrored (client, object, class, status)\0",
+                    client,
+                    object,
+                    class,
+                    st,
+                );
+                return Some(st);
+            }
+            let r = if class == 0xa06c {
+                if par.class != 0x80 {
+                    Ok(ST_INVALID_ARGUMENT)
+                } else {
+                    objs::tsg_alloc_620(g, client, parent, object, params)
+                }
+            } else if class == 0x9067 {
+                objs::ctxshare_alloc_620(g, client, parent, object, params)
+            } else if is_gsp_channel_class(class) {
+                r620_channel(node, g, client, parent, object, class, params)
+            } else if is_gsp_gr_class(class) {
+                match subdevice_of(client, gpu) {
+                    Some(sub) => {
+                        objs::gr_object_alloc_620(g, client, sub, parent, object, class, params)
+                    }
+                    None => Ok(ST_INVALID_STATE),
+                }
+            } else {
+                objs::ce_object_alloc_620(g, client, parent, object, class, params)
+            };
+            trace(
+                b"R620 alloc (client, object, class, status)\0",
+                client,
+                object,
+                class,
+                err(r),
+            );
+            if r != Ok(0) {
+                return Some(status(r));
+            }
+            Some(record(g, entry(gpu, false)).err().unwrap_or(0))
+        }
+        0x83de => {
+            // GT200_DEBUGGER below a mirrored object: forwarded as the GA10x layer forwards it
+            let _par = par?;
+            let g = layer(gpu)?;
+            let st = crate::gsp_bringup::r620_mirror_client(client);
+            if st != 0 {
+                return Some(st);
+            }
+            let len = params.len().min(0x400);
+            let p = scratch(len);
+            fw::copy(p, &params[..len]);
+            let r = g.rm_alloc(client, parent, object, class, p);
+            trace(
+                b"R620 debugger (client, object, class, status)\0",
+                client,
+                object,
+                class,
+                err(r),
+            );
+            if r != Ok(0) {
+                return Some(status(r));
+            }
+            Some(record(g, entry(gpu, false)).err().unwrap_or(0))
+        }
+        _ => None,
+    }
+}
+
+/// The GPU's view of `len` bytes (all when `None`) at `offset` of a client memory object
+/// (`memdescGetPhysAddr(AT_GPU)`, kernel_channel.c:616-625): video memory at its FB offset, uncached; system memory at
+/// its DMA address, cached, cut at the first DMA discontinuity. With the system memory's OS token (0 for video).
+#[inline(never)]
+fn r620_memdesc(
+    node: &Node,
+    gpu: u32,
+    client: u32,
+    handle: u32,
+    offset: u64,
+    len: Option<u64>,
+) -> Option<(nv_rs_core::gpu::gsp_rpc::MemDescParams, u64)> {
+    use nv_rs_core::gpu::gsp_rpc::{MemDescParams, ADDR_FBMEM, ADDR_SYSMEM};
+    use nv_rs_core::rmapi::memory::Backing;
+    let m = node.classes.memory.find(client, handle)?;
+    let size = m.size;
+    if offset >= size {
+        return None;
+    }
+    let len = len.unwrap_or(size - offset);
+    if len == 0 || len > size - offset {
+        return None;
+    }
+    match m.backing {
+        Backing::Video { offset: fb, .. } => Some((
+            MemDescParams {
+                base: fb.checked_add(offset)?,
+                size: len,
+                address_space: ADDR_FBMEM,
+                cache_attrib: 1,
+            },
+            0,
+        )),
+        Backing::System { pages, .. } => {
+            let first = offset / 0x1000;
+            let last = (offset + len - 1) / 0x1000;
+            let mut base = 0u64;
+            let mut contiguous = len;
+            for page in first..=last {
+                let mut dma = 0u64;
+                if unsafe { nv_rs_rmapi_os_page_dma(gpu, pages, page, &mut dma) } != 0 {
+                    return None;
+                }
+                if page == first {
+                    base = dma;
+                } else if dma != base + (page - first) * 0x1000 {
+                    contiguous = (page - first) * 0x1000 - offset % 0x1000;
+                    break;
+                }
+            }
+            Some((
+                MemDescParams {
+                    base: base + offset % 0x1000,
+                    size: contiguous,
+                    address_space: ADDR_SYSMEM,
+                    cache_attrib: 0,
+                },
+                pages,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// An R620 channel (620 `NV_CHANNEL_ALLOC_PARAMS`): USERD = hUserdMemory[0] + userdOffset[0], 512 bytes the GPU sees
+/// whole; the error notifier and the ECC one, when given, from their objects (`kchannelConstruct`,
+/// kernel_channel.c:605-650; USERD must be the client's, 2294).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn r620_channel(
+    node: &mut Node,
+    g: &mut Ga10xGpu,
+    client: u32,
+    parent: u32,
+    object: u32,
+    class: u32,
+    p: &mut [u8],
+) -> Result<u32, i32> {
+    use objabi::channel_620 as c;
+    const ST_INVALID_OBJECT_HANDLE: u32 = 0x33;
+    if p.len() < c::REQUEST_MIN {
+        return Ok(ST_INVALID_ARGUMENT);
+    }
+    let gpu = g.gpu_id;
+    let userd_off = fw::rd64(p, c::USERD_OFFSET).unwrap_or(u64::MAX);
+    let Some((userd, _)) = r620_memdesc(
+        node,
+        gpu,
+        client,
+        rd(p, c::H_USERD_MEMORY),
+        userd_off,
+        Some(0x200),
+    )
+    .filter(|(m, _)| m.size == 0x200) else {
+        return Ok(ST_INVALID_OBJECT_HANDLE);
+    };
+    let err_handle = rd(p, c::H_OBJECT_ERROR);
+    let err = if err_handle != 0 {
+        match r620_memdesc(node, gpu, client, err_handle, 0, None) {
+            Some(e) => Some(e),
+            None => return Ok(ST_INVALID_OBJECT_HANDLE),
+        }
+    } else {
+        None
+    };
+    let ecc_handle = rd(p, c::H_OBJECT_ECC_ERROR);
+    let ecc = if ecc_handle != 0 {
+        match r620_memdesc(node, gpu, client, ecc_handle, 0, None) {
+            Some((m, _)) => Some(m),
+            None => return Ok(ST_INVALID_OBJECT_HANDLE),
+        }
+    } else {
+        None
+    };
+    trace(
+        b"R620 channel memory (USERD, error notifier)\0",
+        userd.base as u32,
+        (userd.base >> 32) as u32,
+        err.map_or(0, |(m, _)| m.base as u32),
+        err.map_or(0, |(m, _)| (m.base >> 32) as u32),
+    );
+    objs::channel_alloc_620(g, client, parent, object, class, p, userd, err, ecc)
+}
+
 /// Before nvdriver frees `client`'s object `object` (not a GSP-RM one): a GA10x channel that uses it as USERD or
 /// error notifier is freed first, in GSP-RM and here, as stock RM frees a channel with its error notifier
 /// (`refAddDependant`): GSP-RM must never keep the address of frames that go back to the allocator. `Some(status)`:
@@ -802,7 +1347,7 @@ fn free_memory_users(client: u32, owner: u64, object: u32) -> Option<u32> {
         }
     }
     for &gpu in &gpus[..n] {
-        let Some(g) = ga10x::get(gpu) else { continue };
+        let Some(g) = layer(gpu) else { continue };
         while let Some((chan, tsg)) = objs::channel_using_memory(g, client, object) {
             let r = g.rm_free(client, tsg, chan);
             trace(
@@ -875,19 +1420,43 @@ fn subdevice_of(client: u32, gpu: u32) -> Option<u32> {
 }
 #[inline(never)]
 fn free_client(client: u32) {
-    let roots: [Option<u32>; 8] = {
+    let roots: [Option<(u32, bool)>; 8] = {
         let mut r = [None; 8];
         let mut n = 0;
         for m in table().iter() {
             if m.used && m.class == CLASS_ROOT && m.client == client && n < 8 {
-                r[n] = Some(m.gpu);
+                r[n] = Some((m.gpu, m.lazy));
                 n += 1;
             }
         }
         r
     };
-    for gpu in roots.into_iter().flatten() {
-        if let Some(g) = ga10x::get(gpu) {
+    for (gpu, lazy) in roots.into_iter().flatten() {
+        if lazy {
+            // the R620 forwarder's client: freed here (the forwarder forgets it and sends nothing), once GSP-RM has it
+            let mirrored = crate::gsp_bringup::r620_forget(client, client);
+            let r = match layer(gpu) {
+                Some(g) => {
+                    let r = if mirrored {
+                        g.rm_free(client, 0, client)
+                    } else {
+                        Ok(0)
+                    };
+                    if r == Ok(0) {
+                        objs::client_free(g, client);
+                    }
+                    r
+                }
+                None => Ok(0),
+            };
+            trace(
+                b"R620 free client (client, gpu, mirrored, status)\0",
+                client,
+                gpu,
+                u32::from(mirrored),
+                err(r),
+            );
+        } else if let Some(g) = ga10x::get(gpu) {
             let r = g.rm_free(client, 0, client);
             trace(
                 b"free client (client, gpu, status)\0",
@@ -920,7 +1489,9 @@ pub(crate) fn close(owner: u64) {
 /// mirrors go too, so a client reopening the GPU can use the same handles again.
 #[inline(never)]
 pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
-    let Some(g) = ga10x::get(gpu) else { return };
+    if layer(gpu).is_none() {
+        return;
+    }
     loop {
         let gone = table()
             .iter()
@@ -932,6 +1503,11 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
             })
             .copied();
         let Some(m) = gone else { break };
+        if m.lazy {
+            r620_free_lazy(m, m.client, m.parent, m.object);
+            continue;
+        }
+        let Some(g) = layer(gpu) else { break };
         let r = g.rm_free(m.client, m.parent, m.object);
         trace(
             b"free detached device (client, object, status)\0",
@@ -1011,7 +1587,7 @@ pub(crate) fn ga10x_stop_channel(client: u32, handle: u32) -> Option<u32> {
     if m.class != 0xc56f {
         return None;
     }
-    let g = ga10x::get(m.gpu)?;
+    let g = layer(m.gpu)?;
     let sub = subdevice_of(client, m.gpu).unwrap_or(0);
     Some(status(objs::stop_channel(g, client, sub, handle)))
 }
@@ -1088,9 +1664,12 @@ pub(crate) fn ga10x_retain_into(
     if m.class != 0xc56f {
         return false;
     }
-    let Some(g) = ga10x::get(m.gpu) else {
+    let Some(g) = layer(m.gpu) else {
         return false;
     };
+    if g.r620 {
+        return r620_retain_into(g, client, object, out);
+    }
     let (mut ids, mut pa, mut size) = ([0u32; 12], [0u64; 12], [0u64; 12]);
     let Some((runlist, tsg, n)) =
         objs::channel_info(g, client, object, &mut ids, &mut pa, &mut size)
@@ -1121,6 +1700,47 @@ pub(crate) fn ga10x_retain_into(
     true
 }
 
+/// UVM_REGISTER_CHANNEL on an R620 channel: the buffers `GR_GET_CTX_BUFFER_SIZE` counted (MAIN, PM, PATCH, the
+/// globals) with their alignments, the runlist and the channel group's TSG id (`nvGpuOpsRetainChannel`, tsgId = grpID).
+#[inline(never)]
+fn r620_retain_into(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    out: &mut nv_rs_core::uvm::va_space::ChannelInfo,
+) -> bool {
+    let mut bufs = [objabi::CtxBuffer::default(); 12];
+    let mut pa = [0u64; 12];
+    let Some((runlist, tsg, n)) =
+        objs::channel_buffers_620(g, client, object, &mut bufs, Some(&mut pa))
+    else {
+        return false;
+    };
+    out.token = (u64::from(client) << 32) | u64::from(object);
+    out.runlist_id = runlist;
+    out.tsg = Some(tsg);
+    let n = n.min(out.resources.len());
+    for i in 0..n {
+        let b = bufs[i];
+        out.resources[i] = nv_rs_core::uvm::va_space::ChannelResource {
+            id: u32::from(b.id),
+            descriptor: pa[i],
+            alignment: b.alignment,
+            size: b.size,
+            page_size: 4096,
+        };
+    }
+    out.resource_count = n;
+    trace(
+        b"R620 UVM retain channel (channel, runlist, TSG id, buffers)\0",
+        object,
+        runlist,
+        tsg,
+        n as u32,
+    );
+    true
+}
+
 /// The binding of a GA10x channel's context buffers at the VAs UVM chose: PROMOTE_CTX with VAs in GSP-RM. `None`:
 /// not a GA10x channel.
 #[inline(never)]
@@ -1129,7 +1749,7 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
     if m.class != 0xc56f {
         return None;
     }
-    let g = ga10x::get(m.gpu)?;
+    let g = layer(m.gpu)?;
     if resources.is_empty() {
         // a channel without a GR context (copy engines): nothing to bind (NVIDIA's UVM sends no PROMOTE_CTX either)
         return Some(0);

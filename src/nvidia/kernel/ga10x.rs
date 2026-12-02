@@ -17,6 +17,7 @@ use crate::ga10x_gsp::{
 use crate::ga10x_mem::Ga10xMem;
 use crate::ga10x_objects::{GoldenTemps, Objects, SysPool};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
+use nv_rs_core::gpu::gsp_objects::{self as objabi, DeviceInfoEngine};
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
 };
@@ -86,6 +87,18 @@ pub(crate) struct Ga10xGpu {
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
+    // ---- the R620 session only (`r620`) ----
+    /// The engines of GSP-RM's device info table (RM engine type, runlist, PBDMAs): the GRCE partners of GR0.
+    pub engines: [DeviceInfoEngine; objabi::DEVICE_INFO_ENTRIES],
+    pub num_engines: usize,
+    /// `NV2080_CTRL_GR_INFO_INDEX_MAX_SUBCONTEXT_COUNT` of GR0 (the main context's per-subcontext headers).
+    pub max_subctx: u32,
+    /// The facts and buffers the R620 objects need are in place ([`Ga10xGpu::r620_prepare`]); `r620_prep_error`: the
+    /// errno of the last failed attempt (each GSP-client object allocation tries again).
+    pub r620_ready: bool,
+    pub r620_prep_error: i32,
+    /// `currentChannelUniqueId` (kernel_channel.c:226): the `cid` a channel's client gets back.
+    pub next_cid: u32,
 }
 
 const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;
@@ -282,14 +295,14 @@ impl Ga10xGpu {
         for i in 0..6 {
             let sz = fw::align_up(u64::from(self.gr_size[ENG[i]]), 0x1000);
             self.gr_global_size[IDS[i]] = sz;
-            if sz != 0 {
+            if sz != 0 && self.gr_global_pa[IDS[i]] == 0 {
                 let align = u64::from(self.gr_align[ENG[i]]).max(0x1000);
                 self.gr_global_pa[IDS[i]] = self.mem.alloc(sz, align).ok_or(ENOMEM)?;
             }
         }
         let fecs = fw::align_up(u64::from(self.gr_size[0x17]), 0x1000);
         self.gr_global_size[9] = fecs;
-        if fecs != 0 {
+        if fecs != 0 && self.gr_global_pa[9] == 0 {
             self.gr_global_pa[9] = self.sys.alloc(fecs)?;
         }
         Ok(())
@@ -332,6 +345,124 @@ impl Ga10xGpu {
         );
         Ok(())
     }
+    /// The 620 device info table (`NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE`, 108-byte entries with engineData[18],
+    /// `gsp_objects::device_info_entry`): the runlist of each RM engine type and the engines' PBDMAs.
+    #[inline(never)]
+    fn device_info_620(&mut self) -> Result<(), i32> {
+        const LEN: usize = objabi::DEVICE_INFO_TABLE_PARAMS_620;
+        let mut p = crate::ga10x_mem::params(LEN)?;
+        let mut base = 0u32;
+        self.num_engines = 0;
+        for _ in 0..8 {
+            let b = p.get();
+            fw::zero(b);
+            fw::wr32(b, 0, base).map_err(|_| EINVAL)?;
+            self.internal_control(objabi::DEVICE_INFO_TABLE_CMD, &mut b[..LEN])?;
+            let Some((n, more)) = objabi::device_info_header(b) else {
+                return Err(EIO);
+            };
+            for i in 0..n {
+                let Some(e) = objabi::device_info_entry(b, i) else {
+                    break;
+                };
+                let t = e.rm_engine_type as usize;
+                if t < self.runlist.len() {
+                    self.runlist[t] = e.runlist as u8;
+                    self.runlist_valid[t] = true;
+                }
+                if self.num_engines < self.engines.len() {
+                    self.engines[self.num_engines] = e;
+                    self.num_engines += 1;
+                }
+            }
+            if !more || n == 0 {
+                break;
+            }
+            base = base.saturating_add(objabi::DEVICE_INFO_ENTRIES as u32);
+        }
+        ga10x_gsp::note(
+            self.pci,
+            b"R620 device info: engines, runlists GR0, CE2, CE3\0",
+            self.num_engines as u64,
+            u64::from(self.runlist[1]),
+            u64::from(self.runlist[0xb]),
+            u64::from(self.runlist[0xc]),
+        );
+        Ok(())
+    }
+
+    /// `NV2080_CTRL_GR_INFO_INDEX_MAX_SUBCONTEXT_COUNT` of GR0 from `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_INFO`
+    /// (0x20800a2a, engine 0's list first), as `kgraphicsGetMainCtxBufferSize` reads it (kernel_graphics.c:1771). 64
+    /// (the Ampere / Ada maximum) when GSP-RM reports nothing usable.
+    #[inline(never)]
+    fn gr_max_subctx(&mut self) -> u32 {
+        const LEN: usize = 8 * 0x3f * 8;
+        let Ok(mut p) = crate::ga10x_mem::params(LEN) else {
+            return objabi::MAX_SUBCONTEXTS;
+        };
+        if self
+            .internal_control(0x2080_0a2a, &mut p.get()[..LEN])
+            .is_err()
+        {
+            return objabi::MAX_SUBCONTEXTS;
+        }
+        match objabi::gr_info_value(p.get(), objabi::GR_INFO_INDEX_MAX_SUBCONTEXT_COUNT) {
+            Some(n) if n != 0 && n <= objabi::MAX_SUBCONTEXTS => n,
+            _ => objabi::MAX_SUBCONTEXTS,
+        }
+    }
+
+    /// The R620 session's facts and buffers for GSP-RM objects, once, from the first channel group / channel / GR
+    /// object a client allocates (an RM API caller, never the runtime worker: these are RPCs through it): the system
+    /// memory pool for method buffers, GR0's context-buffer sizes and the global GR buffers
+    /// (`kgraphicsAllocGrGlobalCtxBuffers`; sizes from `INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO`, never GA102's),
+    /// the device info table and GR0's subcontext count. A failure is remembered and the next allocation tries again.
+    #[inline(never)]
+    pub(crate) fn r620_prepare(&mut self) -> Result<(), i32> {
+        if !self.r620 || self.r620_ready {
+            return Ok(());
+        }
+        let r = (|| {
+            if !self.sys.is_open() {
+                self.sys.open(self.pci)?;
+            }
+            if self.gr_size[0] == 0 {
+                self.gr_buffer_info()?;
+            }
+            if self.num_engines == 0 {
+                self.device_info_620()?;
+            }
+            self.max_subctx = self.gr_max_subctx();
+            Ok(())
+        })();
+        match r {
+            Ok(()) => {
+                self.r620_ready = true;
+                self.r620_prep_error = 0;
+                ga10x_gsp::note(
+                    self.pci,
+                    b"R620 GSP-client objects ready: main ctx, PM, patch, subcontexts\0",
+                    u64::from(self.gr_size[0]),
+                    u64::from(self.gr_size[9]),
+                    u64::from(self.gr_size[0x10]),
+                    u64::from(self.max_subctx),
+                );
+            }
+            Err(e) => {
+                self.r620_prep_error = e;
+                ga10x_gsp::error(
+                    self.pci,
+                    b"R620 GSP-client objects: setup failed (error)\0",
+                    e as u64,
+                    0,
+                    0,
+                    0,
+                );
+            }
+        }
+        r
+    }
+
     #[inline(never)]
     fn boot_rm(&mut self) -> Result<(), i32> {
         let info = self.static_info()?;
@@ -359,16 +490,23 @@ impl Ga10xGpu {
         Ok(())
     }
 
-    /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
+    /// The kernel-side objects and video memory go (the events first).
     #[inline(never)]
-    fn teardown(&mut self) {
+    fn teardown_objects(&mut self) {
         crate::ga10x_events::stop(self);
         crate::ga10x_objects::release_all(self);
         for i in [3usize, 4, 5, 6, 10, 11] {
             let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
             self.mem.free(pa, sz);
+            self.gr_global_pa[i] = 0;
         }
         self.mem.fini();
+    }
+
+    /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
+    #[inline(never)]
+    fn teardown(&mut self) {
+        self.teardown_objects();
         if !self.gsp.is_null() {
             let gsp = unsafe { &mut *self.gsp };
             gsp.fini();
@@ -580,15 +718,43 @@ pub(crate) fn new_r620(
     Ok(h.into_raw())
 }
 
-/// An R620 GPU's layer goes (the runtime stops): its kernel-side state is freed. The video memory it handed GSP-RM is
-/// not touched (GSP-RM unloads next); nothing allocates from it again.
+/// An R620 GPU's layer stops (the runtime stops, before GSP-RM unloads): its kernel-side objects and video memory are
+/// released. The video memory it handed GSP-RM is not touched (GSP-RM unloads next); nothing allocates from it again.
+/// The system memory GSP-RM got (method buffers, the FECS event buffer) stays until [`end_r620`].
 ///
 /// # Safety
-/// `p` came from [`new_r620`], is no longer published and is not used again.
+/// `p` came from [`new_r620`] and is no longer published.
 #[inline(never)]
-pub(crate) unsafe fn end_r620(p: *mut Ga10xGpu) {
+pub(crate) unsafe fn end_r620_objects(p: *mut Ga10xGpu) {
+    if p.is_null() {
+        return;
+    }
+    unsafe { &mut *p }.teardown_objects();
+}
+
+/// An R620 GPU's layer goes, after GSP-RM's unload: its system memory is freed when GSP-RM confirmed the stop
+/// (`gsp_stopped`; otherwise it is kept, as the GA10x teardown keeps it), then the rest.
+///
+/// # Safety
+/// `p` came from [`new_r620`], went through [`end_r620_objects`] and is not used again.
+#[inline(never)]
+pub(crate) unsafe fn end_r620(p: *mut Ga10xGpu, gsp_stopped: bool) {
     if let Some(mut h) = unsafe { Heap::from_raw(p) } {
-        h.get().teardown();
+        let g = h.get();
+        if gsp_stopped {
+            g.sys.close();
+        } else if g.sys.is_open() {
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 GSP-RM not confirmed stopped: the objects' system memory is kept\0",
+                0,
+                0,
+                0,
+                0,
+            );
+        }
+        ga10x_gsp::free(g.scratch);
+        g.scratch = ptr::null_mut();
         drop(h);
     }
 }

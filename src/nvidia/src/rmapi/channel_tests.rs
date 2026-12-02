@@ -3664,6 +3664,105 @@ fn compare_original_channel() {
     );
 }
 
+/// On an Ada GPU of the GSP-RM 620 session (its R620 identity copied at open) the objects only GSP-RM runs are
+/// placeholders that keep their class: the kernel's GSP-client layer (`gsp_route.rs`) creates them in GSP-RM with
+/// CPU-RM's kernel-side parts. Events on a channel or a channel descendant stay nvdriver's own, as CPU-RM keeps them
+/// (`KernelChannel` and `ChannelDescendant` implement `INotifier`); a channel group or context share is no notifier.
+/// Without the identity (a V100 here) the same classes keep their native constructors.
+#[test]
+fn r620_ada_gsp_objects_are_placeholders_with_notifier_events() {
+    let mut world = World::new();
+    let client = world.client;
+    world.node.gpus.facts_mut(GPU).unwrap().r620_identity.boot42 = Some(0x1920_0000);
+    let mut group = [0u8; 20];
+    put(&mut group, 12, 1); // engineType GR0
+    let objects = [
+        (DEVICE, TSG, 0xa06c, group.to_vec()),
+        (TSG, SHARE, 0x9067, vec![0u8; 12]),
+        (TSG, CH0, 0xc56f, vec![0u8; 368]),
+        (CH0, 0x5c00_0050, 0xc9c0, vec![0u8; 16]),
+        (CH0, 0x5c00_0051, 0xc7b5, vec![0u8; 8]),
+    ];
+    for (parent, handle, class, params) in &objects {
+        assert_eq!(
+            world.alloc(*parent, *handle, *class, params).0,
+            0,
+            "class {class:#x}"
+        );
+        let entry = world.node.classes.find(client, *handle).unwrap();
+        assert_eq!(
+            (entry.kind, entry.instance),
+            (gpu::Kind::GspObject, *class),
+            "class {class:#x}"
+        );
+    }
+    // no native channel state behind them
+    assert!(world.node.classes.channels.channel(client, CH0).is_none());
+    let who = world.who;
+    world.call(
+        &who,
+        event::ESC_ALLOC_OS_EVENT,
+        false,
+        &os_event(client, 0x24),
+        &[],
+        &mut [],
+    );
+    let event = |world: &mut World, parent: u32, handle: u32| {
+        let mut top = [0u8; 0x30];
+        put(&mut top, 0, client);
+        put(&mut top, 4, parent);
+        put(&mut top, 8, handle);
+        put(&mut top, 12, 0x79);
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        let (result, top, _) = world.call(
+            &who,
+            escape::RM_ALLOC,
+            false,
+            &top,
+            &event_params(client, 0, 0x24),
+            &mut [],
+        );
+        assert_eq!(result, 0);
+        word(&top, 40)
+    };
+    // NVC56F_NOTIFIERS_RC (0) on the channel, an object event on the compute and the copy objects
+    for (n, source) in [CH0, 0x5c00_0050, 0x5c00_0051].into_iter().enumerate() {
+        assert_eq!(
+            event(&mut world, source, 0x5c00_0060 + n as u32),
+            0,
+            "source {source:#x}"
+        );
+        let registered = world
+            .node
+            .classes
+            .events
+            .event(client, 0x5c00_0060 + n as u32)
+            .unwrap();
+        assert_eq!(registered.source, source);
+    }
+    for source in [TSG, SHARE] {
+        assert_eq!(
+            event(&mut world, source, 0x5c00_0070),
+            status::INVALID_OBJECT.0,
+            "source {source:#x}"
+        );
+    }
+    // the placeholders free like any object, events first
+    assert_eq!(world.free(TSG), 0);
+    assert!(world.node.classes.find(client, CH0).is_none());
+    assert!(world
+        .node
+        .classes
+        .events
+        .event(client, 0x5c00_0060)
+        .is_none());
+    // without the R620 identity the channel group is nvdriver's native one again
+    world.node.gpus.facts_mut(GPU).unwrap().r620_identity.boot42 = None;
+    world.compute_group(TSG, SHARE);
+    let entry = world.node.classes.find(client, TSG).unwrap();
+    assert_eq!(entry.kind, gpu::Kind::ChannelGroup);
+}
+
 /// The usermode (doorbell) window: BAR0 0x810000 (`NV_USERMODE`), except on an Ada GPU of the GSP-RM 620 session,
 /// where CPU-RM maps the VF registers at 0xb80000 + 0x30000 (`gpuGetRegBaseOffset_TU102`, kern_gpu_tu102.c:283-299);
 /// the module's fallback restores 0x810000 there.
