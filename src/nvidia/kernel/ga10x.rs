@@ -513,6 +513,24 @@ impl Ga10xGpu {
         }
     }
 
+    /// The device info table stage of [`Self::r620_prepare`] alone (`NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE`, every
+    /// page): the engines with their runlists and PBDMAs, which the VRAM scrubber picks its copy engine from
+    /// (`ce_utils::select_scrub_ce`, scrub plan S10) without GR0's context-buffer info and the allocation and fill of
+    /// the global GR buffers (`gr_buffer_info`), which the scrubber does not use. Done once per session; a failed
+    /// attempt runs again on the next call, and `r620_prepare` then reuses the table. RPCs through the runtime worker:
+    /// an RM API caller only, never the worker.
+    #[inline(never)]
+    pub(crate) fn r620_devinfo(&mut self) -> Result<(), i32> {
+        if !self.r620 {
+            return Err(EINVAL);
+        }
+        if !self.r620_devinfo_done {
+            self.device_info_620()?;
+            self.r620_devinfo_done = true;
+        }
+        Ok(())
+    }
+
     /// The R620 session's facts and buffers for GSP-RM objects, once, from the first channel group / channel / GR
     /// object a client allocates (an RM API caller, never the runtime worker: these are RPCs through it): the system
     /// memory pool for method buffers, GR0's context-buffer sizes and the global GR buffers
@@ -534,10 +552,7 @@ impl Ga10xGpu {
                 self.gr_buffer_info()?;
                 self.r620_gr_done = true;
             }
-            if !self.r620_devinfo_done {
-                self.device_info_620()?;
-                self.r620_devinfo_done = true;
-            }
+            self.r620_devinfo()?;
             self.max_subctx = self.gr_max_subctx();
             Ok(())
         })();
