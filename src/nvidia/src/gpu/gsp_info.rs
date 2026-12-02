@@ -418,8 +418,52 @@ impl R620ClientInfo {
 const SC_FB_REGION_BASE: u16 = 0x1011;
 const SC_FB_REGION_LIMIT: u16 = 0x1012;
 const SC_FB_REGION_RESERVED: u16 = 0x1013;
+/// `NVGMC_SC_FB_REGION_{PERFORMANCE,FLAGS,TAG}` (gmcapi_gsp_config.h:45-58): the region's 32-bit keys. Only logged
+/// ([`fb_region_record`]); the heap choice reads base, limit and reserved, as `memmgrInitFbRegionsHal` does.
+const SC_FB_REGION_PERFORMANCE: u16 = 0x0011;
+const SC_FB_REGION_FLAGS: u16 = 0x0012;
+const SC_FB_REGION_TAG: u16 = 0x0013;
 /// `NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO_MAX_ENTRIES`.
-const FB_REGION_MAX: u16 = 16;
+pub const FB_REGION_MAX: u16 = 16;
+
+/// One region of the static-info FB region table as GSP-RM sent it. A key GSP-RM did not send reads as 0. `flags` is
+/// `NVGMC_SC_FB_REGION_FLAGS` (compression 0:0, ISO 1:1, protected 2:2), `tag` is `NVGMC_SC_FB_REGION_TAG` (1 GSP
+/// carve-out, 2/3 CPU-RM reserved (heap), 4/5 GSP-RM reserved (heap); gmcapi_gsp_config.h:47-58).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FbRegionRecord {
+    pub base: u64,
+    pub limit: u64,
+    pub reserved: u64,
+    pub performance: u32,
+    pub flags: u32,
+    pub tag: u32,
+}
+
+/// Region `region` of the static-info FB region table, for the boot log: `None` when the table holds no record of it
+/// (or `input` is malformed). Like [`fb_heap`], every record of the region in the whole table counts and a repeated
+/// key keeps its last value.
+pub fn fb_region_record(input: &[u8], region: u16) -> Option<FbRegionRecord> {
+    let mut record = FbRegionRecord::default();
+    let mut seen = false;
+    decode_nvkv(input, |index, key, value| {
+        if index != region {
+            return Ok(());
+        }
+        match (key, value) {
+            (SC_FB_REGION_BASE, Value::U64(v)) => record.base = v,
+            (SC_FB_REGION_LIMIT, Value::U64(v)) => record.limit = v,
+            (SC_FB_REGION_RESERVED, Value::U64(v)) => record.reserved = v,
+            (SC_FB_REGION_PERFORMANCE, Value::U32(v)) => record.performance = v,
+            (SC_FB_REGION_FLAGS, Value::U32(v)) => record.flags = v,
+            (SC_FB_REGION_TAG, Value::U32(v)) => record.tag = v,
+            _ => return Ok(()),
+        }
+        seen = true;
+        Ok(())
+    })
+    .ok()?;
+    seen.then_some(record)
+}
 
 /// `memmgrInitFbRegionsHal` on a GSP-RM client (mem_mgr_gsp_client.c, 620.73.04) applied to
 /// the `fbRegionInfoParams` that GSP-RM hands over in its static info: a region with
@@ -749,6 +793,53 @@ mod tests {
         // A region key that is not a 64-bit value is malformed.
         let bad = nvkv(0x1000, 0, 0, 0x1011).to_le_bytes();
         assert_eq!(R620StaticInfo::decode(&bad), Err(INVALID));
+    }
+
+    #[test]
+    fn fb_region_records_are_read_back_whole_for_the_boot_log() {
+        // region 0: base/limit/reserved as one SEQ64 run; region 1: base/limit, then PERFORMANCE/FLAGS/TAG as one
+        // SEQ32 run (keys 0x0011..0x0013) and an inline FLAGS record that replaces the run's value
+        let words = [
+            nvkv(3, 2, 0, 0x1011),
+            0x0020_0000,
+            0x5_f47f_ffff,
+            0,
+            nvkv(2, 2, 1, 0x1011),
+            0x5_f480_0000,
+            0x5_ff3f_ffff,
+            nvkv(3, 1, 1, 0x0011),
+            0x0000_0004_0000_0007,
+            0x0000_0001,
+            nvkv(0x5, 0, 1, 0x0012),
+        ];
+        let mut input = [0u8; 88];
+        for (word, output) in words.into_iter().zip(input.as_chunks_mut::<8>().0) {
+            *output = word.to_le_bytes();
+        }
+        assert_eq!(
+            fb_region_record(&input, 0),
+            Some(FbRegionRecord {
+                base: 0x0020_0000,
+                limit: 0x5_f47f_ffff,
+                ..FbRegionRecord::default()
+            })
+        );
+        assert_eq!(
+            fb_region_record(&input, 1),
+            Some(FbRegionRecord {
+                base: 0x5_f480_0000,
+                limit: 0x5_ff3f_ffff,
+                reserved: 0,
+                performance: 7,
+                flags: 5,
+                tag: 1,
+            })
+        );
+        assert_eq!(fb_region_record(&input, 2), None);
+        // the heap choice is unchanged by the 32-bit keys
+        assert_eq!(fb_heap(&input), Some((0x0020_0000, 0x5_f47f_ffff)));
+        // a malformed table yields nothing
+        assert_eq!(fb_region_record(&input[..20], 0), None);
     }
 
     #[test]

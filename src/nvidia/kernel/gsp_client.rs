@@ -304,6 +304,17 @@ pub(crate) fn r620_start(
         u64::from(info.engine_caps[0]),
         u64::from(info.engine_caps[1]),
     );
+    // The heap the layer splits its kernel-side area off (`Ga10xMem::init`); the note after the split gives the client
+    // part's last byte and the kernel-side area. Read only: the region table it comes from is logged by
+    // `gsp_bringup::r620_log_fb_regions`.
+    ga10x_gsp::note(
+        pci,
+        b"R620 static info: heap base, heap limit, FB length\0",
+        info.heap_base,
+        info.heap_limit,
+        info.fb_length,
+        0,
+    );
     let made = (|| {
         let mut pci_info = PciInfo::default();
         if unsafe { nv_rs_ga10x_pci_info(pci, &mut pci_info) } != 0 {

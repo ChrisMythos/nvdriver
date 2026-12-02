@@ -4,6 +4,34 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security, in progress, branch `scrub-s1`)
+
+Found in run 030 (`[R]`, RTX 4090): a new process reads the previous process's VRAM on nvidia_rs (268,435,456
+marker words visible to `vram_leak read`); stock 620.73.04 shows 0. Stock scrubs on free: PMA reports every frame
+`PMA_ALLOCATE_RESULT_IS_ZERO` (phys_mem_allocator.c:686-693) because the CeUtils scrubber zeroes frames when they are
+freed. On nvidia_rs `memory::release` is a no-op for `Backing::Video`, so a `0x40` grant hands out whatever the
+previous owner left. The fix follows the staged plan in `nvdriver-work/notes/scrub-plan.json` (design journal:
+`scrub-design-journal.json`); Stage 1 (S0-S7) closes the leak with a synchronous CPU zero at allocation, Stage 2
+(S8-S13) moves to stock's CE scrub-on-free.
+
+**S0 (baseline, read-only diagnostics, no behaviour change):**
+- `nvdriver-work/tests/vram_leak.c` (outside the repo; binary `nvdriver-work/bin/vram_leak`): `write [MARKER]
+  [default|big|fill] [kill]` takes a hex marker or draws a random one with `getrandom()` and prints it as `leak marker
+  0x........`; `read MARKER [default|big|fill]` needs that marker (a read without one is a usage error, exit 2, so an
+  old run script cannot pass by reading the wrong marker) and also prints the non-zero word count and the first
+  non-zero offset (informational; exit 1 still means "marker found"); `sweep` allocates as much as it can and frees
+  it. Sizes: default 4 x 256 MiB, big 16 x 1 GiB, fill = cuMemGetInfo free - 512 MiB in 1 GiB pieces. `kill`
+  SIGKILLs the writer after the memset so the memory is freed at file close.
+- klog: `R620 static info: heap base, heap limit, FB length` (r620_start), next to the existing `client heap to,
+  kernel-side from, to` note; and two `R620 static-info FB region` notes per region of the static-info region
+  table (base, limit, reserved; flags (compression 0, ISO 1, protected 2), tag, performance; keys from
+  gmcapi_gsp_config.h:44-58, 118-120). These answer unknown H3 (does the client heap overlap memory GSP-RM keeps).
+
+**Next hardware run (S0 baseline, same procedure as run 030 with `STOCK_TESTS_AFTER`):** update the run scripts to
+pass the writer's marker to the reader (`M=$(vram_leak write | sed -n 's/^leak marker //p')`, then `vram_leak read
+$M`). Expected: nvidia_rs FAILs (bug reproduced), stock PASSes; record stock's non-zero word count as the baseline
+for later "non-zero words" criteria; read the heap and FB region notes in dmesg.
+
 ## 0. Latest status (2026-12-02): CUDA on RTX 4090 (AD102) through the R620 Ada runtime
 
 Branch `ada-ad102`: LIghtJUNction `master` c270905 (upstream draft PRs #88-#90), our commits on top, then a merge of upstream master db720ba (0b5bd94; the merge keeps the R620 path's behaviour and master's everywhere else, see its commit message). All results below are

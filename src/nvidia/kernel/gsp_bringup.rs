@@ -1410,6 +1410,9 @@ fn run_r620_ada_runtime(
         return Err(error);
     }
     unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 3) };
+    if let Ok(info) = &result {
+        r620_log_fb_regions(pci, info.nvkv);
+    }
     // The GSP-client layer before any client exists: its kernel-side video memory and the
     // BAR1 window, register work this worker does with the register lock held.
     r620_client_start(pci, owner);
@@ -3071,6 +3074,37 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
     }
     state.request.status = status;
     0
+}
+
+/// Logs the static-info FB region table as GSP-RM sent it (read only, no RPC): which region the client heap comes
+/// from (`R620StaticInfo::fb_heap`) and what GSP-RM keeps for itself (`reserved`, the protected flag, the tag). This
+/// settles whether the client heap can overlap GSP-RM-internal memory; the runtime `FB_GET_FB_REGION_INFO` answer is
+/// only GSP-RM's own ~29 MiB heap (`rm_install_fb_region`).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn r620_log_fb_regions(pci: *mut c_void, nvkv: &[u8]) {
+    use nv_rs_core::gpu::gsp_info::{fb_region_record, FB_REGION_MAX};
+    for region in 0..FB_REGION_MAX {
+        let Some(r) = fb_region_record(nvkv, region) else {
+            continue;
+        };
+        crate::ga10x_gsp::note(
+            pci,
+            b"R620 static-info FB region (index, base, limit, reserved)\0",
+            u64::from(region),
+            r.base,
+            r.limit,
+            r.reserved,
+        );
+        crate::ga10x_gsp::note(
+            pci,
+            b"R620 static-info FB region (index, flags: compression 0 ISO 1 protected 2, tag, performance)\0",
+            u64::from(region),
+            u64::from(r.flags),
+            u64::from(r.tag),
+            u64::from(r.performance),
+        );
+    }
 }
 
 /// Sets up the GSP-client layer of this session (`gsp_client::r620_start`) from its static info, and publishes the
