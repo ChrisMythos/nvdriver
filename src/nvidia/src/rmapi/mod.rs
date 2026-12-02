@@ -34,6 +34,7 @@ pub mod memory;
 pub mod node;
 pub mod nvml_ctrl;
 pub mod providers;
+pub mod r620;
 pub mod server;
 pub mod slab;
 pub mod status;

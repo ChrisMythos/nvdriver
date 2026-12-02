@@ -968,18 +968,26 @@ pub const NVP64_CONTROLS_620: [u32; 56] = [
 
 /// The other controls that never go to GSP-RM flat: the rest of the 620 FINN serializer's list
 /// (`finnUnserializedInterfaceSize_*`, interface/rmapi/src/g_finn_rm_api.c), whose commands 620's
-/// RM no longer exports or whose buffer is inline (SAVE / RESTORE_ENGINE_CTX_DATA), and the older
-/// controls nvdriver copies a nested buffer for (`rmapi::node::Node::nested_plan`).
-pub const POINTER_CONTROLS: [u32; 8] = [
+/// RM no longer exports or whose buffer is inline (SAVE / RESTORE_ENGINE_CTX_DATA), and the
+/// deprecated v1 controls with an embedded list pointer that stock CPU-RM converts to their V2
+/// form before anything reaches GSP-RM (`rmDeprecatedControlTable`,
+/// interface/deprecated/rmapi_deprecated_control.c:78-87), some of which nvdriver copies a nested
+/// buffer for (`rmapi::node::Node::nested_plan`).
+pub const POINTER_CONTROLS: [u32; 13] = [
     // FINN-serialized (620.73.04)
-    0x0080_1b01, // NV0080_CTRL_CMD_NVENC_GET_CAPS (also a nested buffer)
+    0x0080_1b01, // NV0080_CTRL_CMD_NVENC_GET_CAPS (also deprecated, MSENC_GET_CAPS, and a nested buffer)
     0x2080_0610, // NV2080_CTRL_CMD_I2C_ACCESS
     0x2080_0806, // NV2080_CTRL_CMD_BIOS_GET_NBSI_OBJ
     0x2080_2083, // NV2080_CTRL_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_PARAM (message 0x83, ctrl2080perf.h:524-526)
     0xb06f_0111, // NVB06F_CTRL_CMD_SAVE_ENGINE_CTX_DATA
     0xb06f_0112, // NVB06F_CTRL_CMD_RESTORE_ENGINE_CTX_DATA
-    // nvdriver's nested buffers
+    // the deprecated converter table (nested buffers in nvdriver: BIOS_GET_INFO, BUS_GET_INFO)
+    0x0000_0101, // NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION
+    0x0073_136a, // NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES
+    0x0080_1c01, // NV0080_CTRL_CMD_BSP_GET_CAPS
+    0x2080_0101, // NV2080_CTRL_CMD_GPU_GET_INFO
     0x2080_0802, // NV2080_CTRL_CMD_BIOS_GET_INFO
+    0x2080_1301, // NV2080_CTRL_CMD_FB_GET_INFO
     0x2080_1802, // NV2080_CTRL_CMD_BUS_GET_INFO
 ];
 

@@ -1647,24 +1647,15 @@ fn rm_install_fb_region(state: &mut RmForward, client: u32) -> bool {
     unsafe { crate::rmapi_node::register_r620_video_region(client, subdevice, base, last) }
 }
 
+/// The class the forwarder recorded `client`'s `object` with (root, device, subdevice, VA space), if it did: the
+/// objects GSP-RM knows of or gets mirrored before a request.
 #[cfg(not(nv_rs_edu_guest))]
-fn r620_target_is_mirrorable(state: &RmForward, client: u32, object: u32) -> bool {
+fn r620_target_class(state: &RmForward, client: u32, object: u32) -> Option<u32> {
     state
         .entries
         .iter()
-        .any(|entry| entry.used && entry.client == client && entry.object == object)
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-const fn should_r620_forward_control(
-    cmd: u32,
-    status: u32,
-    gsp_owned: bool,
-    target_is_mirrorable: bool,
-) -> bool {
-    target_is_mirrorable
-        && !matches!(cmd, 0x2080_852e | 0x2080_a613 | 0x2080_a637)
-        && (status == RM_STATUS_NOT_SUPPORTED || gsp_owned)
+        .find(|entry| entry.used && entry.client == client && entry.object == object)
+        .map(|entry| entry.class)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1803,37 +1794,19 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
                 }
                 return;
             }
-            // Local V100-oriented answers that GSP-RM must provide on Ada.
-            let gsp_owned = matches!(
-                cmd,
-                0x0080_0289
-                    | 0x2080_014a
-                    | 0x2080_1701
-                    | 0x2080_1801
-                    | 0x2080_1803
-                    | 0x2080_1823
-                    | 0x2080_182a
-                    | 0x2080_012f
-                    | 0x2080_0102
-            );
-            let status = rd_u32_le(top, 28);
-            let target_is_mirrorable =
-                r620_target_is_mirrorable(state, rd_u32_le(top, 0), rd_u32_le(top, 4));
-            // Controls CPU-RM answers itself, and every one whose parameters hold an NvP64 (stock FINN-serializes them,
-            // rpc.c:11500-11508, sends a dedicated RPC or answers them alone; `gsp_objects::NVP64_CONTROLS_620`), never
-            // go to GSP-RM flat (`gsp_objects::object_control`): nvdriver's own answer stands.
-            let flat = nv_rs_core::gpu::gsp_objects::object_control(cmd)
-                == nv_rs_core::gpu::gsp_objects::ObjectControl::Forward;
-            if !live
-                || !flat
-                || !should_r620_forward_control(cmd, status, gsp_owned, target_is_mirrorable)
-            {
+            if !live {
                 return;
             }
-            // RM_USER_SHARED_DATA requests: every field is already polled (mask ~0).
-            if matches!(rd_u32_le(top, 8), 0x00de_0001 | 0x00de_0002) {
-                wr_u32_le(top, 28, 0);
-                return;
+            // Pointer controls stay local, GSS-legacy commands go to their device or subdevice, the rest goes when the
+            // local server does not support it or GSP-RM owns the answer (`nv_rs_core::rmapi::r620::control_route`).
+            let target = r620_target_class(state, rd_u32_le(top, 0), rd_u32_le(top, 4));
+            match nv_rs_core::rmapi::r620::control_route(cmd, rd_u32_le(top, 28), target, params.len()) {
+                nv_rs_core::rmapi::r620::Route::Local => return,
+                nv_rs_core::rmapi::r620::Route::Refuse(status) => {
+                    wr_u32_le(top, 28, status);
+                    return;
+                }
+                nv_rs_core::rmapi::r620::Route::Gsp => {}
             }
             let request = RmRequest {
                 kind: RM_REQ_CONTROL,
@@ -5210,42 +5183,6 @@ mod tests {
         assert_eq!(R620_FRAME_BYTES, 128 * 1024);
         assert!(RM_SCRATCH_BYTES >= 79_936 + RM_CONTROL_HEADER_BYTES);
         assert!(R620_FRAME_BYTES >= 79_936 + RM_CONTROL_HEADER_BYTES);
-    }
-
-    #[test]
-    fn r620_control_forwarding_requires_a_gsp_owned_object() {
-        assert!(should_r620_forward_control(
-            0x2080_a612,
-            RM_STATUS_NOT_SUPPORTED,
-            false,
-            true
-        ));
-        assert!(should_r620_forward_control(0x2080_a612, 0x57, true, true));
-        assert!(!should_r620_forward_control(
-            0x2080_a612,
-            RM_STATUS_NOT_SUPPORTED,
-            false,
-            false
-        ));
-        assert!(!should_r620_forward_control(0x2080_a612, 0x57, false, true));
-        assert!(!should_r620_forward_control(
-            0x2080_852e,
-            RM_STATUS_NOT_SUPPORTED,
-            false,
-            true
-        ));
-        assert!(!should_r620_forward_control(
-            0x2080_a613,
-            RM_STATUS_NOT_SUPPORTED,
-            false,
-            true
-        ));
-        assert!(!should_r620_forward_control(
-            0x2080_a637,
-            RM_STATUS_NOT_SUPPORTED,
-            false,
-            true
-        ));
     }
 
     #[test]

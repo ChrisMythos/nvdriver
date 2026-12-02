@@ -45,57 +45,206 @@ const EMPTY: Table = Table {
     imex: 0,
 };
 
+fn legacy(client: u32, object: u32, cmd: u32, params_size: u32) -> Control {
+    Control {
+        client,
+        object,
+        cmd,
+        flags: 0,
+        params_size,
+        pointer_nonnull: params_size != 0,
+    }
+}
+
+/// The non-legacy 620 sizes stay exempt from the 580 table.
 #[test]
-fn r620_accepts_resized_nvml_power_and_thermal_controls() {
+fn r620_accepts_resized_controls() {
     for cmd in [
-        0x2080_852e,
-        0x2080_8536,
-        0x2080_853a,
-        0x2080_853b,
-        0x2080_a612,
-        0x2080_a613,
-        0x2080_a618,
-        0x2080_a61a,
-        0x2080_a637,
+        0x2080_012f,
+        0x2081_0108,
+        0x2080_0102,
+        0x2080_121b,
+        0x2080_019f,
+        0x2080_3002,
     ] {
         assert!(r620_resized_control(cmd), "{cmd:#x}");
     }
-    assert!(!r620_resized_control(0x2080_a61d));
+    // legacy commands are sized by GSP-RM alone, not by this list
+    assert!(!r620_resized_control(0x2080_852e));
+    assert!(!r620_resized_control(0x2080_a613));
+}
 
+/// `RmGssLegacyRpcCmd` (rmapi_gss_legacy_control.c:57-95): with the R620 ABI a command with bit
+/// 15 set is checked for privilege, pointer/size and the copy limit only; the 580 table's sizes
+/// do not apply. The R580 ABI (GV100, GA10x) keeps the table.
+#[test]
+fn r620_gss_legacy_plan_follows_stock() {
     let mut server = Server::<4, 16>::new();
     server.set_client_abi(super::client::ClientAbi::R620);
     let mut objects = AnyClass {
         destroyed: Vec::new(),
     };
     let root = client(&mut server, &mut objects);
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    // 852f is 776 bytes in the 580 table, 844 in 620; 852b 2836 vs 3324
+    for (cmd, size) in [
+        (0x2080_852f, 844),
+        (0x2080_852b, 3324),
+        (0x2080_a0a8, 32_908),
+    ] {
+        assert_eq!(
+            server.control_plan(&CALLER, &legacy(root, root, cmd, size)),
+            ControlPlan::Copy(size as usize),
+            "{cmd:#x}"
+        );
+    }
+    // privileged legacy commands need an administrator, before anything else is looked at
     assert_eq!(
-        server.control_plan(
-            &CALLER,
-            &Control {
-                client: root,
-                object: root,
-                cmd: 0x2080_a613,
-                flags: 0,
-                params_size: 79_936,
-                pointer_nonnull: true,
-            },
-        ),
-        ControlPlan::Copy(79_936)
+        server.control_plan(&CALLER, &legacy(0xdead, 0xdead, 0x2080_c5a0, 16)),
+        ControlPlan::Done(status::INSUFFICIENT_PERMISSIONS)
     );
+    assert_eq!(
+        server.control_plan(&admin, &legacy(root, root, 0x2080_c5a0, 16)),
+        ControlPlan::Copy(16)
+    );
+    // pointer and size disagree
+    let mut bad = legacy(root, root, 0x2080_852f, 844);
+    bad.pointer_nonnull = false;
+    assert_eq!(
+        server.control_plan(&CALLER, &bad),
+        ControlPlan::Done(status::INVALID_ARGUMENT)
+    );
+    bad = legacy(root, root, 0x2080_852f, 0);
+    bad.pointer_nonnull = true;
+    assert_eq!(
+        server.control_plan(&CALLER, &bad),
+        ControlPlan::Done(status::INVALID_ARGUMENT)
+    );
+    // above the copy limit (2 MiB, 32 MiB privileged), before the client lookup
+    assert_eq!(
+        server.control_plan(&CALLER, &legacy(0xdead, 0xdead, 0x2080_852f, 3 << 20)),
+        ControlPlan::Done(status::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        server.control_plan(&admin, &legacy(0xdead, 0xdead, 0x2080_c5a0, 33 << 20)),
+        ControlPlan::Done(status::INVALID_ARGUMENT)
+    );
+    // then the client
+    assert_eq!(
+        server.control_plan(&CALLER, &legacy(0xdead, 0xdead, 0x2080_852f, 844)),
+        ControlPlan::Done(status::INVALID_CLIENT)
+    );
+    let stranger = Caller {
+        owner: CALLER.owner + 1,
+        ..CALLER
+    };
+    assert_eq!(
+        server.control_plan(&stranger, &legacy(root, root, 0x2080_852f, 844)),
+        ControlPlan::Done(status::INVALID_CLIENT)
+    );
+    // a block one RPC cannot carry (no continuation records yet): NOT_SUPPORTED, no copy
+    assert_eq!(
+        server.control_plan(&CALLER, &legacy(root, root, 0x2080_a0a4, 67_396)),
+        ControlPlan::Done(status::NOT_SUPPORTED)
+    );
+    assert_eq!(
+        server.control_plan(&CALLER, &legacy(root, root, 0x2080_a613, 79_936)),
+        ControlPlan::Done(status::NOT_SUPPORTED)
+    );
+    // the legacy bit wins over the NULL-command shortcut, as in `_nv04ControlWithSecInfo`
+    assert_eq!(
+        server.control_plan(&CALLER, &legacy(root, root, 0x2080_8000, 4)),
+        ControlPlan::Copy(4)
+    );
+
     server.set_client_abi(super::client::ClientAbi::R580);
     assert_eq!(
-        server.control_plan(
-            &CALLER,
-            &Control {
-                client: root,
-                object: root,
-                cmd: 0x2080_a613,
-                flags: 0,
-                params_size: 79_936,
-                pointer_nonnull: true,
-            },
-        ),
+        server.control_plan(&CALLER, &legacy(root, root, 0x2080_852f, 844)),
         ControlPlan::Done(status::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        server.control_plan(&CALLER, &legacy(root, root, 0x2080_852f, 776)),
+        ControlPlan::Copy(776)
+    );
+    assert_eq!(
+        server.control_plan(&CALLER, &legacy(root, root, 0x2080_a613, 79_936)),
+        ControlPlan::Done(status::INVALID_ARGUMENT)
+    );
+}
+
+/// Objects whose controls must never be called: the R620 server answers legacy commands itself.
+struct NoControl;
+impl Objects for NoControl {
+    fn construct(
+        &mut self,
+        _: &ObjectRef,
+        _: &'static ResourceDescriptor,
+        _: &mut [u8],
+        _: &Scope,
+    ) -> NvStatus {
+        status::OK
+    }
+    fn destruct(&mut self, _: &ObjectRef) {}
+    fn control(&mut self, object: &ObjectRef, method: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        panic!(
+            "control {:#x} reached the class of {:#x}",
+            method.id, object.handle
+        );
+    }
+}
+
+/// CPU-RM never answers a legacy command: NOT_SUPPORTED on anything with a GPU (the forwarder
+/// sends it to GSP-RM on a device or subdevice), OBJECT_NOT_FOUND without one (`gpuGetByRef`).
+#[test]
+fn r620_gss_legacy_never_reaches_the_classes() {
+    let mut server = Server::<4, 64>::new();
+    server.set_client_abi(super::client::ClientAbi::R620);
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let (root, _) = workload_tree(&mut server, &mut objects);
+    let run = |server: &mut Server<4, 64>, object: u32, cmd: u32, size: u32| {
+        let mut params = std::vec![0u8; size as usize];
+        server.control(
+            &CALLER,
+            &legacy(root, object, cmd, size),
+            &mut params,
+            &EMPTY,
+            &mut NoControl,
+            &mut UserWrites::default(),
+        )
+    };
+    for object in [0x100, 0x101, 0x110, 0x140, 0x170] {
+        assert_eq!(
+            run(&mut server, object, 0x2080_852f, 844),
+            status::NOT_SUPPORTED,
+            "{object:#x}"
+        );
+    }
+    assert_eq!(
+        run(&mut server, root, 0x2080_852f, 844),
+        status::OBJECT_NOT_FOUND
+    );
+    assert_eq!(
+        run(&mut server, 0x999, 0x2080_852f, 844),
+        status::OBJECT_NOT_FOUND
+    );
+    // the R580 ABI still asks the classes (here: AnyClass's NOT_SUPPORTED), at the 580 size
+    server.set_client_abi(super::client::ClientAbi::R580);
+    let mut params = [0u8; 776];
+    assert_eq!(
+        server.control(
+            &CALLER,
+            &legacy(root, 0x101, 0x2080_852f, 776),
+            &mut params,
+            &EMPTY,
+            &mut objects,
+            &mut UserWrites::default(),
+        ),
+        status::NOT_SUPPORTED
     );
 }
 

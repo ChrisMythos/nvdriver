@@ -15,7 +15,7 @@ use crate::resources::{self, ResourceDescriptor};
 use crate::rmapi::client::{self, ShareList, SystemView, UserWrites};
 use crate::rmapi::control_table::{ControlMethod, ANCESTORS, METHODS};
 use crate::rmapi::slab::{DefaultAlloc, DynVec, RmAlloc, Slab};
-use crate::rmapi::{escape, status};
+use crate::rmapi::{escape, r620, status};
 use nv_rs_abi::NvStatus;
 
 /// `_nv054244rm` passes this base to `_nv056365rm` (serverSetClientHandleBase).
@@ -239,27 +239,12 @@ pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
     METHODS.iter().find(|method| method.id == cmd)
 }
 
+/// Non-legacy controls whose parameter structure grew between 580 and 620 (the GSS-legacy ones,
+/// command bit 15, are sized by nobody but GSP-RM: [`Server::control_plan`]).
 pub(crate) const fn r620_resized_control(cmd: u32) -> bool {
     matches!(
         cmd,
-        0x2080_012f
-            | 0x2081_0108
-            | 0x2080_0102
-            | 0x2080_121b
-            | 0x2080_019f
-            | 0x2080_3002
-            | 0x2080_852e
-            | 0x2080_8536
-            | 0x2080_853a
-            | 0x2080_853b
-            | 0x2080_a60b
-            | 0x2080_a610
-            | 0x2080_a612
-            | 0x2080_a613
-            | 0x2080_a616
-            | 0x2080_a618
-            | 0x2080_a61a
-            | 0x2080_a637
+        0x2080_012f | 0x2081_0108 | 0x2080_0102 | 0x2080_121b | 0x2080_019f | 0x2080_3002
     )
 }
 
@@ -1123,6 +1108,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
 
     /// The checks of `_rmapiRmControl` that precede the parameter copy.
     pub fn control_plan(&self, caller: &Caller, request: &Control) -> ControlPlan {
+        if self.client_abi == client::ClientAbi::R620 && r620::is_gss_legacy(request.cmd) {
+            return self.gss_legacy_plan(caller, request);
+        }
         if is_null_command(request.cmd) {
             return ControlPlan::Done(status::OK);
         }
@@ -1165,6 +1153,58 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         ControlPlan::Copy(request.params_size as usize)
     }
 
+    /// `RmGssLegacyRpcCmd` (interface/deprecated/rmapi_gss_legacy_control.c:39-184, 620.73.04),
+    /// which `_nv04ControlWithSecInfo` reaches for every command with bit 15 set before any
+    /// other check (entry_points.c:497-504, rmapi_deprecated_control.c:114-122): privilege, the
+    /// pointer/size pair, the copy limit, then the client. No export table and no size table:
+    /// GSP-RM validates the block. A block one RPC cannot carry is refused with NOT_SUPPORTED
+    /// before the copy (`r620::MAX_FLAT_PARAMS`; stock sends continuation records).
+    fn gss_legacy_plan(&self, caller: &Caller, request: &Control) -> ControlPlan {
+        if r620::is_gss_legacy_privileged(request.cmd) && !caller.admin {
+            return ControlPlan::Done(status::INSUFFICIENT_PERMISSIONS);
+        }
+        if (request.params_size != 0) != request.pointer_nonnull
+            || request.params_size > r620::gss_legacy_max_params(request.cmd)
+        {
+            return ControlPlan::Done(status::INVALID_ARGUMENT);
+        }
+        // `serverGetClientUnderLock` (:117-118); nvdriver also keeps clients to their own file.
+        let Some(slot) = self.client_slot(request.client) else {
+            return ControlPlan::Done(status::INVALID_CLIENT);
+        };
+        if self.clients[slot].is_some_and(|client| client.owner != caller.owner) {
+            return ControlPlan::Done(status::INVALID_CLIENT);
+        }
+        if request.params_size as usize > r620::MAX_FLAT_PARAMS {
+            return ControlPlan::Done(status::NOT_SUPPORTED);
+        }
+        ControlPlan::Copy(request.params_size as usize)
+    }
+
+    /// `gpuGetByRef` (gpu/gpu_rmapi.c:144-199): the object is a device or subdevice, or has one
+    /// above it; otherwise `refFindAncestorOfType` fails with OBJECT_NOT_FOUND
+    /// (resserv/src/rs_resource.c:494-519).
+    fn has_gpu(&self, object: &ObjectRef) -> bool {
+        let mut current = *object;
+        // The handle tree is client -> device -> subdevice -> ...; a few levels at most.
+        for _ in 0..16 {
+            if matches!(
+                current.class,
+                crate::rmapi::gpu::CLASS_DEVICE | crate::rmapi::gpu::CLASS_SUBDEVICE
+            ) {
+                return true;
+            }
+            if current.parent == 0 || current.handle == current.client {
+                return false;
+            }
+            match self.object(current.client, current.parent) {
+                Some(parent) => current = parent,
+                None => return false,
+            }
+        }
+        false
+    }
+
     /// `NV_ESC_RM_CONTROL`. `params` holds the bytes [`Self::control_plan`] asked for.
     /// `writes` receives the string copies of 0x101, to be performed by the adapter.
     pub fn control<O: Objects, S: SystemView>(
@@ -1197,6 +1237,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         if self.invalidated(request.client, request.object) {
             return status::RESOURCE_LOST;
+        }
+        if self.client_abi == client::ClientAbi::R620 && r620::is_gss_legacy(request.cmd) {
+            // CPU-RM never answers these: the forwarder sends them to GSP-RM on their device or
+            // subdevice (`r620::control_route`), as `RmGssLegacyRpcCmd` does (:120-154).
+            return if self.has_gpu(&object) {
+                status::NOT_SUPPORTED
+            } else {
+                status::OBJECT_NOT_FOUND
+            };
         }
         let synth;
         let method = if let Some(method) = object_method(object.internal_class, request.cmd) {
