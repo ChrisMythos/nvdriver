@@ -734,8 +734,11 @@ fn r620_object_sequence_over_the_linked_queues() {
     );
     // context share: ASYNC, the first free VEID
     let (veid, field) = choose_subctx(0, MAX_SUBCONTEXTS, SUBCTX_ASYNC, 0).unwrap();
+    let mut share_request = [0u8; 12];
+    put(&mut share_request, CTXSHARE_FLAGS_OFFSET, SUBCTX_ASYNC);
     let mut share = [0u8; CTXSHARE_ALLOC_PARAMS_620];
-    encode_ctxshare_alloc_620(&mut share, &[0u8; 12], field).unwrap();
+    encode_ctxshare_alloc_620(&mut share, &share_request, field).unwrap();
+    assert_eq!(rd(&share, CTXSHARE_FLAGS_OFFSET), SUBCTX_ASYNC);
     send(
         &mut host,
         func::GSP_RM_ALLOC,
