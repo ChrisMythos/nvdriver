@@ -21,7 +21,7 @@
 //! (`Environment::abi`, the module parameter `rm_api`): with `ClientAbi::R620` the handlers
 //! follow the 620.73.04 source where it differs from 580.178.04 (`UVM_FREE`,
 //! `UVM_UNREGISTER_CHANNEL`, the `UVM_INITIALIZE` flag mask, the PLC check of
-//! `UVM_MAP_EXTERNAL_ALLOCATION`, the DMA-BUF commands).
+//! `UVM_MAP_EXTERNAL_ALLOCATION`, `UVM_QUERY_RESIDENCY`, the DMA-BUF commands).
 use super::gpu_ops::Unavailable;
 use super::ioctl::{self, errno, get32, get64, put32, put64, uuid, ClientAbi, MappingAttributes};
 use super::status;
@@ -319,6 +319,27 @@ pub trait Backend {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable>;
+    /// `UVM_QUERY_RESIDENCY`: the allocations and the copies of the `count` entries of
+    /// `pageAddresses` (`u64`) and `pageStatus` (`s32`, the caller's `move_pages()` results)
+    /// at `page_addresses` and `page_status` (620.73.04 `uvm_va_range.c:1176-1212`), which the
+    /// module makes before it looks at the VA space. `NV_ERR_NO_MEMORY` when an allocation
+    /// failed, `NV_ERR_INVALID_ARGUMENT` when a copy faulted; after `NV_OK`,
+    /// [`Backend::residency_sample`] reads the copies. User memory is the adapter's to copy.
+    fn residency_samples(
+        &mut self,
+        page_addresses: u64,
+        page_status: u64,
+        count: u64,
+    ) -> Result<NvStatus, Unavailable>;
+    /// Entry `index` of the copies: `(pageAddresses[index], pageStatus[index])`.
+    fn residency_sample(&mut self, index: u64) -> Result<(u64, i32), Unavailable>;
+    /// `nr_node_ids`, the size of `UVM_QUERY_RESIDENCY`'s NUMA node histogram.
+    fn numa_node_count(&mut self) -> u32;
+    /// Where the page of a managed range at `address` resides
+    /// (`query_residency_va_block_page`, `uvm_va_range.c:941-985`): `Some(node)` when it is
+    /// resident on the CPU with physical backing, `node` being its NUMA node, `None` when it
+    /// has no backing. Managed memory of this module is system memory: no GPU holds it.
+    fn managed_page_cpu_node(&mut self, address: u64) -> Result<Option<i32>, Unavailable>;
 }
 
 /// `uvm_read_duplication_policy_t` (`uvm_va_policy.h:36-42`).
@@ -488,6 +509,32 @@ fn range_invalid(base: u64, length: u64, alignment: u64) -> bool {
         || base == 0
         || length == 0
         || base.wrapping_add(length) < base
+}
+
+/// `NUMA_NO_NODE`.
+const NUMA_NO_NODE: i32 = -1;
+
+/// The two ways `uvm_api_query_residency` samples a range (620.73.04
+/// `uvm_va_range.c:1226-1302`).
+#[derive(Clone, Copy)]
+enum ResidencySampling {
+    /// `isManagedMemory`: every `stride`th address of `[base, end)`
+    /// (`query_residency_managed`).
+    Managed { base: u64, end: u64, stride: u64 },
+    /// The first `count` `move_pages()` results and, when `query_failed`, the pages it did
+    /// not find, looked up in the VA space (`query_residency_single_page`).
+    MovePages { count: u32, query_failed: bool },
+}
+
+/// The range or the gap between ranges the last `uvm_va_range_find` of a residency walk
+/// met: a walk in address order looks each one up once.
+#[derive(Clone, Copy, Default)]
+struct RangeCursor {
+    valid: bool,
+    first: u64,
+    /// Inclusive.
+    last: u64,
+    managed: bool,
 }
 
 /// `uvm_gpu_can_address` on x86-64.
@@ -1273,6 +1320,219 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             _ => status::INVALID_ADDRESS,
         }
+    }
+
+    /// `uvm_api_query_residency` (620.73.04 `uvm_va_range.c:1148-1376`). This module has no
+    /// ATS (`g_uvm_global.ats.supported` is false), so no NUMA node is a GPU's
+    /// (`uvm_va_space_find_gpu_with_memory_node_id`, `uvm_va_space.h:805-819`), and its
+    /// managed memory is system memory: every page the query counts is the CPU's. The reply
+    /// is the CPU UUID with the NUMA node most of those pages are on (`NUMA_NO_NODE` when none
+    /// is below `nr_node_ids`), or the zero UUID with `NUMA_NO_NODE` when no page is resident.
+    /// `residency` and `resident_nid` are written on success only.
+    #[inline(never)]
+    fn query_residency(
+        &self,
+        backend: &mut impl Backend,
+        block: &mut [u8],
+    ) -> Result<NvStatus, Unavailable> {
+        let (base, length, stride) = (get64(block, 0), get64(block, 8), get64(block, 0x10));
+        // NvBool, compared as the caller passed it.
+        let is_managed = block[0x18];
+        let count = get64(block, 0x20);
+        // uvm_api_range_invalid, then the sampling parameters (uvm_va_range.c:1163-1174).
+        if range_invalid(base, length, PAGE_SIZE) {
+            return Ok(status::INVALID_ADDRESS);
+        }
+        if stride == 0 || !stride.is_multiple_of(PAGE_SIZE) || count == 0 {
+            return Ok(status::INVALID_ARGUMENT);
+        }
+        let copied = backend.residency_samples(get64(block, 0x28), get64(block, 0x30), count)?;
+        if copied != status::OK {
+            return Ok(copied);
+        }
+        let last = base + (length - 1);
+        let homogeneous = self.residency_range_homogeneous(base, last, is_managed);
+        if homogeneous != status::OK {
+            return Ok(homogeneous);
+        }
+        let sampling = if is_managed != 0 {
+            ResidencySampling::Managed {
+                base,
+                end: base + length,
+                // query_residency_managed takes it as NvU32 sampling_stride (uvm_va_range.c:1063).
+                stride: u64::from(stride as u32),
+            }
+        } else {
+            // NvU32 total_samples = params->numSamples (uvm_va_range.c:1241).
+            let count = count as u32;
+            let mut cpu_pages = 0u32;
+            for index in 0..count {
+                if backend.residency_sample(u64::from(index))?.1 >= 0 {
+                    cpu_pages += 1;
+                }
+            }
+            // With more than half of the samples on the CPU the pages move_pages() did not
+            // find are not looked up (uvm_va_range.c:1274-1279).
+            ResidencySampling::MovePages {
+                count,
+                query_failed: cpu_pages <= count / 2,
+            }
+        };
+        // The CPU's page count and the node below nr_node_ids most of them are on, the lowest
+        // on a tie (uvm_va_range.c:1303-1346): one walk per counted node, in node order.
+        let nodes = backend.numa_node_count();
+        let mut cpu_pages: u32;
+        let (mut best_node, mut best_pages) = (NUMA_NO_NODE, 0u32);
+        let mut above = i64::from(NUMA_NO_NODE);
+        loop {
+            let (mut pages, mut node, mut node_pages) = (0u32, None::<i32>, 0u32);
+            self.residency_walk(backend, sampling, &mut |page_node: i32| {
+                pages = pages.wrapping_add(1);
+                if page_node < 0 || page_node as u32 >= nodes || i64::from(page_node) <= above {
+                    return;
+                }
+                match node {
+                    Some(lowest) if page_node > lowest => {}
+                    Some(lowest) if page_node == lowest => node_pages = node_pages.wrapping_add(1),
+                    _ => (node, node_pages) = (Some(page_node), 1),
+                }
+            })?;
+            cpu_pages = pages;
+            let Some(node) = node else {
+                break;
+            };
+            if node_pages > best_pages {
+                (best_node, best_pages) = (node, node_pages);
+            }
+            above = i64::from(node);
+        }
+        // No processor has a page: the zero UUID (uvm_va_range.c:1320-1326).
+        let (residency, node) = if cpu_pages == 0 {
+            ([0; 16], NUMA_NO_NODE)
+        } else {
+            (CPU_UUID, best_node)
+        };
+        block[0x38..0x48].copy_from_slice(&residency);
+        put32(block, 0x48, node as u32);
+        Ok(status::OK)
+    }
+
+    /// `query_residency_validate_range_homogeneity` (620.73.04 `uvm_va_range.c:1106-1145`):
+    /// the contiguous ranges from the first one in `[base, last]` must all be managed or all
+    /// not, as `is_managed` says, and cover `[base, last]`; no range at all suits
+    /// non-managed memory only.
+    fn residency_range_homogeneous(&self, base: u64, last: u64, is_managed: u8) -> NvStatus {
+        let first = self.first_in(base, last);
+        let (mut range, mut final_range) = (first, None);
+        while let Some(current) = range {
+            if u8::from(matches!(current.kind, RangeKind::Managed { .. })) != is_managed {
+                return status::INVALID_ADDRESS;
+            }
+            final_range = Some(current);
+            // uvm_va_space_iter_next_contig: the range right after it, if it starts by `last`.
+            range = current
+                .end
+                .checked_add(1)
+                .filter(|next| *next <= last)
+                .and_then(|next| self.find(next))
+                .and_then(|index| self.ranges[index]);
+        }
+        match (first, final_range) {
+            (Some(first), Some(final_range)) if first.start <= base && final_range.end >= last => {
+                status::OK
+            }
+            (None, _) if is_managed == 0 => status::OK,
+            _ => status::INVALID_ADDRESS,
+        }
+    }
+
+    /// Calls `visit(node)` once for every page `uvm_api_query_residency` counts for the CPU:
+    /// `node` is the NUMA node of a managed page or the node a `move_pages()` result names.
+    fn residency_walk(
+        &self,
+        backend: &mut impl Backend,
+        sampling: ResidencySampling,
+        visit: &mut impl FnMut(i32),
+    ) -> Result<(), Unavailable> {
+        let mut cursor = RangeCursor::default();
+        match sampling {
+            ResidencySampling::Managed { base, end, stride } => {
+                // query_residency_managed (uvm_va_range.c:1059-1101). Two strides end the walk
+                // where the module's loop does not: one whose low 32 bits are zero (the module
+                // samples `base` forever and never returns; `base` is sampled once here) and
+                // one that wraps the address space (the module's sum wraps below `base`).
+                let mut address = base;
+                while address < end {
+                    self.residency_managed_page(backend, &mut cursor, address, visit)?;
+                    let Some(next) = address.checked_add(stride).filter(|_| stride != 0) else {
+                        break;
+                    };
+                    address = next;
+                }
+            }
+            ResidencySampling::MovePages {
+                count,
+                query_failed,
+            } => {
+                // A node move_pages() found the page on is the CPU's (uvm_va_range.c:1250-1272).
+                for index in 0..count {
+                    let node = backend.residency_sample(u64::from(index))?.1;
+                    if node >= 0 {
+                        visit(node);
+                    }
+                }
+                if query_failed {
+                    // query_residency_single_page (uvm_va_range.c:1015-1056): the page of a
+                    // managed range; this module has no HMM blocks, and other ranges are skipped.
+                    for index in 0..count {
+                        let (address, node) = backend.residency_sample(u64::from(index))?;
+                        if node < 0 {
+                            self.residency_managed_page(backend, &mut cursor, address, visit)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `query_residency_va_block_page` for `address` when a managed range holds it.
+    fn residency_managed_page(
+        &self,
+        backend: &mut impl Backend,
+        cursor: &mut RangeCursor,
+        address: u64,
+        visit: &mut impl FnMut(i32),
+    ) -> Result<(), Unavailable> {
+        if !(cursor.valid && cursor.first <= address && address <= cursor.last) {
+            // uvm_va_range_find, keeping the range or the gap it found.
+            let mut found = RangeCursor {
+                valid: true,
+                first: 0,
+                last: u64::MAX,
+                managed: false,
+            };
+            for range in self.ranges.iter().flatten() {
+                if range.start <= address && address <= range.end {
+                    found.first = range.start;
+                    found.last = range.end;
+                    found.managed = matches!(range.kind, RangeKind::Managed { .. });
+                    break;
+                }
+                if range.end < address {
+                    found.first = found.first.max(range.end + 1);
+                } else {
+                    found.last = found.last.min(range.start - 1);
+                }
+            }
+            *cursor = found;
+        }
+        if cursor.managed {
+            if let Some(node) = backend.managed_page_cpu_node(address)? {
+                visit(node);
+            }
+        }
+        Ok(())
     }
 
     /// `uvm_api_map_dynamic_parallelism_region` -> `uvm_map_sked_reflected_range`.
@@ -2809,6 +3069,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 status::NOT_SUPPORTED
             }
             ioctl::UVM_VALIDATE_VA_RANGE => self.validate_va_range(block),
+            // 620.73.04 only: ROUTES_620 is the one table that routes it.
+            ioctl::UVM_QUERY_RESIDENCY => self.query_residency(backend, block)?,
             ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION => {
                 self.map_sked_reflected(environment, backend, block)?
             }

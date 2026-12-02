@@ -36,6 +36,13 @@ struct Mock {
     next_token: u64,
     /// Resources `retain_channel` reports, by channel object handle.
     channels: Vec<(u32, Option<u32>, Vec<ChannelResource>)>,
+    /// UVM_QUERY_RESIDENCY: the user's (pageAddresses, pageStatus) entries; the status of
+    /// copying them (`None`: NV_OK, or INVALID_ARGUMENT, a fault, past the entries there are);
+    /// nr_node_ids (`None`: 1); the populated managed pages as (first, last address, node).
+    samples: Vec<(u64, i32)>,
+    samples_status: Option<NvStatus>,
+    numa_nodes: Option<u32>,
+    managed_pages: Vec<(u64, u64, i32)>,
 }
 
 impl Mock {
@@ -271,6 +278,37 @@ impl Backend for Mock {
         self.log
             .push(format!("unmap_sked {token:x} {base:x} {length:x}"));
         Ok(())
+    }
+    fn residency_samples(
+        &mut self,
+        page_addresses: u64,
+        page_status: u64,
+        count: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        self.log.push(format!(
+            "residency_samples {page_addresses:x} {page_status:x} {count}"
+        ));
+        Ok(match self.samples_status {
+            Some(result) => result,
+            None if count > self.samples.len() as u64 => status::INVALID_ARGUMENT,
+            None => status::OK,
+        })
+    }
+    fn residency_sample(&mut self, index: u64) -> Result<(u64, i32), Unavailable> {
+        self.samples
+            .get(index as usize)
+            .copied()
+            .ok_or(Unavailable("sample past the copied entries"))
+    }
+    fn numa_node_count(&mut self) -> u32 {
+        self.numa_nodes.unwrap_or(1)
+    }
+    fn managed_page_cpu_node(&mut self, address: u64) -> Result<Option<i32>, Unavailable> {
+        Ok(self
+            .managed_pages
+            .iter()
+            .find(|(first, last, _)| *first <= address && address <= *last)
+            .map(|page| page.2))
     }
 }
 
@@ -3669,6 +3707,308 @@ fn dma_buf_and_removed_commands_620() {
             "{command:#x}"
         );
     }
+}
+
+/// One UVM_QUERY_RESIDENCY request (620.73.04 `uvm_ioctl.h:939-956`: base 0, length 8,
+/// samplingStride 0x10, isManagedMemory 0x18, numSamples 0x20, pageAddresses 0x28,
+/// pageStatus 0x30, residency 0x38, resident_nid 0x48, rmStatus 0x4c; offsets compiled from
+/// those headers). The outputs start as 0xee bytes, so what the handler leaves alone shows.
+/// Returns rmStatus, residency and resident_nid.
+fn query_residency(
+    file: &mut TestFile,
+    mock: &mut Mock,
+    (base, length, stride): (u64, u64, u64),
+    is_managed: u8,
+    samples: u64,
+) -> (u32, [u8; 16], i32) {
+    let (result, block) = call_in(
+        &ENV_620,
+        file,
+        mock,
+        ioctl::UVM_QUERY_RESIDENCY,
+        &[
+            (0, &base.to_le_bytes()),
+            (8, &length.to_le_bytes()),
+            (0x10, &stride.to_le_bytes()),
+            (0x18, &[is_managed]),
+            (0x20, &samples.to_le_bytes()),
+            (0x28, &0x7f00_0000_0000u64.to_le_bytes()),
+            (0x30, &0x7f00_0010_0000u64.to_le_bytes()),
+            (0x38, &[0xee; 16]),
+            (0x48, &[0xee; 4]),
+        ],
+    );
+    let residency = block[0x38..0x48].try_into().unwrap();
+    (result, residency, ioctl::get32(&block, 0x48) as i32)
+}
+
+const UNTOUCHED: ([u8; 16], i32) = ([0xee; 16], 0xeeee_eeee_u32 as i32);
+const NONE_RESIDENT: ([u8; 16], i32) = ([0; 16], -1);
+
+/// `ready_620` with a managed range [1 MiB, 3 MiB) (mmap) and an external range right
+/// after it, [3 MiB, 5 MiB).
+fn ready_620_with_ranges() -> (TestFile, Mock) {
+    let (mut file, mut mock) = ready_620();
+    let vma = Vma {
+        start: 0x10_0000,
+        end: 0x30_0000,
+        offset: 0x10_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV_620, &mut mock, &vma), Ok(0));
+    let external = [
+        (0, &0x30_0000u64.to_le_bytes()[..]),
+        (8, &0x20_0000u64.to_le_bytes()[..]),
+    ];
+    assert_eq!(
+        call_in(
+            &ENV_620,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &external
+        )
+        .0,
+        0
+    );
+    mock.taken();
+    (file, mock)
+}
+
+#[test]
+fn query_residency_620_checks_its_parameters_in_the_module_order() {
+    // The init check (UVM_ROUTE_CMD_STACK_INIT_CHECK, uvm.c:1060).
+    let mut mock = Mock::default();
+    let mut fresh = TestFile::open();
+    let (result, residency, node) =
+        query_residency(&mut fresh, &mut mock, (0x10_0000, 0x1000, 0x1000), 0, 1);
+    assert_eq!(
+        (result, (residency, node)),
+        (status::ILLEGAL_ACTION.0, UNTOUCHED)
+    );
+    let (mut file, mut mock) = ready_620_with_ranges();
+    let mut check = |range: (u64, u64, u64), samples: u64, expected: u32| {
+        let (result, residency, node) = query_residency(&mut file, &mut mock, range, 1, samples);
+        assert_eq!(
+            (result, (residency, node)),
+            (expected, UNTOUCHED),
+            "{range:x?}"
+        );
+    };
+    // uvm_api_range_invalid (uvm_va_range.c:1163-1165): page-aligned, non-empty, no wrap.
+    check((0, 0x1000, 0x1000), 1, ADDRESS);
+    check((0x10_0800, 0x1000, 0x1000), 1, ADDRESS);
+    check((0x10_0000, 0x800, 0x1000), 1, ADDRESS);
+    check((0x10_0000, 0, 0x1000), 1, ADDRESS);
+    check((0xffff_ffff_ffff_f000, 0x2000, 0x1000), 1, ADDRESS);
+    // Then the stride (zero, not page-aligned) and numSamples (uvm_va_range.c:1167-1174): the
+    // 0x50-byte request with samplingStride 0 is answered through rmStatus, not -EOPNOTSUPP.
+    check((0x10_0000, 0x1000, 0), 1, ARGUMENT);
+    check((0x10_0000, 0x1000, 0x800), 1, ARGUMENT);
+    check((0x10_0000, 0x1000, 0x1000), 0, ARGUMENT);
+    // An address error comes before a stride error.
+    check((0, 0x1000, 0), 0, ADDRESS);
+    // Nothing was copied for any of them.
+    assert!(mock.taken().is_empty());
+    // The copies come next (uvm_va_range.c:1176-1212): a failed allocation, a fault. Both
+    // come before the homogeneity check: [1 MiB, 5 MiB) mixes managed and external memory.
+    mock.samples_status = Some(status::NO_MEMORY);
+    let (result, ..) = query_residency(&mut file, &mut mock, (0x10_0000, 0x40_0000, 0x1000), 1, 4);
+    assert_eq!(result, status::NO_MEMORY.0);
+    assert_eq!(
+        mock.taken(),
+        ["residency_samples 7f0000000000 7f0000100000 4"]
+    );
+    mock.samples_status = None;
+    let (result, residency, node) =
+        query_residency(&mut file, &mut mock, (0x10_0000, 0x40_0000, 0x1000), 1, 4);
+    assert_eq!((result, (residency, node)), (ARGUMENT, UNTOUCHED));
+    mock.samples = vec![(0, -14); 4];
+    let (result, residency, node) =
+        query_residency(&mut file, &mut mock, (0x10_0000, 0x40_0000, 0x1000), 1, 4);
+    assert_eq!((result, (residency, node)), (ADDRESS, UNTOUCHED));
+}
+
+#[test]
+fn query_residency_620_needs_one_kind_of_memory_over_the_whole_range() {
+    // query_residency_validate_range_homogeneity (uvm_va_range.c:1106-1145).
+    let (mut file, mut mock) = ready_620_with_ranges();
+    mock.samples = vec![(0x100_0000, -14)];
+    let mut check = |base: u64, length: u64, is_managed: u8, expected: u32| {
+        let (result, ..) =
+            query_residency(&mut file, &mut mock, (base, length, 0x1000), is_managed, 1);
+        assert_eq!(result, expected, "{base:x} {length:x} {is_managed}");
+    };
+    // Managed memory: the managed range, or part of it.
+    check(0x10_0000, 0x20_0000, 1, 0);
+    check(0x18_0000, 0x8000, 1, 0);
+    check(0x10_0000, 0x20_0000, 0, ADDRESS);
+    // Non-managed memory: the external range, or no range at all.
+    check(0x30_0000, 0x20_0000, 0, 0);
+    check(0x100_0000, 0x10_0000, 0, 0);
+    check(0x30_0000, 0x20_0000, 1, ADDRESS);
+    check(0x100_0000, 0x10_0000, 1, ADDRESS);
+    // Both kinds, a range starting after base, a range ending before the end.
+    check(0x10_0000, 0x40_0000, 1, ADDRESS);
+    check(0x10_0000, 0x40_0000, 0, ADDRESS);
+    check(0x8_0000, 0x10_0000, 1, ADDRESS);
+    check(0x20_0000, 0x40_0000, 0, ADDRESS);
+    check(0x40_0000, 0x20_0000, 0, ADDRESS);
+    // isManagedMemory is an NvBool compared as passed: 2 matches no range, and the empty
+    // case takes it as true.
+    check(0x10_0000, 0x20_0000, 2, ADDRESS);
+    check(0x100_0000, 0x10_0000, 2, ADDRESS);
+}
+
+#[test]
+fn query_residency_620_reports_the_cpu_and_its_busiest_node() {
+    let (mut file, mut mock) = ready_620_with_ranges();
+    let cpu = |node: i32| (CPU_UUID, node);
+    let mut run = |mock: &mut Mock, range: (u64, u64, u64), is_managed: u8, samples: u64| {
+        let (result, residency, node) =
+            query_residency(&mut file, mock, range, is_managed, samples);
+        assert_eq!(result, 0, "{range:x?}");
+        (residency, node)
+    };
+    // Managed memory (query_residency_managed): every stride-th page of the range; the
+    // copied samples are not read. Nothing populated: the zero UUID and NUMA_NO_NODE.
+    mock.samples = vec![(0x10_0000, 0)];
+    let managed = (0x10_0000, 0x20_0000, 0x1000);
+    assert_eq!(run(&mut mock, managed, 1, 1), NONE_RESIDENT);
+    // The first page on node 1, the rest on node 0.
+    mock.numa_nodes = Some(2);
+    mock.managed_pages = vec![(0x10_0000, 0x10_0fff, 1), (0x10_1000, 0x2f_ffff, 0)];
+    assert_eq!(run(&mut mock, managed, 1, 1), cpu(0));
+    // Ties go to the lowest node; a stride samples fewer pages.
+    assert_eq!(run(&mut mock, (0x10_0000, 0x2000, 0x1000), 1, 1), cpu(0));
+    mock.managed_pages = vec![(0x10_0000, 0x1f_ffff, 1), (0x20_0000, 0x2f_ffff, 0)];
+    assert_eq!(run(&mut mock, (0x10_0000, 0x18_0000, 0x1000), 1, 1), cpu(1));
+    assert_eq!(
+        run(&mut mock, (0x10_0000, 0x20_0000, 0x10_0000), 1, 1),
+        cpu(0)
+    );
+    assert_eq!(
+        run(&mut mock, (0x10_0000, 0x20_0000, 0x20_0000), 1, 1),
+        cpu(1)
+    );
+    // NvU32 sampling_stride (uvm_va_range.c:1063): 4 GiB + 4 KiB samples every page; 4 GiB
+    // would sample base forever in the module and samples it once here.
+    mock.managed_pages = vec![(0x10_0000, 0x10_0fff, 1), (0x10_1000, 0x2f_ffff, 0)];
+    assert_eq!(
+        run(&mut mock, (0x10_0000, 0x20_0000, 0x1_0000_1000), 1, 1),
+        cpu(0)
+    );
+    assert_eq!(
+        run(&mut mock, (0x10_0000, 0x20_0000, 0x1_0000_0000), 1, 1),
+        cpu(1)
+    );
+    // A page on a node at or past nr_node_ids counts for the CPU, but for no node.
+    mock.numa_nodes = Some(1);
+    mock.managed_pages = vec![(0x10_0000, 0x2f_ffff, 3)];
+    assert_eq!(run(&mut mock, managed, 1, 1), cpu(-1));
+    mock.numa_nodes = Some(2);
+
+    // Non-managed memory: the move_pages() results (STEP 1, uvm_va_range.c:1250-1272).
+    // No range at [16 MiB, 17 MiB); the failed pages here point into the managed range.
+    let plain = (0x100_0000, 0x10_0000, 0x1000);
+    mock.managed_pages = vec![(0x10_0000, 0x2f_ffff, 0)];
+    mock.samples = vec![
+        (0x100_0000, 1),
+        (0x100_1000, 1),
+        (0x100_2000, 0),
+        (0x10_0000, -14),
+    ];
+    // Three of four on the CPU (more than half): the failed page is not looked up.
+    assert_eq!(run(&mut mock, plain, 0, 4), cpu(1));
+    // One of four: the three failed pages are looked up (STEP 2), two in the managed range
+    // (node 0), one in no range (no HMM here).
+    mock.samples = vec![
+        (0x100_0000, 1),
+        (0x10_0000, -14),
+        (0x10_1000, -2),
+        (0x200_0000, -14),
+    ];
+    assert_eq!(run(&mut mock, plain, 0, 4), cpu(0));
+    // A failed page of the external range is skipped.
+    mock.samples = vec![(0x30_0000, -14), (0x31_0000, -14)];
+    assert_eq!(run(&mut mock, plain, 0, 2), NONE_RESIDENT);
+    // Exactly half on the CPU still looks the others up.
+    mock.samples = vec![
+        (0x100_0000, 1),
+        (0x10_0000, -14),
+        (0x10_1000, -14),
+        (0x100_3000, 1),
+    ];
+    assert_eq!(run(&mut mock, plain, 0, 4), cpu(0));
+    // A node past nr_node_ids counts for the CPU only.
+    mock.samples = vec![(0x100_0000, 7)];
+    assert_eq!(run(&mut mock, plain, 0, 1), cpu(-1));
+    // NvU32 total_samples (uvm_va_range.c:1241): 2^32 + 1 samples are one.
+    mock.samples_status = Some(status::OK);
+    mock.samples = vec![(0x100_0000, 1)];
+    assert_eq!(run(&mut mock, plain, 0, 0x1_0000_0001), cpu(1));
+    assert_eq!(run(&mut mock, plain, 0, 0x1_0000_0000), NONE_RESIDENT);
+}
+
+#[test]
+fn query_residency_620_answers_alike_on_the_kernel_file() {
+    let (mut file, mut mock) = ready_620_with_ranges();
+    let mut kernel = KernelFile::<64, 40>::new();
+    let mut kernel_mock = Mock::default();
+    let mut block = [0u8; 0x10];
+    assert_eq!(
+        kernel.ioctl(
+            &ENV_620,
+            &mut kernel_mock,
+            ioctl::UVM_INITIALIZE,
+            &mut block,
+            false,
+            None
+        ),
+        Ok(0)
+    );
+    let vma = Vma {
+        start: 0x10_0000,
+        end: 0x30_0000,
+        offset: 0x10_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(kernel.mmap(&ENV_620, &mut kernel_mock, &vma), Ok(0));
+    for mock in [&mut mock, &mut kernel_mock] {
+        mock.numa_nodes = Some(2);
+        mock.samples = vec![(0, -14)];
+        mock.managed_pages = vec![(0x10_0000, 0x18_ffff, 1), (0x19_0000, 0x2f_ffff, 0)];
+    }
+    let (result, residency, node) =
+        query_residency(&mut file, &mut mock, (0x10_0000, 0x10_0000, 0x1000), 1, 1);
+    let mut block = [0u8; 0x50];
+    put64(&mut block, 0, 0x10_0000);
+    put64(&mut block, 8, 0x10_0000);
+    put64(&mut block, 0x10, 0x1000);
+    block[0x18] = 1;
+    put64(&mut block, 0x20, 1);
+    assert_eq!(
+        kernel.ioctl(
+            &ENV_620,
+            &mut kernel_mock,
+            ioctl::UVM_QUERY_RESIDENCY,
+            &mut block,
+            false,
+            None
+        ),
+        Ok(0)
+    );
+    assert_eq!((result, residency, node), (0, CPU_UUID, 1));
+    assert_eq!(
+        (
+            ioctl::get32(&block, 0x4c),
+            &block[0x38..0x48],
+            ioctl::get32(&block, 0x48) as i32
+        ),
+        (0, &CPU_UUID[..], 1)
+    );
 }
 
 /// The UVM part of libcuda 620.73.04's `cuda-probe` run on the stock driver (RTX 4090,

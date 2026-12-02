@@ -26,6 +26,18 @@
 #include "uvm_node.h"
 
 #define NV_RS_UVM_MM_INITIALIZE 0x4b
+/* 620.73.04 only (uvm_ioctl.h:939-956): sizeof(UVM_QUERY_RESIDENCY_PARAMS) 0x50, numSamples at 0x20,
+ * pageAddresses at 0x28, pageStatus at 0x30. */
+#define NV_RS_UVM_QUERY_RESIDENCY 0x51
+#define NV_RS_UVM_QUERY_RESIDENCY_SIZE 0x50
+
+/* UVM_QUERY_RESIDENCY's sample arrays (ResidencySamples in src/nvidia/kernel/uvm_node.rs). */
+struct nv_rs_uvm_residency_samples {
+    u64 *addresses;
+    s32 *status;
+    u64 count;
+    u32 result; /* 0 copied, 1 an allocation failed, 2 a copy faulted */
+};
 
 extern size_t nv_rs_uvm_file_size(void);
 extern size_t nv_rs_uvm_file_align(void);
@@ -34,7 +46,8 @@ extern int nv_rs_uvm_set_client_abi(u32 rm_api);
 extern int nv_rs_uvm_route_size(u32 command, size_t *size);
 extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
 extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length,
-                                bool mm_same, void *mm_other);
+                                bool mm_same, void *mm_other,
+                                const struct nv_rs_uvm_residency_samples *residency);
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
                                u64 offset, bool shared_rw, bool same_mm);
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
@@ -80,6 +93,8 @@ void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
+int nv_rs_uvm_page_nid(void *cpu_ptr);
+unsigned int nv_rs_uvm_nr_node_ids(void);
 
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 {
@@ -389,6 +404,18 @@ void nv_rs_uvm_kvfree(void *ptr)
     kvfree(ptr);
 }
 
+/* UVM_QUERY_RESIDENCY's NUMA histogram (620.73.04 uvm_va_range.c:925-985, 1182-1187): the node of a page
+ * nv_rs_uvm_alloc_pt_page returned, and nr_node_ids. */
+int nv_rs_uvm_page_nid(void *cpu_ptr)
+{
+    return cpu_ptr ? page_to_nid(virt_to_page(cpu_ptr)) : NUMA_NO_NODE;
+}
+
+unsigned int nv_rs_uvm_nr_node_ids(void)
+{
+    return nr_node_ids;
+}
+
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out)
 {
     struct page *p;
@@ -472,9 +499,33 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     return 0;
 }
 
+/* UVM_QUERY_RESIDENCY copies numSamples entries of pageAddresses (u64) and pageStatus (s32) in before it looks at the
+ * VA space (620.73.04 uvm_va_range.c:1176-1212). They are copied here, before the locks: a fault on user memory takes
+ * mmap_lock, which .mmap holds when it takes nv_rs_uvm_lock. Rust checks the parameters first, as the module does,
+ * then answers a failed allocation with NV_ERR_NO_MEMORY and a failed copy with NV_ERR_INVALID_ARGUMENT. */
+static void nv_rs_uvm_residency_copy_in(const u8 *params, struct nv_rs_uvm_residency_samples *samples)
+{
+    u64 addresses, status;
+
+    memcpy(&samples->count, params + 0x20, sizeof(samples->count));
+    memcpy(&addresses, params + 0x28, sizeof(addresses));
+    memcpy(&status, params + 0x30, sizeof(status));
+    if (samples->count == 0)
+        return;
+    samples->addresses = kvmalloc_array(samples->count, sizeof(*samples->addresses), GFP_KERNEL | __GFP_NOWARN);
+    samples->status = kvmalloc_array(samples->count, sizeof(*samples->status), GFP_KERNEL | __GFP_NOWARN);
+    if (!samples->addresses || !samples->status)
+        samples->result = 1;
+    else if (copy_from_user(samples->addresses, u64_to_user_ptr(addresses),
+                            samples->count * sizeof(*samples->addresses)) ||
+             copy_from_user(samples->status, u64_to_user_ptr(status), samples->count * sizeof(*samples->status)))
+        samples->result = 2;
+}
+
 static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
+    struct nv_rs_uvm_residency_samples residency = { 0 };
     struct file *target_file = NULL;
     void *mm_other = NULL;
     bool mm_same = false;
@@ -506,15 +557,21 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                 mm_other = other->state;
         }
     }
+    /* Only the 620 interface routes it (the 580 one answers -ENOSYS above). */
+    if (cmd == NV_RS_UVM_QUERY_RESIDENCY && size == NV_RS_UVM_QUERY_RESIDENCY_SIZE)
+        nv_rs_uvm_residency_copy_in(buf, &residency);
     nv_rs_rmapi_node_lock();
     if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
         nv_rs_rmapi_node_unlock();
         if (target_file)
             fput(target_file);
+        kvfree(residency.addresses);
+        kvfree(residency.status);
         kvfree(buf);
         return -ERESTARTSYS;
     }
-    rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other);
+    rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
+                              cmd == NV_RS_UVM_QUERY_RESIDENCY ? &residency : NULL);
     if (nv_rs_runtime_engines()) {
         size_t status_off = 0;
         u32 rm_st = 0;
@@ -534,6 +591,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     nv_rs_rmapi_node_unlock();
     if (target_file)
         fput(target_file);
+    kvfree(residency.addresses);
+    kvfree(residency.status);
     if (rc == 0 && size && copy_to_user((void __user *)arg, buf, size))
         rc = -EFAULT;
     kvfree(buf);

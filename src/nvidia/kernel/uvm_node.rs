@@ -36,6 +36,8 @@ unsafe extern "C" {
     fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
+    fn nv_rs_uvm_page_nid(cpu_ptr: *mut c_void) -> i32;
+    fn nv_rs_uvm_nr_node_ids() -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
 }
 
@@ -661,6 +663,30 @@ impl SemaphorePoolTable {
 static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
 static mut CURRENT_MMAP_VMA: *mut c_void = ptr::null_mut();
 static mut CURRENT_UVM_FILE: usize = 0;
+
+/// `UVM_QUERY_RESIDENCY`'s `pageAddresses` and `pageStatus` arrays as `uvm_node.c` copied
+/// them in before it took the locks (`struct nv_rs_uvm_residency_samples`): a fault on user
+/// memory takes `mmap_lock`, which `.mmap` holds when it takes the UVM lock.
+#[repr(C)]
+pub struct ResidencySamples {
+    addresses: *const u64,
+    status: *const i32,
+    count: u64,
+    /// 0 copied, 1 an allocation failed, 2 a copy faulted.
+    result: u32,
+}
+
+/// The samples of the request being handled, null for every other command.
+static mut CURRENT_RESIDENCY: *const ResidencySamples = ptr::null();
+
+/// The samples `uvm_node.c` copied for this request.
+fn current_residency() -> Result<&'static ResidencySamples, Unavailable> {
+    let samples = unsafe { *ptr::addr_of!(CURRENT_RESIDENCY) };
+    if samples.is_null() {
+        return Err(Unavailable("UVM_QUERY_RESIDENCY samples were not copied in"));
+    }
+    Ok(unsafe { &*samples })
+}
 
 fn valid(file: *mut UvmFile) -> bool {
     !file.is_null() && (file as usize).is_multiple_of(mem::align_of::<UvmFile>())
@@ -1324,6 +1350,69 @@ impl Backend for KernelUvmBackend {
         }
         Ok(())
     }
+
+    fn residency_samples(
+        &mut self,
+        _page_addresses: u64,
+        _page_status: u64,
+        count: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        let samples = current_residency()?;
+        if samples.count != count {
+            return Err(Unavailable("UVM_QUERY_RESIDENCY samples copied for another count"));
+        }
+        Ok(match samples.result {
+            0 => status::OK,
+            1 => status::NO_MEMORY,
+            _ => status::INVALID_ARGUMENT,
+        })
+    }
+
+    fn residency_sample(&mut self, index: u64) -> Result<(u64, i32), Unavailable> {
+        let samples = current_residency()?;
+        if samples.result != 0
+            || index >= samples.count
+            || samples.addresses.is_null()
+            || samples.status.is_null()
+        {
+            return Err(Unavailable("UVM_QUERY_RESIDENCY sample that was not copied"));
+        }
+        // both arrays hold `count` entries
+        let index = index as usize;
+        Ok(unsafe {
+            (
+                ptr::read(samples.addresses.add(index)),
+                ptr::read(samples.status.add(index)),
+            )
+        })
+    }
+
+    fn numa_node_count(&mut self) -> u32 {
+        unsafe { nv_rs_uvm_nr_node_ids() }
+    }
+
+    /// The page `managed_map_cpu_gpu` allocated for `address` (system memory, allocated when the
+    /// range was mapped), on the node `page_to_nid` names.
+    fn managed_page_cpu_node(&mut self, address: u64) -> Result<Option<i32>, Unavailable> {
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+        let Some(range) = table.iter().find(|r| {
+            r.active
+                && r.owner == owner
+                && address >= r.base
+                && address - r.base < u64::from(r.pages) * PAGE_4K
+        }) else {
+            return Ok(None);
+        };
+        if range.cpu_pages.is_null() {
+            return Ok(None);
+        }
+        let cpu = unsafe { ptr::read(range.cpu_pages.add(((address - range.base) / PAGE_4K) as usize)) };
+        if cpu.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(unsafe { nv_rs_uvm_page_nid(cpu) }))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1652,7 +1741,8 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
 
 /// # Safety
 /// `file` was initialized; `block` holds `length` bytes; `mm_other` is either null or
-/// another initialized `UvmFile` distinct from `file`.
+/// another initialized `UvmFile` distinct from `file`; `residency` is null or, for
+/// `UVM_QUERY_RESIDENCY`, the sample arrays the adapter copied in, valid for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
     file: *mut UvmFile,
@@ -1661,6 +1751,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
     length: usize,
     mm_same: bool,
     mm_other: *mut UvmFile,
+    residency: *const ResidencySamples,
 ) -> i32 {
     unsafe {
         if !valid(file) || (block.is_null() && length != 0) {
@@ -1686,6 +1777,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         };
         let mut backend = KernelUvmBackend;
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+        *ptr::addr_of_mut!(CURRENT_RESIDENCY) = residency;
         let rc = match (&mut *file).ioctl(
             &environment(),
             &mut backend,
@@ -1697,6 +1789,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };
+        *ptr::addr_of_mut!(CURRENT_RESIDENCY) = ptr::null();
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         rc
     }
