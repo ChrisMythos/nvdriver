@@ -364,6 +364,23 @@ fn bar1(g: &mut Ga10xGpu, bar1_root: bool) {
         return;
     }
     let fb = g.mem.info.fb_length;
+    // nothing is read or written through a root that is not GSP-RM's video memory
+    let (root, heap_base, heap_limit) = (
+        g.mem.info.bar1_pde,
+        g.mem.info.heap_base,
+        g.mem.info.heap_limit,
+    );
+    if !client::bar1_root_usable(root, fb, heap_base, heap_limit) {
+        ga10x_gsp::error(
+            pci,
+            b"R620 BAR1: root not GSP-RM video memory, no window (root, FB, heap base, heap limit)\0",
+            root,
+            fb,
+            heap_base,
+            heap_limit,
+        );
+        return;
+    }
     let Some((bytes, pd0)) = client::bar1_identity_extent(g.mem.bar1_size, fb) else {
         ga10x_gsp::error(
             pci,

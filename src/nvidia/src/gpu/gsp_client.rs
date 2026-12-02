@@ -271,6 +271,26 @@ pub const fn bar1_identity_extent(bar1_size: u64, fb_length: u64) -> Option<(u64
     Some((bytes, bytes / PD0_SPAN))
 }
 
+/// The root level of an MMU version 2 tree: PD3, 4 entries of 8 bytes (VA bits 48:47).
+pub const MMU_V2_PD3_BYTES: u64 = 32;
+
+/// Whether GSP-RM's BAR1 root (`NVGMC_SC_BAR1_PDE_BASE`, kernel_gsp.c:9292) is what stock CPU-RM
+/// takes it for, checked before anything reads or writes through it. `kbusPatchBar1Pdb_GSPCLIENT`
+/// describes it as video memory holding the root level and makes it the BAR1 PDB
+/// (`memdescDescribe(pMemDesc, ADDR_FBMEM, bar1PdeBase, rootSize)`, kern_bus.c:794-797), which the
+/// instance block holds as address bits 31:12 (`NV_RAMIN_PAGE_DIR_BASE_LO`,
+/// pascal/gp100/dev_ram.h:49): 4 KiB aligned, its PD3 inside the framebuffer. It is GSP-RM's
+/// memory, so it does not overlap the heap CPU-RM manages (`[heap_base, heap_limit]`).
+pub const fn bar1_root_usable(root: u64, fb_length: u64, heap_base: u64, heap_limit: u64) -> bool {
+    if root & 0xfff != 0 {
+        return false;
+    }
+    let Some(end) = root.checked_add(MMU_V2_PD3_BYTES) else {
+        return false;
+    };
+    end <= fb_length && !(root <= heap_limit && end > heap_base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,5 +482,31 @@ mod tests {
         assert_eq!(bar1_identity_extent(256 << 20, 8 << 30), None);
         assert_eq!(bar1_identity_extent(32 << 30, 0), None);
         assert_eq!(bar1_identity_extent(u64::MAX, u64::MAX), None);
+    }
+
+    #[test]
+    fn bar1_root_must_be_gsp_video_memory() {
+        // 24 GiB of FB; CPU-RM's heap [2 MiB, 23 GiB); GSP-RM's memory above it
+        let (fb, base, limit) = (24u64 << 30, 2u64 << 20, (23u64 << 30) - 1);
+        let usable = |root: u64| bar1_root_usable(root, fb, base, limit);
+        assert!(usable(23 << 30));
+        assert!(usable(fb - 0x1000));
+        assert!(usable(0x1000));
+        // not 4 KiB aligned
+        assert!(!usable((23 << 30) + 0x20));
+        // inside the CPU-RM heap: the first and the last page of it
+        assert!(!usable(base));
+        assert!(!usable(limit + 1 - 0x1000));
+        // beyond the framebuffer, or its PD3 would end there
+        assert!(!usable(fb));
+        assert!(!usable(1 << 40));
+        assert!(!bar1_root_usable(
+            fb - 0x1000,
+            fb - 0x1000 + 16,
+            base,
+            limit
+        ));
+        // without a heap only the root's own page matters
+        assert!(bar1_root_usable(23 << 30, fb, 0, 0) && !bar1_root_usable(0, fb, 0, 0));
     }
 }
