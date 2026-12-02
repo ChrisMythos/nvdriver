@@ -58,6 +58,12 @@ static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
 /// FECS_EVENT 0x17, PRIV_ACCESS_MAP 0x18), from GSP-RM.
 pub(crate) const GR_ENGINE_IDS: usize = 0x1a;
 
+/// Pages of the 620 device info table read (`bMore`), and the entries they can hold:
+/// `NV2080_CTRL_FIFO_GET_DEVICE_INFO_TABLE_MAX_DEVICES` (256, ctrl2080fifo.h:517) = 8 pages of
+/// `_MAX_ENTRIES` (32).
+const R620_DEVICE_INFO_PAGES: usize = 8;
+const R620_DEVICE_INFO_MAX: usize = R620_DEVICE_INFO_PAGES * objabi::DEVICE_INFO_ENTRIES;
+
 /// One GA10x GPU. Valid all-zero.
 ///
 /// The same state serves the R620 Ada session (`gsp_client.rs`, `new_r620`): then `r620` is set, `gsp` is null and the
@@ -92,8 +98,9 @@ pub(crate) struct Ga10xGpu {
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
     // ---- the R620 session only (`r620`) ----
-    /// The engines of GSP-RM's device info table (RM engine type, runlist, PBDMAs): the GRCE partners of GR0.
-    pub engines: [DeviceInfoEngine; objabi::DEVICE_INFO_ENTRIES],
+    /// The engines of GSP-RM's device info table (RM engine type, runlist, PBDMAs), every page of it: the GRCE
+    /// partners of GR0.
+    pub engines: [DeviceInfoEngine; R620_DEVICE_INFO_MAX],
     pub num_engines: usize,
     /// `NV2080_CTRL_GR_INFO_INDEX_MAX_SUBCONTEXT_COUNT` of GR0 (the main context's per-subcontext headers).
     pub max_subctx: u32,
@@ -101,6 +108,10 @@ pub(crate) struct Ga10xGpu {
     /// errno of the last failed attempt (each GSP-client object allocation tries again).
     pub r620_ready: bool,
     pub r620_prep_error: i32,
+    /// The stages of [`Ga10xGpu::r620_prepare`] that completed: GR0's context-buffer sizes with the global GR
+    /// buffers, and the whole device info table. A stage that failed part way runs again on the next attempt.
+    pub r620_gr_done: bool,
+    pub r620_devinfo_done: bool,
     /// `currentChannelUniqueId` (kernel_channel.c:226): the `cid` a channel's client gets back.
     pub next_cid: u32,
 }
@@ -441,7 +452,7 @@ impl Ga10xGpu {
         let mut p = crate::ga10x_mem::params(LEN)?;
         let mut base = 0u32;
         self.num_engines = 0;
-        for _ in 0..8 {
+        for _ in 0..R620_DEVICE_INFO_PAGES {
             let b = p.get();
             fw::zero(b);
             fw::wr32(b, 0, base).map_err(|_| EINVAL)?;
@@ -514,11 +525,16 @@ impl Ga10xGpu {
             if !self.sys.is_open() {
                 self.sys.open(self.pci)?;
             }
-            if self.gr_size[0] == 0 {
+            // Each stage is done once it returned success, not once its first fields are set: `gr_size` is stored
+            // before the global buffers are allocated, `num_engines` grows page by page. Running one again is safe
+            // (each global buffer is allocated only while its address is 0; the device info starts over).
+            if !self.r620_gr_done {
                 self.gr_buffer_info()?;
+                self.r620_gr_done = true;
             }
-            if self.num_engines == 0 {
+            if !self.r620_devinfo_done {
                 self.device_info_620()?;
+                self.r620_devinfo_done = true;
             }
             self.max_subctx = self.gr_max_subctx();
             Ok(())
