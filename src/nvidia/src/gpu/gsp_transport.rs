@@ -359,10 +359,36 @@ impl R620LinkedQueues {
         request: &RpcHeader,
         payload: &[u8],
         dispatch: impl FnMut(&mut I, R620Incoming<'_>) -> Result<(), NvStatus>,
-        mut retry: impl FnMut() -> bool,
+        retry: impl FnMut() -> bool,
     ) -> Result<(RpcHeader, usize), NvStatus> {
-        self.submit_rm_rpc(io, memory, frame, request, payload, &mut retry)?;
+        self.rm_rpc_reached(io, memory, frame, request, payload, dispatch, retry)
+            .map_err(|(status, _)| status)
+    }
+
+    /// [`Self::rm_rpc`], telling a failure GSP-RM may have seen the request for from one it cannot have:
+    /// `Err((status, true))` once the request's element was published, `Err((status, false))` before. The publish
+    /// itself counts, because a failing head-pointer write can still have reached the device (`submit_frame`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rm_rpc_reached<I: RegisterIo>(
+        &mut self,
+        io: &mut I,
+        memory: &mut impl R620QueueMemory,
+        frame: &mut [u8],
+        request: &RpcHeader,
+        payload: &[u8],
+        dispatch: impl FnMut(&mut I, R620Incoming<'_>) -> Result<(), NvStatus>,
+        mut retry: impl FnMut() -> bool,
+    ) -> Result<(RpcHeader, usize), (NvStatus, bool)> {
+        if self.status_broken {
+            return Err((NV_ERR_RESET_REQUIRED, false));
+        }
+        let (total, _) = pack_message_620(frame, NVDM_TYPE_RM_RPC, request, payload, false, None)
+            .map_err(|_| (NvStatus::INVALID_ARGUMENT, false))?;
+        let mut published = false;
+        self.submit_frame(io, memory, &frame[..total], || published = true, &mut retry)
+            .map_err(|status| (status, published))?;
         self.wait_rm_reply(io, memory, frame, request, dispatch, retry)
+            .map_err(|status| (status, true))
     }
 
     /// Collects a reply or event of either supported type into caller storage.

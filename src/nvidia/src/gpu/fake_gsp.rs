@@ -649,6 +649,40 @@ impl Host {
         )
     }
 
+    /// [`Self::rpc`] through `rm_rpc_reached`: a failure also says whether GSP-RM may have seen the request.
+    pub fn rpc_reached(
+        &mut self,
+        function: u32,
+        payload: &[u8],
+        polls: u32,
+    ) -> Result<(RpcHeader, usize), (NvStatus, bool)> {
+        let mut left = polls;
+        self.sequence += 1;
+        let request = RpcHeader::request(function, payload.len() as u32, self.sequence, 0);
+        let events = &mut self.events;
+        self.queues.rm_rpc_reached(
+            &mut self.regs,
+            &mut self.dma,
+            &mut self.frame,
+            &request,
+            payload,
+            |_, incoming| {
+                if let R620Incoming::Rm(h, _) = incoming {
+                    events.push(h.function);
+                }
+                Ok(())
+            },
+            move || {
+                if left == 0 {
+                    false
+                } else {
+                    left -= 1;
+                    true
+                }
+            },
+        )
+    }
+
     pub fn reply_payload(&self, len: usize) -> &[u8] {
         let o = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
         &self.frame[o..o + len]

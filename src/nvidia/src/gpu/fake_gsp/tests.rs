@@ -104,6 +104,37 @@ fn silent_gsp_times_out_with_bounded_polls() {
 }
 
 #[test]
+fn an_unanswered_rpc_counts_as_reached_and_a_refused_one_as_answered() {
+    let gsp = FakeGsp::new();
+    let mut host = Host::new(&gsp);
+    gsp.script(Fault::Silent);
+    let payload = [0u8; 48];
+    assert_eq!(
+        host.rpc_reached(func::SET_PAGE_DIRECTORY, &payload, 5)
+            .unwrap_err(),
+        (NV_ERR_TIMEOUT, true)
+    );
+    gsp.script(Fault::RpcResult(0x56));
+    let (h, _) = host
+        .rpc_reached(func::SET_PAGE_DIRECTORY, &payload, 5)
+        .unwrap();
+    assert_eq!(h.rpc_result, 0x56);
+}
+
+#[test]
+fn an_rpc_that_never_went_out_counts_as_not_reached() {
+    let gsp = FakeGsp::new();
+    // too small for the element: refused before anything is published
+    let mut host = Host::with_frame(&gsp, 64);
+    assert_eq!(
+        host.rpc_reached(func::SET_PAGE_DIRECTORY, &[0u8; 48], 5)
+            .unwrap_err(),
+        (NvStatus::INVALID_ARGUMENT, false)
+    );
+    assert!(gsp.requests().is_empty());
+}
+
+#[test]
 fn late_reply_after_timeout_is_skipped_by_the_next_rpc() {
     let gsp = FakeGsp::new();
     let mut host = Host::new(&gsp);

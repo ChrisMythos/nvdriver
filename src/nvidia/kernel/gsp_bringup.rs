@@ -1662,6 +1662,9 @@ struct RmForward {
     /// A request timed out: the worker may still be serving it, with this state. No request is issued until the next
     /// runtime publishes itself (`rm_forward_publish`).
     wedged: bool,
+    /// The worker sent this request's own RPC but got no reply (`rm_rpc_reached`'s `Err((_, true))`): GSP-RM may have
+    /// acted on it. Cleared before each hand-over; only `rm_send_control` and the SET_PAGE_DIRECTORY RPC set it.
+    unanswered: bool,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1723,6 +1726,7 @@ static mut RM_FORWARD: RmForward = RmForward {
     },
     vas_params: [0; COPY_SERVER_RESERVED_PDES_PARAMS],
     wedged: false,
+    unanswered: false,
 };
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1882,6 +1886,7 @@ fn rm_request_with<T>(
         return Err(-5);
     }
     setup(state);
+    state.unanswered = false;
     state.request = RmRequest {
         params: ptr::null_mut(),
         ..request
@@ -1904,6 +1909,13 @@ fn rm_request_with<T>(
 /// not fit the scratch either).
 #[cfg(not(nv_rs_edu_guest))]
 fn rm_request(state: &mut RmForward, request: RmRequest) -> Result<u32, i32> {
+    rm_request_reply(state, request).map(|(status, _)| status)
+}
+
+/// [`rm_request`], with whether the worker sent the request's RPC and got no reply ([`RmForward::unanswered`],
+/// read before the request slot goes): its status is then the transport's, not GSP-RM's.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_request_reply(state: &mut RmForward, request: RmRequest) -> Result<(u32, bool), i32> {
     let (params, len) = (request.params, request.params_len);
     if len > RM_SCRATCH_BYTES || (params.is_null() && len != 0) {
         return Err(-22);
@@ -1917,14 +1929,14 @@ fn rm_request(state: &mut RmForward, request: RmRequest) -> Result<u32, i32> {
                 copy_bytes_novec(rm_staged_params(len), theirs);
             }
         },
-        |_| {
+        |state| {
             if len != 0 {
                 let theirs = unsafe { core::slice::from_raw_parts_mut(params, len) };
                 copy_bytes_novec(theirs, rm_staged_params(len));
             }
+            state.unanswered
         },
     )
-    .map(|(status, ())| status)
 }
 
 /// The shared-data page allocation (0 before the first RM_USER_SHARED_DATA object).
@@ -2421,19 +2433,33 @@ impl R620PreparedDma {
         function: u32,
         payload: &[u8],
     ) -> Result<(u32, usize), NvStatus> {
+        self.rm_rpc_reached(io, frame, sequence, function, payload)
+            .map_err(|(status, _)| status)
+    }
+
+    /// [`Self::rm_rpc`], with whether GSP-RM may have seen the request when it fails
+    /// (`R620LinkedQueues::rm_rpc_reached`): `Err((status, true))` once it was published.
+    fn rm_rpc_reached(
+        &mut self,
+        io: &mut LockedGpuRegisters,
+        frame: &mut [u8],
+        sequence: u32,
+        function: u32,
+        payload: &[u8],
+    ) -> Result<(u32, usize), (NvStatus, bool)> {
         let request = RpcHeader::request(function, payload.len() as u32, sequence, 0);
         let mut memory = LinuxR620Queue {
             dma: &mut self.dma,
-            buffer: self.queues.shared.as_ref().ok_or(NvStatus(0x40))?,
+            buffer: self.queues.shared.as_ref().ok_or((NvStatus(0x40), false))?,
         };
-        let queues = self.linked.as_mut().ok_or(NvStatus(0x40))?;
+        let queues = self.linked.as_mut().ok_or((NvStatus(0x40), false))?;
         let start = LinuxClock.monotonic_ns();
         let deadline = || {
             unsafe { nv_rs_os_busy_us(10) };
             LinuxClock.monotonic_ns().saturating_sub(start) < 10_000_000_000
         };
         let pci = unsafe { (*ptr::addr_of!(RM_FORWARD)).pci };
-        let (header, bytes) = queues.rm_rpc(
+        let (header, bytes) = queues.rm_rpc_reached(
             io,
             &mut memory,
             frame,
@@ -2811,7 +2837,7 @@ fn rm_send_control(
     wr_u32_le(scratch, 0x08, cmd);
     wr_u32_le(scratch, 0x10, params.len() as u32);
     copy_bytes_novec(&mut scratch[RM_CONTROL_HEADER_BYTES..total], params);
-    match owner.rm_rpc(io, frame, sequence, func::GSP_RM_CONTROL, &scratch[..total]) {
+    match owner.rm_rpc_reached(io, frame, sequence, func::GSP_RM_CONTROL, &scratch[..total]) {
         Ok((0, bytes)) if bytes >= RM_CONTROL_HEADER_BYTES => {
             let reply = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
             let out = (bytes - RM_CONTROL_HEADER_BYTES).min(params.len());
@@ -2823,7 +2849,10 @@ fn rm_send_control(
         }
         Ok((0, _)) => NvStatus::INVALID_ARGUMENT.0,
         Ok((result, _)) => result,
-        Err(status) => status.0,
+        Err((status, reached)) => {
+            state.unanswered = reached;
+            status.0
+        }
     }
 }
 
@@ -2924,9 +2953,13 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
         match <&[u8; 32]>::try_from(&*params) {
             Ok(params) => {
                 encode_set_page_directory_620(&mut payload, client, parent, params);
-                match owner.rm_rpc(&mut guard, frame, sequence, func::SET_PAGE_DIRECTORY, &payload) {
+                match owner.rm_rpc_reached(&mut guard, frame, sequence, func::SET_PAGE_DIRECTORY, &payload)
+                {
                     Ok((result, _)) => result,
-                    Err(status) => status.0,
+                    Err((status, reached)) => {
+                        state.unanswered = reached;
+                        status.0
+                    }
                 }
             }
             Err(_) => NvStatus::INVALID_ARGUMENT.0,
@@ -3036,9 +3069,10 @@ fn rm_undelivered_status(errno: i32) -> NvStatus {
 }
 
 /// One control on a device of `client`, as CPU-RM forwards one (`RM_REQ_CONTROL`: the client's
-/// objects are mirrored first). `Ok`: the status the worker answered with; `Err`: it gave none
-/// ([`rm_undelivered_status`]: `NV_ERR_GPU_IS_LOST` when GSP-RM may have the control,
-/// `NV_ERR_INVALID_STATE` when it never got it).
+/// objects are mirrored first). `Ok`: GSP-RM's answer, or a failure before the control went out;
+/// `Err`: no answer although GSP-RM may have the control (`NV_ERR_GPU_IS_LOST`: the worker sent
+/// it and got no reply, or [`rm_undelivered_status`] of a hand-over timeout), or the control never
+/// reached the worker (`NV_ERR_INVALID_STATE`).
 #[cfg(not(nv_rs_edu_guest))]
 fn rm_device_control(
     state: &mut RmForward,
@@ -3057,9 +3091,12 @@ fn rm_device_control(
         params_len: params.len(),
         status: 0,
     };
-    rm_request(state, request)
-        .map(NvStatus)
-        .map_err(rm_undelivered_status)
+    match rm_request_reply(state, request) {
+        // sent, no reply: GSP-RM may have acted on it
+        Ok((_, true)) => Err(nv_rs_core::rmapi::status::GPU_IS_LOST),
+        Ok((status, false)) => Ok(NvStatus(status)),
+        Err(errno) => Err(rm_undelivered_status(errno)),
+    }
 }
 
 /// Mirrors an externally-owned VA space and installs its page directory in GSP-RM. On a GSP
@@ -3068,10 +3105,11 @@ fn rm_device_control(
 /// generic `GSP_RM_CONTROL` (`NV_RM_RPC_CONTROL`, rpc.h:218-235); the GA10x layer does the same
 /// on GSP-RM 580 (`ga10x_objects::set_page_directory`). This runtime used the dedicated
 /// `SET_PAGE_DIRECTORY` RPC (the non-firmware vGPU path, rpc.c:5310-5314) before, which
-/// GSP-RM 620.70.06 accepted on AD107 and the 4090: if GSP-RM refuses the control, that RPC is
-/// tried once more. Both statuses are noted. A request the worker gave no status for is not sent
-/// again: `NV_ERR_GPU_IS_LOST` when GSP-RM may have taken the root, `NV_ERR_INVALID_STATE` when it
-/// never got the request ([`rm_undelivered_status`]).
+/// GSP-RM 620.70.06 accepted on AD107 and the 4090: only if GSP-RM answered the control with a
+/// refusal is that RPC tried once more. Both statuses are noted. A request GSP-RM gave no answer
+/// for is not sent again: `NV_ERR_GPU_IS_LOST` when it may have taken the root (sent without a
+/// reply, or the hand-over timed out), `NV_ERR_INVALID_STATE` when it never got the request
+/// ([`rm_undelivered_status`]).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn r620_set_page_directory(
     client: u32,
@@ -3110,7 +3148,11 @@ pub(crate) fn r620_set_page_directory(
         params_len: params.len(),
         status: 0,
     };
-    let status = rm_request(state, request).map_or_else(rm_undelivered_status, NvStatus);
+    let status = match rm_request_reply(state, request) {
+        Ok((_, true)) => nv_rs_core::rmapi::status::GPU_IS_LOST,
+        Ok((status, false)) => NvStatus(status),
+        Err(errno) => rm_undelivered_status(errno),
+    };
     unsafe { nv_rs_bringup_note(state.pci, NOTE_GSP_CLIENT_SET_PD_RPC, status.0) };
     status
 }
