@@ -543,6 +543,19 @@ fn gsp_event_messages_decode() {
     );
     assert_eq!(r.instblk, 0x5_5e00_0000);
     assert!(decode_rc_triggered(&rc[..67]).is_none());
+    // by instance block (info type INSTBLK): the ChID field does not count
+    assert!(r.names(2, 0x5_5e00_0000));
+    assert!(r.names(0, 0x5_5e00_0000));
+    assert!(!r.names(9, 0x5_5e00_1000));
+    assert!(!r.names(9, 0));
+    // by ChID (CHANNEL_INFO): the instance block does not count; ChID 0 (GSP-RM's) names no kernel channel
+    put(&mut rc, 44, RC_CHANNEL_INFO_TYPE_CHANNEL_INFO);
+    let r = decode_rc_triggered(&rc).unwrap();
+    assert!(r.names(9, 0));
+    assert!(!r.names(2, 0x5_5e00_0000));
+    put(&mut rc, 4, 0);
+    let r = decode_rc_triggered(&rc).unwrap();
+    assert!(!r.names(0, 0x5_5e00_0000));
 
     let mut alloc = [0xffu8; EVENT_ALLOC_PARAMS];
     encode_event_alloc(&mut alloc, 0xc1d0_0030, 0x79, 0x0800_000c).unwrap();

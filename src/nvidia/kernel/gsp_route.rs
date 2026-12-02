@@ -2186,6 +2186,13 @@ fn deliver_r620_events(node: &Node) {
             if rc.gfid != 0 {
                 continue;
             }
+            // the VRAM scrubber's own channel is no client's: the scrubber goes Invalid (ga10x_scrub::rc_triggered),
+            // and the subdevices get RC_ERROR as stock's krcErrorNotifyClients_KERNEL posts it for any channel
+            // (kernel_rc_notification.c:553-558)
+            if crate::ga10x_scrub::rc_triggered(g, &rc) {
+                post_subdevice_events(node, g.gpu_id, objabi::NV2080_NOTIFIERS_RC_ERROR);
+                continue;
+            }
             let chid = if rc.info_type == 0 {
                 Some(rc.chid)
             } else {

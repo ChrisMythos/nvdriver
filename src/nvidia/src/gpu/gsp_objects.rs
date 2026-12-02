@@ -802,6 +802,24 @@ pub struct RcTriggered {
 }
 
 pub const RC_SCOPE_TSG: u32 = 1;
+/// `RC_CHANNEL_INFO_TYPE_CHANNEL_INFO` (rc_channel_info.h:28-32): the RC names its channel by ChID; any
+/// other value (`_INSTBLK`) by instance block.
+pub const RC_CHANNEL_INFO_TYPE_CHANNEL_INFO: u32 = 0;
+
+impl RcTriggered {
+    /// Whether the RC names the channel with ChID `chid` and instance block `inst`, as `_kgspRpcRCTriggered`
+    /// finds its channel (kernel_gsp.c:847-866): by ChID (`kfifoChidMgrGetKernelChannel`) for
+    /// RC_CHANNEL_INFO_TYPE_CHANNEL_INFO, else by instance-block address
+    /// (`kfifoConvertInstToKernelChannel_HAL`). 0 stands for none in either: ChID 0 is GSP-RM's and no
+    /// instance block is at 0, so a kernel channel that has neither yet is never named.
+    pub fn names(&self, chid: u32, inst: u64) -> bool {
+        if self.info_type == RC_CHANNEL_INFO_TYPE_CHANNEL_INFO {
+            chid != 0 && self.chid == chid
+        } else {
+            inst != 0 && self.instblk == inst
+        }
+    }
+}
 
 pub fn decode_rc_triggered(payload: &[u8]) -> Option<RcTriggered> {
     if payload.len() < 68 {

@@ -114,6 +114,8 @@ pub(crate) struct Ga10xGpu {
     pub r620_devinfo_done: bool,
     /// `currentChannelUniqueId` (kernel_channel.c:226): the `cid` a channel's client gets back.
     pub next_cid: u32,
+    /// The VRAM scrubber's copy-engine channel (`ga10x_scrub`); Off unless `r620_scrub_ce` builds it.
+    pub scrub: crate::ga10x_scrub::ScrubCe,
 }
 
 const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;
