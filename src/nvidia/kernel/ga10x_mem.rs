@@ -238,10 +238,10 @@ pub(crate) fn fb_zero(regs: Regs, mut fb: u64, mut bytes: u64) -> Result<(), i32
 }
 
 /// The run of `count` 4 KiB PTEs from entry `index` of the page table at `pt`: page `k` maps `pa + k * 4 KiB` in
-/// `aperture` (`gsp_client::mmu_v2_pte_4k`), written through the PRAMIN window in entry order. The run stays inside the table
-/// (`index + count <= 512`), so inside one 64 KiB window step. Stock writes the entries of one level instance per
-/// transfer the same way (`_gmmuWalkCBMapNextEntries_RmAperture`, virt_mem_allocator_gm107.c:1894-1944, called once
-/// per level instance by mmu_walk_map.c:163-169).
+/// `aperture` (`gsp_client::mmu_v2_pte_4k`), written through the PRAMIN window in entry order. The run stays inside
+/// the table (`index + count <= 512`), so inside one 64 KiB window step. Stock writes the entries of one level
+/// instance per transfer the same way (`_gmmuWalkCBMapNextEntries_RmAperture`, virt_mem_allocator_gm107.c:1894-1944,
+/// called once per level instance by mmu_walk_map.c:163-169).
 #[inline(never)]
 fn fb_pte_run(
     regs: Regs,
@@ -286,11 +286,12 @@ fn scrub_doorbell_ok(reg: u32) -> bool {
 ///  2. a read of the PRAMIN window, so the window write is in video memory before the doorbell can make host read
 ///     GPPut (`kbusFlushSingle_GV100` with BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW, kern_bus_gv100.c:261-272: a
 ///     window write is snooped and redirected, not ordered with register writes). Stock's BAR1 store needs only the
-///     write-combine flush (:530); this read is the layer's, for its PRAMIN write;
-///  3. the work-submit `token` to the usermode `doorbell` (`kfifoUpdateUsermodeDoorbell_IMPL`, kernel_fifo.c:4180-4209:
-///     a write-combine flush, then GPU_REG_WR32 of NVC361_NOTIFY_CHANNEL_PENDING + vfPageOffset).
+///     write-combine flush (:527); this read is the layer's, for its PRAMIN write;
+///  3. the work-submit `token` to the usermode `doorbell` (`kfifoUpdateUsermodeDoorbell_IMPL`,
+///     kernel_fifo.c:4180-4209: a write-combine flush, then GPU_REG_WR32 of NVC361_NOTIFY_CHANNEL_PENDING +
+///     vfPageOffset).
 /// Plain values only, so a worker that serves it after its caller gave up touches no caller memory. `put` must be a
-/// GPFIFO index (channel_utils.c:473) and `doorbell` a usermode doorbell ([`scrub_doorbell_ok`]); a write or read the
+/// GPFIFO index (channel_utils.c:474) and `doorbell` a usermode doorbell ([`scrub_doorbell_ok`]); a write or read the
 /// PCI adapter refused is the error, and nothing after it happens.
 #[inline(never)]
 fn scrub_kick(regs: Regs, userd: u64, put: u32, token: u32, doorbell: u32) -> Result<(), i32> {
