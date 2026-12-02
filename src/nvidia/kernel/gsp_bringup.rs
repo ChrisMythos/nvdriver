@@ -1201,6 +1201,8 @@ struct RmForward {
     usd_sent: bool,
     usd_params: [u8; 64],
     usd_fb: [u8; 1032],
+    /// The V2 parameter structure of a list control CPU-RM sends on a client's behalf (`r620_gsp_list_control`).
+    ctl_scratch: [u8; CTL_SCRATCH_BYTES],
     /// `R620StaticInfo::fb_heap` of the running GSP-RM session.
     static_fb_heap: Option<(u64, u64)>,
     gr_valid: bool,
@@ -1255,6 +1257,7 @@ static mut RM_FORWARD: RmForward = RmForward {
     usd_sent: false,
     usd_params: [0; 64],
     usd_fb: [0; 1032],
+    ctl_scratch: [0; CTL_SCRATCH_BYTES],
     static_fb_heap: None,
     gr_valid: false,
     gr_params: [0; GR_STATIC_INFO_PARAMS],
@@ -1553,6 +1556,58 @@ pub(crate) fn r620_ada_gr_info(_gpu: u32, client: u32, subdevice: u32, index: u3
 
 #[cfg(nv_rs_edu_guest)]
 pub(crate) fn r620_ada_gr_info(_gpu: u32, _client: u32, _subdevice: u32, _index: u32, _value: &mut u32) -> NvStatus {
+    nv_rs_core::rmapi::status::NOT_SUPPORTED
+}
+
+/// The largest list control `r620_gsp_list_control` builds: `NV2080_CTRL_BUS_GET_INFO_V2_PARAMS` is 420 bytes,
+/// `NV2080_CTRL_BIOS_GET_INFO_V2_PARAMS` 124 (620.73.04 ctrl2080bus.h, ctrl2080bios.h).
+#[cfg(not(nv_rs_edu_guest))]
+const CTL_SCRATCH_BYTES: usize = 512;
+
+/// A V2 list control on GSP-RM for a client (`OsMemory::ada_gsp_list_control`), as stock CPU-RM sends the V2 form
+/// of a deprecated v1 control (`CONVERT_TO_V2_EX`, rmapi_deprecated_control.c:346-406) or one bus-info index
+/// (`kbusSendBusInfo`, kern_bus.c:1067-1103): `{ count; { index, data }[] }` of `struct_len` bytes, built in
+/// `RmForward::ctl_scratch` from `list` (count = `list.len() / 8`, the rest zero) and sent on `(client, object)`,
+/// which the worker mirrors first. On NV_OK the list part is copied back. Stock sends these on its internal client;
+/// nvdriver uses the caller's, as for the static GR info.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_gsp_list_control(
+    _gpu: u32,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    struct_len: usize,
+    list: &mut [u8],
+) -> NvStatus {
+    let state = rm_forward();
+    if state.pci.is_null() {
+        return nv_rs_core::rmapi::status::NOT_READY;
+    }
+    let end = 4 + list.len();
+    if struct_len > CTL_SCRATCH_BYTES || end > struct_len || list.len() % 8 != 0 {
+        return NvStatus::INVALID_ARGUMENT;
+    }
+    zero_bytes_novec(&mut state.ctl_scratch[..struct_len]);
+    wr_u32_le(&mut state.ctl_scratch, 0, (list.len() / 8) as u32);
+    copy_bytes_novec(&mut state.ctl_scratch[4..end], list);
+    let buffer = state.ctl_scratch.as_mut_ptr();
+    let status = rm_usd_control(state, (client, object), cmd, buffer, struct_len);
+    if status != 0 {
+        return NvStatus(status);
+    }
+    copy_bytes_novec(list, &state.ctl_scratch[4..end]);
+    nv_rs_core::rmapi::status::OK
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) fn r620_gsp_list_control(
+    _gpu: u32,
+    _client: u32,
+    _object: u32,
+    _cmd: u32,
+    _struct_len: usize,
+    _list: &mut [u8],
+) -> NvStatus {
     nv_rs_core::rmapi::status::NOT_SUPPORTED
 }
 

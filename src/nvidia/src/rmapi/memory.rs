@@ -1213,6 +1213,25 @@ pub trait OsMemory {
         false
     }
 
+    /// One flat control on GSP-RM 620 of this GPU whose parameter structure is
+    /// `{ NvU32 count; { NvU32 index; NvU32 data; } list[]; }` of `struct_len` bytes: the
+    /// structure is built from `list` (count = `list.len() / 8`, the rest zero), sent on the
+    /// client's `object` (mirrored into GSP-RM first), and on NV_OK the list part comes back
+    /// into `list`. Used for the V2 forms stock CPU-RM converts deprecated v1 controls into:
+    /// `NV2080_CTRL_CMD_BIOS_GET_INFO_V2` (124 bytes) and `NV2080_CTRL_CMD_BUS_GET_INFO_V2`
+    /// (420 bytes).
+    fn ada_gsp_list_control(
+        &mut self,
+        _gpu: u32,
+        _client: u32,
+        _object: u32,
+        _cmd: u32,
+        _struct_len: usize,
+        _list: &mut [u8],
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
     /// `nv_alloc_pages` of `count` 4 KiB pages in granules of `page` bytes (zeroed,
     /// encrypted as the host is; `node` is a NUMA node or -1).
     fn alloc_pages(

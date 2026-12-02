@@ -252,6 +252,13 @@ pub const CMD_PCI_BAR_INFO: u32 = 0x2080_1803;
 pub const CMD_BUS_INFO: u32 = 0x2080_1802;
 pub const CMD_BUS_INFO_V2: u32 = 0x2080_1823;
 pub const CMD_BIOS_INFO: u32 = 0x2080_0802;
+/// `NV2080_CTRL_CMD_BIOS_GET_INFO_V2` (620.73.04 ctrl2080bios.h), ROUTE_TO_PHYSICAL (flags 0x60048,
+/// g_subdevice_nvoc.c:6082-6085): GSP-RM answers it.
+pub const CMD_BIOS_INFO_V2: u32 = 0x2080_0810;
+/// `sizeof(NV2080_CTRL_BIOS_GET_INFO_V2_PARAMS)` (620.73.04): the count and 15 `{ index, data }`.
+pub const BIOS_INFO_V2_PARAMS: usize = 124;
+/// `NV2080_CTRL_BIOS_INFO_MAX_SIZE` (ctrl2080bios.h:42): the V2 list.
+pub const BIOS_INFO_MAX_SIZE: usize = 15;
 pub const CMD_GPU_QUERY_ECC_CONFIGURATION: u32 = 0x2080_0133;
 pub const CMD_GPU_GET_OEM_BOARD_INFO: u32 = 0x2080_013f;
 pub const CMD_GPU_GET_INFOROM_OBJECT_VERSION: u32 = 0x2080_014b;
@@ -3032,6 +3039,29 @@ pub fn gpu_info_v2_with_pdi(pdi: u64, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// The `{ index, data }` pairs of a deprecated v1 control (`{ NvU32 count; NvP64 list; }`, 16
+/// bytes; the list is `nested`) as stock CPU-RM's `CONVERT_TO_V2_EX` takes them in for the V2
+/// form whose array holds `max` (`ctrlparamAcquire`, rmapi_deprecated_control.c:205-283): a zero
+/// count goes on without a list (:240-247), a larger one than the array is OUT_OF_RANGE
+/// (:249-253), a null list INVALID_ARGUMENT (`rmapiParamsCopyIn`, param_copy.c:211-220).
+fn v1_list_count(params: &[u8], nested: &[u8], max: usize) -> Result<usize, NvStatus> {
+    if params.len() < 16 {
+        return Err(status::INVALID_PARAM_STRUCT);
+    }
+    let count = get(params, 0) as usize;
+    if count == 0 {
+        return Ok(0);
+    }
+    if count > max {
+        return Err(status::OUT_OF_RANGE);
+    }
+    let list_ptr = u64::from(get(params, 8)) | (u64::from(get(params, 12)) << 32);
+    if list_ptr == 0 || nested.len() < 8 * count {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    Ok(count)
+}
+
 fn bus_info_lookup(gpu_id: u32, idx: u32) -> Option<u32> {
     let domain = gpu_id >> 16;
     let bus = (gpu_id >> 8) & 0xff;
@@ -5473,6 +5503,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         0 | 0xf | 0x10 | 0x2c => bus_info_lookup(entry.gpu_id, index),
                         _ => None,
                     });
+                }
+                // The deprecated v1 BIOS_GET_INFO: stock converts it in CPU-RM
+                // (`V2_CONVERTER(_NV2080_CTRL_CMD_BIOS_GET_INFO)`, rmapi_deprecated_control.c:546-562)
+                // and issues BIOS_GET_INFO_V2, which is ROUTE_TO_PHYSICAL: GSP-RM reads the VBIOS
+                // (NVML asks REVISION and OEM_REVISION, ctrl2080bios.h:44-45). The list comes back
+                // only on NV_OK. Never the GV100 PROM read below.
+                CMD_BIOS_INFO => {
+                    let count = match v1_list_count(params, self.nested, BIOS_INFO_MAX_SIZE) {
+                        Ok(count) => count,
+                        Err(error) => return error,
+                    };
+                    return self.os.ada_gsp_list_control(
+                        entry.gpu_id,
+                        object.client,
+                        object.handle,
+                        CMD_BIOS_INFO_V2,
+                        BIOS_INFO_V2_PARAMS,
+                        &mut self.nested[..8 * count],
+                    );
                 }
                 CMD_ARCH_INFO => {
                     let (Some(boot42), Some(sub_revision)) = (

@@ -3122,11 +3122,45 @@ fn ada_route_to_physical_controls_are_left_to_gsp() {
 #[derive(Default)]
 struct AdaOs {
     polling: bool,
+    /// Every list control sent to GSP-RM: command, structure size, the list as sent.
+    gsp: Vec<(u32, usize, Vec<u8>)>,
+    /// GSP-RM's status for every list control (0: it answers).
+    gsp_status: u32,
 }
 
 impl super::memory::OsMemory for AdaOs {
     fn ada_rusd_polling(&mut self, _gpu: u32) -> bool {
         self.polling
+    }
+    /// GSP-RM of the stock capture's 4090: VBIOS 95.02.3C.00.EA (REVISION 0x95023c00,
+    /// OEM_REVISION 0xea), BUS_GET_INFO_V2 GEN_INFO 0x333000 (cuda-probe seq 46).
+    fn ada_gsp_list_control(
+        &mut self,
+        gpu: u32,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        struct_len: usize,
+        list: &mut [u8],
+    ) -> nv_rs_abi::NvStatus {
+        assert_eq!(gpu, 0x0b00);
+        assert_ne!(client, object);
+        self.gsp.push((cmd, struct_len, list.to_vec()));
+        if self.gsp_status != 0 {
+            return nv_rs_abi::NvStatus(self.gsp_status);
+        }
+        for pair in list.chunks_exact_mut(8) {
+            let index = word(pair, 0);
+            let data = match (cmd, index) {
+                (0x2080_0810, 0) => 0x9502_3c00,
+                (0x2080_0810, 1) => 0xea,
+                (0x2080_1823, 0x2d) => 0x0033_3000,
+                (0x2080_1823, _) => 0x5a5a_0000 | index,
+                _ => return status::INVALID_ARGUMENT,
+            };
+            pair[4..8].copy_from_slice(&u32::to_le_bytes(data));
+        }
+        status::OK
     }
     fn shared_pages(&mut self, _gpu: u32) -> Result<u64, nv_rs_abi::NvStatus> {
         Ok(7)
@@ -3275,4 +3309,87 @@ fn ada_rusd_request_data_poll_is_answered_by_cpu_rm() {
         ada.control(&mut os, sub, 0x00de_0001, &mut params, &mut []),
         status::NOT_SUPPORTED.0
     );
+}
+
+/// A v1 block `{ count; NvP64 list; }`.
+fn v1_block(count: u32, list: u64) -> [u8; 16] {
+    let mut params = [0u8; 16];
+    params[0..4].copy_from_slice(&count.to_le_bytes());
+    params[8..16].copy_from_slice(&list.to_le_bytes());
+    params
+}
+
+/// The `{ index, data }` list of `indices`, data 0.
+fn index_list(indices: &[u32]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for &index in indices {
+        list.extend_from_slice(&index.to_le_bytes());
+        list.extend_from_slice(&[0; 4]);
+    }
+    list.resize(512, 0);
+    list
+}
+
+/// BIOS_GET_INFO v1 on Ada: stock's `V2_CONVERTER(_NV2080_CTRL_CMD_BIOS_GET_INFO)`
+/// (rmapi_deprecated_control.c:546-562) sends BIOS_GET_INFO_V2 (124 bytes) to GSP-RM and copies
+/// the list back on NV_OK. NVML asks REVISION and OEM_REVISION [stock capture seq 57].
+#[test]
+fn ada_bios_info_v1_goes_to_gsp_as_v2() {
+    let mut ada = ada();
+    let sub = ada.subdevice;
+    let mut os = AdaOs::default();
+    let mut nested = index_list(&[0, 1]);
+    let mut params = v1_block(2, 0x7fff_0000_1000);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BIOS_INFO, &mut params, &mut nested),
+        0
+    );
+    assert_eq!(os.gsp.len(), 1);
+    assert_eq!((os.gsp[0].0, os.gsp[0].1), (0x2080_0810, 124));
+    assert_eq!(os.gsp[0].2, index_list(&[0, 1])[..16]);
+    assert_eq!(
+        [0, 4, 8, 12].map(|offset| word(&nested, offset)),
+        [0, 0x9502_3c00, 1, 0xea]
+    );
+    // the whole V2 array
+    os.gsp.clear();
+    let mut nested = index_list(&[1; 15]);
+    let mut params = v1_block(15, 0x7fff_0000_1000);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BIOS_INFO, &mut params, &mut nested),
+        0
+    );
+    assert_eq!(os.gsp[0].2.len(), 120);
+    assert_eq!(word(&nested, 14 * 8 + 4), 0xea);
+    // a zero count goes to GSP-RM without a list (ctrlparamAcquire skips the copy)
+    os.gsp.clear();
+    let mut params = v1_block(0, 0);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BIOS_INFO, &mut params, &mut []),
+        0
+    );
+    assert_eq!(os.gsp, [(0x2080_0810, 124, Vec::new())]);
+    // more than the V2 array holds, a null list: refused before GSP-RM
+    os.gsp.clear();
+    let mut nested = index_list(&[0; 16]);
+    let mut params = v1_block(16, 0x7fff_0000_1000);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BIOS_INFO, &mut params, &mut nested),
+        status::OUT_OF_RANGE.0
+    );
+    let mut params = v1_block(2, 0);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BIOS_INFO, &mut params, &mut []),
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(os.gsp.is_empty());
+    // GSP-RM's error is the answer and the list stays as sent
+    os.gsp_status = status::NOT_SUPPORTED.0;
+    let mut nested = index_list(&[0, 1]);
+    let mut params = v1_block(2, 0x7fff_0000_1000);
+    assert_eq!(
+        ada.control(&mut os, sub, CMD_BIOS_INFO, &mut params, &mut nested),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(nested, index_list(&[0, 1]));
 }
