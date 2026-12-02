@@ -26,7 +26,9 @@ use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
 use nv_rs_core::gpu::ga10x_gsp as fw;
-use nv_rs_core::gpu::gsp_client::{self as client, InvalidateScope, PteUpdate, ServerPdeLevel};
+use nv_rs_core::gpu::gsp_client::{
+    self as client, Aperture, InvalidateScope, PteUpdate, ServerPdeLevel,
+};
 
 unsafe extern "C" {
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
@@ -225,13 +227,20 @@ pub(crate) fn fb_zero(regs: Regs, mut fb: u64, mut bytes: u64) -> Result<(), i32
     Ok(())
 }
 
-/// The run of `count` 4 KiB PTEs from entry `index` of the page table at `pt`: page `k` maps `pa + k * 4 KiB`
-/// (`gsp_client::mmu_v2_pte_4k`), written through the PRAMIN window in entry order. The run stays inside the table
+/// The run of `count` 4 KiB PTEs from entry `index` of the page table at `pt`: page `k` maps `pa + k * 4 KiB` in
+/// `aperture` (`gsp_client::mmu_v2_pte_4k`), written through the PRAMIN window in entry order. The run stays inside the table
 /// (`index + count <= 512`), so inside one 64 KiB window step. Stock writes the entries of one level instance per
 /// transfer the same way (`_gmmuWalkCBMapNextEntries_RmAperture`, virt_mem_allocator_gm107.c:1894-1944, called once
 /// per level instance by mmu_walk_map.c:163-169).
 #[inline(never)]
-fn fb_pte_run(regs: Regs, pt: u64, index: u64, count: u64, pa: u64, sys: bool) -> Result<(), i32> {
+fn fb_pte_run(
+    regs: Regs,
+    pt: u64,
+    index: u64,
+    count: u64,
+    pa: u64,
+    aperture: Aperture,
+) -> Result<(), i32> {
     let end = index.checked_add(count).ok_or(EINVAL)?;
     if end > client::MMU_V2_PT_ENTRIES || pt & 0xfff != 0 {
         return Err(EINVAL);
@@ -242,7 +251,7 @@ fn fb_pte_run(regs: Regs, pt: u64, index: u64, count: u64, pa: u64, sys: bool) -
         fb_wr64(
             regs,
             pt + (index + k) * 8,
-            client::mmu_v2_pte_4k(pa + (k << 12), sys),
+            client::mmu_v2_pte_4k(pa + (k << 12), aperture),
         );
     }
     Ok(())
@@ -308,7 +317,7 @@ pub(crate) enum MemOp {
         index: u64,
         count: u64,
         pa: u64,
-        sys: bool,
+        aperture: Aperture,
     },
 }
 
@@ -348,8 +357,8 @@ impl MemOp {
                 index,
                 count,
                 pa,
-                sys,
-            } => fb_pte_run(regs, pt, index, count, pa, sys).map(|()| 0),
+                aperture,
+            } => fb_pte_run(regs, pt, index, count, pa, aperture).map(|()| 0),
         }
     }
 }
@@ -931,7 +940,9 @@ impl Ga10xMem {
 
     /// Maps `bytes` (whole 4 KiB pages, the last one partial) from `va` to `pa` in the kernel-managed space with root
     /// `root` (PD3): PD3 (4 x 8 B, VA 48:47), PD2 (512 x 8 B, 46:38), PD1 (512 x 8 B, 37:29), PD0 (256 x 16 B,
-    /// 28:21; the small-page table in the upper 8 bytes), PT (512 x 8 B, 20:12). `sys`: coherent system memory.
+    /// 28:21; the small-page table in the upper 8 bytes), PT (512 x 8 B, 20:12). `aperture`: what `pa` is
+    /// (`gsp_client::Aperture`): video memory, or system memory mapped coherent (cached pages) or non-coherent
+    /// (uncached pages), as `kgmmuGetMemAperture_IMPL` maps them (kern_gmmu.c:622-642).
     ///
     /// The directories are walked (and missing tables made, [`Self::pde_child`]) here on the caller, once per page
     /// table, redoing only the levels the next table does not share (`gsp_client::mmu_v2_walk_shared`); each table's
@@ -945,7 +956,7 @@ impl Ga10xMem {
         va: u64,
         pa: u64,
         bytes: u64,
-        sys: bool,
+        aperture: Aperture,
     ) -> Result<(), i32> {
         let pages = bytes.div_ceil(0x1000);
         // PD2, PD1, PD0, PT of the last table walked, and a VA it maps
@@ -973,7 +984,7 @@ impl Ga10xMem {
             }
             walked = Some((v, t));
             let count = client::mmu_v2_pte_run(v, pages - done);
-            self.pte_run(t[3], (v >> 12) & 0x1ff, count, p, sys)?;
+            self.pte_run(t[3], (v >> 12) & 0x1ff, count, p, aperture)?;
             done += count;
         }
         Ok(())
@@ -981,13 +992,20 @@ impl Ga10xMem {
 
     /// One page table's run of PTEs ([`fb_pte_run`]); on an R620 session from another thread, one request to the
     /// runtime worker. A run the worker did not confirm is an error.
-    fn pte_run(&self, pt: u64, index: u64, count: u64, pa: u64, sys: bool) -> Result<(), i32> {
+    fn pte_run(
+        &self,
+        pt: u64,
+        index: u64,
+        count: u64,
+        pa: u64,
+        aperture: Aperture,
+    ) -> Result<(), i32> {
         let op = MemOp::PteRun {
             pt,
             index,
             count,
             pa,
-            sys,
+            aperture,
         };
         if let Some(r) = self.remote(op) {
             return r.map(|_| ());

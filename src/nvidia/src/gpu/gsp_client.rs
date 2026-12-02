@@ -273,10 +273,44 @@ pub const fn mmu_v2_pte_run(va: u64, pages: u64) -> u64 {
     }
 }
 
-/// An MMU v2 4 KiB PTE (pascal/gp100/dev_mmu.h:120-140): `VALID`, `ADDRESS` 53:8 = `pa >> 12`, kind 0, and
-/// `APERTURE` video memory (0), or coherent system memory (2) with `VOL` for `sys`.
-pub const fn mmu_v2_pte_4k(pa: u64, sys: bool) -> u64 {
-    (pa >> 4) | 1 | if sys { (2 << 1) | (1 << 3) } else { 0 }
+/// What a 4 KiB PTE of a kernel-managed space points to: the `GMMU_APERTURE` (gmmu_fmt.h:293-341) that
+/// `kgmmuGetMemAperture_IMPL` gives a memory descriptor (kern_gmmu.c:622-642): ADDR_FBMEM video memory;
+/// ADDR_SYSMEM coherent when its CPU cache attribute is cached, non-coherent otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Aperture {
+    /// `GMMU_APERTURE_VIDEO`.
+    Video,
+    /// `GMMU_APERTURE_SYS_COH`: cached system memory.
+    SysCoh,
+    /// `GMMU_APERTURE_SYS_NONCOH`: uncached system memory (stock maps the CeUtils pushbuffer, PCI
+    /// UNCACHED, mem_utils_gm107.c:139-152, this way).
+    SysNonCoh,
+}
+
+impl Aperture {
+    /// `NV_MMU_VER2_PTE_APERTURE` (2:1) for it (`kgmmuFmtInitPteApertures_GM10X`, kern_gmmu_fmt_gm10x.c:50-67;
+    /// pascal/gp100/dev_mmu.h:79-83): VIDEO_MEMORY 0, SYSTEM_COHERENT_MEMORY 2, SYSTEM_NON_COHERENT_MEMORY 3.
+    pub const fn pte_field(self) -> u64 {
+        match self {
+            Self::Video => 0,
+            Self::SysCoh => 2,
+            Self::SysNonCoh => 3,
+        }
+    }
+
+    /// `NV_MMU_VER2_PTE_VOL` (3:3): set for system memory. Stock's map path takes the GPU cache attribute of the
+    /// memory (`dmaIsDefaultGpuUncached_GM107`, virt_mem_allocator_gm107.c:270-293, used at 1323-1324), and system
+    /// memory allocated without `GPU_CACHEABLE` is GPU-uncached (mem.c:1080-1095); video memory is never volatile.
+    pub const fn volatile(self) -> bool {
+        !matches!(self, Self::Video)
+    }
+}
+
+/// An MMU v2 4 KiB PTE (pascal/gp100/dev_mmu.h:120-140): `VALID`, `ADDRESS` 53:8 = `pa >> 12`, kind 0, `APERTURE`
+/// ([`Aperture::pte_field`]) and `VOL` for system memory ([`Aperture::volatile`]).
+pub const fn mmu_v2_pte_4k(pa: u64, aperture: Aperture) -> u64 {
+    let vol = if aperture.volatile() { 1 << 3 } else { 0 };
+    (pa >> 4) | 1 | (aperture.pte_field() << 1) | vol
 }
 
 // ---- the kernel side's own video memory ----
@@ -780,14 +814,56 @@ mod tests {
     fn mmu_v2_4k_ptes_as_map4k_wrote_them() {
         // video memory: valid, aperture 0, address 53:8
         assert_eq!(
-            mmu_v2_pte_4k(0x5_d040_1000, false),
+            mmu_v2_pte_4k(0x5_d040_1000, Aperture::Video),
             (0x5_d040_1000 >> 4) | 1
         );
         // coherent system memory: aperture 2 and VOL
         assert_eq!(
-            mmu_v2_pte_4k(0x1_2345_6000, true),
+            mmu_v2_pte_4k(0x1_2345_6000, Aperture::SysCoh),
             (0x1_2345_6000 >> 4) | 1 | 4 | 8
         );
+        // non-coherent system memory (the CeUtils pushbuffer): aperture 3 and VOL
+        assert_eq!(
+            mmu_v2_pte_4k(0x1_2345_6000, Aperture::SysNonCoh),
+            (0x1_2345_6000 >> 4) | 1 | 6 | 8
+        );
+    }
+
+    #[test]
+    fn mmu_v2_4k_ptes_keep_the_golden_encodings() {
+        // the encoding before the aperture argument (`sys: bool`): the golden context's video-memory buffers
+        // (false) and its FECS event buffer in cached system memory (true) map bit for bit as they did
+        let before = |pa: u64, sys: bool| (pa >> 4) | 1 | if sys { (2 << 1) | (1 << 3) } else { 0 };
+        for pa in [
+            0u64,
+            0x1000,
+            0x5_d040_1000,
+            0x5_f47f_f000,
+            0x1_2345_6000,
+            0xf_ffff_f000,
+            (1 << 52) - 0x1000,
+        ] {
+            assert_eq!(mmu_v2_pte_4k(pa, Aperture::Video), before(pa, false));
+            assert_eq!(mmu_v2_pte_4k(pa, Aperture::SysCoh), before(pa, true));
+            // the non-coherent PTE differs from the coherent one only in APERTURE (2:1)
+            assert_eq!(
+                mmu_v2_pte_4k(pa, Aperture::SysNonCoh) ^ mmu_v2_pte_4k(pa, Aperture::SysCoh),
+                1 << 1
+            );
+        }
+        // the fields: APERTURE 2:1 and VOL 3:3 (pascal/gp100/dev_mmu.h:120-126)
+        for (aperture, field, vol) in [
+            (Aperture::Video, 0, 0),
+            (Aperture::SysCoh, 2, 1),
+            (Aperture::SysNonCoh, 3, 1),
+        ] {
+            let pte = mmu_v2_pte_4k(0, aperture);
+            assert_eq!(pte & 1, 1);
+            assert_eq!((pte >> 1) & 3, field);
+            assert_eq!((pte >> 3) & 1, vol);
+            // kind 0, no privilege, read-only or encryption bits
+            assert_eq!(pte & !0xf, 0);
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::dma::LinuxDma;
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, DmaBuf, EINVAL, ENOMEM, ENOSPC};
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::gpu::gsp_client::Aperture;
 use nv_rs_core::gpu::gsp_objects::{self as objabi, buffer_id, CtxBuffer, PromoteEntry};
 use nv_rs_core::gpu::gsp_rpc::{MemDescParams, ADDR_FBMEM, ADDR_SYSMEM};
 
@@ -951,6 +952,17 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     r
 }
 
+/// The aperture a golden buffer is mapped with ([`crate::ga10x_mem::Ga10xMem::map4k_range`]): the FECS event buffer
+/// (`sys`) is the layer's cached system memory ([`SysPool`]), coherent (`GMMU_APERTURE_SYS_COH`, kern_gmmu.c:622-642),
+/// every other one video memory.
+fn sys_aperture(sys: bool) -> Aperture {
+    if sys {
+        Aperture::SysCoh
+    } else {
+        Aperture::Video
+    }
+}
+
 /// Frees a golden attempt's temporaries: the VA space's tables and the buffers. Only once GSP-RM has no golden client.
 #[inline(never)]
 fn golden_release(g: &mut Ga10xGpu, t: GoldenTemps) {
@@ -1059,7 +1071,7 @@ fn golden_run(
             ),
         };
         if pa != 0 {
-            g.mem.map4k_range(root, gva[i], pa, sz, sys)?;
+            g.mem.map4k_range(root, gva[i], pa, sz, sys_aperture(sys))?;
         }
     }
     g.mem.tlb_invalidate(0)?;
@@ -2566,7 +2578,7 @@ fn golden_run_620(
         };
         if align != 0 {
             va = fw::align_up(va, align.max(0x1_0000));
-            g.mem.map4k_range(root, va, pa, size, sys)?;
+            g.mem.map4k_range(root, va, pa, size, sys_aperture(sys))?;
             e.virt = va;
             e.nonmapped = false;
             va += fw::align_up(size, 0x1000);
