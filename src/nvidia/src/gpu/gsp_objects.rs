@@ -759,6 +759,104 @@ pub fn decode_rc_triggered(payload: &[u8]) -> Option<RcTriggered> {
 /// `krcErrorNotifyClients_KERNEL` posts on a channel error (kernel_rc_notification.c:533-561).
 pub const NV2080_NOTIFIERS_RC_ERROR: u32 = 37;
 
+// ---- a subdevice's notification actions ----
+
+/// `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION` (ctrl2080event.h:83-95; 20 bytes: event, action,
+/// bNotifyState, info32, info16).
+pub const SET_NOTIFICATION_CMD: u32 = 0x2080_0301;
+pub const SET_NOTIFICATION_PARAMS: usize = 20;
+/// `NV2080_NOTIFIERS_MAXCOUNT` and `NV2080_NOTIFIERS_TIMER` (cl2080_notification.h:245, 47).
+pub const NOTIFIERS_MAXCOUNT: u32 = 204;
+pub const NOTIFIERS_TIMER: u32 = 11;
+/// `NV2080_CTRL_EVENT_SET_NOTIFICATION_ACTION_*` (ctrl2080event.h:92-94).
+pub const NOTIFY_ACTION_DISABLE: u32 = 0;
+pub const NOTIFY_ACTION_SINGLE: u32 = 1;
+pub const NOTIFY_ACTION_REPEAT: u32 = 2;
+
+/// `Subdevice::notifyActions[NV2080_NOTIFIERS_MAXCOUNT]`: DISABLE (the default), SINGLE or
+/// REPEAT per notifier, as bits. `gpuNotifySubDeviceEvent` posts a subdevice's events of a
+/// notifier only when its action is not DISABLE, and a SINGLE one goes back to DISABLE once it
+/// fired (gpu_rmapi.c:703-727).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NotifyActions {
+    single: [u64; 4],
+    repeat: [u64; 4],
+}
+
+impl NotifyActions {
+    pub const NONE: Self = Self {
+        single: [0; 4],
+        repeat: [0; 4],
+    };
+
+    fn bit(index: u32) -> Option<(usize, u64)> {
+        (index < NOTIFIERS_MAXCOUNT).then(|| ((index / 64) as usize, 1u64 << (index % 64)))
+    }
+
+    /// The action of notifier `index` (DISABLE for one that does not exist).
+    pub fn get(&self, index: u32) -> u32 {
+        match Self::bit(index) {
+            Some((w, b)) if self.single[w] & b != 0 => NOTIFY_ACTION_SINGLE,
+            Some((w, b)) if self.repeat[w] & b != 0 => NOTIFY_ACTION_REPEAT,
+            _ => NOTIFY_ACTION_DISABLE,
+        }
+    }
+
+    /// Notifier `index` gets `action` (SINGLE or REPEAT; anything else disables it).
+    pub fn put(&mut self, index: u32, action: u32) {
+        if let Some((w, b)) = Self::bit(index) {
+            self.single[w] &= !b;
+            self.repeat[w] &= !b;
+            match action {
+                NOTIFY_ACTION_SINGLE => self.single[w] |= b,
+                NOTIFY_ACTION_REPEAT => self.repeat[w] |= b,
+                _ => {}
+            }
+        }
+    }
+
+    /// Every notifier is DISABLE.
+    pub fn is_empty(&self) -> bool {
+        self.single.iter().chain(self.repeat.iter()).all(|w| *w == 0)
+    }
+
+    /// The action switch of `subdeviceCtrlCmdEventSetNotification` (subdevice_ctrl_event_kernel.c:
+    /// 124-150), after its checks ([`set_notification_check`]) and GSP-RM's acceptance: SINGLE or
+    /// REPEAT only from DISABLE (else INVALID_STATE), DISABLE always, anything else
+    /// INVALID_ARGUMENT. `Err(status)`: nothing changed.
+    pub fn transition(&mut self, event: u32, action: u32) -> core::result::Result<(), u32> {
+        const INVALID_ARGUMENT: u32 = 0x1f;
+        const INVALID_STATE: u32 = 0x40;
+        match action {
+            NOTIFY_ACTION_SINGLE | NOTIFY_ACTION_REPEAT => {
+                if self.get(event) != NOTIFY_ACTION_DISABLE {
+                    return Err(INVALID_STATE);
+                }
+                self.put(event, action);
+                Ok(())
+            }
+            NOTIFY_ACTION_DISABLE => {
+                self.put(event, action);
+                Ok(())
+            }
+            _ => Err(INVALID_ARGUMENT),
+        }
+    }
+}
+
+/// The checks `subdeviceCtrlCmdEventSetNotification` makes before anything else
+/// (subdevice_ctrl_event_kernel.c:93-110): an event must be on the subdevice (`listed`, else
+/// INVALID_STATE), and the notifier must exist and not be the timer's (else INVALID_ARGUMENT).
+pub fn set_notification_check(listed: bool, event: u32) -> core::result::Result<(), u32> {
+    if !listed {
+        return Err(0x40);
+    }
+    if event >= NOTIFIERS_MAXCOUNT || event == NOTIFIERS_TIMER {
+        return Err(0x1f);
+    }
+    Ok(())
+}
+
 // ---- which controls on the GSP-client layer's objects go to GSP-RM ----
 
 /// How a control aimed at an object the GSP-client layer runs (a channel group, channel,

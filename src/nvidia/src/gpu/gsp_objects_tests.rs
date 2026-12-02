@@ -843,3 +843,52 @@ fn r620_object_sequence_over_the_linked_queues() {
     );
     gsp.assert_balanced();
 }
+
+// ---- a subdevice's notification actions ----
+
+/// `subdeviceCtrlCmdEventSetNotification` (subdevice_ctrl_event_kernel.c:83-154): no event on the
+/// subdevice is INVALID_STATE before anything else; then the notifier range and the timer's.
+#[test]
+fn set_notification_checks_follow_cpu_rm() {
+    assert_eq!(set_notification_check(false, 37), Err(0x40));
+    assert_eq!(set_notification_check(false, 1000), Err(0x40));
+    assert_eq!(set_notification_check(true, NOTIFIERS_MAXCOUNT), Err(0x1f));
+    assert_eq!(set_notification_check(true, NOTIFIERS_TIMER), Err(0x1f));
+    assert_eq!(set_notification_check(true, NV2080_NOTIFIERS_RC_ERROR), Ok(()));
+    assert_eq!(set_notification_check(true, NOTIFIERS_MAXCOUNT - 1), Ok(()));
+    assert_eq!(
+        crate::rmapi::server::control_info(SET_NOTIFICATION_CMD)
+            .expect("in the control table")
+            .param_size as usize,
+        SET_NOTIFICATION_PARAMS
+    );
+}
+
+/// Every notifier starts DISABLE; SINGLE and REPEAT only from DISABLE, DISABLE always, any other
+/// action INVALID_ARGUMENT, and a refused change changes nothing.
+#[test]
+fn notify_actions_transitions() {
+    let mut a = NotifyActions::NONE;
+    assert!(a.is_empty());
+    for i in 0..NOTIFIERS_MAXCOUNT {
+        assert_eq!(a.get(i), NOTIFY_ACTION_DISABLE);
+    }
+    assert_eq!(a.transition(37, NOTIFY_ACTION_SINGLE), Ok(()));
+    assert_eq!(a.get(37), NOTIFY_ACTION_SINGLE);
+    assert_eq!(a.transition(37, NOTIFY_ACTION_REPEAT), Err(0x40));
+    assert_eq!(a.get(37), NOTIFY_ACTION_SINGLE);
+    assert_eq!(a.transition(203, NOTIFY_ACTION_REPEAT), Ok(()));
+    assert_eq!(a.get(203), NOTIFY_ACTION_REPEAT);
+    assert_eq!(a.transition(5, 3), Err(0x1f));
+    assert_eq!(a.get(5), NOTIFY_ACTION_DISABLE);
+    // a fired SINGLE goes back to DISABLE (gpu_rmapi.c:703-727)
+    a.put(37, NOTIFY_ACTION_DISABLE);
+    assert_eq!(a.get(37), NOTIFY_ACTION_DISABLE);
+    assert!(!a.is_empty());
+    assert_eq!(a.transition(203, NOTIFY_ACTION_DISABLE), Ok(()));
+    assert!(a.is_empty());
+    // notifiers past the table do not exist
+    a.put(NOTIFIERS_MAXCOUNT, NOTIFY_ACTION_REPEAT);
+    assert_eq!(a.get(NOTIFIERS_MAXCOUNT), NOTIFY_ACTION_DISABLE);
+    assert!(a.is_empty());
+}

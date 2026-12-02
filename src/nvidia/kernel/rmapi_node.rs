@@ -1875,7 +1875,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             let params_slice = block(params, params_length);
             // GPUs run by a GSP-client layer (GA10x, the R620 Ada session) are routed per GPU (gsp_route.rs)
             if crate::gsp_route::active() {
-                if let Some(v) = crate::gsp_route::pre(owner, escape, top, params_slice, block(nested, nested_length)) {
+                if let Some(v) =
+                    crate::gsp_route::pre(&*node, owner, escape, top, params_slice, block(nested, nested_length))
+                {
                     return v;
                 }
             }

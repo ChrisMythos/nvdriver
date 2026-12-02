@@ -254,6 +254,7 @@ fn drop_subtree(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, object: u32) {
             e.used = false;
             if e.lazy {
                 crate::gsp_bringup::r620_forget(client, object);
+                forget_actions(gpu, client, Some(object));
             }
             if let Some(g) = g.as_deref_mut() {
                 objs::obj_free(g, client, object);
@@ -274,6 +275,7 @@ fn drop_subtree(g: Option<&mut Ga10xGpu>, gpu: u32, client: u32, object: u32) {
                 t[i].used = false;
                 if e.lazy {
                     crate::gsp_bringup::r620_forget(client, e.object);
+                    forget_actions(gpu, client, Some(e.object));
                 }
                 if let Some(g) = g.as_deref_mut() {
                     objs::obj_free(g, client, e.object);
@@ -293,6 +295,7 @@ fn drop_client(gpu: u32, client: u32) {
             e.used = false;
         }
     }
+    forget_actions(gpu, client, None);
 }
 
 /// Forgets every mirror of `gpu` (its GSP-RM session ended). Under the RM API node's lock.
@@ -302,8 +305,112 @@ pub(crate) fn forget_gpu(gpu: u32) {
             e.used = false;
         }
     }
+    for a in actions().iter_mut() {
+        if a.gpu == gpu {
+            a.used = false;
+        }
+    }
     recount_r620_events();
 }
+
+// ---- the notification actions of the R620 session's subdevices ----
+
+/// `Subdevice::notifyActions` of an R620 subdevice with at least one notifier enabled (DISABLE, the default, needs no
+/// entry).
+#[derive(Clone, Copy)]
+struct Actions {
+    used: bool,
+    gpu: u32,
+    client: u32,
+    subdevice: u32,
+    actions: objabi::NotifyActions,
+}
+
+const NO_ACTIONS: Actions = Actions {
+    used: false,
+    gpu: 0,
+    client: 0,
+    subdevice: 0,
+    actions: objabi::NotifyActions::NONE,
+};
+const MAX_ACTIONS: usize = 64;
+static mut ACTIONS: [Actions; MAX_ACTIONS] = [NO_ACTIONS; MAX_ACTIONS];
+
+fn actions() -> &'static mut [Actions; MAX_ACTIONS] {
+    unsafe { &mut *core::ptr::addr_of_mut!(ACTIONS) }
+}
+
+/// The actions of `client`'s subdevice `subdevice` (every subdevice of the client when `None`) go with it.
+fn forget_actions(gpu: u32, client: u32, subdevice: Option<u32>) {
+    for a in actions().iter_mut() {
+        if a.used && a.gpu == gpu && a.client == client && subdevice.is_none_or(|s| s == a.subdevice) {
+            a.used = false;
+        }
+    }
+}
+
+/// `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION` on an R620 subdevice, as `subdeviceCtrlCmdEventSetNotification`
+/// (subdevice_ctrl_event_kernel.c:83-154) runs on a GSP client: its checks (`gsp_objects::set_notification_check`),
+/// GSP-RM's subdevice gets the control first (`IS_FW_CLIENT`, 112-122: its refusal is the answer, and GSP-RM posts
+/// the subdevice's events from then on), then the action switch (`NotifyActions::transition`). The RM status.
+#[inline(never)]
+fn r620_set_notification(
+    node: &Node,
+    g: &mut Ga10xGpu,
+    m: Mirror,
+    client: u32,
+    subdevice: u32,
+    params: &mut [u8],
+) -> u32 {
+    let (event, action) = (rd(params, 0), rd(params, 4));
+    let listed = node
+        .classes
+        .events
+        .events
+        .iter()
+        .flatten()
+        .any(|e| e.client == client && e.source == subdevice);
+    if let Err(st) = objabi::set_notification_check(listed, event) {
+        return st;
+    }
+    let st = crate::gsp_bringup::r620_mirror_client(client);
+    if st != 0 {
+        return st;
+    }
+    let st = status(g.rm_control(client, subdevice, objabi::SET_NOTIFICATION_CMD, params));
+    if st != 0 {
+        return st;
+    }
+    let t = actions();
+    let entry = t
+        .iter()
+        .position(|a| a.used && a.gpu == m.gpu && a.client == client && a.subdevice == subdevice);
+    let mut now = entry.map_or(objabi::NotifyActions::NONE, |i| t[i].actions);
+    if let Err(st) = now.transition(event, action) {
+        return st;
+    }
+    match entry {
+        Some(i) => {
+            t[i].actions = now;
+            t[i].used = !now.is_empty();
+        }
+        None if now.is_empty() => {}
+        None => {
+            let Some(a) = t.iter_mut().find(|a| !a.used) else {
+                return ST_INSUFFICIENT_RESOURCES;
+            };
+            *a = Actions {
+                used: true,
+                gpu: m.gpu,
+                client,
+                subdevice,
+                actions: now,
+            };
+        }
+    }
+    0
+}
+
 #[inline(never)]
 fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
     if find_root(g.gpu_id, client).is_some() {
@@ -377,6 +484,7 @@ fn validate(cmd: u32, params_len: usize) -> Result<(), u32> {
 /// kernel side's own. `Some(ioctl result)` when handled.
 #[inline(never)]
 pub(crate) fn pre(
+    node: &Node,
     owner: u64,
     escape: u32,
     top: &mut [u8],
@@ -420,7 +528,7 @@ pub(crate) fn pre(
         return None;
     }
     if m.lazy {
-        return r620_pre_lazy(m, client, object, cmd, top, params, nested);
+        return r620_pre_lazy(node, m, client, object, cmd, top, params, nested);
     }
     let g = layer(m.gpu)?;
     if g.r620 {
@@ -593,9 +701,12 @@ pub(crate) fn pre(
 
 /// A control on an R620 object the forwarder mirrors (root, device, subdevice, VA space): only the controls CPU-RM
 /// answers from the objects this layer runs are answered here (the channel list on the device, the context buffer
-/// size on the subdevice); everything else stays with nvdriver's server and the R620 forwarder.
+/// size and the notification actions on the subdevice); everything else stays with nvdriver's server and the R620
+/// forwarder.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn r620_pre_lazy(
+    node: &Node,
     m: Mirror,
     client: u32,
     object: u32,
@@ -660,10 +771,22 @@ fn r620_pre_lazy(
             );
             Some(0)
         }
-        _ => {
-            let _ = object;
-            None
+        // the subdevice's notification actions are CPU-RM's, GSP-RM's subdevice gets the control too
+        objabi::SET_NOTIFICATION_CMD
+            if m.class == 0x2080 && params.len() == objabi::SET_NOTIFICATION_PARAMS =>
+        {
+            let st = r620_set_notification(node, g, m, client, object, params);
+            wr(top, 28, st);
+            trace(
+                b"R620 kernel-side: set notification (subdevice, event, action, status)\0",
+                object,
+                rd(params, 0),
+                rd(params, 4),
+                st,
+            );
+            Some(0)
         }
+        _ => None,
     }
 }
 
@@ -1795,20 +1918,29 @@ fn post_source_events(node: &Node, client: u32, source: u32, index: u32) -> u32 
     n
 }
 
-/// `gpuNotifySubDeviceEvent`: every event registered for `index` on a subdevice of `gpu`, whichever client. The
-/// number posted.
+/// `gpuNotifySubDeviceEvent` (gpu_rmapi.c:624-732): on every subdevice of `gpu`, whichever client, whose action for
+/// `index` is not DISABLE (the default; `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION` sets it, `r620_set_notification`)
+/// every event registered for `index` is posted; a SINGLE action goes back to DISABLE after it fired. The number
+/// posted.
 fn post_subdevice_events(node: &Node, gpu: u32, index: u32) -> u32 {
     let mut n = 0;
-    for e in node.classes.events.events.iter().flatten() {
-        if e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK != index {
+    for a in actions().iter_mut().filter(|a| a.used && a.gpu == gpu) {
+        let action = a.actions.get(index);
+        if action == objabi::NOTIFY_ACTION_DISABLE {
             continue;
         }
-        let on_gpu = node
-            .classes
-            .find(e.client, e.source)
-            .is_some_and(|s| s.gpu_id == gpu && s.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice);
-        if on_gpu && post_record(node, e.record) {
-            n += 1;
+        for e in node.classes.events.events.iter().flatten() {
+            if e.client == a.client
+                && e.source == a.subdevice
+                && e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK == index
+                && post_record(node, e.record)
+            {
+                n += 1;
+            }
+        }
+        if action == objabi::NOTIFY_ACTION_SINGLE {
+            a.actions.put(index, objabi::NOTIFY_ACTION_DISABLE);
+            a.used = !a.actions.is_empty();
         }
     }
     n
