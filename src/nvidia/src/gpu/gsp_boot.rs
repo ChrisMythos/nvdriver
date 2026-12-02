@@ -1596,7 +1596,10 @@ mod tests {
         assert!(io.0.is_empty());
 
         io.0 = [(0x1183a4, 8192)].into();
-        assert_eq!(read_ada_framebuffer_bounds(&mut io).unwrap().usable_bytes, 8 << 30);
+        assert_eq!(
+            read_ada_framebuffer_bounds(&mut io).unwrap().usable_bytes,
+            8 << 30
+        );
         assert!(io.0.is_empty());
 
         io.0 = [(0x1183a4, 0)].into();

@@ -44,7 +44,7 @@ pub fn encode_tsg_alloc_620(out: &mut [u8], request: &[u8], tsg_id: u32) -> Resu
     let out = out
         .get_mut(..TSG_ALLOC_PARAMS_620)
         .ok_or(Error::Truncated)?;
-    if tsg_id > 0xffff || tsg_id < GSP_RESERVED_TSGS {
+    if !(GSP_RESERVED_TSGS..=0xffff).contains(&tsg_id) {
         return Err(Error::BadLayout);
     }
     super::ga10x_gsp::zero(out);

@@ -212,8 +212,8 @@ fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
                         1 => payload.fill(0xff),
                         _ => rng.fill(&mut payload),
                     }
-                    let nonnull = size != 0 || rng.next() % 8 == 0;
-                    let flags = if rng.next() % 16 == 0 {
+                    let nonnull = size != 0 || rng.next().is_multiple_of(8);
+                    let flags = if rng.next().is_multiple_of(16) {
                         rng.next() as u32
                     } else {
                         0
@@ -471,7 +471,7 @@ mod codec {
             );
             let arch = ARCHS[(rng.next() % 8) as usize];
             let pages = arch.capability().page_sizes;
-            let page = if rng.next() % 8 == 0 {
+            let page = if rng.next().is_multiple_of(8) {
                 rng.next()
             } else {
                 pages[(rng.next() as usize) % pages.len()]

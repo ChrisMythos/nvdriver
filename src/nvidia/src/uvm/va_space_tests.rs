@@ -3248,7 +3248,7 @@ fn free_620_frees_the_range_that_starts_at_base() {
             &mut mock,
             0x20_0000,
             0x20_0000,
-            &[entry.clone()],
+            core::slice::from_ref(&entry),
             1
         ),
         0
@@ -3439,7 +3439,7 @@ fn map_external_620_has_no_plc_check() {
             &mut mock,
             0x20_0000,
             0x20_0000,
-            &[entry.clone()],
+            core::slice::from_ref(&entry),
             1
         ),
         DEVICE
@@ -3730,12 +3730,11 @@ fn libcuda_620_sequence_runs_on_both_file_objects() {
     // A second context reuses the same GPU VA space handle.
     step(ioctl::UVM_REGISTER_GPU_VASPACE, &va_space, 0);
     step(ioctl::UVM_UNREGISTER_GPU_VASPACE, &[(0, &UUID_A)], 0);
-    for space in [va_file.va_space().unwrap()] {
-        assert_eq!(
-            (space.ranges().count(), space.registered_channels()),
-            (0, 0)
-        );
-    }
+    let space = va_file.va_space().unwrap();
+    assert_eq!(
+        (space.ranges().count(), space.registered_channels()),
+        (0, 0)
+    );
     let kernel_space = kernel.va_space().unwrap();
     assert_eq!(
         (

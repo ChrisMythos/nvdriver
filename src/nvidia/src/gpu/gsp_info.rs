@@ -904,18 +904,40 @@ mod tests {
             (0x54, None),       // NV2080_ENGINE_TYPE_LAST
         ];
         for (nv2080, rm) in cases {
-            assert_eq!(rm_engine_type_from_nv2080(nv2080), rm, "NV2080 engine type {nv2080:#x}");
+            assert_eq!(
+                rm_engine_type_from_nv2080(nv2080),
+                rm,
+                "NV2080 engine type {nv2080:#x}"
+            );
         }
         // The stock AD102 GET_ENGINES_V2 list (captures/stock-ad102, cuda-probe) in RM numbering.
         let stock = [0x01, 0x09, 0x0a, 0x0b, 0x0c, 0x13, 0x1c, 0x1d, 0x22, 0x33];
         let rm = stock.map(|t| rm_engine_type_from_nv2080(t).unwrap());
-        assert_eq!(rm, [0x01, 0x09, 0x0a, 0x0b, 0x0c, 0x1d, 0x26, 0x27, 0x2d, 0x3e]);
+        assert_eq!(
+            rm,
+            [0x01, 0x09, 0x0a, 0x0b, 0x0c, 0x1d, 0x26, 0x27, 0x2d, 0x3e]
+        );
         // Every NV2080 value maps back through the GMC table's RM numbering of the same engine.
-        assert_eq!(rm_engine_type_from_nv2080(0x13), rm_engine_type_from_gmc(0x03, 0));
-        assert_eq!(rm_engine_type_from_nv2080(0x1b), rm_engine_type_from_gmc(0x04, 0));
-        assert_eq!(rm_engine_type_from_nv2080(0x26), rm_engine_type_from_gmc(0x0d, 0));
-        assert_eq!(rm_engine_type_from_nv2080(0x33), rm_engine_type_from_gmc(0x13, 0));
-        assert_eq!(rm_engine_type_from_nv2080(0x34), rm_engine_type_from_gmc(0x02, 10));
+        assert_eq!(
+            rm_engine_type_from_nv2080(0x13),
+            rm_engine_type_from_gmc(0x03, 0)
+        );
+        assert_eq!(
+            rm_engine_type_from_nv2080(0x1b),
+            rm_engine_type_from_gmc(0x04, 0)
+        );
+        assert_eq!(
+            rm_engine_type_from_nv2080(0x26),
+            rm_engine_type_from_gmc(0x0d, 0)
+        );
+        assert_eq!(
+            rm_engine_type_from_nv2080(0x33),
+            rm_engine_type_from_gmc(0x13, 0)
+        );
+        assert_eq!(
+            rm_engine_type_from_nv2080(0x34),
+            rm_engine_type_from_gmc(0x02, 10)
+        );
     }
 
     #[test]
