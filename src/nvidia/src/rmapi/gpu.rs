@@ -5501,6 +5501,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         }
                     });
                 }
+                // NV00DE_CTRL_CMD_REQUEST_DATA_POLL (ctrl00de.h:51-57): a CPU-RM control of the
+                // RM_USER_SHARED_DATA object (flags 0x8, no ROUTE_TO_PHYSICAL,
+                // g_gpu_user_shared_data_nvoc.c:101-103). The R620 runtime has GSP-RM poll every
+                // field once the page is live, stock's FORCE_ENABLE mode: NV_OK without an RPC
+                // (gpu_user_shared_data.c:761-764); NOT_SUPPORTED while nothing polls
+                // (`_rusdPollingSupported`, :758-759).
+                ctrl_ext10::CMD_CLS_00DE_0001 if object.class == memory::CLASS_USER_SHARED_DATA => {
+                    return if self.os.ada_rusd_polling(entry.gpu_id) {
+                        status::OK
+                    } else {
+                        status::NOT_SUPPORTED
+                    };
+                }
                 // `subdeviceCtrlCmdGetGpuFabricProbeInfo_IMPL` (flags 0x118: CPU-RM answers;
                 // subdevice_ctrl_gpu_kernel.c:3290-3295): Ada has no KernelNvlink, so
                 // `gpuFabricProbeIsSupported` is false (gpu_fabric_probe.c:2262-2265) and only

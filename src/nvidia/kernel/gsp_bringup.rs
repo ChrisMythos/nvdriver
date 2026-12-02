@@ -1479,6 +1479,18 @@ pub(crate) fn r620_usd_token() -> u64 {
     rm_forward().usd_token
 }
 
+/// Whether the running GSP-RM session polls every shared-data field into the page (`rm_usd_start` succeeded).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_usd_polling(_gpu: u32) -> bool {
+    let state = rm_forward();
+    !state.pci.is_null() && state.usd_sent
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) fn r620_usd_polling(_gpu: u32) -> bool {
+    false
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn r620_usd_register(token: u64, dma: u64) {
     let state = rm_forward();
@@ -1545,6 +1557,9 @@ pub(crate) fn r620_ada_gr_info(_gpu: u32, _client: u32, _subdevice: u32, _index:
 }
 
 const RUSD_SEQ_VALID: u64 = 0xff00_0000_0000_0002;
+/// `NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT` (nvrm_registry.h:3356).
+#[cfg(not(nv_rs_edu_guest))]
+const RUSD_POLLING_INTERVAL_MS: u32 = 250;
 const FB_INFO_BAR1_SIZE: u32 = 0x05;
 const FB_INFO_HEAP_SIZE: u32 = 0x09;
 const FB_INFO_HEAP_FREE: u32 = 0x16;
@@ -1592,7 +1607,10 @@ fn rm_usd_publish_memory(state: &mut RmForward, ids: (u32, u32)) {
 }
 
 /// `_gpushareddataInitGsp` and the first data-poll request: GSP-RM learns the page and
-/// starts filling it for every field.
+/// starts filling it for every field, every `NV_REG_STR_RM_RUSD_POLLING_INTERVAL_DEFAULT` (250 ms,
+/// nvrm_registry.h:3356) as `_gpushareddataInitPollingFrequency` sets it for a non-Tesla board
+/// (gpu_user_shared_data.c:365-398). With every field polled from here on, REQUEST_DATA_POLL is answered OK
+/// without an RPC, as stock does under FORCE_ENABLE (gpu_user_shared_data.c:761-764; `rmapi::gpu`).
 #[cfg(not(nv_rs_edu_guest))]
 fn rm_usd_start(state: &mut RmForward, client: u32, subdevice: u32) {
     let ids = (client, subdevice);
@@ -1605,7 +1623,7 @@ fn rm_usd_start(state: &mut RmForward, client: u32, subdevice: u32) {
         return;
     }
     state.usd_params[..8].copy_from_slice(&u64::MAX.to_le_bytes());
-    state.usd_params[8..12].copy_from_slice(&1000u32.to_le_bytes());
+    state.usd_params[8..12].copy_from_slice(&RUSD_POLLING_INTERVAL_MS.to_le_bytes());
     state.usd_params[12..16].copy_from_slice(&[0; 4]);
     if rm_usd_control(state, ids, 0x2080_0aff, buffer, 16) != 0 {
         return;

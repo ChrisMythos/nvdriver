@@ -80,6 +80,10 @@ impl OsMemory for KernelOs {
         crate::gsp_bringup::r620_ada_gr_info(gpu, client, subdevice, index, value)
     }
 
+    fn ada_rusd_polling(&mut self, gpu: u32) -> bool {
+        crate::gsp_bringup::r620_usd_polling(gpu)
+    }
+
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
     /// more than one page are NOT_SUPPORTED; past the node's page budget NO_MEMORY (0x51).
     /// The cache type is recorded only: the pages keep the kernel's cached attribute.

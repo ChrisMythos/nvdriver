@@ -1206,6 +1206,13 @@ pub trait OsMemory {
         status::NOT_SUPPORTED
     }
 
+    /// Whether GSP-RM 620 of this GPU polls every RM_USER_SHARED_DATA field into the shared page
+    /// already: the R620 runtime sends `SET_DATA_POLL` with mask ~0 once the page is known
+    /// (stock's `RmDebugRusdPolling = FORCE_ENABLE`, gpu_user_shared_data.c:310-317).
+    fn ada_rusd_polling(&mut self, _gpu: u32) -> bool {
+        false
+    }
+
     /// `nv_alloc_pages` of `count` 4 KiB pages in granules of `page` bytes (zeroed,
     /// encrypted as the host is; `node` is a NUMA node or -1).
     fn alloc_pages(

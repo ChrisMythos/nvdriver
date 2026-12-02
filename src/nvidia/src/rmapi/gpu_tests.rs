@@ -3115,3 +3115,164 @@ fn ada_route_to_physical_controls_are_left_to_gsp() {
     );
     let _ = (ada.device, ada.gpu_id);
 }
+
+/// The operating-system side of the Ada fixture: no pages except the shared-data page, a
+/// switch for RUSD polling, a recorded GSP-RM session for list controls and the PCIe link
+/// registers.
+#[derive(Default)]
+struct AdaOs {
+    polling: bool,
+}
+
+impl super::memory::OsMemory for AdaOs {
+    fn ada_rusd_polling(&mut self, _gpu: u32) -> bool {
+        self.polling
+    }
+    fn shared_pages(&mut self, _gpu: u32) -> Result<u64, nv_rs_abi::NvStatus> {
+        Ok(7)
+    }
+    fn alloc_pages(
+        &mut self,
+        gpu: u32,
+        count: u64,
+        page: u64,
+        contiguous: bool,
+        cache: u32,
+        node: i32,
+    ) -> Result<u64, nv_rs_abi::NvStatus> {
+        super::memory::NoOs.alloc_pages(gpu, count, page, contiguous, cache, node)
+    }
+    fn free_pages(&mut self, _: u32, _: u64, _: u64, _: bool, _: u32) {}
+    fn kernel_map(&mut self, gpu: u32, pages: u64, size: u64) -> Result<(), nv_rs_abi::NvStatus> {
+        super::memory::NoOs.kernel_map(gpu, pages, size)
+    }
+    fn kernel_unmap(&mut self, _: u32, _: u64) {}
+    fn user_map(
+        &mut self,
+        pages: u64,
+        page_index: u64,
+        page_offset: u32,
+        size: u64,
+        protection: u32,
+    ) -> Result<u64, nv_rs_abi::NvStatus> {
+        super::memory::NoOs.user_map(pages, page_index, page_offset, size, protection)
+    }
+    fn user_unmap(&mut self, _: u64, _: u64) {}
+    fn match_offset(&mut self, _: u64, _: u64) -> Option<u64> {
+        None
+    }
+    fn add_context(&mut self, context: &super::memory::MappingContext) -> nv_rs_abi::NvStatus {
+        super::memory::NoOs.add_context(context)
+    }
+    fn lock_user_pages(
+        &mut self,
+        address: u64,
+        count: u64,
+        writable: bool,
+    ) -> Result<u64, nv_rs_abi::NvStatus> {
+        super::memory::NoOs.lock_user_pages(address, count, writable)
+    }
+    fn unlock_user_pages(&mut self, _: u64, _: u64, _: bool) {}
+    fn lookup_user_io(&mut self, address: u64, count: u64) -> nv_rs_abi::NvStatus {
+        super::memory::NoOs.lookup_user_io(address, count)
+    }
+    fn register_user_pages(
+        &mut self,
+        gpu: u32,
+        lock: u64,
+        count: u64,
+        unprotected: bool,
+    ) -> Result<u64, nv_rs_abi::NvStatus> {
+        super::memory::NoOs.register_user_pages(gpu, lock, count, unprotected)
+    }
+    fn unregister_user_pages(&mut self, _: u32, _: u64, _: u64) {}
+    fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> nv_rs_abi::NvStatus {
+        super::memory::NoOs.reserve_page_tables(gpu, base, size)
+    }
+    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn map_video(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        descriptor: i32,
+    ) -> Result<u64, nv_rs_abi::NvStatus> {
+        super::memory::NoOs.map_video(gpu, offset, length, descriptor)
+    }
+    fn unmap_video(&mut self, _: u32, _: u64) {}
+}
+
+impl Ada {
+    /// `NV_ESC_RM_ALLOC` of `class` below `parent` with `os`: the status and the new handle.
+    fn alloc(&mut self, os: &mut AdaOs, parent: u32, class: u32, params: &mut [u8]) -> (u32, u32) {
+        let mut top = [0u8; 0x30];
+        top[0..4].copy_from_slice(&self.client.to_le_bytes());
+        top[4..8].copy_from_slice(&parent.to_le_bytes());
+        top[12..16].copy_from_slice(&class.to_le_bytes());
+        if !params.is_empty() {
+            top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        }
+        let call = Call {
+            caller: self.who,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        match self.node.prepare(&call, &mut top) {
+            Step::Finish(result) => assert_eq!(result, 0),
+            Step::Copy { len, .. } => {
+                assert_eq!(len, params.len());
+                let mut writes = UserWrites::default();
+                let result = self.node.execute_full(
+                    os,
+                    &mut super::channel::NoEngine,
+                    &call,
+                    &mut top,
+                    params,
+                    &mut [],
+                    &mut writes,
+                );
+                assert_eq!(result, 0);
+            }
+        }
+        (word(&top, 40), word(&top, 8))
+    }
+}
+
+/// NV00DE_CTRL_CMD_REQUEST_DATA_POLL on the shared-data object: CPU-RM's own control, OK
+/// without an RPC while every field is polled (FORCE_ENABLE, gpu_user_shared_data.c:761-764),
+/// NOT_SUPPORTED while nothing polls (:758-759).
+#[test]
+fn ada_rusd_request_data_poll_is_answered_by_cpu_rm() {
+    let mut ada = ada();
+    let mut os = AdaOs::default();
+    let sub = ada.subdevice;
+    let (res, rusd) = ada.alloc(&mut os, sub, 0xde, &mut []);
+    assert_eq!(res, 0);
+    for mask in [0x20u64, 0x22, 0x26, 0x36, 0x3e, 0x3f] {
+        let mut params = mask.to_le_bytes();
+        os.polling = true;
+        assert_eq!(
+            ada.control(&mut os, rusd, 0x00de_0001, &mut params, &mut []),
+            0
+        );
+        assert_eq!(params, mask.to_le_bytes());
+        os.polling = false;
+        assert_eq!(
+            ada.control(&mut os, rusd, 0x00de_0001, &mut params, &mut []),
+            status::NOT_SUPPORTED.0
+        );
+    }
+    // the 8-byte size of ctrl00de.h:55-57 is checked before
+    os.polling = true;
+    let mut short = [0u8; 4];
+    assert_eq!(
+        ada.control(&mut os, rusd, 0x00de_0001, &mut short, &mut []),
+        status::INVALID_ARGUMENT.0
+    );
+    // not a control of the subdevice
+    let mut params = [0u8; 8];
+    assert_eq!(
+        ada.control(&mut os, sub, 0x00de_0001, &mut params, &mut []),
+        status::NOT_SUPPORTED.0
+    );
+}
