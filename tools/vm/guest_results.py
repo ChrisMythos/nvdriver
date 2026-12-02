@@ -8,6 +8,19 @@ import re
 RMAPI_USER_CHECKS = 458
 
 
+# Kernel reports of an object-lifetime or context bug. Linux reports a refcount underflow as a
+# warning, without "BUG:" or a panic, so a clean unload marker does not rule these out.
+# "rmapi memory:" is the node's report of system memory records left at its exit.
+LIFETIME_DIAGNOSTICS = ("refcount_t: underflow", "BUG: scheduling while atomic", "use-after-free",
+                        "rmapi memory:", "Bad page state", "BUG: Bad page")
+
+
+def lifetime_errors(serial):
+    """Errors for each lifetime/context diagnostic present in a guest serial log."""
+    return ["guest reported a lifetime/context violation: " + bad
+            for bad in LIFETIME_DIAGNOSTICS if bad in serial]
+
+
 def _exact_int(record, field, expected):
     value = record.get(field)
     return type(value) is int and value == expected
@@ -88,9 +101,5 @@ def validate_guest_results(results, serial, iommu):
             errors.append(f"missing clean unload for IRQ mode {mode}")
     if "NV_RS_VM_FAIL" in serial or "Kernel panic" in serial:
         errors.append("guest reported a failure")
-    # "rmapi memory:" is the node's report of system memory records left at its exit.
-    for bad in ("refcount_t: underflow", "BUG: scheduling while atomic", "use-after-free",
-                "rmapi memory:", "Bad page state", "BUG: Bad page"):
-        if bad in serial:
-            errors.append("guest reported a lifetime/context violation: " + bad)
+    errors.extend(lifetime_errors(serial))
     return errors

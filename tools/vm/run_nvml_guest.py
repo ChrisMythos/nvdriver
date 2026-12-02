@@ -4,18 +4,25 @@
 import argparse
 import gzip
 import json
+import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import subprocess
 import tempfile
+
+from guest_results import lifetime_errors
 
 
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "target/vm"
 VERSION = "620.73.04"
 EDU_BDF = "00000000:00:01.0"
-MODEL = "NVIDIA GeForce RTX 4060 Laptop GPU"
+# The name in the modeled GSP_INIT response (kernel/gsp_bringup.rs, test_r620_init_exchange).
+# It differs from the PCI-table name of the fixture's device id 0x28a0 (RTX 4060 Laptop GPU),
+# so a fallback to the PCI name fails the Ada checks.
+MODEL = "NVIDIA GSP_INIT Fixture GPU"
 UUID = "GPU-a5a5a5a5-a5a5-a5a5-a5a5-a5a5a5a5a5a5"
 
 INIT = """#!/bin/busybox sh
@@ -135,9 +142,22 @@ def validate(serial, iommu, ada):
         domain = None
     if domain is not iommu:
         errors.append("EDU probe did not verify the requested DMA domain")
-    if re.search(r"NV_RS_VM_FAIL|Kernel panic|\bOops:|\bBUG:|rmapi memory:", serial):
+    if re.search(r"NV_RS_VM_FAIL|Kernel panic|\bOops:|\bBUG:", serial):
         errors.append("guest reported a kernel or adapter failure")
+    # The normal guest gate's lifetime checks: a refcount underflow is only a warning and
+    # can coexist with NVML_CLEAN_UNLOAD.
+    errors.extend(lifetime_errors(serial))
     return errors
+
+
+def qemu_launcher():
+    """The QEMU launch of run_guest.py: direct when /dev/kvm is usable, otherwise through
+    sudo -n as the invoking user with the kvm group."""
+    if os.access("/dev/kvm", os.R_OK | os.W_OK):
+        return ["qemu-system-x86_64"]
+    user = (os.environ.get("NV_RS_GUEST_USER") or os.environ.get("SUDO_USER")
+            or pwd.getpwuid(os.getuid()).pw_name)
+    return ["sudo", "-n", "-u", user, "-g", "kvm", "qemu-system-x86_64"]
 
 
 def main():
@@ -146,12 +166,16 @@ def main():
     parser.add_argument("--ada", action="store_true", help="start the modeled R620 Ada GSP session")
     args = parser.parse_args()
     suffix = ("-ada" if args.ada else "") + ("-iommu" if args.iommu else "")
-    log = OUTPUT / f"nvml{suffix}-serial.log"
+    # One log per run: concurrent runs with the same options must not truncate or
+    # validate each other's serial output.
+    fd, name = tempfile.mkstemp(prefix=f"nvml{suffix}-", suffix="-serial.log", dir=OUTPUT)
+    os.close(fd)
+    log = Path(name)
     with tempfile.TemporaryDirectory(prefix="nvml-", dir=OUTPUT) as scratch:
         image = build_initramfs(Path(scratch), args.ada)
         kernel_args = "console=ttyS0 loglevel=3 rdinit=/nvml-init panic=-1 nokaslr"
-        command = [
-            "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host",
+        command = qemu_launcher() + [
+            "-machine", "q35,accel=kvm", "-cpu", "host",
             "-m", "512", "-smp", "2", "-nodefaults", "-display", "none", "-serial", "stdio",
             "-monitor", "none", "-no-reboot", "-nic", "none",
             "-device", "edu,addr=01.0,dma_mask=4294967295",

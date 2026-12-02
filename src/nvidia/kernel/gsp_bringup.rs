@@ -4116,7 +4116,8 @@ fn test_r620_init_exchange(
     const CHIP_ID: u32 = 0x197;
     const POLL_LIMIT: u32 = 2;
     const FRAME_BYTES: usize = 16 * MSG_PAGE_BYTES;
-    const NAME: &[u8] = b"NVIDIA GeForce RTX 4060 Laptop GPU";
+    // Not the PCI-table name of the fixture id 0x28a0, so a PCI-name fallback is detectable.
+    const NAME: &[u8] = b"NVIDIA GSP_INIT Fixture GPU";
     const NAME_BYTES: usize = NAME.len() + 1;
     const GID: [u8; 16] = [0xa5; 16];
     let scratch = NonNull::new(
