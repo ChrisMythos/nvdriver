@@ -398,29 +398,37 @@ fn r620_set_notification(
     if st != 0 {
         return st;
     }
-    let st = status(g.rm_control(client, subdevice, objabi::SET_NOTIFICATION_CMD, params));
-    if st != 0 {
-        return st;
-    }
+    // The switch is worked out on the current actions, which GSP-RM's answer does not change (the table changes only
+    // under the RM API node's lock, held here), so a new entry's slot is found before GSP-RM takes the change: with
+    // the table full nothing is enabled there that this layer could not deliver. Its status still comes after
+    // GSP-RM's, as stock orders them.
     let t = actions();
     let entry = t
         .iter()
         .position(|a| a.used && a.gpu == m.gpu && a.client == client && a.subdevice == subdevice);
     let mut now = entry.map_or(objabi::NotifyActions::NONE, |i| t[i].actions);
-    if let Err(st) = now.transition(event, action) {
+    let switched = now.transition(event, action);
+    let slot = match entry {
+        None if switched.is_ok() && !now.is_empty() => match t.iter().position(|a| !a.used) {
+            Some(i) => Some(i),
+            None => return ST_INSUFFICIENT_RESOURCES,
+        },
+        _ => None,
+    };
+    let st = status(g.rm_control(client, subdevice, objabi::SET_NOTIFICATION_CMD, params));
+    if st != 0 {
         return st;
     }
-    match entry {
-        Some(i) => {
+    if let Err(st) = switched {
+        return st;
+    }
+    match (entry, slot) {
+        (Some(i), _) => {
             t[i].actions = now;
             t[i].used = !now.is_empty();
         }
-        None if now.is_empty() => {}
-        None => {
-            let Some(a) = t.iter_mut().find(|a| !a.used) else {
-                return ST_INSUFFICIENT_RESOURCES;
-            };
-            *a = Actions {
+        (None, Some(i)) => {
+            t[i] = Actions {
                 used: true,
                 gpu: m.gpu,
                 client,
@@ -428,6 +436,7 @@ fn r620_set_notification(
                 actions: now,
             };
         }
+        (None, None) => {}
     }
     0
 }
