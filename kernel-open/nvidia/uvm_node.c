@@ -162,7 +162,13 @@ struct nv_rs_uvm_cpu_dma_entry {
     dma_addr_t dma;
 };
 
-static DEFINE_HASHTABLE(nv_rs_uvm_cpu_dma_ht, 10);
+/* The DMA address of each (page, GPU) that UVM mapped: managed-range pages, semaphore-pool pages. It stays the only
+ * owner of these mappings, so GPU unbind (nv_rs_uvm_unmap_gpu_dev) and module exit (nv_rs_uvm_drain_cpu_dma_ht) find
+ * them all. Stock finds a CPU chunk's DMA address per GPU in O(1) (chunk_phys_mapping_get, uvm_pmm_sysmem.c:143-158,
+ * from cpu_chunk_map_gpu_phys, :279-345). With 1024 buckets one 256 MiB managed range put 64 entries on every chain,
+ * walked twice per page under the spinlock; 2^16 buckets (512 KiB of BSS) keep chains at 4 entries per GiB of
+ * mapped pages. */
+static DEFINE_HASHTABLE(nv_rs_uvm_cpu_dma_ht, 16);
 static DEFINE_SPINLOCK(nv_rs_uvm_cpu_dma_lock);
 
 void *nv_rs_uvm_dev_get(u32 gpu_id)
