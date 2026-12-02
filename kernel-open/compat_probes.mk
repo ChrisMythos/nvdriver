@@ -42,3 +42,13 @@ NV_RS_DRM_DRV_H := $(srctree)/include/drm/drm_drv.h
 ifeq ($(shell grep -Eq '(const[[:space:]]+)?char[[:space:]]+\*date;' $(NV_RS_DRM_DRV_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_DRIVER_DATE
 endif
+
+# shrinker_alloc()/shrinker_register() replaced register_shrinker() in 6.7, and register_shrinker() takes a name
+# format from 6.0 on (stock conftest.sh: NV_SHRINKER_ALLOC_PRESENT, NV_REGISTER_SHRINKER_HAS_FMT_ARG)
+NV_RS_SHRINKER_H := $(srctree)/include/linux/shrinker.h
+ifeq ($(shell grep -qsw 'shrinker_alloc' $(NV_RS_SHRINKER_H) && echo y),y)
+ccflags-y += -DNV_RS_HAVE_SHRINKER_ALLOC
+endif
+ifeq ($(shell grep -qs 'register_shrinker.struct shrinker .shrinker,' $(NV_RS_SHRINKER_H) && echo y),y)
+ccflags-y += -DNV_RS_HAVE_REGISTER_SHRINKER_FMT
+endif

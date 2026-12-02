@@ -21,6 +21,7 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 | `fb_is_primary_device()` → `video_is_primary_device()` in `<asm/video.h>` | declaration in `asm/video.h` (**6.9**); before it `vga_default_device()` | `ga10x_adapter.c` (via `NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE` from `kernel-open/Kbuild`) |
 | `pci_resize_resource(..., exclude_bars)` | declaration in `pci.h` (6.19, backported to 6.18 stable), else **6.19** / `UTS_UBUNTU_RELEASE_ABI` | `pci_adapter.c` ×2 (via `NV_RS_PCI_RESIZE_EXCLUDE_BARS` from `kernel-open/Kbuild`) |
 | `drm_driver.date` (field removed) | **6.14** | `nvidia-drm/nvidia_rs_drm.c` |
+| `register_shrinker` → `shrinker_alloc`/`shrinker_register`/`shrinker_free`; `register_shrinker(..., fmt, ...)` | declarations in `shrinker.h` (stock conftest `NV_SHRINKER_ALLOC_PRESENT`, `NV_REGISTER_SHRINKER_HAS_FMT_ARG`), else **6.7** / **6.0** | `rmapi_node.c` system-memory page pool (via `NV_RS_HAVE_SHRINKER_ALLOC`, `NV_RS_HAVE_REGISTER_SHRINKER_FMT` from `kernel-open/compat_probes.mk`) |
 
 - Host-fixture builds (`NV_RS_*_HOST_FIXTURE`) do not pull `<linux/version.h>`. `tests/irq-mock/irq_mock.h` and `tests/rom-fw-mock/rom_fw_mock.h` define `LINUX_VERSION_CODE 0` and `KERNEL_VERSION(a,b,c)` so the guards preprocess cleanly on the host-fixture side.
 
