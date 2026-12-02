@@ -2974,8 +2974,12 @@ pub mod riscv_reg {
     pub const BCR_CTRL_RISCV_BRFETCH: u32 = 0x0000_0111;
     /// `NV_PRISCV_RISCV_CPUCTL` start bit (`STARTCPU=1`).
     pub const RISCV_CPUCTL_STARTCPU: u32 = 0x0000_0001;
-    /// `NV_PGSP_FALCON_HWCFG2` bit 13 (`RISCV_BR_PRIV_LOCKDOWN` / `MEM_SCRUBBING`, `_nv013979rm`).
-    pub const FALCON_HWCFG2_MEM_SCRUBBING: u32 = 1 << 13;
+    /// `NV_PGSP_FALCON_HWCFG2` bit 13: `RISCV_BR_PRIV_LOCKDOWN`, 0 = UNLOCK (gh100
+    /// dev_falcon_v4.h:79-81; the GH100 boot-done check, kernel_gsp_gh100.c:627, `_nv013979rm`).
+    pub const FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN: u32 = 1 << 13;
+    /// `NV_PFALCON_FALCON_HWCFG2` bit 12: `MEM_SCRUBBING`, set while scrubbing (DONE = 0, ga102
+    /// dev_falcon_v4.h:104-105).
+    pub const FALCON_HWCFG2_MEM_SCRUBBING: u32 = 1 << 12;
     pub const NV_PGSP_FALCON_DMACTL: u32 = 0x0011_010c;
     /// `NV_PGSP_FALCON_HWCFG2` bit 31: `RESET_READY`, the pre-reset handshake.
     pub const FALCON_HWCFG2_RESET_READY: u32 = 1 << 31;
@@ -3255,7 +3259,7 @@ fn reset_ga102_falcon(
         }
     }
     reset_ga102_engine(io, base + 0x3c0)?;
-    while io.read32(hwcfg2)? & (1 << 12) != 0 {
+    while io.read32(hwcfg2)? & riscv_reg::FALCON_HWCFG2_MEM_SCRUBBING != 0 {
         if !scrub_retry() {
             return Err(nv_rs_abi::NvStatus(0x65));
         }
@@ -4181,7 +4185,7 @@ pub fn poll_gh100_bcr_boot_done(
     let mb0 = io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX0)?;
     if mb0 == 0 {
         let hwcfg2 = io.read32(riscv_reg::NV_PGSP_FALCON_HWCFG2)?;
-        return Ok((hwcfg2 & riscv_reg::FALCON_HWCFG2_MEM_SCRUBBING) == 0);
+        return Ok((hwcfg2 & riscv_reg::FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN) == 0);
     }
     if mb0 == (wpr_meta_dma as u32) {
         let mb1 = io.read32(riscv_reg::NV_PGSP_FALCON_MAILBOX1)?;
