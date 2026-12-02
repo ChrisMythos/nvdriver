@@ -506,12 +506,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                         num_entries,
                         !vidmem_aperture,
                     );
-                    // RM refused the root and kept the old one: the space keeps the directory it
-                    // had and UVM gets the control's status without a DMA address, as from
+                    // RM refused the root and kept the old one, or an R620 request never reached
+                    // GSP-RM (`rm_undelivered_status`: NV_ERR_INVALID_STATE): the space keeps the
+                    // directory it had and UVM gets the status without a DMA address, as from
                     // nvGpuOpsSetPageDirectory (620.73.04 nv_gpu_ops.c:9179-9205). GPU_IS_LOST is
-                    // what an R620 request reports when the worker did not answer it
-                    // (`rm_device_control`): GSP-RM may have taken the root, so it is handled as
-                    // committed below and UVM keeps the tree.
+                    // what an R620 request reports when the worker took it and did not answer:
+                    // GSP-RM may have taken the root, so the RM side records it
+                    // (`set_vaspace_page_directory_full`), it is handled as committed below and UVM
+                    // keeps the tree; both sides then agree on the root its UNSET revokes.
                     if bound != nv_rs_core::rmapi::status::OK
                         && bound != nv_rs_core::rmapi::status::GPU_IS_LOST
                     {

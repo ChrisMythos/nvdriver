@@ -518,6 +518,11 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
             return nv_rs_core::rmapi::status::INVALID_STATE;
         }
         let device = (&*ptr).classes.ancestor_device(client, handle);
+        let dir = root_phys.map(|address| nv_rs_core::rmapi::channel::PageDir {
+            address,
+            entries,
+            sysmem,
+        });
         // the R620 Ada GPU: GSP-RM binds channels to the directory (SET), and must let go of it before UVM frees it
         // (UNSET; only for a directory GSP-RM got, and on a refusal the caller keeps the tree)
         #[cfg(not(nv_rs_edu_guest))]
@@ -536,15 +541,17 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
                 }
                 None => nv_rs_core::rmapi::status::OK,
             };
+            // a SET the worker took and did not answer (`r620_set_page_directory`'s GPU_IS_LOST): GSP-RM may hold the
+            // new root, and the caller keeps the tree on this status. The space records it as UVM does, so that the
+            // UNSET before UVM frees the tree is sent for it. A SET GSP-RM refused or never got leaves the record as
+            // it was
+            if status == nv_rs_core::rmapi::status::GPU_IS_LOST && root_phys.is_some() {
+                let _ = (&mut *ptr).classes.set_page_directory(client, handle, dir);
+            }
             if status != nv_rs_core::rmapi::status::OK {
                 return status;
             }
         }
-        let dir = root_phys.map(|address| nv_rs_core::rmapi::channel::PageDir {
-            address,
-            entries,
-            sysmem,
-        });
         // on a GA10x GPU GSP-RM binds channels to the directory: an UNSET there first (the tree stays while GSP-RM may
         // still use it), a SET after the local commit
         if root_phys.is_none() {

@@ -3019,9 +3019,26 @@ fn r620_runtime_park(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) {
     rm_forward_publish(ptr::null_mut());
 }
 
+/// What a forwarded request the worker gave no status for reports, by whether GSP-RM may have it. `rm_request`'s
+/// -ETIMEDOUT: the worker did not answer within the hand-over's 15 s and may still be serving the request, so GSP-RM
+/// may have it or still get it (the session counts as wedged from then on): `NV_ERR_GPU_IS_LOST`. Every other error
+/// means GSP-RM never got it: no runtime (-ENODEV), the request slot stayed taken (-EBUSY), an earlier request wedged
+/// the session (-EIO), the block does not fit (-EINVAL), or the worker turned it down before sending anything
+/// (-ENODEV, -ENOENT; -ENOSYS outside an R620 park): `NV_ERR_INVALID_STATE`, as `rm_usd_control` reports a request
+/// that did not reach the worker.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_undelivered_status(errno: i32) -> NvStatus {
+    if errno == -110 {
+        nv_rs_core::rmapi::status::GPU_IS_LOST
+    } else {
+        nv_rs_core::rmapi::status::INVALID_STATE
+    }
+}
+
 /// One control on a device of `client`, as CPU-RM forwards one (`RM_REQ_CONTROL`: the client's
-/// objects are mirrored first). The RM status, or `NV_ERR_GENERIC` (0x0f) when the request
-/// did not reach the worker.
+/// objects are mirrored first). `Ok`: the status the worker answered with; `Err`: it gave none
+/// ([`rm_undelivered_status`]: `NV_ERR_GPU_IS_LOST` when GSP-RM may have the control,
+/// `NV_ERR_INVALID_STATE` when it never got it).
 #[cfg(not(nv_rs_edu_guest))]
 fn rm_device_control(
     state: &mut RmForward,
@@ -3029,7 +3046,7 @@ fn rm_device_control(
     device: u32,
     cmd: u32,
     params: &mut [u8],
-) -> NvStatus {
+) -> Result<NvStatus, NvStatus> {
     let request = RmRequest {
         kind: RM_REQ_CONTROL,
         client,
@@ -3040,7 +3057,9 @@ fn rm_device_control(
         params_len: params.len(),
         status: 0,
     };
-    NvStatus(rm_request(state, request).unwrap_or(0x0f))
+    rm_request(state, request)
+        .map(NvStatus)
+        .map_err(rm_undelivered_status)
 }
 
 /// Mirrors an externally-owned VA space and installs its page directory in GSP-RM. On a GSP
@@ -3050,7 +3069,9 @@ fn rm_device_control(
 /// on GSP-RM 580 (`ga10x_objects::set_page_directory`). This runtime used the dedicated
 /// `SET_PAGE_DIRECTORY` RPC (the non-firmware vGPU path, rpc.c:5310-5314) before, which
 /// GSP-RM 620.70.06 accepted on AD107 and the 4090: if GSP-RM refuses the control, that RPC is
-/// tried once more. Both statuses are noted.
+/// tried once more. Both statuses are noted. A request the worker gave no status for is not sent
+/// again: `NV_ERR_GPU_IS_LOST` when GSP-RM may have taken the root, `NV_ERR_INVALID_STATE` when it
+/// never got the request ([`rm_undelivered_status`]).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn r620_set_page_directory(
     client: u32,
@@ -3065,10 +3086,17 @@ pub(crate) fn r620_set_page_directory(
         return NvStatus::NOT_SUPPORTED;
     }
     let mut params = set_page_directory_params_620(address, entries, sysmem, va_space);
-    let control = rm_device_control(state, client, device, SET_PAGE_DIRECTORY_CMD, &mut params);
-    unsafe { nv_rs_bringup_note(state.pci, NOTE_GSP_CLIENT_SET_PD, control.0) };
-    if control.0 == 0 || control.0 == 0x0f {
-        return control;
+    match rm_device_control(state, client, device, SET_PAGE_DIRECTORY_CMD, &mut params) {
+        Ok(control) => {
+            unsafe { nv_rs_bringup_note(state.pci, NOTE_GSP_CLIENT_SET_PD, control.0) };
+            if control.0 == 0 {
+                return control;
+            }
+        }
+        Err(undelivered) => {
+            unsafe { nv_rs_bringup_note(state.pci, NOTE_GSP_CLIENT_SET_PD, undelivered.0) };
+            return undelivered;
+        }
     }
     // the refused control may have written its parameters back
     let mut params = set_page_directory_params_620(address, entries, sysmem, va_space);
@@ -3082,7 +3110,7 @@ pub(crate) fn r620_set_page_directory(
         params_len: params.len(),
         status: 0,
     };
-    let status = NvStatus(rm_request(state, request).unwrap_or(0x0f));
+    let status = rm_request(state, request).map_or_else(rm_undelivered_status, NvStatus);
     unsafe { nv_rs_bringup_note(state.pci, NOTE_GSP_CLIENT_SET_PD_RPC, status.0) };
     status
 }
@@ -3098,7 +3126,8 @@ pub(crate) fn r620_unset_page_directory(client: u32, device: u32, va_space: u32)
         return NvStatus::NOT_SUPPORTED;
     }
     let mut params = unset_page_directory_params(va_space);
-    let status = rm_device_control(state, client, device, UNSET_PAGE_DIRECTORY_CMD, &mut params);
+    let status = rm_device_control(state, client, device, UNSET_PAGE_DIRECTORY_CMD, &mut params)
+        .unwrap_or_else(|undelivered| undelivered);
     unsafe { nv_rs_bringup_note(state.pci, NOTE_GSP_CLIENT_UNSET_PD, status.0) };
     status
 }
