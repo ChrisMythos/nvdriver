@@ -44,6 +44,62 @@ unsafe extern "C" {
 }
 
 const MAX_RANGES: usize = 4096;
+
+/// `map_external` for system memory in page-table runs: per 4 KiB page table (2 MiB of VA) one walk to the leaf
+/// table and one `nv_rs_rmapi_os_pages_dma` call for its up to 512 pages, then exactly the PTEs `map_page_4k_kind`
+/// would write one by one. Stock UVM also writes an external range's PTEs a page-table range at a time
+/// (uvm_map_external.c:286-345, map_rm_pt_range). `None`: no buffer for the DMA addresses, map page by page.
+#[allow(clippy::too_many_arguments)]
+fn map_sysmem_runs(
+    tree: &mut SysmemPageTree,
+    base: u64,
+    length: u64,
+    start_page: u64,
+    token: u64,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> Option<NvStatus> {
+    const RUN: u64 = PAGE_2M / PAGE_4K;
+    let buf = unsafe { nv_rs_uvm_kvzalloc(RUN as usize * 8) }.cast::<u64>();
+    if buf.is_null() {
+        return None;
+    }
+    // what write_pte_4k applies per PTE (gsp_route::ga10x_kind), decided once for the whole range
+    #[cfg(not(nv_rs_edu_guest))]
+    let gsp_kind =
+        crate::gsp_route::ga10x_gpu(tree.gpu_id) || crate::gsp_client::is_gsp_client(tree.gpu_id);
+    let mut cur = 0u64;
+    let mut st = status::OK;
+    while cur < length {
+        let va = base + cur;
+        let n = ((PAGE_2M - (va & (PAGE_2M - 1))) / PAGE_4K).min((length - cur).div_ceil(PAGE_4K));
+        let Some((pt_cpu, first)) = tree.pte_slot_4k(va) else {
+            st = status::NO_MEMORY;
+            break;
+        };
+        let page = start_page + cur / PAGE_4K;
+        // n <= RUN entries, all in this page table
+        if unsafe { nv_rs_rmapi_os_pages_dma(tree.gpu_id, token, page, n as u32, buf) } != 0 {
+            st = status::INVALID_ARGUMENT;
+            break;
+        }
+        for k in 0..n {
+            let dma = unsafe { buf.add(k as usize).read() };
+            let pte = mmu_v2::make_pte_4k_kind(dma, false, prot, cached, kind);
+            #[cfg(not(nv_rs_edu_guest))]
+            let pte = if gsp_kind {
+                nv_rs_core::gpu::gsp_client::turing_pte_kind(pte)
+            } else {
+                pte
+            };
+            unsafe { nv_rs_uvm_write64(pt_cpu, first + k as u32 * 8, pte) };
+        }
+        cur += n * PAGE_4K;
+    }
+    unsafe { nv_rs_uvm_kvfree(buf.cast()) };
+    Some(st)
+}
 /// System-memory pages `map_external` resolves per `nv_rs_rmapi_os_pages_dma` call.
 const DMA_BATCH: usize = 16;
 const MAX_CHANNELS: usize = 1024;
@@ -869,6 +925,19 @@ impl Backend for KernelUvmBackend {
         };
         let start_page = offset / PAGE_4K;
         let last_page = start_page + (length - 1) / PAGE_4K;
+        // System memory: one leaf-table walk and one DMA lookup per page table instead of per page
+        if !is_video && !is_peer_vram {
+            if let Some(st) =
+                map_sysmem_runs(tree, base, length, start_page, token_or_vram, prot, cached, kind)
+            {
+                if st != status::OK {
+                    return Ok(st);
+                }
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
+                return Ok(status::OK);
+            }
+            // no buffer for a run's DMA addresses: page by page below
+        }
         // DMA addresses of system-memory pages `dma_first..dma_first + DMA_BATCH`, fetched a batch at a time (none yet)
         let mut dma_batch = core::mem::MaybeUninit::<[u64; DMA_BATCH]>::uninit();
         let mut dma_first = u64::MAX;
