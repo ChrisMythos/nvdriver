@@ -289,6 +289,9 @@ fn fuzz_wrong_buffer_length_is_rejected() {
             m.param_size as usize - 1,
             m.param_size as usize + 1,
         ] {
+            if len == m.param_size as usize {
+                continue; // a 1-byte method: length 1 is the right one
+            }
             let mut top = [0u8; 0x20];
             top[0..4].copy_from_slice(&objects[0].to_le_bytes());
             top[4..8].copy_from_slice(&objects[2].to_le_bytes());
@@ -301,7 +304,12 @@ fn fuzz_wrong_buffer_length_is_rejected() {
                 node.execute(&call, &mut top, &mut params, &mut UserWrites::default())
             }));
             assert!(r.is_ok(), "{:#x} len {len} panicked", m.id);
-            assert!(defined(word(&top, 28)), "{:#x} len {len}", m.id);
+            assert_eq!(
+                word(&top, 28),
+                status::INVALID_ARGUMENT.0,
+                "{:#x} len {len}",
+                m.id
+            );
         }
     }
 }
@@ -336,7 +344,7 @@ fn fuzz_repeated_calls_are_stable() {
             continue;
         }
         assert!(
-            seen[1].1 != 0 || seen[2].1 == 0,
+            seen[1].1 == 0 || seen[2].1 != 0,
             "{:#x}: status regained OK after refusal",
             m.id
         );
