@@ -2040,7 +2040,8 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
     int minor;
     if (!nv_rs_rmapi_state)
         return;
-    nv_rs_uvm_unmap_gpu_dev(&pdev->dev);
+    /* The UVM and RM API DMA mappings of the device go only below, once the runtime users
+     * drained and the runtime stopped: until then the GPU may still reach them. */
     mutex_lock(&nv_rs_rmapi_lock);
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, pci_domain_nr(pdev->bus),
                                   pdev->bus->number, PCI_SLOT(pdev->devfn));
