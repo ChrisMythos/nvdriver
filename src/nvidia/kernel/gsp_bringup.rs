@@ -2807,7 +2807,17 @@ fn rm_mirror_client(
             }
             return status;
         }
-        unsafe { nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0xa110_0000 | ids.3) };
+        // The success note is a trace (a dev_info per mirrored root, device, subdevice and VA space, printed on the
+        // worker while the requester waits): only with gsp_route_trace, as gsp_route's own traces. Failures above
+        // are always noted.
+        unsafe {
+            unsafe extern "C" {
+                fn nv_rs_ga10x_route_trace() -> bool;
+            }
+            if nv_rs_ga10x_route_trace() {
+                nv_rs_bringup_note(state.pci, NOTE_RM_FWD_ALLOC, 0xa110_0000 | ids.3);
+            }
+        }
         state.entries[index].mirrored = true;
         // NV_VASPACE_ALLOCATION_PARAMETERS.flags (+4) without IS_EXTERNALLY_OWNED (bit 3, nvos.h:3178)
         if ids.3 == 0x90f1 && len >= 8 && rd_u32_le(&state.mirror_params, 4) & 0x8 == 0 {
