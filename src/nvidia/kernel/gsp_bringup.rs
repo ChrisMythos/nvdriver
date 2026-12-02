@@ -1156,6 +1156,8 @@ struct RmRequest {
     parent: u32,
     object: u32,
     class_or_cmd: u32,
+    /// The requester's parameter block (`params_len` bytes). It never reaches the worker: [`rm_request`] stages it in
+    /// [`RM_REQUEST_PARAMS`] and the copy in `RmForward::request` holds a null pointer.
     params: *mut u8,
     params_len: usize,
     status: u32,
@@ -1279,6 +1281,23 @@ fn rm_forward() -> &'static mut RmForward {
     unsafe { &mut *ptr::addr_of_mut!(RM_FORWARD) }
 }
 
+/// The parameters of the request in flight: the only parameter memory the worker reads or writes. [`rm_request`]
+/// copies the requester's block in before the hand-over and the results back once the worker answered. The
+/// requester's block is an ioctl buffer (`r620_post_execute`; rmapi_node.c frees it right after the ioctl) or a stack
+/// frame (`rm_device_control`), both gone once a requester stopped waiting; a worker still serving that request writes
+/// here instead. The session then counts as wedged (`rm_request_with`), so no later request uses this buffer before
+/// the next runtime, which only the worker itself publishes once it is done.
+#[cfg(not(nv_rs_edu_guest))]
+static mut RM_REQUEST_PARAMS: [u8; RM_SCRATCH_BYTES] = [0; RM_SCRATCH_BYTES];
+
+/// The first `len` bytes of [`RM_REQUEST_PARAMS`] (at most all of them). Used only by the holder of the request slot
+/// before and after its hand-over, and by the worker while it serves the request.
+#[cfg(not(nv_rs_edu_guest))]
+fn rm_staged_params(len: usize) -> &'static mut [u8] {
+    let len = len.min(RM_SCRATCH_BYTES);
+    unsafe { core::slice::from_raw_parts_mut(ptr::addr_of_mut!(RM_REQUEST_PARAMS).cast::<u8>(), len) }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 fn rm_mirror_class(class: u32) -> Option<u32> {
     match class {
@@ -1388,10 +1407,12 @@ impl Drop for RmRequestSlot {
 }
 
 /// Hands `request` to the runtime worker and waits for it (`nv_rs_runtime_request_rm`), holding the request slot:
-/// `setup` writes request state beside `RmForward::request` first, `finish` reads the results before the slot goes.
-/// `Ok((request status, finish's value))`, or the errno of the hand-over. After a timeout the worker may still be
-/// serving that request with this state, so the session counts as wedged: later requests fail with -EIO instead of
-/// overwriting it (the analysis's "worker timeout leaves a dangling parameter pointer"). Never call it on the worker.
+/// `setup` writes request state beside `RmForward::request` first, `finish` reads the results before the slot goes,
+/// and only when the worker answered. `Ok((request status, finish's value))`, or the errno of the hand-over. The
+/// worker only ever uses memory that outlives the requester: `RmForward` and [`RM_REQUEST_PARAMS`] (the copy of the
+/// request it gets has no parameter pointer), and the GSP-client layer's heap scratch (`RM_REQ_RPC`). After a
+/// timeout it may still be serving that request with this state, so the session counts as wedged: later requests fail
+/// with -EIO instead of overwriting it. Never call it on the worker.
 #[cfg(not(nv_rs_edu_guest))]
 fn rm_request_with<T>(
     state: &mut RmForward,
@@ -1404,7 +1425,10 @@ fn rm_request_with<T>(
         return Err(-5);
     }
     setup(state);
-    state.request = request;
+    state.request = RmRequest {
+        params: ptr::null_mut(),
+        ..request
+    };
     let rc = unsafe { nv_rs_runtime_request_rm(state.pci) };
     if rc == -110 {
         state.wedged = true;
@@ -1416,10 +1440,34 @@ fn rm_request_with<T>(
     Ok((state.request.status, finish(state)))
 }
 
-/// [`rm_request_with`] for a plain request: its status.
+/// [`rm_request_with`] for a plain request: its status. The requester's parameter block (`request.params`,
+/// `params_len` bytes) travels through [`RM_REQUEST_PARAMS`]: copied in before the hand-over, copied back only once
+/// the worker answered (a requester that stopped waiting gets nothing back, and its block is never written). -EINVAL
+/// for a block larger than that buffer: `rm_send_control` and `rm_send_alloc` refuse those anyway (their header does
+/// not fit the scratch either).
 #[cfg(not(nv_rs_edu_guest))]
 fn rm_request(state: &mut RmForward, request: RmRequest) -> Result<u32, i32> {
-    rm_request_with(state, request, |_| {}, |_| ()).map(|(status, ())| status)
+    let (params, len) = (request.params, request.params_len);
+    if len > RM_SCRATCH_BYTES || (params.is_null() && len != 0) {
+        return Err(-22);
+    }
+    rm_request_with(
+        state,
+        request,
+        |_| {
+            if len != 0 {
+                let theirs = unsafe { core::slice::from_raw_parts(params, len) };
+                copy_bytes_novec(rm_staged_params(len), theirs);
+            }
+        },
+        |_| {
+            if len != 0 {
+                let theirs = unsafe { core::slice::from_raw_parts_mut(params, len) };
+                copy_bytes_novec(theirs, rm_staged_params(len));
+            }
+        },
+    )
+    .map(|(status, ())| status)
 }
 
 /// The shared-data page allocation (0 before the first RM_USER_SHARED_DATA object).
@@ -2291,11 +2339,9 @@ fn service_r620_rm(lease: &GpuLease, frame: &mut [u8], pci: *mut c_void) -> i32 
         state.request.object,
         state.request.class_or_cmd,
     );
-    let params: &mut [u8] = if state.request.params.is_null() {
-        &mut []
-    } else {
-        unsafe { core::slice::from_raw_parts_mut(state.request.params, state.request.params_len) }
-    };
+    // The request's parameters as `rm_request` staged them, never the requester's own block: a requester that stopped
+    // waiting (`rm_request_with`'s timeout) has freed it or left its stack frame by the time the reply comes back.
+    let params = rm_staged_params(state.request.params_len);
     // The forwarded client requests mirror the client's objects first; the GSP-client layer's
     // own RPCs and register primitives concern no client object.
     let mirror = if matches!(
