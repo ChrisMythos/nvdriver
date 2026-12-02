@@ -1,0 +1,466 @@
+//! The CPU-RM side of a GPU run by GSP-RM (Turing and later), as far as it is pure computation:
+//! what NVIDIA's kernel side encodes itself for TLB invalidates, PTE kinds, page directories,
+//! the split VA space and its own video memory. The kernel-side layer that uses it is
+//! `kernel/ga10x_mem.rs` / `kernel/ga10x_objects.rs` (GSP-RM 580 on GA10x, and the R620 Ada
+//! session through `kernel/gsp_client.rs`).
+//!
+//! Every value is derived from NVIDIA's open-gpu-kernel-modules 620.73.04; file:line citations
+//! are to that tree.
+use nv_rs_abi::NvStatus;
+
+// ---- PTE kinds ----
+
+/// `NV_MMU_PTE_KIND_PITCH` (turing/tu102/dev_mmu.h:98). AD102 and GA10x use the Turing kind
+/// set: their memory manager is `memmgrChooseKind_TU102` (g_mem_mgr_nvoc.c:938-946).
+pub const PTE_KIND_PITCH: u8 = 0x00;
+/// `NV_MMU_PTE_KIND_GENERIC_MEMORY` (tu102/dev_mmu.h:99).
+pub const PTE_KIND_GENERIC_MEMORY: u8 = 0x06;
+/// `NV_MMU_PTE_KIND_INVALID` (tu102/dev_mmu.h:97).
+pub const PTE_KIND_INVALID: u8 = 0x07;
+/// `NV_MMU_PTE_KIND_SMSKED_MESSAGE` (tu102/dev_mmu.h:112).
+pub const PTE_KIND_SMSKED_MESSAGE: u8 = 0x0f;
+/// The Volta kinds this driver's UVM page tables are built with (`uvm/mmu_v2.rs`):
+/// `GENERIC_16BX2` and `SMSKED_MESSAGE`. Neither is a supported kind on Turing and later.
+pub const VOLTA_PTE_KIND_GENERIC_16BX2: u8 = 0xfe;
+pub const VOLTA_PTE_KIND_SMSKED_MESSAGE: u8 = 0xca;
+
+/// A leaf PTE for a Turing+ GPU: the Volta kinds mapped to their Turing equivalents
+/// (`GENERIC_16BX2` -> `GENERIC_MEMORY`, `SMSKED_MESSAGE` 0xca -> 0x0f, as stock UVM's Turing
+/// PTE maker writes them, uvm_turing_mmu.c:243-326). Invalid PTEs and other kinds stay.
+pub const fn turing_pte_kind(pte: u64) -> u64 {
+    if pte & 1 == 0 {
+        return pte;
+    }
+    let kind = match (pte >> 56) as u8 {
+        VOLTA_PTE_KIND_GENERIC_16BX2 => PTE_KIND_GENERIC_MEMORY,
+        VOLTA_PTE_KIND_SMSKED_MESSAGE => PTE_KIND_SMSKED_MESSAGE,
+        other => other,
+    };
+    (pte & !(0xff << 56)) | ((kind as u64) << 56)
+}
+
+/// The kind `memmgrChooseKind_TU102` (mem_mgr_tu102.c:190-292) picks for a video-memory
+/// allocation without compression, as this driver makes every one (COMPR comes back NONE):
+/// `GENERIC_MEMORY` for the colour types (IMAGE, TEXTURE, VIDEO, CURSOR, DMA, PRIMARY, UNUSED,
+/// SHADER_PROGRAM, OWNER_RM, NOTIFIER, RESERVED, PMA, SYNCPOINT; nvos.h:892-909), whatever
+/// the format (PITCH and BLOCK_LINEAR alike). `None` for DEPTH and STENCIL (`memmgrChooseKindZ`
+/// on the depth format, not modelled) and for the types the switch omits (FONT, INSTANCE,
+/// ZCULL: stock leaves them INVALID).
+pub const fn turing_alloc_kind(alloc_type: u32) -> Option<u8> {
+    match alloc_type {
+        0 | 2 | 3 | 5 | 6 | 8 | 10..=15 | 17 => Some(PTE_KIND_GENERIC_MEMORY),
+        _ => None,
+    }
+}
+
+// ---- TLB invalidate ----
+
+/// `NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET` 0xB80000 (tu102/dev_vm.h:28), where a physical
+/// function reaches the `dev_vm` registers (`gpuGetVirtRegPhysOffset_TU102`,
+/// kern_gpu_tu102.c:99-106), plus `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE_PDB` 0x30A0,
+/// `_UPPER_PDB` 0x30A4 and `_INVALIDATE` 0x30B0 (dev_vm.h:120-131).
+pub const VF_MMU_INVALIDATE_PDB: u32 = 0xb8_30a0;
+pub const VF_MMU_INVALIDATE_UPPER_PDB: u32 = 0xb8_30a4;
+pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
+/// `_INVALIDATE_TRIGGER` (31:31): set by the write, clear once the invalidate completed
+/// (`kgmmuCheckPendingInvalidates_TU102`, kern_gmmu_tu102.c:52-83).
+pub const VF_MMU_INVALIDATE_TRIGGER: u32 = 1 << 31;
+const VF_MMU_INVALIDATE_ALL_VA: u32 = 1 << 0;
+const VF_MMU_INVALIDATE_ALL_PDB: u32 = 1 << 1;
+
+/// The address spaces one invalidate covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidateScope {
+    /// Every page directory (`pRootPageDir == NULL`).
+    AllPdbs,
+    /// The space whose root is at `address`, in video memory or system memory.
+    Pdb { address: u64, sysmem: bool },
+}
+
+/// The register writes of one TLB invalidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VfInvalidate {
+    /// `_INVALIDATE_PDB` and `_INVALIDATE_UPPER_PDB`, written first for a single space.
+    pub pdb: Option<(u32, u32)>,
+    /// `_INVALIDATE`: written after the previous invalidate completed; the hardware clears
+    /// `TRIGGER` when this one did.
+    pub invalidate: u32,
+}
+
+/// `kgmmuInvalidateTlb_GM107` (kern_gmmu_gm107.c:183-212): TRIGGER, ALL_VA (no range
+/// invalidate) and ALL_PDB or one PDB, committed by `kgmmuCommitTlbInvalidate_TU102` and
+/// `kgmmuSetPdbToInvalidate_TU102` (kern_gmmu_tu102.c:95-152): PDB ADDR (31:4) = address >> 12,
+/// APERTURE (1:1) 0 video / 1 system, UPPER_PDB ADDR (19:0) = the address bits above those.
+/// No membar or ack fields: the hardware-proven GA10x invalidate (`Ga10xMem::tlb_invalidate`)
+/// sets none either.
+pub const fn vf_tlb_invalidate(scope: InvalidateScope) -> VfInvalidate {
+    let base = VF_MMU_INVALIDATE_TRIGGER | VF_MMU_INVALIDATE_ALL_VA;
+    match scope {
+        InvalidateScope::AllPdbs => VfInvalidate {
+            pdb: None,
+            invalidate: base | VF_MMU_INVALIDATE_ALL_PDB,
+        },
+        InvalidateScope::Pdb { address, sysmem } => {
+            let page = address >> 12;
+            let low = ((page as u32) & 0x0fff_ffff) << 4 | (sysmem as u32) << 1;
+            let high = ((page >> 28) as u32) & 0xf_ffff;
+            VfInvalidate {
+                pdb: Some((low, high)),
+                invalidate: base,
+            }
+        }
+    }
+}
+
+// ---- page directories and the split VA space ----
+
+/// `NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY` (ctrl0080dma.h:809). On a GSP client CPU-RM sends
+/// it as a plain RM control (`NV_RM_RPC_CONTROL`, dma.c:422-431), which for a firmware client is
+/// the physical RM API, i.e. a generic `GSP_RM_CONTROL` (rpc.h:218-235). The dedicated
+/// `SET_PAGE_DIRECTORY` RPC is the non-firmware vGPU path (`rpcDmaControl_wrapper`,
+/// rpc.c:5310-5314). Parameters: `gsp_rpc::set_page_directory_params_620`.
+pub const SET_PAGE_DIRECTORY_CMD: u32 = 0x0080_1813;
+/// `NV0080_CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY` (ctrl0080dma.h:859), sent the same way
+/// (dma.c:500-510).
+pub const UNSET_PAGE_DIRECTORY_CMD: u32 = 0x0080_1814;
+pub const UNSET_PAGE_DIRECTORY_PARAMS: usize = 8;
+
+/// `NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS` as `nvGpuOpsUnsetPageDirectory` fills it
+/// (nv_gpu_ops.c:9268-9271): hVASpace, subDeviceId = instance + 1 (always unicast).
+pub const fn unset_page_directory_params(va_space: u32) -> [u8; UNSET_PAGE_DIRECTORY_PARAMS] {
+    let h = va_space.to_le_bytes();
+    [h[0], h[1], h[2], h[3], 1, 0, 0, 0]
+}
+
+/// `NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES` (ctrl90f1.h:268) and the size of its
+/// parameters (ctrl90f1.h:272-332: hSubDevice, subDeviceId, pageSize, virtAddrLo, virtAddrHi,
+/// numLevelsToCopy, then `GMMU_FMT_MAX_LEVELS` = 6 levels of { physAddress, size, aperture,
+/// pageShift } at 0x28, 24 bytes each).
+pub const COPY_SERVER_RESERVED_PDES_CMD: u32 = 0x90f1_0106;
+pub const COPY_SERVER_RESERVED_PDES_PARAMS: usize = 0xb8;
+const COPY_SERVER_RESERVED_PDES_LEVELS: usize = 6;
+/// `SPLIT_VAS_SERVER_RM_MANAGED_VA_START` / `_SIZE` (g_gpu_vaspace_nvoc.h:90-91): the VA range
+/// GSP-RM manages in every split VA space.
+pub const SPLIT_VAS_SERVER_RM_MANAGED_VA_START: u64 = 0x1_0000_0000;
+pub const SPLIT_VAS_SERVER_RM_MANAGED_VA_SIZE: u64 = 0x2000_0000;
+/// `NVBIT64(GMMU_PD0_VADDR_BIT_LO)` (gpu_vaspace.c:63): the coverage of one PD0 entry.
+pub const SPLIT_VAS_PAGE_SIZE: u64 = 1 << 21;
+/// `GMMU_APERTURE_VIDEO` (gmmu_fmt.h:295-305: INVALID 0, VIDEO 1, PEER 2, SYS_NONCOH 3,
+/// SYS_COH 4).
+pub const GMMU_APERTURE_VIDEO: u32 = 1;
+
+/// One page-directory level CPU-RM hands GSP-RM for the server range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServerPdeLevel {
+    pub address: u64,
+    pub size: u64,
+    pub aperture: u32,
+    /// The level's `virtAddrBitLo`.
+    pub page_shift: u8,
+}
+
+/// `NV90F1_CTRL_VASPACE_COPY_SERVER_RESERVED_PDES_PARAMS` as `_gvaspacePopulatePDEentries`
+/// fills it (gpu_vaspace.c:4508-4546): hSubDevice 0, subDeviceId 0 (the GPU's subdevice
+/// instance), pageSize = PD0 coverage, [virtAddrLo, virtAddrLo + server size - 1], then the
+/// levels from the root down. `out` is zeroed first.
+pub fn encode_copy_server_reserved_pdes(
+    out: &mut [u8],
+    va_lo: u64,
+    levels: &[ServerPdeLevel],
+) -> Result<(), NvStatus> {
+    let out = out
+        .get_mut(..COPY_SERVER_RESERVED_PDES_PARAMS)
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    if levels.len() > COPY_SERVER_RESERVED_PDES_LEVELS {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let va_hi = va_lo
+        .checked_add(SPLIT_VAS_SERVER_RM_MANAGED_VA_SIZE - 1)
+        .ok_or(NvStatus::INVALID_ARGUMENT)?;
+    for byte in out.iter_mut() {
+        *byte = core::hint::black_box(0);
+    }
+    let mut put = |offset: usize, bytes: &[u8]| {
+        for (dst, &src) in out[offset..offset + bytes.len()].iter_mut().zip(bytes) {
+            *dst = src;
+        }
+    };
+    put(0x08, &SPLIT_VAS_PAGE_SIZE.to_le_bytes());
+    put(0x10, &va_lo.to_le_bytes());
+    put(0x18, &va_hi.to_le_bytes());
+    put(0x20, &(levels.len() as u32).to_le_bytes());
+    for (index, level) in levels.iter().enumerate() {
+        let at = 0x28 + 24 * index;
+        put(at, &level.address.to_le_bytes());
+        put(at + 8, &level.size.to_le_bytes());
+        put(at + 16, &level.aperture.to_le_bytes());
+        put(at + 20, &[level.page_shift]);
+    }
+    Ok(())
+}
+
+// ---- MMU v2 directory entries ----
+
+/// What an MMU version 2 directory entry points to: `NV_MMU_VER2_PDE_APERTURE` (2:1: 0 invalid,
+/// 1 video, 2 coherent and 3 non-coherent system memory) and the 4 KiB-aligned address from
+/// `_ADDRESS_SYS` (53:8) (pascal/gp100/dev_mmu.h:113-119). `None` for an invalid entry or a PTE
+/// (bit 0 set: a big page in a dual PD0 entry).
+pub const fn mmu_v2_pde_target(entry: u64) -> Option<(u32, u64)> {
+    let aperture = ((entry >> 1) & 3) as u32;
+    if entry & 1 != 0 || aperture == 0 {
+        return None;
+    }
+    Some((aperture, ((entry >> 8) & ((1 << 46) - 1)) << 12))
+}
+
+// ---- the kernel side's own video memory ----
+
+/// The kernel side keeps 512 MiB at the top of the client heap for instance blocks, page
+/// tables and context buffers (`ga10x_mem::INTERNAL_BYTES`).
+pub const KERNEL_AREA_BYTES: u64 = 512 << 20;
+
+/// The split of the CPU-side heap between clients and the kernel side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelArea {
+    /// Clients get `[heap_base, client_last]`.
+    pub client_last: u64,
+    /// The kernel side gets `[floor, top)`.
+    pub floor: u64,
+    pub top: u64,
+}
+
+/// The split `Ga10xMem::init` makes: the top of the heap rounded down to 2 MiB, `bytes` below it
+/// for the kernel side, the rest for clients. `None` for a heap smaller than twice the area.
+pub const fn kernel_area(heap_base: u64, heap_limit: u64, bytes: u64) -> Option<KernelArea> {
+    if heap_limit < heap_base {
+        return None;
+    }
+    let Some(end) = heap_limit.checked_add(1) else {
+        return None;
+    };
+    let heap = end - heap_base;
+    let Some(minimum) = bytes.checked_mul(2) else {
+        return None;
+    };
+    if heap < minimum {
+        return None;
+    }
+    let top = end & !0x1f_ffff;
+    let floor = top - bytes;
+    Some(KernelArea {
+        client_last: floor - 1,
+        floor,
+        top,
+    })
+}
+
+/// The BAR1 window of the kernel side: video memory from 0 mapped 1:1 under GSP-RM's BAR1 root
+/// with 2 MiB pages, one PD0 (256 entries) per 512 MiB, as far as BAR1 and the framebuffer both
+/// reach. Whole PD0s only: `(bytes, pd0 tables)`, `None` when not even one fits.
+pub const fn bar1_identity_extent(bar1_size: u64, fb_length: u64) -> Option<(u64, u64)> {
+    const PD0_SPAN: u64 = 512 << 20;
+    let fb = match fb_length.checked_add(PD0_SPAN - 1) {
+        Some(end) => end & !(PD0_SPAN - 1),
+        None => return None,
+    };
+    let bytes = (if bar1_size < fb { bar1_size } else { fb }) & !(PD0_SPAN - 1);
+    // a PD1 has 512 entries: 256 GiB (more than any BAR1)
+    if bytes == 0 || bytes > 512 * PD0_SPAN {
+        return None;
+    }
+    Some((bytes, bytes / PD0_SPAN))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turing_kinds_replace_the_volta_ones_only() {
+        let pte = |kind: u64| 0x0000_0012_3450_0001u64 | kind << 56;
+        assert_eq!(turing_pte_kind(pte(0xfe)), pte(0x06));
+        assert_eq!(turing_pte_kind(pte(0xca)), pte(0x0f));
+        assert_eq!(turing_pte_kind(pte(0x00)), pte(0x00));
+        assert_eq!(turing_pte_kind(pte(0x06)), pte(0x06));
+        // an invalid PTE is not touched
+        assert_eq!(turing_pte_kind(pte(0xfe) & !1), pte(0xfe) & !1);
+    }
+
+    #[test]
+    fn turing_alloc_kind_is_generic_memory_for_colour_surfaces() {
+        for colour in [0, 2, 3, 5, 6, 8, 10, 11, 12, 13, 14, 15, 17] {
+            assert_eq!(
+                turing_alloc_kind(colour),
+                Some(PTE_KIND_GENERIC_MEMORY),
+                "type {colour}"
+            );
+        }
+        for other in [1, 4, 7, 9, 16, 18, u32::MAX] {
+            assert_eq!(turing_alloc_kind(other), None, "type {other}");
+        }
+    }
+
+    #[test]
+    fn vf_tlb_invalidate_values() {
+        // every space: what Ga10xMem::tlb_invalidate(0) writes
+        assert_eq!(
+            vf_tlb_invalidate(InvalidateScope::AllPdbs),
+            VfInvalidate {
+                pdb: None,
+                invalidate: 0x8000_0003
+            }
+        );
+        // one space in video memory: ADDR 31:4 = address >> 12, APERTURE 1:1 = 0, UPPER = bits 59:40
+        assert_eq!(
+            vf_tlb_invalidate(InvalidateScope::Pdb {
+                address: 0x1_2345_6000,
+                sysmem: false
+            }),
+            VfInvalidate {
+                pdb: Some((0x0123_4560, 0)),
+                invalidate: 0x8000_0001
+            }
+        );
+        assert_eq!(
+            vf_tlb_invalidate(InvalidateScope::Pdb {
+                address: 0x7f_1234_5678_9000,
+                sysmem: true
+            }),
+            VfInvalidate {
+                pdb: Some((0x3456_7892, 0x7f12)),
+                invalidate: 0x8000_0001
+            }
+        );
+        assert_eq!(VF_MMU_INVALIDATE, 0xb8_0000 + 0x30b0);
+        assert_eq!(VF_MMU_INVALIDATE_PDB, 0xb8_0000 + 0x30a0);
+        assert_eq!(VF_MMU_INVALIDATE_UPPER_PDB, 0xb8_0000 + 0x30a4);
+    }
+
+    #[test]
+    fn page_directory_controls() {
+        assert_eq!(
+            unset_page_directory_params(0xcafe_0011),
+            [0x11, 0, 0xfe, 0xca, 1, 0, 0, 0]
+        );
+        // SET: 4 root entries (GMMU v2), coherent system memory + ALL_CHANNELS, subdevice 1,
+        // PASID -1, as nvGpuOpsSetPageDirectory sends it for UVM
+        let set =
+            super::super::gsp_rpc::set_page_directory_params_620(0x1_0000_0000, 512, true, 0x55);
+        assert_eq!(
+            &set[..16],
+            &[0, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 9, 0, 0, 0]
+        );
+        assert_eq!(
+            &set[16..],
+            &[0x55, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]
+        );
+    }
+
+    #[test]
+    fn copy_server_reserved_pdes_layout() {
+        // what Ga10xMem::vas_server_pdes sends: PD3 (0x20 bytes, shift 47), PD2/PD1/PD0 (one page
+        // each, shifts 38/29/21), all in video memory, for [4 GiB, 4.5 GiB)
+        let levels = [
+            ServerPdeLevel {
+                address: 0x10_0000,
+                size: 0x20,
+                aperture: GMMU_APERTURE_VIDEO,
+                page_shift: 47,
+            },
+            ServerPdeLevel {
+                address: 0x10_1000,
+                size: 0x1000,
+                aperture: GMMU_APERTURE_VIDEO,
+                page_shift: 38,
+            },
+            ServerPdeLevel {
+                address: 0x10_2000,
+                size: 0x1000,
+                aperture: GMMU_APERTURE_VIDEO,
+                page_shift: 29,
+            },
+            ServerPdeLevel {
+                address: 0x10_3000,
+                size: 0x1000,
+                aperture: GMMU_APERTURE_VIDEO,
+                page_shift: 21,
+            },
+        ];
+        let mut out = [0xaau8; COPY_SERVER_RESERVED_PDES_PARAMS + 1];
+        encode_copy_server_reserved_pdes(&mut out, SPLIT_VAS_SERVER_RM_MANAGED_VA_START, &levels)
+            .unwrap();
+        let q = |o: usize| u64::from_le_bytes(out[o..o + 8].try_into().unwrap());
+        let d = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
+        assert_eq!((d(0), d(4)), (0, 0));
+        assert_eq!(
+            (q(0x08), q(0x10), q(0x18), d(0x20)),
+            (0x20_0000, 0x1_0000_0000, 0x1_1fff_ffff, 4)
+        );
+        for (i, level) in levels.iter().enumerate() {
+            let at = 0x28 + 24 * i;
+            assert_eq!(
+                (q(at), q(at + 8), d(at + 16)),
+                (level.address, level.size, 1)
+            );
+            assert_eq!(&out[at + 20..at + 24], &[level.page_shift, 0, 0, 0]);
+        }
+        // levels 4 and 5 stay zero; the byte after the parameters is not touched
+        assert!(out[0x28 + 24 * 4..COPY_SERVER_RESERVED_PDES_PARAMS]
+            .iter()
+            .all(|&b| b == 0));
+        assert_eq!(out[COPY_SERVER_RESERVED_PDES_PARAMS], 0xaa);
+        assert!(encode_copy_server_reserved_pdes(&mut out[..0xb7], 0, &levels).is_err());
+        assert!(encode_copy_server_reserved_pdes(&mut out, u64::MAX, &levels).is_err());
+    }
+
+    #[test]
+    fn mmu_v2_pde_targets() {
+        // Ga10xMem::pde_vid: address >> 4 | aperture video << 1
+        assert_eq!(
+            mmu_v2_pde_target((0x5_ff80_0000 >> 4) | 2),
+            Some((1, 0x5_ff80_0000))
+        );
+        assert_eq!(
+            mmu_v2_pde_target((0x1234_5000 >> 4) | 4 | 8),
+            Some((2, 0x1234_5000))
+        );
+        assert_eq!(mmu_v2_pde_target(0), None);
+        // a 2 MiB PTE in a PD0 (Ga10xMem::pte_vid) is not a directory
+        assert_eq!(mmu_v2_pde_target((0x20_0000 >> 4) | 1), None);
+    }
+
+    #[test]
+    fn kernel_area_matches_the_ga10x_split() {
+        // an RTX 4090's static-info heap (0x200000..0x5f47fffff) and the 3090 rule
+        let area = kernel_area(0x20_0000, 0x5_f47f_ffff, KERNEL_AREA_BYTES).unwrap();
+        assert_eq!(area.top, 0x5_f480_0000);
+        assert_eq!(area.floor, 0x5_f480_0000 - (512 << 20));
+        assert_eq!(area.client_last, area.floor - 1);
+        // a top that is not 2 MiB aligned is rounded down
+        let area = kernel_area(0, 0x4000_0000 + 0x1234 - 1, KERNEL_AREA_BYTES).unwrap();
+        assert_eq!(area.top, 0x4000_0000);
+        // too small, empty, inverted, wrapping
+        assert_eq!(kernel_area(0, (1 << 30) - 2, KERNEL_AREA_BYTES), None);
+        assert_eq!(kernel_area(0, 0, KERNEL_AREA_BYTES), None);
+        assert_eq!(kernel_area(5, 4, KERNEL_AREA_BYTES), None);
+        assert_eq!(kernel_area(0, u64::MAX, KERNEL_AREA_BYTES), None);
+    }
+
+    #[test]
+    fn bar1_identity_extent_covers_whole_pd0s() {
+        // RTX 4090: 32 GiB BAR1, 24564 MiB FB -> 24 GiB, 48 PD0s
+        assert_eq!(
+            bar1_identity_extent(32 << 30, 24564 << 20),
+            Some((24 << 30, 48))
+        );
+        // BAR1 smaller than VRAM: as far as BAR1 reaches, in whole 512 MiB
+        assert_eq!(
+            bar1_identity_extent(768 << 20, 8 << 30),
+            Some((512 << 20, 1))
+        );
+        // a 256 MiB BAR1 (a laptop without ReBAR) cannot hold one PD0
+        assert_eq!(bar1_identity_extent(256 << 20, 8 << 30), None);
+        assert_eq!(bar1_identity_extent(32 << 30, 0), None);
+        assert_eq!(bar1_identity_extent(u64::MAX, u64::MAX), None);
+    }
+}
