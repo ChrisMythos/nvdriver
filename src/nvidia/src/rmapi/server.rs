@@ -326,10 +326,13 @@ pub(crate) const fn r620_any_size_control(cmd: u32) -> bool {
 /// `sizeof` of the 620.73.04 parameter structure of a control whose 580 size differs, where the
 /// size check stays exact (the NVOC export tables, `generated/g_subdevice_nvoc.c`):
 /// `NV2080_CTRL_FB_GET_REMAPPED_BANKS_PARAMS` (8208, ctrl2080fb.h),
-/// `NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS` (40, ctrl2080nvlink.h) and
-/// `NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS` (320, ctrl2080gpu.h:4303-4316).
+/// `NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS` (40, ctrl2080nvlink.h),
+/// `NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS` (320, ctrl2080gpu.h:4303-4316) and
+/// `NV0073_CTRL_SYSTEM_GET_ACTIVE_PARAMS` (20 with 620's `staleSorIndex`,
+/// ctrl0073system.h:664-670; the stock 620 transcript sends 20, `captures/golden/controls.tsv`).
 pub(crate) const fn r620_control_size(cmd: u32) -> Option<u32> {
     match cmd {
+        0x0073_010c => Some(20),
         0x2080_1361 => Some(8208),
         0x2080_3083 => Some(40),
         0x2080_01a3 => Some(320),

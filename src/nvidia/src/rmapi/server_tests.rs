@@ -107,7 +107,21 @@ fn r620_grown_controls_are_checked_at_their_620_size() {
         );
         server.set_client_abi(super::client::ClientAbi::R620);
     }
-    assert_eq!(r620_control_size(0x0073_010c), None);
+    // NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE: 20 in 620 (staleSorIndex), 16 in the 580 table; an R580
+    // client may send either (`r620_resized_control`), an R620 client the 620 size only
+    assert_eq!(r620_control_size(0x0073_010c), Some(20));
+    assert_eq!(plan(&server, 0x0073_010c, 20), ControlPlan::Copy(20));
+    assert_eq!(
+        plan(&server, 0x0073_010c, 16),
+        ControlPlan::Done(status::INVALID_ARGUMENT)
+    );
+    server.set_client_abi(super::client::ClientAbi::R580);
+    for size in [16, 20] {
+        assert_eq!(
+            plan(&server, 0x0073_010c, size),
+            ControlPlan::Copy(size as usize)
+        );
+    }
 }
 
 /// RM_USER_SHARED_DATA (0xde) is RS_REQUIRED: a NULL parameter pointer is INVALID_ARGUMENT for the
