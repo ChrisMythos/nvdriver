@@ -50,8 +50,11 @@ Code: `src/nvidia/src/gpu/fake_gsp.rs` (model) and `fake_gsp/tests.rs` (tests), 
 
 ### Findings pinned by tests
 
-- A corrupt or oversized-for-frame reply element is never consumed, so every later RPC fails
-  the same way; nothing marks the session wedged (`corrupt_magic_is_rejected_and_stays_stuck`).
+- A reply element whose header (length) fails validation is never consumed; the queues then
+  refuse every later RPC with `NV_ERR_RESET_REQUIRED` before publishing it, until a new session
+  links them (`corrupt_magic_blocks_further_rpcs_until_the_queues_are_relinked`). A malformed
+  message in an element of valid length is consumed and reported, and the next RPC works. An
+  element larger than the caller's frame is left in place.
 - After a timeout the driver does not wedge: a late reply is dispatched as an unrelated
   message by sequence mismatch and the next RPC works.
 - `wait_rm_reply` returns only the primary packet of a `CONTINUATION_RECORD` reply.

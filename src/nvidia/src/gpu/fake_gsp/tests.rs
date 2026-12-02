@@ -2,7 +2,7 @@ use super::*;
 use crate::gpu::gsp_rpc::{event, func, ContinuationSplitter, RM_CONTROL_HEADER_BYTES};
 use crate::gpu::gsp_transport::{
     recv_rpc, recv_rpc_reassembled, send_rpc, send_rpc_fragmented, wait_for_rm_init_done,
-    RingIndices,
+    RingIndices, NV_ERR_RESET_REQUIRED,
 };
 
 const CTRL_CMD: u32 = 0x2080_0101;
@@ -138,7 +138,7 @@ fn reply_with_wrong_sequence_or_function_is_not_accepted() {
 }
 
 #[test]
-fn corrupt_magic_is_rejected_and_stays_stuck() {
+fn corrupt_magic_blocks_further_rpcs_until_the_queues_are_relinked() {
     let gsp = FakeGsp::new();
     let mut host = Host::new(&gsp);
     gsp.script(Fault::BadMagic);
@@ -147,15 +147,17 @@ fn corrupt_magic_is_rejected_and_stays_stuck() {
             .unwrap_err(),
         NvStatus::INVALID_ARGUMENT
     );
-    // Finding: the bad element is never consumed, so every later RPC fails
-    // the same way. The session needs a reload; nothing marks it wedged.
+    assert!(host.queues.status_broken());
+    // The bad element's length is unknown, so it is never consumed and no reply behind it can
+    // be read: later RPCs fail before anything is published, until a new session links again.
     assert_eq!(
         host.rpc(func::GSP_RM_CONTROL, &control_payload(8), 3)
             .unwrap_err(),
-        NvStatus::INVALID_ARGUMENT
+        NV_ERR_RESET_REQUIRED
     );
-    let (_, _, msg_head, msg_tail) = gsp.cursors();
-    assert_eq!((msg_head, msg_tail), (2, 0));
+    assert_eq!(gsp.requests().len(), 1);
+    assert_eq!(gsp.cursors(), (1, 1, 1, 0));
+    assert!(host.events.is_empty());
 }
 
 #[test]
@@ -202,7 +204,10 @@ fn reply_bigger_than_the_link_limit_or_the_frame_is_an_error() {
             .unwrap_err(),
         NvStatus::INVALID_ARGUMENT
     );
-    // One byte over RPC_MAX_LENGTH, still within 16 pages.
+    // Its length cannot be trusted: the queue stays blocked.
+    assert!(host.queues.status_broken());
+    // One byte over RPC_MAX_LENGTH, still within 16 pages: the element's length is valid, so
+    // the malformed message is consumed and the next RPC gets its own reply.
     let gsp = FakeGsp::new();
     let mut host = Host::new(&gsp);
     gsp.script(Fault::Payload(0xffd0 - RPC_HEADER_BYTES + 1));
@@ -211,6 +216,13 @@ fn reply_bigger_than_the_link_limit_or_the_frame_is_an_error() {
             .unwrap_err(),
         NvStatus::INVALID_ARGUMENT
     );
+    assert!(!host.queues.status_broken());
+    let (_, bytes) = host
+        .rpc(func::GSP_RM_CONTROL, &control_payload(8), 4)
+        .unwrap();
+    assert_eq!(bytes, control_payload(8).len());
+    assert!(host.events.is_empty());
+    gsp.assert_balanced();
     // Valid element, caller frame too small.
     let gsp = FakeGsp::new();
     let mut host = Host::with_frame(&gsp, 16 * 1024);
@@ -220,6 +232,7 @@ fn reply_bigger_than_the_link_limit_or_the_frame_is_an_error() {
             .unwrap_err(),
         NvStatus::INSUFFICIENT_RESOURCES
     );
+    assert!(!host.queues.status_broken());
 }
 
 #[test]

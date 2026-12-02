@@ -125,9 +125,29 @@ pub struct R620LinkedQueues {
     tx_tail: u32,
     rx_head: u32,
     rx_tail: u32,
+    /// The oldest status element has a length that cannot be trusted ([`Self::status_corrupt`]).
+    status_broken: bool,
 }
 
+/// `NV_ERR_RESET_REQUIRED` (nvstatuscodes.h:127): what stock returns for an RPC once GSP-RM is
+/// marked fatal (`_kgspRpcSanityCheck`, kernel_gsp.c:382-395).
+pub const NV_ERR_RESET_REQUIRED: NvStatus = NvStatus(0x62);
+
 impl R620LinkedQueues {
+    /// The oldest status element failed validation and its length is unknown. It is never
+    /// consumed (advancing by a guessed length would read the following elements from the
+    /// wrong slots), so no reply behind it can be read: commands that expect one are refused
+    /// with [`NV_ERR_RESET_REQUIRED`] until the queues are linked again for a new session.
+    fn status_corrupt(&mut self) -> NvStatus {
+        self.status_broken = true;
+        NvStatus::INVALID_ARGUMENT
+    }
+
+    /// Whether a status element with an untrusted length blocks the status queue.
+    pub fn status_broken(&self) -> bool {
+        self.status_broken
+    }
+
     fn submit_gmcapi(
         &mut self,
         io: &mut impl RegisterIo,
@@ -137,6 +157,9 @@ impl R620LinkedQueues {
         payload: &[u8],
         retry: impl FnMut() -> bool,
     ) -> Result<(), NvStatus> {
+        if self.status_broken {
+            return Err(NV_ERR_RESET_REQUIRED);
+        }
         let invalid = NvStatus::INVALID_ARGUMENT;
         let total = super::gsp_rpc::pack_gmcapi_620(frame, header, payload).map_err(|_| invalid)?;
         self.submit_frame(io, memory, &frame[..total], || {}, retry)
@@ -222,6 +245,7 @@ impl R620LinkedQueues {
                     tx_tail: 0,
                     rx_head: 0,
                     rx_tail: 0,
+                    status_broken: false,
                 });
             }
             if !retry() {
@@ -316,6 +340,9 @@ impl R620LinkedQueues {
         payload: &[u8],
         retry: impl FnMut() -> bool,
     ) -> Result<(), NvStatus> {
+        if self.status_broken {
+            return Err(NV_ERR_RESET_REQUIRED);
+        }
         let (total, _) = pack_message_620(frame, NVDM_TYPE_RM_RPC, header, payload, false, None)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         self.submit_frame(io, memory, &frame[..total], || {}, retry)
@@ -349,22 +376,26 @@ impl R620LinkedQueues {
         use super::gsp_rpc::{unencrypted_620_prefix, unpack_gmcapi_620, NVDM_TYPE_GMCAPI};
         let (first, pages, packet) = self.wait_status_frame(io, memory, frame, retry)?;
         let invalid = NvStatus::INVALID_ARGUMENT;
-        let (bytes, kind, seen) = unencrypted_620_prefix(packet).map_err(|_| invalid)?;
-        if bytes != packet.len() || seen {
-            return Err(invalid);
-        }
-        let incoming = if kind == NVDM_TYPE_GMCAPI {
-            let (header, payload) = unpack_gmcapi_620(packet).map_err(|_| invalid)?;
-            R620Incoming::Gmc(header, payload)
-        } else {
-            let (_, header, payload) = unpack_message_620(packet, false).map_err(|_| invalid)?;
-            if header.length as usize != packet.len() - MSG_ELEM_HDR_620_NO_ENC {
-                return Err(invalid);
-            }
-            R620Incoming::Rm(header, payload)
+        // The element changed after its header was checked: its length is no longer known.
+        let kind = match unencrypted_620_prefix(packet) {
+            Ok((bytes, kind, false)) if bytes == packet.len() => kind,
+            _ => return Err(self.status_corrupt()),
         };
+        let decoded = if kind == NVDM_TYPE_GMCAPI {
+            unpack_gmcapi_620(packet).map(|(header, payload)| R620Incoming::Gmc(header, payload))
+        } else {
+            unpack_message_620(packet, false)
+                .ok()
+                .filter(|(_, header, _)| {
+                    header.length as usize == packet.len() - MSG_ELEM_HDR_620_NO_ENC
+                })
+                .map(|(_, header, payload)| R620Incoming::Rm(header, payload))
+                .ok_or(Error::BadLength)
+        };
+        // A malformed message in an element of known length is consumed too, and reported, as
+        // stock consumes an element it could not use (message_queue_cpu.c:812-814).
         self.mark_status_consumed(io, memory, first, pages)?;
-        Ok(incoming)
+        decoded.map_err(|_| invalid)
     }
 
     /// Delivers intervening firmware messages while waiting for this RM reply.
@@ -411,12 +442,22 @@ impl R620LinkedQueues {
             }
             let first = self.status_slot(0).ok_or(invalid)?;
             let prefix = frame.get_mut(..MSG_ELEM_HDR_620_NO_ENC).ok_or(invalid)?;
-            memory.read(first, prefix)?;
-            let (total, _, seen) =
-                super::gsp_rpc::unencrypted_620_prefix(prefix).map_err(|_| invalid)?;
+            // A bad element header is read again before it counts, as `GspMsgQueueReceiveStatus`
+            // retries the read up to three times (message_queue_cpu.c:643-733): the element may
+            // still have been in flight.
+            let mut reads = 0;
+            let (total, seen) = loop {
+                memory.read(first, prefix)?;
+                reads += 1;
+                match super::gsp_rpc::unencrypted_620_prefix(prefix) {
+                    Ok((total, _, seen)) => break (total, seen),
+                    Err(_) if reads < 3 => {}
+                    Err(_) => return Err(self.status_corrupt()),
+                }
+            };
             let pages = total.div_ceil(MSG_PAGE_BYTES) as u32;
             if pages > self.rx_slots {
-                return Err(invalid);
+                return Err(self.status_corrupt());
             }
             while self.status_pending(io)? < pages {
                 if !retry() {
