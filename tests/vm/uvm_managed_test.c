@@ -319,9 +319,10 @@ static void case_two_processes(void)
                 long before;
                 if (mismatches(p, 4 * MIB, seed))
                     _exit(4);
-                before = minor_faults();
                 if (write(to0[1], &b, 1) != 1 || read(to1[0], &b, 1) != 1)
                     _exit(3);
+                /* only the re-read is measured: the handshake itself can fault (stack, libc) */
+                before = minor_faults();
                 if (mismatches(p, 4 * MIB, seed))
                     _exit(5);
                 _exit(minor_faults() == before ? 0 : 6);

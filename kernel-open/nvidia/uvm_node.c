@@ -686,7 +686,7 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
         kfree(handle->mapping);
         /* cumulative since load: the hardware evidence for 2 MiB sysmem PTEs, order-9 success and splits */
         nv_rs_uvm_managed_counters(c, 6);
-        pr_info("nvidia_rs: uvm_managed: blocks_2m=%llu blocks_4k=%llu chunks_order9=%llu pages_order0=%llu "
+        pr_debug("nvidia_rs: uvm_managed: blocks_2m=%llu blocks_4k=%llu chunks_order9=%llu pages_order0=%llu "
                 "pde0_splits=%llu pde0_split_failures=%llu\n",
                 c[0], c[1], c[2], c[3], c[4], c[5]);
     }
