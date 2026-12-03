@@ -103,6 +103,23 @@ line (the test's 5 s limit per kill); no `R620 RC` line; no `stop channel:` line
 no answer` with errno -5 when the R620 runtime's 10 s reply deadline, `gsp_bringup.rs:2533`, passed: that transport
 logs nothing itself). If a preempt still RCs with bImmediate=0, the cause is on the GSP side, not the payload.
 
+**S3 hardware results (`[R]`, RTX 4090, `managed-s3b` c96d61ae on `night3-int`; `PANIC_ON_OOPS=0`; both runs
+`CYCLE_DONE clean`, stock reloaded):**
+- 052 (`uvm_r620_faults=1`, S3a probe at 73d061e4): GMMU static info replayable 0x54000 (84 pages, 10752 packets),
+  non-replayable 0x220c20; stall vector 0x40 (leaf 2, bit 0), no non-stall vector; GET = PUT = 0, 0 refused reads
+  (U5: the CPU reads the VF fault registers under GSP-RM); PAGE_FAULT_CTRL 3 (GSP-RM leaves PRF_FILTER at SEND_NONE);
+  leaf neither pending nor enabled (U11); probe 1 ms; channel instances in video memory, ChIDs from 8, GR channels in a
+  subcontext. Regression set clean.
+- 053 (`uvm_r620_faults=2`): `replayable buffer registered (0x54000, 0x54 pages, first DMA 0x7fffff100000, 6 ms)`,
+  `cancel-only service starts (0, 0, PRF_FILTER 0, 0x130009c000d)`; no `pass` line in 10 s idle (no storm, U11);
+  every last release `UNREGISTER_FAULT_BUFFER answered, pages freed`. Each managed_faults illegal-address kernel:
+  one replayable entry, `cancelled by VA (instance 0x5d27eb000 aperture 0 = ChID 8's instance block, address 0,
+  PDB = the VA space's tree)`, `pass (1, 1, 1, 0)`, then GSP-RM's `R620 RC (8, 0x1f, 1, ...)` on that channel only and
+  rc 700 in userspace after 8 ms (U4, U15 answered: GSP-RM delivers replayable faults to the registered buffer and
+  honours a pushed cancel_faults_va). Exactly 2 RC lines in the run (the 2 illegal kernels); 0 IO_PAGE_FAULT, no
+  kernel warnings, every other test passed. Default stays `uvm_r620_faults=0` (cancel-only brings nothing by itself;
+  S4 uses it).
+
 **S2 hardware results (`[R]`, RTX 4090, `night3-int` c09bdf5c = S2 A-C + the new defaults; `PANIC_ON_OOPS=0`; both
 runs `CYCLE_DONE clean`, stock reloaded and its tests passed):**
 - 046 (`uvm_r620_kchan=1`): all 27 tests and 6 stock tests pass, 0 RC, 0 Xid, 0 IO_PAGE_FAULT, 0 stop-signal lines.
