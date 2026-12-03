@@ -284,7 +284,7 @@ fn channel(g: &mut Ga10xGpu, cfg: &KchanConfig, pb: &mut [u8]) -> Result<(), Fai
 }
 
 /// USERD moves to a kernel-side video memory page, zeroed (`_memUtilsAllocateUserD`'s placement,
-/// mem_utils_gm107.c:1017-1084; stock UVM's default `gpput_loc` VID, uvm_channel.c:3392-3394), noted with `reason`
+/// mem_utils_gm107.c:1017-1084; stock UVM's default `gpput_loc` VID, uvm_channel.c:3393-3398), noted with `reason`
 /// (`KchanNotes::userd`).
 fn userd_to_video(g: &mut Ga10xGpu, cfg: &KchanConfig, reason: u64) -> Result<(), Fail> {
     let page = g

@@ -331,11 +331,17 @@ fn kernel_clients_are_distinct_and_reserved() {
     }
 }
 
-/// The scrubber and the UVM channel built one after the other on one GSP-RM, as a session with `r620_scrub_ce` >= 1
-/// and `uvm_r620_kchan` >= 1 builds them (the scrubber at the first device open, the UVM channel at the first UVM
-/// registration, then the golden context): each takes the next kernel ChID, the scrubber `ceutilsGetFirstCe`'s CE,
-/// the UVM channel stock's MEMOPS CE away from it; every RPC is accepted, and the two clients never share a handle,
-/// a ChID, a TSG id or a CE.
+/// The scrubber's and the UVM channel's RPCs sent one after the other on one fake GSP-RM, as a session with
+/// `r620_scrub_ce` >= 1 and `uvm_r620_kchan` >= 1 would send them.
+///
+/// What it checks, independently of the encoders: the CE picks (`select_scrub_ce` gives CE2, the UVM channel's pick
+/// away from it CE3) and, decoded from the wire, every message's client, the two channels' ChIDs, engine types,
+/// channel groups, USERD placement (FBMEM UNCACHED, SYSMEM CACHED), SKIP_SCRUBBER, PRIVILEGED, UVM_OWNED and the C076
+/// class. What it does not prove: the fake GSP-RM accepts every RPC and has no handle or ChID semantics (so the
+/// accepted-build flags and the wire-for-wire comparison only pin the sequence `wire_with` encodes); the ChIDs come
+/// from `kernel_chid` over a local table in an assumed build order (scrubber at the first device open, UVM channel at
+/// the first UVM registration, then the golden context), and the TSG ids are literals. Which ChIDs the kernel really
+/// takes, and that a rebuild gets the same one, are hardware expectations.
 #[test]
 fn scrubber_and_uvm_channel_coexist() {
     use crate::gpu::ce_utils::select_scrub_ce;

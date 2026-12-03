@@ -106,8 +106,11 @@ u32 nv_rs_uvm_r620_kchan(void)
 
 /* The UVM kernel channel's ring producer (stock serializes a channel's pushes with its pool lock,
  * channel_pool_lock in uvm_channel_end_push, uvm_channel.c:1495-1601): held across one push's begin, methods and
- * submit, and across each progress update. Innermost: nothing takes another lock while holding it (its holders may
- * hold the RM API node lock and nv_rs_uvm_lock, taken before it), and it sleeps only in its waits' poll interval. */
+ * submit, and across each progress update. Its holders may hold the RM API node lock and nv_rs_uvm_lock, taken before
+ * it; it is never held across a sleep, an RPC or a runtime-worker request (a wait takes it per poll only). Under it the
+ * submit takes one other lock: the DMA adapter's context mutex, for the live work-submit token read before each
+ * doorbell (stock reads the token before every doorbell, uvm_channel.h:776-792), a leaf: nothing is taken under it. So
+ * every holder is in process context. */
 static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex);
 
 void nv_rs_uvm_kchan_lock(void);

@@ -162,7 +162,7 @@ pub enum UserdLoc {
     /// uvm_turing_host.c:223-239).
     Sys,
     /// A kernel-side video memory page, its GPPut stored through the layer's write-combined BAR1 mapping: stock's
-    /// default on a discrete GPU (`gpput_loc` VID, uvm_channel.c:3392-3394), the CPU writing it through a BAR1
+    /// default on a discrete GPU (`gpput_loc` VID, uvm_channel.c:3393-3398), the CPU writing it through a BAR1
     /// mapping (`nvGpuOpsMemoryCpuMap`, nv_gpu_ops.c:6158-6171); no dummy read (`channelNeedsDummyAlloc` is false).
     Vid,
 }
@@ -183,9 +183,14 @@ pub const COPY_ENGINE_COUNT_MAX: usize = 64;
 
 /// `NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS` (ctrl2080ce.h:283): what `kceGetDeviceCaps_IMPL` asks GSP-RM for one CE on
 /// the internal client and subdevice (kernel_ce.c:557-574), with `NV2080_CTRL_CE_GET_CAPS_V2_PARAMS` (ctrl2080ce.h:
-/// 82-85: ceEngineType, capsTbl[2]; 8 bytes). On AD10x `kceAssignCeCaps_GP100` adds only NVLink caps, which a
-/// PCIe-only GPU has none of (kernel_ce_gp100.c:315-326), so GSP-RM's table is the caps UVM gets through
-/// `NV2080_CTRL_CMD_CE_GET_CAPS` (kernel_ce_ctrl.c:46-87).
+/// 82-85: ceEngineType, capsTbl[2]; 8 bytes). On AD10x CPU-RM then runs `kceAssignCeCaps_GP100`
+/// (kernel_ce_gp100.c:315-326), which calls `kceGetNvlinkCaps` (kernel_ce.c:512-533) because AD102 has a KernelNvlink
+/// (kern_gpu_ad102.c:73). That may add SYSMEM_READ, SYSMEM_WRITE, NVLINK_P2P, SCRUB and CC_WORK_SUBMIT, but on a
+/// PCIe-only GPU it adds none of them: SYSMEM_READ and SYSMEM_WRITE need NVLink SYSMEM_ACCESS and NVLINK_P2P NVLink
+/// P2P (`kceGetCeFromNvlinkConfig`, kernel_ce.c:592-630; kernel_ce_gp100.c:127-203), AD10x's `kceIsScrubLce` is the
+/// false `_d69453` and `kceIsCCWorkSubmitLce` too (g_kernel_ce_nvoc.c:344-383, g_kernel_ce_nvoc.h:982-992), and CC
+/// is off. So on a PCIe-only 4090 GSP-RM's table is the caps UVM gets through `NV2080_CTRL_CMD_CE_GET_CAPS`
+/// (kernel_ce_ctrl.c:46-87).
 pub const CE_GET_PHYSICAL_CAPS_CMD: u32 = 0x2080_2a07;
 pub const CE_GET_PHYSICAL_CAPS_PARAMS: usize = 8;
 /// `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (ctrl2080ce.h:171-178: ceEngineType, pceMask; 8 bytes), routed to GSP-RM
