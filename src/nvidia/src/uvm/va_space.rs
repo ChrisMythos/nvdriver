@@ -14,8 +14,10 @@
 //! as failed, because a handler may already have changed its bookkeeping.
 //!
 //! Not modelled: concurrency (the adapter serializes requests of one file, so
-//! `UVM_FD_INITIALIZING` and `NV_ERR_BUSY_RETRY` cannot occur), managed memory (a range
-//! created by `mmap` is tracked but never populated), tools, peer access, ATS.
+//! `UVM_FD_INITIALIZING` and `NV_ERR_BUSY_RETRY` cannot occur), managed-memory residency (a
+//! range created by `mmap` is tracked here with its policies; the backend backs it with system
+//! memory, eagerly, and maps it into the owner's GPU VA spaces: no migration, no GPU faults),
+//! tools, peer access, ATS.
 //!
 //! The userspace release decides the parameter layouts and a few rules
 //! (`Environment::abi`, the module parameter `rm_api`): with `ClientAbi::R620` the handlers
@@ -307,6 +309,18 @@ pub trait Backend {
     fn managed_unmap(&mut self, _base: u64) -> Result<(), Unavailable> {
         Ok(())
     }
+    /// Whether the managed range `managed_map_cpu_gpu` just mapped at `base` follows its VMA's splits (the
+    /// kernel's `uvm_managed=1` path): then its VMA closes arrive as [`Self::managed_unmap_range`] for exactly the
+    /// closed span, as stock's per-VMA `uvm_vm_close_managed` (uvm.c:511-556) destroys only the ranges under the
+    /// closing VMA.
+    fn managed_range_tracked(&mut self, _base: u64) -> bool {
+        false
+    }
+    /// The pages of tracked managed ranges in `[start, end)` are no longer mapped by any VMA: their GPU mappings go
+    /// and, once nothing maps a block any more, its backing (after the invalidate, I4).
+    fn managed_unmap_range(&mut self, _start: u64, _end: u64) -> Result<(), Unavailable> {
+        Ok(())
+    }
     /// Eagerly populate GPU 5-level PTEs for managed range `[base, base + length)` and
     /// flush the GPU TLB (`UVM_MIGRATE` -> GPU, `UVM_SET_ACCESSED_BY` -> GPU).
     fn managed_prefetch_gpu(
@@ -433,9 +447,14 @@ impl ManagedPolicy {
 pub enum RangeKind {
     /// Created by `mmap` on the file. `vma_base` is the original VMA start so
     /// sub-range policy splits still unmap together on `vma_closed(vma_base)`.
+    /// `tracked`: the backend follows the VMA's splits (`uvm_managed=1`, `Backend::managed_range_tracked`): a
+    /// VMA split cuts the range ([`KernelFile::vma_split`]) and a VMA close removes exactly its pieces
+    /// ([`KernelFile::vma_closed_tracked`]), as stock's `uvm_vm_open_managed` / `uvm_vm_close_managed`
+    /// (uvm.c:418-556) do.
     Managed {
         vma_base: u64,
         policy: ManagedPolicy,
+        tracked: bool,
     },
     External,
     Channel {
@@ -1048,9 +1067,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if self.mm_enabled(environment) && self.mm_state != MmState::Alive {
             return Ok(status::PAGE_TABLE_NOT_AVAIL);
         }
+        // A tracked managed range (uvm_managed=1) is mapped into the new GPU VA space by the backend's
+        // create_gpu_va_space (managed plan hazard H4); an eager one has no such path.
         if self
             .ranges()
-            .any(|range| matches!(range.kind, RangeKind::Managed { .. }))
+            .any(|range| matches!(range.kind, RangeKind::Managed { tracked: false, .. }))
         {
             return Err(Unavailable(
                 "a managed range exists: uvm_va_range_add_gpu_va_space for managed memory \
@@ -2217,62 +2238,110 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if let Some(idx) = self.find(base)
             && let Some(Range {
                 start,
-                end: r_end,
-                kind: RangeKind::Managed { vma_base, policy },
+                kind: RangeKind::Managed { policy, .. },
+                ..
             }) = self.ranges[idx]
             && start < base
             && needs_split(&policy)
         {
-            let Some(slot) = self.ranges.free_slot() else {
-                return Err(status::NO_MEMORY);
-            };
-            self.ranges.put(
-                idx,
-                Range {
-                    start,
-                    end: base - 1,
-                    kind: RangeKind::Managed { vma_base, policy },
-                },
-            );
-            self.ranges.put(
-                slot,
-                Range {
-                    start: base,
-                    end: r_end,
-                    kind: RangeKind::Managed { vma_base, policy },
-                },
-            );
+            self.split_managed_at(idx, base)?;
         }
         // Split right boundary if a managed range extends past `end`.
         if let Some(idx) = self.find(end)
             && let Some(Range {
-                start,
                 end: r_end,
-                kind: RangeKind::Managed { vma_base, policy },
+                kind: RangeKind::Managed { policy, .. },
+                ..
             }) = self.ranges[idx]
             && r_end > end
             && needs_split(&policy)
         {
-            let Some(slot) = self.ranges.free_slot() else {
-                return Err(status::NO_MEMORY);
-            };
-            self.ranges.put(
-                idx,
-                Range {
-                    start,
-                    end,
-                    kind: RangeKind::Managed { vma_base, policy },
-                },
-            );
-            self.ranges.put(
-                slot,
-                Range {
-                    start: end + 1,
-                    end: r_end,
-                    kind: RangeKind::Managed { vma_base, policy },
-                },
-            );
+            self.split_managed_at(idx, end + 1)?;
         }
+        Ok(())
+    }
+
+    /// Marks the managed range in slot `idx` as following its VMA's splits.
+    fn set_tracked(&mut self, idx: usize) {
+        if let Some(Range {
+            kind: RangeKind::Managed { tracked, .. },
+            ..
+        }) = self.ranges.get_mut(idx)
+        {
+            *tracked = true;
+        }
+    }
+
+    /// A VMA of a tracked managed mapping split at `boundary` (`uvm_vm_open_managed`, uvm.c:470-490): the managed
+    /// range spanning the boundary is cut there, so every range lies under one VMA. `NO_MEMORY` when no range slot
+    /// is free.
+    fn split_tracked(&mut self, boundary: u64) -> NvStatus {
+        if let Some(idx) = self.find(boundary)
+            && let Some(Range {
+                start,
+                kind: RangeKind::Managed { tracked: true, .. },
+                ..
+            }) = self.ranges[idx]
+            && start < boundary
+            && let Err(st) = self.split_managed_at(idx, boundary)
+        {
+            return st;
+        }
+        status::OK
+    }
+
+    /// The VMA `[start, end)` of a tracked managed mapping closed (`uvm_vm_close_managed` ->
+    /// `uvm_destroy_vma_managed`, uvm.c:285-309, 511-556): the ranges under it go, and the backend releases their
+    /// pages. A range still spanning one of the VMA's ends (its split found no free slot) is cut first; if that fails
+    /// too it stays until the file is released, its pages already released.
+    fn close_tracked(
+        &mut self,
+        backend: &mut impl Backend,
+        start: u64,
+        end: u64,
+    ) -> Result<(), Unavailable> {
+        if end <= start {
+            return Ok(());
+        }
+        let _ = self.split_tracked(start);
+        let _ = self.split_tracked(end);
+        let last = end - 1;
+        self.ranges.clear_where(|range| {
+            matches!(range.kind, RangeKind::Managed { tracked: true, .. })
+                && range.start >= start
+                && range.end <= last
+        });
+        backend.managed_unmap_range(start, end)
+    }
+
+    /// `uvm_va_range_split`: the managed range in slot `idx` becomes `[start, at - 1]` and `[at, end]`, both with its
+    /// kind (VMA, policy, tracking). `at` lies inside the range, past its start.
+    fn split_managed_at(&mut self, idx: usize, at: u64) -> Result<(), NvStatus> {
+        let Some(Range { start, end, kind }) = self.ranges[idx] else {
+            return Ok(());
+        };
+        if !matches!(kind, RangeKind::Managed { .. }) || at <= start || at > end {
+            return Ok(());
+        }
+        let Some(slot) = self.ranges.free_slot() else {
+            return Err(status::NO_MEMORY);
+        };
+        self.ranges.put(
+            idx,
+            Range {
+                start,
+                end: at - 1,
+                kind,
+            },
+        );
+        self.ranges.put(
+            slot,
+            Range {
+                start: at,
+                end,
+                kind,
+            },
+        );
         Ok(())
     }
 
@@ -2583,6 +2652,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
                 Some(Range {
                     start,
+                    end,
+                    kind: RangeKind::Managed { tracked: true, .. },
+                }) => {
+                    backend.managed_unmap_range(start, end + 1)?;
+                }
+                Some(Range {
+                    start,
                     kind: RangeKind::Managed { vma_base, .. },
                     ..
                 }) if start == vma_base => {
@@ -2825,12 +2901,15 @@ impl<const R: usize, const C: usize> File<R, C> {
             RangeKind::Managed {
                 vma_base: start,
                 policy: ManagedPolicy::default_policy(),
+                tracked: false,
             },
         ) {
             Ok(idx) => {
                 let st = backend.managed_map_cpu_gpu(start, end - start)?;
                 if st != status::OK {
                     va_space.ranges.clear(idx);
+                } else if backend.managed_range_tracked(start) {
+                    va_space.set_tracked(idx);
                 }
                 st
             }
@@ -2877,6 +2956,27 @@ impl<const R: usize, const C: usize> File<R, C> {
                 });
             }
             _ => {}
+        }
+    }
+
+    /// A VMA of a tracked managed mapping (`uvm_managed=1`) split at `boundary` (`vm_ops->open`).
+    pub fn vma_split(&mut self, boundary: u64) -> NvStatus {
+        match self {
+            Self::VaSpace(va_space) => va_space.split_tracked(boundary),
+            _ => status::OK,
+        }
+    }
+
+    /// The VMA `[start, end)` of a tracked managed mapping closed (`vm_ops->close`).
+    pub fn vma_closed_tracked(
+        &mut self,
+        backend: &mut impl Backend,
+        start: u64,
+        end: u64,
+    ) -> Result<(), Unavailable> {
+        match self {
+            Self::VaSpace(va_space) => va_space.close_tracked(backend, start, end),
+            _ => Ok(()),
         }
     }
 
@@ -3026,12 +3126,15 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             RangeKind::Managed {
                 vma_base: start,
                 policy: ManagedPolicy::default_policy(),
+                tracked: false,
             },
         ) {
             Ok(idx) => {
                 let st = backend.managed_map_cpu_gpu(start, end - start)?;
                 if st != status::OK {
                     self.va_space.ranges.clear(idx);
+                } else if backend.managed_range_tracked(start) {
+                    self.va_space.set_tracked(idx);
                 }
                 st
             }
@@ -3079,6 +3182,41 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             }
             _ => {}
         }
+    }
+
+    /// A VMA of a tracked managed mapping (`uvm_managed=1`) split at `boundary` (`vm_ops->open`,
+    /// `uvm_vm_open_managed`, uvm.c:418-506).
+    pub fn vma_split(&mut self, boundary: u64) -> NvStatus {
+        if self.kind != 1 {
+            return status::OK;
+        }
+        self.va_space.split_tracked(boundary)
+    }
+
+    /// Whether the managed range at `start` follows its VMA's splits (its VMA takes the managed vm_ops).
+    pub fn managed_range_tracked_at(&self, start: u64) -> bool {
+        self.kind == 1
+            && self
+                .va_space
+                .find(start)
+                .and_then(|i| self.va_space.ranges[i])
+                .is_some_and(|r| {
+                    r.start == start && matches!(r.kind, RangeKind::Managed { tracked: true, .. })
+                })
+    }
+
+    /// The VMA `[start, end)` of a tracked managed mapping closed (`vm_ops->close`, `uvm_vm_close_managed`,
+    /// uvm.c:511-556).
+    pub fn vma_closed_tracked(
+        &mut self,
+        backend: &mut impl Backend,
+        start: u64,
+        end: u64,
+    ) -> Result<(), Unavailable> {
+        if self.kind != 1 {
+            return Ok(());
+        }
+        self.va_space.close_tracked(backend, start, end)
     }
 
     pub fn release(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {

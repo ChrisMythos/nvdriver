@@ -51,6 +51,8 @@ struct Mock {
     /// The pins whose last reference went (`FreeDupedHandle`), in order, with the `log` length at
     /// that moment (the unmap of the last piece is logged before).
     freed_pins: Vec<(u32, usize)>,
+    /// `managed_range_tracked`: the backend follows VMA splits (the kernel's `uvm_managed=1`).
+    tracked: bool,
 }
 
 impl Mock {
@@ -304,6 +306,24 @@ impl Backend for Mock {
     fn managed_unmap_gpu(&mut self, token: u64, base: u64, length: u64) -> Result<(), Unavailable> {
         self.log
             .push(format!("managed_unmap_gpu {token:x} {base:x} {length:x}"));
+        Ok(())
+    }
+    fn managed_map_cpu_gpu(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
+        Ok(self.step(
+            "managed_map_cpu_gpu",
+            format!("managed_map_cpu_gpu {base:x} {length:x}"),
+        ))
+    }
+    fn managed_unmap(&mut self, base: u64) -> Result<(), Unavailable> {
+        self.log.push(format!("managed_unmap {base:x}"));
+        Ok(())
+    }
+    fn managed_range_tracked(&mut self, _base: u64) -> bool {
+        self.tracked
+    }
+    fn managed_unmap_range(&mut self, start: u64, end: u64) -> Result<(), Unavailable> {
+        self.log
+            .push(format!("managed_unmap_range {start:x} {end:x}"));
         Ok(())
     }
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
@@ -3596,7 +3616,10 @@ fn managed_policy_tracking_prefetch_and_range_group_migration() {
         .collect();
     assert_eq!(managed.len(), 2);
     for r in &managed {
-        let RangeKind::Managed { vma_base, policy } = r.kind else {
+        let RangeKind::Managed {
+            vma_base, policy, ..
+        } = r.kind
+        else {
             unreachable!()
         };
         assert_eq!(vma_base, 0x4000_0000);
@@ -5034,4 +5057,263 @@ fn captured_620_uvm_requests_replay_with_the_stock_statuses() {
         (0, 0),
         "libcuda freed every range and unregistered every channel"
     );
+}
+
+// ---- uvm_managed=1: managed ranges that follow their VMA (managed plan S1, hazards H4 and H5) ----
+
+const MIB: u64 = 1 << 20;
+const MBASE: u64 = 0x7f00_0000_0000;
+
+fn managed_vma(start: u64, end: u64) -> Vma {
+    Vma {
+        start,
+        end,
+        offset: start,
+        shared_rw: true,
+        same_mm: true,
+    }
+}
+
+/// The managed ranges of the file as (start, end inclusive, tracked).
+fn managed_ranges(file: &TestFile) -> Vec<(u64, u64, bool)> {
+    let mut v: Vec<(u64, u64, bool)> = file
+        .va_space()
+        .unwrap()
+        .ranges()
+        .filter_map(|r| match r.kind {
+            RangeKind::Managed { tracked, .. } => Some((r.start, r.end, tracked)),
+            _ => None,
+        })
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+#[test]
+fn tracked_managed_range_follows_vma_splits_and_closes_h5() {
+    let (mut file, mut mock) = ready();
+    mock.tracked = true;
+    assert_eq!(
+        file.mmap(&ENV, &mut mock, &managed_vma(MBASE, MBASE + 16 * MIB))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        vec![format!("managed_map_cpu_gpu {MBASE:x} {:x}", 16 * MIB)]
+    );
+    assert_eq!(
+        managed_ranges(&file),
+        vec![(MBASE, MBASE + 16 * MIB - 1, true)]
+    );
+
+    // munmap of [5 MiB, 8 MiB): the kernel splits the VMA twice (open), then closes the middle piece
+    assert_eq!(file.vma_split(MBASE + 5 * MIB), status::OK);
+    assert_eq!(file.vma_split(MBASE + 8 * MIB), status::OK);
+    assert_eq!(
+        managed_ranges(&file),
+        vec![
+            (MBASE, MBASE + 5 * MIB - 1, true),
+            (MBASE + 5 * MIB, MBASE + 8 * MIB - 1, true),
+            (MBASE + 8 * MIB, MBASE + 16 * MIB - 1, true),
+        ]
+    );
+    file.vma_closed_tracked(&mut mock, MBASE + 5 * MIB, MBASE + 8 * MIB)
+        .unwrap();
+    // only the closed piece goes (H5: before, any close freed the whole range)
+    assert_eq!(
+        mock.taken(),
+        vec![format!(
+            "managed_unmap_range {:x} {:x}",
+            MBASE + 5 * MIB,
+            MBASE + 8 * MIB
+        )]
+    );
+    assert_eq!(
+        managed_ranges(&file),
+        vec![
+            (MBASE, MBASE + 5 * MIB - 1, true),
+            (MBASE + 8 * MIB, MBASE + 16 * MIB - 1, true)
+        ]
+    );
+    // the hole is no managed memory any more; the pieces still are
+    let mut mig = vec![0u8; ioctl::route_of(ioctl::UVM_MIGRATE).unwrap().size];
+    put64(&mut mig, 0, MBASE + 5 * MIB);
+    put64(&mut mig, 8, 0x1000);
+    mig[16..32].copy_from_slice(&CPU_UUID);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_MIGRATE,
+            &mut mig,
+            MmTarget::NotUvm
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        ioctl::get32(&mig, ioctl::route_of(ioctl::UVM_MIGRATE).unwrap().status),
+        ADDRESS
+    );
+    put64(&mut mig, 0, MBASE + 8 * MIB);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_MIGRATE,
+            &mut mig,
+            MmTarget::NotUvm
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        ioctl::get32(&mig, ioctl::route_of(ioctl::UVM_MIGRATE).unwrap().status),
+        0
+    );
+    mock.taken();
+
+    // the release unmaps the remaining pieces one by one
+    file.release(&mut mock).unwrap();
+    let log = mock.taken();
+    assert!(log.contains(&format!(
+        "managed_unmap_range {:x} {:x}",
+        MBASE,
+        MBASE + 5 * MIB
+    )));
+    assert!(log.contains(&format!(
+        "managed_unmap_range {:x} {:x}",
+        MBASE + 8 * MIB,
+        MBASE + 16 * MIB
+    )));
+    assert!(!log.iter().any(|l| l.starts_with("managed_unmap ")));
+}
+
+#[test]
+fn tracked_close_cuts_a_range_policy_splits_left_whole() {
+    let (mut file, mut mock) = ready();
+    mock.tracked = true;
+    assert_eq!(
+        file.mmap(&ENV, &mut mock, &managed_vma(MBASE, MBASE + 8 * MIB))
+            .unwrap(),
+        0
+    );
+    // a policy split at 3 MiB (SetPreferredLocation on [3 MiB, 8 MiB)) keeps both pieces tracked
+    let mut pref = vec![0u8; 0x28];
+    put64(&mut pref, 0, MBASE + 3 * MIB);
+    put64(&mut pref, 8, 5 * MIB);
+    pref[16..32].copy_from_slice(&UUID_A);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &mut pref,
+            MmTarget::NotUvm
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        managed_ranges(&file),
+        vec![
+            (MBASE, MBASE + 3 * MIB - 1, true),
+            (MBASE + 3 * MIB, MBASE + 8 * MIB - 1, true)
+        ]
+    );
+    mock.taken();
+    // a tail munmap whose split was never recorded (a missed open): the close cuts the range itself
+    file.vma_closed_tracked(&mut mock, MBASE + 6 * MIB, MBASE + 8 * MIB)
+        .unwrap();
+    assert_eq!(
+        managed_ranges(&file),
+        vec![
+            (MBASE, MBASE + 3 * MIB - 1, true),
+            (MBASE + 3 * MIB, MBASE + 6 * MIB - 1, true)
+        ]
+    );
+    assert_eq!(
+        mock.taken(),
+        vec![format!(
+            "managed_unmap_range {:x} {:x}",
+            MBASE + 6 * MIB,
+            MBASE + 8 * MIB
+        )]
+    );
+    // a split at a range boundary or outside any managed range changes nothing
+    assert_eq!(file.vma_split(MBASE + 3 * MIB), status::OK);
+    assert_eq!(file.vma_split(MBASE + 64 * MIB), status::OK);
+    assert_eq!(managed_ranges(&file).len(), 2);
+    // the last VMAs close: nothing is left
+    file.vma_closed_tracked(&mut mock, MBASE, MBASE + 6 * MIB)
+        .unwrap();
+    assert!(managed_ranges(&file).is_empty());
+}
+
+#[test]
+fn untracked_managed_range_keeps_the_eager_close() {
+    // uvm_managed=0: a close anywhere in the VMA frees the whole range, as before
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        file.mmap(&ENV, &mut mock, &managed_vma(MBASE, MBASE + 4 * MIB))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        managed_ranges(&file),
+        vec![(MBASE, MBASE + 4 * MIB - 1, false)]
+    );
+    // a tracked split request does not touch an eager range
+    assert_eq!(file.vma_split(MBASE + MIB), status::OK);
+    assert_eq!(managed_ranges(&file).len(), 1);
+    mock.taken();
+    file.vma_closed(MBASE);
+    assert!(managed_ranges(&file).is_empty());
+}
+
+#[test]
+fn a_late_gpu_va_space_is_allowed_for_tracked_ranges_only_h4() {
+    // tracked: UVM_REGISTER_GPU_VASPACE after the mmap reaches the backend, which maps the blocks into the new tree
+    let (mut file, mut mock) = (
+        TestFile::open(),
+        Mock {
+            tracked: true,
+            ..Mock::default()
+        },
+    );
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(
+        file.mmap(&ENV, &mut mock, &managed_vma(MBASE, MBASE + 2 * MIB))
+            .unwrap(),
+        0
+    );
+    mock.taken();
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    assert!(mock
+        .taken()
+        .iter()
+        .any(|l| l.starts_with("create_gpu_va_space")));
+
+    // eager: still refused as before (the backend has no path to map them)
+    let (mut file, mut mock) = (TestFile::open(), Mock::default());
+    assert_eq!(call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(
+        file.mmap(&ENV, &mut mock, &managed_vma(MBASE, MBASE + 2 * MIB))
+            .unwrap(),
+        0
+    );
+    let handles = [
+        8u32.to_le_bytes(),
+        0xc1d0_0001u32.to_le_bytes(),
+        0x5c00_0038u32.to_le_bytes(),
+    ];
+    let route = ioctl::route_of(ioctl::UVM_REGISTER_GPU_VASPACE).unwrap();
+    let mut block = vec![0u8; route.size];
+    block[..16].copy_from_slice(&UUID_A);
+    block[0x10..0x14].copy_from_slice(&handles[0]);
+    block[0x14..0x18].copy_from_slice(&handles[1]);
+    block[0x18..0x1c].copy_from_slice(&handles[2]);
+    assert!(file
+        .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
+        .is_err());
 }
