@@ -282,9 +282,10 @@ taint unchanged).
 ### Stage 2: stock CE scrub-on-free (plan S8-S13, branch `scrub-s2` from `night-int` 25eaec8)
 
 Every piece that touches the GPU stays behind the module parameter `r620_scrub_ce` (added in S10): 0 (default) never
-builds the scrubber and the module behaves as `night-int`; 1 builds it and runs its self-test on a kernel-area page
-only; 2 uses it for scrub-on-free (S12). The default does not change before hardware validated S10-S12 (plan S13(b)
-is held back). Until the scrubber is Ready, Stage 1's zero on allocation stays the scrub, and it remains the fallback
+builds the scrubber and the module behaves as `night-int`; 1 builds it and runs its self-test (and, since S11, a
+5000-memset loop) on a kernel-area page only; 2 builds and self-tests it and lets the memory objects use it (since S11
+the zero of a client grant, from S12 scrub-on-free). The default does not change before hardware validated S10-S12
+(plan S13(b) is held back). Until the scrubber is Ready, Stage 1's zero on allocation stays the scrub, and it remains the fallback
 whenever the scrubber is not Ready.
 
 **S8 (on `night-int`):** `nv_rs_core::gpu::ce_utils`: the stock CeUtils memset method stream, GP entry, progress,
@@ -349,8 +350,8 @@ so with any `r620_scrub_ce` value the module behaved as `night-int`. S10 gives t
 the S10 review fixes on `scrub-s2-s10-fix` on top of that, a fast-forward of both; offline-tested only, nothing of it
 has run on hardware):**
 - Module parameter `r620_scrub_ce` (rmapi_node.c, 0444): 0 (default) returns at once in the device-open hook, so the
-  module behaves as `night-int` + S9; 1 builds and self-tests; 2 is the same as 1 until S11/S12 wire scrub-on-free; any
-  other value counts as 0.
+  module behaves as `night-int` + S9; 1 builds and self-tests; 2 is the same as 1 until S11/S12 wire scrub-on-free (as
+  of S10; S11 below gives 1 its loop and 2 the copy-engine zero of client grants); any other value counts as 0.
 - `nv_rs_core::gpu::scrub_channel` (pure, tested): what `ceutilsConstruct_IMPL` (ce_utils.c:248-404) sends GSP-RM for
   the PMA scrubber's CeUtils on a GSP client, in order: client `0xc1e0_f002` (NV0000, processID KERNEL_PID: rpc.h:55-73,
   g_kernel_fifo_nvoc.h:119), device `0xcaf0_0010` with `hClientShare` = the client (channel_utils.c:150-151,
@@ -449,6 +450,93 @@ has run on hardware):**
     `tools/vm/run_guest.py` with and without `--iommu` (both passed). Nothing has run on hardware. The SYS_COH
     channel-buffer mapping, the release-path TLB invalidate and the new notes are first seen in the S10 hardware run
     above.
+
+**S11 (submit, progress and wait; the memory objects' scrubber hooks; branch `scrub-s2-s11` on top of
+`scrub-s2-s10-fix` b8a71f8; offline-tested only, nothing of it has run on hardware):**
+- Modes: 0 unchanged (the device-open hook returns at once and `OsMemory::vidmem_scrubber` answers Off, so every grant
+  takes Stage 1's CPU zero exactly as before). 1: the self-test is followed by the loop below; the memory objects never
+  see the scrubber (Off). 2: built and self-tested without the loop; while it is Ready the zero of every R620 `0x40`
+  grant is a synchronous copy-engine memset instead of the CPU zero; scrub-on-free is S12. `r620_vram_zero=0` turns the
+  scrubber off for the memory objects too (stock's RMDisableScrubOnFree, mem_mgr.c:243-251).
+- Core (S11a, `scrub_channel::Ring`): `lastSubmittedEntry` / `lastSubmittedPayload` / `lastCompletedPayload`. Payload
+  = last + 1 (ce_utils.c:703-704), kept 64-bit where stock truncates it to the 32-bit `CHANNEL_PB_INFO.payload`: the
+  copy engine releases the low word and progress extends it (`ceutilsUpdateProgress_IMPL`, ce_utils.c:916-951). Put =
+  (last entry + 1) % 4096 (channel_utils.c:403), GP entry in slot `lastSubmittedEntry` (:494-495), `lastSubmittedEntry
+  = put` after the kick (ce_utils.c:643). All wrapping. Deviation (fail-safe): a finish semaphore that would count past
+  the last submitted payload is refused and the scrubber goes Invalid (stock has no check; progress past the work would
+  let frames out before their memset). `gsp_client::client_heap_range_ok`: the copy engine's bound, the client heap
+  without the BAR1 window (never the kernel-side area). `ITEM_MAX_BYTES` = SCRUB_MAX_BYTES_PER_LINE (mem_scrub.h:55),
+  `LOOP_MEMSETS` = 5000.
+- Core (S11b, `rmapi::memory`): `ScrubberState` {Off, Valid, Invalid} (PMA's `scrubberValid`,
+  phys_mem_allocator_util.h:44-45, plus Off); `OsMemory::vidmem_scrubber / vidmem_scrub_submit / vidmem_scrub_progress
+  / vidmem_scrub_wait / vidmem_scrub_invalidate` with defaults Off / NOT_SUPPORTED / 0 / NOT_SUPPORTED / nothing, so
+  every provider but `KernelOs` (GV100, the oracles, replay, fuzz) is unchanged. Deviation from the plan's signature: a
+  failed submit is `ScrubFailure {status, may_write}`; `may_write` says the copy engine may still write the range (S9
+  review: a late memset must never clear a later owner's data). `memory::zero_grant` (called by `video_memory` for an
+  R620 grant instead of `zero_video`): with a Valid scrubber one memset per `_scrubCombinePages` run of the grant
+  (`ce_utils::scrub_runs` with the grant's frame size, each at most SCRUB_MAX_BYTES_PER_LINE), each run waited for
+  once the next is submitted (every wait has its own 4 s, the copy engine's fill rate being unknown, H13), the last at
+  the end (`ceutilsMemset_IMPL` without ASYNC, ce_utils.c:758-770). Any failure invalidates the scrubber
+  (phys_mem_allocator.c:1537). A failure before anything reached the GPU falls back to the CPU zero of the same grant
+  (Stage 1). A failure after something may have reached the GPU (a kick that may still land, an earlier run in flight,
+  a wait that ran out) CPU-zeroes the grant as well (a late memset writes zeros over zeros), keeps its frames for the
+  session as a row no client owns (`Table::keep_video`, factored out of `release_backing`'s stale-TLB quarantine,
+  identical) and refuses the allocation with INVALID_STATE (stock refuses every allocation while its scrubber is
+  invalid, phys_mem_allocator.c:777-788; here only that one, the next takes the CPU path). Deviation from the plan:
+  the copy-engine choice lives in the core's `zero_grant`, testable with fakes, not inside `KernelOs::zero_video`,
+  which stays the Stage 1 CPU path unchanged.
+- Kernel (S11c, `ga10x_scrub`): `submit` (`ceutilsMemset_IMPL`) / `push_block` (`_ceutilsSubmitPushBuffer`,
+  ce_utils.c:558-645: `channelWaitForFreeEntry` channel_utils.c:388-447, the block encoded into a 25-word local array
+  and written word by word, `channelFillGpFifo` :451-571, one `ScrubKick`). A failure before the kick sends nothing; a
+  kick error may have reached the GPU unless it is EINVAL (refused before any register write); a block failing after
+  an earlier one of the same memset was kicked may still be written. Each hand-off is timed. `poll`/`progress` read the
+  finish semaphore through `Ring::progress`; `wait` (`channelWaitForFinishPayload` / `_waitForPayload`,
+  mem_scrub.c:908-962) polls system memory with 20 us sleeps for 4 s (g_gpu_nvoc.h:907): no worker request, so
+  neither the request slot nor the worker's 15 s limit is involved, and no register lock. A timeout or a refused
+  semaphore leaves it Invalid. Hooks for `KernelOs` (live only with 2 on the R620 layer): `scrubber` (Ready -> Valid),
+  `client_submit` (Ready only; one item inside the client heap, else INVALID_ARGUMENT and the scrubber stays; marks the
+  granules touched for the S6 sweep, `Ga10xMem::mark_client`; times the first memset of 64 MiB or more to its
+  completion), `client_progress`, `client_wait` (Ready: the 4 s wait; Invalid: one read, no stall per caller; an id
+  never submitted: INVALID_ARGUMENT), `invalidate`. Errnos become TIMEOUT (new `status::TIMEOUT`, NV_ERR_TIMEOUT
+  0x65), INVALID_ARGUMENT or INVALID_STATE.
+- The loop (mode 1, after the self-test's single memset passed): 5000 synchronous memsets of the self-test page, past
+  the 4096 GPFIFO entries (one wrap), each wait must complete exactly that memset's payload (one in flight: the
+  semaphore advances by one), and a fresh pattern written before the last memset must read 0 after it. It runs at the
+  first device open under the RM API node lock: about 5000 worker hand-offs and 20 us poll sleeps, so that open takes
+  some hundred milliseconds longer. Any failure: the usual failed-build path (Invalid, client freed, ChID / TSG id /
+  instance block / test page kept reserved).
+- Offline (S11): `cargo fmt --check`; `cargo clippy --workspace --all-targets -D warnings`; `cargo test --workspace`
+  (1181 lib tests; new: four `Ring` tests (put wrap 4095 -> 0 and the GP slot is the previous entry, payloads past
+  2^32 and the 2^64 wrap without a panic, progress never passes the submitted payload, the 5000-memset loop modelled on
+  the ring wraps once and advances by one), the heap bound, the trait defaults are Off, `zero_grant` without a Valid
+  scrubber, one submit per run with the interleaved waits, fallback versus keep at every failure point, a kept extent is
+  never granted again, and a channel-world test: CE zero, then a timed-out wait keeps the frames and the next grant
+  gets other frames through the CPU path); `make -j6 modules` (gate passes, largest stack 984, no new Rust or C
+  warnings; the KernelOs hooks, `zero_grant`, `submit`, `push_block` and `self_test_loop` are in nv-rust.o_binary);
+  `make check`; `tools/test_pci_bridge.sh`; `tools/vm/build_guest_test.sh`, `build_initramfs.sh` and
+  `tools/vm/run_guest.py` with and without `--iommu` (both passed; the guest builds `KernelOs` with the default
+  hooks). The kernel submit / wait / loop code has no host test (the kernel crate does not build on the host); its
+  arithmetic is the tested `Ring`.
+- Hardware run for S11 (not done; needs the user's go; same setup as S10: `PANIC_ON_OOPS=0`, `unlock_ada_tensor=0`,
+  HANDOFF current, AGENTS.md section 2 health checks, a timeout on every `/dev/nvidia*` command). First
+  `r620_scrub_ce=1`: everything the S10 run expects, then `R620 scrubber: self-test loop pass (memsets, min ns, mean
+  ns, max ns)` with 5000 memsets and `self-test loop doorbells (hand-offs, mean ns, max ns, GPFIFO wraps)` with 5000
+  hand-offs and 1 wrap (H12: PRAMIN GPPut + read flush + 0xbb0090 doorbell start the channel every time; the hand-off
+  cost and the submit-to-completion latency), then `self-test pass, Ready`; no RC, no Xid, no worker timeout, no
+  `wait timed out`, no `finish semaphore past the last submitted payload`. Only then `r620_scrub_ce=2`: `self-test pass,
+  Ready` without the loop notes, then CUDA allocations zeroed by the copy engine: `first client memset of 64 MiB or
+  more (bytes, ns from submit to completion, payload)` (the first H13 data point: bytes / ns), no `client memset not
+  submitted`, no `invalidated by the memory objects`, no `wait timed out`; the vram_leak variants still show 0 markers;
+  api_bench memalloc_1g against run 034's 47.6 ms (CPU zero) and stock's 1.66 ms; ctx_create, ctx_churn, 48 contexts,
+  torch_test unchanged or better; two reloads. Stop signals: any scrubber error note, any RC or Xid on the scrubber's
+  ChID, a self-test or loop failure, an allocation refused with INVALID_STATE, any error at either unload; then keep
+  `r620_scrub_ce=0` and report. Nothing of this is known yet.
+- For S12: the trait contract is in place (`vidmem_scrub_submit` takes one item and returns consecutive ids;
+  `client_wait` never stalls on an Invalid scrubber). Plan S12(g) moves pending items into the dirty set when the
+  scrubber goes Invalid; by the S9 review and the `Kept` rule above, an item whose completion was not seen may still be
+  written by the copy engine, so it must be kept (CPU-zeroed and quarantined), not handed out again from the dirty set.
+  Likewise a failed submit with `may_write`. The kernel's `mark_client` already marks the granules of every
+  copy-engine memset for the S6 sweep.
 
 ## 0. Latest status (2026-12-02): CUDA on RTX 4090 (AD102) through the R620 Ada runtime
 
