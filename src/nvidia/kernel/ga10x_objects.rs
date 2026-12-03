@@ -138,6 +138,9 @@ struct Chan {
     notif_index: u32,
     /// `NVOS04_FLAGS_GROUP_CHANNEL_RUNQUEUE` of the channel (R620: its method buffer and GRCE partner).
     runqueue: u8,
+    /// R620: the client's `hContextShare` (0: none, the group's legacy context share; kernel_channel.c:687-737), for the
+    /// subcontext UVM's fault handler keys the channel by ([`channel_instance_620`]).
+    share: u32,
 }
 
 /// An R620 engine object (GR / copy) under a channel: what `NV906F_CTRL_CMD_GET_CLASS_ENGINEID` reports.
@@ -2022,6 +2025,7 @@ pub(crate) fn channel_alloc_620(
             };
         }
         ch.runqueue = runqueue as u8;
+        ch.share = fw::rd32(user, c::H_CONTEXT_SHARE).unwrap_or(0);
         ch.err_size = if err.is_some() { err_size } else { 0 };
         ch.notif_index = objabi::NOTIFICATION_WORK_SUBMIT_TOKEN as u32;
     }
@@ -2335,6 +2339,59 @@ pub(crate) fn set_error_notifier_620(
         write_rc_notifier_620(g, o.err, objabi::ROBUST_CHANNEL_GR_EXCEPTION, engine);
     }
     Ok(())
+}
+
+/// What `nvGpuOpsRetainChannel` reports of an R620 channel for UVM's fault handler (managed plan S3a; nothing reads it
+/// yet): the instance block and its aperture (`nvGpuOpsGetChannelInstanceMemInfo`, nv_gpu_ops.c:10199-10233: the
+/// channel's 4 KiB instance block, kernel-side video memory as [`channel_alloc_620`] gave it to GSP-RM, ADDR_FBMEM); the
+/// ChID (:10510); the subcontext (`nvGpuOpsGetChannelSubctxInfo`, :10345-10404: a GR channel of a group that is not in
+/// legacy mode, i.e. whose channels name a context share, kernel_channel.c:667-737, is in the subcontext of that share,
+/// its VEID); the group's subcontext count (`kfifoChannelGroupGetLocalMaxSubcontext_GA100` -> `_GM107` ->
+/// `kfifoGetMaxSubcontext_GV100`, kernel_fifo_ga100.c:121-144, kernel_fifo_gv100.c:181-208: 2 in legacy mode, else GR's
+/// MAX_SUBCONTEXT_COUNT, kernel_fifo.c:2996-3009); the SMC VEID offset (`nvGpuOpsGetChannelSmcInfo`, :10305-10342: 0
+/// without MIG); and the work-submit token (:10560-10572, `kfifoGenerateWorkSubmitTokenHal_GA100`: the channel group's
+/// runlist | ChID, as [`work_submit_token_620`] computes it, without the notifier write that control also does; 0 when
+/// the runlist is not known). `None`: not an R620 channel of a known group.
+#[inline(never)]
+pub(crate) fn channel_instance_620(
+    g: &mut Ga10xGpu,
+    client: u32,
+    handle: u32,
+) -> Option<nv_rs_core::uvm::va_space::ChannelInstance> {
+    let c = g.objs.chan(client, handle)?;
+    let ch = g.objs.chan[c];
+    let t = g.objs.tsg(client, ch.tsg)?;
+    let engine = g.objs.tsg[t].engine;
+    let e = engine as usize;
+    let token = if e < g.runlist.len() && g.runlist_valid[e] {
+        objabi::work_submit_token(u32::from(g.runlist[e]), ch.chid)
+    } else {
+        0
+    };
+    let legacy = ch.share == 0;
+    let veid = if legacy {
+        None
+    } else {
+        g.objs
+            .share
+            .iter()
+            .find(|s| {
+                s.handle != 0 && s.client == client && s.handle == ch.share && s.tsg == ch.tsg
+            })
+            .map(|s| s.id)
+    };
+    let in_subctx = objabi::is_gr_engine(engine) && veid.is_some();
+    Some(nv_rs_core::uvm::va_space::ChannelInstance {
+        valid: true,
+        base: ch.inst,
+        sysmem: false,
+        chid: ch.chid,
+        in_subctx,
+        subctx_id: if in_subctx { veid.unwrap_or(0) } else { 0 },
+        tsg_max_subctx: if legacy { 2 } else { g.max_subctx },
+        smc_ve_id_offset: 0,
+        work_submit_token: token,
+    })
 }
 
 /// The context buffers of an R620 channel for UVM and `GR_GET_CTX_BUFFER_SIZE`: MAIN, PM, PATCH of its group (4 KiB

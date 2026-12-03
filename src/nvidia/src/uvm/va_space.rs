@@ -139,6 +139,45 @@ pub struct ChannelResource {
     pub page_size: u64,
 }
 
+/// The fields of `UvmGpuChannelInstanceInfo` (nv_uvm_types.h:179-246 of open-gpu-kernel-modules 620.73.04) that the
+/// GPU fault handler's instance table keys a channel by (`uvm_user_channel_create`, uvm_user_channel.c:155-177;
+/// `uvm_parent_gpu_fault_entry_to_va_space`, uvm_gpu.c:3838-3895). Filled by a backend that knows them (the R620 one,
+/// managed plan S3a); nothing reads them yet. All-zero ([`ChannelInstance::NONE`]): not reported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelInstance {
+    /// The fields below were filled.
+    pub valid: bool,
+    /// `base`: the instance block's address.
+    pub base: u64,
+    /// `sysmem`: the instance block is in system memory (else video memory).
+    pub sysmem: bool,
+    /// `chId`.
+    pub chid: u32,
+    /// `bInSubctx` and `subctxId` (the VEID of the channel's context share).
+    pub in_subctx: bool,
+    pub subctx_id: u32,
+    /// `tsgMaxSubctxCount`.
+    pub tsg_max_subctx: u32,
+    /// `smcEngineVeIdOffset`: the first VEID of the channel's SMC engine (0 without MIG).
+    pub smc_ve_id_offset: u32,
+    /// `workSubmissionToken`.
+    pub work_submit_token: u32,
+}
+
+impl ChannelInstance {
+    pub const NONE: Self = Self {
+        valid: false,
+        base: 0,
+        sysmem: false,
+        chid: 0,
+        in_subctx: false,
+        subctx_id: 0,
+        tsg_max_subctx: 0,
+        smc_ve_id_offset: 0,
+        work_submit_token: 0,
+    };
+}
+
 /// What `nvUvmInterfaceRetainChannel` reports that the bookkeeping needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelInfo {
@@ -149,6 +188,8 @@ pub struct ChannelInfo {
     pub tsg: Option<u32>,
     pub resources: [ChannelResource; MAX_CHANNEL_RESOURCES],
     pub resource_count: usize,
+    /// The channel's instance-table fields, when the backend reports them.
+    pub instance: ChannelInstance,
 }
 
 /// GPU protection of a UVM-owned mapping (`uvm_prot_t` values the pool uses).
@@ -1958,6 +1999,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 page_size: 0,
             }; MAX_CHANNEL_RESOURCES],
             resource_count: 0,
+            instance: ChannelInstance::NONE,
         };
         let retain_status = backend.retain_channel_into(token, &rm, &mut info)?;
         if retain_status != status::OK {

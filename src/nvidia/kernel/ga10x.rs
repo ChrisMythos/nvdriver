@@ -120,6 +120,8 @@ pub(crate) struct Ga10xGpu {
     /// The UVM kernel copy-engine channel (`ga10x_uvmch`, managed plan S2); Off unless `uvm_r620_kchan` builds it at
     /// the GPU's first UVM registration.
     pub uvmch: crate::ga10x_uvmch::UvmCh,
+    /// The replayable fault buffer (`uvm_r620`, managed plan S3); untouched unless `uvm_r620_faults` >= 1.
+    pub faults: crate::uvm_r620::R620Faults,
 }
 
 const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;

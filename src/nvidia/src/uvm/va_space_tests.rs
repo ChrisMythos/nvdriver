@@ -195,6 +195,7 @@ impl Backend for Mock {
             tsg: None,
             resources: [ChannelResource::default(); MAX_CHANNEL_RESOURCES],
             resource_count: 0,
+            instance: ChannelInstance::NONE,
         };
         if let Some((_, tsg, resources)) =
             self.channels.iter().find(|entry| entry.0 == channel.object)

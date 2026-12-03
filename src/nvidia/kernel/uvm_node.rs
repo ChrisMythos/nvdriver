@@ -1146,6 +1146,14 @@ impl Backend for KernelUvmBackend {
                 crate::ga10x_uvmch::gpu_retained(gpu_id, owner);
             }
         }
+        // the R620 GPU's replayable fault buffer (`uvm_r620_faults` >= 1, managed plan S3a): the session's first
+        // registration probes it, read-only; 0 (the default) never gets here
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::uvm_r620::mode() != 0 {
+            if let Some(gpu_id) = unsafe { rmapi_node::gpu_id_of_minor(minor) } {
+                crate::uvm_r620::gpu_retained(gpu_id);
+            }
+        }
         Ok(Ok(GpuProperties::volta(minor, *uuid)))
     }
 

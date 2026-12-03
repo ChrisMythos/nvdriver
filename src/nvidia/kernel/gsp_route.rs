@@ -2433,6 +2433,12 @@ fn r620_retain_into(
         };
     }
     out.resource_count = n;
+    // the fault handler's instance-table fields (managed plan S3a): recorded, not used yet; noted with
+    // `uvm_r620_faults` >= 1
+    if let Some(i) = objs::channel_instance_620(g, client, object) {
+        out.instance = i;
+        crate::uvm_r620::channel_retained(g.pci, object, &i);
+    }
     trace(
         b"R620 UVM retain channel (channel, runlist, TSG id, buffers)\0",
         object,
