@@ -1,6 +1,6 @@
 # Rust NVIDIA driver reconstruction: handoff
 
-Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub) below. The previous handoff, with the full dated history
+Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A offline note added later on branch `managed-s2`) below. The previous handoff, with the full dated history
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
@@ -61,9 +61,8 @@ without memory, two-phase merge, a 12,000-op fuzz; va_space tests: split/close/c
 without leaking, mremap SIGBUS, fork, close-before-munmap, two processes at one VA with zero cross faults). The guest
 kernel has no lockdep/kmemleak. S5 prefetch oracle: `tools/gen_uvm_prefetch_vectors.py` compiles the stock
 `uvm_perf_prefetch_compute_ats` path (extracted verbatim) and records 240 cases in `uvm/prefetch_vectors.rs`;
-`managed::prefetch_compute` matches all of them (not called yet; `make check` runs `--check`). Not done: the S2 push
-encoder oracle (`tools/gen_uvm_push_vectors.c`: the Turing/Ampere CE and host HAL functions need `uvm_push_t`,
-`uvm_gpu_t` and HAL-table stubs, and there is no Rust encoder to check yet); the S0 captures (hardware).
+`managed::prefetch_compute` matches all of them (not called yet; `make check` runs `--check`). The S2 push encoder
+oracle is done since S2 step A (below). Not done: the S0 captures (hardware).
 
 What hardware must confirm (harness `cycle.sh`, `unlock_ada_tensor=0`, PANIC_ON_OOPS=0, health checks of AGENTS.md
 section 2 first, every command with its own timeout; TESTS files in `nvdriver-work/tests`):
@@ -103,6 +102,37 @@ for the channel to idle, up to its RM timeout; 1 force-preempts and RCs the chan
 line (the test's 5 s limit per kill); no `R620 RC` line; no `stop channel:` line (an RM error status, or `stop channel:
 no answer` with errno -5 when the R620 runtime's 10 s reply deadline, `gsp_bringup.rs:2533`, passed: that transport
 logs nothing itself). If a preempt still RCs with bImmediate=0, the cause is on the GSP side, not the payload.
+
+**S2 step A (branch `managed-s2` from `night2-int` 2e960b9; offline only, nothing of it has run on hardware; no new
+module parameter, no behaviour change intended):**
+- A1, shared kernel CE channel constructor: `nv_rs_core::gpu::kchan` (pure: handles, RPC order, encoders, `Build` /
+  `release` policy, `PageRuns`, token) and `kernel/ga10x_kchan.rs` (`KernelCeChannel`, `KchanConfig {spec, slot,
+  pick_ce, notes}`, `build`, `release`), taken from the scrubber's S10 construction without reordering. The scrubber
+  is its first user (`ga10x_scrub::SCRUB_KCHAN`, `scrub_channel::SPEC`); its RPCs, handles, bytes and klog notes are
+  unchanged for every `r620_scrub_ce` value, pinned byte for byte by `scrub_build_wire_is_pinned_byte_for_byte`
+  (captured from the code before the change). A `Spec` parameterizes what step B's `UvmCh` changes: its client from
+  the new reserved range `gsp_objects::kernel_client` (0xc1e0_f000..f0ff; UVM = 0xc1e0_f003, reserved, unused), the
+  request flags, `UVM_OWNED` (internalFlags bit 7, kernel_channel.c:316-323, 2802-2806), an object allocated under the
+  channel before the copy object with no parameters (`GP100_UVM_SW`, nv_gpu_ops.c:6279-6290; forwarded to GSP-RM per
+  resource_list.h:1668-1677, alloc_free.c:883-937), the channel geometry, and the copy-engine picker. Still
+  CeUtils-shaped: internal TSG and USERD in kernel-side VRAM (stock UVM allocates an explicit KEPLER_CHANNEL_GROUP_A,
+  nv_gpu_ops.c:6571-6580, and may place USERD in sysmem): step B decides.
+- A2, `nv_rs_core::gpu::uvm_push`: stock UVM's Ada push encoders (C7B5 memcopy / memset_1/4/8 with offsets and
+  LOCAL_FB / COHERENT_SYSMEM physical modes, DISABLE_PLC, the flush from the push membar, SET_OBJECT on subchannel 0,
+  CE and host semaphore release / acquire, WFI / MEMBAR / NOP, MEM_OP tlb_invalidate_all / _va, replay START /
+  START_ACK_ALL, cancel_faults_va, C076 SET_OBJECT and cancel_faults_global on subchannel 5), GPFIFO entries, ring and
+  tracking-payload math. `tools/gen_uvm_push_vectors.{py,c}` resolves the Ada HAL from uvm_hal.c, compiles the stock
+  functions verbatim against a recording `uvm_push_t`, and writes `uvm_push_vectors.rs`; `uvm_push_tests.rs` checks
+  every encoder dword for dword; `make check` runs `--check` (SKIP without the tree; this worktree needs
+  `NV_RS_OGKM_620`). Finding: a debug UVM build evaluates a method's data twice (`__NV_PUSH_1U`'s validity assertion,
+  uvm_push_macros.h:147-155), so its CE semaphore release flushes where the shipped release build does not
+  (`NEXT_MEMBAR_NONE`); the encoders and vectors follow the release build.
+- Offline: cargo fmt / clippy -D warnings / test --workspace (1254 lib tests), `make check`, `make -j6 modules`
+  (gate passed, largest stack 984), QEMU guest with and without `--iommu` (passed).
+- Hardware must still confirm (nothing claimed): that the refactored scrubber builds and behaves as in runs 039-041
+  with `r620_scrub_ce=1` and `=2` (same `R620 scrubber:` notes: CE 2, ChID 1, token 0x10001, self-test and loop pass,
+  teardown client free status 0; the kernel-side build loop has no host test); everything about `UvmCh` (U7: a second
+  kernel client, UVM_OWNED, C076, sysmem USERD; U9 bandwidth; U10 submit latency), and every encoder of A2 on the GPU.
 
 ## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 accepted on hardware in run 034, default on; Stage 2 S8-S13 accepted on hardware in runs 039-041 behind `r620_scrub_ce` (default 0); branches `scrub-s1`, `scrub-s1b`, `scrub-s2`, integrated in `night2-int`)
 
