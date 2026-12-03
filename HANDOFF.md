@@ -1,6 +1,6 @@
 # Rust NVIDIA driver reconstruction: handoff
 
-Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`, the S3 step a offline note on branch `managed-s3a`, corrected on `managed-s3a-fix1`, the S3 step b offline note on branch `managed-s3b`, the S4a offline note on branch `managed-s4a`, and its fix 1 on `managed-s4a-fix1`) below. The previous handoff, with the full dated history
+Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`, the S3 step a offline note on branch `managed-s3a`, corrected on `managed-s3a-fix1`, the S3 step b offline note on branch `managed-s3b`, the S4a offline note on branch `managed-s4a`, its fix 1 on `managed-s4a-fix1`, and the S4b offline note on branch `managed-s4b`) below. The previous handoff, with the full dated history
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
@@ -361,6 +361,128 @@ replayable flush its release would have done runs at the next UVM_REGISTER_CHANN
   destroyed its context with faults pending; `fatal non-replayable fault reported to RM` naming an instance no
   `channel instance` line of a live process has; `non-replayable (3 ignored ...)` with last value 1 or 2 outside a
   teardown (above).
+
+**S4b (branch `managed-s4b` from `managed-s4a-fix1` 105306cd; offline only, nothing of it has run on hardware):** plan
+stage S4b, lazy population, behind the new value `uvm_managed=2` (uvm_node.c, same 0444 parameter; 0, 1 or 2, any other
+value still fails the load). **Defaults unchanged** (`uvm_managed=1`, `uvm_r620_faults=0`, `uvm_r620_kchan=2`,
+`uvm_r620_test_revoke=0`): modes 0 and 1 keep the 256 MiB bound, their mmap, close, fault, migrate and residency paths
+take the same decisions as at S4a (the new `managed::steps` answers exactly S1's for a block backed at mmap, tested), the
+chunk allocation keeps `__GFP_ACCOUNT` (`nv_rs_uvm_chunk_alloc` now calls `nv_rs_uvm_chunk_alloc_flags(order, true)`),
+and the klog is unchanged. Internal differences with the defaults: a block's `flags` and `chunk` are atomics (same 80
+bytes), and `unmap_range_from` / `revoke` skip blocks without backing (an eager range's live blocks always have it).
+Stock citations are to open-gpu-kernel-modules 620.73.04 `kernel-open/nvidia-uvm`.
+- Mode resolution: `uvm_managed=2` needs `uvm_r620_faults=3` in effect (which now accepts `uvm_managed` 1 or 2,
+  `r620_faults::service_mode`), else it runs as 1 with one klog line and a counter (`managed::managed_mode`,
+  `uvm_managed::resolve_lazy`, from `uvm_r620::resolve_mode` at load). The QEMU EDU guest has no GPU and no servicer:
+  its `uvm_managed=2` stays 2 (no page tree can need servicing there).
+- mmap (`managed_map_cpu_gpu` -> `uvm_managed::map_range(.., lazy)`): with mode 2 in effect, the block path eligible and
+  every GPU of the process's page trees servicing faults (`uvm_r620::tree_service`: mode 3, the replayable buffer
+  registered for that GPU, not owed, not lost, the servicer running, and `ga10x_uvmch::takes_pushes`; asked before
+  `managed_sem`, `managed::lazy_choice`), only the block table is kvzalloc'd and filled in (every page live, no block
+  backed, nothing mapped, no invalidate), as stock's `uvm_va_range_create_mmap` (uvm_va_range.c:237-270, the table at
+  :226-230). `MAX_MANAGED_BYTES` is gone: `managed::mmap_length_ok` bounds a lazy range by VA only (a u32 page count,
+  16 TiB) and the table's allocation (80 bytes per 2 MiB: S1's per-block live mask, where the plan said 32; 8 GiB =
+  320 KiB); an eager range keeps 256 MiB. A process with a GPU that does not service faults gets that mmap eagerly, as
+  mode 1 (counted, noted).
+- Population (`uvm_managed::populate_lazily`, `managed::steps` / `lazy_chunk_order`), under `managed_sem` for reading
+  and the block's mutex, never under `pt_lock`; all or nothing, published with Release after the chunk:
+  zeroed chunks always (`__GFP_ZERO`, uvm_va_block.c:1911-1915), one order-9 chunk when the block is a whole window with
+  every page live, else order-0 pages for the live pages only (a block cut by a munmap before its first touch keeps no
+  memory for the pages that went); `__GFP_ACCOUNT` (uvm_pmm_sysmem.c:546-549, uvm_va_block.c:1883-1884) from the CPU
+  fault, the ioctls and a tree's creation, not from the fault servicer (it has no process mm; stock charges the VA
+  space mm's memcg there, uvm_va_block.c:3079-3081: deviation).
+  - CPU fault: populate on first touch, insert the block's pages (superset of stock's region, uvm_va_block.c:
+    11551-11600); no GPU tree mapped. A failed population is VM_FAULT_OOM.
+  - GPU fault (`service_fault`, replayable and non-replayable): populate (completeness read under `pt_lock` first, the
+    population outside it), then map the faulting tree only (2 MiB SYS PTE for a whole order-9 block), pushed MAP
+    invalidate, replay, as S4a. A failed population is `NotManaged` (cancelled, or the channel killed), as stock
+    cancels a batch whose service ran out of memory (uvm_gpu_replayable_faults.c:3038-3048).
+  - UVM_MIGRATE to a GPU: populate and map that GPU's tree (stock's make_resident + add_mappings,
+    uvm_migrate.c:199-260; system memory here until S5). To the CPU (new `Backend::managed_populate_cpu`, after the
+    `managed_unmap_gpu` of every GPU): populate (uvm_va_block.c:4835), no copy, no GPU revoke (system-memory
+    residency; stock revokes only pages not resident on the destination, uvm_va_block.c:4792-4804); the CPU mapping is
+    left to its fault (deviation: stock maps it, uvm_migrate.c:74-150). `NV_ERR_NO_MEMORY` when a block cannot be
+    populated (stock: make_resident's status, uvm_va_block.c:4835-4837).
+  - SET_ACCESSED_BY of a GPU (new `Backend::managed_map_accessed_by`, default = `managed_prefetch_gpu`): maps the
+    populated blocks only and populates nothing, as stock maps only resident pages of existing blocks
+    (uvm_policy.c:439-498, uvm_va_block.c:11086-11088, uvm_va_range.h:1143-1147). Deviation: a block populated later
+    is not mapped for that GPU (`uvm_va_block_add_mappings_after_migration`); its own fault maps it.
+  - QUERY_RESIDENCY: a block not yet populated is resident nowhere (`page_node` answers None,
+    uvm_va_range.c:941-985).
+  - A GPU VA space registered after lazy mmaps (H4): nothing for a GPU that services faults; else every live block of
+    the process's lazy ranges is populated and mapped into the new tree before its page directory is set (counted,
+    noted). A population failure fails the registration (the tree is destroyed), as an H4 mapping failure did.
+- Residuals: a GPU whose servicer stops after lazy ranges exist (`lost`: a pushed invalidate failed, an S3b/S4a stop
+  signal already) leaves their unpopulated blocks without a servicer; the GPU's next access to one hangs until its
+  channel is RC'd or the process ends. New mmaps then run as mode 1. A migrate populates whole blocks, not stock's
+  per-page region.
+- Lock order (`lock_order`, four paths added, `lazy_readiness_is_asked_before_managed_sem...` test): the readiness query
+  takes the fault service mutex, then the UVM channel's producer, each alone, before `managed_sem` for writing (at the
+  mmap under `mmap_lock` + `nv_rs_uvm_lock`, at a tree's creation under the RM API lock + `nv_rs_uvm_lock`); a
+  population runs under the block mutex with `pt_lock` dropped. The servicer still never takes `nv_rs_uvm_lock`, the RM
+  API lock or the worker (`uvm_lock_guards` now also checks `populate_counted` and `populate_lazily`).
+- Offline evidence (2026-12-03): `cargo fmt --check`; clippy `-D warnings`; `cargo test --workspace` (1374 library
+  tests, 14 new: the bound and its removal for lazy ranges, 1 GiB / 8 GiB accepted; mode 2 needs mode 3; readiness per
+  tree; the chunk order; the lazy state machine Nowhere -> Populated -> Mapped per tree for first-CPU and first-GPU
+  orderings; migrate and SET_ACCESSED_BY on a lazy block; a new tree ready or not; eager blocks answered as before; a
+  4000-block x 24-event fuzz checking zero-before-map, one population per block, a GPU event mapping only its own
+  tree, every first read zero; the va_space side: 1 GiB and 8 GiB lazy ranges accepted and released, a partial munmap
+  of a lazy range (head, tail, hole) closing exactly its spans, SET_ACCESSED_BY routed to the lazy hook, a migrate to
+  the CPU that cannot populate answering NV_ERR_NO_MEMORY; the lock-order paths); `make check` with `NV_RS_OGKM_620`
+  (prefetch, push and non-replayable vectors match the stock C oracles); `make -j8 modules` (gate passed, largest
+  stack 984, no memcpy/memset/memmove); `tools/validate_all.sh` without its `live` step (copied, the `step live` line
+  removed: no insmod on this machine): every step PASS, `gsp_620_headers` SKIP (optional, its source tree is absent).
+  QEMU guest with and without `--iommu`: the initramfs now loads the module three times (`uvm_managed` 0, 1, 2; the
+  third runs the UVM test only and marks its unload `LAZY`; `guest_results.py` expects three results), every mode
+  checks the 256 MiB bound (modes 0, 1: a 512 MiB mmap fails ENOMEM), mode 2 maps 1 GiB and 8 GiB in the 1 GiB guest
+  with MemFree within 8 MiB, touches three blocks of each (zero, then the write), cuts an untouched hole across block
+  boundaries, populates one block on a one-byte touch (MemFree within 8 MiB), verifies zero then data around the hole,
+  and churns that 3 warm-up and 10 measured rounds without losing 16 MiB; mode 2 also runs every mode-1 case (fork, mremap SIGBUS, exit
+  with the mapping open, two processes at one VA). Checks: mode 0 139, mode 1 146, mode 2 262. 16 runs without
+  `--iommu`, 4 with: all passed except one run without `--iommu` whose mode 0 `case_two_processes` saw a minor fault in
+  process 1's re-read (exit 6, `status 0x600`); 0 of 8 runs of the S4a base guest built the same way did, and mode 0
+  runs no S4b code (its only change is one refused mmap in the test). Not explained; watch for it. The guest kernel
+  has neither lockdep nor KASAN (`CONFIG_PROVE_LOCKING`, `CONFIG_KASAN` unset; `CONFIG_KFENCE=y`, no report), so
+  neither ran. `tests/vm/test_result_gate.py` fails on the committed `reports/vm-adapter*` (they predate the UVM test,
+  as at S4a); it passes on reports from a fresh guest run (`validate_all` order). Nothing of the kernel side (servicer
+  population, readiness query, tree fill) has a host test (the kernel crate does not build on the host).
+- Hardware must confirm (nothing claimed; `PANIC_ON_OOPS=0`, `unlock_ada_tensor=0`, HANDOFF current, AGENTS.md section
+  2 health checks, a timeout on every `/dev/nvidia*` command). Parameters: `uvm_managed=2 uvm_r620_faults=3` (kchan 2
+  is the default). Klog lines (values hex; `nvidia_rs: ga10x: ...` without a device):
+  1. At load: the S4a line `R620 faults: mode 3, managed faults are serviced into system memory once the buffers are
+     registered (mode, test revoke, 0, 0) 3 0 0 0`, then `nvidia_rs: ga10x: uvm_managed: mode 2, managed memory is
+     populated on first use and mapped per GPU fault, without the 256 MiB bound, where the GPU services faults (mode,
+     0, 0, 0) 2 0 0 0`. Then the S2/S3/S4a registration lines at the first UVM_REGISTER_GPU, unchanged.
+  2. At each GPU's last UVM release, after the S3b `serviced since the registration` line: `uvm_managed: lazy managed
+     memory since load (lazy mmaps, mmaps run as mode 1 | trees filled << 32, blocks populated by CPU faults | by GPU
+     faults << 32, by migrates and new trees | failed populations << 32) <lazy> <0> <cpu | gpu << 32> <other>`:
+     lazy mmaps > 0, the second value 0, GPU-populated blocks > 0 after a GPU-first touch, failed populations 0.
+  3. Expected never in a clean run (stop signals below): `uvm_managed: uvm_managed=2 runs as 1, managed memory is
+     populated at mmap (uvm_r620_faults in effect, loads that fell back, 0, 0)` (load) and `uvm_managed: uvm_managed=2
+     runs as mode 1 for a GPU that does not service faults (0 mmap backed at mmap | 1 lazy ranges filled for a new
+     tree, gpu, 1 fault buffer | 2 UVM channel | 3 not R620, count)` (first 16 since load). One of the latter is
+     expected if a process mmaps managed memory before the GPU's buffer is registered; the TESTS below do not.
+  - api_bench (`API_BENCH_ONLY=managed`, the S1 TESTS file with `uvm_managed=2 uvm_r620_faults=3`) against the stock
+    leg: `managed_alloc_256m` 20-100 us (stock 21-27 us; S1 11600-16000 us); `managed_gpu_touch` 15-23 GB/s (the CPU
+    memset populated the 128 blocks, so the GPU's first touch is 128 replayable faults, each a 2 MiB SYS PTE: a
+    `serviced into its managed block` note for the first ones; if cuMemsetD32 runs on a copy engine, U6, they come as
+    `non-replayable (1 serviced ...)` lines instead); `managed_gpu_retouch` about 23 GB/s (no fault, still system
+    memory); `managed_cpu_touch` >= 350 GB/s; `managed_cpu_full_read` / `_write` as S1; `managed_free_256m` recorded
+    (compare with S1's); `api managed_alloc_1g <us>` printed instead of `managed_alloc_1g_rc`, with no `api FAIL
+    managed 1g data` (its GPU memset populates 510 of the 512 blocks from the servicer); no `api FAIL`.
+  - Then `managed_vma all`, `managed_faults` (every case, `prefetch_cpu_kernel`, `late_context`, `memcpy_managed`,
+    `same_block_cpu_gpu`, `flag_polling`), the illegal-address kernels (rc 700 with the S3b `cancelled by VA` line, the
+    address being in no managed block), `exit_mid_fault` (20/20 kills, no RC for the next process), two processes at
+    one VA (each `serviced` line names its own tree's PDB), an 8 GiB `cuMemAllocManaged` touched by the CPU at both
+    ends and by a GPU kernel at a few offsets (a new case; nvdriver-work/tests has none yet), and the full regression
+    (cuda_probe, torch, ctx_churn, vram_leak, replay_live). The 61 ms item closes after two clean runs.
+  - Stop signals: either line of item 3 in these TESTS; failed populations non-zero; an `api FAIL` or wrong data
+    anywhere; a `cancelled by VA` line for an address inside a live managed block of that process; any Xid or `R620
+    RC` outside the illegal-address cases; `managed_alloc_256m` above 1000 us (the lazy path was not taken: check
+    item 1 and the lazy-mmap count of item 2; if it was taken, libcuda migrates at allocation, U1: record its
+    ioctls); an 8 GiB allocation refused; a test slower than about 5 s; a kernel warning; an AMD-Vi IO_PAGE_FAULT;
+    MemFree not returning after the process exits (a leaked chunk); every S4a and S3b stop signal.
+  - With the defaults (`uvm_managed=1`, `uvm_r620_faults=0`): the S1/S2 numbers and klog, unchanged.
 
 **S2 hardware results (`[R]`, RTX 4090, `night3-int` c09bdf5c = S2 A-C + the new defaults; `PANIC_ON_OOPS=0`; both
 runs `CYCLE_DONE clean`, stock reloaded and its tests passed):**
