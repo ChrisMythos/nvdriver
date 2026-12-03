@@ -12,88 +12,44 @@
 //! (`memory::ScrubList`) submits every client free through [`client_submit`] and reaps and waits through
 //! [`client_progress`] and [`client_wait`]; the session's end waits for what is pending ([`drain`]) before the teardown
 //! sweep, and S13 frees the scrubber's client before GSP-RM's unload ([`teardown`], on the runtime worker), as stock's
-//! `ceutilsDestruct_IMPL` does. The objects, their parameters, the release policy and
-//! the submission ring are `nv_rs_core::gpu::scrub_channel`; the memset stream is `ce_utils`. Everything here but the
-//! session's end runs under the RM API node's lock, on a requester's thread: the RPCs and the register work go through
-//! the runtime worker (`gsp_bringup::r620_rpc`, `r620_mem_op`), which refuses them on itself. The session's end runs on
-//! the worker: [`drain`] only reads system memory, and [`teardown`]'s RPC is sent by the worker's own stop path.
+//! `ceutilsDestruct_IMPL` does. Since managed plan S2 step A the channel itself is built and, on a failure, released by
+//! the shared kernel-channel constructor (`ga10x_kchan::build` / `release` with [`SCRUB_KCHAN`]), unchanged on the
+//! wire and in the notes. The objects, their parameters and the release policy are `nv_rs_core::gpu::kchan` (the
+//! scrubber's spec, `scrub_channel::SPEC`); the submission ring is `scrub_channel`; the memset stream is `ce_utils`.
+//! Everything here but the session's end runs under the RM API node's lock, on a requester's thread: the RPCs and the
+//! register work go through the runtime worker (`gsp_bringup::r620_rpc`, `r620_mem_op`), which refuses them on itself.
+//! The session's end runs on the worker: [`drain`] only reads system memory, and [`teardown`]'s RPC is sent by the
+//! worker's own stop path.
 use core::ffi::c_void;
-use core::ptr;
 use core::sync::atomic::{fence, Ordering};
 
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, EINVAL, EIO, ENOMEM, ETIMEDOUT};
-use crate::ga10x_objects as objs;
+use crate::ga10x_kchan::{self as kc, errno_note, Fail, KchanConfig, KchanNotes, KernelCeChannel};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::ce_utils::{self, MemsetBlock, MemsetChunk, BLOCK_DWORDS};
-use nv_rs_core::gpu::gsp_client::{self as client, Aperture, PteUpdate};
-use nv_rs_core::gpu::gsp_objects::{self as objabi, RcTriggered};
+use nv_rs_core::gpu::gsp_client as client;
+use nv_rs_core::gpu::gsp_objects::{DeviceInfoEngine, RcTriggered};
 pub(crate) use nv_rs_core::gpu::scrub_channel::ScrubState;
-use nv_rs_core::gpu::scrub_channel::{
-    self as sc, handle, Build, ChannelMemory, PageRuns, Ring, Rpc, Step,
-};
+use nv_rs_core::gpu::scrub_channel::{self as sc, handle, Ring, Step};
 use nv_rs_core::rmapi::memory::{ScrubFailure, ScrubberState};
 use nv_rs_core::rmapi::status;
 
 unsafe extern "C" {
     /// The `r620_scrub_ce` module parameter (rmapi_node.c).
     fn nv_rs_rmapi_r620_scrub_ce() -> u32;
-    fn nv_rs_rmapi_os_alloc_pages(
-        count: u64,
-        page: u64,
-        contiguous: bool,
-        cache: u32,
-        token: *mut u64,
-    ) -> u32;
     fn nv_rs_rmapi_os_free_pages(token: u64);
-    fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
-    fn nv_rs_rmapi_os_kernel_addr(token: u64) -> *mut c_void;
-    fn nv_rs_rmapi_os_pages_uc(token: u64, uc: *mut bool) -> u32;
-    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
-    fn nv_rs_os_tgid() -> u32;
 }
-
-/// `NV_ERR_INSUFFICIENT_RESOURCES`: no copy engine qualifies (`ceutilsGetFirstCe_IMPL`, ce_utils.c:85-88).
-const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
-/// `NV_ERR_NO_FREE_FIFOS`: no kernel ChID or TSG id left.
-const ST_NO_FREE_FIFOS: u32 = 0x4f;
 
 /// The R620 VRAM scrubber of one GPU (`Ga10xGpu::scrub`). Valid all-zero (Off, nothing allocated).
 pub(crate) struct ScrubCe {
     pub state: ScrubState,
     /// The build ran in this session (once, at the first device open with `r620_scrub_ce` >= 1).
     pub tried: bool,
-    /// Whether GSP-RM may hold the scrubber's client and channel (`scrub_channel::Build`).
-    pub build: Build,
-    /// A failed build whose client free GSP-RM did not confirm: everything below the client stays for the session
-    /// (the golden context's `golden_held` pattern; the session's end frees it).
-    pub held: bool,
-    /// The copy engine (`COPY(ce)`) and its runlist.
-    pub ce: u32,
-    pub runlist: u32,
-    /// Its channel's ChID (0: none; ChID 0 is GSP-RM's) and instance block in the kernel-side video memory (0: none):
-    /// marked from their choice until GSP-RM confirmed the client's free, and only if GSP-RM never had the channel;
-    /// `rc_triggered` names the scrubber by them.
-    pub chid: u32,
-    pub inst: u64,
-    /// The internal channel group's TSG id (0: none).
-    pub tsg: u32,
-    /// The work-submit token (RUNLIST_ID | ChID) written to the notifier.
-    pub token: u32,
-    /// The VA space's root (its tables are the kernel side's).
-    pub vas_root: u64,
-    /// USERD (kernel-side video memory).
-    pub userd: u64,
-    /// The internal group's method buffer and the notifier (the layer's cached system memory, `SysPool`).
-    pub mthd: u64,
-    pub mthd_size: u64,
-    pub notifier: u64,
-    /// The channel buffer: `ce_utils::CHANNEL_PAGES` uncached pages (OS token), its kernel mapping, and whether the
-    /// uncached conversion took. That answer is only noted: the GPU maps the buffer SYS_COH either way, as stock does
-    /// (`map`).
-    pub pb_token: u64,
-    pub pb_cpu: *mut u32,
-    pub pb_uc: bool,
+    /// Its kernel copy-engine channel (`ga10x_kchan`): what GSP-RM may hold of it, the copy engine, ChID, instance
+    /// block, TSG id, token, VA space, USERD, method buffer, notifier and the channel buffer. `rc_triggered` names the
+    /// scrubber by its ChID and instance block.
+    pub ch: KernelCeChannel,
     /// The self-test's kernel-side page while the copy engine may write it.
     pub test_page: u64,
     /// `lastSubmittedEntry`, `lastSubmittedPayload`, `lastCompletedPayload` (CeUtils / OBJCHANNEL;
@@ -118,6 +74,37 @@ pub(crate) struct ScrubCe {
     /// wait, or a grant's memset queued behind freed memory; scrub plan S12) was noted, once per session.
     pub queue_wait_noted: bool,
 }
+
+/// The scrubber's channel in the GPU's state.
+fn scrub_slot(g: &mut Ga10xGpu) -> &mut KernelCeChannel {
+    &mut g.scrub.ch
+}
+
+/// `ceutilsGetFirstCe_IMPL` (ce_utils.c:49-88, called at :365): the first async copy engine the GPU exposes
+/// (`ce_utils::select_scrub_ce`).
+fn scrub_pick_ce(engines: &[DeviceInfoEngine], exposed: &dyn Fn(u32) -> bool) -> Option<u32> {
+    ce_utils::select_scrub_ce(engines, exposed)
+}
+
+/// The scrubber as the shared kernel-channel constructor builds it (`ga10x_kchan`): stock's CeUtils channel
+/// (`scrub_channel::SPEC`), in `Ga10xGpu::scrub`, on `ceutilsGetFirstCe`'s copy engine, with the notes it has always
+/// written (scrub plan S10; the hardware runs 039-041 read them).
+pub(crate) static SCRUB_KCHAN: KchanConfig = KchanConfig {
+    spec: sc::SPEC,
+    slot: scrub_slot,
+    pick_ce: scrub_pick_ce,
+    notes: KchanNotes {
+        copy_engine: b"R620 scrubber: copy engine (engine type, runlist, PBDMA, GRCE)\0",
+        chosen: b"R620 scrubber: copy engine chosen (CE, runlist, PBDMA, engine type)\0",
+        rpc: b"R620 scrubber: RPC (step, object or command, status, errno)\0",
+        mapped: b"R620 scrubber: channel buffer mapped (first DMA address, runs, PTE aperture, uncached)\0",
+        built: b"R620 scrubber: built (ChID, TSG id, token, VA space root)\0",
+        client_free: b"R620 scrubber: client free (status, errno)\0",
+        free_unconfirmed: b"R620 scrubber: client free not confirmed, its memory is kept for the session (ChID, TSG id)\0",
+        tlb_failed: b"R620 scrubber: TLB invalidate after the client free failed, its memory is kept for the session (ChID, TSG id)\0",
+        ids_kept: b"R620 scrubber: ChID, TSG id, instance block, self-test page stay reserved (ChID, TSG id, instance)\0",
+    },
+};
 
 /// A client memset this large is timed once per session ([`ScrubCe::timed`]), as Stage 1 times its first CPU zero of
 /// 64 MiB or more (`gsp_client::r620_zero_client_video`).
@@ -153,38 +140,6 @@ fn status_of(errno: i32) -> NvStatus {
     }
 }
 
-/// A failed build step: its RM status or errno.
-#[derive(Clone, Copy)]
-struct Fail {
-    step: Step,
-    status: u32,
-    errno: i32,
-}
-
-impl Fail {
-    const fn errno(step: Step, errno: i32) -> Self {
-        Self {
-            step,
-            status: 0,
-            errno,
-        }
-    }
-
-    const fn status(step: Step, status: u32) -> Self {
-        Self {
-            step,
-            status,
-            errno: 0,
-        }
-    }
-}
-
-/// An errno for a note: its magnitude (the layer's errnos are negative: `ga10x_gsp::EIO`, -5, is noted as 5); 0 for
-/// none.
-fn errno_note(e: Option<i32>) -> u64 {
-    e.map_or(0, |e| u64::from(e.unsigned_abs()))
-}
-
 /// `r620_scrub_ce`: 0 (never build), 1 (build and self-test, plus the self-test loop; the memory objects never see the
 /// scrubber), 2 (build and self-test; the memory objects use it: since S11 for the zero of a client grant, from S12 for
 /// scrub-on-free). Any other value is 0.
@@ -196,7 +151,9 @@ pub(crate) fn mode() -> u32 {
 /// With `r620_scrub_ce` >= 1, the first open of an R620 session builds the scrubber and self-tests it, once per session:
 /// stock builds it at state load (`memmgrScrubHandlePostSchedulingEnable_GP100` -> `scrubberConstruct`,
 /// mem_mgr_scrub_gp100.c:41-66); the layer's first point with the runtime up and a requester thread is the first open
-/// (deviation (d)). A failure leaves it Invalid for the session; nothing else changes (Stage 1 stays the scrub).
+/// (deviation (d)). The channel is the shared constructor's (`ga10x_kchan::build` with [`SCRUB_KCHAN`]: the RPCs in
+/// stock's order with the mappings before the channel, and the work-submit token). A failure leaves it Invalid for the
+/// session; nothing else changes (Stage 1 stays the scrub).
 #[inline(never)]
 pub(crate) fn device_opened(gpu_id: u32) {
     if mode() == 0 {
@@ -210,363 +167,21 @@ pub(crate) fn device_opened(gpu_id: u32) {
     }
     g.scrub.tried = true;
     let start = ga10x_gsp::now_ns();
-    let built = construct(g).and_then(|()| self_test(g, mode() == 1));
+    let built = kc::build(g, &SCRUB_KCHAN).and_then(|()| self_test(g, mode() == 1));
     match built {
         Ok(memset_ns) => {
             g.scrub.state = ScrubState::Ready;
             ga10x_gsp::note(
                 g.pci,
                 b"R620 scrubber: self-test pass, Ready (ChID, token, memset ns, build ns)\0",
-                u64::from(g.scrub.chid),
-                u64::from(g.scrub.token),
+                u64::from(g.scrub.ch.chid),
+                u64::from(g.scrub.ch.token),
                 memset_ns,
                 ga10x_gsp::now_ns().saturating_sub(start),
             );
         }
         Err(f) => fail(g, f),
     }
-}
-
-/// Builds the scrubber's channel as `ceutilsConstruct_IMPL` does (ce_utils.c:248-404; `scrub_channel` has the objects
-/// and their parameters): the copy engine, the channel's ids and memory, then the RPCs in stock's order with the
-/// mappings before the channel, and the work-submit token. Every step's outcome is noted (scrub plan unknowns H9-H11,
-/// H16, H17). On an error the caller releases what may go ([`fail`]).
-#[inline(never)]
-fn construct(g: &mut Ga10xGpu) -> Result<(), Fail> {
-    choose_ce(g)?;
-    take_ids(g)?;
-    alloc_memory(g)?;
-    let mut pb = crate::ga10x_mem::params(objabi::channel_620::SIZE)
-        .map_err(|e| Fail::errno(Step::Client, e))?;
-    for rpc in [Rpc::Client, Rpc::Device, Rpc::Subdevice, Rpc::VaSpace] {
-        let p = &mut pb.get()[..rpc.params_len()];
-        let encoded = match rpc {
-            Rpc::Client => sc::encode_client(p),
-            Rpc::Device => sc::encode_device(p),
-            Rpc::Subdevice => sc::encode_subdevice(p),
-            _ => sc::encode_vaspace(p),
-        };
-        encoded.map_err(|_| Fail::errno(rpc.step(), EINVAL))?;
-        send(g, rpc, p)?;
-    }
-    server_pdes(g)?;
-    map(g)?;
-    {
-        let mut rq = crate::ga10x_mem::params(objabi::channel_620::REQUEST_MIN)
-            .map_err(|e| Fail::errno(Step::Channel, e))?;
-        let s = &g.scrub;
-        let m = ChannelMemory {
-            chid: s.chid,
-            tsg: s.tsg,
-            inst: s.inst,
-            userd: s.userd,
-            mthd: s.mthd,
-            mthd_size: s.mthd_size,
-            notifier: s.notifier,
-            process_id: unsafe { nv_rs_os_tgid() },
-        };
-        let p = &mut pb.get()[..Rpc::Channel.params_len()];
-        let request = &mut rq.get()[..objabi::channel_620::REQUEST_MIN];
-        sc::encode_channel(p, request, s.ce, &m).map_err(|_| Fail::errno(Step::Channel, EINVAL))?;
-        send(g, Rpc::Channel, p)?;
-    }
-    {
-        let p = &mut pb.get()[..Rpc::Copy.params_len()];
-        sc::encode_copy(p, g.scrub.ce).map_err(|_| Fail::errno(Step::Copy, EINVAL))?;
-        send(g, Rpc::Copy, p)?;
-    }
-    {
-        let p = &mut pb.get()[..Rpc::Schedule.params_len()];
-        fw_copy(p, &ce_utils::GPFIFO_SCHEDULE_PARAMS);
-        send(g, Rpc::Schedule, p)?;
-    }
-    token(g)?;
-    let s = &g.scrub;
-    ga10x_gsp::note(
-        g.pci,
-        b"R620 scrubber: built (ChID, TSG id, token, VA space root)\0",
-        u64::from(s.chid),
-        u64::from(s.tsg),
-        u64::from(s.token),
-        s.vas_root,
-    );
-    Ok(())
-}
-
-fn fw_copy(dst: &mut [u8], src: &[u8]) {
-    nv_rs_core::gpu::ga10x_gsp::copy(dst, src);
-}
-
-/// The copy engine `ceutilsGetFirstCe_IMPL` picks (ce_utils.c:49-88, called at :365; `ce_utils::select_scrub_ce`) from
-/// GSP-RM's device info table (`r620_devinfo`, without the GR buffer info). Every copy engine of the table is noted
-/// with its runlist and PBDMA (unknown H10), then the choice.
-#[inline(never)]
-fn choose_ce(g: &mut Ga10xGpu) -> Result<(), Fail> {
-    g.r620_devinfo()
-        .map_err(|e| Fail::errno(Step::CopyEngine, e))?;
-    let engines = &g.engines[..g.num_engines];
-    for e in engines
-        .iter()
-        .filter(|e| objabi::is_copy_engine(e.rm_engine_type))
-    {
-        ga10x_gsp::note(
-            g.pci,
-            b"R620 scrubber: copy engine (engine type, runlist, PBDMA, GRCE)\0",
-            u64::from(e.rm_engine_type),
-            u64::from(e.runlist),
-            u64::from(e.pbdma[0]),
-            u64::from(objabi::ce_is_grce(engines, e.rm_engine_type)),
-        );
-    }
-    let mem = &g.mem;
-    let ce = ce_utils::select_scrub_ce(engines, |t| mem.engine_exposed(t))
-        .ok_or(Fail::status(Step::CopyEngine, ST_INSUFFICIENT_RESOURCES))?;
-    let t = ce_utils::copy_engine_type(ce);
-    let e = engines
-        .iter()
-        .find(|e| e.rm_engine_type == t)
-        .copied()
-        .ok_or(Fail::status(Step::CopyEngine, ST_INSUFFICIENT_RESOURCES))?;
-    ga10x_gsp::note(
-        g.pci,
-        b"R620 scrubber: copy engine chosen (CE, runlist, PBDMA, engine type)\0",
-        u64::from(ce),
-        u64::from(e.runlist),
-        u64::from(e.pbdma[0]),
-        u64::from(t),
-    );
-    g.scrub.ce = ce;
-    g.scrub.runlist = e.runlist;
-    Ok(())
-}
-
-/// A kernel ChID (`gsp_objects::kernel_chid`, below the clients' first; another than the golden context's, which marks
-/// its own) and a TSG id for the internal channel group, marked in use at once: stock allocates the ChID before the
-/// channel (`kchannelAllocHwID_HAL`, kernel_channel.c:884-900).
-fn take_ids(g: &mut Ga10xGpu) -> Result<(), Fail> {
-    let chid = objabi::kernel_chid(|c| g.objs.chid_used(c as usize))
-        .ok_or(Fail::status(Step::Ids, ST_NO_FREE_FIFOS))?;
-    g.objs.chid_set(chid as usize, true);
-    g.scrub.chid = chid;
-    let tsg = g
-        .objs
-        .free_tsg_id()
-        .ok_or(Fail::status(Step::Ids, ST_NO_FREE_FIFOS))?;
-    g.objs.tsg_id_set(tsg, true);
-    g.scrub.tsg = tsg;
-    Ok(())
-}
-
-/// The channel's memory: instance block and USERD in the kernel-side video memory, zeroed (stock's reserved heap,
-/// `_memUtilsAllocateUserD`, mem_utils_gm107.c:1017-1084); the internal group's method buffer (size from
-/// `CE_GET_FAULT_METHOD_BUFFER_SIZE` on the internal subdevice, `kceGetFaultMethodBufferSize_IMPL`, kernel_ce.c:
-/// 843-863) and the notifier (PCI CACHED, mem_utils_gm107.c:154-155, 238) in the layer's cached system memory; the
-/// channel buffer in `CHANNEL_PAGES` PCI UNCACHED pages (mem_utils_gm107.c:141-147), mapped for the CPU. The pages come
-/// zeroed, so both semaphores start at 0.
-#[inline(never)]
-fn alloc_memory(g: &mut Ga10xGpu) -> Result<(), Fail> {
-    let kernel = |g: &mut Ga10xGpu| {
-        g.mem
-            .alloc(0x1000, 0x1000)
-            .ok_or(Fail::errno(Step::KernelMemory, ENOMEM))
-    };
-    g.scrub.inst = kernel(g)?;
-    g.scrub.userd = kernel(g)?;
-    if !g.sys.is_open() {
-        g.sys
-            .open(g.pci)
-            .map_err(|e| Fail::errno(Step::MethodBuffer, e))?;
-    }
-    let mut size = [0u8; 4];
-    let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
-    match g.rm_control(ic, is, sc::FAULT_METHOD_BUFFER_SIZE_CMD, &mut size) {
-        Ok(0) => {}
-        Ok(st) => return Err(Fail::status(Step::MethodBuffer, st)),
-        Err(e) => return Err(Fail::errno(Step::MethodBuffer, e)),
-    }
-    let size = u64::from(u32::from_le_bytes(size));
-    if size == 0 {
-        return Err(Fail::errno(Step::MethodBuffer, EINVAL));
-    }
-    g.scrub.mthd = g
-        .sys
-        .alloc(size)
-        .map_err(|e| Fail::errno(Step::MethodBuffer, e))?;
-    g.scrub.mthd_size = size;
-    g.scrub.notifier = g
-        .sys
-        .alloc(0x1000)
-        .map_err(|e| Fail::errno(Step::Notifier, e))?;
-    let pages = u64::from(ce_utils::CHANNEL_PAGES);
-    let mut token = 0u64;
-    let st = unsafe {
-        nv_rs_rmapi_os_alloc_pages(pages, 0x1000, false, sc::MEMORY_UNCACHED, &mut token)
-    };
-    if st != 0 {
-        return Err(Fail::status(Step::ChannelBuffer, st));
-    }
-    g.scrub.pb_token = token;
-    let st = unsafe { nv_rs_rmapi_os_kernel_map(token, pages << 12) };
-    if st != 0 {
-        return Err(Fail::status(Step::ChannelBuffer, st));
-    }
-    let cpu = unsafe { nv_rs_rmapi_os_kernel_addr(token) };
-    if cpu.is_null() {
-        return Err(Fail::errno(Step::ChannelBuffer, ENOMEM));
-    }
-    g.scrub.pb_cpu = cpu.cast();
-    let mut uc = false;
-    let st = unsafe { nv_rs_rmapi_os_pages_uc(token, &mut uc) };
-    if st != 0 {
-        return Err(Fail::status(Step::ChannelBuffer, st));
-    }
-    g.scrub.pb_uc = uc;
-    Ok(())
-}
-
-/// One RPC of the build (`Rpc::header`), sent through the layer, with GSP-RM's answer noted and recorded in `build`.
-#[inline(never)]
-fn send(g: &mut Ga10xGpu, rpc: Rpc, p: &mut [u8]) -> Result<(), Fail> {
-    let (client, a, b, class) = rpc.header(ce_utils::AMPERE_DMA_COPY_B);
-    g.scrub.build.sending(rpc);
-    let answer = if rpc.control() {
-        g.rm_control(client, a, b, p)
-    } else {
-        g.rm_alloc(client, a, b, class, p)
-    };
-    let go = g.scrub.build.answered(rpc, answer);
-    ga10x_gsp::note(
-        g.pci,
-        b"R620 scrubber: RPC (step, object or command, status, errno)\0",
-        rpc.step() as u64,
-        u64::from(b),
-        u64::from(answer.unwrap_or(0)),
-        errno_note(answer.err()),
-    );
-    if go {
-        Ok(())
-    } else {
-        Err(Fail {
-            step: rpc.step(),
-            status: answer.unwrap_or(0),
-            errno: answer.err().unwrap_or(0),
-        })
-    }
-}
-
-/// The VA space's directories down to GSP-RM's reserved range and `COPY_SERVER_RESERVED_PDES`
-/// (`ga10x_objects::vas_kernel_side`, which records the space), then marked for a full walk at its release: the
-/// channel buffer and the notifier get page tables below them.
-fn server_pdes(g: &mut Ga10xGpu) -> Result<(), Fail> {
-    g.scrub.build.sending(Rpc::ServerPdes);
-    let r = objs::vas_kernel_side(g, handle::CLIENT, handle::VASPACE);
-    let answer = r.map(|(st, _)| st);
-    let go = g.scrub.build.answered(Rpc::ServerPdes, answer);
-    let root = r.map_or(0, |(_, root)| root);
-    ga10x_gsp::note(
-        g.pci,
-        b"R620 scrubber: RPC (step, object or command, status, errno)\0",
-        Rpc::ServerPdes as u64,
-        u64::from(sc::SERVER_PDES_CMD),
-        u64::from(answer.unwrap_or(0)),
-        errno_note(answer.err()),
-    );
-    if !go {
-        return Err(Fail {
-            step: Step::ServerPdes,
-            status: answer.unwrap_or(0),
-            errno: answer.err().unwrap_or(0),
-        });
-    }
-    g.scrub.vas_root = root;
-    objs::vas_mark_walk(g, handle::CLIENT, handle::VASPACE);
-    Ok(())
-}
-
-/// The channel buffer at `PB_VA` and the notifier at `NOTIFIER_VA`, 4 KiB PTEs in the scrubber's space, then the TLB
-/// invalidate: as `pRmApi->Map` maps them (mem_utils_gm107.c:723-746). Both are SYS_COH + VOL. Stock maps both with
-/// OS46 `CACHE_SNOOP_ENABLE` (`cacheSnoopFlag`, mem_utils_gm107.c:452-455, 730, 743), because
-/// `PDB_PROP_CL_IS_CHIPSET_IO_COHERENT` is set by default and only Tegra clears it (chipset.c:54-59). The memdesc's
-/// cpuCacheSnoop stays `MEMDESC_CACHE_SNOOP_DEFER_TO_MAP` (g_mem_desc_nvoc.h:639), so `dmaAllocMapping_GM107` takes
-/// the snoop from the map flag (virt_mem_allocator_gm107.c:428-438). On a platform that is not fully coherent it then
-/// picks SYS_COH (:1216-1228), with VOL from the memory's GPU-uncached attribute (:1323-1324,
-/// `dmaIsDefaultGpuUncached_GM107` :270-293). This holds whether or not the channel buffer's uncached conversion took.
-/// The PTE aperture and `pb_uc` are noted (unknown H11).
-#[inline(never)]
-fn map(g: &mut Ga10xGpu) -> Result<(), Fail> {
-    let err = |e: i32| Fail::errno(Step::Map, e);
-    let (root, token, uc) = (g.scrub.vas_root, g.scrub.pb_token, g.scrub.pb_uc);
-    let aperture = Aperture::SysCoh;
-    let mut runs = PageRuns::new(sc::PB_VA);
-    let (mut first, mut count) = (0u64, 0u64);
-    for i in 0..u64::from(ce_utils::CHANNEL_PAGES) {
-        let mut dma = 0u64;
-        let st = unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, token, i, &mut dma) };
-        if st != 0 {
-            return Err(Fail::status(Step::Map, st));
-        }
-        if i == 0 {
-            first = dma;
-        }
-        if let Some((va, pa, bytes)) = runs.push(dma) {
-            g.mem.map4k_range(root, va, pa, bytes, aperture).map_err(err)?;
-            count += 1;
-        }
-    }
-    if let Some((va, pa, bytes)) = runs.finish() {
-        g.mem.map4k_range(root, va, pa, bytes, aperture).map_err(err)?;
-        count += 1;
-    }
-    let notifier = (g.scrub.notifier, u64::from(ce_utils::CHANNEL_NOTIFIER_SIZE));
-    g.mem
-        .map4k_range(root, sc::NOTIFIER_VA, notifier.0, notifier.1, Aperture::SysCoh)
-        .map_err(err)?;
-    g.mem.tlb_invalidate(0).map_err(err)?;
-    ga10x_gsp::note(
-        g.pci,
-        b"R620 scrubber: channel buffer mapped (first DMA address, runs, PTE aperture, uncached)\0",
-        first,
-        count,
-        aperture.pte_field(),
-        u64::from(uc),
-    );
-    Ok(())
-}
-
-/// The work-submit token (RUNLIST_ID | ChID) into the notifier's work-submit slot, time first and the status last, as
-/// `kchannelNotifyWorkSubmitToken` writes it (`scrub_channel::work_submit_token`); then the host semaphore 0
-/// (mem_utils.c:2073-2076; the page is zeroed already).
-fn token(g: &mut Ga10xGpu) -> Result<(), Fail> {
-    let (token, at, rec) = sc::work_submit_token(g.scrub.runlist, g.scrub.chid, objs::ptimer(g));
-    let addr = g.scrub.notifier + at;
-    let err = |e: i32| Fail::errno(Step::Token, e);
-    g.sys.write(addr, &rec[..14]).map_err(err)?;
-    fence(Ordering::Release);
-    g.sys.write(addr + 14, &rec[14..]).map_err(err)?;
-    g.scrub.token = token;
-    pb_write(&g.scrub, ce_utils::SEMA_OFFSET, 0).map_err(err)?;
-    Ok(())
-}
-
-/// A word of the channel buffer (offset `off` < `ce_utils::CHANNEL_SIZE`, 4-byte aligned) through its kernel mapping.
-/// `EINVAL` for any other offset or no mapping, so an encoder offset error stops the submit at once instead of
-/// surfacing as a wait timeout.
-fn pb_write(s: &ScrubCe, off: u32, v: u32) -> Result<(), i32> {
-    if s.pb_cpu.is_null() || off >= ce_utils::CHANNEL_SIZE || off % 4 != 0 {
-        return Err(EINVAL);
-    }
-    // inside the CHANNEL_PAGES pages mapped in `alloc_memory`, which stay until `release` / `end`
-    unsafe { ptr::write_volatile(s.pb_cpu.add((off / 4) as usize), v) };
-    Ok(())
-}
-
-/// A word of the channel buffer, as [`pb_write`] addresses it (0 for any other offset). Only read at the fixed offsets
-/// of the host semaphore and the finish payload, which are inside the buffer.
-fn pb_read(s: &ScrubCe, off: u32) -> u32 {
-    if s.pb_cpu.is_null() || off >= ce_utils::CHANNEL_SIZE || off % 4 != 0 {
-        return 0;
-    }
-    unsafe { ptr::read_volatile(s.pb_cpu.add((off / 4) as usize)) }
 }
 
 /// The words of the self-test page the self-test writes and reads back: its first, middle and last.
@@ -739,7 +354,7 @@ fn self_test_loop(g: &mut Ga10xGpu, page: u64) -> Result<(), Fail> {
 #[inline(never)]
 fn submit(g: &mut Ga10xGpu, dst: u64, bytes: u64) -> Result<u64, Unconfirmed> {
     let r = (|| {
-        if g.scrub.pb_cpu.is_null() || g.scrub.token == 0 {
+        if g.scrub.ch.pb_cpu.is_null() || g.scrub.ch.token == 0 {
             return Err(Unconfirmed::unsent(EINVAL));
         }
         let chunks =
@@ -777,7 +392,7 @@ fn submit(g: &mut Ga10xGpu, dst: u64, bytes: u64) -> Result<u64, Unconfirmed> {
 fn push_block(g: &mut Ga10xGpu, chunk: &MemsetChunk, payload: u64) -> Result<(), Unconfirmed> {
     let (put, slot) = g.scrub.ring.next_block();
     let free = ga10x_gsp::poll_sleep(sc::WAIT_TIMEOUT_US, || {
-        ce_utils::entry_free(pb_read(&g.scrub, ce_utils::SEMA_OFFSET), put)
+        ce_utils::entry_free(g.scrub.ch.pb_read(ce_utils::SEMA_OFFSET), put)
     });
     if !free {
         return Err(Unconfirmed::unsent(ETIMEDOUT));
@@ -796,31 +411,34 @@ fn push_block(g: &mut Ga10xGpu, chunk: &MemsetChunk, payload: u64) -> Result<(),
     let mut words = [0u32; BLOCK_DWORDS];
     let n = ce_utils::encode_memset_block(&block, &mut words);
     let at = ce_utils::block_offset(put);
+    let ch = &g.scrub.ch;
     for (i, &w) in words[..n].iter().enumerate() {
-        pb_write(&g.scrub, at.wrapping_add(4 * i as u32), w).map_err(Unconfirmed::unsent)?;
+        ch.pb_write(at.wrapping_add(4 * i as u32), w)
+            .map_err(Unconfirmed::unsent)?;
     }
     let gp = ce_utils::gp_entry(sc::PB_VA, put, 4 * n as u32);
-    pb_write(&g.scrub, slot, gp[0]).map_err(Unconfirmed::unsent)?;
-    pb_write(&g.scrub, slot.wrapping_add(4), gp[1]).map_err(Unconfirmed::unsent)?;
+    ch.pb_write(slot, gp[0]).map_err(Unconfirmed::unsent)?;
+    ch.pb_write(slot.wrapping_add(4), gp[1])
+        .map_err(Unconfirmed::unsent)?;
     fence(Ordering::SeqCst);
     let token = g
         .sys
-        .rd32(g.scrub.notifier + u64::from(ce_utils::WORK_SUBMIT_TOKEN_INFO32));
+        .rd32(g.scrub.ch.notifier + u64::from(ce_utils::WORK_SUBMIT_TOKEN_INFO32));
     // only the token this channel was given: a notifier that reads otherwise (a failed read is 0, which would ring
     // GSP-RM's own ChID 0 on runlist 0) stops the scrubber before the doorbell
-    if token != g.scrub.token {
+    if token != g.scrub.ch.token {
         ga10x_gsp::error(
             g.pci,
             b"R620 scrubber: notifier token differs, no doorbell (read, expected)\0",
             u64::from(token),
-            u64::from(g.scrub.token),
+            u64::from(g.scrub.ch.token),
             0,
             0,
         );
         return Err(Unconfirmed::unsent(EIO));
     }
     let start = ga10x_gsp::now_ns();
-    let kicked = g.mem.scrub_kick(g.scrub.userd, put, token);
+    let kicked = g.mem.scrub_kick(g.scrub.ch.userd, put, token);
     let ns = ga10x_gsp::now_ns().saturating_sub(start);
     let s = &mut g.scrub;
     s.kicks = s.kicks.wrapping_add(1);
@@ -838,7 +456,7 @@ fn push_block(g: &mut Ga10xGpu, chunk: &MemsetChunk, payload: u64) -> Result<(),
 /// semaphore. `None` when the semaphore would count past the last submitted payload: the scrubber is then Invalid
 /// (fail-safe, see `Ring::progress`) and the progress stays where it was.
 fn poll(s: &mut ScrubCe, pci: *mut c_void) -> Option<u64> {
-    let hw = pb_read(s, ce_utils::FINISH_PAYLOAD_OFFSET);
+    let hw = s.ch.pb_read(ce_utils::FINISH_PAYLOAD_OFFSET);
     if let Some(done) = s.ring.progress(hw) {
         return Some(done);
     }
@@ -889,7 +507,7 @@ fn wait(g: &mut Ga10xGpu, id: u64) -> Result<(), i32> {
         b"R620 scrubber: wait timed out (payload, completed, host semaphore, put)\0",
         id,
         s.ring.last_done,
-        u64::from(pb_read(s, ce_utils::SEMA_OFFSET)),
+        u64::from(s.ch.pb_read(ce_utils::SEMA_OFFSET)),
         u64::from(s.ring.last_entry),
     );
     Err(ETIMEDOUT)
@@ -913,7 +531,7 @@ fn wait(g: &mut Ga10xGpu, id: u64) -> Result<(), i32> {
 pub(crate) fn drain(g: &mut Ga10xGpu, deadline_ns: u64) -> u64 {
     let pci = g.pci;
     let s = &mut g.scrub;
-    if s.pb_cpu.is_null() {
+    if s.ch.pb_cpu.is_null() {
         return 0;
     }
     let last = s.ring.last_payload;
@@ -1045,7 +663,7 @@ pub(crate) fn client_submit(
 /// note) that completed without a wait for it (a scrub-on-free item, S12) is dropped, so the next one is timed.
 pub(crate) fn client_progress(gpu_id: u32) -> u64 {
     match client_layer(gpu_id) {
-        Some(g) if !g.scrub.pb_cpu.is_null() => {
+        Some(g) if !g.scrub.ch.pb_cpu.is_null() => {
             let done = progress(&mut g.scrub, g.pci);
             let s = &mut g.scrub;
             if s.timed != 0 && s.ring.completed(s.timed) {
@@ -1069,7 +687,7 @@ pub(crate) fn client_wait(gpu_id: u32, id: u64) -> Result<u64, NvStatus> {
             status::INVALID_STATE
         });
     };
-    if g.scrub.pb_cpu.is_null() {
+    if g.scrub.ch.pb_cpu.is_null() {
         return Err(status::INVALID_STATE);
     }
     if id > g.scrub.ring.last_payload {
@@ -1143,7 +761,7 @@ pub(crate) fn invalidate(gpu_id: u32) {
 #[inline(never)]
 fn fail(g: &mut Ga10xGpu, f: Fail) {
     g.scrub.state = ScrubState::Invalid;
-    let b = g.scrub.build;
+    let b = g.scrub.ch.build;
     ga10x_gsp::error(
         g.pci,
         b"R620 scrubber: Invalid, Stage 1 zero on allocation stays the scrub (step, RM status, errno, client | channel << 1)\0",
@@ -1155,99 +773,18 @@ fn fail(g: &mut Ga10xGpu, f: Fail) {
     release(g);
 }
 
-/// What a failed build releases (`scrub_channel::release`; stock frees its client on any failure, ce_utils.c:
-/// 399-413), in this order:
-/// - the client, when GSP-RM may have it. Nothing below it goes before GSP-RM confirmed that free; otherwise the
-///   scrubber is held and everything stays for the session, as the golden context's `golden_held`;
-/// - when GSP-RM had the client, a downgrade TLB invalidate of every PDB (`gsp_client::r620_flush_tlb`), so no GPU TLB
-///   still translates the scrubber's mappings when its pages and tables go back (the layer's free rule,
-///   `r620_tlb_stale`). A failed invalidate holds everything too;
-/// - the channel buffer, notifier, method buffer, USERD and the VA space's tables. USERD goes with these, not with the
-///   instance block: GSP-RM no longer reaches it once it confirmed the client free;
-/// - the ChID, TSG id, instance block and the self-test page, only if GSP-RM never had the channel, so a late RC or
-///   copy-engine write never reaches something reused.
+/// What a failed build releases: the channel's part is the shared constructor's (`ga10x_kchan::release`, the policy of
+/// `kchan::release`; stock frees its client on any failure, ce_utils.c:399-413): the client when GSP-RM may have it,
+/// nothing below it before GSP-RM confirmed that free, a downgrade TLB invalidate of every PDB after it, the channel
+/// buffer, notifier, method buffer, USERD and the VA space's tables, and the ChID, TSG id and instance block only if
+/// GSP-RM never had the channel. The self-test page goes with those last three, after the instance block, so a late
+/// copy-engine write never reaches something reused.
 #[inline(never)]
 fn release(g: &mut Ga10xGpu) {
-    let b = g.scrub.build;
-    let mut freed = false;
-    if b.client {
-        let r = g.rm_free(handle::CLIENT, 0, handle::CLIENT);
-        freed = r == Ok(0);
-        ga10x_gsp::note(
-            g.pci,
-            b"R620 scrubber: client free (status, errno)\0",
-            u64::from(r.unwrap_or(0)),
-            errno_note(r.err()),
-            0,
-            0,
-        );
+    if kc::release(g, &SCRUB_KCHAN) {
+        g.mem.free(g.scrub.test_page, sc::SELF_TEST_BYTES);
+        g.scrub.test_page = 0;
     }
-    let rel = b.release(freed);
-    if !rel.buffers {
-        g.scrub.held = true;
-        ga10x_gsp::error(
-            g.pci,
-            b"R620 scrubber: client free not confirmed, its memory is kept for the session (ChID, TSG id)\0",
-            u64::from(g.scrub.chid),
-            u64::from(g.scrub.tsg),
-            0,
-            0,
-        );
-        return;
-    }
-    // GSP-RM holds no scrubber client from here on
-    g.scrub.build = Build::default();
-    if b.client && crate::gsp_client::r620_flush_tlb(g.gpu_id, PteUpdate::Downgrade) != Some(true) {
-        g.scrub.held = true;
-        ga10x_gsp::error(
-            g.pci,
-            b"R620 scrubber: TLB invalidate after the client free failed, its memory is kept for the session (ChID, TSG id)\0",
-            u64::from(g.scrub.chid),
-            u64::from(g.scrub.tsg),
-            0,
-            0,
-        );
-        return;
-    }
-    objs::release_kernel_vas(g, handle::CLIENT, handle::VASPACE);
-    let s = &mut g.scrub;
-    s.vas_root = 0;
-    if s.pb_token != 0 {
-        // pages GSP-RM's TLBs may still reach stay (KernelOs::free_pages' rule)
-        if !crate::gsp_client::r620_tlb_stale(g.gpu_id) {
-            unsafe { nv_rs_rmapi_os_free_pages(s.pb_token) };
-        }
-        s.pb_token = 0;
-        s.pb_cpu = ptr::null_mut();
-    }
-    g.sys.free(s.notifier, 0x1000);
-    g.sys.free(s.mthd, s.mthd_size);
-    s.notifier = 0;
-    s.mthd = 0;
-    g.mem.free(s.userd, 0x1000);
-    s.userd = 0;
-    if !rel.channel_ids {
-        ga10x_gsp::note(
-            g.pci,
-            b"R620 scrubber: ChID, TSG id, instance block, self-test page stay reserved (ChID, TSG id, instance)\0",
-            u64::from(s.chid),
-            u64::from(s.tsg),
-            s.inst,
-            0,
-        );
-        return;
-    }
-    // ChID 0 and TSG id 0 are GSP-RM's, never ours
-    if s.chid != 0 {
-        g.objs.chid_set(s.chid as usize, false);
-    }
-    g.objs.tsg_id_set(s.tsg, false);
-    g.mem.free(s.inst, 0x1000);
-    g.mem.free(s.test_page, sc::SELF_TEST_BYTES);
-    s.chid = 0;
-    s.tsg = 0;
-    s.inst = 0;
-    s.test_page = 0;
 }
 
 /// The session ends, after [`drain`] and the teardown sweep (scrub plan S13(a); the R620 stop in `gsp_bringup`, on the
@@ -1280,14 +817,14 @@ fn release(g: &mut Ga10xGpu) {
 pub(crate) fn teardown(g: &mut Ga10xGpu, free: impl FnOnce(u32) -> Result<u32, i32>) {
     let before = g.scrub.state;
     g.scrub.state = ScrubState::Off;
-    let b = g.scrub.build;
+    let b = g.scrub.ch.build;
     if !b.teardown_free() {
         return;
     }
     let start = ga10x_gsp::now_ns();
     let r = free(handle::CLIENT);
     let ns = ga10x_gsp::now_ns().saturating_sub(start);
-    g.scrub.build = b.teardown_freed(r);
+    g.scrub.ch.build = b.teardown_freed(r);
     let (status, errno) = (u64::from(r.unwrap_or(0)), errno_note(r.err()));
     if r == Ok(0) {
         ga10x_gsp::note(
@@ -1315,9 +852,9 @@ pub(crate) fn teardown(g: &mut Ga10xGpu, free: impl FnOnce(u32) -> Result<u32, i
 /// rest goes with the layer (the kernel-side area, the system memory pool, the object tables).
 pub(crate) fn end(g: &mut Ga10xGpu, gsp_stopped: bool) {
     let s = &mut g.scrub;
-    if s.pb_token != 0 {
+    if s.ch.pb_token != 0 {
         if gsp_stopped {
-            unsafe { nv_rs_rmapi_os_free_pages(s.pb_token) };
+            unsafe { nv_rs_rmapi_os_free_pages(s.ch.pb_token) };
         } else {
             ga10x_gsp::error(
                 g.pci,
@@ -1328,8 +865,7 @@ pub(crate) fn end(g: &mut Ga10xGpu, gsp_stopped: bool) {
                 0,
             );
         }
-        s.pb_token = 0;
-        s.pb_cpu = ptr::null_mut();
+        s.ch.pb_forget();
     }
     s.state = ScrubState::Off;
 }
@@ -1343,10 +879,10 @@ pub(crate) fn end(g: &mut Ga10xGpu, gsp_stopped: bool) {
 /// once, so no later free waits on a channel GSP-RM tore down, and its own notifier is not written (nothing reads it).
 pub(crate) fn rc_triggered(g: &mut Ga10xGpu, rc: &RcTriggered) -> bool {
     let s = &mut g.scrub;
-    if !rc.names(s.chid, s.inst) {
+    if !rc.names(s.ch.chid, s.ch.inst) {
         return false;
     }
-    let (before, chid) = (s.state, s.chid);
+    let (before, chid) = (s.state, s.ch.chid);
     s.state = ScrubState::Invalid;
     ga10x_gsp::error(
         g.pci,

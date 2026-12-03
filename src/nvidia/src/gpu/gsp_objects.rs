@@ -83,6 +83,29 @@ pub fn kernel_chid(in_use: impl Fn(u32) -> bool) -> Option<u32> {
     first_free_id(in_use, GSP_RESERVED_CHANNELS, KERNEL_CHID_LIMIT)
 }
 
+/// The client handles of the clients the R620 kernel side makes for itself in GSP-RM, one per kernel channel. Not
+/// stock values: stock CPU-RM generates its internal clients' handles (`serverAllocClient`; CeUtils through
+/// `channelSetupIDs`, channel_utils.c:51-94), which GSP-RM receives as given (rpc.h:55-73). The layer fixes them in
+/// `0xc1e0_f000..=0xc1e0_f0ff`, apart from the RM API clients' `0xc1d0_xxxx` (`rmapi::client`), so a kernel client
+/// never meets a user client's handle. Each instance keeps its object handles in its own block too (golden
+/// `0xcaf0_000x`/`0xbaba_004x`, scrubber `0xcaf0_001x`/`0xbaba_005x`).
+pub mod kernel_client {
+    /// The first and last handle of the range.
+    pub const FIRST: u32 = 0xc1e0_f000;
+    pub const LAST: u32 = 0xc1e0_f0ff;
+    /// The golden context's client (`ga10x_objects` `GOLD_CLIENT`).
+    pub const GOLDEN: u32 = 0xc1e0_f001;
+    /// The VRAM scrubber's (`scrub_channel::handle::CLIENT`, scrub plan S10; hardware-accepted in runs 039-041).
+    pub const SCRUB: u32 = 0xc1e0_f002;
+    /// Reserved for the UVM kernel copy-engine channel (managed plan S2 step B, `UvmCh`); nothing uses it yet.
+    pub const UVM: u32 = 0xc1e0_f003;
+
+    /// Whether `handle` is in the kernel side's client range.
+    pub const fn contains(handle: u32) -> bool {
+        FIRST <= handle && handle <= LAST
+    }
+}
+
 // ---- context shares (FERMI_CONTEXT_SHARE_A) ----
 
 /// `sizeof(NV_CTXSHARE_ALLOCATION_PARAMETERS)` in 620: hVASpace 0, flags 4, subctxId 8, reserved

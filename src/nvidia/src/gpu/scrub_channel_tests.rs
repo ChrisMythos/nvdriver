@@ -6,7 +6,7 @@ use crate::gpu::gsp_client::{
     SPLIT_VAS_SERVER_RM_MANAGED_VA_START,
 };
 use crate::gpu::gsp_objects::{
-    ERROR_NOTIFIER_CTXDMA, ERROR_NOTIFIER_NONE, INTERNAL_TSG_ID_VALID,
+    channel_620, ERROR_NOTIFIER_CTXDMA, ERROR_NOTIFIER_NONE, INTERNAL_TSG_ID_VALID,
     OS04_FLAGS_PRIVILEGED_CHANNEL, OS04_FLAGS_USERD_INDEX_PAGE_FIXED, PRIVILEGE_KERNEL,
 };
 use crate::gpu::gsp_rpc::{
@@ -347,6 +347,8 @@ fn params_of(rpc: Rpc) -> Vec<u8> {
         }
         Rpc::Copy => encode_copy(&mut p, CE).unwrap(),
         Rpc::Schedule => p.copy_from_slice(&ce_utils::GPFIFO_SCHEDULE_PARAMS),
+        // the scrubber has none (`SPEC.extra`); `Rpc::ORDER` never yields it
+        Rpc::Extra => unreachable!("the scrubber allocates no object under its channel"),
     }
     p
 }
@@ -708,4 +710,96 @@ fn teardown_free_ends_the_build_only_when_confirmed() {
             assert_eq!(b.teardown_freed(answer), b, "{answer:?}");
         }
     }
+}
+
+/// The scrubber's whole build on the wire, pinned byte for byte as `ga10x_scrub` sent it before the shared
+/// constructor (`ga10x_kchan`, managed plan S2 step A) existed, and as runs 039-041 had GSP-RM accept it on the RTX
+/// 4090: client, device, subdevice, VA space, server PDEs, channel, copy object, schedule. Every byte of every message
+/// (RPC function, length, header and parameters) is fixed here independently of the encoders, so a refactoring that
+/// changes any of them, for any `r620_scrub_ce` value, fails this test. The server-PDE levels and the channel memory
+/// are the fixed test inputs of [`params_of`].
+#[test]
+fn scrub_build_wire_is_pinned_byte_for_byte() {
+    const PINNED: [(u32, usize, &str); 8] = [
+        (
+            103,
+            152,
+            concat!(
+                "02f0e0c10000000002f0e0c1000000000000000078000000000000000000000002f0e0c1ffffffff0000000000000000",
+                "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                "0000000000000000",
+            ),
+        ),
+        (
+            103,
+            88,
+            concat!(
+                "02f0e0c102f0e0c11000f0ca80000000000000003800000000000000000000000000000002f0e0c10000000000000000",
+                "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        ),
+        (
+            103,
+            36,
+            "02f0e0c11000f0ca1100f0ca802000000000000004000000000000000000000000000000",
+        ),
+        (
+            103,
+            88,
+            concat!(
+                "02f0e0c11000f0ca5000babaf19000000000000038000000000000000000000000000000002000000000000000000000",
+                "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        ),
+        (
+            76,
+            224,
+            concat!(
+                "02f0e0c15000baba0601f19000000000b800000000000000000000000000000000000000000000000000000000000000",
+                "00002000000000000000000001000000ffffff1f010000000400000000000000000021ff050000002000000000000000",
+                "010000002f000000001021ff0500000000100000000000000100000026000000002021ff050000000010000000000000",
+                "010000001d000000003021ff050000000010000000000000010000001500000000000000000000000000000000000000",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+        ),
+        (
+            103,
+            408,
+            concat!(
+                "02f0e0c11000f0ca5100baba6fc50000000000007801000000000000000000005300baba000000000040062001000000",
+                "001000002001a000000000005000baba000000005400baba000000000000000000000000000000000000000000000000",
+                "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                "0000000000000000000000000000000000000000000000000b000000000000000000000000000000000020ff05000000",
+                "00100000000000000200000001000000001020ff0500000000020000000000000200000001000000000020ff05000000",
+                "000200000000000002000000010000000000452301000000003000000000000001000000000000001200f0ca1a010001",
+                "000046230100000030000000000000000100000000000000000000000000000000000000000000000000000000000000",
+                "921000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                "000000000000000000000000000000000000000000000000",
+            ),
+        ),
+        (
+            103,
+            40,
+            "02f0e0c15100baba5200babab5c7000000000000080000000000000000000000010000000b000000",
+        ),
+        (
+            76,
+            43,
+            "02f0e0c15100baba03016fa000000000030000000000000000000000000000000000000000000000010000",
+        ),
+    ];
+    assert_eq!(func::GSP_RM_ALLOC, 103);
+    assert_eq!(func::GSP_RM_CONTROL, 76);
+    let (sent, b, _) = build_over_fake_gsp(None, false);
+    assert_eq!(sent.len(), PINNED.len());
+    for (i, ((function, payload), (f, n, hex))) in sent.iter().zip(PINNED.iter()).enumerate() {
+        assert_eq!((*function, payload.len()), (*f, *n), "message {i}");
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|k| u8::from_str_radix(&hex[k..k + 2], 16).unwrap())
+            .collect();
+        assert_eq!(payload, &bytes, "message {i}");
+    }
+    assert_eq!((b.client, b.channel), (true, true));
 }
