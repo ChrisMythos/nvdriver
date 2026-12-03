@@ -307,8 +307,8 @@ S10/S11, so with any `r620_scrub_ce` value the module behaves as `night-int`):**
   GPPut (USERD +0x8C) = put through the PRAMIN window (channel_utils.c:507-519), a read of the PRAMIN window as the
   flush (`kbusFlushSingle_GV100` BUS_FLUSH_VIDEO_MEMORY_VIA_PRAMIN_WINDOW, kern_bus_gv100.c:261-272), fence, then the
   token to `NVC361_NOTIFY_CHANNEL_PENDING` + the usermode base (`kfifoUpdateUsermodeDoorbell_IMPL`,
-  kernel_fifo.c:4180-4209; 0xbb0090, or 0x810090 with `r620_usermode_legacy`, `rmapi::gpu::r620_usermode_base`). A
-  register access the PCI adapter refuses is the error; `put` must be below 4096 and the doorbell one of the two.
+  kernel_fifo.c:4180-4209). A register access the PCI adapter refuses is the error; `put` must be below 4096. (S10
+  pinned the doorbell to 0xbb0090, see below; S9 had followed `r620_usermode_legacy`.)
   Deviation: stock writes GPPut through a BAR1 mapping and needs only the write-combine flush; the PRAMIN write and
   its read flush are the layer's (plan deviation (b)).
 - (d) New module `ga10x_scrub` (R620 only) with `ScrubCe` {state Off/Ready/Invalid, ChID, instance block} in
@@ -338,6 +338,71 @@ S10/S11, so with any `r620_scrub_ce` value the module behaves as `night-int`):**
   has run): golden context status 0 as before, and with `gsp_route_trace=1` the note `R620 golden: ChID and TSG id
   marked in use` with ChID 1 (and the scrubber, once built, a different ChID below 8). The ScrubKick ordering (H12)
   and the scrubber RC path (H14) can only be seen once S10/S11 submit work.
+
+**S10 (scrubber construction and self-test behind `r620_scrub_ce`; branch `scrub-s2-s10` on top of `scrub-s2` 4ca39da;
+offline-tested only, nothing of it has run on hardware):**
+- Module parameter `r620_scrub_ce` (rmapi_node.c, 0444): 0 (default) returns at once in the device-open hook, so the
+  module behaves as `night-int` + S9; 1 builds and self-tests; 2 is the same as 1 until S11/S12 wire scrub-on-free; any
+  other value counts as 0.
+- `nv_rs_core::gpu::scrub_channel` (pure, tested): what `ceutilsConstruct_IMPL` (ce_utils.c:248-404) sends GSP-RM for
+  the PMA scrubber's CeUtils on a GSP client, in order: client `0xc1e0_f002` (NV0000, processID KERNEL_PID: rpc.h:55-73,
+  g_kernel_fifo_nvoc.h:119), device `0xcaf0_0010` with `hClientShare` = the client (channel_utils.c:150-151,
+  rpc.h:96-108), subdevice `0xcaf0_0011`, VA space `0xbaba_0050` (PTETABLE_HEAP_MANAGED) and its server PDEs, channel
+  `0xbaba_0051` (0xc56f), copy object `0xbaba_0052` ({VERSION_1, COPY(n)}, mem_utils_gm107.c:939-940), GPFIFO_SCHEDULE
+  (3 bytes). Channel request as `_memUtilsAllocateChannel` fills it (mem_utils_gm107.c:1105, 1142-1148, 1184,
+  1208-1209): hObjectError `0xbaba_0053` and hUserdMemory[0] `0xbaba_0054` (request-only handles), GPFIFO at
+  PB_VA 0x1_2000_0000 + 0x64000, 4096 entries, SKIP_SCRUBBER, engine COPY(n); CPU-RM's additions: FBMEM UNCACHED
+  instance / RAMFC / USERD, cached method buffer, the notifier as a GPU-VA error context (type CTXDMA, 0x30 bytes,
+  SYSMEM CACHED: `kchannelGetNotifierInfo`, kernel_channel.c:1997-2043, 608-627; new `ChannelInputs::error_notifier_ctxdma`,
+  every other channel byte for byte unchanged), kernel privilege, internal TSG `0xcaf0_0012`. Token = RUNLIST_ID | ChID
+  into notifier slot 1 (kernel_fifo_ga100.c:157-215, kernel_channel.c:4300-4315). `Build` tracks whether GSP-RM may
+  hold the client / channel; `release()` is the failure policy (below).
+- `ga10x_scrub` (kernel): at the session's first device open (`nv_rs_rmapi_gpu_open`, node lock held, opener's thread),
+  once per session: `r620_devinfo` and `ce_utils::select_scrub_ce`; ChID from `kernel_chid` and a TSG id, marked at once;
+  instance block + USERD from the kernel-side area; method buffer (size from CE_GET_FAULT_METHOD_BUFFER_SIZE,
+  kernel_ce.c:843-863) and notifier from `SysPool`; channel buffer = `CHANNEL_PAGES` (0x6D) UNCACHED OS pages,
+  vmapped; the RPCs; mappings at PB_VA / NOTIFIER_VA (SYS_NONCOH + VOL when `nv_rs_rmapi_os_pages_uc` says the pages
+  are uncached, else SYS_COH) and a TLB invalidate; channel, copy object, schedule; token. Then the self-test:
+  0xAABBCCDD at three words of a fresh kernel-side page (PRAMIN), one synchronous CE memset of the page (ceutilsMemset /
+  `_ceutilsSubmitPushBuffer` / `channelWaitForFreeEntry` / `channelFillGpFifo` / `channelWaitForFinishPayload`, 4 s
+  limit each, g_gpu_nvoc.h:907), the words must read 0; then Ready. The submit reads the token back from the notifier
+  as stock does and refuses to ring any other; `Ga10xMem::scrub_kick` now also requires USERD inside the kernel-side
+  area, and always rings the VF doorbell 0xbb0090 (stock's vfPageOffset for kernel channels, kern_gpu_tu102.c:287-299,
+  kernel_fifo_tu102.c:1311-1318; `r620_usermode_legacy` moves only the clients' window; S9 review).
+- Failure at any step: state Invalid, error note `R620 scrubber: Invalid, Stage 1 zero on allocation stays the scrub
+  (step, RM status, errno, client | channel << 1)`; the client is freed when GSP-RM may have it; nothing below it is
+  released before GSP-RM confirmed that free (held for the session, the `golden_held` pattern); after it the buffers
+  and the VA space's tables go; the ChID, TSG id, instance block and the self-test page stay reserved for the session
+  once GSP-RM may have had the channel (a late RC still names the scrubber; deviation from the plan's "clear the ChID
+  and TSG", fail-safe). Stage 1's zero on allocation stays the scrub in every case. The channel buffer's pages go in
+  `end_r620` once GSP-RM confirmed its stop (kept otherwise, as the layer's other system memory); the scrubber's
+  client is not freed at teardown (it ends with GSP-RM's unload, plan S13; H15).
+- Deviations (stock citations at the code): (a) explicit VA space with the golden context's flags (stock: the device's
+  default space, mem_utils_gm107.c:477-478, vaspace.c:229-239); (b) GPPut through PRAMIN + read flush (S9);
+  (c) no NV01_EVENT_KERNEL_CALLBACK_EX / EVENT_SET_NOTIFICATION (mem_utils.c:1889-1978, 2063; S13 follow-up);
+  (d) built at the first device open, not at state load (mem_mgr_scrub_gp100.c:41-66); (e) the self-test, modelled on
+  `memmgrTestCeUtils` (mem_mgr.c:456-520), which stock runs only for its global CeUtils; (h) SYS_COH mapping if the
+  uncached conversion failed. The plan's order is kept except that the CE is chosen before the client (stock picks it
+  after the subdevice, ce_utils.c:357-365; CPU-side only, no RPC difference).
+- Offline (S10): `cargo test --workspace` (1170 lib tests, 9 new in `scrub_channel`: every RPC over the fake GSP-RM's
+  linked queues byte for byte, and a refusal injected at each step, with and without a refused client free, checking
+  where the build stops, the client free and the release; plus the CTXDMA case in `gsp_objects_tests`), `cargo clippy
+  --workspace --all-targets -D warnings`, `cargo fmt --check`, `make modules` (gate passes, largest stack 984, no new
+  Rust or C warnings), `make check`, `tools/test_pci_bridge.sh`, `tools/vm/run_guest.py` with and without `--iommu`
+  (the guest builds rmapi_node.c with the new parameter; `ga10x_scrub` is not in the guest). The kernel build loop itself (the order of allocations, the PRAMIN / worker calls, the self-test)
+  has no host test: the kernel crate does not build on the host; it mirrors `scrub_channel::Build` step for step.
+- Hardware run for S10 (not done; needs the user's go): `r620_scrub_ce=1`, `PANIC_ON_OOPS=0` (an oops otherwise panics
+  the LUKS machine), `unlock_ada_tensor=0`, HANDOFF current and the AGENTS.md section 2 health checks before, a timeout
+  on every `/dev/nvidia*` command. klog must show, at the first CUDA open: `R620 scrubber: copy engine (...)` for every
+  COPY engine (H10: runlists / PBDMAs of CE0 and CE1 were never logged) and `copy engine chosen`; `R620 scrubber: RPC
+  (step, object or command, status, errno)` with status 0 and errno 0 for steps 7-11 and 13-15 (H9, H16 SKIP_SCRUBBER on
+  a bare channel, H17 request-only handles); `channel buffer mapped (first DMA address, runs, PTE aperture,
+  uncached)` with aperture 3 and uncached 1 (H11); `built (ChID, TSG id, token, VA space root)` with a ChID below 8
+  that differs from the golden context's later `R620 golden: ChID and TSG id marked in use` (gsp_route_trace=1);
+  `self-test pass, Ready (ChID, token, memset ns, build ns)` (the memset ns is the first H12/H13 data point); no Xid, no
+  RC, no `R620 scrubber channel RC`. Then the full regression set (golden status 0, 48 contexts, ctx_churn, torch) and
+  two module reloads (watch the unload for GSP-RM errors with the scrubber client still alive: H15). Any RC or Xid on
+  the scrubber's ChID, or a self-test failure, is a stop signal: keep `r620_scrub_ce=0` and report.
 
 ## 0. Latest status (2026-12-02): CUDA on RTX 4090 (AD102) through the R620 Ada runtime
 
