@@ -260,6 +260,10 @@ pub struct InstanceTable {
     /// The channel runs on GR (`UVM_GPU_CHANNEL_ENGINE_TYPE_GR`): only those flush the replayable buffer at their
     /// release (uvm_va_space.c:2056-2061).
     pub gr: [bool; INSTANCE_TABLE_ENTRIES],
+    /// A fatal non-replayable fault of the channel was queued for the kill work in this entry's life:
+    /// `user_channel->kill_channel.scheduled` (uvm_gpu_non_replayable_faults.c:584-587), set once and never cleared, so
+    /// a later packet of the same channel never sends a second REPORT (managed plan S4a).
+    pub killed: [bool; INSTANCE_TABLE_ENTRIES],
     pub len: u32,
 }
 
@@ -269,6 +273,7 @@ impl Default for InstanceTable {
             tokens: [0; INSTANCE_TABLE_ENTRIES],
             entries: [InstanceEntry::default(); INSTANCE_TABLE_ENTRIES],
             gr: [false; INSTANCE_TABLE_ENTRIES],
+            killed: [false; INSTANCE_TABLE_ENTRIES],
             len: 0,
         }
     }
@@ -285,7 +290,42 @@ impl InstanceTable {
         self.tokens[i] = self.tokens[last];
         self.entries[i] = self.entries[last];
         self.gr[i] = self.gr[last];
+        self.killed[i] = self.killed[last];
         self.len -= 1;
+    }
+
+    /// The token of live entry `i`.
+    pub fn token_at(&self, i: usize) -> Option<u64> {
+        (i < self.entries().len()).then(|| self.tokens[i])
+    }
+
+    /// The live entry of the channel `token`, if it is entered.
+    pub fn entry_of(&self, token: u64) -> Option<&InstanceEntry> {
+        let i = self.tokens[..self.entries().len()]
+            .iter()
+            .position(|&t| t == token)?;
+        Some(&self.entries[i])
+    }
+
+    /// Whether the channel `token` is still entered with the instance block `(aperture, inst_ptr)` and the ChID `chid`
+    /// it had when a kill was queued for it: stock reports a queued kill only while the channel is still attached to
+    /// its GPU VA space (`user_channel->gpu_va_space`, kill_channel_delayed, uvm_gpu_non_replayable_faults.c:549-565,
+    /// cleared by `uvm_user_channel_detach`, uvm_user_channel.c:837).
+    pub fn holds(&self, token: u64, aperture: Aperture, inst_ptr: u64, chid: u32) -> bool {
+        self.entry_of(token)
+            .is_some_and(|e| e.aperture == aperture && e.inst_ptr == inst_ptr && e.chid == chid)
+    }
+
+    /// Whether live entry `i` had a kill queued in its life.
+    pub fn killed(&self, i: usize) -> bool {
+        i < self.entries().len() && self.killed[i]
+    }
+
+    /// Live entry `i` had a kill queued (`kill_channel.scheduled = true`).
+    pub fn set_killed(&mut self, i: usize) {
+        if i < self.entries().len() {
+            self.killed[i] = true;
+        }
     }
 
     /// `uvm_parent_gpu_add_user_channel` (uvm_gpu.c:3736, called at uvm_user_channel.c:684): the channel `token`
@@ -311,6 +351,7 @@ impl InstanceTable {
         self.tokens[n] = token;
         self.entries[n] = entry;
         self.gr[n] = gr;
+        self.killed[n] = false;
         self.len += 1;
         true
     }
@@ -340,6 +381,24 @@ impl InstanceTable {
             }
         }
         n
+    }
+
+    /// Every channel of the RM client `client` leaves (tokens are `client << 32 | object`): RM freed the client, and with
+    /// it the channels' instance blocks, before UVM released them (a process whose RM file closed before its UVM file).
+    /// How many left, and whether one of them ran on GR.
+    pub fn remove_client(&mut self, client: u32) -> (u32, bool) {
+        let (mut n, mut gr) = (0, false);
+        let mut i = 0;
+        while i < self.len as usize {
+            if (self.tokens[i] >> 32) as u32 == client {
+                gr |= self.gr[i];
+                self.swap_remove(i);
+                n += 1;
+            } else {
+                i += 1;
+            }
+        }
+        (n, gr)
     }
 
     /// Whether a channel of the GPU VA space rooted at `pdb` is entered (`uvm_gpu_va_space_get` finds it).
@@ -448,10 +507,17 @@ pub enum Serviced {
     /// The fault's block is mapped in the faulting VA space's tree (written now, or found complete: a duplicate or a
     /// fault whose PTE became valid meanwhile) and any change was invalidated: replay it.
     Mapped,
-    /// Not inside a live managed block of the tree's owner, the tree gone (a VA space destroyed mid-pass), or the
-    /// block could not be mapped: the servicer handles it as a fault outside any VA range (cancelled, or an invalid
-    /// prefetch), as stock does for a fault its block service fails fatally.
+    /// Not inside a live managed block of the tree's owner, or the block could not be mapped: the servicer handles it
+    /// as a fault outside any VA range (cancelled, or an invalid prefetch), as stock does for a fault its block service
+    /// fails fatally.
     NotManaged,
+    /// The faulting VA space is being destroyed: no active tree that is not detached has the PDB, or the tree was
+    /// detached (or re-rooted) by the time the block's page-tree lock was taken (`destroy_gpu_va_space` detaches it
+    /// under `managed_sem` for writing before the instance table drops its channels). Stock's
+    /// `uvm_gpu_va_space_get` / `uvm_gpu_va_space_get_user_channel` fail then and the fault is not serviced: a
+    /// non-replayable one is ignored (`exit_no_channel`, uvm_gpu_non_replayable_faults.c:754-768, 826), the thread
+    /// tearing the VA space down stops its channels. The replayable servicer cancels it as [`Serviced::NotManaged`].
+    Gone,
     /// The block was written but its invalidate did not complete (the errno): the UVM kernel channel failed, so the
     /// pass ends and servicing stops ([`ServiceError::Push`]).
     Failed(i32),
@@ -521,7 +587,7 @@ pub struct Stats {
     pub errors: u64,
     /// Mode 3: faults serviced into a managed block ([`Serviced::Mapped`]), duplicates included.
     pub serviced: u64,
-    /// Mode 3: faults the driver did not service ([`Serviced::NotManaged`]).
+    /// Mode 3: faults the driver did not service ([`Serviced::NotManaged`], [`Serviced::Gone`]).
     pub not_managed: u64,
 }
 
@@ -1002,7 +1068,8 @@ fn try_service(
             io.event(Event::Serviced(&f, w.pdb[idx]));
             Ok(true)
         }
-        Serviced::NotManaged => {
+        // a VA space being destroyed: cancelled as before (its channels are stopped by the thread destroying it)
+        Serviced::NotManaged | Serviced::Gone => {
             st.stats.not_managed = st.stats.not_managed.saturating_add(1);
             Ok(false)
         }

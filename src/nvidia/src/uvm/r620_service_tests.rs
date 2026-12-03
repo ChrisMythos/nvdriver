@@ -391,6 +391,42 @@ fn the_instance_table_keys_by_token_and_instance() {
     assert!(t.entries().is_empty());
 }
 
+/// Managed S4a fix 1: the kill flag lives and dies with its entry (`kill_channel.scheduled`), `holds` is the kill
+/// work's identity check, and an RM client's free drops every channel of that client.
+#[test]
+fn the_instance_table_keeps_kill_flags_and_drops_a_freed_client() {
+    let tok = |client: u64, object: u64| client << 32 | object;
+    let mut t = Box::<InstanceTable>::default();
+    assert!(t.insert(tok(7, 1), entry(0x10_0000, 0xa000), true));
+    assert!(t.insert(tok(7, 2), entry(0x11_0000, 0xa000), false));
+    assert!(t.insert(tok(8, 1), entry(0x12_0000, 0xb000), false));
+    assert!(!t.killed(0) && !t.killed(1) && !t.killed(2) && !t.killed(3));
+    t.set_killed(2);
+    assert!(t.killed(2));
+    assert!(t.holds(tok(8, 1), Aperture::Vid, 0x12_0000, 8));
+    assert!(!t.holds(tok(8, 1), Aperture::Sys, 0x12_0000, 8));
+    assert!(!t.holds(tok(8, 1), Aperture::Vid, 0x13_0000, 8));
+    assert!(!t.holds(tok(8, 1), Aperture::Vid, 0x12_0000, 9));
+    assert_eq!(t.entry_of(tok(7, 2)).map(|e| e.inst_ptr), Some(0x11_0000));
+    assert_eq!(t.token_at(1), Some(tok(7, 2)));
+    assert_eq!(t.token_at(3), None);
+    // the flag follows its entry through a swap-remove
+    assert!(t.remove(tok(7, 1)).is_some());
+    assert_eq!(t.token_at(0), Some(tok(8, 1)));
+    assert!(t.killed(0));
+    // and a new life of the token starts unmarked
+    assert!(t.insert(tok(8, 1), entry(0x12_0000, 0xb000), false));
+    let i = (0..t.entries().len())
+        .find(|&i| t.token_at(i) == Some(tok(8, 1)))
+        .unwrap();
+    assert!(!t.killed(i));
+    assert!(t.insert(tok(7, 3), entry(0x14_0000, 0xa000), true));
+    assert_eq!(t.remove_client(7), (2, true));
+    assert_eq!(t.remove_client(7), (0, false));
+    assert_eq!(t.entries().len(), 1);
+    assert_eq!(t.token_at(0), Some(tok(8, 1)));
+}
+
 // ---- the servicer over a GPU model ----
 
 const CTX: DecodeCtx = DecodeCtx {
@@ -470,6 +506,8 @@ struct Gpu {
     /// The tree with this PDB is destroyed at the `n`-th block service (detached: never found again).
     destroy_at: Option<(u32, u64)>,
     service_calls: u32,
+    /// Block services that found no tree with the PDB ([`Serviced::Gone`]).
+    gone: u32,
     fail_invalidate: bool,
 }
 
@@ -510,6 +548,7 @@ impl Gpu {
             mapped: BTreeSet::new(),
             destroy_at: None,
             service_calls: 0,
+            gone: 0,
             fail_invalidate: false,
         }
     }
@@ -665,12 +704,13 @@ impl ServiceIo for Gpu {
         self.take(Lock::Pt);
         assert_eq!(self.held.pop(), Some(Lock::Pt));
         let window = f.fault_address & !(WINDOW - 1);
-        let live = self
-            .managed
-            .iter()
-            .find(|(p, _)| *p == pdb)
-            .is_some_and(|(_, blocks)| blocks.contains(&window));
-        if !live {
+        // no tree with the PDB (detached or destroyed): `Gone`; a tree without a live block there: `NotManaged`
+        let Some((_, blocks)) = self.managed.iter().find(|(p, _)| *p == pdb) else {
+            assert_eq!(self.held.pop(), Some(Lock::ManagedRead));
+            self.gone += 1;
+            return Serviced::Gone;
+        };
+        if !blocks.contains(&window) {
             assert_eq!(self.held.pop(), Some(Lock::ManagedRead));
             return Serviced::NotManaged;
         }
@@ -1322,6 +1362,10 @@ fn a_tree_destroyed_mid_pass_gives_a_cancel_not_a_mapping() {
     h.gpu.destroy_at = Some((2, PDB_B));
     let p = h.pass();
     assert!(p.result.is_ok());
+    // the block service found the tree gone (`Serviced::Gone`; once more in the precise cancel's second service): the
+    // replayable servicer cancels it as before
+    assert!(h.gpu.gone >= 1);
+    assert_eq!(h.st.stats.not_managed, u64::from(h.gpu.gone));
     assert!(h.gpu.mapped.contains(&(PDB, BLOCK)));
     assert!(!h.gpu.mapped.iter().any(|(pdb, _)| *pdb == PDB_B));
     assert!(h

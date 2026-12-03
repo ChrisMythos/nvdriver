@@ -35,8 +35,8 @@
 //!   both bases from the device info table's engine data, `kfifoEngineInfoXlate_GM107`, kernel_fifo_gm107.c:674-760).
 #![forbid(unsafe_code)]
 
-use super::r620_faults::{decode, lookup, DecodeCtx, EngineType, Fault, InstanceEntry, Lookup};
-use super::r620_service::Serviced;
+use super::r620_faults::{decode, lookup, Aperture, DecodeCtx, EngineType, Fault, Lookup};
+use super::r620_service::{InstanceTable, Serviced};
 
 // ---- REGISTER / UNREGISTER (ctrl2080internal.h:1853-1912) ----
 
@@ -277,6 +277,12 @@ pub struct NrChannel {
     pub runlist: u32,
     /// The channel's GPU VA space (its tree's PDB).
     pub pdb: u64,
+    /// Its identity for the kill queue: the instance table's token (`client << 32 | object`) and the instance block
+    /// the packet names. A ChID alone is not one (ChIDs are per runlist on Ampere and later, and a freed ChID or
+    /// instance block is reused by the next channel).
+    pub token: u64,
+    pub aperture: Aperture,
+    pub inst_ptr: u64,
 }
 
 /// What the driver does for the non-replayable servicer.
@@ -286,9 +292,9 @@ pub trait NrIo {
     /// `clear_faulted_register_on_gpu`: the CHRAM clear and the doorbell of `ch` for a fault of `engine` (every push
     /// of the service was waited for). Err: the FAULTED bit never showed (bounded), or a register access failed.
     fn clear_faulted(&mut self, ch: &NrChannel, engine: EngineType) -> Result<(), ClearError>;
-    /// `schedule_kill_channel` (uvm_gpu_non_replayable_faults.c:528-559): the packet goes to the kill work, which
-    /// reports it to RM; once per channel while one is queued.
-    fn kill(&mut self, ch: &NrChannel, packet: &[u32; 8]);
+    /// `schedule_kill_channel` (uvm_gpu_non_replayable_faults.c:572-603): the packet goes to the kill work, which
+    /// reports it to RM ([`KillQueue`]). False: it could not be queued (the queue is full; counted).
+    fn kill(&mut self, ch: &NrChannel, packet: &[u32; 8]) -> bool;
 }
 
 /// Why a clear did not happen.
@@ -307,8 +313,11 @@ pub enum ClearError {
 /// What became of one non-replayable fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NrOutcome {
-    /// No retained channel has the instance pointer (NV_ERR_INVALID_CHANNEL: the entry is ignored,
-    /// uvm_gpu_non_replayable_faults.c:814-829), or none in its VA space.
+    /// Ignored, no kill (`service_fault_once` returning NV_OK without servicing, uvm_gpu_non_replayable_faults.c:
+    /// 720-739, 754-768, 826): no retained channel has the instance pointer ([`Lookup::UnknownInstance`]), or none in
+    /// its VA space ([`Lookup::NoSubcontextVaSpace`]); or its VA space, rooted at the PDB, is being destroyed
+    /// ([`Lookup::VaSpace`]: the block service answered [`Serviced::Gone`]; the thread destroying it stops the
+    /// channel).
     Ignored(Lookup),
     /// Serviced in its block and the channel cleared.
     Serviced(NrChannel),
@@ -321,54 +330,205 @@ pub enum NrOutcome {
     Failed(NrChannel, i32),
 }
 
-/// `service_fault_once` (uvm_gpu_non_replayable_faults.c:795-925) for the packet `w`, in mode 3: the fault decoded
-/// (`parse_fault_entry_common`, the same format as a replayable fault, uvm_turing_fault_buffer.c:440-448), its VA space
-/// looked up in `table` and its channel found there by instance pointer; a non-fatal fault (`fault_type <
-/// UVM_FAULT_TYPE_FATAL`, :640) serviced in its managed block then its channel cleared; a fatal one, or one the block
-/// service does not take (no managed block: `service_non_managed_fault` without ATS makes it fatal, :701-791), has
-/// its channel killed.
+/// `service_fault_once` (uvm_gpu_non_replayable_faults.c:707-837) for the packet `w`, in mode 3: the fault decoded
+/// (`parse_fault_entry_common`, the same format as a replayable fault, uvm_turing_fault_buffer.c:440-448; fatal when
+/// `fault_type >= UVM_FAULT_TYPE_FATAL`, :240), its VA space looked up in `table` and its channel found there by
+/// instance pointer; a non-fatal fault serviced in its managed block then its channel cleared; a fatal one, or one the
+/// block service does not take (no managed block: `service_non_managed_fault` without ATS makes it fatal, :613-705),
+/// has its channel killed, once per channel ([`schedule_kill`]). A fault whose VA space is being destroyed
+/// ([`Serviced::Gone`]) is ignored, as stock's `exit_no_channel` (:754-768, 826).
 pub fn service_one(
     io: &mut impl NrIo,
-    table: &[InstanceEntry],
+    table: &mut InstanceTable,
     ctx: &DecodeCtx,
     w: &[u32; 8],
 ) -> (Fault, NrOutcome) {
     let f = decode(w, ctx);
-    let pdb = match lookup(table, &f) {
+    let pdb = match lookup(table.entries(), &f) {
         Lookup::VaSpace(pdb) => pdb,
         how => return (f, NrOutcome::Ignored(how)),
     };
-    let Some(e) = table
-        .iter()
-        .find(|e| e.va_space == pdb && e.aperture == f.inst_aperture && e.inst_ptr == f.inst_ptr)
-    else {
+    let Some(i) = table.entries().iter().position(|e| {
+        e.va_space == pdb && e.aperture == f.inst_aperture && e.inst_ptr == f.inst_ptr
+    }) else {
         return (f, NrOutcome::Ignored(Lookup::UnknownInstance));
     };
+    let e = table.entries()[i];
     let ch = NrChannel {
         chid: e.chid,
         runlist: e.runlist,
         pdb,
+        token: table.token_at(i).unwrap_or(0),
+        aperture: e.aperture,
+        inst_ptr: e.inst_ptr,
     };
     if f.fault_type.is_fatal_type() {
-        io.kill(&ch, w);
+        schedule_kill(io, table, i, &ch, w);
         return (f, NrOutcome::Killed(ch));
     }
     match io.service_fault(pdb, &f) {
         Serviced::Mapped => match io.clear_faulted(&ch, f.engine_type) {
             Ok(()) => (f, NrOutcome::Serviced(ch)),
             Err(e) => {
-                io.kill(&ch, w);
+                schedule_kill(io, table, i, &ch, w);
                 (f, NrOutcome::ClearFailed(ch, e))
             }
         },
         Serviced::NotManaged => {
-            io.kill(&ch, w);
+            schedule_kill(io, table, i, &ch, w);
             (f, NrOutcome::Killed(ch))
         }
+        // `uvm_gpu_va_space_get` failed: nothing serviced, nothing killed (exit_no_channel)
+        Serviced::Gone => (f, NrOutcome::Ignored(Lookup::VaSpace(pdb))),
         Serviced::Failed(errno) => {
-            io.kill(&ch, w);
+            schedule_kill(io, table, i, &ch, w);
             (f, NrOutcome::Failed(ch, errno))
         }
+    }
+}
+
+/// `schedule_kill_channel` (uvm_gpu_non_replayable_faults.c:572-603) for table entry `i`: nothing when a kill was
+/// queued in the entry's life already (`kill_channel.scheduled`, :583-586), else the packet handed to the kill queue
+/// and the entry marked once it is queued.
+fn schedule_kill(
+    io: &mut impl NrIo,
+    table: &mut InstanceTable,
+    i: usize,
+    ch: &NrChannel,
+    w: &[u32; 8],
+) {
+    if table.killed(i) {
+        return;
+    }
+    if io.kill(ch, w) {
+        table.set_killed(i);
+    }
+}
+
+// ---- the kill queue (schedule_kill_channel / kill_channel_delayed, uvm_gpu_non_replayable_faults.c:549-603) ----
+
+/// The fatal non-replayable faults queued for the kill work at most (stock queues one work item per channel, without
+/// bound; the instance table's `killed` flag keeps it to one per channel here too).
+pub const KILL_QUEUE: usize = 8;
+
+/// One queued kill: the channel's identity ([`NrChannel`]) and the packet RM gets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kill {
+    pub token: u64,
+    pub aperture: Aperture,
+    pub inst_ptr: u64,
+    pub chid: u32,
+    pub packet: [u32; 8],
+}
+
+/// The fatal non-replayable faults waiting for the kill work (stock: each channel's `kill_channel_q_item` on the
+/// GPU's `kill_channel_q`). Stock retains the channel while its kill is queued (`uvm_user_channel_retain`, :594), so
+/// RM's instance block cannot be reused before the report, and reports only while the channel is still attached to
+/// its VA space (`kill_channel_delayed`, :555). Without a retainer here, a kill is dropped instead once its channel
+/// leaves the instance table ([`KillQueue::purge`]), and checked again when the kill work takes it
+/// ([`KillQueue::pop_valid`]). Valid all-zero.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KillQueue {
+    pub items: [Kill; KILL_QUEUE],
+    pub len: u32,
+    /// Kills not queued because the queue was full (since the kill work last took one).
+    pub dropped: u32,
+    /// Kills dropped because their channel left the table or RM no longer has it.
+    pub stale: u64,
+}
+
+impl KillQueue {
+    pub const EMPTY: Self = Self {
+        items: [Kill {
+            token: 0,
+            aperture: Aperture::Vid,
+            inst_ptr: 0,
+            chid: 0,
+            packet: [0; 8],
+        }; KILL_QUEUE],
+        len: 0,
+        dropped: 0,
+        stale: 0,
+    };
+
+    pub fn len(&self) -> usize {
+        (self.len as usize).min(KILL_QUEUE)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// `schedule_kill_channel` for `ch`: queued unless a kill of the same channel (token and instance block) is
+    /// queued already (then nothing changes, and true: it is queued). False: the queue is full (counted in
+    /// `dropped`).
+    pub fn push(&mut self, ch: &NrChannel, packet: &[u32; 8]) -> bool {
+        let n = self.len();
+        if self.items[..n]
+            .iter()
+            .any(|k| k.token == ch.token && k.aperture == ch.aperture && k.inst_ptr == ch.inst_ptr)
+        {
+            return true;
+        }
+        if n >= KILL_QUEUE {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        }
+        self.items[n] = Kill {
+            token: ch.token,
+            aperture: ch.aperture,
+            inst_ptr: ch.inst_ptr,
+            chid: ch.chid,
+            packet: *packet,
+        };
+        self.len = (n + 1) as u32;
+        true
+    }
+
+    /// The queued kills whose channel is no longer in `table` with the instance block and ChID it had are dropped (a
+    /// channel released, its VA space destroyed, freed by RM, or its instance block entered again by another
+    /// channel); how many.
+    pub fn purge(&mut self, table: &InstanceTable) -> u32 {
+        let mut n = self.len();
+        let mut gone = 0;
+        let mut i = 0;
+        while i < n {
+            let k = self.items[i];
+            if table.holds(k.token, k.aperture, k.inst_ptr, k.chid) {
+                i += 1;
+            } else {
+                self.items[i] = self.items[n - 1];
+                n -= 1;
+                gone += 1;
+            }
+        }
+        self.len = n as u32;
+        self.stale = self.stale.saturating_add(u64::from(gone));
+        gone
+    }
+
+    /// The kill work's next report (the last queued first): a kill whose channel is still in `table` with the
+    /// instance block and ChID it had and that `alive` (RM still has that channel) accepts; the others are dropped
+    /// and counted on the way (`kill_channel_delayed` reports only while `user_channel->gpu_va_space` is set, :555).
+    pub fn pop_valid(
+        &mut self,
+        table: &InstanceTable,
+        mut alive: impl FnMut(&Kill) -> bool,
+    ) -> Option<Kill> {
+        while !self.is_empty() {
+            let n = self.len() - 1;
+            let k = self.items[n];
+            self.len = n as u32;
+            if table.holds(k.token, k.aperture, k.inst_ptr, k.chid) && alive(&k) {
+                return Some(k);
+            }
+            self.stale = self.stale.saturating_add(1);
+        }
+        None
     }
 }
 

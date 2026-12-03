@@ -13,7 +13,8 @@
 //!   non-replayable client shadow buffer is registered too ([`nr_register`], REGISTER_CLIENT_SHADOW_FAULT_BUFFER
 //!   0x20800a9d) and polled in the same pass ([`nr_pass`]): a CE or PBDMA fault in a managed block is serviced the same
 //!   way and its channel cleared through its CHRAM register and the runlist doorbell (lock-free BAR0); a fatal one is
-//!   handed to RM from the kill work ([`kill_pending`], REPORT_NON_REPLAYABLE_FAULT). The debug hook
+//!   handed to RM from the kill work ([`kill_pending`], REPORT_NON_REPLAYABLE_FAULT), once per channel and only while
+//!   the channel is still entered and RM still has it; one whose VA space is being destroyed is ignored. The debug hook
 //!   `uvm_r620_test_revoke=1` makes UVM_MIGRATE to the CPU clear the GPU's PTEs ([`test_revoke_active`]).
 //!
 //! The probe (`nv_rs_core::uvm::r620_faults::probe`) sends what stock CPU-RM sends on GSP-RM's internal client and
@@ -50,6 +51,10 @@
 //!   is gone for good (`uvm_deferred_free_object_channel`, uvm_va_space.c:2043-2066); a VA space whose tree goes with
 //!   channels still entered drops them and flushes first (stock's order at a GPU VA space's teardown: stop the
 //!   channels, flush their faults, UNSET_PAGE_DIRECTORY, destroy the tree; `va_space::remove_gpu_va_space` keeps it).
+//!   Mode 3 drains the non-replayable queue at every release too (all engines, uvm_va_space.c:2049-2054). A channel
+//!   RM frees while it is still entered ([`rm_freed`]: no retainer here, and a process's RM file often closes before
+//!   its UVM file) leaves the table at once, with its queued kills; the flush it owes runs before the next channel is
+//!   entered.
 //! - Unregistration: at the GPU's last UVM release ([`before_channel_destroy`], [`last_release`]: the poller stopped
 //!   before the UVM channel goes, prefetch faults enabled again, UNREGISTER 0x20800a9c with no parameters after, as
 //!   stock's `remove_gpu` -> `deinit_parent_gpu` -> the fault buffer's deinit, uvm_gpu.c:2886-2900, 1805-1814,
@@ -449,19 +454,25 @@ struct Faults {
     noted_serviced: u32,
     /// The non-replayable client shadow buffer.
     nr: Nr,
-    /// Fatal non-replayable faults for the kill work (`schedule_kill_channel`): their packets and ChIDs.
-    kills: [[u32; 8]; KILL_QUEUE],
-    kill_chid: [u32; KILL_QUEUE],
-    nkills: u32,
-    kills_dropped: u32,
+    /// Fatal non-replayable faults for the kill work (`schedule_kill_channel`): each with its channel's identity (the
+    /// instance table's token, the instance block, the ChID), so that a kill whose channel left the table or that RM
+    /// freed is never reported ([`kill_pending`]).
+    kq: nr::KillQueue,
+    /// Kills the kill work dropped as stale and noted (rate limit).
+    noted_stale: u32,
+    /// Channels RM freed while still in the instance table (their instance blocks free for reuse before UVM released
+    /// them), and how many of those were noted; the buffers' flush that stock does at a channel's deferred free
+    /// (uvm_va_space.c:2049-2061) is then owed before the next channel enters the table ([`rm_freed`],
+    /// [`channel_entered`]): the non-replayable one always, the replayable one when one of them ran on GR.
+    rm_freed: u64,
+    noted_rm_freed: u32,
+    flush_owed: bool,
+    gr_flush_owed: bool,
     /// The runlists' PRI bases from the device info table (table order), for the CHRAM clear.
     bases: [nr::RunlistBases; MAX_BASES],
     nbases: u32,
 }
 
-/// The fatal non-replayable faults queued for the kill work at most (stock queues one kill per channel,
-/// `kill_channel.scheduled`, uvm_gpu_non_replayable_faults.c:542-543; here one per ChID while queued).
-const KILL_QUEUE: usize = 8;
 const MAX_BASES: usize = 32;
 
 /// Mode 3's non-replayable client shadow buffer (kern_gmmu.c:1491-1676, 1713-1856): the queue header's page and the
@@ -531,10 +542,12 @@ static mut FAULTS: Faults = Faults {
     kept: 0,
     noted_serviced: 0,
     nr: NR_EMPTY,
-    kills: [[0; 8]; KILL_QUEUE],
-    kill_chid: [0; KILL_QUEUE],
-    nkills: 0,
-    kills_dropped: 0,
+    kq: nr::KillQueue::EMPTY,
+    noted_stale: 0,
+    rm_freed: 0,
+    noted_rm_freed: 0,
+    flush_owed: false,
+    gr_flush_owed: false,
     bases: [NO_BASES; MAX_BASES],
     nbases: 0,
 };
@@ -861,7 +874,7 @@ pub(crate) fn poll() -> u32 {
     // mode 3: the non-replayable client shadow buffer after the replayable one (stock services them in separate bottom
     // halves of the same interrupt, uvm_gpu_isr.c:86-200; here one poller and one service mutex)
     let popped = if f.nr.registered && !f.nr.owed && !f.lost {
-        nr_pass(f, table.entries())
+        nr_pass(f)
     } else {
         0
     };
@@ -887,10 +900,7 @@ struct NrHw<'a> {
     cpu: *mut u32,
     capacity: u32,
     bases: &'a [nr::RunlistBases],
-    kills: &'a mut [[u32; 8]; KILL_QUEUE],
-    kill_chid: &'a mut [u32; KILL_QUEUE],
-    nkills: &'a mut u32,
-    kills_dropped: &'a mut u32,
+    kq: &'a mut nr::KillQueue,
 }
 
 impl nr::QueueMem for NrHw<'_> {
@@ -966,27 +976,27 @@ impl nr::NrIo for NrHw<'_> {
         Ok(())
     }
 
-    fn kill(&mut self, ch: &nr::NrChannel, packet: &[u32; 8]) {
-        let n = (*self.nkills as usize).min(KILL_QUEUE);
-        if self.kill_chid[..n].contains(&ch.chid) {
-            return;
+    /// `schedule_kill_channel` (uvm_gpu_non_replayable_faults.c:572-603): the packet queued with its channel's
+    /// identity ([`nr::KillQueue::push`]) and the kill work scheduled.
+    fn kill(&mut self, ch: &nr::NrChannel, packet: &[u32; 8]) -> bool {
+        if !self.kq.push(ch, packet) {
+            return false;
         }
-        if n >= KILL_QUEUE {
-            *self.kills_dropped = self.kills_dropped.saturating_add(1);
-            return;
-        }
-        self.kills[n] = *packet;
-        self.kill_chid[n] = ch.chid;
-        *self.nkills = (n + 1) as u32;
         unsafe { nv_rs_uvm_r620_kill_schedule() };
+        true
     }
 }
 
 /// Mode 3: one pass over the non-replayable client shadow buffer (`uvm_parent_gpu_service_non_replayable_fault_buffer`,
 /// uvm_gpu_non_replayable_faults.c:858-893), under the fault service mutex: every queued packet popped and serviced
-/// (`r620_nonreplay::service_one`), at most [`NR_PER_PASS`]; a failed invalidate stops servicing (`lost`). How many
-/// were popped.
-fn nr_pass(f: &mut Faults, table: &[InstanceEntry]) -> u32 {
+/// (`r620_nonreplay::service_one`, against the instance table, whose kill flags it sets), at most [`NR_PER_PASS`]; a
+/// failed invalidate stops servicing (`lost`). How many were popped.
+fn nr_pass(f: &mut Faults) -> u32 {
+    if f.table.is_null() {
+        return 0;
+    }
+    // the table is on the heap, apart from `f` (kept for the module's life once allocated); the service mutex is held
+    let table = unsafe { &mut *f.table };
     let ctx = f.st.ctx;
     let (pci, nbases) = (f.pci, (f.nbases as usize).min(MAX_BASES));
     let mut io = NrHw {
@@ -996,10 +1006,7 @@ fn nr_pass(f: &mut Faults, table: &[InstanceEntry]) -> u32 {
         cpu: f.nr.cpu,
         capacity: f.nr.geo.capacity,
         bases: &f.bases[..nbases],
-        kills: &mut f.kills,
-        kill_chid: &mut f.kill_chid,
-        nkills: &mut f.nkills,
-        kills_dropped: &mut f.kills_dropped,
+        kq: &mut f.kq,
     };
     let cap = f.nr.geo.capacity;
     let mut popped = 0u32;
@@ -1037,10 +1044,11 @@ fn nr_pass(f: &mut Faults, table: &[InstanceEntry]) -> u32 {
             }
             nr::NrOutcome::Ignored(how) => {
                 f.nr.ignored = f.nr.ignored.saturating_add(1);
+                // 3: the channel's VA space is being destroyed (`Serviced::Gone`, stock's exit_no_channel)
                 let why = match how {
                     rf::Lookup::UnknownInstance => 1,
                     rf::Lookup::NoSubcontextVaSpace => 2,
-                    rf::Lookup::VaSpace(_) => 0,
+                    rf::Lookup::VaSpace(_) => 3,
                 };
                 (3, u32::MAX, why)
             }
@@ -1057,7 +1065,7 @@ fn nr_pass(f: &mut Faults, table: &[InstanceEntry]) -> u32 {
             f.nr.noted += 1;
             ga10x_gsp::note(
                 pci,
-                b"R620 faults: non-replayable (1 serviced, cleared | 2 killed | 3 ignored | 4 clear failed, killed | 5 invalidate failed, | ChID << 8, instance | aperture << 62, address, source for 1-2 | 1 unknown instance, 2 no subcontext VA space for 3 | clear error for 4 | errno for 5)\0",
+                b"R620 faults: non-replayable (1 serviced, cleared | 2 killed | 3 ignored | 4 clear failed, killed | 5 invalidate failed, | ChID << 8, instance | aperture << 62, address, source for 1-2 | 1 unknown instance, 2 no subcontext VA space, 3 VA space being destroyed for 3 | clear error for 4 | errno for 5)\0",
                 kind | u64::from(chid) << 8,
                 fault.inst_ptr | (fault.inst_aperture as u64) << 62,
                 fault.fault_address,
@@ -1080,6 +1088,35 @@ fn nr_pass(f: &mut Faults, table: &[InstanceEntry]) -> u32 {
         );
     }
     popped
+}
+
+/// `uvm_parent_gpu_non_replayable_buffer_flush` (uvm_gpu_non_replayable_faults.c:177-203) under the service mutex the
+/// caller holds, after channels left the instance table (a channel's release, a VA space's teardown, RM's free of a
+/// channel or its client): every packet queued now is popped and serviced as the poller would, so a released channel's
+/// packets come back ignored (unknown instance) before its instance block can be reused and the next channel there
+/// blamed for them (uvm_va_space.c:2049-2054: "All channels can generate non-replayable faults, so all must flush").
+/// Bounded: the passes that cover a full queue, plus one. Nothing when the shadow buffer is not registered, owed, or
+/// servicing stopped (`lost`).
+fn nr_drain_locked(f: &mut Faults) {
+    if !f.nr.registered || f.nr.owed || f.lost {
+        return;
+    }
+    let passes = f.nr.geo.capacity.div_ceil(NR_PER_PASS).saturating_add(1);
+    for _ in 0..passes {
+        if f.lost || nr_pass(f) == 0 {
+            break;
+        }
+    }
+}
+
+/// The queued kills whose channel left the instance table are dropped (under the service mutex the caller holds;
+/// [`nr::KillQueue::purge`]).
+fn purge_kills_locked(f: &mut Faults) {
+    if f.table.is_null() || f.kq.is_empty() {
+        return;
+    }
+    let table = unsafe { &*f.table };
+    f.kq.purge(table);
 }
 
 /// The registration's buffer for `r620_service::register` / `unregister`: OS pages, CPU-cached (`kchan::MEMORY_CACHED`,
@@ -1181,7 +1218,9 @@ fn clear_registration(f: &mut Faults) {
     f.lost = false;
     // a registration from an earlier session forgotten with its non-replayable buffer: those pages are kept too
     f.nr = NR_EMPTY;
-    f.nkills = 0;
+    f.kq.clear();
+    f.flush_owed = false;
+    f.gr_flush_owed = false;
     f.layer = ptr::null_mut();
     f.token = 0;
     f.cpu = ptr::null_mut();
@@ -1294,7 +1333,11 @@ fn register_if_ready(g: &mut Ga10xGpu) {
         f.noted_passes = 0;
         f.noted_errors = 0;
         f.noted_serviced = 0;
-        f.nkills = 0;
+        f.kq.clear();
+        f.noted_stale = 0;
+        f.noted_rm_freed = 0;
+        f.flush_owed = false;
+        f.gr_flush_owed = false;
         unsafe { (*f.table).clear() };
         let lock = ServiceLock::taken();
         let mut hw = Hw::of(f);
@@ -1609,8 +1652,9 @@ fn register_failed(g: &mut Ga10xGpu, e: RegisterFail, kept: u64) {
 }
 
 /// UVM_REGISTER_CHANNEL retained the R620 channel `info` in the GPU VA space whose tree is rooted at `pdb`
-/// (`KernelUvmBackend::retain_channel_into`; the RM API node's lock and the UVM lock held): with the buffer
-/// registered, it enters the instance table (`uvm_parent_gpu_add_user_channel`, uvm_user_channel.c:684).
+/// (`KernelUvmBackend::retain_channel_into`; the RM API node's lock and the UVM lock held, neither `managed_sem` nor a
+/// block mutex): with the buffer registered, it enters the instance table (`uvm_parent_gpu_add_user_channel`,
+/// uvm_user_channel.c:684), after the flush an RM free left owed ([`rm_freed`]); kills of an entry it replaces go.
 pub(crate) fn channel_entered(pdb: u64, info: &ChannelInfo) {
     if !registers() || !info.instance.valid || pdb == 0 {
         return;
@@ -1637,7 +1681,13 @@ pub(crate) fn channel_entered(pdb: u64, info: &ChannelInfo) {
         va_space: pdb,
         chid: i.chid,
     };
-    if !unsafe { (*f.table).insert(info.token, e, i.gr) } {
+    // channels RM freed before UVM released them left the table without the flush stock does at a channel's deferred
+    // free: it runs now, before a new channel (perhaps on one of their instance blocks) can be blamed for their packets
+    flush_owed_locked(f);
+    let entered = unsafe { (*f.table).insert(info.token, e, i.gr) };
+    // an entry replaced for the same instance block (a channel that went without its release): its kills go
+    purge_kills_locked(f);
+    if !entered {
         ga10x_gsp::error(
             f.pci,
             b"R620 faults: instance table full, the channel's faults find no VA space (entries, ChID, 0, 0)\0",
@@ -1650,9 +1700,11 @@ pub(crate) fn channel_entered(pdb: u64, info: &ChannelInfo) {
 }
 
 /// The deferred channel free of the channel `token` (`KernelUvmBackend::release_channel`; the RM API node's lock and
-/// the UVM lock held): its entry leaves the table and, for a GR channel, the buffer is flushed with a replay START
-/// (`uvm_deferred_free_object_channel`, uvm_va_space.c:2043-2066), so no later fault packet of a reused instance pointer
-/// is attributed to it. Pushes only, no RPC.
+/// the UVM lock held; neither `managed_sem` nor a block mutex): its entry leaves the table and its queued kills go;
+/// then `uvm_deferred_free_object_channel` (uvm_va_space.c:2043-2066): the non-replayable queue is drained for every
+/// channel, whatever its engine ("All channels can generate non-replayable faults, so all must flush", :2049-2054;
+/// [`nr_drain_locked`]), and for a GR channel the replayable buffer is flushed with a replay START (:2056-2061), so no
+/// later fault packet of a reused instance pointer is attributed to it. Pushes only, no RPC.
 pub(crate) fn channel_released(token: u64) {
     if !registers() {
         return;
@@ -1662,18 +1714,27 @@ pub(crate) fn channel_released(token: u64) {
     if f.table.is_null() {
         return;
     }
-    let Some((_, gr)) = (unsafe { (*f.table).remove(token) }) else {
+    let gr = unsafe { (*f.table).remove(token) }.is_some_and(|(_, gr)| gr);
+    purge_kills_locked(f);
+    if !f.registered || f.owed || f.lost {
         return;
-    };
-    if gr && f.registered && !f.owed && !f.lost {
+    }
+    // the non-replayable queue first, then the replayable buffer, in stock's order (uvm_va_space.c:2052-2061); a flush
+    // that RM's free of other channels left owed is covered by this one
+    nr_drain_locked(f);
+    if (gr || f.gr_flush_owed) && !f.lost {
         flush_locked(f);
     }
+    f.flush_owed = false;
+    f.gr_flush_owed = false;
 }
 
-/// The GPU VA space whose tree is rooted at `pdb` is destroyed (`KernelUvmBackend::destroy_gpu_va_space`, before its
-/// UNSET_PAGE_DIRECTORY; the RM API node's lock and the UVM lock held). Its channels were released already
-/// (`remove_gpu_va_space`: stop, detach, release); any still entered leave now and the buffer is flushed before the
-/// tree can go, as stock flushes a VA space's channels' faults before its UNSET.
+/// The GPU VA space whose tree is rooted at `pdb` is destroyed (`KernelUvmBackend::destroy_gpu_va_space`, after the tree
+/// was detached, before its UNSET_PAGE_DIRECTORY; the RM API node's lock and the UVM lock held, `managed_sem` not).
+/// Its channels were released already (`remove_gpu_va_space`: stop, detach, release); any still entered leave now with
+/// their queued kills, and the buffers are flushed before the tree can go (the non-replayable queue drained, then the
+/// replayable buffer, as at a channel's release, uvm_va_space.c:2049-2061), as stock flushes a VA space's channels'
+/// faults before its UNSET.
 pub(crate) fn tree_destroyed(pdb: u64) {
     if !registers() || pdb == 0 {
         return;
@@ -1684,18 +1745,89 @@ pub(crate) fn tree_destroyed(pdb: u64) {
         return;
     }
     let n = unsafe { (*f.table).remove_pdb(pdb) };
+    purge_kills_locked(f);
     if n == 0 || !f.registered || f.owed || f.lost {
         return;
     }
     ga10x_gsp::note(
         f.pci,
-        b"R620 faults: channels still entered when their VA space's tree goes, the buffer is flushed first (PDB, channels, 0, 0)\0",
+        b"R620 faults: channels still entered when their VA space's tree goes, the buffers are flushed first (PDB, channels, 0, 0)\0",
         pdb,
         u64::from(n),
         0,
         0,
     );
-    flush_locked(f);
+    nr_drain_locked(f);
+    if !f.lost {
+        flush_locked(f);
+    }
+    f.flush_owed = false;
+    f.gr_flush_owed = false;
+}
+
+/// How many RM frees of channels still in the instance table a registration notes.
+const NOTED_RM_FREED: u32 = 8;
+
+/// GSP-RM confirmed the free of the R620 GPU `gpu_id`'s channel `client`/`object` (`object` given), or of the client
+/// `client` with its channels (`ga10x_objects::obj_free` / `client_free`, the RM API node's lock held, nothing of the UVM
+/// node): channels UVM still has in the instance table leave it with their queued kills, since their instance blocks
+/// and ChIDs can now be handed to the next channel. Stock cannot get here: UVM retains each registered channel
+/// (`nvUvmInterfaceRetainChannel`, uvm_user_channel.c:141; released at its deferred free, :891), so RM keeps the
+/// instance block until UVM has flushed the buffers (uvm_va_space.c:2049-2061); this driver has no retainer, and a
+/// process's RM file often closes before its UVM file. The flush owed by that release runs before the next channel is
+/// entered ([`channel_entered`]) or at the next release, under the UVM lock; nothing is pushed from here (the caller
+/// holds the GPU's layer). Modes 2 and 3 only.
+pub(crate) fn rm_freed(gpu_id: u32, client: u32, object: Option<u32>) {
+    if !registers() {
+        return;
+    }
+    let svc = Svc::lock();
+    let f = svc.faults();
+    if f.table.is_null() || !f.registered || f.owed || f.gpu_id != gpu_id {
+        return;
+    }
+    let (n, gr) = match object {
+        Some(o) => {
+            let token = (u64::from(client) << 32) | u64::from(o);
+            match unsafe { (*f.table).remove(token) } {
+                Some((_, gr)) => (1, gr),
+                None => (0, false),
+            }
+        }
+        None => unsafe { (*f.table).remove_client(client) },
+    };
+    if n == 0 {
+        return;
+    }
+    purge_kills_locked(f);
+    f.rm_freed = f.rm_freed.saturating_add(u64::from(n));
+    f.flush_owed = true;
+    f.gr_flush_owed |= gr;
+    if f.noted_rm_freed < NOTED_RM_FREED {
+        f.noted_rm_freed += 1;
+        ga10x_gsp::note(
+            f.pci,
+            b"R620 faults: RM freed channels still in the instance table, they leave it; the buffers are flushed before the next channel enters (client, object or ffffffff for the client, channels | GR << 32, since the registration)\0",
+            u64::from(client),
+            object.map_or(u64::from(u32::MAX), u64::from),
+            u64::from(n) | u64::from(gr) << 32,
+            f.rm_freed,
+        );
+    }
+}
+
+/// The flush [`rm_freed`] left owed, under the service mutex the caller holds (a UVM ioctl's, with the RM API node's
+/// lock and the UVM lock): the non-replayable queue drained, the replayable buffer flushed when a GR channel went.
+fn flush_owed_locked(f: &mut Faults) {
+    if !f.flush_owed || !f.registered || f.owed || f.lost {
+        return;
+    }
+    nr_drain_locked(f);
+    if f.gr_flush_owed && !f.lost {
+        flush_locked(f);
+    }
+    f.flush_owed = false;
+    f.gr_flush_owed = false;
 }
 
 /// `uvm_gpu_replayable_buffer_flush` under the service mutex the caller holds.
@@ -1864,14 +1996,14 @@ pub(crate) fn session_end(g: &mut Ga10xGpu) {
         f.nr.owed = true;
     }
     // the kill work finds nothing more (the channels go with the session)
-    f.nkills = 0;
+    f.kq.clear();
     note_stats(f.pci, &f.st.stats, left);
 }
 
 /// The non-replayable buffer's state taken out of `f` (under the service mutex) when it is registered; the kill queue
 /// emptied (its channels go with the GPU's last release or the session).
 fn take_nr(f: &mut Faults) -> Option<Nr> {
-    f.nkills = 0;
+    f.kq.clear();
     if !f.nr.registered {
         return None;
     }
@@ -1935,16 +2067,25 @@ pub(crate) fn teardown(g: &mut Ga10xGpu, mut control: impl FnMut(u32, &mut [u8])
     unregistered(g.pci, r, pages, 1);
 }
 
+/// How many kills dropped as stale a registration notes.
+const NOTED_STALE: u32 = 16;
+
 /// The kill work (`nv_rs_uvm_r620_kill_work`, uvm_node.c, the RM API node lock held and nothing of the UVM node), stock's
-/// `kill_channel_delayed` (uvm_gpu_non_replayable_faults.c:546-560): each queued fatal non-replayable fault reported
+/// `kill_channel_delayed` (uvm_gpu_non_replayable_faults.c:549-565): each queued fatal non-replayable fault reported
 /// to RM with `NV2080_CTRL_CMD_GPU_REPORT_NON_REPLAYABLE_FAULT` (ROUTE_TO_PHYSICAL: GSP-RM's
-/// `kgmmuHandleNonReplayableFaultPacket` RCs the channel) on GSP-RM's internal client and subdevice. The packets are
-/// taken under the fault service mutex, the controls sent without it.
+/// `kgmmuHandleNonReplayableFaultPacket` RCs the channel the packet's instance pointer names) on GSP-RM's internal
+/// client and subdevice. Stock reports only while the channel is attached to its VA space (`user_channel->gpu_va_space`,
+/// :555) and retains it while the kill is queued (:594), so the instance pointer still names it. Here each packet is
+/// taken under the fault service mutex only when its channel is still in the instance table with the instance block and
+/// ChID it had ([`nr::KillQueue::pop_valid`]) and RM still has that channel (`ga10x_objects::channel_alive_620`); any
+/// other is dropped and counted. The control is sent without the service mutex, but with the RM API node lock held
+/// from the check to the reply: no RM free, channel release, VA space teardown or channel registration (each holds
+/// that lock) can change the answer before GSP-RM has the report.
 pub(crate) fn kill_pending() {
     let gpu_id = {
         let svc = Svc::lock();
         let f = svc.faults();
-        if f.nkills == 0 {
+        if f.kq.is_empty() {
             return;
         }
         f.gpu_id
@@ -1954,17 +2095,39 @@ pub(crate) fn kill_pending() {
     };
     let (client, subdevice, pci) = (g.mem.info.client, g.mem.info.subdevice, g.pci);
     loop {
-        // one packet at a time, taken under the service mutex (the last queued first)
+        // one packet at a time, taken under the service mutex (the last queued first), checked against the instance
+        // table and RM's channels
         let Some((w, dropped)) = ({
             let svc = Svc::lock();
             let f = svc.faults();
-            let n = (f.nkills as usize).min(KILL_QUEUE);
-            if n == 0 {
+            if f.table.is_null() || f.kq.is_empty() {
                 None
             } else {
-                f.nkills = (n - 1) as u32;
-                let dropped = core::mem::replace(&mut f.kills_dropped, 0);
-                Some((core::hint::black_box(f.kills[n - 1]), dropped))
+                let table = unsafe { &*f.table };
+                let before = f.kq.stale;
+                let k = f.kq.pop_valid(table, |k| {
+                    k.aperture == Aperture::Vid
+                        && crate::ga10x_objects::channel_alive_620(
+                            g,
+                            (k.token >> 32) as u32,
+                            k.token as u32,
+                            k.inst_ptr,
+                            k.chid,
+                        )
+                });
+                let stale = f.kq.stale.saturating_sub(before);
+                if stale > 0 && f.noted_stale < NOTED_STALE {
+                    f.noted_stale += 1;
+                    ga10x_gsp::note(
+                        pci,
+                        b"R620 faults: queued non-replayable kills dropped, their channel left the instance table or RM freed it (dropped now, dropped since the registration, 0, 0)\0",
+                        stale,
+                        f.kq.stale,
+                        0,
+                        0,
+                    );
+                }
+                k.map(|k| (k.packet, core::mem::replace(&mut f.kq.dropped, 0)))
             }
         }) else {
             break;

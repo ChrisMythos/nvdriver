@@ -137,7 +137,8 @@ pub const PATHS: &[Path] = &[
         ],
     },
     Path {
-        name: "kill work (nv_rs_uvm_r620_kill_work: REPORT_NON_REPLAYABLE_FAULT for a fatal non-replayable fault)",
+        name: "kill work (nv_rs_uvm_r620_kill_work: REPORT_NON_REPLAYABLE_FAULT for a fatal non-replayable fault, the \
+               channel checked in the instance table and RM's channel records under the service mutex first)",
         servicer: false,
         steps: &[
             Take(RmapiNode),
@@ -249,7 +250,19 @@ pub const PATHS: &[Path] = &[
             Take(Pt),
             Drop(Pt),
             Drop(ManagedWrite),
+            // tree_destroyed: the channels leave the table, the non-replayable queue is drained (another VA space's
+            // fault serviced as the poller would: managed_sem read, block, pt_lock, the MAP invalidate), then the
+            // replayable flush (uvm_va_space.c:2049-2061)
             Take(FaultService),
+            Take(ManagedRead),
+            Take(Pt),
+            Drop(Pt),
+            Take(Block),
+            Take(Pt),
+            Drop(Pt),
+            Push,
+            Drop(Block),
+            Drop(ManagedRead),
             Push,
             Drop(FaultService),
             Rpc,
@@ -307,7 +320,9 @@ pub const PATHS: &[Path] = &[
         ],
     },
     Path {
-        name: "UVM_REGISTER_CHANNEL / channel release (the instance table, a GR channel's buffer flush)",
+        name: "UVM_REGISTER_CHANNEL / channel release (the instance table; every channel's release drains the \
+               non-replayable queue, a GR channel's also flushes the replayable buffer, uvm_va_space.c:2049-2061; a \
+               registration runs the flush an RM free left owed first)",
         servicer: false,
         steps: &[
             Take(RmapiNode),
@@ -315,9 +330,34 @@ pub const PATHS: &[Path] = &[
             Take(Pt),
             Drop(Pt),
             Take(FaultService),
+            // the non-replayable drain (`nr_pass` until empty): what the poller's non-replayable pass takes
+            Take(ManagedRead),
+            Take(Pt),
+            Drop(Pt),
+            Take(Block),
+            Take(Pt),
+            Drop(Pt),
+            Push,
+            Drop(Block),
+            Drop(ManagedRead),
+            // the GR channel's replayable flush (a replay START pushed)
             Push,
             Drop(FaultService),
             Drop(Uvm),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "RM free of a channel or of its client (gsp_route / r620_freed -> ga10x_objects::obj_free / client_free \
+               -> uvm_r620::rm_freed: the table entry and its kills go; the flush is left owed to the next \
+               UVM_REGISTER_CHANNEL or channel release)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            // GSP-RM's free, confirmed before the kernel-side state goes
+            Rpc,
+            Take(FaultService),
+            Drop(FaultService),
             Drop(RmapiNode),
         ],
     },

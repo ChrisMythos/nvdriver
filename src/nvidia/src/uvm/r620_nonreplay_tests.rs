@@ -1,12 +1,15 @@
 //! Tests of `r620_nonreplay` (managed plan S4a): the client shadow fault buffer's layout and queue against vectors the
 //! stock code produced (`tools/gen_uvm_nr_queue_vectors.py`: the 620.73.04 `Queue`, `circularQueue*NonManaged_IMPL`,
 //! the REGISTER / UNREGISTER parameter types and the CHRAM fields, compiled and run), the geometry, and the service of
-//! one fault against a model of the driver.
+//! one fault against a model of the driver, and the kill queue against the instance table (managed S4a fix 1: a
+//! VA space torn down mid-pass is ignored, a kill is sent once per channel and never for a channel that left the
+//! table or that RM freed).
 extern crate std;
 
 use super::r620_faults::{Aperture, DecodeCtx, EngineType, Fault, InstanceEntry, Lookup};
 use super::r620_nonreplay::*;
-use super::r620_service::Serviced;
+use super::r620_service::{InstanceTable, Serviced};
+use std::boxed::Box;
 use std::vec;
 use std::vec::Vec;
 
@@ -260,22 +263,34 @@ enum Ev {
     Kill(u32),
 }
 
+/// What the driver's block service answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Block {
+    Managed,
+    NotManaged,
+    /// The faulting VA space's tree is detached or gone (`uvm_managed::service_fault` answers `Gone`).
+    Gone,
+}
+
+/// The driver: its block service, the CHRAM clear, and the kill queue the kernel keeps (`uvm_r620::NrHw`).
 struct Driver {
-    managed: bool,
+    block: Block,
     clear_ok: bool,
     fail: bool,
     log: Vec<Ev>,
+    kq: KillQueue,
 }
 
 impl NrIo for Driver {
     fn service_fault(&mut self, pdb: u64, f: &Fault) -> Serviced {
         self.log.push(Ev::Service(pdb, f.fault_address));
         if self.fail {
-            Serviced::Failed(-110)
-        } else if self.managed {
-            Serviced::Mapped
-        } else {
-            Serviced::NotManaged
+            return Serviced::Failed(-110);
+        }
+        match self.block {
+            Block::Managed => Serviced::Mapped,
+            Block::NotManaged => Serviced::NotManaged,
+            Block::Gone => Serviced::Gone,
         }
     }
     fn clear_faulted(&mut self, ch: &NrChannel, engine: EngineType) -> Result<(), ClearError> {
@@ -286,32 +301,49 @@ impl NrIo for Driver {
             Err(ClearError::NotFaulted)
         }
     }
-    fn kill(&mut self, ch: &NrChannel, _packet: &[u32; 8]) {
+    fn kill(&mut self, ch: &NrChannel, packet: &[u32; 8]) -> bool {
         self.log.push(Ev::Kill(ch.chid));
+        self.kq.push(ch, packet)
     }
 }
 
-fn table() -> Vec<InstanceEntry> {
-    vec![InstanceEntry {
+/// The RM client of the channel `TOKEN` (tokens are `client << 32 | object`).
+const CLIENT: u32 = 0xc1d0_0004;
+const TOKEN: u64 = (CLIENT as u64) << 32 | 0x5c00_0010;
+
+fn entry(inst: u64, runlist: u32, chid: u32) -> InstanceEntry {
+    InstanceEntry {
         aperture: Aperture::Vid,
-        inst_ptr: INST,
-        runlist: 2,
+        inst_ptr: inst,
+        runlist,
         tsg_id: 1,
         in_subctx: true,
         subctx_id: 0,
         tsg_max_subctx: 64,
         smc_ve_id_offset: 0,
         va_space: PDB,
-        chid: 9,
-    }]
+        chid,
+    }
+}
+
+/// One channel entered: ChID 9 on runlist 2, its instance block at `INST`, VA space `PDB`.
+fn table() -> Box<InstanceTable> {
+    let mut t = Box::<InstanceTable>::default();
+    assert!(t.insert(TOKEN, entry(INST, 2, 9), false));
+    t
 }
 
 fn driver(managed: bool) -> Driver {
     Driver {
-        managed,
+        block: if managed {
+            Block::Managed
+        } else {
+            Block::NotManaged
+        },
         clear_ok: true,
         fail: false,
         log: Vec::new(),
+        kq: KillQueue::EMPTY,
     }
 }
 
@@ -320,7 +352,7 @@ fn a_managed_ce_fault_is_serviced_then_its_channel_cleared() {
     let mut d = driver(true);
     let (f, out) = service_one(
         &mut d,
-        &table(),
+        &mut table(),
         &CTX,
         &ce_packet(INST, 0x7f00_0020_1000, 2, 1, 0x20),
     );
@@ -330,6 +362,9 @@ fn a_managed_ce_fault_is_serviced_then_its_channel_cleared() {
         chid: 9,
         runlist: 2,
         pdb: PDB,
+        token: TOKEN,
+        aperture: Aperture::Vid,
+        inst_ptr: INST,
     };
     assert_eq!(out, NrOutcome::Serviced(ch));
     assert_eq!(
@@ -339,12 +374,18 @@ fn a_managed_ce_fault_is_serviced_then_its_channel_cleared() {
             Ev::Clear(9, EngineType::Ce)
         ]
     );
+    assert!(d.kq.is_empty());
 }
 
 #[test]
 fn a_host_fault_clears_the_pbdma_bit() {
     let mut d = driver(true);
-    let (_, out) = service_one(&mut d, &table(), &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x06));
+    let (_, out) = service_one(
+        &mut d,
+        &mut table(),
+        &CTX,
+        &ce_packet(INST, 0x1000, 2, 0, 0x06),
+    );
     assert!(matches!(out, NrOutcome::Serviced(_)));
     assert_eq!(d.log[1], Ev::Clear(9, EngineType::Host));
 }
@@ -352,14 +393,20 @@ fn a_host_fault_clears_the_pbdma_bit() {
 #[test]
 fn outside_a_managed_block_or_fatal_kills_the_channel() {
     let mut d = driver(false);
-    let (_, out) = service_one(&mut d, &table(), &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+    let (_, out) = service_one(
+        &mut d,
+        &mut table(),
+        &CTX,
+        &ce_packet(INST, 0x1000, 2, 0, 0x20),
+    );
     assert!(matches!(out, NrOutcome::Killed(_)));
     assert_eq!(d.log, [Ev::Service(PDB, 0x1000), Ev::Kill(9)]);
+    assert_eq!(d.kq.len(), 1);
     // a fatal type (UNBOUND_INST_BLOCK, 0x4 in hwref/turing/tu102/dev_fault.h:205) is never serviced
     let mut d = driver(true);
     let (_, out) = service_one(
         &mut d,
-        &table(),
+        &mut table(),
         &CTX,
         &ce_packet(INST, 0x1000, 0x04, 0, 0x20),
     );
@@ -368,7 +415,12 @@ fn outside_a_managed_block_or_fatal_kills_the_channel() {
     // a clear that fails kills it too; a failed invalidate kills it and reports the errno
     let mut d = driver(true);
     d.clear_ok = false;
-    let (_, out) = service_one(&mut d, &table(), &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+    let (_, out) = service_one(
+        &mut d,
+        &mut table(),
+        &CTX,
+        &ce_packet(INST, 0x1000, 2, 0, 0x20),
+    );
     assert!(matches!(
         out,
         NrOutcome::ClearFailed(_, ClearError::NotFaulted)
@@ -376,7 +428,12 @@ fn outside_a_managed_block_or_fatal_kills_the_channel() {
     assert_eq!(d.log.last(), Some(&Ev::Kill(9)));
     let mut d = driver(true);
     d.fail = true;
-    let (_, out) = service_one(&mut d, &table(), &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+    let (_, out) = service_one(
+        &mut d,
+        &mut table(),
+        &CTX,
+        &ce_packet(INST, 0x1000, 2, 0, 0x20),
+    );
     assert!(matches!(out, NrOutcome::Failed(_, -110)));
 }
 
@@ -385,12 +442,177 @@ fn an_unknown_instance_is_ignored() {
     let mut d = driver(true);
     let (_, out) = service_one(
         &mut d,
-        &table(),
+        &mut table(),
         &CTX,
         &ce_packet(INST + 0x1000, 0x1000, 2, 0, 0x20),
     );
     assert_eq!(out, NrOutcome::Ignored(Lookup::UnknownInstance));
     assert!(d.log.is_empty());
+}
+
+#[test]
+fn a_tree_gone_mid_pass_is_ignored_not_killed() {
+    // `destroy_gpu_va_space` detached the tree under managed_sem (write) before `tree_destroyed` dropped its channels
+    // from the instance table: a poller that looked the channel up and then waited for managed_sem (read) finds the
+    // tree gone. Stock ignores the fault (`uvm_gpu_va_space_get` fails, exit_no_channel,
+    // uvm_gpu_non_replayable_faults.c:754-768, 826): no clear, no REPORT
+    let mut t = table();
+    for (ty, client) in [(2, 0x20), (2, 0x06)] {
+        let mut d = driver(true);
+        d.block = Block::Gone;
+        let (_, out) = service_one(
+            &mut d,
+            &mut t,
+            &CTX,
+            &ce_packet(INST, 0x1000, ty, 0, client),
+        );
+        assert_eq!(out, NrOutcome::Ignored(Lookup::VaSpace(PDB)));
+        assert_eq!(d.log, [Ev::Service(PDB, 0x1000)]);
+        assert!(d.kq.is_empty());
+        assert!(!t.killed(0));
+    }
+}
+
+#[test]
+fn a_channel_is_killed_once_per_life() {
+    // `kill_channel.scheduled` (uvm_gpu_non_replayable_faults.c:583-586): a second fatal packet of the same channel
+    // queues nothing, even after the kill work took the first one
+    let mut t = table();
+    let mut d = driver(false);
+    for _ in 0..3 {
+        let (_, out) = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+        assert!(matches!(out, NrOutcome::Killed(_)));
+        let _ = d.kq.pop_valid(&t, |_| true);
+    }
+    assert_eq!(d.log.iter().filter(|e| matches!(e, Ev::Kill(_))).count(), 1);
+    // a new life of the token (released, then entered again): it may be killed again
+    assert!(t.remove(TOKEN).is_some());
+    assert!(t.insert(TOKEN, entry(INST, 2, 9), false));
+    let (_, out) = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+    assert!(matches!(out, NrOutcome::Killed(_)));
+    assert_eq!(d.kq.len(), 1);
+}
+
+#[test]
+fn a_full_kill_queue_does_not_mark_the_channel() {
+    // a kill that could not be queued leaves the entry unmarked, so the channel's next packet can queue it
+    let mut t = table();
+    let mut d = driver(false);
+    d.kq.len = KILL_QUEUE as u32;
+    for (i, k) in d.kq.items.iter_mut().enumerate() {
+        k.token = 0x100 + i as u64;
+    }
+    let (_, out) = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+    assert!(matches!(out, NrOutcome::Killed(_)));
+    assert_eq!(d.kq.dropped, 1);
+    assert!(!t.killed(0));
+    d.kq.clear();
+    let _ = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+    assert_eq!(d.kq.len(), 1);
+    assert!(t.killed(0));
+}
+
+/// Two channels with the same ChID on different runlists (ChIDs are per runlist on Ampere and later).
+#[test]
+fn kills_are_keyed_by_the_channel_not_its_chid() {
+    let mut t = table();
+    let other = (u64::from(CLIENT) << 32) | 0x5c00_0020;
+    assert!(t.insert(other, entry(INST + 0x1000, 3, 9), false));
+    let mut d = driver(false);
+    let _ = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+    let _ = service_one(
+        &mut d,
+        &mut t,
+        &CTX,
+        &ce_packet(INST + 0x1000, 0x1000, 2, 0, 0x20),
+    );
+    assert_eq!(d.kq.len(), 2);
+    let mut sent = Vec::new();
+    while let Some(k) = d.kq.pop_valid(&t, |_| true) {
+        sent.push((k.token, k.inst_ptr));
+    }
+    assert_eq!(sent, [(other, INST + 0x1000), (TOKEN, INST)]);
+}
+
+/// The kill queued, then the channel's entry leaves (`channel_released`, `tree_destroyed`, RM's free of its client),
+/// then the kill work runs: nothing is sent, whether or not the queue was purged when the entry left.
+#[test]
+fn a_kill_for_a_released_channel_is_never_sent() {
+    for how in 0..3 {
+        for purge in [false, true] {
+            let mut t = table();
+            let mut d = driver(false);
+            let _ = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+            assert_eq!(d.kq.len(), 1);
+            match how {
+                0 => assert!(t.remove(TOKEN).is_some()),
+                1 => assert_eq!(t.remove_pdb(PDB), 1),
+                _ => assert_eq!(t.remove_client(CLIENT), (1, false)),
+            }
+            if purge {
+                assert_eq!(d.kq.purge(&t), 1);
+                assert!(d.kq.is_empty());
+            }
+            assert_eq!(
+                d.kq.pop_valid(&t, |_| true),
+                None,
+                "how {how} purge {purge}"
+            );
+            assert_eq!(d.kq.stale, 1);
+        }
+    }
+}
+
+/// The channel went without its release and another channel entered the same instance block (`InstanceTable::insert`
+/// replaces the old entry), or got the same token back: the queued packet names a channel that no longer exists, and
+/// a REPORT would make GSP-RM RC the new owner (`kgmmuHandleNonReplayableFaultPacket` finds the channel by instance
+/// pointer). Nothing is sent.
+#[test]
+fn a_kill_for_an_instance_entered_again_is_never_sent() {
+    let next = (0xc1d0_0005u64 << 32) | 0x5c00_0010;
+    let mut t = table();
+    let mut d = driver(false);
+    let _ = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+    assert!(t.insert(next, entry(INST, 2, 9), false));
+    assert_eq!(t.entries().len(), 1);
+    assert_eq!(d.kq.pop_valid(&t, |_| true), None);
+    // the same token entered again on another instance block or ChID: not the channel the packet names either
+    for e in [entry(INST + 0x2000, 2, 9), entry(INST, 2, 10)] {
+        let mut t = table();
+        let mut d = driver(false);
+        let _ = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+        assert!(t.insert(TOKEN, e, false));
+        assert_eq!(d.kq.purge(&t), 1);
+        assert_eq!(d.kq.pop_valid(&t, |_| true), None);
+    }
+}
+
+/// The channel is still entered but RM has freed it (the process's RM file closed before its UVM file, and the RM free
+/// did not reach the table): the kill work's check of RM's channel drops it.
+#[test]
+fn a_kill_for_a_channel_rm_no_longer_has_is_never_sent() {
+    let mut t = table();
+    let mut d = driver(false);
+    let _ = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+    let mut asked = Vec::new();
+    let got = d.kq.pop_valid(&t, |k| {
+        asked.push((k.token, k.inst_ptr, k.chid));
+        false
+    });
+    assert_eq!(got, None);
+    assert_eq!(asked, [(TOKEN, INST, 9)]);
+    assert_eq!(d.kq.stale, 1);
+    // alive: the packet goes, as the hardware wrote it
+    let mut d = driver(false);
+    let mut t = table();
+    let w = ce_packet(INST, 0x1000, 2, 0, 0x20);
+    let _ = service_one(&mut d, &mut t, &CTX, &w);
+    let k = d.kq.pop_valid(&t, |_| true).expect("sent");
+    assert_eq!(k.packet, w);
+    assert_eq!(
+        (k.token, k.aperture, k.inst_ptr, k.chid),
+        (TOKEN, Aperture::Vid, INST, 9)
+    );
 }
 
 #[test]

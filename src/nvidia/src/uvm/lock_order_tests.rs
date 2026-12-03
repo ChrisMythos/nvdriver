@@ -160,3 +160,54 @@ fn the_checker_catches_each_violation() {
         None
     );
 }
+
+/// Managed S4a fix 1: a channel's release and a VA space's teardown drain the non-replayable queue under the fault
+/// service mutex (uvm_va_space.c:2049-2054: every channel flushes the non-replayable buffer), taking what the poller's
+/// non-replayable pass takes and never an RPC or the worker; RM's free of a channel only edits the table (no push, no
+/// lock under the service mutex) and leaves the flush to the next registration or release.
+#[test]
+fn releases_drain_the_non_replayable_queue_and_rm_frees_only_edit_the_table() {
+    let path = |prefix: &str| {
+        PATHS
+            .iter()
+            .find(|p| p.name.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no path {prefix}"))
+    };
+    for prefix in [
+        "UVM_REGISTER_CHANNEL / channel release",
+        "UVM_UNREGISTER_GPU_VASPACE",
+    ] {
+        let p = path(prefix);
+        let at = p
+            .steps
+            .iter()
+            .position(|s| *s == Step::Take(Lock::FaultService))
+            .unwrap();
+        let until = p.steps[at..]
+            .iter()
+            .position(|s| *s == Step::Drop(Lock::FaultService))
+            .unwrap()
+            + at;
+        let under = &p.steps[at..until];
+        for s in [
+            Step::Take(Lock::ManagedRead),
+            Step::Take(Lock::Block),
+            Step::Take(Lock::Pt),
+            Step::Push,
+        ] {
+            assert!(
+                under.contains(&s),
+                "{prefix}: {s:?} under the service mutex"
+            );
+        }
+        assert!(!under.contains(&Step::Rpc) && !under.contains(&Step::WorkerFallback));
+    }
+    let p = path("RM free of a channel");
+    assert_eq!(check(p), None);
+    let at = p
+        .steps
+        .iter()
+        .position(|s| *s == Step::Take(Lock::FaultService))
+        .unwrap();
+    assert_eq!(p.steps[at + 1], Step::Drop(Lock::FaultService));
+}

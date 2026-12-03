@@ -776,16 +776,18 @@ fn pushed_only_invalidate(_gpu_id: u32, _pdb: u64, _update: PteUpdate) -> Result
 /// `gpu_id`, for the fault servicer (which holds the fault service mutex and nothing of the RM API node, `mmap_lock` or
 /// `nv_rs_uvm_lock`). As stock's `service_fault_batch_block` (uvm_gpu_replayable_faults.c:1584-1700) with the VA
 /// space's lock for reading (`managed_sem`) and the block's lock: the tree's owner looked up (a tree being destroyed is
-/// detached and not found: the fault is cancelled, never mapped into a tree that goes), the live managed block holding
-/// `va` found among that owner's ranges only (another process's range at the same VA is never mapped here), its
-/// backing mapped in that tree alone (it is resident in system memory: `uvm_va_block_service_locked` maps the faulting
-/// GPU to the resident copy) and the change invalidated with a pushed MAP invalidate (no membar, uvm_va_block.c:
-/// 6549-6559) before the servicer's replay. A block found complete (a duplicate, or another fault serviced it) needs no
-/// write. Deviation: a slot that would need a 2 MiB merge (a leftover 4 KiB table) gets 4 KiB PTEs (the merge's
-/// mid-way invalidate is left to the writers' paths).
+/// detached and not found: [`Serviced::Gone`], never mapped into a tree that goes; the replayable servicer cancels it,
+/// the non-replayable one ignores it as stock's `exit_no_channel`, uvm_gpu_non_replayable_faults.c:754-768, 826), the
+/// live managed block holding `va` found among that owner's ranges only (another process's range at the same VA is
+/// never mapped here), its backing mapped in that tree alone (it is resident in system memory:
+/// `uvm_va_block_service_locked` maps the faulting GPU to the resident copy) and the change invalidated with a pushed
+/// MAP invalidate (no membar, uvm_va_block.c:6549-6559) before the servicer's replay. A block found complete (a
+/// duplicate, or another fault serviced it) needs no write. Deviation: a slot that would need a 2 MiB merge (a leftover
+/// 4 KiB table) gets 4 KiB PTEs (the merge's mid-way invalidate is left to the writers' paths).
 pub(crate) fn service_fault(gpu_id: u32, pdb: u64, va: u64) -> nv_rs_core::uvm::r620_service::Serviced {
     use nv_rs_core::uvm::r620_service::Serviced;
     let r = ManagedRead::lock();
+    // no active tree that is not detached has the PDB: its VA space is being destroyed (`uvm_gpu_va_space_get` fails)
     let Some((owner, token)) = ({
         let mut g = PtGuard::lock();
         trees(&mut g)
@@ -793,7 +795,7 @@ pub(crate) fn service_fault(gpu_id: u32, pdb: u64, va: u64) -> nv_rs_core::uvm::
             .find(|t| t.active && !t.detached && t.gpu_id == gpu_id && t.root_phys == pdb)
             .map(|t| (t.owner, t.token))
     }) else {
-        return Serviced::NotManaged;
+        return Serviced::Gone;
     };
     let table = ranges(&r);
     let Some((ri, i, _page, block)) = find_live(table, owner, va & !(PAGE_4K - 1)) else {
@@ -805,11 +807,12 @@ pub(crate) fn service_fault(gpu_id: u32, pdb: u64, va: u64) -> nv_rs_core::uvm::
     let _block = BlockGuard::lock(owner, block.window());
     let wrote = {
         let mut g = PtGuard::lock();
+        // checked again under the page-tree lock: detached (or re-rooted) since the lookup, the VA space is going
         let Some(tree) = find_tree_mut(&mut g, token) else {
-            return Serviced::NotManaged;
+            return Serviced::Gone;
         };
         if tree.detached || tree.root_phys != pdb {
-            return Serviced::NotManaged;
+            return Serviced::Gone;
         }
         if block_complete(b, tree, &block) {
             false

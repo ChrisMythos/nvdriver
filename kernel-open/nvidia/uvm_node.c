@@ -360,11 +360,15 @@ void nv_rs_uvm_fault_poll_stop(void)
  * not the GV100 poller above and never runs on that path.
  *
  * nv_rs_uvm_r620_fault_mutex is stock's service_lock: the pass holds it and, per push and per poll, takes only the UVM
- * kernel channel's producer (nv_rs_uvm_kchan_mutex) under it; it never takes the RM API node lock, nv_rs_uvm_lock,
- * mmap_lock or a runtime-worker request. The channel releases and the GPU VA space teardowns (RM API node lock +
- * nv_rs_uvm_lock) take it after those to edit the instance table and flush the buffer, waiting for a pass to end;
- * no RPC is sent under it. Order: rmapi -> mmap_lock -> uvm -> r620 fault service -> kchan -> ctx->lock. The poll is
- * stopped (cancel_delayed_work_sync) without the service mutex held. */
+ * kernel channel's producer (nv_rs_uvm_kchan_mutex) under it (mode 3's block service also managed_sem for reading, a
+ * block mutex and pt_lock); it never takes the RM API node lock, nv_rs_uvm_lock,
+ * mmap_lock or a runtime-worker request. The channel registrations and releases and the GPU VA space teardowns (RM
+ * API node lock + nv_rs_uvm_lock) take it after those to edit the instance table and flush the buffers (in mode 3 the
+ * non-replayable drain also takes what the poller's pass takes: managed_sem for reading, a block mutex, pt_lock),
+ * waiting for a pass to end; an RM free of a channel or client (RM API node lock only) takes it to drop the channel
+ * from the table and pushes nothing; no RPC is sent under it. Order: rmapi -> mmap_lock -> uvm -> r620 fault service
+ * -> managed_sem -> block -> pt_lock -> kchan -> ctx->lock. The poll is stopped (cancel_delayed_work_sync) without the
+ * service mutex held. */
 static DEFINE_MUTEX(nv_rs_uvm_r620_fault_mutex);
 static atomic_t nv_rs_uvm_r620_fault_active = ATOMIC_INIT(0);
 static void nv_rs_uvm_r620_fault_work_fn(struct work_struct *work);

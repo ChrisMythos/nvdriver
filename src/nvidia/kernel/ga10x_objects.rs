@@ -2883,6 +2883,19 @@ pub(crate) fn chid_of_instance_620(g: &mut Ga10xGpu, inst: u64) -> Option<u32> {
         .map(|c| c.chid)
 }
 
+/// Whether the R620 channel `client`/`handle` still exists with its instance block at `inst` (video memory) and the
+/// ChID `chid`: the kill work's check before it reports a fatal non-replayable fault of that channel to RM (managed
+/// plan S4a; stock retains the channel while its kill is queued, uvm_gpu_non_replayable_faults.c:594). The caller holds
+/// the RM API node's lock, so no free changes the answer before the report.
+pub(crate) fn channel_alive_620(g: &Ga10xGpu, client: u32, handle: u32, inst: u64, chid: u32) -> bool {
+    handle != 0
+        && g
+            .objs
+            .chan
+            .iter()
+            .any(|c| c.handle == handle && c.client == client && c.inst == inst && c.chid == chid)
+}
+
 // ---- object lifetime ----
 
 /// An object of the GPU went away in GSP-RM: its kernel-side state and memory go.
@@ -2894,6 +2907,9 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
     if let Some(c) = g.objs.chan(client, object) {
         chan_unpin(g, c);
         chan_release(g, c);
+        // `uvm_r620_faults` 2 or 3: a channel UVM still has in the fault handler's instance table leaves it now that
+        // its instance block can be reused (nothing in modes 0 and 1)
+        crate::uvm_r620::rm_freed(g.gpu_id, client, Some(object));
     }
     if let Some(i) = g
         .objs
@@ -2924,11 +2940,18 @@ pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
             g.objs.obj[i].handle = 0;
         }
     }
+    let mut channels = false;
     for i in 0..MAX_CHAN {
         if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
             chan_unpin(g, i);
             chan_release(g, i);
+            channels = true;
         }
+    }
+    // `uvm_r620_faults` 2 or 3: the client's channels UVM still has in the fault handler's instance table leave it (a
+    // process whose RM file closed before its UVM file; nothing in modes 0 and 1)
+    if channels {
+        crate::uvm_r620::rm_freed(g.gpu_id, client, None);
     }
     for i in 0..MAX_SHARE {
         if g.objs.share[i].handle != 0 && g.objs.share[i].client == client {
