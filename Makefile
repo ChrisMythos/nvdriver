@@ -69,6 +69,7 @@ check:
 	cd $(ROOT) && python3 tools/generate_hardware.py --check
 	cd $(ROOT) && python3 tools/gen_ce_memset_vectors.py --check
 	cd $(ROOT) && python3 tools/gen_uvm_prefetch_vectors.py --check
+	cd $(ROOT) && python3 tools/gen_uvm_push_vectors.py --check
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
 	@if [ -d "$(NV_RS_ANALYSIS_ROOT)/extracted/kernel" ]; then \
 		$(MAKE) check-maintainer; \
