@@ -51,6 +51,7 @@ extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t lengt
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
                                u64 offset, bool shared_rw, bool same_mm);
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
+extern int nv_rs_uvm_set_managed_mode(u32 mode, u32 sys2m);
 extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *replays_out,
@@ -68,6 +69,20 @@ static DEFINE_MUTEX(nv_rs_uvm_lock);
 void nv_rs_rmapi_node_lock(void);
 int nv_rs_rmapi_node_trylock(void);
 void nv_rs_rmapi_node_unlock(void);
+/* Managed memory (cudaMallocManaged) mode, read once at load (managed plan, nvdriver-work/notes/managed-plan.json).
+ * 0: the eager path (every 4 KiB page allocated, CPU-inserted and GPU-mapped at mmap). 1 (stage S1, R620 GPU only, no
+ * GV100 fault ring): one order-9 chunk per 2 MiB block (order 0 at the edges and when that fails), one DMA mapping per
+ * chunk, block-level GPU PTEs (2 MiB where a block is full and its chunk 2 MiB-aligned), CPU pages inserted on fault,
+ * VMA splits/fork/mremap tracked as stock does (uvm.c:345-576), a per-file address_space (uvm.c:145-180). */
+static unsigned int uvm_managed;
+module_param(uvm_managed, uint, 0444);
+MODULE_PARM_DESC(uvm_managed, "Managed memory mode: 0 eager 4 KiB (default), 1 block chunks + CPU fault insert (R620)");
+/* uvm_managed=1: write a 2 MiB sysmem PTE for a full block whose chunk is 2 MiB contiguous and aligned (1, default) or
+ * 4 KiB PTEs only (0, the fallback if 2 MiB SYS_COH PTEs misbehave on the GPU). */
+static unsigned int uvm_managed_sys2m = 1;
+module_param(uvm_managed_sys2m, uint, 0444);
+MODULE_PARM_DESC(uvm_managed_sys2m, "uvm_managed=1: 2 MiB sysmem PTEs for full 2 MiB-aligned chunks (1, default) or 4 KiB only (0)");
+
 static atomic_t nv_rs_uvm_fault_poll_active = ATOMIC_INIT(0);
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_uvm_fault_work, nv_rs_uvm_fault_work_fn);
@@ -470,13 +485,14 @@ int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
 
 struct nv_rs_uvm_handle {
     void *state;
+    /* uvm_managed != 0: this file's own address_space (stock uvm_open, uvm.c:145-180) */
+    struct address_space *mapping;
 };
 
 static int nv_rs_uvm_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_uvm_handle *handle;
     int err;
-    (void)inode;
     if (nv_rs_uvm_file_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_uvm_file_size() > 4 * 1024 * 1024)
         return -EINVAL;
@@ -494,6 +510,22 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
         kfree(handle);
         return err;
     }
+    if (uvm_managed) {
+        /* As stock uvm_open (uvm.c:145-180): the file offset of a managed mapping is its VA, and every file of the
+         * inode shares the inode's address_space, so unmap_mapping_range (the fork/mremap disable path and the
+         * page_mkwrite upgrade) would zap every process's mapping at that VA. Each file gets its own, with the
+         * inode's a_ops for the paths that look at f_mapping->a_ops (madvise MADV_WILLNEED, fadvise). */
+        handle->mapping = kzalloc(sizeof(*handle->mapping), GFP_KERNEL);
+        if (!handle->mapping) {
+            kvfree(handle->state);
+            kfree(handle);
+            return -ENOMEM;
+        }
+        address_space_init_once(handle->mapping);
+        handle->mapping->host = inode;
+        handle->mapping->a_ops = inode->i_mapping->a_ops;
+        file->f_mapping = handle->mapping;
+    }
     file->private_data = handle;
     return 0;
 }
@@ -509,6 +541,12 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     nv_rs_uvm_file_release(handle->state);
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
+    /* Every VMA of the file holds a reference on it, so none maps through the mapping any more; stock clears
+     * f_mapping and frees its mapping the same way (uvm_release_va_space, uvm.c:207-208, then uvm_va_space_destroy, uvm_va_space.c:683; uvm_release, uvm.c:256-257). */
+    if (handle->mapping) {
+        file->f_mapping = NULL;
+        kfree(handle->mapping);
+    }
     kvfree(handle->state);
     kfree(handle);
     return 0;
@@ -709,6 +747,11 @@ int nv_rs_uvm_node_init(void)
 
     if (err)
         return err;
+    err = nv_rs_uvm_set_managed_mode(uvm_managed, uvm_managed_sys2m);
+    if (err) {
+        pr_err("nvidia_rs: uvm_managed=%u is not implemented (0 or 1)\n", uvm_managed);
+        return err;
+    }
     return misc_register(&nv_rs_uvm_device);
 }
 

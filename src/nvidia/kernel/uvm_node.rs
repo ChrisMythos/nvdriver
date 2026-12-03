@@ -117,6 +117,10 @@ enum HugeMapResult {
 
 pub type UvmFile = KernelFile<MAX_RANGES, MAX_CHANNELS>;
 
+/// `uvm_managed=1` (managed plan S1): block-backed managed ranges.
+#[path = "uvm_managed.rs"]
+mod uvm_managed;
+
 static EMPTY: UvmFile = UvmFile::new();
 
 /// The userspace release whose UVM ioctl layouts this node speaks: the RM client ABI
@@ -2367,6 +2371,13 @@ pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u6
         (&mut *file).vma_closed(&mut backend, start);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
+}
+
+/// The `uvm_managed` and `uvm_managed_sys2m` module parameters, once at load: 0, or `-EINVAL` for a mode this build
+/// does not implement.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_set_managed_mode(mode: u32, sys2m: u32) -> i32 {
+    if uvm_managed::set_mode(mode, sys2m) { 0 } else { EINVAL }
 }
 
 /// # Safety
