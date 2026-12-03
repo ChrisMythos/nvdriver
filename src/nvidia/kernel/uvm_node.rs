@@ -11,6 +11,7 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::channel::PageDir;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
+use nv_rs_core::uvm::pde0_split::{self, Pde0Entry, Write2m, Write4k};
 use nv_rs_core::uvm::range_cursor::RangeCursor;
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
@@ -59,6 +60,8 @@ unsafe extern "C" {
         count: u64,
         dmas_out: *mut u64,
     ) -> u32;
+    fn nv_rs_rmapi_node_trylock() -> i32;
+    fn nv_rs_rmapi_node_unlock();
 }
 
 const MAX_RANGES: usize = FILE_RANGES;
@@ -103,6 +106,15 @@ fn free_children(children: *mut u32) {
     }
 }
 
+/// The pages of the 2 MiB window of PDE0 entry `slot` of directory `p0` that [`pde0_split::unmap_4k`] recorded while
+/// the entry held a valid 2 MiB PTE: bit `i % 64` of `pages[i / 64]` for page `i`. `p0 == u32::MAX` is a free record.
+#[derive(Clone, Copy)]
+struct UnmappedPages {
+    p0: u32,
+    slot: u16,
+    pages: [u64; 8],
+}
+
 /// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
 /// version 3 (`v3`) a PDE4 page is the root.
 struct SysmemPageTree {
@@ -121,6 +133,10 @@ struct SysmemPageTree {
     /// directory's child index ([`PtPage::children`]) never goes stale.
     pages: KernelVec<PtPage>,
     semaphore_pools: KernelVec<Option<SemaphoreMapping>>,
+    /// The windows held by a valid 2 MiB PTE that have unmapped pages ([`Pde0Entry::set_unmapped`]).
+    unmapped: KernelVec<UnmappedPages>,
+    /// A record could not be stored (no memory): no 2 MiB PTE of this tree is split until `destroy`.
+    unmapped_lost: bool,
 }
 
 impl SysmemPageTree {
@@ -139,6 +155,8 @@ impl SysmemPageTree {
             root_phys: 0,
             pages: KernelVec::new(),
             semaphore_pools: KernelVec::new(),
+            unmapped: KernelVec::new(),
+            unmapped_lost: false,
         }
     }
 
@@ -262,6 +280,8 @@ impl SysmemPageTree {
             pool.free_if_unmapped();
         }
         self.semaphore_pools.clear_and_free();
+        self.unmapped.clear_and_free();
+        self.unmapped_lost = false;
         if !dev.is_null() {
             unsafe { nv_rs_uvm_dev_put(dev) };
             self.dev = ptr::null_mut();
@@ -454,6 +474,22 @@ impl SysmemPageTree {
         }
     }
 
+    /// The 8 bytes at `offset` of table `page_idx`, as [`Self::write64`] last stored them; 0 past the tree.
+    fn read64(&self, page_idx: usize, offset: u32) -> u64 {
+        match self.pages.as_slice().get(page_idx) {
+            // `cpu` is the table's 4 KiB kernel mapping and `offset` is 8-byte aligned inside it. The GPU only reads
+            // a table: a streaming page is mapped DMA_TO_DEVICE and a page swiotlb could bounce is coherent instead
+            // (uvm_node.c nv_rs_uvm_alloc_pt_page_for_dev), so the CPU copy holds the last `write64`, which stores it
+            // with WRITE_ONCE.
+            Some(page) if !page.cpu.is_null() && offset <= 4096 - 8 && offset % 8 == 0 => unsafe {
+                ptr::read_volatile(page.cpu.cast::<u8>().add(offset as usize).cast::<u64>())
+            },
+            _ => 0,
+        }
+    }
+
+    /// The table under `slot` of directory `parent` at `level` 0-3, allocated and pointed at if missing. A PDE0
+    /// entry's 4 KiB table (level 4) is pointed at by [`pde0_split::write_4k`] through [`Pde0Slot`].
     fn find_or_alloc_child(&mut self, parent: usize, slot: u16, level: u8) -> Option<usize> {
         if let Some(i) = self.find_child(parent, slot) {
             return Some(i);
@@ -470,19 +506,8 @@ impl SysmemPageTree {
         if !mmu_v2::set_dir_child(self.children_mut(parent), slot, child) {
             return None;
         }
-        let child_phys = self.pages.as_slice()[child].phys;
-        if level == 4 {
-            // PDE0 entries are 16 bytes: low 8 B has IS_PDE (bit 0 = 0 for PDE),
-            // upper 8 B points to the 4K PTE table. Clear low 8 B in case a 2M PTE
-            // previously lived in this slot.
-            let pde = self.pde(child_phys); // the small half is laid out as a single PDE
-            let slot_off = u32::from(slot) * 16;
-            self.write64(parent, slot_off, 0);
-            self.write64(parent, slot_off + 8, pde);
-        } else {
-            let pde = self.pde(child_phys);
-            self.write64(parent, u32::from(slot) * 8, pde);
-        }
+        let pde = self.pde(self.pages.as_slice()[child].phys);
+        self.write64(parent, u32::from(slot) * 8, pde);
         Some(child)
     }
 
@@ -506,18 +531,40 @@ impl SysmemPageTree {
         let Some(p0) = self.find_or_alloc_child(p1, i1, 3) else {
             return HugeMapResult::NoMemory;
         };
-        if self.find_child(p0, i0).is_some() {
-            return HugeMapResult::HasSubtable;
-        }
-        let slot_off = u32::from(i0) * 16;
         #[cfg(not(nv_rs_edu_guest))]
         let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
-        self.write64(p0, slot_off, pte);
-        self.write64(p0, slot_off + 8, 0);
-        HugeMapResult::Mapped
+        let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
+        match pde0_split::write_2m(&mut entry, pte) {
+            Write2m::Written => HugeMapResult::Mapped,
+            Write2m::HasTable => HugeMapResult::HasSubtable,
+        }
+    }
+
+    /// The PDE0 directory of `va`, if the tree has it.
+    fn find_dir0(&self, va: u64) -> Option<usize> {
+        let (i3, i2, i1, _, _) = self.indices(va);
+        let p2 = self.find_child(self.pde3(va)?, i3)?;
+        let p1 = self.find_child(p2, i2)?;
+        self.find_child(p1, i1)
+    }
+
+    /// The record of unmapped pages of PDE0 entry `slot` of directory `p0`, if any.
+    fn unmapped_record(&self, p0: usize, slot: u16) -> Option<usize> {
+        if self.unmapped.is_empty() {
+            return None;
+        }
+        self.unmapped
+            .iter()
+            .position(|r| r.p0 as usize == p0 && r.slot == slot)
     }
 
     fn write_pte_4k(&mut self, va: u64, pte: u64) -> bool {
+        self.write_pte_4k_in(va, pte, SplitTlb::Locked)
+    }
+
+    /// Writes the 4 KiB PTE of `va`. Under a valid 2 MiB PTE the window is split first ([`pde0_split::write_4k`]),
+    /// with the TLB invalidates `tlb` allows; when it allows none the PTE is not written and the 2 MiB PTE stays.
+    fn write_pte_4k_in(&mut self, va: u64, pte: u64, tlb: SplitTlb) -> bool {
         if !self.active {
             return false;
         }
@@ -534,13 +581,13 @@ impl SysmemPageTree {
         let Some(p0) = self.find_or_alloc_child(p1, i1, 3) else {
             return false;
         };
-        let Some(pt) = self.find_or_alloc_child(p0, i0, 4) else {
-            return false;
-        };
         #[cfg(not(nv_rs_edu_guest))]
         let pte = crate::gsp_route::ga10x_kind(self.gpu_id, pte);
-        self.write64(pt, u32::from(ip) * 8, pte);
-        true
+        let mut entry = Pde0Slot::new(self, p0, i0, tlb);
+        matches!(
+            pde0_split::write_4k(&mut entry, ip, pte),
+            Write4k::Written | Write4k::Split
+        )
     }
 
     fn map_page_4k_kind(
@@ -569,27 +616,37 @@ impl SysmemPageTree {
         self.map_page_4k_kind(va, phys, is_video, prot, cached, mmu_v2::PTE_KIND_PITCH)
     }
 
+    /// [`Self::map_page_4k`] of system memory from a caller that cannot call `flush_gpu_tlb` directly ([`SplitTlb`]).
+    fn map_page_4k_in(
+        &mut self,
+        va: u64,
+        phys: u64,
+        prot: Protection,
+        cached: bool,
+        tlb: SplitTlb,
+    ) -> bool {
+        let pte = mmu_v2::make_pte_4k_kind(phys, false, prot, cached, mmu_v2::PTE_KIND_PITCH);
+        self.write_pte_4k_in(va, pte, tlb)
+    }
+
     fn map_sked_reflected_4k(&mut self, va: u64) -> bool {
         self.write_pte_4k(va, mmu_v2::make_sked_reflected_pte())
     }
 
-    fn unmap_page_4k(&self, va: u64) {
+    /// Unmaps the 4 KiB page of `va` ([`pde0_split::unmap_4k`]): its PTE is written to 0, or, under a valid 2 MiB PTE,
+    /// the page is recorded for a later split.
+    fn unmap_page_4k(&mut self, va: u64) {
         if !self.active {
             return;
         }
-        let (i3, i2, i1, i0, ip) = self.indices(va);
-        if let Some(p2) = self.pde3(va).and_then(|p3| self.find_child(p3, i3)) {
-            if let Some(p1) = self.find_child(p2, i2) {
-                if let Some(p0) = self.find_child(p1, i1) {
-                    if let Some(pt) = self.find_child(p0, i0) {
-                        self.write64(pt, u32::from(ip) * 8, 0);
-                    }
-                }
-            }
+        let (_, _, _, i0, ip) = self.indices(va);
+        if let Some(p0) = self.find_dir0(va) {
+            let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
+            pde0_split::unmap_4k(&mut entry, ip);
         }
     }
 
-    fn unmap_range(&self, base: u64, length: u64) {
+    fn unmap_range(&mut self, base: u64, length: u64) {
         if !self.active {
             return;
         }
@@ -597,27 +654,176 @@ impl SysmemPageTree {
         while cur < length {
             let va = base + cur;
             if (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
-                let (i3, i2, i1, i0, _) = self.indices(va);
-                if let Some(p2) = self.pde3(va).and_then(|p3| self.find_child(p3, i3)) {
-                    if let Some(p1) = self.find_child(p2, i2) {
-                        if let Some(p0) = self.find_child(p1, i1) {
-                            if let Some(pt) = self.find_child(p0, i0) {
-                                for ip in 0..512u32 {
-                                    self.write64(pt, ip * 8, 0);
-                                }
-                            } else {
-                                let slot_off = u32::from(i0) * 16;
-                                self.write64(p0, slot_off, 0);
-                                self.write64(p0, slot_off + 8, 0);
-                            }
-                        }
-                    }
+                let (_, _, _, i0, _) = self.indices(va);
+                if let Some(p0) = self.find_dir0(va) {
+                    let mut entry = Pde0Slot::new(self, p0, i0, SplitTlb::Unavailable);
+                    pde0_split::unmap_2m(&mut entry);
                 }
                 cur += PAGE_2M;
             } else {
                 self.unmap_page_4k(va);
                 cur += PAGE_4K;
             }
+        }
+    }
+}
+
+/// Where a 2 MiB PTE split ([`pde0_split::write_4k`]) gets its two TLB invalidates (`flush_gpu_tlb`, which needs
+/// `nv_rs_rmapi_lock`) in the caller's context.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitTlb {
+    /// The caller holds `nv_rs_rmapi_lock`: every UVM ioctl (uvm_node.c takes it before the UVM lock).
+    Locked,
+    /// `.mmap` runs under `mmap_lock` with only the UVM lock (uvm_node.c lock order: rmapi, then UVM): the split
+    /// only tries `nv_rs_rmapi_lock`, as `flush_gpu_tlb_trylock` does, and does not run without it.
+    TryLock,
+    /// The replayable-fault mapper runs inside `rmapi_node::service_replayable_faults`, which holds the engines'
+    /// state that `flush_gpu_tlb` takes: no split.
+    Unavailable,
+}
+
+/// PDE0 entry `slot` of directory `p0` of `tree`, as [`pde0_split`] writes it. Every write goes through
+/// [`SysmemPageTree::write64`], which syncs the streaming-DMA page around the store (`nv_rs_uvm_write64_for_dev`).
+struct Pde0Slot<'a> {
+    tree: &'a mut SysmemPageTree,
+    p0: usize,
+    slot: u16,
+    /// Only [`pde0_split::write_4k`] splits; `write_2m`, `unmap_4k` and `unmap_2m` never call `begin_split`.
+    tlb: SplitTlb,
+    /// `begin_split` took `nv_rs_rmapi_lock` ([`SplitTlb::TryLock`]).
+    locked: bool,
+}
+
+impl<'a> Pde0Slot<'a> {
+    fn new(tree: &'a mut SysmemPageTree, p0: usize, slot: u16, tlb: SplitTlb) -> Self {
+        Self {
+            tree,
+            p0,
+            slot,
+            tlb,
+            locked: false,
+        }
+    }
+
+    /// Byte offset of the entry in its 4 KiB directory page: PDE0 entries are 16 bytes.
+    fn offset(&self) -> u32 {
+        u32::from(self.slot) * 16
+    }
+}
+
+impl Pde0Entry for Pde0Slot<'_> {
+    type Table = usize;
+
+    fn v3(&self) -> bool {
+        self.tree.v3
+    }
+
+    fn table(&self) -> Option<usize> {
+        self.tree.find_child(self.p0, self.slot)
+    }
+
+    fn low(&self) -> u64 {
+        self.tree.read64(self.p0, self.offset())
+    }
+
+    fn unmapped(&self, index: u16) -> bool {
+        self.tree
+            .unmapped_record(self.p0, self.slot)
+            .is_some_and(|r| {
+                let words = &self.tree.unmapped.as_slice()[r].pages;
+                words[usize::from(index / 64)] >> (index % 64) & 1 != 0
+            })
+    }
+
+    fn unmapped_known(&self) -> bool {
+        !self.tree.unmapped_lost
+    }
+
+    fn set_unmapped(&mut self, index: u16) -> bool {
+        let record = match self.tree.unmapped_record(self.p0, self.slot) {
+            Some(r) => Some(r),
+            None => match self.tree.unmapped.iter().position(|r| r.p0 == u32::MAX) {
+                Some(free) => Some(free),
+                None => self.tree.unmapped.push(UnmappedPages {
+                    p0: u32::MAX,
+                    slot: 0,
+                    pages: [0; 8],
+                }),
+            },
+        };
+        let Some(record) = record else {
+            self.tree.unmapped_lost = true;
+            return false;
+        };
+        let r = &mut self.tree.unmapped.as_mut_slice()[record];
+        r.p0 = self.p0 as u32;
+        r.slot = self.slot;
+        r.pages[usize::from(index / 64)] |= 1 << (index % 64);
+        true
+    }
+
+    fn forget_unmapped(&mut self) {
+        if let Some(record) = self.tree.unmapped_record(self.p0, self.slot) {
+            let r = &mut self.tree.unmapped.as_mut_slice()[record];
+            r.p0 = u32::MAX;
+            r.pages = [0; 8];
+        }
+    }
+
+    fn write_2m(&mut self, pte: u64) {
+        let off = self.offset();
+        self.tree.write64(self.p0, off, pte);
+        self.tree.write64(self.p0, off + 8, 0);
+    }
+
+    fn alloc_table(&mut self) -> Option<usize> {
+        // outside the tree until `write_pde` records it in the PDE0 directory's child array
+        self.tree.alloc_page(4)
+    }
+
+    fn write_pte(&mut self, table: usize, index: u16, pte: u64) {
+        self.tree.write64(table, u32::from(index) * 8, pte);
+    }
+
+    fn clear(&mut self) {
+        let off = self.offset();
+        self.tree.write64(self.p0, off, 0);
+        self.tree.write64(self.p0, off + 8, 0);
+    }
+
+    fn write_pde(&mut self, table: usize) {
+        // the PDE0 directory's child array has an entry for every slot and `alloc_page` keeps every index below
+        // u32::MAX, so this records the table (uvm_mmu.c:1465); were it refused, the entry would point at a table
+        // `find_child` does not see, so nothing is written
+        if !mmu_v2::set_dir_child(self.tree.children_mut(self.p0), self.slot, table) {
+            return;
+        }
+        // the small half is laid out as a single PDE of the tree's format
+        let pde = self.tree.pde(self.tree.pages.as_slice()[table].phys);
+        let off = self.offset();
+        self.tree.write64(self.p0, off, 0);
+        self.tree.write64(self.p0, off + 8, pde);
+    }
+
+    fn begin_split(&mut self) -> bool {
+        match self.tlb {
+            SplitTlb::Locked => true,
+            SplitTlb::TryLock => {
+                self.locked = unsafe { nv_rs_rmapi_node_trylock() } != 0;
+                self.locked
+            }
+            SplitTlb::Unavailable => false,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        unsafe { rmapi_node::flush_gpu_tlb(self.tree.gpu_id, self.tree.root_phys) };
+    }
+
+    fn end_split(&mut self) {
+        if self.locked {
+            self.locked = false;
+            unsafe { nv_rs_rmapi_node_unlock() };
         }
     }
 }
@@ -1288,7 +1494,7 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
@@ -1391,7 +1597,7 @@ impl Backend for KernelUvmBackend {
         va: u64,
         size: u64,
     ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             for i in 0..(size / PAGE_4K) {
                 tree.unmap_page_4k(va + i * PAGE_4K);
             }
@@ -1565,7 +1771,7 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable> {
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             for i in 0..(length / PAGE_4K) {
                 tree.unmap_page_4k(base + i * PAGE_4K);
             }
@@ -1624,7 +1830,13 @@ impl Backend for KernelUvmBackend {
                     if takes_owner_mappings(tree, owner) {
                         let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
                         if dma == 0
-                            || !tree.map_page_4k(va, dma, false, Protection::ReadWriteAtomic, false)
+                            || !tree.map_page_4k_in(
+                                va,
+                                dma,
+                                Protection::ReadWriteAtomic,
+                                false,
+                                SplitTlb::TryLock,
+                            )
                         {
                             failed = true;
                             break;
@@ -1639,7 +1851,7 @@ impl Backend for KernelUvmBackend {
         if failed {
             for i in 0..allocated {
                 if !on_demand {
-                    for tree in trees.iter() {
+                    for tree in trees.iter_mut() {
                         if takes_owner_mappings(tree, owner) {
                             tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
                         }
@@ -1817,7 +2029,7 @@ impl Backend for KernelUvmBackend {
         if length == 0 {
             return Ok(());
         }
-        if let Some(tree) = find_tree(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
             tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
@@ -1904,10 +2116,10 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     let pages = slot.pages as usize;
     let ptr_array = slot.cpu_pages;
     let base = slot.base;
-    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     let total_len = (pages as u64).saturating_mul(PAGE_4K);
     // 1. Unmap both 4 KiB and 2 MiB THP PDE0 entries before flushing TLB.
-    for tree in trees.iter() {
+    for tree in trees.iter_mut() {
         if tree.active && tree.owner == owner {
             tree.unmap_range(base, total_len);
         }
@@ -2046,7 +2258,14 @@ impl FaultPageMapper for ManagedFaultMapper {
                     }
                 }
                 let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
-                if dma != 0 && tree.map_page_4k(va, dma, false, Protection::ReadWriteAtomic, false)
+                if dma != 0
+                    && tree.map_page_4k_in(
+                        va,
+                        dma,
+                        Protection::ReadWriteAtomic,
+                        false,
+                        SplitTlb::Unavailable,
+                    )
                 {
                     mapped_any = true;
                     if is_faulting {
