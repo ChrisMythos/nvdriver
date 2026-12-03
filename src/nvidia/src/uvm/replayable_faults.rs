@@ -58,8 +58,11 @@ pub const HUB_INTR_EN_CLEAR: u32 = 0x0010_0a34;
 /// Replayable fault interrupt bit in HUB MMU interrupt enable (`1 << 27` = `0x0800_0000`,
 /// verified bit-for-bit against `_nv040801rm` `kmmufaultbufferGetRegisterMappings_GV100`).
 pub const HUB_INTR_REPLAYABLE: u32 = 1 << 27;
-/// `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100cf8`, `_nv040800rm` / `_nv040801rm`).
-pub const MMU_FAULT_STATUS: u32 = 0x0010_0cf8;
+/// `0x100cf8`, the value recorded earlier for `_nv040800rm` / `_nv040801rm` (formerly named `MMU_FAULT_STATUS` here):
+/// `NV_PFB_PRI_MMU_PAGE_FAULT_CTRL` in open-gpu-kernel-modules 620.73.04 (hwref/turing/tu102/dev_fb.h:34), the register
+/// stock hands UVM as `pPrefetchCtrl` (`kgmmuGetFaultRegisterMappings_TU102`, kern_gmmu_tu102.c:188-232; its VF copy
+/// on Turing+).
+pub const PAGE_FAULT_CTRL: u32 = 0x0010_0cf8;
 /// `NV_PMC_INTR_0` HUB/MMU fault bit (`bit 9`).
 pub const PMC_BIT_HUB: u32 = 1 << 9;
 
@@ -75,7 +78,9 @@ pub struct FaultBufferRegMap {
     pub intr_en_set: u32,
     pub intr_en_clear: u32,
     pub replayable_mask: u32,
-    pub fault_status: u32,
+    /// `pPrefetchCtrl`: the PAGE_FAULT_CTRL register whose PRF_FILTER UVM toggles (uvm_turing_mmu.c:375-412); 0 for the
+    /// non-replayable buffer (kern_gmmu_tu102.c:224-229).
+    pub prefetch_ctrl: u32,
 }
 
 impl FaultBufferRegMap {
@@ -89,7 +94,7 @@ impl FaultBufferRegMap {
             intr_en_set: 0x0000_0160,
             intr_en_clear: 0x0000_0180,
             replayable_mask: 0x0000_0200,
-            fault_status: MMU_FAULT_STATUS,
+            prefetch_ctrl: PAGE_FAULT_CTRL,
         }
     }
 
@@ -111,8 +116,8 @@ impl FaultBufferRegMap {
             } else {
                 0
             },
-            fault_status: if buffer_index == 1 {
-                MMU_FAULT_STATUS
+            prefetch_ctrl: if buffer_index == 1 {
+                PAGE_FAULT_CTRL
             } else {
                 0
             },
@@ -141,7 +146,8 @@ impl FaultBufferRegMap {
             } else {
                 0
             },
-            fault_status: if buffer_index == 1 {
+            // NV_VIRTUAL_FUNCTION_PRIV_MMU_PAGE_FAULT_CTRL (tu102 dev_vm.h:113)
+            prefetch_ctrl: if buffer_index == 1 {
                 vf_base.wrapping_add(0x0000_3070)
             } else {
                 0
@@ -1249,7 +1255,7 @@ mod tests {
         assert_eq!(p.put, 0x2a80);
         assert_eq!(p.get_hi, 0x2a84);
         assert_eq!(p.replayable_mask, 0x200);
-        assert_eq!(p.fault_status, 0x10_0cf8);
+        assert_eq!(p.prefetch_ctrl, 0x10_0cf8);
 
         let v0 = FaultBufferRegMap::gv100(0, 0).unwrap();
         assert_eq!(v0.get, 0x10_0e2c);
@@ -1262,7 +1268,7 @@ mod tests {
         assert_eq!(v1.intr_en_set, 0x10_0a2c);
         assert_eq!(v1.intr_en_clear, 0x10_0a34);
         assert_eq!(v1.replayable_mask, 0x0800_0000);
-        assert_eq!(v1.fault_status, 0x10_0cf8);
+        assert_eq!(v1.prefetch_ctrl, 0x10_0cf8);
         assert_eq!(
             FaultBufferRegMap::gv100(2, 0),
             Err(NvStatus::INVALID_ARGUMENT)
@@ -1275,7 +1281,7 @@ mod tests {
         assert_eq!(h1.intr_en_set, 0x00b8_1208);
         assert_eq!(h1.intr_en_clear, 0x00b8_1408);
         assert_eq!(h1.replayable_mask, 1u32 << 5);
-        assert_eq!(h1.fault_status, 0x00b8_3070);
+        assert_eq!(h1.prefetch_ctrl, 0x00b8_3070);
         assert_eq!(
             FaultBufferRegMap::gh100(2, 0, 0),
             Err(NvStatus::INVALID_ARGUMENT)

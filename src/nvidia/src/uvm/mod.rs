@@ -32,6 +32,7 @@ pub mod mmu_v3;
 pub mod objects;
 pub mod perf_heuristics;
 pub mod pushbuffer;
+pub mod r620_faults;
 pub mod replayable_faults;
 pub mod status;
 pub mod va_space;
@@ -42,5 +43,7 @@ mod gpu_ops2_tests;
 mod gpu_ops_tests;
 #[cfg(test)]
 mod managed_tests;
+#[cfg(test)]
+mod r620_faults_tests;
 #[cfg(test)]
 mod va_space_tests;

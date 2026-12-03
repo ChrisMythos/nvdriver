@@ -131,14 +131,16 @@ impl FaultPacket {
     /// Computes the graphics subcontext `ve_id` for `family` (`uvm_hal_*_fault_buffer_get_ve_id`).
     ///
     /// On Hopper and Blackwell, `NV_PFAULT_MMU_ENG_ID_GRAPHICS = 384 (0x180)` (`gh100/dev_fault.h`);
-    /// on Volta/Turing/Ampere/Ada, `NV_PFAULT_MMU_ENG_ID_GRAPHICS = 0`.
+    /// on Volta/Turing/Ampere/Ada it is 64 (open-gpu-kernel-modules 620.73.04: swref gv100 dev_fault.h:26,
+    /// hwref/turing/tu102/dev_fault.h:28, hwref/ampere/ga100/dev_fault.h:29; Ada inherits Turing's `get_ve_id`,
+    /// uvm_hal.c:340-372, uvm_turing_fault_buffer.c:136-151).
     pub const fn graphics_ve_id(&self, family: ArchFamily) -> Option<u8> {
         let base: u16 = match family {
             ArchFamily::Hopper
             | ArchFamily::Blackwell1
             | ArchFamily::Blackwell2
             | ArchFamily::Rubin => 384,
-            ArchFamily::Volta | ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => 0,
+            ArchFamily::Volta | ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => 64,
             ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => return None,
         };
         if self.engine_id >= base && (self.engine_id - base) < 64 {
@@ -192,6 +194,18 @@ mod tests {
         assert_eq!(pkt.graphics_ve_id(ArchFamily::Hopper), Some(5));
         assert_eq!(pkt.graphics_ve_id(ArchFamily::Blackwell1), Some(5));
         assert_eq!(pkt.graphics_ve_id(ArchFamily::Volta), None);
+        // Ada: GR subcontext 5 is engine 64 + 5; engines below 64 are not graphics
+        let mut ada = words;
+        ada[6] = 64 + 5;
+        assert_eq!(
+            FaultPacket::decode(&ada).graphics_ve_id(ArchFamily::Ada),
+            Some(5)
+        );
+        ada[6] = 5;
+        assert_eq!(
+            FaultPacket::decode(&ada).graphics_ve_id(ArchFamily::Ada),
+            None
+        );
 
         FaultPacket::clear_valid_raw(&mut words);
         assert!(!FaultPacket::is_valid_raw(&words));
