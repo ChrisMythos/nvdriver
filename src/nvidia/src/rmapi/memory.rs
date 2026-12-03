@@ -1462,8 +1462,10 @@ pub enum GrantZero {
 /// copy-engine scrubber ([`OsMemory::vidmem_scrubber`]) a synchronous memset of it, as
 /// `ceutilsMemset_IMPL` without ASYNC (ce_utils.c:650-773: submit, then `channelWaitForFinishPayload`):
 /// one scrub item per run of [`crate::gpu::ce_utils::scrub_runs`] (at most `SCRUB_MAX_BYTES_PER_LINE` each, the
-/// grant's frame size), then a wait for the last one (ids complete in order). Otherwise, and whenever the
-/// scrubber failed before any part of the memset reached the GPU, the CPU path,
+/// grant's frame size), each waited for in turn while the next one is already submitted, so every run gets the
+/// full `GPU_TIMEOUT_DEFAULT` of a stock memset's wait (the copy engine's fill rate is still unmeasured, scrub
+/// plan unknown H13). Otherwise, and whenever the scrubber failed before any part of the memset reached the
+/// GPU, the CPU path,
 /// [`OsMemory::zero_video`] (Stage 1). A failure invalidates the scrubber (phys_mem_allocator.c:1537).
 /// A failure after a part may have reached the GPU keeps the frames ([`GrantZero::Kept`], status
 /// INVALID_STATE, stock's refusal while its scrubber is invalid, phys_mem_allocator.c:777-788) after the
@@ -1494,34 +1496,38 @@ pub fn zero_grant(os: &mut dyn OsMemory, gpu: u32, grant: &Video) -> GrantZero {
     }
 }
 
-/// The copy-engine part of [`zero_grant`]: every run submitted, then the wait for the last.
+/// The copy-engine part of [`zero_grant`]: each run submitted, the previous one's id waited for after it, the
+/// last one's at the end.
 fn ce_zero(
     os: &mut dyn OsMemory,
     gpu: u32,
     runs: crate::gpu::ce_utils::ScrubRuns,
 ) -> Result<(), ScrubFailure> {
-    let mut last = None;
+    let wait = |os: &mut dyn OsMemory, id: u64| {
+        os.vidmem_scrub_wait(gpu, id)
+            .map(|_| ())
+            .map_err(|status| ScrubFailure {
+                status,
+                may_write: true,
+            })
+    };
+    let mut previous = None;
     for (base, size) in runs {
-        match os.vidmem_scrub_submit(gpu, base, size) {
-            Ok(id) => last = Some(id),
+        let id = os.vidmem_scrub_submit(gpu, base, size).map_err(|failure| {
             // an earlier run of this grant may still be in flight
-            Err(failure) => {
-                return Err(ScrubFailure {
-                    may_write: failure.may_write || last.is_some(),
-                    ..failure
-                });
+            ScrubFailure {
+                may_write: failure.may_write || previous.is_some(),
+                ..failure
             }
+        })?;
+        if let Some(earlier) = previous.replace(id) {
+            wait(os, earlier)?;
         }
     }
-    let Some(id) = last else {
-        return Ok(());
-    };
-    os.vidmem_scrub_wait(gpu, id)
-        .map(|_| ())
-        .map_err(|status| ScrubFailure {
-            status,
-            may_write: true,
-        })
+    match previous {
+        Some(last) => wait(os, last),
+        None => Ok(()),
+    }
 }
 
 /// No operating-system side: page allocation and pinning are unavailable.

@@ -66,6 +66,8 @@ struct Recorder {
     scrub_submit_failure: Option<(usize, ScrubFailure)>,
     scrub_wait_failure: Option<NvStatus>,
     zero_status: Option<NvStatus>,
+    /// Submits and waits in the order they came.
+    scrub_order: Vec<String>,
 }
 
 impl Recorder {
@@ -234,10 +236,13 @@ impl OsMemory for Recorder {
             return Err(failure);
         }
         self.scrub_submits.push((base, size));
-        Ok(100 + self.scrub_submits.len() as u64)
+        let id = 100 + self.scrub_submits.len() as u64;
+        self.scrub_order.push(format!("submit {id}"));
+        Ok(id)
     }
     fn vidmem_scrub_wait(&mut self, _: u32, id: u64) -> Result<u64, NvStatus> {
         self.scrub_waits.push(id);
+        self.scrub_order.push(format!("wait {id}"));
         self.scrub_wait_failure.map_or(Ok(id), Err)
     }
     fn vidmem_scrub_invalidate(&mut self, _: u32) {
@@ -969,9 +974,10 @@ fn zero_grant_without_a_valid_scrubber_takes_the_cpu_path() {
 }
 
 /// Valid: one submit per scrub run (`_scrubCombinePages`: at most SCRUB_MAX_BYTES_PER_LINE, whole frames), covering
-/// the grant exactly, then one wait for the last id; no CPU zero.
+/// the grant exactly; each run's id is waited for once the next run is submitted (each wait has its own 4 s), the
+/// last one's at the end; no CPU zero.
 #[test]
-fn zero_grant_submits_one_memset_per_scrub_run_and_waits_for_the_last() {
+fn zero_grant_submits_one_memset_per_scrub_run_and_waits_for_each() {
     let mut os = Recorder {
         scrubber: ScrubberState::Valid,
         ..Recorder::default()
@@ -996,7 +1002,18 @@ fn zero_grant_submits_one_memset_per_scrub_run_and_waits_for_the_last() {
     }
     assert_eq!(at, big.offset + big.size);
     assert_eq!(os.scrub_submits.len(), 3);
-    assert_eq!(os.scrub_waits, [103]);
+    assert_eq!(os.scrub_waits, [101, 102, 103]);
+    assert_eq!(
+        os.scrub_order,
+        [
+            "submit 101",
+            "submit 102",
+            "wait 101",
+            "submit 103",
+            "wait 102",
+            "wait 103"
+        ]
+    );
     assert!(os.zeroed.is_empty());
     assert_eq!(os.scrub_invalidated, 0);
     // a grant that is not whole frames (never from `video_alloc`) is not split: the CPU path takes it
@@ -1016,14 +1033,20 @@ fn zero_grant_submits_one_memset_per_scrub_run_and_waits_for_the_last() {
 /// land, a wait that timed out): invalidated, zeroed by the CPU too, and kept (INVALID_STATE).
 #[test]
 fn zero_grant_keeps_frames_a_memset_may_still_write() {
-    /// (which submit fails and how, how the wait fails, the outcome)
-    type Case = (Option<(usize, ScrubFailure)>, Option<NvStatus>, GrantZero);
+    /// (which submit fails and how, how the waits fail, the outcome, the waits made)
+    type Case = (
+        Option<(usize, ScrubFailure)>,
+        Option<NvStatus>,
+        GrantZero,
+        usize,
+    );
     let big = grant_of(9 * GIB, 0x20_0000);
     let cases: [Case; 5] = [
         (
             Some((0, ScrubFailure::unsent(status::TIMEOUT))),
             None,
             GrantZero::Zeroed,
+            0,
         ),
         (
             Some((
@@ -1035,24 +1058,29 @@ fn zero_grant_keeps_frames_a_memset_may_still_write() {
             )),
             None,
             GrantZero::Kept(status::INVALID_STATE),
+            0,
         ),
+        // the third run's submit fails once the first one's wait passed: the second may still be in flight
         (
             Some((2, ScrubFailure::unsent(status::TIMEOUT))),
             None,
             GrantZero::Kept(status::INVALID_STATE),
+            1,
         ),
         (
             None,
             Some(status::TIMEOUT),
             GrantZero::Kept(status::INVALID_STATE),
+            1,
         ),
         (
             None,
             Some(status::INVALID_STATE),
             GrantZero::Kept(status::INVALID_STATE),
+            1,
         ),
     ];
-    for (submit, wait, expected) in cases {
+    for (submit, wait, expected, waits) in cases {
         let mut os = Recorder {
             scrubber: ScrubberState::Valid,
             scrub_submit_failure: submit,
@@ -1071,8 +1099,8 @@ fn zero_grant_keeps_frames_a_memset_may_still_write() {
             [(big.offset, big.size)],
             "the CPU zero runs once"
         );
-        // a failed submit is not followed by a wait
-        assert_eq!(os.scrub_waits.len(), usize::from(submit.is_none()));
+        // nothing is waited for after the first failure
+        assert_eq!(os.scrub_waits.len(), waits, "{submit:?} {wait:?}");
     }
     // the CPU zero of the fallback can still refuse
     let mut os = Recorder {
