@@ -561,6 +561,40 @@ pub const ITEM_MAX_BYTES: u64 = ce_utils::SCRUB_MAX_BYTES_PER_LINE;
 /// semaphore's free-entry wait runs past the wrap.
 pub const LOOP_MEMSETS: u32 = 5000;
 
+/// The whole self-test loop's time limit (S11 review; not stock: stock has no such loop). It runs at
+/// the session's first device open with the RM API node's lock held, in sleeps that cannot be
+/// interrupted, so it must stay short even when every memset completes, only late (a GPPut or
+/// doorbell that only partly restarts the channel, unknown H12). 5 s is about ten times the
+/// expected 0.25-0.5 s of 5000 hand-offs and 20 us poll sleeps.
+pub const LOOP_BUDGET_NS: u64 = 5_000_000_000;
+
+/// One memset of the self-test loop (submit to its seen completion) taking longer than this stops
+/// the loop at once (S11 review): about a thousand times the expected tens of microseconds, so a
+/// doorbell that the channel notices only late shows on the first such memset, not after the budget.
+pub const LOOP_SLOW_MEMSET_NS: u64 = 50_000_000;
+
+/// Why the self-test loop stopped early, after a memset it saw complete ([`loop_stop`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopStop {
+    /// The memset took longer than [`LOOP_SLOW_MEMSET_NS`].
+    SlowMemset,
+    /// The loop has run longer than [`LOOP_BUDGET_NS`].
+    Budget,
+}
+
+/// The self-test loop's check after each completed memset (nothing in flight then, so stopping is
+/// safe): `elapsed_ns` since the loop started, `memset_ns` the memset's submit to its seen completion.
+/// A slow memset is reported before the budget.
+pub const fn loop_stop(elapsed_ns: u64, memset_ns: u64) -> Option<LoopStop> {
+    if memset_ns > LOOP_SLOW_MEMSET_NS {
+        Some(LoopStop::SlowMemset)
+    } else if elapsed_ns > LOOP_BUDGET_NS {
+        Some(LoopStop::Budget)
+    } else {
+        None
+    }
+}
+
 /// Contiguous runs of the channel buffer's pages for its mapping: page `i` at
 /// `va + i * 4 KiB` goes to `dma[i]`; consecutive pages whose DMA addresses follow each other
 /// are one `(va, pa, bytes)` run (one PTE run per table, `Ga10xMem::map4k_range`).

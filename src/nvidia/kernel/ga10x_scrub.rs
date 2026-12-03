@@ -581,6 +581,15 @@ fn self_test(g: &mut Ga10xGpu, looped: bool) -> Result<u64, Fail> {
     let ns = ga10x_gsp::now_ns().saturating_sub(start);
     pattern_cleared(g, page, id)?;
     if looped {
+        // the first memset's time, before the loop (S11 review): a loop that stops leaves it in the log too
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 scrubber: self-test memset pass, loop follows (memset ns, payload, loop memsets, loop budget ns)\0",
+            ns,
+            id,
+            u64::from(sc::LOOP_MEMSETS),
+            sc::LOOP_BUDGET_NS,
+        );
         self_test_loop(g, page)?;
     }
     // the copy engine finished with the page (its payload released after the flush)
@@ -627,12 +636,20 @@ fn pattern_cleared(g: &mut Ga10xGpu, page: u64, id: u64) -> Result<(), Fail> {
 
 /// The self-test loop of `r620_scrub_ce=1` (scrub plan S11, hardware unknowns H12/H13): `scrub_channel::LOOP_MEMSETS`
 /// synchronous memsets of the self-test page, more than the GPFIFO's 4096 entries, so the put index wraps and the
-/// host semaphore's free-entry wait (`channelWaitForFreeEntry`, channel_utils.c:388-447) runs across the wrap. After
-/// each wait the completed payload must be exactly the memset's (one memset in flight, payloads in order: the
-/// semaphore advances by one each time). The pattern goes into the page before the last memset, which must clear it.
-/// Notes the submit-to-completion times and the doorbell hand-offs (`Ga10xMem::scrub_kick`, one worker request each).
-/// It runs at the session's first device open with the RM API node's lock held: about 5000 worker requests and sleeps
-/// of 20 us between polls, so that open takes some hundred milliseconds longer in mode 1.
+/// host semaphore's free-entry wait (`channelWaitForFreeEntry`, channel_utils.c:388-447) runs across the wrap. One
+/// memset is in flight at a time and `Ring::progress` refuses a finish semaphore past the last submitted payload, so a
+/// passed wait has completed exactly that memset's payload (the semaphore advances by one each time; the check after
+/// the wait only restates what the guard enforces). The pattern goes into the page before the last memset, which must
+/// clear it. Notes the submit-to-completion times and the doorbell hand-offs (`Ga10xMem::scrub_kick`, one worker
+/// request each).
+///
+/// It runs at the session's first device open with the RM API node's lock held, in sleeps that cannot be interrupted:
+/// about 5000 worker requests and 20 us poll sleeps, expected to take a few hundred milliseconds. So it has limits of
+/// its own (S11 review; `scrub_channel::loop_stop`), checked after each memset was seen complete, when nothing is in
+/// flight: a memset over `LOOP_SLOW_MEMSET_NS` (50 ms) or a loop over `LOOP_BUDGET_NS` (5 s) stops it with ETIMEDOUT,
+/// noting the iteration, the time and min / max, and the usual failed-build path follows (Invalid, client freed, test
+/// page kept reserved). The loop then takes at most the 5 s budget plus the one memset that crossed a limit, which its
+/// free-entry poll and its wait bound at 4 s each.
 #[inline(never)]
 fn self_test_loop(g: &mut Ga10xGpu, page: u64) -> Result<(), Fail> {
     let err = |e: i32| Fail::errno(Step::SelfTest, e);
@@ -641,6 +658,7 @@ fn self_test_loop(g: &mut Ga10xGpu, page: u64) -> Result<(), Fail> {
     g.scrub.kick_max_ns = 0;
     let (mut min, mut max, mut sum, mut wraps) = (u64::MAX, 0u64, 0u64, 0u64);
     let mut id = 0;
+    let loop_start = ga10x_gsp::now_ns();
     for i in 0..sc::LOOP_MEMSETS {
         if i + 1 == sc::LOOP_MEMSETS {
             write_pattern(g, page).map_err(err)?;
@@ -648,7 +666,8 @@ fn self_test_loop(g: &mut Ga10xGpu, page: u64) -> Result<(), Fail> {
         let start = ga10x_gsp::now_ns();
         id = submit(g, page, sc::SELF_TEST_BYTES).map_err(|u| err(u.errno))?;
         wait(g, id).map_err(err)?;
-        let ns = ga10x_gsp::now_ns().saturating_sub(start);
+        let now = ga10x_gsp::now_ns();
+        let ns = now.saturating_sub(start);
         if g.scrub.ring.last_done != id {
             ga10x_gsp::error(
                 g.pci,
@@ -666,6 +685,19 @@ fn self_test_loop(g: &mut Ga10xGpu, page: u64) -> Result<(), Fail> {
         min = min.min(ns);
         max = max.max(ns);
         sum = sum.saturating_add(ns);
+        let elapsed = now.saturating_sub(loop_start);
+        if let Some(stop) = sc::loop_stop(elapsed, ns) {
+            let what: &'static [u8] = match stop {
+                sc::LoopStop::SlowMemset => {
+                    b"R620 scrubber: self-test loop stopped, a memset took over 50 ms (memsets done, loop ns, min ns, max ns)\0"
+                }
+                sc::LoopStop::Budget => {
+                    b"R620 scrubber: self-test loop stopped, over its 5 s budget (memsets done, loop ns, min ns, max ns)\0"
+                }
+            };
+            ga10x_gsp::error(g.pci, what, u64::from(i) + 1, elapsed, min, max);
+            return Err(err(ETIMEDOUT));
+        }
     }
     pattern_cleared(g, page, id)?;
     let s = &g.scrub;

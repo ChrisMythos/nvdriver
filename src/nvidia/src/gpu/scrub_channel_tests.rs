@@ -611,3 +611,52 @@ fn ring_self_test_loop_wraps_and_advances_by_one() {
     assert_eq!(wraps, 1);
     assert_eq!(ring.last_entry, LOOP_MEMSETS % ce_utils::NUM_COPY_BLOCKS);
 }
+
+/// The self-test loop's limits (S11 review): a memset over 50 ms stops it at once, a loop over 5 s
+/// stops it after the memset that crossed the limit, the boundaries themselves pass, and a slow
+/// memset is the reason reported when both hold. The expected loop (5000 memsets of about 100 us)
+/// stays far inside both, and the worst case the budget leaves is bounded: under 5 s of memsets
+/// that each passed, plus the one that crossed it.
+#[test]
+fn self_test_loop_stops_on_a_slow_memset_or_its_budget() {
+    const {
+        assert!(LOOP_SLOW_MEMSET_NS < LOOP_BUDGET_NS);
+        // a memset that completes before its wait runs out can still be too slow
+        assert!(LOOP_SLOW_MEMSET_NS < WAIT_TIMEOUT_US * 1000);
+    }
+    assert_eq!(loop_stop(0, 0), None);
+    assert_eq!(loop_stop(LOOP_BUDGET_NS, LOOP_SLOW_MEMSET_NS), None);
+    assert_eq!(
+        loop_stop(0, LOOP_SLOW_MEMSET_NS + 1),
+        Some(LoopStop::SlowMemset)
+    );
+    assert_eq!(
+        loop_stop(LOOP_BUDGET_NS + 1, 100_000),
+        Some(LoopStop::Budget)
+    );
+    assert_eq!(loop_stop(u64::MAX, u64::MAX), Some(LoopStop::SlowMemset));
+    // the expected loop: 5000 memsets of 100 us each never stop
+    let mut elapsed = 0u64;
+    for _ in 0..LOOP_MEMSETS {
+        elapsed += 100_000;
+        assert_eq!(loop_stop(elapsed, 100_000), None);
+    }
+    // memsets that each complete just under the slow limit (a doorbell noticed late): the budget
+    // stops the loop after about a hundred of them, not after 5000
+    let mut elapsed = 0u64;
+    let mut stopped = None;
+    for i in 1..=LOOP_MEMSETS {
+        elapsed += LOOP_SLOW_MEMSET_NS;
+        if let Some(stop) = loop_stop(elapsed, LOOP_SLOW_MEMSET_NS) {
+            stopped = Some((i, stop));
+            break;
+        }
+    }
+    assert_eq!(
+        stopped,
+        Some((
+            (LOOP_BUDGET_NS / LOOP_SLOW_MEMSET_NS) as u32 + 1,
+            LoopStop::Budget
+        ))
+    );
+}
