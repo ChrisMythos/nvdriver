@@ -462,13 +462,10 @@ impl Pde0Entry for Pde0Slot<'_> {
         unsafe { ptr::read_volatile(p0_cpu.cast::<u64>().add(usize::from(self.slot) * 2)) }
     }
 
-    fn unmapped(&self, index: u16) -> bool {
+    fn unmapped(&self) -> [u64; 8] {
         self.tree
             .unmapped_record(self.p0, self.slot)
-            .is_some_and(|r| {
-                let words = &self.tree.unmapped.as_slice()[r].pages;
-                words[usize::from(index / 64)] >> (index % 64) & 1 != 0
-            })
+            .map_or([0; 8], |r| self.tree.unmapped.as_slice()[r].pages)
     }
 
     fn unmapped_known(&self) -> bool {

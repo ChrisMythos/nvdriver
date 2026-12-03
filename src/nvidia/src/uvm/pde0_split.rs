@@ -28,8 +28,9 @@ pub trait Pde0Entry {
     fn table(&self) -> Option<Self::Table>;
     /// The low 8 bytes of the entry: a 2 MiB PTE when bit 0 (`NV_MMU_VER2_PTE_VALID`) is set.
     fn low(&self) -> u64;
-    /// Whether [`unmap_4k`] recorded page `index` (0..512) since the entry's 2 MiB PTE was written.
-    fn unmapped(&self, index: u16) -> bool;
+    /// The pages [`unmap_4k`] recorded since the entry's 2 MiB PTE was written: bit `i % 64` of word `i / 64` for
+    /// page `i` (0..512), all 0 without a record. [`write_4k`] reads it once per split.
+    fn unmapped(&self) -> [u64; 8];
     /// `false` once [`Self::set_unmapped`] failed: [`Self::unmapped`] may then miss a page.
     fn unmapped_known(&self) -> bool;
     /// Records page `index` (0..512) as unmapped; `false` without memory for the record.
@@ -177,10 +178,11 @@ pub fn write_4k<E: Pde0Entry>(entry: &mut E, index: u16, pte: u64) -> Write4k {
         entry.end_split();
         return Write4k::NoMemory;
     };
+    let unmapped = entry.unmapped();
     for i in 0..512u16 {
         let value = if i == index {
             pte
-        } else if entry.unmapped(i) {
+        } else if unmapped[usize::from(i / 64)] >> (i % 64) & 1 != 0 {
             0
         } else {
             mmu_v2::split_2m_pte(pte_2m, usize::from(i))
