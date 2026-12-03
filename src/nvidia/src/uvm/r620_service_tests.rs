@@ -361,6 +361,7 @@ fn entry(inst: u64, pdb: u64) -> InstanceEntry {
         tsg_max_subctx: 2,
         smc_ve_id_offset: 0,
         va_space: pdb,
+        chid: 8,
     }
 }
 
@@ -461,6 +462,15 @@ struct Gpu {
     held: Vec<Lock>,
     taken: BTreeSet<u8>,
     fail_pushes: bool,
+    // ---- mode 3 (managed plan S4a): the driver's block service ----
+    /// The live managed blocks (2 MiB windows) of each tree's owner, by the tree's PDB; a tree not here is gone.
+    managed: Vec<(u64, BTreeSet<u64>)>,
+    /// The blocks mapped by the service, (PDB, window): a fault there succeeds at the next replay.
+    mapped: BTreeSet<(u64, u64)>,
+    /// The tree with this PDB is destroyed at the `n`-th block service (detached: never found again).
+    destroy_at: Option<(u32, u64)>,
+    service_calls: u32,
+    fail_invalidate: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -468,7 +478,11 @@ enum Push {
     Global(Phys),
     Va(Phys, u64, u32, CancelVaMode),
     Replay(Replay),
+    /// Mode 3: the block service's MAP invalidate of this PDB.
+    Inval(u64),
 }
+
+const WINDOW: u64 = 0x20_0000;
 
 impl Gpu {
     fn new(size: u32, table: Vec<InstanceEntry>) -> Self {
@@ -492,7 +506,36 @@ impl Gpu {
             held: Vec::new(),
             taken: BTreeSet::new(),
             fail_pushes: false,
+            managed: Vec::new(),
+            mapped: BTreeSet::new(),
+            destroy_at: None,
+            service_calls: 0,
+            fail_invalidate: false,
         }
+    }
+
+    /// Whether `p`'s access would now succeed: its block is mapped in its VA space's tree.
+    fn serviced(&self, p: &Pending) -> bool {
+        self.pdb_of(p.inst)
+            .is_some_and(|pdb| self.mapped.contains(&(pdb, p.addr & !(WINDOW - 1))))
+    }
+
+    /// A lock taken under the service lock, then dropped (the driver's block service takes them in this order).
+    fn take(&mut self, l: Lock) {
+        let rank = |l: Lock| match l {
+            Lock::ManagedRead => 1,
+            Lock::Block => 2,
+            Lock::Pt => 3,
+            Lock::Producer => 4,
+            _ => 99,
+        };
+        assert!(
+            self.held.iter().skip(1).all(|h| rank(*h) < rank(l)),
+            "{l:?} taken under {:?}",
+            self.held
+        );
+        self.held.push(l);
+        self.taken.insert(l as u8);
     }
 
     /// The service lock as the driver's caller holds it.
@@ -603,7 +646,54 @@ impl FaultHw for Gpu {
 }
 
 impl ServiceIo for Gpu {
-    const TAKES: &'static [Lock] = &[Lock::Producer];
+    const TAKES: &'static [Lock] = &[Lock::Producer, Lock::ManagedRead, Lock::Block, Lock::Pt];
+
+    /// The driver's block service (`uvm_managed::service_fault`): `managed_sem` for reading, the tree found by its
+    /// PDB under the page-tree lock, the owner's live block holding the address, the block's mutex, the mapping under
+    /// the page-tree lock, then the MAP invalidate pushed under the block (the producer) and waited for.
+    fn service_fault(&mut self, pdb: u64, f: &rf::Fault) -> Serviced {
+        self.check_service();
+        self.service_calls += 1;
+        if let Some((n, gone)) = self.destroy_at
+            && n == self.service_calls
+        {
+            // `destroy_gpu_va_space` detaches the tree under `managed_sem` for writing: between two services
+            self.managed.retain(|(p, _)| *p != gone);
+            self.mapped.retain(|(p, _)| *p != gone);
+        }
+        self.take(Lock::ManagedRead);
+        self.take(Lock::Pt);
+        assert_eq!(self.held.pop(), Some(Lock::Pt));
+        let window = f.fault_address & !(WINDOW - 1);
+        let live = self
+            .managed
+            .iter()
+            .find(|(p, _)| *p == pdb)
+            .is_some_and(|(_, blocks)| blocks.contains(&window));
+        if !live {
+            assert_eq!(self.held.pop(), Some(Lock::ManagedRead));
+            return Serviced::NotManaged;
+        }
+        self.take(Lock::Block);
+        self.take(Lock::Pt);
+        let wrote = self.mapped.insert((pdb, window));
+        assert_eq!(self.held.pop(), Some(Lock::Pt));
+        let r = if wrote {
+            self.take(Lock::Producer);
+            self.pushes.push(Push::Inval(pdb));
+            assert_eq!(self.held.pop(), Some(Lock::Producer));
+            if self.fail_invalidate {
+                Serviced::Failed(-110)
+            } else {
+                Serviced::Mapped
+            }
+        } else {
+            Serviced::Mapped
+        };
+        assert_eq!(self.held.pop(), Some(Lock::Block));
+        assert_eq!(self.held.pop(), Some(Lock::ManagedRead));
+        r
+    }
 
     fn cancel_global(&mut self, instance: Phys) -> Result<(), i32> {
         self.producer(|g| {
@@ -669,8 +759,14 @@ impl ServiceIo for Gpu {
                 return Err(-110);
             }
             g.replayed += 1;
-            // the uTLBs retry: stale faults succeed, prefetch faults are not replayed, the rest fault again
-            g.pending.retain(|p| !p.stale && p.access != PREFETCH);
+            // the uTLBs retry: stale faults and faults whose block was mapped succeed, prefetch faults are not
+            // replayed, the rest fault again
+            let done: Vec<bool> = g.pending.iter().map(|p| g.serviced(p)).collect();
+            let mut k = 0;
+            g.pending.retain(|p| {
+                k += 1;
+                !p.stale && p.access != PREFETCH && !done[k - 1]
+            });
             let again = g.pending.clone();
             for p in again {
                 g.report(p, 0);
@@ -1145,4 +1241,254 @@ fn the_decode_context_follows_the_ada_hal() {
     assert_eq!(ServiceState::EMPTY.ring.max_faults, 0);
     assert_eq!(ServiceState::new(4096, CTX).max_batch_size, 256);
     assert_eq!(ServiceState::new(64, CTX).max_batch_size, 64);
+}
+
+// ---- mode 3 (managed plan S4a): servicing into the owner's managed blocks ----
+
+/// A mode-3 harness: `managed` lists each tree's (PDB) live managed blocks.
+fn harness3(size: u32, table: Vec<InstanceEntry>, managed: Vec<(u64, BTreeSet<u64>)>) -> Harness {
+    let mut h = Harness::new(size, table);
+    h.st.servicing = true;
+    h.gpu.managed = managed;
+    h
+}
+
+const PDB_B: u64 = 0x2_3456_7000;
+const INST_B: u64 = 0x5_ff32_0000;
+const BLOCK: u64 = 0x7f00_0020_0000;
+
+fn blocks(windows: &[u64]) -> BTreeSet<u64> {
+    windows.iter().copied().collect()
+}
+
+#[test]
+fn a_fault_in_an_own_managed_block_is_mapped_invalidated_and_replayed() {
+    let mut h = harness3(64, vec![entry(KNOWN, PDB)], vec![(PDB, blocks(&[BLOCK]))]);
+    h.gpu.fault(pending(1, KNOWN, BLOCK + 0x3000, WRITE), 0);
+    h.gpu.fault(pending(2, KNOWN, BLOCK + 0x3000, READ), 0);
+    h.gpu.fault(pending(3, KNOWN, BLOCK + 0x1f_f000, READ), 0);
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    assert!(h.gpu.cancelled.is_empty(), "{:?}", h.gpu.cancelled);
+    assert!(h.gpu.pending.is_empty());
+    // one invalidate for the block (the duplicate and the second page found it mapped), before the replay
+    let inval = h.gpu.pushes.iter().position(|p| *p == Push::Inval(PDB));
+    let replay = h
+        .gpu
+        .pushes
+        .iter()
+        .position(|p| *p == Push::Replay(Replay::Start));
+    assert!(inval.is_some() && replay.is_some() && inval < replay);
+    assert_eq!(
+        h.gpu
+            .pushes
+            .iter()
+            .filter(|p| matches!(p, Push::Inval(_)))
+            .count(),
+        1
+    );
+    assert!(h.st.stats.serviced >= 2);
+    assert!(h.gpu.mapped.contains(&(PDB, BLOCK)));
+}
+
+#[test]
+fn another_process_s_block_at_the_same_va_is_never_mapped_into_this_tree() {
+    // process A (PDB) has the block; process B (PDB_B) faults at the same VA without one
+    let mut h = harness3(
+        64,
+        vec![entry(KNOWN, PDB), entry(INST_B, PDB_B)],
+        vec![(PDB, blocks(&[BLOCK])), (PDB_B, blocks(&[]))],
+    );
+    h.gpu.fault(pending(1, INST_B, BLOCK + 0x5000, WRITE), 0);
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    assert!(!h.gpu.mapped.iter().any(|(pdb, _)| *pdb == PDB_B));
+    assert!(!h.gpu.mapped.contains(&(PDB, BLOCK)));
+    assert_eq!(h.gpu.cancelled.len(), 1);
+    assert_eq!(h.gpu.cancelled[0].1, Cancel::Va(PDB_B));
+}
+
+#[test]
+fn a_tree_destroyed_mid_pass_gives_a_cancel_not_a_mapping() {
+    let mut h = harness3(
+        64,
+        vec![entry(KNOWN, PDB), entry(INST_B, PDB_B)],
+        vec![(PDB, blocks(&[BLOCK])), (PDB_B, blocks(&[BLOCK]))],
+    );
+    // the first service maps one tree's block; the other tree goes right before the second service
+    h.gpu.fault(pending(1, INST_B, BLOCK + 0x1000, WRITE), 0);
+    h.gpu.fault(pending(2, KNOWN, BLOCK + 0x1000, WRITE), 0);
+    // the batch is sorted by PDB: PDB (0x1_2345_6000) comes before PDB_B, so PDB's fault is the first service
+    h.gpu.destroy_at = Some((2, PDB_B));
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    assert!(h.gpu.mapped.contains(&(PDB, BLOCK)));
+    assert!(!h.gpu.mapped.iter().any(|(pdb, _)| *pdb == PDB_B));
+    assert!(h
+        .gpu
+        .cancelled
+        .iter()
+        .any(|(p, how)| p.id == 1 && *how == Cancel::Va(PDB_B)));
+    assert!(!h.gpu.cancelled.iter().any(|(p, _)| p.id == 2));
+}
+
+#[test]
+fn a_failed_invalidate_ends_the_pass_with_the_push_error() {
+    let mut h = harness3(64, vec![entry(KNOWN, PDB)], vec![(PDB, blocks(&[BLOCK]))]);
+    h.gpu.fail_invalidate = true;
+    h.gpu.fault(pending(1, KNOWN, BLOCK, WRITE), 0);
+    let p = h.pass();
+    assert_eq!(p.result, Err(ServiceError::Push(-110)));
+    assert!(h.gpu.cancelled.is_empty());
+}
+
+#[test]
+fn a_prefetch_in_a_managed_block_is_mapped_and_outside_one_never_cancelled() {
+    let mut h = harness3(64, vec![entry(KNOWN, PDB)], vec![(PDB, blocks(&[BLOCK]))]);
+    h.gpu.fault(pending(1, KNOWN, BLOCK + 0x8000, PREFETCH), 0);
+    h.gpu
+        .fault(pending(2, KNOWN, 0x7f30_0000_0000, PREFETCH), 0);
+    assert!(h.pass().result.is_ok());
+    assert!(h.gpu.mapped.contains(&(PDB, BLOCK)));
+    assert!(h.gpu.cancelled.is_empty());
+    assert_eq!(h.st.stats.invalid_prefetch, 1);
+}
+
+/// The servicer fuzz the plan asks for: a fake ring and instance table, several processes' trees with managed blocks
+/// at overlapping VAs, stale and prefetch faults, trees destroyed mid-pass. Every own-range fault is mapped and never
+/// cancelled (unless its tree went), every other real fault is cancelled, every pass that found faults ends in a
+/// replay, nothing but `managed_sem` for reading, a block, the page-tree lock and the producer is ever taken under the
+/// service lock (the model asserts their order; no RPC, no worker, no `nv_rs_uvm_lock` can be), and nothing is mapped
+/// into another process's tree.
+#[test]
+fn fuzz_mode3_servicer_maps_own_blocks_and_cancels_the_rest() {
+    let (mut serviced, mut cancels, mut destroyed) = (0u64, 0u64, 0u32);
+    for seed in 1..=64u64 {
+        let mut rng = Rng(0x51ed_270b_1a2c_3e4f ^ seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
+        let size = [16u32, 64, 256][(seed % 3) as usize];
+        let insts: Vec<u64> = (0..4).map(|i| 0x4_0000_0000 + (i << 16)).collect();
+        let pdbs = [0x10_0000u64, 0x20_0000, 0x30_0000, 0x10_0000];
+        let table: Vec<InstanceEntry> = (0..4).map(|i| entry(insts[i], pdbs[i])).collect();
+        let base = 0x7f00_0000_0000u64;
+        // each tree owns a random half of 8 blocks at the same VAs (processes at one VA)
+        let managed: Vec<(u64, BTreeSet<u64>)> = pdbs[..3]
+            .iter()
+            .map(|&pdb| {
+                (
+                    pdb,
+                    (0..8u64)
+                        .filter(|_| rng.below(2) == 0)
+                        .map(|b| base + b * WINDOW)
+                        .collect(),
+                )
+            })
+            .collect();
+        let owned = |pdb: u64, addr: u64| {
+            managed
+                .iter()
+                .any(|(p, bl)| *p == pdb && bl.contains(&(addr & !(WINDOW - 1))))
+        };
+        let mut h = harness3(size, table, managed.clone());
+        if seed % 4 == 0 {
+            h.gpu.destroy_at = Some((1 + rng.below(6) as u32, pdbs[(seed % 3) as usize]));
+        }
+        let mut id = 0u32;
+        let mut own = Vec::new();
+        let mut foreign = Vec::new();
+        for _round in 0..30 {
+            for _ in 0..rng.below(10) {
+                id += 1;
+                let i = rng.below(4) as usize;
+                let addr = base + rng.below(8) * WINDOW + (rng.below(512) << 12);
+                let mut p = pending(id, insts[i], addr, [READ, WRITE][rng.below(2) as usize]);
+                p.client = [0x10, 0x00, 0x01, 0x02][rng.below(4) as usize];
+                p.gpc = rng.below(3) as u32;
+                match rng.below(10) {
+                    0..=1 => p.access = PREFETCH,
+                    2 => {
+                        p.addr = 0x7f80_0000_0000 + (rng.below(64) << 12);
+                        p.stale = true;
+                    }
+                    _ => {
+                        if owned(pdbs[i], p.addr) {
+                            own.push(p);
+                        } else {
+                            foreign.push(p);
+                        }
+                    }
+                }
+                let late = if rng.below(6) == 0 {
+                    1 + rng.below(3) as u32
+                } else {
+                    0
+                };
+                h.gpu.fault(p, late);
+            }
+            let before = h.gpu.pushes.len();
+            let pass = h.pass();
+            assert!(pass.result.is_ok(), "seed {seed}: {:?}", pass.result);
+            if pass.pending {
+                assert!(
+                    h.gpu.pushes[before..].contains(&Push::Replay(Replay::Start)),
+                    "seed {seed}: a pass without a replay"
+                );
+            }
+        }
+        for _ in 0..200 {
+            if h.gpu.pending.is_empty() && h.gpu.get == h.gpu.put {
+                break;
+            }
+            assert!(h.pass().result.is_ok());
+        }
+        assert!(h.gpu.pending.is_empty(), "seed {seed}: faults left");
+        let gone = h
+            .gpu
+            .destroy_at
+            .filter(|(n, _)| *n <= h.gpu.service_calls)
+            .map(|(_, pdb)| pdb);
+        let cancelled: BTreeSet<u32> = h.gpu.cancelled.iter().map(|(p, _)| p.id).collect();
+        for p in &own {
+            let pdb = h.gpu.pdb_of(p.inst).unwrap();
+            if Some(pdb) != gone {
+                assert!(
+                    !cancelled.contains(&p.id),
+                    "seed {seed}: own fault {p:?} cancelled"
+                );
+            }
+        }
+        for p in &foreign {
+            assert!(
+                cancelled.contains(&p.id),
+                "seed {seed}: foreign fault {p:?} not cancelled"
+            );
+        }
+        for &(pdb, window) in &h.gpu.mapped {
+            assert!(
+                owned(pdb, window),
+                "seed {seed}: block {window:#x} mapped into {pdb:#x}"
+            );
+        }
+        for &(p, how) in &h.gpu.cancelled {
+            if let Cancel::Va(_) = how {
+                assert_ne!(p.access, PREFETCH, "seed {seed}: a prefetch cancelled");
+                assert!(!p.stale, "seed {seed}: a stale fault cancelled");
+            }
+        }
+        for l in &h.gpu.taken {
+            assert!(
+                [
+                    Lock::Producer as u8,
+                    Lock::ManagedRead as u8,
+                    Lock::Block as u8,
+                    Lock::Pt as u8
+                ]
+                .contains(l),
+                "seed {seed}: lock {l} taken"
+            );
+        }
+        serviced += h.st.stats.serviced;
+        cancels += h.st.stats.cancels_va;
+        destroyed += u32::from(gone.is_some());
+    }
+    assert!(serviced > 0 && cancels > 0 && destroyed > 0);
 }

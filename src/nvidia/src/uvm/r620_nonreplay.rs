@@ -1,0 +1,378 @@
+//! The R620 GPU's non-replayable faults, managed plan stage S4a (`nvdriver-work/notes/managed-plan.json`,
+//! `uvm_r620_faults=3`): the client shadow fault buffer CPU-RM registers with GSP-RM for UVM, its queue, and the
+//! service of one fault, as pure code. The kernel side (`kernel/uvm_r620.rs`) supplies the memory, the BAR0 accesses,
+//! the block service and the locks.
+//!
+//! Stock paths: `kernel-open/nvidia-uvm/...` and `src/nvidia/...` of open-gpu-kernel-modules 620.73.04.
+//! - CPU-RM, for a GSP client without Hopper CC: `_kgmmuClientShadowFaultBufferQueueAllocate` (kern_gmmu.c:1491-1558:
+//!   one `GMMU_SHADOW_FAULT_BUF`, contiguous, CPU-cached system memory), `_kgmmuClientShadowFaultBufferPagesAllocate`
+//!   (:1594-1676: `RM_PAGE_ALIGN_UP(size) + RM_PAGE_ALIGN_UP(metadata size)`, CPU-cached system memory, mapped),
+//!   `kgmmuClientShadowFaultBufferRegister_IMPL` (:1713-1856: `queueInitNonManaged(pQueue, size / NVC369_BUF_SIZE)`,
+//!   then `NV2080_CTRL_CMD_INTERNAL_GMMU_REGISTER_CLIENT_SHADOW_FAULT_BUFFER` on GSP-RM's internal client and subdevice
+//!   with the queue's and every page's GPU address) and `kgmmuClientShadowFaultBufferUnregister_IMPL` (:1858-1909:
+//!   `..._UNREGISTER_CLIENT_SHADOW_FAULT_BUFFER` with the type, then `queueDestroy`); reached from UVM's
+//!   `NVC369_CTRL_CMD_MMU_FAULT_BUFFER_REGISTER_NON_REPLAY_BUF` (mmu_fault_buffer_ctrl.c:34-85).
+//! - GSP-RM (physical RM, open tree; the closed 620.70.06 build is inferred to match): a CE or PBDMA fault whose
+//!   REPLAYABLE_FAULT_EN is set goes to the client shadow buffer when one is registered
+//!   (`_kgmmuFaultEntryRmServiceable_GV100`, kern_gmmu_gv100.c:622-736), pushed with `queuePushNonManaged`
+//!   (`kgmmuCopyFaultPacketToClientShadowBuffer_GV100`, :1248-1280); everything else RM services (RC).
+//! - The queue (containers/queue.h:52-61, queue.c): `Queue { capacity, pAllocator, pData, msgSize, getIdx (64-byte
+//!   aligned), putIdx (64-byte aligned) }`; GET == PUT is empty, one entry stays free; the consumer copies the entry at
+//!   GET, fences, then writes GET + 1 mod capacity (`circularQueuePopAndCopyNonManaged_IMPL`).
+//! - UVM: `nvGpuOpsHasPendingNonReplayableFaults` / `nvGpuOpsGetNonReplayableFaults` (nv_gpu_ops.c:9921-10072: pops
+//!   every entry), `uvm_parent_gpu_service_non_replayable_fault_buffer` and `service_fault_once`
+//!   (uvm_gpu_non_replayable_faults.c:651-893): the fault's VA space and user channel by instance pointer (none: the
+//!   entry is ignored), a managed fault serviced in its block, then the faulted channel cleared; a fatal fault, or one
+//!   outside any managed block, has its channel killed (`schedule_kill_channel`: REPORT_NON_REPLAYABLE_FAULT to RM from
+//!   a separate work item).
+//! - The clear, bare-metal Ampere/Ada (`use_clear_faulted_channel_sw_method` false without SR-IOV or a BAR0 decoupler,
+//!   uvm_gpu_non_replayable_faults.c:263-283; `has_clear_faulted_channel_method` false on Ampere/Ada):
+//!   `clear_faulted_register_on_gpu` (:333-352: the tracker waited for first) ->
+//!   `uvm_hal_ampere_host_clear_faulted_channel_register` (uvm_ampere_host.c:108-142): wait for the channel's FAULTED
+//!   bit in its CHRAM register, write the RESET value, `wmb()`, write the work-submit token to the runlist's internal
+//!   doorbell. The register is `CHRAM_PRI_BASE(runlist) + NV_CHRAM_CHANNEL(ChID)` and the doorbell
+//!   `RUNLIST_PRI_BASE(runlist) + NV_RUNLIST_INTERNAL_DOORBELL` with the token `CHID` only (nv_gpu_ops.c:10618-10660,
+//!   both bases from the device info table's engine data, `kfifoEngineInfoXlate_GM107`, kernel_fifo_gm107.c:674-760).
+#![forbid(unsafe_code)]
+
+use super::r620_faults::{decode, lookup, DecodeCtx, EngineType, Fault, InstanceEntry, Lookup};
+use super::r620_service::Serviced;
+
+// ---- REGISTER / UNREGISTER (ctrl2080internal.h:1853-1912) ----
+
+/// `NV2080_CTRL_CMD_INTERNAL_GMMU_REGISTER_CLIENT_SHADOW_FAULT_BUFFER` (ctrl2080internal.h:1881).
+pub const REGISTER_SHADOW_CMD: u32 = 0x2080_0a9d;
+/// sizeof its parameters (ctrl2080internal.h:1886-1893): the queue's address at 0, the buffer size at 8, the metadata
+/// size at 12, 3000 page addresses from 16, the type at 24016, the shared memory address at 24024.
+pub const REGISTER_SHADOW_PARAMS: usize = 24032;
+pub const SHADOW_MAX_PAGES: u32 = 3000;
+pub const REGISTER_QUEUE_OFFSET: usize = 0;
+pub const REGISTER_SIZE_OFFSET: usize = 8;
+pub const REGISTER_METADATA_SIZE_OFFSET: usize = 12;
+pub const REGISTER_PTE_OFFSET: usize = 16;
+pub const REGISTER_TYPE_OFFSET: usize = 24016;
+pub const REGISTER_SHARED_OFFSET: usize = 24024;
+/// `NV2080_CTRL_CMD_INTERNAL_GMMU_UNREGISTER_CLIENT_SHADOW_FAULT_BUFFER` (ctrl2080internal.h:1906), 4 bytes of
+/// parameters (the type).
+pub const UNREGISTER_SHADOW_CMD: u32 = 0x2080_0a9e;
+pub const UNREGISTER_SHADOW_PARAMS: usize = 4;
+/// `NV2080_CTRL_FAULT_BUFFER_NON_REPLAYABLE` (ctrl2080internal.h:1854).
+pub const FAULT_BUFFER_NON_REPLAYABLE: u32 = 0;
+/// `NV2080_CTRL_CMD_GPU_REPORT_NON_REPLAYABLE_FAULT` (ctrl2080gpu.h:2910): RMCTRL_FLAGS_ROUTE_TO_PHYSICAL
+/// (g_subdevice_nvoc.c:4913), so GSP-RM's handler (`kgmmuHandleNonReplayableFaultPacket`) RCs the channel; 32 bytes of
+/// parameters, the packet.
+pub const REPORT_NON_REPLAYABLE_CMD: u32 = 0x2080_0177;
+pub const REPORT_NON_REPLAYABLE_PARAMS: usize = 32;
+
+/// `NVC369_BUF_SIZE` (clc369.h:35).
+pub const PACKET_BYTES: u32 = 32;
+const RM_PAGE: u32 = 0x1000;
+
+/// The shadow buffer CPU-RM allocates for the non-replayable faults (kern_gmmu.c:1594-1676, 1745-1764).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShadowGeometry {
+    /// `nonReplayableFaultBufferSize` of GMMU_GET_STATIC_INFO.
+    pub size: u32,
+    /// `nonReplayableShadowFaultBufferMetadataSize`.
+    pub metadata_size: u32,
+    /// `RM_PAGE_ALIGN_UP(size) + RM_PAGE_ALIGN_UP(metadata_size)`, in 4 KiB pages.
+    pub pages: u32,
+    /// `queueCapacity = faultBufferSize / NVC369_BUF_SIZE` (kern_gmmu.c:1756).
+    pub capacity: u32,
+}
+
+/// Why the shadow buffer cannot be registered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowUnfit {
+    /// The static info reports no non-replayable buffer (CPU-RM asserts it is not 0, kern_gmmu.c:1946).
+    Empty,
+    /// More pages than the parameters hold: CPU-RM's NV_ERR_BUFFER_TOO_SMALL (kern_gmmu.c:1802-1808).
+    TooManyPages(u32),
+}
+
+impl ShadowGeometry {
+    pub const fn new(size: u32, metadata_size: u32) -> Result<Self, ShadowUnfit> {
+        let capacity = size / PACKET_BYTES;
+        if size == 0 || capacity == 0 {
+            return Err(ShadowUnfit::Empty);
+        }
+        let pages = size.div_ceil(RM_PAGE) as u64 + metadata_size.div_ceil(RM_PAGE) as u64;
+        if pages > SHADOW_MAX_PAGES as u64 {
+            return Err(ShadowUnfit::TooManyPages(if pages > u32::MAX as u64 {
+                u32::MAX
+            } else {
+                pages as u32
+            }));
+        }
+        Ok(Self {
+            size,
+            metadata_size,
+            pages: pages as u32,
+            capacity,
+        })
+    }
+}
+
+/// The REGISTER parameters in `p` (24032 bytes, the caller's heap), every byte zeroed first (`portMemSet`,
+/// kern_gmmu.c:1797-1798): the queue's GPU address, the sizes, the type `NON_REPLAYABLE`, no shared memory; the pages'
+/// addresses are the caller's ([`register_pte`]). `None`: `p` is too short.
+pub fn register_header(p: &mut [u8], queue_dma: u64, geo: &ShadowGeometry) -> Option<()> {
+    let p = p.get_mut(..REGISTER_SHADOW_PARAMS)?;
+    // byte by byte through `black_box`, so the kernel object gets no `memset` call (check_kernel_module.py)
+    for b in p.iter_mut() {
+        *b = core::hint::black_box(0);
+    }
+    p[REGISTER_QUEUE_OFFSET..REGISTER_QUEUE_OFFSET + 8].copy_from_slice(&queue_dma.to_le_bytes());
+    p[REGISTER_SIZE_OFFSET..REGISTER_SIZE_OFFSET + 4].copy_from_slice(&geo.size.to_le_bytes());
+    p[REGISTER_METADATA_SIZE_OFFSET..REGISTER_METADATA_SIZE_OFFSET + 4]
+        .copy_from_slice(&geo.metadata_size.to_le_bytes());
+    p[REGISTER_TYPE_OFFSET..REGISTER_TYPE_OFFSET + 4]
+        .copy_from_slice(&FAULT_BUFFER_NON_REPLAYABLE.to_le_bytes());
+    Some(())
+}
+
+/// Page `index`'s GPU address into the REGISTER parameters (`memdescGetPhysAddrs(.., AT_GPU, 0, RM_PAGE_SIZE, ..)`,
+/// kern_gmmu.c:1810-1813). False: past the parameters.
+pub fn register_pte(p: &mut [u8], index: u32, dma: u64) -> bool {
+    if index >= SHADOW_MAX_PAGES {
+        return false;
+    }
+    let at = REGISTER_PTE_OFFSET + 8 * index as usize;
+    match p.get_mut(at..at + 8) {
+        Some(s) => {
+            s.copy_from_slice(&dma.to_le_bytes());
+            true
+        }
+        None => false,
+    }
+}
+
+/// The UNREGISTER parameters (ctrl2080internal.h:1910-1912): the type.
+pub fn unregister_params() -> [u8; UNREGISTER_SHADOW_PARAMS] {
+    FAULT_BUFFER_NON_REPLAYABLE.to_le_bytes()
+}
+
+// ---- the queue (containers/queue.h:52-61, queue.c) ----
+
+/// `sizeof(Queue)` on a 64-bit build: `getIdx` and `putIdx` are each 64-byte aligned (`NV_ALIGN_BYTES(64)`).
+pub const QUEUE_BYTES: usize = 192;
+pub const QUEUE_CAPACITY: usize = 0;
+pub const QUEUE_ALLOCATOR: usize = 8;
+pub const QUEUE_DATA: usize = 16;
+pub const QUEUE_MSG_SIZE: usize = 24;
+pub const QUEUE_GET: usize = 64;
+pub const QUEUE_PUT: usize = 128;
+
+/// The queue header and the packets, as the kernel side maps them: the header in its contiguous page, packet `i` at
+/// byte `32 * i` of the buffer pages' CPU mapping (`_kgmmuClientShadowBufferQueueCopyData`, kern_gmmu.c:1464-1489).
+pub trait QueueMem {
+    fn rd64(&mut self, offset: usize) -> u64;
+    fn wr64(&mut self, offset: usize, value: u64);
+    /// The eight dwords of entry `index` (< the capacity).
+    fn packet(&mut self, index: u64) -> [u32; 8];
+    /// `portAtomicMemoryFenceLoad()`: the reads before it complete first.
+    fn fence_load(&mut self);
+}
+
+/// `circularQueueInitNonManaged_IMPL` -> `circularQueueInitCommon` (queue.c:28-47, 106-114): no data pointer, no
+/// allocator, the message size, the capacity, GET and PUT 0.
+pub fn queue_init(q: &mut impl QueueMem, capacity: u32) {
+    q.wr64(QUEUE_DATA, 0);
+    q.wr64(QUEUE_ALLOCATOR, 0);
+    q.wr64(QUEUE_MSG_SIZE, u64::from(PACKET_BYTES));
+    q.wr64(QUEUE_CAPACITY, u64::from(capacity));
+    q.wr64(QUEUE_GET, 0);
+    q.wr64(QUEUE_PUT, 0);
+}
+
+/// `queueGetCount` (queue.c:49-63).
+const fn count(get: u64, put: u64, capacity: u64) -> u64 {
+    if put >= get {
+        put - get
+    } else {
+        put.wrapping_add(capacity).wrapping_sub(get)
+    }
+}
+
+/// What [`pop`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Popped {
+    Empty,
+    Packet([u32; 8]),
+    /// The header holds what this driver never wrote and GSP-RM's push never makes (a capacity or message size other
+    /// than [`queue_init`]'s, a GET or PUT at or past the capacity): nothing is read or written (deviation: stock
+    /// trusts the shared header).
+    Corrupt,
+}
+
+/// `circularQueueIsEmpty_IMPL` (queue.c:136-141), `nvGpuOpsHasPendingNonReplayableFaults` (nv_gpu_ops.c:9950-9958).
+pub fn pending(q: &mut impl QueueMem, capacity: u32) -> bool {
+    let (get, put) = (q.rd64(QUEUE_GET), q.rd64(QUEUE_PUT));
+    get < u64::from(capacity) && put < u64::from(capacity) && get != put
+}
+
+/// `circularQueuePopAndCopyNonManaged_IMPL` (queue.c:241-264): the entry at GET copied out when the queue is not
+/// empty, a load fence, then GET advanced (mod the capacity).
+pub fn pop(q: &mut impl QueueMem, capacity: u32) -> Popped {
+    let cap = q.rd64(QUEUE_CAPACITY);
+    let msg = q.rd64(QUEUE_MSG_SIZE);
+    let get = q.rd64(QUEUE_GET);
+    let put = q.rd64(QUEUE_PUT);
+    if cap != u64::from(capacity) || msg != u64::from(PACKET_BYTES) || get >= cap || put >= cap {
+        return Popped::Corrupt;
+    }
+    if count(get, put, cap) == 0 {
+        return Popped::Empty;
+    }
+    // the producer's data landed before its PUT (`portAtomicMemoryFenceStore`, queue.c:209-211): read after PUT
+    q.fence_load();
+    let w = q.packet(get);
+    q.fence_load();
+    q.wr64(QUEUE_GET, (get + 1) % cap);
+    Popped::Packet(w)
+}
+
+// ---- the channel clear (uvm_ampere_host.c:108-142, nv_gpu_ops.c:10618-10660) ----
+
+/// `ENGINE_INFO_TYPE_RUNLIST_PRI_BASE` and `ENGINE_INFO_TYPE_CHRAM_PRI_BASE` in a device info entry's `engineData`
+/// (engine_info.h:37-121: 11 and 14).
+pub const ENGINE_DATA_RUNLIST_PRI_BASE: usize = 11;
+pub const ENGINE_DATA_CHRAM_PRI_BASE: usize = 14;
+/// `NV_CHRAM_CHANNEL(i)` (hwref/ampere/ga100/dev_runlist.h:26).
+pub const fn chram_channel(chram_pri_base: u32, chid: u32) -> u32 {
+    chram_pri_base.wrapping_add(chid.wrapping_mul(4))
+}
+/// `NV_RUNLIST_INTERNAL_DOORBELL` (dev_runlist.h:74).
+pub const RUNLIST_INTERNAL_DOORBELL: u32 = 0x090;
+/// The doorbell's value for a bare-metal channel: `CHID` (11:0), GFID 0 (nv_gpu_ops.c:10655-10658).
+pub const fn doorbell_token(chid: u32) -> u32 {
+    chid & 0xfff
+}
+
+/// The FAULTED bit to wait for and the value that clears it, by the fault's engine
+/// (`uvm_hal_ampere_host_clear_faulted_channel_register`, uvm_ampere_host.c:116-126; dev_runlist.h:40-45, 71-72):
+/// HOST (PBDMA) `PBDMA_FAULTED` 4:4 and `RESET_PBDMA_FAULTED` 0x11, CE `ENG_FAULTED` 5:5 and `RESET_ENG_FAULTED` 0x21.
+/// `None` for another engine (stock asserts).
+pub const fn clear_faulted(engine: EngineType) -> Option<(u32, u32)> {
+    match engine {
+        EngineType::Host => Some((1 << 4, 0x11)),
+        EngineType::Ce => Some((1 << 5, 0x21)),
+        EngineType::Graphics => None,
+    }
+}
+
+/// A runlist's PRI bases, from the first device info entry on that runlist (`kfifoEngineInfoXlate_GM107`'s search
+/// by `ENGINE_INFO_TYPE_RUNLIST`, kernel_fifo_gm107.c:701-735).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunlistBases {
+    pub runlist: u32,
+    pub runlist_pri_base: u32,
+    pub chram_pri_base: u32,
+}
+
+/// The faulting channel, as the clear and the kill need it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NrChannel {
+    pub chid: u32,
+    pub runlist: u32,
+    /// The channel's GPU VA space (its tree's PDB).
+    pub pdb: u64,
+}
+
+/// What the driver does for the non-replayable servicer.
+pub trait NrIo {
+    /// The block service of the replayable servicer (`r620_service::ServiceIo::service_fault`).
+    fn service_fault(&mut self, pdb: u64, f: &Fault) -> Serviced;
+    /// `clear_faulted_register_on_gpu`: the CHRAM clear and the doorbell of `ch` for a fault of `engine` (every push
+    /// of the service was waited for). Err: the FAULTED bit never showed (bounded), or a register access failed.
+    fn clear_faulted(&mut self, ch: &NrChannel, engine: EngineType) -> Result<(), ClearError>;
+    /// `schedule_kill_channel` (uvm_gpu_non_replayable_faults.c:528-559): the packet goes to the kill work, which
+    /// reports it to RM; once per channel while one is queued.
+    fn kill(&mut self, ch: &NrChannel, packet: &[u32; 8]);
+}
+
+/// Why a clear did not happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClearError {
+    /// The fault's engine is neither CE nor HOST.
+    Engine,
+    /// No PRI bases are known for the channel's runlist.
+    NoRunlist,
+    /// The FAULTED bit was not seen within the bound (stock's `UVM_SPIN_WHILE` spins until it is).
+    NotFaulted,
+    /// A BAR0 access was refused.
+    Register,
+}
+
+/// What became of one non-replayable fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NrOutcome {
+    /// No retained channel has the instance pointer (NV_ERR_INVALID_CHANNEL: the entry is ignored,
+    /// uvm_gpu_non_replayable_faults.c:814-829), or none in its VA space.
+    Ignored(Lookup),
+    /// Serviced in its block and the channel cleared.
+    Serviced(NrChannel),
+    /// A fatal type, or outside any managed block: the channel is killed.
+    Killed(NrChannel),
+    /// Serviced, but the clear failed: the channel is killed (stock: a failing clear's status schedules the kill,
+    /// :908-915).
+    ClearFailed(NrChannel, ClearError),
+    /// The block service's invalidate did not complete: the channel is killed and servicing stops.
+    Failed(NrChannel, i32),
+}
+
+/// `service_fault_once` (uvm_gpu_non_replayable_faults.c:795-925) for the packet `w`, in mode 3: the fault decoded
+/// (`parse_fault_entry_common`, the same format as a replayable fault, uvm_turing_fault_buffer.c:440-448), its VA space
+/// looked up in `table` and its channel found there by instance pointer; a non-fatal fault (`fault_type <
+/// UVM_FAULT_TYPE_FATAL`, :640) serviced in its managed block then its channel cleared; a fatal one, or one the block
+/// service does not take (no managed block: `service_non_managed_fault` without ATS makes it fatal, :701-791), has
+/// its channel killed.
+pub fn service_one(
+    io: &mut impl NrIo,
+    table: &[InstanceEntry],
+    ctx: &DecodeCtx,
+    w: &[u32; 8],
+) -> (Fault, NrOutcome) {
+    let f = decode(w, ctx);
+    let pdb = match lookup(table, &f) {
+        Lookup::VaSpace(pdb) => pdb,
+        how => return (f, NrOutcome::Ignored(how)),
+    };
+    let Some(e) = table
+        .iter()
+        .find(|e| e.va_space == pdb && e.aperture == f.inst_aperture && e.inst_ptr == f.inst_ptr)
+    else {
+        return (f, NrOutcome::Ignored(Lookup::UnknownInstance));
+    };
+    let ch = NrChannel {
+        chid: e.chid,
+        runlist: e.runlist,
+        pdb,
+    };
+    if f.fault_type.is_fatal_type() {
+        io.kill(&ch, w);
+        return (f, NrOutcome::Killed(ch));
+    }
+    match io.service_fault(pdb, &f) {
+        Serviced::Mapped => match io.clear_faulted(&ch, f.engine_type) {
+            Ok(()) => (f, NrOutcome::Serviced(ch)),
+            Err(e) => {
+                io.kill(&ch, w);
+                (f, NrOutcome::ClearFailed(ch, e))
+            }
+        },
+        Serviced::NotManaged => {
+            io.kill(&ch, w);
+            (f, NrOutcome::Killed(ch))
+        }
+        Serviced::Failed(errno) => {
+            io.kill(&ch, w);
+            (f, NrOutcome::Failed(ch, errno))
+        }
+    }
+}
+
+/// The PRI bases of `runlist` among `bases` (the device info table's engines in table order).
+pub fn bases_of(bases: &[RunlistBases], runlist: u32) -> Option<RunlistBases> {
+    bases.iter().copied().find(|b| b.runlist == runlist)
+}

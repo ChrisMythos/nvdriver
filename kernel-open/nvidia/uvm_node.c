@@ -55,6 +55,8 @@ extern void nv_rs_uvm_file_vma_closed(void *file, u64 start, u64 end, bool track
 extern int nv_rs_uvm_file_teardown_stop(void *file, u64 start, bool rm_held);
 extern int nv_rs_uvm_file_vma_split(void *file, u64 boundary);
 extern int nv_rs_uvm_file_cpu_fault(void *file, void *vma, u64 addr, bool write, bool mkwrite);
+extern bool nv_rs_uvm_cpu_fault_lock_free(void);
+extern void nv_rs_uvm_r620_resolve_mode(void);
 extern int nv_rs_uvm_set_managed_mode(u32 mode, u32 sys2m);
 extern void nv_rs_uvm_managed_counters(u64 *out, u32 n);
 extern void nv_rs_uvm_file_release(void *file);
@@ -131,17 +133,107 @@ u32 nv_rs_uvm_r620_kchan_hang(void)
  * probes as 1 does, then, once the UVM kernel channel (uvm_r620_kchan >= 1) is Ready, registers the buffer with
  * GSP-RM (REGISTER_FAULT_BUFFER 0x20800a9b), services it cancel-only with the poller below (cancels and replays pushed
  * on the UVM kernel channel; managed ranges stay eagerly mapped, so they never fault), and unregisters it
- * (0x20800a9c) at the GPU's last UVM release or the session's end; any failure leaves it unregistered. Any other
- * value counts as 0. */
+ * (0x20800a9c) at the GPU's last UVM release or the session's end; any failure leaves it unregistered. 3 (managed plan
+ * stage S4a, opt-in) is 2 plus servicing: a replayable fault inside a managed block of the faulting VA space's owner
+ * gets that block mapped in that page tree (system memory, as it is resident), a pushed MEM_OP invalidate and the
+ * replay; the non-replayable client shadow buffer is registered (0x20800a9d) and its CE/PBDMA faults are serviced the
+ * same way, the faulted channel cleared through its CHRAM register and the runlist doorbell; CPU faults of managed
+ * ranges take nv_rs_uvm_managed_sem and the block mutex instead of nv_rs_uvm_lock. 3 needs uvm_managed=1 and
+ * uvm_r620_kchan=2, else it runs as 2 (noted once). Any other value counts as 0. */
 static unsigned int uvm_r620_faults;
 module_param(uvm_r620_faults, uint, 0444);
 MODULE_PARM_DESC(uvm_r620_faults,
-                 "R620 replayable fault buffer: 0 never (default), 1 probe, 2 register + cancel-only");
+                 "R620 fault buffers: 0 never (default), 1 probe, 2 register + cancel-only, 3 service managed faults");
 
 u32 nv_rs_uvm_r620_faults(void);
 u32 nv_rs_uvm_r620_faults(void)
 {
     return uvm_r620_faults;
+}
+
+u32 nv_rs_uvm_managed_param(void);
+u32 nv_rs_uvm_managed_param(void)
+{
+    return uvm_managed;
+}
+
+/* Debug only (managed plan S4a hardware validation): with uvm_r620_faults=3 servicing, 1 makes UVM_MIGRATE to the CPU
+ * really clear the R620 GPU's PTEs of the managed blocks it covers (a pushed downgrade invalidate), so the next GPU
+ * access faults and is serviced while mapping otherwise stays eager. 0 (default) keeps the S1 behaviour (the GPU keeps
+ * its mappings, managed plan hazard H3). Any other value counts as 0; without mode 3 servicing it does nothing (noted
+ * once). */
+static unsigned int uvm_r620_test_revoke;
+module_param(uvm_r620_test_revoke, uint, 0444);
+MODULE_PARM_DESC(uvm_r620_test_revoke,
+                 "Debug: 1 makes UVM_MIGRATE to the CPU clear R620 GPU PTEs (needs uvm_r620_faults=3), 0 never");
+
+u32 nv_rs_uvm_r620_test_revoke(void);
+u32 nv_rs_uvm_r620_test_revoke(void)
+{
+    return uvm_r620_test_revoke == 1;
+}
+
+/* The managed plan S4a lock split (src/nvidia/src/uvm/lock_order.rs has the whole order and every path).
+ * - nv_rs_uvm_managed_sem covers the lifetime of the managed ranges and the page trees (MANAGED_RANGES, PAGE_TREES in
+ *   uvm_node.rs): writers are .mmap, the closes, page-tree create and destroy, the file's release and unload; readers
+ *   are the fault servicer, CPU faults and UVM_MIGRATE. It comes after nv_rs_uvm_lock and the fault service mutex.
+ * - 64 hashed block mutexes (stock's va_block->lock) under it, one block at a time: a block's mapping in a tree, its
+ *   revoke and its CPU insert are serialized.
+ * - nv_rs_uvm_pt_mutex, a leaf, around every mutation of a page tree and every reader of PAGE_TREES or a tree's pages:
+ *   a KernelVec push may move the buffer. Only the UVM channel's producer and the DMA leaves come after it.
+ * No GSP-RM RPC and no runtime-worker request is made under a block mutex or pt_lock, and no RPC under managed_sem.
+ * The servicer takes managed_sem for reading only and never nv_rs_uvm_lock, the RM API lock or the worker. */
+static DECLARE_RWSEM(nv_rs_uvm_managed_sem);
+#define NV_RS_UVM_BLOCK_LOCKS 64
+static struct mutex nv_rs_uvm_block_mutex[NV_RS_UVM_BLOCK_LOCKS];
+static DEFINE_MUTEX(nv_rs_uvm_pt_mutex);
+
+void nv_rs_uvm_managed_down_read(void);
+void nv_rs_uvm_managed_down_read(void)
+{
+    down_read(&nv_rs_uvm_managed_sem);
+}
+
+void nv_rs_uvm_managed_up_read(void);
+void nv_rs_uvm_managed_up_read(void)
+{
+    up_read(&nv_rs_uvm_managed_sem);
+}
+
+void nv_rs_uvm_managed_down_write(void);
+void nv_rs_uvm_managed_down_write(void)
+{
+    down_write(&nv_rs_uvm_managed_sem);
+}
+
+void nv_rs_uvm_managed_up_write(void);
+void nv_rs_uvm_managed_up_write(void)
+{
+    up_write(&nv_rs_uvm_managed_sem);
+}
+
+void nv_rs_uvm_block_lock(u32 index);
+void nv_rs_uvm_block_lock(u32 index)
+{
+    mutex_lock(&nv_rs_uvm_block_mutex[index % NV_RS_UVM_BLOCK_LOCKS]);
+}
+
+void nv_rs_uvm_block_unlock(u32 index);
+void nv_rs_uvm_block_unlock(u32 index)
+{
+    mutex_unlock(&nv_rs_uvm_block_mutex[index % NV_RS_UVM_BLOCK_LOCKS]);
+}
+
+void nv_rs_uvm_pt_lock(void);
+void nv_rs_uvm_pt_lock(void)
+{
+    mutex_lock(&nv_rs_uvm_pt_mutex);
+}
+
+void nv_rs_uvm_pt_unlock(void);
+void nv_rs_uvm_pt_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_pt_mutex);
 }
 
 /* The UVM kernel channel's ring producer (stock serializes a channel's pushes with its pool lock,
@@ -319,6 +411,37 @@ void nv_rs_uvm_r620_fault_poll_stop(void)
 {
     atomic_set(&nv_rs_uvm_r620_fault_active, 0);
     cancel_delayed_work_sync(&nv_rs_uvm_r620_fault_work);
+}
+
+/* uvm_r620_faults=3: a fatal non-replayable fault's channel is handed to RM from its own work item, as stock's
+ * schedule_kill_channel queues kill_channel_delayed on the GPU's kill_channel_q (uvm_gpu_non_replayable_faults.c:
+ * 528-596): NV2080_CTRL_CMD_GPU_REPORT_NON_REPLAYABLE_FAULT (ROUTE_TO_PHYSICAL) is an RPC, which the servicer never
+ * makes. The work takes the RM API node lock (stock: uvm_va_space_down_read_rm), then Rust takes the fault service
+ * mutex only to take the queued packets, and sends each control without it. */
+static void nv_rs_uvm_r620_kill_work_fn(struct work_struct *work);
+static DECLARE_WORK(nv_rs_uvm_r620_kill_work, nv_rs_uvm_r620_kill_work_fn);
+extern void nv_rs_uvm_r620_kill_pending(void);
+
+static void nv_rs_uvm_r620_kill_work_fn(struct work_struct *work)
+{
+    (void)work;
+    nv_rs_rmapi_node_lock();
+    nv_rs_uvm_r620_kill_pending();
+    nv_rs_rmapi_node_unlock();
+}
+
+void nv_rs_uvm_r620_kill_schedule(void);
+void nv_rs_uvm_r620_kill_schedule(void)
+{
+    schedule_work(&nv_rs_uvm_r620_kill_work);
+}
+
+/* Waits for a kill in progress, at module unload only (the work takes the RM API node lock, so a holder of it must
+ * never wait for it: the GPU's last UVM release instead drops what is still queued, under the service mutex). */
+void nv_rs_uvm_r620_kill_flush(void);
+void nv_rs_uvm_r620_kill_flush(void)
+{
+    flush_work(&nv_rs_uvm_r620_kill_work);
 }
 
 /* uvm_cpu_num_va_bits() (uvm_common.h:360-363) of the calling process: 48 with 4-level paging, 57 with 5. */
@@ -1095,14 +1218,21 @@ static vm_fault_t nv_rs_uvm_cpu_fault(struct vm_fault *vmf, bool mkwrite)
 {
     struct vm_area_struct *vma = vmf->vma;
     struct nv_rs_uvm_handle *handle = vma->vm_file ? vma->vm_file->private_data : NULL;
+    /* uvm_r620_faults=3 (managed plan S4a: "CPU faults in mode 1 move to managed_sem plus the block mutex"): Rust
+     * takes nv_rs_uvm_managed_sem for reading and the block's mutex and nothing else, as stock's uvm_va_space_cpu_fault
+     * takes the VA space lock for reading and the block lock (uvm_va_space.c:2697-2780); otherwise nv_rs_uvm_lock
+     * around them as before. Decided once at load. */
+    bool global = !nv_rs_uvm_cpu_fault_lock_free();
     int rc;
 
     if (!handle)
         return VM_FAULT_SIGBUS;
-    mutex_lock(&nv_rs_uvm_lock);
+    if (global)
+        mutex_lock(&nv_rs_uvm_lock);
     rc = nv_rs_uvm_file_cpu_fault(handle->state, vma, (u64)vmf->address, (vmf->flags & FAULT_FLAG_WRITE) != 0,
                                   mkwrite);
-    mutex_unlock(&nv_rs_uvm_lock);
+    if (global)
+        mutex_unlock(&nv_rs_uvm_lock);
     if (rc == 0)
         return VM_FAULT_NOPAGE;
     if (rc == -ENOMEM)
@@ -1191,6 +1321,7 @@ int nv_rs_uvm_node_init(void)
      * 620.73.04 parameter blocks differ (UVM_FREE, UVM_UNREGISTER_CHANNEL). The RM API
      * node is initialized first (diagnostic.c) and has validated the value. */
     int err = nv_rs_uvm_set_client_abi(nv_rs_rmapi_client_abi());
+    unsigned int i;
 
     if (err)
         return err;
@@ -1199,6 +1330,11 @@ int nv_rs_uvm_node_init(void)
         pr_err("nvidia_rs: uvm_managed=%u is not implemented (0 or 1)\n", uvm_managed);
         return err;
     }
+    for (i = 0; i < NV_RS_UVM_BLOCK_LOCKS; i++)
+        mutex_init(&nv_rs_uvm_block_mutex[i]);
+    /* uvm_r620_faults=3's prerequisites (uvm_managed=1, uvm_r620_kchan=2) are read once here; without them it runs as
+     * 2, with one klog line (managed plan S4a: fail safe to the lower mode) */
+    nv_rs_uvm_r620_resolve_mode();
     return misc_register(&nv_rs_uvm_device);
 }
 
@@ -1229,6 +1365,7 @@ void nv_rs_uvm_node_exit(void)
 {
     nv_rs_uvm_fault_poll_stop();
     nv_rs_uvm_r620_fault_poll_stop();
+    nv_rs_uvm_r620_kill_flush();
     misc_deregister(&nv_rs_uvm_device);
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_node_cleanup();

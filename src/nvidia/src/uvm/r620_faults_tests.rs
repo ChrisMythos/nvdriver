@@ -15,9 +15,30 @@ use std::vec::Vec;
 // ---- the module parameter and the control table ----
 
 #[test]
-fn the_parameter_accepts_0_to_2_and_reads_anything_else_as_0() {
-    for (param, mode) in [(0, 0), (1, 1), (2, 2), (3, 0), (u32::MAX, 0)] {
+fn the_parameter_accepts_0_to_3_and_reads_anything_else_as_0() {
+    for (param, mode) in [(0, 0), (1, 1), (2, 2), (3, 3), (4, 0), (u32::MAX, 0)] {
         assert_eq!(faults_mode(param), mode, "{param}");
+    }
+}
+
+#[test]
+fn mode_3_needs_managed_1_and_kchan_2_else_it_runs_as_2() {
+    assert_eq!(service_mode(3, 1, 2), (3, None));
+    for (managed, kchan, why) in [
+        (0, 2, ServiceFallback::ManagedMode(0)),
+        (2, 2, ServiceFallback::ManagedMode(2)),
+        (1, 1, ServiceFallback::KchanMode(1)),
+        (1, 0, ServiceFallback::KchanMode(0)),
+    ] {
+        assert_eq!(service_mode(3, managed, kchan), (2, Some(why)));
+    }
+    // the lower modes are what they were, whatever the other parameters say
+    for (faults, mode) in [(0, 0), (1, 1), (2, 2), (9, 0)] {
+        for managed in 0..3 {
+            for kchan in 0..3 {
+                assert_eq!(service_mode(faults, managed, kchan), (mode, None));
+            }
+        }
     }
 }
 
@@ -1174,6 +1195,7 @@ fn faults_find_their_va_space_as_stock_looks_them_up() {
         tsg_max_subctx: 64,
         smc_ve_id_offset: 0,
         va_space: vas,
+        chid: 0,
     };
     let table = [
         ch(0x10_0000, 5, Some(0), 0xa),

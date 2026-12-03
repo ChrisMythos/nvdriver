@@ -430,6 +430,9 @@ fn device_info_table(
         let at = 12 + DEVICE_INFO_ENTRY_620 * i;
         put(&mut p, at + 8, *engine);
         put(&mut p, at + 12, *runlist);
+        // engineData[ENGINE_INFO_TYPE_RUNLIST_PRI_BASE] (11) and [_CHRAM_PRI_BASE] (14), engine_info.h:76, 96
+        put(&mut p, at + 4 * 11, 0x2000 + 0x400 * *runlist);
+        put(&mut p, at + 4 * 14, 0x3000 + 0x400 * *runlist);
         for (k, id) in pbdma.iter().enumerate() {
             put(&mut p, at + 72 + 4 * k, *id);
         }
@@ -463,10 +466,16 @@ fn device_info_620_entries_and_grce_partners() {
             rm_engine_type: 1,
             runlist: 0,
             pbdma: [0, 1],
-            num_pbdmas: 2
+            num_pbdmas: 2,
+            runlist_pri_base: 0x2000,
+            chram_pri_base: 0x3000,
         }
     );
     assert_eq!(engines[3].runlist, 1);
+    assert_eq!(
+        (engines[4].runlist_pri_base, engines[4].chram_pri_base),
+        (0x2800, 0x3800)
+    );
     // the capture's GR channels alternate COPY0 / COPY1 for their copy objects
     assert_eq!(grce_partner(&engines, ENGINE_GR0, 0), Some(9));
     assert_eq!(grce_partner(&engines, ENGINE_GR0, 1), Some(0xa));

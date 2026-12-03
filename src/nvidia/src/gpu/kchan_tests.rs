@@ -352,6 +352,7 @@ fn scrubber_and_uvm_channel_coexist() {
         runlist,
         pbdma: [pbdma, 0],
         num_pbdmas: 1,
+        ..DeviceInfoEngine::default()
     };
     // AD102: GR0 with its GRCEs CE0/CE1 on runlist 0, CE2 and CE3 async, CE4 hidden (`engine_exposed`)
     let gr0 = DeviceInfoEngine {
@@ -359,6 +360,7 @@ fn scrubber_and_uvm_channel_coexist() {
         runlist: 0,
         pbdma: [0, 1],
         num_pbdmas: 2,
+        ..DeviceInfoEngine::default()
     };
     let engines = [
         gr0,

@@ -1,7 +1,7 @@
 //! Managed memory with `uvm_managed=1` (managed plan stage S1, `nvdriver-work/notes/managed-plan.json`): the backing
 //! of a managed range in blocks, as stock 620.73.04 lays it out, still allocated eagerly at mmap and still in system
-//! memory only (there is no R620 GPU fault source yet, so every block stays mapped in every GPU page tree of its owner
-//! from mmap to close: the GPU never faults on managed memory).
+//! memory only, so every block stays mapped in every GPU page tree of its owner from mmap to close and the GPU never
+//! faults on managed memory, unless the S4a debug hook `uvm_r620_test_revoke` takes a block's mapping away.
 //!
 //! - A range is split into VA blocks (`managed::RangeGeometry`, uvm_va_range.c:118-134). A block that covers its
 //!   whole 2 MiB window gets one order-9 chunk; edge blocks, and blocks whose order-9 allocation fails, get order-0
@@ -15,9 +15,14 @@
 //! - VMA splits cut the range, closes free exactly their pages (`managed::closing_mask`); a block's backing goes once
 //!   no page of it is live and the Downgrade invalidate is Done (I4).
 //! - A GPU VA space created after the mmap gets every block of its owner (H4); UVM_MIGRATE to the CPU leaves the GPU
-//!   mappings alone (H3, `managed_unmap_gpu`).
+//!   mappings alone (H3, `managed_unmap_gpu`), except with `uvm_r620_test_revoke=1` ([`revoke`]).
+//! - `uvm_r620_faults=3` (stage S4a): the R620 fault servicer maps a faulting block back into the faulting tree
+//!   ([`service_fault`]).
 //!
-//! Everything runs under `nv_rs_uvm_lock` (the S1 single lock).
+//! Locks (stage S4a lock split, `nv_rs_core::uvm::lock_order`): the range table belongs to `managed_sem`
+//! ([`ManagedWrite`] for mmap, close and teardown, [`ManagedRead`] for the servicer, CPU faults and migrate); a block's
+//! GPU mapping, revoke and CPU insert are serialized by its hashed mutex ([`BlockGuard`]); the page trees by the leaf
+//! [`PtGuard`], which is never held across an invalidate (a push may wait 4 s; a runtime-worker fallback longer).
 use super::*;
 use core::sync::atomic::AtomicU64;
 use nv_rs_core::uvm::managed::{
@@ -52,6 +57,11 @@ static BLOCKS_2M: AtomicU64 = AtomicU64::new(0);
 static BLOCKS_4K: AtomicU64 = AtomicU64::new(0);
 static CHUNKS_ORDER9: AtomicU64 = AtomicU64::new(0);
 static CHUNKS_ORDER0: AtomicU64 = AtomicU64::new(0);
+/// Stage S4a: blocks the fault servicer mapped back (written; a block found complete is not counted), blocks a test
+/// revoke unmapped, and revokes whose pushed invalidate did not complete.
+static SERVICED_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static REVOKED_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static REVOKE_NOT_INVALIDATED: AtomicU64 = AtomicU64::new(0);
 
 const ENOMEM: i32 = -12;
 const EFAULT: i32 = -14;
@@ -77,9 +87,9 @@ const BLOCK_CHUNK_2M: u32 = 1 << 1;
 const BLOCK_LEAKED: u32 = 1 << 2;
 
 /// One VA block of a tracked range: stock's `uvm_va_block_t` reduced to what S1 needs (80 bytes). Allocated zeroed
-/// (kvzalloc) in one array per range; fields are written one at a time, never copied by value. DMA addresses are not
-/// kept here: the DMA table of `uvm_node.c` holds one mapping per chunk and GPU and survives no GPU unbind, so it is
-/// asked each time (one lookup per order-9 block and tree).
+/// (kvzalloc) in one array per range; fields are written one at a time, never copied by value, and only by a holder of
+/// `managed_sem` for writing. DMA addresses are not kept here: the DMA table of `uvm_node.c` holds one mapping per chunk
+/// and GPU and survives no GPU unbind, so it is asked each time (one lookup per order-9 block and tree).
 #[repr(C)]
 pub(super) struct BlockBacking {
     flags: u32,
@@ -107,12 +117,21 @@ fn geometry(range: &ManagedRange) -> Option<RangeGeometry> {
     RangeGeometry::new(range.base, range.base + u64::from(range.pages) * PAGE_4K - 1)
 }
 
-fn blocks_of(range: &ManagedRange) -> &'static mut [BlockBacking] {
+/// The blocks of `range`, for a holder of `managed_sem` for writing (the only writers of a block's fields).
+fn blocks_mut(range: &mut ManagedRange) -> &mut [BlockBacking] {
     if range.blocks.is_null() || range.nblocks == 0 {
         return &mut [];
     }
-    // the range's own kvzalloc'd array of `nblocks` blocks, used only under nv_rs_uvm_lock
+    // the range's own kvzalloc'd array of `nblocks` blocks
     unsafe { slice::from_raw_parts_mut(range.blocks, range.nblocks as usize) }
+}
+
+/// The blocks of `range`, for any holder of `managed_sem`.
+fn blocks_of(range: &ManagedRange) -> &[BlockBacking] {
+    if range.blocks.is_null() || range.nblocks == 0 {
+        return &[];
+    }
+    unsafe { slice::from_raw_parts(range.blocks, range.nblocks as usize) }
 }
 
 /// Whether a new managed mmap of `owner` takes this path: `uvm_managed=1`, no GV100 replayable fault ring (its
@@ -121,8 +140,8 @@ pub(super) fn eligible(owner: usize) -> bool {
     if mode() == 0 || unsafe { rmapi_node::is_replayable_fault_buffer_enabled() } {
         return false;
     }
-    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
-    trees.iter().filter(|t| t.active && t.owner == owner).all(|t| r620_tree(t.gpu_id))
+    let mut g = PtGuard::lock();
+    trees(&mut g).iter().filter(|t| t.active && t.owner == owner).all(|t| r620_tree(t.gpu_id))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -225,7 +244,7 @@ fn managed_pte_for(gpu_id: u32, dma: u64) -> u64 {
 
 /// Maps the live pages of block `b` (`block`) into `tree`: one 2 MiB PTE when `allow_2m`, `uvm_managed_sys2m=1`, the
 /// block is a full window with an order-9 chunk and its DMA address is 2 MiB-aligned (uvm_va_block.c:7366-7405), else
-/// 4 KiB PTEs. `NeedsMerge` changes nothing (`managed::map_window`).
+/// 4 KiB PTEs. `NeedsMerge` changes nothing (`managed::map_window`). The caller holds the page-tree lock (`tree`).
 fn map_block(
     b: &BlockBacking,
     tree: &mut SysmemPageTree,
@@ -270,35 +289,75 @@ fn map_block(
     Ok(r)
 }
 
-/// Maps every live block of `range` into `tree`. Blocks whose slot holds a leftover 4 KiB table without live entries
-/// where a 2 MiB PTE goes are merged as block_gpu_pte_merge_2m does (uvm_va_block.c:6478-6520): their slots are
-/// cleared, the tree is invalidated once, then the 2 MiB PTEs go in; without a Done invalidate those blocks keep 4 KiB
-/// PTEs (the detached table is reused). `Err`: a page table or DMA mapping could not be had; what was written stays
-/// for the caller's unmap.
-fn map_range_into(range: &ManagedRange, tree: &mut SysmemPageTree) -> Result<(), NvStatus> {
-    let Some(g) = geometry(range) else {
+/// Whether every live page of `b` has a translation in `tree` (a block found complete needs no write).
+fn block_complete(b: &BlockBacking, tree: &SysmemPageTree, block: &Block) -> bool {
+    let window = block.window();
+    matches!(tree.slot(window), mm::SlotState::Pte2M(_))
+        || (0..PAGES_PER_BLOCK)
+            .filter(|p| b.live_mask.test(*p))
+            .all(|p| mm::translation(tree, window, p).is_some())
+}
+
+/// The page tree at index `i` of `PAGE_TREES` (stable while `managed_sem` is held for writing: trees are created and
+/// destroyed only under it), and its invalidate target.
+fn tree_at<'g>(g: &'g mut PtGuard, i: usize) -> Option<&'g mut SysmemPageTree> {
+    trees(g).as_mut_slice().get_mut(i)
+}
+
+/// The indices of the active page trees of `owner`, at most 16 (an owner has one tree per registered GPU), for a holder
+/// of `managed_sem` for writing.
+fn owner_trees(owner: usize, out: &mut [usize; 16]) -> usize {
+    let mut g = PtGuard::lock();
+    let mut n = 0;
+    for (i, t) in trees(&mut g).iter().enumerate() {
+        if t.active && t.owner == owner && n < out.len() {
+            out[n] = i;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Maps every live block of `range` into the tree at index `ti`. Blocks whose slot holds a leftover 4 KiB table without
+/// live entries where a 2 MiB PTE goes are merged as block_gpu_pte_merge_2m does (uvm_va_block.c:6478-6520): their
+/// slots are cleared, the tree is invalidated once (with the page-tree lock dropped), then the 2 MiB PTEs go in;
+/// without a Done invalidate those blocks keep 4 KiB PTEs (the detached table is reused). `Err`: a page table or DMA
+/// mapping could not be had; what was written stays for the caller's unmap. The caller holds `managed_sem` for writing.
+fn map_range_into(range: &ManagedRange, ti: usize) -> Result<(), NvStatus> {
+    let Some(geo) = geometry(range) else {
         return Err(status::INVALID_ARGUMENT);
     };
     let blocks = blocks_of(range);
-    let mut merging = false;
-    for (i, b) in blocks.iter().enumerate() {
-        let Some(block) = g.block(i) else {
-            continue;
+    let (merging, gpu_id, root) = {
+        let mut g = PtGuard::lock();
+        let Some(tree) = tree_at(&mut g, ti) else {
+            return Err(status::INVALID_STATE);
         };
-        if b.live == 0 || b.flags & BLOCK_POPULATED == 0 {
-            continue;
+        let mut merging = false;
+        for (i, b) in blocks.iter().enumerate() {
+            let Some(block) = geo.block(i) else {
+                continue;
+            };
+            if b.live == 0 || b.flags & BLOCK_POPULATED == 0 {
+                continue;
+            }
+            if map_block(b, tree, &block, true)? == MapResult::NeedsMerge {
+                mm::merge_prepare(tree, block.window());
+                merging = true;
+            }
         }
-        if map_block(b, tree, &block, true)? == MapResult::NeedsMerge {
-            mm::merge_prepare(tree, block.window());
-            merging = true;
-        }
-    }
+        (merging, tree.gpu_id, tree.root_phys)
+    };
     if !merging {
         return Ok(());
     }
-    let invalidated = flush_tree_tlb_nonblocking(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade) == TlbFlush::Done;
+    let invalidated = flush_tree_tlb_nonblocking(gpu_id, root, PteUpdate::Downgrade) == TlbFlush::Done;
+    let mut g = PtGuard::lock();
+    let Some(tree) = tree_at(&mut g, ti) else {
+        return Err(status::INVALID_STATE);
+    };
     for (i, b) in blocks.iter().enumerate() {
-        let Some(block) = g.block(i) else {
+        let Some(block) = geo.block(i) else {
             continue;
         };
         if b.live == 0 || b.flags & BLOCK_POPULATED == 0 || tree.slot(block.window()) != mm::SlotState::Empty {
@@ -309,26 +368,42 @@ fn map_range_into(range: &ManagedRange, tree: &mut SysmemPageTree) -> Result<(),
     Ok(())
 }
 
-/// [`map_block`] with a merge done on the spot (one invalidate), for a single block.
-fn map_block_merging(b: &BlockBacking, tree: &mut SysmemPageTree, block: &Block) -> Result<(), NvStatus> {
-    if map_block(b, tree, block, true)? == MapResult::NeedsMerge {
+/// [`map_block`] of one block into the tree with `token`, with a merge done on the spot (one invalidate, the page-tree
+/// lock dropped for it). The caller holds `managed_sem` and the block's mutex.
+fn map_block_merging(b: &BlockBacking, token: u64, block: &Block) -> Result<(), NvStatus> {
+    let (gpu_id, root) = {
+        let mut g = PtGuard::lock();
+        let Some(tree) = find_tree_mut(&mut g, token) else {
+            return Err(status::INVALID_STATE);
+        };
+        if map_block(b, tree, block, true)? != MapResult::NeedsMerge {
+            return Ok(());
+        }
         mm::merge_prepare(tree, block.window());
-        let invalidated =
-            flush_tree_tlb_nonblocking(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade) == TlbFlush::Done;
-        map_block(b, tree, block, invalidated)?;
-    }
+        (tree.gpu_id, tree.root_phys)
+    };
+    let invalidated = flush_tree_tlb_nonblocking(gpu_id, root, PteUpdate::Downgrade) == TlbFlush::Done;
+    let mut g = PtGuard::lock();
+    let Some(tree) = find_tree_mut(&mut g, token) else {
+        return Err(status::INVALID_STATE);
+    };
+    map_block(b, tree, block, invalidated)?;
     Ok(())
 }
 
-/// Removes from `tree` the live pages of every block inside the closing span `close` (all live pages when None);
-/// whether anything was unmapped.
-fn unmap_range_from(range: &ManagedRange, tree: &mut SysmemPageTree, close: Option<(u64, u64)>) -> bool {
-    let Some(g) = geometry(range) else {
+/// Removes from the tree at index `ti` the live pages of every block inside the closing span `close` (all live pages
+/// when None); whether anything was unmapped.
+fn unmap_range_from(range: &ManagedRange, ti: usize, close: Option<(u64, u64)>) -> bool {
+    let Some(geo) = geometry(range) else {
+        return false;
+    };
+    let mut g = PtGuard::lock();
+    let Some(tree) = tree_at(&mut g, ti) else {
         return false;
     };
     let mut any = false;
-    for (i, b) in blocks_of(range).iter_mut().enumerate() {
-        let Some(block) = g.block(i) else {
+    for (i, b) in blocks_of(range).iter().enumerate() {
+        let Some(block) = geo.block(i) else {
             continue;
         };
         let mask = match close {
@@ -346,6 +421,22 @@ fn unmap_range_from(range: &ManagedRange, tree: &mut SysmemPageTree, close: Opti
     any
 }
 
+/// The Downgrade invalidate of every tree in `idx`, worst outcome; the page-tree lock is taken only to read each tree's
+/// target, never across the invalidate.
+fn flush_trees(idx: &[usize], update: PteUpdate) -> TlbFlush {
+    let mut flush = TlbFlush::Done;
+    for &ti in idx {
+        let target = {
+            let mut g = PtGuard::lock();
+            tree_at(&mut g, ti).map(|t| (t.gpu_id, t.root_phys))
+        };
+        if let Some((gpu_id, root)) = target {
+            flush = flush.max(flush_tree_tlb_nonblocking(gpu_id, root, update));
+        }
+    }
+    flush
+}
+
 fn outcome(flush: TlbFlush) -> FlushOutcome {
     match flush {
         TlbFlush::Done => FlushOutcome::Done,
@@ -356,13 +447,13 @@ fn outcome(flush: TlbFlush) -> FlushOutcome {
 
 /// `managed_map_cpu_gpu` for a tracked range: blocks, chunks, one DMA mapping per chunk and GPU, block PTEs in every
 /// owner tree, one Upgrade invalidate per tree; no CPU page is inserted. On any failure what was mapped is unmapped and
-/// invalidated, and freed as the invalidate allows.
-pub(super) fn map_range(owner: usize, base: u64, length: u64) -> NvStatus {
+/// invalidated, and freed as the invalidate allows. The caller holds `managed_sem` for writing (`w`).
+pub(super) fn map_range(w: &mut ManagedWrite, owner: usize, base: u64, length: u64) -> NvStatus {
     LAST_TRACKED_BASE.store(u64::MAX, Ordering::Relaxed);
-    let Some(g) = RangeGeometry::new(base, base + length - 1) else {
+    let Some(geo) = RangeGeometry::new(base, base + length - 1) else {
         return status::INVALID_ARGUMENT;
     };
-    let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+    let table = ranges_mut(w);
     let slot_idx = if let Some(idx) = table.iter().position(|e| !e.active && !e.retired) {
         idx
     } else {
@@ -371,7 +462,7 @@ pub(super) fn map_range(owner: usize, base: u64, length: u64) -> NvStatus {
         };
         idx
     };
-    let nblocks = g.num_blocks();
+    let nblocks = geo.num_blocks();
     let blocks = unsafe { nv_rs_uvm_kvzalloc(nblocks.saturating_mul(mem::size_of::<BlockBacking>())) }
         .cast::<BlockBacking>();
     if blocks.is_null() {
@@ -386,8 +477,8 @@ pub(super) fn map_range(owner: usize, base: u64, length: u64) -> NvStatus {
     range.blocks = blocks;
     range.nblocks = nblocks as u32;
     let mut st = status::OK;
-    for (i, b) in blocks_of(range).iter_mut().enumerate() {
-        let Some(block) = g.block(i) else {
+    for (i, b) in blocks_mut(range).iter_mut().enumerate() {
+        let Some(block) = geo.block(i) else {
             continue;
         };
         if !populate_block(b, &block) {
@@ -397,14 +488,13 @@ pub(super) fn map_range(owner: usize, base: u64, length: u64) -> NvStatus {
         b.live_mask = block.window_mask();
         b.live = block.num_pages() as u32;
     }
-    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    let mut idx = [0usize; 16];
+    let n = owner_trees(owner, &mut idx);
     if st == status::OK {
-        for tree in trees.iter_mut() {
-            if tree.active && tree.owner == owner {
-                if let Err(e) = map_range_into(range, tree) {
-                    st = e;
-                    break;
-                }
+        for &ti in &idx[..n] {
+            if let Err(e) = map_range_into(range, ti) {
+                st = e;
+                break;
             }
         }
     }
@@ -413,38 +503,30 @@ pub(super) fn map_range(owner: usize, base: u64, length: u64) -> NvStatus {
         free_range(range);
         return st;
     }
-    for tree in trees.iter() {
-        if tree.active && tree.owner == owner {
-            flush_tree_tlb_nonblocking(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade);
-        }
-    }
+    flush_trees(&idx[..n], PteUpdate::Upgrade);
     range.active = true;
     LAST_TRACKED_BASE.store(base, Ordering::Relaxed);
     st
 }
 
 /// A whole tracked range goes (its last VMA closed, the file released, module unload, or a failed mmap): every live
-/// page is unmapped from the owner trees, one Downgrade invalidate per tree, then the blocks go as it allows.
+/// page is unmapped from the owner trees, one Downgrade invalidate per tree, then the blocks go as it allows. The
+/// caller holds `managed_sem` for writing (it reaches `range` through [`ranges_mut`]).
 pub(super) fn free_range(range: &mut ManagedRange) {
-    let owner = range.owner;
-    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    let mut idx = [0usize; 16];
+    let n = owner_trees(range.owner, &mut idx);
     let mut unmapped = false;
-    for tree in trees.iter_mut() {
-        if tree.active && tree.owner == owner {
-            unmapped |= unmap_range_from(range, tree, None);
-        }
+    for &ti in &idx[..n] {
+        unmapped |= unmap_range_from(range, ti, None);
     }
     // a block kept by an earlier close whose invalidate was deferred is freed only after one that is Done
     let kept = blocks_of(range).iter().any(|b| b.flags & BLOCK_POPULATED != 0 && b.flags & BLOCK_LEAKED == 0);
-    let mut flush = TlbFlush::Done;
-    if unmapped || kept {
-        for tree in trees.iter() {
-            if tree.active && tree.owner == owner {
-                flush = flush.max(flush_tree_tlb_nonblocking(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade));
-            }
-        }
-    }
-    for b in blocks_of(range).iter_mut() {
+    let flush = if unmapped || kept {
+        flush_trees(&idx[..n], PteUpdate::Downgrade)
+    } else {
+        TlbFlush::Done
+    };
+    for b in blocks_mut(range).iter_mut() {
         b.live = 0;
         b.live_mask = PageMask::empty();
     }
@@ -461,7 +543,7 @@ pub(super) fn retire(range: &mut ManagedRange, flush: TlbFlush) {
             return;
         }
         mm::BackingFate::Free => {
-            for b in blocks_of(range).iter_mut() {
+            for b in blocks_mut(range).iter_mut() {
                 free_block(b);
             }
         }
@@ -475,11 +557,12 @@ pub(super) fn retire(range: &mut ManagedRange, flush: TlbFlush) {
 
 /// The VMA span `[start, end)` of `owner`'s tracked ranges closed: its live pages are unmapped from the owner trees
 /// (a 2 MiB PTE split first), one Downgrade invalidate per tree, then every block left without a live page is freed
-/// (Done), kept for the range's teardown (Deferred), or leaked (Failed). A range without live pages goes.
-pub(super) fn close_range(owner: usize, start: u64, end: u64) {
-    let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-    for range in table.iter_mut() {
+/// (Done), kept for the range's teardown (Deferred), or leaked (Failed). A range without live pages goes. The caller
+/// holds `managed_sem` for writing.
+pub(super) fn close_range(w: &mut ManagedWrite, owner: usize, start: u64, end: u64) {
+    let mut idx = [0usize; 16];
+    let n = owner_trees(owner, &mut idx);
+    for range in ranges_mut(w).iter_mut() {
         if !range.active || !range.tracked || range.owner != owner {
             continue;
         }
@@ -487,26 +570,21 @@ pub(super) fn close_range(owner: usize, start: u64, end: u64) {
         if end <= range.base || start >= range_end {
             continue;
         }
-        let Some(g) = geometry(range) else {
+        let Some(geo) = geometry(range) else {
             continue;
         };
         let mut unmapped = false;
-        for tree in trees.iter_mut() {
-            if tree.active && tree.owner == owner {
-                unmapped |= unmap_range_from(range, tree, Some((start, end)));
-            }
+        for &ti in &idx[..n] {
+            unmapped |= unmap_range_from(range, ti, Some((start, end)));
         }
-        let mut flush = TlbFlush::Done;
-        if unmapped {
-            for tree in trees.iter() {
-                if tree.active && tree.owner == owner {
-                    flush = flush.max(flush_tree_tlb_nonblocking(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade));
-                }
-            }
-        }
+        let flush = if unmapped {
+            flush_trees(&idx[..n], PteUpdate::Downgrade)
+        } else {
+            TlbFlush::Done
+        };
         let mut any_live = false;
-        for (i, b) in blocks_of(range).iter_mut().enumerate() {
-            let Some(block) = g.block(i) else {
+        for (i, b) in blocks_mut(range).iter_mut().enumerate() {
+            let Some(block) = geo.block(i) else {
                 continue;
             };
             let closing = mm::closing_mask(&block, &b.live_mask, start, end);
@@ -532,26 +610,26 @@ pub(super) fn close_range(owner: usize, start: u64, end: u64) {
     }
 }
 
-/// The tracked range of `owner` holding the live page at `addr`, with its block index and the page's window index.
-fn find_live(owner: usize, addr: u64) -> Option<(&'static mut ManagedRange, usize, usize, Block)> {
-    let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-    for range in table.iter_mut() {
+/// Where the live page at `addr` of a tracked range of `owner` is: the range's index, its block index, the page's
+/// window index and the block.
+fn find_live(table: &KernelVec<ManagedRange>, owner: usize, addr: u64) -> Option<(usize, usize, usize, Block)> {
+    for (ri, range) in table.iter().enumerate() {
         if !range.active || !range.tracked || range.owner != owner {
             continue;
         }
-        let Some(g) = geometry(range) else {
+        let Some(geo) = geometry(range) else {
             continue;
         };
-        let Some(i) = g.block_index(addr) else {
+        let Some(i) = geo.block_index(addr) else {
             continue;
         };
-        let Some(block) = g.block(i) else {
+        let Some(block) = geo.block(i) else {
             continue;
         };
         let page = block.window_page(block.page_index(addr)?);
         let b = blocks_of(range).get(i)?;
         if b.live_mask.test(page) && b.flags & BLOCK_POPULATED != 0 {
-            return Some((range, i, page, block));
+            return Some((ri, i, page, block));
         }
     }
     None
@@ -560,15 +638,19 @@ fn find_live(owner: usize, addr: u64) -> Option<(&'static mut ManagedRange, usiz
 /// `.fault` / `.page_mkwrite` of a tracked VMA: every page of the faulting block inside the VMA is CPU-mapped (a
 /// documented superset of stock, which maps the pages it services plus prefetch hints, uvm_va_block.c:11551-11600).
 /// `mkwrite`: the faulting page is mapped read-only (a write after mprotect) and is re-inserted writable. 0, -ENOMEM
-/// or -EFAULT (SIGBUS: no live managed page there).
+/// or -EFAULT (SIGBUS: no live managed page there). Takes `managed_sem` for reading and the block's mutex (stage S4a:
+/// with `uvm_r620_faults=3` the caller holds nothing else but `mmap_lock`; otherwise `nv_rs_uvm_lock` too).
 pub(super) fn cpu_fault(owner: usize, vma: *mut c_void, addr: u64, mkwrite: bool) -> i32 {
     let page_va = addr & !(PAGE_4K - 1);
-    let Some((range, i, _page, block)) = find_live(owner, page_va) else {
+    let r = ManagedRead::lock();
+    let table = ranges(&r);
+    let Some((ri, i, _page, block)) = find_live(table, owner, page_va) else {
         return EFAULT;
     };
-    let Some(b) = blocks_of(range).get(i) else {
+    let Some(b) = table.as_slice().get(ri).and_then(|range| blocks_of(range).get(i)) else {
         return EFAULT;
     };
+    let _block = BlockGuard::lock(owner, block.window());
     let region = BlockRegion::new(block.window_page(0), block.window_page(0) + block.num_pages());
     let array = b.flags & BLOCK_CHUNK_2M == 0;
     let rc = unsafe {
@@ -591,10 +673,10 @@ pub(super) fn cpu_fault(owner: usize, vma: *mut c_void, addr: u64, mkwrite: bool
     }
 }
 
-/// The NUMA node of the live managed page at `address`, for `UVM_QUERY_RESIDENCY`.
-pub(super) fn page_node(owner: usize, address: u64) -> Option<i32> {
-    let (range, i, page, _) = find_live(owner, address & !(PAGE_4K - 1))?;
-    let b = blocks_of(range).get(i)?;
+/// The NUMA node of the live managed page at `address`, for `UVM_QUERY_RESIDENCY` (the caller holds `managed_sem`).
+pub(super) fn page_node(table: &KernelVec<ManagedRange>, owner: usize, address: u64) -> Option<i32> {
+    let (ri, i, page, _) = find_live(table, owner, address & !(PAGE_4K - 1))?;
+    let b = blocks_of(table.as_slice().get(ri)?).get(i)?;
     let kva = if b.flags & BLOCK_CHUNK_2M != 0 {
         b.chunk.cast::<u8>().wrapping_add(page * PAGE_4K as usize).cast::<c_void>()
     } else {
@@ -603,15 +685,14 @@ pub(super) fn page_node(owner: usize, address: u64) -> Option<i32> {
     (!kva.is_null()).then(|| unsafe { nv_rs_uvm_page_nid(kva) })
 }
 
-/// H4: a GPU page tree created for `owner` after its tracked mmaps gets every live block, before the page directory
-/// is set (so no invalidate: the GPU has never walked it). Stock maps managed blocks into a new GPU VA space through
-/// its fault path and policies (uvm_va_range_add_gpu_va_space); with no fault source on R620 the block must be mapped
-/// before any GPU access. On failure the caller destroys the tree.
-pub(super) fn map_into_new_tree(owner: usize, tree: &mut SysmemPageTree) -> NvStatus {
-    let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
-    for range in table.iter() {
+/// H4: a GPU page tree (at index `ti`) created for `owner` after its tracked mmaps gets every live block, before the
+/// page directory is set (so no invalidate: the GPU has never walked it). Stock maps managed blocks into a new GPU VA
+/// space through its fault path and policies (uvm_va_range_add_gpu_va_space); with eager mapping the block must be
+/// mapped before any GPU access. On failure the caller destroys the tree. The caller holds `managed_sem` for writing.
+pub(super) fn map_into_new_tree(w: &mut ManagedWrite, owner: usize, ti: usize) -> NvStatus {
+    for range in ranges_mut(w).iter() {
         if range.active && range.tracked && range.owner == owner {
-            if let Err(st) = map_range_into(range, tree) {
+            if let Err(st) = map_range_into(range, ti) {
                 return st;
             }
         }
@@ -620,34 +701,33 @@ pub(super) fn map_into_new_tree(owner: usize, tree: &mut SysmemPageTree) -> NvSt
 }
 
 /// `managed_prefetch_gpu` (UVM_MIGRATE to a GPU, SetAccessedBy) over the tracked range `range` within
-/// `[base, base + length)`: every block is mapped from mmap to close in every owner tree, so this only remaps a block
-/// whose translation is missing (a tree that lost it). Returns whether anything was written.
-pub(super) fn prefetch(
-    range: &ManagedRange,
-    tree: &mut SysmemPageTree,
-    base: u64,
-    length: u64,
-) -> Result<bool, NvStatus> {
-    let Some(g) = geometry(range) else {
+/// `[base, base + length)` in the tree `token`: every block is mapped from mmap to close in every owner tree, so this
+/// only remaps a block whose translation is missing (a tree that lost it, a test revoke). Each block under its mutex.
+/// Returns whether anything was written. The caller holds `managed_sem` for reading.
+pub(super) fn prefetch(range: &ManagedRange, token: u64, base: u64, length: u64) -> Result<bool, NvStatus> {
+    let Some(geo) = geometry(range) else {
         return Ok(false);
     };
     let mut changed = false;
-    for (i, b) in blocks_of(range).iter_mut().enumerate() {
-        let Some(block) = g.block(i) else {
+    for (i, b) in blocks_of(range).iter().enumerate() {
+        let Some(block) = geo.block(i) else {
             continue;
         };
         if block.end < base || block.start >= base + length || b.live == 0 {
             continue;
         }
-        let window = block.window();
-        let complete = matches!(tree.slot(window), mm::SlotState::Pte2M(_))
-            || (0..PAGES_PER_BLOCK)
-                .filter(|p| b.live_mask.test(*p))
-                .all(|p| mm::translation(tree, window, p).is_some());
+        let _block = BlockGuard::lock(range.owner, block.window());
+        let complete = {
+            let mut g = PtGuard::lock();
+            let Some(tree) = find_tree_mut(&mut g, token) else {
+                return Err(status::INVALID_STATE);
+            };
+            block_complete(b, tree, &block)
+        };
         if complete {
             continue;
         }
-        map_block_merging(b, tree, &block)?;
+        map_block_merging(b, token, &block)?;
         changed = true;
     }
     Ok(changed)
@@ -661,4 +741,153 @@ pub(super) fn counters() -> (u64, u64, u64, u64) {
         CHUNKS_ORDER9.load(Ordering::Relaxed),
         CHUNKS_ORDER0.load(Ordering::Relaxed),
     )
+}
+
+/// Stage S4a's counters: blocks the servicer mapped back, blocks a test revoke unmapped, revokes not invalidated.
+pub(crate) fn s4a_counters() -> (u64, u64, u64) {
+    (
+        SERVICED_BLOCKS.load(Ordering::Relaxed),
+        REVOKED_BLOCKS.load(Ordering::Relaxed),
+        REVOKE_NOT_INVALIDATED.load(Ordering::Relaxed),
+    )
+}
+
+// ---- stage S4a: the fault servicer's block service and the test revoke ----
+
+/// The pushed TLB invalidate of the tree rooted at `pdb` on the UVM kernel channel (`ga10x_uvmch::push_live`: the
+/// producer only, never the runtime worker): stock's `tlb_invalidate_all` of the PDB (uvm_ampere_host.c:209-267) with
+/// the membar of `update` (`block_pte_op_membar`, uvm_va_block.c:6549-6559: none for a MAP, SYS for a revoke of system
+/// memory). Err: the errno of a push that did not complete.
+#[cfg(not(nv_rs_edu_guest))]
+fn pushed_only_invalidate(gpu_id: u32, pdb: u64, update: PteUpdate) -> Result<(), i32> {
+    let Some(phys) = uvm_channel::invalidate_pdb(pdb) else {
+        return Err(-22);
+    };
+    let membar = uvm_channel::invalidate_membar(update);
+    crate::ga10x_uvmch::push_live(gpu_id, |p| p.tlb_invalidate_all(phys, uvm_channel::INVALIDATE_DEPTH, membar))
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn pushed_only_invalidate(_gpu_id: u32, _pdb: u64, _update: PteUpdate) -> Result<(), i32> {
+    Err(-5)
+}
+
+/// `uvm_r620_faults=3`: service a fault at `va` of the GPU VA space whose tree is rooted at `pdb` on the R620 GPU
+/// `gpu_id`, for the fault servicer (which holds the fault service mutex and nothing of the RM API node, `mmap_lock` or
+/// `nv_rs_uvm_lock`). As stock's `service_fault_batch_block` (uvm_gpu_replayable_faults.c:1584-1700) with the VA
+/// space's lock for reading (`managed_sem`) and the block's lock: the tree's owner looked up (a tree being destroyed is
+/// detached and not found: the fault is cancelled, never mapped into a tree that goes), the live managed block holding
+/// `va` found among that owner's ranges only (another process's range at the same VA is never mapped here), its
+/// backing mapped in that tree alone (it is resident in system memory: `uvm_va_block_service_locked` maps the faulting
+/// GPU to the resident copy) and the change invalidated with a pushed MAP invalidate (no membar, uvm_va_block.c:
+/// 6549-6559) before the servicer's replay. A block found complete (a duplicate, or another fault serviced it) needs no
+/// write. Deviation: a slot that would need a 2 MiB merge (a leftover 4 KiB table) gets 4 KiB PTEs (the merge's
+/// mid-way invalidate is left to the writers' paths).
+pub(crate) fn service_fault(gpu_id: u32, pdb: u64, va: u64) -> nv_rs_core::uvm::r620_service::Serviced {
+    use nv_rs_core::uvm::r620_service::Serviced;
+    let r = ManagedRead::lock();
+    let Some((owner, token)) = ({
+        let mut g = PtGuard::lock();
+        trees(&mut g)
+            .iter()
+            .find(|t| t.active && !t.detached && t.gpu_id == gpu_id && t.root_phys == pdb)
+            .map(|t| (t.owner, t.token))
+    }) else {
+        return Serviced::NotManaged;
+    };
+    let table = ranges(&r);
+    let Some((ri, i, _page, block)) = find_live(table, owner, va & !(PAGE_4K - 1)) else {
+        return Serviced::NotManaged;
+    };
+    let Some(b) = table.as_slice().get(ri).and_then(|range| blocks_of(range).get(i)) else {
+        return Serviced::NotManaged;
+    };
+    let _block = BlockGuard::lock(owner, block.window());
+    let wrote = {
+        let mut g = PtGuard::lock();
+        let Some(tree) = find_tree_mut(&mut g, token) else {
+            return Serviced::NotManaged;
+        };
+        if tree.detached || tree.root_phys != pdb {
+            return Serviced::NotManaged;
+        }
+        if block_complete(b, tree, &block) {
+            false
+        } else {
+            match map_block(b, tree, &block, true) {
+                Ok(MapResult::NeedsMerge) => {
+                    if map_block(b, tree, &block, false).is_err() {
+                        return Serviced::NotManaged;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => return Serviced::NotManaged,
+            }
+            true
+        }
+    };
+    if !wrote {
+        return Serviced::Mapped;
+    }
+    match pushed_only_invalidate(gpu_id, pdb, PteUpdate::Upgrade) {
+        Ok(()) => {
+            SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
+            Serviced::Mapped
+        }
+        Err(e) => Serviced::Failed(e),
+    }
+}
+
+/// `uvm_r620_test_revoke=1` (debug, stage S4a): UVM_MIGRATE to the CPU of `[base, base + length)` really removes the
+/// tree `token`'s translations of the live pages of the tracked blocks it covers (stock unmaps the GPU from the pages
+/// it migrates to the CPU, `uvm_va_block_make_resident_copy`, uvm_va_block.c:4752-4867; here nothing is copied, the
+/// pages stay where they are), so the GPU's next access faults and the servicer maps the block back. Each block under
+/// its mutex, invalidated with a pushed downgrade (SYS membar) and never the runtime worker: the backing is not freed by
+/// a revoke, so an invalidate that did not complete only leaves the old translation usable (counted). Returns the
+/// blocks revoked. The caller holds the RM API node lock, `nv_rs_uvm_lock` and `managed_sem` for reading.
+pub(super) fn revoke(r: &ManagedRead, token: u64, base: u64, length: u64) -> u32 {
+    let Some((owner, gpu_id, pdb)) = ({
+        let mut g = PtGuard::lock();
+        find_tree_mut(&mut g, token).map(|t| (t.owner, t.gpu_id, t.root_phys))
+    }) else {
+        return 0;
+    };
+    let end = base.saturating_add(length);
+    let mut revoked = 0u32;
+    for range in ranges(r).iter() {
+        if !range.active || !range.tracked || range.owner != owner {
+            continue;
+        }
+        let Some(geo) = geometry(range) else {
+            continue;
+        };
+        for (i, b) in blocks_of(range).iter().enumerate() {
+            let Some(block) = geo.block(i) else {
+                continue;
+            };
+            if block.end < base || block.start >= end || b.live == 0 {
+                continue;
+            }
+            let mask = mm::closing_mask(&block, &b.live_mask, base, end);
+            if mask.is_empty() {
+                continue;
+            }
+            let _block = BlockGuard::lock(owner, block.window());
+            {
+                let mut g = PtGuard::lock();
+                let Some(tree) = find_tree_mut(&mut g, token) else {
+                    return revoked;
+                };
+                if mm::unmap_window(tree, block.window(), &mask) == mm::UnmapResult::OverUnmapped {
+                    PDE0_SPLIT_FAILURES.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            revoked += 1;
+            REVOKED_BLOCKS.fetch_add(1, Ordering::Relaxed);
+            if pushed_only_invalidate(gpu_id, pdb, PteUpdate::Downgrade).is_err() {
+                REVOKE_NOT_INVALIDATED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    revoked
 }

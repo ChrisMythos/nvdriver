@@ -6,6 +6,15 @@
 //! - Mode 2 (step S3b): the probe as in mode 1, then, once the UVM kernel channel (`ga10x_uvmch`) is Ready, the buffer
 //!   registered with GSP-RM and serviced cancel-only by a poller ([`poll`]), until the GPU's last UVM release or the
 //!   session's end unregisters it.
+//! - Mode 3 (managed plan stage S4a; needs `uvm_managed=1` and `uvm_r620_kchan=2`, else it runs as 2, [`resolve_mode`]):
+//!   mode 2 plus servicing. A replayable fault inside a live managed block of the faulting VA space's owner gets that
+//!   block mapped in that tree (`uvm_managed::service_fault`: `managed_sem` for reading, the block's mutex, the
+//!   page-tree lock, a pushed MAP invalidate) and is replayed; everything else is cancelled as in mode 2. The
+//!   non-replayable client shadow buffer is registered too ([`nr_register`], REGISTER_CLIENT_SHADOW_FAULT_BUFFER
+//!   0x20800a9d) and polled in the same pass ([`nr_pass`]): a CE or PBDMA fault in a managed block is serviced the same
+//!   way and its channel cleared through its CHRAM register and the runlist doorbell (lock-free BAR0); a fatal one is
+//!   handed to RM from the kill work ([`kill_pending`], REPORT_NON_REPLAYABLE_FAULT). The debug hook
+//!   `uvm_r620_test_revoke=1` makes UVM_MIGRATE to the CPU clear the GPU's PTEs ([`test_revoke_active`]).
 //!
 //! The probe (`nv_rs_core::uvm::r620_faults::probe`) sends what stock CPU-RM sends on GSP-RM's internal client and
 //! subdevice before a replayable buffer exists: `NV2080_CTRL_CMD_INTERNAL_GMMU_GET_STATIC_INFO` (kern_gmmu.c:165-191;
@@ -56,7 +65,7 @@
 //! mutex held.
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicU32, Ordering};
 
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, ENOMEM};
@@ -68,6 +77,7 @@ use nv_rs_core::uvm::r620_faults::{
     self as rf, Answer, Aperture, Fault, FaultHw, Geometry, InstanceEntry, ProbeIo, ProbeReport,
     Unfit,
 };
+use nv_rs_core::uvm::r620_nonreplay as nr;
 use nv_rs_core::uvm::r620_service::{
     self as rs, BufferIo, Cancel, Event, Hold, InstanceTable, Lock, RegisterFail, ServiceIo,
     ServiceLock, ServiceState, Unregistered, Work,
@@ -77,6 +87,11 @@ use nv_rs_core::uvm::va_space::{ChannelInfo, ChannelInstance};
 unsafe extern "C" {
     /// The `uvm_r620_faults` module parameter (uvm_node.c).
     fn nv_rs_uvm_r620_faults() -> u32;
+    /// The `uvm_managed` and `uvm_r620_test_revoke` (1 or 0) module parameters (uvm_node.c).
+    fn nv_rs_uvm_managed_param() -> u32;
+    fn nv_rs_uvm_r620_test_revoke() -> u32;
+    /// The kill work (uvm_node.c): schedules `nv_rs_uvm_r620_kill_pending` under the RM API node lock.
+    fn nv_rs_uvm_r620_kill_schedule();
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     /// The fault service mutex (uvm_node.c).
@@ -102,9 +117,64 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
 }
 
-/// `uvm_r620_faults`: 0 never, 1 probe, 2 register and cancel-only; anything else is 0.
+/// The mode in effect, `rf::service_mode` of the three parameters at load ([`resolve_mode`]); `u32::MAX` before.
+static MODE: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Loads at which `uvm_r620_faults=3` ran as 2 (its prerequisites did not hold): the plan's fail-safe counter.
+static MODE_FALLBACKS: AtomicU32 = AtomicU32::new(0);
+
+fn compute_mode() -> (u32, Option<rf::ServiceFallback>) {
+    rf::service_mode(
+        unsafe { nv_rs_uvm_r620_faults() },
+        unsafe { nv_rs_uvm_managed_param() },
+        crate::ga10x_uvmch::mode(),
+    )
+}
+
+/// `uvm_r620_faults` in effect: 0 never, 1 probe, 2 register and cancel-only, 3 service managed faults (managed plan
+/// S4a; it needs `uvm_managed=1` and `uvm_r620_kchan=2`, else it is 2); anything else is 0.
 pub(crate) fn mode() -> u32 {
-    rf::faults_mode(unsafe { nv_rs_uvm_r620_faults() })
+    match MODE.load(Ordering::Relaxed) {
+        u32::MAX => compute_mode().0,
+        m => m,
+    }
+}
+
+/// Modes 2 and 3 register the replayable buffer and keep the instance table.
+pub(crate) fn registers() -> bool {
+    mode() >= 2
+}
+
+/// `nv_rs_uvm_node_init`: the mode decided once; 3 without its prerequisites runs as 2, noted once and counted (plan
+/// S4a: "Fail safe: anything not Ready falls back to the lower mode, with a klog line and a counter").
+pub(crate) fn resolve_mode() {
+    let (m, why) = compute_mode();
+    MODE.store(m, Ordering::Relaxed);
+    match why {
+        Some(w) => {
+            let n = MODE_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+            let (reason, value) = match w {
+                rf::ServiceFallback::ManagedMode(v) => (1, v),
+                rf::ServiceFallback::KchanMode(v) => (2, v),
+            };
+            ga10x_gsp::error(
+                ptr::null_mut(),
+                b"R620 faults: uvm_r620_faults=3 runs as 2, cancel-only (1 uvm_managed is not 1 | 2 uvm_r620_kchan is not 2, that parameter, fallbacks, 0)\0",
+                reason,
+                u64::from(value),
+                u64::from(n),
+                0,
+            );
+        }
+        None if m == 3 => ga10x_gsp::note(
+            ptr::null_mut(),
+            b"R620 faults: mode 3, managed faults are serviced into system memory once the buffers are registered (mode, test revoke, 0, 0)\0",
+            3,
+            u64::from(unsafe { nv_rs_uvm_r620_test_revoke() }),
+            0,
+            0,
+        ),
+        None => {}
+    }
 }
 
 /// The fault buffer's per-session state in the R620 session's layer (`Ga10xGpu::faults`). Valid all-zero; a new
@@ -120,6 +190,10 @@ pub(crate) struct R620Faults {
     pub failed: bool,
     /// Why mode 2 did not register was noted in this session.
     pub hold_noted: bool,
+    /// The probe's non-replayable buffer and shadow metadata sizes (mode 3's client shadow buffer), when answered.
+    pub nr_known: bool,
+    pub nr_size: u32,
+    pub nr_metadata_size: u32,
 }
 
 /// The probe's view of the layer: controls on GSP-RM's internal client and subdevice (`g.mem.info`, the handles the
@@ -157,7 +231,7 @@ pub(crate) fn gpu_retained(gpu_id: u32) {
         g.faults.probed = true;
         probe(g, m);
     }
-    if m == 2 {
+    if m >= 2 {
         register_if_ready(g);
     }
 }
@@ -192,6 +266,11 @@ fn probe(g: &mut Ga10xGpu, m: u32) {
         rf::probe(&mut Io { g: &mut *g }, t)
     };
     drop(table);
+    if let Answer::Ok(s) = report.static_info {
+        g.faults.nr_known = true;
+        g.faults.nr_size = s.non_replayable_size;
+        g.faults.nr_metadata_size = s.non_replayable_shadow_metadata_size;
+    }
     match report.geometry {
         Some(Ok(geo)) => {
             g.faults.geo = geo;
@@ -366,7 +445,72 @@ struct Faults {
     noted_errors: u32,
     /// Buffers kept because GSP-RM did not confirm their UNREGISTER (or REGISTER).
     kept: u32,
+    // ---- mode 3 (managed plan S4a) ----
+    noted_serviced: u32,
+    /// The non-replayable client shadow buffer.
+    nr: Nr,
+    /// Fatal non-replayable faults for the kill work (`schedule_kill_channel`): their packets and ChIDs.
+    kills: [[u32; 8]; KILL_QUEUE],
+    kill_chid: [u32; KILL_QUEUE],
+    nkills: u32,
+    kills_dropped: u32,
+    /// The runlists' PRI bases from the device info table (table order), for the CHRAM clear.
+    bases: [nr::RunlistBases; MAX_BASES],
+    nbases: u32,
 }
+
+/// The fatal non-replayable faults queued for the kill work at most (stock queues one kill per channel,
+/// `kill_channel.scheduled`, uvm_gpu_non_replayable_faults.c:542-543; here one per ChID while queued).
+const KILL_QUEUE: usize = 8;
+const MAX_BASES: usize = 32;
+
+/// Mode 3's non-replayable client shadow buffer (kern_gmmu.c:1491-1676, 1713-1856): the queue header's page and the
+/// buffer's pages, both CPU-cached system memory, and its service counts.
+struct Nr {
+    registered: bool,
+    /// The session ended with it registered: the stopping runtime worker owes its UNREGISTER ([`teardown`]).
+    owed: bool,
+    geo: nr::ShadowGeometry,
+    queue_token: u64,
+    queue: *mut u64,
+    token: u64,
+    cpu: *mut u32,
+    pops: u64,
+    serviced: u64,
+    killed: u64,
+    ignored: u64,
+    clear_failed: u64,
+    corrupt: u64,
+    noted: u32,
+}
+
+const NR_EMPTY: Nr = Nr {
+    registered: false,
+    owed: false,
+    geo: nr::ShadowGeometry {
+        size: 0,
+        metadata_size: 0,
+        pages: 0,
+        capacity: 0,
+    },
+    queue_token: 0,
+    queue: ptr::null_mut(),
+    token: 0,
+    cpu: ptr::null_mut(),
+    pops: 0,
+    serviced: 0,
+    killed: 0,
+    ignored: 0,
+    clear_failed: 0,
+    corrupt: 0,
+    noted: 0,
+};
+
+const NO_BASES: nr::RunlistBases = nr::RunlistBases {
+    runlist: 0,
+    runlist_pri_base: 0,
+    chram_pri_base: 0,
+};
 
 static mut FAULTS: Faults = Faults {
     registered: false,
@@ -385,6 +529,14 @@ static mut FAULTS: Faults = Faults {
     noted_passes: 0,
     noted_errors: 0,
     kept: 0,
+    noted_serviced: 0,
+    nr: NR_EMPTY,
+    kills: [[0; 8]; KILL_QUEUE],
+    kill_chid: [0; KILL_QUEUE],
+    nkills: 0,
+    kills_dropped: 0,
+    bases: [NO_BASES; MAX_BASES],
+    nbases: 0,
 };
 
 /// The fault service mutex (uvm_node.c `nv_rs_uvm_r620_fault_mutex`, stock's replayable `service_lock`), held while
@@ -427,7 +579,11 @@ struct Hw {
     gpu_id: u32,
     spins: u32,
     noted_cancels: u32,
+    noted_serviced: u32,
 }
+
+/// How many serviced faults a registration notes (the rest is counted only).
+const NOTED_SERVICED: u32 = 32;
 
 impl Hw {
     fn of(f: &Faults) -> Self {
@@ -438,6 +594,7 @@ impl Hw {
             gpu_id: f.gpu_id,
             spins: 0,
             noted_cancels: f.noted_cancels,
+            noted_serviced: f.noted_serviced,
         }
     }
 
@@ -515,7 +672,13 @@ impl FaultHw for Hw {
 }
 
 impl ServiceIo for Hw {
-    const TAKES: &'static [Lock] = &[Lock::Producer];
+    /// The producer per push and poll; with mode 3's block service (`uvm_managed::service_fault`) also
+    /// `managed_sem` for reading, a block mutex and the page-tree lock, in that order (managed plan S4a).
+    const TAKES: &'static [Lock] = &[Lock::Producer, Lock::ManagedRead, Lock::Block, Lock::Pt];
+
+    fn service_fault(&mut self, pdb: u64, f: &Fault) -> rs::Serviced {
+        crate::uvm_node::r620_service_fault(self.gpu_id, pdb, f.fault_address)
+    }
 
     fn cancel_global(&mut self, instance: Phys) -> Result<(), i32> {
         crate::ga10x_uvmch::push_live(self.gpu_id, |p| p.cancel_faults_global(instance))
@@ -570,8 +733,33 @@ impl ServiceIo for Hw {
                 }),
                 0,
             ),
+            Event::Serviced(f, pdb) => {
+                if self.noted_serviced >= NOTED_SERVICED {
+                    return;
+                }
+                self.noted_serviced += 1;
+                ga10x_gsp::note(
+                    self.pci,
+                    b"R620 faults: serviced into its managed block (instance | aperture << 62, address, client | GPC << 8 | uTLB << 16 | VEID << 32 | MMU engine << 40 | access << 52 | type << 56, PDB)\0",
+                    f.inst_ptr | (f.inst_aperture as u64) << 62,
+                    f.fault_address,
+                    source_of(f),
+                    pdb,
+                );
+            }
         }
     }
+}
+
+/// A fault's source for the notes: client, GPC, uTLB, VEID, MMU engine, access type, fault type.
+fn source_of(f: &Fault) -> u64 {
+    u64::from(f.client_id)
+        | u64::from(f.gpc_id) << 8
+        | u64::from(f.utlb_id) << 16
+        | u64::from(f.ve_id) << 32
+        | u64::from(f.mmu_engine_id) << 40
+        | (f.access as u64) << 52
+        | (f.fault_type as u64) << 56
 }
 
 // the poller takes nothing but the UVM channel's producer under the service mutex (managed plan S3)
@@ -628,6 +816,7 @@ pub(crate) fn poll() -> u32 {
     let w = unsafe { &mut *f.work };
     let pass = rs::service_pass(&mut hw, &lock, &mut f.st, w, table.entries());
     f.noted_cancels = hw.noted_cancels;
+    f.noted_serviced = hw.noted_serviced;
     if pass.fetched > 0 && f.noted_passes < NOTED_PASSES {
         f.noted_passes += 1;
         ga10x_gsp::note(
@@ -669,7 +858,228 @@ pub(crate) fn poll() -> u32 {
             );
         }
     }
-    u32::from(pass.fetched > 0)
+    // mode 3: the non-replayable client shadow buffer after the replayable one (stock services them in separate bottom
+    // halves of the same interrupt, uvm_gpu_isr.c:86-200; here one poller and one service mutex)
+    let popped = if f.nr.registered && !f.nr.owed && !f.lost {
+        nr_pass(f, table.entries())
+    } else {
+        0
+    };
+    u32::from(pass.fetched > 0 || popped > 0)
+}
+
+/// The most non-replayable faults one pass services (stock pops every entry, nv_gpu_ops.c:10055-10063); the rest wait
+/// for the next pass (the poller runs again at once while a pass found any).
+const NR_PER_PASS: u32 = 256;
+/// How many non-replayable faults a registration notes.
+const NR_NOTED: u32 = 32;
+/// The most 1 us spins the CHRAM clear waits for the channel's FAULTED bit (stock's `UVM_SPIN_WHILE` spins until it is
+/// set, uvm_ampere_host.c:128-130).
+const FAULTED_SPIN_US: u32 = 10_000;
+
+/// The non-replayable queue and the CHRAM clear for the servicer (under the fault service mutex): the queue header and
+/// the packets through their CPU mappings, the block service of the replayable path, lock-free BAR0 accesses for the
+/// clear, the kill queue.
+struct NrHw<'a> {
+    pci: *mut c_void,
+    gpu_id: u32,
+    queue: *mut u64,
+    cpu: *mut u32,
+    capacity: u32,
+    bases: &'a [nr::RunlistBases],
+    kills: &'a mut [[u32; 8]; KILL_QUEUE],
+    kill_chid: &'a mut [u32; KILL_QUEUE],
+    nkills: &'a mut u32,
+    kills_dropped: &'a mut u32,
+}
+
+impl nr::QueueMem for NrHw<'_> {
+    fn rd64(&mut self, offset: usize) -> u64 {
+        if offset + 8 > nr::QUEUE_BYTES || self.queue.is_null() {
+            return u64::MAX;
+        }
+        // inside the queue's page
+        unsafe { ptr::read_volatile(self.queue.add(offset / 8)) }
+    }
+
+    fn wr64(&mut self, offset: usize, value: u64) {
+        if offset + 8 <= nr::QUEUE_BYTES && !self.queue.is_null() {
+            unsafe { ptr::write_volatile(self.queue.add(offset / 8), value) };
+        }
+    }
+
+    fn packet(&mut self, index: u64) -> [u32; 8] {
+        let mut out = [0u32; 8];
+        if index < u64::from(self.capacity) && !self.cpu.is_null() {
+            for (w, v) in out.iter_mut().enumerate() {
+                // packet `index` at byte 32 * index of the mapped buffer pages (index < capacity = size / 32)
+                *v = unsafe { ptr::read_volatile(self.cpu.add(index as usize * 8 + w)) };
+            }
+        }
+        out
+    }
+
+    fn fence_load(&mut self) {
+        fence(Ordering::Acquire);
+    }
+}
+
+impl nr::NrIo for NrHw<'_> {
+    fn service_fault(&mut self, pdb: u64, f: &Fault) -> rs::Serviced {
+        crate::uvm_node::r620_service_fault(self.gpu_id, pdb, f.fault_address)
+    }
+
+    /// `uvm_hal_ampere_host_clear_faulted_channel_register` (uvm_ampere_host.c:108-142) with lock-free BAR0 accesses:
+    /// the FAULTED bit of the channel's CHRAM register waited for (bounded), the RESET value written, a write barrier,
+    /// the ChID to the runlist's internal doorbell. A runlist without both bases (zero) is never written.
+    fn clear_faulted(&mut self, ch: &nr::NrChannel, engine: rf::EngineType) -> Result<(), nr::ClearError> {
+        let (mask, value) = nr::clear_faulted(engine).ok_or(nr::ClearError::Engine)?;
+        let b = nr::bases_of(self.bases, ch.runlist).ok_or(nr::ClearError::NoRunlist)?;
+        if b.chram_pri_base == 0 || b.runlist_pri_base == 0 {
+            return Err(nr::ClearError::NoRunlist);
+        }
+        let reg = u64::from(nr::chram_channel(b.chram_pri_base, ch.chid));
+        let mut seen = false;
+        for _ in 0..FAULTED_SPIN_US {
+            let mut v = 0u32;
+            if unsafe { nv_rs_pci_read32_irq(self.pci, reg, &mut v) } != 0 {
+                return Err(nr::ClearError::Register);
+            }
+            if v & mask != 0 {
+                seen = true;
+                break;
+            }
+            ga10x_gsp::busy_us(1);
+        }
+        if !seen {
+            return Err(nr::ClearError::NotFaulted);
+        }
+        if unsafe { nv_rs_pci_write32_irq(self.pci, reg, value) } != 0 {
+            return Err(nr::ClearError::Register);
+        }
+        // wmb() (uvm_ampere_host.c:132)
+        fence(Ordering::SeqCst);
+        let doorbell = u64::from(b.runlist_pri_base) + u64::from(nr::RUNLIST_INTERNAL_DOORBELL);
+        if unsafe { nv_rs_pci_write32_irq(self.pci, doorbell, nr::doorbell_token(ch.chid)) } != 0 {
+            return Err(nr::ClearError::Register);
+        }
+        Ok(())
+    }
+
+    fn kill(&mut self, ch: &nr::NrChannel, packet: &[u32; 8]) {
+        let n = (*self.nkills as usize).min(KILL_QUEUE);
+        if self.kill_chid[..n].contains(&ch.chid) {
+            return;
+        }
+        if n >= KILL_QUEUE {
+            *self.kills_dropped = self.kills_dropped.saturating_add(1);
+            return;
+        }
+        self.kills[n] = *packet;
+        self.kill_chid[n] = ch.chid;
+        *self.nkills = (n + 1) as u32;
+        unsafe { nv_rs_uvm_r620_kill_schedule() };
+    }
+}
+
+/// Mode 3: one pass over the non-replayable client shadow buffer (`uvm_parent_gpu_service_non_replayable_fault_buffer`,
+/// uvm_gpu_non_replayable_faults.c:858-893), under the fault service mutex: every queued packet popped and serviced
+/// (`r620_nonreplay::service_one`), at most [`NR_PER_PASS`]; a failed invalidate stops servicing (`lost`). How many
+/// were popped.
+fn nr_pass(f: &mut Faults, table: &[InstanceEntry]) -> u32 {
+    let ctx = f.st.ctx;
+    let (pci, nbases) = (f.pci, (f.nbases as usize).min(MAX_BASES));
+    let mut io = NrHw {
+        pci,
+        gpu_id: f.gpu_id,
+        queue: f.nr.queue,
+        cpu: f.nr.cpu,
+        capacity: f.nr.geo.capacity,
+        bases: &f.bases[..nbases],
+        kills: &mut f.kills,
+        kill_chid: &mut f.kill_chid,
+        nkills: &mut f.nkills,
+        kills_dropped: &mut f.kills_dropped,
+    };
+    let cap = f.nr.geo.capacity;
+    let mut popped = 0u32;
+    let mut lost = false;
+    while popped < NR_PER_PASS {
+        let w = match nr::pop(&mut io, cap) {
+            nr::Popped::Empty => break,
+            nr::Popped::Corrupt => {
+                f.nr.corrupt = f.nr.corrupt.saturating_add(1);
+                if f.nr.corrupt == 1 {
+                    ga10x_gsp::error(
+                        pci,
+                        b"R620 faults: the non-replayable queue's header is not what was initialized, not read (capacity, 0, 0, 0)\0",
+                        u64::from(cap),
+                        0,
+                        0,
+                        0,
+                    );
+                }
+                break;
+            }
+            nr::Popped::Packet(w) => w,
+        };
+        popped += 1;
+        f.nr.pops = f.nr.pops.saturating_add(1);
+        let (fault, out) = nr::service_one(&mut io, table, &ctx, &w);
+        let (kind, chid, value) = match out {
+            nr::NrOutcome::Serviced(ch) => {
+                f.nr.serviced = f.nr.serviced.saturating_add(1);
+                (1, ch.chid, ch.pdb)
+            }
+            nr::NrOutcome::Killed(ch) => {
+                f.nr.killed = f.nr.killed.saturating_add(1);
+                (2, ch.chid, ch.pdb)
+            }
+            nr::NrOutcome::Ignored(how) => {
+                f.nr.ignored = f.nr.ignored.saturating_add(1);
+                let why = match how {
+                    rf::Lookup::UnknownInstance => 1,
+                    rf::Lookup::NoSubcontextVaSpace => 2,
+                    rf::Lookup::VaSpace(_) => 0,
+                };
+                (3, u32::MAX, why)
+            }
+            nr::NrOutcome::ClearFailed(ch, e) => {
+                f.nr.clear_failed = f.nr.clear_failed.saturating_add(1);
+                (4, ch.chid, e as u64)
+            }
+            nr::NrOutcome::Failed(ch, e) => {
+                lost = true;
+                (5, ch.chid, errno_note(Some(e)))
+            }
+        };
+        if f.nr.noted < NR_NOTED {
+            f.nr.noted += 1;
+            ga10x_gsp::note(
+                pci,
+                b"R620 faults: non-replayable (1 serviced, cleared | 2 killed | 3 ignored | 4 clear failed, killed | 5 invalidate failed, | ChID << 8, instance | aperture << 62, address, source for 1-2 | 1 unknown instance, 2 no subcontext VA space for 3 | clear error for 4 | errno for 5)\0",
+                kind | u64::from(chid) << 8,
+                fault.inst_ptr | (fault.inst_aperture as u64) << 62,
+                fault.fault_address,
+                if kind <= 2 { source_of(&fault) } else { value },
+            );
+        }
+        if lost {
+            break;
+        }
+    }
+    if lost {
+        f.lost = true;
+        ga10x_gsp::error(
+            pci,
+            b"R620 faults: a non-replayable fault's invalidate did not complete, servicing stops; the buffers are unregistered at the next UVM_REGISTER_GPU or the GPU's last UVM release (0, 0, 0, 0)\0",
+            0,
+            0,
+            0,
+            0,
+        );
+    }
+    popped
 }
 
 /// The registration's buffer for `r620_service::register` / `unregister`: OS pages, CPU-cached (`kchan::MEMORY_CACHED`,
@@ -769,6 +1179,9 @@ fn clear_registration(f: &mut Faults) {
     f.registered = false;
     f.owed = false;
     f.lost = false;
+    // a registration from an earlier session forgotten with its non-replayable buffer: those pages are kept too
+    f.nr = NR_EMPTY;
+    f.nkills = 0;
     f.layer = ptr::null_mut();
     f.token = 0;
     f.cpu = ptr::null_mut();
@@ -805,7 +1218,7 @@ fn register_if_ready(g: &mut Ga10xGpu) {
         _ => None,
     };
     let ready = g.uvmch.state == ChState::Ready;
-    let geo = match rs::may_register(2, ready, registered, g.faults.failed, geo) {
+    let geo = match rs::may_register(mode(), ready, registered, g.faults.failed, geo) {
         Ok(geo) => geo,
         Err(Hold::Registered) | Err(Hold::NotMode2) => return,
         Err(h) => {
@@ -875,9 +1288,13 @@ fn register_if_ready(g: &mut Ga10xGpu) {
         f.cpu = cpu;
         f.pages = pages;
         f.st = ServiceState::new(geo.max_faults, ctx);
+        // mode 3 (managed plan S4a): faults inside the owner's managed blocks are serviced, not cancelled
+        f.st.servicing = mode() == 3;
         f.noted_cancels = 0;
         f.noted_passes = 0;
         f.noted_errors = 0;
+        f.noted_serviced = 0;
+        f.nkills = 0;
         unsafe { (*f.table).clear() };
         let lock = ServiceLock::taken();
         let mut hw = Hw::of(f);
@@ -908,7 +1325,260 @@ fn register_if_ready(g: &mut Ga10xGpu) {
             | u64::from(ctx.cpu_va_bits) << 32
             | u64::from(enabled) << 40,
     );
+    if mode() == 3 {
+        nr_register(g);
+    }
     unsafe { nv_rs_uvm_r620_fault_poll_start() };
+}
+
+/// Mode 3: the non-replayable client shadow buffer allocated and registered as CPU-RM does for UVM's
+/// `REGISTER_NON_REPLAY_BUF` on a GSP client (`kgmmuClientShadowFaultBufferAllocate_IMPL`, kern_gmmu.c:1916-1990): the
+/// queue's page (contiguous, CPU-cached) initialized empty (`queueInitNonManaged`), the buffer's pages (CPU-cached,
+/// 4 KiB: the documented fallback of `memdescSetPageSize(.., RM_PAGE_SIZE_HUGE)`, :1633-1643), then
+/// `REGISTER_CLIENT_SHADOW_FAULT_BUFFER` with the queue's and every page's GPU address on GSP-RM's internal client and
+/// subdevice, the RPC sent without the service mutex. The runlists' PRI bases are copied from the device info table
+/// for the CHRAM clear. A failure is noted and leaves only the non-replayable path off: GSP-RM keeps servicing those
+/// faults itself (an RC), as before.
+#[inline(never)]
+fn nr_register(g: &mut Ga10xGpu) {
+    let pci = g.pci;
+    let geo = if g.faults.nr_known {
+        nr::ShadowGeometry::new(g.faults.nr_size, g.faults.nr_metadata_size)
+    } else {
+        Err(nr::ShadowUnfit::Empty)
+    };
+    let geo = match geo {
+        Ok(geo) => geo,
+        Err(e) => {
+            let (reason, pages) = match e {
+                nr::ShadowUnfit::Empty => (1, 0),
+                nr::ShadowUnfit::TooManyPages(p) => (2, p),
+            };
+            ga10x_gsp::error(
+                pci,
+                b"R620 faults: no non-replayable shadow buffer, CE and PBDMA faults stay with GSP-RM (1 no size | 2 too many pages, pages, size, metadata size)\0",
+                reason,
+                u64::from(pages),
+                u64::from(g.faults.nr_size),
+                u64::from(g.faults.nr_metadata_size),
+            );
+            return;
+        }
+    };
+    // the runlists' PRI bases come from the device info table (read once per session; the UVM channel's build read it)
+    let _ = g.r620_devinfo();
+    let start = ga10x_gsp::now_ns();
+    let Some((queue_token, queue, queue_dma)) = nr_alloc_queue(g, &geo) else {
+        nr_failed(pci, 1, 0);
+        return;
+    };
+    let mut buf = Buf {
+        g: &mut *g,
+        token: 0,
+        cpu: ptr::null_mut(),
+        pages: 0,
+    };
+    if buf.alloc_pages(geo.pages).is_err() {
+        unsafe { nv_rs_rmapi_os_free_pages(queue_token) };
+        nr_failed(pci, 2, u64::from(geo.pages));
+        return;
+    }
+    let Ok(mut params) = crate::ga10x_mem::params(nr::REGISTER_SHADOW_PARAMS) else {
+        buf.free_pages();
+        unsafe { nv_rs_rmapi_os_free_pages(queue_token) };
+        nr_failed(pci, 1, 0);
+        return;
+    };
+    let p = params.get();
+    let mut ok = nr::register_header(p, queue_dma, &geo).is_some();
+    let mut first_dma = 0u64;
+    for i in 0..geo.pages {
+        match buf.page_dma(i) {
+            Some(dma) if ok => {
+                if i == 0 {
+                    first_dma = dma;
+                }
+                ok = nr::register_pte(p, i, dma);
+            }
+            _ => ok = false,
+        }
+    }
+    if !ok {
+        drop(params);
+        buf.free_pages();
+        unsafe { nv_rs_rmapi_os_free_pages(queue_token) };
+        nr_failed(pci, 3, 0);
+        return;
+    }
+    let r = buf.internal_control(nr::REGISTER_SHADOW_CMD, &mut p[..nr::REGISTER_SHADOW_PARAMS]);
+    drop(params);
+    let (token, cpu) = (buf.token, buf.cpu);
+    match r {
+        Ok(0) => {}
+        Ok(st) => {
+            buf.free_pages();
+            unsafe { nv_rs_rmapi_os_free_pages(queue_token) };
+            nr_failed(pci, 4, u64::from(st));
+            return;
+        }
+        Err(e) => {
+            // GSP-RM may hold the pages: kept for the module's life
+            let svc = Svc::lock();
+            svc.faults().kept = svc.faults().kept.saturating_add(1);
+            drop(svc);
+            nr_failed(pci, 5, errno_note(Some(e)));
+            return;
+        }
+    }
+    let n = g.num_engines.min(g.engines.len());
+    {
+        let svc = Svc::lock();
+        let f = svc.faults();
+        f.nr = Nr {
+            registered: true,
+            geo,
+            queue_token,
+            queue,
+            token,
+            cpu,
+            ..NR_EMPTY
+        };
+        // each engine's bases in table order, one field at a time (no array copy in the kernel object)
+        let mut nbases = 0usize;
+        for e in &g.engines[..n] {
+            if nbases < MAX_BASES {
+                let b = &mut f.bases[nbases];
+                b.runlist = e.runlist;
+                b.runlist_pri_base = e.runlist_pri_base;
+                b.chram_pri_base = e.chram_pri_base;
+                nbases += 1;
+            }
+        }
+        f.nbases = nbases as u32;
+    }
+    ga10x_gsp::note(
+        pci,
+        b"R620 faults: non-replayable shadow buffer registered (size, metadata size, pages | capacity << 32, first page DMA address)\0",
+        u64::from(geo.size),
+        u64::from(geo.metadata_size),
+        u64::from(geo.pages) | u64::from(geo.capacity) << 32,
+        first_dma,
+    );
+    for e in &g.engines[..n] {
+        ga10x_gsp::note(
+            pci,
+            b"R620 faults: runlist PRI bases for the CHRAM clear (runlist, RUNLIST_PRI_BASE, CHRAM_PRI_BASE, RM engine type | ns << 16)\0",
+            u64::from(e.runlist),
+            u64::from(e.runlist_pri_base),
+            u64::from(e.chram_pri_base),
+            u64::from(e.rm_engine_type) | ga10x_gsp::now_ns().saturating_sub(start) << 16,
+        );
+    }
+}
+
+/// The queue's page: one contiguous CPU-cached page (`_kgmmuClientShadowFaultBufferQueueAllocate`, kern_gmmu.c:
+/// 1523-1531), mapped, initialized empty for `geo.capacity` packets; its token, CPU address and GPU address.
+fn nr_alloc_queue(g: &mut Ga10xGpu, geo: &nr::ShadowGeometry) -> Option<(u64, *mut u64, u64)> {
+    let mut token = 0u64;
+    let st = unsafe { nv_rs_rmapi_os_alloc_pages(1, 0x1000, true, kchan::MEMORY_CACHED, &mut token) };
+    if st != 0 || token == 0 {
+        return None;
+    }
+    let mapped = unsafe { nv_rs_rmapi_os_kernel_map(token, 0x1000) } == 0;
+    let cpu = if mapped {
+        unsafe { nv_rs_rmapi_os_kernel_addr(token) }.cast::<u64>()
+    } else {
+        ptr::null_mut()
+    };
+    let mut dma = 0u64;
+    if cpu.is_null() || unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, token, 0, &mut dma) } != 0 {
+        unsafe { nv_rs_rmapi_os_free_pages(token) };
+        return None;
+    }
+    let mut q = NrQueue(cpu);
+    // the whole header zeroed word by word, then the stock init
+    for off in (0..nr::QUEUE_BYTES).step_by(8) {
+        nr::QueueMem::wr64(&mut q, off, 0);
+    }
+    nr::queue_init(&mut q, geo.capacity);
+    Some((token, cpu, dma))
+}
+
+/// The queue header's page, for its initialization.
+struct NrQueue(*mut u64);
+
+impl nr::QueueMem for NrQueue {
+    fn rd64(&mut self, offset: usize) -> u64 {
+        unsafe { ptr::read_volatile(self.0.add(offset / 8)) }
+    }
+    fn wr64(&mut self, offset: usize, value: u64) {
+        if offset + 8 <= nr::QUEUE_BYTES {
+            unsafe { ptr::write_volatile(self.0.add(offset / 8), value) };
+        }
+    }
+    fn packet(&mut self, _index: u64) -> [u32; 8] {
+        [0; 8]
+    }
+    fn fence_load(&mut self) {
+        fence(Ordering::Acquire);
+    }
+}
+
+fn nr_failed(pci: *mut c_void, reason: u64, value: u64) {
+    ga10x_gsp::error(
+        pci,
+        b"R620 faults: REGISTER_CLIENT_SHADOW_FAULT_BUFFER failed, CE and PBDMA faults stay with GSP-RM (1 no memory | 2 pages | 3 DMA address | 4 RM status | 5 no answer, value, 0, 0)\0",
+        reason,
+        value,
+        0,
+        0,
+    );
+}
+
+/// The non-replayable buffer's UNREGISTER (`kgmmuClientShadowFaultBufferUnregister_IMPL`, kern_gmmu.c:1858-1909: the
+/// type as parameters, then `queueDestroy`) through `control` (command, parameters); its pages freed only after a 0
+/// (deviation: stock logs a failure and frees, :1895-1901; here they are kept for the module's life).
+fn nr_unregister(
+    pci: *mut c_void,
+    n: &Nr,
+    mut control: impl FnMut(u32, &mut [u8]) -> Result<u32, i32>,
+    when: u64,
+) {
+    let mut params = nr::unregister_params();
+    match control(nr::UNREGISTER_SHADOW_CMD, &mut params) {
+        Ok(0) => {
+            unsafe {
+                nv_rs_rmapi_os_free_pages(n.token);
+                nv_rs_rmapi_os_free_pages(n.queue_token);
+            }
+            ga10x_gsp::note(
+                pci,
+                b"R620 faults: UNREGISTER_CLIENT_SHADOW_FAULT_BUFFER answered, pages freed (pages, 0 last UVM release | 1 session end | 2 the UVM channel was lost, popped, serviced | killed << 32)\0",
+                u64::from(n.geo.pages),
+                when,
+                n.pops,
+                n.serviced | n.killed << 32,
+            );
+        }
+        r => {
+            {
+                let svc = Svc::lock();
+                svc.faults().kept = svc.faults().kept.saturating_add(1);
+            }
+            let (value, no_answer) = match r {
+                Err(e) => (errno_note(Some(e)), 1),
+                Ok(st) => (u64::from(st), 0),
+            };
+            ga10x_gsp::error(
+                pci,
+                b"R620 faults: UNREGISTER_CLIENT_SHADOW_FAULT_BUFFER not confirmed, its pages are kept (status or errno, 1 no answer, pages, when)\0",
+                value,
+                no_answer,
+                u64::from(n.geo.pages),
+                when,
+            );
+        }
+    }
 }
 
 /// A registration that failed: noted, not tried again in this session; `kept` (non-zero): the token of pages GSP-RM
@@ -942,7 +1612,7 @@ fn register_failed(g: &mut Ga10xGpu, e: RegisterFail, kept: u64) {
 /// (`KernelUvmBackend::retain_channel_into`; the RM API node's lock and the UVM lock held): with the buffer
 /// registered, it enters the instance table (`uvm_parent_gpu_add_user_channel`, uvm_user_channel.c:684).
 pub(crate) fn channel_entered(pdb: u64, info: &ChannelInfo) {
-    if mode() != 2 || !info.instance.valid || pdb == 0 {
+    if !registers() || !info.instance.valid || pdb == 0 {
         return;
     }
     let svc = Svc::lock();
@@ -965,6 +1635,7 @@ pub(crate) fn channel_entered(pdb: u64, info: &ChannelInfo) {
         tsg_max_subctx: i.tsg_max_subctx,
         smc_ve_id_offset: i.smc_ve_id_offset,
         va_space: pdb,
+        chid: i.chid,
     };
     if !unsafe { (*f.table).insert(info.token, e, i.gr) } {
         ga10x_gsp::error(
@@ -983,7 +1654,7 @@ pub(crate) fn channel_entered(pdb: u64, info: &ChannelInfo) {
 /// (`uvm_deferred_free_object_channel`, uvm_va_space.c:2043-2066), so no later fault packet of a reused instance pointer
 /// is attributed to it. Pushes only, no RPC.
 pub(crate) fn channel_released(token: u64) {
-    if mode() != 2 {
+    if !registers() {
         return;
     }
     let svc = Svc::lock();
@@ -1004,7 +1675,7 @@ pub(crate) fn channel_released(token: u64) {
 /// (`remove_gpu_va_space`: stop, detach, release); any still entered leave now and the buffer is flushed before the
 /// tree can go, as stock flushes a VA space's channels' faults before its UNSET.
 pub(crate) fn tree_destroyed(pdb: u64) {
-    if mode() != 2 || pdb == 0 {
+    if !registers() || pdb == 0 {
         return;
     }
     let svc = Svc::lock();
@@ -1060,7 +1731,7 @@ fn flush_locked(f: &mut Faults) {
 /// node's lock and the UVM lock held): the poller stops (`uvm_parent_gpu_disable_isr`, uvm_gpu.c:2886-2889), waiting
 /// for a pass in progress to end; the service mutex is not held.
 pub(crate) fn before_channel_destroy() {
-    if mode() != 2 {
+    if !registers() {
         return;
     }
     unsafe { nv_rs_uvm_r620_fault_poll_stop() };
@@ -1072,7 +1743,7 @@ pub(crate) fn before_channel_destroy() {
 /// (`r620_service::unregister`, kern_gmmu.c:1320-1380): the pages go only when GSP-RM answered 0.
 #[inline(never)]
 pub(crate) fn last_release(g: &mut Ga10xGpu) {
-    if mode() != 2 {
+    if !registers() {
         return;
     }
     release_buffer(g, 0);
@@ -1085,7 +1756,7 @@ fn release_buffer(g: &mut Ga10xGpu, when: u64) {
     let me: *mut Ga10xGpu = g;
     // stopped before the channel went; again here (idempotent) in case that hook did not run
     unsafe { nv_rs_uvm_r620_fault_poll_stop() };
-    let (token, cpu, pages, stats, left) = {
+    let (token, cpu, pages, stats, left, nrs) = {
         let svc = Svc::lock();
         let f = svc.faults();
         if !f.registered || f.owed || f.layer != me {
@@ -1095,11 +1766,24 @@ fn release_buffer(g: &mut Ga10xGpu, when: u64) {
         let mut hw = Hw::of(f);
         rs::stop(&mut hw, &lock, &mut f.st);
         let left = unsafe { (*f.table).len };
-        let out = (f.token, f.cpu, f.pages, f.st.stats, left);
+        let nrs = take_nr(f);
+        let out = (f.token, f.cpu, f.pages, f.st.stats, left, nrs);
         clear_registration(f);
         out
     };
     note_stats(g.pci, &stats, left);
+    // the non-replayable shadow buffer first, as stock's `nvGpuOpsDestroyFaultInfo` unregisters it before the
+    // MMU_FAULT_BUFFER object (and with it the replayable buffer) goes (nv_gpu_ops.c:9881-9893)
+    if let Some(n) = nrs {
+        let (client, subdevice) = (g.mem.info.client, g.mem.info.subdevice);
+        let pci = g.pci;
+        nr_unregister(
+            pci,
+            &n,
+            |cmd, params| g.rm_control(client, subdevice, cmd, params),
+            when,
+        );
+    }
     let r = {
         let mut buf = Buf {
             g: &mut *g,
@@ -1160,7 +1844,7 @@ fn unregistered(pci: *mut c_void, r: Unregistered, pages: u32, at_session_end: u
 /// UVM kernel channel stops taking pushes): the poller stops, prefetch faults are enabled again, and the buffer's
 /// UNREGISTER is owed to the stopping worker ([`teardown`]), which owns GSP-RM's queues then.
 pub(crate) fn session_end(g: &mut Ga10xGpu) {
-    if mode() != 2 {
+    if !registers() {
         return;
     }
     let me: *mut Ga10xGpu = g;
@@ -1176,18 +1860,35 @@ pub(crate) fn session_end(g: &mut Ga10xGpu) {
     let left = unsafe { (*f.table).len };
     unsafe { (*f.table).clear() };
     f.owed = true;
+    if f.nr.registered {
+        f.nr.owed = true;
+    }
+    // the kill work finds nothing more (the channels go with the session)
+    f.nkills = 0;
     note_stats(f.pci, &f.st.stats, left);
 }
 
+/// The non-replayable buffer's state taken out of `f` (under the service mutex) when it is registered; the kill queue
+/// emptied (its channels go with the GPU's last release or the session).
+fn take_nr(f: &mut Faults) -> Option<Nr> {
+    f.nkills = 0;
+    if !f.nr.registered {
+        return None;
+    }
+    let n = Nr { ..f.nr };
+    f.nr = NR_EMPTY;
+    Some(n)
+}
+
 /// The worker's side of an UNREGISTER at the session's end: the control through `control`, the pages freed after a 0.
-struct Stopping<F: FnMut(u32) -> Result<u32, i32>> {
+struct Stopping<F: FnMut(u32, &mut [u8]) -> Result<u32, i32>> {
     control: F,
     token: u64,
 }
 
-impl<F: FnMut(u32) -> Result<u32, i32>> BufferIo for Stopping<F> {
-    fn internal_control(&mut self, cmd: u32, _params: &mut [u8]) -> Result<u32, i32> {
-        (self.control)(cmd)
+impl<F: FnMut(u32, &mut [u8]) -> Result<u32, i32>> BufferIo for Stopping<F> {
+    fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<u32, i32> {
+        (self.control)(cmd, params)
     }
 
     fn alloc_pages(&mut self, _pages: u32) -> Result<(), i32> {
@@ -1208,25 +1909,135 @@ impl<F: FnMut(u32) -> Result<u32, i32>> BufferIo for Stopping<F> {
 
 /// The session's end on the runtime worker (`gsp_bringup::r620_scrub_teardown`, after the UVM kernel channel's client
 /// free, before GSP-RM's unload): when the session ended with the buffer registered ([`session_end`]), its UNREGISTER
-/// goes through `control` (a GSP_RM_CONTROL from the stopping worker on GSP-RM's internal client and subdevice with
-/// no parameters, `(command) -> status or errno`), and the pages after a 0 answer; otherwise they are kept.
-pub(crate) fn teardown(g: &mut Ga10xGpu, control: impl FnMut(u32) -> Result<u32, i32>) {
-    if mode() != 2 {
+/// goes through `control` (a GSP_RM_CONTROL from the stopping worker on GSP-RM's internal client and subdevice,
+/// `(command, parameters) -> status or errno`), and the pages after a 0 answer; otherwise they are kept. Mode 3's
+/// non-replayable shadow buffer is unregistered first (its 4-byte parameters), as at the GPU's last release.
+pub(crate) fn teardown(g: &mut Ga10xGpu, mut control: impl FnMut(u32, &mut [u8]) -> Result<u32, i32>) {
+    if !registers() {
         return;
     }
     let me: *mut Ga10xGpu = g;
-    let (token, pages) = {
+    let (token, pages, nrs) = {
         let svc = Svc::lock();
         let f = svc.faults();
         if !f.registered || !f.owed || f.layer != me {
             return;
         }
-        let out = (f.token, f.pages);
+        let nrs = take_nr(f);
+        let out = (f.token, f.pages, nrs);
         clear_registration(f);
         out
     };
+    if let Some(n) = nrs {
+        nr_unregister(g.pci, &n, &mut control, 1);
+    }
     let r = rs::unregister(&mut Stopping { control, token });
     unregistered(g.pci, r, pages, 1);
+}
+
+/// The kill work (`nv_rs_uvm_r620_kill_work`, uvm_node.c, the RM API node lock held and nothing of the UVM node), stock's
+/// `kill_channel_delayed` (uvm_gpu_non_replayable_faults.c:546-560): each queued fatal non-replayable fault reported
+/// to RM with `NV2080_CTRL_CMD_GPU_REPORT_NON_REPLAYABLE_FAULT` (ROUTE_TO_PHYSICAL: GSP-RM's
+/// `kgmmuHandleNonReplayableFaultPacket` RCs the channel) on GSP-RM's internal client and subdevice. The packets are
+/// taken under the fault service mutex, the controls sent without it.
+pub(crate) fn kill_pending() {
+    let gpu_id = {
+        let svc = Svc::lock();
+        let f = svc.faults();
+        if f.nkills == 0 {
+            return;
+        }
+        f.gpu_id
+    };
+    let Some(g) = crate::gsp_client::r620_get(gpu_id) else {
+        return;
+    };
+    let (client, subdevice, pci) = (g.mem.info.client, g.mem.info.subdevice, g.pci);
+    loop {
+        // one packet at a time, taken under the service mutex (the last queued first)
+        let Some((w, dropped)) = ({
+            let svc = Svc::lock();
+            let f = svc.faults();
+            let n = (f.nkills as usize).min(KILL_QUEUE);
+            if n == 0 {
+                None
+            } else {
+                f.nkills = (n - 1) as u32;
+                let dropped = core::mem::replace(&mut f.kills_dropped, 0);
+                Some((core::hint::black_box(f.kills[n - 1]), dropped))
+            }
+        }) else {
+            break;
+        };
+        let w = &w;
+        let mut params = [0u8; nr::REPORT_NON_REPLAYABLE_PARAMS];
+        for (k, word) in w.iter().enumerate() {
+            params[4 * k..4 * k + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let r = g.rm_control(client, subdevice, nr::REPORT_NON_REPLAYABLE_CMD, &mut params);
+        let (status, errno) = match r {
+            Ok(st) => (u64::from(st), 0),
+            Err(e) => (u64::MAX, errno_note(Some(e))),
+        };
+        let inst = (u64::from(w[1]) << 32) | u64::from(w[0] & !0xfff);
+        let what: &'static [u8] = if status == 0 {
+            b"R620 faults: fatal non-replayable fault reported to RM, its channel is RC'd (instance, address, status, dropped kills)\0"
+        } else {
+            b"R620 faults: REPORT_NON_REPLAYABLE_FAULT not accepted, the channel stays faulted until its process ends (instance, address, status or ffffffffffffffff, errno)\0"
+        };
+        let addr = (u64::from(w[3]) << 32) | u64::from(w[2] & !0xfff);
+        if status == 0 {
+            ga10x_gsp::note(pci, what, inst, addr, status, u64::from(dropped));
+        } else {
+            ga10x_gsp::error(pci, what, inst, addr, status, errno);
+        }
+    }
+}
+
+/// `uvm_r620_test_revoke=1` with mode 3 servicing the R620 GPU `gpu_id`'s faults (registered, servicing, not lost):
+/// UVM_MIGRATE to the CPU then really revokes (debug, managed plan S4a). Noted once when the parameter is set but the
+/// servicer is not there (the revoke is skipped: nothing could map the block back).
+pub(crate) fn test_revoke_active(gpu_id: u32) -> bool {
+    if unsafe { nv_rs_uvm_r620_test_revoke() } == 0 {
+        return false;
+    }
+    let active = mode() == 3 && {
+        let svc = Svc::lock();
+        let f = svc.faults();
+        f.registered && !f.owed && !f.lost && f.gpu_id == gpu_id && f.st.servicing
+    };
+    if !active && !REVOKE_SKIP_NOTED.swap(true, Ordering::Relaxed) {
+        ga10x_gsp::error(
+            ptr::null_mut(),
+            b"R620 faults: uvm_r620_test_revoke=1 but mode 3 is not servicing this GPU's faults, UVM_MIGRATE to the CPU keeps the GPU's mappings (mode, gpu, 0, 0)\0",
+            u64::from(mode()),
+            u64::from(gpu_id),
+            0,
+            0,
+        );
+    }
+    active
+}
+
+static REVOKE_SKIP_NOTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static REVOKE_NOTES: AtomicU32 = AtomicU32::new(0);
+
+/// A test revoke's note (the first 32): the range and the blocks revoked, and stage S4a's counters (blocks the servicer
+/// mapped back, blocks revoked, revokes whose invalidate did not complete).
+pub(crate) fn revoked(gpu_id: u32, base: u64, length: u64, blocks: u32) {
+    if REVOKE_NOTES.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return;
+    }
+    let (serviced, revoked, not_invalidated) = crate::uvm_node::s4a_counters();
+    let pci = crate::gsp_client::r620_get(gpu_id).map_or(ptr::null_mut(), |g| g.pci);
+    ga10x_gsp::note(
+        pci,
+        b"R620 faults: test revoke, UVM_MIGRATE to the CPU cleared the GPU's PTEs (base, length, blocks, serviced blocks | revoked << 24 | not invalidated << 48)\0",
+        base,
+        length,
+        u64::from(blocks),
+        serviced | revoked << 24 | not_invalidated << 48,
+    );
 }
 
 /// Module unload (`nv_rs_uvm_node_cleanup`, the poller stopped): the servicer's heap goes when no buffer is

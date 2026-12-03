@@ -19,13 +19,43 @@ use super::replayable_faults::{
 // ---- the module parameter ----
 
 /// `uvm_r620_faults` (uvm_node.c): 0 never touches anything of S3, 1 probes, 2 registers the buffer and services it
-/// cancel-only (step S3b). Any other value is 0.
+/// cancel-only (step S3b), 3 services faults inside the owner's managed blocks into system memory and registers the
+/// non-replayable shadow buffer (managed plan stage S4a; [`service_mode`] decides whether its prerequisites hold).
+/// Any other value is 0.
 pub const fn faults_mode(param: u32) -> u32 {
-    if param <= 2 {
+    if param <= 3 {
         param
     } else {
         0
     }
+}
+
+/// Why `uvm_r620_faults=3` runs as 2 (cancel-only, no non-replayable buffer): a prerequisite of managed plan stage
+/// S4a does not hold at load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceFallback {
+    /// `uvm_managed` is not 1: only its block table is serviced (stage S4b's lazy mode 2 is not in this build).
+    ManagedMode(u32),
+    /// `uvm_r620_kchan` is not 2: the managed path's own invalidates would go to the runtime worker under the managed
+    /// lock (plan: no GSP-RM RPC or worker request under `managed_sem` or a block mutex).
+    KchanMode(u32),
+}
+
+/// The mode the R620 fault buffer runs in, from the three module parameters read at load: `uvm_r620_faults` as
+/// [`faults_mode`] reads it, except that 3 needs `uvm_managed=1` and `uvm_r620_kchan=2`, else it runs as 2 and the
+/// reason comes back (the kernel side notes it once and counts it: fail safe to the lower mode).
+pub const fn service_mode(faults: u32, managed: u32, kchan: u32) -> (u32, Option<ServiceFallback>) {
+    let m = faults_mode(faults);
+    if m != 3 {
+        return (m, None);
+    }
+    if managed != 1 {
+        return (2, Some(ServiceFallback::ManagedMode(managed)));
+    }
+    if kchan != 2 {
+        return (2, Some(ServiceFallback::KchanMode(kchan)));
+    }
+    (3, None)
 }
 
 // ---- RM controls (ctrl2080internal.h) ----
@@ -1166,6 +1196,9 @@ pub struct InstanceEntry {
     pub smc_ve_id_offset: u32,
     /// The caller's name for the channel's GPU VA space (what the lookup returns).
     pub va_space: u64,
+    /// `hw_channel_id` (uvm_user_channel.c:160): the non-replayable path's CHRAM register and doorbell token (managed
+    /// plan S4a).
+    pub chid: u32,
 }
 
 /// What [`lookup`] found for a fault.

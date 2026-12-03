@@ -25,6 +25,7 @@ pub mod hmm;
 pub mod interface_abi;
 pub mod interface_dispatch;
 pub mod ioctl;
+pub mod lock_order;
 pub mod managed;
 pub mod mmu_v1;
 pub mod mmu_v2;
@@ -33,6 +34,7 @@ pub mod objects;
 pub mod perf_heuristics;
 pub mod pushbuffer;
 pub mod r620_faults;
+pub mod r620_nonreplay;
 pub mod r620_service;
 pub mod replayable_faults;
 pub mod status;
@@ -43,9 +45,13 @@ mod gpu_ops2_tests;
 #[cfg(test)]
 mod gpu_ops_tests;
 #[cfg(test)]
+mod lock_order_tests;
+#[cfg(test)]
 mod managed_tests;
 #[cfg(test)]
 mod r620_faults_tests;
+#[cfg(test)]
+mod r620_nonreplay_tests;
 #[cfg(test)]
 mod r620_service_tests;
 #[cfg(test)]

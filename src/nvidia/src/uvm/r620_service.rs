@@ -16,8 +16,13 @@
 //!   enabled again before the buffer goes); the bottom half `uvm_parent_gpu_service_replayable_faults` (:2988-3108),
 //!   which runs only while `uvm_parent_gpu_replayable_faults_pending` (:312-334; uvm_gpu_isr.c:86-120).
 //!
-//! The service is cancel-only: no VA range is serviced (managed ranges stay eagerly mapped with `uvm_managed=1`, so a
-//! managed access never faults), so every fault is handled as one on an address outside any VA range: a prefetch
+//! Mode 3 (managed plan stage S4a, [`ServiceState::servicing`]) first offers every non-fatal fault to the driver's block
+//! service ([`ServiceIo::service_fault`]: the block of the faulting VA space's owner mapped in that tree, a pushed MAP
+//! invalidate), which stock's `service_fault_batch_dispatch` does for a fault inside a VA range (:2028-2135); what the
+//! driver does not service is handled as below, and the batch's replay lets the serviced faults retry.
+//!
+//! Mode 2's service is cancel-only: no VA range is serviced (managed ranges stay eagerly mapped with `uvm_managed=1`, so
+//! a managed access never faults), so every fault is handled as one on an address outside any VA range: a prefetch
 //! fault is counted as an invalid prefetch and never cancelled (`mark_fault_invalid_prefetch` :1221-1235,
 //! `service_fault_batch_fatal` :1736-1756), every other fault is fatal with `UVM_FAULT_CANCEL_VA_MODE_ALL`
 //! (`service_fault_batch_dispatch` :2028-2135) and cancelled with stock's precise cancel
@@ -184,7 +189,7 @@ pub fn register(
 /// Why a UVM_REGISTER_GPU does not register the buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hold {
-    /// `uvm_r620_faults` is not 2.
+    /// `uvm_r620_faults` is neither 2 nor 3 (the mode [`super::r620_faults::service_mode`] gave).
     NotMode2,
     /// The buffer is registered already (stock: one per GPU, `NV_ERR_NOT_SUPPORTED` for a second, kern_gmmu.c:
     /// 1238-1242).
@@ -197,8 +202,8 @@ pub enum Hold {
     Unfit,
 }
 
-/// Whether this UVM_REGISTER_GPU registers the buffer (plan S3 mode 2: at the first registration once the UVM kernel
-/// channel is Ready), and with which geometry: the probe's (`GmmuStaticInfo::replayable`).
+/// Whether this UVM_REGISTER_GPU registers the buffer (plan S3 mode 2, and S4a's mode 3: at the first registration
+/// once the UVM kernel channel is Ready), and with which geometry: the probe's (`GmmuStaticInfo::replayable`).
 pub fn may_register(
     mode: u32,
     channel_ready: bool,
@@ -206,7 +211,7 @@ pub fn may_register(
     failed: bool,
     geo: Option<Result<Geometry, super::r620_faults::Unfit>>,
 ) -> Result<Geometry, Hold> {
-    if mode != 2 {
+    if mode != 2 && mode != 3 {
         return Err(Hold::NotMode2);
     }
     if registered {
@@ -352,7 +357,13 @@ impl InstanceTable {
 /// The locks of the driver a fault-service caller may meet. The poller (the delayed work) holds [`Lock::Service`]
 /// (stock's `isr.replayable_faults.service_lock`) for its pass and takes [`Lock::Producer`] (the UVM kernel
 /// channel's ring producer) per push and per poll; it never takes the RM API node's lock, `nv_rs_uvm_lock` or the
-/// runtime worker (managed plan S3), which the release paths hold while they wait for the service lock.
+/// runtime worker (managed plan S3), which the release paths hold while they wait for the service lock. With
+/// `uvm_r620_faults=3` (plan S4a) it also services a fault inside a managed block: `managed_sem` for reading
+/// ([`Lock::ManagedRead`], stock's `va_space` lock taken for reading in `service_fault_batch`,
+/// uvm_gpu_replayable_faults.c:2336-2345), the block's hashed mutex ([`Lock::Block`], `va_block->lock`,
+/// uvm_gpu_replayable_faults.c:1606) and the page-tree leaf lock ([`Lock::Pt`]), in that order; never `managed_sem` for
+/// writing ([`Lock::ManagedWrite`], whose holders may wait for a runtime-worker invalidate). The whole order is
+/// `super::lock_order`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lock {
     Service,
@@ -360,13 +371,21 @@ pub enum Lock {
     RmapiNode,
     Uvm,
     Worker,
+    ManagedRead,
+    ManagedWrite,
+    Block,
+    Pt,
 }
 
-/// Whether a [`ServiceIo`] that takes `takes` may serve the poller: nothing but the producer.
+/// Whether a [`ServiceIo`] that takes `takes` may serve the poller: the producer, and for servicing `managed_sem` for
+/// reading, a block mutex and the page-tree lock; nothing that may wait for an RPC or for the poller itself.
 pub const fn poller_safe(takes: &[Lock]) -> bool {
     let mut i = 0;
     while i < takes.len() {
-        if !matches!(takes[i], Lock::Producer) {
+        if !matches!(
+            takes[i],
+            Lock::Producer | Lock::ManagedRead | Lock::Block | Lock::Pt
+        ) {
             return false;
         }
         i += 1;
@@ -418,6 +437,24 @@ pub enum Event<'a> {
     Cancelled(&'a Fault, Cancel),
     /// Prefetch faults were disabled (`true`: enabled again), with the batch's invalid prefetch count.
     Prefetch(bool, u32),
+    /// Mode 3: a fault inside a managed block of the VA space rooted at this PDB was serviced (its block mapped in
+    /// that tree and the tree invalidated); the replay that follows lets it retry.
+    Serviced(&'a Fault, u64),
+}
+
+/// What became of a fault the driver was asked to service ([`ServiceIo::service_fault`], mode 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Serviced {
+    /// The fault's block is mapped in the faulting VA space's tree (written now, or found complete: a duplicate or a
+    /// fault whose PTE became valid meanwhile) and any change was invalidated: replay it.
+    Mapped,
+    /// Not inside a live managed block of the tree's owner, the tree gone (a VA space destroyed mid-pass), or the
+    /// block could not be mapped: the servicer handles it as a fault outside any VA range (cancelled, or an invalid
+    /// prefetch), as stock does for a fault its block service fails fatally.
+    NotManaged,
+    /// The block was written but its invalidate did not complete (the errno): the UVM kernel channel failed, so the
+    /// pass ends and servicing stops ([`ServiceError::Push`]).
+    Failed(i32),
 }
 
 /// What the servicer asks of the driver, beyond the ring ([`FaultHw`]). Every push is ended and waited for before the
@@ -445,6 +482,17 @@ pub trait ServiceIo: FaultHw {
     /// `NV_GETTIME()`, nanoseconds.
     fn now_ns(&mut self) -> u64;
     fn event(&mut self, e: Event<'_>);
+    /// Mode 3 ([`ServiceState::servicing`]): service fault `f` of the VA space whose tree is rooted at `pdb`, as
+    /// stock's `service_fault_batch_block` does for a fault inside a VA block (uvm_gpu_replayable_faults.c:1584-1700):
+    /// the block's backing mapped in that tree only (`uvm_va_block_service_locked`; managed plan S4a: in system memory,
+    /// as it is resident), then the tree invalidated with a pushed MEM_OP of the MAP kind (no membar,
+    /// `block_pte_op_membar`, uvm_va_block.c:6549-6559) and waited for, before the replay this pass pushes. The
+    /// implementation takes `managed_sem` for reading, the block's mutex and the page-tree lock, in that order, and
+    /// never an RPC ([`ServiceIo::TAKES`]). The default (modes 2 and below) services nothing.
+    fn service_fault(&mut self, pdb: u64, f: &Fault) -> Serviced {
+        let _ = (pdb, f);
+        Serviced::NotManaged
+    }
 }
 
 /// Why a pass stopped early.
@@ -471,6 +519,10 @@ pub struct Stats {
     pub prefetch_disables: u64,
     pub prefetch_enables: u64,
     pub errors: u64,
+    /// Mode 3: faults serviced into a managed block ([`Serviced::Mapped`]), duplicates included.
+    pub serviced: u64,
+    /// Mode 3: faults the driver did not service ([`Serviced::NotManaged`]).
+    pub not_managed: u64,
 }
 
 /// The servicer's state for the life of one registration (`uvm_replayable_fault_buffer_t` and the parent GPU's
@@ -485,6 +537,9 @@ pub struct ServiceState {
     pub prefetch_enabled: bool,
     pub prefetch_disabled_at_ns: u64,
     pub stats: Stats,
+    /// Mode 3 (managed plan S4a): faults are serviced through [`ServiceIo::service_fault`] before anything is
+    /// cancelled; false: cancel-only (S3b).
+    pub servicing: bool,
 }
 
 impl Stats {
@@ -501,6 +556,8 @@ impl Stats {
         prefetch_disables: 0,
         prefetch_enables: 0,
         errors: 0,
+        serviced: 0,
+        not_managed: 0,
     };
 }
 
@@ -518,6 +575,7 @@ impl ServiceState {
             prefetch_enabled: true,
             prefetch_disabled_at_ns: 0,
             stats: Stats::ZERO,
+            servicing: false,
         }
     }
 
@@ -579,6 +637,8 @@ pub struct Work {
 
 pub const INVALID_PREFETCH: u8 = 1;
 pub const MARKED_FATAL: u8 = 2;
+/// Mode 3: the fault was serviced into its managed block ([`Serviced::Mapped`]).
+pub const SERVICED: u8 = 4;
 
 impl Default for Work {
     fn default() -> Self {
@@ -661,7 +721,13 @@ impl Work {
         } else {
             self.mark_fatal(idx);
         }
-        let n = self.batch.faults[idx].num_instances;
+        self.count_duplicates(k, dup);
+    }
+
+    /// `update_batch_and_notify_fault`'s duplicate accounting (uvm_gpu_replayable_faults.c:1200-1219) for ordered
+    /// fault `k`.
+    fn count_duplicates(&mut self, k: usize, dup: bool) {
+        let n = self.batch.faults[self.at(k)].num_instances;
         self.num_duplicate_faults =
             self.num_duplicate_faults
                 .saturating_add(if dup { n } else { n.saturating_sub(1) });
@@ -884,17 +950,63 @@ fn insertion_sort(v: &mut [u16], less: impl Fn(u16, u16) -> bool) {
     }
 }
 
-/// `service_fault_batch` (uvm_gpu_replayable_faults.c:2327-2470), cancel-only: a fault whose type is fatal marks its
-/// VA space and uTLB fatal as it is (:2385-2394); every other one is on an address outside any VA range
-/// (`service_fault_batch_dispatch` :2028-2135, no range, no mm: NV_ERR_INVALID_ADDRESS).
-fn service_batch(w: &mut Work) {
+/// `service_fault_batch` (uvm_gpu_replayable_faults.c:2327-2470): a fault whose type is fatal marks its VA space and
+/// uTLB fatal as it is (:2385-2394). In mode 3 ([`ServiceState::servicing`], managed plan S4a) every other fault is
+/// first offered to the driver's block service ([`try_service`], stock's `service_fault_batch_dispatch` finding a VA
+/// range, :2028-2135); a fault the driver does not service, and every fault in cancel-only mode 2, is one on an
+/// address outside any VA range (no range, no mm: NV_ERR_INVALID_ADDRESS).
+fn service_batch(
+    io: &mut impl ServiceIo,
+    st: &mut ServiceState,
+    w: &mut Work,
+) -> Result<(), ServiceError> {
     for k in 0..w.num_ordered as usize {
         let idx = w.at(k);
         if w.batch.faults[idx].is_fatal {
             w.mark_utlb_fatal(idx);
             continue;
         }
+        if st.servicing && try_service(io, st, w, k)? {
+            continue;
+        }
         w.service_invalid_address(k);
+    }
+    Ok(())
+}
+
+/// Mode 3: ordered fault `k` offered to [`ServiceIo::service_fault`]; true when its block is mapped (the fault is
+/// replayed, not cancelled). The faults are ordered by VA space (its tree, so its owner), address and access
+/// (`preprocess`), so a duplicate of a serviced fault (same VA space and address, `check_fault_entry_duplicate`
+/// :1187-1198) is serviced with it and not offered again, as stock's block service covers every fault of its block
+/// in one go (`service_fault_batch_block_locked` :1428-1582).
+fn try_service(
+    io: &mut impl ServiceIo,
+    st: &mut ServiceState,
+    w: &mut Work,
+    k: usize,
+) -> Result<bool, ServiceError> {
+    let idx = w.at(k);
+    let dup = w.is_duplicate(k);
+    if dup && w.flags[w.at(k - 1)] & SERVICED != 0 {
+        w.flags[idx] |= SERVICED;
+        w.count_duplicates(k, true);
+        st.stats.serviced = st.stats.serviced.saturating_add(1);
+        return Ok(true);
+    }
+    let f = w.batch.faults[idx];
+    match io.service_fault(w.pdb[idx], &f) {
+        Serviced::Mapped => {
+            w.flags[idx] |= SERVICED;
+            w.count_duplicates(k, dup);
+            st.stats.serviced = st.stats.serviced.saturating_add(1);
+            io.event(Event::Serviced(&f, w.pdb[idx]));
+            Ok(true)
+        }
+        Serviced::NotManaged => {
+            st.stats.not_managed = st.stats.not_managed.saturating_add(1);
+            Ok(false)
+        }
+        Serviced::Failed(e) => Err(ServiceError::Push(e)),
     }
 }
 
@@ -1021,6 +1133,9 @@ fn cancel_precise_body(
         let idx = w.at(k);
         if w.batch.faults[idx].is_fatal {
             cancel_va(io, st, w, idx)?;
+        } else if st.servicing && try_service(io, st, w, k)? {
+            // mode 3: a fault inside a managed block is serviced again, not cancelled (stock services the batch
+            // again in `service_fault_batch_for_cancel`, :2245-2290, and cancels only the faults still fatal)
         } else {
             w.service_invalid_address(k);
             if w.flags[idx] & MARKED_FATAL != 0 {
@@ -1091,7 +1206,9 @@ pub fn service_pass(
             Err(e) => break Err(e),
             Ok(Pre::Ready) => {}
         }
-        service_batch(w);
+        if let Err(e) = service_batch(io, st, w) {
+            break Err(e);
+        }
         num_replays = num_replays.saturating_add(w.num_replays);
         enable_disable_prefetch_faults(io, st, w);
         st.stats.invalid_prefetch = st

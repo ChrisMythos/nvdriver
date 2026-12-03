@@ -660,6 +660,10 @@ pub const DEVICE_INFO_ENTRIES: usize = 32;
 const ENGINE_DATA_RM_ENGINE_TYPE: usize = 2;
 const ENGINE_DATA_RUNLIST: usize = 3;
 
+/// `ENGINE_INFO_TYPE_RUNLIST_PRI_BASE` / `_CHRAM_PRI_BASE` (engine_info.h:76, 96: indices 11 and 14 of `engineData`).
+const ENGINE_DATA_RUNLIST_PRI_BASE: usize = 11;
+const ENGINE_DATA_CHRAM_PRI_BASE: usize = 14;
+
 /// One engine of the device info table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeviceInfoEngine {
@@ -667,6 +671,10 @@ pub struct DeviceInfoEngine {
     pub runlist: u32,
     pub pbdma: [u32; 2],
     pub num_pbdmas: u32,
+    /// The engine's runlist registers and channel RAM (Ampere+), read for the non-replayable fault path's CHRAM
+    /// clear and doorbell (managed plan S4a; nv_gpu_ops.c:10618-10660).
+    pub runlist_pri_base: u32,
+    pub chram_pri_base: u32,
 }
 
 /// (numEntries, bMore) of a 620 device-info answer.
@@ -687,6 +695,8 @@ pub fn device_info_entry(params: &[u8], index: usize) -> Option<DeviceInfoEngine
         runlist: rd32(params, at + 4 * ENGINE_DATA_RUNLIST).ok()?,
         pbdma: [rd32(params, at + 72).ok()?, rd32(params, at + 76).ok()?],
         num_pbdmas: rd32(params, at + 88).ok()?,
+        runlist_pri_base: rd32(params, at + 4 * ENGINE_DATA_RUNLIST_PRI_BASE).ok()?,
+        chram_pri_base: rd32(params, at + 4 * ENGINE_DATA_CHRAM_PRI_BASE).ok()?,
     })
 }
 

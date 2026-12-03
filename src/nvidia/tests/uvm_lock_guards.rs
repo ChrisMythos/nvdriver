@@ -1,0 +1,191 @@
+//! Managed plan S4a's guard-token check ("a Rust guard-token type makes every PAGE_TREES access require pt_lock; a grep
+//! test finds no unguarded access"): in the kernel's UVM node (`kernel/uvm_node.rs`, `kernel/uvm_managed.rs`,
+//! `kernel/uvm_r620.rs`) the page trees are reached only through `trees(&mut PtGuard)` and the managed ranges only
+//! through `ranges(&ManagedRead | &ManagedWrite)` / `ranges_mut(&mut ManagedWrite)`; the guards are made only by their
+//! `lock()`, which takes the C lock (uvm_node.c), and released by `Drop`. The lock order itself is modelled in
+//! `nv_rs_core::uvm::lock_order` (its tests).
+use std::path::Path;
+
+fn source(rel: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The code of `text` without `//` comments (doc comments name the statics).
+fn code(text: &str) -> Vec<(usize, String)> {
+    text.lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l.split("//").next().unwrap_or("").to_string()))
+        .collect()
+}
+
+/// The name of the function whose body holds line `at` (the closest `fn name` at or above it).
+fn enclosing_fn(lines: &[(usize, String)], at: usize) -> String {
+    for (n, l) in lines.iter().rev() {
+        if *n > at {
+            continue;
+        }
+        if let Some(i) = l.find("fn ") {
+            let rest = &l[i + 3..];
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    String::new()
+}
+
+#[test]
+fn page_trees_and_managed_ranges_are_reached_only_through_their_guards() {
+    let files = [
+        "kernel/uvm_node.rs",
+        "kernel/uvm_managed.rs",
+        "kernel/uvm_r620.rs",
+    ];
+    let mut seen_trees = 0;
+    let mut seen_ranges = 0;
+    for f in files {
+        let lines = code(&source(f));
+        for (n, l) in &lines {
+            for (name, allowed) in [
+                ("PAGE_TREES", &["trees"][..]),
+                ("MANAGED_RANGES", &["ranges", "ranges_mut"][..]),
+            ] {
+                if !l.contains(name) {
+                    continue;
+                }
+                if l.contains(&format!("static mut {name}")) {
+                    continue;
+                }
+                let func = enclosing_fn(&lines, *n);
+                assert!(
+                    allowed.contains(&func.as_str()),
+                    "{f}:{n}: {name} reached in `{func}` without its guard: {l}"
+                );
+                if name == "PAGE_TREES" {
+                    seen_trees += 1;
+                } else {
+                    seen_ranges += 1;
+                }
+            }
+        }
+    }
+    // the accessors exist and are the only users
+    assert_eq!(seen_trees, 1, "one PAGE_TREES access (in `trees`)");
+    assert_eq!(
+        seen_ranges, 2,
+        "two MANAGED_RANGES accesses (`ranges`, `ranges_mut`)"
+    );
+}
+
+#[test]
+fn the_accessors_take_their_guards_and_the_guards_take_their_locks() {
+    let node = source("kernel/uvm_node.rs");
+    for sig in [
+        "fn trees(_g: &mut PtGuard) -> &mut KernelVec<SysmemPageTree>",
+        "fn ranges<H: ManagedHeld>(_h: &H) -> &KernelVec<ManagedRange>",
+        "fn ranges_mut(_w: &mut ManagedWrite) -> &mut KernelVec<ManagedRange>",
+    ] {
+        assert!(node.contains(sig), "missing `{sig}`");
+    }
+    // each guard: a private field (made only by `lock`), the C lock in `lock`, the unlock in `Drop`
+    for (guard, take, give) in [
+        ("PtGuard", "nv_rs_uvm_pt_lock()", "nv_rs_uvm_pt_unlock()"),
+        (
+            "ManagedWrite",
+            "nv_rs_uvm_managed_down_write()",
+            "nv_rs_uvm_managed_up_write()",
+        ),
+        (
+            "ManagedRead",
+            "nv_rs_uvm_managed_down_read()",
+            "nv_rs_uvm_managed_up_read()",
+        ),
+        (
+            "BlockGuard",
+            "nv_rs_uvm_block_lock(index)",
+            "nv_rs_uvm_block_unlock(self.0)",
+        ),
+    ] {
+        let imp = node
+            .find(&format!("impl {guard} {{"))
+            .unwrap_or_else(|| panic!("no impl {guard}"));
+        let body = &node[imp..imp + 400.min(node.len() - imp)];
+        assert!(body.contains(take), "{guard}::lock does not call {take}");
+        let drop_at = node
+            .find(&format!("impl Drop for {guard} {{"))
+            .unwrap_or_else(|| panic!("no Drop for {guard}"));
+        let body = &node[drop_at..drop_at + 200.min(node.len() - drop_at)];
+        assert!(body.contains(give), "{guard}'s Drop does not call {give}");
+    }
+    // nobody builds a guard but its `lock` (`Self { _held: () }`, three of them, all in uvm_node.rs)
+    for (f, text) in [
+        ("kernel/uvm_node.rs", node.clone()),
+        ("kernel/uvm_managed.rs", source("kernel/uvm_managed.rs")),
+        ("kernel/uvm_r620.rs", source("kernel/uvm_r620.rs")),
+    ] {
+        for lit in [
+            "PtGuard { _held",
+            "ManagedWrite { _held",
+            "ManagedRead { _held",
+        ] {
+            let n = text.matches(lit).count();
+            assert_eq!(n, 0, "{f}: `{lit}` built outside its `lock`");
+        }
+        // a child module may name the tuple constructor: only the definition may
+        let n = text.matches("BlockGuard(").count() - text.matches("struct BlockGuard(").count();
+        assert_eq!(n, 0, "{f}: `BlockGuard(..)` built outside its `lock`");
+        let n = text.matches("Self { _held: () }").count();
+        let expected = if f == "kernel/uvm_node.rs" { 3 } else { 0 };
+        assert_eq!(n, expected, "{f}: guards built");
+    }
+    // the C side defines the locks
+    let c = source("../../kernel-open/nvidia/uvm_node.c");
+    for def in [
+        "static DECLARE_RWSEM(nv_rs_uvm_managed_sem);",
+        "static struct mutex nv_rs_uvm_block_mutex[NV_RS_UVM_BLOCK_LOCKS];",
+        "static DEFINE_MUTEX(nv_rs_uvm_pt_mutex);",
+    ] {
+        assert!(c.contains(def), "uvm_node.c lacks `{def}`");
+    }
+}
+
+#[test]
+fn the_fault_servicer_takes_no_global_lock() {
+    // the poller's pass (`uvm_r620::poll` and what it reaches in `uvm_r620.rs`) never names the RM API node's lock,
+    // nv_rs_uvm_lock or a runtime-worker request; its block service (`uvm_managed::service_fault`) neither, nor
+    // `managed_sem` for writing
+    let r620 = source("kernel/uvm_r620.rs");
+    let managed = source("kernel/uvm_managed.rs");
+    let body = |text: &str, name: &str| -> String {
+        let at = text
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("no fn {name}"));
+        let rest = &text[at..];
+        let end = rest.find("\n}\n").unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+    for (text, name) in [
+        (&r620, "poll"),
+        (&r620, "nr_pass"),
+        (&managed, "service_fault"),
+        (&managed, "pushed_only_invalidate"),
+    ] {
+        let b = body(text, name);
+        for forbidden in [
+            "rmapi_node_lock",
+            "nv_rs_uvm_lock",
+            "rm_control",
+            "flush_gpu_tlb",
+            "flush_tree_tlb",
+            "ManagedWrite",
+            "r620_flush_tlb",
+        ] {
+            assert!(!b.contains(forbidden), "`{name}` names `{forbidden}`");
+        }
+    }
+}
