@@ -103,6 +103,24 @@ line (the test's 5 s limit per kill); no `R620 RC` line; no `stop channel:` line
 no answer` with errno -5 when the R620 runtime's 10 s reply deadline, `gsp_bringup.rs:2533`, passed: that transport
 logs nothing itself). If a preempt still RCs with bImmediate=0, the cause is on the GSP side, not the payload.
 
+**S2 hardware results (`[R]`, RTX 4090, `night3-int` c09bdf5c = S2 A-C + the new defaults; `PANIC_ON_OOPS=0`; both
+runs `CYCLE_DONE clean`, stock reloaded and its tests passed):**
+- 046 (`uvm_r620_kchan=1`): all 27 tests and 6 stock tests pass, 0 RC, 0 Xid, 0 IO_PAGE_FAULT, 0 stop-signal lines.
+  UvmCh on CE 3 (stock's CE picks: MEMOPS 2 = the scrubber's CE, so the next best, CE 3, runlist 2, PBDMA 7), ChID 2,
+  token 0x20002. USERD: the system-memory page's IOVA was 0x7fffffd03000, above the 40-bit limit, so it took the
+  designed video-memory fallback (`USERD (1, ..., 1)` then `(0, 0x5d043f000, ...)`), no delay. Self-test pass in
+  14.5 ms (precise clock): 4 KiB..2 MiB copies checked; CE bandwidth 24.3 GB/s H2D, 22.8 GB/s D2H (U9); 64 scattered
+  IOMMU pages checked; empty push round trip min 2.9 / mean 3.2 / max 3.6 us; GPPut + doorbell hand-off mean 34 ns
+  (U10); GP100_UVM_SW SET_OBJECT executed (U7); a pushed MEM_OP invalidate of a UVM SYS_COH page directory completed
+  in 3.3 us (U7). Built and destroyed per process (ChID 2 each time), client free status 0.
+- 047 (`uvm_r620_kchan=2`): all tests pass, 0 stop-signal lines. Managed invalidates pushed: 11 per process, mean
+  round trip 6.0 us, max 8.8 us, 0 to the runtime worker. managed_vma all and managed_faults pass; the illegal kernels
+  give rc 700 without a hang.
+- Same runs, against stock (bw_test x3, torch bench): pinned H2D/D2H 26.6/26.3 GB/s vs stock 23.3-23.7/22.2-24.6 (046);
+  bench pinned 24.6/24.4 vs 20.5/18.4 (047). The earlier D2H gap (run 042) was noise. `launch_us` (async launch rate,
+  CPU-bound) read 5.41 and 4.96 us vs stock 4.24/4.36 while parallel rustc builds loaded the CPU (load average 6);
+  `launch_sync_us` and the blocking launch+sync were unchanged. To be re-measured on an idle machine.
+
 **S2 step A (branch `managed-s2` from `night2-int` 2e960b9; offline only, nothing of it has run on hardware; no new
 module parameter, no behaviour change intended):**
 - A1, shared kernel CE channel constructor: `nv_rs_core::gpu::kchan` (pure: handles, RPC order, encoders, `Build` /
