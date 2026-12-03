@@ -823,12 +823,13 @@ pub(crate) unsafe fn bind_channel_context(
     }
 }
 
-/// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`.
+/// Clears `bIsContextBound` and evicts the channel context on `UVM_UNREGISTER_CHANNEL`. `immediate` is UVM's
+/// `bImmediate` for STOP_CHANNEL (`nvUvmInterfaceStopChannel`), sent only for a channel in GSP-RM.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32) {
+pub(crate) unsafe fn stop_channel_context(client: u32, handle: u32, immediate: bool) {
     unsafe {
         // a GA10x channel lives in GSP-RM; it is stopped and its context evicted there
-        if crate::gsp_route::ga10x_stop_channel(client, handle).is_some() {
+        if crate::gsp_route::ga10x_stop_channel(client, handle, immediate).is_some() {
             return;
         }
         let ptr = RMAPI_NODE_PTR;

@@ -1430,7 +1430,10 @@ impl Backend for KernelUvmBackend {
     fn stop_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
-        unsafe { rmapi_node::stop_channel_context(client, handle) };
+        // bImmediate = va_space->user_channel_stops_are_immediate (uvm_user_channel.c:789-790): 0, as the VA space is
+        // zero-allocated (uvm_va_space.c:246, field at uvm_va_space.h:367) and only the UVM_TEST_MAKE_CHANNEL_STOPS_
+        // IMMEDIATE test ioctl (uvm_test.c:93), which this node does not implement, sets it
+        unsafe { rmapi_node::stop_channel_context(client, handle, false) };
         Ok(())
     }
 

@@ -76,7 +76,15 @@ unregister skip channels already stopped (`is_bound`), and registration after it
 follow-on failure is a misattributed late RC: the deferred R620 event work resolved ChID 8 after the next child got it
 and wrote MMU-fault notifiers into the new TSG (stock drains GSP events in queue order while it polls for every RPC
 reply, `kernel_gsp.c:2053-2094`, and holds the ChID through UVM_CHANNEL_RETAINER). Both stay open; the fix removes this
-RC. Hardware must confirm: `exit_mid_fault` 20/20 in both modes, no `R620 RC` line, no `stop channel:` error line.
+RC. StopChannel carries stock's bImmediate (branch `managed-s1-exitstop-fix`; it was 1): 0 from this UVM node, as
+stock's `user_channel_stops_are_immediate` (`uvm_user_channel.c:789-790`) starts 0 in the zero-allocated VA space
+(`uvm_va_space.c:246`, `uvm_va_space.h:367`) and only the test ioctl at `uvm_test.c:93` sets it; the stock UVM module's
+own value through `nvUvmInterfaceStopChannel`. GSP-RM gets it unchanged (`kernel_channel.c:1933-1941`). With 0 RM waits
+for the channel to idle, up to its RM timeout; 1 force-preempts and RCs the channel when that times out
+(`ctrla06fgpfifo.h:218-236`). Hardware must confirm: `exit_mid_fault` 20/20 in both modes; no `round N: teardown took`
+line (the test's 5 s limit per kill); no `R620 RC` line; no `stop channel:` line (an RM error status, or `stop channel:
+no answer` with errno -5 when the R620 runtime's 10 s reply deadline, `gsp_bringup.rs:2533`, passed: that transport
+logs nothing itself). If a preempt still RCs with bImmediate=0, the cause is on the GSP side, not the payload.
 
 ## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 code complete and offline-tested, hardware acceptance pending; branches `scrub-s1` S0-S4, `scrub-s1b` S5-S7)
 

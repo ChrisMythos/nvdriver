@@ -2267,16 +2267,18 @@ pub unsafe extern "C" fn nv_rs_gpu_events(
 // ---- for nvdriver's UVM node (/dev/nvidia-rs-uvm) on a GA10x GPU ----
 
 /// UVM stops a channel (`stop_channel_context`, before it unmaps the channel's buffers): a GA10x channel lives in
-/// GSP-RM, so the stop and the eviction of its GR context go there. `None`: not a GA10x channel.
+/// GSP-RM, so the stop and the eviction of its GR context go there, with UVM's `bImmediate` (`nvGpuOpsStopChannel`).
+/// `None`: not a GA10x channel.
 #[inline(never)]
-pub(crate) fn ga10x_stop_channel(client: u32, handle: u32) -> Option<u32> {
+pub(crate) fn ga10x_stop_channel(client: u32, handle: u32, immediate: bool) -> Option<u32> {
     let m = find(client, handle)?;
     if !is_gsp_channel_class(m.class) {
         return None;
     }
     let g = layer(m.gpu)?;
     let sub = subdevice_of(client, m.gpu).unwrap_or(0);
-    Some(status(objs::stop_channel(g, client, sub, handle)))
+    let stopped = objs::stop_channel(g, client, sub, handle, immediate);
+    Some(status(stopped))
 }
 
 /// True when `gpu` is a Turing–Blackwell GPU run by GSP-RM.

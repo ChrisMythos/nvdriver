@@ -70,7 +70,7 @@ pub(crate) unsafe fn set_vaspace_page_directory(_client: u32, _handle: u32, _roo
     INVALID_STATE
 }
 
-pub(crate) unsafe fn stop_channel_context(_client: u32, _handle: u32) {}
+pub(crate) unsafe fn stop_channel_context(_client: u32, _handle: u32, _immediate: bool) {}
 
 pub(crate) unsafe fn uvm_pin(_client: u32, _handle: u32) -> Option<u32> {
     None

@@ -1339,16 +1339,25 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
 }
 
 /// UVM stops a channel before it unmaps the channel's context buffers (`uvm_va_space_destroy` ->
-/// `remove_gpu_va_space`). NVIDIA's UVM (`nvGpuOpsStopChannel`) sends `NVA06F_CTRL_CMD_STOP_CHANNEL` (0xa06f0112,
-/// bImmediate = 1) on the channel, then for a GR channel `NV2080_CTRL_CMD_GPU_EVICT_CTX` (0x2080012c: engineType GR0,
-/// hClient, ChID 0, hChanClient, hObject; 20 bytes) on its session's subdevice, so the engine saves the context while
-/// the buffers are still mapped. Here on the channel's own client and subdevice. Returns the first RM error.
+/// `remove_gpu_va_space`, and at mm teardown before a managed range goes). NVIDIA's UVM (`nvGpuOpsStopChannel`,
+/// nv_gpu_ops.c:11299-11365) sends `NVA06F_CTRL_CMD_STOP_CHANNEL` (0xa06f0112, `NVA06F_CTRL_STOP_CHANNEL_PARAMS`: one
+/// NvBool, ctrla06fgpfifo.h:242-244) with the caller's `bImmediate` on the channel, then for a GR channel
+/// `NV2080_CTRL_CMD_GPU_EVICT_CTX` (0x2080012c: engineType GR0, hClient, ChID 0, hChanClient, hObject; 20 bytes) on its
+/// session's subdevice, so the engine saves the context while the buffers are still mapped. Here on the channel's own
+/// client and subdevice. UVM's caller passes `va_space->user_channel_stops_are_immediate` (uvm_user_channel.c:789-790),
+/// which is 0 unless the UVM_TEST_MAKE_CHANNEL_STOPS_IMMEDIATE test ioctl set it (uvm_test.c:93). With 0 RM waits up
+/// to its default timeout for the channel to idle; with 1 it does not wait, forcefully preempts a busy channel and RCs
+/// it if the preempt times out (ctrla06fgpfifo.h:218-236). A GSP client forwards the parameters to GSP-RM unchanged
+/// (`kchannelCtrlCmdStopChannel`, kernel_channel.c:1933-1941). Returns the first RM error. A control that got no RM
+/// status (the transport's errno, e.g. the R620 runtime's 10 s reply deadline in `R620PreparedDma::rm_rpc_reached`,
+/// which logs nothing itself) is logged here and returned.
 #[inline(never)]
 pub(crate) fn stop_channel(
     g: &mut Ga10xGpu,
     client: u32,
     subdevice: u32,
     handle: u32,
+    immediate: bool,
 ) -> Result<u32, i32> {
     let c = g.objs.chan(client, handle).ok_or(EINVAL)?;
     let tsg = g.objs.chan[c].tsg;
@@ -1359,15 +1368,30 @@ pub(crate) fn stop_channel(
             1
         }
     });
-    let mut p = [1u8];
-    let st = g.rm_control(client, handle, 0xa06f_0112, &mut p)?;
+    let no_reply = |g: &Ga10xGpu, cmd: u32, e: i32| {
+        ga10x_gsp::error(
+            g.pci,
+            b"stop channel: no answer (control, errno, handle)\0",
+            u64::from(cmd),
+            e as u64,
+            u64::from(handle),
+            0,
+        );
+        e
+    };
+    let mut p = [u8::from(immediate)];
+    let st = g
+        .rm_control(client, handle, 0xa06f_0112, &mut p)
+        .map_err(|e| no_reply(g, 0xa06f_0112, e))?;
     let mut st2 = 0u32;
     if engine == 1 && subdevice != 0 {
         let mut e = [0u8; 20];
         for (o, v) in [(0usize, 1u32), (4, client), (12, client), (16, handle)] {
             fw::wr32(&mut e, o, v).map_err(|_| EINVAL)?;
         }
-        st2 = g.rm_control(client, subdevice, 0x2080_012c, &mut e)?;
+        st2 = g
+            .rm_control(client, subdevice, 0x2080_012c, &mut e)
+            .map_err(|e| no_reply(g, 0x2080_012c, e))?;
     }
     if st != 0 || st2 != 0 {
         ga10x_gsp::error(
