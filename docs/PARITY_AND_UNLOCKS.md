@@ -46,6 +46,23 @@ Run 030 (RTX 4090, replacement driver on hardware) showed that a new process cou
 
 ---
 
+## Managed Memory (`cudaMallocManaged`) on the R620 Ada Path (RTX 4090): Status
+
+Plan: `nvdriver-work/notes/managed-plan.json` (stages S0-S7). Stages S0 (evidence programs, pure oracles) and S1 (`uvm_managed=1`) are written on branch `managed-s1` and **verified offline only**: no hardware run of them exists yet. The default stays `uvm_managed=0` until two clean hardware runs. Stock citations are to open-gpu-kernel-modules 620.73.04 `kernel-open/nvidia-uvm`.
+
+| Aspect | Stock 620.73.04 | `nvidia_rs.ko` | Verification |
+|---|---|---|---|
+| **Residency** | Lazy: blocks populate on CPU/GPU faults, migrate to VRAM by CE (`uvm_va_block.c:4752-4867`) | **Deviation:** always system memory; `uvm_managed=0` allocates every 4 KiB page at mmap, `uvm_managed=1` one order-9 chunk per full 2 MiB block (order 0 at the edges and on failure). No GPU fault source on R620 yet, so every block stays GPU-mapped from mmap to close | Mode 0 measured before this work (managed-plan baseline from runs 029-034: ~61 ms to allocate 256 MiB, ~23 GB/s GPU touch); mode 1 **pending** |
+| **GPU PTEs** | 2 MiB PTE for a full block with a contiguous chunk (`uvm_va_block.c:7366-7405`); 4 KiB writes split a 2 MiB PTE first (`block_gpu_split_2m`, :6721) | Mode 1: the same choice (`uvm_managed_sys2m=1`); every mode: a 4 KiB write or unmap inside a 2 MiB PTE splits it (hazards H1, H2) | Offline (`managed_tests` fuzz); 2 MiB SYS_COH PTEs on Ada **pending** (U17) |
+| **CPU mapping** | Inserted on CPU fault (`uvm_cpu_insert_page`, `uvm_va_block.c:7931-7990`) | Mode 0: every page at mmap. Mode 1: the faulting block's pages on fault (superset of stock's serviced region) | Mode 1 **pending** |
+| **VMA split / partial munmap** | `uvm_vm_open_managed` cuts the range, `uvm_vm_close_managed` frees only the closed VMA's ranges (`uvm.c:418-556`) | Mode 1: same (H5 fixed). Mode 0: **unchanged deviation**, any close frees the whole range (needs the mode-1 vm_ops and per-file mapping) | Offline (va_space tests) and QEMU guest (CPU side, no GPU); hardware **pending** |
+| **fork with MADV_DOFORK, mremap move** | New VMA disabled, SIGBUS; parent re-faults (`uvm_disable_vma`, `uvm.c:345-371`) | Mode 1: same, through a per-file `address_space` (`uvm.c:145-180`). Mode 0: unchanged. Linux 7.x refuses `MADV_DOFORK` on these `VM_SPECIAL` VMAs, so a fork child never inherits one (`docs/KERNEL_COMPAT.md`) | QEMU guest (mremap, fork, two processes at one VA, both modes); hardware **pending** |
+| **UVM_MIGRATE to the CPU** | Unmaps others only for pages not already CPU-resident (`uvm_va_block.c:4792-4804`) | Every mode on R620: GPU mappings kept (H3 fixed); GV100 unchanged | Offline only |
+| **GPU VA space registered after the mmap** | Mapped through faults and policies | Mode 1: every live block mapped into the new tree before its page directory is set (H4). Mode 0: refused as before | Offline (va_space tests) |
+| **Size cap** | None | 256 MiB per managed mmap in both modes (eager allocation) | Mode 0 measured |
+
+---
+
 ## Verified Workloads & Subsystem Parity (GV100 Tesla V100)
 
 All live hardware workloads below were verified side-by-side against stock NVIDIA **580.178.04** on **8× physical Tesla V100-SXM2-32GB (256 GiB VRAM)** inside disposable VFIO QEMU/KVM VMs and bare-metal Linux:

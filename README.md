@@ -112,6 +112,8 @@ Key tunable parameters:
 - `ga10x_gsp=1` *(default)* — Turing through Blackwell (`TU10x`/`TU11x`, `GA100`/`GA10x`, `AD10x`, `GH100`, `GB10x`/`GB20x`) GPUs boot GSP-RM `580.178.04` through `ga10x_gsp.rs` (pinned to `580.178.04` regardless of `gsp_abi`) and run the kernel side of split RM in `ga10x*.rs`; `0` leaves them to `gsp_bringup`'s path.
 - `ga10x_events=1` *(default)* — RM events from the GR / copy-engine non-stall interrupts on GA10x and GV100, so blocking-sync waits wake at once instead of on libcuda's 100 ms timer.
 - `system_memory_pool_retain_mb=0` *(default)* — Trims cached system-memory pages on client close so `MemAvailable` stays accurate.
+- `uvm_managed=0` *(default; `1` is experimental and unverified on hardware)* — Managed memory (`cudaMallocManaged`) on the R620 Ada GPU. `0`: every 4 KiB page allocated, CPU-mapped and GPU-mapped at `mmap`. `1`: one order-9 chunk per full 2 MiB block with a 2 MiB GPU PTE, CPU pages inserted on fault, and VMA splits / partial `munmap` / `fork` / `mremap` handled as stock UVM does. Both keep data in system memory and cap one managed allocation at 256 MiB. See `docs/PARITY_AND_UNLOCKS.md`.
+- `uvm_managed_sys2m=1` *(default)* — With `uvm_managed=1`: 2 MiB system-memory PTEs for full 2 MiB-aligned chunks; `0` writes 4 KiB PTEs only.
 
 ### Bare-Metal Setup (GV100 / Pre-GSP)
 1. **Extract signed GV100 firmware** from your installed stock `580.178.04` package (auto-detects `/usr/src/nvidia-srv-580.178.04/` and `/usr/src/nvidia-580.178.04/`):

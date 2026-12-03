@@ -10,6 +10,30 @@ Where stock NVIDIA `580.178.04` avoids `#if LINUX_VERSION_CODE` guards altogethe
 - **`container_of()` for `struct timer_list`** in `nano_timer_adapter.c`: matches stock `common/inc/nv-timer.h:39` and works on every kernel version without `from_timer` / `timer_container_of` (v6.16) guards.
 - **`#if defined(MAX_PAGE_ORDER)`** in `rom_fw_adapter.c`: matches stock `common/inc/nv-linux.h:335` (`order > MAX_PAGE_ORDER` on ≥6.8, `order >= MAX_ORDER` on older kernels and distro backports).
 
+## `uvm_managed=1` managed VMAs (`uvm_node.c`, managed plan S1)
+
+No version guard; every call is one stock 620.73.04 `nvidia-uvm` makes unguarded on the same kernels:
+
+- **Per-file `address_space`**: `address_space_init_once`, `mapping->host`, `mapping->a_ops = inode->i_mapping->a_ops`, `file->f_mapping` (stock `uvm_open`, `uvm.c:145-180`); cleared and freed at release (`uvm.c:207-208`, `uvm_va_space.c:683`). On 7.3 `do_page_mkwrite` reads `vma->vm_file->f_mapping->host` (`IS_SWAPFILE`), which the per-file mapping keeps.
+- **`vm_insert_page` from `.fault`** on a `VM_MIXEDMAP` VMA, with `vma->vm_page_prot = vm_get_page_prot(vma->vm_flags)` first (stock `uvm_cpu_insert_page`, `uvm_va_block.c:7931-7990`). `vma->vm_flags` is still readable on 7.3 (the const member of the `vm_flags`/`flags` union), so no `vma_get_page_prot` guard is needed.
+- **`unmap_mapping_range(vma->vm_file->f_mapping, ...)`** in `.open` (fork/mremap disable, stock `uvm_disable_vma`, `uvm.c:345-371`) and before a `page_mkwrite` re-insert (`uvm_va_block.c:8130-8135`).
+- **VMA-lock faults (managed plan unknown U18, answered offline)**: on 7.3 a fault handled under the per-VMA lock reaches `.fault` / `.page_mkwrite` only through `vmf_can_call_fault` (`mm/memory.c`, tag `v7.3`, read 2026-12-03):
+
+  ```c
+  static inline vm_fault_t vmf_can_call_fault(const struct vm_fault *vmf)
+  {
+  	struct vm_area_struct *vma = vmf->vma;
+
+  	if (vma->vm_ops->map_pages || !(vmf->flags & FAULT_FLAG_VMA_LOCK))
+  		return 0;
+  	vma_end_read(vma);
+  	return VM_FAULT_RETRY;
+  }
+  ```
+
+  `do_read_fault` and `do_shared_fault` call it before `__do_fault`, and `wp_page_shared` before `do_page_mkwrite`. The managed vm_ops have no `->map_pages`, so a VMA-lock fault is retried under `mmap_lock`: `.fault` and `.page_mkwrite` always run with `mmap_lock` held, and the lock order mmap_lock → `nv_rs_uvm_lock` of `.mmap` and `.close` holds there too. The QEMU EDU guest runs these paths (`tests/vm/uvm_managed_test.c`) but its kernel config has no lockdep (`CONFIG_PROVE_LOCKING` unset), so lockdep still has to confirm the order on a debug kernel.
+- **`MADV_DOFORK` on a UVM VMA**: 7.3 refuses it on a `VM_SPECIAL` VMA (`mm/madvise.c`, tag `v7.3`: `case MADV_DOFORK: if (new_flags & VM_SPECIAL) return -EINVAL;`), and UVM VMAs carry `VM_MIXEDMAP | VM_DONTEXPAND` (stock `uvm.c:849`), so a fork child never inherits a managed range there. The fork branch of `.open` (stock `uvm_vm_open_managed`) stays for kernels that accept it; the guest test accepts either outcome (child SIGSEGV when refused, SIGBUS when inherited).
+
 ## Version guards
 
 | Symbol | Boundary | Site |

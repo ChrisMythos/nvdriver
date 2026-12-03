@@ -4,6 +4,65 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-managed. Managed memory (`cudaMallocManaged`) on the R620 path: plan stages S0 and S1 written, offline-tested; no hardware run yet (branch `managed-s1` from `night-int` 25eaec8)
+
+Plan: `nvdriver-work/notes/managed-plan.json` (design journal `managed-design-journal.json`). Today's managed path
+(`uvm_managed=0`) allocates, CPU-maps and GPU-maps every 4 KiB page at mmap (about 61 ms for 256 MiB, the plan's
+baseline). S0 adds the evidence programs and pure oracles, S1 the `uvm_managed=1` path and the hazard fixes. **Nothing
+of S0 or S1 has run on hardware; every hardware item below is pending.** The default stays `uvm_managed=0` until two
+clean harness runs.
+
+Parameters (`kernel-open/nvidia/uvm_node.c`, 0444): `uvm_managed=0|1` (other values fail the load), and
+`uvm_managed_sys2m=1|0` (with mode 1: 2 MiB sysmem PTEs for full 2 MiB-aligned chunks, or 4 KiB only).
+
+What is in the branch (each commit cites stock `kernel-open/nvidia-uvm` 620.73.04 file:line):
+- S0: `nv_rs_core::uvm::managed` (stock block geometry, page masks, `block_select_processor_residency` port, not
+  called), tests in `managed_tests.rs`. Outside the repo, built but never run: `nvdriver-work/tests/api_bench.c`
+  (new `managed_free_256m`, `managed_alloc_1g[_rc]`, `managed_cpu_full_read`/`_write`, a verify after every touch,
+  `API_BENCH_ONLY=managed`), `managed_vma.c`, `managed_faults.c` (+ `managed_cuda.h`), `managed_ftrace.sh`, and the
+  harness TESTS files `managed_s0_tests.sh`, `managed_s1_tests.sh`; binaries in `nvdriver-work/bin`.
+- Every mode (the fix is reachable today and safe for both): H1 (a 4 KiB write under a valid 2 MiB PTE now splits it
+  instead of unmapping the other 511 pages), H2 (an unmap inside a 2 MiB PTE splits it instead of leaving it mapped to
+  freed memory; reachable through external VRAM mappings unmapped in pieces), H3 (UVM_MIGRATE to the CPU keeps the
+  R620 GPU's managed PTEs; stock unmaps only pages not already resident on the destination).
+- `uvm_managed=1` only: per-file `address_space`; order-9 chunks (order 0 at the edges and on failure) with one DMA
+  mapping per chunk and GPU; block-level GPU PTEs (2 MiB SYS_COH VOL=1 RWA for a full block); CPU pages inserted by a
+  new `.fault`/`.page_mkwrite`; stock's `.open`/`.close` (split cuts the range, a close frees exactly its pages: H5;
+  fork/mremap copies disabled, SIGBUS); a late GPU VA space gets every block (H4). The 256 MiB cap stays (allocation is
+  still eager); the per-mmap/per-close invalidates still go through the R620 runtime worker (pre-existing, S2).
+- Not fixed in mode 0 (it needs the mode-1 vm_ops and per-file mapping, so mode 0 stays byte-identical there): H5 and
+  the fork/mremap semantics.
+- Linux 7.3 refuses `MADV_DOFORK` on a UVM VMA (VM_SPECIAL), so a fork child never inherits a managed range on this
+  kernel (`docs/KERNEL_COMPAT.md`).
+
+Offline evidence: `cargo test --workspace` (managed_tests: geometry, residency branches, 2M/4K choice, H1, H2, split
+without memory, two-phase merge, a 12,000-op fuzz; va_space tests: split/close/clip, late VA space), `make modules`
+(check_kernel_module passed, largest stack 984), and the QEMU EDU guest now links the UVM node:
+`tests/vm/uvm_managed_test.c` passes with `uvm_managed=0` (138 checks) and `=1` (145 checks), with and without
+`--iommu` (zero reads, partial munmap across a block boundary, mprotect + page_mkwrite, edge blocks, 40 x 64 MiB
+without leaking, mremap SIGBUS, fork, close-before-munmap, two processes at one VA with zero cross faults). The guest
+kernel has no lockdep/kmemleak. Not done: the S0 oracle generators for the S2 push encoders and the S5 prefetch
+(`tools/gen_uvm_push_vectors.c`, `gen_uvm_prefetch_vectors.c`); the S0 captures (hardware).
+
+What hardware must confirm (harness `cycle.sh`, `unlock_ada_tensor=0`, PANIC_ON_OOPS=0, health checks of AGENTS.md
+section 2 first, every command with its own timeout; TESTS files in `nvdriver-work/tests`):
+1. S0 baseline (night-int ko or this branch with `uvm_managed=0`; note which): `TESTS=$WORK/tests/managed_s0_tests.sh`.
+   Record `api managed_alloc_256m` (~61000 us expected), `managed_gpu_touch`/`_retouch` (~23 GB/s), `managed_cpu_touch`
+   (~390 GB/s), `managed_free_256m`, `managed_alloc_1g_rc` (refused), `managed_cpu_full_read`/`_write`; U1 from
+   `$RUN/managed-strace.txt`; U2 from `$RUN/vaspace-flags.txt` (is `flags & 0x40` set on the VA spaces UVM registers?
+   If not, S3+ is blocked: the plan's decision gate); U13 from `managed_attrs`; U16 from
+   `$RUN/managed-ftrace-profile.txt`; U12 from `vram_copy_uvm` (count of `0x21` ioctls on the uvm fd). The last block
+   (H3/H4/H5 cases, illegal-address kernels) may raise RC/Xid on night-int: that is the U6 baseline.
+2. S1 (`managed-s1` ko, `uvm_managed=1`): `TESTS=$WORK/tests/managed_s1_tests.sh`. Expected: `managed_alloc_256m`
+   15000-30000 us; `managed_gpu_touch`/`_retouch` >= 22 GB/s; `managed_cpu_touch` >= 350 GB/s; no `api FAIL`;
+   `managed_alloc_1g_rc` still printed (cap kept); `managed_vma all` and the `managed_faults` cases `RESULT ... PASS`;
+   the illegal kernels rc 700 without a hang; klog `nvidia_rs: uvm_managed: blocks_2m=... blocks_4k=...` with
+   blocks_2m > 0 when sys2m=1 (U17) and order-9 chunks dominating (U19); `IO_PAGE_FAULT: 0` (U9); cuda_probe, torch,
+   ctx_churn, vram_leak and replay_live unchanged. Then the same TESTS with `uvm_managed=0` as the A/B. If 2 MiB SYS
+   PTEs misbehave: `uvm_managed=1 uvm_managed_sys2m=0`.
+3. Lockdep (a debug kernel) for the mmap_lock -> nv_rs_uvm_lock order of `.fault`/`.page_mkwrite` (U18 is answered
+   offline from 7.3 `mm/memory.c`: VMA-lock faults are retried under mmap_lock).
+
 ## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 code complete and offline-tested, hardware acceptance pending; branches `scrub-s1` S0-S4, `scrub-s1b` S5-S7)
 
 Found in run 030 (`[R]`, RTX 4090): a new process reads the previous process's VRAM on nvidia_rs (268,435,456
