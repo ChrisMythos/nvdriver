@@ -4515,15 +4515,53 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        // Scrub-on-free (VRAM scrub plan S12): while the R620 GPU's copy-engine scrubber is in use (not Off:
+        // `r620_scrub_ce=2` and it was built), frees hand their frames to it and grants zero only what may still hold
+        // someone else's data. The list is armed for the session's region here, the first time; then the pending items
+        // the scrubber completed are reaped (`_pmaCheckScrubbedPages` before the scan, phys_mem_allocator.c:806-810).
+        // With the scrubber Off (`r620_scrub_ce` 0 or 1, and every other GPU) none of this runs: Stage 1 as before.
+        let scrubbing = r620
+            && self.os.vidmem_scrubber(device.gpu_id) != memory::ScrubberState::Off
+            && self.classes.memory.scrub_arm(device.gpu_id, &region);
+        if scrubbing {
+            self.classes.memory.scrub_reap(device.gpu_id, self.os);
+        }
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let mut granted = match self
-            .classes
-            .memory
-            .video_alloc(device.gpu_id, &mut reply, &region)
-        {
+        let mut need = None;
+        let mut granted = match self.classes.memory.video_alloc_need(
+            device.gpu_id,
+            &mut reply,
+            &region,
+            &mut need,
+        ) {
             Ok(granted) => granted,
-            Err(status) => return status,
+            Err(refused) => {
+                // `pmaAllocatePages` out of memory with scrub-on-free (phys_mem_allocator.c:1057-1112): wait for the
+                // pending items the request needs (`scrubCheckAndWaitForSize`), retire them, and retry exactly once
+                // (`tryAlloc`); with nothing pending, NO_MEMORY at once
+                let Some((pages, page)) =
+                    need.filter(|_| scrubbing && refused == status::NO_MEMORY)
+                else {
+                    return refused;
+                };
+                if !self
+                    .classes
+                    .memory
+                    .scrub_wait_for(device.gpu_id, pages, page, self.os)
+                {
+                    return refused;
+                }
+                copy_block(&mut reply, &params[..memory::PARAMS]);
+                match self
+                    .classes
+                    .memory
+                    .video_alloc(device.gpu_id, &mut reply, &region)
+                {
+                    Ok(granted) => granted,
+                    Err(status) => return status,
+                }
+            }
         };
         // `memmgrAllocHal_GM107` returns the chosen kind as the format (mem_mgr_gm107.c:477,
         // mem_utils.c:1575): GENERIC_MEMORY for an uncompressed colour surface on Turing+
@@ -4545,12 +4583,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return scrub_status;
         }
         // Stock hands out only frames its PMA scrubbed on free (PMA_ALLOCATE_RESULT_IS_ZERO,
-        // phys_mem_allocator.c:686-693); the R620 path has no scrub-on-free yet, so the frames are
-        // zeroed here, before any object or reply exists (`memory::zero_grant`: the copy-engine
-        // scrubber's memset when it is Valid, else the CPU path). A grant that cannot be zeroed is
-        // refused (stock's INVALID_STATE while its scrubber is invalid, phys_mem_allocator.c:777-788):
-        // nothing was recorded, so the frames simply stay free. Frames a memset may still write are
-        // kept for the session instead, as a row no client owns, so no later owner's data meets it.
+        // phys_mem_allocator.c:686-693). Without scrub-on-free (the scrubber Off: Stage 1) the whole grant is
+        // zeroed here, before any object or reply exists (`memory::zero_grant`: the CPU path, or the copy-engine
+        // scrubber's memset when it is Valid but the list could not be armed); with it, only the part of the grant
+        // that may still hold someone else's data (`Table::zero_grant_dirty`: the frames the copy engine scrubbed on
+        // free are zero already). A grant that cannot be zeroed is refused (stock's INVALID_STATE while its
+        // scrubber is invalid, phys_mem_allocator.c:777-788): nothing was recorded, so the frames simply stay free.
+        // Frames a memset may still write are kept for the session instead, as a row no client owns, so no later
+        // owner's data meets it.
         if r620 {
             // Only a Valid copy-engine scrubber can leave frames that must be kept (`GrantZero::Kept`): the row that
             // keeps them takes a slot reserved here, before anything is submitted, so keeping them never depends on
@@ -4562,7 +4602,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             {
                 return status::INSUFFICIENT_RESOURCES;
             }
-            match memory::zero_grant(self.os, device.gpu_id, &granted) {
+            let zeroed = if scrubbing {
+                self.classes
+                    .memory
+                    .zero_grant_dirty(self.os, device.gpu_id, &granted)
+            } else {
+                memory::zero_grant(self.os, device.gpu_id, &granted)
+            };
+            match zeroed {
                 memory::GrantZero::Zeroed => {}
                 memory::GrantZero::Refused(refused) => return refused,
                 memory::GrantZero::Kept(refused) => {

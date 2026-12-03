@@ -368,6 +368,9 @@ pub(super) struct TestOs {
     pub scrub_invalidated: u32,
     pub scrub_submit_failure: Option<memory::ScrubFailure>,
     pub scrub_wait_failure: Option<NvStatus>,
+    /// The progress `vidmem_scrub_progress` reports (scrub plan S12): a successful wait completes everything up to its
+    /// id; tests move it to model the copy engine finishing on its own.
+    pub scrub_done: u64,
 }
 
 impl OsMemory for TestOs {
@@ -414,8 +417,14 @@ impl OsMemory for TestOs {
         self.scrub_waits.push(id);
         match self.scrub_wait_failure {
             Some(failure) => Err(failure),
-            None => Ok(id),
+            None => {
+                self.scrub_done = self.scrub_done.max(id);
+                Ok(self.scrub_done)
+            }
         }
+    }
+    fn vidmem_scrub_progress(&mut self, _: u32) -> u64 {
+        self.scrub_done
     }
     fn vidmem_scrub_invalidate(&mut self, _: u32) {
         self.scrub_invalidated += 1;
@@ -4222,4 +4231,158 @@ fn r620_video_grants_use_the_copy_engine_scrubber_and_keep_frames_it_may_still_w
             .count()
     };
     assert_eq!(unowned(&world), kept_rows, "nothing more is kept");
+}
+
+/// The frames of `client`'s video memory object `handle`.
+fn video_extent_of(world: &World, client: u32, handle: u32) -> (u64, u64) {
+    let object = world.node.classes.memory.find(client, handle).unwrap();
+    let Backing::Video { offset, bytes, .. } = object.backing else {
+        panic!("{object:?}")
+    };
+    (offset, bytes)
+}
+
+/// An R620 GPU whose copy-engine scrubber is in the given state (`r620_scrub_ce=2` when not Off).
+fn r620_world(scrubber: memory::ScrubberState) -> World {
+    let mut world = World::new();
+    world.node.gpus.facts_mut(GPU).unwrap().r620_identity.boot42 = Some(0x1920_0000);
+    world.os.scrubber = scrubber;
+    world
+}
+
+/// Scrub-on-free (scrub plan S12) with a Valid scrubber: the session's first grants are dirty and zeroed by a
+/// synchronous memset each (S11); a free hands its frames to the copy engine without waiting (one item, the whole
+/// extent); until the progress passes that item its frames are not granted, after that they are, and nothing is zeroed
+/// for them again (stock hands out what its scrubber finished, PMA_ALLOCATE_RESULT_IS_ZERO, phys_mem_allocator.c:
+/// 686-693). With the scrubber Off (`r620_scrub_ce` 0 or 1) a free asks nothing and every grant is zeroed whole by the
+/// CPU path, as before.
+#[test]
+fn r620_frees_go_to_the_copy_engine_and_their_frames_come_back_scrubbed() {
+    let mut world = r620_world(memory::ScrubberState::Valid);
+    let client = world.client;
+    let (first, second, third) = (0x5c00_00c0, 0x5c00_00c1, 0x5c00_00c2);
+    let alloc = |world: &mut World, handle| {
+        let client = world.client;
+        world
+            .alloc(DEVICE, handle, memory::CLASS_VIDEO, &video_params(client))
+            .0
+    };
+    assert_eq!(alloc(&mut world, first), 0);
+    let (at, bytes) = video_extent_of(&world, client, first);
+    assert_eq!(world.os.scrub_submits, [(GPU, at, bytes)]);
+    assert_eq!(world.os.scrub_waits, [1]);
+    assert_eq!(world.free(first), 0);
+    assert_eq!(world.os.scrub_submits[1], (GPU, at, bytes));
+    assert_eq!(world.os.scrub_waits, [1], "a free does not wait");
+    assert_eq!(world.node.classes.memory.scrub.pending(), 1);
+    // the item is pending: other frames, dirty, zeroed by a synchronous memset (which completes the item too)
+    assert_eq!(alloc(&mut world, second), 0);
+    let (other, _) = video_extent_of(&world, client, second);
+    assert_ne!(other, at);
+    assert_eq!(world.os.scrub_submits[2], (GPU, other, bytes));
+    assert_eq!(world.os.scrub_waits, [1, 3]);
+    // reaped: the scrubbed frames are granted again, nothing zeroed for them
+    assert_eq!(alloc(&mut world, third), 0);
+    assert_eq!(video_extent_of(&world, client, third), (at, bytes));
+    assert_eq!(world.os.scrub_submits.len(), 3);
+    assert_eq!(world.os.scrub_waits, [1, 3]);
+    assert!(world.os.zeroed.is_empty());
+    assert_eq!(world.os.scrub_invalidated, 0);
+    // Off: Stage 1 exactly
+    let mut world = r620_world(memory::ScrubberState::Off);
+    let client = world.client;
+    assert_eq!(alloc(&mut world, first), 0);
+    let (at, bytes) = video_extent_of(&world, client, first);
+    assert_eq!(world.free(first), 0);
+    assert_eq!(alloc(&mut world, second), 0);
+    assert_eq!(video_extent_of(&world, client, second), (at, bytes));
+    assert_eq!(
+        world.os.zeroed,
+        [(GPU, at, bytes, world.os.zeroed[0].3); 2],
+        "each grant zeroed whole"
+    );
+    assert!(world.os.scrub_submits.is_empty() && world.os.scrub_waits.is_empty());
+    assert_eq!(world.node.classes.memory.scrub.armed(GPU), None);
+}
+
+/// Out of memory with frees pending (phys_mem_allocator.c:1057-1112): the allocation waits for the items it needs
+/// (`scrubCheckAndWaitForSize`) and is retried once, getting the scrubbed frames; with nothing pending it fails at
+/// once with NO_MEMORY.
+#[test]
+fn r620_out_of_memory_waits_for_the_scrubber_then_retries_once() {
+    let mut world = r620_world(memory::ScrubberState::Valid);
+    let client = world.client;
+    // room for the populate USERD block and two more 2 MiB grants
+    world.node.gpus.facts_mut(GPU).unwrap().video = Some(VideoRegion {
+        base: 0,
+        last: 0x5f_ffff,
+    });
+    let alloc = |world: &mut World, handle| {
+        world
+            .alloc(DEVICE, handle, memory::CLASS_VIDEO, &video_params(client))
+            .0
+    };
+    let (x, y, z) = (0x5c00_00d0, 0x5c00_00d1, 0x5c00_00d2);
+    assert_eq!(alloc(&mut world, x), 0);
+    assert_eq!(alloc(&mut world, y), 0);
+    assert_eq!(alloc(&mut world, z), status::NO_MEMORY.0);
+    assert_eq!(world.os.scrub_waits, [1, 2], "nothing pending: no wait");
+    let (at, bytes) = video_extent_of(&world, client, x);
+    assert_eq!(world.free(x), 0);
+    assert_eq!(world.os.scrub_submits[2], (GPU, at, bytes));
+    assert_eq!(alloc(&mut world, z), 0);
+    assert_eq!(world.os.scrub_waits, [1, 2, 3]);
+    assert_eq!(video_extent_of(&world, client, z), (at, bytes));
+    assert_eq!(
+        world.os.scrub_submits.len(),
+        3,
+        "the scrubbed frames are not zeroed again"
+    );
+    // a wait that times out: no retry gets frames, NO_MEMORY
+    assert_eq!(world.free(y), 0);
+    world.os.scrub_wait_failure = Some(status::TIMEOUT);
+    assert_eq!(alloc(&mut world, y), status::NO_MEMORY.0);
+    assert_eq!(world.os.scrub_waits, [1, 2, 3, 4]);
+}
+
+/// An FD export holds video memory after its handle is freed: replacing the export slot, or closing the export file,
+/// releases it, and that last release scrubs it (one item).
+#[test]
+fn r620_export_replacement_and_close_scrub_the_last_reference() {
+    const FD: i32 = 7;
+    const FD_FILE: u64 = 0x2000;
+    let mut world = r620_world(memory::ScrubberState::Valid);
+    let client = world.client;
+    world.os.fd_owner = Some((FD, FD_FILE));
+    let cmd = 0x3d0b;
+    let (v, w) = (0x5c00_00e0, 0x5c00_00e1);
+    for handle in [v, w] {
+        assert_eq!(
+            world
+                .alloc(DEVICE, handle, memory::CLASS_VIDEO, &video_params(client))
+                .0,
+            0
+        );
+    }
+    let (v_at, bytes) = video_extent_of(&world, client, v);
+    let (w_at, _) = video_extent_of(&world, client, w);
+    let submits = world.os.scrub_submits.len();
+    let params = export_objects_params(FD, DEVICE, 1, 0, v);
+    assert_eq!(world.control(client, cmd, &params).0, 0);
+    assert_eq!(world.free(v), 0);
+    assert_eq!(world.os.scrub_submits.len(), submits, "the export holds it");
+    // slot 0 now exports w: v's last reference goes
+    let params = export_objects_params(FD, DEVICE, 1, 0, w);
+    assert_eq!(world.control(client, cmd, &params).0, 0);
+    assert_eq!(world.os.scrub_submits[submits..], [(GPU, v_at, bytes)]);
+    // w's handle goes, then the export file closes
+    assert_eq!(world.free(w), 0);
+    assert_eq!(world.os.scrub_submits.len(), submits + 1);
+    world
+        .node
+        .close_full(&mut world.os, &mut world.engine, FD_FILE);
+    assert_eq!(
+        world.os.scrub_submits[submits..],
+        [(GPU, v_at, bytes), (GPU, w_at, bytes)]
+    );
 }
