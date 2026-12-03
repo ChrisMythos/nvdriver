@@ -1419,13 +1419,22 @@ pub trait OsMemory {
     /// `size` at most `scrub_channel::ITEM_MAX_BYTES`, the longest run `_scrubCombinePages` builds) to
     /// the scrubber and returns its work id without waiting: `_scrubMemory` with ASYNC | PIPELINED
     /// (mem_scrub.c:1047-1093) through `ceutilsMemset_IMPL` (ce_utils.c:650-773). Ids grow by one per
-    /// submit and complete in order. A failure leaves the scrubber Invalid (as stock invalidates PMA's
-    /// scrubber when `scrubSubmitPages` fails, phys_mem_allocator.c:1522-1541).
+    /// submit and complete in order. `pte_kind` is the kind the memory is mapped with, for the provider's
+    /// notes only (scrub plan unknown H6): the copy engine writes it physically without compression
+    /// (DISABLE_PLC), as stock's scrubber does, whatever the kind.
+    ///
+    /// A failure that may have reached the GPU, or a failure of the GPU or the channel, leaves the scrubber
+    /// Invalid (as stock invalidates PMA's scrubber when `scrubSubmitPages` fails,
+    /// phys_mem_allocator.c:1522-1541). A request the provider refuses before anything is sent (a range
+    /// outside what the scrubber may write, INVALID_ARGUMENT; a scrubber that is not Valid, INVALID_STATE)
+    /// leaves it as it was: the caller invalidates it if the refusal should end its use, as [`zero_grant`]
+    /// does on every failure.
     fn vidmem_scrub_submit(
         &mut self,
         _gpu: u32,
         _base: u64,
         _size: u64,
+        _pte_kind: u8,
     ) -> Result<u64, ScrubFailure> {
         Err(ScrubFailure::unsent(status::NOT_SUPPORTED))
     }
@@ -1479,7 +1488,7 @@ pub fn zero_grant(os: &mut dyn OsMemory, gpu: u32, grant: &Video) -> GrantZero {
     if let Some(runs) = runs
         && os.vidmem_scrubber(gpu) == ScrubberState::Valid
     {
-        match ce_zero(os, gpu, runs) {
+        match ce_zero(os, gpu, runs, grant.pte_kind) {
             Ok(()) => return GrantZero::Zeroed,
             Err(failure) => {
                 os.vidmem_scrub_invalidate(gpu);
@@ -1502,6 +1511,7 @@ fn ce_zero(
     os: &mut dyn OsMemory,
     gpu: u32,
     runs: crate::gpu::ce_utils::ScrubRuns,
+    pte_kind: u8,
 ) -> Result<(), ScrubFailure> {
     let wait = |os: &mut dyn OsMemory, id: u64| {
         os.vidmem_scrub_wait(gpu, id)
@@ -1513,13 +1523,15 @@ fn ce_zero(
     };
     let mut previous = None;
     for (base, size) in runs {
-        let id = os.vidmem_scrub_submit(gpu, base, size).map_err(|failure| {
-            // an earlier run of this grant may still be in flight
-            ScrubFailure {
-                may_write: failure.may_write || previous.is_some(),
-                ..failure
-            }
-        })?;
+        let id = os
+            .vidmem_scrub_submit(gpu, base, size, pte_kind)
+            .map_err(|failure| {
+                // an earlier run of this grant may still be in flight
+                ScrubFailure {
+                    may_write: failure.may_write || previous.is_some(),
+                    ..failure
+                }
+            })?;
         if let Some(earlier) = previous.replace(id) {
             wait(os, earlier)?;
         }

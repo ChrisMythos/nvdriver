@@ -55,11 +55,13 @@ struct Recorder {
     lock_status: u32,
     /// What `video_reuse_blocked` answers (the oracle's fixture has no stale TLBs: false).
     reuse_blocked: bool,
-    /// The copy-engine scrubber (scrub plan S11; the oracle's fixture has none: Off). Its submits (base, size), the
-    /// ids waited for, how often it was invalidated, the CPU zeroes (offset, bytes), and what to inject: a failure
-    /// of the n-th submit (0-based), of the wait, of the CPU zero. None of it is written to `events`.
+    /// The copy-engine scrubber (scrub plan S11; the oracle's fixture has none: Off). Its submits (base, size) and
+    /// their PTE kinds, the ids waited for, how often it was invalidated, the CPU zeroes (offset, bytes), and what to
+    /// inject: a failure of the n-th submit (0-based), of the wait, of the CPU zero. None of it is written to
+    /// `events`.
     scrubber: ScrubberState,
     scrub_submits: Vec<(u64, u64)>,
+    scrub_kinds: Vec<u8>,
     scrub_waits: Vec<u64>,
     scrub_invalidated: u32,
     zeroed: Vec<(u64, u64)>,
@@ -229,13 +231,20 @@ impl OsMemory for Recorder {
     fn vidmem_scrubber(&mut self, _: u32) -> ScrubberState {
         self.scrubber
     }
-    fn vidmem_scrub_submit(&mut self, _: u32, base: u64, size: u64) -> Result<u64, ScrubFailure> {
+    fn vidmem_scrub_submit(
+        &mut self,
+        _: u32,
+        base: u64,
+        size: u64,
+        pte_kind: u8,
+    ) -> Result<u64, ScrubFailure> {
         if let Some((n, failure)) = self.scrub_submit_failure
             && n == self.scrub_submits.len()
         {
             return Err(failure);
         }
         self.scrub_submits.push((base, size));
+        self.scrub_kinds.push(pte_kind);
         let id = 100 + self.scrub_submits.len() as u64;
         self.scrub_order.push(format!("submit {id}"));
         Ok(id)
@@ -923,7 +932,7 @@ fn os_memory_scrubber_defaults_are_off() {
     assert_eq!(ScrubberState::default(), ScrubberState::Off);
     assert_eq!(os.vidmem_scrubber(GPU), ScrubberState::Off);
     assert_eq!(
-        os.vidmem_scrub_submit(GPU, 0x20_0000, 0x1000),
+        os.vidmem_scrub_submit(GPU, 0x20_0000, 0x1000, 6),
         Err(ScrubFailure::unsent(status::NOT_SUPPORTED))
     );
     assert_eq!(os.vidmem_scrub_progress(GPU), 0);
@@ -985,6 +994,8 @@ fn zero_grant_submits_one_memset_per_scrub_run_and_waits_for_each() {
     let small = grant_of(0x40_0000, 0x20_0000);
     assert_eq!(zero_grant(&mut os, GPU, &small), GrantZero::Zeroed);
     assert_eq!(os.scrub_submits, [(small.offset, small.size)]);
+    // the grant's kind goes with each submit, for the provider's H6 note
+    assert_eq!(os.scrub_kinds, [small.pte_kind]);
     assert_eq!(os.scrub_waits, [101]);
     assert!(os.zeroed.is_empty());
     // 9 GiB in 2 MiB frames: runs of 0xffe00000 bytes (2047 frames), the last one shorter
@@ -1002,6 +1013,7 @@ fn zero_grant_submits_one_memset_per_scrub_run_and_waits_for_each() {
     }
     assert_eq!(at, big.offset + big.size);
     assert_eq!(os.scrub_submits.len(), 3);
+    assert_eq!(os.scrub_kinds, [big.pte_kind; 3]);
     assert_eq!(os.scrub_waits, [101, 102, 103]);
     assert_eq!(
         os.scrub_order,

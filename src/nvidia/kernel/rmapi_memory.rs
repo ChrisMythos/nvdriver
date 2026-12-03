@@ -379,12 +379,18 @@ impl OsMemory for KernelOs {
         ScrubberState::Off
     }
     /// `ga10x_scrub::client_submit`: one scrub item's memset, not waited for.
-    fn vidmem_scrub_submit(&mut self, gpu: u32, base: u64, size: u64) -> Result<u64, ScrubFailure> {
+    fn vidmem_scrub_submit(
+        &mut self,
+        gpu: u32,
+        base: u64,
+        size: u64,
+        pte_kind: u8,
+    ) -> Result<u64, ScrubFailure> {
         #[cfg(not(nv_rs_edu_guest))]
-        return crate::ga10x_scrub::client_submit(gpu, base, size);
+        return crate::ga10x_scrub::client_submit(gpu, base, size, pte_kind);
         #[cfg(nv_rs_edu_guest)]
         {
-            let _ = (gpu, base, size);
+            let _ = (gpu, base, size, pte_kind);
             Err(ScrubFailure::unsent(status::NOT_SUPPORTED))
         }
     }

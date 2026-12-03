@@ -99,13 +99,16 @@ pub(crate) struct ScrubCe {
     pub kicks: u64,
     pub kick_ns: u64,
     pub kick_max_ns: u64,
-    /// The first client memset of [`TIMED_BYTES`] or more, timed once per session from its submit to its completion
-    /// (scrub plan unknown H13, the copy engine's fill rate): its payload (0: none in flight), bytes and submit time;
-    /// `timed_done` once noted.
+    /// The first client memset of [`TIMED_BYTES`] or more, timed once per session from its submit to the return of the
+    /// wait that saw it complete, poll granularity included (scrub plan unknown H13, the copy engine's fill rate): its
+    /// payload (0: none in flight), bytes and submit time; `timed_done` once noted.
     pub timed: u64,
     pub timed_bytes: u64,
     pub timed_start: u64,
     pub timed_done: bool,
+    /// A client memset of a kind other than GENERIC_MEMORY or PITCH was noted (once per session, scrub plan unknown
+    /// H6), as Stage 1 notes its CPU zero of one (`gsp_client::r620_zero_client_video`).
+    pub kind_noted: bool,
 }
 
 /// A client memset this large is timed once per session ([`ScrubCe::timed`]), as Stage 1 times its first CPU zero of
@@ -907,10 +910,18 @@ pub(crate) fn scrubber(gpu_id: u32) -> ScrubberState {
 /// the client video memory `[base, base + size)`, not waited for. Only a Ready scrubber takes one (INVALID_STATE
 /// otherwise, as PMA refuses while its scrubber is invalid, phys_mem_allocator.c:777-788); `size` at most one scrub
 /// item (`scrub_channel::ITEM_MAX_BYTES`), the range inside the client heap (`gsp_client::client_heap_range_ok`: the
-/// kernel-side area and GSP-RM's memory are never a target), else INVALID_ARGUMENT, and the scrubber stays as it was.
+/// kernel-side area and GSP-RM's memory are never a target), else INVALID_ARGUMENT. Neither refusal sends anything or
+/// changes the scrubber; the caller invalidates it if it should (`memory::zero_grant` does on every failure).
 /// The range's granules are marked touched (`Ga10xMem::mark_client`): a client owns them next, the session's end
 /// sweeps them. A failed submit leaves the scrubber Invalid and says whether the copy engine may still write the range.
-pub(crate) fn client_submit(gpu_id: u32, base: u64, size: u64) -> Result<u64, ScrubFailure> {
+/// `kind` (the grant's PTE kind) is only noted, once per session when it is neither GENERIC_MEMORY nor PITCH: the copy
+/// engine writes physically with DISABLE_PLC whatever the kind, as stock's scrubber (unknown H6).
+pub(crate) fn client_submit(
+    gpu_id: u32,
+    base: u64,
+    size: u64,
+    kind: u8,
+) -> Result<u64, ScrubFailure> {
     let Some(g) = client_layer(gpu_id) else {
         return Err(ScrubFailure::unsent(if mode() < 2 {
             status::NOT_SUPPORTED
@@ -932,6 +943,21 @@ pub(crate) fn client_submit(gpu_id: u32, base: u64, size: u64) -> Result<u64, Sc
             let s = &mut g.scrub;
             if !s.timed_done && s.timed == 0 && size >= TIMED_BYTES {
                 (s.timed, s.timed_bytes, s.timed_start) = (id, size, start);
+            }
+            if kind != client::PTE_KIND_GENERIC_MEMORY
+                && kind != client::PTE_KIND_PITCH
+                && !s.kind_noted
+            {
+                s.kind_noted = true;
+                // a compressible kind would carry comptag state a physical memset does not clear (unknown H6)
+                ga10x_gsp::note(
+                    g.pci,
+                    b"R620 scrubber: client memset of a kind other than GENERIC_MEMORY or PITCH (base, size, kind, payload)\0",
+                    base,
+                    size,
+                    u64::from(kind),
+                    id,
+                );
             }
             Ok(id)
         }
@@ -984,7 +1010,7 @@ pub(crate) fn client_wait(gpu_id: u32, id: u64) -> Result<u64, NvStatus> {
         if s.timed != 0 && s.ring.completed(s.timed) {
             ga10x_gsp::note(
                 g.pci,
-                b"R620 scrubber: first client memset of 64 MiB or more (bytes, ns from submit to completion, payload)\0",
+                b"R620 scrubber: first client memset of 64 MiB or more (bytes, ns from submit to its wait's return, payload)\0",
                 s.timed_bytes,
                 ga10x_gsp::now_ns().saturating_sub(s.timed_start),
                 s.timed,

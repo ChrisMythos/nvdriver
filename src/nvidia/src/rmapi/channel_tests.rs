@@ -402,6 +402,7 @@ impl OsMemory for TestOs {
         gpu: u32,
         base: u64,
         size: u64,
+        _pte_kind: u8,
     ) -> Result<u64, memory::ScrubFailure> {
         if let Some(failure) = self.scrub_submit_failure {
             return Err(failure);
