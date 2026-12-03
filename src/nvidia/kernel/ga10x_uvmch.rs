@@ -28,7 +28,10 @@
 //! that cannot be trusted, or an RC naming the channel makes it Invalid for the rest of the session. Its client is
 //! freed as the scrubber's is; the channel buffer and every buffer a push may still have written are quarantined (kept
 //! until GSP-RM's unload is confirmed, [`end`]), the ChID, TSG id and instance block stay reserved, and it is not built
-//! again in that session. Everything that uses the channel falls back to what it did before.
+//! again in that session. Everything that uses the channel falls back to what it did before. The one designed
+//! exception, a first push that does not complete with USERD in system memory, builds the channel once more with USERD
+//! in video memory, and from then on every build of the session places USERD there at once ([`UvmCh::userd_vid_only`]),
+//! so the 4 s first-push timeout and the ChID, TSG id and instance block it keeps happen at most once per session.
 //!
 //! The deviations from stock (`uvm_channel` deviations (a)-(f): the internal channel group, its own VA space, system
 //! memory GPFIFO and USERD, one pushbuffer chunk, the CE away from the scrubber's, the self-test) and the hardware
@@ -117,6 +120,12 @@ pub(crate) struct UvmCh {
     pub state: ChState,
     /// The channel failed in this session (a build, a push, an RC): it is not built again until the next session.
     pub failed: bool,
+    /// USERD goes into kernel-side video memory for every later build of this session: a build found system-memory
+    /// USERD unusable (its first push did not complete with it, the page was out of the host's 40-bit reach, or GSP-RM
+    /// refused the channel with it). Session-scoped like `failed`: [`reset`] leaves it, the next session's zeroed layer
+    /// clears it. Without it every later CUDA process would pay the 4 s first-push timeout under the RM API node lock
+    /// and keep another ChID, TSG id and instance block (step B review, blocking finding).
+    pub userd_vid_only: bool,
     /// The UVM registrations of the R620 GPU that hold it (`uvm_gpu_retain` / `uvm_gpu_release`'s count).
     pub users: u32,
     /// Its kernel copy-engine channel (`ga10x_kchan`): what GSP-RM may hold of it, CE, ChID, instance block, TSG id,
@@ -135,8 +144,10 @@ pub(crate) struct UvmCh {
     /// unload is confirmed ([`end`]).
     pub q_pb_token: u64,
     pub q_test: Held,
-    /// The ChID and instance block of a quarantined channel, reserved for the session: an RC naming them is the UVM
-    /// channel's too ([`rc_triggered`]).
+    /// The ChID and instance block of the session's first channel whose ids stay reserved after a failure: an RC
+    /// naming them is the UVM channel's too ([`rc_triggered`]). A second such channel (one that failed for good after
+    /// the system-memory-USERD rebuild) keeps its ids in `ch`, which nothing resets once the channel failed; with
+    /// [`Self::userd_vid_only`] no third one is ever built in a session, so every kept kernel ChID is named.
     pub q_chid: u32,
     pub q_inst: u64,
     /// The GPPut + doorbell hand-offs since the build, their summed and longest time (precise clock; unknown U10).
@@ -587,10 +598,16 @@ enum Built {
 /// mapping, stock's default (uvm_channel.c:3392-3394). Any other failure leaves it Invalid. Self-test buffers the
 /// system cannot give now (an order-9 chunk) end the build cleanly instead: Off, not failed, built again at a later
 /// first registration.
+///
+/// Once a build of the session found system-memory USERD unusable ([`UvmCh::userd_vid_only`]), every later build of
+/// the session (the next CUDA process's, after a clean destroy) goes straight to video-memory USERD: system memory is
+/// tried, and its 4 s first-push timeout paid, at most once per session.
 #[inline(never)]
 fn build_and_test(g: &mut Ga10xGpu) {
     let (start, pstart) = (ga10x_gsp::now_ns(), ga10x_gsp::precise_ns());
-    let built = match build_once(g, true) {
+    // `build_once` returns RetryVideo only for a system-memory USERD build, so only while `userd_vid_only` was still
+    // false, and it sets the flag with it: the second build below is the session's only rebuild
+    let built = match build_once(g, !g.uvmch.userd_vid_only) {
         Built::RetryVideo if !g.uvmch.ch.held => {
             g.uvmch.failed = false;
             build_once(g, false)
@@ -640,6 +657,11 @@ fn build_once(g: &mut Ga10xGpu, sysmem: bool) -> Built {
         fail(g, f, false);
         return Built::Failed;
     }
+    if sysmem && !g.uvmch.ch.userd_sysmem {
+        // the build moved USERD to video memory (its page out of the host's reach, `USERD (1, ..., 1)`, or GSP-RM
+        // refused the channel with it, `USERD (0, ..., 2)`): later builds of the session do not try system memory
+        g.uvmch.userd_vid_only = true;
+    }
     if let Err(f) = prepare_submit(g) {
         fail(g, f, false);
         return Built::Failed;
@@ -657,6 +679,8 @@ fn build_once(g: &mut Ga10xGpu, sysmem: bool) -> Built {
     match push_wait(g, |p| p.ce_init(ce_utils::AMPERE_DMA_COPY_B)) {
         Ok(_) => Built::Ready,
         Err(ETIMEDOUT) if g.uvmch.ch.userd_sysmem => {
+            // once per session: every later build places USERD in video memory at once
+            g.uvmch.userd_vid_only = true;
             ga10x_gsp::error(
                 g.pci,
                 b"R620 UVM channel: first push did not complete with USERD in system memory, building again with video-memory USERD (ChID, USERD, put)\0",
@@ -676,7 +700,7 @@ fn build_once(g: &mut Ga10xGpu, sysmem: bool) -> Built {
 }
 
 /// A fresh channel's state (a clean destroy, or before the second build): everything but the session's failure flag,
-/// the registration count and the quarantine.
+/// its USERD placement decision (`userd_vid_only`), the registration count and the quarantine.
 fn reset(g: &mut Ga10xGpu) {
     let u = &mut g.uvmch;
     u.state = ChState::Off;
