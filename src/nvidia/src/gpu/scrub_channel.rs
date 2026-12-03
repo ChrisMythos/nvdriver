@@ -598,6 +598,21 @@ pub const fn loop_stop(elapsed_ns: u64, memset_ns: u64) -> Option<LoopStop> {
     }
 }
 
+/// The deadline of the session end's wait for the pending memsets (`ga10x_scrub::drain`, scrub plan
+/// S13(a)), for a teardown that started at `start_ns` and whose sweep must end by `deadline_ns`
+/// (`gsp_client::R620_SWEEP_BUDGET_NS`): the first half of that budget.
+///
+/// Stock waits up to `GPU_TIMEOUT_DEFAULT` for its pending scrub work (`scrubberDestruct`,
+/// mem_scrub.c:273-293) and then once more for the last payload (`ceutilsDestruct_IMPL`,
+/// ce_utils.c:431-432), with no sweep after it. Here the whole session end has to fit in the
+/// runtime stop's 10 s (`nv_rs_gpu_owner_runtime_stop`, gpu_owner.c) with GSP-RM's unload after it,
+/// so the wait shares the sweep's budget. Deviation (S12 review): it takes at most half of it, so a
+/// copy engine that stopped still leaves the sweep, which zeroes every frame not seen scrubbed, the
+/// other half; before, the wait could use the whole budget and leave the sweep none.
+pub const fn drain_deadline(start_ns: u64, deadline_ns: u64) -> u64 {
+    start_ns.saturating_add(deadline_ns.saturating_sub(start_ns) / 2)
+}
+
 /// Contiguous runs of the channel buffer's pages for its mapping: page `i` at
 /// `va + i * 4 KiB` goes to `dma[i]`; consecutive pages whose DMA addresses follow each other
 /// are one `(va, pa, bytes)` run (one PTE run per table, `Ga10xMem::map4k_range`).

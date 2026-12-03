@@ -660,3 +660,22 @@ fn self_test_loop_stops_on_a_slow_memset_or_its_budget() {
         ))
     );
 }
+
+/// The session end's wait for the pending memsets takes the first half of the teardown sweep's
+/// budget (scrub plan S13(a)), so a copy engine that stopped leaves the sweep the other half; it
+/// never passes the sweep's deadline and never overflows, wherever the clock stands.
+#[test]
+fn drain_takes_the_first_half_of_the_teardown_budget() {
+    const BUDGET: u64 = 4_000_000_000;
+    assert_eq!(drain_deadline(0, BUDGET), BUDGET / 2);
+    assert_eq!(drain_deadline(1_000, 1_000 + BUDGET), 1_000 + BUDGET / 2);
+    for start in [0, 1, 123_456_789, u64::MAX - BUDGET, u64::MAX - 1, u64::MAX] {
+        let deadline = start.saturating_add(BUDGET);
+        let drain = drain_deadline(start, deadline);
+        assert!(start <= drain && drain <= deadline, "{start:#x}");
+        // the sweep keeps at least half
+        assert!(deadline - drain >= (deadline - start) / 2, "{start:#x}");
+    }
+    // a deadline already behind the start (a clock read late) leaves the wait nothing
+    assert_eq!(drain_deadline(10, 5), 10);
+}

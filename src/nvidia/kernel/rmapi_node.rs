@@ -472,22 +472,25 @@ pub(crate) unsafe fn uvm_pin_put(pin: u32) {
 /// Runs `f` with what the R620 teardown sweep leaves alone, sorted by base (`Table::sweep_skip`, after retiring the
 /// scrub-on-free items `completed` covers). With the scrub-on-free list unarmed (`r620_scrub_ce` 0 or 1): every video
 /// extent of `gpu_id` that a memory row or pin (export or UVM) still holds (`Table::video_extents`, Stage 1's sweep,
-/// unchanged). Armed (scrub plan S12(i)): those, and every frame neither dirty nor pending (the copy engine scrubbed it
-/// on free), so only the dirty set and the pending items are swept. `Some((armed, f's result))`; `None`: the table could
-/// not list them (its scratch could not grow). The caller holds the RM API node's lock.
+/// unchanged). Armed (scrub plan S12(i)): those, and every frame of the armed region neither dirty nor pending (the copy
+/// engine scrubbed it on free), so only the dirty set, the pending items and what lies outside the region are swept;
+/// when that list cannot be built, the live extents alone (`SweepSkip::LiveFallback`, scrub plan S13(a)).
+/// `Some((which list, f's result))`; `None`: not even the live extents could be listed (the table's scratch could not
+/// grow). The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn with_sweep_skip<R>(
     gpu_id: u32,
     completed: u64,
     f: impl FnOnce(&[nv_rs_core::rmapi::memory::Extent]) -> R,
-) -> Option<(bool, R)> {
+) -> Option<(nv_rs_core::rmapi::memory::SweepSkip, R)> {
+    use nv_rs_core::rmapi::memory::SweepSkip;
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
-            return Some((false, f(&[])));
+            return Some((SweepSkip::Live, f(&[])));
         }
-        let (armed, skip) = (&mut *ptr).classes.memory.sweep_skip(gpu_id, completed).ok()?;
-        Some((armed, f(skip)))
+        let (kind, skip) = (&mut *ptr).classes.memory.sweep_skip(gpu_id, completed).ok()?;
+        Some((kind, f(skip)))
     }
 }
 

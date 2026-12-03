@@ -602,21 +602,26 @@ const R620_SWEEP_BUDGET_NS: u64 = 4_000_000_000;
 /// reported.
 ///
 /// With scrub-on-free in use (scrub plan S12(i), `r620_scrub_ce=2`): first the copy engine's pending memsets are waited
-/// for within the same budget (`ga10x_scrub::drain`, as `scrubberDestruct` waits), then only the touched frames that
-/// are dirty (freed while the scrubber was not Valid, or never zeroed) or still pending are zeroed; the frames the copy
-/// engine scrubbed on free are skipped with the live rows (`Table::sweep_skip`), and counted with them.
+/// for (`ga10x_scrub::drain`, as `scrubberDestruct` waits) within the first half of the same budget
+/// (`scrub_channel::drain_deadline`, scrub plan S13(a): a copy engine that stopped leaves the sweep the other half),
+/// then only the touched frames that are dirty (freed while the scrubber was not Valid, or never zeroed), still pending
+/// or outside the armed region are zeroed; the frames the copy engine scrubbed on free are skipped with the live rows
+/// (`Table::sweep_skip`), and counted with them. When that list cannot be built, Stage 1's list of live rows is used
+/// (every touched frame no row holds is zeroed; S13(a)).
 #[inline(never)]
 fn r620_teardown_sweep(g: &mut Ga10xGpu) {
+    use nv_rs_core::rmapi::memory::SweepSkip;
     let start = ga10x_gsp::now_ns();
     let deadline = start.saturating_add(R620_SWEEP_BUDGET_NS);
-    let completed = crate::ga10x_scrub::drain(g, deadline);
+    let drain_deadline = nv_rs_core::gpu::scrub_channel::drain_deadline(start, deadline);
+    let completed = crate::ga10x_scrub::drain(g, drain_deadline);
     let mem = &g.mem;
     let swept = unsafe {
         crate::rmapi_node::with_sweep_skip(g.gpu_id, completed, |skip| mem.sweep_touched(skip, deadline))
     };
     let ns = ga10x_gsp::now_ns().saturating_sub(start);
     match swept {
-        Some((false, s)) if s.error == 0 => ga10x_gsp::note(
+        Some((SweepSkip::Live, s)) if s.error == 0 => ga10x_gsp::note(
             g.pci,
             b"R620 teardown sweep (bytes zeroed, bytes skipped for live rows, ns, error)\0",
             s.zeroed,
@@ -624,7 +629,7 @@ fn r620_teardown_sweep(g: &mut Ga10xGpu) {
             ns,
             0,
         ),
-        Some((true, s)) if s.error == 0 => ga10x_gsp::note(
+        Some((SweepSkip::ScrubbedOnFree, s)) if s.error == 0 => ga10x_gsp::note(
             g.pci,
             b"R620 teardown sweep after scrub-on-free (bytes zeroed, bytes skipped for live rows or scrubbed on free, ns, error)\0",
             s.zeroed,
@@ -632,9 +637,25 @@ fn r620_teardown_sweep(g: &mut Ga10xGpu) {
             ns,
             0,
         ),
-        Some((_, s)) => ga10x_gsp::error(
+        Some((SweepSkip::LiveFallback, s)) if s.error == 0 => ga10x_gsp::error(
+            g.pci,
+            b"R620 teardown sweep after scrub-on-free could not list the frames scrubbed on free: every touched frame no row holds was zeroed (bytes zeroed, bytes skipped for live rows, ns, error)\0",
+            s.zeroed,
+            s.live,
+            ns,
+            0,
+        ),
+        Some((SweepSkip::Live, s)) => ga10x_gsp::error(
             g.pci,
             b"R620 teardown sweep incomplete: freed client data may stay in video memory (bytes zeroed, bytes skipped for live rows, ns, errno)\0",
+            s.zeroed,
+            s.live,
+            ns,
+            s.error as u64,
+        ),
+        Some((_, s)) => ga10x_gsp::error(
+            g.pci,
+            b"R620 teardown sweep after scrub-on-free incomplete: freed client data may stay in video memory (bytes zeroed, bytes skipped for live rows or scrubbed on free, ns, errno)\0",
             s.zeroed,
             s.live,
             ns,

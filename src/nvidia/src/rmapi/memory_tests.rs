@@ -19,8 +19,8 @@ use super::escape;
 use super::gpu::GpuFacts;
 use super::memory::{
     zero_grant, Backing, Extent, GrantZero, MappingContext, NoOs, Object, OsMemory, OsToken,
-    ScrubFailure, ScrubList, ScrubberState, Table, Video, VideoRegion, DIRTY_SLOTS, PARAMS,
-    SCRUB_ID_NEVER, SCRUB_ITEMS,
+    ScrubFailure, ScrubList, ScrubberState, SweepSkip, Table, Video, VideoRegion, DIRTY_SLOTS,
+    PARAMS, SCRUB_ID_NEVER, SCRUB_ITEMS,
 };
 use super::node::{Call, ControlNode, Step};
 use super::server::Caller;
@@ -577,7 +577,12 @@ fn video_request() -> [u8; PARAMS] {
 }
 
 /// Grants a request on `gpu` and records it as object `(client, handle)`.
-fn grant(table: &mut Table, gpu: u32, client: u32, handle: u32) -> Object {
+fn grant<A: super::slab::RmAlloc>(
+    table: &mut Table<A>,
+    gpu: u32,
+    client: u32,
+    handle: u32,
+) -> Object {
     let mut block = video_request();
     let granted = table.video_alloc(gpu, &mut block, &REGION).unwrap();
     let object = Object {
@@ -1844,15 +1849,15 @@ fn scrub_on_free_only_for_an_armed_list_inside_its_region() {
 }
 
 /// The teardown sweep's skip list. Unarmed: the live rows and pins, as Stage 1's sweep. Armed: those, and every frame
-/// neither dirty nor pending (scrubbed on free), so only the dirty set and the pending items are left to sweep; an item
-/// the progress covers counts as scrubbed.
+/// of the armed region neither dirty nor pending (scrubbed on free), so only the dirty set, the pending items and what
+/// lies outside the region (S13(a)) are left to sweep; an item the progress covers counts as scrubbed.
 #[test]
 fn the_sweep_skips_what_the_copy_engine_scrubbed() {
     let covered = |skip: &[Extent], at: u64| skip.iter().any(|e| e.base <= at && at <= e.last);
     let mut table: Table = Table::new();
     let live = grant(&mut table, GPU, 1, 10);
-    let (armed, skip) = table.sweep_skip(GPU, 0).unwrap();
-    assert!(!armed);
+    let (kind, skip) = table.sweep_skip(GPU, 0).unwrap();
+    assert_eq!(kind, SweepSkip::Live);
     assert_eq!(skip, [extent(&live)]);
     let (mut table, _) = scrubbing();
     let live = grant(&mut table, GPU, 1, 10);
@@ -1867,21 +1872,20 @@ fn the_sweep_skips_what_the_copy_engine_scrubbed() {
     };
     table.scrub.dirty_add(dirty);
     assert!(table.scrub.push(pending.base, 0x20_0000, 7));
-    let (armed, skip) = table.sweep_skip(GPU, 6).unwrap();
-    assert!(armed);
+    let (kind, skip) = table.sweep_skip(GPU, 6).unwrap();
+    assert_eq!(kind, SweepSkip::ScrubbedOnFree);
     let skip = skip.to_vec();
     assert!(
         skip.windows(2).all(|w| w[0].base <= w[1].base),
         "sorted by base"
     );
     for at in [
-        0,
         REGION.base,
         0xff_ffff,
         0x120_0000,
         0x1ff_ffff,
         0x220_0000,
-        u64::MAX,
+        REGION.last,
     ] {
         assert!(covered(&skip, at), "{at:x} is clean or live");
     }
@@ -1891,13 +1895,199 @@ fn the_sweep_skips_what_the_copy_engine_scrubbed() {
     for at in [dirty.base, dirty.last, pending.base, pending.last] {
         assert!(!covered(&skip, at), "{at:x} is swept");
     }
+    // outside the armed region nothing counts as scrubbed on free
+    for at in [0, REGION.base - 1, REGION.last + 1, u64::MAX] {
+        assert!(!covered(&skip, at), "{at:x} is outside the region");
+    }
     // the progress covers the item: its frames are scrubbed
     let (_, skip) = table.sweep_skip(GPU, 7).unwrap();
     assert!(covered(skip, pending.base) && covered(skip, pending.last));
     assert!(!covered(skip, dirty.base));
-    // all of it dirty: only the live rows (and what lies outside the region) are skipped
+    // all of it dirty: only the live rows are skipped
     table.scrub.dirty_all();
     let (_, skip) = table.sweep_skip(GPU, 7).unwrap();
     assert!(!covered(skip, dirty.base) && !covered(skip, REGION.last));
-    assert!(covered(skip, extent(&live).base) && covered(skip, 0) && covered(skip, u64::MAX));
+    assert!(covered(skip, extent(&live).base));
+    assert!(!covered(skip, 0) && !covered(skip, u64::MAX));
+}
+
+/// Gaps are clipped to the armed region (S13(a), S12 review): dirty or pending extents that reach past it, a region at
+/// the top of the address space, a region whose first or last frame is dirty, and a region all of it dirty give
+/// exactly the clean frames inside it, never one outside, and never an empty or reversed extent.
+#[test]
+fn sweep_skip_gaps_stay_inside_the_armed_region() {
+    let check =
+        |region: VideoRegion, dirty: &[Extent], pending: &[(u64, u64)], clean: &[Extent]| {
+            let mut table: Table = Table::new();
+            assert!(table.scrub_arm(GPU, &region));
+            let whole = Extent {
+                base: region.base,
+                last: region.last,
+            };
+            table.scrub.dirty_take(whole);
+            for &d in dirty {
+                table.scrub.dirty_add(d);
+            }
+            for (i, &(base, size)) in pending.iter().enumerate() {
+                assert!(table.scrub.push(base, size, 10 + i as u64));
+            }
+            let (kind, skip) = table.sweep_skip(GPU, 0).unwrap();
+            assert_eq!(kind, SweepSkip::ScrubbedOnFree);
+            assert!(skip.iter().all(|e| e.base <= e.last), "{skip:x?}");
+            assert!(
+                skip.iter()
+                    .all(|e| region.base <= e.base && e.last <= region.last),
+                "{skip:x?} inside {region:x?}"
+            );
+            assert_eq!(skip, clean, "{region:x?}");
+        };
+    let r = REGION;
+    let whole = Extent {
+        base: r.base,
+        last: r.last,
+    };
+    // nothing dirty or pending: the whole region is clean
+    check(r, &[], &[], &[whole]);
+    // dirty at the region's first frame and pending up to its last
+    check(
+        r,
+        &[Extent {
+            base: r.base,
+            last: r.base + 0xf_ffff,
+        }],
+        &[(r.last - 0xf_ffff, 0x10_0000)],
+        &[Extent {
+            base: r.base + 0x10_0000,
+            last: r.last - 0x10_0000,
+        }],
+    );
+    // a region at the top of the address space, its last frame pending
+    let top = VideoRegion {
+        base: u64::MAX - 0x3f_ffff,
+        last: u64::MAX,
+    };
+    check(
+        top,
+        &[],
+        &[(u64::MAX - 0xf_ffff, 0x10_0000)],
+        &[Extent {
+            base: top.base,
+            last: u64::MAX - 0x10_0000,
+        }],
+    );
+    // all of it dirty: nothing is clean
+    check(r, &[whole], &[], &[]);
+    // overlapping dirty and pending in the middle
+    check(
+        r,
+        &[Extent {
+            base: 0x100_0000,
+            last: 0x17f_ffff,
+        }],
+        &[(0x140_0000, 0x80_0000)],
+        &[
+            Extent {
+                base: r.base,
+                last: 0xff_ffff,
+            },
+            Extent {
+                base: 0x1c0_0000,
+                last: r.last,
+            },
+        ],
+    );
+    // a pending item that reaches past the region (an item of another heap never qualifies, but the gaps must not
+    // follow it out)
+    check(
+        r,
+        &[],
+        &[(r.last - 0xf_ffff, 0x20_0000)],
+        &[Extent {
+            base: r.base,
+            last: r.last - 0x10_0000,
+        }],
+    );
+}
+
+/// A test allocator whose vectors refuse to grow past a length the test sets (a scratch that cannot grow in the
+/// kernel).
+mod capped {
+    extern crate std;
+    use super::super::slab::{RmAlloc, VecStorage};
+    use core::cell::Cell;
+    use std::vec::Vec;
+
+    std::thread_local! {
+        pub static LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
+    }
+
+    pub struct CappedVec<T>(Vec<T>);
+
+    impl<T> VecStorage<T> for CappedVec<T> {
+        const EMPTY: Self = Self(Vec::new());
+        fn as_slice(&self) -> &[T] {
+            &self.0
+        }
+        fn as_mut_slice(&mut self) -> &mut [T] {
+            &mut self.0
+        }
+        fn clear(&mut self) {
+            self.0.clear();
+        }
+        fn try_push(&mut self, value: T) -> bool {
+            if self.0.len() >= LIMIT.with(Cell::get) {
+                return false;
+            }
+            self.0.push(value);
+            true
+        }
+    }
+
+    pub struct CappedAlloc;
+
+    impl RmAlloc for CappedAlloc {
+        type Slots<T> = Vec<Option<T>>;
+        type Vec<T> = CappedVec<T>;
+    }
+}
+
+/// An armed list whose scrubbed frames cannot be listed (the scratch cannot grow, at the first dirty extent or only at
+/// the last gap) falls back to the live rows alone, Stage 1's sweep (S13(a), S12 review): every touched frame no row
+/// holds is zeroed, the scrubbed ones too, instead of no sweep at all.
+#[test]
+fn sweep_skip_falls_back_to_the_live_rows_when_its_scratch_cannot_grow() {
+    let covered = |skip: &[Extent], at: u64| skip.iter().any(|e| e.base <= at && at <= e.last);
+    let mut table: Table<capped::CappedAlloc> = Table::new();
+    let live = grant(&mut table, GPU, 1, 10);
+    assert!(table.scrub_arm(GPU, &REGION));
+    table.scrub.dirty_take(REGION_EXTENT);
+    let dirty = Extent {
+        base: 0x100_0000,
+        last: 0x11f_ffff,
+    };
+    table.scrub.dirty_add(dirty);
+    assert!(table.scrub.push(0x200_0000, 0x20_0000, 7));
+    // room for the live row only (1); for the live row, the dirty extent and the item, but not the last gap (3)
+    for limit in [1, 3] {
+        capped::LIMIT.with(|l| l.set(limit));
+        let (kind, skip) = table.sweep_skip(GPU, 0).unwrap();
+        assert_eq!(kind, SweepSkip::LiveFallback, "limit {limit}");
+        assert_eq!(skip, [extent(&live)], "limit {limit}");
+        for at in [dirty.base, 0x200_0000, 0x120_0000, REGION.last] {
+            assert!(!covered(skip, at), "{at:x} is swept");
+        }
+    }
+    // with room for the last gap the armed list is whole
+    capped::LIMIT.with(|l| l.set(4));
+    let (kind, skip) = table.sweep_skip(GPU, 0).unwrap();
+    assert_eq!(kind, SweepSkip::ScrubbedOnFree);
+    assert!(covered(skip, 0x120_0000) && covered(skip, REGION.last));
+    assert!(!covered(skip, dirty.base));
+    // not even the live row fits: no list, the sweep cannot run
+    capped::LIMIT.with(|l| l.set(0));
+    assert_eq!(
+        table.sweep_skip(GPU, 0).err(),
+        Some(status::INSUFFICIENT_RESOURCES)
+    );
+    capped::LIMIT.with(|l| l.set(usize::MAX));
 }

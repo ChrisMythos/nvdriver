@@ -2054,6 +2054,21 @@ impl<A: RmAlloc> ScrubList<A> {
     }
 }
 
+/// What the R620 teardown sweep leaves alone ([`Table::sweep_skip`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SweepSkip {
+    /// The scrub-on-free list is not armed (`r620_scrub_ce` 0 or 1): the video extents rows and pins still hold, as
+    /// Stage 1's sweep.
+    Live,
+    /// Armed: those, and every frame of the armed region that is neither dirty nor pending (the copy engine scrubbed
+    /// it on free).
+    ScrubbedOnFree,
+    /// Armed, but the frames scrubbed on free could not be listed (the scratch could not grow): only what rows and pins
+    /// hold, as Stage 1's sweep, so every touched frame no row holds is zeroed (more than needed, never less; S12
+    /// review).
+    LiveFallback,
+}
+
 /// The memory objects and CPU mappings of a node.
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
@@ -2603,66 +2618,90 @@ impl<A: RmAlloc> Table<A> {
         GrantZero::Zeroed
     }
     /// What the R620 teardown sweep leaves alone (`gpu::gsp_client::sweep_run`), sorted by base, possibly overlapping,
-    /// after retiring the items `completed` covers. Unarmed: the video extents rows and pins still hold
-    /// ([`Self::video_extents`], Stage 1's sweep). Armed (scrub plan S12(i)): those, and every frame neither dirty nor
-    /// pending, which the copy engine scrubbed on free; what is left to sweep is the dirty set and the pending items
-    /// (frames whose scrub was not seen to complete). Whether the list was armed, and the extents (valid until the next
-    /// call that uses `self.scratch`).
-    pub fn sweep_skip(&mut self, gpu: u32, completed: u64) -> Result<(bool, &[Extent]), NvStatus> {
+    /// after retiring the items `completed` covers ([`SweepSkip`]). Unarmed: the video extents rows and pins still hold
+    /// ([`Self::video_extents`], Stage 1's sweep). Armed (scrub plan S12(i)): those, and every frame of the armed region
+    /// neither dirty nor pending, which the copy engine scrubbed on free; what is left to sweep is the dirty set, the
+    /// pending items (frames whose scrub was not seen to complete) and everything outside the armed region (S13(a): only
+    /// frames the list followed count as scrubbed, so a frame outside it is never skipped unless a row holds it). When
+    /// the armed list cannot be built (its scratch cannot grow), the live rows and pins alone, Stage 1's list, which
+    /// sweeps more, never less. The extents are valid until the next call that uses `self.scratch`. `Err`: not even
+    /// the live rows could be listed (the sweep cannot run).
+    pub fn sweep_skip(
+        &mut self,
+        gpu: u32,
+        completed: u64,
+    ) -> Result<(SweepSkip, &[Extent]), NvStatus> {
         self.collect_video_extents(gpu)?;
-        if self.scrub.armed(gpu).is_none() {
-            return Ok((false, self.scratch.as_slice()));
-        }
+        let Some(region) = self.scrub.armed(gpu) else {
+            return Ok((SweepSkip::Live, self.scratch.as_slice()));
+        };
         self.scrub.retire(completed);
+        // `collect_video_extents` sorted the live extents; everything below writes from `live` on only
         let live = self.scratch.len();
+        match self.scrubbed_on_free(region, live) {
+            Some(w) => {
+                sort_extents_by_base(&mut self.scratch.as_mut_slice()[..w]);
+                Ok((SweepSkip::ScrubbedOnFree, &self.scratch.as_slice()[..w]))
+            }
+            None => Ok((SweepSkip::LiveFallback, &self.scratch.as_slice()[..live])),
+        }
+    }
+    /// [`Self::sweep_skip`]'s armed part: the gaps of (dirty | pending) inside `region`, written to `self.scratch` from
+    /// `live` on (the live extents before it stay as they are). Returns the end of what was written; `None` when the
+    /// scratch could not grow.
+    fn scrubbed_on_free(&mut self, region: Extent, live: usize) -> Option<usize> {
         for &dirty in self.scrub.dirty() {
             if !self.scratch.try_push(dirty) {
-                return Err(status::INSUFFICIENT_RESOURCES);
+                return None;
             }
         }
         for i in 0..self.scrub.pending() {
             if let Some(item) = self.scrub.item(i)
                 && !self.scratch.try_push(item.extent())
             {
-                return Err(status::INSUFFICIENT_RESOURCES);
+                return None;
             }
         }
         let n = self.scratch.len();
         sort_extents_by_base(&mut self.scratch.as_mut_slice()[live..]);
-        // the gaps of (dirty | pending), written over it from `live` on: one gap at most per extent read, so the write
-        // index never passes the read index
+        // the gaps of (dirty | pending) clipped to the region, written over it from `live` on: one gap at most per
+        // extent read, so the write index never passes the read index
         let mut w = live;
-        let mut cursor = 0u64;
+        let mut cursor = region.base;
         let mut open = true;
         for i in live..n {
             let e = self.scratch[i];
-            if e.base > cursor {
+            if e.last < region.base || e.base > region.last {
+                continue;
+            }
+            let (base, last) = (e.base.max(region.base), e.last.min(region.last));
+            if base > cursor {
                 self.scratch[w] = Extent {
                     base: cursor,
-                    last: e.base - 1,
+                    last: base - 1,
                 };
                 w += 1;
             }
-            if e.last == u64::MAX {
+            if last == region.last {
                 open = false;
                 break;
             }
-            cursor = cursor.max(e.last + 1);
+            // `last` < region.last here, so this cannot overflow, and the cursor stays inside the region
+            cursor = cursor.max(last + 1);
         }
         if open {
             let gap = Extent {
                 base: cursor,
-                last: u64::MAX,
+                last: region.last,
             };
             if w < n {
                 self.scratch[w] = gap;
             } else if !self.scratch.try_push(gap) {
-                return Err(status::INSUFFICIENT_RESOURCES);
+                return None;
             }
             w += 1;
         }
-        sort_extents_by_base(&mut self.scratch.as_mut_slice()[..w]);
-        Ok((true, &self.scratch.as_slice()[..w]))
+        Some(w)
     }
     /// Keeps the video memory of `object` allocated for good: a row no client owns (client 0, handle 0, duped, as
     /// `gsp_route::keep_channel_video` keeps a channel's memory), or, when the table has no room for that row, an

@@ -894,11 +894,12 @@ fn wait(g: &mut Ga10xGpu, id: u64) -> Result<(), i32> {
 }
 
 /// The session ends (`gsp_client::r620_unpublish`, the RM API node's lock held, before the teardown sweep): the memsets
-/// submitted so far are waited for, as `scrubberDestruct` waits until no scrub work is pending (mem_scrub.c:247-320,
-/// `_isScrubWorkPending` :205-232, under `GPU_TIMEOUT_DEFAULT`), here until `deadline_ns`, the sweep's own budget, so
-/// the stop takes no longer than before. Only a Ready scrubber is waited for, and the wait changes its state in no
-/// case (the session is ending). Returns the progress (0 without a built scrubber); what was not seen to complete is
-/// the sweep's to zero.
+/// submitted so far are waited for, as `scrubberDestruct` waits until no scrub work is pending (mem_scrub.c:273-293,
+/// `_isScrubWorkPending` :205-232, under `GPU_TIMEOUT_DEFAULT`), here until `deadline_ns`, the first half of the
+/// sweep's budget (`scrub_channel::drain_deadline`, scrub plan S13(a)), so the stop takes no longer than before and the
+/// sweep keeps the other half. Only a Ready scrubber is waited for, and the wait changes its state in no case (the
+/// session is ending). Returns the progress (0 without a built scrubber); what was not seen to complete is the
+/// sweep's to zero.
 pub(crate) fn drain(g: &mut Ga10xGpu, deadline_ns: u64) -> u64 {
     let pci = g.pci;
     let s = &mut g.scrub;
@@ -924,7 +925,7 @@ pub(crate) fn drain(g: &mut Ga10xGpu, deadline_ns: u64) -> u64 {
         } else {
             ga10x_gsp::error(
                 pci,
-                b"R620 scrubber: teardown wait ended with memsets pending, the sweep zeroes their frames (submitted, completed, ns)\0",
+                b"R620 scrubber: teardown wait ended with memsets pending, their frames are left to the teardown sweep (submitted, completed, ns)\0",
                 last,
                 s.ring.last_done,
                 ns,
