@@ -11,10 +11,12 @@
 //! self-test page follows the self-test ([`self_test_loop`]). From S12 the core's scrub-on-free state machine
 //! (`memory::ScrubList`) submits every client free through [`client_submit`] and reaps and waits through
 //! [`client_progress`] and [`client_wait`]; the session's end waits for what is pending ([`drain`]) before the teardown
-//! sweep. The objects, their parameters, the release policy and
-//! the submission ring are `nv_rs_core::gpu::scrub_channel`; the memset stream is `ce_utils`. Everything here runs
-//! under the RM API node's lock, on a requester's thread: the RPCs and the register work go through the runtime worker
-//! (`gsp_bringup::r620_rpc`, `r620_mem_op`), which refuses them on itself.
+//! sweep, and S13 frees the scrubber's client before GSP-RM's unload ([`teardown`], on the runtime worker), as stock's
+//! `ceutilsDestruct_IMPL` does. The objects, their parameters, the release policy and
+//! the submission ring are `nv_rs_core::gpu::scrub_channel`; the memset stream is `ce_utils`. Everything here but the
+//! session's end runs under the RM API node's lock, on a requester's thread: the RPCs and the register work go through
+//! the runtime worker (`gsp_bringup::r620_rpc`, `r620_mem_op`), which refuses them on itself. The session's end runs on
+//! the worker: [`drain`] only reads system memory, and [`teardown`]'s RPC is sent by the worker's own stop path.
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{fence, Ordering};
@@ -898,8 +900,8 @@ fn wait(g: &mut Ga10xGpu, id: u64) -> Result<(), i32> {
 /// `_isScrubWorkPending` :205-232, under `GPU_TIMEOUT_DEFAULT`), here until `deadline_ns`, the first half of the
 /// sweep's budget (`scrub_channel::drain_deadline`, scrub plan S13(a)), so the stop takes no longer than before and the
 /// sweep keeps the other half. Only a Ready scrubber is waited for, and the wait changes its state in no case (the
-/// session is ending). Returns the progress (0 without a built scrubber); what was not seen to complete is the
-/// sweep's to zero.
+/// session is ending; [`teardown`] ends it). Returns the progress (0 without a built scrubber); what was not seen to
+/// complete is the sweep's to zero.
 pub(crate) fn drain(g: &mut Ga10xGpu, deadline_ns: u64) -> u64 {
     let pci = g.pci;
     let s = &mut g.scrub;
@@ -1238,6 +1240,56 @@ fn release(g: &mut Ga10xGpu) {
     s.tsg = 0;
     s.inst = 0;
     s.test_page = 0;
+}
+
+/// The session ends, after [`drain`] and the teardown sweep (scrub plan S13(a); the R620 stop in `gsp_bringup`, on the
+/// runtime worker with the GPU's register lock held, the layer already unpublished, before its kernel-side objects go
+/// and before GSP-RM's unload): the scrubber's client is freed, as stock destroys its scrubber. `scrubberDestruct` waits
+/// for the pending work (mem_scrub.c:273-293), then `objDelete(pCeUtils)` (:312) -> `ceutilsDestruct_IMPL` waits for
+/// the last payload (ce_utils.c:431-432) and frees the client with its channel and everything under it
+/// (`pRmApi->Free(hClient, hClient)`, ce_utils.c:487-488). Stock does that in the pre-scheduling-disable callback of
+/// `gpuStateUnload` (kernel_fifo_gm107.c:258-259 -> mem_mgr.c:590 -> mem_mgr_scrub_gp100.c:117), before
+/// `gpuStateDestroy` unloads GSP-RM (gpu.c:4298-4302). Here the waits are [`drain`]'s, and `free` sends `FREE`
+/// (`client`, no parent, `client`) from the worker within its own time limit, returning GSP-RM's status or the
+/// transport's errno.
+///
+/// Scrub plan unknown H15 (does GSP-RM need this free before its unload?): the plan's S13(a) left the client to GSP-RM's
+/// unload; stock frees it, so it is freed here and the answer is noted for the hardware run. A refusal or a transport
+/// error is only noted (fail-safe): GSP-RM's unload follows and ends the client either way, which was the plan's course,
+/// and the system memory GSP-RM was given stays until that unload is confirmed ([`end`]). Without a client GSP-RM may
+/// hold (never built, as with `r620_scrub_ce=0`; or a failed build whose free GSP-RM confirmed) nothing is sent. The
+/// scrubber is Off afterwards in every case.
+pub(crate) fn teardown(g: &mut Ga10xGpu, free: impl FnOnce(u32) -> Result<u32, i32>) {
+    let before = g.scrub.state;
+    g.scrub.state = ScrubState::Off;
+    let b = g.scrub.build;
+    if !b.teardown_free() {
+        return;
+    }
+    let start = ga10x_gsp::now_ns();
+    let r = free(handle::CLIENT);
+    let ns = ga10x_gsp::now_ns().saturating_sub(start);
+    g.scrub.build = b.teardown_freed(r);
+    let (status, errno) = (u64::from(r.unwrap_or(0)), errno_note(r.err()));
+    if r == Ok(0) {
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 scrubber: teardown client free (status, errno, ns, state before)\0",
+            status,
+            errno,
+            ns,
+            before as u64,
+        );
+    } else {
+        ga10x_gsp::error(
+            g.pci,
+            b"R620 scrubber: teardown client free not confirmed, GSP-RM's unload ends it (status, errno, ns, state before)\0",
+            status,
+            errno,
+            ns,
+            before as u64,
+        );
+    }
 }
 
 /// The R620 layer goes, after GSP-RM's unload (`ga10x::end_r620`): the channel buffer's pages are freed when GSP-RM

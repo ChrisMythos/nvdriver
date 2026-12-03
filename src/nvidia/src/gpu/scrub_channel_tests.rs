@@ -679,3 +679,33 @@ fn drain_takes_the_first_half_of_the_teardown_budget() {
     // a deadline already behind the start (a clock read late) leaves the wait nothing
     assert_eq!(drain_deadline(10, 5), 10);
 }
+
+/// The session end frees the scrubber's client when GSP-RM may hold it (`ceutilsDestruct_IMPL`,
+/// ce_utils.c:487-488); only a confirmed free (status 0) means GSP-RM holds nothing any more. A
+/// refusal or a transport error leaves the client to GSP-RM's unload.
+#[test]
+fn teardown_free_ends_the_build_only_when_confirmed() {
+    let none = Build::default();
+    assert!(!none.teardown_free());
+    let client = Build {
+        client: true,
+        channel: false,
+    };
+    let both = Build {
+        client: true,
+        channel: true,
+    };
+    // a channel without a client cannot be freed by itself: GSP-RM never had a client for it
+    let channel_only = Build {
+        client: false,
+        channel: true,
+    };
+    assert!(client.teardown_free() && both.teardown_free());
+    assert!(!channel_only.teardown_free());
+    for b in [client, both] {
+        assert_eq!(b.teardown_freed(Ok(0)), Build::default());
+        for answer in [Ok(0x57), Ok(0x40), Err(-110), Err(-5)] {
+            assert_eq!(b.teardown_freed(answer), b, "{answer:?}");
+        }
+    }
+}

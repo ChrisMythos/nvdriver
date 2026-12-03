@@ -452,6 +452,29 @@ impl Build {
     pub fn release(&self, freed: bool) -> Release {
         release(self.client, self.channel, freed)
     }
+
+    /// The session ends (scrub plan S13(a)): whether the client's free is sent first. Stock frees
+    /// its scrubber's client after the waits (`ceutilsDestruct_IMPL`, ce_utils.c:487-488), from
+    /// `scrubberDestruct` (mem_scrub.c:312) in the pre-scheduling-disable callback of
+    /// `gpuStateUnload` (kernel_fifo_gm107.c:258-259 -> mem_mgr.c:590 ->
+    /// mem_mgr_scrub_gp100.c:117), before `gpuStateDestroy` unloads GSP-RM (`kgspUnloadRm`,
+    /// gpu.c:4298-4302): only while GSP-RM may hold the client.
+    pub const fn teardown_free(&self) -> bool {
+        self.client
+    }
+
+    /// What GSP-RM may hold after the session end's free got `answer` (the RM status, or the
+    /// errno of the transport): nothing once it confirmed the free (status 0); otherwise the
+    /// client and its channel stay as they were, for GSP-RM's unload to end.
+    pub const fn teardown_freed(self, answer: core::result::Result<u32, i32>) -> Self {
+        match answer {
+            Ok(0) => Self {
+                client: false,
+                channel: false,
+            },
+            _ => self,
+        }
+    }
 }
 
 /// What the kernel side may release of the scrubber ([`release`]).

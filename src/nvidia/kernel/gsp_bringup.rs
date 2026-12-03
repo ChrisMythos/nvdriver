@@ -1426,8 +1426,13 @@ fn run_r620_ada_runtime(
     // the registers held (freeing a VA space's directories reads them). Its system memory
     // (method buffers, the FECS event buffer) stays until GSP-RM's unload is confirmed.
     let layer = crate::gsp_client::r620_unpublish();
-    let guard = unsafe { lease.lock_register_io() };
+    let mut guard = unsafe { lease.lock_register_io() };
     if !layer.is_null() {
+        // the VRAM scrubber's client goes first, as stock frees it before GSP-RM's unload (scrub plan S13(a)); nothing
+        // is sent unless one was built (`r620_scrub_ce` >= 1)
+        if let Ok(io) = guard.as_mut() {
+            r620_scrub_teardown(lease, io, frame, layer);
+        }
         unsafe { crate::ga10x::end_r620_objects(layer) };
     }
     r620_events_reset();
@@ -2492,6 +2497,66 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
     }
 }
 
+/// How long the runtime worker waits for the reply to one of its RM RPCs.
+#[cfg(not(nv_rs_edu_guest))]
+const R620_RPC_LIMIT_NS: u64 = 10_000_000_000;
+
+/// How long the R620 stop waits for GSP-RM's reply to the VRAM scrubber's client free (scrub plan S13(a),
+/// [`r620_scrub_teardown`]). Stock waits for the reply as for any RPC (`ceutilsDestruct_IMPL` -> `pRmApi->Free`,
+/// ce_utils.c:487-488). Here the whole stop, with the teardown sweep's 4 s before it and GSP-RM's unload waits after it
+/// (`r620_poll_before`), has to fit in the 10 s `nv_rs_gpu_owner_runtime_stop` waits for it (gpu_owner.c), so the free
+/// gets 1 s (deviation): GSP-RM frees a client and its idle channel in far less, and a free that takes longer is only
+/// noted, its client left to GSP-RM's unload (a late reply is consumed and logged by the unload's wait,
+/// `R620UnloadMessage::Log`).
+#[cfg(not(nv_rs_edu_guest))]
+const R620_SCRUB_FREE_LIMIT_NS: u64 = 1_000_000_000;
+
+/// The R620 session's VRAM scrubber ends with its layer (scrub plan S13(a), `ga10x_scrub::teardown`): its client is
+/// freed by this worker, which owns GSP-RM's queues and holds the GPU's register lock (`io`), after the drain and the
+/// teardown sweep (`gsp_client::r620_unpublish`) and before the layer's kernel-side objects go and GSP-RM unloads, as
+/// stock frees its scrubber's client in `gpuStateUnload` before `kgspUnloadRm`. The `FREE` (`rpc_free_v03_00`:
+/// hRoot = hObjectOld = the client, no parent on 620, `rpcRmApiFree_GSP`, rpc.c:11917-11920, as `Ga10xGpu::rm_free`
+/// sends it) waits at most [`R620_SCRUB_FREE_LIMIT_NS`]; the answer is GSP-RM's status (the RPC result, else the
+/// NVOS00 status at 12 of the reply), or -ETIMEDOUT / -EIO for the transport, or -ENODEV once the runtime is no longer
+/// running. Nothing is sent when GSP-RM holds no scrubber client (`r620_scrub_ce=0`: never built).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn r620_scrub_teardown(
+    lease: &GpuLease,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    layer: *mut crate::ga10x::Ga10xGpu,
+) {
+    use crate::ga10x_gsp::{EIO, ENODEV, ETIMEDOUT};
+    let g = unsafe { &mut *layer };
+    crate::ga10x_scrub::teardown(g, |client| {
+        let mut raw = unsafe { lease.software_allocation(io, &R620_OWNER_OPS) }?
+            .cast::<R620PreparedDma>();
+        let owner = unsafe { raw.as_mut() };
+        if owner.stop_phase != AdaStopPhase::Running {
+            return Err(ENODEV);
+        }
+        let sequence = rm_next_sequence(rm_forward());
+        let mut payload = [0u8; FREE_PAYLOAD_BYTES];
+        wr_u32_le(&mut payload, 0x00, client);
+        wr_u32_le(&mut payload, 0x08, client);
+        match owner.rm_rpc_within(io, frame, sequence, func::FREE, &payload, R620_SCRUB_FREE_LIMIT_NS) {
+            Ok((0, bytes)) => {
+                let at = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES + 12;
+                Ok(if bytes >= FREE_PAYLOAD_BYTES && frame.len() >= at + 4 {
+                    rd_u32_le(frame, at)
+                } else {
+                    // NV_ERR_GENERIC, as `Ga10xGpu::rm_free` answers a reply too short to hold the status
+                    0x40
+                })
+            }
+            Ok((result, _)) => Ok(result),
+            Err((NvStatus(0x65), _)) => Err(ETIMEDOUT),
+            Err(_) => Err(EIO),
+        }
+    });
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 impl R620PreparedDma {
     /// One unencrypted RM RPC. The reply payload is left in `frame` after the headers.
@@ -2517,6 +2582,19 @@ impl R620PreparedDma {
         function: u32,
         payload: &[u8],
     ) -> Result<(u32, usize), (NvStatus, bool)> {
+        self.rm_rpc_within(io, frame, sequence, function, payload, R620_RPC_LIMIT_NS)
+    }
+
+    /// [`Self::rm_rpc_reached`], its reply awaited for at most `limit_ns`.
+    fn rm_rpc_within(
+        &mut self,
+        io: &mut LockedGpuRegisters,
+        frame: &mut [u8],
+        sequence: u32,
+        function: u32,
+        payload: &[u8],
+        limit_ns: u64,
+    ) -> Result<(u32, usize), (NvStatus, bool)> {
         let request = RpcHeader::request(function, payload.len() as u32, sequence, 0);
         let mut memory = LinuxR620Queue {
             dma: &mut self.dma,
@@ -2530,7 +2608,7 @@ impl R620PreparedDma {
         // checked on every pass, as `r620_ada_boot_retry` does.
         let deadline = || {
             core::hint::spin_loop();
-            LinuxClock.monotonic_ns().saturating_sub(start) < 10_000_000_000
+            LinuxClock.monotonic_ns().saturating_sub(start) < limit_ns
         };
         let pci = unsafe { (*ptr::addr_of!(RM_FORWARD)).pci };
         let (header, bytes) = queues.rm_rpc_reached(
