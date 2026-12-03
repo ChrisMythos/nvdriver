@@ -503,6 +503,16 @@ Stage 2 hardware results (`[R]`, RTX 4090, `night2-int` 7ad43d4, `uvm_managed=1`
   scrubber's ns notes are jiffy-granular (`nv_rs_clock_monotonic_ns` is jiffies, as stock's
   `os_get_monotonic_time_ns`), so values below 1 ms read 0. Not run: nvidia-smi used-memory check, `replay_live`
   (no 4090 stock recording).
+- 042 (`managed-s2` 610e739, the scrubber built through the shared `ga10x_kchan` constructor): identical to 041 (CE 2,
+  ChID 1, token 0x10001, VA root 0x5d0434000, 24,731 memsets), every leak 0, 0 RC.
+- 043 (`7a975780`, the new defaults, no managed or scrub parameter passed; `/sys/module/nvidia_rs/parameters` read
+  uvm_managed=1, r620_scrub_ce=2): full regression set, every leak variant 0, memtest 0 bad, `managed_vma all` and
+  `managed_faults` pass except `flag_polling`, which also crashes (SIGSEGV) on stock in run 035 (a test defect; ours
+  completes all 1000 round trips first). Its 2 RC lines come from `illegal_no_managed`/`illegal_with_managed`, which
+  provoke them on purpose. The harness reported STOCK_FAILED: `bind_dev_nodes.sh --unbind` (set -e) stopped at a busy
+  umount, so the module's nodes stayed bind-mounted over /dev/nvidia0, /dev/nvidiactl and /dev/nvidia-uvm and stock
+  NVML failed. Stock itself loaded cleanly; the harness now kills the nodes' users before unbinding and removes stale
+  bind mounts (`nvdriver-work/harness/cycle.sh`).
 - Default switched to `r620_scrub_ce=2` on 2026-12-03 (the user delegated the decision); it is faster than Stage 1
   and than stock on every measured path. 0 keeps Stage 1's zero on allocation only.
 
