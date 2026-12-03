@@ -1,0 +1,469 @@
+//! Managed memory (`cudaMallocManaged`) as stock nvidia-uvm 620.73.04 lays it out, as pure code: the VA block
+//! geometry of a managed range, page masks, and the residency choice a fault makes. Plan stage S0
+//! (`nvdriver-work/notes/managed-plan.json`): nothing here is called by the driver yet; the kernel side
+//! (`src/nvidia/kernel/uvm_node.rs`) still maps managed ranges eagerly page by page.
+//!
+//! Stock paths are relative to `kernel-open/nvidia-uvm` of open-gpu-kernel-modules 620.73.04.
+
+use super::va_space::{ProcessorId, ReadDuplicationPolicy};
+
+/// `UVM_VA_BLOCK_BITS` (uvm_va_block_types.h:42): a block never spans more than one 2 MiB-aligned window.
+pub const VA_BLOCK_BITS: u32 = 21;
+/// `UVM_VA_BLOCK_SIZE` (uvm_va_block_types.h:45).
+pub const VA_BLOCK_SIZE: u64 = 1 << VA_BLOCK_BITS;
+/// `PAGE_SIZE` on x86-64.
+pub const PAGE_SIZE: u64 = 0x1000;
+/// `PAGES_PER_UVM_VA_BLOCK` (uvm_va_block_types.h:50).
+pub const PAGES_PER_BLOCK: usize = (VA_BLOCK_SIZE / PAGE_SIZE) as usize;
+
+/// `UVM_VA_BLOCK_ALIGN_DOWN` (uvm_va_block_types.h:47).
+pub const fn block_align_down(addr: u64) -> u64 {
+    addr & !(VA_BLOCK_SIZE - 1)
+}
+
+/// `UVM_VA_BLOCK_ALIGN_UP` (uvm_va_block_types.h:48), with C's unsigned wrap past the top of the address space.
+pub const fn block_align_up(addr: u64) -> u64 {
+    block_align_down(addr.wrapping_add(VA_BLOCK_SIZE - 1))
+}
+
+/// `uvm_page_mask_t` (uvm_va_block_types.h:64-67): one bit per 4 KiB page of a block, page 0 in bit 0 of word 0.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PageMask {
+    pub words: [u64; PAGES_PER_BLOCK / 64],
+}
+
+impl PageMask {
+    pub const fn empty() -> Self {
+        Self {
+            words: [0; PAGES_PER_BLOCK / 64],
+        }
+    }
+
+    /// The mask of `region` (`uvm_page_mask_region_fill` on an empty mask).
+    pub fn of_region(region: BlockRegion) -> Self {
+        let mut m = Self::empty();
+        m.region_fill(region);
+        m
+    }
+
+    pub fn test(&self, page: usize) -> bool {
+        page < PAGES_PER_BLOCK && (self.words[page / 64] >> (page % 64)) & 1 != 0
+    }
+
+    pub fn set(&mut self, page: usize) {
+        if page < PAGES_PER_BLOCK {
+            self.words[page / 64] |= 1u64 << (page % 64);
+        }
+    }
+
+    pub fn clear(&mut self, page: usize) {
+        if page < PAGES_PER_BLOCK {
+            self.words[page / 64] &= !(1u64 << (page % 64));
+        }
+    }
+
+    /// `uvm_page_mask_region_fill`.
+    pub fn region_fill(&mut self, region: BlockRegion) {
+        for page in region.pages() {
+            self.set(page);
+        }
+    }
+
+    /// `uvm_page_mask_region_clear`.
+    pub fn region_clear(&mut self, region: BlockRegion) {
+        for page in region.pages() {
+            self.clear(page);
+        }
+    }
+
+    /// `uvm_page_mask_weight`.
+    pub fn weight(&self) -> u32 {
+        let mut n = 0;
+        for w in self.words {
+            n += w.count_ones();
+        }
+        n
+    }
+
+    /// `uvm_page_mask_empty`.
+    pub fn is_empty(&self) -> bool {
+        self.words.iter().all(|w| *w == 0)
+    }
+
+    /// `uvm_page_mask_full` over the whole 2 MiB window.
+    pub fn is_full(&self) -> bool {
+        self.words.iter().all(|w| *w == u64::MAX)
+    }
+
+    /// `uvm_page_mask_and`: the pages in both.
+    pub fn and(&self, other: &Self) -> Self {
+        let mut m = *self;
+        for (w, o) in m.words.iter_mut().zip(other.words.iter()) {
+            *w &= *o;
+        }
+        m
+    }
+
+    /// `uvm_page_mask_andnot`: the pages of `self` not in `other`.
+    pub fn and_not(&self, other: &Self) -> Self {
+        let mut m = *self;
+        for (w, o) in m.words.iter_mut().zip(other.words.iter()) {
+            *w &= !*o;
+        }
+        m
+    }
+
+    /// The lowest and one past the highest set page (`uvm_va_block_region_from_mask`), `None` when empty.
+    pub fn bounds(&self) -> Option<BlockRegion> {
+        let first = (0..PAGES_PER_BLOCK).find(|p| self.test(*p))?;
+        let last = (0..PAGES_PER_BLOCK).rev().find(|p| self.test(*p))?;
+        Some(BlockRegion::new(first, last + 1))
+    }
+}
+
+/// `uvm_va_block_region_t` (uvm_va_block_types.h:96-110): pages `[first, outer)` of a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockRegion {
+    pub first: u16,
+    pub outer: u16,
+}
+
+impl BlockRegion {
+    /// `uvm_va_block_region`; the bounds are clamped to a block.
+    pub fn new(first: usize, outer: usize) -> Self {
+        let outer = outer.min(PAGES_PER_BLOCK);
+        let first = first.min(outer);
+        Self {
+            first: first as u16,
+            outer: outer as u16,
+        }
+    }
+
+    /// `uvm_va_block_region_num_pages`.
+    pub fn num_pages(&self) -> usize {
+        usize::from(self.outer - self.first)
+    }
+
+    pub fn pages(&self) -> core::ops::Range<usize> {
+        usize::from(self.first)..usize::from(self.outer)
+    }
+
+    /// `uvm_va_block_region_contains_region`.
+    pub fn contains_region(&self, sub: BlockRegion) -> bool {
+        sub.first >= self.first && sub.outer <= self.outer
+    }
+}
+
+/// One VA block of a managed range: `[start, end]` inclusive, inside one 2 MiB window, as `uvm_va_block_create`
+/// receives it from `block_calc_start` / `block_calc_end` (uvm_va_range.c:118-134).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub start: u64,
+    /// Inclusive.
+    pub end: u64,
+}
+
+impl Block {
+    /// `uvm_va_block_size`.
+    pub fn size(&self) -> u64 {
+        self.end - self.start + 1
+    }
+
+    /// `uvm_va_block_num_cpu_pages`.
+    pub fn num_pages(&self) -> usize {
+        (self.size() / PAGE_SIZE) as usize
+    }
+
+    /// The 2 MiB-aligned window the block lies in.
+    pub fn window(&self) -> u64 {
+        block_align_down(self.start)
+    }
+
+    /// Whether the block covers its whole window (the only blocks a 2 MiB chunk or PTE can back,
+    /// uvm_va_block.c:7398-7405).
+    pub fn is_full_window(&self) -> bool {
+        self.start == self.window() && self.size() == VA_BLOCK_SIZE
+    }
+
+    /// `uvm_va_block_cpu_page_index` (uvm_va_block.h:1582-1587): the page of `addr`, counted from `start`.
+    pub fn page_index(&self, addr: u64) -> Option<usize> {
+        (addr >= self.start && addr <= self.end).then(|| ((addr - self.start) / PAGE_SIZE) as usize)
+    }
+
+    /// `uvm_va_block_cpu_page_address`.
+    pub fn page_address(&self, page: usize) -> u64 {
+        self.start + page as u64 * PAGE_SIZE
+    }
+
+    /// `uvm_va_block_region_from_block`.
+    pub fn region(&self) -> BlockRegion {
+        BlockRegion::new(0, self.num_pages())
+    }
+
+    /// `uvm_va_block_region_from_start_end` (uvm_va_block.h:1649-1663) for `[start, end]` clipped to the block;
+    /// `None` when they do not meet.
+    pub fn region_from_start_end(&self, start: u64, end: u64) -> Option<BlockRegion> {
+        let s = start.max(self.start);
+        let e = end.min(self.end);
+        if s > e {
+            return None;
+        }
+        Some(BlockRegion::new(
+            ((s - self.start) / PAGE_SIZE) as usize,
+            ((e - self.start) / PAGE_SIZE) as usize + 1,
+        ))
+    }
+
+    /// The window-relative page index (VA bits 20:12) of block page `page`: what a PTE slot is indexed by.
+    pub fn window_page(&self, page: usize) -> usize {
+        ((self.start - self.window()) / PAGE_SIZE) as usize + page
+    }
+
+    /// The block's pages as a window-relative mask.
+    pub fn window_mask(&self) -> PageMask {
+        let first = self.window_page(0);
+        PageMask::of_region(BlockRegion::new(first, first + self.num_pages()))
+    }
+}
+
+/// The block layout of a managed VA range `[start, end]` (inclusive end, `va_range.node`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RangeGeometry {
+    pub start: u64,
+    /// Inclusive.
+    pub end: u64,
+}
+
+impl RangeGeometry {
+    /// A page-aligned, non-empty range; `None` otherwise.
+    pub fn new(start: u64, end: u64) -> Option<Self> {
+        (start <= end
+            && start.is_multiple_of(PAGE_SIZE)
+            && (end.wrapping_add(1)).is_multiple_of(PAGE_SIZE))
+        .then_some(Self { start, end })
+    }
+
+    /// `uvm_va_range_num_blocks` (uvm_va_range.c:2026-2031).
+    pub fn num_blocks(&self) -> usize {
+        // `end` is inclusive and ends a page, so aligning it up always reaches past it
+        let start = block_align_down(self.start);
+        let end = block_align_up(self.end);
+        (end.wrapping_sub(start) / VA_BLOCK_SIZE) as usize
+    }
+
+    /// `uvm_va_range_block_index` (uvm_va_range.c:2033-2052).
+    pub fn block_index(&self, addr: u64) -> Option<usize> {
+        (addr >= self.start && addr <= self.end)
+            .then(|| (addr / VA_BLOCK_SIZE - self.start / VA_BLOCK_SIZE) as usize)
+    }
+
+    /// `block_calc_start` / `block_calc_end` (uvm_va_range.c:118-134).
+    pub fn block(&self, index: usize) -> Option<Block> {
+        if index >= self.num_blocks() {
+            return None;
+        }
+        let block_start = block_align_down(self.start) + index as u64 * VA_BLOCK_SIZE;
+        let start = self.start.max(block_start);
+        let block_end = block_align_down(start) + (VA_BLOCK_SIZE - 1);
+        let end = self.end.min(block_end);
+        Some(Block { start, end })
+    }
+}
+
+/// `uvm_fault_access_type_t` (uvm_hal_types.h:284-292).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AccessType {
+    Prefetch = 0,
+    Read = 1,
+    Write = 2,
+    AtomicWeak = 3,
+    AtomicStrong = 4,
+}
+
+/// A mask of [`AccessType`]s (`uvm_fault_access_type_mask_bit`).
+pub const fn access_bit(access: AccessType) -> u32 {
+    1 << access as u32
+}
+
+/// `uvm_fault_access_type_mask_highest` (uvm_hal_types.h:316-327): `__fls` of a non-empty mask.
+pub fn access_mask_highest(mask: u32) -> Option<AccessType> {
+    if mask == 0 || mask >= 1 << 5 {
+        return None;
+    }
+    access_from_index(31 - mask.leading_zeros())
+}
+
+/// `uvm_fault_access_type_mask_lowest` (uvm_hal_types.h:329-340): `__ffs` of a non-empty mask.
+pub fn access_mask_lowest(mask: u32) -> Option<AccessType> {
+    if mask == 0 || mask >= 1 << 5 {
+        return None;
+    }
+    access_from_index(mask.trailing_zeros())
+}
+
+fn access_from_index(i: u32) -> Option<AccessType> {
+    Some(match i {
+        0 => AccessType::Prefetch,
+        1 => AccessType::Read,
+        2 => AccessType::Write,
+        3 => AccessType::AtomicWeak,
+        4 => AccessType::AtomicStrong,
+        _ => return None,
+    })
+}
+
+/// `uvm_perf_thrashing_hint_t` (uvm_perf_thrashing.h:32-62).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThrashingHint {
+    None,
+    Pin { residency: ProcessorId },
+    Throttle,
+}
+
+/// `uvm_service_operation_t` (uvm_va_block_types.h:351-356); a CPU fault is serviced as neither GPU kind, which
+/// only matters for `AccessCounters` here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceOperation {
+    ReplayableFaults,
+    NonReplayableFaults,
+    AccessCounters,
+}
+
+/// A set of processors as `uvm_processor_mask_t` holds them: bit 0 the CPU (`UVM_ID_CPU`), bit 1 + n GPU id n.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessorMask(pub u64);
+
+impl ProcessorMask {
+    pub const fn bit(p: ProcessorId) -> u64 {
+        match p {
+            ProcessorId::Cpu => 1,
+            ProcessorId::Gpu(id) => {
+                if id < 63 {
+                    1u64 << (id + 1)
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    pub const fn test(&self, p: ProcessorId) -> bool {
+        self.0 & Self::bit(p) != 0
+    }
+
+    pub fn with(mut self, p: ProcessorId) -> Self {
+        self.0 |= Self::bit(p);
+        self
+    }
+}
+
+/// What `block_select_processor_residency` reads of the VA space, the block and the policy for one page.
+#[derive(Clone, Copy)]
+pub struct ResidencyQuery<'a> {
+    /// The faulting (or migrating-to) processor.
+    pub processor: ProcessorId,
+    /// The access types of the page's faults (`access_type_mask`).
+    pub access_type_mask: u32,
+    /// `policy->read_duplication`.
+    pub read_duplication: ReadDuplicationPolicy,
+    /// `policy->preferred_location`; `None` is `UVM_ID_INVALID`.
+    pub preferred_location: Option<ProcessorId>,
+    /// `policy->accessed_by`.
+    pub accessed_by: ProcessorMask,
+    /// The page is in `va_block->read_duplicated_pages`.
+    pub page_read_duplicated: bool,
+    pub thrashing_hint: ThrashingHint,
+    pub operation: ServiceOperation,
+    /// `is_uvm_fault_force_sysmem_set() || !hmm_migratable || uvm_hmm_must_use_sysmem(...)`: false for a managed
+    /// (non-HMM) block unless the `uvm_fault_force_sysmem` test parameter is set.
+    pub force_sysmem: bool,
+    /// The processors the page is resident on, closest to `processor` first (`for_each_closest_id` over
+    /// `va_block->resident`); only the first one is used (`uvm_va_block_page_get_closest_resident`).
+    pub resident_closest_first: &'a [ProcessorId],
+    /// `va_space->accessible_from[id]` as a function: whether `processor` can access memory of `id`.
+    pub accessible_from: &'a dyn Fn(ProcessorId, ProcessorId) -> bool,
+    /// `va_space->has_native_atomics[residency]` contains `processor`.
+    pub has_native_atomics: &'a dyn Fn(ProcessorId, ProcessorId) -> bool,
+    /// The `uvm_perf_map_remote_on_native_atomics_fault` module parameter (uvm_perf_thrashing.c:330, default 0).
+    pub map_remote_on_native_atomics_fault: bool,
+    /// `va_block_context->mm != current->mm` (a CPU fault through ptrace or another process's GUP).
+    pub remote_mm: bool,
+}
+
+/// `can_read_duplicate` (uvm_va_block.c:11224-11238).
+fn can_read_duplicate(q: &ResidencyQuery<'_>) -> bool {
+    if q.read_duplication == ReadDuplicationPolicy::Enabled {
+        return true;
+    }
+    q.read_duplication != ReadDuplicationPolicy::Disabled
+        && q.page_read_duplicated
+        && !matches!(q.thrashing_hint, ThrashingHint::Pin { .. })
+}
+
+/// `map_remote_on_atomic_fault` (uvm_va_block.c:11249-11277).
+fn map_remote_on_atomic_fault(q: &ResidencyQuery<'_>, residency: ProcessorId) -> bool {
+    if !q.map_remote_on_native_atomics_fault {
+        return false;
+    }
+    if access_mask_lowest(q.access_type_mask).is_none_or(|lowest| lowest < AccessType::AtomicWeak) {
+        return false;
+    }
+    if q.processor == ProcessorId::Cpu || residency == ProcessorId::Cpu {
+        return false;
+    }
+    (q.has_native_atomics)(residency, q.processor)
+}
+
+/// `block_select_processor_residency` (uvm_va_block.c:11283-11446): where the page should be resident after the
+/// fault or migration, and whether the faulting processor gets a read-duplicate copy. The `UVM_ASSERT`s on the
+/// thrashing hint are not modelled.
+pub fn select_processor_residency(q: &ResidencyQuery<'_>) -> (ProcessorId, bool) {
+    if q.force_sysmem {
+        return (ProcessorId::Cpu, false);
+    }
+    let may_read_duplicate = can_read_duplicate(q);
+    let read_duplicate = may_read_duplicate
+        && access_mask_highest(q.access_type_mask)
+            .is_some_and(|highest| highest <= AccessType::Read);
+    if read_duplicate {
+        return (q.processor, true);
+    }
+    if may_read_duplicate {
+        return (q.processor, false);
+    }
+    if q.preferred_location == Some(q.processor) {
+        return (q.processor, false);
+    }
+    // the CPU on an HMM block: not a managed block, not modelled
+    if let ThrashingHint::Pin { residency } = q.thrashing_hint {
+        return (residency, false);
+    }
+    let Some(&closest) = q.resident_closest_first.first() else {
+        if let Some(preferred) = q.preferred_location
+            && (q.accessible_from)(preferred, q.processor)
+        {
+            return (preferred, false);
+        }
+        return (q.processor, false);
+    };
+    if q.accessed_by.test(q.processor)
+        && (q.accessible_from)(closest, q.processor)
+        && q.operation != ServiceOperation::AccessCounters
+    {
+        return (closest, false);
+    }
+    if map_remote_on_atomic_fault(q, closest) {
+        return (closest, false);
+    }
+    if closest != q.processor
+        && let Some(preferred) = q.preferred_location
+        && (q.accessible_from)(preferred, q.processor)
+    {
+        return (preferred, false);
+    }
+    if q.processor == ProcessorId::Cpu && (q.accessible_from)(closest, q.processor) && q.remote_mm {
+        return (closest, false);
+    }
+    (q.processor, false)
+}

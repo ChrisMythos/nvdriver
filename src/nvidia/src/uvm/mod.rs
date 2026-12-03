@@ -25,6 +25,7 @@ pub mod hmm;
 pub mod interface_abi;
 pub mod interface_dispatch;
 pub mod ioctl;
+pub mod managed;
 pub mod mmu_v1;
 pub mod mmu_v2;
 pub mod mmu_v3;
@@ -39,5 +40,7 @@ pub mod va_space;
 mod gpu_ops2_tests;
 #[cfg(test)]
 mod gpu_ops_tests;
+#[cfg(test)]
+mod managed_tests;
 #[cfg(test)]
 mod va_space_tests;
