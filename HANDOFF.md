@@ -1,6 +1,6 @@
 # Rust NVIDIA driver reconstruction: handoff
 
-Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`) below. The previous handoff, with the full dated history
+Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`, and the S3 step a offline note on branch `managed-s3a`) below. The previous handoff, with the full dated history
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
@@ -500,6 +500,120 @@ hook returns, `uvm_channel::invalidate_route` gives the worker's path), and `uvm
     managed invalidate then goes to the worker (no `managed invalidates are pushed` line). An RC naming the hung or
     quarantined ChID may follow and is expected in this run only. Stop signals: the hang completing, a stall past
     about 10 s, an RC or Xid on any other channel, an unload error.
+
+**S3 step a (branch `managed-s3a` from `night3-int` bbfd82c1; offline only, nothing of it has run on hardware):** the
+R620 replayable fault buffer's probe, plan stage S3 mode 1, behind the new module parameter `uvm_r620_faults`
+(uvm_node.c, uint, 0444, **default 0**). 0 never runs anything of S3: `KernelUvmBackend::retain_gpu` does not call the
+probe and no `R620 faults` line is logged; the only thing that runs in every mode is bookkeeping without any hardware
+access, RPC or klog (below). 1 probes, read-only, once per R620 session. 2 is step S3b (register the buffer, poll,
+cancel-only); in this build it probes as 1 does and says so. Any other value counts as 0. Nothing is registered and
+nothing is written to the GPU; S3a's code never touches the GV100 PFB PRI fault registers (0x100e2c..) and never calls
+`nv_rs_uvm_fault_poll_start` (its existing GV100 callers, rmapi_engine.rs:636 and uvm_node.rs:1722, are unchanged).
+- The probe (`nv_rs_core::uvm::r620_faults::probe`, called by `kernel/uvm_r620.rs::gpu_retained` from `retain_gpu`
+  after the UVM channel's hook, once per session: `Ga10xGpu::faults.probed`, a new session's zeroed layer clears it).
+  In this order:
+  1. `NV2080_CTRL_CMD_INTERNAL_GMMU_GET_STATIC_INFO` 0x20800a59 (16 bytes, ctrl2080internal.h:1429-1438) on GSP-RM's
+     internal client and subdevice (`g.mem.info`), as CPU-RM sends it at `kgmmuStateInitLocked` (kern_gmmu.c:165-191).
+     The replayable size is checked as CPU-RM and UVM would take it: whole 32-byte packets (UVM's assertion,
+     uvm_gpu_replayable_faults.c:146-150), at most 256 4 KiB pages (`NV_ERR_BUFFER_TOO_SMALL` before the REGISTER RPC,
+     kern_gmmu.c:1244-1273) (U3).
+  2. `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` 0x20800a5c (0x840 bytes on the heap, ctrl2080internal.h:
+     1480-1498) on the same handles, as `intrInitInterruptTable_KERNEL` sends it (intr.c:1089-1154); the first entry of
+     `MC_ENGINE_IDX_REPLAYABLE_FAULT` 59 (engine_idx.h:101; lookup intr.c:574-607) gives the stall vector
+     `kgmmuGetFaultRegisterMappings_TU102` uses (kern_gmmu_tu102.c:188-232, AD102's per g_kern_gmmu_nvoc.c:721-733):
+     leaf register `vector / 32`, bit `vector % 32` (dev_ctrl_defines.h:70-71). A vector past the 8 VF leaf registers
+     (ga102 dev_vm.h:49-50) or `NV_INTR_VECTOR_INVALID` names no register and none is read (U11).
+  3. Lock-free BAR0 reads (`nv_rs_pci_read32_irq`, the helper the S3b poller will use, U5) of the VF registers
+     (`NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET` 0xb80000, tu102 dev_vm.h:28; `gpuGetVirtRegPhysOffset_TU102`
+     kern_gpu_tu102.c:99-106): GET(1) 0xb83028, PUT(1) 0xb8302c, PAGE_FAULT_CTRL 0xb83070 (UVM's `pPrefetchCtrl`), then
+     CPU_INTR_LEAF(leaf) 0xb81000 + 4 * leaf and CPU_INTR_LEAF_EN_SET(leaf) 0xb81200 + 4 * leaf (tu102 dev_vm.h:54-113).
+  A refused or unanswered control is logged and the reads still run. Locks: the RM API node's lock and `nv_rs_uvm_lock`
+  (UVM_REGISTER_GPU), the controls through the R620 runtime worker as the UVM channel's build RPCs; no `mmap_lock` or
+  other managed-path lock is held, and the reads take no lock. U5, offline audit (inferred from code reading, not seen
+  on hardware): the GPU's register lock serializes the runtime worker's sequenced primitives, the PRAMIN window
+  (0x1700 then 0x700000.., `ga10x_mem.rs` window/`fb_fill`), the VF MMU TLB invalidate and the GSP-RM queues
+  (gsp_client.rs:8-15, ga10x_mem.rs:132-135); `p->access` (pci_adapter.c:497-508) serializes one word per access only.
+  The fault buffer's GET/PUT/PAGE_FAULT_CTRL/leaf registers are single words outside those sequences, so a lock-free read
+  between a window write and its PRAMIN access changes neither.
+- Instance-table plumbing, not used yet: `va_space::ChannelInfo` gains `instance: ChannelInstance` (the fields of
+  `UvmGpuChannelInstanceInfo` the fault handler keys a channel by, nv_uvm_types.h:179-246; uvm_user_channel.c:155-177).
+  `gsp_route::r620_retain_into` fills it from `ga10x_objects::channel_instance_620`: `Chan.inst` (the 4 KiB instance
+  block in kernel-side video memory, ADDR_FBMEM, so `sysmem` 0; nv_gpu_ops.c:10199-10233), the ChID (:10510), the
+  subcontext (the VEID of the channel's context share, now recorded at the channel's allocation as `Chan.share` =
+  `hContextShare`; a GR channel of a group whose channels name a share, nv_gpu_ops.c:10345-10404 and
+  kernel_channel.c:667-737), `tsgMaxSubctxCount` (2 in legacy mode, else GR's MAX_SUBCONTEXT_COUNT `max_subctx`;
+  kernel_fifo_ga100.c:121-144, kernel_fifo_gv100.c:181-208, kernel_fifo.c:2996-3009), `smcEngineVeIdOffset` 0 (no MIG,
+  :10305-10342) and the work-submit token (runlist << 16 | ChID, `objabi::work_submit_token`; deviation: computed
+  without the notifier write the GET_WORK_SUBMIT_TOKEN control stock calls at retain also does, nv_gpu_ops.c:
+  10560-10572, so mode 0 writes nothing new). This runs in every mode (table reads only; with the new field
+  `register_channel`'s frame is 936 bytes, the largest frame in the module is still `bar2_bringup`'s 984). With
+  `uvm_r620_faults` >= 1 each retained R620 channel is noted (U15 preparation).
+- Pure code, tested, not called by the driver yet (`nv_rs_core::uvm::r620_faults`, tests in `r620_faults_tests.rs`):
+  - the packet decode as Ada's HAL does it (Turing parse with tu102 dev_fault.h, uvm_turing_fault_buffer.c:136-395 and
+    490-533; GA100 engine type, uvm_ampere_fault_buffer.c:30-75; GA100 uTLB ids, uvm_ampere_mmu.c:79-140; Ada uTLBs per
+    GPC, uvm_ada_fault_buffer.h:77-82, uvm_ada.c:35-37; the canonical address, uvm_gpu.c:459-489): VEID = MMU engine id
+    - 64 (`NV_PFAULT_MMU_ENG_ID_GRAPHICS`, hwref/turing/tu102/dev_fault.h:28) for a graphics fault, 0 otherwise (U15);
+  - the ring (`Ring`, `FaultHw`): `pending` (:312-334), `fetch` (`fetch_fault_buffer_entries` :824-993 with stock's
+    per-uTLB and per-batch coalescing :737-804, BatchReady and All modes), `flush` (:600-658 without the replay push),
+    the two-step GET write (uvm_turing_fault_buffer.c:105-134: index, then index | GETPTR_CORRUPTED_CLEAR |
+    OVERFLOW_CLEAR), PUT's PTR with GETPTR_CORRUPTED / OVERFLOW counted;
+  - the lookup of a fault's VA space (`uvm_parent_gpu_fault_entry_to_va_space`, uvm_gpu.c:3779-3895; the per-TSG
+    subcontext table keyed by runlist << 32 | TSG id, :3518-3631);
+  - deviations, all defined where stock asserts: unknown aperture / type / access values decode to `Invalid` /
+    `Count` (fatal types), a uTLB id past `utlb_count` (or past the 256 tracked) counts as uTLB 0, a VEID outside
+    [64, 128) is 0; the VALID spin is bounded (`FaultHw::relax` gives up and GET stays at the entry; stock spins until
+    VALID or a global error); a PUT index past the buffer keeps the cached PUT; a batch caches at most 256 entries in
+    either mode (stock's ALL mode can cache the whole buffer).
+  - Also fixed, not called by the driver: `FaultPacket::graphics_ve_id` used base 0 for Volta..Ada (stock: 64, swref
+    gv100 dev_fault.h:26, tu102 :28, ga100 :29), and `FaultBufferRegMap`'s `fault_status` is renamed `prefetch_ctrl`
+    (0x100cf8 is `NV_PFB_PRI_MMU_PAGE_FAULT_CTRL`, hwref/turing/tu102/dev_fb.h:34; values unchanged).
+- Offline evidence: cargo fmt --check, clippy `-D warnings`, `cargo test --workspace` (1307 library tests, 28 new:
+  the probe's two controls through the fake GSP-RM's R620 queues with exact header and parameter bytes and order, the
+  probe against scripted answers and refusals, the control-table entries 0x20800a59 / 0x20800a5c / 0x20800a9b /
+  0x20800a9c against the 620.73.04 header sizes 16 / 0x840 / 2064 / 0, the VF offsets against the existing VF-window
+  map, every fault type, access type, aperture, engine type and uTLB id against stock's tables, canonical addresses, the
+  ring simulator: VALID spin and a late entry ending a batch, the bounded spin, wrap, the batch limit, the two-step GET,
+  OVERFLOW and GETPTR_CORRUPTED recovery, an out-of-range PUT, coalescing, flush, a 4000-step model fuzz on four ring
+  sizes, and the instance lookup), `make check` (with `NV_RS_OGKM_620`), `make -j8 modules` (gate passed, largest stack
+  984; a first build had a `memset` GOT relocation from zeroing the 0x840-byte table, removed by zeroing it through
+  `black_box`), and the QEMU guest with and without `--iommu` (both passed on the first run, `uvm_managed=0` 138 checks,
+  `=1` 145 checks; the guest compiles `uvm_r620` out, so it shows only that mode 0's paths are unchanged). The kernel
+  probe and its notes have no host test (the kernel crate does not build on the host).
+- Hardware must confirm (nothing claimed; `PANIC_ON_OOPS=0`, `unlock_ada_tensor=0`, HANDOFF current, AGENTS.md
+  section 2 checks, a timeout on every `/dev/nvidia*` command). Run `uvm_r620_faults=1` with the current defaults
+  (`uvm_managed=1`, `uvm_r620_kchan=2`, `r620_scrub_ce=2`). Lines are `nvidia_rs 0000:0b:00.0: ga10x: <text> a b c d`,
+  values in hex. At the first CUDA program's UVM_REGISTER_GPU, once per session, in this order, after the
+  `R620 UVM channel:` build lines:
+  1. `R620 faults: probe at the session's first UVM registration, read-only, nothing is registered (mode, 0, 0, 0) 1 0 0 0`
+  2. `R620 faults: GMMU static info (replayable size, non-replayable size, replayable shadow metadata size,
+     non-replayable shadow metadata size) <r> <n> <rm> <nm>`: record all four (U3). Expected: `r` non-zero.
+  3. `R620 faults: replayable buffer CPU-RM would register (size, 4 KiB pages, fault packets, max pages) <r> <pages>
+     <r / 0x20> 100`: `pages` at most 0x100 (U3).
+  4. `R620 faults: replayable fault interrupt (stall vector, leaf register, bit, non-stall vector) <v> <v / 0x20>
+     <v % 0x20> <nv>`: record (U11).
+  5. `R620 faults: replayable buffer registers (GET, PUT, PAGE_FAULT_CTRL, refused reads) <get> <put> <ctrl> 0`:
+     GET and PUT expected 0 (no buffer registered yet), 0 refused reads (U5); record PAGE_FAULT_CTRL (PRF_FILTER is
+     bits 1:0: 0 SEND_ALL, 3 SEND_NONE).
+  6. `R620 faults: replayable leaf (CPU_INTR_LEAF, CPU_INTR_LEAF_EN_SET, pending, enabled) <leaf> <en> <p> <e>`: record
+     (U11: whether the replayable bit is enabled into the CPU tree before anything owns it).
+  7. `R620 faults: probe done (ns, GET index, PUT index, 0) <ns> 0 0 0`: expected well under 100 ms (two RPCs).
+  Then at every UVM_REGISTER_CHANNEL: `R620 faults: channel instance (ChID | handle << 32, instance block | sysmem <<
+  63, in subcontext << 32 | VEID, max subcontexts << 32 | token) ...`: ChID 8 or more, an instance block in video
+  memory (bit 63 clear), a GR channel in a subcontext with a VEID below its maximum, token = runlist << 16 | ChID.
+  Record them against S3b's fault packets later (U15). With `uvm_r620_faults=2` line 1 says `2 0 0 0` and is followed
+  by `R620 faults: mode 2 (register, cancel-only) is not in this build, probe only (mode, 0, 0, 0) 2 0 0 0`. With
+  `uvm_r620_faults=0` (default) there is no `R620 faults` line at all. The rest of the regression set (cuda_probe,
+  torch, ctx_churn 48, vram_leak, managed_s1_tests.sh, replay_live) is unchanged in every mode; a second CUDA process in
+  the same session gives no probe lines again (only `channel instance` lines).
+  - Stop signals: any `R620 faults` error line (`GMMU_GET_STATIC_INFO not answered`, `replayable buffer size not
+    registrable`, `the kernel interrupt table has no replayable fault engine`, `INTR_GET_KERNEL_TABLE not answered`);
+    a refused read (`refused reads` non-zero) or a register reading `ffffffff` or `badf....` (a PRI error: the CPU
+    cannot read the VF fault registers under GSP-RM, U5 answered "no", and S3b's lock-free poller cannot work as
+    planned); GET or PUT non-zero, or GET != PUT (a buffer is already programmed or has entries: S3b must not register
+    before this is understood); a probe slower than about 1 s or any RPC timeout; any RC, Xid or unload error that the
+    same run with `uvm_r620_faults=0` does not show. A leaf bit pending with its enable set is not a stop signal by
+    itself in mode 1 (nothing services it), but check `/proc/interrupts` for a storm on the GPU's vector and record it
+    (U11).
 
 ## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 accepted on hardware in run 034, default on; Stage 2 S8-S13 accepted on hardware in runs 039-041 with `r620_scrub_ce=2` the default since 2026-12-03; branches `scrub-s1`, `scrub-s1b`, `scrub-s2`, integrated in `night2-int`)
 
