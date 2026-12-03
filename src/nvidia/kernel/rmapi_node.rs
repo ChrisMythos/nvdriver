@@ -469,21 +469,38 @@ pub(crate) unsafe fn uvm_pin_put(pin: u32) {
     }
 }
 
-/// Runs `f` with every video extent of `gpu_id` that a memory row or pin (export or UVM) still holds, sorted by base
-/// (`Table::video_extents`): what the R620 teardown sweep leaves alone. `None`: the table could not list them (its
-/// scratch could not grow). The caller holds the RM API node's lock.
+/// Runs `f` with what the R620 teardown sweep leaves alone, sorted by base (`Table::sweep_skip`, after retiring the
+/// scrub-on-free items `completed` covers). With the scrub-on-free list unarmed (`r620_scrub_ce` 0 or 1): every video
+/// extent of `gpu_id` that a memory row or pin (export or UVM) still holds (`Table::video_extents`, Stage 1's sweep,
+/// unchanged). Armed (scrub plan S12(i)): those, and every frame neither dirty nor pending (the copy engine scrubbed it
+/// on free), so only the dirty set and the pending items are swept. `Some((armed, f's result))`; `None`: the table could
+/// not list them (its scratch could not grow). The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn with_video_extents<R>(
+pub(crate) unsafe fn with_sweep_skip<R>(
     gpu_id: u32,
+    completed: u64,
     f: impl FnOnce(&[nv_rs_core::rmapi::memory::Extent]) -> R,
-) -> Option<R> {
+) -> Option<(bool, R)> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
-            return Some(f(&[]));
+            return Some((false, f(&[])));
         }
-        let live = (&mut *ptr).classes.memory.video_extents(gpu_id).ok()?;
-        Some(f(live))
+        let (armed, skip) = (&mut *ptr).classes.memory.sweep_skip(gpu_id, completed).ok()?;
+        Some((armed, f(skip)))
+    }
+}
+
+/// The R620 session of `gpu_id` ends (after its teardown sweep): the core's scrub-on-free list forgets its region, its
+/// pending items and its dirty set (`Table::scrub_session_end`; the next session's scrubber starts its ids again). The
+/// caller holds the RM API node's lock.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn scrub_session_end(gpu_id: u32) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr).classes.memory.scrub_session_end(gpu_id);
+        }
     }
 }
 

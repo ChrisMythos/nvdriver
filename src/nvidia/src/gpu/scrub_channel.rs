@@ -551,9 +551,12 @@ impl Ring {
     }
 }
 
-/// The largest scrub item one memset of the scrubber takes: `SCRUB_MAX_BYTES_PER_LINE`
-/// (mem_scrub.h:55), the longest run `_scrubCombinePages` builds, which is also
-/// `CE_MAX_BYTES_PER_LINE`: one pushbuffer block per item (`ceutilsMemset_IMPL`, ce_utils.c:723).
+/// The longest run `_scrubCombinePages` joins pages into: `SCRUB_MAX_BYTES_PER_LINE`
+/// (mem_scrub.h:55), which is also `CE_MAX_BYTES_PER_LINE`: one pushbuffer block
+/// (`ceutilsMemset_IMPL`, ce_utils.c:723). The zero of a grant cuts its runs to it
+/// (`memory::zero_grant`). A single page larger than this stays one item (mem_scrub.c:1110-1126):
+/// stock frees a contiguous allocation as one page of its whole size (video_mem.c:394-398), so a
+/// scrub-on-free item can be larger, its memset taking several blocks of one payload (scrub plan S12).
 pub const ITEM_MAX_BYTES: u64 = ce_utils::SCRUB_MAX_BYTES_PER_LINE;
 
 /// The self-test loop of `r620_scrub_ce=1` (scrub plan S11, hardware unknown H12): synchronous memsets

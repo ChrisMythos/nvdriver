@@ -8,7 +8,10 @@
 //! submits, follows and waits for its memsets ([`submit`], [`progress`], [`wait`]) and offers them to the core's
 //! memory objects (`OsMemory::vidmem_scrub_*` through `KernelOs`: [`scrubber`], [`client_submit`],
 //! [`client_progress`], [`client_wait`], [`invalidate`]) once `r620_scrub_ce=2`; with 1 a 5000-memset loop on the
-//! self-test page follows the self-test ([`self_test_loop`]). The objects, their parameters, the release policy and
+//! self-test page follows the self-test ([`self_test_loop`]). From S12 the core's scrub-on-free state machine
+//! (`memory::ScrubList`) submits every client free through [`client_submit`] and reaps and waits through
+//! [`client_progress`] and [`client_wait`]; the session's end waits for what is pending ([`drain`]) before the teardown
+//! sweep. The objects, their parameters, the release policy and
 //! the submission ring are `nv_rs_core::gpu::scrub_channel`; the memset stream is `ce_utils`. Everything here runs
 //! under the RM API node's lock, on a requester's thread: the RPCs and the register work go through the runtime worker
 //! (`gsp_bringup::r620_rpc`, `r620_mem_op`), which refuses them on itself.
@@ -109,6 +112,9 @@ pub(crate) struct ScrubCe {
     /// A client memset of a kind other than GENERIC_MEMORY or PITCH was noted (once per session, scrub plan unknown
     /// H6), as Stage 1 notes its CPU zero of one (`gsp_client::r620_zero_client_video`).
     pub kind_noted: bool,
+    /// The first client wait that waited for more than one memset (the scrub-on-free list's full-list or out-of-memory
+    /// wait, or a grant's memset queued behind freed memory; scrub plan S12) was noted, once per session.
+    pub queue_wait_noted: bool,
 }
 
 /// A client memset this large is timed once per session ([`ScrubCe::timed`]), as Stage 1 times its first CPU zero of
@@ -887,6 +893,48 @@ fn wait(g: &mut Ga10xGpu, id: u64) -> Result<(), i32> {
     Err(ETIMEDOUT)
 }
 
+/// The session ends (`gsp_client::r620_unpublish`, the RM API node's lock held, before the teardown sweep): the memsets
+/// submitted so far are waited for, as `scrubberDestruct` waits until no scrub work is pending (mem_scrub.c:247-320,
+/// `_isScrubWorkPending` :205-232, under `GPU_TIMEOUT_DEFAULT`), here until `deadline_ns`, the sweep's own budget, so
+/// the stop takes no longer than before. Only a Ready scrubber is waited for, and the wait changes its state in no
+/// case (the session is ending). Returns the progress (0 without a built scrubber); what was not seen to complete is
+/// the sweep's to zero.
+pub(crate) fn drain(g: &mut Ga10xGpu, deadline_ns: u64) -> u64 {
+    let pci = g.pci;
+    let s = &mut g.scrub;
+    if s.pb_cpu.is_null() {
+        return 0;
+    }
+    let last = s.ring.last_payload;
+    if s.state == ScrubState::Ready && !s.ring.completed(last) {
+        let start = ga10x_gsp::now_ns();
+        let us = deadline_ns.saturating_sub(start) / 1000;
+        let refused_or_done =
+            ga10x_gsp::poll_sleep(us, || poll(s, pci).is_none_or(|_| s.ring.completed(last)));
+        let ns = ga10x_gsp::now_ns().saturating_sub(start);
+        if refused_or_done && s.ring.completed(last) {
+            ga10x_gsp::note(
+                pci,
+                b"R620 scrubber: teardown waited for the pending memsets (submitted, completed, ns)\0",
+                last,
+                s.ring.last_done,
+                ns,
+                0,
+            );
+        } else {
+            ga10x_gsp::error(
+                pci,
+                b"R620 scrubber: teardown wait ended with memsets pending, the sweep zeroes their frames (submitted, completed, ns)\0",
+                last,
+                s.ring.last_done,
+                ns,
+                0,
+            );
+        }
+    }
+    progress(s, pci)
+}
+
 /// Whether the core's memory objects may use the scrubber of `gpu_id` at all: `r620_scrub_ce=2` and an R620 layer.
 fn client_layer(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     if mode() < 2 {
@@ -908,10 +956,14 @@ pub(crate) fn scrubber(gpu_id: u32) -> ScrubberState {
 
 /// `OsMemory::vidmem_scrub_submit` (`_scrubMemory` with ASYNC | PIPELINED, mem_scrub.c:1047-1093): a memset to 0 of
 /// the client video memory `[base, base + size)`, not waited for. Only a Ready scrubber takes one (INVALID_STATE
-/// otherwise, as PMA refuses while its scrubber is invalid, phys_mem_allocator.c:777-788); `size` at most one scrub
-/// item (`scrub_channel::ITEM_MAX_BYTES`), the range inside the client heap (`gsp_client::client_heap_range_ok`: the
-/// kernel-side area and GSP-RM's memory are never a target), else INVALID_ARGUMENT. Neither refusal sends anything or
-/// changes the scrubber; the caller invalidates it if it should (`memory::zero_grant` does on every failure).
+/// otherwise, as PMA refuses while its scrubber is invalid, phys_mem_allocator.c:777-788); the range inside the client
+/// heap (`gsp_client::client_heap_range_ok`: the kernel-side area and GSP-RM's memory are never a target), else
+/// INVALID_ARGUMENT. Neither refusal sends anything or changes the scrubber; the caller invalidates it if it should
+/// (`memory::zero_grant` and the scrub-on-free path do on every failure). The size is not capped at one copy-engine
+/// block: a grant's zero submits runs of at most `scrub_channel::ITEM_MAX_BYTES`, but a free is one item of the whole
+/// contiguous allocation, as stock frees it (`pmaFreePages(pageArray, 1, allocSize)`, video_mem.c:394-398, and
+/// `_scrubCombinePages` keeps that one page whole, mem_scrub.c:1096-1132); [`submit`] splits its memset into blocks of
+/// one payload, as `ceutilsMemset_IMPL` does (ce_utils.c:717-770).
 /// The range's granules are marked touched (`Ga10xMem::mark_client`): a client owns them next, the session's end
 /// sweeps them. A failed submit leaves the scrubber Invalid and says whether the copy engine may still write the range.
 /// `kind` (the grant's PTE kind) is only noted, once per session when it is neither GENERIC_MEMORY nor PITCH: the copy
@@ -933,7 +985,7 @@ pub(crate) fn client_submit(
         return Err(ScrubFailure::unsent(status::INVALID_STATE));
     }
     let heap = (g.mem.info.heap_base, g.mem.client_last);
-    if size > sc::ITEM_MAX_BYTES || !client::client_heap_range_ok(heap.0, heap.1, base, size) {
+    if !client::client_heap_range_ok(heap.0, heap.1, base, size) {
         return Err(ScrubFailure::unsent(status::INVALID_ARGUMENT));
     }
     g.mem.mark_client(base, size);
@@ -978,10 +1030,18 @@ pub(crate) fn client_submit(
     }
 }
 
-/// `OsMemory::vidmem_scrub_progress`: the payload last completed (0 without a built scrubber).
+/// `OsMemory::vidmem_scrub_progress`: the payload last completed (0 without a built scrubber). A timed memset (H13
+/// note) that completed without a wait for it (a scrub-on-free item, S12) is dropped, so the next one is timed.
 pub(crate) fn client_progress(gpu_id: u32) -> u64 {
     match client_layer(gpu_id) {
-        Some(g) if !g.scrub.pb_cpu.is_null() => progress(&mut g.scrub, g.pci),
+        Some(g) if !g.scrub.pb_cpu.is_null() => {
+            let done = progress(&mut g.scrub, g.pci);
+            let s = &mut g.scrub;
+            if s.timed != 0 && s.ring.completed(s.timed) {
+                s.timed = 0;
+            }
+            done
+        }
         _ => 0,
     }
 }
@@ -1005,19 +1065,36 @@ pub(crate) fn client_wait(gpu_id: u32, id: u64) -> Result<u64, NvStatus> {
         return Err(status::INVALID_ARGUMENT);
     }
     if g.scrub.state == ScrubState::Ready {
+        let (start, before) = (ga10x_gsp::now_ns(), g.scrub.ring.last_done);
         wait(g, id).map_err(status_of)?;
         let s = &mut g.scrub;
-        if s.timed != 0 && s.ring.completed(s.timed) {
+        if !s.queue_wait_noted && id.saturating_sub(before) > 1 {
+            s.queue_wait_noted = true;
+            // how long a wait across queued memsets takes (unknown H13; plan S12's fill-to-OOM check)
             ga10x_gsp::note(
                 g.pci,
-                b"R620 scrubber: first client memset of 64 MiB or more (bytes, ns from submit to its wait's return, payload)\0",
-                s.timed_bytes,
-                ga10x_gsp::now_ns().saturating_sub(s.timed_start),
-                s.timed,
-                0,
+                b"R620 scrubber: first client wait across queued memsets (payload, completed before, ns, submitted)\0",
+                id,
+                before,
+                ga10x_gsp::now_ns().saturating_sub(start),
+                s.ring.last_payload,
             );
+        }
+        // noted only for a wait for that memset itself: a scrub-on-free item (S12) is not waited for when it is
+        // submitted, so a later wait that covers it says nothing about its own time; the next one is timed instead
+        if s.timed != 0 && s.ring.completed(s.timed) {
+            if id == s.timed {
+                ga10x_gsp::note(
+                    g.pci,
+                    b"R620 scrubber: first client memset of 64 MiB or more (bytes, ns from submit to its wait's return, payload)\0",
+                    s.timed_bytes,
+                    ga10x_gsp::now_ns().saturating_sub(s.timed_start),
+                    s.timed,
+                    0,
+                );
+                s.timed_done = true;
+            }
             s.timed = 0;
-            s.timed_done = true;
         }
         return Ok(s.ring.last_done);
     }
