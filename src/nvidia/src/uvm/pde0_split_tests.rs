@@ -152,8 +152,12 @@ impl Pde0Entry for Model {
         self.low
     }
 
-    fn unmapped(&self, index: u16) -> bool {
-        self.unmapped[usize::from(index)]
+    fn unmapped(&self) -> [u64; 8] {
+        let mut set = [0u64; 8];
+        for (page, _) in self.unmapped.iter().enumerate().filter(|(_, u)| **u) {
+            set[page / 64] |= 1 << (page % 64);
+        }
+        set
     }
 
     fn unmapped_known(&self) -> bool {
