@@ -31,22 +31,45 @@ pub const fn faults_mode(param: u32) -> u32 {
 // ---- RM controls (ctrl2080internal.h) ----
 
 /// `NV2080_CTRL_CMD_INTERNAL_GMMU_GET_STATIC_INFO` (ctrl2080internal.h:1429), sent by CPU-RM on GSP-RM's internal
-/// client and subdevice at `kgmmuStateInitLocked` (`_kgmmuInitStaticInfo`, kern_gmmu.c:165-191).
+/// client and subdevice at `kgmmuStateInitLocked` (`_kgmmuInitStaticInfo`, kern_gmmu.c:165-191), once per GSP boot.
+///
+/// Not a pure read on the GPU side: its handler, `subdeviceCtrlCmdGmmuGetStaticInfo_IMPL` (kern_gmmu.c:3171-3197),
+/// calls `kgmmuSetAndGetDefaultFaultBufferSize_HAL` for the REPLAYABLE and the NON_REPLAYABLE buffer
+/// (kern_gmmu.c:3181-3186), and that HAL's AD102 body, `_TU102` (kern_gmmu_tu102.c:548-566; AD102 per
+/// g_kern_gmmu_nvoc.c:1363-1373), read-modify-writes `NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_BUFFER_SIZE(index)` with
+/// `_SET_DEFAULT_YES` (tu102 dev_vm.h:100, 107-109) and reads `_VAL` back. Physical RM makes the same call when it
+/// programs a buffer (`kgmmuEnableFaultBuffer`, kern_gmmu_gv100.c:1469). So GSP-RM writes the SIZE register of both
+/// buffers, including the non-replayable one it owns and runs. The open tree has only the kernel-RM side of that
+/// dispatch; that the closed GSP-RM 620.70.06 build runs the same `_TU102` body is inferred, not seen.
 pub const GMMU_GET_STATIC_INFO_CMD: u32 = 0x2080_0a59;
 /// `NV2080_CTRL_INTERNAL_GMMU_GET_STATIC_INFO_PARAMS` (ctrl2080internal.h:1433-1438): four `NvU32`.
 pub const GMMU_GET_STATIC_INFO_PARAMS: usize = 16;
 /// `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (ctrl2080internal.h:1480), CPU-RM's source of every interrupt
 /// vector (`intrInitInterruptTable_KERNEL`, intr.c:1089-1154).
 pub const INTR_GET_KERNEL_TABLE_CMD: u32 = 0x2080_0a5c;
-/// `NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_PARAMS` (ctrl2080internal.h:1493-1498): `tableLen`, 128 entries of 16
-/// bytes from offset 4, the 8-aligned subtree map, `disabledGinMessage`: 0x840 bytes.
-pub const INTR_GET_KERNEL_TABLE_PARAMS: usize = 0x840;
+/// `sizeof(NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_PARAMS)` of 620 (ctrl2080internal.h:1493-1498, the same lines in
+/// the 620.70.06 firmware's tree and in 620.73.04): `tableLen` at 0, `table[128]` of 16 bytes at 4 (ends at 0x804),
+/// padding to the 8-aligned `subtreeMap[NV2080_INTR_CATEGORY_ENUM_COUNT = 8]` of `NvU64` at 0x808 (ctrl2080mc.h:340-357),
+/// `disabledGinMessage` at 0x848, padding to the struct's 8-byte alignment: 0x850 bytes. Stock sends exactly
+/// `sizeof *pParams` (intr.c:1110-1118), and resserv refuses any other `paramsSize` with NV_ERR_INVALID_PARAM_STRUCT
+/// (rs_resource.c:134-142; the method's `paramSize` is that sizeof, g_subdevice_nvoc.c:6880-6881).
+///
+/// Not the 580 size: 580.178.04 has 7 categories and no `disabledGinMessage`, 0x840 (2112) bytes, which is what
+/// `crate::rmapi::control_table` (580) and the GA10x 580 boot's `ga10x_events::setup` use.
+pub const INTR_GET_KERNEL_TABLE_PARAMS: usize = 0x850;
 /// `NV2080_CTRL_INTERNAL_INTR_MAX_TABLE_SIZE` (ctrl2080internal.h:1482).
 pub const INTR_MAX_TABLE_SIZE: u32 = 128;
 /// `NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_ENTRY` (ctrl2080internal.h:1484-1489): `engineIdx` u16 at 0,
 /// `pmcIntrMask` at 4, `vectorStall` at 8, `vectorNonStall` at 12.
 pub const INTR_TABLE_ENTRY_BYTES: usize = 16;
-const INTR_TABLE_OFFSET: usize = 4;
+/// `table` of the parameters, after `tableLen`.
+pub const INTR_TABLE_OFFSET: usize = 4;
+/// `NV2080_INTR_CATEGORY_ENUM_COUNT` (ctrl2080mc.h:349) of 620: the entries of `subtreeMap`.
+pub const INTR_CATEGORY_ENUM_COUNT: usize = 8;
+/// `subtreeMap` of the parameters: 8-aligned `NV2080_INTR_CATEGORY_SUBTREE_MAP` (one `NvU64`, ctrl2080mc.h:354-357).
+pub const INTR_SUBTREE_MAP_OFFSET: usize = 0x808;
+/// `disabledGinMessage` of the parameters (ctrl2080internal.h:1497); not read by the probe.
+pub const INTR_DISABLED_GIN_MESSAGE_OFFSET: usize = 0x848;
 /// `NV2080_CTRL_CMD_INTERNAL_GMMU_REGISTER_FAULT_BUFFER` (ctrl2080internal.h:1831), step S3b.
 pub const GMMU_REGISTER_FAULT_BUFFER_CMD: u32 = 0x2080_0a9b;
 /// `NV2080_CTRL_INTERNAL_GMMU_REGISTER_FAULT_BUFFER_PARAMS` (ctrl2080internal.h:1836-1841): `hClient`, `hObject`,
@@ -329,7 +352,8 @@ impl RegSnapshot {
     }
 }
 
-/// Everything the S3a probe learned. Nothing is registered and nothing is written.
+/// Everything the S3a probe learned. Nothing is registered and the CPU writes no register; GSP-RM's handler of
+/// [`GMMU_GET_STATIC_INFO_CMD`] does write both fault buffers' SIZE registers (see there).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbeReport {
     pub static_info: Answer<GmmuStaticInfo>,
@@ -354,12 +378,16 @@ impl ProbeReport {
     }
 }
 
-/// The S3a probe (plan stage S3 mode 1), read-only: [`GMMU_GET_STATIC_INFO_CMD`] (the replayable buffer size, U3) and
+/// The S3a probe (plan stage S3 mode 1): [`GMMU_GET_STATIC_INFO_CMD`] (the replayable buffer size, U3) and
 /// [`INTR_GET_KERNEL_TABLE_CMD`] (the replayable vector, U11) on GSP-RM's internal client and subdevice, in that
 /// order, then reads of the replayable buffer's GET(1), PUT(1) and PAGE_FAULT_CTRL and, when the vector names a leaf,
-/// of its CPU_INTR_LEAF and CPU_INTR_LEAF_EN_SET (U5, U11), in that order. `table` is the caller's buffer for the
-/// interrupt table (0x840 bytes, too big for a kernel stack frame); it is zeroed before the control. A failed control
-/// does not stop the register reads, which need nothing from it but the leaf.
+/// of its CPU_INTR_LEAF and CPU_INTR_LEAF_EN_SET (U5, U11), in that order. The CPU only reads registers and
+/// registers nothing, but the first control is not read-only on the GPU: GSP-RM answers it with the `_SET_DEFAULT`
+/// read-modify-write of both fault buffers' `MMU_FAULT_BUFFER_SIZE` registers (kern_gmmu.c:3181-3186,
+/// kern_gmmu_tu102.c:548-566), the write stock CPU-RM triggers once per GSP boot (kern_gmmu.c:165-191); the probe
+/// triggers it once per R620 session, at the first UVM_REGISTER_GPU. `table` is the caller's buffer for the interrupt
+/// table ([`INTR_GET_KERNEL_TABLE_PARAMS`], 0x850 bytes, too big for a kernel stack frame); it is zeroed before the
+/// control. A failed control does not stop the register reads, which need nothing from it but the leaf.
 pub fn probe(io: &mut impl ProbeIo, table: &mut [u8]) -> ProbeReport {
     let mut si = [0u8; GMMU_GET_STATIC_INFO_PARAMS];
     let static_info = match io.internal_control(GMMU_GET_STATIC_INFO_CMD, &mut si) {

@@ -122,14 +122,17 @@ u32 nv_rs_uvm_r620_kchan_hang(void)
 
 /* The R620 GPU's replayable MMU fault buffer (managed plan S3, src/nvidia/kernel/uvm_r620.rs), read by Rust through
  * nv_rs_uvm_r620_faults(): 0 (default) never touches anything of it, so the module behaves as without it; 1 probes it
- * at the session's first UVM_REGISTER_GPU of the R620 GPU, read-only (GMMU_GET_STATIC_INFO and the kernel interrupt
- * table on GSP-RM's internal client, the VF GET/PUT/PAGE_FAULT_CTRL and replayable leaf registers), and notes the
- * instance fields of every retained channel; nothing is registered. 2 (step S3b: register the buffer, poll it,
- * cancel-only) probes as 1 does in this build. Any other value counts as 0. */
+ * at the session's first UVM_REGISTER_GPU of the R620 GPU (GMMU_GET_STATIC_INFO and the kernel interrupt table on
+ * GSP-RM's internal client, then CPU reads of the VF GET/PUT/PAGE_FAULT_CTRL and replayable leaf registers), and notes
+ * the instance fields of every retained channel; nothing is registered and the CPU writes no register. Not read-only
+ * on the GPU: GSP-RM answers GMMU_GET_STATIC_INFO with the _SET_DEFAULT read-modify-write of both fault buffers'
+ * MMU_FAULT_BUFFER_SIZE registers (kern_gmmu.c:3181-3186, kern_gmmu_tu102.c:548-566), the write stock CPU-RM triggers
+ * once per GSP boot (kern_gmmu.c:165-191); here once per R620 session, at the first UVM_REGISTER_GPU. 2 (step S3b:
+ * register the buffer, poll it, cancel-only) probes as 1 does in this build. Any other value counts as 0. */
 static unsigned int uvm_r620_faults;
 module_param(uvm_r620_faults, uint, 0444);
 MODULE_PARM_DESC(uvm_r620_faults,
-                 "R620 replayable fault buffer: 0 never (default), 1 read-only probe, 2 register + cancel-only (S3b)");
+                 "R620 replayable fault buffer: 0 never (default), 1 probe, 2 register + cancel-only (S3b)");
 
 u32 nv_rs_uvm_r620_faults(void);
 u32 nv_rs_uvm_r620_faults(void)

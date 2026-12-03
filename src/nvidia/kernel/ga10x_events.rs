@@ -213,7 +213,9 @@ static GA10X_OPS: IrqCallbacks = IrqCallbacks {
 };
 
 /// At boot: GSP-RM's kernel interrupt table (`NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` 0x20800a5c, 0x840
-/// bytes: tableLen, table[128] of { u16 engineIdx; u32 pmcIntrMask, vectorStall, vectorNonStall }), the GR0
+/// bytes: tableLen, table[128] of { u16 engineIdx; u32 pmcIntrMask, vectorStall, vectorNonStall }; 580's sizeof,
+/// this runs only in the GSP-RM 580 boot, `Ga10xGpu::boot_rm`, never in the R620 session, whose GSP-RM 620 takes
+/// only 620's 0x850, `nv_rs_core::uvm::r620_faults::INTR_GET_KERNEL_TABLE_PARAMS`), the GR0
 /// (`MC_ENGINE_IDX_GR0` 84) and CE0..9 (15..24) non-stall vectors, then one MSI vector with our handler, nothing
 /// enabled until the first event is registered ([`arm`]).
 #[inline(never)]

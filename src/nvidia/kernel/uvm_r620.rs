@@ -1,18 +1,23 @@
 //! The R620 GPU's replayable MMU fault buffer, managed plan stage S3 (`nvdriver-work/notes/managed-plan.json`), behind
 //! the module parameter `uvm_r620_faults` (uvm_node.c, default 0: nothing here runs, the module behaves as without it).
-//! Step S3a, mode 1: a read-only probe at the session's first UVM_REGISTER_GPU of the R620 GPU
-//! ([`gpu_retained`]), and klog notes of the instance fields every retained channel reports ([`channel_retained`]).
-//! Nothing is registered and nothing is written. Mode 2 (register the buffer, poll it and service it cancel-only) is
-//! step S3b; in this build it probes as mode 1 does.
+//! Step S3a, mode 1: a probe at the session's first UVM_REGISTER_GPU of the R620 GPU ([`gpu_retained`]), and klog
+//! notes of the instance fields every retained channel reports ([`channel_retained`]). Nothing is registered and the
+//! CPU writes no register. Mode 2 (register the buffer, poll it and service it cancel-only) is step S3b; in this build
+//! it probes as mode 1 does.
 //!
 //! The probe (`nv_rs_core::uvm::r620_faults::probe`) sends what stock CPU-RM sends on GSP-RM's internal client and
 //! subdevice before a replayable buffer exists: `NV2080_CTRL_CMD_INTERNAL_GMMU_GET_STATIC_INFO` (kern_gmmu.c:165-191;
-//! the replayable buffer's size, unknown U3) and `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (intr.c:1089-1154;
-//! the replayable fault engine's interrupt vector, U11). Then it reads the VF registers stock CPU-RM hands to UVM for
-//! the replayable buffer (`kgmmuGetFaultRegisterMappings_TU102`, kern_gmmu_tu102.c:188-232, AD102's mapping per
-//! g_kern_gmmu_nvoc.c:721-733): GET(1) 0xB83028, PUT(1) 0xB8302C, PAGE_FAULT_CTRL 0xB83070, and the leaf register and
-//! its enable of that vector (tu102 dev_vm.h:54-113), with the lock-free BAR0 helper the S3b poller will use (U5).
-//! The GV100 PFB PRI fault registers (0x100e2c..) are never touched.
+//! the replayable buffer's size, unknown U3) and `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (intr.c:1089-1154,
+//! 0x850 bytes, the 620 sizeof; the replayable fault engine's interrupt vector, U11). The first is not read-only on
+//! the GPU: GSP-RM's handler (kern_gmmu.c:3171-3197) does the `_SET_DEFAULT` read-modify-write of both fault buffers'
+//! `MMU_FAULT_BUFFER_SIZE` registers (kern_gmmu.c:3181-3186, kern_gmmu_tu102.c:548-566), the non-replayable buffer
+//! GSP-RM owns and runs included. Stock CPU-RM triggers the same write once per GSP boot (kern_gmmu.c:165-191); R620
+//! bring-up never sends this control, so here it happens once per R620 session, at the first UVM_REGISTER_GPU, with
+//! the scrubber's and the UVM channel's CE channels already running. Then it reads the VF registers stock CPU-RM
+//! hands to UVM for the replayable buffer (`kgmmuGetFaultRegisterMappings_TU102`, kern_gmmu_tu102.c:188-232, AD102's
+//! mapping per g_kern_gmmu_nvoc.c:721-733): GET(1) 0xB83028, PUT(1) 0xB8302C, PAGE_FAULT_CTRL 0xB83070, and the leaf
+//! register and its enable of that vector (tu102 dev_vm.h:54-113), with the lock-free BAR0 helper the S3b poller will
+//! use (U5). The GV100 PFB PRI fault registers (0x100e2c..) are never touched.
 //!
 //! Locks: [`gpu_retained`] runs in `KernelUvmBackend::retain_gpu` (UVM_REGISTER_GPU) with the RM API node's lock and
 //! `nv_rs_uvm_lock` held, after the UVM kernel channel's hook; its two controls go through the R620 runtime worker as
@@ -92,7 +97,7 @@ fn probe(g: &mut Ga10xGpu, m: u32) {
     let (start, pci) = (ga10x_gsp::now_ns(), g.pci);
     ga10x_gsp::note(
         pci,
-        b"R620 faults: probe at the session's first UVM registration, read-only, nothing is registered (mode, 0, 0, 0)\0",
+        b"R620 faults: probe at the session's first UVM registration, no CPU register write, nothing is registered (mode, 0, 0, 0)\0",
         u64::from(m),
         0,
         0,
@@ -108,7 +113,7 @@ fn probe(g: &mut Ga10xGpu, m: u32) {
             0,
         );
     }
-    // the interrupt table's 0x840 bytes do not belong on the kernel stack
+    // the interrupt table's 0x850 bytes (620's sizeof) do not belong on the kernel stack
     let mut table = crate::ga10x_mem::params(rf::INTR_GET_KERNEL_TABLE_PARAMS).ok();
     let report = {
         let mut empty = [0u8; 0];

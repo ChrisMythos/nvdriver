@@ -21,37 +21,76 @@ fn the_parameter_accepts_0_to_2_and_reads_anything_else_as_0() {
     }
 }
 
-/// The RM API control table (the original's exported methods) knows the four internal controls with the sizes the
-/// 620.73.04 headers give them (ctrl2080internal.h:1433-1438, 1493-1498, 1836-1841, 1851).
+fn control_table_580_size(id: u32) -> Option<usize> {
+    crate::rmapi::control_table::METHODS
+        .iter()
+        .find(|m| m.id == id)
+        .map(|m| m.param_size as usize)
+}
+
+/// The RM API control table is 580.178.04's (control_table.rs header). For GMMU_GET_STATIC_INFO, REGISTER and
+/// UNREGISTER_FAULT_BUFFER its sizes are 620's too: 16 / 2064 / 0 (ctrl2080internal.h:1433-1438, 1836-1841, 1851;
+/// the 620 method table's `paramSize`, g_subdevice_nvoc.c:6850-6851, 7750-7751, 7765-7766). INTR_GET_KERNEL_TABLE is
+/// not checked against it: its 580 size is not 620's (next test).
 #[test]
-fn control_table_entries_have_the_header_sizes() {
-    let size = |id: u32| {
-        crate::rmapi::control_table::METHODS
-            .iter()
-            .find(|m| m.id == id)
-            .map(|m| m.param_size as usize)
-    };
+fn control_table_580_entries_match_620_where_the_headers_agree() {
     assert_eq!(
-        size(GMMU_GET_STATIC_INFO_CMD),
+        control_table_580_size(GMMU_GET_STATIC_INFO_CMD),
         Some(GMMU_GET_STATIC_INFO_PARAMS)
     );
+    assert_eq!(GMMU_GET_STATIC_INFO_PARAMS, 16);
     assert_eq!(
-        size(INTR_GET_KERNEL_TABLE_CMD),
-        Some(INTR_GET_KERNEL_TABLE_PARAMS)
-    );
-    assert_eq!(
-        size(GMMU_REGISTER_FAULT_BUFFER_CMD),
+        control_table_580_size(GMMU_REGISTER_FAULT_BUFFER_CMD),
         Some(GMMU_REGISTER_FAULT_BUFFER_PARAMS)
     );
-    assert_eq!(size(GMMU_UNREGISTER_FAULT_BUFFER_CMD), Some(0));
+    assert_eq!(
+        control_table_580_size(GMMU_UNREGISTER_FAULT_BUFFER_CMD),
+        Some(0)
+    );
     // hClient, hObject, faultBufferSize, 4 bytes of alignment, 256 NvU64
     assert_eq!(
         GMMU_REGISTER_FAULT_BUFFER_PARAMS,
         16 + 8 * FAULT_BUFFER_MAX_PAGES as usize
     );
-    // tableLen + 128 entries, the 8-aligned subtree map and disabledGinMessage
-    assert_eq!(INTR_GET_KERNEL_TABLE_PARAMS, 0x840);
-    const { assert!(INTR_GET_KERNEL_TABLE_PARAMS >= 4 + 128 * INTR_TABLE_ENTRY_BYTES) };
+    assert_eq!(GMMU_REGISTER_FAULT_BUFFER_PARAMS, 2064);
+}
+
+/// `NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_PARAMS` laid out by C's rules from the 620 headers (620.70.06 and
+/// 620.73.04 alike): `tableLen` NvU32 at 0; `table[NV2080_CTRL_INTERNAL_INTR_MAX_TABLE_SIZE = 128]` of 16-byte,
+/// 4-aligned entries at 4 (ctrl2080internal.h:1482-1489); `subtreeMap[NV2080_INTR_CATEGORY_ENUM_COUNT = 8]`, each an
+/// 8-aligned NvU64, `NV_DECLARE_ALIGNED(.., 8)` (ctrl2080internal.h:1496, ctrl2080mc.h:340-357); `disabledGinMessage`
+/// NvU32 (ctrl2080internal.h:1497); the struct padded to its 8-byte alignment. GSP-RM takes nothing but that sizeof
+/// (rs_resource.c:134-142, g_subdevice_nvoc.c:6880-6881), which stock sends (intr.c:1110-1118). 580.178.04's table
+/// (the RM API control table) says 2112 = 0x840: 7 categories and no `disabledGinMessage`, the size GSP-RM 620 refuses.
+#[test]
+fn the_kernel_interrupt_table_has_the_620_layout() {
+    const fn align_up(v: usize, a: usize) -> usize {
+        v.div_ceil(a) * a
+    }
+    let table_end = INTR_TABLE_OFFSET + INTR_MAX_TABLE_SIZE as usize * INTR_TABLE_ENTRY_BYTES;
+    assert_eq!((INTR_TABLE_OFFSET, table_end), (4, 0x804));
+    let subtree_map = align_up(table_end, 8);
+    assert_eq!(subtree_map, INTR_SUBTREE_MAP_OFFSET);
+    assert_eq!(INTR_SUBTREE_MAP_OFFSET, 0x808);
+    assert_eq!(INTR_CATEGORY_ENUM_COUNT, 8);
+    let gin = subtree_map + 8 * INTR_CATEGORY_ENUM_COUNT;
+    assert_eq!(gin, INTR_DISABLED_GIN_MESSAGE_OFFSET);
+    assert_eq!(INTR_DISABLED_GIN_MESSAGE_OFFSET, 0x848);
+    assert_eq!(align_up(gin + 4, 8), INTR_GET_KERNEL_TABLE_PARAMS);
+    assert_eq!(INTR_GET_KERNEL_TABLE_PARAMS, 0x850);
+    // the 580 size: one category fewer, no disabledGinMessage
+    assert_eq!(
+        control_table_580_size(INTR_GET_KERNEL_TABLE_CMD),
+        Some(subtree_map + 8 * (INTR_CATEGORY_ENUM_COUNT - 1))
+    );
+    assert_eq!(
+        control_table_580_size(INTR_GET_KERNEL_TABLE_CMD),
+        Some(0x840)
+    );
+    assert_ne!(
+        control_table_580_size(INTR_GET_KERNEL_TABLE_CMD),
+        Some(INTR_GET_KERNEL_TABLE_PARAMS)
+    );
 }
 
 // ---- static info ----
@@ -158,7 +197,12 @@ fn the_interrupt_table_gives_the_first_entry_of_the_engine() {
     let t = table(&[], 129);
     assert_eq!(intr_table_entry(&t, 59), Err(TableError::OutOfRange(129)));
     let t = table(&[], 0);
-    assert_eq!(intr_table_entry(&t[..0x83f], 59), Err(TableError::Short));
+    assert_eq!(
+        intr_table_entry(&t[..INTR_GET_KERNEL_TABLE_PARAMS - 1], 59),
+        Err(TableError::Short)
+    );
+    // the 580-sized table (0x840) is short for 620
+    assert_eq!(intr_table_entry(&t[..0x840], 59), Err(TableError::Short));
 }
 
 // ---- the VF registers ----
@@ -255,7 +299,7 @@ fn the_probe_asks_static_info_then_the_table_then_reads_the_registers() {
         io.ops,
         vec![
             Op::Control(GMMU_GET_STATIC_INFO_CMD, 16),
-            Op::Control(INTR_GET_KERNEL_TABLE_CMD, 0x840),
+            Op::Control(INTR_GET_KERNEL_TABLE_CMD, 0x850),
             Op::Read(0x00b8_3028),
             Op::Read(0x00b8_302c),
             Op::Read(0x00b8_3070),
@@ -279,7 +323,7 @@ fn the_probe_asks_static_info_then_the_table_then_reads_the_registers() {
     assert_eq!(r.leaf_bits(), Some((true, false)));
 }
 
-/// A refused control is reported and the read-only register reads still run; without a vector no leaf is read.
+/// A refused control is reported and the register reads still run; without a vector no leaf is read.
 #[test]
 fn the_probe_reports_refusals_and_still_reads_get_put() {
     let mut io = ScriptIo {
@@ -335,8 +379,8 @@ fn the_probe_reports_refusals_and_still_reads_get_put() {
 }
 
 /// The probe's two controls on the wire, through the fake GSP-RM's R620 queues: GSP_RM_CONTROL on GSP-RM's internal
-/// client and subdevice (kern_gmmu.c:179-182, intr.c:1112-1117), the commands and parameter sizes of the headers,
-/// parameters zeroed, header status 0, in this order and nothing else.
+/// client and subdevice (kern_gmmu.c:179-182, intr.c:1112-1117), the commands and the 620 headers' parameter sizes
+/// (16 and 0x850), parameters zeroed, header status 0, in this order and nothing else.
 #[test]
 fn the_probe_controls_on_the_wire() {
     const INTERNAL_CLIENT: u32 = 0xc1d0_0000;
@@ -386,10 +430,8 @@ fn the_probe_controls_on_the_wire() {
     gsp.assert_balanced();
     let sent = gsp.requests();
     assert_eq!(sent.len(), 2);
-    for (req, (cmd, len)) in sent.iter().zip([
-        (GMMU_GET_STATIC_INFO_CMD, GMMU_GET_STATIC_INFO_PARAMS),
-        (INTR_GET_KERNEL_TABLE_CMD, INTR_GET_KERNEL_TABLE_PARAMS),
-    ]) {
+    // the 620 sizes: params_size must equal the method's sizeof or GSP-RM refuses it (rs_resource.c:134-142)
+    for (req, (cmd, len)) in sent.iter().zip([(0x2080_0a59, 16), (0x2080_0a5c, 0x850)]) {
         assert_eq!(req.function, func::GSP_RM_CONTROL);
         let p = &req.payload;
         let w = |o: usize| u32::from_le_bytes(p[o..o + 4].try_into().unwrap());

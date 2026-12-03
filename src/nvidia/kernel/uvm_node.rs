@@ -1147,7 +1147,8 @@ impl Backend for KernelUvmBackend {
             }
         }
         // the R620 GPU's replayable fault buffer (`uvm_r620_faults` >= 1, managed plan S3a): the session's first
-        // registration probes it, read-only; 0 (the default) never gets here
+        // registration probes it (no CPU register write; GSP-RM's GMMU_GET_STATIC_INFO handler writes the fault
+        // buffers' SIZE registers, `uvm_r620`); 0 (the default) never gets here
         #[cfg(not(nv_rs_edu_guest))]
         if crate::uvm_r620::mode() != 0 {
             if let Some(gpu_id) = unsafe { rmapi_node::gpu_id_of_minor(minor) } {
