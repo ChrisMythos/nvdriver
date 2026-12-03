@@ -1,7 +1,7 @@
 //! The R620 session's VRAM scrubber (VRAM scrub Stage 2, `nvdriver-work/notes/scrub-plan.json` S9-S13): a copy-engine
 //! channel of the kernel side's own that zeroes freed client video memory, as stock's PMA scrubber does through its
 //! CeUtils channel (mem_scrub.c, ce_utils.c, channel_utils.c). It is built only behind the module parameter
-//! `r620_scrub_ce` (rmapi_node.c; default 0: never); until it is Ready, Stage 1's zero on allocation is the only scrub,
+//! `r620_scrub_ce` (rmapi_node.c; default 2, 0: never); until it is Ready, Stage 1's zero on allocation is the only scrub,
 //! and it stays the scrub whenever the scrubber is not Ready.
 //!
 //! S10 builds it at the session's first device open and self-tests it on a kernel-side page ([`device_opened`]). S11

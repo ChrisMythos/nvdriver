@@ -79,9 +79,9 @@ void nv_rs_rmapi_node_unlock(void);
  * GV100 fault ring): one order-9 chunk per 2 MiB block (order 0 at the edges and when that fails), one DMA mapping per
  * chunk, block-level GPU PTEs (2 MiB where a block is full and its chunk 2 MiB-aligned), CPU pages inserted on fault,
  * VMA splits/fork/mremap tracked as stock does (uvm.c:345-576), a per-file address_space (uvm.c:145-180). */
-static unsigned int uvm_managed;
+static unsigned int uvm_managed = 1;
 module_param(uvm_managed, uint, 0444);
-MODULE_PARM_DESC(uvm_managed, "Managed memory mode: 0 eager 4 KiB (default), 1 block chunks + CPU fault insert (R620)");
+MODULE_PARM_DESC(uvm_managed, "Managed memory mode: 0 eager 4 KiB, 1 block chunks + CPU fault insert (R620; default)");
 /* uvm_managed=1: write a 2 MiB sysmem PTE for a full block whose chunk is 2 MiB contiguous and aligned (1, default) or
  * 4 KiB PTEs only (0, the fallback if 2 MiB SYS_COH PTEs misbehave on the GPU). */
 static unsigned int uvm_managed_sys2m = 1;

@@ -4,7 +4,7 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
-## 0-managed. Managed memory (`cudaMallocManaged`) on the R620 path: plan stages S0 and S1 on hardware (runs 035-038, RTX 4090); `uvm_managed` default still 0 (branch `managed-s1` from `night-int` 25eaec8, integrated in `night2-int`)
+## 0-managed. Managed memory (`cudaMallocManaged`) on the R620 path: plan stages S0 and S1 on hardware (runs 035-041, RTX 4090); `uvm_managed` default 1 since 2026-12-03 (branch `managed-s1` from `night-int` 25eaec8, integrated in `night2-int`)
 
 Hardware results (`[R]`, RTX 4090, 620.73.04 userspace; run dirs in `nvdriver-work/runs/`; every run `CYCLE_DONE clean`,
 stock reloaded and its tests passed after):
@@ -22,13 +22,13 @@ stock reloaded and its tests passed after):
   GR, ChID 8 three times, then 9) fall one each inside those 4 subtests (04:22:53.33/.50/.82 and 04:22:59.52 against
   the subtests' durations): the GPU still accesses the part of a range that mode 0 unmapped as a whole.
 - 039-041 (`night2-int` 7ad43d4, mode 1 with the scrubber): see 0-scrub Stage 2; all managed tests pass, 0 RC.
-- Recommendation: make `uvm_managed=1` the default (pending the user's decision).
+- Default switched to `uvm_managed=1` on 2026-12-03 (the user delegated the decision); 0 keeps the eager 4 KiB path.
 
 Plan: `nvdriver-work/notes/managed-plan.json` (design journal `managed-design-journal.json`). Today's managed path
 (`uvm_managed=0`) allocates, CPU-maps and GPU-maps every 4 KiB page at mmap (about 61 ms for 256 MiB, the plan's
-baseline). S0 adds the evidence programs and pure oracles, S1 the `uvm_managed=1` path and the hazard fixes. **Nothing
-of S0 or S1 has run on hardware; every hardware item below is pending.** The default stays `uvm_managed=0` until two
-clean harness runs.
+baseline). S0 adds the evidence programs and pure oracles, S1 the `uvm_managed=1` path and the hazard fixes. The text
+below was written before the hardware runs; their results are in the list above. The default is `uvm_managed=1` since
+2026-12-03.
 
 Parameters (`kernel-open/nvidia/uvm_node.c`, 0444): `uvm_managed=0|1` (other values fail the load), and
 `uvm_managed_sys2m=1|0` (with mode 1: 2 MiB sysmem PTEs for full 2 MiB-aligned chunks, or 4 KiB only).
@@ -104,7 +104,7 @@ line (the test's 5 s limit per kill); no `R620 RC` line; no `stop channel:` line
 no answer` with errno -5 when the R620 runtime's 10 s reply deadline, `gsp_bringup.rs:2533`, passed: that transport
 logs nothing itself). If a preempt still RCs with bImmediate=0, the cause is on the GSP side, not the payload.
 
-## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 accepted on hardware in run 034, default on; Stage 2 S8-S13 accepted on hardware in runs 039-041 behind `r620_scrub_ce` (default 0); branches `scrub-s1`, `scrub-s1b`, `scrub-s2`, integrated in `night2-int`)
+## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 accepted on hardware in run 034, default on; Stage 2 S8-S13 accepted on hardware in runs 039-041 with `r620_scrub_ce=2` the default since 2026-12-03; branches `scrub-s1`, `scrub-s1b`, `scrub-s2`, integrated in `night2-int`)
 
 Stage 2 hardware results (`[R]`, RTX 4090, `night2-int` 7ad43d4, `uvm_managed=1`, `PANIC_ON_OOPS=0`; every run
 `CYCLE_DONE clean`, stock reloaded and its tests passed after):
@@ -128,8 +128,8 @@ Stage 2 hardware results (`[R]`, RTX 4090, `night2-int` 7ad43d4, `uvm_managed=1`
   scrubber's ns notes are jiffy-granular (`nv_rs_clock_monotonic_ns` is jiffies, as stock's
   `os_get_monotonic_time_ns`), so values below 1 ms read 0. Not run: nvidia-smi used-memory check, `replay_live`
   (no 4090 stock recording).
-- Recommendation: make `r620_scrub_ce=2` the default after the user's decision; it is faster than Stage 1 and than stock
-  on every measured path.
+- Default switched to `r620_scrub_ce=2` on 2026-12-03 (the user delegated the decision); it is faster than Stage 1
+  and than stock on every measured path. 0 keeps Stage 1's zero on allocation only.
 
 Found in run 030 (`[R]`, RTX 4090): a new process reads the previous process's VRAM on nvidia_rs (268,435,456
 marker words visible to `vram_leak read`); stock 620.73.04 shows 0. Stock scrubs on free: PMA reports every frame

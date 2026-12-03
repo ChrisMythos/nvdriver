@@ -44,9 +44,9 @@ Run 030 (RTX 4090, replacement driver on hardware) showed that a new process cou
 | **GPU without a BAR1 window (no resizable BAR)** | Scrubs with the copy engine | Every `0x40` allocation is refused until Stage 2 (fail closed) | Offline only |
 | **GA10x on GSP-RM 580** | — | Same missing scrub; out of scope for this fix | Not addressed |
 
-### Stage 2: copy-engine scrub-on-free (`r620_scrub_ce`, default 0)
+### Stage 2: copy-engine scrub-on-free (`r620_scrub_ce`, default 2 since 2026-12-03)
 
-Stage 2 (`nvdriver-work/notes/scrub-plan.json` steps S8-S13, branches `scrub-s2*`) moves the scrub to stock's mechanism: a kernel-owned CeUtils copy-engine channel scrubs frames when they are freed. Everything in it that touches the GPU stays behind the module parameter `r620_scrub_ce`. 0 (the default) never builds the scrubber, and the module behaves as Stage 1. 1 builds it and runs its self-test and a 5000-memset loop on a kernel-side page only. 2 uses it for the zero of client grants and for scrub-on-free. It passed on hardware in runs 039 (`=1`), 040 and 041 (`=2`) on an RTX 4090; the default stays 0 until the user decides (see `HANDOFF.md`, section 0-scrub, S10-S13). Deviations are labelled as in `HANDOFF.md` S13(d).
+Stage 2 (`nvdriver-work/notes/scrub-plan.json` steps S8-S13, branches `scrub-s2*`) moves the scrub to stock's mechanism: a kernel-owned CeUtils copy-engine channel scrubs frames when they are freed. Everything in it that touches the GPU stays behind the module parameter `r620_scrub_ce`. 0 (the default) never builds the scrubber, and the module behaves as Stage 1. 1 builds it and runs its self-test and a 5000-memset loop on a kernel-side page only. 2 uses it for the zero of client grants and for scrub-on-free. It passed on hardware in runs 039 (`=1`), 040 and 041 (`=2`) on an RTX 4090; the default is 2 since 2026-12-03 (the user's decision) (see `HANDOFF.md`, section 0-scrub, S10-S13). Deviations are labelled as in `HANDOFF.md` S13(d).
 
 | Aspect | Stock 620.73.04 | `nvidia_rs.ko` Stage 2 (`r620_scrub_ce=2`) | Verification |
 |---|---|---|---|
@@ -59,13 +59,13 @@ Stage 2 (`nvdriver-work/notes/scrub-plan.json` steps S8-S13, branches `scrub-s2*
 | **Frames not known to be zero** | None (everything is scrubbed on free; no boot scrub without ECC, `mem_mgr.c:3638-3647`) | **Deviation (g):** a dirty set (the whole heap at session start, frees while the scrubber is not usable); its frames are zeroed synchronously at their next grant; no background drain yet | Offline |
 | **Channel buffer** | PCI uncached pages mapped SYS_COH (`mem_utils_gm107.c:141-147, 452-455`) | The same (the plan's SYS_NONCOH mapping with a SYS_COH fallback, deviation (h), was dropped in the S10 review) | Offline; hardware runs 039-041 (SYS_COH + VOL, uncached conversion took) |
 | **Session end** | Waits for pending scrubs (`mem_scrub.c:273-293`, `ce_utils.c:431-432`), frees the scrubber's client through CPU-RM (`ce_utils.c:427, 487-488`) before GSP-RM's unload (`gpu.c:4298-4302`): one FREE RPC per object as the tree is destroyed (e.g. `kernel_channel.c:1303`, `alloc_free.c:1003`), FREE(hClient, NULL, hClient) last (`device.c:322`) | The wait takes at most half of a 4 s budget and only for a Ready scrubber, then a sweep zeroes the touched frames not seen scrubbed; only the last FREE (the client) is sent, before GSP-RM's unload, its reply awaited at most 1 s, a failure only logged, every GSP-RM message ahead of the reply logged | Offline; hardware runs 039-041 (no memset pending at unload, client free status 0, sweep error 0, 23 GiB skipped as scrubbed on free) |
-| **Default** | Scrub on free enabled | `r620_scrub_ce=0`: Stage 1 only | — |
+| **Default** | Scrub on free enabled | `r620_scrub_ce=2` (default since 2026-12-03): scrub on free; 0 keeps Stage 1 only | Hardware runs 039-041 |
 
 ---
 
 ## Managed Memory (`cudaMallocManaged`) on the R620 Ada Path (RTX 4090): Status
 
-Plan: `nvdriver-work/notes/managed-plan.json` (stages S0-S7). Stages S0 (evidence programs, pure oracles) and S1 (`uvm_managed=1`) are written on branch `managed-s1` (integrated in `night2-int`) and ran on hardware in runs 035-041 (RTX 4090). Mode 1 passed every run since `a50be38`; the default stays `uvm_managed=0` until the user decides. Stock citations are to open-gpu-kernel-modules 620.73.04 `kernel-open/nvidia-uvm`.
+Plan: `nvdriver-work/notes/managed-plan.json` (stages S0-S7). Stages S0 (evidence programs, pure oracles) and S1 (`uvm_managed=1`) are written on branch `managed-s1` (integrated in `night2-int`) and ran on hardware in runs 035-041 (RTX 4090). Mode 1 passed every run since `a50be38`; the default is `uvm_managed=1` since 2026-12-03 (the user's decision). Stock citations are to open-gpu-kernel-modules 620.73.04 `kernel-open/nvidia-uvm`.
 
 | Aspect | Stock 620.73.04 | `nvidia_rs.ko` | Verification |
 |---|---|---|---|
