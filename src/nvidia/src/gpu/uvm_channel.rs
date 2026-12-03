@@ -651,6 +651,114 @@ impl Checksum {
     }
 }
 
+// ---- the managed path's TLB invalidates (`uvm_r620_kchan=2`, managed plan S2 step C) ----
+
+/// `uvm_r620_kchan=2`: the managed path's TLB invalidates of the R620 GPU's page trees are pushed MEM_OPs on the
+/// channel ([`invalidate_route`]).
+pub const KCHAN_MODE_INVALIDATES: u32 = 2;
+
+/// Where a managed-path TLB invalidate of one GPU page tree goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidateRoute {
+    /// A MEM_OP pushed on the UVM channel and waited for, as stock UVM invalidates a GPU VA space's page tree from
+    /// its MEMOPS channel (`uvm_tlb_batch_end` -> `tlb_invalidate_all`, uvm_tlb_batch.c:80-108); the worker's
+    /// invalidate only when the push does not complete ([`route_invalidate`]).
+    Push,
+    /// The path the module had before: on the R620 GPU the VF MMU invalidate of every PDB on its runtime worker
+    /// (`MemOp::TlbInvalidate` through the RM request slot), on another GPU its own invalidate.
+    Worker,
+}
+
+/// The route of a managed-path invalidate: pushed only with `uvm_r620_kchan=2` (`kchan_mode`) and a page tree of the
+/// R620 GPU (the channel exists on no other); every other mode and GPU keeps the worker's path unchanged.
+pub const fn invalidate_route(kchan_param: u32, r620_tree: bool) -> InvalidateRoute {
+    if kchan_mode(kchan_param) == KCHAN_MODE_INVALIDATES && r620_tree {
+        InvalidateRoute::Push
+    } else {
+        InvalidateRoute::Worker
+    }
+}
+
+/// The membar of a managed-path invalidate after page-table changes of kind `update`, as stock picks it for a VA
+/// block's PTE changes (`block_pte_op_membar`, uvm_va_block.c:6549-6559): a permission upgrade (MAP) none; a
+/// revocation (an unmap, a split or merge that clears entries) `uvm_hal_downgrade_membar_type` (uvm_hal.c:780-795),
+/// which is SYS for memory that is not this GPU's own video memory, and managed memory on the R620 path is always in
+/// system memory. `tlb_invalidate_all` turns any membar into ACK_TYPE GLOBALLY and a SYS one into SYSMEMBAR EN
+/// (uvm_ampere_host.c:239-249): the same fields the worker's VF invalidate sets for a downgrade and leaves clear for an
+/// upgrade (`gsp_client::vf_tlb_invalidate`).
+pub const fn invalidate_membar(update: super::gsp_client::PteUpdate) -> uvm_push::Membar {
+    match update {
+        super::gsp_client::PteUpdate::Upgrade => uvm_push::Membar::None,
+        super::gsp_client::PteUpdate::Downgrade => uvm_push::Membar::Sys,
+    }
+}
+
+/// The depth of every managed-path invalidate: 0, `TLB_INVALIDATE_PAGE_TABLE_LEVEL` UP_TO_PDE3, every level of the
+/// tree (uvm_ampere_host.c:234-237), the depth stock's page-tree teardown passes (uvm_mmu.c:1225). Deviation: stock's
+/// batch passes the depth of the biggest page size it changed (`tlb_batch_flush_invalidate_all`, uvm_tlb_batch.c:
+/// 80-87; `page_table_depth_ampere`, uvm_ampere_mmu.c:39-48: 3 for 2 MiB, 4 for 4 KiB and 64 KiB), which never names
+/// a higher level than this; the managed path does not record which levels a change touched (PDE0 splits and merges,
+/// new directories), so the widest is invalidated, as the worker's VF invalidate does (no level field).
+pub const INVALIDATE_DEPTH: u32 = 0;
+
+/// The PDB a managed-path invalidate names: the page tree's root page in coherent system memory, the aperture its
+/// page directory was registered with (`gsp_rpc::set_page_directory_params_620`: APERTURE SYSMEM_COH, as
+/// `uvm_page_tree_pdb_address` gives a system-memory root, uvm_mmu.c). `None`: no root, or one the MEM_OP cannot name
+/// (not 4 KiB-aligned or past its 59 address bits, `uvm_push::Push::tlb_invalidate_all`): such a tree keeps the
+/// worker's invalidate.
+pub const fn invalidate_pdb(root: u64) -> Option<uvm_push::Phys> {
+    if root == 0 || root & 0xfff != 0 || (root >> 32) > (1 << 27) - 1 {
+        return None;
+    }
+    Some(uvm_push::Phys {
+        address: root,
+        aperture: uvm_push::Aperture::Sys,
+    })
+}
+
+/// What a pushed invalidate came to (`ga10x_uvmch::tlb_invalidate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pushed {
+    /// The push completed: the channel executed the MEM_OP before its tracking semaphore release (with a downgrade's
+    /// ACK GLOBALLY and SYSMEMBAR, only once every TLB dropped the old translations and the accesses made through them
+    /// reached memory, uvm_ampere_host.c:239-244).
+    Completed,
+    /// Nothing was submitted: the channel is not Ready (never built, destroyed, Invalid, or its session ended), the
+    /// ring had no room, or the PDB cannot be named. The channel is as it was.
+    NotSubmitted,
+    /// Submitted, not seen complete (errno): a wait timeout, an RC, the session's end, or a register access that
+    /// failed after the GPFIFO entry was committed. The channel is Invalid for the rest of the session.
+    Failed(i32),
+}
+
+/// One managed-path invalidate along `route`: with [`InvalidateRoute::Push`], `push` first, and `done` when it
+/// completed; otherwise (`Worker`, or a push that did not complete) `worker`, which gets what the push came to (None:
+/// not routed). Nothing the push left undone is ever taken as done: a downgrade's pages are freed only after one of
+/// the two invalidates completed, and a failed worker invalidate keeps the module's policy (`R620_TLB_STALE`, the
+/// pages kept).
+pub fn route_invalidate<T>(
+    route: InvalidateRoute,
+    done: T,
+    push: impl FnOnce() -> Pushed,
+    worker: impl FnOnce(Option<Pushed>) -> T,
+) -> T {
+    match route {
+        InvalidateRoute::Push => match push() {
+            Pushed::Completed => done,
+            other => worker(Some(other)),
+        },
+        InvalidateRoute::Worker => worker(None),
+    }
+}
+
+/// Whether a UVM registration of the R620 GPU counted in the session tagged `registered` still counts towards the
+/// channel's users of the session tagged `current` (`ga10x_uvmch::gpu_released`): only in the session it was made in.
+/// A registration made before a session restart is released against the new session's layer, whose count it never
+/// raised (step B review). Tag 0 is never a session's.
+pub const fn registration_counts(registered: u64, current: u64) -> bool {
+    registered != 0 && registered == current
+}
+
 /// MB/s (10^6 bytes per second) of `bytes` moved in `ns`; 0 for no time. Integer only (no floating point in the
 /// kernel object).
 pub const fn mb_per_s(bytes: u64, ns: u64) -> u64 {

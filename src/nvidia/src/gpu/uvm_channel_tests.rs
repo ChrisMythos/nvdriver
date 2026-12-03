@@ -447,3 +447,200 @@ fn self_test_helpers() {
     assert_eq!(*SELF_TEST_SIZES.last().unwrap(), SELF_TEST_BYTES);
     assert!(SELF_TEST_SIZES.windows(2).all(|w| w[1] == 2 * w[0]));
 }
+
+/// The stock HAL's recorded output (`tools/gen_uvm_push_vectors.py`), for the pushed invalidates of step C.
+#[allow(clippy::type_complexity, dead_code)]
+mod stock {
+    include!("uvm_push_vectors.rs");
+}
+
+use crate::gpu::gsp_client::PteUpdate;
+
+#[test]
+fn invalidates_are_pushed_only_in_mode_2_on_the_r620_gpu() {
+    for param in 0..8u32 {
+        for r620 in [false, true] {
+            let want = if param == KCHAN_MODE_INVALIDATES && r620 {
+                InvalidateRoute::Push
+            } else {
+                InvalidateRoute::Worker
+            };
+            assert_eq!(invalidate_route(param, r620), want, "{param} {r620}");
+        }
+    }
+    // values past 2 count as 0 (`kchan_mode`), whatever their low bits
+    assert_eq!(invalidate_route(0x102, true), InvalidateRoute::Worker);
+    assert_eq!(invalidate_route(u32::MAX, true), InvalidateRoute::Worker);
+}
+
+/// The fallback: only a completed push is done; anything else, and every route but `Push`, runs the worker, which
+/// learns what the push came to.
+#[test]
+fn route_invalidate_falls_back_on_anything_but_a_completed_push() {
+    use core::cell::Cell;
+    let outcomes = [
+        Pushed::Completed,
+        Pushed::NotSubmitted,
+        Pushed::Failed(-110),
+        Pushed::Failed(-5),
+    ];
+    for route in [InvalidateRoute::Push, InvalidateRoute::Worker] {
+        for &outcome in &outcomes {
+            let (pushes, workers) = (Cell::new(0), Cell::new(0));
+            let seen = Cell::new(None);
+            let r = route_invalidate(
+                route,
+                "pushed",
+                || {
+                    pushes.set(pushes.get() + 1);
+                    outcome
+                },
+                |p| {
+                    workers.set(workers.get() + 1);
+                    seen.set(Some(p));
+                    "worker"
+                },
+            );
+            match route {
+                InvalidateRoute::Worker => {
+                    assert_eq!((pushes.get(), workers.get(), r), (0, 1, "worker"));
+                    assert_eq!(seen.get(), Some(None));
+                }
+                InvalidateRoute::Push if outcome == Pushed::Completed => {
+                    assert_eq!((pushes.get(), workers.get(), r), (1, 0, "pushed"));
+                }
+                InvalidateRoute::Push => {
+                    assert_eq!((pushes.get(), workers.get(), r), (1, 1, "worker"));
+                    assert_eq!(seen.get(), Some(Some(outcome)));
+                }
+            }
+        }
+    }
+}
+
+/// What the managed path frees after a downgrade: with every route, push outcome and worker outcome, the pages go
+/// only when a push completed or the worker's invalidate did (the worker's failure keeps `R620_TLB_STALE`'s policy).
+#[test]
+fn a_downgrade_is_never_taken_as_done_without_a_completed_invalidate() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Flush {
+        Done,
+        Deferred,
+        Failed,
+    }
+    for route in [InvalidateRoute::Push, InvalidateRoute::Worker] {
+        for push in [
+            Pushed::Completed,
+            Pushed::NotSubmitted,
+            Pushed::Failed(-110),
+        ] {
+            for worker in [Flush::Done, Flush::Deferred, Flush::Failed] {
+                let r = route_invalidate(route, Flush::Done, || push, |_| worker);
+                let pushed_done = route == InvalidateRoute::Push && push == Pushed::Completed;
+                assert_eq!(
+                    r == Flush::Done,
+                    pushed_done || worker == Flush::Done,
+                    "{route:?} {push:?} {worker:?}"
+                );
+                if !pushed_done {
+                    assert_eq!(r, worker);
+                }
+            }
+        }
+    }
+}
+
+/// Stock's membars for a block's PTE changes: none for a map, SYS for revoking system memory.
+#[test]
+fn the_membar_follows_stocks_map_and_revoke() {
+    use uvm_push::Membar;
+    assert_eq!(invalidate_membar(PteUpdate::Upgrade), Membar::None);
+    assert_eq!(invalidate_membar(PteUpdate::Downgrade), Membar::Sys);
+    assert_eq!(INVALIDATE_DEPTH, 0);
+}
+
+#[test]
+fn the_pdb_is_the_trees_root_in_coherent_system_memory() {
+    use uvm_push::{Aperture, Phys};
+    assert_eq!(invalidate_pdb(0), None);
+    assert_eq!(invalidate_pdb(0x1001), None);
+    assert_eq!(invalidate_pdb(0x1800), None);
+    assert_eq!(invalidate_pdb(1 << 59), None);
+    assert_eq!(invalidate_pdb(!0xfff), None);
+    for root in [
+        0x1000u64,
+        0x1234_5000,
+        (1 << 40) - 0x1000,
+        (1 << 59) - 0x1000,
+    ] {
+        assert_eq!(
+            invalidate_pdb(root),
+            Some(Phys {
+                address: root,
+                aperture: Aperture::Sys
+            }),
+            "{root:#x}"
+        );
+        // every PDB it names, the stock encoder takes
+        let mut words = [0u32; 16];
+        let mut p = uvm_push::Push::new(&mut words[..], 16);
+        p.tlb_invalidate_all(
+            invalidate_pdb(root).unwrap(),
+            INVALIDATE_DEPTH,
+            uvm_push::Membar::Sys,
+        )
+        .unwrap();
+        assert_eq!(p.dwords(), 5);
+    }
+}
+
+/// The pushed invalidate, dword for dword the stock HAL's `tlb_invalidate_all` with the PDB in system memory, depth 0
+/// and the membar of a map (NONE) or a revocation (SYS); the push's end then fits its reserve.
+#[test]
+fn the_pushed_invalidate_is_stocks_tlb_invalidate_all() {
+    let mut matched = [0usize; 2];
+    for &(pdb, ap, depth, m, words) in stock::TLB_INVALIDATE_ALL {
+        // ap 2: UVM_APERTURE_SYS; m 0 NONE, 2 SYS
+        if ap != 2 || depth != INVALIDATE_DEPTH || m == 1 {
+            continue;
+        }
+        let update = if m == 0 {
+            PteUpdate::Upgrade
+        } else {
+            PteUpdate::Downgrade
+        };
+        let Some(phys) = invalidate_pdb(pdb) else {
+            continue;
+        };
+        let mut buf = [0u32; 64];
+        let mut p = uvm_push::Push::new(&mut buf[..], BODY_DWORDS);
+        p.tlb_invalidate_all(phys, INVALIDATE_DEPTH, invalidate_membar(update))
+            .unwrap();
+        let n = p.dwords() as usize;
+        p.set_limit(MAX_PUSH_BYTES / 4);
+        p.end_semaphore_release(PB_VA + u64::from(SEMAPHORE_OFFSET), 1)
+            .unwrap();
+        assert_eq!(p.dwords() as usize, n + END_DWORDS as usize);
+        assert_eq!(&buf[..n], words, "{pdb:#x} {m}");
+        // MEM_OP_A SYSMEMBAR (bit 11) and MEM_OP_C ACK_TYPE GLOBALLY (bit 5) only for a downgrade, as the worker's
+        // VF invalidate sets SYS_MEMBAR and ACK GLOBALLY only for one (`gsp_client::vf_tlb_invalidate`)
+        let down = update == PteUpdate::Downgrade;
+        assert_eq!(buf[1] & (1 << 11) != 0, down);
+        assert_eq!(buf[3] & (1 << 5) != 0, down);
+        matched[usize::from(down)] += 1;
+    }
+    assert!(
+        matched[0] > 0 && matched[1] > 0,
+        "the vectors hold system-memory PDBs at depth 0 for both membars: {matched:?}"
+    );
+}
+
+#[test]
+fn a_registration_counts_only_in_its_session() {
+    assert!(registration_counts(3, 3));
+    assert!(!registration_counts(2, 3));
+    assert!(!registration_counts(3, 2));
+    assert!(!registration_counts(0, 0));
+    assert!(!registration_counts(0, 1));
+    assert!(registration_counts(u64::MAX, u64::MAX));
+}
