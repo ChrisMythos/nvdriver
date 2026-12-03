@@ -4391,17 +4391,25 @@ fn ioctl_layout_620_matches_the_public_headers() {
         .map(|line| line.split(' ').collect::<Vec<_>>())
         .filter(|field| field[0] == "field" && field[2] != "rmStatus")
         .collect();
-    let kept_580 = fields_580
+    // The (command, field) records the 620 record must hold, each exactly once: every kept
+    // 580 field and the changed ones.
+    let required: std::collections::BTreeSet<(&str, &str)> = fields_580
         .iter()
         .filter(|field| {
             !field[1].contains("RANGE_GROUP")
                 && field[1] != "UVM_FREE"
                 && field[1] != "UVM_UNREGISTER_CHANNEL"
         })
-        .count();
-    let (mut routes, mut tools, mut fields, mut attribute_fields) = (0, 0, 0, 0);
+        .map(|field| (field[1], field[2]))
+        .chain(changed.iter().map(|entry| (entry.0, entry.1)))
+        .collect();
+    let mut seen = std::collections::BTreeSet::<(&str, &str)>::new();
+    let (mut routes, mut tools, mut attribute_fields) = (0, 0, 0);
     for line in text.lines().filter(|line| !line.starts_with('#')) {
         let field: Vec<&str> = line.split(' ').collect();
+        if field[0] == "field" {
+            assert!(seen.insert((field[1], field[2])), "{line} is repeated");
+        }
         match field[0] {
             "ioctl" | "tools" => {
                 // uvm.c:1018-1060 in source order, then uvm_tools.c:673-679.
@@ -4458,7 +4466,6 @@ fn ioctl_layout_620_matches_the_public_headers() {
                     }
                 };
                 assert_eq!((hex(field[3]), hex(field[4])), expected, "{line}");
-                fields += 1;
             }
             "attributes" => assert_eq!(hex(field[1]), ioctl::ATTRIBUTES_SIZE),
             "attribute" => {
@@ -4488,14 +4495,12 @@ fn ioctl_layout_620_matches_the_public_headers() {
         }
     }
     assert_eq!(
-        (routes, tools, fields, attribute_fields),
-        (
-            ioctl::ROUTES_620.len(),
-            ioctl::TOOLS_ROUTES_620.len(),
-            kept_580 + changed.len(),
-            6
-        )
+        (routes, tools, attribute_fields),
+        (ioctl::ROUTES_620.len(), ioctl::TOOLS_ROUTES_620.len(), 6)
     );
+    let fields: std::collections::BTreeSet<(&str, &str)> =
+        seen.into_iter().filter(|key| key.1 != "rmStatus").collect();
+    assert_eq!(fields, required);
 }
 
 #[test]
@@ -4530,6 +4535,15 @@ fn captured_620_uvm_requests_replay_with_the_stock_statuses() {
         if command == ioctl::UVM_DEINITIALIZE {
             continue;
         }
+        // A success-only replay: the stock system call must have returned 0, or the block
+        // it left (copy-in failure, -EAGAIN before the handler ran) says nothing about the
+        // handler's status.
+        assert_eq!(
+            (json(line, "rc"), json(line, "errno")),
+            ("0", "0"),
+            "{command:#x} seq {}",
+            json(line, "seq")
+        );
         let route = ioctl::route_for(UvmAbi::R620, command)
             .unwrap_or_else(|| panic!("libcuda issued {command:#x}"));
         let mut block = vec![0u8; route.size];
