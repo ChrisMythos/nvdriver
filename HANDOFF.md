@@ -152,8 +152,10 @@ managed-path invalidates). No default changed.
   (nv_gpu_ops.c:6031-6035) at 0x1_3018_0000.
 - Its CE: a port of `channel_manager_pick_ces` (uvm_channel.c:2916-3209): per exposed copy engine
   `NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS` on GSP-RM's internal client as `kceGetDeviceCaps` asks it (kernel_ce.c:
-  557-574; AD10x adds only NVLink caps, kernel_ce_gp100.c:315-326) and `CE_GET_CE_PCE_MASK` (routed to GSP-RM;
-  here on the internal client too), `setCeCaps`, `ces_validate`, `pick_ces`; UvmCh takes stock's MEMOPS CE
+  557-574; CPU-RM's `kceAssignCeCaps_GP100` then runs `kceGetNvlinkCaps`, since AD102 has a KernelNvlink, but on a
+  PCIe-only 4090 that adds none of SYSMEM_READ/WRITE, NVLINK_P2P, SCRUB or CC_WORK_SUBMIT: kernel_ce_gp100.c:315-326,
+  kernel_ce.c:512-533 and 592-630, kern_gpu_ad102.c:73; so the physical caps are stock's CE_GET_CAPS) and
+  `CE_GET_CE_PCE_MASK` (routed to GSP-RM; here on the internal client too), `setCeCaps`, `ces_validate`, `pick_ces`; UvmCh takes stock's MEMOPS CE
   (uvm_mmu.c:48-62), or, when that is the VRAM scrubber's (`select_scrub_ce`, whether or not the scrubber is built),
   the best other usable CE compared as stock compares MEMOPS. With AD102's two async CEs that is CE3 beside the
   scrubber's CE2 (fake test value; the hardware caps decide).
@@ -162,14 +164,16 @@ managed-path invalidates). No default changed.
   then `uvm_hal_turing_host_write_gpu_put` (uvm_turing_host.c:223-239): the dummy BAR1 read when GPPut is in system
   memory, the GPPut store, `wmb()` (`nv_rs_pci_context_wc_flush`), the token read from the notifier (refused unless it
   is the channel's) to the doorbell 0xbb0090 with the lock-free `nv_rs_pci_write32_irq`.
-- USERD, the choice: system memory first. It is stock-legal (`uvm_channel_gpput_loc=sys`, nv_gpu_ops.c:5944-5958 and
-  6141-6157; the default on coherent platforms, uvm_channel.c:3381-3390), CPU-RM sends it to GSP-RM as SYSMEM CACHED
+- USERD, the choice: system memory first. It is stock-legal only through stock's override `uvm_channel_gpput_loc=sys`
+  (uvm_channel.c:71-86; nv_gpu_ops.c:5944-5958 and 6141-6157). It is not stock's default on AD102: even on a coherent
+  platform stock picks VID GPPut when `max_host_va == 1 << 40`, which holds before Hopper; only Hopper and later
+  default to SYS (uvm_channel.c:3381-3391). CPU-RM sends it to GSP-RM as SYSMEM CACHED
   (kernel_channel.c:2740-2750) and GSP-RM's own kernel_channel.c describes USERD from the RPC's address space
   (:2430-2446). It needs no BAR1 store on the submit path (only stock's dummy BAR1 read, `channelNeedsDummyAlloc`,
   nv_gpu_ops.c:5858-5868: GPPut in system memory, before Hopper, a non-NVLink link), and the page must be below the
   host's 40-bit reach (stock's reason for VID GPPut before Hopper, uvm_channel.c:3381-3390). Fallback to a kernel-side
   video memory USERD, GPPut stored through the WC BAR1 mapping, no dummy read (stock's default `gpput_loc` VID,
-  uvm_channel.c:3392-3394, BAR1-mapped by `nvGpuOpsMemoryCpuMap`, nv_gpu_ops.c:6158-6171): when the page is out of
+  uvm_channel.c:3393-3398, BAR1-mapped by `nvGpuOpsMemoryCpuMap`, nv_gpu_ops.c:6158-6171): when the page is out of
   reach, when GSP-RM refuses the channel alloc with it (sent once more, a refused alloc leaves no channel), or when
   the first push does not complete within 4 s with it (that channel is quarantined and a second one built). Note the
   task text asked for the dummy read in the VRAM-USERD case; stock does it only for a system-memory GPPut, and so does
@@ -178,14 +182,15 @@ managed-path invalidates). No default changed.
 - Push API: `begin_push` (producer mutex, progress, `Ring::reserve`), the encoders of `uvm_push` on `Pushing::push`
   (a body of at most 32762 dwords, so the end always fits), `end_push` returning the 64-bit tracking payload;
   `wait(payload, spin_us)` spins then sleeps 20 us between polls, 4 s limit (`GPU_TIMEOUT_DEFAULT`), taking the mutex
-  for each poll only. The mutex (`nv_rs_uvm_kchan_lock`, uvm_node.c) is innermost: never held across a sleep, an RPC
-  or a worker request. Words an encoder writes before refusing halfway stay inside the push's reservation, which no
+  for each poll only. The mutex (`nv_rs_uvm_kchan_lock`, uvm_node.c) is never held across a sleep, an RPC or a worker
+  request. It is not strictly innermost (corrected after the review, below): under it the submit reads the live
+  work-submit token through the DMA adapter's shared-word path, which takes `ctx->lock`, a leaf mutex. Words an encoder writes before refusing halfway stay inside the push's reservation, which no
   GPFIFO entry covers (step A review d).
 - Lifetime: built at the R620 GPU's first UVM retain (`KernelUvmBackend::retain_gpu`, UVM_REGISTER_GPU, RM API node
   lock and UVM lock held), as stock's first `uvm_gpu_retain` makes the channel manager; destroyed at the last release
   (UNREGISTER_GPU or the file's release): a Ready channel's pushes are waited for, its client freed, and once GSP-RM
   confirmed that free everything goes including the ChID, TSG id and instance block (`kchan::release_idle`,
-  kernel_channel.c:1353), so a later CUDA process builds it again on the same ids. `r620_unpublish` stops it (1 s for
+  kernel_channel.c:1353), so a later CUDA process builds it again (expected on the same ids; no offline test shows it). `r620_unpublish` stops it (1 s for
   pending pushes) before the teardown sweep and the BAR1 unmap; the worker's stop frees its client after the
   scrubber's (one FREE helper, `r620_kernel_client_free`, 1 s each); `end_r620` frees its pages after GSP-RM's
   confirmed unload. The layer is new per session, so a restart clears all UvmCh state.
@@ -207,7 +212,7 @@ managed-path invalidates). No default changed.
   pushed MEM_OP `tlb_invalidate_all` of its PDB (SYS_COH, depth 0 as uvm_mmu.c:1225, SYS membar). Bounded: 1 s
   between steps, 4 s per wait; self-test buffers the system cannot give (an order-9 chunk) end the build cleanly (Off,
   built again at a later first registration). Times use the new `ga10x_gsp::precise_ns` (`ktime_get_raw_ns`);
-  `now_ns` is unchanged. No injected-hang test was added.
+  `now_ns` is unchanged. No injected-hang test was added (see the review notes below).
 - Deviations from stock, all fail-safe: (a) the constructor's internal channel group instead of stock UVM's explicit
   `KEPLER_CHANNEL_GROUP_A` (nv_gpu_ops.c:6562-6585): the hardware-accepted CeUtils shape, which is stock UVM's own
   pre-Volta `isFakeTsg` channel shape (:6177-6185); (b) its own VA space with the kernel side's directories; (c) GPFIFO
@@ -243,17 +248,130 @@ managed-path invalidates). No default changed.
   (U7); `self-test pass, Ready (ChID, CE, ns, precise ns)` (record it: expected well under 1 s). Then at the first
   GPU VA space: `pushed TLB invalidate of a UVM page directory (PDB, 2, round trip ns, payload)` (U7). At each
   process's exit: `client free (0, 0)` and `destroyed at the GPU's last UVM release (pushes, 1, hand-offs)`; the next
-  process builds it again on the same ChID. At unload with one still built: `teardown client free (0, 0, ...)`.
-  Expected only if system-memory USERD does not work (report it, not a stop signal by itself): `USERD (1, ..., 1)`
-  or `(0, ..., 2)`, or `first push did not complete with USERD in system memory, building again with video-memory
-  USERD`, followed by a second build with `submit path (0, ...)`. Stop signals: any `R620 UVM channel: Invalid` line,
+  process builds it again (expected on the same ChID). At unload with one still built: `teardown client free (0, 0,
+  ...)`. Expected only if system-memory USERD does not work (report it; it is the designed fallback, not a stop
+  signal by itself, and it happens at most once per session): `USERD (1, ..., 1)` or `(0, ..., 2)` (with `2` the
+  refused first channel alloc's `RPC (13, ..., status, ...)` line comes before it; no delay either way); or, at one registration, this exact sequence: `wait timed out, Invalid (payload, ...)`, `first push did
+  not complete with USERD in system memory, building again with video-memory USERD (ChID, USERD, put)`, `Invalid, the
+  managed path keeps its own invalidates (17, 0, 110, 7)` (step 17 `SelfTest`, errno 110 ETIMEDOUT), `client free
+  (0, 0)`, `ChID, TSG id, instance block stay reserved (...)`, then a second build ending in `submit path (0, ...)` and `self-test
+  pass`. That registration takes 4 s longer, so that CUDA program is slower than 2 s once. Every later build of that
+  session goes straight to `submit path (0, ...)` with no `USERD (1, ...)` line (review fix, below). Stop signals
+  (outside that one sequence): any `R620 UVM channel: Invalid` line,
   `wait timed out`, `tracking semaphore past the work`, `GPPut or doorbell access failed`, `notifier token differs`,
   `copy round trip differs`, `scattered page copied back differs`, `memset_8 completed but the page reads otherwise`,
   `client free not confirmed`, any `R620 UVM channel RC` or Xid/RC on its ChID, an AMD-Vi IO_PAGE_FAULT, a first CUDA
-  program slower than about 2 s, any unload error; with `uvm_r620_kchan=0` no `R620 UVM channel` line at all. Then the
+  program slower than about 2 s (other than the one fallback registration above), the fallback sequence a second
+  time in one session, any unload error; with `uvm_r620_kchan=0` no `R620 UVM channel` line at all. Then the
   same with `r620_scrub_ce=1` (both kernel channels: the scrubber's notes unchanged, CE2, ChID 1, token 0x10001), and the
   regression set (cuda_probe, torch, ctx_churn 48: each process pays one build and self-test, expect tens of ms per
   round; vram_leak, managed_vma, managed_faults) with no change beside that.
+
+**S2 step B review fixes (branch `managed-s2`, two commits after the step B note: `ga10x_uvmch: try system-memory
+USERD at most once per session` and `ga10x_uvmch: step B review follow-ups`; offline only, nothing of it has run on
+hardware):**
+- Blocking finding, fixed. Nothing recorded for the session that system-memory USERD had failed:
+  - After a RetryVideo build, the process's last release destroyed the video-USERD channel cleanly, and the next
+    process's build tried system memory again.
+  - With `uvm_r620_kchan=1`, every later CUDA process would wait the 4 s first-push timeout at UVM_REGISTER_GPU,
+    holding the RM API node lock and `nv_rs_uvm_lock`. Every `/dev/nvidia*` user stalled with it.
+  - Each such process also kept another kernel ChID, TSG id and instance block (`kchan::release` keeps them once
+    GSP-RM had the channel). About four processes later the build would fail with NO_FREE_FIFOS (KERNEL_CHID_LIMIT 8).
+  - RCs naming the later kept ChIDs were not recognised as UvmCh's.
+
+  The fix is `UvmCh::userd_vid_only`, scoped to the session: `reset` leaves it, and a new session's zeroed layer
+  clears it. It is set at RetryVideo, and also when the build itself moved USERD to video memory (`USERD (1, ..., 1)`
+  or `(0, ..., 2)`). Every later build of the session goes straight to video-memory USERD: `submit path (0, ...)`,
+  and no `USERD (1, ...)` line. The 4 s stall and the kept ids now happen at most once per session. `q_chid` names
+  the first kept channel; a later channel that fails for good keeps its ids in `ch`, which nothing resets after a
+  failure. So every kept kernel ChID is still recognised by `rc_triggered`.
+- Non-blocking findings, fixed:
+  - Quarantine has two channel-buffer slots (`q_pb_tokens`). In a RetryVideo session, the second channel's pages now
+    stay until GSP-RM's unload if that channel fails with pushes submitted, as the plan requires. Before, they were
+    freed by `kchan::release` after a confirmed client free and TLB flush.
+  - A NULL `nv_rs_uvm_dev_get()` ends the self-test cleanly (ENODEV, Off). Before, the CE would have been handed CPU
+    physical addresses under an IOMMU (uvm_node.c, the `!dev` branch of `nv_rs_uvm_chunk_dma_map`).
+  - One PRAMIN read on the runtime worker comes after the PRE_PATTERN writes and before the memset push, so a write
+    that lands late can no longer give a false `memset_8 ... reads otherwise`.
+  - Once the GPFIFO entry is committed, every error makes the channel Invalid and returns EIO. Before, the doorbell
+    lookup and a failed GPFIFO entry write returned EINVAL, which `vaspace_registered` reads as "nothing submitted".
+  - Documentation:
+    - the producer mutex (`ga10x_uvmch` module docs, uvm_node.c, the Push API bullet above);
+    - the CE caps citation, in `uvm_channel.rs` and in the CE bullet above;
+    - stock's default VID GPPut, now cited as uvm_channel.c:3393-3398, in the USERD bullet above;
+    - the coexistence test's docstring: it proves the decoded wire fields and the CE picks. The fake GSP-RM accepts
+      everything, the ChIDs come from an assumed build order and the TSG ids are literals, so "the same ChID after a
+      rebuild" is an expectation, not a tested fact.
+- Review findings left as they are, with the reasons:
+  - Dummy BAR1 read only for system-memory GPPut. This is stock: `channelNeedsDummyAlloc` needs gpPutLoc SYS
+    (nv_gpu_ops.c:5858-5868, 977-984), and `uvm_hal_turing_host_write_gpu_put` reads only when `dummyBar1Mapping` is
+    set (uvm_turing_host.c:223-239). On x86, a read through the WC mapping does not by itself drain earlier WC stores.
+    Step B makes no earlier BAR1 stores that matter (the UVM page trees are in system memory), and the WC flush
+    (`sfence`) comes before the doorbell.
+  - A refused PCE_MASK fails the build for the session. This is parity with stock's `queryCopyEngines`, which fails
+    on any CE error (nv_gpu_ops.c:8804-8830). Treating the mask as 0 would be a relaxation (the mask only breaks ties
+    for GPU_TO_GPU and GPU_INTERNAL, not MEMOPS); it is not done.
+  - The live work-submit token is still read under the producer mutex, as stock reads it before every doorbell
+    (uvm_channel.h:776-792). The read goes through the DMA adapter's `ctx->lock`, a leaf mutex. Step B has no lock
+    inversion: every holder is in process context under the node lock. For step C, any caller without the node lock,
+    or in atomic context, must use a token cached at build. The `_irq` BAR helpers alone do not make the submit safe
+    in atomic context.
+  - `UvmCh::users` lives in the per-session layer. A registration made in an old session and released after a
+    restart decrements the new layer's count. That can destroy a channel a new-session process still holds; if the
+    count is already 0, the release is ignored. This is harmless in step B: the build is lost and redone at the next
+    first registration. Step C must record the session generation with the retain, and check the state under the
+    producer mutex at every use.
+
+    When a process's RM fds close before its UVM fd, the session can end first. Then `session_end`, `teardown` and
+    `end` clean up, and the `destroyed at the GPU's last UVM release` line does not appear for that process.
+  - There is no bitmap of kept kernel ChIDs. With the blocking fix, `q_chid` and `ch` already name every kept one.
+  - The injected-hang test is still not added. The plan's hardware validation asks for it: a semaphore acquire that
+    is never satisfied must give Invalid plus quarantine. It needs:
+    - a C56F semaphore-acquire encoder, checked against the stock HAL through `gen_uvm_push_vectors.c`;
+    - its own module parameter, default 0;
+    - a C export.
+
+    Do it as its own step before step C makes the channel load-bearing. Until then, the Invalid + quarantine path
+    is reached on hardware only by a real failure.
+  - The kernel-only failure machinery has no host test: RetryVideo, the quarantine, the `destroy` branches,
+    `rc_triggered` on a quarantined ChID, and `session_end`. The kernel crate does not build on the host, and the
+    QEMU guest compiles `ga10x_uvmch` out (`cfg(not(nv_rs_edu_guest))`). The guest passes only show that mode 0 does
+    not break the guest.
+
+    Step B's one earlier non-IOMMU guest failure (serial log not kept) therefore cannot come from UvmCh. It was not
+    bisected against 610e739; this time both guest runs passed on the first try.
+- Residual risks to know before the hardware run:
+  - Every mode-1 stall happens inside UVM_REGISTER_GPU, under the RM API node lock and `nv_rs_uvm_lock`. Other
+    processes' RM and UVM ioctls block, and the fault poll defers. An RC on UvmCh during a wait is delivered only after
+    the lock drops (`deliver_r620_events` needs it), so the 4 s timeout is what detects it.
+    - Worst case at one registration, over 8 s: system-memory USERD not honoured (4 s), then a failed wait in the
+      second build (4 s more), plus any RPC timeouts.
+    - A GSP-RM that rejects C076's SET_OBJECT or the pushed MEM_OP (U7) costs a 4 s stall of every RM API user at
+      that registration. The channel is then Invalid and not built again in the session.
+    - Any run with a fallback line will show multi-second registration stalls.
+  - Each failure mode RCs the channel at most once (no Xid storm), because `failed` blocks a rebuild.
+  - Parity gap, to record next to deviations (a)-(h): stock CPU-RM sets "OS reboot required" on any RC of a
+    UVM-owned channel (`krcErrorSetNotifier_IMPL`, kernel_rc_notification.c:256-263, WAR bug 4503046); this driver
+    does not. That makes any `R620 UVM channel RC` line a hard stop signal. Whether GSP-RM reports a UvmCh fault as an
+    RC at all is part of U7.
+  - A clean idle destroy frees the ChID, TSG id and instance block (`kchan::release_idle`), and `reset` zeroes them.
+    An RC_TRIGGERED for the destroyed channel that is still queued when the deferred event work runs would miss
+    `rc_triggered`. If a new client channel took that ChID in between, the RC would be routed to it. The window is
+    narrow (the channel was seen idle), and stock also frees a channel's ChID with it (kernel_channel.c:1353).
+  - GSP-RM is assumed to honour `userdMem.addressSpace` (kernel_channel.c:2429-2446). If it misprogrammed a
+    system-memory USERD as FB at the IOVA (an IOVA below 4 GiB lands in the client heap), the host's USERD writeback
+    could corrupt client VRAM before the 4 s timeout. The probability is low, and it can now happen at most once per
+    session.
+  - `retain_gpu` maps an unknown UUID to minor 0 (pre-existing `map_or(0, ...)`, uvm_node.rs). On this one-GPU box,
+    a UVM_REGISTER_GPU with a bogus UUID therefore also builds and self-tests UvmCh in mode 1.
+  - Largest stack frame in the module: 984 bytes, in `adapter_start::bar2_bringup` (not step B code). Step B's
+    largest are `ga10x_kchan::channel` (392) and `ga10x_uvmch::self_test` (376).
+- Offline after the fixes: cargo fmt --check, clippy `-D warnings`, `cargo test --workspace` (1289 passed, including
+  `stock_capture_controls`, the uvm_push vectors, the ring fuzz and the fake GSP-RM RPC-order tests), `make check`
+  (with `NV_RS_OGKM_620`), `make -j6 modules` (the gate passes: no memcpy/memset/memmove, no SIMD, largest stack 984),
+  and the QEMU guest with and without `--iommu`, both passing on the first run. `pci_adapter.c` is unchanged. The
+  hardware expectations are the step B list above, with the fallback wording as corrected there. Nothing here has
+  been seen on hardware.
 
 ## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 accepted on hardware in run 034, default on; Stage 2 S8-S13 accepted on hardware in runs 039-041 behind `r620_scrub_ce` (default 0); branches `scrub-s1`, `scrub-s1b`, `scrub-s2`, integrated in `night2-int`)
 
