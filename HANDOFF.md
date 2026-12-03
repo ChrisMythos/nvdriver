@@ -1,6 +1,6 @@
 # Rust NVIDIA driver reconstruction: handoff
 
-Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`, and the S3 step a offline note on branch `managed-s3a`) below. The previous handoff, with the full dated history
+Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`, and the S3 step a offline note on branch `managed-s3a`, corrected on `managed-s3a-fix1`) below. The previous handoff, with the full dated history
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
@@ -505,10 +505,23 @@ hook returns, `uvm_channel::invalidate_route` gives the worker's path), and `uvm
 R620 replayable fault buffer's probe, plan stage S3 mode 1, behind the new module parameter `uvm_r620_faults`
 (uvm_node.c, uint, 0444, **default 0**). 0 never runs anything of S3: `KernelUvmBackend::retain_gpu` does not call the
 probe and no `R620 faults` line is logged; the only thing that runs in every mode is bookkeeping without any hardware
-access, RPC or klog (below). 1 probes, read-only, once per R620 session. 2 is step S3b (register the buffer, poll,
-cancel-only); in this build it probes as 1 does and says so. Any other value counts as 0. Nothing is registered and
-nothing is written to the GPU; S3a's code never touches the GV100 PFB PRI fault registers (0x100e2c..) and never calls
+access, RPC or klog (below). 1 probes, once per R620 session. 2 is step S3b (register the buffer, poll, cancel-only);
+in this build it probes as 1 does and says so. Any other value counts as 0. The CPU writes no register and registers
+nothing; S3a's code never touches the GV100 PFB PRI fault registers (0x100e2c..) and never calls
 `nv_rs_uvm_fault_poll_start` (its existing GV100 callers, rmapi_engine.rs:636 and uvm_node.rs:1722, are unchanged).
+**The probe is not read-only on the GPU:** the 0x20800a59 control (item 1 below) makes GSP-RM do the `_SET_DEFAULT`
+read-modify-write of both fault buffers' `NV_VIRTUAL_FUNCTION_PRIV_MMU_FAULT_BUFFER_SIZE(index)` registers (0xb83010
+index 0 non-replayable, 0xb83030 index 1 replayable; tu102 dev_vm.h:100, 107-109; `FAULT_BUFFER_TYPE`,
+g_kern_gmmu_nvoc.h:128-134): its handler `subdeviceCtrlCmdGmmuGetStaticInfo_IMPL` (kern_gmmu.c:3171-3197) calls
+`kgmmuSetAndGetDefaultFaultBufferSize_HAL` for REPLAYABLE and NON_REPLAYABLE (kern_gmmu.c:3181-3186), whose AD102
+body `_TU102` (kern_gmmu_tu102.c:548-566; AD102 per g_kern_gmmu_nvoc.c:1363-1373) sets `_SET_DEFAULT_YES` and reads
+`_VAL` back; physical RM makes the same call when it programs a buffer (`kgmmuEnableFaultBuffer`,
+kern_gmmu_gv100.c:1469). So it writes the SIZE register of the live
+non-replayable buffer GSP-RM owns, as well as the replayable one. (Evidence: the open 620.73.04 tree; the closed GSP-RM
+620.70.06 build running the same `_TU102` body is inferred.) Stock CPU-RM triggers this same write once per GSP boot
+(`_kgmmuInitStaticInfo`, kern_gmmu.c:165-191), so the GPU-side effect matches stock; the timing does not: R620
+bring-up never sends 0x20800a59 (only this probe does), so it happens once per R620 session at the first
+UVM_REGISTER_GPU, with the scrubber's and the UVM channel's CE channels already running.
 - The probe (`nv_rs_core::uvm::r620_faults::probe`, called by `kernel/uvm_r620.rs::gpu_retained` from `retain_gpu`
   after the UVM channel's hook, once per session: `Ga10xGpu::faults.probed`, a new session's zeroed layer clears it).
   In this order:
@@ -516,10 +529,19 @@ nothing is written to the GPU; S3a's code never touches the GV100 PFB PRI fault 
      internal client and subdevice (`g.mem.info`), as CPU-RM sends it at `kgmmuStateInitLocked` (kern_gmmu.c:165-191).
      The replayable size is checked as CPU-RM and UVM would take it: whole 32-byte packets (UVM's assertion,
      uvm_gpu_replayable_faults.c:146-150), at most 256 4 KiB pages (`NV_ERR_BUFFER_TOO_SMALL` before the REGISTER RPC,
-     kern_gmmu.c:1244-1273) (U3).
-  2. `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` 0x20800a5c (0x840 bytes on the heap, ctrl2080internal.h:
-     1480-1498) on the same handles, as `intrInitInterruptTable_KERNEL` sends it (intr.c:1089-1154); the first entry of
-     `MC_ENGINE_IDX_REPLAYABLE_FAULT` 59 (engine_idx.h:101; lookup intr.c:574-607) gives the stall vector
+     kern_gmmu.c:1244-1273) (U3). GSP-RM's handler also rewrites both SIZE registers (`_SET_DEFAULT`, see above).
+  2. `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` 0x20800a5c (0x850 bytes on the heap) on the same handles, as
+     `intrInitInterruptTable_KERNEL` sends it (`sizeof *pParams`, intr.c:1089-1154 and 1110-1118). 0x850 is 620's
+     sizeof (ctrl2080internal.h:1493-1498, the same in the 620.70.06 firmware's tree and 620.73.04; measured by
+     compiling both headers): `tableLen` 0, `table[128]` x 16 bytes at 4 (to 0x804),
+     `subtreeMap[NV2080_INTR_CATEGORY_ENUM_COUNT = 8]` of 8-aligned `NvU64` at 0x808 (ctrl2080mc.h:340-357),
+     `disabledGinMessage` 0x848, padded to 8. GSP-RM's resserv refuses any other `paramsSize` with
+     `NV_ERR_INVALID_PARAM_STRUCT` (rs_resource.c:134-142; `paramSize` = that sizeof, g_subdevice_nvoc.c:6880-6881).
+     Fixed on `managed-s3a-fix1`: `managed-s3a` sent 0x840, 580.178.04's sizeof (7 categories, no
+     `disabledGinMessage`), which GSP-RM 620 would have refused on every probe. The 0x840 in `ga10x_events::setup` is
+     that 580 size and is right there: it runs only in the GSP-RM 580 boot (`Ga10xGpu::boot_rm`, ga10x.rs:614), never
+     in the R620 session, so no size of this control has ever been answered by GSP-RM 620 on hardware. The first entry
+     of `MC_ENGINE_IDX_REPLAYABLE_FAULT` 59 (engine_idx.h:101; lookup intr.c:574-607) gives the stall vector
      `kgmmuGetFaultRegisterMappings_TU102` uses (kern_gmmu_tu102.c:188-232, AD102's per g_kern_gmmu_nvoc.c:721-733):
      leaf register `vector / 32`, bit `vector % 32` (dev_ctrl_defines.h:70-71). A vector past the 8 VF leaf registers
      (ga102 dev_vm.h:49-50) or `NV_INTR_VECTOR_INVALID` names no register and none is read (U11).
@@ -569,22 +591,40 @@ nothing is written to the GPU; S3a's code never touches the GV100 PFB PRI fault 
     (0x100cf8 is `NV_PFB_PRI_MMU_PAGE_FAULT_CTRL`, hwref/turing/tu102/dev_fb.h:34; values unchanged).
 - Offline evidence: cargo fmt --check, clippy `-D warnings`, `cargo test --workspace` (1307 library tests, 28 new:
   the probe's two controls through the fake GSP-RM's R620 queues with exact header and parameter bytes and order, the
-  probe against scripted answers and refusals, the control-table entries 0x20800a59 / 0x20800a5c / 0x20800a9b /
-  0x20800a9c against the 620.73.04 header sizes 16 / 0x840 / 2064 / 0, the VF offsets against the existing VF-window
+  probe against scripted answers and refusals, the control-table entries (the 580.178.04 table) for 0x20800a59 /
+  0x20800a9b / 0x20800a9c, 16 / 2064 / 0 (580 and 620 agree there), the VF offsets against the existing VF-window
   map, every fault type, access type, aperture, engine type and uTLB id against stock's tables, canonical addresses, the
   ring simulator: VALID spin and a late entry ending a batch, the bounded spin, wrap, the batch limit, the two-step GET,
   OVERFLOW and GETPTR_CORRUPTED recovery, an out-of-range PUT, coalescing, flush, a 4000-step model fuzz on four ring
   sizes, and the instance lookup), `make check` (with `NV_RS_OGKM_620`), `make -j8 modules` (gate passed, largest stack
-  984; a first build had a `memset` GOT relocation from zeroing the 0x840-byte table, removed by zeroing it through
+  984; a first build had a `memset` GOT relocation from zeroing the interrupt table, removed by zeroing it through
   `black_box`), and the QEMU guest with and without `--iommu` (both passed on the first run, `uvm_managed=0` 138 checks,
   `=1` 145 checks; the guest compiles `uvm_r620` out, so it shows only that mode 0's paths are unchanged). The kernel
   probe and its notes have no host test (the kernel crate does not build on the host).
+- Fix 1 (branch `managed-s3a-fix1` from `managed-s3a` 9d344bcf; offline only): (a) the interrupt table control's size
+  is 620's 0x850, not 580's 0x840 (above, item 2; GSP-RM 620 would have answered every probe with
+  `NV_ERR_INVALID_PARAM_STRUCT`, so U11 and the leaf reads were lost). The S3a tests had compared 0x20800a5c with the
+  580.178.04 RM API control table and called that "the 620.73.04 header sizes"; now
+  `the_kernel_interrupt_table_has_the_620_layout` derives 0x850 and the offsets (table 4, subtreeMap 0x808,
+  disabledGinMessage 0x848) from the 620 header by C's layout rules and pins the 580 table's 0x840 as the different
+  580 layout, the scripted probe and the fake-GSP wire test expect `(0x20800a5c, 0x850)` literally, and the
+  control-table check is kept only for the three controls whose 580 and 620 sizes agree. Sizes measured by compiling
+  the headers with gcc: 620.70.06 and 620.73.04 sizeof 0x850 (subtreeMap 0x808, disabledGinMessage 0x848), 580.178.04
+  0x840 (7 categories, no `disabledGinMessage`); GMMU_GET_STATIC_INFO 16 and REGISTER_FAULT_BUFFER 2064 in all three.
+  (b) The probe is documented as GPU-side-writing (above), in uvm_r620.rs, `r620_faults::probe` / `ProbeReport` /
+  `GMMU_GET_STATIC_INFO_CMD`, the uvm_node.c parameter comment (MODULE_PARM_DESC now says `1 probe`), and klog line 1
+  (below) no longer says `read-only`. No behaviour change in mode 0; in modes 1 and 2 only the control's size and
+  line 1's text change. Revalidated: cargo fmt --check, clippy `-D warnings`, `cargo test --workspace` (1308 library
+  tests, 29 in `r620_faults_tests`; `stock_capture_controls` passed), `make check`, `make -j8 modules` (gate passed,
+  largest stack 984, no `memcpy`/`memset`/`memmove` import in `nv-rust.o_binary`), the QEMU guest with and without
+  `--iommu` (passed, `uvm_managed=0` 138 checks, `=1` 145 checks, `iommu_dma_domain` true with `--iommu`).
 - Hardware must confirm (nothing claimed; `PANIC_ON_OOPS=0`, `unlock_ada_tensor=0`, HANDOFF current, AGENTS.md
   section 2 checks, a timeout on every `/dev/nvidia*` command). Run `uvm_r620_faults=1` with the current defaults
   (`uvm_managed=1`, `uvm_r620_kchan=2`, `r620_scrub_ce=2`). Lines are `nvidia_rs 0000:0b:00.0: ga10x: <text> a b c d`,
   values in hex. At the first CUDA program's UVM_REGISTER_GPU, once per session, in this order, after the
   `R620 UVM channel:` build lines:
-  1. `R620 faults: probe at the session's first UVM registration, read-only, nothing is registered (mode, 0, 0, 0) 1 0 0 0`
+  1. `R620 faults: probe at the session's first UVM registration, no CPU register write, nothing is registered (mode,
+     0, 0, 0) 1 0 0 0` (one line in klog; `managed-s3a` before the fix said `read-only` here)
   2. `R620 faults: GMMU static info (replayable size, non-replayable size, replayable shadow metadata size,
      non-replayable shadow metadata size) <r> <n> <rm> <nm>`: record all four (U3). Expected: `r` non-zero.
   3. `R620 faults: replayable buffer CPU-RM would register (size, 4 KiB pages, fault packets, max pages) <r> <pages>
@@ -611,9 +651,15 @@ nothing is written to the GPU; S3a's code never touches the GV100 PFB PRI fault 
     cannot read the VF fault registers under GSP-RM, U5 answered "no", and S3b's lock-free poller cannot work as
     planned); GET or PUT non-zero, or GET != PUT (a buffer is already programmed or has entries: S3b must not register
     before this is understood); a probe slower than about 1 s or any RPC timeout; any RC, Xid or unload error that the
-    same run with `uvm_r620_faults=0` does not show. A leaf bit pending with its enable set is not a stop signal by
-    itself in mode 1 (nothing services it), but check `/proc/interrupts` for a storm on the GPU's vector and record it
-    (U11).
+    same run with `uvm_r620_faults=0` does not show. In particular, any non-replayable or CE MMU fault report, Xid or
+    RC inside the probe's window (from the `probe at the session's first UVM registration` line to the first kernel
+    launch) that a `uvm_r620_faults=0` run does not show is attributed to the one GPU-side write the probe causes,
+    GSP-RM's `_SET_DEFAULT` read-modify-write of both `MMU_FAULT_BUFFER_SIZE` registers in its GMMU_GET_STATIC_INFO
+    handler (above), and not to the CPU reads. `INTR_GET_KERNEL_TABLE not answered (command, status, errno, malformed)
+    20800a5c 3a 0 0` (`NV_ERR_INVALID_PARAM_STRUCT` 0x3a, nvstatuscodes.h:87) means the 0x850 size is wrong for this
+    firmware after all (the same for 20800a59 and its 16 bytes). A leaf bit pending with its enable set is not a stop
+    signal by itself in mode 1 (nothing services it), but check `/proc/interrupts` for a storm on the GPU's vector and
+    record it (U11).
 
 ## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 accepted on hardware in run 034, default on; Stage 2 S8-S13 accepted on hardware in runs 039-041 with `r620_scrub_ce=2` the default since 2026-12-03; branches `scrub-s1`, `scrub-s1b`, `scrub-s2`, integrated in `night2-int`)
 
