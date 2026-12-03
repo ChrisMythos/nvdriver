@@ -291,13 +291,19 @@ whenever the scrubber is not Ready.
 chunking, scrub runs, `scrubCheckAndWaitForSize` target and copy-engine choice as pure code, checked dword for dword
 against the stock functions compiled by `tools/gen_ce_memset_vectors.py` (C-oracle vectors, `make check`).
 
-**S9 (kernel prerequisites for a kernel-owned CE channel, offline-tested only; nothing calls the new pieces before
-S10/S11, so with any `r620_scrub_ce` value the module behaves as `night-int`):**
+**S9 (kernel prerequisites for a kernel-owned CE channel, offline-tested only; as of S9 nothing called the new pieces,
+so with any `r620_scrub_ce` value the module behaved as `night-int`. S10 gives the values 1 and 2 effect, see below):**
 - (a) `Ga10xMem::map4k_range`, its per-table `pte_run` and `MemOp::PteRun` take `gsp_client::Aperture` {Video, SysCoh,
-  SysNonCoh} instead of `sys: bool`: the aperture `kgmmuGetMemAperture_IMPL` gives a memdesc (kern_gmmu.c:622-642;
-  PTE values video 0, SYS_COH 2, SYS_NONCOH 3, kern_gmmu_fmt_gm10x.c:50-67), `VOL` for system memory
-  (virt_mem_allocator_gm107.c:270-293, mem.c:1080-1095). The golden context's mappings (GA10x and R620) are bit for bit
-  unchanged (test `mmu_v2_4k_ptes_keep_the_golden_encodings`); SysNonCoh is for the scrubber's uncached pushbuffer.
+  SysNonCoh} instead of `sys: bool` (PTE values video 0, SYS_COH 2, SYS_NONCOH 3, kern_gmmu_fmt_gm10x.c:50-67), `VOL`
+  for system memory (virt_mem_allocator_gm107.c:270-293, mem.c:1080-1095). The golden context's mappings (GA10x and
+  R620) are bit for bit unchanged (test `mmu_v2_4k_ptes_keep_the_golden_encodings`). Corrected in the S10 review: S9
+  cited `kgmmuGetMemAperture_IMPL` (kern_gmmu.c:622-642) as the stock rule, but stock uses it only outside the map
+  paths: BAR1 instance blocks, BAR2 RM mappings, page-walker PDEs and the GA100 WAR tables (kern_bus_tu102.c:257,
+  kern_bus_gm107.c:2689, bar2_walk.c:366, gmmu_walk.c:701, kern_gmmu_ga100.c:127). Stock's map paths pick the aperture
+  differently. RM-internal context-buffer maps go through `dmaMapBuffer_GM107` and use the CPU cache attribute
+  (virt_mem_allocator_gm107.c:2686-2697), which gives the golden FECS event buffer SYS_COH. `pRmApi->Map` goes through
+  `dmaAllocMapping_GM107` and uses the mapping's cache snoop (:428-438, 1216-1228). No R620 mapping uses SysNonCoh: the
+  scrubber's channel buffer is SYS_COH, as stock maps it (S10).
 - (b) `golden_620` takes its ChID with `gsp_objects::kernel_chid` (first free in [1, 8)) and marks it in the ChID bitmap
   at once (stock allocates the ChID before the channel, kernel_channel.c:884-900, and frees it with it, :1353);
   `golden_release` clears it, so a held golden client (`golden_held`, free not confirmed) keeps it. Before, the golden
@@ -322,25 +328,26 @@ S10/S11, so with any `r620_scrub_ce` value the module behaves as `night-int`):**
   client table). ChID 0 / instance block 0 never match, so RC handling is unchanged while no scrubber exists.
 - (e) `Ga10xGpu::r620_devinfo()`: only the device-info stage of `r620_prepare` (which now calls it), so S10 can choose
   the CE without `gr_buffer_info` (context-buffer info and the global GR buffers).
-- (f) `rmapi_node.c`: `nv_rs_rmapi_os_pages_uc(token, &uc)` (`alloc->kernel_uc`: the uncached conversion of
-  `nv_rs_rmapi_os_alloc_pages` really happened, so the pushbuffer may be mapped SysNonCoh; otherwise SysCoh, the plan's
-  deviation (h)) and `nv_rs_rmapi_os_kernel_addr(token)` (the kernel vmap of `nv_rs_rmapi_os_kernel_map`). No Rust
-  `#[no_mangle]` export was added (Makefile `-u` list unchanged).
+- (f) `rmapi_node.c`: `nv_rs_rmapi_os_pages_uc(token, &uc)` (`alloc->kernel_uc`: whether the uncached conversion of
+  `nv_rs_rmapi_os_alloc_pages` really happened; S10 only notes it, the channel buffer is SYS_COH either way) and
+  `nv_rs_rmapi_os_kernel_addr(token)` (the kernel vmap of `nv_rs_rmapi_os_kernel_map`). No Rust `#[no_mangle]` export
+  was added (Makefile `-u` list unchanged).
 - Offline (S9): `cargo test --workspace`, `cargo clippy --workspace --all-targets -D warnings`, `cargo fmt --check`,
   `make modules` (gate passes, largest stack 984, no new Rust warnings), `make check`, `tools/test_pci_bridge.sh`,
   `tools/vm/run_guest.py` with and without `--iommu`. The plan's "fake_gsp: golden marks its ChID" check is a core model
   of the ChID bitmap (`kernel_chids_skip_a_live_or_held_golden_channel`): the fake GSP models only the RPC queues and
   the kernel crate does not build on the host, so the kernel bookkeeping itself is confirmed on hardware.
 - For S10 to use: the scrubber takes its ChID with `kernel_chid` + `chid_set` (and clears it only after a confirmed
-  free, like golden), sets `ScrubCe.chid`/`inst` before its channel RPC, maps its pushbuffer with the aperture
-  `nv_rs_rmapi_os_pages_uc` allows, and picks its CE after `r620_devinfo`.
+  free, like golden), sets `ScrubCe.chid`/`inst` before its channel RPC, maps its pushbuffer SYS_COH as stock does
+  (S10 review; S9 said "with the aperture `nv_rs_rmapi_os_pages_uc` allows"), and picks its CE after `r620_devinfo`.
 - Hardware still to confirm (rides on the S10 run with `r620_scrub_ce=1` and the full regression set; nothing of S9
   has run): golden context status 0 as before, and with `gsp_route_trace=1` the note `R620 golden: ChID and TSG id
   marked in use` with ChID 1 (and the scrubber, once built, a different ChID below 8). The ScrubKick ordering (H12)
   and the scrubber RC path (H14) can only be seen once S10/S11 submit work.
 
-**S10 (scrubber construction and self-test behind `r620_scrub_ce`; branch `scrub-s2-s10` on top of `scrub-s2` 4ca39da;
-offline-tested only, nothing of it has run on hardware):**
+**S10 (scrubber construction and self-test behind `r620_scrub_ce`; branch `scrub-s2-s10` on top of `scrub-s2` 4ca39da,
+the S10 review fixes on `scrub-s2-s10-fix` on top of that, a fast-forward of both; offline-tested only, nothing of it
+has run on hardware):**
 - Module parameter `r620_scrub_ce` (rmapi_node.c, 0444): 0 (default) returns at once in the device-open hook, so the
   module behaves as `night-int` + S9; 1 builds and self-tests; 2 is the same as 1 until S11/S12 wire scrub-on-free; any
   other value counts as 0.
@@ -361,8 +368,14 @@ offline-tested only, nothing of it has run on hardware):**
   once per session: `r620_devinfo` and `ce_utils::select_scrub_ce`; ChID from `kernel_chid` and a TSG id, marked at once;
   instance block + USERD from the kernel-side area; method buffer (size from CE_GET_FAULT_METHOD_BUFFER_SIZE,
   kernel_ce.c:843-863) and notifier from `SysPool`; channel buffer = `CHANNEL_PAGES` (0x6D) UNCACHED OS pages,
-  vmapped; the RPCs; mappings at PB_VA / NOTIFIER_VA (SYS_NONCOH + VOL when `nv_rs_rmapi_os_pages_uc` says the pages
-  are uncached, else SYS_COH) and a TLB invalidate; channel, copy object, schedule; token. Then the self-test:
+  vmapped; the RPCs; mappings at PB_VA / NOTIFIER_VA and a TLB invalidate; channel, copy object, schedule; token.
+  Both mappings are SYS_COH + VOL, as stock maps them. Stock's `pRmApi->Map` carries OS46 CACHE_SNOOP_ENABLE
+  (mem_utils_gm107.c:452-455, 730, 743), because `PDB_PROP_CL_IS_CHIPSET_IO_COHERENT` is set by default and only Tegra
+  clears it (chipset.c:54-59). The memdesc defers the snoop to the map (g_mem_desc_nvoc.h:639;
+  virt_mem_allocator_gm107.c:428-438). A platform that is not fully coherent then gets SYS_COH (:1216-1228), and VOL
+  comes from the GPU-uncached attribute (:1323-1324, :270-293). The channel buffer's pages stay PCI UNCACHED, as stock
+  allocates them (mem_utils_gm107.c:141-147). Whether that conversion took (`nv_rs_rmapi_os_pages_uc`) is only
+  noted; it does not change the aperture. Then the self-test:
   0xAABBCCDD at three words of a fresh kernel-side page (PRAMIN), one synchronous CE memset of the page (ceutilsMemset /
   `_ceutilsSubmitPushBuffer` / `channelWaitForFreeEntry` / `channelFillGpFifo` / `channelWaitForFinishPayload`, 4 s
   limit each, g_gpu_nvoc.h:907), the words must read 0; then Ready. The submit reads the token back from the notifier
@@ -371,18 +384,20 @@ offline-tested only, nothing of it has run on hardware):**
   kernel_fifo_tu102.c:1311-1318; `r620_usermode_legacy` moves only the clients' window; S9 review).
 - Failure at any step: state Invalid, error note `R620 scrubber: Invalid, Stage 1 zero on allocation stays the scrub
   (step, RM status, errno, client | channel << 1)`; the client is freed when GSP-RM may have it; nothing below it is
-  released before GSP-RM confirmed that free (held for the session, the `golden_held` pattern); after it the buffers
-  and the VA space's tables go; the ChID, TSG id, instance block and the self-test page stay reserved for the session
-  once GSP-RM may have had the channel (a late RC still names the scrubber; deviation from the plan's "clear the ChID
-  and TSG", fail-safe). Stage 1's zero on allocation stays the scrub in every case. The channel buffer's pages go in
-  `end_r620` once GSP-RM confirmed its stop (kept otherwise, as the layer's other system memory); the scrubber's
-  client is not freed at teardown (it ends with GSP-RM's unload, plan S13; H15).
+  released before GSP-RM confirmed that free (held for the session, the `golden_held` pattern); after it a downgrade TLB
+  invalidate of every PDB (`gsp_client::r620_flush_tlb`; a failure holds everything, note `TLB invalidate after the
+  client free failed`), then the buffers, USERD and the VA space's tables go; the ChID, TSG id, instance block and the
+  self-test page stay reserved for the session once GSP-RM may have had the channel (a late RC still names the scrubber;
+  deviation from the plan's "clear the ChID and TSG", fail-safe). Stage 1's zero on allocation stays the scrub in every
+  case. The channel buffer's pages go in `end_r620` once GSP-RM confirmed its stop (kept otherwise, as the layer's other
+  system memory); the scrubber's client is not freed at teardown (it ends with GSP-RM's unload, plan S13; H15).
 - Deviations (stock citations at the code): (a) explicit VA space with the golden context's flags (stock: the device's
   default space, mem_utils_gm107.c:477-478, vaspace.c:229-239); (b) GPPut through PRAMIN + read flush (S9);
   (c) no NV01_EVENT_KERNEL_CALLBACK_EX / EVENT_SET_NOTIFICATION (mem_utils.c:1889-1978, 2063; S13 follow-up);
   (d) built at the first device open, not at state load (mem_mgr_scrub_gp100.c:41-66); (e) the self-test, modelled on
-  `memmgrTestCeUtils` (mem_mgr.c:456-520), which stock runs only for its global CeUtils; (h) SYS_COH mapping if the
-  uncached conversion failed. The plan's order is kept except that the CE is chosen before the client (stock picks it
+  `memmgrTestCeUtils` (mem_mgr.c:456-520), which stock runs only for its global CeUtils. The plan's deviation (h)
+  (SYS_COH only when the uncached conversion failed) is gone since the S10 review: SYS_COH is stock in both cases. The
+  plan's order is kept except that the CE is chosen before the client (stock picks it
   after the subdevice, ce_utils.c:357-365; CPU-side only, no RPC difference).
 - Offline (S10): `cargo test --workspace` (1170 lib tests, 9 new in `scrub_channel`: every RPC over the fake GSP-RM's
   linked queues byte for byte, and a refusal injected at each step, with and without a refused client free, checking
@@ -397,12 +412,43 @@ offline-tested only, nothing of it has run on hardware):**
   COPY engine (H10: runlists / PBDMAs of CE0 and CE1 were never logged) and `copy engine chosen`; `R620 scrubber: RPC
   (step, object or command, status, errno)` with status 0 and errno 0 for steps 7-11 and 13-15 (H9, H16 SKIP_SCRUBBER on
   a bare channel, H17 request-only handles); `channel buffer mapped (first DMA address, runs, PTE aperture,
-  uncached)` with aperture 3 and uncached 1 (H11); `built (ChID, TSG id, token, VA space root)` with a ChID below 8
+  uncached)` with aperture 2 (H11, rescoped in the S10 review: whether the UC conversion succeeds, uncached 1
+  expected, and whether the CE fetches from those pages through the SYS_COH mapping and releases its semaphores
+  correctly; the self-test pass shows the second part); `built (ChID, TSG id, token, VA space root)` with a ChID below 8
   that differs from the golden context's later `R620 golden: ChID and TSG id marked in use` (gsp_route_trace=1);
   `self-test pass, Ready (ChID, token, memset ns, build ns)` (the memset ns is the first H12/H13 data point); no Xid, no
   RC, no `R620 scrubber channel RC`. Then the full regression set (golden status 0, 48 contexts, ctx_churn, torch) and
   two module reloads (watch the unload for GSP-RM errors with the scrubber client still alive: H15). Any RC or Xid on
-  the scrubber's ChID, or a self-test failure, is a stop signal: keep `r620_scrub_ce=0` and report.
+  the scrubber's ChID, a self-test failure, or any error at either unload is a stop signal: keep `r620_scrub_ce=0`
+  and report. Errnos in the scrubber's notes are printed as their magnitude (EIO = 5), unlike the golden context's
+  notes (two's complement).
+- S10 review (offline, on `scrub-s2-s10-fix`):
+  - Blocking, fixed: the channel buffer was mapped SYS_NONCOH when its uncached conversion took. That PTE aperture is
+    not stock's (above), and on this AMD host it would have meant PCIe no-snoop fetches through the IOMMU, which stock
+    never does here. It is now always SysCoh. The same wrong claim is corrected in `ga10x_scrub.rs`,
+    `rmapi_node.c` (`nv_rs_rmapi_os_pages_uc`), `gsp_client::Aperture`, `Ga10xMem::map4k_range` and the golden
+    context's `sys_aperture`, which is now cited to `dmaMapBuffer_GM107`.
+  - Hardening: after a confirmed client free, `release()` issues a downgrade TLB invalidate before it frees the
+    channel buffer's pages and the VA space's tables (the PD3 root included, which the kernel area hands out first
+    fit). `pb_write` now returns EINVAL for a bad offset, so an encoder error fails the submit at once instead of after
+    the 4 s wait. Scrubber notes print errno magnitudes.
+  - Documented, unchanged: the scrubber's root alloc sends hObject = the client, as every R620 root alloc does
+    (`gsp_route.rs:487`, golden; hardware-accepted). Stock sends NV01_NULL_OBJECT (rpc.h:87-88, rpc.c:11778-11780).
+  - Known and accepted for the mode-1 run: the build runs under the RM API node lock at the session's first open,
+    including an open from modeset (`nv_rs_rmapi_kernel_open_gpu`). The worst case is two 4 s waits plus RPC timeouts.
+    During that time every ioctl, close and RC/POST_EVENT delivery waits, and the 64-slot event ring drops events once
+    it is full. That is acceptable for the mode-1 run because the first open of a session has no other GPU work, and the
+    run report must say so. The scrubber holds one of the 64 VA-space slots for the session (50 with the golden context
+    and 48 client contexts). Once GSP-RM may have had the channel, the ChID, TSG id, instance block and self-test page
+    stay reserved even when the failure came before any submit (at most 1 ChID, 1 TSG id and 2 pages per session).
+    Pre-existing and shared with the golden context: on a transport error `vas_kernel_side` frees the server-PDE
+    directories although GSP-RM may have accepted the control. A problem needs two faults in a row; not changed.
+  - Offline validation of the fixes: `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`,
+    `cargo test --workspace` (1170 lib tests, including the `scrub_channel` and `fake_gsp` ones), `make -j6 modules`
+    (gate passes, largest stack 984, no new Rust or C warnings), `tools/test_pci_bridge.sh`, and
+    `tools/vm/run_guest.py` with and without `--iommu` (both passed). Nothing has run on hardware. The SYS_COH
+    channel-buffer mapping, the release-path TLB invalidate and the new notes are first seen in the S10 hardware run
+    above.
 
 ## 0. Latest status (2026-12-02): CUDA on RTX 4090 (AD102) through the R620 Ada runtime
 
