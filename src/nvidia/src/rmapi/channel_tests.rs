@@ -360,6 +360,14 @@ pub(super) struct TestOs {
     /// Every `zero_video` request (gpu, offset, bytes, kind), and what it answers (OK when `None`).
     pub zeroed: Vec<(u32, u64, u64, u8)>,
     pub zero_status: Option<NvStatus>,
+    /// The copy-engine scrubber (Off unless a test sets it): what `vidmem_scrubber` answers, every submit
+    /// (gpu, base, size), every wait's id, how often it was invalidated, and the failures to inject.
+    pub scrubber: memory::ScrubberState,
+    pub scrub_submits: Vec<(u32, u64, u64)>,
+    pub scrub_waits: Vec<u64>,
+    pub scrub_invalidated: u32,
+    pub scrub_submit_failure: Option<memory::ScrubFailure>,
+    pub scrub_wait_failure: Option<NvStatus>,
 }
 
 impl OsMemory for TestOs {
@@ -385,6 +393,32 @@ impl OsMemory for TestOs {
     fn zero_video(&mut self, gpu: u32, offset: u64, bytes: u64, pte_kind: u8) -> NvStatus {
         self.zeroed.push((gpu, offset, bytes, pte_kind));
         self.zero_status.unwrap_or(status::OK)
+    }
+    fn vidmem_scrubber(&mut self, _: u32) -> memory::ScrubberState {
+        self.scrubber
+    }
+    fn vidmem_scrub_submit(
+        &mut self,
+        gpu: u32,
+        base: u64,
+        size: u64,
+    ) -> Result<u64, memory::ScrubFailure> {
+        if let Some(failure) = self.scrub_submit_failure {
+            return Err(failure);
+        }
+        self.scrub_submits.push((gpu, base, size));
+        Ok(self.scrub_submits.len() as u64)
+    }
+    fn vidmem_scrub_wait(&mut self, _: u32, id: u64) -> Result<u64, NvStatus> {
+        self.scrub_waits.push(id);
+        match self.scrub_wait_failure {
+            Some(failure) => Err(failure),
+            None => Ok(id),
+        }
+    }
+    fn vidmem_scrub_invalidate(&mut self, _: u32) {
+        self.scrub_invalidated += 1;
+        self.scrubber = memory::ScrubberState::Invalid;
     }
     fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
         Ok(())
@@ -4077,4 +4111,114 @@ fn r620_video_grants_are_zeroed_before_they_exist_and_fail_closed() {
     };
     assert_eq!((at, size), (offset, bytes));
     assert_eq!(world.os.zeroed[1], (GPU, at, size, pte_kind));
+}
+
+/// With a Valid copy-engine scrubber (`r620_scrub_ce=2`, scrub plan S11) an R620 grant is zeroed by one synchronous
+/// memset per scrub run, waited for, and the CPU path is not asked. A wait that times out invalidates the scrubber and
+/// keeps the frames for the session (a late memset must not clear a later owner's data): the allocation fails with
+/// INVALID_STATE, the CPU path zeroes the kept frames too, and a row no client owns holds them, so the next grant gets
+/// other frames, zeroed by the CPU path. A submit that never reached the GPU falls back to the CPU path for the same
+/// grant.
+#[test]
+fn r620_video_grants_use_the_copy_engine_scrubber_and_keep_frames_it_may_still_write() {
+    let mut world = World::new();
+    let client = world.client;
+    world.node.gpus.facts_mut(GPU).unwrap().r620_identity.boot42 = Some(0x1920_0000);
+    world.os.scrubber = memory::ScrubberState::Valid;
+    let first = 0x5c00_00b0;
+    assert_eq!(
+        world
+            .alloc(DEVICE, first, memory::CLASS_VIDEO, &video_params(client))
+            .0,
+        0
+    );
+    let object = world.node.classes.memory.find(client, first).unwrap();
+    let Backing::Video {
+        offset: at, bytes, ..
+    } = object.backing
+    else {
+        panic!("{object:?}")
+    };
+    assert_eq!(world.os.scrub_submits, [(GPU, at, bytes)]);
+    assert_eq!(world.os.scrub_waits, [1]);
+    assert!(world.os.zeroed.is_empty(), "no CPU zero");
+    // the wait times out: refused, the frames are kept, the scrubber is invalid
+    world.os.scrub_wait_failure = Some(status::TIMEOUT);
+    let lost = 0x5c00_00b1;
+    assert_eq!(
+        world
+            .alloc(DEVICE, lost, memory::CLASS_VIDEO, &video_params(client))
+            .0,
+        status::INVALID_STATE.0
+    );
+    assert!(world.node.classes.memory.find(client, lost).is_none());
+    assert!(world.node.classes.find(client, lost).is_none());
+    let (_, kept_at, kept_bytes) = world.os.scrub_submits[1];
+    assert_eq!(world.os.scrub_waits, [1, 2]);
+    assert_eq!(world.os.scrub_invalidated, 1);
+    let kept = world.node.classes.memory.find(0, 0).unwrap();
+    assert!(kept.duped);
+    assert!(matches!(
+        kept.backing,
+        Backing::Video { offset, bytes, .. } if (offset, bytes) == (kept_at, kept_bytes)
+    ));
+    assert_eq!(
+        world.os.zeroed.len(),
+        1,
+        "the kept frames are zeroed by the CPU too"
+    );
+    assert_eq!(
+        (world.os.zeroed[0].1, world.os.zeroed[0].2),
+        (kept_at, kept_bytes)
+    );
+    let kept_rows = world
+        .node
+        .classes
+        .memory
+        .objects
+        .iter()
+        .flatten()
+        .filter(|o| o.client == 0 && o.handle == 0)
+        .count();
+    // the scrubber is invalid now: the next grant takes other frames and the CPU path
+    let next = 0x5c00_00b2;
+    assert_eq!(
+        world
+            .alloc(DEVICE, next, memory::CLASS_VIDEO, &video_params(client))
+            .0,
+        0
+    );
+    let object = world.node.classes.memory.find(client, next).unwrap();
+    let Backing::Video { offset, .. } = object.backing else {
+        panic!("{object:?}")
+    };
+    assert!(offset >= kept_at + kept_bytes || offset + bytes <= kept_at);
+    assert_eq!(world.os.scrub_submits.len(), 2);
+    assert_eq!(world.os.zeroed.len(), 2);
+    // a submit that never reached the GPU: the CPU path zeroes the same grant, nothing more is kept
+    world.os.scrubber = memory::ScrubberState::Valid;
+    world.os.scrub_wait_failure = None;
+    world.os.scrub_submit_failure = Some(memory::ScrubFailure::unsent(status::TIMEOUT));
+    let fallback = 0x5c00_00b3;
+    assert_eq!(
+        world
+            .alloc(DEVICE, fallback, memory::CLASS_VIDEO, &video_params(client))
+            .0,
+        0
+    );
+    assert_eq!(world.os.scrub_invalidated, 2);
+    assert_eq!(world.os.zeroed.len(), 3);
+    assert!(world.node.classes.memory.find(client, fallback).is_some());
+    let unowned = |world: &World| {
+        world
+            .node
+            .classes
+            .memory
+            .objects
+            .iter()
+            .flatten()
+            .filter(|o| o.client == 0 && o.handle == 0)
+            .count()
+    };
+    assert_eq!(unowned(&world), kept_rows, "nothing more is kept");
 }

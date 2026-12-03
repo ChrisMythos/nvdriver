@@ -1184,6 +1184,42 @@ pub struct MappingContext {
     pub caching: u32,
 }
 
+/// A GPU's VRAM scrubber as the memory objects see it ([`OsMemory::vidmem_scrubber`]): stock PMA's
+/// `scrubberValid` (PMA_SCRUBBER_VALID / PMA_SCRUBBER_INVALID, phys_mem_allocator_util.h:44-45; valid
+/// from `pmaRegMemScrub`, invalid from `pmaUnregMemScrub` or a failed submit, phys_mem_allocator.c:
+/// 340-360, 1427-1443, 1522-1541), plus Off: no scrubber, as a PMA without scrub-on-free.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrubberState {
+    /// No copy-engine scrubber: every provider but the R620 one, and the R620 one unless
+    /// `r620_scrub_ce=2` and it was built. Grants are zeroed by [`OsMemory::zero_video`].
+    #[default]
+    Off,
+    Valid,
+    /// It failed: nothing is submitted to it again in this session.
+    Invalid,
+}
+
+/// A copy-engine memset the provider could not submit or confirm ([`OsMemory::vidmem_scrub_submit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrubFailure {
+    pub status: NvStatus,
+    /// The copy engine may still write the range later: a kick of it reached (or may yet reach) the GPU
+    /// and its completion was not seen. Its frames must not go to an owner again in this session, or a
+    /// late memset would clear that owner's data (scrub plan S9 review). `false`: nothing of it was
+    /// handed to the GPU.
+    pub may_write: bool,
+}
+
+impl ScrubFailure {
+    /// A memset nothing of which reached the GPU.
+    pub const fn unsent(status: NvStatus) -> Self {
+        Self {
+            status,
+            may_write: false,
+        }
+    }
+}
+
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
@@ -1373,6 +1409,119 @@ pub trait OsMemory {
     fn zero_video(&mut self, _gpu: u32, _offset: u64, _bytes: u64, _pte_kind: u8) -> NvStatus {
         status::OK
     }
+    /// The copy-engine scrubber of `gpu` (VRAM scrub plan S11, stock PMA's scrubber object). Off by
+    /// default: providers without one keep their behaviour. The calls below are made with the RM API's
+    /// lock held, as stock's PMA calls hold its scrubber-valid lock (phys_mem_allocator.c:780, 1427).
+    fn vidmem_scrubber(&mut self, _gpu: u32) -> ScrubberState {
+        ScrubberState::Off
+    }
+    /// Submits a memset to 0 of `size` bytes of video memory at FB offset `base` (one scrub item:
+    /// `size` at most `scrub_channel::ITEM_MAX_BYTES`, the longest run `_scrubCombinePages` builds) to
+    /// the scrubber and returns its work id without waiting: `_scrubMemory` with ASYNC | PIPELINED
+    /// (mem_scrub.c:1047-1093) through `ceutilsMemset_IMPL` (ce_utils.c:650-773). Ids grow by one per
+    /// submit and complete in order. A failure leaves the scrubber Invalid (as stock invalidates PMA's
+    /// scrubber when `scrubSubmitPages` fails, phys_mem_allocator.c:1522-1541).
+    fn vidmem_scrub_submit(
+        &mut self,
+        _gpu: u32,
+        _base: u64,
+        _size: u64,
+    ) -> Result<u64, ScrubFailure> {
+        Err(ScrubFailure::unsent(status::NOT_SUPPORTED))
+    }
+    /// The work id the scrubber last completed (`_scrubCheckProgress` -> `ceutilsUpdateProgress_IMPL`,
+    /// mem_scrub.c:999-1039, ce_utils.c:916-951); 0 without a scrubber.
+    fn vidmem_scrub_progress(&mut self, _gpu: u32) -> u64 {
+        0
+    }
+    /// Waits until work `id` completed, at most `GPU_TIMEOUT_DEFAULT` (4 s, g_gpu_nvoc.h:907;
+    /// `_waitForPayload`, mem_scrub.c:908-962), and returns the progress. A timeout (`TIMEOUT`) leaves
+    /// the scrubber Invalid, and everything not completed may still be written.
+    fn vidmem_scrub_wait(&mut self, _gpu: u32, _id: u64) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Marks the scrubber Invalid for the rest of the session (PMA's `scrubberValid` =
+    /// PMA_SCRUBBER_INVALID after a failed submit, phys_mem_allocator.c:1537).
+    fn vidmem_scrub_invalidate(&mut self, _gpu: u32) {}
+}
+
+/// How a client grant of the R620 session was zeroed ([`zero_grant`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantZero {
+    Zeroed,
+    /// Not zeroed: the allocation fails with this status and the frames stay free.
+    Refused(NvStatus),
+    /// The copy engine may still write the frames (a memset of them was kicked and never seen to
+    /// complete): the allocation fails with this status and the caller keeps the frames for the
+    /// session, so no later owner's data can be cleared by it. They were zeroed by the CPU path too, so
+    /// nothing of the previous owner stays readable in them.
+    Kept(NvStatus),
+}
+
+/// Zeroes a client grant of the R620 session before its object exists (scrub plan S11): with a Valid
+/// copy-engine scrubber ([`OsMemory::vidmem_scrubber`]) a synchronous memset of it, as
+/// `ceutilsMemset_IMPL` without ASYNC (ce_utils.c:650-773: submit, then `channelWaitForFinishPayload`):
+/// one scrub item per run of [`crate::gpu::ce_utils::scrub_runs`] (at most `SCRUB_MAX_BYTES_PER_LINE` each, the
+/// grant's frame size), then a wait for the last one (ids complete in order). Otherwise, and whenever the
+/// scrubber failed before any part of the memset reached the GPU, the CPU path,
+/// [`OsMemory::zero_video`] (Stage 1). A failure invalidates the scrubber (phys_mem_allocator.c:1537).
+/// A failure after a part may have reached the GPU keeps the frames ([`GrantZero::Kept`], status
+/// INVALID_STATE, stock's refusal while its scrubber is invalid, phys_mem_allocator.c:777-788) after the
+/// CPU path zeroed them as well: a late memset writes zeros over zeros.
+///
+/// Stock zeroes on free and hands out frames its scrubber finished (PMA_ALLOCATE_RESULT_IS_ZERO,
+/// phys_mem_allocator.c:693); a synchronous memset at allocation is the layer's interim step until the
+/// scrub-on-free state machine (plan S12) uses the same scrubber.
+pub fn zero_grant(os: &mut dyn OsMemory, gpu: u32, grant: &Video) -> GrantZero {
+    let runs = crate::gpu::ce_utils::scrub_runs(grant.offset, grant.size, grant.page);
+    if let Some(runs) = runs
+        && os.vidmem_scrubber(gpu) == ScrubberState::Valid
+    {
+        match ce_zero(os, gpu, runs) {
+            Ok(()) => return GrantZero::Zeroed,
+            Err(failure) => {
+                os.vidmem_scrub_invalidate(gpu);
+                if failure.may_write {
+                    let _ = os.zero_video(gpu, grant.offset, grant.size, grant.pte_kind);
+                    return GrantZero::Kept(status::INVALID_STATE);
+                }
+            }
+        }
+    }
+    match os.zero_video(gpu, grant.offset, grant.size, grant.pte_kind) {
+        status::OK => GrantZero::Zeroed,
+        refused => GrantZero::Refused(refused),
+    }
+}
+
+/// The copy-engine part of [`zero_grant`]: every run submitted, then the wait for the last.
+fn ce_zero(
+    os: &mut dyn OsMemory,
+    gpu: u32,
+    runs: crate::gpu::ce_utils::ScrubRuns,
+) -> Result<(), ScrubFailure> {
+    let mut last = None;
+    for (base, size) in runs {
+        match os.vidmem_scrub_submit(gpu, base, size) {
+            Ok(id) => last = Some(id),
+            // an earlier run of this grant may still be in flight
+            Err(failure) => {
+                return Err(ScrubFailure {
+                    may_write: failure.may_write || last.is_some(),
+                    ..failure
+                });
+            }
+        }
+    }
+    let Some(id) = last else {
+        return Ok(());
+    };
+    os.vidmem_scrub_wait(gpu, id)
+        .map(|_| ())
+        .map_err(|status| ScrubFailure {
+            status,
+            may_write: true,
+        })
 }
 
 /// No operating-system side: page allocation and pinning are unavailable.
@@ -1798,17 +1947,23 @@ impl<A: RmAlloc> Table<A> {
             return true;
         }
         if matches!(object.backing, Backing::Video { .. }) && os.video_reuse_blocked(object.gpu) {
-            let kept = Object {
-                client: 0,
-                handle: 0,
-                p2p: 0,
-                duped: true,
-                ..*object
-            };
-            return self.insert(kept).is_ok() || self.pin_export(object.gpu, object.backing);
+            return self.keep_video(object);
         }
         release(object, os);
         false
+    }
+    /// Keeps the video memory of `object` allocated for good: a row no client owns (client 0, handle 0, duped, as
+    /// `gsp_route::keep_channel_video` keeps a channel's memory), or, when the table has no room for that row, an
+    /// export pin. `video_alloc` never hands its frames out again and the statistics count them. Whether it is kept.
+    pub fn keep_video(&mut self, object: &Object) -> bool {
+        let kept = Object {
+            client: 0,
+            handle: 0,
+            p2p: 0,
+            duped: true,
+            ..*object
+        };
+        self.insert(kept).is_ok() || self.pin_export(object.gpu, object.backing)
     }
     /// Forgets the video memory range at `offset` that no object holds any more (the
     /// frames a channel kept for its USERD after their object was freed). Stage 1 of the VRAM scrub leaves this as it

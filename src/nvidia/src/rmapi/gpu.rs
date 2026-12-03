@@ -4545,19 +4545,34 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return scrub_status;
         }
         // Stock hands out only frames its PMA scrubbed on free (PMA_ALLOCATE_RESULT_IS_ZERO,
-        // phys_mem_allocator.c:686-693); the R620 path has no scrubber yet, so the frames are zeroed
-        // here, before any object or reply exists. A grant that cannot be zeroed is refused (stock's
-        // INVALID_STATE while its scrubber is invalid, phys_mem_allocator.c:777-788): nothing was
-        // recorded, so the frames simply stay free.
+        // phys_mem_allocator.c:686-693); the R620 path has no scrub-on-free yet, so the frames are
+        // zeroed here, before any object or reply exists (`memory::zero_grant`: the copy-engine
+        // scrubber's memset when it is Valid, else the CPU path). A grant that cannot be zeroed is
+        // refused (stock's INVALID_STATE while its scrubber is invalid, phys_mem_allocator.c:777-788):
+        // nothing was recorded, so the frames simply stay free. Frames a memset may still write are
+        // kept for the session instead, as a row no client owns, so no later owner's data meets it.
         if r620 {
-            let zeroed = self.os.zero_video(
-                device.gpu_id,
-                granted.offset,
-                granted.size,
-                granted.pte_kind,
-            );
-            if zeroed != status::OK {
-                return zeroed;
+            match memory::zero_grant(self.os, device.gpu_id, &granted) {
+                memory::GrantZero::Zeroed => {}
+                memory::GrantZero::Refused(refused) => return refused,
+                memory::GrantZero::Kept(refused) => {
+                    let kept = memory::Object {
+                        client: object.client,
+                        handle: object.handle,
+                        gpu: device.gpu_id,
+                        size: granted.size,
+                        backing: Backing::Video {
+                            offset: granted.offset,
+                            bytes: granted.size,
+                            page: granted.page,
+                            pte_kind: granted.pte_kind,
+                        },
+                        p2p: 0,
+                        duped: false,
+                    };
+                    self.classes.memory.keep_video(&kept);
+                    return refused;
+                }
             }
         }
         let rc = self.memory_entry(

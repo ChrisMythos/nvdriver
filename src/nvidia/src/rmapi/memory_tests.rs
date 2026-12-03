@@ -18,7 +18,8 @@ use super::client::UserWrites;
 use super::escape;
 use super::gpu::GpuFacts;
 use super::memory::{
-    Backing, Extent, MappingContext, Object, OsMemory, OsToken, Table, VideoRegion, PARAMS,
+    zero_grant, Backing, Extent, GrantZero, MappingContext, NoOs, Object, OsMemory, OsToken,
+    ScrubFailure, ScrubberState, Table, Video, VideoRegion, PARAMS,
 };
 use super::node::{Call, ControlNode, Step};
 use super::server::Caller;
@@ -54,6 +55,17 @@ struct Recorder {
     lock_status: u32,
     /// What `video_reuse_blocked` answers (the oracle's fixture has no stale TLBs: false).
     reuse_blocked: bool,
+    /// The copy-engine scrubber (scrub plan S11; the oracle's fixture has none: Off). Its submits (base, size), the
+    /// ids waited for, how often it was invalidated, the CPU zeroes (offset, bytes), and what to inject: a failure
+    /// of the n-th submit (0-based), of the wait, of the CPU zero. None of it is written to `events`.
+    scrubber: ScrubberState,
+    scrub_submits: Vec<(u64, u64)>,
+    scrub_waits: Vec<u64>,
+    scrub_invalidated: u32,
+    zeroed: Vec<(u64, u64)>,
+    scrub_submit_failure: Option<(usize, ScrubFailure)>,
+    scrub_wait_failure: Option<NvStatus>,
+    zero_status: Option<NvStatus>,
 }
 
 impl Recorder {
@@ -207,6 +219,30 @@ impl OsMemory for Recorder {
     fn unmap_video(&mut self, _: u32, _: u64) {}
     fn video_reuse_blocked(&mut self, _: u32) -> bool {
         self.reuse_blocked
+    }
+    fn zero_video(&mut self, _: u32, offset: u64, bytes: u64, _: u8) -> NvStatus {
+        self.zeroed.push((offset, bytes));
+        self.zero_status.unwrap_or(status::OK)
+    }
+    fn vidmem_scrubber(&mut self, _: u32) -> ScrubberState {
+        self.scrubber
+    }
+    fn vidmem_scrub_submit(&mut self, _: u32, base: u64, size: u64) -> Result<u64, ScrubFailure> {
+        if let Some((n, failure)) = self.scrub_submit_failure
+            && n == self.scrub_submits.len()
+        {
+            return Err(failure);
+        }
+        self.scrub_submits.push((base, size));
+        Ok(100 + self.scrub_submits.len() as u64)
+    }
+    fn vidmem_scrub_wait(&mut self, _: u32, id: u64) -> Result<u64, NvStatus> {
+        self.scrub_waits.push(id);
+        self.scrub_wait_failure.map_or(Ok(id), Err)
+    }
+    fn vidmem_scrub_invalidate(&mut self, _: u32) {
+        self.scrub_invalidated += 1;
+        self.scrubber = ScrubberState::Invalid;
     }
 }
 
@@ -870,4 +906,205 @@ fn video_extents_list_rows_and_pins_of_one_gpu_by_base() {
     assert_eq!(table.video_extents(GPU + 1).unwrap(), [extent(&other)]);
     assert!(table.uvm_pin_put(pin, &mut os));
     assert_eq!(table.video_extents(GPU).unwrap(), [extent(&a), extent(&b)]);
+}
+
+// ---- the copy-engine scrubber (VRAM scrub plan S11) ----
+
+/// A provider without a scrubber (every one but the R620 kernel provider): Off, submits NOT_SUPPORTED with nothing
+/// sent, progress 0, waits NOT_SUPPORTED; invalidating it does nothing.
+#[test]
+fn os_memory_scrubber_defaults_are_off() {
+    let mut os = NoOs;
+    assert_eq!(ScrubberState::default(), ScrubberState::Off);
+    assert_eq!(os.vidmem_scrubber(GPU), ScrubberState::Off);
+    assert_eq!(
+        os.vidmem_scrub_submit(GPU, 0x20_0000, 0x1000),
+        Err(ScrubFailure::unsent(status::NOT_SUPPORTED))
+    );
+    assert_eq!(os.vidmem_scrub_progress(GPU), 0);
+    assert_eq!(os.vidmem_scrub_wait(GPU, 1), Err(status::NOT_SUPPORTED));
+    os.vidmem_scrub_invalidate(GPU);
+    assert_eq!(os.vidmem_scrubber(GPU), ScrubberState::Off);
+    // and a grant is zeroed by the CPU path, which by default zeroes nothing and answers OK
+    let grant = Video {
+        offset: 0x20_0000,
+        size: 0x20_0000,
+        page: 0x20_0000,
+        pte_kind: 0,
+    };
+    assert_eq!(zero_grant(&mut os, GPU, &grant), GrantZero::Zeroed);
+}
+
+const GIB: u64 = 1 << 30;
+
+fn grant_of(size: u64, page: u64) -> Video {
+    Video {
+        offset: 0x20_0000,
+        size,
+        page,
+        pte_kind: 6,
+    }
+}
+
+/// Off or Invalid: only the CPU path, its status passed on.
+#[test]
+fn zero_grant_without_a_valid_scrubber_takes_the_cpu_path() {
+    for state in [ScrubberState::Off, ScrubberState::Invalid] {
+        let mut os = Recorder {
+            scrubber: state,
+            ..Recorder::default()
+        };
+        let g = grant_of(GIB, 0x20_0000);
+        assert_eq!(zero_grant(&mut os, GPU, &g), GrantZero::Zeroed);
+        assert_eq!(os.zeroed, [(g.offset, g.size)]);
+        assert!(os.scrub_submits.is_empty() && os.scrub_waits.is_empty());
+        os.zero_status = Some(status::INVALID_STATE);
+        assert_eq!(
+            zero_grant(&mut os, GPU, &g),
+            GrantZero::Refused(status::INVALID_STATE)
+        );
+        assert_eq!(os.scrub_invalidated, 0);
+        assert!(os.events.is_empty());
+    }
+}
+
+/// Valid: one submit per scrub run (`_scrubCombinePages`: at most SCRUB_MAX_BYTES_PER_LINE, whole frames), covering
+/// the grant exactly, then one wait for the last id; no CPU zero.
+#[test]
+fn zero_grant_submits_one_memset_per_scrub_run_and_waits_for_the_last() {
+    let mut os = Recorder {
+        scrubber: ScrubberState::Valid,
+        ..Recorder::default()
+    };
+    let small = grant_of(0x40_0000, 0x20_0000);
+    assert_eq!(zero_grant(&mut os, GPU, &small), GrantZero::Zeroed);
+    assert_eq!(os.scrub_submits, [(small.offset, small.size)]);
+    assert_eq!(os.scrub_waits, [101]);
+    assert!(os.zeroed.is_empty());
+    // 9 GiB in 2 MiB frames: runs of 0xffe00000 bytes (2047 frames), the last one shorter
+    let mut os = Recorder {
+        scrubber: ScrubberState::Valid,
+        ..Recorder::default()
+    };
+    let big = grant_of(9 * GIB, 0x20_0000);
+    assert_eq!(zero_grant(&mut os, GPU, &big), GrantZero::Zeroed);
+    let mut at = big.offset;
+    for &(base, size) in &os.scrub_submits {
+        assert_eq!(base, at);
+        assert!(size <= 0xffe0_0000 && size % big.page == 0);
+        at += size;
+    }
+    assert_eq!(at, big.offset + big.size);
+    assert_eq!(os.scrub_submits.len(), 3);
+    assert_eq!(os.scrub_waits, [103]);
+    assert!(os.zeroed.is_empty());
+    assert_eq!(os.scrub_invalidated, 0);
+    // a grant that is not whole frames (never from `video_alloc`) is not split: the CPU path takes it
+    let mut os = Recorder {
+        scrubber: ScrubberState::Valid,
+        ..Recorder::default()
+    };
+    let odd = grant_of(0x30_0000, 0x20_0000);
+    assert_eq!(zero_grant(&mut os, GPU, &odd), GrantZero::Zeroed);
+    assert!(os.scrub_submits.is_empty());
+    assert_eq!(os.zeroed, [(odd.offset, odd.size)]);
+    assert_eq!(os.scrub_invalidated, 0);
+}
+
+/// A first submit that never reached the GPU: the scrubber is invalidated and the CPU path zeroes the grant, which
+/// is handed out. A failure once a part may have reached the GPU (an earlier run submitted, a kick that may still
+/// land, a wait that timed out): invalidated, zeroed by the CPU too, and kept (INVALID_STATE).
+#[test]
+fn zero_grant_keeps_frames_a_memset_may_still_write() {
+    /// (which submit fails and how, how the wait fails, the outcome)
+    type Case = (Option<(usize, ScrubFailure)>, Option<NvStatus>, GrantZero);
+    let big = grant_of(9 * GIB, 0x20_0000);
+    let cases: [Case; 5] = [
+        (
+            Some((0, ScrubFailure::unsent(status::TIMEOUT))),
+            None,
+            GrantZero::Zeroed,
+        ),
+        (
+            Some((
+                0,
+                ScrubFailure {
+                    status: status::INVALID_STATE,
+                    may_write: true,
+                },
+            )),
+            None,
+            GrantZero::Kept(status::INVALID_STATE),
+        ),
+        (
+            Some((2, ScrubFailure::unsent(status::TIMEOUT))),
+            None,
+            GrantZero::Kept(status::INVALID_STATE),
+        ),
+        (
+            None,
+            Some(status::TIMEOUT),
+            GrantZero::Kept(status::INVALID_STATE),
+        ),
+        (
+            None,
+            Some(status::INVALID_STATE),
+            GrantZero::Kept(status::INVALID_STATE),
+        ),
+    ];
+    for (submit, wait, expected) in cases {
+        let mut os = Recorder {
+            scrubber: ScrubberState::Valid,
+            scrub_submit_failure: submit,
+            scrub_wait_failure: wait,
+            ..Recorder::default()
+        };
+        assert_eq!(
+            zero_grant(&mut os, GPU, &big),
+            expected,
+            "{submit:?} {wait:?}"
+        );
+        assert_eq!(os.scrub_invalidated, 1);
+        assert_eq!(os.scrubber, ScrubberState::Invalid);
+        assert_eq!(
+            os.zeroed,
+            [(big.offset, big.size)],
+            "the CPU zero runs once"
+        );
+        // a failed submit is not followed by a wait
+        assert_eq!(os.scrub_waits.len(), usize::from(submit.is_none()));
+    }
+    // the CPU zero of the fallback can still refuse
+    let mut os = Recorder {
+        scrubber: ScrubberState::Valid,
+        scrub_submit_failure: Some((0, ScrubFailure::unsent(status::INVALID_ARGUMENT))),
+        zero_status: Some(status::INVALID_STATE),
+        ..Recorder::default()
+    };
+    assert_eq!(
+        zero_grant(&mut os, GPU, &big),
+        GrantZero::Refused(status::INVALID_STATE)
+    );
+}
+
+/// `keep_video` holds the frames for good as a row no client owns, so `video_alloc` never hands them out again.
+#[test]
+fn kept_video_is_never_granted_again() {
+    let mut table: Table = Table::new();
+    let a = grant(&mut table, GPU, 1, 10);
+    let removed = table.remove(1, 10).unwrap();
+    assert_eq!(next_offset(&mut table, GPU), extent(&a).base);
+    assert!(table.keep_video(&removed));
+    assert!(next_offset(&mut table, GPU) > extent(&a).last);
+    let kept = table.find(0, 0).unwrap();
+    assert_eq!(
+        kept,
+        Object {
+            client: 0,
+            handle: 0,
+            p2p: 0,
+            duped: true,
+            ..a
+        }
+    );
 }
