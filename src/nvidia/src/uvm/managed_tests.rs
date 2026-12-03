@@ -778,3 +778,416 @@ fn prefetch_matches_the_stock_heuristic() {
     assert!(prefetched > PREFETCH_CASES.len() / 4, "{prefetched}");
     assert_eq!(PREFETCH_THRESHOLD_DEFAULT, 51);
 }
+
+// ---- stage S4b: lazy population (`uvm_managed=2`) ----
+
+#[test]
+fn the_mmap_bound_is_gone_for_lazy_ranges_only() {
+    // plan S4b: "managed_alloc_1g and an 8 GiB allocation succeed"; eager modes keep the 256 MiB bound
+    for len in [256 * MIB, 1024 * MIB, 8192 * MIB, 4096] {
+        assert!(mmap_length_ok(true, len), "lazy {len:#x}");
+    }
+    assert!(mmap_length_ok(false, 256 * MIB));
+    for len in [256 * MIB + 4096, 1024 * MIB, 8192 * MIB] {
+        assert!(!mmap_length_ok(false, len), "eager {len:#x}");
+    }
+    for lazy in [false, true] {
+        assert!(!mmap_length_ok(lazy, 0));
+        assert!(!mmap_length_ok(lazy, 4095));
+        assert!(!mmap_length_ok(lazy, MIB + 1));
+    }
+    // the range's page count is a u32: 16 TiB of VA
+    assert!(mmap_length_ok(true, RANGE_MAX_PAGES * PAGE_SIZE));
+    assert!(!mmap_length_ok(true, (RANGE_MAX_PAGES + 1) * PAGE_SIZE));
+    assert_eq!(EAGER_MAX_BYTES, 256 * MIB);
+}
+
+#[test]
+fn mode_2_needs_faults_mode_3_else_it_runs_as_1() {
+    assert_eq!(managed_mode(2, 3), (2, None));
+    for faults in [0, 1, 2] {
+        assert_eq!(
+            managed_mode(2, faults),
+            (1, Some(LazyFallback::FaultsMode(faults)))
+        );
+    }
+    // modes 0 and 1 are what they were, whatever the fault buffer does
+    for param in [0, 1] {
+        for faults in 0..4 {
+            assert_eq!(managed_mode(param, faults), (param, None));
+        }
+    }
+}
+
+const READY: TreeService = TreeService {
+    r620: true,
+    servicing: true,
+    channel: true,
+};
+
+#[test]
+fn a_lazy_mmap_needs_every_tree_of_the_process_ready() {
+    assert_eq!(
+        lazy_choice(2, []),
+        Ok(true),
+        "no tree yet: decided at the tree's creation"
+    );
+    assert_eq!(lazy_choice(2, [READY, READY]), Ok(true));
+    for mode in [0, 1] {
+        assert_eq!(lazy_choice(mode, [READY]), Ok(false));
+        assert_eq!(lazy_choice(mode, []), Ok(false));
+    }
+    let not_serviced = TreeService {
+        servicing: false,
+        ..READY
+    };
+    let no_channel = TreeService {
+        channel: false,
+        ..READY
+    };
+    let other_gpu = TreeService {
+        r620: false,
+        ..READY
+    };
+    assert_eq!(
+        lazy_choice(2, [READY, not_serviced]),
+        Err(NotReady::FaultBuffer)
+    );
+    assert_eq!(lazy_choice(2, [no_channel]), Err(NotReady::Channel));
+    assert_eq!(
+        lazy_choice(2, [other_gpu, no_channel]),
+        Err(NotReady::NotR620)
+    );
+    // the fault buffer decides before the channel: a registered buffer needs a Ready channel anyway
+    assert_eq!(
+        tree_ready(TreeService {
+            servicing: false,
+            channel: false,
+            ..READY
+        }),
+        Err(NotReady::FaultBuffer)
+    );
+    assert_eq!(tree_ready(READY), Ok(()));
+}
+
+#[test]
+fn a_lazy_block_takes_one_chunk_only_when_whole_and_untouched_by_a_munmap() {
+    let full = geometry(0x7f00_0000_0000, 4 * MIB);
+    let b = full.block(0).unwrap();
+    assert_eq!(lazy_chunk_order(&b, &b.window_mask()), 9);
+    let mut cut = b.window_mask();
+    cut.clear(17);
+    assert_eq!(lazy_chunk_order(&b, &cut), 0);
+    let edge = geometry(0x7f00_0010_0000, 2 * MIB).block(0).unwrap();
+    assert_eq!(lazy_chunk_order(&edge, &edge.window_mask()), 0);
+}
+
+/// Where a lazily populated block is, as the plan names the states: nowhere, populated (system memory, no GPU tree),
+/// mapped in some trees (a bit per tree).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LazyState {
+    Nowhere,
+    Populated,
+    Mapped(u8),
+}
+
+const TREES: usize = 3;
+
+const NOTHING_STEPS: Steps = Steps {
+    populate: None,
+    map: false,
+    insert_cpu: false,
+};
+
+/// One block driven through `steps` as the kernel drives it: populate (zeroed), then map in the request's tree, then
+/// insert CPU pages. Its backing holds one value; a processor reads it only through a mapping.
+#[derive(Clone, Debug)]
+struct ModelBlock {
+    lazy: bool,
+    populated: bool,
+    /// What the backing holds; `None`: there is none.
+    data: Option<u32>,
+    /// The memcg charge of the population (`Populate::account`).
+    account: Option<bool>,
+    populations: u32,
+    mapped: [bool; TREES],
+    cpu: bool,
+}
+
+impl ModelBlock {
+    fn new(lazy: bool) -> Self {
+        // an eagerly backed block is populated (and zeroed) at mmap, mapped in every tree that exists then
+        Self {
+            lazy,
+            populated: !lazy,
+            data: (!lazy).then_some(0),
+            account: (!lazy).then_some(true),
+            populations: u32::from(!lazy),
+            mapped: [!lazy; TREES],
+            cpu: false,
+        }
+    }
+
+    fn state(&self) -> LazyState {
+        let mask = (0..TREES).fold(0u8, |m, t| m | (u8::from(self.mapped[t]) << t));
+        match (self.populated, mask) {
+            (false, _) => LazyState::Nowhere,
+            (true, 0) => LazyState::Populated,
+            (true, m) => LazyState::Mapped(m),
+        }
+    }
+
+    /// `need` from tree `tree` (ignored by the CPU's needs).
+    fn apply(&mut self, need: Need, tree: usize) -> Option<Steps> {
+        let complete = self.mapped[tree];
+        let s = steps(need, self.lazy, self.populated, complete)?;
+        if let Some(p) = s.populate {
+            assert!(!self.populated, "populated twice");
+            assert!(p.zero, "a population that is not zeroed");
+            self.populated = true;
+            self.data = Some(0);
+            self.account = Some(p.account);
+            self.populations += 1;
+        }
+        if s.map {
+            // zero-before-map: no tree ever translates to a block without zeroed backing
+            assert!(
+                self.populated && self.data.is_some(),
+                "{need:?} mapped an unpopulated block"
+            );
+            self.mapped[tree] = true;
+        }
+        if s.insert_cpu {
+            assert!(
+                self.populated && self.data.is_some(),
+                "{need:?} inserted an unpopulated block"
+            );
+            self.cpu = true;
+        }
+        Some(s)
+    }
+
+    /// A read through tree `tree` (or the CPU): only through a mapping, and it sees the backing.
+    fn read(&self, tree: Option<usize>) -> Option<u32> {
+        let mapped = tree.map_or(self.cpu, |t| self.mapped[t]);
+        mapped.then(|| self.data.expect("a mapping without backing"))
+    }
+
+    fn write(&mut self, tree: Option<usize>, v: u32) -> bool {
+        let mapped = tree.map_or(self.cpu, |t| self.mapped[t]);
+        if mapped {
+            self.data = Some(v);
+        }
+        mapped
+    }
+}
+
+#[test]
+fn lazy_state_machine_first_cpu_then_gpu() {
+    let mut b = ModelBlock::new(true);
+    assert_eq!(b.state(), LazyState::Nowhere);
+    assert_eq!(b.read(None), None);
+    // the CPU's first touch populates (charged to the process) and inserts; no GPU tree is mapped
+    let s = b.apply(Need::CpuFault, 0).unwrap();
+    assert_eq!(
+        s,
+        Steps {
+            populate: Some(Populate {
+                zero: true,
+                account: true
+            }),
+            map: false,
+            insert_cpu: true
+        }
+    );
+    assert_eq!(b.state(), LazyState::Populated);
+    assert_eq!(b.read(None), Some(0), "first touch reads zero");
+    assert!(b.write(None, 7));
+    // the GPU of tree 1 faults: no population, its tree alone is mapped
+    let s = b.apply(Need::GpuFault, 1).unwrap();
+    assert_eq!((s.populate, s.map, s.insert_cpu), (None, true, false));
+    assert_eq!(b.state(), LazyState::Mapped(0b010));
+    assert_eq!(b.read(Some(1)), Some(7));
+    assert_eq!(b.read(Some(0)), None, "another tree maps on its own fault");
+    // a duplicate fault finds the block complete in its tree
+    let s = b.apply(Need::GpuFault, 1).unwrap();
+    assert_eq!((s.populate, s.map), (None, false));
+    b.apply(Need::GpuFault, 0).unwrap();
+    assert_eq!(b.state(), LazyState::Mapped(0b011));
+    assert_eq!(b.populations, 1);
+}
+
+#[test]
+fn lazy_state_machine_first_gpu_then_cpu() {
+    let mut b = ModelBlock::new(true);
+    // the GPU's first touch populates from the servicer (no process mm: no memcg charge) and maps its tree only
+    let s = b.apply(Need::GpuFault, 2).unwrap();
+    assert_eq!(
+        s,
+        Steps {
+            populate: Some(Populate {
+                zero: true,
+                account: false
+            }),
+            map: true,
+            insert_cpu: false
+        }
+    );
+    assert_eq!(b.state(), LazyState::Mapped(0b100));
+    assert_eq!(b.read(Some(2)), Some(0), "the GPU's first read is zero");
+    assert!(b.write(Some(2), 9));
+    assert!(!b.cpu);
+    // the CPU's fault finds the backing and inserts it
+    let s = b.apply(Need::CpuFault, 0).unwrap();
+    assert_eq!((s.populate, s.map, s.insert_cpu), (None, false, true));
+    assert_eq!(b.read(None), Some(9));
+    assert_eq!(b.populations, 1);
+    assert_eq!(b.account, Some(false));
+}
+
+#[test]
+fn migrate_and_accessed_by_on_a_lazy_block() {
+    // SET_ACCESSED_BY populates nothing and maps nothing on a block resident nowhere
+    let mut b = ModelBlock::new(true);
+    assert_eq!(b.apply(Need::AccessedBy, 0), Some(NOTHING_STEPS));
+    assert_eq!(b.state(), LazyState::Nowhere);
+    // UVM_MIGRATE to the CPU populates, maps no GPU and leaves the CPU's mapping to its fault
+    let s = b.apply(Need::MigrateToCpu, 0).unwrap();
+    assert_eq!(
+        (s.populate.map(|p| p.account), s.map, s.insert_cpu),
+        (Some(true), false, false)
+    );
+    assert_eq!(b.state(), LazyState::Populated);
+    // now SET_ACCESSED_BY maps the populated block in that GPU's tree
+    let s = b.apply(Need::AccessedBy, 0).unwrap();
+    assert_eq!((s.populate, s.map), (None, true));
+    // UVM_MIGRATE to the CPU again copies nothing and revokes nothing (system-memory residency)
+    let s = b.apply(Need::MigrateToCpu, 0).unwrap();
+    assert_eq!(s, NOTHING_STEPS);
+    assert_eq!(b.state(), LazyState::Mapped(0b001));
+    // UVM_MIGRATE to a GPU populates (charged to the process) and maps that GPU
+    let mut c = ModelBlock::new(true);
+    let s = c.apply(Need::MigrateToGpu, 1).unwrap();
+    assert_eq!((s.populate.map(|p| p.account), s.map), (Some(true), true));
+    assert_eq!(c.state(), LazyState::Mapped(0b010));
+    let s = c.apply(Need::MigrateToGpu, 1).unwrap();
+    assert_eq!(s, NOTHING_STEPS, "complete: nothing written, no invalidate");
+}
+
+#[test]
+fn a_new_tree_maps_lazy_blocks_only_when_its_gpu_does_not_service_faults() {
+    let mut b = ModelBlock::new(true);
+    assert_eq!(
+        b.apply(Need::NewTree { ready: true }, 0),
+        Some(NOTHING_STEPS)
+    );
+    assert_eq!(b.state(), LazyState::Nowhere);
+    // a GPU that is not ready: the block is populated and mapped now, as mode 1 would have it
+    let s = b.apply(Need::NewTree { ready: false }, 1).unwrap();
+    assert_eq!((s.populate.is_some(), s.map), (true, true));
+    assert_eq!(b.state(), LazyState::Mapped(0b010));
+    // an eagerly backed block is mapped into every new tree (hazard H4), ready or not
+    for ready in [false, true] {
+        let mut e = ModelBlock::new(false);
+        e.mapped = [false; TREES];
+        let s = e.apply(Need::NewTree { ready }, 2).unwrap();
+        assert_eq!((s.populate, s.map), (None, true));
+    }
+}
+
+#[test]
+fn an_eager_block_without_backing_is_not_managed_memory() {
+    // modes 0 and 1: a live page always has backing; one without is answered as before stage S4b
+    for need in [
+        Need::CpuFault,
+        Need::GpuFault,
+        Need::MigrateToGpu,
+        Need::MigrateToCpu,
+        Need::AccessedBy,
+        Need::NewTree { ready: true },
+        Need::NewTree { ready: false },
+    ] {
+        assert_eq!(steps(need, false, false, false), None, "{need:?}");
+        // and with backing nothing is ever populated again
+        let s = steps(need, false, true, false).unwrap();
+        assert_eq!(s.populate, None, "{need:?}");
+    }
+    // an eager block found complete in a tree needs no write (the S4a servicer's duplicate case)
+    assert_eq!(
+        steps(Need::GpuFault, false, true, true),
+        Some(NOTHING_STEPS)
+    );
+}
+
+#[test]
+fn fuzz_lazy_blocks_are_zeroed_before_any_mapping() {
+    let needs = |r: u64| match r % 7 {
+        0 => Need::CpuFault,
+        1 | 2 => Need::GpuFault,
+        3 => Need::MigrateToGpu,
+        4 => Need::MigrateToCpu,
+        5 => Need::AccessedBy,
+        _ => Need::NewTree { ready: r & 8 != 0 },
+    };
+    let mut seed = 0x5eed_0f5a_4b00_u64;
+    let mut seen = [false; 3];
+    for _ in 0..4000 {
+        let mut b = ModelBlock::new(true);
+        // the first read anywhere is zero, later reads see the last write
+        let mut last_written: Option<u32> = None;
+        for _ in 0..24 {
+            let r = rng(&mut seed);
+            let tree = (r >> 8) as usize % TREES;
+            match r % 5 {
+                0 | 1 => {
+                    let need = needs(r >> 16);
+                    let before = b.mapped;
+                    b.apply(need, tree).unwrap();
+                    // a GPU's own fault or migrate maps that tree and no other
+                    if matches!(need, Need::GpuFault | Need::MigrateToGpu) {
+                        assert!(b.mapped[tree]);
+                    }
+                    for t in 0..TREES {
+                        if t != tree {
+                            assert_eq!(b.mapped[t], before[t], "{need:?} mapped another tree");
+                        }
+                    }
+                    if matches!(need, Need::CpuFault) {
+                        assert!(b.cpu);
+                    }
+                }
+                2 => {
+                    // an access by a processor: through a mapping, it sees zero or the last write
+                    let who = (r & 4 != 0).then_some(tree);
+                    if let Some(v) = b.read(who) {
+                        assert_eq!(v, last_written.unwrap_or(0));
+                        seen[0] = true;
+                    }
+                }
+                3 => {
+                    let who = (r & 4 != 0).then_some(tree);
+                    let v = (r >> 32) as u32 | 1;
+                    if b.write(who, v) {
+                        last_written = Some(v);
+                        seen[1] = true;
+                    }
+                }
+                _ => {
+                    if b.state() != LazyState::Nowhere {
+                        seen[2] = true;
+                    }
+                }
+            }
+            assert!(b.populations <= 1, "a block is populated once");
+            if b.populated {
+                assert!(b.data.is_some());
+            } else {
+                assert!(!b.cpu && b.mapped.iter().all(|m| !m));
+            }
+        }
+    }
+    assert!(
+        seen.iter().all(|s| *s),
+        "the fuzz reached reads, writes and populated blocks: {seen:?}"
+    );
+}

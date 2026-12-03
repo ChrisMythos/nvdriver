@@ -1,14 +1,16 @@
-/* Guest userspace test of /dev/nvidia-rs-uvm managed mappings (managed plan S1), run by tools/vm/build_initramfs.sh
+/* Guest userspace test of /dev/nvidia-rs-uvm managed mappings (managed plan S1, S4b), run by tools/vm/build_initramfs.sh
  * after loading the guest module with uvm_managed=<mode>. No GPU: the CPU side of a managed range (mmap, CPU faults,
  * VMA splits, partial munmap, mprotect, mremap, MADV_DOFORK fork, exit, two processes at one VA) on a real kernel.
  *
- *   uvm_managed_test 0|1
+ *   uvm_managed_test 0|1|2
  *
- * Mode 0 (eager, every page inserted at mmap) runs the cases both modes share; mode 1 adds the stock vm_ops cases
- * (uvm.c:345-576): a moved copy faults SIGBUS and the original keeps working, and one process's disable path
+ * Mode 0 (eager, every page inserted at mmap) runs the cases every mode shares; modes 1 and 2 add the stock vm_ops
+ * cases (uvm.c:345-576): a moved copy faults SIGBUS and the original keeps working, and one process's disable path
  * (unmap_mapping_range) leaves another process's mapping of the same VA alone (the per-file address_space). A fork
  * cannot inherit a managed range on this kernel: MADV_DOFORK is refused on VM_SPECIAL VMAs (mm/madvise.c, v7.3), and
- * UVM sets VM_MIXEDMAP | VM_DONTEXPAND as stock does (uvm.c:849). Prints
+ * UVM sets VM_MIXEDMAP | VM_DONTEXPAND as stock does (uvm.c:849). Modes 0 and 1 back a range at mmap and refuse one
+ * over 256 MiB; mode 2 (stage S4b, lazy: the guest has no GPU, so every range is lazy) backs only what the CPU
+ * touches, a block at a time, zeroed, and takes 1 GiB and 8 GiB ranges in a 1 GiB guest. Prints
  * NV_RS_VM_UVM_PASS {"mode":M,"checks":N} on success, NV_RS_VM_UVM_FAIL <what> on the first failure.
  */
 #define _GNU_SOURCE
@@ -253,6 +255,98 @@ static void case_edges(int fd)
     CHECK(munmap((void *)p, len) == 0, "munmap: %s", strerror(errno));
 }
 
+/* The mmap bound: modes 0 and 1 allocate at mmap and refuse a range over 256 MiB (NV_ERR_NO_MEMORY, ENOMEM); mode 2
+ * maps the block table only (stock's uvm_va_range_create_mmap, uvm_va_range.c:237-270) and takes 1 GiB and 8 GiB,
+ * more than the guest's memory, with next to nothing allocated until a page is touched. */
+static void case_bound(int fd)
+{
+    if (mode != 2) {
+        void *p = mmap((void *)BASE, 512 * MIB, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, (off_t)BASE);
+
+        CHECK(p == MAP_FAILED && errno == ENOMEM, "a 512 MiB range was not refused with ENOMEM: %p %s", p,
+              strerror(errno));
+        return;
+    }
+    for (int k = 0; k < 2; k++) {
+        size_t len = (k == 0 ? 1024 : 8192) * MIB;
+        long before = mem_free_kib(), after;
+        volatile uint32_t *p = managed_mmap(fd, BASE, len);
+
+        after = mem_free_kib();
+        CHECK(after > before - 8 * 1024, "a %zu MiB lazy mmap took memory: MemFree %ld -> %ld kB", len / MIB, before,
+              after);
+        /* one page in the first, a middle and the last block: zero, written, read back */
+        for (size_t off = 0; off < len; off += len / 2 - 2 * MIB) {
+            volatile uint32_t *q = (volatile uint32_t *)((uintptr_t)p + off);
+            CHECK(q[0] == 0 && q[1023] == 0, "a lazily populated page at +0x%zx is not zero", off);
+            q[7] = 0xabcd0000u + (uint32_t)k;
+            CHECK(q[7] == 0xabcd0000u + (uint32_t)k, "a lazily populated page at +0x%zx lost a write", off);
+        }
+        after = mem_free_kib();
+        CHECK(after > before - 24 * 1024, "three touched blocks of a %zu MiB range took %ld kB", len / MIB,
+              before - after);
+        CHECK(munmap((void *)p, len) == 0, "munmap: %s", strerror(errno));
+    }
+}
+
+/* Mode 2: the first CPU touch of a block populates that block only (2 MiB, zeroed), not its neighbours; a munmap of a
+ * part never touched leaves the rest working; the pieces around it populate on their own touch and give their memory
+ * back when they go. MemFree bounds only from above (freed order-9 chunks may sit on the per-CPU lists, which MemFree
+ * does not count); the leak check is the churn's: 3 warm-up rounds, then 10 more must not lose 16 MiB (a leak of the
+ * touched blocks would be over 400 MiB). */
+static void lazy_round(int fd, int detail)
+{
+    size_t len = 64 * MIB;
+    uintptr_t hole = BASE + 20 * MIB + 3 * 4096, hole_end = BASE + 41 * MIB;
+    long before = detail ? mem_free_kib() : 0, mid;
+    volatile uint32_t *p = managed_mmap(fd, BASE, len);
+
+    /* a hole cut before anything was touched */
+    CHECK(munmap((void *)hole, hole_end - hole) == 0, "munmap of an untouched hole: %s", strerror(errno));
+    if (detail)
+        CHECK(probe((volatile uint32_t *)hole, 0) == SIGSEGV, "the hole is still mapped");
+    /* one byte in block 5 */
+    ((volatile uint8_t *)p)[5 * 2 * MIB + 123] = 0x5a;
+    if (detail) {
+        mid = mem_free_kib();
+        CHECK(before > 0 && before - mid < 8 * 1024, "one touched block took %ld kB", before - mid);
+        CHECK(nonzero((volatile uint32_t *)((uintptr_t)p + 5 * 2 * MIB + 4096), 2 * MIB - 4096) == 0,
+              "the rest of a touched block is not zero");
+    }
+    /* everything around the hole: zero on first touch, then the CPU's own data */
+    CHECK(nonzero(p, hole - BASE) == 1 && ((volatile uint8_t *)p)[5 * 2 * MIB + 123] == 0x5a,
+          "the low piece is not zero but for the byte written");
+    fill(p, hole - BASE, 0x99999999u);
+    CHECK(mismatches(p, hole - BASE, 0x99999999u) == 0, "the low piece lost its data");
+    {
+        volatile uint32_t *q = (volatile uint32_t *)hole_end;
+        size_t n = BASE + len - hole_end;
+        CHECK(nonzero(q, n) == 0, "the high piece is not zero");
+        fill(q, n, 0x77777777u);
+        CHECK(mismatches(q, n, 0x77777777u) == 0, "the high piece lost its data");
+    }
+    if (detail) {
+        mid = mem_free_kib();
+        CHECK(before - mid < 56 * 1024, "43 MiB touched around a 21 MiB hole took %ld kB", before - mid);
+    }
+    CHECK(munmap((void *)p, hole - BASE) == 0 && munmap((void *)hole_end, BASE + len - hole_end) == 0, "munmap");
+}
+
+static void case_lazy_blocks(int fd)
+{
+    long before, after;
+
+    lazy_round(fd, 1);
+    lazy_round(fd, 0);
+    lazy_round(fd, 0);
+    before = mem_free_kib();
+    CHECK(before > 0, "MemFree");
+    for (int r = 0; r < 10; r++)
+        lazy_round(fd, 0);
+    after = mem_free_kib();
+    CHECK(after > before - 16 * 1024, "MemFree %ld kB before, %ld kB after 10 lazy rounds", before, after);
+}
+
 static void churn(int fd, int rounds)
 {
     for (int r = 0; r < rounds; r++) {
@@ -329,7 +423,7 @@ static void case_two_processes(void)
             }
             if (read(to0[0], &b, 1) != 1)
                 _exit(3);
-            if (mode == 1) {
+            if (mode >= 1) {
                 void *dst = mmap(NULL, MIB, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
                 if (dst == MAP_FAILED ||
                     mremap((void *)(BASE + MIB), MIB, MIB, MREMAP_MAYMOVE | MREMAP_FIXED, dst) != dst)
@@ -354,7 +448,7 @@ int main(int argc, char **argv)
     int fd;
 
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (argc != 2 || (argv[1][0] != '0' && argv[1][0] != '1')) {
+    if (argc != 2 || argv[1][0] < '0' || argv[1][0] > '2') {
         printf("NV_RS_VM_UVM_FAIL usage\n");
         return 2;
     }
@@ -365,7 +459,10 @@ int main(int argc, char **argv)
     case_mprotect(fd);
     case_edges(fd);
     case_no_leak(fd);
-    if (mode == 1)
+    case_bound(fd);
+    if (mode == 2)
+        case_lazy_blocks(fd);
+    if (mode >= 1)
         case_mremap(fd);
     case_fork(fd);
     case_close_first();

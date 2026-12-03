@@ -110,7 +110,6 @@ fn map_sysmem_runs(
 /// System-memory pages `map_external` resolves per `nv_rs_rmapi_os_pages_dma` call.
 const DMA_BATCH: usize = 16;
 const MAX_CHANNELS: usize = 1024;
-const MAX_MANAGED_BYTES: u64 = 256 * 1024 * 1024;
 const PAGE_4K: u64 = mmu_v2::PAGE_4K;
 const PAGE_2M: u64 = mmu_v2::PAGE_2M;
 
@@ -123,9 +122,78 @@ enum HugeMapResult {
 
 pub type UvmFile = KernelFile<MAX_RANGES, MAX_CHANNELS>;
 
-/// `uvm_managed=1` (managed plan S1): block-backed managed ranges.
+/// `uvm_managed` 1 and 2 (managed plan S1, S4b): block-backed managed ranges, eager or lazy.
 #[path = "uvm_managed.rs"]
 mod uvm_managed;
+
+/// What the R620 fault servicer offers the GPU `gpu_id` (stage S4b, `managed::tree_ready`): asked before `managed_sem`
+/// (it takes the fault service mutex and the UVM channel's producer, both ranked before it).
+#[cfg(not(nv_rs_edu_guest))]
+fn tree_service(gpu_id: u32) -> nv_rs_core::uvm::managed::TreeService {
+    crate::uvm_r620::tree_service(gpu_id)
+}
+
+/// The QEMU EDU guest has no GPU and no fault servicer: no tree services faults.
+#[cfg(nv_rs_edu_guest)]
+fn tree_service(_gpu_id: u32) -> nv_rs_core::uvm::managed::TreeService {
+    nv_rs_core::uvm::managed::TreeService {
+        r620: false,
+        servicing: false,
+        channel: false,
+    }
+}
+
+/// Stage S4b: whether a new managed mmap of `owner` is lazy (`managed::lazy_choice`): `uvm_managed=2` in effect, the
+/// block path ([`uvm_managed::eligible`]) and every GPU of the owner's page trees servicing faults. A GPU that does not
+/// makes the mmap run as mode 1 (eager, the 256 MiB bound), counted and noted (plan S4b: "Fallback: a GPU whose fault
+/// buffer or UvmCh is not Ready runs mode 1, with a klog line and a counter"). The caller holds `mmap_lock` and
+/// `nv_rs_uvm_lock` (no page tree comes or goes meanwhile) and nothing of `managed_sem`.
+fn lazy_mmap(owner: usize) -> bool {
+    use nv_rs_core::uvm::managed as mm;
+    if uvm_managed::mode() != 2 || !uvm_managed::eligible(owner) {
+        return false;
+    }
+    let mut gpus = [0u32; 32];
+    let n = uvm_managed::owner_gpus(owner, &mut gpus);
+    if n > gpus.len() {
+        // more trees than this check reads: not lazy (each of them would have to be asked)
+        let count = uvm_managed::count_eager_fallback();
+        lazy_fallback_note(u32::MAX, mm::NotReady::FaultBuffer, count);
+        return false;
+    }
+    let gpus = &gpus[..n];
+    match mm::lazy_choice(2, gpus.iter().map(|&g| tree_service(g))) {
+        Ok(lazy) => lazy,
+        Err(why) => {
+            let gpu = gpus
+                .iter()
+                .copied()
+                .find(|&g| mm::tree_ready(tree_service(g)).is_err())
+                .unwrap_or(u32::MAX);
+            let count = uvm_managed::count_eager_fallback();
+            lazy_fallback_note(gpu, why, count);
+            false
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn lazy_fallback_note(gpu: u32, why: nv_rs_core::uvm::managed::NotReady, count: u64) {
+    crate::uvm_r620::lazy_fallback_note(gpu, why as u32, count, 0);
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn lazy_fallback_note(_gpu: u32, _why: nv_rs_core::uvm::managed::NotReady, _count: u64) {}
+
+/// A page tree created for a process with lazy ranges on a GPU that does not service faults: they are populated and
+/// mapped into it ([`uvm_managed::map_into_new_tree`]); noted (`why` as `managed::NotReady`).
+#[cfg(not(nv_rs_edu_guest))]
+fn lazy_tree_note(gpu: u32, why: u32) {
+    crate::uvm_r620::lazy_fallback_note(gpu, why, uvm_managed::s4b_counters()[3], 1);
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn lazy_tree_note(_gpu: u32, _why: u32) {}
 
 static EMPTY: UvmFile = UvmFile::new();
 
@@ -1244,6 +1312,108 @@ fn write_external_ptes(
     status::OK
 }
 
+/// `managed_prefetch_gpu` (UVM_MIGRATE to a GPU, `need` `MigrateToGpu`) and `managed_map_accessed_by`
+/// (SET_ACCESSED_BY, `AccessedBy`) of the tree `gpu_va_space` over `[base, base + length)`: tracked ranges block by
+/// block (`uvm_managed::prefetch`; a lazy one populates on a migrate only, stage S4b), eager 4 KiB ranges page by page,
+/// then one Upgrade invalidate when anything was written.
+#[inline(never)]
+fn managed_map_gpu(
+    gpu_va_space: u64,
+    base: u64,
+    length: u64,
+    need: nv_rs_core::uvm::managed::Need,
+) -> Result<NvStatus, Unavailable> {
+    if length == 0 {
+        return Ok(status::OK);
+    }
+    // a reader of the range table (managed plan S4a): each block's mapping under its mutex, the PTEs under the
+    // page-tree lock, the invalidates after it
+    let r = ManagedRead::lock();
+    let Some((owner, gpu_id, root)) = ({
+        let mut g = PtGuard::lock();
+        find_tree_mut(&mut g, gpu_va_space).map(|t| (t.owner, t.gpu_id, t.root_phys))
+    }) else {
+        return Ok(status::INVALID_STATE);
+    };
+    let table = ranges(&r);
+    // Only the tree owner's ranges: managed_map_cpu_gpu maps a range into its owner's trees only, and another
+    // process's range at the same VA must not land in this one.
+    let contains = |r: &ManagedRange, va: u64| {
+        r.active && r.owner == owner && va >= r.base && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
+    };
+    let pages = length / PAGE_4K;
+    let mut changed = false;
+    // uvm_managed=1 ranges: every live block is mapped in every owner tree from mmap to close; only a missing
+    // translation is written again (block-level, so a 2 MiB PTE is never overwritten by a 4 KiB one, H1)
+    for r in table.iter() {
+        let r_end = r.base + u64::from(r.pages) * PAGE_4K;
+        if r.active && r.tracked && r.owner == owner && r.base < base + length && base < r_end {
+            match uvm_managed::prefetch(r, gpu_va_space, base, length, need) {
+                Ok(c) => changed |= c,
+                Err(st) => {
+                    // stage S4b: a lazy block that could not be populated ends the call; what was mapped before
+                    // it is invalidated first (stock's make_resident fails after earlier blocks were mapped and
+                    // their tracker waited). `uvm_managed` 1 returns as before.
+                    if uvm_managed::mode() == 2 {
+                        flush_tree_tlb_blocking(gpu_id, root, PteUpdate::Upgrade);
+                    }
+                    return Ok(st);
+                }
+            }
+        }
+    }
+    // The range of the previous page: [base, base + length) may cross several adjacent mmaps, each
+    // looked up once.
+    let mut range: Option<&ManagedRange> = None;
+    let mut g = PtGuard::lock();
+    let Some(tree) = find_tree_mut(&mut g, gpu_va_space) else {
+        return Ok(status::INVALID_STATE);
+    };
+    for i in 0..pages {
+        let va = base + i * PAGE_4K;
+        if !range.is_some_and(|r| contains(r, va)) {
+            range = table.iter().find(|r| contains(*r, va));
+        }
+        let Some(r) = range else {
+            return Ok(status::INVALID_ADDRESS);
+        };
+        if r.tracked {
+            continue;
+        }
+        let page_idx = ((va - r.base) / PAGE_4K) as usize;
+        if r.cpu_pages.is_null() || page_idx >= r.pages as usize {
+            return Ok(status::INVALID_ADDRESS);
+        }
+        let cpu = unsafe { ptr::read(r.cpu_pages.add(page_idx)) };
+        if cpu.is_null() {
+            return Ok(status::INVALID_ADDRESS);
+        }
+        let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+        if phys == 0 {
+            return Ok(status::INVALID_ADDRESS);
+        }
+        let pte = mmu_v2::make_pte_4k_kind(
+            phys,
+            false,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v2::PTE_KIND_PITCH,
+        );
+        match tree.update_pte_4k(va, pte) {
+            Some(written) => changed |= written,
+            None => return Ok(status::NO_MEMORY),
+        }
+    }
+    drop(g);
+    // Only a PTE this call wrote needs the invalidate: one still mapped from managed_map_cpu_gpu or an earlier
+    // prefetch is unchanged. One cleared by managed_unmap_gpu, or never written (a tree created after the
+    // mmap), is written here and invalidated.
+    if changed {
+        flush_tree_tlb_blocking(gpu_id, root, PteUpdate::Upgrade);
+    }
+    Ok(status::OK)
+}
+
 /// Kernel UVM backend bridging `va_space::KernelFile` to the 5-level GV100 sysmem page tree
 /// and the RM API node.
 struct KernelUvmBackend;
@@ -1297,6 +1467,11 @@ impl Backend for KernelUvmBackend {
     ) -> Result<Result<u64, NvStatus>, Unavailable> {
         let token = (u64::from(rm.client) << 32) | u64::from(rm.object);
         let gpu_id = unsafe { rmapi_node::gpu_id_of_minor(gpu) }.unwrap_or(0);
+        // stage S4b: whether this GPU services faults on lazy blocks, asked before `managed_sem` (the fault service
+        // mutex and the UVM channel's producer come first in the order); only `uvm_managed=2` asks
+        let readiness =
+            (uvm_managed::mode() == 2).then(|| nv_rs_core::uvm::managed::tree_ready(tree_service(gpu_id)));
+        let ready = matches!(readiness, Some(Ok(())));
         // a page tree is created under `managed_sem` for writing (managed plan S4a), its pages under the page-tree lock
         let mut w = ManagedWrite::lock();
         let Some((ti, owner)) = ({
@@ -1306,8 +1481,14 @@ impl Backend for KernelUvmBackend {
             return Ok(Err(status::NO_MEMORY));
         };
         // H4: the owner's uvm_managed=1 blocks go into the new tree before its page directory is set (the GPU has
-        // never walked it, so no invalidate); a block missing here would be a fatal GPU fault without mode 3
-        let st = uvm_managed::map_into_new_tree(&mut w, owner, ti);
+        // never walked it, so no invalidate); a block missing here would be a fatal GPU fault without mode 3. Stage
+        // S4b: lazy ranges are left to this GPU's faults when it services them, else populated and mapped now
+        let st = uvm_managed::map_into_new_tree(&mut w, owner, ti, ready);
+        if let Some(Err(why)) = readiness
+            && uvm_managed::has_lazy(&w, owner)
+        {
+            lazy_tree_note(gpu_id, why as u32);
+        }
         if st != status::OK {
             let mut g = PtGuard::lock();
             trees(&mut g).as_mut_slice()[ti].destroy();
@@ -1835,20 +2016,23 @@ impl Backend for KernelUvmBackend {
 
     #[inline(never)]
     fn managed_map_cpu_gpu(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
-        if length == 0 || !length.is_multiple_of(PAGE_4K) || length > MAX_MANAGED_BYTES {
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        // stage S4b: `uvm_managed=2` with every GPU of the owner servicing faults maps only the block table, without
+        // the 256 MiB bound the eager modes keep (`managed::mmap_length_ok`); decided before `managed_sem`
+        let lazy = lazy_mmap(owner);
+        if !nv_rs_core::uvm::managed::mmap_length_ok(lazy, length) {
             return Ok(status::NO_MEMORY);
         }
         let vma = unsafe { *ptr::addr_of!(CURRENT_MMAP_VMA) };
         if vma.is_null() {
             return Ok(status::INVALID_STATE);
         }
-        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         // a managed mmap is a writer of the range table (managed plan S4a: `managed_sem` for writing)
         let mut w = ManagedWrite::lock();
-        // uvm_managed=1 on the R620 GPU: blocks, chunk DMA mappings, block PTEs, CPU pages on fault. The 256 MiB cap
-        // stays: allocation is still eager.
+        // uvm_managed=1 on the R620 GPU: blocks, chunk DMA mappings, block PTEs, CPU pages on fault, the 256 MiB bound
+        // (allocation is eager); uvm_managed=2 lazily (stage S4b): the block table only
         if uvm_managed::eligible(owner) {
-            return Ok(uvm_managed::map_range(&mut w, owner, base, length));
+            return Ok(uvm_managed::map_range(&mut w, owner, base, length, lazy));
         }
         let table = ranges_mut(&mut w);
         let slot_idx = if let Some(idx) = table.iter().position(|e| !e.active && !e.retired) {
@@ -2005,85 +2189,37 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<NvStatus, Unavailable> {
-        if length == 0 {
+        managed_map_gpu(gpu_va_space, base, length, nv_rs_core::uvm::managed::Need::MigrateToGpu)
+    }
+
+    /// SET_ACCESSED_BY of a GPU: as `managed_prefetch_gpu`, except that a lazy range's blocks without backing stay
+    /// without it (stage S4b, `managed::steps(AccessedBy)`, as stock maps only resident pages); an eager range's are
+    /// all backed, so it maps the same.
+    fn managed_map_accessed_by(
+        &mut self,
+        gpu_va_space: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        managed_map_gpu(gpu_va_space, base, length, nv_rs_core::uvm::managed::Need::AccessedBy)
+    }
+
+    /// UVM_MIGRATE to the CPU (stage S4b): the owner's lazy ranges in `[base, base + length)` get their blocks' backing
+    /// (`uvm_managed::populate_cpu`); `uvm_managed` 0 and 1 back every page at mmap and do nothing here.
+    fn managed_populate_cpu(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
+        if uvm_managed::mode() != 2 || length == 0 {
             return Ok(status::OK);
         }
-        // a reader of the range table (managed plan S4a): each block's mapping under its mutex, the PTEs under the
-        // page-tree lock, the invalidates after it
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let end = base.saturating_add(length);
         let r = ManagedRead::lock();
-        let Some((owner, gpu_id, root)) = ({
-            let mut g = PtGuard::lock();
-            find_tree_mut(&mut g, gpu_va_space).map(|t| (t.owner, t.gpu_id, t.root_phys))
-        }) else {
-            return Ok(status::INVALID_STATE);
-        };
-        let table = ranges(&r);
-        // Only the tree owner's ranges: managed_map_cpu_gpu maps a range into its owner's trees only, and another
-        // process's range at the same VA must not land in this one.
-        let contains = |r: &ManagedRange, va: u64| {
-            r.active && r.owner == owner && va >= r.base && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
-        };
-        let pages = length / PAGE_4K;
-        let mut changed = false;
-        // uvm_managed=1 ranges: every live block is mapped in every owner tree from mmap to close; only a missing
-        // translation is written again (block-level, so a 2 MiB PTE is never overwritten by a 4 KiB one, H1)
-        for r in table.iter() {
-            let r_end = r.base + u64::from(r.pages) * PAGE_4K;
-            if r.active && r.tracked && r.owner == owner && r.base < base + length && base < r_end {
-                match uvm_managed::prefetch(r, gpu_va_space, base, length) {
-                    Ok(c) => changed |= c,
-                    Err(st) => return Ok(st),
+        for range in ranges(&r).iter() {
+            let r_end = range.base + u64::from(range.pages) * PAGE_4K;
+            if range.active && range.tracked && range.lazy && range.owner == owner && range.base < end && base < r_end {
+                if let Err(st) = uvm_managed::populate_cpu(range, base, length) {
+                    return Ok(st);
                 }
             }
-        }
-        // The range of the previous page: [base, base + length) may cross several adjacent mmaps, each
-        // looked up once.
-        let mut range: Option<&ManagedRange> = None;
-        let mut g = PtGuard::lock();
-        let Some(tree) = find_tree_mut(&mut g, gpu_va_space) else {
-            return Ok(status::INVALID_STATE);
-        };
-        for i in 0..pages {
-            let va = base + i * PAGE_4K;
-            if !range.is_some_and(|r| contains(r, va)) {
-                range = table.iter().find(|r| contains(*r, va));
-            }
-            let Some(r) = range else {
-                return Ok(status::INVALID_ADDRESS);
-            };
-            if r.tracked {
-                continue;
-            }
-            let page_idx = ((va - r.base) / PAGE_4K) as usize;
-            if r.cpu_pages.is_null() || page_idx >= r.pages as usize {
-                return Ok(status::INVALID_ADDRESS);
-            }
-            let cpu = unsafe { ptr::read(r.cpu_pages.add(page_idx)) };
-            if cpu.is_null() {
-                return Ok(status::INVALID_ADDRESS);
-            }
-            let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
-            if phys == 0 {
-                return Ok(status::INVALID_ADDRESS);
-            }
-            let pte = mmu_v2::make_pte_4k_kind(
-                phys,
-                false,
-                Protection::ReadWriteAtomic,
-                false,
-                mmu_v2::PTE_KIND_PITCH,
-            );
-            match tree.update_pte_4k(va, pte) {
-                Some(written) => changed |= written,
-                None => return Ok(status::NO_MEMORY),
-            }
-        }
-        drop(g);
-        // Only a PTE this call wrote needs the invalidate: one still mapped from managed_map_cpu_gpu or an earlier
-        // prefetch is unchanged. One cleared by managed_unmap_gpu, or never written (a tree created after the
-        // mmap), is written here and invalidated.
-        if changed {
-            flush_tree_tlb_blocking(gpu_id, root, PteUpdate::Upgrade);
         }
         Ok(status::OK)
     }
@@ -2236,6 +2372,8 @@ struct ManagedRange {
     tracked: bool,
     blocks: *mut uvm_managed::BlockBacking,
     nblocks: u32,
+    /// `uvm_managed=2` (stage S4b): a tracked range whose blocks get their backing on first use, not at mmap.
+    lazy: bool,
 }
 
 impl ManagedRange {
@@ -2250,6 +2388,7 @@ impl ManagedRange {
             tracked: false,
             blocks: ptr::null_mut(),
             nblocks: 0,
+            lazy: false,
         }
     }
 }
@@ -2990,11 +3129,34 @@ pub extern "C" fn nv_rs_uvm_cpu_fault_lock_free() -> bool {
 }
 
 /// `nv_rs_uvm_node_init`: `uvm_r620_faults`, `uvm_managed` and `uvm_r620_kchan` read once; 3 without its
-/// prerequisites runs as 2 with one klog line and a counter (`uvm_r620::resolve_mode`).
+/// prerequisites runs as 2 with one klog line and a counter (`uvm_r620::resolve_mode`). Then stage S4b's
+/// `uvm_managed=2` without `uvm_r620_faults=3` in effect runs as 1, with one klog line and a counter
+/// (`uvm_managed::resolve_lazy`, noted by `uvm_r620::resolve_mode`). The QEMU EDU guest has no GPU and no fault
+/// servicer: its `uvm_managed=2` stays 2, as no page tree can need servicing there (a tree would get the lazy ranges
+/// populated at its creation, `uvm_managed::map_into_new_tree`).
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_uvm_r620_resolve_mode() {
     #[cfg(not(nv_rs_edu_guest))]
     crate::uvm_r620::resolve_mode();
+}
+
+/// `uvm_managed=2` resolved against `uvm_r620_faults` in effect (`faults_mode`), for `uvm_r620::resolve_mode`: the
+/// reason it runs as 1, if it does.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn resolve_lazy(faults_mode: u32) -> Option<nv_rs_core::uvm::managed::LazyFallback> {
+    uvm_managed::resolve_lazy(faults_mode)
+}
+
+/// Stage S4b's counters (`uvm_managed::s4b_counters`), for `uvm_r620`'s notes.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn s4b_counters() -> [u64; 8] {
+    uvm_managed::s4b_counters()
+}
+
+/// The `uvm_managed` mode in effect, for `uvm_r620`'s notes.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn managed_mode() -> u32 {
+    uvm_managed::mode()
 }
 
 /// The kill work (`nv_rs_uvm_r620_kill_work`, uvm_node.c, the RM API node lock held): the queued fatal non-replayable

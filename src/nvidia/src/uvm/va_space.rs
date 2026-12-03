@@ -376,6 +376,26 @@ pub trait Backend {
     ) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
     }
+    /// `UVM_SET_ACCESSED_BY` -> GPU over managed range `[base, base + length)`: stock maps the GPU to the pages that
+    /// are resident somewhere and populates nothing (`uvm_va_block_set_accessed_by_locked`, uvm_policy.c:439-465;
+    /// a page resident nowhere gets UVM_PROT_NONE, uvm_va_block.c:11086-11088). With every page backed at mmap
+    /// (`uvm_managed` 0 and 1) that is [`Self::managed_prefetch_gpu`], the default; a lazily populated range
+    /// (`uvm_managed=2`, managed plan S4b) maps its populated blocks only.
+    fn managed_map_accessed_by(
+        &mut self,
+        gpu_va_space: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        self.managed_prefetch_gpu(gpu_va_space, base, length)
+    }
+    /// `UVM_MIGRATE` -> CPU over managed range `[base, base + length)`, after [`Self::managed_unmap_gpu`] of every
+    /// GPU: stock's `uvm_va_block_make_resident` populates the CPU's pages a block does not have yet
+    /// (`block_populate_pages`, uvm_va_block.c:4835). Pages backed at mmap need nothing (the default); a lazily
+    /// populated range (managed plan S4b) gets its blocks' backing now. `NV_ERR_NO_MEMORY` when it cannot.
+    fn managed_populate_cpu(&mut self, _base: u64, _length: u64) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
+    }
     /// Unmap/invalidate GPU 5-level PTEs for managed range `[base, base + length)` and
     /// flush the GPU TLB (`UVM_MIGRATE` -> CPU).
     fn managed_unmap_gpu(
@@ -2609,7 +2629,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 && !read_dup
                 && let Some(token) = gpu_va_token
             {
-                let st = backend.managed_prefetch_gpu(
+                let st = backend.managed_map_accessed_by(
                     token,
                     range.start,
                     range.end - range.start + 1,
@@ -2691,6 +2711,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         backend.managed_unmap_gpu(token, base, length)?;
                     }
                 }
+                let st = backend.managed_populate_cpu(base, length)?;
+                if st != status::OK {
+                    return Ok(st);
+                }
             }
             for range in self.ranges.iter_mut() {
                 if range.start <= end
@@ -2754,6 +2778,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     if let Some(token) = gpu.va_space {
                         backend.managed_unmap_gpu(token, range.start, length)?;
                     }
+                }
+                let st = backend.managed_populate_cpu(range.start, length)?;
+                if st != status::OK {
+                    return Ok(st);
                 }
             }
             policy.last_prefetch = Some(dest_proc);

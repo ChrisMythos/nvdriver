@@ -157,8 +157,8 @@ fn the_accessors_take_their_guards_and_the_guards_take_their_locks() {
 #[test]
 fn the_fault_servicer_takes_no_global_lock() {
     // the poller's pass (`uvm_r620::poll` and what it reaches in `uvm_r620.rs`) never names the RM API node's lock,
-    // nv_rs_uvm_lock or a runtime-worker request; its block service (`uvm_managed::service_fault`) neither, nor
-    // `managed_sem` for writing
+    // nv_rs_uvm_lock or a runtime-worker request; its block service (`uvm_managed::service_fault`, and since stage S4b
+    // the population it may run) neither, nor `managed_sem` for writing
     let r620 = source("kernel/uvm_r620.rs");
     let managed = source("kernel/uvm_managed.rs");
     let body = |text: &str, name: &str| -> String {
@@ -174,6 +174,9 @@ fn the_fault_servicer_takes_no_global_lock() {
         (&r620, "nr_pass"),
         (&managed, "service_fault"),
         (&managed, "pushed_only_invalidate"),
+        // stage S4b: a lazy block's population on a GPU's first touch
+        (&managed, "populate_counted"),
+        (&managed, "populate_lazily"),
     ] {
         let b = body(text, name);
         for forbidden in [

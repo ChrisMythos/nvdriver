@@ -120,6 +120,32 @@ pub const PATHS: &[Path] = &[
         ],
     },
     Path {
+        name: "replayable pass, uvm_managed=2 (stage S4b: service_fault gives a lazy block its backing under the block \
+               mutex, with the page-tree lock dropped, then maps it in the faulting tree)",
+        servicer: true,
+        steps: &[
+            Take(FaultService),
+            Push,
+            Take(ManagedRead),
+            Take(Pt),
+            Drop(Pt),
+            Take(Block),
+            // the tree re-checked and the block's completeness read
+            Take(Pt),
+            Drop(Pt),
+            // populate_lazily: zeroed chunks, no lock of this model taken
+            Take(Pt),
+            Take(CpuDma),
+            Drop(CpuDma),
+            Drop(Pt),
+            Push,
+            Drop(Block),
+            Drop(ManagedRead),
+            Push,
+            Drop(FaultService),
+        ],
+    },
+    Path {
         name: "non-replayable pass, mode 3 (uvm_r620::poll -> nr_pass -> service_fault, CHRAM clear)",
         servicer: true,
         steps: &[
@@ -165,6 +191,31 @@ pub const PATHS: &[Path] = &[
             Drop(Pt),
             Push,
             WorkerFallback,
+            Drop(ManagedWrite),
+            Drop(Uvm),
+            Drop(MmapLock),
+        ],
+    },
+    Path {
+        name: ".mmap of a managed range, uvm_managed=2 (stage S4b: the owner's GPUs asked whether they service faults \
+               before managed_sem, uvm_r620::tree_service; a lazy range gets the block table only)",
+        servicer: false,
+        steps: &[
+            Take(MmapLock),
+            Take(Uvm),
+            // eligible + owner_gpus
+            Take(Pt),
+            Drop(Pt),
+            Take(Pt),
+            Drop(Pt),
+            // tree_service: the fault service mutex, then the UVM channel's producer
+            Take(FaultService),
+            Drop(FaultService),
+            Take(Producer),
+            Drop(Producer),
+            Take(ManagedWrite),
+            Take(Pt),
+            Drop(Pt),
             Drop(ManagedWrite),
             Drop(Uvm),
             Drop(MmapLock),
@@ -241,6 +292,38 @@ pub const PATHS: &[Path] = &[
         ],
     },
     Path {
+        name: "UVM_REGISTER_GPU_VASPACE, uvm_managed=2 (stage S4b: the GPU asked first; lazy ranges populated and \
+               mapped for a GPU that does not service faults, map_into_new_tree)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(Uvm),
+            Take(FaultService),
+            Drop(FaultService),
+            Take(Producer),
+            Drop(Producer),
+            Take(ManagedWrite),
+            Take(Pt),
+            Drop(Pt),
+            // populate_lazily under managed_sem for writing, then map_range_into
+            Take(Pt),
+            Take(CpuDma),
+            Drop(CpuDma),
+            Drop(Pt),
+            Push,
+            WorkerFallback,
+            Take(Pt),
+            Drop(Pt),
+            Drop(ManagedWrite),
+            Take(Pt),
+            Drop(Pt),
+            Rpc,
+            Push,
+            Drop(Uvm),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
         name: "UVM_UNREGISTER_GPU_VASPACE (destroy_gpu_va_space: detach under write, flush, UNSET, free under write)",
         servicer: false,
         steps: &[
@@ -297,6 +380,21 @@ pub const PATHS: &[Path] = &[
             Drop(Pt),
             Push,
             WorkerFallback,
+            Drop(ManagedRead),
+            Drop(Uvm),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "UVM_MIGRATE to the CPU, uvm_managed=2 (stage S4b, managed_populate_cpu: each lazy block populated under \
+               its mutex)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(Uvm),
+            Take(ManagedRead),
+            Take(Block),
+            Drop(Block),
             Drop(ManagedRead),
             Drop(Uvm),
             Drop(RmapiNode),

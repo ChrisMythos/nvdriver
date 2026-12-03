@@ -22,11 +22,14 @@ fn the_parameter_accepts_0_to_3_and_reads_anything_else_as_0() {
 }
 
 #[test]
-fn mode_3_needs_managed_1_and_kchan_2_else_it_runs_as_2() {
+fn mode_3_needs_managed_1_or_2_and_kchan_2_else_it_runs_as_2() {
     assert_eq!(service_mode(3, 1, 2), (3, None));
+    // stage S4b: the lazy mode 2 is serviced too (it needs mode 3, `managed::managed_mode`)
+    assert_eq!(service_mode(3, 2, 2), (3, None));
     for (managed, kchan, why) in [
         (0, 2, ServiceFallback::ManagedMode(0)),
-        (2, 2, ServiceFallback::ManagedMode(2)),
+        (3, 2, ServiceFallback::ManagedMode(3)),
+        (2, 1, ServiceFallback::KchanMode(1)),
         (1, 1, ServiceFallback::KchanMode(1)),
         (1, 0, ServiceFallback::KchanMode(0)),
     ] {

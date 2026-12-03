@@ -716,6 +716,237 @@ pub fn closing_mask(block: &Block, live: &PageMask, start: u64, end: u64) -> Pag
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Lazy population (stage S4b, `uvm_managed=2`): the mmap allocates only the block table, as stock's
+// `uvm_va_range_create_mmap` allocates only `managed_range->blocks` (uvm_va_range.c:214-270, the table at :226-230);
+// a block gets its backing on first use and is mapped in a GPU page tree only on that GPU's own fault (or an explicit
+// migrate), still resident in system memory. These are the decisions the kernel side (`kernel/uvm_managed.rs`) takes
+// through these functions, so the tests below check the ones it runs.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The bound of an eagerly backed managed mmap (`uvm_managed` 0 and 1, and a mode-2 mmap that runs as mode 1): every
+/// page is allocated at mmap, so one mmap may not take more than 256 MiB at once. Stock has no such bound (its mmap
+/// allocates only the block table); a lazy range has none either.
+pub const EAGER_MAX_BYTES: u64 = 256 << 20;
+
+/// Pages a managed range may hold: the kernel keeps them in a `u32` (16 TiB of VA).
+pub const RANGE_MAX_PAGES: u64 = u32::MAX as u64;
+
+/// Whether a managed mmap of `length` bytes may be backed (the kernel's `managed_map_cpu_gpu`, which answers
+/// NV_ERR_NO_MEMORY otherwise): a non-zero multiple of 4 KiB; eager at most [`EAGER_MAX_BYTES`]; lazy bounded only by
+/// the VA (at most [`RANGE_MAX_PAGES`] pages) and the block table's own allocation, which may fail as stock's
+/// `uvm_kvmalloc_zero` of the table does (uvm_va_range.c:226-233, NV_ERR_NO_MEMORY at :252-253).
+pub fn mmap_length_ok(lazy: bool, length: u64) -> bool {
+    if length == 0 || !length.is_multiple_of(PAGE_SIZE) {
+        return false;
+    }
+    if lazy {
+        length / PAGE_SIZE <= RANGE_MAX_PAGES
+    } else {
+        length <= EAGER_MAX_BYTES
+    }
+}
+
+/// Why `uvm_managed=2` runs as 1 for the whole load (plan S4b: "requires uvm_r620_faults=3"; fail safe to the lower
+/// mode, with a klog line and a counter).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LazyFallback {
+    /// `uvm_r620_faults` in effect is not 3 (the parameter, or its own prerequisites, `r620_faults::service_mode`):
+    /// nothing would service a GPU's fault on a block that has no backing yet.
+    FaultsMode(u32),
+}
+
+/// The managed mode in effect from the `uvm_managed` parameter (0, 1 or 2; the kernel refuses any other value at
+/// load) and `uvm_r620_faults` in effect: 2 needs 3, else it runs as 1 and the reason comes back.
+pub const fn managed_mode(param: u32, faults_mode: u32) -> (u32, Option<LazyFallback>) {
+    if param == 2 && faults_mode != 3 {
+        return (1, Some(LazyFallback::FaultsMode(faults_mode)));
+    }
+    (param, None)
+}
+
+/// What the kernel finds for one GPU page tree of the process at a lazy mmap or at that tree's creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeService {
+    /// The tree's GPU runs on the R620 runtime (the only one with a stage S4a servicer).
+    pub r620: bool,
+    /// Mode 3 services that GPU's faults: the replayable buffer registered, not owed to a stopping worker, not lost,
+    /// the servicer running.
+    pub servicing: bool,
+    /// The UVM kernel channel of that GPU takes pushes (its replays, cancels and invalidates).
+    pub channel: bool,
+}
+
+/// Why a GPU cannot take a lazy range (plan S4b: "a GPU whose fault buffer or UvmCh is not Ready runs mode 1").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotReady {
+    /// Its fault buffer is not registered and serviced.
+    FaultBuffer = 1,
+    /// Its UVM kernel channel does not take pushes.
+    Channel = 2,
+    /// Not the R620 GPU.
+    NotR620 = 3,
+}
+
+/// Whether the GPU of one tree services faults on lazy blocks.
+pub const fn tree_ready(t: TreeService) -> Result<(), NotReady> {
+    if !t.r620 {
+        return Err(NotReady::NotR620);
+    }
+    if !t.servicing {
+        return Err(NotReady::FaultBuffer);
+    }
+    if !t.channel {
+        return Err(NotReady::Channel);
+    }
+    Ok(())
+}
+
+/// How a new managed mmap is backed in managed mode `mode` (in effect) with the process's page trees `trees`:
+/// `Ok(true)` lazily (mode 2 and every tree's GPU services faults; no tree at all is fine: a tree created later is
+/// handled at its creation, [`Need::NewTree`]); `Ok(false)` eagerly because the mode is not 2; `Err` eagerly, as
+/// mode 1, because of the first GPU that is not ready (the kernel notes it and counts it).
+pub fn lazy_choice(
+    mode: u32,
+    trees: impl IntoIterator<Item = TreeService>,
+) -> Result<bool, NotReady> {
+    if mode != 2 {
+        return Ok(false);
+    }
+    for t in trees {
+        tree_ready(t)?;
+    }
+    Ok(true)
+}
+
+/// Who needs a block of a managed range, and from where (the allocation's memory-cgroup charge follows the context).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// `.fault` / `.page_mkwrite` (`uvm_va_space_cpu_fault`): the process's own context.
+    CpuFault,
+    /// The R620 fault servicer (replayable or non-replayable), a kernel worker without the process's mm.
+    GpuFault,
+    /// UVM_MIGRATE to a GPU (`managed_prefetch_gpu`), in the process's ioctl.
+    MigrateToGpu,
+    /// UVM_MIGRATE to the CPU, in the process's ioctl.
+    MigrateToCpu,
+    /// UVM_SET_ACCESSED_BY of a GPU, in the process's ioctl.
+    AccessedBy,
+    /// A GPU page tree created for the process (UVM_REGISTER_GPU_VASPACE, hazard H4), `ready` as [`tree_ready`] says.
+    NewTree { ready: bool },
+}
+
+/// The chunk allocation of a population: `uvm_cpu_chunk_alloc_page` (uvm_pmm_sysmem.c:536-583) with
+/// `UVM_CPU_CHUNK_ALLOC_FLAGS_ZERO`, as the pages are resident nowhere yet (`block_populate_pages_cpu`,
+/// uvm_va_block.c:1911-1915), and `_ACCOUNT` (`NV_UVM_GFP_FLAGS_ACCOUNT`, uvm_pmm_sysmem.c:546-549) when the request
+/// carries the process's mm (uvm_va_block.c:1883-1884: `block_context->mm` set). The GPU fault servicer has no mm here:
+/// stock retains the VA space's mm for it (`uvm_va_space_mm_or_current_retain_lock`) and charges its memcg through
+/// `uvm_memcg_context_start` (uvm_va_block.c:3079-3081); this module has no VA space mm, so a block first touched by a
+/// GPU is charged to no memory cgroup (deviation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Populate {
+    pub zero: bool,
+    pub account: bool,
+}
+
+/// What one request does to one live block, in this order: give it its backing, map it in the request's GPU tree, and
+/// insert its pages in the faulting VMA. Nothing is ever mapped (GPU) or inserted (CPU) before the block has zeroed
+/// backing (zero-before-map).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Steps {
+    pub populate: Option<Populate>,
+    pub map: bool,
+    pub insert_cpu: bool,
+}
+
+const NOTHING: Steps = Steps {
+    populate: None,
+    map: false,
+    insert_cpu: false,
+};
+
+/// The steps `need` takes on a live block of a range that is `lazy` (else eagerly backed at mmap), whose backing is
+/// `populated`, and that is `complete` in the request's tree (every live page has a translation there). `None`: the
+/// request cannot be served on this block (an eagerly backed block without backing is no managed memory: SIGBUS for
+/// the CPU, a cancel or a kill for the GPU, as before stage S4b).
+///
+/// - CPU fault: backing on first touch, then the block's pages inserted (a documented superset of stock's
+///   prefetch-driven region, uvm_va_block.c:11551-11600). No GPU tree is mapped: other processors map on their own
+///   faults.
+/// - GPU fault: backing on first touch, then the block mapped in the faulting tree only (a 2 MiB SYS PTE when the block
+///   is full and its chunk 2 MiB; `uvm_va_block_service_locked` maps the faulting GPU to the resident copy).
+/// - UVM_MIGRATE to a GPU: populated and mapped in that GPU's tree (stock: `uvm_va_block_make_resident` then
+///   `block_migrate_add_mappings`, uvm_migrate.c:199-260; resident in system memory here, so nothing is copied).
+/// - UVM_MIGRATE to the CPU: populated (stock's make_resident populates the CPU's pages, `block_populate_pages`,
+///   uvm_va_block.c:4835); with system-memory residency nothing is copied and no GPU mapping is revoked, as stock
+///   revokes only pages not already resident on the destination (uvm_va_block.c:4792-4804). The CPU's own mapping is
+///   left to its fault (deviation: stock maps it, `block_migrate_map_unmapped_pages`, uvm_migrate.c:74-150; here the
+///   ioctl holds no `mmap_lock`).
+/// - SET_ACCESSED_BY: maps populated blocks only and populates nothing, as stock maps only resident pages
+///   (`uvm_va_block_page_compute_highest_permission` answers NONE for a page resident nowhere, uvm_va_block.c:
+///   11086-11088) of existing blocks (`for_each_va_block_in_va_range`, uvm_va_range.h:1143-1147; uvm_va_range.c:
+///   2185-2204).
+/// - A new tree: an eager range's blocks are mapped (H4); a lazy range's are left to that GPU's faults when it is
+///   ready, else populated and mapped now (the range runs as mode 1 for that GPU).
+pub fn steps(need: Need, lazy: bool, populated: bool, complete: bool) -> Option<Steps> {
+    if !populated && !lazy {
+        return None;
+    }
+    let populate = |account: bool| {
+        (!populated).then_some(Populate {
+            zero: true,
+            account,
+        })
+    };
+    let map = !populated || !complete;
+    Some(match need {
+        Need::CpuFault => Steps {
+            populate: populate(true),
+            map: false,
+            insert_cpu: true,
+        },
+        Need::GpuFault => Steps {
+            populate: populate(false),
+            map,
+            insert_cpu: false,
+        },
+        Need::MigrateToGpu => Steps {
+            populate: populate(true),
+            map,
+            insert_cpu: false,
+        },
+        Need::MigrateToCpu => Steps {
+            populate: populate(true),
+            map: false,
+            insert_cpu: false,
+        },
+        Need::AccessedBy if !populated => NOTHING,
+        Need::AccessedBy => Steps {
+            populate: None,
+            map,
+            insert_cpu: false,
+        },
+        Need::NewTree { ready: true } if lazy => NOTHING,
+        Need::NewTree { .. } => Steps {
+            populate: populate(true),
+            map,
+            insert_cpu: false,
+        },
+    })
+}
+
+/// The chunk order a lazily populated block gets: one order-9 chunk when the block covers its whole window and every
+/// page of it is still live (the only case a 2 MiB PTE can map, uvm_va_block.c:7366-7405), else order-0 pages for its
+/// live pages only (a block cut by a munmap before its first touch keeps no memory for the pages that went).
+/// `block_alloc_cpu_chunk` tries the largest size that fits first, then smaller ones (uvm_va_block.c:1518-1560).
+pub fn lazy_chunk_order(block: &Block, live: &PageMask) -> u32 {
+    if block.is_full_window() && live.is_full() {
+        9
+    } else {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // The stock prefetch heuristic (uvm_perf_prefetch.c), for stage S5. Not called by the driver yet; checked against
 // vectors the stock functions computed (tools/gen_uvm_prefetch_vectors.c, prefetch_vectors.rs).
 // ---------------------------------------------------------------------------------------------------------------

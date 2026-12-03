@@ -154,6 +154,18 @@ pub(crate) fn registers() -> bool {
 pub(crate) fn resolve_mode() {
     let (m, why) = compute_mode();
     MODE.store(m, Ordering::Relaxed);
+    // stage S4b: `uvm_managed=2` needs mode 3 in effect, else it runs as 1 (plan: "Fail safe ... with a klog line and a
+    // counter")
+    if let Some(nv_rs_core::uvm::managed::LazyFallback::FaultsMode(f)) = crate::uvm_node::resolve_lazy(m) {
+        ga10x_gsp::error(
+            ptr::null_mut(),
+            b"uvm_managed: uvm_managed=2 runs as 1, managed memory is populated at mmap (uvm_r620_faults in effect, loads that fell back, 0, 0)\0",
+            u64::from(f),
+            crate::uvm_node::s4b_counters()[0],
+            0,
+            0,
+        );
+    }
     match why {
         Some(w) => {
             let n = MODE_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -170,14 +182,27 @@ pub(crate) fn resolve_mode() {
                 0,
             );
         }
-        None if m == 3 => ga10x_gsp::note(
-            ptr::null_mut(),
-            b"R620 faults: mode 3, managed faults are serviced into system memory once the buffers are registered (mode, test revoke, 0, 0)\0",
-            3,
-            u64::from(unsafe { nv_rs_uvm_r620_test_revoke() }),
-            0,
-            0,
-        ),
+        None if m == 3 => {
+            ga10x_gsp::note(
+                ptr::null_mut(),
+                b"R620 faults: mode 3, managed faults are serviced into system memory once the buffers are registered (mode, test revoke, 0, 0)\0",
+                3,
+                u64::from(unsafe { nv_rs_uvm_r620_test_revoke() }),
+                0,
+                0,
+            );
+            // stage S4b
+            if crate::uvm_node::managed_mode() == 2 {
+                ga10x_gsp::note(
+                    ptr::null_mut(),
+                    b"uvm_managed: mode 2, managed memory is populated on first use and mapped per GPU fault, without the 256 MiB bound, where the GPU services faults (mode, 0, 0, 0)\0",
+                    2,
+                    0,
+                    0,
+                    0,
+                );
+            }
+        }
         None => {}
     }
 }
@@ -1904,6 +1929,7 @@ fn release_buffer(g: &mut Ga10xGpu, when: u64) {
         out
     };
     note_stats(g.pci, &stats, left);
+    note_lazy(g.pci);
     // the non-replayable shadow buffer first, as stock's `nvGpuOpsDestroyFaultInfo` unregisters it before the
     // MMU_FAULT_BUFFER object (and with it the replayable buffer) goes (nv_gpu_ops.c:9881-9893)
     if let Some(n) = nrs {
@@ -1926,6 +1952,23 @@ fn release_buffer(g: &mut Ga10xGpu, when: u64) {
         rs::unregister(&mut buf)
     };
     unregistered(g.pci, r, pages, when);
+}
+
+/// Stage S4b's counters at a registration's end, with `uvm_managed=2` in effect: lazy mmaps and the mode-1 fallbacks,
+/// blocks populated by CPU faults, by GPU faults and otherwise, failed populations (all since load).
+fn note_lazy(pci: *mut c_void) {
+    if crate::uvm_node::managed_mode() != 2 {
+        return;
+    }
+    let c = crate::uvm_node::s4b_counters();
+    ga10x_gsp::note(
+        pci,
+        b"uvm_managed: lazy managed memory since load (lazy mmaps, mmaps run as mode 1 | trees filled << 32, blocks populated by CPU faults | by GPU faults << 32, by migrates and new trees | failed populations << 32)\0",
+        c[1],
+        c[2] | c[3] << 32,
+        c[4] | c[5] << 32,
+        c[6] | c[7] << 32,
+    );
 }
 
 fn note_stats(pci: *mut c_void, s: &rs::Stats, left: u32) {
@@ -2183,6 +2226,46 @@ pub(crate) fn test_revoke_active(gpu_id: u32) -> bool {
 }
 
 static REVOKE_SKIP_NOTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Stage S4b: what the fault servicer offers the R620 GPU `gpu_id` for lazy managed blocks (`managed::tree_ready`):
+/// mode 3 servicing its faults (the replayable buffer registered for it, not owed to a stopping worker, not lost, the
+/// servicer running), and its UVM kernel channel taking pushes. Takes the fault service mutex, then the channel's
+/// producer, one after the other; the caller holds nothing of `managed_sem` (both come before it).
+pub(crate) fn tree_service(gpu_id: u32) -> nv_rs_core::uvm::managed::TreeService {
+    let r620 = crate::gsp_client::r620_gpu(gpu_id);
+    let servicing = r620 && mode() == 3 && {
+        let svc = Svc::lock();
+        let f = svc.faults();
+        f.registered && !f.owed && !f.lost && f.gpu_id == gpu_id && f.st.servicing
+    };
+    let channel = r620 && crate::ga10x_uvmch::takes_pushes(gpu_id);
+    nv_rs_core::uvm::managed::TreeService {
+        r620,
+        servicing,
+        channel,
+    }
+}
+
+static LAZY_FALLBACK_NOTES: AtomicU32 = AtomicU32::new(0);
+
+/// Stage S4b's fallback note (the first 16 since load): `uvm_managed=2` backed a mmap eagerly, as mode 1, because a
+/// GPU of the process does not service faults (`what` 0), or populated and mapped a process's lazy ranges into a new
+/// page tree for such a GPU (`what` 1). `why` is `managed::NotReady` (1 fault buffer, 2 UVM channel, 3 not the R620
+/// GPU); `count` the matching counter.
+pub(crate) fn lazy_fallback_note(gpu_id: u32, why: u32, count: u64, what: u64) {
+    if LAZY_FALLBACK_NOTES.fetch_add(1, Ordering::Relaxed) >= 16 {
+        return;
+    }
+    // no device prefix: the caller may not hold the RM API node's lock the layer needs (`.mmap`)
+    ga10x_gsp::error(
+        ptr::null_mut(),
+        b"uvm_managed: uvm_managed=2 runs as mode 1 for a GPU that does not service faults (0 mmap backed at mmap | 1 lazy ranges filled for a new tree, gpu, 1 fault buffer | 2 UVM channel | 3 not R620, count)\0",
+        what,
+        u64::from(gpu_id),
+        u64::from(why),
+        count,
+    );
+}
 static REVOKE_NOTES: AtomicU32 = AtomicU32::new(0);
 
 /// A test revoke's note (the first 32): the range and the blocks revoked, and stage S4a's counters (blocks the servicer

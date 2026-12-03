@@ -53,6 +53,9 @@ struct Mock {
     freed_pins: Vec<(u32, usize)>,
     /// `managed_range_tracked`: the backend follows VMA splits (the kernel's `uvm_managed=1`).
     tracked: bool,
+    /// The backend populates lazily (the kernel's `uvm_managed=2`, managed plan S4b): `managed_map_accessed_by` and
+    /// `managed_populate_cpu` are its own (logged); otherwise their defaults run.
+    lazy: bool,
 }
 
 impl Mock {
@@ -321,6 +324,29 @@ impl Backend for Mock {
     }
     fn managed_range_tracked(&mut self, _base: u64) -> bool {
         self.tracked
+    }
+    fn managed_map_accessed_by(
+        &mut self,
+        token: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        if !self.lazy {
+            return self.managed_prefetch_gpu(token, base, length);
+        }
+        Ok(self.step(
+            "managed_map_accessed_by",
+            format!("managed_map_accessed_by {token:x} {base:x} {length:x}"),
+        ))
+    }
+    fn managed_populate_cpu(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
+        if !self.lazy {
+            return Ok(status::OK);
+        }
+        Ok(self.step(
+            "managed_populate_cpu",
+            format!("managed_populate_cpu {base:x} {length:x}"),
+        ))
     }
     fn managed_unmap_range(&mut self, start: u64, end: u64) -> Result<(), Unavailable> {
         self.log
@@ -5317,6 +5343,231 @@ fn a_late_gpu_va_space_is_allowed_for_tracked_ranges_only_h4() {
     assert!(file
         .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
         .is_err());
+}
+
+// ---- uvm_managed=2: lazily populated managed ranges (managed plan S4b) ----
+
+/// A mmap only inserts the range: the 256 MiB bound of the eager modes is the kernel's (`managed::mmap_length_ok`), and
+/// the VA space takes a 1 GiB and an 8 GiB range as stock's `uvm_va_range_create_mmap` does (uvm_va_range.c:237-270).
+#[test]
+fn lazy_ranges_of_1_and_8_gib_are_accepted_and_released() {
+    let (mut file, mut mock) = ready();
+    mock.tracked = true;
+    mock.lazy = true;
+    const GIB: u64 = 1 << 30;
+    let big = MBASE + 16 * GIB;
+    for (base, len) in [(MBASE, GIB), (big, 8 * GIB)] {
+        assert_eq!(
+            file.mmap(&ENV, &mut mock, &managed_vma(base, base + len))
+                .unwrap(),
+            0
+        );
+    }
+    assert_eq!(
+        mock.taken(),
+        vec![
+            format!("managed_map_cpu_gpu {MBASE:x} {GIB:x}"),
+            format!("managed_map_cpu_gpu {big:x} {:x}", 8 * GIB),
+        ]
+    );
+    assert_eq!(
+        managed_ranges(&file),
+        vec![
+            (MBASE, MBASE + GIB - 1, true),
+            (big, big + 8 * GIB - 1, true)
+        ]
+    );
+    // a migrate of the whole 8 GiB to the CPU populates it (stock's make_resident), one call for the range
+    let mut mig = vec![0u8; ioctl::route_of(ioctl::UVM_MIGRATE).unwrap().size];
+    put64(&mut mig, 0, big);
+    put64(&mut mig, 8, 8 * GIB);
+    mig[16..32].copy_from_slice(&CPU_UUID);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_MIGRATE,
+            &mut mig,
+            MmTarget::NotUvm
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        ioctl::get32(&mig, ioctl::route_of(ioctl::UVM_MIGRATE).unwrap().status),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        vec![
+            format!("managed_unmap_gpu 101 {big:x} {:x}", 8 * GIB),
+            format!("managed_populate_cpu {big:x} {:x}", 8 * GIB),
+        ]
+    );
+    file.release(&mut mock).unwrap();
+    let log = mock.taken();
+    for (base, len) in [(MBASE, GIB), (big, 8 * GIB)] {
+        assert!(
+            log.contains(&format!("managed_unmap_range {base:x} {:x}", base + len)),
+            "{log:?}"
+        );
+    }
+}
+
+/// munmap of the head, the tail and a hole of a lazy range, none of it ever touched: each close reaches the backend
+/// with exactly its span (stock's per-VMA `uvm_vm_close_managed`, uvm.c:511-556), the rest stays managed memory.
+#[test]
+fn a_partial_munmap_of_a_lazy_range_closes_exactly_its_span() {
+    let (mut file, mut mock) = ready();
+    mock.tracked = true;
+    mock.lazy = true;
+    assert_eq!(
+        file.mmap(&ENV, &mut mock, &managed_vma(MBASE, MBASE + 64 * MIB))
+            .unwrap(),
+        0
+    );
+    mock.taken();
+    // head [0, 3 MiB + 4 KiB): one split, then the left piece closes
+    let head = MBASE + 3 * MIB + 0x1000;
+    assert_eq!(file.vma_split(head), status::OK);
+    file.vma_closed_tracked(&mut mock, MBASE, head).unwrap();
+    // tail [60 MiB, 64 MiB)
+    let tail = MBASE + 60 * MIB;
+    assert_eq!(file.vma_split(tail), status::OK);
+    file.vma_closed_tracked(&mut mock, tail, MBASE + 64 * MIB)
+        .unwrap();
+    // a hole [9 MiB + 12 KiB, 33 MiB) across block boundaries
+    let (hole, hole_end) = (MBASE + 9 * MIB + 0x3000, MBASE + 33 * MIB);
+    assert_eq!(file.vma_split(hole), status::OK);
+    assert_eq!(file.vma_split(hole_end), status::OK);
+    file.vma_closed_tracked(&mut mock, hole, hole_end).unwrap();
+    assert_eq!(
+        mock.taken(),
+        vec![
+            format!("managed_unmap_range {MBASE:x} {head:x}"),
+            format!("managed_unmap_range {tail:x} {:x}", MBASE + 64 * MIB),
+            format!("managed_unmap_range {hole:x} {hole_end:x}"),
+        ]
+    );
+    assert_eq!(
+        managed_ranges(&file),
+        vec![(head, hole - 1, true), (hole_end, tail - 1, true)]
+    );
+    // SET_ACCESSED_BY of the GPU maps what is populated only (the backend's own path for a lazy range)
+    let mut acc = vec![0u8; ioctl::route_of(ioctl::UVM_SET_ACCESSED_BY).unwrap().size];
+    put64(&mut acc, 0, hole_end);
+    put64(&mut acc, 8, tail - hole_end);
+    acc[16..32].copy_from_slice(&UUID_A);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_SET_ACCESSED_BY,
+            &mut acc,
+            MmTarget::NotUvm
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        ioctl::get32(
+            &acc,
+            ioctl::route_of(ioctl::UVM_SET_ACCESSED_BY).unwrap().status
+        ),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        vec![format!(
+            "managed_map_accessed_by 101 {hole_end:x} {:x}",
+            tail - hole_end
+        )]
+    );
+    // the closed pieces are no managed memory any more
+    let mut mig = vec![0u8; ioctl::route_of(ioctl::UVM_MIGRATE).unwrap().size];
+    put64(&mut mig, 0, hole);
+    put64(&mut mig, 8, 0x1000);
+    mig[16..32].copy_from_slice(&CPU_UUID);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_MIGRATE,
+            &mut mig,
+            MmTarget::NotUvm
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        ioctl::get32(&mig, ioctl::route_of(ioctl::UVM_MIGRATE).unwrap().status),
+        ADDRESS
+    );
+    assert!(mock.taken().is_empty());
+}
+
+/// UVM_MIGRATE to the CPU of a lazy range that cannot be populated answers NV_ERR_NO_MEMORY, as stock's make_resident
+/// returns what `block_populate_pages` returned (uvm_va_block.c:4835-4837), and records no prefetch.
+#[test]
+fn a_migrate_to_the_cpu_that_cannot_populate_answers_no_memory() {
+    let (mut file, mut mock) = ready();
+    mock.tracked = true;
+    mock.lazy = true;
+    assert_eq!(
+        file.mmap(&ENV, &mut mock, &managed_vma(MBASE, MBASE + 4 * MIB))
+            .unwrap(),
+        0
+    );
+    mock.taken();
+    mock.fail = Some(("managed_populate_cpu", status::NO_MEMORY));
+    let mut mig = vec![0u8; ioctl::route_of(ioctl::UVM_MIGRATE).unwrap().size];
+    put64(&mut mig, 0, MBASE);
+    put64(&mut mig, 8, 4 * MIB);
+    mig[16..32].copy_from_slice(&CPU_UUID);
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_MIGRATE,
+            &mut mig,
+            MmTarget::NotUvm
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        ioctl::get32(&mig, ioctl::route_of(ioctl::UVM_MIGRATE).unwrap().status),
+        status::NO_MEMORY.0
+    );
+    let last_prefetch: Vec<_> = file
+        .va_space()
+        .unwrap()
+        .ranges()
+        .filter_map(|r| match r.kind {
+            RangeKind::Managed { policy, .. } => Some(policy.last_prefetch),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(last_prefetch, vec![None]);
+    // eager backends (uvm_managed 0 and 1) keep the S1 calls: the default populates nothing
+    let (mut file, mut mock) = ready();
+    mock.tracked = true;
+    assert_eq!(
+        file.mmap(&ENV, &mut mock, &managed_vma(MBASE, MBASE + 4 * MIB))
+            .unwrap(),
+        0
+    );
+    mock.taken();
+    assert_eq!(
+        file.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_MIGRATE,
+            &mut mig,
+            MmTarget::NotUvm
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        mock.taken(),
+        vec![format!("managed_unmap_gpu 101 {MBASE:x} {:x}", 4 * MIB)]
+    );
 }
 
 // ---- process teardown: the user channels stop before the managed memory goes ----

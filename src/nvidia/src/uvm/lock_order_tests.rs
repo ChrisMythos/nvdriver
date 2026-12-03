@@ -211,3 +211,55 @@ fn releases_drain_the_non_replayable_queue_and_rm_frees_only_edit_the_table() {
         .unwrap();
     assert_eq!(p.steps[at + 1], Step::Drop(Lock::FaultService));
 }
+
+/// Managed S4b: whether a GPU services faults on lazy blocks (`uvm_r620::tree_service`) is asked before `managed_sem`
+/// for writing, at the mmap and at a page tree's creation: the fault service mutex and the UVM channel's producer are
+/// each taken and dropped alone, with nothing of `managed_sem` held. The servicer's population of a lazy block runs
+/// under the block mutex with the page-tree lock dropped.
+#[test]
+fn lazy_readiness_is_asked_before_managed_sem_and_population_runs_without_pt_lock() {
+    let path = |prefix: &str| {
+        PATHS
+            .iter()
+            .find(|p| p.name.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no path {prefix}"))
+    };
+    for prefix in [
+        ".mmap of a managed range, uvm_managed=2",
+        "UVM_REGISTER_GPU_VASPACE, uvm_managed=2",
+    ] {
+        let p = path(prefix);
+        assert_eq!(check(p), None, "{prefix}");
+        let at = |s: Step| p.steps.iter().position(|x| *x == s).unwrap();
+        let svc = at(Step::Take(Lock::FaultService));
+        let producer = at(Step::Take(Lock::Producer));
+        let write = at(Step::Take(Lock::ManagedWrite));
+        assert_eq!(p.steps[svc + 1], Step::Drop(Lock::FaultService), "{prefix}");
+        assert_eq!(
+            p.steps[producer + 1],
+            Step::Drop(Lock::Producer),
+            "{prefix}"
+        );
+        assert!(svc < write && producer < write, "{prefix}");
+    }
+    let p = path("replayable pass, uvm_managed=2");
+    assert!(p.servicer);
+    assert_eq!(check(p), None);
+    // between the completeness read and the mapping the page-tree lock is not held (the population runs there)
+    let block = p
+        .steps
+        .iter()
+        .position(|s| *s == Step::Take(Lock::Block))
+        .unwrap();
+    let pts: std::vec::Vec<usize> = p.steps[block..]
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| **s == Step::Take(Lock::Pt))
+        .map(|(i, _)| i + block)
+        .collect();
+    assert!(
+        pts.len() >= 2,
+        "the tree is read, then mapped, under two holds"
+    );
+    assert_eq!(p.steps[pts[0] + 1], Step::Drop(Lock::Pt));
+}

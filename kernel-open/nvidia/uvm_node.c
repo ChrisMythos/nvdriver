@@ -80,10 +80,17 @@ void nv_rs_rmapi_node_unlock(void);
  * 0: the eager path (every 4 KiB page allocated, CPU-inserted and GPU-mapped at mmap). 1 (stage S1, R620 GPU only, no
  * GV100 fault ring): one order-9 chunk per 2 MiB block (order 0 at the edges and when that fails), one DMA mapping per
  * chunk, block-level GPU PTEs (2 MiB where a block is full and its chunk 2 MiB-aligned), CPU pages inserted on fault,
- * VMA splits/fork/mremap tracked as stock does (uvm.c:345-576), a per-file address_space (uvm.c:145-180). */
+ * VMA splits/fork/mremap tracked as stock does (uvm.c:345-576), a per-file address_space (uvm.c:145-180). Both keep a
+ * 256 MiB bound per mmap. 2 (stage S4b, opt-in, needs uvm_r620_faults=3 in effect, else it runs as 1 with one klog line
+ * and a counter): the mmap allocates only the block table, as stock's uvm_va_range_create_mmap (uvm_va_range.c:237-270),
+ * without the bound; a block gets zeroed chunks on its first CPU fault, GPU fault (the R620 fault servicer) or migrate,
+ * and is mapped in a GPU page tree only on that GPU's own fault, UVM_MIGRATE or SET_ACCESSED_BY. A mmap of a process
+ * one of whose GPUs does not service faults (fault buffer or UVM kernel channel not Ready) runs as mode 1 (noted,
+ * counted). */
 static unsigned int uvm_managed = 1;
 module_param(uvm_managed, uint, 0444);
-MODULE_PARM_DESC(uvm_managed, "Managed memory mode: 0 eager 4 KiB, 1 block chunks + CPU fault insert (R620; default)");
+MODULE_PARM_DESC(uvm_managed,
+                 "Managed memory mode: 0 eager 4 KiB, 1 block chunks + CPU fault insert (R620; default), 2 lazy (needs uvm_r620_faults=3)");
 /* uvm_managed=1: write a 2 MiB sysmem PTE for a full block whose chunk is 2 MiB contiguous and aligned (1, default) or
  * 4 KiB PTEs only (0, the fallback if 2 MiB SYS_COH PTEs misbehave on the GPU). */
 static unsigned int uvm_managed_sys2m = 1;
@@ -138,8 +145,9 @@ u32 nv_rs_uvm_r620_kchan_hang(void)
  * gets that block mapped in that page tree (system memory, as it is resident), a pushed MEM_OP invalidate and the
  * replay; the non-replayable client shadow buffer is registered (0x20800a9d) and its CE/PBDMA faults are serviced the
  * same way, the faulted channel cleared through its CHRAM register and the runlist doorbell; CPU faults of managed
- * ranges take nv_rs_uvm_managed_sem and the block mutex instead of nv_rs_uvm_lock. 3 needs uvm_managed=1 and
- * uvm_r620_kchan=2, else it runs as 2 (noted once). Any other value counts as 0. */
+ * ranges take nv_rs_uvm_managed_sem and the block mutex instead of nv_rs_uvm_lock. 3 needs uvm_managed 1 or 2 and
+ * uvm_r620_kchan=2, else it runs as 2 (noted once); with uvm_managed=2 (stage S4b) it also gives a lazy block its
+ * zeroed backing on a GPU's first touch. Any other value counts as 0. */
 static unsigned int uvm_r620_faults;
 module_param(uvm_r620_faults, uint, 0444);
 MODULE_PARM_DESC(uvm_r620_faults,
@@ -286,6 +294,7 @@ u64 nv_rs_uvm_read64(const void *cpu_ptr, u32 offset);
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_chunk_alloc(u32 order);
+void *nv_rs_uvm_chunk_alloc_flags(u32 order, bool account);
 void nv_rs_uvm_chunk_free(void *kva);
 int nv_rs_uvm_chunk_dma_map(void *dev_ptr, u32 gpu_id, void *kva, u64 size, u64 *dma_out);
 int nv_rs_uvm_insert_pages(void *vma_ptr, u64 window_va, void *chunk, bool array, u32 first, u32 count,
@@ -678,9 +687,21 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
  * are resident nowhere yet, uvm_va_block.c:1908-1915). Returns the kernel address of the first page, or NULL. */
 void *nv_rs_uvm_chunk_alloc(u32 order)
 {
-    gfp_t flags = GFP_KERNEL | __GFP_NOMEMALLOC | __GFP_ACCOUNT | GFP_HIGHUSER | __GFP_ZERO;
+    return nv_rs_uvm_chunk_alloc_flags(order, true);
+}
+
+/* nv_rs_uvm_chunk_alloc, with __GFP_ACCOUNT only when account (stage S4b, uvm_managed=2): stock adds
+ * UVM_CPU_CHUNK_ALLOC_FLAGS_ACCOUNT only when the request carries an mm (uvm_va_block.c:1883-1884; NV_UVM_GFP_FLAGS
+ * otherwise, uvm_pmm_sysmem.c:546-549). The R620 fault servicer populates a block on a GPU's first touch from a work
+ * item without the process's mm, so it passes false; the CPU fault and the ioctls run in the process and pass true.
+ * Always zeroed: a lazily populated block is resident nowhere yet (uvm_va_block.c:1911-1915). */
+void *nv_rs_uvm_chunk_alloc_flags(u32 order, bool account)
+{
+    gfp_t flags = GFP_KERNEL | __GFP_NOMEMALLOC | GFP_HIGHUSER | __GFP_ZERO;
     struct page *page;
 
+    if (account)
+        flags |= __GFP_ACCOUNT;
     if (order > 9)
         return NULL;
     if (order > 0)
@@ -1331,13 +1352,14 @@ int nv_rs_uvm_node_init(void)
         return err;
     err = nv_rs_uvm_set_managed_mode(uvm_managed, uvm_managed_sys2m);
     if (err) {
-        pr_err("nvidia_rs: uvm_managed=%u is not implemented (0 or 1)\n", uvm_managed);
+        pr_err("nvidia_rs: uvm_managed=%u is not implemented (0, 1 or 2)\n", uvm_managed);
         return err;
     }
     for (i = 0; i < NV_RS_UVM_BLOCK_LOCKS; i++)
         mutex_init(&nv_rs_uvm_block_mutex[i]);
-    /* uvm_r620_faults=3's prerequisites (uvm_managed=1, uvm_r620_kchan=2) are read once here; without them it runs as
-     * 2, with one klog line (managed plan S4a: fail safe to the lower mode) */
+    /* uvm_r620_faults=3's prerequisites (uvm_managed 1 or 2, uvm_r620_kchan=2) are read once here; without them it runs
+     * as 2, with one klog line (managed plan S4a: fail safe to the lower mode); then uvm_managed=2 without mode 3 in
+     * effect runs as 1, with one klog line and a counter (stage S4b) */
     nv_rs_uvm_r620_resolve_mode();
     return misc_register(&nv_rs_uvm_device);
 }
