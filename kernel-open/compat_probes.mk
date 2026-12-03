@@ -22,6 +22,12 @@ endif
 ifeq ($(shell grep -qs 'vma_start_write' $(NV_RS_MM_HEADERS) && echo y),y)
 ccflags-y += -DNV_RS_HAVE_VMA_START_WRITE
 endif
+# pin_user_pages() lost its vmas argument in 6.5 (stock 580.178.04 conftest.sh:1905-1972,
+# NV_PIN_USER_PAGES_HAS_ARGS_VMAS). Reads the declaration from its first line to the closing semicolon;
+# the '.' stands for the opening parenthesis, which would unbalance $(shell ...).
+ifeq ($(shell awk '/^long pin_user_pages.unsigned long start/{p=1} p{print} p&&/;/{exit}' $(srctree)/include/linux/mm.h 2>/dev/null | grep -q vmas && echo y),y)
+ccflags-y += -DNV_RS_PIN_USER_PAGES_HAS_VMAS
+endif
 
 # video_is_primary_device() moved to <asm/video.h> in 6.9 (fb_is_primary_device() before)
 ifeq ($(shell grep -qs 'video_is_primary_device' $(srctree)/arch/$(SRCARCH)/include/asm/video.h $(srctree)/include/asm-generic/video.h && echo y),y)

@@ -1683,6 +1683,23 @@ static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
         nv_rs_rmapi_alloc_destroy(alloc);
 }
 
+/* NV_PIN_USER_PAGES of stock 580.178.04 (kernel-open/common/inc/nv-mm.h:54-59): pin_user_pages() lost its vmas
+ * argument in Linux 6.5, and stock passes NULL for it before that. NV_RS_PIN_USER_PAGES_HAS_VMAS comes from
+ * kernel-open/compat_probes.mk. */
+#if defined(NV_RS_PIN_USER_PAGES_HAS_VMAS) || \
+    (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 5, 0))
+#define NV_RS_PIN_USER_PAGES(start, nr_pages, gup_flags, pages) pin_user_pages(start, nr_pages, gup_flags, pages, NULL)
+/* NV_NUM_PIN_PAGES_PER_ITERATION (os-mlock.c:29-33) exists only where pin_user_pages takes vmas and FOLL_LONGTERM is
+ * passed: its retry works around an ENOMEM that FOLL_LONGTERM caused on old kernels. The retry uses the same
+ * defined(FOLL_LONGTERM) test as the gup_flags below, so it is compiled exactly where this file passes the flag. That
+ * test differs from stock's (x86 and conftest NV_FOLL_LONGTERM_PRESENT); see the comment at gup_flags. */
+#if defined(FOLL_LONGTERM)
+#define NV_RS_PIN_PAGES_PER_ITERATION 0x80000ULL
+#endif
+#else
+#define NV_RS_PIN_USER_PAGES pin_user_pages
+#endif
+
 /* Pins `count` user-space 4 KiB pages starting at `address` for class 0x71
  * (NV01_MEMORY_SYSTEM_OS_DESCRIPTOR) so UVM/GPU page tables can reference their physical
  * addresses directly. */
@@ -1692,10 +1709,16 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     u64 pinned = 0;
     u64 pool;
     u64 tok = 0;
+    long ret;
     bool ok;
     unsigned int gup_flags = writable ? FOLL_WRITE : 0;
 #ifdef FOLL_LONGTERM
-    /* Match stock 580.178.04 os-mlock.c: long-term GPU DMA pins must migrate out of CMA/movable zones. */
+    /* A long-term pin makes the kernel migrate the pages out of CMA/movable zones first. Stock 580.178.04 sets
+     * FOLL_LONGTERM on x86 whenever its conftest compiles `int foll_longterm = FOLL_LONGTERM;` (os-mlock.c:232-234,
+     * NV_FOLL_LONGTERM_PRESENT, conftest.sh:2084-2098). This #ifdef sees only the macro form,
+     * `#define FOLL_LONGTERM` in linux/mm.h, which exists on Linux 5.15 to 6.2, on every architecture. From 6.3 the
+     * flag is an enum constant in linux/mm_types.h, so there this file passes no FOLL_LONGTERM and compiles no chunked
+     * retry, unlike stock x86 (os-mlock.c:29-33, 259-295). Matching stock needs a compile probe like its conftest. */
     gup_flags |= FOLL_LONGTERM;
 #endif
 
@@ -1713,18 +1736,33 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     if (!alloc)
         return NV_RS_STATUS_NO_MEMORY;
 
-    while (pinned < count) {
-        u64 remain = count - pinned;
-        int chunk = remain > 1024 ? 1024 : (int)remain;
-        int got = pin_user_pages_fast((unsigned long)(address + (pinned << PAGE_SHIFT)),
-                                      chunk, gup_flags, &alloc->pages[pinned]);
-        if (got <= 0) {
-            if (pinned > 0)
-                unpin_user_pages(alloc->pages, pinned);
-            kvfree(alloc);
-            return NV_RS_STATUS_INVALID_ADDRESS;
+    /* os_lock_user_pages of stock 580.178.04 (kernel-open/nvidia/os-mlock.c:216-309): one NV_PIN_USER_PAGES call for
+     * the whole range under mmap_read_lock (os-mlock.c:252-258). A short pin fails the request with
+     * NV_ERR_INVALID_ADDRESS (os-mlock.c:298-304). Only an ENOMEM for more than NV_NUM_PIN_PAGES_PER_ITERATION pages,
+     * on a kernel where that constant exists, is retried in chunks of that size (os-mlock.c:276-294). */
+    mmap_read_lock(current->mm);
+    ret = NV_RS_PIN_USER_PAGES((unsigned long)address, (unsigned long)count, gup_flags, alloc->pages);
+    if (ret > 0)
+        pinned = (u64)ret;
+#if defined(NV_RS_PIN_PAGES_PER_ITERATION)
+    else if (ret == -ENOMEM && count > NV_RS_PIN_PAGES_PER_ITERATION) {
+        for (pinned = 0; pinned < count; pinned += (u64)ret) {
+            u64 npages = count - pinned;
+            if (npages > NV_RS_PIN_PAGES_PER_ITERATION)
+                npages = NV_RS_PIN_PAGES_PER_ITERATION;
+            ret = NV_RS_PIN_USER_PAGES((unsigned long)(address + (pinned << PAGE_SHIFT)), (unsigned long)npages,
+                                       gup_flags, &alloc->pages[pinned]);
+            if (ret <= 0)
+                break;
         }
-        pinned += (u64)got;
+    }
+#endif
+    mmap_read_unlock(current->mm);
+    if (pinned < count) {
+        if (pinned > 0)
+            unpin_user_pages(alloc->pages, pinned);
+        kvfree(alloc);
+        return NV_RS_STATUS_INVALID_ADDRESS;
     }
 
     alloc->count = count;
