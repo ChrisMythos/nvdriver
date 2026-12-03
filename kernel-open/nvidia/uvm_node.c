@@ -49,9 +49,12 @@ extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t lengt
                                 bool mm_same, void *mm_other,
                                 const struct nv_rs_uvm_residency_samples *residency);
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
-                               u64 offset, bool shared_rw, bool same_mm);
-extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
+                               u64 offset, bool shared_rw, bool same_mm, u32 *tracked_out);
+extern void nv_rs_uvm_file_vma_closed(void *file, u64 start, u64 end, bool tracked);
+extern int nv_rs_uvm_file_vma_split(void *file, u64 boundary);
+extern int nv_rs_uvm_file_cpu_fault(void *file, void *vma, u64 addr, bool write, bool mkwrite);
 extern int nv_rs_uvm_set_managed_mode(u32 mode, u32 sys2m);
+extern void nv_rs_uvm_managed_counters(u64 *out, u32 n);
 extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *replays_out,
@@ -81,7 +84,8 @@ MODULE_PARM_DESC(uvm_managed, "Managed memory mode: 0 eager 4 KiB (default), 1 b
  * 4 KiB PTEs only (0, the fallback if 2 MiB SYS_COH PTEs misbehave on the GPU). */
 static unsigned int uvm_managed_sys2m = 1;
 module_param(uvm_managed_sys2m, uint, 0444);
-MODULE_PARM_DESC(uvm_managed_sys2m, "uvm_managed=1: 2 MiB sysmem PTEs for full 2 MiB-aligned chunks (1, default) or 4 KiB only (0)");
+MODULE_PARM_DESC(uvm_managed_sys2m,
+                 "uvm_managed=1: 2 MiB sysmem PTEs for full 2 MiB-aligned chunks (1, default) or 4 KiB only (0)");
 
 static atomic_t nv_rs_uvm_fault_poll_active = ATOMIC_INIT(0);
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work);
@@ -107,6 +111,11 @@ void nv_rs_uvm_write64(void *cpu_ptr, u32 offset, u64 val);
 u64 nv_rs_uvm_read64(const void *cpu_ptr, u32 offset);
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
+void *nv_rs_uvm_chunk_alloc(u32 order);
+void nv_rs_uvm_chunk_free(void *kva);
+int nv_rs_uvm_chunk_dma_map(void *dev_ptr, u32 gpu_id, void *kva, u64 size, u64 *dma_out);
+int nv_rs_uvm_insert_pages(void *vma_ptr, u64 window_va, void *chunk, bool array, u32 first, u32 count,
+                           u64 upgrade_va);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 int nv_rs_uvm_page_nid(void *cpu_ptr);
@@ -176,6 +185,8 @@ struct nv_rs_uvm_cpu_dma_entry {
     u32 gpu_id;
     struct device *dev;
     dma_addr_t dma;
+    /* bytes mapped from cpu_ptr: PAGE_SIZE, or a whole managed CPU chunk (nv_rs_uvm_chunk_dma_map) */
+    size_t size;
 };
 
 /* The DMA address of each (page, GPU) that UVM mapped: managed-range pages, semaphore-pool pages. It stays the only
@@ -338,6 +349,7 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     fresh->gpu_id = gpu_id;
     fresh->dev = dev;
     fresh->dma = dma;
+    fresh->size = PAGE_SIZE;
 
     spin_lock_irqsave(&nv_rs_uvm_cpu_dma_lock, flags);
     hash_for_each_possible(nv_rs_uvm_cpu_dma_ht, e, node, key) {
@@ -374,11 +386,134 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
     spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
 
     hlist_for_each_entry_safe(e, tmp, &dead, node) {
-        dma_unmap_page(e->dev, e->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        dma_unmap_page(e->dev, e->dma, e->size, DMA_BIDIRECTIONAL);
         put_page(e->page);
         put_device(e->dev);
         kfree(e);
     }
+}
+
+/* uvm_managed=1 CPU chunks (managed plan S1). One physically contiguous chunk of 2^order pages, zeroed, as
+ * uvm_cpu_chunk_alloc_page allocates one (uvm_pmm_sysmem.c:536-583): NV_UVM_GFP_FLAGS (GFP_KERNEL |
+ * __GFP_NOMEMALLOC, uvm_linux.h:150) with __GFP_ACCOUNT (block_populate_pages_cpu charges the mm's memcg when it has
+ * one, uvm_va_block.c:1883-1884; .mmap runs in that mm), GFP_HIGHUSER, __GFP_COMP | __GFP_NORETRY | __GFP_NOWARN
+ * above PAGE_SIZE (no compaction stalls, failures handled by the caller's order-0 fallback) and __GFP_ZERO (the pages
+ * are resident nowhere yet, uvm_va_block.c:1908-1915). Returns the kernel address of the first page, or NULL. */
+void *nv_rs_uvm_chunk_alloc(u32 order)
+{
+    gfp_t flags = GFP_KERNEL | __GFP_NOMEMALLOC | __GFP_ACCOUNT | GFP_HIGHUSER | __GFP_ZERO;
+    struct page *page;
+
+    if (order > 9)
+        return NULL;
+    if (order > 0)
+        flags |= __GFP_COMP | __GFP_NORETRY | __GFP_NOWARN;
+    page = alloc_pages(flags, order);
+    if (!page)
+        return NULL;
+    if (!page_address(page)) {
+        __free_pages(page, order);
+        return NULL;
+    }
+    return page_address(page);
+}
+
+/* Frees a chunk of nv_rs_uvm_chunk_alloc: its DMA mappings on every GPU first (they hold a page reference each),
+ * then the allocation's own reference (cpu_chunk_release puts the page, uvm_pmm_sysmem.c:507; a compound chunk goes
+ * whole with its head). */
+void nv_rs_uvm_chunk_free(void *kva)
+{
+    if (!kva)
+        return;
+    nv_rs_uvm_unmap_cpu_dma(kva);
+    put_page(virt_to_page(kva));
+}
+
+/* The DMA address of a whole chunk (size bytes from kva) for GPU gpu_id through dev: one dma_map_page for the chunk,
+ * as cpu_chunk_map_gpu_phys maps a physical chunk once per GPU (uvm_pmm_sysmem.c:279-345, uvm_gpu.c:4027-4055),
+ * recorded in nv_rs_uvm_cpu_dma_ht with its size so GPU unbind and module exit unmap it. An existing mapping of
+ * (kva, gpu_id) is returned. dev NULL (no device): the physical address. 0 on success, -ENOMEM on failure. */
+int nv_rs_uvm_chunk_dma_map(void *dev_ptr, u32 gpu_id, void *kva, u64 size, u64 *dma_out)
+{
+    struct device *dev = dev_ptr;
+    struct nv_rs_uvm_cpu_dma_entry *e, *fresh;
+    unsigned long flags;
+    struct page *page;
+    dma_addr_t dma;
+    u64 key;
+
+    if (!kva || !dma_out || !size)
+        return -EINVAL;
+    key = (u64)(unsigned long)kva;
+    page = virt_to_page(kva);
+    spin_lock_irqsave(&nv_rs_uvm_cpu_dma_lock, flags);
+    hash_for_each_possible(nv_rs_uvm_cpu_dma_ht, e, node, key) {
+        if (e->cpu_ptr == kva && e->gpu_id == gpu_id && e->size == size) {
+            *dma_out = (u64)e->dma;
+            spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
+            return 0;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
+    if (!dev) {
+        *dma_out = (u64)PFN_PHYS(page_to_pfn(page));
+        return 0;
+    }
+
+    fresh = kmalloc(sizeof(*fresh), GFP_KERNEL);
+    if (!fresh)
+        return -ENOMEM;
+    get_page(page);
+    dma = dma_map_page(dev, page, 0, size, DMA_BIDIRECTIONAL);
+    if (dma_mapping_error(dev, dma)) {
+        put_page(page);
+        kfree(fresh);
+        return -ENOMEM;
+    }
+    get_device(dev);
+    fresh->cpu_ptr = kva;
+    fresh->page = page;
+    fresh->gpu_id = gpu_id;
+    fresh->dev = dev;
+    fresh->dma = dma;
+    fresh->size = size;
+    spin_lock_irqsave(&nv_rs_uvm_cpu_dma_lock, flags);
+    hash_add(nv_rs_uvm_cpu_dma_ht, &fresh->node, key);
+    spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
+    *dma_out = (u64)dma;
+    return 0;
+}
+
+/* CPU-maps the pages [first, first + count) of a managed block whose 2 MiB window starts at window_va, clipped to the
+ * VMA (the pages of a VMA are always live). Page i is chunk + i * PAGE_SIZE when array is false, else the kernel
+ * address in ((void **)chunk)[i]. As uvm_cpu_insert_page (uvm_va_block.c:7931-7990): vm_page_prot is set to the
+ * VMA's own protection first (with ->page_mkwrite the kernel made it read-only to catch the first write), then
+ * vm_insert_page per page; -EBUSY (already mapped, a racing or repeated fault) counts as done. upgrade_va != 0: that
+ * page is mapped read-only (a write after mprotect) and is unmapped first, as block_map_cpu_page does before an
+ * RO -> RW upgrade (uvm_va_block.c:8130-8135). The caller holds mmap_lock (the fault path) and nv_rs_uvm_lock. */
+int nv_rs_uvm_insert_pages(void *vma_ptr, u64 window_va, void *chunk, bool array, u32 first, u32 count,
+                           u64 upgrade_va)
+{
+    struct vm_area_struct *vma = vma_ptr;
+    u32 i;
+
+    if (!vma || !chunk || first > 512 || count > 512 - first)
+        return -EINVAL;
+    vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+    if (upgrade_va)
+        unmap_mapping_range(vma->vm_file->f_mapping, upgrade_va, PAGE_SIZE, 1);
+    for (i = first; i < first + count; i++) {
+        u64 addr = window_va + (u64)i * PAGE_SIZE;
+        void *kva = array ? ((void **)chunk)[i] : (u8 *)chunk + (size_t)i * PAGE_SIZE;
+        int rc;
+
+        if (addr < vma->vm_start || addr >= vma->vm_end || !kva)
+            continue;
+        rc = vm_insert_page(vma, (unsigned long)addr, virt_to_page(kva));
+        if (rc && rc != -EBUSY)
+            return rc;
+    }
+    return 0;
 }
 
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
@@ -401,7 +536,7 @@ void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
     spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
 
     hlist_for_each_entry_safe(e, tmp, &dead, node) {
-        dma_unmap_page(e->dev, e->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        dma_unmap_page(e->dev, e->dma, e->size, DMA_BIDIRECTIONAL);
         put_page(e->page);
         put_device(e->dev);
         kfree(e);
@@ -542,10 +677,18 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
     /* Every VMA of the file holds a reference on it, so none maps through the mapping any more; stock clears
-     * f_mapping and frees its mapping the same way (uvm_release_va_space, uvm.c:207-208, then uvm_va_space_destroy, uvm_va_space.c:683; uvm_release, uvm.c:256-257). */
+     * f_mapping and frees its mapping the same way (uvm_release_va_space, uvm.c:207-208, then uvm_va_space_destroy,
+     * uvm_va_space.c:683; an uninitialized file, uvm_release, uvm.c:256-257). */
     if (handle->mapping) {
+        u64 c[6] = { 0 };
+
         file->f_mapping = NULL;
         kfree(handle->mapping);
+        /* cumulative since load: the hardware evidence for 2 MiB sysmem PTEs, order-9 success and splits */
+        nv_rs_uvm_managed_counters(c, 6);
+        pr_info("nvidia_rs: uvm_managed: blocks_2m=%llu blocks_4k=%llu chunks_order9=%llu pages_order0=%llu "
+                "pde0_splits=%llu pde0_split_failures=%llu\n",
+                c[0], c[1], c[2], c[3], c[4], c[5]);
     }
     kvfree(handle->state);
     kfree(handle);
@@ -670,6 +813,8 @@ static long nv_rs_uvm_compat_ioctl(struct file *file, unsigned int cmd, unsigned
 }
 #endif
 
+/* The VMA ops of every semaphore-pool mapping, and of every managed mapping with uvm_managed=0 (or one the eager
+ * path took): the whole range goes when any piece of its VMA closes. */
 static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
 {
     struct nv_rs_uvm_handle *handle;
@@ -679,7 +824,7 @@ static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
     if (!handle)
         return;
     mutex_lock(&nv_rs_uvm_lock);
-    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start);
+    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start, (u64)vma->vm_end, false);
     mutex_unlock(&nv_rs_uvm_lock);
 }
 
@@ -687,10 +832,120 @@ static const struct vm_operations_struct nv_rs_uvm_vm_ops = {
     .close = nv_rs_uvm_vma_close,
 };
 
+/* uvm_managed=1 managed mappings: stock's uvm_vm_ops_managed (uvm.c:570-576) and uvm_vm_ops_disabled (uvm.c:340-343).
+ * vm_private_data is the VMA itself (stock keeps a wrapper holding it, uvm.c:851-855), so .open finds the VMA it was
+ * copied from: open runs before the original is adjusted or closed (uvm.c:418-437). */
+static vm_fault_t nv_rs_uvm_vm_fault_sigbus(struct vm_fault *vmf)
+{
+    (void)vmf;
+    return VM_FAULT_SIGBUS;
+}
+
+static const struct vm_operations_struct nv_rs_uvm_vm_ops_disabled = {
+    .fault = nv_rs_uvm_vm_fault_sigbus,
+};
+
+/* uvm_disable_vma (uvm.c:345-371): zap the CPU mappings at the VMA's file offset (with offset == VA this reaches the
+ * original's PTEs too: on fork they were copied, on mremap they move afterwards) and take the managed ops away, so the
+ * copy faults SIGBUS and its close does nothing; the original re-faults through .fault. */
+static void nv_rs_uvm_disable_vma(struct vm_area_struct *vma)
+{
+    unmap_mapping_range(vma->vm_file->f_mapping, (loff_t)vma->vm_pgoff << PAGE_SHIFT, vma->vm_end - vma->vm_start, 1);
+    vma->vm_ops = &nv_rs_uvm_vm_ops_disabled;
+    vma->vm_private_data = NULL;
+}
+
+/* uvm_vm_open_managed (uvm.c:418-506) under mmap_lock (write): a fork (another mm) or a move (neither end shared with
+ * the original) disables the new VMA; a split cuts the managed ranges at the new boundary, so each piece's close
+ * removes exactly its own pages. A failed cut destroys the original's ranges and disables both pieces, as
+ * uvm_vm_open_failure does (uvm.c:385-395). */
+static void nv_rs_uvm_vma_open_managed(struct vm_area_struct *vma)
+{
+    struct vm_area_struct *original = vma->vm_private_data;
+    struct nv_rs_uvm_handle *handle = vma->vm_file ? vma->vm_file->private_data : NULL;
+    u64 boundary;
+    int rc;
+
+    vma->vm_private_data = NULL;
+    if (!handle || !original || vma->vm_mm != original->vm_mm ||
+        (vma->vm_start != original->vm_start && vma->vm_end != original->vm_end)) {
+        nv_rs_uvm_disable_vma(vma);
+        return;
+    }
+    /* left piece [orig start, new end) or right piece [new start, orig end) */
+    boundary = vma->vm_start == original->vm_start ? (u64)vma->vm_end : (u64)vma->vm_start;
+    vma->vm_private_data = vma;
+    mutex_lock(&nv_rs_uvm_lock);
+    rc = nv_rs_uvm_file_vma_split(handle->state, boundary);
+    if (rc)
+        nv_rs_uvm_file_vma_closed(handle->state, (u64)original->vm_start, (u64)original->vm_end, true);
+    mutex_unlock(&nv_rs_uvm_lock);
+    if (rc) {
+        nv_rs_uvm_disable_vma(original);
+        nv_rs_uvm_disable_vma(vma);
+    }
+}
+
+/* uvm_vm_close_managed (uvm.c:511-556): the pieces of the managed ranges under this VMA go; a block's pages are freed
+ * once none of them is mapped by a VMA any more. Same lock order as .mmap: mmap_lock, then nv_rs_uvm_lock. */
+static void nv_rs_uvm_vma_close_managed(struct vm_area_struct *vma)
+{
+    struct nv_rs_uvm_handle *handle = vma->vm_file ? vma->vm_file->private_data : NULL;
+
+    if (!handle)
+        return;
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start, (u64)vma->vm_end, true);
+    mutex_unlock(&nv_rs_uvm_lock);
+    vma->vm_private_data = NULL;
+}
+
+/* .fault and .page_mkwrite (uvm_vm_fault, uvm.c:559-568): the block's pages are inserted (the faulting page re-inserted
+ * writable for page_mkwrite). Called with mmap_lock held: a VMA-lock fault on a VMA without ->map_pages is retried
+ * under mmap_lock (vmf_can_call_fault, docs/KERNEL_COMPAT.md), so the order is mmap_lock, then nv_rs_uvm_lock, as in
+ * .mmap and .close. UVM ioctls copy user memory outside nv_rs_uvm_lock, so a user pointer into a managed range cannot
+ * fault back into it. Return values as uvm_va_space_cpu_fault (uvm_va_space.c:2771-2780). */
+static vm_fault_t nv_rs_uvm_cpu_fault(struct vm_fault *vmf, bool mkwrite)
+{
+    struct vm_area_struct *vma = vmf->vma;
+    struct nv_rs_uvm_handle *handle = vma->vm_file ? vma->vm_file->private_data : NULL;
+    int rc;
+
+    if (!handle)
+        return VM_FAULT_SIGBUS;
+    mutex_lock(&nv_rs_uvm_lock);
+    rc = nv_rs_uvm_file_cpu_fault(handle->state, vma, (u64)vmf->address, (vmf->flags & FAULT_FLAG_WRITE) != 0,
+                                  mkwrite);
+    mutex_unlock(&nv_rs_uvm_lock);
+    if (rc == 0)
+        return VM_FAULT_NOPAGE;
+    if (rc == -ENOMEM)
+        return VM_FAULT_OOM;
+    return VM_FAULT_SIGBUS;
+}
+
+static vm_fault_t nv_rs_uvm_vm_fault(struct vm_fault *vmf)
+{
+    return nv_rs_uvm_cpu_fault(vmf, false);
+}
+
+static vm_fault_t nv_rs_uvm_vm_page_mkwrite(struct vm_fault *vmf)
+{
+    return nv_rs_uvm_cpu_fault(vmf, true);
+}
+
+static const struct vm_operations_struct nv_rs_uvm_vm_ops_managed = {
+    .open = nv_rs_uvm_vma_open_managed,
+    .close = nv_rs_uvm_vma_close_managed,
+    .fault = nv_rs_uvm_vm_fault,
+    .page_mkwrite = nv_rs_uvm_vm_page_mkwrite,
+};
+
 static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
     bool shared_rw;
+    u32 tracked = 0;
     int rc;
 
     if (!handle)
@@ -711,8 +966,14 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
     rc = nv_rs_uvm_file_mmap(handle->state, vma, (u64)vma->vm_start,
                              (u64)vma->vm_end,
                              (u64)vma->vm_pgoff << PAGE_SHIFT,
-                             shared_rw, true);
+                             shared_rw, true, &tracked);
     mutex_unlock(&nv_rs_uvm_lock);
+    /* a managed range of uvm_managed=1 follows its VMA's splits, forks and moves (uvm_mmap sets uvm_vm_ops_managed
+     * and the wrapper, uvm.c:851-855); semaphore pools and the eager path keep the close-only ops */
+    if (rc == 0 && tracked) {
+        vma->vm_ops = &nv_rs_uvm_vm_ops_managed;
+        vma->vm_private_data = vma;
+    }
     if (nv_rs_runtime_engines() && rc != 0)
         pr_info("nvidia_rs: rt UVM mmap [0x%lx, 0x%lx) off=0x%lx rc=%d\n",
                 vma->vm_start, vma->vm_end, vma->vm_pgoff << PAGE_SHIFT, rc);
@@ -771,7 +1032,7 @@ static void nv_rs_uvm_drain_cpu_dma_ht(void)
     spin_unlock_irqrestore(&nv_rs_uvm_cpu_dma_lock, flags);
 
     hlist_for_each_entry_safe(e, tmp, &dead, node) {
-        dma_unmap_page(e->dev, e->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        dma_unmap_page(e->dev, e->dma, e->size, DMA_BIDIRECTIONAL);
         put_page(e->page);
         put_device(e->dev);
         kfree(e);

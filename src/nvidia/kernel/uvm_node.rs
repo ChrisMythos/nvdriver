@@ -1144,8 +1144,16 @@ impl Backend for KernelUvmBackend {
     ) -> Result<Result<u64, NvStatus>, Unavailable> {
         let token = (u64::from(rm.client) << 32) | u64::from(rm.object);
         let gpu_id = unsafe { rmapi_node::gpu_id_of_minor(gpu) }.unwrap_or(0);
-        if alloc_tree(token, gpu_id).is_none() {
+        let Some(tree) = alloc_tree(token, gpu_id) else {
             return Ok(Err(status::NO_MEMORY));
+        };
+        // H4: the owner's uvm_managed=1 blocks go into the new tree before its page directory is set (the GPU has
+        // never walked it, so no invalidate); with no fault source a block missing here would be a fatal GPU fault
+        let owner = tree.owner;
+        let st = uvm_managed::map_into_new_tree(owner, tree);
+        if st != status::OK {
+            tree.destroy();
+            return Ok(Err(st));
         }
         Ok(Ok(token))
     }
@@ -1560,6 +1568,11 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_STATE);
         }
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        // uvm_managed=1 on the R620 GPU: blocks, chunk DMA mappings, block PTEs, CPU pages on fault. The 256 MiB cap
+        // stays: allocation is still eager.
+        if uvm_managed::eligible(owner) {
+            return Ok(uvm_managed::map_range(owner, base, length));
+        }
         let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
         let slot_idx = if let Some(idx) = table.iter().position(|e| !e.active && !e.retired) {
             idx
@@ -1639,6 +1652,7 @@ impl Backend for KernelUvmBackend {
                 base,
                 pages: pages as u32,
                 cpu_pages: ptr_array,
+                ..ManagedRange::empty()
             };
             retire_managed_range(range, flush);
             return Ok(status::NO_MEMORY);
@@ -1657,6 +1671,7 @@ impl Backend for KernelUvmBackend {
             base,
             pages: pages as u32,
             cpu_pages: ptr_array,
+            ..ManagedRange::empty()
         };
         if on_demand {
             unsafe { nv_rs_uvm_fault_poll_start() };
@@ -1673,6 +1688,16 @@ impl Backend for KernelUvmBackend {
         {
             free_managed_range_slot(slot);
         }
+        Ok(())
+    }
+
+    fn managed_range_tracked(&mut self, base: u64) -> bool {
+        uvm_managed::take_tracked(base)
+    }
+
+    fn managed_unmap_range(&mut self, start: u64, end: u64) -> Result<(), Unavailable> {
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        uvm_managed::close_range(owner, start, end);
         Ok(())
     }
 
@@ -1717,10 +1742,21 @@ impl Backend for KernelUvmBackend {
             r.active && r.owner == owner && va >= r.base && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
         };
         let pages = length / PAGE_4K;
+        let mut changed = false;
+        // uvm_managed=1 ranges: every live block is mapped in every owner tree from mmap to close; only a missing
+        // translation is written again (block-level, so a 2 MiB PTE is never overwritten by a 4 KiB one, H1)
+        for r in table.iter() {
+            let r_end = r.base + u64::from(r.pages) * PAGE_4K;
+            if r.active && r.tracked && r.owner == owner && r.base < base + length && base < r_end {
+                match uvm_managed::prefetch(r, tree, base, length) {
+                    Ok(c) => changed |= c,
+                    Err(st) => return Ok(st),
+                }
+            }
+        }
         // The range of the previous page: [base, base + length) may cross several adjacent mmaps, each
         // looked up once.
         let mut range: Option<&ManagedRange> = None;
-        let mut changed = false;
         for i in 0..pages {
             let va = base + i * PAGE_4K;
             if !range.is_some_and(|r| contains(r, va)) {
@@ -1729,6 +1765,9 @@ impl Backend for KernelUvmBackend {
             let Some(r) = range else {
                 return Ok(status::INVALID_ADDRESS);
             };
+            if r.tracked {
+                continue;
+            }
             let page_idx = ((va - r.base) / PAGE_4K) as usize;
             if r.cpu_pages.is_null() || page_idx >= r.pages as usize {
                 return Ok(status::INVALID_ADDRESS);
@@ -1773,9 +1812,25 @@ impl Backend for KernelUvmBackend {
             return Ok(());
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
+            // a uvm_managed=1 range keeps its GPU mappings: its blocks stay mapped in every owner tree from mmap to
+            // close, and nothing could map them back
+            let owner = tree.owner;
+            let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+            let tracked = |va: u64| {
+                table.iter().any(|r| {
+                    r.active
+                        && r.tracked
+                        && r.owner == owner
+                        && va >= r.base
+                        && va < r.base + u64::from(r.pages) * PAGE_4K
+                })
+            };
             let pages = length / PAGE_4K;
             for i in 0..pages {
-                tree.unmap_page_4k(base + i * PAGE_4K);
+                let va = base + i * PAGE_4K;
+                if !tracked(va) {
+                    tree.unmap_page_4k(va);
+                }
             }
             // the pages stay with the managed range; it invalidates again before they go
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade) };
@@ -1827,6 +1882,10 @@ impl Backend for KernelUvmBackend {
     /// range was mapped), on the node `page_to_nid` names.
     fn managed_page_cpu_node(&mut self, address: u64) -> Result<Option<i32>, Unavailable> {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        // uvm_managed=1: the page's block chunk
+        if let Some(node) = uvm_managed::page_node(owner, address) {
+            return Ok(Some(node));
+        }
         let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
         let Some(range) = table.iter().find(|r| {
             r.active
@@ -1857,6 +1916,11 @@ struct ManagedRange {
     base: u64,
     pages: u32,
     cpu_pages: *mut *mut c_void,
+    /// `uvm_managed=1`: backed in blocks (`blocks`, `nblocks`) instead of `cpu_pages`, and following its VMA's
+    /// splits (`uvm_managed.rs`). `base` and `pages` stay the extent of the original mmap.
+    tracked: bool,
+    blocks: *mut uvm_managed::BlockBacking,
+    nblocks: u32,
 }
 
 impl ManagedRange {
@@ -1868,6 +1932,9 @@ impl ManagedRange {
             base: 0,
             pages: 0,
             cpu_pages: ptr::null_mut(),
+            tracked: false,
+            blocks: ptr::null_mut(),
+            nblocks: 0,
         }
     }
 }
@@ -1910,6 +1977,10 @@ fn flush_tree_tlb_nonblocking(gpu_id: u32, root_phys: u64, update: PteUpdate) ->
 /// [`run_deferred_tlb_flush`]. Stock likewise frees what an unmap released only after its invalidate
 /// (`_gvaspaceInternalFree`, gpu_vaspace.c:1403-1409).
 fn retire_managed_range(slot: &mut ManagedRange, flush: TlbFlush) {
+    if slot.tracked {
+        uvm_managed::retire(slot, flush);
+        return;
+    }
     if flush == TlbFlush::Deferred {
         slot.active = false;
         slot.retired = true;
@@ -1967,6 +2038,10 @@ fn run_deferred_tlb_flush(blocking: bool) {
 /// invalidated first ([`invalidate_before_destroy`]).
 fn free_managed_range_slot(slot: &mut ManagedRange) {
     if !slot.active {
+        return;
+    }
+    if slot.tracked {
+        uvm_managed::free_range(slot);
         return;
     }
     let owner = slot.owner;
@@ -2323,7 +2398,8 @@ pub unsafe extern "C" fn nv_rs_uvm_route_status_offset(command: u32, offset: *mu
 }
 
 /// # Safety
-/// `file` was initialized; `vma` is the kernel `struct vm_area_struct *`.
+/// `file` was initialized; `vma` is the kernel `struct vm_area_struct *`; `tracked_out` is null or writable: it
+/// gets 1 when the mapping is a `uvm_managed=1` managed range, whose VMA then takes the managed vm_ops.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
     file: *mut UvmFile,
@@ -2333,8 +2409,12 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
     offset: u64,
     shared_rw: bool,
     same_mm: bool,
+    tracked_out: *mut u32,
 ) -> i32 {
     unsafe {
+        if !tracked_out.is_null() {
+            ptr::write(tracked_out, 0);
+        }
         if !valid(file) || vma.is_null() {
             return EINVAL;
         }
@@ -2352,25 +2432,73 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };
+        if rc == 0 && !tracked_out.is_null() && (&*file).managed_range_tracked_at(start) {
+            ptr::write(tracked_out, 1);
+        }
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = ptr::null_mut();
         rc
     }
 }
 
+/// The VMA `[start, end)` of the file went (`vm_ops->close`). `tracked`: a `uvm_managed=1` managed VMA, of which
+/// exactly this span goes; otherwise the range at `start` goes whole, as before.
+///
 /// # Safety
 /// `file` was initialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u64) {
+pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u64, end: u64, tracked: bool) {
     unsafe {
         if !valid(file) {
             return;
         }
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let mut backend = KernelUvmBackend;
-        (&mut *file).vma_closed(&mut backend, start);
+        if tracked {
+            let _ = (&mut *file).vma_closed_tracked(&mut backend, start, end);
+        } else {
+            (&mut *file).vma_closed(&mut backend, start);
+        }
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
+}
+
+/// A `uvm_managed=1` managed VMA of the file split at `boundary` (`vm_ops->open`): 0, or `-ENOMEM` when the range
+/// could not be cut (the caller destroys the original's ranges and disables both pieces).
+///
+/// # Safety
+/// `file` was initialized.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_vma_split(file: *mut UvmFile, boundary: u64) -> i32 {
+    unsafe {
+        if !valid(file) {
+            return EINVAL;
+        }
+        if (&mut *file).vma_split(boundary) == status::OK {
+            0
+        } else {
+            -12
+        }
+    }
+}
+
+/// `.fault` / `.page_mkwrite` of a `uvm_managed=1` managed VMA at `addr`: 0 (mapped), `-ENOMEM`, or another negative
+/// errno (SIGBUS).
+///
+/// # Safety
+/// `file` was initialized; `vma` is the faulting `struct vm_area_struct *`, its mmap_lock held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_cpu_fault(
+    file: *mut UvmFile,
+    vma: *mut c_void,
+    addr: u64,
+    _write: bool,
+    mkwrite: bool,
+) -> i32 {
+    if !valid(file) || vma.is_null() {
+        return EINVAL;
+    }
+    uvm_managed::cpu_fault(file as usize, vma, addr, mkwrite)
 }
 
 /// The `uvm_managed` and `uvm_managed_sys2m` module parameters, once at load: 0, or `-EINVAL` for a mode this build
@@ -2378,6 +2506,30 @@ pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u6
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_uvm_set_managed_mode(mode: u32, sys2m: u32) -> i32 {
     if uvm_managed::set_mode(mode, sys2m) { 0 } else { EINVAL }
+}
+
+/// The managed-memory counters for the release log line: blocks mapped with a 2 MiB PTE, with 4 KiB PTEs, order-9
+/// chunks, order-0 pages, 2 MiB PTEs split, splits that found no page table. Writes `min(n, 6)` values.
+///
+/// # Safety
+/// `out` holds `n` writable u64s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_managed_counters(out: *mut u64, n: u32) {
+    if out.is_null() {
+        return;
+    }
+    let (b2m, b4k, o9, o0) = uvm_managed::counters();
+    let values = [
+        b2m,
+        b4k,
+        o9,
+        o0,
+        u64::from(PDE0_SPLITS.load(Ordering::Relaxed)),
+        u64::from(PDE0_SPLIT_FAILURES.load(Ordering::Relaxed)),
+    ];
+    for (i, v) in values.iter().enumerate().take(n as usize) {
+        unsafe { ptr::write(out.add(i), *v) };
+    }
 }
 
 /// # Safety
