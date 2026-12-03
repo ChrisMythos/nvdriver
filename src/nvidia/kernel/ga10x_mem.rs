@@ -267,14 +267,17 @@ fn fb_pte_run(
     Ok(())
 }
 
-/// Whether `reg` is the doorbell of one of the usermode windows the R620 session uses (`ce_utils::doorbell_register`
-/// of the VF registers or of `NV_USERMODE`): the only registers a [`MemOp::ScrubKick`] writes besides the PRAMIN
-/// window.
+/// The doorbell of a kernel channel: `NVC361_NOTIFY_CHANNEL_PENDING` at `vfPageOffset`, the VF registers
+/// (`GPU_GET_VREG_OFFSET(DRF_BASE(NV_VIRTUAL_FUNCTION))`, 0xbb0000 on AD102: kern_gpu_tu102.c:287-299,
+/// kernel_fifo_tu102.c:1311-1318), whatever window clients map (`r620_usermode_legacy` moves only theirs).
+fn scrub_doorbell() -> Option<u32> {
+    ce_utils::doorbell_register(nv_rs_core::rmapi::gpu::R620_USERMODE_BASE)
+}
+
+/// Whether `reg` is the kernel channels' doorbell ([`scrub_doorbell`]): the only register a [`MemOp::ScrubKick`]
+/// writes besides the PRAMIN window.
 fn scrub_doorbell_ok(reg: u32) -> bool {
-    use nv_rs_core::rmapi::gpu::r620_usermode_base;
-    [false, true]
-        .into_iter()
-        .any(|legacy| ce_utils::doorbell_register(r620_usermode_base(legacy)) == Some(reg))
+    scrub_doorbell() == Some(reg)
 }
 
 /// Starts the R620 VRAM scrubber's copy-engine channel on its GPFIFO entries up to `put` (scrub plan S9-S11): what
@@ -1077,17 +1080,16 @@ impl Ga10xMem {
         op.run(self.regs).map(|_| ())
     }
 
-    /// Rings the R620 VRAM scrubber's channel (scrub plan S11): GPPut of its USERD at `userd` (kernel-side video
-    /// memory) = `put`, then its work-submit `token` to the session's usermode doorbell ([`scrub_kick`]); from another
-    /// thread one request to the runtime worker, which owns the registers and the PRAMIN window, directly on the
-    /// worker. A kick the worker did not confirm is an error. R620 only.
-    #[allow(dead_code)] // the scrubber's submit calls it (scrub plan S11)
+    /// Rings the R620 VRAM scrubber's channel (`ga10x_scrub`): GPPut of its USERD at `userd` (kernel-side video
+    /// memory) = `put`, then its work-submit `token` to the kernel channels' doorbell ([`scrub_doorbell`],
+    /// [`scrub_kick`]); from another thread one request to the runtime worker, which owns the registers and the PRAMIN
+    /// window, directly on the worker. A kick the worker did not confirm is an error. R620 only.
+    #[allow(dead_code)] // the scrubber's self-test calls it (scrub plan S10)
     pub fn scrub_kick(&self, userd: u64, put: u32, token: u32) -> Result<(), i32> {
         if !self.r620 {
             return Err(EINVAL);
         }
-        let base = crate::gsp_bringup::r620_usermode_base();
-        let doorbell = ce_utils::doorbell_register(base).ok_or(EINVAL)?;
+        let doorbell = scrub_doorbell().ok_or(EINVAL)?;
         let op = MemOp::ScrubKick {
             userd,
             put,
