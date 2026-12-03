@@ -60,6 +60,7 @@ Plan: `nvdriver-work/notes/managed-plan.json` (stages S0-S7). Stages S0 (evidenc
 | **UVM_MIGRATE to the CPU** | Unmaps others only for pages not already CPU-resident (`uvm_va_block.c:4792-4804`) | Every mode on R620: GPU mappings kept (H3 fixed); GV100 unchanged | Offline only |
 | **GPU VA space registered after the mmap** | Mapped through faults and policies | Mode 1: every live block mapped into the new tree before its page directory is set (H4). Mode 0: refused as before | Offline (va_space tests) |
 | **Size cap** | None | 256 MiB per managed mmap in both modes (eager allocation) | Mode 0 measured |
+| **Process exit while a kernel runs** | Every user channel is stopped before any managed range goes: in the managed VMA close at mm teardown (`uvm.c:516-540`), or earlier in `uvm_va_space_mm_shutdown` (`uvm_va_space_mm.c:328-428`) when va_space_mm is on (the open module on CONFIG_MMU_NOTIFIER kernels) | Every mode: the teardown close (`current->mm == NULL`) stops every bound channel once per VA space (StopChannel then EVICT_CTX through GSP-RM) before it unmaps. Deviations: va_space_mm not modelled (UVM_MM_INITIALIZE answers NV_WARN_NOTHING_TO_DO); StopChannel sent with bImmediate=1 (stock 0); no PREEMPTIVE_REMOVAL notifier; no UVM_CHANNEL_RETAINER | Before the fix, runs 035/036 (`managed_vma exit_mid_fault`): 22 MMU-fault RCs (exception 0x1f, GR), next process's context creation failed in 2-6 of 20 rounds; stock 20/20 with no RC. Fix offline and QEMU guest only; hardware **pending** |
 
 ---
 

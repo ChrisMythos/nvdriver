@@ -12,6 +12,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
@@ -51,6 +52,7 @@ extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t lengt
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
                                u64 offset, bool shared_rw, bool same_mm, u32 *tracked_out);
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start, u64 end, bool tracked);
+extern int nv_rs_uvm_file_teardown_stop(void *file, u64 start, bool rm_held);
 extern int nv_rs_uvm_file_vma_split(void *file, u64 boundary);
 extern int nv_rs_uvm_file_cpu_fault(void *file, void *vma, u64 addr, bool write, bool mkwrite);
 extern int nv_rs_uvm_set_managed_mode(u32 mode, u32 sys2m);
@@ -813,6 +815,39 @@ static long nv_rs_uvm_compat_ioctl(struct file *file, unsigned int cmd, unsigned
 }
 #endif
 
+/* The teardown branch of uvm_vm_close_managed (uvm.c:516-540). current->mm is NULL when the VMA closes because its mm
+ * is torn down (exit_mm clears it before the last mmput, whose exit_mmap closes the VMAs): unless the VA space is in
+ * multi-process sharing mode, the user channels are stopped before the managed pages under the VMA go, "to avoid
+ * spurious MMU faults" (uvm.c:526-528). exit_mm runs before exit_files, so the process's channels (RM objects of its
+ * still open RM file) can still be running its kernels here: without the stop they fault on the unmapped range (an
+ * MMU-fault RC on GR) and are torn down by RM only afterwards. Semaphore pools stop nothing (uvm_vm_close_semaphore_pool,
+ * uvm.c:645-660); Rust decides by the range at vm_start, and once per VA space (user_channels_stopped).
+ *
+ * The stop is an RM call (StopChannel, then EVICT_CTX for GR, through GSP-RM on the R620 GPU), so it needs the RM API
+ * node lock, taken here under mmap_lock: the reverse of the rmapi -> mmap_lock order above. Stock UVM takes its RM
+ * calls under mmap_lock the same way (uvm_lock.h:525-537 orders UVM_LOCK_ORDER_MMAP_LOCK before UVM_LOCK_ORDER_RM_API).
+ * It cannot close a cycle here: the mmap_lock held is a dying mm's (mm_users is 0, so no task can take it through
+ * mmget_not_zero), the node lock's holders lock only the mmap_lock of their own live mm (pin_user_pages of the RM
+ * ioctl caller), and with current->mm NULL no RM ioctl of this task is on the stack. The first call, under the UVM
+ * lock only, makes no RM call; the node lock is taken only when a bound channel is left to stop. */
+static void nv_rs_uvm_vma_teardown_stop(struct nv_rs_uvm_handle *handle, struct vm_area_struct *vma)
+{
+    int again;
+
+    if (current->mm)
+        return;
+    mutex_lock(&nv_rs_uvm_lock);
+    again = nv_rs_uvm_file_teardown_stop(handle->state, (u64)vma->vm_start, false);
+    mutex_unlock(&nv_rs_uvm_lock);
+    if (again <= 0)
+        return;
+    nv_rs_rmapi_node_lock();
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_file_teardown_stop(handle->state, (u64)vma->vm_start, true);
+    mutex_unlock(&nv_rs_uvm_lock);
+    nv_rs_rmapi_node_unlock();
+}
+
 /* The VMA ops of every semaphore-pool mapping, and of every managed mapping with uvm_managed=0 (or one the eager
  * path took): the whole range goes when any piece of its VMA closes. */
 static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
@@ -823,6 +858,7 @@ static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
     handle = vma->vm_file->private_data;
     if (!handle)
         return;
+    nv_rs_uvm_vma_teardown_stop(handle, vma);
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start, (u64)vma->vm_end, false);
     mutex_unlock(&nv_rs_uvm_lock);
@@ -887,13 +923,15 @@ static void nv_rs_uvm_vma_open_managed(struct vm_area_struct *vma)
 }
 
 /* uvm_vm_close_managed (uvm.c:511-556): the pieces of the managed ranges under this VMA go; a block's pages are freed
- * once none of them is mapped by a VMA any more. Same lock order as .mmap: mmap_lock, then nv_rs_uvm_lock. */
+ * once none of them is mapped by a VMA any more. Same lock order as .mmap: mmap_lock, then nv_rs_uvm_lock; at mm
+ * teardown the user channels are stopped first (nv_rs_uvm_vma_teardown_stop). */
 static void nv_rs_uvm_vma_close_managed(struct vm_area_struct *vma)
 {
     struct nv_rs_uvm_handle *handle = vma->vm_file ? vma->vm_file->private_data : NULL;
 
     if (!handle)
         return;
+    nv_rs_uvm_vma_teardown_stop(handle, vma);
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start, (u64)vma->vm_end, true);
     mutex_unlock(&nv_rs_uvm_lock);

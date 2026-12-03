@@ -66,6 +66,18 @@ section 2 first, every command with its own timeout; TESTS files in `nvdriver-wo
 3. Lockdep (a debug kernel) for the mmap_lock -> nv_rs_uvm_lock order of `.fault`/`.page_mkwrite` (U18 is answered
    offline from 7.3 `mm/memory.c`: VMA-lock faults are retried under mmap_lock).
 
+Exit with a kernel running (runs 035 `uvm_managed=1` and 036 `=0`, `managed_vma exit_mid_fault`, `[R]`): SIGKILL during
+a managed-memory kernel gave 22 `R620 RC ... 8 1f 1 n` (MMU fault on GR) and the next child's `cuCtxCreate` failed
+(700, once 999) in 2-6 of 20 rounds; stock 20/20, no RC. Cause: `exit_mm` runs before `exit_files`, so the managed VMA
+close unmapped and freed the pages while the channels still ran; stock stops every user channel first (`uvm.c:516-540`,
+or `uvm_va_space_mm_shutdown` with va_space_mm on). Fix (branch `managed-s1-exitstop`): the teardown close
+(`current->mm == NULL`) stops every bound channel once per VA space before it unmaps, in both modes; destroy and
+unregister skip channels already stopped (`is_bound`), and registration after it answers NV_ERR_INVALID_STATE. The
+follow-on failure is a misattributed late RC: the deferred R620 event work resolved ChID 8 after the next child got it
+and wrote MMU-fault notifiers into the new TSG (stock drains GSP events in queue order while it polls for every RPC
+reply, `kernel_gsp.c:2053-2094`, and holds the ChID through UVM_CHANNEL_RETAINER). Both stay open; the fix removes this
+RC. Hardware must confirm: `exit_mid_fault` 20/20 in both modes, no `R620 RC` line, no `stop channel:` error line.
+
 ## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 code complete and offline-tested, hardware acceptance pending; branches `scrub-s1` S0-S4, `scrub-s1b` S5-S7)
 
 Found in run 030 (`[R]`, RTX 4090): a new process reads the previous process's VRAM on nvidia_rs (268,435,456

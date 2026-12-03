@@ -512,6 +512,9 @@ struct Channel {
     /// Start of the VA range of each resource, in the module's sorted order.
     ranges: [u64; MAX_CHANNEL_RESOURCES],
     resource_count: usize,
+    /// `user_channel->is_bound`: set once `BindChannelResources` succeeded (uvm_user_channel.c:480), cleared by the
+    /// stop (:792-794); a channel is stopped at most once.
+    bound: bool,
 }
 
 /// `uvm_va_space_mm_t::state`.
@@ -658,6 +661,9 @@ pub struct VaSpace<const R: usize, const C: usize> {
     enabled_peers: [u64; 8],
     gpus: [Option<Gpu>; MAX_GPUS],
     channels: [Option<Channel>; C],
+    /// `va_space->user_channels_stopped` (uvm_va_space.h:360): every user channel was stopped
+    /// ([`Self::stop_all_user_channels`]); never goes back to false.
+    user_channels_stopped: bool,
     mps_server_id: u64,
     mps_client_server_id: u64,
     tools_event_mask: u64,
@@ -738,6 +744,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             enabled_peers: [0; 8],
             gpus: [None; MAX_GPUS],
             channels: [None; C],
+            user_channels_stopped: false,
             mps_server_id: 0,
             mps_client_server_id: 0,
             tools_event_mask: 0,
@@ -1156,13 +1163,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let Some(token) = self.gpu_va_space(gpu) else {
             return Ok(());
         };
-        for channel in self
-            .channels
-            .iter()
-            .flatten()
-            .filter(|channel| channel.gpu == gpu)
-        {
-            backend.stop_channel(channel.token)?;
+        // gpu_va_space_stop_all_channels (uvm_va_space.c:486-497): uvm_user_channel_stop on each, so a channel the
+        // teardown already stopped is skipped
+        for index in 0..C {
+            if self.channels[index]
+                .as_ref()
+                .is_some_and(|channel| channel.gpu == gpu)
+            {
+                self.stop_user_channel(backend, index)?;
+            }
         }
         for index in 0..C {
             if self.channels[index]
@@ -1197,6 +1206,69 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             entry.va_space = None;
         }
         Ok(())
+    }
+
+    /// `uvm_user_channel_stop` (uvm_user_channel.c:767-795): a bound channel is stopped (`nvUvmInterfaceStopChannel`)
+    /// and is not bound any more; one that never bound, or that was stopped already, is skipped.
+    fn stop_user_channel(
+        &mut self,
+        backend: &mut impl Backend,
+        index: usize,
+    ) -> Result<(), Unavailable> {
+        let Some(channel) = self.channels.get_mut(index).and_then(Option::as_mut) else {
+            return Ok(());
+        };
+        if !channel.bound {
+            return Ok(());
+        }
+        backend.stop_channel(channel.token)?;
+        channel.bound = false;
+        Ok(())
+    }
+
+    /// `uvm_va_space_stop_all_user_channels` (uvm_va_space.c:687-707): every registered channel of every GPU VA
+    /// space is stopped, once.
+    fn stop_all_user_channels(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
+        if self.user_channels_stopped {
+            return Ok(());
+        }
+        for index in 0..C {
+            self.stop_user_channel(backend, index)?;
+        }
+        self.user_channels_stopped = true;
+        Ok(())
+    }
+
+    /// The teardown branch of `uvm_vm_close_managed` (uvm.c:516-540) for the VMA at `start`: when the mm is being torn
+    /// down (`current->mm == NULL`) and the VA space is not in multi-process sharing mode (stock makes the ranges
+    /// zombies there instead), every user channel is stopped before the managed range under the VMA goes, "to avoid
+    /// spurious MMU faults" (uvm.c:526-528): `exit_mm` runs before `exit_files`, so the channels still run the
+    /// process's work. Without `rm_held` (the caller does not hold what RM calls need) nothing is called: `Ok(true)`
+    /// asks for the call again with it, when a bound channel is left to stop. A VMA of another kind (a semaphore pool,
+    /// `uvm_vm_close_semaphore_pool`, uvm.c:645-660) stops nothing.
+    fn teardown_stop(
+        &mut self,
+        backend: &mut impl Backend,
+        start: u64,
+        rm_held: bool,
+    ) -> Result<bool, Unavailable> {
+        if self.flags & ioctl::INIT_FLAGS_MULTI_PROCESS_SHARING_MODE != 0
+            || self.user_channels_stopped
+        {
+            return Ok(false);
+        }
+        let managed = self
+            .find(start)
+            .and_then(|index| self.ranges[index])
+            .is_some_and(|range| matches!(range.kind, RangeKind::Managed { .. }));
+        if !managed {
+            return Ok(false);
+        }
+        if !rm_held && self.channels.iter().flatten().any(|channel| channel.bound) {
+            return Ok(true);
+        }
+        self.stop_all_user_channels(backend)?;
+        Ok(false)
     }
 
     /// `uvm_api_unregister_gpu_va_space`.
@@ -1921,7 +1993,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 position -= 1;
             }
         }
-        // uvm_register_channel_under_write.
+        // uvm_register_channel_under_write: none after the teardown stopped the VA space's channels
+        // (uvm_user_channel.c:553-559), then none twice.
+        if result == status::OK && self.user_channels_stopped {
+            result = status::INVALID_STATE;
+        }
         if result == status::OK
             && self
                 .channels
@@ -1942,6 +2018,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             token: info.token,
             ranges: [0; MAX_CHANNEL_RESOURCES],
             resource_count: 0,
+            bound: false,
         };
         let mut created = [false; MAX_CHANNEL_RESOURCES];
         if result == status::OK && count > 0 {
@@ -1981,6 +2058,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 token: channel.token,
                 ranges: [0; MAX_CHANNEL_RESOURCES],
                 resource_count: channel.resource_count,
+                // map_and_bind_channel bound it (bind_channel_resources, uvm_user_channel.c:480)
+                bound: true,
             });
             if let Some(dst) = self.channels[slot].as_mut() {
                 for i in 0..channel.resource_count {
@@ -2179,9 +2258,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }) else {
             return Ok(status::INVALID_CHANNEL);
         };
-        if let Some(channel) = self.channels[index].as_ref() {
-            backend.stop_channel(channel.token)?;
-        }
+        // "Tell RM to kill the channel before we start unmapping its allocations" (uvm_user_channel.c:909-915),
+        // unless the teardown stopped it already
+        self.stop_user_channel(backend, index)?;
         self.detach_channel(backend, index)?;
         Ok(status::OK)
     }
@@ -2638,6 +2717,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// `uvm_va_space_destroy`.
     fn destroy(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
+        // "Stop all channels before unmapping anything" (uvm_va_space.c:536-545, bug 1722021)
+        self.stop_all_user_channels(backend)?;
         for gpu in 0..MAX_GPUS as u8 {
             self.remove_gpu_va_space(backend, gpu)?;
         }
@@ -2980,6 +3061,20 @@ impl<const R: usize, const C: usize> File<R, C> {
         }
     }
 
+    /// A VMA at `start` is about to close while its mm is torn down (`current->mm == NULL`): the teardown branch of
+    /// `uvm_vm_close_managed` (uvm.c:516-540) stops the user channels first. `Ok(true)`: call again with `rm_held`.
+    pub fn vma_teardown_stop(
+        &mut self,
+        backend: &mut impl Backend,
+        start: u64,
+        rm_held: bool,
+    ) -> Result<bool, Unavailable> {
+        match self {
+            Self::VaSpace(va_space) => va_space.teardown_stop(backend, start, rm_held),
+            _ => Ok(false),
+        }
+    }
+
     /// `uvm_release`.
     pub fn release(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
         if let Self::VaSpace(va_space) = self {
@@ -3217,6 +3312,22 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             return Ok(());
         }
         self.va_space.close_tracked(backend, start, end)
+    }
+
+    /// A VMA at `start` is about to close while its mm is torn down (`current->mm == NULL`; `vm_ops->close` from
+    /// `exit_mmap`): the teardown branch of `uvm_vm_close_managed` (uvm.c:516-540) stops the user channels before the
+    /// managed range goes. `Ok(true)`: a channel is left to stop and `rm_held` was false; call again holding the RM
+    /// API node lock.
+    pub fn vma_teardown_stop(
+        &mut self,
+        backend: &mut impl Backend,
+        start: u64,
+        rm_held: bool,
+    ) -> Result<bool, Unavailable> {
+        if self.kind != 1 {
+            return Ok(false);
+        }
+        self.va_space.teardown_stop(backend, start, rm_held)
     }
 
     pub fn release(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {

@@ -2477,6 +2477,34 @@ pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u6
     }
 }
 
+/// The VMA at `start` of the file is about to close while its mm is torn down (`vm_ops->close` with
+/// `current->mm == NULL`): the user channels are stopped before a managed range under it goes (`uvm_vm_close_managed`,
+/// uvm.c:516-540). Without `rm_held` nothing reaches RM: 1 asks for the call again under the RM API node lock (a bound
+/// channel is left to stop); otherwise 0.
+///
+/// # Safety
+/// `file` was initialized; the caller holds the UVM lock and, with `rm_held`, the RM API node lock before it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_teardown_stop(
+    file: *mut UvmFile,
+    start: u64,
+    rm_held: bool,
+) -> i32 {
+    unsafe {
+        if !valid(file) {
+            return 0;
+        }
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+        let mut backend = KernelUvmBackend;
+        let again = matches!(
+            (&mut *file).vma_teardown_stop(&mut backend, start, rm_held),
+            Ok(true)
+        );
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+        i32::from(again)
+    }
+}
+
 /// A `uvm_managed=1` managed VMA of the file split at `boundary` (`vm_ops->open`): 0, or `-ENOMEM` when the range
 /// could not be cut (the caller destroys the original's ranges and disables both pieces).
 ///

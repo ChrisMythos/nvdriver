@@ -5317,3 +5317,199 @@ fn a_late_gpu_va_space_is_allowed_for_tracked_ranges_only_h4() {
         .ioctl(&ENV, &mut mock, route.command, &mut block, MmTarget::NotUvm)
         .is_err());
 }
+
+// ---- process teardown: the user channels stop before the managed memory goes ----
+
+/// `uvm_vm_close_managed` at mm teardown (`current->mm == NULL`, uvm.c:516-540): every bound user channel is stopped
+/// once, before the managed range under the closing VMA goes, and nothing reaches RM until the caller holds what RM
+/// calls need. A semaphore-pool VMA stops nothing (`uvm_vm_close_semaphore_pool`, uvm.c:645-660); the later stops of
+/// the same channels (`uvm_va_space_destroy` and `gpu_va_space_stop_all_channels`, `uvm_unregister_channel`) are
+/// skipped by `is_bound` (uvm_user_channel.c:776-794), and no channel registers any more (uvm_user_channel.c:553-559).
+#[test]
+fn teardown_close_stops_every_channel_once_before_the_managed_range_goes() {
+    let (mut file, mut mock) = ready();
+    mock.tracked = true;
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x84, 0, 0),
+        0
+    );
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x72, 0, 0),
+        0
+    );
+    assert_eq!(
+        file.mmap(&ENV, &mut mock, &managed_vma(MBASE, MBASE + 4 * MIB))
+            .unwrap(),
+        0
+    );
+    assert_eq!(pool(&mut file, &mut mock, 0x2000, 0x1000, &[], 0), 0);
+    mock.taken();
+    for rm_held in [false, true] {
+        assert_eq!(
+            file.vma_teardown_stop(&mut mock, 0x2000, rm_held),
+            Ok(false)
+        );
+    }
+    assert_eq!(file.vma_teardown_stop(&mut mock, MBASE, false), Ok(true));
+    assert!(mock.taken().is_empty());
+    assert_eq!(file.vma_teardown_stop(&mut mock, MBASE, true), Ok(false));
+    file.vma_closed_tracked(&mut mock, MBASE, MBASE + 4 * MIB)
+        .unwrap();
+    assert_eq!(
+        mock.taken(),
+        vec![
+            String::from("stop_channel 9084"),
+            String::from("stop_channel 9072"),
+            format!("managed_unmap_range {MBASE:x} {:x}", MBASE + 4 * MIB),
+        ]
+    );
+    // the next close of the same exit finds them stopped and needs no RM lock
+    assert_eq!(
+        file.mmap(&ENV, &mut mock, &managed_vma(MBASE, MBASE + 2 * MIB))
+            .unwrap(),
+        0
+    );
+    mock.taken();
+    assert_eq!(file.vma_teardown_stop(&mut mock, MBASE, false), Ok(false));
+    assert!(mock.taken().is_empty());
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x66, 0, 0),
+        status::INVALID_STATE.0
+    );
+    assert_eq!(
+        mock.taken(),
+        ["retain_channel 101 66", "release_channel 9066"]
+    );
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x72), 0);
+    assert_eq!(mock.taken(), ["release_channel 9072"]);
+    file.release(&mut mock).unwrap();
+    let log = mock.taken();
+    assert!(
+        !log.iter().any(|l| l.starts_with("stop_channel")),
+        "{log:?}"
+    );
+    assert_eq!(
+        log.first().map(String::as_str),
+        Some("release_channel 9084")
+    );
+}
+
+/// The kernel's file object, on both close paths: the eager one (`uvm_managed=0`, the range goes whole with
+/// `managed_unmap`) and the tracked one. Without a teardown the release still stops first (uvm_va_space.c:536-545).
+#[test]
+fn teardown_close_stops_channels_on_the_kernel_file() {
+    for tracked in [false, true] {
+        let mut kernel = KernelFile::<64, 40>::new();
+        let mut mock = Mock {
+            tracked,
+            ..Mock::default()
+        };
+        let fd = (-1i32).to_le_bytes();
+        let handles = [
+            8u32.to_le_bytes(),
+            0xc1d0_0001u32.to_le_bytes(),
+            0x5c00_0038u32.to_le_bytes(),
+        ];
+        assert_eq!(
+            kernel_request(&mut kernel, &mut mock, ioctl::UVM_INITIALIZE, &[]),
+            0
+        );
+        assert_eq!(
+            kernel_request(
+                &mut kernel,
+                &mut mock,
+                ioctl::UVM_REGISTER_GPU,
+                &[(0, &UUID_A), (0x18, &fd)]
+            ),
+            0
+        );
+        assert_eq!(
+            kernel_request(
+                &mut kernel,
+                &mut mock,
+                ioctl::UVM_REGISTER_GPU_VASPACE,
+                &[
+                    (0, &UUID_A),
+                    (0x10, &handles[0]),
+                    (0x14, &handles[1]),
+                    (0x18, &handles[2]),
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            kernel_request(
+                &mut kernel,
+                &mut mock,
+                ioctl::UVM_REGISTER_CHANNEL,
+                &[
+                    (0, &UUID_A),
+                    (0x14, &0xc1d0_0001u32.to_le_bytes()),
+                    (0x18, &0x84u32.to_le_bytes()),
+                ]
+            ),
+            0
+        );
+        assert_eq!(
+            kernel.mmap(&ENV, &mut mock, &managed_vma(MBASE, MBASE + 4 * MIB)),
+            Ok(0)
+        );
+        mock.taken();
+        assert_eq!(kernel.vma_teardown_stop(&mut mock, MBASE, false), Ok(true));
+        assert!(mock.taken().is_empty());
+        assert_eq!(kernel.vma_teardown_stop(&mut mock, MBASE, true), Ok(false));
+        if tracked {
+            kernel
+                .vma_closed_tracked(&mut mock, MBASE, MBASE + 4 * MIB)
+                .unwrap();
+        } else {
+            kernel.vma_closed(&mut mock, MBASE);
+        }
+        let unmap = if tracked {
+            format!("managed_unmap_range {MBASE:x} {:x}", MBASE + 4 * MIB)
+        } else {
+            format!("managed_unmap {MBASE:x}")
+        };
+        assert_eq!(mock.taken(), vec![String::from("stop_channel 9084"), unmap]);
+        kernel.release(&mut mock).unwrap();
+        assert!(!mock.taken().iter().any(|l| l.starts_with("stop_channel")));
+    }
+    // no teardown close: uvm_va_space_destroy stops before it unmaps anything
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x84, 0, 0),
+        0
+    );
+    mock.taken();
+    file.release(&mut mock).unwrap();
+    assert_eq!(
+        mock.taken().first().map(String::as_str),
+        Some("stop_channel 9084")
+    );
+}
+
+/// In multi-process sharing mode stock zombifies the ranges instead of stopping the channels (uvm.c:521-523).
+#[test]
+fn teardown_close_in_multi_process_sharing_mode_stops_nothing() {
+    let (mut file, mut mock) = (TestFile::open(), Mock::default());
+    let flags = ioctl::INIT_FLAGS_MULTI_PROCESS_SHARING_MODE.to_le_bytes();
+    assert_eq!(
+        call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[(0, &flags)]).0,
+        0
+    );
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_A).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_A), 0);
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x84, 0, 0),
+        0
+    );
+    assert_eq!(
+        file.mmap(&ENV, &mut mock, &managed_vma(MBASE, MBASE + 2 * MIB))
+            .unwrap(),
+        0
+    );
+    mock.taken();
+    assert_eq!(file.vma_teardown_stop(&mut mock, MBASE, false), Ok(false));
+    assert_eq!(file.vma_teardown_stop(&mut mock, MBASE, true), Ok(false));
+    assert!(mock.taken().is_empty());
+}
