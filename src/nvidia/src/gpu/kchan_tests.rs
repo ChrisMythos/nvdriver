@@ -15,39 +15,11 @@ fn rd(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes(b[off..off + 4].try_into().unwrap())
 }
 
-/// A second kernel channel as step B's UVM channel would differ from the scrubber's (test values only; the real
-/// spec lands with step B): its own client from the reserved range and its own object handles, a request without
-/// SKIP_SCRUBBER (stock UVM's request sets no flag but CC_SECURE, nv_gpu_ops.c:6122-6130), `UVM_OWNED`
-/// (nv_gpu_ops.c:6193-6196), `GP100_UVM_SW` under the channel (:6279-6290), and a channel buffer of its own.
-const SECOND: Spec = Spec {
-    handles: Handles {
-        client: kernel_client::UVM,
-        device: 0xcaf0_0020,
-        subdevice: 0xcaf0_0021,
-        group: 0xcaf0_0022,
-        vaspace: 0xbaba_0060,
-        channel: 0xbaba_0061,
-        copy: 0xbaba_0062,
-        error_notifier: 0xbaba_0063,
-        userd: 0xbaba_0064,
-    },
-    request_flags: 0,
-    uvm_owned: true,
-    extra: Some(Extra {
-        handle: 0xbaba_0065,
-        class: CLASS_UVM_SW,
-    }),
-    geometry: Geometry {
-        pb_va: 0x1_3000_0000,
-        notifier_va: 0x1_3040_0000,
-        channel_pages: 0x200,
-        channel_size: 0x20_0000,
-        gpfifo_offset: 0x1f_0000,
-        gpfifo_entries: 1024,
-        notifier_size: 0x30,
-        zero_word: None,
-    },
-};
+/// The second kernel channel: the UVM channel of managed plan S2 step B (`uvm_channel::SPEC`): its own client from
+/// the reserved range and its own object handles, a request without SKIP_SCRUBBER (stock UVM's request sets no flag
+/// but CC_SECURE, nv_gpu_ops.c:6122-6130), `UVM_OWNED` (nv_gpu_ops.c:6192-6196), `GP100_UVM_SW` under the channel
+/// (:6279-6290), and a channel buffer of its own.
+const SECOND: Spec = crate::gpu::uvm_channel::SPEC;
 
 const CE: u32 = 3;
 const MEMORY: ChannelMemory = ChannelMemory {
@@ -59,10 +31,12 @@ const MEMORY: ChannelMemory = ChannelMemory {
     mthd_size: 0x3000,
     notifier: 0x1_2348_0000,
     process_id: 4242,
+    userd_sysmem: false,
 };
 
-/// The parameters of `rpc` for `spec`, as the kernel layer encodes them.
-fn params_of(spec: &Spec, rpc: Rpc) -> Vec<u8> {
+/// The parameters of `rpc` for `spec` on copy engine `ce` with the channel memory `m`, as the kernel layer encodes
+/// them.
+fn params_with(spec: &Spec, rpc: Rpc, ce: u32, m: &ChannelMemory) -> Vec<u8> {
     let mut p = vec![0u8; rpc.params_len()];
     match rpc {
         Rpc::Client => client_params(&mut p, spec).unwrap(),
@@ -88,10 +62,10 @@ fn params_of(spec: &Spec, rpc: Rpc) -> Vec<u8> {
         }
         Rpc::Channel => {
             let mut request = vec![0u8; channel_620::REQUEST_MIN];
-            channel_params(&mut p, &mut request, CE, &MEMORY, spec).unwrap();
+            channel_params(&mut p, &mut request, ce, m, spec).unwrap();
         }
         Rpc::Extra => {}
-        Rpc::Copy => copy_params(&mut p, CE).unwrap(),
+        Rpc::Copy => copy_params(&mut p, ce).unwrap(),
         Rpc::Schedule => p.copy_from_slice(&ce_utils::GPFIFO_SCHEDULE_PARAMS),
     }
     p
@@ -99,7 +73,12 @@ fn params_of(spec: &Spec, rpc: Rpc) -> Vec<u8> {
 
 /// `rpc` of `spec` on the wire: (function, payload).
 fn wire(spec: &Spec, rpc: Rpc) -> (u32, Vec<u8>) {
-    let params = params_of(spec, rpc);
+    wire_with(spec, rpc, CE, &MEMORY)
+}
+
+/// [`wire`] on copy engine `ce` with the channel memory `m`.
+fn wire_with(spec: &Spec, rpc: Rpc, ce: u32, m: &ChannelMemory) -> (u32, Vec<u8>) {
+    let params = params_with(spec, rpc, ce, m);
     let (client, a, b, class) = rpc.header_of(spec, ce_utils::AMPERE_DMA_COPY_B);
     let mut out = vec![0u8; RM_ALLOC_HEADER_BYTES.max(32) + params.len() + 32];
     if rpc.control() {
@@ -134,9 +113,21 @@ fn wire(spec: &Spec, rpc: Rpc) -> (u32, Vec<u8>) {
 fn build_over_fake_gsp(spec: &Spec) -> (Vec<(u32, Vec<u8>)>, Build) {
     let gsp = FakeGsp::new();
     let mut host = Host::new(&gsp);
+    let b = send_all(&mut host, spec, CE, &MEMORY);
+    gsp.assert_balanced();
+    let sent = gsp
+        .requests()
+        .into_iter()
+        .map(|r| (r.function, r.payload))
+        .collect();
+    (sent, b)
+}
+
+/// Every RPC of `spec` on copy engine `ce` with memory `m` through `host`, each accepted; the build's flags.
+fn send_all(host: &mut Host, spec: &Spec, ce: u32, m: &ChannelMemory) -> Build {
     let mut b = Build::default();
     for rpc in Rpc::order(spec) {
-        let (function, payload) = wire(spec, rpc);
+        let (function, payload) = wire_with(spec, rpc, ce, m);
         b.sending(rpc);
         let (h, bytes) = host.rpc(function, &payload, 8).unwrap();
         // the layer's RM status: the RPC result, else the status embedded in the reply
@@ -148,13 +139,7 @@ fn build_over_fake_gsp(spec: &Spec) -> (Vec<(u32, Vec<u8>)>, Build) {
         };
         assert!(b.answered(rpc, Ok(st)), "{rpc:?} {st:#x}");
     }
-    gsp.assert_balanced();
-    let sent = gsp
-        .requests()
-        .into_iter()
-        .map(|r| (r.function, r.payload))
-        .collect();
-    (sent, b)
+    b
 }
 
 /// The scrubber's spec yields exactly its old order, handles and step numbers: no object under the channel.
@@ -237,7 +222,7 @@ fn a_second_spec_sends_its_own_handles_and_the_object_under_its_channel() {
     assert_eq!(
         u64::from(rd(ch, channel_620::GPFIFO_OFFSET))
             | u64::from(rd(ch, channel_620::GPFIFO_OFFSET + 4)) << 32,
-        0x1_301f_0000
+        0x1_3010_0000
     );
     assert_eq!(
         rd(ch, channel_620::FLAGS) & OS04_FLAGS_CHANNEL_SKIP_SCRUBBER,
@@ -344,4 +329,233 @@ fn kernel_clients_are_distinct_and_reserved() {
     ] {
         assert!(!ours.contains(&x), "{x:#x}");
     }
+}
+
+/// The scrubber and the UVM channel built one after the other on one GSP-RM, as a session with `r620_scrub_ce` >= 1
+/// and `uvm_r620_kchan` >= 1 builds them (the scrubber at the first device open, the UVM channel at the first UVM
+/// registration, then the golden context): each takes the next kernel ChID, the scrubber `ceutilsGetFirstCe`'s CE,
+/// the UVM channel stock's MEMOPS CE away from it; every RPC is accepted, and the two clients never share a handle,
+/// a ChID, a TSG id or a CE.
+#[test]
+fn scrubber_and_uvm_channel_coexist() {
+    use crate::gpu::ce_utils::select_scrub_ce;
+    use crate::gpu::gsp_objects::{kernel_chid, DeviceInfoEngine};
+    use crate::gpu::uvm_channel::{self as uc, CeCaps};
+    let engine = |t: u32, runlist: u32, pbdma: u32| DeviceInfoEngine {
+        rm_engine_type: t,
+        runlist,
+        pbdma: [pbdma, 0],
+        num_pbdmas: 1,
+    };
+    // AD102: GR0 with its GRCEs CE0/CE1 on runlist 0, CE2 and CE3 async, CE4 hidden (`engine_exposed`)
+    let gr0 = DeviceInfoEngine {
+        rm_engine_type: 1,
+        runlist: 0,
+        pbdma: [0, 1],
+        num_pbdmas: 2,
+    };
+    let engines = [
+        gr0,
+        engine(0x09, 0, 0),
+        engine(0x0a, 0, 1),
+        engine(0x0b, 1, 6),
+        engine(0x0c, 2, 7),
+        engine(0x0d, 3, 8),
+    ];
+    let exposed = |t: u32| t != 0x26 && t != 0x0d;
+    let scrub_ce = select_scrub_ce(&engines, exposed).unwrap();
+    assert_eq!(scrub_ce, 2);
+    // GSP-RM's caps of the exposed CEs (test values): the GRCEs flagged, every CE with system memory and P2P
+    let mut caps = [CeCaps::default(); uc::COPY_ENGINE_COUNT_MAX];
+    for e in engines
+        .iter()
+        .filter(|e| gsp_objects::is_copy_engine(e.rm_engine_type) && exposed(e.rm_engine_type))
+    {
+        let i = (e.rm_engine_type - 9) as usize;
+        let grce = gsp_objects::ce_is_grce(&engines, e.rm_engine_type);
+        caps[i] = CeCaps::from_rm([0x60 | u8::from(grce), 0], 1 << i);
+    }
+    assert!(uc::ces_validate(&caps));
+    let uvm_ce = uc::uvm_channel_ce(&caps, &uc::pick_ces(&caps), Some(scrub_ce)).unwrap();
+    assert_eq!(uvm_ce, 3);
+    // kernel ChIDs in build order: the scrubber, the UVM channel, then the golden context
+    let mut used = [false; 8];
+    let take = |used: &mut [bool; 8]| {
+        let c = kernel_chid(|c| used[c as usize]).unwrap();
+        used[c as usize] = true;
+        c
+    };
+    let (scrub_chid, uvm_chid, golden_chid) = (take(&mut used), take(&mut used), take(&mut used));
+    assert_eq!((scrub_chid, uvm_chid, golden_chid), (1, 2, 3));
+    let scrub_mem = ChannelMemory {
+        chid: scrub_chid,
+        tsg: 1,
+        ..MEMORY
+    };
+    let uvm_mem = ChannelMemory {
+        chid: uvm_chid,
+        tsg: 2,
+        inst: 0x5_ff30_0000,
+        userd: 0x7_f000,
+        userd_sysmem: true,
+        notifier: 0x1_2349_0000,
+        ..MEMORY
+    };
+    let gsp = FakeGsp::new();
+    let mut host = Host::new(&gsp);
+    let sb = send_all(&mut host, &SCRUB, scrub_ce, &scrub_mem);
+    let ub = send_all(&mut host, &SECOND, uvm_ce, &uvm_mem);
+    gsp.assert_balanced();
+    assert!(sb.client && sb.channel && ub.client && ub.channel);
+    let sent: Vec<(u32, Vec<u8>)> = gsp
+        .requests()
+        .into_iter()
+        .map(|r| (r.function, r.payload))
+        .collect();
+    let expected: Vec<_> = Rpc::order(&SCRUB)
+        .map(|r| wire_with(&SCRUB, r, scrub_ce, &scrub_mem))
+        .chain(Rpc::order(&SECOND).map(|r| wire_with(&SECOND, r, uvm_ce, &uvm_mem)))
+        .collect();
+    assert_eq!(sent, expected);
+    assert_eq!(sent.len(), 8 + 9);
+    // every message names its own client
+    for (i, (_, p)) in sent.iter().enumerate() {
+        let want = if i < 8 {
+            kernel_client::SCRUB
+        } else {
+            kernel_client::UVM
+        };
+        assert_eq!(rd(p, 0), want, "message {i}");
+    }
+    // the channels: their ChIDs, CEs, groups, USERD placement, flags
+    let a = RM_ALLOC_HEADER_BYTES;
+    let (sc, uc_) = (&sent[5].1[a..], &sent[8 + 5].1[a..]);
+    // the ChID rides in the flags' USERD index (encode_channel_alloc_620)
+    let chid = |c: &[u8]| {
+        let f = rd(c, channel_620::FLAGS);
+        (f >> 8 & 7) + 8 * (f >> 12 & 0x1ff)
+    };
+    assert_eq!((chid(sc), chid(uc_)), (1, 2));
+    assert_eq!(
+        (
+            rd(sc, channel_620::ENGINE_TYPE),
+            rd(uc_, channel_620::ENGINE_TYPE)
+        ),
+        (0x0b, 0x0c)
+    );
+    assert_eq!(
+        (
+            rd(sc, channel_620::H_PHYS_CHANNEL_GROUP),
+            rd(uc_, channel_620::H_PHYS_CHANNEL_GROUP)
+        ),
+        (0xcaf0_0012, 0xcaf0_0022)
+    );
+    // USERD: the scrubber's FBMEM UNCACHED, the UVM channel's SYSMEM CACHED at its DMA address
+    let userd = |c: &[u8]| {
+        (
+            u64::from(rd(c, channel_620::USERD_MEM))
+                | u64::from(rd(c, channel_620::USERD_MEM + 4)) << 32,
+            rd(c, channel_620::USERD_MEM + 8),
+            rd(c, channel_620::USERD_MEM + 16),
+            rd(c, channel_620::USERD_MEM + 20),
+        )
+    };
+    assert_eq!(
+        userd(sc),
+        (
+            MEMORY.userd,
+            USERD_BYTES as u32,
+            ADDR_FBMEM,
+            MEMORY_UNCACHED
+        )
+    );
+    assert_eq!(
+        userd(uc_),
+        (0x7_f000, USERD_BYTES as u32, ADDR_SYSMEM, MEMORY_CACHED)
+    );
+    assert_ne!(
+        rd(sc, channel_620::FLAGS) & OS04_FLAGS_CHANNEL_SKIP_SCRUBBER,
+        0
+    );
+    assert_eq!(
+        rd(uc_, channel_620::FLAGS) & OS04_FLAGS_CHANNEL_SKIP_SCRUBBER,
+        0
+    );
+    let privileged = gsp_objects::OS04_FLAGS_PRIVILEGED_CHANNEL;
+    assert_eq!(rd(uc_, channel_620::FLAGS) & privileged, privileged);
+    let internal = |c: &[u8]| rd(c, channel_620::INTERNAL_FLAGS);
+    assert_eq!(internal(sc) & INTERNAL_FLAGS_UVM_OWNED, 0);
+    assert_eq!(
+        internal(uc_) & INTERNAL_FLAGS_UVM_OWNED,
+        INTERNAL_FLAGS_UVM_OWNED
+    );
+    // the copy objects on their CEs, the GP100_UVM_SW object only under the UVM channel
+    assert_eq!(rd(&sent[6].1, a + 4), 0x0b);
+    assert_eq!(rd(&sent[8 + 7].1, a + 4), 0x0c);
+    assert_eq!(rd(&sent[8 + 6].1, 0x0c), CLASS_UVM_SW);
+    assert!(sent[..8].iter().all(|(_, p)| rd(p, 0x0c) != CLASS_UVM_SW));
+}
+
+/// The USERD memory descriptor follows `userd_sysmem` and nothing else changes in the channel's parameters.
+#[test]
+fn sysmem_userd_changes_only_the_userd_descriptor() {
+    let vid = MEMORY;
+    let sys = ChannelMemory {
+        userd_sysmem: true,
+        ..MEMORY
+    };
+    let (mut a, mut b) = ([0u8; channel_620::SIZE], [0u8; channel_620::SIZE]);
+    let (mut ra, mut rb) = (
+        [0u8; channel_620::REQUEST_MIN],
+        [0u8; channel_620::REQUEST_MIN],
+    );
+    channel_params(&mut a, &mut ra, CE, &vid, &SECOND).unwrap();
+    channel_params(&mut b, &mut rb, CE, &sys, &SECOND).unwrap();
+    assert_eq!(ra, rb);
+    let at = channel_620::USERD_MEM;
+    assert_eq!(rd(&a, at + 16), ADDR_FBMEM);
+    assert_eq!(rd(&b, at + 16), ADDR_SYSMEM);
+    assert_eq!(rd(&a, at + 20), MEMORY_UNCACHED);
+    assert_eq!(rd(&b, at + 20), MEMORY_CACHED);
+    let mut patched = a;
+    patched[at + 16..at + 24].copy_from_slice(&b[at + 16..at + 24]);
+    assert_eq!(patched, b);
+}
+
+/// An idle channel's destroy frees its ids with the client once GSP-RM confirmed the free; a failed build keeps them
+/// whenever GSP-RM may have had the channel.
+#[test]
+fn idle_release_frees_the_ids_after_a_confirmed_free() {
+    let built = Build {
+        client: true,
+        channel: true,
+    };
+    assert_eq!(
+        built.release_idle(true),
+        Release {
+            free_client: true,
+            buffers: true,
+            channel_ids: true
+        }
+    );
+    assert_eq!(
+        built.release_idle(false),
+        Release {
+            free_client: true,
+            buffers: false,
+            channel_ids: false
+        }
+    );
+    assert!(
+        !built.release(true).channel_ids,
+        "the failure policy keeps them"
+    );
+    assert_eq!(
+        Build::default().release_idle(false),
+        Release {
+            free_client: false,
+            buffers: true,
+            channel_ids: true
+        }
+    );
 }

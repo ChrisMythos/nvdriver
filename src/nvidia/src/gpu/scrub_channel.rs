@@ -109,8 +109,12 @@ pub const SPEC: Spec = Spec {
         gpfifo_entries: ce_utils::NUM_COPY_BLOCKS,
         notifier_size: ce_utils::CHANNEL_NOTIFIER_SIZE,
         zero_word: Some(ce_utils::SEMA_OFFSET),
+        channel_cache: MEMORY_UNCACHED,
+        userd_page: None,
     },
 };
+
+const _: () = assert!(SPEC.geometry.fits());
 
 /// `NV_GPU_DEFAULT_TIMEOUT_US_GRAPHICS_MODE` (g_gpu_nvoc.h:907), the `GPU_TIMEOUT_DEFAULT` of
 /// `channelWaitForFreeEntry` and `channelWaitForFinishPayload` (channel_utils.c:353, 405).

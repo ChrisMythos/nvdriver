@@ -128,6 +128,43 @@ pub struct Geometry {
     /// A channel-buffer word zeroed after the token, if the channel has one (CeUtils' host semaphore,
     /// mem_utils.c:2073-2076).
     pub zero_word: Option<u32>,
+    /// The CPU cache type of the channel buffer's OS pages ([`MEMORY_UNCACHED`] or [`MEMORY_CACHED`]): CeUtils
+    /// allocates its pushbuffer PCI UNCACHED (mem_utils_gm107.c:141-147); stock UVM's system memory is PCI CACHED
+    /// (`nvGpuOpsAllocPhysical`, nv_gpu_ops.c:5085-5090: "all the currently supported platforms are IO coherent").
+    /// The GPU maps the buffer SYS_COH either way (`ga10x_kchan::map`).
+    pub channel_cache: u32,
+    /// The channel-buffer page USERD takes when the instance puts it in system memory
+    /// (`ChannelMemory::userd_sysmem`; stock UVM's `uvm_channel_gpput_loc=sys`, nv_gpu_ops.c:6141-6157). `None`: USERD
+    /// is always kernel-side video memory (CeUtils' `_memUtilsAllocateUserD`, mem_utils_gm107.c:1017-1084).
+    pub userd_page: Option<u32>,
+}
+
+impl Geometry {
+    /// Whether the geometry fits its own pages: the bytes the CPU may write and the GPFIFO lie inside the
+    /// `channel_pages` pages (`KernelCeChannel::pb_write` addresses them through the pages' kernel mapping), and the
+    /// notifier holds the error notifications. Each spec asserts it at compile time.
+    pub const fn fits(&self) -> bool {
+        let bytes = (self.channel_pages as u64) << 12;
+        let gpfifo_end = self.gpfifo_offset as u64 + self.gpfifo_entries as u64 * 8;
+        self.channel_pages != 0
+            && self.channel_size as u64 <= bytes
+            && gpfifo_end <= self.channel_size as u64
+            && self.gpfifo_entries != 0
+            && self.pb_va.is_multiple_of(0x1000)
+            && self.notifier_va.is_multiple_of(0x1000)
+            && (self.notifier_va >= self.pb_va + bytes || self.notifier_va + 0x1000 <= self.pb_va)
+            && self.notifier_size != 0
+            && self.notifier_size <= 0x1000
+            && match self.userd_page {
+                // USERD's page lies in the CPU-writable part and holds no GPFIFO entry
+                Some(p) => {
+                    (p as u64 + 1) << 12 <= self.channel_size as u64
+                        && ((p as u64) << 12 >= gpfifo_end
+                            || ((p as u64 + 1) << 12) <= self.gpfifo_offset as u64)
+                }
+                None => true,
+            }
+    }
 }
 
 /// What one kernel channel instance makes of the shared sequence.
@@ -363,10 +400,23 @@ pub struct ChannelMemory {
     /// The notifier's device address (cached system memory).
     pub notifier: u64,
     pub process_id: u32,
+    /// USERD is a page of cached system memory (its DMA address in `userd`), not kernel-side video memory: stock
+    /// UVM's USERD with `uvm_channel_gpput_loc=sys`, allocated PCI CACHED by `nvGpuOpsGpuMalloc` (nv_gpu_ops.c:
+    /// 6141-6157, 5081-5090) and sent to GSP-RM as CPU-RM describes its memdesc (address space SYSMEM, cache
+    /// attribute CACHED; kernel_channel.c:2740-2750), which GSP-RM describes back from the RPC (:2430-2446).
+    pub userd_sysmem: bool,
+}
+
+/// Whether a system-memory USERD at DMA address `dma` is one the host can reach: page-aligned and below 2^40. GPUs
+/// before Hopper have a 40-bit host VA and, stock says, the same PA limit for USERD/GPPut, which is why stock puts
+/// GPPut in video memory on them even on coherent platforms (uvm_channel.c:3381-3390: `max_host_va == 1ull << 40`).
+pub const fn userd_sysmem_reachable(dma: u64) -> bool {
+    dma.is_multiple_of(0x1000) && dma < 1 << 40
 }
 
 /// What CPU-RM adds to the request (`kchannelConstruct` + `_kchannelSendChannelAllocRpc`) for the
-/// channel: the instance block, RAMFC and USERD as FBMEM UNCACHED, the method buffer
+/// channel: the instance block, RAMFC and USERD as FBMEM UNCACHED (USERD as SYSMEM CACHED when
+/// [`ChannelMemory::userd_sysmem`]), the method buffer
 /// as cached system memory, the notifier as the error context, a GPU-VA one
 /// (`kchannelGetNotifierInfo`'s DMA-mapping case: type CTXDMA, the mapped memdesc at offset 0,
 /// the spec's notifier bytes, SYSMEM, CACHED; kernel_channel.c:1997-2043, 608-627), no ECC
@@ -388,7 +438,11 @@ pub fn channel_inputs(m: &ChannelMemory, spec: &Spec) -> ChannelInputs {
         chid: m.chid,
         instance: video(m.inst, INSTANCE_BYTES),
         ramfc: video(m.inst, RAMFC_BYTES),
-        userd: video(m.userd, USERD_BYTES),
+        userd: if m.userd_sysmem {
+            system(m.userd, USERD_BYTES)
+        } else {
+            video(m.userd, USERD_BYTES)
+        },
         mthdbuf: system(m.mthd, m.mthd_size),
         error_notifier: Some(system(m.notifier, u64::from(spec.geometry.notifier_size))),
         error_notifier_ctxdma: true,
@@ -494,6 +548,11 @@ impl Build {
         release(self.client, self.channel, freed)
     }
 
+    /// What may go back when an idle channel is destroyed ([`release_idle`]).
+    pub fn release_idle(&self, freed: bool) -> Release {
+        release_idle(self.client, freed)
+    }
+
     /// The session ends (scrub plan S13(a)): whether the client's free is sent first. Stock frees
     /// its scrubber's client after the waits (`ceutilsDestruct_IMPL`, ce_utils.c:487-488), from
     /// `scrubberDestruct` (mem_scrub.c:312) in the pre-scheduling-disable callback of
@@ -548,6 +607,28 @@ pub const fn release(client: bool, channel: bool, freed: bool) -> Release {
         free_client: true,
         buffers: freed,
         channel_ids: freed && !channel,
+    }
+}
+
+/// The release policy of an idle channel's destroy (managed plan S2 step B: the UVM channel at its GPU's last
+/// release, when every push it was given has completed and no RC named it): as [`release`], except that once GSP-RM
+/// confirmed the client's free the ChID, TSG id and instance block go too, as stock frees a channel's ChID with the
+/// channel (`kchannelFreeHwID_HAL`, kernel_channel.c:1353) and UVM frees its channels with its GPU
+/// (`uvm_channel_manager_destroy`, uvm_channel.c). Nothing the channel was given can still be in flight then, so a
+/// late `RC_TRIGGERED` cannot name it, and a channel built again later may take the same ids. A channel that was not
+/// idle (a timeout, an RC) takes [`release`] instead.
+pub const fn release_idle(client: bool, freed: bool) -> Release {
+    if !client {
+        return Release {
+            free_client: false,
+            buffers: true,
+            channel_ids: true,
+        };
+    }
+    Release {
+        free_client: true,
+        buffers: freed,
+        channel_ids: freed,
     }
 }
 

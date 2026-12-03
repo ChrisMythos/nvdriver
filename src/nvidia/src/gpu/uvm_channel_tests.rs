@@ -1,0 +1,449 @@
+use super::*;
+extern crate std;
+use crate::gpu::kchan::{self, OS04_FLAGS_CHANNEL_SKIP_SCRUBBER};
+use crate::gpu::scrub_channel;
+use std::vec::Vec;
+
+/// An AD102 as GSP-RM would describe its CEs (test values: the hardware answer is the S2 run's): CE0 and CE1 GRCEs,
+/// CE2 and CE3 async with system memory and P2P, CE4 hidden (never queried, so not supported).
+fn ad102_caps() -> [CeCaps; COPY_ENGINE_COUNT_MAX] {
+    let mut caps = [CeCaps::default(); COPY_ENGINE_COUNT_MAX];
+    let async_ce = [0x20 | 0x40, 0];
+    let grce = [0x01 | 0x20 | 0x40, 0];
+    caps[0] = CeCaps::from_rm(grce, 0x1);
+    caps[1] = CeCaps::from_rm(grce, 0x2);
+    caps[2] = CeCaps::from_rm(async_ce, 0x4);
+    caps[3] = CeCaps::from_rm(async_ce, 0x8);
+    caps
+}
+
+#[test]
+fn spec_is_stock_uvms_channel_in_its_own_handle_block() {
+    let h = SPEC.handles;
+    assert_eq!(h.client, crate::gpu::gsp_objects::kernel_client::UVM);
+    assert_eq!(SPEC.request_flags, 0);
+    assert_eq!(SPEC.request_flags & OS04_FLAGS_CHANNEL_SKIP_SCRUBBER, 0);
+    const { assert!(SPEC.uvm_owned) };
+    let extra = SPEC.extra.unwrap();
+    assert_eq!((extra.handle, extra.class), (handle::UVM_SW, 0xc076));
+    let g = SPEC.geometry;
+    assert_eq!(g.gpfifo_entries, 1024);
+    assert_eq!(g.gpfifo_offset, 1 << 20);
+    assert_eq!(g.notifier_size, 0x30);
+    assert_eq!(g.channel_cache, kchan::MEMORY_CACHED);
+    assert_eq!(g.zero_word, None);
+    assert_eq!(g.userd_page, Some(259));
+    assert_eq!(scrub_channel::SPEC.geometry.userd_page, None);
+    // a USERD page past the buffer, or on the GPFIFO, does not fit
+    assert!(!Geometry {
+        userd_page: Some(260),
+        ..g
+    }
+    .fits());
+    assert!(!Geometry {
+        userd_page: Some(256),
+        ..g
+    }
+    .fits());
+    assert!(Geometry {
+        userd_page: Some(258),
+        ..g
+    }
+    .fits());
+    assert_eq!(CHANNEL_SIZE, (1 << 20) + 0x2000 + 0x2000);
+    assert_eq!(CHANNEL_PAGES, 260);
+    assert!(g.fits());
+    // the object block is its own: none of the scrubber's or the golden context's handles
+    let s = scrub_channel::SPEC.handles;
+    let ours = [
+        h.client,
+        h.device,
+        h.subdevice,
+        h.group,
+        h.vaspace,
+        h.channel,
+        h.copy,
+        h.error_notifier,
+        h.userd,
+        handle::UVM_SW,
+    ];
+    let theirs = [
+        s.client,
+        s.device,
+        s.subdevice,
+        s.group,
+        s.vaspace,
+        s.channel,
+        s.copy,
+        s.error_notifier,
+        s.userd,
+        0xc1e0_f001,
+    ];
+    for (i, x) in ours.iter().enumerate() {
+        assert!(!theirs.contains(x), "{x:#x}");
+        assert!(!ours[i + 1..].contains(x), "{x:#x} twice");
+    }
+    assert!(ours[1..]
+        .iter()
+        .all(|&x| x >> 8 == 0x00ca_f000 || x >> 8 == 0x00ba_ba00));
+    assert!(ours[1..4].iter().all(|&x| x & !0xf == 0xcaf0_0020));
+    assert!(ours[4..].iter().all(|&x| x & !0xf == 0xbaba_0060));
+}
+
+#[test]
+fn modes_and_userd_placement() {
+    assert_eq!(
+        (kchan_mode(0), kchan_mode(1), kchan_mode(2), kchan_mode(3)),
+        (0, 1, 2, 0)
+    );
+    assert_eq!(kchan_mode(u32::MAX), 0);
+    assert!(userd_sys_ok(0x1000));
+    assert!(userd_sys_ok((1 << 40) - 0x1000));
+    assert!(!userd_sys_ok(1 << 40), "past the 40-bit host reach");
+    assert!(!userd_sys_ok(0x1004), "not a page");
+    assert_eq!(ChState::default(), ChState::Off);
+    assert_eq!(USERD_GP_PUT, crate::gpu::ce_utils::USERD_GP_PUT);
+}
+
+#[test]
+fn caps_decode_set_ce_caps() {
+    let all = CeCaps::from_rm([0x7f, 0x44], 0xf0);
+    assert!(all.supported && all.grce && all.shared && all.sysmem_read && all.sysmem_write);
+    assert!(all.nvlink_p2p && all.sysmem && all.p2p && all.secure && all.scrub);
+    assert_eq!(all.pce_mask, 0xf0);
+    assert_eq!(all.note(), 0x1_447f);
+    let none = CeCaps::from_rm([0, 0], 0);
+    assert!(
+        none.supported,
+        "a queried CE is supported (nv_gpu_ops.c:8833)"
+    );
+    assert!(!none.grce && !none.sysmem && !none.p2p && !none.scrub);
+    assert_eq!(none.note(), 1 << 16);
+    // the unrelated bits (BL_SIZE_GT_64K, the pipelined modes, decomp, CC work submit) are not caps UVM reads
+    let other = CeCaps::from_rm([0x80, 0x3b], 0);
+    assert_eq!(other, none);
+}
+
+#[test]
+fn usable_and_validate_follow_stock() {
+    let caps = ad102_caps();
+    assert!(!ce_is_usable(&caps[0]) && !ce_is_usable(&caps[1]), "GRCEs");
+    assert!(ce_is_usable(&caps[2]) && ce_is_usable(&caps[3]));
+    assert!(!ce_is_usable(&caps[4]), "never queried");
+    assert!(ces_validate(&caps));
+    // a usable CE without system memory or P2P fails the whole set (NV_ERR_NOT_SUPPORTED)
+    let mut no_sysmem = caps;
+    no_sysmem[3] = CeCaps::from_rm([0x40, 0], 0x8);
+    assert!(!ces_validate(&no_sysmem));
+    let mut no_p2p = caps;
+    no_p2p[2] = CeCaps::from_rm([0x20, 0], 0x4);
+    assert!(!ces_validate(&no_p2p));
+    // GRCEs only: nothing usable
+    let mut grce_only = [CeCaps::default(); COPY_ENGINE_COUNT_MAX];
+    grce_only[0] = caps[0];
+    assert!(!ces_validate(&grce_only));
+    assert!(!ces_validate(&[CeCaps::default(); COPY_ENGINE_COUNT_MAX]));
+}
+
+#[test]
+fn pick_ces_spreads_the_types_as_stock_does() {
+    let caps = ad102_caps();
+    let p = pick_ces(&caps);
+    // CPU_TO_GPU: no sysmemRead preference, usage 0/0, not shared: the lower index; GPU_TO_CPU: CE2 is used once;
+    // GPU_INTERNAL: no scrub CE, equal PCEs, usage 1/1: CE2; GPU_TO_GPU: equal PCEs, usage 2/1: CE3;
+    // MEMOPS: usage 2/2: CE2
+    assert_eq!(p[ChannelType::CpuToGpu as usize], 2);
+    assert_eq!(p[ChannelType::GpuToCpu as usize], 3);
+    assert_eq!(p[ChannelType::GpuInternal as usize], 2);
+    assert_eq!(p[ChannelType::GpuToGpu as usize], 3);
+    assert_eq!(p[ChannelType::MemOps as usize], 2);
+    // without the scrubber's CE to avoid, the UVM channel takes stock's MEMOPS CE
+    assert_eq!(uvm_channel_ce(&caps, &p, None), Some(2));
+    assert_eq!(uvm_channel_ce(&caps, &p, Some(3)), Some(2));
+    // the scrubber is on CE2: the best other CE for MEMOPS
+    assert_eq!(uvm_channel_ce(&caps, &p, Some(2)), Some(3));
+    // the scrubber's CE is the only usable one: shared
+    let mut one = caps;
+    one[3] = CeCaps::default();
+    let p1 = pick_ces(&one);
+    assert_eq!(p1, [2; CE_TYPES]);
+    assert_eq!(uvm_channel_ce(&one, &p1, Some(2)), Some(2));
+    // no usable CE
+    let none = [CeCaps::default(); COPY_ENGINE_COUNT_MAX];
+    assert_eq!(pick_ces(&none), [CE_UNSET; CE_TYPES]);
+    assert_eq!(uvm_channel_ce(&none, &pick_ces(&none), Some(2)), None);
+}
+
+#[test]
+fn pick_ces_reads_every_preference() {
+    // CE3 reads and CE4 writes system memory fast, CE5 scrubs, CE6 has the most PCEs and NVLink P2P
+    let mut caps = [CeCaps::default(); COPY_ENGINE_COUNT_MAX];
+    caps[2] = CeCaps::from_rm([0x60, 0], 0x1);
+    caps[3] = CeCaps::from_rm([0x64, 0], 0x1);
+    caps[4] = CeCaps::from_rm([0x68, 0], 0x1);
+    caps[5] = CeCaps::from_rm([0x60, 0x40], 0x1);
+    caps[6] = CeCaps::from_rm([0x70, 0], 0xf);
+    let p = pick_ces(&caps);
+    assert_eq!(p[ChannelType::CpuToGpu as usize], 3);
+    assert_eq!(p[ChannelType::GpuToCpu as usize], 4);
+    assert_eq!(p[ChannelType::GpuInternal as usize], 5);
+    assert_eq!(p[ChannelType::GpuToGpu as usize], 6);
+    // MEMOPS: the least used, CE2 (unused, lowest index among the unused)
+    assert_eq!(p[ChannelType::MemOps as usize], 2);
+    assert_eq!(
+        uvm_channel_ce(&caps, &p, Some(2)),
+        Some(3),
+        "usage 1, lowest"
+    );
+    // usage decides before sharing; among unused CEs an unshared one comes before a shared one
+    let mut shared = caps;
+    shared[2] = CeCaps::from_rm([0x62, 0], 0x1);
+    assert_eq!(pick_ces(&shared)[ChannelType::MemOps as usize], 2);
+    shared[7] = CeCaps::from_rm([0x60, 0], 0x1);
+    let ps = pick_ces(&shared);
+    assert_eq!(ps[ChannelType::MemOps as usize], 7);
+    assert_eq!(&ps[..3], &p[..3]);
+}
+
+#[test]
+fn compare_is_antisymmetric_and_total() {
+    let caps = ad102_caps();
+    let preferred = [CE_UNSET; CE_TYPES];
+    for ty in [
+        ChannelType::CpuToGpu,
+        ChannelType::GpuToCpu,
+        ChannelType::GpuInternal,
+        ChannelType::MemOps,
+        ChannelType::GpuToGpu,
+    ] {
+        for a in 0..5u32 {
+            for b in 0..5u32 {
+                if a == b {
+                    continue;
+                }
+                let ab = compare_ce_for_channel_type(&caps, ty, a, b, &preferred);
+                let ba = compare_ce_for_channel_type(&caps, ty, b, a, &preferred);
+                assert_ne!(ab, 0, "{ty:?} {a} {b}");
+                assert_eq!(ab.signum(), -ba.signum(), "{ty:?} {a} {b}");
+            }
+        }
+    }
+    assert_eq!(ce_usage_count(2, &[2, 3, 2, CE_UNSET, 3]), 2);
+    assert_eq!(ce_usage_count(CE_UNSET - 1, &[CE_UNSET; CE_TYPES]), 0);
+}
+
+#[test]
+fn a_fresh_ring_starts_at_zero_and_counts_payloads() {
+    let mut r = Ring::default();
+    assert!(r.idle());
+    assert_eq!(r.reserve(), Ok(0));
+    let (slot, payload, put) = r.commit(0, 24);
+    assert_eq!((slot, payload, put), (0, 1, 1));
+    assert!(!r.idle());
+    assert_eq!(r.reserve(), Ok(24));
+    assert_eq!(Ring::gp_entry_offset(slot), GPFIFO_OFFSET);
+    assert_eq!(Ring::gp_entry_offset(1023), GPFIFO_OFFSET + 1023 * 8);
+    // the semaphore has not moved: nothing completes
+    assert_eq!(r.progress(0), Some(0));
+    assert!(!r.completed(1));
+    assert_eq!(r.progress(1), Some(1));
+    assert!(r.completed(1) && r.idle());
+    // past the last payload: refused, nothing changes
+    let before = r;
+    assert_eq!(r.progress(2), None);
+    assert_eq!(r, before);
+    // idle: the next push goes where the last ended
+    assert_eq!(r.reserve(), Ok(24));
+}
+
+/// A restarted ring behaves as a fresh one whatever its entries still hold.
+#[test]
+fn restart_is_a_fresh_ring() {
+    let mut r = Ring::default();
+    for _ in 0..300 {
+        let at = r.reserve().unwrap();
+        r.commit(at, 4096);
+        r.progress(r.queued as u32);
+    }
+    let at = r.reserve().unwrap();
+    r.commit(at, 64);
+    r.restart();
+    assert!(r.idle());
+    assert_eq!(
+        (r.cpu_put, r.gpu_get, r.queued, r.completed, r.pb_head),
+        (0, 0, 0, 0, 0)
+    );
+    assert_eq!(r.reserve(), Ok(0));
+    assert_eq!(r.commit(0, 24), (0, 1, 1));
+    assert_eq!(r.progress(1), Some(1));
+    assert!(r.idle());
+}
+
+#[test]
+fn the_gpfifo_keeps_its_sentinel_entry_and_wraps() {
+    let mut r = Ring::default();
+    let mut off = 0;
+    for i in 0..GPFIFO_ENTRIES - 1 {
+        let at = r.reserve().unwrap_or_else(|e| panic!("{i}: {e:?}"));
+        assert_eq!(at, off);
+        r.commit(at, 64);
+        off = (off + 64) % PUSHBUFFER_BYTES;
+    }
+    assert_eq!(
+        r.reserve(),
+        Err(Busy::Gpfifo),
+        "1023 pending: the ring is full"
+    );
+    assert_eq!(r.cpu_put, GPFIFO_ENTRIES - 1);
+    assert_eq!(r.progress(1), Some(1));
+    assert_eq!(r.gpu_get, 1);
+    let at = r.reserve().unwrap();
+    let (slot, payload, put) = r.commit(at, 64);
+    assert_eq!((slot, payload, put), (1023, 1024, 0), "put wraps to 0");
+    assert_eq!(r.progress(1024), Some(1024));
+    assert!(r.idle() && r.gpu_get == 0);
+}
+
+#[test]
+fn the_pushbuffer_never_hands_out_what_a_pending_push_holds() {
+    let mut r = Ring::default();
+    // eight full pushes fill the chunk
+    for i in 0..7u32 {
+        let at = r.reserve().unwrap();
+        assert_eq!(at, i * MAX_PUSH_BYTES);
+        r.commit(at, MAX_PUSH_BYTES);
+    }
+    // the eighth would end exactly where the oldest starts (0): only room at the end, which is exactly a push
+    assert_eq!(r.reserve(), Ok(7 * MAX_PUSH_BYTES));
+    r.commit(7 * MAX_PUSH_BYTES, 16);
+    // head 7 * MAX + 16 >= tail 0, the end is short and the start is pending
+    assert_eq!(r.reserve(), Err(Busy::Pushbuffer));
+    // the first push completes: [0, MAX) is free, but a new push must not end where the second one starts
+    assert_eq!(r.progress(1), Some(1));
+    assert_eq!(
+        r.reserve(),
+        Err(Busy::Pushbuffer),
+        "tail == MAX is not > MAX"
+    );
+    assert_eq!(r.progress(2), Some(2));
+    assert_eq!(r.reserve(), Ok(0), "wraps to the start");
+    r.commit(0, 100);
+    // wrapped: free is [100, 2 * MAX)
+    assert_eq!(r.reserve(), Ok(100));
+    r.commit(100, MAX_PUSH_BYTES - 100);
+    assert_eq!(r.reserve(), Err(Busy::Pushbuffer));
+    assert_eq!(r.progress(10), Some(10));
+    assert!(r.idle());
+    assert_eq!(r.reserve(), Ok(MAX_PUSH_BYTES));
+}
+
+/// A model of the pending pushes checks every reservation against them, with random sizes and completions, past the
+/// GPFIFO and pushbuffer wraps and the 2^32 payload wrap.
+#[test]
+fn fuzz_ring_against_a_model() {
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut r = Ring::default();
+    // start just below a 32-bit wrap of the tracking value, as a long session would
+    r.queued = (1 << 32) - 300;
+    r.completed = r.queued;
+    let mut pending: Vec<(u64, u32, u32)> = Vec::new();
+    let mut submitted = 0u32;
+    for _ in 0..200_000 {
+        if next() % 3 != 0 {
+            match r.reserve() {
+                Ok(at) => {
+                    let end = at + MAX_PUSH_BYTES;
+                    assert!(end <= PUSHBUFFER_BYTES);
+                    for &(_, o, b) in &pending {
+                        assert!(at >= o + b || end <= o, "{at:#x} overlaps {o:#x}+{b:#x}");
+                    }
+                    let bytes = 4 * (1 + (next() % u64::from(MAX_PUSH_BYTES / 4)) as u32);
+                    let (_, payload, _) = r.commit(at, bytes);
+                    pending.push((payload, at, bytes));
+                    submitted += 1;
+                }
+                Err(Busy::Gpfifo) => assert_eq!(pending.len(), GPFIFO_ENTRIES as usize - 1),
+                Err(Busy::Pushbuffer) => assert!(!pending.is_empty()),
+            }
+        } else if !pending.is_empty() {
+            // the GPU completes some prefix of the pending pushes
+            let k = (next() % pending.len() as u64) as usize;
+            let done = pending[k].0;
+            assert_eq!(r.progress(done as u32), Some(done));
+            pending.drain(..=k);
+            assert_eq!(r.idle(), pending.is_empty());
+            if let Some(&(p, o, _)) = pending.first() {
+                assert_eq!(r.entries[r.gpu_get as usize].payload, p);
+                assert_eq!(r.entries[r.gpu_get as usize].pb_offset, o);
+            }
+        }
+    }
+    assert!(submitted > 50_000);
+    assert!(
+        r.queued > 1 << 32,
+        "the tracking value went past a 32-bit wrap"
+    );
+    // a semaphore that jumps far beyond the work is refused
+    let before = r;
+    assert_eq!(r.progress((r.completed as u32).wrapping_sub(1)), None);
+    assert_eq!(r, before);
+}
+
+#[test]
+fn the_end_fits_its_reserve() {
+    let mut words = [0u32; 16];
+    let mut p = uvm_push::Push::new(&mut words[..], 16);
+    p.end_semaphore_release(PB_VA + u64::from(SEMAPHORE_OFFSET), 7)
+        .unwrap();
+    assert_eq!(p.dwords(), END_DWORDS);
+    assert_eq!(BODY_DWORDS + END_DWORDS, MAX_PUSH_BYTES / 4);
+    // set_limit raises the room an end may use
+    let mut small = [0u32; 16];
+    let mut q = uvm_push::Push::new(&mut small[..], 4);
+    assert!(q.end_semaphore_release(PB_VA, 1).is_err());
+    q.set_limit(16);
+    assert!(q.end_semaphore_release(PB_VA, 1).is_ok());
+}
+
+#[test]
+fn self_test_helpers() {
+    // patterns differ per seed and per word
+    assert_ne!(pattern(1, 0), pattern(2, 0));
+    assert_ne!(pattern(1, 0), pattern(1, 1));
+    let mut seen = std::collections::BTreeSet::new();
+    for i in 0..4096 {
+        seen.insert(pattern(0x1000, i));
+    }
+    assert!(seen.len() > 4090);
+    // the checksum sees every word and its place
+    let sum = |w: &[u32]| {
+        let mut c = Checksum::new();
+        w.iter().for_each(|&x| c.add(x));
+        c.value()
+    };
+    assert_eq!(sum(&[]), 0xcbf2_9ce4_8422_2325);
+    // FNV-1a 64 of the bytes 61 00 00 00
+    let mut c = Checksum::new();
+    c.add(0x61);
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in [0x61u8, 0, 0, 0] {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    assert_eq!(c.value(), h);
+    assert_ne!(sum(&[1, 2]), sum(&[2, 1]));
+    assert_ne!(sum(&[0]), sum(&[]));
+    // MB/s, integers only
+    assert_eq!(mb_per_s(2 << 20, 100_000), 20_971);
+    assert_eq!(mb_per_s(1, 0), 0);
+    assert_eq!(mb_per_s(u64::MAX, 1), u64::MAX);
+    assert_eq!(SELF_TEST_SIZES[0], 0x1000);
+    assert_eq!(*SELF_TEST_SIZES.last().unwrap(), SELF_TEST_BYTES);
+    assert!(SELF_TEST_SIZES.windows(2).all(|w| w[1] == 2 * w[0]));
+}

@@ -1,8 +1,9 @@
 //! A copy-engine channel the R620 kernel side builds for itself (managed plan S2 step A,
 //! `nvdriver-work/notes/managed-plan.json`): the shared constructor [`build`] and its failure policy [`release`]. The
 //! VRAM scrubber (`ga10x_scrub`, scrub plan S10) is its first user, with `scrub_channel::SPEC`; the UVM channel of plan
-//! S2 step B is to be the second, with a spec of its own (its client from `gsp_objects::kernel_client`, UVM_OWNED, the
-//! `GP100_UVM_SW` object, its own copy-engine preference).
+//! S2 step B (`ga10x_uvmch`) is the second, with `uvm_channel::SPEC` (its client from `gsp_objects::kernel_client`,
+//! UVM_OWNED, the `GP100_UVM_SW` object, cached channel pages, USERD in system memory when the host can reach it, and
+//! stock UVM's copy-engine choice).
 //!
 //! The sequence is the scrubber's, factored without a change on the wire or in the notes (the scrubber's RPCs, their
 //! order, handles and bytes are pinned in `scrub_channel_tests::scrub_build_wire_is_pinned_byte_for_byte`; runs
@@ -23,10 +24,8 @@ use crate::ga10x_gsp::{self, EINVAL, ENOMEM};
 use crate::ga10x_objects as objs;
 use nv_rs_core::gpu::ce_utils;
 use nv_rs_core::gpu::gsp_client::{Aperture, PteUpdate};
-use nv_rs_core::gpu::gsp_objects::{self as objabi, DeviceInfoEngine};
-use nv_rs_core::gpu::kchan::{
-    self, Build, ChannelMemory, PageRuns, Rpc, Spec, Step, MEMORY_UNCACHED,
-};
+use nv_rs_core::gpu::gsp_objects as objabi;
+use nv_rs_core::gpu::kchan::{self, Build, ChannelMemory, PageRuns, Rpc, Spec, Step};
 
 unsafe extern "C" {
     fn nv_rs_rmapi_os_alloc_pages(
@@ -45,7 +44,7 @@ unsafe extern "C" {
 }
 
 /// `NV_ERR_INSUFFICIENT_RESOURCES`: no copy engine qualifies (`ceutilsGetFirstCe_IMPL`, ce_utils.c:85-88).
-const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
+pub(crate) const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 /// `NV_ERR_NO_FREE_FIFOS`: no kernel ChID or TSG id left.
 const ST_NO_FREE_FIFOS: u32 = 0x4f;
 
@@ -71,8 +70,13 @@ pub(crate) struct KernelCeChannel {
     pub token: u32,
     /// The VA space's root (its tables are the kernel side's).
     pub vas_root: u64,
-    /// USERD (kernel-side video memory).
+    /// USERD: kernel-side video memory, or (`userd_sysmem`) the DMA address of the channel buffer's page
+    /// `Geometry::userd_page`.
     pub userd: u64,
+    /// USERD is in system memory. The instance asks for it before [`build`] (only a spec with a `userd_page` can have
+    /// it); the build falls back to kernel-side video memory when the page's DMA address is out of the host's reach
+    /// (`kchan::userd_sysmem_reachable`) or GSP-RM refuses the channel with it, and clears it then.
+    pub userd_sysmem: bool,
     /// The internal group's method buffer and the notifier (the layer's cached system memory, `SysPool`).
     pub mthd: u64,
     pub mthd_size: u64,
@@ -128,6 +132,10 @@ pub(crate) struct KchanNotes {
     pub mapped: &'static [u8],
     /// The end of the build (ChID, TSG id, token, VA space root).
     pub built: &'static [u8],
+    /// USERD's placement when the instance asked for system memory (in system memory, address, reason: 0 placed,
+    /// 1 the page is out of the host's reach, 2 GSP-RM refused the channel with it). Never written for a spec
+    /// without a `userd_page`.
+    pub userd: &'static [u8],
     /// [`release`]: the client free (status, errno); an error: not confirmed (ChID, TSG id); an error: the TLB
     /// invalidate after it failed (ChID, TSG id); the ids kept reserved (ChID, TSG id, instance).
     pub client_free: &'static [u8],
@@ -142,9 +150,10 @@ pub(crate) struct KchanConfig {
     pub spec: Spec,
     /// Where its channel lives in the GPU's state.
     pub slot: fn(&mut Ga10xGpu) -> &mut KernelCeChannel,
-    /// Its copy-engine preference: the CE (`COPY(n)`'s n) to use, from GSP-RM's device info table and whether the
-    /// GPU exposes an engine type (`Ga10xMem::engine_exposed`); `None` fails the build with INSUFFICIENT_RESOURCES.
-    pub pick_ce: fn(&[DeviceInfoEngine], &dyn Fn(u32) -> bool) -> Option<u32>,
+    /// Its copy-engine choice: the CE (`COPY(n)`'s n) to use, once GSP-RM's device info table is in `Ga10xGpu::engines`
+    /// (the picker may ask GSP-RM more, as the UVM channel's asks the CEs' caps). An error fails the build at
+    /// `Step::CopyEngine` (the scrubber's: INSUFFICIENT_RESOURCES when no CE qualifies, ce_utils.c:85-88).
+    pub pick_ce: fn(&mut Ga10xGpu) -> Result<u32, Fail>,
     pub notes: KchanNotes,
 }
 
@@ -196,55 +205,35 @@ pub(crate) fn build(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     alloc_memory(g, cfg)?;
     let mut pb = crate::ga10x_mem::params(objabi::channel_620::SIZE)
         .map_err(|e| Fail::errno(Step::Client, e))?;
-    for rpc in [Rpc::Client, Rpc::Device, Rpc::Subdevice, Rpc::VaSpace] {
-        let p = &mut pb.get()[..rpc.params_len()];
-        let encoded = match rpc {
-            Rpc::Client => kchan::client_params(p, spec),
-            Rpc::Device => kchan::device_params(p, spec),
-            Rpc::Subdevice => kchan::subdevice_params(p),
-            _ => kchan::vaspace_params(p),
-        };
-        encoded.map_err(|_| Fail::errno(rpc.step(), EINVAL))?;
-        send(g, cfg, rpc, p)?;
-    }
-    server_pdes(g, cfg)?;
-    map(g, cfg)?;
-    {
-        let mut rq = crate::ga10x_mem::params(objabi::channel_620::REQUEST_MIN)
-            .map_err(|e| Fail::errno(Step::Channel, e))?;
-        let s = ch(g, cfg);
-        let m = ChannelMemory {
-            chid: s.chid,
-            tsg: s.tsg,
-            inst: s.inst,
-            userd: s.userd,
-            mthd: s.mthd,
-            mthd_size: s.mthd_size,
-            notifier: s.notifier,
-            process_id: unsafe { nv_rs_os_tgid() },
-        };
-        let ce = s.ce;
-        let p = &mut pb.get()[..Rpc::Channel.params_len()];
-        let request = &mut rq.get()[..objabi::channel_620::REQUEST_MIN];
-        kchan::channel_params(p, request, ce, &m, spec)
-            .map_err(|_| Fail::errno(Step::Channel, EINVAL))?;
-        send(g, cfg, Rpc::Channel, p)?;
-    }
-    if spec.extra.is_some() {
-        // no parameters (nv_gpu_ops.c:6285-6286: NULL, 0)
-        let p = &mut pb.get()[..Rpc::Extra.params_len()];
-        send(g, cfg, Rpc::Extra, p)?;
-    }
-    {
-        let ce = ch(g, cfg).ce;
-        let p = &mut pb.get()[..Rpc::Copy.params_len()];
-        kchan::copy_params(p, ce).map_err(|_| Fail::errno(Step::Copy, EINVAL))?;
-        send(g, cfg, Rpc::Copy, p)?;
-    }
-    {
-        let p = &mut pb.get()[..Rpc::Schedule.params_len()];
-        nv_rs_core::gpu::ga10x_gsp::copy(p, &ce_utils::GPFIFO_SCHEDULE_PARAMS);
-        send(g, cfg, Rpc::Schedule, p)?;
+    // the RPCs `Rpc::order` gives the spec (step A review: the kernel loop and the tests' order are the same list)
+    for rpc in Rpc::order(spec) {
+        match rpc {
+            // the VA space's directories, then the channel buffer and the notifier mapped before the channel
+            Rpc::ServerPdes => {
+                server_pdes(g, cfg)?;
+                map(g, cfg)?;
+            }
+            Rpc::Channel => channel(g, cfg, pb.get())?,
+            _ => {
+                let p = &mut pb.get()[..rpc.params_len()];
+                let encoded = match rpc {
+                    Rpc::Client => kchan::client_params(p, spec),
+                    Rpc::Device => kchan::device_params(p, spec),
+                    Rpc::Subdevice => kchan::subdevice_params(p),
+                    Rpc::VaSpace => kchan::vaspace_params(p),
+                    // no parameters (nv_gpu_ops.c:6285-6286: NULL, 0)
+                    Rpc::Extra => Ok(()),
+                    Rpc::Copy => kchan::copy_params(p, ch(g, cfg).ce),
+                    Rpc::Schedule => {
+                        nv_rs_core::gpu::ga10x_gsp::copy(p, &ce_utils::GPFIFO_SCHEDULE_PARAMS);
+                        Ok(())
+                    }
+                    Rpc::ServerPdes | Rpc::Channel => Ok(()),
+                };
+                encoded.map_err(|_| Fail::errno(rpc.step(), EINVAL))?;
+                send(g, cfg, rpc, p)?;
+            }
+        }
     }
     token(g, cfg)?;
     let pci = g.pci;
@@ -257,6 +246,56 @@ pub(crate) fn build(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
         u64::from(s.token),
         s.vas_root,
     );
+    Ok(())
+}
+
+/// The channel's `GSP_RM_ALLOC` (`_memUtilsAllocateChannel` / stock UVM's `channelAllocate`; `kchan::channel_params`).
+/// When GSP-RM refuses it with USERD in system memory, USERD moves to kernel-side video memory and the alloc is sent
+/// once more (managed plan S2: "if GSP-RM refuses sysmem USERD, fall back to kernel-area VRAM USERD"): a refused alloc
+/// leaves no channel in GSP-RM, so the same handle is free again. Not stock, which fails the channel
+/// (nv_gpu_ops.c:6208-6211); the scrubber's USERD is always video memory, so it never takes the second send.
+#[inline(never)]
+fn channel(g: &mut Ga10xGpu, cfg: &KchanConfig, pb: &mut [u8]) -> Result<(), Fail> {
+    let mut rq = crate::ga10x_mem::params(objabi::channel_620::REQUEST_MIN)
+        .map_err(|e| Fail::errno(Step::Channel, e))?;
+    loop {
+        let s = ch(g, cfg);
+        let m = ChannelMemory {
+            chid: s.chid,
+            tsg: s.tsg,
+            inst: s.inst,
+            userd: s.userd,
+            mthd: s.mthd,
+            mthd_size: s.mthd_size,
+            notifier: s.notifier,
+            process_id: unsafe { nv_rs_os_tgid() },
+            userd_sysmem: s.userd_sysmem,
+        };
+        let ce = s.ce;
+        let p = &mut pb[..Rpc::Channel.params_len()];
+        let request = &mut rq.get()[..objabi::channel_620::REQUEST_MIN];
+        kchan::channel_params(p, request, ce, &m, &cfg.spec)
+            .map_err(|_| Fail::errno(Step::Channel, EINVAL))?;
+        match send(g, cfg, Rpc::Channel, p) {
+            Err(f) if f.status != 0 && ch(g, cfg).userd_sysmem => userd_to_video(g, cfg, 2)?,
+            r => return r,
+        }
+    }
+}
+
+/// USERD moves to a kernel-side video memory page, zeroed (`_memUtilsAllocateUserD`'s placement,
+/// mem_utils_gm107.c:1017-1084; stock UVM's default `gpput_loc` VID, uvm_channel.c:3392-3394), noted with `reason`
+/// (`KchanNotes::userd`).
+fn userd_to_video(g: &mut Ga10xGpu, cfg: &KchanConfig, reason: u64) -> Result<(), Fail> {
+    let page = g
+        .mem
+        .alloc(0x1000, 0x1000)
+        .ok_or(Fail::errno(Step::KernelMemory, ENOMEM))?;
+    let pci = g.pci;
+    let s = ch(g, cfg);
+    s.userd = page;
+    s.userd_sysmem = false;
+    ga10x_gsp::note(pci, cfg.notes.userd, 0, page, reason, 0);
     Ok(())
 }
 
@@ -282,11 +321,9 @@ fn choose_ce(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
             u64::from(objabi::ce_is_grce(engines, e.rm_engine_type)),
         );
     }
-    let mem = &g.mem;
-    let ce = (cfg.pick_ce)(engines, &|t| mem.engine_exposed(t))
-        .ok_or(Fail::status(Step::CopyEngine, ST_INSUFFICIENT_RESOURCES))?;
+    let ce = (cfg.pick_ce)(g)?;
     let t = ce_utils::copy_engine_type(ce);
-    let e = engines
+    let e = g.engines[..g.num_engines]
         .iter()
         .find(|e| e.rm_engine_type == t)
         .copied()
@@ -326,8 +363,11 @@ fn take_ids(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
 /// `_memUtilsAllocateUserD`, mem_utils_gm107.c:1017-1084); the internal group's method buffer (size from
 /// `CE_GET_FAULT_METHOD_BUFFER_SIZE` on the internal subdevice, `kceGetFaultMethodBufferSize_IMPL`, kernel_ce.c:
 /// 843-863) and the notifier (PCI CACHED, mem_utils_gm107.c:154-155, 238) in the layer's cached system memory; the
-/// channel buffer in the spec's PCI UNCACHED pages (mem_utils_gm107.c:141-147), mapped for the CPU. The pages come
-/// zeroed, so the semaphores in them start at 0.
+/// channel buffer in OS pages of the spec's cache type (CeUtils' PCI UNCACHED, mem_utils_gm107.c:141-147; stock UVM's
+/// PCI CACHED, nv_gpu_ops.c:5085-5090), mapped for the CPU. The pages come zeroed, so the semaphores in them start
+/// at 0. With `KernelCeChannel::userd_sysmem` asked for (a spec with a `userd_page` only), USERD is that page of the
+/// channel buffer when its DMA address is in the host's reach (`kchan::userd_sysmem_reachable`), else a kernel-side
+/// video memory page.
 #[inline(never)]
 fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
     let kernel = |g: &mut Ga10xGpu| {
@@ -336,7 +376,13 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
             .ok_or(Fail::errno(Step::KernelMemory, ENOMEM))
     };
     ch(g, cfg).inst = kernel(g)?;
-    ch(g, cfg).userd = kernel(g)?;
+    let geo = &cfg.spec.geometry;
+    if geo.userd_page.is_none() {
+        ch(g, cfg).userd_sysmem = false;
+    }
+    if !ch(g, cfg).userd_sysmem {
+        ch(g, cfg).userd = kernel(g)?;
+    }
     if !g.sys.is_open() {
         g.sys
             .open(g.pci)
@@ -365,11 +411,10 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
         .alloc(0x1000)
         .map_err(|e| Fail::errno(Step::Notifier, e))?;
     ch(g, cfg).notifier = notifier;
-    let geo = &cfg.spec.geometry;
     let pages = u64::from(geo.channel_pages);
     let mut token = 0u64;
     let st =
-        unsafe { nv_rs_rmapi_os_alloc_pages(pages, 0x1000, false, MEMORY_UNCACHED, &mut token) };
+        unsafe { nv_rs_rmapi_os_alloc_pages(pages, 0x1000, false, geo.channel_cache, &mut token) };
     if st != 0 {
         return Err(Fail::status(Step::ChannelBuffer, st));
     }
@@ -384,13 +429,32 @@ fn alloc_memory(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
         return Err(Fail::errno(Step::ChannelBuffer, ENOMEM));
     }
     s.pb_cpu = cpu.cast();
-    s.pb_bytes = geo.channel_size;
+    // never past the pages mapped above, whatever the spec says (step A review; each spec also asserts
+    // `Geometry::fits` at compile time)
+    s.pb_bytes = u32::try_from(pages << 12)
+        .unwrap_or(u32::MAX)
+        .min(geo.channel_size);
     let mut uc = false;
     let st = unsafe { nv_rs_rmapi_os_pages_uc(token, &mut uc) };
     if st != 0 {
         return Err(Fail::status(Step::ChannelBuffer, st));
     }
     s.pb_uc = uc;
+    if let (true, Some(page)) = (s.userd_sysmem, geo.userd_page) {
+        let mut dma = 0u64;
+        let st = unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, token, u64::from(page), &mut dma) };
+        if st != 0 {
+            return Err(Fail::status(Step::ChannelBuffer, st));
+        }
+        if kchan::userd_sysmem_reachable(dma) {
+            ch(g, cfg).userd = dma;
+            ga10x_gsp::note(g.pci, cfg.notes.userd, 1, dma, 0, 0);
+        } else {
+            // stock's reason for GPPut in video memory before Hopper (uvm_channel.c:3381-3390)
+            ga10x_gsp::note(g.pci, cfg.notes.userd, 1, dma, 1, 0);
+            userd_to_video(g, cfg, 1)?;
+        }
+    }
     Ok(())
 }
 
@@ -556,6 +620,18 @@ fn token(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
 /// scrubber's self-test page) in that case only.
 #[inline(never)]
 pub(crate) fn release(g: &mut Ga10xGpu, cfg: &KchanConfig) -> bool {
+    release_with(g, cfg, false)
+}
+
+/// What an idle channel's destroy releases (`kchan::release_idle`): as [`release`], and once GSP-RM confirmed the
+/// client's free, the ChID, TSG id and instance block too (stock frees a channel's ChID with it, kernel_channel.c:1353).
+/// The caller has seen every push it gave the channel complete and no RC name it. Returns whether the ids went.
+#[inline(never)]
+pub(crate) fn release_idle(g: &mut Ga10xGpu, cfg: &KchanConfig) -> bool {
+    release_with(g, cfg, true)
+}
+
+fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool) -> bool {
     let client = cfg.spec.handles.client;
     let b = ch(g, cfg).build;
     let mut freed = false;
@@ -571,7 +647,11 @@ pub(crate) fn release(g: &mut Ga10xGpu, cfg: &KchanConfig) -> bool {
             0,
         );
     }
-    let rel = b.release(freed);
+    let rel = if idle {
+        b.release_idle(freed)
+    } else {
+        b.release(freed)
+    };
     if !rel.buffers {
         let pci = g.pci;
         let s = ch(g, cfg);
@@ -606,8 +686,14 @@ pub(crate) fn release(g: &mut Ga10xGpu, cfg: &KchanConfig) -> bool {
     objs::release_kernel_vas(g, h.client, h.vaspace);
     let s = ch(g, cfg);
     s.vas_root = 0;
-    let (pb_token, notifier, mthd, mthd_size, userd) =
-        (s.pb_token, s.notifier, s.mthd, s.mthd_size, s.userd);
+    let (pb_token, notifier, mthd, mthd_size, userd, userd_sysmem) = (
+        s.pb_token,
+        s.notifier,
+        s.mthd,
+        s.mthd_size,
+        s.userd,
+        s.userd_sysmem,
+    );
     if pb_token != 0 {
         // pages GSP-RM's TLBs may still reach stay (KernelOs::free_pages' rule)
         if !crate::gsp_client::r620_tlb_stale(g.gpu_id) {
@@ -620,10 +706,14 @@ pub(crate) fn release(g: &mut Ga10xGpu, cfg: &KchanConfig) -> bool {
     let s = ch(g, cfg);
     s.notifier = 0;
     s.mthd = 0;
-    g.mem.free(userd, 0x1000);
+    // a system-memory USERD is a page of the channel buffer, which went above
+    if !userd_sysmem {
+        g.mem.free(userd, 0x1000);
+    }
     let pci = g.pci;
     let s = ch(g, cfg);
     s.userd = 0;
+    s.userd_sysmem = false;
     if !rel.channel_ids {
         ga10x_gsp::note(
             pci,

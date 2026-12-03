@@ -29,7 +29,7 @@ use crate::ga10x_kchan::{self as kc, errno_note, Fail, KchanConfig, KchanNotes, 
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::ce_utils::{self, MemsetBlock, MemsetChunk, BLOCK_DWORDS};
 use nv_rs_core::gpu::gsp_client as client;
-use nv_rs_core::gpu::gsp_objects::{DeviceInfoEngine, RcTriggered};
+use nv_rs_core::gpu::gsp_objects::RcTriggered;
 pub(crate) use nv_rs_core::gpu::scrub_channel::ScrubState;
 use nv_rs_core::gpu::scrub_channel::{self as sc, handle, Ring, Step};
 use nv_rs_core::rmapi::memory::{ScrubFailure, ScrubberState};
@@ -81,9 +81,12 @@ fn scrub_slot(g: &mut Ga10xGpu) -> &mut KernelCeChannel {
 }
 
 /// `ceutilsGetFirstCe_IMPL` (ce_utils.c:49-88, called at :365): the first async copy engine the GPU exposes
-/// (`ce_utils::select_scrub_ce`).
-fn scrub_pick_ce(engines: &[DeviceInfoEngine], exposed: &dyn Fn(u32) -> bool) -> Option<u32> {
-    ce_utils::select_scrub_ce(engines, exposed)
+/// (`ce_utils::select_scrub_ce`); none is INSUFFICIENT_RESOURCES (:85-88).
+fn scrub_pick_ce(g: &mut Ga10xGpu) -> Result<u32, Fail> {
+    let mem = &g.mem;
+    ce_utils::select_scrub_ce(&g.engines[..g.num_engines], |t| mem.engine_exposed(t)).ok_or(
+        Fail::status(Step::CopyEngine, kc::ST_INSUFFICIENT_RESOURCES),
+    )
 }
 
 /// The scrubber as the shared kernel-channel constructor builds it (`ga10x_kchan`): stock's CeUtils channel
@@ -99,6 +102,8 @@ pub(crate) static SCRUB_KCHAN: KchanConfig = KchanConfig {
         rpc: b"R620 scrubber: RPC (step, object or command, status, errno)\0",
         mapped: b"R620 scrubber: channel buffer mapped (first DMA address, runs, PTE aperture, uncached)\0",
         built: b"R620 scrubber: built (ChID, TSG id, token, VA space root)\0",
+        // never written: the scrubber's USERD is always kernel-side video memory (no `userd_page`)
+        userd: b"R620 scrubber: USERD (system memory, address, reason)\0",
         client_free: b"R620 scrubber: client free (status, errno)\0",
         free_unconfirmed: b"R620 scrubber: client free not confirmed, its memory is kept for the session (ChID, TSG id)\0",
         tlb_failed: b"R620 scrubber: TLB invalidate after the client free failed, its memory is kept for the session (ChID, TSG id)\0",

@@ -177,6 +177,7 @@ pub mod thermal_power;
 pub mod thread_timeout;
 pub mod timeout;
 pub mod timer;
+pub mod uvm_channel;
 pub mod uvm_push;
 pub mod vbios_devinit;
 pub mod video_falcon;

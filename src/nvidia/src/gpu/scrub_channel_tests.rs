@@ -37,6 +37,7 @@ const MEMORY: ChannelMemory = ChannelMemory {
     mthd_size: 0x3000,
     notifier: 0x1_2346_0000,
     process_id: 4242,
+    userd_sysmem: false,
 };
 
 #[test]

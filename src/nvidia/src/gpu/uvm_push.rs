@@ -340,6 +340,14 @@ impl<S: Sink> Push<S> {
         self.flags
     }
 
+    /// The push's capacity in dwords from here on. A kernel push keeps room for its end in reserve (the tracking
+    /// semaphore release `uvm_channel_end_push` appends, uvm_channel.c:1513-1516) by starting with a smaller limit
+    /// and raising it before the end; stock relies on `UVM_MAX_PUSH_SIZE` instead (uvm_pushbuffer.h:146). The sink
+    /// still refuses what lies past its own room.
+    pub fn set_limit(&mut self, limit: u32) {
+        self.limit = limit;
+    }
+
     /// `uvm_push_set_flag` (uvm_push.h:340-345).
     pub fn set_flag(&mut self, f: u8) {
         self.flags |=
