@@ -1,6 +1,6 @@
 # Rust NVIDIA driver reconstruction: handoff
 
-Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`, and the S3 step a offline note on branch `managed-s3a`, corrected on `managed-s3a-fix1`) below. The previous handoff, with the full dated history
+Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`, the S3 step a offline note on branch `managed-s3a`, corrected on `managed-s3a-fix1`, and the S3 step b offline note on branch `managed-s3b`) below. The previous handoff, with the full dated history
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
@@ -660,6 +660,160 @@ UVM_REGISTER_GPU, with the scrubber's and the UVM channel's CE channels already 
     firmware after all (the same for 20800a59 and its 16 bytes). A leaf bit pending with its enable set is not a stop
     signal by itself in mode 1 (nothing services it), but check `/proc/interrupts` for a storm on the GPU's vector and
     record it (U11).
+
+**S3 step b (branch `managed-s3b` from `managed-s3a-fix1` 73d061e4; offline only, nothing of it has run on hardware):**
+`uvm_r620_faults=2` registers the R620 replayable fault buffer with GSP-RM, polls it and services it cancel-only
+through the UVM kernel channel; it is still **default 0**. With 0 and 1 nothing new runs: every new hook returns on
+`uvm_r620::mode() != 2`. The only change outside mode 2 is two table reads with no hardware access: GR's
+LITTER_NUM_GPCS / LITTER_NUM_TPC_PER_GPC (ctrl0080gr.h:122, 125) from the 0x20800a2a reply `r620_prepare` already gets
+(`Ga10xGpu::gr_litter_*`), and `ChannelInstance::gr` (the channel runs on GR). Commits: `r620_service: pure
+registration, instance table and cancel-only servicer` (core) and `uvm_r620_faults=2: register the R620 replayable
+fault buffer, poll it, cancel-only` (kernel, C, guest). Stock citations are to open-gpu-kernel-modules 620.73.04.
+- Registration (`uvm_r620::register_if_ready`, at every UVM_REGISTER_GPU after the UVM channel's hook and the S3a
+  probe; RM API node lock + `nv_rs_uvm_lock`): when `r620_service::may_register` agrees (mode 2, nothing registered, no
+  failure in this session, UvmCh Ready, the probe's replayable size registrable), the buffer is allocated as CPU-RM
+  allocates it (`kgmmuFaultBufferGetAddressSpace` ADDR_SYSMEM + NV_MEMORY_CACHED, kern_gmmu.c:1033-1039;
+  `kgmmuFaultBufferCreateMemDesc`, :1066-1124: 4 KiB pages, not contiguous, GPU-uncached): `kchan::MEMORY_CACHED` OS
+  pages, one DMA mapping per page, a vmap. Then REGISTER `NV2080_CTRL_CMD_INTERNAL_GMMU_REGISTER_FAULT_BUFFER`
+  0x20800a9b on GSP-RM's internal client and subdevice with its 2064-byte parameters on the heap
+  (`kgmmuFaultBufferReplayableAllocate_IMPL`, kern_gmmu.c:1218-1318; ctrl2080internal.h:1811-1841): `hClient` the UVM
+  kernel client 0xc1e0f003, `hObject` 0xbaba0066 (reserved, never allocated: stock passes its MMU_FAULT_BUFFER
+  object's handles as data and never sends that object to GSP-RM, mmu_fault_buffer.c:34-70; GSP-RM only records them,
+  kern_gmmu.c:3260-3307), `faultBufferSize`, each page's DMA address from offset 16. After status 0, under the fault
+  service mutex, UVM's reinit (`fault_buffer_reinit_replayable_faults`, uvm_gpu_replayable_faults.c:120-136, with
+  prefetch faults enabled, :215-216: GET and PUT read back, PAGE_FAULT_CTRL PRF_FILTER set to SEND_ALL by
+  read-modify-write, uvm_turing_mmu.c:375-404), then the poller is started. A refused REGISTER frees the pages (as
+  stock, :1290-1295); no answer keeps them for the module's life (GSP-RM may hold them); either way the session does
+  not try again. Nothing changes for the managed paths: managed ranges stay eagerly mapped (`uvm_managed=1`), so a
+  managed access never faults.
+- The poller: `nv_rs_uvm_r620_fault_work` (uvm_node.c), a delayed work for the registration's whole life, started
+  after REGISTER and stopped (`cancel_delayed_work_sync`) before UNREGISTER, requeued at once while a pass fetched
+  entries, else after one jiffy. Stock runs its bottom half when the interrupt's top half finds faults pending
+  (uvm_gpu_isr.c:86-120); this driver owns no interrupt for the buffer (U11). The pass holds
+  `nv_rs_uvm_r620_fault_mutex` (stock's replayable `service_lock`) and takes only the UVM channel's producer per push
+  and per poll (`ga10x_uvmch::push_live`: the channel found under the producer, the build's token, `wait_live`). It
+  takes no RM API node lock, no `nv_rs_uvm_lock`, no `mmap_lock` and no runtime-worker request; its `ServiceIo`
+  declares `TAKES = [Producer]` and `r620_service::poller_safe` is asserted at compile time. GET and PUT are the
+  lock-free `_irq` BAR0 helpers (VF GET(1) 0xb83028, PUT(1) 0xb8302c, PAGE_FAULT_CTRL 0xb83070); the packets are read
+  through the vmap with volatile loads (VALID first, then an acquire fence, uvm_gpu_replayable_faults.c:887-888).
+  Lock order: RM API node lock -> `mmap_lock` -> `nv_rs_uvm_lock` -> fault service mutex -> producer -> `ctx->lock`.
+- One pass (`r620_service::service_pass`, stock's `uvm_parent_gpu_service_replayable_faults`,
+  uvm_gpu_replayable_faults.c:2988-3108), only when faults are pending (:312-334, uvm_gpu_isr.c:103-106): at most 20
+  batches (:3001-3004); each fetched BATCH_READY with stock's coalescing (S3a's `Ring::fetch`, :824-993) and
+  preprocessed (sort by instance :679-688, translate by `uvm_parent_gpu_fault_entry_to_va_space` :1035-1122 over the
+  instance table, sort by VA space, address and access :1007-1027). Cancel-only service: no VA range is serviced, so
+  a fault of a fatal type marks its VA space fatal as it is (:2385-2394), and every other fault is one on an address
+  outside any VA range (`service_fault_batch_dispatch` :2028-2135): a prefetch is counted as an invalid prefetch and
+  never cancelled (`mark_fault_invalid_prefetch` :1221-1235), the rest is fatal with `UVM_FAULT_CANCEL_VA_MODE_ALL`.
+  Then the prefetch filter (`enable_disable_prefetch_faults` :2962-2986: more than 2/3 of `max_batch_size` invalid
+  prefetches set PRF_FILTER SEND_NONE, SEND_ALL again after 1000 ms). Then either stock's precise cancel of the first
+  fatal VA space (`service_fault_batch_for_cancel` :2138-2318: flush with a replay START, the VA space still entered,
+  fetch ALL again, preprocess, `cancel_fault_precise_va` :426-472 of that VA space's non-prefetch faults with its PDB
+  (SYS_COH), flush with a replay START), so a fault whose PTE became valid meanwhile is replayed, not cancelled; or the
+  BATCH_FLUSH flush (:3072-3087: CACHED_PUT, UPDATE_PUT past 50 % duplicates, replay START). At least one replay START
+  per pass (:3098-3101). A fault whose instance finds no VA space has its instance cancelled globally on GP100_UVM_SW
+  subchannel 5 (`push_cancel_on_gpu_global`, :1061-1093; SMC off) and the buffer flushed (:1106-1114).
+- Instance table (`r620_service::InstanceTable`, 512 entries on the heap): `KernelUvmBackend::retain_channel_into`'s
+  R620 branch enters each retained channel with its GPU VA space's PDB (`uvm_parent_gpu_add_user_channel`,
+  uvm_user_channel.c:684; the S3a `ChannelInstance`: `Chan.inst` in video memory, VEID, max subcontexts, runlist, TSG);
+  `release_channel` removes it and, for a GR channel, flushes the buffer with a replay START under the service mutex
+  (`uvm_deferred_free_object_channel`, uvm_va_space.c:2043-2066), so no later packet of a reused instance pointer is
+  attributed to it; `destroy_gpu_va_space` drops any channel of that tree still entered and flushes before its
+  UNSET_PAGE_DIRECTORY. The VA-space teardown is therefore stock's: stop the channels, flush their faults
+  (`va_space::remove_gpu_va_space` already stops, detaches and releases every channel first), UNSET_PAGE_DIRECTORY,
+  destroy the tree. A newer channel with the same instance pointer replaces an entry. All of it pushes only, never an
+  RPC, under the RM API node lock + `nv_rs_uvm_lock` + the service mutex.
+- Unregistration: `ga10x_uvmch::gpu_released` stops the poller before the GPU's last UVM release destroys UvmCh and
+  unregisters after it (stock's `remove_gpu`: `uvm_parent_gpu_disable_isr`, `deinit_gpu`, `deinit_parent_gpu` -> the
+  fault buffer's deinit, uvm_gpu.c:2886-2900, 1805-1814): PRF_FILTER SEND_ALL again when the servicer had set
+  SEND_NONE (`fault_buffer_deinit_replayable_faults`, uvm_gpu_replayable_faults.c:223-245), then UNREGISTER 0x20800a9c
+  with no parameters (`kgmmuFaultBufferReplayableDestroy_IMPL`, kern_gmmu.c:1320-1380, `NULL, 0` at :1347-1351); the
+  pages are freed only after status 0 (deviation: stock logs a failure and frees, :1352-1357; here they are kept for
+  the module's life). At the session's end `gsp_client::r620_unpublish` stops the poller before UvmCh stops taking
+  pushes, and the stopping runtime worker sends UNREGISTER after UvmCh's client free (`gsp_bringup::
+  r620_kernel_control`: a GSP_RM_CONTROL with `params_size` 0 from the worker, 1 s, as the scrubber's FREE).
+- Failure policy (fail-safe): a registration that fails leaves the buffer unregistered for the session (the S3a probe
+  still runs at the next session); a pass that ends early (a push not completed, or VALID never seen within 10 ms of
+  1 us spins) is noted (16 at most) and the next pass continues; when a push fails and UvmCh no longer takes pushes
+  (Invalid or Off), servicing stops and the next UVM_REGISTER_GPU or the GPU's last UVM release unregisters the
+  buffer (note `the UVM kernel channel stopped taking pushes`; stock stops all of UVM on a channel error,
+  `uvm_global_set_fatal_error`). The managed paths never depend on any of it.
+- Deviations from stock: (a) the poller instead of an interrupt-driven bottom half (U11); (b) an unknown instance
+  pointer (no retained channel has it) is cancelled globally like stock's NV_ERR_PAGE_TABLE_NOT_AVAIL branch
+  (:1061-1093); stock only flushes the stale entry (NV_ERR_INVALID_CHANNEL, :1095-1114). An instance this table misses
+  (U15) would otherwise be replayed forever; the C076 SW method checks the instance's TSG is still the one running
+  (:1065-1071). An instance whose faults in the batch are all prefetches is only flushed (prefetches are never
+  cancelled); (c) every push (cancel, replay) is waited for at once (stock waits for a replay in the next flush or the
+  tracker wait; same order on the one channel); (d) a pass makes at most 80 fetches (stock's loop does not count the
+  fetches whose translation flushed, :3026-3027) and the VALID spin is bounded (S3a); (e) UNREGISTER failures keep the
+  pages; (f) cancel-only: no VA range is serviced, every non-prefetch fault that comes back after the precise cancel's
+  replay is cancelled with mode ALL (stock would service a valid range and use WRITE_AND_ATOMIC for a write to a
+  read-only one, `check_fault_access_permissions` :1305-1382); (g) the DecodeCtx's uTLB split comes from GR's litter
+  values (0 if unreported: every GPC fault counts as uTLB 0, coalescing per batch only).
+- Offline evidence: cargo fmt --check, clippy `-D warnings`, `cargo test --workspace` (1328 library tests, 20 new in
+  `r620_service_tests`, `stock_capture_controls` passed), `make check` (with `NV_RS_OGKM_620`: the push, prefetch and
+  CE vectors match the stock C oracles), `make -j8 modules` (gate passed, largest stack 984 unchanged, no
+  memcpy/memset/memmove import in `nv-rust.o_binary`; the 2064-byte parameters, the batch and the table are on the
+  heap), and the QEMU guest with and without `--iommu` (both passed on the first run, `uvm_managed=0` 138 checks,
+  `=1` 145 checks, `NV_RS_VM_R620_POLL_PASS {"cycles":3}` once per module load). New tests: REGISTER and UNREGISTER
+  exact bytes and order through the fake GSP-RM's R620 queues after the probe's two controls (REGISTER only once the
+  UVM channel is Ready, the page free only after UNREGISTER's answer), the failure paths (allocation, DMA, refused, no
+  answer), the gate, the instance table, the servicer over a GPU model (ring with late VALID, overflow and the two-step
+  GET; uTLBs that replay; cancels): unknown instance -> global cancel, known -> `cancel_faults_va` with its PDB,
+  prefetch never cancelled (also on an unknown instance), a stale fault replayed and not cancelled, PRF_FILTER for one
+  second and back at stop, the release flush, the 20-batch limit, a failed push; and a 64-seed fuzz that checks those,
+  at least one replay START per pass that found faults, every real fault cancelled, and that only the producer is
+  ever taken under the service lock. The guest compiles `uvm_r620` out: it only shows the work item starts, runs, takes
+  the mutex beside it and stops synchronously (no GPU, no lockdep in the guest kernel). `tests/vm/test_result_gate.py`
+  fails 2 subtests at HEAD as before this branch (the committed `reports/vm-adapter*-serial.log` predate the UVM and
+  RM API guest results), unchanged by `guest_results.py`'s new `NV_RS_VM_R620_POLL_FAIL` check. The kernel
+  registration, poller, flushes and unregistration have no host test (the kernel crate does not build on the host).
+- Hardware must confirm (nothing claimed). Prerequisite: the S3a list above passes with `uvm_r620_faults=1` (U3, U5,
+  U11 recorded). Then `uvm_r620_faults=2` with the current defaults (`uvm_managed=1`, `uvm_r620_kchan=2`,
+  `r620_scrub_ce=2`), `PANIC_ON_OOPS=0`, `unlock_ada_tensor=0`, HANDOFF current, AGENTS.md section 2 checks, a timeout
+  on every `/dev/nvidia*` command. Lines are `nvidia_rs 0000:0b:00.0: ga10x: <text> a b c d`, values in hex. At the
+  first CUDA program's UVM_REGISTER_GPU, in this order: the S2 `R620 UVM channel:` build lines ending in `self-test
+  pass, Ready`; the S3a probe lines 1-7 with line 1 ending `2 0 0 0` (no `mode 2 ... is not in this build` line any
+  more); then
+  1. `R620 faults: replayable buffer registered (size, 4 KiB pages, first page DMA address, ns) <r> <pages> <dma> <ns>`:
+     `r` and `pages` as the probe's line 3, the DMA address below 2^47; record the ns (one RPC);
+  2. `R620 faults: cancel-only service starts (GET, PUT, PAGE_FAULT_CTRL, uTLBs per GPC | uTLBs << 16 | CPU VA bits <<
+     32 | prefetch faults enabled << 40) 0 0 <ctrl> <ctx>`: GET = PUT = 0, `ctrl & 3` = 0 (SEND_ALL), `ctx` with
+     prefetch enabled 1 and CPU VA bits 0x30; with AD102's expected litter values (12 GPCs, 6 TPCs per GPC: not seen
+     yet, record) `ctx` = 130009c000d.
+  At every UVM_REGISTER_CHANNEL the S3a `channel instance` line as before. With no CUDA fault nothing else: no `pass`
+  line, PUT stays equal to GET, and `/proc/interrupts` shows no storm on the GPU's vector (U11: the replayable leaf now
+  has a buffer behind it and still no CPU ISR). Then `managed_faults`' illegal-address kernels (with and without
+  managed memory; `managed_s1_tests.sh`): each must give rc 700 (cudaErrorIllegalAddress) within milliseconds and the
+  system stays healthy, with
+  3. `R620 faults: pass (entries fetched, batches, replays, spins | error << 32)` with fetched >= 1, error 0 (64 such
+     lines at most per registration);
+  4. `R620 faults: cancelled by VA (instance | aperture << 62, address, client | GPC << 8 | uTLB << 16 | VEID << 32 |
+     MMU engine << 40 | access << 52 | type << 56, PDB)`: the instance (bits 0-61) equal to the instance block of a
+     `channel instance` line of that process, aperture 0 (video memory), the address the kernel touched (page
+     aligned), the VEID the channel's subcontext (U15), the MMU engine 0x40 + VEID, the PDB that VA space's root (the
+     `pushed TLB invalidate of a UVM page directory (PDB, ...)` line names the first VA space's); 32 cancel lines at
+     most per registration;
+  5. GSP-RM then reports the cancelled fault: an Xid 31 / MMU-fault RC on that channel only (U4: record what GSP-RM
+     sends; with `uvm_r620_faults=0` the same kernels also end in rc 700, so compare the two klogs).
+  At each process's last UVM release: `R620 faults: serviced since the registration (passes, entries fetched, cancels
+  global | by VA << 32, replays | prefetch filter toggles << 32 | channels still entered << 48)` with channels still
+  entered 0, then `R620 faults: UNREGISTER_FAULT_BUFFER answered, pages freed (pages, 0 last UVM release | ..., 0, 0)
+  <pages> 0 0 0`; the next CUDA process registers again (lines 1-2 again, GET = PUT). Then kill -9 of a process with a
+  faulting kernel pending, and a module unload with one pending (U14): UNREGISTER answered, a clean unload, the next
+  stock load and its tests pass. Then the regression set (cuda_probe, torch, ctx_churn 48, vram_leak, api_bench
+  `managed_*` within noise of the S2 runs, replay_live) unchanged.
+  - Stop signals: `REGISTER_FAULT_BUFFER failed` (record reason and status: 5 is GSP-RM refusing, U4); `mode 2 does
+    not register the buffer (1 ...)` while UvmCh was Ready; `UNREGISTER_FAULT_BUFFER not confirmed`; `pass ended
+    early`; `the UVM kernel channel stopped taking pushes`; `buffer flush at a channel's release did not complete`;
+    `instance table full`; a `cancelled globally` line for a fault of a CUDA channel whose instance block appears in a
+    `channel instance` line (U15: the packet's instance pointer or aperture differs from `Chan.inst`; every fault is
+    then cancelled globally, still fail-safe but not precise); `pass` lines at idle or a GET/PUT of `ffffffff`; an
+    illegal-address kernel that hangs past ~5 s (the cancel did not take effect: the context keeps replaying; kill it,
+    then check the unload) or that gives anything but rc 700; any RC or Xid on another channel (an innocent context
+    cancelled) or on UvmCh (`R620 UVM channel RC`); an interrupt storm on the GPU's vector; an AMD-Vi IO_PAGE_FAULT
+    near the buffer's DMA addresses; any unload error. Not stop signals by themselves: `prefetch faults (0 filtered,
+    ...)` (record), `channels still entered when their VA space's tree goes` (record).
 
 ## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 accepted on hardware in run 034, default on; Stage 2 S8-S13 accepted on hardware in runs 039-041 with `r620_scrub_ce=2` the default since 2026-12-03; branches `scrub-s1`, `scrub-s1b`, `scrub-s2`, integrated in `night2-int`)
 
