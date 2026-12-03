@@ -1,6 +1,6 @@
 # Rust NVIDIA driver reconstruction: handoff
 
-Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`, the S3 step a offline note on branch `managed-s3a`, corrected on `managed-s3a-fix1`, the S3 step b offline note on branch `managed-s3b`, and the S4a offline note on branch `managed-s4a`) below. The previous handoff, with the full dated history
+Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`, the S3 step a offline note on branch `managed-s3a`, corrected on `managed-s3a-fix1`, the S3 step b offline note on branch `managed-s3b`, the S4a offline note on branch `managed-s4a`, and its fix 1 on `managed-s4a-fix1`) below. The previous handoff, with the full dated history
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
@@ -177,7 +177,9 @@ fields read from the reply `r620_devinfo` already gets. Stock citations are to o
   bases from the device info table's engine data (indices 11 and 14, the first engine of the runlist,
   `kfifoEngineInfoXlate_GM107`). A zero base is never written (the fault goes to the kill work). The kill work
   (`nv_rs_uvm_r620_kill_work`, stock's `kill_channel_q`) takes the RM API node lock and sends
-  `NV2080_CTRL_CMD_GPU_REPORT_NON_REPLAYABLE_FAULT` (ROUTE_TO_PHYSICAL) with the packet; one queued per ChID, 8 at most.
+  `NV2080_CTRL_CMD_GPU_REPORT_NON_REPLAYABLE_FAULT` (ROUTE_TO_PHYSICAL) with the packet; one per channel per table
+  entry's life (keyed by the channel's token and instance block, not the ChID), 8 queued at most, and sent only while
+  the channel is still entered and RM still has it (fix 1 below).
   UNREGISTER_CLIENT_SHADOW_FAULT_BUFFER 0x20800a9e (4 bytes, the type) goes before the replayable UNREGISTER at the
   GPU's last release and at the session's end (stock's `nvGpuOpsDestroyFaultInfo` order, nv_gpu_ops.c:9881-9893;
   `r620_kernel_control` now carries up to 8 bytes of parameters); pages freed only after a 0.
@@ -223,14 +225,20 @@ fields read from the reply `r620_devinfo` already gets. Stock citations are to o
      buffer registered (size, metadata size, pages | capacity << 32, first page DMA address) 220c20 0 1106100000221
      <dma>` (run 052's sizes: 545 pages, 69729 packets) and one `runlist PRI bases for the CHRAM clear (runlist,
      RUNLIST_PRI_BASE, CHRAM_PRI_BASE, RM engine type | ns << 16)` per device-info engine: record them (U8: both bases
-     non-zero for the GR and copy runlists). No `pass` and no `non-replayable` line at idle. Then the regression set
+     non-zero for the GR and copy runlists). No `pass`, no `non-replayable` and no `GSP event 0x80040001` line at idle
+     (fix 1, below, for that line). Then the regression set
      (cuda_probe, torch, ctx_churn 48, vram_leak, `managed_s1_tests.sh`, replay_live) with nothing changed: api_bench
      `managed_alloc_256m` 15000-30000 us, `managed_gpu_touch` / `_retouch` >= 22 GB/s, `managed_cpu_touch` >= 350
      GB/s, `managed_free_256m` within noise of the same run with `uvm_r620_faults=0` (the eager mapping never faults;
      the CPU fault takes `managed_sem` instead of `nv_rs_uvm_lock`); the illegal-address kernels still rc 700 with the
-     S3b `cancelled by VA` line (their address is in no managed block). At each process's last UVM release: the S3b
-     `serviced since the registration` line, `UNREGISTER_CLIENT_SHADOW_FAULT_BUFFER answered, pages freed (pages, 0 last
-     UVM release | ..., popped, serviced | killed << 32) <pages> 0 0 0`, then `UNREGISTER_FAULT_BUFFER answered`.
+     S3b `cancelled by VA` line (their address is in no managed block). At each process's exit, when its RM file closes
+     before its UVM file (likely: libcuda opens `/dev/nvidiactl` before `/dev/nvidia-uvm`; not yet observed): up to 8
+     per registration of `R620 faults: RM freed channels still in the instance table, they leave it; the buffers are
+     flushed before the next channel enters (client, object or ffffffff for the client, channels | GR << 32, since the
+     registration) <client> ffffffff <n | 1 << 32> <total>` (fix 1; not a stop signal). At each process's last UVM
+     release: the S3b `serviced since the registration` line, `UNREGISTER_CLIENT_SHADOW_FAULT_BUFFER answered, pages
+     freed (pages, 0 last UVM release | ..., popped, serviced | killed << 32) <pages> 0 0 0`, then
+     `UNREGISTER_FAULT_BUFFER answered`.
   2. Then `uvm_r620_faults=3 uvm_r620_test_revoke=1`: `managed_faults prefetch_cpu_kernel` (prefetch to the CPU, then
      a kernel on the range) must pass with verified data and give `R620 faults: test revoke, UVM_MIGRATE to the CPU
      cleared the GPU's PTEs (base, length, blocks, serviced blocks | revoked << 24 | not invalidated << 48)` with
@@ -241,9 +249,19 @@ fields read from the reply `r620_devinfo` already gets. Stock citations are to o
      into / out of the range (expected: `R620 faults: non-replayable (1 serviced, cleared | ... | ChID << 8, ...)
      <1 | ChID << 8> ...` and the copy completes with the right data), and prefetch to the CPU then `cuMemsetD32` over
      the range (U6: a `serviced into its managed block` line with an SM client is replayable, a `non-replayable` line
-     with a CE client is the copy engine). Then kill -9 of a process while its kernel faults on revoked memory, and a
-     context destroyed with faults pending (U14): no wedge, no 20 s stall, the next process works; two processes at
-     one VA: a fault of one never maps the other's block (only its own tree's PDB in its `serviced` lines).
+     with a CE client is the copy engine). Each non-replayable fault GSP-RM copies into the client shadow buffer should
+     also give GSP-RM's MMU_FAULT_QUEUED notification, logged on the R620 path as `nvidia_rs 0000:0b:00.0: GSP event
+     0x80040001 a=0x0 b=0x0` (fix 1, below): expected, not a stop signal, with every batch GSP-RM copies (how many per
+     fault is the closed firmware's: compare the count with the `non-replayable (...)` lines and record it; the line is
+     rate-limited). A
+     cuMemcpy into revoked memory that hangs with neither that line nor a `non-replayable` line means GSP-RM does not
+     route CE faults to the queue (U8: stop, record). Then kill -9 of a process while its kernel faults on revoked
+     memory, and a context destroyed with faults pending (U14): no wedge, no 20 s stall, the next process works (and its
+     channels are never RC'd: no `R620 RC` line for the next process's ChIDs, no `fatal non-replayable fault reported to
+     RM` for a channel the killed process no longer has; `non-replayable (3 ignored ...)` ending in 3, `queued
+     non-replayable kills dropped` and `RM freed channels still in the instance table` lines are expected here, fix 1);
+     two processes at one VA: a fault of one never maps the other's block (only its own tree's PDB in its `serviced`
+     lines).
   - Stop signals: `uvm_r620_faults=3 runs as 2` (a prerequisite does not hold; check the parameters);
     `REGISTER_CLIENT_SHADOW_FAULT_BUFFER failed`; `no non-replayable shadow buffer`; a zero RUNLIST_PRI_BASE or
     CHRAM_PRI_BASE for a runlist with GR or copy engines; `non-replayable (4 clear failed, killed ...)` or
@@ -253,9 +271,96 @@ fields read from the reply `r620_devinfo` already gets. Stock citations are to o
     invalidated` non-zero; a `cancelled by VA` line for an address inside a live managed block of that process (the
     block service did not take it); any Xid / RC on a channel whose fault was serviced; wrong data; a test slower than
     about 5 s; a kernel warning or lockdep splat (on a debug kernel); an AMD-Vi IO_PAGE_FAULT; every S3b stop signal.
-    Not stop signals by themselves: `non-replayable (3 ignored ...)` (record: a channel the instance table misses,
-    U15), `non-replayable (2 killed ...)` followed by `fatal non-replayable fault reported to RM` for a fault outside
-    managed memory (record the RC that follows).
+    Also a stop signal (fix 1): `non-replayable (3 ignored ...)` outside a process exit or a context destroy, its last
+    value 1 (unknown instance) or 2 (no subcontext VA space). Once the shadow buffer is registered GSP-RM no longer
+    RCs a CE or PBDMA fault with REPLAYABLE_FAULT_EN (`bRmServiceable`, kern_gmmu_gv100.c:727), so an ignored fault of
+    a live process leaves its channel FAULTED with nobody to clear or RC it: the process hangs. Stop, record the
+    instance (`instance | aperture << 62`) against that process's S3a `channel instance` lines (U15; for a CE channel,
+    whether libcuda registered it with UVM at all), and note before killing the process that the kill exercises the
+    U14 teardown of a faulted channel. A `3 ignored` line ending in 3 (VA space being destroyed) is expected only during
+    a teardown, never otherwise. Not stop signals by themselves: `non-replayable (2 killed ...)` followed by `fatal
+    non-replayable fault reported to RM` for a fault outside managed memory (record the RC that follows: on that
+    process's channel only); `queued non-replayable kills dropped` during a process exit or context destroy.
+
+**S4a fix 1 (branch `managed-s4a-fix1` from `managed-s4a` d71e471a; offline only, nothing of it has run on hardware):**
+the review's four blocking findings on the non-replayable path at teardown. Defaults unchanged (mode 0 runs none of
+it). Mode 2 changes in one way: an RM free of a channel still in the instance table drops it from the table, and the
+replayable flush its release would have done runs at the next UVM_REGISTER_CHANNEL or release instead.
+- A VA space torn down mid-pass: `uvm_managed::service_fault` returns the new `Serviced::Gone` when no active tree that
+  is not detached has the PDB, or when the re-check under `pt_lock` finds it detached or re-rooted
+  (`destroy_gpu_va_space` detaches under `managed_sem` for writing before `tree_destroyed` drops the channels). The
+  non-replayable `service_one` makes it `Ignored(VaSpace(pdb))`: no clear, no kill, as stock's `exit_no_channel`
+  when `uvm_gpu_va_space_get` / `uvm_gpu_va_space_get_user_channel` fail (uvm_gpu_non_replayable_faults.c:754-768,
+  826). Its note is `non-replayable (3 ignored ...)` with last value 3. The replayable servicer cancels it as before.
+- The kill queue (`nv_rs_core::uvm::r620_nonreplay::KillQueue`, 8 entries): each kill carries its channel's identity
+  (the instance table's token `client << 32 | object`, the packet's aperture and instance pointer, the ChID) and is
+  deduplicated on token and instance, not the ChID (ChIDs are per runlist). A kill is queued once per table entry's
+  life (`InstanceTable::killed`, stock's `kill_channel.scheduled`, :583-586); a kill that did not fit (queue full)
+  leaves the entry unmarked. Queued kills are purged whenever an entry leaves: `channel_released`, `tree_destroyed`,
+  an insert that replaces an entry with the same instance block, RM's free. The kill work (`kill_pending`, which holds
+  the RM API node lock from the check to GSP-RM's reply, so no free, release, teardown or registration runs between)
+  sends a packet only when its token is still entered with the same instance and ChID and
+  `ga10x_objects::channel_alive_620` finds RM's channel (client, handle, instance block, ChID). This mirrors stock's
+  `user_channel->gpu_va_space` check (:555) and its retainer (:594). Dropped kills are counted and noted, 16 per
+  registration: `R620 faults: queued non-replayable kills dropped, their channel left the instance table or RM freed
+  it (dropped now, dropped since the registration, 0, 0)`.
+- RM's free (`ga10x_objects::obj_free` of a channel, `client_free` of a client with channels, the RM API node lock
+  held) calls `uvm_r620::rm_freed`: the token's entry, or every token of that client, leaves the table with its kills.
+  This is needed because there is no retainer here: stock's `nvUvmInterfaceRetainChannel` (uvm_user_channel.c:141,
+  released at :891) keeps RM's instance block until UVM has flushed, and a process's RM file can close before its UVM
+  file. The release flush stock does then (uvm_va_space.c:2049-2061) is left owed and runs under the UVM lock before
+  the next channel enters the table, or at the next release. Nothing is pushed from the RM free path, because its
+  caller holds the GPU's layer. Noted 8 per registration: `R620 faults: RM freed channels still in the instance
+  table, they leave it; the buffers are flushed before the next channel enters (client, object or ffffffff for the
+  client, channels | GR << 32, since the registration)`.
+- The non-replayable flush at every channel release, whatever the engine (uvm_va_space.c:2049-2054), and at a VA
+  space teardown that still had entries: `nr_drain_locked` runs `nr_pass` under the service mutex until a pass pops
+  0, at most capacity / 256 + 1 passes. A released channel's packets therefore come back `3 ignored ... 1` (unknown
+  instance) before its instance block can be reused. The GR replayable flush follows, in stock's order.
+- Lock order (`nv_rs_core::uvm::lock_order`, the paths updated and a test added). Channel registration and release,
+  and VA space teardown: RM API -> `nv_rs_uvm_lock` -> fault service -> `managed_sem` (read) -> block -> `pt_lock` ->
+  producer, which is the poller's non-replayable pass under the UVM lock. No writer of `managed_sem` can be waiting
+  then, because each holds `nv_rs_uvm_lock`. RM free: RM API -> fault service, with nothing under it. No RPC is made
+  under the service mutex.
+- MMU_FAULT_QUEUED (a correction to finding 2a). `ga10x_gsp.rs:1363`'s `GSP-RM: MMU fault queued` belongs to the GA10x
+  split-RM transport, a `Ga10xGpu` with `r620` false. The 4090's R620 layer has no `Gsp` (`ga10x::new_r620`), and its
+  RPCs go through the runtime worker (`ga10x.rs:205-216`). Messages GSP-RM sends there are logged by
+  `gsp_bringup::log_r620_incoming` through `nv_rs_gsp_event_log` (gpu_owner.c, `dev_warn_ratelimited`), both
+  during RPC waits and on the worker's idle drains (every 10 ms to 1 s). In 620, MMU_FAULT_QUEUED is a GMCAPI kernel
+  message, MEMORY_MGMT 0x0001: `GMCAPI_ID` (gmcapi_table.h:74) gives 0x40001, FIRE_AND_FORGET (:284-293). CPU-RM's
+  handler `gmcapiMmuFaultQueued` only schedules UVM's ISR (kernel_gsp.c:1277-1290). The expected line is therefore
+  `nvidia_rs 0000:0b:00.0: GSP event 0x80040001 a=0x0 b=0x0`, since a GMCAPI message logs as `0x80000000 | command
+  id`. If the 620.70.06 firmware sends the legacy RM event (rpc_global_enums.h:261) instead, the line is `GSP event
+  0x1005 a=... b=...`. Either line is U8 evidence that GSP-RM queued a CE or PBDMA fault. No code changed for it: the
+  line is a rate-limited warning, and it cannot appear before mode 3 registers the client shadow buffer.
+- Residuals (documented, not fixed). Without a retainer, a pass already running when GSP-RM frees a channel can still
+  wait on that ChID's CHRAM register before `rm_freed` gets the service mutex. A freed channel's register should not
+  show FAULTED, so the result is `NotFaulted`, then a kill that the kill work drops. A channel GSP-RM frees as part of
+  a parent's free through the R620 forwarder (`gsp_client::r620_freed` of a TSG) keeps its kernel-side record
+  (`ga10x_objects::obj_free` releases only the object freed; this predates S4a). Its instance block and ChID then stay
+  allocated on this side, so no other channel can be blamed for its packets. A REPORT for it would only be refused,
+  which is the `REPORT_NON_REPLAYABLE_FAULT not accepted` stop signal: record the free order if it appears.
+- Offline evidence: cargo fmt --check; clippy `-D warnings`; `cargo test --workspace` (1360 library tests, 9 new, and
+  the integration tests, `uvm_lock_guards` and `stock_capture_controls` among them); `make check` (with
+  `NV_RS_OGKM_620`: `r620_nonreplay_vectors.rs matches the stock C oracle`); `make -j8 modules` (gate passed, largest
+  stack 984, no memcpy/memset/memmove); the QEMU guest with and without `--iommu`, both passed (`uvm_managed=0` 138
+  checks, `=1` 145; the guest compiles `uvm_r620` out). The guest kernel has neither lockdep nor KASAN
+  (`CONFIG_PROVE_LOCKING`, `CONFIG_KASAN` unset), so neither ran. One rustc ICE in the first guest build passed on the
+  rerun. New tests: in `r620_nonreplay_tests`, a tree gone mid-pass is ignored, not killed; a channel is killed once per
+  life; a full queue does not mark the channel; kills are keyed by channel, not ChID; a kill for a released channel
+  (release, VA space teardown, client free; purged or not) is never sent; a kill for an instance entered again by
+  another channel, or for a channel RM no longer has, is never sent. In `r620_service_tests`, the table's kill flags
+  and `remove_client`, and the GPU model's destroyed tree answering `Gone`. In `lock_order_tests`, the release and
+  teardown paths drain under the service mutex and RM's free only edits the table. The kernel's `rm_freed`, drains and
+  kill-work checks have no host test (the kernel crate does not build on the host).
+- Hardware: the S4a list above applies as updated, with no new run. api_bench is expected unchanged from S4a. With
+  `uvm_r620_faults=3` and `test_revoke=0`: `managed_alloc_256m` 15000-30000 us, `managed_gpu_touch` / `_retouch` >= 22
+  GB/s, `managed_cpu_touch` >= 350 GB/s, `managed_free_256m` within noise. The fault-free path gains only an empty-queue
+  drain (one header read) per channel registration and release, so ctx_churn should be unchanged within noise. Added
+  stop signals: an `R620 RC` or Xid on a channel of a process that did not fault, after another process was killed or
+  destroyed its context with faults pending; `fatal non-replayable fault reported to RM` naming an instance no
+  `channel instance` line of a live process has; `non-replayable (3 ignored ...)` with last value 1 or 2 outside a
+  teardown (above).
 
 **S2 hardware results (`[R]`, RTX 4090, `night3-int` c09bdf5c = S2 A-C + the new defaults; `PANIC_ON_OOPS=0`; both
 runs `CYCLE_DONE clean`, stock reloaded and its tests passed):**
