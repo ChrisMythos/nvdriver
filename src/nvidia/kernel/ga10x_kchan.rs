@@ -620,18 +620,26 @@ fn token(g: &mut Ga10xGpu, cfg: &KchanConfig) -> Result<(), Fail> {
 /// scrubber's self-test page) in that case only.
 #[inline(never)]
 pub(crate) fn release(g: &mut Ga10xGpu, cfg: &KchanConfig) -> bool {
-    release_with(g, cfg, false)
+    release_with(g, cfg, false, None)
 }
 
 /// What an idle channel's destroy releases (`kchan::release_idle`): as [`release`], and once GSP-RM confirmed the
 /// client's free, the ChID, TSG id and instance block too (stock frees a channel's ChID with it, kernel_channel.c:1353).
 /// The caller has seen every push it gave the channel complete and no RC name it. Returns whether the ids went.
+///
+/// `drain` runs once GSP-RM confirmed the free and before the ids go: GSP-RM sent every event about the channel (an
+/// RC_TRIGGERED naming it) before its answer to that free, and the runtime worker queued them as they came, so `drain`
+/// (the deferred event work's delivery, run now) hands them on while the ids still name this channel. Stock handles
+/// every event GSP-RM queued before an RPC's reply while it polls for that reply (`_kgspRpcRecvPoll` ->
+/// `_kgspRpcDrainOneEvent`, kernel_gsp.c:2062-2093, 3914), so an RC of a channel is handled before the channel's free
+/// returns and its ChID goes with it (kernel_channel.c:1353). The caller holds the RM API node's lock. Only the UVM
+/// channel's destroy releases idle (managed plan S2 step B review); the scrubber's release is unchanged.
 #[inline(never)]
-pub(crate) fn release_idle(g: &mut Ga10xGpu, cfg: &KchanConfig) -> bool {
-    release_with(g, cfg, true)
+pub(crate) fn release_idle(g: &mut Ga10xGpu, cfg: &KchanConfig, drain: fn()) -> bool {
+    release_with(g, cfg, true, Some(drain))
 }
 
-fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool) -> bool {
+fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<fn()>) -> bool {
     let client = cfg.spec.handles.client;
     let b = ch(g, cfg).build;
     let mut freed = false;
@@ -725,6 +733,11 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool) -> bool {
         );
         return false;
     }
+    // what GSP-RM queued about the channel before it confirmed the free, delivered while the ids still name it
+    if let Some(drain) = drain {
+        drain();
+    }
+    let s = ch(g, cfg);
     let (chid, tsg, inst) = (s.chid, s.tsg, s.inst);
     // ChID 0 and TSG id 0 are GSP-RM's, never ours
     if chid != 0 {

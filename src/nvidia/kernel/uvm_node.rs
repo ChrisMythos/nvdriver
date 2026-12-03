@@ -1136,11 +1136,13 @@ impl Backend for KernelUvmBackend {
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable> {
         let minor = unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }.map_or(0, |(m, _)| m);
         // the R620 GPU's first retain builds the UVM kernel channel (`uvm_r620_kchan` >= 1, managed plan S2), as
-        // stock's first `uvm_gpu_retain` makes the GPU's channel manager; counted by minor, as `release_gpu` is
+        // stock's first `uvm_gpu_retain` makes the GPU's channel manager; counted by minor and UVM file, as
+        // `release_gpu` is, in the session it is made in
         #[cfg(not(nv_rs_edu_guest))]
         if crate::ga10x_uvmch::mode() != 0 {
             if let Some(gpu_id) = unsafe { rmapi_node::gpu_id_of_minor(minor) } {
-                crate::ga10x_uvmch::gpu_retained(gpu_id);
+                let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+                crate::ga10x_uvmch::gpu_retained(gpu_id, owner);
             }
         }
         Ok(Ok(GpuProperties::volta(minor, *uuid)))
@@ -1151,7 +1153,8 @@ impl Backend for KernelUvmBackend {
         #[cfg(not(nv_rs_edu_guest))]
         if crate::ga10x_uvmch::mode() != 0 {
             if let Some(gpu_id) = unsafe { rmapi_node::gpu_id_of_minor(_gpu) } {
-                crate::ga10x_uvmch::gpu_released(gpu_id);
+                let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+                crate::ga10x_uvmch::gpu_released(gpu_id, owner);
             }
         }
         Ok(())

@@ -229,6 +229,20 @@ pub(crate) unsafe fn ga10x_facts(gpu_id: u32, base: u64, last: u64, uuid: Option
     }
 }
 
+/// The deferred event work's delivery (`gsp_route::nv_rs_gpu_events_retry`: the non-stall events the IRQ threads
+/// could not post, and the events GSP-RM sent the R620 session), run now by a caller that holds the RM API node's
+/// lock, as that work runs under it. A kernel channel's release runs it between GSP-RM's answer to the channel's
+/// client free and the release of its ChID (`ga10x_kchan::release_idle_draining`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn deliver_events_now() {
+    unsafe {
+        let node = RMAPI_NODE_PTR;
+        if !node.is_null() {
+            crate::gsp_route::nv_rs_gpu_events_retry(node.cast());
+        }
+    }
+}
+
 /// Bytes of a GV100's video memory its BAR1 identity window maps from VRAM 0 (bar1_bringup's first 2 GiB - 2 MiB,
 /// or what `extend_bar1_identity_map` extended it to); 0 without a window.
 #[cfg(not(nv_rs_edu_guest))]

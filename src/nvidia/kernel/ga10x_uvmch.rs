@@ -43,7 +43,7 @@
 //! unknowns it answers (U7, U9, U10) are listed in HANDOFF.md section 0-managed.
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicPtr, AtomicU64, Ordering};
 
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, EINVAL, EIO, ENOMEM, ETIMEDOUT};
@@ -131,8 +131,14 @@ pub(crate) struct UvmCh {
     /// clears it. Without it every later CUDA process would pay the 4 s first-push timeout under the RM API node lock
     /// and keep another ChID, TSG id and instance block (step B review, blocking finding).
     pub userd_vid_only: bool,
-    /// The UVM registrations of the R620 GPU that hold it (`uvm_gpu_retain` / `uvm_gpu_release`'s count).
+    /// The UVM registrations of the R620 GPU that hold it (`uvm_gpu_retain` / `uvm_gpu_release`'s count), each
+    /// counted only in the session it was made in ([`REGS`]).
     pub users: u32,
+    /// This layer's session tag (0 until its first UVM registration; `SESSION_TAGS`): the session a registration
+    /// counted in ([`gpu_released`] decrements `users` only for one of this session).
+    pub session: u64,
+    /// The full registration table was noted in this session.
+    pub regs_full_noted: bool,
     /// Its kernel copy-engine channel (`ga10x_kchan`): what GSP-RM may hold of it, CE, ChID, instance block, TSG id,
     /// token, VA space, USERD and the channel buffer (pushbuffer, GPFIFO, tracking semaphore, system-memory USERD).
     pub ch: KernelCeChannel,
@@ -269,6 +275,32 @@ pub(crate) fn mode() -> u32 {
     uc::kchan_mode(unsafe { nv_rs_uvm_r620_kchan() })
 }
 
+/// The channel that takes pushes from a caller without the RM API node's lock (plan step C: the managed path's
+/// invalidates under `mmap_lock` and `nv_rs_uvm_lock` only, [`tlb_invalidate`]): the layer whose channel is Ready, and
+/// that build's number. Both change only under the producer mutex, with every change of `state` to or from Ready
+/// ([`set_state`]). The layer, its write-combined BAR1 mapping and the channel buffer go only after
+/// `gsp_client::r620_unpublish` ran [`session_end`], which leaves Ready under the producer: so a holder of the producer
+/// that finds the channel here has a live layer and a Ready channel until it drops the producer. Without the node lock
+/// nothing else proves the layer alive (`gsp_client::r620_get` only reads the published pointer).
+static LIVE: AtomicPtr<Ga10xGpu> = AtomicPtr::new(ptr::null_mut());
+static LIVE_BUILD: AtomicU64 = AtomicU64::new(0);
+
+/// The channel's state becomes `s`; the caller holds the producer mutex. [`LIVE`] follows: published when it becomes
+/// Ready (a new build number), withdrawn when it leaves Ready.
+fn set_state(g: &mut Ga10xGpu, s: ChState) {
+    g.uvmch.state = s;
+    let me: *mut Ga10xGpu = g;
+    if s == ChState::Ready {
+        LIVE_BUILD.store(
+            LIVE_BUILD.load(Ordering::Relaxed).wrapping_add(1),
+            Ordering::Release,
+        );
+        LIVE.store(me, Ordering::Release);
+    } else if LIVE.load(Ordering::Acquire) == me {
+        LIVE.store(ptr::null_mut(), Ordering::Release);
+    }
+}
+
 /// The ring producer, held for one push or one progress update (never across a sleep, an RPC or a worker request).
 struct Producer;
 
@@ -327,9 +359,9 @@ fn poll(g: &mut Ga10xGpu) -> Option<u64> {
     None
 }
 
-/// Invalid for the rest of the session (the caller has the producer mutex or the RM API node's lock).
+/// Invalid for the rest of the session; the caller holds the producer mutex ([`set_state`]).
 fn invalid(g: &mut Ga10xGpu) {
-    g.uvmch.state = ChState::Invalid;
+    set_state(g, ChState::Invalid);
     g.uvmch.failed = true;
 }
 
@@ -372,8 +404,8 @@ pub(crate) fn begin_push(g: &mut Ga10xGpu) -> Result<Pushing, i32> {
 /// (`uvm_channel_tracking_semaphore_release`, :1053-1063) and its payload `++queued_value`, the GPFIFO entry
 /// (`set_gpfifo_entry`, SYNC PROCEED, :1006), `mb()` (:1008-1012), and [`write_gpu_put`]. Returns the push's tracking
 /// payload; wait for it with [`wait`]. EINVAL: the end could not be encoded (nothing committed, the channel stays as it
-/// was). Any error once the GPFIFO entry is committed leaves the channel Invalid (EIO, or the register access's errno):
-/// the entry may or may not reach the GPU.
+/// was). Any error once the GPFIFO entry is committed leaves the channel Invalid and is EIO: the entry may or may not
+/// reach the GPU.
 pub(crate) fn end_push(g: &mut Ga10xGpu, pushing: Pushing) -> Result<u64, i32> {
     let Pushing {
         mut push,
@@ -433,7 +465,9 @@ fn push_errno(e: PushError) -> i32 {
 ///    `NVC361_NOTIFY_CHANNEL_PENDING` (the VF window kernel channels ring, `ce_utils::doorbell_register`), a lock-free
 ///    BAR0 write.
 ///
-/// A failed register access leaves the channel Invalid (the push may or may not have started).
+/// A failed register access leaves the channel Invalid (the push may or may not have started) and is EIO, its own
+/// errno in the klog line: the GPFIFO entry is committed, so no caller may read the error as "nothing submitted"
+/// (EINVAL, step B review).
 fn write_gpu_put(g: &mut Ga10xGpu, put: u32) -> Result<(), i32> {
     let pci = g.pci;
     // the entry is committed: no doorbell register (not reachable with the constant usermode base) is a failure of
@@ -498,8 +532,9 @@ fn write_gpu_put(g: &mut Ga10xGpu, put: u32) -> Result<(), i32> {
             0,
         );
         invalid(g);
+        return Err(EIO);
     }
-    r
+    Ok(())
 }
 
 /// `uvm_push_wait` for `payload` (the tracking semaphore reaching it): polls without sleeping for `spin_us`
@@ -555,17 +590,75 @@ fn push_wait(
     wait(g, payload, uc::WAIT_SPIN_US)
 }
 
-/// The UVM node retained the R620 GPU `gpu_id` (`KernelUvmBackend::retain_gpu`, UVM_REGISTER_GPU; the RM API node's
-/// lock and the UVM lock held). The first retain with `uvm_r620_kchan` >= 1 builds and self-tests the channel, as
-/// stock's first `uvm_gpu_retain` makes the GPU's channel manager; a channel that failed in this session is not built
-/// again.
+/// One UVM registration of the R620 GPU counted towards the channel's users: its UVM file (`owner`, 0 a free slot) and
+/// GPU, the session it counted in (`UvmCh::session`) and when it was made (`seq`, so a release takes the file's latest).
+#[derive(Clone, Copy)]
+struct Registration {
+    owner: usize,
+    gpu_id: u32,
+    session: u64,
+    seq: u64,
+}
+
+/// How many registrations are counted at once. A registration past them is not counted (noted once per session): the
+/// channel then goes with the last counted one, and callers fall back to the worker's invalidates.
+const REGISTRATIONS: usize = 256;
+
+/// The counted registrations ([`Registration`]), used only under `nv_rs_uvm_lock` (every retain and release holds it).
+/// Outside the per-session layer, so a registration made before a session restart is recognized at its release and
+/// does not decrement the new session's count (step B review).
+static mut REGS: [Registration; REGISTRATIONS] = [Registration {
+    owner: 0,
+    gpu_id: 0,
+    session: 0,
+    seq: 0,
+}; REGISTRATIONS];
+static REG_SEQ: AtomicU64 = AtomicU64::new(0);
+/// The last session tag handed to a layer ([`UvmCh::session`]); 0 is none.
+static SESSION_TAGS: AtomicU64 = AtomicU64::new(0);
+
+fn regs() -> &'static mut [Registration; REGISTRATIONS] {
+    // only under nv_rs_uvm_lock ([`REGS`])
+    unsafe { &mut *ptr::addr_of_mut!(REGS) }
+}
+
+/// The UVM node retained the R620 GPU `gpu_id` for the UVM file `owner` (`KernelUvmBackend::retain_gpu`,
+/// UVM_REGISTER_GPU; the RM API node's lock and the UVM lock held). The registration is counted in this session; the
+/// first one with `uvm_r620_kchan` >= 1 builds and self-tests the channel, as stock's first `uvm_gpu_retain` makes the
+/// GPU's channel manager; a channel that failed in this session is not built again.
 #[inline(never)]
-pub(crate) fn gpu_retained(gpu_id: u32) {
-    if mode() == 0 {
+pub(crate) fn gpu_retained(gpu_id: u32, owner: usize) {
+    if mode() == 0 || owner == 0 {
         return;
     }
     let Some(g) = crate::gsp_client::r620_get(gpu_id) else {
         return;
+    };
+    if g.uvmch.session == 0 {
+        g.uvmch.session = SESSION_TAGS.load(Ordering::Relaxed).wrapping_add(1).max(1);
+        SESSION_TAGS.store(g.uvmch.session, Ordering::Relaxed);
+    }
+    let Some(slot) = regs().iter_mut().find(|r| r.owner == 0) else {
+        if !g.uvmch.regs_full_noted {
+            g.uvmch.regs_full_noted = true;
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 UVM channel: registration table full, this registration is not counted (users, slots)\0",
+                u64::from(g.uvmch.users),
+                REGISTRATIONS as u64,
+                0,
+                0,
+            );
+        }
+        return;
+    };
+    let seq = REG_SEQ.load(Ordering::Relaxed).wrapping_add(1);
+    REG_SEQ.store(seq, Ordering::Relaxed);
+    *slot = Registration {
+        owner,
+        gpu_id,
+        session: g.uvmch.session,
+        seq,
     };
     g.uvmch.users = g.uvmch.users.saturating_add(1);
     if g.uvmch.users == 1 && g.uvmch.state == ChState::Off && !g.uvmch.failed {
@@ -573,17 +666,40 @@ pub(crate) fn gpu_retained(gpu_id: u32) {
     }
 }
 
-/// The UVM node released the R620 GPU `gpu_id` (`release_gpu`: UVM_UNREGISTER_GPU, a failed registration, a file's
-/// release; the RM API node's lock and the UVM lock held). The last release destroys the channel ([`destroy`]), as
-/// stock's last `uvm_gpu_release` destroys the GPU's channel manager.
+/// The UVM node released the R620 GPU `gpu_id` for the UVM file `owner` (`release_gpu`: UVM_UNREGISTER_GPU, a failed
+/// registration, a file's release; the RM API node's lock and the UVM lock held). The file's latest counted
+/// registration goes; it lowers the count only in the session it was counted in (`uvm_channel::registration_counts`),
+/// and the last one destroys the channel ([`destroy`]), as stock's last `uvm_gpu_release` destroys the GPU's channel
+/// manager.
 #[inline(never)]
-pub(crate) fn gpu_released(gpu_id: u32) {
-    if mode() == 0 {
+pub(crate) fn gpu_released(gpu_id: u32, owner: usize) {
+    if mode() == 0 || owner == 0 {
         return;
     }
+    let Some(reg) = regs()
+        .iter_mut()
+        .filter(|r| r.owner == owner && r.gpu_id == gpu_id)
+        .max_by_key(|r| r.seq)
+    else {
+        // never counted (no layer at its retain, or the table was full)
+        return;
+    };
+    let session = reg.session;
+    reg.owner = 0;
     let Some(g) = crate::gsp_client::r620_get(gpu_id) else {
         return;
     };
+    if !uc::registration_counts(session, g.uvmch.session) {
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 UVM channel: release of a registration from an earlier session, not counted (its session, this session, users)\0",
+            session,
+            g.uvmch.session,
+            u64::from(g.uvmch.users),
+            0,
+        );
+        return;
+    }
     if g.uvmch.users == 0 {
         return;
     }
@@ -679,7 +795,10 @@ fn build_once(g: &mut Ga10xGpu, sysmem: bool) -> Built {
         fail(g, f, false);
         return Built::Failed;
     }
-    g.uvmch.state = ChState::Ready;
+    {
+        let _p = Producer::lock();
+        set_state(g, ChState::Ready);
+    }
     let u = &g.uvmch;
     ga10x_gsp::note(
         g.pci,
@@ -713,10 +832,13 @@ fn build_once(g: &mut Ga10xGpu, sysmem: bool) -> Built {
 }
 
 /// A fresh channel's state (a clean destroy, or before the second build): everything but the session's failure flag,
-/// its USERD placement decision (`userd_vid_only`), the registration count and the quarantine.
+/// its USERD placement decision (`userd_vid_only`), the registration count and session tag, and the quarantine.
 fn reset(g: &mut Ga10xGpu) {
+    {
+        let _p = Producer::lock();
+        set_state(g, ChState::Off);
+    }
     let u = &mut g.uvmch;
-    u.state = ChState::Off;
     u.ring.restart();
     u.ch.build = Default::default();
     u.ch.held = false;
@@ -1251,10 +1373,11 @@ fn scatter_test(g: &mut Ga10xGpu, vram: u64) -> Result<(u32, u64, u64, u64), Fai
 
 /// A GPU VA space of the R620 GPU got its page directory (`KernelUvmBackend::set_page_directory`, UVM_REGISTER_GPU_VASPACE;
 /// the RM API node's lock and the UVM lock held): the first one after a build gets one pushed MEM_OP TLB invalidate of
-/// its PDB (`uvm_hal_ampere_host_tlb_invalidate_all`, uvm_ampere_host.c:209-267: all levels, depth 0 as uvm_mmu.c:1225,
-/// a SYS membar, the PDB in coherent system memory), waited for, its round trip noted (unknown U7: a C7B5 channel's
-/// MEM_OP on a page directory it does not own). A failure makes the channel Invalid; the UVM path keeps its own
-/// invalidates either way.
+/// its PDB (`uvm_hal_ampere_host_tlb_invalidate_all`, uvm_ampere_host.c:209-267: all levels, the depth 0 that
+/// uvm_mmu.c:1225 passes, which itself passes no membar; here a SYS membar, a stock HAL input as a revocation's,
+/// uvm_hal.c:780-795, the PDB in coherent system memory), waited for, its round trip noted (unknown U7: a C7B5
+/// channel's MEM_OP on a page directory it does not own). A failure makes the channel Invalid; with
+/// `uvm_r620_kchan=2` the managed path's invalidates then go to the runtime worker again (plan step C).
 #[inline(never)]
 pub(crate) fn vaspace_registered(gpu_id: u32, pdb: u64) {
     if mode() == 0 || pdb == 0 {
@@ -1330,10 +1453,12 @@ fn destroy(g: &mut Ga10xGpu) {
     }
     {
         let _p = Producer::lock();
-        g.uvmch.state = ChState::Off;
+        set_state(g, ChState::Off);
     }
     free_test(g);
-    let ids = kc::release_idle(g, &UVM_KCHAN);
+    // the events GSP-RM queued before it answered the client free (an RC naming this channel among them) are delivered
+    // while the ChID and instance block still name it, before they go (step B review: a late RC for a freed ChID)
+    let ids = kc::release_idle(g, &UVM_KCHAN, crate::rmapi_node::deliver_events_now);
     if g.uvmch.ch.held {
         // GSP-RM did not confirm the free: its memory stays (`release_idle`'s note), and it is not built again
         g.uvmch.failed = true;
@@ -1382,7 +1507,8 @@ pub(crate) fn session_end(g: &mut Ga10xGpu) {
     }
     let _p = Producer::lock();
     if g.uvmch.state == ChState::Ready {
-        g.uvmch.state = ChState::Off;
+        // withdrawn from [`LIVE`] here, under the producer: no caller without the node lock reaches the layer after
+        set_state(g, ChState::Off);
         if !g.uvmch.ring.idle() {
             ga10x_gsp::error(
                 g.pci,
@@ -1486,7 +1612,8 @@ pub(crate) fn end(g: &mut Ga10xGpu, gsp_stopped: bool) {
         );
     }
     g.uvmch.ch.pb_forget();
-    g.uvmch.state = ChState::Off;
+    let _p = Producer::lock();
+    set_state(g, ChState::Off);
 }
 
 /// GSP-RM reported an RC (`RC_TRIGGERED` of the PF): whether it names the UVM channel (`RcTriggered::names`, by ChID
