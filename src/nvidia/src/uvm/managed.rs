@@ -467,3 +467,225 @@ pub fn select_processor_residency(q: &ResidencyQuery<'_>) -> (ProcessorId, bool)
     }
     (q.processor, false)
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Block-level GPU PTE operations (plan stage S1). A 2 MiB window of a GPU page tree is one PDE0 slot: either empty,
+// a 2 MiB PTE (the low half of the dual entry), or a 4 KiB page table (the high half). Stock keeps the same three
+// states per block and GPU (`pte_is_2m`, `page_table_range_4k`, uvm_va_block.c:6348-6800). Every managed writer goes
+// through `map_window` / `unmap_window`, so a 4 KiB write never lands under a valid 2 MiB PTE (hazard H1) and an
+// unmap never leaves a 2 MiB PTE behind (hazard H2).
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The PDE0 slot of a 2 MiB window in one GPU page tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotState {
+    /// Neither a 2 MiB PTE nor an attached 4 KiB table.
+    Empty,
+    /// A valid 2 MiB PTE (`pte_is_2m`), its value.
+    Pte2M(u64),
+    /// A 4 KiB page table is attached.
+    Table,
+}
+
+/// A page table could not be allocated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoMemory;
+
+/// The PDE0 slots of one GPU page tree, as the block operations need them. Windows are 2 MiB-aligned VAs; pages are
+/// window-relative (VA bits 20:12).
+pub trait WindowTables {
+    fn slot(&self, window: u64) -> SlotState;
+    /// Writes the valid 2 MiB PTE `pte` into the slot, allocating the directories above PDE0 as needed. The slot is
+    /// `Empty` or `Pte2M` (a `Table` slot is merged first: [`merge_prepare`]).
+    fn set_2m(&mut self, window: u64, pte: u64) -> Result<(), NoMemory>;
+    /// Makes the slot `Empty`: clears a 2 MiB PTE, or detaches the 4 KiB table (kept by the tree for reuse until the
+    /// tree goes).
+    fn clear_slot(&mut self, window: u64);
+    /// Attaches a 4 KiB table whose 512 entries are `fill(page)`, written before the PDE switches to it; then the slot
+    /// is `Table`. From `Pte2M` the small PDE is written while the 2 MiB PTE still decides the walk, then the 2 MiB
+    /// PTE is cleared, so every VA keeps a translation throughout (`block_gpu_split_2m` writes the lower level first
+    /// because "the GPU MMU can't fetch entries from the lower levels" while the 2 MiB entry is a PTE,
+    /// uvm_va_block.c:6763-6765).
+    fn attach_table(&mut self, window: u64, fill: &dyn Fn(usize) -> u64) -> Result<(), NoMemory>;
+    /// Entry `page` of the attached 4 KiB table (0 when there is none).
+    fn read_4k(&self, window: u64, page: usize) -> u64;
+    /// Writes entry `page` of the attached 4 KiB table; nothing when there is none.
+    fn write_4k(&mut self, window: u64, page: usize, pte: u64);
+}
+
+/// What [`map_window`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapResult {
+    /// One 2 MiB PTE maps the window (newly written or already there).
+    Mapped2M,
+    /// 4 KiB PTEs map the requested pages.
+    Mapped4K,
+    /// A 2 MiB PTE was wanted but the slot holds an attached 4 KiB table without live entries: the caller clears it
+    /// ([`merge_prepare`]), invalidates the tree, then maps again (`block_gpu_pte_merge_2m`,
+    /// uvm_va_block.c:6478-6520: "We can't directly transition the entry from a valid PDE to a valid 2M PTE",
+    /// :6493-6496).
+    NeedsMerge,
+}
+
+/// What [`unmap_window`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnmapResult {
+    /// Exactly the requested pages lost their translation.
+    Unmapped,
+    /// Splitting a 2 MiB PTE needed a page table that could not be allocated: the whole window was cleared instead,
+    /// so no translation to the unmapped pages survives; the other pages of the window lost theirs too.
+    OverUnmapped,
+}
+
+/// Whether the attached 4 KiB table of the window holds any valid entry.
+pub fn table_has_live_entries(t: &impl WindowTables, window: u64) -> bool {
+    (0..PAGES_PER_BLOCK).any(|p| t.read_4k(window, p) & super::mmu_v2::PTE_VALID_TRUE != 0)
+}
+
+/// Splits a valid 2 MiB PTE into an attached 4 KiB table of equivalent entries (`block_gpu_split_2m`); a no-op for
+/// any other slot state.
+pub fn split_2m(t: &mut impl WindowTables, window: u64) -> Result<(), NoMemory> {
+    if let SlotState::Pte2M(pte) = t.slot(window) {
+        t.attach_table(window, &|page| super::mmu_v2::split_2m_pte(pte, page))?;
+    }
+    Ok(())
+}
+
+/// Maps the pages of `mask` in `window`. `pte_2m`: the 2 MiB PTE to use when `mask` is the whole window and the
+/// backing is one 2 MiB-aligned contiguous chunk (`block_gpu_compute_new_pte_state`, uvm_va_block.c:7366-7405);
+/// otherwise the pages get `pte_4k(page)`. A 4 KiB write under a 2 MiB PTE splits it first (H1).
+pub fn map_window(
+    t: &mut impl WindowTables,
+    window: u64,
+    mask: &PageMask,
+    pte_2m: Option<u64>,
+    pte_4k: &dyn Fn(usize) -> u64,
+) -> Result<MapResult, NoMemory> {
+    let state = t.slot(window);
+    if let Some(pte) = pte_2m.filter(|_| mask.is_full()) {
+        match state {
+            SlotState::Pte2M(cur) if cur == pte => return Ok(MapResult::Mapped2M),
+            SlotState::Empty | SlotState::Pte2M(_) => {
+                t.set_2m(window, pte)?;
+                return Ok(MapResult::Mapped2M);
+            }
+            SlotState::Table if !table_has_live_entries(t, window) => {
+                return Ok(MapResult::NeedsMerge)
+            }
+            // live 4 KiB entries under the slot: keep the table and write 4 KiB PTEs (the HasSubtable fallback)
+            SlotState::Table => {}
+        }
+    }
+    match state {
+        SlotState::Pte2M(_) => split_2m(t, window)?,
+        SlotState::Empty => t.attach_table(window, &|_| 0)?,
+        SlotState::Table => {}
+    }
+    for page in 0..PAGES_PER_BLOCK {
+        if mask.test(page) {
+            t.write_4k(window, page, pte_4k(page));
+        }
+    }
+    Ok(MapResult::Mapped4K)
+}
+
+/// The first half of a merge: clears a `Table` slot whose entries are all invalid. The caller invalidates the tree
+/// before it maps the window again.
+pub fn merge_prepare(t: &mut impl WindowTables, window: u64) {
+    if t.slot(window) == SlotState::Table && !table_has_live_entries(t, window) {
+        t.clear_slot(window);
+    }
+}
+
+/// Removes the translations of the pages of `mask` in `window`; the other pages keep theirs (a 2 MiB PTE is split
+/// first, H2). The caller invalidates before anything the pages reached is freed.
+pub fn unmap_window(t: &mut impl WindowTables, window: u64, mask: &PageMask) -> UnmapResult {
+    match t.slot(window) {
+        SlotState::Empty => UnmapResult::Unmapped,
+        SlotState::Pte2M(_) if mask.is_full() => {
+            t.clear_slot(window);
+            UnmapResult::Unmapped
+        }
+        SlotState::Pte2M(_) => {
+            if split_2m(t, window).is_err() {
+                t.clear_slot(window);
+                return UnmapResult::OverUnmapped;
+            }
+            clear_4k(t, window, mask);
+            UnmapResult::Unmapped
+        }
+        SlotState::Table => {
+            clear_4k(t, window, mask);
+            UnmapResult::Unmapped
+        }
+    }
+}
+
+fn clear_4k(t: &mut impl WindowTables, window: u64, mask: &PageMask) {
+    for page in 0..PAGES_PER_BLOCK {
+        if mask.test(page) {
+            t.write_4k(window, page, 0);
+        }
+    }
+}
+
+/// The PTE the GPU MMU uses for `page` of `window`: the 2 MiB PTE advanced to the page, or the 4 KiB entry; `None`
+/// when it is invalid.
+pub fn translation(t: &impl WindowTables, window: u64, page: usize) -> Option<u64> {
+    let pte = match t.slot(window) {
+        SlotState::Empty => return None,
+        SlotState::Pte2M(pte) => super::mmu_v2::split_2m_pte(pte, page),
+        SlotState::Table => t.read_4k(window, page),
+    };
+    (pte & super::mmu_v2::PTE_VALID_TRUE != 0).then_some(pte)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Managed range bookkeeping (S1): which pages of a range are still mapped by a VMA, and when a block's backing may
+// go. A range is the extent of one mmap; VMA closes clip it (stock destroys the va_ranges of the closed VMA,
+// uvm_destroy_vma_managed, uvm.c:285-309); a block's backing goes once none of its pages is live and the
+// invalidate that removed its GPU mappings is Done.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// What became of the invalidate after an unmap, worst last (the kernel's `TlbFlush`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FlushOutcome {
+    Done,
+    /// Runs later (the RM API lock was busy); what the unmap released waits for it.
+    Deferred,
+    /// Failed: a GPU TLB may still translate to what the unmap released, which must never be freed.
+    Failed,
+}
+
+/// What may happen to a block's backing after its last live page went and its GPU mappings were removed with
+/// invalidate outcome `flush` (invariant I4: nothing is freed while a GPU could still reach it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackingFate {
+    Free,
+    /// Kept in the range until a later invalidate is Done.
+    Wait,
+    /// Never freed (a leak, not a reuse).
+    Leak,
+}
+
+pub const fn backing_fate(flush: FlushOutcome) -> BackingFate {
+    match flush {
+        FlushOutcome::Done => BackingFate::Free,
+        FlushOutcome::Deferred => BackingFate::Wait,
+        FlushOutcome::Failed => BackingFate::Leak,
+    }
+}
+
+/// The live (still VMA-mapped) pages of `block` inside `[start, end)`, window-relative: what a close of that span
+/// removes.
+pub fn closing_mask(block: &Block, live: &PageMask, start: u64, end: u64) -> PageMask {
+    if end <= start {
+        return PageMask::empty();
+    }
+    let Some(region) = block.region_from_start_end(start, end - 1) else {
+        return PageMask::empty();
+    };
+    let first = block.window_page(usize::from(region.first));
+    let span = PageMask::of_region(BlockRegion::new(first, first + region.num_pages()));
+    span.and(live)
+}

@@ -277,3 +277,477 @@ fn residency_preferred_elsewhere_and_remote_cpu_fault() {
     q.remote_mm = false;
     assert_eq!(select_processor_residency(&q), (CPU, false));
 }
+
+// ---- block-level PTE operations (S1) ----
+
+use super::mmu_v2;
+use super::va_space::Protection;
+extern crate std;
+use std::collections::BTreeMap;
+use std::{vec, vec::Vec};
+
+/// A model of the PDE0 slots of one GPU page tree: the low half (a 2 MiB PTE or 0), the attached 4 KiB table, and
+/// tables a merge detached (reused by the next attach, as the kernel tree keeps them). It records every 4 KiB write
+/// made while the slot's 2 MiB PTE is valid (H1), and checks that an attach from a 2 MiB PTE never changes any
+/// page's translation between its two steps.
+#[derive(Default)]
+struct FakeTree {
+    low: BTreeMap<u64, u64>,
+    table: BTreeMap<u64, usize>,
+    detached: BTreeMap<u64, usize>,
+    tables: Vec<[u64; PAGES_PER_BLOCK]>,
+    /// attaches that may still allocate a new table; `None`: unlimited
+    budget: Option<usize>,
+    writes_under_2m: usize,
+}
+
+impl FakeTree {
+    fn effective(&self, window: u64, page: usize) -> Option<u64> {
+        let low = self.low.get(&window).copied().unwrap_or(0);
+        let pte = if low & mmu_v2::PTE_VALID_TRUE != 0 {
+            mmu_v2::split_2m_pte(low, page)
+        } else if let Some(&t) = self.table.get(&window) {
+            self.tables[t][page]
+        } else {
+            return None;
+        };
+        (pte & mmu_v2::PTE_VALID_TRUE != 0).then_some(pte)
+    }
+    fn snapshot(&self, window: u64) -> Vec<Option<u64>> {
+        (0..PAGES_PER_BLOCK)
+            .map(|p| self.effective(window, p))
+            .collect()
+    }
+}
+
+impl WindowTables for FakeTree {
+    fn slot(&self, window: u64) -> SlotState {
+        let low = self.low.get(&window).copied().unwrap_or(0);
+        if low & mmu_v2::PTE_VALID_TRUE != 0 {
+            SlotState::Pte2M(low)
+        } else if self.table.contains_key(&window) {
+            SlotState::Table
+        } else {
+            SlotState::Empty
+        }
+    }
+    fn set_2m(&mut self, window: u64, pte: u64) -> Result<(), NoMemory> {
+        assert!(
+            !self.table.contains_key(&window),
+            "a 2 MiB PTE written over an attached table"
+        );
+        self.low.insert(window, pte);
+        Ok(())
+    }
+    fn clear_slot(&mut self, window: u64) {
+        self.low.remove(&window);
+        if let Some(t) = self.table.remove(&window) {
+            self.detached.insert(window, t);
+        }
+    }
+    fn attach_table(&mut self, window: u64, fill: &dyn Fn(usize) -> u64) -> Result<(), NoMemory> {
+        assert!(!self.table.contains_key(&window));
+        let before = self.snapshot(window);
+        let t = match self.detached.remove(&window) {
+            Some(t) => t,
+            None => {
+                if let Some(b) = self.budget.as_mut() {
+                    if *b == 0 {
+                        return Err(NoMemory);
+                    }
+                    *b -= 1;
+                }
+                self.tables.push([0; PAGES_PER_BLOCK]);
+                self.tables.len() - 1
+            }
+        };
+        for (p, e) in self.tables[t].iter_mut().enumerate() {
+            *e = fill(p);
+        }
+        // step 1: the small PDE goes in while the 2 MiB PTE (if any) still decides the walk
+        self.table.insert(window, t);
+        let was_2m = self
+            .low
+            .get(&window)
+            .is_some_and(|l| l & mmu_v2::PTE_VALID_TRUE != 0);
+        if was_2m {
+            assert_eq!(
+                self.snapshot(window),
+                before,
+                "translations changed while splitting"
+            );
+        }
+        // step 2: the 2 MiB PTE goes
+        self.low.remove(&window);
+        if was_2m {
+            assert_eq!(
+                self.snapshot(window),
+                before,
+                "a split changed a translation"
+            );
+        }
+        Ok(())
+    }
+    fn read_4k(&self, window: u64, page: usize) -> u64 {
+        self.table.get(&window).map_or(0, |&t| self.tables[t][page])
+    }
+    fn write_4k(&mut self, window: u64, page: usize, pte: u64) {
+        if matches!(self.slot(window), SlotState::Pte2M(_)) {
+            self.writes_under_2m += 1;
+        }
+        if let Some(&t) = self.table.get(&window) {
+            self.tables[t][page] = pte;
+        }
+    }
+}
+
+const WIN: u64 = 0x7f00_0020_0000;
+
+fn sys_pte(phys: u64) -> u64 {
+    mmu_v2::make_pte_4k_kind(
+        phys,
+        false,
+        Protection::ReadWriteAtomic,
+        false,
+        mmu_v2::PTE_KIND_PITCH,
+    )
+}
+
+fn pte_2m() -> u64 {
+    sys_pte(0x3_0000_0000)
+}
+
+fn pte_4k(page: usize) -> u64 {
+    sys_pte(0x5_0000_0000 + page as u64 * 0x1000 * 3)
+}
+
+fn full() -> PageMask {
+    PageMask::of_region(BlockRegion::new(0, PAGES_PER_BLOCK))
+}
+
+#[test]
+fn split_2m_pte_matches_a_4k_pte_of_the_same_page() {
+    // the 2 MiB PTE advanced to page p is exactly make_pte of the page's address, for every aperture and kind
+    for &(phys, video, kind) in &[
+        (0x3_0000_0000u64, false, mmu_v2::PTE_KIND_PITCH),
+        (0x7fe0_0000, true, 0x06),
+        (0x1_2000_0000, true, mmu_v2::PTE_KIND_GENERIC_16BX2),
+    ] {
+        let big = mmu_v2::make_pte_4k_kind(phys, video, Protection::ReadWrite, video, kind);
+        for p in [0usize, 1, 255, 511] {
+            let small = mmu_v2::make_pte_4k_kind(
+                phys + p as u64 * 0x1000,
+                video,
+                Protection::ReadWrite,
+                video,
+                kind,
+            );
+            assert_eq!(mmu_v2::split_2m_pte(big, p), small);
+        }
+    }
+}
+
+#[test]
+fn map_window_chooses_2m_only_for_a_full_window() {
+    let mut t = FakeTree::default();
+    assert_eq!(
+        map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k),
+        Ok(MapResult::Mapped2M)
+    );
+    assert_eq!(t.slot(WIN), SlotState::Pte2M(pte_2m()));
+    assert_eq!(
+        translation(&t, WIN, 7),
+        Some(mmu_v2::split_2m_pte(pte_2m(), 7))
+    );
+    // mapping it again is a no-op
+    assert_eq!(
+        map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k),
+        Ok(MapResult::Mapped2M)
+    );
+    assert!(t.tables.is_empty());
+
+    // a partial window never gets a 2 MiB PTE, whatever the backing
+    let mut t = FakeTree::default();
+    let mask = PageMask::of_region(BlockRegion::new(10, 20));
+    assert_eq!(
+        map_window(&mut t, WIN, &mask, Some(pte_2m()), &pte_4k),
+        Ok(MapResult::Mapped4K)
+    );
+    for p in 0..PAGES_PER_BLOCK {
+        assert_eq!(translation(&t, WIN, p), mask.test(p).then(|| pte_4k(p)));
+    }
+    // no 2 MiB backing: 4 KiB PTEs over the full window
+    let mut t = FakeTree::default();
+    assert_eq!(
+        map_window(&mut t, WIN, &full(), None, &pte_4k),
+        Ok(MapResult::Mapped4K)
+    );
+    assert_eq!(translation(&t, WIN, 511), Some(pte_4k(511)));
+}
+
+#[test]
+fn a_4k_write_under_a_2m_pte_splits_it_first_h1() {
+    let mut t = FakeTree::default();
+    map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k).unwrap();
+    // remap 3 pages with other PTEs: the 509 others keep the 2 MiB-equivalent translation (H1: before, the 4 KiB
+    // table write zeroed the 2 MiB PTE and unmapped them)
+    let mask = PageMask::of_region(BlockRegion::new(100, 103));
+    assert_eq!(
+        map_window(&mut t, WIN, &mask, None, &pte_4k),
+        Ok(MapResult::Mapped4K)
+    );
+    assert_eq!(t.writes_under_2m, 0);
+    for p in 0..PAGES_PER_BLOCK {
+        let want = if mask.test(p) {
+            pte_4k(p)
+        } else {
+            mmu_v2::split_2m_pte(pte_2m(), p)
+        };
+        assert_eq!(translation(&t, WIN, p), Some(want), "page {p}");
+    }
+}
+
+#[test]
+fn a_partial_unmap_of_a_2m_pte_keeps_the_rest_h2() {
+    let mut t = FakeTree::default();
+    map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k).unwrap();
+    let mask = PageMask::of_region(BlockRegion::new(0, 256));
+    assert_eq!(unmap_window(&mut t, WIN, &mask), UnmapResult::Unmapped);
+    for p in 0..PAGES_PER_BLOCK {
+        let want = (!mask.test(p)).then(|| mmu_v2::split_2m_pte(pte_2m(), p));
+        assert_eq!(translation(&t, WIN, p), want, "page {p}");
+    }
+    // the rest goes too: nothing translates, and no 2 MiB PTE survived (H2: before, unmap_page_4k skipped it)
+    unmap_window(&mut t, WIN, &full().and_not(&mask));
+    assert!((0..PAGES_PER_BLOCK).all(|p| translation(&t, WIN, p).is_none()));
+    // a full unmap of a 2 MiB PTE clears the slot without a table
+    let mut t = FakeTree::default();
+    map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k).unwrap();
+    assert_eq!(unmap_window(&mut t, WIN, &full()), UnmapResult::Unmapped);
+    assert_eq!(t.slot(WIN), SlotState::Empty);
+    assert!(t.tables.is_empty());
+}
+
+#[test]
+fn a_split_without_memory_clears_the_whole_window() {
+    let mut t = FakeTree {
+        budget: Some(0),
+        ..FakeTree::default()
+    };
+    map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k).unwrap();
+    let mask = PageMask::of_region(BlockRegion::new(5, 6));
+    assert_eq!(unmap_window(&mut t, WIN, &mask), UnmapResult::OverUnmapped);
+    assert!((0..PAGES_PER_BLOCK).all(|p| translation(&t, WIN, p).is_none()));
+    // and a 4 KiB map that cannot split fails without touching the 2 MiB PTE
+    let mut t = FakeTree {
+        budget: Some(0),
+        ..FakeTree::default()
+    };
+    map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k).unwrap();
+    assert_eq!(map_window(&mut t, WIN, &mask, None, &pte_4k), Err(NoMemory));
+    assert_eq!(t.slot(WIN), SlotState::Pte2M(pte_2m()));
+}
+
+#[test]
+fn merge_needs_an_empty_table_and_two_phases() {
+    // live 4 KiB entries under the slot: no merge, 4 KiB PTEs (HasSubtable fallback)
+    let mut t = FakeTree::default();
+    map_window(
+        &mut t,
+        WIN,
+        &PageMask::of_region(BlockRegion::new(0, 1)),
+        None,
+        &pte_4k,
+    )
+    .unwrap();
+    assert_eq!(
+        map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k),
+        Ok(MapResult::Mapped4K)
+    );
+    assert_eq!(translation(&t, WIN, 300), Some(pte_4k(300)));
+
+    // an attached table whose entries were all cleared: clear, (invalidate,) then the 2 MiB PTE
+    let mut t = FakeTree::default();
+    map_window(&mut t, WIN, &full(), None, &pte_4k).unwrap();
+    unmap_window(&mut t, WIN, &full());
+    assert_eq!(t.slot(WIN), SlotState::Table);
+    assert_eq!(
+        map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k),
+        Ok(MapResult::NeedsMerge)
+    );
+    assert_eq!(t.slot(WIN), SlotState::Table, "NeedsMerge changes nothing");
+    merge_prepare(&mut t, WIN);
+    assert_eq!(t.slot(WIN), SlotState::Empty);
+    assert_eq!(
+        map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k),
+        Ok(MapResult::Mapped2M)
+    );
+    // the detached table is reused by the next split: no new allocation
+    let tables = t.tables.len();
+    unmap_window(&mut t, WIN, &PageMask::of_region(BlockRegion::new(1, 2)));
+    assert_eq!(t.tables.len(), tables);
+    assert_eq!(
+        translation(&t, WIN, 2),
+        Some(mmu_v2::split_2m_pte(pte_2m(), 2))
+    );
+    assert_eq!(translation(&t, WIN, 1), None);
+}
+
+#[test]
+fn split_and_merge_round_trip_keep_translations() {
+    let mut t = FakeTree::default();
+    map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k).unwrap();
+    let before = t.snapshot(WIN);
+    split_2m(&mut t, WIN).unwrap();
+    assert_eq!(t.slot(WIN), SlotState::Table);
+    assert_eq!(t.snapshot(WIN), before);
+    // back to 2 MiB: the 4 KiB entries go (unmapped, invalidated), then the merge
+    unmap_window(&mut t, WIN, &full());
+    merge_prepare(&mut t, WIN);
+    map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k).unwrap();
+    assert_eq!(t.snapshot(WIN), before);
+}
+
+/// A deterministic xorshift for the fuzz loops.
+fn rng(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+#[test]
+fn fuzz_block_operations_keep_the_model() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    for round in 0..200 {
+        let mut t = FakeTree {
+            budget: (round % 7 == 0).then_some(3),
+            ..FakeTree::default()
+        };
+        // what each page must translate to
+        let mut model: Vec<Option<u64>> = vec![None; PAGES_PER_BLOCK];
+        for _ in 0..60 {
+            let r = rng(&mut seed);
+            let first = (r % 512) as usize;
+            let len = 1 + ((r >> 9) % 512) as usize;
+            let mask = if r & (1 << 20) != 0 {
+                full()
+            } else {
+                PageMask::of_region(BlockRegion::new(first, first + len))
+            };
+            let salt = (r >> 24) & 0xfff;
+            let four_k = move |p: usize| sys_pte(0x9_0000_0000 + (salt * 512 + p as u64) * 0x1000);
+            let big = sys_pte(0xa_0000_0000 + salt * 0x20_0000);
+            match (r >> 21) % 3 {
+                0 => {
+                    let want_2m = (r & (1 << 23) != 0).then_some(big);
+                    match map_window(&mut t, WIN, &mask, want_2m, &four_k) {
+                        Ok(MapResult::Mapped2M) => {
+                            for (p, m) in model.iter_mut().enumerate() {
+                                *m = Some(mmu_v2::split_2m_pte(big, p));
+                            }
+                        }
+                        Ok(MapResult::Mapped4K) => {
+                            for (p, m) in model.iter_mut().enumerate() {
+                                if mask.test(p) {
+                                    *m = Some(four_k(p));
+                                }
+                            }
+                        }
+                        Ok(MapResult::NeedsMerge) => {
+                            assert!(model.iter().all(Option::is_none), "a merge with live pages");
+                            merge_prepare(&mut t, WIN);
+                            assert_eq!(
+                                map_window(&mut t, WIN, &mask, want_2m, &four_k),
+                                Ok(MapResult::Mapped2M)
+                            );
+                            for (p, m) in model.iter_mut().enumerate() {
+                                *m = Some(mmu_v2::split_2m_pte(big, p));
+                            }
+                        }
+                        Err(NoMemory) => {}
+                    }
+                }
+                1 => match unmap_window(&mut t, WIN, &mask) {
+                    UnmapResult::Unmapped => {
+                        for (p, m) in model.iter_mut().enumerate() {
+                            if mask.test(p) {
+                                *m = None;
+                            }
+                        }
+                    }
+                    UnmapResult::OverUnmapped => model.iter_mut().for_each(|m| *m = None),
+                },
+                _ => {
+                    if split_2m(&mut t, WIN).is_err() {
+                        assert!(matches!(t.slot(WIN), SlotState::Pte2M(_)));
+                    }
+                }
+            }
+            assert_eq!(
+                t.writes_under_2m, 0,
+                "a 4 KiB write under a valid 2 MiB PTE"
+            );
+            for (p, m) in model.iter().enumerate() {
+                assert_eq!(translation(&t, WIN, p), *m, "round {round} page {p}");
+            }
+        }
+    }
+}
+
+#[test]
+fn backing_is_freed_only_after_a_done_invalidate() {
+    assert_eq!(backing_fate(FlushOutcome::Done), BackingFate::Free);
+    assert_eq!(backing_fate(FlushOutcome::Deferred), BackingFate::Wait);
+    assert_eq!(backing_fate(FlushOutcome::Failed), BackingFate::Leak);
+    // the worst outcome of several trees decides
+    assert_eq!(
+        FlushOutcome::Done.max(FlushOutcome::Failed),
+        FlushOutcome::Failed
+    );
+    assert_eq!(
+        FlushOutcome::Deferred.max(FlushOutcome::Done),
+        FlushOutcome::Deferred
+    );
+}
+
+#[test]
+fn closing_masks_split_a_range_exactly() {
+    // a 9-block range, closed in random pieces: every page closes exactly once, and the pieces cover the range
+    let g = geometry(0x7f00_0010_0000, 16 * MIB);
+    let mut seed = 0x1234_5678_9abc_def1u64;
+    for _ in 0..50 {
+        let mut live: Vec<PageMask> = (0..g.num_blocks())
+            .map(|i| g.block(i).unwrap().window_mask())
+            .collect();
+        let total: u32 = live.iter().map(PageMask::weight).sum();
+        let mut closed = 0u32;
+        let mut cuts = vec![g.start, g.end + 1];
+        for _ in 0..6 {
+            let r = rng(&mut seed);
+            cuts.push(g.start + (r % ((g.end + 1 - g.start) / PAGE_SIZE)) * PAGE_SIZE);
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        // close the pieces in a scrambled order, and one twice
+        let mut pieces: Vec<(u64, u64)> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
+        let shift = (rng(&mut seed) % pieces.len() as u64) as usize;
+        pieces.rotate_left(shift);
+        pieces.push(pieces[0]);
+        for (s, e) in pieces {
+            for (i, l) in live.iter_mut().enumerate() {
+                let b = g.block(i).unwrap();
+                let m = closing_mask(&b, l, s, e);
+                assert_eq!(
+                    m.and_not(&b.window_mask()),
+                    PageMask::empty(),
+                    "outside the block"
+                );
+                closed += m.weight();
+                *l = l.and_not(&m);
+            }
+        }
+        assert_eq!(closed, total);
+        assert!(live.iter().all(PageMask::is_empty));
+    }
+}
