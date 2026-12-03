@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_sleep_us(microseconds: u32);
     fn nv_rs_clock_monotonic_ns() -> u64;
+    fn nv_rs_os_cpu_clock(which: u32) -> u64;
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
     fn nv_rs_firmware_request(
@@ -143,6 +144,13 @@ pub(crate) fn error(pci: *mut c_void, what: &'static [u8], a: u64, b: u64, c: u6
 
 pub(crate) fn now_ns() -> u64 {
     unsafe { nv_rs_clock_monotonic_ns() }
+}
+
+/// A precise monotonic clock in ns (`nv_rs_os_cpu_clock(3)`: `ktime_get_raw_ns`), for sub-millisecond measurements
+/// only (the UVM channel's submit latency and round trips, managed plan U10). [`now_ns`] stays the jiffy-granular
+/// clock every deadline uses, as stock's `os_get_monotonic_time_ns`.
+pub(crate) fn precise_ns() -> u64 {
+    unsafe { nv_rs_os_cpu_clock(3) }
 }
 
 pub(crate) fn sleep_us(us: u32) {

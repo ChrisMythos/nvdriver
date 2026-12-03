@@ -1135,10 +1135,25 @@ impl Backend for KernelUvmBackend {
         _rm: &RmUserObject,
     ) -> Result<Result<GpuProperties, NvStatus>, Unavailable> {
         let minor = unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }.map_or(0, |(m, _)| m);
+        // the R620 GPU's first retain builds the UVM kernel channel (`uvm_r620_kchan` >= 1, managed plan S2), as
+        // stock's first `uvm_gpu_retain` makes the GPU's channel manager; counted by minor, as `release_gpu` is
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::ga10x_uvmch::mode() != 0 {
+            if let Some(gpu_id) = unsafe { rmapi_node::gpu_id_of_minor(minor) } {
+                crate::ga10x_uvmch::gpu_retained(gpu_id);
+            }
+        }
         Ok(Ok(GpuProperties::volta(minor, *uuid)))
     }
 
     fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
+        // its last release destroys the UVM kernel channel (stock's last `uvm_gpu_release`, `deinit_gpu`)
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::ga10x_uvmch::mode() != 0 {
+            if let Some(gpu_id) = unsafe { rmapi_node::gpu_id_of_minor(_gpu) } {
+                crate::ga10x_uvmch::gpu_released(gpu_id);
+            }
+        }
         Ok(())
     }
 
@@ -1172,7 +1187,17 @@ impl Backend for KernelUvmBackend {
         }
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
-        Ok(unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys)) })
+        let (gpu_id, root) = (tree.gpu_id, tree.root_phys);
+        let st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(root)) };
+        // the UVM kernel channel's first registered page directory gets its pushed TLB invalidate probe (managed plan
+        // S2, unknown U7); nothing changes for this VA space whatever it does
+        #[cfg(not(nv_rs_edu_guest))]
+        if st == status::OK {
+            crate::ga10x_uvmch::vaspace_registered(gpu_id, root);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (gpu_id, root);
+        Ok(st)
     }
 
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {

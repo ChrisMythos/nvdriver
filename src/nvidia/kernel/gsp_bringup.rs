@@ -2524,7 +2524,8 @@ const R620_SCRUB_FREE_LIMIT_NS: u64 = 1_000_000_000;
 /// runtime is no longer running. Every message GSP-RM sends ahead of the reply, the ones it queued during the drain and
 /// the sweep included (`OS_ERROR_LOG` with its Xid, `RC_TRIGGERED`), is logged against the lease's GPU, as the unload's
 /// wait logs it: the park already unpublished the GPU `RM_FORWARD` held. Nothing is sent when GSP-RM holds no scrubber
-/// client (`r620_scrub_ce=0`: never built).
+/// client (`r620_scrub_ce=0`: never built). The UVM kernel channel's client (managed plan S2) is freed the same way
+/// after it, when GSP-RM may still hold one; with both, the stop may spend one more second here.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn r620_scrub_teardown(
@@ -2533,38 +2534,50 @@ fn r620_scrub_teardown(
     frame: &mut [u8],
     layer: *mut crate::ga10x::Ga10xGpu,
 ) {
-    use crate::ga10x_gsp::{EIO, ENODEV, ETIMEDOUT};
     let g = unsafe { &mut *layer };
-    crate::ga10x_scrub::teardown(g, |client| {
-        let mut raw = unsafe { lease.software_allocation(io, &R620_OWNER_OPS) }?
-            .cast::<R620PreparedDma>();
-        let owner = unsafe { raw.as_mut() };
-        if owner.stop_phase != AdaStopPhase::Running {
-            return Err(ENODEV);
+    crate::ga10x_scrub::teardown(g, |client| r620_kernel_client_free(lease, io, frame, client));
+    // the UVM kernel channel's client the same way (managed plan S2, `ga10x_uvmch::teardown`): nothing is sent unless
+    // GSP-RM may hold one (`uvm_r620_kchan` >= 1 and a channel built and not yet destroyed)
+    crate::ga10x_uvmch::teardown(g, |client| r620_kernel_client_free(lease, io, frame, client));
+}
+
+/// One kernel client's `FREE` from the stopping worker ([`r620_scrub_teardown`]): GSP-RM's status, or the transport's
+/// errno, within [`R620_SCRUB_FREE_LIMIT_NS`].
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_kernel_client_free(
+    lease: &GpuLease,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    client: u32,
+) -> Result<u32, i32> {
+    use crate::ga10x_gsp::{EIO, ENODEV, ETIMEDOUT};
+    let mut raw = unsafe { lease.software_allocation(io, &R620_OWNER_OPS) }?.cast::<R620PreparedDma>();
+    let owner = unsafe { raw.as_mut() };
+    if owner.stop_phase != AdaStopPhase::Running {
+        return Err(ENODEV);
+    }
+    let sequence = rm_next_sequence(rm_forward());
+    let mut payload = [0u8; FREE_PAYLOAD_BYTES];
+    wr_u32_le(&mut payload, 0x00, client);
+    wr_u32_le(&mut payload, 0x08, client);
+    // the park unpublished `RM_FORWARD.pci`: what GSP-RM queued while nothing read its queue (the drain, the sweep)
+    // and sends during the free (an Xid, an RC) is logged against the lease's GPU, as the unload's wait logs it
+    // (`service_r620_shutdown_status`); the layer is unpublished, so nothing goes to its event queue
+    let pci = lease.pci_token();
+    match owner.rm_rpc_within(io, frame, sequence, func::FREE, &payload, R620_SCRUB_FREE_LIMIT_NS, pci) {
+        Ok((0, bytes)) => {
+            let at = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES + 12;
+            Ok(if bytes >= FREE_PAYLOAD_BYTES && frame.len() >= at + 4 {
+                rd_u32_le(frame, at)
+            } else {
+                // NV_ERR_GENERIC, as `Ga10xGpu::rm_free` answers a reply too short to hold the status
+                0x40
+            })
         }
-        let sequence = rm_next_sequence(rm_forward());
-        let mut payload = [0u8; FREE_PAYLOAD_BYTES];
-        wr_u32_le(&mut payload, 0x00, client);
-        wr_u32_le(&mut payload, 0x08, client);
-        // the park unpublished `RM_FORWARD.pci`: what GSP-RM queued while nothing read its queue (the drain, the sweep)
-        // and sends during the free (an Xid, an RC) is logged against the lease's GPU, as the unload's wait logs it
-        // (`service_r620_shutdown_status`); the layer is unpublished, so nothing goes to its event queue
-        let pci = lease.pci_token();
-        match owner.rm_rpc_within(io, frame, sequence, func::FREE, &payload, R620_SCRUB_FREE_LIMIT_NS, pci) {
-            Ok((0, bytes)) => {
-                let at = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES + 12;
-                Ok(if bytes >= FREE_PAYLOAD_BYTES && frame.len() >= at + 4 {
-                    rd_u32_le(frame, at)
-                } else {
-                    // NV_ERR_GENERIC, as `Ga10xGpu::rm_free` answers a reply too short to hold the status
-                    0x40
-                })
-            }
-            Ok((result, _)) => Ok(result),
-            Err((NvStatus(0x65), _)) => Err(ETIMEDOUT),
-            Err(_) => Err(EIO),
-        }
-    });
+        Ok((result, _)) => Ok(result),
+        Err((NvStatus(0x65), _)) => Err(ETIMEDOUT),
+        Err(_) => Err(EIO),
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]

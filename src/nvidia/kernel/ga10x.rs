@@ -117,6 +117,9 @@ pub(crate) struct Ga10xGpu {
     /// The VRAM scrubber's copy-engine channel (`ga10x_scrub`); Off unless `r620_scrub_ce` builds it at the session's
     /// first device open.
     pub scrub: crate::ga10x_scrub::ScrubCe,
+    /// The UVM kernel copy-engine channel (`ga10x_uvmch`, managed plan S2); Off unless `uvm_r620_kchan` builds it at
+    /// the GPU's first UVM registration.
+    pub uvmch: crate::ga10x_uvmch::UvmCh,
 }
 
 const SCRATCH_BYTES: usize = fw::MAX_ELEMENT_BYTES;
@@ -855,7 +858,7 @@ pub(crate) unsafe fn end_r620_objects(p: *mut Ga10xGpu) {
 }
 
 /// An R620 GPU's layer goes, after GSP-RM's unload: its system memory, the VRAM scrubber's channel buffer
-/// (`ga10x_scrub::end`) and the client pages its last channels held (`ga10x_objects::drop_stale_pins`) are freed when
+/// (`ga10x_scrub::end`), the UVM channel's (`ga10x_uvmch::end`) and the client pages its last channels held (`ga10x_objects::drop_stale_pins`) are freed when
 /// GSP-RM confirmed the stop (`gsp_stopped`; otherwise they are kept, as the GA10x teardown keeps its memory), then the
 /// rest.
 ///
@@ -866,6 +869,7 @@ pub(crate) unsafe fn end_r620(p: *mut Ga10xGpu, gsp_stopped: bool) {
     if let Some(mut h) = unsafe { Heap::from_raw(p) } {
         let g = h.get();
         crate::ga10x_scrub::end(g, gsp_stopped);
+        crate::ga10x_uvmch::end(g, gsp_stopped);
         if gsp_stopped {
             crate::ga10x_objects::drop_stale_pins(g);
             g.sys.close();

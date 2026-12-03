@@ -2193,6 +2193,11 @@ fn deliver_r620_events(node: &Node) {
                 post_subdevice_events(node, g.gpu_id, objabi::NV2080_NOTIFIERS_RC_ERROR);
                 continue;
             }
+            // so is the UVM kernel channel's (managed plan S2, ga10x_uvmch::rc_triggered): Invalid, logged, no client's
+            if crate::ga10x_uvmch::rc_triggered(g, &rc) {
+                post_subdevice_events(node, g.gpu_id, objabi::NV2080_NOTIFIERS_RC_ERROR);
+                continue;
+            }
             let chid = if rc.info_type == 0 {
                 Some(rc.chid)
             } else {

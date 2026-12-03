@@ -792,6 +792,41 @@ int nv_rs_pci_bar1_int_zero_client(struct nv_rs_pci *p, u64 offset, u64 bytes, u
     }
 #endif
 }
+/* One word of the persistent write-combined BAR1 mapping (nv_rs_pci_bar1_int_map) at BAR1 offset `offset`, read or
+ * written without p->access, for the R620 UVM kernel channel's submit (managed plan S2 step B, ga10x_uvmch.rs):
+ * stock UVM writes GPPut and reads its dummy BAR1 word from any thread with no RM lock
+ * (uvm_hal_turing_host_write_gpu_put, uvm_turing_host.c:223-239: UVM_GPU_READ_ONCE of the dummy BAR1 mapping,
+ * UVM_GPU_WRITE_ONCE of GPPut). The mapping cannot go meanwhile: the caller holds the UVM channel's ring-producer
+ * mutex and found the channel Ready, and the channel is stopped under that mutex in gsp_client::r620_unpublish, before
+ * the only unmap (Ga10xMem::fini, nv_rs_pci_bar1_int_unmap) and before the last kref put (nv_rs_pci_release, which
+ * needs the runtime's lease). A store goes out with the next write-combine flush (nv_rs_pci_context_wc_flush, the
+ * caller's wmb). -ENOENT: the mapping does not cover the word. */
+static int nv_rs_pci_bar1_int_word(struct nv_rs_pci *p, u64 offset, u32 *value, bool write)
+{
+    if (!p || !value || (offset & 3)) return -EINVAL;
+#if defined(NV_RS_PCI_TEST_EDU) || defined(NV_RS_PCI_HOST_FIXTURE)
+    (void)write;
+    return -ENODEV;
+#else
+    {
+        char __iomem *base = READ_ONCE(p->bar1_int);
+        u64 start = READ_ONCE(p->bar1_int_offset), length = READ_ONCE(p->bar1_int_length);
+        if (nv_rs_pci_is_removed(p)) return -ENODEV;
+        if (!base || length < 4 || offset < start || offset - start > length - 4) return -ENOENT;
+        if (write) writel(*value, base + (offset - start));
+        else *value = readl(base + (offset - start));
+        return 0;
+    }
+#endif
+}
+int nv_rs_pci_bar1_int_read32_irq(struct nv_rs_pci *p, u64 offset, u32 *value)
+{
+    return nv_rs_pci_bar1_int_word(p, offset, value, false);
+}
+int nv_rs_pci_bar1_int_write32_irq(struct nv_rs_pci *p, u64 offset, u32 value)
+{
+    return nv_rs_pci_bar1_int_word(p, offset, &value, true);
+}
 int nv_rs_pci_read32(struct nv_rs_pci *p, u64 offset, u32 *value)
 {
     return nv_rs_pci_access(p, offset, value, false);

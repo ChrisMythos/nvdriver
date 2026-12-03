@@ -1,0 +1,1469 @@
+//! The R620 session's UVM kernel copy-engine channel (`UvmCh`, managed plan S2 step B,
+//! `nvdriver-work/notes/managed-plan.json`): a kernel channel stock nvidia-uvm would have as its MEMOPS channel, built
+//! with the shared constructor (`ga10x_kchan::build` with [`UVM_KCHAN`], `uvm_channel::SPEC`) behind the module
+//! parameter `uvm_r620_kchan` (uvm_node.c; 0, the default, never builds it). Step B builds and self-tests it; plan step
+//! C routes the managed path's TLB invalidates through it (`uvm_r620_kchan=2`).
+//!
+//! Stock (open-gpu-kernel-modules 620.73.04, kernel-open/nvidia-uvm and src/nvidia/src/kernel/rmapi/nv_gpu_ops.c):
+//! - lifetime: a GPU's channel manager is made at its first retain and destroyed at its last release (`uvm_gpu_retain`
+//!   -> `init_gpu` -> `uvm_channel_manager_create`; `uvm_gpu_release` -> `deinit_gpu`): here [`gpu_retained`] and
+//!   [`gpu_released`] from the UVM node's `retain_gpu` / `release_gpu` (UVM_REGISTER_GPU / UNREGISTER and file
+//!   release; the RM API node's lock and the UVM lock held, so the build's RPCs may go through the runtime worker);
+//! - the channel's first push: `channel_init` (uvm_channel.c:2521-2575): CE SET_OBJECT, then GP100_UVM_SW SET_OBJECT
+//!   (`uvm_hal_turing_host_init`), ended and waited for;
+//! - a push: `uvm_push_begin` (a GPFIFO entry and pushbuffer room reserved), its methods, `uvm_channel_end_push`
+//!   (uvm_channel.c:1495-1601: the tracking semaphore release with a SYS membar, the GPFIFO entry, `mb()`, then
+//!   `write_gpu_put`); `uvm_hal_turing_host_write_gpu_put` (uvm_turing_host.c:223-239): the dummy BAR1 read when the
+//!   channel has one, the GPPut store, `wmb()`, the work-submit token to the usermode doorbell;
+//! - a wait: `uvm_push_wait` polls the tracking semaphore (`uvm_gpu_tracking_semaphore_is_completed`), spinning and
+//!   yielding (`uvm_spin_loop`, uvm_common.c:249-275).
+//!
+//! The submit path never asks the runtime worker for anything (no `MemOp`, no `ScrubKick`, no `RmRequestSlot`): GPPut is
+//! a CPU store into the channel's system-memory USERD (or through the write-combined BAR1 mapping into a video-memory
+//! USERD), the doorbell a lock-free BAR0 write (`nv_rs_pci_write32_irq`). A ring-producer mutex (`nv_rs_uvm_kchan_lock`,
+//! uvm_node.c) serializes the pushes and the progress updates; it is the innermost lock and is never held across a
+//! sleep, an RPC or a worker request.
+//!
+//! Failure (fail-safe, not stock): a refused RPC, a push the channel does not complete within 4 s, a tracking semaphore
+//! that cannot be trusted, or an RC naming the channel makes it Invalid for the rest of the session. Its client is
+//! freed as the scrubber's is; the channel buffer and every buffer a push may still have written are quarantined (kept
+//! until GSP-RM's unload is confirmed, [`end`]), the ChID, TSG id and instance block stay reserved, and it is not built
+//! again in that session. Everything that uses the channel falls back to what it did before.
+//!
+//! The deviations from stock (`uvm_channel` deviations (a)-(f): the internal channel group, its own VA space, system
+//! memory GPFIFO and USERD, one pushbuffer chunk, the CE away from the scrubber's, the self-test) and the hardware
+//! unknowns it answers (U7, U9, U10) are listed in HANDOFF.md section 0-managed.
+use core::ffi::c_void;
+use core::ptr;
+use core::sync::atomic::{fence, Ordering};
+
+use crate::ga10x::Ga10xGpu;
+use crate::ga10x_gsp::{self, EINVAL, EIO, ENOMEM, ETIMEDOUT};
+use crate::ga10x_kchan::{self as kc, errno_note, Fail, KchanConfig, KchanNotes, KernelCeChannel};
+use nv_rs_core::gpu::ce_utils;
+use nv_rs_core::gpu::gsp_objects::{self as objabi, RcTriggered};
+use nv_rs_core::gpu::kchan::Step;
+use nv_rs_core::gpu::uvm_channel::{self as uc, CeCaps, ChState, Ring};
+use nv_rs_core::gpu::uvm_push::{
+    self, Address, Aperture, GpfifoSync, Membar, Phys, Push, PushError, Sink,
+};
+
+unsafe extern "C" {
+    /// The `uvm_r620_kchan` module parameter (uvm_node.c).
+    fn nv_rs_uvm_r620_kchan() -> u32;
+    /// The ring-producer mutex (uvm_node.c).
+    fn nv_rs_uvm_kchan_lock();
+    fn nv_rs_uvm_kchan_unlock();
+    fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_bar1_int_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_bar1_int_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_context_wc_flush();
+    fn nv_rs_rmapi_os_alloc_pages(
+        count: u64,
+        page: u64,
+        contiguous: bool,
+        cache: u32,
+        token: *mut u64,
+    ) -> u32;
+    fn nv_rs_rmapi_os_free_pages(token: u64);
+    fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
+    fn nv_rs_rmapi_os_kernel_addr(token: u64) -> *mut c_void;
+    fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
+    fn nv_rs_uvm_dev_put(dev: *mut c_void);
+    fn nv_rs_uvm_chunk_alloc(order: u32) -> *mut c_void;
+    fn nv_rs_uvm_chunk_free(kva: *mut c_void);
+    fn nv_rs_uvm_chunk_dma_map(
+        dev: *mut c_void,
+        gpu_id: u32,
+        kva: *mut c_void,
+        size: u64,
+        dma_out: *mut u64,
+    ) -> i32;
+}
+
+/// `NV_ERR_NOT_SUPPORTED`: `ces_validate` found no usable CE, or one without system memory or P2P
+/// (uvm_channel.c:2928-2958).
+const ST_NOT_SUPPORTED: u32 = 0x56;
+
+/// The buffers the build's self-test copies between (deviation (f)): 2 MiB of kernel-side video memory, two 2 MiB
+/// system-memory chunks of order 9 with one DMA mapping each (as `uvm_managed=1` maps its chunks, managed plan U9), and
+/// [`uc::SCATTER_PAGES`] OS pages with a DMA mapping each. Valid all-zero (none).
+pub(crate) struct TestBufs {
+    pub vram: u64,
+    pub dev: *mut c_void,
+    pub src: *mut c_void,
+    pub src_dma: u64,
+    pub dst: *mut c_void,
+    pub dst_dma: u64,
+    pub scatter: u64,
+    pub scatter_cpu: *mut u32,
+    pub scatter_dma: [u64; uc::SCATTER_PAGES as usize],
+}
+
+/// What a quarantine keeps of the self-test's buffers ([`TestBufs`] without the addresses only pushes need). Valid
+/// all-zero.
+pub(crate) struct Held {
+    pub vram: u64,
+    pub dev: *mut c_void,
+    pub src: *mut c_void,
+    pub dst: *mut c_void,
+    pub scatter: u64,
+}
+
+/// The UVM channel of the R620 GPU (`Ga10xGpu::uvmch`). Valid all-zero (Off, nothing allocated); a new session's layer
+/// starts all-zero, so a session restart clears every bit of it.
+pub(crate) struct UvmCh {
+    pub state: ChState,
+    /// The channel failed in this session (a build, a push, an RC): it is not built again until the next session.
+    pub failed: bool,
+    /// The UVM registrations of the R620 GPU that hold it (`uvm_gpu_retain` / `uvm_gpu_release`'s count).
+    pub users: u32,
+    /// Its kernel copy-engine channel (`ga10x_kchan`): what GSP-RM may hold of it, CE, ChID, instance block, TSG id,
+    /// token, VA space, USERD and the channel buffer (pushbuffer, GPFIFO, tracking semaphore, system-memory USERD).
+    pub ch: KernelCeChannel,
+    /// GPFIFO entries, pushbuffer room and the tracking semaphore (`uvm_channel::Ring`).
+    pub ring: Ring,
+    /// The CEs' caps as GSP-RM gave them (`queryCopyEngines`), by CE index.
+    pub caps: [CeCaps; uc::COPY_ENGINE_COUNT_MAX],
+    /// The kernel-side video memory page whose BAR1 word is read before each GPPut store when USERD is in system
+    /// memory (stock's dummy BAR1 mapping, `nvGpuOpsVaSpaceRetainDummyAlloc`, nv_gpu_ops.c:986-1032); 0: none.
+    pub dummy_bar1: u64,
+    /// The self-test's buffers while a push may target them.
+    pub test: TestBufs,
+    /// Quarantined after a failure: a channel buffer (its OS pages) and the self-test's buffers, kept until GSP-RM's
+    /// unload is confirmed ([`end`]).
+    pub q_pb_token: u64,
+    pub q_test: Held,
+    /// The ChID and instance block of a quarantined channel, reserved for the session: an RC naming them is the UVM
+    /// channel's too ([`rc_triggered`]).
+    pub q_chid: u32,
+    pub q_inst: u64,
+    /// The GPPut + doorbell hand-offs since the build, their summed and longest time (precise clock; unknown U10).
+    pub kicks: u64,
+    pub kick_ns: u64,
+    pub kick_max_ns: u64,
+    /// The TLB invalidate probe of a UVM page tree's PDB ran (once per build; unknown U7).
+    pub inval_probed: bool,
+}
+
+fn uvm_slot(g: &mut Ga10xGpu) -> &mut KernelCeChannel {
+    &mut g.uvmch.ch
+}
+
+/// `channel_manager_pick_ces` (uvm_channel.c:3181-3209) for the UVM channel: `queryCopyEngines` (nv_gpu_ops.c:
+/// 8745-8838) over the device info table's copy engines the GPU exposes (CPU-RM's engine list,
+/// `Ga10xMem::engine_exposed`): per CE `NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS` on GSP-RM's internal client and subdevice,
+/// as `kceGetDeviceCaps_IMPL` asks it (kernel_ce.c:557-574), and `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK`, which CPU-RM
+/// routes to GSP-RM (here on the internal client too: deviation, the answer is the GPU's); `ces_validate`; `pick_ces`;
+/// then stock's MEMOPS CE, away from the VRAM scrubber's (`ce_utils::select_scrub_ce`, built or not) when another CE
+/// is usable (`uvm_channel::uvm_channel_ce`). Each CE's caps and PCE mask are noted.
+#[inline(never)]
+fn uvm_pick_ce(g: &mut Ga10xGpu) -> Result<u32, Fail> {
+    let err = |e: i32| Fail::errno(Step::CopyEngine, e);
+    // only the queried CEs are supported; the other entries' remaining fields are never read (a whole-table store
+    // would emit a memset)
+    for c in g.uvmch.caps.iter_mut() {
+        c.supported = false;
+    }
+    let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
+    for i in 0..g.num_engines {
+        let t = g.engines[i].rm_engine_type;
+        if !objabi::is_copy_engine(t) || !g.mem.engine_exposed(t) {
+            continue;
+        }
+        let ce = (t - ce_utils::copy_engine_type(0)) as usize;
+        if ce >= uc::COPY_ENGINE_COUNT_MAX {
+            continue;
+        }
+        let mut p = [0u8; uc::CE_GET_PHYSICAL_CAPS_PARAMS];
+        p[..4].copy_from_slice(&t.to_le_bytes());
+        match g.rm_control(ic, is, uc::CE_GET_PHYSICAL_CAPS_CMD, &mut p) {
+            Ok(0) => {}
+            Ok(st) => return Err(Fail::status(Step::CopyEngine, st)),
+            Err(e) => return Err(err(e)),
+        }
+        let tbl = [p[4], p[5]];
+        let mut m = [0u8; uc::CE_GET_CE_PCE_MASK_PARAMS];
+        m[..4].copy_from_slice(&t.to_le_bytes());
+        match g.rm_control(ic, is, uc::CE_GET_CE_PCE_MASK_CMD, &mut m) {
+            Ok(0) => {}
+            Ok(st) => return Err(Fail::status(Step::CopyEngine, st)),
+            Err(e) => return Err(err(e)),
+        }
+        let pce = u32::from_le_bytes([m[4], m[5], m[6], m[7]]);
+        let caps = CeCaps::from_rm(tbl, pce);
+        g.uvmch.caps[ce] = caps;
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 UVM channel: copy engine caps (CE, caps table and supported, PCE mask, usable)\0",
+            ce as u64,
+            caps.note(),
+            u64::from(pce),
+            u64::from(uc::ce_is_usable(&caps)),
+        );
+    }
+    if !uc::ces_validate(&g.uvmch.caps) {
+        return Err(Fail::status(Step::CopyEngine, ST_NOT_SUPPORTED));
+    }
+    let preferred = uc::pick_ces(&g.uvmch.caps);
+    let mem = &g.mem;
+    let scrub = ce_utils::select_scrub_ce(&g.engines[..g.num_engines], |t| mem.engine_exposed(t));
+    let ce = uc::uvm_channel_ce(&g.uvmch.caps, &preferred, scrub).ok_or(Fail::status(
+        Step::CopyEngine,
+        kc::ST_INSUFFICIENT_RESOURCES,
+    ))?;
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 UVM channel: stock's CE picks (CPU_TO_GPU | GPU_TO_CPU << 8 | GPU_INTERNAL << 16 | GPU_TO_GPU << 24, MEMOPS, scrubber's CE, chosen)\0",
+        u64::from(preferred[uc::ChannelType::CpuToGpu as usize])
+            | u64::from(preferred[uc::ChannelType::GpuToCpu as usize]) << 8
+            | u64::from(preferred[uc::ChannelType::GpuInternal as usize]) << 16
+            | u64::from(preferred[uc::ChannelType::GpuToGpu as usize]) << 24,
+        u64::from(preferred[uc::ChannelType::MemOps as usize]),
+        scrub.map_or(u64::MAX, u64::from),
+        u64::from(ce),
+    );
+    Ok(ce)
+}
+
+/// The UVM channel as the shared kernel-channel constructor builds it (`ga10x_kchan`, `uvm_channel::SPEC`).
+pub(crate) static UVM_KCHAN: KchanConfig = KchanConfig {
+    spec: uc::SPEC,
+    slot: uvm_slot,
+    pick_ce: uvm_pick_ce,
+    notes: KchanNotes {
+        copy_engine: b"R620 UVM channel: copy engine (engine type, runlist, PBDMA, GRCE)\0",
+        chosen: b"R620 UVM channel: copy engine chosen (CE, runlist, PBDMA, engine type)\0",
+        rpc: b"R620 UVM channel: RPC (step, object or command, status, errno)\0",
+        mapped: b"R620 UVM channel: channel buffer mapped (first DMA address, runs, PTE aperture, uncached)\0",
+        built: b"R620 UVM channel: built (ChID, TSG id, token, VA space root)\0",
+        userd: b"R620 UVM channel: USERD (in system memory, address, 0 placed / 1 out of the host's 40-bit reach / 2 channel refused with it)\0",
+        client_free: b"R620 UVM channel: client free (status, errno)\0",
+        free_unconfirmed: b"R620 UVM channel: client free not confirmed, its memory is kept for the session (ChID, TSG id)\0",
+        tlb_failed: b"R620 UVM channel: TLB invalidate after the client free failed, its memory is kept for the session (ChID, TSG id)\0",
+        ids_kept: b"R620 UVM channel: ChID, TSG id, instance block stay reserved (ChID, TSG id, instance)\0",
+    },
+};
+
+/// `uvm_r620_kchan`: 0 never, 1 build and self-test, 2 the same and (plan step C) the managed invalidates. Anything
+/// else is 0.
+pub(crate) fn mode() -> u32 {
+    uc::kchan_mode(unsafe { nv_rs_uvm_r620_kchan() })
+}
+
+/// The ring producer, held for one push or one progress update (never across a sleep, an RPC or a worker request).
+struct Producer;
+
+impl Producer {
+    fn lock() -> Self {
+        unsafe { nv_rs_uvm_kchan_lock() };
+        Producer
+    }
+}
+
+impl Drop for Producer {
+    fn drop(&mut self) {
+        unsafe { nv_rs_uvm_kchan_unlock() };
+    }
+}
+
+/// A push's words, stored one at a time with a volatile write into the pushbuffer region the push reserved
+/// (`uvm_push::Sink`). The region is the push's alone and no GPFIFO entry covers it until the push is submitted, so a
+/// method an encoder refuses halfway (Full) leaves words the GPU never fetches (step A review d); `cap` keeps every
+/// write inside the region.
+pub(crate) struct PbSink {
+    base: *mut u32,
+    cap: u32,
+}
+
+impl Sink for PbSink {
+    fn put(&mut self, index: u32, value: u32) -> uvm_push::Result<()> {
+        if index >= self.cap || self.base.is_null() {
+            return Err(PushError::Full);
+        }
+        // inside the reserved region of the channel buffer's kernel mapping (`reserve` checked it lies in the
+        // pushbuffer, below `pb_bytes`), which stays mapped while the producer mutex is held and the channel Ready
+        unsafe { ptr::write_volatile(self.base.add(index as usize), value) };
+        Ok(())
+    }
+}
+
+/// The tracking semaphore's progress (`uvm_channel_update_progress`, uvm_channel.c:212-276; `Ring::progress`), under
+/// the producer mutex. A semaphore that cannot be trusted makes the channel Invalid.
+fn poll(g: &mut Ga10xGpu) -> Option<u64> {
+    let sem = g.uvmch.ch.pb_read(uc::SEMAPHORE_OFFSET);
+    if let Some(done) = g.uvmch.ring.progress(sem) {
+        return Some(done);
+    }
+    if g.uvmch.state == ChState::Ready {
+        ga10x_gsp::error(
+            g.pci,
+            b"R620 UVM channel: tracking semaphore past the work or jumping, Invalid (read, completed, queued)\0",
+            u64::from(sem),
+            g.uvmch.ring.completed,
+            g.uvmch.ring.queued,
+            0,
+        );
+    }
+    invalid(g);
+    None
+}
+
+/// Invalid for the rest of the session (the caller has the producer mutex or the RM API node's lock).
+fn invalid(g: &mut Ga10xGpu) {
+    g.uvmch.state = ChState::Invalid;
+    g.uvmch.failed = true;
+}
+
+/// A push begun on the channel ([`begin_push`]): its methods go into [`Self::push`]; [`end_push`] submits it. It holds the ring
+/// producer, so between `begin` and `end` the caller must not sleep, send an RPC or ask the runtime worker for
+/// anything. Dropped without `end`, nothing is submitted and its pushbuffer room is free again.
+pub(crate) struct Pushing {
+    pub push: Push<PbSink>,
+    offset: u32,
+    _producer: Producer,
+}
+
+/// `uvm_push_begin` (uvm_push.c): the ring producer, a GPFIFO entry and `uvm_channel::MAX_PUSH_BYTES` of pushbuffer
+/// reserved (`Ring::reserve`), after the progress is read. The push takes at most `uvm_channel::BODY_DWORDS` of methods,
+/// so its end always fits. EIO: the channel is not Ready; EBUSY: no GPFIFO entry or pushbuffer room (wait for earlier
+/// pushes first).
+pub(crate) fn begin_push(g: &mut Ga10xGpu) -> Result<Pushing, i32> {
+    let producer = Producer::lock();
+    if g.uvmch.state != ChState::Ready || g.uvmch.ch.pb_cpu.is_null() {
+        return Err(EIO);
+    }
+    poll(g).ok_or(EIO)?;
+    let offset = g.uvmch.ring.reserve().map_err(|_| ga10x_gsp::EBUSY)?;
+    // `reserve` keeps the region inside the pushbuffer, which lies inside the mapped channel buffer
+    let base = unsafe { g.uvmch.ch.pb_cpu.add((offset / 4) as usize) };
+    Ok(Pushing {
+        push: Push::new(
+            PbSink {
+                base,
+                cap: uc::MAX_PUSH_BYTES / 4,
+            },
+            uc::BODY_DWORDS,
+        ),
+        offset,
+        _producer: producer,
+    })
+}
+
+/// `uvm_push_end` -> `uvm_channel_end_push` (uvm_channel.c:1495-1601): the tracking semaphore release with a SYS membar
+/// (`uvm_channel_tracking_semaphore_release`, :1053-1063) and its payload `++queued_value`, the GPFIFO entry
+/// (`set_gpfifo_entry`, SYNC PROCEED, :1006), `mb()` (:1008-1012), and [`write_gpu_put`]. Returns the push's tracking
+/// payload; wait for it with [`wait`]. EINVAL: the end could not be encoded (nothing submitted); otherwise the
+/// doorbell's errno (the channel is Invalid then).
+pub(crate) fn end_push(g: &mut Ga10xGpu, pushing: Pushing) -> Result<u64, i32> {
+    let Pushing {
+        mut push,
+        offset,
+        _producer,
+    } = pushing;
+    push.set_limit(uc::MAX_PUSH_BYTES / 4);
+    let payload = uvm_push::next_payload(g.uvmch.ring.queued);
+    push.end_semaphore_release(uc::PB_VA + u64::from(uc::SEMAPHORE_OFFSET), payload as u32)
+        .map_err(|_| EINVAL)?;
+    let bytes = push.dwords() * 4;
+    let entry = uvm_push::gpfifo_entry(uc::PB_VA + u64::from(offset), bytes, GpfifoSync::Proceed)
+        .ok_or(EINVAL)?;
+    let (slot, _, put) = g.uvmch.ring.commit(offset, bytes);
+    let at = Ring::gp_entry_offset(slot);
+    let ch = &g.uvmch.ch;
+    if ch.pb_write(at, entry as u32).is_err() || ch.pb_write(at + 4, (entry >> 32) as u32).is_err()
+    {
+        invalid(g);
+        return Err(EINVAL);
+    }
+    // "make sure all the pushbuffer and the GPFIFO entries writes complete before updating GPPUT"
+    // (internal_channel_submit_work, uvm_channel.c:1008-1012)
+    fence(Ordering::SeqCst);
+    write_gpu_put(g, put).map(|()| payload)
+}
+
+/// One push ([`begin_push`], `body`'s methods, [`end_push`]). Errors: those of both, EINVAL when an encoder refused
+/// its inputs and E2BIG when the methods do not fit (nothing submitted in either case).
+pub(crate) fn push(
+    g: &mut Ga10xGpu,
+    body: impl FnOnce(&mut Push<PbSink>) -> uvm_push::Result<()>,
+) -> Result<u64, i32> {
+    let mut pushing = begin_push(g)?;
+    body(&mut pushing.push).map_err(push_errno)?;
+    end_push(g, pushing)
+}
+
+/// An encoder's refusal as an errno: E2BIG (no room), EINVAL (inputs stock only asserts on).
+fn push_errno(e: PushError) -> i32 {
+    match e {
+        PushError::Full => ga10x_gsp::E2BIG,
+        PushError::Invalid => EINVAL,
+    }
+}
+
+/// `uvm_hal_turing_host_write_gpu_put` (uvm_turing_host.c:223-239), timed (unknown U10):
+/// 1. with USERD in system memory, a read of the dummy BAR1 word, so the CPU's earlier BAR1 writes reach the GPU
+///    before it reads GPPut (`channelNeedsDummyAlloc`, nv_gpu_ops.c:5858-5868: a GPPut in system memory before Hopper
+///    on a non-NVLink system link);
+/// 2. GPPut = `put` (USERD +0x8c), a CPU store into the system-memory page, or through the write-combined BAR1 mapping
+///    into the video-memory one (no dummy read then, as stock);
+/// 3. `wmb()` (`nv_rs_pci_context_wc_flush`: sfence on x86-64, dsb st on arm64);
+/// 4. the work-submit token, read from the notifier as `uvm_channel_read_work_submit_token` reads it
+///    (uvm_channel.h:787-792; nv_gpu_ops.c:5812-5815) and refused unless it is the channel's, to the usermode doorbell
+///    `NVC361_NOTIFY_CHANNEL_PENDING` (the VF window kernel channels ring, `ce_utils::doorbell_register`), a lock-free
+///    BAR0 write.
+///
+/// A failed register access leaves the channel Invalid (the push may or may not have started).
+fn write_gpu_put(g: &mut Ga10xGpu, put: u32) -> Result<(), i32> {
+    let pci = g.pci;
+    let token = g
+        .sys
+        .rd32(g.uvmch.ch.notifier + u64::from(ce_utils::WORK_SUBMIT_TOKEN_INFO32));
+    if token != g.uvmch.ch.token || token == 0 {
+        ga10x_gsp::error(
+            pci,
+            b"R620 UVM channel: notifier token differs, no doorbell, Invalid (read, expected)\0",
+            u64::from(token),
+            u64::from(g.uvmch.ch.token),
+            0,
+            0,
+        );
+        invalid(g);
+        return Err(EIO);
+    }
+    let doorbell =
+        ce_utils::doorbell_register(nv_rs_core::rmapi::gpu::R620_USERMODE_BASE).ok_or(EINVAL)?;
+    let start = ga10x_gsp::precise_ns();
+    let r = (|| {
+        let u = &g.uvmch;
+        if u.ch.userd_sysmem {
+            let mut dummy = 0u32;
+            let rc = unsafe { nv_rs_pci_bar1_int_read32_irq(pci, u.dummy_bar1, &mut dummy) };
+            if rc != 0 {
+                return Err(rc);
+            }
+            u.ch.pb_write(uc::USERD_OFFSET + uc::USERD_GP_PUT, put)?;
+        } else {
+            let rc = unsafe {
+                nv_rs_pci_bar1_int_write32_irq(pci, u.ch.userd + u64::from(uc::USERD_GP_PUT), put)
+            };
+            if rc != 0 {
+                return Err(rc);
+            }
+        }
+        unsafe { nv_rs_pci_context_wc_flush() };
+        let rc = unsafe { nv_rs_pci_write32_irq(pci, u64::from(doorbell), token) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        Ok(())
+    })();
+    let ns = ga10x_gsp::precise_ns().saturating_sub(start);
+    let u = &mut g.uvmch;
+    u.kicks = u.kicks.wrapping_add(1);
+    u.kick_ns = u.kick_ns.saturating_add(ns);
+    u.kick_max_ns = u.kick_max_ns.max(ns);
+    if let Err(e) = r {
+        ga10x_gsp::error(
+            pci,
+            b"R620 UVM channel: GPPut or doorbell access failed, Invalid (errno, put, USERD in system memory)\0",
+            errno_note(Some(e)),
+            u64::from(put),
+            u64::from(g.uvmch.ch.userd_sysmem),
+            0,
+        );
+        invalid(g);
+    }
+    r
+}
+
+/// `uvm_push_wait` for `payload` (the tracking semaphore reaching it): polls without sleeping for `spin_us`
+/// microseconds (stock spins first, `uvm_spin_loop`, uvm_common.c:249-275), then sleeps between polls, for at most
+/// `uvm_channel::WAIT_TIMEOUT_US` (4 s, `GPU_TIMEOUT_DEFAULT`). The producer mutex is taken for each poll only.
+/// `Ok(ns)`: the precise time from the call to the poll that saw it complete. A timeout leaves the channel Invalid
+/// (ETIMEDOUT); an Invalid channel is EIO at once (no 4 s stall per caller once it failed).
+pub(crate) fn wait(g: &mut Ga10xGpu, payload: u64, spin_us: u64) -> Result<u64, i32> {
+    let (start, pstart) = (ga10x_gsp::now_ns(), ga10x_gsp::precise_ns());
+    loop {
+        let (done, state) = {
+            let _p = Producer::lock();
+            let state = if poll(g).is_some() {
+                g.uvmch.state
+            } else {
+                ChState::Invalid
+            };
+            (g.uvmch.ring.completed(payload), state)
+        };
+        if done {
+            return Ok(ga10x_gsp::precise_ns().saturating_sub(pstart));
+        }
+        if state != ChState::Ready {
+            return Err(EIO);
+        }
+        if ga10x_gsp::precise_ns().saturating_sub(pstart) < spin_us.saturating_mul(1000) {
+            ga10x_gsp::busy_us(1);
+            continue;
+        }
+        if ga10x_gsp::now_ns().saturating_sub(start) > uc::WAIT_TIMEOUT_US * 1000 {
+            let _p = Producer::lock();
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 UVM channel: wait timed out, Invalid (payload, completed, queued, GPFIFO put)\0",
+                payload,
+                g.uvmch.ring.completed,
+                g.uvmch.ring.queued,
+                u64::from(g.uvmch.ring.cpu_put),
+            );
+            invalid(g);
+            return Err(ETIMEDOUT);
+        }
+        ga10x_gsp::sleep_us(20);
+    }
+}
+
+/// [`push`] then [`wait`] with the self-test's spin, for the self-test: `(payload, ns from submit to completion)`.
+fn push_wait(
+    g: &mut Ga10xGpu,
+    body: impl FnOnce(&mut Push<PbSink>) -> uvm_push::Result<()>,
+) -> Result<u64, i32> {
+    let payload = push(g, body)?;
+    wait(g, payload, uc::WAIT_SPIN_US)
+}
+
+/// The UVM node retained the R620 GPU `gpu_id` (`KernelUvmBackend::retain_gpu`, UVM_REGISTER_GPU; the RM API node's
+/// lock and the UVM lock held). The first retain with `uvm_r620_kchan` >= 1 builds and self-tests the channel, as
+/// stock's first `uvm_gpu_retain` makes the GPU's channel manager; a channel that failed in this session is not built
+/// again.
+#[inline(never)]
+pub(crate) fn gpu_retained(gpu_id: u32) {
+    if mode() == 0 {
+        return;
+    }
+    let Some(g) = crate::gsp_client::r620_get(gpu_id) else {
+        return;
+    };
+    g.uvmch.users = g.uvmch.users.saturating_add(1);
+    if g.uvmch.users == 1 && g.uvmch.state == ChState::Off && !g.uvmch.failed {
+        build_and_test(g);
+    }
+}
+
+/// The UVM node released the R620 GPU `gpu_id` (`release_gpu`: UVM_UNREGISTER_GPU, a failed registration, a file's
+/// release; the RM API node's lock and the UVM lock held). The last release destroys the channel ([`destroy`]), as
+/// stock's last `uvm_gpu_release` destroys the GPU's channel manager.
+#[inline(never)]
+pub(crate) fn gpu_released(gpu_id: u32) {
+    if mode() == 0 {
+        return;
+    }
+    let Some(g) = crate::gsp_client::r620_get(gpu_id) else {
+        return;
+    };
+    if g.uvmch.users == 0 {
+        return;
+    }
+    g.uvmch.users -= 1;
+    if g.uvmch.users == 0 {
+        destroy(g);
+    }
+}
+
+/// How one build ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Built {
+    /// Built, its first push completed: Ready.
+    Ready,
+    /// With USERD in system memory the first push did not complete: quarantined, build it again with USERD in video
+    /// memory.
+    RetryVideo,
+    /// Invalid (logged and released by [`fail`]).
+    Failed,
+}
+
+/// Builds the channel and runs its self-test (deviation (f)). USERD goes into system memory first (deviation (c)); if
+/// the channel's first push, `channel_init`'s, does not complete there (the host cannot read that GPPut), the channel
+/// is quarantined and built once more with USERD in kernel-side video memory, through the write-combined BAR1
+/// mapping, stock's default (uvm_channel.c:3392-3394). Any other failure leaves it Invalid. Self-test buffers the
+/// system cannot give now (an order-9 chunk) end the build cleanly instead: Off, not failed, built again at a later
+/// first registration.
+#[inline(never)]
+fn build_and_test(g: &mut Ga10xGpu) {
+    let (start, pstart) = (ga10x_gsp::now_ns(), ga10x_gsp::precise_ns());
+    let built = match build_once(g, true) {
+        Built::RetryVideo if !g.uvmch.ch.held => {
+            g.uvmch.failed = false;
+            build_once(g, false)
+        }
+        b => b,
+    };
+    if built != Built::Ready {
+        return;
+    }
+    if let Err(e) = alloc_test(g) {
+        ga10x_gsp::error(
+            g.pci,
+            b"R620 UVM channel: self-test buffers unavailable, channel destroyed unused, built again at a later first registration (errno)\0",
+            errno_note(Some(e)),
+            0,
+            0,
+            0,
+        );
+        free_test(g);
+        destroy(g);
+        return;
+    }
+    match self_test(g) {
+        Ok(()) => {
+            let u = &g.uvmch;
+            ga10x_gsp::note(
+                g.pci,
+                b"R620 UVM channel: self-test pass, Ready (ChID, CE, build and self-test ns, precise ns)\0",
+                u64::from(u.ch.chid),
+                u64::from(u.ch.ce),
+                ga10x_gsp::now_ns().saturating_sub(start),
+                ga10x_gsp::precise_ns().saturating_sub(pstart),
+            );
+        }
+        Err(f) => fail(g, f, true),
+    }
+}
+
+/// One build of the channel with USERD in system memory (`sysmem`) or video memory, its submit path checked, and
+/// `channel_init`'s first push: the CE's SET_OBJECT (uvm_channel.c:2559-2560, `uvm_hal_turing_ce_init`); its second
+/// half, GP100_UVM_SW's SET_OBJECT, is the self-test's last step.
+#[inline(never)]
+fn build_once(g: &mut Ga10xGpu, sysmem: bool) -> Built {
+    reset(g);
+    g.uvmch.ch.userd_sysmem = sysmem;
+    if let Err(f) = kc::build(g, &UVM_KCHAN) {
+        fail(g, f, false);
+        return Built::Failed;
+    }
+    if let Err(f) = prepare_submit(g) {
+        fail(g, f, false);
+        return Built::Failed;
+    }
+    g.uvmch.state = ChState::Ready;
+    let u = &g.uvmch;
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 UVM channel: submit path (USERD in system memory, USERD, dummy BAR1 word, doorbell)\0",
+        u64::from(u.ch.userd_sysmem),
+        u.ch.userd,
+        u.dummy_bar1,
+        u64::from(ce_utils::doorbell_register(nv_rs_core::rmapi::gpu::R620_USERMODE_BASE).unwrap_or(0)),
+    );
+    match push_wait(g, |p| p.ce_init(ce_utils::AMPERE_DMA_COPY_B)) {
+        Ok(_) => Built::Ready,
+        Err(ETIMEDOUT) if g.uvmch.ch.userd_sysmem => {
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 UVM channel: first push did not complete with USERD in system memory, building again with video-memory USERD (ChID, USERD, put)\0",
+                u64::from(g.uvmch.ch.chid),
+                g.uvmch.ch.userd,
+                u64::from(g.uvmch.ring.cpu_put),
+                0,
+            );
+            fail(g, Fail::errno(Step::SelfTest, ETIMEDOUT), true);
+            Built::RetryVideo
+        }
+        Err(e) => {
+            fail(g, Fail::errno(Step::SelfTest, e), true);
+            Built::Failed
+        }
+    }
+}
+
+/// A fresh channel's state (a clean destroy, or before the second build): everything but the session's failure flag,
+/// the registration count and the quarantine.
+fn reset(g: &mut Ga10xGpu) {
+    let u = &mut g.uvmch;
+    u.state = ChState::Off;
+    u.ring.restart();
+    u.ch.build = Default::default();
+    u.ch.held = false;
+    u.ch.chid = 0;
+    u.ch.tsg = 0;
+    u.ch.inst = 0;
+    u.ch.token = 0;
+    u.ch.userd = 0;
+    u.ch.userd_sysmem = false;
+    u.ch.pb_forget();
+    u.dummy_bar1 = 0;
+    u.kicks = 0;
+    u.kick_ns = 0;
+    u.kick_max_ns = 0;
+    u.inval_probed = false;
+}
+
+/// What the submit path needs past the build: with USERD in system memory, the dummy BAR1 word (a kernel-side video
+/// memory page; stock allocates one 4 KiB video page per VA space and CPU-maps it through BAR1,
+/// `nvGpuOpsVaSpaceRetainDummyAlloc`, nv_gpu_ops.c:986-1032), read once here; with USERD in video memory, a read of
+/// its GPPut through the write-combined BAR1 mapping. Either needs the layer's BAR1 mapping (`Ga10xMem::map_bar1_wc`):
+/// without it the channel cannot be rung (ENOENT).
+fn prepare_submit(g: &mut Ga10xGpu) -> Result<(), Fail> {
+    let err = |e: i32| Fail::errno(Step::SelfTest, e);
+    let pci = g.pci;
+    let mut v = 0u32;
+    if g.uvmch.ch.userd_sysmem {
+        let page = g.mem.alloc(0x1000, 0x1000).ok_or(err(ENOMEM))?;
+        g.uvmch.dummy_bar1 = page;
+        let rc = unsafe { nv_rs_pci_bar1_int_read32_irq(pci, page, &mut v) };
+        if rc != 0 {
+            return Err(err(rc));
+        }
+    } else {
+        let rc = unsafe {
+            nv_rs_pci_bar1_int_read32_irq(
+                pci,
+                g.uvmch.ch.userd + u64::from(uc::USERD_GP_PUT),
+                &mut v,
+            )
+        };
+        if rc != 0 {
+            return Err(err(rc));
+        }
+    }
+    Ok(())
+}
+
+/// A failed build or push: Invalid for the session, the failure logged, and what may go released (`ga10x_kchan::release`
+/// with the failure policy: the client freed, nothing below it before GSP-RM confirmed that free, the ChID, TSG id and
+/// instance block kept once GSP-RM had the channel). With `submitted` a push may still be in flight, so the channel
+/// buffer's pages and the self-test's buffers are quarantined first (kept until GSP-RM's unload is confirmed, [`end`]).
+#[inline(never)]
+fn fail(g: &mut Ga10xGpu, f: Fail, submitted: bool) {
+    let b = g.uvmch.ch.build;
+    ga10x_gsp::error(
+        g.pci,
+        b"R620 UVM channel: Invalid, the managed path keeps its own invalidates (step, RM status, errno, client | channel << 1 | pushes submitted << 2)\0",
+        f.step as u64,
+        u64::from(f.status),
+        errno_note(Some(f.errno)),
+        u64::from(b.client) | u64::from(b.channel) << 1 | u64::from(submitted) << 2,
+    );
+    {
+        let _p = Producer::lock();
+        invalid(g);
+    }
+    if submitted {
+        quarantine(g);
+    } else {
+        free_test(g);
+    }
+    release_failed(g);
+}
+
+/// The release of a failed channel (`ga10x_kchan::release`, the failure policy), its pages already quarantined when a
+/// push may still be in flight: the client freed, the ChID and instance block remembered for the RC check while they
+/// stay reserved, the dummy BAR1 page freed (no push writes it) unless GSP-RM may still hold the client.
+fn release_failed(g: &mut Ga10xGpu) {
+    let (chid, inst) = (g.uvmch.ch.chid, g.uvmch.ch.inst);
+    if !kc::release(g, &UVM_KCHAN) && chid != 0 && g.uvmch.q_chid == 0 {
+        // the ids stay reserved: an RC naming them later is still this channel's
+        (g.uvmch.q_chid, g.uvmch.q_inst) = (chid, inst);
+    }
+    let dummy = g.uvmch.dummy_bar1;
+    if dummy != 0 && !g.uvmch.ch.held {
+        g.mem.free(dummy, 0x1000);
+        g.uvmch.dummy_bar1 = 0;
+    }
+}
+
+/// The channel buffer's pages and the self-test's buffers move to the quarantine: no release frees them, [`end`] does
+/// once GSP-RM's unload is confirmed (the self-test's video memory goes with the layer). One channel's worth at most
+/// is quarantined per session (a channel that failed is not built again; the one rebuild after a first push that did
+/// not complete with system-memory USERD quarantines the first).
+fn quarantine(g: &mut Ga10xGpu) {
+    let u = &mut g.uvmch;
+    if u.ch.pb_token != 0 && u.q_pb_token == 0 {
+        u.q_pb_token = u.ch.pb_token;
+        u.ch.pb_forget();
+        // a system-memory USERD is a page of that buffer
+        if u.ch.userd_sysmem {
+            u.ch.userd = 0;
+            u.ch.userd_sysmem = false;
+        }
+    }
+    let (t, q) = (&mut u.test, &mut u.q_test);
+    if q.vram == 0 && q.src.is_null() && q.dst.is_null() && q.scatter == 0 {
+        (q.vram, q.dev, q.src, q.dst, q.scatter) = (t.vram, t.dev, t.src, t.dst, t.scatter);
+        (t.vram, t.dev, t.src, t.dst, t.scatter) =
+            (0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
+        t.scatter_cpu = ptr::null_mut();
+    }
+}
+
+/// The self-test's buffers go (no push targets them any more). The system-memory chunks' DMA mappings go with them
+/// (`nv_rs_uvm_chunk_free`).
+fn free_test(g: &mut Ga10xGpu) {
+    let t = &mut g.uvmch.test;
+    let held = Held {
+        vram: t.vram,
+        dev: t.dev,
+        src: t.src,
+        dst: t.dst,
+        scatter: t.scatter,
+    };
+    (t.vram, t.dev, t.src, t.dst, t.scatter) =
+        (0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
+    t.scatter_cpu = ptr::null_mut();
+    free_held(g, &held, true);
+}
+
+/// Frees `h`: its video memory when `vram` (else it goes with the layer), its chunks with their DMA mappings, its
+/// pages, and the device reference.
+fn free_held(g: &mut Ga10xGpu, h: &Held, vram: bool) {
+    if vram && h.vram != 0 {
+        g.mem.free(h.vram, u64::from(uc::SELF_TEST_BYTES));
+    }
+    unsafe {
+        if !h.src.is_null() {
+            nv_rs_uvm_chunk_free(h.src);
+        }
+        if !h.dst.is_null() {
+            nv_rs_uvm_chunk_free(h.dst);
+        }
+        if h.scatter != 0 {
+            nv_rs_rmapi_os_free_pages(h.scatter);
+        }
+        if !h.dev.is_null() {
+            nv_rs_uvm_dev_put(h.dev);
+        }
+    }
+}
+
+/// The self-test's buffers: 2 MiB of kernel-side video memory, two order-9 system chunks with one DMA mapping each,
+/// and the scattered pages with one DMA mapping each.
+fn alloc_test(g: &mut Ga10xGpu) -> Result<(), i32> {
+    let bytes = u64::from(uc::SELF_TEST_BYTES);
+    g.uvmch.test.vram = g.mem.alloc(bytes, 0x1000).ok_or(ENOMEM)?;
+    let dev = unsafe { nv_rs_uvm_dev_get(g.gpu_id) };
+    g.uvmch.test.dev = dev;
+    for which in 0..2 {
+        let kva = unsafe { nv_rs_uvm_chunk_alloc(9) };
+        if kva.is_null() {
+            return Err(ENOMEM);
+        }
+        let mut dma = 0u64;
+        let rc = unsafe { nv_rs_uvm_chunk_dma_map(dev, g.gpu_id, kva, bytes, &mut dma) };
+        let t = &mut g.uvmch.test;
+        if which == 0 {
+            (t.src, t.src_dma) = (kva, dma);
+        } else {
+            (t.dst, t.dst_dma) = (kva, dma);
+        }
+        if rc != 0 {
+            return Err(rc);
+        }
+    }
+    let n = u64::from(uc::SCATTER_PAGES);
+    let mut token = 0u64;
+    let st = unsafe {
+        nv_rs_rmapi_os_alloc_pages(
+            n,
+            0x1000,
+            false,
+            nv_rs_core::gpu::kchan::MEMORY_CACHED,
+            &mut token,
+        )
+    };
+    if st != 0 {
+        return Err(ENOMEM);
+    }
+    g.uvmch.test.scatter = token;
+    if unsafe { nv_rs_rmapi_os_kernel_map(token, n << 12) } != 0 {
+        return Err(ENOMEM);
+    }
+    let cpu = unsafe { nv_rs_rmapi_os_kernel_addr(token) };
+    if cpu.is_null() {
+        return Err(ENOMEM);
+    }
+    g.uvmch.test.scatter_cpu = cpu.cast();
+    for i in 0..uc::SCATTER_PAGES as usize {
+        let mut dma = 0u64;
+        if unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, token, i as u64, &mut dma) } != 0 {
+            return Err(ENOMEM);
+        }
+        g.uvmch.test.scatter_dma[i] = dma;
+    }
+    Ok(())
+}
+
+/// A word of a CPU buffer the self-test owns.
+fn rd(base: *mut c_void, word: u32) -> u32 {
+    unsafe { ptr::read_volatile(base.cast::<u32>().add(word as usize)) }
+}
+
+fn wr(base: *mut c_void, word: u32, v: u32) {
+    unsafe { ptr::write_volatile(base.cast::<u32>().add(word as usize), v) }
+}
+
+fn checksum(base: *mut c_void, words: u32) -> u64 {
+    let mut c = uc::Checksum::new();
+    for i in 0..words {
+        c.add(rd(base, i));
+    }
+    c.value()
+}
+
+/// The self-test's budget (`uvm_channel::SELF_TEST_BUDGET_NS`), checked between its steps.
+fn over_budget(start: u64) -> Result<(), Fail> {
+    if ga10x_gsp::now_ns().saturating_sub(start) > uc::SELF_TEST_BUDGET_NS {
+        return Err(Fail::errno(Step::SelfTest, ETIMEDOUT));
+    }
+    Ok(())
+}
+
+/// The build's self-test (deviation (f); managed plan hardware unknowns U7, U9, U10), after `channel_init`'s first
+/// push completed:
+/// 1. memset_8 of a kernel-side video memory page (`uvm_hal_turing_ce_memset_8`, physical LOCAL_FB), checked through
+///    the PRAMIN window at its first, middle and last word, then copied to system memory and checked whole;
+/// 2. copies system -> video -> system for every size from 4 KiB to 2 MiB, each through a 2 MiB order-9 chunk with one
+///    DMA mapping (COHERENT_SYSMEM physical), each checked with a checksum of the whole size;
+/// 3. bandwidth: eight 2 MiB copies in one push, each way (the CE's MB/s, unknown U9);
+/// 4. [`uc::SCATTER_PAGES`] scattered 4 KiB system pages through the IOMMU, one copy each, into video memory and back
+///    in reverse page order, every page checked;
+/// 5. 64 empty pushes (only the tracking semaphore release), their submit-to-completion round trip (unknown U10);
+/// 6. the GP100_UVM_SW SET_OBJECT on subchannel 5, the second half of `channel_init` (`uvm_hal_turing_host_init`,
+///    uvm_turing_host.c:31-35), last, so a GSP-RM that does not service it (unknown U7) leaves the numbers above in
+///    the log first.
+///
+/// Every push is waited for; the whole is bounded by `uvm_channel::SELF_TEST_BUDGET_NS` between steps and 4 s per
+/// wait. Notes give the numbers; any error is a failure of the build.
+#[inline(never)]
+fn self_test(g: &mut Ga10xGpu) -> Result<(), Fail> {
+    let err = |e: i32| Fail::errno(Step::SelfTest, e);
+    let start = ga10x_gsp::now_ns();
+    let t = &g.uvmch.test;
+    let (vram, src, src_dma, dst, dst_dma) = (t.vram, t.src, t.src_dma, t.dst, t.dst_dma);
+    let words = |bytes: u32| bytes / 4;
+    // 1. memset_8 of a video page, checked through PRAMIN and through a copy to system memory
+    for w in [0u64, 0x800, 0xffc] {
+        g.mem.wr32(vram + w, uc::PRE_PATTERN);
+    }
+    let ns = push_wait(g, |p| {
+        p.memset_8(
+            Address::Physical(Aperture::Vid, vram),
+            uc::MEMSET_VALUE,
+            0x1000,
+        )
+    })
+    .map_err(err)?;
+    let (lo, hi) = (uc::MEMSET_VALUE as u32, (uc::MEMSET_VALUE >> 32) as u32);
+    let seen = [
+        g.mem.rd32(vram),
+        g.mem.rd32(vram + 0x800),
+        g.mem.rd32(vram + 0xffc),
+    ];
+    if seen != [lo, lo, hi] {
+        ga10x_gsp::error(
+            g.pci,
+            b"R620 UVM channel: memset_8 completed but the page reads otherwise (first, middle, last word, expected low)\0",
+            u64::from(seen[0]),
+            u64::from(seen[1]),
+            u64::from(seen[2]),
+            u64::from(lo),
+        );
+        return Err(err(EIO));
+    }
+    for i in 0..words(0x1000) {
+        wr(dst, i, 0);
+    }
+    push_wait(g, |p| {
+        p.memcopy(
+            Address::Physical(Aperture::Sys, dst_dma),
+            Address::Physical(Aperture::Vid, vram),
+            0x1000,
+        )
+    })
+    .map_err(err)?;
+    if let Some(i) = (0..words(0x1000)).find(|&i| rd(dst, i) != if i % 2 == 0 { lo } else { hi }) {
+        ga10x_gsp::error(
+            g.pci,
+            b"R620 UVM channel: the memset page copied to system memory differs (word, read, memset ns)\0",
+            u64::from(i),
+            u64::from(rd(dst, i)),
+            ns,
+            0,
+        );
+        return Err(err(EIO));
+    }
+    over_budget(start)?;
+    // 2. every size, system -> video -> system, checked whole
+    let (mut h2d_ns, mut d2h_ns) = (0u64, 0u64);
+    for (k, &size) in uc::SELF_TEST_SIZES.iter().enumerate() {
+        let seed = 0x5e1f_0000 | k as u32;
+        for i in 0..words(size) {
+            wr(src, i, uc::pattern(seed, i));
+            wr(dst, i, !uc::pattern(seed, i));
+        }
+        let size64 = u64::from(size);
+        h2d_ns = push_wait(g, |p| {
+            p.memcopy(
+                Address::Physical(Aperture::Vid, vram),
+                Address::Physical(Aperture::Sys, src_dma),
+                size64,
+            )
+        })
+        .map_err(err)?;
+        d2h_ns = push_wait(g, |p| {
+            p.memcopy(
+                Address::Physical(Aperture::Sys, dst_dma),
+                Address::Physical(Aperture::Vid, vram),
+                size64,
+            )
+        })
+        .map_err(err)?;
+        let (a, b) = (checksum(src, words(size)), checksum(dst, words(size)));
+        if a != b {
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 UVM channel: copy round trip differs (bytes, source checksum, result checksum)\0",
+                size64,
+                a,
+                b,
+                0,
+            );
+            return Err(err(EIO));
+        }
+        over_budget(start)?;
+    }
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 UVM channel: copies 4 KiB to 2 MiB checked (sizes, last H2D ns, last D2H ns, chunk DMA 2 MiB-aligned)\0",
+        uc::SELF_TEST_SIZES.len() as u64,
+        h2d_ns,
+        d2h_ns,
+        u64::from(src_dma % (2 << 20) == 0) | u64::from(dst_dma % (2 << 20) == 0) << 1,
+    );
+    // 3. bandwidth both ways: eight 2 MiB copies per push
+    let total = u64::from(uc::BANDWIDTH_COPIES) * u64::from(uc::SELF_TEST_BYTES);
+    let copies = |p: &mut Push<PbSink>, to_vid: bool| -> uvm_push::Result<()> {
+        for _ in 0..uc::BANDWIDTH_COPIES {
+            let (d, s) = if to_vid {
+                (
+                    Address::Physical(Aperture::Vid, vram),
+                    Address::Physical(Aperture::Sys, src_dma),
+                )
+            } else {
+                (
+                    Address::Physical(Aperture::Sys, dst_dma),
+                    Address::Physical(Aperture::Vid, vram),
+                )
+            };
+            p.memcopy(d, s, u64::from(uc::SELF_TEST_BYTES))?;
+        }
+        Ok(())
+    };
+    let h2d = push_wait(g, |p| copies(p, true)).map_err(err)?;
+    let d2h = push_wait(g, |p| copies(p, false)).map_err(err)?;
+    over_budget(start)?;
+    // 4. scattered pages through the IOMMU, one copy each, into video memory and back in reverse page order
+    let (n, nruns, sh2d, sd2h) = scatter_test(g, vram)?;
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 UVM channel: CE bandwidth (bytes each way, H2D MB/s, D2H MB/s, 0)\0",
+        total,
+        uc::mb_per_s(total, h2d),
+        uc::mb_per_s(total, d2h),
+        0,
+    );
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 UVM channel: scattered 4 KiB system pages checked (pages, DMA runs, H2D MB/s, D2H MB/s)\0",
+        u64::from(n),
+        nruns,
+        uc::mb_per_s(u64::from(n) << 12, sh2d),
+        uc::mb_per_s(u64::from(n) << 12, sd2h),
+    );
+    over_budget(start)?;
+    // 5. empty pushes: submit-to-completion round trips
+    let (mut min, mut max, mut sum) = (u64::MAX, 0u64, 0u64);
+    for _ in 0..64 {
+        let ns = push_wait(g, |_| Ok(())).map_err(err)?;
+        min = min.min(ns);
+        max = max.max(ns);
+        sum = sum.saturating_add(ns);
+    }
+    let u = &g.uvmch;
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 UVM channel: empty push round trips (pushes, min ns, mean ns, max ns)\0",
+        64,
+        min,
+        sum / 64,
+        max,
+    );
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 UVM channel: GPPut and doorbell hand-offs (hand-offs, mean ns, max ns, USERD in system memory)\0",
+        u.kicks,
+        u.kick_ns.checked_div(u.kicks).unwrap_or(0),
+        u.kick_max_ns,
+        u64::from(u.ch.userd_sysmem),
+    );
+    over_budget(start)?;
+    // the copies are done: the buffers go before the last step (no push of it targets them)
+    free_test(g);
+    // 6. GP100_UVM_SW SET_OBJECT on subchannel 5 (unknown U7)
+    let ns = push_wait(g, |p| p.host_init()).map_err(err)?;
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 UVM channel: GP100_UVM_SW SET_OBJECT on subchannel 5 executed (round trip ns, payload, 0, 0)\0",
+        ns,
+        g.uvmch.ring.completed,
+        0,
+        0,
+    );
+    Ok(())
+}
+
+/// The self-test's scattered pages (step 4): each 4 KiB system page, with a DMA mapping of its own through the
+/// IOMMU, copied into video memory at `vram` + its index, then copied back in reverse page order, every page checked.
+/// `(pages, DMA runs among them, H2D ns, D2H ns)`.
+#[inline(never)]
+fn scatter_test(g: &mut Ga10xGpu, vram: u64) -> Result<(u32, u64, u64, u64), Fail> {
+    let err = |e: i32| Fail::errno(Step::SelfTest, e);
+    let n = uc::SCATTER_PAGES;
+    let scatter = g.uvmch.test.scatter_cpu.cast::<c_void>();
+    let mut runs = nv_rs_core::gpu::kchan::PageRuns::new(0);
+    let mut nruns = 0u64;
+    for i in 0..n {
+        nruns += u64::from(runs.push(g.uvmch.test.scatter_dma[i as usize]).is_some());
+        for w in 0..1024u32 {
+            wr(scatter, i * 1024 + w, uc::pattern(0x5ca7_0000 | i, w));
+        }
+    }
+    nruns += u64::from(runs.finish().is_some());
+    // one push of a copy per page each way; the DMA addresses are read from the layer between `begin` and `end`
+    // (no RPC, no worker request, no sleep)
+    let mut pushing = begin_push(g).map_err(err)?;
+    for i in 0..n {
+        let dma = g.uvmch.test.scatter_dma[i as usize];
+        pushing
+            .push
+            .memcopy(
+                Address::Physical(Aperture::Vid, vram + (u64::from(i) << 12)),
+                Address::Physical(Aperture::Sys, dma),
+                0x1000,
+            )
+            .map_err(|e| err(push_errno(e)))?;
+    }
+    let payload = end_push(g, pushing).map_err(err)?;
+    let h2d = wait(g, payload, uc::WAIT_SPIN_US).map_err(err)?;
+    for w in 0..n * 1024 {
+        wr(scatter, w, 0);
+    }
+    let mut pushing = begin_push(g).map_err(err)?;
+    for i in 0..n {
+        let dma = g.uvmch.test.scatter_dma[i as usize];
+        let from = u64::from(n - 1 - i);
+        pushing
+            .push
+            .memcopy(
+                Address::Physical(Aperture::Sys, dma),
+                Address::Physical(Aperture::Vid, vram + (from << 12)),
+                0x1000,
+            )
+            .map_err(|e| err(push_errno(e)))?;
+    }
+    let payload = end_push(g, pushing).map_err(err)?;
+    let d2h = wait(g, payload, uc::WAIT_SPIN_US).map_err(err)?;
+    for i in 0..n {
+        let want = n - 1 - i;
+        if let Some(w) =
+            (0..1024u32).find(|&w| rd(scatter, i * 1024 + w) != uc::pattern(0x5ca7_0000 | want, w))
+        {
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 UVM channel: scattered page copied back differs (page, word, read)\0",
+                u64::from(i),
+                u64::from(w),
+                u64::from(rd(scatter, i * 1024 + w)),
+                0,
+            );
+            return Err(err(EIO));
+        }
+    }
+    Ok((n, nruns, h2d, d2h))
+}
+
+/// A GPU VA space of the R620 GPU got its page directory (`KernelUvmBackend::set_page_directory`, UVM_REGISTER_GPU_VASPACE;
+/// the RM API node's lock and the UVM lock held): the first one after a build gets one pushed MEM_OP TLB invalidate of
+/// its PDB (`uvm_hal_ampere_host_tlb_invalidate_all`, uvm_ampere_host.c:209-267: all levels, depth 0 as uvm_mmu.c:1225,
+/// a SYS membar, the PDB in coherent system memory), waited for, its round trip noted (unknown U7: a C7B5 channel's
+/// MEM_OP on a page directory it does not own). A failure makes the channel Invalid; the UVM path keeps its own
+/// invalidates either way.
+#[inline(never)]
+pub(crate) fn vaspace_registered(gpu_id: u32, pdb: u64) {
+    if mode() == 0 || pdb == 0 {
+        return;
+    }
+    let Some(g) = crate::gsp_client::r620_get(gpu_id) else {
+        return;
+    };
+    if g.uvmch.state != ChState::Ready || g.uvmch.inval_probed {
+        return;
+    }
+    g.uvmch.inval_probed = true;
+    let phys = Phys {
+        address: pdb,
+        aperture: Aperture::Sys,
+    };
+    match push_wait(g, |p| p.tlb_invalidate_all(phys, 0, Membar::Sys)) {
+        Ok(ns) => ga10x_gsp::note(
+            g.pci,
+            b"R620 UVM channel: pushed TLB invalidate of a UVM page directory (PDB, aperture SYS_COH, round trip ns, payload)\0",
+            pdb,
+            2,
+            ns,
+            g.uvmch.ring.completed,
+        ),
+        Err(e) => {
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 UVM channel: pushed TLB invalidate failed (PDB, errno, 0, 0)\0",
+                pdb,
+                errno_note(Some(e)),
+                0,
+                0,
+            );
+            if e != EINVAL {
+                fail(g, Fail::errno(Step::SelfTest, e), true);
+            }
+        }
+    }
+}
+
+/// The last UVM release of the GPU: the channel goes, as `uvm_channel_manager_destroy` ends a GPU's channels. A Ready
+/// channel's pushes are waited for (4 s); then, idle, its client is freed and everything goes once GSP-RM confirmed
+/// that free (`ga10x_kchan::release_idle`: buffers, ChID, TSG id, instance block), so the next registration builds a
+/// fresh one. A channel that is not idle or failed keeps the failure policy ([`fail`]): quarantined, not built again.
+#[inline(never)]
+fn destroy(g: &mut Ga10xGpu) {
+    match g.uvmch.state {
+        ChState::Off => return,
+        ChState::Invalid => {
+            // a failure released what it could already; after an RC (no release yet) the client goes here, its
+            // channel's pages quarantined
+            if g.uvmch.ch.build.client {
+                ga10x_gsp::note(
+                    g.pci,
+                    b"R620 UVM channel: last UVM release of an Invalid channel, its client is freed and its pages stay quarantined (ChID)\0",
+                    u64::from(g.uvmch.ch.chid),
+                    0,
+                    0,
+                    0,
+                );
+                quarantine(g);
+                release_failed(g);
+            }
+            return;
+        }
+        ChState::Ready => {}
+    }
+    let last = g.uvmch.ring.queued;
+    if let Err(e) = wait(g, last, 0) {
+        fail(g, Fail::errno(Step::SelfTest, e), true);
+        return;
+    }
+    {
+        let _p = Producer::lock();
+        g.uvmch.state = ChState::Off;
+    }
+    free_test(g);
+    let ids = kc::release_idle(g, &UVM_KCHAN);
+    if g.uvmch.ch.held {
+        // GSP-RM did not confirm the free: its memory stays (`release_idle`'s note), and it is not built again
+        g.uvmch.failed = true;
+        return;
+    }
+    let dummy = g.uvmch.dummy_bar1;
+    if dummy != 0 {
+        g.mem.free(dummy, 0x1000);
+    }
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 UVM channel: destroyed at the GPU's last UVM release (pushes, ids freed, GPPut hand-offs, 0)\0",
+        g.uvmch.ring.queued,
+        u64::from(ids),
+        g.uvmch.kicks,
+        0,
+    );
+    reset(g);
+}
+
+/// The R620 session ends (`gsp_client::r620_unpublish`, on the runtime worker, the RM API node's lock held, before the
+/// teardown sweep and the BAR1 mapping's unmap): a Ready channel's pending pushes are waited for (1 s, sleeping
+/// polls, system memory only) and it stops taking pushes (Off), so nothing reaches the BAR1 mapping or the doorbell
+/// after this. Its client is freed by the worker's stop ([`teardown`]) and its pages after GSP-RM's unload ([`end`]).
+pub(crate) fn session_end(g: &mut Ga10xGpu) {
+    // never built (`uvm_r620_kchan=0`), destroyed, or failed: nothing takes pushes
+    if g.uvmch.state != ChState::Ready {
+        return;
+    }
+    let start = ga10x_gsp::now_ns();
+    loop {
+        let (idle, state) = {
+            let _p = Producer::lock();
+            if g.uvmch.state == ChState::Ready {
+                poll(g);
+            }
+            (g.uvmch.ring.idle(), g.uvmch.state)
+        };
+        if state != ChState::Ready
+            || idle
+            || ga10x_gsp::now_ns().saturating_sub(start) > 1_000_000_000
+        {
+            break;
+        }
+        ga10x_gsp::sleep_us(20);
+    }
+    let _p = Producer::lock();
+    if g.uvmch.state == ChState::Ready {
+        g.uvmch.state = ChState::Off;
+        if !g.uvmch.ring.idle() {
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 UVM channel: session end with pushes pending, its pages wait for GSP-RM's unload (queued, completed)\0",
+                g.uvmch.ring.queued,
+                g.uvmch.ring.completed,
+                0,
+                0,
+            );
+        }
+    }
+}
+
+/// The session's end on the runtime worker, as the scrubber's (`ga10x_scrub::teardown`; stock frees UVM's session
+/// client when the GPU's last UVM user goes, before GSP-RM's unload): the client GSP-RM may still hold is freed with
+/// `free` (the worker's FREE), its answer noted. Nothing is sent without one.
+pub(crate) fn teardown(g: &mut Ga10xGpu, free: impl FnOnce(u32) -> Result<u32, i32>) {
+    let b = g.uvmch.ch.build;
+    if !b.teardown_free() {
+        return;
+    }
+    let start = ga10x_gsp::now_ns();
+    let r = free(uc::handle::CLIENT);
+    let ns = ga10x_gsp::now_ns().saturating_sub(start);
+    g.uvmch.ch.build = b.teardown_freed(r);
+    let (status, errno) = (u64::from(r.unwrap_or(0)), errno_note(r.err()));
+    if r == Ok(0) {
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 UVM channel: teardown client free (status, errno, ns, state)\0",
+            status,
+            errno,
+            ns,
+            g.uvmch.state as u64,
+        );
+    } else {
+        ga10x_gsp::error(
+            g.pci,
+            b"R620 UVM channel: teardown client free not confirmed, GSP-RM's unload ends it (status, errno, ns, state)\0",
+            status,
+            errno,
+            ns,
+            g.uvmch.state as u64,
+        );
+    }
+}
+
+/// The layer goes after GSP-RM's unload (`ga10x::end_r620`): the channel buffer's pages, the quarantined ones and the
+/// self-test's system memory are freed when GSP-RM confirmed the stop, else kept (as the layer's other system memory).
+/// The video memory goes with the layer.
+pub(crate) fn end(g: &mut Ga10xGpu, gsp_stopped: bool) {
+    let u = &g.uvmch;
+    let held = u.ch.pb_token != 0
+        || u.q_pb_token != 0
+        || !u.test.src.is_null()
+        || u.test.scatter != 0
+        || !u.q_test.src.is_null()
+        || u.q_test.scatter != 0;
+    if gsp_stopped {
+        let (pb, q_pb) = (u.ch.pb_token, u.q_pb_token);
+        unsafe {
+            if pb != 0 {
+                nv_rs_rmapi_os_free_pages(pb);
+            }
+            if q_pb != 0 {
+                nv_rs_rmapi_os_free_pages(q_pb);
+            }
+        }
+        g.uvmch.q_pb_token = 0;
+        // the video memory goes with the layer
+        let t = &mut g.uvmch.test;
+        let test = Held {
+            vram: 0,
+            dev: t.dev,
+            src: t.src,
+            dst: t.dst,
+            scatter: t.scatter,
+        };
+        (t.vram, t.dev, t.src, t.dst, t.scatter) =
+            (0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
+        t.scatter_cpu = ptr::null_mut();
+        let q = &mut g.uvmch.q_test;
+        let quarantined = Held {
+            vram: 0,
+            dev: q.dev,
+            src: q.src,
+            dst: q.dst,
+            scatter: q.scatter,
+        };
+        (q.vram, q.dev, q.src, q.dst, q.scatter) =
+            (0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
+        free_held(g, &test, false);
+        free_held(g, &quarantined, false);
+    } else if held {
+        ga10x_gsp::error(
+            g.pci,
+            b"R620 UVM channel: GSP-RM not confirmed stopped, its pages are kept\0",
+            0,
+            0,
+            0,
+            0,
+        );
+    }
+    g.uvmch.ch.pb_forget();
+    g.uvmch.state = ChState::Off;
+}
+
+/// GSP-RM reported an RC (`RC_TRIGGERED` of the PF): whether it names the UVM channel (`RcTriggered::names`, by ChID
+/// or instance block, as `_kgspRpcRCTriggered` finds a kernel channel, kernel_gsp.c:847-866). If it does, the channel
+/// is kernel-owned: the RC is logged, the channel is Invalid from here on (its pages and ids stay quarantined), and the
+/// caller hands it to no client channel. Deviation (fail-safe, as the scrubber's): stock UVM sees a channel error on
+/// its next wait (`uvm_channel_check_errors`) and stops the GPU's work.
+pub(crate) fn rc_triggered(g: &mut Ga10xGpu, rc: &RcTriggered) -> bool {
+    let (chid, inst) = (g.uvmch.ch.chid, g.uvmch.ch.inst);
+    let (q_chid, q_inst) = (g.uvmch.q_chid, g.uvmch.q_inst);
+    if !rc.names(chid, inst) {
+        if !rc.names(q_chid, q_inst) {
+            return false;
+        }
+        // the quarantined channel: kernel-owned, nothing to change
+        ga10x_gsp::error(
+            g.pci,
+            b"R620 UVM channel RC on its quarantined channel (ChID, exception, engine, 0)\0",
+            u64::from(q_chid),
+            u64::from(rc.except_type),
+            u64::from(rc.engine),
+            0,
+        );
+        return true;
+    }
+    let _p = Producer::lock();
+    let before = g.uvmch.state;
+    invalid(g);
+    ga10x_gsp::error(
+        g.pci,
+        b"R620 UVM channel RC: channel invalid (ChID, exception, engine, state before)\0",
+        u64::from(chid),
+        u64::from(rc.except_type),
+        u64::from(rc.engine),
+        before as u64,
+    );
+    true
+}

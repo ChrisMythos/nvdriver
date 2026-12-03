@@ -66,6 +66,10 @@ int nv_rs_pci_bar1_int_zero(struct nv_rs_pci *pci, u64 offset, u64 bytes, u64 ba
  * across the stores (the caller holds the RM API node's lock, which keeps the
  * mapping alive); *nonzero counts pieces whose read back was not zero. */
 int nv_rs_pci_bar1_int_zero_client(struct nv_rs_pci *pci, u64 offset, u64 bytes, u64 *nonzero);
+/* One word of that mapping, without the access mutex (the R620 UVM kernel channel's GPPut store and dummy BAR1
+ * read, managed plan S2 step B); the caller keeps the mapping alive (see pci_adapter.c). */
+int nv_rs_pci_bar1_int_read32_irq(struct nv_rs_pci *pci, u64 offset, u32 *value);
+int nv_rs_pci_bar1_int_write32_irq(struct nv_rs_pci *pci, u64 offset, u32 value);
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
 int nv_rs_pci_bar0_fill32(struct nv_rs_pci *pci, u64 offset, u32 value, u32 count);

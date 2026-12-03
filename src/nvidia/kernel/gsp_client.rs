@@ -695,6 +695,9 @@ pub(crate) fn r620_unpublish() -> *mut Ga10xGpu {
         );
         // while the BAR1 window, the write-combined mapping and GSP-RM are all still up
         if let Some(g) = r620_get(gpu_id) {
+            // the UVM kernel channel stops taking pushes (managed plan S2): nothing reaches the BAR1 mapping or its
+            // doorbell after this; its client goes with the worker's stop, its pages after GSP-RM's unload
+            crate::ga10x_uvmch::session_end(g);
             r620_teardown_sweep(g);
         }
         // the core's scrub-on-free list ends with the session (scrub plan S12); unarmed (`r620_scrub_ce` 0 or 1) it

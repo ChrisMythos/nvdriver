@@ -89,6 +89,39 @@ module_param(uvm_managed_sys2m, uint, 0444);
 MODULE_PARM_DESC(uvm_managed_sys2m,
                  "uvm_managed=1: 2 MiB sysmem PTEs for full 2 MiB-aligned chunks (1, default) or 4 KiB only (0)");
 
+/* The R620 UVM kernel copy-engine channel (managed plan S2, src/nvidia/kernel/ga10x_uvmch.rs), read by Rust through
+ * nv_rs_uvm_r620_kchan(): 0 (default) never builds it, so the module behaves as without it; 1 builds it at the R620
+ * GPU's first UVM_REGISTER_GPU and self-tests it; 2 the same, and (plan step C) routes the managed path's TLB
+ * invalidates through it. Any other value counts as 0. */
+static unsigned int uvm_r620_kchan;
+module_param(uvm_r620_kchan, uint, 0444);
+MODULE_PARM_DESC(uvm_r620_kchan,
+                 "R620 UVM kernel CE channel: 0 never (default), 1 build and self-test, 2 also route managed invalidates");
+
+u32 nv_rs_uvm_r620_kchan(void);
+u32 nv_rs_uvm_r620_kchan(void)
+{
+    return uvm_r620_kchan;
+}
+
+/* The UVM kernel channel's ring producer (stock serializes a channel's pushes with its pool lock,
+ * channel_pool_lock in uvm_channel_end_push, uvm_channel.c:1495-1601): held across one push's begin, methods and
+ * submit, and across each progress update. Innermost: nothing takes another lock while holding it (its holders may
+ * hold the RM API node lock and nv_rs_uvm_lock, taken before it), and it sleeps only in its waits' poll interval. */
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex);
+
+void nv_rs_uvm_kchan_lock(void);
+void nv_rs_uvm_kchan_lock(void)
+{
+    mutex_lock(&nv_rs_uvm_kchan_mutex);
+}
+
+void nv_rs_uvm_kchan_unlock(void);
+void nv_rs_uvm_kchan_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_kchan_mutex);
+}
+
 static atomic_t nv_rs_uvm_fault_poll_active = ATOMIC_INIT(0);
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_uvm_fault_work, nv_rs_uvm_fault_work_fn);
