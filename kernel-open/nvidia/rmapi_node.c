@@ -370,6 +370,24 @@ bool nv_rs_rmapi_r620_vram_zero(void)
     return r620_vram_zero;
 }
 
+/*
+ * Ada on GSP-RM 620: the VRAM scrubber's copy-engine channel (VRAM scrub plan Stage 2, ga10x_scrub.rs), stock's PMA
+ * scrub-on-free CeUtils channel (mem_scrub.c, ce_utils.c). 0 (default): never built; Stage 1's zero on allocation
+ * (r620_vram_zero) is the only scrub, exactly as without this parameter. 1: built at the session's first device open
+ * and self-tested on a kernel-side video memory page, nothing else uses it. 2: as 1, and also scrubs freed client
+ * memory once that is wired (plan S11/S12; until then the same as 1). Any other value counts as 0. Experimental until
+ * hardware validated it. Read-only after load.
+ */
+static unsigned int r620_scrub_ce;
+module_param(r620_scrub_ce, uint, 0444);
+MODULE_PARM_DESC(r620_scrub_ce,
+                 "Ada on GSP-RM 620: VRAM scrubber copy-engine channel (0=off [default], 1=build and self-test only, 2=also scrub freed VRAM once supported; experimental)");
+unsigned int nv_rs_rmapi_r620_scrub_ce(void);
+unsigned int nv_rs_rmapi_r620_scrub_ce(void)
+{
+    return r620_scrub_ce;
+}
+
 /* The order-0 system-memory page pool of nv-vm.c (nv_page_pool_t, nv-vm.c:332-349): one per memory node, made at
  * load (nv_init_page_pools, nv-vm.c:812-836). Freed pages go on `dirty` and a work item clears them onto `clean`;
  * an allocation takes clean pages first, then dirty ones it clears itself, and gets the rest from the kernel. Pages
