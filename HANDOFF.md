@@ -1,6 +1,6 @@
 # Rust NVIDIA driver reconstruction: handoff
 
-Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A and step B offline notes added later on branch `managed-s2`) below. The previous handoff, with the full dated history
+Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`) below. The previous handoff, with the full dated history
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
@@ -372,6 +372,112 @@ hardware):**
   and the QEMU guest with and without `--iommu`, both passing on the first run. `pci_adapter.c` is unchanged. The
   hardware expectations are the step B list above, with the fallback wording as corrected there. Nothing here has
   been seen on hardware.
+
+**S2 step C (branch `managed-s2`, commits C1-C4 after the step B review fixes; offline only, nothing of it has run on
+hardware):** `uvm_r620_kchan=2` ("Mode 2" of the plan) pushes the managed path's TLB invalidates on UvmCh. The branch
+pointer had stayed at the round-1 step B (`84e4a174`); step C is built on the reviewed fixes (`cd032662`), so the
+branch now carries them too. No default changed: with `uvm_r620_kchan=0` (default) or `1` nothing below runs (every
+hook returns, `uvm_channel::invalidate_route` gives the worker's path), and `uvm_r620_kchan_hang` defaults to 0.
+- What mode 2 changes. Before, every managed-path invalidate of the R620 GPU was `MemOp::TlbInvalidate` (VF
+  MMU_INVALIDATE of every PDB) through the RM request slot on the runtime worker (`gsp_client::r620_flush_tlb`): behind
+  an RPC in flight the slot wait could last up to 20 s with `mmap_lock` and `nv_rs_uvm_lock` held (the plan's judge
+  flaw). Now `ga10x_uvmch::tlb_invalidate` pushes stock's `tlb_invalidate_all` (uvm_ampere_host.c:209-267) of the
+  tree's root (SYS_COH PDB, depth 0) and waits for the push (4 s limit), as stock invalidates a GPU VA space's page tree
+  from its MEMOPS channel (`uvm_tlb_batch_end` -> `tlb_batch_flush_invalidate_all`, uvm_tlb_batch.c:80-108). Membar as
+  stock's `block_pte_op_membar` (uvm_va_block.c:6549-6559): an Upgrade (MAP) none, a Downgrade (revoke of system
+  memory, `uvm_hal_downgrade_membar_type` uvm_hal.c:780-795) SYS, i.e. ACK GLOBALLY + SYSMEMBAR: the same two fields the
+  worker's VF invalidate sets for a downgrade (`gsp_client::vf_tlb_invalidate`). Words checked against the stock HAL
+  vectors (`uvm_channel_tests::the_pushed_invalidate_is_stocks_tlb_invalidate_all`).
+- Fallback (`uvm_channel::route_invalidate`, tested with every outcome): anything but a completed push (channel Off or
+  Invalid, ring busy, a register access failing after the GPFIFO entry was committed, a 4 s timeout, an RC, the
+  session's end meanwhile) runs the worker's invalidate exactly as before, which keeps the `R620_TLB_STALE` policy. A
+  downgrade's pages are freed only after one of the two completed. A completed push does not clear `R620_TLB_STALE`
+  (it covers one PDB). A failure in this path only marks the channel Invalid (its callers send no RPC); its client and
+  pages go at the GPU's last UVM release (`destroy`'s Invalid branch: quarantine and client free) or with the session.
+- Routed call sites, with the locks each holds (order: RM API node lock -> `mmap_lock` -> `nv_rs_uvm_lock` -> UvmCh
+  producer -> `ctx->lock`):
+  - `flush_tree_tlb_nonblocking`: `.mmap` (mode 0's eager map, Upgrade, and its failure Downgrade; mode 1's block map,
+    Upgrade, and PDE0 merge, Downgrade), `vm_ops->close` of managed VMAs (mode 0 range free, mode 1 close and free,
+    Downgrade), `vm_ops->open` when a split fails: `mmap_lock` + `nv_rs_uvm_lock`. At an mm's teardown the close holds
+    the dying mm's `mmap_lock` + `nv_rs_uvm_lock` (the user-channel stop before it took and dropped the node lock).
+    UVM_REGISTER_GPU_VASPACE's H4 `map_into_new_tree` merges: node lock + `nv_rs_uvm_lock`. Module unload:
+    `nv_rs_uvm_lock` alone (the session is over by then: worker path).
+  - `flush_tree_tlb_blocking` (new): `managed_prefetch_gpu` (UVM_MIGRATE / SetAccessedBy, Upgrade),
+    `invalidate_before_destroy` and `run_deferred_tlb_flush(true)` (Downgrade): node lock + `nv_rs_uvm_lock`.
+  - Not routed (not the managed path, still the worker's invalidate): semaphore-pool unmaps (also under `mmap_lock`
+    at VMA close), external mappings, channel resources, SKED-reflected mappings, `kchan::release`'s flush.
+  - Proof of no inversion: the producer is taken last by every holder and nothing is taken under it except, for the
+    node-lock holders' live token read (step B pushes), the DMA adapter's leaf `ctx->lock`; mode 2 rings with the
+    token read at the build (`Token::Built`) and takes nothing under it. No producer holder takes `mmap_lock`,
+    `nv_rs_uvm_lock`, the node lock, the RM request slot or the runtime worker, or sleeps (waits take it per poll). The
+    other producer takers are node-lock holders: `session_end` (`r620_unpublish`), `rc_triggered` (event work, and the
+    drain below), every step B push. Build, self-test and destroy hold `nv_rs_uvm_lock`, as every mode 2 caller does,
+    so no build or destroy runs while a mode 2 invalidate waits. Without the node lock the layer's life is proven by
+    `LIVE`, published and withdrawn under the producer with every change to or from Ready; `session_end` withdraws it
+    before the layer, the BAR1 mapping and the channel buffer can go, and the wait looks the channel up again at
+    every poll. Lockdep on a debug kernel is still the hardware-side check (managed list item 3).
+- C2, the step B review's prerequisites: state changes under the producer (`set_state`, `LIVE`); registrations
+  counted per session (`REGS` outside the layer, `uvm_channel::registration_counts`: an old-session registration's
+  release no longer lowers the new session's count, note `release of a registration from an earlier session, not
+  counted`); a clean destroy delivers the events GSP-RM queued before its answer to the client free while the ChID still
+  names the channel (`ga10x_kchan::release_idle(.., rmapi_node::deliver_events_now)`, stock handles them while it polls
+  for that reply, `_kgspRpcDrainOneEvent` kernel_gsp.c:2062-2093, before the ChID goes, kernel_channel.c:1353; the
+  scrubber's release is unchanged); `write_gpu_put` returns EIO after the commit; the depth-0 citation corrected.
+- C4: `uvm_r620_kchan_hang` (uvm_node.c, uint 0444, default 0, debug): 1 pushes, after a passed self-test, a host
+  semaphore acquire (`uvm_hal_turing_host_semaphore_acquire`, uvm_turing_host.c:109-127, encoder already checked
+  against the stock vectors) of a never-written word of the tracking semaphore's page for payload 1: never satisfied.
+- New deviations, beside (a)-(h): (i) depth 0 (all levels) where stock's batch passes the biggest changed page size's
+  depth (uvm_tlb_batch.c:80-87, uvm_ampere_mmu.c:39-48: 3 or 4), never narrower; (j) always `tlb_invalidate_all` of
+  the PDB, never stock's VA-targeted `tlb_invalidate_va` batches; (k) mode 2 rings with the build's token rather than
+  reading it before every doorbell (uvm_channel.h:776-792; a rewritten token ends in the 4 s timeout, fail-safe);
+  (l) a pushed invalidate covers one PDB where the worker's covers all, and the loops invalidate every owner tree;
+  (m) the injected hang. Review items not changed by step C: `Geometry::fits` still lets USERD share the pushbuffer or
+  semaphore page in a hypothetical spec (the shipped spec is right), the RetryVideo heuristic, an RC naming the
+  quarantined predecessor still posts RC_ERROR, the parity gap on "OS reboot required" for UVM-owned channel RCs.
+- Offline: cargo fmt --check, clippy `-D warnings`, `cargo test --workspace` (1297 passed: 1279 library tests and 18 in
+  the other test binaries, `stock_capture_controls` among them; new: route for every mode and GPU, fallback with every
+  outcome, a downgrade never done without a completed invalidate, the pushed words against stock's `tlb_invalidate_all`
+  vectors, the PDB rule, the session rule, the injected acquire against stock's acquire vectors), `make check` (with
+  `NV_RS_OGKM_620`: `uvm_push_vectors.rs matches the stock C oracle`), `make -j6 modules` (gate passed, largest stack
+  984, unchanged), `tools/test_pci_bridge.sh`, and the QEMU guest with and without `--iommu`, both passing with
+  `uvm_managed=0` (138 checks) and `=1` (145 checks). The guest compiles `ga10x_uvmch` out, so it shows only that modes
+  0 and 1 route as before; the mode 2 push, its wait, its fallback in the kernel and the drain have no host test.
+- Hardware must confirm (nothing claimed). Prerequisite: the step B list passes with `uvm_r620_kchan=1`. Then with
+  `uvm_r620_kchan=2` (`PANIC_ON_OOPS=0`, `unlock_ada_tensor=0`, HANDOFF current, AGENTS.md section 2 checks, a timeout
+  on every `/dev/nvidia*` command), with `uvm_managed=1` first, then `uvm_managed=0`; the klog prints the four values
+  in hex:
+  - at the first registration, the step B lines unchanged (`self-test pass, Ready`), then at the first GPU VA space
+    `pushed TLB invalidate of a UVM page directory (PDB, 2, ...)`;
+  - at the first managed mmap: `R620 UVM channel: managed invalidates are pushed (first: PDB, downgrade, round trip ns,
+    payload)`, normally downgrade 0 (the mmap's Upgrade), the PDB the probe named; record the round trip (U7, U10);
+  - at each process's last UVM release, before `destroyed at the GPU's last UVM release`: `managed invalidates since
+    the build (pushed and completed, mean round trip ns, max ns, went to the runtime worker | ...)` with the last field
+    0 (a process's managed ranges go at `exit_mm`, before its UVM file's release); `at session end << 63` set only when
+    a session ends with the channel built. Invalidates after the channel's destroy (a process that unregisters the GPU
+    before it unmaps its managed memory) go to the worker as in mode 1 and are in no count;
+  - no `R620 TLB invalidate failed` line, no `R620 UVM channel: Invalid` line.
+  - Tests: `managed_s1_tests.sh` (api_bench `managed_*`, `managed_vma all`, `managed_faults`), then cuda_probe, torch,
+    ctx_churn 48, vram_leak, replay_live. Expectations: `managed_alloc_256m`, `managed_free_256m`,
+    `managed_gpu_touch`/`_retouch` and `managed_cpu_touch` within noise of the same run with `uvm_r620_kchan=1` (one
+    invalidate per tree per mmap or close either way; slightly faster only if the pushed round trip is cheaper than
+    the worker's), every `managed_vma` and `managed_faults` case `RESULT ... PASS`, the illegal kernels rc 700 without a
+    hang. To see the stall removed: a managed mmap/munmap loop beside ctx_churn, comparing its longest munmap between
+    `uvm_r620_kchan=1` and `=2`.
+  - Stop signals: `pushed managed invalidate did not complete` or `... not submitted` (the worker's invalidate followed,
+    so nothing was freed early, but mode 2 is not working); `wait timed out`; any `R620 UVM channel RC`; a non-zero
+    fallback count; any MMU-fault RC or Xid on a client channel in the managed tests, wrong data in `managed_vma`'s
+    split, merge or partial-munmap cases, or an AMD-Vi IO_PAGE_FAULT: each would mean a pushed invalidate completed
+    without taking effect (U7: a C7B5 channel's MEM_OP on a foreign system-memory PDB), so pages were freed while a
+    TLB still reached them. Then go back to `uvm_r620_kchan=1`.
+  - The injected hang, once per mode (`uvm_r620_kchan=1 uvm_r620_kchan_hang=1`, then `=2`): after `self-test pass,
+    Ready`, `injected hang, a semaphore acquire nothing satisfies is pushed (130102100, 1, ChID, 0)`, about 4 s later
+    `wait timed out, Invalid (...)`, `Invalid, the managed path keeps its own invalidates (11, 0, 6e, 7)` (step 17
+    SelfTest, ETIMEDOUT, client | channel | pushes submitted), `client free (0, 0)` (a free GSP-RM does not confirm,
+    `client free not confirmed`, is a plausible U7 outcome: the channel is waiting in the acquire), `ChID, TSG id,
+    instance block stay reserved`; no rebuild in the session; the first CUDA program about 4 s slower; with `=2` every
+    managed invalidate then goes to the worker (no `managed invalidates are pushed` line). An RC naming the hung or
+    quarantined ChID may follow and is expected in this run only. Stop signals: the hang completing, a stall past
+    about 10 s, an RC or Xid on any other channel, an unload error.
 
 ## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 accepted on hardware in run 034, default on; Stage 2 S8-S13 accepted on hardware in runs 039-041 behind `r620_scrub_ce` (default 0); branches `scrub-s1`, `scrub-s1b`, `scrub-s2`, integrated in `night2-int`)
 
