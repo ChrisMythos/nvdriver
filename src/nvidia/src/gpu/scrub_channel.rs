@@ -486,6 +486,79 @@ pub const fn release(client: bool, channel: bool, freed: bool) -> Release {
     }
 }
 
+/// The submission state of the scrubber's channel (scrub plan S11), as CeUtils and its OBJCHANNEL keep
+/// it: `lastSubmittedEntry` (the GPFIFO entry of the block last kicked), `lastSubmittedPayload` and
+/// `lastCompletedPayload`. All-zero is a fresh channel: the host semaphore and the finish payload start at
+/// 0 (mem_utils.c:2073-2076), entry 0 counts as the last kicked, so the first block goes at put index 1.
+/// Every step wraps instead of trapping (overflow checks are on in the kernel object).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ring {
+    pub last_entry: u32,
+    pub last_payload: u64,
+    pub last_done: u64,
+}
+
+impl Ring {
+    /// A memset's payload, taken before its blocks are pushed: `lastSubmittedPayload + 1`
+    /// (`ceutilsMemset_IMPL`, ce_utils.c:703-704). Kept 64-bit: stock stores the 32-bit
+    /// `CHANNEL_PB_INFO.payload` back, so its ids restart at 0 after 2^32 memsets
+    /// (`ce_utils::memset_payload`); here they stay monotonic, the copy engine releases their low word
+    /// (`MemsetBlock::finish`) and [`Self::progress`] extends it again, as `ceutilsUpdateProgress_IMPL`
+    /// does. Wraps at 2^64.
+    pub fn next_payload(&mut self) -> u64 {
+        self.last_payload = self.last_payload.wrapping_add(1);
+        self.last_payload
+    }
+
+    /// The put index of the next block and the byte offset in the channel buffer of the GPFIFO entry
+    /// that starts it: one past `lastSubmittedEntry`, modulo the entries (`channelWaitForFreeEntry`,
+    /// channel_utils.c:403), and the entry in slot `lastSubmittedEntry` (`channelFillGpFifo`,
+    /// channel_utils.c:494-495).
+    pub const fn next_block(&self) -> (u32, u32) {
+        (
+            ce_utils::next_put(self.last_entry),
+            ce_utils::gp_entry_offset(self.last_entry),
+        )
+    }
+
+    /// The block at `put` was kicked: `lastSubmittedEntry = putIndex` (`_ceutilsSubmitPushBuffer`,
+    /// ce_utils.c:643).
+    pub fn kicked(&mut self, put: u32) {
+        self.last_entry = put % ce_utils::NUM_COPY_BLOCKS;
+    }
+
+    /// `ceutilsUpdateProgress_IMPL` (ce_utils.c:916-951, `ce_utils::extend_progress`) with the
+    /// finish semaphore's value `hw`: the payload last completed. `None`, with `last_done`
+    /// unchanged, when the extended value would pass `lastSubmittedPayload`: the copy engine releases
+    /// payloads in order and never one not yet submitted, so only a corrupted semaphore reads so.
+    /// Stock has no such check; the layer's scrubber goes Invalid on it (fail-safe: progress past
+    /// the work would let frames out before their memset).
+    pub fn progress(&mut self, hw: u32) -> Option<u64> {
+        let done = ce_utils::extend_progress(self.last_done, hw);
+        if done > self.last_payload {
+            return None;
+        }
+        self.last_done = done;
+        Some(done)
+    }
+
+    /// Whether payload `id` has completed, as `channelWaitForFinishPayload` and `_waitForPayload`
+    /// test it (channel_utils.c:356, mem_scrub.c:933), on the 64-bit progress.
+    pub const fn completed(&self, id: u64) -> bool {
+        self.last_done >= id
+    }
+}
+
+/// The largest scrub item one memset of the scrubber takes: `SCRUB_MAX_BYTES_PER_LINE`
+/// (mem_scrub.h:55), the longest run `_scrubCombinePages` builds, which is also
+/// `CE_MAX_BYTES_PER_LINE`: one pushbuffer block per item (`ceutilsMemset_IMPL`, ce_utils.c:723).
+pub const ITEM_MAX_BYTES: u64 = ce_utils::SCRUB_MAX_BYTES_PER_LINE;
+
+/// The self-test loop of `r620_scrub_ce=1` (scrub plan S11, hardware unknown H12): synchronous memsets
+/// of the self-test page, more than the GPFIFO's entries, so the put index wraps and the host
+/// semaphore's free-entry wait runs past the wrap.
+pub const LOOP_MEMSETS: u32 = 5000;
+
 /// Contiguous runs of the channel buffer's pages for its mapping: page `i` at
 /// `va + i * 4 KiB` goes to `dma[i]`; consecutive pages whose DMA addresses follow each other
 /// are one `(va, pa, bytes)` run (one PTE run per table, `Ga10xMem::map4k_range`).

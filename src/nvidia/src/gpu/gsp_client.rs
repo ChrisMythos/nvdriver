@@ -399,6 +399,25 @@ pub const fn client_zero_ok(
     }
 }
 
+/// Whether the R620 VRAM scrubber may memset `[offset, offset + bytes)` as client video memory
+/// through its copy engine (scrub plan S11): [`client_zero_ok`] without the BAR1 window, which the
+/// copy engine's physical writes do not go through. The kernel-side area (the scrubber's own channel
+/// memory among it) and GSP-RM's memory above it are never a target.
+pub const fn client_heap_range_ok(
+    heap_base: u64,
+    client_last: u64,
+    offset: u64,
+    bytes: u64,
+) -> bool {
+    if bytes == 0 || (offset | bytes) & 3 != 0 || offset < heap_base {
+        return false;
+    }
+    match offset.checked_add(bytes - 1) {
+        Some(last) => last <= client_last,
+        None => false,
+    }
+}
+
 /// Whether a `0x40` allocation GSP-RM made for a client (the R620 forwarder's path, taken when the GPU has no client
 /// heap of its own) stands: its frames become the client's only when they were zeroed first (`zeroed`) and then
 /// recorded (`register`). `register` runs only after a successful zero, so a refused zero leaves no record behind and
@@ -1092,6 +1111,42 @@ mod tests {
         assert!(!ok(u64::MAX - 3, 4));
         assert!(!ok(!3, 8));
         assert!(!client_zero_ok(0, u64::MAX, u64::MAX, 4, !3));
+    }
+
+    #[test]
+    fn copy_engine_zero_stays_in_the_client_heap() {
+        let area = kernel_area(0x20_0000, 0x5_f47f_ffff, KERNEL_AREA_BYTES).unwrap();
+        let (base, last) = (0x20_0000, area.client_last);
+        let ok = |offset, bytes| client_heap_range_ok(base, last, offset, bytes);
+        assert!(ok(base, 0x1000));
+        assert!(ok(base, last + 1 - base));
+        assert!(ok(last + 1 - 0x20_0000, 0x20_0000));
+        // beyond any BAR1 window, still inside the heap: the copy engine does not go through BAR1
+        assert!(ok(0x4000_0000, 0x1000));
+        assert!(!ok(base, 0));
+        assert!(!ok(base + 2, 0x1000));
+        assert!(!ok(base, 0x1002));
+        assert!(!ok(base - 0x1000, 0x2000));
+        // the kernel-side area (the scrubber's channel, its self-test page) is never a target
+        assert!(!ok(area.floor, 0x1000));
+        assert!(!ok(last + 1 - 0x1000, 0x1004));
+        assert!(!ok(u64::MAX - 3, 4));
+        assert!(
+            client_heap_range_ok(0, u64::MAX, 4, !3),
+            "ends on the last byte"
+        );
+        assert!(!client_heap_range_ok(0, u64::MAX, 8, !3), "wraps");
+        // agrees with the BAR1 zero wherever the window covers the heap
+        for (offset, bytes) in [
+            (base, 0x1000),
+            (base, last + 1 - base),
+            (area.floor, 0x1000),
+        ] {
+            assert_eq!(
+                ok(offset, bytes),
+                client_zero_ok(base, last, u64::MAX, offset, bytes)
+            );
+        }
     }
 
     #[test]

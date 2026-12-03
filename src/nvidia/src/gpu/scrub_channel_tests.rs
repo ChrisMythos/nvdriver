@@ -501,3 +501,113 @@ fn a_refusal_at_any_step_releases_only_what_gsp_rm_cannot_reach() {
         }
     }
 }
+
+// ---- the submission ring (scrub plan S11) ----
+
+/// A fresh ring puts its first block at index 1 with the GPFIFO entry in slot 0 (stock writes slot
+/// `lastSubmittedEntry`, channel_utils.c:494-495, then kicks put = that + 1); the put index wraps from 4095 to 0
+/// and the entry slot is always the previous put.
+#[test]
+fn ring_puts_wrap_and_the_gp_slot_is_the_previous_entry() {
+    let mut ring = Ring::default();
+    assert_eq!(ring.next_block(), (1, ce_utils::GPFIFO_OFFSET));
+    ring.kicked(1);
+    assert_eq!(ring.next_block(), (2, ce_utils::GPFIFO_OFFSET + 8));
+    ring.kicked(4095);
+    assert_eq!(
+        ring.next_block(),
+        (0, ce_utils::GPFIFO_OFFSET + 4095 * ce_utils::GP_ENTRY_SIZE)
+    );
+    ring.kicked(0);
+    assert_eq!(ring.next_block(), (1, ce_utils::GPFIFO_OFFSET));
+    // every entry slot lies in the GPFIFO, past the pushbuffer and before the semaphores
+    for entry in 0..ce_utils::NUM_COPY_BLOCKS {
+        let r = Ring {
+            last_entry: entry,
+            ..Ring::default()
+        };
+        let (put, slot) = r.next_block();
+        assert!(put < ce_utils::NUM_COPY_BLOCKS);
+        assert!(slot >= ce_utils::GPFIFO_OFFSET && slot + 8 <= ce_utils::SEMA_OFFSET);
+    }
+    // a put index out of range is folded back, never stored as is
+    ring.kicked(ce_utils::NUM_COPY_BLOCKS + 3);
+    assert_eq!(ring.last_entry, 3);
+}
+
+/// Payloads stay monotonic past 2^32: the copy engine releases the low word, which progress extends again
+/// (`ceutilsUpdateProgress_IMPL`, ce_utils.c:916-951). At 2^64 the counter wraps instead of trapping.
+#[test]
+fn ring_payloads_stay_monotonic_past_2_to_the_32() {
+    let mut ring = Ring {
+        last_entry: 0,
+        last_payload: 0xffff_fffe,
+        last_done: 0xffff_fffe,
+    };
+    let a = ring.next_payload();
+    assert_eq!(a, 0xffff_ffff);
+    assert_eq!(ring.progress(a as u32), Some(a));
+    let b = ring.next_payload();
+    assert_eq!(b, 0x1_0000_0000);
+    assert_eq!(b as u32, 0, "the finish semaphore gets the low word");
+    assert!(!ring.completed(b));
+    assert_eq!(ring.progress(0), Some(b));
+    assert!(ring.completed(b) && ring.completed(a));
+    // nothing new completed: unchanged
+    assert_eq!(ring.progress(0), Some(b));
+    let mut end = Ring {
+        last_payload: u64::MAX,
+        ..Ring::default()
+    };
+    assert_eq!(end.next_payload(), 0);
+}
+
+/// The finish semaphore never counts past the last submitted payload: a value that would (a payload not yet
+/// submitted, or one lower than the last seen, which extends past a wrap) is refused and progress stays.
+#[test]
+fn ring_progress_never_passes_the_last_submitted_payload() {
+    let mut ring = Ring {
+        last_entry: 0,
+        last_payload: 5,
+        last_done: 3,
+    };
+    assert_eq!(ring.progress(7), None);
+    assert_eq!(ring.last_done, 3);
+    assert_eq!(ring.progress(3), Some(3));
+    assert_eq!(ring.progress(5), Some(5));
+    // lower than the last seen: extends to 2^32 + 4, past the work
+    assert_eq!(ring.progress(4), None);
+    assert_eq!(ring.last_done, 5);
+    // a fresh channel's semaphore is 0
+    let mut fresh = Ring::default();
+    assert_eq!(fresh.progress(0), Some(0));
+    assert!(fresh.completed(0));
+}
+
+/// The self-test loop of `r620_scrub_ce=1` modelled on the ring: each memset takes the next payload and the next
+/// block, its completion advances progress to exactly that payload, and the put index wraps (the loop outlasts the
+/// GPFIFO).
+#[test]
+fn ring_self_test_loop_wraps_and_advances_by_one() {
+    const {
+        assert!(LOOP_MEMSETS > ce_utils::NUM_COPY_BLOCKS);
+        assert!(ITEM_MAX_BYTES == 0xffff_ffff);
+    }
+    let mut ring = Ring::default();
+    let mut wraps = 0;
+    for i in 1..=u64::from(LOOP_MEMSETS) {
+        let payload = ring.next_payload();
+        assert_eq!(payload, i);
+        let previous = ring.last_entry;
+        let (put, slot) = ring.next_block();
+        assert_eq!(slot, ce_utils::gp_entry_offset(previous));
+        if put == 0 {
+            wraps += 1;
+        }
+        ring.kicked(put);
+        assert_eq!(ring.progress(payload as u32), Some(payload));
+        assert!(ring.completed(payload));
+    }
+    assert_eq!(wraps, 1);
+    assert_eq!(ring.last_entry, LOOP_MEMSETS % ce_utils::NUM_COPY_BLOCKS);
+}
