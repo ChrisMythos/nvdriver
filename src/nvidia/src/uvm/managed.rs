@@ -114,6 +114,31 @@ impl PageMask {
         m
     }
 
+    /// `uvm_page_mask_or`.
+    pub fn or(&self, other: &Self) -> Self {
+        let mut m = *self;
+        for (w, o) in m.words.iter_mut().zip(other.words.iter()) {
+            *w |= *o;
+        }
+        m
+    }
+
+    /// `uvm_page_mask_shift_right` (`bitmap_shift_right`): page `p` of the result is page `p + shift`.
+    pub fn shift_right(&self, shift: usize) -> Self {
+        let mut m = Self::empty();
+        for page in 0..PAGES_PER_BLOCK.saturating_sub(shift) {
+            if self.test(page + shift) {
+                m.set(page);
+            }
+        }
+        m
+    }
+
+    /// `uvm_page_mask_region_weight`.
+    pub fn region_weight(&self, region: BlockRegion) -> u32 {
+        region.pages().filter(|p| self.test(*p)).count() as u32
+    }
+
     /// The lowest and one past the highest set page (`uvm_va_block_region_from_mask`), `None` when empty.
     pub fn bounds(&self) -> Option<BlockRegion> {
         let first = (0..PAGES_PER_BLOCK).find(|p| self.test(*p))?;
@@ -688,4 +713,115 @@ pub fn closing_mask(block: &Block, live: &PageMask, start: u64, end: u64) -> Pag
     let first = block.window_page(usize::from(region.first));
     let span = PageMask::of_region(BlockRegion::new(first, first + region.num_pages()));
     span.and(live)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The stock prefetch heuristic (uvm_perf_prefetch.c), for stage S5. Not called by the driver yet; checked against
+// vectors the stock functions computed (tools/gen_uvm_prefetch_vectors.c, prefetch_vectors.rs).
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `UVM_PREFETCH_THRESHOLD_DEFAULT` (uvm_perf_prefetch.c:41): the `uvm_perf_prefetch_threshold` module parameter.
+pub const PREFETCH_THRESHOLD_DEFAULT: u32 = 51;
+
+/// `uvm_perf_prefetch_bitmap_tree_t` (uvm_perf_prefetch.h:41-50): a counter tree over a page mask, one leaf per page.
+struct BitmapTree {
+    pages: PageMask,
+    offset: u16,
+    leaf_count: u16,
+    level_count: u8,
+}
+
+/// `ilog2(roundup_pow_of_two(n)) + 1`: the levels of a tree with `n` leaves.
+fn tree_levels(leaf_count: u16) -> u8 {
+    let pow2 = u32::from(leaf_count.max(1)).next_power_of_two();
+    (31 - pow2.leading_zeros()) as u8 + 1
+}
+
+/// `compute_prefetch_region` (uvm_perf_prefetch.c:102-146): walking from the leaf of `page_index` to the root, the
+/// largest subtree whose pages are more than `threshold`% set, clamped to `max_region`; (0, 0) for none. The
+/// subtree of a level is `uvm_perf_prefetch_bitmap_tree_iter_get_range` (uvm_perf_utils.h:164-178: the leaves under
+/// the node, aligned down, clipped to `leaf_count`).
+fn compute_prefetch_region(
+    page_index: u16,
+    tree: &BitmapTree,
+    max_region: BlockRegion,
+    threshold: u32,
+) -> (u16, u16) {
+    let mut region = (0u16, 0u16);
+    let node = page_index
+        .wrapping_sub(max_region.first)
+        .wrapping_add(tree.offset);
+    for level in (0..tree.level_count).rev() {
+        let max_leaves = 1u16 << (tree.level_count - 1 - level);
+        let start = node & !(max_leaves - 1);
+        let end = (start + max_leaves).min(tree.leaf_count);
+        let leaves = end - start;
+        let counter = tree.pages.region_weight(BlockRegion::new(
+            usize::from(start),
+            usize::from(start + leaves),
+        ));
+        if counter * 100 > u32::from(leaves) * threshold {
+            region = (start, start + leaves);
+        }
+    }
+    if region.1 != 0 {
+        region.0 = region.0.wrapping_add(max_region.first);
+        if region.0 < tree.offset {
+            region.0 = tree.offset;
+        } else {
+            region.0 -= tree.offset;
+            if region.0 < max_region.first {
+                region.0 = max_region.first;
+            }
+        }
+        region.1 = region.1.wrapping_add(max_region.first);
+        if region.1 < tree.offset {
+            region.1 = tree.offset;
+        } else {
+            region.1 -= tree.offset;
+            if region.1 > max_region.outer {
+                region.1 = max_region.outer;
+            }
+        }
+    }
+    region
+}
+
+/// `uvm_perf_prefetch_compute_ats` (uvm_perf_prefetch.c:466-486) with prefetching enabled: the pages to prefetch
+/// for the faults in `faulted` within `faulted_region`, prefetch limited to `max_region`, `resident` the pages
+/// already resident at the destination. The tree starts from `resident | faulted` shifted to `max_region`
+/// (`init_bitmap_tree_from_region`, :221-237); each faulted page in order adds its prefetch region, stopping once one
+/// reaches the end of `max_region` (`compute_prefetch_mask`, :283-301).
+pub fn prefetch_compute(
+    threshold: u32,
+    faulted: &PageMask,
+    faulted_region: BlockRegion,
+    max_region: BlockRegion,
+    resident: Option<&PageMask>,
+) -> PageMask {
+    let pages = match resident {
+        Some(r) => r.or(faulted),
+        None => *faulted,
+    };
+    let leaf_count = max_region.num_pages() as u16;
+    let tree = BitmapTree {
+        pages: pages.shift_right(usize::from(max_region.first)),
+        offset: 0,
+        leaf_count,
+        level_count: tree_levels(leaf_count),
+    };
+    let mut out = PageMask::empty();
+    for page in faulted_region.pages() {
+        if !faulted.test(page) {
+            continue;
+        }
+        let (first, outer) = compute_prefetch_region(page as u16, &tree, max_region, threshold);
+        if first < outer {
+            out.region_fill(BlockRegion::new(usize::from(first), usize::from(outer)));
+        }
+        if outer == max_region.outer {
+            break;
+        }
+    }
+    out
 }

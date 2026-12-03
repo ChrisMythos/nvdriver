@@ -751,3 +751,30 @@ fn closing_masks_split_a_range_exactly() {
         assert!(live.iter().all(PageMask::is_empty));
     }
 }
+
+// The stock prefetch heuristic's own output (tools/gen_uvm_prefetch_vectors.py).
+include!("prefetch_vectors.rs");
+
+#[test]
+fn prefetch_matches_the_stock_heuristic() {
+    let mut prefetched = 0;
+    for (i, c) in PREFETCH_CASES.iter().enumerate() {
+        let faulted = PageMask { words: c.faulted };
+        let resident = c.resident.map(|words| PageMask { words });
+        let out = prefetch_compute(
+            c.threshold,
+            &faulted,
+            BlockRegion::new(
+                usize::from(c.faulted_region.0),
+                usize::from(c.faulted_region.1),
+            ),
+            BlockRegion::new(usize::from(c.max_region.0), usize::from(c.max_region.1)),
+            resident.as_ref(),
+        );
+        assert_eq!(out.words, c.prefetch, "case {i}");
+        prefetched += usize::from(out.and_not(&faulted).weight() != 0);
+    }
+    // the vectors exercise real prefetching, not only faulted pages
+    assert!(prefetched > PREFETCH_CASES.len() / 4, "{prefetched}");
+    assert_eq!(PREFETCH_THRESHOLD_DEFAULT, 51);
+}
