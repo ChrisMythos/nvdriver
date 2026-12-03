@@ -29,6 +29,7 @@ pub mod mmu_v1;
 pub mod mmu_v2;
 pub mod mmu_v3;
 pub mod objects;
+pub mod pde0_split;
 pub mod perf_heuristics;
 pub mod pushbuffer;
 pub mod replayable_faults;
@@ -39,5 +40,7 @@ pub mod va_space;
 mod gpu_ops2_tests;
 #[cfg(test)]
 mod gpu_ops_tests;
+#[cfg(test)]
+mod pde0_split_tests;
 #[cfg(test)]
 mod va_space_tests;
