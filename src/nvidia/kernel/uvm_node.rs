@@ -1812,8 +1812,17 @@ impl Backend for KernelUvmBackend {
             return Ok(());
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            // a uvm_managed=1 range keeps its GPU mappings: its blocks stay mapped in every owner tree from mmap to
-            // close, and nothing could map them back
+            // Managed memory here is always resident in system memory, and stock's migration to the CPU unmaps other
+            // processors only from the pages not already resident on the destination ("Unmap all pages not resident
+            // on the destination", uvm_va_block_make_resident_copy, uvm_va_block.c:4792-4804): for these pages it
+            // unmaps nothing. On the R620 GPU nothing could map them back either (no fault source): clearing the PTEs
+            // made the next GPU access a fatal fault (managed plan hazard H3). So the R620 GPU keeps its mappings, in
+            // every uvm_managed mode; a uvm_managed=1 range keeps them on every GPU (its blocks stay mapped in every
+            // owner tree). The GV100 path, whose fault ring maps eager pages back, is unchanged.
+            #[cfg(not(nv_rs_edu_guest))]
+            if crate::gsp_client::r620_gpu(tree.gpu_id) {
+                return Ok(());
+            }
             let owner = tree.owner;
             let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
             let tracked = |va: u64| {
