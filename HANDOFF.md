@@ -86,7 +86,7 @@ line (the test's 5 s limit per kill); no `R620 RC` line; no `stop channel:` line
 no answer` with errno -5 when the R620 runtime's 10 s reply deadline, `gsp_bringup.rs:2533`, passed: that transport
 logs nothing itself). If a preempt still RCs with bImmediate=0, the cause is on the GSP side, not the payload.
 
-## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 code complete and offline-tested, hardware acceptance pending; branches `scrub-s1` S0-S4, `scrub-s1b` S5-S7; Stage 2 S8-S13 code complete and offline-tested only, behind `r620_scrub_ce` (default 0), branches `scrub-s2*` up to `scrub-s2-s13`)
+## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 code complete and offline-tested, hardware acceptance pending; branches `scrub-s1` S0-S4, `scrub-s1b` S5-S7; Stage 2 S8-S13 code complete and offline-tested only, behind `r620_scrub_ce` (default 0), branches `scrub-s2*` up to `scrub-s2-s13-fix`)
 
 Found in run 030 (`[R]`, RTX 4090): a new process reads the previous process's VRAM on nvidia_rs (268,435,456
 marker words visible to `vram_leak read`); stock 620.73.04 shows 0. Stock scrubs on free: PMA reports every frame
@@ -768,6 +768,16 @@ stays 0):**
      scrubber's client the same way (`ceutilsDestruct_IMPL`, ce_utils.c:487-488, reached through `objDelete(pCeUtils)`,
      mem_scrub.c:312). It does this from `gpuStateUnload`'s pre-scheduling-disable callback (kernel_fifo_gm107.c:258-259
      -> mem_mgr.c:590 -> mem_mgr_scrub_gp100.c:117), before `gpuStateDestroy` unloads GSP-RM (gpu.c:4298-4302).
+     **Deviation (S13 review): one client FREE instead of stock's per-object FREEs.** Stock's free is CPU-RM's
+     (`rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL)`, ce_utils.c:427), not `rpcRmApiFree_GSP` (that is only the Free of
+     `GPU_GET_PHYSICAL_RMAPI`, rpc_common.c:78). As CPU-RM destroys the client's tree, each destructor sends its own
+     `NV_RM_RPC_FREE` (rpc.h:290-304): the channel (kernel_channel.c:1303), the memory objects (mem.c:171, 552), the VA
+     space (vaspace_api.c:527), the subdevice (subdevice.c:252), the device (device.c:280; other RPC-freed resources
+     through `serverFreeResourceRpcUnderLock`, alloc_free.c:1003), and last FREE(hClient, NV01_NULL_OBJECT, hClient)
+     (device.c:322). Only that last message is sent here; GSP-RM's resource server frees the subtree with the client,
+     as the layer's other client frees (`gsp_route`, S10's `release`) already rely on. Low risk, but part of H15.
+     Since the S13 review, every message the free's reply wait consumes is logged against the lease's GPU
+     (`rm_rpc_within` takes the pci; below).
      **Deviation from the plan:** plan S13(a) said "no RPC free", leaving the client to GSP-RM's unload as the
      forwarder's objects are left. But that is exactly hardware unknown H15, and the rule for hardware unknowns is to
      implement stock's behaviour, log it and fail safe. So the free is sent, and a refusal, a timeout or a transport
@@ -831,14 +841,24 @@ stays 0):**
     - an RC on the scrubber's channel makes it Invalid at once (S9d);
     - the root alloc carries hObject = the client (S10 review);
     - list slots are filled in submit order (S12);
-    - the session's end: the teardown sweep (Stage 1), the drain's half budget and the bounded client free (S13).
+    - the session's end: the teardown sweep (Stage 1), the drain's half budget and the bounded client free (S13);
+    - one client FREE instead of stock's per-object FREEs (S13 review, step 4 above);
+    - the drain waits only for a Ready scrubber (S13 review). Stock's `ceutilsDestruct_IMPL` always waits for
+      `lastSubmittedPayload` first (ce_utils.c:429-432). An Invalid scrubber that may still have memsets in flight (a
+      failed submit, `invalidate`, a wait's timeout; not an RC, after which GSP-RM tore the channel down) gets no
+      wait, so the free that follows makes GSP-RM preempt a channel that may be busy, as it does a busy user channel at
+      a process kill. Its frames are the sweep's either way (pending items are never skipped), and an Invalid
+      scrubber is already a stop signal. Kept as a documented deviation instead of a new wait before the first
+      hardware run.
 - Not addressed in S13 (open, from the S12 reviews; for the hardware run to watch and for a later step):
   - A forwarded `0x40` row freed inside the armed region gets a copy-engine scrub at the local free, and afterwards our
     allocator grants its frames as clean, while the forwarded FREE also gives them back to GSP-RM's own allocator.
     Stage 1 already double-owns such frames, and it needs GSP-RM to place them in the client heap (H3). Fix: a
     `forwarded` flag on `memory::Object` (set in `register_forwarded_video`, not keyed on the 4 KiB page size), such
     frees go to the dirty set, and a klog note when a forwarded `0x40` is registered. S4's hardware check already
-    asks to confirm that no forwarded-video registration happens during the CUDA tests.
+    asks to confirm that no forwarded-video registration happens during the CUDA tests. With mode 2 this matters
+    more: the copy-engine memset of such a row may land after GSP-RM's own allocator has handed its frames out again,
+    which would corrupt the new owner's data. Confirm the S4 check on hardware before any `r620_scrub_ce=2` run (H3).
   - A grant's dirty-piece memset queues behind every pending free item on the same channel, so its 4 s wait has to
     cover them all; one item can be about 23 GiB. A slow copy engine (H13) then turns into Invalid, a Kept grant and
     INVALID_STATE, which is a stop signal. Possible fix: wait for the list's newest id with its own timeout before the
@@ -848,6 +868,17 @@ stays 0):**
   - Nothing checks at runtime that the copy engine zeroed client frames; the self-test proves only a kernel-side page.
     The `vram_leak` runs are the check.
   - There is no note of how many bytes pending items strand when the scrubber goes Invalid.
+  - (S13 review, pre-existing since S10/S12, narrowed by S13.) If the client free is not confirmed and the drain ended
+    with memsets pending, `end_r620_objects` (`release_all`, `mem.fini`) releases the scrubber's VA-space directories
+    and instance block while GSP-RM may still run the channel. If GSP-RM or the copy engine then writes or reads those
+    structures, the copy engine could fault (Xid) at unload. Watch for it in the H15 run.
+  - (S13 review, pre-existing.) If `nv_rs_gpu_owner_runtime_stop` times out after 10 s (gpu_owner.c:598-601), the
+    teardown goes on while the worker still runs and holds the lease: PM suspend continues to `pci_disable_device` /
+    D3hot, and remove and AER continue too. The worst case without S13 is about 12 s (sweep 4 s, GSP_SUSPEND 4 s,
+    teardown 4 s). When hardware unknowns resolve badly (a hung copy engine, H9-H13, and GSP-RM stalling while it
+    preempts it during the free), S13 adds at most the free's 1 s: drain 2 s + sweep 2 s + free 1 s + GSP_SUSPEND
+    queued behind it 4 s + teardown 4 s, about 13 s. The normal path stays far below 10 s. Whether the 10 s path is safe with the worker still holding the lease needs
+    its own follow-up; check it before the first mode-1 reload.
 - Offline (S13): `cargo fmt --check`; `cargo clippy --workspace --all-targets -D warnings`; `cargo test
   --workspace`. New tests:
   - `drain_takes_the_first_half_of_the_teardown_budget`: bounds, overflow at the top of the clock, a deadline behind the
@@ -868,18 +899,52 @@ stays 0):**
   1. Unload with scrubs pending (mode 2, a large free just before the unload). Expect `teardown waited for the pending
      memsets (submitted, completed, ns)` with completed = submitted and ns well under 2 s; `R620 teardown sweep after
      scrub-on-free (...)` with error 0; `R620 scrubber: teardown client free (status, errno, ns, state before)` with
-     status 0, errno 0 and state before 1 (Ready); then GSP-RM's unload confirmed (the unload bringup note with 0;
-     no `R620 stop not confirmed`; no `runtime stop timed out after 10s`). Do the first reloads in mode 1, which sends
-     the same free after the loop. This answers H15.
+     status 0, errno 0 and state before 1 (Ready; 2 means the drain saw a refused semaphore, which has its own error
+     note `finish semaphore past the last submitted payload`); then GSP-RM's unload confirmed (the unload bringup note
+     with 0; no `R620 stop not confirmed`; no `runtime stop timed out after 10s`). Do the first reloads in mode 1,
+     which sends the same free after the loop. This answers H15.
   2. The stock reload is healthy: `sudo nvidia-smi -L` under a timeout, taint unchanged.
   3. Stock's cross-driver leak read shows 0 (nvidia_rs `vram_leak write M` plus a `fill`, unload, FLR, stock load,
      stock `vram_leak read M`).
   4. Two full clean runs with `r620_scrub_ce=2` before anyone switches the default (S13(b), the user's decision).
 
-  Stop signals: `teardown client free not confirmed`, a GSP event or Xid during the free, `R620 stop not confirmed`,
-  `runtime stop timed out`, `could not list the frames scrubbed on free`, any other unload error. If GSP-RM refuses the
-  free or misbehaves after it, keep `r620_scrub_ce=0` and report. The fallback is to stop sending the free (the plan's
-  original course, one call site in `gsp_bringup`). Nothing of this is known yet.
+  Stop signals: `teardown client free not confirmed`, a GSP event or Xid during the free (since the S13 review the
+  free's reply wait logs every message it consumes, those GSP-RM queued during the drain and the sweep included, as
+  `GSP event 0x<function> a=... b=...`, rate-limited like the unload wait's; Xid is function 0x1006 with a = the Xid),
+  `R620 stop not confirmed`, `runtime stop timed out`, `could not list the frames scrubbed on free`, any other unload
+  error. If GSP-RM refuses the free or misbehaves after it, keep `r620_scrub_ce=0` and report. The fallback is to stop
+  sending the free (the plan's original course, one call site in `gsp_bringup`). Nothing of this is known yet.
+
+**S13 review (branch `scrub-s2-s13-fix` on top of `scrub-s2-s13` e28a2a2; offline only, nothing of it has run on
+hardware):**
+- Branches: `scrub-s2` itself is still at S9 (4ca39da) and is checked out in another worktree, so the fix went on its
+  own branch, as the S10 and S11 review fixes did. Before a hardware run, fast-forward `scrub-s2` to
+  `scrub-s2-s13-fix` (`scrub-s2` is its ancestor), or the run builds S9.
+- Fixed (blocking): in modes 1 and 2 the teardown free dropped every GSP-RM message unlogged. `rm_rpc_within` took
+  the pci for its incoming-message log from `RM_FORWARD.pci`, which `r620_runtime_park` sets to null before the stop
+  (`rm_forward_publish(ptr::null_mut())`), and `log_r620_incoming` returns at once on a null pci. The free's reply
+  wait consumes everything GSP-RM queued while the worker did not read the queue (the drain, up to 2 s; the sweep,
+  up to 4 s; the free, up to 1 s), `OS_ERROR_LOG` (Xid) and `RC_TRIGGERED` included, exactly the H15 window. Mode 0
+  and night-int sent no free, so the unload's wait consumed those messages and logged them with an explicit pci
+  (`service_r620_shutdown_status`). Now `rm_rpc_within` takes the pci: `rm_rpc_reached` passes `RM_FORWARD.pci` (every
+  park RPC and mode 0 unchanged), `r620_scrub_teardown` passes `lease.pci_token()`, the GPU the park had published.
+  After `r620_unpublish` the layer's state is FREE, so `gsp_client::r620_running()` is false and nothing goes to the
+  event ring; the messages are only logged (`nv_rs_gsp_event_log`), as the unload's wait logs them.
+- Documented, not changed: the one client FREE instead of stock's per-object FREEs and the drain waiting only for a
+  Ready scrubber (both in S13(d) above, and at their code sites); the drain's doc now says a refused semaphore makes a
+  Ready scrubber Invalid (teardown's `state before` can then read 2); the two pre-existing stop hazards and the
+  mode-2 precondition on forwarded `0x40` rows (under "Not addressed in S13" above).
+- Confirmed by the review, no change: mode 0 behaves as night-int in the S13 paths (no FREE, no `software_allocation`
+  in `teardown`, `drain` returns at `pb_cpu.is_null()`, `sweep_skip` returns Stage 1's list and notes, every other
+  worker RPC keeps 10 s); the FREE wire format (16 bytes, hRoot = hObjectOld = 0xc1e0f002, parent 0, status at 12),
+  reply matched on function and sequence, a late reply consumed by the unload's wait; the stop order (free after
+  drain, sweep and `scrub_session_end`, before `end_r620_objects` and GSP_SUSPEND; the channel buffer's pages only at
+  `end(gsp_stopped)`); the sweep list's arithmetic (no underflow or overflow, LiveFallback leaves `scratch[..live]`
+  untouched, pending items never skipped); with mode 2 no frame is handed out before its scrub completed.
+- Offline: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test
+  --workspace`, `make -j6 modules` (check_kernel_module.py, largest stack 984), `tools/vm/build_guest_test.sh` (the
+  changed paths are `cfg(not(nv_rs_edu_guest))`, so the guest only checks the file still builds). The kernel teardown
+  path has no host test (the kernel crate does not build on the host).
 
 ## 0. Latest status (2026-12-02): CUDA on RTX 4090 (AD102) through the R620 Ada runtime
 

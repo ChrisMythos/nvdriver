@@ -2502,12 +2502,12 @@ pub fn r620_post_execute(escape: u32, top: &mut [u8], params: &mut [u8]) {
 const R620_RPC_LIMIT_NS: u64 = 10_000_000_000;
 
 /// How long the R620 stop waits for GSP-RM's reply to the VRAM scrubber's client free (scrub plan S13(a),
-/// [`r620_scrub_teardown`]). Stock waits for the reply as for any RPC (`ceutilsDestruct_IMPL` -> `pRmApi->Free`,
-/// ce_utils.c:487-488). Here the whole stop, with the teardown sweep's 4 s before it and GSP-RM's unload waits after it
-/// (`r620_poll_before`), has to fit in the 10 s `nv_rs_gpu_owner_runtime_stop` waits for it (gpu_owner.c), so the free
-/// gets 1 s (deviation): GSP-RM frees a client and its idle channel in far less, and a free that takes longer is only
-/// noted, its client left to GSP-RM's unload (a late reply is consumed and logged by the unload's wait,
-/// `R620UnloadMessage::Log`).
+/// [`r620_scrub_teardown`]). Stock waits for each reply as for any RPC (`ceutilsDestruct_IMPL` -> `pRmApi->Free`,
+/// ce_utils.c:487-488; each FREE its CPU-RM sends, `rpcRmApiFree_GSP` -> `_issueRpcAndWait`, rpc.c:11922). Here the
+/// whole stop, with the teardown sweep's 4 s before it and GSP-RM's unload waits after it (`r620_poll_before`), has to
+/// fit in the 10 s `nv_rs_gpu_owner_runtime_stop` waits for it (gpu_owner.c), so the free gets 1 s (deviation): GSP-RM
+/// frees a client and its idle channel in far less, and a free that takes longer is only noted, its client left to
+/// GSP-RM's unload (a late reply is consumed and logged by the unload's wait, `R620UnloadMessage::Log`).
 #[cfg(not(nv_rs_edu_guest))]
 const R620_SCRUB_FREE_LIMIT_NS: u64 = 1_000_000_000;
 
@@ -2516,12 +2516,15 @@ const R620_SCRUB_FREE_LIMIT_NS: u64 = 1_000_000_000;
 /// teardown sweep (`gsp_client::r620_unpublish`) and before the layer's kernel-side objects go and GSP-RM unloads, as
 /// stock frees its scrubber's client in `gpuStateUnload` before `kgspUnloadRm`. The `FREE` (`rpc_free_v03_00`:
 /// hRoot = hObjectOld = the client, no parent on 620, `rpcRmApiFree_GSP`, rpc.c:11917-11920, as `Ga10xGpu::rm_free`
-/// sends it) waits at most [`R620_SCRUB_FREE_LIMIT_NS`]; the answer is GSP-RM's status (the RPC result, else the
-/// NVOS00 status at 12 of the reply), or -ETIMEDOUT / -EIO for the transport, or -ENODEV once the runtime is no longer
-/// running. Every message GSP-RM sends ahead of the reply, the ones it queued during the drain and the sweep included
-/// (`OS_ERROR_LOG` with its Xid, `RC_TRIGGERED`), is logged against the lease's GPU, as the unload's wait logs it: the
-/// park already unpublished the GPU `RM_FORWARD` held. Nothing is sent when GSP-RM holds no scrubber client
-/// (`r620_scrub_ce=0`: never built).
+/// sends it) is the last of stock's: CPU-RM sends one FREE per object as it destroys the client's tree and ends with
+/// FREE(hClient, NV01_NULL_OBJECT, hClient) (device.c:322; per object, e.g. alloc_free.c:1003, kernel_channel.c:1303).
+/// Only that one is sent here, GSP-RM's resource server freeing the subtree with the client (deviation, see
+/// `ga10x_scrub::teardown`). It waits at most [`R620_SCRUB_FREE_LIMIT_NS`]; the answer is GSP-RM's status (the RPC
+/// result, else the NVOS00 status at 12 of the reply), or -ETIMEDOUT / -EIO for the transport, or -ENODEV once the
+/// runtime is no longer running. Every message GSP-RM sends ahead of the reply, the ones it queued during the drain and
+/// the sweep included (`OS_ERROR_LOG` with its Xid, `RC_TRIGGERED`), is logged against the lease's GPU, as the unload's
+/// wait logs it: the park already unpublished the GPU `RM_FORWARD` held. Nothing is sent when GSP-RM holds no scrubber
+/// client (`r620_scrub_ce=0`: never built).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn r620_scrub_teardown(

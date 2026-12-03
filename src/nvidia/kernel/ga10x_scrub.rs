@@ -899,9 +899,17 @@ fn wait(g: &mut Ga10xGpu, id: u64) -> Result<(), i32> {
 /// submitted so far are waited for, as `scrubberDestruct` waits until no scrub work is pending (mem_scrub.c:273-293,
 /// `_isScrubWorkPending` :205-232, under `GPU_TIMEOUT_DEFAULT`), here until `deadline_ns`, the first half of the
 /// sweep's budget (`scrub_channel::drain_deadline`, scrub plan S13(a)), so the stop takes no longer than before and the
-/// sweep keeps the other half. Only a Ready scrubber is waited for, and the wait changes its state in no case (the
-/// session is ending; [`teardown`] ends it). Returns the progress (0 without a built scrubber); what was not seen to
-/// complete is the sweep's to zero.
+/// sweep keeps the other half. A timeout leaves the state as it was (the session is ending; [`teardown`] ends it); only
+/// a refused semaphore makes a Ready scrubber Invalid, as every [`poll`] does, so `teardown`'s note can then read
+/// state before 2 after the drain's own error note. Returns the progress (0 without a built scrubber); what was not
+/// seen to complete is the sweep's to zero.
+///
+/// Deviation (scrub S13 review): only a Ready scrubber is waited for. Stock's `ceutilsDestruct_IMPL` always waits for
+/// `lastSubmittedPayload` first (ce_utils.c:429-432), whatever PMA's scrubber validity. An Invalid scrubber that may
+/// still have memsets in flight (a failed submit, [`invalidate`], a wait's timeout; an RC already means GSP-RM tore the
+/// channel down) gets no wait here, so the client free that follows makes GSP-RM preempt a channel that may be busy, as
+/// it does a busy user channel at a process kill. Its frames are the sweep's to zero either way (a pending item is
+/// never skipped), and an Invalid scrubber is already a stop signal of the hardware run.
 pub(crate) fn drain(g: &mut Ga10xGpu, deadline_ns: u64) -> u64 {
     let pci = g.pci;
     let s = &mut g.scrub;
@@ -1252,6 +1260,16 @@ fn release(g: &mut Ga10xGpu) {
 /// `gpuStateDestroy` unloads GSP-RM (gpu.c:4298-4302). Here the waits are [`drain`]'s, and `free` sends `FREE`
 /// (`client`, no parent, `client`) from the worker within its own time limit, returning GSP-RM's status or the
 /// transport's errno.
+///
+/// Deviation (scrub S13 review): one FREE of the client instead of stock's per-object FREEs. Stock's free is CPU-RM's
+/// (`rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL)`, ce_utils.c:427), not `rpcRmApiFree_GSP`, which is only the Free of
+/// `GPU_GET_PHYSICAL_RMAPI` (rpc_common.c:78). As CPU-RM's resource server destroys the client's tree, on a GSP client
+/// each destructor sends its own `NV_RM_RPC_FREE` (rpc.h:290-304): the channel (kernel_channel.c:1303), the memory
+/// objects (mem.c:171, 552), the VA space (vaspace_api.c:527), the subdevice (subdevice.c:252), the device
+/// (device.c:280; any other RPC-freed resource through `serverFreeResourceRpcUnderLock`, alloc_free.c:1003), and last,
+/// with no device left, FREE(hClient, NV01_NULL_OBJECT, hClient) (device.c:322). Only that last message is sent here;
+/// GSP-RM's resource server frees the subtree with the client, as it does for the layer's other client frees
+/// (`gsp_route`, S10's `release`).
 ///
 /// Scrub plan unknown H15 (does GSP-RM need this free before its unload?): the plan's S13(a) left the client to GSP-RM's
 /// unload; stock frees it, so it is freed here and the answer is noted for the hardware run. A refusal or a transport
