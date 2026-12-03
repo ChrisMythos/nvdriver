@@ -16,9 +16,11 @@ stock reloaded and its tests passed after):
 - 036 (`6b977ae`, mode 0): full regression set passed (bench, bw, torch, 48 contexts, memtest, ctx_churn).
 - 037 (`a50be38`, mode 1, exit fix `a75eb96` + bImmediate 0 `a50be38`): `exit_mid_fault` 3 x 20/20 kills, 0 RC,
   0 Xid, 0 IO_PAGE_FAULT; `managed_vma` and `managed_faults` all pass.
-- 038 (`a50be38`, mode 0): `exit_mid_fault` passes, but 4 RC lines in 60 kills (exception 0x1f, ChID 8/9; 22 in 20
-  kills before the fix). `managed_vma` fails partial_munmap, head_tail_munmap, mremap_move and two_process_same_va:
-  the known mode-0 H4/H5 semantics, fixed only in mode 1. The remaining mode-0 RCs are open.
+- 038 (`a50be38`, mode 0): `exit_mid_fault` 3 x 20/20 kills with 0 RC (22 RCs in 20 kills before the fix), so the
+  exit fix works in both modes. `managed_vma` fails partial_munmap, head_tail_munmap, mremap_move and
+  two_process_same_va: the known mode-0 H4/H5 semantics, fixed only in mode 1. The run's 4 RC lines (exception 0x1f,
+  GR, ChID 8 three times, then 9) fall one each inside those 4 subtests (04:22:53.33/.50/.82 and 04:22:59.52 against
+  the subtests' durations): the GPU still accesses the part of a range that mode 0 unmapped as a whole.
 - 039-041 (`night2-int` 7ad43d4, mode 1 with the scrubber): see 0-scrub Stage 2; all managed tests pass, 0 RC.
 - Recommendation: make `uvm_managed=1` the default (pending the user's decision).
 
