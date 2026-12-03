@@ -592,6 +592,136 @@ has run on hardware):**
   goes with every submit); `make -j6 modules` (gate passes, largest stack 984, no warnings in the changed files);
   `tools/vm/build_guest_test.sh`, `build_initramfs.sh`, `tools/vm/run_guest.py` with and without `--iommu` (passed).
 
+**S12 (the scrub-on-free state machine in the core; behaviour changes only with `r620_scrub_ce=2`; branch
+`scrub-s2-s12` on top of `scrub-s2-s11-fix` fa4c96a; offline-tested only, nothing of it has run on hardware):**
+- Modes: 0 and 1 behave as before. The core asks the scrubber's state once more per R620 grant (Off), arms nothing,
+  zeroes every grant whole through Stage 1's CPU path, and a free asks nothing. The teardown sweep is S6's
+  (`Table::sweep_skip` unarmed = `video_extents`), and `ga10x_scrub::drain` returns at once (mode 1: nothing is pending
+  after the loop). Mode 2 is described below.
+- Core, `rmapi::memory::ScrubList` (`Table::scrub`):
+  - It is stock's scrub list (`OBJMEMSCRUB` pScrubList / lastSeenIdByClient / lastSubmittedWorkId / scrubListSize,
+    mem_scrub.h:78-90): a FIFO of at most MAX_SCRUB_ITEMS = 4096 pending items {base, size, id}. `push` is
+    `_scrubAddWorkToList` (mem_scrub.c:964-997), `retire` is `_scrubCheckLocked` / `_scrubCopyListItems` (:323-372,
+    662-718), `target_for` is `scrubCheckAndWaitForSize` (:593-660, through `ce_utils::target_for`).
+  - It also holds a dirty set: 256 slots of merged extents of free frames whose content may still belong to someone
+    else.
+  - The storage (a 96 KiB ring and a 4 KiB set) is allocated at the first arm.
+  - Deviation: slots are taken in submit order, and each item keeps its id. Stock uses slot (id-1)%4096 instead. The
+    S11 grant memsets share the channel, so the list's ids can skip; retirement stays FIFO.
+- Arming is lazy. The R620 `video_memory`, when the scrubber is not Off, arms the list for `facts.video`. The dirty set
+  then covers the whole region, since nothing is known to be zero (H18). Arming again for the same region changes
+  nothing. A different region makes all of it dirty and keeps the pending items. `Table::scrub_session_end`, called from
+  `gsp_client::r620_unpublish` after the sweep, ends the list.
+  - Deviation from plan S12(b), which put `reset_video_state` at the three places that install the region:
+    `nv_rs_rmapi_gpu_open` installs it at every open, and resetting there would drop pending items mid-session while
+    the copy engine may still write them. Lazy arming gives the same "dirty = region at session start", because nothing
+    enters the list before its first grant.
+- Free (`release_backing` -> `scrub_free`, plan S12(c)). It applies only to the last reference, when the frames are not
+  quarantined for stale TLBs, and when the extent lies inside the armed region (never another heap's rows, such as a
+  forwarded `0x40`).
+  - Scrubber Valid: reap first, then submit ONE item of the whole extent without waiting. Stock frees a contiguous
+    allocation as one page of its whole size (video_mem.c:394-398 `pmaFreePages(pageArray, 1, allocSize)`), and
+    `_scrubCombinePages` keeps that as one node (mem_scrub.c:1096-1132). Its memset takes several copy-engine blocks
+    of one payload (ce_utils.c:717-770). `ga10x_scrub::client_submit` therefore no longer caps an item at
+    `ITEM_MAX_BYTES`; the client-heap bound stays.
+  - A full list waits for its oldest item first (`_scrubCheckAndSubmit`, mem_scrub.c:720-777).
+  - A failed submit or wait invalidates the scrubber (phys_mem_allocator.c:1536-1538), and the extent becomes dirty.
+    If the copy engine may still write it, it stays pending for good instead (`SCRUB_ID_NEVER`).
+  - Scrubber Invalid: the extent becomes dirty; stock allows the free unscrubbed (phys_mem_allocator.c:1438-1443).
+  - Off while the list is armed: the whole region becomes dirty again.
+- `video_alloc` never grants pending frames (ATTRIB_SCRUBBING, regmap.c:1256-1278). `video_allocated_bytes`,
+  `video_heap_stats` and `r620_video_heap` count them as free (state bits only, regmap.c:767, 895-911).
+- `video_memory` order (plan S12(f)):
+  1. Reap (phys_mem_allocator.c:806-810).
+  2. `video_alloc_need`. `video_sorted_need` gives pageCount and pageSize as `_vidmemPmaAllocate` passes them
+     (video_mem.c:274-277, 318).
+  3. On NO_MEMORY with items pending: wait for `target_for` (while Valid), retire, reap, and retry exactly once
+     (`tryAlloc`, :1057-1112). With nothing pending, NO_MEMORY at once (stock's retry would find the same).
+  4. `Table::zero_grant_dirty`: the grant's intersection with the dirty set, piece by piece through `zero_grant` (a
+     synchronous copy-engine memset while Valid, else the CPU path). Then the grant leaves the set. Frames scrubbed on
+     free are not zeroed again, which is the path that can reach stock's allocation speed. A refused piece refuses the
+     grant and leaves the set unchanged. A piece the copy engine may still write keeps the whole grant (S11's Kept), with
+     the rest of its dirty part CPU-zeroed first.
+- `drop_video_orphan` (plan S12(d)) puts the frames it lets go into the dirty set, never into a copy-engine scrub: GSP-RM
+  may still use them as a channel's USERD.
+- Deviation: a full dirty set merges a new extent into its nearest one (the gap between them included), and a split
+  that has no room keeps the extent whole. Both only over-approximate. The plan instead zeroed synchronously and
+  quarantined on failure; this way there is no allocation and no failure path, at the cost of extra zeroing.
+- Deviation (plan S12(g), following the S9 review and S11's Kept rule): when the scrubber is Invalid, pending items stay
+  pending and are retired only once the progress shows them done. The plan moved them to the dirty set, but their memset
+  may still run.
+- Kernel:
+  - `ga10x_scrub::drain(g, deadline)` runs at the session's end. It waits for everything submitted, as
+    `scrubberDestruct` does (mem_scrub.c:247-320, `_isScrubWorkPending` :205-232), inside the sweep's 4 s budget, so the
+    stop takes no longer than before. klog note: `teardown waited for the pending memsets (submitted, completed, ns)`,
+    or the error `teardown wait ended with memsets pending, the sweep zeroes their frames`.
+  - `gsp_client::r620_teardown_sweep` (plan S12(i)) gets its skip list from `rmapi_node::with_sweep_skip` ->
+    `Table::sweep_skip(gpu, progress)`. When armed, the list holds the live rows and pins plus every frame that is
+    neither dirty nor pending, so only (dirty ∪ pending) ∩ touched is swept. klog: `R620 teardown sweep after
+    scrub-on-free (bytes zeroed, bytes skipped for live rows or scrubbed on free, ns, error)`. Then
+    `rmapi_node::scrub_session_end`.
+  - New one-time note (H13, and the plan's fill-to-OOM check): `first client wait across queued memsets (payload,
+    completed before, ns, submitted)`.
+  - The S11 note `first client memset of 64 MiB or more` is now made only by a wait for that memset itself. An
+    unwaited free item is dropped, and the next one is timed.
+  - `rmapi_node.c`: only the comment and MODULE_PARM_DESC of `r620_scrub_ce` changed (2 = "also scrub freed client
+    VRAM").
+- Not done:
+  - Plan S12(h), the dirty drain. Stock does not drain without ECC (mem_mgr.c:3638-3647), and a drain would write
+    frames that were never granted, so it waits on unknown H3. Until then, in mode 2 the first grant of every frame in a
+    session pays a synchronous memset (S11); later grants of frames scrubbed on free pay nothing.
+  - No default switch (plan S13(b)).
+- Offline (S12):
+  - `cargo fmt --check`; `cargo clippy --workspace --all-targets -D warnings`; `cargo test --workspace`: 1201 lib tests
+    plus every integration binary, `stock_capture_controls` and the replay tests included.
+  - New memory_tests:
+    - the list retires oldest first, re-arms per region, holds 4096 and wraps, and `target_for` follows stock's walk;
+    - the dirty set splits, merges, and only grows when full;
+    - a free is one item covering the extent, its frames are not granted while pending, are not counted, and are reused
+      once reaped (a 9 GiB free is one item);
+    - aliases, exports and UVM pins delay the scrub to the last reference;
+    - a full list waits for its oldest item;
+    - failed submits invalidate and dirty or keep the extent;
+    - Invalid frees are dirty, and grants zero only their dirty part, exactly once;
+    - a kept grant has all of its dirty part zeroed;
+    - NO_MEMORY waits for stock's target and the one retry succeeds (with nothing pending, no retry);
+    - dropped orphans become dirty;
+    - unarmed lists, extents outside the region and other GPUs change nothing, and Off re-dirties the region;
+    - the sweep skips what was scrubbed.
+  - channel_tests through the node:
+    - frees go to the copy engine, and the frames come back scrubbed without another zero; Off is Stage 1 exactly;
+    - NO_MEMORY waits, then retries once (a timed-out wait gives NO_MEMORY);
+    - export-slot replacement and close_full scrub the last reference.
+  - `fuzz_scrub_on_free_hands_out_only_zeroed_frames`: a frame-content model with injected failures. Every granted frame
+    is zero. No grant overlaps a live row, an in-flight memset or a range a failed kick may still write. Every last
+    release while Valid submits exactly one item. Ids only grow, and at most 4096 items are pending. Mutation-checked:
+    it fails when pending frames are granted, and when Invalid frees are not dirtied.
+  - `make -j6 modules` (gate passes, largest stack 984, no new Rust or C warnings); `make check` (with
+    `NV_RS_OGKM_620`); `tools/test_pci_bridge.sh`; `tools/vm/build_guest_test.sh`, `build_initramfs.sh`,
+    `tools/vm/run_guest.py` with and without `--iommu` (both passed).
+  - The kernel drain and sweep code has no host test (the kernel crate does not build on the host); the skip list is
+    the tested `sweep_skip`.
+- Hardware run for S12. Not done; it needs the user's go, and S10 and S11 must have passed first. Setup:
+  `r620_scrub_ce=2`, `PANIC_ON_OOPS=0`, `unlock_ada_tensor=0`, HANDOFF current, the AGENTS.md section 2 health checks,
+  a timeout on every `/dev/nvidia*` command. Plan checks:
+  1. Every `vram_leak` variant reads 0 marker words, and the cross-driver test reads 0. The unload must show
+     `teardown waited for the pending memsets` (or nothing pending) and `R620 teardown sweep after scrub-on-free (...)`
+     with error 0.
+  2. Fill-to-OOM right after freeing about 22 GiB succeeds through the wait path, with `first client wait across queued
+     memsets (...)` giving the wait.
+  3. api_bench memalloc_1g and memfree_1g against stock run 030 (1642.5 us, 2581.2 us). memalloc_1g can match stock
+     only once the 1 GiB it gets was scrubbed on free (first fit takes the reaped frames); the first grant of fresh frames
+     pays a synchronous memset (no drain).
+  4. nvidia-smi used memory drops right after cuMemFree.
+  5. Concurrent multi-process alloc/free stress with more than 4096 submits.
+  6. bw_test and bench.py, for contention on the shared copy engine.
+  7. torch_test, ctx_churn, 48 contexts.
+  8. `sh tools/ioctl_capture/replay_live.sh`.
+
+  Must not appear: `client memset not submitted`, `invalidated by the memory objects`, `wait timed out`, an allocation
+  refused with INVALID_STATE, any RC or Xid on the scrubber's ChID, any unload error. Any of these is a stop signal:
+  keep `r620_scrub_ce=0` and report. Nothing of this is known yet.
+
 ## 0. Latest status (2026-12-02): CUDA on RTX 4090 (AD102) through the R620 Ada runtime
 
 Branch `ada-ad102`: LIghtJUNction `master` c270905 (upstream draft PRs #88-#90), our commits on top, then a merge of upstream master db720ba (0b5bd94; the merge keeps the R620 path's behaviour and master's everywhere else, see its commit message). All results below are
