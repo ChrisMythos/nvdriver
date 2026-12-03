@@ -41,8 +41,11 @@ without memory, two-phase merge, a 12,000-op fuzz; va_space tests: split/close/c
 `tests/vm/uvm_managed_test.c` passes with `uvm_managed=0` (138 checks) and `=1` (145 checks), with and without
 `--iommu` (zero reads, partial munmap across a block boundary, mprotect + page_mkwrite, edge blocks, 40 x 64 MiB
 without leaking, mremap SIGBUS, fork, close-before-munmap, two processes at one VA with zero cross faults). The guest
-kernel has no lockdep/kmemleak. Not done: the S0 oracle generators for the S2 push encoders and the S5 prefetch
-(`tools/gen_uvm_push_vectors.c`, `gen_uvm_prefetch_vectors.c`); the S0 captures (hardware).
+kernel has no lockdep/kmemleak. S5 prefetch oracle: `tools/gen_uvm_prefetch_vectors.py` compiles the stock
+`uvm_perf_prefetch_compute_ats` path (extracted verbatim) and records 240 cases in `uvm/prefetch_vectors.rs`;
+`managed::prefetch_compute` matches all of them (not called yet; `make check` runs `--check`). Not done: the S2 push
+encoder oracle (`tools/gen_uvm_push_vectors.c`: the Turing/Ampere CE and host HAL functions need `uvm_push_t`,
+`uvm_gpu_t` and HAL-table stubs, and there is no Rust encoder to check yet); the S0 captures (hardware).
 
 What hardware must confirm (harness `cycle.sh`, `unlock_ada_tensor=0`, PANIC_ON_OOPS=0, health checks of AGENTS.md
 section 2 first, every command with its own timeout; TESTS files in `nvdriver-work/tests`):
