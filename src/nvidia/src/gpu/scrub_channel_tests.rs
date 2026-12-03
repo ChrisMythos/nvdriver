@@ -41,7 +41,9 @@ const MEMORY: ChannelMemory = ChannelMemory {
 
 #[test]
 fn handles_classes_and_order_are_stocks() {
-    // the client and its objects, in ceutilsConstruct's order; controls on the VA space and the channel
+    // the client and its objects, in ceutilsConstruct's order; controls on the VA space and the channel. The root
+    // alloc's hObject is the layer's (the client, as every R620 root alloc), not stock's NV01_NULL_OBJECT
+    // (rpc.h:87-88; `Rpc::header`)
     let headers: Vec<_> = Rpc::ORDER
         .iter()
         .map(|r| {

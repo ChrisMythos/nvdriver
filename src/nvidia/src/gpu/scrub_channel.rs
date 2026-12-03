@@ -208,7 +208,10 @@ impl Rpc {
     }
 
     /// `(hClient, hParent, hObject, hClass)` of an alloc, `(hClient, hObject, cmd, 0)` of a
-    /// control.
+    /// control. Known difference from stock: the client's root alloc carries hObject = the client,
+    /// as every root alloc the R620 layer sends (`gsp_route`, the golden context), which GSP-RM
+    /// has accepted on hardware. Stock sends hParent = hObject = NV01_NULL_OBJECT (rpc.h:87-88,
+    /// forwarded as given by `rpcRmApiAlloc_GSP`, rpc.c:11778-11780).
     pub const fn header(self, copy_class: u32) -> (u32, u32, u32, u32) {
         use handle::*;
         match self {

@@ -17,7 +17,7 @@ use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, EINVAL, EIO, ENOMEM, ETIMEDOUT};
 use crate::ga10x_objects as objs;
 use nv_rs_core::gpu::ce_utils::{self, MemsetBlock, MemsetChunk, BLOCK_DWORDS};
-use nv_rs_core::gpu::gsp_client::Aperture;
+use nv_rs_core::gpu::gsp_client::{Aperture, PteUpdate};
 use nv_rs_core::gpu::gsp_objects::{self as objabi, RcTriggered};
 pub(crate) use nv_rs_core::gpu::scrub_channel::ScrubState;
 use nv_rs_core::gpu::scrub_channel::{self as sc, handle, Build, ChannelMemory, PageRuns, Rpc, Step};
@@ -113,6 +113,12 @@ impl Fail {
             errno: 0,
         }
     }
+}
+
+/// An errno for a note: its magnitude (the layer's errnos are negative: `ga10x_gsp::EIO`, -5, is noted as 5); 0 for
+/// none.
+fn errno_note(e: Option<i32>) -> u64 {
+    e.map_or(0, |e| u64::from(e.unsigned_abs()))
 }
 
 /// `r620_scrub_ce`: 0 (never build), 1 (build and self-test), 2 (also scrub-on-free, scrub plan S11/S12; until that is
@@ -370,7 +376,7 @@ fn send(g: &mut Ga10xGpu, rpc: Rpc, p: &mut [u8]) -> Result<(), Fail> {
         rpc.step() as u64,
         u64::from(b),
         u64::from(answer.unwrap_or(0)),
-        answer.err().unwrap_or(0) as u64,
+        errno_note(answer.err()),
     );
     if go {
         Ok(())
@@ -398,7 +404,7 @@ fn server_pdes(g: &mut Ga10xGpu) -> Result<(), Fail> {
         Rpc::ServerPdes as u64,
         u64::from(sc::SERVER_PDES_CMD),
         u64::from(answer.unwrap_or(0)),
-        answer.err().unwrap_or(0) as u64,
+        errno_note(answer.err()),
     );
     if !go {
         return Err(Fail {
@@ -473,19 +479,24 @@ fn token(g: &mut Ga10xGpu) -> Result<(), Fail> {
     fence(Ordering::Release);
     g.sys.write(addr + 14, &rec[14..]).map_err(err)?;
     g.scrub.token = token;
-    pb_write(&g.scrub, ce_utils::SEMA_OFFSET, 0);
+    pb_write(&g.scrub, ce_utils::SEMA_OFFSET, 0).map_err(err)?;
     Ok(())
 }
 
 /// A word of the channel buffer (offset `off` < `ce_utils::CHANNEL_SIZE`, 4-byte aligned) through its kernel mapping.
-fn pb_write(s: &ScrubCe, off: u32, v: u32) {
+/// `EINVAL` for any other offset or no mapping, so an encoder offset error stops the submit at once instead of
+/// surfacing as a wait timeout.
+fn pb_write(s: &ScrubCe, off: u32, v: u32) -> Result<(), i32> {
     if s.pb_cpu.is_null() || off >= ce_utils::CHANNEL_SIZE || off % 4 != 0 {
-        return;
+        return Err(EINVAL);
     }
     // inside the CHANNEL_PAGES pages mapped in `alloc_memory`, which stay until `release` / `end`
     unsafe { ptr::write_volatile(s.pb_cpu.add((off / 4) as usize), v) };
+    Ok(())
 }
 
+/// A word of the channel buffer, as [`pb_write`] addresses it (0 for any other offset). Only read at the fixed offsets
+/// of the host semaphore and the finish payload, which are inside the buffer.
 fn pb_read(s: &ScrubCe, off: u32) -> u32 {
     if s.pb_cpu.is_null() || off >= ce_utils::CHANNEL_SIZE || off % 4 != 0 {
         return 0;
@@ -597,12 +608,12 @@ fn push_block(g: &mut Ga10xGpu, chunk: &MemsetChunk, payload: u64) -> Result<(),
     let n = ce_utils::encode_memset_block(&block, &mut words);
     let at = ce_utils::block_offset(put);
     for (i, &w) in words[..n].iter().enumerate() {
-        pb_write(&g.scrub, at + 4 * i as u32, w);
+        pb_write(&g.scrub, at + 4 * i as u32, w)?;
     }
     let gp = ce_utils::gp_entry(sc::PB_VA, put, 4 * n as u32);
     let slot = ce_utils::gp_entry_offset(g.scrub.last_entry);
-    pb_write(&g.scrub, slot, gp[0]);
-    pb_write(&g.scrub, slot + 4, gp[1]);
+    pb_write(&g.scrub, slot, gp[0])?;
+    pb_write(&g.scrub, slot + 4, gp[1])?;
     fence(Ordering::SeqCst);
     let token = g
         .sys
@@ -663,17 +674,23 @@ fn fail(g: &mut Ga10xGpu, f: Fail) {
         b"R620 scrubber: Invalid, Stage 1 zero on allocation stays the scrub (step, RM status, errno, client | channel << 1)\0",
         f.step as u64,
         u64::from(f.status),
-        f.errno as u64,
+        errno_note(Some(f.errno)),
         u64::from(b.client) | u64::from(b.channel) << 1,
     );
     release(g);
 }
 
 /// What a failed build releases (`scrub_channel::release`; stock frees its client on any failure, ce_utils.c:
-/// 399-413): the client first when GSP-RM may have it; nothing below it before GSP-RM confirmed that free (then the
-/// scrubber is held: everything stays for the session, as the golden context's `golden_held`); after it the buffers
-/// and the VA space's tables; the ChID, TSG id, instance block and the self-test page only if GSP-RM never had the
-/// channel, so a late RC or copy-engine write never reaches something reused.
+/// 399-413), in this order:
+/// - the client, when GSP-RM may have it. Nothing below it goes before GSP-RM confirmed that free; otherwise the
+///   scrubber is held and everything stays for the session, as the golden context's `golden_held`;
+/// - when GSP-RM had the client, a downgrade TLB invalidate of every PDB (`gsp_client::r620_flush_tlb`), so no GPU TLB
+///   still translates the scrubber's mappings when its pages and tables go back (the layer's free rule,
+///   `r620_tlb_stale`). A failed invalidate holds everything too;
+/// - the channel buffer, notifier, method buffer, USERD and the VA space's tables. USERD goes with these, not with the
+///   instance block: GSP-RM no longer reaches it once it confirmed the client free;
+/// - the ChID, TSG id, instance block and the self-test page, only if GSP-RM never had the channel, so a late RC or
+///   copy-engine write never reaches something reused.
 #[inline(never)]
 fn release(g: &mut Ga10xGpu) {
     let b = g.scrub.build;
@@ -685,7 +702,7 @@ fn release(g: &mut Ga10xGpu) {
             g.pci,
             b"R620 scrubber: client free (status, errno)\0",
             u64::from(r.unwrap_or(0)),
-            r.err().unwrap_or(0) as u64,
+            errno_note(r.err()),
             0,
             0,
         );
@@ -703,7 +720,20 @@ fn release(g: &mut Ga10xGpu) {
         );
         return;
     }
+    // GSP-RM holds no scrubber client from here on
     g.scrub.build = Build::default();
+    if b.client && crate::gsp_client::r620_flush_tlb(g.gpu_id, PteUpdate::Downgrade) != Some(true) {
+        g.scrub.held = true;
+        ga10x_gsp::error(
+            g.pci,
+            b"R620 scrubber: TLB invalidate after the client free failed, its memory is kept for the session (ChID, TSG id)\0",
+            u64::from(g.scrub.chid),
+            u64::from(g.scrub.tsg),
+            0,
+            0,
+        );
+        return;
+    }
     objs::release_kernel_vas(g, handle::CLIENT, handle::VASPACE);
     let s = &mut g.scrub;
     s.vas_root = 0;
