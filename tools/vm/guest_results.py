@@ -7,6 +7,9 @@ import re
 # Assertions of tests/vm/rmapi_user_test.c.
 RMAPI_USER_CHECKS = 458
 
+# Assertions of tests/vm/uvm_managed_test.c, by uvm_managed mode (mode 1 adds the mremap and fork cases).
+UVM_MANAGED_CHECKS = {0: 138, 1: 145}
+
 
 # Kernel reports of an object-lifetime or context bug. Linux reports a refcount underflow as a
 # warning, without "BUG:" or a panic, so a clean unload marker does not rule these out.
@@ -96,6 +99,20 @@ def validate_guest_results(results, serial, iommu):
             errors.append("missing/incomplete RM API userspace checks")
     if "NV_RS_VM_RMAPI_FAIL" in serial:
         errors.append("RM API userspace test failed")
+    # UVM managed mappings from guest userspace: uvm_managed=0 with the first load, 1 with the second.
+    uvm = re.findall(r"NV_RS_VM_UVM_PASS (\{[^\n]*\})", serial)
+    if len(uvm) != 2:
+        errors.append("expected two UVM managed-memory userspace results")
+    for text, mode in zip(uvm, (0, 1)):
+        try:
+            record = json.loads(text)
+        except ValueError:
+            errors.append("unreadable UVM managed-memory userspace result")
+            continue
+        if record != {"mode": mode, "checks": UVM_MANAGED_CHECKS[mode]}:
+            errors.append(f"missing/incomplete UVM managed-memory checks (uvm_managed={mode})")
+    if "NV_RS_VM_UVM_FAIL" in serial:
+        errors.append("UVM managed-memory userspace test failed")
     for mode in (2, 4):
         if f"NV_RS_VM_CLEAN_UNLOAD_{mode}" not in serial:
             errors.append(f"missing clean unload for IRQ mode {mode}")

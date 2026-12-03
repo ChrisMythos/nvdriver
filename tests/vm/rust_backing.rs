@@ -57,6 +57,9 @@ mod protocol;
 mod registry;
 #[path = "../../src/nvidia/kernel/rmapi_node.rs"]
 mod rmapi_node;
+// The integrated UVM node (`kernel-open/nvidia/uvm_node.c`), for the managed-memory guest test.
+#[path = "../../src/nvidia/kernel/uvm_node.rs"]
+mod uvm_node;
 #[path = "../../src/nvidia/kernel/runtime_threads.rs"]
 mod runtime_threads;
 #[path = "../../src/nvidia/kernel/scheduling.rs"]

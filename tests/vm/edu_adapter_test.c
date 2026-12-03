@@ -26,8 +26,11 @@
 #else
 #include <asm/unaligned.h>
 #endif
+#include "uvm_node.h"
+#ifndef NV_RS_GUEST_UVM_NODE
 void *nv_rs_uvm_kvzalloc(size_t size) { return kvzalloc(size, GFP_KERNEL); }
 void nv_rs_uvm_kvfree(void *ptr) { kvfree(ptr); }
+#endif
 extern size_t vm_rust_backing_size(void);
 extern size_t vm_rust_backing_align(void);
 extern int vm_r620_queue_dma(void *lease);
@@ -56,11 +59,13 @@ extern int vm_nano_timer(void *);
 extern int vm_os_event(void *);
 extern int vm_device_software(void *, struct nv_rs_pci *);
 extern int vm_first_open_cpu_state(void *);
-/* The guest module does not link uvm_node.c; the EDU function has no UVM mappings to drop. */
+#ifndef NV_RS_GUEST_UVM_NODE
+/* Without uvm_node.c the EDU function has no UVM mappings to drop. */
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
 {
     (void)dev;
 }
+#endif
 int vm_pci_power_usage(struct nv_rs_pci *pci)
 {
 #ifdef CONFIG_PM
@@ -432,6 +437,11 @@ static int rmapi_start(void)
         goto remove_node;
     }
     error = nv_rs_rmapi_node_gpu_reader(rmapi_gpu, rmapi_read32, NULL, pci);
+#ifdef NV_RS_GUEST_UVM_NODE
+    /* /dev/nvidia-rs-uvm after the RM API node, as diagnostic.c orders them */
+    if (!error)
+        error = nv_rs_uvm_node_init();
+#endif
     if (!error)
         return 0;
 remove_node:
@@ -450,6 +460,9 @@ static void rmapi_stop(void)
 {
     if (!rmapi_gpu)
         return;
+#ifdef NV_RS_GUEST_UVM_NODE
+    nv_rs_uvm_node_exit();
+#endif
     nv_rs_rmapi_node_gpu_remove(rmapi_gpu);
     rmapi_retire_ada();
     pci_dev_put(rmapi_gpu);

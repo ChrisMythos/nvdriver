@@ -23,7 +23,8 @@ class ArchiveBuildTests(unittest.TestCase):
         # All inputs are regular files. Supplying a console fixture and an
         # explicit kernel image keeps privileged helpers out of this test.
         for name in ("busybox", "kernel", "target/vm/root/dev/console",
-                     "target/vm-module/nv_rs_edu_test.ko", "target/vm-module/rmapi_user_test"):
+                     "target/vm-module/nv_rs_edu_test.ko", "target/vm-module/rmapi_user_test",
+                     "target/vm-module/uvm_managed_test"):
             artifact = self.root / name
             artifact.parent.mkdir(parents=True, exist_ok=True)
             artifact.write_text("synthetic fixture\n", encoding="utf-8")

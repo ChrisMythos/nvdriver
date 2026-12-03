@@ -2,7 +2,12 @@
 //! wrapping `nv_rs_core::uvm::va_space::KernelFile` and a 5-level GV100 sysmem
 //! GPU page-table walker (`SysmemPageTree`).
 use crate::kernel_vec::KernelVec;
+#[cfg(not(nv_rs_edu_guest))]
 use crate::rmapi_node;
+/// The QEMU EDU guest has no GPU: its RM API node finds nothing and every invalidate succeeds.
+#[cfg(nv_rs_edu_guest)]
+#[path = "uvm_guest_rmapi.rs"]
+mod rmapi_node;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::{mem, ptr, slice};
