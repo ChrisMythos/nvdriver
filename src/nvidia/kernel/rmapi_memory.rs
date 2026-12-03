@@ -15,7 +15,9 @@ use nv_rs_core::rmapi::alloc_registry::{
     AllocLedger, AllocRecord, DmaMapLedger, DmaMapRecord, FileMappingLedger, FileMappingRecord,
     GpuSlotLedger,
 };
-use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
+use nv_rs_core::rmapi::memory::{
+    MappingContext, OsMemory, OsToken, ScrubFailure, ScrubberState,
+};
 use nv_rs_core::rmapi::status;
 
 use crate::kernel_vec::KernelVec;
@@ -364,6 +366,54 @@ impl OsMemory for KernelOs {
             let _ = (gpu, offset, bytes, pte_kind);
             status::INVALID_STATE
         }
+    }
+    /// The R620 VRAM scrubber's copy-engine channel (`ga10x_scrub`, scrub plan S11): Off unless `r620_scrub_ce=2` and it
+    /// was built (`ga10x_scrub::scrubber`), and Off with `r620_vram_zero=0` too, which turns every scrub off as stock's
+    /// RMDisableScrubOnFree does (mem_mgr.c:243-251). Off on every other GPU and in the guest build.
+    fn vidmem_scrubber(&mut self, gpu: u32) -> ScrubberState {
+        #[cfg(not(nv_rs_edu_guest))]
+        if unsafe { nv_rs_rmapi_r620_vram_zero() } {
+            return crate::ga10x_scrub::scrubber(gpu);
+        }
+        let _ = gpu;
+        ScrubberState::Off
+    }
+    /// `ga10x_scrub::client_submit`: one scrub item's memset, not waited for.
+    fn vidmem_scrub_submit(&mut self, gpu: u32, base: u64, size: u64) -> Result<u64, ScrubFailure> {
+        #[cfg(not(nv_rs_edu_guest))]
+        return crate::ga10x_scrub::client_submit(gpu, base, size);
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, base, size);
+            Err(ScrubFailure::unsent(status::NOT_SUPPORTED))
+        }
+    }
+    /// `ga10x_scrub::client_progress`.
+    fn vidmem_scrub_progress(&mut self, gpu: u32) -> u64 {
+        #[cfg(not(nv_rs_edu_guest))]
+        return crate::ga10x_scrub::client_progress(gpu);
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = gpu;
+            0
+        }
+    }
+    /// `ga10x_scrub::client_wait`: system-memory polls on this thread, up to 4 s, no worker request.
+    fn vidmem_scrub_wait(&mut self, gpu: u32, id: u64) -> Result<u64, NvStatus> {
+        #[cfg(not(nv_rs_edu_guest))]
+        return crate::ga10x_scrub::client_wait(gpu, id);
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (gpu, id);
+            Err(status::NOT_SUPPORTED)
+        }
+    }
+    /// `ga10x_scrub::invalidate`.
+    fn vidmem_scrub_invalidate(&mut self, gpu: u32) {
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::ga10x_scrub::invalidate(gpu);
+        #[cfg(nv_rs_edu_guest)]
+        let _ = gpu;
     }
 }
 

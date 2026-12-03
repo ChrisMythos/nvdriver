@@ -646,6 +646,14 @@ impl Ga10xMem {
         Ok(nonzero)
     }
 
+    /// Marks client video memory `[fb, fb + bytes)` touched, as [`Self::zero_client`] does, for a range the R620 VRAM
+    /// scrubber's copy engine zeroes instead (`ga10x_scrub::client_submit`, scrub plan S11): a client owns it next,
+    /// and the session's end sweeps it ([`Self::sweep_touched`]). A range outside the client heap marks nothing.
+    pub fn mark_client(&mut self, fb: u64, bytes: u64) {
+        let (base, last) = (self.info.heap_base, self.client_last);
+        let _ = client::touched_mark(self.touched_mut(), base, last, fb, bytes);
+    }
+
     /// The bounds check and the zero of [`Self::zero_client`], without the mark.
     fn zero_range(&self, fb: u64, bytes: u64) -> Result<u64, i32> {
         if !self.bar1_wc {

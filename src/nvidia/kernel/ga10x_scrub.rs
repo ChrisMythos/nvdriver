@@ -4,11 +4,14 @@
 //! `r620_scrub_ce` (rmapi_node.c; default 0: never); until it is Ready, Stage 1's zero on allocation is the only scrub,
 //! and it stays the scrub whenever the scrubber is not Ready.
 //!
-//! S10 builds it at the session's first device open and self-tests it on a kernel-side page ([`device_opened`]); nothing
-//! else submits work to it yet (S11/S12). The objects, their parameters and the release policy are
-//! `nv_rs_core::gpu::scrub_channel`; the memset stream is `ce_utils`. Everything here runs under the RM API node's lock,
-//! on a requester's thread: the RPCs and the register work go through the runtime worker (`gsp_bringup::r620_rpc`,
-//! `r620_mem_op`), which refuses them on itself.
+//! S10 builds it at the session's first device open and self-tests it on a kernel-side page ([`device_opened`]). S11
+//! submits, follows and waits for its memsets ([`submit`], [`progress`], [`wait`]) and offers them to the core's
+//! memory objects (`OsMemory::vidmem_scrub_*` through `KernelOs`: [`scrubber`], [`client_submit`],
+//! [`client_progress`], [`client_wait`], [`invalidate`]) once `r620_scrub_ce=2`; with 1 a 5000-memset loop on the
+//! self-test page follows the self-test ([`self_test_loop`]). The objects, their parameters, the release policy and
+//! the submission ring are `nv_rs_core::gpu::scrub_channel`; the memset stream is `ce_utils`. Everything here runs
+//! under the RM API node's lock, on a requester's thread: the RPCs and the register work go through the runtime worker
+//! (`gsp_bringup::r620_rpc`, `r620_mem_op`), which refuses them on itself.
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{fence, Ordering};
@@ -16,11 +19,16 @@ use core::sync::atomic::{fence, Ordering};
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, EINVAL, EIO, ENOMEM, ETIMEDOUT};
 use crate::ga10x_objects as objs;
+use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::ce_utils::{self, MemsetBlock, MemsetChunk, BLOCK_DWORDS};
-use nv_rs_core::gpu::gsp_client::{Aperture, PteUpdate};
+use nv_rs_core::gpu::gsp_client::{self as client, Aperture, PteUpdate};
 use nv_rs_core::gpu::gsp_objects::{self as objabi, RcTriggered};
 pub(crate) use nv_rs_core::gpu::scrub_channel::ScrubState;
-use nv_rs_core::gpu::scrub_channel::{self as sc, handle, Build, ChannelMemory, PageRuns, Rpc, Step};
+use nv_rs_core::gpu::scrub_channel::{
+    self as sc, handle, Build, ChannelMemory, PageRuns, Ring, Rpc, Step,
+};
+use nv_rs_core::rmapi::memory::{ScrubFailure, ScrubberState};
+use nv_rs_core::rmapi::status;
 
 unsafe extern "C" {
     /// The `r620_scrub_ce` module parameter (rmapi_node.c).
@@ -83,10 +91,55 @@ pub(crate) struct ScrubCe {
     pub pb_uc: bool,
     /// The self-test's kernel-side page while the copy engine may write it.
     pub test_page: u64,
-    /// `lastSubmittedEntry`, `lastSubmittedPayload`, `lastCompletedPayload` (CeUtils / OBJCHANNEL).
-    pub last_entry: u32,
-    pub last_payload: u64,
-    pub last_done: u64,
+    /// `lastSubmittedEntry`, `lastSubmittedPayload`, `lastCompletedPayload` (CeUtils / OBJCHANNEL;
+    /// `scrub_channel::Ring`).
+    pub ring: Ring,
+    /// The doorbell hand-offs (`Ga10xMem::scrub_kick`, one worker request each) since the last reset, their summed and
+    /// their longest time: the cost scrub plan unknown H12 asks for.
+    pub kicks: u64,
+    pub kick_ns: u64,
+    pub kick_max_ns: u64,
+    /// The first client memset of [`TIMED_BYTES`] or more, timed once per session from its submit to its completion
+    /// (scrub plan unknown H13, the copy engine's fill rate): its payload (0: none in flight), bytes and submit time;
+    /// `timed_done` once noted.
+    pub timed: u64,
+    pub timed_bytes: u64,
+    pub timed_start: u64,
+    pub timed_done: bool,
+}
+
+/// A client memset this large is timed once per session ([`ScrubCe::timed`]), as Stage 1 times its first CPU zero of
+/// 64 MiB or more (`gsp_client::r620_zero_client_video`).
+const TIMED_BYTES: u64 = 64 << 20;
+
+/// A memset the channel did not complete or did not confirm: its errno, and whether the copy engine may still write its
+/// range (a kick of it was handed to the runtime worker, or its wait ran out).
+#[derive(Clone, Copy)]
+pub(crate) struct Unconfirmed {
+    pub errno: i32,
+    pub may_write: bool,
+}
+
+impl Unconfirmed {
+    /// Nothing of the memset reached the worker.
+    const fn unsent(errno: i32) -> Self {
+        Self {
+            errno,
+            may_write: false,
+        }
+    }
+}
+
+/// The NV_STATUS the memory objects get for a scrubber errno: TIMEOUT for a wait that ran out (`channelWaitForFreeEntry`
+/// and `channelWaitForFinishPayload` return NV_ERR_TIMEOUT, channel_utils.c:341-447), INVALID_ARGUMENT for a request
+/// the scrubber refuses (as `ceutilsMemset_IMPL`'s checks, ce_utils.c:670-700), INVALID_STATE otherwise (the worker or
+/// the GPU failed; stock's status while its scrubber is invalid, phys_mem_allocator.c:777-788).
+fn status_of(errno: i32) -> NvStatus {
+    match errno {
+        ETIMEDOUT => status::TIMEOUT,
+        EINVAL => status::INVALID_ARGUMENT,
+        _ => status::INVALID_STATE,
+    }
 }
 
 /// A failed build step: its RM status or errno.
@@ -121,8 +174,9 @@ fn errno_note(e: Option<i32>) -> u64 {
     e.map_or(0, |e| u64::from(e.unsigned_abs()))
 }
 
-/// `r620_scrub_ce`: 0 (never build), 1 (build and self-test), 2 (also scrub-on-free, scrub plan S11/S12; until that is
-/// wired the same as 1). Any other value is 0.
+/// `r620_scrub_ce`: 0 (never build), 1 (build and self-test, plus the self-test loop; the memory objects never see the
+/// scrubber), 2 (build and self-test; the memory objects use it: since S11 for the zero of a client grant, from S12 for
+/// scrub-on-free). Any other value is 0.
 pub(crate) fn mode() -> u32 {
     sc::scrub_mode(unsafe { nv_rs_rmapi_r620_scrub_ce() })
 }
@@ -145,7 +199,7 @@ pub(crate) fn device_opened(gpu_id: u32) {
     }
     g.scrub.tried = true;
     let start = ga10x_gsp::now_ns();
-    let built = construct(g).and_then(|()| self_test(g));
+    let built = construct(g).and_then(|()| self_test(g, mode() == 1));
     match built {
         Ok(memset_ns) => {
             g.scrub.state = ScrubState::Ready;
@@ -504,48 +558,30 @@ fn pb_read(s: &ScrubCe, off: u32) -> u32 {
     unsafe { ptr::read_volatile(s.pb_cpu.add((off / 4) as usize)) }
 }
 
+/// The words of the self-test page the self-test writes and reads back: its first, middle and last.
+const TEST_WORDS: [u64; 3] = [0, sc::SELF_TEST_BYTES / 2, sc::SELF_TEST_BYTES - 4];
+
 /// The self-test (deviation (e), modelled on `memmgrTestCeUtils`, mem_mgr.c:456-520, which stock runs only for its
 /// global CeUtils): a fresh kernel-side page, never client memory, gets `SELF_TEST_PATTERN` at its first, middle and
 /// last word through the PRAMIN window; one synchronous memset of the page through the channel; then those words must
-/// read 0. `Ok(ns)`: the memset's submit-to-completion time.
+/// read 0. With `looped` (`r620_scrub_ce=1`) the loop of [`self_test_loop`] follows on the same page. `Ok(ns)`: the
+/// first memset's submit-to-completion time.
 #[inline(never)]
-fn self_test(g: &mut Ga10xGpu) -> Result<u64, Fail> {
-    const WORDS: [u64; 3] = [0, sc::SELF_TEST_BYTES / 2, sc::SELF_TEST_BYTES - 4];
+fn self_test(g: &mut Ga10xGpu, looped: bool) -> Result<u64, Fail> {
     let err = |e: i32| Fail::errno(Step::SelfTest, e);
     let page = g
         .mem
         .alloc(sc::SELF_TEST_BYTES, 0x1000)
         .ok_or(err(ENOMEM))?;
     g.scrub.test_page = page;
-    for w in WORDS {
-        g.mem.wr32(page + w, sc::SELF_TEST_PATTERN);
-    }
-    if WORDS
-        .iter()
-        .any(|&w| g.mem.rd32(page + w) != sc::SELF_TEST_PATTERN)
-    {
-        // the page cannot show what the memset does
-        return Err(err(EIO));
-    }
+    write_pattern(g, page).map_err(err)?;
     let start = ga10x_gsp::now_ns();
-    let id = submit(g, page, sc::SELF_TEST_BYTES).map_err(err)?;
+    let id = submit(g, page, sc::SELF_TEST_BYTES).map_err(|u| err(u.errno))?;
     wait(g, id).map_err(err)?;
     let ns = ga10x_gsp::now_ns().saturating_sub(start);
-    let left = [
-        g.mem.rd32(page + WORDS[0]),
-        g.mem.rd32(page + WORDS[1]),
-        g.mem.rd32(page + WORDS[2]),
-    ];
-    if left != [ce_utils::MEMSET_PATTERN; 3] {
-        ga10x_gsp::error(
-            g.pci,
-            b"R620 scrubber: self-test memset completed but left data (first, middle, last word, payload)\0",
-            u64::from(left[0]),
-            u64::from(left[1]),
-            u64::from(left[2]),
-            id,
-        );
-        return Err(Fail::status(Step::SelfTest, left[0]));
+    pattern_cleared(g, page, id)?;
+    if looped {
+        self_test_loop(g, page)?;
     }
     // the copy engine finished with the page (its payload released after the flush)
     g.mem.free(page, sc::SELF_TEST_BYTES);
@@ -553,21 +589,126 @@ fn self_test(g: &mut Ga10xGpu) -> Result<u64, Fail> {
     Ok(ns)
 }
 
-/// A memset of `bytes` of video memory at `dst` to 0 through the channel, as `ceutilsMemset_IMPL` submits it
-/// (ce_utils.c:656-773): one payload, `lastSubmittedPayload + 1` (:703-704), its blocks (`ce_utils::memset_chunks`,
-/// pipelined as the scrubber asks, mem_scrub.c:1080-1086), the last one releasing the payload. `Ok(payload)`; wait
-/// for it with [`wait`]. Any error leaves the scrubber Invalid.
+/// `SELF_TEST_PATTERN` into the self-test page's [`TEST_WORDS`] through the PRAMIN window, read back: EIO when the page
+/// cannot show what a memset does.
+fn write_pattern(g: &mut Ga10xGpu, page: u64) -> Result<(), i32> {
+    for w in TEST_WORDS {
+        g.mem.wr32(page + w, sc::SELF_TEST_PATTERN);
+    }
+    if TEST_WORDS
+        .iter()
+        .any(|&w| g.mem.rd32(page + w) != sc::SELF_TEST_PATTERN)
+    {
+        return Err(EIO);
+    }
+    Ok(())
+}
+
+/// After memset `id` of the self-test page completed: its [`TEST_WORDS`] must read `MEMSET_PATTERN`.
+fn pattern_cleared(g: &mut Ga10xGpu, page: u64, id: u64) -> Result<(), Fail> {
+    let left = [
+        g.mem.rd32(page + TEST_WORDS[0]),
+        g.mem.rd32(page + TEST_WORDS[1]),
+        g.mem.rd32(page + TEST_WORDS[2]),
+    ];
+    if left == [ce_utils::MEMSET_PATTERN; 3] {
+        return Ok(());
+    }
+    ga10x_gsp::error(
+        g.pci,
+        b"R620 scrubber: self-test memset completed but left data (first, middle, last word, payload)\0",
+        u64::from(left[0]),
+        u64::from(left[1]),
+        u64::from(left[2]),
+        id,
+    );
+    Err(Fail::status(Step::SelfTest, left[0]))
+}
+
+/// The self-test loop of `r620_scrub_ce=1` (scrub plan S11, hardware unknowns H12/H13): `scrub_channel::LOOP_MEMSETS`
+/// synchronous memsets of the self-test page, more than the GPFIFO's 4096 entries, so the put index wraps and the
+/// host semaphore's free-entry wait (`channelWaitForFreeEntry`, channel_utils.c:388-447) runs across the wrap. After
+/// each wait the completed payload must be exactly the memset's (one memset in flight, payloads in order: the
+/// semaphore advances by one each time). The pattern goes into the page before the last memset, which must clear it.
+/// Notes the submit-to-completion times and the doorbell hand-offs (`Ga10xMem::scrub_kick`, one worker request each).
+/// It runs at the session's first device open with the RM API node's lock held: about 5000 worker requests and sleeps
+/// of 20 us between polls, so that open takes some hundred milliseconds longer in mode 1.
 #[inline(never)]
-fn submit(g: &mut Ga10xGpu, dst: u64, bytes: u64) -> Result<u64, i32> {
+fn self_test_loop(g: &mut Ga10xGpu, page: u64) -> Result<(), Fail> {
+    let err = |e: i32| Fail::errno(Step::SelfTest, e);
+    g.scrub.kicks = 0;
+    g.scrub.kick_ns = 0;
+    g.scrub.kick_max_ns = 0;
+    let (mut min, mut max, mut sum, mut wraps) = (u64::MAX, 0u64, 0u64, 0u64);
+    let mut id = 0;
+    for i in 0..sc::LOOP_MEMSETS {
+        if i + 1 == sc::LOOP_MEMSETS {
+            write_pattern(g, page).map_err(err)?;
+        }
+        let start = ga10x_gsp::now_ns();
+        id = submit(g, page, sc::SELF_TEST_BYTES).map_err(|u| err(u.errno))?;
+        wait(g, id).map_err(err)?;
+        let ns = ga10x_gsp::now_ns().saturating_sub(start);
+        if g.scrub.ring.last_done != id {
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 scrubber: self-test loop completed another payload than its memset's (iteration, payload, completed)\0",
+                u64::from(i),
+                id,
+                g.scrub.ring.last_done,
+                0,
+            );
+            return Err(err(EIO));
+        }
+        if g.scrub.ring.last_entry == 0 {
+            wraps += 1;
+        }
+        min = min.min(ns);
+        max = max.max(ns);
+        sum = sum.saturating_add(ns);
+    }
+    pattern_cleared(g, page, id)?;
+    let s = &g.scrub;
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 scrubber: self-test loop pass (memsets, min ns, mean ns, max ns)\0",
+        u64::from(sc::LOOP_MEMSETS),
+        min,
+        sum / u64::from(sc::LOOP_MEMSETS),
+        max,
+    );
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 scrubber: self-test loop doorbells (hand-offs, mean ns, max ns, GPFIFO wraps)\0",
+        s.kicks,
+        s.kick_ns.checked_div(s.kicks).unwrap_or(0),
+        s.kick_max_ns,
+        wraps,
+    );
+    Ok(())
+}
+
+/// A memset of `bytes` of video memory at `dst` to 0 through the channel, as `ceutilsMemset_IMPL` submits it
+/// (ce_utils.c:650-773): one payload, `lastSubmittedPayload + 1` (:703-704, `Ring::next_payload`), its blocks
+/// (`ce_utils::memset_chunks`, pipelined as the scrubber asks, mem_scrub.c:1084), the last one releasing the payload.
+/// `Ok(payload)`; wait for it with [`wait`]. Any error leaves the scrubber Invalid; it says whether a block of this
+/// memset reached the worker (a later block failing after an earlier one was kicked: the copy engine may still write).
+#[inline(never)]
+fn submit(g: &mut Ga10xGpu, dst: u64, bytes: u64) -> Result<u64, Unconfirmed> {
     let r = (|| {
         if g.scrub.pb_cpu.is_null() || g.scrub.token == 0 {
-            return Err(EINVAL);
+            return Err(Unconfirmed::unsent(EINVAL));
         }
-        let chunks = ce_utils::memset_chunks(dst, bytes, true).ok_or(EINVAL)?;
-        let payload = g.scrub.last_payload.wrapping_add(1);
-        g.scrub.last_payload = payload;
+        let chunks =
+            ce_utils::memset_chunks(dst, bytes, true).ok_or(Unconfirmed::unsent(EINVAL))?;
+        let payload = g.scrub.ring.next_payload();
+        let mut kicked = false;
         for chunk in chunks {
-            push_block(g, &chunk, payload)?;
+            push_block(g, &chunk, payload).map_err(|u| Unconfirmed {
+                may_write: u.may_write || kicked,
+                ..u
+            })?;
+            kicked = true;
         }
         Ok(payload)
     })();
@@ -577,22 +718,26 @@ fn submit(g: &mut Ga10xGpu, dst: u64, bytes: u64) -> Result<u64, i32> {
     r
 }
 
-/// One block of a memset, as `_ceutilsSubmitPushBuffer` pushes it (ce_utils.c:557-653):
-/// - `channelWaitForFreeEntry` (channel_utils.c:388-447): the put index one past `lastSubmittedEntry`, once host's
-///   semaphore shows another index, polled for up to `GPU_TIMEOUT_DEFAULT`;
-/// - `channelFillCePb` (`ce_utils::encode_memset_block`) at the block's place in the pushbuffer, word by word;
+/// One block of a memset, as `_ceutilsSubmitPushBuffer` pushes it (ce_utils.c:558-645):
+/// - `channelWaitForFreeEntry` (channel_utils.c:388-447): the put index one past `lastSubmittedEntry`
+///   (`Ring::next_block`), once host's semaphore shows another index, polled for up to `GPU_TIMEOUT_DEFAULT`;
+/// - `channelFillCePb` (`ce_utils::encode_memset_block`) into a local array of `BLOCK_DWORDS` (25) words, then word
+///   by word at the block's place in the pushbuffer;
 /// - `channelFillGpFifo` (channel_utils.c:451-571): the GP entry in slot `lastSubmittedEntry`, a full fence for the
 ///   write-combine flush (:507), then GPPut and the doorbell with the token read from the notifier (:519, 566-567) in
-///   one worker request (`Ga10xMem::scrub_kick`);
-/// - `lastSubmittedEntry` = put (ce_utils.c:650).
+///   one worker request (`Ga10xMem::scrub_kick`), timed for the notes;
+/// - `lastSubmittedEntry` = put (ce_utils.c:643, `Ring::kicked`).
+///
+/// A failure before the kick sends nothing; a kick that failed may still have reached the GPU, unless it was refused
+/// before any register write (EINVAL: `scrub_kick`'s checks, on this thread or on the worker).
 #[inline(never)]
-fn push_block(g: &mut Ga10xGpu, chunk: &MemsetChunk, payload: u64) -> Result<(), i32> {
-    let put = ce_utils::next_put(g.scrub.last_entry);
+fn push_block(g: &mut Ga10xGpu, chunk: &MemsetChunk, payload: u64) -> Result<(), Unconfirmed> {
+    let (put, slot) = g.scrub.ring.next_block();
     let free = ga10x_gsp::poll_sleep(sc::WAIT_TIMEOUT_US, || {
         ce_utils::entry_free(pb_read(&g.scrub, ce_utils::SEMA_OFFSET), put)
     });
     if !free {
-        return Err(ETIMEDOUT);
+        return Err(Unconfirmed::unsent(ETIMEDOUT));
     }
     let block = MemsetBlock {
         class: ce_utils::AMPERE_DMA_COPY_B,
@@ -602,18 +747,18 @@ fn push_block(g: &mut Ga10xGpu, chunk: &MemsetChunk, payload: u64) -> Result<(),
         len: chunk.len,
         pattern: ce_utils::MEMSET_PATTERN,
         pipelined: chunk.pipelined,
+        // the copy engine releases the payload's low word; `Ring::progress` extends it
         finish: chunk.last.then_some(payload as u32),
     };
     let mut words = [0u32; BLOCK_DWORDS];
     let n = ce_utils::encode_memset_block(&block, &mut words);
     let at = ce_utils::block_offset(put);
     for (i, &w) in words[..n].iter().enumerate() {
-        pb_write(&g.scrub, at + 4 * i as u32, w)?;
+        pb_write(&g.scrub, at.wrapping_add(4 * i as u32), w).map_err(Unconfirmed::unsent)?;
     }
     let gp = ce_utils::gp_entry(sc::PB_VA, put, 4 * n as u32);
-    let slot = ce_utils::gp_entry_offset(g.scrub.last_entry);
-    pb_write(&g.scrub, slot, gp[0])?;
-    pb_write(&g.scrub, slot + 4, gp[1])?;
+    pb_write(&g.scrub, slot, gp[0]).map_err(Unconfirmed::unsent)?;
+    pb_write(&g.scrub, slot.wrapping_add(4), gp[1]).map_err(Unconfirmed::unsent)?;
     fence(Ordering::SeqCst);
     let token = g
         .sys
@@ -629,38 +774,222 @@ fn push_block(g: &mut Ga10xGpu, chunk: &MemsetChunk, payload: u64) -> Result<(),
             0,
             0,
         );
-        return Err(EIO);
+        return Err(Unconfirmed::unsent(EIO));
     }
-    g.mem.scrub_kick(g.scrub.userd, put, token)?;
-    g.scrub.last_entry = put;
+    let start = ga10x_gsp::now_ns();
+    let kicked = g.mem.scrub_kick(g.scrub.userd, put, token);
+    let ns = ga10x_gsp::now_ns().saturating_sub(start);
+    let s = &mut g.scrub;
+    s.kicks = s.kicks.wrapping_add(1);
+    s.kick_ns = s.kick_ns.saturating_add(ns);
+    s.kick_max_ns = s.kick_max_ns.max(ns);
+    kicked.map_err(|e| Unconfirmed {
+        errno: e,
+        may_write: e != EINVAL,
+    })?;
+    s.ring.kicked(put);
     Ok(())
 }
 
-/// `ceutilsUpdateProgress_IMPL` (ce_utils.c:916-951): the payload last completed, from the finish semaphore.
-fn progress(s: &mut ScrubCe) -> u64 {
+/// `ceutilsUpdateProgress_IMPL` (ce_utils.c:916-951, `Ring::progress`): the payload last completed, from the finish
+/// semaphore. `None` when the semaphore would count past the last submitted payload: the scrubber is then Invalid
+/// (fail-safe, see `Ring::progress`) and the progress stays where it was.
+fn poll(s: &mut ScrubCe, pci: *mut c_void) -> Option<u64> {
     let hw = pb_read(s, ce_utils::FINISH_PAYLOAD_OFFSET);
-    s.last_done = ce_utils::extend_progress(s.last_done, hw);
-    s.last_done
+    if let Some(done) = s.ring.progress(hw) {
+        return Some(done);
+    }
+    if s.state != ScrubState::Invalid {
+        ga10x_gsp::error(
+            pci,
+            b"R620 scrubber: finish semaphore past the last submitted payload, Invalid (read, completed, submitted)\0",
+            u64::from(hw),
+            s.ring.last_done,
+            s.ring.last_payload,
+            0,
+        );
+    }
+    s.state = ScrubState::Invalid;
+    None
 }
 
-/// `channelWaitForFinishPayload` (channel_utils.c:341-381): progress reaches `id` within `GPU_TIMEOUT_DEFAULT`
-/// (4 s, g_gpu_nvoc.h:907). Reads system memory only (no worker request), sleeping between polls as stock yields
-/// (`osSchedule`). A timeout leaves the scrubber Invalid.
+/// [`poll`], the progress as it stands when the semaphore is refused.
+fn progress(s: &mut ScrubCe, pci: *mut c_void) -> u64 {
+    poll(s, pci).unwrap_or(s.ring.last_done)
+}
+
+/// `channelWaitForFinishPayload` (channel_utils.c:341-381) as `_waitForPayload` runs it (mem_scrub.c:908-962): progress
+/// reaches `id` within `GPU_TIMEOUT_DEFAULT` (4 s, g_gpu_nvoc.h:907). Reads system memory only (no worker request, so
+/// neither the worker's request slot nor its 15 s limit is involved), sleeping between polls as stock yields
+/// (`osSchedule`). A timeout (ETIMEDOUT) or a refused semaphore (EIO) leaves the scrubber Invalid; whatever was not
+/// seen to complete may still be written.
 fn wait(g: &mut Ga10xGpu, id: u64) -> Result<(), i32> {
+    let pci = g.pci;
     let s = &mut g.scrub;
-    if ga10x_gsp::poll_sleep(sc::WAIT_TIMEOUT_US, || progress(s) >= id) {
+    let mut refused = false;
+    ga10x_gsp::poll_sleep(sc::WAIT_TIMEOUT_US, || match poll(s, pci) {
+        Some(_) => s.ring.completed(id),
+        None => {
+            refused = true;
+            true
+        }
+    });
+    if refused {
+        return Err(EIO);
+    }
+    if s.ring.completed(id) {
         return Ok(());
     }
     s.state = ScrubState::Invalid;
     ga10x_gsp::error(
-        g.pci,
+        pci,
         b"R620 scrubber: wait timed out (payload, completed, host semaphore, put)\0",
         id,
-        s.last_done,
+        s.ring.last_done,
         u64::from(pb_read(s, ce_utils::SEMA_OFFSET)),
-        u64::from(s.last_entry),
+        u64::from(s.ring.last_entry),
     );
     Err(ETIMEDOUT)
+}
+
+/// Whether the core's memory objects may use the scrubber of `gpu_id` at all: `r620_scrub_ce=2` and an R620 layer.
+fn client_layer(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
+    if mode() < 2 {
+        return None;
+    }
+    crate::gsp_client::r620_get(gpu_id)
+}
+
+/// `OsMemory::vidmem_scrubber` of the R620 GPU (`KernelOs`, the RM API node's lock held): Off unless `r620_scrub_ce=2`
+/// and the scrubber was built (Ready: Valid; Invalid after a failure), so with 0 or 1, and on every other GPU, the
+/// memory objects keep Stage 1's zero on allocation.
+pub(crate) fn scrubber(gpu_id: u32) -> ScrubberState {
+    match client_layer(gpu_id).map(|g| g.scrub.state) {
+        Some(ScrubState::Ready) => ScrubberState::Valid,
+        Some(ScrubState::Invalid) => ScrubberState::Invalid,
+        Some(ScrubState::Off) | None => ScrubberState::Off,
+    }
+}
+
+/// `OsMemory::vidmem_scrub_submit` (`_scrubMemory` with ASYNC | PIPELINED, mem_scrub.c:1047-1093): a memset to 0 of
+/// the client video memory `[base, base + size)`, not waited for. Only a Ready scrubber takes one (INVALID_STATE
+/// otherwise, as PMA refuses while its scrubber is invalid, phys_mem_allocator.c:777-788); `size` at most one scrub
+/// item (`scrub_channel::ITEM_MAX_BYTES`), the range inside the client heap (`gsp_client::client_heap_range_ok`: the
+/// kernel-side area and GSP-RM's memory are never a target), else INVALID_ARGUMENT, and the scrubber stays as it was.
+/// The range's granules are marked touched (`Ga10xMem::mark_client`): a client owns them next, the session's end
+/// sweeps them. A failed submit leaves the scrubber Invalid and says whether the copy engine may still write the range.
+pub(crate) fn client_submit(gpu_id: u32, base: u64, size: u64) -> Result<u64, ScrubFailure> {
+    let Some(g) = client_layer(gpu_id) else {
+        return Err(ScrubFailure::unsent(if mode() < 2 {
+            status::NOT_SUPPORTED
+        } else {
+            status::INVALID_STATE
+        }));
+    };
+    if g.scrub.state != ScrubState::Ready {
+        return Err(ScrubFailure::unsent(status::INVALID_STATE));
+    }
+    let heap = (g.mem.info.heap_base, g.mem.client_last);
+    if size > sc::ITEM_MAX_BYTES || !client::client_heap_range_ok(heap.0, heap.1, base, size) {
+        return Err(ScrubFailure::unsent(status::INVALID_ARGUMENT));
+    }
+    g.mem.mark_client(base, size);
+    let start = ga10x_gsp::now_ns();
+    match submit(g, base, size) {
+        Ok(id) => {
+            let s = &mut g.scrub;
+            if !s.timed_done && s.timed == 0 && size >= TIMED_BYTES {
+                (s.timed, s.timed_bytes, s.timed_start) = (id, size, start);
+            }
+            Ok(id)
+        }
+        Err(u) => {
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 scrubber: client memset not submitted, Invalid (base, size, errno, copy engine may still write)\0",
+                base,
+                size,
+                errno_note(Some(u.errno)),
+                u64::from(u.may_write),
+            );
+            Err(ScrubFailure {
+                status: status_of(u.errno),
+                may_write: u.may_write,
+            })
+        }
+    }
+}
+
+/// `OsMemory::vidmem_scrub_progress`: the payload last completed (0 without a built scrubber).
+pub(crate) fn client_progress(gpu_id: u32) -> u64 {
+    match client_layer(gpu_id) {
+        Some(g) if !g.scrub.pb_cpu.is_null() => progress(&mut g.scrub, g.pci),
+        _ => 0,
+    }
+}
+
+/// `OsMemory::vidmem_scrub_wait` (`_waitForPayload`, mem_scrub.c:908-962): `Ok(progress)` once payload `id` completed.
+/// A Ready scrubber is polled for up to 4 s ([`wait`]; TIMEOUT leaves it Invalid). An Invalid one is read once and not
+/// polled (no 4 s stall per caller once it failed): INVALID_STATE unless `id` already completed. An id never
+/// submitted is INVALID_ARGUMENT (a wait for it could only time out).
+pub(crate) fn client_wait(gpu_id: u32, id: u64) -> Result<u64, NvStatus> {
+    let Some(g) = client_layer(gpu_id) else {
+        return Err(if mode() < 2 {
+            status::NOT_SUPPORTED
+        } else {
+            status::INVALID_STATE
+        });
+    };
+    if g.scrub.pb_cpu.is_null() {
+        return Err(status::INVALID_STATE);
+    }
+    if id > g.scrub.ring.last_payload {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if g.scrub.state == ScrubState::Ready {
+        wait(g, id).map_err(status_of)?;
+        let s = &mut g.scrub;
+        if s.timed != 0 && s.ring.completed(s.timed) {
+            ga10x_gsp::note(
+                g.pci,
+                b"R620 scrubber: first client memset of 64 MiB or more (bytes, ns from submit to completion, payload)\0",
+                s.timed_bytes,
+                ga10x_gsp::now_ns().saturating_sub(s.timed_start),
+                s.timed,
+                0,
+            );
+            s.timed = 0;
+            s.timed_done = true;
+        }
+        return Ok(s.ring.last_done);
+    }
+    // a memset that completed before the scrubber failed is done
+    let done = progress(&mut g.scrub, g.pci);
+    if g.scrub.ring.completed(id) {
+        Ok(done)
+    } else {
+        Err(status::INVALID_STATE)
+    }
+}
+
+/// `OsMemory::vidmem_scrub_invalidate`: a Ready scrubber becomes Invalid for the rest of the session (PMA's
+/// `scrubberValid` = PMA_SCRUBBER_INVALID after a failed submit, phys_mem_allocator.c:1537).
+pub(crate) fn invalidate(gpu_id: u32) {
+    let Some(g) = client_layer(gpu_id) else {
+        return;
+    };
+    if g.scrub.state != ScrubState::Ready {
+        return;
+    }
+    g.scrub.state = ScrubState::Invalid;
+    ga10x_gsp::error(
+        g.pci,
+        b"R620 scrubber: invalidated by the memory objects, Stage 1 zero on allocation stays the scrub (submitted, completed)\0",
+        g.scrub.ring.last_payload,
+        g.scrub.ring.last_done,
+        0,
+        0,
+    );
 }
 
 /// A failed build (or self-test): the scrubber is Invalid for the session, the failure is logged, and what GSP-RM can no

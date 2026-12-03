@@ -138,8 +138,10 @@ pub enum ScrubState {
     Invalid = 2,
 }
 
-/// The `r620_scrub_ce` module parameter: 0 never builds the scrubber, 1 builds it and runs its
-/// self-test, 2 also uses it for scrub-on-free (scrub plan S11/S12). Anything else is 0.
+/// The `r620_scrub_ce` module parameter: 0 never builds the scrubber; 1 builds it and runs its
+/// self-test and the S11 loop ([`LOOP_MEMSETS`]), nothing else uses it; 2 builds and self-tests it
+/// (no loop) and lets the memory objects use it (S11: the zero of a client grant; S12:
+/// scrub-on-free). Anything else is 0.
 pub const fn scrub_mode(param: u32) -> u32 {
     if param <= 2 {
         param

@@ -374,14 +374,15 @@ bool nv_rs_rmapi_r620_vram_zero(void)
  * Ada on GSP-RM 620: the VRAM scrubber's copy-engine channel (VRAM scrub plan Stage 2, ga10x_scrub.rs), stock's PMA
  * scrub-on-free CeUtils channel (mem_scrub.c, ce_utils.c). 0 (default): never built; Stage 1's zero on allocation
  * (r620_vram_zero) is the only scrub, exactly as without this parameter. 1: built at the session's first device open
- * and self-tested on a kernel-side video memory page, nothing else uses it. 2: as 1, and also scrubs freed client
- * memory once that is wired (plan S11/S12; until then the same as 1). Any other value counts as 0. Experimental until
- * hardware validated it. Read-only after load.
+ * and self-tested on a kernel-side video memory page, then 5000 memsets of that page (plan S11's loop); nothing else
+ * uses it. 2: built and self-tested (no loop), and the memory objects use it: client grants are zeroed by a copy-engine
+ * memset instead of the CPU while it is valid (plan S11), freed client memory is scrubbed once S12 is wired. Any other
+ * value counts as 0. Experimental until hardware validated it. Read-only after load.
  */
 static unsigned int r620_scrub_ce;
 module_param(r620_scrub_ce, uint, 0444);
 MODULE_PARM_DESC(r620_scrub_ce,
-                 "Ada on GSP-RM 620: VRAM scrubber copy-engine channel (0=off [default], 1=build and self-test only, 2=also scrub freed VRAM once supported; experimental)");
+                 "Ada on GSP-RM 620: VRAM scrubber copy-engine channel (0=off [default], 1=build and self-test only, 2=also zero client VRAM with it; experimental)");
 unsigned int nv_rs_rmapi_r620_scrub_ce(void);
 unsigned int nv_rs_rmapi_r620_scrub_ce(void)
 {
