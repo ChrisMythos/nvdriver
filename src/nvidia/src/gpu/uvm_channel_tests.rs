@@ -635,6 +635,33 @@ fn the_pushed_invalidate_is_stocks_tlb_invalidate_all() {
     );
 }
 
+/// The injected hang's acquire: stock's encoding (the encoder is checked against the HAL's vectors in
+/// `uvm_push_tests`), on a word of the tracking semaphore's page that is not the tracking semaphore and is never
+/// released, for a payload a 0 word never reaches in circular order.
+#[test]
+fn the_injected_hang_is_an_acquire_nothing_satisfies() {
+    let va = PB_VA + u64::from(HANG_SEMAPHORE_OFFSET);
+    assert_eq!(HANG_SEMAPHORE_OFFSET / 0x1000, SEMAPHORE_OFFSET / 0x1000);
+    assert_ne!(HANG_SEMAPHORE_OFFSET, SEMAPHORE_OFFSET);
+    // ACQ_CIRC_GEQ: satisfied when (word - payload) as i32 >= 0
+    assert!((0u32.wrapping_sub(HANG_PAYLOAD) as i32) < 0);
+    let mut words = [0u32; 16];
+    let mut p = uvm_push::Push::new(&mut words[..], BODY_DWORDS);
+    p.host_semaphore_acquire(va, HANG_PAYLOAD).unwrap();
+    assert_eq!(p.dwords(), 6);
+    assert_eq!(&words[1..3], &[va as u32, (va >> 32) as u32]);
+    assert_eq!(words[3], HANG_PAYLOAD);
+    // SEM_EXECUTE: ACQ_CIRC_GEQ (3), ACQUIRE_SWITCH_TSG EN (bit 12)
+    assert_eq!(words[5], 3 | 1 << 12);
+    for &(sva, payload, stock_words) in stock::HOST_SEMAPHORE_ACQUIRE {
+        let mut buf = [0u32; 16];
+        let mut q = uvm_push::Push::new(&mut buf[..], BODY_DWORDS);
+        q.host_semaphore_acquire(sva, payload).unwrap();
+        let n = q.dwords() as usize;
+        assert_eq!(&buf[..n], stock_words, "{sva:#x}");
+    }
+}
+
 #[test]
 fn a_registration_counts_only_in_its_session() {
     assert!(registration_counts(3, 3));

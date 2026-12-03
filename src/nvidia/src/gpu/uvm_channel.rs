@@ -651,6 +651,19 @@ impl Checksum {
     }
 }
 
+/// The injected hang (`uvm_r620_kchan_hang=1`, debug only; managed plan S2 hardware validation "Injected fault"): a
+/// host semaphore acquire (`uvm_hal_turing_host_semaphore_acquire`, uvm_turing_host.c:109-127: 32-bit circular >=,
+/// the TSG may switch away while it waits) of this word of the tracking semaphore's page, which starts 0 in the
+/// zeroed channel buffer and which nothing ever writes, for [`HANG_PAYLOAD`]: never satisfied.
+pub const HANG_SEMAPHORE_OFFSET: u32 = SEMAPHORE_OFFSET + 0x100;
+/// The injected hang's acquire payload: `(0 - 1) as i32 < 0`, so the circular >= never holds against the 0 word.
+pub const HANG_PAYLOAD: u32 = 1;
+const _: () = assert!(
+    HANG_SEMAPHORE_OFFSET.is_multiple_of(4)
+        && HANG_SEMAPHORE_OFFSET > SEMAPHORE_OFFSET + 8
+        && HANG_SEMAPHORE_OFFSET + 4 <= USERD_OFFSET
+);
+
 // ---- the managed path's TLB invalidates (`uvm_r620_kchan=2`, managed plan S2 step C) ----
 
 /// `uvm_r620_kchan=2`: the managed path's TLB invalidates of the R620 GPU's page trees are pushed MEM_OPs on the

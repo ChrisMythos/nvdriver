@@ -105,6 +105,21 @@ u32 nv_rs_uvm_r620_kchan(void)
     return uvm_r620_kchan;
 }
 
+/* Debug only (managed plan S2 hardware validation, "Injected fault"), read through nv_rs_uvm_r620_kchan_hang(): with
+ * uvm_r620_kchan 1 or 2, 1 pushes one host semaphore acquire that nothing satisfies right after the channel's self-test
+ * passed, once per session, so its 4 s wait must leave the channel Invalid and quarantined with the system stable
+ * (the managed path then keeps the runtime worker's invalidates). 0 (default) never. Any other value counts as 0. */
+static unsigned int uvm_r620_kchan_hang;
+module_param(uvm_r620_kchan_hang, uint, 0444);
+MODULE_PARM_DESC(uvm_r620_kchan_hang,
+                 "Debug: 1 hangs the R620 UVM kernel channel once after its self-test (Invalid expected), 0 never");
+
+u32 nv_rs_uvm_r620_kchan_hang(void);
+u32 nv_rs_uvm_r620_kchan_hang(void)
+{
+    return uvm_r620_kchan_hang;
+}
+
 /* The UVM kernel channel's ring producer (stock serializes a channel's pushes with its pool lock,
  * channel_pool_lock in uvm_channel_end_push, uvm_channel.c:1495-1601): held across one push's begin, methods and
  * submit, and across each progress update. Its holders may hold the RM API node lock, mmap_lock and nv_rs_uvm_lock,

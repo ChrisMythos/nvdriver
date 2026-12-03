@@ -75,6 +75,8 @@ use nv_rs_core::gpu::uvm_push::{
 unsafe extern "C" {
     /// The `uvm_r620_kchan` module parameter (uvm_node.c).
     fn nv_rs_uvm_r620_kchan() -> u32;
+    /// The `uvm_r620_kchan_hang` module parameter (uvm_node.c; debug only, [`injected_hang`]).
+    fn nv_rs_uvm_r620_kchan_hang() -> u32;
     /// The ring-producer mutex (uvm_node.c).
     fn nv_rs_uvm_kchan_lock();
     fn nv_rs_uvm_kchan_unlock();
@@ -828,8 +830,45 @@ fn build_and_test(g: &mut Ga10xGpu) {
                 ga10x_gsp::now_ns().saturating_sub(start),
                 ga10x_gsp::precise_ns().saturating_sub(pstart),
             );
+            if unsafe { nv_rs_uvm_r620_kchan_hang() } == 1 {
+                injected_hang(g);
+            }
         }
         Err(f) => fail(g, f, true),
+    }
+}
+
+/// The injected hang (`uvm_r620_kchan_hang=1`, debug only; managed plan S2 hardware validation "Injected fault"), after
+/// a passed self-test: one push of a host semaphore acquire that nothing satisfies (`uvm_channel::HANG_SEMAPHORE_OFFSET`,
+/// `HANG_PAYLOAD`; `uvm_hal_turing_host_semaphore_acquire`, uvm_turing_host.c:109-127, whose ACQUIRE_SWITCH_TSG lets
+/// the TSG switch away while it waits), waited for as every self-test push. The 4 s wait times out and [`fail`] takes
+/// the failure path a real hang would: Invalid for the session, the channel buffer quarantined, the client freed (GSP-RM
+/// tears down a channel waiting in the acquire), the ids kept. Every later use falls back (with `uvm_r620_kchan=2` the
+/// managed invalidates go to the runtime worker). Not stock.
+#[inline(never)]
+fn injected_hang(g: &mut Ga10xGpu) {
+    let va = uc::PB_VA + u64::from(uc::HANG_SEMAPHORE_OFFSET);
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 UVM channel: injected hang, a semaphore acquire nothing satisfies is pushed (VA, payload, ChID, 0)\0",
+        va,
+        u64::from(uc::HANG_PAYLOAD),
+        u64::from(g.uvmch.ch.chid),
+        0,
+    );
+    match push_wait(g, |p| p.host_semaphore_acquire(va, uc::HANG_PAYLOAD)) {
+        Ok(ns) => {
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 UVM channel: injected hang completed, Invalid all the same (round trip ns, semaphore word)\0",
+                ns,
+                u64::from(g.uvmch.ch.pb_read(uc::HANG_SEMAPHORE_OFFSET)),
+                0,
+                0,
+            );
+            fail(g, Fail::errno(Step::SelfTest, EIO), true);
+        }
+        Err(e) => fail(g, Fail::errno(Step::SelfTest, e), true),
     }
 }
 
