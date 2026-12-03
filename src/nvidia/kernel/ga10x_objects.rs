@@ -998,8 +998,9 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
 }
 
 /// The aperture a golden buffer is mapped with ([`crate::ga10x_mem::Ga10xMem::map4k_range`]): the FECS event buffer
-/// (`sys`) is the layer's cached system memory ([`SysPool`]), coherent (`GMMU_APERTURE_SYS_COH`, kern_gmmu.c:622-642),
-/// every other one video memory.
+/// (`sys`) is the layer's cached system memory ([`SysPool`]), coherent (`GMMU_APERTURE_SYS_COH`, as stock maps a
+/// cached global context buffer: `kgraphicsMapCtxBuffer`, kernel_graphics_context.c:1531, kernel_graphics.c:1957, and
+/// `dmaMapBuffer_GM107`, virt_mem_allocator_gm107.c:2686-2697), every other one video memory.
 fn sys_aperture(sys: bool) -> Aperture {
     if sys {
         Aperture::SysCoh

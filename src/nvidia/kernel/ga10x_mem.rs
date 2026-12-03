@@ -1008,8 +1008,9 @@ impl Ga10xMem {
     /// Maps `bytes` (whole 4 KiB pages, the last one partial) from `va` to `pa` in the kernel-managed space with root
     /// `root` (PD3): PD3 (4 x 8 B, VA 48:47), PD2 (512 x 8 B, 46:38), PD1 (512 x 8 B, 37:29), PD0 (256 x 16 B,
     /// 28:21; the small-page table in the upper 8 bytes), PT (512 x 8 B, 20:12). `aperture`: what `pa` is
-    /// (`gsp_client::Aperture`): video memory, or system memory mapped coherent (cached pages) or non-coherent
-    /// (uncached pages), as `kgmmuGetMemAperture_IMPL` maps them (kern_gmmu.c:622-642).
+    /// (`gsp_client::Aperture`): video memory, or system memory with or without CPU cache snoop. The caller picks it as
+    /// stock's map path for that buffer does: `dmaMapBuffer_GM107` uses the CPU cache attribute, `pRmApi->Map` the
+    /// mapping's snoop flag (virt_mem_allocator_gm107.c:2686-2697, 428-438, 1216-1228).
     ///
     /// The directories are walked (and missing tables made, [`Self::pde_child`]) here on the caller, once per page
     /// table, redoing only the levels the next table does not share (`gsp_client::mmu_v2_walk_shared`); each table's

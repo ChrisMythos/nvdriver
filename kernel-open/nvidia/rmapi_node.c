@@ -1370,9 +1370,10 @@ void nv_rs_rmapi_os_kernel_unmap(u64 token)
 
 /* Whether the kernel's own mapping of an allocation's pages was made uncached: `cache` asked for uncached or
  * write-combined pages and set_pages_array_uc succeeded (alloc->kernel_uc, nv_rs_rmapi_os_alloc_pages). The VRAM
- * scrubber's pushbuffer (scrub plan S10) is mapped for the GPU by this answer: stock's CeUtils pushbuffer is PCI
- * UNCACHED and so SYS_NONCOH (mem_utils_gm107.c:139-152, kern_gmmu.c:622-642), which only uncached pages allow; pages
- * the conversion left cached must be mapped coherent. */
+ * scrubber (scrub plan S10) only logs this for its channel buffer. Stock allocates the CeUtils pushbuffer PCI UNCACHED
+ * (mem_utils_gm107.c:141-147) and maps it for the GPU with OS46 CACHE_SNOOP_ENABLE (mem_utils_gm107.c:452-455, 730;
+ * chipset.c:54-59). It is therefore SYS_COH whether or not the conversion took (virt_mem_allocator_gm107.c:428-438,
+ * 1216-1228). */
 u32 nv_rs_rmapi_os_pages_uc(u64 token, bool *uc)
 {
     struct nv_rs_rmapi_alloc *alloc;

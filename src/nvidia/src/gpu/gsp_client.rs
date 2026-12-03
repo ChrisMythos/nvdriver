@@ -273,17 +273,24 @@ pub const fn mmu_v2_pte_run(va: u64, pages: u64) -> u64 {
     }
 }
 
-/// What a 4 KiB PTE of a kernel-managed space points to: the `GMMU_APERTURE` (gmmu_fmt.h:293-341) that
-/// `kgmmuGetMemAperture_IMPL` gives a memory descriptor (kern_gmmu.c:622-642): ADDR_FBMEM video memory;
-/// ADDR_SYSMEM coherent when its CPU cache attribute is cached, non-coherent otherwise.
+/// What a 4 KiB PTE of a kernel-managed space points to, as a `GMMU_APERTURE` (gmmu_fmt.h:293-341). Stock picks it
+/// per map path, and the two paths differ for system memory:
+/// - `dmaMapBuffer_GM107` (RM-internal mappings such as context buffers) uses the CPU cache attribute: ADDR_FBMEM is
+///   VIDEO, cached system memory SYS_COH, any other system memory SYS_NONCOH (virt_mem_allocator_gm107.c:2686-2697).
+/// - `dmaAllocMapping_GM107` (`pRmApi->Map`) uses the mapping's CPU cache snoop. That is the memdesc's
+///   `cpuCacheSnoop`, or with `MEMDESC_CACHE_SNOOP_DEFER_TO_MAP` the map's OS46 `CACHE_SNOOP` flag
+///   (virt_mem_allocator_gm107.c:428-438). On a platform that is not fully coherent, system memory is SYS_COH when the
+///   mapping snoops and SYS_NONCOH when it does not (:1216-1228).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aperture {
     /// `GMMU_APERTURE_VIDEO`.
     Video,
-    /// `GMMU_APERTURE_SYS_COH`: cached system memory.
+    /// `GMMU_APERTURE_SYS_COH`: system memory the GPU reaches with CPU cache snoop. The golden context's cached FECS
+    /// event buffer uses it. So does the scrubber's CeUtils channel buffer, PCI UNCACHED pages included, because stock
+    /// maps that buffer with OS46 `CACHE_SNOOP_ENABLE` (mem_utils_gm107.c:452-455, 730; chipset.c:54-59).
     SysCoh,
-    /// `GMMU_APERTURE_SYS_NONCOH`: uncached system memory (stock maps the CeUtils pushbuffer, PCI
-    /// UNCACHED, mem_utils_gm107.c:139-152, this way).
+    /// `GMMU_APERTURE_SYS_NONCOH`: system memory the GPU reaches without CPU cache snoop (PCIe no-snoop). No R620
+    /// mapping uses it.
     SysNonCoh,
 }
 
@@ -822,7 +829,7 @@ mod tests {
             mmu_v2_pte_4k(0x1_2345_6000, Aperture::SysCoh),
             (0x1_2345_6000 >> 4) | 1 | 4 | 8
         );
-        // non-coherent system memory (the CeUtils pushbuffer): aperture 3 and VOL
+        // non-coherent system memory: aperture 3 and VOL
         assert_eq!(
             mmu_v2_pte_4k(0x1_2345_6000, Aperture::SysNonCoh),
             (0x1_2345_6000 >> 4) | 1 | 6 | 8

@@ -76,7 +76,8 @@ pub(crate) struct ScrubCe {
     pub mthd_size: u64,
     pub notifier: u64,
     /// The channel buffer: `ce_utils::CHANNEL_PAGES` uncached pages (OS token), its kernel mapping, and whether the
-    /// uncached conversion took (else they are mapped coherent, deviation (h)).
+    /// uncached conversion took. That answer is only noted: the GPU maps the buffer SYS_COH either way, as stock does
+    /// (`map`).
     pub pb_token: u64,
     pub pb_cpu: *mut u32,
     pub pb_uc: bool,
@@ -412,18 +413,19 @@ fn server_pdes(g: &mut Ga10xGpu) -> Result<(), Fail> {
 }
 
 /// The channel buffer at `PB_VA` and the notifier at `NOTIFIER_VA`, 4 KiB PTEs in the scrubber's space, then the TLB
-/// invalidate: as `pRmApi->Map` maps them (mem_utils_gm107.c:724-746). Uncached system memory is SYS_NONCOH and cached
-/// SYS_COH, both GPU-uncached (VOL) (kern_gmmu.c:622-642, mem.c:1080-1095): the channel buffer SysNonCoh when its
-/// uncached conversion took, else SysCoh (deviation (h)); the aperture used is noted (unknown H11).
+/// invalidate: as `pRmApi->Map` maps them (mem_utils_gm107.c:723-746). Both are SYS_COH + VOL. Stock maps both with
+/// OS46 `CACHE_SNOOP_ENABLE` (`cacheSnoopFlag`, mem_utils_gm107.c:452-455, 730, 743), because
+/// `PDB_PROP_CL_IS_CHIPSET_IO_COHERENT` is set by default and only Tegra clears it (chipset.c:54-59). The memdesc's
+/// cpuCacheSnoop stays `MEMDESC_CACHE_SNOOP_DEFER_TO_MAP` (g_mem_desc_nvoc.h:639), so `dmaAllocMapping_GM107` takes
+/// the snoop from the map flag (virt_mem_allocator_gm107.c:428-438). On a platform that is not fully coherent it then
+/// picks SYS_COH (:1216-1228), with VOL from the memory's GPU-uncached attribute (:1323-1324,
+/// `dmaIsDefaultGpuUncached_GM107` :270-293). This holds whether or not the channel buffer's uncached conversion took.
+/// The PTE aperture and `pb_uc` are noted (unknown H11).
 #[inline(never)]
 fn map(g: &mut Ga10xGpu) -> Result<(), Fail> {
     let err = |e: i32| Fail::errno(Step::Map, e);
     let (root, token, uc) = (g.scrub.vas_root, g.scrub.pb_token, g.scrub.pb_uc);
-    let aperture = if uc {
-        Aperture::SysNonCoh
-    } else {
-        Aperture::SysCoh
-    };
+    let aperture = Aperture::SysCoh;
     let mut runs = PageRuns::new(sc::PB_VA);
     let (mut first, mut count) = (0u64, 0u64);
     for i in 0..u64::from(ce_utils::CHANNEL_PAGES) {
