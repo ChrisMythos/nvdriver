@@ -1,6 +1,6 @@
 # Rust NVIDIA driver reconstruction: handoff
 
-Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A offline note added later on branch `managed-s2`) below. The previous handoff, with the full dated history
+Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A and step B offline notes added later on branch `managed-s2`) below. The previous handoff, with the full dated history
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
@@ -133,6 +133,127 @@ module parameter, no behaviour change intended):**
   with `r620_scrub_ce=1` and `=2` (same `R620 scrubber:` notes: CE 2, ChID 1, token 0x10001, self-test and loop pass,
   teardown client free status 0; the kernel-side build loop has no host test); everything about `UvmCh` (U7: a second
   kernel client, UVM_OWNED, C076, sysmem USERD; U9 bandwidth; U10 submit latency), and every encoder of A2 on the GPU.
+
+**S2 step B (branch `managed-s2`, commits B1 `uvm_channel, kchan` and B2 `ga10x_uvmch`; offline only, nothing of it has run
+on hardware):** the UVM kernel copy-engine channel `UvmCh`, built and self-tested behind the new module parameter
+`uvm_r620_kchan` (uvm_node.c, uint, 0444): 0 (default) never builds it and the module behaves as at step A (every hook
+returns before touching anything); 1 builds and self-tests it; 2 the same for now (step C adds the routing of the
+managed-path invalidates). No default changed.
+- What it is (`nv_rs_core::gpu::uvm_channel`, `kernel/ga10x_uvmch.rs`): the second instance of the shared constructor,
+  `uvm_channel::SPEC`. Client `0xc1e0_f003` (`kernel_client::UVM`), objects `0xcaf0_0020..22` (device, subdevice,
+  internal group) and `0xbaba_0060..65` (VA space, channel, copy, request-only notifier and USERD handles,
+  `GP100_UVM_SW`); no request flag (stock sets only CC_SECURE, nv_gpu_ops.c:6122-6130); internalFlags UVM_OWNED
+  (nv_gpu_ops.c:6192-6196); `GP100_UVM_SW` 0xc076 under the channel with no parameters, after the channel and before
+  the copy object (nv_gpu_ops.c:6279-6290, 6365-6384); GPFIFO_SCHEDULE (engineAllocate, nv_gpu_ops.c:6409-6416). Its
+  channel buffer is 260 cached OS pages (stock UVM's system memory is PCI CACHED, nv_gpu_ops.c:5085-5090), mapped
+  SYS_COH + VOL at VA 0x1_3000_0000 in its own VA space: a 1 MiB pushbuffer (one `UVM_PUSHBUFFER_CHUNK_SIZE`, pushes
+  up to `UVM_MAX_PUSH_SIZE` 128 KiB, uvm_pushbuffer.h:146-151), 1024 GPFIFO entries (`UVM_CHANNEL_NUM_GPFIFO_ENTRIES_
+  DEFAULT`, uvm_channel.h:49), a page for the tracking semaphore and a page for USERD; the 0x30-byte notifier
+  (nv_gpu_ops.c:6031-6035) at 0x1_3018_0000.
+- Its CE: a port of `channel_manager_pick_ces` (uvm_channel.c:2916-3209): per exposed copy engine
+  `NV2080_CTRL_CMD_CE_GET_PHYSICAL_CAPS` on GSP-RM's internal client as `kceGetDeviceCaps` asks it (kernel_ce.c:
+  557-574; AD10x adds only NVLink caps, kernel_ce_gp100.c:315-326) and `CE_GET_CE_PCE_MASK` (routed to GSP-RM;
+  here on the internal client too), `setCeCaps`, `ces_validate`, `pick_ces`; UvmCh takes stock's MEMOPS CE
+  (uvm_mmu.c:48-62), or, when that is the VRAM scrubber's (`select_scrub_ce`, whether or not the scrubber is built),
+  the best other usable CE compared as stock compares MEMOPS. With AD102's two async CEs that is CE3 beside the
+  scrubber's CE2 (fake test value; the hardware caps decide).
+- Submit, no runtime-worker request: the push's words go into its reserved pushbuffer region, the end is the tracking
+  semaphore release with a SYS membar (`uvm_channel_end_push`, uvm_channel.c:1495-1601), the GPFIFO entry, `mb()`,
+  then `uvm_hal_turing_host_write_gpu_put` (uvm_turing_host.c:223-239): the dummy BAR1 read when GPPut is in system
+  memory, the GPPut store, `wmb()` (`nv_rs_pci_context_wc_flush`), the token read from the notifier (refused unless it
+  is the channel's) to the doorbell 0xbb0090 with the lock-free `nv_rs_pci_write32_irq`.
+- USERD, the choice: system memory first. It is stock-legal (`uvm_channel_gpput_loc=sys`, nv_gpu_ops.c:5944-5958 and
+  6141-6157; the default on coherent platforms, uvm_channel.c:3381-3390), CPU-RM sends it to GSP-RM as SYSMEM CACHED
+  (kernel_channel.c:2740-2750) and GSP-RM's own kernel_channel.c describes USERD from the RPC's address space
+  (:2430-2446). It needs no BAR1 store on the submit path (only stock's dummy BAR1 read, `channelNeedsDummyAlloc`,
+  nv_gpu_ops.c:5858-5868: GPPut in system memory, before Hopper, a non-NVLink link), and the page must be below the
+  host's 40-bit reach (stock's reason for VID GPPut before Hopper, uvm_channel.c:3381-3390). Fallback to a kernel-side
+  video memory USERD, GPPut stored through the WC BAR1 mapping, no dummy read (stock's default `gpput_loc` VID,
+  uvm_channel.c:3392-3394, BAR1-mapped by `nvGpuOpsMemoryCpuMap`, nv_gpu_ops.c:6158-6171): when the page is out of
+  reach, when GSP-RM refuses the channel alloc with it (sent once more, a refused alloc leaves no channel), or when
+  the first push does not complete within 4 s with it (that channel is quarantined and a second one built). Note the
+  task text asked for the dummy read in the VRAM-USERD case; stock does it only for a system-memory GPPut, and so does
+  this code. New lock-free C helpers: `nv_rs_pci_bar1_int_read32_irq` / `_write32_irq` (pci_adapter.c; the mapping
+  stays while the producer mutex is held and the channel Ready, since `r620_unpublish` stops it before the unmap).
+- Push API: `begin_push` (producer mutex, progress, `Ring::reserve`), the encoders of `uvm_push` on `Pushing::push`
+  (a body of at most 32762 dwords, so the end always fits), `end_push` returning the 64-bit tracking payload;
+  `wait(payload, spin_us)` spins then sleeps 20 us between polls, 4 s limit (`GPU_TIMEOUT_DEFAULT`), taking the mutex
+  for each poll only. The mutex (`nv_rs_uvm_kchan_lock`, uvm_node.c) is innermost: never held across a sleep, an RPC
+  or a worker request. Words an encoder writes before refusing halfway stay inside the push's reservation, which no
+  GPFIFO entry covers (step A review d).
+- Lifetime: built at the R620 GPU's first UVM retain (`KernelUvmBackend::retain_gpu`, UVM_REGISTER_GPU, RM API node
+  lock and UVM lock held), as stock's first `uvm_gpu_retain` makes the channel manager; destroyed at the last release
+  (UNREGISTER_GPU or the file's release): a Ready channel's pushes are waited for, its client freed, and once GSP-RM
+  confirmed that free everything goes including the ChID, TSG id and instance block (`kchan::release_idle`,
+  kernel_channel.c:1353), so a later CUDA process builds it again on the same ids. `r620_unpublish` stops it (1 s for
+  pending pushes) before the teardown sweep and the BAR1 unmap; the worker's stop frees its client after the
+  scrubber's (one FREE helper, `r620_kernel_client_free`, 1 s each); `end_r620` frees its pages after GSP-RM's
+  confirmed unload. The layer is new per session, so a restart clears all UvmCh state.
+- RC: `gsp_route::deliver_r620_events` asks `ga10x_uvmch::rc_triggered` after the scrubber; an RC naming UvmCh's ChID
+  or instance block (or its quarantined predecessor's) is logged, makes it Invalid, posts RC_ERROR to the subdevices
+  as for the scrubber, and is never routed to a client channel.
+- Failure: a refused RPC, a wait timeout, an untrusted tracking semaphore, a refused register access or an RC: Invalid
+  for the session (not built again), the client freed (failure policy, `kchan::release`), the channel buffer and the
+  self-test buffers a push may still write quarantined until GSP-RM's unload, the ChID / TSG id / instance block kept.
+  The managed path keeps its own invalidates in every case.
+- Self-test at the build (deviation, not stock; all from `build_and_test`): `channel_init`'s CE SET_OBJECT
+  (uvm_channel.c:2559-2560); memset_8 of a kernel-area VRAM page, read back through PRAMIN (first, middle, last word)
+  and through a copy to system memory; VRAM <-> sysmem copies of 4 KiB, 8 KiB .. 2 MiB through two order-9 chunks with
+  one DMA mapping each (as `uvm_managed=1` maps its chunks), each checked with a 64-bit checksum; eight 2 MiB copies
+  per push each way for the bandwidth; 64 scattered 4 KiB pages with a DMA mapping each, copied one by one into VRAM
+  and back in reverse page order, every page checked; 64 empty pushes for the round trip; `GP100_UVM_SW` SET_OBJECT on
+  subchannel 5 last (the second half of `channel_init`, moved to the end so a GSP-RM that does not service it leaves the
+  numbers in the log first). The first UVM page directory registered afterwards (UVM_REGISTER_GPU_VASPACE) gets one
+  pushed MEM_OP `tlb_invalidate_all` of its PDB (SYS_COH, depth 0 as uvm_mmu.c:1225, SYS membar). Bounded: 1 s
+  between steps, 4 s per wait; self-test buffers the system cannot give (an order-9 chunk) end the build cleanly (Off,
+  built again at a later first registration). Times use the new `ga10x_gsp::precise_ns` (`ktime_get_raw_ns`);
+  `now_ns` is unchanged. No injected-hang test was added.
+- Deviations from stock, all fail-safe: (a) the constructor's internal channel group instead of stock UVM's explicit
+  `KEPLER_CHANNEL_GROUP_A` (nv_gpu_ops.c:6562-6585): the hardware-accepted CeUtils shape, which is stock UVM's own
+  pre-Volta `isFakeTsg` channel shape (:6177-6185); (b) its own VA space with the kernel side's directories; (c) GPFIFO
+  and USERD in system memory (stock-legal, above) with the fallbacks; (d) one 1 MiB pushbuffer chunk of its own, not
+  stock's 32 MiB pushbuffer shared by all channels; (e) the CE away from the scrubber's; (f) the self-test; (g) the
+  PCE-mask control on GSP-RM's internal client, not UVM's session subdevice; (h) GP100_UVM_SW's SET_OBJECT pushed last
+  rather than in the init push. Step A's open questions: 1 internal group (a); 2 system-memory USERD (above);
+  3 ported; 4 1024 entries, 128 KiB pushes; 5 `uvm_push::gpfifo_entry`; 6 hardware (U7). Step A review: (a) `pb_bytes`
+  is clamped to the mapped pages and `Geometry::fits` is asserted at compile time for both specs; (b) the kernel build
+  loop iterates `Rpc::order(spec)`; (c) the 0-byte `GP100_UVM_SW` alloc goes through `Ga10xGpu::rm_alloc`'s header-only
+  path, its wire pinned in `kchan_tests` (GSP-RM's acceptance is U7); (d) above.
+- Offline: cargo fmt / clippy -D warnings / test --workspace (1289 passed), `make check` (with `NV_RS_OGKM_620`),
+  `make -j6 modules` (gate passes, largest stack 984; the kernel object has no memset/memcpy: the 16 KiB ring is
+  restarted field by field), `tools/test_pci_bridge.sh`, QEMU guest with `--iommu` (passed) and without (the first
+  run reported the UVM managed-memory userspace test failed, serial not kept; three reruns passed). New core tests:
+  the fake GSP-RM RPC-order test with UvmCh's exact handles, classes and flags (C076 header-only, UVM_OWNED, USERD
+  SYSMEM CACHED), the scrubber and UvmCh built on one fake GSP-RM (ChIDs 1 and 2, CEs 2 and 3, disjoint handles), the
+  CE pick (stock's preferences, usage, sharing, the scrubber's CE avoided), the ring (sentinel entry, GPFIFO and
+  pushbuffer wraps, a 200,000-step model fuzz past the 2^32 payload wrap, refusals). The kernel build, submit and
+  self-test code has no host test (the kernel crate does not build on the host).
+- Hardware must confirm (nothing claimed; `uvm_r620_kchan=1`, `PANIC_ON_OOPS=0`, `unlock_ada_tensor=0`, HANDOFF
+  current, AGENTS.md section 2 health checks, a timeout on every `/dev/nvidia*` command, the first CUDA program's
+  timeout at least 30 s): at the first UVM registration, in order, every line prefixed `R620 UVM channel:`:
+  `copy engine (...)` per COPY engine; `copy engine caps (CE, caps, PCE mask, usable)` per exposed CE (status 0: the
+  build fails at step 1 with the RM status otherwise); `stock's CE picks (...)`, `copy engine chosen (CE ...)` (CE3
+  expected beside the scrubber's CE2); `USERD (1, address below 2^40, 0)`; `RPC (...)` with status 0 errno 0 for steps
+  7-11, 13, 18 (object 0xbaba0065, GP100_UVM_SW), 14 and 15; `channel buffer mapped (..., aperture 2, uncached 0)`;
+  `built (ChID, TSG id, token, VA space root)` with a ChID below 8 different from the scrubber's and the golden
+  context's; `submit path (1, USERD, dummy BAR1 word, 0xbb0090)`; `copies 4 KiB to 2 MiB checked (10, ...)` (the last
+  field says whether the chunks' IOVAs are 2 MiB-aligned: U9); `CE bandwidth (16777216, H2D MB/s, D2H MB/s)` (U9);
+  `scattered 4 KiB system pages checked (64, DMA runs, ...)`; `empty push round trips (64, min, mean, max ns)` and
+  `GPPut and doorbell hand-offs (..., mean ns, max ns, 1)` (U10); `GP100_UVM_SW SET_OBJECT on subchannel 5 executed`
+  (U7); `self-test pass, Ready (ChID, CE, ns, precise ns)` (record it: expected well under 1 s). Then at the first
+  GPU VA space: `pushed TLB invalidate of a UVM page directory (PDB, 2, round trip ns, payload)` (U7). At each
+  process's exit: `client free (0, 0)` and `destroyed at the GPU's last UVM release (pushes, 1, hand-offs)`; the next
+  process builds it again on the same ChID. At unload with one still built: `teardown client free (0, 0, ...)`.
+  Expected only if system-memory USERD does not work (report it, not a stop signal by itself): `USERD (1, ..., 1)`
+  or `(0, ..., 2)`, or `first push did not complete with USERD in system memory, building again with video-memory
+  USERD`, followed by a second build with `submit path (0, ...)`. Stop signals: any `R620 UVM channel: Invalid` line,
+  `wait timed out`, `tracking semaphore past the work`, `GPPut or doorbell access failed`, `notifier token differs`,
+  `copy round trip differs`, `scattered page copied back differs`, `memset_8 completed but the page reads otherwise`,
+  `client free not confirmed`, any `R620 UVM channel RC` or Xid/RC on its ChID, an AMD-Vi IO_PAGE_FAULT, a first CUDA
+  program slower than about 2 s, any unload error; with `uvm_r620_kchan=0` no `R620 UVM channel` line at all. Then the
+  same with `r620_scrub_ce=1` (both kernel channels: the scrubber's notes unchanged, CE2, ChID 1, token 0x10001), and the
+  regression set (cuda_probe, torch, ctx_churn 48: each process pays one build and self-test, expect tens of ms per
+  round; vram_leak, managed_vma, managed_faults) with no change beside that.
 
 ## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 accepted on hardware in run 034, default on; Stage 2 S8-S13 accepted on hardware in runs 039-041 behind `r620_scrub_ce` (default 0); branches `scrub-s1`, `scrub-s1b`, `scrub-s2`, integrated in `night2-int`)
 
