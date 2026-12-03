@@ -1,10 +1,26 @@
 # Rust NVIDIA driver reconstruction: handoff
 
-Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC** below. The previous handoff, with the full dated history
+Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub) below. The previous handoff, with the full dated history
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
-## 0-managed. Managed memory (`cudaMallocManaged`) on the R620 path: plan stages S0 and S1 written, offline-tested; no hardware run yet (branch `managed-s1` from `night-int` 25eaec8)
+## 0-managed. Managed memory (`cudaMallocManaged`) on the R620 path: plan stages S0 and S1 on hardware (runs 035-038, RTX 4090); `uvm_managed` default still 0 (branch `managed-s1` from `night-int` 25eaec8, integrated in `night2-int`)
+
+Hardware results (`[R]`, RTX 4090, 620.73.04 userspace; run dirs in `nvdriver-work/runs/`; every run `CYCLE_DONE clean`,
+stock reloaded and its tests passed after):
+- 035 (`6b977ae`, `uvm_managed=1`): `cuMemAllocManaged` 256 MiB 11.6-16 ms (mode 0: 61 ms; stock 27-28 us, lazy).
+  2 MiB SYS_COH PTEs work on Ada (1843 full blocks, no AMD-Vi IO_PAGE_FAULT). `managed_vma`/`managed_faults` failed
+  here on test-side issues fixed in `6b977ae`..`a50be38`. `replay_live` reported divergences, but its transcripts are
+  the AD107 laptop's stock recording, not this card's (no 4090 stock recording exists yet; recording one needs the
+  user's yes for `capture_stock.sh swap`).
+- 036 (`6b977ae`, mode 0): full regression set passed (bench, bw, torch, 48 contexts, memtest, ctx_churn).
+- 037 (`a50be38`, mode 1, exit fix `a75eb96` + bImmediate 0 `a50be38`): `exit_mid_fault` 3 x 20/20 kills, 0 RC,
+  0 Xid, 0 IO_PAGE_FAULT; `managed_vma` and `managed_faults` all pass.
+- 038 (`a50be38`, mode 0): `exit_mid_fault` passes, but 4 RC lines in 60 kills (exception 0x1f, ChID 8/9; 22 in 20
+  kills before the fix). `managed_vma` fails partial_munmap, head_tail_munmap, mremap_move and two_process_same_va:
+  the known mode-0 H4/H5 semantics, fixed only in mode 1. The remaining mode-0 RCs are open.
+- 039-041 (`night2-int` 7ad43d4, mode 1 with the scrubber): see 0-scrub Stage 2; all managed tests pass, 0 RC.
+- Recommendation: make `uvm_managed=1` the default (pending the user's decision).
 
 Plan: `nvdriver-work/notes/managed-plan.json` (design journal `managed-design-journal.json`). Today's managed path
 (`uvm_managed=0`) allocates, CPU-maps and GPU-maps every 4 KiB page at mmap (about 61 ms for 256 MiB, the plan's
@@ -86,7 +102,32 @@ line (the test's 5 s limit per kill); no `R620 RC` line; no `stop channel:` line
 no answer` with errno -5 when the R620 runtime's 10 s reply deadline, `gsp_bringup.rs:2533`, passed: that transport
 logs nothing itself). If a preempt still RCs with bImmediate=0, the cause is on the GSP side, not the payload.
 
-## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 code complete and offline-tested, hardware acceptance pending; branches `scrub-s1` S0-S4, `scrub-s1b` S5-S7; Stage 2 S8-S13 code complete and offline-tested only, behind `r620_scrub_ce` (default 0), branches `scrub-s2*` up to `scrub-s2-s13-fix`)
+## 0-scrub. Freed VRAM is not scrubbed on the R620 path (security; Stage 1 accepted on hardware in run 034, default on; Stage 2 S8-S13 accepted on hardware in runs 039-041 behind `r620_scrub_ce` (default 0); branches `scrub-s1`, `scrub-s1b`, `scrub-s2`, integrated in `night2-int`)
+
+Stage 2 hardware results (`[R]`, RTX 4090, `night2-int` 7ad43d4, `uvm_managed=1`, `PANIC_ON_OOPS=0`; every run
+`CYCLE_DONE clean`, stock reloaded and its tests passed after):
+- 039 (`r620_scrub_ce=1`): built at the first CUDA open on CE 2 (runlist 1, PBDMA 6, engine type 0xb), ChID 1 (below
+  8), token 0x10001; channel buffer SYS_COH, uncached conversion took. Self-test memset pass; loop 5000 memsets, mean
+  32 us, max 1 ms; 5000 doorbell hand-offs, mean 600 ns, max 1 ms, 1 GPFIFO wrap; `self-test pass, Ready`. Teardown
+  client free status 0. Full regression set (cuda_probe, cuda_steps, torch, 4 concurrent probes, dynamic_scale,
+  ctx_churn, api_bench, exit_mid_fault, managed_vma, vram_leak default/big) passed; 0 RC, 0 Xid, 0 IO_PAGE_FAULT.
+- 040 and 041 (`r620_scrub_ce=2`, the second a confirmation with new markers): every `vram_leak` variant (default,
+  kill, big, fill) and the cross-driver read under stock read 0 marker words. `vram_memtest` 707 passes over 19 GiB,
+  0 bad. 24,731 memsets submitted and completed (concurrent churn included, above the 4096 the plan asked for); no
+  `client memset not submitted`, `invalidated`, `wait timed out`, refused allocation, scrubber RC or Xid. Unload:
+  `teardown waited for the pending memsets` 0 pending, then `teardown sweep after scrub-on-free` zeroed 0 bytes and
+  skipped 23 GiB scrubbed on free, error 0 (Stage 1's sweep timed out at idle Gen1 in run 034).
+- Same-run comparison with stock (040, ours / stock): ctx_create 42.4 / 54.6 ms; ctx_churn 90.5 / 120.0 ms per round;
+  memalloc_1g 61-178 us / 1637 us once its frames were scrubbed on free; memfree_1g 33-46 us / 2586 us; memalloc_64m
+  20.5 / 1109 us; hostalloc_256m 107.6 / 106.3 ms; matmul bf16 187.0 / 188.9 TFLOPS; VRAM copy 906 / 907 GB/s; pinned
+  H2D 23.1 / 22.8, D2H 23.6 / 24.3 GB/s; launch 3.96 / 4.17 us; transformer and convnet training within 0.5%.
+- Still costs: the first grant of a frame in a session pays a synchronous memset (memalloc_1g in a fresh session 24-26
+  ms, about 45 GB/s, consistent with the idle memory clock; the dirty drain of deviation (g) would hide it). The
+  scrubber's ns notes are jiffy-granular (`nv_rs_clock_monotonic_ns` is jiffies, as stock's
+  `os_get_monotonic_time_ns`), so values below 1 ms read 0. Not run: nvidia-smi used-memory check, `replay_live`
+  (no 4090 stock recording).
+- Recommendation: make `r620_scrub_ce=2` the default after the user's decision; it is faster than Stage 1 and than stock
+  on every measured path.
 
 Found in run 030 (`[R]`, RTX 4090): a new process reads the previous process's VRAM on nvidia_rs (268,435,456
 marker words visible to `vram_leak read`); stock 620.73.04 shows 0. Stock scrubs on free: PMA reports every frame
