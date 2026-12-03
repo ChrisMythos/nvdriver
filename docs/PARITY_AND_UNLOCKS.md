@@ -44,6 +44,23 @@ Run 030 (RTX 4090, replacement driver on hardware) showed that a new process cou
 | **GPU without a BAR1 window (no resizable BAR)** | Scrubs with the copy engine | Every `0x40` allocation is refused until Stage 2 (fail closed) | Offline only |
 | **GA10x on GSP-RM 580** | — | Same missing scrub; out of scope for this fix | Not addressed |
 
+### Stage 2: copy-engine scrub-on-free (`r620_scrub_ce`, default 0)
+
+Stage 2 (`nvdriver-work/notes/scrub-plan.json` steps S8-S13, branches `scrub-s2*`) moves the scrub to stock's mechanism: a kernel-owned CeUtils copy-engine channel scrubs frames when they are freed. Everything in it that touches the GPU stays behind the module parameter `r620_scrub_ce`. 0 (the default) never builds the scrubber, and the module behaves as Stage 1. 1 builds it and runs its self-test and a 5000-memset loop on a kernel-side page only. 2 uses it for the zero of client grants and for scrub-on-free. **It is verified offline only; nothing of Stage 2 has run on hardware**, and the default stays 0 until two clean hardware runs pass (see `HANDOFF.md`, section 0-scrub, S10-S13). Deviations are labelled as in `HANDOFF.md` S13(d).
+
+| Aspect | Stock 620.73.04 | `nvidia_rs.ko` Stage 2 (`r620_scrub_ce=2`) | Verification |
+|---|---|---|---|
+| **Memset method stream** | `ceutilsMemset_IMPL` / `_ceutilsSubmitPushBuffer` (`ce_utils.c:558-770`) | The same stream, GP entry and chunking | Offline: dword for dword against the stock functions compiled as a C oracle |
+| **Scrubber construction** | At state load (`mem_mgr_scrub_gp100.c:41-66`) on the device's default VA space, with a nonstall event (`mem_utils.c:1888-1978`) | **Deviations (a), (c), (d), (e):** built at the session's first device open, on an explicit VA space with the golden context's flags, without the event, followed by a self-test | Offline (every RPC byte for byte over a fake GSP-RM); hardware **pending** (H9-H11, H16, H17) |
+| **Kick** | GPPut through a BAR1 mapping, doorbell by register write (`channel_utils.c:507-519`, `kernel_fifo.c:4180-4209`) | **Deviation (b):** GPPut through PRAMIN with a read flush, then the doorbell, in one runtime-worker hand-off | Hardware **pending** (H12) |
+| **Free** | Asynchronous scrub of each freed contiguous allocation; list of 4096 items (`mem_scrub.c:964-997`) | The same: one item per contiguous free, waits for the oldest when the list is full; slots in submit order | Offline (unit, node-level and fuzz tests) |
+| **Allocation out of memory with scrubs pending** | Waits for enough pending items, retries once (`phys_mem_allocator.c:1057-1112`) | The same | Offline |
+| **Scrubber invalid** | Every allocation refused with `INVALID_STATE` (`phys_mem_allocator.c:777-788`) | **Deviation (f), fail-safe:** Stage 1's CPU zero takes over; only a grant whose frames a memset may still write is refused (its frames are kept for the session) | Offline |
+| **Frames not known to be zero** | None (everything is scrubbed on free; no boot scrub without ECC, `mem_mgr.c:3638-3647`) | **Deviation (g):** a dirty set (the whole heap at session start, frees while the scrubber is not usable); its frames are zeroed synchronously at their next grant; no background drain yet | Offline |
+| **Channel buffer** | PCI uncached pages mapped SYS_COH (`mem_utils_gm107.c:141-147, 452-455`) | The same (the plan's SYS_NONCOH mapping with a SYS_COH fallback, deviation (h), was dropped in the S10 review) | Offline; hardware **pending** (H11) |
+| **Session end** | Waits for pending scrubs (`mem_scrub.c:273-293`, `ce_utils.c:431-432`), frees the scrubber's client (`ce_utils.c:487-488`) before GSP-RM's unload (`gpu.c:4298-4302`) | The wait takes at most half of a 4 s budget, then a sweep zeroes the touched frames not seen scrubbed; the client is freed before GSP-RM's unload, its reply awaited at most 1 s, a failure only logged | Offline; hardware **pending** (H15) |
+| **Default** | Scrub on free enabled | `r620_scrub_ce=0`: Stage 1 only | — |
+
 ---
 
 ## Managed Memory (`cudaMallocManaged`) on the R620 Ada Path (RTX 4090): Status
