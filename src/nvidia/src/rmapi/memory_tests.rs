@@ -19,7 +19,8 @@ use super::escape;
 use super::gpu::GpuFacts;
 use super::memory::{
     zero_grant, Backing, Extent, GrantZero, MappingContext, NoOs, Object, OsMemory, OsToken,
-    ScrubFailure, ScrubberState, Table, Video, VideoRegion, PARAMS,
+    ScrubFailure, ScrubList, ScrubberState, Table, Video, VideoRegion, DIRTY_SLOTS, PARAMS,
+    SCRUB_ID_NEVER, SCRUB_ITEMS,
 };
 use super::node::{Call, ControlNode, Step};
 use super::server::Caller;
@@ -70,6 +71,9 @@ struct Recorder {
     zero_status: Option<NvStatus>,
     /// Submits and waits in the order they came.
     scrub_order: Vec<String>,
+    /// The progress `vidmem_scrub_progress` reports (scrub plan S12): a successful wait completes everything up to its
+    /// id; tests move it to model the copy engine finishing on its own.
+    scrub_done: u64,
 }
 
 impl Recorder {
@@ -252,7 +256,14 @@ impl OsMemory for Recorder {
     fn vidmem_scrub_wait(&mut self, _: u32, id: u64) -> Result<u64, NvStatus> {
         self.scrub_waits.push(id);
         self.scrub_order.push(format!("wait {id}"));
-        self.scrub_wait_failure.map_or(Ok(id), Err)
+        if let Some(failure) = self.scrub_wait_failure {
+            return Err(failure);
+        }
+        self.scrub_done = self.scrub_done.max(id);
+        Ok(self.scrub_done)
+    }
+    fn vidmem_scrub_progress(&mut self, _: u32) -> u64 {
+        self.scrub_done
     }
     fn vidmem_scrub_invalidate(&mut self, _: u32) {
         self.scrub_invalidated += 1;
@@ -1177,4 +1188,716 @@ fn kept_video_is_never_granted_again() {
             ..a
         }
     );
+}
+
+// ---- scrub-on-free (VRAM scrub plan S12) ----
+
+const REGION_EXTENT: Extent = Extent {
+    base: REGION.base,
+    last: REGION.last,
+};
+
+fn size_of(object: &Object) -> u64 {
+    extent(object).last - extent(object).base + 1
+}
+
+/// A table whose scrub-on-free list is armed for `REGION` and a provider whose copy-engine scrubber is Valid.
+fn scrubbing() -> (Table, Recorder) {
+    let mut table: Table = Table::new();
+    assert!(table.scrub_arm(GPU, &REGION));
+    let os = Recorder {
+        scrubber: ScrubberState::Valid,
+        ..Recorder::default()
+    };
+    (table, os)
+}
+
+/// Pending items leave the list oldest first once the progress reaches their id (`_scrubCheckLocked`,
+/// mem_scrub.c:323-372); ids may skip (a grant's own memsets share the channel) but stay in submit order. Arming again
+/// for the same region changes nothing; another region makes all of it dirty and keeps the items; another GPU cannot
+/// arm the list while items are pending; the session's end forgets everything.
+#[test]
+fn scrub_list_retires_oldest_first_and_rearms_per_region() {
+    let mut list: ScrubList = ScrubList::new();
+    assert_eq!(list.armed(GPU), None);
+    assert!(list.arm(GPU, REGION_EXTENT));
+    assert_eq!(list.armed(GPU), Some(REGION_EXTENT));
+    assert_eq!(list.armed(GPU + 1), None);
+    assert_eq!(
+        list.dirty(),
+        [REGION_EXTENT],
+        "nothing is known to be zero yet"
+    );
+    assert!(list.push(0x20_0000, 0x40_0000, 5));
+    assert!(list.push(0x80_0000, 0x20_0000, 6));
+    assert!(list.push(0x100_0000, 0x20_0000, 9));
+    assert!(!list.push(0x200_0000, 0, 10), "no empty item");
+    assert_eq!((list.pending(), list.ids()), (3, (0, 9)));
+    assert_eq!(list.retire(4), 0);
+    assert_eq!(list.retire(5), 1);
+    assert_eq!(list.retire(8), 1);
+    assert_eq!((list.oldest(), list.ids()), (Some(9), (8, 9)));
+    assert_eq!(list.retire(100), 1);
+    assert_eq!(
+        list.ids(),
+        (9, 9),
+        "progress never counts past the last submitted id"
+    );
+    // the same region: the dirty set stays as it is
+    list.dirty_take(Extent {
+        base: 0x20_0000,
+        last: 0x3f_ffff,
+    });
+    assert!(list.arm(GPU, REGION_EXTENT));
+    assert_ne!(list.dirty(), [REGION_EXTENT]);
+    // another region: all of it dirty, the pending item stays
+    assert!(list.push(0x200_0000, 0x20_0000, 10));
+    let other = Extent {
+        base: 0x40_0000,
+        last: 0x7fff_ffff,
+    };
+    assert!(list.arm(GPU, other));
+    assert_eq!((list.dirty(), list.pending()), ([other].as_slice(), 1));
+    assert!(
+        !list.arm(GPU + 1, REGION_EXTENT),
+        "another GPU's item is pending"
+    );
+    assert!(!list.arm(GPU, Extent { base: 2, last: 1 }));
+    list.reset(GPU + 1);
+    assert_eq!(
+        list.armed(GPU),
+        Some(other),
+        "another GPU's end changes nothing"
+    );
+    list.reset(GPU);
+    assert_eq!(list.armed(GPU), None);
+    assert_eq!(
+        (list.pending(), list.ids(), list.dirty().len()),
+        (0, (0, 0), 0)
+    );
+    assert!(list.arm(GPU + 1, REGION_EXTENT));
+}
+
+/// The list holds `MAX_SCRUB_ITEMS` (4096, mem_scrub.h:56) and no more; its slots wrap.
+#[test]
+fn scrub_list_holds_max_scrub_items_and_wraps() {
+    assert_eq!(SCRUB_ITEMS, 4096);
+    let mut list: ScrubList = ScrubList::new();
+    assert!(list.arm(GPU, REGION_EXTENT));
+    let mut id = 0u64;
+    for round in 0..3u64 {
+        while !list.full() {
+            id += 1;
+            assert!(list.push(id * 0x1_0000, 0x1_0000, id));
+        }
+        assert_eq!(list.pending(), SCRUB_ITEMS);
+        assert!(!list.push(0, 0x1_0000, id + 1), "full");
+        // the oldest leave, the next ones take their slots
+        let oldest = list.oldest().unwrap();
+        assert_eq!(list.retire(oldest + 1000 + round), 1001 + round as usize);
+        assert_eq!(list.item(0).unwrap().id, oldest + 1001 + round);
+        assert_eq!(list.item(list.pending() - 1).unwrap().id, id);
+        assert_eq!(list.item(list.pending()), None);
+    }
+    let left = list.pending();
+    assert_eq!(list.retire(id), left);
+    assert_eq!(list.pending(), 0);
+}
+
+/// `scrubCheckAndWaitForSize` (mem_scrub.c:593-660): items are taken oldest first while the pages taken so far are
+/// `<=` the pages needed, so the target can be one item more than strictly needed; nothing pending is NO_MEMORY.
+#[test]
+fn scrub_list_target_is_stocks_walk() {
+    let mut list: ScrubList = ScrubList::new();
+    assert!(list.arm(GPU, REGION_EXTENT));
+    assert_eq!(list.target_for(1, 0x20_0000), None);
+    assert!(list.push(0x20_0000, 0x20_0000, 3));
+    assert!(list.push(0x40_0000, 0x20_0000, 4));
+    assert!(list.push(0x60_0000, 0x40_0000, 7));
+    assert_eq!(list.target_for(0, 0x20_0000), Some(3));
+    assert_eq!(list.target_for(1, 0x20_0000), Some(4));
+    assert_eq!(list.target_for(2, 0x20_0000), Some(7));
+    assert_eq!(list.target_for(100, 0x20_0000), Some(7));
+    // in 64 KiB pages the first item alone is 32 pages
+    assert_eq!(list.target_for(31, 0x1_0000), Some(3));
+    assert_eq!(list.target_for(32, 0x1_0000), Some(4));
+}
+
+/// 2 MiB granules of `REGION` a dirty extent covers.
+fn dirty_granules(list: &ScrubList) -> Vec<bool> {
+    let n = ((REGION.last - REGION.base + 1) / 0x20_0000) as usize;
+    (0..n)
+        .map(|g| {
+            let at = REGION.base + g as u64 * 0x20_0000;
+            list.dirty().iter().any(|d| d.base <= at && at <= d.last)
+        })
+        .collect()
+}
+
+fn assert_disjoint(list: &ScrubList) {
+    let dirty = list.dirty();
+    for (i, a) in dirty.iter().enumerate() {
+        assert!(a.base <= a.last);
+        for b in &dirty[i + 1..] {
+            assert!(a.last < b.base || b.last < a.base, "{a:x?} overlaps {b:x?}");
+        }
+    }
+}
+
+/// The dirty set: a grant's zero takes its frames out (splitting an extent), a free puts them back (merging with what
+/// it touches). It never forgets a frame that must be zeroed: when it has no room to split, the extent stays whole; when
+/// it has no room for a new extent, the nearest one absorbs it (more is zeroed later, never less).
+#[test]
+fn dirty_set_splits_merges_and_only_ever_grows_when_full() {
+    let mut list: ScrubList = ScrubList::new();
+    assert!(list.arm(GPU, REGION_EXTENT));
+    let granule = |g: u64| Extent {
+        base: REGION.base + g * 0x20_0000,
+        last: REGION.base + (g + 1) * 0x20_0000 - 1,
+    };
+    list.dirty_take(granule(1));
+    assert_eq!(list.dirty().len(), 2);
+    assert_eq!(list.dirty_piece(granule(1), 0), None);
+    assert_eq!(
+        list.dirty_piece(granule(0), 0).map(|p| p.1),
+        Some(granule(0))
+    );
+    // a piece is clipped to the grant
+    let wide = Extent {
+        base: granule(0).base,
+        last: granule(2).last,
+    };
+    let pieces: Vec<Extent> = core::iter::successors(list.dirty_piece(wide, 0), |&(next, _)| {
+        list.dirty_piece(wide, next)
+    })
+    .map(|(_, piece)| piece)
+    .collect();
+    assert_eq!(pieces.len(), 2);
+    assert!(pieces.contains(&granule(0)) && pieces.contains(&granule(2)));
+    list.dirty_add(granule(1));
+    assert_eq!(list.dirty(), [REGION_EXTENT], "merged back into one");
+    // every other granule taken: the slots run full
+    let granules = dirty_granules(&list).len() as u64;
+    let mut must = std::vec![true; granules as usize];
+    let check = |list: &ScrubList, must: &[bool]| {
+        assert_disjoint(list);
+        assert!(list.dirty().len() <= DIRTY_SLOTS);
+        let covered = dirty_granules(list);
+        for (i, &m) in must.iter().enumerate() {
+            assert!(!m || covered[i], "granule {i} must stay dirty");
+        }
+    };
+    for g in (1..granules).step_by(2) {
+        list.dirty_take(granule(g));
+        must[g as usize] = false;
+        check(&list, &must);
+    }
+    assert_eq!(list.dirty().len(), DIRTY_SLOTS);
+    // full: a split has no room, the extent stays whole
+    let inside = Extent {
+        base: granule(0).base + 0x1_0000,
+        last: granule(0).base + 0x1_ffff,
+    };
+    list.dirty_take(inside);
+    assert_eq!(list.dirty().len(), DIRTY_SLOTS);
+    assert!(list.dirty().contains(&granule(0)));
+    // full: a free that touches nothing is absorbed by its nearest extent
+    let lone = Extent {
+        base: granule(1).base + 0x10_0000,
+        last: granule(1).base + 0x10_ffff,
+    };
+    list.dirty_add(lone);
+    check(&list, &must);
+    assert!(list
+        .dirty()
+        .iter()
+        .any(|d| d.base <= lone.base && lone.last <= d.last));
+    // frees that touch dirty extents merge with them
+    for g in [3u64, 101, 255, granules - 2] {
+        list.dirty_add(granule(g));
+        must[g as usize] = true;
+        check(&list, &must);
+    }
+    // nothing once the list is no longer armed
+    list.reset(GPU);
+    list.dirty_add(granule(0));
+    assert!(list.dirty().is_empty());
+}
+
+/// A free while the scrubber is Valid hands the frames to the copy engine without waiting: one submit of the whole
+/// contiguous extent (stock frees a contiguous allocation as one page of its size, video_mem.c:394-398), the grant's
+/// kind with it. The frames stay out of the allocator until the progress passes the item, and the statistics count
+/// them free meanwhile (regmap.c:767, 895-911). Once reaped they are granted again and nothing is zeroed for that.
+#[test]
+fn a_free_is_one_scrub_item_and_its_frames_wait_for_it() {
+    let (mut table, mut os) = scrubbing();
+    let a = grant(&mut table, GPU, 1, 10);
+    let removed = table.remove(1, 10).unwrap();
+    assert!(!table.release_backing(&removed, &mut os));
+    assert_eq!(os.scrub_submits, [(extent(&a).base, size_of(&a))]);
+    let Backing::Video { pte_kind, .. } = a.backing else {
+        unreachable!()
+    };
+    assert_eq!(os.scrub_kinds, [pte_kind]);
+    assert!(os.scrub_waits.is_empty(), "a free does not wait");
+    assert_eq!(table.scrub.pending(), 1);
+    assert!(
+        next_offset(&mut table, GPU) > extent(&a).last,
+        "pending frames are not granted"
+    );
+    assert_eq!(table.video_allocated_bytes(GPU), Ok(0));
+    assert_eq!(
+        table.video_heap_stats(GPU, REGION_EXTENT),
+        Ok((0, REGION.last - REGION.base + 1))
+    );
+    assert!(table.video_extents(GPU).unwrap().is_empty());
+    // the copy engine is not done yet: nothing is reaped
+    assert_eq!(table.scrub_reap(GPU, &mut os), 0);
+    os.scrub_done = 101;
+    assert_eq!(table.scrub_reap(GPU, &mut os), 1);
+    assert_eq!(next_offset(&mut table, GPU), extent(&a).base);
+    assert!(os.zeroed.is_empty() && os.scrub_waits.is_empty() && os.events.is_empty());
+    assert_eq!(os.scrub_invalidated, 0);
+    // a free larger than one copy-engine block is still one item (its memset takes several blocks of one payload)
+    let mut table: Table = Table::new();
+    let big_region = VideoRegion {
+        base: 0,
+        last: 16 * GIB - 1,
+    };
+    assert!(table.scrub_arm(GPU, &big_region));
+    let mut os = Recorder {
+        scrubber: ScrubberState::Valid,
+        ..Recorder::default()
+    };
+    let big = Object {
+        client: 1,
+        handle: 1,
+        gpu: GPU,
+        size: 9 * GIB,
+        backing: Backing::Video {
+            offset: 2 * GIB,
+            bytes: 9 * GIB,
+            page: 0x20_0000,
+            pte_kind: 6,
+        },
+        p2p: 0,
+        duped: false,
+    };
+    table.release_backing(&big, &mut os);
+    assert_eq!(os.scrub_submits, [(2 * GIB, 9 * GIB)]);
+}
+
+/// Dups, FD exports and UVM mappings hold the frames: only the last reference's release scrubs them, once.
+#[test]
+fn scrub_on_free_waits_for_the_last_alias_or_pin() {
+    let (mut table, mut os) = scrubbing();
+    let a = grant(&mut table, GPU, 1, 10);
+    table
+        .insert(Object {
+            client: 2,
+            handle: 20,
+            duped: true,
+            ..a
+        })
+        .unwrap();
+    assert!(table.pin_export(a.gpu, a.backing));
+    let pin = table.uvm_pin(1, 10).unwrap();
+    for (client, handle) in [(1, 10), (2, 20)] {
+        let removed = table.remove(client, handle).unwrap();
+        assert!(table.release_backing(&removed, &mut os));
+    }
+    table.unpin_export(a.gpu, a.backing);
+    assert!(
+        table.release_backing(&a, &mut os),
+        "the UVM pin still holds it"
+    );
+    assert!(os.scrub_submits.is_empty());
+    assert!(table.uvm_pin_put(pin, &mut os));
+    assert_eq!(os.scrub_submits, [(extent(&a).base, size_of(&a))]);
+    assert_eq!(table.scrub.pending(), 1);
+}
+
+/// A full list waits for its oldest item before the next submit (`_scrubCheckAndSubmit`, mem_scrub.c:720-777). When
+/// that wait fails the scrubber is invalidated and the free goes to the dirty set instead.
+#[test]
+fn a_full_list_waits_for_its_oldest_item() {
+    let (mut table, mut os) = scrubbing();
+    let a = grant(&mut table, GPU, 1, 10);
+    // 4096 items of an earlier free, ids 1..=4096 (the Recorder's own ids start at 101)
+    for id in 1..=SCRUB_ITEMS as u64 {
+        assert!(table.scrub.push(0x3000_0000 + id * 0x1_0000, 0x1_0000, id));
+    }
+    let removed = table.remove(1, 10).unwrap();
+    table.release_backing(&removed, &mut os);
+    assert_eq!(os.scrub_waits, [1]);
+    assert_eq!(os.scrub_submits, [(extent(&a).base, size_of(&a))]);
+    assert_eq!(table.scrub.pending(), SCRUB_ITEMS);
+    // the wait fails: invalidated, the free is dirty, nothing submitted
+    let (mut table, mut os) = scrubbing();
+    let a = grant(&mut table, GPU, 1, 10);
+    for id in 1..=SCRUB_ITEMS as u64 {
+        assert!(table.scrub.push(0x3000_0000 + id * 0x1_0000, 0x1_0000, id));
+    }
+    table.scrub.dirty_take(REGION_EXTENT);
+    os.scrub_wait_failure = Some(status::TIMEOUT);
+    let removed = table.remove(1, 10).unwrap();
+    table.release_backing(&removed, &mut os);
+    assert!(os.scrub_submits.is_empty());
+    assert_eq!(os.scrub_invalidated, 1);
+    assert_eq!(table.scrub.dirty(), [extent(&a)]);
+}
+
+/// A failed submit invalidates the scrubber (phys_mem_allocator.c:1536-1538). Nothing sent: the extent is dirty, the
+/// next grant zeroes it. A kick that may still land: the extent stays pending for good, never granted again, whatever
+/// the progress says later.
+#[test]
+fn a_failed_free_submit_invalidates_and_keeps_what_may_still_be_written() {
+    let (mut table, mut os) = scrubbing();
+    let a = grant(&mut table, GPU, 1, 10);
+    table.scrub.dirty_take(REGION_EXTENT);
+    os.scrub_submit_failure = Some((0, ScrubFailure::unsent(status::TIMEOUT)));
+    let removed = table.remove(1, 10).unwrap();
+    table.release_backing(&removed, &mut os);
+    assert_eq!(os.scrub_invalidated, 1);
+    assert_eq!(table.scrub.pending(), 0);
+    assert_eq!(table.scrub.dirty(), [extent(&a)]);
+    assert_eq!(
+        next_offset(&mut table, GPU),
+        extent(&a).base,
+        "dirty frames are granted (and zeroed)"
+    );
+    let (mut table, mut os) = scrubbing();
+    let a = grant(&mut table, GPU, 1, 10);
+    table.scrub.dirty_take(REGION_EXTENT);
+    os.scrub_submit_failure = Some((
+        0,
+        ScrubFailure {
+            status: status::INVALID_STATE,
+            may_write: true,
+        },
+    ));
+    let removed = table.remove(1, 10).unwrap();
+    table.release_backing(&removed, &mut os);
+    assert_eq!(os.scrub_invalidated, 1);
+    assert_eq!(table.scrub.pending(), 1);
+    assert_eq!(table.scrub.oldest(), Some(SCRUB_ID_NEVER));
+    assert!(table.scrub.dirty().is_empty());
+    os.scrub_done = 1 << 40;
+    table.scrub_reap(GPU, &mut os);
+    assert_eq!(table.scrub.pending(), 1);
+    assert!(next_offset(&mut table, GPU) > extent(&a).last);
+}
+
+fn video_of(object: &Object) -> Video {
+    let Backing::Video {
+        offset,
+        bytes,
+        page,
+        pte_kind,
+    } = object.backing
+    else {
+        unreachable!()
+    };
+    Video {
+        offset,
+        size: bytes,
+        page,
+        pte_kind,
+    }
+}
+
+/// With the scrubber Invalid a free is allowed unscrubbed (phys_mem_allocator.c:1438-1443): its extent is dirty, and
+/// the grant that next takes those frames zeroes exactly them, once (the CPU path); a grant of frames that are not
+/// dirty zeroes nothing. Pending items stay pending: their memsets may still run.
+#[test]
+fn invalid_frees_are_dirty_and_grants_zero_only_their_dirty_part() {
+    let (mut table, mut os) = scrubbing();
+    let a = grant(&mut table, GPU, 1, 10);
+    let b = grant(&mut table, GPU, 1, 11);
+    // the session's first grants are dirty: a synchronous memset each, then they are clean
+    assert_eq!(
+        table.zero_grant_dirty(&mut os, GPU, &video_of(&a)),
+        GrantZero::Zeroed
+    );
+    assert_eq!(os.scrub_submits, [(extent(&a).base, size_of(&a))]);
+    assert_eq!(os.scrub_waits, [101]);
+    assert_eq!(
+        table.zero_grant_dirty(&mut os, GPU, &video_of(&a)),
+        GrantZero::Zeroed
+    );
+    assert_eq!(
+        os.scrub_submits.len(),
+        1,
+        "a clean grant is not zeroed again"
+    );
+    assert_eq!(
+        table.zero_grant_dirty(&mut os, GPU, &video_of(&b)),
+        GrantZero::Zeroed
+    );
+    // b is freed while Valid: pending; then the scrubber fails and a is freed: dirty
+    let removed = table.remove(1, 11).unwrap();
+    table.release_backing(&removed, &mut os);
+    assert_eq!(table.scrub.pending(), 1);
+    os.scrubber = ScrubberState::Invalid;
+    let removed = table.remove(1, 10).unwrap();
+    table.release_backing(&removed, &mut os);
+    assert_eq!(os.scrub_submits.len(), 3, "nothing submitted while Invalid");
+    assert!(table.scrub.dirty().contains(&extent(&a)));
+    assert_eq!(table.scrub.pending(), 1, "b's memset may still run");
+    assert!(os.zeroed.is_empty());
+    assert_eq!(
+        table.zero_grant_dirty(&mut os, GPU, &video_of(&a)),
+        GrantZero::Zeroed
+    );
+    assert_eq!(os.zeroed, [(extent(&a).base, size_of(&a))]);
+    assert_eq!(
+        table.zero_grant_dirty(&mut os, GPU, &video_of(&a)),
+        GrantZero::Zeroed
+    );
+    assert_eq!(os.zeroed.len(), 1, "zeroed exactly once");
+    // a grant only partly dirty: only that part
+    let half = Extent {
+        base: extent(&a).base,
+        last: extent(&a).base + size_of(&a) / 2 - 1,
+    };
+    table.scrub.dirty_add(half);
+    assert_eq!(
+        table.zero_grant_dirty(&mut os, GPU, &video_of(&a)),
+        GrantZero::Zeroed
+    );
+    assert_eq!(os.zeroed[1], (half.base, half.last - half.base + 1));
+    // the CPU path refuses: the grant is refused and the set keeps the part
+    table.scrub.dirty_add(half);
+    os.zero_status = Some(status::INVALID_STATE);
+    assert_eq!(
+        table.zero_grant_dirty(&mut os, GPU, &video_of(&a)),
+        GrantZero::Refused(status::INVALID_STATE)
+    );
+    assert!(table.scrub.dirty().contains(&half));
+}
+
+/// A grant two dirty pieces of which the copy engine zeroes: the first one's wait times out, so the copy engine may
+/// still write it: the whole grant is kept, and the rest of its dirty part is zeroed by the CPU path first.
+#[test]
+fn a_kept_grant_has_all_of_its_dirty_part_zeroed() {
+    let (mut table, mut os) = scrubbing();
+    let g = Video {
+        offset: 0x40_0000,
+        size: 0x80_0000,
+        page: 0x20_0000,
+        pte_kind: 6,
+    };
+    table.scrub.dirty_take(Extent {
+        base: 0x60_0000,
+        last: 0x9f_ffff,
+    });
+    os.scrub_wait_failure = Some(status::TIMEOUT);
+    assert_eq!(
+        table.zero_grant_dirty(&mut os, GPU, &g),
+        GrantZero::Kept(status::INVALID_STATE)
+    );
+    assert_eq!(os.scrub_submits.len(), 1);
+    let mut zeroed = os.zeroed.clone();
+    zeroed.sort();
+    assert_eq!(zeroed, [(0x40_0000, 0x20_0000), (0xa0_0000, 0x20_0000)]);
+}
+
+/// `pmaAllocatePages` out of memory with items pending waits for the target `scrubCheckAndWaitForSize` picks
+/// (phys_mem_allocator.c:1057-1066) and retires what completed, so the one retry gets the frames. With nothing pending
+/// there is nothing to retry.
+#[test]
+fn out_of_memory_waits_for_the_items_it_needs() {
+    let (mut table, mut os) = scrubbing();
+    let mut objects = Vec::new();
+    loop {
+        let mut block = video_request();
+        let Ok(granted) = table.video_alloc(GPU, &mut block, &REGION) else {
+            break;
+        };
+        let object = Object {
+            client: 1,
+            handle: 10 + objects.len() as u32,
+            gpu: GPU,
+            size: granted.size,
+            backing: Backing::Video {
+                offset: granted.offset,
+                bytes: granted.size,
+                page: granted.page,
+                pte_kind: granted.pte_kind,
+            },
+            p2p: 0,
+            duped: false,
+        };
+        table.insert(object).unwrap();
+        objects.push(object);
+    }
+    assert!(objects.len() > 100);
+    let mut block = video_request();
+    let mut need = None;
+    assert_eq!(
+        table.video_alloc_need(GPU, &mut block, &REGION, &mut need),
+        Err(status::NO_MEMORY)
+    );
+    let (pages, page) = need.unwrap();
+    assert!(
+        !table.scrub_wait_for(GPU, pages, page, &mut os),
+        "nothing pending"
+    );
+    for object in &objects[..3] {
+        let removed = table.remove(object.client, object.handle).unwrap();
+        table.release_backing(&removed, &mut os);
+    }
+    assert_eq!(os.scrub_submits.len(), 3);
+    assert_eq!(
+        table.video_alloc_need(GPU, &mut block, &REGION, &mut need),
+        Err(status::NO_MEMORY),
+        "the freed frames are pending"
+    );
+    let expected = table.scrub.target_for(pages, page).unwrap();
+    assert!(table.scrub_wait_for(GPU, pages, page, &mut os));
+    assert_eq!(os.scrub_waits, [expected]);
+    assert!(table.scrub.pending() < 3);
+    assert_eq!(
+        table
+            .video_alloc(GPU, &mut block, &REGION)
+            .map(|g| g.offset),
+        Ok(extent(&objects[0]).base)
+    );
+    // an Invalid scrubber is not waited for: the retry only reaps
+    os.scrubber = ScrubberState::Invalid;
+    if table.scrub.pending() != 0 {
+        assert!(table.scrub_wait_for(GPU, pages, page, &mut os));
+        assert_eq!(os.scrub_waits, [expected]);
+    }
+}
+
+/// The orphaned USERD frames `drop_video_orphan` lets go become dirty (never scrubbed by the copy engine: GSP-RM may
+/// still have them as a channel's USERD); without an armed list they are simply free, as before.
+#[test]
+fn dropped_video_orphans_become_dirty() {
+    for armed in [false, true] {
+        let mut table: Table = Table::new();
+        if armed {
+            assert!(table.scrub_arm(GPU, &REGION));
+            table.scrub.dirty_take(REGION_EXTENT);
+        }
+        let a = grant(&mut table, GPU, 1, 10);
+        let removed = table.remove(1, 10).unwrap();
+        assert!(table.keep_video(&removed));
+        table.drop_video_orphan(GPU, extent(&a).base);
+        assert!(table.find(0, 0).is_none());
+        if armed {
+            assert_eq!(table.scrub.dirty(), [extent(&a)]);
+        } else {
+            assert!(table.scrub.dirty().is_empty());
+        }
+        assert_eq!(table.scrub.pending(), 0);
+    }
+}
+
+/// Unarmed (every GPU while `r620_scrub_ce` is 0 or 1, GV100 and the others) a free asks nothing of the scrubber, even
+/// one that says Valid; frees outside the armed region (another heap's rows) are never submitted; an armed list whose
+/// scrubber went Off counts the whole region dirty again.
+#[test]
+fn scrub_on_free_only_for_an_armed_list_inside_its_region() {
+    let mut table: Table = Table::new();
+    let mut os = Recorder {
+        scrubber: ScrubberState::Valid,
+        ..Recorder::default()
+    };
+    let a = grant(&mut table, GPU, 1, 10);
+    let removed = table.remove(1, 10).unwrap();
+    assert!(!table.release_backing(&removed, &mut os));
+    assert!(os.scrub_submits.is_empty() && os.scrub_waits.is_empty());
+    assert_eq!(table.scrub.pending(), 0);
+    assert_eq!(next_offset(&mut table, GPU), extent(&a).base);
+    // armed: a row outside the region (a forwarded 0x40 of GSP-RM's heap), and one of another GPU
+    let (mut table, mut os) = scrubbing();
+    table.scrub.dirty_take(REGION_EXTENT);
+    for (gpu, offset) in [(GPU, REGION.last + 1), (GPU, 0), (GPU + 1, REGION.base)] {
+        let row = Object {
+            client: 1,
+            handle: 1,
+            gpu,
+            size: 0x10_0000,
+            backing: Backing::Video {
+                offset,
+                bytes: 0x10_0000,
+                page: 0x1000,
+                pte_kind: 6,
+            },
+            p2p: 0,
+            duped: false,
+        };
+        table.release_backing(&row, &mut os);
+    }
+    assert!(os.scrub_submits.is_empty());
+    assert!(table.scrub.dirty().is_empty());
+    // Off while armed
+    let a = grant(&mut table, GPU, 1, 10);
+    os.scrubber = ScrubberState::Off;
+    let removed = table.remove(1, 10).unwrap();
+    table.release_backing(&removed, &mut os);
+    assert!(os.scrub_submits.is_empty());
+    assert_eq!(table.scrub.dirty(), [REGION_EXTENT]);
+    assert_eq!(next_offset(&mut table, GPU), extent(&a).base);
+}
+
+/// The teardown sweep's skip list. Unarmed: the live rows and pins, as Stage 1's sweep. Armed: those, and every frame
+/// neither dirty nor pending (scrubbed on free), so only the dirty set and the pending items are left to sweep; an item
+/// the progress covers counts as scrubbed.
+#[test]
+fn the_sweep_skips_what_the_copy_engine_scrubbed() {
+    let covered = |skip: &[Extent], at: u64| skip.iter().any(|e| e.base <= at && at <= e.last);
+    let mut table: Table = Table::new();
+    let live = grant(&mut table, GPU, 1, 10);
+    let (armed, skip) = table.sweep_skip(GPU, 0).unwrap();
+    assert!(!armed);
+    assert_eq!(skip, [extent(&live)]);
+    let (mut table, _) = scrubbing();
+    let live = grant(&mut table, GPU, 1, 10);
+    table.scrub.dirty_take(REGION_EXTENT);
+    let dirty = Extent {
+        base: 0x100_0000,
+        last: 0x11f_ffff,
+    };
+    let pending = Extent {
+        base: 0x200_0000,
+        last: 0x21f_ffff,
+    };
+    table.scrub.dirty_add(dirty);
+    assert!(table.scrub.push(pending.base, 0x20_0000, 7));
+    let (armed, skip) = table.sweep_skip(GPU, 6).unwrap();
+    assert!(armed);
+    let skip = skip.to_vec();
+    assert!(
+        skip.windows(2).all(|w| w[0].base <= w[1].base),
+        "sorted by base"
+    );
+    for at in [
+        0,
+        REGION.base,
+        0xff_ffff,
+        0x120_0000,
+        0x1ff_ffff,
+        0x220_0000,
+        u64::MAX,
+    ] {
+        assert!(covered(&skip, at), "{at:x} is clean or live");
+    }
+    for at in [extent(&live).base, extent(&live).last] {
+        assert!(covered(&skip, at));
+    }
+    for at in [dirty.base, dirty.last, pending.base, pending.last] {
+        assert!(!covered(&skip, at), "{at:x} is swept");
+    }
+    // the progress covers the item: its frames are scrubbed
+    let (_, skip) = table.sweep_skip(GPU, 7).unwrap();
+    assert!(covered(skip, pending.base) && covered(skip, pending.last));
+    assert!(!covered(skip, dirty.base));
+    // all of it dirty: only the live rows (and what lies outside the region) are skipped
+    table.scrub.dirty_all();
+    let (_, skip) = table.sweep_skip(GPU, 7).unwrap();
+    assert!(!covered(skip, dirty.base) && !covered(skip, REGION.last));
+    assert!(covered(skip, extent(&live).base) && covered(skip, 0) && covered(skip, u64::MAX));
 }

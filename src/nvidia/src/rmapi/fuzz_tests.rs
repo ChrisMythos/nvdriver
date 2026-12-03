@@ -384,7 +384,7 @@ mod video_table {
     use super::{iters, Rng};
     use nv_rs_abi::NvStatus;
     extern crate std;
-    use std::vec::Vec;
+    use std::{vec, vec::Vec};
 
     /// No OS behind it; `video_reuse_blocked` answers `blocked`.
     struct FuzzOs {
@@ -641,6 +641,363 @@ mod video_table {
                 }
             }
             assert!(grants > 10, "seed {seed}: only {grants} grants");
+        }
+    }
+
+    use super::super::memory::{GrantZero, ScrubFailure, ScrubberState, Video, SCRUB_ITEMS};
+
+    const FRAME: u64 = 0x1_0000;
+
+    /// A copy-engine scrubber model for scrub-on-free (scrub plan S12), with the content of every 64 KiB frame of the
+    /// region: zero, or data of an earlier owner (the session starts with data everywhere, unknown H18). A memset makes
+    /// its range zero when its id completes; the CPU path at once; a client grant gets data. Failures are injected by
+    /// the test.
+    struct ScrubOs {
+        base: u64,
+        zero: Vec<bool>,
+        state: ScrubberState,
+        next_id: u64,
+        done: u64,
+        /// Submitted memsets not completed yet, and ranges a failed kick may still write at any time.
+        in_flight: Vec<(u64, Extent)>,
+        stuck: Vec<Extent>,
+        submits: u64,
+        fail_submit: Option<ScrubFailure>,
+        fail_wait: bool,
+    }
+    impl ScrubOs {
+        fn mark(&mut self, range: Extent, zero: bool) {
+            let mut at = range.base;
+            while at <= range.last {
+                if let Some(frame) = self.zero.get_mut(((at - self.base) / FRAME) as usize) {
+                    *frame = zero;
+                }
+                at += FRAME;
+            }
+        }
+        fn complete(&mut self, upto: u64) {
+            self.done = self.done.max(upto);
+            let done = self.done;
+            let (finished, left): (Vec<_>, Vec<_>) = self
+                .in_flight
+                .iter()
+                .copied()
+                .partition(|&(id, _)| id <= done);
+            self.in_flight = left;
+            for (_, range) in finished {
+                self.mark(range, true);
+            }
+        }
+    }
+    impl OsMemory for ScrubOs {
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<OsToken, NvStatus> {
+            Err(super::status::NOT_SUPPORTED)
+        }
+        fn free_pages(&mut self, _: u32, _: OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: OsToken, _: u64) -> Result<(), NvStatus> {
+            Err(super::status::NOT_SUPPORTED)
+        }
+        fn kernel_unmap(&mut self, _: u32, _: OsToken) {}
+        fn user_map(
+            &mut self,
+            _: OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Err(super::status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: OsToken, _: u64) {}
+        fn match_offset(&mut self, _: OsToken, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &MappingContext) -> NvStatus {
+            super::status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            Err(super::status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            super::status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Err(super::status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            super::status::NOT_SUPPORTED
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(super::status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+        fn zero_video(&mut self, _: u32, offset: u64, bytes: u64, _: u8) -> NvStatus {
+            self.mark(
+                Extent {
+                    base: offset,
+                    last: offset + bytes - 1,
+                },
+                true,
+            );
+            super::status::OK
+        }
+        fn vidmem_scrubber(&mut self, _: u32) -> ScrubberState {
+            self.state
+        }
+        fn vidmem_scrub_submit(
+            &mut self,
+            _: u32,
+            base: u64,
+            size: u64,
+            _: u8,
+        ) -> Result<u64, ScrubFailure> {
+            if self.state != ScrubberState::Valid {
+                return Err(ScrubFailure::unsent(super::status::INVALID_STATE));
+            }
+            let range = Extent {
+                base,
+                last: base + size - 1,
+            };
+            if let Some(failure) = self.fail_submit.take() {
+                self.state = ScrubberState::Invalid;
+                if failure.may_write {
+                    self.stuck.push(range);
+                }
+                return Err(failure);
+            }
+            self.next_id += 1;
+            self.submits += 1;
+            self.in_flight.push((self.next_id, range));
+            Ok(self.next_id)
+        }
+        fn vidmem_scrub_progress(&mut self, _: u32) -> u64 {
+            self.done
+        }
+        fn vidmem_scrub_wait(&mut self, _: u32, id: u64) -> Result<u64, NvStatus> {
+            if self.fail_wait || self.state != ScrubberState::Valid {
+                self.state = ScrubberState::Invalid;
+                return Err(super::status::TIMEOUT);
+            }
+            self.complete(id);
+            Ok(self.done)
+        }
+        fn vidmem_scrub_invalidate(&mut self, _: u32) {
+            self.state = ScrubberState::Invalid;
+        }
+    }
+
+    /// Scrub-on-free (scrub plan S12) under random grants, dups, frees, copy-engine progress and injected submit and
+    /// wait failures (the scrubber then stays Invalid, as in the kernel): every frame a grant hands out is zero, a grant
+    /// never overlaps a live object, a memset in flight or a range a failed kick may still write, every last release
+    /// while the scrubber is Valid submits exactly one item, ids only grow, and the list never holds more than
+    /// `MAX_SCRUB_ITEMS`.
+    #[test]
+    fn fuzz_scrub_on_free_hands_out_only_zeroed_frames() {
+        let region = memory::VideoRegion {
+            base: 0x20_0000,
+            last: 0x20_0000 + 0x1000_0000 - 1,
+        };
+        let frames = ((region.last - region.base + 1) / FRAME) as usize;
+        const GPU: u32 = 1;
+        for seed in 1..=(4 * iters() as u64) {
+            let mut rng = Rng(0x5c2b_0000_0000 ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut table: memory::Table = memory::Table::new();
+            assert!(table.scrub_arm(GPU, &region));
+            let mut os = ScrubOs {
+                base: region.base,
+                zero: vec![false; frames],
+                state: ScrubberState::Valid,
+                next_id: 0,
+                done: 0,
+                in_flight: Vec::new(),
+                stuck: Vec::new(),
+                submits: 0,
+                fail_submit: None,
+                fail_wait: false,
+            };
+            let mut handle = 1u32;
+            let (mut grants, mut scrubbed) = (0usize, 0usize);
+            for _ in 0..600 {
+                let live: Vec<Object> = table.objects.iter().flatten().copied().collect();
+                // rare failures; once Invalid the scrubber stays so
+                os.fail_submit = rng.next().is_multiple_of(97).then(|| ScrubFailure {
+                    status: super::status::TIMEOUT,
+                    may_write: rng.next().is_multiple_of(2),
+                });
+                os.fail_wait = rng.next().is_multiple_of(89);
+                match rng.next() % 6 {
+                    0..=2 => {
+                        let size = FRAME + rng.next() % 0x80_0000;
+                        let align = if rng.next().is_multiple_of(2) {
+                            FRAME
+                        } else {
+                            0x20_0000
+                        };
+                        let mut block = [0u8; memory::PARAMS];
+                        block[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+                        block[8..12].copy_from_slice(&0x1_c101u32.to_le_bytes());
+                        block[24..28].copy_from_slice(&0x1800_0000u32.to_le_bytes());
+                        block[64..72].copy_from_slice(&size.to_le_bytes());
+                        block[72..80].copy_from_slice(&align.to_le_bytes());
+                        table.scrub_reap(GPU, &mut os);
+                        let mut need = None;
+                        let granted =
+                            match table.video_alloc_need(GPU, &mut block, &region, &mut need) {
+                                Ok(granted) => granted,
+                                Err(super::status::NO_MEMORY) => {
+                                    let Some((pages, page)) = need else {
+                                        continue;
+                                    };
+                                    if !table.scrub_wait_for(GPU, pages, page, &mut os) {
+                                        continue;
+                                    }
+                                    match table.video_alloc(GPU, &mut block, &region) {
+                                        Ok(granted) => granted,
+                                        Err(_) => continue,
+                                    }
+                                }
+                                Err(_) => continue,
+                            };
+                        let new = Extent {
+                            base: granted.offset,
+                            last: granted.offset + granted.size - 1,
+                        };
+                        for object in &live {
+                            if let Some(held) = extent(object.backing) {
+                                assert!(
+                                    !overlaps(new, held),
+                                    "seed {seed}: {new:x?} over {object:x?}"
+                                );
+                            }
+                        }
+                        for &(id, range) in &os.in_flight {
+                            assert!(
+                                !overlaps(new, range),
+                                "seed {seed}: {new:x?} over memset {id} {range:x?} in flight"
+                            );
+                        }
+                        for &range in &os.stuck {
+                            assert!(
+                                !overlaps(new, range),
+                                "seed {seed}: {new:x?} over {range:x?}"
+                            );
+                        }
+                        assert!(table.reserve_slot());
+                        let video = Video {
+                            offset: granted.offset,
+                            size: granted.size,
+                            page: granted.page,
+                            pte_kind: granted.pte_kind,
+                        };
+                        handle += 1;
+                        let object = Object {
+                            client: 1,
+                            handle,
+                            gpu: GPU,
+                            size: granted.size,
+                            backing: Backing::Video {
+                                offset: granted.offset,
+                                bytes: granted.size,
+                                page: granted.page,
+                                pte_kind: granted.pte_kind,
+                            },
+                            p2p: 0,
+                            duped: false,
+                        };
+                        match table.zero_grant_dirty(&mut os, GPU, &video) {
+                            GrantZero::Zeroed => {
+                                let first = ((new.base - region.base) / FRAME) as usize;
+                                let n = (granted.size / FRAME) as usize;
+                                assert!(
+                                    os.zero[first..first + n].iter().all(|&z| z),
+                                    "seed {seed}: {new:x?} handed out with data in it"
+                                );
+                                table.insert(object).unwrap();
+                                // the client writes its data
+                                os.mark(new, false);
+                                grants += 1;
+                            }
+                            GrantZero::Kept(_) => assert!(table.keep_video(&object)),
+                            GrantZero::Refused(_) => {}
+                        }
+                    }
+                    3 if !live.is_empty() => {
+                        // a dup of a live client object
+                        let source = live[(rng.next() % live.len() as u64) as usize];
+                        if source.client != 0 {
+                            handle += 1;
+                            table
+                                .insert(Object {
+                                    client: 2,
+                                    handle,
+                                    duped: true,
+                                    ..source
+                                })
+                                .unwrap();
+                        }
+                    }
+                    4 if !live.is_empty() => {
+                        let victim = live[(rng.next() % live.len() as u64) as usize];
+                        if victim.client == 0 {
+                            continue;
+                        }
+                        let removed = table.remove(victim.client, victim.handle).unwrap();
+                        let last = !table.has_backing_ref(removed.gpu, removed.backing);
+                        let (valid, full) = (os.state == ScrubberState::Valid, table.scrub.full());
+                        let (failing, wait_failing) = (os.fail_submit.is_some(), os.fail_wait);
+                        let before = os.submits;
+                        table.release_backing(&removed, &mut os);
+                        let submitted = os.submits - before;
+                        assert!(submitted <= 1, "seed {seed}");
+                        if last && valid && !failing && !(full && wait_failing) {
+                            assert_eq!(submitted, 1, "seed {seed}: a last release is scrubbed");
+                            let (_, range) = *os.in_flight.last().unwrap();
+                            assert_eq!(Some(range), extent(removed.backing));
+                            scrubbed += 1;
+                        }
+                        if !last {
+                            assert_eq!(submitted, 0, "seed {seed}: an alias holds it");
+                        }
+                    }
+                    _ => {
+                        // the copy engine gets on with it
+                        let upto = os.done + rng.next() % 4;
+                        if upto <= os.next_id {
+                            os.complete(upto);
+                        }
+                    }
+                }
+                assert!(table.scrub.pending() <= SCRUB_ITEMS);
+                let (seen, submitted) = table.scrub.ids();
+                assert!(seen <= submitted && submitted <= os.next_id, "seed {seed}");
+                // pending items in submit order, ids growing (a kept failure, never completing, only last)
+                for i in 1..table.scrub.pending() {
+                    let (a, b) = (
+                        table.scrub.item(i - 1).unwrap(),
+                        table.scrub.item(i).unwrap(),
+                    );
+                    assert!(a.id < b.id, "seed {seed}: ids {} then {}", a.id, b.id);
+                }
+            }
+            assert!(grants > 20, "seed {seed}: only {grants} grants");
+            let _ = scrubbed;
         }
     }
 }

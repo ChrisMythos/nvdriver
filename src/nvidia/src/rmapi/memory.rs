@@ -646,7 +646,7 @@ pub fn video(
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Result<Video, NvStatus> {
     let mut params = Params::read(block);
-    let result = video_request(&mut params, region, None, Some(used));
+    let result = video_request(&mut params, region, None, Some(used), &mut None);
     if result.is_ok() {
         params.write(block);
     }
@@ -659,8 +659,22 @@ pub fn video_sorted(
     region: &VideoRegion,
     sorted_used: &[Extent],
 ) -> Result<Video, NvStatus> {
+    video_sorted_need(block, region, sorted_used, &mut None)
+}
+
+/// [`video_sorted`], also giving what the request asked the physical allocator for once it got that far:
+/// `(pageCount, pageSize)` as `_vidmemPmaAllocate` passes them to `pmaAllocatePages` (video_mem.c:274-277, 318: pages
+/// of the frame size, rounded up). `None` when the request was refused before the allocator. A NO_MEMORY with a need
+/// is the allocator's own, the one stock answers by waiting for its scrubber (`scrubCheckAndWaitForSize`,
+/// phys_mem_allocator.c:1057-1066) before its one retry.
+pub fn video_sorted_need(
+    block: &mut [u8],
+    region: &VideoRegion,
+    sorted_used: &[Extent],
+    need: &mut Option<(u64, u64)>,
+) -> Result<Video, NvStatus> {
     let mut params = Params::read(block);
-    let result = video_request(&mut params, region, Some(sorted_used), None);
+    let result = video_request(&mut params, region, Some(sorted_used), None, need);
     if result.is_ok() {
         params.write(block);
     }
@@ -672,6 +686,7 @@ fn video_request(
     region: &VideoRegion,
     sorted_used: Option<&[Extent]>,
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
+    need: &mut Option<(u64, u64)>,
 ) -> Result<Video, NvStatus> {
     validate(params)?;
     if params.location() != 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -757,6 +772,7 @@ fn video_request(
         return Err(status::NO_MEMORY);
     }
     let bytes = pages * frame_page;
+    *need = Some((pages, frame_page));
     let (first, last) = (first.max(region.base), last.min(region.last));
     let reverse = params.flags & FLAG_REVERSE != 0;
     let placed = if first > last {
@@ -1415,11 +1431,12 @@ pub trait OsMemory {
     fn vidmem_scrubber(&mut self, _gpu: u32) -> ScrubberState {
         ScrubberState::Off
     }
-    /// Submits a memset to 0 of `size` bytes of video memory at FB offset `base` (one scrub item:
-    /// `size` at most `scrub_channel::ITEM_MAX_BYTES`, the longest run `_scrubCombinePages` builds) to
-    /// the scrubber and returns its work id without waiting: `_scrubMemory` with ASYNC | PIPELINED
-    /// (mem_scrub.c:1047-1093) through `ceutilsMemset_IMPL` (ce_utils.c:650-773). Ids grow by one per
-    /// submit and complete in order. `pte_kind` is the kind the memory is mapped with, for the provider's
+    /// Submits a memset to 0 of `size` bytes of video memory at FB offset `base` (one scrub item: a run
+    /// of `_scrubCombinePages`, at most SCRUB_MAX_BYTES_PER_LINE for the runs a grant's zero cuts, or a
+    /// whole contiguous free, which stock frees as one page of its size, video_mem.c:394-398; the
+    /// memset's copy-engine blocks share its one payload, ce_utils.c:717-770) to the scrubber and returns
+    /// its work id without waiting: `_scrubMemory` with ASYNC | PIPELINED (mem_scrub.c:1047-1093) through
+    /// `ceutilsMemset_IMPL` (ce_utils.c:650-773). Ids grow by one per submit and complete in order. `pte_kind` is the kind the memory is mapped with, for the provider's
     /// notes only (scrub plan unknown H6): the copy engine writes it physically without compression
     /// (DISABLE_PLC), as stock's scrubber does, whatever the kind.
     ///
@@ -1481,8 +1498,8 @@ pub enum GrantZero {
 /// CPU path zeroed them as well: a late memset writes zeros over zeros.
 ///
 /// Stock zeroes on free and hands out frames its scrubber finished (PMA_ALLOCATE_RESULT_IS_ZERO,
-/// phys_mem_allocator.c:693); a synchronous memset at allocation is the layer's interim step until the
-/// scrub-on-free state machine (plan S12) uses the same scrubber.
+/// phys_mem_allocator.c:693). With the scrub-on-free list armed (plan S12) this zeroes only the parts of a
+/// grant that may hold someone else's data ([`Table::zero_grant_dirty`]); otherwise the whole grant.
 pub fn zero_grant(os: &mut dyn OsMemory, gpu: u32, grant: &Video) -> GrantZero {
     let runs = crate::gpu::ce_utils::scrub_runs(grant.offset, grant.size, grant.page);
     if let Some(runs) = runs
@@ -1502,6 +1519,23 @@ pub fn zero_grant(os: &mut dyn OsMemory, gpu: u32, grant: &Video) -> GrantZero {
     match os.zero_video(gpu, grant.offset, grant.size, grant.pte_kind) {
         status::OK => GrantZero::Zeroed,
         refused => GrantZero::Refused(refused),
+    }
+}
+
+/// The page size scrub runs of `bytes` of video memory are cut by: the allocation's PMA frame size (`page`, at least
+/// the 64 KiB frame; `pmaFreePages`' `size`, phys_mem_allocator.c:1385-1391, which `scrubSubmitPages` hands to
+/// `_scrubCombinePages`, mem_scrub.c:438-444) when `bytes` is whole frames of it, else 64 KiB or 4 KiB; 0 when `bytes`
+/// is not whole 4 KiB pages (no runs: the caller takes another path).
+fn scrub_page(bytes: u64, page: u64) -> u64 {
+    let frame = page.max(FRAME);
+    if bytes.is_multiple_of(frame) {
+        frame
+    } else if bytes.is_multiple_of(FRAME) {
+        FRAME
+    } else if bytes.is_multiple_of(PAGE_4K) {
+        PAGE_4K
+    } else {
+        0
     }
 }
 
@@ -1661,6 +1695,365 @@ pub struct Mapping {
 pub const OBJECTS: usize = 2560;
 pub const MAPPINGS: usize = 3072;
 
+/// `MAX_SCRUB_ITEMS` (mem_scrub.h:56): the scrub list's slots, the most scrub items outstanding at once.
+pub const SCRUB_ITEMS: usize = crate::gpu::ce_utils::MAX_SCRUB_ITEMS as usize;
+/// Slots of the dirty set ([`ScrubList`]): extents of free video memory whose content may still belong to someone else.
+/// Not stock (stock has no such set; scrub plan S12(b)): a set that runs full merges its two nearest extents, which only
+/// widens what the next grants zero.
+pub const DIRTY_SLOTS: usize = 256;
+/// The id of a scrub item whose memset failed after a kick of it may have reached the GPU (`ScrubFailure::may_write`):
+/// no progress ever reaches it, so its frames stay out of the allocator for the session (scrub plan S9 review: a late
+/// memset must not clear a later owner's data).
+pub const SCRUB_ID_NEVER: u64 = u64::MAX;
+
+/// One pending scrub item (`SCRUB_NODE`, mem_scrub.h:61-68): freed video memory the copy engine was asked to zero,
+/// and the work id whose completion says it did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrubNode {
+    pub base: u64,
+    pub size: u64,
+    pub id: u64,
+}
+
+impl ScrubNode {
+    /// The item's frames; `size` is never 0 (the free path submits no empty run).
+    pub const fn extent(&self) -> Extent {
+        Extent {
+            base: self.base,
+            last: self.base.wrapping_add(self.size.wrapping_sub(1)),
+        }
+    }
+}
+
+const fn overlaps(a: Extent, b: Extent) -> bool {
+    a.base <= b.last && b.base <= a.last
+}
+
+/// Whether `b` overlaps `a` or starts or ends right next to it.
+const fn touches(a: Extent, b: Extent) -> bool {
+    overlaps(a, b)
+        || (a.last != u64::MAX && a.last + 1 == b.base)
+        || (b.last != u64::MAX && b.last + 1 == a.base)
+}
+
+const fn union(a: Extent, b: Extent) -> Extent {
+    Extent {
+        base: if a.base < b.base { a.base } else { b.base },
+        last: if a.last > b.last { a.last } else { b.last },
+    }
+}
+
+/// The R620 session's scrub-on-free state (VRAM scrub plan S12): stock PMA's scrubber list (`OBJMEMSCRUB`'s
+/// `pScrubList` ring, `lastSeenIdByClient`, `lastSubmittedWorkId`, `scrubListSize`, mem_scrub.h:78-90) for the frames
+/// a free handed to the copy engine, and a dirty set of free frames that may still hold someone else's data.
+///
+/// - Pending items: a FIFO of at most [`SCRUB_ITEMS`]. Stock places item `id` at slot `(id - 1) % MAX_SCRUB_ITEMS`
+///   (`_scrubAddWorkToList`, mem_scrub.c:964-997) because only scrub items run on its scrubber's channel and their ids
+///   are consecutive; here the synchronous memsets of a grant's dirty part share the channel ([`zero_grant`]), so the
+///   list's ids may skip some. Slots are taken in submit order instead and each item keeps its id; retiring is
+///   unchanged: oldest first, while its id has completed (`_scrubCheckLocked` / `_scrubCopyListItems`,
+///   mem_scrub.c:323-372, 662-718). Their frames are never granted while pending (`ATTRIB_SCRUBBING`, regmap.c:1256-1278)
+///   and the statistics count them free (regmap.c:767, 895-911).
+/// - The dirty set: free extents whose content may belong to someone else: everything at the session's start, frames
+///   freed while the scrubber is not Valid (stock allows that free unscrubbed, phys_mem_allocator.c:1436-1443), the
+///   orphaned channel memory `Table::drop_video_orphan` lets go. A grant zeroes its part of the set first. Not stock:
+///   stock refuses every allocation once its scrubber is invalid (phys_mem_allocator.c:777-788); the set keeps Stage 1's
+///   zero on allocation for exactly the frames that need it.
+///
+/// Armed by the R620 `video_memory` for the session's region the first time the scrubber is not Off, so with
+/// `r620_scrub_ce` 0 or 1 (and on every other GPU) it stays empty and nothing changes. [`Self::reset`] ends it with the
+/// session.
+pub struct ScrubList<A: RmAlloc = DefaultAlloc> {
+    gpu: u32,
+    /// The session's client region (`GpuFacts::video`) it was armed for; `None`: not armed.
+    region: Option<Extent>,
+    /// Pending items: slot `(head + i) % SCRUB_ITEMS` holds the `i`-th oldest, for `i < count`.
+    ring: DynVec<ScrubNode, A>,
+    head: usize,
+    count: usize,
+    /// `lastSeenIdByClient`: the progress the list last retired up to.
+    last_seen: u64,
+    /// `lastSubmittedWorkId`: the id of the newest item submitted.
+    last_submitted: u64,
+    /// The dirty set: `dirty[..dirty_len]`, unordered, not overlapping.
+    dirty: DynVec<Extent, A>,
+    dirty_len: usize,
+}
+
+impl<A: RmAlloc> Default for ScrubList<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<A: RmAlloc> ScrubList<A> {
+    pub const fn new() -> Self {
+        Self {
+            gpu: 0,
+            region: None,
+            ring: DynVec::new(),
+            head: 0,
+            count: 0,
+            last_seen: 0,
+            last_submitted: 0,
+            dirty: DynVec::new(),
+            dirty_len: 0,
+        }
+    }
+
+    /// The region the list is armed for on `gpu`.
+    pub fn armed(&self, gpu: u32) -> Option<Extent> {
+        self.region.filter(|_| self.gpu == gpu)
+    }
+
+    /// Arms the list for `gpu`'s client region: the whole region becomes dirty (the session's start: nothing is known to
+    /// be zero; scrub plan unknown H18), pending items stay. Nothing changes when it is armed for this region already.
+    /// False, leaving it unarmed, when another GPU's items are still pending or its storage cannot be had (the caller
+    /// then zeroes every grant whole, as before).
+    pub fn arm(&mut self, gpu: u32, region: Extent) -> bool {
+        if region.base > region.last {
+            return false;
+        }
+        if self.armed(gpu) == Some(region) {
+            return true;
+        }
+        if self.count != 0 && self.gpu != gpu {
+            return false;
+        }
+        if self.gpu != gpu {
+            (self.head, self.last_seen, self.last_submitted) = (0, 0, 0);
+        }
+        while self.ring.len() < SCRUB_ITEMS {
+            if !self.ring.try_push(ScrubNode::default()) {
+                return false;
+            }
+        }
+        while self.dirty.len() < DIRTY_SLOTS {
+            if !self.dirty.try_push(Extent { base: 0, last: 0 }) {
+                return false;
+            }
+        }
+        self.gpu = gpu;
+        self.region = Some(region);
+        self.dirty_all();
+        true
+    }
+
+    /// The session ended (`scrubberDestruct`, mem_scrub.c:247-320, which leaves no item pending): the list forgets its
+    /// region, its items and its dirty set. The ids restart with the next session's scrubber. Its storage stays.
+    pub fn reset(&mut self, gpu: u32) {
+        if self.region.is_some() && self.gpu != gpu {
+            return;
+        }
+        self.region = None;
+        (self.head, self.count) = (0, 0);
+        (self.last_seen, self.last_submitted) = (0, 0);
+        self.dirty_len = 0;
+    }
+
+    /// Items pending (`scrubListSize`).
+    pub fn pending(&self) -> usize {
+        self.count
+    }
+
+    /// `_scrubGetFreeEntries` (mem_scrub.c:780-786) is 0.
+    pub fn full(&self) -> bool {
+        self.count >= SCRUB_ITEMS
+    }
+
+    /// `lastSeenIdByClient` and `lastSubmittedWorkId`.
+    pub fn ids(&self) -> (u64, u64) {
+        (self.last_seen, self.last_submitted)
+    }
+
+    /// The `i`-th oldest pending item.
+    pub fn item(&self, i: usize) -> Option<ScrubNode> {
+        if i >= self.count {
+            return None;
+        }
+        self.ring.get((self.head + i) % SCRUB_ITEMS).copied()
+    }
+
+    /// The oldest pending item's id.
+    pub fn oldest(&self) -> Option<u64> {
+        self.item(0).map(|item| item.id)
+    }
+
+    /// `_scrubAddWorkToList` (mem_scrub.c:964-997): a submitted item, at the end. False when the list is full or has no
+    /// storage (the caller waits for the oldest first, `_scrubCheckAndSubmit`, mem_scrub.c:720-777).
+    pub fn push(&mut self, base: u64, size: u64, id: u64) -> bool {
+        if self.full() || size == 0 {
+            return false;
+        }
+        let slot = (self.head + self.count) % SCRUB_ITEMS;
+        let Some(node) = self.ring.get_mut(slot) else {
+            return false;
+        };
+        *node = ScrubNode { base, size, id };
+        self.count += 1;
+        if id != SCRUB_ID_NEVER {
+            self.last_submitted = id;
+        }
+        true
+    }
+
+    /// `_scrubCheckLocked` (mem_scrub.c:323-372) with the scrubber's progress `completed`: the items whose id has
+    /// completed leave the list, oldest first (their frames can be granted again). Returns how many left.
+    pub fn retire(&mut self, completed: u64) -> usize {
+        let mut retired = 0;
+        while let Some(oldest) = self.oldest() {
+            if oldest > completed {
+                break;
+            }
+            self.head = (self.head + 1) % SCRUB_ITEMS;
+            self.count -= 1;
+            retired += 1;
+        }
+        let seen = completed.min(self.last_submitted);
+        if seen > self.last_seen {
+            self.last_seen = seen;
+        }
+        retired
+    }
+
+    /// `scrubCheckAndWaitForSize` (mem_scrub.c:593-660) for an allocation of `pages` pages of `page` bytes that ran out
+    /// of memory: the id to wait for (`ce_utils::target_for`). `None`: nothing pending (stock's NO_MEMORY).
+    pub fn target_for(&self, pages: u64, page: u64) -> Option<u64> {
+        let items = (0..self.count).filter_map(|i| self.item(i).map(|item| (item.id, item.size)));
+        crate::gpu::ce_utils::target_for(items, pages, page)
+    }
+
+    /// The frames of the pending items, oldest first.
+    pub fn pending_extents(&self) -> impl Iterator<Item = Extent> + '_ {
+        (0..self.count).filter_map(|i| self.item(i).map(|item| item.extent()))
+    }
+
+    /// The dirty set's extents, unordered.
+    pub fn dirty(&self) -> &[Extent] {
+        let n = self.dirty_len.min(self.dirty.len());
+        &self.dirty.as_slice()[..n]
+    }
+
+    /// Everything in the region is dirty again.
+    pub fn dirty_all(&mut self) {
+        let Some(region) = self.region else {
+            return;
+        };
+        if let Some(slot) = self.dirty.get_mut(0) {
+            *slot = region;
+            self.dirty_len = 1;
+        }
+    }
+
+    fn dirty_remove(&mut self, i: usize) {
+        let last = self.dirty_len - 1;
+        let moved = self.dirty[last];
+        self.dirty[i] = moved;
+        self.dirty_len = last;
+    }
+
+    /// `extent` may hold someone else's data: added to the dirty set, merged with every extent it touches. A full set
+    /// absorbs it into its nearest extent instead (the frames between them become dirty too: more is zeroed later,
+    /// never less).
+    pub fn dirty_add(&mut self, extent: Extent) {
+        if self.region.is_none() || extent.base > extent.last {
+            return;
+        }
+        let mut extent = extent;
+        loop {
+            let mut i = 0;
+            while i < self.dirty_len {
+                let d = self.dirty[i];
+                if touches(d, extent) {
+                    extent = union(d, extent);
+                    self.dirty_remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            if self.dirty_len < self.dirty.len() {
+                self.dirty[self.dirty_len] = extent;
+                self.dirty_len += 1;
+                return;
+            }
+            if self.dirty_len == 0 {
+                // no storage (an armed list always has it)
+                return;
+            }
+            // full: the nearest extent takes it (and the gap between them); merging again may join more
+            let gap = |d: Extent| {
+                if d.last < extent.base {
+                    extent.base - d.last
+                } else {
+                    d.base.saturating_sub(extent.last)
+                }
+            };
+            let mut nearest = 0;
+            for i in 1..self.dirty_len {
+                if gap(self.dirty[i]) < gap(self.dirty[nearest]) {
+                    nearest = i;
+                }
+            }
+            extent = union(self.dirty[nearest], extent);
+            self.dirty_remove(nearest);
+        }
+    }
+
+    /// The part of `grant` that is dirty, one piece at a time: the first piece from dirty slot `from` on, with the slot
+    /// to continue from.
+    pub fn dirty_piece(&self, grant: Extent, from: usize) -> Option<(usize, Extent)> {
+        let dirty = self.dirty();
+        (from..dirty.len()).find_map(|i| {
+            let d = dirty[i];
+            overlaps(d, grant).then(|| {
+                (
+                    i + 1,
+                    Extent {
+                        base: d.base.max(grant.base),
+                        last: d.last.min(grant.last),
+                    },
+                )
+            })
+        })
+    }
+
+    /// `grant` was zeroed: it leaves the dirty set. Where taking it out would split an extent and the set has no room
+    /// for the second half, that extent stays whole (dirty frames that are zero only cost a zero more).
+    pub fn dirty_take(&mut self, grant: Extent) {
+        let mut i = 0;
+        while i < self.dirty_len {
+            let d = self.dirty[i];
+            if !overlaps(d, grant) {
+                i += 1;
+                continue;
+            }
+            let left = (d.base < grant.base).then(|| Extent {
+                base: d.base,
+                last: grant.base - 1,
+            });
+            let right = (d.last > grant.last).then(|| Extent {
+                base: grant.last + 1,
+                last: d.last,
+            });
+            match (left, right) {
+                (Some(left), Some(right)) => {
+                    if self.dirty_len < self.dirty.len() {
+                        self.dirty[i] = left;
+                        self.dirty[self.dirty_len] = right;
+                        self.dirty_len += 1;
+                    }
+                }
+                (Some(part), None) | (None, Some(part)) => self.dirty[i] = part,
+                (None, None) => {
+                    self.dirty_remove(i);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
 /// The memory objects and CPU mappings of a node.
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
@@ -1674,6 +2067,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// 580-592), so the frames stay allocated while the GPU can still reach them.
     uvm_pins: Slab<(Object, u32), 0, A>,
     scratch: DynVec<Extent, A>,
+    /// The R620 session's scrub-on-free list and dirty set (scrub plan S12; empty and unarmed unless the GPU's
+    /// copy-engine scrubber is in use).
+    pub scrub: ScrubList<A>,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -1716,6 +2112,7 @@ impl<A: RmAlloc> Table<A> {
             export_pins: Slab::new(),
             uvm_pins: Slab::new(),
             scratch: DynVec::new(),
+            scrub: ScrubList::new(),
         }
     }
 
@@ -1855,15 +2252,37 @@ impl<A: RmAlloc> Table<A> {
         Ok(self.scratch.as_slice())
     }
     /// Allocates a video-memory extent in O(N log N) using `self.scratch`. Frames held by an object, pinned by an
-    /// export slot or pinned by a UVM external mapping are never handed out ([`Self::collect_video_extents`]).
+    /// export slot or pinned by a UVM external mapping are never handed out ([`Self::collect_video_extents`]), nor
+    /// frames the copy engine is still to zero (the pending items of [`ScrubList`]: stock never allocates a frame with
+    /// `ATTRIB_SCRUBBING`, regmap.c:1256-1278).
     pub fn video_alloc(
         &mut self,
         gpu: u32,
         block: &mut [u8],
         region: &VideoRegion,
     ) -> Result<Video, NvStatus> {
+        self.video_alloc_need(gpu, block, region, &mut None)
+    }
+    /// [`Self::video_alloc`], also giving the allocator's request (`video_sorted_need`) for the wait on NO_MEMORY.
+    pub fn video_alloc_need(
+        &mut self,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+        need: &mut Option<(u64, u64)>,
+    ) -> Result<Video, NvStatus> {
         self.collect_video_extents(gpu)?;
-        video_sorted(block, region, self.scratch.as_slice())
+        if self.scrub.armed(gpu).is_some() && self.scrub.pending() != 0 {
+            for i in 0..self.scrub.pending() {
+                if let Some(item) = self.scrub.item(i)
+                    && !self.scratch.try_push(item.extent())
+                {
+                    return Err(status::INSUFFICIENT_RESOURCES);
+                }
+            }
+            sort_extents_by_base(self.scratch.as_mut_slice());
+        }
+        video_sorted_need(block, region, self.scratch.as_slice(), need)
     }
     /// Allocates a virtual-memory extent in O(N log N) using `self.scratch`.
     pub fn virtual_alloc(
@@ -1975,7 +2394,275 @@ impl<A: RmAlloc> Table<A> {
             return self.keep_video(object);
         }
         release(object, os);
+        if let Backing::Video {
+            offset,
+            bytes,
+            pte_kind,
+            ..
+        } = object.backing
+        {
+            self.scrub_free(object.gpu, offset, bytes, pte_kind, os);
+        }
         false
+    }
+    /// `pmaFreePages` with scrub-on-free (phys_mem_allocator.c:1385-1541) for video memory its last reference gave back
+    /// ([`Self::release_backing`]), while the list is armed for the GPU and the frames lie in its region (scrub plan
+    /// S12(c); never rows of another heap, such as video memory GSP-RM allocated for a forwarded `0x40`):
+    /// - scrubber Valid: the progress is reaped first (`_pmaCheckScrubbedPages`, :1426-1437), then the extent is
+    ///   submitted without waiting and becomes a pending item (`scrubSubmitPages`, mem_scrub.c:404-517). Every grant is
+    ///   contiguous, and stock frees a contiguous allocation as one page of its whole size (`pmaFreePages(pageArray, 1,
+    ///   allocSize)`, video_mem.c:394-398), so `_scrubCombinePages` (mem_scrub.c:1096-1132) makes one item of the whole
+    ///   extent (`ce_utils::scrub_runs` with that page), whose memset `ceutilsMemset` splits into copy-engine blocks of
+    ///   one payload (ce_utils.c:717-770). A full list first waits for its oldest item (`_scrubCheckAndSubmit` /
+    ///   `_scrubWaitAndSave`, mem_scrub.c:720-777, 859-906). A failed submit or wait invalidates the scrubber
+    ///   (phys_mem_allocator.c:1536-1538) and the extent becomes dirty, unless the copy engine may still write it: then
+    ///   it stays pending for good ([`SCRUB_ID_NEVER`], S9 review);
+    /// - scrubber Invalid: the free is allowed unscrubbed (phys_mem_allocator.c:1438-1443), the extent becomes dirty and
+    ///   the grant that next takes it zeroes it;
+    /// - scrubber Off while the list is armed (it went away): the whole region is dirty again.
+    ///
+    /// Unarmed lists (every GPU while `r620_scrub_ce` is 0 or 1, GV100 and the others) change nothing.
+    fn scrub_free(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        bytes: u64,
+        pte_kind: u8,
+        os: &mut dyn OsMemory,
+    ) {
+        let Some(region) = self.scrub.armed(gpu) else {
+            return;
+        };
+        let Some(last) = bytes.checked_sub(1).and_then(|n| offset.checked_add(n)) else {
+            return;
+        };
+        let freed = Extent { base: offset, last };
+        if freed.base < region.base || freed.last > region.last {
+            return;
+        }
+        match os.vidmem_scrubber(gpu) {
+            ScrubberState::Valid => {}
+            ScrubberState::Invalid => {
+                self.scrub.dirty_add(freed);
+                return;
+            }
+            ScrubberState::Off => {
+                self.scrub.dirty_all();
+                return;
+            }
+        }
+        self.scrub_reap(gpu, os);
+        let Some(runs) = crate::gpu::ce_utils::scrub_runs(offset, bytes, bytes) else {
+            self.scrub.dirty_add(freed);
+            return;
+        };
+        for (base, size) in runs {
+            let run = Extent {
+                base,
+                last: base + (size - 1),
+            };
+            if self.scrub.full() {
+                if let Some(Ok(done)) = self
+                    .scrub
+                    .oldest()
+                    .map(|oldest| os.vidmem_scrub_wait(gpu, oldest))
+                {
+                    self.scrub.retire(done);
+                }
+                if self.scrub.full() {
+                    os.vidmem_scrub_invalidate(gpu);
+                    self.scrub.dirty_add(run);
+                    continue;
+                }
+            }
+            if os.vidmem_scrubber(gpu) != ScrubberState::Valid {
+                // an earlier run of this free failed
+                self.scrub.dirty_add(run);
+                continue;
+            }
+            match os.vidmem_scrub_submit(gpu, base, size, pte_kind) {
+                Ok(id) => {
+                    // room was made above
+                    let pushed = self.scrub.push(base, size, id);
+                    debug_assert!(pushed, "a submitted item always has a slot");
+                }
+                Err(failure) => {
+                    os.vidmem_scrub_invalidate(gpu);
+                    if failure.may_write {
+                        self.scrub.push(base, size, SCRUB_ID_NEVER);
+                    } else {
+                        self.scrub.dirty_add(run);
+                    }
+                }
+            }
+        }
+    }
+    /// Arms the scrub-on-free list for `gpu`'s client region ([`ScrubList::arm`]); false when it cannot be.
+    pub fn scrub_arm(&mut self, gpu: u32, region: &VideoRegion) -> bool {
+        self.scrub.arm(
+            gpu,
+            Extent {
+                base: region.base,
+                last: region.last,
+            },
+        )
+    }
+    /// `_pmaCheckScrubbedPages` (phys_mem_allocator.c:806-810, 1426-1437): the pending items the scrubber has completed
+    /// leave the list. Returns how many did.
+    pub fn scrub_reap(&mut self, gpu: u32, os: &mut dyn OsMemory) -> usize {
+        if self.scrub.armed(gpu).is_none() || self.scrub.pending() == 0 {
+            return 0;
+        }
+        let done = os.vidmem_scrub_progress(gpu);
+        self.scrub.retire(done)
+    }
+    /// `pmaAllocatePages` ran out of memory with scrub-on-free (phys_mem_allocator.c:1057-1112): with the scrubber
+    /// Valid, waits for the pending items an allocation of `pages` pages of `page` bytes needs
+    /// (`scrubCheckAndWaitForSize`, mem_scrub.c:593-660, one `GPU_TIMEOUT_DEFAULT`) and retires what completed. Whether
+    /// the allocation is retried (once, as stock's `tryAlloc`): only when items were pending, since nothing else can
+    /// have changed. A wait that fails is not fatal here, as in stock (the provider's own state records a timeout).
+    pub fn scrub_wait_for(
+        &mut self,
+        gpu: u32,
+        pages: u64,
+        page: u64,
+        os: &mut dyn OsMemory,
+    ) -> bool {
+        if self.scrub.armed(gpu).is_none() || self.scrub.pending() == 0 {
+            return false;
+        }
+        if os.vidmem_scrubber(gpu) == ScrubberState::Valid
+            && let Some(target) = self
+                .scrub
+                .target_for(pages, page)
+                .filter(|&id| id != SCRUB_ID_NEVER)
+            && let Ok(done) = os.vidmem_scrub_wait(gpu, target)
+        {
+            self.scrub.retire(done);
+        }
+        self.scrub_reap(gpu, os);
+        true
+    }
+    /// The session of `gpu` ended (`scrubberDestruct`, mem_scrub.c:247-320): its list forgets everything
+    /// ([`ScrubList::reset`]).
+    pub fn scrub_session_end(&mut self, gpu: u32) {
+        self.scrub.reset(gpu);
+    }
+    /// Zeroes what of a client grant may hold someone else's data (scrub plan S12(f) 4). While the list is armed for
+    /// `gpu`: each piece of the grant the dirty set holds ([`zero_grant`] of the piece: a synchronous copy-engine memset
+    /// while the scrubber is Valid, else the CPU path), then the grant leaves the set; frames the copy engine scrubbed on
+    /// free are not zeroed again, as stock hands out the frames its scrubber finished (PMA_ALLOCATE_RESULT_IS_ZERO,
+    /// phys_mem_allocator.c:686-693). Unarmed: the whole grant ([`zero_grant`], S11). A piece that is refused refuses the
+    /// grant (the set unchanged); a piece the copy engine may still write keeps the whole grant ([`GrantZero::Kept`]),
+    /// the rest of its dirty part zeroed by the CPU path first, so the kept frames hold nothing of a previous owner.
+    pub fn zero_grant_dirty(
+        &mut self,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        grant: &Video,
+    ) -> GrantZero {
+        let whole = grant
+            .size
+            .checked_sub(1)
+            .and_then(|n| grant.offset.checked_add(n))
+            .map(|last| Extent {
+                base: grant.offset,
+                last,
+            });
+        let (Some(_), Some(whole)) = (self.scrub.armed(gpu), whole) else {
+            return zero_grant(os, gpu, grant);
+        };
+        let mut from = 0;
+        while let Some((next, piece)) = self.scrub.dirty_piece(whole, from) {
+            from = next;
+            let size = piece.last - piece.base + 1;
+            let part = Video {
+                offset: piece.base,
+                size,
+                page: scrub_page(size, grant.page),
+                pte_kind: grant.pte_kind,
+            };
+            match zero_grant(os, gpu, &part) {
+                GrantZero::Zeroed => {}
+                GrantZero::Refused(refused) => return GrantZero::Refused(refused),
+                GrantZero::Kept(refused) => {
+                    while let Some((next, rest)) = self.scrub.dirty_piece(whole, from) {
+                        from = next;
+                        let _ = os.zero_video(
+                            gpu,
+                            rest.base,
+                            rest.last - rest.base + 1,
+                            grant.pte_kind,
+                        );
+                    }
+                    return GrantZero::Kept(refused);
+                }
+            }
+        }
+        self.scrub.dirty_take(whole);
+        GrantZero::Zeroed
+    }
+    /// What the R620 teardown sweep leaves alone (`gpu::gsp_client::sweep_run`), sorted by base, possibly overlapping,
+    /// after retiring the items `completed` covers. Unarmed: the video extents rows and pins still hold
+    /// ([`Self::video_extents`], Stage 1's sweep). Armed (scrub plan S12(i)): those, and every frame neither dirty nor
+    /// pending, which the copy engine scrubbed on free; what is left to sweep is the dirty set and the pending items
+    /// (frames whose scrub was not seen to complete). Whether the list was armed, and the extents (valid until the next
+    /// call that uses `self.scratch`).
+    pub fn sweep_skip(&mut self, gpu: u32, completed: u64) -> Result<(bool, &[Extent]), NvStatus> {
+        self.collect_video_extents(gpu)?;
+        if self.scrub.armed(gpu).is_none() {
+            return Ok((false, self.scratch.as_slice()));
+        }
+        self.scrub.retire(completed);
+        let live = self.scratch.len();
+        for &dirty in self.scrub.dirty() {
+            if !self.scratch.try_push(dirty) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        for i in 0..self.scrub.pending() {
+            if let Some(item) = self.scrub.item(i)
+                && !self.scratch.try_push(item.extent())
+            {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        let n = self.scratch.len();
+        sort_extents_by_base(&mut self.scratch.as_mut_slice()[live..]);
+        // the gaps of (dirty | pending), written over it from `live` on: one gap at most per extent read, so the write
+        // index never passes the read index
+        let mut w = live;
+        let mut cursor = 0u64;
+        let mut open = true;
+        for i in live..n {
+            let e = self.scratch[i];
+            if e.base > cursor {
+                self.scratch[w] = Extent {
+                    base: cursor,
+                    last: e.base - 1,
+                };
+                w += 1;
+            }
+            if e.last == u64::MAX {
+                open = false;
+                break;
+            }
+            cursor = cursor.max(e.last + 1);
+        }
+        if open {
+            let gap = Extent {
+                base: cursor,
+                last: u64::MAX,
+            };
+            if w < n {
+                self.scratch[w] = gap;
+            } else if !self.scratch.try_push(gap) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+            w += 1;
+        }
+        sort_extents_by_base(&mut self.scratch.as_mut_slice()[..w]);
+        Ok((true, &self.scratch.as_slice()[..w]))
     }
     /// Keeps the video memory of `object` allocated for good: a row no client owns (client 0, handle 0, duped, as
     /// `gsp_route::keep_channel_video` keeps a channel's memory), or, when the table has no room for that row, an
@@ -1990,18 +2677,36 @@ impl<A: RmAlloc> Table<A> {
         };
         self.insert(kept).is_ok() || self.pin_export(object.gpu, object.backing)
     }
-    /// Forgets the video memory range at `offset` that no object holds any more (the
-    /// frames a channel kept for its USERD after their object was freed). Stage 1 of the VRAM scrub leaves this as it
-    /// is: the R620 path zeroes frames when they are next granted; a scrub-on-free (Stage 2) makes this return the
-    /// extents it removed so they can be scrubbed.
+    /// Forgets the video memory range at `offset` that no object holds any more (the frames a channel kept for its
+    /// USERD after their object was freed). With the scrub-on-free list armed for `gpu` (scrub plan S12(d)) the frames
+    /// it removes become dirty: zeroed by the grant that next takes them, never scrubbed by the copy engine here, since a
+    /// row no client owns may back the USERD of a channel GSP-RM did not free (`gsp_route::keep_channel_video`).
+    /// Unarmed (Stage 1): they are simply free; the R620 path zeroes every grant.
     pub fn drop_video_orphan(&mut self, gpu: u32, offset: u64) {
+        let region = self.scrub.armed(gpu);
         for slot in self.objects.iter_mut() {
-            if slot.is_some_and(|object| {
-                object.gpu == gpu
-                    && object.handle == 0
-                    && matches!(object.backing, Backing::Video { offset: base, .. } if base == offset)
-            }) {
-                *slot = None;
+            let Some(object) = *slot else {
+                continue;
+            };
+            let Backing::Video {
+                offset: base,
+                bytes,
+                ..
+            } = object.backing
+            else {
+                continue;
+            };
+            if object.gpu != gpu || object.handle != 0 || base != offset {
+                continue;
+            }
+            *slot = None;
+            if let (Some(region), Some(last)) = (
+                region,
+                bytes.checked_sub(1).and_then(|n| base.checked_add(n)),
+            ) && base >= region.base
+                && last <= region.last
+            {
+                self.scrub.dirty_add(Extent { base, last });
             }
         }
     }
