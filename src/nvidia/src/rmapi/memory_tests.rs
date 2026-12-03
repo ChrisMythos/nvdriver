@@ -1115,6 +1115,36 @@ fn zero_grant_keeps_frames_a_memset_may_still_write() {
     );
 }
 
+/// `reserve_slot` leaves a free slot in the object table without filling it, and the row `keep_video` adds next
+/// takes it without growing the table (S11 review: the R620 `video_memory` reserves it before a copy-engine memset
+/// is submitted, so frames the memset may still write are always kept). A second reserve keeps the same free slot.
+#[test]
+fn reserved_slot_takes_the_kept_row_without_growth() {
+    let mut table: Table = Table::new();
+    let a = grant(&mut table, GPU, 1, 10);
+    let full = table.objects.len();
+    assert_eq!(table.objects.count(), full, "no free slot yet");
+    assert!(table.reserve_slot());
+    let reserved = table.objects.len();
+    assert_eq!(reserved, full + 1);
+    assert_eq!(table.objects.count(), full, "the reserved slot stays empty");
+    assert!(table.reserve_slot());
+    assert_eq!(table.objects.len(), reserved, "a free slot is reused");
+    let b = grant(&mut table, GPU, 1, 11);
+    let removed = table.remove(1, 11).unwrap();
+    assert_eq!(removed, b);
+    assert!(table.reserve_slot());
+    let before = table.objects.len();
+    assert!(table.keep_video(&removed));
+    assert_eq!(
+        table.objects.len(),
+        before,
+        "the kept row took the free slot"
+    );
+    assert!(table.find(0, 0).is_some());
+    assert_eq!(table.find(1, 10), Some(a));
+}
+
 /// `keep_video` holds the frames for good as a row no client owns, so `video_alloc` never hands them out again.
 #[test]
 fn kept_video_is_never_granted_again() {

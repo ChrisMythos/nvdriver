@@ -4552,6 +4552,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         // nothing was recorded, so the frames simply stay free. Frames a memset may still write are
         // kept for the session instead, as a row no client owns, so no later owner's data meets it.
         if r620 {
+            // Only a Valid copy-engine scrubber can leave frames that must be kept (`GrantZero::Kept`): the row that
+            // keeps them takes a slot reserved here, before anything is submitted, so keeping them never depends on
+            // an allocation (the table grows on demand; `has_room` above is always true for it). A table that cannot
+            // grow refuses the grant before any memset, its frames still free. Nothing is reserved otherwise, so
+            // `r620_scrub_ce` 0 and 1 take exactly the Stage 1 path.
+            if self.os.vidmem_scrubber(device.gpu_id) == memory::ScrubberState::Valid
+                && !self.classes.memory.reserve_slot()
+            {
+                return status::INSUFFICIENT_RESOURCES;
+            }
             match memory::zero_grant(self.os, device.gpu_id, &granted) {
                 memory::GrantZero::Zeroed => {}
                 memory::GrantZero::Refused(refused) => return refused,
@@ -4570,7 +4580,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         p2p: 0,
                         duped: false,
                     };
-                    self.classes.memory.keep_video(&kept);
+                    // the slot reserved above: nothing was inserted into the table since, so the row goes in
+                    let kept = self.classes.memory.keep_video(&kept);
+                    debug_assert!(kept, "frames a memset may still write must be kept");
                     return refused;
                 }
             }

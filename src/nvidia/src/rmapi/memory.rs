@@ -1899,6 +1899,13 @@ impl<A: RmAlloc> Table<A> {
     pub fn has_room(&self) -> bool {
         self.objects.has_room()
     }
+    /// Makes sure the object table has a free slot, growing it now if it has none, without filling it: the next
+    /// [`Self::insert`] (the row of [`Self::keep_video`] among them) then needs no allocation. [`Self::has_room`]
+    /// cannot promise that: the table has no cap, so it is always true, and an insert grows the table on demand, which
+    /// can fail. Whether a slot is free.
+    pub fn reserve_slot(&mut self) -> bool {
+        self.objects.alloc_slot().is_some()
+    }
     pub fn remove(&mut self, client: u32, handle: u32) -> Option<Object> {
         self.objects
             .iter_mut()
