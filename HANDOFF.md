@@ -121,6 +121,10 @@ runs `CYCLE_DONE clean`, stock reloaded and its tests passed):**
   CPU-bound) read 5.41 and 4.96 us vs stock 4.24/4.36 while parallel rustc builds loaded the CPU (load average 6);
   `launch_sync_us` and the blocking launch+sync were unchanged. To be re-measured on an idle machine.
 
+- Default switched to `uvm_r620_kchan=2` on 2026-12-03 (runs 046/047 clean; the idle-machine A/B runs 049/050 showed
+  the `launch_us` reading in 046/047 was the first bench run of a session warming up: second runs 4.11 us (=0) and
+  4.12 us (=1) against stock 4.13-4.25 us). 0 keeps the runtime worker's invalidates.
+
 **S2 step A (branch `managed-s2` from `night2-int` 2e960b9; offline only, nothing of it has run on hardware; no new
 module parameter, no behaviour change intended):**
 - A1, shared kernel CE channel constructor: `nv_rs_core::gpu::kchan` (pure: handles, RPC order, encoders, `Build` /

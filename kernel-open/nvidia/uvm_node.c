@@ -90,14 +90,14 @@ MODULE_PARM_DESC(uvm_managed_sys2m,
                  "uvm_managed=1: 2 MiB sysmem PTEs for full 2 MiB-aligned chunks (1, default) or 4 KiB only (0)");
 
 /* The R620 UVM kernel copy-engine channel (managed plan S2, src/nvidia/kernel/ga10x_uvmch.rs), read by Rust through
- * nv_rs_uvm_r620_kchan(): 0 (default) never builds it, so the module behaves as without it; 1 builds it at the R620
+ * nv_rs_uvm_r620_kchan(): 0 never builds it, so the module behaves as without it; 1 builds it at the R620
  * GPU's first UVM_REGISTER_GPU and self-tests it; 2 the same, and (plan step C) pushes the managed path's TLB
  * invalidates on it (MEM_OP, waited for), falling back to the runtime worker's invalidate when a push does not
- * complete. Any other value counts as 0. */
-static unsigned int uvm_r620_kchan;
+ * complete; this is the default since 2026-12-03 (RTX 4090 runs 046, 047). Any other value counts as 0. */
+static unsigned int uvm_r620_kchan = 2;
 module_param(uvm_r620_kchan, uint, 0444);
 MODULE_PARM_DESC(uvm_r620_kchan,
-                 "R620 UVM kernel CE channel: 0 never (default), 1 build and self-test, 2 also route managed invalidates");
+                 "R620 UVM kernel CE channel: 0 never, 1 build and self-test, 2 also route managed invalidates (default)");
 
 u32 nv_rs_uvm_r620_kchan(void);
 u32 nv_rs_uvm_r620_kchan(void)
