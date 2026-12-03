@@ -2971,6 +2971,24 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
     }
 }
 
+/// Whether `nv_rs_rmapi_ioctl` walks the caller's file descriptors for `Caller.gpu_access`
+/// before running `escape` (`nv_rs_core::rmapi::escape::needs_gpu_access`).
+///
+/// # Safety
+/// `top` is readable for `top_length` bytes, or null with `top_length == 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_needs_gpu_access(
+    escape: u32,
+    top: *const u8,
+    top_length: usize,
+) -> bool {
+    if top.is_null() || top_length == 0 {
+        return false;
+    }
+    let top = unsafe { slice::from_raw_parts(top, top_length) };
+    nv_rs_core::rmapi::escape::needs_gpu_access(escape, top)
+}
+
 /// Executes a kernel-mode `rm_kernel_rmapi_op` command from `nvidia-modeset.ko`
 /// against the live `ControlNode` (caller holds `nv_rs_rmapi_lock`).
 ///

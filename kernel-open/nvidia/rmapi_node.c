@@ -74,6 +74,7 @@ extern int nv_rs_rmapi_prepare(void *node, u64 owner, bool admin, bool control_n
                                u64 *address, size_t *length, int *result);
 extern int nv_rs_rmapi_nested_plan(const u8 *top, size_t top_length, const u8 *params,
                                    size_t params_length, u64 *input, u64 *output, size_t *length);
+extern bool nv_rs_rmapi_needs_gpu_access(u32 escape, const u8 *top, size_t top_length);
 extern int nv_rs_rmapi_execute(void *node, u64 owner, u64 file_owner, bool admin, bool control_node,
                                u32 gpu_access, u32 escape, u8 *top, size_t top_length,
                                u8 *params, size_t params_length, u8 *nested, size_t nested_length,
@@ -2832,7 +2833,15 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         result = 0;
         goto copy_top;
     }
-    iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);
+    /* Stock 580.178.04 walks the process's descriptors (nv_is_gpu_accessible, nv.c:5796-5802) only inside
+     * osIsGpuAccessible (os.c:5774-5780). Its callers are deviceConstruct (device.c:142-151) and the UVM-only
+     * nvGpuOpsGetGpuInfo (nv_gpu_ops.c:7571); nvidia_ioctl (nv.c:2380) does no walk. Here the mask is read only by the
+     * device class's constructor (Caller.gpu_access -> GpuTable::accessible, src/nvidia/src/rmapi/system.rs), so the
+     * walk runs only for an escape that hands the caller's class to the allocator (RM_ALLOC, RM_ALLOC_OBJECT,
+     * RM_ALLOC_CONTEXT_DMA2) and names NV01_DEVICE_0 (escape::needs_gpu_access). Every other request leaves the mask 0:
+     * a reader added later fails closed. The class is read from the kernel copy the Rust side parses. */
+    if (nv_rs_rmapi_needs_gpu_access(request.command, top, request.size))
+        iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);
     if (mutex_lock_interruptible(&nv_rs_rmapi_lock)) {
         kfree(top);
         return -ERESTARTSYS;

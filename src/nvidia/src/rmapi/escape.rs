@@ -7,7 +7,7 @@
 //! Each row was observed by executing the original for every escape number, the sizes
 //! around each accepted size, both node kinds and the class boundaries of `NV_ESC_RM_ALLOC`
 //! (12,344 cases, `tools/check_rmapi_binary.py`).
-use crate::rmapi::status;
+use crate::rmapi::{gpu, status};
 use nv_rs_abi::NvStatus;
 
 pub const RM_ALLOC_MEMORY: u32 = 0x27;
@@ -169,6 +169,34 @@ pub fn route(escape: u32, size: usize, control_node: bool, class: u32) -> Route 
     }
 }
 
+/// Whether a request can construct the device class, the only reader of `Caller.gpu_access`
+/// (`GpuTable::accessible`, called from `Bound::device`). The ioctl shim walks the caller's
+/// file descriptors to build that mask only when this returns true.
+///
+/// Stock 580.178.04 walks them (`nv_is_gpu_accessible`, nv.c:5796-5802) only inside
+/// `osIsGpuAccessible` (os.c:5774-5780), which `deviceConstruct` calls (device.c:142-151);
+/// `nvidia_ioctl` (nv.c:2380) does no walk. `NV01_DEVICE_0` is the one external class of
+/// the Device resource (resource_list.h:174-184). Three escapes hand the class the caller
+/// names to `RmAlloc`, so stock can reach `deviceConstruct` through them:
+/// - `NV_ESC_RM_ALLOC` (NVOS21, NVOS64);
+/// - `NV_ESC_RM_ALLOC_OBJECT` (NVOS05; `RmDeprecatedAllocObject`, rmapi_deprecated_misc.c:42-43);
+/// - `NV_ESC_RM_ALLOC_CONTEXT_DMA2` (NVOS39; `RmDeprecatedAllocContextDma`,
+///   rmapi_deprecated_misc.c:127-128, under the parent of `hMemory`, which may be the client).
+///
+/// All four structs carry `hClass` at offset 12. On this tree a 0x54 request for the device
+/// class currently fails before any constructor runs; the walk follows stock's set of escapes
+/// regardless. `top` is the kernel copy of the request; one too short to hold `hClass` never
+/// walks.
+pub fn needs_gpu_access(escape: u32, top: &[u8]) -> bool {
+    if escape != RM_ALLOC && escape != RM_ALLOC_OBJECT && escape != RM_ALLOC_CONTEXT_DMA2 {
+        return false;
+    }
+    match top.get(12..16) {
+        Some(&[a, b, c, d]) => u32::from_le_bytes([a, b, c, d]) == gpu::CLASS_DEVICE,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +243,61 @@ mod tests {
                 ..
             }
         ));
+    }
+    #[test]
+    fn gpu_access_only_for_device_alloc() {
+        let mut top = [0u8; 0x38];
+        top[12..16].copy_from_slice(&gpu::CLASS_DEVICE.to_le_bytes());
+        // NVOS64, NVOS21, NVOS05 and NVOS39 sizes, and the shortest request that holds hClass.
+        assert!(needs_gpu_access(RM_ALLOC, &top[..0x30]));
+        assert!(needs_gpu_access(RM_ALLOC, &top[..0x20]));
+        assert!(needs_gpu_access(RM_ALLOC_OBJECT, &top[..0x14]));
+        assert!(needs_gpu_access(RM_ALLOC_CONTEXT_DMA2, &top));
+        assert!(needs_gpu_access(RM_ALLOC, &top[..16]));
+        // hClass is not inside the request.
+        assert!(!needs_gpu_access(RM_ALLOC, &top[..15]));
+        assert!(!needs_gpu_access(RM_ALLOC_OBJECT, &top[..12]));
+        assert!(!needs_gpu_access(RM_ALLOC_CONTEXT_DMA2, &top[..15]));
+        assert!(!needs_gpu_access(RM_ALLOC, &[]));
+        // No other escape hands the caller's class to the allocator, whatever sits at offset 12.
+        for escape in [
+            RM_ALLOC_MEMORY,
+            RM_FREE,
+            RM_CONTROL,
+            RM_DUP_OBJECT,
+            RM_SHARE,
+            RM_VID_HEAP_CONTROL,
+            RM_MAP_MEMORY,
+            RM_UNMAP_MEMORY,
+            RM_BIND_CONTEXT_DMA,
+            RM_UPDATE_DEVICE_MAPPING_INFO,
+            REGISTER_FD,
+            0,
+            u32::MAX,
+        ] {
+            assert!(!needs_gpu_access(escape, &top), "escape {escape:#x}");
+        }
+        // Any other class, including ones that differ from 0x80 only in other bytes.
+        for class in [
+            0,
+            ROOT_CLIENT_CLASS,
+            0x79,
+            0x81,
+            gpu::CLASS_SUBDEVICE,
+            0x8080,
+            0x0080_0000,
+            0x8000_0080,
+        ] {
+            top[12..16].copy_from_slice(&class.to_le_bytes());
+            for (escape, size) in [
+                (RM_ALLOC, 0x30),
+                (RM_ALLOC_OBJECT, 0x14),
+                (RM_ALLOC_CONTEXT_DMA2, 0x38),
+            ] {
+                let request = &top[..size];
+                assert!(!needs_gpu_access(escape, request), "{escape:#x} {class:#x}");
+            }
+        }
     }
     #[test]
     fn table_is_sorted_and_unique() {
