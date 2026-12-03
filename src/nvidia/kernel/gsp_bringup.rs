@@ -2518,7 +2518,10 @@ const R620_SCRUB_FREE_LIMIT_NS: u64 = 1_000_000_000;
 /// hRoot = hObjectOld = the client, no parent on 620, `rpcRmApiFree_GSP`, rpc.c:11917-11920, as `Ga10xGpu::rm_free`
 /// sends it) waits at most [`R620_SCRUB_FREE_LIMIT_NS`]; the answer is GSP-RM's status (the RPC result, else the
 /// NVOS00 status at 12 of the reply), or -ETIMEDOUT / -EIO for the transport, or -ENODEV once the runtime is no longer
-/// running. Nothing is sent when GSP-RM holds no scrubber client (`r620_scrub_ce=0`: never built).
+/// running. Every message GSP-RM sends ahead of the reply, the ones it queued during the drain and the sweep included
+/// (`OS_ERROR_LOG` with its Xid, `RC_TRIGGERED`), is logged against the lease's GPU, as the unload's wait logs it: the
+/// park already unpublished the GPU `RM_FORWARD` held. Nothing is sent when GSP-RM holds no scrubber client
+/// (`r620_scrub_ce=0`: never built).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn r620_scrub_teardown(
@@ -2540,7 +2543,11 @@ fn r620_scrub_teardown(
         let mut payload = [0u8; FREE_PAYLOAD_BYTES];
         wr_u32_le(&mut payload, 0x00, client);
         wr_u32_le(&mut payload, 0x08, client);
-        match owner.rm_rpc_within(io, frame, sequence, func::FREE, &payload, R620_SCRUB_FREE_LIMIT_NS) {
+        // the park unpublished `RM_FORWARD.pci`: what GSP-RM queued while nothing read its queue (the drain, the sweep)
+        // and sends during the free (an Xid, an RC) is logged against the lease's GPU, as the unload's wait logs it
+        // (`service_r620_shutdown_status`); the layer is unpublished, so nothing goes to its event queue
+        let pci = lease.pci_token();
+        match owner.rm_rpc_within(io, frame, sequence, func::FREE, &payload, R620_SCRUB_FREE_LIMIT_NS, pci) {
             Ok((0, bytes)) => {
                 let at = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES + 12;
                 Ok(if bytes >= FREE_PAYLOAD_BYTES && frame.len() >= at + 4 {
@@ -2582,10 +2589,19 @@ impl R620PreparedDma {
         function: u32,
         payload: &[u8],
     ) -> Result<(u32, usize), (NvStatus, bool)> {
-        self.rm_rpc_within(io, frame, sequence, function, payload, R620_RPC_LIMIT_NS)
+        // the messages ahead of the reply are logged against the GPU the park published (null outside the park:
+        // not logged), as before
+        let pci = unsafe { (*ptr::addr_of!(RM_FORWARD)).pci };
+        self.rm_rpc_within(io, frame, sequence, function, payload, R620_RPC_LIMIT_NS, pci)
     }
 
-    /// [`Self::rm_rpc_reached`], its reply awaited for at most `limit_ns`.
+    /// [`Self::rm_rpc_reached`], its reply awaited for at most `limit_ns`. Every message GSP-RM sends ahead of the reply
+    /// (events, `OS_ERROR_LOG` with its Xid, `RC_TRIGGERED`) is consumed and handed to [`log_r620_incoming`] with
+    /// `pci`, which logs it against that GPU (null: not logged) and queues the GSP-client layer's events while the
+    /// layer runs. The park's RPCs pass the GPU it published in `RM_FORWARD`; the stop's scrubber free
+    /// ([`r620_scrub_teardown`]) runs after the park unpublished it and passes the lease's, as the unload's wait does
+    /// (`service_r620_shutdown_status`).
+    #[allow(clippy::too_many_arguments)]
     fn rm_rpc_within(
         &mut self,
         io: &mut LockedGpuRegisters,
@@ -2594,6 +2610,7 @@ impl R620PreparedDma {
         function: u32,
         payload: &[u8],
         limit_ns: u64,
+        pci: *mut c_void,
     ) -> Result<(u32, usize), (NvStatus, bool)> {
         let request = RpcHeader::request(function, payload.len() as u32, sequence, 0);
         let mut memory = LinuxR620Queue {
@@ -2610,7 +2627,6 @@ impl R620PreparedDma {
             core::hint::spin_loop();
             LinuxClock.monotonic_ns().saturating_sub(start) < limit_ns
         };
-        let pci = unsafe { (*ptr::addr_of!(RM_FORWARD)).pci };
         let (header, bytes) = queues.rm_rpc_reached(
             io,
             &mut memory,
