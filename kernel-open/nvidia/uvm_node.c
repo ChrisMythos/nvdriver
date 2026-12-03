@@ -91,8 +91,9 @@ MODULE_PARM_DESC(uvm_managed_sys2m,
 
 /* The R620 UVM kernel copy-engine channel (managed plan S2, src/nvidia/kernel/ga10x_uvmch.rs), read by Rust through
  * nv_rs_uvm_r620_kchan(): 0 (default) never builds it, so the module behaves as without it; 1 builds it at the R620
- * GPU's first UVM_REGISTER_GPU and self-tests it; 2 the same, and (plan step C) routes the managed path's TLB
- * invalidates through it. Any other value counts as 0. */
+ * GPU's first UVM_REGISTER_GPU and self-tests it; 2 the same, and (plan step C) pushes the managed path's TLB
+ * invalidates on it (MEM_OP, waited for), falling back to the runtime worker's invalidate when a push does not
+ * complete. Any other value counts as 0. */
 static unsigned int uvm_r620_kchan;
 module_param(uvm_r620_kchan, uint, 0444);
 MODULE_PARM_DESC(uvm_r620_kchan,
@@ -106,11 +107,15 @@ u32 nv_rs_uvm_r620_kchan(void)
 
 /* The UVM kernel channel's ring producer (stock serializes a channel's pushes with its pool lock,
  * channel_pool_lock in uvm_channel_end_push, uvm_channel.c:1495-1601): held across one push's begin, methods and
- * submit, and across each progress update. Its holders may hold the RM API node lock and nv_rs_uvm_lock, taken before
- * it; it is never held across a sleep, an RPC or a runtime-worker request (a wait takes it per poll only). Under it the
- * submit takes one other lock: the DMA adapter's context mutex, for the live work-submit token read before each
- * doorbell (stock reads the token before every doorbell, uvm_channel.h:776-792), a leaf: nothing is taken under it. So
- * every holder is in process context. */
+ * submit, and across each progress update. Its holders may hold the RM API node lock, mmap_lock and nv_rs_uvm_lock,
+ * all taken before it (order: rmapi -> mmap_lock -> uvm -> kchan): the build and self-test under rmapi + uvm, the
+ * managed invalidates of uvm_r620_kchan=2 under mmap_lock + uvm (.mmap, vm_ops->open/close) or rmapi + uvm (ioctls,
+ * release), the session's end and the RC delivery under rmapi alone. It is never held across a sleep, an RPC or a
+ * runtime-worker request (a wait takes it per poll only), and nothing but one leaf is taken under it: the DMA
+ * adapter's context mutex, for the live work-submit token that callers holding the RM API node lock read before each
+ * doorbell (stock reads the token before every doorbell, uvm_channel.h:776-792); the managed invalidates ring with the
+ * token read at the build and take nothing under it. So every holder is in process context and no cycle runs through
+ * it. */
 static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex);
 
 void nv_rs_uvm_kchan_lock(void);

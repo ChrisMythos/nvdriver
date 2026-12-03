@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::gsp_client::PteUpdate;
+use nv_rs_core::gpu::uvm_channel::{self, InvalidateRoute, Pushed};
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, ClientAbi, MappingAttributes};
 use nv_rs_core::uvm::managed::{NoMemory, SlotState, WindowTables};
@@ -1832,7 +1833,7 @@ impl Backend for KernelUvmBackend {
         // prefetch is unchanged. One cleared by managed_unmap_gpu, or never written (a tree created after the
         // mmap), is written here and invalidated.
         if changed {
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade) };
+            flush_tree_tlb_blocking(tree.gpu_id, tree.root_phys, PteUpdate::Upgrade);
         }
         Ok(status::OK)
     }
@@ -1998,22 +1999,69 @@ enum TlbFlush {
     Failed,
 }
 
+/// The route of a managed-path invalidate of a page tree of `gpu_id` (managed plan S2 step C): pushed on the R620
+/// GPU's UVM kernel channel with `uvm_r620_kchan=2` (`uvm_channel::invalidate_route`), else the path it had.
+#[cfg(not(nv_rs_edu_guest))]
+fn invalidate_route(gpu_id: u32) -> InvalidateRoute {
+    uvm_channel::invalidate_route(
+        crate::ga10x_uvmch::mode(),
+        crate::gsp_client::r620_gpu(gpu_id),
+    )
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn invalidate_route(_gpu_id: u32) -> InvalidateRoute {
+    InvalidateRoute::Worker
+}
+
+/// The pushed invalidate of the tree rooted at `root_phys` (`ga10x_uvmch::tlb_invalidate`).
+#[cfg(not(nv_rs_edu_guest))]
+fn pushed_invalidate(gpu_id: u32, root_phys: u64, update: PteUpdate) -> Pushed {
+    crate::ga10x_uvmch::tlb_invalidate(gpu_id, root_phys, update)
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn pushed_invalidate(_gpu_id: u32, _root_phys: u64, _update: PteUpdate) -> Pushed {
+    Pushed::NotSubmitted
+}
+
 /// The TLB invalidate of one page tree after page-table changes of kind `update`, from a path that may
-/// run under `mmap_lock` (`.mmap`, `vm_ops->close`) and so must not block on the RM API lock (lock
-/// order: RM API lock, then `mmap_lock`, then the UVM lock). The R620 GPU's invalidate needs no RM
+/// run under `mmap_lock` (`.mmap`, `vm_ops->open`/`->close`) and so must not block on the RM API lock (lock
+/// order: RM API lock, then `mmap_lock`, then the UVM lock). With `uvm_r620_kchan=2` an R620 tree's invalidate
+/// is a MEM_OP pushed on the UVM kernel channel and waited for (`ga10x_uvmch::tlb_invalidate`: no runtime worker,
+/// no RM request slot, only the channel's producer mutex, taken after everything the caller holds); when that does
+/// not complete, or in any other mode, the path below runs as before. The R620 GPU's worker invalidate needs no RM
 /// API lock (its runtime worker runs it) and always runs here; another GPU's runs when the lock is
 /// free and is otherwise deferred to the next UVM ioctl (`TLB_FLUSH_PENDING`). What the changes
 /// removed may be freed only after `Done`: it waits for a deferred invalidate and is kept after a
 /// failed one.
 fn flush_tree_tlb_nonblocking(gpu_id: u32, root_phys: u64, update: PteUpdate) -> TlbFlush {
-    match unsafe { rmapi_node::flush_gpu_tlb_trylock(gpu_id, root_phys, update) } {
-        Some(true) => TlbFlush::Done,
-        Some(false) => TlbFlush::Failed,
-        None => {
-            TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
-            TlbFlush::Deferred
-        }
-    }
+    uvm_channel::route_invalidate(
+        invalidate_route(gpu_id),
+        TlbFlush::Done,
+        || pushed_invalidate(gpu_id, root_phys, update),
+        |_| match unsafe { rmapi_node::flush_gpu_tlb_trylock(gpu_id, root_phys, update) } {
+            Some(true) => TlbFlush::Done,
+            Some(false) => TlbFlush::Failed,
+            None => {
+                TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+                TlbFlush::Deferred
+            }
+        },
+    )
+}
+
+/// The managed path's TLB invalidate of one page tree from a caller that holds the RM API lock (UVM ioctls and the
+/// UVM file's release, before the UVM lock): with `uvm_r620_kchan=2` an R620 tree's is pushed on the UVM kernel
+/// channel first, as in [`flush_tree_tlb_nonblocking`]; otherwise, or when the push does not complete,
+/// `rmapi_node::flush_gpu_tlb` as before. False: the invalidate failed (what the change removed is kept).
+fn flush_tree_tlb_blocking(gpu_id: u32, root_phys: u64, update: PteUpdate) -> bool {
+    uvm_channel::route_invalidate(
+        invalidate_route(gpu_id),
+        true,
+        || pushed_invalidate(gpu_id, root_phys, update),
+        |_| unsafe { rmapi_node::flush_gpu_tlb(gpu_id, root_phys, update) },
+    )
 }
 
 /// Frees what an unmapped managed range held, after the invalidate that removed its GPU mappings
@@ -2064,7 +2112,7 @@ fn run_deferred_tlb_flush(blocking: bool) {
         }
         flush = flush.max(if !blocking {
             flush_tree_tlb_nonblocking(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade)
-        } else if unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade) } {
+        } else if flush_tree_tlb_blocking(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade) {
             TlbFlush::Done
         } else {
             TlbFlush::Failed
@@ -2128,7 +2176,7 @@ fn invalidate_before_destroy(token: u64) -> bool {
     if !ranges.iter().any(|r| r.active && r.owner == tree.owner) {
         return true;
     }
-    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade) }
+    flush_tree_tlb_blocking(tree.gpu_id, tree.root_phys, PteUpdate::Downgrade)
 }
 
 fn free_managed_ranges_for_owner(owner: usize) {

@@ -1,8 +1,8 @@
-//! The R620 session's UVM kernel copy-engine channel (`UvmCh`, managed plan S2 step B,
+//! The R620 session's UVM kernel copy-engine channel (`UvmCh`, managed plan S2 steps B and C,
 //! `nvdriver-work/notes/managed-plan.json`): a kernel channel stock nvidia-uvm would have as its MEMOPS channel, built
 //! with the shared constructor (`ga10x_kchan::build` with [`UVM_KCHAN`], `uvm_channel::SPEC`) behind the module
-//! parameter `uvm_r620_kchan` (uvm_node.c; 0, the default, never builds it). Step B builds and self-tests it; plan step
-//! C routes the managed path's TLB invalidates through it (`uvm_r620_kchan=2`).
+//! parameter `uvm_r620_kchan` (uvm_node.c; 0, the default, never builds it). With 1 it is built and self-tested
+//! (step B); with 2 the managed path's TLB invalidates are also pushed on it ([`tlb_invalidate`], step C).
 //!
 //! Stock (open-gpu-kernel-modules 620.73.04, kernel-open/nvidia-uvm and src/nvidia/src/kernel/rmapi/nv_gpu_ops.c):
 //! - lifetime: a GPU's channel manager is made at its first retain and destroyed at its last release (`uvm_gpu_retain`
@@ -22,12 +22,27 @@
 //! a CPU store into the channel's system-memory USERD (or through the write-combined BAR1 mapping into a video-memory
 //! USERD), the doorbell a lock-free BAR0 write (`nv_rs_pci_write32_irq`). A ring-producer mutex (`nv_rs_uvm_kchan_lock`,
 //! uvm_node.c) serializes the pushes and the progress updates; it is never held across a sleep, an RPC or a worker
-//! request. It is not quite innermost: under it the submit reads the live work-submit token from the notifier before
-//! the doorbell, as stock does before every doorbell (`uvm_channel_read_work_submit_token`, uvm_channel.h:776-792),
-//! and that read goes through the DMA adapter's shared-word path, which takes its context mutex (`ctx->lock`,
-//! dma_adapter.c `shared_word`), a leaf lock (nothing is taken under it). So the submit is process context only, whatever
-//! the `_irq` suffix of the BAR helpers it calls; a caller in atomic context (plan step C, if any) must cache the
-//! token at build instead.
+//! request. Callers that hold the RM API node's lock (step B's build, self-test and probe) read the live work-submit
+//! token from the notifier before the doorbell, as stock does before every doorbell
+//! (`uvm_channel_read_work_submit_token`, uvm_channel.h:776-792), through the DMA adapter's shared-word path, which
+//! takes its context mutex (`ctx->lock`, dma_adapter.c `shared_word`), a leaf lock (nothing is taken under it). Step C's
+//! callers do not hold that lock: they ring with the build's token ([`Token::Built`]) and take no lock but the producer.
+//! Every caller is in process context, whatever the `_irq` suffix of the BAR helpers.
+//!
+//! Lock order, every holder (step C): RM API node lock -> `mmap_lock` -> `nv_rs_uvm_lock` -> producer -> `ctx->lock`.
+//! - build, self-test, destroy and the VA-space probe: node lock and `nv_rs_uvm_lock` (UVM ioctls, the UVM file's
+//!   release), then the producer per push or poll, then (live token) `ctx->lock`;
+//! - step C's managed invalidates ([`tlb_invalidate`]): `nv_rs_uvm_lock` with `mmap_lock` (`.mmap`, `vm_ops->open` /
+//!   `->close`, an mm's teardown), or with the node lock (UVM ioctls, the file's release), or alone (module unload);
+//!   then the producer, per push and per poll, and nothing under it;
+//! - [`session_end`] (`r620_unpublish`, on the runtime worker) and [`rc_triggered`] (the deferred event work): the node
+//!   lock, then the producer.
+//!
+//! No holder of the producer takes another of these locks, an RPC, the RM request slot or the runtime worker, or
+//! sleeps; so no cycle runs through it. Without the node lock the layer is proven alive only by [`LIVE`], read under
+//! the producer, which [`session_end`] withdraws under the producer before the layer, its BAR1 mapping and the channel
+//! buffer can go. All the users of the channel's ring and state other than [`rc_triggered`] and [`session_end`] hold
+//! `nv_rs_uvm_lock`, so a build or destroy never runs while a step C invalidate waits.
 //!
 //! Failure (fail-safe, not stock): a refused RPC, a push the channel does not complete within 4 s, a tracking semaphore
 //! that cannot be trusted, or an RC naming the channel makes it Invalid for the rest of the session. Its client is
@@ -49,6 +64,7 @@ use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, EINVAL, EIO, ENOMEM, ETIMEDOUT};
 use crate::ga10x_kchan::{self as kc, errno_note, Fail, KchanConfig, KchanNotes, KernelCeChannel};
 use nv_rs_core::gpu::ce_utils;
+use nv_rs_core::gpu::gsp_client::PteUpdate;
 use nv_rs_core::gpu::gsp_objects::{self as objabi, RcTriggered};
 use nv_rs_core::gpu::kchan::Step;
 use nv_rs_core::gpu::uvm_channel::{self as uc, CeCaps, ChState, Ring};
@@ -301,6 +317,18 @@ fn set_state(g: &mut Ga10xGpu, s: ChState) {
     }
 }
 
+/// The Ready channel of the R620 GPU `gpu_id` as [`LIVE`] publishes it (with `build`, only that build of it), for a
+/// caller that holds the producer mutex: the layer stays alive while it does.
+fn live(gpu_id: u32, build: Option<u64>) -> Option<&'static mut Ga10xGpu> {
+    let p = LIVE.load(Ordering::Acquire);
+    if p.is_null() || build.is_some_and(|b| b != LIVE_BUILD.load(Ordering::Acquire)) {
+        return None;
+    }
+    // published under the producer the caller holds, withdrawn under it before the layer can go (`session_end`)
+    let g = unsafe { &mut *p };
+    (g.gpu_id == gpu_id && g.uvmch.state == ChState::Ready).then_some(g)
+}
+
 /// The ring producer, held for one push or one progress update (never across a sleep, an RPC or a worker request).
 struct Producer;
 
@@ -379,7 +407,11 @@ pub(crate) struct Pushing {
 /// so its end always fits. EIO: the channel is not Ready; EBUSY: no GPFIFO entry or pushbuffer room (wait for earlier
 /// pushes first).
 pub(crate) fn begin_push(g: &mut Ga10xGpu) -> Result<Pushing, i32> {
-    let producer = Producer::lock();
+    begin_push_held(g, Producer::lock())
+}
+
+/// [`begin_push`] under the producer `producer` the caller took first (it looked the channel up under it, [`live`]).
+fn begin_push_held(g: &mut Ga10xGpu, producer: Producer) -> Result<Pushing, i32> {
     if g.uvmch.state != ChState::Ready || g.uvmch.ch.pb_cpu.is_null() {
         return Err(EIO);
     }
@@ -405,8 +437,30 @@ pub(crate) fn begin_push(g: &mut Ga10xGpu) -> Result<Pushing, i32> {
 /// (`set_gpfifo_entry`, SYNC PROCEED, :1006), `mb()` (:1008-1012), and [`write_gpu_put`]. Returns the push's tracking
 /// payload; wait for it with [`wait`]. EINVAL: the end could not be encoded (nothing committed, the channel stays as it
 /// was). Any error once the GPFIFO entry is committed leaves the channel Invalid and is EIO: the entry may or may not
-/// reach the GPU.
+/// reach the GPU. The doorbell carries the live token ([`Token::Live`]): for callers that hold the RM API node's lock.
 pub(crate) fn end_push(g: &mut Ga10xGpu, pushing: Pushing) -> Result<u64, i32> {
+    end_push_with(g, pushing, Token::Live)
+}
+
+/// Which work-submit token a submit rings the doorbell with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Token {
+    /// Read from the notifier before each doorbell, as stock reads it (`uvm_channel_read_work_submit_token`,
+    /// uvm_channel.h:776-792), and refused unless it is the build's: for callers that hold the RM API node's lock, whose
+    /// read through the layer's system-memory accessor (`g.sys`, the DMA adapter's context mutex) is serialized with
+    /// every other user of that accessor.
+    Live,
+    /// The build's, read from the same notifier word when the channel was built (`ga10x_kchan` token step) and checked
+    /// against the notifier at every step B push since: for callers without the node lock (the managed invalidates of
+    /// plan step C, under `mmap_lock` and `nv_rs_uvm_lock`), which must not touch `g.sys` (step B review). Deviation
+    /// from stock's per-doorbell read: were GSP-RM to rewrite the token (a runlist rebind), the doorbell would carry the
+    /// old one, the push would not complete, and the 4 s wait makes the channel Invalid (fail-safe, as a differing live
+    /// token makes it at once).
+    Built,
+}
+
+/// [`end_push`], ringing the doorbell with `token`.
+fn end_push_with(g: &mut Ga10xGpu, pushing: Pushing, token: Token) -> Result<u64, i32> {
     let Pushing {
         mut push,
         offset,
@@ -431,7 +485,7 @@ pub(crate) fn end_push(g: &mut Ga10xGpu, pushing: Pushing) -> Result<u64, i32> {
     // "make sure all the pushbuffer and the GPFIFO entries writes complete before updating GPPUT"
     // (internal_channel_submit_work, uvm_channel.c:1008-1012)
     fence(Ordering::SeqCst);
-    write_gpu_put(g, put).map(|()| payload)
+    write_gpu_put(g, put, token).map(|()| payload)
 }
 
 /// One push ([`begin_push`], `body`'s methods, [`end_push`]). Errors: those of both, EINVAL when an encoder refused
@@ -460,15 +514,16 @@ fn push_errno(e: PushError) -> i32 {
 /// 2. GPPut = `put` (USERD +0x8c), a CPU store into the system-memory page, or through the write-combined BAR1 mapping
 ///    into the video-memory one (no dummy read then, as stock);
 /// 3. `wmb()` (`nv_rs_pci_context_wc_flush`: sfence on x86-64, dsb st on arm64);
-/// 4. the work-submit token, read from the notifier as `uvm_channel_read_work_submit_token` reads it
-///    (uvm_channel.h:787-792; nv_gpu_ops.c:5812-5815) and refused unless it is the channel's, to the usermode doorbell
-///    `NVC361_NOTIFY_CHANNEL_PENDING` (the VF window kernel channels ring, `ce_utils::doorbell_register`), a lock-free
-///    BAR0 write.
+/// 4. the work-submit token ([`Token`]: with `Live` read from the notifier as `uvm_channel_read_work_submit_token`
+///    reads it, uvm_channel.h:787-792, nv_gpu_ops.c:5812-5815, and refused unless it is the channel's; with `Built`
+///    the build's), to the usermode doorbell `NVC361_NOTIFY_CHANNEL_PENDING` (the VF window kernel channels ring,
+///    `ce_utils::doorbell_register`), a lock-free BAR0 write.
 ///
 /// A failed register access leaves the channel Invalid (the push may or may not have started) and is EIO, its own
 /// errno in the klog line: the GPFIFO entry is committed, so no caller may read the error as "nothing submitted"
-/// (EINVAL, step B review).
-fn write_gpu_put(g: &mut Ga10xGpu, put: u32) -> Result<(), i32> {
+/// (EINVAL, step B review). Everything here is the channel's own (its buffer, USERD, the layer's BAR1 mapping, BAR0)
+/// or, with `Live`, `g.sys`; no lock is taken but, with `Live`, the DMA adapter's leaf context mutex.
+fn write_gpu_put(g: &mut Ga10xGpu, put: u32, which: Token) -> Result<(), i32> {
     let pci = g.pci;
     // the entry is committed: no doorbell register (not reachable with the constant usermode base) is a failure of
     // the channel, as every other error from here on
@@ -477,9 +532,12 @@ fn write_gpu_put(g: &mut Ga10xGpu, put: u32) -> Result<(), i32> {
         invalid(g);
         return Err(EIO);
     };
-    let token = g
-        .sys
-        .rd32(g.uvmch.ch.notifier + u64::from(ce_utils::WORK_SUBMIT_TOKEN_INFO32));
+    let token = match which {
+        Token::Live => g
+            .sys
+            .rd32(g.uvmch.ch.notifier + u64::from(ce_utils::WORK_SUBMIT_TOKEN_INFO32)),
+        Token::Built => g.uvmch.ch.token,
+    };
     if token != g.uvmch.ch.token || token == 0 {
         ga10x_gsp::error(
             pci,
@@ -837,6 +895,9 @@ fn reset(g: &mut Ga10xGpu) {
     {
         let _p = Producer::lock();
         set_state(g, ChState::Off);
+    }
+    for c in [&INVAL_DONE, &INVAL_NS, &INVAL_MAX_NS, &INVAL_FELL_BACK] {
+        c.store(0, Ordering::Relaxed);
     }
     let u = &mut g.uvmch;
     u.ring.restart();
@@ -1419,17 +1480,200 @@ pub(crate) fn vaspace_registered(gpu_id: u32, pdb: u64) {
     }
 }
 
+/// The managed invalidates of the current build (plan step C, `uvm_r620_kchan=2`): how many were pushed and completed,
+/// their summed and longest round trip (precise clock, from the producer's first take to the poll that saw them
+/// complete), and how many went to the runtime worker instead (the channel not Ready, or the push not completed).
+/// Reset at each build, noted at each destroy and at the session's end ([`note_invalidates`]).
+static INVAL_DONE: AtomicU64 = AtomicU64::new(0);
+static INVAL_NS: AtomicU64 = AtomicU64::new(0);
+static INVAL_MAX_NS: AtomicU64 = AtomicU64::new(0);
+static INVAL_FELL_BACK: AtomicU64 = AtomicU64::new(0);
+/// The build whose first completed invalidate was noted.
+static INVAL_NOTED_BUILD: AtomicU64 = AtomicU64::new(0);
+
+/// Managed plan S2 step C, `uvm_r620_kchan=2`: the managed path's TLB invalidate of the GPU page tree rooted at `pdb`
+/// on the R620 GPU `gpu_id` after page-table changes of kind `update`, as a pushed MEM_OP, as stock UVM invalidates a
+/// GPU VA space's page tree from its MEMOPS channel (`uvm_tlb_batch_end` -> `tlb_batch_flush_invalidate_all`,
+/// uvm_tlb_batch.c:80-108): `tlb_invalidate_all` (uvm_ampere_host.c:209-267) of the PDB in coherent system memory
+/// (`uvm_channel::invalidate_pdb`) at depth 0 (`INVALIDATE_DEPTH`) with the membar of a MAP (none) or of a revocation
+/// of system memory (SYS: ACK GLOBALLY and SYSMEMBAR, `uvm_channel::invalidate_membar`), the push's tracking semaphore
+/// release after it (`uvm_channel_end_push`), waited for. `Completed` means the GPU executed the MEM_OP before that
+/// release, so after a downgrade every TLB dropped the translations and the accesses made through them reached memory
+/// (uvm_ampere_host.c:239-244): the caller may free what the change removed. Anything else and the caller runs the
+/// runtime worker's invalidate as before (`uvm_channel::route_invalidate`), which keeps `R620_TLB_STALE`'s policy; a
+/// completed push leaves that flag as it is (it covers one PDB, the worker's covers all).
+///
+/// Never through the runtime worker or the RM request slot, so a busy GSP-RM RPC no longer stalls the caller (the up
+/// to 20 s `RmRequestSlot` wait of `gsp_client::r620_flush_tlb`). Locks (managed plan step C): the caller holds
+/// `nv_rs_uvm_lock`, and either `mmap_lock` (`.mmap`, `vm_ops->open`/`->close` of a managed VMA, also at an mm's
+/// teardown) or the RM API node's lock (UVM ioctls, the UVM file's release), or neither (module unload); it holds
+/// neither the producer mutex nor anything ordered after it. Here the producer is taken first and is the only lock taken:
+/// the channel is found under it ([`live`]: without the node lock nothing else proves the layer alive), and the push is
+/// begun, encoded, ended and rung under that one hold, with the build's token ([`Token::Built`], no `g.sys`). The wait
+/// takes it again per poll and finds the channel again each time ([`wait_live`]), sleeping without it. No holder of the
+/// producer takes `mmap_lock`, `nv_rs_uvm_lock`, the node lock, the request slot or waits for the worker; the node lock's
+/// holders that take it (`session_end`, `rc_triggered`, every step B push) take it last. So nothing orders before the
+/// producer what this caller holds, and no cycle can close through it. A failure makes the channel Invalid only (no
+/// RPC here: its client and pages go at the GPU's last UVM release, [`destroy`], or with the session).
+#[inline(never)]
+pub(crate) fn tlb_invalidate(gpu_id: u32, pdb: u64, update: PteUpdate) -> uc::Pushed {
+    let r = push_invalidate(gpu_id, pdb, update);
+    if r != uc::Pushed::Completed {
+        INVAL_FELL_BACK.fetch_add(1, Ordering::Relaxed);
+    }
+    r
+}
+
+fn push_invalidate(gpu_id: u32, pdb: u64, update: PteUpdate) -> uc::Pushed {
+    let Some(phys) = uc::invalidate_pdb(pdb) else {
+        return uc::Pushed::NotSubmitted;
+    };
+    let membar = uc::invalidate_membar(update);
+    let down = u64::from(update == PteUpdate::Downgrade);
+    let start = ga10x_gsp::precise_ns();
+    // the channel found, the push begun, encoded, ended and rung under one hold of the producer
+    let (pci, build, payload) = {
+        let producer = Producer::lock();
+        let Some(g) = live(gpu_id, None) else {
+            return uc::Pushed::NotSubmitted;
+        };
+        let (pci, build) = (g.pci, LIVE_BUILD.load(Ordering::Acquire));
+        let Ok(mut pushing) = begin_push_held(g, producer) else {
+            return uc::Pushed::NotSubmitted;
+        };
+        if pushing
+            .push
+            .tlb_invalidate_all(phys, uc::INVALIDATE_DEPTH, membar)
+            .is_err()
+        {
+            // nothing committed: the reservation goes with `pushing`
+            return uc::Pushed::NotSubmitted;
+        }
+        match end_push_with(g, pushing, Token::Built) {
+            Ok(payload) => (pci, build, payload),
+            Err(EINVAL) => return uc::Pushed::NotSubmitted,
+            Err(e) => {
+                // committed, the channel Invalid (`write_gpu_put` logged the access)
+                ga10x_gsp::error(
+                    pci,
+                    b"R620 UVM channel: pushed managed invalidate not submitted, the runtime worker's invalidate follows (PDB, downgrade, errno, 0)\0",
+                    pdb,
+                    down,
+                    errno_note(Some(e)),
+                    0,
+                );
+                return uc::Pushed::Failed(e);
+            }
+        }
+    };
+    match wait_live(gpu_id, build, payload) {
+        Ok(()) => {
+            let ns = ga10x_gsp::precise_ns().saturating_sub(start);
+            INVAL_DONE.fetch_add(1, Ordering::Relaxed);
+            INVAL_NS.fetch_add(ns, Ordering::Relaxed);
+            INVAL_MAX_NS.fetch_max(ns, Ordering::Relaxed);
+            if INVAL_NOTED_BUILD.swap(build, Ordering::Relaxed) != build {
+                ga10x_gsp::note(
+                    pci,
+                    b"R620 UVM channel: managed invalidates are pushed (first: PDB, downgrade, round trip ns, payload)\0",
+                    pdb,
+                    down,
+                    ns,
+                    payload,
+                );
+            }
+            uc::Pushed::Completed
+        }
+        Err(e) => {
+            ga10x_gsp::error(
+                pci,
+                b"R620 UVM channel: pushed managed invalidate did not complete, the runtime worker's invalidate follows (PDB, downgrade, errno, payload)\0",
+                pdb,
+                down,
+                errno_note(Some(e)),
+                payload,
+            );
+            uc::Pushed::Failed(e)
+        }
+    }
+}
+
+/// [`wait`] for the push `payload` of build `build` of the channel, for a caller without the RM API node's lock: each
+/// poll takes the producer and finds the channel again ([`live`]), so nothing of the layer is touched once it may have
+/// gone; between polls it spins (`uvm_channel::WAIT_SPIN_US`), then sleeps 20 us, holding no lock of its own. EIO: the
+/// channel left Ready meanwhile (an RC, another caller's failed push, the session's end), so this push's completion
+/// is unknown; ETIMEDOUT: not complete within `uvm_channel::WAIT_TIMEOUT_US` (4 s), the channel made Invalid.
+fn wait_live(gpu_id: u32, build: u64, payload: u64) -> Result<(), i32> {
+    let (start, pstart) = (ga10x_gsp::now_ns(), ga10x_gsp::precise_ns());
+    loop {
+        {
+            let _p = Producer::lock();
+            let Some(g) = live(gpu_id, Some(build)) else {
+                return Err(EIO);
+            };
+            if poll(g).is_none() {
+                return Err(EIO);
+            }
+            if g.uvmch.ring.completed(payload) {
+                return Ok(());
+            }
+            if ga10x_gsp::now_ns().saturating_sub(start) > uc::WAIT_TIMEOUT_US * 1000 {
+                ga10x_gsp::error(
+                    g.pci,
+                    b"R620 UVM channel: wait timed out, Invalid (payload, completed, queued, GPFIFO put)\0",
+                    payload,
+                    g.uvmch.ring.completed,
+                    g.uvmch.ring.queued,
+                    u64::from(g.uvmch.ring.cpu_put),
+                );
+                invalid(g);
+                return Err(ETIMEDOUT);
+            }
+        }
+        if ga10x_gsp::precise_ns().saturating_sub(pstart) < uc::WAIT_SPIN_US * 1000 {
+            ga10x_gsp::busy_us(1);
+        } else {
+            ga10x_gsp::sleep_us(20);
+        }
+    }
+}
+
+/// The managed invalidates of the build so far (`uvm_r620_kchan=2`), noted with `when` (0 the GPU's last UVM release,
+/// 1 the session's end); nothing when none was asked for.
+fn note_invalidates(pci: *mut c_void, when: u64) {
+    let (done, ns, max, fell) = (
+        INVAL_DONE.load(Ordering::Relaxed),
+        INVAL_NS.load(Ordering::Relaxed),
+        INVAL_MAX_NS.load(Ordering::Relaxed),
+        INVAL_FELL_BACK.load(Ordering::Relaxed),
+    );
+    if mode() != uc::KCHAN_MODE_INVALIDATES || done == 0 && fell == 0 {
+        return;
+    }
+    ga10x_gsp::note(
+        pci,
+        b"R620 UVM channel: managed invalidates since the build (pushed and completed, mean round trip ns, max ns, went to the runtime worker | at session end << 63)\0",
+        done,
+        ns.checked_div(done).unwrap_or(0),
+        max,
+        fell | when << 63,
+    );
+}
+
 /// The last UVM release of the GPU: the channel goes, as `uvm_channel_manager_destroy` ends a GPU's channels. A Ready
 /// channel's pushes are waited for (4 s); then, idle, its client is freed and everything goes once GSP-RM confirmed
 /// that free (`ga10x_kchan::release_idle`: buffers, ChID, TSG id, instance block), so the next registration builds a
 /// fresh one. A channel that is not idle or failed keeps the failure policy ([`fail`]): quarantined, not built again.
 #[inline(never)]
 fn destroy(g: &mut Ga10xGpu) {
+    if g.uvmch.state != ChState::Off {
+        note_invalidates(g.pci, 0);
+    }
     match g.uvmch.state {
         ChState::Off => return,
         ChState::Invalid => {
-            // a failure released what it could already; after an RC (no release yet) the client goes here, its
-            // channel's pages quarantined
+            // a failure released what it could already; after an RC, or a step C invalidate that did not complete
+            // (whose caller sends no RPC, `tlb_invalidate`), the client goes here, its channel's pages quarantined
             if g.uvmch.ch.build.client {
                 ga10x_gsp::note(
                     g.pci,
@@ -1488,6 +1732,7 @@ pub(crate) fn session_end(g: &mut Ga10xGpu) {
     if g.uvmch.state != ChState::Ready {
         return;
     }
+    note_invalidates(g.pci, 1);
     let start = ga10x_gsp::now_ns();
     loop {
         let (idle, state) = {
