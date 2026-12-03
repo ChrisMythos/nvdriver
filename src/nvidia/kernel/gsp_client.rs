@@ -695,6 +695,9 @@ pub(crate) fn r620_unpublish() -> *mut Ga10xGpu {
         );
         // while the BAR1 window, the write-combined mapping and GSP-RM are all still up
         if let Some(g) = r620_get(gpu_id) {
+            // the replayable fault buffer's poller stops while the UVM kernel channel still takes its pushes (managed
+            // plan S3b, `uvm_r620_faults=2`); its UNREGISTER goes with the worker's stop (`uvm_r620::teardown`)
+            crate::uvm_r620::session_end(g);
             // the UVM kernel channel stops taking pushes (managed plan S2): nothing reaches the BAR1 mapping or its
             // doorbell after this; its client goes with the worker's stop, its pages after GSP-RM's unload
             crate::ga10x_uvmch::session_end(g);

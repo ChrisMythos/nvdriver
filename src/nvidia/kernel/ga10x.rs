@@ -104,6 +104,11 @@ pub(crate) struct Ga10xGpu {
     pub num_engines: usize,
     /// `NV2080_CTRL_GR_INFO_INDEX_MAX_SUBCONTEXT_COUNT` of GR0 (the main context's per-subcontext headers).
     pub max_subctx: u32,
+    /// `NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_GPCS` (0x14) and `_LITTER_NUM_TPC_PER_GPC` (0x17) of GR0 from the same
+    /// reply (ctrl0080gr.h:122, 125): UVM's `maxGpcCount` / `maxTpcPerGpcCount` (`getGpcTpcInfo`, nv_gpu_ops.c:
+    /// 7147-7162), which size the replayable fault buffer's uTLB table (managed plan S3b, `uvm_r620`). 0: not reported.
+    pub gr_litter_gpcs: u32,
+    pub gr_litter_tpc_per_gpc: u32,
     /// The facts and buffers the R620 objects need are in place ([`Ga10xGpu::r620_prepare`]); `r620_prep_error`: the
     /// errno of the last failed attempt (each GSP-client object allocation tries again).
     pub r620_ready: bool,
@@ -513,6 +518,12 @@ impl Ga10xGpu {
         {
             return objabi::MAX_SUBCONTEXTS;
         }
+        // table reads of the same reply, kept for the R620 replayable fault buffer (managed plan S3b)
+        self.gr_litter_gpcs =
+            objabi::gr_info_value(p.get(), objabi::GR_INFO_INDEX_LITTER_NUM_GPCS).unwrap_or(0);
+        self.gr_litter_tpc_per_gpc =
+            objabi::gr_info_value(p.get(), objabi::GR_INFO_INDEX_LITTER_NUM_TPC_PER_GPC)
+                .unwrap_or(0);
         match objabi::gr_info_value(p.get(), objabi::GR_INFO_INDEX_MAX_SUBCONTEXT_COUNT) {
             Some(n) if n != 0 && n <= objabi::MAX_SUBCONTEXTS => n,
             _ => objabi::MAX_SUBCONTEXTS,

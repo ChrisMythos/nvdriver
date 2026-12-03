@@ -765,7 +765,12 @@ pub(crate) fn gpu_released(gpu_id: u32, owner: usize) {
     }
     g.uvmch.users -= 1;
     if g.uvmch.users == 0 {
+        // the replayable fault buffer's poller stops before the channel goes, its UNREGISTER after (managed plan S3b,
+        // `uvm_r620_faults=2`; stock's `remove_gpu`: `uvm_parent_gpu_disable_isr`, then `deinit_gpu`, then
+        // `deinit_parent_gpu` -> the fault buffer's deinit, uvm_gpu.c:2886-2900, 1805-1814); nothing with 0 or 1
+        crate::uvm_r620::before_channel_destroy();
         destroy(g);
+        crate::uvm_r620::last_release(g);
     }
 }
 
@@ -1635,6 +1640,41 @@ fn push_invalidate(gpu_id: u32, pdb: u64, update: PteUpdate) -> uc::Pushed {
             uc::Pushed::Failed(e)
         }
     }
+}
+
+/// One push of `body`'s methods for a caller that may hold neither the RM API node's lock nor `nv_rs_uvm_lock`: the
+/// R620 replayable fault buffer's poller (managed plan S3 step b, `uvm_r620`: its cancels and replays, under the fault
+/// service lock only) and the flushes the channel and VA-space releases make under that lock. As [`push_invalidate`]
+/// makes its push: the channel found under the producer ([`live`]), the push begun, encoded, ended and rung under that
+/// one hold with the build's token ([`Token::Built`], no `g.sys`), then waited for with [`wait_live`], which takes the
+/// producer per poll only. Nothing but the producer is taken. Ok: the GPU executed the methods before the push's
+/// tracking semaphore release. Errors: EIO the channel is not Ready or left Ready meanwhile, EBUSY no GPFIFO entry or
+/// pushbuffer room, EINVAL / E2BIG an encoder refused (nothing submitted in these three), ETIMEDOUT not completed
+/// within 4 s (the channel Invalid), or the doorbell's EIO (the channel Invalid).
+#[inline(never)]
+pub(crate) fn push_live(
+    gpu_id: u32,
+    body: impl FnOnce(&mut Push<PbSink>) -> uvm_push::Result<()>,
+) -> Result<(), i32> {
+    let (build, payload) = {
+        let producer = Producer::lock();
+        let Some(g) = live(gpu_id, None) else {
+            return Err(EIO);
+        };
+        let build = LIVE_BUILD.load(Ordering::Acquire);
+        let mut pushing = begin_push_held(g, producer)?;
+        // a refusal drops `pushing`: its reservation and the producer go with it, nothing is committed
+        body(&mut pushing.push).map_err(push_errno)?;
+        (build, end_push_with(g, pushing, Token::Built)?)
+    };
+    wait_live(gpu_id, build, payload)
+}
+
+/// Whether the channel of the R620 GPU `gpu_id` is Ready and takes pushes, for a caller without the RM API node's lock
+/// (the fault poller, after a push that did not complete): looked up under the producer, as [`push_live`] does.
+pub(crate) fn takes_pushes(gpu_id: u32) -> bool {
+    let _p = Producer::lock();
+    live(gpu_id, None).is_some()
 }
 
 /// [`wait`] for the push `payload` of build `build` of the channel, for a caller without the RM API node's lock: each

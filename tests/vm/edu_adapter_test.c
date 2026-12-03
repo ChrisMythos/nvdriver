@@ -411,6 +411,42 @@ static void rmapi_retire_ada(void)
     }
 }
 
+#ifdef NV_RS_GUEST_UVM_NODE
+/* The R620 replayable fault poller's work item (uvm_node.c, managed plan S3b, uvm_r620_faults=2) started and stopped
+ * three times, as a registration and an unregistration start and stop it: while started the work must run (the
+ * guest's Rust pass is a stub that counts and answers idle, so it requeues after a jiffy), and after the synchronous
+ * stop it must never run again; the fault service mutex is taken and dropped while the work may run, as a channel
+ * release takes it. No GPU, no fault buffer and no lockdep in this guest. Reports NV_RS_VM_R620_POLL_PASS or _FAIL. */
+void nv_rs_uvm_r620_fault_poll_start(void);
+void nv_rs_uvm_r620_fault_poll_stop(void);
+void nv_rs_uvm_r620_fault_lock(void);
+void nv_rs_uvm_r620_fault_unlock(void);
+u32 nv_rs_uvm_r620_fault_guest_passes(void);
+
+static void r620_fault_poll_cycles(void)
+{
+    u32 before, after, settled;
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        before = nv_rs_uvm_r620_fault_guest_passes();
+        nv_rs_uvm_r620_fault_poll_start();
+        msleep(30);
+        nv_rs_uvm_r620_fault_lock();
+        nv_rs_uvm_r620_fault_unlock();
+        nv_rs_uvm_r620_fault_poll_stop();
+        after = nv_rs_uvm_r620_fault_guest_passes();
+        msleep(20);
+        settled = nv_rs_uvm_r620_fault_guest_passes();
+        if (after == before || settled != after) {
+            pr_err("NV_RS_VM_R620_POLL_FAIL cycle %d passes %u %u %u\n", i, before, after, settled);
+            return;
+        }
+    }
+    pr_info("NV_RS_VM_R620_POLL_PASS {\"cycles\":3}\n");
+}
+#endif
+
 static int rmapi_start(void)
 {
     struct nv_rs_pci *pci = NULL;
@@ -441,6 +477,9 @@ static int rmapi_start(void)
     /* /dev/nvidia-rs-uvm after the RM API node, as diagnostic.c orders them */
     if (!error)
         error = nv_rs_uvm_node_init();
+    /* the R620 fault poller's work item, started and stopped (managed plan S3b); its result is only reported */
+    if (!error)
+        r620_fault_poll_cycles();
 #endif
     if (!error)
         return 0;

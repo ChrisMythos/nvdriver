@@ -1146,9 +1146,10 @@ impl Backend for KernelUvmBackend {
                 crate::ga10x_uvmch::gpu_retained(gpu_id, owner);
             }
         }
-        // the R620 GPU's replayable fault buffer (`uvm_r620_faults` >= 1, managed plan S3a): the session's first
+        // the R620 GPU's replayable fault buffer (`uvm_r620_faults` >= 1, managed plan S3): the session's first
         // registration probes it (no CPU register write; GSP-RM's GMMU_GET_STATIC_INFO handler writes the fault
-        // buffers' SIZE registers, `uvm_r620`); 0 (the default) never gets here
+        // buffers' SIZE registers, `uvm_r620`); with 2 the buffer is registered once the UVM kernel channel built just
+        // above is Ready, and serviced cancel-only; 0 (the default) never gets here
         #[cfg(not(nv_rs_edu_guest))]
         if crate::uvm_r620::mode() != 0 {
             if let Some(gpu_id) = unsafe { rmapi_node::gpu_id_of_minor(minor) } {
@@ -1216,6 +1217,15 @@ impl Backend for KernelUvmBackend {
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
+        // `uvm_r620_faults=2` (managed plan S3b): channels of this VA space still in the fault handler's instance table
+        // leave it and the replayable buffer is flushed before the UNSET, as stock flushes a VA space's channels'
+        // faults before its page directory goes; nothing in modes 0 and 1
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::uvm_r620::mode() == 2
+            && let Some(tree) = find_tree(gpu_va_space)
+        {
+            crate::uvm_r620::tree_destroyed(tree.root_phys);
+        }
         let _st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) };
         // A GSP-client GPU (GA10x, R620 Ada): when GSP-RM refused the UNSET, its channels may still walk the tree: it is
         // kept (a leak, not a reuse)
@@ -1331,6 +1341,13 @@ impl Backend for KernelUvmBackend {
         // a GA10x channel lives in GSP-RM; its context buffers come from the kernel side (ga10x_objects.rs)
         #[cfg(not(nv_rs_edu_guest))]
         if crate::gsp_route::ga10x_retain_into(channel.client, channel.object, out) {
+            // `uvm_r620_faults=2` (managed plan S3b): the channel enters the replayable fault handler's instance table
+            // with its GPU VA space's PDB (`uvm_parent_gpu_add_user_channel`); nothing in modes 0 and 1
+            if crate::uvm_r620::mode() == 2
+                && let Some(tree) = find_tree(_gpu_va_space)
+            {
+                crate::uvm_r620::channel_entered(tree.root_phys, out);
+            }
             return Ok(status::OK);
         }
         let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
@@ -1476,6 +1493,13 @@ impl Backend for KernelUvmBackend {
     }
 
     fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
+        // `uvm_r620_faults=2` (managed plan S3b): the channel leaves the replayable fault handler's instance table and,
+        // a GR channel, the buffer is flushed (`uvm_deferred_free_object_channel`, uvm_va_space.c:2043-2066); nothing
+        // in modes 0 and 1
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::uvm_r620::mode() == 2 {
+            crate::uvm_r620::channel_released(_channel);
+        }
         Ok(())
     }
 
@@ -2366,6 +2390,37 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
     }
 }
 
+/// One pass of the R620 replayable fault buffer's poller (managed plan S3b, `uvm_r620_faults=2`; `uvm_r620::poll`):
+/// 1 when it fetched entries (the work runs again at once), else 0. Without a registered buffer (every other mode, the
+/// QEMU guest) it does nothing and answers 0.
+///
+/// # Safety
+/// Called only by `nv_rs_uvm_r620_fault_work` (uvm_node.c), which holds the fault service mutex around it and none of
+/// the RM API node's lock, `nv_rs_uvm_lock` or `mmap_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_r620_fault_service() -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::uvm_r620::poll()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        GUEST_R620_FAULT_PASSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        0
+    }
+}
+
+/// The QEMU guest's count of poller passes (no GPU: each pass is idle), for its start/stop test of the work item.
+#[cfg(nv_rs_edu_guest)]
+static GUEST_R620_FAULT_PASSES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The QEMU guest only: how many passes the R620 fault poller's work item ran (tests/vm/edu_adapter_test.c).
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_r620_fault_guest_passes() -> u32 {
+    GUEST_R620_FAULT_PASSES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_uvm_file_size() -> usize {
     mem::size_of::<UvmFile>()
@@ -2716,5 +2771,8 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
             }
         }
         trees.clear_and_free();
+        // the R620 replayable fault servicer's heap (managed plan S3b), its poller stopped by the caller
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::uvm_r620::module_exit();
     }
 }

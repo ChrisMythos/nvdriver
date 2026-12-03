@@ -127,12 +127,16 @@ u32 nv_rs_uvm_r620_kchan_hang(void)
  * the instance fields of every retained channel; nothing is registered and the CPU writes no register. Not read-only
  * on the GPU: GSP-RM answers GMMU_GET_STATIC_INFO with the _SET_DEFAULT read-modify-write of both fault buffers'
  * MMU_FAULT_BUFFER_SIZE registers (kern_gmmu.c:3181-3186, kern_gmmu_tu102.c:548-566), the write stock CPU-RM triggers
- * once per GSP boot (kern_gmmu.c:165-191); here once per R620 session, at the first UVM_REGISTER_GPU. 2 (step S3b:
- * register the buffer, poll it, cancel-only) probes as 1 does in this build. Any other value counts as 0. */
+ * once per GSP boot (kern_gmmu.c:165-191); here once per R620 session, at the first UVM_REGISTER_GPU. 2 (step S3b)
+ * probes as 1 does, then, once the UVM kernel channel (uvm_r620_kchan >= 1) is Ready, registers the buffer with
+ * GSP-RM (REGISTER_FAULT_BUFFER 0x20800a9b), services it cancel-only with the poller below (cancels and replays pushed
+ * on the UVM kernel channel; managed ranges stay eagerly mapped, so they never fault), and unregisters it
+ * (0x20800a9c) at the GPU's last UVM release or the session's end; any failure leaves it unregistered. Any other
+ * value counts as 0. */
 static unsigned int uvm_r620_faults;
 module_param(uvm_r620_faults, uint, 0444);
 MODULE_PARM_DESC(uvm_r620_faults,
-                 "R620 replayable fault buffer: 0 never (default), 1 probe, 2 register + cancel-only (S3b)");
+                 "R620 replayable fault buffer: 0 never (default), 1 probe, 2 register + cancel-only");
 
 u32 nv_rs_uvm_r620_faults(void);
 u32 nv_rs_uvm_r620_faults(void)
@@ -254,6 +258,74 @@ void nv_rs_uvm_fault_poll_stop(void)
 {
     atomic_set(&nv_rs_uvm_fault_poll_active, 0);
     cancel_delayed_work_sync(&nv_rs_uvm_fault_work);
+}
+
+/* The R620 replayable fault buffer's poller (managed plan S3 step b, uvm_r620_faults=2; src/nvidia/kernel/uvm_r620.rs).
+ * Stock services the buffer in a bottom half that the interrupt's top half schedules while faults are pending
+ * (uvm_gpu_isr.c:86-120, 592-623), holding the GPU's replayable service_lock for the whole pass; this driver owns no
+ * interrupt for it (managed plan U11), so a delayed work polls for the registration's whole life (started after the
+ * REGISTER, stopped before the UNREGISTER), requeued at once while a pass fetched entries, else after one jiffy. It is
+ * not the GV100 poller above and never runs on that path.
+ *
+ * nv_rs_uvm_r620_fault_mutex is stock's service_lock: the pass holds it and, per push and per poll, takes only the UVM
+ * kernel channel's producer (nv_rs_uvm_kchan_mutex) under it; it never takes the RM API node lock, nv_rs_uvm_lock,
+ * mmap_lock or a runtime-worker request. The channel releases and the GPU VA space teardowns (RM API node lock +
+ * nv_rs_uvm_lock) take it after those to edit the instance table and flush the buffer, waiting for a pass to end;
+ * no RPC is sent under it. Order: rmapi -> mmap_lock -> uvm -> r620 fault service -> kchan -> ctx->lock. The poll is
+ * stopped (cancel_delayed_work_sync) without the service mutex held. */
+static DEFINE_MUTEX(nv_rs_uvm_r620_fault_mutex);
+static atomic_t nv_rs_uvm_r620_fault_active = ATOMIC_INIT(0);
+static void nv_rs_uvm_r620_fault_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_uvm_r620_fault_work, nv_rs_uvm_r620_fault_work_fn);
+extern u32 nv_rs_uvm_r620_fault_service(void);
+
+static void nv_rs_uvm_r620_fault_work_fn(struct work_struct *work)
+{
+    u32 more;
+
+    (void)work;
+    if (!atomic_read(&nv_rs_uvm_r620_fault_active))
+        return;
+    mutex_lock(&nv_rs_uvm_r620_fault_mutex);
+    more = nv_rs_uvm_r620_fault_service();
+    mutex_unlock(&nv_rs_uvm_r620_fault_mutex);
+    if (atomic_read(&nv_rs_uvm_r620_fault_active))
+        schedule_delayed_work(&nv_rs_uvm_r620_fault_work, more ? 0 : 1);
+}
+
+void nv_rs_uvm_r620_fault_lock(void);
+void nv_rs_uvm_r620_fault_lock(void)
+{
+    mutex_lock(&nv_rs_uvm_r620_fault_mutex);
+}
+
+void nv_rs_uvm_r620_fault_unlock(void);
+void nv_rs_uvm_r620_fault_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_r620_fault_mutex);
+}
+
+void nv_rs_uvm_r620_fault_poll_start(void);
+void nv_rs_uvm_r620_fault_poll_start(void)
+{
+    atomic_set(&nv_rs_uvm_r620_fault_active, 1);
+    schedule_delayed_work(&nv_rs_uvm_r620_fault_work, 1);
+}
+
+/* Synchronous: a pass in progress ends first (the work requeues itself only while active, and
+ * cancel_delayed_work_sync handles a self-requeueing work). Never called with nv_rs_uvm_r620_fault_mutex held. */
+void nv_rs_uvm_r620_fault_poll_stop(void);
+void nv_rs_uvm_r620_fault_poll_stop(void)
+{
+    atomic_set(&nv_rs_uvm_r620_fault_active, 0);
+    cancel_delayed_work_sync(&nv_rs_uvm_r620_fault_work);
+}
+
+/* uvm_cpu_num_va_bits() (uvm_common.h:360-363) of the calling process: 48 with 4-level paging, 57 with 5. */
+u32 nv_rs_uvm_cpu_va_bits(void);
+u32 nv_rs_uvm_cpu_va_bits(void)
+{
+    return fls64(TASK_SIZE - 1) + 1;
 }
 
 struct nv_rs_uvm_cpu_dma_entry {
@@ -1156,6 +1228,7 @@ static void nv_rs_uvm_drain_cpu_dma_ht(void)
 void nv_rs_uvm_node_exit(void)
 {
     nv_rs_uvm_fault_poll_stop();
+    nv_rs_uvm_r620_fault_poll_stop();
     misc_deregister(&nv_rs_uvm_device);
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_node_cleanup();

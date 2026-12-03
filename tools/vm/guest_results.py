@@ -113,6 +113,10 @@ def validate_guest_results(results, serial, iommu):
             errors.append(f"missing/incomplete UVM managed-memory checks (uvm_managed={mode})")
     if "NV_RS_VM_UVM_FAIL" in serial:
         errors.append("UVM managed-memory userspace test failed")
+    # The R620 fault poller's work item started and stopped (managed plan S3b): reported per module load; only a
+    # failure is required to be absent, so logs recorded before the test existed stay valid.
+    if "NV_RS_VM_R620_POLL_FAIL" in serial:
+        errors.append("R620 fault poller start/stop test failed")
     for mode in (2, 4):
         if f"NV_RS_VM_CLEAN_UNLOAD_{mode}" not in serial:
             errors.append(f"missing clean unload for IRQ mode {mode}")

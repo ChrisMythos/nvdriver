@@ -2539,6 +2539,63 @@ fn r620_scrub_teardown(
     // the UVM kernel channel's client the same way (managed plan S2, `ga10x_uvmch::teardown`): nothing is sent unless
     // GSP-RM may hold one (`uvm_r620_kchan` >= 1 and a channel built and not yet destroyed)
     crate::ga10x_uvmch::teardown(g, |client| r620_kernel_client_free(lease, io, frame, client));
+    // the replayable fault buffer's UNREGISTER after the UVM channel went (managed plan S3b, `uvm_r620::teardown`;
+    // stock unregisters it after the channel manager, uvm_gpu.c:2886-2896): nothing is sent unless the session ended
+    // with a buffer registered (`uvm_r620_faults=2`)
+    let (client, subdevice) = (g.mem.info.client, g.mem.info.subdevice);
+    crate::uvm_r620::teardown(g, |cmd| {
+        r620_kernel_control(lease, io, frame, client, subdevice, cmd)
+    });
+}
+
+/// One control without parameters from the stopping worker ([`r620_scrub_teardown`]) on `client` / `object`, as
+/// `Ga10xGpu::rm_control` sends it (the 620 GSP_RM_CONTROL header, `params_size` 0, as CPU-RM sends `NULL, 0`,
+/// kern_gmmu.c:1347-1351): GSP-RM's status (the RPC result, else the header's status at 0x0c of the reply), or the
+/// transport's errno, within [`R620_SCRUB_FREE_LIMIT_NS`]. What GSP-RM sends ahead of the reply is logged against the
+/// lease's GPU, as [`r620_kernel_client_free`] does.
+#[cfg(not(nv_rs_edu_guest))]
+fn r620_kernel_control(
+    lease: &GpuLease,
+    io: &mut LockedGpuRegisters,
+    frame: &mut [u8],
+    client: u32,
+    object: u32,
+    cmd: u32,
+) -> Result<u32, i32> {
+    use crate::ga10x_gsp::{EIO, ENODEV, ETIMEDOUT};
+    let mut raw = unsafe { lease.software_allocation(io, &R620_OWNER_OPS) }?.cast::<R620PreparedDma>();
+    let owner = unsafe { raw.as_mut() };
+    if owner.stop_phase != AdaStopPhase::Running {
+        return Err(ENODEV);
+    }
+    let sequence = rm_next_sequence(rm_forward());
+    let mut payload = [0u8; RM_CONTROL_HEADER_BYTES];
+    wr_u32_le(&mut payload, 0x00, client);
+    wr_u32_le(&mut payload, 0x04, object);
+    wr_u32_le(&mut payload, 0x08, cmd);
+    let pci = lease.pci_token();
+    match owner.rm_rpc_within(
+        io,
+        frame,
+        sequence,
+        func::GSP_RM_CONTROL,
+        &payload,
+        R620_SCRUB_FREE_LIMIT_NS,
+        pci,
+    ) {
+        Ok((0, bytes)) => {
+            let at = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES + 0x0c;
+            Ok(if bytes >= RM_CONTROL_HEADER_BYTES && frame.len() >= at + 4 {
+                rd_u32_le(frame, at)
+            } else {
+                // NV_ERR_GENERIC, as `Ga10xGpu::rm_control` answers a reply too short to hold the status
+                0x40
+            })
+        }
+        Ok((result, _)) => Ok(result),
+        Err((NvStatus(0x65), _)) => Err(ETIMEDOUT),
+        Err(_) => Err(EIO),
+    }
 }
 
 /// One kernel client's `FREE` from the stopping worker ([`r620_scrub_teardown`]): GSP-RM's status, or the transport's
