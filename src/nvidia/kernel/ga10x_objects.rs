@@ -2391,6 +2391,7 @@ pub(crate) fn channel_instance_620(
         tsg_max_subctx: if legacy { 2 } else { g.max_subctx },
         smc_ve_id_offset: 0,
         work_submit_token: token,
+        gr: objabi::is_gr_engine(engine),
     })
 }
 

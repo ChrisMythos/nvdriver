@@ -162,6 +162,9 @@ pub struct ChannelInstance {
     pub smc_ve_id_offset: u32,
     /// `workSubmissionToken`.
     pub work_submit_token: u32,
+    /// `channelEngineType` is GR (`UVM_GPU_CHANNEL_ENGINE_TYPE_GR`): only such a channel can raise replayable faults,
+    /// so only its release flushes the replayable buffer (uvm_va_space.c:2056-2061; managed plan S3b).
+    pub gr: bool,
 }
 
 impl ChannelInstance {
@@ -175,6 +178,7 @@ impl ChannelInstance {
         tsg_max_subctx: 0,
         smc_ve_id_offset: 0,
         work_submit_token: 0,
+        gr: false,
     };
 }
 

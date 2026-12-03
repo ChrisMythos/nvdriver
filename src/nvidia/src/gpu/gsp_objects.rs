@@ -483,6 +483,10 @@ pub mod ctx_engine {
 
 /// `NV2080_CTRL_GR_INFO_INDEX_MAX_SUBCONTEXT_COUNT` (ctrl0080gr.h:146).
 pub const GR_INFO_INDEX_MAX_SUBCONTEXT_COUNT: usize = 0x2c;
+/// `NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_GPCS` (ctrl0080gr.h:122 of 620.73.04; ctrl2080gr.h:224).
+pub const GR_INFO_INDEX_LITTER_NUM_GPCS: usize = 0x14;
+/// `NV2080_CTRL_GR_INFO_INDEX_LITTER_NUM_TPC_PER_GPC` (ctrl0080gr.h:125 of 620.73.04; ctrl2080gr.h:227).
+pub const GR_INFO_INDEX_LITTER_NUM_TPC_PER_GPC: usize = 0x17;
 
 /// The main context buffer of a channel group: `kgraphicsGetMainCtxBufferSize` with the
 /// per-subcontext headers (kernel_graphics.c:1749-1781): the GRAPHICS size rounded up to 4 KiB,
