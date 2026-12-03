@@ -1,6 +1,6 @@
 # Rust NVIDIA driver reconstruction: handoff
 
-Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`, the S3 step a offline note on branch `managed-s3a`, corrected on `managed-s3a-fix1`, and the S3 step b offline note on branch `managed-s3b`) below. The previous handoff, with the full dated history
+Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`, the S3 step a offline note on branch `managed-s3a`, corrected on `managed-s3a-fix1`, the S3 step b offline note on branch `managed-s3b`, and the S4a offline note on branch `managed-s4a`) below. The previous handoff, with the full dated history
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
@@ -119,6 +119,143 @@ logs nothing itself). If a preempt still RCs with bImmediate=0, the cause is on 
   honours a pushed cancel_faults_va). Exactly 2 RC lines in the run (the 2 illegal kernels); 0 IO_PAGE_FAULT, no
   kernel warnings, every other test passed. Default stays `uvm_r620_faults=0` (cancel-only brings nothing by itself;
   S4 uses it).
+
+**S4a (branch `managed-s4a` from `night4-int` d25f2a8a; offline only, nothing of it has run on hardware):** plan stage
+S4a, GPU fault servicing into system memory, the lock split, the non-replayable path and the debug revoke, behind the
+new value `uvm_r620_faults=3` and the new debug parameter `uvm_r620_test_revoke` (uvm_node.c, uint, 0444, default 0).
+**Defaults unchanged** (`uvm_r620_faults=0`, `uvm_managed=1`, `uvm_r620_kchan=2`, `uvm_r620_test_revoke=0`): with them
+the only differences are the lock split's extra locks (taken, never contended without mode 3) and two more device-info
+fields read from the reply `r620_devinfo` already gets. Stock citations are to open-gpu-kernel-modules 620.73.04.
+- Mode resolution (`uvm_r620::resolve_mode` at `nv_rs_uvm_node_init`, `r620_faults::service_mode`): 3 needs
+  `uvm_managed=1` and `uvm_r620_kchan=2` (the managed path's own invalidates must be pushed: no worker request under
+  `managed_sem`); otherwise it runs as 2 with one klog line and a counter (plan: fail safe to the lower mode).
+  `uvm_r620_faults=2` behaves exactly as at `night4-int`.
+- Lock split (uvm_node.c, `kernel/uvm_node.rs`; the whole order and every path modelled in
+  `nv_rs_core::uvm::lock_order`): `nv_rs_uvm_managed_sem` (rwsem) owns the lifetime of `MANAGED_RANGES` and
+  `PAGE_TREES` (writers: `.mmap`, the closes, page-tree create and destroy, the file's release, unload; readers: the
+  servicer, CPU faults, UVM_MIGRATE, QUERY_RESIDENCY, the GV100 fault mapper); 64 hashed block mutexes (stock's
+  `va_block->lock`) under it; `nv_rs_uvm_pt_mutex`, a leaf, around every reader and writer of `PAGE_TREES` and of a
+  tree's pages. Guard types: `PtGuard` (`trees(&mut PtGuard)` is the only way to `PAGE_TREES`), `ManagedRead` /
+  `ManagedWrite` (`ranges` / `ranges_mut`), `BlockGuard`. Order: RM API node lock -> `mmap_lock` -> `nv_rs_uvm_lock` ->
+  fault service mutex -> `managed_sem` -> block mutex -> `pt_lock` -> UVM channel producer -> `ctx->lock` -> CPU DMA
+  spinlock (stock: uvm_lock.h, MMAP_LOCK, VA_SPACE, VA_BLOCK, PAGE_TREE, CHANNEL). No RPC under `managed_sem`, a block
+  mutex or `pt_lock`; no runtime-worker request under `pt_lock` (every invalidate of map_external, channel resources,
+  semaphore pools, SKED, managed ranges now runs after the page-tree lock is dropped); a page tree is detached under
+  `managed_sem` for writing before its UNSET_PAGE_DIRECTORY, the RPC runs outside, the tree is freed under it again
+  (plan: "Tree destroy detaches under write, does the UNSET RPC outside, then frees under write"). With mode 3 the
+  CPU fault (`.fault` / `.page_mkwrite`) takes `managed_sem` for reading and the block's mutex and no `nv_rs_uvm_lock`
+  (plan: "CPU faults in mode 1 move to managed_sem plus the block mutex"); in the other modes it takes them under
+  `nv_rs_uvm_lock` as before.
+- Replayable service (`r620_service::service_batch` / `try_service`, `uvm_managed::service_fault`): faults are ordered
+  by VA space (tree, so owner), address, access (`preprocess`, uvm_gpu_replayable_faults.c:1141-1185); a non-fatal
+  fault is offered to the block service (stock's `service_fault_batch_dispatch` finding a VA range, :2028-2135): with
+  `managed_sem` for reading, the tree found by its PDB (a detached tree is not found: the fault is cancelled, never
+  mapped into a tree that goes), the live managed block holding the address among that tree's owner's ranges only,
+  the block's mutex, its backing mapped in that tree only (`map_block`, 2 MiB SYS_COH where S1 would, else 4 KiB;
+  a slot needing a 2 MiB merge gets 4 KiB, deviation), a pushed MEM_OP `tlb_invalidate_all` of the PDB with the MAP
+  membar (none, `block_pte_op_membar`, uvm_va_block.c:6549-6559), waited for; a duplicate of a serviced fault rides
+  along; the batch's flush replays them (:3072-3101). Anything else is cancelled exactly as in mode 2
+  (`cancel_faults_va`, global for an unknown instance); prefetch faults as S3 (never cancelled). The precise cancel
+  pass services again before it cancels (:2245-2290). A block-service invalidate that does not complete ends the pass
+  and stops servicing (`lost`, as S3b). The servicer takes the producer, `managed_sem` for reading, a block mutex and
+  `pt_lock`, never `nv_rs_uvm_lock`, the RM API lock, the worker or an RPC (`ServiceIo::TAKES`, `poller_safe` at
+  compile time).
+- Non-replayable path (`nv_rs_core::uvm::r620_nonreplay`, `uvm_r620::nr_register` / `nr_pass`): at the registration
+  (mode 3 only) CPU-RM's client shadow buffer for a GSP client: the queue's page (contiguous, CPU-cached,
+  `queueInitNonManaged(size / 32)`), `RM_PAGE_ALIGN_UP(size) + RM_PAGE_ALIGN_UP(metadata)` CPU-cached 4 KiB pages, then
+  `REGISTER_CLIENT_SHADOW_FAULT_BUFFER` 0x20800a9d (24032 bytes on the heap: the queue's and every page's DMA address,
+  the sizes, type NON_REPLAYABLE) on GSP-RM's internal client and subdevice (kern_gmmu.c:1491-1676, 1713-1856). GSP-RM
+  then copies a CE or PBDMA fault with REPLAYABLE_FAULT_EN into it instead of servicing it (kern_gmmu_gv100.c:
+  622-736, 1248-1280). The poller pops the queue after each replayable pass (`circularQueuePopAndCopyNonManaged`,
+  at most 256 per pass) and services each fault as stock's `service_fault_once` (uvm_gpu_non_replayable_faults.c:
+  795-925): its channel looked up by instance pointer (none: ignored), a fatal type or a fault outside the owner's
+  managed blocks handed to the kill work, else the block service as above, then the clear the bare-metal Ada way
+  (`use_clear_faulted_channel_sw_method` false, :263-283; `uvm_hal_ampere_host_clear_faulted_channel_register`,
+  uvm_ampere_host.c:108-142): the channel's FAULTED bit (PBDMA 4:4 or ENG 5:5) awaited in `CHRAM_PRI_BASE(runlist) +
+  NV_CHRAM_CHANNEL(ChID)` (bounded 10 ms), RESET_PBDMA_FAULTED 0x11 / RESET_ENG_FAULTED 0x21 written, a barrier, the
+  ChID to `RUNLIST_PRI_BASE(runlist) + NV_RUNLIST_INTERNAL_DOORBELL` (nv_gpu_ops.c:10618-10660), lock-free BAR0; the
+  bases from the device info table's engine data (indices 11 and 14, the first engine of the runlist,
+  `kfifoEngineInfoXlate_GM107`). A zero base is never written (the fault goes to the kill work). The kill work
+  (`nv_rs_uvm_r620_kill_work`, stock's `kill_channel_q`) takes the RM API node lock and sends
+  `NV2080_CTRL_CMD_GPU_REPORT_NON_REPLAYABLE_FAULT` (ROUTE_TO_PHYSICAL) with the packet; one queued per ChID, 8 at most.
+  UNREGISTER_CLIENT_SHADOW_FAULT_BUFFER 0x20800a9e (4 bytes, the type) goes before the replayable UNREGISTER at the
+  GPU's last release and at the session's end (stock's `nvGpuOpsDestroyFaultInfo` order, nv_gpu_ops.c:9881-9893;
+  `r620_kernel_control` now carries up to 8 bytes of parameters); pages freed only after a 0.
+- `uvm_r620_test_revoke=1` (debug; needs mode 3 servicing, else noted once and skipped): UVM_MIGRATE to the CPU clears
+  the tree's translations of the live pages of the tracked blocks it covers (`uvm_managed::revoke`, under
+  `managed_sem` for reading and each block's mutex; a pushed downgrade invalidate, SYS membar, never the worker: a
+  revoke frees nothing, so an invalidate that does not complete only leaves the old translation usable, counted).
+- Deviations from stock, beside S3b's: one poller and one service mutex for both buffers (stock: two bottom halves, two
+  service locks); the block service maps the whole block, not stock's per-page region; no 2 MiB merge in the
+  servicer; the NR service pops at most 256 per pass; a header the driver did not write is never trusted (not read);
+  the FAULTED wait is bounded (10 ms); fatal NR faults go to RM through GSP-RM's internal client (stock: the UVM
+  session's subdevice, routed to physical RM).
+- Offline evidence: cargo fmt --check, clippy `-D warnings`, `cargo test --workspace` (1351 library tests, 23 new, and
+  the integration tests, `stock_capture_controls` and the new `uvm_lock_guards` among them), `make check` (with
+  `NV_RS_OGKM_620`: `r620_nonreplay_vectors.rs matches the stock C oracle` beside the push, prefetch and CE vectors),
+  `make -j8 modules` (gate passed, largest stack 984, no memcpy/memset/memmove), the QEMU guest with and without
+  `--iommu` (both passed on the first run, `uvm_managed=0` 138 checks, `=1` 145 checks; the guest compiles `uvm_r620`
+  out, so it shows the lock split under modes 0 and 1, the CPU fault's new `managed_sem` + block mutex path included).
+  The guest kernel has no lockdep, no KASAN (`CONFIG_PROVE_LOCKING`, `CONFIG_KASAN` unset in the 7.3.6 config it
+  boots): lockdep and KASAN were not run; the lock order is checked by the model only. New tests: the lock-order model
+  (`lock_order_tests`: every modelled path in rank order, no RPC under `managed_sem` / a block / `pt_lock`, no worker
+  under `pt_lock`, the servicer never takes RM API / `mmap_lock` / `nv_rs_uvm_lock` / `managed_sem` for writing, no
+  poller stop under a lock the poller takes, no cycle, each violation caught); the guard-token grep test
+  (`tests/uvm_lock_guards.rs`: `PAGE_TREES` and `MANAGED_RANGES` reached only in their accessors, the guards built only
+  by their `lock`, the servicer's functions naming no global lock); the servicer in mode 3 over the S3b GPU model
+  extended with managed blocks (own-range faults mapped, invalidated before the replay, never cancelled; another
+  process's block at the same VA never mapped; a tree destroyed mid-pass gives a cancel, not a mapping; a failed
+  invalidate ends the pass; a 64-seed fuzz with stale, prefetch and late faults and destroyed trees: every pass with
+  faults ends in a replay, own faults never cancelled unless their tree went, foreign faults all cancelled, only the
+  four allowed locks taken, in order); the non-replayable vectors (`tools/gen_uvm_nr_queue_vectors.py`: the stock
+  `Queue` layout and the REGISTER/UNREGISTER parameter offsets compiled from the 620 headers, CHRAM fields, five
+  push/pop traces of the stock queue code that the Rust `pop` follows step by step), the geometry, the parameters,
+  and `service_one` against a driver model. Nothing of the kernel servicer, the NR registration, the CHRAM clear, the
+  kill work or the revoke has a host test (the kernel crate does not build on the host).
+- Hardware must confirm (nothing claimed; `PANIC_ON_OOPS=0`, `unlock_ada_tensor=0`, HANDOFF current, AGENTS.md section
+  2 health checks, a timeout on every `/dev/nvidia*` command). Lines are `nvidia_rs 0000:0b:00.0: ga10x: <text> a b c d`
+  (values in hex; without a device `nvidia_rs: ga10x: ...`).
+  1. First `uvm_r620_faults=3` with `uvm_r620_test_revoke=0` and the other defaults. At load:
+     `R620 faults: mode 3, managed faults are serviced into system memory once the buffers are registered (mode, test
+     revoke, 0, 0) 3 0 0 0`. At the first CUDA program's UVM_REGISTER_GPU: the S2 build lines, the S3a probe lines with
+     line 1 ending `3 0 0 0`, `replayable buffer registered (...) 54000 54 <dma> <ns>`, `cancel-only service starts
+     (...)` (the text is S3b's; in mode 3 the service is not cancel-only), then `R620 faults: non-replayable shadow
+     buffer registered (size, metadata size, pages | capacity << 32, first page DMA address) 220c20 0 1106100000221
+     <dma>` (run 052's sizes: 545 pages, 69729 packets) and one `runlist PRI bases for the CHRAM clear (runlist,
+     RUNLIST_PRI_BASE, CHRAM_PRI_BASE, RM engine type | ns << 16)` per device-info engine: record them (U8: both bases
+     non-zero for the GR and copy runlists). No `pass` and no `non-replayable` line at idle. Then the regression set
+     (cuda_probe, torch, ctx_churn 48, vram_leak, `managed_s1_tests.sh`, replay_live) with nothing changed: api_bench
+     `managed_alloc_256m` 15000-30000 us, `managed_gpu_touch` / `_retouch` >= 22 GB/s, `managed_cpu_touch` >= 350
+     GB/s, `managed_free_256m` within noise of the same run with `uvm_r620_faults=0` (the eager mapping never faults;
+     the CPU fault takes `managed_sem` instead of `nv_rs_uvm_lock`); the illegal-address kernels still rc 700 with the
+     S3b `cancelled by VA` line (their address is in no managed block). At each process's last UVM release: the S3b
+     `serviced since the registration` line, `UNREGISTER_CLIENT_SHADOW_FAULT_BUFFER answered, pages freed (pages, 0 last
+     UVM release | ..., popped, serviced | killed << 32) <pages> 0 0 0`, then `UNREGISTER_FAULT_BUFFER answered`.
+  2. Then `uvm_r620_faults=3 uvm_r620_test_revoke=1`: `managed_faults prefetch_cpu_kernel` (prefetch to the CPU, then
+     a kernel on the range) must pass with verified data and give `R620 faults: test revoke, UVM_MIGRATE to the CPU
+     cleared the GPU's PTEs (base, length, blocks, serviced blocks | revoked << 24 | not invalidated << 48)` with
+     blocks > 0 and not invalidated 0, then `pass (...)` and `R620 faults: serviced into its managed block (instance |
+     aperture << 62, address, source, PDB)` lines (the instance a `channel instance` of that process, the PDB its
+     tree's), no `cancelled by VA` line for that range, no Xid / RC. U8 and U6 need two cases `managed_faults` does not
+     have yet (nvdriver-work/tests, not in this branch): prefetch to the CPU, then `cuMemcpyHtoD` / `cuMemcpyDtoH`
+     into / out of the range (expected: `R620 faults: non-replayable (1 serviced, cleared | ... | ChID << 8, ...)
+     <1 | ChID << 8> ...` and the copy completes with the right data), and prefetch to the CPU then `cuMemsetD32` over
+     the range (U6: a `serviced into its managed block` line with an SM client is replayable, a `non-replayable` line
+     with a CE client is the copy engine). Then kill -9 of a process while its kernel faults on revoked memory, and a
+     context destroyed with faults pending (U14): no wedge, no 20 s stall, the next process works; two processes at
+     one VA: a fault of one never maps the other's block (only its own tree's PDB in its `serviced` lines).
+  - Stop signals: `uvm_r620_faults=3 runs as 2` (a prerequisite does not hold; check the parameters);
+    `REGISTER_CLIENT_SHADOW_FAULT_BUFFER failed`; `no non-replayable shadow buffer`; a zero RUNLIST_PRI_BASE or
+    CHRAM_PRI_BASE for a runlist with GR or copy engines; `non-replayable (4 clear failed, killed ...)` or
+    `(5 invalidate failed ...)`; `a non-replayable fault's invalidate did not complete`; `the non-replayable queue's
+    header is not what was initialized`; `REPORT_NON_REPLAYABLE_FAULT not accepted` (the channel then stays faulted
+    until its process ends); `UNREGISTER_CLIENT_SHADOW_FAULT_BUFFER not confirmed`; a test revoke with `not
+    invalidated` non-zero; a `cancelled by VA` line for an address inside a live managed block of that process (the
+    block service did not take it); any Xid / RC on a channel whose fault was serviced; wrong data; a test slower than
+    about 5 s; a kernel warning or lockdep splat (on a debug kernel); an AMD-Vi IO_PAGE_FAULT; every S3b stop signal.
+    Not stop signals by themselves: `non-replayable (3 ignored ...)` (record: a channel the instance table misses,
+    U15), `non-replayable (2 killed ...)` followed by `fatal non-replayable fault reported to RM` for a fault outside
+    managed memory (record the RC that follows).
 
 **S2 hardware results (`[R]`, RTX 4090, `night3-int` c09bdf5c = S2 A-C + the new defaults; `PANIC_ON_OOPS=0`; both
 runs `CYCLE_DONE clean`, stock reloaded and its tests passed):**
