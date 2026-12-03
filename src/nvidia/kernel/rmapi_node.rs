@@ -2407,6 +2407,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32, pci: 
                 facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base, last });
             }
         }
+        // With `r620_scrub_ce` >= 1 the session's first open builds and self-tests the VRAM scrubber (scrub plan S10);
+        // with 0 (the default) this does nothing.
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(gpu_id) = node.gpus.gpu_id_of_minor(minor) {
+            crate::ga10x_scrub::device_opened(gpu_id);
+        }
         0
     }
 }

@@ -202,11 +202,11 @@ impl Objects {
             .position(|c| c.handle != 0 && c.client == client && c.handle == handle)
     }
 
-    fn chid_used(&self, i: usize) -> bool {
+    pub(crate) fn chid_used(&self, i: usize) -> bool {
         self.chids[i / 64] >> (i % 64) & 1 != 0
     }
 
-    fn chid_set(&mut self, i: usize, on: bool) {
+    pub(crate) fn chid_set(&mut self, i: usize, on: bool) {
         if on {
             self.chids[i / 64] |= 1 << (i % 64);
         } else {
@@ -223,7 +223,7 @@ impl Objects {
         i < TSG_IDS && self.tsg_ids[i / 64] >> (i % 64) & 1 != 0
     }
 
-    fn tsg_id_set(&mut self, i: u32, on: bool) {
+    pub(crate) fn tsg_id_set(&mut self, i: u32, on: bool) {
         let i = i as usize;
         if i == 0 || i >= TSG_IDS {
             return;
@@ -236,7 +236,7 @@ impl Objects {
     }
 
     /// The lowest free TSG id from `GSP_RESERVED_TSGS` (TSG 0 is GSP-RM's).
-    fn free_tsg_id(&self) -> Option<u32> {
+    pub(crate) fn free_tsg_id(&self) -> Option<u32> {
         objabi::first_free_id(
             |i| self.tsg_id_used(i),
             objabi::GSP_RESERVED_TSGS,
@@ -351,6 +351,32 @@ impl SysPool {
             0,
         );
     }
+    /// The live chunk holding `bytes` at device address `addr`, and the offset there.
+    fn chunk_of(&self, addr: u64, bytes: u64) -> Option<(usize, u64)> {
+        let end = addr.checked_add(bytes)?;
+        (0..POOL_CHUNKS).find_map(|c| {
+            let (live, base) = (self.chunks[c].live, self.chunks[c].addr());
+            (live && addr >= base && end <= base + POOL_CHUNK).then_some((c, addr - base))
+        })
+    }
+
+    /// The CPU writes `src` at device address `addr` of an allocation (the VRAM scrubber's notifier record).
+    #[inline(never)]
+    pub fn write(&mut self, addr: u64, src: &[u8]) -> Result<(), i32> {
+        let (c, off) = self.chunk_of(addr, src.len() as u64).ok_or(EINVAL)?;
+        self.chunks[c].write(&mut self.dma, off, src)
+    }
+
+    /// The CPU reads the word at device address `addr` of an allocation (the scrubber's work-submit token, as
+    /// `channelFillGpFifo` reads it from its notifier, channel_utils.c:566-567); 0 outside the pool.
+    #[inline(never)]
+    pub fn rd32(&self, addr: u64) -> u32 {
+        match self.chunk_of(addr, 4) {
+            Some((c, off)) => self.chunks[c].rd32(&self.dma, off),
+            None => 0,
+        }
+    }
+
     #[inline(never)]
     pub fn close(&mut self) {
         if !self.open {
@@ -405,10 +431,10 @@ pub(crate) fn vas_kernel_side(
     Ok((0, pd[0]))
 }
 
-/// The golden context's VA space (`vas_kernel_side`) is about to get its mappings (`map4k_range` adds tables below
-/// its directories): its release walks the tree from now on, on every path (`golden_release`, `release_all`,
-/// `client_free`).
-fn vas_mark_walk(g: &mut Ga10xGpu, client: u32, object: u32) {
+/// A kernel-side VA space (`vas_kernel_side`: the golden context's, the VRAM scrubber's) is about to get its mappings
+/// (`map4k_range` adds tables below its directories): its release walks the tree from now on, on every path
+/// (`golden_release`, `release_kernel_vas`, `release_all`, `client_free`).
+pub(crate) fn vas_mark_walk(g: &mut Ga10xGpu, client: u32, object: u32) {
     for v in g.objs.vas.iter_mut() {
         if v.handle == object && v.client == client {
             v.walk = true;
@@ -431,6 +457,19 @@ pub(crate) fn record_kernel_vas(g: &mut Ga10xGpu, client: u32, object: u32, root
         walk: false,
     };
     true
+}
+
+/// The VA space `object` of the kernel side's own `client` (`vas_kernel_side`) goes, with its tables: GSP-RM confirmed
+/// the free of that client. Nothing when the space is not recorded.
+pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, object: u32) {
+    if let Some(i) = g
+        .objs
+        .vas
+        .iter()
+        .position(|v| v.handle == object && v.client == client)
+    {
+        vas_release(g, i);
+    }
 }
 
 /// Directories `vas_server_pdes` built for a VA space GSP-RM refused them for: freed.
@@ -1314,7 +1353,8 @@ pub(crate) fn channel_chid(g: &mut Ga10xGpu, client: u32, object: u32) -> Option
     Some(g.objs.chan[c].chid)
 }
 
-fn ptimer(g: &Ga10xGpu) -> u64 {
+/// PTIMER (ns), as `tmrGetCurrentTime` reads it for a notifier's time stamp.
+pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
     let r = g.mem.regs;
     loop {
         let hi = r.rd(0x9410);

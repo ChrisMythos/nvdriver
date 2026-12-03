@@ -1084,9 +1084,13 @@ impl Ga10xMem {
     /// memory) = `put`, then its work-submit `token` to the kernel channels' doorbell ([`scrub_doorbell`],
     /// [`scrub_kick`]); from another thread one request to the runtime worker, which owns the registers and the PRAMIN
     /// window, directly on the worker. A kick the worker did not confirm is an error. R620 only.
-    #[allow(dead_code)] // the scrubber's self-test calls it (scrub plan S10)
     pub fn scrub_kick(&self, userd: u64, put: u32, token: u32) -> Result<(), i32> {
-        if !self.r620 {
+        // the USERD is one of the layer's own pages: a wrong address never becomes a PRAMIN write elsewhere
+        let in_area = userd >= self.int_floor
+            && userd
+                .checked_add(ce_utils::USERD_GP_PUT as u64 + 4)
+                .is_some_and(|end| end <= self.int_top);
+        if !self.r620 || !in_area {
             return Err(EINVAL);
         }
         let doorbell = scrub_doorbell().ok_or(EINVAL)?;

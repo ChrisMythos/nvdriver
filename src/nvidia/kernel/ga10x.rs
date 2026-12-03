@@ -114,7 +114,8 @@ pub(crate) struct Ga10xGpu {
     pub r620_devinfo_done: bool,
     /// `currentChannelUniqueId` (kernel_channel.c:226): the `cid` a channel's client gets back.
     pub next_cid: u32,
-    /// The VRAM scrubber's copy-engine channel (`ga10x_scrub`); Off unless `r620_scrub_ce` builds it.
+    /// The VRAM scrubber's copy-engine channel (`ga10x_scrub`); Off unless `r620_scrub_ce` builds it at the session's
+    /// first device open.
     pub scrub: crate::ga10x_scrub::ScrubCe,
 }
 
@@ -853,9 +854,10 @@ pub(crate) unsafe fn end_r620_objects(p: *mut Ga10xGpu) {
     unsafe { &mut *p }.teardown_objects();
 }
 
-/// An R620 GPU's layer goes, after GSP-RM's unload: its system memory, and the client pages its last channels held
-/// (`ga10x_objects::drop_stale_pins`), are freed when GSP-RM confirmed the stop (`gsp_stopped`; otherwise they are
-/// kept, as the GA10x teardown keeps its memory), then the rest.
+/// An R620 GPU's layer goes, after GSP-RM's unload: its system memory, the VRAM scrubber's channel buffer
+/// (`ga10x_scrub::end`) and the client pages its last channels held (`ga10x_objects::drop_stale_pins`) are freed when
+/// GSP-RM confirmed the stop (`gsp_stopped`; otherwise they are kept, as the GA10x teardown keeps its memory), then the
+/// rest.
 ///
 /// # Safety
 /// `p` came from [`new_r620`], went through [`end_r620_objects`] and is not used again.
@@ -863,6 +865,7 @@ pub(crate) unsafe fn end_r620_objects(p: *mut Ga10xGpu) {
 pub(crate) unsafe fn end_r620(p: *mut Ga10xGpu, gsp_stopped: bool) {
     if let Some(mut h) = unsafe { Heap::from_raw(p) } {
         let g = h.get();
+        crate::ga10x_scrub::end(g, gsp_stopped);
         if gsp_stopped {
             crate::ga10x_objects::drop_stale_pins(g);
             g.sys.close();
