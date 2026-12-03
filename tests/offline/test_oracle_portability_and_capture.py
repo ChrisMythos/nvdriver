@@ -38,6 +38,46 @@ class TestOraclePortabilityAndCapture(unittest.TestCase):
             mod.main(["--unknown-flag"])
         self.assertEqual(ctx.exception.code, 2)
 
+    def test_uvm_ioctl_layout_620_records_main_and_tools_routes(self):
+        mod = _load("tools/check_uvm_ioctl_layout.py", "check_uvm_ioctl_layout")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            uvm = root / "kernel-open/nvidia-uvm"
+            uvm.mkdir(parents=True)
+            (root / "kernel-open/common/inc").mkdir(parents=True)
+            (uvm / "uvm.c").write_text(
+                "UVM_ROUTE_CMD_STACK_INIT_CHECK(UVM_FREE, uvm_api_free);\n")
+            (uvm / "uvm_tools.c").write_text(
+                "UVM_ROUTE_CMD_STACK_NO_INIT_CHECK(UVM_TOOLS_ENABLE_COUNTERS, f);\n")
+            (uvm / "uvm_linux_ioctl.h").write_text(
+                "typedef unsigned long long NvU64; typedef unsigned int NV_STATUS;\n"
+                "#define UVM_FREE 0x22\n"
+                "typedef struct { NvU64 base; NV_STATUS rmStatus; } UVM_FREE_PARAMS;\n"
+                "#define UVM_TOOLS_ENABLE_COUNTERS 0x3c\n"
+                "typedef struct { NvU64 counterTypeFlags; NV_STATUS rmStatus; }"
+                " UVM_TOOLS_ENABLE_COUNTERS_PARAMS;\n"
+                "typedef struct { char gpuUuid[16]; unsigned gpuMappingType, gpuCachingType,"
+                " gpuFormatType, gpuElementBits, gpuCompressionType; }"
+                " UvmGpuMappingAttributes;\n"
+                "#define UVM_DEINITIALIZE 0x30000002\n#define UVM_MAX_GPUS 0x100\n"
+                "#define UVM_INIT_FLAGS_MASK 0x7ULL\n")
+            with mock.patch.dict(os.environ, {"NV_RS_OGKM_620": str(root)}, clear=False):
+                tree = mod.resolve_source_tree_620()
+            self.assertEqual(tree, root / "kernel-open")
+            text = mod.layout(uvm, root / "kernel-open/common/inc", mod.FIELDS_620, 1, 1)
+        self.assertEqual(text.splitlines()[:5], [
+            "ioctl 22 UVM_FREE 10 8 1 0",
+            "field UVM_FREE base 0 8",
+            "field UVM_FREE rmStatus 8 4",
+            "tools 3c UVM_TOOLS_ENABLE_COUNTERS 10 8 0 0",
+            "attributes 24",
+        ])
+        self.assertIn("constant UVM_INIT_FLAGS_MASK 7", text)
+        with mock.patch.dict(os.environ, {"NV_RS_OGKM_620": ""}, clear=False):
+            with self.assertRaises(SystemExit) as ctx:
+                mod.main(["--abi", "620"])
+        self.assertIn("NV_RS_OGKM_620", str(ctx.exception.code))
+
     def test_tlb_and_system_time_oracles_honor_env_override(self):
         tlb = _load("tools/check_gv100_tlb_oracle.py", "check_gv100_tlb_oracle")
         systime = _load("tools/check_system_time_source.py", "check_system_time_source")

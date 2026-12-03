@@ -7,7 +7,7 @@ use core::ffi::c_void;
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
-use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
+use nv_rs_core::uvm::ioctl::{self, MappingAttributes, UvmAbi};
 use nv_rs_core::uvm::mmu_v2;
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
@@ -51,9 +51,27 @@ enum HugeMapResult {
     NoMemory,
 }
 
-pub type UvmFile = KernelFile<MAX_RANGES, MAX_CHANNELS>;
+/// `filp->private_data` of `/dev/nvidia-rs-uvm`: the file object and the userspace release
+/// whose parameter blocks it speaks, fixed when the file is opened (`nv_rs_uvm_file_init`).
+pub struct UvmFile {
+    abi: UvmAbi,
+    file: KernelFile<MAX_RANGES, MAX_CHANNELS>,
+}
 
-static EMPTY: UvmFile = UvmFile::new();
+static EMPTY: UvmFile = UvmFile {
+    abi: UvmAbi::R580,
+    file: KernelFile::new(),
+};
+
+/// The release of the RM API node's global driver version (`UvmAbi::presented_by` of the
+/// global version store, which `nv_rs_rmapi_set_driver_version` fills at load and an
+/// auto-mode `NV_ESC_CHECK_VERSION_STR` updates): the version reported to clients that did
+/// not negotiate their own. libcuda, which sends no version check of its own, reads it
+/// through `NV0000_CTRL_CMD_SYSTEM_GET_BUILD_VERSION`.
+fn presented_abi() -> UvmAbi {
+    let _guard = rmapi_node::VersionLockGuard::acquire();
+    UvmAbi::presented_by(nv_rs_core::rmapi::client::global_version_store())
+}
 
 const EINVAL: i32 = -22;
 const ENOSYS: i32 = -38;
@@ -1750,6 +1768,9 @@ pub extern "C" fn nv_rs_uvm_file_align() -> usize {
     mem::align_of::<UvmFile>()
 }
 
+/// Initializes a new file and fixes the release whose parameter blocks it speaks to the
+/// release of the RM API node's global driver version now (`presented_abi`).
+///
 /// # Safety
 /// `file` is exclusive writable storage of `nv_rs_uvm_file_size()` bytes.
 #[unsafe(no_mangle)]
@@ -1763,26 +1784,40 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
         for i in 0..mem::size_of::<UvmFile>() {
             ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
         }
+        ptr::write(ptr::addr_of_mut!((*file).abi), presented_abi());
         0
     }
 }
 
-/// Returns 0 and writes `size` for a known UVM ioctl, 1 for `UVM_DEINITIALIZE` (no copy),
-/// or `-ENOSYS` for an unknown command.
+/// The handlers' view of the system for `file`: the proprietary build, speaking the
+/// release the file was opened with.
 ///
 /// # Safety
-/// `size` is writable.
+/// `file` was initialized.
+unsafe fn file_environment(file: *const UvmFile) -> Environment {
+    unsafe { Environment::for_abi((*file).abi) }
+}
+
+/// Returns 0 and writes `size` for a UVM ioctl the release of `file` routes, 1 for
+/// `UVM_DEINITIALIZE` (no copy), or `-ENOSYS` for an unknown command.
+///
+/// # Safety
+/// `file` was initialized; `size` is writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) -> i32 {
+pub unsafe extern "C" fn nv_rs_uvm_route_size(
+    file: *const UvmFile,
+    command: u32,
+    size: *mut usize,
+) -> i32 {
     unsafe {
-        if size.is_null() {
+        if !valid(file.cast_mut()) || size.is_null() {
             return EINVAL;
         }
         if command == ioctl::UVM_DEINITIALIZE {
             ptr::write(size, 0);
             return 1;
         }
-        match ioctl::route_of(command) {
+        match ioctl::route_for((*file).abi, command) {
             Some(route) => {
                 ptr::write(size, route.size);
                 0
@@ -1815,14 +1850,15 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
             slice::from_raw_parts_mut(block, length)
         };
         let other = if !mm_other.is_null() && valid(mm_other) && mm_other != file {
-            Some(&mut *mm_other)
+            Some(&mut (*mm_other).file)
         } else {
             None
         };
+        let environment = file_environment(file);
         let mut backend = KernelUvmBackend;
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
-        let rc = match (&mut *file).ioctl(
-            &Environment::PROPRIETARY_BUILD,
+        let rc = match (&mut (*file).file).ioctl(
+            &environment,
             &mut backend,
             command,
             slice,
@@ -1838,14 +1874,18 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
 }
 
 /// # Safety
-/// `offset` is writable.
+/// `file` was initialized; `offset` is writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_route_status_offset(command: u32, offset: *mut usize) -> i32 {
+pub unsafe extern "C" fn nv_rs_uvm_route_status_offset(
+    file: *const UvmFile,
+    command: u32,
+    offset: *mut usize,
+) -> i32 {
     unsafe {
-        if offset.is_null() {
+        if !valid(file.cast_mut()) || offset.is_null() {
             return EINVAL;
         }
-        match ioctl::route_of(command) {
+        match ioctl::route_for((*file).abi, command) {
             Some(route) => {
                 ptr::write(offset, route.status);
                 0
@@ -1881,7 +1921,8 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
             shared_rw,
             same_mm,
         };
-        let rc = match (&mut *file).mmap(&Environment::PROPRIETARY_BUILD, &mut backend, &desc) {
+        let environment = file_environment(file);
+        let rc = match (&mut (*file).file).mmap(&environment, &mut backend, &desc) {
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };
@@ -1901,7 +1942,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u6
         }
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let mut backend = KernelUvmBackend;
-        (&mut *file).vma_closed(&mut backend, start);
+        (&mut (*file).file).vma_closed(&mut backend, start);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
 }
@@ -1917,7 +1958,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         let owner = file as usize;
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner;
         let mut backend = KernelUvmBackend;
-        let _ = (&mut *file).release(&mut backend);
+        let _ = (&mut (*file).file).release(&mut backend);
         (&mut *ptr::addr_of_mut!(SEM_POOLS)).free_all_for_owner(owner);
         free_managed_ranges_for_owner(owner, true);
         drain_deferred_tlb_and_frees(true);

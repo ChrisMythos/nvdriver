@@ -8,7 +8,7 @@
 //! * `captured_uvm_requests_are_answered_as_by_the_original` (ignored): the 192 UVM ioctls
 //!   of a captured libcuda run on the original driver, replied byte for byte.
 use super::gpu_ops::Unavailable;
-use super::ioctl::{self, put32, put64, MappingAttributes};
+use super::ioctl::{self, put32, put64, MappingAttributes, UvmAbi};
 use super::status;
 use super::va_space::*;
 use nv_rs_abi::NvStatus;
@@ -293,7 +293,7 @@ fn call_in(
     command: u32,
     fill: &[(usize, &[u8])],
 ) -> (u32, Vec<u8>) {
-    let route = ioctl::route_of(command).unwrap();
+    let route = ioctl::route_for(environment.abi, command).unwrap();
     let mut block = vec![0u8; route.size];
     // A stale status must be overwritten.
     put32(&mut block, route.status, 0xdead_beef);
@@ -334,7 +334,19 @@ fn map(
     entries: &[Vec<u8>],
     count: u64,
 ) -> u32 {
-    let route = ioctl::route_of(ioctl::UVM_MAP_EXTERNAL_ALLOCATION).unwrap();
+    map_in(&ENV, file, mock, base, length, entries, count)
+}
+
+fn map_in(
+    environment: &Environment,
+    file: &mut TestFile,
+    mock: &mut Mock,
+    base: u64,
+    length: u64,
+    entries: &[Vec<u8>],
+    count: u64,
+) -> u32 {
+    let route = ioctl::route_for(environment.abi, ioctl::UVM_MAP_EXTERNAL_ALLOCATION).unwrap();
     let mut block = vec![0u8; route.size];
     put64(&mut block, 0, base);
     put64(&mut block, 8, length);
@@ -346,7 +358,13 @@ fn map(
     put32(&mut block, 0x2424, 0xc1d0_0001);
     put32(&mut block, 0x2428, 0x5c00_0052);
     assert_eq!(
-        file.ioctl(&ENV, mock, route.command, &mut block, MmTarget::NotUvm),
+        file.ioctl(
+            environment,
+            mock,
+            route.command,
+            &mut block,
+            MmTarget::NotUvm
+        ),
         Ok(0)
     );
     ioctl::get32(&block, route.status)
@@ -2045,6 +2063,18 @@ fn a_full_table_answers_no_memory() {
     }
 }
 
+/// `UvmGpuMappingAttributes` as `MappingAttributes::read` takes it apart: (field, offset,
+/// size) in header order, the order of the `attribute` records of
+/// `tools/check_uvm_ioctl_layout.py`.
+const ATTRIBUTE_LAYOUT: [(&str, usize, usize); 6] = [
+    ("gpuUuid", 0, 16),
+    ("gpuMappingType", 0x10, 4),
+    ("gpuCachingType", 0x14, 4),
+    ("gpuFormatType", 0x18, 4),
+    ("gpuElementBits", 0x1c, 4),
+    ("gpuCompressionType", 0x20, 4),
+];
+
 #[test]
 #[ignore = "needs NV_RS_UVM_IOCTL_LAYOUT (target/uvm/ioctl-layout.txt)"]
 fn ioctl_layout_matches_the_public_headers() {
@@ -2226,16 +2256,8 @@ fn ioctl_layout_matches_the_public_headers() {
             }
             "attributes" => assert_eq!(hex(field[1]), ioctl::ATTRIBUTES_SIZE),
             "attribute" => {
-                let offsets = [
-                    ("gpuUuid", 0, 16),
-                    ("gpuMappingType", 0x10, 4),
-                    ("gpuCachingType", 0x14, 4),
-                    ("gpuFormatType", 0x18, 4),
-                    ("gpuElementBits", 0x1c, 4),
-                    ("gpuCompressionType", 0x20, 4),
-                ];
                 assert!(
-                    offsets.contains(&(field[1], hex(field[2]), hex(field[3]))),
+                    ATTRIBUTE_LAYOUT.contains(&(field[1], hex(field[2]), hex(field[3]))),
                     "{line}"
                 );
                 attribute_fields += 1;
@@ -3567,4 +3589,986 @@ fn pascal_system_wide_atomics_succeeds_while_volta_and_maxwell_return_not_suppor
             status::INVALID_DEVICE.0
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// The 620.73.04 interface (`UvmAbi::R620`). Rules transcribed from
+// open-gpu-kernel-modules 620.73.04, kernel-open/nvidia-uvm (class [S]).
+// ---------------------------------------------------------------------------------------
+
+const ENV_620: Environment = Environment::for_abi(UvmAbi::R620);
+const CHANNEL: u32 = status::INVALID_CHANNEL.0;
+
+/// An initialized 620 file with GPU A registered together with its GPU VA space, set up
+/// with the parameter blocks libcuda 620.73.04 sends (REGISTER_GPU with rmCtrlFd -1,
+/// REGISTER_GPU_VASPACE with the RM client and VA space handles).
+fn ready_620() -> (TestFile, Mock) {
+    let (mut file, mut mock) = (TestFile::open(), Mock::default());
+    assert_eq!(
+        call_in(&ENV_620, &mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0,
+        0
+    );
+    let fd = (-1i32).to_le_bytes();
+    assert_eq!(
+        call_in(
+            &ENV_620,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_REGISTER_GPU,
+            &[(0, &UUID_A), (0x18, &fd)]
+        )
+        .0,
+        0
+    );
+    let handles = [
+        8u32.to_le_bytes(),
+        0xc1d0_0001u32.to_le_bytes(),
+        0x5c00_0038u32.to_le_bytes(),
+    ];
+    assert_eq!(
+        call_in(
+            &ENV_620,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_REGISTER_GPU_VASPACE,
+            &[
+                (0, &UUID_A),
+                (0x10, &handles[0]),
+                (0x14, &handles[1]),
+                (0x18, &handles[2]),
+            ],
+        )
+        .0,
+        0
+    );
+    mock.taken();
+    (file, mock)
+}
+
+fn free_620(file: &mut TestFile, mock: &mut Mock, base: u64) -> (u32, Vec<u8>) {
+    call_in(
+        &ENV_620,
+        file,
+        mock,
+        ioctl::UVM_FREE,
+        &[(0, &base.to_le_bytes())],
+    )
+}
+
+fn unregister_channel_620(
+    file: &mut TestFile,
+    mock: &mut Mock,
+    client: u32,
+    channel: u32,
+) -> (u32, Vec<u8>) {
+    call_in(
+        &ENV_620,
+        file,
+        mock,
+        ioctl::UVM_UNREGISTER_CHANNEL,
+        &[(0, &client.to_le_bytes()), (4, &channel.to_le_bytes())],
+    )
+}
+
+#[test]
+fn routes_620_differ_from_580_only_where_the_headers_do() {
+    // uvm.c:1018-1060 routes 42 commands. Against 580.178.04: UVM_FREE {base, rmStatus}
+    // (uvm_ioctl.h:383-388) and UVM_UNREGISTER_CHANNEL {hClient, hChannel, rmStatus}
+    // (uvm_ioctl.h:329-336) changed; the range-group and system-wide-atomics commands are
+    // gone; QUERY_RESIDENCY and the DMA-BUF commands are new.
+    let changed = [ioctl::UVM_FREE, ioctl::UVM_UNREGISTER_CHANNEL];
+    let added = [0x51, 0x52, 0x53, 0x54, 0x55];
+    let removed = [0x17, 0x18, 0x1f, 0x28, 0x29, 0x35, 0x36, 0x37];
+    assert_eq!(ioctl::ROUTES_620.len(), 42);
+    for route in ioctl::ROUTES_620.iter() {
+        assert_eq!(ioctl::route_for(UvmAbi::R620, route.command), Some(route));
+        match ioctl::ROUTES
+            .iter()
+            .find(|old| old.command == route.command)
+        {
+            Some(old) if changed.contains(&route.command) => {
+                assert_eq!(old.name, route.name);
+                assert_ne!((old.size, old.status), (route.size, route.status));
+            }
+            Some(old) => assert_eq!(old, route, "{}", route.name),
+            None => assert!(added.contains(&route.command), "{}", route.name),
+        }
+    }
+    for old in ioctl::ROUTES.iter() {
+        assert_eq!(
+            ioctl::route_for(UvmAbi::R620, old.command).is_some(),
+            !removed.contains(&old.command),
+            "{}",
+            old.name
+        );
+    }
+    // Of the 580 extension table only the seven tools-device commands stay, unchanged
+    // (uvm_tools.c:673-679); every other number reaches uvm_test_ioctl (-ENOSYS,
+    // uvm.c:1064, uvm_test.c:257-263).
+    for ext in ioctl::EXT_ROUTES.iter() {
+        let tools = ioctl::TOOLS_ROUTES_620
+            .iter()
+            .find(|route| route.command == ext.command);
+        assert_eq!(tools, tools.and(Some(ext)), "{}", ext.name);
+        assert_eq!(ioctl::route_for(UvmAbi::R620, ext.command), tools);
+        assert_eq!(ioctl::route_of(ext.command), Some(ext));
+    }
+    let shape =
+        |abi, command| ioctl::route_for(abi, command).map(|route| (route.size, route.status));
+    assert_eq!(shape(UvmAbi::R620, ioctl::UVM_FREE), Some((0x10, 0x8)));
+    assert_eq!(
+        shape(UvmAbi::R620, ioctl::UVM_UNREGISTER_CHANNEL),
+        Some((0xc, 0x8))
+    );
+    // The 580.178.04 table is unchanged.
+    assert_eq!(shape(UvmAbi::R580, ioctl::UVM_FREE), Some((0x18, 0x10)));
+    assert_eq!(
+        shape(UvmAbi::R580, ioctl::UVM_UNREGISTER_CHANNEL),
+        Some((0x1c, 0x18))
+    );
+    assert_eq!(
+        ioctl::route_of(ioctl::UVM_FREE),
+        ioctl::route_for(UvmAbi::R580, ioctl::UVM_FREE)
+    );
+    // UVM_INIT_FLAGS_MASK (uvm_types.h:64-69) adds DISABLE_PAGEABLE_ACCESS.
+    assert_eq!(ioctl::init_flags_mask(UvmAbi::R580), 3);
+    assert_eq!(ioctl::init_flags_mask(UvmAbi::R620), 7);
+}
+
+#[test]
+fn initialize_620_accepts_disable_pageable_access() {
+    let flags = |value: u64| value.to_le_bytes();
+    // uvm_va_space_create (uvm_va_space.c:253-256): only bits of UVM_INIT_FLAGS_MASK.
+    let (mut file, mut mock) = (TestFile::open(), Mock::default());
+    let initialize = |file: &mut TestFile, mock: &mut Mock, env: &Environment, value: u64| {
+        call_in(
+            env,
+            file,
+            mock,
+            ioctl::UVM_INITIALIZE,
+            &[(0, &flags(value))],
+        )
+        .0
+    };
+    assert_eq!(initialize(&mut file, &mut mock, &ENV_620, 8), ARGUMENT);
+    assert!(file.va_space().is_none());
+    assert_eq!(initialize(&mut file, &mut mock, &ENV_620, 4), 0);
+    // uvm_api_initialize on a VA space file: success iff the flags match.
+    assert_eq!(initialize(&mut file, &mut mock, &ENV_620, 4), 0);
+    assert_eq!(initialize(&mut file, &mut mock, &ENV_620, 0), ARGUMENT);
+    // 580.178.04 still refuses DISABLE_PAGEABLE_ACCESS.
+    let mut old = TestFile::open();
+    assert_eq!(initialize(&mut old, &mut mock, &ENV, 4), ARGUMENT);
+    // The kernel's file object follows the same rule.
+    let mut kernel = KernelFile::<16, 8>::new();
+    let mut block = [0u8; 0x10];
+    put64(&mut block, 0, 7);
+    assert_eq!(
+        kernel.ioctl(
+            &ENV_620,
+            &mut mock,
+            ioctl::UVM_INITIALIZE,
+            &mut block,
+            false,
+            None
+        ),
+        Ok(0)
+    );
+    assert_eq!((ioctl::get32(&block, 8), kernel.is_va_space()), (0, true));
+    let mut kernel = KernelFile::<16, 8>::new();
+    put64(&mut block, 0, 4);
+    assert_eq!(
+        kernel.ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_INITIALIZE,
+            &mut block,
+            false,
+            None
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        (ioctl::get32(&block, 8), kernel.is_va_space()),
+        (ARGUMENT, false)
+    );
+}
+
+#[test]
+fn disable_pageable_access_620_turns_off_both_pageable_queries_but_not_the_mm() {
+    // uvm_va_space_init_pageable_mem_access_enabled (620.73.04 uvm_va_space.c:189-202): an
+    // mm association, no UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS, ATS or HMM. Both queries
+    // report va_space->pageable.access_enabled (uvm.c:1003-1009, uvm_gpu.c:4228-4248).
+    const MM_ENV_620: Environment = Environment {
+        va_space_mm: true,
+        pageable_memory: true,
+        ..Environment::for_abi(UvmAbi::R620)
+    };
+    for (flags, access) in [(0u64, 1u8), (ioctl::INIT_FLAGS_DISABLE_PAGEABLE_ACCESS, 0)] {
+        let (mut file, mut mock) = (TestFile::open(), Mock::default());
+        let init = [(0, &flags.to_le_bytes()[..])];
+        let call = |file: &mut TestFile, mock: &mut Mock, command, fill: &[(usize, &[u8])]| {
+            call_in(&MM_ENV_620, file, mock, command, fill)
+        };
+        assert_eq!(
+            call(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &init).0,
+            0
+        );
+        let (result, block) = call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS,
+            &[(0, &[0xff])],
+        );
+        assert_eq!((result, block[0]), (0, access), "flags {flags}");
+        let fd = (-1i32).to_le_bytes();
+        let register = [(0, &UUID_A[..]), (0x18, &fd[..])];
+        assert_eq!(
+            call(&mut file, &mut mock, ioctl::UVM_REGISTER_GPU, &register).0,
+            0
+        );
+        let (result, block) = call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU,
+            &[(0, &UUID_A), (16, &[0xff])],
+        );
+        assert_eq!((result, block[16]), (0, access), "flags {flags}");
+        // The flag disables pageable access, not the mm association (uvm_va_space_mm_enabled).
+        let mut mm_file = TestFile::open();
+        let mut block = [0u8; 8];
+        assert_eq!(
+            mm_file.ioctl(
+                &MM_ENV_620,
+                &mut mock,
+                ioctl::UVM_MM_INITIALIZE,
+                &mut block,
+                MmTarget::Other(&mut file)
+            ),
+            Ok(0)
+        );
+        assert_eq!(ioctl::get32(&block, 4), 0, "flags {flags}");
+        assert!(matches!(mm_file, File::Mm));
+    }
+    // Without ATS or HMM nothing is pageable, with or without the flag.
+    let (mut file, mut mock) = (TestFile::open(), Mock::default());
+    assert_eq!(
+        call_in(&ENV_620, &mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0,
+        0
+    );
+    let (result, block) = call_in(
+        &ENV_620,
+        &mut file,
+        &mut mock,
+        ioctl::UVM_PAGEABLE_MEM_ACCESS,
+        &[(0, &[0xff])],
+    );
+    assert_eq!((result, block[0]), (0, 0));
+}
+
+#[test]
+fn free_620_frees_the_range_that_starts_at_base() {
+    // uvm_api_free -> uvm_free (uvm_va_range.c:812-888): no length, no alignment check;
+    // the range found at base must start there.
+    let (mut file, mut mock) = ready_620();
+    let create = |file: &mut TestFile, mock: &mut Mock, base: u64, length: u64| {
+        call_in(
+            &ENV_620,
+            file,
+            mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &[(0, &base.to_le_bytes()), (8, &length.to_le_bytes())],
+        )
+        .0
+    };
+    assert_eq!(create(&mut file, &mut mock, 0x20_0000, 0x40_0000), 0);
+    let entry = attributes(&UUID_A, [1, 0, 0, 0, 0]);
+    assert_eq!(
+        map_in(
+            &ENV_620,
+            &mut file,
+            &mut mock,
+            0x20_0000,
+            0x20_0000,
+            core::slice::from_ref(&entry),
+            1
+        ),
+        0
+    );
+    assert_eq!(
+        map_in(
+            &ENV_620,
+            &mut file,
+            &mut mock,
+            0x40_0000,
+            0x20_0000,
+            &[entry],
+            1
+        ),
+        0
+    );
+    mock.taken();
+    // Inside the range but not its start, below every range, and 0.
+    for base in [0x20_1000, 0x40_0000, 0x1000, 0, 0x5f_ffff] {
+        let (result, block) = free_620(&mut file, &mut mock, base);
+        assert_eq!(result, ADDRESS, "{base:#x}");
+        // The 0x10-byte block: base untouched, status at 8, nothing written after it.
+        assert_eq!(block.len(), 0x10);
+        assert_eq!(ioctl::get64(&block, 0), base);
+        assert_eq!(ioctl::get32(&block, 0xc), 0);
+    }
+    assert!(mock.taken().is_empty());
+    // The whole 4 MiB range and both of its mappings go, whatever length 580 would want.
+    assert_eq!(free_620(&mut file, &mut mock, 0x20_0000).0, 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            "unmap_external 101 200000 200000",
+            "unmap_external 101 400000 200000"
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+    assert_eq!(free_620(&mut file, &mut mock, 0x20_0000).0, ADDRESS);
+    // A 580-sized block is not a 620 UVM_FREE: the adapter copies route.size bytes.
+    let mut block = [0u8; 0x18];
+    assert!(file
+        .ioctl(
+            &ENV_620,
+            &mut mock,
+            ioctl::UVM_FREE,
+            &mut block,
+            MmTarget::NotUvm
+        )
+        .is_err());
+}
+
+#[test]
+fn free_620_keeps_the_rules_of_each_range_type() {
+    let (mut file, mut mock) = ready_620();
+    // Semaphore pool: uvm_free_semaphore_pool refuses while the CPU mapping exists
+    // (uvm_va_range.c:758-765).
+    let route = ioctl::route_for(UvmAbi::R620, ioctl::UVM_ALLOC_SEMAPHORE_POOL).unwrap();
+    let mut block = vec![0u8; route.size];
+    put64(&mut block, 0, 0x2_0680_0000);
+    put64(&mut block, 8, 0x20_0000);
+    block[0x10..0x10 + 0x24].copy_from_slice(&attributes(&UUID_A, [1, 1, 0, 0, 0]));
+    put64(&mut block, 0x2410, 1);
+    assert_eq!(
+        file.ioctl(
+            &ENV_620,
+            &mut mock,
+            route.command,
+            &mut block,
+            MmTarget::NotUvm
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&block, route.status), 0);
+    let vma = Vma {
+        start: 0x2_0680_0000,
+        end: 0x2_06a0_0000,
+        offset: 0x2_0680_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV_620, &mut mock, &vma), Ok(0));
+    assert_eq!(free_620(&mut file, &mut mock, 0x2_0680_0000).0, ARGUMENT);
+    file.vma_closed(0x2_0680_0000);
+    mock.taken();
+    assert_eq!(free_620(&mut file, &mut mock, 0x2_0680_0000).0, 0);
+    assert_eq!(mock.taken(), ["pool_free 206800000"]);
+    // SKED reflected range (UVM_MAP_DYNAMIC_PARALLELISM_REGION, layout unchanged).
+    let (result, _) = call_in(
+        &ENV_620,
+        &mut file,
+        &mut mock,
+        ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION,
+        &[
+            (0, &0x100_04c0_0000u64.to_le_bytes()),
+            (8, &0x1000u64.to_le_bytes()),
+            (0x10, &UUID_A),
+        ],
+    );
+    assert_eq!(result, 0);
+    mock.taken();
+    assert_eq!(free_620(&mut file, &mut mock, 0x100_04c0_0000).0, 0);
+    assert_eq!(mock.taken(), ["unmap_sked 101 10004c00000 1000"]);
+    // Managed (mmap) ranges are not freed by UVM_FREE (default case: INVALID_ADDRESS).
+    let managed = Vma {
+        start: 0x4000_0000,
+        end: 0x4020_0000,
+        offset: 0x4000_0000,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV_620, &mut mock, &managed), Ok(0));
+    assert_eq!(free_620(&mut file, &mut mock, 0x4000_0000).0, ADDRESS);
+}
+
+#[test]
+fn unregister_channel_620_names_the_channel_at_0_and_4() {
+    // uvm_api_unregister_channel (uvm_user_channel.c:948-958): {hClient, hChannel} only,
+    // looked up in every GPU VA space; REGISTER_CHANNEL keeps the 580 layout
+    // (uvm_ioctl.h:313-324). libcuda registers copy-engine channels with base = length = 0.
+    let (mut file, mut mock) = ready_620();
+    for channel in [0x5c00_0019u32, 0x5c00_003d] {
+        let (result, _) = call_in(
+            &ENV_620,
+            &mut file,
+            &mut mock,
+            ioctl::UVM_REGISTER_CHANNEL,
+            &[
+                (0, &UUID_A),
+                (0x10, &8u32.to_le_bytes()),
+                (0x14, &0xc1d0_0001u32.to_le_bytes()),
+                (0x18, &channel.to_le_bytes()),
+            ],
+        );
+        assert_eq!(result, 0);
+    }
+    mock.taken();
+    for (client, channel) in [(0xc1d0_0001, 0x5c00_0018), (0xc1d0_0002, 0x5c00_0019)] {
+        let (result, block) = unregister_channel_620(&mut file, &mut mock, client, channel);
+        assert_eq!(result, CHANNEL);
+        assert_eq!(block.len(), 0xc);
+        assert_eq!(
+            (ioctl::get32(&block, 0), ioctl::get32(&block, 4)),
+            (client, channel)
+        );
+    }
+    assert!(mock.taken().is_empty());
+    // Stop before detach (uvm_unregister_channel: uvm_user_channel_stop, then detach).
+    assert_eq!(
+        unregister_channel_620(&mut file, &mut mock, 0xc1d0_0001, 0x5c00_0019).0,
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        ["stop_channel 5c009019", "release_channel 5c009019"]
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 1);
+    assert_eq!(
+        unregister_channel_620(&mut file, &mut mock, 0xc1d0_0001, 0x5c00_0019).0,
+        CHANNEL
+    );
+    assert_eq!(
+        unregister_channel_620(&mut file, &mut mock, 0xc1d0_0001, 0x5c00_003d).0,
+        0
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+}
+
+#[test]
+fn commands_620_does_not_route_answer_enosys() {
+    let (mut file, mut mock) = ready_620();
+    // Numbers 620.73.04 does not route reach uvm_test_ioctl, which answers -ENOSYS without
+    // uvm_enable_builtin_tests (uvm.c:1064, uvm_test.c:257-263): the range-group and
+    // system-wide-atomics commands and the 580 extension table except the tools-device
+    // commands.
+    let mut none = [0u8; 0];
+    for command in [
+        0x17, 0x18, 0x1f, 0x28, 0x29, 0x35, 0x36, 0x37, 0x01, 0x14, 0x23, 0x7ff,
+    ] {
+        assert_eq!(
+            file.ioctl(&ENV_620, &mut mock, command, &mut none, MmTarget::NotUvm),
+            Ok(-38),
+            "{command:#x}"
+        );
+    }
+    // And the 620-only numbers are unknown to the 580 interface.
+    for command in 0x51..=0x55 {
+        assert_eq!(
+            file.ioctl(&ENV, &mut mock, command, &mut none, MmTarget::NotUvm),
+            Ok(-38),
+            "{command:#x}"
+        );
+    }
+    // The new routes keep the init check (UVM_ROUTE_CMD_STACK_INIT_CHECK, uvm.c:1030-1033,
+    // 1060); what they answer on a VA space file is not part of this table.
+    let mut fresh = TestFile::open();
+    for command in 0x51..=0x55 {
+        assert_eq!(
+            call_in(&ENV_620, &mut fresh, &mut mock, command, &[]).0,
+            status::ILLEGAL_ACTION.0,
+            "{command:#x}"
+        );
+    }
+    assert!(mock.taken().is_empty());
+}
+
+#[test]
+fn tools_device_commands_620_run_without_a_va_space() {
+    // uvm_tools.c:673-679 routes the seven tools-device commands with
+    // UVM_ROUTE_CMD_STACK_NO_INIT_CHECK; this module serves them on its one node. The
+    // kernel's file object answers them before UVM_INITIALIZE, and alike for both releases.
+    let queue = [
+        (0, &0x7f00_0000_1000u64.to_le_bytes()[..]),
+        (8, &[0x40][..]),
+    ];
+    let mask = [(0, &1u64.to_le_bytes()[..])];
+    type Fill<'a> = &'a [(usize, &'a [u8])];
+    let cases: [(u32, Fill); 7] = [
+        (ioctl::UVM_TOOLS_INIT_EVENT_TRACKER, &queue),
+        (ioctl::UVM_TOOLS_SET_NOTIFICATION_THRESHOLD, &[(0, &[8])]),
+        (ioctl::UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS, &mask),
+        (ioctl::UVM_TOOLS_EVENT_QUEUE_DISABLE_EVENTS, &mask),
+        (ioctl::UVM_TOOLS_ENABLE_COUNTERS, &mask),
+        (ioctl::UVM_TOOLS_DISABLE_COUNTERS, &mask),
+        (ioctl::UVM_TOOLS_INIT_EVENT_TRACKER_V2, &queue),
+    ];
+    let mut mock = Mock::default();
+    let mut replies = Vec::new();
+    for environment in [ENV, ENV_620] {
+        let mut kernel = KernelFile::<16, 8>::new();
+        for (command, fill) in cases {
+            let route = ioctl::route_for(environment.abi, command).unwrap();
+            let mut block = vec![0u8; route.size];
+            for (offset, bytes) in fill {
+                block[*offset..*offset + bytes.len()].copy_from_slice(bytes);
+            }
+            assert_eq!(
+                kernel.ioctl(&environment, &mut mock, command, &mut block, false, None),
+                Ok(0),
+                "{}",
+                route.name
+            );
+            assert_eq!(ioctl::get32(&block, route.status), 0, "{}", route.name);
+            replies.push(block);
+        }
+        assert!(!kernel.is_va_space());
+    }
+    assert_eq!(replies[..7], replies[7..]);
+    // A file without a VA space still refuses a main-device tools command.
+    let mut kernel = KernelFile::<16, 8>::new();
+    let mut block = [0u8; 4];
+    assert_eq!(
+        kernel.ioctl(
+            &ENV_620,
+            &mut mock,
+            ioctl::UVM_TOOLS_FLUSH_EVENTS,
+            &mut block,
+            false,
+            None
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&block, 0), status::ILLEGAL_ACTION.0);
+    assert!(mock.taken().is_empty());
+}
+
+/// The shape of the UVM part of libcuda 620.73.04's `cuda-probe` run on the stock driver
+/// (an RTX 4090 capture, seq 12-585, not in this repository: one context, 8 graphics + 8
+/// copy channels, a few external allocations, the semaphore pool and the SKED range, then
+/// the teardown), with synthetic handles and addresses. Runs through both file objects
+/// (`File` and the kernel's `KernelFile`); every reply must be identical between them and
+/// every status what the stock module returned (NV_OK), except UVM_MM_INITIALIZE, which
+/// this module answers NV_WARN_NOTHING_TO_DO (no MMU notifiers, a documented reply).
+#[test]
+fn libcuda_620_sequence_runs_on_both_file_objects() {
+    let mut va_file = TestFile::open();
+    let mut mm_file = TestFile::open();
+    let mut kernel = KernelFile::<64, 40>::new();
+    let mut kernel_mm = KernelFile::<64, 40>::new();
+    let (mut mock, mut kernel_mock) = (Mock::default(), Mock::default());
+    let mut step = |command: u32, fill: &[(usize, &[u8])], expected: u32| {
+        let route = ioctl::route_for(UvmAbi::R620, command).unwrap();
+        let mut block = vec![0u8; route.size];
+        for (offset, bytes) in fill {
+            block[*offset..*offset + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut kernel_block = block.clone();
+        let (returned, kernel_returned) = if command == ioctl::UVM_MM_INITIALIZE {
+            (
+                mm_file.ioctl(
+                    &ENV_620,
+                    &mut mock,
+                    command,
+                    &mut block,
+                    MmTarget::Other(&mut va_file),
+                ),
+                kernel_mm.ioctl(
+                    &ENV_620,
+                    &mut kernel_mock,
+                    command,
+                    &mut kernel_block,
+                    false,
+                    Some(&mut kernel),
+                ),
+            )
+        } else {
+            (
+                va_file.ioctl(&ENV_620, &mut mock, command, &mut block, MmTarget::NotUvm),
+                kernel.ioctl(
+                    &ENV_620,
+                    &mut kernel_mock,
+                    command,
+                    &mut kernel_block,
+                    false,
+                    None,
+                ),
+            )
+        };
+        assert_eq!(
+            (returned, kernel_returned),
+            (Ok(0), Ok(0)),
+            "{}",
+            route.name
+        );
+        assert_eq!(block, kernel_block, "{}", route.name);
+        assert_eq!(
+            ioctl::get32(&block, route.status),
+            expected,
+            "{}",
+            route.name
+        );
+        block
+    };
+    let u32le = |value: u32| value.to_le_bytes();
+    let u64le = |value: u64| value.to_le_bytes();
+    step(ioctl::UVM_INITIALIZE, &[], 0);
+    step(
+        ioctl::UVM_MM_INITIALIZE,
+        &[(0, &u32le(10))],
+        status::WARN_NOTHING_TO_DO.0,
+    );
+    step(ioctl::UVM_PAGEABLE_MEM_ACCESS, &[], 0);
+    let registered = step(
+        ioctl::UVM_REGISTER_GPU,
+        &[(0, &UUID_A), (0x18, &(-1i32).to_le_bytes())],
+        0,
+    );
+    // gpu_uuid copied back, no NUMA (numaEnabled 0, numaNodeId -1).
+    assert_eq!(
+        (
+            &registered[..16],
+            registered[0x10],
+            ioctl::get32(&registered, 0x14)
+        ),
+        (&UUID_A[..], 0, u32::MAX)
+    );
+    step(ioctl::UVM_PAGEABLE_MEM_ACCESS_ON_GPU, &[(0, &UUID_A)], 0);
+    let va_space = [
+        (0, &UUID_A[..]),
+        (0x10, &u32le(8)[..]),
+        (0x14, &u32le(0xc1d0_0030)[..]),
+        (0x18, &u32le(0x5c00_0007)[..]),
+    ];
+    step(ioctl::UVM_REGISTER_GPU_VASPACE, &va_space, 0);
+    // External allocations: CREATE_EXTERNAL_RANGE + MAP_EXTERNAL_ALLOCATION pairs.
+    let externals = [
+        (0x2_0000_0000u64, 0x40_0000u64),
+        (0x2_0040_0000, 0x20_0000),
+        (0x2_0060_0000, 0x20_0000),
+        (0x7f09_0000_0000, 0x400_0000),
+        (0x100_0000_0000, 0x200_0000),
+    ];
+    for (base, length) in externals {
+        step(
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &[(0, &u64le(base)), (8, &u64le(length))],
+            0,
+        );
+        step(
+            ioctl::UVM_MAP_EXTERNAL_ALLOCATION,
+            &[
+                (0, &u64le(base)),
+                (8, &u64le(length)),
+                (0x18, &attributes(&UUID_A, [1, 0, 0, 0, 0])),
+                (0x2418, &u64le(1)),
+                (0x2420, &u32le(8)),
+                (0x2424, &u32le(0xc1d0_0030)),
+                (0x2428, &u32le(0x5c00_0010)),
+            ],
+            0,
+        );
+    }
+    // 8 graphics channels in libcuda's window, then 8 copy channels with base = length = 0.
+    let graphics: Vec<u32> = (0..8).map(|n| 0x5c00_0019 + 4 * n).collect();
+    let copies: Vec<u32> = (0..8).map(|n| 0x5c00_003d + 3 * n).collect();
+    for (channel, window) in graphics
+        .iter()
+        .map(|channel| (*channel, (0x2_0380_0000u64, 0x2a1_a000u64)))
+        .chain(copies.iter().map(|channel| (*channel, (0, 0))))
+    {
+        step(
+            ioctl::UVM_REGISTER_CHANNEL,
+            &[
+                (0, &UUID_A),
+                (0x10, &u32le(8)),
+                (0x14, &u32le(0xc1d0_0030)),
+                (0x18, &u32le(channel)),
+                (0x20, &u64le(window.0)),
+                (0x28, &u64le(window.1)),
+            ],
+            0,
+        );
+    }
+    step(
+        ioctl::UVM_ALLOC_SEMAPHORE_POOL,
+        &[
+            (0, &u64le(0x2_0680_0000)),
+            (8, &u64le(0x20_0000)),
+            (0x10, &attributes(&UUID_A, [1, 1, 0, 0, 0])),
+            (0x2410, &u64le(1)),
+        ],
+        0,
+    );
+    step(
+        ioctl::UVM_VALIDATE_VA_RANGE,
+        &[(0, &u64le(0x2_0680_0000)), (8, &u64le(0x20_0000))],
+        0,
+    );
+    step(
+        ioctl::UVM_MAP_DYNAMIC_PARALLELISM_REGION,
+        &[
+            (0, &u64le(0x100_04c0_0000)),
+            (8, &u64le(0x1000)),
+            (0x10, &UUID_A),
+        ],
+        0,
+    );
+    // Teardown in libcuda's order: frees by base, channels by {hClient, hChannel}.
+    for base in [0x7f09_0000_0000u64, 0x100_0000_0000, 0x100_04c0_0000] {
+        let freed = step(ioctl::UVM_FREE, &[(0, &u64le(base))], 0);
+        assert_eq!(ioctl::get64(&freed, 0), base);
+    }
+    for channel in graphics.iter().chain(copies.iter()) {
+        step(
+            ioctl::UVM_UNREGISTER_CHANNEL,
+            &[(0, &u32le(0xc1d0_0030)), (4, &u32le(*channel))],
+            0,
+        );
+    }
+    for base in [
+        0x2_0060_0000u64,
+        0x2_0040_0000,
+        0x2_0000_0000,
+        0x2_0680_0000,
+    ] {
+        step(ioctl::UVM_FREE, &[(0, &u64le(base))], 0);
+    }
+    step(ioctl::UVM_UNREGISTER_GPU_VASPACE, &[(0, &UUID_A)], 0);
+    // A second context reuses the same GPU VA space handle.
+    step(ioctl::UVM_REGISTER_GPU_VASPACE, &va_space, 0);
+    step(ioctl::UVM_UNREGISTER_GPU_VASPACE, &[(0, &UUID_A)], 0);
+    let space = va_file.va_space().unwrap();
+    assert_eq!(
+        (space.ranges().count(), space.registered_channels()),
+        (0, 0)
+    );
+    let kernel_space = kernel.va_space().unwrap();
+    assert_eq!(
+        (
+            kernel_space.ranges().count(),
+            kernel_space.registered_channels()
+        ),
+        (0, 0)
+    );
+    assert_eq!(mock.taken(), kernel_mock.taken());
+}
+
+#[test]
+#[ignore = "needs NV_RS_UVM_IOCTL_LAYOUT_620 and NV_RS_UVM_IOCTL_LAYOUT (the records of \
+            tools/check_uvm_ioctl_layout.py --abi 620 and --abi 580)"]
+fn ioctl_layout_620_matches_the_public_headers() {
+    let read = |name| std::fs::read_to_string(std::env::var(name).unwrap()).unwrap();
+    let (text, text_580) = (
+        read("NV_RS_UVM_IOCTL_LAYOUT_620"),
+        read("NV_RS_UVM_IOCTL_LAYOUT"),
+    );
+    let hex = |text: &str| usize::from_str_radix(text, 16).unwrap();
+    // ioctl_layout_matches_the_public_headers checks the fields the handlers read against
+    // the 580.178.04 record. Every field 620.73.04 keeps must sit where it sat there; the
+    // changed blocks are UVM_FREE {base} (uvm_ioctl.h:383-388) and UVM_UNREGISTER_CHANNEL
+    // {hClient, hChannel} (uvm_ioctl.h:329-336).
+    let changed: &[(&str, &str, usize, usize)] = &[
+        ("UVM_FREE", "base", 0, 8),
+        ("UVM_UNREGISTER_CHANNEL", "hClient", 0, 4),
+        ("UVM_UNREGISTER_CHANNEL", "hChannel", 4, 4),
+    ];
+    let fields_580: Vec<Vec<&str>> = text_580
+        .lines()
+        .map(|line| line.split(' ').collect::<Vec<_>>())
+        .filter(|field| field[0] == "field" && field[2] != "rmStatus")
+        .collect();
+    let kept_580 = fields_580
+        .iter()
+        .filter(|field| {
+            !field[1].contains("RANGE_GROUP")
+                && field[1] != "UVM_FREE"
+                && field[1] != "UVM_UNREGISTER_CHANNEL"
+        })
+        .count();
+    let (mut routes, mut tools, mut fields, mut attribute_fields) = (0, 0, 0, 0);
+    for line in text.lines().filter(|line| !line.starts_with('#')) {
+        let field: Vec<&str> = line.split(' ').collect();
+        match field[0] {
+            "ioctl" | "tools" => {
+                // uvm.c:1018-1060 in source order, then uvm_tools.c:673-679.
+                let route = if field[0] == "ioctl" {
+                    ioctl::ROUTES_620[routes]
+                } else {
+                    ioctl::TOOLS_ROUTES_620[tools]
+                };
+                assert_eq!(
+                    (
+                        hex(field[1]) as u32,
+                        field[2],
+                        hex(field[3]),
+                        hex(field[4]),
+                        field[5] == "1",
+                        field[6] == "1"
+                    ),
+                    (
+                        route.command,
+                        route.name,
+                        route.size,
+                        route.status,
+                        route.needs_va_space,
+                        route.heap
+                    ),
+                    "{line}"
+                );
+                if field[0] == "ioctl" {
+                    routes += 1;
+                } else {
+                    tools += 1;
+                }
+            }
+            "field" if field[2] == "rmStatus" => {
+                let route = ioctl::ROUTES_620
+                    .iter()
+                    .chain(ioctl::TOOLS_ROUTES_620.iter())
+                    .find(|route| route.name == field[1])
+                    .unwrap();
+                assert_eq!((hex(field[3]), hex(field[4])), (route.status, 4));
+            }
+            "field" => {
+                let expected = match changed
+                    .iter()
+                    .find(|entry| entry.0 == field[1] && entry.1 == field[2])
+                {
+                    Some(entry) => (entry.2, entry.3),
+                    None => {
+                        let old = fields_580
+                            .iter()
+                            .find(|old| old[1] == field[1] && old[2] == field[2])
+                            .unwrap_or_else(|| panic!("{line} is not in the 580 record"));
+                        (hex(old[3]), hex(old[4]))
+                    }
+                };
+                assert_eq!((hex(field[3]), hex(field[4])), expected, "{line}");
+                fields += 1;
+            }
+            "attributes" => assert_eq!(hex(field[1]), ioctl::ATTRIBUTES_SIZE),
+            "attribute" => {
+                // Each record, in header order, against ATTRIBUTE_LAYOUT, the layout
+                // MappingAttributes::read takes apart.
+                let expected = ATTRIBUTE_LAYOUT
+                    .get(attribute_fields)
+                    .unwrap_or_else(|| panic!("{line}: more than six attribute records"));
+                assert_eq!(
+                    (field[1], hex(field[2]), hex(field[3])),
+                    *expected,
+                    "{line}"
+                );
+                attribute_fields += 1;
+            }
+            "constant" => {
+                let value = u64::from_str_radix(field[2], 16).unwrap();
+                let expected = match field[1] {
+                    "UVM_DEINITIALIZE" => u64::from(ioctl::UVM_DEINITIALIZE),
+                    "UVM_MAX_GPUS" => ioctl::MAX_GPUS as u64,
+                    "UVM_INIT_FLAGS_MASK" => ioctl::init_flags_mask(UvmAbi::R620),
+                    other => panic!("constant {other}"),
+                };
+                assert_eq!(value, expected, "{line}");
+            }
+            other => panic!("record {other}"),
+        }
+    }
+    assert_eq!(
+        (routes, tools, fields, attribute_fields),
+        (
+            ioctl::ROUTES_620.len(),
+            ioctl::TOOLS_ROUTES_620.len(),
+            kept_580 + changed.len(),
+            6
+        )
+    );
+}
+
+#[test]
+#[ignore = "needs NV_RS_UVM_CAPTURE_620 (an nv_ioctl_capture JSONL of libcuda 620.73.04 on \
+            the stock driver)"]
+fn captured_620_uvm_requests_replay_with_the_stock_statuses() {
+    // Each UVM line holds the first 512 bytes of the parameter block before ("in") and
+    // after ("out") the ioctl. The two big blocks (MAP_EXTERNAL_ALLOCATION 0x2430,
+    // ALLOC_SEMAPHORE_POOL 0x2420) are cut there: their gpuAttributesCount is set to 1 (one
+    // GPU, one attribute entry in the captured part) and their status, not captured, must
+    // be NV_OK, as the run went on. Everything else replays as captured, and the status
+    // must equal the stock module's, except MM_INITIALIZE (WARN_NOTHING_TO_DO here, no MMU
+    // notifiers). The backend accepts every request, like the 580 replay above.
+    let text = std::fs::read_to_string(std::env::var("NV_RS_UVM_CAPTURE_620").unwrap()).unwrap();
+    let mut va_file = File::<256, 80>::open();
+    let mut mm_file = File::<256, 80>::open();
+    let mut mock = Mock::default();
+    let mut counts = std::collections::BTreeMap::<u32, usize>::new();
+    for line in text
+        .lines()
+        .filter(|line| json(line, "dev") == "/dev/nvidia-uvm")
+    {
+        let command =
+            u32::from_str_radix(json(line, "request").trim_start_matches("0x"), 16).unwrap();
+        let parse = |key| -> Vec<u8> {
+            let text = json(line, key);
+            (0..text.len() / 2)
+                .map(|at| u8::from_str_radix(&text[2 * at..2 * at + 2], 16).unwrap())
+                .collect()
+        };
+        let (before, after) = (parse("in"), parse("out"));
+        if command == ioctl::UVM_DEINITIALIZE {
+            continue;
+        }
+        let route = ioctl::route_for(UvmAbi::R620, command)
+            .unwrap_or_else(|| panic!("libcuda issued {command:#x}"));
+        let mut block = vec![0u8; route.size];
+        let captured = before.len().min(route.size);
+        block[..captured].copy_from_slice(&before[..captured]);
+        let cut = route.size > before.len();
+        match command {
+            ioctl::UVM_MAP_EXTERNAL_ALLOCATION => put64(&mut block, 0x2418, 1),
+            ioctl::UVM_ALLOC_SEMAPHORE_POOL => put64(&mut block, 0x2410, 1),
+            _ => assert!(!cut, "{}", route.name),
+        }
+        let returned = if command == ioctl::UVM_MM_INITIALIZE {
+            mm_file.ioctl(
+                &ENV_620,
+                &mut mock,
+                command,
+                &mut block,
+                MmTarget::Other(&mut va_file),
+            )
+        } else {
+            va_file.ioctl(&ENV_620, &mut mock, command, &mut block, MmTarget::NotUvm)
+        };
+        assert_eq!(returned, Ok(0), "{} seq {}", route.name, json(line, "seq"));
+        let status = ioctl::get32(&block, route.status);
+        let expected = if cut {
+            0
+        } else if command == ioctl::UVM_MM_INITIALIZE {
+            status::WARN_NOTHING_TO_DO.0
+        } else {
+            ioctl::get32(&after, route.status)
+        };
+        assert_eq!(status, expected, "{} seq {}", route.name, json(line, "seq"));
+        *counts.entry(command).or_default() += 1;
+    }
+    std::println!("{counts:x?}");
+    let va_space = va_file.va_space().unwrap();
+    assert_eq!(
+        (va_space.ranges().count(), va_space.registered_channels()),
+        (0, 0),
+        "libcuda freed every range and unregistered every channel"
+    );
 }
