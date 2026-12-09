@@ -769,10 +769,10 @@ pub(crate) fn gpu_released(gpu_id: u32, owner: usize) {
     }
     g.uvmch.users -= 1;
     if g.uvmch.users == 0 {
-        // the replayable fault buffer's poller stops before the channel goes, its UNREGISTER after (managed plan S3b,
-        // `uvm_r620_faults=2`; stock's `remove_gpu`: `uvm_parent_gpu_disable_isr`, then `deinit_gpu`, then
-        // `deinit_parent_gpu` -> the fault buffer's deinit, uvm_gpu.c:2886-2900, 1805-1814); nothing with 0 or 1
-        crate::uvm_r620::before_channel_destroy();
+        // the replayable fault buffer's IRQ / poller stops before the channel goes, its UNREGISTER after (managed plan
+        // S3b / S7; stock's `remove_gpu`: `uvm_parent_gpu_disable_isr`, then `deinit_gpu`, then `deinit_parent_gpu` ->
+        // the fault buffer's deinit, uvm_gpu.c:2886-2900, 1805-1814); nothing with 0 or 1
+        crate::uvm_r620::before_channel_destroy(g);
         destroy(g);
         crate::uvm_r620::last_release(g);
     }

@@ -123,6 +123,9 @@ def validate_guest_results(results, serial, iommu):
     # failure is required to be absent, so logs recorded before the test existed stay valid.
     if "NV_RS_VM_R620_POLL_FAIL" in serial:
         errors.append("R620 fault poller start/stop test failed")
+    # Managed plan S7: fault IRQ raw spinlock + dedicated nr_work start/kick/disarm/stop guest check.
+    if "NV_RS_VM_R620_IRQ_FAIL" in serial:
+        errors.append("R620 fault IRQ / nr_work guest test failed")
     for mode in (2, 4, "LAZY"):
         if f"NV_RS_VM_CLEAN_UNLOAD_{mode}" not in serial:
             errors.append(f"missing clean unload for load {mode}")

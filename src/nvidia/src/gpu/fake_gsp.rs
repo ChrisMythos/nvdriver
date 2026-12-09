@@ -86,6 +86,7 @@ struct Inner {
     held: VecDeque<(Vec<u8>, usize)>,
     faults: VecDeque<Fault>,
     gmc_init_payload: Vec<u8>,
+    control_replies: Vec<(u32, Vec<u8>)>,
     requests: Vec<Request>,
     violations: Vec<String>,
     last_rm_sequence: Option<u32>,
@@ -144,6 +145,7 @@ impl FakeGsp {
             held: VecDeque::new(),
             faults: VecDeque::new(),
             gmc_init_payload: vec![0; 16],
+            control_replies: Vec::new(),
             requests: Vec::new(),
             violations: Vec::new(),
             last_rm_sequence: None,
@@ -171,6 +173,34 @@ impl FakeGsp {
     }
     pub fn set_gmc_init_payload(&self, payload: &[u8]) {
         self.0.borrow_mut().gmc_init_payload = payload.to_vec();
+    }
+    /// Override the parameter bytes returned by `GSP_RM_CONTROL` for a specific RM control command.
+    pub fn set_control_reply(&self, cmd: u32, params: Vec<u8>) {
+        let mut s = self.0.borrow_mut();
+        if let Some((_, existing)) = s.control_replies.iter_mut().find(|(c, _)| *c == cmd) {
+            *existing = params;
+        } else {
+            s.control_replies.push((cmd, params));
+        }
+    }
+    /// Unsolicited GMCAPI fire-and-forget notification placed on the status queue (e.g. `MMU_FAULT_QUEUED`).
+    pub fn push_gmcapi_event(&self, command_id: u32, payload: &[u8]) {
+        let mut frame =
+            vec![
+                0u8;
+                MSG_ELEM_HDR_620_NO_ENC + super::gsp_rpc::GMCAPI_HEADER_BYTES + payload.len()
+            ];
+        let total = pack_gmcapi_620(
+            &mut frame,
+            GmcApiHeader::request(command_id, payload.len() as u32, 0, 0),
+            payload,
+        )
+        .unwrap();
+        frame.truncate(total);
+        let pages = total.div_ceil(MSG_PAGE_BYTES);
+        let mut s = self.0.borrow_mut();
+        s.out.push_back((frame, pages));
+        s.pump();
     }
     /// Fail the n-th (0-based, counted from now) DMA read / write.
     pub fn fail_dma_read_after(&self, n: u32) {
@@ -393,11 +423,20 @@ impl Inner {
         self.pump();
     }
 
-    fn default_body(function: u32, payload: &[u8], embedded: u32) -> Vec<u8> {
+    fn default_body(&self, function: u32, payload: &[u8], embedded: u32) -> Vec<u8> {
         let mut body = payload.to_vec();
         match function {
             func::GSP_RM_CONTROL if body.len() >= 0x28 => {
-                body[0x0c..0x10].copy_from_slice(&embedded.to_le_bytes())
+                body[0x0c..0x10].copy_from_slice(&embedded.to_le_bytes());
+                if embedded == 0 {
+                    let cmd = rd32(&body, 8);
+                    if let Some((_, reply_params)) =
+                        self.control_replies.iter().find(|(c, _)| *c == cmd)
+                    {
+                        let n = reply_params.len().min(body.len() - 0x28);
+                        body[0x28..0x28 + n].copy_from_slice(&reply_params[..n]);
+                    }
+                }
             }
             func::GSP_RM_ALLOC if body.len() >= 0x20 => {
                 body[0x10..0x14].copy_from_slice(&embedded.to_le_bytes())
@@ -417,7 +456,7 @@ impl Inner {
         } else {
             0
         };
-        let mut body = Self::default_body(request.function, payload, embedded);
+        let mut body = self.default_body(request.function, payload, embedded);
         let mut header = RpcHeader {
             rpc_result: 0,
             rpc_result_private: 0,

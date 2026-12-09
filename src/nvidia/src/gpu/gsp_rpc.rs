@@ -98,13 +98,16 @@ pub const GMCAPI_HEADER_BYTES: usize = 0x28;
 pub const GMCAPI_HEADER_COMMAND_ID_MASK: u32 = 0x00ff_ffff;
 pub const GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE: u32 = 0x0100_0000;
 
-/// Exact 620.70.06 `GMCAPI_COMMANDS` IDs (`gmcapi_table.h`, category `GSP_MGMT = 0x01`).
+/// Exact 620.70.06 `GMCAPI_COMMANDS` IDs (`gmcapi_table.h`, categories `GSP_MGMT = 0x01`, `MEMORY_MGMT = 0x04`).
 pub mod gmcapi_cmd {
     pub const GSP_INIT: u32 = 0x0001_0001;
     pub const EXEC_GENERIC_BOOTLOADER: u32 = 0x0001_0002;
     pub const EXEC_HS_BINARY: u32 = 0x0001_0003;
     pub const GSP_SUSPEND: u32 = 0x0001_0004;
     pub const GSP_RESUME_DONE: u32 = 0x0001_0005;
+    /// `GMCAPI_ID(MEMORY_MGMT, 0x0001)` (`gmcapi_table.h:286-293`): fire-and-forget notification
+    /// that GSP-RM pushed a non-replayable MMU fault packet into the client shadow queue.
+    pub const MMU_FAULT_QUEUED: u32 = 0x0004_0001;
 }
 
 /// Exact `mctpCreateTransportHeader(som, eom, seid, deid, seq)` (`mctp_format.h:82`).

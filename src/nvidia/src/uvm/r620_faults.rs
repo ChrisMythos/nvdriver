@@ -96,6 +96,8 @@ pub const INTR_MAX_TABLE_SIZE: u32 = 128;
 pub const INTR_TABLE_ENTRY_BYTES: usize = 16;
 /// `table` of the parameters, after `tableLen`.
 pub const INTR_TABLE_OFFSET: usize = 4;
+/// `NV2080_INTR_CATEGORY_UVM_OWNED` (ctrl2080mc.h:346): the subtree category owning replayable faults.
+pub const INTR_CATEGORY_UVM_OWNED: usize = 5;
 /// `NV2080_INTR_CATEGORY_ENUM_COUNT` (ctrl2080mc.h:349) of 620: the entries of `subtreeMap`.
 pub const INTR_CATEGORY_ENUM_COUNT: usize = 8;
 /// `subtreeMap` of the parameters: 8-aligned `NV2080_INTR_CATEGORY_SUBTREE_MAP` (one `NvU64`, ctrl2080mc.h:354-357).
@@ -115,11 +117,20 @@ pub const FAULT_BUFFER_MAX_PAGES: u32 = 256;
 pub const RM_PAGE_SIZE: u32 = 0x1000;
 /// `NVC369_BUF_SIZE` (clc369.h): one fault packet.
 pub const ENTRY_BYTES: u32 = 32;
+/// `MC_ENGINE_IDX_GSP` (engine_idx.h:90), the engine raising `SWGEN0` on GSP->CPU status-queue events.
+pub const MC_ENGINE_IDX_GSP: u16 = 50;
 /// `MC_ENGINE_IDX_REPLAYABLE_FAULT` (engine_idx.h:101), the engine `kgmmuGetFaultRegisterMappings_TU102` asks the
 /// interrupt table for (kern_gmmu_tu102.c:206).
 pub const MC_ENGINE_IDX_REPLAYABLE_FAULT: u16 = 59;
 /// `NV_INTR_VECTOR_INVALID` (dev_ctrl_defines.h:87).
 pub const NV_INTR_VECTOR_INVALID: u32 = u32::MAX;
+
+fn rd64(p: &[u8], at: usize) -> Option<u64> {
+    let b = p.get(at..at.checked_add(8)?)?;
+    Some(u64::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+    ]))
+}
 
 fn rd32(p: &[u8], at: usize) -> Option<u32> {
     let b = p.get(at..at.checked_add(4)?)?;
@@ -250,6 +261,35 @@ pub fn intr_table_entry(p: &[u8], engine: u16) -> Result<Option<IntrEntry>, Tabl
     Ok(None)
 }
 
+/// Decodes `subtreeMap[category].subtreeMask` from an `INTR_GET_KERNEL_TABLE` 620 reply
+/// (`ctrl2080internal.h:1496`, `ctrl2080mc.h:340-357`).
+pub fn intr_subtree_mask(p: &[u8], category: usize) -> Result<u64, TableError> {
+    if p.len() < INTR_GET_KERNEL_TABLE_PARAMS || category >= INTR_CATEGORY_ENUM_COUNT {
+        return Err(TableError::Short);
+    }
+    let len = rd32(p, 0).ok_or(TableError::Short)?;
+    if len > INTR_MAX_TABLE_SIZE {
+        return Err(TableError::OutOfRange(len));
+    }
+    rd64(p, INTR_SUBTREE_MAP_OFFSET + 8 * category).ok_or(TableError::Short)
+}
+
+/// Decodes all 8 `subtreeMap[0..8]` masks from an `INTR_GET_KERNEL_TABLE` 620 reply.
+pub fn intr_subtree_maps(p: &[u8]) -> Result<[u64; INTR_CATEGORY_ENUM_COUNT], TableError> {
+    if p.len() < INTR_GET_KERNEL_TABLE_PARAMS {
+        return Err(TableError::Short);
+    }
+    let len = rd32(p, 0).ok_or(TableError::Short)?;
+    if len > INTR_MAX_TABLE_SIZE {
+        return Err(TableError::OutOfRange(len));
+    }
+    let mut out = [0u64; INTR_CATEGORY_ENUM_COUNT];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = rd64(p, INTR_SUBTREE_MAP_OFFSET + 8 * i).ok_or(TableError::Short)?;
+    }
+    Ok(out)
+}
+
 // ---- the VF registers (tu102 dev_vm.h:24-113; ga102 dev_vm.h:49-50) ----
 
 /// `DRF_BASE(NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET)` (tu102 dev_vm.h:28): `gpuGetVirtRegPhysOffset_TU102`
@@ -272,6 +312,15 @@ pub const VF_CPU_INTR_LEAF: u32 = VF_BASE + 0x1000;
 pub const VF_CPU_INTR_LEAF_EN_SET: u32 = VF_BASE + 0x1200;
 /// `NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_LEAF_EN_CLEAR(i)` (tu102 dev_vm.h:62): `0x1400 + i * 4`.
 pub const VF_CPU_INTR_LEAF_EN_CLEAR: u32 = VF_BASE + 0x1400;
+/// `NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_TOP(0)` (ga102 dev_vm.h:26-32): `0x1600`.
+pub const VF_CPU_INTR_TOP: u32 = VF_BASE + 0x1600;
+/// `NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_TOP_EN_SET(0)` (ga102 dev_vm.h:33-40): `0x1608`.
+pub const VF_CPU_INTR_TOP_EN_SET: u32 = VF_BASE + 0x1608;
+/// `NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_TOP_EN_CLEAR(0)` (ga102 dev_vm.h:41-48): `0x1610`.
+pub const VF_CPU_INTR_TOP_EN_CLEAR: u32 = VF_BASE + 0x1610;
+/// `DEVICE_BASE(NV_PCFG) + NV_XVE_CYA_2` (ad102/dev_nv_pcfg_xve_regmap.h:27, gm107/dev_nv_xve.h:163,
+/// kernel_bif_gm107.c:134-149): write 0 in top-half to re-arm single MSI on TU102..AD107.
+pub const PCFG_XVE_CYA_2: u32 = 0x0008_8704;
 /// `NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_LEAF__SIZE_1` (ga102 dev_vm.h:50; tu102 dev_vm.h:55): 8 leaf registers.
 pub const CPU_INTR_LEAVES: u32 = 8;
 /// `NV_PFB_PRI_MMU_PAGE_FAULT_CTRL_PRF_FILTER` (hwref/turing/tu102/dev_fb.h:35-37).
@@ -322,6 +371,22 @@ impl LeafBit {
     pub const fn leaf_en_clear_reg(&self) -> u32 {
         VF_CPU_INTR_LEAF_EN_CLEAR + 4 * self.leaf
     }
+
+    /// The top-level subtree owning this leaf (`NV_CTRL_INTR_LEAF_IDX_TO_SUBTREE`, dev_ctrl_defines.h:77-78:
+    /// `leaf / 2`, e.g. leaf 2 -> subtree 1 = `NV_CPU_INTR_UVM_SUBTREE_START`).
+    pub const fn subtree(&self) -> u32 {
+        self.leaf / 2
+    }
+
+    /// The `CPU_INTR_TOP(0)` / `TOP_EN_*` bit for this leaf's subtree (`1 << subtree()`).
+    pub const fn top_bit(&self) -> u32 {
+        1 << self.subtree()
+    }
+
+    /// Whether this leaf's subtree is present in a `subtreeMap[category].subtreeMask` bitmask.
+    pub const fn in_subtree_mask(&self, mask: u64) -> bool {
+        (mask & (1u64 << self.subtree())) != 0
+    }
 }
 
 // ---- the S3a probe ----
@@ -350,7 +415,7 @@ pub enum Answer<T> {
     Malformed,
 }
 
-/// The replayable buffer's registers as the probe read them (raw values; `None`: the read was refused).
+/// The replayable buffer's registers as the probe read them (raw values; `None`: the read was refused or not requested).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RegSnapshot {
     pub get: Option<u32>,
@@ -359,6 +424,12 @@ pub struct RegSnapshot {
     /// `CPU_INTR_LEAF(leaf)` and `CPU_INTR_LEAF_EN_SET(leaf)`, read only when the vector named a leaf.
     pub leaf: Option<u32>,
     pub leaf_en_set: Option<u32>,
+    /// S7a read-only probe fields (`uvm_r620_fault_irq=2`): `CPU_INTR_TOP(0)`, `CPU_INTR_TOP_EN_SET(0)`,
+    /// and all 8 VF leaf / leaf-enable registers. `None` when S7a tree dump is not requested.
+    pub top: Option<u32>,
+    pub top_en_set: Option<u32>,
+    pub all_leaves: [Option<u32>; CPU_INTR_LEAVES as usize],
+    pub all_leaf_en: [Option<u32>; CPU_INTR_LEAVES as usize],
 }
 
 impl RegSnapshot {
@@ -396,6 +467,12 @@ pub struct ProbeReport {
     /// The leaf register and bit of its stall vector (`intrGetVectorFromEngineId(.., bNonStall = NV_FALSE)`,
     /// kern_gmmu_tu102.c:206).
     pub leaf: Option<LeafBit>,
+    /// `subtreeMap[NV2080_INTR_CATEGORY_UVM_OWNED]` (`subtreeMap[5]`) from the 620 interrupt table reply.
+    pub uvm_subtree_mask: Option<u64>,
+    /// All 8 `subtreeMap[0..8]` entries from the 620 interrupt table reply (for S7a diagnostics).
+    pub subtree_map: Option<[u64; INTR_CATEGORY_ENUM_COUNT]>,
+    /// The kernel interrupt table's `MC_ENGINE_IDX_GSP` (`50`) entry (for S7a / Phase 2 visibility).
+    pub gsp_entry: Option<IntrEntry>,
     pub regs: RegSnapshot,
 }
 
@@ -407,6 +484,15 @@ impl ProbeReport {
             self.regs.leaf? & lb.mask() != 0,
             self.regs.leaf_en_set? & lb.mask() != 0,
         ))
+    }
+
+    /// Whether the probed replayable fault `LeafBit` is valid and its subtree (`leaf / 2`) belongs to
+    /// `subtreeMap[NV2080_INTR_CATEGORY_UVM_OWNED]` (managed plan S7 invariant).
+    pub fn leaf_in_uvm_subtree(&self) -> bool {
+        let (Some(lb), Some(mask)) = (self.leaf, self.uvm_subtree_mask) else {
+            return false;
+        };
+        lb.in_subtree_mask(mask)
     }
 }
 
@@ -421,6 +507,17 @@ impl ProbeReport {
 /// table ([`INTR_GET_KERNEL_TABLE_PARAMS`], 0x850 bytes, too big for a kernel stack frame); it is zeroed before the
 /// control. A failed control does not stop the register reads, which need nothing from it but the leaf.
 pub fn probe(io: &mut impl ProbeIo, table: &mut [u8]) -> ProbeReport {
+    probe_with_irq_tree(io, table, false)
+}
+
+/// Like [`probe`], and when `full_irq_tree` is true (managed plan S7a read-only probe, `uvm_r620_fault_irq=2`),
+/// additionally reads `CPU_INTR_TOP(0)`, `CPU_INTR_TOP_EN_SET(0)`, and all 8 `CPU_INTR_LEAF` / `CPU_INTR_LEAF_EN_SET`
+/// registers (still zero CPU register writes).
+pub fn probe_with_irq_tree(
+    io: &mut impl ProbeIo,
+    table: &mut [u8],
+    full_irq_tree: bool,
+) -> ProbeReport {
     let mut si = [0u8; GMMU_GET_STATIC_INFO_PARAMS];
     let static_info = match io.internal_control(GMMU_GET_STATIC_INFO_CMD, &mut si) {
         Ok(0) => match GmmuStaticInfo::decode(&si) {
@@ -434,6 +531,9 @@ pub fn probe(io: &mut impl ProbeIo, table: &mut [u8]) -> ProbeReport {
         Answer::Ok(s) => Some(s.replayable()),
         _ => None,
     };
+    let mut uvm_subtree_mask = None;
+    let mut subtree_map = None;
+    let mut gsp_entry = None;
     let intr = if table.len() < INTR_GET_KERNEL_TABLE_PARAMS {
         Answer::Malformed
     } else {
@@ -444,7 +544,16 @@ pub fn probe(io: &mut impl ProbeIo, table: &mut [u8]) -> ProbeReport {
         }
         match io.internal_control(INTR_GET_KERNEL_TABLE_CMD, t) {
             Ok(0) => match intr_table_entry(t, MC_ENGINE_IDX_REPLAYABLE_FAULT) {
-                Ok(e) => Answer::Ok(e),
+                Ok(e) => {
+                    if let Ok(maps) = intr_subtree_maps(t) {
+                        uvm_subtree_mask = Some(maps[INTR_CATEGORY_UVM_OWNED]);
+                        subtree_map = Some(maps);
+                    }
+                    if let Ok(ge) = intr_table_entry(t, MC_ENGINE_IDX_GSP) {
+                        gsp_entry = ge;
+                    }
+                    Answer::Ok(e)
+                }
                 Err(_) => Answer::Malformed,
             },
             Ok(st) => Answer::Status(st),
@@ -461,16 +570,32 @@ pub fn probe(io: &mut impl ProbeIo, table: &mut [u8]) -> ProbeReport {
         page_fault_ctrl: io.read32(VF_PAGE_FAULT_CTRL),
         leaf: None,
         leaf_en_set: None,
+        top: None,
+        top_en_set: None,
+        all_leaves: [None; CPU_INTR_LEAVES as usize],
+        all_leaf_en: [None; CPU_INTR_LEAVES as usize],
     };
     if let Some(lb) = leaf {
         regs.leaf = io.read32(lb.leaf_reg());
         regs.leaf_en_set = io.read32(lb.leaf_en_set_reg());
+    }
+    if full_irq_tree {
+        regs.top = io.read32(VF_CPU_INTR_TOP);
+        regs.top_en_set = io.read32(VF_CPU_INTR_TOP_EN_SET);
+        for i in 0..CPU_INTR_LEAVES as usize {
+            let off = 4 * i as u32;
+            regs.all_leaves[i] = io.read32(VF_CPU_INTR_LEAF + off);
+            regs.all_leaf_en[i] = io.read32(VF_CPU_INTR_LEAF_EN_SET + off);
+        }
     }
     ProbeReport {
         static_info,
         geometry,
         intr,
         leaf,
+        uvm_subtree_mask,
+        subtree_map,
+        gsp_entry,
         regs,
     }
 }

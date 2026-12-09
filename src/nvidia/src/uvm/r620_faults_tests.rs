@@ -470,6 +470,116 @@ fn the_probe_controls_on_the_wire() {
     assert_eq!(r.geometry, Some(Err(Unfit::Empty)));
     assert_eq!(r.intr, Answer::Ok(None));
     assert_eq!(r.leaf, None);
+    assert!(!r.leaf_in_uvm_subtree());
+}
+
+/// Managed plan S7a: 620 `0x850`-byte `INTR_GET_KERNEL_TABLE` response over `FakeGsp` carrying
+/// `MC_ENGINE_IDX_GSP` (50), `MC_ENGINE_IDX_REPLAYABLE_FAULT` (59, vector 0x40 -> leaf 2 bit 0
+/// subtree 1), and `subtreeMap[8]` (`subtreeMap[5] == 1 << 1`), plus full S7a read-only IRQ tree dump.
+#[test]
+fn fake_gsp_s7a_probe_extracts_subtree_map_gsp_entry_and_full_irq_tree() {
+    const INTERNAL_CLIENT: u32 = 0xc1d0_0000;
+    const INTERNAL_SUBDEVICE: u32 = 0x5d1d_0000;
+    struct OverFake {
+        host: Host,
+        reads: Vec<u32>,
+    }
+    impl ProbeIo for OverFake {
+        fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<u32, i32> {
+            let mut out = vec![0u8; RM_CONTROL_HEADER_BYTES + params.len()];
+            RmControlHeader {
+                client: INTERNAL_CLIENT,
+                object: INTERNAL_SUBDEVICE,
+                cmd,
+                status: 0,
+                params_size: params.len() as u32,
+            }
+            .encode(params, &mut out)
+            .unwrap();
+            let (h, n) = self
+                .host
+                .rpc(func::GSP_RM_CONTROL, &out, 8)
+                .map_err(|_| -5)?;
+            let reply = self.host.reply_payload(n);
+            let st = if h.rpc_result != 0 {
+                h.rpc_result
+            } else {
+                u32::from_le_bytes(reply[0x0c..0x10].try_into().unwrap())
+            };
+            if st == 0 {
+                params.copy_from_slice(
+                    &reply[RM_CONTROL_HEADER_BYTES..RM_CONTROL_HEADER_BYTES + params.len()],
+                );
+            }
+            Ok(st)
+        }
+        fn read32(&mut self, offset: u32) -> Option<u32> {
+            self.reads.push(offset);
+            Some(offset & 0xffff)
+        }
+    }
+
+    assert_eq!(VF_CPU_INTR_TOP, 0x00b8_1600);
+    assert_eq!(VF_CPU_INTR_TOP_EN_SET, 0x00b8_1608);
+    assert_eq!(VF_CPU_INTR_TOP_EN_CLEAR, 0x00b8_1610);
+    assert_eq!(PCFG_XVE_CYA_2, 0x0008_8704);
+    assert_eq!(MC_ENGINE_IDX_GSP, 50);
+    assert_eq!(INTR_CATEGORY_UVM_OWNED, 5);
+
+    let mut intr_reply = table(
+        &[
+            (MC_ENGINE_IDX_GSP, 0, 0x32, u32::MAX),
+            (MC_ENGINE_IDX_REPLAYABLE_FAULT, 0, 0x40, u32::MAX),
+        ],
+        2,
+    );
+    // subtreeMap[5] (UVM_OWNED) = 1 << 1 (subtree 1 covers leaves 2..3, vectors 64..127)
+    let uvm_mask = 1u64 << 1;
+    let map_off = INTR_SUBTREE_MAP_OFFSET + 8 * INTR_CATEGORY_UVM_OWNED;
+    intr_reply[map_off..map_off + 8].copy_from_slice(&uvm_mask.to_le_bytes());
+
+    let gsp = FakeGsp::new();
+    gsp.set_control_reply(
+        GMMU_GET_STATIC_INFO_CMD,
+        static_info_bytes(0x2_0000, 0, 0x4000, 0).to_vec(),
+    );
+    gsp.set_control_reply(INTR_GET_KERNEL_TABLE_CMD, intr_reply);
+
+    let mut io = OverFake {
+        host: Host::new(&gsp),
+        reads: Vec::new(),
+    };
+    let mut t = vec![0u8; INTR_GET_KERNEL_TABLE_PARAMS];
+    let r = probe_with_irq_tree(&mut io, &mut t, true);
+    gsp.assert_balanced();
+
+    let lb = r.leaf.unwrap();
+    assert_eq!(
+        (lb.vector, lb.leaf, lb.bit, lb.subtree(), lb.top_bit()),
+        (0x40, 2, 0, 1, 2)
+    );
+    assert_eq!(r.uvm_subtree_mask, Some(0x2));
+    assert!(r.leaf_in_uvm_subtree());
+    assert_eq!(
+        r.gsp_entry,
+        Some(IntrEntry {
+            engine_idx: MC_ENGINE_IDX_GSP,
+            pmc_intr_mask: 0,
+            vector_stall: 0x32,
+            vector_non_stall: u32::MAX,
+        })
+    );
+    assert_eq!(r.regs.top, Some(0x1600));
+    assert_eq!(r.regs.top_en_set, Some(0x1608));
+    for i in 0..CPU_INTR_LEAVES as usize {
+        assert_eq!(r.regs.all_leaves[i], Some(0x1000 + 4 * i as u32));
+        assert_eq!(r.regs.all_leaf_en[i], Some(0x1200 + 4 * i as u32));
+    }
+
+    // Mismatched subtreeMap[5] fails leaf_in_uvm_subtree() (fail safe to polling)
+    let mut bad = r;
+    bad.uvm_subtree_mask = Some(0x1);
+    assert!(!bad.leaf_in_uvm_subtree());
 }
 
 // ---- the packet decode ----

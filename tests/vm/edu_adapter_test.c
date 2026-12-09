@@ -424,6 +424,16 @@ void nv_rs_uvm_r620_fault_poll_stop(void);
 void nv_rs_uvm_r620_fault_lock(void);
 void nv_rs_uvm_r620_fault_unlock(void);
 u32 nv_rs_uvm_r620_fault_guest_passes(void);
+u32 nv_rs_uvm_r620_fault_irq(void);
+unsigned long nv_rs_uvm_r620_intr_lock_irqsave(void);
+void nv_rs_uvm_r620_intr_unlock_irqrestore(unsigned long flags);
+void nv_rs_uvm_r620_nr_work_start(void);
+void nv_rs_uvm_r620_nr_kick(void);
+void nv_rs_uvm_r620_nr_work_disarm(void);
+void nv_rs_uvm_r620_nr_work_stop(void);
+void nv_rs_uvm_r620_nr_guest_set_pending(u32 n);
+u32 nv_rs_uvm_r620_nr_guest_services(void);
+u32 nv_rs_uvm_r620_nr_guest_peeks(void);
 
 static void r620_fault_poll_cycles(void)
 {
@@ -446,6 +456,93 @@ static void r620_fault_poll_cycles(void)
         }
     }
     pr_info("NV_RS_VM_R620_POLL_PASS {\"cycles\":3}\n");
+}
+
+/* Managed plan S7: exercise the R620 fault IRQ raw spinlock (FaultIntr, standalone and nested under
+ * FaultService), uvm_r620_fault_irq default-0 parameter plumbing, and the dedicated nr_work start /
+ * empty-peek / immediate kick / concurrent kick-vs-stop / disarm lifecycle. Reports
+ * NV_RS_VM_R620_IRQ_PASS or _FAIL. */
+static void r620_fault_irq_cycles(void)
+{
+    unsigned long flags;
+    u32 peeks_before, peeks_after, peeks_settled;
+    u32 svc_before, svc_after, svc_settled;
+    int i, k;
+
+    /* Default MUST remain 0 unless explicitly opted in. */
+    if (nv_rs_uvm_r620_fault_irq() != 0) {
+        pr_err("NV_RS_VM_R620_IRQ_FAIL unexpected default param %u\n",
+               nv_rs_uvm_r620_fault_irq());
+        return;
+    }
+
+    /* Standalone FaultIntr + nested FaultService -> FaultIntr rank order. */
+    flags = nv_rs_uvm_r620_intr_lock_irqsave();
+    nv_rs_uvm_r620_intr_unlock_irqrestore(flags);
+    nv_rs_uvm_r620_fault_lock();
+    flags = nv_rs_uvm_r620_intr_lock_irqsave();
+    nv_rs_uvm_r620_intr_unlock_irqrestore(flags);
+    nv_rs_uvm_r620_fault_unlock();
+
+    for (i = 0; i < 3; i++) {
+        nv_rs_uvm_r620_nr_guest_set_pending(0);
+        peeks_before = nv_rs_uvm_r620_nr_guest_peeks();
+        svc_before = nv_rs_uvm_r620_nr_guest_services();
+        nv_rs_uvm_r620_nr_work_start();
+        msleep(15);
+        /* Empty queue: peeks advance, zero FaultService runs. */
+        if (nv_rs_uvm_r620_nr_guest_peeks() == peeks_before ||
+            nv_rs_uvm_r620_nr_guest_services() != svc_before) {
+            nv_rs_uvm_r620_nr_work_stop();
+            pr_err("NV_RS_VM_R620_IRQ_FAIL cycle %d empty peek %u->%u svc %u->%u\n",
+                   i, peeks_before, nv_rs_uvm_r620_nr_guest_peeks(),
+                   svc_before, nv_rs_uvm_r620_nr_guest_services());
+            return;
+        }
+        /* Queue 4 NR packets and kick immediately. */
+        nv_rs_uvm_r620_nr_guest_set_pending(4);
+        nv_rs_uvm_r620_nr_kick();
+        msleep(20);
+        if (nv_rs_uvm_r620_nr_guest_services() - svc_before < 4) {
+            nv_rs_uvm_r620_nr_work_stop();
+            pr_err("NV_RS_VM_R620_IRQ_FAIL cycle %d kick drain svc %u->%u\n",
+                   i, svc_before, nv_rs_uvm_r620_nr_guest_services());
+            return;
+        }
+        /* Rapid kicks right before synchronous stop: after stop returns, nothing runs again. */
+        for (k = 0; k < 8; k++)
+            nv_rs_uvm_r620_nr_kick();
+        nv_rs_uvm_r620_nr_work_stop();
+        /* Extra kick after stop must be a no-op (armed == false). */
+        nv_rs_uvm_r620_nr_guest_set_pending(1);
+        nv_rs_uvm_r620_nr_kick();
+        peeks_after = nv_rs_uvm_r620_nr_guest_peeks();
+        svc_after = nv_rs_uvm_r620_nr_guest_services();
+        msleep(20);
+        peeks_settled = nv_rs_uvm_r620_nr_guest_peeks();
+        svc_settled = nv_rs_uvm_r620_nr_guest_services();
+        if (peeks_settled != peeks_after || svc_settled != svc_after) {
+            pr_err("NV_RS_VM_R620_IRQ_FAIL cycle %d post-stop peek %u/%u svc %u/%u\n",
+                   i, peeks_after, peeks_settled, svc_after, svc_settled);
+            return;
+        }
+    }
+
+    /* Non-blocking disarm (storm-breaker fallback path) followed by kick + stop. */
+    nv_rs_uvm_r620_nr_guest_set_pending(0);
+    nv_rs_uvm_r620_nr_work_start();
+    nv_rs_uvm_r620_nr_work_disarm();
+    nv_rs_uvm_r620_nr_kick();
+    nv_rs_uvm_r620_nr_work_stop();
+    peeks_after = nv_rs_uvm_r620_nr_guest_peeks();
+    msleep(15);
+    if (nv_rs_uvm_r620_nr_guest_peeks() != peeks_after) {
+        pr_err("NV_RS_VM_R620_IRQ_FAIL disarm leaked requeue %u/%u\n",
+               peeks_after, nv_rs_uvm_r620_nr_guest_peeks());
+        return;
+    }
+
+    pr_info("NV_RS_VM_R620_IRQ_PASS {\"cycles\":3}\n");
 }
 #endif
 
@@ -482,6 +579,9 @@ static int rmapi_start(void)
     /* the R620 fault poller's work item, started and stopped (managed plan S3b); its result is only reported */
     if (!error)
         r620_fault_poll_cycles();
+    /* the R620 fault IRQ lock + dedicated nr_work lifecycle (managed plan S7) */
+    if (!error)
+        r620_fault_irq_cycles();
 #endif
     if (!error)
         return 0;

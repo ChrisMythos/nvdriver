@@ -52,3 +52,9 @@ endif
 ifeq ($(shell grep -qs 'register_shrinker.struct shrinker .shrinker,' $(NV_RS_SHRINKER_H) && echo y),y)
 ccflags-y += -DNV_RS_HAVE_REGISTER_SHRINKER_FMT
 endif
+
+# system_percpu_wq replaced deprecated system_wq in 6.19+/7.x
+NV_RS_WORKQUEUE_H := $(srctree)/include/linux/workqueue.h
+ifeq ($(shell grep -qsw 'system_percpu_wq' $(NV_RS_WORKQUEUE_H) && echo y),y)
+ccflags-y += -DNV_RS_HAVE_SYSTEM_PERCPU_WQ
+endif

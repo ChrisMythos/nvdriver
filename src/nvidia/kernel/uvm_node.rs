@@ -2858,6 +2858,80 @@ pub extern "C" fn nv_rs_uvm_r620_fault_guest_passes() -> u32 {
     GUEST_R620_FAULT_PASSES.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(nv_rs_edu_guest)]
+static GUEST_R620_NR_PENDING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(nv_rs_edu_guest)]
+static GUEST_R620_NR_SERVICES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(nv_rs_edu_guest)]
+static GUEST_R620_NR_PEEKS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Managed plan S7: lockless RAM-only atomic peek of the R620 non-replayable client shadow queue,
+/// called by `nv_rs_uvm_r620_nr_work_fn` (uvm_node.c) WITHOUT `FaultService` held. Returns non-zero
+/// iff at least one packet is queued. Zero BAR0 MMIO and zero access to `FAULTS.nr`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_r620_nr_peek_pending() -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::uvm_r620::nr_peek_pending()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        GUEST_R620_NR_PEEKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        u32::from(GUEST_R620_NR_PENDING.load(core::sync::atomic::Ordering::Acquire) != 0)
+    }
+}
+
+/// Managed plan S7: NR-only service pass (`uvm_r620::nr_service_only`), called ONLY by
+/// `nv_rs_uvm_r620_nr_work_fn` (uvm_node.c) with `nv_rs_uvm_r620_fault_mutex` (`FaultService`) held
+/// and none of `RmapiNode`, `MmapLock`, or `Uvm`. Runs `nr_pass()` only (never `rs::service_pass()`).
+///
+/// # Safety
+/// Caller holds `nv_rs_uvm_r620_fault_mutex` and none of the higher-ranked UVM/RM locks.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_r620_nr_service() -> u32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::uvm_r620::nr_service_only()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let mut cur = GUEST_R620_NR_PENDING.load(core::sync::atomic::Ordering::Acquire);
+        while cur > 0 {
+            match GUEST_R620_NR_PENDING.compare_exchange_weak(
+                cur,
+                cur - 1,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    GUEST_R620_NR_SERVICES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    return 1;
+                }
+                Err(next) => cur = next,
+            }
+        }
+        0
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_r620_nr_guest_set_pending(n: u32) {
+    GUEST_R620_NR_PENDING.store(n, core::sync::atomic::Ordering::Release);
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_r620_nr_guest_services() -> u32 {
+    GUEST_R620_NR_SERVICES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_r620_nr_guest_peeks() -> u32 {
+    GUEST_R620_NR_PEEKS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_uvm_file_size() -> usize {
     mem::size_of::<UvmFile>()

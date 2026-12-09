@@ -2832,6 +2832,9 @@ fn log_r620_incoming(pci: *mut c_void, incoming: &gsp_transport::R620Incoming<'_
     if pci.is_null() {
         return;
     }
+    if nv_rs_core::uvm::r620_irq::is_nr_fault_event(incoming) {
+        crate::uvm_r620::kick_non_replayable();
+    }
     match incoming {
         R620Incoming::Rm(header, payload) => {
             // events CPU-RM hands on to its clients: queued for the GSP-client layer while it runs

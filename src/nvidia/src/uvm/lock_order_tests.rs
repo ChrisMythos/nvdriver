@@ -16,7 +16,7 @@ fn every_path_keeps_the_order_and_the_rules() {
 
 #[test]
 fn the_paths_make_no_cycle() {
-    let mut e = [[false; 10]; 10];
+    let mut e = [[false; 12]; 12];
     edges(&mut e);
     // an edge always goes up in rank, so a cycle is impossible; check it outright, and that no lock is taken under
     // itself (a second block mutex under one, a recursive rwsem)
@@ -29,15 +29,22 @@ fn the_paths_make_no_cycle() {
     }
     // the edges the plan names exist: managed_sem before a block, a block before the page-tree lock, a block before the
     // producer (the servicer's invalidate under the block), the fault service before managed_sem; the page-tree lock
-    // is a leaf of the UVM node (only the DMA table's spinlock under it)
+    // is a leaf of the UVM node (only the DMA table's spinlock under it); NrWork and FaultIntr are strict leaves
     assert!(e[Lock::ManagedRead.rank() as usize][Lock::Block.rank() as usize]);
     assert!(e[Lock::Block.rank() as usize][Lock::Pt.rank() as usize]);
     assert!(e[Lock::Block.rank() as usize][Lock::Producer.rank() as usize]);
     assert!(e[Lock::FaultService.rank() as usize][Lock::ManagedRead.rank() as usize]);
+    assert!(e[Lock::FaultService.rank() as usize][Lock::FaultIntr.rank() as usize]);
     for (b, &on) in e[Lock::Pt.rank() as usize].iter().enumerate() {
         if on {
             assert_eq!(b, Lock::CpuDma.rank() as usize);
         }
+    }
+    for leaf in [Lock::NrWork, Lock::FaultIntr] {
+        assert!(
+            e[leaf.rank() as usize].iter().all(|&on| !on),
+            "{leaf:?} must be a strict leaf lock (zero nested locks)"
+        );
     }
 }
 
@@ -56,11 +63,17 @@ fn the_servicer_paths_take_only_what_the_poller_may() {
                             | Lock::Producer
                             | Lock::CtxLock
                             | Lock::CpuDma
+                            | Lock::NrWork
+                            | Lock::FaultIntr
                     ),
                     "{}: {l:?}",
                     p.name
                 ),
-                Step::Rpc | Step::WorkerFallback | Step::StopPoller => panic!("{}: {s:?}", p.name),
+                Step::Rpc
+                | Step::WorkerFallback
+                | Step::StopPoller
+                | Step::QuiesceFaultIrq
+                | Step::StopNrWork => panic!("{}: {s:?}", p.name),
                 _ => {}
             }
         }
@@ -136,6 +149,59 @@ fn the_checker_catches_each_violation() {
             at: 1,
             lock: ManagedRead
         })
+    );
+    assert_eq!(
+        bad(
+            &[Take(FaultService), QuiesceFaultIrq, Drop(FaultService)],
+            false
+        ),
+        Some(Violation::StopUnder {
+            at: 1,
+            lock: FaultService
+        })
+    );
+    assert_eq!(
+        bad(&[Take(FaultIntr), QuiesceFaultIrq, Drop(FaultIntr)], false),
+        Some(Violation::StopUnder {
+            at: 1,
+            lock: FaultIntr
+        })
+    );
+    assert_eq!(
+        bad(&[Take(NrWork), StopNrWork, Drop(NrWork)], false),
+        Some(Violation::StopUnder {
+            at: 1,
+            lock: NrWork
+        })
+    );
+    assert_eq!(
+        bad(&[QuiesceFaultIrq], true),
+        Some(Violation::ServicerTakes { at: 0 })
+    );
+    assert_eq!(
+        bad(&[StopNrWork], true),
+        Some(Violation::ServicerTakes { at: 0 })
+    );
+    assert_eq!(
+        bad(&[Take(FaultIntr), Rpc, Drop(FaultIntr)], false),
+        Some(Violation::RpcUnder {
+            at: 1,
+            lock: FaultIntr
+        })
+    );
+    assert_eq!(
+        bad(&[Take(NrWork), WorkerFallback, Drop(NrWork)], false),
+        Some(Violation::WorkerUnder {
+            at: 1,
+            lock: NrWork
+        })
+    );
+    assert_eq!(
+        bad(
+            &[Take(FaultIntr), Take(NrWork), Drop(NrWork), Drop(FaultIntr)],
+            false
+        ),
+        Some(Violation::OutOfOrder { at: 1 })
     );
     assert_eq!(
         bad(&[Take(Producer), Push, Drop(Producer)], false),

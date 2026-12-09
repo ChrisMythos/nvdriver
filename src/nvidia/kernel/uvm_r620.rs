@@ -70,9 +70,9 @@
 //! per push and poll, the UVM channel's producer. Order: RM API node lock -> `mmap_lock` -> `nv_rs_uvm_lock` -> fault
 //! service mutex -> producer -> `ctx->lock`. The poller is stopped (`cancel_delayed_work_sync`) without the service
 //! mutex held.
-use core::ffi::c_void;
+use core::ffi::{c_ulong, c_void};
 use core::ptr;
-use core::sync::atomic::{fence, AtomicU32, Ordering};
+use core::sync::atomic::{fence, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, ENOMEM};
@@ -84,6 +84,7 @@ use nv_rs_core::uvm::r620_faults::{
     self as rf, Answer, Aperture, Fault, FaultHw, Geometry, InstanceEntry, ProbeIo, ProbeReport,
     Unfit,
 };
+use nv_rs_core::uvm::r620_irq::{self as ri, IrqRegs};
 use nv_rs_core::uvm::r620_nonreplay as nr;
 use nv_rs_core::uvm::r620_poll::{NextPoll, PollStats};
 use nv_rs_core::uvm::r620_service::{
@@ -95,6 +96,8 @@ use nv_rs_core::uvm::va_space::{ChannelInfo, ChannelInstance};
 unsafe extern "C" {
     /// The `uvm_r620_faults` module parameter (uvm_node.c).
     fn nv_rs_uvm_r620_faults() -> u32;
+    /// The `uvm_r620_fault_irq` module parameter (uvm_node.c, managed plan S7; default 0).
+    fn nv_rs_uvm_r620_fault_irq() -> u32;
     /// The `uvm_managed` and `uvm_r620_test_revoke` (1 or 0) module parameters (uvm_node.c).
     fn nv_rs_uvm_managed_param() -> u32;
     fn nv_rs_uvm_r620_test_revoke() -> u32;
@@ -102,12 +105,27 @@ unsafe extern "C" {
     fn nv_rs_uvm_r620_kill_schedule();
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_irq_cold_capabilities(
+        pci: *mut c_void,
+        query_msix: bool,
+        msix_vectors: *mut u32,
+        msi_capable: *mut bool,
+        legacy_irq_present: *mut bool,
+    ) -> i32;
     /// The fault service mutex (uvm_node.c).
     fn nv_rs_uvm_r620_fault_lock();
     fn nv_rs_uvm_r620_fault_unlock();
+    /// The hardirq-safe raw spinlock for R620 fault IRQ state (uvm_node.c, rank 11 leaf lock).
+    fn nv_rs_uvm_r620_intr_lock_irqsave() -> c_ulong;
+    fn nv_rs_uvm_r620_intr_unlock_irqrestore(flags: c_ulong);
     /// The poller (uvm_node.c): started after a registration, stopped (synchronously) before an unregistration.
     fn nv_rs_uvm_r620_fault_poll_start();
     fn nv_rs_uvm_r620_fault_poll_stop();
+    /// Separate non-replayable fault work item for `uvm_r620_fault_irq=1` mode (uvm_node.c).
+    fn nv_rs_uvm_r620_nr_work_start();
+    fn nv_rs_uvm_r620_nr_kick();
+    fn nv_rs_uvm_r620_nr_work_disarm();
+    fn nv_rs_uvm_r620_nr_work_stop();
     /// `uvm_cpu_num_va_bits()` (uvm_common.h:360-363) of the calling process.
     fn nv_rs_uvm_cpu_va_bits() -> u32;
     fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
@@ -127,8 +145,18 @@ unsafe extern "C" {
 
 /// The mode in effect, `rf::service_mode` of the three parameters at load ([`resolve_mode`]); `u32::MAX` before.
 static MODE: AtomicU32 = AtomicU32::new(u32::MAX);
+/// `uvm_r620_fault_irq` in effect (`ri::fault_irq_param`, 0/1/2); `u32::MAX` before [`resolve_mode`].
+static IRQ_PARAM: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Loads at which `uvm_r620_faults=3` ran as 2 (its prerequisites did not hold): the plan's fail-safe counter.
 static MODE_FALLBACKS: AtomicU32 = AtomicU32::new(0);
+
+/// `uvm_r620_fault_irq` in effect: 0 adaptive polling (default), 1 hardware IRQ + fallback, 2 read-only S7a probe.
+pub(crate) fn irq_param() -> u32 {
+    match IRQ_PARAM.load(Ordering::Relaxed) {
+        u32::MAX => ri::fault_irq_param(unsafe { nv_rs_uvm_r620_fault_irq() }),
+        m => m,
+    }
+}
 
 fn compute_mode() -> (u32, Option<rf::ServiceFallback>) {
     rf::service_mode(
@@ -157,6 +185,8 @@ pub(crate) fn registers() -> bool {
 pub(crate) fn resolve_mode() {
     let (m, why) = compute_mode();
     MODE.store(m, Ordering::Relaxed);
+    let irq_m = ri::fault_irq_param(unsafe { nv_rs_uvm_r620_fault_irq() });
+    IRQ_PARAM.store(irq_m, Ordering::Relaxed);
     // stage S4b: `uvm_managed=2` needs mode 3 in effect, else it runs as 1 (plan: "Fail safe ... with a klog line and a
     // counter")
     if let Some(nv_rs_core::uvm::managed::LazyFallback::FaultsMode(f)) = crate::uvm_node::resolve_lazy(m) {
@@ -188,10 +218,10 @@ pub(crate) fn resolve_mode() {
         None if m == 3 => {
             ga10x_gsp::note(
                 ptr::null_mut(),
-                b"R620 faults: mode 3, managed faults are serviced into system memory once the buffers are registered (mode, test revoke, 0, 0)\0",
+                b"R620 faults: mode 3, managed faults are serviced into system memory once the buffers are registered (mode, test revoke, uvm_r620_fault_irq, 0)\0",
                 3,
                 u64::from(unsafe { nv_rs_uvm_r620_test_revoke() }),
-                0,
+                u64::from(irq_m),
                 0,
             );
             // stage S4b
@@ -207,6 +237,16 @@ pub(crate) fn resolve_mode() {
             }
         }
         None => {}
+    }
+    if irq_m != 0 {
+        ga10x_gsp::note(
+            ptr::null_mut(),
+            b"R620 faults: uvm_r620_fault_irq active (1 hardware IRQ + fallback | 2 read-only S7a probe, faults mode, 0, 0)\0",
+            u64::from(irq_m),
+            u64::from(m),
+            0,
+            0,
+        );
     }
 }
 
@@ -227,6 +267,10 @@ pub(crate) struct R620Faults {
     pub nr_known: bool,
     pub nr_size: u32,
     pub nr_metadata_size: u32,
+    /// Probed replayable-fault `LeafBit` (`MC_ENGINE_IDX_REPLAYABLE_FAULT` stall vector), when valid
+    /// and verified in `subtreeMap[NV2080_INTR_CATEGORY_UVM_OWNED]` (managed plan S7).
+    pub leaf_valid: bool,
+    pub leaf: rf::LeafBit,
 }
 
 /// The probe's view of the layer: controls on GSP-RM's internal client and subdevice (`g.mem.info`, the handles the
@@ -288,6 +332,7 @@ fn probe(g: &mut Ga10xGpu, m: u32) {
         0,
         0,
     );
+    let s7a = irq_param() == 2;
     // the interrupt table's 0x850 bytes (620's sizeof) do not belong on the kernel stack
     let mut table = crate::ga10x_mem::params(rf::INTR_GET_KERNEL_TABLE_PARAMS).ok();
     let report = {
@@ -296,7 +341,7 @@ fn probe(g: &mut Ga10xGpu, m: u32) {
             Some(b) => b.get(),
             None => &mut empty,
         };
-        rf::probe(&mut Io { g: &mut *g }, t)
+        rf::probe_with_irq_tree(&mut Io { g: &mut *g }, t, s7a)
     };
     drop(table);
     if let Answer::Ok(s) = report.static_info {
@@ -312,7 +357,16 @@ fn probe(g: &mut Ga10xGpu, m: u32) {
         Some(Err(_)) => g.faults.geo_state = 2,
         None => g.faults.geo_state = 0,
     }
+    if let Some(lb) = report.leaf {
+        if report.leaf_in_uvm_subtree() {
+            g.faults.leaf = lb;
+            g.faults.leaf_valid = true;
+        }
+    }
     notes(pci, &report);
+    if s7a {
+        notes_s7a(pci, &report);
+    }
     ga10x_gsp::note(
         pci,
         b"R620 faults: probe done (ns, GET index, PUT index, 0)\0",
@@ -416,6 +470,101 @@ fn notes(pci: *mut c_void, r: &ProbeReport) {
             enabled,
         );
     }
+}
+
+/// Stage S7a read-only diagnostic dump (`uvm_r620_fault_irq=2`): `CPU_INTR_TOP(0)`/`TOP_EN_SET(0)`,
+/// `subtreeMap[0..7]`, `MC_ENGINE_IDX_GSP` (`50`), all 8 VF leaves/enables, and PCI MSI/MSI-X
+/// capabilities. Zero register writes and zero PCI IRQ allocations.
+#[inline(never)]
+fn notes_s7a(pci: *mut c_void, r: &ProbeReport) {
+    ga10x_gsp::note(
+        pci,
+        b"R620 faults S7a: CPU_INTR_TOP (TOP(0), TOP_EN_SET(0), subtreeMap[UVM_OWNED], leaf_in_uvm_subtree)\0",
+        opt(r.regs.top),
+        opt(r.regs.top_en_set),
+        r.uvm_subtree_mask.unwrap_or(NONE),
+        u64::from(r.leaf_in_uvm_subtree()),
+    );
+    if let Some(m) = r.subtree_map {
+        ga10x_gsp::note(
+            pci,
+            b"R620 faults S7a: subtreeMap[0..3] (DEFAULT, ESCHED, ESCHED_NOTIFY, RUNLIST)\0",
+            m[0],
+            m[1],
+            m[2],
+            m[3],
+        );
+        ga10x_gsp::note(
+            pci,
+            b"R620 faults S7a: subtreeMap[4..7] (RUNLIST_NOTIFY, UVM_OWNED, UVM_SHARED, RUNLIST_PREEMPT)\0",
+            m[4],
+            m[5],
+            m[6],
+            m[7],
+        );
+    }
+    match r.gsp_entry {
+        Some(ge) => {
+            let lb = rf::LeafBit::of(ge.vector_stall);
+            ga10x_gsp::note(
+                pci,
+                b"R620 faults S7a: MC_ENGINE_IDX_GSP (stall vector, leaf, bit, non-stall vector)\0",
+                u64::from(ge.vector_stall),
+                lb.map_or(NONE, |l| u64::from(l.leaf)),
+                lb.map_or(NONE, |l| u64::from(l.bit)),
+                u64::from(ge.vector_non_stall),
+            );
+        }
+        None => ga10x_gsp::note(
+            pci,
+            b"R620 faults S7a: MC_ENGINE_IDX_GSP absent from kernel interrupt table (engine, 0, 0, 0)\0",
+            u64::from(rf::MC_ENGINE_IDX_GSP),
+            0,
+            0,
+            0,
+        ),
+    }
+    let pack = |i: usize| -> u64 {
+        let l = r.regs.all_leaves[i].unwrap_or(u32::MAX);
+        let e = r.regs.all_leaf_en[i].unwrap_or(u32::MAX);
+        u64::from(l) | (u64::from(e) << 32)
+    };
+    ga10x_gsp::note(
+        pci,
+        b"R620 faults S7a: CPU_INTR_LEAF[0..3] (leaf | en_set << 32 for leaves 0, 1, 2, 3)\0",
+        pack(0),
+        pack(1),
+        pack(2),
+        pack(3),
+    );
+    ga10x_gsp::note(
+        pci,
+        b"R620 faults S7a: CPU_INTR_LEAF[4..7] (leaf | en_set << 32 for leaves 4, 5, 6, 7)\0",
+        pack(4),
+        pack(5),
+        pack(6),
+        pack(7),
+    );
+    let mut msix_vectors = 0u32;
+    let mut msi_capable = false;
+    let mut legacy_irq_present = false;
+    let rc = unsafe {
+        nv_rs_irq_cold_capabilities(
+            pci,
+            true,
+            &mut msix_vectors,
+            &mut msi_capable,
+            &mut legacy_irq_present,
+        )
+    };
+    ga10x_gsp::note(
+        pci,
+        b"R620 faults S7a: PCI IRQ capabilities (rc, msix_vectors, msi_capable, legacy_irq_present)\0",
+        errno_note((rc != 0).then_some(rc)),
+        u64::from(msix_vectors),
+        u64::from(msi_capable),
+        u64::from(legacy_irq_present),
+    );
 }
 
 fn answer_error<T>(pci: *mut c_void, what: &'static [u8], cmd: u32, a: Answer<T>) {
@@ -851,20 +1000,9 @@ fn note_cancel(pci: *mut c_void, f: &Fault, how: Cancel) {
     }
 }
 
-/// One pass of the poller (`nv_rs_uvm_r620_fault_work`, uvm_node.c, which holds the fault service mutex around it):
-/// `r620_service::service_pass` over the registered buffer, then when the work runs again
-/// (`r620_poll::PollStats::after_pass`): at once when entries were fetched, after a short sleep when the last pass that
-/// fetched any ended less than `r620_poll::ACTIVE_WINDOW_NS` ago, else after a jiffy (also when nothing is
-/// registered). Takes no lock beyond the UVM channel's producer (per push and poll).
-#[inline(never)]
-pub(crate) fn poll() -> NextPoll {
-    // the caller holds the service mutex
-    let f = unsafe { &mut *ptr::addr_of_mut!(FAULTS) };
-    if !f.registered || f.owed || f.lost || f.work.is_null() || f.table.is_null() || f.cpu.is_null()
-    {
-        return NextPoll::Jiffy;
-    }
-    let start = ga10x_gsp::precise_ns();
+/// One pass of replayable + non-replayable fault servicing under `FaultService` (shared by `poll()`
+/// and `irq_thread()`). Returns `(replayable_fetched, non_replayable_popped, replayable_lost)`.
+fn run_one_service_pass(f: &mut Faults) -> (u32, u32, bool) {
     let lock = ServiceLock::taken();
     let mut hw = Hw::of(f);
     let table = unsafe { &*f.table };
@@ -887,6 +1025,7 @@ pub(crate) fn poll() -> NextPoll {
         if matches!(e, rs::ServiceError::Push(_)) && !crate::ga10x_uvmch::takes_pushes(f.gpu_id) {
             // the UVM kernel channel is gone (Invalid, or Off): nothing can be cancelled or replayed any more
             f.lost = true;
+            unpublish_nr_peek();
             ga10x_gsp::error(
                 f.pci,
                 b"R620 faults: the UVM kernel channel stopped taking pushes, servicing stops; the buffer is unregistered at the next UVM_REGISTER_GPU or the GPU's last UVM release (GET, PUT, 0, 0)\0",
@@ -895,7 +1034,7 @@ pub(crate) fn poll() -> NextPoll {
                 0,
                 0,
             );
-            return NextPoll::Jiffy;
+            return (pass.fetched, 0, true);
         }
         if f.noted_errors < NOTED_ERRORS {
             f.noted_errors += 1;
@@ -914,15 +1053,274 @@ pub(crate) fn poll() -> NextPoll {
         }
     }
     // mode 3: the non-replayable client shadow buffer after the replayable one (stock services them in separate bottom
-    // halves of the same interrupt, uvm_gpu_isr.c:86-200; here one poller and one service mutex). Once header
+    // halves of the same interrupt, uvm_gpu_isr.c:86-200; here one servicer pass and one service mutex). Once header
     // corruption is latched (`f.nr.corrupt > 0`), short-circuit so `nr_pass` is never re-entered on a corrupt queue.
     let popped = if nr::can_poll(f.nr.registered, f.nr.owed, f.lost, f.nr.corrupt) {
         nr_pass(f)
     } else {
         0
     };
-    let fetched = pass.fetched > 0 || popped > 0;
+    (pass.fetched, popped, false)
+}
+
+/// One pass of the poller (`nv_rs_uvm_r620_fault_work`, uvm_node.c, which holds the fault service mutex around it):
+/// `r620_service::service_pass` over the registered buffer, then when the work runs again
+/// (`r620_poll::PollStats::after_pass`): at once when entries were fetched, after a short sleep when the last pass that
+/// fetched any ended less than `r620_poll::ACTIVE_WINDOW_NS` ago, else after a jiffy (also when nothing is
+/// registered). Takes no lock beyond the UVM channel's producer (per push and poll).
+#[inline(never)]
+pub(crate) fn poll() -> NextPoll {
+    // the caller holds the service mutex
+    let f = unsafe { &mut *ptr::addr_of_mut!(FAULTS) };
+    if !f.registered || f.owed || f.lost || f.work.is_null() || f.table.is_null() || f.cpu.is_null()
+    {
+        return NextPoll::Jiffy;
+    }
+    let start = ga10x_gsp::precise_ns();
+    let (fetched_n, popped, pass_lost) = run_one_service_pass(f);
+    if pass_lost {
+        return NextPoll::Jiffy;
+    }
+    let fetched = fetched_n > 0 || popped > 0;
     f.poll.after_pass(start, ga10x_gsp::precise_ns(), fetched)
+}
+
+// ---- Managed Plan S7: hardware fault IRQ delivery & lockless NR peek ----
+
+/// State protected solely by `FaultIntr` (`nv_rs_uvm_r620_intr_lock`, rank 11 leaf raw spinlock).
+struct IntrState {
+    pci: *mut c_void,
+    st: ri::FaultIrqState,
+}
+
+static mut INTR: IntrState = IntrState {
+    pci: ptr::null_mut(),
+    st: ri::FaultIrqState::EMPTY,
+};
+
+/// `FaultIntr` guard (`raw_spin_lock_irqsave` / `raw_spin_unlock_irqrestore`, rank 11 strict leaf).
+struct IntrLock {
+    flags: c_ulong,
+}
+
+impl IntrLock {
+    fn lock() -> Self {
+        let flags = unsafe { nv_rs_uvm_r620_intr_lock_irqsave() };
+        Self { flags }
+    }
+
+    fn state(&mut self) -> &'static mut IntrState {
+        unsafe { &mut *ptr::addr_of_mut!(INTR) }
+    }
+}
+
+impl Drop for IntrLock {
+    fn drop(&mut self) {
+        unsafe { nv_rs_uvm_r620_intr_unlock_irqrestore(self.flags) };
+    }
+}
+
+/// Lock-free VF BAR0 register accessor used under `FaultIntr` (hardirq-safe, never sleeps).
+struct IntrHw(*mut c_void);
+
+impl IrqRegs for IntrHw {
+    fn read32(&mut self, offset: u32) -> u32 {
+        if self.0.is_null() {
+            return u32::MAX;
+        }
+        let mut v = u32::MAX;
+        let rc = unsafe { nv_rs_pci_read32_irq(self.0, u64::from(offset), &mut v) };
+        if rc == 0 {
+            v
+        } else {
+            u32::MAX
+        }
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) {
+        if !self.0.is_null() {
+            let _ = unsafe { nv_rs_pci_write32_irq(self.0, u64::from(offset), value) };
+        }
+    }
+
+    fn wmb(&mut self) {
+        fence(Ordering::SeqCst);
+    }
+}
+
+/// Lockless atomic publication of the non-replayable shadow queue header page for `nr_peek_pending()`.
+/// Published in `nr_register` (after `0x20800a9d` succeeds, before `nr_work_start`), and unpublished
+/// immediately if header corruption or channel loss latches (`f.nr.corrupt > 0` / `f.lost`) as well as
+/// in `stop_delivery` AFTER `nv_rs_uvm_r620_nr_work_stop()` returns and BEFORE `nr_unregister` frees pages.
+static NR_PEEK_QUEUE: AtomicPtr<u64> = AtomicPtr::new(ptr::null_mut());
+static NR_PEEK_CAP: AtomicU32 = AtomicU32::new(0);
+static NR_KICKS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn unpublish_nr_peek() {
+    NR_PEEK_QUEUE.store(ptr::null_mut(), Ordering::Release);
+    NR_PEEK_CAP.store(0, Ordering::Relaxed);
+}
+
+/// `R620_IRQ_OPS.mask` hardware masking step (`ga10x_events.rs`); caller always returns 0.
+pub(crate) fn irq_mask_hw(mask_top: bool) {
+    let mut guard = IntrLock::lock();
+    let ir = guard.state();
+    let mut hw = IntrHw(ir.pci);
+    ir.st.mask_hw_step(&mut hw, mask_top);
+}
+
+/// `R620_IRQ_OPS.unmask` initial arming step (`ga10x_events.rs`).
+pub(crate) fn irq_unmask_hw() {
+    let mut guard = IntrLock::lock();
+    let ir = guard.state();
+    let mut hw = IntrHw(ir.pci);
+    ir.st.unmask_hw_step(&mut hw);
+}
+
+/// Records the active PCI IRQ transport mode (`MSI` / `MSIX`) under `FaultIntr` before arming.
+pub(crate) fn irq_set_transport_mode(irq_mode: u32) {
+    let mut guard = IntrLock::lock();
+    guard.state().st.irq_mode = irq_mode;
+}
+
+/// Hardirq top half (`R620_IRQ_OPS.top`): acquires `FaultIntr` ONLY (never `FaultService` or `NrWork`).
+pub(crate) fn irq_top(_vector: u32) -> u32 {
+    let mut guard = IntrLock::lock();
+    let ir = guard.state();
+    let mut hw = IntrHw(ir.pci);
+    match ir.st.top_half_step(&mut hw) {
+        ri::TopAction::WakeThread => crate::irq::WAKE_THREAD,
+        ri::TopAction::None | ri::TopAction::LinkLost => crate::irq::NONE,
+    }
+}
+
+/// Threaded bottom half (`R620_IRQ_OPS.thread`, `nv_rs_irq_thread`): holds `FaultService`, runs up to
+/// `MAX_BH_LOOPS = 4` replayable+NR service passes, then acquires `FaultIntr` to clear `bh_masked`,
+/// run flush-aware storm checks, and unmask + two-step `write_get` (NO `retrigger_top` in BH).
+#[inline(never)]
+pub(crate) fn irq_thread(_vector: u32) {
+    let mut fallback_diag: Option<(ri::StormReason, u64, u64, u64, *mut c_void, bool)> = None;
+    {
+        let svc = Svc::lock();
+        let f = svc.faults();
+        let snap_irq_flush_gen = {
+            let mut guard = IntrLock::lock();
+            guard.state().st.irq_flush_gen
+        };
+        let mut total_serviced = 0u32;
+        let mut loops_run = 0u32;
+        if f.registered
+            && !f.owed
+            && !f.lost
+            && !f.work.is_null()
+            && !f.table.is_null()
+            && !f.cpu.is_null()
+        {
+            for loop_idx in 0..ri::MAX_BH_LOOPS {
+                loops_run += 1;
+                let (fetched, popped, _) = run_one_service_pass(f);
+                total_serviced = total_serviced
+                    .saturating_add(fetched)
+                    .saturating_add(popped);
+                if f.lost {
+                    break;
+                }
+                if loop_idx + 1 < ri::MAX_BH_LOOPS {
+                    let mut hw = Hw::of(f);
+                    if !f.st.ring.pending(&mut hw) {
+                        break;
+                    }
+                }
+            }
+        }
+        let cached_get = f.st.ring.cached_get;
+        let cached_put = f.st.ring.cached_put;
+        let channel_lost = f.lost;
+        let now_ns = ga10x_gsp::precise_ns();
+        let mut guard = IntrLock::lock();
+        let ir = guard.state();
+        ir.st.stats.bh_loops = ir.st.stats.bh_loops.saturating_add(u64::from(loops_run));
+        let mut hw = IntrHw(ir.pci);
+        if let ri::BhOutcome::FallbackToPoll { reason, start_poll } = ir.st.bh_unmask_rearm_step(
+            &mut hw,
+            snap_irq_flush_gen,
+            total_serviced,
+            channel_lost,
+            now_ns,
+            cached_get,
+        ) {
+            let leaf_val = if ir.st.leaf_valid {
+                hw.read32(ir.st.leaf.leaf_reg())
+            } else {
+                u32::MAX
+            };
+            let top_val = hw.read32(rf::VF_CPU_INTR_TOP);
+            fallback_diag = Some((
+                reason,
+                ir.st.stats.irqs | (ir.st.stats.empty_irqs << 32),
+                u64::from(leaf_val) | (u64::from(top_val) << 32),
+                u64::from(cached_get) | (u64::from(cached_put) << 32),
+                ir.pci,
+                start_poll,
+            ));
+        }
+    }
+    if let Some((reason, irqs_word, regs_word, ptrs_word, pci, start_poll)) = fallback_diag {
+        if start_poll {
+            // Non-blocking disarm of nr_work (acquires/drops NrWork only; NEVER StopNrWork from a servicer).
+            unsafe { nv_rs_uvm_r620_nr_work_disarm() };
+            unsafe { nv_rs_uvm_r620_fault_poll_start() };
+        }
+        ga10x_gsp::error(
+            pci,
+            b"R620 faults: IRQ storm breaker tripped, falling back to adaptive polling (reason 1 consecutive empty | 2 rate window | 3 link lost | 4 channel lost, irqs | empty << 32, leaf | top << 32, GET | PUT << 32)\0",
+            reason as u64,
+            irqs_word,
+            regs_word,
+            ptrs_word,
+        );
+    }
+}
+
+/// Lockless RAM-only atomic peek for `nv_rs_uvm_r620_nr_work_fn`: never touches `FAULTS.nr`,
+/// never acquires `FaultService`, and performs zero BAR0 MMIO reads.
+pub(crate) fn nr_peek_pending() -> u32 {
+    let q = NR_PEEK_QUEUE.load(Ordering::Acquire);
+    if q.is_null() {
+        return 0;
+    }
+    let cap = NR_PEEK_CAP.load(Ordering::Relaxed);
+    if cap == 0 {
+        return 0;
+    }
+    u32::from(nr::pending(&mut NrQueue(q), cap))
+}
+
+/// NR-only service pass for `nv_rs_uvm_r620_nr_work_fn` (caller holds `FaultService`).
+/// Runs ONLY `nr_pass(f)` — never calls `rs::service_pass()` or `r620_poll`. Respects `nr::can_poll`
+/// so latched header corruption (`f.nr.corrupt > 0`) or channel loss (`f.lost`) short-circuits.
+#[inline(never)]
+pub(crate) fn nr_service_only() -> u32 {
+    let f = unsafe { &mut *ptr::addr_of_mut!(FAULTS) };
+    if !f.registered
+        || f.owed
+        || !nr::can_poll(f.nr.registered, f.nr.owed, f.lost, f.nr.corrupt)
+    {
+        return 0;
+    }
+    nr_pass(f)
+}
+
+/// Immediate wakeup hook called from `gsp_bringup::log_r620_incoming` on GMCAPI `MMU_FAULT_QUEUED`
+/// (`0x40001`, logged as `0x80040001`) or legacy vGPU RPC event `0x1005`. Takes ONLY `NrWork`
+/// (normal spinlock, rank 10) — zero sleeping UVM locks.
+pub(crate) fn kick_non_replayable() {
+    if irq_param() != 1 {
+        return;
+    }
+    NR_KICKS.fetch_add(1, Ordering::Relaxed);
+    unsafe { nv_rs_uvm_r620_nr_kick() };
 }
 
 /// The most non-replayable faults one pass services (stock pops every entry, nv_gpu_ops.c:10055-10063); the rest wait
@@ -1077,6 +1475,7 @@ fn nr_pass(f: &mut Faults) -> u32 {
             nr::Popped::Empty => break,
             nr::Popped::Corrupt => {
                 f.nr.corrupt = f.nr.corrupt.saturating_add(1);
+                unpublish_nr_peek();
                 if f.nr.corrupt == 1 {
                     ga10x_gsp::error(
                         pci,
@@ -1142,6 +1541,7 @@ fn nr_pass(f: &mut Faults) -> u32 {
     f.noted_kill_drops = noted_kill_drops;
     if lost {
         f.lost = true;
+        unpublish_nr_peek();
         ga10x_gsp::error(
             pci,
             b"R620 faults: a non-replayable fault's invalidate did not complete, servicing stops; the buffers are unregistered at the next UVM_REGISTER_GPU or the GPU's last UVM release (0, 0, 0, 0)\0",
@@ -1277,6 +1677,7 @@ fn forget_stale(f: &mut Faults, g: *mut Ga10xGpu) {
 }
 
 fn clear_registration(f: &mut Faults) {
+    unpublish_nr_peek();
     f.registered = false;
     f.owed = false;
     f.lost = false;
@@ -1436,8 +1837,69 @@ fn register_if_ready(g: &mut Ga10xGpu) {
             | u64::from(ctx.cpu_va_bits) << 32
             | u64::from(enabled) << 40,
     );
-    if mode() == 3 {
-        nr_register(g);
+    let nr_registered = if mode() == 3 { nr_register(g) } else { false };
+    if irq_param() == 1 {
+        if g.faults.leaf_valid {
+            NR_KICKS.store(0, Ordering::Relaxed);
+            // Mandatory pre-prepare publish: nv_rs_irq_prepare synchronously calls R620_IRQ_OPS.mask (irq_adapter.c:116).
+            {
+                let mut guard = IntrLock::lock();
+                let ir = guard.state();
+                ir.pci = g.pci;
+                ir.st.prepare(g.faults.leaf, get, crate::irq::MSI);
+            }
+            match crate::ga10x_events::r620_attach_fault_irq(g) {
+                Ok(irq_mode) => {
+                    ga10x_gsp::note(
+                        g.pci,
+                        b"R620 faults: hardware IRQ delivery armed (vector, leaf | bit << 8 | top_bit << 16, irq_mode, initial GET)\0",
+                        u64::from(g.faults.leaf.vector),
+                        u64::from(g.faults.leaf.leaf)
+                            | (u64::from(g.faults.leaf.bit) << 8)
+                            | (u64::from(g.faults.leaf.top_bit()) << 16),
+                        u64::from(irq_mode),
+                        u64::from(get),
+                    );
+                    if nr_registered {
+                        unsafe { nv_rs_uvm_r620_nr_work_start() };
+                    }
+                    return;
+                }
+                Err(rc) => {
+                    {
+                        let mut guard = IntrLock::lock();
+                        let ir = guard.state();
+                        ir.st.reset_to_poll(ri::IrqMode::FallbackPoll);
+                        ir.st.stats.fallback = true;
+                        ir.pci = ptr::null_mut();
+                    }
+                    ga10x_gsp::error(
+                        g.pci,
+                        b"R620 faults: hardware IRQ attach failed, falling back to adaptive polling (errno, vector, leaf, 0)\0",
+                        errno_note(Some(rc)),
+                        u64::from(g.faults.leaf.vector),
+                        u64::from(g.faults.leaf.leaf),
+                        0,
+                    );
+                }
+            }
+        } else {
+            {
+                let mut guard = IntrLock::lock();
+                let ir = guard.state();
+                ir.st.reset_to_poll(ri::IrqMode::FallbackPoll);
+                ir.st.stats.fallback = true;
+                ir.pci = ptr::null_mut();
+            }
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 faults: uvm_r620_fault_irq=1 without verified UVM-owned fault LeafBit from probe, falling back to adaptive polling (0, 0, 0, 0)\0",
+                0,
+                0,
+                0,
+                0,
+            );
+        }
     }
     unsafe { nv_rs_uvm_r620_fault_poll_start() };
 }
@@ -1449,9 +1911,9 @@ fn register_if_ready(g: &mut Ga10xGpu) {
 /// `REGISTER_CLIENT_SHADOW_FAULT_BUFFER` with the queue's and every page's GPU address on GSP-RM's internal client and
 /// subdevice, the RPC sent without the service mutex. The runlists' PRI bases are copied from the device info table
 /// for the CHRAM clear. A failure is noted and leaves only the non-replayable path off: GSP-RM keeps servicing those
-/// faults itself (an RC), as before.
+/// faults itself (an RC), as before. Returns true iff registration succeeded.
 #[inline(never)]
-fn nr_register(g: &mut Ga10xGpu) {
+fn nr_register(g: &mut Ga10xGpu) -> bool {
     let pci = g.pci;
     let geo = if g.faults.nr_known {
         nr::ShadowGeometry::new(g.faults.nr_size, g.faults.nr_metadata_size)
@@ -1473,7 +1935,7 @@ fn nr_register(g: &mut Ga10xGpu) {
                 u64::from(g.faults.nr_size),
                 u64::from(g.faults.nr_metadata_size),
             );
-            return;
+            return false;
         }
     };
     // the runlists' PRI bases come from the device info table (read once per session; the UVM channel's build read it)
@@ -1481,7 +1943,7 @@ fn nr_register(g: &mut Ga10xGpu) {
     let start = ga10x_gsp::now_ns();
     let Some((queue_token, queue, queue_dma)) = nr_alloc_queue(g, &geo) else {
         nr_failed(pci, 1, 0);
-        return;
+        return false;
     };
     let mut buf = Buf {
         g: &mut *g,
@@ -1492,13 +1954,13 @@ fn nr_register(g: &mut Ga10xGpu) {
     if buf.alloc_pages(geo.pages).is_err() {
         unsafe { nv_rs_rmapi_os_free_pages(queue_token) };
         nr_failed(pci, 2, u64::from(geo.pages));
-        return;
+        return false;
     }
     let Ok(mut params) = crate::ga10x_mem::params(nr::REGISTER_SHADOW_PARAMS) else {
         buf.free_pages();
         unsafe { nv_rs_rmapi_os_free_pages(queue_token) };
         nr_failed(pci, 1, 0);
-        return;
+        return false;
     };
     let p = params.get();
     let mut ok = nr::register_header(p, queue_dma, &geo).is_some();
@@ -1519,7 +1981,7 @@ fn nr_register(g: &mut Ga10xGpu) {
         buf.free_pages();
         unsafe { nv_rs_rmapi_os_free_pages(queue_token) };
         nr_failed(pci, 3, 0);
-        return;
+        return false;
     }
     let r = buf.internal_control(nr::REGISTER_SHADOW_CMD, &mut p[..nr::REGISTER_SHADOW_PARAMS]);
     drop(params);
@@ -1530,7 +1992,7 @@ fn nr_register(g: &mut Ga10xGpu) {
             buf.free_pages();
             unsafe { nv_rs_rmapi_os_free_pages(queue_token) };
             nr_failed(pci, 4, u64::from(st));
-            return;
+            return false;
         }
         Err(e) => {
             // GSP-RM may hold the pages: kept for the module's life
@@ -1538,7 +2000,7 @@ fn nr_register(g: &mut Ga10xGpu) {
             svc.faults().kept = svc.faults().kept.saturating_add(1);
             drop(svc);
             nr_failed(pci, 5, errno_note(Some(e)));
-            return;
+            return false;
         }
     }
     let n = g.num_engines.min(g.engines.len());
@@ -1580,6 +2042,9 @@ fn nr_register(g: &mut Ga10xGpu) {
             n as u64,
         );
     }
+    // Publish lockless NR peek atomics (Relaxed cap, Release queue ptr) before nr_work_start.
+    NR_PEEK_CAP.store(geo.capacity, Ordering::Relaxed);
+    NR_PEEK_QUEUE.store(queue, Ordering::Release);
     ga10x_gsp::note(
         pci,
         b"R620 faults: non-replayable shadow buffer registered (size, metadata size, pages | capacity << 32, first page DMA address)\0",
@@ -1598,6 +2063,7 @@ fn nr_register(g: &mut Ga10xGpu) {
             u64::from(e.rm_engine_type) | ga10x_gsp::now_ns().saturating_sub(start) << 16,
         );
     }
+    true
 }
 
 /// The queue's page: one contiguous CPU-cached page (`_kgmmuClientShadowFaultBufferQueueAllocate`, kern_gmmu.c:
@@ -1921,11 +2387,41 @@ fn flush_owed_locked(f: &mut Faults) {
     f.gr_flush_owed = false;
 }
 
+/// Brackets `rs::buffer_flush` under `FaultService` with `pause_step`/`resume_step` under `FaultIntr`
+/// (stock `uvm_parent_gpu_replayable_faults_isr_lock`/`unlock`, S7 §1.5(e) & W5).
+struct FaultIrqMaskGuard {
+    active: bool,
+}
+
+impl FaultIrqMaskGuard {
+    fn pause() -> Self {
+        if irq_param() != 1 {
+            return Self { active: false };
+        }
+        let mut guard = IntrLock::lock();
+        let ir = guard.state();
+        let mut hw = IntrHw(ir.pci);
+        ir.st.pause_step(&mut hw);
+        Self { active: true }
+    }
+
+    fn resume(self, cached_get: u32) {
+        if !self.active {
+            return;
+        }
+        let mut guard = IntrLock::lock();
+        let ir = guard.state();
+        let mut hw = IntrHw(ir.pci);
+        ir.st.resume_step(&mut hw, cached_get);
+    }
+}
+
 /// `uvm_gpu_replayable_buffer_flush` under the service mutex the caller holds.
 fn flush_locked(f: &mut Faults) {
     if f.work.is_null() || f.cpu.is_null() {
         return;
     }
+    let irq_guard = FaultIrqMaskGuard::pause();
     let lock = ServiceLock::taken();
     let mut hw = Hw::of(f);
     let w = unsafe { &mut *f.work };
@@ -1948,16 +2444,53 @@ fn flush_locked(f: &mut Faults) {
             );
         }
     }
+    irq_guard.resume(f.st.ring.cached_get);
+}
+
+/// Stops all fault delivery for `g` in strict teardown order (S7 §3.6):
+/// mask leaf -> detach/quiesce/close `nv_rs_irq` (`synchronize_irq`, `module_put`) ->
+/// stop `nr_work` -> unpublish `NR_PEEK_QUEUE` -> stop `fault_work`.
+/// Idempotent; caller MUST NOT hold `FaultService` or `FaultIntr`.
+#[inline(never)]
+fn stop_delivery(g: &mut Ga10xGpu) {
+    if irq_param() == 1 {
+        {
+            let mut guard = IntrLock::lock();
+            let ir = guard.state();
+            let mut hw = IntrHw(ir.pci);
+            ir.st.disable_leaf_step(&mut hw);
+        }
+        crate::ga10x_events::r620_detach_fault_irq(g);
+    }
+    unsafe { nv_rs_uvm_r620_nr_work_stop() };
+    unpublish_nr_peek();
+    unsafe { nv_rs_uvm_r620_fault_poll_stop() };
+}
+
+/// Snapshots per-registration IRQ stats and clears `INTR` after delivery has stopped.
+fn take_irq_stats() -> Option<ri::IrqStats> {
+    if irq_param() != 1 {
+        return None;
+    }
+    let kicks = NR_KICKS.swap(0, Ordering::Relaxed);
+    let mut guard = IntrLock::lock();
+    let ir = guard.state();
+    let mut stats = ir.st.stats;
+    stats.nr_kicks = kicks;
+    ir.st.reset_to_poll(ri::IrqMode::PollOnly);
+    ir.st.stats = ri::IrqStats::EMPTY;
+    ir.pci = ptr::null_mut();
+    Some(stats)
 }
 
 /// The GPU's last UVM release, before its UVM kernel channel is destroyed (`ga10x_uvmch::gpu_released`; the RM API
-/// node's lock and the UVM lock held): the poller stops (`uvm_parent_gpu_disable_isr`, uvm_gpu.c:2886-2889), waiting
-/// for a pass in progress to end; the service mutex is not held.
-pub(crate) fn before_channel_destroy() {
+/// node's lock and the UVM lock held): the hardware IRQ / NR work / poller stop (`uvm_parent_gpu_disable_isr`,
+/// uvm_gpu.c:2886-2889), waiting for any in-flight pass or IRQ thread to end; the service mutex is not held.
+pub(crate) fn before_channel_destroy(g: &mut Ga10xGpu) {
     if !registers() {
         return;
     }
-    unsafe { nv_rs_uvm_r620_fault_poll_stop() };
+    stop_delivery(g);
 }
 
 /// The GPU's last UVM release, after its UVM kernel channel went (`ga10x_uvmch::gpu_released`; the RM API node's lock
@@ -1977,8 +2510,8 @@ pub(crate) fn last_release(g: &mut Ga10xGpu) {
 #[inline(never)]
 fn release_buffer(g: &mut Ga10xGpu, when: u64) {
     let me: *mut Ga10xGpu = g;
-    // stopped before the channel went; again here (idempotent) in case that hook did not run
-    unsafe { nv_rs_uvm_r620_fault_poll_stop() };
+    // stopped before the channel went; again here (idempotent) in case that hook did not run (e.g. when == 2)
+    stop_delivery(g);
     let (token, cpu, pages, stats, left, nrs, polls) = {
         let svc = Svc::lock();
         let f = svc.faults();
@@ -1994,8 +2527,12 @@ fn release_buffer(g: &mut Ga10xGpu, when: u64) {
         clear_registration(f);
         out
     };
+    let irq_stats = take_irq_stats();
     note_stats(g.pci, &stats, left);
     note_polls(g.pci, &polls);
+    if let Some(s) = irq_stats {
+        note_irq(g.pci, &s);
+    }
     note_lazy(g.pci);
     // the non-replayable shadow buffer first, as stock's `nvGpuOpsDestroyFaultInfo` unregisters it before the
     // MMU_FAULT_BUFFER object (and with it the replayable buffer) goes (nv_gpu_ops.c:9881-9893)
@@ -2063,6 +2600,20 @@ fn note_polls(pci: *mut c_void, p: &PollStats) {
     );
 }
 
+/// Per-registration hardware IRQ summary (`r620_irq::IrqStats::summary`; one line per registration when
+/// `uvm_r620_fault_irq=1`, not rate-limited).
+fn note_irq(pci: *mut c_void, s: &ri::IrqStats) {
+    let [a, b, c, d] = s.summary();
+    ga10x_gsp::note(
+        pci,
+        b"R620 faults: IRQ delivery since the registration (irqs, empty_irqs | flush_raced_empty << 32, bh_runs | bh_loops << 32, storm_trips | fallback << 16 | nr_kicks << 32)\0",
+        a,
+        b,
+        c,
+        d,
+    );
+}
+
 fn unregistered(pci: *mut c_void, r: Unregistered, pages: u32, at_session_end: u64) {
     match r {
         Unregistered::Freed => ga10x_gsp::note(
@@ -2104,25 +2655,32 @@ pub(crate) fn session_end(g: &mut Ga10xGpu) {
         return;
     }
     let me: *mut Ga10xGpu = g;
-    unsafe { nv_rs_uvm_r620_fault_poll_stop() };
-    let svc = Svc::lock();
-    let f = svc.faults();
-    if !f.registered || f.owed || f.layer != me {
-        return;
+    stop_delivery(g);
+    let noted = {
+        let svc = Svc::lock();
+        let f = svc.faults();
+        if !f.registered || f.owed || f.layer != me {
+            return;
+        }
+        let lock = ServiceLock::taken();
+        let mut hw = Hw::of(f);
+        rs::stop(&mut hw, &lock, &mut f.st);
+        let left = unsafe { (*f.table).len };
+        unsafe { (*f.table).clear() };
+        f.owed = true;
+        if f.nr.registered {
+            f.nr.owed = true;
+        }
+        // the kill work finds nothing more (the channels go with the session)
+        f.kq.clear();
+        (f.pci, f.st.stats, left, f.poll)
+    };
+    let irq_stats = take_irq_stats();
+    note_stats(noted.0, &noted.1, noted.2);
+    note_polls(noted.0, &noted.3);
+    if let Some(s) = irq_stats {
+        note_irq(noted.0, &s);
     }
-    let lock = ServiceLock::taken();
-    let mut hw = Hw::of(f);
-    rs::stop(&mut hw, &lock, &mut f.st);
-    let left = unsafe { (*f.table).len };
-    unsafe { (*f.table).clear() };
-    f.owed = true;
-    if f.nr.registered {
-        f.nr.owed = true;
-    }
-    // the kill work finds nothing more (the channels go with the session)
-    f.kq.clear();
-    note_stats(f.pci, &f.st.stats, left);
-    note_polls(f.pci, &f.poll);
 }
 
 /// The non-replayable buffer's state taken out of `f` (under the service mutex) when it is registered; the kill queue

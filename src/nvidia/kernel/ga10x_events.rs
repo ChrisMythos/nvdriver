@@ -41,6 +41,7 @@ unsafe extern "C" {
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, ctx: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
+    fn nv_rs_irq_mode(irq: *const c_void) -> u32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
@@ -111,6 +112,10 @@ pub(crate) struct Events {
     seen: [AtomicU64; SLOTS],
     posts: AtomicU64,
     busy: AtomicU64,
+    /// R620 shared PCI IRQ owner: bitmask of attached R620 interrupt sources (0 = none; bit 0 = replayable faults).
+    r620_sources: AtomicU32,
+    /// `nv_rs_irq_mode(irq)` recorded when the R620 shared PCI IRQ owner was prepared.
+    r620_irq_mode: AtomicU32,
 }
 
 const INTR: u32 = 0xb8_0000;
@@ -317,19 +322,131 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
 pub(crate) fn stop(g: &mut Ga10xGpu) {
     let e = &g.ev;
     e.on.store(false, Ordering::Release);
+    e.r620_sources.store(0, Ordering::Release);
+    e.r620_irq_mode.store(0, Ordering::Release);
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !irq.is_null() {
         unsafe { nv_rs_irq_close(irq) };
-        ga10x_gsp::note(
-            g.pci,
-            b"events: stopped (interrupts, GR0 seen, posts, busy retries)\0",
-            e.irqs.load(Ordering::Relaxed),
-            e.seen[0].load(Ordering::Relaxed),
-            e.posts.load(Ordering::Relaxed),
-            e.busy.load(Ordering::Relaxed),
-        );
+        if g.r620 {
+            ga10x_gsp::note(
+                g.pci,
+                b"R620 events: backstop closed shared PCI IRQ owner at teardown (0, 0, 0, 0)\0",
+                0,
+                0,
+                0,
+                0,
+            );
+        } else {
+            ga10x_gsp::note(
+                g.pci,
+                b"events: stopped (interrupts, GR0 seen, posts, busy retries)\0",
+                e.irqs.load(Ordering::Relaxed),
+                e.seen[0].load(Ordering::Relaxed),
+                e.posts.load(Ordering::Relaxed),
+                e.busy.load(Ordering::Relaxed),
+            );
+        }
     }
     e.armed.store(false, Ordering::Release);
+}
+
+// ---- R620 shared PCI IRQ owner (Managed Plan S7) ----
+
+const R620_SRC_REPLAYABLE_FAULT: u32 = 1 << 0;
+
+/// Hardware mask callback for the R620 shared IRQ owner (`irq_adapter.c:116, 294`).
+/// MUST unconditionally return 0 so `nv_rs_irq_close()` never aborts cleanup or leaks `THIS_MODULE`.
+unsafe extern "C" fn r620_mask(_ctx: *mut c_void) -> i32 {
+    // Phase 1: replayable faults are the sole subtree-1 source, so mask_top = true.
+    crate::uvm_r620::irq_mask_hw(true);
+    0
+}
+
+unsafe extern "C" fn r620_unmask(_ctx: *mut c_void) -> i32 {
+    crate::uvm_r620::irq_unmask_hw();
+    0
+}
+
+unsafe extern "C" fn r620_top(_ctx: *mut c_void, vector: u32) -> u32 {
+    crate::uvm_r620::irq_top(vector)
+}
+
+unsafe extern "C" fn r620_thread(_ctx: *mut c_void, vector: u32) {
+    crate::uvm_r620::irq_thread(vector);
+}
+
+static R620_IRQ_OPS: IrqCallbacks = IrqCallbacks {
+    mask: r620_mask,
+    unmask: r620_unmask,
+    top: r620_top,
+    thread: r620_thread,
+};
+
+/// Attaches the R620 replayable-fault interrupt source to `g.ev`'s shared PCI IRQ owner.
+/// Phase 1 requests single `MSI` only (`nv_rs_irq_prepare(g.pci, MSI, 1, ...)`) so every enabled
+/// `CPU_INTR` subtree funnels into one MSI vector with zero MSI-X vector-routing hazard.
+/// Caller (`uvm_r620::register_if_ready`) MUST publish `{ pci, leaf }` under `FaultIntr` before
+/// calling this function because `nv_rs_irq_prepare()` synchronously invokes `R620_IRQ_OPS.mask`.
+#[inline(never)]
+pub(crate) fn r620_attach_fault_irq(g: &mut Ga10xGpu) -> Result<u32, i32> {
+    let e = &mut g.ev;
+    e.pci = g.pci;
+    if e.irq.load(Ordering::Acquire).is_null() {
+        let mut irq = core::ptr::null_mut();
+        let ctx = (e as *mut Events).cast::<c_void>();
+        let rc = unsafe { nv_rs_irq_prepare(g.pci, MSI, 1, &R620_IRQ_OPS, ctx, &mut irq) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        let irq_mode = unsafe { nv_rs_irq_mode(irq) };
+        // Publish transport mode before nv_rs_irq_arm invokes R620_IRQ_OPS.unmask.
+        crate::uvm_r620::irq_set_transport_mode(irq_mode);
+        e.r620_irq_mode.store(irq_mode, Ordering::Release);
+        e.irq.store(irq, Ordering::Release);
+        let rc = unsafe { nv_rs_irq_arm(irq) };
+        if rc != 0 {
+            let old = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+            if !old.is_null() {
+                unsafe { nv_rs_irq_close(old) };
+            }
+            e.r620_irq_mode.store(0, Ordering::Release);
+            e.armed.store(false, Ordering::Release);
+            return Err(rc);
+        }
+        e.armed.store(true, Ordering::Release);
+        e.r620_sources
+            .fetch_or(R620_SRC_REPLAYABLE_FAULT, Ordering::AcqRel);
+        return Ok(irq_mode);
+    }
+    let irq_mode = e.r620_irq_mode.load(Ordering::Acquire);
+    crate::uvm_r620::irq_set_transport_mode(irq_mode);
+    let prev = e
+        .r620_sources
+        .fetch_or(R620_SRC_REPLAYABLE_FAULT, Ordering::AcqRel);
+    if prev & R620_SRC_REPLAYABLE_FAULT == 0 {
+        crate::uvm_r620::irq_unmask_hw();
+    }
+    Ok(irq_mode)
+}
+
+/// Detaches the R620 replayable-fault source from `g.ev`. When the last source detaches, closes
+/// `nv_rs_irq` (`disable_irq` + `synchronize_irq` + `free_irq` + `pci_free_irq_vectors` +
+/// `module_put(THIS_MODULE)`). Idempotent; caller MUST NOT hold `FaultService` or `FaultIntr`.
+#[inline(never)]
+pub(crate) fn r620_detach_fault_irq(g: &mut Ga10xGpu) {
+    let e = &g.ev;
+    let prev = e
+        .r620_sources
+        .fetch_and(!R620_SRC_REPLAYABLE_FAULT, Ordering::AcqRel);
+    let remaining = prev & !R620_SRC_REPLAYABLE_FAULT;
+    if remaining == 0 {
+        let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !irq.is_null() {
+            unsafe { nv_rs_irq_close(irq) };
+        }
+        e.armed.store(false, Ordering::Release);
+        e.r620_irq_mode.store(0, Ordering::Release);
+    }
 }
 
 /// The deferred retry (rmapi_node.c's work item, under the RM API node's lock): every slot still pending on a GA10x

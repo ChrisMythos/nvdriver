@@ -46,6 +46,12 @@ pub enum Lock {
     CtxLock,
     /// `nv_rs_uvm_cpu_dma_lock`, the CPU DMA table's spinlock.
     CpuDma,
+    /// `nv_rs_uvm_r620_nr_lock` (normal `spinlock_t`, process/WQ only, NEVER hardirq): strict leaf lock
+    /// gating `nr_work_armed` + `mod_delayed_work`/`queue_delayed_work` (managed plan S7, PREEMPT_RT-safe).
+    NrWork,
+    /// `nv_rs_uvm_r620_intr_lock` (`raw_spin_lock_irqsave`, hardirq + process/IRQ thread): strict leaf lock
+    /// protecting R620 fault IRQ state and lock-free VF BAR0 interrupt accesses (managed plan S7).
+    FaultIntr,
 }
 
 impl Lock {
@@ -62,6 +68,8 @@ impl Lock {
             Lock::Producer => 7,
             Lock::CtxLock => 8,
             Lock::CpuDma => 9,
+            Lock::NrWork => 10,
+            Lock::FaultIntr => 11,
         }
     }
 }
@@ -81,6 +89,11 @@ pub enum Step {
     Push,
     /// `cancel_delayed_work_sync` of the fault poller: waits for a pass in progress.
     StopPoller,
+    /// `nv_rs_irq_quiesce` / `nv_rs_irq_close`: disables the IRQ and calls `synchronize_irq`, waiting for
+    /// `r620_irq_top` and `nv_rs_irq_thread` to drain (managed plan S7).
+    QuiesceFaultIrq,
+    /// `cancel_delayed_work_sync(&nv_rs_uvm_r620_nr_work)`: waits for an in-flight NR service pass (managed plan S7).
+    StopNrWork,
 }
 
 /// A path of the kernel side and its steps.
@@ -508,6 +521,167 @@ pub const PATHS: &[Path] = &[
             Drop(RmapiNode),
         ],
     },
+    // ---- managed plan S7: hardware fault-buffer interrupt delivery (`uvm_r620_fault_irq=1`) ----
+    Path {
+        name: "r620_fault_top_half (hardirq top half: FaultIntr leaf only, zero sleeping locks)",
+        servicer: true,
+        steps: &[Take(FaultIntr), Drop(FaultIntr)],
+    },
+    Path {
+        name: "r620_fault_irq_thread (threaded BH: FaultService -> service_pass/nr_pass -> FaultIntr unmask/rearm)",
+        servicer: true,
+        steps: &[
+            Take(FaultService),
+            Take(FaultIntr),
+            Drop(FaultIntr),
+            Push,
+            Take(ManagedRead),
+            Take(Pt),
+            Drop(Pt),
+            Take(Block),
+            Take(Pt),
+            Take(CpuDma),
+            Drop(CpuDma),
+            Drop(Pt),
+            Push,
+            Drop(Block),
+            Drop(ManagedRead),
+            Push,
+            Take(FaultIntr),
+            Drop(FaultIntr),
+            Drop(FaultService),
+        ],
+    },
+    Path {
+        name: "r620_fault_irq_thread_storm_fallback (threaded BH storm trip: drops FaultIntr & FaultService, then non-blocking nr_work_disarm under NrWork)",
+        servicer: true,
+        steps: &[
+            Take(FaultService),
+            Take(FaultIntr),
+            Drop(FaultIntr),
+            Drop(FaultService),
+            Take(NrWork),
+            Drop(NrWork),
+        ],
+    },
+    Path {
+        name: "r620_nr_work_service (dedicated nv_rs_uvm_r620_nr_work: nr_service_only under FaultService, then requeue under NrWork)",
+        servicer: true,
+        steps: &[
+            Take(FaultService),
+            Take(ManagedRead),
+            Take(Pt),
+            Drop(Pt),
+            Take(Block),
+            Take(Pt),
+            Take(CpuDma),
+            Drop(CpuDma),
+            Drop(Pt),
+            Push,
+            Drop(Block),
+            Drop(ManagedRead),
+            Drop(FaultService),
+            Take(NrWork),
+            Drop(NrWork),
+        ],
+    },
+    Path {
+        name: "r620_fault_irq_register (register_if_ready with uvm_r620_fault_irq=1: publish under FaultIntr, prepare/arm IRQ, start nr_work)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(Uvm),
+            Rpc,
+            Take(FaultService),
+            Drop(FaultService),
+            Rpc,
+            Take(FaultIntr),
+            Drop(FaultIntr),
+            Take(NrWork),
+            Drop(NrWork),
+            Drop(Uvm),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "r620_fault_irq_flush_locked (channel_entered / channel_released / tree_destroyed: FaultIrqMaskGuard pause/resume around buffer_flush)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(Uvm),
+            Take(FaultService),
+            Take(FaultIntr),
+            Drop(FaultIntr),
+            Push,
+            Take(FaultIntr),
+            Drop(FaultIntr),
+            Drop(FaultService),
+            Drop(Uvm),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "r620_fault_irq_before_channel_destroy (last UVM release before UVM channel destroy: mask leaf, quiesce/close IRQ, stop nr_work & poller)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(Uvm),
+            Take(FaultIntr),
+            Drop(FaultIntr),
+            QuiesceFaultIrq,
+            Take(NrWork),
+            Drop(NrWork),
+            StopNrWork,
+            StopPoller,
+            Drop(Uvm),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "r620_fault_irq_release_lost (release_buffer(g, 2) on lost UVM channel: idempotent IRQ quiesce/close + nr_work_stop before UNREGISTER RPCs)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(Uvm),
+            Take(FaultService),
+            Drop(FaultService),
+            Take(FaultIntr),
+            Drop(FaultIntr),
+            QuiesceFaultIrq,
+            Take(NrWork),
+            Drop(NrWork),
+            StopNrWork,
+            StopPoller,
+            Take(FaultService),
+            Drop(FaultService),
+            Rpc,
+            Rpc,
+            Drop(Uvm),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "r620_fault_irq_session_end (r620_unpublish: mask leaf, quiesce/close IRQ, stop nr_work & poller, mark owed under FaultService)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(FaultIntr),
+            Drop(FaultIntr),
+            QuiesceFaultIrq,
+            Take(NrWork),
+            Drop(NrWork),
+            StopNrWork,
+            StopPoller,
+            Take(FaultService),
+            Drop(FaultService),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "r620_gsp_nr_kick (gsp_bringup::log_r620_incoming on GMCAPI 0x80040001 / RPC 0x1005: NrWork leaf only, zero sleeping UVM locks)",
+        servicer: false,
+        steps: &[Take(NrWork), Drop(NrWork)],
+    },
 ];
 
 /// Why a path breaks the order.
@@ -535,7 +709,16 @@ pub enum Violation {
 const fn no_rpc_under(l: Lock) -> bool {
     matches!(
         l,
-        ManagedRead | ManagedWrite | Block | Pt | FaultService | Producer | CtxLock | CpuDma
+        ManagedRead
+            | ManagedWrite
+            | Block
+            | Pt
+            | FaultService
+            | Producer
+            | CtxLock
+            | CpuDma
+            | NrWork
+            | FaultIntr
     )
 }
 
@@ -546,14 +729,17 @@ const fn no_rpc_under(l: Lock) -> bool {
 /// failed, when the servicer has stopped servicing (`lost`: it never waits for either again); in modes 0-2 there is
 /// no servicer to wait.
 const fn no_worker_under(l: Lock) -> bool {
-    matches!(l, Pt | FaultService | Producer | CtxLock | CpuDma)
+    matches!(
+        l,
+        Pt | FaultService | Producer | CtxLock | CpuDma | NrWork | FaultIntr
+    )
 }
 
-/// The locks the poller takes: nothing that waits for it to stop may hold one.
+/// The locks the poller / IRQ servicer / NR worker take: nothing that waits for them to stop may hold one.
 const fn poller_takes(l: Lock) -> bool {
     matches!(
         l,
-        FaultService | ManagedRead | Block | Pt | Producer | CtxLock | CpuDma
+        FaultService | ManagedRead | Block | Pt | Producer | CtxLock | CpuDma | NrWork | FaultIntr
     )
 }
 
@@ -616,7 +802,10 @@ pub fn check(p: &Path) -> Option<Violation> {
                     return Some(Violation::OutOfOrder { at });
                 }
             }
-            StopPoller => {
+            StopPoller | QuiesceFaultIrq | StopNrWork => {
+                if p.servicer {
+                    return Some(Violation::ServicerTakes { at });
+                }
                 if let Some(lock) = held[..n]
                     .iter()
                     .flatten()
@@ -635,7 +824,7 @@ pub fn check(p: &Path) -> Option<Violation> {
 }
 
 /// The pairs `(a, b)` some path takes `b` while holding `a`: the order graph the paths make, for the cycle check.
-pub fn edges(out: &mut [[bool; 10]; 10]) {
+pub fn edges(out: &mut [[bool; 12]; 12]) {
     for p in PATHS {
         let mut held: [Option<Lock>; 16] = [None; 16];
         let mut n = 0usize;

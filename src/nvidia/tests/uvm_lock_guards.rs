@@ -143,12 +143,15 @@ fn the_accessors_take_their_guards_and_the_guards_take_their_locks() {
         let expected = if f == "kernel/uvm_node.rs" { 3 } else { 0 };
         assert_eq!(n, expected, "{f}: guards built");
     }
-    // the C side defines the locks
+    // the C side defines the locks (including S7 FaultIntr raw spinlock, NrWork spinlock, and default-0 param)
     let c = source("../../kernel-open/nvidia/uvm_node.c");
     for def in [
         "static DECLARE_RWSEM(nv_rs_uvm_managed_sem);",
         "static struct mutex nv_rs_uvm_block_mutex[NV_RS_UVM_BLOCK_LOCKS];",
         "static DEFINE_MUTEX(nv_rs_uvm_pt_mutex);",
+        "static DEFINE_RAW_SPINLOCK(nv_rs_uvm_r620_intr_lock);",
+        "static DEFINE_SPINLOCK(nv_rs_uvm_r620_nr_lock);",
+        "static unsigned int uvm_r620_fault_irq = 0;",
     ] {
         assert!(c.contains(def), "uvm_node.c lacks `{def}`");
     }
@@ -171,7 +174,12 @@ fn the_fault_servicer_takes_no_global_lock() {
     };
     for (text, name) in [
         (&r620, "poll"),
+        (&r620, "run_one_service_pass"),
         (&r620, "nr_pass"),
+        (&r620, "irq_top"),
+        (&r620, "irq_thread"),
+        (&r620, "nr_service_only"),
+        (&r620, "nr_peek_pending"),
         (&managed, "service_fault"),
         (&managed, "pushed_only_invalidate"),
         // stage S4b: a lazy block's population on a GPU's first touch
@@ -190,5 +198,46 @@ fn the_fault_servicer_takes_no_global_lock() {
         ] {
             assert!(!b.contains(forbidden), "`{name}` names `{forbidden}`");
         }
+    }
+    // Hardirq top half must NEVER take sleeping locks, NrWork, or workqueue APIs;
+    // lockless NR peek must NEVER touch FAULTS or FaultService;
+    // NR-only service must NEVER call service_pass or r620_poll;
+    // irq_thread must NEVER call blocking nr_work_stop / fault_poll_stop.
+    let top_body = body(&r620, "irq_top");
+    for forbidden in [
+        "Svc::lock",
+        "FAULTS",
+        "nv_rs_uvm_r620_fault_lock",
+        "nv_rs_uvm_r620_nr_",
+        "nv_rs_uvm_r620_fault_poll",
+    ] {
+        assert!(
+            !top_body.contains(forbidden),
+            "`irq_top` names `{forbidden}`"
+        );
+    }
+    let peek_body = body(&r620, "nr_peek_pending");
+    for forbidden in ["FAULTS", "Svc::lock", "nv_rs_pci_"] {
+        assert!(
+            !peek_body.contains(forbidden),
+            "`nr_peek_pending` names `{forbidden}`"
+        );
+    }
+    let nr_svc_body = body(&r620, "nr_service_only");
+    for forbidden in ["service_pass", "after_pass", "IntrLock"] {
+        assert!(
+            !nr_svc_body.contains(forbidden),
+            "`nr_service_only` names `{forbidden}`"
+        );
+    }
+    let thread_body = body(&r620, "irq_thread");
+    for forbidden in [
+        "nv_rs_uvm_r620_nr_work_stop",
+        "nv_rs_uvm_r620_fault_poll_stop",
+    ] {
+        assert!(
+            !thread_body.contains(forbidden),
+            "`irq_thread` names `{forbidden}`"
+        );
     }
 }

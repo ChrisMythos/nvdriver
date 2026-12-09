@@ -183,6 +183,25 @@ u32 nv_rs_uvm_r620_test_revoke(void)
     return uvm_r620_test_revoke == 1;
 }
 
+/* Managed plan S7: R620 hardware fault-buffer interrupt delivery (src/nvidia/kernel/uvm_r620.rs,
+ * src/nvidia/src/uvm/r620_irq.rs), read by Rust through nv_rs_uvm_r620_fault_irq():
+ * - 0 (default): adaptive delayed-work polling (r620_poll), zero PCI IRQ allocation, zero CPU_INTR_* writes.
+ * - 1: direct single-MSI hardware IRQ on stall vector 0x40 (leaf 2 bit 0, subtree 1) + separate NR work item,
+ *      with automatic storm-breaker fallback to adaptive polling.
+ * - 2: read-only S7a diagnostic probe (dumps CPU_INTR_TOP/LEAF, subtreeMap, MC_ENGINE_IDX_GSP and PCI IRQ
+ *      capabilities; zero register writes, keeps adaptive polling active).
+ * Any other value counts as 0. */
+static unsigned int uvm_r620_fault_irq = 0;
+module_param(uvm_r620_fault_irq, uint, 0444);
+MODULE_PARM_DESC(uvm_r620_fault_irq,
+                 "R620 fault IRQ delivery (S7): 0 adaptive polling (default), 1 hardware IRQ + fallback, 2 read-only S7a probe");
+
+u32 nv_rs_uvm_r620_fault_irq(void);
+u32 nv_rs_uvm_r620_fault_irq(void)
+{
+    return uvm_r620_fault_irq;
+}
+
 /* The managed plan S4a lock split (src/nvidia/src/uvm/lock_order.rs has the whole order and every path).
  * - nv_rs_uvm_managed_sem covers the lifetime of the managed ranges and the page trees (MANAGED_RANGES, PAGE_TREES in
  *   uvm_node.rs): writers are .mmap, the closes, page-tree create and destroy, the file's release and unload; readers
@@ -448,6 +467,106 @@ void nv_rs_uvm_r620_fault_poll_stop(void)
 {
     atomic_set(&nv_rs_uvm_r620_fault_active, 0);
     cancel_delayed_work_sync(&nv_rs_uvm_r620_fault_work);
+}
+
+/* Managed plan S7: hardirq-safe raw spinlock (lock_order::Lock::FaultIntr, rank 11) protecting R620 fault
+ * interrupt state and lock-free VF BAR0 interrupt register accesses. Strict leaf lock: never nests any other
+ * lock, never sleeps, never allocates, never calls workqueue APIs or RPCs. */
+static DEFINE_RAW_SPINLOCK(nv_rs_uvm_r620_intr_lock);
+
+unsigned long nv_rs_uvm_r620_intr_lock_irqsave(void);
+unsigned long nv_rs_uvm_r620_intr_lock_irqsave(void)
+{
+    unsigned long flags;
+
+    raw_spin_lock_irqsave(&nv_rs_uvm_r620_intr_lock, flags);
+    return flags;
+}
+
+void nv_rs_uvm_r620_intr_unlock_irqrestore(unsigned long flags);
+void nv_rs_uvm_r620_intr_unlock_irqrestore(unsigned long flags)
+{
+    raw_spin_unlock_irqrestore(&nv_rs_uvm_r620_intr_lock, flags);
+}
+
+/* Managed plan S7: dedicated non-replayable fault work item for uvm_r620_fault_irq=1 mode, completely separate
+ * from nv_rs_uvm_r620_fault_work (which remains exclusively the adaptive replayable+NR poller). Gated by a
+ * normal spinlock_t (lock_order::Lock::NrWork, rank 10 — PREEMPT_RT-safe with mod_delayed_work /
+ * queue_delayed_work, NEVER taken in hardirq context) to prevent any kick-vs-teardown TOCTOU requeue race. */
+#ifdef NV_RS_HAVE_SYSTEM_PERCPU_WQ
+#define NV_RS_SYSTEM_PERCPU_WQ system_percpu_wq
+#else
+#define NV_RS_SYSTEM_PERCPU_WQ system_wq
+#endif
+static DEFINE_SPINLOCK(nv_rs_uvm_r620_nr_lock);
+static bool nv_rs_uvm_r620_nr_armed;
+static void nv_rs_uvm_r620_nr_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_uvm_r620_nr_work, nv_rs_uvm_r620_nr_work_fn);
+extern u32 nv_rs_uvm_r620_nr_peek_pending(void);
+extern u32 nv_rs_uvm_r620_nr_service(void);
+
+static void nv_rs_uvm_r620_nr_work_fn(struct work_struct *work)
+{
+    u32 popped = 0;
+
+    (void)work;
+    spin_lock(&nv_rs_uvm_r620_nr_lock);
+    if (!nv_rs_uvm_r620_nr_armed) {
+        spin_unlock(&nv_rs_uvm_r620_nr_lock);
+        return;
+    }
+    spin_unlock(&nv_rs_uvm_r620_nr_lock);
+
+    /* Lockless RAM-only atomic peek: zero BAR0 MMIO and zero FaultService lock when empty. */
+    if (nv_rs_uvm_r620_nr_peek_pending() != 0) {
+        mutex_lock(&nv_rs_uvm_r620_fault_mutex);
+        popped = nv_rs_uvm_r620_nr_service();
+        mutex_unlock(&nv_rs_uvm_r620_fault_mutex);
+    }
+
+    spin_lock(&nv_rs_uvm_r620_nr_lock);
+    if (nv_rs_uvm_r620_nr_armed)
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_uvm_r620_nr_work, popped ? 0 : 1);
+    spin_unlock(&nv_rs_uvm_r620_nr_lock);
+}
+
+void nv_rs_uvm_r620_nr_work_start(void);
+void nv_rs_uvm_r620_nr_work_start(void)
+{
+    spin_lock(&nv_rs_uvm_r620_nr_lock);
+    nv_rs_uvm_r620_nr_armed = true;
+    queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_uvm_r620_nr_work, 1);
+    spin_unlock(&nv_rs_uvm_r620_nr_lock);
+}
+
+void nv_rs_uvm_r620_nr_kick(void);
+void nv_rs_uvm_r620_nr_kick(void)
+{
+    spin_lock(&nv_rs_uvm_r620_nr_lock);
+    if (nv_rs_uvm_r620_nr_armed)
+        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_uvm_r620_nr_work, 0);
+    spin_unlock(&nv_rs_uvm_r620_nr_lock);
+}
+
+/* Non-blocking disarm for storm-breaker fallback inside nv_rs_irq_thread (never calls cancel_delayed_work_sync
+ * from a servicer thread; any in-flight nr_work exits harmlessly without requeueing). */
+void nv_rs_uvm_r620_nr_work_disarm(void);
+void nv_rs_uvm_r620_nr_work_disarm(void)
+{
+    spin_lock(&nv_rs_uvm_r620_nr_lock);
+    nv_rs_uvm_r620_nr_armed = false;
+    spin_unlock(&nv_rs_uvm_r620_nr_lock);
+}
+
+/* Synchronous stop before unpublishing NR_PEEK_QUEUE and freeing the queue page. Never called with
+ * nv_rs_uvm_r620_fault_mutex held or from a servicer thread. */
+void nv_rs_uvm_r620_nr_work_stop(void);
+void nv_rs_uvm_r620_nr_work_stop(void)
+{
+    spin_lock(&nv_rs_uvm_r620_nr_lock);
+    nv_rs_uvm_r620_nr_armed = false;
+    spin_unlock(&nv_rs_uvm_r620_nr_lock);
+    cancel_delayed_work_sync(&nv_rs_uvm_r620_nr_work);
 }
 
 /* uvm_r620_faults=3: a fatal non-replayable fault's channel is handed to RM from its own work item, as stock's
@@ -1414,6 +1533,7 @@ static void nv_rs_uvm_drain_cpu_dma_ht(void)
 void nv_rs_uvm_node_exit(void)
 {
     nv_rs_uvm_fault_poll_stop();
+    nv_rs_uvm_r620_nr_work_stop();
     nv_rs_uvm_r620_fault_poll_stop();
     nv_rs_uvm_r620_kill_flush();
     misc_deregister(&nv_rs_uvm_device);
