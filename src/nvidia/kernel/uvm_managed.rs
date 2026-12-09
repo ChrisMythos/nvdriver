@@ -1489,6 +1489,137 @@ pub(crate) fn service_fault(
     }
 }
 
+/// Block-coalesced replayable GPU fault service (`service_fault_batch_block_locked`,
+/// `uvm_gpu_replayable_faults.c:1428-1582`): services all faulted pages in `faulted` belonging to `(pdb, window)` in
+/// one `ManagedRead` + `BlockGuard` + prefetch/CE/PTE/invalidate pass. Falls back cleanly to per-fault
+/// [`service_fault`] (`BlockServiced::FallbackPerFault`) when `faulted` is empty, crosses outside one live block's
+/// `live_mask` (e.g. mixed valid/invalid windows after partial `munmap`), or in S5 mixes pages whose residency
+/// selection disagrees under `preferred_location == Cpu` or `accessed_by`.
+#[inline(never)]
+pub(crate) fn service_fault_block(
+    gpu_id: u32,
+    pdb: u64,
+    window: u64,
+    faulted: &PageMask,
+    access_mask: u32,
+    op: mm::ServiceOperation,
+) -> nv_rs_core::uvm::r620_service::BlockServiced {
+    use nv_rs_core::uvm::r620_service::{BlockServiced, Serviced};
+    let Some(first_page) = faulted.first_set() else {
+        return BlockServiced::FallbackPerFault;
+    };
+    let r = ManagedRead::lock();
+    let Some((owner, token, gpu_minor)) = ({
+        let mut g = PtGuard::lock();
+        trees(&mut g)
+            .iter()
+            .find(|t| t.active && !t.detached && t.gpu_id == gpu_id && t.root_phys == pdb)
+            .map(|t| (t.owner, t.token, t.gpu_minor))
+    }) else {
+        return BlockServiced::Gone;
+    };
+    let first_va = window.wrapping_add((first_page as u64) * PAGE_4K);
+    let table = ranges(&r);
+    let Some((ri, i, found_page, block)) = find_live(table, owner, first_va) else {
+        return BlockServiced::FallbackPerFault;
+    };
+    if block.window() != window || found_page != first_page {
+        return BlockServiced::FallbackPerFault;
+    }
+    let Some(range) = table.as_slice().get(ri) else {
+        return BlockServiced::FallbackPerFault;
+    };
+    let Some(b) = blocks_of(range).get(i) else {
+        return BlockServiced::FallbackPerFault;
+    };
+    if !faulted.is_subset_of(&b.live_mask) {
+        return BlockServiced::FallbackPerFault;
+    }
+    let block_guard = BlockGuard::lock(owner, block.window());
+    if !range.s5.is_null() {
+        // Caller holds ManagedRead + BlockGuard::lock for (owner, block.window()): exclusive access to range.s5[i].
+        let s5 = unsafe { &*range.s5.add(i) };
+        let mix_pref_cpu = s5.policy.preferred_location == Some(ProcessorId::Cpu)
+            && faulted.intersects(&s5.residency.gpu_resident)
+            && !faulted.is_subset_of(&s5.residency.gpu_resident);
+        let mix_acc_by = s5.policy.preferred_location != Some(ProcessorId::Gpu(gpu_minor))
+            && s5.policy.accessed_by_mask().test(ProcessorId::Gpu(gpu_minor))
+            && faulted.intersects(&s5.residency.cpu_resident)
+            && !faulted.is_subset_of(&s5.residency.cpu_resident);
+        if mix_pref_cpu || mix_acc_by {
+            return BlockServiced::FallbackPerFault;
+        }
+        return match s5_service_fault_mask(
+            range,
+            b,
+            i,
+            faulted,
+            first_page,
+            &block,
+            token,
+            gpu_id,
+            gpu_minor,
+            pdb,
+            access_mask,
+            op,
+            &block_guard,
+        ) {
+            Serviced::Mapped => BlockServiced::AllMapped,
+            Serviced::Gone => BlockServiced::Gone,
+            Serviced::Failed(e) => BlockServiced::Failed(e),
+            Serviced::NotManaged => BlockServiced::FallbackPerFault,
+        };
+    }
+    let _block = block_guard;
+    let populated = b.populated();
+    let complete = {
+        let mut g = PtGuard::lock();
+        let Some(tree) = find_tree_mut(&mut g, token) else {
+            return BlockServiced::Gone;
+        };
+        if tree.detached || tree.root_phys != pdb {
+            return BlockServiced::Gone;
+        }
+        populated && block_complete(b, tree, &block)
+    };
+    let Some(steps) = mm::steps(mm::Need::GpuFault, range.lazy, populated, complete) else {
+        return BlockServiced::FallbackPerFault;
+    };
+    if let Some(p) = steps.populate {
+        if !populate_counted(b, &block, p, mm::Need::GpuFault) {
+            return BlockServiced::FallbackPerFault;
+        }
+    }
+    if !steps.map {
+        return BlockServiced::AllMapped;
+    }
+    {
+        let mut g = PtGuard::lock();
+        let Some(tree) = find_tree_mut(&mut g, token) else {
+            return BlockServiced::Gone;
+        };
+        if tree.detached || tree.root_phys != pdb {
+            return BlockServiced::Gone;
+        }
+        match map_block(b, tree, &block, true) {
+            Ok(MapResult::NeedsMerge) => {
+                if map_block(b, tree, &block, false).is_err() {
+                    return BlockServiced::FallbackPerFault;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => return BlockServiced::FallbackPerFault,
+        }
+    }
+    match pushed_only_invalidate(gpu_id, pdb, PteUpdate::Upgrade) {
+        Ok(()) => {
+            SERVICED_BLOCKS.fetch_add(1, Ordering::Relaxed);
+            BlockServiced::AllMapped
+        }
+        Err(e) => BlockServiced::Failed(e),
+    }
+}
+
 /// `uvm_r620_test_revoke=1` (debug, stage S4a): UVM_MIGRATE to the CPU of `[base, base + length)` really removes the
 /// tree `token`'s translations of the live pages of the tracked blocks it covers (stock unmaps the GPU from the pages
 /// it migrates to the CPU, `uvm_va_block_make_resident_copy`, uvm_va_block.c:4752-4867; here nothing is copied, the
@@ -1871,8 +2002,8 @@ pub(super) fn vram_refill_run() {
         fn nv_rs_rmapi_node_lock();
         fn nv_rs_rmapi_node_unlock();
     }
-    const BATCH_LIMIT: usize = 8;
-    const MAX_ROUNDS: usize = 32;
+    const BATCH_LIMIT: usize = 16;
+    const MAX_ROUNDS: usize = 64;
 
     let mut grant_failed = false;
     for _round in 0..MAX_ROUNDS {
@@ -2754,20 +2885,6 @@ fn execute_make_resident_gpu(
     let mut force_pool_empty = false;
 
     for _attempt in 0..2 {
-        let Some((target_slot, pdb)) = ({
-            let mut g = PtGuard::lock();
-            find_tree_mut(&mut g, token).and_then(|t| {
-                if let Some(exp) = expected_pdb
-                    && (t.detached || t.root_phys != exp)
-                {
-                    return None;
-                }
-                Some((t.slot(block.window()), t.root_phys))
-            })
-        }) else {
-            return S5ExecOutcome::Gone;
-        };
-
         let ch_valid = uvm_ch_valid(gpu_id);
         let pool_has_chunk = if force_pool_empty {
             false
@@ -2778,12 +2895,39 @@ fn execute_make_resident_gpu(
             let st = vram_pool(&mut vp);
             st.active && st.gpu_id == gpu_id && st.pool.free_count() > 0
         };
+        // On a full-block pool-empty fallback during fault service, map the whole live block in one 2 MiB SYS PTE
+        // instead of thrashing 4 KiB/64 KiB fragments while VRAM refill catches up (matching S4b sysmem behavior).
+        if is_fault_service
+            && s5.residency.vram_chunk.is_none()
+            && !pool_has_chunk
+            && block.is_full_window()
+            && b.live_mask.is_full()
+        {
+            scratch.target = b.live_mask;
+        }
+        let target_live = scratch.target.and(&b.live_mask);
+        let Some((target_slot, target_mapped, pdb)) = ({
+            let mut g = PtGuard::lock();
+            find_tree_mut(&mut g, token).and_then(|t| {
+                if let Some(exp) = expected_pdb
+                    && (t.detached || t.root_phys != exp)
+                {
+                    return None;
+                }
+                let slot = t.slot(block.window());
+                let mapped = mm::window_mask_mapped(t, block.window(), &target_live);
+                Some((slot, mapped, t.root_phys))
+            })
+        }) else {
+            return S5ExecOutcome::Gone;
+        };
         let can_sys_2m =
             SYS_2M.load(Ordering::Relaxed) != 0 && (!b.populated() || (b.flags() & BLOCK_CHUNK_2M != 0));
         let ctx = mm::GpuMigrateContext {
             uvm_ch_valid: ch_valid,
             pool_has_chunk,
             target_slot,
+            target_mapped,
             is_fault_service,
             can_sys_2m,
         };
@@ -3234,13 +3378,13 @@ fn execute_policy_sysmem_fault(
     token: u64,
     gpu_id: u32,
     pdb: u64,
-    fault_page: usize,
+    faulted: &PageMask,
     scratch: &mut S5Scratch,
 ) -> S5ExecOutcome {
-    // 1) If the faulting page is currently in VRAM (e.g. preferred_location switched to CPU), move it back to CPU.
-    if s5.residency.gpu_resident.test(fault_page) {
-        scratch.target.clear_all_in_place();
-        scratch.target.set(fault_page);
+    // 1) If any faulted page is currently in VRAM (e.g. preferred_location switched to CPU), move it back to CPU.
+    let gpu_faulted = faulted.and(&s5.residency.gpu_resident);
+    if !gpu_faulted.is_empty() {
+        scratch.target = gpu_faulted;
         if let Err(e) = execute_make_resident_cpu(
             range,
             b,
@@ -3358,16 +3502,18 @@ fn execute_policy_sysmem_fault(
     }
 }
 
-/// Stage S5 GPU fault service (`uvm_managed=3` with `uvm_r620_faults=3`): selects residency via
+/// Stage S5 GPU fault service (`uvm_managed=3` with `uvm_r620_faults=3`): services a single-page or
+/// block-coalesced `faulted` mask (`first_page` set in `faulted`), selects residency via
 /// `select_block_page_residency`, computes stock prefetch hint via `prefetch_get_hint_va_block`, and executes
 /// the S5 migration plan under `ManagedRead` + `BlockGuard`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn s5_service_fault(
+fn s5_service_fault_mask(
     range: &ManagedRange,
     b: &BlockBacking,
     block_idx: usize,
-    fault_page: usize,
+    faulted: &PageMask,
+    first_page: usize,
     block: &Block,
     token: u64,
     gpu_id: u32,
@@ -3401,7 +3547,7 @@ fn s5_service_fault(
     let selected = mm::select_block_page_residency(
         &s5.policy,
         &s5.residency,
-        fault_page,
+        first_page,
         ProcessorId::Gpu(gpu_minor),
         access_mask,
         op,
@@ -3412,8 +3558,7 @@ fn s5_service_fault(
 
     let outcome = match selected.processor {
         ProcessorId::Gpu(_) => {
-            scratch.faulted.clear_all_in_place();
-            scratch.faulted.set(fault_page);
+            scratch.faulted = *faulted;
             let _ = mm::prefetch_get_hint_va_block(
                 &mm::PrefetchConfig::DEFAULT,
                 block,
@@ -3443,7 +3588,7 @@ fn s5_service_fault(
             )
         }
         ProcessorId::Cpu => execute_policy_sysmem_fault(
-            range, b, s5, block, token, gpu_id, pdb, fault_page, scratch,
+            range, b, s5, block, token, gpu_id, pdb, faulted, scratch,
         ),
     };
 
@@ -3453,6 +3598,41 @@ fn s5_service_fault(
         S5ExecOutcome::NotManaged | S5ExecOutcome::NoMemory => Serviced::NotManaged,
         S5ExecOutcome::ChannelErr(e) => Serviced::Failed(e),
     }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn s5_service_fault(
+    range: &ManagedRange,
+    b: &BlockBacking,
+    block_idx: usize,
+    fault_page: usize,
+    block: &Block,
+    token: u64,
+    gpu_id: u32,
+    gpu_minor: u8,
+    pdb: u64,
+    access_mask: u32,
+    op: mm::ServiceOperation,
+    block_guard: &BlockGuard,
+) -> nv_rs_core::uvm::r620_service::Serviced {
+    let mut faulted = PageMask::empty();
+    faulted.set(fault_page);
+    s5_service_fault_mask(
+        range,
+        b,
+        block_idx,
+        &faulted,
+        fault_page,
+        block,
+        token,
+        gpu_id,
+        gpu_minor,
+        pdb,
+        access_mask,
+        op,
+        block_guard,
+    )
 }
 
 /// Stage S5 CPU `.fault` / `.page_mkwrite` handler: returns `1` (`VM_FAULT_NOPAGE | VM_FAULT_MAJOR`) when pages

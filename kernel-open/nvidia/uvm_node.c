@@ -200,16 +200,16 @@ u32 nv_rs_uvm_r620_test_revoke(void)
 
 /* Managed plan S7: R620 hardware fault-buffer interrupt delivery (src/nvidia/kernel/uvm_r620.rs,
  * src/nvidia/src/uvm/r620_irq.rs), read by Rust through nv_rs_uvm_r620_fault_irq():
- * - 0 (default): adaptive delayed-work polling (r620_poll), zero PCI IRQ allocation, zero CPU_INTR_* writes.
- * - 1: direct single-MSI hardware IRQ on stall vector 0x40 (leaf 2 bit 0, subtree 1) + separate NR work item,
- *      with automatic storm-breaker fallback to adaptive polling.
+ * - 0: adaptive delayed-work polling (r620_poll), zero PCI IRQ allocation, zero CPU_INTR_* writes.
+ * - 1 (default): direct single-MSI hardware IRQ on stall vector 0x40 (leaf 2 bit 0, subtree 1) + separate NR work
+ *      item, with automatic storm-breaker fallback to adaptive polling.
  * - 2: read-only S7a diagnostic probe (dumps CPU_INTR_TOP/LEAF, subtreeMap, MC_ENGINE_IDX_GSP and PCI IRQ
  *      capabilities; zero register writes, keeps adaptive polling active).
  * Any other value counts as 0. */
-static unsigned int uvm_r620_fault_irq = 0;
+static unsigned int uvm_r620_fault_irq = 1;
 module_param(uvm_r620_fault_irq, uint, 0444);
 MODULE_PARM_DESC(uvm_r620_fault_irq,
-                 "R620 fault IRQ delivery (S7): 0 adaptive polling (default), 1 hardware IRQ + fallback, 2 read-only S7a probe");
+                 "R620 fault IRQ delivery (S7): 0 adaptive polling, 1 hardware IRQ + fallback (default), 2 read-only S7a probe");
 
 u32 nv_rs_uvm_r620_fault_irq(void);
 u32 nv_rs_uvm_r620_fault_irq(void)

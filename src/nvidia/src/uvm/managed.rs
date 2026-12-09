@@ -164,6 +164,16 @@ impl PageMask {
             .all(|(a, b)| (*a & !*b) == 0)
     }
 
+    /// Lowest set page index (`0..PAGES_PER_BLOCK`), or `None` when empty.
+    pub fn first_set(&self) -> Option<usize> {
+        for (w, &bits) in self.words.iter().enumerate() {
+            if bits != 0 {
+                return Some(w * 64 + bits.trailing_zeros() as usize);
+            }
+        }
+        None
+    }
+
     /// `uvm_page_mask_region_empty`.
     pub fn region_empty(&self, region: BlockRegion) -> bool {
         !region.pages().any(|p| self.test(p))
@@ -715,6 +725,27 @@ pub fn translation(t: &impl WindowTables, window: u64, page: usize) -> Option<u6
         SlotState::Table => t.read_4k(window, page),
     };
     (pte & super::mmu_v2::PTE_VALID_TRUE != 0).then_some(pte)
+}
+
+/// Returns `true` iff every page set in `mask` already has a valid PTE in `t` at `window`.
+pub fn window_mask_mapped(t: &impl WindowTables, window: u64, mask: &PageMask) -> bool {
+    match t.slot(window) {
+        SlotState::Empty => false,
+        SlotState::Pte2M(_) => true,
+        SlotState::Table => {
+            for (w, &bits_orig) in mask.words.iter().enumerate() {
+                let mut bits = bits_orig;
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if t.read_4k(window, w * 64 + b) & super::mmu_v2::PTE_VALID_TRUE == 0 {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1614,10 +1645,10 @@ pub fn select_block_page_residency(
 // Stage S5: Pure `UvmPmmPool` VRAM chunk ring & quarantine state machine (managed plan S5).
 // ---------------------------------------------------------------------------------------------------------------
 
-/// High-water mark of free 2 MiB VRAM chunks kept in `UvmPmmPool` (128 MiB; managed plan S5).
-pub const VRAM_POOL_HIGH_WATER: usize = 64;
-/// Low-water mark below which `needs_refill()` triggers the background refill work item (32 MiB; managed plan S5).
-pub const VRAM_POOL_LOW_WATER: usize = 16;
+/// High-water mark of free 2 MiB VRAM chunks kept in `UvmPmmPool` (512 MiB; managed plan S5).
+pub const VRAM_POOL_HIGH_WATER: usize = 256;
+/// Low-water mark below which `needs_refill()` triggers the background refill work item (256 MiB; managed plan S5).
+pub const VRAM_POOL_LOW_WATER: usize = 128;
 /// Size of one VRAM root chunk (2 MiB, matching `VA_BLOCK_SIZE`).
 pub const VRAM_CHUNK_BYTES: u64 = VA_BLOCK_SIZE;
 /// Size of one VRAM root chunk in MiB.
@@ -2414,6 +2445,10 @@ pub struct GpuMigrateContext {
     pub pool_has_chunk: bool,
     /// Current PDE0 slot state of this block's window in the target GPU's page tree.
     pub target_slot: SlotState,
+    /// When `target_slot == SlotState::Table`, whether every page in `target & live` already has a valid 4 KiB PTE in
+    /// the target GPU's page tree (checked via [`window_mask_mapped`] under `PtGuard`, avoiding redundant 4 KiB
+    /// re-maps and TLB invalidates while still mapping a second VA-space tree whose table lacks those entries).
+    pub target_mapped: bool,
     /// `true` for fault servicing (emits replay in step 7); `false` for `UVM_MIGRATE`.
     pub is_fault_service: bool,
     /// Whether 2 MiB remote SYS PTEs may be used in the pool-empty fallback (`uvm_managed_sys2m` + 2M-aligned IOVA).
@@ -2525,8 +2560,12 @@ pub fn plan_make_resident_gpu_into(
         }
         let promote_2m = want_2m && ctx.target_slot == SlotState::Table;
         // Another VA-space tree may have set `state.gpu_mapped_sys`, while this target tree's
-        // PDE0 slot is still `Empty` (or `Table` without a 2 MiB PTE covering all pages).
-        let slot_needs_map = !matches!(ctx.target_slot, SlotState::Pte2M(_));
+        // PDE0 slot is still `Empty` (or `Table` missing some of `target`'s 4 KiB PTEs).
+        let slot_needs_map = match ctx.target_slot {
+            SlotState::Empty => true,
+            SlotState::Pte2M(_) => false,
+            SlotState::Table => !ctx.target_mapped,
+        };
         if any_need_map || promote_2m || slot_needs_map {
             if promote_2m {
                 plan.push(PlanStep::MergePrepare2M);
@@ -2612,7 +2651,11 @@ pub fn plan_make_resident_gpu_into(
         }
     }
     let promote_2m = want_2m && ctx.target_slot == SlotState::Table;
-    let slot_needs_map = !matches!(ctx.target_slot, SlotState::Pte2M(_));
+    let slot_needs_map = match ctx.target_slot {
+        SlotState::Empty => true,
+        SlotState::Pte2M(_) => false,
+        SlotState::Table => !ctx.target_mapped,
+    };
     let need_migrate = zero_count != 0 || copy_count != 0;
     let need_map = any_need_vid_map || promote_2m || slot_needs_map;
 

@@ -509,6 +509,19 @@ struct Gpu {
     /// Block services that found no tree with the PDB ([`Serviced::Gone`]).
     gone: u32,
     fail_invalidate: bool,
+    // ---- block-coalesced service (`service_fault_block`) ----
+    /// When `true`, `service_fault_block` handles coalesced `(pdb, window)` fault runs directly.
+    block_coalesce: bool,
+    /// Optional per-page live masks for mixed valid/invalid window tests: `(pdb, window, live_mask)`.
+    /// If present for `(pdb, window)`, only pages set in `live_mask` are managed; a `faulted` mask
+    /// not wholly inside `live_mask` returns `BlockServiced::FallbackPerFault`.
+    block_live_masks: Vec<(u64, u64, crate::uvm::managed::PageMask)>,
+    /// Recorded calls to `service_fault_block`: `(pdb, window, faulted, access_mask)`.
+    block_calls: Vec<(u64, u64, crate::uvm::managed::PageMask, u32)>,
+    /// Recorded `Event::Serviced` emissions: `(pdb, fault_address)`.
+    serviced_events: Vec<(u64, u64)>,
+    /// Number of hardware `read_put` register reads (distinguishes `FlushMode::UpdatePut` vs `CachedPut`).
+    read_put_calls: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -550,13 +563,33 @@ impl Gpu {
             service_calls: 0,
             gone: 0,
             fail_invalidate: false,
+            block_coalesce: false,
+            block_live_masks: Vec::new(),
+            block_calls: Vec::new(),
+            serviced_events: Vec::new(),
+            read_put_calls: 0,
         }
     }
 
-    /// Whether `p`'s access would now succeed: its block is mapped in its VA space's tree.
+    /// Whether `p`'s access would now succeed: its block is mapped in its VA space's tree (and if
+    /// `block_live_masks` restricts the window, `p.addr` falls on a live page).
     fn serviced(&self, p: &Pending) -> bool {
-        self.pdb_of(p.inst)
-            .is_some_and(|pdb| self.mapped.contains(&(pdb, p.addr & !(WINDOW - 1))))
+        let Some(pdb) = self.pdb_of(p.inst) else {
+            return false;
+        };
+        let window = p.addr & !(WINDOW - 1);
+        if !self.mapped.contains(&(pdb, window)) {
+            return false;
+        }
+        if let Some((_, _, live)) = self
+            .block_live_masks
+            .iter()
+            .find(|(m_pdb, m_win, _)| *m_pdb == pdb && *m_win == window)
+        {
+            let page = ((p.addr - window) / crate::uvm::managed::PAGE_SIZE) as usize;
+            return live.test(page);
+        }
+        true
     }
 
     /// A lock taken under the service lock, then dropped (the driver's block service takes them in this order).
@@ -636,6 +669,7 @@ impl Gpu {
 impl FaultHw for Gpu {
     fn read_put(&mut self) -> u32 {
         self.check_service();
+        self.read_put_calls += 1;
         self.put | (u32::from(self.corrupted) << 30) | (u32::from(self.overflow) << 31)
     }
     fn read_get(&mut self) -> u32 {
@@ -714,6 +748,17 @@ impl ServiceIo for Gpu {
             assert_eq!(self.held.pop(), Some(Lock::ManagedRead));
             return Serviced::NotManaged;
         }
+        if let Some((_, _, live)) = self
+            .block_live_masks
+            .iter()
+            .find(|(m_pdb, m_win, _)| *m_pdb == pdb && *m_win == window)
+        {
+            let page = ((f.fault_address - window) / crate::uvm::managed::PAGE_SIZE) as usize;
+            if !live.test(page) {
+                assert_eq!(self.held.pop(), Some(Lock::ManagedRead));
+                return Serviced::NotManaged;
+            }
+        }
         self.take(Lock::Block);
         self.take(Lock::Pt);
         let wrote = self.mapped.insert((pdb, window));
@@ -729,6 +774,64 @@ impl ServiceIo for Gpu {
             }
         } else {
             Serviced::Mapped
+        };
+        assert_eq!(self.held.pop(), Some(Lock::Block));
+        assert_eq!(self.held.pop(), Some(Lock::ManagedRead));
+        r
+    }
+
+    fn service_fault_block(
+        &mut self,
+        pdb: u64,
+        window: u64,
+        faulted: &crate::uvm::managed::PageMask,
+        access_mask: u32,
+    ) -> BlockServiced {
+        self.check_service();
+        if !self.block_coalesce {
+            return BlockServiced::FallbackPerFault;
+        }
+        self.block_calls.push((pdb, window, *faulted, access_mask));
+        if faulted.is_empty() {
+            return BlockServiced::FallbackPerFault;
+        }
+        self.take(Lock::ManagedRead);
+        self.take(Lock::Pt);
+        assert_eq!(self.held.pop(), Some(Lock::Pt));
+        let Some((_, blocks)) = self.managed.iter().find(|(p, _)| *p == pdb) else {
+            assert_eq!(self.held.pop(), Some(Lock::ManagedRead));
+            self.gone += 1;
+            return BlockServiced::Gone;
+        };
+        if !blocks.contains(&window) {
+            assert_eq!(self.held.pop(), Some(Lock::ManagedRead));
+            return BlockServiced::FallbackPerFault;
+        }
+        if let Some((_, _, live)) = self
+            .block_live_masks
+            .iter()
+            .find(|(m_pdb, m_win, _)| *m_pdb == pdb && *m_win == window)
+        {
+            if !faulted.is_subset_of(live) {
+                assert_eq!(self.held.pop(), Some(Lock::ManagedRead));
+                return BlockServiced::FallbackPerFault;
+            }
+        }
+        self.take(Lock::Block);
+        self.take(Lock::Pt);
+        let wrote = self.mapped.insert((pdb, window));
+        assert_eq!(self.held.pop(), Some(Lock::Pt));
+        let r = if wrote {
+            self.take(Lock::Producer);
+            self.pushes.push(Push::Inval(pdb));
+            assert_eq!(self.held.pop(), Some(Lock::Producer));
+            if self.fail_invalidate {
+                BlockServiced::Failed(-110)
+            } else {
+                BlockServiced::AllMapped
+            }
+        } else {
+            BlockServiced::AllMapped
         };
         assert_eq!(self.held.pop(), Some(Lock::Block));
         assert_eq!(self.held.pop(), Some(Lock::ManagedRead));
@@ -830,7 +933,11 @@ impl ServiceIo for Gpu {
         self.now
     }
 
-    fn event(&mut self, _e: Event<'_>) {}
+    fn event(&mut self, e: Event<'_>) {
+        if let Event::Serviced(f, pdb) = e {
+            self.serviced_events.push((pdb, f.fault_address));
+        }
+    }
 }
 
 const _: () = assert!(poller_safe(<Gpu as ServiceIo>::TAKES));
@@ -1535,4 +1642,186 @@ fn fuzz_mode3_servicer_maps_own_blocks_and_cancels_the_rest() {
         destroyed += u32::from(gone.is_some());
     }
     assert!(serviced > 0 && cancels > 0 && destroyed > 0);
+}
+
+// ---- block-coalesced servicing (`service_batch` -> `ServiceIo::service_fault_block`) ----
+
+#[test]
+fn block_coalesce_all_mapped_groups_window_counts_duplicates_and_avoids_per_fault() {
+    use crate::uvm::managed::PageMask;
+
+    let block2 = BLOCK + WINDOW;
+    let mut h = harness3(
+        64,
+        vec![entry(KNOWN, PDB)],
+        vec![(PDB, blocks(&[BLOCK, block2]))],
+    );
+    h.gpu.block_coalesce = true;
+
+    // 4 faults in `BLOCK`: two distinct pages (3 and 511), interleaved and on distinct GPC uTLBs (`client = 0x00`,
+    // `gpc = 0` vs `1`) so `fetch`'s `try_merge` keeps all 4 as distinct ordered entries in `service_batch`,
+    // exercising `is_duplicate(j)` + `access_mask` OR-ing across Write, Read, and Prefetch.
+    // 2 faults in `block2`: pages 0 and 16.
+    let mut f1 = pending(1, KNOWN, BLOCK + 0x3000, WRITE);
+    f1.client = 0x00;
+    f1.gpc = 0;
+    let mut f2 = pending(2, KNOWN, BLOCK + 0x1f_f000, READ);
+    f2.client = 0x00;
+    f2.gpc = 0;
+    let mut f3 = pending(3, KNOWN, BLOCK + 0x3000, READ);
+    f3.client = 0x00;
+    f3.gpc = 1;
+    let mut f4 = pending(4, KNOWN, BLOCK + 0x1f_f000, PREFETCH);
+    f4.client = 0x00;
+    f4.gpc = 1;
+    h.gpu.fault(f1, 0);
+    h.gpu.fault(f2, 0);
+    h.gpu.fault(f3, 0);
+    h.gpu.fault(f4, 0);
+    h.gpu.fault(pending(5, KNOWN, block2, WRITE), 0);
+    h.gpu.fault(pending(6, KNOWN, block2 + 0x1_0000, READ), 0);
+
+    let rp_init = h.gpu.read_put_calls;
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    assert!(h.gpu.cancelled.is_empty());
+    assert!(h.gpu.pending.is_empty());
+    // Per-fault `service_fault` was NEVER called: both windows succeeded via `service_fault_block`.
+    assert_eq!(h.gpu.service_calls, 0);
+    assert_eq!(h.gpu.block_calls.len(), 2);
+
+    let mut want_mask0 = PageMask::empty();
+    want_mask0.set(3);
+    want_mask0.set(511);
+    let want_acc0 = fault_access_mask(rf::Access::Write)
+        | fault_access_mask(rf::Access::Read)
+        | fault_access_mask(rf::Access::Prefetch);
+    assert_eq!(h.gpu.block_calls[0], (PDB, BLOCK, want_mask0, want_acc0));
+
+    let mut want_mask1 = PageMask::empty();
+    want_mask1.set(0);
+    want_mask1.set(16);
+    let want_acc1 = fault_access_mask(rf::Access::Write) | fault_access_mask(rf::Access::Read);
+    assert_eq!(h.gpu.block_calls[1], (PDB, block2, want_mask1, want_acc1));
+
+    // All 6 ordered faults counted as serviced, while the 2 cross-uTLB duplicates were suppressed from
+    // `Event::Serviced` (4 unique pages). With 2/6 (33% <= 50%) duplicates, flush used `CachedPut` (2 read_put calls:
+    // pending + next-iteration empty check; flush skipped reading PUT).
+    assert_eq!(h.st.stats.serviced, 6);
+    assert_eq!(
+        h.gpu.serviced_events,
+        vec![
+            (PDB, BLOCK + 0x3000),
+            (PDB, BLOCK + 0x1f_f000),
+            (PDB, block2),
+            (PDB, block2 + 0x1_0000),
+        ]
+    );
+    let rp_before = h.gpu.read_put_calls;
+    assert_eq!(
+        rp_before - rp_init,
+        2,
+        "low duplicate ratio in AllMapped must use FlushMode::CachedPut"
+    );
+
+    // Now inject 4 cross-uTLB faults on the same page (3/4 = 75% > REPLAY_UPDATE_PUT_RATIO=50%):
+    // verifies `count_duplicates` inside `BlockServiced::AllMapped` triggers `FlushMode::UpdatePut`
+    // (3 read_put calls: pending + UpdatePut flush + next-iteration empty check) and emits only 1 `Event::Serviced`.
+    h.gpu.serviced_events.clear();
+    let page_dup = BLOCK + 0x5000;
+    for gpc in 0..4u32 {
+        let mut f = pending(10 + gpc, KNOWN, page_dup, READ);
+        f.client = 0x00;
+        f.gpc = gpc;
+        h.gpu.fault(f, 0);
+    }
+    let p2 = h.pass();
+    assert!(p2.result.is_ok());
+    assert_eq!(h.gpu.service_calls, 0);
+    assert_eq!(h.gpu.serviced_events, vec![(PDB, page_dup)]);
+    assert_eq!(
+        h.gpu.read_put_calls - rp_before,
+        3,
+        "high duplicate ratio in AllMapped must trigger FlushMode::UpdatePut"
+    );
+}
+
+#[test]
+fn block_coalesce_fallback_per_fault_preserves_mixed_valid_and_invalid_window() {
+    use crate::uvm::managed::{BlockRegion, PageMask};
+
+    let mut h = harness3(64, vec![entry(KNOWN, PDB)], vec![(PDB, blocks(&[BLOCK]))]);
+    h.gpu.block_coalesce = true;
+    // Only pages 64..128 are live (e.g. head/tail munmap inside a 2 MiB window).
+    let live = PageMask::of_region(BlockRegion::new(64, 128));
+    h.gpu.block_live_masks.push((PDB, BLOCK, live));
+
+    // Faults on live pages (64, 100) AND invalid pages (2 real, 200 prefetch) in the same 2 MiB window.
+    h.gpu.fault(pending(1, KNOWN, BLOCK + (2 << 12), WRITE), 0);
+    h.gpu.fault(pending(2, KNOWN, BLOCK + (64 << 12), WRITE), 0);
+    h.gpu.fault(pending(3, KNOWN, BLOCK + (100 << 12), READ), 0);
+    h.gpu
+        .fault(pending(4, KNOWN, BLOCK + (200 << 12), PREFETCH), 0);
+
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    assert!(h.gpu.pending.is_empty());
+    // First batch offered the mixed mask to `service_fault_block`, which fell back to per-fault `service_fault`.
+    assert!(!h.gpu.block_calls.is_empty());
+    assert!(h.gpu.service_calls >= 4);
+    assert!(h.gpu.mapped.contains(&(PDB, BLOCK)));
+    // Only the invalid real fault (id=1) is cancelled; live faults (2, 3) are serviced and invalid prefetch (4) dropped.
+    assert_eq!(h.gpu.cancelled.len(), 1);
+    assert_eq!(h.gpu.cancelled[0].0.id, 1);
+    assert_eq!(h.gpu.cancelled[0].1, Cancel::Va(PDB));
+    assert_eq!(h.st.stats.invalid_prefetch, 1);
+    assert!(h.st.stats.serviced >= 2);
+}
+
+#[test]
+fn block_coalesce_gone_cancels_all_faults_in_window_without_per_fault() {
+    let mut h = harness3(
+        64,
+        vec![entry(KNOWN, PDB), entry(INST_B, PDB_B)],
+        vec![(PDB, blocks(&[BLOCK]))], // PDB_B is gone/detached
+    );
+    h.gpu.block_coalesce = true;
+
+    h.gpu.fault(pending(1, INST_B, BLOCK + 0x1000, WRITE), 0);
+    h.gpu.fault(pending(2, INST_B, BLOCK + 0x2000, READ), 0);
+    h.gpu.fault(pending(3, KNOWN, BLOCK + 0x1000, WRITE), 0);
+
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    assert!(h.gpu.pending.is_empty());
+    // In `service_batch`, `PDB_B`'s two faults were handled in a single `service_fault_block` call returning
+    // `Gone` (no fallback to per-fault during `service_batch`); then precise cancel (`cancel_precise_body`)
+    // re-fetched the two surviving faults on `PDB_B` and re-checked them via `try_service` (2 calls) before VA cancel.
+    assert_eq!(h.gpu.block_calls.len(), 2);
+    assert_eq!(h.gpu.block_calls[0].0, PDB);
+    assert_eq!(h.gpu.block_calls[1].0, PDB_B);
+    assert_eq!(h.gpu.service_calls, 2);
+    assert_eq!(h.gpu.gone, 3);
+    // Both faults on PDB_B counted as not_managed in `service_batch` (+2 in precise cancel) and cancelled by VA;
+    // PDB's fault mapped and replayed.
+    assert_eq!(h.st.stats.not_managed, 4);
+    assert!(h.gpu.mapped.contains(&(PDB, BLOCK)));
+    let cancelled_ids: BTreeSet<u32> = h.gpu.cancelled.iter().map(|(f, _)| f.id).collect();
+    assert_eq!(cancelled_ids, BTreeSet::from([1, 2]));
+}
+
+#[test]
+fn block_coalesce_failed_ends_pass_with_push_error() {
+    let mut h = harness3(64, vec![entry(KNOWN, PDB)], vec![(PDB, blocks(&[BLOCK]))]);
+    h.gpu.block_coalesce = true;
+    h.gpu.fail_invalidate = true;
+
+    h.gpu.fault(pending(1, KNOWN, BLOCK, WRITE), 0);
+    h.gpu.fault(pending(2, KNOWN, BLOCK + 0x4000, WRITE), 0);
+
+    let p = h.pass();
+    assert_eq!(p.result, Err(ServiceError::Push(-110)));
+    assert_eq!(h.gpu.block_calls.len(), 1);
+    assert_eq!(h.gpu.service_calls, 0);
+    assert!(h.gpu.cancelled.is_empty());
 }

@@ -471,7 +471,7 @@ static void r620_fault_poll_cycles(void)
 }
 
 /* Managed plan S7: exercise the R620 fault IRQ raw spinlock (FaultIntr, standalone and nested under
- * FaultService), uvm_r620_fault_irq default-0 parameter plumbing, and the dedicated nr_work start /
+ * FaultService), uvm_r620_fault_irq default-1 parameter plumbing, and the dedicated nr_work start /
  * empty-peek / immediate kick / concurrent kick-vs-stop / disarm lifecycle. Reports
  * NV_RS_VM_R620_IRQ_PASS or _FAIL. */
 static void r620_fault_irq_cycles(void)
@@ -481,8 +481,8 @@ static void r620_fault_irq_cycles(void)
     u32 svc_before, svc_after, svc_settled;
     int i, k;
 
-    /* Default MUST remain 0 unless explicitly opted in. */
-    if (nv_rs_uvm_r620_fault_irq() != 0) {
+    /* Default is 1 (direct hardware IRQ with automatic storm-breaker fallback to polling). */
+    if (nv_rs_uvm_r620_fault_irq() != 1) {
         pr_err("NV_RS_VM_R620_IRQ_FAIL unexpected default param %u\n",
                nv_rs_uvm_r620_fault_irq());
         return;

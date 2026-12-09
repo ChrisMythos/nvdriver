@@ -160,7 +160,7 @@ fn the_accessors_take_their_guards_and_the_guards_take_their_locks() {
         assert_eq!(n, expected, "{f}: guards built");
     }
     // the C side defines the locks (including S5 VramPool spinlock + params + NV_RS_SYSTEM_PERCPU_WQ,
-    // and S7 FaultIntr raw spinlock, NrWork spinlock, and default-0 param)
+    // and S7 FaultIntr raw spinlock, NrWork spinlock, and default-1 param)
     let c = source("../../kernel-open/nvidia/uvm_node.c");
     for def in [
         "static DECLARE_RWSEM(nv_rs_uvm_managed_sem);",
@@ -171,7 +171,7 @@ fn the_accessors_take_their_guards_and_the_guards_take_their_locks() {
         "static DEFINE_SPINLOCK(nv_rs_uvm_vram_pool_lock);",
         "static unsigned int uvm_managed = 2;",
         "static unsigned int uvm_r620_vram_cap_mb = 4096;",
-        "static unsigned int uvm_r620_fault_irq = 0;",
+        "static unsigned int uvm_r620_fault_irq = 1;",
         "queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_uvm_r620_vram_refill_work);",
     ] {
         assert!(c.contains(def), "uvm_node.c lacks `{def}`");
@@ -202,12 +202,14 @@ fn the_fault_servicer_takes_no_global_lock() {
         (&r620, "nr_service_only"),
         (&r620, "nr_peek_pending"),
         (&managed, "service_fault"),
+        (&managed, "service_fault_block"),
         (&managed, "pushed_only_invalidate"),
         // stage S4b: a lazy block's population on a GPU's first touch
         (&managed, "populate_counted"),
         (&managed, "populate_lazily"),
         // stage S5: VRAM residency servicer and migration plan executors never take RM or global UVM locks
         (&managed, "s5_service_fault"),
+        (&managed, "s5_service_fault_mask"),
         (&managed, "execute_make_resident_gpu"),
         (&managed, "execute_policy_sysmem_fault"),
         (&managed, "execute_make_resident_cpu"),

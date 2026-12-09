@@ -96,7 +96,7 @@ use nv_rs_core::uvm::va_space::{ChannelInfo, ChannelInstance};
 unsafe extern "C" {
     /// The `uvm_r620_faults` module parameter (uvm_node.c).
     fn nv_rs_uvm_r620_faults() -> u32;
-    /// The `uvm_r620_fault_irq` module parameter (uvm_node.c, managed plan S7; default 0).
+    /// The `uvm_r620_fault_irq` module parameter (uvm_node.c, managed plan S7; default 1).
     fn nv_rs_uvm_r620_fault_irq() -> u32;
     /// The `uvm_managed`, `uvm_r620_test_revoke` (1 or 0), and `uvm_r620_vram_cap_mb` module parameters (uvm_node.c).
     fn nv_rs_uvm_managed_param() -> u32;
@@ -151,7 +151,7 @@ static IRQ_PARAM: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Loads at which `uvm_r620_faults=3` ran as 2 (its prerequisites did not hold): the plan's fail-safe counter.
 static MODE_FALLBACKS: AtomicU32 = AtomicU32::new(0);
 
-/// `uvm_r620_fault_irq` in effect: 0 adaptive polling (default), 1 hardware IRQ + fallback, 2 read-only S7a probe.
+/// `uvm_r620_fault_irq` in effect: 0 adaptive polling, 1 hardware IRQ + fallback (default), 2 read-only S7a probe.
 pub(crate) fn irq_param() -> u32 {
     match IRQ_PARAM.load(Ordering::Relaxed) {
         u32::MAX => ri::fault_irq_param(unsafe { nv_rs_uvm_r620_fault_irq() }),
@@ -896,21 +896,10 @@ impl FaultHw for Hw {
     }
 }
 
-fn fault_access_mask(a: rf::Access) -> u32 {
-    match a {
-        rf::Access::Prefetch => 1 << 0,
-        rf::Access::Read => 1 << 1,
-        rf::Access::Write => 1 << 2,
-        rf::Access::AtomicWeak => 1 << 3,
-        rf::Access::AtomicStrong => 1 << 4,
-        rf::Access::Count => 1 << 2,
-    }
-}
-
 impl ServiceIo for Hw {
-    /// The producer per push and poll; with mode 3's block service (`uvm_managed::service_fault`) also
-    /// `managed_sem` for reading, a block mutex, the page-tree lock, and the strict leaf `VramPool` spinlock, in
-    /// that order (managed plan S4a/S5).
+    /// The producer per push and poll; with mode 3's block service (`uvm_managed::service_fault` /
+    /// `uvm_managed::service_fault_block`) also `managed_sem` for reading, a block mutex, the page-tree lock, and the
+    /// strict leaf `VramPool` spinlock, in that order (managed plan S4a/S5).
     const TAKES: &'static [Lock] = &[
         Lock::Producer,
         Lock::ManagedRead,
@@ -924,7 +913,24 @@ impl ServiceIo for Hw {
             self.gpu_id,
             pdb,
             f.fault_address,
-            fault_access_mask(f.access),
+            rs::fault_access_mask(f.access),
+            nv_rs_core::uvm::managed::ServiceOperation::ReplayableFaults,
+        )
+    }
+
+    fn service_fault_block(
+        &mut self,
+        pdb: u64,
+        window: u64,
+        faulted: &nv_rs_core::uvm::managed::PageMask,
+        access_mask: u32,
+    ) -> rs::BlockServiced {
+        crate::uvm_node::r620_service_fault_block(
+            self.gpu_id,
+            pdb,
+            window,
+            faulted,
+            access_mask,
             nv_rs_core::uvm::managed::ServiceOperation::ReplayableFaults,
         )
     }
@@ -1433,7 +1439,7 @@ impl nr::NrIo for NrHw<'_> {
             self.gpu_id,
             pdb,
             f.fault_address,
-            fault_access_mask(f.access),
+            rs::fault_access_mask(f.access),
             nv_rs_core::uvm::managed::ServiceOperation::NonReplayableFaults,
         )
     }

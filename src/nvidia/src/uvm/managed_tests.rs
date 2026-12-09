@@ -1267,8 +1267,8 @@ fn s5_types_stay_compact_for_kernel_stack_budget() {
     );
     assert_eq!(MANAGED_MODE_DEFAULT, 2);
     assert_eq!(MANAGED_MODE_VRAM, 3);
-    assert_eq!(VRAM_POOL_HIGH_WATER, 64);
-    assert_eq!(VRAM_POOL_LOW_WATER, 16);
+    assert_eq!(VRAM_POOL_HIGH_WATER, 256);
+    assert_eq!(VRAM_POOL_LOW_WATER, 128);
 }
 
 #[test]
@@ -1358,16 +1358,16 @@ fn s5_mode_validation_and_failsafe_downgrades() {
 
 #[test]
 fn s5_vram_pool_ring_watermarks_cap_and_quarantine() {
-    // 256 MiB cap -> 128 chunks of 2 MiB; HIGH_WATER = 64, LOW_WATER = 16.
-    let mut pool = UvmPmmPool::new(256);
-    assert_eq!(pool.cap_chunks(), 128);
+    // 1024 MiB cap -> 512 chunks of 2 MiB; HIGH_WATER = 256, LOW_WATER = 128.
+    let mut pool = UvmPmmPool::new(1024);
+    assert_eq!(pool.cap_chunks(), 512);
     assert!(pool.is_ready());
     assert!(pool.needs_refill());
     assert_eq!(pool.refill_budget(), VRAM_POOL_HIGH_WATER);
     assert!(pool.try_arm_refill());
     assert!(!pool.try_arm_refill(), "deduplicates concurrent kicks");
 
-    // Fill to HIGH_WATER = 64.
+    // Fill to HIGH_WATER = 256.
     for i in 0..VRAM_POOL_HIGH_WATER as u32 {
         assert_eq!(
             pool.push_refilled(VramChunk::new(0, i + 1, u64::from(i + 1) * VA_BLOCK_SIZE)),
@@ -1375,7 +1375,7 @@ fn s5_vram_pool_ring_watermarks_cap_and_quarantine() {
         );
     }
     pool.finish_refill();
-    assert_eq!(pool.free_count(), 64);
+    assert_eq!(pool.free_count(), 256);
     assert!(!pool.needs_refill());
     assert_eq!(pool.refill_budget(), 0);
     assert_eq!(
@@ -1383,60 +1383,60 @@ fn s5_vram_pool_ring_watermarks_cap_and_quarantine() {
         Err(PoolPushError::Full)
     );
 
-    // Pop 48 chunks -> 16 remain (at LOW_WATER: no refill yet); 49th pop -> 15 (< LOW_WATER -> needs_refill).
+    // Pop 128 chunks -> 128 remain (at LOW_WATER: no refill yet); 129th pop -> 127 (< LOW_WATER -> needs_refill).
     let mut popped = Vec::new();
-    for i in 0..48u32 {
+    for i in 0..128u32 {
         let c = pool.pop_chunk().unwrap();
         assert_eq!(c.slab_id, i + 1, "FIFO order");
         popped.push(c);
     }
-    assert_eq!(pool.free_count(), 16);
+    assert_eq!(pool.free_count(), 128);
     assert!(!pool.needs_refill());
-    let c49 = pool.pop_chunk().unwrap();
-    assert_eq!(c49.slab_id, 49);
-    popped.push(c49);
-    assert_eq!(pool.free_count(), 15);
+    let c129 = pool.pop_chunk().unwrap();
+    assert_eq!(c129.slab_id, 129);
+    popped.push(c129);
+    assert_eq!(pool.free_count(), 127);
     assert!(pool.needs_refill());
-    assert_eq!(pool.refill_budget(), 64 - 15);
+    assert_eq!(pool.refill_budget(), 256 - 127);
 
-    // Push 49 more chunks -> tests ring wrap-around past slot 64.
-    for i in 0..49u32 {
-        let id = 100 + i;
+    // Push 129 more chunks -> tests ring wrap-around past slot 256.
+    for i in 0..129u32 {
+        let id = 300 + i;
         assert_eq!(
             pool.push_refilled(VramChunk::new(0, id, u64::from(id) * VA_BLOCK_SIZE)),
             Ok(())
         );
     }
-    assert_eq!(pool.free_count(), 64);
-    assert_eq!(pool.in_use_count(), 49);
-    assert_eq!(pool.total_held(), 113);
+    assert_eq!(pool.free_count(), 256);
+    assert_eq!(pool.in_use_count(), 129);
+    assert_eq!(pool.total_held(), 385);
 
     // Release paths while healthy: Deferred keeps in_use, Done releases to RM, Failed quarantines forever.
     assert_eq!(
         pool.release_in_use_chunk(popped[0], FlushOutcome::Deferred),
         ChunkReleaseAction::DeferUntilFlush
     );
-    assert_eq!(pool.in_use_count(), 49);
+    assert_eq!(pool.in_use_count(), 129);
     assert_eq!(
         pool.release_in_use_chunk(popped[0], FlushOutcome::Done),
         ChunkReleaseAction::ReleaseToRm(popped[0])
     );
-    assert_eq!(pool.in_use_count(), 48);
+    assert_eq!(pool.in_use_count(), 128);
     assert_eq!(
         pool.release_in_use_chunk(popped[1], FlushOutcome::Failed),
         ChunkReleaseAction::QuarantineForever
     );
-    assert_eq!(pool.in_use_count(), 47);
+    assert_eq!(pool.in_use_count(), 127);
     assert_eq!(pool.quarantined_count(), 1);
 
-    // UvmCh::Invalid: quarantine_all_on_invalid moves all 64 free chunks to quarantine and NEVER returns any
+    // UvmCh::Invalid: quarantine_all_on_invalid moves all 256 free chunks to quarantine and NEVER returns any
     // chunk to RM Table again (neither via release_in_use_chunk nor via drain_for_session_stop).
     let newly_q = pool.quarantine_all_on_invalid();
-    assert_eq!(newly_q, 64);
+    assert_eq!(newly_q, 256);
     assert!(pool.is_invalid());
     assert!(!pool.is_ready());
     assert_eq!(pool.free_count(), 0);
-    assert_eq!(pool.quarantined_count(), 65);
+    assert_eq!(pool.quarantined_count(), 257);
     assert_eq!(pool.pop_chunk(), None);
     assert!(!pool.needs_refill());
     assert_eq!(pool.refill_budget(), 0);
@@ -1452,8 +1452,8 @@ fn s5_vram_pool_ring_watermarks_cap_and_quarantine() {
     let stats = pool.drain_for_session_stop(|_| released_on_stop += 1);
     assert_eq!(released_on_stop, 0);
     assert_eq!(stats.released, 0);
-    assert_eq!(stats.quarantined, 66);
-    assert_eq!(stats.in_use_abandoned, 46);
+    assert_eq!(stats.quarantined, 258);
+    assert_eq!(stats.in_use_abandoned, 126);
 
     // Fresh session via init_in_place with a small cap (16 MiB = 8 chunks < LOW_WATER) and healthy drain.
     pool.init_in_place(16);
@@ -1513,6 +1513,7 @@ fn s5_plan_make_resident_gpu_obeys_exact_7_step_order_and_2m_merge() {
         uvm_ch_valid: true,
         pool_has_chunk: true,
         target_slot: SlotState::Table,
+        target_mapped: false,
         is_fault_service: true,
         can_sys_2m: true,
     };
@@ -1611,6 +1612,7 @@ fn s5_pool_empty_falls_back_to_sysmem_remote_map_and_refill_kick() {
         uvm_ch_valid: true,
         pool_has_chunk: false,
         target_slot: SlotState::Empty,
+        target_mapped: false,
         is_fault_service: true,
         can_sys_2m: true,
     };
@@ -2511,6 +2513,7 @@ fn s5_2m_merge_from_partial_4k_fills_full_mask_for_both_vid_and_sys() {
         uvm_ch_valid: true,
         pool_has_chunk: true,
         target_slot: tree.slot(win),
+        target_mapped: window_mask_mapped(&tree, win, &second_half),
         is_fault_service: true,
         can_sys_2m: true,
     };
@@ -2577,6 +2580,7 @@ fn s5_2m_merge_from_partial_4k_fills_full_mask_for_both_vid_and_sys() {
         uvm_ch_valid: true,
         pool_has_chunk: false,
         target_slot: sys_tree.slot(win),
+        target_mapped: window_mask_mapped(&sys_tree, win, &second_half),
         is_fault_service: true,
         can_sys_2m: true,
     };
@@ -2639,6 +2643,7 @@ fn s5_second_empty_va_space_tree_maps_already_mapped_block() {
         uvm_ch_valid: true,
         pool_has_chunk: true,
         target_slot: SlotState::Empty,
+        target_mapped: false,
         is_fault_service: true,
         can_sys_2m: true,
     };
@@ -2687,6 +2692,7 @@ fn s5_second_empty_va_space_tree_maps_already_mapped_block() {
     let pte_2m_vid = make_vid_pte(0x4_0000_0000, Protection::ReadWriteAtomic);
     let tree_a_ctx = GpuMigrateContext {
         target_slot: SlotState::Pte2M(pte_2m_vid),
+        target_mapped: true,
         ..tree_b_ctx
     };
     let p_dup = plan_make_resident_gpu(&blk, &live, &one_page, &vid_state, &tree_a_ctx, &mut masks);
@@ -2949,10 +2955,12 @@ fn fuzz_s5_planner_invariants() {
                 // GPU fault or UVM_MIGRATE to GPU.
                 1..=3 => {
                     let is_fault = op != 3;
+                    let target_live = target.and(&live);
                     let ctx = GpuMigrateContext {
                         uvm_ch_valid,
                         pool_has_chunk: pool.free_count() > 0,
                         target_slot: tree.slot(win),
+                        target_mapped: window_mask_mapped(&tree, win, &target_live),
                         is_fault_service: is_fault,
                         can_sys_2m: true,
                     };
@@ -3572,4 +3580,220 @@ fn fuzz_s5_planner_invariants() {
         "cov_deferred_teardown={cov_deferred_teardown}"
     );
     assert!(cov_accessed_by > 20, "cov_accessed_by={cov_accessed_by}");
+}
+
+#[test]
+fn s5_window_mask_mapped_tracks_empty_2m_and_partial_4k_tables() {
+    let win = 0x7f00_0020_0000u64;
+    let mut tree = FakeTree::default();
+    let subset = PageMask::of_region(BlockRegion::new(16, 48));
+    let mut extra = subset;
+    extra.set(48);
+
+    // SlotState::Empty -> always false (even for empty mask or subset).
+    assert!(!window_mask_mapped(&tree, win, &subset));
+    assert!(!window_mask_mapped(&tree, win, &PageMask::empty()));
+
+    // SlotState::Table with only pages 16..48 mapped -> true for subset and single page in 16..48,
+    // false if any page outside 16..48 is requested.
+    map_window(&mut tree, win, &subset, None, &|p| {
+        make_vid_pte(
+            0x2_0000_0000 + p as u64 * PAGE_SIZE,
+            Protection::ReadWriteAtomic,
+        )
+    })
+    .unwrap();
+    assert_eq!(tree.slot(win), SlotState::Table);
+    assert!(window_mask_mapped(&tree, win, &subset));
+    assert!(window_mask_mapped(&tree, win, &PageMask::empty()));
+    let mut single = PageMask::empty();
+    single.set(31);
+    assert!(window_mask_mapped(&tree, win, &single));
+    assert!(!window_mask_mapped(&tree, win, &extra));
+    let mut outside = PageMask::empty();
+    outside.set(511);
+    assert!(!window_mask_mapped(&tree, win, &outside));
+
+    // SlotState::Pte2M -> true for any mask in the window.
+    unmap_window(&mut tree, win, &full());
+    merge_prepare(&mut tree, win);
+    map_window(
+        &mut tree,
+        win,
+        &full(),
+        Some(make_vid_pte(0x2_0000_0000, Protection::ReadWriteAtomic)),
+        &|_| unreachable!(),
+    )
+    .unwrap();
+    assert!(matches!(tree.slot(win), SlotState::Pte2M(_)));
+    assert!(window_mask_mapped(&tree, win, &extra));
+    assert!(window_mask_mapped(&tree, win, &full()));
+}
+
+#[test]
+fn s5_table_slot_target_mapped_skips_redundant_4k_remap_and_maps_missing_tree_b() {
+    // Partial/sub-2M block (cannot promote to 2M, so slot stays SlotState::Table).
+    let g = geometry(0x7f00_0010_0000, MIB);
+    let blk = g.block(0).unwrap();
+    let live = blk.window_mask();
+    let win = blk.window();
+    let mut fault_mask = PageMask::empty();
+    fault_mask.set(260);
+    fault_mask.set(300);
+
+    let mut vid_state = BlockResidency::empty();
+    vid_state.vram_chunk = Some(VramChunk::new(0, 11, 0x3_0000_0000));
+    vid_state.gpu_resident = fault_mask;
+    vid_state.gpu_mapped_vid = fault_mask;
+
+    // Tree A already has those 4K PTEs mapped (`SlotState::Table`, `target_mapped = true`):
+    // duplicate fault must NOT re-emit `MapGpuVid` (only `InvalidateAndReplay`), and migrate is NoOp.
+    let mut tree_a = FakeTree::default();
+    map_window(&mut tree_a, win, &fault_mask, None, &|p| {
+        make_vid_pte(
+            0x3_0000_0000 + p as u64 * PAGE_SIZE,
+            Protection::ReadWriteAtomic,
+        )
+    })
+    .unwrap();
+    assert_eq!(tree_a.slot(win), SlotState::Table);
+    assert!(window_mask_mapped(&tree_a, win, &fault_mask));
+
+    let mut masks = PlanMasks::empty();
+    let dup_ctx = GpuMigrateContext {
+        uvm_ch_valid: true,
+        pool_has_chunk: true,
+        target_slot: tree_a.slot(win),
+        target_mapped: window_mask_mapped(&tree_a, win, &fault_mask),
+        is_fault_service: true,
+        can_sys_2m: true,
+    };
+    let dup_plan =
+        plan_make_resident_gpu(&blk, &live, &fault_mask, &vid_state, &dup_ctx, &mut masks);
+    assert_eq!(dup_plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(
+        dup_plan.steps(),
+        &[PlanStep::InvalidateAndReplay {
+            replay: true,
+            membar: InvalidateMembar::None,
+        }],
+        "already-mapped 4K table slot must skip redundant MapGpuVid"
+    );
+    let mig_dup_ctx = GpuMigrateContext {
+        is_fault_service: false,
+        ..dup_ctx
+    };
+    let mig_dup = plan_make_resident_gpu(
+        &blk,
+        &live,
+        &fault_mask,
+        &vid_state,
+        &mig_dup_ctx,
+        &mut masks,
+    );
+    assert_eq!(mig_dup.outcome(), PlanOutcome::NoOp);
+
+    // Tree B has a `SlotState::Table` (with an unrelated page 256 mapped), missing `fault_mask`
+    // (`target_mapped = false`): must emit `MapGpuVid { Pte4K }` even though `gpu_mapped_vid` has `fault_mask`.
+    let mut tree_b = FakeTree::default();
+    let mut other = PageMask::empty();
+    other.set(256);
+    map_window(&mut tree_b, win, &other, None, &|p| {
+        make_vid_pte(
+            0x3_0000_0000 + p as u64 * PAGE_SIZE,
+            Protection::ReadWriteAtomic,
+        )
+    })
+    .unwrap();
+    assert_eq!(tree_b.slot(win), SlotState::Table);
+    assert!(!window_mask_mapped(&tree_b, win, &fault_mask));
+
+    let tree_b_ctx = GpuMigrateContext {
+        uvm_ch_valid: true,
+        pool_has_chunk: true,
+        target_slot: tree_b.slot(win),
+        target_mapped: window_mask_mapped(&tree_b, win, &fault_mask),
+        is_fault_service: true,
+        can_sys_2m: true,
+    };
+    let tree_b_plan = plan_make_resident_gpu(
+        &blk,
+        &live,
+        &fault_mask,
+        &vid_state,
+        &tree_b_ctx,
+        &mut masks,
+    );
+    assert_eq!(tree_b_plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(
+        tree_b_plan.steps(),
+        &[
+            PlanStep::MapGpuVid {
+                pte_size: PteSize::Pte4K,
+                kind: 0x06,
+                volatile: false,
+                prot: Protection::ReadWriteAtomic,
+            },
+            PlanStep::InvalidateAndReplay {
+                replay: true,
+                membar: InvalidateMembar::None,
+            },
+        ]
+    );
+    assert_eq!(masks.gpu_map_vid, fault_mask);
+
+    // Same distinction on PoolEmptySysmemFallback (`SlotState::Table` with `target_mapped=true` vs `false`).
+    let mut sys_state = BlockResidency::empty();
+    sys_state.has_cpu_chunk = true;
+    sys_state.cpu_chunk_order9 = false;
+    sys_state.cpu_resident = fault_mask;
+    sys_state.gpu_mapped_sys = fault_mask;
+
+    let fb_dup_ctx = GpuMigrateContext {
+        pool_has_chunk: false,
+        ..dup_ctx
+    };
+    let fb_dup = plan_make_resident_gpu(
+        &blk,
+        &live,
+        &fault_mask,
+        &sys_state,
+        &fb_dup_ctx,
+        &mut masks,
+    );
+    assert_eq!(fb_dup.outcome(), PlanOutcome::PoolEmptySysmemFallback);
+    assert_eq!(
+        fb_dup.steps(),
+        &[
+            PlanStep::KickVramPoolRefill,
+            PlanStep::InvalidateAndReplay {
+                replay: true,
+                membar: InvalidateMembar::None,
+            },
+        ]
+    );
+
+    let fb_b_ctx = GpuMigrateContext {
+        pool_has_chunk: false,
+        ..tree_b_ctx
+    };
+    let fb_b = plan_make_resident_gpu(&blk, &live, &fault_mask, &sys_state, &fb_b_ctx, &mut masks);
+    assert_eq!(fb_b.outcome(), PlanOutcome::PoolEmptySysmemFallback);
+    assert_eq!(
+        fb_b.steps(),
+        &[
+            PlanStep::KickVramPoolRefill,
+            PlanStep::MapGpuSysRemote {
+                pte_size: PteSize::Pte4K,
+                kind: 0x00,
+                volatile: true,
+                prot: Protection::ReadWriteAtomic,
+            },
+            PlanStep::InvalidateAndReplay {
+                replay: true,
+                membar: InvalidateMembar::None,
+            },
+        ]
+    );
+    assert_eq!(masks.gpu_map_sys, fault_mask);
 }

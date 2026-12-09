@@ -503,6 +503,34 @@ pub enum Event<'a> {
     Serviced(&'a Fault, u64),
 }
 
+/// Maps a replayable/non-replayable fault [`Access`] to the residency-selection access-type bitmask used by
+/// `select_block_page_residency`.
+pub const fn fault_access_mask(a: Access) -> u32 {
+    match a {
+        Access::Prefetch => 1 << 0,
+        Access::Read => 1 << 1,
+        Access::Write => 1 << 2,
+        Access::AtomicWeak => 1 << 3,
+        Access::AtomicStrong => 1 << 4,
+        Access::Count => 1 << 2,
+    }
+}
+
+/// Outcome of [`ServiceIo::service_fault_block`] for a coalesced batch of non-fatal faults inside one `(pdb, 2 MiB
+/// window)` (matching stock `service_fault_batch_block_locked`, `uvm_gpu_replayable_faults.c:1428-1582`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockServiced {
+    /// Every faulted page in the coalesced window mask was serviced and mapped: replay all of them.
+    AllMapped,
+    /// The VA space tree rooted at `pdb` is gone/detached (`Serviced::Gone` for every fault in the window).
+    Gone,
+    /// UVM kernel channel / push failure (errno); ends the pass with [`ServiceError::Push`].
+    Failed(i32),
+    /// Mixed managed/unmanaged window, multi-range window, or caller prefers per-fault servicing: fall back cleanly
+    /// to per-fault [`ServiceIo::service_fault`] over the window run.
+    FallbackPerFault,
+}
+
 /// What became of a fault the driver was asked to service ([`ServiceIo::service_fault`], mode 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Serviced {
@@ -560,6 +588,18 @@ pub trait ServiceIo: FaultHw {
     fn service_fault(&mut self, pdb: u64, f: &Fault) -> Serviced {
         let _ = (pdb, f);
         Serviced::NotManaged
+    }
+    /// Mode 3 block-coalesced service (`service_fault_batch_block_locked`, `uvm_gpu_replayable_faults.c:1428-1582`):
+    /// handles all non-fatal faults in the current ordered batch belonging to `(pdb, window)` in one lock/prefetch/CE/
+    /// PTE/invalidate pass. Default falls back to per-fault [`Self::service_fault`].
+    fn service_fault_block(
+        &mut self,
+        _pdb: u64,
+        _window: u64,
+        _faulted: &crate::uvm::managed::PageMask,
+        _access_mask: u32,
+    ) -> BlockServiced {
+        BlockServiced::FallbackPerFault
     }
 }
 
@@ -1028,16 +1068,75 @@ fn service_batch(
     st: &mut ServiceState,
     w: &mut Work,
 ) -> Result<(), ServiceError> {
-    for k in 0..w.num_ordered as usize {
+    use crate::uvm::managed::{block_align_down, PageMask, PAGE_SIZE};
+
+    let n = w.num_ordered as usize;
+    let mut k = 0usize;
+    while k < n {
         let idx = w.at(k);
         if w.batch.faults[idx].is_fatal {
             w.mark_utlb_fatal(idx);
+            k += 1;
             continue;
         }
-        if st.servicing && try_service(io, st, w, k)? {
+        if !st.servicing {
+            w.service_invalid_address(k);
+            k += 1;
             continue;
         }
-        w.service_invalid_address(k);
+
+        // Group contiguous non-fatal ordered faults sharing `(pdb, 2 MiB window)` and offer them as one block batch
+        // (`service_fault_batch_block_locked`, uvm_gpu_replayable_faults.c:1428-1582).
+        let pdb = w.pdb[idx];
+        let window = block_align_down(w.batch.faults[idx].fault_address);
+        let mut end = k + 1;
+        while end < n {
+            let eidx = w.at(end);
+            let ef = &w.batch.faults[eidx];
+            if w.pdb[eidx] != pdb || ef.is_fatal || block_align_down(ef.fault_address) != window {
+                break;
+            }
+            end += 1;
+        }
+
+        let mut faulted = PageMask::empty();
+        let mut access_mask = 0u32;
+        for j in k..end {
+            let f = &w.batch.faults[w.at(j)];
+            let page = ((f.fault_address - window) / PAGE_SIZE) as usize;
+            faulted.set(page);
+            access_mask |= fault_access_mask(f.access);
+        }
+
+        match io.service_fault_block(pdb, window, &faulted, access_mask) {
+            BlockServiced::AllMapped => {
+                for j in k..end {
+                    let jidx = w.at(j);
+                    let dup = w.is_duplicate(j);
+                    w.flags[jidx] |= SERVICED;
+                    w.count_duplicates(j, dup);
+                    st.stats.serviced = st.stats.serviced.saturating_add(1);
+                    if !dup {
+                        io.event(Event::Serviced(&w.batch.faults[jidx], pdb));
+                    }
+                }
+            }
+            BlockServiced::Gone => {
+                for j in k..end {
+                    st.stats.not_managed = st.stats.not_managed.saturating_add(1);
+                    w.service_invalid_address(j);
+                }
+            }
+            BlockServiced::Failed(e) => return Err(ServiceError::Push(e)),
+            BlockServiced::FallbackPerFault => {
+                for j in k..end {
+                    if !try_service(io, st, w, j)? {
+                        w.service_invalid_address(j);
+                    }
+                }
+            }
+        }
+        k = end;
     }
     Ok(())
 }

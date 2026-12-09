@@ -3442,6 +3442,20 @@ pub(crate) fn r620_service_fault(
     uvm_managed::service_fault(gpu_id, pdb, va, access_mask, op)
 }
 
+/// `uvm_r620_faults=3`: the fault servicer's block-coalesced service (`uvm_managed::service_fault_block`), for
+/// `uvm_r620`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_service_fault_block(
+    gpu_id: u32,
+    pdb: u64,
+    window: u64,
+    faulted: &nv_rs_core::uvm::managed::PageMask,
+    access_mask: u32,
+    op: nv_rs_core::uvm::managed::ServiceOperation,
+) -> nv_rs_core::uvm::r620_service::BlockServiced {
+    uvm_managed::service_fault_block(gpu_id, pdb, window, faulted, access_mask, op)
+}
+
 /// Stage S4a's managed counters (`uvm_managed::s4a_counters`), for `uvm_r620`'s notes.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn s4a_counters() -> (u64, u64, u64) {

@@ -78,10 +78,10 @@ pub const fn is_nr_fault_event(incoming: &R620Incoming<'_>) -> bool {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IrqMode {
-    /// `uvm_r620_fault_irq=0` (default): adaptive polling only, no IRQ owner.
+    /// `uvm_r620_fault_irq=0`: adaptive polling only, no IRQ owner.
     #[default]
     PollOnly = 0,
-    /// `uvm_r620_fault_irq=1`: direct hardware IRQ delivery active.
+    /// `uvm_r620_fault_irq=1` (default): direct hardware IRQ delivery active.
     IrqActive = 1,
     /// `uvm_r620_fault_irq=1` fell back to adaptive polling (attach failure, storm trip, or link/channel lost).
     FallbackPoll = 2,
