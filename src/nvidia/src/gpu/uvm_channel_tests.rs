@@ -671,3 +671,249 @@ fn a_registration_counts_only_in_its_session() {
     assert!(!registration_counts(0, 1));
     assert!(registration_counts(u64::MAX, u64::MAX));
 }
+
+#[test]
+fn self_test_chunk_ladder_matches_stock_uvm_cpu_chunk_sizes() {
+    // stock UVM_CPU_CHUNK_SIZES = 2 MiB | 64 KiB | 4 KiB (uvm_pmm_sysmem.h:40), largest first
+    assert_eq!(SELF_TEST_CHUNK_ORDERS, [9, 4, 0]);
+    assert_eq!(self_test_chunk_bytes(9), Some(0x20_0000));
+    assert_eq!(self_test_chunk_bytes(4), Some(0x1_0000));
+    assert_eq!(self_test_chunk_bytes(0), Some(0x1000));
+    assert_eq!(self_test_chunk_bytes(10), None);
+    assert_eq!(self_test_chunk_bytes(u32::MAX), None);
+
+    // VRAM stays at least SCATTER_PAGES * 4 KiB (256 KiB) for scatter_test even when chunks fall back
+    let scatter_bytes = SCATTER_PAGES * 0x1000;
+    assert_eq!(scatter_bytes, 0x4_0000);
+    assert_eq!(self_test_vram_bytes(0x20_0000), 0x20_0000);
+    assert_eq!(self_test_vram_bytes(0x1_0000), scatter_bytes);
+    assert_eq!(self_test_vram_bytes(0x1000), scatter_bytes);
+    assert_eq!(self_test_vram_bytes(0), scatter_bytes);
+
+    // Copy-size prefixes match the available contiguous chunk size
+    assert_eq!(self_test_sizes(0x20_0000), &SELF_TEST_SIZES[..]);
+    assert_eq!(self_test_sizes(0x20_0000).len(), 10);
+    assert_eq!(
+        self_test_sizes(0x1_0000),
+        &[0x1000, 0x2000, 0x4000, 0x8000, 0x1_0000]
+    );
+    assert_eq!(self_test_sizes(0x1000), &[0x1000]);
+    assert_eq!(self_test_sizes(0x3000), &[0x1000, 0x2000]);
+    assert_eq!(self_test_sizes(0), &[]);
+
+    // alloc_chunk_with_fallback respects any max_order cap along the ladder
+    for (cap, want) in [
+        (10u32, &[9u32, 4, 0][..]),
+        (9, &[9, 4, 0]),
+        (8, &[4, 0]),
+        (4, &[4, 0]),
+        (3, &[0]),
+        (0, &[0]),
+    ] {
+        let mut seen = Vec::new();
+        let err = alloc_chunk_with_fallback::<()>(cap, |o, b| {
+            assert_eq!(b, 0x1000u32 << o);
+            seen.push(o);
+            Err(ChunkTryErr::NoMemory)
+        })
+        .unwrap_err();
+        assert_eq!(err, ChunkTryErr::NoMemory);
+        assert_eq!(seen.as_slice(), want, "cap={cap}");
+    }
+}
+
+#[test]
+fn self_test_chunk_fallback_happy_path_uses_order_9() {
+    let mut tried = Vec::new();
+    let mut freed = Vec::new();
+    let mut next_id = 1u32;
+    let res = alloc_self_test_pair(
+        |order, bytes| {
+            tried.push((order, bytes));
+            let id = next_id;
+            next_id += 1;
+            Ok(id)
+        },
+        |id| freed.push(id),
+    )
+    .unwrap();
+    assert_eq!(tried, [(9, 0x20_0000), (9, 0x20_0000)]);
+    assert!(freed.is_empty());
+    assert_eq!(res.src, 1);
+    assert_eq!(res.dst, 2);
+    assert_eq!((res.src_order, res.dst_order), (9, 9));
+    assert_eq!(res.copy_bytes, SELF_TEST_BYTES);
+    assert_eq!(res.vram_bytes, SELF_TEST_BYTES);
+    assert!(!res.fell_back);
+    assert_eq!(self_test_sizes(res.copy_bytes).len(), 10);
+}
+
+#[test]
+fn self_test_chunk_fallback_order9_enomem_falls_back_to_order4_and_order0() {
+    // 1. Run 055 fragmentation: order-9 unavailable, order-4 (64 KiB) available.
+    //    dst starts capped at src_order (4), skipping a redundant order-9 attempt.
+    let mut tried = Vec::new();
+    let mut freed = Vec::new();
+    let mut next_id = 10u32;
+    let res = alloc_self_test_pair(
+        |order, bytes| {
+            tried.push((order, bytes));
+            if order >= 9 {
+                return Err(ChunkTryErr::NoMemory);
+            }
+            let id = next_id;
+            next_id += 1;
+            Ok((id, order))
+        },
+        |v| freed.push(v),
+    )
+    .unwrap();
+    assert_eq!(tried, [(9, 0x20_0000), (4, 0x1_0000), (4, 0x1_0000)]);
+    assert!(freed.is_empty());
+    assert_eq!((res.src_order, res.dst_order), (4, 4));
+    assert_eq!(res.copy_bytes, 0x1_0000);
+    assert_eq!(res.vram_bytes, SCATTER_PAGES * 0x1000);
+    assert!(res.fell_back);
+    assert_eq!(self_test_sizes(res.copy_bytes).len(), 5);
+
+    // 2. Severe fragmentation: order 9 and order 4 both fail, order 0 (4 KiB) succeeds.
+    tried.clear();
+    let res = alloc_self_test_pair(
+        |order, bytes| {
+            tried.push((order, bytes));
+            if order > 0 {
+                return Err(ChunkTryErr::NoMemory);
+            }
+            let id = next_id;
+            next_id += 1;
+            Ok((id, order))
+        },
+        |v| freed.push(v),
+    )
+    .unwrap();
+    assert_eq!(
+        tried,
+        [(9, 0x20_0000), (4, 0x1_0000), (0, 0x1000), (0, 0x1000)]
+    );
+    assert!(freed.is_empty());
+    assert_eq!((res.src_order, res.dst_order), (0, 0));
+    assert_eq!(res.copy_bytes, 0x1000);
+    assert_eq!(res.vram_bytes, SCATTER_PAGES * 0x1000);
+    assert!(res.fell_back);
+    assert_eq!(self_test_sizes(res.copy_bytes), &[0x1000]);
+
+    // 3. Asymmetric: src consumes the last order-9 chunk, dst falls back to order 4 (or order 0).
+    for dst_ok_order in [4u32, 0u32] {
+        tried.clear();
+        let mut order9_left = 1u32;
+        let res = alloc_self_test_pair(
+            |order, bytes| {
+                tried.push((order, bytes));
+                if order == 9 {
+                    if order9_left == 0 {
+                        return Err(ChunkTryErr::NoMemory);
+                    }
+                    order9_left -= 1;
+                    return Ok(order);
+                }
+                if order > dst_ok_order {
+                    return Err(ChunkTryErr::NoMemory);
+                }
+                Ok(order)
+            },
+            |_| panic!("free must not be called on success"),
+        )
+        .unwrap();
+        assert_eq!((res.src_order, res.dst_order), (9, dst_ok_order));
+        assert_eq!(res.copy_bytes, 0x1000 << dst_ok_order);
+        assert_eq!(res.vram_bytes, SCATTER_PAGES * 0x1000);
+        assert!(res.fell_back);
+        if dst_ok_order == 4 {
+            assert_eq!(tried, [(9, 0x20_0000), (9, 0x20_0000), (4, 0x1_0000)]);
+        } else {
+            assert_eq!(
+                tried,
+                [(9, 0x20_0000), (9, 0x20_0000), (4, 0x1_0000), (0, 0x1000)]
+            );
+        }
+    }
+}
+
+#[test]
+fn self_test_chunk_fallback_complete_oom_and_fatal_errors_clean_up_src() {
+    // 1. Complete OOM on src: all three orders tried, free never called.
+    let mut tried = Vec::new();
+    let mut freed = Vec::new();
+    let err = alloc_self_test_pair::<u32>(
+        |order, bytes| {
+            tried.push((order, bytes));
+            Err(ChunkTryErr::NoMemory)
+        },
+        |id| freed.push(id),
+    )
+    .unwrap_err();
+    assert_eq!(err, ChunkTryErr::NoMemory);
+    assert_eq!(tried, [(9, 0x20_0000), (4, 0x1_0000), (0, 0x1000)]);
+    assert!(freed.is_empty());
+
+    // 2. src succeeds (even after fallback to order 4), dst hits complete OOM: src is freed (no leak).
+    tried.clear();
+    let mut granted = 0u32;
+    let err = alloc_self_test_pair(
+        |order, bytes| {
+            tried.push((order, bytes));
+            if granted == 0 && order == 4 {
+                granted = 1;
+                return Ok(77u32);
+            }
+            Err(ChunkTryErr::NoMemory)
+        },
+        |id| freed.push(id),
+    )
+    .unwrap_err();
+    assert_eq!(err, ChunkTryErr::NoMemory);
+    assert_eq!(
+        tried,
+        [(9, 0x20_0000), (4, 0x1_0000), (4, 0x1_0000), (0, 0x1000)]
+    );
+    assert_eq!(freed, [77]);
+
+    // 3. Fatal (non-ENOMEM) error on src aborts immediately without trying smaller orders.
+    tried.clear();
+    freed.clear();
+    let err = alloc_self_test_pair::<u32>(
+        |order, bytes| {
+            tried.push((order, bytes));
+            Err(ChunkTryErr::Fatal(-22))
+        },
+        |id| freed.push(id),
+    )
+    .unwrap_err();
+    assert_eq!(err, ChunkTryErr::Fatal(-22));
+    assert_eq!(tried, [(9, 0x20_0000)]);
+    assert!(freed.is_empty());
+
+    // 4. src succeeds at order 9, dst fails order 9 with ENOMEM and order 4 with Fatal(-22):
+    //    stops before order 0 and frees src.
+    tried.clear();
+    let mut first = true;
+    let err = alloc_self_test_pair(
+        |order, bytes| {
+            tried.push((order, bytes));
+            if first {
+                first = false;
+                return Ok(99u32);
+            }
+            if order == 9 {
+                Err(ChunkTryErr::NoMemory)
+            } else {
+                Err(ChunkTryErr::Fatal(-22))
+            }
+        },
+        |id| freed.push(id),
+    )
+    .unwrap_err();
+    assert_eq!(err, ChunkTryErr::Fatal(-22));
+    assert_eq!(tried, [(9, 0x20_0000), (9, 0x20_0000), (4, 0x1_0000)]);
+    assert_eq!(freed, [99]);
+}

@@ -596,9 +596,137 @@ pub const SELF_TEST_SIZES: [u32; 10] = [
 ];
 /// The largest copy (one 2 MiB system-memory chunk and 2 MiB of kernel-side video memory).
 pub const SELF_TEST_BYTES: u32 = 0x20_0000;
+/// The system-memory chunk orders the self-test tries for its contiguous source and destination buffers, largest
+/// first: stock's `UVM_CPU_CHUNK_SIZES` (`UVM_PAGE_SIZE_2M | UVM_PAGE_SIZE_64K | PAGE_SIZE`, uvm_pmm_sysmem.h:40,
+/// iterated largest-first by `block_alloc_cpu_chunk`, uvm_va_block.c:1545-1557). `uvm_cpu_chunk_alloc_page`
+/// (uvm_pmm_sysmem.c:559-565) passes `__GFP_NORETRY | __GFP_NOWARN` above order 0 so fragmented host memory fails
+/// high-order requests immediately without compaction stalls and lets the caller fall back to smaller orders, down to
+/// order 0 (4 KiB, regular reclaim).
+pub const SELF_TEST_CHUNK_ORDERS: [u32; 3] = [9, 4, 0];
 /// Scattered 4 KiB system pages copied one by one through the IOMMU.
 pub const SCATTER_PAGES: u32 = 64;
-/// How many 2 MiB copies the bandwidth pushes hold each way.
+const _: () = assert!(
+    (0x1000u32 << SELF_TEST_CHUNK_ORDERS[0]) == SELF_TEST_BYTES
+        && SELF_TEST_CHUNK_ORDERS[SELF_TEST_CHUNK_ORDERS.len() - 1] == 0
+);
+
+/// Byte size of one contiguous self-test chunk of `order` (`4 KiB << order`); `None` past order 9
+/// ([`SELF_TEST_BYTES`]).
+pub const fn self_test_chunk_bytes(order: u32) -> Option<u32> {
+    if order > 9 {
+        return None;
+    }
+    Some(0x1000u32 << order)
+}
+
+/// Minimum kernel-side video memory needed by the self-test for contiguous copies up to `copy_bytes` and
+/// [`SCATTER_PAGES`] 4 KiB scattered pages.
+pub const fn self_test_vram_bytes(copy_bytes: u32) -> u32 {
+    let scatter = SCATTER_PAGES * 0x1000;
+    if copy_bytes > scatter {
+        copy_bytes
+    } else {
+        scatter
+    }
+}
+
+/// The prefix of [`SELF_TEST_SIZES`] that fits in a contiguous self-test buffer of `copy_bytes` bytes: all 10 sizes
+/// (4 KiB..=2 MiB) for order 9, 5 sizes (4 KiB..=64 KiB) for order 4, 1 size (4 KiB) for order 0.
+pub fn self_test_sizes(copy_bytes: u32) -> &'static [u32] {
+    let mut n = 0;
+    while n < SELF_TEST_SIZES.len() && SELF_TEST_SIZES[n] <= copy_bytes {
+        n += 1;
+    }
+    &SELF_TEST_SIZES[..n]
+}
+
+/// Outcome of one attempt to allocate and DMA-map a contiguous self-test chunk at a single order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkTryErr {
+    /// The requested order (or its contiguous DMA mapping) is unavailable under current memory or IOVA pressure:
+    /// try the next smaller order in [`SELF_TEST_CHUNK_ORDERS`].
+    NoMemory,
+    /// A non-memory error (errno) that a smaller order will not cure: stop immediately.
+    Fatal(i32),
+}
+
+/// Allocates one contiguous self-test chunk by walking [`SELF_TEST_CHUNK_ORDERS`] from the largest order
+/// `<= max_order` down to order 0 (stock's `block_alloc_cpu_chunk`, uvm_va_block.c:1545-1557).
+///
+/// `try_order(order, bytes)` tries to allocate and DMA-map a chunk of `bytes` (`4 KiB << order`); on any failure it
+/// must leave nothing allocated. On [`ChunkTryErr::NoMemory`] the next smaller order is tried; [`ChunkTryErr::Fatal`]
+/// stops at once. Returns `(value, order, bytes)` on success, or the error when even order 0 fails.
+pub fn alloc_chunk_with_fallback<T>(
+    max_order: u32,
+    mut try_order: impl FnMut(u32, u32) -> Result<T, ChunkTryErr>,
+) -> Result<(T, u32, u32), ChunkTryErr> {
+    let mut last = ChunkTryErr::NoMemory;
+    for &order in &SELF_TEST_CHUNK_ORDERS {
+        if order > max_order {
+            continue;
+        }
+        let Some(bytes) = self_test_chunk_bytes(order) else {
+            continue;
+        };
+        match try_order(order, bytes) {
+            Ok(v) => return Ok((v, order, bytes)),
+            Err(ChunkTryErr::NoMemory) => last = ChunkTryErr::NoMemory,
+            Err(e @ ChunkTryErr::Fatal(_)) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+/// The self-test's contiguous source and destination system-memory chunks after order fallback
+/// ([`alloc_self_test_pair`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelfTestChunks<T> {
+    pub src: T,
+    pub dst: T,
+    pub src_order: u32,
+    pub dst_order: u32,
+    /// Usable contiguous copy size (`min(src_bytes, dst_bytes)`, always `>= 4 KiB` and `<= SELF_TEST_BYTES`).
+    pub copy_bytes: u32,
+    /// Kernel-side video memory size needed for both contiguous and scattered self-test copies.
+    pub vram_bytes: u32,
+    /// Whether either chunk fell back below the preferred order 9 (`SELF_TEST_CHUNK_ORDERS[0]`).
+    pub fell_back: bool,
+}
+
+/// Allocates both contiguous self-test chunks (`src`, then `dst`) using [`alloc_chunk_with_fallback`].
+///
+/// `src` starts at the largest order in [`SELF_TEST_CHUNK_ORDERS`] (order 9, 2 MiB); `dst` starts at `src`'s achieved
+/// order (no need to request a larger order than `src` already got). If `dst` fails, `free(src)` is called before
+/// returning the error so nothing leaks.
+pub fn alloc_self_test_pair<T>(
+    mut try_order: impl FnMut(u32, u32) -> Result<T, ChunkTryErr>,
+    free: impl FnOnce(T),
+) -> Result<SelfTestChunks<T>, ChunkTryErr> {
+    let max = SELF_TEST_CHUNK_ORDERS[0];
+    let (src, src_order, src_bytes) = alloc_chunk_with_fallback(max, &mut try_order)?;
+    let (dst, dst_order, dst_bytes) = match alloc_chunk_with_fallback(src_order, &mut try_order) {
+        Ok(d) => d,
+        Err(e) => {
+            free(src);
+            return Err(e);
+        }
+    };
+    let copy_bytes = if src_bytes < dst_bytes {
+        src_bytes
+    } else {
+        dst_bytes
+    };
+    Ok(SelfTestChunks {
+        src,
+        dst,
+        src_order,
+        dst_order,
+        copy_bytes,
+        vram_bytes: self_test_vram_bytes(copy_bytes),
+        fell_back: src_order < max || dst_order < max,
+    })
+}
+/// How many contiguous-chunk copies the bandwidth pushes hold each way (2 MiB at order 9, or the fallback chunk size).
 pub const BANDWIDTH_COPIES: u32 = 8;
 /// The memset_8 value (`memset_8`'s two components, CONST_A the low word).
 pub const MEMSET_VALUE: u64 = 0xa5a5_5a5a_c3c3_3c3c;

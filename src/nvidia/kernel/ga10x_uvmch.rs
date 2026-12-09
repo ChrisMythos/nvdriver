@@ -97,7 +97,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_uvm_dev_get(gpu_id: u32) -> *mut c_void;
     fn nv_rs_uvm_dev_put(dev: *mut c_void);
-    fn nv_rs_uvm_chunk_alloc(order: u32) -> *mut c_void;
+    fn nv_rs_uvm_chunk_alloc_flags(order: u32, account: bool) -> *mut c_void;
     fn nv_rs_uvm_chunk_free(kva: *mut c_void);
     fn nv_rs_uvm_chunk_dma_map(
         dev: *mut c_void,
@@ -112,11 +112,14 @@ unsafe extern "C" {
 /// (uvm_channel.c:2928-2958).
 const ST_NOT_SUPPORTED: u32 = 0x56;
 
-/// The buffers the build's self-test copies between (deviation (f)): 2 MiB of kernel-side video memory, two 2 MiB
-/// system-memory chunks of order 9 with one DMA mapping each (as `uvm_managed=1` maps its chunks, managed plan U9), and
-/// [`uc::SCATTER_PAGES`] OS pages with a DMA mapping each. Valid all-zero (none).
+/// The buffers the build's self-test copies between (deviation (f)): kernel-side video memory (2 MiB, or 256 KiB when
+/// host chunks fell back below order 9), two contiguous system-memory chunks allocated through stock's chunk-size
+/// ladder (`uvm_channel::SELF_TEST_CHUNK_ORDERS`: order 9 -> 4 -> 0) with one DMA mapping each (as `uvm_managed` maps
+/// its chunks, managed plan U9), and [`uc::SCATTER_PAGES`] OS pages with a DMA mapping each. Valid all-zero (none).
 pub(crate) struct TestBufs {
     pub vram: u64,
+    pub vram_bytes: u32,
+    pub copy_bytes: u32,
     pub dev: *mut c_void,
     pub src: *mut c_void,
     pub src_dma: u64,
@@ -131,6 +134,7 @@ pub(crate) struct TestBufs {
 /// all-zero.
 pub(crate) struct Held {
     pub vram: u64,
+    pub vram_bytes: u32,
     pub dev: *mut c_void,
     pub src: *mut c_void,
     pub dst: *mut c_void,
@@ -789,9 +793,10 @@ enum Built {
 /// Builds the channel and runs its self-test (deviation (f)). USERD goes into system memory first (deviation (c)); if
 /// the channel's first push, `channel_init`'s, does not complete there (the host cannot read that GPPut), the channel
 /// is quarantined and built once more with USERD in kernel-side video memory, through the write-combined BAR1
-/// mapping, stock's default (uvm_channel.c:3393-3398). Any other failure leaves it Invalid. Self-test buffers the
-/// system cannot give now (an order-9 chunk) end the build cleanly instead: Off, not failed, built again at a later
-/// first registration.
+/// mapping, stock's default (uvm_channel.c:3393-3398). Any other failure leaves it Invalid. Self-test buffers fall
+/// back from order 9 through `uvm_channel::SELF_TEST_CHUNK_ORDERS` down to order 0 under host memory fragmentation;
+/// only when allocation still fails completely does the build end cleanly as Off, not failed, built again at a later
+/// first registration (preserving S4b fix 1's eager fallback while the channel is Off).
 ///
 /// Once a build of the session found system-memory USERD unusable ([`UvmCh::userd_vid_only`]), every later build of
 /// the session (the next CUDA process's, after a clean destroy) goes straight to video-memory USERD: system memory is
@@ -1066,9 +1071,18 @@ fn quarantine(g: &mut Ga10xGpu) {
     }
     let (t, q) = (&mut u.test, &mut u.q_test);
     if q.vram == 0 && q.src.is_null() && q.dst.is_null() && q.scatter == 0 {
-        (q.vram, q.dev, q.src, q.dst, q.scatter) = (t.vram, t.dev, t.src, t.dst, t.scatter);
-        (t.vram, t.dev, t.src, t.dst, t.scatter) =
-            (0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
+        (q.vram, q.vram_bytes, q.dev, q.src, q.dst, q.scatter) =
+            (t.vram, t.vram_bytes, t.dev, t.src, t.dst, t.scatter);
+        (
+            t.vram,
+            t.vram_bytes,
+            t.copy_bytes,
+            t.dev,
+            t.src,
+            t.dst,
+            t.scatter,
+        ) = (0, 0, 0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
+        (t.src_dma, t.dst_dma) = (0, 0);
         t.scatter_cpu = ptr::null_mut();
     }
 }
@@ -1079,13 +1093,22 @@ fn free_test(g: &mut Ga10xGpu) {
     let t = &mut g.uvmch.test;
     let held = Held {
         vram: t.vram,
+        vram_bytes: t.vram_bytes,
         dev: t.dev,
         src: t.src,
         dst: t.dst,
         scatter: t.scatter,
     };
-    (t.vram, t.dev, t.src, t.dst, t.scatter) =
-        (0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
+    (
+        t.vram,
+        t.vram_bytes,
+        t.copy_bytes,
+        t.dev,
+        t.src,
+        t.dst,
+        t.scatter,
+    ) = (0, 0, 0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
+    (t.src_dma, t.dst_dma) = (0, 0);
     t.scatter_cpu = ptr::null_mut();
     free_held(g, &held, true);
 }
@@ -1093,8 +1116,8 @@ fn free_test(g: &mut Ga10xGpu) {
 /// Frees `h`: its video memory when `vram` (else it goes with the layer), its chunks with their DMA mappings, its
 /// pages, and the device reference.
 fn free_held(g: &mut Ga10xGpu, h: &Held, vram: bool) {
-    if vram && h.vram != 0 {
-        g.mem.free(h.vram, u64::from(uc::SELF_TEST_BYTES));
+    if vram && h.vram != 0 && h.vram_bytes != 0 {
+        g.mem.free(h.vram, u64::from(h.vram_bytes));
     }
     unsafe {
         if !h.src.is_null() {
@@ -1112,11 +1135,12 @@ fn free_held(g: &mut Ga10xGpu, h: &Held, vram: bool) {
     }
 }
 
-/// The self-test's buffers: 2 MiB of kernel-side video memory, two order-9 system chunks with one DMA mapping each,
-/// and the scattered pages with one DMA mapping each.
+/// The self-test's buffers: two contiguous system-memory chunks allocated through stock's chunk-size ladder
+/// (`uvm_channel::SELF_TEST_CHUNK_ORDERS`: order 9 -> 4 -> 0, `account = false` since these are driver-internal
+/// scratch buffers, not user VA-block pages) with one DMA mapping each, kernel-side video memory sized for both
+/// contiguous and scattered copies, and the scattered 4 KiB pages with one DMA mapping each.
+#[inline(never)]
 fn alloc_test(g: &mut Ga10xGpu) -> Result<(), i32> {
-    let bytes = u64::from(uc::SELF_TEST_BYTES);
-    g.uvmch.test.vram = g.mem.alloc(bytes, 0x1000).ok_or(ENOMEM)?;
     let dev = unsafe { nv_rs_uvm_dev_get(g.gpu_id) };
     if dev.is_null() {
         // without the GPU's device `nv_rs_uvm_chunk_dma_map` gives the CPU physical address, not an IOVA
@@ -1124,23 +1148,44 @@ fn alloc_test(g: &mut Ga10xGpu) -> Result<(), i32> {
         return Err(ga10x_gsp::ENODEV);
     }
     g.uvmch.test.dev = dev;
-    for which in 0..2 {
-        let kva = unsafe { nv_rs_uvm_chunk_alloc(9) };
-        if kva.is_null() {
-            return Err(ENOMEM);
-        }
-        let mut dma = 0u64;
-        let rc = unsafe { nv_rs_uvm_chunk_dma_map(dev, g.gpu_id, kva, bytes, &mut dma) };
+    let gpu_id = g.gpu_id;
+    let pair = uc::alloc_self_test_pair(
+        |order, bytes| {
+            let kva = unsafe { nv_rs_uvm_chunk_alloc_flags(order, false) };
+            if kva.is_null() {
+                return Err(uc::ChunkTryErr::NoMemory);
+            }
+            let mut dma = 0u64;
+            let rc =
+                unsafe { nv_rs_uvm_chunk_dma_map(dev, gpu_id, kva, u64::from(bytes), &mut dma) };
+            if rc == 0 {
+                Ok((kva, dma))
+            } else {
+                unsafe { nv_rs_uvm_chunk_free(kva) };
+                if rc == ENOMEM {
+                    Err(uc::ChunkTryErr::NoMemory)
+                } else {
+                    Err(uc::ChunkTryErr::Fatal(rc))
+                }
+            }
+        },
+        |(kva, _)| unsafe { nv_rs_uvm_chunk_free(kva) },
+    )
+    .map_err(|e| match e {
+        uc::ChunkTryErr::NoMemory => ENOMEM,
+        uc::ChunkTryErr::Fatal(rc) => rc,
+    })?;
+    {
         let t = &mut g.uvmch.test;
-        if which == 0 {
-            (t.src, t.src_dma) = (kva, dma);
-        } else {
-            (t.dst, t.dst_dma) = (kva, dma);
-        }
-        if rc != 0 {
-            return Err(rc);
-        }
+        (t.src, t.src_dma) = pair.src;
+        (t.dst, t.dst_dma) = pair.dst;
+        t.copy_bytes = pair.copy_bytes;
     }
+    g.uvmch.test.vram = g
+        .mem
+        .alloc(u64::from(pair.vram_bytes), 0x1000)
+        .ok_or(ENOMEM)?;
+    g.uvmch.test.vram_bytes = pair.vram_bytes;
     let n = u64::from(uc::SCATTER_PAGES);
     let mut token = 0u64;
     let st = unsafe {
@@ -1170,6 +1215,16 @@ fn alloc_test(g: &mut Ga10xGpu) -> Result<(), i32> {
             return Err(ENOMEM);
         }
         g.uvmch.test.scatter_dma[i] = dma;
+    }
+    if pair.fell_back {
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 UVM channel: self-test chunks fell back below order 9 (src order, dst order, copy bytes, vram bytes)\0",
+            u64::from(pair.src_order),
+            u64::from(pair.dst_order),
+            u64::from(pair.copy_bytes),
+            u64::from(pair.vram_bytes),
+        );
     }
     Ok(())
 }
@@ -1203,9 +1258,10 @@ fn over_budget(start: u64) -> Result<(), Fail> {
 /// push completed:
 /// 1. memset_8 of a kernel-side video memory page (`uvm_hal_turing_ce_memset_8`, physical LOCAL_FB), checked through
 ///    the PRAMIN window at its first, middle and last word, then copied to system memory and checked whole;
-/// 2. copies system -> video -> system for every size from 4 KiB to 2 MiB, each through a 2 MiB order-9 chunk with one
-///    DMA mapping (COHERENT_SYSMEM physical), each checked with a checksum of the whole size;
-/// 3. bandwidth: eight 2 MiB copies in one push, each way (the CE's MB/s, unknown U9);
+/// 2. copies system -> video -> system for every power-of-two size from 4 KiB up to the allocated contiguous chunk
+///    size (2 MiB at order 9, or 64 KiB / 4 KiB after fallback), each with one DMA mapping (COHERENT_SYSMEM physical),
+///    each checked with a checksum of the whole size;
+/// 3. bandwidth: eight copies of that contiguous chunk size in one push, each way (the CE's MB/s, unknown U9);
 /// 4. [`uc::SCATTER_PAGES`] scattered 4 KiB system pages through the IOMMU, one copy each, into video memory and back
 ///    in reverse page order, every page checked;
 /// 5. 64 empty pushes (only the tracking semaphore release), their submit-to-completion round trip (unknown U10);
@@ -1220,7 +1276,11 @@ fn self_test(g: &mut Ga10xGpu) -> Result<(), Fail> {
     let err = |e: i32| Fail::errno(Step::SelfTest, e);
     let start = ga10x_gsp::now_ns();
     let t = &g.uvmch.test;
-    let (vram, src, src_dma, dst, dst_dma) = (t.vram, t.src, t.src_dma, t.dst, t.dst_dma);
+    let (vram, src, src_dma, dst, dst_dma, copy_bytes) =
+        (t.vram, t.src, t.src_dma, t.dst, t.dst_dma, t.copy_bytes);
+    if copy_bytes < 0x1000 {
+        return Err(err(EINVAL));
+    }
     let words = |bytes: u32| bytes / 4;
     // 1. memset_8 of a video page, checked through PRAMIN and through a copy to system memory
     for w in [0u64, 0x800, 0xffc] {
@@ -1277,9 +1337,10 @@ fn self_test(g: &mut Ga10xGpu) -> Result<(), Fail> {
         return Err(err(EIO));
     }
     over_budget(start)?;
-    // 2. every size, system -> video -> system, checked whole
+    // 2. every size up to `copy_bytes`, system -> video -> system, checked whole
+    let sizes = uc::self_test_sizes(copy_bytes);
     let (mut h2d_ns, mut d2h_ns) = (0u64, 0u64);
-    for (k, &size) in uc::SELF_TEST_SIZES.iter().enumerate() {
+    for (k, &size) in sizes.iter().enumerate() {
         let seed = 0x5e1f_0000 | k as u32;
         for i in 0..words(size) {
             wr(src, i, uc::pattern(seed, i));
@@ -1316,16 +1377,27 @@ fn self_test(g: &mut Ga10xGpu) -> Result<(), Fail> {
         }
         over_budget(start)?;
     }
-    ga10x_gsp::note(
-        g.pci,
-        b"R620 UVM channel: copies 4 KiB to 2 MiB checked (sizes, last H2D ns, last D2H ns, chunk DMA 2 MiB-aligned)\0",
-        uc::SELF_TEST_SIZES.len() as u64,
-        h2d_ns,
-        d2h_ns,
-        u64::from(src_dma % (2 << 20) == 0) | u64::from(dst_dma % (2 << 20) == 0) << 1,
-    );
-    // 3. bandwidth both ways: eight 2 MiB copies per push
-    let total = u64::from(uc::BANDWIDTH_COPIES) * u64::from(uc::SELF_TEST_BYTES);
+    if copy_bytes == uc::SELF_TEST_BYTES {
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 UVM channel: copies 4 KiB to 2 MiB checked (sizes, last H2D ns, last D2H ns, chunk DMA 2 MiB-aligned)\0",
+            sizes.len() as u64,
+            h2d_ns,
+            d2h_ns,
+            u64::from(src_dma % (2 << 20) == 0) | u64::from(dst_dma % (2 << 20) == 0) << 1,
+        );
+    } else {
+        ga10x_gsp::note(
+            g.pci,
+            b"R620 UVM channel: fallback copies checked (sizes, last H2D ns, last D2H ns, max copy bytes)\0",
+            sizes.len() as u64,
+            h2d_ns,
+            d2h_ns,
+            u64::from(copy_bytes),
+        );
+    }
+    // 3. bandwidth both ways: eight `copy_bytes` copies per push
+    let total = u64::from(uc::BANDWIDTH_COPIES) * u64::from(copy_bytes);
     let copies = |p: &mut Push<PbSink>, to_vid: bool| -> uvm_push::Result<()> {
         for _ in 0..uc::BANDWIDTH_COPIES {
             let (d, s) = if to_vid {
@@ -1339,7 +1411,7 @@ fn self_test(g: &mut Ga10xGpu) -> Result<(), Fail> {
                     Address::Physical(Aperture::Vid, vram),
                 )
             };
-            p.memcopy(d, s, u64::from(uc::SELF_TEST_BYTES))?;
+            p.memcopy(d, s, u64::from(copy_bytes))?;
         }
         Ok(())
     };
@@ -1888,8 +1960,10 @@ pub(crate) fn end(g: &mut Ga10xGpu, gsp_stopped: bool) {
     let held = u.ch.pb_token != 0
         || u.q_pb_tokens.iter().any(|&t| t != 0)
         || !u.test.src.is_null()
+        || !u.test.dst.is_null()
         || u.test.scatter != 0
         || !u.q_test.src.is_null()
+        || !u.q_test.dst.is_null()
         || u.q_test.scatter != 0;
     if gsp_stopped {
         let (pb, q_pb) = (u.ch.pb_token, u.q_pb_tokens);
@@ -1905,24 +1979,34 @@ pub(crate) fn end(g: &mut Ga10xGpu, gsp_stopped: bool) {
         let t = &mut g.uvmch.test;
         let test = Held {
             vram: 0,
+            vram_bytes: 0,
             dev: t.dev,
             src: t.src,
             dst: t.dst,
             scatter: t.scatter,
         };
-        (t.vram, t.dev, t.src, t.dst, t.scatter) =
-            (0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
+        (
+            t.vram,
+            t.vram_bytes,
+            t.copy_bytes,
+            t.dev,
+            t.src,
+            t.dst,
+            t.scatter,
+        ) = (0, 0, 0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
+        (t.src_dma, t.dst_dma) = (0, 0);
         t.scatter_cpu = ptr::null_mut();
         let q = &mut g.uvmch.q_test;
         let quarantined = Held {
             vram: 0,
+            vram_bytes: 0,
             dev: q.dev,
             src: q.src,
             dst: q.dst,
             scatter: q.scatter,
         };
-        (q.vram, q.dev, q.src, q.dst, q.scatter) =
-            (0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
+        (q.vram, q.vram_bytes, q.dev, q.src, q.dst, q.scatter) =
+            (0, 0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0);
         free_held(g, &test, false);
         free_held(g, &quarantined, false);
     } else if held {
