@@ -159,10 +159,12 @@ impl Ga10xMem {
         self.bar1_size = bar1_size;
         let (bar1_usable, bar1_pt_bytes) =
             fw::bar1_usable_and_pt_bytes(bar1_size, info.fb_length, v3).unwrap_or((0, 0));
+        let limit_mb = crate::adapter_start::effective_vram_limit_mb(pci);
         let Some(plan) = fw::plan_internal_vram_split(fw::InternalVramSpec {
             heap_base: info.heap_base,
             heap_limit: info.heap_limit,
             bar1_usable,
+            vram_limit_mb: limit_mb,
             gr_global_bytes: pool.gr_global_bytes,
             gr_global_max_align: pool.gr_global_max_align,
             gr_ctx_bytes: pool.gr_ctx_bytes,
@@ -175,15 +177,7 @@ impl Ga10xMem {
         self.int_floor = plan.int_floor;
         self.int_top = plan.int_top;
         self.client_base = plan.client_base;
-        let limit_mb = crate::adapter_start::effective_vram_limit_mb(pci);
-        let Some(client_last) = nv_rs_core::mmu::vram::clamp_client_heap_last(
-            self.client_base,
-            plan.client_last,
-            limit_mb,
-        ) else {
-            return Err(ENOSPC);
-        };
-        self.client_last = client_last;
+        self.client_last = plan.client_last;
         self.vram_limit_bytes =
             nv_rs_core::mmu::vram::effective_vram_limit_bytes(info.fb_length, limit_mb);
         let p = crate::ga10x_gsp::alloc_zeroed(self.int_pages / 8).cast::<u64>();

@@ -36,18 +36,31 @@ The framebuffer size comes from GSP-RM's own static information
 the client heap (`plan_internal_vram_split` in `src/nvidia/src/gpu/ga10x_gsp.rs`,
 called from `Ga10xMem::init` in `src/nvidia/kernel/ga10x_mem.rs`):
 
-- `fixed` = queried GR0 global VRAM buffers + BAR1 identity page tables +
+- `fixed` = alignment-padded GR0 global VRAM span (in descending
+  `(alignment, size)` allocator order, plus initial floor-alignment padding
+  if a buffer requires `> 64 MiB` alignment) + BAR1 identity page tables +
   optional 64 KiB display instance memory + 64 KiB boot/scrubber margin.
 - `headroom` = `clamp(16 * gr_ctx_bytes + heap / 512, 24 MiB, 256 MiB)`.
 - `raw_internal` = `align_up(fixed + headroom, 2 MiB)` aligned to
   `pool_align = gr_global_max_align.clamp(2 MiB, 64 MiB).next_power_of_two()`.
 - Placement: on fixed small-BAR1 GPUs, placed at `[align_up(heap_base, pool_align), bot_top)`
-  when `bot_top <= bar1_usable` and at least `128 MiB` of CPU-visible BAR1 remains
-  (enabling BAR1 write-combining page-table writes `pt_wc`); otherwise placed at the
-  top of the client heap (`[align_down(top - raw_internal, pool_align), top)`).
-- The patched `FB_GET_INFO_V2` HEAP_SIZE index publishes the user
+  when `bot_top <= bar1_usable` and the effective (`vram_limit_mb` / `vram_limit_mb_map`-clamped)
+  client range still leaves `>= raw_internal` client bytes and at least `128 MiB` of
+  CPU-visible BAR1 (enabling BAR1 write-combining page-table writes `pt_wc`); otherwise
+  placed at the top of the client heap (`[align_down(top - raw_internal, pool_align), top)`).
+- The patched `FB_GET_INFO_V2` `HEAP_SIZE` index normally publishes the user
   video-memory extent `[client_base, client_last]` with that pool excluded,
   and CUDA's `totalGlobalMem` tracks it.
+  - **GMCAPI exception** (`src/nvidia/kernel/gsp_route.rs`): on GMCAPI boots
+    where GSP-RM's region table decodes a stock CPU-RM PMA total
+    (`pma_total != 0`), `HEAP_SIZE` reports
+    `max(client_extent, capped_pma_total)` (with `pma_total` capped by the
+    effective `vram_limit_mb` / `vram_limit_mb_map` limit when set), so the
+    kernel-side pool counts as in use rather than reducing `HEAP_SIZE`.
+    `HEAP_FREE` (and `LARGEST_FREE_REGION`) still reflects only the client
+    allocator over `[client_base, client_last]`, so on GMCAPI boots the
+    reported `HEAP_SIZE` / CUDA `totalGlobalMem` may exceed the allocatable
+    client extent.
 - GSP-RM's own top-of-FB reserves can differ slightly between boots
   (WPR2 / fw-heap layout), offsetting part of the carve.
 
