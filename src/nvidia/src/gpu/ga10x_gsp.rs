@@ -184,6 +184,10 @@ pub const fn align_down(v: u64, a: u64) -> u64 {
 /// What one PD0 page of the BAR1 window covers: 256 PTEs of 2 MiB.
 pub const BAR1_PD0_SPAN: u64 = 512 << 20;
 
+/// What the doorbell takes from the end of the BAR1 window in MMU v3
+/// (`kfifoConstructUsermodeMemdescs_GH100`): one PD0 entry (2 MiB).
+pub const BAR1_DOORBELL_SLOT: u64 = 2 << 20;
+
 /// The 1:1 video-memory window nvdriver's kernel side puts in BAR1: `(bytes, PD0 pages)`. It is as long as BAR1, but
 /// no longer than video memory rounded up to one PD0. BAR1 can be shorter than one PD0 covers (256 MiB when Resizable
 /// BAR is off or the resize found no room), so the page count rounds up and the last PD0 is partial. `None`: no BAR1
@@ -195,6 +199,288 @@ pub const fn bar1_identity_extent(bar1_size: u64, fb_length: u64) -> Option<(u64
         return None;
     }
     Some((len, len.div_ceil(BAR1_PD0_SPAN) as usize))
+}
+
+/// Usable 1:1 BAR1 VRAM bytes and total BAR1 identity page-table bytes (`PD1..PD3`, `PD0[n_pd0]`,
+/// plus the 4 KiB doorbell small-PT on MMU v3) for `bar1_identity`.
+pub const fn bar1_usable_and_pt_bytes(
+    bar1_size: u64,
+    fb_length: u64,
+    v3: bool,
+) -> Option<(u64, u64)> {
+    let Some((len, n_pd0)) = bar1_identity_extent(bar1_size, fb_length) else {
+        return None;
+    };
+    let doorbell_bytes = if v3 { BAR1_DOORBELL_SLOT } else { 0 };
+    let Some(usable) = len.checked_sub(doorbell_bytes) else {
+        return None;
+    };
+    if usable == 0 {
+        return None;
+    }
+    let pt_pages = (if v3 { 4u64 } else { 2u64 }) + (n_pd0 as u64);
+    Some((usable, pt_pages << 12))
+}
+
+/// VRAM-resident GR0 global context buffers: `(buffer_id, fifo_engine_id)` matching 580.178.04
+/// `NV0080_CTRL_FIFO_GET_ENGINE_CONTEXT_PROPERTIES_ENGINE_ID_GRAPHICS_*` (`ctrl0080fifo.h:138-145`)
+/// allocated by `kgraphicsAllocGrGlobalCtxBuffers_TU102` (`kgraphics_tu102.c:150-180`) and
+/// `kgraphicsAllocGrGlobalCtxBuffers_GM200` (`kgraphics_gm200.c:71-95, 156-313`). FECS event buffer
+/// (`0x17`) lives in system memory (`kernel_graphics.c:181`) and is excluded here.
+pub const GR_GLOBAL_VRAM_SLOTS: [(usize, usize); 6] = [
+    (3, 0x11),  // BUNDLE_CB
+    (4, 0x12),  // PAGEPOOL_GLOBAL
+    (5, 0x13),  // ATTRIBUTE_CB
+    (6, 0x14),  // RTV_CB_GLOBAL
+    (10, 0x18), // PRIV_ACCESS_MAP
+    (11, 0x18), // UNRESTRICTED_PRIV_ACCESS_MAP
+];
+
+const fn checked_align_up(v: u64, a: u64) -> Option<u64> {
+    match v.checked_add(a - 1) {
+        Some(s) => Some(s & !(a - 1)),
+        None => None,
+    }
+}
+
+const fn gr_global_slot_geom(gr_size: &[u32], gr_align: &[u32], eng: usize) -> (u64, u64) {
+    if eng >= gr_size.len() || eng >= gr_align.len() || gr_size[eng] == 0 {
+        return (0, 0);
+    }
+    let sz = align_up(gr_size[eng] as u64, GSP_PAGE);
+    let raw_align = gr_align[eng] as u64;
+    let clamped = if raw_align < GSP_PAGE {
+        GSP_PAGE
+    } else {
+        raw_align
+    };
+    (sz, clamped.next_power_of_two())
+}
+
+/// Computes `(total_vram_bytes, max_eff_align)` for the 6 VRAM-resident GR0 global buffers queried
+/// from `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO` (`0x20800a32`).
+///
+/// Each non-zero buffer's size is rounded up to 4 KiB and its alignment is normalized the same way
+/// `Ga10xMem::alloc` rounds (`align.max(4 KiB).next_power_of_two()`). Zero-sized buffers are skipped
+/// so unused slots cannot inflate alignment.
+pub const fn gr_global_vram_footprint(gr_size: &[u32], gr_align: &[u32]) -> (u64, u64) {
+    let mut total = 0u64;
+    let mut max_align = 0u64;
+    let mut i = 0;
+    while i < GR_GLOBAL_VRAM_SLOTS.len() {
+        let (sz, eff_align) = gr_global_slot_geom(gr_size, gr_align, GR_GLOBAL_VRAM_SLOTS[i].1);
+        if sz != 0 {
+            total = total.saturating_add(sz);
+            if eff_align > max_align {
+                max_align = eff_align;
+            }
+        }
+        i += 1;
+    }
+    (total, max_align)
+}
+
+/// Returns the 6 VRAM-resident GR0 global buffers `(buffer_id, aligned_size, eff_align)` sorted by
+/// descending `(eff_align, aligned_size)` so large-alignment buffers (such as GB205's 50 MiB
+/// Attribute CB) allocate first at `int_floor + 0` with zero alignment padding waste.
+pub const fn gr_global_alloc_order(gr_size: &[u32], gr_align: &[u32]) -> [(usize, u64, u64); 6] {
+    let mut out = [(0usize, 0u64, 0u64); 6];
+    let mut i = 0;
+    while i < GR_GLOBAL_VRAM_SLOTS.len() {
+        let (id, eng) = GR_GLOBAL_VRAM_SLOTS[i];
+        let (sz, eff_align) = gr_global_slot_geom(gr_size, gr_align, eng);
+        out[i] = (id, sz, eff_align);
+        i += 1;
+    }
+    // Insertion sort descending by (eff_align, sz).
+    let mut j = 1;
+    while j < out.len() {
+        let key = out[j];
+        let mut k = j;
+        while k > 0 {
+            let prev = out[k - 1];
+            if prev.2 < key.2 || (prev.2 == key.2 && prev.1 < key.1) {
+                out[k] = prev;
+                k -= 1;
+            } else {
+                break;
+            }
+        }
+        out[k] = key;
+        j += 1;
+    }
+    out
+}
+
+/// Inputs to [`plan_internal_vram_split`] gathered from `GET_GSP_STATIC_INFO`, PCI BAR1 geometry,
+/// and `0x20800a32`/`0x20800a2a`/`0x20800a48` before initializing `Ga10xMem`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InternalVramSpec {
+    pub heap_base: u64,
+    pub heap_limit: u64,
+    pub bar1_usable: u64,
+    pub gr_global_bytes: u64,
+    pub gr_global_max_align: u64,
+    pub gr_ctx_bytes: u64,
+    pub bar1_pt_bytes: u64,
+    pub has_display: bool,
+}
+
+/// Partition of `[heap_base, heap_limit]` into the kernel-side internal pool `[int_floor, int_top)`
+/// and the user client video heap `[client_base, client_last]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InternalVramPlan {
+    pub int_floor: u64,
+    pub int_top: u64,
+    pub client_base: u64,
+    pub client_last: u64,
+    pub internal_bytes: u64,
+}
+
+impl InternalVramPlan {
+    /// True when `[int_floor, int_top)` lies entirely inside the 1:1 BAR1 VRAM window, allowing
+    /// write-combining BAR1 page-table access (`Ga10xMem::pt_wc`).
+    pub const fn pt_wc_eligible(self, bar1_usable: u64) -> bool {
+        self.int_top <= bar1_usable
+    }
+}
+
+/// Sizes and places the kernel-side internal VRAM pool `[int_floor, int_top)` from queried boot
+/// footprints rather than a static 128–512 MiB slice:
+///
+/// - `fixed = align_up(gr_global_bytes, 4 KiB) + align_up(bar1_pt_bytes, 4 KiB)`
+///   `+ (64 KiB if has_display else 0) + 64 KiB /* CE scrub + boot margin */`
+/// - `headroom = (16 * gr_ctx_bytes + heap / 512).clamp(24 MiB, 256 MiB)` (covers `>= 16`
+///   concurrent GR TSGs plus worst-case 100%-4 KiB kernel VAS small-page tables at 4 KiB / 2 MiB)
+/// - `raw_internal = align_up(fixed + headroom, 2 MiB)`
+/// - `pool_align = gr_global_max_align.clamp(2 MiB, 64 MiB).next_power_of_two()`
+///
+/// Placement policy:
+/// - On fixed small-BAR1 GPUs (`bar1_usable < align_down(heap_limit + 1, 2 MiB)`), places the pool
+///   at `[align_up(heap_base, pool_align), bot_top)` when `bot_top <= bar1_usable` and at least
+///   128 MiB of CPU-visible BAR1 (`bar1_usable - bot_top >= 128 MiB`) remains for client mappings
+///   and display scanout. This unlocks `pt_wc = true` on fixed-256 MiB BAR1 GPUs.
+/// - Otherwise (ReBAR GPUs where top-of-heap already satisfies `int_top <= bar1_usable`, or large
+///   Attribute CB / tiny BAR1 GPUs that would violate the 128 MiB client BAR1 guard), places the
+///   pool at `[align_down(top - raw_internal, pool_align), top)` with `client_base = heap_base`.
+///
+/// Returns `None` if the heap is malformed, overflows, or cannot leave at least `internal_bytes`
+/// of usable client VRAM.
+pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<InternalVramPlan> {
+    const MIB: u64 = 1 << 20;
+    const PAGE_2M: u64 = 2 * MIB;
+    const DISP_INSTMEM_BYTES: u64 = 0x1_0000;
+    const SCRUB_AND_MARGIN_BYTES: u64 = 0x1_0000;
+    const MIN_HEADROOM_BYTES: u64 = 24 * MIB;
+    const MAX_HEADROOM_BYTES: u64 = 256 * MIB;
+    const MAX_POOL_ALIGN: u64 = 64 * MIB;
+    const MIN_CLIENT_BAR1_HEADROOM: u64 = 128 * MIB;
+
+    if spec.heap_limit < spec.heap_base {
+        return None;
+    }
+    let Some(heap_end) = spec.heap_limit.checked_add(1) else {
+        return None;
+    };
+    let heap = heap_end - spec.heap_base;
+
+    let Some(gr_global) = checked_align_up(spec.gr_global_bytes, GSP_PAGE) else {
+        return None;
+    };
+    let Some(bar1_pts) = checked_align_up(spec.bar1_pt_bytes, GSP_PAGE) else {
+        return None;
+    };
+    let disp = if spec.has_display {
+        DISP_INSTMEM_BYTES
+    } else {
+        0
+    };
+    let Some(fixed) = gr_global.checked_add(bar1_pts) else {
+        return None;
+    };
+    let Some(fixed) = fixed.checked_add(disp) else {
+        return None;
+    };
+    let Some(fixed) = fixed.checked_add(SCRUB_AND_MARGIN_BYTES) else {
+        return None;
+    };
+
+    let raw_headroom = spec
+        .gr_ctx_bytes
+        .saturating_mul(16)
+        .saturating_add(heap / 512);
+    let headroom = if raw_headroom < MIN_HEADROOM_BYTES {
+        MIN_HEADROOM_BYTES
+    } else if raw_headroom > MAX_HEADROOM_BYTES {
+        MAX_HEADROOM_BYTES
+    } else {
+        raw_headroom
+    };
+
+    let Some(sum) = fixed.checked_add(headroom) else {
+        return None;
+    };
+    let Some(raw_internal) = checked_align_up(sum, PAGE_2M) else {
+        return None;
+    };
+
+    let clamped_align = if spec.gr_global_max_align > MAX_POOL_ALIGN {
+        MAX_POOL_ALIGN
+    } else if spec.gr_global_max_align < PAGE_2M {
+        PAGE_2M
+    } else {
+        spec.gr_global_max_align
+    };
+    let pool_align = clamped_align.next_power_of_two();
+    let top = align_down(heap_end, PAGE_2M);
+
+    // Fixed small-BAR1 GPUs: place the internal pool at the bottom of the BAR1-visible heap when
+    // it fits inside BAR1 while leaving >= 128 MiB of CPU-visible BAR1 for client/display maps.
+    if spec.bar1_usable < top {
+        if let Some(bot_floor) = checked_align_up(spec.heap_base, pool_align) {
+            if let Some(bot_top) = bot_floor.checked_add(raw_internal) {
+                if bot_top <= spec.bar1_usable
+                    && spec.bar1_usable - bot_top >= MIN_CLIENT_BAR1_HEADROOM
+                    && bot_top <= spec.heap_limit
+                    && heap >= raw_internal.saturating_mul(2)
+                    && (spec.heap_limit - bot_top + 1) >= raw_internal
+                {
+                    return Some(InternalVramPlan {
+                        int_floor: bot_floor,
+                        int_top: bot_top,
+                        client_base: bot_top,
+                        client_last: spec.heap_limit,
+                        internal_bytes: raw_internal,
+                    });
+                }
+            }
+        }
+    }
+
+    // Top-of-heap placement (ReBAR GPUs already satisfy int_top <= bar1_usable, and small-BAR1
+    // GPUs that do not meet the 128 MiB client BAR1 guard fall back cleanly here).
+    let Some(unaligned_floor) = top.checked_sub(raw_internal) else {
+        return None;
+    };
+    let int_floor = align_down(unaligned_floor, pool_align);
+    if int_floor <= spec.heap_base {
+        return None;
+    }
+    let internal_bytes = top - int_floor;
+    let client_bytes = int_floor - spec.heap_base;
+    if internal_bytes == 0
+        || client_bytes < internal_bytes
+        || heap < internal_bytes.saturating_mul(2)
+    {
+        return None;
+    }
+    Some(InternalVramPlan {
+        int_floor,
+        int_top: top,
+        client_base: spec.heap_base,
+        client_last: int_floor - 1,
+        internal_bytes,
+    })
 }
 
 pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
@@ -3947,6 +4233,432 @@ mod tests {
         assert_eq!(
             bar1_identity_extent(512 * GIB, 512 * GIB),
             Some((512 * GIB, 1024))
+        );
+    }
+
+    #[test]
+    fn bar1_usable_and_pt_bytes_matches_v2_and_v3() {
+        const KIB: u64 = 1 << 10;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // TU106 8 GiB, fixed 256 MiB BAR1 (v2): 2 upper dirs + 1 PD0 = 12 KiB.
+        assert_eq!(
+            bar1_usable_and_pt_bytes(256 * MIB, 8 * GIB, false),
+            Some((256 * MIB, 12 * KIB))
+        );
+        // AD102 24 GiB, ReBAR 32 GiB (v2): 2 upper dirs + 48 PD0 = 200 KiB (0x32000).
+        assert_eq!(
+            bar1_usable_and_pt_bytes(32 * GIB, 24 * GIB, false),
+            Some((24 * GIB, 200 * KIB))
+        );
+        // GB205 12 GiB, fixed 256 MiB BAR1 (v3): 2 MiB doorbell slot + 3 upper + 1 PD0 + 1 PT = 20 KiB.
+        assert_eq!(
+            bar1_usable_and_pt_bytes(256 * MIB, 12 * GIB, true),
+            Some((254 * MIB, 20 * KIB))
+        );
+        // H100/B200 80 GiB, ReBAR 128 GiB (v3): 2 MiB doorbell + 3 upper + 160 PD0 + 1 PT = 656 KiB.
+        assert_eq!(
+            bar1_usable_and_pt_bytes(128 * GIB, 80 * GIB, true),
+            Some((80 * GIB - 2 * MIB, 656 * KIB))
+        );
+        // Degenerate 2 MiB BAR1 on v3 leaves zero usable VRAM after doorbell slot.
+        assert_eq!(bar1_usable_and_pt_bytes(2 * MIB, 8 * GIB, true), None);
+        assert_eq!(bar1_usable_and_pt_bytes(0, 8 * GIB, false), None);
+    }
+
+    #[test]
+    fn gr_global_footprint_and_alloc_order_places_largest_align_first() {
+        const KIB: u64 = 1 << 10;
+        const MIB: u64 = 1 << 20;
+
+        let mut sz = [0u32; 0x1a];
+        let mut al = [0u32; 0x1a];
+        sz[0x11] = (12 * KIB) as u32; // bundle CB
+        al[0x11] = 0x100;
+        sz[0x12] = (128 * KIB) as u32; // pagepool
+        al[0x12] = 0x1000;
+        sz[0x13] = (50 * MIB) as u32; // GB205 Attribute CB
+        al[0x13] = (50 * MIB) as u32; // rounds up to 64 MiB
+        sz[0x14] = (512 * KIB) as u32; // RTV CB
+        al[0x14] = (64 * KIB) as u32;
+        sz[0x18] = (512 * KIB) as u32; // priv access map (x2: IDs 10 and 11)
+        al[0x18] = (64 * KIB) as u32;
+
+        let (total, max_align) = gr_global_vram_footprint(&sz, &al);
+        assert_eq!(
+            total,
+            12 * KIB + 128 * KIB + 50 * MIB + 512 * KIB + 512 * KIB + 512 * KIB
+        );
+        assert_eq!(max_align, 64 * MIB);
+
+        let order = gr_global_alloc_order(&sz, &al);
+        // Attribute CB (id=5) has 64 MiB alignment and must allocate first at int_floor + 0.
+        assert_eq!(order[0], (5, 50 * MIB, 64 * MIB));
+        // Next come the 64 KiB-aligned 512 KiB buffers (RTV CB + two priv maps), then 4 KiB ones.
+        assert_eq!(order[1].2, 64 * KIB);
+        assert_eq!(order[2].2, 64 * KIB);
+        assert_eq!(order[3].2, 64 * KIB);
+        assert_eq!(order[4], (4, 128 * KIB, 4 * KIB));
+        assert_eq!(order[5], (3, 12 * KIB, 4 * KIB));
+
+        // Unused buffer with large alignment must not inflate max_align.
+        sz[0x13] = 0;
+        let (_, max_align_without_attr) = gr_global_vram_footprint(&sz, &al);
+        assert_eq!(max_align_without_attr, 64 * KIB);
+    }
+
+    #[test]
+    fn plan_internal_vram_split_tu106_8g_256m_bar1() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // Real RTX 2070 (TU106, 8 GiB, fixed 256 MiB BAR1) static info + GR0 footprints.
+        let heap_base = 0x01f8_0000u64; // 31.5 MiB
+        let heap_limit = 0x1_f3d6_ffffu64;
+        let (bar1_usable, bar1_pt_bytes) =
+            bar1_usable_and_pt_bytes(256 * MIB, 8 * GIB, false).unwrap();
+        let gr_global_bytes = 0x3000 + 0x20000 + 0x7d8000 + 0x80000 + 0x80000 + 0x80000;
+        let gr_ctx_bytes = 0xee000 + 0x9000 + 0x5000; // 0xfc000 (0.984 MiB)
+
+        let plan = plan_internal_vram_split(InternalVramSpec {
+            heap_base,
+            heap_limit,
+            bar1_usable,
+            gr_global_bytes,
+            gr_global_max_align: 0x10000,
+            gr_ctx_bytes,
+            bar1_pt_bytes,
+            has_display: true,
+        })
+        .expect("TU106 plan");
+
+        assert_eq!(plan.internal_bytes, 42 * MIB);
+        assert_eq!(plan.int_floor, 32 * MIB);
+        assert_eq!(plan.int_top, 74 * MIB);
+        assert_eq!(plan.client_base, 74 * MIB);
+        assert_eq!(plan.client_last, heap_limit);
+        assert!(plan.pt_wc_eligible(bar1_usable));
+        assert_eq!(bar1_usable - plan.client_base, 182 * MIB);
+        assert!(bar1_usable - plan.client_base >= 128 * MIB);
+        assert!(plan.int_floor >= heap_base);
+        assert!(plan.int_top <= plan.client_base);
+        assert!(plan.client_base < plan.client_last);
+        // Reclaims +206 MiB compared to the old 248 MiB static reserve (heap / 32).
+        assert_eq!(248 * MIB - plan.internal_bytes, 206 * MIB);
+    }
+
+    #[test]
+    fn plan_internal_vram_split_gb205_12g_50m_attr_cb() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        let heap_base = 32 * MIB;
+        let heap_limit = 12_032 * MIB - 1; // 12,000 MiB heap
+
+        // ReBAR (16 GiB BAR1 on 12 GiB v3 GPU): top-of-heap placement with 64 MiB floor alignment.
+        let (rebar_usable, rebar_pts) = bar1_usable_and_pt_bytes(16 * GIB, 12 * GIB, true).unwrap();
+        let rebar = plan_internal_vram_split(InternalVramSpec {
+            heap_base,
+            heap_limit,
+            bar1_usable: rebar_usable,
+            gr_global_bytes: 55 * MIB,
+            gr_global_max_align: 50 * MIB, // rounds up to 64 MiB
+            gr_ctx_bytes: 2 * MIB,
+            bar1_pt_bytes: rebar_pts,
+            has_display: true,
+        })
+        .expect("GB205 ReBAR plan");
+
+        assert_eq!(rebar.int_floor % (64 * MIB), 0);
+        assert!(rebar.internal_bytes >= 112 * MIB && rebar.internal_bytes <= 128 * MIB);
+        assert_eq!(rebar.int_top - rebar.int_floor, rebar.internal_bytes);
+        assert_eq!(rebar.client_base, heap_base);
+        assert_eq!(rebar.client_last, rebar.int_floor - 1);
+        assert!(rebar.pt_wc_eligible(rebar_usable));
+
+        // Non-ReBAR (fixed 256 MiB BAR1 -> 254 MiB usable on v3): 64 MiB floor + 112 MiB = 176 MiB,
+        // leaving only 78 MiB < 128 MiB BAR1 headroom, so placement falls back cleanly to top-of-heap.
+        let (small_usable, small_pts) =
+            bar1_usable_and_pt_bytes(256 * MIB, 12 * GIB, true).unwrap();
+        let non_rebar = plan_internal_vram_split(InternalVramSpec {
+            heap_base,
+            heap_limit,
+            bar1_usable: small_usable,
+            gr_global_bytes: 55 * MIB,
+            gr_global_max_align: 50 * MIB,
+            gr_ctx_bytes: 2 * MIB,
+            bar1_pt_bytes: small_pts,
+            has_display: true,
+        })
+        .expect("GB205 non-ReBAR plan");
+
+        assert_eq!(non_rebar.int_floor % (64 * MIB), 0);
+        assert!(non_rebar.internal_bytes >= 112 * MIB && non_rebar.internal_bytes <= 128 * MIB);
+        assert_eq!(non_rebar.client_base, heap_base);
+        assert_eq!(non_rebar.client_last, non_rebar.int_floor - 1);
+        assert!(!non_rebar.pt_wc_eligible(small_usable));
+    }
+
+    #[test]
+    fn plan_internal_vram_split_ad102_24g_rebar() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // Real RTX 4090 (AD102, 24 GiB, ReBAR 32 GiB) static info + GR0 context sizes.
+        let heap_base = 0x0612_0000u64;
+        let heap_limit = 0x5_ed04_ffffu64;
+        let (bar1_usable, bar1_pt_bytes) =
+            bar1_usable_and_pt_bytes(32 * GIB, 0x5_ff40_0000, false).unwrap();
+        let gr_ctx_bytes = 0x237000 + 0x19000 + 0x6000; // 0x256000 (2.336 MiB)
+        let gr_global_bytes = 32 * MIB - bar1_pt_bytes - 0x2_0000;
+
+        let plan = plan_internal_vram_split(InternalVramSpec {
+            heap_base,
+            heap_limit,
+            bar1_usable,
+            gr_global_bytes,
+            gr_global_max_align: 0x10000,
+            gr_ctx_bytes,
+            bar1_pt_bytes,
+            has_display: true,
+        })
+        .expect("AD102 plan");
+
+        assert_eq!(plan.internal_bytes, 118 * MIB);
+        assert_eq!(plan.int_top, 0x5_ed00_0000);
+        assert_eq!(plan.int_floor, plan.int_top - 118 * MIB);
+        assert_eq!(plan.client_base, heap_base);
+        assert_eq!(plan.client_last, plan.int_floor - 1);
+        assert!(plan.pt_wc_eligible(bar1_usable));
+        assert_eq!(512 * MIB - plan.internal_bytes, 394 * MIB);
+    }
+
+    #[test]
+    fn plan_internal_vram_split_80g_datacenter() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        let heap_base = 32 * MIB;
+        let heap_limit = 81_032 * MIB - 1; // 81,000 MiB heap
+        let (bar1_usable, bar1_pt_bytes) =
+            bar1_usable_and_pt_bytes(128 * GIB, 80 * GIB, true).unwrap();
+        assert_eq!(bar1_pt_bytes, 656 << 10);
+
+        let plan = plan_internal_vram_split(InternalVramSpec {
+            heap_base,
+            heap_limit,
+            bar1_usable,
+            gr_global_bytes: 55 * MIB,
+            gr_global_max_align: 2 * MIB,
+            gr_ctx_bytes: 2 * MIB + 512 * 1024, // 2.5 MiB
+            bar1_pt_bytes,
+            has_display: false,
+        })
+        .expect("80 GiB datacenter plan");
+
+        // fixed = 55 MiB + 656 KiB + 64 KiB = 55.703 MiB;
+        // headroom = 16 * 2.5 MiB + 81,000 / 512 MiB = 198.203 MiB;
+        // sum = 253.906 MiB -> align_up(2 MiB) = 254 MiB (reclaiming +258 MiB vs 512 MiB).
+        assert_eq!(plan.internal_bytes, 254 * MIB);
+        assert_eq!(plan.client_base, heap_base);
+        assert_eq!(plan.client_last, plan.int_floor - 1);
+        assert!(plan.pt_wc_eligible(bar1_usable));
+    }
+
+    #[test]
+    fn gb205_top_bar1_and_descending_gr_global_order_pack_without_oom() {
+        const KIB: u64 = 1 << 10;
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        let mut sz = [0u32; 0x1a];
+        let mut al = [0u32; 0x1a];
+        sz[0x11] = (16 * KIB) as u32;
+        al[0x11] = 0x1000;
+        sz[0x12] = (256 * KIB) as u32;
+        al[0x12] = 0x1000;
+        sz[0x13] = (50 * MIB) as u32; // 50 MiB Attribute CB
+        al[0x13] = (50 * MIB) as u32; // next_power_of_two = 64 MiB
+        sz[0x14] = (2 * MIB) as u32;
+        al[0x14] = (64 * KIB) as u32;
+        sz[0x18] = MIB as u32; // x2 priv access maps
+        al[0x18] = (64 * KIB) as u32;
+
+        let (gr_global_bytes, gr_global_max_align) = gr_global_vram_footprint(&sz, &al);
+        let (bar1_usable, bar1_pt_bytes) =
+            bar1_usable_and_pt_bytes(16 * GIB, 12 * GIB, true).unwrap();
+        let plan = plan_internal_vram_split(InternalVramSpec {
+            heap_base: 32 * MIB,
+            heap_limit: 12_032 * MIB - 1,
+            bar1_usable,
+            gr_global_bytes,
+            gr_global_max_align,
+            gr_ctx_bytes: 2 * MIB,
+            bar1_pt_bytes,
+            has_display: true,
+        })
+        .expect("GB205 plan");
+
+        // Top-down BAR1 PTs reserve [int_top - bar1_pt_bytes, int_top), leaving int_floor + 0 free.
+        let top_limit = plan.int_top - bar1_pt_bytes;
+        let mut cursor = plan.int_floor;
+        let order = gr_global_alloc_order(&sz, &al);
+        for (idx, (id, buf_sz, eff_align)) in order.into_iter().enumerate() {
+            if buf_sz == 0 {
+                continue;
+            }
+            let pa = align_up(cursor, eff_align);
+            if idx == 0 {
+                // Largest-alignment Attribute CB lands right at int_floor with zero padding waste.
+                assert_eq!(id, 5);
+                assert_eq!(pa, plan.int_floor);
+            }
+            assert_eq!(pa % eff_align, 0);
+            cursor = pa + buf_sz;
+            assert!(cursor <= top_limit);
+        }
+        // Remaining contiguous headroom holds display instmem + 16 GR TSGs + page tables.
+        let remaining = top_limit - cursor;
+        assert!(remaining >= 64 * KIB + 16 * 2 * MIB);
+    }
+
+    #[test]
+    fn plan_internal_vram_split_tiny_bar1_falls_back_to_top() {
+        const MIB: u64 = 1 << 20;
+
+        let base_spec = InternalVramSpec {
+            heap_base: 0x01f8_0000,
+            heap_limit: 0x1_f3d6_ffff,
+            bar1_usable: 0,
+            gr_global_bytes: 0x97_b000,
+            gr_global_max_align: 0x10000,
+            gr_ctx_bytes: 0xf_c000,
+            bar1_pt_bytes: 0x3000,
+            has_display: true,
+        };
+
+        for tiny_bar1 in [0, 64 * MIB, 128 * MIB, 192 * MIB] {
+            let plan = plan_internal_vram_split(InternalVramSpec {
+                bar1_usable: tiny_bar1,
+                ..base_spec
+            })
+            .expect("tiny BAR1 fallback");
+            assert_eq!(plan.internal_bytes, 42 * MIB, "bar1={tiny_bar1:#x}");
+            assert_eq!(plan.client_base, base_spec.heap_base);
+            assert_eq!(plan.int_top, 0x1_f3c0_0000);
+            assert_eq!(plan.client_last, plan.int_floor - 1);
+            assert!(!plan.pt_wc_eligible(tiny_bar1));
+        }
+
+        // Exact boundary: 32 MiB floor + 42 MiB pool + 128 MiB BAR1 headroom = 202 MiB.
+        let at_threshold = plan_internal_vram_split(InternalVramSpec {
+            bar1_usable: 202 * MIB,
+            ..base_spec
+        })
+        .expect("exact 128 MiB BAR1 headroom");
+        assert_eq!(at_threshold.int_floor, 32 * MIB);
+        assert_eq!(at_threshold.client_base, 74 * MIB);
+        assert!(at_threshold.pt_wc_eligible(202 * MIB));
+
+        let below_threshold = plan_internal_vram_split(InternalVramSpec {
+            bar1_usable: 202 * MIB - 1,
+            ..base_spec
+        })
+        .expect("1 byte below 128 MiB BAR1 headroom");
+        assert_eq!(below_threshold.client_base, base_spec.heap_base);
+        assert!(!below_threshold.pt_wc_eligible(202 * MIB - 1));
+    }
+
+    #[test]
+    fn plan_internal_vram_split_clamps_headroom_and_rejects_tiny_or_invalid_heaps() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // Minimum headroom clamp (24 MiB) on a small 512 MiB heap with zero GR globals/ctx.
+        let small = plan_internal_vram_split(InternalVramSpec {
+            heap_base: 16 * MIB,
+            heap_limit: 512 * MIB - 1,
+            bar1_usable: 512 * MIB,
+            gr_global_bytes: 0,
+            gr_global_max_align: 0,
+            gr_ctx_bytes: 0,
+            bar1_pt_bytes: 12 << 10,
+            has_display: false,
+        })
+        .expect("small heap");
+        // fixed = 12 KiB + 64 KiB = 76 KiB, headroom clamped to 24 MiB -> align_up = 26 MiB.
+        assert_eq!(small.internal_bytes, 26 * MIB);
+
+        // Maximum headroom clamp (256 MiB) on a huge 256 GiB heap.
+        let huge = plan_internal_vram_split(InternalVramSpec {
+            heap_base: 32 * MIB,
+            heap_limit: 256 * GIB - 1,
+            bar1_usable: 256 * GIB,
+            gr_global_bytes: 60 * MIB,
+            gr_global_max_align: 2 * MIB,
+            gr_ctx_bytes: 16 * MIB, // 16*16 + 512 = 768 MiB -> clamped to 256 MiB
+            bar1_pt_bytes: 2 * MIB,
+            has_display: false,
+        })
+        .expect("huge heap");
+        // fixed = 60 + 2 + 64 KiB = 62.06 MiB, headroom = 256 MiB -> 318.06 MiB -> 320 MiB.
+        assert_eq!(huge.internal_bytes, 320 * MIB);
+
+        // Tiny heap (< 2 * internal): 64 MiB heap cannot fit 42 MiB internal + 42 MiB client.
+        assert_eq!(
+            plan_internal_vram_split(InternalVramSpec {
+                heap_base: 0,
+                heap_limit: 64 * MIB - 1,
+                bar1_usable: 64 * MIB,
+                gr_global_bytes: 10 * MIB,
+                gr_global_max_align: 0x1000,
+                gr_ctx_bytes: MIB,
+                bar1_pt_bytes: 12 << 10,
+                has_display: true,
+            }),
+            None
+        );
+
+        // Inverted heap, overflow limit, and overflow gr_global_bytes all fail closed.
+        assert_eq!(
+            plan_internal_vram_split(InternalVramSpec {
+                heap_base: 64 * MIB,
+                heap_limit: 32 * MIB,
+                bar1_usable: 256 * MIB,
+                gr_global_bytes: 0,
+                gr_global_max_align: 0,
+                gr_ctx_bytes: 0,
+                bar1_pt_bytes: 0,
+                has_display: false,
+            }),
+            None
+        );
+        assert_eq!(
+            plan_internal_vram_split(InternalVramSpec {
+                heap_base: 0,
+                heap_limit: u64::MAX,
+                bar1_usable: 256 * MIB,
+                gr_global_bytes: 0,
+                gr_global_max_align: 0,
+                gr_ctx_bytes: 0,
+                bar1_pt_bytes: 0,
+                has_display: false,
+            }),
+            None
+        );
+        assert_eq!(
+            plan_internal_vram_split(InternalVramSpec {
+                heap_base: 0,
+                heap_limit: 8 * GIB - 1,
+                bar1_usable: 256 * MIB,
+                gr_global_bytes: u64::MAX,
+                gr_global_max_align: 0,
+                gr_ctx_bytes: 0,
+                bar1_pt_bytes: 0,
+                has_display: false,
+            }),
+            None
         );
     }
 

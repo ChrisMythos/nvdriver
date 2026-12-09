@@ -4190,7 +4190,7 @@ unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64,
         .is_some_and(|f| ((f.boot0 >> 20) & 0x1ff) >= 0x160);
     if let Some(g) = crate::ga10x::get(gpu_id) {
         return Some((
-            g.mem.info.heap_base,
+            g.mem.client_base,
             g.mem.client_last,
             bar1_phys_base,
             bar1_mapped,
@@ -4212,7 +4212,7 @@ unsafe fn modeset_vram_window(node: &mut Node, gpu_id: u32) -> Option<(u64, u64,
 /// share the exact same VRAM heap accounting.
 ///
 /// `flags & 1 != 0` (`BAR1_MAPPABLE`) constrains the allocation to
-/// `[heap_base, min(client_last, bar1_mapped - 1)]`.
+/// `[client_base, min(client_last, bar1_mapped - 1)]`.
 /// `flags & 2 != 0` selects generic block-linear `pte_kind` (`0x06` Turing+, `0xfe` pre-Turing).
 ///
 /// # Safety
