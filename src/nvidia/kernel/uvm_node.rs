@@ -263,15 +263,30 @@ impl SysmemPageTree {
         }
     }
 
+    /// Frees one table's DMA page and child array.
+    fn release_page(dev: *mut c_void, page: &PtPage) {
+        if !page.cpu.is_null() {
+            unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys, page.coherent) };
+        }
+        free_children(page.children);
+    }
+
+    /// Frees table `idx` when it is the last one [`Self::alloc_page`] added and nothing links it: a split whose first
+    /// invalidate did not complete ([`pde0_split::write_4k`]). Any other table stays until [`Self::destroy`], so a
+    /// directory's child index never goes stale.
+    fn release_last_page(&mut self, idx: usize) {
+        if idx.checked_add(1) != Some(self.pages.len()) {
+            return;
+        }
+        if let Some(page) = self.pages.pop() {
+            Self::release_page(self.dev, &page);
+        }
+    }
+
     fn destroy(&mut self, pools: &mut SemaphorePoolTable) {
         let dev = self.dev;
         for page in self.pages.iter() {
-            if !page.cpu.is_null() {
-                unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys, page.coherent) };
-            }
-        }
-        for page in self.pages.iter() {
-            free_children(page.children);
+            Self::release_page(dev, page);
         }
         self.pages.clear_and_free();
         for mapping in self.semaphore_pools.iter().flatten() {
@@ -777,6 +792,11 @@ impl Pde0Entry for Pde0Slot<'_> {
     fn alloc_table(&mut self) -> Option<usize> {
         // outside the tree until `write_pde` records it in the PDE0 directory's child array
         self.tree.alloc_page(4)
+    }
+
+    fn free_table(&mut self, table: usize) {
+        // `write_4k` frees the table it allocated before anything else was allocated, and before `write_pde`
+        self.tree.release_last_page(table);
     }
 
     fn write_pte(&mut self, table: usize, index: u16, pte: u64) {

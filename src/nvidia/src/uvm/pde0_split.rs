@@ -52,6 +52,8 @@ pub trait Pde0Entry {
     /// A zeroed 4 KiB page table that no PDE points at yet, as stock's `uvm_page_tree_alloc_table` table "will not
     /// be written to the GPU page tree" (uvm_mmu.h:447-455); `None` without memory.
     fn alloc_table(&mut self) -> Option<Self::Table>;
+    /// Releases `table`, which [`Self::alloc_table`] gave and no PDE points at.
+    fn free_table(&mut self, table: Self::Table);
     /// Writes PTE `index` (0..512) of `table`.
     fn write_pte(&mut self, table: Self::Table, index: u16, pte: u64);
     /// Writes the 2 MiB PTE `pte` to the low half of the entry and 0 to the high half.
@@ -223,8 +225,10 @@ pub fn write_4k<E: Pde0Entry>(entry: &mut E, index: u16, pte: u64) -> Write4k {
     }
     entry.clear();
     if !entry.invalidate() {
-        // the TLB may still hold the 2 MiB PTE: the entry gets it back, so that it says what the GPU may use
+        // the TLB may still hold the 2 MiB PTE: the entry gets it back, so that it says what the GPU may use, and the
+        // new table, which no PDE points at, goes again
         entry.write_2m(pte_2m);
+        entry.free_table(table);
         entry.end_split();
         return Write4k::InvalidateFailed;
     }

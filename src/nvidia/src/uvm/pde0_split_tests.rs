@@ -14,6 +14,7 @@ use std::vec::Vec;
 enum Op {
     Begin,
     Alloc(usize),
+    Free(usize),
     Pte(usize, u16),
     Clear,
     Pde(usize),
@@ -191,6 +192,15 @@ impl Pde0Entry for Model {
         Some(self.tables.len() - 1)
     }
 
+    fn free_table(&mut self, table: usize) {
+        // only the last table allocated, which nothing links, is ever freed
+        assert_eq!(table + 1, self.tables.len());
+        assert_ne!(self.pde, Some(table));
+        self.tables.pop();
+        self.memory += 1;
+        self.ops.push(Op::Free(table));
+    }
+
     fn write_pte(&mut self, table: usize, index: u16, pte: u64) {
         self.tables[table][usize::from(index)] = pte;
         self.ops.push(Op::Pte(table, index));
@@ -318,9 +328,11 @@ fn a_failed_first_invalidate_writes_the_2m_pte_back() {
     assert_eq!(s.write(7, sys(0x9000)), Write4k::InvalidateFailed);
     let mut want = std::vec![Op::Begin, Op::Alloc(0)];
     want.extend((0..512).map(|i| Op::Pte(0, i)));
-    want.extend([Op::Clear, Op::Invalidate, Op::Pte2m, Op::End]);
+    want.extend([Op::Clear, Op::Invalidate, Op::Pte2m, Op::Free(0), Op::End]);
     assert_eq!(s.m.ops, want);
     assert_eq!((s.m.low, s.m.pde), (pte_2m, None));
+    // the table the split allocated is released, so a repeated failure does not keep one page each time
+    assert!(s.m.tables.is_empty());
     assert!(s.m.unmapped[3]);
     assert_eq!(s.m.translate(7), Some(sys(0x4000_7000)));
     // the next write splits the window
