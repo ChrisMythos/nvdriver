@@ -1,6 +1,6 @@
 # Rust NVIDIA driver reconstruction: handoff
 
-Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`, the S3 step a offline note on branch `managed-s3a`, corrected on `managed-s3a-fix1`, the S3 step b offline note on branch `managed-s3b`, the S4a offline note on branch `managed-s4a`, its fix 1 on `managed-s4a-fix1`, the S4b offline note on branch `managed-s4b`, and its fix 1 on `managed-s4b-fix1`) below. The previous handoff, with the full dated history
+Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`, the S3 step a offline note on branch `managed-s3a`, corrected on `managed-s3a-fix1`, the S3 step b offline note on branch `managed-s3b`, the S4a offline note on branch `managed-s4a`, its fix 1 on `managed-s4a-fix1`, the S4b offline note on branch `managed-s4b`, its fix 1 on `managed-s4b-fix1`, and the adaptive fault poll interval on branch `fault-poll-adaptive`) below. The previous handoff, with the full dated history
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
@@ -530,6 +530,69 @@ passed; run dirs in `nvdriver-work/runs/`):**
   ranges through the SM or the CPU, so the CE fault path stays unexercised (U8 open).
 - Defaults since 2026-12-09 (branch `night5-int`): `uvm_managed=2`, `uvm_r620_faults=3`. `uvm_managed=1` or
   `uvm_r620_faults=0` restore the S1 behaviour.
+
+**Adaptive fault poll interval, fix A for the slow first touch of run 057 (branch `fault-poll-adaptive` from
+`night5-int` d5b1e2ec; offline only, nothing of it has run on hardware; no new module parameter):**
+- Why (analysis of run 057, `[R]`): `managed_gpu_touch` was 3.9-4.0 GB/s because the R620 replayable fault poller
+  (`nv_rs_uvm_r620_fault_work`, kernel-open/nvidia/uvm_node.c) requeued itself with `schedule_delayed_work(..., 1)`
+  after any pass that fetched nothing, about 1.95 ms at HZ=1000. A GPU first touch is a sequential fault front: 2-4
+  blocks per pass, an empty pass, then that sleep while the GPU stalls on its unserviced faults: 97% of the touch time.
+  The service itself is about 100 us per cycle (invalidate about 6 us, the replay waited). Stock wakes its bottom half
+  from the replayable-fault interrupt within microseconds (`schedule_replayable_faults_handler`,
+  kernel-open/nvidia-uvm/uvm_gpu_isr.c:86-120, 620.73.04) and re-arms with a pending re-check so GET != PUT is never
+  lost (`uvm_parent_gpu_replayable_faults_isr_unlock`, uvm_gpu_isr.c:750-815; `uvm_parent_gpu_replayable_faults_pending`,
+  uvm_gpu_replayable_faults.c:312-334). Interrupt delivery stays out of scope: it is plan stage S7 and needs REA.
+- The change, a bounded and documented deviation from stock that approximates the interrupt's latency
+  (`nv_rs_core::uvm::r620_poll`, pure, unit-tested in `r620_poll_tests.rs`): after a pass that fetched entries (either
+  buffer) the work runs again at once, as before; after an empty pass less than 2 ms (`ACTIVE_WINDOW_NS`) after the
+  last pass that fetched any, the work item sleeps `usleep_range(20, 30)` with the service mutex dropped and requeues
+  itself with no delay; otherwise one jiffy, as before, so an idle registration costs what it did. At most 128 short
+  re-polls in a row (`MAX_SHORT_STREAK`), whatever the clock says. The pass times come from the precise clock
+  (`ktime_get_raw_ns`). `nv_rs_uvm_r620_fault_service` answers `NextPoll::encode` (0 a jiffy, 1 at once,
+  0x80000000 | us a short sleep; 0 and 1 keep their old meaning).
+- Why a sleep in the work item and not an hrtimer or a kthread: an hrtimer callback cannot take the service mutex, so
+  it could only queue the work, adding a second object whose re-arm races `poll_stop`; a kthread adds a creation
+  failure under the RM API node lock and a task to stop at module unload. With the sleep in the work item,
+  `nv_rs_uvm_r620_fault_poll_stop` (`cancel_delayed_work_sync`, never called with the service mutex held) is still the
+  whole teardown: it waits for a running pass and its sleep (30 us at most more), the work requeues itself only while
+  active, and there is no new object to free, so nothing changes at module unload (`nv_rs_uvm_node_exit` stops the
+  poller first, as before). Lock order unchanged: rmapi -> mmap_lock -> uvm -> r620 fault service -> managed_sem ->
+  block -> pt_lock -> kchan -> ctx->lock; the sleep holds none of them.
+- Instrumentation, one line per registration, not rate-limited (unlike the pass, cancel and serviced notes), printed
+  right after the S3b `serviced since the registration` line at the GPU's last UVM release (and at a session's end):
+  `R620 faults: poll intervals since the registration (empty passes, short re-polls | jiffy sleeps << 32, passes that
+  found entries after a short re-poll | after a jiffy sleep << 32, longest wait before those in us | total wait before
+  those after a short re-poll in us << 32) <a> <b> <c> <d>` (hex, each 32-bit half saturating). "Wait" is from the end
+  of the pass that chose the sleep to the start of the pass that then found entries (GET != PUT in either buffer).
+- Offline evidence: `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`, `cargo test --workspace`
+  (6 new tests: at once after a fetch; the window's edges, no activity and a clock going back; encode/decode; a fault
+  front then idle; the streak bound; the summary's packing), the 10-30 us and window bounds as compile-time asserts; `make -j8 modules`
+  (check_kernel_module passed, largest stack 984); `make check`; the QEMU EDU guest with and without `--iommu`: its
+  poller start/stop test now runs the work item through at once, short and jiffy in turn (stub), requires at least 6
+  passes in 30 ms (two rounds, so the short sleep requeues) and none after the synchronous stop, 3 x 3 cycles PASS.
+- What hardware must show (`[R]`, RTX 4090, same harness and TESTS as 056c/057, defaults `uvm_managed=2
+  uvm_r620_faults=3`, health checks of AGENTS.md section 2 first, every `/dev/nvidia*` command with its own timeout):
+  1. api_bench `API_BENCH_ONLY=managed`: `managed_gpu_touch` >= 15 GB/s (057: 3.9-4.0; plan 15-23);
+     `managed_gpu_retouch` unchanged (22-26 GB/s, no faults); `managed_cpu_touch` unchanged (>= 350, 057 416-424);
+     `managed_alloc_256m` unchanged (about 70 us); `managed_alloc_1g` and the 8 GiB case as 057.
+  2. Klog of each registration that ran a GPU first touch: c's low half (found after a short re-poll) > 0 and well
+     above its high half (found after a jiffy, about one per fault front that started from idle); the mean short
+     latency, d's high half / c's low half, about 20-80 us; d's low half (longest wait) at most about 2500 us (a jiffy
+     plus scheduling: the first fault after idle still waits for a jiffy); a = b's low half + b's high half (every
+     empty pass chose exactly one sleep).
+  3. Idle cost flat: a CUDA process holding a registration and sleeping 10 s (a new small case, or `sleep` inside a
+     managed_faults run) adds about 1000 jiffy sleeps per second and no short re-polls after the first 2 ms; `pidstat
+     -t` / `top` show the kworker at the 057 level (well under 1% of a CPU); `/proc/interrupts` LOC and the GPU's
+     vectors grow at the 057 idle rate (the poller uses no interrupt; compare a 10 s idle sample before and after).
+  4. Everything else as 057: managed_vma 7/7, managed_faults 9/9, exit_mid_fault 20/20 with no RC, illegal kernels rc
+     700 with the `cancelled by VA` line, torch, ctx_churn, replay_live, 0 Xid, 0 IO_PAGE_FAULT, MemFree back.
+- Stop signals: `managed_gpu_touch` still under about 8 GB/s (if c's low half is 0, the short path is not taken; if
+  the high half dominates, the fronts' gaps exceed the 2 ms window: record the line, do not widen the window on
+  hardware); a != b's halves summed; d's low half above 5000 us (the work item starved); short re-polls in an idle
+  registration beyond about 128 per burst of faults, or the kworker using a visible share of a CPU at idle; a missing
+  `poll intervals` line after a `serviced since the registration` line; an unload or a last release that hangs or
+  takes over a second; any `BUG: sleeping function called from invalid context`, soft lockup, hung task, RCU stall or
+  other kernel warning; `retouch` or `cpu_touch` lower than 057 by more than noise; every S4b and S3b stop signal.
 
 **S2 hardware results (`[R]`, RTX 4090, `night3-int` c09bdf5c = S2 A-C + the new defaults; `PANIC_ON_OOPS=0`; both
 runs `CYCLE_DONE clean`, stock reloaded and its tests passed):**
@@ -1116,7 +1179,8 @@ fault buffer, poll it, cancel-only` (kernel, C, guest). Stock citations are to o
   managed access never faults.
 - The poller: `nv_rs_uvm_r620_fault_work` (uvm_node.c), a delayed work for the registration's whole life, started
   after REGISTER and stopped (`cancel_delayed_work_sync`) before UNREGISTER, requeued at once while a pass fetched
-  entries, else after one jiffy. Stock runs its bottom half when the interrupt's top half finds faults pending
+  entries, else after one jiffy (since branch `fault-poll-adaptive`: a 20-30 us re-poll within 2 ms of the last pass
+  that fetched entries, see "Adaptive fault poll interval" above). Stock runs its bottom half when the interrupt's top half finds faults pending
   (uvm_gpu_isr.c:86-120); this driver owns no interrupt for the buffer (U11). The pass holds
   `nv_rs_uvm_r620_fault_mutex` (stock's replayable `service_lock`) and takes only the UVM channel's producer per push
   and per poll (`ga10x_uvmch::push_live`: the channel found under the producer, the build's token, `wait_live`). It
