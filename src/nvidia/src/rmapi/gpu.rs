@@ -5220,21 +5220,78 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             s.refcount = s.refcount.saturating_add(1);
         }
     }
-    /// Releases `mem`'s backing once no object or export names it any more, except a GPU's RUSD buffer
-    /// (`rusd::Table::is_buffer`), which only [`crate::rmapi::node`]'s `rusd_release` frees.
-    pub fn release_unreferenced(&mut self, mem: &memory::Object, os: &mut dyn OsMemory) {
-        if let Backing::System { pages, .. } = mem.backing {
-            if self.rusd.is_buffer(mem.gpu, pages) {
+    /// Submits async scrub (for video backings), frees any scatter chain, and releases OS
+    /// resources once no live memory handle or export pin still references `(gpu, backing)`.
+    ///
+    /// A GPU's RUSD system buffer (`rusd::Table::is_buffer`) is skipped because only
+    /// [`crate::rmapi::node`]'s `rusd_release` may free it.
+    #[inline(never)]
+    pub fn release_backing_if_unreferenced(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu: u32,
+        size: u64,
+        backing: Backing,
+    ) {
+        if matches!(
+            backing,
+            Backing::Virtual { .. } | Backing::QuarantinedVirtual { .. } | Backing::Register { .. }
+        ) {
+            return;
+        }
+        if let Backing::System { pages, .. } = backing {
+            if self.rusd.is_buffer(gpu, pages) {
                 return;
             }
         }
-        if !self.memory.has_backing_ref(mem.gpu, mem.backing) {
-            self.memory.release_video_scatter(mem.backing);
-            memory::release(mem, os);
+        if self.memory.has_backing_ref(gpu, backing) {
+            return;
         }
+        if let Backing::Video {
+            offset,
+            bytes,
+            scatter_id,
+            ..
+        } = backing
+        {
+            let _ = self
+                .memory
+                .visit_video_extents(offset, bytes, scatter_id, |ext| {
+                    let len = ext.last.saturating_sub(ext.base).saturating_add(1);
+                    engine.async_scrub_video_memory(gpu, ext.base, len);
+                    Ok(())
+                });
+        }
+        self.memory.release_video_scatter(backing);
+        let tmp = memory::Object {
+            client: 0,
+            handle: 0,
+            gpu,
+            size,
+            backing,
+            p2p: 0,
+            duped: false,
+        };
+        memory::release(&tmp, os);
     }
 
-    pub fn release_semsurf_ref(&mut self, id: u32, os: &mut dyn OsMemory) {
+    /// Drops one export pin for `(gpu, backing)` and releases the backing if no live memory
+    /// handle or remaining export pin still references it.
+    #[inline(never)]
+    pub fn unpin_and_release_backing(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu: u32,
+        size: u64,
+        backing: Backing,
+    ) {
+        self.memory.unpin_export(gpu, backing);
+        self.release_backing_if_unreferenced(os, engine, gpu, size, backing);
+    }
+
+    pub fn release_semsurf_ref(&mut self, id: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
         if id == 0 {
             return;
         }
@@ -5259,7 +5316,13 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             }
             for pin_handle in [0x8000_0000 | id, 0x9000_0000 | id] {
                 if let Some(mem) = self.memory.remove(0, pin_handle) {
-                    self.release_unreferenced(&mem, os);
+                    self.release_backing_if_unreferenced(
+                        os,
+                        engine,
+                        mem.gpu,
+                        mem.size,
+                        mem.backing,
+                    );
                 }
             }
         }
@@ -8753,51 +8816,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     #[inline(never)]
-    fn async_scrub_video_backing(&mut self, gpu: u32, backing: Backing) {
-        if let Backing::Video {
-            offset,
-            bytes,
-            scatter_id,
-            ..
-        } = backing
-        {
-            let engine = &mut *self.engine;
-            let _ = self
-                .classes
-                .memory
-                .visit_video_extents(offset, bytes, scatter_id, |ext| {
-                    let len = ext.last.saturating_sub(ext.base).saturating_add(1);
-                    engine.async_scrub_video_memory(gpu, ext.base, len);
-                    Ok(())
-                });
-        }
-    }
-
-    #[inline(never)]
-    fn unpin_and_release_backing(&mut self, gpu: u32, size: u64, backing: Backing) {
-        self.classes.memory.unpin_export(gpu, backing);
-        // a GPU's RUSD buffer is only freed by `rusd_release`
-        if matches!(backing, Backing::System { pages, .. } if self.classes.rusd.is_buffer(gpu, pages))
-        {
-            return;
-        }
-        if !self.classes.memory.has_backing_ref(gpu, backing) {
-            self.async_scrub_video_backing(gpu, backing);
-            self.classes.memory.release_video_scatter(backing);
-            let tmp = memory::Object {
-                client: 0,
-                handle: 0,
-                gpu,
-                size,
-                backing,
-                p2p: 0,
-                duped: false,
-            };
-            memory::release(&tmp, self.os);
-        }
-    }
-
-    #[inline(never)]
     fn unmap_range_for_space(
         &mut self,
         gpu_id: u32,
@@ -8871,7 +8889,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     fn retire_pending_unmap_cleanup_at(&mut self, idx: usize, rec: DmaMapRecord) {
         self.classes.dma_maps.clear_slot(idx);
         if let Some(backing) = rec.phys_backing {
-            self.unpin_and_release_backing(rec.phys_gpu, rec.phys_size, backing);
+            self.classes.unpin_and_release_backing(
+                self.os,
+                self.engine,
+                rec.phys_gpu,
+                rec.phys_size,
+                backing,
+            );
         }
     }
 
@@ -9204,7 +9228,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             is_notifier: false,
         });
         if st != status::OK && semsurf_id != 0 {
-            self.classes.release_semsurf_ref(semsurf_id, self.os);
+            self.classes
+                .release_semsurf_ref(semsurf_id, self.os, self.engine);
         }
         st
     }
@@ -10002,7 +10027,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if can_release {
                     self.classes.dma_maps[idx] = None;
                     if let Some(b) = rec.phys_backing {
-                        self.unpin_and_release_backing(rec.phys_gpu, rec.phys_size, b);
+                        self.classes.unpin_and_release_backing(
+                            self.os,
+                            self.engine,
+                            rec.phys_gpu,
+                            rec.phys_size,
+                            b,
+                        );
                     }
                 } else {
                     let (next_client, next_dma) = if restore_sparse {
@@ -10134,31 +10165,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     let _ = self.classes.memory.insert(orphan);
                 }
             }
-            let needs_release = !matches!(
+            self.classes.release_backing_if_unreferenced(
+                self.os,
+                self.engine,
+                memory.gpu,
+                memory.size,
                 memory.backing,
-                Backing::Video { scatter_id: 0, .. }
-                    | Backing::Virtual { .. }
-                    | Backing::QuarantinedVirtual { .. }
-                    | Backing::Register { .. }
-            ) && !matches!(memory.backing, Backing::System { pages, .. }
-                    if self.classes.rusd.is_buffer(memory.gpu, pages));
-            if needs_release
-                && !self
-                    .classes
-                    .memory
-                    .has_backing_ref(memory.gpu, memory.backing)
-            {
-                self.async_scrub_video_backing(memory.gpu, memory.backing);
-                self.classes.memory.release_video_scatter(memory.backing);
-                memory::release(&memory, self.os);
-            } else if matches!(memory.backing, Backing::Video { .. })
-                && !self
-                    .classes
-                    .memory
-                    .has_backing_ref(memory.gpu, memory.backing)
-            {
-                self.async_scrub_video_backing(memory.gpu, memory.backing);
-            }
+            );
         }
         if object.client == object.handle {
             self.classes.remove_client(object.client);
@@ -10177,7 +10190,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 self.os
                     .cancel_kernel_event(entry.gpu_id, object.client, object.handle);
             }
-            self.classes.release_semsurf_ref(entry.instance, self.os);
+            self.classes
+                .release_semsurf_ref(entry.instance, self.os, self.engine);
         }
         if entry.kind == Kind::VaSpace {
             self.classes
