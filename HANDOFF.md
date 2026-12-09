@@ -510,6 +510,27 @@ Stock citations are to open-gpu-kernel-modules 620.73.04 `kernel-open/nvidia-uvm
     MemFree not returning after the process exits (a leaked chunk); every S4a and S3b stop signal.
   - With the defaults (`uvm_managed=1`, `uvm_r620_faults=0`): the S1/S2 numbers and klog, unchanged.
 
+**S4a/S4b hardware results (`[R]`, RTX 4090, kernel 7.3.6; every run `CYCLE_DONE clean`, stock reloaded and its tests
+passed; run dirs in `nvdriver-work/runs/`):**
+- 054 (`managed-s4a-fix1` 105306cd, `uvm_r620_faults=3`): the non-replayable shadow buffer registers (545 pages); RUNLIST and
+  CHRAM PRI bases non-zero for GR and every copy runlist (only NVJPEG2 zero, U8 answered); managed numbers unchanged
+  (alloc_256m 11.3 ms); illegal kernels cancelled by VA, RC on their channel only.
+- 055 (same, `uvm_r620_test_revoke=1`): 384 faults serviced into their managed blocks (all GPC/SM clients), 28 revokes
+  with 0 not invalidated, data verified; 8x kill -9 and 4x cuCtxDestroy with faults pending: no wedge, next context
+  correct. One UVM-channel self-test ENOMEM (order-9) under host memory pressure: channel Off for that registration,
+  rebuilt at the next (the designed fallback; S4b fix 1 keeps such a process eager).
+- 056c and 057 (`managed-s4b-fix1` 2ffa1c21, `uvm_managed=2 uvm_r620_faults=3`): every TESTS step passed both times.
+  `managed_alloc_256m` 68.6 / 69.3 / 72.9 us (S1 11.3 ms, stock about 25 us), `managed_alloc_1g` 205-214 us, an 8 GiB
+  `cuMemAllocManaged` in 1.46 ms with CPU ends and four GPU windows verified and an untouched word 0; `managed_gpu_touch`
+  3.9-4.0 GB/s (first touch: one replayable fault per 2 MiB block; the plan expected 15-23), retouch 22-26 GB/s,
+  cpu_touch 416-424 GB/s; 2145 faults serviced, 0 failed populations, 0 mode-1 fallbacks, 0 Xid, 0 IO_PAGE_FAULT; RC
+  and cancel only for the two illegal kernels; managed_vma 7/7, managed_faults 9/9 (copy, memset, DtoD into revoked or
+  lazy memory included), teardown cases, exit_mid_fault 20/20, torch 180/189 TFLOPS, ctx_churn 90 ms/round; host memory
+  back after the run. No `non-replayable (1 serviced` line in any run: libcuda's copies and memsets reached the
+  ranges through the SM or the CPU, so the CE fault path stays unexercised (U8 open).
+- Defaults since 2026-12-09 (branch `night5-int`): `uvm_managed=2`, `uvm_r620_faults=3`. `uvm_managed=1` or
+  `uvm_r620_faults=0` restore the S1 behaviour.
+
 **S2 hardware results (`[R]`, RTX 4090, `night3-int` c09bdf5c = S2 A-C + the new defaults; `PANIC_ON_OOPS=0`; both
 runs `CYCLE_DONE clean`, stock reloaded and its tests passed):**
 - 046 (`uvm_r620_kchan=1`): all 27 tests and 6 stock tests pass, 0 RC, 0 Xid, 0 IO_PAGE_FAULT, 0 stop-signal lines.

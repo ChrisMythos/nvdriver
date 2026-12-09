@@ -86,11 +86,11 @@ void nv_rs_rmapi_node_unlock(void);
  * without the bound; a block gets zeroed chunks on its first CPU fault, GPU fault (the R620 fault servicer) or migrate,
  * and is mapped in a GPU page tree only on that GPU's own fault, UVM_MIGRATE or SET_ACCESSED_BY. A mmap of a process
  * one of whose GPUs does not service faults (fault buffer or UVM kernel channel not Ready) runs as mode 1 (noted,
- * counted). */
-static unsigned int uvm_managed = 1;
+ * counted). Default 2 since 2026-12-09 (RTX 4090 runs 056c and 057); 1 keeps the S1 eager path. */
+static unsigned int uvm_managed = 2;
 module_param(uvm_managed, uint, 0444);
 MODULE_PARM_DESC(uvm_managed,
-                 "Managed memory mode: 0 eager 4 KiB, 1 block chunks + CPU fault insert (R620; default), 2 lazy (needs uvm_r620_faults=3)");
+                 "Managed memory mode: 0 eager 4 KiB, 1 block chunks + CPU fault insert (R620), 2 lazy (needs uvm_r620_faults=3; default)");
 /* uvm_managed=1: write a 2 MiB sysmem PTE for a full block whose chunk is 2 MiB contiguous and aligned (1, default) or
  * 4 KiB PTEs only (0, the fallback if 2 MiB SYS_COH PTEs misbehave on the GPU). */
 static unsigned int uvm_managed_sys2m = 1;
@@ -147,11 +147,12 @@ u32 nv_rs_uvm_r620_kchan_hang(void)
  * same way, the faulted channel cleared through its CHRAM register and the runlist doorbell; CPU faults of managed
  * ranges take nv_rs_uvm_managed_sem and the block mutex instead of nv_rs_uvm_lock. 3 needs uvm_managed 1 or 2 and
  * uvm_r620_kchan=2, else it runs as 2 (noted once); with uvm_managed=2 (stage S4b) it also gives a lazy block its
- * zeroed backing on a GPU's first touch. Any other value counts as 0. */
-static unsigned int uvm_r620_faults;
+ * zeroed backing on a GPU's first touch. Any other value counts as 0. Default 3 since 2026-12-09, with uvm_managed=2
+ * (RTX 4090 runs 054, 055, 056c, 057). */
+static unsigned int uvm_r620_faults = 3;
 module_param(uvm_r620_faults, uint, 0444);
 MODULE_PARM_DESC(uvm_r620_faults,
-                 "R620 fault buffers: 0 never (default), 1 probe, 2 register + cancel-only, 3 service managed faults");
+                 "R620 fault buffers: 0 never, 1 probe, 2 register + cancel-only, 3 service managed faults (default)");
 
 u32 nv_rs_uvm_r620_faults(void);
 u32 nv_rs_uvm_r620_faults(void)
