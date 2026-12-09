@@ -8,8 +8,9 @@ import re
 RMAPI_USER_CHECKS = 458
 
 # Assertions of tests/vm/uvm_managed_test.c, by uvm_managed mode (mode 1 adds the mremap and fork cases, mode 2, the
-# lazy managed plan stage S4b, the 1 GiB / 8 GiB ranges and the per-block population; every mode checks the bound).
-UVM_MANAGED_CHECKS = {0: 139, 1: 146, 2: 262}
+# lazy managed plan stage S4b, the 1 GiB / 8 GiB ranges and the per-block population; mode 3 adds stage S5
+# UVM_SET_PREFERRED_LOCATION + UVM_MIGRATE(CPU) MAKE_RESIDENT_AND_MAP zero-fault verification).
+UVM_MANAGED_CHECKS = {0: 139, 1: 146, 2: 262, 3: 269}
 
 
 # Kernel reports of an object-lifetime or context bug. Linux reports a refcount underflow as a
@@ -30,15 +31,14 @@ def _exact_int(record, field, expected):
     return type(value) is int and value == expected
 
 
-# The module loads of tools/vm/build_initramfs.sh: their IRQ modes, in order. The third load (uvm_managed=2, managed plan
-# S4b) runs the UVM test only; its edu adapter result is checked as the others are.
-LOAD_IRQ_MODES = (2, 4, 4)
+# The module loads of tools/vm/build_initramfs.sh: their IRQ modes, in order (uvm_managed=0, 1, 2 LAZY, 3 VRAM).
+LOAD_IRQ_MODES = (2, 4, 4, 4)
 
 
 def validate_guest_results(results, serial, iommu):
     errors = []
     if not isinstance(results, (list, tuple)) or len(results) != len(LOAD_IRQ_MODES):
-        return ["expected one MSI and two INTx results"]
+        return ["expected one MSI and three INTx results"]
     if not all(isinstance(result, dict) for result in results):
         return ["expected every guest result to be a JSON object"]
     if not all(_exact_int(result, "irq_mode", mode) for result, mode in zip(results, LOAD_IRQ_MODES)):
@@ -105,11 +105,11 @@ def validate_guest_results(results, serial, iommu):
             errors.append("missing/incomplete RM API userspace checks")
     if "NV_RS_VM_RMAPI_FAIL" in serial:
         errors.append("RM API userspace test failed")
-    # UVM managed mappings from guest userspace: uvm_managed=0 with the first load, 1 with the second, 2 with the third.
+    # UVM managed mappings from guest userspace: uvm_managed=0 with load 1, 1 with load 2, 2 with load 3, 3 with load 4.
     uvm = re.findall(r"NV_RS_VM_UVM_PASS (\{[^\n]*\})", serial)
-    if len(uvm) != 3:
-        errors.append("expected three UVM managed-memory userspace results")
-    for text, mode in zip(uvm, (0, 1, 2)):
+    if len(uvm) != 4:
+        errors.append("expected four UVM managed-memory userspace results")
+    for text, mode in zip(uvm, (0, 1, 2, 3)):
         try:
             record = json.loads(text)
         except ValueError:
@@ -126,7 +126,12 @@ def validate_guest_results(results, serial, iommu):
     # Managed plan S7: fault IRQ raw spinlock + dedicated nr_work start/kick/disarm/stop guest check.
     if "NV_RS_VM_R620_IRQ_FAIL" in serial:
         errors.append("R620 fault IRQ / nr_work guest test failed")
-    for mode in (2, 4, "LAZY"):
+    # Managed plan S5: VramPool spinlock + dedicated refill work + uvm_r620_vram_cap_mb guest check.
+    if "NV_RS_VM_S5_FAIL" in serial:
+        errors.append("R620 S5 VRAM pool / refill work guest test failed")
+    if "NV_RS_VM_S5_PASS" not in serial:
+        errors.append("missing R620 S5 VRAM pool / refill work guest pass marker")
+    for mode in (2, 4, "LAZY", "VRAM"):
         if f"NV_RS_VM_CLEAN_UNLOAD_{mode}" not in serial:
             errors.append(f"missing clean unload for load {mode}")
     if "NV_RS_VM_FAIL" in serial or "Kernel panic" in serial:

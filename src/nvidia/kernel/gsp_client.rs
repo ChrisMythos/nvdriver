@@ -701,6 +701,10 @@ pub(crate) fn r620_unpublish() -> *mut Ga10xGpu {
             // the UVM kernel channel stops taking pushes (managed plan S2): nothing reaches the BAR1 mapping or its
             // doorbell after this; its client goes with the worker's stop, its pages after GSP-RM's unload
             crate::ga10x_uvmch::session_end(g);
+            // managed plan S5: disarm refill, mark VRAM-resident blocks lost & zap per-file CPU mappings under
+            // ManagedWrite, drain UvmPmmPool & pending queues, and drop RM Table uvm_chunks before teardown sweep
+            // and BAR1 unmap
+            crate::uvm_node::r620_s5_session_stop(gpu_id);
             r620_teardown_sweep(g);
         }
         // the core's scrub-on-free list ends with the session (scrub plan S12); unarmed (`r620_scrub_ce` 0 or 1) it
@@ -719,6 +723,9 @@ pub(crate) fn r620_unpublish() -> *mut Ga10xGpu {
         R620.state.store(FREE, Ordering::Release);
     }
     unsafe { nv_rs_rmapi_node_unlock() };
+    // Managed plan S5 (`lock_order::uvm_s5_refill_stop`): cancel_work_sync on the refill work item strictly
+    // outside RmapiNode & VramPool, before caller (`ga10x::end_r620`) unmaps BAR1.
+    crate::uvm_node::r620_s5_refill_stop_unlocked();
     p
 }
 

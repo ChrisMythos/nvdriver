@@ -46,6 +46,10 @@ unsafe extern "C" {
     fn nv_rs_uvm_kvfree(ptr: *mut c_void);
     fn nv_rs_uvm_page_nid(cpu_ptr: *mut c_void) -> i32;
     fn nv_rs_uvm_nr_node_ids() -> u32;
+    fn nv_rs_uvm_vma_mapping(vma: *mut c_void) -> *mut c_void;
+    fn nv_rs_uvm_vram_pool_lock_acquire();
+    fn nv_rs_uvm_vram_pool_lock_release();
+    fn nv_rs_uvm_r620_vram_refill_stop();
     fn nv_rs_rmapi_os_pages_dma(gpu_id: u32, token: u64, first: u64, count: u32, dma_out: *mut u64)
         -> u32;
 }
@@ -152,7 +156,8 @@ fn tree_service(_gpu_id: u32) -> nv_rs_core::uvm::managed::TreeService {
 /// `nv_rs_uvm_lock` (no page tree comes or goes meanwhile) and nothing of `managed_sem`.
 fn lazy_mmap(owner: usize) -> bool {
     use nv_rs_core::uvm::managed as mm;
-    if uvm_managed::mode() != 2 || !uvm_managed::eligible(owner) {
+    let m = uvm_managed::mode();
+    if (m != 2 && m != 3) || !uvm_managed::eligible(owner) {
         return false;
     }
     let mut gpus = [0u32; 32];
@@ -164,7 +169,7 @@ fn lazy_mmap(owner: usize) -> bool {
         return false;
     }
     let gpus = &gpus[..n];
-    match mm::lazy_choice(2, gpus.iter().map(|&g| tree_service(g))) {
+    match mm::lazy_choice(m, gpus.iter().map(|&g| tree_service(g))) {
         Ok(lazy) => lazy,
         Err(why) => {
             let gpu = gpus
@@ -271,6 +276,8 @@ struct SysmemPageTree {
     token: u64,
     owner: usize,
     gpu_id: u32,
+    /// UVM `ProcessorId::Gpu(u8)` minor index for this tree (managed plan S5 policy & residency).
+    gpu_minor: u8,
     dev: *mut c_void,
     root_phys: u64,
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
@@ -287,6 +294,7 @@ impl SysmemPageTree {
             token: 0,
             owner: 0,
             gpu_id: 0,
+            gpu_minor: 0,
             dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
@@ -329,7 +337,7 @@ impl SysmemPageTree {
         Some(idx)
     }
 
-    fn init(&mut self, token: u64, gpu_id: u32) -> bool {
+    fn init(&mut self, token: u64, gpu_id: u32, gpu_minor: u8) -> bool {
         if self.active && self.token == token {
             return true;
         }
@@ -338,6 +346,7 @@ impl SysmemPageTree {
             self.token = token;
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
             self.gpu_id = gpu_id;
+            self.gpu_minor = gpu_minor;
             self.root_phys = self.pages.as_slice()[root].phys;
             self.active = true;
             true
@@ -365,6 +374,7 @@ impl SysmemPageTree {
         }
         self.token = 0;
         self.gpu_id = 0;
+        self.gpu_minor = 0;
         self.root_phys = 0;
         self.active = false;
         self.detached = false;
@@ -851,6 +861,26 @@ impl Drop for BlockGuard {
     }
 }
 
+/// Strict leaf spinlock guard (`nv_rs_uvm_vram_pool_lock`, `lock_order::Lock::VramPool`, rank 10)
+/// protecting `UvmPmmPool` and the pending VRAM chunk release/quarantine queue (managed plan S5).
+/// Process/WQ context only (NEVER hardirq, NEVER taken under `PtGuard`, NEVER held across RM API calls).
+pub(crate) struct VramPoolGuard {
+    _held: (),
+}
+
+impl VramPoolGuard {
+    pub(crate) fn lock() -> Self {
+        unsafe { nv_rs_uvm_vram_pool_lock_acquire() };
+        Self { _held: () }
+    }
+}
+
+impl Drop for VramPoolGuard {
+    fn drop(&mut self) {
+        unsafe { nv_rs_uvm_vram_pool_lock_release() };
+    }
+}
+
 fn find_tree_mut(g: &mut PtGuard, token: u64) -> Option<&mut SysmemPageTree> {
     trees(g).iter_mut().find(|t| t.active && t.token == token)
 }
@@ -946,7 +976,13 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
 
 /// The tree `token` (made when there is none), its index in [`PAGE_TREES`]. The caller holds `managed_sem` for writing
 /// (`_w`: trees are created only under it) and the page-tree lock (`g`).
-fn alloc_tree(_w: &ManagedWrite, g: &mut PtGuard, token: u64, gpu_id: u32) -> Option<usize> {
+fn alloc_tree(
+    _w: &ManagedWrite,
+    g: &mut PtGuard,
+    token: u64,
+    gpu_id: u32,
+    gpu_minor: u8,
+) -> Option<usize> {
     let trees = trees(g);
     if let Some(pos) = trees.iter().position(|t| t.active && t.token == token) {
         return Some(pos);
@@ -957,7 +993,7 @@ fn alloc_tree(_w: &ManagedWrite, g: &mut PtGuard, token: u64, gpu_id: u32) -> Op
         trees.push(SysmemPageTree::new())?
     };
     let slice = trees.as_mut_slice();
-    if slice[pos].init(token, gpu_id) {
+    if slice[pos].init(token, gpu_id, gpu_minor) {
         Some(pos)
     } else {
         None
@@ -1144,6 +1180,8 @@ impl SemaphorePoolTable {
 static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
 static mut CURRENT_MMAP_VMA: *mut c_void = ptr::null_mut();
 static mut CURRENT_UVM_FILE: usize = 0;
+/// Whether `nv_rs_uvm_ioctl` holds `mmap_read_lock(current->mm)` for this call (S5 `UVM_MIGRATE` to CPU).
+static mut CURRENT_MMAP_LOCKED: bool = false;
 
 /// `UVM_QUERY_RESIDENCY`'s `pageAddresses` and `pageStatus` arrays as `uvm_node.c` copied
 /// them in before it took the locks (`struct nv_rs_uvm_residency_samples`): a fault on user
@@ -1356,7 +1394,7 @@ fn managed_map_gpu(
                     // stage S4b: a lazy block that could not be populated ends the call; what was mapped before
                     // it is invalidated first (stock's make_resident fails after earlier blocks were mapped and
                     // their tracker waited). `uvm_managed` 1 returns as before.
-                    if uvm_managed::mode() == 2 {
+                    if uvm_managed::mode() >= 2 {
                         flush_tree_tlb_blocking(gpu_id, root, PteUpdate::Upgrade);
                     }
                     return Ok(st);
@@ -1453,9 +1491,12 @@ impl Backend for KernelUvmBackend {
     fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
         // its last release destroys the UVM kernel channel (stock's last `uvm_gpu_release`, `deinit_gpu`)
         #[cfg(not(nv_rs_edu_guest))]
-        if crate::ga10x_uvmch::mode() != 0 {
-            if let Some(gpu_id) = unsafe { rmapi_node::gpu_id_of_minor(_gpu) } {
-                let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        if let Some(gpu_id) = unsafe { rmapi_node::gpu_id_of_minor(_gpu) } {
+            let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+            if uvm_managed::mode() == 3 {
+                uvm_managed::evict_owner_gpu_to_cpu(owner, gpu_id, _gpu);
+            }
+            if crate::ga10x_uvmch::mode() != 0 {
                 crate::ga10x_uvmch::gpu_released(gpu_id, owner);
             }
         }
@@ -1471,14 +1512,14 @@ impl Backend for KernelUvmBackend {
         let gpu_id = unsafe { rmapi_node::gpu_id_of_minor(gpu) }.unwrap_or(0);
         // stage S4b: whether this GPU services faults on lazy blocks, asked before `managed_sem` (the fault service
         // mutex and the UVM channel's producer come first in the order); only `uvm_managed=2` asks
-        let readiness =
-            (uvm_managed::mode() == 2).then(|| nv_rs_core::uvm::managed::tree_ready(tree_service(gpu_id)));
+        let readiness = (uvm_managed::mode() == 2 || uvm_managed::mode() == 3)
+            .then(|| nv_rs_core::uvm::managed::tree_ready(tree_service(gpu_id)));
         let ready = matches!(readiness, Some(Ok(())));
         // a page tree is created under `managed_sem` for writing (managed plan S4a), its pages under the page-tree lock
         let mut w = ManagedWrite::lock();
         let Some((ti, owner)) = ({
             let mut g = PtGuard::lock();
-            alloc_tree(&w, &mut g, token, gpu_id).map(|ti| (ti, trees(&mut g).as_slice()[ti].owner))
+            alloc_tree(&w, &mut g, token, gpu_id, gpu).map(|ti| (ti, trees(&mut g).as_slice()[ti].owner))
         }) else {
             return Ok(Err(status::NO_MEMORY));
         };
@@ -2034,7 +2075,8 @@ impl Backend for KernelUvmBackend {
         // uvm_managed=1 on the R620 GPU: blocks, chunk DMA mappings, block PTEs, CPU pages on fault, the 256 MiB bound
         // (allocation is eager); uvm_managed=2 lazily (stage S4b): the block table only
         if uvm_managed::eligible(owner) {
-            return Ok(uvm_managed::map_range(&mut w, owner, base, length, lazy));
+            let mapping = unsafe { nv_rs_uvm_vma_mapping(vma) };
+            return Ok(uvm_managed::map_range(&mut w, owner, mapping, base, length, lazy));
         }
         let table = ranges_mut(&mut w);
         let slot_idx = if let Some(idx) = table.iter().position(|e| !e.active && !e.retired) {
@@ -2206,19 +2248,26 @@ impl Backend for KernelUvmBackend {
         managed_map_gpu(gpu_va_space, base, length, nv_rs_core::uvm::managed::Need::AccessedBy)
     }
 
-    /// UVM_MIGRATE to the CPU (stage S4b): the owner's lazy ranges in `[base, base + length)` get their blocks' backing
-    /// (`uvm_managed::populate_cpu`); `uvm_managed` 0 and 1 back every page at mmap and do nothing here.
+    /// UVM_MIGRATE to the CPU (stage S4b / S5): in mode 2 populates lazy blocks on CPU; in mode 3 runs the S5
+    /// CPU migration planner (revoke VID -> CE copy -> map CPU via `MAKE_RESIDENT_AND_MAP` under `mmap_read_lock`).
     fn managed_populate_cpu(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
-        if uvm_managed::mode() != 2 || length == 0 {
+        let m = uvm_managed::mode();
+        if (m != 2 && m != 3) || length == 0 {
             return Ok(status::OK);
         }
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let mmap_locked = unsafe { *ptr::addr_of!(CURRENT_MMAP_LOCKED) };
         let end = base.saturating_add(length);
         let r = ManagedRead::lock();
         for range in ranges(&r).iter() {
             let r_end = range.base + u64::from(range.pages) * PAGE_4K;
             if range.active && range.tracked && range.lazy && range.owner == owner && range.base < end && base < r_end {
-                if let Err(st) = uvm_managed::populate_cpu(range, base, length) {
+                let res = if !range.s5.is_null() {
+                    uvm_managed::migrate_to_cpu(range, base, length, mmap_locked)
+                } else {
+                    uvm_managed::populate_cpu(range, base, length)
+                };
+                if let Err(st) = res {
                     return Ok(st);
                 }
             }
@@ -2357,6 +2406,45 @@ impl Backend for KernelUvmBackend {
         }
         Ok(Some(unsafe { nv_rs_uvm_page_nid(cpu) }))
     }
+
+    /// Stage S5 `UVM_QUERY_RESIDENCY` backend hook (`uvm_va_range.c:941-985`): reports VRAM (`ProcessorId::Gpu`)
+    /// as well as CPU NUMA residency for `uvm_managed=3` ranges, delegating modes 0–2 to `managed_page_cpu_node`.
+    fn managed_page_residency(
+        &mut self,
+        address: u64,
+    ) -> Result<Option<(nv_rs_core::uvm::va_space::ProcessorId, i32)>, Unavailable> {
+        if uvm_managed::mode() != 3 {
+            return Ok(self
+                .managed_page_cpu_node(address)?
+                .map(|node| (nv_rs_core::uvm::va_space::ProcessorId::Cpu, node)));
+        }
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let r = ManagedRead::lock();
+        let table = ranges(&r);
+        if let Some(res) = uvm_managed::page_residency(table, owner, address) {
+            return Ok(res);
+        }
+        drop(r);
+        Ok(self
+            .managed_page_cpu_node(address)?
+            .map(|node| (nv_rs_core::uvm::va_space::ProcessorId::Cpu, node)))
+    }
+
+    /// Stage S5 policy mirror: updates `S5Block::policy` under `ManagedRead -> BlockGuard` whenever a range's
+    /// `ManagedPolicy` changes (`SET_PREFERRED_LOCATION`, `SET_ACCESSED_BY`, `READ_DUPLICATION`).
+    fn managed_policy_changed(
+        &mut self,
+        base: u64,
+        length: u64,
+        policy: &nv_rs_core::uvm::va_space::ManagedPolicy,
+    ) {
+        if uvm_managed::mode() != 3 || length == 0 {
+            return;
+        }
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let r = ManagedRead::lock();
+        uvm_managed::update_policy(&r, owner, base, length, policy);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2369,13 +2457,19 @@ struct ManagedRange {
     base: u64,
     pages: u32,
     cpu_pages: *mut *mut c_void,
-    /// `uvm_managed=1`: backed in blocks (`blocks`, `nblocks`) instead of `cpu_pages`, and following its VMA's
+    /// `uvm_managed=1..3`: backed in blocks (`blocks`, `nblocks`) instead of `cpu_pages`, and following its VMA's
     /// splits (`uvm_managed.rs`). `base` and `pages` stay the extent of the original mmap.
     tracked: bool,
     blocks: *mut uvm_managed::BlockBacking,
     nblocks: u32,
-    /// `uvm_managed=2` (stage S4b): a tracked range whose blocks get their backing on first use, not at mmap.
+    /// `uvm_managed=2..3` (stage S4b / S5): a tracked range whose blocks get their backing on first use, not at mmap.
     lazy: bool,
+    /// Per-file `struct address_space *` (`vma->vm_file->f_mapping`), alive until `nv_rs_uvm_file_release` finishes
+    /// freeing every range of `owner`; used for S5 `PlanStep::UnmapCpu`, `UVM_MIGRATE -> CPU`, and session-stop zap.
+    mapping: *mut c_void,
+    /// Stage S5 (`uvm_managed=3` lazy ranges only): per-block `S5Block` residency + prefetch + policy table.
+    /// Null in modes 0, 1, 2 (zero memory or behavior impact on lower modes).
+    s5: *mut uvm_managed::S5Block,
 }
 
 impl ManagedRange {
@@ -2391,6 +2485,8 @@ impl ManagedRange {
             blocks: ptr::null_mut(),
             nblocks: 0,
             lazy: false,
+            mapping: ptr::null_mut(),
+            s5: ptr::null_mut(),
         }
     }
 }
@@ -3011,6 +3107,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
     mm_same: bool,
     mm_other: *mut UvmFile,
     residency: *const ResidencySamples,
+    mmap_locked: bool,
 ) -> i32 {
     unsafe {
         if !valid(file) || (block.is_null() && length != 0) {
@@ -3030,6 +3127,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         let mut backend = KernelUvmBackend;
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         *ptr::addr_of_mut!(CURRENT_RESIDENCY) = residency;
+        *ptr::addr_of_mut!(CURRENT_MMAP_LOCKED) = mmap_locked;
         let rc = match (&mut *file).ioctl(
             &environment(),
             &mut backend,
@@ -3041,6 +3139,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };
+        *ptr::addr_of_mut!(CURRENT_MMAP_LOCKED) = false;
         *ptr::addr_of_mut!(CURRENT_RESIDENCY) = ptr::null();
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         rc
@@ -3225,17 +3324,31 @@ pub extern "C" fn nv_rs_uvm_r620_resolve_mode() {
     crate::uvm_r620::resolve_mode();
 }
 
-/// `uvm_managed=2` resolved against `uvm_r620_faults` in effect (`faults_mode`), for `uvm_r620::resolve_mode`: the
-/// reason it runs as 1, if it does.
+/// `uvm_managed=2/3` resolved against `uvm_r620_faults` in effect (`faults_mode`), for `uvm_r620::resolve_mode`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn resolve_lazy(faults_mode: u32) -> Option<nv_rs_core::uvm::managed::LazyFallback> {
     uvm_managed::resolve_lazy(faults_mode)
+}
+
+/// `uvm_managed=3` resolved against `uvm_r620_vram_cap_mb` (downgrades to mode 2 when cap allows 0 chunks).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn resolve_vram_cap(
+    faults_mode: u32,
+    cap_mb: u32,
+) -> Option<nv_rs_core::uvm::managed::VramModeFallback> {
+    uvm_managed::resolve_vram_cap(faults_mode, cap_mb)
 }
 
 /// Stage S4b's counters (`uvm_managed::s4b_counters`), for `uvm_r620`'s notes.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn s4b_counters() -> [u64; 8] {
     uvm_managed::s4b_counters()
+}
+
+/// Stage S5's counters (`uvm_managed::s5_counters`), for `uvm_r620`'s notes.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn s5_counters() -> [u64; 8] {
+    uvm_managed::s5_counters()
 }
 
 /// The `uvm_managed` mode in effect, for `uvm_r620`'s notes.
@@ -3255,10 +3368,78 @@ pub unsafe extern "C" fn nv_rs_uvm_r620_kill_pending() {
     crate::uvm_r620::kill_pending();
 }
 
+/// Managed plan S5: dedicated VRAM pool refill & release work item (`nv_rs_uvm_r620_vram_refill_work`,
+/// queued on `NV_RS_SYSTEM_PERCPU_WQ`). Acquires `nv_rs_rmapi_node_lock` (blocking) with ZERO UVM locks,
+/// drains pending releases/quarantines, and grants up to `VRAM_POOL_HIGH_WATER` chunks pushed under leaf `VramPool`.
+///
+/// # Safety
+/// Called only by `nv_rs_uvm_r620_vram_refill_work_fn` (uvm_node.c) holding zero UVM/RM locks.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_r620_vram_refill_run() {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        uvm_managed::vram_refill_run();
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        GUEST_S5_REFILL_RUNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+static GUEST_S5_REFILL_RUNS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_r620_vram_refill_guest_runs() -> u32 {
+    GUEST_S5_REFILL_RUNS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Stage S5: pre-warm and activate the per-GPU `UvmPmmPool` at mode-3 fault-buffer registration.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_vram_pool_activate(gpu_id: u32) {
+    uvm_managed::vram_pool_activate(gpu_id);
+}
+
+/// Stage S5 (`lock_order::uvmch_invalid_quarantine`): called under `Producer` when `UvmCh` becomes `Invalid`.
+/// Takes ONLY strict leaf `VramPool` spinlock, quarantines all buffered and pending chunks for `gpu_id`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_vram_pool_quarantine_all(gpu_id: u32) {
+    uvm_managed::vram_pool_quarantine_all(gpu_id);
+}
+
+/// Stage S5: called under `RmapiNode + Uvm` at the GPU's last UVM release (after stopping poller, before destroying
+/// `UvmCh`): disarms refill and releases (or quarantines if `Invalid`) buffered pool and pending chunks.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_vram_pool_last_release(gpu_id: u32) {
+    uvm_managed::vram_pool_last_release(gpu_id);
+}
+
+/// Stage S5 (`gsp_client::r620_unpublish`, under `RmapiNode`, after stopping poller/IRQ and draining `UvmCh`, before
+/// teardown sweep & BAR1 unmap): disarms refill, marks VRAM-resident blocks lost & zaps per-file CPU mappings under
+/// `ManagedWrite`, drains pool & pending queues under `VramPool`, and drops RM `Table::uvm_chunks`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_s5_session_stop(gpu_id: u32) {
+    uvm_managed::s5_session_stop(gpu_id);
+}
+
+/// Stage S5 (`lock_order::uvm_s5_refill_stop`): called strictly outside `RmapiNode` & `VramPool` after
+/// `r620_unpublish` drops `nv_rs_rmapi_node_lock` and before BAR1 unmap, running `cancel_work_sync`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_s5_refill_stop_unlocked() {
+    unsafe { nv_rs_uvm_r620_vram_refill_stop() };
+}
+
 /// `uvm_r620_faults=3`: the fault servicer's block service (`uvm_managed::service_fault`), for `uvm_r620`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn r620_service_fault(gpu_id: u32, pdb: u64, va: u64) -> nv_rs_core::uvm::r620_service::Serviced {
-    uvm_managed::service_fault(gpu_id, pdb, va)
+pub(crate) fn r620_service_fault(
+    gpu_id: u32,
+    pdb: u64,
+    va: u64,
+    access_mask: u32,
+    op: nv_rs_core::uvm::managed::ServiceOperation,
+) -> nv_rs_core::uvm::r620_service::Serviced {
+    uvm_managed::service_fault(gpu_id, pdb, va, access_mask, op)
 }
 
 /// Stage S4a's managed counters (`uvm_managed::s4a_counters`), for `uvm_r620`'s notes.
@@ -3358,6 +3539,8 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
         trees.clear_and_free();
         drop(g);
         drop(w);
+        // Stage S5 heap buffers (pending VRAM release ring & per-block-lock scratch); refill work stopped by caller.
+        uvm_managed::s5_module_exit();
         // the R620 replayable fault servicer's heap (managed plan S3b), its poller stopped by the caller
         #[cfg(not(nv_rs_edu_guest))]
         crate::uvm_r620::module_exit();

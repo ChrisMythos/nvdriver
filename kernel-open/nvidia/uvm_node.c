@@ -27,11 +27,19 @@
 #include "rmapi_node.h"
 #include "uvm_node.h"
 
+#define NV_RS_UVM_MIGRATE 0x33
+#define NV_RS_UVM_MIGRATE_RANGE_GROUP 0x35
 #define NV_RS_UVM_MM_INITIALIZE 0x4b
 /* 620.73.04 only (uvm_ioctl.h:939-956): sizeof(UVM_QUERY_RESIDENCY_PARAMS) 0x50, numSamples at 0x20,
  * pageAddresses at 0x28, pageStatus at 0x30. */
 #define NV_RS_UVM_QUERY_RESIDENCY 0x51
 #define NV_RS_UVM_QUERY_RESIDENCY_SIZE 0x50
+
+/* NV_PROCESSOR_UUID_CPU_DEFAULT (nvidia-uvm/nvCpuUuid.c:26-33). */
+static const u8 nv_rs_uvm_cpu_uuid[16] = {
+    0xa6, 0x5e, 0x0f, 0x4e, 0xd7, 0xd4, 0x7b, 0xa2,
+    0x50, 0x47, 0x41, 0x2c, 0x14, 0x2a, 0x77, 0x73,
+};
 
 /* UVM_QUERY_RESIDENCY's sample arrays (ResidencySamples in src/nvidia/kernel/uvm_node.rs). */
 struct nv_rs_uvm_residency_samples {
@@ -49,7 +57,8 @@ extern int nv_rs_uvm_route_size(u32 command, size_t *size);
 extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
 extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length,
                                 bool mm_same, void *mm_other,
-                                const struct nv_rs_uvm_residency_samples *residency);
+                                const struct nv_rs_uvm_residency_samples *residency,
+                                bool mmap_locked);
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
                                u64 offset, bool shared_rw, bool same_mm, u32 *tracked_out);
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start, u64 end, bool tracked);
@@ -78,20 +87,26 @@ void nv_rs_rmapi_node_lock(void);
 int nv_rs_rmapi_node_trylock(void);
 void nv_rs_rmapi_node_unlock(void);
 /* Managed memory (cudaMallocManaged) mode, read once at load (managed plan, nvdriver-work/notes/managed-plan.json).
- * 0: the eager path (every 4 KiB page allocated, CPU-inserted and GPU-mapped at mmap). 1 (stage S1, R620 GPU only, no
- * GV100 fault ring): one order-9 chunk per 2 MiB block (order 0 at the edges and when that fails), one DMA mapping per
- * chunk, block-level GPU PTEs (2 MiB where a block is full and its chunk 2 MiB-aligned), CPU pages inserted on fault,
- * VMA splits/fork/mremap tracked as stock does (uvm.c:345-576), a per-file address_space (uvm.c:145-180). Both keep a
- * 256 MiB bound per mmap. 2 (stage S4b, opt-in, needs uvm_r620_faults=3 in effect, else it runs as 1 with one klog line
- * and a counter): the mmap allocates only the block table, as stock's uvm_va_range_create_mmap (uvm_va_range.c:237-270),
- * without the bound; a block gets zeroed chunks on its first CPU fault, GPU fault (the R620 fault servicer) or migrate,
- * and is mapped in a GPU page tree only on that GPU's own fault, UVM_MIGRATE or SET_ACCESSED_BY. A mmap of a process
- * one of whose GPUs does not service faults (fault buffer or UVM kernel channel not Ready) runs as mode 1 (noted,
- * counted). Default 2 since 2026-12-09 (RTX 4090 runs 056c and 057); 1 keeps the S1 eager path. */
+ * 0: eager 4 KiB path. 1 (stage S1, R620 GPU only): order-9 chunks, block GPU PTEs, CPU fault insert, per-file
+ * address_space. 2 (stage S4b, default since 2026-12-09): lazy O(1) mmap into sysmem, requires uvm_r620_faults=3.
+ * 3 (stage S5, opt-in): VRAM residency with UvmPmmPool + CE migration (requires uvm_r620_faults=3 and
+ * uvm_r620_vram_cap_mb >= 2, else downgrades fail-safe to mode 2 or 1). */
 static unsigned int uvm_managed = 2;
 module_param(uvm_managed, uint, 0444);
 MODULE_PARM_DESC(uvm_managed,
-                 "Managed memory mode: 0 eager 4 KiB, 1 block chunks + CPU fault insert (R620), 2 lazy (needs uvm_r620_faults=3; default)");
+                 "Managed memory mode: 0 eager 4 KiB, 1 block chunks (R620), 2 lazy sysmem (default), 3 VRAM residency + CE migration (R620, opt-in)");
+/* uvm_managed=3 (stage S5): cap in MiB for the per-GPU UvmPmmPool of 2 MiB VRAM chunks (rounded down to 2 MiB
+ * chunks; 0 disables VRAM grants and downgrades uvm_managed=3 cleanly to mode 2). Default 4096 MiB. */
+static unsigned int uvm_r620_vram_cap_mb = 4096;
+module_param(uvm_r620_vram_cap_mb, uint, 0444);
+MODULE_PARM_DESC(uvm_r620_vram_cap_mb,
+                 "uvm_managed=3 (S5): VRAM pool cap in MiB (2 MiB chunks; 0 disables VRAM grants and downgrades to mode 2; default 4096)");
+
+u32 nv_rs_uvm_r620_vram_cap_mb(void);
+u32 nv_rs_uvm_r620_vram_cap_mb(void)
+{
+    return uvm_r620_vram_cap_mb;
+}
 /* uvm_managed=1: write a 2 MiB sysmem PTE for a full block whose chunk is 2 MiB contiguous and aligned (1, default) or
  * 4 KiB PTEs only (0, the fallback if 2 MiB SYS_COH PTEs misbehave on the GPU). */
 static unsigned int uvm_managed_sys2m = 1;
@@ -316,10 +331,15 @@ void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 void *nv_rs_uvm_chunk_alloc(u32 order);
 void *nv_rs_uvm_chunk_alloc_flags(u32 order, bool account);
+void *nv_rs_uvm_chunk_alloc_ex(u32 order, bool account, bool zero);
+void nv_rs_uvm_chunk_zero_pages(void *chunk, bool array, u32 first, u32 count);
 void nv_rs_uvm_chunk_free(void *kva);
 int nv_rs_uvm_chunk_dma_map(void *dev_ptr, u32 gpu_id, void *kva, u64 size, u64 *dma_out);
 int nv_rs_uvm_insert_pages(void *vma_ptr, u64 window_va, void *chunk, bool array, u32 first, u32 count,
                            u64 upgrade_va);
+int nv_rs_uvm_insert_pages_mm(void *mapping_ptr, u64 window_va, void *chunk, bool array, u32 first, u32 count);
+void *nv_rs_uvm_vma_mapping(void *vma_ptr);
+void nv_rs_uvm_unmap_cpu_range(void *mapping_ptr, u64 offset, u64 len);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 int nv_rs_uvm_page_nid(void *cpu_ptr);
@@ -567,6 +587,75 @@ void nv_rs_uvm_r620_nr_work_stop(void)
     nv_rs_uvm_r620_nr_armed = false;
     spin_unlock(&nv_rs_uvm_r620_nr_lock);
     cancel_delayed_work_sync(&nv_rs_uvm_r620_nr_work);
+}
+
+/* Managed plan S5: leaf spinlock_t (lock_order::Lock::VramPool, rank 10 — process/WQ only, NEVER hardirq, NEVER
+ * taken under Pt) protecting UvmPmmPool, the pending VRAM release/quarantine queue, and refill work arming, plus a
+ * dedicated refill/release work item queued on NV_RS_SYSTEM_PERCPU_WQ (never deprecated system_wq). The work item
+ * acquires nv_rs_rmapi_node_lock (blocking) while holding ZERO UVM locks, drains pending releases/quarantines, and
+ * grants up to HIGH_WATER chunks pushed under nv_rs_uvm_vram_pool_lock. */
+static DEFINE_SPINLOCK(nv_rs_uvm_vram_pool_lock);
+static bool nv_rs_uvm_r620_vram_refill_armed;
+static void nv_rs_uvm_r620_vram_refill_work_fn(struct work_struct *work);
+static DECLARE_WORK(nv_rs_uvm_r620_vram_refill_work, nv_rs_uvm_r620_vram_refill_work_fn);
+extern void nv_rs_uvm_r620_vram_refill_run(void);
+
+static void nv_rs_uvm_r620_vram_refill_work_fn(struct work_struct *work)
+{
+    bool armed;
+
+    (void)work;
+    spin_lock(&nv_rs_uvm_vram_pool_lock);
+    armed = nv_rs_uvm_r620_vram_refill_armed;
+    spin_unlock(&nv_rs_uvm_vram_pool_lock);
+    if (!armed)
+        return;
+    nv_rs_uvm_r620_vram_refill_run();
+}
+
+void nv_rs_uvm_vram_pool_lock_acquire(void);
+void nv_rs_uvm_vram_pool_lock_acquire(void)
+{
+    spin_lock(&nv_rs_uvm_vram_pool_lock);
+}
+
+void nv_rs_uvm_vram_pool_lock_release(void);
+void nv_rs_uvm_vram_pool_lock_release(void)
+{
+    spin_unlock(&nv_rs_uvm_vram_pool_lock);
+}
+
+/* Caller holds nv_rs_uvm_vram_pool_lock. */
+void nv_rs_uvm_r620_vram_refill_arm_locked(void);
+void nv_rs_uvm_r620_vram_refill_arm_locked(void)
+{
+    nv_rs_uvm_r620_vram_refill_armed = true;
+}
+
+/* Caller holds nv_rs_uvm_vram_pool_lock (normal spinlock, PREEMPT_RT-safe with queue_work). */
+void nv_rs_uvm_r620_vram_refill_kick_locked(void);
+void nv_rs_uvm_r620_vram_refill_kick_locked(void)
+{
+    if (nv_rs_uvm_r620_vram_refill_armed)
+        queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_uvm_r620_vram_refill_work);
+}
+
+/* Non-blocking disarm (safe under RmapiNode + VramPool during last_release or session_stop). */
+void nv_rs_uvm_r620_vram_refill_disarm_locked(void);
+void nv_rs_uvm_r620_vram_refill_disarm_locked(void)
+{
+    nv_rs_uvm_r620_vram_refill_armed = false;
+}
+
+/* Synchronous stop: MUST NOT hold nv_rs_rmapi_node_lock or nv_rs_uvm_vram_pool_lock (lock_order::Step::StopRefillWork).
+ * Called after nv_rs_rmapi_node_unlock() in r620_unpublish and at nv_rs_uvm_node_exit(). */
+void nv_rs_uvm_r620_vram_refill_stop(void);
+void nv_rs_uvm_r620_vram_refill_stop(void)
+{
+    spin_lock(&nv_rs_uvm_vram_pool_lock);
+    nv_rs_uvm_r620_vram_refill_armed = false;
+    spin_unlock(&nv_rs_uvm_vram_pool_lock);
+    cancel_work_sync(&nv_rs_uvm_r620_vram_refill_work);
 }
 
 /* uvm_r620_faults=3: a fatal non-replayable fault's channel is handed to RM from its own work item, as stock's
@@ -840,9 +929,18 @@ void *nv_rs_uvm_chunk_alloc(u32 order)
  * Always zeroed: a lazily populated block is resident nowhere yet (uvm_va_block.c:1911-1915). */
 void *nv_rs_uvm_chunk_alloc_flags(u32 order, bool account)
 {
-    gfp_t flags = GFP_KERNEL | __GFP_NOMEMALLOC | GFP_HIGHUSER | __GFP_ZERO;
+    return nv_rs_uvm_chunk_alloc_ex(order, account, true);
+}
+
+/* Managed plan S5: chunk allocation with explicit zero control so whole-block VRAM->CPU CE copies can skip
+ * redundant CPU __GFP_ZERO (uvm_va_block.c:1908-1915). */
+void *nv_rs_uvm_chunk_alloc_ex(u32 order, bool account, bool zero)
+{
+    gfp_t flags = GFP_KERNEL | __GFP_NOMEMALLOC | GFP_HIGHUSER;
     struct page *page;
 
+    if (zero)
+        flags |= __GFP_ZERO;
     if (account)
         flags |= __GFP_ACCOUNT;
     if (order > 9)
@@ -857,6 +955,24 @@ void *nv_rs_uvm_chunk_alloc_flags(u32 order, bool account)
         return NULL;
     }
     return page_address(page);
+}
+
+/* Zeroes pages [first, first + count) in an existing CPU chunk (order-9 contiguous or order-0 page array). */
+void nv_rs_uvm_chunk_zero_pages(void *chunk, bool array, u32 first, u32 count)
+{
+    u32 i;
+
+    if (!chunk || first > 512 || count > 512 - first)
+        return;
+    if (!array) {
+        memset((u8 *)chunk + (size_t)first * PAGE_SIZE, 0, (size_t)count * PAGE_SIZE);
+        return;
+    }
+    for (i = first; i < first + count; i++) {
+        void *kva = ((void **)chunk)[i];
+        if (kva)
+            clear_page(kva);
+    }
 }
 
 /* Frees a chunk of nv_rs_uvm_chunk_alloc: its DMA mappings on every GPU first (they hold a page reference each),
@@ -936,11 +1052,14 @@ int nv_rs_uvm_insert_pages(void *vma_ptr, u64 window_va, void *chunk, bool array
                            u64 upgrade_va)
 {
     struct vm_area_struct *vma = vma_ptr;
+    pgprot_t target_prot;
     u32 i;
 
     if (!vma || !chunk || first > 512 || count > 512 - first)
         return -EINVAL;
-    vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
+    target_prot = vm_get_page_prot(vma->vm_flags);
+    if (pgprot_val(vma->vm_page_prot) != pgprot_val(target_prot))
+        WRITE_ONCE(vma->vm_page_prot, target_prot);
     if (upgrade_va)
         unmap_mapping_range(vma->vm_file->f_mapping, upgrade_va, PAGE_SIZE, 1);
     for (i = first; i < first + count; i++) {
@@ -955,6 +1074,63 @@ int nv_rs_uvm_insert_pages(void *vma_ptr, u64 window_va, void *chunk, bool array
             return rc;
     }
     return 0;
+}
+
+static const struct vm_operations_struct nv_rs_uvm_vm_ops_managed;
+
+/* Managed plan S5: CPU mapping for UVM_MIGRATE to CPU (MAKE_RESIDENT_AND_MAP, uvm_migrate.c:268, 881).
+ * Caller holds mmap_read_lock(current->mm) taken in nv_rs_uvm_ioctl between RmapiNode and Uvm. */
+int nv_rs_uvm_insert_pages_mm(void *mapping_ptr, u64 window_va, void *chunk, bool array, u32 first, u32 count)
+{
+    struct mm_struct *mm = current->mm;
+    u64 start, end, cur;
+
+    if (!mm || !mapping_ptr || !chunk || first > 512 || count > 512 - first || !count)
+        return 0;
+    start = window_va + (u64)first * PAGE_SIZE;
+    end = start + (u64)count * PAGE_SIZE;
+    cur = start;
+    while (cur < end) {
+        struct vm_area_struct *vma = find_vma(mm, cur);
+        u64 seg_end;
+
+        if (!vma || (u64)vma->vm_start >= end)
+            break;
+        if ((u64)vma->vm_start > cur)
+            cur = (u64)vma->vm_start;
+        seg_end = min_t(u64, end, (u64)vma->vm_end);
+        if (vma->vm_file && vma->vm_file->f_mapping == mapping_ptr &&
+            vma->vm_ops == &nv_rs_uvm_vm_ops_managed &&
+            (vma->vm_flags & (VM_READ | VM_WRITE))) {
+            u32 seg_first = (u32)((cur - window_va) >> PAGE_SHIFT);
+            u32 seg_count = (u32)((seg_end - cur) >> PAGE_SHIFT);
+            int rc = nv_rs_uvm_insert_pages(vma, window_va, chunk, array, seg_first, seg_count, 0);
+            if (rc)
+                return rc;
+        }
+        cur = seg_end;
+    }
+    return 0;
+}
+
+void *nv_rs_uvm_vma_mapping(void *vma_ptr)
+{
+    struct vm_area_struct *vma = vma_ptr;
+
+    if (!vma || !vma->vm_file)
+        return NULL;
+    return vma->vm_file->f_mapping;
+}
+
+/* Managed plan S5 (PlanStep::UnmapCpu, uvm_va_block.c:5878; and r620_unpublish session-stop zap): zaps CPU PTEs
+ * on this file's private address_space (takes i_mmap_rwsem only, never mmap_lock). */
+void nv_rs_uvm_unmap_cpu_range(void *mapping_ptr, u64 offset, u64 len)
+{
+    struct address_space *mapping = mapping_ptr;
+
+    if (!mapping || !len)
+        return;
+    unmap_mapping_range(mapping, (loff_t)offset, (loff_t)len, 1);
 }
 
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
@@ -1170,11 +1346,21 @@ static void nv_rs_uvm_residency_copy_in(const u8 *params, struct nv_rs_uvm_resid
         samples->result = 2;
 }
 
+static bool nv_rs_uvm_migrate_is_cpu(unsigned int cmd, const u8 *buf, size_t size)
+{
+    if (cmd == NV_RS_UVM_MIGRATE && size >= 32)
+        return memcmp(buf + 16, nv_rs_uvm_cpu_uuid, sizeof(nv_rs_uvm_cpu_uuid)) == 0;
+    if (cmd == NV_RS_UVM_MIGRATE_RANGE_GROUP && size >= 24)
+        return memcmp(buf + 8, nv_rs_uvm_cpu_uuid, sizeof(nv_rs_uvm_cpu_uuid)) == 0;
+    return false;
+}
+
 static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
     struct nv_rs_uvm_residency_samples residency = { 0 };
     struct file *target_file = NULL;
+    struct mm_struct *locked_mm = NULL;
     void *mm_other = NULL;
     bool mm_same = false;
     size_t size = 0;
@@ -1209,7 +1395,16 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     if (cmd == NV_RS_UVM_QUERY_RESIDENCY && size == NV_RS_UVM_QUERY_RESIDENCY_SIZE)
         nv_rs_uvm_residency_copy_in(buf, &residency);
     nv_rs_rmapi_node_lock();
+    /* Managed plan S5 (uvm_migrate.c:881, lock_order::uvm_migrate_cpu): UVM_MIGRATE to CPU takes
+     * mmap_read_lock(current->mm) between RmapiNode and Uvm so MAKE_RESIDENT_AND_MAP (:268) can safely
+     * vm_insert_page migrated CPU pages. Only in mode 3 so modes 0-2 stay 100% behavior-identical. */
+    if (uvm_managed == 3 && current->mm && nv_rs_uvm_migrate_is_cpu(cmd, buf, size)) {
+        locked_mm = current->mm;
+        mmap_read_lock(locked_mm);
+    }
     if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
+        if (locked_mm)
+            mmap_read_unlock(locked_mm);
         nv_rs_rmapi_node_unlock();
         if (target_file)
             fput(target_file);
@@ -1219,7 +1414,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         return -ERESTARTSYS;
     }
     rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
-                              cmd == NV_RS_UVM_QUERY_RESIDENCY ? &residency : NULL);
+                              cmd == NV_RS_UVM_QUERY_RESIDENCY ? &residency : NULL,
+                              locked_mm != NULL);
     if (nv_rs_runtime_engines()) {
         size_t status_off = 0;
         u32 rm_st = 0;
@@ -1236,6 +1432,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         }
     }
     mutex_unlock(&nv_rs_uvm_lock);
+    if (locked_mm)
+        mmap_read_unlock(locked_mm);
     nv_rs_rmapi_node_unlock();
     if (target_file)
         fput(target_file);
@@ -1403,6 +1601,8 @@ static vm_fault_t nv_rs_uvm_cpu_fault(struct vm_fault *vmf, bool mkwrite)
         mutex_unlock(&nv_rs_uvm_lock);
     if (rc == 0)
         return VM_FAULT_NOPAGE;
+    if (rc > 0)
+        return VM_FAULT_NOPAGE | VM_FAULT_MAJOR;
     if (rc == -ENOMEM)
         return VM_FAULT_OOM;
     return VM_FAULT_SIGBUS;
@@ -1495,7 +1695,7 @@ int nv_rs_uvm_node_init(void)
         return err;
     err = nv_rs_uvm_set_managed_mode(uvm_managed, uvm_managed_sys2m);
     if (err) {
-        pr_err("nvidia_rs: uvm_managed=%u is not implemented (0, 1 or 2)\n", uvm_managed);
+        pr_err("nvidia_rs: uvm_managed=%u is not implemented (0, 1, 2 or 3)\n", uvm_managed);
         return err;
     }
     for (i = 0; i < NV_RS_UVM_BLOCK_LOCKS; i++)
@@ -1535,6 +1735,7 @@ void nv_rs_uvm_node_exit(void)
     nv_rs_uvm_fault_poll_stop();
     nv_rs_uvm_r620_nr_work_stop();
     nv_rs_uvm_r620_fault_poll_stop();
+    nv_rs_uvm_r620_vram_refill_stop();
     nv_rs_uvm_r620_kill_flush();
     misc_deregister(&nv_rs_uvm_device);
     mutex_lock(&nv_rs_uvm_lock);

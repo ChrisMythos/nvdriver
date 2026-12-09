@@ -454,6 +454,10 @@ pub trait Backend {
             .managed_page_cpu_node(address)?
             .map(|node| (ProcessorId::Cpu, node)))
     }
+    /// Stage S5: notified whenever a managed range's [`ManagedPolicy`] (`preferred_location`,
+    /// `accessed_by`, `read_duplication`, `preferred_nid`) changes, so the kernel's S5 block table
+    /// mirrors it under `BlockGuard` (readable by the fault servicer without taking `nv_rs_uvm_lock`).
+    fn managed_policy_changed(&mut self, _base: u64, _length: u64, _policy: &ManagedPolicy) {}
 }
 
 /// `uvm_read_duplication_policy_t` (`uvm_va_policy.h:36-42`).
@@ -2560,7 +2564,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// `uvm_api_set_preferred_location` (`uvm_policy.c:322-454`).
     #[inline(never)]
-    fn set_preferred_location(&mut self, environment: &Environment, block: &[u8]) -> NvStatus {
+    fn set_preferred_location(
+        &mut self,
+        environment: &Environment,
+        backend: &mut impl Backend,
+        block: &[u8],
+    ) -> NvStatus {
         let base = get64(block, 0);
         let length = get64(block, 8);
         let proc_uuid = uuid(block, 16);
@@ -2595,6 +2604,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             {
                 policy.preferred_location = Some(loc);
                 policy.preferred_nid = pref_nid;
+                backend.managed_policy_changed(range.start, range.end - range.start + 1, policy);
             }
         }
         status::OK
@@ -2602,7 +2612,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// `uvm_api_unset_preferred_location` (`uvm_policy.c:456-501`).
     #[inline(never)]
-    fn unset_preferred_location(&mut self, block: &[u8]) -> NvStatus {
+    fn unset_preferred_location(&mut self, backend: &mut impl Backend, block: &[u8]) -> NvStatus {
         let base = get64(block, 0);
         let length = get64(block, 8);
         if !self.is_managed_range(base, length) {
@@ -2619,6 +2629,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             {
                 policy.preferred_location = None;
                 policy.preferred_nid = -1;
+                backend.managed_policy_changed(range.start, range.end - range.start + 1, policy);
             }
         }
         status::OK
@@ -2626,7 +2637,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// `uvm_api_enable_read_duplication` / `uvm_api_disable_read_duplication` (`uvm_policy.c:863-961`).
     #[inline(never)]
-    fn set_read_duplication(&mut self, block: &[u8], enable: bool) -> NvStatus {
+    fn set_read_duplication(
+        &mut self,
+        backend: &mut impl Backend,
+        block: &[u8],
+        enable: bool,
+    ) -> NvStatus {
         let base = get64(block, 0);
         let length = get64(block, 8);
         if !self.is_managed_range(base, length) {
@@ -2647,6 +2663,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 && let RangeKind::Managed { policy, .. } = &mut range.kind
             {
                 policy.read_duplication = new_policy;
+                backend.managed_policy_changed(range.start, range.end - range.start + 1, policy);
             }
         }
         status::OK
@@ -2691,6 +2708,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 continue;
             };
             policy.set_accessed_by(target, set_bit);
+            backend.managed_policy_changed(range.start, range.end - range.start + 1, policy);
             let read_dup = policy.read_duplication == ReadDuplicationPolicy::Enabled;
             // uvm_va_block_set_accessed_by: read duplication takes precedence over SetAccessedBy.
             if set_bit
@@ -3631,10 +3649,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_ENABLE_PEER_ACCESS => self.set_peer_access(block, true),
             ioctl::UVM_DISABLE_PEER_ACCESS => self.set_peer_access(block, false),
             // uvm_policy.c:66..961: uvm_api_range_type_check precedes processor lookup.
-            ioctl::UVM_ENABLE_READ_DUPLICATION => self.set_read_duplication(block, true),
-            ioctl::UVM_DISABLE_READ_DUPLICATION => self.set_read_duplication(block, false),
-            ioctl::UVM_SET_PREFERRED_LOCATION => self.set_preferred_location(environment, block),
-            ioctl::UVM_UNSET_PREFERRED_LOCATION => self.unset_preferred_location(block),
+            ioctl::UVM_ENABLE_READ_DUPLICATION => self.set_read_duplication(backend, block, true),
+            ioctl::UVM_DISABLE_READ_DUPLICATION => self.set_read_duplication(backend, block, false),
+            ioctl::UVM_SET_PREFERRED_LOCATION => {
+                self.set_preferred_location(environment, backend, block)
+            }
+            ioctl::UVM_UNSET_PREFERRED_LOCATION => self.unset_preferred_location(backend, block),
             ioctl::UVM_SET_ACCESSED_BY => {
                 self.set_accessed_by(environment, backend, block, true)?
             }

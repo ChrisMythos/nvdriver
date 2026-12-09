@@ -434,6 +434,18 @@ void nv_rs_uvm_r620_nr_work_stop(void);
 void nv_rs_uvm_r620_nr_guest_set_pending(u32 n);
 u32 nv_rs_uvm_r620_nr_guest_services(void);
 u32 nv_rs_uvm_r620_nr_guest_peeks(void);
+u32 nv_rs_uvm_r620_vram_cap_mb(void);
+void nv_rs_uvm_vram_pool_lock_acquire(void);
+void nv_rs_uvm_vram_pool_lock_release(void);
+void nv_rs_uvm_r620_vram_refill_arm_locked(void);
+void nv_rs_uvm_r620_vram_refill_kick_locked(void);
+void nv_rs_uvm_r620_vram_refill_disarm_locked(void);
+void nv_rs_uvm_r620_vram_refill_stop(void);
+u32 nv_rs_uvm_r620_vram_refill_guest_runs(void);
+void nv_rs_rmapi_node_lock(void);
+void nv_rs_rmapi_node_unlock(void);
+void nv_rs_uvm_kchan_lock(void);
+void nv_rs_uvm_kchan_unlock(void);
 
 static void r620_fault_poll_cycles(void)
 {
@@ -544,6 +556,81 @@ static void r620_fault_irq_cycles(void)
 
     pr_info("NV_RS_VM_R620_IRQ_PASS {\"cycles\":3}\n");
 }
+
+/* Managed plan S5: exercise uvm_r620_vram_cap_mb parameter plumbing, leaf VramPool spinlock
+ * (standalone, nested under RmapiNode, and nested under Producer), and the dedicated
+ * vram_refill_work arm / kick / disarm / stop lifecycle on NV_RS_SYSTEM_PERCPU_WQ. */
+static void r620_vram_refill_cycles(void)
+{
+    u32 cap_mb = nv_rs_uvm_r620_vram_cap_mb();
+    u32 before, after, settled;
+    int i, k;
+
+    if (cap_mb != 4096 && cap_mb != 256) {
+        pr_err("NV_RS_VM_S5_FAIL unexpected vram_cap_mb %u\n", cap_mb);
+        return;
+    }
+
+    /* Standalone VramPool, RmapiNode -> VramPool (refill work), and Producer -> VramPool (quarantine). */
+    nv_rs_uvm_vram_pool_lock_acquire();
+    nv_rs_uvm_vram_pool_lock_release();
+    nv_rs_rmapi_node_lock();
+    nv_rs_uvm_vram_pool_lock_acquire();
+    nv_rs_uvm_vram_pool_lock_release();
+    nv_rs_rmapi_node_unlock();
+    nv_rs_uvm_kchan_lock();
+    nv_rs_uvm_vram_pool_lock_acquire();
+    nv_rs_uvm_vram_pool_lock_release();
+    nv_rs_uvm_kchan_unlock();
+
+    for (i = 0; i < 3; i++) {
+        before = nv_rs_uvm_r620_vram_refill_guest_runs();
+        nv_rs_uvm_vram_pool_lock_acquire();
+        nv_rs_uvm_r620_vram_refill_arm_locked();
+        nv_rs_uvm_r620_vram_refill_kick_locked();
+        nv_rs_uvm_vram_pool_lock_release();
+        msleep(20);
+        if (nv_rs_uvm_r620_vram_refill_guest_runs() == before) {
+            nv_rs_uvm_r620_vram_refill_stop();
+            pr_err("NV_RS_VM_S5_FAIL cycle %d refill did not run (%u)\n", i, before);
+            return;
+        }
+        /* Rapid kicks right before synchronous stop. */
+        nv_rs_uvm_vram_pool_lock_acquire();
+        for (k = 0; k < 8; k++)
+            nv_rs_uvm_r620_vram_refill_kick_locked();
+        nv_rs_uvm_vram_pool_lock_release();
+        nv_rs_uvm_r620_vram_refill_stop();
+        /* Kick after stop must be a no-op (armed == false). */
+        nv_rs_uvm_vram_pool_lock_acquire();
+        nv_rs_uvm_r620_vram_refill_kick_locked();
+        nv_rs_uvm_vram_pool_lock_release();
+        after = nv_rs_uvm_r620_vram_refill_guest_runs();
+        msleep(20);
+        settled = nv_rs_uvm_r620_vram_refill_guest_runs();
+        if (settled != after) {
+            pr_err("NV_RS_VM_S5_FAIL cycle %d post-stop runs %u/%u\n", i, after, settled);
+            return;
+        }
+    }
+
+    /* Non-blocking disarm (session_stop / last_release path) followed by kick + stop. */
+    nv_rs_uvm_vram_pool_lock_acquire();
+    nv_rs_uvm_r620_vram_refill_arm_locked();
+    nv_rs_uvm_r620_vram_refill_disarm_locked();
+    nv_rs_uvm_r620_vram_refill_kick_locked();
+    nv_rs_uvm_vram_pool_lock_release();
+    nv_rs_uvm_r620_vram_refill_stop();
+    after = nv_rs_uvm_r620_vram_refill_guest_runs();
+    msleep(15);
+    if (nv_rs_uvm_r620_vram_refill_guest_runs() != after) {
+        pr_err("NV_RS_VM_S5_FAIL disarm leaked run %u/%u\n",
+               after, nv_rs_uvm_r620_vram_refill_guest_runs());
+        return;
+    }
+
+    pr_info("NV_RS_VM_S5_PASS {\"cycles\":3,\"cap_mb\":%u}\n", cap_mb);
+}
 #endif
 
 static int rmapi_start(void)
@@ -582,6 +669,9 @@ static int rmapi_start(void)
     /* the R620 fault IRQ lock + dedicated nr_work lifecycle (managed plan S7) */
     if (!error)
         r620_fault_irq_cycles();
+    /* the R620 VRAM pool lock + dedicated refill work lifecycle (managed plan S5) */
+    if (!error)
+        r620_vram_refill_cycles();
 #endif
     if (!error)
         return 0;

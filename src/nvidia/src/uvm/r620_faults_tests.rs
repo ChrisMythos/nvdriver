@@ -22,13 +22,16 @@ fn the_parameter_accepts_0_to_3_and_reads_anything_else_as_0() {
 }
 
 #[test]
-fn mode_3_needs_managed_1_or_2_and_kchan_2_else_it_runs_as_2() {
+fn mode_3_needs_managed_1_to_3_and_kchan_2_else_it_runs_as_2() {
     assert_eq!(service_mode(3, 1, 2), (3, None));
     // stage S4b: the lazy mode 2 is serviced too (it needs mode 3, `managed::managed_mode`)
     assert_eq!(service_mode(3, 2, 2), (3, None));
+    // stage S5: VRAM residency mode 3 is serviced too
+    assert_eq!(service_mode(3, 3, 2), (3, None));
     for (managed, kchan, why) in [
         (0, 2, ServiceFallback::ManagedMode(0)),
-        (3, 2, ServiceFallback::ManagedMode(3)),
+        (4, 2, ServiceFallback::ManagedMode(4)),
+        (3, 1, ServiceFallback::KchanMode(1)),
         (2, 1, ServiceFallback::KchanMode(1)),
         (1, 1, ServiceFallback::KchanMode(1)),
         (1, 0, ServiceFallback::KchanMode(0)),
@@ -37,7 +40,7 @@ fn mode_3_needs_managed_1_or_2_and_kchan_2_else_it_runs_as_2() {
     }
     // the lower modes are what they were, whatever the other parameters say
     for (faults, mode) in [(0, 0), (1, 1), (2, 2), (9, 0)] {
-        for managed in 0..3 {
+        for managed in 0..4 {
             for kchan in 0..3 {
                 assert_eq!(service_mode(faults, managed, kchan), (mode, None));
             }

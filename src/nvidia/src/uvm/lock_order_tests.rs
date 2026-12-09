@@ -93,7 +93,8 @@ fn the_servicer_paths_take_only_what_the_poller_may() {
         SvcLock::ManagedRead,
         SvcLock::Block,
         SvcLock::Pt,
-        SvcLock::Producer
+        SvcLock::Producer,
+        SvcLock::VramPool,
     ]));
     for l in [
         SvcLock::ManagedWrite,

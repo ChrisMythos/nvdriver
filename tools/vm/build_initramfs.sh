@@ -22,9 +22,10 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 echo NV_RS_VM_START
-for load in 1 2 3; do
+for load in 1 2 3 4; do
     # the managed-memory mode of /dev/nvidia-rs-uvm: the eager path with the first load, uvm_managed=1 with the second,
-    # the lazy uvm_managed=2 (managed plan S4b) with the third, which runs the UVM test only and marks its unload LAZY
+    # lazy uvm_managed=2 (stage S4b) with the third (mark LAZY), and uvm_managed=3 (stage S5, graceful CPU fallback
+    # without GPU) with the fourth (mark VRAM).
     case "$load" in
     1)
         irq_mode=2 uvm_managed=0 mark=2
@@ -34,9 +35,13 @@ for load in 1 2 3; do
         irq_mode=4 uvm_managed=1 mark=4
         set -- NVreg_EnableMSI=1 'NVreg_RegistryDwordsPerDevice=pci=0000:00:01.0;EnableMSI=0'
         ;;
-    *)
+    3)
         irq_mode=4 uvm_managed=2 mark=LAZY
         set -- NVreg_EnableMSI=1 'NVreg_RegistryDwordsPerDevice=pci=0000:00:01.0;EnableMSI=0'
+        ;;
+    *)
+        irq_mode=4 uvm_managed=3 mark=VRAM
+        set -- uvm_r620_vram_cap_mb=256 NVreg_EnableMSI=1 'NVreg_RegistryDwordsPerDevice=pci=0000:00:01.0;EnableMSI=0'
         ;;
     esac
     if insmod /test.ko irq_allowed=$irq_mode uvm_managed=$uvm_managed "$@"; then

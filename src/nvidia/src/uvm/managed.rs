@@ -169,9 +169,11 @@ impl PageMask {
         !region.pages().any(|p| self.test(p))
     }
 
-    /// Clears every bit in place without constructing a stack temporary.
+    /// Clears every bit in place without constructing a stack temporary or emitting a `memset` GOT relocation.
     pub fn clear_all_in_place(&mut self) {
-        self.words.fill(0);
+        for w in &mut self.words {
+            *w = core::hint::black_box(0);
+        }
     }
 
     /// The next contiguous run `[first, outer)` of set pages at or after `from_page`, for coalescing CE `memset_8` /
@@ -2517,7 +2519,9 @@ pub fn plan_make_resident_gpu_into(
         if want_2m {
             // A 2 MiB PTE covers the entire 512-page window: fill the map mask so `map_window`
             // writes the 2 MiB PTE (never falling back to partial 4 KiB after `MergePrepare2M`).
-            masks.gpu_map_sys.words.fill(u64::MAX);
+            for w in &mut masks.gpu_map_sys.words {
+                *w = core::hint::black_box(u64::MAX);
+            }
         }
         let promote_2m = want_2m && ctx.target_slot == SlotState::Table;
         // Another VA-space tree may have set `state.gpu_mapped_sys`, while this target tree's
@@ -2603,7 +2607,9 @@ pub fn plan_make_resident_gpu_into(
         // A 2 MiB VID PTE maps all 512 resident pages of the window: fill `masks.gpu_map_vid` so
         // `map_window(..., &masks.gpu_map_vid, Some(pte_2m), ...)` always takes the 2 MiB path
         // (including after `MergePrepare2M` detaches the old 4 KiB table).
-        masks.gpu_map_vid.words.fill(u64::MAX);
+        for w in &mut masks.gpu_map_vid.words {
+            *w = core::hint::black_box(u64::MAX);
+        }
     }
     let promote_2m = want_2m && ctx.target_slot == SlotState::Table;
     let slot_needs_map = !matches!(ctx.target_slot, SlotState::Pte2M(_));

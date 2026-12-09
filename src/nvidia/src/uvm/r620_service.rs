@@ -434,16 +434,18 @@ pub enum Lock {
     ManagedWrite,
     Block,
     Pt,
+    VramPool,
 }
 
 /// Whether a [`ServiceIo`] that takes `takes` may serve the poller: the producer, and for servicing `managed_sem` for
-/// reading, a block mutex and the page-tree lock; nothing that may wait for an RPC or for the poller itself.
+/// reading, a block mutex, the page-tree lock, and the strict leaf VRAM pool spinlock; nothing that may wait for an
+/// RPC or for the poller itself.
 pub const fn poller_safe(takes: &[Lock]) -> bool {
     let mut i = 0;
     while i < takes.len() {
         if !matches!(
             takes[i],
-            Lock::Producer | Lock::ManagedRead | Lock::Block | Lock::Pt
+            Lock::Producer | Lock::ManagedRead | Lock::Block | Lock::Pt | Lock::VramPool
         ) {
             return false;
         }

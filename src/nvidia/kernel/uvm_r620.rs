@@ -98,9 +98,10 @@ unsafe extern "C" {
     fn nv_rs_uvm_r620_faults() -> u32;
     /// The `uvm_r620_fault_irq` module parameter (uvm_node.c, managed plan S7; default 0).
     fn nv_rs_uvm_r620_fault_irq() -> u32;
-    /// The `uvm_managed` and `uvm_r620_test_revoke` (1 or 0) module parameters (uvm_node.c).
+    /// The `uvm_managed`, `uvm_r620_test_revoke` (1 or 0), and `uvm_r620_vram_cap_mb` module parameters (uvm_node.c).
     fn nv_rs_uvm_managed_param() -> u32;
     fn nv_rs_uvm_r620_test_revoke() -> u32;
+    fn nv_rs_uvm_r620_vram_cap_mb() -> u32;
     /// The kill work (uvm_node.c): schedules `nv_rs_uvm_r620_kill_pending` under the RM API node lock.
     fn nv_rs_uvm_r620_kill_schedule();
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -187,14 +188,27 @@ pub(crate) fn resolve_mode() {
     MODE.store(m, Ordering::Relaxed);
     let irq_m = ri::fault_irq_param(unsafe { nv_rs_uvm_r620_fault_irq() });
     IRQ_PARAM.store(irq_m, Ordering::Relaxed);
-    // stage S4b: `uvm_managed=2` needs mode 3 in effect, else it runs as 1 (plan: "Fail safe ... with a klog line and a
-    // counter")
+    // stage S4b/S5: `uvm_managed=2` or `3` needs mode 3 in effect, else it runs as 1 (plan: "Fail safe ... with a
+    // klog line and a counter"); then `uvm_managed=3` with `uvm_r620_vram_cap_mb < 2` downgrades cleanly to mode 2.
     if let Some(nv_rs_core::uvm::managed::LazyFallback::FaultsMode(f)) = crate::uvm_node::resolve_lazy(m) {
         ga10x_gsp::error(
             ptr::null_mut(),
-            b"uvm_managed: uvm_managed=2 runs as 1, managed memory is populated at mmap (uvm_r620_faults in effect, loads that fell back, 0, 0)\0",
+            b"uvm_managed: uvm_managed=2/3 runs as 1, managed memory is populated at mmap (uvm_r620_faults in effect, loads that fell back, 0, 0)\0",
             u64::from(f),
             crate::uvm_node::s4b_counters()[0],
+            0,
+            0,
+        );
+    }
+    let cap_mb = unsafe { nv_rs_uvm_r620_vram_cap_mb() };
+    if let Some(nv_rs_core::uvm::managed::VramModeFallback::PoolUnavailable) =
+        crate::uvm_node::resolve_vram_cap(m, cap_mb)
+    {
+        ga10x_gsp::error(
+            ptr::null_mut(),
+            b"uvm_managed: uvm_managed=3 runs as 2 (lazy sysmem) because uvm_r620_vram_cap_mb allows 0 chunks (cap_mb, 0, 0, 0)\0",
+            u64::from(cap_mb),
+            0,
             0,
             0,
         );
@@ -208,7 +222,7 @@ pub(crate) fn resolve_mode() {
             };
             ga10x_gsp::error(
                 ptr::null_mut(),
-                b"R620 faults: uvm_r620_faults=3 runs as 2, cancel-only (1 uvm_managed is not 1 | 2 uvm_r620_kchan is not 2, that parameter, fallbacks, 0)\0",
+                b"R620 faults: uvm_r620_faults=3 runs as 2, cancel-only (1 uvm_managed is not 1..3 | 2 uvm_r620_kchan is not 2, that parameter, fallbacks, 0)\0",
                 reason,
                 u64::from(value),
                 u64::from(n),
@@ -218,19 +232,29 @@ pub(crate) fn resolve_mode() {
         None if m == 3 => {
             ga10x_gsp::note(
                 ptr::null_mut(),
-                b"R620 faults: mode 3, managed faults are serviced into system memory once the buffers are registered (mode, test revoke, uvm_r620_fault_irq, 0)\0",
+                b"R620 faults: mode 3, managed faults are serviced once the buffers are registered (mode, test revoke, uvm_r620_fault_irq, uvm_managed)\0",
                 3,
                 u64::from(unsafe { nv_rs_uvm_r620_test_revoke() }),
                 u64::from(irq_m),
-                0,
+                u64::from(crate::uvm_node::managed_mode()),
             );
-            // stage S4b
-            if crate::uvm_node::managed_mode() == 2 {
+            // stage S4b / S5
+            let eff_managed = crate::uvm_node::managed_mode();
+            if eff_managed == 2 {
                 ga10x_gsp::note(
                     ptr::null_mut(),
                     b"uvm_managed: mode 2, managed memory is populated on first use and mapped per GPU fault, without the 256 MiB bound, where the GPU services faults (mode, 0, 0, 0)\0",
                     2,
                     0,
+                    0,
+                    0,
+                );
+            } else if eff_managed == 3 {
+                ga10x_gsp::note(
+                    ptr::null_mut(),
+                    b"uvm_managed: mode 3 (S5), VRAM residency with UvmPmmPool + CE migration active (mode, uvm_r620_vram_cap_mb, 0, 0)\0",
+                    3,
+                    u64::from(cap_mb),
                     0,
                     0,
                 );
@@ -872,13 +896,37 @@ impl FaultHw for Hw {
     }
 }
 
+fn fault_access_mask(a: rf::Access) -> u32 {
+    match a {
+        rf::Access::Prefetch => 1 << 0,
+        rf::Access::Read => 1 << 1,
+        rf::Access::Write => 1 << 2,
+        rf::Access::AtomicWeak => 1 << 3,
+        rf::Access::AtomicStrong => 1 << 4,
+        rf::Access::Count => 1 << 2,
+    }
+}
+
 impl ServiceIo for Hw {
     /// The producer per push and poll; with mode 3's block service (`uvm_managed::service_fault`) also
-    /// `managed_sem` for reading, a block mutex and the page-tree lock, in that order (managed plan S4a).
-    const TAKES: &'static [Lock] = &[Lock::Producer, Lock::ManagedRead, Lock::Block, Lock::Pt];
+    /// `managed_sem` for reading, a block mutex, the page-tree lock, and the strict leaf `VramPool` spinlock, in
+    /// that order (managed plan S4a/S5).
+    const TAKES: &'static [Lock] = &[
+        Lock::Producer,
+        Lock::ManagedRead,
+        Lock::Block,
+        Lock::Pt,
+        Lock::VramPool,
+    ];
 
     fn service_fault(&mut self, pdb: u64, f: &Fault) -> rs::Serviced {
-        crate::uvm_node::r620_service_fault(self.gpu_id, pdb, f.fault_address)
+        crate::uvm_node::r620_service_fault(
+            self.gpu_id,
+            pdb,
+            f.fault_address,
+            fault_access_mask(f.access),
+            nv_rs_core::uvm::managed::ServiceOperation::ReplayableFaults,
+        )
     }
 
     fn cancel_global(&mut self, instance: Phys) -> Result<(), i32> {
@@ -1381,7 +1429,13 @@ impl nr::QueueMem for NrHw<'_> {
 
 impl nr::NrIo for NrHw<'_> {
     fn service_fault(&mut self, pdb: u64, f: &Fault) -> rs::Serviced {
-        crate::uvm_node::r620_service_fault(self.gpu_id, pdb, f.fault_address)
+        crate::uvm_node::r620_service_fault(
+            self.gpu_id,
+            pdb,
+            f.fault_address,
+            fault_access_mask(f.access),
+            nv_rs_core::uvm::managed::ServiceOperation::NonReplayableFaults,
+        )
     }
 
     /// `uvm_hal_ampere_host_clear_faulted_channel_register` (uvm_ampere_host.c:108-142) with lock-free BAR0 accesses:
@@ -1838,6 +1892,10 @@ fn register_if_ready(g: &mut Ga10xGpu) {
             | u64::from(enabled) << 40,
     );
     let nr_registered = if mode() == 3 { nr_register(g) } else { false };
+    // Managed plan S5: pre-warm the VRAM pool asynchronously at mode-3 fault-buffer registration.
+    if crate::uvm_node::managed_mode() == 3 && nr_registered {
+        crate::uvm_node::r620_vram_pool_activate(g.gpu_id);
+    }
     if irq_param() == 1 {
         if g.faults.leaf_valid {
             NR_KICKS.store(0, Ordering::Relaxed);
@@ -2558,10 +2616,10 @@ fn release_buffer(g: &mut Ga10xGpu, when: u64) {
     unregistered(g.pci, r, pages, when);
 }
 
-/// Stage S4b's counters at a registration's end, with `uvm_managed=2` in effect: lazy mmaps and the mode-1 fallbacks,
-/// blocks populated by CPU faults, by GPU faults and otherwise, failed populations (all since load).
+/// Stage S4b/S5 counters at a registration's end, with `uvm_managed` 2 or 3 in effect.
 fn note_lazy(pci: *mut c_void) {
-    if crate::uvm_node::managed_mode() != 2 {
+    let eff = crate::uvm_node::managed_mode();
+    if eff < 2 {
         return;
     }
     let c = crate::uvm_node::s4b_counters();
@@ -2573,6 +2631,17 @@ fn note_lazy(pci: *mut c_void) {
         c[4] | c[5] << 32,
         c[6] | c[7] << 32,
     );
+    if eff == 3 {
+        let s = crate::uvm_node::s5_counters();
+        ga10x_gsp::note(
+            pci,
+            b"uvm_managed: S5 VRAM residency since load (chunks popped | pool-empty fallbacks << 32, CE H2D | CE D2H << 32, chunks released | quarantined << 32, S5 SIGBUS | session-lost blocks << 32)\0",
+            s[0] | s[1] << 32,
+            s[2] | s[3] << 32,
+            s[4] | s[5] << 32,
+            s[6] | s[7] << 32,
+        );
+    }
 }
 
 fn note_stats(pci: *mut c_void, s: &rs::Stats, left: u32) {

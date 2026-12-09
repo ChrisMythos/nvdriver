@@ -48,12 +48,14 @@ fn page_trees_and_managed_ranges_are_reached_only_through_their_guards() {
     ];
     let mut seen_trees = 0;
     let mut seen_ranges = 0;
+    let mut seen_vram_pool = 0;
     for f in files {
         let lines = code(&source(f));
         for (n, l) in &lines {
             for (name, allowed) in [
                 ("PAGE_TREES", &["trees"][..]),
                 ("MANAGED_RANGES", &["ranges", "ranges_mut"][..]),
+                ("VRAM_POOL", &["vram_pool"][..]),
             ] {
                 if !l.contains(name) {
                     continue;
@@ -68,8 +70,10 @@ fn page_trees_and_managed_ranges_are_reached_only_through_their_guards() {
                 );
                 if name == "PAGE_TREES" {
                     seen_trees += 1;
-                } else {
+                } else if name == "MANAGED_RANGES" {
                     seen_ranges += 1;
+                } else {
+                    seen_vram_pool += 1;
                 }
             }
         }
@@ -80,6 +84,7 @@ fn page_trees_and_managed_ranges_are_reached_only_through_their_guards() {
         seen_ranges, 2,
         "two MANAGED_RANGES accesses (`ranges`, `ranges_mut`)"
     );
+    assert_eq!(seen_vram_pool, 1, "one VRAM_POOL access (in `vram_pool`)");
 }
 
 #[test]
@@ -92,6 +97,11 @@ fn the_accessors_take_their_guards_and_the_guards_take_their_locks() {
     ] {
         assert!(node.contains(sig), "missing `{sig}`");
     }
+    let managed = source("kernel/uvm_managed.rs");
+    assert!(
+        managed.contains("fn vram_pool(_g: &mut VramPoolGuard) -> &mut VramPoolState"),
+        "missing `vram_pool` guard accessor"
+    );
     // each guard: a private field (made only by `lock`), the C lock in `lock`, the unlock in `Drop`
     for (guard, take, give) in [
         ("PtGuard", "nv_rs_uvm_pt_lock()", "nv_rs_uvm_pt_unlock()"),
@@ -110,6 +120,11 @@ fn the_accessors_take_their_guards_and_the_guards_take_their_locks() {
             "nv_rs_uvm_block_lock(index)",
             "nv_rs_uvm_block_unlock(self.0)",
         ),
+        (
+            "VramPoolGuard",
+            "nv_rs_uvm_vram_pool_lock_acquire()",
+            "nv_rs_uvm_vram_pool_lock_release()",
+        ),
     ] {
         let imp = node
             .find(&format!("impl {guard} {{"))
@@ -122,16 +137,17 @@ fn the_accessors_take_their_guards_and_the_guards_take_their_locks() {
         let body = &node[drop_at..drop_at + 200.min(node.len() - drop_at)];
         assert!(body.contains(give), "{guard}'s Drop does not call {give}");
     }
-    // nobody builds a guard but its `lock` (`Self { _held: () }`, three of them, all in uvm_node.rs)
+    // nobody builds a guard but its `lock` (`Self { _held: () }`, four of them, all in uvm_node.rs)
     for (f, text) in [
         ("kernel/uvm_node.rs", node.clone()),
-        ("kernel/uvm_managed.rs", source("kernel/uvm_managed.rs")),
+        ("kernel/uvm_managed.rs", managed),
         ("kernel/uvm_r620.rs", source("kernel/uvm_r620.rs")),
     ] {
         for lit in [
             "PtGuard { _held",
             "ManagedWrite { _held",
             "ManagedRead { _held",
+            "VramPoolGuard { _held",
         ] {
             let n = text.matches(lit).count();
             assert_eq!(n, 0, "{f}: `{lit}` built outside its `lock`");
@@ -140,10 +156,11 @@ fn the_accessors_take_their_guards_and_the_guards_take_their_locks() {
         let n = text.matches("BlockGuard(").count() - text.matches("struct BlockGuard(").count();
         assert_eq!(n, 0, "{f}: `BlockGuard(..)` built outside its `lock`");
         let n = text.matches("Self { _held: () }").count();
-        let expected = if f == "kernel/uvm_node.rs" { 3 } else { 0 };
+        let expected = if f == "kernel/uvm_node.rs" { 4 } else { 0 };
         assert_eq!(n, expected, "{f}: guards built");
     }
-    // the C side defines the locks (including S7 FaultIntr raw spinlock, NrWork spinlock, and default-0 param)
+    // the C side defines the locks (including S5 VramPool spinlock + params + NV_RS_SYSTEM_PERCPU_WQ,
+    // and S7 FaultIntr raw spinlock, NrWork spinlock, and default-0 param)
     let c = source("../../kernel-open/nvidia/uvm_node.c");
     for def in [
         "static DECLARE_RWSEM(nv_rs_uvm_managed_sem);",
@@ -151,7 +168,11 @@ fn the_accessors_take_their_guards_and_the_guards_take_their_locks() {
         "static DEFINE_MUTEX(nv_rs_uvm_pt_mutex);",
         "static DEFINE_RAW_SPINLOCK(nv_rs_uvm_r620_intr_lock);",
         "static DEFINE_SPINLOCK(nv_rs_uvm_r620_nr_lock);",
+        "static DEFINE_SPINLOCK(nv_rs_uvm_vram_pool_lock);",
+        "static unsigned int uvm_managed = 2;",
+        "static unsigned int uvm_r620_vram_cap_mb = 4096;",
         "static unsigned int uvm_r620_fault_irq = 0;",
+        "queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_uvm_r620_vram_refill_work);",
     ] {
         assert!(c.contains(def), "uvm_node.c lacks `{def}`");
     }
@@ -185,6 +206,11 @@ fn the_fault_servicer_takes_no_global_lock() {
         // stage S4b: a lazy block's population on a GPU's first touch
         (&managed, "populate_counted"),
         (&managed, "populate_lazily"),
+        // stage S5: VRAM residency servicer and migration plan executors never take RM or global UVM locks
+        (&managed, "s5_service_fault"),
+        (&managed, "execute_make_resident_gpu"),
+        (&managed, "execute_policy_sysmem_fault"),
+        (&managed, "execute_make_resident_cpu"),
     ] {
         let b = body(text, name);
         for forbidden in [
@@ -195,9 +221,46 @@ fn the_fault_servicer_takes_no_global_lock() {
             "flush_tree_tlb",
             "ManagedWrite",
             "r620_flush_tlb",
+            "uvm_vram_grant_2m",
+            "uvm_vram_release_2m",
+            "uvm_vram_quarantine_2m",
         ] {
             assert!(!b.contains(forbidden), "`{name}` names `{forbidden}`");
         }
+    }
+    // Stage S5: dedicated refill/release work item takes RmapiNode + leaf VramPool only, NEVER any UVM lock.
+    let refill_body = body(&managed, "vram_refill_run");
+    for forbidden in [
+        "nv_rs_uvm_lock",
+        "ManagedRead",
+        "ManagedWrite",
+        "BlockGuard",
+        "PtGuard",
+        "Svc::lock",
+        "nv_rs_uvm_r620_fault_lock",
+        "Producer::lock",
+    ] {
+        assert!(
+            !refill_body.contains(forbidden),
+            "`vram_refill_run` names `{forbidden}`"
+        );
+    }
+    // Stage S5: UvmCh::Invalid quarantine runs under Producer -> VramPool ONLY, never taking RM or UVM locks.
+    let quarantine_body = body(&managed, "vram_pool_quarantine_all");
+    for forbidden in [
+        "rmapi_node_lock",
+        "nv_rs_uvm_lock",
+        "ManagedRead",
+        "ManagedWrite",
+        "BlockGuard",
+        "PtGuard",
+        "uvm_vram_release_2m",
+        "uvm_vram_quarantine_2m",
+    ] {
+        assert!(
+            !quarantine_body.contains(forbidden),
+            "`vram_pool_quarantine_all` names `{forbidden}`"
+        );
     }
     // Hardirq top half must NEVER take sleeping locks, NrWork, or workqueue APIs;
     // lockless NR peek must NEVER touch FAULTS or FaultService;

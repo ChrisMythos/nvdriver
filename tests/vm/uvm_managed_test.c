@@ -29,8 +29,15 @@
 #include <unistd.h>
 
 #define UVM_INITIALIZE 0x30000001u
+#define UVM_SET_PREFERRED_LOCATION 0x2au
+#define UVM_MIGRATE 0x33u
 #define MIB (1ul << 20)
 #define BASE 0x6f0000000000ul /* 2 MiB-aligned; offset == VA */
+
+static const uint8_t cpu_uuid[16] = {
+    0xa6, 0x5e, 0x0f, 0x4e, 0xd7, 0xd4, 0x7b, 0xa2,
+    0x50, 0x47, 0x41, 0x2c, 0x14, 0x2a, 0x77, 0x73,
+};
 
 static unsigned checks;
 static int mode;
@@ -260,7 +267,7 @@ static void case_edges(int fd)
  * more than the guest's memory, with next to nothing allocated until a page is touched. */
 static void case_bound(int fd)
 {
-    if (mode != 2) {
+    if (mode < 2) {
         void *p = mmap((void *)BASE, 512 * MIB, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, (off_t)BASE);
 
         CHECK(p == MAP_FAILED && errno == ENOMEM, "a 512 MiB range was not refused with ENOMEM: %p %s", p,
@@ -387,6 +394,7 @@ static long minor_faults(void)
 {
     struct rusage ru;
 
+    memset(&ru, 0, sizeof(ru));
     getrusage(RUSAGE_SELF, &ru);
     return ru.ru_minflt;
 }
@@ -394,7 +402,7 @@ static long minor_faults(void)
 /* I: two processes, two files, the same VA. Mode 1: process 0 mremaps a piece away, whose .open zaps its own file's
  * mapping at those offsets (unmap_mapping_range); process 1's PTEs at the same VA must survive it, so re-reading its
  * range afterwards takes no fault (with one address_space per inode it would re-fault the zapped block). */
-static void case_two_processes(void)
+static __attribute__((noinline)) void case_two_processes(void)
 {
     int to1[2], to0[2], st[2] = { 0, 0 };
     pid_t kids[2];
@@ -443,12 +451,69 @@ static void case_two_processes(void)
     }
 }
 
+/* J (mode 3, stage S5): UVM_SET_PREFERRED_LOCATION(CPU) mirrors policy into S5Block, and UVM_MIGRATE(CPU)
+ * takes mmap_read_lock between RmapiNode and Uvm to populate + vm_insert_page (MAKE_RESIDENT_AND_MAP) so
+ * reading the range afterwards takes zero minor faults. */
+static __attribute__((noinline)) void case_s5_cpu_ops(int fd)
+{
+    size_t len = 4 * MIB;
+    volatile uint32_t *p = managed_mmap(fd, BASE, len);
+    struct {
+        uint64_t base;
+        uint64_t length;
+        uint8_t preferred_location[16];
+        int32_t preferred_cpu_nid;
+        uint32_t rm_status;
+    } pref;
+    struct {
+        uint64_t base;
+        uint64_t length;
+        uint8_t destination_uuid[16];
+        uint32_t flags;
+        uint32_t pad0;
+        uint64_t semaphore_address;
+        uint32_t semaphore_payload;
+        int32_t cpu_numa_node;
+        uint64_t user_space_start;
+        uint64_t user_space_length;
+        uint32_t rm_status;
+        uint32_t pad1;
+    } mig;
+    long before;
+
+    memset(&pref, 0, sizeof(pref));
+    pref.base = BASE;
+    pref.length = len;
+    memcpy(pref.preferred_location, cpu_uuid, sizeof(cpu_uuid));
+    pref.preferred_cpu_nid = -1;
+    pref.rm_status = 0xdeadbeefu;
+    CHECK(ioctl(fd, UVM_SET_PREFERRED_LOCATION, &pref) == 0 && pref.rm_status == 0,
+          "UVM_SET_PREFERRED_LOCATION(CPU) rmStatus 0x%x", pref.rm_status);
+
+    memset(&mig, 0, sizeof(mig));
+    mig.base = BASE;
+    mig.length = len;
+    memcpy(mig.destination_uuid, cpu_uuid, sizeof(cpu_uuid));
+    mig.cpu_numa_node = -1;
+    mig.rm_status = 0xdeadbeefu;
+    CHECK(ioctl(fd, UVM_MIGRATE, &mig) == 0 && mig.rm_status == 0,
+          "UVM_MIGRATE(CPU) rmStatus 0x%x", mig.rm_status);
+
+    before = minor_faults();
+    CHECK(nonzero(p, len) == 0, "S5 UVM_MIGRATE(CPU) pages are not zero");
+    CHECK(minor_faults() == before, "S5 UVM_MIGRATE(CPU) did not map CPU pages (%ld -> %ld faults)",
+          before, minor_faults());
+    fill(p, len, 0x55aa1234u);
+    CHECK(mismatches(p, len, 0x55aa1234u) == 0, "S5 UVM_MIGRATE(CPU) pages lost written data");
+    CHECK(munmap((void *)p, len) == 0, "munmap: %s", strerror(errno));
+}
+
 int main(int argc, char **argv)
 {
     int fd;
 
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (argc != 2 || argv[1][0] < '0' || argv[1][0] > '2') {
+    if (argc != 2 || argv[1][0] < '0' || argv[1][0] > '3') {
         printf("NV_RS_VM_UVM_FAIL usage\n");
         return 2;
     }
@@ -460,8 +525,10 @@ int main(int argc, char **argv)
     case_edges(fd);
     case_no_leak(fd);
     case_bound(fd);
-    if (mode == 2)
+    if (mode >= 2)
         case_lazy_blocks(fd);
+    if (mode == 3)
+        case_s5_cpu_ops(fd);
     if (mode >= 1)
         case_mremap(fd);
     case_fork(fd);

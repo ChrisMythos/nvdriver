@@ -394,9 +394,12 @@ fn poll(g: &mut Ga10xGpu) -> Option<u64> {
 }
 
 /// Invalid for the rest of the session; the caller holds the producer mutex ([`set_state`]).
+/// Managed plan S5 (`lock_order::uvmch_invalid_quarantine`): also quarantines `UvmPmmPool` under the strict leaf
+/// `VramPool` spinlock (`Producer -> VramPool`) so no chunk touched by this channel ever returns to RM's allocator.
 fn invalid(g: &mut Ga10xGpu) {
     set_state(g, ChState::Invalid);
     g.uvmch.failed = true;
+    crate::uvm_node::r620_vram_pool_quarantine_all(g.gpu_id);
 }
 
 /// A push begun on the channel ([`begin_push`]): its methods go into [`Self::push`]; [`end_push`] submits it. It holds the ring
@@ -773,6 +776,9 @@ pub(crate) fn gpu_released(gpu_id: u32, owner: usize) {
         // S3b / S7; stock's `remove_gpu`: `uvm_parent_gpu_disable_isr`, then `deinit_gpu`, then `deinit_parent_gpu` ->
         // the fault buffer's deinit, uvm_gpu.c:2886-2900, 1805-1814); nothing with 0 or 1
         crate::uvm_r620::before_channel_destroy(g);
+        // managed plan S5: disarm refill and release/quarantine buffered VRAM pool chunks under RmapiNode before
+        // destroying UvmCh
+        crate::uvm_node::r620_vram_pool_last_release(g.gpu_id);
         destroy(g);
         crate::uvm_r620::last_release(g);
     }
@@ -1728,6 +1734,16 @@ pub(crate) fn push_live(
     gpu_id: u32,
     body: impl FnOnce(&mut Push<PbSink>) -> uvm_push::Result<()>,
 ) -> Result<(), i32> {
+    push_live_tracked(gpu_id, body).map(|_| ())
+}
+
+/// [`push_live`] returning the completed tracking semaphore payload (managed plan S5: recorded in
+/// `BlockResidency::last_ce_payload` so block teardown waits for CE progress before freeing chunks).
+#[inline(never)]
+pub(crate) fn push_live_tracked(
+    gpu_id: u32,
+    body: impl FnOnce(&mut Push<PbSink>) -> uvm_push::Result<()>,
+) -> Result<u64, i32> {
     let (build, payload) = {
         let producer = Producer::lock();
         let Some(g) = live(gpu_id, None) else {
@@ -1739,7 +1755,39 @@ pub(crate) fn push_live(
         body(&mut pushing.push).map_err(push_errno)?;
         (build, end_push_with(g, pushing, Token::Built)?)
     };
-    wait_live(gpu_id, build, payload)
+    wait_live(gpu_id, build, payload)?;
+    Ok(payload)
+}
+
+/// Current completed tracking semaphore payload of the R620 GPU `gpu_id`'s `UvmCh` (managed plan S5 teardown):
+/// `None` if the channel is `Off` or `Invalid`. Takes only the producer mutex.
+pub(crate) fn progress(gpu_id: u32) -> Option<u64> {
+    let _p = Producer::lock();
+    let g = live(gpu_id, None)?;
+    poll(g)
+}
+
+/// Waits until the R620 GPU `gpu_id`'s `UvmCh` tracking semaphore reaches or passes `target_payload`
+/// (managed plan S5 `PlanStep::WaitUvmChTracker`). Takes only the producer mutex per poll.
+#[inline(never)]
+pub(crate) fn wait_tracker(gpu_id: u32, target_payload: u64) -> Result<(), i32> {
+    if target_payload == 0 {
+        return Ok(());
+    }
+    let build = {
+        let _p = Producer::lock();
+        let Some(g) = live(gpu_id, None) else {
+            return Err(EIO);
+        };
+        if poll(g).is_none() {
+            return Err(EIO);
+        }
+        if g.uvmch.ring.completed(target_payload) {
+            return Ok(());
+        }
+        LIVE_BUILD.load(Ordering::Acquire)
+    };
+    wait_live(gpu_id, build, target_payload)
 }
 
 /// Whether the channel of the R620 GPU `gpu_id` is Ready and takes pushes, for a caller without the RM API node's lock

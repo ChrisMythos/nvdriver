@@ -34,7 +34,7 @@ pub const fn faults_mode(param: u32) -> u32 {
 /// S4a does not hold at load.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceFallback {
-    /// `uvm_managed` is neither 1 nor 2: only the block table of those modes is serviced (mode 0's eager 4 KiB ranges
+    /// `uvm_managed` is not 1, 2 or 3: only the block table of those modes is serviced (mode 0's eager 4 KiB ranges
     /// have no blocks).
     ManagedMode(u32),
     /// `uvm_r620_kchan` is not 2: the managed path's own invalidates would go to the runtime worker under the managed
@@ -43,15 +43,15 @@ pub enum ServiceFallback {
 }
 
 /// The mode the R620 fault buffer runs in, from the three module parameters read at load: `uvm_r620_faults` as
-/// [`faults_mode`] reads it, except that 3 needs `uvm_managed` 1 or 2 (stage S4b's lazy mode 2 relies on it:
-/// `managed::managed_mode`) and `uvm_r620_kchan=2`, else it runs as 2 and the reason comes back (the kernel side notes
-/// it once and counts it: fail safe to the lower mode).
+/// [`faults_mode`] reads it, except that 3 needs `uvm_managed` 1, 2 or 3 (stage S4b's lazy mode 2 and stage S5's
+/// VRAM residency mode 3 rely on it: `managed::managed_mode`) and `uvm_r620_kchan=2`, else it runs as 2 and the
+/// reason comes back (the kernel side notes it once and counts it: fail safe to the lower mode).
 pub const fn service_mode(faults: u32, managed: u32, kchan: u32) -> (u32, Option<ServiceFallback>) {
     let m = faults_mode(faults);
     if m != 3 {
         return (m, None);
     }
-    if managed != 1 && managed != 2 {
+    if managed != 1 && managed != 2 && managed != 3 {
         return (2, Some(ServiceFallback::ManagedMode(managed)));
     }
     if kchan != 2 {
