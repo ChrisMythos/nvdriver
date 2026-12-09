@@ -2818,9 +2818,11 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
     }
 }
 
-/// One pass of the R620 replayable fault buffer's poller (managed plan S3b, `uvm_r620_faults=2`; `uvm_r620::poll`):
-/// 1 when it fetched entries (the work runs again at once), else 0. Without a registered buffer (every other mode, the
-/// QEMU guest) it does nothing and answers 0.
+/// One pass of the R620 replayable fault buffer's poller (managed plan S3b, `uvm_r620_faults=2`; `uvm_r620::poll`) and
+/// when the work runs next, `r620_poll::NextPoll::encode`: 1 at once (entries were fetched), `POLL_SHORT_FLAG` | us
+/// after a short sleep (an empty pass inside the active window), 0 after a jiffy. Without a registered buffer (every
+/// other mode) it does nothing and answers 0. The QEMU guest's stub answers at once, short and jiffy in turn, so its
+/// start/stop test runs the work item through each.
 ///
 /// # Safety
 /// Called only by `nv_rs_uvm_r620_fault_work` (uvm_node.c), which holds the fault service mutex around it and none of
@@ -2829,16 +2831,23 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
 pub unsafe extern "C" fn nv_rs_uvm_r620_fault_service() -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
     {
-        crate::uvm_r620::poll()
+        crate::uvm_r620::poll().encode()
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        GUEST_R620_FAULT_PASSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        0
+        use nv_rs_core::uvm::r620_poll::{NextPoll, SHORT_POLL_US};
+        let pass = GUEST_R620_FAULT_PASSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        match pass % 3 {
+            0 => NextPoll::Now,
+            1 => NextPoll::Short(SHORT_POLL_US),
+            _ => NextPoll::Jiffy,
+        }
+        .encode()
     }
 }
 
-/// The QEMU guest's count of poller passes (no GPU: each pass is idle), for its start/stop test of the work item.
+/// The QEMU guest's count of poller passes (no GPU: no pass services anything), for its start/stop test of the work
+/// item.
 #[cfg(nv_rs_edu_guest)]
 static GUEST_R620_FAULT_PASSES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 

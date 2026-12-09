@@ -41,11 +41,13 @@
 //!   UVM's `fault_buffer_reinit_replayable_faults` (GET, PUT, prefetch faults enabled; uvm_gpu_replayable_faults.c:
 //!   120-136, 215-216) and the poller started.
 //! - The poller (`nv_rs_uvm_r620_fault_work`, uvm_node.c): a delayed work for the registration's whole life, requeued
-//!   at once while a pass fetched entries, else after one jiffy; stock's bottom half runs when the interrupt's top half
-//!   finds faults pending (uvm_gpu_isr.c:86-120), this driver owns no interrupt (U11). Each pass ([`poll`]) holds the
-//!   fault service mutex (stock's replayable `service_lock`) and runs `r620_service::service_pass`: GET/PUT and
-//!   PAGE_FAULT_CTRL through lock-free BAR0 accesses, the cancels and replays pushed on the UVM kernel channel
-//!   (`ga10x_uvmch::push_live`). It takes no RM API node lock, no `nv_rs_uvm_lock` and no runtime-worker request.
+//!   at once while a pass fetched entries, after a 20-30 us sleep in the work item while the last pass that fetched any
+//!   ended less than 2 ms ago, else after one jiffy (`nv_rs_core::uvm::r620_poll`, a bounded deviation); stock's bottom
+//!   half runs when the interrupt's top half finds faults pending (uvm_gpu_isr.c:86-120), this driver owns no
+//!   interrupt (U11). Each pass ([`poll`]) holds the fault service mutex (stock's replayable `service_lock`) and runs
+//!   `r620_service::service_pass`: GET/PUT and PAGE_FAULT_CTRL through lock-free BAR0 accesses, the cancels and
+//!   replays pushed on the UVM kernel channel (`ga10x_uvmch::push_live`). It takes no RM API node lock, no
+//!   `nv_rs_uvm_lock` and no runtime-worker request.
 //! - The instance table ([`channel_entered`] / [`channel_released`] / [`tree_destroyed`]): each retained channel with
 //!   the PDB of its GPU VA space's tree, keyed by its token; a GR channel's release flushes the buffer before its entry
 //!   is gone for good (`uvm_deferred_free_object_channel`, uvm_va_space.c:2043-2066); a VA space whose tree goes with
@@ -83,6 +85,7 @@ use nv_rs_core::uvm::r620_faults::{
     Unfit,
 };
 use nv_rs_core::uvm::r620_nonreplay as nr;
+use nv_rs_core::uvm::r620_poll::{NextPoll, PollStats};
 use nv_rs_core::uvm::r620_service::{
     self as rs, BufferIo, Cancel, Event, Hold, InstanceTable, Lock, RegisterFail, ServiceIo,
     ServiceLock, ServiceState, Unregistered, Work,
@@ -473,6 +476,9 @@ struct Faults {
     noted_cancels: u32,
     noted_passes: u32,
     noted_errors: u32,
+    /// The poller's interval and its counts in this registration (`r620_poll`; reported at the unregistration, never
+    /// capped).
+    poll: PollStats,
     /// Buffers kept because GSP-RM did not confirm their UNREGISTER (or REGISTER).
     kept: u32,
     // ---- mode 3 (managed plan S4a) ----
@@ -564,6 +570,7 @@ static mut FAULTS: Faults = Faults {
     noted_cancels: 0,
     noted_passes: 0,
     noted_errors: 0,
+    poll: PollStats::EMPTY,
     kept: 0,
     noted_serviced: 0,
     nr: NR_EMPTY,
@@ -838,16 +845,19 @@ fn note_cancel(pci: *mut c_void, f: &Fault, how: Cancel) {
 }
 
 /// One pass of the poller (`nv_rs_uvm_r620_fault_work`, uvm_node.c, which holds the fault service mutex around it):
-/// `r620_service::service_pass` over the registered buffer. 1: entries were fetched (the work runs again at once),
-/// 0: idle or nothing registered. Takes no lock beyond the UVM channel's producer (per push and poll).
+/// `r620_service::service_pass` over the registered buffer, then when the work runs again
+/// (`r620_poll::PollStats::after_pass`): at once when entries were fetched, after a short sleep when the last pass that
+/// fetched any ended less than `r620_poll::ACTIVE_WINDOW_NS` ago, else after a jiffy (also when nothing is
+/// registered). Takes no lock beyond the UVM channel's producer (per push and poll).
 #[inline(never)]
-pub(crate) fn poll() -> u32 {
+pub(crate) fn poll() -> NextPoll {
     // the caller holds the service mutex
     let f = unsafe { &mut *ptr::addr_of_mut!(FAULTS) };
     if !f.registered || f.owed || f.lost || f.work.is_null() || f.table.is_null() || f.cpu.is_null()
     {
-        return 0;
+        return NextPoll::Jiffy;
     }
+    let start = ga10x_gsp::precise_ns();
     let lock = ServiceLock::taken();
     let mut hw = Hw::of(f);
     let table = unsafe { &*f.table };
@@ -878,7 +888,7 @@ pub(crate) fn poll() -> u32 {
                 0,
                 0,
             );
-            return 0;
+            return NextPoll::Jiffy;
         }
         if f.noted_errors < NOTED_ERRORS {
             f.noted_errors += 1;
@@ -903,7 +913,8 @@ pub(crate) fn poll() -> u32 {
     } else {
         0
     };
-    u32::from(pass.fetched > 0 || popped > 0)
+    let fetched = pass.fetched > 0 || popped > 0;
+    f.poll.after_pass(start, ga10x_gsp::precise_ns(), fetched)
 }
 
 /// The most non-replayable faults one pass services (stock pops every entry, nv_gpu_ops.c:10055-10063); the rest wait
@@ -1358,6 +1369,7 @@ fn register_if_ready(g: &mut Ga10xGpu) {
         f.noted_passes = 0;
         f.noted_errors = 0;
         f.noted_serviced = 0;
+        f.poll = PollStats::EMPTY;
         f.kq.clear();
         f.noted_stale = 0;
         f.noted_rm_freed = 0;
@@ -1913,7 +1925,7 @@ fn release_buffer(g: &mut Ga10xGpu, when: u64) {
     let me: *mut Ga10xGpu = g;
     // stopped before the channel went; again here (idempotent) in case that hook did not run
     unsafe { nv_rs_uvm_r620_fault_poll_stop() };
-    let (token, cpu, pages, stats, left, nrs) = {
+    let (token, cpu, pages, stats, left, nrs, polls) = {
         let svc = Svc::lock();
         let f = svc.faults();
         if !f.registered || f.owed || f.layer != me {
@@ -1924,11 +1936,12 @@ fn release_buffer(g: &mut Ga10xGpu, when: u64) {
         rs::stop(&mut hw, &lock, &mut f.st);
         let left = unsafe { (*f.table).len };
         let nrs = take_nr(f);
-        let out = (f.token, f.cpu, f.pages, f.st.stats, left, nrs);
+        let out = (f.token, f.cpu, f.pages, f.st.stats, left, nrs, f.poll);
         clear_registration(f);
         out
     };
     note_stats(g.pci, &stats, left);
+    note_polls(g.pci, &polls);
     note_lazy(g.pci);
     // the non-replayable shadow buffer first, as stock's `nvGpuOpsDestroyFaultInfo` unregisters it before the
     // MMU_FAULT_BUFFER object (and with it the replayable buffer) goes (nv_gpu_ops.c:9881-9893)
@@ -1979,6 +1992,20 @@ fn note_stats(pci: *mut c_void, s: &rs::Stats, left: u32) {
         s.fetched,
         s.cancels_global | s.cancels_va << 32,
         s.replays | (s.prefetch_disables + s.prefetch_enables) << 32 | u64::from(left) << 48,
+    );
+}
+
+/// The poller's intervals over the registration (`r620_poll::PollStats::summary`; one line per registration, not
+/// rate-limited).
+fn note_polls(pci: *mut c_void, p: &PollStats) {
+    let [a, b, c, d] = p.summary();
+    ga10x_gsp::note(
+        pci,
+        b"R620 faults: poll intervals since the registration (empty passes, short re-polls | jiffy sleeps << 32, passes that found entries after a short re-poll | after a jiffy sleep << 32, longest wait before those in us | total wait before those after a short re-poll in us << 32)\0",
+        a,
+        b,
+        c,
+        d,
     );
 }
 
@@ -2041,6 +2068,7 @@ pub(crate) fn session_end(g: &mut Ga10xGpu) {
     // the kill work finds nothing more (the channels go with the session)
     f.kq.clear();
     note_stats(f.pci, &f.st.stats, left);
+    note_polls(f.pci, &f.poll);
 }
 
 /// The non-replayable buffer's state taken out of `f` (under the service mutex) when it is registered; the kill queue

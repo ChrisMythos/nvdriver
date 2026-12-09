@@ -413,10 +413,12 @@ static void rmapi_retire_ada(void)
 
 #ifdef NV_RS_GUEST_UVM_NODE
 /* The R620 replayable fault poller's work item (uvm_node.c, managed plan S3b, uvm_r620_faults=2) started and stopped
- * three times, as a registration and an unregistration start and stop it: while started the work must run (the
- * guest's Rust pass is a stub that counts and answers idle, so it requeues after a jiffy), and after the synchronous
- * stop it must never run again; the fault service mutex is taken and dropped while the work may run, as a channel
- * release takes it. No GPU, no fault buffer and no lockdep in this guest. Reports NV_RS_VM_R620_POLL_PASS or _FAIL. */
+ * three times, as a registration and an unregistration start and stop it: while started the work must run through
+ * each of its intervals (the guest's Rust pass is a stub that counts and answers at once, a short re-poll and a jiffy
+ * in turn, r620_poll.rs), so at least two full rounds of three passes run in 30 ms only if the short re-poll's sleep
+ * requeues the work; after the synchronous stop it must never run again, whichever interval it was in; the fault
+ * service mutex is taken and dropped while the work may run, as a channel release takes it. No GPU, no fault buffer
+ * and no lockdep in this guest. Reports NV_RS_VM_R620_POLL_PASS or _FAIL. */
 void nv_rs_uvm_r620_fault_poll_start(void);
 void nv_rs_uvm_r620_fault_poll_stop(void);
 void nv_rs_uvm_r620_fault_lock(void);
@@ -438,7 +440,7 @@ static void r620_fault_poll_cycles(void)
         after = nv_rs_uvm_r620_fault_guest_passes();
         msleep(20);
         settled = nv_rs_uvm_r620_fault_guest_passes();
-        if (after == before || settled != after) {
+        if (after - before < 6 || settled != after) {
             pr_err("NV_RS_VM_R620_POLL_FAIL cycle %d passes %u %u %u\n", i, before, after, settled);
             return;
         }

@@ -35,6 +35,7 @@ pub mod perf_heuristics;
 pub mod pushbuffer;
 pub mod r620_faults;
 pub mod r620_nonreplay;
+pub mod r620_poll;
 pub mod r620_service;
 pub mod replayable_faults;
 pub mod status;
@@ -52,6 +53,8 @@ mod managed_tests;
 mod r620_faults_tests;
 #[cfg(test)]
 mod r620_nonreplay_tests;
+#[cfg(test)]
+mod r620_poll_tests;
 #[cfg(test)]
 mod r620_service_tests;
 #[cfg(test)]

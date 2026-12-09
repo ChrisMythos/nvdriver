@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 /* Character-device adapter for /dev/nvidia-rs-uvm. User memory is copied here;
  * all UVM ioctl and VA-space rules live in Rust (src/nvidia/src/uvm). */
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
@@ -366,8 +367,18 @@ void nv_rs_uvm_fault_poll_stop(void)
  * Stock services the buffer in a bottom half that the interrupt's top half schedules while faults are pending
  * (uvm_gpu_isr.c:86-120, 592-623), holding the GPU's replayable service_lock for the whole pass; this driver owns no
  * interrupt for it (managed plan U11), so a delayed work polls for the registration's whole life (started after the
- * REGISTER, stopped before the UNREGISTER), requeued at once while a pass fetched entries, else after one jiffy. It is
- * not the GV100 poller above and never runs on that path.
+ * REGISTER, stopped before the UNREGISTER). It is not the GV100 poller above and never runs on that path.
+ *
+ * The interval is adaptive (src/nvidia/src/uvm/r620_poll.rs, a bounded deviation that approximates the interrupt's
+ * latency until plan stage S7 delivers it): the pass answers when the work runs next. At once after a pass that
+ * fetched entries (requeued with no delay); after an empty pass within about 2 ms of the last one that fetched any, a
+ * usleep_range of 20-30 us in this work item with the service mutex dropped, then requeued with no delay; otherwise
+ * after one jiffy, as before, so an idle registration costs what it did. The short sleep is taken in the work item
+ * itself rather than from an hrtimer or a kthread: an hrtimer callback cannot take the service mutex, so it would only
+ * queue this work and add a second object whose re-arm races poll_stop, and a kthread would add a creation failure
+ * under the RM API node lock and a task to stop at module unload. Here poll_stop's cancel_delayed_work_sync stays the
+ * whole teardown: it waits for a running pass and its sleep (at most 30 us more), and the work requeues itself only
+ * while active, so nothing of the poller runs after it returns.
  *
  * nv_rs_uvm_r620_fault_mutex is stock's service_lock: the pass holds it and, per push and per poll, takes only the UVM
  * kernel channel's producer (nv_rs_uvm_kchan_mutex) under it (mode 3's block service also managed_sem for reading, a
@@ -385,18 +396,30 @@ static void nv_rs_uvm_r620_fault_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_uvm_r620_fault_work, nv_rs_uvm_r620_fault_work_fn);
 extern u32 nv_rs_uvm_r620_fault_service(void);
 
+/* nv_rs_uvm_r620_fault_service's answer (r620_poll::NextPoll::encode): 0 a jiffy, 1 at once, this flag | us a short
+ * sleep first (r620_poll::POLL_SHORT_FLAG); the sleep's slack is r620_poll::SHORT_POLL_SLACK_US. */
+#define NV_RS_R620_POLL_SHORT 0x80000000u
+#define NV_RS_R620_POLL_SLACK_US 10u
+
 static void nv_rs_uvm_r620_fault_work_fn(struct work_struct *work)
 {
-    u32 more;
+    u32 next;
+    u32 us;
 
     (void)work;
     if (!atomic_read(&nv_rs_uvm_r620_fault_active))
         return;
     mutex_lock(&nv_rs_uvm_r620_fault_mutex);
-    more = nv_rs_uvm_r620_fault_service();
+    next = nv_rs_uvm_r620_fault_service();
     mutex_unlock(&nv_rs_uvm_r620_fault_mutex);
+    if (next & NV_RS_R620_POLL_SHORT) {
+        /* the service mutex is not held across the sleep */
+        us = next & ~NV_RS_R620_POLL_SHORT;
+        if (us != 0 && atomic_read(&nv_rs_uvm_r620_fault_active))
+            usleep_range(us, us + NV_RS_R620_POLL_SLACK_US);
+    }
     if (atomic_read(&nv_rs_uvm_r620_fault_active))
-        schedule_delayed_work(&nv_rs_uvm_r620_fault_work, more ? 0 : 1);
+        schedule_delayed_work(&nv_rs_uvm_r620_fault_work, next != 0 ? 0 : 1);
 }
 
 void nv_rs_uvm_r620_fault_lock(void);
@@ -418,7 +441,7 @@ void nv_rs_uvm_r620_fault_poll_start(void)
     schedule_delayed_work(&nv_rs_uvm_r620_fault_work, 1);
 }
 
-/* Synchronous: a pass in progress ends first (the work requeues itself only while active, and
+/* Synchronous: a pass in progress and its short sleep end first (the work requeues itself only while active, and
  * cancel_delayed_work_sync handles a self-requeueing work). Never called with nv_rs_uvm_r620_fault_mutex held. */
 void nv_rs_uvm_r620_fault_poll_stop(void);
 void nv_rs_uvm_r620_fault_poll_stop(void)
