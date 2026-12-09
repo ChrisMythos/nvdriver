@@ -491,6 +491,8 @@ struct Faults {
     kq: nr::KillQueue,
     /// Kills the kill work dropped as stale and noted (rate limit).
     noted_stale: u32,
+    /// Kills dropped because the kill queue was full and noted (rate limit).
+    noted_kill_drops: u32,
     /// Channels RM freed while still in the instance table (their instance blocks free for reuse before UVM released
     /// them), and how many of those were noted; the buffers' flush that stock does at a channel's deferred free
     /// (uvm_va_space.c:2049-2061) is then owed before the next channel enters the table ([`rm_freed`],
@@ -499,12 +501,13 @@ struct Faults {
     noted_rm_freed: u32,
     flush_owed: bool,
     gr_flush_owed: bool,
-    /// The runlists' PRI bases from the device info table (table order), for the CHRAM clear.
+    /// The deduplicated, non-zero runlist PRI bases from the device info table (table order), for the CHRAM clear.
     bases: [nr::RunlistBases; MAX_BASES],
     nbases: u32,
 }
 
-const MAX_BASES: usize = 32;
+/// Distinct valid runlists stored for the CHRAM clear (deduplicated and zero-base filtered via [`nr::push_bases`]).
+const MAX_BASES: usize = 64;
 
 /// Mode 3's non-replayable client shadow buffer (kern_gmmu.c:1491-1676, 1713-1856): the queue header's page and the
 /// buffer's pages, both CPU-cached system memory, and its service counts.
@@ -524,6 +527,8 @@ struct Nr {
     clear_failed: u64,
     corrupt: u64,
     noted: u32,
+    /// Cumulative fatal kills dropped because `kq` was full (snapshotted at unregister).
+    kill_dropped: u64,
 }
 
 const NR_EMPTY: Nr = Nr {
@@ -546,6 +551,7 @@ const NR_EMPTY: Nr = Nr {
     clear_failed: 0,
     corrupt: 0,
     noted: 0,
+    kill_dropped: 0,
 };
 
 const NO_BASES: nr::RunlistBases = nr::RunlistBases {
@@ -576,6 +582,7 @@ static mut FAULTS: Faults = Faults {
     nr: NR_EMPTY,
     kq: nr::KillQueue::EMPTY,
     noted_stale: 0,
+    noted_kill_drops: 0,
     rm_freed: 0,
     noted_rm_freed: 0,
     flush_owed: false,
@@ -907,8 +914,9 @@ pub(crate) fn poll() -> NextPoll {
         }
     }
     // mode 3: the non-replayable client shadow buffer after the replayable one (stock services them in separate bottom
-    // halves of the same interrupt, uvm_gpu_isr.c:86-200; here one poller and one service mutex)
-    let popped = if f.nr.registered && !f.nr.owed && !f.lost {
+    // halves of the same interrupt, uvm_gpu_isr.c:86-200; here one poller and one service mutex). Once header
+    // corruption is latched (`f.nr.corrupt > 0`), short-circuit so `nr_pass` is never re-entered on a corrupt queue.
+    let popped = if nr::can_poll(f.nr.registered, f.nr.owed, f.lost, f.nr.corrupt) {
         nr_pass(f)
     } else {
         0
@@ -922,6 +930,8 @@ pub(crate) fn poll() -> NextPoll {
 const NR_PER_PASS: u32 = 256;
 /// How many non-replayable faults a registration notes.
 const NR_NOTED: u32 = 32;
+/// How many full-kill-queue drops a registration notes (rate limit).
+const NOTED_KILL_DROPS: u32 = 16;
 /// The most 1 us spins the CHRAM clear waits for the channel's FAULTED bit (stock's `UVM_SPIN_WHILE` spins until it is
 /// set, uvm_ampere_host.c:128-130).
 const FAULTED_SPIN_US: u32 = 10_000;
@@ -937,6 +947,7 @@ struct NrHw<'a> {
     capacity: u32,
     bases: &'a [nr::RunlistBases],
     kq: &'a mut nr::KillQueue,
+    noted_kill_drops: u32,
 }
 
 impl nr::QueueMem for NrHw<'_> {
@@ -1013,9 +1024,22 @@ impl nr::NrIo for NrHw<'_> {
     }
 
     /// `schedule_kill_channel` (uvm_gpu_non_replayable_faults.c:572-603): the packet queued with its channel's
-    /// identity ([`nr::KillQueue::push`]) and the kill work scheduled.
+    /// identity ([`nr::KillQueue::push`]) and the kill work scheduled. If the queue is ever full, emit a bounded
+    /// diagnostic immediately and still schedule the kill work so the queue drains promptly.
     fn kill(&mut self, ch: &nr::NrChannel, packet: &[u32; 8]) -> bool {
         if !self.kq.push(ch, packet) {
+            if self.noted_kill_drops < NOTED_KILL_DROPS {
+                self.noted_kill_drops += 1;
+                ga10x_gsp::error(
+                    self.pci,
+                    b"R620 faults: non-replayable kill queue full, fatal fault dropped (ChID | runlist << 32, instance | aperture << 62, queued | capacity << 32, dropped total)\0",
+                    u64::from(ch.chid) | u64::from(ch.runlist) << 32,
+                    ch.inst_ptr | (ch.aperture as u64) << 62,
+                    u64::from(self.kq.len) | (nr::KILL_QUEUE as u64) << 32,
+                    self.kq.dropped_total,
+                );
+            }
+            unsafe { nv_rs_uvm_r620_kill_schedule() };
             return false;
         }
         unsafe { nv_rs_uvm_r620_kill_schedule() };
@@ -1028,7 +1052,7 @@ impl nr::NrIo for NrHw<'_> {
 /// (`r620_nonreplay::service_one`, against the instance table, whose kill flags it sets), at most [`NR_PER_PASS`]; a
 /// failed invalidate stops servicing (`lost`). How many were popped.
 fn nr_pass(f: &mut Faults) -> u32 {
-    if f.table.is_null() {
+    if f.table.is_null() || !nr::can_poll(f.nr.registered, f.nr.owed, f.lost, f.nr.corrupt) {
         return 0;
     }
     // the table is on the heap, apart from `f` (kept for the module's life once allocated); the service mutex is held
@@ -1043,6 +1067,7 @@ fn nr_pass(f: &mut Faults) -> u32 {
         capacity: f.nr.geo.capacity,
         bases: &f.bases[..nbases],
         kq: &mut f.kq,
+        noted_kill_drops: f.noted_kill_drops,
     };
     let cap = f.nr.geo.capacity;
     let mut popped = 0u32;
@@ -1112,6 +1137,9 @@ fn nr_pass(f: &mut Faults) -> u32 {
             break;
         }
     }
+    let noted_kill_drops = io.noted_kill_drops;
+    drop(io);
+    f.noted_kill_drops = noted_kill_drops;
     if lost {
         f.lost = true;
         ga10x_gsp::error(
@@ -1131,15 +1159,15 @@ fn nr_pass(f: &mut Faults) -> u32 {
 /// channel or its client): every packet queued now is popped and serviced as the poller would, so a released channel's
 /// packets come back ignored (unknown instance) before its instance block can be reused and the next channel there
 /// blamed for them (uvm_va_space.c:2049-2054: "All channels can generate non-replayable faults, so all must flush").
-/// Bounded: the passes that cover a full queue, plus one. Nothing when the shadow buffer is not registered, owed, or
-/// servicing stopped (`lost`).
+/// Bounded: the passes that cover a full queue, plus one. Nothing when the shadow buffer is not registered, owed,
+/// corrupt, or servicing stopped (`lost`).
 fn nr_drain_locked(f: &mut Faults) {
-    if !f.nr.registered || f.nr.owed || f.lost {
+    if !nr::can_poll(f.nr.registered, f.nr.owed, f.lost, f.nr.corrupt) {
         return;
     }
     let passes = f.nr.geo.capacity.div_ceil(NR_PER_PASS).saturating_add(1);
     for _ in 0..passes {
-        if f.lost || nr_pass(f) == 0 {
+        if f.lost || f.nr.corrupt != 0 || nr_pass(f) == 0 {
             break;
         }
     }
@@ -1254,7 +1282,9 @@ fn clear_registration(f: &mut Faults) {
     f.lost = false;
     // a registration from an earlier session forgotten with its non-replayable buffer: those pages are kept too
     f.nr = NR_EMPTY;
-    f.kq.clear();
+    f.kq.reset();
+    f.noted_kill_drops = 0;
+    f.nbases = 0;
     f.flush_owed = false;
     f.gr_flush_owed = false;
     f.layer = ptr::null_mut();
@@ -1370,8 +1400,9 @@ fn register_if_ready(g: &mut Ga10xGpu) {
         f.noted_errors = 0;
         f.noted_serviced = 0;
         f.poll = PollStats::EMPTY;
-        f.kq.clear();
+        f.kq.reset();
         f.noted_stale = 0;
+        f.noted_kill_drops = 0;
         f.noted_rm_freed = 0;
         f.flush_owed = false;
         f.gr_flush_owed = false;
@@ -1511,7 +1542,7 @@ fn nr_register(g: &mut Ga10xGpu) {
         }
     }
     let n = g.num_engines.min(g.engines.len());
-    {
+    let (nbases, bases_overflow) = {
         let svc = Svc::lock();
         let f = svc.faults();
         f.nr = Nr {
@@ -1523,18 +1554,31 @@ fn nr_register(g: &mut Ga10xGpu) {
             cpu,
             ..NR_EMPTY
         };
-        // each engine's bases in table order, one field at a time (no array copy in the kernel object)
+        // deduplicated valid non-zero runlist bases in table order (skipping zero-base duplicates such as NVJPEG2)
         let mut nbases = 0usize;
+        let mut overflow = 0u32;
         for e in &g.engines[..n] {
-            if nbases < MAX_BASES {
-                let b = &mut f.bases[nbases];
-                b.runlist = e.runlist;
-                b.runlist_pri_base = e.runlist_pri_base;
-                b.chram_pri_base = e.chram_pri_base;
-                nbases += 1;
+            let b = nr::RunlistBases {
+                runlist: e.runlist,
+                runlist_pri_base: e.runlist_pri_base,
+                chram_pri_base: e.chram_pri_base,
+            };
+            if !nr::push_bases(&mut f.bases, &mut nbases, b) {
+                overflow = overflow.saturating_add(1);
             }
         }
         f.nbases = nbases as u32;
+        (nbases, overflow)
+    };
+    if bases_overflow > 0 {
+        ga10x_gsp::error(
+            pci,
+            b"R620 faults: runlist PRI base table full, some runlists omitted (stored, capacity, omitted, engines)\0",
+            nbases as u64,
+            MAX_BASES as u64,
+            u64::from(bases_overflow),
+            n as u64,
+        );
     }
     ga10x_gsp::note(
         pci,
@@ -1658,6 +1702,16 @@ fn nr_unregister(
                 when,
             );
         }
+    }
+    if n.kill_dropped > 0 {
+        ga10x_gsp::error(
+            pci,
+            b"R620 faults: fatal non-replayable kills dropped while kill queue was full during this registration (dropped total, queue capacity, killed, popped)\0",
+            n.kill_dropped,
+            nr::KILL_QUEUE as u64,
+            n.killed,
+            n.pops,
+        );
     }
 }
 
@@ -2074,11 +2128,13 @@ pub(crate) fn session_end(g: &mut Ga10xGpu) {
 /// The non-replayable buffer's state taken out of `f` (under the service mutex) when it is registered; the kill queue
 /// emptied (its channels go with the GPU's last release or the session).
 fn take_nr(f: &mut Faults) -> Option<Nr> {
-    f.kq.clear();
+    let kill_dropped = f.kq.dropped_total;
+    f.kq.reset();
     if !f.nr.registered {
         return None;
     }
-    let n = Nr { ..f.nr };
+    let mut n = Nr { ..f.nr };
+    n.kill_dropped = kill_dropped;
     f.nr = NR_EMPTY;
     Some(n)
 }
@@ -2236,7 +2292,8 @@ pub(crate) fn kill_pending() {
 /// and its failure leaves the first on alone.
 fn services(f: &Faults, gpu_id: u32) -> (bool, bool) {
     let replayable = f.registered && !f.owed && !f.lost && f.gpu_id == gpu_id && f.st.servicing;
-    let non_replayable = replayable && f.nr.registered && !f.nr.owed && f.nr.corrupt == 0;
+    let non_replayable =
+        replayable && nr::can_poll(f.nr.registered, f.nr.owed, f.lost, f.nr.corrupt);
     (replayable, non_replayable)
 }
 

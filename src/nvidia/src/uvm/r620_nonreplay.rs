@@ -35,8 +35,10 @@
 //!   both bases from the device info table's engine data, `kfifoEngineInfoXlate_GM107`, kernel_fifo_gm107.c:674-760).
 #![forbid(unsafe_code)]
 
-use super::r620_faults::{decode, lookup, Aperture, DecodeCtx, EngineType, Fault, Lookup};
-use super::r620_service::{InstanceTable, Serviced};
+use super::r620_faults::{
+    decode, lookup, Access, Aperture, DecodeCtx, EngineType, Fault, FaultType, Lookup,
+};
+use super::r620_service::{InstanceTable, Serviced, INSTANCE_TABLE_ENTRIES};
 
 // ---- REGISTER / UNREGISTER (ctrl2080internal.h:1853-1912) ----
 
@@ -205,6 +207,15 @@ pub enum Popped {
     Corrupt,
 }
 
+/// Whether the non-replayable shadow queue may be polled or drained: registered, not owed to a
+/// stopping worker, the UVM channel not lost, and no queue-header corruption latched (`corrupt == 0`).
+/// Once [`pop`] returns [`Popped::Corrupt`], callers latch `corrupt > 0` and short-circuit so
+/// `nr_pass()` is never re-entered on a corrupt shadow queue until a fresh registration re-initializes
+/// it.
+pub const fn can_poll(registered: bool, owed: bool, lost: bool, corrupt: u64) -> bool {
+    registered && !owed && !lost && corrupt == 0
+}
+
 /// `circularQueueIsEmpty_IMPL` (queue.c:136-141), `nvGpuOpsHasPendingNonReplayableFaults` (nv_gpu_ops.c:9950-9958).
 pub fn pending(q: &mut impl QueueMem, capacity: u32) -> bool {
     let (get, put) = (q.rd64(QUEUE_GET), q.rd64(QUEUE_PUT));
@@ -330,13 +341,40 @@ pub enum NrOutcome {
     Failed(NrChannel, i32),
 }
 
+/// Whether a non-replayable fault `f` can be resolved by mapping its managed block (this driver maps
+/// managed blocks only in system memory with `Protection::ReadWriteAtomic`, i.e., `RO = 0` and
+/// `ATOMIC_DISABLE = 0`, and never upgrades permissions or migrates an already-mapped block).
+///
+/// Stock marks `fault_type >= UVM_FAULT_TYPE_FATAL` fatal at fetch (`uvm_gpu_non_replayable_faults.c:240`),
+/// checks `uvm_va_block_check_logical_permissions(..., fault_entry->fault_access_type)` inside
+/// `service_managed_fault_in_block_locked` (`:417-427`) — setting `fault_entry->is_fatal = true` so
+/// `:808` skips `clear_faulted_on_gpu` and `:820-824` calls `schedule_kill_channel` — and restricts
+/// non-replayable accesses to `{Read, Write, AtomicWeak, AtomicStrong}` (`uvm_gpu.c:1918-1934`,
+/// `uvm_gpu_non_replayable_faults.c:607`, `uvm_turing_fault_buffer.c:267-291`).
+///
+/// Only virtual translation-missing faults (`InvalidPde`, `InvalidPte`) with a valid non-replayable
+/// access type can be fixed by mapping the block; permission/atomic violations (`Atomic`, `Write`,
+/// `Read`), fatal fault types (`>= PdeSize`), physical faults (`!is_virtual`), or prefetch/unknown
+/// access types cannot be remedied on an already-mapped block and must route to kill instead of a
+/// spurious clear/retry livelock.
+pub const fn fault_serviceable(f: &Fault) -> bool {
+    f.is_virtual
+        && matches!(f.fault_type, FaultType::InvalidPde | FaultType::InvalidPte)
+        && matches!(
+            f.access,
+            Access::Read | Access::Write | Access::AtomicWeak | Access::AtomicStrong
+        )
+}
+
 /// `service_fault_once` (uvm_gpu_non_replayable_faults.c:707-837) for the packet `w`, in mode 3: the fault decoded
 /// (`parse_fault_entry_common`, the same format as a replayable fault, uvm_turing_fault_buffer.c:440-448; fatal when
 /// `fault_type >= UVM_FAULT_TYPE_FATAL`, :240), its VA space looked up in `table` and its channel found there by
-/// instance pointer; a non-fatal fault serviced in its managed block then its channel cleared; a fatal one, or one the
-/// block service does not take (no managed block: `service_non_managed_fault` without ATS makes it fatal, :613-705),
-/// has its channel killed, once per channel ([`schedule_kill`]). A fault whose VA space is being destroyed
-/// ([`Serviced::Gone`]) is ignored, as stock's `exit_no_channel` (:754-768, 826).
+/// instance pointer; a serviceable fault ([`fault_serviceable`]) serviced in its managed block then its channel
+/// cleared; a fatal or unserviceable fault (permission/atomic violation or invalid access, matching
+/// `uvm_va_block_check_logical_permissions` at :417-427 and :820-824), or one the block service does not take (no
+/// managed block: `service_non_managed_fault` without ATS makes it fatal, :613-705), has its channel killed, once per
+/// channel ([`schedule_kill`]). A fault whose VA space is being destroyed ([`Serviced::Gone`]) is ignored, as stock's
+/// `exit_no_channel` (:754-768, 826).
 pub fn service_one(
     io: &mut impl NrIo,
     table: &mut InstanceTable,
@@ -362,7 +400,7 @@ pub fn service_one(
         aperture: e.aperture,
         inst_ptr: e.inst_ptr,
     };
-    if f.fault_type.is_fatal_type() {
+    if !fault_serviceable(&f) {
         schedule_kill(io, table, i, &ch, w);
         return (f, NrOutcome::Killed(ch));
     }
@@ -407,9 +445,12 @@ fn schedule_kill(
 
 // ---- the kill queue (schedule_kill_channel / kill_channel_delayed, uvm_gpu_non_replayable_faults.c:549-603) ----
 
-/// The fatal non-replayable faults queued for the kill work at most (stock queues one work item per channel, without
-/// bound; the instance table's `killed` flag keeps it to one per channel here too).
-pub const KILL_QUEUE: usize = 8;
+/// The fatal non-replayable faults queued for the kill work at most: matches [`INSTANCE_TABLE_ENTRIES`]
+/// (512, matching `ga10x_objects::MAX_CHAN`), as stock embeds one `kill_channel_q_item` per live
+/// `uvm_user_channel_t` (`uvm_user_channel.h:206-215`, `uvm_gpu_non_replayable_faults.c:572-603`) so
+/// every live channel can have a pending kill without overflowing; the instance table's `killed` flag
+/// keeps it to at most one per channel life.
+pub const KILL_QUEUE: usize = INSTANCE_TABLE_ENTRIES;
 
 /// One queued kill: the channel's identity ([`NrChannel`]) and the packet RM gets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -427,14 +468,22 @@ pub struct Kill {
 /// its VA space (`kill_channel_delayed`, :555). Without a retainer here, a kill is dropped instead once its channel
 /// leaves the instance table ([`KillQueue::purge`]), and checked again when the kill work takes it
 /// ([`KillQueue::pop_valid`]). Valid all-zero.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct KillQueue {
     pub items: [Kill; KILL_QUEUE],
     pub len: u32,
     /// Kills not queued because the queue was full (since the kill work last took one).
     pub dropped: u32,
+    /// Cumulative kills not queued because the queue was full (since [`KillQueue::reset`]).
+    pub dropped_total: u64,
     /// Kills dropped because their channel left the table or RM no longer has it.
     pub stale: u64,
+}
+
+impl Default for KillQueue {
+    fn default() -> Self {
+        Self::EMPTY
+    }
 }
 
 impl KillQueue {
@@ -448,6 +497,7 @@ impl KillQueue {
         }; KILL_QUEUE],
         len: 0,
         dropped: 0,
+        dropped_total: 0,
         stale: 0,
     };
 
@@ -463,9 +513,17 @@ impl KillQueue {
         self.len = 0;
     }
 
+    /// Resets the queue and its per-registration counters.
+    pub fn reset(&mut self) {
+        self.len = 0;
+        self.dropped = 0;
+        self.dropped_total = 0;
+        self.stale = 0;
+    }
+
     /// `schedule_kill_channel` for `ch`: queued unless a kill of the same channel (token and instance block) is
     /// queued already (then nothing changes, and true: it is queued). False: the queue is full (counted in
-    /// `dropped`).
+    /// `dropped` and `dropped_total`).
     pub fn push(&mut self, ch: &NrChannel, packet: &[u32; 8]) -> bool {
         let n = self.len();
         if self.items[..n]
@@ -476,15 +534,15 @@ impl KillQueue {
         }
         if n >= KILL_QUEUE {
             self.dropped = self.dropped.saturating_add(1);
+            self.dropped_total = self.dropped_total.saturating_add(1);
             return false;
         }
-        self.items[n] = Kill {
-            token: ch.token,
-            aperture: ch.aperture,
-            inst_ptr: ch.inst_ptr,
-            chid: ch.chid,
-            packet: *packet,
-        };
+        let slot = &mut self.items[n];
+        slot.token = ch.token;
+        slot.aperture = ch.aperture;
+        slot.inst_ptr = ch.inst_ptr;
+        slot.chid = ch.chid;
+        slot.packet = *packet;
         self.len = (n + 1) as u32;
         true
     }
@@ -532,7 +590,38 @@ impl KillQueue {
     }
 }
 
-/// The PRI bases of `runlist` among `bases` (the device info table's engines in table order).
+/// Records one device-info engine's runlist PRI bases into `out[..*len]`, skipping non-host / stubbed
+/// entries whose `runlist_pri_base` or `chram_pri_base` is zero (e.g., `NVJPEG2` duplicates on a
+/// host-driven runlist, `kernel_fifo.c:2260`) and deduplicating by `runlist` (keeping the first valid
+/// entry in table order, `kfifoEngineInfoXlate_GM107`, `kernel_fifo_gm107.c:709-758`).
+///
+/// Returns `false` only when a new distinct valid runlist could not fit in `out` (overflow).
+pub fn push_bases(out: &mut [RunlistBases], len: &mut usize, b: RunlistBases) -> bool {
+    if b.runlist_pri_base == 0 || b.chram_pri_base == 0 {
+        return true;
+    }
+    let n = (*len).min(out.len());
+    if out[..n].iter().any(|e| e.runlist == b.runlist) {
+        return true;
+    }
+    if n >= out.len() {
+        return false;
+    }
+    // one field at a time (no array copy / memcpy in the kernel object)
+    let slot = &mut out[n];
+    slot.runlist = b.runlist;
+    slot.runlist_pri_base = b.runlist_pri_base;
+    slot.chram_pri_base = b.chram_pri_base;
+    *len = n + 1;
+    true
+}
+
+/// The first valid (non-zero `runlist_pri_base` and `chram_pri_base`) PRI bases of `runlist` among
+/// `bases` (the device info table's engines in table order). Zero-base entries are skipped so a
+/// non-host duplicate cannot shadow a valid host-driven engine on the same runlist.
 pub fn bases_of(bases: &[RunlistBases], runlist: u32) -> Option<RunlistBases> {
-    bases.iter().copied().find(|b| b.runlist == runlist)
+    bases
+        .iter()
+        .copied()
+        .find(|b| b.runlist == runlist && b.runlist_pri_base != 0 && b.chram_pri_base != 0)
 }

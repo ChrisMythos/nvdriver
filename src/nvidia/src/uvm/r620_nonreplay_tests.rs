@@ -6,9 +6,11 @@
 //! table or that RM freed).
 extern crate std;
 
-use super::r620_faults::{Aperture, DecodeCtx, EngineType, Fault, InstanceEntry, Lookup};
+use super::r620_faults::{
+    Access, Aperture, DecodeCtx, EngineType, Fault, FaultType, InstanceEntry, Lookup,
+};
 use super::r620_nonreplay::*;
-use super::r620_service::{InstanceTable, Serviced};
+use super::r620_service::{InstanceTable, Serviced, INSTANCE_TABLE_ENTRIES};
 use std::boxed::Box;
 use std::vec;
 use std::vec::Vec;
@@ -636,4 +638,375 @@ fn a_runlist_finds_its_first_engine_s_bases() {
     ];
     assert_eq!(bases_of(&bases, 2).map(|b| b.chram_pri_base), Some(0x3400));
     assert_eq!(bases_of(&bases, 5), None);
+}
+
+// ---- edge-case fixes (u8-ce-fault-audit.md §2.2 #1-#4) ----
+
+/// Edge case 1 (`uvm_gpu_non_replayable_faults.c:240, 417-427, 607, 808, 820-824`;
+/// `uvm_gpu.c:1918-1934`): permission/atomic faults (`Atomic`, `Write`, `Read`), fatal types,
+/// prefetch/unknown access types, and physical accesses cannot be remedied on an already-mapped
+/// sysmem RWA block and must route to `schedule_kill` instead of `clear_faulted`.
+#[test]
+fn unserviceable_permission_and_invalid_access_faults_kill_instead_of_clearing() {
+    // 1. Permission/atomic fault types on an already-mapped block (`driver(true)`) must kill
+    //    without calling `service_fault` or `clear_faulted`.
+    for (hw_ty, expected) in [
+        (0x6u32, FaultType::Write),
+        (0x7, FaultType::Read),
+        (0xf, FaultType::Atomic),
+    ] {
+        for hw_access in [0x0u32, 0x1, 0x2, 0x4] {
+            let mut t = table();
+            let mut d = driver(true);
+            let (f, out) = service_one(
+                &mut d,
+                &mut t,
+                &CTX,
+                &ce_packet(INST, 0x7f00_0020_1000, hw_ty, hw_access, 0x20),
+            );
+            assert_eq!(f.fault_type, expected);
+            assert!(!fault_serviceable(&f));
+            assert!(
+                matches!(out, NrOutcome::Killed(_)),
+                "ty={hw_ty:#x} access={hw_access:#x} got {out:?}"
+            );
+            assert_eq!(d.log, [Ev::Kill(9)], "must not call service or clear");
+            assert_eq!(d.kq.len(), 1);
+            assert!(t.killed(0));
+        }
+    }
+
+    // 2. Non-virtual (PHYS_* = 0x8..=0xb), prefetch (0x3), and unknown (0x5..=0x7, 0xc..=0xf)
+    //    access types on InvalidPde/InvalidPte must kill instead of clearing.
+    for hw_ty in [0x0u32, 0x2] {
+        for hw_access in [0x3u32, 0x5, 0x6, 0x7, 0x8, 0x9, 0xa, 0xb, 0xc, 0xf] {
+            let mut t = table();
+            let mut d = driver(true);
+            let (f, out) = service_one(
+                &mut d,
+                &mut t,
+                &CTX,
+                &ce_packet(INST, 0x7f00_0020_1000, hw_ty, hw_access, 0x20),
+            );
+            assert!(!fault_serviceable(&f));
+            assert!(
+                matches!(out, NrOutcome::Killed(_)),
+                "ty={hw_ty:#x} access={hw_access:#x} got {out:?}"
+            );
+            assert_eq!(d.log, [Ev::Kill(9)]);
+            assert!(t.killed(0));
+        }
+    }
+
+    // 3. Valid virtual translation-missing faults (`InvalidPde`, `InvalidPte`) with every valid
+    //    non-replayable access (`Read`, `Write`, `AtomicStrong`, `AtomicWeak`) still service and clear.
+    for hw_ty in [0x0u32, 0x2] {
+        for (hw_access, expected_access) in [
+            (0x0u32, Access::Read),
+            (0x1, Access::Write),
+            (0x2, Access::AtomicStrong),
+            (0x4, Access::AtomicWeak),
+        ] {
+            let mut t = table();
+            let mut d = driver(true);
+            let (f, out) = service_one(
+                &mut d,
+                &mut t,
+                &CTX,
+                &ce_packet(INST, 0x7f00_0020_1000, hw_ty, hw_access, 0x20),
+            );
+            assert_eq!(f.access, expected_access);
+            assert!(f.is_virtual);
+            assert!(fault_serviceable(&f));
+            assert!(
+                matches!(out, NrOutcome::Serviced(_)),
+                "ty={hw_ty:#x} access={hw_access:#x} got {out:?}"
+            );
+            assert_eq!(
+                d.log,
+                [
+                    Ev::Service(PDB, 0x7f00_0020_1000),
+                    Ev::Clear(9, EngineType::Ce)
+                ]
+            );
+            assert!(d.kq.is_empty());
+            assert!(!t.killed(0));
+        }
+    }
+}
+
+/// Edge case 2 (`uvm_user_channel.h:206-215`, `uvm_gpu_non_replayable_faults.c:572-603`):
+/// `KILL_QUEUE` matches `INSTANCE_TABLE_ENTRIES` so more than 8 (up to every live channel) can queue
+/// kills concurrently without silent drop; duplicates never flood; overflow tracks cumulative
+/// `dropped_total` across `kill_pending` drains.
+#[test]
+fn kill_queue_capacity_dedup_and_cumulative_drop_accounting() {
+    assert_eq!(KILL_QUEUE, INSTANCE_TABLE_ENTRIES);
+
+    // Every live channel in a full InstanceTable can suffer a fatal fault before kill_work runs.
+    let mut t = Box::<InstanceTable>::default();
+    let mut d = Box::new(driver(false));
+    for idx in 0..INSTANCE_TABLE_ENTRIES {
+        let tok = (u64::from(CLIENT) << 32) | (0x5c00_0000 + idx as u64);
+        let inst = INST + (idx as u64) * 0x1000;
+        assert!(t.insert(tok, entry(inst, 2, idx as u32), false));
+    }
+    for idx in 0..INSTANCE_TABLE_ENTRIES {
+        let inst = INST + (idx as u64) * 0x1000;
+        let (_, out) = service_one(&mut *d, &mut t, &CTX, &ce_packet(inst, 0x1000, 2, 0, 0x20));
+        assert!(matches!(out, NrOutcome::Killed(_)));
+        assert!(t.killed(idx));
+    }
+    assert_eq!(d.kq.len(), KILL_QUEUE);
+    assert_eq!(d.kq.dropped, 0);
+    assert_eq!(d.kq.dropped_total, 0);
+
+    // A duplicate fatal fault flood on already-killed channels queues nothing and drops nothing.
+    let kills_before = d.log.iter().filter(|e| matches!(e, Ev::Kill(_))).count();
+    for idx in 0..16 {
+        let inst = INST + (idx as u64) * 0x1000;
+        let (_, out) = service_one(&mut *d, &mut t, &CTX, &ce_packet(inst, 0x1000, 2, 0, 0x20));
+        assert!(matches!(out, NrOutcome::Killed(_)));
+    }
+    assert_eq!(
+        d.log.iter().filter(|e| matches!(e, Ev::Kill(_))).count(),
+        kills_before
+    );
+    assert_eq!(d.kq.len(), KILL_QUEUE);
+    assert_eq!(d.kq.dropped, 0);
+    assert_eq!(d.kq.dropped_total, 0);
+
+    // Direct duplicate push onto a full KillQueue is also a no-op (not counted as dropped).
+    let existing = NrChannel {
+        chid: 0,
+        runlist: 2,
+        pdb: PDB,
+        token: (u64::from(CLIENT) << 32) | 0x5c00_0000,
+        aperture: Aperture::Vid,
+        inst_ptr: INST,
+    };
+    assert!(d.kq.push(&existing, &[0; 8]));
+    assert_eq!(d.kq.dropped, 0);
+    assert_eq!(d.kq.dropped_total, 0);
+
+    // Overflow on a distinct unqueued channel increments both `dropped` and `dropped_total`;
+    // clearing `dropped` (as `kill_pending` does) preserves `dropped_total`; `reset()` clears all.
+    let extra = NrChannel {
+        chid: 999,
+        runlist: 2,
+        pdb: PDB,
+        token: 0xdead_beef,
+        aperture: Aperture::Vid,
+        inst_ptr: 0x9_0000_0000,
+    };
+    assert!(!d.kq.push(&extra, &[1; 8]));
+    assert_eq!(d.kq.dropped, 1);
+    assert_eq!(d.kq.dropped_total, 1);
+    d.kq.dropped = 0;
+    assert!(!d.kq.push(&extra, &[2; 8]));
+    assert_eq!(d.kq.dropped, 1);
+    assert_eq!(d.kq.dropped_total, 2);
+
+    d.kq.reset();
+    assert!(d.kq.is_empty());
+    assert_eq!(d.kq.dropped, 0);
+    assert_eq!(d.kq.dropped_total, 0);
+    assert_eq!(d.kq.stale, 0);
+}
+
+/// Edge case 3 (`kernel_fifo.c:2260`, `kernel_fifo_gm107.c:709-758`): zero-base duplicate entries
+/// (such as `NVJPEG2` on runlist 5) must not shadow valid non-zero engine bases, and `push_bases`
+/// filters zero-base entries, deduplicates by runlist, and reports overflow explicitly.
+#[test]
+fn zero_base_duplicates_do_not_shadow_valid_bases_and_overflow_is_reported() {
+    let bases = [
+        // zero-base and half-zero duplicates BEFORE the valid entry for runlist 5
+        RunlistBases {
+            runlist: 5,
+            runlist_pri_base: 0,
+            chram_pri_base: 0,
+        },
+        RunlistBases {
+            runlist: 5,
+            runlist_pri_base: 0xc0_3c00,
+            chram_pri_base: 0,
+        },
+        RunlistBases {
+            runlist: 5,
+            runlist_pri_base: 0,
+            chram_pri_base: 0xc3_e000,
+        },
+        RunlistBases {
+            runlist: 5,
+            runlist_pri_base: 0xc0_3c00,
+            chram_pri_base: 0xc3_e000,
+        },
+        // later valid entry on the same runlist must not displace the first valid one
+        RunlistBases {
+            runlist: 5,
+            runlist_pri_base: 0xdead_0000,
+            chram_pri_base: 0xbeef_0000,
+        },
+        // runlist with only a zero-base entry
+        RunlistBases {
+            runlist: 9,
+            runlist_pri_base: 0,
+            chram_pri_base: 0,
+        },
+    ];
+    assert_eq!(
+        bases_of(&bases, 5),
+        Some(RunlistBases {
+            runlist: 5,
+            runlist_pri_base: 0xc0_3c00,
+            chram_pri_base: 0xc3_e000,
+        })
+    );
+    assert_eq!(bases_of(&bases, 9), None);
+
+    // `push_bases`: skips zero/half-zero entries, deduplicates multi-engine runlists so >32 raw
+    // device-info entries across few runlists never overflow, and returns false on true overflow.
+    let mut stored = [RunlistBases::default(); 3];
+    let mut len = 0usize;
+    // Zero-base entry on runlist 5 first, followed by valid runlist 5 -> valid entry wins.
+    for b in bases {
+        assert!(push_bases(&mut stored, &mut len, b));
+    }
+    assert_eq!(len, 1);
+    assert_eq!(
+        bases_of(&stored[..len], 5),
+        Some(RunlistBases {
+            runlist: 5,
+            runlist_pri_base: 0xc0_3c00,
+            chram_pri_base: 0xc3_e000,
+        })
+    );
+    // 40 duplicate engines on runlists 0 and 1 fit into the remaining 2 slots without overflow.
+    for k in 0..20u32 {
+        assert!(push_bases(
+            &mut stored,
+            &mut len,
+            RunlistBases {
+                runlist: 0,
+                runlist_pri_base: 0x1000 + k * 0x100,
+                chram_pri_base: 0x2000 + k * 0x100,
+            }
+        ));
+        assert!(push_bases(
+            &mut stored,
+            &mut len,
+            RunlistBases {
+                runlist: 1,
+                runlist_pri_base: 0x3000 + k * 0x100,
+                chram_pri_base: 0x4000 + k * 0x100,
+            }
+        ));
+    }
+    assert_eq!(len, 3);
+    assert_eq!(
+        bases_of(&stored[..len], 0).unwrap().runlist_pri_base,
+        0x1000
+    );
+    assert_eq!(
+        bases_of(&stored[..len], 1).unwrap().runlist_pri_base,
+        0x3000
+    );
+
+    // Existing runlist duplicate or zero-base entry on a full table is NOT an overflow.
+    assert!(push_bases(
+        &mut stored,
+        &mut len,
+        RunlistBases {
+            runlist: 0,
+            runlist_pri_base: 0x9999,
+            chram_pri_base: 0x8888,
+        }
+    ));
+    assert!(push_bases(
+        &mut stored,
+        &mut len,
+        RunlistBases {
+            runlist: 7,
+            runlist_pri_base: 0,
+            chram_pri_base: 0x8888,
+        }
+    ));
+
+    // A 4th distinct valid runlist overflows explicitly and leaves existing entries untouched.
+    assert!(!push_bases(
+        &mut stored,
+        &mut len,
+        RunlistBases {
+            runlist: 7,
+            runlist_pri_base: 0x7000,
+            chram_pri_base: 0x7400,
+        }
+    ));
+    assert_eq!(len, 3);
+    assert_eq!(bases_of(&stored[..len], 7), None);
+    assert_eq!(
+        bases_of(&stored[..len], 5).unwrap().runlist_pri_base,
+        0xc0_3c00
+    );
+}
+
+/// Edge case 4: once header corruption latches `corrupt > 0`, `can_poll()` short-circuits so
+/// neither `poll()` nor `nr_drain_locked()` re-enters `nr_pass()` or performs volatile reads on the
+/// corrupt shadow queue.
+#[test]
+fn corrupt_header_latches_and_short_circuits_subsequent_polls() {
+    assert!(can_poll(true, false, false, 0));
+    assert!(!can_poll(false, false, false, 0));
+    assert!(!can_poll(true, true, false, 0));
+    assert!(!can_poll(true, false, true, 0));
+    assert!(!can_poll(true, false, false, 1));
+    assert!(!can_poll(true, false, false, u64::MAX));
+
+    struct CountingMem {
+        inner: Mem,
+        header_reads: u32,
+    }
+    impl QueueMem for CountingMem {
+        fn rd64(&mut self, offset: usize) -> u64 {
+            self.header_reads += 1;
+            self.inner.rd64(offset)
+        }
+        fn wr64(&mut self, offset: usize, value: u64) {
+            self.inner.wr64(offset, value);
+        }
+        fn packet(&mut self, index: u64) -> [u32; 8] {
+            self.inner.packet(index)
+        }
+        fn fence_load(&mut self) {
+            self.inner.fence_load();
+        }
+    }
+
+    let mut q = CountingMem {
+        inner: Mem::new(4),
+        header_reads: 0,
+    };
+    queue_init(&mut q, 4);
+    let pkt = ce_packet(INST, 0x1000, 2, 1, 0x20);
+    q.inner.packets[0] = pkt;
+    q.inner.header[QUEUE_PUT / 8] = 1;
+
+    let mut corrupt = 0u64;
+    // Tick 1: valid packet popped, then queue header becomes corrupt before next read.
+    assert!(can_poll(true, false, false, corrupt));
+    assert_eq!(pop(&mut q, 4), Popped::Packet(pkt));
+    q.inner.header[QUEUE_CAPACITY / 8] = 999;
+    assert_eq!(pop(&mut q, 4), Popped::Corrupt);
+    corrupt = corrupt.saturating_add(1);
+    let reads_at_latch = q.header_reads;
+    assert!(reads_at_latch > 0);
+
+    // Subsequent poll ticks and drain iterations short-circuit cleanly: 0 extra header reads.
+    for _ in 0..10 {
+        if can_poll(true, false, false, corrupt) {
+            let _ = pop(&mut q, 4);
+        }
+    }
+    assert_eq!(q.header_reads, reads_at_latch);
+    assert_eq!(corrupt, 1);
 }
