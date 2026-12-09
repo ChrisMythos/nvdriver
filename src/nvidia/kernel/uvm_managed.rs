@@ -1017,9 +1017,12 @@ pub(super) fn cpu_fault(owner: usize, vma: *mut c_void, addr: u64, mkwrite: bool
 /// A page without backing (a lazy block not populated yet, stage S4b) is resident nowhere: `None`, as stock's
 /// `query_residency_va_block_page` counts only resident pages (uvm_va_range.c:941-985).
 pub(super) fn page_node(table: &KernelVec<ManagedRange>, owner: usize, address: u64) -> Option<i32> {
-    let (ri, i, page, _) = find_live(table, owner, address & !(PAGE_4K - 1))?;
+    let (ri, i, page, block) = find_live(table, owner, address & !(PAGE_4K - 1))?;
     let range = table.as_slice().get(ri)?;
-    if let Some(s5) = s5_of(range).get(i) {
+    let _block = (!range.s5.is_null()).then(|| BlockGuard::lock(owner, block.window()));
+    if !range.s5.is_null() && i < range.nblocks as usize {
+        // caller holds ManagedRead + BlockGuard::lock for (owner, block.window()): index `i` exclusively
+        let s5 = unsafe { &*range.s5.add(i) };
         if s5.residency.lost_on_session_stop || !s5.residency.cpu_resident.test(page) {
             return None;
         }
@@ -1040,6 +1043,154 @@ pub(super) fn page_node(table: &KernelVec<ManagedRange>, owner: usize, address: 
     (!kva.is_null()).then(|| unsafe { nv_rs_uvm_page_nid(kva) })
 }
 
+/// Stage S5 `map_into_new_tree` for a `!ready` tree (under `ManagedWrite`): never maps stale/zero CPU chunks for
+/// VRAM-resident pages and rejects ranges with `lost_on_session_stop` or VRAM resident on a different GPU.
+#[inline(never)]
+fn s5_map_into_new_tree(range: &ManagedRange, ti: usize) -> Result<(), NvStatus> {
+    let Some(geo) = geometry(range) else {
+        return Err(status::INVALID_ARGUMENT);
+    };
+    let Some((token, tree_gpu_id)) = ({
+        let mut g = PtGuard::lock();
+        tree_at(&mut g, ti).map(|t| (t.token, t.gpu_id))
+    }) else {
+        return Err(status::INVALID_STATE);
+    };
+    let Some(scratch) = scratch_for_writer_raw() else {
+        return Err(status::NO_MEMORY);
+    };
+    // Pre-validate every live block before mutating any block or PTE.
+    for (i, b) in blocks_of(range).iter().enumerate() {
+        if b.live == 0 {
+            continue;
+        }
+        let s5 = unsafe { &*range.s5.add(i) };
+        if s5.residency.lost_on_session_stop {
+            return Err(status::INVALID_STATE);
+        }
+        if !s5.residency.gpu_resident.is_empty()
+            && !s5.residency.vram_chunk.is_some_and(|c| c.gpu_id == tree_gpu_id)
+        {
+            // Never alias stale/zero CPU backing for live VRAM resident on another GPU.
+            return Err(status::INVALID_STATE);
+        }
+    }
+    for (i, b) in blocks_of(range).iter().enumerate() {
+        let Some(block) = geo.block(i) else {
+            continue;
+        };
+        if b.live == 0 {
+            continue;
+        }
+        // caller holds `ManagedWrite`: exclusive access to `range.s5`
+        let s5 = unsafe { &mut *range.s5.add(i) };
+        scratch.masks.clear_in_place();
+        let mut any_nowhere = false;
+        let mut any_vid = false;
+        let mut any_sys = false;
+        for w in 0..8 {
+            let l = b.live_mask.words[w];
+            let g = s5.residency.gpu_resident.words[w] & l;
+            let c = s5.residency.cpu_resident.words[w] & l;
+            let nw = l & !g & !c;
+            scratch.masks.zero_pages.words[w] = nw;
+            scratch.masks.gpu_map_vid.words[w] = g;
+            scratch.masks.gpu_map_sys.words[w] = c | nw;
+            any_nowhere |= nw != 0;
+            any_vid |= g != 0;
+            any_sys |= (c | nw) != 0;
+        }
+        if any_nowhere {
+            let order9 = if s5.residency.has_cpu_chunk {
+                s5.residency.cpu_chunk_order9
+            } else {
+                mm::lazy_chunk_order(&block, &b.live_mask) == 9
+            };
+            match ensure_cpu_chunk_s5(
+                b,
+                !b.populated(),
+                true,
+                true,
+                order9,
+                &scratch.masks.zero_pages,
+                &scratch.masks.copy_pages,
+            ) {
+                Ok(actual_order9) => {
+                    if !s5.residency.has_cpu_chunk {
+                        POPULATED_OTHER.fetch_add(1, Ordering::Relaxed);
+                    }
+                    s5.residency.apply_cpu_chunk(actual_order9);
+                    s5.residency.apply_residency_cpu(&scratch.masks.zero_pages, None);
+                }
+                Err(_) => {
+                    POPULATE_FAILED.fetch_add(1, Ordering::Relaxed);
+                    return Err(status::NO_MEMORY);
+                }
+            }
+        }
+        if any_vid {
+            let Some(chunk) = s5.residency.vram_chunk else {
+                return Err(status::INVALID_STATE);
+            };
+            let vid_2m = block.is_full_window() && scratch.masks.gpu_map_vid.is_full();
+            let pte_size = if vid_2m {
+                mm::PteSize::Pte2M
+            } else {
+                mm::PteSize::Pte4K
+            };
+            map_vid_into_tree(
+                token,
+                None,
+                block.window(),
+                &scratch.masks.gpu_map_vid,
+                chunk.phys_base,
+                pte_size,
+                Protection::ReadWriteAtomic,
+            )
+            .map_err(|e| {
+                if e == ENOMEM {
+                    status::NO_MEMORY
+                } else {
+                    status::INVALID_STATE
+                }
+            })?;
+            s5.residency.apply_map_gpu_vid(&scratch.masks.gpu_map_vid);
+        }
+        if any_sys {
+            let sys_2m = block.is_full_window()
+                && scratch.masks.gpu_map_sys.is_full()
+                && s5.residency.cpu_chunk_order9
+                && SYS_2M.load(Ordering::Relaxed) != 0;
+            let pte_size = if sys_2m {
+                mm::PteSize::Pte2M
+            } else {
+                mm::PteSize::Pte4K
+            };
+            map_sys_into_tree(
+                b,
+                token,
+                tree_gpu_id,
+                None,
+                block.window(),
+                &scratch.masks.gpu_map_sys,
+                pte_size,
+                Protection::ReadWriteAtomic,
+                &mut scratch.dma_addrs,
+            )
+            .map_err(|e| {
+                if e == ENOMEM {
+                    status::NO_MEMORY
+                } else {
+                    status::INVALID_STATE
+                }
+            })?;
+            s5.residency.apply_map_gpu_sys(&scratch.masks.gpu_map_sys);
+        }
+    }
+    LAZY_TREE_FILLS.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
 /// H4: a GPU page tree (at index `ti`) created for `owner` after its tracked mmaps gets every live block, before the
 /// page directory is set (so no invalidate: the GPU has never walked it). Stock maps managed blocks into a new GPU VA
 /// space through its fault path and policies (uvm_va_range_add_gpu_va_space); with eager mapping the block must be
@@ -1054,6 +1205,12 @@ pub(super) fn map_into_new_tree(w: &mut ManagedWrite, owner: usize, ti: usize, r
         }
         if range.lazy {
             if ready {
+                continue;
+            }
+            if !range.s5.is_null() {
+                if let Err(st) = s5_map_into_new_tree(range, ti) {
+                    return st;
+                }
                 continue;
             }
             let Some(geo) = geometry(range) else {
@@ -1074,33 +1231,12 @@ pub(super) fn map_into_new_tree(w: &mut ManagedWrite, owner: usize, ti: usize, r
                     if !populate_counted(b, &block, p, need) {
                         return status::NO_MEMORY;
                     }
-                    if !range.s5.is_null() {
-                        // caller holds `ManagedWrite`: exclusive access to `range.s5`
-                        let s5 = unsafe { &mut *range.s5.add(i) };
-                        s5.residency.apply_cpu_chunk(b.flags() & BLOCK_CHUNK_2M != 0);
-                        let nowhere = b
-                            .live_mask
-                            .and_not(&s5.residency.gpu_resident)
-                            .and_not(&s5.residency.cpu_resident);
-                        if !nowhere.is_empty() {
-                            s5.residency.apply_residency_cpu(&nowhere, None);
-                        }
-                    }
                 }
             }
             LAZY_TREE_FILLS.fetch_add(1, Ordering::Relaxed);
         }
         if let Err(st) = map_range_into(range, ti) {
             return st;
-        }
-        if !range.s5.is_null() {
-            for (i, b) in blocks_of(range).iter().enumerate() {
-                if b.live != 0 && b.populated() {
-                    let s5 = unsafe { &mut *range.s5.add(i) };
-                    let sys_live = s5.residency.cpu_resident.and(&b.live_mask);
-                    s5.residency.apply_map_gpu_sys(&sys_live);
-                }
-            }
         }
     }
     status::OK
@@ -1442,6 +1578,8 @@ pub(super) struct S5Block {
     pub(super) vram_gpu_minor: u8,
     /// GPU id whose `UvmCh` executed `residency.last_ce_payload` (valid when `last_ce_payload != 0`).
     pub(super) last_ce_gpu_id: u32,
+    /// `ga10x_uvmch::LIVE_BUILD` generation matching `residency.last_ce_payload` (0 when none pending).
+    pub(super) last_ce_build: u64,
 }
 
 /// Initializes one `kvzalloc`'d [`S5Block`] in place without building a stack temporary.
@@ -1459,6 +1597,7 @@ unsafe fn init_s5_block(p: *mut S5Block) {
         ptr::write(ptr::addr_of_mut!((*p).policy), ManagedPolicy::default_policy());
         ptr::write(ptr::addr_of_mut!((*p).vram_gpu_minor), 0);
         ptr::write(ptr::addr_of_mut!((*p).last_ce_gpu_id), 0);
+        ptr::write(ptr::addr_of_mut!((*p).last_ce_build), 0);
     }
 }
 
@@ -1928,7 +2067,7 @@ pub(super) fn vram_pool_last_release(gpu_id: u32) {
 /// `ManagedWrite`, drains pool & pending queues under `VramPool`, and drops RM `Table::uvm_chunks` wholesale.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(super) fn s5_session_stop(gpu_id: u32) {
+pub(super) fn s5_session_stop(gpu_id: u32, uvmch_drained_clean: bool) {
     // 1) Non-blocking disarm + invalidate pool so nothing pops during session stop.
     {
         let mut g = VramPoolGuard::lock();
@@ -1946,18 +2085,32 @@ pub(super) fn s5_session_stop(gpu_id: u32) {
             if (!range.active && !range.retired) || range.s5.is_null() {
                 continue;
             }
-            let mut touched = false;
-            for s5 in s5_mut(range).iter_mut() {
+            let geo = geometry(range);
+            let nblocks = range.nblocks as usize;
+            let active_mapping = if range.active {
+                range.mapping
+            } else {
+                ptr::null_mut()
+            };
+            for i in 0..nblocks {
+                let b = unsafe { &*range.blocks.add(i) };
+                let s5 = unsafe { &mut *range.s5.add(i) };
                 let on_gpu = s5.residency.vram_chunk.is_some_and(|c| c.gpu_id == gpu_id)
                     || (s5.residency.last_ce_payload != 0 && s5.last_ce_gpu_id == gpu_id);
                 if on_gpu {
+                    let had_vram = !s5.residency.gpu_resident.is_empty();
                     s5.residency.mark_lost_on_session_stop();
-                    touched = true;
-                }
-            }
-            if touched && !range.mapping.is_null() {
-                unsafe {
-                    nv_rs_uvm_unmap_cpu_range(range.mapping, range.base, u64::from(range.pages) * PAGE_4K);
+                    if uvmch_drained_clean && !had_vram && (b.flags() & BLOCK_LEAKED == 0) {
+                        s5.residency.last_ce_payload = 0;
+                        s5.last_ce_build = 0;
+                    }
+                    // Only active ranges still hold live VMAs / a valid `address_space`; retired ranges already
+                    // have zero VMAs and `range.mapping == null`.
+                    if !active_mapping.is_null()
+                        && let Some(block) = geo.as_ref().and_then(|g| g.block(i))
+                    {
+                        unmap_cpu_runs(active_mapping, block.window(), &b.live_mask);
+                    }
                 }
             }
         }
@@ -2017,9 +2170,9 @@ pub(super) fn evict_owner_gpu_to_cpu(owner: usize, gpu_id: u32, gpu_minor: u8) {
                 continue;
             }
             if !s5.residency.gpu_resident.is_empty() {
-                if let Some(scratch) = scratch_for_block(&block_guard) {
+                let migrated = if let Some(scratch) = scratch_for_block(&block_guard) {
                     scratch.target = s5.residency.gpu_resident.and(&b.live_mask);
-                    let res = execute_make_resident_cpu(
+                    execute_make_resident_cpu(
                         range,
                         b,
                         s5,
@@ -2030,12 +2183,16 @@ pub(super) fn evict_owner_gpu_to_cpu(owner: usize, gpu_id: u32, gpu_minor: u8) {
                         false,
                         true,
                         scratch,
-                    );
-                    if res.is_err() {
-                        s5.residency.mark_lost_on_session_stop();
-                        release_or_quarantine_vram_chunk(chunk, FlushOutcome::Failed);
-                        continue;
-                    }
+                    )
+                    .is_ok()
+                } else {
+                    false
+                };
+                if !migrated || !s5.residency.gpu_resident.is_empty() {
+                    unmap_cpu_runs(range.mapping, block.window(), &b.live_mask);
+                    s5.residency.mark_lost_on_session_stop();
+                    release_or_quarantine_vram_chunk(chunk, FlushOutcome::Failed);
+                    continue;
                 }
             }
             if let Some(c) = s5.residency.vram_chunk.take() {
@@ -2062,24 +2219,49 @@ fn uvm_ch_valid(_gpu_id: u32) -> bool {
     false
 }
 
+#[derive(Clone, Copy)]
+struct S5CeErr {
+    errno: i32,
+    submitted: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy)]
+enum S5CeTracker {
+    Done,
+    Live(u64),
+    Invalid,
+}
+
 #[cfg(not(nv_rs_edu_guest))]
-fn uvm_ch_progress(gpu_id: u32) -> u64 {
-    crate::ga10x_uvmch::progress(gpu_id).unwrap_or(0)
+fn uvm_ch_ce_tracker(gpu_id: u32, ce_build: u64, target_payload: u64) -> S5CeTracker {
+    match crate::ga10x_uvmch::ce_tracker_status(gpu_id, ce_build, target_payload) {
+        crate::ga10x_uvmch::CeTracker::Done => S5CeTracker::Done,
+        crate::ga10x_uvmch::CeTracker::Live(done) => S5CeTracker::Live(done),
+        crate::ga10x_uvmch::CeTracker::Invalid => S5CeTracker::Invalid,
+    }
 }
 
 #[cfg(nv_rs_edu_guest)]
-fn uvm_ch_progress(_gpu_id: u32) -> u64 {
-    0
+fn uvm_ch_ce_tracker(_gpu_id: u32, _ce_build: u64, target_payload: u64) -> S5CeTracker {
+    if target_payload == 0 {
+        S5CeTracker::Done
+    } else {
+        S5CeTracker::Invalid
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn uvm_ch_wait_tracker(gpu_id: u32, target_payload: u64) -> Result<(), i32> {
-    crate::ga10x_uvmch::wait_tracker(gpu_id, target_payload)
+fn uvm_ch_wait_tracker(gpu_id: u32, expected_build: u64, target_payload: u64) -> Result<(), i32> {
+    crate::ga10x_uvmch::wait_tracker(gpu_id, expected_build, target_payload)
 }
 
 #[cfg(nv_rs_edu_guest)]
-fn uvm_ch_wait_tracker(_gpu_id: u32, _target_payload: u64) -> Result<(), i32> {
-    Err(-5)
+fn uvm_ch_wait_tracker(_gpu_id: u32, _expected_build: u64, target_payload: u64) -> Result<(), i32> {
+    if target_payload == 0 {
+        Ok(())
+    } else {
+        Err(-5)
+    }
 }
 
 /// Resolves CPU DMA addresses for every page in `mask` into `dma_addrs` (or returns `(true, first_dma)` for an
@@ -2131,7 +2313,7 @@ fn ce_populate_vram(
     chunk2m: bool,
     first_dma: u64,
     dma_addrs: &[u64; PAGES_PER_BLOCK],
-) -> Result<u64, i32> {
+) -> Result<(u64, u64), S5CeErr> {
     use nv_rs_core::gpu::uvm_push::{flag, Address, Aperture, Membar};
     crate::ga10x_uvmch::push_live_tracked(gpu_id, |p| {
         let mut pos = 0usize;
@@ -2183,6 +2365,10 @@ fn ce_populate_vram(
         }
         Ok(())
     })
+    .map_err(|e| S5CeErr {
+        errno: e.errno,
+        submitted: e.submitted,
+    })
 }
 
 #[cfg(nv_rs_edu_guest)]
@@ -2194,8 +2380,11 @@ fn ce_populate_vram(
     _chunk2m: bool,
     _first_dma: u64,
     _dma_addrs: &[u64; PAGES_PER_BLOCK],
-) -> Result<u64, i32> {
-    Err(-5)
+) -> Result<(u64, u64), S5CeErr> {
+    Err(S5CeErr {
+        errno: -5,
+        submitted: None,
+    })
 }
 
 /// Single `UvmCh` push: `LOCAL_FB -> COHERENT_SYSMEM` `memcopy` for `copy_pages` (coalesced across contiguous runs)
@@ -2209,7 +2398,7 @@ fn ce_copy_to_cpu(
     chunk2m: bool,
     first_dma: u64,
     dma_addrs: &[u64; PAGES_PER_BLOCK],
-) -> Result<u64, i32> {
+) -> Result<(u64, u64), S5CeErr> {
     use nv_rs_core::gpu::uvm_push::{flag, Address, Aperture, Membar};
     crate::ga10x_uvmch::push_live_tracked(gpu_id, |p| {
         let mut pos = 0usize;
@@ -2252,6 +2441,10 @@ fn ce_copy_to_cpu(
         }
         Ok(())
     })
+    .map_err(|e| S5CeErr {
+        errno: e.errno,
+        submitted: e.submitted,
+    })
 }
 
 #[cfg(nv_rs_edu_guest)]
@@ -2262,8 +2455,11 @@ fn ce_copy_to_cpu(
     _chunk2m: bool,
     _first_dma: u64,
     _dma_addrs: &[u64; PAGES_PER_BLOCK],
-) -> Result<u64, i32> {
-    Err(-5)
+) -> Result<(u64, u64), S5CeErr> {
+    Err(S5CeErr {
+        errno: -5,
+        submitted: None,
+    })
 }
 
 // ---- S5 Plan Step Primitive Executors ----
@@ -2613,7 +2809,6 @@ fn execute_make_resident_gpu(
             mm::PlanOutcome::Planned => {}
         }
 
-        let mut last_payload = 0u64;
         let mut did_map = false;
         let mut retry_pool_empty = false;
         let n_steps = scratch.plan.len();
@@ -2720,16 +2915,26 @@ fn execute_make_resident_gpu(
                         first_dma,
                         &scratch.dma_addrs,
                     ) {
-                        Ok(payload) => {
-                            last_payload = payload;
-                            s5.last_ce_gpu_id = gpu_id;
+                        Ok((_build, _payload)) => {
+                            if b.flags() & BLOCK_LEAKED == 0 {
+                                s5.residency.last_ce_payload = 0;
+                                s5.last_ce_build = 0;
+                            }
                         }
-                        Err(e) => return S5ExecOutcome::ChannelErr(e),
+                        Err(err) => {
+                            if let Some((build, payload)) = err.submitted {
+                                s5.last_ce_gpu_id = gpu_id;
+                                s5.last_ce_build = build;
+                                s5.residency.last_ce_payload = payload;
+                                b.flags.fetch_or(BLOCK_LEAKED, Ordering::Release);
+                            }
+                            return S5ExecOutcome::ChannelErr(err.errno);
+                        }
                     }
                 }
                 mm::PlanStep::UpdateResidencyGpu => {
                     s5.residency
-                        .apply_residency_gpu(&scratch.masks.residency_migrated, last_payload);
+                        .apply_residency_gpu(&scratch.masks.residency_migrated, 0);
                     S5_GPU_MIGRATIONS.fetch_add(1, Ordering::Relaxed);
                 }
                 mm::PlanStep::UpdateResidencyCpu { .. } => {
@@ -2852,7 +3057,7 @@ fn execute_make_resident_cpu(
         mm::PlanOutcome::Planned | mm::PlanOutcome::PoolEmptySysmemFallback => {}
     }
 
-    let mut ce_payload: Option<u64> = None;
+    let mut did_ce_copy = false;
     let mut was_major = false;
     let n_steps = scratch.plan.len();
     for si in 0..n_steps {
@@ -2909,22 +3114,36 @@ fn execute_make_resident_cpu(
                     &scratch.masks.copy_pages,
                     &mut scratch.dma_addrs,
                 )?;
-                let payload = ce_copy_to_cpu(
+                match ce_copy_to_cpu(
                     chunk.gpu_id,
                     chunk.phys_base,
                     &scratch.masks.copy_pages,
                     chunk2m,
                     first_dma,
                     &scratch.dma_addrs,
-                )
-                .map_err(|_| EFAULT)?;
-                ce_payload = Some(payload);
-                s5.last_ce_gpu_id = chunk.gpu_id;
+                ) {
+                    Ok((_build, _payload)) => {
+                        if b.flags() & BLOCK_LEAKED == 0 {
+                            s5.residency.last_ce_payload = 0;
+                            s5.last_ce_build = 0;
+                        }
+                        did_ce_copy = true;
+                    }
+                    Err(err) => {
+                        if let Some((build, payload)) = err.submitted {
+                            s5.last_ce_gpu_id = chunk.gpu_id;
+                            s5.last_ce_build = build;
+                            s5.residency.last_ce_payload = payload;
+                            b.flags.fetch_or(BLOCK_LEAKED, Ordering::Release);
+                        }
+                        return Err(EFAULT);
+                    }
+                }
             }
             mm::PlanStep::UpdateResidencyCpu { .. } => {
                 s5.residency
-                    .apply_residency_cpu(&scratch.masks.residency_migrated, ce_payload);
-                if ce_payload.is_some() {
+                    .apply_residency_cpu(&scratch.masks.residency_migrated, None);
+                if did_ce_copy {
                     S5_CPU_MIGRATIONS.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -3260,6 +3479,11 @@ fn s5_cpu_fault(
         return EFAULT;
     }
 
+    let ch_valid = s5
+        .residency
+        .vram_chunk
+        .map_or(true, |c| uvm_ch_valid(c.gpu_id));
+
     if s5.residency.gpu_resident.is_empty() {
         // Pure CPU/nowhere block: populate and insert all live pages in one fault (matches S1/S4b CPU behavior).
         scratch.target = b.live_mask;
@@ -3277,6 +3501,13 @@ fn s5_cpu_fault(
             None,
             &mut scratch.prefetch,
         );
+        // On a mixed block when UvmCh is Invalid, never let prefetch pull unreachable VRAM neighbors
+        // into a healthy CPU page's target (which would falsely SIGBUS the CPU page).
+        if !ch_valid {
+            for w in 0..8 {
+                scratch.prefetch.words[w] &= !s5.residency.gpu_resident.words[w];
+            }
+        }
         for w in 0..8 {
             scratch.target.words[w] =
                 (scratch.faulted.words[w] | scratch.prefetch.words[w]) & b.live_mask.words[w];
@@ -3298,10 +3529,11 @@ fn s5_cpu_fault(
         true,
         scratch,
     ) {
-        Ok(true) => 1,
-        Ok(false) => {
-            // Re-insert hardware PTEs on NoOp (`.page_mkwrite` RO->RW upgrade or re-fault after fork/mremap zap).
-            if was_noop_candidate && b.populated() {
+        Ok(major) => {
+            // Re-insert hardware PTEs when `fault_page` was already marked cpu_resident+cpu_mapped
+            // (`.page_mkwrite` RO->RW upgrade or hardware PTE zapped by fork/mremap), even when a
+            // prefetched VRAM/nowhere neighbor ran without including `fault_page` in `cpu_insert`.
+            if was_noop_candidate && !scratch.masks.cpu_insert.test(fault_page) && b.populated() {
                 let (flags, chunk) = (b.flags(), b.chunk());
                 if chunk.is_null() {
                     return EFAULT;
@@ -3334,7 +3566,7 @@ fn s5_cpu_fault(
                     pos = usize::from(run.outer);
                 }
             }
-            0
+            if major { 1 } else { 0 }
         }
         Err(e) => e,
     }
@@ -3376,25 +3608,34 @@ fn execute_set_accessed_by(
         mm::PlanOutcome::LostOnSessionStop => return Err(status::INVALID_STATE),
         _ => {}
     }
+    let mut merge_ok = true;
     let mut needs_fallback_flush = false;
     let n_steps = scratch.plan.len();
     for si in 0..n_steps {
         let step = scratch.plan.steps()[si];
         match step {
             mm::PlanStep::MergePrepare2M => {
-                if merge_prepare_2m_pushed(token, None, block.window()).is_err() {
-                    // Fall back to keeping 4K table (next step will fall back to 4K PTEs).
+                match merge_prepare_2m_pushed(token, None, block.window()) {
+                    Ok(_) => {}
+                    Err(-19) => return Err(status::INVALID_STATE),
+                    Err(_) => {
+                        // PDE0 Table was cleared to Empty before Downgrade invalidate failed: never
+                        // install a 2 MiB PTE without a completed invalidate; fall back to 4 KiB PTEs.
+                        merge_ok = false;
+                        needs_fallback_flush = true;
+                    }
                 }
             }
             mm::PlanStep::MapGpuVid { pte_size, prot, .. } => {
                 if let Some(chunk) = s5.residency.vram_chunk {
+                    let eff_size = if merge_ok { pte_size } else { mm::PteSize::Pte4K };
                     map_vid_into_tree(
                         token,
                         None,
                         block.window(),
                         &scratch.masks.gpu_map_vid,
                         chunk.phys_base,
-                        pte_size,
+                        eff_size,
                         prot,
                     )
                     .map_err(|e| {
@@ -3408,6 +3649,7 @@ fn execute_set_accessed_by(
                 }
             }
             mm::PlanStep::MapGpuSysRemote { pte_size, prot, .. } => {
+                let eff_size = if merge_ok { pte_size } else { mm::PteSize::Pte4K };
                 map_sys_into_tree(
                     b,
                     token,
@@ -3415,7 +3657,7 @@ fn execute_set_accessed_by(
                     None,
                     block.window(),
                     &scratch.masks.gpu_map_sys,
-                    pte_size,
+                    eff_size,
                     prot,
                     &mut scratch.dma_addrs,
                 )
@@ -3573,12 +3815,14 @@ pub(super) fn page_residency(
     owner: usize,
     address: u64,
 ) -> Option<Option<(ProcessorId, i32)>> {
-    let (ri, i, page, _) = find_live(table, owner, address & !(PAGE_4K - 1))?;
+    let (ri, i, page, block) = find_live(table, owner, address & !(PAGE_4K - 1))?;
     let range = table.as_slice().get(ri)?;
-    if range.s5.is_null() {
+    if range.s5.is_null() || i >= range.nblocks as usize {
         return None;
     }
-    let s5 = s5_of(range).get(i)?;
+    let _block = BlockGuard::lock(owner, block.window());
+    // caller holds ManagedRead + BlockGuard::lock for (owner, block.window()): index `i` exclusively
+    let s5 = unsafe { &*range.s5.add(i) };
     let b = blocks_of(range).get(i)?;
     let cpu_nid = if s5.residency.cpu_resident.test(page) && b.populated() {
         let flags = b.flags();
@@ -3647,14 +3891,19 @@ fn s5_teardown_block_post_flush(
     flush_outcome: FlushOutcome,
     scratch: &mut S5Scratch,
 ) {
-    let ce_gpu = s5
+    let tracker = if s5.residency.last_ce_payload == 0 {
+        S5CeTracker::Done
+    } else {
+        uvm_ch_ce_tracker(s5.last_ce_gpu_id, s5.last_ce_build, s5.residency.last_ce_payload)
+    };
+    let vram_ch_valid = s5
         .residency
         .vram_chunk
-        .map(|c| c.gpu_id)
-        .or((s5.residency.last_ce_payload != 0).then_some(s5.last_ce_gpu_id));
-    let (ch_valid, ch_progress) = match ce_gpu {
-        Some(gid) => (uvm_ch_valid(gid), uvm_ch_progress(gid)),
-        None => (true, u64::MAX),
+        .map_or(true, |c| uvm_ch_valid(c.gpu_id));
+    let (ch_valid, ch_progress) = match tracker {
+        S5CeTracker::Done => (vram_ch_valid, s5.residency.last_ce_payload),
+        S5CeTracker::Live(done) => (vram_ch_valid, done),
+        S5CeTracker::Invalid => (false, 0),
     };
     let ctx = mm::TeardownContext {
         uvm_ch_valid: ch_valid,
@@ -3669,6 +3918,11 @@ fn s5_teardown_block_post_flush(
         &mut scratch.masks,
         &mut scratch.plan,
     );
+    // On failed Downgrade invalidate (R620_TLB_STALE), permanently leak CPU-only blocks too (I4),
+    // matching modes 1-2 (`close_range` BackingFate::Leak).
+    if remaining_live.is_empty() && flush_outcome == FlushOutcome::Failed {
+        b.flags.fetch_or(BLOCK_LEAKED, Ordering::Release);
+    }
 
     let mut freed_cpu = false;
     let mut cleared_vram = false;
@@ -3683,8 +3937,7 @@ fn s5_teardown_block_post_flush(
                 s5.residency.apply_revoke_all_gpu(&scratch.masks.gpu_revoke);
             }
             mm::PlanStep::WaitUvmChTracker { target_payload } => {
-                if let Some(gid) = ce_gpu
-                    && uvm_ch_wait_tracker(gid, target_payload).is_err()
+                if uvm_ch_wait_tracker(s5.last_ce_gpu_id, s5.last_ce_build, target_payload).is_err()
                 {
                     // UvmCh timed out / became Invalid while waiting: never free CPU or release VRAM!
                     b.flags.fetch_or(BLOCK_LEAKED, Ordering::Release);
@@ -3704,9 +3957,6 @@ fn s5_teardown_block_post_flush(
                 cleared_vram = true;
             }
             mm::PlanStep::QuarantineVramChunk { chunk } => {
-                if flush_outcome == FlushOutcome::Failed {
-                    b.flags.fetch_or(BLOCK_LEAKED, Ordering::Release);
-                }
                 release_or_quarantine_vram_chunk(chunk, FlushOutcome::Failed);
                 cleared_vram = true;
             }
@@ -3779,6 +4029,7 @@ fn s5_retire_range(range: &mut ManagedRange, flush: TlbFlush) {
     if mm::backing_fate(flush_outcome) == mm::BackingFate::Wait {
         range.active = false;
         range.retired = true;
+        range.mapping = ptr::null_mut();
         return;
     }
     let nblocks = range.nblocks as usize;

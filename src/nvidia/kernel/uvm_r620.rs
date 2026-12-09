@@ -2635,7 +2635,7 @@ fn note_lazy(pci: *mut c_void) {
         let s = crate::uvm_node::s5_counters();
         ga10x_gsp::note(
             pci,
-            b"uvm_managed: S5 VRAM residency since load (chunks popped | pool-empty fallbacks << 32, CE H2D | CE D2H << 32, chunks released | quarantined << 32, S5 SIGBUS | session-lost blocks << 32)\0",
+            b"uvm_managed: S5 VRAM residency since load (pool grants | pool-empty fallbacks << 32, GPU migrations | CPU migrations << 32, VID 2M maps | VID 4K maps << 32, quarantined chunks | failed refills << 32)\0",
             s[0] | s[1] << 32,
             s[2] | s[3] << 32,
             s[4] | s[5] << 32,

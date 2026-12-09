@@ -3419,8 +3419,8 @@ pub(crate) fn r620_vram_pool_last_release(gpu_id: u32) {
 /// teardown sweep & BAR1 unmap): disarms refill, marks VRAM-resident blocks lost & zaps per-file CPU mappings under
 /// `ManagedWrite`, drains pool & pending queues under `VramPool`, and drops RM `Table::uvm_chunks`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn r620_s5_session_stop(gpu_id: u32) {
-    uvm_managed::s5_session_stop(gpu_id);
+pub(crate) fn r620_s5_session_stop(gpu_id: u32, uvmch_drained_clean: bool) {
+    uvm_managed::s5_session_stop(gpu_id, uvmch_drained_clean);
 }
 
 /// Stage S5 (`lock_order::uvm_s5_refill_stop`): called strictly outside `RmapiNode` & `VramPool` after

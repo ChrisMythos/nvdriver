@@ -306,6 +306,76 @@ pub(crate) fn mode() -> u32 {
 /// nothing else proves the layer alive (`gsp_client::r620_get` only reads the published pointer).
 static LIVE: AtomicPtr<Ga10xGpu> = AtomicPtr::new(ptr::null_mut());
 static LIVE_BUILD: AtomicU64 = AtomicU64::new(0);
+/// Managed plan S5: builds that became `Invalid` or ended with pending pushes (protected by `Producer`).
+/// Used by [`ce_tracker_status`] and [`wait_tracker`] so a cleanly destroyed/rebuilt channel never hangs 4 s or leaks
+/// CPU chunks, while an `Invalid`/dirty build NEVER allows freeing CPU chunks whose CE DMA may still be in flight.
+static mut INVALID_BUILDS: [u64; 16] = [0; 16];
+static mut INVALID_BUILDS_NEXT: usize = 0;
+static mut INVALID_BUILDS_OVERFLOW: bool = false;
+
+/// Records `build` as dirty/Invalid; caller holds `Producer`.
+fn record_invalid_build(build: u64) {
+    if build == 0 {
+        return;
+    }
+    unsafe {
+        let slots = &mut *ptr::addr_of_mut!(INVALID_BUILDS);
+        let count = (*ptr::addr_of!(INVALID_BUILDS_NEXT)).min(slots.len());
+        for slot in slots.iter().take(count) {
+            if *slot == build {
+                return;
+            }
+        }
+        let next = *ptr::addr_of!(INVALID_BUILDS_NEXT);
+        if next >= slots.len() {
+            *ptr::addr_of_mut!(INVALID_BUILDS_OVERFLOW) = true;
+            slots[next % slots.len()] = build;
+        } else {
+            slots[next] = build;
+        }
+        *ptr::addr_of_mut!(INVALID_BUILDS_NEXT) = next.saturating_add(1);
+    }
+}
+
+/// Whether `build` ever became `Invalid` or ended with pending pushes; caller holds `Producer`.
+fn is_invalid_build(build: u64) -> bool {
+    if build == 0 {
+        return true;
+    }
+    unsafe {
+        if *ptr::addr_of!(INVALID_BUILDS_OVERFLOW) {
+            return true;
+        }
+        let slots = &*ptr::addr_of!(INVALID_BUILDS);
+        let count = (*ptr::addr_of!(INVALID_BUILDS_NEXT)).min(slots.len());
+        for slot in slots.iter().take(count) {
+            if *slot == build {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Failure from [`push_live_tracked`]: carries `submitted = Some((build, payload))` whenever the GPFIFO entry was
+/// committed before the failure (doorbell EIO or `wait_live` timeout/EIO), so S5 callers record the in-flight CE
+/// tracker and set `BLOCK_LEAKED` to prevent DMA UAF on teardown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrackedPushErr {
+    pub errno: i32,
+    pub submitted: Option<(u64, u64)>,
+}
+
+/// Status of an S5 block's recorded `(build, target_payload)` CE tracker on `UvmCh`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CeTracker {
+    /// No CE push pending, or `build` drained cleanly to idle before destroy/session stop.
+    Done,
+    /// `build` is still the live `Ready` channel; carries its current completed payload.
+    Live(u64),
+    /// `build` became `Invalid` or ended with pending pushes (CE DMA completion unknown).
+    Invalid,
+}
 
 /// The channel's state becomes `s`; the caller holds the producer mutex. [`LIVE`] follows: published when it becomes
 /// Ready (a new build number), withdrawn when it leaves Ready.
@@ -397,6 +467,10 @@ fn poll(g: &mut Ga10xGpu) -> Option<u64> {
 /// Managed plan S5 (`lock_order::uvmch_invalid_quarantine`): also quarantines `UvmPmmPool` under the strict leaf
 /// `VramPool` spinlock (`Producer -> VramPool`) so no chunk touched by this channel ever returns to RM's allocator.
 fn invalid(g: &mut Ga10xGpu) {
+    let me: *mut Ga10xGpu = g;
+    if LIVE.load(Ordering::Acquire) == me {
+        record_invalid_build(LIVE_BUILD.load(Ordering::Acquire));
+    }
     set_state(g, ChState::Invalid);
     g.uvmch.failed = true;
     crate::uvm_node::r620_vram_pool_quarantine_all(g.gpu_id);
@@ -1734,60 +1808,100 @@ pub(crate) fn push_live(
     gpu_id: u32,
     body: impl FnOnce(&mut Push<PbSink>) -> uvm_push::Result<()>,
 ) -> Result<(), i32> {
-    push_live_tracked(gpu_id, body).map(|_| ())
+    push_live_tracked(gpu_id, body)
+        .map(|_| ())
+        .map_err(|e| e.errno)
 }
 
-/// [`push_live`] returning the completed tracking semaphore payload (managed plan S5: recorded in
-/// `BlockResidency::last_ce_payload` so block teardown waits for CE progress before freeing chunks).
+/// [`push_live`] returning `(build, payload)` on confirmed completion, or [`TrackedPushErr`] carrying
+/// `submitted = Some((build, payload))` whenever GPFIFO was committed before failure (doorbell EIO or `wait_live`
+/// timeout/EIO), so S5 callers can record the unconfirmed CE DMA and prevent teardown UAF.
 #[inline(never)]
 pub(crate) fn push_live_tracked(
     gpu_id: u32,
     body: impl FnOnce(&mut Push<PbSink>) -> uvm_push::Result<()>,
-) -> Result<u64, i32> {
+) -> Result<(u64, u64), TrackedPushErr> {
+    let not_submitted = |errno: i32| TrackedPushErr {
+        errno,
+        submitted: None,
+    };
     let (build, payload) = {
         let producer = Producer::lock();
         let Some(g) = live(gpu_id, None) else {
-            return Err(EIO);
+            return Err(not_submitted(EIO));
         };
         let build = LIVE_BUILD.load(Ordering::Acquire);
-        let mut pushing = begin_push_held(g, producer)?;
+        let mut pushing = begin_push_held(g, producer).map_err(not_submitted)?;
         // a refusal drops `pushing`: its reservation and the producer go with it, nothing is committed
-        body(&mut pushing.push).map_err(push_errno)?;
-        (build, end_push_with(g, pushing, Token::Built)?)
+        body(&mut pushing.push).map_err(|e| not_submitted(push_errno(e)))?;
+        let pending_payload = uvm_push::next_payload(g.uvmch.ring.queued);
+        match end_push_with(g, pushing, Token::Built) {
+            Ok(payload) => (build, payload),
+            // EINVAL from end_push_with happens before ring.commit (nothing committed); EIO happens after commit
+            Err(EINVAL) => return Err(not_submitted(EINVAL)),
+            Err(errno) => {
+                return Err(TrackedPushErr {
+                    errno,
+                    submitted: Some((build, pending_payload)),
+                });
+            }
+        }
     };
-    wait_live(gpu_id, build, payload)?;
-    Ok(payload)
+    if let Err(errno) = wait_live(gpu_id, build, payload) {
+        return Err(TrackedPushErr {
+            errno,
+            submitted: Some((build, payload)),
+        });
+    }
+    Ok((build, payload))
 }
 
-/// Current completed tracking semaphore payload of the R620 GPU `gpu_id`'s `UvmCh` (managed plan S5 teardown):
-/// `None` if the channel is `Off` or `Invalid`. Takes only the producer mutex.
-pub(crate) fn progress(gpu_id: u32) -> Option<u64> {
+/// Queries the CE tracker status for a recorded `(ce_build, target_payload)` on `gpu_id` (managed plan S5 teardown).
+/// Distinguishes a cleanly drained/destroyed earlier build (`CeTracker::Done`) from an `Invalid`/dirty build
+/// (`CeTracker::Invalid`) and a still-live matching build (`CeTracker::Live(completed)`), so rebuilding `UvmCh`
+/// never triggers a false 4 s timeout on a newer channel's ring sequence. Takes only the producer mutex.
+pub(crate) fn ce_tracker_status(gpu_id: u32, ce_build: u64, target_payload: u64) -> CeTracker {
+    if target_payload == 0 {
+        return CeTracker::Done;
+    }
     let _p = Producer::lock();
-    let g = live(gpu_id, None)?;
-    poll(g)
+    if let Some(g) = live(gpu_id, Some(ce_build)) {
+        match poll(g) {
+            Some(done) => CeTracker::Live(done),
+            None => CeTracker::Invalid,
+        }
+    } else if is_invalid_build(ce_build) {
+        CeTracker::Invalid
+    } else {
+        CeTracker::Done
+    }
 }
 
-/// Waits until the R620 GPU `gpu_id`'s `UvmCh` tracking semaphore reaches or passes `target_payload`
-/// (managed plan S5 `PlanStep::WaitUvmChTracker`). Takes only the producer mutex per poll.
+/// Waits until `expected_build` of `gpu_id`'s `UvmCh` reaches `target_payload` (managed plan S5
+/// `PlanStep::WaitUvmChTracker`). Never polls or times out a newer build's channel. Takes only `Producer` per poll.
 #[inline(never)]
-pub(crate) fn wait_tracker(gpu_id: u32, target_payload: u64) -> Result<(), i32> {
+pub(crate) fn wait_tracker(gpu_id: u32, expected_build: u64, target_payload: u64) -> Result<(), i32> {
     if target_payload == 0 {
         return Ok(());
     }
-    let build = {
+    {
         let _p = Producer::lock();
-        let Some(g) = live(gpu_id, None) else {
-            return Err(EIO);
-        };
-        if poll(g).is_none() {
-            return Err(EIO);
+        if let Some(g) = live(gpu_id, Some(expected_build)) {
+            if poll(g).is_none() {
+                return Err(EIO);
+            }
+            if g.uvmch.ring.completed(target_payload) {
+                return Ok(());
+            }
+        } else {
+            return if is_invalid_build(expected_build) {
+                Err(EIO)
+            } else {
+                Ok(())
+            };
         }
-        if g.uvmch.ring.completed(target_payload) {
-            return Ok(());
-        }
-        LIVE_BUILD.load(Ordering::Acquire)
-    };
-    wait_live(gpu_id, build, target_payload)
+    }
+    wait_live(gpu_id, expected_build, target_payload)
 }
 
 /// Whether the channel of the R620 GPU `gpu_id` is Ready and takes pushes, for a caller without the RM API node's lock
@@ -1926,10 +2040,14 @@ fn destroy(g: &mut Ga10xGpu) {
 /// teardown sweep and the BAR1 mapping's unmap): a Ready channel's pending pushes are waited for (1 s, sleeping
 /// polls, system memory only) and it stops taking pushes (Off), so nothing reaches the BAR1 mapping or the doorbell
 /// after this. Its client is freed by the worker's stop ([`teardown`]) and its pages after GSP-RM's unload ([`end`]).
-pub(crate) fn session_end(g: &mut Ga10xGpu) {
+/// Returns `true` iff the channel had no pending/unconfirmed pushes (clean idle drain or already Off), and `false`
+/// if it was `Invalid` or ended with pushes still pending (recording its build in [`INVALID_BUILDS`]).
+pub(crate) fn session_end(g: &mut Ga10xGpu) -> bool {
     // never built (`uvm_r620_kchan=0`), destroyed, or failed: nothing takes pushes
-    if g.uvmch.state != ChState::Ready {
-        return;
+    match g.uvmch.state {
+        ChState::Off => return true,
+        ChState::Invalid => return false,
+        ChState::Ready => {}
     }
     note_invalidates(g.pci, 1);
     let start = ga10x_gsp::now_ns();
@@ -1951,9 +2069,9 @@ pub(crate) fn session_end(g: &mut Ga10xGpu) {
     }
     let _p = Producer::lock();
     if g.uvmch.state == ChState::Ready {
-        // withdrawn from [`LIVE`] here, under the producer: no caller without the node lock reaches the layer after
-        set_state(g, ChState::Off);
-        if !g.uvmch.ring.idle() {
+        let idle = g.uvmch.ring.idle();
+        if !idle {
+            record_invalid_build(LIVE_BUILD.load(Ordering::Acquire));
             ga10x_gsp::error(
                 g.pci,
                 b"R620 UVM channel: session end with pushes pending, its pages wait for GSP-RM's unload (queued, completed)\0",
@@ -1963,7 +2081,11 @@ pub(crate) fn session_end(g: &mut Ga10xGpu) {
                 0,
             );
         }
+        // withdrawn from [`LIVE`] here, under the producer: no caller without the node lock reaches the layer after
+        set_state(g, ChState::Off);
+        return idle;
     }
+    false
 }
 
 /// The session's end on the runtime worker, as the scrubber's (`ga10x_scrub::teardown`; stock frees UVM's session
