@@ -2703,6 +2703,27 @@ pub(crate) unsafe fn flush_gpu_tlb_checked(gpu_id: u32, pdb_phys: u64) -> Result
     }
 }
 
+/// [`flush_gpu_tlb`] for a caller that must know the invalidate completed: `true` when it issued at least one
+/// invalidate and every one completed; `false` when one timed out or a register access failed
+/// (`gsp_route::ga10x_flush` gives `Some(false)`, `LiveEnginePool::flush_gpu_tlb_completed` `(true, false)`), or when
+/// no GPU it drives matched `gpu_id`. Caller must hold `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn flush_gpu_tlb_completed(gpu_id: u32, pdb_phys: u64) -> bool {
+    unsafe {
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        if gpu_id == 0 {
+            let (gsp_issued, gsp_completed) = crate::gsp_route::ga10x_flush_all();
+            let (issued, completed) = engines.flush_gpu_tlb_completed(0, pdb_phys);
+            return (gsp_issued || issued) && gsp_completed && completed;
+        }
+        if let Some(completed) = crate::gsp_route::ga10x_flush(gpu_id) {
+            return completed;
+        }
+        let (issued, completed) = engines.flush_gpu_tlb_completed(gpu_id, pdb_phys);
+        issued && completed
+    }
+}
+
 /// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
 /// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
 /// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy (caller defers).

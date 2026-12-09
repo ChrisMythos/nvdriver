@@ -7242,13 +7242,19 @@ pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
 }
 
 /// Flushes MMU TLBs on every active GSP-RM GPU (for broadcast `gpu_id == 0` flushes on
-/// pure GSP-RM or mixed Pre-GSP + GSP-RM hosts, #127).
-pub(crate) fn ga10x_flush_all() {
+/// pure GSP-RM or mixed Pre-GSP + GSP-RM hosts, #127). Returns whether there was such a GPU
+/// and whether every invalidate completed.
+pub(crate) fn ga10x_flush_all() -> (bool, bool) {
+    let mut issued = false;
+    let mut completed = true;
     ga10x::each_active(|g| {
+        issued = true;
         if g.mem.tlb_invalidate(0).is_err() {
+            completed = false;
             crate::ga10x_gsp::error(g.pci, b"TLB invalidate timed out\0", 0, 0, 0, 0);
         }
     });
+    (issued, completed)
 }
 
 pub(crate) fn ga10x_page_directory_target(client: u32, vas: u32) -> Option<(u32, u32)> {

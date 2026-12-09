@@ -35,6 +35,9 @@ struct Model {
     memory: usize,
     /// Whether `begin_split` is granted.
     invalidates: bool,
+    /// Bit `n` set: the `n`-th invalidate (from 0) does not complete.
+    failing_invalidates: u32,
+    issued_invalidates: u32,
     in_split: bool,
     /// The entry held a valid 2 MiB PTE since the last invalidate: the TLB may still cache it.
     tlb_2m: bool,
@@ -57,6 +60,8 @@ impl Model {
             tables: Vec::new(),
             memory: 4,
             invalidates: true,
+            failing_invalidates: 0,
+            issued_invalidates: 0,
             in_split: false,
             tlb_2m: false,
             unmapped: std::vec![false; 512],
@@ -227,10 +232,17 @@ impl Pde0Entry for Model {
         self.invalidates
     }
 
-    fn invalidate(&mut self) {
+    fn invalidate(&mut self) -> bool {
         assert!(self.in_split, "invalidate outside begin_split/end_split");
-        self.tlb_2m = self.low & PTE_VALID_TRUE != 0;
+        let n = self.issued_invalidates;
+        self.issued_invalidates += 1;
         self.ops.push(Op::Invalidate);
+        if self.failing_invalidates >> n & 1 != 0 {
+            // the TLB keeps whatever it held
+            return false;
+        }
+        self.tlb_2m = self.low & PTE_VALID_TRUE != 0;
+        true
     }
 
     fn end_split(&mut self) {
@@ -273,7 +285,7 @@ fn a_4k_write_under_a_2m_pte_keeps_the_other_511_pages() {
 }
 
 /// `block_gpu_map_split_2m` + `block_gpu_pte_finish_split_2m`: every PTE of the new table while the 2 MiB PTE is
-/// valid, clear, invalidate, PDE, invalidate.
+/// valid, clear, invalidate, PDE, invalidate; the new PTE goes into the table once both invalidates completed.
 #[test]
 fn the_split_follows_stock_order() {
     let mut m = Model::with_2m(sys(0x20_0000));
@@ -283,14 +295,60 @@ fn the_split_follows_stock_order() {
     want.extend((0..512).map(|i| Op::Pte(0, i)));
     want.extend([
         Op::Clear,
-        Op::Forget,
         Op::Invalidate,
+        Op::Forget,
         Op::Pde(0),
         Op::Invalidate,
+        Op::Pte(0, 300),
         Op::End,
     ]);
     assert_eq!(m.ops, want);
     m.check_done();
+}
+
+/// The first invalidate of a split does not complete (a GSP-RM or register timeout): the TLB may still hold the 2 MiB
+/// PTE, so the entry gets it back instead of a PDE, the record of unmapped pages stays, and the new PTE is not written.
+#[test]
+fn a_failed_first_invalidate_writes_the_2m_pte_back() {
+    let pte_2m = sys(0x4000_0000);
+    let mut s = Seq::new(pte_2m);
+    assert_eq!(s.unmap(3), Unmap4k::Recorded);
+    s.m.failing_invalidates = 0b01;
+    s.m.ops.clear();
+    assert_eq!(s.write(7, sys(0x9000)), Write4k::InvalidateFailed);
+    let mut want = std::vec![Op::Begin, Op::Alloc(0)];
+    want.extend((0..512).map(|i| Op::Pte(0, i)));
+    want.extend([Op::Clear, Op::Invalidate, Op::Pte2m, Op::End]);
+    assert_eq!(s.m.ops, want);
+    assert_eq!((s.m.low, s.m.pde), (pte_2m, None));
+    assert!(s.m.unmapped[3]);
+    assert_eq!(s.m.translate(7), Some(sys(0x4000_7000)));
+    // the next write splits the window
+    s.m.failing_invalidates = 0;
+    assert_eq!(s.write(7, sys(0x9000)), Write4k::Split);
+    assert_eq!(s.m.translate(3), None);
+    assert_eq!(s.m.translate(7), Some(sys(0x9000)));
+}
+
+/// The second invalidate of a split does not complete: the entry already points at the new table, which translates
+/// every page as the 2 MiB PTE did (0 for a recorded page); the new PTE is not written, so the caller has nothing to
+/// roll back, and the next write goes into the table.
+#[test]
+fn a_failed_second_invalidate_leaves_the_old_translations() {
+    let mut s = Seq::new(sys(0x4000_0000));
+    assert_eq!(s.unmap(3), Unmap4k::Recorded);
+    s.m.failing_invalidates = 0b10;
+    s.m.ops.clear();
+    assert_eq!(s.write(7, sys(0x9000)), Write4k::InvalidateFailed);
+    assert_eq!(
+        s.m.ops[s.m.ops.len() - 4..],
+        [Op::Forget, Op::Pde(0), Op::Invalidate, Op::End]
+    );
+    assert_eq!(s.m.pde, Some(0));
+    assert_eq!(s.m.translate(7), Some(sys(0x4000_7000)));
+    s.m.ops.clear();
+    assert_eq!(s.write(7, sys(0x9000)), Write4k::Written);
+    assert_eq!(s.m.ops, [Op::Pte(0, 7)]);
 }
 
 #[test]

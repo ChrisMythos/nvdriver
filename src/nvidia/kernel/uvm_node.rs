@@ -563,7 +563,8 @@ impl SysmemPageTree {
     }
 
     /// Writes the 4 KiB PTE of `va`. Under a valid 2 MiB PTE the window is split first ([`pde0_split::write_4k`]),
-    /// with the TLB invalidates `tlb` allows; when it allows none the PTE is not written and the 2 MiB PTE stays.
+    /// with the TLB invalidates `tlb` allows; when it allows none, or one does not complete, the PTE is not written,
+    /// every page of the window keeps its translation, and the result is `false`.
     fn write_pte_4k_in(&mut self, va: u64, pte: u64, tlb: SplitTlb) -> bool {
         if !self.active {
             return false;
@@ -668,8 +669,8 @@ impl SysmemPageTree {
     }
 }
 
-/// Where a 2 MiB PTE split ([`pde0_split::write_4k`]) gets its two TLB invalidates (`flush_gpu_tlb`, which needs
-/// `nv_rs_rmapi_lock`) in the caller's context.
+/// Where a 2 MiB PTE split ([`pde0_split::write_4k`]) gets its two TLB invalidates (`flush_gpu_tlb_completed`, which
+/// needs `nv_rs_rmapi_lock`) in the caller's context.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SplitTlb {
     /// The caller holds `nv_rs_rmapi_lock`: every UVM ioctl (uvm_node.c takes it before the UVM lock).
@@ -813,8 +814,9 @@ impl Pde0Entry for Pde0Slot<'_> {
         }
     }
 
-    fn invalidate(&mut self) {
-        unsafe { rmapi_node::flush_gpu_tlb(self.tree.gpu_id, self.tree.root_phys) };
+    fn invalidate(&mut self) -> bool {
+        // `begin_split` holds `nv_rs_rmapi_lock` for the split (taken by the caller, or tried here)
+        unsafe { rmapi_node::flush_gpu_tlb_completed(self.tree.gpu_id, self.tree.root_phys) }
     }
 
     fn end_split(&mut self) {

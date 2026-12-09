@@ -18,6 +18,12 @@
 //! and [`write_4k`]'s split writes those pages as unmapped, as `block_gpu_unmap_split_2m` would have left them. A new
 //! 2 MiB PTE ([`write_2m`]) or clearing the entry drops the record.
 //!
+//! A split that cannot confirm a TLB invalidate stops: stock has no such path (it queues the clear, both invalidates
+//! and the PDE in one push, `block_gpu_pte_finish_split_2m`, uvm_va_block.c:6636-6677, and a push that fails is a
+//! channel error that makes UVM fatal, uvm_channel.c:2091-2124). Here the invalidate is a register or GSP-RM request
+//! that reports a timeout ([`Pde0Entry::invalidate`]), and [`write_4k`] then leaves every page of the window with the
+//! translation it had before the call (see [`Write4k::InvalidateFailed`]).
+//!
 //! The kernel page tree (`kernel/uvm_node.rs`, `SysmemPageTree`) implements [`Pde0Entry`]; the order of the writes
 //! and TLB invalidates is decided here, where host tests check it.
 
@@ -58,8 +64,9 @@ pub trait Pde0Entry {
     fn write_pde(&mut self, table: Self::Table);
     /// Makes [`Self::invalidate`] usable for one split; `false` when it cannot run in the caller's context.
     fn begin_split(&mut self) -> bool;
-    /// A GPU TLB invalidate covering the window, complete when it returns.
-    fn invalidate(&mut self);
+    /// A GPU TLB invalidate covering the window: `true` once the GPU completed it, `false` when it timed out or could
+    /// not be issued, so that the GPU may still use translations it cached before.
+    fn invalidate(&mut self) -> bool;
     /// Ends what [`Self::begin_split`] started.
     fn end_split(&mut self);
 }
@@ -138,6 +145,12 @@ pub enum Write4k {
     Written,
     /// The entry held a valid 2 MiB PTE: it was split into a 4 KiB table holding the PTE.
     Split,
+    /// The entry held a valid 2 MiB PTE and a TLB invalidate of the split did not complete ([`Pde0Entry::invalidate`]):
+    /// the PTE was not written, and every page of the window translates as before the call. After the first
+    /// invalidate the 2 MiB PTE was written back, its record of unmapped pages kept, and the new table left out of the
+    /// tree. After the second one the entry points at the new table, whose PTEs are the 2 MiB PTE's pages and 0 for
+    /// the recorded ones.
+    InvalidateFailed,
     /// No memory for a page table: nothing was written.
     NoMemory,
     /// The entry holds a valid 2 MiB PTE and the split's invalidates cannot run in the caller's context
@@ -162,14 +175,19 @@ fn split_pte<E: Pde0Entry>(entry: &E, pte_2m: u64, page: u16) -> u64 {
 /// - An entry with a 4 KiB table: the PTE is written into it.
 /// - An empty entry: a new table is pointed at by the entry, then the PTE is written into it.
 /// - A valid 2 MiB PTE `p` (low half, bit 0): `block_gpu_map_split_2m` (uvm_va_block.c:6822-6918) with one page
-///   to write. The new table gets `pte` at `index`, 0 at every page [`unmap_4k`] recorded (stock writes an unmapped
-///   page under a split as 0: `block_gpu_pte_big_split_write_4k`, :6286, from `block_gpu_unmap_split_2m`,
-///   :7389-7396), and `mmu_v2::split_2m_pte(p, i)` (`mmu_v3::split_2m_pte` in version 3) at every other `i` (the
-///   pages "inherit the mapping of the current 2M PTE", :6816-6817). The table is written while the 2 MiB PTE is
-///   still valid ("the GPU MMU can't fetch entries from the lower levels", :6849-6851). Then
-///   `block_gpu_pte_finish_split_2m` (:6636-6677): the entry is cleared and invalidated ("We can't directly
-///   transition from a valid 2M PTE to valid lower PTEs", :6646-6670), then switched from invalid to a PDE and
-///   invalidated again (`block_gpu_write_pde`, :6601-6627, :6672-6676).
+///   to write. The new table gets 0 at every page [`unmap_4k`] recorded (stock writes an unmapped page under a split
+///   as 0: `block_gpu_pte_big_split_write_4k`, :6286, from `block_gpu_unmap_split_2m`, :7389-7396), and
+///   `mmu_v2::split_2m_pte(p, i)` (`mmu_v3::split_2m_pte` in version 3) at every other `i` (the pages "inherit the
+///   mapping of the current 2M PTE", :6816-6817). The table is written while the 2 MiB PTE is still valid ("the GPU
+///   MMU can't fetch entries from the lower levels", :6849-6851). Then `block_gpu_pte_finish_split_2m`
+///   (:6636-6677): the entry is cleared and invalidated ("We can't directly transition from a valid 2M PTE to valid
+///   lower PTEs", :6646-6670), then switched from invalid to a PDE and invalidated again (`block_gpu_write_pde`,
+///   :6601-6627, :6672-6676). Last, `pte` is written at `index` of the table.
+///
+///   Stock writes the new PTE into the table with the others, before the entry changes. Here it goes in only once
+///   both invalidates completed: until then every PTE the GPU can reach or cache translates as before the call, so a
+///   failed invalidate ([`Write4k::InvalidateFailed`]) leaves no new translation for the caller to roll back. As
+///   after every 4 KiB write into a table, the caller's own TLB invalidate makes `pte` visible.
 pub fn write_4k<E: Pde0Entry>(entry: &mut E, index: u16, pte: u64) -> Write4k {
     if let Some(table) = entry.table() {
         entry.write_pte(table, index, pte);
@@ -196,9 +214,7 @@ pub fn write_4k<E: Pde0Entry>(entry: &mut E, index: u16, pte: u64) -> Write4k {
     };
     let unmapped = entry.unmapped();
     for i in 0..512u16 {
-        let value = if i == index {
-            pte
-        } else if unmapped[usize::from(i / 64)] >> (i % 64) & 1 != 0 {
+        let value = if unmapped[usize::from(i / 64)] >> (i % 64) & 1 != 0 {
             0
         } else {
             split_pte(entry, pte_2m, i)
@@ -206,10 +222,19 @@ pub fn write_4k<E: Pde0Entry>(entry: &mut E, index: u16, pte: u64) -> Write4k {
         entry.write_pte(table, i, value);
     }
     entry.clear();
+    if !entry.invalidate() {
+        // the TLB may still hold the 2 MiB PTE: the entry gets it back, so that it says what the GPU may use
+        entry.write_2m(pte_2m);
+        entry.end_split();
+        return Write4k::InvalidateFailed;
+    }
     entry.forget_unmapped();
-    entry.invalidate();
     entry.write_pde(table);
-    entry.invalidate();
+    if !entry.invalidate() {
+        entry.end_split();
+        return Write4k::InvalidateFailed;
+    }
+    entry.write_pte(table, index, pte);
     entry.end_split();
     Write4k::Split
 }
