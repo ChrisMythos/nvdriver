@@ -439,8 +439,21 @@ pub trait Backend {
     /// Where the page of a managed range at `address` resides
     /// (`query_residency_va_block_page`, `uvm_va_range.c:941-985`): `Some(node)` when it is
     /// resident on the CPU with physical backing, `node` being its NUMA node, `None` when it
-    /// has no backing. Managed memory of this module is system memory: no GPU holds it.
+    /// has no backing. Used by modes 0–2 (sysmem only); stage S5 backends override
+    /// [`Self::managed_page_residency`] to report VRAM residency as well.
     fn managed_page_cpu_node(&mut self, address: u64) -> Result<Option<i32>, Unavailable>;
+    /// Where the page of a managed range at `address` resides (`query_residency_va_block_page`,
+    /// `uvm_va_range.c:941-985`): `Some((ProcessorId::Gpu(id), -1))` when resident in GPU `id`'s
+    /// VRAM, `Some((ProcessorId::Cpu, node))` when resident on the CPU at NUMA node `node`, or
+    /// `None` when unpopulated. Default delegates to [`Self::managed_page_cpu_node`].
+    fn managed_page_residency(
+        &mut self,
+        address: u64,
+    ) -> Result<Option<(ProcessorId, i32)>, Unavailable> {
+        Ok(self
+            .managed_page_cpu_node(address)?
+            .map(|node| (ProcessorId::Cpu, node)))
+    }
 }
 
 /// `uvm_read_duplication_policy_t` (`uvm_va_policy.h:36-42`).
@@ -504,6 +517,14 @@ impl ManagedPolicy {
                 }
             }
         }
+    }
+
+    /// Returns the `accessed_by` set as a [`super::managed::ProcessorMask`] (bit 0 = CPU,
+    /// bit `1 + id` = GPU `id`), ready for `managed::ResidencyQuery`.
+    pub const fn accessed_by_mask(&self) -> super::managed::ProcessorMask {
+        let cpu = if self.accessed_by_cpu { 1u64 } else { 0u64 };
+        let gpus = (self.accessed_by_gpus as u64) << 1;
+        super::managed::ProcessorMask(cpu | gpus)
     }
 }
 
@@ -1709,17 +1730,33 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 query_failed: cpu_pages <= count / 2,
             }
         };
-        // The CPU's page count and the node below nr_node_ids most of them are on, the lowest
-        // on a tie (uvm_va_range.c:1303-1346): one walk per counted node, in node order.
+        // Accumulate per-GPU and CPU page counts, plus the lowest-id CPU NUMA node with the most
+        // pages (uvm_va_range.c:1303-1356). Pass 1 counts all GPUs, total CPU pages, and the
+        // lowest valid CPU NUMA node; further passes only run if CPU wins and higher nodes exist.
         let nodes = backend.numa_node_count();
-        let mut cpu_pages: u32;
+        let mut gpu_pages = [0u32; MAX_GPUS];
+        let mut cpu_pages = 0u32;
         let (mut best_node, mut best_pages) = (NUMA_NO_NODE, 0u32);
         let mut above = i64::from(NUMA_NO_NODE);
+        let mut first_pass = true;
         loop {
-            let (mut pages, mut node, mut node_pages) = (0u32, None::<i32>, 0u32);
-            self.residency_walk(backend, sampling, &mut |page_node: i32| {
-                pages = pages.wrapping_add(1);
-                if page_node < 0 || page_node as u32 >= nodes || i64::from(page_node) <= above {
+            let (mut node, mut node_pages) = (None::<i32>, 0u32);
+            self.residency_walk(backend, sampling, &mut |proc_id, page_node| {
+                if first_pass {
+                    match proc_id {
+                        ProcessorId::Cpu => cpu_pages = cpu_pages.wrapping_add(1),
+                        ProcessorId::Gpu(id) => {
+                            if let Some(slot) = gpu_pages.get_mut(usize::from(id)) {
+                                *slot = slot.wrapping_add(1);
+                            }
+                        }
+                    }
+                }
+                if proc_id != ProcessorId::Cpu
+                    || page_node < 0
+                    || page_node as u32 >= nodes
+                    || i64::from(page_node) <= above
+                {
                     return;
                 }
                 match node {
@@ -1728,20 +1765,49 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     _ => (node, node_pages) = (Some(page_node), 1),
                 }
             })?;
-            cpu_pages = pages;
-            let Some(node) = node else {
+            first_pass = false;
+            if let Some(node) = node {
+                if node_pages > best_pages {
+                    (best_node, best_pages) = (node, node_pages);
+                }
+                above = i64::from(node);
+            } else {
                 break;
-            };
-            if node_pages > best_pages {
-                (best_node, best_pages) = (node, node_pages);
             }
-            above = i64::from(node);
+            // If a GPU already tied or beat the CPU, no further CPU NUMA node walks are needed
+            // (uvm_va_range.c:1304-1318: GPUs win ties over CPU).
+            if gpu_pages.iter().any(|&c| c >= cpu_pages && c > 0) {
+                break;
+            }
         }
-        // No processor has a page: the zero UUID (uvm_va_range.c:1320-1326).
-        let (residency, node) = if cpu_pages == 0 {
-            ([0; 16], NUMA_NO_NODE)
-        } else {
-            (CPU_UUID, best_node)
+        // Winner selection (uvm_va_range.c:1304-1318): check GPUs in ordinal order first (lowest
+        // ordinal GPU wins ties), then CPU only if strictly greater than every GPU.
+        let mut max_count = 0u32;
+        let mut winner: Option<ProcessorId> = None;
+        for (id, &count) in gpu_pages.iter().enumerate() {
+            if count > max_count {
+                max_count = count;
+                winner = Some(ProcessorId::Gpu(id as u8));
+            }
+        }
+        if cpu_pages > max_count {
+            winner = Some(ProcessorId::Cpu);
+        }
+        // No processor has a page: the zero UUID (uvm_va_range.c:1320-1356).
+        let (residency, node) = match winner {
+            None => ([0; 16], NUMA_NO_NODE),
+            Some(ProcessorId::Cpu) => (CPU_UUID, best_node),
+            Some(ProcessorId::Gpu(id)) => match self.gpus.get(usize::from(id)).and_then(|g| *g) {
+                Some(gpu) => (
+                    gpu.properties.uuid,
+                    if gpu.properties.numa_enabled {
+                        gpu.properties.numa_node_id
+                    } else {
+                        NUMA_NO_NODE
+                    },
+                ),
+                None => ([0; 16], NUMA_NO_NODE),
+            },
         };
         block[0x38..0x48].copy_from_slice(&residency);
         put32(block, 0x48, node as u32);
@@ -1777,13 +1843,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
     }
 
-    /// Calls `visit(node)` once for every page `uvm_api_query_residency` counts for the CPU:
-    /// `node` is the NUMA node of a managed page or the node a `move_pages()` result names.
+    /// Calls `visit(processor, node)` once for every resident page `uvm_api_query_residency`
+    /// counts: `node` is the CPU NUMA node or `NUMA_NO_NODE` for discrete GPU VRAM pages.
     fn residency_walk(
         &self,
         backend: &mut impl Backend,
         sampling: ResidencySampling,
-        visit: &mut impl FnMut(i32),
+        visit: &mut impl FnMut(ProcessorId, i32),
     ) -> Result<(), Unavailable> {
         let mut cursor = RangeCursor::default();
         match sampling {
@@ -1809,7 +1875,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 for index in 0..count {
                     let node = backend.residency_sample(u64::from(index))?.1;
                     if node >= 0 {
-                        visit(node);
+                        visit(ProcessorId::Cpu, node);
                     }
                 }
                 if query_failed {
@@ -1833,7 +1899,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         backend: &mut impl Backend,
         cursor: &mut RangeCursor,
         address: u64,
-        visit: &mut impl FnMut(i32),
+        visit: &mut impl FnMut(ProcessorId, i32),
     ) -> Result<(), Unavailable> {
         if !(cursor.valid && cursor.first <= address && address <= cursor.last) {
             // uvm_va_range_find, keeping the range or the gap it found.
@@ -1859,8 +1925,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             *cursor = found;
         }
         if cursor.managed {
-            if let Some(node) = backend.managed_page_cpu_node(address)? {
-                visit(node);
+            if let Some((proc_id, node)) = backend.managed_page_residency(address)? {
+                visit(proc_id, node);
             }
         }
         Ok(())
@@ -2173,6 +2239,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// `create_va_range`: the range of a group's buffer is shared by its channels;
     /// otherwise the first hole of the caller's window that fits (`find_va_in_range`).
+    #[inline(never)]
     fn channel_range(
         &mut self,
         gpu: u8,
@@ -2230,6 +2297,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `destroy_va_ranges` of `uvm_user_channel_detach`.
+    #[inline(never)]
     fn release_channel_ranges(
         &mut self,
         backend: &mut impl Backend,
@@ -2789,6 +2857,38 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(status::OK)
     }
 
+    /// Stage S5 policy lookup: returns the [`ManagedPolicy`] (`preferred_location`, `accessed_by`,
+    /// `read_duplication`, `preferred_nid`) covering `address`, or `None` if `address` is not inside
+    /// a managed range.
+    pub fn managed_policy_at(&self, address: u64) -> Option<ManagedPolicy> {
+        self.find(address)
+            .and_then(|i| self.ranges[i])
+            .and_then(|r| match r.kind {
+                RangeKind::Managed { policy, .. } => Some(policy),
+                _ => None,
+            })
+    }
+
+    /// Stage S5 helper: returns the preferred location set for `address`, if any.
+    pub fn managed_preferred_location_at(&self, address: u64) -> Option<ProcessorId> {
+        self.managed_policy_at(address)
+            .and_then(|p| p.preferred_location)
+    }
+
+    /// Stage S5 helper: returns the `accessed_by` processor mask for `address` (empty if not managed).
+    pub fn managed_accessed_by_at(&self, address: u64) -> super::managed::ProcessorMask {
+        self.managed_policy_at(address)
+            .map_or(super::managed::ProcessorMask(0), |p| p.accessed_by_mask())
+    }
+
+    /// Stage S5 helper: returns the registered UUID for `gpu_id`, if registered in this VA space.
+    pub fn registered_gpu_uuid(&self, gpu_id: u8) -> Option<[u8; 16]> {
+        self.gpus
+            .get(usize::from(gpu_id))
+            .and_then(|g| *g)
+            .map(|g| g.properties.uuid)
+    }
+
     /// `uvm_va_space_destroy`.
     fn destroy(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
         // "Stop all channels before unmapping anything" (uvm_va_space.c:536-545, bug 1722021)
@@ -3149,6 +3249,39 @@ impl<const R: usize, const C: usize> File<R, C> {
         }
     }
 
+    /// Stage S5 policy lookup on a `/dev/nvidia-uvm` file: returns the [`ManagedPolicy`] for
+    /// `address`, or `None` if the file is not an initialized VA space or `address` is not managed.
+    pub fn managed_policy_at(&self, address: u64) -> Option<ManagedPolicy> {
+        match self {
+            Self::VaSpace(va_space) => va_space.managed_policy_at(address),
+            _ => None,
+        }
+    }
+
+    /// Stage S5 helper: returns the preferred location set for `address` in this file's VA space.
+    pub fn managed_preferred_location_at(&self, address: u64) -> Option<ProcessorId> {
+        match self {
+            Self::VaSpace(va_space) => va_space.managed_preferred_location_at(address),
+            _ => None,
+        }
+    }
+
+    /// Stage S5 helper: returns the `accessed_by` mask for `address` in this file's VA space.
+    pub fn managed_accessed_by_at(&self, address: u64) -> super::managed::ProcessorMask {
+        match self {
+            Self::VaSpace(va_space) => va_space.managed_accessed_by_at(address),
+            _ => super::managed::ProcessorMask(0),
+        }
+    }
+
+    /// Stage S5 helper: returns the registered UUID of `gpu_id` in this file's VA space.
+    pub fn registered_gpu_uuid(&self, gpu_id: u8) -> Option<[u8; 16]> {
+        match self {
+            Self::VaSpace(va_space) => va_space.registered_gpu_uuid(gpu_id),
+            _ => None,
+        }
+    }
+
     /// `uvm_release`.
     pub fn release(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
         if let Self::VaSpace(va_space) = self {
@@ -3402,6 +3535,37 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             return Ok(false);
         }
         self.va_space.teardown_stop(backend, start, rm_held)
+    }
+
+    /// Stage S5 policy lookup on a `/dev/nvidia-uvm` file: returns the [`ManagedPolicy`] for
+    /// `address`, or `None` if the file is not an initialized VA space or `address` is not managed.
+    pub fn managed_policy_at(&self, address: u64) -> Option<ManagedPolicy> {
+        (self.kind == 1)
+            .then(|| self.va_space.managed_policy_at(address))
+            .flatten()
+    }
+
+    /// Stage S5 helper: returns the preferred location set for `address` in this file's VA space.
+    pub fn managed_preferred_location_at(&self, address: u64) -> Option<ProcessorId> {
+        (self.kind == 1)
+            .then(|| self.va_space.managed_preferred_location_at(address))
+            .flatten()
+    }
+
+    /// Stage S5 helper: returns the `accessed_by` mask for `address` in this file's VA space.
+    pub fn managed_accessed_by_at(&self, address: u64) -> super::managed::ProcessorMask {
+        if self.kind == 1 {
+            self.va_space.managed_accessed_by_at(address)
+        } else {
+            super::managed::ProcessorMask(0)
+        }
+    }
+
+    /// Stage S5 helper: returns the registered UUID of `gpu_id` in this file's VA space.
+    pub fn registered_gpu_uuid(&self, gpu_id: u8) -> Option<[u8; 16]> {
+        (self.kind == 1)
+            .then(|| self.va_space.registered_gpu_uuid(gpu_id))
+            .flatten()
     }
 
     pub fn release(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {

@@ -8,9 +8,11 @@
 //! lockdep in the QEMU guest checks the real acquisitions where the guest kernel has it.
 //!
 //! The order (plan: "RM API, mmap_lock, nv_rs_uvm_lock, managed_sem, block mutex, then pt_lock, the UvmCh ring mutex and
-//! the pool spinlock"), with the S3 fault service mutex where S3b put it (after `nv_rs_uvm_lock`):
+//! the pool spinlock"), with the S3 fault service mutex where S3b put it (after `nv_rs_uvm_lock`), S5's leaf
+//! `VramPool` spinlock, and S7's leaf `NrWork` and `FaultIntr` spinlocks:
 //! RM API node lock -> `mmap_lock` -> `nv_rs_uvm_lock` -> fault service mutex -> `managed_sem` -> block mutex ->
-//! `pt_lock` -> UVM channel producer -> DMA adapter `ctx->lock` -> CPU DMA table spinlock.
+//! `pt_lock` -> UVM channel producer -> DMA adapter `ctx->lock` -> CPU DMA table spinlock -> VRAM pool spinlock ->
+//! NR work spinlock -> fault IRQ raw spinlock (13 ranks).
 //!
 //! Stock's order for the same objects (uvm_lock.h:30-470): `mmap_lock` (UVM_LOCK_ORDER_MMAP_LOCK) before the VA space
 //! lock (UVM_LOCK_ORDER_VA_SPACE, `managed_sem` here), before a VA block's lock (UVM_LOCK_ORDER_VA_BLOCK), before the
@@ -19,13 +21,16 @@
 //! (uvm_gpu_replayable_faults.c:2988-3000 then :2336).
 #![forbid(unsafe_code)]
 
-/// A lock of the UVM node, in rank order (`Lock as u8` is the rank).
+/// Number of distinct lock ranks in [`Lock`] (`0..NUM_RANKS`).
+pub const NUM_RANKS: usize = 13;
+
+/// A lock of the UVM node, in rank order (`Lock::rank` is the rank).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Lock {
     /// `rmapi_node.c`'s node lock (the RM API lock).
     RmapiNode,
-    /// The process's `mmap_lock` (`.mmap`, `vm_ops`, `.fault`).
+    /// The process's `mmap_lock` (`.mmap`, `vm_ops`, `.fault`, `UVM_MIGRATE` to CPU).
     MmapLock,
     /// `nv_rs_uvm_lock` (uvm_node.c), every UVM ioctl, mmap and close.
     Uvm,
@@ -46,6 +51,11 @@ pub enum Lock {
     CtxLock,
     /// `nv_rs_uvm_cpu_dma_lock`, the CPU DMA table's spinlock.
     CpuDma,
+    /// `nv_rs_uvm_vram_pool_lock` (normal `spinlock_t`, process/WQ only, NEVER hardirq): strict leaf spinlock
+    /// protecting `UvmPmmPool`'s free ring, refill flag, and quarantine state (managed plan S5). Never taken under
+    /// `Pt` (`Pt -> CpuDma`-only preserved); may be taken under `RmapiNode` (refill work), `Block` (servicer pop),
+    /// `ManagedWrite` (teardown / session stop), or `Producer` (`UvmCh::Invalid` quarantine).
+    VramPool,
     /// `nv_rs_uvm_r620_nr_lock` (normal `spinlock_t`, process/WQ only, NEVER hardirq): strict leaf lock
     /// gating `nr_work_armed` + `mod_delayed_work`/`queue_delayed_work` (managed plan S7, PREEMPT_RT-safe).
     NrWork,
@@ -55,7 +65,7 @@ pub enum Lock {
 }
 
 impl Lock {
-    /// The rank: `managed_sem`'s two modes share one.
+    /// The rank (`0..NUM_RANKS`): `managed_sem`'s two modes share rank 4.
     pub const fn rank(self) -> u8 {
         match self {
             Lock::RmapiNode => 0,
@@ -68,8 +78,9 @@ impl Lock {
             Lock::Producer => 7,
             Lock::CtxLock => 8,
             Lock::CpuDma => 9,
-            Lock::NrWork => 10,
-            Lock::FaultIntr => 11,
+            Lock::VramPool => 10,
+            Lock::NrWork => 11,
+            Lock::FaultIntr => 12,
         }
     }
 }
@@ -94,6 +105,9 @@ pub enum Step {
     QuiesceFaultIrq,
     /// `cancel_delayed_work_sync(&nv_rs_uvm_r620_nr_work)`: waits for an in-flight NR service pass (managed plan S7).
     StopNrWork,
+    /// `cancel_work_sync` of `vram_pool_refill_work`: waits for an in-flight refill pass, which takes `RmapiNode`
+    /// and `VramPool` (managed plan S5).
+    StopRefillWork,
 }
 
 /// A path of the kernel side and its steps.
@@ -682,6 +696,180 @@ pub const PATHS: &[Path] = &[
         servicer: false,
         steps: &[Take(NrWork), Drop(NrWork)],
     },
+    // ---- managed plan S5: VRAM residency with CE migration (`uvm_managed=3`) ----
+    Path {
+        name: "vram_pool_refill_work (managed S5: dedicated refill work takes RmapiNode blocking with zero UVM locks, grants up to HIGH_WATER, pushes under leaf VramPool)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(VramPool),
+            Drop(VramPool),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "uvm_migrate_cpu (managed S5: UVM_MIGRATE to CPU takes mmap_read_lock between RmapiNode and Uvm per uvm_migrate.c:881, revokes VID, CE-copies to sysmem, maps CPU per MAKE_RESIDENT_AND_MAP :268)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(MmapLock),
+            Take(Uvm),
+            Take(ManagedRead),
+            Take(Block),
+            // RevokeGpuVid: clear VID PTEs under Pt, drop Pt, push downgrade invalidate + wait
+            Take(Pt),
+            Drop(Pt),
+            Push,
+            // EnsureCpuChunk + CeCopyToCpuAndWait (DMA map + CE copy + wait)
+            Take(CpuDma),
+            Drop(CpuDma),
+            Push,
+            // InsertCpuPages (under MmapLock already held, strictly after CE wait)
+            Drop(Block),
+            Drop(ManagedRead),
+            Drop(Uvm),
+            Drop(MmapLock),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "servicer_s5_gpu_fault (managed S5: GPU fault into VRAM or pool-empty sysmem fallback; takes FaultService -> ManagedRead -> Block -> VramPool / Pt / Producer, NEVER RmapiNode, MmapLock, or Uvm)",
+        servicer: true,
+        steps: &[
+            Take(FaultService),
+            Push,
+            Take(ManagedRead),
+            Take(Pt),
+            Drop(Pt),
+            Take(Block),
+            // 1) UnmapCpu (per-file i_mmap_rwsem only, never MmapLock)
+            // 2) RevokeGpuRemote: clear remote SYS PTEs under Pt, drop Pt, push downgrade invalidate + wait
+            Take(Pt),
+            Drop(Pt),
+            Push,
+            // 3) EnsureVramChunk: pop from UvmPmmPool under leaf VramPool (never RmapiNode)
+            Take(VramPool),
+            Drop(VramPool),
+            // 4) CePopulateAndWait: lookup CPU chunk DMA addr if copying, push memset_8/memcopy + wait
+            Take(CpuDma),
+            Drop(CpuDma),
+            Push,
+            // 5-6) UpdateResidencyGpu + optional MergePrepare2M + MapGpuVid (or MapGpuSysRemote on pool-empty fallback)
+            Take(Pt),
+            Drop(Pt),
+            Push,
+            Take(Pt),
+            Take(CpuDma),
+            Drop(CpuDma),
+            Drop(Pt),
+            // 7) InvalidateAndReplay
+            Push,
+            Drop(Block),
+            Drop(ManagedRead),
+            Push,
+            Drop(FaultService),
+        ],
+    },
+    Path {
+        name: "cpu_fault_s5_migrate (managed S5: CPU .fault/.page_mkwrite migrating VRAM block to CPU under MmapLock -> ManagedRead -> Block -> Pt / Producer)",
+        servicer: false,
+        steps: &[
+            Take(MmapLock),
+            Take(ManagedRead),
+            Take(Block),
+            // 1) RevokeGpuVid: clear VID PTEs under Pt, drop Pt, push downgrade invalidate + wait
+            Take(Pt),
+            Drop(Pt),
+            Push,
+            // 2-3) EnsureCpuChunk + CeCopyToCpuAndWait
+            Take(CpuDma),
+            Drop(CpuDma),
+            Push,
+            // 4-5) UpdateResidencyCpu + InsertCpuPages (after CE wait, under MmapLock)
+            Drop(Block),
+            Drop(ManagedRead),
+            Drop(MmapLock),
+        ],
+    },
+    Path {
+        name: "uvm_migrate_gpu_s5 (managed S5: UVM_MIGRATE to GPU under RmapiNode -> Uvm -> ManagedRead -> Block -> VramPool / Pt / Producer)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(Uvm),
+            Take(ManagedRead),
+            Take(Block),
+            Take(Pt),
+            Drop(Pt),
+            Push,
+            Take(VramPool),
+            Drop(VramPool),
+            Take(CpuDma),
+            Drop(CpuDma),
+            Push,
+            Take(Pt),
+            Drop(Pt),
+            Push,
+            Drop(Block),
+            Drop(ManagedRead),
+            Drop(Uvm),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "uvm_s5_block_teardown (managed S5: vm_ops->close / range teardown revokes all trees, waits tracker, frees CPU and releases/quarantines VRAM under leaf VramPool)",
+        servicer: false,
+        steps: &[
+            Take(MmapLock),
+            Take(Uvm),
+            Take(ManagedWrite),
+            Take(Pt),
+            Drop(Pt),
+            Push,
+            Take(CpuDma),
+            Drop(CpuDma),
+            Take(VramPool),
+            Drop(VramPool),
+            Drop(ManagedWrite),
+            Drop(Uvm),
+            Drop(MmapLock),
+        ],
+    },
+    Path {
+        name: "uvm_s5_session_stop (managed S5: r620_unpublish stops poller/IRQ, drains UvmCh, unregisters fault buffer, marks VRAM blocks lost under ManagedWrite, drains VramPool)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(Uvm),
+            Take(FaultIntr),
+            Drop(FaultIntr),
+            QuiesceFaultIrq,
+            Take(NrWork),
+            Drop(NrWork),
+            StopNrWork,
+            StopPoller,
+            Take(Producer),
+            Drop(Producer),
+            Take(FaultService),
+            Drop(FaultService),
+            Take(ManagedWrite),
+            Take(VramPool),
+            Drop(VramPool),
+            Drop(ManagedWrite),
+            Drop(Uvm),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "uvmch_invalid_quarantine (managed S5: UvmCh timeout/RC under Producer marks channel Invalid and quarantines UvmPmmPool under leaf VramPool)",
+        servicer: false,
+        steps: &[Take(Producer), Take(VramPool), Drop(VramPool), Drop(Producer)],
+    },
+    Path {
+        name: "uvm_s5_refill_stop (managed S5: cancel_work_sync of vram_pool_refill_work outside RmapiNode and VramPool)",
+        servicer: false,
+        steps: &[StopRefillWork],
+    },
 ];
 
 /// Why a path breaks the order.
@@ -705,7 +893,7 @@ pub enum Violation {
 }
 
 /// The locks no RPC may be made under (plan S4a: "No GSP-RM RPC is made under managed_sem or a block mutex"; the
-/// page-tree lock, the service mutex and the producer are leaves or the servicer's own).
+/// page-tree lock, the service mutex, the producer, and the leaf spinlocks are never held across an RPC).
 const fn no_rpc_under(l: Lock) -> bool {
     matches!(
         l,
@@ -717,6 +905,7 @@ const fn no_rpc_under(l: Lock) -> bool {
             | Producer
             | CtxLock
             | CpuDma
+            | VramPool
             | NrWork
             | FaultIntr
     )
@@ -731,7 +920,7 @@ const fn no_rpc_under(l: Lock) -> bool {
 const fn no_worker_under(l: Lock) -> bool {
     matches!(
         l,
-        Pt | FaultService | Producer | CtxLock | CpuDma | NrWork | FaultIntr
+        Pt | FaultService | Producer | CtxLock | CpuDma | VramPool | NrWork | FaultIntr
     )
 }
 
@@ -739,8 +928,22 @@ const fn no_worker_under(l: Lock) -> bool {
 const fn poller_takes(l: Lock) -> bool {
     matches!(
         l,
-        FaultService | ManagedRead | Block | Pt | Producer | CtxLock | CpuDma | NrWork | FaultIntr
+        FaultService
+            | ManagedRead
+            | Block
+            | Pt
+            | Producer
+            | CtxLock
+            | CpuDma
+            | VramPool
+            | NrWork
+            | FaultIntr
     )
+}
+
+/// The locks `vram_pool_refill_work` takes: nothing calling `cancel_work_sync` on it may hold one.
+const fn refill_takes(l: Lock) -> bool {
+    matches!(l, RmapiNode | VramPool)
 }
 
 /// The first violation of `p`, if any.
@@ -815,6 +1018,19 @@ pub fn check(p: &Path) -> Option<Violation> {
                     return Some(Violation::StopUnder { at, lock });
                 }
             }
+            StopRefillWork => {
+                if p.servicer {
+                    return Some(Violation::ServicerTakes { at });
+                }
+                if let Some(lock) = held[..n]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .find(|l| refill_takes(*l))
+                {
+                    return Some(Violation::StopUnder { at, lock });
+                }
+            }
         }
     }
     if n != 0 {
@@ -824,7 +1040,7 @@ pub fn check(p: &Path) -> Option<Violation> {
 }
 
 /// The pairs `(a, b)` some path takes `b` while holding `a`: the order graph the paths make, for the cycle check.
-pub fn edges(out: &mut [[bool; 12]; 12]) {
+pub fn edges(out: &mut [[bool; NUM_RANKS]; NUM_RANKS]) {
     for p in PATHS {
         let mut held: [Option<Lock>; 16] = [None; 16];
         let mut n = 0usize;

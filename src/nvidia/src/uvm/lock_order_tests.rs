@@ -16,8 +16,9 @@ fn every_path_keeps_the_order_and_the_rules() {
 
 #[test]
 fn the_paths_make_no_cycle() {
-    let mut e = [[false; 12]; 12];
+    let mut e = [[false; NUM_RANKS]; NUM_RANKS];
     edges(&mut e);
+    assert_eq!(NUM_RANKS, 13);
     // an edge always goes up in rank, so a cycle is impossible; check it outright, and that no lock is taken under
     // itself (a second block mutex under one, a recursive rwsem)
     for (a, row) in e.iter().enumerate() {
@@ -29,10 +30,16 @@ fn the_paths_make_no_cycle() {
     }
     // the edges the plan names exist: managed_sem before a block, a block before the page-tree lock, a block before the
     // producer (the servicer's invalidate under the block), the fault service before managed_sem; the page-tree lock
-    // is a leaf of the UVM node (only the DMA table's spinlock under it); NrWork and FaultIntr are strict leaves
+    // is a leaf of the UVM node (only the DMA table's spinlock under it); VramPool, NrWork and FaultIntr are strict
+    // leaves
     assert!(e[Lock::ManagedRead.rank() as usize][Lock::Block.rank() as usize]);
     assert!(e[Lock::Block.rank() as usize][Lock::Pt.rank() as usize]);
     assert!(e[Lock::Block.rank() as usize][Lock::Producer.rank() as usize]);
+    assert!(e[Lock::Block.rank() as usize][Lock::VramPool.rank() as usize]);
+    assert!(e[Lock::RmapiNode.rank() as usize][Lock::VramPool.rank() as usize]);
+    assert!(e[Lock::RmapiNode.rank() as usize][Lock::MmapLock.rank() as usize]);
+    assert!(e[Lock::MmapLock.rank() as usize][Lock::Uvm.rank() as usize]);
+    assert!(e[Lock::Producer.rank() as usize][Lock::VramPool.rank() as usize]);
     assert!(e[Lock::FaultService.rank() as usize][Lock::ManagedRead.rank() as usize]);
     assert!(e[Lock::FaultService.rank() as usize][Lock::FaultIntr.rank() as usize]);
     for (b, &on) in e[Lock::Pt.rank() as usize].iter().enumerate() {
@@ -40,7 +47,7 @@ fn the_paths_make_no_cycle() {
             assert_eq!(b, Lock::CpuDma.rank() as usize);
         }
     }
-    for leaf in [Lock::NrWork, Lock::FaultIntr] {
+    for leaf in [Lock::VramPool, Lock::NrWork, Lock::FaultIntr] {
         assert!(
             e[leaf.rank() as usize].iter().all(|&on| !on),
             "{leaf:?} must be a strict leaf lock (zero nested locks)"
@@ -63,6 +70,7 @@ fn the_servicer_paths_take_only_what_the_poller_may() {
                             | Lock::Producer
                             | Lock::CtxLock
                             | Lock::CpuDma
+                            | Lock::VramPool
                             | Lock::NrWork
                             | Lock::FaultIntr
                     ),
@@ -73,7 +81,8 @@ fn the_servicer_paths_take_only_what_the_poller_may() {
                 | Step::WorkerFallback
                 | Step::StopPoller
                 | Step::QuiesceFaultIrq
-                | Step::StopNrWork => panic!("{}: {s:?}", p.name),
+                | Step::StopNrWork
+                | Step::StopRefillWork => panic!("{}: {s:?}", p.name),
                 _ => {}
             }
         }
@@ -207,6 +216,134 @@ fn the_checker_catches_each_violation() {
         bad(&[Take(Producer), Push, Drop(Producer)], false),
         Some(Violation::OutOfOrder { at: 1 })
     );
+    // Stage S5 forbidden edges: VramPool leaf violations, servicer global-lock violations, mmap_lock ordering,
+    // refill cancellation under RmapiNode / VramPool.
+    const VRAM_POOL_FORBIDDEN: &[&[Step]] = &[
+        &[
+            Take(VramPool),
+            Take(RmapiNode),
+            Drop(RmapiNode),
+            Drop(VramPool),
+        ],
+        &[
+            Take(VramPool),
+            Take(MmapLock),
+            Drop(MmapLock),
+            Drop(VramPool),
+        ],
+        &[Take(VramPool), Take(Uvm), Drop(Uvm), Drop(VramPool)],
+        &[
+            Take(VramPool),
+            Take(FaultService),
+            Drop(FaultService),
+            Drop(VramPool),
+        ],
+        &[
+            Take(VramPool),
+            Take(ManagedRead),
+            Drop(ManagedRead),
+            Drop(VramPool),
+        ],
+        &[
+            Take(VramPool),
+            Take(ManagedWrite),
+            Drop(ManagedWrite),
+            Drop(VramPool),
+        ],
+        &[Take(VramPool), Take(Block), Drop(Block), Drop(VramPool)],
+        &[Take(VramPool), Take(Pt), Drop(Pt), Drop(VramPool)],
+        &[
+            Take(VramPool),
+            Take(Producer),
+            Drop(Producer),
+            Drop(VramPool),
+        ],
+        &[Take(VramPool), Take(CtxLock), Drop(CtxLock), Drop(VramPool)],
+        &[Take(VramPool), Take(CpuDma), Drop(CpuDma), Drop(VramPool)],
+        &[
+            Take(VramPool),
+            Take(VramPool),
+            Drop(VramPool),
+            Drop(VramPool),
+        ],
+    ];
+    for steps in VRAM_POOL_FORBIDDEN {
+        assert_eq!(
+            bad(steps, false),
+            Some(Violation::OutOfOrder { at: 1 }),
+            "VramPool forbidden nesting: {steps:?}"
+        );
+    }
+    assert_eq!(
+        bad(&[Take(VramPool), Push, Drop(VramPool)], false),
+        Some(Violation::OutOfOrder { at: 1 })
+    );
+    assert_eq!(
+        bad(&[Take(VramPool), Rpc, Drop(VramPool)], false),
+        Some(Violation::RpcUnder {
+            at: 1,
+            lock: VramPool
+        })
+    );
+    assert_eq!(
+        bad(&[Take(VramPool), WorkerFallback, Drop(VramPool)], false),
+        Some(Violation::WorkerUnder {
+            at: 1,
+            lock: VramPool
+        })
+    );
+    assert_eq!(
+        bad(&[Take(VramPool), StopPoller, Drop(VramPool)], false),
+        Some(Violation::StopUnder {
+            at: 1,
+            lock: VramPool
+        })
+    );
+    assert_eq!(
+        bad(&[Take(RmapiNode), StopRefillWork, Drop(RmapiNode)], false),
+        Some(Violation::StopUnder {
+            at: 1,
+            lock: RmapiNode
+        })
+    );
+    assert_eq!(
+        bad(&[Take(VramPool), StopRefillWork, Drop(VramPool)], false),
+        Some(Violation::StopUnder {
+            at: 1,
+            lock: VramPool
+        })
+    );
+    assert_eq!(
+        bad(&[StopRefillWork], true),
+        Some(Violation::ServicerTakes { at: 0 })
+    );
+    assert_eq!(
+        bad(&[Take(FaultService), Take(RmapiNode)], true),
+        Some(Violation::ServicerTakes { at: 1 })
+    );
+    assert_eq!(
+        bad(&[Take(FaultService), Take(MmapLock)], true),
+        Some(Violation::ServicerTakes { at: 1 })
+    );
+    assert_eq!(
+        bad(
+            &[Take(Uvm), Take(MmapLock), Drop(MmapLock), Drop(Uvm)],
+            false
+        ),
+        Some(Violation::OutOfOrder { at: 1 })
+    );
+    assert_eq!(
+        bad(
+            &[
+                Take(MmapLock),
+                Take(RmapiNode),
+                Drop(RmapiNode),
+                Drop(MmapLock)
+            ],
+            false
+        ),
+        Some(Violation::OutOfOrder { at: 1 })
+    );
     assert_eq!(bad(&[Drop(Pt)], false), Some(Violation::NotHeld { at: 0 }));
     assert_eq!(bad(&[Take(Pt)], false), Some(Violation::Leaked));
     // a runtime-worker fallback under managed_sem for writing or a block is allowed (mode 3 pushes; the fallback runs
@@ -328,4 +465,82 @@ fn lazy_readiness_is_asked_before_managed_sem_and_population_runs_without_pt_loc
         "the tree is read, then mapped, under two holds"
     );
     assert_eq!(p.steps[pts[0] + 1], Step::Drop(Lock::Pt));
+}
+
+/// Managed S5: verifies the exact lock discipline of the four new S5 paths:
+/// - `vram_pool_refill_work` takes RM API lock + `VramPool` with zero UVM locks (no self-deadlock with servicer);
+/// - `uvm_migrate_cpu` takes `MmapLock` strictly between `RmapiNode` and `Uvm` (uvm_migrate.c:881);
+/// - `servicer_s5_gpu_fault` runs as a servicer (`FaultService -> ManagedRead -> Block -> VramPool / Pt / Producer`),
+///   never taking `RmapiNode`, `MmapLock`, `Uvm`, `ManagedWrite`, or `Rpc`;
+/// - `cpu_fault_s5_migrate` takes `MmapLock -> ManagedRead -> Block -> Pt / Producer` with zero global UVM/RM locks.
+#[test]
+fn s5_paths_obey_vram_pool_and_migrate_lock_rules() {
+    let path = |prefix: &str| {
+        PATHS
+            .iter()
+            .find(|p| p.name.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no path {prefix}"))
+    };
+
+    // 1. vram_pool_refill_work: only RmapiNode + VramPool, zero UVM locks.
+    let refill = path("vram_pool_refill_work");
+    assert!(!refill.servicer);
+    assert_eq!(check(refill), None);
+    for s in refill.steps {
+        if let Step::Take(l) | Step::Drop(l) = *s {
+            assert!(
+                matches!(l, Lock::RmapiNode | Lock::VramPool),
+                "refill work must take zero UVM locks, saw {l:?}"
+            );
+        }
+    }
+    assert!(refill.steps.contains(&Step::Take(Lock::RmapiNode)));
+    assert!(refill.steps.contains(&Step::Take(Lock::VramPool)));
+
+    // 2. uvm_migrate_cpu: RmapiNode -> MmapLock -> Uvm -> ManagedRead -> Block -> Pt / Push.
+    let mig_cpu = path("uvm_migrate_cpu");
+    assert!(!mig_cpu.servicer);
+    assert_eq!(check(mig_cpu), None);
+    let pos = |p: &Path, step: Step| p.steps.iter().position(|s| *s == step).unwrap();
+    let rm = pos(mig_cpu, Step::Take(Lock::RmapiNode));
+    let mmap = pos(mig_cpu, Step::Take(Lock::MmapLock));
+    let uvm = pos(mig_cpu, Step::Take(Lock::Uvm));
+    let mread = pos(mig_cpu, Step::Take(Lock::ManagedRead));
+    let blk = pos(mig_cpu, Step::Take(Lock::Block));
+    assert!(rm < mmap && mmap < uvm && uvm < mread && mread < blk);
+    assert!(mig_cpu.steps.contains(&Step::Take(Lock::Pt)));
+    assert!(mig_cpu.steps.contains(&Step::Push));
+
+    // 3. servicer_s5_gpu_fault: servicer=true, takes FaultService -> ManagedRead -> Block -> VramPool / Pt / Push.
+    let svc = path("servicer_s5_gpu_fault");
+    assert!(svc.servicer);
+    assert_eq!(check(svc), None);
+    for step in [
+        Step::Take(Lock::FaultService),
+        Step::Take(Lock::ManagedRead),
+        Step::Take(Lock::Block),
+        Step::Take(Lock::VramPool),
+        Step::Take(Lock::Pt),
+        Step::Push,
+    ] {
+        assert!(
+            svc.steps.contains(&step),
+            "servicer_s5_gpu_fault lacks {step:?}"
+        );
+    }
+
+    // 4. cpu_fault_s5_migrate: MmapLock -> ManagedRead -> Block -> Pt / Push, never RmapiNode or Uvm.
+    let cpu_fault = path("cpu_fault_s5_migrate");
+    assert!(!cpu_fault.servicer);
+    assert_eq!(check(cpu_fault), None);
+    assert!(!cpu_fault.steps.contains(&Step::Take(Lock::RmapiNode)));
+    assert!(!cpu_fault.steps.contains(&Step::Take(Lock::Uvm)));
+    assert!(
+        pos(cpu_fault, Step::Take(Lock::MmapLock)) < pos(cpu_fault, Step::Take(Lock::ManagedRead))
+    );
+    assert!(
+        pos(cpu_fault, Step::Take(Lock::ManagedRead)) < pos(cpu_fault, Step::Take(Lock::Block))
+    );
+    assert!(cpu_fault.steps.contains(&Step::Take(Lock::Pt)));
+    assert!(cpu_fault.steps.contains(&Step::Push));
 }

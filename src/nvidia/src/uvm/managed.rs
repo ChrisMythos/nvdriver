@@ -1,11 +1,13 @@
-//! Managed memory (`cudaMallocManaged`) as stock nvidia-uvm 620.73.04 lays it out, as pure code: the VA block
-//! geometry of a managed range, page masks, and the residency choice a fault makes. Plan stage S0
-//! (`nvdriver-work/notes/managed-plan.json`): nothing here is called by the driver yet; the kernel side
-//! (`src/nvidia/kernel/uvm_node.rs`) still maps managed ranges eagerly page by page.
+//! Managed memory (`cudaMallocManaged`) as stock nvidia-uvm 620.73.04 lays it out, as pure `#![forbid(unsafe_code)]`
+//! code: VA block geometry, 512-bit page masks, block-level 2 MiB / 4 KiB PTE operations (S1), lazy population (S4b),
+//! and S5 VRAM residency with CE migration (`uvm_managed=3`), pool state machine (`UvmPmmPool`), pure migration /
+//! teardown planners obeying invariants I1–I7, stock residency selection with CPU fallback, and the stock prefetch
+//! heuristic (`nvdriver-work/notes/managed-plan.json`).
 //!
 //! Stock paths are relative to `kernel-open/nvidia-uvm` of open-gpu-kernel-modules 620.73.04.
+#![forbid(unsafe_code)]
 
-use super::va_space::{ProcessorId, ReadDuplicationPolicy};
+use super::va_space::{ManagedPolicy, ProcessorId, Protection, ReadDuplicationPolicy};
 
 /// `UVM_VA_BLOCK_BITS` (uvm_va_block_types.h:42): a block never spans more than one 2 MiB-aligned window.
 pub const VA_BLOCK_BITS: u32 = 21;
@@ -132,6 +134,54 @@ impl PageMask {
             }
         }
         m
+    }
+
+    /// `uvm_page_mask_shift_left` (`bitmap_shift_left`, uvm_perf_prefetch.c:267): page `p + shift` of the result is
+    /// page `p`.
+    pub fn shift_left(&self, shift: usize) -> Self {
+        let mut m = Self::empty();
+        for page in 0..PAGES_PER_BLOCK.saturating_sub(shift) {
+            if self.test(page) {
+                m.set(page + shift);
+            }
+        }
+        m
+    }
+
+    /// `uvm_page_mask_intersects`.
+    pub fn intersects(&self, other: &Self) -> bool {
+        self.words
+            .iter()
+            .zip(other.words.iter())
+            .any(|(a, b)| (*a & *b) != 0)
+    }
+
+    /// Whether every set page in `self` is also set in `other`.
+    pub fn is_subset_of(&self, other: &Self) -> bool {
+        self.words
+            .iter()
+            .zip(other.words.iter())
+            .all(|(a, b)| (*a & !*b) == 0)
+    }
+
+    /// `uvm_page_mask_region_empty`.
+    pub fn region_empty(&self, region: BlockRegion) -> bool {
+        !region.pages().any(|p| self.test(p))
+    }
+
+    /// Clears every bit in place without constructing a stack temporary.
+    pub fn clear_all_in_place(&mut self) {
+        self.words.fill(0);
+    }
+
+    /// The next contiguous run `[first, outer)` of set pages at or after `from_page`, for coalescing CE `memset_8` /
+    /// `memcopy` transfers (`for_each_va_block_subregion_in_mask`, uvm_va_block.c:2818).
+    pub fn next_contiguous_run(&self, from_page: usize) -> Option<BlockRegion> {
+        let first = (from_page..PAGES_PER_BLOCK).find(|p| self.test(*p))?;
+        let outer = (first + 1..PAGES_PER_BLOCK)
+            .find(|p| !self.test(*p))
+            .unwrap_or(PAGES_PER_BLOCK);
+        Some(BlockRegion::new(first, outer))
     }
 
     /// `uvm_page_mask_region_weight`.
@@ -746,8 +796,20 @@ pub fn mmap_length_ok(lazy: bool, length: u64) -> bool {
     }
 }
 
-/// Why `uvm_managed=2` runs as 1 for the whole load (plan S4b: "requires uvm_r620_faults=3"; fail safe to the lower
-/// mode, with a klog line and a counter).
+/// Default `uvm_managed` mode (stage S4b lazy sysmem; stage S5 mode 3 is opt-in until hardware-validated).
+pub const MANAGED_MODE_DEFAULT: u32 = 2;
+/// Stage S5 VRAM residency with CE migration.
+pub const MANAGED_MODE_VRAM: u32 = 3;
+/// Maximum valid `uvm_managed` module parameter (`0 | 1 | 2 | 3`).
+pub const MANAGED_MODE_MAX: u32 = 3;
+
+/// Whether `param` is an accepted `uvm_managed` module parameter (`0 | 1 | 2 | 3`).
+pub const fn managed_mode_valid(param: u32) -> bool {
+    param <= MANAGED_MODE_MAX
+}
+
+/// Why `uvm_managed=2` or `3` runs as 1 for the whole load (plan S4b/S5: "requires uvm_r620_faults=3"; fail safe to
+/// the lower mode, with a klog line and a counter).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LazyFallback {
     /// `uvm_r620_faults` in effect is not 3 (the parameter, or its own prerequisites, `r620_faults::service_mode`):
@@ -755,13 +817,74 @@ pub enum LazyFallback {
     FaultsMode(u32),
 }
 
-/// The managed mode in effect from the `uvm_managed` parameter (0, 1 or 2; the kernel refuses any other value at
-/// load) and `uvm_r620_faults` in effect: 2 needs 3, else it runs as 1 and the reason comes back.
+/// The managed mode in effect from the `uvm_managed` parameter (`0 | 1 | 2 | 3`; the kernel refuses any other value
+/// at load) and `uvm_r620_faults` in effect: 2 and 3 need 3, else they run as 1 and the reason comes back.
 pub const fn managed_mode(param: u32, faults_mode: u32) -> (u32, Option<LazyFallback>) {
-    if param == 2 && faults_mode != 3 {
+    if (param == 2 || param == 3) && faults_mode != 3 {
         return (1, Some(LazyFallback::FaultsMode(faults_mode)));
     }
     (param, None)
+}
+
+/// Why `uvm_managed=3` (or `2`) downgrades to a lower mode under S5 readiness checks (plan S5: fail-safe downgrade
+/// to `2` or `1` when `UvmCh`, fault buffers, or the VRAM pool are unavailable).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VramModeFallback {
+    /// `uvm_r620_faults` in effect is not 3 -> downgrade to mode 1 (eager sysmem).
+    FaultsMode(u32),
+    /// Replayable or non-replayable fault buffer is unavailable -> downgrade to mode 1 (eager sysmem).
+    FaultBufferUnavailable,
+    /// `UvmCh` kernel CE channel is unavailable or `Invalid` -> downgrade to mode 1 (eager sysmem).
+    ChannelUnavailable,
+    /// `UvmPmmPool` is unavailable (e.g. `uvm_r620_vram_cap_mb == 0` or RM grants disabled) -> downgrade `3` to `2`
+    /// (lazy sysmem).
+    PoolUnavailable,
+}
+
+/// Runtime readiness inputs used by [`resolve_s5_mode`] to decide whether `uvm_managed=3` (or `2`) can run or must
+/// fail safe to `2` or `1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct S5Readiness {
+    /// `uvm_r620_faults` mode in effect (must be `3` for modes `2` and `3`).
+    pub faults_mode: u32,
+    /// Both replayable and non-replayable fault buffers are active.
+    pub fault_buffers_ready: bool,
+    /// `UvmCh` kernel CE channel is `Ready` (not `Invalid`).
+    pub uvm_ch_ready: bool,
+    /// `UvmPmmPool` has a non-zero cap and RM VRAM grants are available.
+    pub pool_ready: bool,
+}
+
+/// Validates `param` (`0 | 1 | 2 | 3`) and resolves the effective managed mode against [`S5Readiness`].
+///
+/// Returns `None` for any `param > 3`. Otherwise returns `Some((effective_mode, fallback_reason))`:
+/// - `0 | 1`: unchanged.
+/// - `2`: downgrades to `1` if `faults_mode != 3`, `!fault_buffers_ready`, or `!uvm_ch_ready`.
+/// - `3`: downgrades to `1` if `faults_mode != 3`, `!fault_buffers_ready`, or `!uvm_ch_ready`; downgrades to `2` if
+///   only `!pool_ready`.
+pub const fn resolve_s5_mode(
+    param: u32,
+    r: S5Readiness,
+) -> Option<(u32, Option<VramModeFallback>)> {
+    if !managed_mode_valid(param) {
+        return None;
+    }
+    if param <= 1 {
+        return Some((param, None));
+    }
+    if r.faults_mode != 3 {
+        return Some((1, Some(VramModeFallback::FaultsMode(r.faults_mode))));
+    }
+    if !r.fault_buffers_ready {
+        return Some((1, Some(VramModeFallback::FaultBufferUnavailable)));
+    }
+    if !r.uvm_ch_ready {
+        return Some((1, Some(VramModeFallback::ChannelUnavailable)));
+    }
+    if param == 3 && !r.pool_ready {
+        return Some((2, Some(VramModeFallback::PoolUnavailable)));
+    }
+    Some((param, None))
 }
 
 /// What the kernel finds for one GPU page tree of the process at a lazy mmap or at that tree's creation.
@@ -814,14 +937,15 @@ pub const fn tree_ready(t: TreeService) -> Result<(), NotReady> {
 }
 
 /// How a new managed mmap is backed in managed mode `mode` (in effect) with the process's page trees `trees`:
-/// `Ok(true)` lazily (mode 2 and every tree's GPU services faults, replayable and non-replayable; no tree at all is
-/// fine: a tree created later is handled at its creation, [`Need::NewTree`]); `Ok(false)` eagerly because the mode is
-/// not 2; `Err` eagerly, as mode 1, because of the first GPU that is not ready (the kernel notes it and counts it).
+/// `Ok(true)` lazily (mode 2 or 3 and every tree's GPU services faults, replayable and non-replayable; no tree at all
+/// is fine: a tree created later is handled at its creation, [`Need::NewTree`]); `Ok(false)` eagerly because the mode
+/// is neither 2 nor 3; `Err` eagerly, as mode 1, because of the first GPU that is not ready (the kernel notes it and
+/// counts it).
 pub fn lazy_choice(
     mode: u32,
     trees: impl IntoIterator<Item = TreeService>,
 ) -> Result<bool, NotReady> {
-    if mode != 2 {
+    if mode != 2 && mode != 3 {
         return Ok(false);
     }
     for t in trees {
@@ -1067,4 +1191,1890 @@ pub fn prefetch_compute(
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Stage S5: stock block-level prefetch policy (uvm_perf_prefetch.c:39-61, 102-555), residency selection with CPU
+// fallback (uvm_va_block.c:11283-11528), pure VRAM pool state machine (`UvmPmmPool`), per-block residency state
+// (`BlockResidency`), and pure migration / teardown planners (`plan_make_resident_gpu`, `plan_make_resident_cpu`,
+// `plan_block_teardown`, `plan_set_accessed_by_gpu`) obeying invariants I1–I7.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `uvm_perf_prefetch_enable` default (uvm_perf_prefetch.c:39).
+pub const PREFETCH_ENABLE_DEFAULT: bool = true;
+/// `UVM_PREFETCH_MIN_FAULTS_MIN` (uvm_perf_prefetch.c:50).
+pub const PREFETCH_MIN_FAULTS_MIN: u32 = 1;
+/// `UVM_PREFETCH_MIN_FAULTS_DEFAULT` (uvm_perf_prefetch.c:51).
+pub const PREFETCH_MIN_FAULTS_DEFAULT: u32 = 1;
+/// `UVM_PREFETCH_MIN_FAULTS_MAX` (uvm_perf_prefetch.c:52).
+pub const PREFETCH_MIN_FAULTS_MAX: u32 = 20;
+/// `UVM_BIG_PAGE_SIZE` (uvm_va_block_types.h:52): 64 KiB.
+pub const BIG_PAGE_SIZE: u64 = 64 * 1024;
+/// `UVM_BIG_PAGE_SIZE / PAGE_SIZE`: 16 4 KiB pages per 64 KiB big page.
+pub const PAGES_PER_BIG_PAGE: usize = (BIG_PAGE_SIZE / PAGE_SIZE) as usize;
+
+/// Validated stock prefetch tunables (`uvm_perf_prefetch_init`, uvm_perf_prefetch.c:524-555).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefetchConfig {
+    pub enabled: bool,
+    pub threshold: u32,
+    pub min_faults: u32,
+}
+
+impl PrefetchConfig {
+    pub const DEFAULT: Self = Self {
+        enabled: PREFETCH_ENABLE_DEFAULT,
+        threshold: PREFETCH_THRESHOLD_DEFAULT,
+        min_faults: PREFETCH_MIN_FAULTS_DEFAULT,
+    };
+
+    /// `uvm_perf_prefetch_init` (uvm_perf_prefetch.c:524-555): out-of-range parameters fall back to stock defaults.
+    pub const fn validated(enabled: bool, threshold: u32, min_faults: u32) -> Self {
+        let threshold = if threshold <= 100 {
+            threshold
+        } else {
+            PREFETCH_THRESHOLD_DEFAULT
+        };
+        let min_faults =
+            if min_faults >= PREFETCH_MIN_FAULTS_MIN && min_faults <= PREFETCH_MIN_FAULTS_MAX {
+                min_faults
+            } else {
+                PREFETCH_MIN_FAULTS_DEFAULT
+            };
+        Self {
+            enabled,
+            threshold,
+            min_faults,
+        }
+    }
+}
+
+/// Per-block prefetch fault history (`va_block->prefetch_info`, uvm_perf_prefetch.c:378-381, 451, 518).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockPrefetchInfo {
+    pub last_migration_proc: Option<ProcessorId>,
+    pub fault_migrations_to_last_proc: u32,
+}
+
+/// `uvm_va_block_big_page_region_subset` (uvm_va_block.c:2059-2101): the block-relative region of full 64 KiB-aligned
+/// big pages contained inside `region` of `block`, or `(0, 0)` if none fits.
+pub fn big_page_region_subset(block: &Block, region: BlockRegion) -> BlockRegion {
+    if region.num_pages() == 0 {
+        return BlockRegion::new(0, 0);
+    }
+    let start = block.page_address(usize::from(region.first));
+    let end = block.page_address(usize::from(region.outer) - 1) + (PAGE_SIZE - 1);
+    let first_addr = (start + BIG_PAGE_SIZE - 1) & !(BIG_PAGE_SIZE - 1);
+    let outer_addr = (end + 1) & !(BIG_PAGE_SIZE - 1);
+    if first_addr >= outer_addr {
+        return BlockRegion::new(0, 0);
+    }
+    let first = usize::from(region.first) + ((first_addr - start) / PAGE_SIZE) as usize;
+    let outer = usize::from(region.first) + ((outer_addr - start) / PAGE_SIZE) as usize;
+    BlockRegion::new(first, outer)
+}
+
+/// `should_apply_prefetch_logic` (uvm_perf_prefetch.c:324-357, with confidential computing disabled): prefetch is
+/// allowed when no preferred location is set, or when migrating toward the preferred location.
+pub const fn should_apply_prefetch_logic(
+    policy: &ManagedPolicy,
+    new_residency: ProcessorId,
+) -> bool {
+    match policy.preferred_location {
+        None => true,
+        Some(pref) => {
+            matches!((pref, new_residency), (ProcessorId::Cpu, ProcessorId::Cpu))
+                || matches!(
+                    (pref, new_residency),
+                    (ProcessorId::Gpu(a), ProcessorId::Gpu(b)) if a == b
+                )
+        }
+    }
+}
+
+fn grow_granularity_if_no_thrashing(
+    tree: &mut BitmapTree,
+    blk_region: BlockRegion,
+    max_first: u16,
+    win_off: usize,
+    faulted_win: &PageMask,
+    thrashing_win: Option<&PageMask>,
+) {
+    let win_region = BlockRegion::new(
+        usize::from(blk_region.first) + win_off,
+        usize::from(blk_region.outer) + win_off,
+    );
+    if !faulted_win.region_empty(win_region)
+        && thrashing_win.is_none_or(|t| t.region_empty(win_region))
+    {
+        let first = usize::from(blk_region.first - max_first + tree.offset);
+        let outer = usize::from(blk_region.outer - max_first + tree.offset);
+        tree.pages.region_fill(BlockRegion::new(first, outer));
+    }
+}
+
+/// `grow_fault_granularity` (uvm_perf_prefetch.c:164-219): grows faulted subregions to 64 KiB big-page boundaries (or
+/// the whole block if no full 64 KiB big page fits) unless pages in that subregion are thrashing.
+fn grow_fault_granularity_win(
+    tree: &mut BitmapTree,
+    big_pages: BlockRegion,
+    max_region: BlockRegion,
+    win_off: usize,
+    faulted_win: &PageMask,
+    thrashing_win: Option<&PageMask>,
+) {
+    if big_pages.outer == 0 {
+        grow_granularity_if_no_thrashing(
+            tree,
+            max_region,
+            max_region.first,
+            win_off,
+            faulted_win,
+            thrashing_win,
+        );
+        return;
+    }
+    if big_pages.first > max_region.first {
+        let prefix = BlockRegion::new(usize::from(max_region.first), usize::from(big_pages.first));
+        grow_granularity_if_no_thrashing(
+            tree,
+            prefix,
+            max_region.first,
+            win_off,
+            faulted_win,
+            thrashing_win,
+        );
+    }
+    let mut page = usize::from(big_pages.first);
+    while page < usize::from(big_pages.outer) {
+        let big = BlockRegion::new(page, page + PAGES_PER_BIG_PAGE);
+        grow_granularity_if_no_thrashing(
+            tree,
+            big,
+            max_region.first,
+            win_off,
+            faulted_win,
+            thrashing_win,
+        );
+        page += PAGES_PER_BIG_PAGE;
+    }
+    if big_pages.outer < max_region.outer {
+        let suffix = BlockRegion::new(usize::from(big_pages.outer), usize::from(max_region.outer));
+        grow_granularity_if_no_thrashing(
+            tree,
+            suffix,
+            max_region.first,
+            win_off,
+            faulted_win,
+            thrashing_win,
+        );
+    }
+}
+
+/// `uvm_perf_prefetch_get_hint_va_block` + `uvm_perf_prefetch_prenotify_fault_migrations`
+/// (uvm_perf_prefetch.c:365-454, 488-522) over a managed block with window-relative masks (`faulted_win`, `state`,
+/// `thrashing_win`). Writes the window-relative pages to prefetch (excluding `faulted_win`, already CPU-mapped pages
+/// when `new_residency == Cpu`, and `thrashing_win`) into `out_prefetch` and returns `Some(new_residency)` when the
+/// block meets `config.min_faults` and has pages to prefetch.
+#[allow(clippy::too_many_arguments)]
+pub fn prefetch_get_hint_va_block(
+    config: &PrefetchConfig,
+    block: &Block,
+    policy: &ManagedPolicy,
+    state: &BlockResidency,
+    info: &mut BlockPrefetchInfo,
+    new_residency: ProcessorId,
+    faulted_win: &PageMask,
+    thrashing_win: Option<&PageMask>,
+    out_prefetch: &mut PageMask,
+) -> Option<ProcessorId> {
+    out_prefetch.clear_all_in_place();
+    if !config.enabled {
+        return None;
+    }
+    if info.last_migration_proc != Some(new_residency) {
+        info.last_migration_proc = Some(new_residency);
+        info.fault_migrations_to_last_proc = 0;
+    }
+    let win_off = block.window_page(0);
+    let max_region = block.region();
+    let max_win = BlockRegion::new(win_off, win_off + block.num_pages());
+    let faulted_count = faulted_win.region_weight(max_win);
+    if faulted_count == 0 {
+        return None;
+    }
+
+    let dest_resident: &PageMask = match new_residency {
+        ProcessorId::Cpu => &state.cpu_resident,
+        ProcessorId::Gpu(_) => &state.gpu_resident,
+    };
+
+    // First-touch preferred-location fast path (uvm_perf_prefetch.c:404-407): populate the whole block.
+    if !state.is_resident_anywhere() && policy.preferred_location == Some(new_residency) {
+        out_prefetch.region_fill(max_win);
+    } else if should_apply_prefetch_logic(policy, new_residency) {
+        let big_pages = big_page_region_subset(block, max_region);
+        let offset = if big_pages.outer != 0 && big_pages.first > max_region.first {
+            (PAGES_PER_BIG_PAGE as u16) - (big_pages.first - max_region.first)
+        } else {
+            0
+        };
+        let leaf_count = (max_region.num_pages() as u16) + offset;
+        let mut tree = BitmapTree {
+            pages: PageMask::empty(),
+            offset,
+            leaf_count,
+            level_count: tree_levels(leaf_count),
+        };
+        // Populate tree.pages with (dest_resident | faulted_win) shifted to block-relative + offset.
+        for blk_p in max_region.pages() {
+            let win_p = blk_p + win_off;
+            if dest_resident.test(win_p) || faulted_win.test(win_p) {
+                tree.pages.set(blk_p + usize::from(offset));
+            }
+        }
+        grow_fault_granularity_win(
+            &mut tree,
+            big_pages,
+            max_region,
+            win_off,
+            faulted_win,
+            thrashing_win,
+        );
+        for blk_p in max_region.pages() {
+            let win_p = blk_p + win_off;
+            if !faulted_win.test(win_p) || thrashing_win.is_some_and(|t| t.test(win_p)) {
+                continue;
+            }
+            let (first, outer) =
+                compute_prefetch_region(blk_p as u16, &tree, max_region, config.threshold);
+            if first < outer {
+                out_prefetch.region_fill(BlockRegion::new(
+                    usize::from(first) + win_off,
+                    usize::from(outer) + win_off,
+                ));
+            }
+            if outer == max_region.outer {
+                break;
+            }
+        }
+    }
+
+    // Exclude pages already being migrated/populated due to the fault itself (:433).
+    for w in 0..8 {
+        out_prefetch.words[w] &= !faulted_win.words[w];
+    }
+    // Exclude pages already CPU-resident and CPU-mapped when prefetching to CPU (:440-445).
+    if new_residency == ProcessorId::Cpu {
+        for w in 0..8 {
+            out_prefetch.words[w] &= !(state.cpu_resident.words[w] & state.cpu_mapped.words[w]);
+        }
+    }
+    // Exclude thrashing pages (:448-449).
+    if let Some(t) = thrashing_win {
+        for w in 0..8 {
+            out_prefetch.words[w] &= !t.words[w];
+        }
+    }
+
+    info.fault_migrations_to_last_proc = info
+        .fault_migrations_to_last_proc
+        .saturating_add(faulted_count);
+
+    if info.fault_migrations_to_last_proc >= config.min_faults && !out_prefetch.is_empty() {
+        Some(new_residency)
+    } else {
+        out_prefetch.clear_all_in_place();
+        None
+    }
+}
+
+/// `va_space->accessible_from[mem]` for a discrete PCIe GPU without coherent CPU-to-VRAM access:
+/// - Every processor can access its own memory (`mem == from`).
+/// - Every GPU can access system memory (`mem == Cpu`) via remote SYS PTEs.
+/// - The CPU cannot directly map discrete GPU VRAM (`(Gpu(_), Cpu)` is `false`, invariant I1).
+pub const fn pcie_accessible_from(mem: ProcessorId, from: ProcessorId) -> bool {
+    match (mem, from) {
+        (ProcessorId::Cpu, _) => true,
+        (ProcessorId::Gpu(a), ProcessorId::Gpu(b)) => a == b,
+        (ProcessorId::Gpu(_), ProcessorId::Cpu) => false,
+    }
+}
+
+/// Result of `uvm_va_block_select_residency` (uvm_va_block.c:11485-11528).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectedResidency {
+    pub processor: ProcessorId,
+    pub read_duplicate: bool,
+    pub dest_nid: i32,
+}
+
+/// `uvm_va_block_select_residency` (uvm_va_block.c:11485-11528) with CPU fallback (`:11515-11519`) and
+/// `block_select_node_residency` (`:11437-11483`).
+pub fn select_residency(
+    q: &ResidencyQuery<'_>,
+    has_memory: &dyn Fn(ProcessorId) -> bool,
+    preferred_nid: i32,
+    current_nid: i32,
+    page_on_cpu: bool,
+) -> SelectedResidency {
+    let (mut id, mut read_duplicate) = select_processor_residency(q);
+    // CPU fallback (uvm_va_block.c:11515-11519): if the selected processor has no memory (e.g. VRAM pool unavailable),
+    // fall back to CPU and disable read-duplication.
+    if !has_memory(id) {
+        read_duplicate = false;
+        id = ProcessorId::Cpu;
+    }
+    // block_select_node_residency (uvm_va_block.c:11437-11483).
+    let dest_nid = if id != ProcessorId::Cpu || q.preferred_location == Some(ProcessorId::Cpu) {
+        preferred_nid
+    } else if page_on_cpu {
+        -1 // NUMA_NO_NODE: keep existing CPU NUMA residency
+    } else {
+        current_nid
+    };
+    SelectedResidency {
+        processor: id,
+        read_duplicate,
+        dest_nid,
+    }
+}
+
+/// Wires [`ManagedPolicy`] + [`BlockResidency`] into [`select_residency`] (`uvm_va_block.c:11283-11528`) for a
+/// single discrete PCIe GPU `gpu_id`. `gpu_has_memory` is `false` when the GPU has no usable VRAM (triggering the
+/// stock CPU fallback at `:11516-11519`).
+#[allow(clippy::too_many_arguments)]
+pub fn select_block_page_residency(
+    policy: &ManagedPolicy,
+    state: &BlockResidency,
+    page: usize,
+    faulting_processor: ProcessorId,
+    access_type_mask: u32,
+    operation: ServiceOperation,
+    gpu_id: u8,
+    gpu_has_memory: bool,
+    current_nid: i32,
+) -> SelectedResidency {
+    let gpu = ProcessorId::Gpu(gpu_id);
+    let page_on_cpu = state.cpu_resident.test(page);
+    let page_on_gpu = state.gpu_resident.test(page);
+    let mut resident_buf = [ProcessorId::Cpu; 2];
+    let mut n_res = 0usize;
+    // Closest resident first: self first, then remote.
+    match faulting_processor {
+        ProcessorId::Cpu => {
+            if page_on_cpu {
+                resident_buf[n_res] = ProcessorId::Cpu;
+                n_res += 1;
+            }
+            if page_on_gpu {
+                resident_buf[n_res] = gpu;
+                n_res += 1;
+            }
+        }
+        ProcessorId::Gpu(_) => {
+            if page_on_gpu {
+                resident_buf[n_res] = gpu;
+                n_res += 1;
+            }
+            if page_on_cpu {
+                resident_buf[n_res] = ProcessorId::Cpu;
+                n_res += 1;
+            }
+        }
+    }
+    let accessed_by = policy.accessed_by_mask();
+    let has_mem = |p: ProcessorId| match p {
+        ProcessorId::Cpu => true,
+        ProcessorId::Gpu(id) => id == gpu_id && gpu_has_memory,
+    };
+    let no_atomics = |_: ProcessorId, _: ProcessorId| false;
+    let q = ResidencyQuery {
+        processor: faulting_processor,
+        access_type_mask,
+        read_duplication: policy.read_duplication,
+        preferred_location: policy.preferred_location,
+        accessed_by,
+        page_read_duplicated: false,
+        thrashing_hint: ThrashingHint::None,
+        operation,
+        force_sysmem: false,
+        resident_closest_first: &resident_buf[..n_res],
+        accessible_from: &pcie_accessible_from,
+        has_native_atomics: &no_atomics,
+        map_remote_on_native_atomics_fault: false,
+        remote_mm: false,
+    };
+    select_residency(&q, &has_mem, policy.preferred_nid, current_nid, page_on_cpu)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Stage S5: Pure `UvmPmmPool` VRAM chunk ring & quarantine state machine (managed plan S5).
+// ---------------------------------------------------------------------------------------------------------------
+
+/// High-water mark of free 2 MiB VRAM chunks kept in `UvmPmmPool` (128 MiB; managed plan S5).
+pub const VRAM_POOL_HIGH_WATER: usize = 64;
+/// Low-water mark below which `needs_refill()` triggers the background refill work item (32 MiB; managed plan S5).
+pub const VRAM_POOL_LOW_WATER: usize = 16;
+/// Size of one VRAM root chunk (2 MiB, matching `VA_BLOCK_SIZE`).
+pub const VRAM_CHUNK_BYTES: u64 = VA_BLOCK_SIZE;
+/// Size of one VRAM root chunk in MiB.
+pub const VRAM_CHUNK_MB: u32 = 2;
+
+/// One 2 MiB VRAM root chunk granted from `rmapi::memory::Table::uvm_chunks` (managed plan S5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VramChunk {
+    /// RM `memory::Table::uvm_chunks` slab identifier.
+    pub slab_id: u32,
+    /// Owning GPU index.
+    pub gpu_id: u32,
+    /// 2 MiB-aligned VRAM physical base address.
+    pub phys_base: u64,
+}
+
+impl VramChunk {
+    const EMPTY: Self = Self {
+        slab_id: 0,
+        gpu_id: 0,
+        phys_base: 0,
+    };
+
+    pub const fn new(gpu_id: u32, slab_id: u32, phys_base: u64) -> Self {
+        Self {
+            slab_id,
+            gpu_id,
+            phys_base,
+        }
+    }
+}
+
+/// Why [`UvmPmmPool::push_refilled`] declined a newly granted chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolPushError {
+    /// `UvmCh` is `Invalid` (pool is permanently quarantined): caller must release this untouched chunk and stop.
+    Invalid,
+    /// Free ring is already at [`VRAM_POOL_HIGH_WATER`].
+    Full,
+    /// Adding this chunk would exceed `vram_cap_mb`.
+    CapExceeded,
+}
+
+/// What the kernel must do with an in-use VRAM chunk when a block tears down (invariant I4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkReleaseAction {
+    /// Invalidate is `Done` and `UvmCh` is healthy: release via `release_backing` (scrub-on-free applies).
+    ReleaseToRm(VramChunk),
+    /// Invalidate was `Deferred`: keep the chunk in use until a later invalidate completes.
+    DeferUntilFlush,
+    /// `UvmCh` is `Invalid` or invalidate `Failed` (`R620_TLB_STALE`): quarantine forever, NEVER return to `Table`.
+    QuarantineForever,
+}
+
+/// Summary returned by [`UvmPmmPool::drain_for_session_stop`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionDrainStats {
+    /// Free ring chunks handed to `on_release` (always 0 when the pool was invalidated).
+    pub released: u32,
+    /// Quarantined chunks dropped with the session without ever returning to `Table`.
+    pub quarantined: u32,
+    /// In-use chunks abandoned on session stop (their table slab IDs are dropped wholesale on GPU detach).
+    pub in_use_abandoned: u32,
+}
+
+/// Pure, zero-heap-allocation ring/free-chunk state machine for S5 VRAM chunks (`UvmPmm`, managed plan S5).
+///
+/// Protected in the kernel by the leaf spinlock [`super::lock_order::Lock::VramPool`]. The fault servicer ONLY pops
+/// chunks here (never calls RM inline); a dedicated refill work item takes `RmapiNode` without any UVM lock, grants
+/// up to `HIGH_WATER`, and pushes them under `VramPool`.
+///
+/// Once [`Self::quarantine_all_on_invalid`] is called (`UvmCh::Invalid`), every buffered and in-use chunk is
+/// permanently quarantined and NEVER returned to RM `Table` (invariant I4).
+#[derive(Clone, Debug)]
+pub struct UvmPmmPool {
+    ring: [VramChunk; VRAM_POOL_HIGH_WATER],
+    head: u16,
+    len: u16,
+    in_use: u32,
+    quarantined: u32,
+    cap_chunks: u32,
+    invalid: bool,
+    refill_queued: bool,
+}
+
+impl UvmPmmPool {
+    /// Const constructor for static / zero-stack initialization.
+    pub const fn new(vram_cap_mb: u32) -> Self {
+        Self {
+            ring: [VramChunk::EMPTY; VRAM_POOL_HIGH_WATER],
+            head: 0,
+            len: 0,
+            in_use: 0,
+            quarantined: 0,
+            cap_chunks: vram_cap_mb / VRAM_CHUNK_MB,
+            invalid: false,
+            refill_queued: false,
+        }
+    }
+
+    /// Initializes or resets the pool in place for a fresh GSP session without constructing a large stack temporary.
+    pub fn init_in_place(&mut self, vram_cap_mb: u32) {
+        self.head = 0;
+        self.len = 0;
+        self.in_use = 0;
+        self.quarantined = 0;
+        self.cap_chunks = vram_cap_mb / VRAM_CHUNK_MB;
+        self.invalid = false;
+        self.refill_queued = false;
+    }
+
+    /// Updates `uvm_r620_vram_cap_mb` (rounded down to whole 2 MiB chunks).
+    pub fn set_vram_cap_mb(&mut self, vram_cap_mb: u32) {
+        self.cap_chunks = vram_cap_mb / VRAM_CHUNK_MB;
+    }
+
+    pub const fn cap_chunks(&self) -> u32 {
+        self.cap_chunks
+    }
+
+    pub const fn free_count(&self) -> usize {
+        self.len as usize
+    }
+
+    pub const fn in_use_count(&self) -> u32 {
+        self.in_use
+    }
+
+    pub const fn quarantined_count(&self) -> u32 {
+        self.quarantined
+    }
+
+    /// Total 2 MiB chunks held against `cap_chunks` (free ring + in-use blocks + permanently quarantined).
+    pub const fn total_held(&self) -> u32 {
+        (self.len as u32)
+            .saturating_add(self.in_use)
+            .saturating_add(self.quarantined)
+    }
+
+    pub const fn is_invalid(&self) -> bool {
+        self.invalid
+    }
+
+    /// Whether the pool is usable (healthy `UvmCh` and a non-zero VRAM cap).
+    pub const fn is_ready(&self) -> bool {
+        !self.invalid && self.cap_chunks > 0
+    }
+
+    /// Pops one free 2 MiB VRAM chunk for a block. Returns `None` if the pool is empty or `UvmCh` is `Invalid`.
+    pub fn pop_chunk(&mut self) -> Option<VramChunk> {
+        if self.invalid || self.len == 0 {
+            return None;
+        }
+        let idx = self.head as usize;
+        let chunk = self.ring[idx];
+        self.head = ((idx + 1) % VRAM_POOL_HIGH_WATER) as u16;
+        self.len -= 1;
+        self.in_use = self.in_use.saturating_add(1);
+        Some(chunk)
+    }
+
+    /// Whether the refill work item should be kicked: healthy pool, free count below [`VRAM_POOL_LOW_WATER`], and
+    /// cap headroom remaining.
+    pub const fn needs_refill(&self) -> bool {
+        !self.invalid
+            && self.cap_chunks > self.total_held()
+            && (self.len as usize) < VRAM_POOL_LOW_WATER
+    }
+
+    /// How many chunks the refill work item should grant to reach [`VRAM_POOL_HIGH_WATER`] without exceeding
+    /// `vram_cap_mb`.
+    pub const fn refill_budget(&self) -> usize {
+        if self.invalid {
+            return 0;
+        }
+        let to_high = VRAM_POOL_HIGH_WATER.saturating_sub(self.len as usize);
+        let headroom = self.cap_chunks.saturating_sub(self.total_held()) as usize;
+        if to_high < headroom {
+            to_high
+        } else {
+            headroom
+        }
+    }
+
+    /// Deduplicates workqueue kicks under `Lock::VramPool`: returns `true` iff `needs_refill()` and no refill is
+    /// already queued/running.
+    pub fn try_arm_refill(&mut self) -> bool {
+        if self.needs_refill() && !self.refill_queued {
+            self.refill_queued = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Marks the refill work item finished so a subsequent drop below `LOW_WATER` can arm it again.
+    pub fn finish_refill(&mut self) {
+        self.refill_queued = false;
+    }
+
+    /// Pushes one freshly RM-granted chunk into the free ring.
+    pub fn push_refilled(&mut self, chunk: VramChunk) -> Result<(), PoolPushError> {
+        if self.invalid {
+            return Err(PoolPushError::Invalid);
+        }
+        if (self.len as usize) >= VRAM_POOL_HIGH_WATER {
+            return Err(PoolPushError::Full);
+        }
+        if self.total_held() >= self.cap_chunks {
+            return Err(PoolPushError::CapExceeded);
+        }
+        let tail = (self.head as usize + self.len as usize) % VRAM_POOL_HIGH_WATER;
+        self.ring[tail] = chunk;
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Resolves teardown of one in-use VRAM chunk after its block's GPU PTEs were unmapped with `flush` outcome.
+    /// Once [`Self::quarantine_all_on_invalid`] has run, chunks NEVER return to RM `Table` (invariant I4).
+    pub fn release_in_use_chunk(
+        &mut self,
+        chunk: VramChunk,
+        flush: FlushOutcome,
+    ) -> ChunkReleaseAction {
+        if self.invalid || flush == FlushOutcome::Failed {
+            self.in_use = self.in_use.saturating_sub(1);
+            self.quarantined = self.quarantined.saturating_add(1);
+            return ChunkReleaseAction::QuarantineForever;
+        }
+        match flush {
+            FlushOutcome::Done => {
+                self.in_use = self.in_use.saturating_sub(1);
+                ChunkReleaseAction::ReleaseToRm(chunk)
+            }
+            FlushOutcome::Deferred => ChunkReleaseAction::DeferUntilFlush,
+            FlushOutcome::Failed => unreachable!(),
+        }
+    }
+
+    /// Called when `UvmCh` hits a CE timeout or RC (`UvmCh::Invalid`): permanently invalidates the pool and moves
+    /// every buffered free chunk into permanent quarantine so no chunk ever returns to RM `Table` (invariant I4).
+    /// Returns the number of free ring chunks newly quarantined.
+    pub fn quarantine_all_on_invalid(&mut self) -> u32 {
+        self.invalid = true;
+        self.refill_queued = false;
+        let moved = u32::from(self.len);
+        self.quarantined = self.quarantined.saturating_add(moved);
+        self.len = 0;
+        self.head = 0;
+        moved
+    }
+
+    /// Drains the pool during `r620_unpublish` (session stop, managed plan S5).
+    ///
+    /// When healthy, hands each buffered free chunk to `on_release` so it can be released before the GPU table drops.
+    /// When `Invalid`, `on_release` is NEVER invoked: quarantined chunks are accounted and discarded with the session
+    /// reset without ever returning to RM `Table`.
+    pub fn drain_for_session_stop<F: FnMut(VramChunk)>(
+        &mut self,
+        mut on_release: F,
+    ) -> SessionDrainStats {
+        let mut stats = SessionDrainStats {
+            released: 0,
+            quarantined: self.quarantined,
+            in_use_abandoned: self.in_use,
+        };
+        if self.invalid {
+            stats.quarantined = stats.quarantined.saturating_add(u32::from(self.len));
+        } else {
+            while self.len > 0 {
+                let idx = self.head as usize;
+                let chunk = self.ring[idx];
+                self.head = ((idx + 1) % VRAM_POOL_HIGH_WATER) as u16;
+                self.len -= 1;
+                on_release(chunk);
+                stats.released += 1;
+            }
+        }
+        self.head = 0;
+        self.len = 0;
+        self.in_use = 0;
+        self.quarantined = 0;
+        self.refill_queued = false;
+        // Keep `invalid = true` after drain so nothing can pop or push until an explicit `init_in_place` on restart.
+        self.invalid = true;
+        stats
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Stage S5: Per-block residency state (`BlockResidency`) and pure migration / teardown planners (invariants I1–I7).
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Violation detected by [`BlockResidency::check_invariants`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidencyInvariantError {
+    /// Invariant I1: a page is CPU-mapped while resident in VRAM.
+    CpuMappedWhileGpuResident,
+    /// Invariant I1: a page is CPU-mapped without being CPU-resident.
+    CpuMappedNotCpuResident,
+    /// A page is marked both CPU-resident and GPU-resident simultaneously (no read-duplication in S5).
+    DualResidency,
+    /// A GPU VID PTE exists for a page not resident in VRAM.
+    GpuVidMappedNotGpuResident,
+    /// A GPU remote SYS PTE exists for a page not resident on CPU.
+    GpuSysMappedNotCpuResident,
+    /// Pages are marked `gpu_resident` without an assigned [`VramChunk`].
+    GpuResidentWithoutVramChunk,
+    /// Pages are marked `cpu_resident` without an allocated CPU chunk.
+    CpuResidentWithoutCpuChunk,
+}
+
+/// Pure per-block residency and mapping state for stage S5 (`uvm_managed=3`).
+///
+/// Lives inside the range's heap-allocated block table (never passed by value on the kernel stack). All mutating
+/// helpers operate word-by-word in place with zero heap allocations and small stack footprint (`<= 256 B`).
+/// All masks are window-relative (VA bits 20:12, matching `BlockBacking::live_mask` and PDE0/4K PTE slots).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockResidency {
+    pub cpu_resident: PageMask,
+    pub gpu_resident: PageMask,
+    pub cpu_mapped: PageMask,
+    pub gpu_mapped_vid: PageMask,
+    pub gpu_mapped_sys: PageMask,
+    pub vram_chunk: Option<VramChunk>,
+    pub has_cpu_chunk: bool,
+    pub cpu_chunk_order9: bool,
+    pub lost_on_session_stop: bool,
+    pub last_ce_payload: u64,
+}
+
+impl Default for BlockResidency {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl BlockResidency {
+    pub const fn empty() -> Self {
+        Self {
+            cpu_resident: PageMask::empty(),
+            gpu_resident: PageMask::empty(),
+            cpu_mapped: PageMask::empty(),
+            gpu_mapped_vid: PageMask::empty(),
+            gpu_mapped_sys: PageMask::empty(),
+            vram_chunk: None,
+            has_cpu_chunk: false,
+            cpu_chunk_order9: false,
+            lost_on_session_stop: false,
+            last_ce_payload: 0,
+        }
+    }
+
+    /// Zeroes all fields in place without building a stack temporary.
+    pub fn init_in_place(&mut self) {
+        self.cpu_resident.clear_all_in_place();
+        self.gpu_resident.clear_all_in_place();
+        self.cpu_mapped.clear_all_in_place();
+        self.gpu_mapped_vid.clear_all_in_place();
+        self.gpu_mapped_sys.clear_all_in_place();
+        self.vram_chunk = None;
+        self.has_cpu_chunk = false;
+        self.cpu_chunk_order9 = false;
+        self.lost_on_session_stop = false;
+        self.last_ce_payload = 0;
+    }
+
+    pub fn is_resident_anywhere(&self) -> bool {
+        !self.cpu_resident.is_empty() || !self.gpu_resident.is_empty()
+    }
+
+    /// `query_residency_va_block_page` (uvm_va_range.c:941-985): reports the residency of window-relative `page`
+    /// (`Some((Gpu(gpu_id), -1))` if in VRAM, `Some((Cpu, cpu_nid))` if on CPU, `None` if unpopulated or lost on
+    /// session stop).
+    pub fn page_residency(
+        &self,
+        page: usize,
+        gpu_id: u8,
+        cpu_nid: i32,
+    ) -> Option<(ProcessorId, i32)> {
+        if self.lost_on_session_stop {
+            return None;
+        }
+        if self.gpu_resident.test(page) {
+            Some((ProcessorId::Gpu(gpu_id), -1))
+        } else if self.cpu_resident.test(page) && self.has_cpu_chunk {
+            Some((ProcessorId::Cpu, cpu_nid))
+        } else {
+            None
+        }
+    }
+
+    /// Checks S5 per-block residency/mapping invariants (especially invariant I1: no CPU mapping ever exists
+    /// concurrently with VRAM residency).
+    pub fn check_invariants(&self) -> Result<(), ResidencyInvariantError> {
+        if self.cpu_mapped.intersects(&self.gpu_resident) {
+            return Err(ResidencyInvariantError::CpuMappedWhileGpuResident);
+        }
+        if !self.cpu_mapped.is_subset_of(&self.cpu_resident) {
+            return Err(ResidencyInvariantError::CpuMappedNotCpuResident);
+        }
+        if self.cpu_resident.intersects(&self.gpu_resident) {
+            return Err(ResidencyInvariantError::DualResidency);
+        }
+        if !self.gpu_mapped_vid.is_subset_of(&self.gpu_resident) {
+            return Err(ResidencyInvariantError::GpuVidMappedNotGpuResident);
+        }
+        if !self.gpu_mapped_sys.is_subset_of(&self.cpu_resident) {
+            return Err(ResidencyInvariantError::GpuSysMappedNotCpuResident);
+        }
+        if !self.gpu_resident.is_empty() && self.vram_chunk.is_none() {
+            return Err(ResidencyInvariantError::GpuResidentWithoutVramChunk);
+        }
+        if !self.cpu_resident.is_empty() && !self.has_cpu_chunk {
+            return Err(ResidencyInvariantError::CpuResidentWithoutCpuChunk);
+        }
+        Ok(())
+    }
+
+    /// Step update after `UnmapCpu` (`unmap_mapping_range`).
+    pub fn apply_unmap_cpu(&mut self, mask: &PageMask) {
+        for w in 0..8 {
+            self.cpu_mapped.words[w] &= !mask.words[w];
+        }
+    }
+
+    /// Step update after `RevokeGpuRemote` (remote SYS PTE clear + downgrade invalidate).
+    pub fn apply_revoke_gpu_sys(&mut self, mask: &PageMask) {
+        for w in 0..8 {
+            self.gpu_mapped_sys.words[w] &= !mask.words[w];
+        }
+    }
+
+    /// Step update after `RevokeGpuVid` (VID PTE clear + downgrade invalidate).
+    pub fn apply_revoke_gpu_vid(&mut self, mask: &PageMask) {
+        for w in 0..8 {
+            self.gpu_mapped_vid.words[w] &= !mask.words[w];
+        }
+    }
+
+    /// Step update after `RevokeAllGpuTrees` (teardown revoke across all owner trees).
+    pub fn apply_revoke_all_gpu(&mut self, mask: &PageMask) {
+        for w in 0..8 {
+            self.gpu_mapped_vid.words[w] &= !mask.words[w];
+            self.gpu_mapped_sys.words[w] &= !mask.words[w];
+        }
+    }
+
+    /// Step update after `EnsureVramChunk`.
+    pub fn apply_vram_chunk(&mut self, chunk: VramChunk) {
+        self.vram_chunk = Some(chunk);
+    }
+
+    /// Step update after `EnsureCpuChunk`.
+    pub fn apply_cpu_chunk(&mut self, order9: bool) {
+        if !self.has_cpu_chunk {
+            self.has_cpu_chunk = true;
+            self.cpu_chunk_order9 = order9;
+        }
+    }
+
+    /// Step update after `CePopulateAndWait` -> `UpdateResidencyGpu`.
+    pub fn apply_residency_gpu(&mut self, migrated: &PageMask, ce_payload: u64) {
+        for w in 0..8 {
+            let m = migrated.words[w];
+            self.cpu_resident.words[w] &= !m;
+            self.gpu_resident.words[w] |= m;
+        }
+        if ce_payload != 0 {
+            self.last_ce_payload = ce_payload;
+        }
+    }
+
+    /// Step update after `EnsureCpuChunk` / `CeCopyToCpuAndWait` -> `UpdateResidencyCpu`.
+    pub fn apply_residency_cpu(&mut self, migrated: &PageMask, ce_payload: Option<u64>) {
+        for w in 0..8 {
+            let m = migrated.words[w];
+            self.gpu_resident.words[w] &= !m;
+            self.cpu_resident.words[w] |= m;
+        }
+        if let Some(p) = ce_payload
+            && p != 0
+        {
+            self.last_ce_payload = p;
+        }
+    }
+
+    /// Step update after `MapGpuVid`.
+    pub fn apply_map_gpu_vid(&mut self, mask: &PageMask) {
+        for w in 0..8 {
+            self.gpu_mapped_vid.words[w] |= mask.words[w];
+        }
+    }
+
+    /// Step update after `MapGpuSysRemote`.
+    pub fn apply_map_gpu_sys(&mut self, mask: &PageMask) {
+        for w in 0..8 {
+            self.gpu_mapped_sys.words[w] |= mask.words[w];
+        }
+    }
+
+    /// Step update after `InsertCpuPages`.
+    pub fn apply_insert_cpu(&mut self, mask: &PageMask) {
+        for w in 0..8 {
+            self.cpu_mapped.words[w] |= mask.words[w];
+        }
+    }
+
+    /// Marks the block during `r620_unpublish` (session stop): drops any retained `vram_chunk` belonging to the
+    /// ending session, clears all GPU/CPU mappings (the caller zaps the per-file mapping), and marks the block lost
+    /// (`lost_on_session_stop = true`, clearing `gpu_resident` so invariants stay consistent) ONLY if the block
+    /// actually had live VRAM-resident data (`!gpu_resident.is_empty()`). A CPU-resident block that merely retained an
+    /// idle `vram_chunk` keeps its intact sysmem data and does NOT SIGBUS on future CPU faults.
+    pub fn mark_lost_on_session_stop(&mut self) {
+        if !self.gpu_resident.is_empty() {
+            self.lost_on_session_stop = true;
+            self.gpu_resident.clear_all_in_place();
+        }
+        self.vram_chunk = None;
+        self.cpu_mapped.clear_all_in_place();
+        self.gpu_mapped_vid.clear_all_in_place();
+        self.gpu_mapped_sys.clear_all_in_place();
+    }
+
+    /// Updates state after a full teardown freed/quarantined chunks.
+    pub fn apply_teardown_complete(&mut self, freed_cpu: bool, cleared_vram: bool) {
+        if freed_cpu {
+            self.cpu_resident.clear_all_in_place();
+            self.cpu_mapped.clear_all_in_place();
+            self.gpu_mapped_sys.clear_all_in_place();
+            self.has_cpu_chunk = false;
+            self.cpu_chunk_order9 = false;
+        }
+        if cleared_vram {
+            self.gpu_resident.clear_all_in_place();
+            self.gpu_mapped_vid.clear_all_in_place();
+            self.vram_chunk = None;
+        }
+    }
+}
+
+/// `NV_MMU_PTE_KIND_GENERIC_MEMORY` (hwref/turing/tu102/dev_mmu.h:113; uvm_turing_mmu.c:241-314).
+pub const PTE_KIND_GENERIC_MEMORY: u64 = 0x06;
+
+/// Encodes a Turing/Ampere/Ada managed VID PTE (`GENERIC_MEMORY 0x06`, `VOL=0` cached, `RWA`;
+/// `uvm_turing_mmu.c:241-314`).
+pub const fn make_vid_pte(phys: u64, prot: Protection) -> u64 {
+    super::mmu_v2::make_pte_4k_kind(phys, true, prot, true, PTE_KIND_GENERIC_MEMORY)
+}
+
+/// Encodes a managed remote SYS PTE (`SYS_COH`, `VOL=1` uncached, `PTE_KIND_PITCH`, `uvm_va_block.c:131-156`).
+pub const fn make_sys_pte(dma: u64, prot: Protection) -> u64 {
+    super::mmu_v2::make_pte_4k_kind(dma, false, prot, false, super::mmu_v2::PTE_KIND_PITCH)
+}
+
+/// Wrapping-safe `UvmCh` semaphore progress check: returns `true` when `progress` has reached or passed `target`
+/// (`target == 0` means no CE push ever touched the block).
+pub const fn ce_payload_reached(progress: u64, target: u64) -> bool {
+    target == 0 || progress.wrapping_sub(target) < (1u64 << 63)
+}
+
+/// PTE granularity selected by the migration planner for one block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PteSize {
+    /// 4 KiB PTEs for the covered pages only (partial edge block, partial residency, or unaligned backing).
+    Pte4K,
+    /// Single 2 MiB PDE0 PTE (`block.is_full_window() && live.is_full()` and full aligned backing).
+    Pte2M,
+}
+
+/// Membar strength for a pushed `MEM_OP` TLB invalidate (`block_pte_op_membar`, uvm_va_block.c:6549-6559).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvalidateMembar {
+    /// Permissions upgrade (`BLOCK_PTE_OP_MAP`): no membar required (`:6551-6553`).
+    None,
+    /// Permissions downgrade / revoke (`BLOCK_PTE_OP_REVOKE`): `ACK_GLOBALLY | SYSMEMBAR` (`:6558`).
+    Sys,
+}
+
+/// High-level outcome of a migration or teardown plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanOutcome {
+    /// Normal sequence of steps planned.
+    Planned,
+    /// Pool was empty on GPU migrate: single fallback policy kicks refill and maps remotely to sysmem.
+    PoolEmptySysmemFallback,
+    /// Block already satisfied the request; no state change required.
+    NoOp,
+    /// CPU fault on a VRAM-resident block with `UvmCh::Invalid` or lost on session stop: return `SIGBUS` (NEVER
+    /// BAR1 CPU copy-back while CE may still be running!).
+    Sigbus,
+    /// GPU migration aborted because `UvmCh` is `Invalid`.
+    ChannelInvalid,
+    /// GPU migration aborted because the block's VRAM data was lost on session stop (`r620_unpublish`).
+    LostOnSessionStop,
+}
+
+/// One atomic step of an S5 block migration or teardown plan (`size_of::<PlanStep>() <= 24`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanStep {
+    /// Step 1: `unmap_mapping_range` on per-file mapping for `masks.cpu_unmap` (uvm_va_block.c:5845-5878; I1, I2).
+    UnmapCpu { region: BlockRegion },
+    /// Step 2: clear remote SYS PTEs in every owner tree for `masks.gpu_revoke`, push downgrade `MEM_OP` invalidate
+    /// with `ACK_GLOBALLY | SYSMEMBAR`, and wait (uvm_va_block.c:6549-6559; I2).
+    RevokeGpuRemote {
+        region: BlockRegion,
+        ack_globally: bool,
+        sysmembar: bool,
+    },
+    /// Clear VID PTEs in every owner tree for `masks.gpu_revoke`, push downgrade `MEM_OP` invalidate with
+    /// `ACK_GLOBALLY | SYSMEMBAR`, and wait (I2).
+    RevokeGpuVid {
+        region: BlockRegion,
+        ack_globally: bool,
+        sysmembar: bool,
+    },
+    /// Teardown: unmap `masks.gpu_revoke` (both VID and SYS) in every owner tree + downgrade invalidate (I4).
+    RevokeAllGpuTrees {
+        region: BlockRegion,
+        ack_globally: bool,
+        sysmembar: bool,
+    },
+    /// Step 3: pop a 2 MiB VRAM root chunk from `UvmPmmPool` (never calls RM inline). Partial edge blocks take a full
+    /// 2 MiB root and map only covered pages with 4 KiB VID PTEs (documented deviation from uvm_va_block.c:1175-1204).
+    EnsureVramChunk { partial_edge: bool },
+    /// Pool-empty fallback: kick the background refill work item (`vram_pool_refill_work`).
+    KickVramPoolRefill,
+    /// Ensure CPU sysmem backing exists; `zero_nowhere` is `false` when the whole requested region is copied from
+    /// VRAM (skipping redundant CPU zeroing).
+    EnsureCpuChunk {
+        allocate: bool,
+        zero_nowhere: bool,
+        account: bool,
+        order9: bool,
+    },
+    /// Step 4: single `UvmCh` push: `memset_8(0)` for `masks.zero_pages` (resident nowhere, uvm_va_block.c:2740-2850)
+    /// plus `COHERENT_SYSMEM -> LOCAL_FB` `memcopy` for `masks.copy_pages` (CPU-resident), coalesced across contiguous
+    /// chunks, ending with sysmembar semaphore release + wait (I3).
+    CePopulateAndWait {
+        zero_count: u16,
+        copy_count: u16,
+        coalesce_contiguous: bool,
+    },
+    /// Single `UvmCh` push: `LOCAL_FB -> COHERENT_SYSMEM` `memcopy` for `masks.copy_pages` + sysmembar semaphore
+    /// release + wait (I3).
+    CeCopyToCpuAndWait {
+        copy_count: u16,
+        coalesce_contiguous: bool,
+    },
+    /// Step 5: transition `masks.residency_migrated` to `gpu_resident` (clearing `cpu_resident`).
+    UpdateResidencyGpu,
+    /// Transition `masks.residency_migrated` to `cpu_resident` (clearing `gpu_resident`).
+    UpdateResidencyCpu { fallback_from_pool_empty: bool },
+    /// Stock 2 MiB merge prepare (`block_gpu_pte_merge_2m`, uvm_va_block.c:6478-6520): clear PDE0 `Table` slot and
+    /// invalidate before writing a 2 MiB PTE.
+    MergePrepare2M,
+    /// Step 6: write VID PTEs (`GENERIC_MEMORY 0x06`, `VOL=0`, `RWA`, uvm_turing_mmu.c:241-314) for `masks.gpu_map_vid`.
+    MapGpuVid {
+        pte_size: PteSize,
+        kind: u8,
+        volatile: bool,
+        prot: Protection,
+    },
+    /// Write remote SYS PTEs (`SYS_COH`, `VOL=1`, `RWA`, `PTE_KIND_PITCH`) for `masks.gpu_map_sys`.
+    MapGpuSysRemote {
+        pte_size: PteSize,
+        kind: u8,
+        volatile: bool,
+        prot: Protection,
+    },
+    /// Insert CPU pages via `vm_insert_page` for `masks.cpu_insert` STRICTLY after `CeCopyToCpuAndWait`
+    /// (uvm_va_block.c:8138-8152; I1, I3). `major_fault` selects `VM_FAULT_NOPAGE | VM_FAULT_MAJOR` vs
+    /// `VM_FAULT_NOPAGE`.
+    InsertCpuPages { major_fault: bool },
+    /// Step 7: push `MEM_OP` upgrade invalidate, followed by `REPLAY` when `replay` is true (I5).
+    InvalidateAndReplay {
+        replay: bool,
+        membar: InvalidateMembar,
+    },
+    /// Teardown: wait until `UvmCh` progress passes `target_payload` before freeing chunks (I4).
+    WaitUvmChTracker { target_payload: u64 },
+    /// Teardown: DMA-unmap and free the block's CPU chunk(s) (only after invalidate `Done` + tracker passed, I4).
+    FreeCpuChunks,
+    /// Teardown: return VRAM chunk via `release_backing` (only after invalidate `Done` + healthy `UvmCh` + tracker
+    /// passed, I4).
+    ReleaseVramChunk { chunk: VramChunk },
+    /// Teardown: keep VRAM chunk permanently quarantined (never returned to RM `Table`, because `UvmCh::Invalid` or
+    /// `R620_TLB_STALE` failed invalidate, I4).
+    QuarantineVramChunk { chunk: VramChunk },
+    /// Teardown: invalidate was `Deferred`; retain all chunks until a later invalidate is `Done` (I4).
+    DeferTeardown,
+}
+
+/// Maximum number of steps in any single [`MigrationPlan`].
+pub const MAX_PLAN_STEPS: usize = 8;
+
+/// Ordered sequence of [`PlanStep`]s emitted by the S5 planners (`size_of::<MigrationPlan>() <= 256`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MigrationPlan {
+    steps: [PlanStep; MAX_PLAN_STEPS],
+    len: u8,
+    outcome: PlanOutcome,
+}
+
+impl MigrationPlan {
+    pub const fn empty(outcome: PlanOutcome) -> Self {
+        Self {
+            steps: [PlanStep::KickVramPoolRefill; MAX_PLAN_STEPS],
+            len: 0,
+            outcome,
+        }
+    }
+
+    pub fn init_in_place(&mut self, outcome: PlanOutcome) {
+        self.len = 0;
+        self.outcome = outcome;
+    }
+
+    fn push(&mut self, step: PlanStep) {
+        let idx = self.len as usize;
+        debug_assert!(idx < MAX_PLAN_STEPS);
+        if idx < MAX_PLAN_STEPS {
+            self.steps[idx] = step;
+            self.len += 1;
+        }
+    }
+
+    pub fn steps(&self) -> &[PlanStep] {
+        &self.steps[..self.len as usize]
+    }
+
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub const fn outcome(&self) -> PlanOutcome {
+        self.outcome
+    }
+}
+
+/// Exact window-relative 512-bit masks accompanying a [`MigrationPlan`].
+///
+/// Mirrors stock's `uvm_va_block_context_t` (uvm_va_block_types.h:160-163): kept off the kernel stack (e.g. in a
+/// heap-allocated per-operation scratch buffer) and always passed by `&mut PlanMasks`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlanMasks {
+    pub cpu_unmap: PageMask,
+    pub gpu_revoke: PageMask,
+    pub zero_pages: PageMask,
+    pub copy_pages: PageMask,
+    pub residency_migrated: PageMask,
+    pub gpu_map_vid: PageMask,
+    pub gpu_map_sys: PageMask,
+    pub cpu_insert: PageMask,
+}
+
+impl PlanMasks {
+    pub const fn empty() -> Self {
+        Self {
+            cpu_unmap: PageMask::empty(),
+            gpu_revoke: PageMask::empty(),
+            zero_pages: PageMask::empty(),
+            copy_pages: PageMask::empty(),
+            residency_migrated: PageMask::empty(),
+            gpu_map_vid: PageMask::empty(),
+            gpu_map_sys: PageMask::empty(),
+            cpu_insert: PageMask::empty(),
+        }
+    }
+
+    /// Clears every mask word-by-word in place with zero stack temporary.
+    pub fn clear_in_place(&mut self) {
+        self.cpu_unmap.clear_all_in_place();
+        self.gpu_revoke.clear_all_in_place();
+        self.zero_pages.clear_all_in_place();
+        self.copy_pages.clear_all_in_place();
+        self.residency_migrated.clear_all_in_place();
+        self.gpu_map_vid.clear_all_in_place();
+        self.gpu_map_sys.clear_all_in_place();
+        self.cpu_insert.clear_all_in_place();
+    }
+}
+
+/// Inputs for [`plan_make_resident_gpu`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuMigrateContext {
+    /// Whether `UvmCh` is `Ready` (not `Invalid`).
+    pub uvm_ch_valid: bool,
+    /// Whether `UvmPmmPool` currently has a free chunk available (ignored when `state.vram_chunk.is_some()`).
+    pub pool_has_chunk: bool,
+    /// Current PDE0 slot state of this block's window in the target GPU's page tree.
+    pub target_slot: SlotState,
+    /// `true` for fault servicing (emits replay in step 7); `false` for `UVM_MIGRATE`.
+    pub is_fault_service: bool,
+    /// Whether 2 MiB remote SYS PTEs may be used in the pool-empty fallback (`uvm_managed_sys2m` + 2M-aligned IOVA).
+    pub can_sys_2m: bool,
+}
+
+/// Plans `make_resident` to GPU (`uvm_va_block.c:4752-4867, 12005-12102`) directly into `plan` and `masks`,
+/// obeying invariants I1–I5 and using <= 256 B of stack.
+///
+/// Normal VRAM path step order:
+/// 1. `UnmapCpu` (`uvm_va_block.c:5845-5878`, I1/I2)
+/// 2. `RevokeGpuRemote` (`ACK_GLOBALLY | SYSMEMBAR`, `:6549-6559`, I2)
+/// 3. `EnsureVramChunk` (partial edge block takes a 2 MiB root and maps covered pages 4 KiB, `:1175-1204`)
+/// 4. `CePopulateAndWait` (`memset_8(0)` + `COHERENT_SYSMEM -> LOCAL_FB` `memcopy` + sysmembar release + wait, I3)
+/// 5. `UpdateResidencyGpu`
+/// 6. (`MergePrepare2M` if promoting a `Table` slot to 2 MiB, `:6478-6520`, then) `MapGpuVid` (`0x06`, `VOL=0`, `RWA`,
+///    `uvm_turing_mmu.c:241-314`)
+/// 7. `InvalidateAndReplay` (I5)
+///
+/// Pool-empty single fallback policy: when `state.vram_chunk.is_none() && !ctx.pool_has_chunk`, emits
+/// `KickVramPoolRefill` -> `EnsureCpuChunk` -> `UpdateResidencyCpu` -> (`MergePrepare2M` ->) `MapGpuSysRemote` ->
+/// `InvalidateAndReplay`, so faults are never left unserviced.
+pub fn plan_make_resident_gpu_into(
+    block: &Block,
+    live: &PageMask,
+    target: &PageMask,
+    state: &BlockResidency,
+    ctx: &GpuMigrateContext,
+    masks: &mut PlanMasks,
+    plan: &mut MigrationPlan,
+) {
+    masks.clear_in_place();
+    if state.lost_on_session_stop {
+        plan.init_in_place(PlanOutcome::LostOnSessionStop);
+        return;
+    }
+    if !ctx.uvm_ch_valid {
+        plan.init_in_place(PlanOutcome::ChannelInvalid);
+        return;
+    }
+
+    // Pool-empty single fallback policy: map remotely to sysmem and kick refill.
+    if state.vram_chunk.is_none() && !ctx.pool_has_chunk {
+        let mut any_pages = false;
+        let mut any_nowhere = false;
+        let mut any_need_map = false;
+        let mut new_cpu_full = true;
+        let mut new_sys_map_full = true;
+        for w in 0..8 {
+            let p = target.words[w] & live.words[w];
+            let c = state.cpu_resident.words[w];
+            let gs = state.gpu_mapped_sys.words[w];
+            let nowhere = p & !c;
+            masks.zero_pages.words[w] = nowhere;
+            masks.residency_migrated.words[w] = nowhere;
+            masks.gpu_map_sys.words[w] = p;
+            if p != 0 {
+                any_pages = true;
+            }
+            if nowhere != 0 {
+                any_nowhere = true;
+            }
+            if (p & !gs) != 0 {
+                any_need_map = true;
+            }
+            if (c | nowhere) != u64::MAX {
+                new_cpu_full = false;
+            }
+            if (gs | p) != u64::MAX {
+                new_sys_map_full = false;
+            }
+        }
+        if !any_pages {
+            plan.init_in_place(PlanOutcome::NoOp);
+            return;
+        }
+        plan.init_in_place(PlanOutcome::PoolEmptySysmemFallback);
+        plan.push(PlanStep::KickVramPoolRefill);
+        let order9 = if state.has_cpu_chunk {
+            state.cpu_chunk_order9
+        } else {
+            lazy_chunk_order(block, live) == 9
+        };
+        if !state.has_cpu_chunk || any_nowhere {
+            plan.push(PlanStep::EnsureCpuChunk {
+                allocate: !state.has_cpu_chunk,
+                zero_nowhere: any_nowhere,
+                account: !ctx.is_fault_service,
+                order9,
+            });
+        }
+        if any_nowhere {
+            plan.push(PlanStep::UpdateResidencyCpu {
+                fallback_from_pool_empty: true,
+            });
+        }
+        let want_2m = ctx.can_sys_2m
+            && block.is_full_window()
+            && live.is_full()
+            && order9
+            && new_cpu_full
+            && new_sys_map_full;
+        if want_2m {
+            // A 2 MiB PTE covers the entire 512-page window: fill the map mask so `map_window`
+            // writes the 2 MiB PTE (never falling back to partial 4 KiB after `MergePrepare2M`).
+            masks.gpu_map_sys.words.fill(u64::MAX);
+        }
+        let promote_2m = want_2m && ctx.target_slot == SlotState::Table;
+        // Another VA-space tree may have set `state.gpu_mapped_sys`, while this target tree's
+        // PDE0 slot is still `Empty` (or `Table` without a 2 MiB PTE covering all pages).
+        let slot_needs_map = !matches!(ctx.target_slot, SlotState::Pte2M(_));
+        if any_need_map || promote_2m || slot_needs_map {
+            if promote_2m {
+                plan.push(PlanStep::MergePrepare2M);
+            }
+            plan.push(PlanStep::MapGpuSysRemote {
+                pte_size: if want_2m {
+                    PteSize::Pte2M
+                } else {
+                    PteSize::Pte4K
+                },
+                kind: super::mmu_v2::PTE_KIND_PITCH as u8,
+                volatile: true,
+                prot: Protection::ReadWriteAtomic,
+            });
+            plan.push(PlanStep::InvalidateAndReplay {
+                replay: ctx.is_fault_service,
+                membar: InvalidateMembar::None,
+            });
+        } else if ctx.is_fault_service {
+            plan.push(PlanStep::InvalidateAndReplay {
+                replay: true,
+                membar: InvalidateMembar::None,
+            });
+        }
+        return;
+    }
+
+    // Normal VRAM path.
+    let mut any_pages = false;
+    let mut zero_count = 0u16;
+    let mut copy_count = 0u16;
+    let mut any_need_vid_map = false;
+    let mut new_gpu_full = true;
+    let mut new_vid_map_full = true;
+    for w in 0..8 {
+        let p = target.words[w] & live.words[w];
+        let g = state.gpu_resident.words[w];
+        let c = state.cpu_resident.words[w];
+        let cm = state.cpu_mapped.words[w];
+        let gs = state.gpu_mapped_sys.words[w];
+        let gv = state.gpu_mapped_vid.words[w];
+
+        let to_mig = p & !g;
+        let from_cpu = to_mig & c;
+        let from_nowhere = to_mig & !c;
+
+        masks.cpu_unmap.words[w] = p & cm;
+        masks.gpu_revoke.words[w] = p & gs;
+        masks.zero_pages.words[w] = from_nowhere;
+        masks.copy_pages.words[w] = from_cpu;
+        masks.residency_migrated.words[w] = to_mig;
+        masks.gpu_map_vid.words[w] = p;
+
+        if p != 0 {
+            any_pages = true;
+        }
+        zero_count += from_nowhere.count_ones() as u16;
+        copy_count += from_cpu.count_ones() as u16;
+        if (p & !gv) != 0 {
+            any_need_vid_map = true;
+        }
+        if (g | to_mig) != u64::MAX {
+            new_gpu_full = false;
+        }
+        if (gv | p) != u64::MAX {
+            new_vid_map_full = false;
+        }
+    }
+
+    if !any_pages {
+        plan.init_in_place(PlanOutcome::NoOp);
+        return;
+    }
+
+    let full_window = block.is_full_window() && live.is_full();
+    let want_2m = full_window && new_gpu_full && new_vid_map_full;
+    if want_2m {
+        // A 2 MiB VID PTE maps all 512 resident pages of the window: fill `masks.gpu_map_vid` so
+        // `map_window(..., &masks.gpu_map_vid, Some(pte_2m), ...)` always takes the 2 MiB path
+        // (including after `MergePrepare2M` detaches the old 4 KiB table).
+        masks.gpu_map_vid.words.fill(u64::MAX);
+    }
+    let promote_2m = want_2m && ctx.target_slot == SlotState::Table;
+    let slot_needs_map = !matches!(ctx.target_slot, SlotState::Pte2M(_));
+    let need_migrate = zero_count != 0 || copy_count != 0;
+    let need_map = any_need_vid_map || promote_2m || slot_needs_map;
+
+    if !need_migrate && !need_map {
+        if ctx.is_fault_service {
+            plan.init_in_place(PlanOutcome::Planned);
+            plan.push(PlanStep::InvalidateAndReplay {
+                replay: true,
+                membar: InvalidateMembar::None,
+            });
+        } else {
+            plan.init_in_place(PlanOutcome::NoOp);
+        }
+        return;
+    }
+
+    plan.init_in_place(PlanOutcome::Planned);
+
+    // 1) UnmapCpu: zap CPU mappings synchronously before data leaves CPU or becomes VRAM-resident (I1, I2).
+    if let Some(region) = masks.cpu_unmap.bounds() {
+        plan.push(PlanStep::UnmapCpu { region });
+    }
+    // 2) RevokeGpuRemote: clear remote SYS PTEs in every tree + downgrade invalidate ACK_GLOBALLY|SYSMEMBAR + wait (I2).
+    if let Some(region) = masks.gpu_revoke.bounds() {
+        plan.push(PlanStep::RevokeGpuRemote {
+            region,
+            ack_globally: true,
+            sysmembar: true,
+        });
+    }
+    // 3) EnsureVramChunk: pop a 2 MiB root from UvmPmmPool (partial edge blocks map covered pages 4K, :1175-1204).
+    if state.vram_chunk.is_none() {
+        plan.push(PlanStep::EnsureVramChunk {
+            partial_edge: !full_window,
+        });
+    }
+    // 4) CePopulateAndWait: single push memset_8(0) + COHERENT_SYSMEM->LOCAL_FB memcopy + sysmembar release + wait (I3).
+    if need_migrate {
+        plan.push(PlanStep::CePopulateAndWait {
+            zero_count,
+            copy_count,
+            coalesce_contiguous: state.cpu_chunk_order9,
+        });
+        // 5) UpdateResidencyGpu (strictly after CE wait, strictly before VID PTE write).
+        plan.push(PlanStep::UpdateResidencyGpu);
+    }
+    // 6) MapGpuVid: GENERIC_MEMORY 0x06, VOL=0, RWA; 2M merge sequence (clear -> invalidate -> write_2m, :6478-6520).
+    if need_map {
+        if promote_2m {
+            plan.push(PlanStep::MergePrepare2M);
+        }
+        plan.push(PlanStep::MapGpuVid {
+            pte_size: if want_2m {
+                PteSize::Pte2M
+            } else {
+                PteSize::Pte4K
+            },
+            kind: PTE_KIND_GENERIC_MEMORY as u8,
+            volatile: false,
+            prot: Protection::ReadWriteAtomic,
+        });
+    }
+    // 7) InvalidateAndReplay (I5).
+    plan.push(PlanStep::InvalidateAndReplay {
+        replay: ctx.is_fault_service,
+        membar: InvalidateMembar::None,
+    });
+}
+
+/// Convenience wrapper returning a [`MigrationPlan`] (<= 256 B) for `make_resident` to GPU.
+pub fn plan_make_resident_gpu(
+    block: &Block,
+    live: &PageMask,
+    target: &PageMask,
+    state: &BlockResidency,
+    ctx: &GpuMigrateContext,
+    masks: &mut PlanMasks,
+) -> MigrationPlan {
+    let mut plan = MigrationPlan::empty(PlanOutcome::NoOp);
+    plan_make_resident_gpu_into(block, live, target, state, ctx, masks, &mut plan);
+    plan
+}
+
+/// Inputs for [`plan_make_resident_cpu`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuMigrateContext {
+    /// Whether `UvmCh` is `Ready` (not `Invalid`).
+    pub uvm_ch_valid: bool,
+    /// `true` for CPU `.fault`/`.page_mkwrite` and `UVM_MIGRATE` (`MAKE_RESIDENT_AND_MAP`, uvm_migrate.c:268);
+    /// `false` for future S6 eviction without CPU mapping.
+    pub map_cpu: bool,
+    /// Whether the caller has a process `mm` to charge (`__GFP_ACCOUNT`).
+    pub account: bool,
+}
+
+/// Plans `make_resident` to CPU (CPU fault or `UVM_MIGRATE` to CPU) directly into `plan` and `masks`, obeying
+/// invariants I1–I4:
+/// 1. `RevokeGpuVid` (clear VID PTEs in every tree, downgrade invalidate `ACK_GLOBALLY | SYSMEMBAR`, wait)
+/// 2. `EnsureCpuChunk` (skips zeroing when the whole requested region is copied from VRAM)
+/// 3. `CeCopyToCpuAndWait` (`LOCAL_FB -> COHERENT_SYSMEM` memcopy + sysmembar release + wait)
+/// 4. `UpdateResidencyCpu`
+/// 5. `InsertCpuPages` (`vm_insert_page` ONLY after CE wait, uvm_va_block.c:8138-8152; `VM_FAULT_NOPAGE |
+///    VM_FAULT_MAJOR` when pages migrated from VRAM)
+///
+/// If `state.lost_on_session_stop` is set, OR if `!ctx.uvm_ch_valid` (`UvmCh::Invalid`) and any requested page is
+/// VRAM-resident, returns [`PlanOutcome::Sigbus`] (NEVER BAR1 CPU copy-back while CE may still be running!).
+pub fn plan_make_resident_cpu_into(
+    block: &Block,
+    live: &PageMask,
+    target: &PageMask,
+    state: &BlockResidency,
+    ctx: &CpuMigrateContext,
+    masks: &mut PlanMasks,
+    plan: &mut MigrationPlan,
+) {
+    masks.clear_in_place();
+    if state.lost_on_session_stop {
+        plan.init_in_place(PlanOutcome::Sigbus);
+        return;
+    }
+
+    let mut any_pages = false;
+    let mut copy_count = 0u16;
+    let mut zero_count = 0u16;
+    let mut any_insert = false;
+    for w in 0..8 {
+        let p = target.words[w] & live.words[w];
+        let g = state.gpu_resident.words[w];
+        let c = state.cpu_resident.words[w];
+        let gv = state.gpu_mapped_vid.words[w];
+        let cm = state.cpu_mapped.words[w];
+
+        let from_gpu = p & g;
+        let from_nowhere = p & !g & !c;
+        let to_mig = from_gpu | from_nowhere;
+        let to_insert = if ctx.map_cpu { p & !cm } else { 0 };
+
+        masks.gpu_revoke.words[w] = from_gpu & gv;
+        masks.copy_pages.words[w] = from_gpu;
+        masks.zero_pages.words[w] = from_nowhere;
+        masks.residency_migrated.words[w] = to_mig;
+        masks.cpu_insert.words[w] = to_insert;
+
+        if p != 0 {
+            any_pages = true;
+        }
+        copy_count += from_gpu.count_ones() as u16;
+        zero_count += from_nowhere.count_ones() as u16;
+        if to_insert != 0 {
+            any_insert = true;
+        }
+    }
+
+    if !any_pages {
+        plan.init_in_place(PlanOutcome::NoOp);
+        return;
+    }
+
+    // UvmCh::Invalid on VRAM-resident pages: SIGBUS (never BAR1 copy-back while CE may still be running!).
+    if !ctx.uvm_ch_valid && copy_count != 0 {
+        masks.clear_in_place();
+        plan.init_in_place(PlanOutcome::Sigbus);
+        return;
+    }
+
+    if copy_count == 0 && zero_count == 0 && !any_insert {
+        plan.init_in_place(PlanOutcome::NoOp);
+        return;
+    }
+
+    plan.init_in_place(PlanOutcome::Planned);
+
+    // 1) RevokeGpuVid: clear VID PTEs in every owner tree + downgrade invalidate ACK_GLOBALLY|SYSMEMBAR + wait (I2).
+    // Note: pages already on CPU leave GPU remote SYS mappings untouched (uvm_va_block.c:4792-4804).
+    if let Some(region) = masks.gpu_revoke.bounds() {
+        plan.push(PlanStep::RevokeGpuVid {
+            region,
+            ack_globally: true,
+            sysmembar: true,
+        });
+    }
+    // 2) EnsureCpuChunk: skip zeroing when the whole requested region is copied from VRAM (zero_count == 0).
+    let order9 = if state.has_cpu_chunk {
+        state.cpu_chunk_order9
+    } else {
+        lazy_chunk_order(block, live) == 9
+    };
+    if !state.has_cpu_chunk || zero_count != 0 {
+        plan.push(PlanStep::EnsureCpuChunk {
+            allocate: !state.has_cpu_chunk,
+            zero_nowhere: zero_count != 0,
+            account: ctx.account,
+            order9,
+        });
+    }
+    // 3) CeCopyToCpuAndWait: LOCAL_FB -> COHERENT_SYSMEM memcopy + wait (I3).
+    if copy_count != 0 {
+        plan.push(PlanStep::CeCopyToCpuAndWait {
+            copy_count,
+            coalesce_contiguous: order9,
+        });
+    }
+    // 4) UpdateResidencyCpu (strictly after CE wait, strictly before vm_insert_page).
+    if copy_count != 0 || zero_count != 0 {
+        plan.push(PlanStep::UpdateResidencyCpu {
+            fallback_from_pool_empty: false,
+        });
+    }
+    // 5) InsertCpuPages: vm_insert_page strictly after CE wait (uvm_va_block.c:8138-8152; I1, I3).
+    if any_insert {
+        plan.push(PlanStep::InsertCpuPages {
+            major_fault: copy_count != 0,
+        });
+    }
+}
+
+/// Convenience wrapper returning a [`MigrationPlan`] (<= 256 B) for `make_resident` to CPU.
+pub fn plan_make_resident_cpu(
+    block: &Block,
+    live: &PageMask,
+    target: &PageMask,
+    state: &BlockResidency,
+    ctx: &CpuMigrateContext,
+    masks: &mut PlanMasks,
+) -> MigrationPlan {
+    let mut plan = MigrationPlan::empty(PlanOutcome::NoOp);
+    plan_make_resident_cpu_into(block, live, target, state, ctx, masks, &mut plan);
+    plan
+}
+
+/// Inputs for [`plan_block_teardown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TeardownContext {
+    /// Whether `UvmCh` is `Ready` (`false` = `UvmCh::Invalid`, quarantining VRAM chunks forever).
+    pub uvm_ch_valid: bool,
+    /// Last completed `UvmCh` semaphore payload observed by the host.
+    pub uvm_ch_progress: u64,
+    /// Invalidate outcome when resolving post-invalidate release/quarantine (`None` plans the full teardown sequence
+    /// assuming `FlushOutcome::Done` at execution time, gated by `uvm_ch_valid`).
+    pub flush: Option<FlushOutcome>,
+}
+
+/// Plans block teardown (`closing` pages leaving a VMA, with `remaining_live` pages still live in the block)
+/// directly into `plan` and `masks`, enforcing invariant I4:
+/// 1. `UnmapCpu` (if closing pages are CPU-mapped)
+/// 2. `RevokeAllGpuTrees` (clear VID + SYS PTEs in every owner tree + downgrade invalidate)
+/// 3. If `remaining_live` is empty:
+///    - `FlushOutcome::Failed`: quarantine VRAM chunk (`R620_TLB_STALE`), NEVER free CPU or VRAM chunks!
+///    - `FlushOutcome::Deferred`: `DeferTeardown` (keep all chunks until a later invalidate is `Done`)
+///    - `FlushOutcome::Done` (or pre-flush plan):
+///      - `WaitUvmChTracker` if `uvm_ch_valid` and `last_ce_payload` not yet passed
+///      - `FreeCpuChunks` if `has_cpu_chunk` and either `uvm_ch_valid` or `last_ce_payload` already passed
+///      - `ReleaseVramChunk` if `uvm_ch_valid`, else `QuarantineVramChunk` (NEVER return to RM `Table` when Invalid!)
+pub fn plan_block_teardown_into(
+    closing: &PageMask,
+    remaining_live: &PageMask,
+    state: &BlockResidency,
+    ctx: &TeardownContext,
+    masks: &mut PlanMasks,
+    plan: &mut MigrationPlan,
+) {
+    masks.clear_in_place();
+    let full_teardown = remaining_live.is_empty();
+    for w in 0..8 {
+        let c = closing.words[w];
+        masks.cpu_unmap.words[w] = c & state.cpu_mapped.words[w];
+        masks.gpu_revoke.words[w] =
+            c & (state.gpu_mapped_vid.words[w] | state.gpu_mapped_sys.words[w]);
+    }
+
+    plan.init_in_place(PlanOutcome::Planned);
+
+    if let Some(region) = masks.cpu_unmap.bounds() {
+        plan.push(PlanStep::UnmapCpu { region });
+    }
+    if let Some(region) = masks.gpu_revoke.bounds() {
+        plan.push(PlanStep::RevokeAllGpuTrees {
+            region,
+            ack_globally: true,
+            sysmembar: true,
+        });
+    }
+
+    if !full_teardown {
+        if plan.is_empty() {
+            plan.init_in_place(PlanOutcome::NoOp);
+        }
+        return;
+    }
+
+    let flush = ctx.flush.unwrap_or(FlushOutcome::Done);
+    match flush {
+        FlushOutcome::Failed => {
+            // R620_TLB_STALE: a GPU TLB may still translate to these chunks -> keep CPU chunks and quarantine VRAM.
+            if let Some(chunk) = state.vram_chunk {
+                plan.push(PlanStep::QuarantineVramChunk { chunk });
+            }
+            if plan.is_empty() {
+                plan.init_in_place(PlanOutcome::NoOp);
+            }
+            return;
+        }
+        FlushOutcome::Deferred => {
+            if state.has_cpu_chunk || state.vram_chunk.is_some() {
+                plan.push(PlanStep::DeferTeardown);
+            } else if plan.is_empty() {
+                plan.init_in_place(PlanOutcome::NoOp);
+            }
+            return;
+        }
+        FlushOutcome::Done => {}
+    }
+
+    let ce_done = ce_payload_reached(ctx.uvm_ch_progress, state.last_ce_payload);
+    if ctx.uvm_ch_valid && !ce_done {
+        plan.push(PlanStep::WaitUvmChTracker {
+            target_payload: state.last_ce_payload,
+        });
+    }
+
+    // Free CPU chunks only when CE is guaranteed not to be DMA-ing into them (I4).
+    if state.has_cpu_chunk && (ctx.uvm_ch_valid || ce_done) {
+        plan.push(PlanStep::FreeCpuChunks);
+    }
+
+    if let Some(chunk) = state.vram_chunk {
+        if ctx.uvm_ch_valid {
+            plan.push(PlanStep::ReleaseVramChunk { chunk });
+        } else {
+            // UvmCh::Invalid: quarantine forever, NEVER return to RM Table (I4).
+            plan.push(PlanStep::QuarantineVramChunk { chunk });
+        }
+    }
+
+    if plan.is_empty() {
+        plan.init_in_place(PlanOutcome::NoOp);
+    }
+}
+
+/// Convenience wrapper returning a [`MigrationPlan`] (<= 256 B) for block teardown.
+pub fn plan_block_teardown(
+    closing: &PageMask,
+    remaining_live: &PageMask,
+    state: &BlockResidency,
+    ctx: &TeardownContext,
+    masks: &mut PlanMasks,
+) -> MigrationPlan {
+    let mut plan = MigrationPlan::empty(PlanOutcome::NoOp);
+    plan_block_teardown_into(closing, remaining_live, state, ctx, masks, &mut plan);
+    plan
+}
+
+/// Plans `UVM_SET_ACCESSED_BY` for a GPU (`uvm_policy.c:439-465`, managed plan S5): maps remotely to the current
+/// residency without migrating or populating pages resident nowhere (`uvm_va_block.c:11086-11088`).
+pub fn plan_set_accessed_by_gpu_into(
+    block: &Block,
+    live: &PageMask,
+    state: &BlockResidency,
+    target_slot: SlotState,
+    can_sys_2m: bool,
+    masks: &mut PlanMasks,
+    plan: &mut MigrationPlan,
+) {
+    masks.clear_in_place();
+    if state.lost_on_session_stop {
+        plan.init_in_place(PlanOutcome::LostOnSessionStop);
+        return;
+    }
+
+    let mut any_vid_resident = false;
+    let mut any_sys_resident = false;
+    let mut any_vid = false;
+    let mut any_sys = false;
+    let mut vid_full = true;
+    let mut sys_full = true;
+    for w in 0..8 {
+        let l = live.words[w];
+        let g = state.gpu_resident.words[w] & l;
+        let c = state.cpu_resident.words[w] & l;
+        let need_vid = g & !state.gpu_mapped_vid.words[w];
+        let need_sys = c & !state.gpu_mapped_sys.words[w];
+        masks.gpu_map_vid.words[w] = g;
+        masks.gpu_map_sys.words[w] = c;
+        if g != 0 {
+            any_vid_resident = true;
+        }
+        if c != 0 {
+            any_sys_resident = true;
+        }
+        if need_vid != 0 {
+            any_vid = true;
+        }
+        if need_sys != 0 {
+            any_sys = true;
+        }
+        if g != u64::MAX {
+            vid_full = false;
+        }
+        if c != u64::MAX {
+            sys_full = false;
+        }
+    }
+
+    let full_window = block.is_full_window() && live.is_full();
+    let want_vid_2m = full_window && vid_full && state.vram_chunk.is_some();
+    let want_sys_2m = full_window && sys_full && can_sys_2m && state.cpu_chunk_order9;
+    let promote_2m = (want_vid_2m || want_sys_2m) && target_slot == SlotState::Table;
+    let slot_unmapped = !matches!(target_slot, SlotState::Pte2M(_));
+    let do_vid = any_vid || (any_vid_resident && (slot_unmapped || promote_2m));
+    let do_sys = any_sys || (any_sys_resident && (slot_unmapped || promote_2m));
+
+    if !do_vid && !do_sys {
+        plan.init_in_place(PlanOutcome::NoOp);
+        return;
+    }
+
+    plan.init_in_place(PlanOutcome::Planned);
+    if promote_2m {
+        plan.push(PlanStep::MergePrepare2M);
+    }
+    if do_vid {
+        plan.push(PlanStep::MapGpuVid {
+            pte_size: if want_vid_2m {
+                PteSize::Pte2M
+            } else {
+                PteSize::Pte4K
+            },
+            kind: PTE_KIND_GENERIC_MEMORY as u8,
+            volatile: false,
+            prot: Protection::ReadWriteAtomic,
+        });
+    }
+    if do_sys {
+        plan.push(PlanStep::MapGpuSysRemote {
+            pte_size: if want_sys_2m {
+                PteSize::Pte2M
+            } else {
+                PteSize::Pte4K
+            },
+            kind: super::mmu_v2::PTE_KIND_PITCH as u8,
+            volatile: true,
+            prot: Protection::ReadWriteAtomic,
+        });
+    }
+    plan.push(PlanStep::InvalidateAndReplay {
+        replay: false,
+        membar: InvalidateMembar::None,
+    });
+}
+
+/// Convenience wrapper returning a [`MigrationPlan`] (<= 256 B) for `SET_ACCESSED_BY(GPU)`.
+pub fn plan_set_accessed_by_gpu(
+    block: &Block,
+    live: &PageMask,
+    state: &BlockResidency,
+    target_slot: SlotState,
+    can_sys_2m: bool,
+    masks: &mut PlanMasks,
+) -> MigrationPlan {
+    let mut plan = MigrationPlan::empty(PlanOutcome::NoOp);
+    plan_set_accessed_by_gpu_into(
+        block,
+        live,
+        state,
+        target_slot,
+        can_sys_2m,
+        masks,
+        &mut plan,
+    );
+    plan
 }

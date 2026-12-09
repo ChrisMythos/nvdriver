@@ -1236,3 +1236,2340 @@ fn fuzz_lazy_blocks_are_zeroed_before_any_mapping() {
         "the fuzz reached reads, writes and populated blocks: {seen:?}"
     );
 }
+
+// ===============================================================================================================
+// Stage S5 (`uvm_managed=3`): mode validation, `UvmPmmPool`, `BlockResidency`, migration/teardown planners,
+// residency selection with CPU fallback, `SET_PREFERRED_LOCATION` / `SET_ACCESSED_BY` / `QUERY_RESIDENCY`,
+// block-level prefetch policy, and multi-seed invariant fuzzing (I1–I7).
+// ===============================================================================================================
+
+use super::gpu_ops::Unavailable;
+use super::ioctl::{self, ClientAbi, MappingAttributes};
+use super::status as uvm_status;
+use super::va_space::{
+    Backend, ChannelInfo, ChannelResource, Environment, GpuProperties, KernelFile, ManagedPolicy,
+    RmUserObject, Vma, CPU_UUID,
+};
+use nv_rs_abi::NvStatus;
+
+#[test]
+fn s5_types_stay_compact_for_kernel_stack_budget() {
+    assert_eq!(core::mem::size_of::<VramChunk>(), 16);
+    assert!(
+        core::mem::size_of::<PlanStep>() <= 24,
+        "PlanStep size {}",
+        core::mem::size_of::<PlanStep>()
+    );
+    assert!(
+        core::mem::size_of::<MigrationPlan>() <= 256,
+        "MigrationPlan size {}",
+        core::mem::size_of::<MigrationPlan>()
+    );
+    assert_eq!(MANAGED_MODE_DEFAULT, 2);
+    assert_eq!(MANAGED_MODE_VRAM, 3);
+    assert_eq!(VRAM_POOL_HIGH_WATER, 64);
+    assert_eq!(VRAM_POOL_LOW_WATER, 16);
+}
+
+#[test]
+fn s5_mode_validation_and_failsafe_downgrades() {
+    for m in 0..=3 {
+        assert!(managed_mode_valid(m), "mode {m}");
+    }
+    for bad in [4, 5, 99, u32::MAX] {
+        assert!(!managed_mode_valid(bad), "mode {bad}");
+    }
+
+    // Legacy managed_mode keeps mode 2 exact and validates mode 3 against faults_mode == 3.
+    assert_eq!(managed_mode(3, 3), (3, None));
+    for f in [0, 1, 2] {
+        assert_eq!(managed_mode(3, f), (1, Some(LazyFallback::FaultsMode(f))));
+    }
+    assert_eq!(lazy_choice(3, [READY, READY]), Ok(true));
+    assert_eq!(
+        lazy_choice(
+            3,
+            [TreeService {
+                channel: false,
+                ..READY
+            }]
+        ),
+        Err(NotReady::Channel)
+    );
+    assert_eq!(lazy_choice(4, [READY]), Ok(false));
+
+    let all_ready = S5Readiness {
+        faults_mode: 3,
+        fault_buffers_ready: true,
+        uvm_ch_ready: true,
+        pool_ready: true,
+    };
+    assert_eq!(resolve_s5_mode(0, all_ready), Some((0, None)));
+    assert_eq!(resolve_s5_mode(1, all_ready), Some((1, None)));
+    assert_eq!(resolve_s5_mode(2, all_ready), Some((2, None)));
+    assert_eq!(resolve_s5_mode(3, all_ready), Some((3, None)));
+    assert_eq!(resolve_s5_mode(4, all_ready), None);
+
+    // Pool unavailable downgrades mode 3 -> 2 (lazy sysmem), while mode 2 stays 2.
+    let no_pool = S5Readiness {
+        pool_ready: false,
+        ..all_ready
+    };
+    assert_eq!(
+        resolve_s5_mode(3, no_pool),
+        Some((2, Some(VramModeFallback::PoolUnavailable)))
+    );
+    assert_eq!(resolve_s5_mode(2, no_pool), Some((2, None)));
+
+    // Missing UvmCh or fault buffers or faults_mode != 3 downgrades both mode 3 and mode 2 -> 1.
+    for param in [2, 3] {
+        assert_eq!(
+            resolve_s5_mode(
+                param,
+                S5Readiness {
+                    uvm_ch_ready: false,
+                    ..all_ready
+                }
+            ),
+            Some((1, Some(VramModeFallback::ChannelUnavailable)))
+        );
+        assert_eq!(
+            resolve_s5_mode(
+                param,
+                S5Readiness {
+                    fault_buffers_ready: false,
+                    ..all_ready
+                }
+            ),
+            Some((1, Some(VramModeFallback::FaultBufferUnavailable)))
+        );
+        assert_eq!(
+            resolve_s5_mode(
+                param,
+                S5Readiness {
+                    faults_mode: 2,
+                    ..all_ready
+                }
+            ),
+            Some((1, Some(VramModeFallback::FaultsMode(2))))
+        );
+    }
+}
+
+#[test]
+fn s5_vram_pool_ring_watermarks_cap_and_quarantine() {
+    // 256 MiB cap -> 128 chunks of 2 MiB; HIGH_WATER = 64, LOW_WATER = 16.
+    let mut pool = UvmPmmPool::new(256);
+    assert_eq!(pool.cap_chunks(), 128);
+    assert!(pool.is_ready());
+    assert!(pool.needs_refill());
+    assert_eq!(pool.refill_budget(), VRAM_POOL_HIGH_WATER);
+    assert!(pool.try_arm_refill());
+    assert!(!pool.try_arm_refill(), "deduplicates concurrent kicks");
+
+    // Fill to HIGH_WATER = 64.
+    for i in 0..VRAM_POOL_HIGH_WATER as u32 {
+        assert_eq!(
+            pool.push_refilled(VramChunk::new(0, i + 1, u64::from(i + 1) * VA_BLOCK_SIZE)),
+            Ok(())
+        );
+    }
+    pool.finish_refill();
+    assert_eq!(pool.free_count(), 64);
+    assert!(!pool.needs_refill());
+    assert_eq!(pool.refill_budget(), 0);
+    assert_eq!(
+        pool.push_refilled(VramChunk::new(0, 999, 0x1_0000_0000)),
+        Err(PoolPushError::Full)
+    );
+
+    // Pop 48 chunks -> 16 remain (at LOW_WATER: no refill yet); 49th pop -> 15 (< LOW_WATER -> needs_refill).
+    let mut popped = Vec::new();
+    for i in 0..48u32 {
+        let c = pool.pop_chunk().unwrap();
+        assert_eq!(c.slab_id, i + 1, "FIFO order");
+        popped.push(c);
+    }
+    assert_eq!(pool.free_count(), 16);
+    assert!(!pool.needs_refill());
+    let c49 = pool.pop_chunk().unwrap();
+    assert_eq!(c49.slab_id, 49);
+    popped.push(c49);
+    assert_eq!(pool.free_count(), 15);
+    assert!(pool.needs_refill());
+    assert_eq!(pool.refill_budget(), 64 - 15);
+
+    // Push 49 more chunks -> tests ring wrap-around past slot 64.
+    for i in 0..49u32 {
+        let id = 100 + i;
+        assert_eq!(
+            pool.push_refilled(VramChunk::new(0, id, u64::from(id) * VA_BLOCK_SIZE)),
+            Ok(())
+        );
+    }
+    assert_eq!(pool.free_count(), 64);
+    assert_eq!(pool.in_use_count(), 49);
+    assert_eq!(pool.total_held(), 113);
+
+    // Release paths while healthy: Deferred keeps in_use, Done releases to RM, Failed quarantines forever.
+    assert_eq!(
+        pool.release_in_use_chunk(popped[0], FlushOutcome::Deferred),
+        ChunkReleaseAction::DeferUntilFlush
+    );
+    assert_eq!(pool.in_use_count(), 49);
+    assert_eq!(
+        pool.release_in_use_chunk(popped[0], FlushOutcome::Done),
+        ChunkReleaseAction::ReleaseToRm(popped[0])
+    );
+    assert_eq!(pool.in_use_count(), 48);
+    assert_eq!(
+        pool.release_in_use_chunk(popped[1], FlushOutcome::Failed),
+        ChunkReleaseAction::QuarantineForever
+    );
+    assert_eq!(pool.in_use_count(), 47);
+    assert_eq!(pool.quarantined_count(), 1);
+
+    // UvmCh::Invalid: quarantine_all_on_invalid moves all 64 free chunks to quarantine and NEVER returns any
+    // chunk to RM Table again (neither via release_in_use_chunk nor via drain_for_session_stop).
+    let newly_q = pool.quarantine_all_on_invalid();
+    assert_eq!(newly_q, 64);
+    assert!(pool.is_invalid());
+    assert!(!pool.is_ready());
+    assert_eq!(pool.free_count(), 0);
+    assert_eq!(pool.quarantined_count(), 65);
+    assert_eq!(pool.pop_chunk(), None);
+    assert!(!pool.needs_refill());
+    assert_eq!(pool.refill_budget(), 0);
+    assert_eq!(
+        pool.push_refilled(VramChunk::new(0, 777, 0x2_0000_0000)),
+        Err(PoolPushError::Invalid)
+    );
+    assert_eq!(
+        pool.release_in_use_chunk(popped[2], FlushOutcome::Done),
+        ChunkReleaseAction::QuarantineForever
+    );
+    let mut released_on_stop = 0u32;
+    let stats = pool.drain_for_session_stop(|_| released_on_stop += 1);
+    assert_eq!(released_on_stop, 0);
+    assert_eq!(stats.released, 0);
+    assert_eq!(stats.quarantined, 66);
+    assert_eq!(stats.in_use_abandoned, 46);
+
+    // Fresh session via init_in_place with a small cap (16 MiB = 8 chunks < LOW_WATER) and healthy drain.
+    pool.init_in_place(16);
+    assert_eq!(pool.cap_chunks(), 8);
+    assert_eq!(pool.refill_budget(), 8);
+    for i in 0..8u32 {
+        assert_eq!(
+            pool.push_refilled(VramChunk::new(0, i + 1, u64::from(i + 1) * VA_BLOCK_SIZE)),
+            Ok(())
+        );
+    }
+    assert!(!pool.needs_refill(), "cap reached: must not spin refilling");
+    assert_eq!(
+        pool.push_refilled(VramChunk::new(0, 9, 9 * VA_BLOCK_SIZE)),
+        Err(PoolPushError::CapExceeded)
+    );
+    let mut drained = Vec::new();
+    let stats = pool.drain_for_session_stop(|c| drained.push(c.slab_id));
+    assert_eq!(stats.released, 8);
+    assert_eq!(drained, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(
+        pool.is_invalid(),
+        "drained pool stays closed until init_in_place"
+    );
+}
+
+#[test]
+fn s5_vid_pte_matches_turing_ada_encoding() {
+    // uvm_turing_mmu.c:241-314: VALID=1, APERTURE=VID(0), VOL=0 (cached), RO=0, ATOMIC_DISABLE=0, KIND=0x06.
+    let pte = make_vid_pte(0x1_2000_0000, Protection::ReadWriteAtomic);
+    assert_eq!(pte & mmu_v2::PTE_VALID_TRUE, mmu_v2::PTE_VALID_TRUE);
+    assert_eq!(pte & (3 << 1), mmu_v2::PTE_APERTURE_VIDEO_MEMORY);
+    assert_eq!(pte & mmu_v2::PTE_VOL_TRUE, 0, "VRAM is cached (VOL=0)");
+    assert_eq!(pte & mmu_v2::PTE_READ_ONLY_TRUE, 0);
+    assert_eq!(pte & mmu_v2::PTE_ATOMIC_DISABLE_TRUE, 0);
+    assert_eq!(pte >> 56, PTE_KIND_GENERIC_MEMORY);
+    assert_eq!(pte, 0x0600_0000_1200_0001);
+}
+
+#[test]
+fn s5_plan_make_resident_gpu_obeys_exact_7_step_order_and_2m_merge() {
+    let g = geometry(0x7f00_0000_0000, 2 * MIB);
+    let blk = g.block(0).unwrap();
+    let live = blk.window_mask();
+
+    // Half CPU-resident (and CPU-mapped + GPU-remote-SYS-mapped), half resident nowhere, PDE0 holds 4K Table.
+    let mut state = BlockResidency::empty();
+    let first_half = PageMask::of_region(BlockRegion::new(0, 256));
+    state.has_cpu_chunk = true;
+    state.cpu_chunk_order9 = true;
+    state.cpu_resident = first_half;
+    state.cpu_mapped = first_half;
+    state.gpu_mapped_sys = first_half;
+    assert_eq!(state.check_invariants(), Ok(()));
+
+    let ctx = GpuMigrateContext {
+        uvm_ch_valid: true,
+        pool_has_chunk: true,
+        target_slot: SlotState::Table,
+        is_fault_service: true,
+        can_sys_2m: true,
+    };
+    let mut masks = PlanMasks::empty();
+    let plan = plan_make_resident_gpu(&blk, &live, &live, &state, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(
+        plan.steps(),
+        &[
+            PlanStep::UnmapCpu {
+                region: BlockRegion::new(0, 256)
+            },
+            PlanStep::RevokeGpuRemote {
+                region: BlockRegion::new(0, 256),
+                ack_globally: true,
+                sysmembar: true,
+            },
+            PlanStep::EnsureVramChunk {
+                partial_edge: false
+            },
+            PlanStep::CePopulateAndWait {
+                zero_count: 256,
+                copy_count: 256,
+                coalesce_contiguous: true,
+            },
+            PlanStep::UpdateResidencyGpu,
+            PlanStep::MergePrepare2M,
+            PlanStep::MapGpuVid {
+                pte_size: PteSize::Pte2M,
+                kind: 0x06,
+                volatile: false,
+                prot: Protection::ReadWriteAtomic,
+            },
+            PlanStep::InvalidateAndReplay {
+                replay: true,
+                membar: InvalidateMembar::None,
+            },
+        ]
+    );
+    assert_eq!(masks.cpu_unmap, first_half);
+    assert_eq!(masks.gpu_revoke, first_half);
+    assert_eq!(masks.copy_pages, first_half);
+    assert_eq!(masks.zero_pages, live.and_not(&first_half));
+    assert_eq!(masks.gpu_map_vid, live);
+
+    // Partial edge block takes a 2 MiB root chunk (partial_edge=true) and maps ONLY covered pages with 4K VID PTEs.
+    let edge_g = geometry(0x7f00_0010_0000, MIB);
+    let edge_blk = edge_g.block(0).unwrap();
+    let edge_live = edge_blk.window_mask();
+    let edge_state = BlockResidency::empty();
+    let edge_ctx = GpuMigrateContext {
+        target_slot: SlotState::Empty,
+        ..ctx
+    };
+    let edge_plan = plan_make_resident_gpu(
+        &edge_blk,
+        &edge_live,
+        &edge_live,
+        &edge_state,
+        &edge_ctx,
+        &mut masks,
+    );
+    assert_eq!(edge_plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(
+        edge_plan.steps(),
+        &[
+            PlanStep::EnsureVramChunk { partial_edge: true },
+            PlanStep::CePopulateAndWait {
+                zero_count: 256,
+                copy_count: 0,
+                coalesce_contiguous: false,
+            },
+            PlanStep::UpdateResidencyGpu,
+            PlanStep::MapGpuVid {
+                pte_size: PteSize::Pte4K,
+                kind: 0x06,
+                volatile: false,
+                prot: Protection::ReadWriteAtomic,
+            },
+            PlanStep::InvalidateAndReplay {
+                replay: true,
+                membar: InvalidateMembar::None,
+            },
+        ]
+    );
+    assert_eq!(masks.gpu_map_vid, edge_live);
+}
+
+#[test]
+fn s5_pool_empty_falls_back_to_sysmem_remote_map_and_refill_kick() {
+    let g = geometry(0x7f00_0000_0000, 2 * MIB);
+    let blk = g.block(0).unwrap();
+    let live = blk.window_mask();
+    let state = BlockResidency::empty();
+    let ctx = GpuMigrateContext {
+        uvm_ch_valid: true,
+        pool_has_chunk: false,
+        target_slot: SlotState::Empty,
+        is_fault_service: true,
+        can_sys_2m: true,
+    };
+    let mut masks = PlanMasks::empty();
+    let plan = plan_make_resident_gpu(&blk, &live, &live, &state, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::PoolEmptySysmemFallback);
+    assert_eq!(
+        plan.steps(),
+        &[
+            PlanStep::KickVramPoolRefill,
+            PlanStep::EnsureCpuChunk {
+                allocate: true,
+                zero_nowhere: true,
+                account: false,
+                order9: true,
+            },
+            PlanStep::UpdateResidencyCpu {
+                fallback_from_pool_empty: true,
+            },
+            PlanStep::MapGpuSysRemote {
+                pte_size: PteSize::Pte2M,
+                kind: 0x00,
+                volatile: true,
+                prot: Protection::ReadWriteAtomic,
+            },
+            PlanStep::InvalidateAndReplay {
+                replay: true,
+                membar: InvalidateMembar::None,
+            },
+        ]
+    );
+    assert_eq!(masks.zero_pages, live);
+    assert_eq!(masks.gpu_map_sys, live);
+
+    // A block that ALREADY owns a vram_chunk does NOT hit the pool-empty fallback.
+    let mut owned = BlockResidency::empty();
+    owned.vram_chunk = Some(VramChunk::new(0, 7, 0x2000_0000));
+    let plan2 = plan_make_resident_gpu(&blk, &live, &live, &owned, &ctx, &mut masks);
+    assert_eq!(plan2.outcome(), PlanOutcome::Planned);
+    assert!(!plan2.steps().contains(&PlanStep::KickVramPoolRefill));
+}
+
+#[test]
+fn s5_plan_make_resident_cpu_skips_zero_when_copied_and_sigbuses_on_invalid_or_lost() {
+    let g = geometry(0x7f00_0000_0000, 2 * MIB);
+    let blk = g.block(0).unwrap();
+    let live = blk.window_mask();
+
+    // Full block in VRAM, no CPU chunk yet: skip CPU zeroing because all 512 pages are copied from VRAM.
+    let mut state = BlockResidency::empty();
+    state.vram_chunk = Some(VramChunk::new(0, 1, 0x1000_0000));
+    state.gpu_resident = live;
+    state.gpu_mapped_vid = live;
+    let ctx = CpuMigrateContext {
+        uvm_ch_valid: true,
+        map_cpu: true,
+        account: true,
+    };
+    let mut masks = PlanMasks::empty();
+    let plan = plan_make_resident_cpu(&blk, &live, &live, &state, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(
+        plan.steps(),
+        &[
+            PlanStep::RevokeGpuVid {
+                region: BlockRegion::new(0, PAGES_PER_BLOCK),
+                ack_globally: true,
+                sysmembar: true,
+            },
+            PlanStep::EnsureCpuChunk {
+                allocate: true,
+                zero_nowhere: false,
+                account: true,
+                order9: true,
+            },
+            PlanStep::CeCopyToCpuAndWait {
+                copy_count: 512,
+                coalesce_contiguous: true,
+            },
+            PlanStep::UpdateResidencyCpu {
+                fallback_from_pool_empty: false,
+            },
+            PlanStep::InsertCpuPages { major_fault: true },
+        ]
+    );
+    assert!(masks.zero_pages.is_empty());
+    assert_eq!(masks.copy_pages, live);
+    assert_eq!(masks.cpu_insert, live);
+
+    // UvmCh::Invalid on VRAM-resident block -> SIGBUS (never BAR1 copy-back!).
+    let invalid_ctx = CpuMigrateContext {
+        uvm_ch_valid: false,
+        ..ctx
+    };
+    let sigbus_plan = plan_make_resident_cpu(&blk, &live, &live, &state, &invalid_ctx, &mut masks);
+    assert_eq!(sigbus_plan.outcome(), PlanOutcome::Sigbus);
+    assert!(sigbus_plan.is_empty());
+
+    // Lost on session stop (r620_unpublish) -> SIGBUS even if channel is healthy again,
+    // and check_invariants() + page_residency() remain consistent after mark_lost_on_session_stop().
+    let mut lost_state = state.clone();
+    lost_state.mark_lost_on_session_stop();
+    assert!(lost_state.lost_on_session_stop);
+    assert_eq!(lost_state.check_invariants(), Ok(()));
+    assert_eq!(lost_state.page_residency(0, 0, 2), None);
+    let lost_plan = plan_make_resident_cpu(&blk, &live, &live, &lost_state, &ctx, &mut masks);
+    assert_eq!(lost_plan.outcome(), PlanOutcome::Sigbus);
+    assert!(lost_plan.is_empty());
+
+    // Already CPU-resident with remote GPU SYS mapping: CPU fault does NOT revoke GPU SYS PTEs.
+    let mut cpu_state = BlockResidency::empty();
+    cpu_state.has_cpu_chunk = true;
+    cpu_state.cpu_chunk_order9 = true;
+    cpu_state.cpu_resident = live;
+    cpu_state.gpu_mapped_sys = live;
+    let cpu_plan = plan_make_resident_cpu(&blk, &live, &live, &cpu_state, &invalid_ctx, &mut masks);
+    assert_eq!(cpu_plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(
+        cpu_plan.steps(),
+        &[PlanStep::InsertCpuPages { major_fault: false }]
+    );
+}
+
+#[test]
+fn s5_plan_block_teardown_enforces_i4_tracker_flush_and_quarantine() {
+    let live = full();
+    let chunk = VramChunk::new(0, 42, 0x4000_0000);
+    let mut state = BlockResidency::empty();
+    state.vram_chunk = Some(chunk);
+    state.has_cpu_chunk = true;
+    state.gpu_resident = live;
+    state.gpu_mapped_vid = live;
+    state.last_ce_payload = 100;
+
+    let mut masks = PlanMasks::empty();
+
+    // 1. Healthy + Done + CE in flight (progress 99 < 100): revoke -> wait tracker -> free CPU -> release VRAM.
+    let p = plan_block_teardown(
+        &live,
+        &PageMask::empty(),
+        &state,
+        &TeardownContext {
+            uvm_ch_valid: true,
+            uvm_ch_progress: 99,
+            flush: Some(FlushOutcome::Done),
+        },
+        &mut masks,
+    );
+    assert_eq!(
+        p.steps(),
+        &[
+            PlanStep::RevokeAllGpuTrees {
+                region: BlockRegion::new(0, PAGES_PER_BLOCK),
+                ack_globally: true,
+                sysmembar: true,
+            },
+            PlanStep::WaitUvmChTracker {
+                target_payload: 100
+            },
+            PlanStep::FreeCpuChunks,
+            PlanStep::ReleaseVramChunk { chunk },
+        ]
+    );
+
+    // 2. Failed invalidate (R620_TLB_STALE): NEVER free CPU, NEVER release VRAM -> quarantine!
+    let p_fail = plan_block_teardown(
+        &live,
+        &PageMask::empty(),
+        &state,
+        &TeardownContext {
+            uvm_ch_valid: true,
+            uvm_ch_progress: 200,
+            flush: Some(FlushOutcome::Failed),
+        },
+        &mut masks,
+    );
+    assert!(!p_fail.steps().contains(&PlanStep::FreeCpuChunks));
+    assert!(!p_fail
+        .steps()
+        .contains(&PlanStep::ReleaseVramChunk { chunk }));
+    assert!(p_fail
+        .steps()
+        .contains(&PlanStep::QuarantineVramChunk { chunk }));
+
+    // 3. Deferred invalidate: DeferTeardown, nothing freed yet.
+    let p_def = plan_block_teardown(
+        &live,
+        &PageMask::empty(),
+        &state,
+        &TeardownContext {
+            uvm_ch_valid: true,
+            uvm_ch_progress: 200,
+            flush: Some(FlushOutcome::Deferred),
+        },
+        &mut masks,
+    );
+    assert!(p_def.steps().contains(&PlanStep::DeferTeardown));
+    assert!(!p_def.steps().contains(&PlanStep::FreeCpuChunks));
+    assert!(!p_def
+        .steps()
+        .contains(&PlanStep::ReleaseVramChunk { chunk }));
+
+    // 4. UvmCh::Invalid: VRAM chunk quarantined forever; CPU chunk NOT freed while CE payload unreached.
+    let p_inv_inflight = plan_block_teardown(
+        &live,
+        &PageMask::empty(),
+        &state,
+        &TeardownContext {
+            uvm_ch_valid: false,
+            uvm_ch_progress: 99,
+            flush: Some(FlushOutcome::Done),
+        },
+        &mut masks,
+    );
+    assert!(!p_inv_inflight.steps().contains(&PlanStep::FreeCpuChunks));
+    assert!(!p_inv_inflight
+        .steps()
+        .contains(&PlanStep::ReleaseVramChunk { chunk }));
+    assert!(p_inv_inflight
+        .steps()
+        .contains(&PlanStep::QuarantineVramChunk { chunk }));
+
+    // 5. Partial close (remaining_live non-empty): ONLY unmaps closing pages, frees NOTHING.
+    let half = PageMask::of_region(BlockRegion::new(0, 256));
+    let other_half = live.and_not(&half);
+    let p_partial = plan_block_teardown(
+        &half,
+        &other_half,
+        &state,
+        &TeardownContext {
+            uvm_ch_valid: true,
+            uvm_ch_progress: 200,
+            flush: Some(FlushOutcome::Done),
+        },
+        &mut masks,
+    );
+    assert_eq!(
+        p_partial.steps(),
+        &[PlanStep::RevokeAllGpuTrees {
+            region: BlockRegion::new(0, 256),
+            ack_globally: true,
+            sysmembar: true,
+        }]
+    );
+}
+
+#[test]
+fn s5_residency_policy_cpu_fallback_and_set_accessed_by() {
+    let mut pol = ManagedPolicy::default_policy();
+    let mut state = BlockResidency::empty();
+    state.has_cpu_chunk = true;
+    state.cpu_chunk_order9 = true;
+    state.cpu_resident = full();
+
+    // Default policy on GPU fault with VRAM available -> migrates to GPU0.
+    let r = select_block_page_residency(
+        &pol,
+        &state,
+        0,
+        GPU0,
+        access_bit(AccessType::Write),
+        ServiceOperation::ReplayableFaults,
+        0,
+        true,
+        0,
+    );
+    assert_eq!(r.processor, GPU0);
+
+    // CPU fallback (uvm_va_block.c:11515-11519): GPU has no memory -> falls back to CPU!
+    pol.read_duplication = ReadDuplicationPolicy::Enabled;
+    let r_fb = select_block_page_residency(
+        &pol,
+        &state,
+        0,
+        GPU0,
+        access_bit(AccessType::Read),
+        ServiceOperation::ReplayableFaults,
+        0,
+        false,
+        2,
+    );
+    assert_eq!(r_fb.processor, CPU);
+    assert!(!r_fb.read_duplicate);
+
+    // SET_PREFERRED_LOCATION(CPU): GPU fault stays on CPU (remote mapping).
+    pol.read_duplication = ReadDuplicationPolicy::Unset;
+    pol.preferred_location = Some(CPU);
+    let r_pref_cpu = select_block_page_residency(
+        &pol,
+        &state,
+        0,
+        GPU0,
+        access_bit(AccessType::Write),
+        ServiceOperation::ReplayableFaults,
+        0,
+        true,
+        0,
+    );
+    assert_eq!(r_pref_cpu.processor, CPU);
+
+    // SET_ACCESSED_BY(GPU0) on CPU-resident page keeps CPU residency on GPU fault.
+    pol.preferred_location = None;
+    pol.set_accessed_by(GPU0, true);
+    let r_acc = select_block_page_residency(
+        &pol,
+        &state,
+        0,
+        GPU0,
+        access_bit(AccessType::Write),
+        ServiceOperation::ReplayableFaults,
+        0,
+        true,
+        0,
+    );
+    assert_eq!(r_acc.processor, CPU);
+
+    // CPU fault on GPU-resident page ALWAYS picks CPU even with preferred_location=GPU0 (PCIe, I1).
+    let mut vram_state = BlockResidency::empty();
+    vram_state.vram_chunk = Some(VramChunk::new(0, 1, 0x1000_0000));
+    vram_state.gpu_resident = full();
+    pol.preferred_location = Some(GPU0);
+    let r_cpu = select_block_page_residency(
+        &pol,
+        &vram_state,
+        0,
+        CPU,
+        access_bit(AccessType::Read),
+        ServiceOperation::ReplayableFaults,
+        0,
+        true,
+        1,
+    );
+    assert_eq!(r_cpu.processor, CPU);
+    assert_eq!(r_cpu.dest_nid, 1);
+
+    // plan_set_accessed_by_gpu maps remotely to current residency and populates nothing on Nowhere blocks.
+    let g = geometry(0x7f00_0000_0000, 2 * MIB);
+    let blk = g.block(0).unwrap();
+    let live = blk.window_mask();
+    let mut masks = PlanMasks::empty();
+    let empty_plan = plan_set_accessed_by_gpu(
+        &blk,
+        &live,
+        &BlockResidency::empty(),
+        SlotState::Empty,
+        true,
+        &mut masks,
+    );
+    assert_eq!(empty_plan.outcome(), PlanOutcome::NoOp);
+    assert!(empty_plan.is_empty());
+
+    let sys_plan =
+        plan_set_accessed_by_gpu(&blk, &live, &state, SlotState::Empty, true, &mut masks);
+    assert_eq!(
+        sys_plan.steps(),
+        &[
+            PlanStep::MapGpuSysRemote {
+                pte_size: PteSize::Pte2M,
+                kind: 0x00,
+                volatile: true,
+                prot: Protection::ReadWriteAtomic,
+            },
+            PlanStep::InvalidateAndReplay {
+                replay: false,
+                membar: InvalidateMembar::None,
+            },
+        ]
+    );
+    let vid_plan =
+        plan_set_accessed_by_gpu(&blk, &live, &vram_state, SlotState::Empty, true, &mut masks);
+    assert_eq!(
+        vid_plan.steps(),
+        &[
+            PlanStep::MapGpuVid {
+                pte_size: PteSize::Pte2M,
+                kind: 0x06,
+                volatile: false,
+                prot: Protection::ReadWriteAtomic,
+            },
+            PlanStep::InvalidateAndReplay {
+                replay: false,
+                membar: InvalidateMembar::None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn s5_block_prefetch_policy_64k_growth_preferred_and_min_faults() {
+    let g = geometry(0x7f00_0000_0000, 2 * MIB);
+    let blk = g.block(0).unwrap();
+    let cfg = PrefetchConfig::DEFAULT;
+    assert_eq!(cfg.threshold, 51);
+    assert_eq!(cfg.min_faults, 1);
+    assert_eq!(
+        PrefetchConfig::validated(true, 101, 0),
+        PrefetchConfig::DEFAULT
+    );
+
+    // 1. Single page fault in a 2 MiB block grows to the 64 KiB big page (16 pages -> 15 prefetched).
+    let state = BlockResidency::empty();
+    let pol = ManagedPolicy::default_policy();
+    let mut info = BlockPrefetchInfo::default();
+    let mut faulted = PageMask::empty();
+    faulted.set(5);
+    let mut out = PageMask::empty();
+    let res = prefetch_get_hint_va_block(
+        &cfg, &blk, &pol, &state, &mut info, GPU0, &faulted, None, &mut out,
+    );
+    assert_eq!(res, Some(GPU0));
+    assert_eq!(out.weight(), 15);
+    assert!(!out.test(5), "faulted page excluded from prefetch mask");
+    assert!(out.test(0) && out.test(15) && !out.test(16));
+
+    // 2. First-touch preferred location fast path populates the whole 2 MiB block (511 prefetched).
+    let mut pref_pol = ManagedPolicy::default_policy();
+    pref_pol.preferred_location = Some(GPU0);
+    let mut info2 = BlockPrefetchInfo::default();
+    let res2 = prefetch_get_hint_va_block(
+        &cfg, &blk, &pref_pol, &state, &mut info2, GPU0, &faulted, None, &mut out,
+    );
+    assert_eq!(res2, Some(GPU0));
+    assert_eq!(out.weight(), 511);
+
+    // 3. Preferred location mismatch suppresses prefetching out of preferred location.
+    let mut cpu_res_state = BlockResidency::empty();
+    cpu_res_state.has_cpu_chunk = true;
+    cpu_res_state.cpu_resident = full();
+    let mut pref_cpu = ManagedPolicy::default_policy();
+    pref_cpu.preferred_location = Some(CPU);
+    let mut info3 = BlockPrefetchInfo::default();
+    assert_eq!(
+        prefetch_get_hint_va_block(
+            &cfg,
+            &blk,
+            &pref_cpu,
+            &cpu_res_state,
+            &mut info3,
+            GPU0,
+            &faulted,
+            None,
+            &mut out
+        ),
+        None
+    );
+
+    // 4. min_faults = 2 suppresses first single-page fault, fires on second, and resets on processor switch.
+    let cfg2 = PrefetchConfig::validated(true, 51, 2);
+    let mut info4 = BlockPrefetchInfo::default();
+    assert_eq!(
+        prefetch_get_hint_va_block(
+            &cfg2, &blk, &pol, &state, &mut info4, GPU0, &faulted, None, &mut out
+        ),
+        None
+    );
+    assert_eq!(info4.fault_migrations_to_last_proc, 1);
+    let mut f2 = PageMask::empty();
+    f2.set(20);
+    assert_eq!(
+        prefetch_get_hint_va_block(
+            &cfg2, &blk, &pol, &state, &mut info4, GPU0, &f2, None, &mut out
+        ),
+        Some(GPU0)
+    );
+    // Switch to CPU resets counter to 0 before adding 1 -> gated again.
+    assert_eq!(
+        prefetch_get_hint_va_block(&cfg2, &blk, &pol, &state, &mut info4, CPU, &f2, None, &mut out),
+        None
+    );
+    assert_eq!(info4.fault_migrations_to_last_proc, 1);
+
+    // 5. Dense faults crossing 51% threshold grow to the entire 2 MiB block.
+    let mut dense = PageMask::empty();
+    for bp in 0..17 {
+        dense.set(bp * PAGES_PER_BIG_PAGE);
+    }
+    let mut info5 = BlockPrefetchInfo::default();
+    assert_eq!(
+        prefetch_get_hint_va_block(
+            &cfg, &blk, &pol, &state, &mut info5, GPU0, &dense, None, &mut out
+        ),
+        Some(GPU0)
+    );
+    assert_eq!(out.weight() + dense.weight(), PAGES_PER_BLOCK as u32);
+
+    // 6. CPU prefetch excludes pages already CPU-resident AND CPU-mapped.
+    let mut cpu_map_state = BlockResidency::empty();
+    cpu_map_state.has_cpu_chunk = true;
+    cpu_map_state.cpu_resident = PageMask::of_region(BlockRegion::new(0, 16));
+    cpu_map_state.cpu_mapped = PageMask::of_region(BlockRegion::new(0, 8));
+    let mut f_cpu = PageMask::empty();
+    f_cpu.set(9);
+    let mut info6 = BlockPrefetchInfo::default();
+    assert_eq!(
+        prefetch_get_hint_va_block(
+            &cfg,
+            &blk,
+            &pol,
+            &cpu_map_state,
+            &mut info6,
+            CPU,
+            &f_cpu,
+            None,
+            &mut out
+        ),
+        Some(CPU)
+    );
+    for p in 0..8 {
+        assert!(!out.test(p), "already CPU-mapped page {p} excluded");
+    }
+    assert!(out.test(8) && !out.test(9) && out.test(15));
+
+    // 7. Partial edge block unaligned to 64 KiB (starts at +5 pages = 0x5000, ends at +64 pages = 0x40000):
+    // full 64 KiB big pages [16, 32), [32, 48), [48, 64) align to true 64 KiB VA boundaries via bitmap_tree.offset=5!
+    let unaligned_g = geometry(0x7f00_0000_5000, 59 * PAGE_SIZE);
+    let unaligned_blk = unaligned_g.block(0).unwrap();
+    assert_eq!(unaligned_blk.window_page(0), 5);
+    assert_eq!(
+        big_page_region_subset(&unaligned_blk, unaligned_blk.region()),
+        BlockRegion::new(11, 59)
+    );
+    let mut f_big = PageMask::empty();
+    f_big.set(20); // window page 20 (inside 64 KiB-aligned big page [16, 32))
+    let mut info7 = BlockPrefetchInfo::default();
+    assert_eq!(
+        prefetch_get_hint_va_block(
+            &cfg,
+            &unaligned_blk,
+            &pol,
+            &state,
+            &mut info7,
+            GPU0,
+            &f_big,
+            None,
+            &mut out
+        ),
+        Some(GPU0)
+    );
+    assert_eq!(
+        out.weight(),
+        15,
+        "64 KiB big page [16, 32) minus faulted page 20"
+    );
+    for p in 16..32 {
+        assert_eq!(out.test(p), p != 20, "window page {p}");
+    }
+    assert!(!out.test(15) && !out.test(32));
+    // And a fault in the unaligned prefix [5, 16) follows stock's compute_prefetch_region clamp
+    // (uvm_perf_prefetch.c:124-127: first < offset clamps to offset=5 -> block [5, 11) -> window [10, 16)).
+    let mut f_prefix = PageMask::empty();
+    f_prefix.set(7);
+    let mut info7b = BlockPrefetchInfo::default();
+    assert_eq!(
+        prefetch_get_hint_va_block(
+            &cfg,
+            &unaligned_blk,
+            &pol,
+            &state,
+            &mut info7b,
+            GPU0,
+            &f_prefix,
+            None,
+            &mut out
+        ),
+        Some(GPU0)
+    );
+    assert_eq!(out.weight(), 6);
+    for p in 10..16 {
+        assert!(out.test(p), "window page {p}");
+    }
+
+    // 8. Wrapping CE payload tracker arithmetic near u64::MAX.
+    assert!(ce_payload_reached(0, 0));
+    assert!(ce_payload_reached(10, 10));
+    assert!(ce_payload_reached(11, 10));
+    assert!(!ce_payload_reached(9, 10));
+    assert!(ce_payload_reached(0, u64::MAX));
+    assert!(!ce_payload_reached(u64::MAX - 1, u64::MAX));
+}
+
+/// Minimal `va_space::Backend` stub for testing S5 `UVM_QUERY_RESIDENCY` GPU residency & policy accessors.
+struct S5VaBackend {
+    gpus: Vec<GpuProperties>,
+    /// Per-page residency map: `(start, end_inclusive, (ProcessorId, numa_node))`.
+    pages: Vec<(u64, u64, ProcessorId, i32)>,
+}
+
+impl Backend for S5VaBackend {
+    fn retain_gpu(
+        &mut self,
+        uuid: &[u8; 16],
+        _rm: &RmUserObject,
+    ) -> Result<Result<GpuProperties, NvStatus>, Unavailable> {
+        if let Some(g) = self.gpus.iter().find(|g| &g.uuid == uuid) {
+            Ok(Ok(*g))
+        } else {
+            Ok(Err(uvm_status::INVALID_DEVICE))
+        }
+    }
+    fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
+        Ok(())
+    }
+    fn create_gpu_va_space(
+        &mut self,
+        gpu: u8,
+        _rm: &RmUserObject,
+    ) -> Result<Result<u64, NvStatus>, Unavailable> {
+        Ok(Ok(u64::from(gpu) + 1))
+    }
+    fn destroy_gpu_va_space(&mut self, _token: u64) -> Result<(), Unavailable> {
+        Ok(())
+    }
+    fn set_page_directory(&mut self, _token: u64) -> Result<NvStatus, Unavailable> {
+        Ok(uvm_status::OK)
+    }
+    fn map_external(
+        &mut self,
+        _: u64,
+        _: &RmUserObject,
+        _: u64,
+        _: u64,
+        _: u64,
+        _: &MappingAttributes,
+    ) -> Result<Result<u32, NvStatus>, Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn unmap_external(&mut self, _: u64, _: u64, _: u64) -> Result<(), Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn retain_external(&mut self, _: u32) -> Result<(), Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn release_external(&mut self, _: u32) -> Result<(), Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn retain_channel(
+        &mut self,
+        _: u64,
+        _: &RmUserObject,
+    ) -> Result<Result<ChannelInfo, NvStatus>, Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn map_channel_resource(
+        &mut self,
+        _: u64,
+        _: &ChannelResource,
+        _: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn unmap_channel_resource(&mut self, _: u64, _: u64, _: u64) -> Result<(), Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn bind_channel(&mut self, _: u64, _: &[(u32, u64)]) -> Result<NvStatus, Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn stop_channel(&mut self, _: u64) -> Result<(), Unavailable> {
+        Ok(())
+    }
+    fn release_channel(&mut self, _: u64) -> Result<(), Unavailable> {
+        Ok(())
+    }
+    fn semaphore_pool_alloc(&mut self, _: u64, _: u64) -> Result<NvStatus, Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn semaphore_pool_map_kernel(&mut self, _: u64, _: u8) -> Result<NvStatus, Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn semaphore_pool_map_user(
+        &mut self,
+        _: u64,
+        _: u64,
+        _: Protection,
+        _: bool,
+    ) -> Result<NvStatus, Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn semaphore_pool_unmap_user(&mut self, _: u64, _: u64) -> Result<(), Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn semaphore_pool_map_cpu(&mut self, _: u64) -> Result<NvStatus, Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn semaphore_pool_free(&mut self, _: u64) -> Result<(), Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn map_sked_reflected(&mut self, _: u64, _: u64, _: u64) -> Result<NvStatus, Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn unmap_sked_reflected(&mut self, _: u64, _: u64, _: u64) -> Result<(), Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn semaphore_pool_release(&mut self, _: u64, _: u32) -> Result<NvStatus, Unavailable> {
+        Ok(uvm_status::OK)
+    }
+    fn residency_samples(&mut self, _: u64, _: u64, _: u64) -> Result<NvStatus, Unavailable> {
+        Ok(uvm_status::OK)
+    }
+    fn residency_sample(&mut self, _: u64) -> Result<(u64, i32), Unavailable> {
+        Err(Unavailable("unused"))
+    }
+    fn numa_node_count(&mut self) -> u32 {
+        4
+    }
+    fn managed_page_cpu_node(&mut self, _address: u64) -> Result<Option<i32>, Unavailable> {
+        Ok(None)
+    }
+    fn managed_page_residency(
+        &mut self,
+        address: u64,
+    ) -> Result<Option<(ProcessorId, i32)>, Unavailable> {
+        Ok(self
+            .pages
+            .iter()
+            .find(|(s, e, _, _)| *s <= address && address <= *e)
+            .map(|(_, _, p, n)| (*p, *n)))
+    }
+}
+
+#[test]
+fn s5_va_space_query_residency_reports_gpu_vram_and_policy_helpers() {
+    let env = Environment::for_client_abi(ClientAbi::R620);
+    let gpu0_uuid = [0x11u8; 16];
+    let gpu1_uuid = [0x22u8; 16];
+    let mut mock = S5VaBackend {
+        gpus: vec![
+            GpuProperties::volta(0, gpu0_uuid),
+            GpuProperties::volta(1, gpu1_uuid),
+        ],
+        pages: Vec::new(),
+    };
+    let mut file: KernelFile<16, 8> = KernelFile::new();
+
+    let run =
+        |f: &mut KernelFile<16, 8>, m: &mut S5VaBackend, cmd: u32, fill: &[(usize, &[u8])]| {
+            let route = ioctl::route_for(env.abi, cmd).unwrap();
+            let mut blk = vec![0u8; route.size];
+            for (off, bytes) in fill {
+                blk[*off..*off + bytes.len()].copy_from_slice(bytes);
+            }
+            assert_eq!(f.ioctl(&env, m, cmd, &mut blk, false, None).unwrap(), 0);
+            (ioctl::get32(&blk, route.status), blk)
+        };
+
+    // Initialize + register GPU0 and GPU1 + mmap a 2 MiB managed range.
+    assert_eq!(run(&mut file, &mut mock, ioctl::UVM_INITIALIZE, &[]).0, 0);
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_REGISTER_GPU,
+            &[(0, &gpu0_uuid)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_REGISTER_GPU,
+            &[(0, &gpu1_uuid)]
+        )
+        .0,
+        0
+    );
+    let base = 0x7f00_0000_0000u64;
+    let len = 2 * MIB;
+    let vma = Vma {
+        start: base,
+        end: base + len,
+        offset: base,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&env, &mut mock, &vma).unwrap(), 0);
+
+    // Policy helpers: set preferred_location = GPU0 and accessed_by = GPU1.
+    assert_eq!(file.managed_preferred_location_at(base), None);
+    assert_eq!(file.managed_accessed_by_at(base), ProcessorMask(0));
+    assert_eq!(file.registered_gpu_uuid(0), Some(gpu0_uuid));
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &[
+                (0, &base.to_le_bytes()),
+                (8, &len.to_le_bytes()),
+                (16, &gpu0_uuid),
+                (32, &(-1i32).to_le_bytes()),
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_SET_ACCESSED_BY,
+            &[
+                (0, &base.to_le_bytes()),
+                (8, &len.to_le_bytes()),
+                (16, &gpu1_uuid),
+            ]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        file.managed_preferred_location_at(base + 0x2000),
+        Some(GPU0)
+    );
+    assert!(file.managed_accessed_by_at(base + 0x2000).test(GPU1));
+    assert!(!file.managed_accessed_by_at(base + 0x2000).test(GPU0));
+
+    let query_res = |f: &mut KernelFile<16, 8>, m: &mut S5VaBackend| {
+        let (st, blk) = run(
+            f,
+            m,
+            ioctl::UVM_QUERY_RESIDENCY,
+            &[
+                (0, &base.to_le_bytes()),
+                (8, &(4 * PAGE_SIZE).to_le_bytes()),
+                (0x10, &PAGE_SIZE.to_le_bytes()),
+                (0x18, &[1u8]), // is_managed = true
+                (0x20, &4u64.to_le_bytes()),
+            ],
+        );
+        assert_eq!(st, 0);
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&blk[0x38..0x48]);
+        let nid = ioctl::get32(&blk, 0x48) as i32;
+        (uuid, nid)
+    };
+
+    // Unpopulated -> zero UUID, NUMA_NO_NODE (-1).
+    assert_eq!(query_res(&mut file, &mut mock), ([0u8; 16], -1));
+
+    // 2 pages on GPU0, 2 pages on CPU -> tie goes to GPU0 (uvm_va_range.c:1304-1318).
+    mock.pages = vec![
+        (base, base + 2 * PAGE_SIZE - 1, GPU0, -1),
+        (base + 2 * PAGE_SIZE, base + 4 * PAGE_SIZE - 1, CPU, 2),
+    ];
+    assert_eq!(query_res(&mut file, &mut mock), (gpu0_uuid, -1));
+
+    // 2 pages on GPU0, 2 pages on GPU1 -> tie goes to lowest ordinal GPU0.
+    mock.pages = vec![
+        (base, base + 2 * PAGE_SIZE - 1, GPU1, -1),
+        (base + 2 * PAGE_SIZE, base + 4 * PAGE_SIZE - 1, GPU0, -1),
+    ];
+    assert_eq!(query_res(&mut file, &mut mock), (gpu0_uuid, -1));
+
+    // 3 pages on GPU1, 1 on GPU0 -> GPU1 wins.
+    mock.pages = vec![
+        (base, base + 3 * PAGE_SIZE - 1, GPU1, -1),
+        (base + 3 * PAGE_SIZE, base + 4 * PAGE_SIZE - 1, GPU0, -1),
+    ];
+    assert_eq!(query_res(&mut file, &mut mock), (gpu1_uuid, -1));
+
+    // 3 pages on CPU (NUMA node 2), 1 on GPU0 -> CPU wins strictly and returns NUMA node 2.
+    mock.pages = vec![
+        (base, base + PAGE_SIZE - 1, GPU0, -1),
+        (base + PAGE_SIZE, base + 4 * PAGE_SIZE - 1, CPU, 2),
+    ];
+    assert_eq!(query_res(&mut file, &mut mock), (CPU_UUID, 2));
+}
+
+#[test]
+fn s5_2m_merge_from_partial_4k_fills_full_mask_for_both_vid_and_sys() {
+    let g = geometry(0x7f00_0000_0000, 2 * MIB);
+    let blk = g.block(0).unwrap();
+    let win = blk.window();
+    let live = blk.window_mask();
+    let first_half = PageMask::of_region(BlockRegion::new(0, 256));
+    let second_half = live.and_not(&first_half);
+    let chunk = VramChunk::new(0, 11, 0x2_0000_0000);
+
+    // 1. Normal VRAM path: pages 0..256 already GPU-resident & 4K VID-mapped (SlotState::Table);
+    //    target = 256..512 triggers 2 MiB merge. masks.gpu_map_vid MUST be full() so map_window writes Pte2M!
+    let mut state = BlockResidency::empty();
+    state.vram_chunk = Some(chunk);
+    state.gpu_resident = first_half;
+    state.gpu_mapped_vid = first_half;
+    let mut tree = FakeTree::default();
+    let r0 = map_window(&mut tree, win, &first_half, None, &|p| {
+        make_vid_pte(
+            chunk.phys_base + p as u64 * PAGE_SIZE,
+            Protection::ReadWriteAtomic,
+        )
+    })
+    .unwrap();
+    assert_eq!(r0, MapResult::Mapped4K);
+    assert_eq!(tree.slot(win), SlotState::Table);
+
+    let ctx = GpuMigrateContext {
+        uvm_ch_valid: true,
+        pool_has_chunk: true,
+        target_slot: tree.slot(win),
+        is_fault_service: true,
+        can_sys_2m: true,
+    };
+    let mut masks = PlanMasks::empty();
+    let plan = plan_make_resident_gpu(&blk, &live, &second_half, &state, &ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert!(plan.steps().contains(&PlanStep::MergePrepare2M));
+    assert!(plan.steps().contains(&PlanStep::MapGpuVid {
+        pte_size: PteSize::Pte2M,
+        kind: 0x06,
+        volatile: false,
+        prot: Protection::ReadWriteAtomic,
+    }));
+    assert!(
+        masks.gpu_map_vid.is_full(),
+        "2M merge must fill full window mask, not only newly faulted half"
+    );
+    // Execute merge + map_window against FakeTree and verify real Pte2M covering all 512 pages.
+    unmap_window(&mut tree, win, &full());
+    merge_prepare(&mut tree, win);
+    let res = map_window(
+        &mut tree,
+        win,
+        &masks.gpu_map_vid,
+        Some(make_vid_pte(chunk.phys_base, Protection::ReadWriteAtomic)),
+        &|p| {
+            make_vid_pte(
+                chunk.phys_base + p as u64 * PAGE_SIZE,
+                Protection::ReadWriteAtomic,
+            )
+        },
+    )
+    .unwrap();
+    assert_eq!(res, MapResult::Mapped2M);
+    for p in 0..PAGES_PER_BLOCK {
+        assert_eq!(
+            translation(&tree, win, p),
+            Some(make_vid_pte(
+                chunk.phys_base + p as u64 * PAGE_SIZE,
+                Protection::ReadWriteAtomic
+            )),
+            "page {p} lost translation after 2M VID merge"
+        );
+    }
+
+    // 2. Pool-empty sysmem fallback path: pages 0..256 already CPU-resident & 4K SYS-mapped (Table);
+    //    target = 256..512 triggers 2 MiB SYS merge. masks.gpu_map_sys MUST be full()!
+    let mut sys_state = BlockResidency::empty();
+    sys_state.has_cpu_chunk = true;
+    sys_state.cpu_chunk_order9 = true;
+    sys_state.cpu_resident = first_half;
+    sys_state.gpu_mapped_sys = first_half;
+    let mut sys_tree = FakeTree::default();
+    map_window(&mut sys_tree, win, &first_half, None, &|p| {
+        make_sys_pte(
+            0x3_0000_0000 + p as u64 * PAGE_SIZE,
+            Protection::ReadWriteAtomic,
+        )
+    })
+    .unwrap();
+    assert_eq!(sys_tree.slot(win), SlotState::Table);
+
+    let fb_ctx = GpuMigrateContext {
+        uvm_ch_valid: true,
+        pool_has_chunk: false,
+        target_slot: sys_tree.slot(win),
+        is_fault_service: true,
+        can_sys_2m: true,
+    };
+    let fb_plan =
+        plan_make_resident_gpu(&blk, &live, &second_half, &sys_state, &fb_ctx, &mut masks);
+    assert_eq!(fb_plan.outcome(), PlanOutcome::PoolEmptySysmemFallback);
+    assert!(fb_plan.steps().contains(&PlanStep::MergePrepare2M));
+    assert!(fb_plan.steps().contains(&PlanStep::MapGpuSysRemote {
+        pte_size: PteSize::Pte2M,
+        kind: 0x00,
+        volatile: true,
+        prot: Protection::ReadWriteAtomic,
+    }));
+    assert!(masks.gpu_map_sys.is_full());
+    unmap_window(&mut sys_tree, win, &full());
+    merge_prepare(&mut sys_tree, win);
+    let sys_res = map_window(
+        &mut sys_tree,
+        win,
+        &masks.gpu_map_sys,
+        Some(make_sys_pte(0x3_0000_0000, Protection::ReadWriteAtomic)),
+        &|p| {
+            make_sys_pte(
+                0x3_0000_0000 + p as u64 * PAGE_SIZE,
+                Protection::ReadWriteAtomic,
+            )
+        },
+    )
+    .unwrap();
+    assert_eq!(sys_res, MapResult::Mapped2M);
+    for p in 0..PAGES_PER_BLOCK {
+        assert_eq!(
+            translation(&sys_tree, win, p),
+            Some(make_sys_pte(
+                0x3_0000_0000 + p as u64 * PAGE_SIZE,
+                Protection::ReadWriteAtomic
+            )),
+            "page {p} lost translation after 2M SYS merge"
+        );
+    }
+}
+
+#[test]
+fn s5_second_empty_va_space_tree_maps_already_mapped_block() {
+    let g = geometry(0x7f00_0000_0000, 2 * MIB);
+    let blk = g.block(0).unwrap();
+    let live = blk.window_mask();
+    let mut one_page = PageMask::empty();
+    one_page.set(17);
+
+    // Block already fully GPU-resident & mapped in Tree A (`gpu_mapped_vid = full`),
+    // while Tree B has `target_slot == SlotState::Empty`.
+    let mut vid_state = BlockResidency::empty();
+    vid_state.vram_chunk = Some(VramChunk::new(0, 5, 0x4_0000_0000));
+    vid_state.gpu_resident = live;
+    vid_state.gpu_mapped_vid = live;
+
+    let mut masks = PlanMasks::empty();
+    let tree_b_ctx = GpuMigrateContext {
+        uvm_ch_valid: true,
+        pool_has_chunk: true,
+        target_slot: SlotState::Empty,
+        is_fault_service: true,
+        can_sys_2m: true,
+    };
+    let p_vid = plan_make_resident_gpu(&blk, &live, &one_page, &vid_state, &tree_b_ctx, &mut masks);
+    assert_eq!(p_vid.outcome(), PlanOutcome::Planned);
+    assert_eq!(
+        p_vid.steps(),
+        &[
+            PlanStep::MapGpuVid {
+                pte_size: PteSize::Pte2M,
+                kind: 0x06,
+                volatile: false,
+                prot: Protection::ReadWriteAtomic,
+            },
+            PlanStep::InvalidateAndReplay {
+                replay: true,
+                membar: InvalidateMembar::None,
+            },
+        ]
+    );
+    assert!(masks.gpu_map_vid.is_full());
+
+    // SET_ACCESSED_BY on Tree B (`SlotState::Empty`) must map (NOT NoOp!).
+    let p_acc =
+        plan_set_accessed_by_gpu(&blk, &live, &vid_state, SlotState::Empty, true, &mut masks);
+    assert_eq!(p_acc.outcome(), PlanOutcome::Planned);
+    assert_eq!(
+        p_acc.steps(),
+        &[
+            PlanStep::MapGpuVid {
+                pte_size: PteSize::Pte2M,
+                kind: 0x06,
+                volatile: false,
+                prot: Protection::ReadWriteAtomic,
+            },
+            PlanStep::InvalidateAndReplay {
+                replay: false,
+                membar: InvalidateMembar::None,
+            },
+        ]
+    );
+    assert!(masks.gpu_map_vid.is_full());
+
+    // Same on Tree A (`SlotState::Pte2M`) -> genuinely already mapped, so duplicate fault only replays and
+    // SET_ACCESSED_BY is NoOp!
+    let pte_2m_vid = make_vid_pte(0x4_0000_0000, Protection::ReadWriteAtomic);
+    let tree_a_ctx = GpuMigrateContext {
+        target_slot: SlotState::Pte2M(pte_2m_vid),
+        ..tree_b_ctx
+    };
+    let p_dup = plan_make_resident_gpu(&blk, &live, &one_page, &vid_state, &tree_a_ctx, &mut masks);
+    assert_eq!(
+        p_dup.steps(),
+        &[PlanStep::InvalidateAndReplay {
+            replay: true,
+            membar: InvalidateMembar::None,
+        }]
+    );
+    let p_acc_dup = plan_set_accessed_by_gpu(
+        &blk,
+        &live,
+        &vid_state,
+        SlotState::Pte2M(pte_2m_vid),
+        true,
+        &mut masks,
+    );
+    assert_eq!(p_acc_dup.outcome(), PlanOutcome::NoOp);
+
+    // Pool-empty sysmem fallback on Tree B (`SlotState::Empty`) when Tree A already mapped all 512 pages SYS.
+    let mut sys_state = BlockResidency::empty();
+    sys_state.has_cpu_chunk = true;
+    sys_state.cpu_chunk_order9 = true;
+    sys_state.cpu_resident = live;
+    sys_state.gpu_mapped_sys = live;
+    let fb_b_ctx = GpuMigrateContext {
+        pool_has_chunk: false,
+        target_slot: SlotState::Empty,
+        ..tree_b_ctx
+    };
+    let p_sys = plan_make_resident_gpu(&blk, &live, &one_page, &sys_state, &fb_b_ctx, &mut masks);
+    assert_eq!(p_sys.outcome(), PlanOutcome::PoolEmptySysmemFallback);
+    assert_eq!(
+        p_sys.steps(),
+        &[
+            PlanStep::KickVramPoolRefill,
+            PlanStep::MapGpuSysRemote {
+                pte_size: PteSize::Pte2M,
+                kind: 0x00,
+                volatile: true,
+                prot: Protection::ReadWriteAtomic,
+            },
+            PlanStep::InvalidateAndReplay {
+                replay: true,
+                membar: InvalidateMembar::None,
+            },
+        ]
+    );
+    assert!(masks.gpu_map_sys.is_full());
+}
+
+#[test]
+fn s5_session_stop_preserves_healthy_cpu_block_with_idle_vram_chunk() {
+    let g = geometry(0x7f00_0000_0000, 2 * MIB);
+    let blk = g.block(0).unwrap();
+    let live = blk.window_mask();
+
+    // Block previously visited VRAM (retaining an idle vram_chunk per S5 chunk lifetime),
+    // then migrated back to CPU (`cpu_resident = full`, `gpu_resident = empty`).
+    let mut state = BlockResidency::empty();
+    state.vram_chunk = Some(VramChunk::new(0, 9, 0x5_0000_0000));
+    state.has_cpu_chunk = true;
+    state.cpu_chunk_order9 = true;
+    state.cpu_resident = live;
+    state.cpu_mapped = live;
+    state.gpu_mapped_sys = live;
+    assert_eq!(state.check_invariants(), Ok(()));
+
+    // Session stop drops the idle vram_chunk and zaps mappings, but MUST NOT mark intact CPU data lost!
+    state.mark_lost_on_session_stop();
+    assert!(!state.lost_on_session_stop);
+    assert_eq!(state.vram_chunk, None);
+    assert_eq!(state.cpu_resident, live);
+    assert!(state.cpu_mapped.is_empty());
+    assert!(state.gpu_mapped_sys.is_empty());
+    assert_eq!(state.check_invariants(), Ok(()));
+    assert_eq!(state.page_residency(0, 0, 1), Some((CPU, 1)));
+
+    // Future CPU fault cleanly re-inserts the intact CPU pages (NO false SIGBUS!).
+    let mut masks = PlanMasks::empty();
+    let cpu_ctx = CpuMigrateContext {
+        uvm_ch_valid: false,
+        map_cpu: true,
+        account: true,
+    };
+    let plan = plan_make_resident_cpu(&blk, &live, &live, &state, &cpu_ctx, &mut masks);
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert_eq!(
+        plan.steps(),
+        &[PlanStep::InsertCpuPages { major_fault: false }]
+    );
+
+    // Contrast: a block with live VRAM-resident data IS marked lost, clears gpu_resident + vram_chunk
+    // so check_invariants() stays Ok(()), reports None residency, and SIGBUSes on CPU fault.
+    let mut vram_state = BlockResidency::empty();
+    vram_state.vram_chunk = Some(VramChunk::new(0, 10, 0x6_0000_0000));
+    vram_state.gpu_resident = live;
+    vram_state.gpu_mapped_vid = live;
+    vram_state.mark_lost_on_session_stop();
+    assert!(vram_state.lost_on_session_stop);
+    assert_eq!(vram_state.vram_chunk, None);
+    assert!(vram_state.gpu_resident.is_empty());
+    assert_eq!(vram_state.check_invariants(), Ok(()));
+    assert_eq!(vram_state.page_residency(0, 0, 1), None);
+    let sigbus = plan_make_resident_cpu(&blk, &live, &live, &vram_state, &cpu_ctx, &mut masks);
+    assert_eq!(sigbus.outcome(), PlanOutcome::Sigbus);
+    assert!(sigbus.is_empty());
+}
+
+/// Multi-seed invariant fuzz of the S5 migration & teardown planners (`plan_make_resident_gpu`,
+/// `plan_make_resident_cpu`, `plan_block_teardown`, `plan_set_accessed_by_gpu`) plus `UvmPmmPool` and `FakeTree`
+/// across 300 seeds x 64 ops (19,200+ operations), checking:
+/// - exact step ordering: `revoke -> populate/copy -> wait -> update_residency -> [merge_prepare] -> map -> replay`;
+/// - isolation / zero-or-copy-before-map (I3): no mapped page ever reads stale poison (`0xDEAD_BEEF`);
+/// - I1: no CPU mapping ever exists concurrently with VRAM residency (checked after every single step);
+/// - I2: no CE copy/zero runs while any CPU or GPU mapping still points at a page leaving its source;
+/// - I4: nothing freed before invalidate `Done` + `UvmCh` tracker passed; after `UvmCh::Invalid`, ZERO VRAM chunks
+///   ever return to RM `Table`, and every CPU fault on a VRAM-resident block returns `Sigbus`;
+/// - pool-empty fallback services faults cleanly via remote sysmem map + refill kick.
+#[test]
+fn fuzz_s5_planner_invariants() {
+    const POISON: u32 = 0xDEAD_BEEF;
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    enum Phase {
+        Revoke = 0,
+        Ensure = 1,
+        CeAndWait = 2,
+        UpdateResidency = 3,
+        MergePrepare = 4,
+        Map = 5,
+        InvalidateReplay = 6,
+    }
+
+    let assert_tree_matches_state =
+        |tree: &FakeTree, win: u64, state: &BlockResidency, ctx: &str| {
+            for p in 0..PAGES_PER_BLOCK {
+                let tr = translation(tree, win, p);
+                let want_vid = state.gpu_mapped_vid.test(p);
+                let want_sys = state.gpu_mapped_sys.test(p);
+                assert!(
+                    !(want_vid && want_sys),
+                    "{ctx}: page {p} mapped both VID and SYS"
+                );
+                match (want_vid, want_sys, tr) {
+                    (true, false, Some(pte)) => {
+                        assert_eq!(
+                            pte & (3 << 1),
+                            mmu_v2::PTE_APERTURE_VIDEO_MEMORY,
+                            "{ctx}: page {p}"
+                        );
+                        assert_eq!(pte & mmu_v2::PTE_VOL_TRUE, 0, "{ctx}: page {p} VID cached");
+                        assert_eq!(pte >> 56, PTE_KIND_GENERIC_MEMORY, "{ctx}: page {p}");
+                    }
+                    (false, true, Some(pte)) => {
+                        assert_eq!(
+                            pte & (3 << 1),
+                            mmu_v2::PTE_APERTURE_SYSTEM_COHERENT_MEMORY,
+                            "{ctx}: page {p}"
+                        );
+                        assert_eq!(
+                            pte & mmu_v2::PTE_VOL_TRUE,
+                            mmu_v2::PTE_VOL_TRUE,
+                            "{ctx}: page {p} SYS volatile"
+                        );
+                    }
+                    (false, false, None) => {}
+                    other => panic!("{ctx}: page {p} hardware translation mismatch: {other:?}"),
+                }
+            }
+        };
+
+    let mut seed = 0x55a5_f00d_c0de_1337u64;
+    let mut cov_gpu_vram = 0u64;
+    let mut cov_cpu_mig = 0u64;
+    let mut cov_merge_2m = 0u64;
+    let mut cov_pool_empty_fallback = 0u64;
+    let mut cov_invalid_sigbus = 0u64;
+    let mut cov_session_stop_sigbus = 0u64;
+    let mut cov_failed_flush_quarantine = 0u64;
+    let mut cov_deferred_teardown = 0u64;
+    let mut cov_accessed_by = 0u64;
+
+    for round in 0..300u64 {
+        let partial_edge = round % 5 == 0;
+        let g = if partial_edge {
+            geometry(0x7f00_0010_0000, MIB)
+        } else {
+            geometry(0x7f00_0000_0000, 2 * MIB)
+        };
+        let blk = g.block(0).unwrap();
+        let win = blk.window();
+        let mut live = blk.window_mask();
+
+        let cap_mb = match round % 4 {
+            0 => 4, // tiny cap (2 chunks) -> forces frequent pool-empty fallbacks!
+            1 => 16,
+            _ => 64,
+        };
+        let mut pool = UvmPmmPool::new(cap_mb);
+        let mut next_slab_id = 1u32;
+        let mut rm_returned_after_invalid = 0u32;
+        let mut uvm_ch_valid = true;
+        let mut uvm_ch_submitted = 0u64;
+        let mut uvm_ch_completed = 0u64;
+
+        // Pre-fill some chunks.
+        let init_fill = (rng(&mut seed) as usize % 4).min(pool.refill_budget());
+        for _ in 0..init_fill {
+            let id = next_slab_id;
+            next_slab_id += 1;
+            pool.push_refilled(VramChunk::new(
+                0,
+                id,
+                0x1_0000_0000 + u64::from(id) * VA_BLOCK_SIZE,
+            ))
+            .unwrap();
+        }
+
+        let mut state = BlockResidency::empty();
+        let mut tree = FakeTree::default();
+        let mut masks = PlanMasks::empty();
+        let mut logical = [0u32; PAGES_PER_BLOCK];
+        let mut cpu_mem = [POISON; PAGES_PER_BLOCK];
+        let mut vram_mem = [POISON; PAGES_PER_BLOCK];
+
+        for step_idx in 0..64u64 {
+            let r = rng(&mut seed);
+            let op = r % 10;
+
+            // Random window-relative target subset inside `live`.
+            let target = if r & (1 << 12) != 0 {
+                live
+            } else {
+                let win_first = blk.window_page(0);
+                let n = blk.num_pages();
+                let a = win_first + ((r >> 16) as usize % n);
+                let len = 1 + ((r >> 25) as usize % n.min(64));
+                PageMask::of_region(BlockRegion::new(a, (a + len).min(win_first + n))).and(&live)
+            };
+
+            match op {
+                // Background refill work item (runs only when healthy).
+                0 => {
+                    if !pool.is_invalid() && pool.needs_refill() {
+                        let budget = pool.refill_budget().min(4);
+                        for _ in 0..budget {
+                            let id = next_slab_id;
+                            next_slab_id += 1;
+                            pool.push_refilled(VramChunk::new(
+                                0,
+                                id,
+                                0x1_0000_0000 + u64::from(id) * VA_BLOCK_SIZE,
+                            ))
+                            .unwrap();
+                        }
+                    }
+                }
+                // GPU fault or UVM_MIGRATE to GPU.
+                1..=3 => {
+                    let is_fault = op != 3;
+                    let ctx = GpuMigrateContext {
+                        uvm_ch_valid,
+                        pool_has_chunk: pool.free_count() > 0,
+                        target_slot: tree.slot(win),
+                        is_fault_service: is_fault,
+                        can_sys_2m: true,
+                    };
+                    let plan =
+                        plan_make_resident_gpu(&blk, &live, &target, &state, &ctx, &mut masks);
+
+                    if state.lost_on_session_stop {
+                        assert_eq!(plan.outcome(), PlanOutcome::LostOnSessionStop);
+                        continue;
+                    }
+                    if !uvm_ch_valid {
+                        assert_eq!(plan.outcome(), PlanOutcome::ChannelInvalid);
+                        continue;
+                    }
+
+                    // Verify strict monotonic phase order across the entire plan.
+                    let mut last_phase: Option<Phase> = None;
+                    let mut saw_ce_wait = false;
+                    let mut saw_merge_prepare = false;
+                    for &s in plan.steps() {
+                        let phase = match s {
+                            PlanStep::UnmapCpu { .. } | PlanStep::RevokeGpuRemote { .. } => {
+                                Phase::Revoke
+                            }
+                            PlanStep::EnsureVramChunk { .. }
+                            | PlanStep::KickVramPoolRefill
+                            | PlanStep::EnsureCpuChunk { .. } => Phase::Ensure,
+                            PlanStep::CePopulateAndWait { .. } => Phase::CeAndWait,
+                            PlanStep::UpdateResidencyGpu | PlanStep::UpdateResidencyCpu { .. } => {
+                                Phase::UpdateResidency
+                            }
+                            PlanStep::MergePrepare2M => Phase::MergePrepare,
+                            PlanStep::MapGpuVid { .. } | PlanStep::MapGpuSysRemote { .. } => {
+                                Phase::Map
+                            }
+                            PlanStep::InvalidateAndReplay { .. } => Phase::InvalidateReplay,
+                            other => panic!("unexpected step in GPU plan: {other:?}"),
+                        };
+                        if let Some(prev) = last_phase {
+                            assert!(
+                                prev <= phase,
+                                "round {round} step {step_idx}: out-of-order {prev:?} -> {phase:?}"
+                            );
+                        }
+                        last_phase = Some(phase);
+
+                        match s {
+                            PlanStep::UnmapCpu { .. } => {
+                                state.apply_unmap_cpu(&masks.cpu_unmap);
+                            }
+                            PlanStep::RevokeGpuRemote {
+                                ack_globally,
+                                sysmembar,
+                                ..
+                            } => {
+                                assert!(
+                                    ack_globally && sysmembar,
+                                    "I2 downgrade requires ACK_GLOBALLY|SYSMEMBAR"
+                                );
+                                unmap_window(&mut tree, win, &masks.gpu_revoke);
+                                state.apply_revoke_gpu_sys(&masks.gpu_revoke);
+                            }
+                            PlanStep::EnsureVramChunk { .. } => {
+                                let c = pool.pop_chunk().expect("pool_has_chunk was true");
+                                // Fresh VRAM chunk is poisoned with stale bytes (zero=false from RM!).
+                                vram_mem.fill(POISON);
+                                state.apply_vram_chunk(c);
+                            }
+                            PlanStep::KickVramPoolRefill => {
+                                cov_pool_empty_fallback += 1;
+                            }
+                            PlanStep::EnsureCpuChunk {
+                                allocate,
+                                zero_nowhere,
+                                order9,
+                                ..
+                            } => {
+                                if allocate {
+                                    cpu_mem.fill(POISON);
+                                    state.apply_cpu_chunk(order9);
+                                }
+                                if zero_nowhere {
+                                    for (p, slot) in cpu_mem.iter_mut().enumerate() {
+                                        if masks.zero_pages.test(p) {
+                                            *slot = 0;
+                                        }
+                                    }
+                                }
+                            }
+                            PlanStep::CePopulateAndWait { .. } => {
+                                // I1 & I2: no CPU mapping and no GPU remote mapping may point at pages being populated!
+                                assert!(
+                                    !state.cpu_mapped.intersects(&masks.residency_migrated),
+                                    "I1/I2 violated before CE populate"
+                                );
+                                assert!(
+                                    !state.gpu_mapped_sys.intersects(&masks.residency_migrated),
+                                    "I2 violated: remote SYS PTE still live before CE copy"
+                                );
+                                uvm_ch_submitted += 1;
+                                for p in 0..PAGES_PER_BLOCK {
+                                    if masks.zero_pages.test(p) {
+                                        vram_mem[p] = 0;
+                                    }
+                                    if masks.copy_pages.test(p) {
+                                        assert_ne!(
+                                            cpu_mem[p], POISON,
+                                            "copied uninitialized CPU page {p}"
+                                        );
+                                        vram_mem[p] = cpu_mem[p];
+                                    }
+                                }
+                                uvm_ch_completed = uvm_ch_submitted;
+                                saw_ce_wait = true;
+                            }
+                            PlanStep::UpdateResidencyGpu => {
+                                assert!(saw_ce_wait, "I3: residency updated before CE wait");
+                                state.apply_residency_gpu(
+                                    &masks.residency_migrated,
+                                    uvm_ch_submitted,
+                                );
+                                cov_gpu_vram += 1;
+                            }
+                            PlanStep::UpdateResidencyCpu { .. } => {
+                                state.apply_residency_cpu(&masks.residency_migrated, None);
+                            }
+                            PlanStep::MergePrepare2M => {
+                                assert_eq!(tree.slot(win), SlotState::Table);
+                                unmap_window(&mut tree, win, &full());
+                                merge_prepare(&mut tree, win);
+                                assert_eq!(tree.slot(win), SlotState::Empty);
+                                saw_merge_prepare = true;
+                                cov_merge_2m += 1;
+                            }
+                            PlanStep::MapGpuVid {
+                                pte_size,
+                                kind,
+                                volatile,
+                                prot,
+                            } => {
+                                assert_eq!(kind, 0x06);
+                                assert!(!volatile);
+                                assert_eq!(prot, Protection::ReadWriteAtomic);
+                                let chunk = state
+                                    .vram_chunk
+                                    .expect("VRAM chunk required before MapGpuVid");
+                                // I3 isolation: every page being mapped MUST have exact logical data (never POISON)!
+                                for p in 0..PAGES_PER_BLOCK {
+                                    if masks.gpu_map_vid.test(p) {
+                                        assert_ne!(
+                                            vram_mem[p], POISON,
+                                            "I3 violated: mapped stale VRAM page {p}"
+                                        );
+                                        assert_eq!(
+                                            vram_mem[p], logical[p],
+                                            "VRAM data mismatch page {p}"
+                                        );
+                                    }
+                                }
+                                let pte_2m = (pte_size == PteSize::Pte2M)
+                                    .then(|| make_vid_pte(chunk.phys_base, prot));
+                                if pte_size == PteSize::Pte2M && tree.slot(win) == SlotState::Table
+                                {
+                                    assert!(
+                                        saw_merge_prepare,
+                                        "2M over Table without MergePrepare2M"
+                                    );
+                                }
+                                let res =
+                                    map_window(&mut tree, win, &masks.gpu_map_vid, pte_2m, &|p| {
+                                        make_vid_pte(chunk.phys_base + p as u64 * PAGE_SIZE, prot)
+                                    })
+                                    .unwrap();
+                                assert_ne!(
+                                    res,
+                                    MapResult::NeedsMerge,
+                                    "planner missed MergePrepare2M"
+                                );
+                                if pte_size == PteSize::Pte2M {
+                                    assert_eq!(
+                                        res,
+                                        MapResult::Mapped2M,
+                                        "round {round} step {step_idx}: VID Pte2M fell back to {res:?}"
+                                    );
+                                }
+                                state.apply_map_gpu_vid(&masks.gpu_map_vid);
+                            }
+                            PlanStep::MapGpuSysRemote {
+                                pte_size,
+                                volatile,
+                                prot,
+                                ..
+                            } => {
+                                assert!(volatile);
+                                for p in 0..PAGES_PER_BLOCK {
+                                    if masks.gpu_map_sys.test(p) {
+                                        assert_ne!(
+                                            cpu_mem[p], POISON,
+                                            "I3 violated: mapped stale sysmem page {p}"
+                                        );
+                                        assert_eq!(
+                                            cpu_mem[p], logical[p],
+                                            "sysmem data mismatch page {p}"
+                                        );
+                                    }
+                                }
+                                let pte_2m = (pte_size == PteSize::Pte2M)
+                                    .then(|| make_sys_pte(0x3_0000_0000, prot));
+                                let res =
+                                    map_window(&mut tree, win, &masks.gpu_map_sys, pte_2m, &|p| {
+                                        make_sys_pte(0x3_0000_0000 + p as u64 * PAGE_SIZE, prot)
+                                    })
+                                    .unwrap();
+                                assert_ne!(res, MapResult::NeedsMerge);
+                                if pte_size == PteSize::Pte2M {
+                                    assert_eq!(
+                                        res,
+                                        MapResult::Mapped2M,
+                                        "round {round} step {step_idx}: SYS Pte2M fell back to {res:?}"
+                                    );
+                                }
+                                state.apply_map_gpu_sys(&masks.gpu_map_sys);
+                            }
+                            PlanStep::InvalidateAndReplay { .. } => {}
+                            _ => unreachable!(),
+                        }
+                        // Invariant I1 & residency invariants checked after EVERY SINGLE STEP!
+                        assert_eq!(
+                            state.check_invariants(),
+                            Ok(()),
+                            "round {round} step {step_idx}: invariant broken after {s:?}"
+                        );
+                    }
+                    assert_tree_matches_state(&tree, win, &state, "after GPU plan");
+
+                    // GPU writes a fresh non-poison value to one mapped page to prove data survives migrations!
+                    if let Some(p) = (0..PAGES_PER_BLOCK)
+                        .find(|p| state.gpu_mapped_vid.test(*p) || state.gpu_mapped_sys.test(*p))
+                    {
+                        let val = ((round << 16) ^ (step_idx << 4) ^ (p as u64)) as u32 | 1;
+                        if val != POISON {
+                            logical[p] = val;
+                            if state.gpu_mapped_vid.test(p) {
+                                vram_mem[p] = val;
+                            } else {
+                                cpu_mem[p] = val;
+                            }
+                        }
+                    }
+                }
+                // CPU fault or UVM_MIGRATE to CPU.
+                4 | 5 => {
+                    let ctx = CpuMigrateContext {
+                        uvm_ch_valid,
+                        map_cpu: true,
+                        account: true,
+                    };
+                    let plan =
+                        plan_make_resident_cpu(&blk, &live, &target, &state, &ctx, &mut masks);
+
+                    if state.lost_on_session_stop {
+                        assert_eq!(plan.outcome(), PlanOutcome::Sigbus);
+                        assert!(plan.is_empty());
+                        cov_session_stop_sigbus += 1;
+                        continue;
+                    }
+                    if !uvm_ch_valid && target.intersects(&state.gpu_resident) {
+                        assert_eq!(plan.outcome(), PlanOutcome::Sigbus);
+                        assert!(plan.is_empty());
+                        cov_invalid_sigbus += 1;
+                        continue;
+                    }
+
+                    let mut last_phase: Option<Phase> = None;
+                    let mut saw_ce_wait = false;
+                    let mut expected_ce = false;
+                    for &s in plan.steps() {
+                        let phase = match s {
+                            PlanStep::RevokeGpuVid { .. } => Phase::Revoke,
+                            PlanStep::EnsureCpuChunk { .. } => Phase::Ensure,
+                            PlanStep::CeCopyToCpuAndWait { .. } => Phase::CeAndWait,
+                            PlanStep::UpdateResidencyCpu { .. } => Phase::UpdateResidency,
+                            PlanStep::InsertCpuPages { .. } => Phase::Map,
+                            other => panic!("unexpected step in CPU plan: {other:?}"),
+                        };
+                        if let Some(prev) = last_phase {
+                            assert!(prev <= phase, "CPU plan out-of-order {prev:?} -> {phase:?}");
+                        }
+                        last_phase = Some(phase);
+
+                        match s {
+                            PlanStep::RevokeGpuVid {
+                                ack_globally,
+                                sysmembar,
+                                ..
+                            } => {
+                                assert!(ack_globally && sysmembar);
+                                unmap_window(&mut tree, win, &masks.gpu_revoke);
+                                state.apply_revoke_gpu_vid(&masks.gpu_revoke);
+                            }
+                            PlanStep::EnsureCpuChunk {
+                                allocate,
+                                zero_nowhere,
+                                order9,
+                                ..
+                            } => {
+                                if allocate {
+                                    cpu_mem.fill(POISON);
+                                    state.apply_cpu_chunk(order9);
+                                }
+                                if zero_nowhere {
+                                    for (p, slot) in cpu_mem.iter_mut().enumerate() {
+                                        if masks.zero_pages.test(p) {
+                                            *slot = 0;
+                                        }
+                                    }
+                                }
+                            }
+                            PlanStep::CeCopyToCpuAndWait { .. } => {
+                                expected_ce = true;
+                                assert!(
+                                    !state.gpu_mapped_vid.intersects(&masks.copy_pages),
+                                    "I2: VID PTE still live before D2H CE copy"
+                                );
+                                uvm_ch_submitted += 1;
+                                for p in 0..PAGES_PER_BLOCK {
+                                    if masks.copy_pages.test(p) {
+                                        assert_ne!(
+                                            vram_mem[p], POISON,
+                                            "copied stale VRAM page {p}"
+                                        );
+                                        cpu_mem[p] = vram_mem[p];
+                                    }
+                                }
+                                uvm_ch_completed = uvm_ch_submitted;
+                                saw_ce_wait = true;
+                            }
+                            PlanStep::UpdateResidencyCpu { .. } => {
+                                if expected_ce {
+                                    assert!(saw_ce_wait);
+                                }
+                                state.apply_residency_cpu(
+                                    &masks.residency_migrated,
+                                    expected_ce.then_some(uvm_ch_submitted),
+                                );
+                                if expected_ce {
+                                    cov_cpu_mig += 1;
+                                }
+                            }
+                            PlanStep::InsertCpuPages { major_fault } => {
+                                assert_eq!(major_fault, expected_ce);
+                                assert!(
+                                    !state.gpu_resident.intersects(&masks.cpu_insert),
+                                    "I1 violated: CPU insert on GPU-resident page"
+                                );
+                                for p in 0..PAGES_PER_BLOCK {
+                                    if masks.cpu_insert.test(p) {
+                                        assert_ne!(
+                                            cpu_mem[p], POISON,
+                                            "I3: CPU inserted uninitialized page {p}"
+                                        );
+                                        assert_eq!(
+                                            cpu_mem[p], logical[p],
+                                            "CPU data mismatch page {p}"
+                                        );
+                                    }
+                                }
+                                state.apply_insert_cpu(&masks.cpu_insert);
+                            }
+                            _ => unreachable!(),
+                        }
+                        assert_eq!(
+                            state.check_invariants(),
+                            Ok(()),
+                            "round {round} step {step_idx}: CPU invariant broken after {s:?}"
+                        );
+                    }
+                    assert_tree_matches_state(&tree, win, &state, "after CPU plan");
+
+                    // CPU writes a fresh value through its CPU mapping.
+                    if let Some(p) = (0..PAGES_PER_BLOCK).find(|p| state.cpu_mapped.test(*p)) {
+                        let val = ((round << 12) ^ (step_idx << 5) ^ (p as u64) ^ 0x55) as u32 | 1;
+                        if val != POISON {
+                            logical[p] = val;
+                            cpu_mem[p] = val;
+                        }
+                    }
+                }
+                // SET_ACCESSED_BY(GPU)
+                6 => {
+                    if !state.lost_on_session_stop && uvm_ch_valid {
+                        let plan = plan_set_accessed_by_gpu(
+                            &blk,
+                            &live,
+                            &state,
+                            tree.slot(win),
+                            true,
+                            &mut masks,
+                        );
+                        for &s in plan.steps() {
+                            match s {
+                                PlanStep::MergePrepare2M => {
+                                    unmap_window(&mut tree, win, &full());
+                                    merge_prepare(&mut tree, win);
+                                }
+                                PlanStep::MapGpuVid { pte_size, prot, .. } => {
+                                    let c = state.vram_chunk.unwrap();
+                                    let pte_2m = (pte_size == PteSize::Pte2M)
+                                        .then(|| make_vid_pte(c.phys_base, prot));
+                                    let res = map_window(
+                                        &mut tree,
+                                        win,
+                                        &masks.gpu_map_vid,
+                                        pte_2m,
+                                        &|p| make_vid_pte(c.phys_base + p as u64 * PAGE_SIZE, prot),
+                                    )
+                                    .unwrap();
+                                    if pte_size == PteSize::Pte2M {
+                                        assert_eq!(res, MapResult::Mapped2M);
+                                    }
+                                    state.apply_map_gpu_vid(&masks.gpu_map_vid);
+                                    cov_accessed_by += 1;
+                                }
+                                PlanStep::MapGpuSysRemote { pte_size, prot, .. } => {
+                                    let pte_2m = (pte_size == PteSize::Pte2M)
+                                        .then(|| make_sys_pte(0x3_0000_0000, prot));
+                                    let res = map_window(
+                                        &mut tree,
+                                        win,
+                                        &masks.gpu_map_sys,
+                                        pte_2m,
+                                        &|p| {
+                                            make_sys_pte(0x3_0000_0000 + p as u64 * PAGE_SIZE, prot)
+                                        },
+                                    )
+                                    .unwrap();
+                                    if pte_size == PteSize::Pte2M {
+                                        assert_eq!(res, MapResult::Mapped2M);
+                                    }
+                                    state.apply_map_gpu_sys(&masks.gpu_map_sys);
+                                    cov_accessed_by += 1;
+                                }
+                                PlanStep::InvalidateAndReplay { .. } => {}
+                                other => panic!("unexpected step in SET_ACCESSED_BY: {other:?}"),
+                            }
+                            assert_eq!(state.check_invariants(), Ok(()));
+                        }
+                        assert_tree_matches_state(&tree, win, &state, "after SET_ACCESSED_BY");
+                    }
+                }
+                // Fault injection: UvmCh::Invalid (every ~12% of rounds late in the round).
+                7 if uvm_ch_valid && step_idx > 20 && (r >> 32).is_multiple_of(8) => {
+                    uvm_ch_valid = false;
+                    pool.quarantine_all_on_invalid();
+                }
+                // Fault injection: r620_unpublish session stop (late in some rounds).
+                8 if !state.lost_on_session_stop
+                    && step_idx > 30
+                    && (r >> 32).is_multiple_of(10) =>
+                {
+                    state.mark_lost_on_session_stop();
+                    assert_eq!(
+                        state.check_invariants(),
+                        Ok(()),
+                        "round {round} step {step_idx}: mark_lost_on_session_stop broke invariants"
+                    );
+                    unmap_window(&mut tree, win, &full());
+                    assert_tree_matches_state(&tree, win, &state, "after session stop");
+                    let was_invalid = pool.is_invalid();
+                    pool.drain_for_session_stop(|_| {
+                        if was_invalid {
+                            rm_returned_after_invalid += 1;
+                        }
+                    });
+                    assert_eq!(rm_returned_after_invalid, 0);
+                }
+                // Teardown probe (check I4 without destroying the live round unless final step).
+                _ => {
+                    let flush = match (r >> 40) % 3 {
+                        0 => FlushOutcome::Done,
+                        1 => FlushOutcome::Deferred,
+                        _ => FlushOutcome::Failed,
+                    };
+                    let progress = if r & (1 << 45) != 0 {
+                        uvm_ch_completed.saturating_sub(1)
+                    } else {
+                        uvm_ch_completed
+                    };
+                    let td_plan = plan_block_teardown(
+                        &live,
+                        &PageMask::empty(),
+                        &state,
+                        &TeardownContext {
+                            uvm_ch_valid,
+                            uvm_ch_progress: progress,
+                            flush: Some(flush),
+                        },
+                        &mut masks,
+                    );
+                    let mut saw_wait = false;
+                    for &s in td_plan.steps() {
+                        match s {
+                            PlanStep::WaitUvmChTracker { target_payload } => {
+                                assert!(uvm_ch_valid);
+                                assert_eq!(target_payload, state.last_ce_payload);
+                                saw_wait = true;
+                            }
+                            PlanStep::FreeCpuChunks => {
+                                assert_eq!(flush, FlushOutcome::Done, "I4: freed CPU on {flush:?}");
+                                assert!(
+                                    ce_payload_reached(progress, state.last_ce_payload) || saw_wait,
+                                    "I4: freed CPU before UvmCh tracker passed"
+                                );
+                            }
+                            PlanStep::ReleaseVramChunk { chunk } => {
+                                assert_eq!(
+                                    flush,
+                                    FlushOutcome::Done,
+                                    "I4: released VRAM on {flush:?}"
+                                );
+                                assert!(uvm_ch_valid, "I4: released VRAM after UvmCh::Invalid!");
+                                assert!(
+                                    ce_payload_reached(progress, state.last_ce_payload) || saw_wait,
+                                    "I4: released VRAM before UvmCh tracker passed"
+                                );
+                                assert_eq!(Some(chunk), state.vram_chunk);
+                            }
+                            PlanStep::QuarantineVramChunk { .. } => {
+                                assert!(!uvm_ch_valid || flush == FlushOutcome::Failed);
+                                if flush == FlushOutcome::Failed {
+                                    cov_failed_flush_quarantine += 1;
+                                }
+                            }
+                            PlanStep::DeferTeardown => {
+                                assert_eq!(flush, FlushOutcome::Deferred);
+                                cov_deferred_teardown += 1;
+                            }
+                            PlanStep::UnmapCpu { .. } | PlanStep::RevokeAllGpuTrees { .. } => {}
+                            other => panic!("unexpected teardown step: {other:?}"),
+                        }
+                    }
+                    // Also check pool.release_in_use_chunk never returns to RM after Invalid!
+                    if !uvm_ch_valid && let Some(c) = state.vram_chunk {
+                        let mut pool_clone = pool.clone();
+                        assert_eq!(
+                            pool_clone.release_in_use_chunk(c, FlushOutcome::Done),
+                            ChunkReleaseAction::QuarantineForever
+                        );
+                    }
+                }
+            }
+        }
+
+        // End-of-round teardown: execute full teardown and verify zero RM returns after Invalid.
+        let end_td = plan_block_teardown(
+            &live,
+            &PageMask::empty(),
+            &state,
+            &TeardownContext {
+                uvm_ch_valid,
+                uvm_ch_progress: uvm_ch_completed,
+                flush: Some(FlushOutcome::Done),
+            },
+            &mut masks,
+        );
+        for &s in end_td.steps() {
+            match s {
+                PlanStep::UnmapCpu { .. } => state.apply_unmap_cpu(&masks.cpu_unmap),
+                PlanStep::RevokeAllGpuTrees { .. } => {
+                    unmap_window(&mut tree, win, &masks.gpu_revoke);
+                    state.apply_revoke_all_gpu(&masks.gpu_revoke);
+                }
+                PlanStep::ReleaseVramChunk { chunk } => {
+                    assert!(uvm_ch_valid, "I4: VRAM released after Invalid");
+                    let act = pool.release_in_use_chunk(chunk, FlushOutcome::Done);
+                    assert_eq!(act, ChunkReleaseAction::ReleaseToRm(chunk));
+                }
+                PlanStep::QuarantineVramChunk { chunk } => {
+                    let act = pool.release_in_use_chunk(chunk, FlushOutcome::Done);
+                    assert_eq!(act, ChunkReleaseAction::QuarantineForever);
+                }
+                PlanStep::FreeCpuChunks | PlanStep::WaitUvmChTracker { .. } => {}
+                other => panic!("unexpected end teardown step: {other:?}"),
+            }
+        }
+        if !uvm_ch_valid {
+            pool.drain_for_session_stop(|_| rm_returned_after_invalid += 1);
+        }
+        assert_eq!(rm_returned_after_invalid, 0);
+        // Zero live GPU translations remain after teardown.
+        assert!((0..PAGES_PER_BLOCK).all(|p| translation(&tree, win, p).is_none()));
+        live.clear_all_in_place();
+    }
+
+    // Prove every S5 path and failure mode was meaningfully exercised across the 300 seeds.
+    assert!(cov_gpu_vram > 100, "cov_gpu_vram={cov_gpu_vram}");
+    assert!(cov_cpu_mig > 50, "cov_cpu_mig={cov_cpu_mig}");
+    assert!(cov_merge_2m > 10, "cov_merge_2m={cov_merge_2m}");
+    assert!(
+        cov_pool_empty_fallback > 50,
+        "cov_pool_empty_fallback={cov_pool_empty_fallback}"
+    );
+    assert!(
+        cov_invalid_sigbus > 10,
+        "cov_invalid_sigbus={cov_invalid_sigbus}"
+    );
+    assert!(
+        cov_session_stop_sigbus > 10,
+        "cov_session_stop_sigbus={cov_session_stop_sigbus}"
+    );
+    assert!(
+        cov_failed_flush_quarantine > 50,
+        "cov_failed_flush_quarantine={cov_failed_flush_quarantine}"
+    );
+    assert!(
+        cov_deferred_teardown > 50,
+        "cov_deferred_teardown={cov_deferred_teardown}"
+    );
+    assert!(cov_accessed_by > 20, "cov_accessed_by={cov_accessed_by}");
+}
