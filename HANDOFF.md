@@ -1,6 +1,6 @@
 # Rust NVIDIA driver reconstruction: handoff
 
-Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`, the S3 step a offline note on branch `managed-s3a`, corrected on `managed-s3a-fix1`, the S3 step b offline note on branch `managed-s3b`, the S4a offline note on branch `managed-s4a`, its fix 1 on `managed-s4a-fix1`, and the S4b offline note on branch `managed-s4b`) below. The previous handoff, with the full dated history
+Written 2026-11-23 UTC for an agent taking over; updated **2026-12-03 05:15 CET** (sections 0-managed and 0-scrub; 0-managed S2 step A, step B and step C offline notes added later on branch `managed-s2`, the S3 step a offline note on branch `managed-s3a`, corrected on `managed-s3a-fix1`, the S3 step b offline note on branch `managed-s3b`, the S4a offline note on branch `managed-s4a`, its fix 1 on `managed-s4a-fix1`, the S4b offline note on branch `managed-s4b`, and its fix 1 on `managed-s4b-fix1`) below. The previous handoff, with the full dated history
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
@@ -377,7 +377,8 @@ Stock citations are to open-gpu-kernel-modules 620.73.04 `kernel-open/nvidia-uvm
   its `uvm_managed=2` stays 2 (no page tree can need servicing there).
 - mmap (`managed_map_cpu_gpu` -> `uvm_managed::map_range(.., lazy)`): with mode 2 in effect, the block path eligible and
   every GPU of the process's page trees servicing faults (`uvm_r620::tree_service`: mode 3, the replayable buffer
-  registered for that GPU, not owed, not lost, the servicer running, and `ga10x_uvmch::takes_pushes`; asked before
+  registered for that GPU, not owed, not lost, the servicer running; the non-replayable client shadow buffer
+  registered, not owed, its queue header readable (fix 1); and `ga10x_uvmch::takes_pushes`; asked before
   `managed_sem`, `managed::lazy_choice`), only the block table is kvzalloc'd and filled in (every page live, no block
   backed, nothing mapped, no invalidate), as stock's `uvm_va_range_create_mmap` (uvm_va_range.c:237-270, the table at
   :226-230). `MAX_MANAGED_BYTES` is gone: `managed::mmap_length_ok` bounds a lazy range by VA only (a u32 page count,
@@ -416,6 +417,25 @@ Stock citations are to open-gpu-kernel-modules 620.73.04 `kernel-open/nvidia-uvm
   signal already) leaves their unpopulated blocks without a servicer; the GPU's next access to one hangs until its
   channel is RC'd or the process ends. New mmaps then run as mode 1. A migrate populates whole blocks, not stock's
   per-page region.
+- Fix 1 (branch `managed-s4b-fix1` from `managed-s4b` 07fb5809; offline only): review finding, readiness read the
+  replayable buffer only. `nr_register` runs after the replayable registration and can fail on its own (no size from
+  the probe, `nr_alloc_queue` or the page allocation under memory pressure as in run 055, the params, a DMA address,
+  the RPC's status or no answer), leaving replayable servicing on; a corrupt queue header also stops every
+  non-replayable pop. Mode 2 then handed out lazy ranges, and a cuMemcpy HtoD/DtoH (or a CE cuMemsetD32, U6) into an
+  unpopulated block would have been an RC. Stock has no such half state: `uvm_parent_gpu_fault_buffer_init` fails the
+  GPU when the non-replayable init fails (uvm_gpu_replayable_faults.c:247-282, :272-274). Now `managed::TreeService`
+  has `non_replayable` and `tree_ready` answers `NotReady::NonReplayable` (4) after the fault buffer and before the
+  channel; `uvm_r620::services` reads both under one service-mutex hold (`f.nr.registered && !f.nr.owed &&
+  f.nr.corrupt == 0`) for `tree_service` and for `test_revoke_active` (`uvm_r620_test_revoke=1` now also needs the
+  shadow buffer: a CE access to a revoked block is the same fault). The run-055 case (the UVM channel's self-test
+  ENOMEM, channel Off) was already covered: no Ready channel means no replayable registration
+  (`r620_service::may_register`), so reason 1, and `takes_pushes` false. Lock order unchanged. New test
+  `a_gpu_without_its_non_replayable_buffer_takes_no_lazy_range`. Offline evidence (2026-12-09): `cargo fmt --check`,
+  clippy `-D warnings`, `cargo test --workspace` (1375 library tests), `make check` with `NV_RS_OGKM_620` (vectors
+  match), `make -j8 modules` (gate passed, largest stack 984, no memcpy/memset/memmove), QEMU guest with and without
+  `--iommu` (UVM checks mode 0 139, mode 1 146, mode 2 262, unchanged). Nothing on hardware; the kernel side of the
+  check has no host test. On hardware, item 3 with reason 4 never appears in a run whose registration printed the S4a
+  `non-replayable shadow buffer registered` line.
 - Lock order (`lock_order`, four paths added, `lazy_readiness_is_asked_before_managed_sem...` test): the readiness query
   takes the fault service mutex, then the UVM channel's producer, each alone, before `managed_sem` for writing (at the
   mmap under `mmap_lock` + `nv_rs_uvm_lock`, at a tree's creation under the RM API lock + `nv_rs_uvm_lock`); a
@@ -460,8 +480,14 @@ Stock citations are to open-gpu-kernel-modules 620.73.04 `kernel-open/nvidia-uvm
   3. Expected never in a clean run (stop signals below): `uvm_managed: uvm_managed=2 runs as 1, managed memory is
      populated at mmap (uvm_r620_faults in effect, loads that fell back, 0, 0)` (load) and `uvm_managed: uvm_managed=2
      runs as mode 1 for a GPU that does not service faults (0 mmap backed at mmap | 1 lazy ranges filled for a new
-     tree, gpu, 1 fault buffer | 2 UVM channel | 3 not R620, count)` (first 16 since load). One of the latter is
-     expected if a process mmaps managed memory before the GPU's buffer is registered; the TESTS below do not.
+     tree, gpu, 1 fault buffer | 2 UVM channel | 3 not R620 | 4 non-replayable buffer, count)` (first 16 since load).
+     One of the latter is expected if a process mmaps managed memory before the GPU's buffer is registered; the TESTS
+     below do not. Reason 4 follows an S4a `R620 faults: no non-replayable shadow buffer, CE and PBDMA faults stay
+     with GSP-RM` or `R620 faults: REGISTER_CLIENT_SHADOW_FAULT_BUFFER failed` line at the registration (or a
+     `non-replayable queue's header is not what was initialized` line later): from then on, until the session's last
+     UVM release, every managed mmap of a process with that GPU runs as mode 1 (eager, 256 MiB bound) and a new tree of
+     it gets the lazy ranges populated and mapped, because a copy-engine access to an unpopulated block would be a
+     non-replayable fault that GSP-RM handles itself (an RC). Either S4a line is itself a stop signal for these TESTS.
   - api_bench (`API_BENCH_ONLY=managed`, the S1 TESTS file with `uvm_managed=2 uvm_r620_faults=3`) against the stock
     leg: `managed_alloc_256m` 20-100 us (stock 21-27 us; S1 11600-16000 us); `managed_gpu_touch` 15-23 GB/s (the CPU
     memset populated the 128 blocks, so the GPU's first touch is 128 replayable faults, each a 2 MiB SYS PTE: a

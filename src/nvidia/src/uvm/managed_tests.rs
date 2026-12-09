@@ -822,6 +822,7 @@ fn mode_2_needs_faults_mode_3_else_it_runs_as_1() {
 const READY: TreeService = TreeService {
     r620: true,
     servicing: true,
+    non_replayable: true,
     channel: true,
 };
 
@@ -868,6 +869,50 @@ fn a_lazy_mmap_needs_every_tree_of_the_process_ready() {
         Err(NotReady::FaultBuffer)
     );
     assert_eq!(tree_ready(READY), Ok(()));
+}
+
+/// The replayable buffer serviced but not the non-replayable shadow buffer (`nr_register` failed under memory pressure,
+/// its RPC failed, no size from the probe, or the queue's header went unreadable): a copy-engine access to an
+/// unpopulated lazy block would be a non-replayable fault that GSP-RM handles itself (an RC), so the GPU takes no lazy
+/// range and a new tree of it gets the process's lazy ranges populated and mapped. Stock has no such half state
+/// (uvm_gpu_replayable_faults.c:247-282, :272-274).
+#[test]
+fn a_gpu_without_its_non_replayable_buffer_takes_no_lazy_range() {
+    let no_nr = TreeService {
+        non_replayable: false,
+        ..READY
+    };
+    assert_eq!(tree_ready(no_nr), Err(NotReady::NonReplayable));
+    assert_eq!(lazy_choice(2, [no_nr]), Err(NotReady::NonReplayable));
+    assert_eq!(lazy_choice(2, [READY, no_nr]), Err(NotReady::NonReplayable));
+    // mode 1 is what it was
+    assert_eq!(lazy_choice(1, [no_nr]), Ok(false));
+    // the replayable buffer decides first, the channel after the shadow buffer
+    assert_eq!(
+        tree_ready(TreeService {
+            servicing: false,
+            non_replayable: false,
+            ..READY
+        }),
+        Err(NotReady::FaultBuffer)
+    );
+    assert_eq!(
+        tree_ready(TreeService {
+            non_replayable: false,
+            channel: false,
+            ..READY
+        }),
+        Err(NotReady::NonReplayable)
+    );
+    // its code in the klog line (`lazy_fallback_note`)
+    assert_eq!(NotReady::NonReplayable as u32, 4);
+    // a new tree of such a GPU: every live lazy block is populated (zeroed) and mapped into it
+    let ready = tree_ready(no_nr).is_ok();
+    assert!(!ready);
+    let s = steps(Need::NewTree { ready }, true, false, false).unwrap();
+    assert!(s.populate.is_some_and(|p| p.zero));
+    assert!(s.map);
+    assert!(!s.insert_cpu);
 }
 
 #[test]

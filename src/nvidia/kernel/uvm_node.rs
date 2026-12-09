@@ -139,12 +139,14 @@ fn tree_service(_gpu_id: u32) -> nv_rs_core::uvm::managed::TreeService {
     nv_rs_core::uvm::managed::TreeService {
         r620: false,
         servicing: false,
+        non_replayable: false,
         channel: false,
     }
 }
 
 /// Stage S4b: whether a new managed mmap of `owner` is lazy (`managed::lazy_choice`): `uvm_managed=2` in effect, the
-/// block path ([`uvm_managed::eligible`]) and every GPU of the owner's page trees servicing faults. A GPU that does not
+/// block path ([`uvm_managed::eligible`]) and every GPU of the owner's page trees servicing faults, replayable and
+/// non-replayable (a copy-engine access to an unpopulated block is a non-replayable fault). A GPU that does not
 /// makes the mmap run as mode 1 (eager, the 256 MiB bound), counted and noted (plan S4b: "Fallback: a GPU whose fault
 /// buffer or UvmCh is not Ready runs mode 1, with a klog line and a counter"). The caller holds `mmap_lock` and
 /// `nv_rs_uvm_lock` (no page tree comes or goes meanwhile) and nothing of `managed_sem`.

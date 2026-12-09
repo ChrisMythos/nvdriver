@@ -772,6 +772,12 @@ pub struct TreeService {
     /// Mode 3 services that GPU's faults: the replayable buffer registered, not owed to a stopping worker, not lost,
     /// the servicer running.
     pub servicing: bool,
+    /// Mode 3 also services that GPU's non-replayable faults (copy engine, PBDMA): the client shadow buffer
+    /// registered, not owed, its queue readable. Stock never runs a GPU with one buffer and not the other:
+    /// `uvm_parent_gpu_fault_buffer_init` fails the GPU when the non-replayable init fails
+    /// (uvm_gpu_replayable_faults.c:247-282, the non-replayable step at :272-274). Without it a copy-engine access to
+    /// an unpopulated lazy block is a fault GSP-RM handles itself (an RC of the process's channel).
+    pub non_replayable: bool,
     /// The UVM kernel channel of that GPU takes pushes (its replays, cancels and invalidates).
     pub channel: bool,
 }
@@ -785,6 +791,9 @@ pub enum NotReady {
     Channel = 2,
     /// Not the R620 GPU.
     NotR620 = 3,
+    /// Its replayable buffer is serviced but its non-replayable shadow buffer is not (not registered, owed, or its
+    /// queue unreadable).
+    NonReplayable = 4,
 }
 
 /// Whether the GPU of one tree services faults on lazy blocks.
@@ -795,6 +804,9 @@ pub const fn tree_ready(t: TreeService) -> Result<(), NotReady> {
     if !t.servicing {
         return Err(NotReady::FaultBuffer);
     }
+    if !t.non_replayable {
+        return Err(NotReady::NonReplayable);
+    }
     if !t.channel {
         return Err(NotReady::Channel);
     }
@@ -802,9 +814,9 @@ pub const fn tree_ready(t: TreeService) -> Result<(), NotReady> {
 }
 
 /// How a new managed mmap is backed in managed mode `mode` (in effect) with the process's page trees `trees`:
-/// `Ok(true)` lazily (mode 2 and every tree's GPU services faults; no tree at all is fine: a tree created later is
-/// handled at its creation, [`Need::NewTree`]); `Ok(false)` eagerly because the mode is not 2; `Err` eagerly, as
-/// mode 1, because of the first GPU that is not ready (the kernel notes it and counts it).
+/// `Ok(true)` lazily (mode 2 and every tree's GPU services faults, replayable and non-replayable; no tree at all is
+/// fine: a tree created later is handled at its creation, [`Need::NewTree`]); `Ok(false)` eagerly because the mode is
+/// not 2; `Err` eagerly, as mode 1, because of the first GPU that is not ready (the kernel notes it and counts it).
 pub fn lazy_choice(
     mode: u32,
     trees: impl IntoIterator<Item = TreeService>,
