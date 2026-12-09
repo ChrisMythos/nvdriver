@@ -4492,15 +4492,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         )
     }
 
-    /// 0x40 (`memory::video`): frames of the GPU's physical memory allocator.
-    fn video_memory(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
-        let Some(device) = self.device_above(object) else {
-            return status::INVALID_OBJECT_PARENT;
-        };
+    /// Looks up the video-memory heap facts of `gpu`: `(region, turing_kinds, r620_session)`.
+    fn video_region_facts(&mut self, gpu: u32) -> Result<(VideoRegion, bool, bool), NvStatus> {
         // An Ada GPU run by GSP-RM 620 (its R620 identity was copied at open) has the Turing
-        // memory manager, which picks the kind itself (`memmgrChooseKind_TU102`). A GPU of the R620
-        // session gets its grants zeroed before they are handed out (`OsMemory::zero_video`).
-        let (region, turing_kinds, r620) = match self.gpus.facts_mut(device.gpu_id) {
+        // memory manager, which picks the kind itself (`memmgrChooseKind_TU102`). A GPU of the
+        // R620 session gets its grants zeroed before they are handed out (`OsMemory::zero_video`).
+        let (region, turing_kinds, r620) = match self.gpus.facts_mut(gpu) {
             Some(facts) if facts.boot0 != 0 => (
                 facts.video,
                 facts.r620_identity.boot42.is_some(),
@@ -4510,22 +4507,208 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         };
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
-            return status::NOT_SUPPORTED;
+            return Err(status::NOT_SUPPORTED);
         };
-        if !self.classes.memory.has_room() {
-            return status::INSUFFICIENT_RESOURCES;
-        }
+        Ok((region, turing_kinds, r620))
+    }
+
+    /// Arms and reaps the S12 scrub-on-free list for `gpu` when `r620` is true and the
+    /// copy-engine scrubber is not Off (`_pmaCheckScrubbedPages`, `phys_mem_allocator.c:806-810`).
+    fn prepare_video_scrub(&mut self, gpu: u32, region: &VideoRegion, r620: bool) -> bool {
         // Scrub-on-free (VRAM scrub plan S12): while the R620 GPU's copy-engine scrubber is in use (not Off:
         // `r620_scrub_ce=2` and it was built), frees hand their frames to it and grants zero only what may still hold
         // someone else's data. The list is armed for the session's region here, the first time; then the pending items
         // the scrubber completed are reaped (`_pmaCheckScrubbedPages` before the scan, phys_mem_allocator.c:806-810).
         // With the scrubber Off (`r620_scrub_ce` 0 or 1, and every other GPU) none of this runs: Stage 1 as before.
         let scrubbing = r620
-            && self.os.vidmem_scrubber(device.gpu_id) != memory::ScrubberState::Off
-            && self.classes.memory.scrub_arm(device.gpu_id, &region);
+            && self.os.vidmem_scrubber(gpu) != memory::ScrubberState::Off
+            && self.classes.memory.scrub_arm(gpu, region);
         if scrubbing {
-            self.classes.memory.scrub_reap(device.gpu_id, self.os);
+            self.classes.memory.scrub_reap(gpu, self.os);
         }
+        scrubbing
+    }
+
+    /// Zeroes a newly granted video-memory extent when `zero` is `true` (normal RM allocations:
+    /// `engine.scrub_video_memory` plus R620 `zero_grant`/`zero_grant_dirty`). When `zero` is
+    /// `false` (UVM VRAM chunks: `block_zero_new_gpu_chunk`, `uvm_va_block.c:2740-2850`), does
+    /// nothing and returns `Ok(())`.
+    #[inline(never)]
+    fn zero_video_grant(
+        &mut self,
+        gpu: u32,
+        granted: &memory::Video,
+        r620: bool,
+        scrubbing: bool,
+        zero: bool,
+    ) -> Result<(), NvStatus> {
+        if !zero {
+            return Ok(());
+        }
+        let scrub_status = self.engine.scrub_video_memory(
+            gpu,
+            granted.offset,
+            granted.size,
+            &self.classes.channels,
+        );
+        if scrub_status != status::OK {
+            return Err(scrub_status);
+        }
+        // Stock hands out only frames its PMA scrubbed on free (PMA_ALLOCATE_RESULT_IS_ZERO,
+        // phys_mem_allocator.c:686-693). Without scrub-on-free (the scrubber Off: Stage 1) the whole grant is
+        // zeroed here, before any object or reply exists (`memory::zero_grant`: the CPU path, or the copy-engine
+        // scrubber's memset when it is Valid but the list could not be armed); with it, only the part of the grant
+        // that may still hold someone else's data (`Table::zero_grant_dirty`: the frames the copy engine scrubbed on
+        // free are zero already). A grant that cannot be zeroed is refused (stock's INVALID_STATE while its
+        // scrubber is invalid, phys_mem_allocator.c:777-788): nothing was recorded, so the frames simply stay free.
+        // Frames a memset may still write are kept for the session instead, as a row no client owns, so no later
+        // owner's data meets it.
+        if r620 {
+            // Only a Valid copy-engine scrubber can leave frames that must be kept (`GrantZero::Kept`): the row that
+            // keeps them takes a slot reserved here, before anything is submitted, so keeping them never depends on
+            // an allocation (the table grows on demand; `has_room` above is always true for it). A table that cannot
+            // grow refuses the grant before any memset, its frames still free. Nothing is reserved otherwise, so
+            // `r620_scrub_ce` 0 and 1 take exactly the Stage 1 path.
+            if self.os.vidmem_scrubber(gpu) == memory::ScrubberState::Valid
+                && !self.classes.memory.reserve_slot()
+            {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+            let zeroed = if scrubbing {
+                self.classes.memory.zero_grant_dirty(self.os, gpu, granted)
+            } else {
+                memory::zero_grant(self.os, gpu, granted)
+            };
+            match zeroed {
+                memory::GrantZero::Zeroed => {}
+                memory::GrantZero::Refused(refused) => return Err(refused),
+                memory::GrantZero::Kept(refused) => {
+                    let kept = memory::Object {
+                        client: 0,
+                        handle: 0,
+                        gpu,
+                        size: granted.size,
+                        backing: Backing::Video {
+                            offset: granted.offset,
+                            bytes: granted.size,
+                            page: granted.page,
+                            pte_kind: granted.pte_kind,
+                        },
+                        p2p: 0,
+                        duped: false,
+                    };
+                    // the slot reserved above: nothing was inserted into the table since, so the row goes in
+                    let kept = self.classes.memory.keep_video(&kept);
+                    debug_assert!(kept, "frames a memset may still write must be kept");
+                    return Err(refused);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Allocates a contiguous physical video-memory grant of `size` bytes aligned to `align` with
+    /// PTE kind `kind` from `gpu`'s physical allocator (factored out of [`Self::video_memory`];
+    /// stock `pmaAllocatePages`, `phys_mem_allocator.c:596-1125`).
+    ///
+    /// Normal RM grants pass `zero = true`; UVM chunk grants pass `zero = false` because UVM
+    /// CE-zeroes every page it does not copy before mapping (`block_zero_new_gpu_chunk`,
+    /// `uvm_va_block.c:2740-2850`). Does not insert an object or chunk entry into `Table`.
+    #[inline(never)]
+    pub fn video_grant(
+        &mut self,
+        gpu: u32,
+        size: u64,
+        align: u64,
+        kind: u8,
+        zero: bool,
+    ) -> Result<memory::Video, NvStatus> {
+        let (region, _, r620) = self.video_region_facts(gpu)?;
+        let scrubbing = self.prepare_video_scrub(gpu, &region, r620);
+        let granted = match self
+            .classes
+            .memory
+            .video_alloc_raw(gpu, &region, size, align, kind)
+        {
+            Ok(granted) => granted,
+            Err(status::NO_MEMORY) if scrubbing => {
+                let page = if size.is_multiple_of(memory::PAGE_2M) && align >= memory::PAGE_2M {
+                    memory::PAGE_2M
+                } else {
+                    memory::FRAME
+                };
+                let pages = size / page;
+                if !self
+                    .classes
+                    .memory
+                    .scrub_wait_for(gpu, pages, page, self.os)
+                {
+                    return Err(status::NO_MEMORY);
+                }
+                self.classes
+                    .memory
+                    .video_alloc_raw(gpu, &region, size, align, kind)?
+            }
+            Err(refused) => return Err(refused),
+        };
+        self.zero_video_grant(gpu, &granted, r620, scrubbing, zero)?;
+        Ok(granted)
+    }
+
+    /// Allocates one 2 MiB UVM VRAM chunk on `gpu` with PTE `kind` (typically
+    /// `PTE_KIND_GENERIC_MEMORY = 0x06`, `uvm_turing_mmu.c:314`) and `zero = false`
+    /// (`block_zero_new_gpu_chunk`, `uvm_va_block.c:2740-2850`), recording it in
+    /// `Table::uvm_chunks` (never a client-0/handle-0 row). Returns `(slab_id, phys_base)`.
+    #[inline(never)]
+    pub fn alloc_uvm_vram_chunk(&mut self, gpu: u32, kind: u8) -> Result<(u32, u64), NvStatus> {
+        let granted = self.video_grant(
+            gpu,
+            memory::UVM_CHUNK_SIZE,
+            memory::UVM_CHUNK_SIZE,
+            kind,
+            false,
+        )?;
+        let slab_id = self.classes.memory.insert_uvm_chunk(gpu, granted)?;
+        Ok((slab_id, granted.offset))
+    }
+
+    /// Releases (or quarantines forever when `quarantine` is `true`, i.e., `UvmCh` is `Invalid`)
+    /// a UVM VRAM chunk previously returned by [`Self::alloc_uvm_vram_chunk`].
+    ///
+    /// When `quarantine` is `true`, marks the slab entry quarantined in `Table::uvm_chunks` so
+    /// its frames never return to the physical allocator or scrubber for the rest of the session.
+    /// When `quarantine` is `false`, routes through `Table::release_uvm_chunk` ->
+    /// `Table::release_backing` (applying stale-TLB quarantine and S12 scrub-on-free).
+    #[inline(never)]
+    pub fn free_uvm_vram_chunk(
+        &mut self,
+        gpu: u32,
+        slab_id: u32,
+        quarantine: bool,
+    ) -> memory::UvmChunkRelease {
+        if quarantine {
+            return if self.classes.memory.quarantine_uvm_chunk(gpu, slab_id) {
+                memory::UvmChunkRelease::Quarantined
+            } else {
+                memory::UvmChunkRelease::NotFound
+            };
+        }
+        self.classes.memory.release_uvm_chunk(gpu, slab_id, self.os)
+    }
+
+    /// 0x40 (`memory::video`): frames of the GPU's physical memory allocator.
+    fn video_memory(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
+        let Some(device) = self.device_above(object) else {
+            return status::INVALID_OBJECT_PARENT;
+        };
+        let (region, turing_kinds, r620) = match self.video_region_facts(device.gpu_id) {
+            Ok(facts) => facts,
+            Err(refused) => return refused,
+        };
+        if !self.classes.memory.has_room() {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        let scrubbing = self.prepare_video_scrub(device.gpu_id, &region, r620);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
         let mut need = None;
@@ -4573,66 +4756,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             put(&mut reply, 32, u32::from(kind));
             granted.pte_kind = kind;
         }
-        let scrub_status = self.engine.scrub_video_memory(
-            device.gpu_id,
-            granted.offset,
-            granted.size,
-            &self.classes.channels,
-        );
-        if scrub_status != status::OK {
-            return scrub_status;
-        }
-        // Stock hands out only frames its PMA scrubbed on free (PMA_ALLOCATE_RESULT_IS_ZERO,
-        // phys_mem_allocator.c:686-693). Without scrub-on-free (the scrubber Off: Stage 1) the whole grant is
-        // zeroed here, before any object or reply exists (`memory::zero_grant`: the CPU path, or the copy-engine
-        // scrubber's memset when it is Valid but the list could not be armed); with it, only the part of the grant
-        // that may still hold someone else's data (`Table::zero_grant_dirty`: the frames the copy engine scrubbed on
-        // free are zero already). A grant that cannot be zeroed is refused (stock's INVALID_STATE while its
-        // scrubber is invalid, phys_mem_allocator.c:777-788): nothing was recorded, so the frames simply stay free.
-        // Frames a memset may still write are kept for the session instead, as a row no client owns, so no later
-        // owner's data meets it.
-        if r620 {
-            // Only a Valid copy-engine scrubber can leave frames that must be kept (`GrantZero::Kept`): the row that
-            // keeps them takes a slot reserved here, before anything is submitted, so keeping them never depends on
-            // an allocation (the table grows on demand; `has_room` above is always true for it). A table that cannot
-            // grow refuses the grant before any memset, its frames still free. Nothing is reserved otherwise, so
-            // `r620_scrub_ce` 0 and 1 take exactly the Stage 1 path.
-            if self.os.vidmem_scrubber(device.gpu_id) == memory::ScrubberState::Valid
-                && !self.classes.memory.reserve_slot()
-            {
-                return status::INSUFFICIENT_RESOURCES;
-            }
-            let zeroed = if scrubbing {
-                self.classes
-                    .memory
-                    .zero_grant_dirty(self.os, device.gpu_id, &granted)
-            } else {
-                memory::zero_grant(self.os, device.gpu_id, &granted)
-            };
-            match zeroed {
-                memory::GrantZero::Zeroed => {}
-                memory::GrantZero::Refused(refused) => return refused,
-                memory::GrantZero::Kept(refused) => {
-                    let kept = memory::Object {
-                        client: object.client,
-                        handle: object.handle,
-                        gpu: device.gpu_id,
-                        size: granted.size,
-                        backing: Backing::Video {
-                            offset: granted.offset,
-                            bytes: granted.size,
-                            page: granted.page,
-                            pte_kind: granted.pte_kind,
-                        },
-                        p2p: 0,
-                        duped: false,
-                    };
-                    // the slot reserved above: nothing was inserted into the table since, so the row goes in
-                    let kept = self.classes.memory.keep_video(&kept);
-                    debug_assert!(kept, "frames a memset may still write must be kept");
-                    return refused;
-                }
-            }
+        if let Err(refused) = self.zero_video_grant(device.gpu_id, &granted, r620, scrubbing, true)
+        {
+            return refused;
         }
         let rc = self.memory_entry(
             object,

@@ -337,8 +337,8 @@ impl OsMemory for KernelOs {
         NvStatus(unsafe { nv_rs_rmapi_os_kernel_write(pages, offset, bytes.as_ptr(), bytes.len()) })
     }
     /// The R620 GPU's TLBs may be stale (a downgrade invalidate failed and none succeeded since,
-    /// `gsp_client::r620_tlb_stale`): video memory its last object gives back is kept for good, the policy
-    /// [`Self::free_pages`] applies to system memory.
+    /// `gsp_client::r620_tlb_stale`): video memory its last object or UVM VRAM chunk gives back is
+    /// kept for good, the policy [`Self::free_pages`] applies to system memory.
     fn video_reuse_blocked(&mut self, _gpu: u32) -> bool {
         #[cfg(not(nv_rs_edu_guest))]
         if crate::gsp_client::r620_tlb_stale(_gpu) {
@@ -347,11 +347,12 @@ impl OsMemory for KernelOs {
         false
     }
     /// Zeroes a client video memory grant of the R620 GPU before it is handed out (`OsMemory::zero_video`; the core
-    /// asks only for a GPU of the R620 session): CPU stores through the GSP-client layer's write-combined BAR1
-    /// mapping, on this thread (`gsp_client::r620_zero_client_video`). Fails closed: a grant that cannot be zeroed is
-    /// refused with INVALID_STATE, stock's status while its scrubber is invalid (phys_mem_allocator.c:777-788). The
-    /// `r620_vram_zero=0` module parameter (A/B timing only, unsafe) skips the zero, as stock's RMDisableScrubOnFree
-    /// skips its scrub (mem_mgr.c:243-251).
+    /// asks only for a GPU of the R620 session with `zero = true`, skipping UVM VRAM chunk grants which UVM
+    /// CE-zeroes before mapping per `block_zero_new_gpu_chunk`, `uvm_va_block.c:2740-2850`): CPU stores through the
+    /// GSP-client layer's write-combined BAR1 mapping, on this thread (`gsp_client::r620_zero_client_video`). Fails
+    /// closed: a grant that cannot be zeroed is refused with INVALID_STATE, stock's status while its scrubber is
+    /// invalid (phys_mem_allocator.c:777-788). The `r620_vram_zero=0` module parameter (A/B timing only, unsafe) skips
+    /// the zero, as stock's RMDisableScrubOnFree skips its scrub (mem_mgr.c:243-251).
     fn zero_video(&mut self, gpu: u32, offset: u64, bytes: u64, pte_kind: u8) -> NvStatus {
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -420,6 +421,20 @@ impl OsMemory for KernelOs {
         crate::ga10x_scrub::invalidate(gpu);
         #[cfg(nv_rs_edu_guest)]
         let _ = gpu;
+    }
+}
+
+/// Maps an RM `NvStatus` from a UVM VRAM pool operation (`video_grant` / `insert_uvm_chunk`)
+/// to a negative Linux errno for kernel-side UVM callers.
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+pub(super) fn nv_status_to_errno(st: NvStatus) -> i32 {
+    match st {
+        status::NO_MEMORY | status::INSUFFICIENT_RESOURCES => -12, // -ENOMEM
+        status::INVALID_ARGUMENT => -22,                           // -EINVAL
+        status::NOT_SUPPORTED => -95,                              // -EOPNOTSUPP
+        status::INVALID_STATE | status::GPU_IS_LOST => -19,        // -ENODEV
+        _ => -5,                                                   // -EIO
     }
 }
 

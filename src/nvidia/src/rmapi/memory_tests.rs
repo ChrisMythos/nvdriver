@@ -14,13 +14,14 @@
 //!
 //! The provider answers a video memory mapping with NO_MEMORY: that is what the original
 //! answers in the oracle's fixture, which has no BAR1 address space.
+use super::channel::NoEngine;
 use super::client::UserWrites;
 use super::escape;
 use super::gpu::GpuFacts;
 use super::memory::{
     zero_grant, Backing, Extent, GrantZero, MappingContext, NoOs, Object, OsMemory, OsToken,
-    ScrubFailure, ScrubList, ScrubberState, SweepSkip, Table, Video, VideoRegion, DIRTY_SLOTS,
-    PARAMS, SCRUB_ID_NEVER, SCRUB_ITEMS,
+    ScrubFailure, ScrubList, ScrubberState, SweepSkip, Table, UvmChunkRelease, Video, VideoRegion,
+    DIRTY_SLOTS, PARAMS, SCRUB_ID_NEVER, SCRUB_ITEMS, UVM_CHUNK_SIZE,
 };
 use super::node::{Call, ControlNode, Step};
 use super::server::Caller;
@@ -2090,4 +2091,432 @@ fn sweep_skip_falls_back_to_the_live_rows_when_its_scratch_cannot_grow() {
         Some(status::INSUFFICIENT_RESOURCES)
     );
     capped::LIMIT.with(|l| l.set(usize::MAX));
+}
+
+// ---- Managed Plan S5a: UVM VRAM pool chunks (`Table::uvm_chunks`, `video_grant`) ----
+
+fn r620_node(region: VideoRegion) -> (Box<Node>, u32) {
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100();
+    let gpu_id = gpu.card.gpu_id;
+    let mut facts = GpuFacts::new(0x1920_00a1, 0x2684_10de, 0x1690_10de, 0xa1);
+    facts.video = Some(region);
+    facts.r620_identity.boot42 = Some(0x1920_00a1);
+    gpu.facts = Some(facts);
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    (node, gpu_id)
+}
+
+/// UVM VRAM chunks live in `Table::uvm_chunks`, never overlap RM objects, export pins, UVM
+/// external mapping pins or each other, are never stored as client-0/handle-0 rows
+/// (`drop_video_orphan` safety), and are accurately accounted in `video_allocated_bytes`,
+/// `video_heap_stats`, `video_extents`, and `has_backing_ref`.
+#[test]
+fn uvm_chunks_never_overlap_objects_pins_or_each_other_and_count_as_used() {
+    const KIND: u8 = crate::gpu::gsp_client::PTE_KIND_GENERIC_MEMORY;
+    let mut table: Table = Table::new();
+    let mut os = Recorder::default();
+
+    // Occupy three distinct extents via an RM object, an export-only pin, and a UVM-only pin.
+    let rm_obj = grant(&mut table, GPU, 1, 10);
+    let exp_obj = grant(&mut table, GPU, 1, 11);
+    let pin_obj = grant(&mut table, GPU, 1, 12);
+    assert!(table.pin_export(exp_obj.gpu, exp_obj.backing));
+    let uvm_pin = table.uvm_pin(1, 12).unwrap();
+    for handle in [11, 12] {
+        let removed = table.remove(1, handle).unwrap();
+        assert!(table.release_backing(&removed, &mut os));
+    }
+
+    // Allocate two 2 MiB UVM VRAM chunks on GPU and one on GPU + 1.
+    let (id1, base1) = table.alloc_uvm_chunk(GPU, &REGION, KIND).unwrap();
+    let (id2, base2) = table.alloc_uvm_chunk(GPU, &REGION, KIND).unwrap();
+    let (other_id, other_base) = table.alloc_uvm_chunk(GPU + 1, &REGION, KIND).unwrap();
+    assert_ne!(id1, 0);
+    assert_ne!(id2, 0);
+    assert_ne!(id1, id2);
+    assert_ne!(other_id, 0);
+    assert_eq!(base1 % UVM_CHUNK_SIZE, 0);
+    assert_eq!(base2 % UVM_CHUNK_SIZE, 0);
+    assert_eq!(other_base % UVM_CHUNK_SIZE, 0);
+
+    let ext1 = Extent {
+        base: base1,
+        last: base1 + UVM_CHUNK_SIZE - 1,
+    };
+    let ext2 = Extent {
+        base: base2,
+        last: base2 + UVM_CHUNK_SIZE - 1,
+    };
+    let overlaps = |a: Extent, b: Extent| a.base <= b.last && b.base <= a.last;
+    for existing in [extent(&rm_obj), extent(&exp_obj), extent(&pin_obj)] {
+        assert!(!overlaps(ext1, existing), "chunk 1 overlaps {existing:x?}");
+        assert!(!overlaps(ext2, existing), "chunk 2 overlaps {existing:x?}");
+    }
+    assert!(!overlaps(ext1, ext2), "chunks must not overlap each other");
+
+    // Subsequent RM `video_alloc` never collides with `uvm_chunks`.
+    let rm_after = grant(&mut table, GPU, 1, 13);
+    assert!(!overlaps(extent(&rm_after), ext1));
+    assert!(!overlaps(extent(&rm_after), ext2));
+
+    // Never stored as client-0/handle-0 rows: `drop_video_orphan` must not touch UVM chunks.
+    assert!(table.find(0, 0).is_none());
+    table.drop_video_orphan(GPU, base1);
+    table.drop_video_orphan(GPU, base2);
+    assert_eq!(table.uvm_chunk_count(GPU), 2);
+    assert_eq!(table.uvm_chunk_count(GPU + 1), 1);
+
+    // `has_backing_ref` recognizes UVM chunks per GPU.
+    let backing1 = Backing::Video {
+        offset: base1,
+        bytes: UVM_CHUNK_SIZE,
+        page: UVM_CHUNK_SIZE,
+        pte_kind: KIND,
+    };
+    assert!(table.has_backing_ref(GPU, backing1));
+    assert!(!table.has_backing_ref(GPU + 1, backing1));
+
+    // Accounted accurately in `video_allocated_bytes`, `video_heap_stats`, and `video_extents`.
+    let expected_gpu_bytes = size_of(&rm_obj)
+        + size_of(&exp_obj)
+        + size_of(&pin_obj)
+        + size_of(&rm_after)
+        + 2 * UVM_CHUNK_SIZE;
+    assert_eq!(table.video_allocated_bytes(GPU), Ok(expected_gpu_bytes));
+    assert_eq!(table.video_allocated_bytes(GPU + 1), Ok(UVM_CHUNK_SIZE));
+    assert_eq!(
+        table.video_heap_stats(GPU, REGION_EXTENT).map(|s| s.0),
+        Ok(expected_gpu_bytes)
+    );
+    let extents = table.video_extents(GPU).unwrap();
+    assert!(extents.contains(&ext1));
+    assert!(extents.contains(&ext2));
+
+    assert!(table.uvm_pin_put(uvm_pin, &mut os));
+}
+
+/// `release_uvm_chunk` routes through `release_backing`: normal frees return frames to the
+/// allocator, stale-TLB frees (`video_reuse_blocked == true`) quarantine in `uvm_chunks` without
+/// creating client-0/handle-0 rows, and S12 scrub-on-free submits async CE scrubs and cleans the
+/// dirty set once retired.
+#[test]
+fn release_uvm_chunk_routes_through_release_backing_with_stale_tlb_and_scrub_on_free() {
+    const KIND: u8 = crate::gpu::gsp_client::PTE_KIND_GENERIC_MEMORY;
+
+    // 1) Normal unarmed release returns frames immediately.
+    let mut table: Table = Table::new();
+    let mut os = Recorder::default();
+    let (id, base) = table.alloc_uvm_chunk(GPU, &REGION, KIND).unwrap();
+    let backing = Backing::Video {
+        offset: base,
+        bytes: UVM_CHUNK_SIZE,
+        page: UVM_CHUNK_SIZE,
+        pte_kind: KIND,
+    };
+    assert_eq!(
+        table.release_uvm_chunk(GPU, id, &mut os),
+        UvmChunkRelease::Released
+    );
+    assert_eq!(table.uvm_chunk_count(GPU), 0);
+    assert_eq!(table.video_allocated_bytes(GPU), Ok(0));
+    assert!(!table.has_backing_ref(GPU, backing));
+    assert_eq!(
+        table.release_uvm_chunk(GPU, id, &mut os),
+        UvmChunkRelease::NotFound
+    );
+    let (id_reused, base_reused) = table.alloc_uvm_chunk(GPU, &REGION, KIND).unwrap();
+    assert_eq!(base_reused, base, "freed chunk frames are reusable");
+    assert_eq!(
+        table.release_uvm_chunk(GPU, id_reused, &mut os),
+        UvmChunkRelease::Released
+    );
+
+    // 2) Stale-TLB quarantine (`video_reuse_blocked == true`) keeps frames out of allocator
+    // without creating any client-0/handle-0 row in `objects`.
+    let mut table: Table = Table::new();
+    let mut os = Recorder {
+        reuse_blocked: true,
+        ..Recorder::default()
+    };
+    let (id, base) = table.alloc_uvm_chunk(GPU, &REGION, KIND).unwrap();
+    assert_eq!(
+        table.release_uvm_chunk(GPU, id, &mut os),
+        UvmChunkRelease::Quarantined
+    );
+    assert!(
+        table.objects.iter().flatten().next().is_none(),
+        "must never create client-0/handle-0 rows"
+    );
+    table.drop_video_orphan(GPU, base);
+    assert_eq!(table.uvm_chunk_count(GPU), 1);
+    assert_eq!(table.uvm_chunk_quarantined_count(GPU), 1);
+    assert_eq!(table.video_allocated_bytes(GPU), Ok(UVM_CHUNK_SIZE));
+    assert!(table.has_backing_ref(GPU, backing));
+    let (_, base_next) = table.alloc_uvm_chunk(GPU, &REGION, KIND).unwrap();
+    assert!(base_next >= base + UVM_CHUNK_SIZE);
+    // Even after TLBs clear, the previously quarantined chunk stays quarantined.
+    os.reuse_blocked = false;
+    assert_eq!(
+        table.release_uvm_chunk(GPU, id, &mut os),
+        UvmChunkRelease::Quarantined
+    );
+    assert_eq!(table.uvm_chunk_quarantined_count(GPU), 1);
+
+    // 3) S12 scrub-on-free: Valid scrubber submits async CE scrub and cleans the dirty set;
+    // Invalid scrubber leaves the extent dirty without submitting.
+    let (mut table, mut os) = scrubbing();
+    let (id1, base1) = table.alloc_uvm_chunk(GPU, &REGION, KIND).unwrap();
+    let (id2, base2) = table.alloc_uvm_chunk(GPU, &REGION, KIND).unwrap();
+    assert_eq!(
+        table.release_uvm_chunk(GPU, id1, &mut os),
+        UvmChunkRelease::Released
+    );
+    assert_eq!(os.scrub_submits, [(base1, UVM_CHUNK_SIZE)]);
+    assert_eq!(os.scrub_kinds, [KIND]);
+    assert_eq!(table.scrub.pending(), 1);
+    // Pending scrub frames are not reallocated until retired.
+    let (id3, base3) = table.alloc_uvm_chunk(GPU, &REGION, KIND).unwrap();
+    assert_ne!(base3, base1);
+    assert!(base3 >= base2 + UVM_CHUNK_SIZE);
+    // Once retired, `base1` is allocatable again AND clean (removed from dirty set on submit).
+    os.scrub_done = 101;
+    assert_eq!(table.scrub_reap(GPU, &mut os), 1);
+    let (_, base1_again) = table.alloc_uvm_chunk(GPU, &REGION, KIND).unwrap();
+    assert_eq!(base1_again, base1);
+    assert_eq!(
+        table.zero_grant_dirty(
+            &mut os,
+            GPU,
+            &Video {
+                offset: base1,
+                size: UVM_CHUNK_SIZE,
+                page: UVM_CHUNK_SIZE,
+                pte_kind: KIND,
+            }
+        ),
+        GrantZero::Zeroed
+    );
+    assert_eq!(
+        os.scrub_submits.len(),
+        1,
+        "scrubbed-on-free chunk must not be re-zeroed as dirty"
+    );
+    // Release `id2` while scrubber is Invalid: no submit, extent added to dirty set.
+    table.scrub.dirty_take(REGION_EXTENT);
+    os.scrubber = ScrubberState::Invalid;
+    assert_eq!(
+        table.release_uvm_chunk(GPU, id2, &mut os),
+        UvmChunkRelease::Released
+    );
+    assert_eq!(os.scrub_submits.len(), 1);
+    assert_eq!(
+        table.scrub.dirty(),
+        [Extent {
+            base: base2,
+            last: base2 + UVM_CHUNK_SIZE - 1,
+        }]
+    );
+    let _ = id3;
+}
+
+/// Chunks quarantined on `UvmCh::Invalid` (`quarantine_uvm_chunk`) never return to the physical
+/// allocator or scrubber, even if `release_uvm_chunk` is called later; cross-GPU slab IDs are
+/// rejected without touching the owning GPU.
+#[test]
+fn quarantined_uvm_chunks_on_invalid_never_return_to_allocator_or_scrubber() {
+    const KIND: u8 = crate::gpu::gsp_client::PTE_KIND_GENERIC_MEMORY;
+    let (mut table, mut os) = scrubbing();
+    let (id1, base1) = table.alloc_uvm_chunk(GPU, &REGION, KIND).unwrap();
+    let (id2, base2) = table.alloc_uvm_chunk(GPU, &REGION, KIND).unwrap();
+
+    assert!(!table.quarantine_uvm_chunk(GPU + 1, id1));
+    assert_eq!(
+        table.release_uvm_chunk(GPU + 1, id1, &mut os),
+        UvmChunkRelease::NotFound
+    );
+    assert!(table.quarantine_uvm_chunk(GPU, id1));
+    assert_eq!(table.uvm_chunk_quarantined_count(GPU), 1);
+
+    // Subsequent release attempt on quarantined chunk is a no-op and submits zero scrubs.
+    assert_eq!(
+        table.release_uvm_chunk(GPU, id1, &mut os),
+        UvmChunkRelease::Quarantined
+    );
+    assert!(os.scrub_submits.is_empty());
+    assert!(table.objects.iter().flatten().next().is_none());
+    table.drop_video_orphan(GPU, base1);
+    assert_eq!(table.uvm_chunk_count(GPU), 2);
+    assert_eq!(table.video_allocated_bytes(GPU), Ok(2 * UVM_CHUNK_SIZE));
+
+    // Releasing the non-quarantined chunk still works normally, while `base1` stays blocked.
+    assert_eq!(
+        table.release_uvm_chunk(GPU, id2, &mut os),
+        UvmChunkRelease::Released
+    );
+    assert_eq!(os.scrub_submits, [(base2, UVM_CHUNK_SIZE)]);
+    os.scrub_done = 101;
+    table.scrub_reap(GPU, &mut os);
+    let (_, next_base) = table.alloc_uvm_chunk(GPU, &REGION, KIND).unwrap();
+    assert_eq!(next_base, base2, "only non-quarantined frames return");
+    assert_ne!(next_base, base1);
+}
+
+/// Session reset (`Table::drop_uvm_chunks`) and GPU detach (`ControlNode::detach_full`) drop all
+/// live and quarantined UVM chunk slab IDs for the target GPU cleanly, leave other GPUs intact,
+/// and mark dropped extents dirty when S12 scrub-on-free is armed so the teardown sweep zeroes
+/// them.
+#[test]
+fn session_reset_and_detach_full_drop_all_uvm_chunks_for_gpu() {
+    const KIND: u8 = crate::gpu::gsp_client::PTE_KIND_GENERIC_MEMORY;
+
+    // 1) `Table::drop_uvm_chunks` drops live + quarantined chunks for `GPU`, keeps `GPU + 1`,
+    // and marks dropped extents dirty when scrub-on-free is armed.
+    let (mut table, mut os) = scrubbing();
+    table.scrub.dirty_take(REGION_EXTENT);
+    let (id_live, base_live) = table.alloc_uvm_chunk(GPU, &REGION, KIND).unwrap();
+    let (id_quar, base_quar) = table.alloc_uvm_chunk(GPU, &REGION, KIND).unwrap();
+    let (id_other, base_other) = table.alloc_uvm_chunk(GPU + 1, &REGION, KIND).unwrap();
+    assert!(table.quarantine_uvm_chunk(GPU, id_quar));
+
+    assert_eq!(table.drop_uvm_chunks(GPU), 2);
+    assert_eq!(table.uvm_chunk_count(GPU), 0);
+    assert_eq!(table.uvm_chunk_quarantined_count(GPU), 0);
+    assert_eq!(table.video_allocated_bytes(GPU), Ok(0));
+    assert_eq!(table.uvm_chunk_count(GPU + 1), 1);
+    assert_eq!(table.video_allocated_bytes(GPU + 1), Ok(UVM_CHUNK_SIZE));
+    assert_eq!(
+        table.release_uvm_chunk(GPU, id_live, &mut os),
+        UvmChunkRelease::NotFound
+    );
+    assert_eq!(
+        table.release_uvm_chunk(GPU, id_quar, &mut os),
+        UvmChunkRelease::NotFound
+    );
+    // Both dropped extents are dirty so `sweep_skip` does not skip them.
+    let (kind, skip) = table.sweep_skip(GPU, 0).unwrap();
+    assert_eq!(kind, SweepSkip::ScrubbedOnFree);
+    let covered = |at: u64| skip.iter().any(|e| e.base <= at && at <= e.last);
+    assert!(!covered(base_live));
+    assert!(!covered(base_quar));
+    assert_eq!(
+        table.release_uvm_chunk(GPU + 1, id_other, &mut os),
+        UvmChunkRelease::Released
+    );
+    let _ = base_other;
+
+    // 2) `ControlNode::detach_full` drops all UVM chunks of the detached GPU.
+    let (mut node, gpu_id) = r620_node(REGION);
+    let mut os = Recorder::default();
+    let (c1, _) = node
+        .alloc_uvm_vram_chunk(&mut os, &mut NoEngine, gpu_id, KIND)
+        .unwrap();
+    let (c2, _) = node
+        .alloc_uvm_vram_chunk(&mut os, &mut NoEngine, gpu_id, KIND)
+        .unwrap();
+    assert_eq!(
+        node.free_uvm_vram_chunk(&mut os, &mut NoEngine, gpu_id, c2, true),
+        UvmChunkRelease::Quarantined
+    );
+    assert_eq!(node.classes.memory.uvm_chunk_count(gpu_id), 2);
+    node.detach_full(&mut os, &mut NoEngine, gpu_id);
+    assert_eq!(node.classes.memory.uvm_chunk_count(gpu_id), 0);
+    assert_eq!(node.classes.memory.video_allocated_bytes(gpu_id), Ok(0));
+    assert_eq!(
+        node.free_uvm_vram_chunk(&mut os, &mut NoEngine, gpu_id, c1, false),
+        UvmChunkRelease::NotFound
+    );
+}
+
+/// `Bound::video_grant` preserves `zero = true` for normal RM grants while UVM chunk grants
+/// (`alloc_uvm_vram_chunk`) pass `zero = false` (skipping BAR1/CE zeroing per stock
+/// `uvm_va_block.c:2740-2850`), while still waiting for pending S12 scrubs on `NO_MEMORY` and
+/// quarantining forever on `quarantine = true` (`UvmCh::Invalid`).
+#[test]
+fn control_node_video_grant_and_uvm_vram_chunk_zero_flag_and_scrub_retry() {
+    const KIND: u8 = crate::gpu::gsp_client::PTE_KIND_GENERIC_MEMORY;
+
+    // 1) `zero = true` zeroes via R620 `zero_video`; `alloc_uvm_vram_chunk` (`zero = false`) does not.
+    let (mut node, gpu_id) = r620_node(REGION);
+    let mut os = Recorder::default();
+    let g_zeroed = node
+        .video_grant(
+            &mut os,
+            &mut NoEngine,
+            gpu_id,
+            UVM_CHUNK_SIZE,
+            UVM_CHUNK_SIZE,
+            KIND,
+            true,
+        )
+        .unwrap();
+    assert_eq!(os.zeroed, [(g_zeroed.offset, UVM_CHUNK_SIZE)]);
+
+    os.zeroed.clear();
+    let (slab_id, phys) = node
+        .alloc_uvm_vram_chunk(&mut os, &mut NoEngine, gpu_id, KIND)
+        .unwrap();
+    assert_eq!(phys, REGION.base);
+    assert!(
+        os.zeroed.is_empty() && os.scrub_submits.is_empty(),
+        "UVM chunk grant passes zero=false"
+    );
+    assert_eq!(
+        node.classes.memory.video_allocated_bytes(gpu_id),
+        Ok(UVM_CHUNK_SIZE)
+    );
+
+    // 2) With S12 scrub-on-free Valid on a 1-chunk region: freeing submits async scrub; the next
+    // `alloc_uvm_vram_chunk` hits NO_MEMORY, waits on the pending scrub, retries once, and succeeds
+    // without calling `zero_video` or submitting a synchronous zero.
+    let tiny = VideoRegion {
+        base: 0x20_0000,
+        last: 0x3f_ffff,
+    };
+    let (mut node, gpu_id) = r620_node(tiny);
+    let mut os = Recorder {
+        scrubber: ScrubberState::Valid,
+        ..Recorder::default()
+    };
+    let (c1, p1) = node
+        .alloc_uvm_vram_chunk(&mut os, &mut NoEngine, gpu_id, KIND)
+        .unwrap();
+    assert_eq!(p1, tiny.base);
+    assert!(os.zeroed.is_empty() && os.scrub_submits.is_empty());
+    // Region is full -> second chunk fails with NO_MEMORY.
+    assert_eq!(
+        node.alloc_uvm_vram_chunk(&mut os, &mut NoEngine, gpu_id, KIND),
+        Err(status::NO_MEMORY)
+    );
+    // Free c1 -> queues async CE scrub (id 101).
+    assert_eq!(
+        node.free_uvm_vram_chunk(&mut os, &mut NoEngine, gpu_id, c1, false),
+        UvmChunkRelease::Released
+    );
+    assert_eq!(os.scrub_submits, [(tiny.base, UVM_CHUNK_SIZE)]);
+    assert_eq!(node.classes.memory.scrub.pending(), 1);
+    // Next UVM grant waits for scrub 101 and succeeds with zero synchronous zeroing.
+    let (c2, p2) = node
+        .alloc_uvm_vram_chunk(&mut os, &mut NoEngine, gpu_id, KIND)
+        .unwrap();
+    assert_eq!(p2, tiny.base);
+    assert_eq!(os.scrub_waits, [101]);
+    assert!(os.zeroed.is_empty());
+    assert_eq!(os.scrub_submits.len(), 1);
+    // Quarantine c2 (`UvmCh::Invalid`) -> region stays exhausted forever until session reset.
+    assert_eq!(
+        node.free_uvm_vram_chunk(&mut os, &mut NoEngine, gpu_id, c2, true),
+        UvmChunkRelease::Quarantined
+    );
+    assert_eq!(
+        node.alloc_uvm_vram_chunk(&mut os, &mut NoEngine, gpu_id, KIND),
+        Err(status::NO_MEMORY)
+    );
+    assert_eq!(node.drop_uvm_vram_chunks(gpu_id), 1);
+    let (_, p3) = node
+        .alloc_uvm_vram_chunk(&mut os, &mut NoEngine, gpu_id, KIND)
+        .unwrap();
+    assert_eq!(p3, tiny.base);
+    let _ = slab_id;
 }

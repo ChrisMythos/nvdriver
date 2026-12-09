@@ -2116,6 +2116,73 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             freed += 1;
         }
+        self.classes.memory.drop_uvm_chunks(gpu_id);
         freed
+    }
+
+    /// Allocates a contiguous video-memory grant on `gpu_id` via [`Bound::video_grant`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn video_grant(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu_id: u32,
+        size: u64,
+        align: u64,
+        kind: u8,
+        zero: bool,
+    ) -> Result<memory::Video, NvStatus> {
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os,
+            engine,
+            nested: &mut [],
+        };
+        bound.video_grant(gpu_id, size, align, kind, zero)
+    }
+
+    /// Allocates one 2 MiB UVM VRAM chunk on `gpu_id` (`zero = false`, `Table::uvm_chunks`)
+    /// via [`Bound::alloc_uvm_vram_chunk`]. Returns `(slab_id, phys_base)`.
+    pub fn alloc_uvm_vram_chunk(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu_id: u32,
+        kind: u8,
+    ) -> Result<(u32, u64), NvStatus> {
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os,
+            engine,
+            nested: &mut [],
+        };
+        bound.alloc_uvm_vram_chunk(gpu_id, kind)
+    }
+
+    /// Releases (or quarantines forever when `quarantine` is `true`, i.e., `UvmCh` is `Invalid`)
+    /// a UVM VRAM chunk on `gpu_id` via [`Bound::free_uvm_vram_chunk`].
+    pub fn free_uvm_vram_chunk(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        gpu_id: u32,
+        slab_id: u32,
+        quarantine: bool,
+    ) -> memory::UvmChunkRelease {
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os,
+            engine,
+            nested: &mut [],
+        };
+        bound.free_uvm_vram_chunk(gpu_id, slab_id, quarantine)
+    }
+
+    /// Drops every UVM VRAM chunk slab entry owned by `gpu_id` (session stop / GPU detach).
+    pub fn drop_uvm_vram_chunks(&mut self, gpu_id: u32) -> usize {
+        self.classes.memory.drop_uvm_chunks(gpu_id)
     }
 }

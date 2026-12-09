@@ -509,14 +509,17 @@ pub(crate) unsafe fn with_sweep_skip<R>(
 }
 
 /// The R620 session of `gpu_id` ends (after its teardown sweep): the core's scrub-on-free list forgets its region, its
-/// pending items and its dirty set (`Table::scrub_session_end`; the next session's scrubber starts its ids again). The
+/// pending items and its dirty set (`Table::scrub_session_end`; the next session's scrubber starts its ids again), and
+/// any remaining UVM VRAM chunk slab IDs for `gpu_id` are dropped as a safety net (`Table::drop_uvm_chunks`). The
 /// caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn scrub_session_end(gpu_id: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).classes.memory.scrub_session_end(gpu_id);
+            let mem = &mut (&mut *ptr).classes.memory;
+            mem.scrub_session_end(gpu_id);
+            let _ = mem.drop_uvm_chunks(gpu_id);
         }
     }
 }
@@ -531,6 +534,228 @@ pub(crate) unsafe fn uvm_pin_count(gpu_id: u32) -> usize {
             return 0;
         }
         (&*ptr).classes.memory.uvm_pin_count(gpu_id)
+    }
+}
+
+/// Allocates one 2 MiB UVM VRAM chunk on `gpu_id` (`PTE_KIND_GENERIC_MEMORY = 0x06`,
+/// `zero = false`, stock `nvUvmInterfacePmaAllocPages` / `block_zero_new_gpu_chunk`,
+/// `nv_gpu_ops.c:5566-5599`, `uvm_va_block.c:2740-2850`).
+///
+/// Acquires `nv_rs_rmapi_node_lock` (blocking). NEVER call while holding any UVM lock
+/// (`nv_rs_uvm_lock`, `managed_sem`, block mutex, `pt_lock`, `VramPool`) or `mmap_lock` —
+/// intended for the S5c dedicated refill work item (managed plan S5).
+///
+/// Returns `Ok((slab_id, phys_base))` (`slab_id != 0`, `phys_base` 2 MiB-aligned) or a
+/// negative Linux errno (`-ENOMEM`, `-EOPNOTSUPP`, `-ENODEV`, `-EINVAL`, `-EIO`).
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) fn uvm_vram_grant_2m(gpu_id: u32) -> Result<(u32, u64), i32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        unsafe { nv_rs_rmapi_node_lock() };
+        let res = unsafe { uvm_vram_grant_2m_locked(gpu_id) };
+        unsafe { nv_rs_rmapi_node_unlock() };
+        res
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        Err(-95)
+    }
+}
+
+/// [`uvm_vram_grant_2m`] for a caller that already holds `nv_rs_rmapi_node_lock`.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock`.
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) unsafe fn uvm_vram_grant_2m_locked(gpu_id: u32) -> Result<(u32, u64), i32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return Err(-19);
+        }
+        (&mut *ptr)
+            .alloc_uvm_vram_chunk(
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                gpu_id,
+                nv_rs_core::gpu::gsp_client::PTE_KIND_GENERIC_MEMORY,
+            )
+            .map_err(memory_os::nv_status_to_errno)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        Err(-95)
+    }
+}
+
+/// Releases one 2 MiB UVM VRAM chunk (`slab_id`) on `gpu_id` through `Table::release_backing`
+/// (applying stale-TLB quarantine and S12 scrub-on-free; stock `nvGpuOpsPmaFreePages`,
+/// `nv_gpu_ops.c:5635-5659`).
+///
+/// Acquires `nv_rs_rmapi_node_lock` (blocking). NEVER call while holding any UVM lock or
+/// `mmap_lock`.
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) fn uvm_vram_release_2m(
+    gpu_id: u32,
+    slab_id: u32,
+) -> Result<nv_rs_core::rmapi::memory::UvmChunkRelease, i32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        unsafe { nv_rs_rmapi_node_lock() };
+        let res = unsafe { uvm_vram_release_2m_locked(gpu_id, slab_id, false) };
+        unsafe { nv_rs_rmapi_node_unlock() };
+        res
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, slab_id);
+        Err(-95)
+    }
+}
+
+/// Quarantines one 2 MiB UVM VRAM chunk (`slab_id`) on `gpu_id` for the rest of the session
+/// when `UvmCh` is `Invalid`: its frames stay occupied in `Table::uvm_chunks` and are never
+/// returned to the physical allocator or scrubber until session reset / GPU detach.
+///
+/// Acquires `nv_rs_rmapi_node_lock` (blocking). NEVER call while holding any UVM lock or
+/// `mmap_lock`.
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) fn uvm_vram_quarantine_2m(
+    gpu_id: u32,
+    slab_id: u32,
+) -> Result<nv_rs_core::rmapi::memory::UvmChunkRelease, i32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        unsafe { nv_rs_rmapi_node_lock() };
+        let res = unsafe { uvm_vram_release_2m_locked(gpu_id, slab_id, true) };
+        unsafe { nv_rs_rmapi_node_unlock() };
+        res
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, slab_id);
+        Err(-95)
+    }
+}
+
+/// [`uvm_vram_release_2m`] / [`uvm_vram_quarantine_2m`] for a caller that already holds
+/// `nv_rs_rmapi_node_lock`. Pass `quarantine = true` when `UvmCh` is `Invalid`.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock`.
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) unsafe fn uvm_vram_release_2m_locked(
+    gpu_id: u32,
+    slab_id: u32,
+    quarantine: bool,
+) -> Result<nv_rs_core::rmapi::memory::UvmChunkRelease, i32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return Err(-19);
+        }
+        Ok((&mut *ptr).free_uvm_vram_chunk(
+            &mut KernelOs,
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            gpu_id,
+            slab_id,
+            quarantine,
+        ))
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, slab_id, quarantine);
+        Err(-95)
+    }
+}
+
+/// Drops every UVM VRAM chunk slab entry owned by `gpu_id` (session stop / GPU detach).
+/// Acquires `nv_rs_rmapi_node_lock` (blocking). NEVER call while holding any UVM lock or
+/// `mmap_lock` (call [`uvm_vram_drop_gpu_chunks_locked`] when `nv_rs_rmapi_node_lock` is
+/// already held, e.g. from `r620_unpublish`).
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) fn uvm_vram_drop_gpu_chunks(gpu_id: u32) -> usize {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        unsafe extern "C" {
+            fn nv_rs_rmapi_node_lock();
+            fn nv_rs_rmapi_node_unlock();
+        }
+        unsafe { nv_rs_rmapi_node_lock() };
+        let dropped = unsafe { uvm_vram_drop_gpu_chunks_locked(gpu_id) };
+        unsafe { nv_rs_rmapi_node_unlock() };
+        dropped
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
+/// [`uvm_vram_drop_gpu_chunks`] for a caller that already holds `nv_rs_rmapi_node_lock`
+/// (e.g. `gsp_client::r620_unpublish` / `uvm_r620::session_end`).
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock`.
+#[allow(dead_code)]
+#[inline(never)]
+pub(crate) unsafe fn uvm_vram_drop_gpu_chunks_locked(gpu_id: u32) -> usize {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return 0;
+        }
+        (&mut *ptr).drop_uvm_vram_chunks(gpu_id)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
+/// Number of UVM VRAM chunks (live + quarantined) currently held on `gpu_id`.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock`.
+#[allow(dead_code)]
+pub(crate) unsafe fn uvm_vram_chunk_count(gpu_id: u32) -> usize {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return 0;
+        }
+        (&*ptr).classes.memory.uvm_chunk_count(gpu_id)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        0
     }
 }
 
@@ -1189,6 +1414,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
+                let _ = node.classes.memory.drop_uvm_chunks(gpu_id);
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                     facts.video = None;
                 }

@@ -84,7 +84,9 @@ const VIRTUAL_ONLY: u32 =
 
 const PAGE_4K: u64 = 0x1000;
 const PAGE_64K: u64 = 0x1_0000;
-const PAGE_2M: u64 = 0x20_0000;
+pub const PAGE_2M: u64 = 0x20_0000;
+/// Size and alignment of a UVM VRAM root chunk (`UVM_CHUNK_SIZE_MAX`, `uvm_pmm_gpu.c:1917`).
+pub const UVM_CHUNK_SIZE: u64 = PAGE_2M;
 const GIB4: u64 = 1 << 32;
 /// Frame size of the physical memory allocator.
 pub const FRAME: u64 = PAGE_64K;
@@ -2069,6 +2071,35 @@ pub enum SweepSkip {
     LiveFallback,
 }
 
+/// One UVM-owned 2 MiB VRAM chunk tracked in [`Table::uvm_chunks`] (`UvmPmm`, managed plan S5;
+/// stock `nvUvmInterfacePmaAllocPages`, `nv_gpu_ops.c:5566-5599`, `uvm_pmm_gpu.c:1937-2051`).
+///
+/// Stored in its own slab (never as a client-0/handle-0 row in [`Table::objects`]) so
+/// [`Table::drop_video_orphan`] never touches it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UvmChunk {
+    pub gpu: u32,
+    pub backing: Backing,
+    /// Set when `UvmCh` became `Invalid` or stale TLBs blocked reuse on free: the frames stay
+    /// occupied in `uvm_chunks` until session reset / GPU detach ([`Table::drop_uvm_chunks`])
+    /// and are never returned to the physical allocator or scrubber.
+    pub quarantined: bool,
+}
+
+/// Outcome of releasing a UVM VRAM chunk ([`Table::release_uvm_chunk`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UvmChunkRelease {
+    /// The slab ID did not match any live entry for that GPU.
+    NotFound,
+    /// The slab entry was removed and its frames were returned to the physical allocator
+    /// through [`Table::release_backing`] (including S12 scrub-on-free when armed).
+    Released,
+    /// The frames were kept out of the physical allocator (quarantined forever on
+    /// `UvmCh::Invalid`, quarantined on stale TLBs via [`OsMemory::video_reuse_blocked`],
+    /// or still referenced elsewhere).
+    Quarantined,
+}
+
 /// The memory objects and CPU mappings of a node.
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
@@ -2081,6 +2112,11 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// uvm_map_external.c:896-922) and frees the dup with the last mapping that shares it (`uvm_release_rm_handle`,
     /// 580-592), so the frames stay allocated while the GPU can still reach them.
     uvm_pins: Slab<(Object, u32), 0, A>,
+    /// UVM-owned 2 MiB VRAM chunks (`UvmPmm`, managed plan S5). Merged into
+    /// [`Self::collect_video_extents`], [`Self::has_backing_ref`], and
+    /// [`Self::video_allocated_bytes`] so they count as used like stock PMA chunks and never
+    /// collide with RM objects or pins; never stored as client-0/handle-0 rows.
+    uvm_chunks: Slab<UvmChunk, 0, A>,
     scratch: DynVec<Extent, A>,
     /// The R620 session's scrub-on-free list and dirty set (scrub plan S12; empty and unarmed unless the GPU's
     /// copy-engine scrubber is in use).
@@ -2126,6 +2162,7 @@ impl<A: RmAlloc> Table<A> {
             mappings: Slab::new(),
             export_pins: Slab::new(),
             uvm_pins: Slab::new(),
+            uvm_chunks: Slab::new(),
             scratch: DynVec::new(),
             scrub: ScrubList::new(),
         }
@@ -2222,11 +2259,186 @@ impl<A: RmAlloc> Table<A> {
         self.uvm_pins.get_mut(slot)
     }
 
+    fn uvm_chunk_slot(&mut self, slab_id: u32) -> Option<&mut Option<UvmChunk>> {
+        let slot = usize::try_from(slab_id).ok()?.checked_sub(1)?;
+        self.uvm_chunks.get_mut(slot)
+    }
+
+    /// Returns the [`UvmChunk`] recorded under `slab_id` (1-based; 0 always yields `None`).
+    pub fn uvm_chunk(&self, slab_id: u32) -> Option<UvmChunk> {
+        let slot = usize::try_from(slab_id).ok()?.checked_sub(1)?;
+        self.uvm_chunks.get(slot).copied().flatten()
+    }
+
+    /// Number of UVM VRAM chunks (both live and quarantined) currently held on `gpu`.
+    pub fn uvm_chunk_count(&self, gpu: u32) -> usize {
+        self.uvm_chunks
+            .iter()
+            .flatten()
+            .filter(|chunk| chunk.gpu == gpu)
+            .count()
+    }
+
+    /// Number of quarantined UVM VRAM chunks currently held on `gpu`.
+    pub fn uvm_chunk_quarantined_count(&self, gpu: u32) -> usize {
+        self.uvm_chunks
+            .iter()
+            .flatten()
+            .filter(|chunk| chunk.gpu == gpu && chunk.quarantined)
+            .count()
+    }
+
+    /// Records a granted physical VRAM extent in `uvm_chunks` (never as a client-0/handle-0 row
+    /// in `objects`) and returns its 1-based slab ID.
+    pub fn insert_uvm_chunk(&mut self, gpu: u32, grant: Video) -> Result<u32, NvStatus> {
+        if grant.size == 0 {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        let slot = self
+            .uvm_chunks
+            .alloc_slot()
+            .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        let Some(slab_id) = u32::try_from(slot).ok().and_then(|s| s.checked_add(1)) else {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        };
+        self.uvm_chunks[slot] = Some(UvmChunk {
+            gpu,
+            backing: Backing::Video {
+                offset: grant.offset,
+                bytes: grant.size,
+                page: grant.page,
+                pte_kind: grant.pte_kind,
+            },
+            quarantined: false,
+        });
+        Ok(slab_id)
+    }
+
+    /// Allocates one 2 MiB UVM VRAM chunk (`UVM_CHUNK_SIZE`) aligned to 2 MiB in `region` on
+    /// `gpu` with `pte_kind` (typically `PTE_KIND_GENERIC_MEMORY = 0x06`, `uvm_turing_mmu.c:314`),
+    /// inserts it into `uvm_chunks`, and returns `(slab_id, phys_base)`.
+    pub fn alloc_uvm_chunk(
+        &mut self,
+        gpu: u32,
+        region: &VideoRegion,
+        pte_kind: u8,
+    ) -> Result<(u32, u64), NvStatus> {
+        let grant = self.video_alloc_raw(gpu, region, UVM_CHUNK_SIZE, UVM_CHUNK_SIZE, pte_kind)?;
+        let slab_id = self.insert_uvm_chunk(gpu, grant)?;
+        Ok((slab_id, grant.offset))
+    }
+
+    /// Marks `slab_id` on `gpu` quarantined forever (for the rest of the session, e.g. when
+    /// `UvmCh` becomes `Invalid` while CE work may still touch the chunk). The entry stays in
+    /// `uvm_chunks` so its frames are never returned to the allocator or scrubber, and
+    /// [`Self::release_uvm_chunk`] will refuse to release it. Returns `true` if `slab_id` named
+    /// an entry for `gpu`.
+    pub fn quarantine_uvm_chunk(&mut self, gpu: u32, slab_id: u32) -> bool {
+        let Some(Some(chunk)) = self.uvm_chunk_slot(slab_id) else {
+            return false;
+        };
+        if chunk.gpu != gpu {
+            return false;
+        }
+        chunk.quarantined = true;
+        true
+    }
+
+    /// Releases one UVM VRAM chunk (`slab_id`) on `gpu` through [`Self::release_backing`] so
+    /// stale-TLB quarantine (`OsMemory::video_reuse_blocked`) and S12 scrub-on-free apply
+    /// (stock `nvGpuOpsPmaFreePages` -> `pmaFreePages`, `nv_gpu_ops.c:5635-5659`,
+    /// `phys_mem_allocator.c:1385-1545`).
+    ///
+    /// A chunk already marked quarantined ([`Self::quarantine_uvm_chunk`]) stays in `uvm_chunks`
+    /// and returns [`UvmChunkRelease::Quarantined`]. When `os.video_reuse_blocked(gpu)` is true,
+    /// the chunk is re-marked quarantined in `uvm_chunks` (never creating a client-0/handle-0 row
+    /// in `objects`, preserving [`Self::drop_video_orphan`] safety and clean session reset).
+    pub fn release_uvm_chunk(
+        &mut self,
+        gpu: u32,
+        slab_id: u32,
+        os: &mut dyn OsMemory,
+    ) -> UvmChunkRelease {
+        let Some(slot) = self.uvm_chunk_slot(slab_id) else {
+            return UvmChunkRelease::NotFound;
+        };
+        let Some(chunk) = *slot else {
+            return UvmChunkRelease::NotFound;
+        };
+        if chunk.gpu != gpu {
+            return UvmChunkRelease::NotFound;
+        }
+        if chunk.quarantined {
+            return UvmChunkRelease::Quarantined;
+        }
+        *slot = None;
+        let size = match chunk.backing {
+            Backing::Video { bytes, .. } => bytes,
+            _ => 0,
+        };
+        let object = Object {
+            client: 0,
+            handle: 0,
+            gpu: chunk.gpu,
+            size,
+            backing: chunk.backing,
+            p2p: 0,
+            duped: false,
+        };
+        if self.release_backing_with_quarantine(&object, os, false) {
+            if !self.has_backing_ref(chunk.gpu, chunk.backing)
+                && let Some(slot) = self.uvm_chunk_slot(slab_id)
+            {
+                *slot = Some(UvmChunk {
+                    quarantined: true,
+                    ..chunk
+                });
+            }
+            UvmChunkRelease::Quarantined
+        } else {
+            UvmChunkRelease::Released
+        }
+    }
+
+    /// Drops every UVM VRAM chunk slab entry owned by `gpu` (both live and quarantined).
+    /// Called on GPU detach (`ControlNode::detach_full`) and R620 session stop
+    /// (`gsp_client::r620_unpublish`, managed plan S5), before BAR1 unmap. When the
+    /// scrub-on-free list is armed for `gpu`, dropped extents inside the armed region are marked
+    /// dirty (like [`Self::drop_video_orphan`]) so a subsequent teardown sweep zeroes them.
+    /// Returns the number of slab entries dropped.
+    pub fn drop_uvm_chunks(&mut self, gpu: u32) -> usize {
+        let region = self.scrub.armed(gpu);
+        let mut dropped = 0usize;
+        for slot in self.uvm_chunks.iter_mut() {
+            let Some(chunk) = *slot else {
+                continue;
+            };
+            if chunk.gpu != gpu {
+                continue;
+            }
+            *slot = None;
+            dropped += 1;
+            if let Backing::Video { offset, bytes, .. } = chunk.backing
+                && let (Some(region), Some(last)) = (
+                    region,
+                    bytes.checked_sub(1).and_then(|n| offset.checked_add(n)),
+                )
+                && offset >= region.base
+                && last <= region.last
+            {
+                self.scrub.dirty_add(Extent { base: offset, last });
+            }
+        }
+        dropped
+    }
+
     /// Fills `self.scratch` with every allocated video extent of `gpu`, sorted by base: the frames of each memory
-    /// object, the frames an FD export slot pins after the exported handle was freed, and the frames a UVM external
-    /// mapping pins ([`Self::uvm_pin`]). Stock's `RmExportObject` dups the exported object into its export client
-    /// (`hObjExportRmClient`, rmobjexportimport.c:324, 499-540), and stock UVM dups the memory it maps
-    /// (uvm_map_external.c:896-922), so those frames stay allocated until the export or the last mapping goes.
+    /// object, the frames an FD export slot pins after the exported handle was freed, the frames a UVM external
+    /// mapping pins ([`Self::uvm_pin`]), and the frames owned by UVM managed VRAM chunks ([`Self::uvm_chunks`]).
+    /// Stock's `RmExportObject` dups the exported object into its export client
+    /// (`hObjExportRmClient`, rmobjexportimport.c:324, 499-540), stock UVM dups the memory it maps
+    /// (uvm_map_external.c:896-922), and stock PMA tracks UVM root chunks as allocated
+    /// (`nvGpuOpsPmaAllocPages`, nv_gpu_ops.c:5566-5599), so those frames stay allocated until released.
     /// Aliases (dups, imports, pins of live objects) give the same extent more than once; the callers merge or skip
     /// overlaps.
     fn collect_video_extents(&mut self, gpu: u32) -> Result<(), NvStatus> {
@@ -2242,7 +2454,12 @@ impl<A: RmAlloc> Table<A> {
             .iter()
             .flatten()
             .map(|(object, _)| (object.gpu, object.backing));
-        for (owner, backing) in objects.chain(pinned).chain(mapped) {
+        let chunks = self
+            .uvm_chunks
+            .iter()
+            .flatten()
+            .map(|chunk| (chunk.gpu, chunk.backing));
+        for (owner, backing) in objects.chain(pinned).chain(mapped).chain(chunks) {
             if let Backing::Video { offset, bytes, .. } = backing
                 && owner == gpu
                 && bytes != 0
@@ -2259,17 +2476,82 @@ impl<A: RmAlloc> Table<A> {
         sort_extents_by_base(self.scratch.as_mut_slice());
         Ok(())
     }
-    /// Every video extent of `gpu` that a row or a pin still holds, sorted by base (aliases appear more than once and
-    /// may overlap): what the R620 teardown sweep must not zero (`gpu::gsp_client::sweep_run`). Valid until the next
-    /// call that uses `self.scratch`.
+    /// Prepares `self.scratch` with every unavailable video extent of `gpu`, sorted by base:
+    /// all live extents ([`Self::collect_video_extents`]) plus any pending scrub-on-free items
+    /// (`ATTRIB_SCRUBBING`, regmap.c:1256-1278).
+    fn collect_video_busy_extents(&mut self, gpu: u32) -> Result<(), NvStatus> {
+        self.collect_video_extents(gpu)?;
+        if self.scrub.armed(gpu).is_some() && self.scrub.pending() != 0 {
+            for i in 0..self.scrub.pending() {
+                if let Some(item) = self.scrub.item(i)
+                    && !self.scratch.try_push(item.extent())
+                {
+                    return Err(status::INSUFFICIENT_RESOURCES);
+                }
+            }
+            sort_extents_by_base(self.scratch.as_mut_slice());
+        }
+        Ok(())
+    }
+    /// Every video extent of `gpu` that a row, pin, or UVM VRAM chunk still holds, sorted by base (aliases appear more
+    /// than once and may overlap): what the R620 teardown sweep must not zero (`gpu::gsp_client::sweep_run`). Valid
+    /// until the next call that uses `self.scratch`.
     pub fn video_extents(&mut self, gpu: u32) -> Result<&[Extent], NvStatus> {
         self.collect_video_extents(gpu)?;
         Ok(self.scratch.as_slice())
     }
+    /// Allocates a contiguous physical video-memory extent of `size` bytes aligned to `align`
+    /// within `region` on `gpu` (`pmaRegmapScanContiguous` via [`free_blocks_sorted`], skipping
+    /// all live objects, export pins, UVM pins, UVM VRAM chunks, and pending scrub items).
+    /// Does not insert the extent into any table; callers record it in `objects` or `uvm_chunks`.
+    pub fn video_alloc_raw(
+        &mut self,
+        gpu: u32,
+        region: &VideoRegion,
+        size: u64,
+        align: u64,
+        pte_kind: u8,
+    ) -> Result<Video, NvStatus> {
+        if size == 0
+            || align == 0
+            || !align.is_power_of_two()
+            || !size.is_multiple_of(FRAME)
+            || !align.is_multiple_of(FRAME)
+            || region.base > region.last
+        {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        self.collect_video_busy_extents(gpu)?;
+        let placed = free_blocks_sorted(
+            region.base,
+            region.last,
+            self.scratch.as_slice(),
+            false,
+            |low, high| {
+                let start = low.checked_add(align - 1)? / align * align;
+                let end = start.checked_add(size - 1)?;
+                (end <= high).then_some(start)
+            },
+        );
+        let Some(offset) = placed else {
+            return Err(status::NO_MEMORY);
+        };
+        let page = if size.is_multiple_of(PAGE_2M) && align >= PAGE_2M {
+            PAGE_2M
+        } else {
+            FRAME
+        };
+        Ok(Video {
+            offset,
+            size,
+            page,
+            pte_kind,
+        })
+    }
     /// Allocates a video-memory extent in O(N log N) using `self.scratch`. Frames held by an object, pinned by an
-    /// export slot or pinned by a UVM external mapping are never handed out ([`Self::collect_video_extents`]), nor
-    /// frames the copy engine is still to zero (the pending items of [`ScrubList`]: stock never allocates a frame with
-    /// `ATTRIB_SCRUBBING`, regmap.c:1256-1278).
+    /// export slot, pinned by a UVM external mapping or owned by a UVM VRAM chunk are never handed out
+    /// ([`Self::collect_video_extents`]), nor frames the copy engine is still to zero (the pending items of
+    /// [`ScrubList`]: stock never allocates a frame with `ATTRIB_SCRUBBING`, regmap.c:1256-1278).
     pub fn video_alloc(
         &mut self,
         gpu: u32,
@@ -2286,17 +2568,7 @@ impl<A: RmAlloc> Table<A> {
         region: &VideoRegion,
         need: &mut Option<(u64, u64)>,
     ) -> Result<Video, NvStatus> {
-        self.collect_video_extents(gpu)?;
-        if self.scrub.armed(gpu).is_some() && self.scrub.pending() != 0 {
-            for i in 0..self.scrub.pending() {
-                if let Some(item) = self.scrub.item(i)
-                    && !self.scratch.try_push(item.extent())
-                {
-                    return Err(status::INSUFFICIENT_RESOURCES);
-                }
-            }
-            sort_extents_by_base(self.scratch.as_mut_slice());
-        }
+        self.collect_video_busy_extents(gpu)?;
         video_sorted_need(block, region, self.scratch.as_slice(), need)
     }
     /// Allocates a virtual-memory extent in O(N log N) using `self.scratch`.
@@ -2360,10 +2632,11 @@ impl<A: RmAlloc> Table<A> {
             })
             .and_then(Option::take)
     }
-    /// Returns `true` if any remaining live memory handle, FD export slot or UVM external mapping
-    /// ([`Self::uvm_pin`]) still references the same OS system-page token, pinned user range or GPU
-    /// VRAM region, preventing UAF when an original handle is freed before its
-    /// `NV_ESC_RM_DUP_OBJECT` / FD-imported alias or before UVM unmaps it.
+    /// Returns `true` if any remaining live memory handle, FD export slot, UVM external mapping
+    /// ([`Self::uvm_pin`]), or UVM VRAM chunk ([`Self::uvm_chunks`]) still references the same OS
+    /// system-page token, pinned user range or GPU VRAM region, preventing UAF when an original
+    /// handle is freed before its `NV_ESC_RM_DUP_OBJECT` / FD-imported alias or before UVM unmaps
+    /// it.
     pub fn has_backing_ref(&self, gpu: u32, backing: Backing) -> bool {
         self.objects
             .iter()
@@ -2379,6 +2652,11 @@ impl<A: RmAlloc> Table<A> {
                 .iter()
                 .flatten()
                 .any(|(obj, _)| backing_shares_resource(obj.gpu, obj.backing, gpu, backing))
+            || self
+                .uvm_chunks
+                .iter()
+                .flatten()
+                .any(|chunk| backing_shares_resource(chunk.gpu, chunk.backing, gpu, backing))
     }
     /// Forgets the ranges of the address space `space` that no object holds (a space
     /// that is being destroyed).
@@ -2402,11 +2680,24 @@ impl<A: RmAlloc> Table<A> {
     /// table has no room for that row, as an export pin (the callers just freed a row or a pin). Returns whether the
     /// backing was kept (still referenced, or quarantined) rather than released.
     pub fn release_backing(&mut self, object: &Object, os: &mut dyn OsMemory) -> bool {
+        self.release_backing_with_quarantine(object, os, true)
+    }
+
+    fn release_backing_with_quarantine(
+        &mut self,
+        object: &Object,
+        os: &mut dyn OsMemory,
+        keep_in_objects: bool,
+    ) -> bool {
         if self.has_backing_ref(object.gpu, object.backing) {
             return true;
         }
         if matches!(object.backing, Backing::Video { .. }) && os.video_reuse_blocked(object.gpu) {
-            return self.keep_video(object);
+            return if keep_in_objects {
+                self.keep_video(object)
+            } else {
+                true
+            };
         }
         release(object, os);
         if let Backing::Video {
@@ -2500,6 +2791,9 @@ impl<A: RmAlloc> Table<A> {
                     // room was made above
                     let pushed = self.scrub.push(base, size, id);
                     debug_assert!(pushed, "a submitted item always has a slot");
+                    // once submitted to the pending ring, the extent will be zeroed before
+                    // retirement (covers chunks granted with `zero=false` over dirty frames)
+                    self.scrub.dirty_take(run);
                 }
                 Err(failure) => {
                     os.vidmem_scrub_invalidate(gpu);
