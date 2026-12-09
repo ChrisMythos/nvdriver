@@ -528,6 +528,7 @@ passed; run dirs in `nvdriver-work/runs/`):**
   lazy memory included), teardown cases, exit_mid_fault 20/20, torch 180/189 TFLOPS, ctx_churn 90 ms/round; host memory
   back after the run. No `non-replayable (1 serviced` line in any run: libcuda's copies and memsets reached the
   ranges through the SM or the CPU, so the CE fault path stays unexercised (U8 open).
+- 058 (`fault-poll-adaptive` 16fb4a2c, no managed parameters: the defaults gave `uvm_managed=2 uvm_r620_faults=3`): adaptive fault poll interval. `managed_gpu_touch` 18.06 / 17.67 GB/s (057: 3.9-4.0; target 15-23), retouch 23-26 GB/s, cpu_touch 421-429 GB/s, alloc_256m 71 us, alloc_1g 210-220 us, 8 GiB case as in 057; every other TESTS step as in 057 (2145 faults serviced, 0 Xid, 0 IO_PAGE_FAULT, RC only for the illegal kernels); the `poll intervals` line appears once per registration, longest wait 2 ms (one jiffy, from idle).
 - Defaults since 2026-12-09 (branch `night5-int`): `uvm_managed=2`, `uvm_r620_faults=3`. `uvm_managed=1` or
   `uvm_r620_faults=0` restore the S1 behaviour.
 
