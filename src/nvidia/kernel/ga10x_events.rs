@@ -5,11 +5,12 @@
 //! Interrupt`, `kceNonstallIntrService` -> `engineNonStallIntrNotify` -> `nv_post_event`). Without it, blocking-sync
 //! waits end only at libcuda's 100 ms fallback.
 //!
-//! GA10x: NVIDIA's kernel side takes the GPU's MSI, clears the engine's LEAF bit (`intrClearLeafVector`:
-//! `NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_LEAF(v / 32)` = bit v % 32, write 1 to clear) and re-arms the top level
-//! (`intrRetriggerTopLevel`: the subtree's TOP_EN cleared and set again, so whatever is still pending sends a new
-//! interrupt). The handler uses up to eight MSI-X vectors, falling back to MSI and then INTx. The GR0 / CE
-//! non-stall vectors come from GSP-RM's kernel interrupt table.
+//! GA10x: NVIDIA's kernel side clears the engine's LEAF bit (`intrClearLeafVector`:
+//! `NV_VIRTUAL_FUNCTION_PRIV_CPU_INTR_LEAF(v / 32)` = bit v % 32, write 1 to clear), re-arms the top level
+//! (`intrRetriggerTopLevel`: the subtree's TOP_EN cleared and set again, so whatever is still pending re-asserts),
+//! and on Turing–Ada single-MSI writes `NV_PCFG + NV_XVE_CYA_2` (`0x0008_8704 = 0`, `kbifRearmMSI_GM107` /
+//! `unix_intr.c:586-596`) to release the XVE MSI latch. The handler uses up to eight MSI-X vectors, falling back
+//! to MSI and then INTx. The GR0 / CE non-stall vectors come from GSP-RM's kernel interrupt table.
 //!
 //! GV100: the engines' non-stall interrupts are the PMC non-stall tree (`NV_PMC_INTR(1)` 0x104, enables set 0x164 /
 //! clear 0x184), one bit per engine as `NV_PTOP_DEVICE_INFO` gives it (nouveau `gk104_top_parse`). Sources: GR
@@ -27,6 +28,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, EINVAL, ENODEV};
 use crate::irq::{IrqCallbacks, HANDLED, INTX, MSI, MSIX, NONE, WAKE_THREAD};
+use nv_rs_core::gpu::chip_arch::{BootId, GspSingleMsiPolicy};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 
 unsafe extern "C" {
@@ -42,6 +44,7 @@ unsafe extern "C" {
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
+    fn nv_rs_irq_mode(irq: *const c_void) -> u32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_rmapi_engine_events(gpu: u32, mask: u32) -> i32;
@@ -152,6 +155,8 @@ pub(crate) struct Events {
     nleaf: usize,
     /// TOP_EN bits of the subtrees holding our leaves.
     top: u32,
+    /// Architecture-gated single-MSI XVE rearm (`0x0008_8704 = 0`) and GA100+ GSP retrigger policy.
+    msi_policy: GspSingleMsiPolicy,
     gpu: AtomicU32,
     on: AtomicBool,
     armed: AtomicBool,
@@ -190,8 +195,13 @@ pub(crate) struct Events {
 }
 
 const INTR: u32 = 0xb8_0000;
+/// `DEVICE_BASE(NV_PCFG) + NV_XVE_CYA_2` (`0x88000 + 0x704 = 0x0008_8704`).
+/// Single-MSI EOI/rearm register on Maxwell–Ada (`ogkm-580.178.04` `kernel_bif_gm107.c:136-151`,
+/// `g_kernel_bif_nvoc.c:261-271, 597-599`, `unix_intr.c:586-596`).
+const MSI_REARM: u32 = 0x0008_8704;
 /// `NV_PGSP_FALCON_IRQSCLR` (`0x110004`), `IRQSTAT` (`0x110008`), `INTR_RETRIGGER` (`0x1103e8`).
-/// Verified against `kgspService_TU102` (`0x2152e0`) and `kflcnIntrRetrigger_GA100` (`0x1bace0`).
+/// `INTR_RETRIGGER` is GA100+ only (`ogkm-580.178.04` `g_kernel_falcon_nvoc.c:645-649`,
+/// `kernel_falcon_ga100.c:37-45`; no-op stub `kflcnIntrRetrigger_b3696a` on `TU102..TU117`).
 const GSP_IRQSCLR: u32 = 0x11_0004;
 const GSP_IRQSTAT: u32 = 0x11_0008;
 const GSP_INTR_RETRIGGER: u32 = 0x11_03e8;
@@ -543,9 +553,16 @@ unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
         e.irqs.fetch_add(1, Ordering::Relaxed);
         let got = e.collect();
         if got == 0 {
+            // Stock `osIsr` (`ogkm-580.178.04` `unix_intr.c:586-596`) always calls
+            // `kbifCheckAndRearmMSI` even when no owned source was pending; skipping
+            // `MSI_REARM` here would permanently latch single-MSI on Turing–Ada.
+            if e.msi_policy.should_rearm_msi_on_isr_exit(got) {
+                wr(e.pci, MSI_REARM, 0);
+            }
             return NONE;
         }
-        // Acknowledge GSP Falcon SWGEN0/HALT stall interrupt (`kgspService_TU102` + `kflcnIntrRetrigger_GA100`).
+        // Acknowledge GSP Falcon SWGEN0/HALT stall interrupt (`kgspService_TU102`;
+        // `kflcnIntrRetrigger_GA100` on Ampere+, no-op on Turing per `g_kernel_falcon_nvoc.c:645-649`).
         if got & (1 << SLOT_GSP) != 0 {
             let stat = rd(e.pci, GSP_IRQSTAT);
             if stat != u32::MAX {
@@ -553,7 +570,9 @@ unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
                 if ack != 0 {
                     e.unhandled_gsp.store(0, Ordering::Relaxed);
                     wr(e.pci, GSP_IRQSCLR, ack);
-                    wr(e.pci, GSP_INTR_RETRIGGER, 1);
+                    if e.msi_policy.should_retrigger_gsp(ack) {
+                        wr(e.pci, GSP_INTR_RETRIGGER, 1);
+                    }
                 } else if e.unhandled_gsp.fetch_add(1, Ordering::Relaxed) >= 7 {
                     e.mask_slot(SLOT_GSP);
                 }
@@ -643,9 +662,14 @@ unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
         if rm_slots != 0 {
             e.pending.fetch_or(rm_slots, Ordering::AcqRel);
         }
-        // TOP_EN_CLEAR, then TOP_EN_SET: whatever is still pending sends a new MSI
+        // TOP_EN_CLEAR, then TOP_EN_SET: whatever is still pending re-asserts at the top level.
+        // On Turing–Ada (`PDB_PROP_KBIF_USE_CONFIG_SPACE_TO_REARM_MSI`), write
+        // `NV_PCFG + NV_XVE_CYA_2 = 0` (`kbifRearmMSI_GM107`) to release the single-MSI latch.
         wr(e.pci, INTR + 0x1610, e.top);
         wr(e.pci, INTR + 0x1608, e.top);
+        if e.msi_policy.should_rearm_msi_on_isr_exit(got) {
+            wr(e.pci, MSI_REARM, 0);
+        }
         if rm_slots != 0 || vblank_heads != 0 {
             WAKE_THREAD
         } else {
@@ -691,6 +715,9 @@ unsafe extern "C" fn ga10x_unmask(ctx: *mut c_void) -> i32 {
             wr(e.pci, INTR + 0x1200 + 4 * leaf, en); // LEAF_EN_SET
         }
         wr(e.pci, INTR + 0x1608, e.top); // TOP_EN_SET
+        if e.msi_policy.should_rearm_msi_on_unmask() {
+            wr(e.pci, MSI_REARM, 0);
+        }
         0
     }
 }
@@ -708,8 +735,10 @@ static GA10X_OPS: IrqCallbacks = IrqCallbacks {
 /// The IRQs are armed when the first event is registered ([`arm`]).
 #[inline(never)]
 pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
+    let msi_policy = GspSingleMsiPolicy::for_boot_id(&g.boot_id());
     let e = &mut g.ev;
     e.pci = g.pci;
+    e.msi_policy = GspSingleMsiPolicy::default();
     e.gpu.store(g.gpu_id, Ordering::Relaxed);
     e.pending.store(0, Ordering::Release);
     for v in e.vec.iter_mut() {
@@ -846,6 +875,7 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     if rc != 0 {
         return Err(rc);
     }
+    e.msi_policy = msi_policy.with_single_msi(unsafe { nv_rs_irq_mode(irq) } == MSI);
     e.irq.store(irq, Ordering::Release);
     Ok(())
 }
@@ -1088,6 +1118,10 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     leaf: [0; SLOTS],
     nleaf: 0,
     top: 0,
+    msi_policy: GspSingleMsiPolicy {
+        rearm_msi: false,
+        gsp_retrigger: false,
+    },
     gpu: AtomicU32::new(0),
     on: AtomicBool::new(false),
     armed: AtomicBool::new(false),
@@ -1150,6 +1184,7 @@ static GSP_EVENT_STATE: [AtomicU32; MAX_GSP_EVENT_SLOTS] =
 unsafe fn clear_gsp_slot_storage(slot_idx: usize) {
     let e = unsafe { &mut *GSP_EVENTS.0[slot_idx].get() };
     e.armed.store(false, Ordering::Release);
+    e.msi_policy = GspSingleMsiPolicy::default();
     e.pci = core::ptr::null_mut();
 }
 
@@ -1185,11 +1220,14 @@ pub(crate) fn setup_and_arm_gsp(
         return Err(EINVAL);
     };
     let ptr = GSP_EVENTS.0[idx].get();
+    let boot_id = BootId::from_pmc_boot(rd(pci, 0), rd(pci, 0xa00));
+    let msi_policy = GspSingleMsiPolicy::for_boot_id(&boot_id);
     let nleaf = {
         // Exclusive access while slot is in `GSP_SLOT_INIT` (`FREE` guarantees 0 readers,
         // `retry` and `stop_gsp_slot` ignore non-ACTIVE slots, and no IRQ handler exists yet).
         let e = unsafe { &mut *ptr };
         e.pci = pci;
+        e.msi_policy = GspSingleMsiPolicy::default();
         e.on.store(false, Ordering::Release);
         e.armed.store(false, Ordering::Release);
         e.pending.store(0, Ordering::Release);
@@ -1260,7 +1298,8 @@ pub(crate) fn setup_and_arm_gsp(
         return Err(rc);
     }
     {
-        let e = unsafe { &*ptr };
+        let e = unsafe { &mut *ptr };
+        e.msi_policy = msi_policy.with_single_msi(unsafe { nv_rs_irq_mode(irq) } == MSI);
         e.irq.store(irq, Ordering::Release);
         e.gpu.store(gpu_id, Ordering::Release);
         e.on.store(true, Ordering::Release);
@@ -1280,7 +1319,7 @@ pub(crate) fn setup_and_arm_gsp(
             }
         };
         if closed {
-            unsafe { (*ptr).pci = core::ptr::null_mut() };
+            unsafe { clear_gsp_slot_storage(idx) };
             GSP_EVENT_STATE[idx].store(GSP_SLOT_FREE << GSP_SLOT_STATE_SHIFT, Ordering::Release);
         } else {
             GSP_EVENT_STATE[idx]
@@ -1471,7 +1510,6 @@ static GV100: Gv100Table = Gv100Table([GV100_EMPTY; MAX_GV100]);
 const PMC_INTR_NONSTALL: u32 = 0x104;
 const PMC_INTR_EN_SET_NONSTALL: u32 = 0x164;
 const PMC_INTR_EN_CLEAR_NONSTALL: u32 = 0x184;
-const MSI_REARM: u32 = 0x8_8704;
 
 impl Gv100 {
     /// `NV_PTOP_DEVICE_INFO`: the PMC non-stall bits of GR and the copy engines (LCE).
