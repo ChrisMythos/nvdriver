@@ -82,10 +82,10 @@ pub const fn is_nr_fault_event(record: &StatusRecord) -> bool {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IrqMode {
-    /// `uvm_r620_fault_irq=0`: adaptive polling only, no IRQ owner.
+    /// `uvm_r620_fault_irq=0` (default): adaptive polling only, no IRQ owner.
     #[default]
     PollOnly = 0,
-    /// `uvm_r620_fault_irq=1` (default): direct hardware IRQ delivery active.
+    /// `uvm_r620_fault_irq=1`: direct hardware IRQ delivery active.
     IrqActive = 1,
     /// `uvm_r620_fault_irq=1` fell back to adaptive polling (attach failure, storm trip, or link/channel lost).
     FallbackPoll = 2,
@@ -93,14 +93,49 @@ pub enum IrqMode {
     ProbeOnly = 3,
 }
 
+impl IrqMode {
+    /// Legal lifecycle mode transitions.
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (
+                Self::PollOnly,
+                Self::PollOnly | Self::IrqActive | Self::FallbackPoll | Self::ProbeOnly
+            ) | (Self::IrqActive, Self::PollOnly | Self::FallbackPoll)
+                | (
+                    Self::FallbackPoll,
+                    Self::PollOnly | Self::IrqActive | Self::FallbackPoll
+                )
+                | (Self::ProbeOnly, Self::PollOnly | Self::ProbeOnly)
+        )
+    }
+
+    /// Whether this mode represents a non-IRQ polling/probe state (valid target for `reset_to_poll`).
+    pub const fn is_poll_mode(self) -> bool {
+        !matches!(self, Self::IrqActive)
+    }
+}
+
 /// Lock-free BAR0 interrupt register access + write barrier, testable without hardware.
 pub trait IrqRegs {
     /// Lock-free 32-bit BAR0 read (`nv_rs_pci_read32_irq`). Returns `u32::MAX` (`0xFFFF_FFFF`) on error/removed.
     fn read32(&mut self, offset: u32) -> u32;
-    /// Lock-free 32-bit BAR0 write (`nv_rs_pci_write32_irq`).
-    fn write32(&mut self, offset: u32, value: u32);
+    /// Lock-free 32-bit BAR0 write (`nv_rs_pci_write32_irq`). Returns `true` when issued, `false` if rejected/failed.
+    fn write32(&mut self, offset: u32, value: u32) -> bool;
     /// Write memory barrier (`wmb()` / `fence(SeqCst)`).
     fn wmb(&mut self);
+}
+
+/// Result of [`FaultIrqState::unmask_hw_step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmResult {
+    /// All required leaf/GET/top/MSI register writes succeeded and `handling` is now `true`.
+    Armed,
+    /// State machine was not prepared in [`IrqMode::IrqActive`] with a valid leaf.
+    Inactive,
+    /// A BAR0 register write failed; `handling` remains `false`. If the leaf was already enabled before the failure,
+    /// a best-effort mask+clear rollback was attempted and `rollback_ok` reports whether those rollback writes succeeded.
+    Failed { rollback_ok: bool },
 }
 
 /// Top-half ISR decision.
@@ -145,12 +180,24 @@ pub enum BhOutcome {
     },
 }
 
+/// Number of 10 ms sub-buckets forming the rolling 100 ms storm-breaker window.
+const STORM_SUBBUCKETS: usize = 10;
+/// Duration of each rolling sub-bucket (10 ms; `STORM_SUBBUCKETS * STORM_BUCKET_NS == STORM_WINDOW_NS`).
+const STORM_BUCKET_NS: u64 = STORM_WINDOW_NS / STORM_SUBBUCKETS as u64;
+
 /// Pure storm-breaker state machine preventing interrupt storms from hanging the host.
+///
+/// Tracks consecutive unexplained empty wakeups (`CONSECUTIVE_EMPTY_IRQS`) and a bounded
+/// 10-sub-bucket (`10 × 10 ms = 100 ms`) rolling count (`EMPTY_IRQS_PER_100MS`) so bursts straddling
+/// any 100 ms boundary are caught without heap allocation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StormBreaker {
     pub empty_streak: u32,
     pub window_start_ns: u64,
     pub window_empty: u32,
+    bucket_idx: u64,
+    bucket_init: bool,
+    buckets: [u32; STORM_SUBBUCKETS],
     pub trips: u32,
     pub last_reason: u8,
 }
@@ -160,6 +207,9 @@ impl StormBreaker {
         empty_streak: 0,
         window_start_ns: 0,
         window_empty: 0,
+        bucket_idx: 0,
+        bucket_init: false,
+        buckets: [0; STORM_SUBBUCKETS],
         trips: 0,
         last_reason: 0,
     };
@@ -169,17 +219,58 @@ impl StormBreaker {
         self.empty_streak = 0;
     }
 
+    fn clear_buckets(&mut self) {
+        let mut i = 0usize;
+        while i < STORM_SUBBUCKETS {
+            self.buckets[i] = 0;
+            i += 1;
+        }
+    }
+
+    fn advance_rolling(&mut self, now_ns: u64) {
+        let cur = now_ns / STORM_BUCKET_NS;
+        if !self.bucket_init {
+            self.bucket_init = true;
+            self.bucket_idx = cur;
+            self.window_start_ns = now_ns;
+            self.clear_buckets();
+            let slot = (cur % STORM_SUBBUCKETS as u64) as usize;
+            self.buckets[slot] = 1;
+            self.window_empty = 1;
+            return;
+        }
+        if cur > self.bucket_idx {
+            let step = cur - self.bucket_idx;
+            if step >= STORM_SUBBUCKETS as u64 {
+                self.clear_buckets();
+                self.window_start_ns = now_ns;
+            } else {
+                let shift = step as usize;
+                let mut k = 1usize;
+                while k <= shift {
+                    let slot = ((self.bucket_idx + k as u64) % STORM_SUBBUCKETS as u64) as usize;
+                    self.buckets[slot] = 0;
+                    k += 1;
+                }
+            }
+            self.bucket_idx = cur;
+        }
+        let slot = (self.bucket_idx % STORM_SUBBUCKETS as u64) as usize;
+        self.buckets[slot] = self.buckets[slot].saturating_add(1);
+        let mut total = 0u32;
+        let mut i = 0usize;
+        while i < STORM_SUBBUCKETS {
+            total = total.saturating_add(self.buckets[i]);
+            i += 1;
+        }
+        self.window_empty = total;
+    }
+
     /// Records an unproductive wakeup that was NOT explained by a concurrent `flush_locked()`.
     /// Returns `Some(reason)` when the storm breaker trips.
     pub fn on_empty(&mut self, now_ns: u64) -> Option<StormReason> {
         self.empty_streak = self.empty_streak.saturating_add(1);
-        if self.window_empty == 0 || now_ns.saturating_sub(self.window_start_ns) >= STORM_WINDOW_NS
-        {
-            self.window_start_ns = now_ns;
-            self.window_empty = 1;
-        } else {
-            self.window_empty = self.window_empty.saturating_add(1);
-        }
+        self.advance_rolling(now_ns);
         if self.empty_streak >= CONSECUTIVE_EMPTY_IRQS {
             self.trips = self.trips.saturating_add(1);
             self.last_reason = StormReason::ConsecutiveEmpty as u8;
@@ -237,12 +328,16 @@ impl IrqStats {
 }
 
 /// Complete state protected by `FaultIntr` (`nv_rs_uvm_r620_intr_lock`, rank 11 leaf raw spinlock).
+///
+/// Lifecycle fields (`mode`, `handling`, `leaf`, `leaf_valid`) are private so callers always advance state through
+/// checked transition methods (`prepare`, `reset_to_poll`, `mask_hw_step`, `unmask_hw_step`, `disable_leaf_step`,
+/// `top_half_step`, `bh_unmask_rearm_step`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FaultIrqState {
-    pub mode: IrqMode,
-    pub handling: bool,
-    pub leaf: LeafBit,
-    pub leaf_valid: bool,
+    mode: IrqMode,
+    handling: bool,
+    leaf: LeafBit,
+    leaf_valid: bool,
     /// Active PCI IRQ transport mode (`IRQ_MODE_MSI = 2`, `IRQ_MODE_MSIX = 1`, etc.).
     pub irq_mode: u32,
     /// `cached_get` snapshotted at registration, written by `unmask_hw_step` (W3).
@@ -251,7 +346,7 @@ pub struct FaultIrqState {
     pub bh_masked: bool,
     /// Active `flush_locked()` pause nesting count.
     pub pause_count: u32,
-    /// Monotonic counter incremented on every `flush_locked()` pause.
+    /// Monotonic counter incremented on every `flush_locked()` pause and resume.
     pub flush_gen: u64,
     /// `flush_gen` snapshotted in top-half; compared in BH to avoid false storm trips (W5).
     pub irq_flush_gen: u64,
@@ -279,10 +374,42 @@ impl FaultIrqState {
         stats: IrqStats::EMPTY,
     };
 
+    pub const fn mode(&self) -> IrqMode {
+        self.mode
+    }
+
+    pub const fn handling(&self) -> bool {
+        self.handling
+    }
+
+    pub const fn leaf(&self) -> Option<LeafBit> {
+        if self.leaf_valid {
+            Some(self.leaf)
+        } else {
+            None
+        }
+    }
+
+    pub const fn leaf_valid(&self) -> bool {
+        self.leaf_valid
+    }
+
+    fn transition_mode(&mut self, next: IrqMode) -> bool {
+        if !self.mode.can_transition_to(next) {
+            return false;
+        }
+        self.mode = next;
+        true
+    }
+
     /// Publishes leaf/initial GET under `FaultIntr` BEFORE `nv_rs_irq_prepare()` (so the
     /// synchronous `ops->mask()` callback during prepare masks the real hardware leaf).
-    pub fn prepare(&mut self, leaf: LeafBit, initial_get: u32, irq_mode: u32) {
-        self.mode = IrqMode::IrqActive;
+    /// Returns `false` without mutating state if the current mode cannot legally transition to
+    /// [`IrqMode::IrqActive`] (for example while already `IrqActive` or in `ProbeOnly`).
+    pub fn prepare(&mut self, leaf: LeafBit, initial_get: u32, irq_mode: u32) -> bool {
+        if !self.transition_mode(IrqMode::IrqActive) {
+            return false;
+        }
         self.handling = false;
         self.leaf = leaf;
         self.leaf_valid = true;
@@ -294,11 +421,16 @@ impl FaultIrqState {
         self.irq_flush_gen = 0;
         self.storm = StormBreaker::EMPTY;
         self.stats = IrqStats::EMPTY;
+        true
     }
 
-    /// Resets state to non-IRQ mode (preserving `stats` only if caller already snapshotted it).
-    pub fn reset_to_poll(&mut self, mode: IrqMode) {
-        self.mode = mode;
+    /// Resets state to a non-IRQ polling/probe mode (`PollOnly`, `FallbackPoll`, or `ProbeOnly`).
+    /// Rejects `IrqMode::IrqActive` (returning `false` without mutating state); use [`Self::prepare`] to enter
+    /// `IrqActive` with a valid leaf.
+    pub fn reset_to_poll(&mut self, mode: IrqMode) -> bool {
+        if !mode.is_poll_mode() || !self.transition_mode(mode) {
+            return false;
+        }
         self.handling = false;
         self.leaf_valid = false;
         self.irq_mode = 0;
@@ -307,87 +439,134 @@ impl FaultIrqState {
         self.pause_count = 0;
         self.flush_gen = 0;
         self.irq_flush_gen = 0;
+        true
     }
 
     /// Two-step `MMU_FAULT_BUFFER_GET(1)` write (`uvm_turing_fault_buffer.c:105-134`):
     /// forces AD102 MMU to re-evaluate `GET != PUT` and pulse `LEAF(leaf)` bit `bit`.
-    fn write_get_two_step(regs: &mut impl IrqRegs, index: u32) {
+    fn write_get_two_step(regs: &mut impl IrqRegs, index: u32) -> bool {
         let get = index & PTR_MASK;
-        regs.write32(VF_FAULT_BUFFER_GET, get);
+        if !regs.write32(VF_FAULT_BUFFER_GET, get) {
+            return false;
+        }
         regs.write32(
             VF_FAULT_BUFFER_GET,
             get | GET_GETPTR_CORRUPTED_CLEAR | GET_OVERFLOW_CLEAR,
-        );
+        )
     }
 
     /// Masks and clears the replayable fault leaf bit (`uvm_turing_fault_buffer.c:69-85`).
-    fn mask_and_clear_leaf(regs: &mut impl IrqRegs, leaf: LeafBit) {
+    fn mask_and_clear_leaf(regs: &mut impl IrqRegs, leaf: LeafBit) -> bool {
         let mask = leaf.mask();
-        regs.write32(leaf.leaf_en_clear_reg(), mask);
+        let w1 = regs.write32(leaf.leaf_en_clear_reg(), mask);
         regs.wmb();
-        regs.write32(leaf.leaf_reg(), mask);
+        let w2 = regs.write32(leaf.leaf_reg(), mask);
+        w1 && w2
     }
 
     /// Unmasks the leaf bit, clears any stale pulse, issues `wmb()`, and executes two-step
     /// `write_get(cached_get)` (`uvm_turing_fault_buffer.c:47-67, 105-134`).
     /// CRITICAL: NEVER touches `CPU_INTR_TOP_EN_*` or `0x0008_8704` (BH-only rearm rule).
-    fn unmask_and_rearm_leaf(regs: &mut impl IrqRegs, leaf: LeafBit, cached_get: u32) {
+    /// Returns `(ok, leaf_enabled)` so callers know whether rollback masking is needed on failure.
+    fn unmask_and_rearm_leaf(
+        regs: &mut impl IrqRegs,
+        leaf: LeafBit,
+        cached_get: u32,
+    ) -> (bool, bool) {
         let mask = leaf.mask();
-        regs.write32(leaf.leaf_en_set_reg(), mask);
-        regs.write32(leaf.leaf_reg(), mask);
+        if !regs.write32(leaf.leaf_en_set_reg(), mask) {
+            return (false, false);
+        }
+        if !regs.write32(leaf.leaf_reg(), mask) {
+            return (false, true);
+        }
         regs.wmb();
-        Self::write_get_two_step(regs, cached_get);
+        (Self::write_get_two_step(regs, cached_get), true)
     }
 
     /// Top-half-only retrigger (`intr_tu102.c:1167-1234`, `kernel_bif_gm107.c:134-149`,
     /// `unix_intr.c:509`): `TOP_EN_CLEAR` -> `wmb()` -> `TOP_EN_SET`, plus `0x0008_8704 = 0`
     /// when single `MSI` is active on AD102. NEVER called in BH.
-    fn retrigger_top(regs: &mut impl IrqRegs, irq_mode: u32, top_bit: u32) {
-        regs.write32(VF_CPU_INTR_TOP_EN_CLEAR, top_bit);
+    fn retrigger_top(regs: &mut impl IrqRegs, irq_mode: u32, top_bit: u32) -> bool {
+        let w1 = regs.write32(VF_CPU_INTR_TOP_EN_CLEAR, top_bit);
         regs.wmb();
-        regs.write32(VF_CPU_INTR_TOP_EN_SET, top_bit);
-        if irq_mode == IRQ_MODE_MSI {
-            regs.write32(PCFG_XVE_CYA_2, 0);
-        }
+        let w2 = regs.write32(VF_CPU_INTR_TOP_EN_SET, top_bit);
+        let w3 = if irq_mode == IRQ_MODE_MSI {
+            regs.write32(PCFG_XVE_CYA_2, 0)
+        } else {
+            true
+        };
+        w1 && w2 && w3
     }
 
     /// Disables the leaf bit only (`before_channel_destroy` / `session_end` prior to `nv_rs_irq_quiesce`).
-    pub fn disable_leaf_step(&mut self, regs: &mut impl IrqRegs) {
+    pub fn disable_leaf_step(&mut self, regs: &mut impl IrqRegs) -> bool {
         self.handling = false;
         if self.leaf_valid {
-            Self::mask_and_clear_leaf(regs, self.leaf);
+            Self::mask_and_clear_leaf(regs, self.leaf)
+        } else {
+            true
         }
     }
 
     /// `R620_IRQ_OPS.mask` hardware masking step (`irq_adapter.c:116, 294`).
     /// Masks & clears leaf, and when `mask_top` is true (no other subtree-1 source attached),
     /// clears `CPU_INTR_TOP_EN_CLEAR(0) = top_bit`. Caller MUST unconditionally return `0`.
-    pub fn mask_hw_step(&mut self, regs: &mut impl IrqRegs, mask_top: bool) {
+    pub fn mask_hw_step(&mut self, regs: &mut impl IrqRegs, mask_top: bool) -> bool {
         self.handling = false;
         if self.leaf_valid {
-            Self::mask_and_clear_leaf(regs, self.leaf);
-            if mask_top {
-                regs.write32(VF_CPU_INTR_TOP_EN_CLEAR, self.leaf.top_bit());
-            }
+            let leaf_ok = Self::mask_and_clear_leaf(regs, self.leaf);
+            let top_ok = if mask_top {
+                regs.write32(VF_CPU_INTR_TOP_EN_CLEAR, self.leaf.top_bit())
+            } else {
+                true
+            };
+            leaf_ok && top_ok
+        } else {
+            true
         }
     }
 
     /// `R620_IRQ_OPS.unmask` initial arming step (`nv_rs_irq_arm`, S7 §1.5(b) & W3):
-    /// `handling = true`, `LEAF_EN_SET` -> `LEAF` clear -> `wmb()` -> two-step `write_get(initial_get)`
-    /// -> `TOP_EN_SET(0) = top_bit` -> (`0x0008_8704 = 0` iff `IRQ_MODE_MSI`).
-    pub fn unmask_hw_step(&mut self, regs: &mut impl IrqRegs) -> bool {
+    /// `LEAF_EN_SET` -> `LEAF` clear -> `wmb()` -> two-step `write_get(initial_get)` ->
+    /// `TOP_EN_SET(0) = top_bit` -> (`0x0008_8704 = 0` iff `IRQ_MODE_MSI`), setting `handling = true`
+    /// only after every required register write succeeds. If a later write fails after enabling the leaf,
+    /// attempts to mask and clear the leaf and reports whether that rollback succeeded.
+    pub fn unmask_hw_step(&mut self, regs: &mut impl IrqRegs) -> ArmResult {
         if !self.leaf_valid || self.mode != IrqMode::IrqActive {
-            return false;
+            return ArmResult::Inactive;
+        }
+        let mut leaf_enabled = false;
+        if !self.bh_masked && self.pause_count == 0 {
+            let (ok, enabled) = Self::unmask_and_rearm_leaf(regs, self.leaf, self.initial_get);
+            leaf_enabled = enabled;
+            if !ok {
+                let rollback_ok = if leaf_enabled {
+                    Self::mask_and_clear_leaf(regs, self.leaf)
+                } else {
+                    true
+                };
+                return ArmResult::Failed { rollback_ok };
+            }
+        }
+        if !regs.write32(VF_CPU_INTR_TOP_EN_SET, self.leaf.top_bit()) {
+            let rollback_ok = if leaf_enabled {
+                Self::mask_and_clear_leaf(regs, self.leaf)
+            } else {
+                true
+            };
+            return ArmResult::Failed { rollback_ok };
+        }
+        if self.irq_mode == IRQ_MODE_MSI && !regs.write32(PCFG_XVE_CYA_2, 0) {
+            let rollback_ok = if leaf_enabled {
+                Self::mask_and_clear_leaf(regs, self.leaf)
+            } else {
+                true
+            };
+            return ArmResult::Failed { rollback_ok };
         }
         self.handling = true;
-        if !self.bh_masked && self.pause_count == 0 {
-            Self::unmask_and_rearm_leaf(regs, self.leaf, self.initial_get);
-        }
-        regs.write32(VF_CPU_INTR_TOP_EN_SET, self.leaf.top_bit());
-        if self.irq_mode == IRQ_MODE_MSI {
-            regs.write32(PCFG_XVE_CYA_2, 0);
-        }
-        true
+        ArmResult::Armed
     }
 
     /// Hardirq top-half step (`r620_irq_top`, S7 §1.5(c)): runs under `FaultIntr` ONLY.
@@ -397,7 +576,7 @@ impl FaultIrqState {
         }
         let leaf_val = regs.read32(self.leaf.leaf_reg());
         if leaf_val == u32::MAX {
-            self.mode = IrqMode::FallbackPoll;
+            let _ = self.transition_mode(IrqMode::FallbackPoll);
             self.handling = false;
             self.storm.trips = self.storm.trips.saturating_add(1);
             self.storm.last_reason = StormReason::LinkLost as u8;
@@ -411,15 +590,15 @@ impl FaultIrqState {
             // the leaf while an MSI was already in flight, returning without `PCFG_XVE_CYA_2 = 0`
             // would leave XVE permanently latched and block all subsequent fault MSIs.
             if self.irq_mode == IRQ_MODE_MSI {
-                regs.write32(PCFG_XVE_CYA_2, 0);
+                let _ = regs.write32(PCFG_XVE_CYA_2, 0);
             }
             return TopAction::None;
         }
-        Self::mask_and_clear_leaf(regs, self.leaf);
+        let _ = Self::mask_and_clear_leaf(regs, self.leaf);
         self.bh_masked = true;
         self.irq_flush_gen = self.flush_gen;
         self.stats.irqs = self.stats.irqs.saturating_add(1);
-        Self::retrigger_top(regs, self.irq_mode, self.leaf.top_bit());
+        let _ = Self::retrigger_top(regs, self.irq_mode, self.leaf.top_bit());
         TopAction::WakeThread
     }
 
@@ -436,13 +615,13 @@ impl FaultIrqState {
     ) -> BhOutcome {
         self.bh_masked = false;
         self.stats.bh_runs = self.stats.bh_runs.saturating_add(1);
-        if !self.leaf_valid || self.mode != IrqMode::IrqActive {
+        if !self.leaf_valid || self.mode != IrqMode::IrqActive || !self.handling {
             return BhOutcome::Inactive;
         }
         if channel_lost {
-            Self::mask_and_clear_leaf(regs, self.leaf);
+            let _ = Self::mask_and_clear_leaf(regs, self.leaf);
             self.handling = false;
-            self.mode = IrqMode::FallbackPoll;
+            let _ = self.transition_mode(IrqMode::FallbackPoll);
             self.storm.last_reason = StormReason::ChannelLost as u8;
             self.stats.fallback = true;
             return BhOutcome::FallbackToPoll {
@@ -450,19 +629,16 @@ impl FaultIrqState {
                 start_poll: false,
             };
         }
-        if !self.handling {
-            return BhOutcome::Inactive;
-        }
         if total_serviced > 0 {
             self.storm.on_productive();
-        } else if self.flush_gen != snap_irq_flush_gen {
+        } else if self.flush_gen != snap_irq_flush_gen || self.pause_count > 0 {
             self.stats.flush_raced_empty = self.stats.flush_raced_empty.saturating_add(1);
         } else {
             self.stats.empty_irqs = self.stats.empty_irqs.saturating_add(1);
             if let Some(reason) = self.storm.on_empty(now_ns) {
-                Self::mask_and_clear_leaf(regs, self.leaf);
+                let _ = Self::mask_and_clear_leaf(regs, self.leaf);
                 self.handling = false;
-                self.mode = IrqMode::FallbackPoll;
+                let _ = self.transition_mode(IrqMode::FallbackPoll);
                 self.stats.storm_trips = self.storm.trips;
                 self.stats.fallback = true;
                 return BhOutcome::FallbackToPoll {
@@ -474,36 +650,62 @@ impl FaultIrqState {
         if self.pause_count > 0 {
             return BhOutcome::Paused;
         }
-        Self::unmask_and_rearm_leaf(regs, self.leaf, cached_get);
+        let (ok, enabled) = Self::unmask_and_rearm_leaf(regs, self.leaf, cached_get);
+        if !ok {
+            if enabled {
+                let _ = Self::mask_and_clear_leaf(regs, self.leaf);
+            }
+            self.handling = false;
+            let _ = self.transition_mode(IrqMode::FallbackPoll);
+            self.storm.trips = self.storm.trips.saturating_add(1);
+            self.storm.last_reason = StormReason::LinkLost as u8;
+            self.stats.storm_trips = self.storm.trips;
+            self.stats.fallback = true;
+            return BhOutcome::FallbackToPoll {
+                reason: StormReason::LinkLost,
+                start_poll: true,
+            };
+        }
         BhOutcome::Rearmed
     }
 
     /// `flush_locked()` pause step (S7 §1.5(e) & W5): runs under `FaultService` -> `FaultIntr`.
-    pub fn pause_step(&mut self, regs: &mut impl IrqRegs) {
+    pub fn pause_step(&mut self, regs: &mut impl IrqRegs) -> bool {
+        let mut ok = true;
         if !self.bh_masked
             && self.pause_count == 0
             && self.handling
             && self.mode == IrqMode::IrqActive
             && self.leaf_valid
         {
-            Self::mask_and_clear_leaf(regs, self.leaf);
+            ok = Self::mask_and_clear_leaf(regs, self.leaf);
         }
         self.pause_count = self.pause_count.saturating_add(1);
         self.flush_gen = self.flush_gen.wrapping_add(1);
+        ok
     }
 
     /// `flush_locked()` resume step (S7 §1.5(e) & W5): runs under `FaultService` -> `FaultIntr`.
-    /// Unmasks + two-step `write_get(cached_get)` iff `!bh_masked && pause_count == 0 && handling && IrqActive`.
-    /// NEVER calls `retrigger_top`.
-    pub fn resume_step(&mut self, regs: &mut impl IrqRegs, cached_get: u32) {
-        self.pause_count = self.pause_count.saturating_sub(1);
+    /// Increments `flush_gen` while unwinding an active pause (so a top-half that ran during the pause is still
+    /// classified as `flush_raced_empty`), and unmasks + two-step `write_get(cached_get)` iff
+    /// `!bh_masked && pause_count == 0 && handling && IrqActive`. NEVER calls `retrigger_top`.
+    pub fn resume_step(&mut self, regs: &mut impl IrqRegs, cached_get: u32) -> bool {
+        if self.pause_count > 0 {
+            self.pause_count -= 1;
+            self.flush_gen = self.flush_gen.wrapping_add(1);
+        }
         if !self.bh_masked
             && self.pause_count == 0
             && self.handling
             && self.mode == IrqMode::IrqActive
             && self.leaf_valid
         {
-            Self::unmask_and_rearm_leaf(regs, self.leaf, cached_get);
+            let (ok, enabled) = Self::unmask_and_rearm_leaf(regs, self.leaf, cached_get);
+            if !ok && enabled {
+                let _ = Self::mask_and_clear_leaf(regs, self.leaf);
+            }
+            return ok;
         }
+        true
     }
 }

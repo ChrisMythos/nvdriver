@@ -154,7 +154,7 @@ pub enum RegisterFail {
     TooManyPages(u32),
     /// A page had no DMA address (its index); freed.
     Dma(u32),
-    /// The parameter buffer is shorter than 2064 bytes; freed.
+    /// The parameter buffer is shorter than 2064 bytes; checked before allocation, nothing to free.
     Params,
     /// GSP-RM refused the control (its status); freed, as stock frees on a refused control (kern_gmmu.c:1290-1295).
     Status(u32),
@@ -164,9 +164,10 @@ pub enum RegisterFail {
 }
 
 impl RegisterFail {
-    /// Whether the pages were freed (else they stay with the caller, `BufferIo::free_pages` not called).
+    /// Whether the pages were freed (else they were never allocated or stay with the caller:
+    /// `BufferIo::free_pages` was not called).
     pub const fn freed(self) -> bool {
-        !matches!(self, Self::Alloc(_) | Self::NoAnswer(_))
+        !matches!(self, Self::Alloc(_) | Self::Params | Self::NoAnswer(_))
     }
 }
 
@@ -242,19 +243,15 @@ pub fn register(
         return Err(RegisterFail::TooManyPages(geo.pages));
     }
     // the header first (every byte zeroed), then each page's address straight into the parameters: no page array on
-    // the stack (2 KiB, over the kernel's frame limit)
-    if register_params(
+    // the stack (2 KiB, over the kernel's frame limit). `params.len() >= GMMU_REGISTER_FAULT_BUFFER_PARAMS` was
+    // already checked above and `ptes` is empty, so `register_params` always succeeds here.
+    let _ = register_params(
         params,
         FAULT_BUFFER_CLIENT,
         FAULT_BUFFER_OBJECT,
         geo.size,
         core::iter::empty(),
-    )
-    .is_none()
-    {
-        io.free_pages();
-        return Err(RegisterFail::Params);
-    }
+    );
     for i in 0..geo.pages {
         let Some(dma) = io.page_dma(i) else {
             io.free_pages();
@@ -354,6 +351,10 @@ pub struct InstanceTable {
     /// `user_channel->kill_channel.scheduled` (uvm_gpu_non_replayable_faults.c:584-587), set once and never cleared, so
     /// a later packet of the same channel never sends a second REPORT (managed plan S4a).
     pub killed: [bool; INSTANCE_TABLE_ENTRIES],
+    /// Monotonic per-registration generation (never 0 for a live entry) so queued kills cannot alias a reused
+    /// `(token, aperture, inst_ptr, chid)` tuple after channel teardown and re-registration.
+    pub generations: [u64; INSTANCE_TABLE_ENTRIES],
+    next_generation: u64,
     pub len: u32,
 }
 
@@ -364,6 +365,8 @@ impl Default for InstanceTable {
             entries: [InstanceEntry::default(); INSTANCE_TABLE_ENTRIES],
             gr: [false; INSTANCE_TABLE_ENTRIES],
             killed: [false; INSTANCE_TABLE_ENTRIES],
+            generations: [0; INSTANCE_TABLE_ENTRIES],
+            next_generation: 0,
             len: 0,
         }
     }
@@ -381,12 +384,18 @@ impl InstanceTable {
         self.entries[i] = self.entries[last];
         self.gr[i] = self.gr[last];
         self.killed[i] = self.killed[last];
+        self.generations[i] = self.generations[last];
         self.len -= 1;
     }
 
     /// The token of live entry `i`.
     pub fn token_at(&self, i: usize) -> Option<u64> {
         (i < self.entries().len()).then(|| self.tokens[i])
+    }
+
+    /// The registration generation of live entry `i`.
+    pub fn generation_at(&self, i: usize) -> Option<u64> {
+        (i < self.entries().len()).then(|| self.generations[i])
     }
 
     /// The live entry of the channel `token`, if it is entered.
@@ -397,13 +406,32 @@ impl InstanceTable {
         Some(&self.entries[i])
     }
 
-    /// Whether the channel `token` is still entered with the instance block `(aperture, inst_ptr)` and the ChID `chid`
-    /// it had when a kill was queued for it: stock reports a queued kill only while the channel is still attached to
-    /// its GPU VA space (`user_channel->gpu_va_space`, kill_channel_delayed, uvm_gpu_non_replayable_faults.c:549-565,
-    /// cleared by `uvm_user_channel_detach`, uvm_user_channel.c:837).
-    pub fn holds(&self, token: u64, aperture: Aperture, inst_ptr: u64, chid: u32) -> bool {
-        self.entry_of(token)
-            .is_some_and(|e| e.aperture == aperture && e.inst_ptr == inst_ptr && e.chid == chid)
+    /// Whether the channel registration `(token, aperture, inst_ptr, chid, generation)` is still live:
+    /// stock reports a queued kill only while the same channel registration is still attached to its GPU VA space
+    /// (`user_channel->gpu_va_space`, kill_channel_delayed, uvm_gpu_non_replayable_faults.c:549-565, cleared by
+    /// `uvm_user_channel_detach`, uvm_user_channel.c:837).
+    pub fn holds(
+        &self,
+        token: u64,
+        aperture: Aperture,
+        inst_ptr: u64,
+        chid: u32,
+        generation: u64,
+    ) -> bool {
+        if generation == 0 {
+            return false;
+        }
+        let Some(i) = self.tokens[..self.entries().len()]
+            .iter()
+            .position(|&t| t == token)
+        else {
+            return false;
+        };
+        let e = &self.entries[i];
+        self.generations[i] == generation
+            && e.aperture == aperture
+            && e.inst_ptr == inst_ptr
+            && e.chid == chid
     }
 
     /// Whether live entry `i` had a kill queued in its life.
@@ -438,10 +466,15 @@ impl InstanceTable {
         if n >= INSTANCE_TABLE_ENTRIES {
             return false;
         }
+        self.next_generation = self.next_generation.wrapping_add(1);
+        if self.next_generation == 0 {
+            self.next_generation = 1;
+        }
         self.tokens[n] = token;
         self.entries[n] = entry;
         self.gr[n] = gr;
         self.killed[n] = false;
+        self.generations[n] = self.next_generation;
         self.len += 1;
         true
     }
@@ -1087,7 +1120,14 @@ fn preprocess(
     w.num_ordered = n as u32;
     st.stats.coalesced = st.stats.coalesced.saturating_add(n as u64);
     if !w.batch.is_single_instance_ptr {
-        let key = |f: &Fault| (aperture_rank(f.inst_aperture), f.inst_ptr, f.ve_id);
+        let key = |f: &Fault| {
+            (
+                aperture_rank(f.inst_aperture),
+                f.inst_ptr,
+                f.ve_id,
+                f.client_type as u8,
+            )
+        };
         insertion_sort(&mut w.order[..n], |a, b| {
             key(&w.batch.faults[a as usize]) < key(&w.batch.faults[b as usize])
         });
@@ -1096,7 +1136,11 @@ fn preprocess(
         let idx = w.at(k);
         if k > 0 {
             let prev = w.at(k - 1);
-            if super::r620_faults::same_instance(&w.batch.faults[idx], &w.batch.faults[prev]) {
+            let cur_f = &w.batch.faults[idx];
+            let prev_f = &w.batch.faults[prev];
+            if super::r620_faults::same_instance(cur_f, prev_f)
+                && cur_f.client_type == prev_f.client_type
+            {
                 w.pdb[idx] = w.pdb[prev];
                 continue;
             }
@@ -1276,15 +1320,15 @@ fn enable_disable_prefetch_faults(io: &mut impl ServiceIo, st: &mut ServiceState
         && REENABLE_PREFETCH_FAULTS_LAPSE_MS > 0
         && u64::from(invalid) * 3 > u64::from(st.max_batch_size) * 2
     {
-        set_prefetch_faults(io, false);
-        st.prefetch_enabled = false;
-        st.prefetch_disabled_at_ns = io.now_ns();
-        st.stats.prefetch_disables = st.stats.prefetch_disables.saturating_add(1);
-        io.event(Event::Prefetch(false, invalid));
+        if set_prefetch_faults(io, false) {
+            st.prefetch_enabled = false;
+            st.prefetch_disabled_at_ns = io.now_ns();
+            st.stats.prefetch_disables = st.stats.prefetch_disables.saturating_add(1);
+            io.event(Event::Prefetch(false, invalid));
+        }
     } else if !st.prefetch_enabled {
         let lapse = io.now_ns().saturating_sub(st.prefetch_disabled_at_ns);
-        if lapse > REENABLE_PREFETCH_FAULTS_LAPSE_MS * 1_000_000 {
-            set_prefetch_faults(io, true);
+        if lapse > REENABLE_PREFETCH_FAULTS_LAPSE_MS * 1_000_000 && set_prefetch_faults(io, true) {
             st.prefetch_enabled = true;
             st.stats.prefetch_enables = st.stats.prefetch_enables.saturating_add(1);
             io.event(Event::Prefetch(true, invalid));
@@ -1315,11 +1359,17 @@ pub fn start(io: &mut impl ServiceIo, _lock: &ServiceLock, st: &mut ServiceState
 }
 
 /// `fault_buffer_deinit_replayable_faults` (uvm_gpu_replayable_faults.c:223-245) before UNREGISTER: prefetch faults
-/// enabled again when the servicer disabled them.
-pub fn stop(io: &mut impl ServiceIo, _lock: &ServiceLock, st: &mut ServiceState) {
-    if !st.prefetch_enabled {
-        set_prefetch_faults(io, true);
+/// enabled again when the servicer disabled them. Returns `false` if restoration failed (leaving `prefetch_enabled`
+/// false so the caller can retry); an already-enabled filter is a successful no-op returning `true`.
+pub fn stop(io: &mut impl ServiceIo, _lock: &ServiceLock, st: &mut ServiceState) -> bool {
+    if st.prefetch_enabled {
+        return true;
+    }
+    if set_prefetch_faults(io, true) {
         st.prefetch_enabled = true;
+        true
+    } else {
+        false
     }
 }
 

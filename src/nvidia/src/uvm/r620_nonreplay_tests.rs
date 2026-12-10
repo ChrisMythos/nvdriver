@@ -93,10 +93,19 @@ fn the_chram_clear_is_the_stock_hal_s() {
 }
 
 /// The queue header and packets as plain memory, written as the producer (the stock push in the vectors) left them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueOp {
+    Rd64(usize),
+    Wr64(usize, u64),
+    Packet(u64),
+    Fence,
+}
+
 struct Mem {
     header: [u64; QUEUE_BYTES / 8],
     packets: Vec<[u32; 8]>,
     fences: u32,
+    ops: Vec<QueueOp>,
 }
 
 impl Mem {
@@ -105,21 +114,26 @@ impl Mem {
             header: [0xa5a5_a5a5_a5a5_a5a5; QUEUE_BYTES / 8],
             packets: vec![[0; 8]; capacity as usize],
             fences: 0,
+            ops: Vec::new(),
         }
     }
 }
 
 impl QueueMem for Mem {
     fn rd64(&mut self, offset: usize) -> u64 {
+        self.ops.push(QueueOp::Rd64(offset));
         self.header[offset / 8]
     }
     fn wr64(&mut self, offset: usize, value: u64) {
+        self.ops.push(QueueOp::Wr64(offset, value));
         self.header[offset / 8] = value;
     }
     fn packet(&mut self, index: u64) -> [u32; 8] {
+        self.ops.push(QueueOp::Packet(index));
         self.packets[index as usize]
     }
     fn fence_load(&mut self) {
+        self.ops.push(QueueOp::Fence);
         self.fences += 1;
     }
 }
@@ -153,7 +167,14 @@ fn pops_follow_the_stock_queue_traces() {
                 }
                 assert_eq!(s.count, s.done, "case {capacity} step {n}");
                 m.header[QUEUE_PUT / 8] = s.put;
-                assert_eq!(pending(&mut m, capacity), s.get != s.put);
+                assert_eq!(
+                    pending(&mut m, capacity),
+                    if s.get != s.put {
+                        PendingState::Pending
+                    } else {
+                        PendingState::Empty
+                    }
+                );
                 continue;
             }
             let got = pop(&mut m, capacity);
@@ -174,19 +195,59 @@ fn pops_follow_the_stock_queue_traces() {
 fn a_header_nobody_wrote_is_not_trusted() {
     let mut m = Mem::new(4);
     queue_init(&mut m, 4);
+    assert_eq!(pending(&mut m, 4), PendingState::Empty);
     m.header[QUEUE_PUT / 8] = 4;
     assert_eq!(pop(&mut m, 4), Popped::Corrupt);
-    assert!(!pending(&mut m, 4));
+    assert_eq!(pending(&mut m, 4), PendingState::Corrupt);
     queue_init(&mut m, 4);
     m.header[QUEUE_MSG_SIZE / 8] = 64;
     m.header[QUEUE_PUT / 8] = 1;
     assert_eq!(pop(&mut m, 4), Popped::Corrupt);
+    assert_eq!(pending(&mut m, 4), PendingState::Corrupt);
     queue_init(&mut m, 4);
     m.header[QUEUE_CAPACITY / 8] = 5;
+    assert_eq!(pending(&mut m, 4), PendingState::Corrupt);
     m.header[QUEUE_PUT / 8] = 1;
     assert_eq!(pop(&mut m, 4), Popped::Corrupt);
     // nothing was written back
     assert_eq!(m.header[QUEUE_GET / 8], 0);
+}
+
+#[test]
+fn nonempty_pop_orders_put_read_fence_packet_fence_get_store() {
+    let mut m = Mem::new(4);
+    queue_init(&mut m, 4);
+    let pkt = [1, 2, 3, 4, 5, 6, 7, 8];
+    m.packets[0] = pkt;
+    m.header[QUEUE_PUT / 8] = 1;
+    m.ops.clear();
+    assert_eq!(pop(&mut m, 4), Popped::Packet(pkt));
+    let put_pos = m
+        .ops
+        .iter()
+        .position(|&op| op == QueueOp::Rd64(QUEUE_PUT))
+        .unwrap();
+    let f1 = m.ops[put_pos + 1..]
+        .iter()
+        .position(|&op| op == QueueOp::Fence)
+        .map(|i| put_pos + 1 + i)
+        .unwrap();
+    let pkt_pos = m.ops[f1 + 1..]
+        .iter()
+        .position(|&op| op == QueueOp::Packet(0))
+        .map(|i| f1 + 1 + i)
+        .unwrap();
+    let f2 = m.ops[pkt_pos + 1..]
+        .iter()
+        .position(|&op| op == QueueOp::Fence)
+        .map(|i| pkt_pos + 1 + i)
+        .unwrap();
+    let get_wr = m.ops[f2 + 1..]
+        .iter()
+        .position(|&op| op == QueueOp::Wr64(QUEUE_GET, 1))
+        .map(|i| f2 + 1 + i)
+        .unwrap();
+    assert!(put_pos < f1 && f1 < pkt_pos && pkt_pos < f2 && f2 < get_wr);
 }
 
 #[test]
@@ -284,6 +345,9 @@ struct Driver {
 }
 
 impl NrIo for Driver {
+    fn va_space_attached(&mut self, _pdb: u64) -> bool {
+        !matches!(self.block, Block::Gone)
+    }
     fn service_fault(&mut self, pdb: u64, f: &Fault) -> Serviced {
         self.log.push(Ev::Service(pdb, f.fault_address));
         if self.fail {
@@ -352,9 +416,11 @@ fn driver(managed: bool) -> Driver {
 #[test]
 fn a_managed_ce_fault_is_serviced_then_its_channel_cleared() {
     let mut d = driver(true);
+    let mut t = table();
+    let expected_gen = t.generation_at(0).unwrap();
     let (f, out) = service_one(
         &mut d,
-        &mut table(),
+        &mut t,
         &CTX,
         &ce_packet(INST, 0x7f00_0020_1000, 2, 1, 0x20),
     );
@@ -367,6 +433,7 @@ fn a_managed_ce_fault_is_serviced_then_its_channel_cleared() {
         token: TOKEN,
         aperture: Aperture::Vid,
         inst_ptr: INST,
+        generation: expected_gen,
     };
     assert_eq!(out, NrOutcome::Serviced(ch));
     assert_eq!(
@@ -425,7 +492,7 @@ fn outside_a_managed_block_or_fatal_kills_the_channel() {
     );
     assert!(matches!(
         out,
-        NrOutcome::ClearFailed(_, ClearError::NotFaulted)
+        NrOutcome::ClearFailed(_, ClearError::NotFaulted, KillSchedule::Queued)
     ));
     assert_eq!(d.log.last(), Some(&Ev::Kill(9)));
     let mut d = driver(true);
@@ -436,7 +503,10 @@ fn outside_a_managed_block_or_fatal_kills_the_channel() {
         &CTX,
         &ce_packet(INST, 0x1000, 2, 0, 0x20),
     );
-    assert!(matches!(out, NrOutcome::Failed(_, -110)));
+    assert!(matches!(
+        out,
+        NrOutcome::Failed(_, -110, KillSchedule::Queued)
+    ));
 }
 
 #[test]
@@ -473,6 +543,20 @@ fn a_tree_gone_mid_pass_is_ignored_not_killed() {
         assert!(d.kq.is_empty());
         assert!(!t.killed(0));
     }
+    // Fatal / unserviceable fault when VA space is already detached must also be ignored without queuing a kill
+    // and without attempting to map.
+    let mut d = driver(true);
+    d.block = Block::Gone;
+    let (_, out) = service_one(
+        &mut d,
+        &mut t,
+        &CTX,
+        &ce_packet(INST, 0x1000, 0x04, 0, 0x20),
+    );
+    assert_eq!(out, NrOutcome::Ignored(Lookup::VaSpace(PDB)));
+    assert!(d.log.is_empty());
+    assert!(d.kq.is_empty());
+    assert!(!t.killed(0));
 }
 
 #[test]
@@ -481,9 +565,13 @@ fn a_channel_is_killed_once_per_life() {
     // queues nothing, even after the kill work took the first one
     let mut t = table();
     let mut d = driver(false);
-    for _ in 0..3 {
+    for attempt in 0..3 {
         let (_, out) = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
-        assert!(matches!(out, NrOutcome::Killed(_)));
+        if attempt == 0 {
+            assert!(matches!(out, NrOutcome::Killed(_)));
+        } else {
+            assert!(matches!(out, NrOutcome::KillAlreadyScheduled(_)));
+        }
         let _ = d.kq.pop_valid(&t, |_| true);
     }
     assert_eq!(d.log.iter().filter(|e| matches!(e, Ev::Kill(_))).count(), 1);
@@ -497,19 +585,40 @@ fn a_channel_is_killed_once_per_life() {
 
 #[test]
 fn a_full_kill_queue_does_not_mark_the_channel() {
-    // a kill that could not be queued leaves the entry unmarked, so the channel's next packet can queue it
+    // a kill that could not be queued reports KillRejected (never Killed) and leaves the entry unmarked so retry works
     let mut t = table();
     let mut d = driver(false);
     d.kq.len = KILL_QUEUE as u32;
     for (i, k) in d.kq.items.iter_mut().enumerate() {
         k.token = 0x100 + i as u64;
+        k.generation = 100 + i as u64;
     }
     let (_, out) = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
-    assert!(matches!(out, NrOutcome::Killed(_)));
+    assert!(matches!(out, NrOutcome::KillRejected(_)));
     assert_eq!(d.kq.dropped, 1);
     assert!(!t.killed(0));
+    // Fallback kill rejection on ClearFailed and Failed preserves the original error alongside KillSchedule::Rejected.
+    d.block = Block::Managed;
+    d.clear_ok = false;
+    let (_, out) = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+    assert!(matches!(
+        out,
+        NrOutcome::ClearFailed(_, ClearError::NotFaulted, KillSchedule::Rejected)
+    ));
+    assert!(!t.killed(0));
+    d.clear_ok = true;
+    d.fail = true;
+    let (_, out) = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+    assert!(matches!(
+        out,
+        NrOutcome::Failed(_, -110, KillSchedule::Rejected)
+    ));
+    assert!(!t.killed(0));
+    d.fail = false;
+    d.block = Block::NotManaged;
     d.kq.clear();
-    let _ = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+    let (_, out) = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+    assert!(matches!(out, NrOutcome::Killed(_)));
     assert_eq!(d.kq.len(), 1);
     assert!(t.killed(0));
 }
@@ -766,7 +875,7 @@ fn kill_queue_capacity_dedup_and_cumulative_drop_accounting() {
     for idx in 0..16 {
         let inst = INST + (idx as u64) * 0x1000;
         let (_, out) = service_one(&mut *d, &mut t, &CTX, &ce_packet(inst, 0x1000, 2, 0, 0x20));
-        assert!(matches!(out, NrOutcome::Killed(_)));
+        assert!(matches!(out, NrOutcome::KillAlreadyScheduled(_)));
     }
     assert_eq!(
         d.log.iter().filter(|e| matches!(e, Ev::Kill(_))).count(),
@@ -784,6 +893,7 @@ fn kill_queue_capacity_dedup_and_cumulative_drop_accounting() {
         token: (u64::from(CLIENT) << 32) | 0x5c00_0000,
         aperture: Aperture::Vid,
         inst_ptr: INST,
+        generation: t.generation_at(0).unwrap(),
     };
     assert!(d.kq.push(&existing, &[0; 8]));
     assert_eq!(d.kq.dropped, 0);
@@ -798,6 +908,7 @@ fn kill_queue_capacity_dedup_and_cumulative_drop_accounting() {
         token: 0xdead_beef,
         aperture: Aperture::Vid,
         inst_ptr: 0x9_0000_0000,
+        generation: 9999,
     };
     assert!(!d.kq.push(&extra, &[1; 8]));
     assert_eq!(d.kq.dropped, 1);
@@ -1009,4 +1120,89 @@ fn corrupt_header_latches_and_short_circuits_subsequent_polls() {
     }
     assert_eq!(q.header_reads, reads_at_latch);
     assert_eq!(corrupt, 1);
+}
+
+#[test]
+fn kill_queue_generation_prevents_reuse_aliasing_on_reregistration() {
+    // Case 1: channel leaves and is re-registered with the exact same (token, aperture, inst_ptr, chid).
+    // The old queued kill has an obsolete generation and MUST be rejected by purge() and pop_valid(),
+    // while a new fatal fault on the new registration queues its own distinct kill without deduplicating
+    // against the stale packet.
+    let mut t = table();
+    let mut d = driver(false);
+    let old_pkt = ce_packet(INST, 0x1000, 2, 0, 0x20);
+    let (_, out) = service_one(&mut d, &mut t, &CTX, &old_pkt);
+    assert!(matches!(out, NrOutcome::Killed(_)));
+    let gen1 = t.generation_at(0).unwrap();
+
+    assert!(t.remove(TOKEN).is_some());
+    assert!(t.insert(TOKEN, entry(INST, 2, 9), false));
+    let gen2 = t.generation_at(0).unwrap();
+    assert_ne!(gen1, gen2);
+
+    // Without purge: pop_valid rejects the stale gen1 packet even when RM reports the tuple alive.
+    assert_eq!(d.kq.pop_valid(&t, |_| true), None);
+    assert_eq!(d.kq.stale, 1);
+
+    // Queue stale gen1, re-register identical tuple AND immediately fault on gen2 BEFORE purge:
+    // push must NOT deduplicate gen2 against gen1; purge drops only gen1; pop_valid returns gen2's packet.
+    let mut t = table();
+    let mut d = driver(false);
+    let _ = service_one(&mut d, &mut t, &CTX, &old_pkt);
+    assert!(t.remove(TOKEN).is_some());
+    assert!(t.insert(TOKEN, entry(INST, 2, 9), false));
+    let new_pkt = ce_packet(INST, 0x2000, 2, 0, 0x20);
+    let (_, out) = service_one(&mut d, &mut t, &CTX, &new_pkt);
+    assert!(matches!(out, NrOutcome::Killed(_)));
+    assert_eq!(d.kq.len(), 2);
+    assert_eq!(d.kq.purge(&t), 1);
+    let popped = d.kq.pop_valid(&t, |_| true).expect("gen2 kill survives");
+    assert_eq!(popped.packet, new_pkt);
+    assert_eq!(popped.generation, t.generation_at(0).unwrap());
+
+    // Case 2: re-registered with same token/inst_ptr but a DIFFERENT ChID before queue drains.
+    let mut t = table();
+    let mut d = driver(false);
+    let _ = service_one(&mut d, &mut t, &CTX, &old_pkt);
+    assert!(t.insert(TOKEN, entry(INST, 2, 10), false));
+    let (_, out) = service_one(&mut d, &mut t, &CTX, &new_pkt);
+    assert!(matches!(out, NrOutcome::Killed(_)));
+    let popped = d.kq.pop_valid(&t, |_| true).expect("new chid kill popped");
+    assert_eq!(popped.chid, 10);
+    assert_eq!(popped.packet, new_pkt);
+    // Stale chid=9 entry underneath is dropped as stale.
+    assert_eq!(d.kq.pop_valid(&t, |_| true), None);
+}
+
+#[test]
+fn kill_queue_purge_preserves_lifo_order_of_surviving_kills() {
+    let tok_a = (u64::from(CLIENT) << 32) | 0x5c00_0001;
+    let tok_b = (u64::from(CLIENT) << 32) | 0x5c00_0002;
+    let tok_c = (u64::from(CLIENT) << 32) | 0x5c00_0003;
+    let mut t = Box::<InstanceTable>::default();
+    assert!(t.insert(tok_a, entry(INST, 2, 1), false));
+    assert!(t.insert(tok_b, entry(INST + 0x1000, 2, 2), false));
+    assert!(t.insert(tok_c, entry(INST + 0x2000, 2, 3), false));
+    let mut d = driver(false);
+    let _ = service_one(&mut d, &mut t, &CTX, &ce_packet(INST, 0x1000, 2, 0, 0x20));
+    let _ = service_one(
+        &mut d,
+        &mut t,
+        &CTX,
+        &ce_packet(INST + 0x1000, 0x1000, 2, 0, 0x20),
+    );
+    let _ = service_one(
+        &mut d,
+        &mut t,
+        &CTX,
+        &ce_packet(INST + 0x2000, 0x1000, 2, 0, 0x20),
+    );
+    // Remove A (oldest entry) and purge: B and C must remain in [B, C] order so pop_valid pops C then B.
+    assert!(t.remove(tok_a).is_some());
+    assert_eq!(d.kq.purge(&t), 1);
+    assert_eq!(d.kq.len(), 2);
+    let first = d.kq.pop_valid(&t, |_| true).expect("C first");
+    let second = d.kq.pop_valid(&t, |_| true).expect("B second");
+    assert_eq!((first.token, second.token), (tok_c, tok_b));
+    assert_eq!(d.kq.pop_valid(&t, |_| true), None);
 }

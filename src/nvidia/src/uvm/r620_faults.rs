@@ -1282,10 +1282,12 @@ fn try_merge(b: &mut Batch, cur: &mut Fault, cur_index: usize, utlb: usize, same
     let t = b.utlbs[utlb];
     let tlb_last = t.last_fault as usize;
     let is_last_tlb_fault = t.num_pending_faults > 0
+        && !b.faults[tlb_last].is_fatal
         && same_instance(cur, &b.faults[tlb_last])
         && cur.fault_address == b.faults[tlb_last].fault_address;
     let global = b.last_fault as usize;
     let is_last_fault = same
+        && !b.faults[global].is_fatal
         && cur.fault_address == b.faults[global].fault_address
         && cur.access <= b.faults[global].access;
     if is_last_tlb_fault {
@@ -1293,6 +1295,9 @@ fn try_merge(b: &mut Batch, cur: &mut Fault, cur_index: usize, utlb: usize, same
         merge_entry(b, cur, tlb_last);
         if more {
             b.utlbs[utlb].last_fault = cur_index as u16;
+            if b.last_fault == tlb_last as u16 {
+                b.last_fault = cur_index as u16;
+            }
         }
         return true;
     }

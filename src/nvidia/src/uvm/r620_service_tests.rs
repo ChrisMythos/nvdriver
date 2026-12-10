@@ -230,6 +230,7 @@ fn registration_failures_free_only_what_gsp_rm_cannot_hold() {
         Err(RegisterFail::Params)
     );
     assert!(io.log.is_empty());
+    assert!(!RegisterFail::Params.freed());
 
     // the fake answers every control with status 0: a refused control and no answer through a fake BufferIo
     struct Scripted {
@@ -374,23 +375,32 @@ fn the_instance_table_keeps_kill_flags_and_drops_a_freed_client() {
     assert!(!t.killed(0) && !t.killed(1) && !t.killed(2) && !t.killed(3));
     t.set_killed(2);
     assert!(t.killed(2));
-    assert!(t.holds(tok(8, 1), Aperture::Vid, 0x12_0000, 8));
-    assert!(!t.holds(tok(8, 1), Aperture::Sys, 0x12_0000, 8));
-    assert!(!t.holds(tok(8, 1), Aperture::Vid, 0x13_0000, 8));
-    assert!(!t.holds(tok(8, 1), Aperture::Vid, 0x12_0000, 9));
+    let gen8 = t.generation_at(2).unwrap();
+    assert_ne!(gen8, 0);
+    assert!(t.holds(tok(8, 1), Aperture::Vid, 0x12_0000, 8, gen8));
+    assert!(!t.holds(tok(8, 1), Aperture::Sys, 0x12_0000, 8, gen8));
+    assert!(!t.holds(tok(8, 1), Aperture::Vid, 0x13_0000, 8, gen8));
+    assert!(!t.holds(tok(8, 1), Aperture::Vid, 0x12_0000, 9, gen8));
+    assert!(!t.holds(tok(8, 1), Aperture::Vid, 0x12_0000, 8, 0));
+    assert!(!t.holds(tok(8, 1), Aperture::Vid, 0x12_0000, 8, gen8 + 1));
     assert_eq!(t.entry_of(tok(7, 2)).map(|e| e.inst_ptr), Some(0x11_0000));
     assert_eq!(t.token_at(1), Some(tok(7, 2)));
     assert_eq!(t.token_at(3), None);
-    // the flag follows its entry through a swap-remove
+    // the flag and generation follow their entry through a swap-remove
     assert!(t.remove(tok(7, 1)).is_some());
     assert_eq!(t.token_at(0), Some(tok(8, 1)));
     assert!(t.killed(0));
-    // and a new life of the token starts unmarked
+    assert_eq!(t.generation_at(0), Some(gen8));
+    // and a new life of the token starts unmarked with a distinct generation
     assert!(t.insert(tok(8, 1), entry(0x12_0000, 0xb000), false));
     let i = (0..t.entries().len())
         .find(|&i| t.token_at(i) == Some(tok(8, 1)))
         .unwrap();
     assert!(!t.killed(i));
+    let gen8_new = t.generation_at(i).unwrap();
+    assert_ne!(gen8_new, gen8);
+    assert!(!t.holds(tok(8, 1), Aperture::Vid, 0x12_0000, 8, gen8));
+    assert!(t.holds(tok(8, 1), Aperture::Vid, 0x12_0000, 8, gen8_new));
     assert!(t.insert(tok(7, 3), entry(0x14_0000, 0xa000), true));
     assert_eq!(t.remove_client(7), (2, true));
     assert_eq!(t.remove_client(7), (0, false));
@@ -472,7 +482,9 @@ struct Gpu {
     // ---- mode 3 (managed plan S4a): the driver's block service ----
     /// The live managed blocks (2 MiB windows) of each tree's owner, by the tree's PDB; a tree not here is gone.
     managed: Vec<(u64, BTreeSet<u64>)>,
-    /// The blocks mapped by the service, (PDB, window): a fault there succeeds at the next replay.
+    /// The blocks whose PTEs were written in host memory.
+    ptes_written: BTreeSet<(u64, u64)>,
+    /// The blocks whose mappings are replay-visible (PTE written AND invalidate succeeded).
     mapped: BTreeSet<(u64, u64)>,
     /// The tree with this PDB is destroyed at the `n`-th block service (detached: never found again).
     destroy_at: Option<(u32, u64)>,
@@ -480,6 +492,7 @@ struct Gpu {
     /// Block services that found no tree with the PDB ([`Serviced::Gone`]).
     gone: u32,
     fail_invalidate: bool,
+    fail_prefetch_ctrl: bool,
     // ---- block-coalesced service (`service_fault_block`) ----
     /// When `true`, `service_fault_block` handles coalesced `(pdb, window)` fault runs directly.
     block_coalesce: bool,
@@ -529,11 +542,13 @@ impl Gpu {
             taken: BTreeSet::new(),
             fail_pushes: false,
             managed: Vec::new(),
+            ptes_written: BTreeSet::new(),
             mapped: BTreeSet::new(),
             destroy_at: None,
             service_calls: 0,
             gone: 0,
             fail_invalidate: false,
+            fail_prefetch_ctrl: false,
             block_coalesce: false,
             block_live_masks: Vec::new(),
             block_calls: Vec::new(),
@@ -703,6 +718,7 @@ impl ServiceIo for Gpu {
         {
             // `destroy_gpu_va_space` detaches the tree under `managed_sem` for writing: between two services
             self.managed.retain(|(p, _)| *p != gone);
+            self.ptes_written.retain(|(p, _)| *p != gone);
             self.mapped.retain(|(p, _)| *p != gone);
         }
         self.take(Lock::ManagedRead);
@@ -732,15 +748,16 @@ impl ServiceIo for Gpu {
         }
         self.take(Lock::Block);
         self.take(Lock::Pt);
-        let wrote = self.mapped.insert((pdb, window));
+        let wrote = self.ptes_written.insert((pdb, window));
         assert_eq!(self.held.pop(), Some(Lock::Pt));
-        let r = if wrote {
+        let r = if wrote || !self.mapped.contains(&(pdb, window)) {
             self.take(Lock::Producer);
             self.pushes.push(Push::Inval(pdb));
             assert_eq!(self.held.pop(), Some(Lock::Producer));
             if self.fail_invalidate {
                 Serviced::Failed(-110)
             } else {
+                self.mapped.insert((pdb, window));
                 Serviced::Mapped
             }
         } else {
@@ -790,15 +807,16 @@ impl ServiceIo for Gpu {
         }
         self.take(Lock::Block);
         self.take(Lock::Pt);
-        let wrote = self.mapped.insert((pdb, window));
+        let wrote = self.ptes_written.insert((pdb, window));
         assert_eq!(self.held.pop(), Some(Lock::Pt));
-        let r = if wrote {
+        let r = if wrote || !self.mapped.contains(&(pdb, window)) {
             self.take(Lock::Producer);
             self.pushes.push(Push::Inval(pdb));
             assert_eq!(self.held.pop(), Some(Lock::Producer));
             if self.fail_invalidate {
                 BlockServiced::Failed(-110)
             } else {
+                self.mapped.insert((pdb, window));
                 BlockServiced::AllMapped
             }
         } else {
@@ -891,11 +909,18 @@ impl ServiceIo for Gpu {
 
     fn read_prefetch_ctrl(&mut self) -> Option<u32> {
         self.check_service();
-        Some(self.ctrl)
+        if self.fail_prefetch_ctrl {
+            None
+        } else {
+            Some(self.ctrl)
+        }
     }
 
     fn write_prefetch_ctrl(&mut self, value: u32) -> bool {
         self.check_service();
+        if self.fail_prefetch_ctrl {
+            return false;
+        }
         self.ctrl = value;
         true
     }
@@ -1099,14 +1124,67 @@ fn many_invalid_prefetches_filter_prefetch_faults_for_a_second() {
         .fault(pending(501, KNOWN, 0x7f00_1000_1000, PREFETCH), 0);
     h.pass();
     assert_eq!(h.gpu.ctrl, 0xabcd_0000 | PRF_FILTER_SEND_ALL);
-    // and stop() before UNREGISTER sets SEND_ALL when the filter is on
+    // and stop() before UNREGISTER sets SEND_ALL when the filter is on, and returns true on no-op when already enabled
     h.st.prefetch_enabled = false;
     h.gpu.ctrl |= PRF_FILTER_SEND_NONE;
     let st = &mut h.st;
-    h.gpu.locked(|g, l| stop(g, l, st));
+    assert!(h.gpu.locked(|g, l| stop(g, l, st)));
     assert_eq!(h.gpu.ctrl & PRF_FILTER_MASK, PRF_FILTER_SEND_ALL);
     assert!(h.st.prefetch_enabled);
+    assert!(h.gpu.locked(|g, l| stop(g, l, &mut h.st)));
     assert!(h.gpu.cancelled.is_empty());
+}
+
+#[test]
+fn failed_adaptive_prefetch_write_preserves_state_and_retries() {
+    let mut h = Harness::new(256, vec![entry(KNOWN, PDB)]);
+    // 1. Failed disable keeps prefetch_enabled = true and counters at 0 so the next pass retries.
+    h.gpu.fail_prefetch_ctrl = true;
+    for i in 0..171u64 {
+        h.gpu.fault(
+            pending(i as u32, KNOWN, 0x7f00_0000_0000 + (i << 12), PREFETCH),
+            0,
+        );
+    }
+    h.pass();
+    assert!(h.st.prefetch_enabled);
+    assert_eq!(h.st.stats.prefetch_disables, 0);
+    assert_eq!(h.gpu.ctrl & PRF_FILTER_MASK, PRF_FILTER_SEND_ALL);
+
+    // Next pass succeeds once register I/O recovers.
+    h.gpu.fail_prefetch_ctrl = false;
+    for i in 0..171u64 {
+        h.gpu.fault(
+            pending(
+                200 + i as u32,
+                KNOWN,
+                0x7f00_0000_0000 + (i << 12),
+                PREFETCH,
+            ),
+            0,
+        );
+    }
+    h.pass();
+    assert!(!h.st.prefetch_enabled);
+    assert_eq!(h.st.stats.prefetch_disables, 1);
+    assert_eq!(h.gpu.ctrl & PRF_FILTER_MASK, PRF_FILTER_SEND_NONE);
+
+    // 2. Failed re-enable past 1000 ms keeps prefetch_enabled = false so a later pass retries.
+    h.gpu.fail_prefetch_ctrl = true;
+    h.gpu.now = 1_000_000_001;
+    h.gpu
+        .fault(pending(500, KNOWN, 0x7f00_1000_0000, PREFETCH), 0);
+    h.pass();
+    assert!(!h.st.prefetch_enabled);
+    assert_eq!(h.st.stats.prefetch_enables, 0);
+
+    // 3. Failed stop() returns false and keeps prefetch_enabled = false so teardown can retry.
+    assert!(!h.gpu.locked(|g, l| stop(g, l, &mut h.st)));
+    assert!(!h.st.prefetch_enabled);
+    h.gpu.fail_prefetch_ctrl = false;
+    assert!(h.gpu.locked(|g, l| stop(g, l, &mut h.st)));
+    assert!(h.st.prefetch_enabled);
+    assert_eq!(h.gpu.ctrl & PRF_FILTER_MASK, PRF_FILTER_SEND_ALL);
 }
 
 /// A channel's release flushes the buffer under the service lock: every entry skipped, GET written in two steps, a
@@ -1165,25 +1243,39 @@ fn a_failed_push_ends_the_pass() {
 }
 
 /// Pass limits: at most `MAX_BATCHES_PER_SERVICE` batches (uvm_gpu_replayable_faults.c:3001-3004); the rest of the
-/// buffer waits for the next pass (the poller requeues at once while entries were fetched).
+/// work waits for the next pass (the poller requeues at once while entries were fetched).
 #[test]
 fn a_pass_takes_at_most_twenty_batches() {
-    let mut h = Harness::new(1024, vec![entry(KNOWN, PDB)]);
-    for i in 0..1000u64 {
-        h.gpu.report(
-            pending(i as u32, KNOWN, 0x7f00_0000_0000 + (i << 12), PREFETCH),
+    // 25 distinct VA spaces each with one unmanaged WRITE fault: each batch cancels one fatal VA space via
+    // `cancel_precise` and replays the remaining faults, guaranteeing > 20 batches of ready work so removing
+    // `MAX_BATCHES_PER_SERVICE` immediately fails this test.
+    let total = MAX_BATCHES_PER_SERVICE as usize + 5;
+    let table: Vec<InstanceEntry> = (0..total)
+        .map(|i| entry(KNOWN + ((i as u64) << 16), PDB + ((i as u64) << 16)))
+        .collect();
+    let mut h = Harness::new(64, table);
+    for i in 0..total {
+        h.gpu.fault(
+            pending(
+                i as u32 + 1,
+                KNOWN + ((i as u64) << 16),
+                0x7f00_0000_0000 + ((i as u64) << 12),
+                WRITE,
+            ),
             0,
         );
     }
-    // prefetch faults already gone from the uTLBs: only the buffer's entries remain
-    let p = h.pass();
-    assert!(p.batches <= MAX_BATCHES_PER_SERVICE);
-    assert!(p.fetched > 0);
-    let mut passes = 1;
-    while h.pass().pending {
-        passes += 1;
-        assert!(passes < 10);
-    }
+    let p1 = h.pass();
+    assert!(p1.result.is_ok());
+    assert_eq!(p1.batches, MAX_BATCHES_PER_SERVICE);
+    assert_eq!(h.gpu.cancelled.len(), MAX_BATCHES_PER_SERVICE as usize);
+    assert_eq!(h.gpu.pending.len(), 5);
+
+    let p2 = h.pass();
+    assert!(p2.result.is_ok());
+    assert_eq!(p2.batches, 5);
+    assert_eq!(h.gpu.cancelled.len(), total);
+    assert!(h.gpu.pending.is_empty());
 }
 
 // ---- the servicer fuzz ----
@@ -1462,6 +1554,11 @@ fn a_failed_invalidate_ends_the_pass_with_the_push_error() {
     let p = h.pass();
     assert_eq!(p.result, Err(ServiceError::Push(-110)));
     assert!(h.gpu.cancelled.is_empty());
+    assert!(!h.gpu.mapped.contains(&(PDB, BLOCK)));
+    assert!(
+        !h.gpu.pending.is_empty(),
+        "closing replay must not resolve a mapping whose invalidate failed"
+    );
 }
 
 #[test]
@@ -1794,6 +1891,57 @@ fn block_coalesce_failed_ends_pass_with_push_error() {
     assert_eq!(h.gpu.block_calls.len(), 1);
     assert_eq!(h.gpu.service_calls, 0);
     assert!(h.gpu.cancelled.is_empty());
+    assert!(!h.gpu.mapped.contains(&(PDB, BLOCK)));
+    assert!(
+        !h.gpu.pending.is_empty(),
+        "closing replay must not resolve a coalesced mapping whose invalidate failed"
+    );
+}
+
+#[test]
+fn preprocess_does_not_reuse_hub_pdb_for_gpc_subcontext_fault_on_same_instance() {
+    // Subcontext 3 channel (PDB_B) at KNOWN and sibling subcontext 0 channel (PDB) in the same TSG.
+    // A HUB packet (client_type=Hub, client=0x20, VEID 0) resolves to the channel's own PDB_B, whereas
+    // a GPC packet (client_type=Gpc, client=0x00, VEID 0) resolves via subcontext 0 to PDB.
+    let mut ch_sub3 = entry(KNOWN, PDB_B);
+    ch_sub3.tsg_id = 42;
+    ch_sub3.in_subctx = true;
+    ch_sub3.subctx_id = 3;
+    ch_sub3.tsg_max_subctx = 4;
+
+    let mut ch_sub0 = entry(INST_B, PDB);
+    ch_sub0.tsg_id = 42;
+    ch_sub0.in_subctx = true;
+    ch_sub0.subctx_id = 0;
+    ch_sub0.tsg_max_subctx = 4;
+
+    let mut h = harness3(
+        64,
+        vec![ch_sub3, ch_sub0],
+        vec![(PDB, blocks(&[BLOCK])), (PDB_B, blocks(&[BLOCK + WINDOW]))],
+    );
+    // HUB fault on KNOWN -> must resolve to PDB_B (owns BLOCK + WINDOW, NOT BLOCK).
+    let mut hub_pkt = pending(1, KNOWN, BLOCK + WINDOW + 0x1000, WRITE);
+    hub_pkt.client = 0x20;
+    // Emit raw HUB packet (client_type bit 20 = 1 = Hub) and GPC packet (client_type bit 20 = 0 = Gpc)
+    // on the same instance KNOWN with VEID 0.
+    let mut hub_raw = hub_pkt.packet();
+    hub_raw[7] |= 1 << 20; // Hub client_type (CLIENT_TYPE_HUB)
+    h.gpu.mem[h.gpu.put as usize] = hub_raw;
+    h.gpu.put = (h.gpu.put + 1) % h.gpu.size;
+    let mut gpc_pkt = pending(2, KNOWN, BLOCK + 0x2000, WRITE);
+    gpc_pkt.client = 0x00;
+    h.gpu.mem[h.gpu.put as usize] = gpc_pkt.packet();
+    h.gpu.put = (h.gpu.put + 1) % h.gpu.size;
+
+    let p = h.pass();
+    assert!(p.result.is_ok());
+    // HUB fault serviced into PDB_B's BLOCK+WINDOW, GPC fault serviced into PDB's BLOCK — neither misattributed!
+    assert!(h.gpu.mapped.contains(&(PDB_B, BLOCK + WINDOW)));
+    assert!(h.gpu.mapped.contains(&(PDB, BLOCK)));
+    assert!(!h.gpu.mapped.contains(&(PDB_B, BLOCK)));
+    assert!(!h.gpu.mapped.contains(&(PDB, BLOCK + WINDOW)));
+    assert_eq!(h.st.stats.serviced, 2);
 }
 
 #[test]

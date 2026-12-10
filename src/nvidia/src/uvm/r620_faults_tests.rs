@@ -1399,3 +1399,61 @@ fn a_zeroed_batch_is_a_default_one_after_a_fetch() {
     assert!(b.is_single_instance_ptr);
     assert_eq!(Fault::default().fault_type as u8, 0);
 }
+
+#[test]
+fn fatal_fault_is_never_filtered_by_subsequent_nonfatal_on_same_utlb() {
+    let mut sim = Sim::new(8);
+    let mut ring = Ring::new(8);
+    ring.reinit(&mut sim);
+    // Fatal Read (PdeSize = 0x1, access = Read = 0) followed by nonfatal Write (InvalidPte = 0x2, Write = 1)
+    // on the same instance, page, and uTLB: the fatal Read must NOT be filtered or replaced.
+    let fatal_read = packet(0x4_0000_0000, 0, 0x7f00_0000_1000, 64, 0x01, 0, 0, false, 0);
+    let nonfatal_write = packet(0x4_0000_0000, 0, 0x7f00_0000_1000, 64, 0x02, 0, 1, false, 0);
+    sim.fault(fatal_read, 0);
+    sim.fault(nonfatal_write, 0);
+
+    let mut b = batch();
+    assert_eq!(
+        ring.fetch(&mut sim, FetchMode::BatchReady, 256, &CTX, &mut b),
+        FetchEnd::Done
+    );
+    assert_eq!(b.num_cached_faults, 2);
+    assert_eq!(b.num_coalesced_faults, 2);
+    assert!(b.faults[0].is_fatal);
+    assert!(!b.faults[0].filtered);
+    assert!(!b.faults[1].is_fatal);
+    assert!(!b.faults[1].filtered);
+}
+
+#[test]
+fn utlb_promotion_updates_batch_last_fault_for_subsequent_cross_utlb_merge() {
+    let mut sim = Sim::new(8);
+    let mut ring = Ring::new(8);
+    ring.reinit(&mut sim);
+    // Read then Write on uTLB A (gpc=0, client=0), then Prefetch on uTLB B (gpc=1, client=0) for the same
+    // instance and page: promotion moves both uTLB A and batch last_fault to Write so Prefetch merges into
+    // the live Write representative rather than the filtered Read.
+    let read_a = packet(0x4_0000_0000, 0, 0x7f00_0000_2000, 64, 0x02, 0, 0, false, 0);
+    let write_a = packet(0x4_0000_0000, 0, 0x7f00_0000_2000, 64, 0x02, 0, 1, false, 0);
+    let prefetch_b = packet(0x4_0000_0000, 0, 0x7f00_0000_2000, 64, 0x02, 0, 3, false, 1);
+    sim.fault(read_a, 0);
+    sim.fault(write_a, 0);
+    sim.fault(prefetch_b, 0);
+
+    let mut b = batch();
+    assert_eq!(
+        ring.fetch(&mut sim, FetchMode::BatchReady, 256, &CTX, &mut b),
+        FetchEnd::Done
+    );
+    assert_eq!(b.num_cached_faults, 3);
+    assert_eq!(b.num_coalesced_faults, 1);
+    assert!(b.faults[0].filtered);
+    assert!(!b.faults[1].filtered);
+    assert!(b.faults[2].filtered);
+    assert_eq!(b.faults[1].access, Access::Write);
+    assert_eq!(b.faults[1].num_instances, 3);
+    assert_eq!(
+        b.faults[1].access_type_mask,
+        Access::Read.mask_bit() | Access::Write.mask_bit() | Access::Prefetch.mask_bit()
+    );
+}

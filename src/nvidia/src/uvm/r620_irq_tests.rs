@@ -25,6 +25,9 @@ enum RegOp {
 struct TraceRegs {
     ops: Vec<RegOp>,
     leaf_val: u32,
+    fail_on_write: Option<usize>,
+    fail_after_write: Option<usize>,
+    write_count: usize,
 }
 
 impl TraceRegs {
@@ -32,6 +35,9 @@ impl TraceRegs {
         Self {
             ops: Vec::new(),
             leaf_val,
+            fail_on_write: None,
+            fail_after_write: None,
+            write_count: 0,
         }
     }
 }
@@ -42,8 +48,11 @@ impl IrqRegs for TraceRegs {
         self.leaf_val
     }
 
-    fn write32(&mut self, offset: u32, value: u32) {
+    fn write32(&mut self, offset: u32, value: u32) -> bool {
+        let idx = self.write_count;
+        self.write_count += 1;
         self.ops.push(RegOp::Write(offset, value));
+        self.fail_on_write != Some(idx) && !self.fail_after_write.is_some_and(|limit| idx >= limit)
     }
 
     fn wmb(&mut self) {
@@ -94,7 +103,7 @@ fn exact_register_order_initial_enable_top_half_bh_and_disable_msi() {
     // 1. Pre-prepare ops->mask: LEAF_EN_CLEAR -> wmb -> LEAF clear -> TOP_EN_CLEAR
     let mut regs = TraceRegs::new(0);
     st.mask_hw_step(&mut regs, true);
-    assert!(!st.handling);
+    assert!(!st.handling());
     assert_eq!(
         regs.ops,
         vec![
@@ -107,8 +116,8 @@ fn exact_register_order_initial_enable_top_half_bh_and_disable_msi() {
 
     // 2. Initial unmask (nv_rs_irq_arm): LEAF_EN_SET -> LEAF clear -> wmb -> two-step GET -> TOP_EN_SET -> 0x88704=0
     let mut regs = TraceRegs::new(0);
-    assert!(st.unmask_hw_step(&mut regs));
-    assert!(st.handling);
+    assert_eq!(st.unmask_hw_step(&mut regs), ArmResult::Armed);
+    assert!(st.handling());
     assert_eq!(
         regs.ops,
         vec![
@@ -176,7 +185,7 @@ fn exact_register_order_initial_enable_top_half_bh_and_disable_msi() {
     // 5. Disable leaf step (before_channel_destroy): LEAF_EN_CLEAR -> wmb -> LEAF clear
     let mut regs = TraceRegs::new(0);
     st.disable_leaf_step(&mut regs);
-    assert!(!st.handling);
+    assert!(!st.handling());
     assert_eq!(
         regs.ops,
         vec![
@@ -194,7 +203,7 @@ fn msix_mode_skips_pcfg_xve_cya_2_rearm() {
     st.prepare(lb, 0, IRQ_MODE_MSIX);
 
     let mut regs = TraceRegs::new(0);
-    assert!(st.unmask_hw_step(&mut regs));
+    assert_eq!(st.unmask_hw_step(&mut regs), ArmResult::Armed);
     assert!(!regs
         .ops
         .iter()
@@ -227,14 +236,14 @@ fn top_half_ignores_other_bits_and_disarms_on_link_lost() {
         regs.ops,
         vec![RegOp::Read(lb.leaf_reg()), RegOp::Write(PCFG_XVE_CYA_2, 0)]
     );
-    assert!(st.handling);
-    assert_eq!(st.mode, IrqMode::IrqActive);
+    assert!(st.handling());
+    assert_eq!(st.mode(), IrqMode::IrqActive);
 
     // PCIe link lost (0xFFFF_FFFF) -> LinkLost, disarmed, FallbackPoll
     let mut regs = TraceRegs::new(u32::MAX);
     assert_eq!(st.top_half_step(&mut regs), TopAction::LinkLost);
-    assert!(!st.handling);
-    assert_eq!(st.mode, IrqMode::FallbackPoll);
+    assert!(!st.handling());
+    assert_eq!(st.mode(), IrqMode::FallbackPoll);
     assert_eq!(st.stats.storm_trips, 1);
     assert!(st.stats.fallback);
     assert_eq!(st.storm.last_reason, StormReason::LinkLost as u8);
@@ -265,7 +274,7 @@ fn storm_breaker_consecutive_rate_window_flush_raced_and_channel_lost() {
         );
         now += 10_000_000; // spread out to avoid rate window
     }
-    assert_eq!(st.mode, IrqMode::IrqActive);
+    assert_eq!(st.mode(), IrqMode::IrqActive);
     // One productive fault resets empty_streak
     let mut r = TraceRegs::new(1);
     assert_eq!(st.top_half_step(&mut r), TopAction::WakeThread);
@@ -294,7 +303,7 @@ fn storm_breaker_consecutive_rate_window_flush_raced_and_channel_lost() {
         );
         now += 1_000;
     }
-    assert_eq!(st.mode, IrqMode::IrqActive);
+    assert_eq!(st.mode(), IrqMode::IrqActive);
     assert_eq!(st.storm.empty_streak, 0);
     assert_eq!(st.stats.flush_raced_empty, 100);
 
@@ -327,8 +336,8 @@ fn storm_breaker_consecutive_rate_window_flush_raced_and_channel_lost() {
             );
         }
     }
-    assert_eq!(st.mode, IrqMode::FallbackPoll);
-    assert!(!st.handling);
+    assert_eq!(st.mode(), IrqMode::FallbackPoll);
+    assert!(!st.handling());
     assert_eq!(st.stats.storm_trips, 1);
     assert!(st.stats.fallback);
 
@@ -389,7 +398,7 @@ fn storm_breaker_consecutive_rate_window_flush_raced_and_channel_lost() {
     );
     assert_eq!(st.stats.storm_trips, 0);
     assert!(st.stats.fallback);
-    assert!(!st.handling);
+    assert!(!st.handling());
 }
 
 #[test]
@@ -398,7 +407,7 @@ fn teardown_raced_empty_bh_does_not_advance_storm_breaker() {
     let mut st = FaultIrqState::EMPTY;
     st.prepare(lb, 0, IRQ_MODE_MSI);
     let mut regs = TraceRegs::new(0);
-    st.unmask_hw_step(&mut regs);
+    assert_eq!(st.unmask_hw_step(&mut regs), ArmResult::Armed);
 
     // Advance to CONSECUTIVE_EMPTY_IRQS - 1 (one empty away from tripping).
     let mut now = 1_000_000u64;
@@ -422,16 +431,18 @@ fn teardown_raced_empty_bh_does_not_advance_storm_breaker() {
     let snap = st.irq_flush_gen;
     let mut rd = TraceRegs::new(0);
     st.disable_leaf_step(&mut rd);
-    assert!(!st.handling);
+    assert!(!st.handling());
 
-    // In-flight BH finishes an empty pass: must return Inactive with zero reg writes and zero storm advance!
+    // In-flight BH finishes an empty pass (even with channel_lost=true): must return Inactive with
+    // zero reg writes, zero fallback, and zero storm advance!
     let mut r2 = TraceRegs::new(0);
     assert_eq!(
-        st.bh_unmask_rearm_step(&mut r2, snap, 0, false, now, 0),
+        st.bh_unmask_rearm_step(&mut r2, snap, 0, true, now, 0),
         BhOutcome::Inactive
     );
     assert!(r2.ops.is_empty());
     assert!(!st.bh_masked);
+    assert_eq!(st.mode(), IrqMode::IrqActive);
     assert_eq!(st.stats.empty_irqs, empty_before);
     assert_eq!(st.storm.empty_streak, streak_before);
     assert_eq!(st.stats.storm_trips, 0);
@@ -557,7 +568,7 @@ impl IrqRegs for SimHw {
         }
     }
 
-    fn write32(&mut self, offset: u32, value: u32) {
+    fn write32(&mut self, offset: u32, value: u32) -> bool {
         if offset == self.lb.leaf_en_set_reg() {
             self.leaf_en |= value;
             self.eval_msi();
@@ -590,6 +601,7 @@ impl IrqRegs for SimHw {
                 self.pulse_leaf();
             }
         }
+        true
     }
 
     fn wmb(&mut self) {}
@@ -635,17 +647,34 @@ fn concurrency_windows_w1_to_w5_never_lose_wakeups() {
     assert_eq!(hw.queued(), 0);
     assert!(!hw.bh_retrigger_seen);
 
-    // W2: Fault arrives after BH drops FaultIntr (unmasked) BEFORE BH drops FaultService ->
-    // top-half sets run_thread (IRQTF_RUNTHREAD) -> BH runs again and services!
+    // W2: Fault arrives AFTER BH unmasks/rearms (drops FaultIntr) and BEFORE BH exits (drops FaultService):
+    // top-half fires in that window and sets run_thread (IRQTF_RUNTHREAD) -> next run_bh drains that fault!
     assert_eq!(hw.inject_faults(1), 1);
     assert!(hw.deliver_top_half(&mut st));
     assert!(hw.run_thread);
-    // Simulate coalesced second top-half before BH starts (bh_masked is idempotent boolean)
-    hw.pulse_leaf();
-    hw.msi_pending = true;
+    // Enter BH (clear run_thread as Linux threaded IRQ does on entry), drain fault 1, rearm leaf:
+    hw.run_thread = false;
+    let snap = st.irq_flush_gen;
+    hw.hw_get = (hw.hw_get + 1) % hw.ring_size;
+    let cached_get = hw.hw_get;
+    hw.in_bh_or_resume = true;
+    assert_eq!(
+        st.bh_unmask_rearm_step(&mut hw, snap, 1, false, 4_000, cached_get),
+        BhOutcome::Rearmed
+    );
+    hw.in_bh_or_resume = false;
+    assert!(!st.bh_masked);
+    // Window between BH rearm and BH exit: new fault arrives and top-half runs immediately!
+    assert_eq!(hw.inject_faults(1), 1);
+    assert!(hw.msi_pending, "W2: fault after BH rearm must pulse MSI");
     assert!(hw.deliver_top_half(&mut st));
+    assert!(
+        hw.run_thread,
+        "W2: top-half must re-arm run_thread before BH exit"
+    );
     assert!(st.bh_masked);
-    assert_eq!(hw.run_bh(&mut st, 16, 4_000), 1);
+    // Next BH runs and drains the fault that arrived in the post-rearm window:
+    assert_eq!(hw.run_bh(&mut st, 16, 4_500), 1);
     assert!(!st.bh_masked);
     assert_eq!(hw.queued(), 0);
 
@@ -788,7 +817,7 @@ fn fuzz_r620_irq() {
         let mut now_ns = 1_000_000u64;
 
         for _step in 0..400 {
-            if st.mode != IrqMode::IrqActive {
+            if st.mode() != IrqMode::IrqActive {
                 break;
             }
             now_ns += 500_000;
@@ -829,7 +858,7 @@ fn fuzz_r620_irq() {
         }
 
         // Drain all remaining faults via IRQ delivery (if still IrqActive)
-        if st.mode == IrqMode::IrqActive {
+        if st.mode() == IrqMode::IrqActive {
             for _ in 0..128 {
                 let progressed = hw.deliver_top_half(&mut st);
                 let drained = hw.run_bh(&mut st, 8, now_ns);
@@ -851,8 +880,154 @@ fn fuzz_r620_irq() {
         // Teardown leaves leaf masked and handling disabled
         st.disable_leaf_step(&mut hw);
         st.mask_hw_step(&mut hw, true);
-        assert!(!st.handling);
+        assert!(!st.handling());
         assert_eq!(hw.leaf_en & lb.mask(), 0);
         assert_eq!(hw.top_en & lb.top_bit(), 0);
     }
+}
+
+#[test]
+fn pre_service_top_half_coalescing_keeps_bh_masked_idempotent() {
+    let lb = ad102_leaf();
+    let mut hw = SimHw::new(64);
+    let mut st = FaultIrqState::EMPTY;
+    st.prepare(lb, 0, IRQ_MODE_MSI);
+    st.mask_hw_step(&mut hw, true);
+    assert_eq!(st.unmask_hw_step(&mut hw), ArmResult::Armed);
+
+    assert_eq!(hw.inject_faults(1), 1);
+    assert!(hw.deliver_top_half(&mut st));
+    assert!(hw.run_thread);
+    hw.pulse_leaf();
+    hw.msi_pending = true;
+    assert!(hw.deliver_top_half(&mut st));
+    assert!(st.bh_masked);
+    assert_eq!(hw.run_bh(&mut st, 16, 4_000), 1);
+    assert!(!st.bh_masked);
+    assert_eq!(hw.queued(), 0);
+}
+
+#[test]
+fn unmask_hw_step_propagates_write_failures_and_rolls_back_leaf() {
+    let lb = ad102_leaf();
+
+    // 1. First write (LEAF_EN_SET) fails -> Failed { rollback_ok: true }, handling stays false, no extra writes.
+    let mut st = FaultIrqState::EMPTY;
+    st.prepare(lb, 0x10, IRQ_MODE_MSI);
+    let mut regs = TraceRegs::new(0);
+    regs.fail_on_write = Some(0);
+    assert_eq!(
+        st.unmask_hw_step(&mut regs),
+        ArmResult::Failed { rollback_ok: true }
+    );
+    assert!(!st.handling());
+    assert_eq!(regs.ops, vec![RegOp::Write(lb.leaf_en_set_reg(), 1)]);
+
+    // 2. TOP_EN_SET fails AFTER LEAF_EN_SET succeeded -> rolls back leaf (mask+clear) and reports rollback_ok=true.
+    let mut st = FaultIrqState::EMPTY;
+    st.prepare(lb, 0x10, IRQ_MODE_MSI);
+    let mut regs = TraceRegs::new(0);
+    regs.fail_on_write = Some(4); // write 0:LEAF_EN_SET, 1:LEAF, 2:GET, 3:GET_CLEAR, 4:TOP_EN_SET
+    assert_eq!(
+        st.unmask_hw_step(&mut regs),
+        ArmResult::Failed { rollback_ok: true }
+    );
+    assert!(!st.handling());
+    assert_eq!(
+        regs.ops[regs.ops.len() - 3..],
+        [
+            RegOp::Write(lb.leaf_en_clear_reg(), 1),
+            RegOp::Wmb,
+            RegOp::Write(lb.leaf_reg(), 1),
+        ]
+    );
+
+    // 3. TOP_EN_SET AND rollback writes all fail -> Failed { rollback_ok: false }, handling stays false.
+    let mut st = FaultIrqState::EMPTY;
+    st.prepare(lb, 0x10, IRQ_MODE_MSI);
+    let mut regs = TraceRegs::new(0);
+    regs.fail_after_write = Some(4);
+    assert_eq!(
+        st.unmask_hw_step(&mut regs),
+        ArmResult::Failed { rollback_ok: false }
+    );
+    assert!(!st.handling());
+
+    // 4. reset_to_poll and prepare enforce checked lifecycle transitions.
+    assert!(!st.reset_to_poll(IrqMode::IrqActive));
+    assert!(!st.reset_to_poll(IrqMode::ProbeOnly));
+    assert!(!st.prepare(lb, 0x20, IRQ_MODE_MSI));
+    assert_eq!(st.mode(), IrqMode::IrqActive);
+    assert!(st.leaf_valid());
+    assert!(st.reset_to_poll(IrqMode::PollOnly));
+    assert_eq!(st.mode(), IrqMode::PollOnly);
+    assert!(!st.leaf_valid());
+    assert!(st.reset_to_poll(IrqMode::ProbeOnly));
+    assert!(!st.reset_to_poll(IrqMode::FallbackPoll));
+    assert!(!st.prepare(lb, 0x20, IRQ_MODE_MSI));
+    assert_eq!(st.mode(), IrqMode::ProbeOnly);
+    assert!(st.reset_to_poll(IrqMode::PollOnly));
+    assert!(st.prepare(lb, 0x20, IRQ_MODE_MSI));
+    assert_eq!(st.mode(), IrqMode::IrqActive);
+}
+
+#[test]
+fn rolling_storm_window_catches_burst_straddling_100ms_boundary() {
+    for base_ns in [0u64, 90_000_000, 1_234_567_890] {
+        let mut sb = StormBreaker::EMPTY;
+        // 1 empty at base_ns, then 2048 near +99 ms and 2048 near +101 ms (with periodic productive wakeups
+        // to keep empty_streak < 64): rolling 100 ms window must catch the 4096 burst straddling +100 ms
+        // regardless of starting bucket alignment.
+        assert_eq!(sb.on_empty(base_ns), None);
+        sb.on_productive();
+        for i in 0..2048u32 {
+            assert_eq!(sb.on_empty(base_ns + 99_000_000 + u64::from(i)), None);
+            if (i + 1) % 32 == 0 {
+                sb.on_productive();
+            }
+        }
+        let mut tripped = None;
+        for i in 0..2048u32 {
+            tripped = sb.on_empty(base_ns + 101_000_000 + u64::from(i));
+            if tripped.is_some() {
+                break;
+            }
+            if (i + 1) % 32 == 0 {
+                sb.on_productive();
+            }
+        }
+        assert_eq!(tripped, Some(StormReason::RateWindow), "base_ns={base_ns}");
+    }
+}
+
+#[test]
+fn top_half_during_active_pause_classifies_drained_bh_as_flush_raced() {
+    let lb = ad102_leaf();
+    let mut hw = SimHw::new(64);
+    let mut st = FaultIrqState::EMPTY;
+    st.prepare(lb, 0, IRQ_MODE_MSI);
+    st.mask_hw_step(&mut hw, true);
+    assert_eq!(st.unmask_hw_step(&mut hw), ArmResult::Armed);
+
+    // Fault sets MSI pending BEFORE pause, then pause_step runs BEFORE top_half_step, then flush drains,
+    // then resume_step runs, then BH runs: must count flush_raced_empty (NOT unexplained empty_irqs!).
+    assert_eq!(hw.inject_faults(2), 2);
+    assert!(hw.msi_pending);
+    hw.in_bh_or_resume = true;
+    st.pause_step(&mut hw);
+    hw.in_bh_or_resume = false;
+    // Pending MSI arrives during active pause (simulate leaf re-pulsed before drain):
+    hw.leaf_status |= lb.mask();
+    assert!(hw.deliver_top_half(&mut st));
+    let snap = st.irq_flush_gen;
+    // Flush drains the ring and resumes:
+    hw.hw_get = hw.hw_put;
+    let flush_get = hw.hw_get;
+    hw.in_bh_or_resume = true;
+    st.resume_step(&mut hw, flush_get);
+    let out = st.bh_unmask_rearm_step(&mut hw, snap, 0, false, 10_000, flush_get);
+    assert_eq!(out, BhOutcome::Rearmed);
+    assert_eq!(st.stats.empty_irqs, 0);
+    assert_eq!(st.stats.flush_raced_empty, 1);
+    assert_eq!(st.storm.empty_streak, 0);
 }
