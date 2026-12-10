@@ -330,13 +330,14 @@ fn storm_breaker_consecutive_rate_window_flush_raced_and_channel_lost() {
                     leaf_masked: true,
                 }
             );
-            // Leaf masked & cleared on trip
+            // Leaf masked, cleared, and readback-flushed on trip
             assert_eq!(
                 r2.ops,
                 vec![
                     RegOp::Write(lb.leaf_en_clear_reg(), 1),
                     RegOp::Wmb,
                     RegOp::Write(lb.leaf_reg(), 1),
+                    RegOp::Read(lb.leaf_en_clear_reg()),
                 ]
             );
         }
@@ -956,11 +957,12 @@ fn unmask_hw_step_propagates_write_failures_and_rolls_back_leaf() {
     );
     assert!(!st.handling());
     assert_eq!(
-        regs.ops[regs.ops.len() - 3..],
+        regs.ops[regs.ops.len() - 4..],
         [
             RegOp::Write(lb.leaf_en_clear_reg(), 1),
             RegOp::Wmb,
             RegOp::Write(lb.leaf_reg(), 1),
+            RegOp::Read(lb.leaf_en_clear_reg()),
         ]
     );
 
@@ -1320,38 +1322,51 @@ fn irq_write_failure_paths_reject_double_arm_report_top_half_bh_mask_and_pause_f
     assert_eq!(st2.stats.bh_runs, 0);
     assert_eq!(st2.storm.last_reason, StormReason::WriteFailed as u8);
 
-    // 4d. Deferred/paused arm MUST NOT succeed over an unconfirmed leaf; once confirmed masked, deferred arm works.
+    // 4d. Deferred/paused arm MUST NOT succeed over an unconfirmed leaf; rollback_arm requires device readback
+    //     confirmation before clearing leaf_mask_unconfirmed (a readback returning u32::MAX keeps rollback_ok=false).
     let mut st_def = FaultIrqState::EMPTY;
     assert!(st_def.prepare(lb, 0, IRQ_MODE_MSI));
-    let mut r_bad_mask = TraceRegs::new(0);
-    r_bad_mask.fail_on_write = Some(0); // LEAF_EN_CLEAR fails -> leaf_mask_unconfirmed = true
-    assert!(!st_def.mask_hw_step(&mut r_bad_mask, false));
+    // mask_hw_step writes succeed, but device readback returns u32::MAX -> leaf_mask_unconfirmed stays true!
+    assert!(!st_def.mask_hw_step(&mut TraceRegs::new(u32::MAX), false));
     assert!(st_def.leaf_mask_unconfirmed());
+    assert!(!st_def.leaf_quiesced());
     assert_eq!(
         st_def.pause_step(&mut TraceRegs::new(0)),
         PauseResult::Paused
     );
     assert_eq!(st_def.pause_count, 1);
-    let mut r_def_fail = TraceRegs::new(0);
-    r_def_fail.fail_after_write = Some(0);
+    // Deferred arm rollback whose writes succeed but device readback returns u32::MAX MUST keep warning & rollback_ok=false!
+    let mut r_def_unconf = TraceRegs::new(u32::MAX);
     assert_eq!(
-        st_def.unmask_hw_step(&mut r_def_fail),
+        st_def.unmask_hw_step(&mut r_def_unconf),
         ArmResult::Failed { rollback_ok: false }
     );
     assert!(!st_def.handling());
     assert!(st_def.leaf_mask_unconfirmed());
-    assert!(!r_def_fail
+    assert!(!st_def.leaf_quiesced());
+    assert!(!r_def_unconf
         .ops
         .iter()
         .any(|op| matches!(op, RegOp::Write(VF_CPU_INTR_TOP_EN_SET, _))));
-    // Confirm mask via mask_hw_step -> deferred arm while paused now succeeds!
+    // Confirm mask via mask_hw_step (readback == 0) -> deferred arm while paused now succeeds!
     assert!(st_def.mask_hw_step(&mut TraceRegs::new(0), false));
     assert!(!st_def.leaf_mask_unconfirmed());
+    assert!(st_def.leaf_quiesced());
     assert_eq!(
         st_def.unmask_hw_step(&mut TraceRegs::new(0)),
         ArmResult::Armed
     );
     assert!(st_def.handling());
+    assert!(!st_def.leaf_quiesced());
+    // While armed (handling == true, leaf_quiesced == false), reset_to_poll MUST reject discarding the live leaf!
+    assert!(!st_def.reset_to_poll(IrqMode::PollOnly));
+    assert!(st_def.handling());
+    assert!(st_def.leaf_valid());
+    // After confirmed mask_hw_step, reset_to_poll succeeds cleanly:
+    assert!(st_def.mask_hw_step(&mut TraceRegs::new(0), true));
+    assert!(st_def.leaf_quiesced());
+    assert!(st_def.reset_to_poll(IrqMode::PollOnly));
+    assert!(!st_def.leaf_valid());
 
     // 4e. resume_step clears leaf_mask_unconfirmed after a successful rearm retry, while preserving it on deferred no-write.
     let mut st_res = FaultIrqState::EMPTY;

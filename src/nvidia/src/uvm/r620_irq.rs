@@ -419,6 +419,10 @@ pub struct FaultIrqState {
     /// `true` when software stopped handling without a confirmed `LEAF_EN_CLEAR` (e.g. mask write failure,
     /// top-half XVE failure while leaf enabled, or `LinkLost`), so hardware quiescence is unconfirmed.
     leaf_mask_unconfirmed: bool,
+    /// `true` when the registered leaf is confirmed quiescent on the device (not yet enabled after `prepare`,
+    /// confirmed masked via `LEAF_EN_CLEAR` BAR0 readback, or acknowledged via [`Self::confirm_hardware_quiesced`]).
+    /// Invalidated whenever arming/rearming enables the leaf; required by [`Self::reset_to_poll`] and [`Self::prepare`].
+    leaf_quiesced: bool,
     /// Active PCI IRQ transport mode (`IRQ_MODE_MSI = 2`, `IRQ_MODE_MSIX = 1`, etc.).
     pub irq_mode: u32,
     /// `cached_get` snapshotted at registration, written by `unmask_hw_step` (W3).
@@ -448,6 +452,7 @@ impl FaultIrqState {
         },
         leaf_valid: false,
         leaf_mask_unconfirmed: false,
+        leaf_quiesced: true,
         irq_mode: 0,
         initial_get: 0,
         bh_masked: false,
@@ -469,6 +474,7 @@ impl FaultIrqState {
         };
         self.leaf_valid = false;
         self.leaf_mask_unconfirmed = false;
+        self.leaf_quiesced = true;
         self.irq_mode = 0;
         self.initial_get = 0;
         self.bh_masked = false;
@@ -506,11 +512,20 @@ impl FaultIrqState {
         self.leaf_mask_unconfirmed
     }
 
+    /// Whether the registered leaf is confirmed quiescent on the device (safe to retire via [`Self::reset_to_poll`]
+    /// or replace via [`Self::prepare`]).
+    pub const fn leaf_quiesced(&self) -> bool {
+        self.leaf_quiesced
+    }
+
     /// Explicitly acknowledges that hardware quiescence has been independently established (e.g.
-    /// device shutdown, PCI removal, or full GPU reset), clearing [`Self::leaf_mask_unconfirmed`] so
-    /// [`Self::reset_to_poll`] or [`Self::prepare`] may subsequently retire or replace the leaf.
+    /// device shutdown, PCI removal, or full GPU reset), disarming software handling and clearing
+    /// [`Self::leaf_mask_unconfirmed`] so [`Self::reset_to_poll`] or [`Self::prepare`] may subsequently
+    /// retire or replace the leaf.
     pub fn confirm_hardware_quiesced(&mut self) {
+        self.handling = false;
         self.leaf_mask_unconfirmed = false;
+        self.leaf_quiesced = true;
     }
 
     fn transition_mode(&mut self, next: IrqMode) -> bool {
@@ -525,16 +540,21 @@ impl FaultIrqState {
     /// synchronous `ops->mask()` callback during prepare masks the real hardware leaf).
     /// Returns `false` without mutating state if the current mode cannot legally transition to
     /// [`IrqMode::IrqActive`] (for example while already `IrqActive` or in `ProbeOnly`) OR if a prior
-    /// leaf still has `leaf_mask_unconfirmed() == true` (quiesce via [`Self::mask_hw_step`] /
+    /// leaf is still armed or not confirmed quiescent (quiesce via [`Self::mask_hw_step`] /
     /// [`Self::disable_leaf_step`] or [`Self::confirm_hardware_quiesced`] first).
     pub fn prepare(&mut self, leaf: LeafBit, initial_get: u32, irq_mode: u32) -> bool {
-        if self.leaf_mask_unconfirmed || !self.transition_mode(IrqMode::IrqActive) {
+        if self.handling
+            || self.leaf_mask_unconfirmed
+            || !self.leaf_quiesced
+            || !self.transition_mode(IrqMode::IrqActive)
+        {
             return false;
         }
         self.handling = false;
         self.leaf = leaf;
         self.leaf_valid = true;
         self.leaf_mask_unconfirmed = false;
+        self.leaf_quiesced = true;
         self.irq_mode = irq_mode;
         self.initial_get = initial_get & PTR_MASK;
         self.bh_masked = false;
@@ -547,16 +567,23 @@ impl FaultIrqState {
     }
 
     /// Resets state to a non-IRQ polling/probe mode (`PollOnly`, `FallbackPoll`, or `ProbeOnly`).
-    /// Rejects `IrqMode::IrqActive` and rejects discarding an unconfirmed leaf (`leaf_mask_unconfirmed() == true`)
-    /// without mutating state; establish quiescence via [`Self::mask_hw_step`] / [`Self::disable_leaf_step`] or
+    /// Rejects `IrqMode::IrqActive` and rejects discarding an armed or unquiesced leaf
+    /// (`handling() || leaf_mask_unconfirmed() || !leaf_quiesced()`) without mutating state;
+    /// establish device-side quiescence via [`Self::mask_hw_step`] / [`Self::disable_leaf_step`] or
     /// [`Self::confirm_hardware_quiesced`] before resetting.
     pub fn reset_to_poll(&mut self, mode: IrqMode) -> bool {
-        if self.leaf_mask_unconfirmed || !mode.is_poll_mode() || !self.transition_mode(mode) {
+        if self.handling
+            || self.leaf_mask_unconfirmed
+            || !self.leaf_quiesced
+            || !mode.is_poll_mode()
+            || !self.transition_mode(mode)
+        {
             return false;
         }
         self.handling = false;
         self.leaf_valid = false;
         self.leaf_mask_unconfirmed = false;
+        self.leaf_quiesced = true;
         self.irq_mode = 0;
         self.initial_get = 0;
         self.bh_masked = false;
@@ -635,18 +662,27 @@ impl FaultIrqState {
         val != u32::MAX && (val & leaf.mask()) == 0
     }
 
+    /// Masks and clears the leaf, then flushes the posted BAR0 writes via a readback of `LEAF_EN_CLEAR`
+    /// and updates `leaf_mask_unconfirmed` / `leaf_quiesced`. Returns `(device_ok, status_ok)`.
+    fn mask_and_confirm_leaf(&mut self, regs: &mut impl IrqRegs) -> (bool, bool) {
+        let (en_ok, status_ok) = Self::mask_and_clear_leaf_detail(regs, self.leaf);
+        let device_ok = en_ok && Self::verify_leaf_masked_device(regs, self.leaf);
+        self.leaf_mask_unconfirmed = !device_ok;
+        self.leaf_quiesced = device_ok;
+        (device_ok, status_ok)
+    }
+
     /// Disables the leaf bit only (`before_channel_destroy` / `session_end` prior to `nv_rs_irq_quiesce`).
     /// Issues a BAR0 readback of `LEAF_EN_CLEAR` to flush posted PCI writes and confirm device-side masking;
     /// sets `leaf_mask_unconfirmed()` if either `LEAF_EN_CLEAR` or the device readback fails.
     pub fn disable_leaf_step(&mut self, regs: &mut impl IrqRegs) -> bool {
         self.handling = false;
         if self.leaf_valid {
-            let (en_ok, status_ok) = Self::mask_and_clear_leaf_detail(regs, self.leaf);
-            let device_ok = en_ok && Self::verify_leaf_masked_device(regs, self.leaf);
-            self.leaf_mask_unconfirmed = !device_ok;
+            let (device_ok, status_ok) = self.mask_and_confirm_leaf(regs);
             device_ok && status_ok
         } else {
             self.leaf_mask_unconfirmed = false;
+            self.leaf_quiesced = true;
             true
         }
     }
@@ -672,18 +708,19 @@ impl FaultIrqState {
             };
             let device_ok = en_ok && Self::verify_leaf_masked_device(regs, self.leaf);
             self.leaf_mask_unconfirmed = !device_ok;
+            self.leaf_quiesced = device_ok;
             device_ok && status_ok && top_ok
         } else {
             self.leaf_mask_unconfirmed = false;
+            self.leaf_quiesced = true;
             true
         }
     }
 
     fn rollback_arm(&mut self, regs: &mut impl IrqRegs, leaf_enabled: bool) -> ArmResult {
-        let rollback_ok = if leaf_enabled || self.leaf_mask_unconfirmed {
-            let (en_ok, status_ok) = Self::mask_and_clear_leaf_detail(regs, self.leaf);
-            self.leaf_mask_unconfirmed = !en_ok;
-            en_ok && status_ok
+        let rollback_ok = if leaf_enabled || self.leaf_mask_unconfirmed || !self.leaf_quiesced {
+            let (device_ok, status_ok) = self.mask_and_confirm_leaf(regs);
+            device_ok && status_ok
         } else {
             true
         };
@@ -694,9 +731,9 @@ impl FaultIrqState {
     /// `LEAF_EN_SET` -> `LEAF` clear -> `wmb()` -> two-step `write_get(initial_get)` ->
     /// `TOP_EN_SET(0) = top_bit` -> (`0x0008_8704 = 0` iff `IRQ_MODE_MSI`), setting `handling = true`
     /// only after every required register write succeeds. If a later write fails after enabling the leaf
-    /// (or if a prior arm attempt left `leaf_mask_unconfirmed()` set), attempts to mask and clear the leaf
-    /// and reports whether that rollback succeeded. Deferred-leaf arming (`bh_masked` or `pause_count > 0`)
-    /// requires confirmed leaf masking first and refuses to arm over an unconfirmed leaf.
+    /// (or if a prior arm attempt left `leaf_mask_unconfirmed()` set), attempts to mask, clear, and readback-verify
+    /// the leaf before reporting `rollback_ok: true`. Deferred-leaf arming (`bh_masked` or `pause_count > 0`)
+    /// requires confirmed device-side leaf quiescence first and refuses to arm over an unconfirmed leaf.
     pub fn unmask_hw_step(&mut self, regs: &mut impl IrqRegs) -> ArmResult {
         if !self.leaf_valid || self.mode != IrqMode::IrqActive {
             return ArmResult::Inactive;
@@ -708,10 +745,13 @@ impl FaultIrqState {
         if !self.bh_masked && self.pause_count == 0 {
             let (ok, enabled) = Self::unmask_and_rearm_leaf(regs, self.leaf, self.initial_get);
             leaf_enabled = enabled;
+            if enabled {
+                self.leaf_quiesced = false;
+            }
             if !ok {
                 return self.rollback_arm(regs, leaf_enabled);
             }
-        } else if self.leaf_mask_unconfirmed {
+        } else if self.leaf_mask_unconfirmed || !self.leaf_quiesced {
             return self.rollback_arm(regs, false);
         }
         if !regs.write32(VF_CPU_INTR_TOP_EN_SET, self.leaf.top_bit()) {
@@ -721,6 +761,7 @@ impl FaultIrqState {
             return self.rollback_arm(regs, leaf_enabled);
         }
         self.leaf_mask_unconfirmed = false;
+        self.leaf_quiesced = false;
         self.handling = true;
         ArmResult::Armed
     }
@@ -729,6 +770,7 @@ impl FaultIrqState {
         let _ = self.transition_mode(IrqMode::FallbackPoll);
         self.handling = false;
         self.leaf_mask_unconfirmed = !leaf_masked;
+        self.leaf_quiesced = false;
         self.storm.trips = self.storm.trips.saturating_add(1);
         self.storm.last_reason = StormReason::WriteFailed as u8;
         self.stats.storm_trips = self.storm.trips;
@@ -745,6 +787,7 @@ impl FaultIrqState {
             let _ = self.transition_mode(IrqMode::FallbackPoll);
             self.handling = false;
             self.leaf_mask_unconfirmed = true;
+            self.leaf_quiesced = false;
             self.storm.trips = self.storm.trips.saturating_add(1);
             self.storm.last_reason = StormReason::LinkLost as u8;
             self.stats.storm_trips = self.storm.trips;
@@ -810,8 +853,7 @@ impl FaultIrqState {
             };
         }
         if channel_lost {
-            let (en_ok, _) = Self::mask_and_clear_leaf_detail(regs, self.leaf);
-            self.leaf_mask_unconfirmed = !en_ok;
+            let (device_ok, _) = self.mask_and_confirm_leaf(regs);
             self.handling = false;
             let _ = self.transition_mode(IrqMode::FallbackPoll);
             self.storm.last_reason = StormReason::ChannelLost as u8;
@@ -819,7 +861,7 @@ impl FaultIrqState {
             return BhOutcome::FallbackToPoll {
                 reason: StormReason::ChannelLost,
                 start_poll: false,
-                leaf_masked: en_ok,
+                leaf_masked: device_ok,
             };
         }
         if total_serviced > 0 {
@@ -829,8 +871,7 @@ impl FaultIrqState {
         } else {
             self.stats.empty_irqs = self.stats.empty_irqs.saturating_add(1);
             if let Some(reason) = self.storm.on_empty(now_ns) {
-                let (en_ok, _) = Self::mask_and_clear_leaf_detail(regs, self.leaf);
-                self.leaf_mask_unconfirmed = !en_ok;
+                let (device_ok, _) = self.mask_and_confirm_leaf(regs);
                 self.handling = false;
                 let _ = self.transition_mode(IrqMode::FallbackPoll);
                 self.stats.storm_trips = self.storm.trips;
@@ -838,7 +879,7 @@ impl FaultIrqState {
                 return BhOutcome::FallbackToPoll {
                     reason,
                     start_poll: true,
-                    leaf_masked: en_ok,
+                    leaf_masked: device_ok,
                 };
             }
         }
@@ -847,10 +888,9 @@ impl FaultIrqState {
         }
         let (ok, enabled) = Self::unmask_and_rearm_leaf(regs, self.leaf, cached_get);
         if !ok {
-            let leaf_masked = if enabled || self.leaf_mask_unconfirmed {
-                let (en_ok, _) = Self::mask_and_clear_leaf_detail(regs, self.leaf);
-                self.leaf_mask_unconfirmed = !en_ok;
-                en_ok
+            let leaf_masked = if enabled || self.leaf_mask_unconfirmed || !self.leaf_quiesced {
+                let (device_ok, _) = self.mask_and_confirm_leaf(regs);
+                device_ok
             } else {
                 true
             };
@@ -867,6 +907,7 @@ impl FaultIrqState {
             };
         }
         self.leaf_mask_unconfirmed = false;
+        self.leaf_quiesced = false;
         BhOutcome::Rearmed
     }
 
@@ -918,9 +959,9 @@ impl FaultIrqState {
             let (ok, enabled) = Self::unmask_and_rearm_leaf(regs, self.leaf, cached_get);
             if ok {
                 self.leaf_mask_unconfirmed = false;
+                self.leaf_quiesced = false;
             } else if enabled || self.leaf_mask_unconfirmed {
-                let (en_ok, _) = Self::mask_and_clear_leaf_detail(regs, self.leaf);
-                self.leaf_mask_unconfirmed = !en_ok;
+                let _ = self.mask_and_confirm_leaf(regs);
             }
             return ok;
         }
