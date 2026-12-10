@@ -2471,6 +2471,82 @@ pub const fn jt_sbios_caps_enabled(jt_caps: u32) -> bool {
     (jt_caps & 1) != 0 && (rev == 0x103 || rev == 0x200)
 }
 
+/// `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (`ctrl2080internal.h:1480`).
+pub const CMD_INTERNAL_INTR_GET_KERNEL_TABLE: u32 = 0x2080_0a5c;
+/// Baseline size of `NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_PARAMS` on R580 / 615.71.09
+/// (`2,112` B; `620.85.02` / `621.73.03` grew to `2,128` B (`0x850`) by appending
+/// `disabledGinMessage` in `ctrl2080internal.h:1497`).
+pub const INTR_KERNEL_TABLE_BYTES_580: usize = 0x840;
+
+/// Parameter-block size of `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (`0x2080_0a5c`)
+/// for the active RM ABI: `2,112` B (`0x840`) on R580 and `615.71.09`, `2,128` B (`0x850`) on
+/// `620.85.02` and `621.73.03`, read directly from the active export table (`control_info_in`).
+pub fn intr_kernel_table_param_size(gmc: bool) -> usize {
+    let abi = if gmc {
+        crate::rmapi::abi::Abi::Gmc
+    } else {
+        crate::rmapi::abi::Abi::R580
+    };
+    crate::rmapi::server::control_info_in(abi, CMD_INTERNAL_INTR_GET_KERNEL_TABLE)
+        .map(|m| m.param_size as usize)
+        .unwrap_or(INTR_KERNEL_TABLE_BYTES_580)
+}
+
+/// `MC_ENGINE_IDX_DISP` (`engine_idx.h`): unchanged across R580 and GMCAPI/R620.
+pub const MC_ENGINE_IDX_DISP: u16 = 0x02;
+/// `MC_ENGINE_IDX_DISP_LOW` on R580 (`580.178.04` `inc/kernel/gpu/intr/engine_idx.h:163`).
+pub const MC_ENGINE_IDX_DISP_LOW_580: u16 = 177;
+/// `MC_ENGINE_IDX_DISP_LOW` on GMCAPI/R620+ (`620.73.04` `inc/kernel/gpu/intr/engine_idx.h:168`),
+/// shifted +4 by `MC_ENGINE_IDX_RESERVED92..95` before `MC_ENGINE_IDX_ESCHED`.
+/// On R620+, index `177` (`0xb1`) is `MC_ENGINE_IDX_GSPLITE2`, so selection must be ABI-aware.
+pub const MC_ENGINE_IDX_DISP_LOW_GMC: u16 = 181;
+
+/// Returns the `MC_ENGINE_IDX_DISP_LOW` engine index for the active GSP-RM ABI
+/// (`false` = R580 -> `177`/`0xb1`, `true` = GMCAPI/R620+ -> `181`/`0xb5`).
+pub const fn mc_engine_idx_disp_low(gmc: bool) -> u16 {
+    if gmc {
+        MC_ENGINE_IDX_DISP_LOW_GMC
+    } else {
+        MC_ENGINE_IDX_DISP_LOW_580
+    }
+}
+
+/// Resolves the Display stall interrupt vector (`SLOT_DISP`) from a GSP-RM
+/// `NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` (`0x2080_0a5c`, `0x840`-byte) reply.
+///
+/// Prefers `MC_ENGINE_IDX_DISP_LOW` (`177`/`0xb1` on R580, `181`/`0xb5` on GMCAPI/R620+,
+/// `engine_idx.h:163` / `:168`) for Ada/Hopper+ VBLANK delivery
+/// (`disp_common_kern_ctrl_minimal.c:445`), falling back to `MC_ENGINE_IDX_DISP` (`0x02`) on
+/// Turing/Ampere. Returns `u32::MAX` when neither entry carries a valid stall vector (`< 2048`).
+pub fn resolve_disp_stall_vector(table: &[u8], gmc: bool) -> u32 {
+    let n = rd32(table, 0).unwrap_or(0).min(128) as usize;
+    let disp_low_idx = mc_engine_idx_disp_low(gmc);
+    let mut disp_vec = u32::MAX;
+    let mut disp_low_vec = u32::MAX;
+    for i in 0..n {
+        let r = 4 + 16 * i;
+        let Ok(idx) = rd16(table, r) else {
+            break;
+        };
+        let Ok(stall) = rd32(table, r + 8) else {
+            break;
+        };
+        if stall == u32::MAX || stall >= 32 * 64 {
+            continue;
+        }
+        if idx == disp_low_idx {
+            disp_low_vec = stall;
+        } else if idx == MC_ENGINE_IDX_DISP {
+            disp_vec = stall;
+        }
+    }
+    if disp_low_vec != u32::MAX {
+        disp_low_vec
+    } else {
+        disp_vec
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -4612,5 +4688,103 @@ mod tests {
         for i in 18..32 {
             assert_eq!(rd32(&out, 4 * i).unwrap(), 0xf);
         }
+    }
+
+    #[test]
+    fn disp_low_engine_idx_resolves_r580_and_gmcapi_r620() {
+        assert_eq!(MC_ENGINE_IDX_DISP, 0x02);
+        assert_eq!(MC_ENGINE_IDX_DISP_LOW_580, 0xb1);
+        assert_eq!(MC_ENGINE_IDX_DISP_LOW_GMC, 0xb5);
+        assert_eq!(mc_engine_idx_disp_low(false), 177);
+        assert_eq!(mc_engine_idx_disp_low(true), 181);
+
+        let build_table = |entries: &[(u16, u32, u32)]| {
+            let mut buf = vec![0u8; 0x840];
+            wr32(&mut buf, 0, entries.len() as u32).unwrap();
+            for (i, &(idx, stall, nonstall)) in entries.iter().enumerate() {
+                let r = 4 + 16 * i;
+                wr16(&mut buf, r, idx).unwrap();
+                wr32(&mut buf, r + 8, stall).unwrap();
+                wr32(&mut buf, r + 12, nonstall).unwrap();
+            }
+            buf
+        };
+
+        // R580 Ada/Hopper+: prefers MC_ENGINE_IDX_DISP_LOW (0xb1) over MC_ENGINE_IDX_DISP (0x02),
+        // and ignores 0xb5 (out of range on R580).
+        let t_580 = build_table(&[
+            (0x02, 0x40, u32::MAX),
+            (0xb1, 0x9a, u32::MAX),
+            (0xb5, 0x77, u32::MAX),
+        ]);
+        assert_eq!(resolve_disp_stall_vector(&t_580, false), 0x9a);
+
+        // GMCAPI / R620 Ada (AD102): prefers MC_ENGINE_IDX_DISP_LOW (0xb5) and does NOT mistake
+        // 0xb1 (MC_ENGINE_IDX_GSPLITE2 in 620.73.04 engine_idx.h:163) for DISP_LOW.
+        let t_620 = build_table(&[
+            (0x02, 0x40, u32::MAX),
+            (0xb1, 0x88, u32::MAX),
+            (0xb5, 0x9a, u32::MAX),
+        ]);
+        assert_eq!(resolve_disp_stall_vector(&t_620, true), 0x9a);
+
+        // GMCAPI / R620 without DISP_LOW (e.g. Ampere with GSPLITE2 present at 0xb1): falls back
+        // to MC_ENGINE_IDX_DISP (0x02) rather than picking GSPLITE2's vector.
+        let t_620_ampere = build_table(&[(0x02, 0x40, u32::MAX), (0xb1, 0x88, u32::MAX)]);
+        assert_eq!(resolve_disp_stall_vector(&t_620_ampere, true), 0x40);
+
+        // R580 Turing/Ampere without DISP_LOW: falls back to 0x02; invalid vectors ignored.
+        let t_580_ampere = build_table(&[(0x02, 0x40, u32::MAX), (0xb1, 32 * 64, u32::MAX)]);
+        assert_eq!(resolve_disp_stall_vector(&t_580_ampere, false), 0x40);
+
+        // Empty / truncated tables return u32::MAX cleanly.
+        assert_eq!(resolve_disp_stall_vector(&[], false), u32::MAX);
+        assert_eq!(resolve_disp_stall_vector(&[1, 0, 0, 0], true), u32::MAX);
+
+        // 0x2080_0a5c parameter size: 0x840 (2,112 B) on R580 & 615.71.09,
+        // 0x850 (2,128 B) on 620.85.02 & 621.73.03 (ctrl2080internal.h:1497).
+        assert_eq!(intr_kernel_table_param_size(false), 0x840);
+        struct ResetProfile;
+        impl Drop for ResetProfile {
+            fn drop(&mut self) {
+                crate::profile::set_thread_override(None);
+            }
+        }
+        let _reset = ResetProfile;
+        for profile in crate::profile::PROFILES {
+            crate::profile::set_thread_override(Some(Some(profile)));
+            let expected = if profile.version.starts_with("615.") {
+                0x840
+            } else {
+                0x850
+            };
+            let table_sz = intr_kernel_table_param_size(true);
+            assert_eq!(table_sz, expected, "profile {}", profile.version);
+            assert_eq!(
+                crate::rmapi::server::control_info_in(
+                    crate::rmapi::abi::Abi::Gmc,
+                    CMD_INTERNAL_INTR_GET_KERNEL_TABLE,
+                )
+                .unwrap()
+                .param_size as usize,
+                table_sz,
+                "profile {}",
+                profile.version
+            );
+            // Prefix (`tableLen` + `table[128]`) resolves identically in both 0x840 and 0x850 buffers.
+            let mut sized = vec![0u8; table_sz];
+            wr32(&mut sized, 0, 2).unwrap();
+            wr16(&mut sized, 4, 0x02).unwrap();
+            wr32(&mut sized, 12, 0x40).unwrap();
+            wr16(&mut sized, 20, 0xb5).unwrap();
+            wr32(&mut sized, 28, 0x9a).unwrap();
+            assert_eq!(resolve_disp_stall_vector(&sized, true), 0x9a);
+        }
+        drop(_reset);
+
+        // Kernel IRQ setup must size 0x2080_0a5c and route SLOT_DISP through these helpers.
+        let events_src = include_str!("../../kernel/ga10x_events.rs");
+        assert!(events_src.contains("fw::intr_kernel_table_param_size("));
+        assert!(events_src.contains("fw::resolve_disp_stall_vector("));
     }
 }

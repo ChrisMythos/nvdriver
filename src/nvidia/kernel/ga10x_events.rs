@@ -55,7 +55,7 @@ unsafe extern "C" {
 /// - `0` = GR0 (`MC_ENGINE_IDX_GR0` `0x54` / `NV2080_NOTIFIERS_GR0` `0x0c`)
 /// - `1..=10` = CE0..9 (`MC_ENGINE_IDX_CE0..9` `0x0f..=0x18` / `NV2080_NOTIFIERS_CE0..9` `0x17..=0x20`)
 /// - `11` = GSP stall (`MC_ENGINE_IDX_GSP` `0x32`, MSGQ async events)
-/// - `12` = Display stall (`MC_ENGINE_IDX_DISP` `0x02` / `DISP_LOW` `0xb1`, head VBLANK timing)
+/// - `12` = Display stall (`MC_ENGINE_IDX_DISP` `0x02` / `DISP_LOW` `0xb1` on R580, `0xb5` on GMCAPI/R620, head VBLANK timing)
 /// - `13..=20` = NVDEC0..7 (`MC_ENGINE_IDX_NVDEC0..7` `0x41..=0x48` / `NV2080_NOTIFIERS_NVDEC0..7` `0x0e..=0x15`)
 /// - `21..=24` = NVENC0..3 (`MC_ENGINE_IDX_MSENC0..3` `0x26..=0x29` / `NV2080_NOTIFIERS_MSENC0..2` `0x26..=0x28`, `MSENC3` `0xb7`)
 /// - `25` = NVJPG0 (`MC_ENGINE_IDX_NVJPG0` `0x33` / `NV2080_NOTIFIERS_NVJPG0` `0x7e`)
@@ -703,9 +703,9 @@ static GA10X_OPS: IrqCallbacks = IrqCallbacks {
 };
 
 /// At boot: GSP-RM's kernel interrupt table (`NV2080_CTRL_CMD_INTERNAL_INTR_GET_KERNEL_TABLE` 0x20800a5c, 0x840
-/// bytes: tableLen, table[128] of { u16 engineIdx; u32 pmcIntrMask, vectorStall, vectorNonStall }), the GR0
-/// (`MC_ENGINE_IDX_GR0` 84) and CE0..9 (15..24) non-stall vectors, then prepare the PCI IRQs for our handler.
-/// The IRQs are armed when the first event is registered ([`arm`]).
+/// bytes on R580/615 and 0x850 bytes on 620/621: tableLen, table[128] of { u16 engineIdx; u32 pmcIntrMask,
+/// vectorStall, vectorNonStall }), the GR0 (`MC_ENGINE_IDX_GR0` 84) and CE0..9 (15..24) non-stall vectors,
+/// then prepare the PCI IRQs for our handler. The IRQs are armed when the first event is registered ([`arm`]).
 #[inline(never)]
 pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     let e = &mut g.ev;
@@ -718,17 +718,22 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     if !unsafe { nv_rs_ga10x_events_enabled() } {
         return Ok(());
     }
-    let mut p = crate::ga10x_mem::params(0x840)?;
+    let gmc = g.gmc();
+    let table_bytes = fw::intr_kernel_table_param_size(gmc);
+    let mut p = crate::ga10x_mem::params(table_bytes)?;
     let (c, s) = (g.mem.info.client, g.mem.info.subdevice);
-    let st = g.rm_control(c, s, 0x2080_0a5c, &mut p.get()[..0x840])?;
+    let st = g.rm_control(
+        c,
+        s,
+        fw::CMD_INTERNAL_INTR_GET_KERNEL_TABLE,
+        &mut p.get()[..table_bytes],
+    )?;
     if st != 0 {
         return Err(crate::ga10x::status_to_errno(st));
     }
-    let b = p.get();
+    let b = &p.get()[..table_bytes];
     let e = &mut g.ev;
     let n = fw::rd32(b, 0).unwrap_or(0).min(128) as usize;
-    let mut disp_vec = u32::MAX;
-    let mut disp_low_vec = u32::MAX;
     for i in 0..n {
         let r = 4 + 16 * i;
         let idx = fw::rd16(b, r).unwrap_or(0);
@@ -785,27 +790,12 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
                     e.vec[SLOT_GSP] = stall;
                 }
             }
-            // MC_ENGINE_IDX_DISP (0x02) on Ampere/Turing (v04_01) and MC_ENGINE_IDX_DISP_LOW (0xb1)
-            // on Ada/Hopper+ (`kdispRegisterIntrService_IMPL` `0x1ad840`). Prefer `0xb1` when present,
-            // falling back to `0x02`.
-            0x02 => {
-                if stall != u32::MAX && stall < 32 * 64 {
-                    disp_vec = stall;
-                }
-            }
-            0xb1 => {
-                if stall != u32::MAX && stall < 32 * 64 {
-                    disp_low_vec = stall;
-                }
-            }
             _ => {}
         }
     }
-    e.vec[SLOT_DISP] = if disp_low_vec != u32::MAX {
-        disp_low_vec
-    } else {
-        disp_vec
-    };
+    // MC_ENGINE_IDX_DISP (0x02) on Ampere/Turing and MC_ENGINE_IDX_DISP_LOW (0xb1 on R580,
+    // 0xb5 on GMCAPI/R620+, engine_idx.h:163 / :168) on Ada/Hopper+.
+    e.vec[SLOT_DISP] = fw::resolve_disp_stall_vector(b, gmc);
     e.nleaf = 0;
     for slot in 0..SLOTS {
         let v = e.vec[slot];
