@@ -191,6 +191,13 @@ pub enum ControlPlan {
     Copy(usize),
 }
 
+/// Classes whose NVOC `resCanCopy` method is `NV_FALSE` (`g_mig_{config,monitor}_session_nvoc.h`),
+/// so stock `serverCopyResource` (`rs_server.c:1725-1729`) and `RmExportObject`
+/// (`rmobjexportimport.c:499-506`) reject duplication/export with `NV_ERR_INVALID_ARGUMENT`.
+pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
+    matches!(class, 0xc639 | 0xc640)
+}
+
 /// Validated destination/source authorization and `resCanCopy` state produced by
 /// [`Server::validate_dup`] for [`Server::commit_dup`].
 #[derive(Clone, Copy)]
@@ -758,12 +765,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 r.shared_all || (r.shared_pid != 0 && caller.pid != 0 && r.shared_pid == caller.pid)
             })
     }
+    /// Returns `true` when `(client, handle)` resolves to a live resource whose class has
+    /// `resCanCopy == NV_FALSE` (`0xc639`/`0xc640`).
+    pub(crate) fn is_non_copyable_resource(&self, client: u32, handle: u32) -> bool {
+        self.resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|r| is_non_copyable_class(r.class))
+    }
     /// `may_share_from` for `(src_client, src_handle)`, using the object's share flags when
-    /// this table holds it.
+    /// this table holds it. Declines non-copyable host-side classes (`0xc639`/`0xc640`) so
+    /// GSP forwarding falls through to `ControlNode::dup_object` / `validate_dup`.
     pub fn may_dup_from(&self, caller: &Caller, src_client: u32, src_handle: u32) -> bool {
         let src = self
             .resource_slot(src_client, src_handle)
             .and_then(|slot| self.resources[slot]);
+        if src.is_some_and(|r| is_non_copyable_class(r.class)) {
+            return false;
+        }
         self.may_share_from(caller, src_client, src.as_ref())
     }
     /// Parent and class of a live object; the client's root object has parent 0.
@@ -809,8 +827,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.share_check(caller, client, handle).map(|_| ())
     }
 
-    /// Validates destination client/parent ownership, source share policy, and `resCanCopy`
-    /// without mutating server state (`rs_server.c:1701-1729`).
+    /// Validates destination ownership, source lookup, destination parent, `resCanCopy`, and
+    /// source share policy without mutating server state, matching stock `serverCopyResource`
+    /// (`rs_server.c:1701-1729`) and `clientCopyResource` (`rs_client.c:542-552`) status order.
     pub(crate) fn validate_dup(
         &self,
         caller: &Caller,
@@ -825,18 +844,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !self.slot_owned_by(dst_client_slot, caller.owner) {
             return Err(status::INVALID_CLIENT);
         }
-        if !self.object_exists(dst_client, dst_parent) {
-            return Err(status::INVALID_OBJECT_PARENT);
-        }
-        let src_slot = self.share_check(caller, src_client, src_handle)?;
+        let Some(src_slot) = self.resource_slot(src_client, src_handle) else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
         let Some(src) = self.resources[src_slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
+        if !self.object_exists(dst_client, dst_parent) {
+            return Err(status::INVALID_OBJECT_PARENT);
+        }
         // `MIGConfigSession` (`0xc639`) and `MIGMonitorSession` (`0xc640`) inherit
         // `resCanCopy_IMPL == NV_FALSE` (`g_mig_{config,monitor}_session_nvoc.h:116-117`);
-        // stock `serverCopyResource` returns `NV_ERR_INVALID_ARGUMENT` (`rs_server.c:1725-1729`).
-        if matches!(src.class, 0xc639 | 0xc640) {
+        // stock `serverCopyResource` returns `NV_ERR_INVALID_ARGUMENT` (`rs_server.c:1725-1729`)
+        // before `clientCopyResource` runs `rsAccessCheckRights` (`rs_client.c:551`).
+        if is_non_copyable_class(src.class) {
             return Err(status::INVALID_ARGUMENT);
+        }
+        if !self.may_share_from(caller, src_client, Some(&src)) {
+            return Err(status::INSUFFICIENT_PERMISSIONS);
         }
         Ok(ValidatedDup {
             dst_client_slot,

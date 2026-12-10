@@ -485,6 +485,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let parent = word(top, 4);
                 let src_client = word(top, 12);
                 let src_obj = word(top, 16);
+                // Keep non-copyable host-side SMC sessions (`0xc639`/`0xc640`) on the host
+                // path so both userspace and kernel-client `RM_DUP_OBJECT` apply
+                // `Server::validate_dup` (`NV_ERR_INVALID_ARGUMENT`) rather than GSP forwarding.
+                if self.server.is_non_copyable_resource(src_client, src_obj) {
+                    return None;
+                }
                 self.classes
                     .find(client, parent)
                     .or_else(|| self.classes.find(src_client, src_obj))
@@ -5750,6 +5756,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         else {
             return status::OBJECT_NOT_FOUND;
         };
+        // Stock `RmExportObject` duplicates the handle via `pRmApi->DupObject`
+        // (`rmobjexportimport.c:499-506`), so non-copyable classes (`0xc639`/`0xc640`,
+        // `resCanCopy == NV_FALSE`) fail export with `NV_ERR_INVALID_ARGUMENT`.
+        if super::server::is_non_copyable_class(class) {
+            return status::INVALID_ARGUMENT;
+        }
         let Some(entry) = self.classes.find(client, h_object) else {
             return status::OBJECT_NOT_FOUND;
         };

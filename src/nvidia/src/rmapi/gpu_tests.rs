@@ -19763,7 +19763,8 @@ mod pr10_tests {
             ),
             status::INVALID_ARGUMENT.0
         );
-        // Authorization checks still run ahead of the SMC copy refusal and capacity precheck.
+        // Stock `serverCopyResource` order (`rs_server.c:1701-1729`, `rs_client.c:551`):
+        // 1. Wrong destination client owner -> INVALID_CLIENT.
         assert_eq!(
             dup_call(
                 &mut node,
@@ -19778,6 +19779,38 @@ mod pr10_tests {
             ),
             status::INVALID_CLIENT.0
         );
+        // 2. Missing source handle precedes invalid destination parent -> OBJECT_NOT_FOUND.
+        assert_eq!(
+            dup_call(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl_user,
+                0xdead_0001,
+                0xc640_0099,
+                cl_user,
+                0xdead_0002
+            ),
+            status::OBJECT_NOT_FOUND.0
+        );
+        // 3. Invalid destination parent for a live source -> INVALID_OBJECT_PARENT.
+        assert_eq!(
+            dup_call(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl_user,
+                0xdead_0001,
+                0xc640_0099,
+                cl_user,
+                0xc640_0010
+            ),
+            status::INVALID_OBJECT_PARENT.0
+        );
+        // 4. `resCanCopy == NV_FALSE` (`0xc639`/`0xc640`) precedes source share-rights check ->
+        //    INVALID_ARGUMENT even when `other` has no share rights on `user`'s session.
         assert_eq!(
             dup_call(
                 &mut node,
@@ -19790,9 +19823,88 @@ mod pr10_tests {
                 cl_user,
                 0xc640_0010
             ),
+            status::INVALID_ARGUMENT.0
+        );
+        // 5. Copyable classes (`0x00de`) still enforce share rights before capacity precheck ->
+        //    INSUFFICIENT_PERMISSIONS for an unshared cross-process source.
+        assert_eq!(
+            dup_call(
+                &mut node,
+                &mut os,
+                &mut eng,
+                other,
+                cl_other,
+                cl_other,
+                0x00de_9998,
+                cl_user,
+                0x00de_0001
+            ),
             status::INSUFFICIENT_PERMISSIONS.0
         );
-        // Copyable classes (0x00de) still hit the capacity precheck before Server insertion.
+
+        // GSP forwarding must decline `0xc639`/`0xc640` even when `dst_parent` is a GPU Device,
+        // so both userspace (`gsp_forward_allowed`) and kernel (`escape_target_gpu_id`) paths
+        // fall through to `dup_object` / `validate_dup` (`INVALID_ARGUMENT`).
+        for smc_h in [0xc639_0010u32, 0xc640_0010u32] {
+            let mut fwd_top = [0u8; 0x1c];
+            fwd_top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+            fwd_top[4..8].copy_from_slice(&dev.to_le_bytes());
+            fwd_top[8..12].copy_from_slice(&0xc6ff_0099u32.to_le_bytes());
+            fwd_top[12..16].copy_from_slice(&cl_user.to_le_bytes());
+            fwd_top[16..20].copy_from_slice(&smc_h.to_le_bytes());
+            assert_eq!(
+                node.escape_target_gpu_id(escape::RM_DUP_OBJECT, &fwd_top, &[]),
+                None
+            );
+            assert!(!node.gsp_forward_allowed(&user, escape::RM_DUP_OBJECT, &fwd_top));
+        }
+        // Control: a copyable handle targeting the same Device remains eligible for forwarding.
+        let mut copyable_fwd = [0u8; 0x1c];
+        copyable_fwd[0..4].copy_from_slice(&cl_user.to_le_bytes());
+        copyable_fwd[4..8].copy_from_slice(&dev.to_le_bytes());
+        copyable_fwd[8..12].copy_from_slice(&0x00de_9997u32.to_le_bytes());
+        copyable_fwd[12..16].copy_from_slice(&cl_user.to_le_bytes());
+        copyable_fwd[16..20].copy_from_slice(&0x00de_0001u32.to_le_bytes());
+        assert_eq!(
+            node.escape_target_gpu_id(escape::RM_DUP_OBJECT, &copyable_fwd, &[]),
+            Some(0xb300)
+        );
+        assert!(node.gsp_forward_allowed(&user, escape::RM_DUP_OBJECT, &copyable_fwd));
+
+        // FD export (`0x0000_3d05` `EXPORT_OBJECT_TO_FD`) mirrors `RmExportObject -> DupObject`
+        // (`rmobjexportimport.c:499-506`) and rejects `0xc639`/`0xc640` with INVALID_ARGUMENT.
+        os.ctl_fds.push((42, 0x9000_0042));
+        for smc_h in [0xc639_0010u32, 0xc640_0010u32] {
+            let mut exp_top = [0u8; 0x20];
+            exp_top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+            exp_top[4..8].copy_from_slice(&cl_user.to_le_bytes());
+            exp_top[8..12].copy_from_slice(&0x0000_3d05u32.to_le_bytes());
+            exp_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            exp_top[24..28].copy_from_slice(&24u32.to_le_bytes());
+            let mut exp_p = [0u8; 24];
+            exp_p[0..4].copy_from_slice(&1u32.to_le_bytes()); // NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TYPE_RM
+            exp_p[4..8].copy_from_slice(&dev.to_le_bytes());
+            exp_p[8..12].copy_from_slice(&dev.to_le_bytes());
+            exp_p[12..16].copy_from_slice(&smc_h.to_le_bytes());
+            exp_p[16..20].copy_from_slice(&42i32.to_le_bytes());
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    user,
+                    escape::RM_CONTROL,
+                    &mut exp_top,
+                    &mut exp_p,
+                ),
+                status::INVALID_ARGUMENT.0
+            );
+        }
+
+        // Prove the class-table capacity precheck runs *before* `commit_dup`: with an
+        // already-existing destination handle (`0x00de_0001`), `commit_dup` would return
+        // `INSERT_DUPLICATE_NAME` before `resources.alloc_slot()`. While the class table is full,
+        // `dup_object` must hit the precheck and return `INSUFFICIENT_RESOURCES`.
         assert_eq!(
             dup_call(
                 &mut node,
@@ -19801,11 +19913,44 @@ mod pr10_tests {
                 user,
                 cl_user,
                 sub,
-                0x00de_9999,
+                0x00de_0001,
                 cl_user,
                 0x00de_0001
             ),
             status::INSUFFICIENT_RESOURCES.0
+        );
+        // Free one unrelated 0x00de handle so the class table has room; the exact same call now
+        // passes the precheck, reaches `commit_dup`, and returns `INSERT_DUPLICATE_NAME`.
+        let mut free_top = [0u8; 0x10];
+        free_top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+        free_top[4..8].copy_from_slice(&sub.to_le_bytes());
+        free_top[8..12].copy_from_slice(&(next_h - 1).to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut [],
+            ),
+            0
+        );
+        assert!(node.classes.has_entry_room());
+        assert_eq!(
+            dup_call(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl_user,
+                sub,
+                0x00de_0001,
+                cl_user,
+                0x00de_0001
+            ),
+            status::INSERT_DUPLICATE_NAME.0
         );
 
         node.close_full(&mut os, &mut eng, user.owner);
