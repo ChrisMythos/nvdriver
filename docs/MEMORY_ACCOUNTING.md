@@ -40,13 +40,16 @@ called from `Ga10xMem::init` in `src/nvidia/kernel/ga10x_mem.rs`):
   `(alignment, size)` allocator order, plus initial floor-alignment padding
   if a buffer requires `> 64 MiB` alignment) + BAR1 identity page tables +
   optional 64 KiB display instance memory + 64 KiB boot/scrubber margin.
-- `headroom` = `clamp(16 * gr_ctx_bytes + heap / 512, 24 MiB, 256 MiB)`.
+- `headroom` = `clamp(40 * gr_ctx_bytes + heap / 512, 24 MiB, 256 MiB)`
+  (budgets >= 40 concurrent GR TSG context buffer sets plus worst-case
+  kernel VAS small-page table demand).
 - `raw_internal` = `align_up(fixed + headroom, 2 MiB)` aligned to
   `pool_align = gr_global_max_align.clamp(2 MiB, 64 MiB).next_power_of_two()`.
 - Placement: on fixed small-BAR1 GPUs, placed at `[align_up(heap_base, pool_align), bot_top)`
   when `bot_top <= bar1_usable` and the effective (`vram_limit_mb` / `vram_limit_mb_map`-clamped)
   client range still leaves `>= raw_internal` client bytes and at least `128 MiB` of
-  CPU-visible BAR1 (enabling BAR1 write-combining page-table writes `pt_wc`); otherwise
+  CPU-visible BAR1 (enabling BAR1 write-combining page-table writes `pt_wc`, falling back
+  to PRAMIN writes if `ioremap_wc` fails after the live BAR1 root is programmed); otherwise
   placed at the top of the client heap (`[align_down(top - raw_internal, pool_align), top)`).
 - The patched `FB_GET_INFO_V2` `HEAP_SIZE` index normally publishes the user
   video-memory extent `[client_base, client_last]` with that pool excluded,

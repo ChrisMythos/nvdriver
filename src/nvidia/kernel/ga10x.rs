@@ -832,16 +832,11 @@ impl Ga10xGpu {
         })
     }
 
-    /// A control on GSP-RM's internal subdevice `(client, subdevice)`; RM errors as `EREMOTEIO`.
+    /// A control on GSP-RM's internal subdevice (the kernel side's own queries); RM errors as `EREMOTEIO`.
     #[inline(never)]
-    fn internal_control_on(
-        &mut self,
-        client: u32,
-        subdevice: u32,
-        cmd: u32,
-        params: &mut [u8],
-    ) -> Result<(), i32> {
-        match self.rm_control(client, subdevice, cmd, params)? {
+    pub(crate) fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(), i32> {
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        match self.rm_control(c, s, cmd, params)? {
             0 => Ok(()),
             st => {
                 ga10x_gsp::error(
@@ -855,13 +850,6 @@ impl Ga10xGpu {
                 Err(EREMOTEIO)
             }
         }
-    }
-
-    /// A control on GSP-RM's internal subdevice (the kernel side's own queries); RM errors as `EREMOTEIO`.
-    #[inline(never)]
-    pub(crate) fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(), i32> {
-        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-        self.internal_control_on(c, s, cmd, params)
     }
 
     /// Executes an internal GSP-RM subdevice control directly in `self.scratch` (zero stack
@@ -1477,25 +1465,51 @@ impl Ga10xGpu {
         };
         let mut p = crate::ga10x_mem::params(info_len)?;
         let (c, s) = (info.client, info.subdevice);
-        self.internal_control_on(c, s, 0x2080_0a32, &mut p.get()[..0x680])?;
-        {
-            let b = p.get();
-            for i in 0..GR_ENGINE_IDS {
-                self.gr_size[i] = fw::rd32(b, 8 * i).unwrap_or(0);
-                self.gr_align[i] = fw::rd32(b, 8 * i + 4).unwrap_or(0);
+        // Require copied-back output (`(0, true)`) before sizing the internal VRAM pool from
+        // `0x2080_0a32`: a header-only status-0 reply (`(0, false)`) leaves the buffer zeroed
+        // and would otherwise plan a pool with zero GR0 global footprint.
+        match self.rm_control_with_copyback(c, s, 0x2080_0a32, &mut p.get()[..0x680])? {
+            (0, true) => {
+                let b = p.get();
+                for i in 0..GR_ENGINE_IDS {
+                    self.gr_size[i] = fw::rd32(b, 8 * i).unwrap_or(0);
+                    self.gr_align[i] = fw::rd32(b, 8 * i + 4).unwrap_or(0);
+                }
+            }
+            (st, copied_back) => {
+                ga10x_gsp::error(
+                    self.pci,
+                    b"internal control failed (command, status, copied_back)\0",
+                    u64::from(0x2080_0a32u32),
+                    u64::from(st),
+                    u64::from(copied_back),
+                    0,
+                );
+                return Err(EREMOTEIO);
             }
         }
+        // Optional capability queries: read only when GSP-RM copies back a reply payload
+        // (`(0, true)`); on non-zero status or header-only `(0, false)`, keep the safe
+        // defaults (`gr_max_subctx = 0`, `gr_per_subctx_header = false`).
+        self.gr_max_subctx = 0;
         {
             let b = &mut p.get()[..info_len];
             fw::zero(b);
-            if self.rm_control(c, s, 0x2080_0a2a, b)? == 0 {
+            if matches!(
+                self.rm_control_with_copyback(c, s, 0x2080_0a2a, b)?,
+                (0, true)
+            ) {
                 self.gr_max_subctx = fw::rd32(b, 0x164).unwrap_or(0);
             }
         }
+        self.gr_per_subctx_header = false;
         {
             let b = &mut p.get()[..8];
             fw::zero(b);
-            if self.rm_control(c, s, 0x2080_0a48, b)? == 0 {
+            if matches!(
+                self.rm_control_with_copyback(c, s, 0x2080_0a48, b)?,
+                (0, true)
+            ) {
                 self.gr_per_subctx_header = fw::rd8(b, 0).unwrap_or(0) != 0;
             }
         }
