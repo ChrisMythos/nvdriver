@@ -188,12 +188,12 @@ pub(crate) fn resolve_mode() {
     MODE.store(m, Ordering::Relaxed);
     let irq_m = ri::fault_irq_param(unsafe { nv_rs_uvm_r620_fault_irq() });
     IRQ_PARAM.store(irq_m, Ordering::Relaxed);
-    // stage S4b/S5: `uvm_managed=2` or `3` needs mode 3 in effect, else it runs as 1 (plan: "Fail safe ... with a
-    // klog line and a counter"); then `uvm_managed=3` with `uvm_r620_vram_cap_mb < 2` downgrades cleanly to mode 2.
+    // stages S4b/S5/S6: `uvm_managed=2/3/4` needs mode 3 in effect, else it runs as 1 (plan: "Fail safe ... with a
+    // klog line and a counter"); then `uvm_managed=3/4` with `uvm_r620_vram_cap_mb < 2` downgrades cleanly to mode 2.
     if let Some(nv_rs_core::uvm::managed::LazyFallback::FaultsMode(f)) = crate::uvm_node::resolve_lazy(m) {
         ga10x_gsp::error(
             ptr::null_mut(),
-            b"uvm_managed: uvm_managed=2/3 runs as 1, managed memory is populated at mmap (uvm_r620_faults in effect, loads that fell back, 0, 0)\0",
+            b"uvm_managed: uvm_managed=2/3/4 runs as 1, managed memory is populated at mmap (uvm_r620_faults in effect, loads that fell back, 0, 0)\0",
             u64::from(f),
             crate::uvm_node::s4b_counters()[0],
             0,
@@ -206,7 +206,7 @@ pub(crate) fn resolve_mode() {
     {
         ga10x_gsp::error(
             ptr::null_mut(),
-            b"uvm_managed: uvm_managed=3 runs as 2 (lazy sysmem) because uvm_r620_vram_cap_mb allows 0 chunks (cap_mb, 0, 0, 0)\0",
+            b"uvm_managed: uvm_managed=3/4 runs as 2 (lazy sysmem) because uvm_r620_vram_cap_mb allows 0 chunks (cap_mb, 0, 0, 0)\0",
             u64::from(cap_mb),
             0,
             0,
@@ -222,7 +222,7 @@ pub(crate) fn resolve_mode() {
             };
             ga10x_gsp::error(
                 ptr::null_mut(),
-                b"R620 faults: uvm_r620_faults=3 runs as 2, cancel-only (1 uvm_managed is not 1..3 | 2 uvm_r620_kchan is not 2, that parameter, fallbacks, 0)\0",
+                b"R620 faults: uvm_r620_faults=3 runs as 2, cancel-only (1 uvm_managed is not 1..4 | 2 uvm_r620_kchan is not 2, that parameter, fallbacks, 0)\0",
                 reason,
                 u64::from(value),
                 u64::from(n),
@@ -238,7 +238,7 @@ pub(crate) fn resolve_mode() {
                 u64::from(irq_m),
                 u64::from(crate::uvm_node::managed_mode()),
             );
-            // stage S4b / S5
+            // stage S4b / S5 / S6
             let eff_managed = crate::uvm_node::managed_mode();
             if eff_managed == 2 {
                 ga10x_gsp::note(
@@ -254,6 +254,15 @@ pub(crate) fn resolve_mode() {
                     ptr::null_mut(),
                     b"uvm_managed: mode 3 (S5), VRAM residency with UvmPmmPool + CE migration active (mode, uvm_r620_vram_cap_mb, 0, 0)\0",
                     3,
+                    u64::from(cap_mb),
+                    0,
+                    0,
+                );
+            } else if eff_managed == 4 {
+                ga10x_gsp::note(
+                    ptr::null_mut(),
+                    b"uvm_managed: mode 4 (S6), VRAM residency + LRU eviction & thrashing heuristics active (mode, uvm_r620_vram_cap_mb, 0, 0)\0",
+                    4,
                     u64::from(cap_mb),
                     0,
                     0,
@@ -1898,8 +1907,8 @@ fn register_if_ready(g: &mut Ga10xGpu) {
             | u64::from(enabled) << 40,
     );
     let nr_registered = if mode() == 3 { nr_register(g) } else { false };
-    // Managed plan S5: pre-warm the VRAM pool asynchronously at mode-3 fault-buffer registration.
-    if crate::uvm_node::managed_mode() == 3 && nr_registered {
+    // Managed plan S5/S6: pre-warm the VRAM pool asynchronously at mode-3/4 fault-buffer registration.
+    if nv_rs_core::uvm::managed::is_vram_mode(crate::uvm_node::managed_mode()) && nr_registered {
         crate::uvm_node::r620_vram_pool_activate(g.gpu_id);
     }
     if irq_param() == 1 {
@@ -2637,7 +2646,7 @@ fn note_lazy(pci: *mut c_void) {
         c[4] | c[5] << 32,
         c[6] | c[7] << 32,
     );
-    if eff == 3 {
+    if nv_rs_core::uvm::managed::is_vram_mode(eff) {
         let s = crate::uvm_node::s5_counters();
         ga10x_gsp::note(
             pci,
@@ -2646,6 +2655,17 @@ fn note_lazy(pci: *mut c_void) {
             s[2] | s[3] << 32,
             s[4] | s[5] << 32,
             s[6] | s[7] << 32,
+        );
+    }
+    if nv_rs_core::uvm::managed::is_evict_mode(eff) {
+        let s6 = crate::uvm_node::s6_counters();
+        ga10x_gsp::note(
+            pci,
+            b"uvm_managed: S6 eviction & thrashing since load (evictions | evict_reuses << 32, evict_skipped, thrash_detected, thrash_remote_maps)\0",
+            s6[0] | s6[1] << 32,
+            s6[2],
+            s6[3],
+            s6[4],
         );
     }
 }

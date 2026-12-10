@@ -90,17 +90,19 @@ void nv_rs_rmapi_node_unlock(void);
  * 0: eager 4 KiB path. 1 (stage S1, R620 GPU only): order-9 chunks, block GPU PTEs, CPU fault insert, per-file
  * address_space. 2 (stage S4b, default since 2026-12-09): lazy O(1) mmap into sysmem, requires uvm_r620_faults=3.
  * 3 (stage S5, opt-in): VRAM residency with UvmPmmPool + CE migration (requires uvm_r620_faults=3 and
- * uvm_r620_vram_cap_mb >= 2, else downgrades fail-safe to mode 2 or 1). */
+ * uvm_r620_vram_cap_mb >= 2, else downgrades fail-safe to mode 2 or 1).
+ * 4 (stage S6, opt-in): mode 3 + bounded LRU VRAM eviction on oversubscription & thrashing heuristics (CPU pin /
+ * remote SYS mapping on rapid CPU<->GPU ping-pong). */
 static unsigned int uvm_managed = 2;
 module_param(uvm_managed, uint, 0444);
 MODULE_PARM_DESC(uvm_managed,
-                 "Managed memory mode: 0 eager 4 KiB, 1 block chunks (R620), 2 lazy sysmem (default), 3 VRAM residency + CE migration (R620, opt-in)");
-/* uvm_managed=3 (stage S5): cap in MiB for the per-GPU UvmPmmPool of 2 MiB VRAM chunks (rounded down to 2 MiB
- * chunks; 0 disables VRAM grants and downgrades uvm_managed=3 cleanly to mode 2). Default 4096 MiB. */
+                 "Managed memory mode: 0 eager 4 KiB, 1 block chunks (R620), 2 lazy sysmem (default), 3 VRAM residency + CE migration (S5), 4 + LRU eviction & thrashing heuristics (S6, opt-in)");
+/* uvm_managed=3/4 (stages S5/S6): cap in MiB for the per-GPU UvmPmmPool of 2 MiB VRAM chunks (rounded down to 2 MiB
+ * chunks; 0 disables VRAM grants and downgrades uvm_managed=3/4 cleanly to mode 2). Default 4096 MiB. */
 static unsigned int uvm_r620_vram_cap_mb = 4096;
 module_param(uvm_r620_vram_cap_mb, uint, 0444);
 MODULE_PARM_DESC(uvm_r620_vram_cap_mb,
-                 "uvm_managed=3 (S5): VRAM pool cap in MiB (2 MiB chunks; 0 disables VRAM grants and downgrades to mode 2; default 4096)");
+                 "uvm_managed=3/4 (S5/S6): VRAM pool cap in MiB (2 MiB chunks; 0 disables VRAM grants and downgrades to mode 2; default 4096)");
 
 u32 nv_rs_uvm_r620_vram_cap_mb(void);
 u32 nv_rs_uvm_r620_vram_cap_mb(void)
@@ -260,6 +262,12 @@ void nv_rs_uvm_block_lock(u32 index);
 void nv_rs_uvm_block_lock(u32 index)
 {
     mutex_lock(&nv_rs_uvm_block_mutex[index % NV_RS_UVM_BLOCK_LOCKS]);
+}
+
+int nv_rs_uvm_block_trylock(u32 index);
+int nv_rs_uvm_block_trylock(u32 index)
+{
+    return mutex_trylock(&nv_rs_uvm_block_mutex[index % NV_RS_UVM_BLOCK_LOCKS]);
 }
 
 void nv_rs_uvm_block_unlock(u32 index);
@@ -1297,15 +1305,26 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
      * f_mapping and frees its mapping the same way (uvm_release_va_space, uvm.c:207-208, then uvm_va_space_destroy,
      * uvm_va_space.c:683; an uninitialized file, uvm_release, uvm.c:256-257). */
     if (handle->mapping) {
-        u64 c[6] = { 0 };
+        u64 c[11] = { 0 };
 
         file->f_mapping = NULL;
         kfree(handle->mapping);
         /* cumulative since load: the hardware evidence for 2 MiB sysmem PTEs, order-9 success and splits */
-        nv_rs_uvm_managed_counters(c, 6);
+        nv_rs_uvm_managed_counters(c, uvm_managed == 4 ? 11 : 6);
         pr_debug("nvidia_rs: uvm_managed: blocks_2m=%llu blocks_4k=%llu chunks_order9=%llu pages_order0=%llu "
                 "pde0_splits=%llu pde0_split_failures=%llu\n",
                 c[0], c[1], c[2], c[3], c[4], c[5]);
+        if (uvm_managed == 4) {
+            if (c[6] || c[7] || c[8] || c[9] || c[10]) {
+                pr_info("nvidia_rs: uvm_managed(S6): evictions=%llu evict_reuses=%llu evict_skipped=%llu "
+                        "thrash_detected=%llu thrash_remote_maps=%llu\n",
+                        c[6], c[7], c[8], c[9], c[10]);
+            } else {
+                pr_debug("nvidia_rs: uvm_managed(S6): evictions=%llu evict_reuses=%llu evict_skipped=%llu "
+                         "thrash_detected=%llu thrash_remote_maps=%llu\n",
+                         c[6], c[7], c[8], c[9], c[10]);
+            }
+        }
     }
     kvfree(handle->state);
     kfree(handle);
@@ -1395,10 +1414,10 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     if (cmd == NV_RS_UVM_QUERY_RESIDENCY && size == NV_RS_UVM_QUERY_RESIDENCY_SIZE)
         nv_rs_uvm_residency_copy_in(buf, &residency);
     nv_rs_rmapi_node_lock();
-    /* Managed plan S5 (uvm_migrate.c:881, lock_order::uvm_migrate_cpu): UVM_MIGRATE to CPU takes
+    /* Managed plan S5/S6 (uvm_migrate.c:881, lock_order::uvm_migrate_cpu): UVM_MIGRATE to CPU takes
      * mmap_read_lock(current->mm) between RmapiNode and Uvm so MAKE_RESIDENT_AND_MAP (:268) can safely
-     * vm_insert_page migrated CPU pages. Only in mode 3 so modes 0-2 stay 100% behavior-identical. */
-    if (uvm_managed == 3 && current->mm && nv_rs_uvm_migrate_is_cpu(cmd, buf, size)) {
+     * vm_insert_page migrated CPU pages. Only in modes 3-4 so modes 0-2 stay 100% behavior-identical. */
+    if (uvm_managed >= 3 && current->mm && nv_rs_uvm_migrate_is_cpu(cmd, buf, size)) {
         locked_mm = current->mm;
         mmap_read_lock(locked_mm);
     }
@@ -1695,7 +1714,7 @@ int nv_rs_uvm_node_init(void)
         return err;
     err = nv_rs_uvm_set_managed_mode(uvm_managed, uvm_managed_sys2m);
     if (err) {
-        pr_err("nvidia_rs: uvm_managed=%u is not implemented (0, 1, 2 or 3)\n", uvm_managed);
+        pr_err("nvidia_rs: uvm_managed=%u is not implemented (0, 1, 2, 3 or 4)\n", uvm_managed);
         return err;
     }
     for (i = 0; i < NV_RS_UVM_BLOCK_LOCKS; i++)

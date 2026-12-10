@@ -159,12 +159,19 @@ fn the_accessors_take_their_guards_and_the_guards_take_their_locks() {
         let expected = if f == "kernel/uvm_node.rs" { 4 } else { 0 };
         assert_eq!(n, expected, "{f}: guards built");
     }
+    let imp = node.find("impl BlockGuard {").expect("no impl BlockGuard");
+    let block_impl = &node[imp..imp + 700.min(node.len() - imp)];
+    assert!(
+        block_impl.contains("nv_rs_uvm_block_trylock(index)"),
+        "BlockGuard::try_lock does not call nv_rs_uvm_block_trylock(index)"
+    );
     // the C side defines the locks (including S5 VramPool spinlock + params + NV_RS_SYSTEM_PERCPU_WQ,
-    // and S7 FaultIntr raw spinlock, NrWork spinlock, and default-1 param)
+    // S6 block trylock, and S7 FaultIntr raw spinlock, NrWork spinlock, and default-1 param)
     let c = source("../../kernel-open/nvidia/uvm_node.c");
     for def in [
         "static DECLARE_RWSEM(nv_rs_uvm_managed_sem);",
         "static struct mutex nv_rs_uvm_block_mutex[NV_RS_UVM_BLOCK_LOCKS];",
+        "int nv_rs_uvm_block_trylock(u32 index)",
         "static DEFINE_MUTEX(nv_rs_uvm_pt_mutex);",
         "static DEFINE_RAW_SPINLOCK(nv_rs_uvm_r620_intr_lock);",
         "static DEFINE_SPINLOCK(nv_rs_uvm_r620_nr_lock);",
@@ -207,12 +214,17 @@ fn the_fault_servicer_takes_no_global_lock() {
         // stage S4b: a lazy block's population on a GPU's first touch
         (&managed, "populate_counted"),
         (&managed, "populate_lazily"),
-        // stage S5: VRAM residency servicer and migration plan executors never take RM or global UVM locks
+        // stage S5/S6: VRAM residency servicer, LRU eviction, cross-owner scrub, and migration executors never take
+        // RM or global UVM locks
         (&managed, "s5_service_fault"),
         (&managed, "s5_service_fault_mask"),
         (&managed, "execute_make_resident_gpu"),
+        (&managed, "execute_make_resident_gpu_inner"),
         (&managed, "execute_policy_sysmem_fault"),
         (&managed, "execute_make_resident_cpu"),
+        (&managed, "try_evict_for_gpu"),
+        (&managed, "execute_evict_victim_block"),
+        (&managed, "ce_zero_full_vram_chunk"),
     ] {
         let b = body(text, name);
         for forbidden in [
@@ -304,5 +316,24 @@ fn the_fault_servicer_takes_no_global_lock() {
             !thread_body.contains(forbidden),
             "`irq_thread` names `{forbidden}`"
         );
+    }
+    // Stage S6 regression guard: kernel UVM paths must use `is_vram_mode(...)` / `2..=MANAGED_MODE_MAX` instead of
+    // hardcoding `== 3` (which silently disables VRAM pool activation / lazy trees / eviction in mode 4).
+    let node = source("kernel/uvm_node.rs");
+    for (f, text) in [
+        ("kernel/uvm_node.rs", &node),
+        ("kernel/uvm_r620.rs", &r620),
+        ("kernel/uvm_managed.rs", &managed),
+    ] {
+        for bad in [
+            "managed_mode() == 3",
+            "uvm_managed::mode() == 3",
+            "uvm_managed::mode() == 2 || uvm_managed::mode() == 3",
+        ] {
+            assert!(
+                !text.contains(bad),
+                "{f}: hardcodes `{bad}`; use `is_vram_mode` / `2..=MANAGED_MODE_MAX`"
+            );
+        }
     }
 }

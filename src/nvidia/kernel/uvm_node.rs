@@ -157,7 +157,7 @@ fn tree_service(_gpu_id: u32) -> nv_rs_core::uvm::managed::TreeService {
 fn lazy_mmap(owner: usize) -> bool {
     use nv_rs_core::uvm::managed as mm;
     let m = uvm_managed::mode();
-    if (m != 2 && m != 3) || !uvm_managed::eligible(owner) {
+    if !(2..=mm::MANAGED_MODE_MAX).contains(&m) || !uvm_managed::eligible(owner) {
         return false;
     }
     let mut gpus = [0u32; 32];
@@ -759,6 +759,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_managed_down_write();
     fn nv_rs_uvm_managed_up_write();
     fn nv_rs_uvm_block_lock(index: u32);
+    fn nv_rs_uvm_block_trylock(index: u32) -> i32;
     fn nv_rs_uvm_block_unlock(index: u32);
 }
 
@@ -849,9 +850,25 @@ pub(crate) struct BlockGuard(u32);
 
 impl BlockGuard {
     pub(crate) fn lock(owner: usize, window: u64) -> Self {
-        let index = (((window >> 21) ^ (owner as u64 >> 6)) & 63) as u32;
+        let index = Self::bucket(owner, window);
         unsafe { nv_rs_uvm_block_lock(index) };
         Self(index)
+    }
+
+    /// Non-blocking trylock for S6 LRU victim eviction (`lock_order::servicer_s6_evict_and_fault`):
+    /// returns `None` immediately when the bucket mutex is contended, and must only be called with ZERO
+    /// other `BlockGuard`s held.
+    pub(crate) fn try_lock(owner: usize, window: u64) -> Option<Self> {
+        let index = Self::bucket(owner, window);
+        if unsafe { nv_rs_uvm_block_trylock(index) } != 0 {
+            Some(Self(index))
+        } else {
+            None
+        }
+    }
+
+    const fn bucket(owner: usize, window: u64) -> u32 {
+        (((window >> 21) ^ (owner as u64 >> 6)) & 63) as u32
     }
 }
 
@@ -1385,10 +1402,10 @@ fn managed_map_gpu(
     let mut changed = false;
     // uvm_managed=1 ranges: every live block is mapped in every owner tree from mmap to close; only a missing
     // translation is written again (block-level, so a 2 MiB PTE is never overwritten by a 4 KiB one, H1)
-    for r in table.iter() {
-        let r_end = r.base + u64::from(r.pages) * PAGE_4K;
-        if r.active && r.tracked && r.owner == owner && r.base < base + length && base < r_end {
-            match uvm_managed::prefetch(r, gpu_va_space, base, length, need) {
+    for range in table.iter() {
+        let r_end = range.base + u64::from(range.pages) * PAGE_4K;
+        if range.active && range.tracked && range.owner == owner && range.base < base + length && base < r_end {
+            match uvm_managed::prefetch(&r, range, gpu_va_space, base, length, need) {
                 Ok(c) => changed |= c,
                 Err(st) => {
                     // stage S4b: a lazy block that could not be populated ends the call; what was mapped before
@@ -1493,7 +1510,7 @@ impl Backend for KernelUvmBackend {
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(gpu_id) = unsafe { rmapi_node::gpu_id_of_minor(_gpu) } {
             let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
-            if uvm_managed::mode() == 3 {
+            if nv_rs_core::uvm::managed::is_vram_mode(uvm_managed::mode()) {
                 uvm_managed::evict_owner_gpu_to_cpu(owner, gpu_id, _gpu);
             }
             if crate::ga10x_uvmch::mode() != 0 {
@@ -1510,9 +1527,10 @@ impl Backend for KernelUvmBackend {
     ) -> Result<Result<u64, NvStatus>, Unavailable> {
         let token = (u64::from(rm.client) << 32) | u64::from(rm.object);
         let gpu_id = unsafe { rmapi_node::gpu_id_of_minor(gpu) }.unwrap_or(0);
-        // stage S4b: whether this GPU services faults on lazy blocks, asked before `managed_sem` (the fault service
-        // mutex and the UVM channel's producer come first in the order); only `uvm_managed=2` asks
-        let readiness = (uvm_managed::mode() == 2 || uvm_managed::mode() == 3)
+        // stage S4b/S5/S6: whether this GPU services faults on lazy blocks, asked before `managed_sem` (the fault
+        // service mutex and the UVM channel's producer come first in the order); modes 2..=MANAGED_MODE_MAX ask
+        let readiness = (2..=nv_rs_core::uvm::managed::MANAGED_MODE_MAX)
+            .contains(&uvm_managed::mode())
             .then(|| nv_rs_core::uvm::managed::tree_ready(tree_service(gpu_id)));
         let ready = matches!(readiness, Some(Ok(())));
         // a page tree is created under `managed_sem` for writing (managed plan S4a), its pages under the page-tree lock
@@ -2248,11 +2266,11 @@ impl Backend for KernelUvmBackend {
         managed_map_gpu(gpu_va_space, base, length, nv_rs_core::uvm::managed::Need::AccessedBy)
     }
 
-    /// UVM_MIGRATE to the CPU (stage S4b / S5): in mode 2 populates lazy blocks on CPU; in mode 3 runs the S5
-    /// CPU migration planner (revoke VID -> CE copy -> map CPU via `MAKE_RESIDENT_AND_MAP` under `mmap_read_lock`).
+    /// UVM_MIGRATE to the CPU (stages S4b / S5 / S6): in mode 2 populates lazy blocks on CPU; in modes 3–4 runs the
+    /// S5/S6 CPU migration planner (revoke VID -> CE copy -> map CPU via `MAKE_RESIDENT_AND_MAP` under `mmap_read_lock`).
     fn managed_populate_cpu(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
         let m = uvm_managed::mode();
-        if (m != 2 && m != 3) || length == 0 {
+        if !(2..=nv_rs_core::uvm::managed::MANAGED_MODE_MAX).contains(&m) || length == 0 {
             return Ok(status::OK);
         }
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
@@ -2407,13 +2425,13 @@ impl Backend for KernelUvmBackend {
         Ok(Some(unsafe { nv_rs_uvm_page_nid(cpu) }))
     }
 
-    /// Stage S5 `UVM_QUERY_RESIDENCY` backend hook (`uvm_va_range.c:941-985`): reports VRAM (`ProcessorId::Gpu`)
-    /// as well as CPU NUMA residency for `uvm_managed=3` ranges, delegating modes 0–2 to `managed_page_cpu_node`.
+    /// Stage S5/S6 `UVM_QUERY_RESIDENCY` backend hook (`uvm_va_range.c:941-985`): reports VRAM (`ProcessorId::Gpu`)
+    /// as well as CPU NUMA residency for `uvm_managed=3|4` ranges, delegating modes 0–2 to `managed_page_cpu_node`.
     fn managed_page_residency(
         &mut self,
         address: u64,
     ) -> Result<Option<(nv_rs_core::uvm::va_space::ProcessorId, i32)>, Unavailable> {
-        if uvm_managed::mode() != 3 {
+        if !nv_rs_core::uvm::managed::is_vram_mode(uvm_managed::mode()) {
             return Ok(self
                 .managed_page_cpu_node(address)?
                 .map(|node| (nv_rs_core::uvm::va_space::ProcessorId::Cpu, node)));
@@ -2430,7 +2448,7 @@ impl Backend for KernelUvmBackend {
             .map(|node| (nv_rs_core::uvm::va_space::ProcessorId::Cpu, node)))
     }
 
-    /// Stage S5 policy mirror: updates `S5Block::policy` under `ManagedRead -> BlockGuard` whenever a range's
+    /// Stage S5/S6 policy mirror: updates `S5Block::policy` under `ManagedRead -> BlockGuard` whenever a range's
     /// `ManagedPolicy` changes (`SET_PREFERRED_LOCATION`, `SET_ACCESSED_BY`, `READ_DUPLICATION`).
     fn managed_policy_changed(
         &mut self,
@@ -2438,7 +2456,7 @@ impl Backend for KernelUvmBackend {
         length: u64,
         policy: &nv_rs_core::uvm::va_space::ManagedPolicy,
     ) {
-        if uvm_managed::mode() != 3 || length == 0 {
+        if !nv_rs_core::uvm::managed::is_vram_mode(uvm_managed::mode()) || length == 0 {
             return;
         }
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
@@ -3351,6 +3369,12 @@ pub(crate) fn s5_counters() -> [u64; 8] {
     uvm_managed::s5_counters()
 }
 
+/// Stage S6's counters (`uvm_managed::s6_counters`), for `uvm_r620`'s notes.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn s6_counters() -> [u64; 5] {
+    uvm_managed::s6_counters()
+}
+
 /// The `uvm_managed` mode in effect, for `uvm_r620`'s notes.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn managed_mode() -> u32 {
@@ -3470,7 +3494,9 @@ pub extern "C" fn nv_rs_uvm_set_managed_mode(mode: u32, sys2m: u32) -> i32 {
 }
 
 /// The managed-memory counters for the release log line: blocks mapped with a 2 MiB PTE, with 4 KiB PTEs, order-9
-/// chunks, order-0 pages, 2 MiB PTEs split, splits that found no page table. Writes `min(n, 6)` values.
+/// chunks, order-0 pages, 2 MiB PTEs split, splits that found no page table, plus stage S6 eviction/thrashing
+/// counters (`evictions`, `evict_reuses`, `evict_skipped`, `thrash_detected`, `thrash_remote_maps`). Writes
+/// `min(n, 11)` values.
 ///
 /// # Safety
 /// `out` holds `n` writable u64s.
@@ -3480,6 +3506,7 @@ pub unsafe extern "C" fn nv_rs_uvm_managed_counters(out: *mut u64, n: u32) {
         return;
     }
     let (b2m, b4k, o9, o0) = uvm_managed::counters();
+    let s6 = uvm_managed::s6_counters();
     let values = [
         b2m,
         b4k,
@@ -3487,6 +3514,11 @@ pub unsafe extern "C" fn nv_rs_uvm_managed_counters(out: *mut u64, n: u32) {
         o0,
         u64::from(PDE0_SPLITS.load(Ordering::Relaxed)),
         u64::from(PDE0_SPLIT_FAILURES.load(Ordering::Relaxed)),
+        s6[0],
+        s6[1],
+        s6[2],
+        s6[3],
+        s6[4],
     ];
     for (i, v) in values.iter().enumerate().take(n as usize) {
         unsafe { ptr::write(out.add(i), *v) };

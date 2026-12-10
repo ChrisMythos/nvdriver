@@ -446,6 +446,8 @@ void nv_rs_rmapi_node_lock(void);
 void nv_rs_rmapi_node_unlock(void);
 void nv_rs_uvm_kchan_lock(void);
 void nv_rs_uvm_kchan_unlock(void);
+int nv_rs_uvm_block_trylock(u32 index);
+void nv_rs_uvm_block_unlock(u32 index);
 
 static void r620_fault_poll_cycles(void)
 {
@@ -582,6 +584,26 @@ static void r620_vram_refill_cycles(void)
     nv_rs_uvm_vram_pool_lock_acquire();
     nv_rs_uvm_vram_pool_lock_release();
     nv_rs_uvm_kchan_unlock();
+
+    /* S6 non-blocking victim BlockGuard::try_lock + Block -> VramPool leaf order. */
+    if (!nv_rs_uvm_block_trylock(7)) {
+        pr_err("NV_RS_VM_S5_FAIL block_trylock uncontended failed\n");
+        return;
+    }
+    if (nv_rs_uvm_block_trylock(7)) {
+        nv_rs_uvm_block_unlock(7);
+        nv_rs_uvm_block_unlock(7);
+        pr_err("NV_RS_VM_S5_FAIL block_trylock succeeded while held\n");
+        return;
+    }
+    nv_rs_uvm_vram_pool_lock_acquire();
+    nv_rs_uvm_vram_pool_lock_release();
+    nv_rs_uvm_block_unlock(7);
+    if (!nv_rs_uvm_block_trylock(7)) {
+        pr_err("NV_RS_VM_S5_FAIL block_trylock post-unlock failed\n");
+        return;
+    }
+    nv_rs_uvm_block_unlock(7);
 
     for (i = 0; i < 3; i++) {
         before = nv_rs_uvm_r620_vram_refill_guest_runs();

@@ -513,7 +513,7 @@ int main(int argc, char **argv)
     int fd;
 
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (argc != 2 || argv[1][0] < '0' || argv[1][0] > '3') {
+    if (argc != 2 || argv[1][0] < '0' || argv[1][0] > '4') {
         printf("NV_RS_VM_UVM_FAIL usage\n");
         return 2;
     }
@@ -527,7 +527,7 @@ int main(int argc, char **argv)
     case_bound(fd);
     if (mode >= 2)
         case_lazy_blocks(fd);
-    if (mode == 3)
+    if (mode >= 3)
         case_s5_cpu_ops(fd);
     if (mode >= 1)
         case_mremap(fd);

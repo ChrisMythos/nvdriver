@@ -545,3 +545,90 @@ fn s5_paths_obey_vram_pool_and_migrate_lock_rules() {
     assert!(cpu_fault.steps.contains(&Step::Take(Lock::Pt)));
     assert!(cpu_fault.steps.contains(&Step::Push));
 }
+
+/// Managed S6: verifies deadlock-freedom of LRU victim eviction & thrashing paths:
+/// - `servicer_s6_evict_and_fault` drops the faulting `Block` BEFORE picking/locking the victim `Block`, drops the
+///   victim `Block` BEFORE re-acquiring the faulting `Block`, NEVER holds two `Block`s simultaneously, keeps
+///   `VramPool` a strict leaf, and takes ZERO RM/Uvm/MmapLock/ManagedWrite/Rpc steps;
+/// - `uvm_migrate_gpu_s6_evict` obeys the same single-Block-at-a-time discipline under `RmapiNode -> Uvm -> ManagedRead`;
+/// - `servicer_s6_thrash_remote_map` and `cpu_fault_s6_thrash_pin` obey rank order and servicer rules;
+/// - Attempting to take a second `Block` while holding `Block` (AB-BA / same-bucket self-deadlock) is rejected!
+#[test]
+fn s6_eviction_and_thrashing_paths_are_deadlock_free() {
+    let path = |prefix: &str| {
+        PATHS
+            .iter()
+            .find(|p| p.name.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no path {prefix}"))
+    };
+
+    for (prefix, expect_servicer) in [
+        ("servicer_s6_evict_and_fault", true),
+        ("uvm_migrate_gpu_s6_evict", false),
+    ] {
+        let p = path(prefix);
+        assert_eq!(p.servicer, expect_servicer, "{prefix}");
+        assert_eq!(check(p), None, "{prefix}");
+
+        // Verify strictly at most 1 Block held at any point, and at least 3 distinct Block holds
+        // (faulting -> drop -> victim -> drop -> re-acquire faulting).
+        let mut block_depth = 0usize;
+        let mut block_takes = 0usize;
+        for s in p.steps {
+            match *s {
+                Step::Take(Lock::Block) => {
+                    assert_eq!(
+                        block_depth, 0,
+                        "{prefix}: must drop faulting Block before acquiring victim Block"
+                    );
+                    block_depth += 1;
+                    block_takes += 1;
+                }
+                Step::Drop(Lock::Block) => {
+                    assert_eq!(block_depth, 1, "{prefix}: unmatched Block drop");
+                    block_depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(block_depth, 0, "{prefix}: leaked Block");
+        assert!(
+            block_takes >= 3,
+            "{prefix}: expected faulting -> victim -> faulting Block sequence, got {block_takes}"
+        );
+    }
+
+    let thrash_gpu = path("servicer_s6_thrash_remote_map");
+    assert!(thrash_gpu.servicer);
+    assert_eq!(check(thrash_gpu), None);
+    assert!(thrash_gpu.steps.contains(&Step::Take(Lock::VramPool)));
+    assert!(thrash_gpu.steps.contains(&Step::Push));
+
+    let thrash_cpu = path("cpu_fault_s6_thrash_pin");
+    assert!(!thrash_cpu.servicer);
+    assert_eq!(check(thrash_cpu), None);
+    assert!(thrash_cpu.steps.contains(&Step::Take(Lock::MmapLock)));
+    assert!(thrash_cpu.steps.contains(&Step::Take(Lock::VramPool)));
+    assert!(!thrash_cpu.steps.contains(&Step::Take(Lock::RmapiNode)));
+    assert!(!thrash_cpu.steps.contains(&Step::Take(Lock::Uvm)));
+
+    // Explicitly verify AB-BA / nested Block eviction is rejected by the lock-order checker.
+    let nested_block_evict = Path {
+        name: "bad_nested_block_evict",
+        servicer: true,
+        steps: &[
+            Step::Take(Lock::FaultService),
+            Step::Take(Lock::ManagedRead),
+            Step::Take(Lock::Block),
+            Step::Take(Lock::Block),
+            Step::Drop(Lock::Block),
+            Step::Drop(Lock::Block),
+            Step::Drop(Lock::ManagedRead),
+            Step::Drop(Lock::FaultService),
+        ],
+    };
+    assert_eq!(
+        check(&nested_block_evict),
+        Some(Violation::OutOfOrder { at: 3 })
+    );
+}

@@ -400,11 +400,14 @@ fn access_from_index(i: u32) -> Option<AccessType> {
     })
 }
 
-/// `uvm_perf_thrashing_hint_t` (uvm_perf_thrashing.h:32-62).
+/// `uvm_perf_thrashing_hint_t` (uvm_perf_thrashing.h:32-62), extended with `MapRemote` for stage S6
+/// discrete-PCIe CPU<->GPU ping-pong mitigation (pin on CPU and map the GPU remotely via SYS PTEs instead of
+/// migrating back and forth).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThrashingHint {
     None,
     Pin { residency: ProcessorId },
+    MapRemote { residency: ProcessorId },
     Throttle,
 }
 
@@ -485,7 +488,10 @@ fn can_read_duplicate(q: &ResidencyQuery<'_>) -> bool {
     }
     q.read_duplication != ReadDuplicationPolicy::Disabled
         && q.page_read_duplicated
-        && !matches!(q.thrashing_hint, ThrashingHint::Pin { .. })
+        && !matches!(
+            q.thrashing_hint,
+            ThrashingHint::Pin { .. } | ThrashingHint::MapRemote { .. }
+        )
 }
 
 /// `map_remote_on_atomic_fault` (uvm_va_block.c:11249-11277).
@@ -523,8 +529,11 @@ pub fn select_processor_residency(q: &ResidencyQuery<'_>) -> (ProcessorId, bool)
         return (q.processor, false);
     }
     // the CPU on an HMM block: not a managed block, not modelled
-    if let ThrashingHint::Pin { residency } = q.thrashing_hint {
-        return (residency, false);
+    match q.thrashing_hint {
+        ThrashingHint::Pin { residency } | ThrashingHint::MapRemote { residency } => {
+            return (residency, false);
+        }
+        ThrashingHint::None | ThrashingHint::Throttle => {}
     }
     let Some(&closest) = q.resident_closest_first.first() else {
         if let Some(preferred) = q.preferred_location
@@ -829,20 +838,32 @@ pub fn mmap_length_ok(lazy: bool, length: u64) -> bool {
     }
 }
 
-/// Default `uvm_managed` mode (stage S4b lazy sysmem; stage S5 mode 3 is opt-in until hardware-validated).
+/// Default `uvm_managed` mode (stage S4b lazy sysmem; stages S5/S6 modes 3 and 4 are opt-in until hardware-validated).
 pub const MANAGED_MODE_DEFAULT: u32 = 2;
 /// Stage S5 VRAM residency with CE migration.
 pub const MANAGED_MODE_VRAM: u32 = 3;
-/// Maximum valid `uvm_managed` module parameter (`0 | 1 | 2 | 3`).
-pub const MANAGED_MODE_MAX: u32 = 3;
+/// Stage S6 VRAM residency with LRU eviction, oversubscription, and thrashing mitigation.
+pub const MANAGED_MODE_EVICT: u32 = 4;
+/// Maximum valid `uvm_managed` module parameter (`0 | 1 | 2 | 3 | 4`).
+pub const MANAGED_MODE_MAX: u32 = 4;
 
-/// Whether `param` is an accepted `uvm_managed` module parameter (`0 | 1 | 2 | 3`).
+/// Whether `param` is an accepted `uvm_managed` module parameter (`0 | 1 | 2 | 3 | 4`).
 pub const fn managed_mode_valid(param: u32) -> bool {
     param <= MANAGED_MODE_MAX
 }
 
-/// Why `uvm_managed=2` or `3` runs as 1 for the whole load (plan S4b/S5: "requires uvm_r620_faults=3"; fail safe to
-/// the lower mode, with a klog line and a counter).
+/// Whether `mode` uses S5/S6 VRAM residency (`uvm_managed=3` or `4`).
+pub const fn is_vram_mode(mode: u32) -> bool {
+    mode == MANAGED_MODE_VRAM || mode == MANAGED_MODE_EVICT
+}
+
+/// Whether `mode` enables S6 LRU VRAM eviction and thrashing mitigation (`uvm_managed=4`).
+pub const fn is_evict_mode(mode: u32) -> bool {
+    mode == MANAGED_MODE_EVICT
+}
+
+/// Why `uvm_managed=2`, `3`, or `4` runs as 1 for the whole load (plan S4b/S5/S6: "requires uvm_r620_faults=3";
+/// fail safe to the lower mode, with a klog line and a counter).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LazyFallback {
     /// `uvm_r620_faults` in effect is not 3 (the parameter, or its own prerequisites, `r620_faults::service_mode`):
@@ -850,17 +871,17 @@ pub enum LazyFallback {
     FaultsMode(u32),
 }
 
-/// The managed mode in effect from the `uvm_managed` parameter (`0 | 1 | 2 | 3`; the kernel refuses any other value
-/// at load) and `uvm_r620_faults` in effect: 2 and 3 need 3, else they run as 1 and the reason comes back.
+/// The managed mode in effect from the `uvm_managed` parameter (`0 | 1 | 2 | 3 | 4`; the kernel refuses any other value
+/// at load) and `uvm_r620_faults` in effect: 2, 3, and 4 need 3, else they run as 1 and the reason comes back.
 pub const fn managed_mode(param: u32, faults_mode: u32) -> (u32, Option<LazyFallback>) {
-    if (param == 2 || param == 3) && faults_mode != 3 {
+    if (param >= 2 && param <= MANAGED_MODE_MAX) && faults_mode != 3 {
         return (1, Some(LazyFallback::FaultsMode(faults_mode)));
     }
     (param, None)
 }
 
-/// Why `uvm_managed=3` (or `2`) downgrades to a lower mode under S5 readiness checks (plan S5: fail-safe downgrade
-/// to `2` or `1` when `UvmCh`, fault buffers, or the VRAM pool are unavailable).
+/// Why `uvm_managed=3`/`4` (or `2`) downgrades to a lower mode under S5/S6 readiness checks (plan S5/S6: fail-safe
+/// downgrade to `2` or `1` when `UvmCh`, fault buffers, or the VRAM pool are unavailable).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VramModeFallback {
     /// `uvm_r620_faults` in effect is not 3 -> downgrade to mode 1 (eager sysmem).
@@ -869,16 +890,16 @@ pub enum VramModeFallback {
     FaultBufferUnavailable,
     /// `UvmCh` kernel CE channel is unavailable or `Invalid` -> downgrade to mode 1 (eager sysmem).
     ChannelUnavailable,
-    /// `UvmPmmPool` is unavailable (e.g. `uvm_r620_vram_cap_mb == 0` or RM grants disabled) -> downgrade `3` to `2`
+    /// `UvmPmmPool` is unavailable (e.g. `uvm_r620_vram_cap_mb == 0` or RM grants disabled) -> downgrade `3`/`4` to `2`
     /// (lazy sysmem).
     PoolUnavailable,
 }
 
-/// Runtime readiness inputs used by [`resolve_s5_mode`] to decide whether `uvm_managed=3` (or `2`) can run or must
+/// Runtime readiness inputs used by [`resolve_s5_mode`] to decide whether `uvm_managed=3`/`4` (or `2`) can run or must
 /// fail safe to `2` or `1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct S5Readiness {
-    /// `uvm_r620_faults` mode in effect (must be `3` for modes `2` and `3`).
+    /// `uvm_r620_faults` mode in effect (must be `3` for modes `2`, `3`, and `4`).
     pub faults_mode: u32,
     /// Both replayable and non-replayable fault buffers are active.
     pub fault_buffers_ready: bool,
@@ -888,13 +909,13 @@ pub struct S5Readiness {
     pub pool_ready: bool,
 }
 
-/// Validates `param` (`0 | 1 | 2 | 3`) and resolves the effective managed mode against [`S5Readiness`].
+/// Validates `param` (`0 | 1 | 2 | 3 | 4`) and resolves the effective managed mode against [`S5Readiness`].
 ///
-/// Returns `None` for any `param > 3`. Otherwise returns `Some((effective_mode, fallback_reason))`:
+/// Returns `None` for any `param > 4`. Otherwise returns `Some((effective_mode, fallback_reason))`:
 /// - `0 | 1`: unchanged.
 /// - `2`: downgrades to `1` if `faults_mode != 3`, `!fault_buffers_ready`, or `!uvm_ch_ready`.
-/// - `3`: downgrades to `1` if `faults_mode != 3`, `!fault_buffers_ready`, or `!uvm_ch_ready`; downgrades to `2` if
-///   only `!pool_ready`.
+/// - `3 | 4`: downgrades to `1` if `faults_mode != 3`, `!fault_buffers_ready`, or `!uvm_ch_ready`; downgrades to `2`
+///   if only `!pool_ready`.
 pub const fn resolve_s5_mode(
     param: u32,
     r: S5Readiness,
@@ -914,7 +935,7 @@ pub const fn resolve_s5_mode(
     if !r.uvm_ch_ready {
         return Some((1, Some(VramModeFallback::ChannelUnavailable)));
     }
-    if param == 3 && !r.pool_ready {
+    if is_vram_mode(param) && !r.pool_ready {
         return Some((2, Some(VramModeFallback::PoolUnavailable)));
     }
     Some((param, None))
@@ -970,15 +991,15 @@ pub const fn tree_ready(t: TreeService) -> Result<(), NotReady> {
 }
 
 /// How a new managed mmap is backed in managed mode `mode` (in effect) with the process's page trees `trees`:
-/// `Ok(true)` lazily (mode 2 or 3 and every tree's GPU services faults, replayable and non-replayable; no tree at all
-/// is fine: a tree created later is handled at its creation, [`Need::NewTree`]); `Ok(false)` eagerly because the mode
-/// is neither 2 nor 3; `Err` eagerly, as mode 1, because of the first GPU that is not ready (the kernel notes it and
-/// counts it).
+/// `Ok(true)` lazily (mode 2, 3, or 4 and every tree's GPU services faults, replayable and non-replayable; no tree at
+/// all is fine: a tree created later is handled at its creation, [`Need::NewTree`]); `Ok(false)` eagerly because the
+/// mode is not in `2..=4`; `Err` eagerly, as mode 1, because of the first GPU that is not ready (the kernel notes it
+/// and counts it).
 pub fn lazy_choice(
     mode: u32,
     trees: impl IntoIterator<Item = TreeService>,
 ) -> Result<bool, NotReady> {
-    if mode != 2 && mode != 3 {
+    if !(2..=MANAGED_MODE_MAX).contains(&mode) {
         return Ok(false);
     }
     for t in trees {
@@ -1574,10 +1595,10 @@ pub fn select_residency(
 }
 
 /// Wires [`ManagedPolicy`] + [`BlockResidency`] into [`select_residency`] (`uvm_va_block.c:11283-11528`) for a
-/// single discrete PCIe GPU `gpu_id`. `gpu_has_memory` is `false` when the GPU has no usable VRAM (triggering the
-/// stock CPU fallback at `:11516-11519`).
+/// single discrete PCIe GPU `gpu_id`, with an explicit [`ThrashingHint`] (stage S6). `gpu_has_memory` is `false`
+/// when the GPU has no usable VRAM (triggering the stock CPU fallback at `:11516-11519`).
 #[allow(clippy::too_many_arguments)]
-pub fn select_block_page_residency(
+pub fn select_block_page_residency_with_hint(
     policy: &ManagedPolicy,
     state: &BlockResidency,
     page: usize,
@@ -1587,6 +1608,7 @@ pub fn select_block_page_residency(
     gpu_id: u8,
     gpu_has_memory: bool,
     current_nid: i32,
+    thrashing_hint: ThrashingHint,
 ) -> SelectedResidency {
     let gpu = ProcessorId::Gpu(gpu_id);
     let page_on_cpu = state.cpu_resident.test(page);
@@ -1629,7 +1651,7 @@ pub fn select_block_page_residency(
         preferred_location: policy.preferred_location,
         accessed_by,
         page_read_duplicated: false,
-        thrashing_hint: ThrashingHint::None,
+        thrashing_hint,
         operation,
         force_sysmem: false,
         resident_closest_first: &resident_buf[..n_res],
@@ -1639,6 +1661,34 @@ pub fn select_block_page_residency(
         remote_mm: false,
     };
     select_residency(&q, &has_mem, policy.preferred_nid, current_nid, page_on_cpu)
+}
+
+/// Wires [`ManagedPolicy`] + [`BlockResidency`] into [`select_residency`] (`uvm_va_block.c:11283-11528`) for a
+/// single discrete PCIe GPU `gpu_id` with `ThrashingHint::None`.
+#[allow(clippy::too_many_arguments)]
+pub fn select_block_page_residency(
+    policy: &ManagedPolicy,
+    state: &BlockResidency,
+    page: usize,
+    faulting_processor: ProcessorId,
+    access_type_mask: u32,
+    operation: ServiceOperation,
+    gpu_id: u8,
+    gpu_has_memory: bool,
+    current_nid: i32,
+) -> SelectedResidency {
+    select_block_page_residency_with_hint(
+        policy,
+        state,
+        page,
+        faulting_processor,
+        access_type_mask,
+        operation,
+        gpu_id,
+        gpu_has_memory,
+        current_nid,
+        ThrashingHint::None,
+    )
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1795,6 +1845,15 @@ impl UvmPmmPool {
     /// Whether the pool is usable (healthy `UvmCh` and a non-zero VRAM cap).
     pub const fn is_ready(&self) -> bool {
         !self.invalid && self.cap_chunks > 0
+    }
+
+    /// Stage S6: whether the pool is healthy, has zero free chunks buffered, and has hit `cap_chunks`
+    /// (`total_held >= cap_chunks`, `free == 0`), triggering bounded LRU victim eviction.
+    pub const fn at_cap_and_empty(&self) -> bool {
+        !self.invalid
+            && self.len == 0
+            && self.cap_chunks > 0
+            && self.total_held() >= self.cap_chunks
     }
 
     /// Pops one free 2 MiB VRAM chunk for a block. Returns `None` if the pool is empty or `UvmCh` is `Invalid`.
@@ -2340,6 +2399,15 @@ pub enum PlanStep {
     QuarantineVramChunk { chunk: VramChunk },
     /// Teardown: invalidate was `Deferred`; retain all chunks until a later invalidate is `Done` (I4).
     DeferTeardown,
+    /// Stage S6 eviction: detach the victim's 2 MiB VRAM chunk and either recycle it to a waiting requester
+    /// (`recycle = true`; `scrub_full_chunk = true` whenever victim and target belong to DIFFERENT owners so CE
+    /// `memset_8(0)` scrubs all 2 MiB before reuse — zero cross-process VRAM leakage!) or release it back to RM
+    /// (`recycle = false`).
+    RecycleOrReleaseVramChunk {
+        chunk: VramChunk,
+        recycle: bool,
+        scrub_full_chunk: bool,
+    },
 }
 
 /// Maximum number of steps in any single [`MigrationPlan`].
@@ -3126,4 +3194,1148 @@ pub fn plan_set_accessed_by_gpu(
         &mut plan,
     );
     plan
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Stage S6 (`uvm_managed=4`): Pure LRU VRAM eviction state (`VramLruHeader` / `VramLru`), pure victim eviction
+// planner (`plan_evict_block_to_cpu_into`, I1–I4 + cross-owner full-chunk scrub), and stock-faithful thrashing
+// detection & mitigation (`ThrashingConfig`, `BlockThrashingState`, `uvm_perf_thrashing.c`).
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Sentinel slot index indicating a block is not currently tracked in [`VramLruHeader`].
+pub const VRAM_LRU_NONE: u32 = u32::MAX;
+/// Capacity of the kernel's per-GPU S6 LRU tracker (16384 * 2 MiB = 32 GiB, matching `PENDING_CHUNK_CAP`).
+pub const VRAM_LRU_CAP: usize = 16384;
+/// Bounded number of skipped candidates per eviction pass before falling back to sysmem (prevents unbounded scans).
+pub const VRAM_EVICT_MAX_ATTEMPTS: usize = 16;
+
+const LRU_STATE_FREE: u8 = 0;
+const LRU_STATE_USED: u8 = 1;
+const LRU_STATE_UNUSED: u8 = 2;
+const LRU_STATE_IN_EVICTION: u8 = 3;
+const LRU_STATE_QUARANTINED: u8 = 4;
+
+/// One slot in the S6 LRU VRAM eviction table (48 bytes; kept off the kernel stack in a `kvzalloc` array).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VramLruEntry {
+    pub chunk: VramChunk,
+    /// Owning UVM file / VA space identifier (`owner as u64`).
+    pub owner: u64,
+    /// Unique start VA of the owning block (`block.start`, page-aligned; `block_align_down(block_start)` is its window).
+    pub block_start: u64,
+    pub prev: u32,
+    pub next: u32,
+    /// Non-zero while the owning block is busy/migrating/pinned (stock `chunk_is_root_chunk_pinned`,
+    /// `uvm_pmm_gpu.c:1405`); pinned entries are unlinked from the evictable lists so they are never evicted.
+    pub pin_count: u16,
+    pub state: u8,
+    pub _pad: u8,
+}
+
+impl VramLruEntry {
+    pub const EMPTY: Self = Self {
+        chunk: VramChunk::EMPTY,
+        owner: 0,
+        block_start: 0,
+        prev: VRAM_LRU_NONE,
+        next: VRAM_LRU_NONE,
+        pin_count: 0,
+        state: LRU_STATE_FREE,
+        _pad: 0,
+    };
+}
+
+/// Victim candidate popped by [`VramLruHeader::pick_victim`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VramLruCandidate {
+    pub slot: u32,
+    pub chunk: VramChunk,
+    pub owner: u64,
+    pub block_start: u64,
+    /// `true` if the chunk was on the `UNUSED` priority list (idle chunk with empty `gpu_resident`, zero CE copy).
+    pub was_unused: bool,
+}
+
+/// Pure, O(1)-initialized doubly-linked LRU eviction tracker for in-use 2 MiB VRAM chunks (`uvm_pmm_gpu.c:1396-1565`).
+///
+/// Maintains two evictable priority lists mirroring stock `UVM_PMM_ALLOC_LIST_UNUSED` (checked first — idle chunks
+/// whose pages already migrated to CPU, requiring zero CE copy) and `UVM_PMM_ALLOC_LIST_USED` (coldest at head,
+/// hottest/MRU at tail). Pinned (`pin_count > 0`), mid-eviction (`InEviction`), and quarantined (`invalid`) chunks are
+/// never linked on either evictable list and can never be picked by [`Self::pick_victim`].
+///
+/// Protected in the kernel by the strict leaf spinlock [`super::lock_order::Lock::VramPool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VramLruHeader {
+    unused_head: u32,
+    unused_tail: u32,
+    used_head: u32,
+    used_tail: u32,
+    free_head: u32,
+    next_fresh: u32,
+    active_count: u32,
+    pinned_count: u32,
+    in_eviction_count: u32,
+    quarantined_count: u32,
+    invalid: bool,
+}
+
+impl Default for VramLruHeader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VramLruHeader {
+    pub const fn new() -> Self {
+        Self {
+            unused_head: VRAM_LRU_NONE,
+            unused_tail: VRAM_LRU_NONE,
+            used_head: VRAM_LRU_NONE,
+            used_tail: VRAM_LRU_NONE,
+            free_head: VRAM_LRU_NONE,
+            next_fresh: 0,
+            active_count: 0,
+            pinned_count: 0,
+            in_eviction_count: 0,
+            quarantined_count: 0,
+            invalid: false,
+        }
+    }
+
+    /// O(1) in-place reset for a fresh GSP session (does not require sweeping the backing slice).
+    pub fn init_in_place(&mut self) {
+        self.unused_head = VRAM_LRU_NONE;
+        self.unused_tail = VRAM_LRU_NONE;
+        self.used_head = VRAM_LRU_NONE;
+        self.used_tail = VRAM_LRU_NONE;
+        self.free_head = VRAM_LRU_NONE;
+        self.next_fresh = 0;
+        self.active_count = 0;
+        self.pinned_count = 0;
+        self.in_eviction_count = 0;
+        self.quarantined_count = 0;
+        self.invalid = false;
+    }
+
+    pub const fn active_count(&self) -> u32 {
+        self.active_count
+    }
+
+    pub const fn pinned_count(&self) -> u32 {
+        self.pinned_count
+    }
+
+    pub const fn in_eviction_count(&self) -> u32 {
+        self.in_eviction_count
+    }
+
+    pub const fn quarantined_count(&self) -> u32 {
+        self.quarantined_count
+    }
+
+    pub const fn is_invalid(&self) -> bool {
+        self.invalid
+    }
+
+    /// Number of immediately evictable chunks (active minus pinned minus currently in-eviction).
+    pub const fn evictable_count(&self) -> u32 {
+        if self.invalid {
+            return 0;
+        }
+        self.active_count
+            .saturating_sub(self.pinned_count)
+            .saturating_sub(self.in_eviction_count)
+    }
+
+    /// True if no chunk is currently evictable, yet active chunks are transiently pinned or in-flight
+    /// (stock `uvm_pmm_gpu.c:1552-1559`: `NV_ERR_MORE_PROCESSING_REQUIRED`).
+    pub const fn has_transient_busy(&self) -> bool {
+        !self.invalid && (self.pinned_count > 0 || self.in_eviction_count > 0)
+    }
+
+    fn alloc_slot(&mut self, entries: &mut [VramLruEntry]) -> Option<u32> {
+        if self.free_head != VRAM_LRU_NONE {
+            let slot = self.free_head;
+            if (slot as usize) < entries.len() {
+                self.free_head = entries[slot as usize].next;
+                return Some(slot);
+            }
+            self.free_head = VRAM_LRU_NONE;
+        }
+        let cap = entries.len().min(u32::MAX as usize - 1) as u32;
+        if self.next_fresh < cap {
+            let slot = self.next_fresh;
+            self.next_fresh += 1;
+            return Some(slot);
+        }
+        None
+    }
+
+    fn free_slot(&mut self, entries: &mut [VramLruEntry], slot: u32) {
+        let idx = slot as usize;
+        if idx >= entries.len() {
+            return;
+        }
+        entries[idx] = VramLruEntry::EMPTY;
+        entries[idx].next = self.free_head;
+        self.free_head = slot;
+    }
+
+    fn list_link_tail(&mut self, entries: &mut [VramLruEntry], slot: u32, unused: bool) {
+        let (head, tail) = if unused {
+            (&mut self.unused_head, &mut self.unused_tail)
+        } else {
+            (&mut self.used_head, &mut self.used_tail)
+        };
+        let idx = slot as usize;
+        entries[idx].prev = *tail;
+        entries[idx].next = VRAM_LRU_NONE;
+        if *tail != VRAM_LRU_NONE {
+            entries[*tail as usize].next = slot;
+        } else {
+            *head = slot;
+        }
+        *tail = slot;
+    }
+
+    fn list_link_head(&mut self, entries: &mut [VramLruEntry], slot: u32, unused: bool) {
+        let (head, tail) = if unused {
+            (&mut self.unused_head, &mut self.unused_tail)
+        } else {
+            (&mut self.used_head, &mut self.used_tail)
+        };
+        let idx = slot as usize;
+        entries[idx].prev = VRAM_LRU_NONE;
+        entries[idx].next = *head;
+        if *head != VRAM_LRU_NONE {
+            entries[*head as usize].prev = slot;
+        } else {
+            *tail = slot;
+        }
+        *head = slot;
+    }
+
+    fn list_unlink(&mut self, entries: &mut [VramLruEntry], slot: u32, unused: bool) {
+        let (head, tail) = if unused {
+            (&mut self.unused_head, &mut self.unused_tail)
+        } else {
+            (&mut self.used_head, &mut self.used_tail)
+        };
+        let idx = slot as usize;
+        let prev = entries[idx].prev;
+        let next = entries[idx].next;
+        if prev != VRAM_LRU_NONE {
+            entries[prev as usize].next = next;
+        } else if *head == slot {
+            *head = next;
+        }
+        if next != VRAM_LRU_NONE {
+            entries[next as usize].prev = prev;
+        } else if *tail == slot {
+            *tail = prev;
+        }
+        entries[idx].prev = VRAM_LRU_NONE;
+        entries[idx].next = VRAM_LRU_NONE;
+    }
+
+    fn is_linked(&self, entries: &[VramLruEntry], slot: u32, unused: bool) -> bool {
+        let head = if unused {
+            self.unused_head
+        } else {
+            self.used_head
+        };
+        let idx = slot as usize;
+        entries[idx].prev != VRAM_LRU_NONE || entries[idx].next != VRAM_LRU_NONE || head == slot
+    }
+
+    /// Registers a newly attached in-use VRAM chunk for `(owner, block_start)`.
+    /// When `pinned == true`, the entry starts unlinked (protected while migration is in flight) until [`Self::unpin`].
+    pub fn register(
+        &mut self,
+        entries: &mut [VramLruEntry],
+        chunk: VramChunk,
+        owner: u64,
+        block_start: u64,
+        pinned: bool,
+    ) -> Option<u32> {
+        if self.invalid {
+            return None;
+        }
+        let slot = self.alloc_slot(entries)?;
+        let idx = slot as usize;
+        entries[idx] = VramLruEntry {
+            chunk,
+            owner,
+            block_start,
+            prev: VRAM_LRU_NONE,
+            next: VRAM_LRU_NONE,
+            pin_count: u16::from(pinned),
+            state: LRU_STATE_USED,
+            _pad: 0,
+        };
+        self.active_count = self.active_count.saturating_add(1);
+        if pinned {
+            self.pinned_count = self.pinned_count.saturating_add(1);
+        } else {
+            self.list_link_tail(entries, slot, false);
+        }
+        Some(slot)
+    }
+
+    /// Pins an active entry so it cannot be picked for eviction while its block is actively faulting/migrating.
+    pub fn pin(&mut self, entries: &mut [VramLruEntry], slot: u32, expected_slab_id: u32) -> bool {
+        let idx = slot as usize;
+        if self.invalid || idx >= entries.len() || slot >= self.next_fresh {
+            return false;
+        }
+        let st = entries[idx].state;
+        if (st != LRU_STATE_USED && st != LRU_STATE_UNUSED)
+            || entries[idx].chunk.slab_id != expected_slab_id
+        {
+            return false;
+        }
+        if entries[idx].pin_count == 0 {
+            let was_unused = st == LRU_STATE_UNUSED;
+            if self.is_linked(entries, slot, was_unused) {
+                self.list_unlink(entries, slot, was_unused);
+            }
+            self.pinned_count = self.pinned_count.saturating_add(1);
+        }
+        entries[idx].pin_count = entries[idx].pin_count.saturating_add(1);
+        true
+    }
+
+    /// Releases one pin on an active entry. When `pin_count` drops to `0`, links the entry at the MRU tail of the
+    /// `USED` list (or the `UNUSED` priority list when `mark_unused` is true, stock `uvm_pmm_gpu_mark_root_chunk_unused`).
+    pub fn unpin(
+        &mut self,
+        entries: &mut [VramLruEntry],
+        slot: u32,
+        expected_slab_id: u32,
+        mark_unused: bool,
+    ) -> bool {
+        let idx = slot as usize;
+        if idx >= entries.len() || slot >= self.next_fresh {
+            return false;
+        }
+        let st = entries[idx].state;
+        if (st != LRU_STATE_USED && st != LRU_STATE_UNUSED)
+            || entries[idx].chunk.slab_id != expected_slab_id
+            || entries[idx].pin_count == 0
+        {
+            return false;
+        }
+        entries[idx].pin_count -= 1;
+        if entries[idx].pin_count == 0 {
+            self.pinned_count = self.pinned_count.saturating_sub(1);
+            if !self.invalid {
+                entries[idx].state = if mark_unused {
+                    LRU_STATE_UNUSED
+                } else {
+                    LRU_STATE_USED
+                };
+                self.list_link_tail(entries, slot, mark_unused);
+            }
+        }
+        true
+    }
+
+    /// Promotes an active entry to MRU (`USED` list tail; stock `uvm_pmm_gpu_mark_root_chunk_used`,
+    /// `uvm_pmm_gpu.c:1452-1455`).
+    pub fn touch(
+        &mut self,
+        entries: &mut [VramLruEntry],
+        slot: u32,
+        expected_slab_id: u32,
+    ) -> bool {
+        let idx = slot as usize;
+        if self.invalid || idx >= entries.len() || slot >= self.next_fresh {
+            return false;
+        }
+        let st = entries[idx].state;
+        if (st != LRU_STATE_USED && st != LRU_STATE_UNUSED)
+            || entries[idx].chunk.slab_id != expected_slab_id
+        {
+            return false;
+        }
+        if entries[idx].pin_count > 0 {
+            entries[idx].state = LRU_STATE_USED;
+            return true;
+        }
+        let was_unused = st == LRU_STATE_UNUSED;
+        if self.is_linked(entries, slot, was_unused) {
+            self.list_unlink(entries, slot, was_unused);
+        }
+        entries[idx].state = LRU_STATE_USED;
+        self.list_link_tail(entries, slot, false);
+        true
+    }
+
+    /// Moves an active entry with no remaining `gpu_resident` pages onto the `UNUSED` priority list so eviction
+    /// reclaims idle VRAM chunks first with zero CE copy (`uvm_pmm_gpu_mark_root_chunk_unused`, `uvm_pmm_gpu.c:1457`).
+    pub fn mark_unused(
+        &mut self,
+        entries: &mut [VramLruEntry],
+        slot: u32,
+        expected_slab_id: u32,
+    ) -> bool {
+        let idx = slot as usize;
+        if self.invalid || idx >= entries.len() || slot >= self.next_fresh {
+            return false;
+        }
+        let st = entries[idx].state;
+        if (st != LRU_STATE_USED && st != LRU_STATE_UNUSED)
+            || entries[idx].chunk.slab_id != expected_slab_id
+        {
+            return false;
+        }
+        if entries[idx].pin_count > 0 {
+            entries[idx].state = LRU_STATE_UNUSED;
+            return true;
+        }
+        let was_unused = st == LRU_STATE_UNUSED;
+        if self.is_linked(entries, slot, was_unused) {
+            self.list_unlink(entries, slot, was_unused);
+        }
+        entries[idx].state = LRU_STATE_UNUSED;
+        self.list_link_tail(entries, slot, true);
+        true
+    }
+
+    /// Picks the coldest evictable chunk for `gpu_id` (checking `UNUSED` before `USED`, skipping `exclude`), unlinks
+    /// it, and transitions it to `InEviction` (stock `pick_root_chunk_to_evict` + `chunk_start_eviction`,
+    /// `uvm_pmm_gpu.c:1417-1537`). Returns `None` if `self.invalid` or no evictable entry matches.
+    pub fn pick_victim(
+        &mut self,
+        entries: &mut [VramLruEntry],
+        gpu_id: u32,
+        exclude: Option<(u64, u64)>,
+    ) -> Option<VramLruCandidate> {
+        if self.invalid {
+            return None;
+        }
+        for unused in [true, false] {
+            let mut cur = if unused {
+                self.unused_head
+            } else {
+                self.used_head
+            };
+            while cur != VRAM_LRU_NONE && (cur as usize) < entries.len() {
+                let e = entries[cur as usize];
+                let next = e.next;
+                if e.chunk.gpu_id == gpu_id && exclude != Some((e.owner, e.block_start)) {
+                    self.list_unlink(entries, cur, unused);
+                    entries[cur as usize].state = LRU_STATE_IN_EVICTION;
+                    self.in_eviction_count = self.in_eviction_count.saturating_add(1);
+                    return Some(VramLruCandidate {
+                        slot: cur,
+                        chunk: e.chunk,
+                        owner: e.owner,
+                        block_start: e.block_start,
+                        was_unused: unused,
+                    });
+                }
+                cur = next;
+            }
+        }
+        None
+    }
+
+    /// Completes a successful eviction after the victim block has detached its `vram_chunk`: frees the LRU slot.
+    pub fn finish_eviction_reclaimed(
+        &mut self,
+        entries: &mut [VramLruEntry],
+        slot: u32,
+        expected_slab_id: u32,
+    ) -> bool {
+        let idx = slot as usize;
+        if idx >= entries.len() || slot >= self.next_fresh {
+            return false;
+        }
+        if entries[idx].state != LRU_STATE_IN_EVICTION
+            || entries[idx].chunk.slab_id != expected_slab_id
+        {
+            return false;
+        }
+        self.in_eviction_count = self.in_eviction_count.saturating_sub(1);
+        self.active_count = self.active_count.saturating_sub(1);
+        self.free_slot(entries, slot);
+        true
+    }
+
+    /// Aborts an in-flight eviction (e.g. victim `BlockGuard::try_lock` contended or CPU alloc failed), returning the
+    /// entry to the evictable list (`move_to_tail = true` moves busy blocks behind colder candidates to prevent
+    /// livelock). If the pool became `invalid` concurrently, transitions the entry to `Quarantined`.
+    pub fn abort_eviction(
+        &mut self,
+        entries: &mut [VramLruEntry],
+        slot: u32,
+        expected_slab_id: u32,
+        move_to_tail: bool,
+    ) -> bool {
+        let idx = slot as usize;
+        if idx >= entries.len() || slot >= self.next_fresh {
+            return false;
+        }
+        if entries[idx].state != LRU_STATE_IN_EVICTION
+            || entries[idx].chunk.slab_id != expected_slab_id
+        {
+            return false;
+        }
+        self.in_eviction_count = self.in_eviction_count.saturating_sub(1);
+        if self.invalid {
+            entries[idx].state = LRU_STATE_QUARANTINED;
+            self.active_count = self.active_count.saturating_sub(1);
+            self.quarantined_count = self.quarantined_count.saturating_add(1);
+            return true;
+        }
+        entries[idx].state = LRU_STATE_USED;
+        if entries[idx].pin_count == 0 {
+            if move_to_tail {
+                self.list_link_tail(entries, slot, false);
+            } else {
+                self.list_link_head(entries, slot, false);
+            }
+        }
+        true
+    }
+
+    /// Removes a block's chunk from the LRU tracker on teardown, `UVM_MIGRATE(CPU)`, or quarantine.
+    /// Safely handles active (used/unused), pinned, and concurrently `InEviction` slots via `expected_slab_id`.
+    pub fn unregister(
+        &mut self,
+        entries: &mut [VramLruEntry],
+        slot: u32,
+        expected_slab_id: u32,
+        quarantine: bool,
+    ) -> bool {
+        let idx = slot as usize;
+        if idx >= entries.len() || slot >= self.next_fresh {
+            return false;
+        }
+        let st = entries[idx].state;
+        if st == LRU_STATE_FREE
+            || st == LRU_STATE_QUARANTINED
+            || entries[idx].chunk.slab_id != expected_slab_id
+        {
+            return false;
+        }
+        match st {
+            LRU_STATE_USED | LRU_STATE_UNUSED => {
+                let was_unused = st == LRU_STATE_UNUSED;
+                if entries[idx].pin_count > 0 {
+                    self.pinned_count = self.pinned_count.saturating_sub(1);
+                } else if self.is_linked(entries, slot, was_unused) {
+                    self.list_unlink(entries, slot, was_unused);
+                }
+                self.active_count = self.active_count.saturating_sub(1);
+            }
+            LRU_STATE_IN_EVICTION => {
+                self.in_eviction_count = self.in_eviction_count.saturating_sub(1);
+                self.active_count = self.active_count.saturating_sub(1);
+            }
+            _ => return false,
+        }
+        if quarantine || self.invalid {
+            self.quarantined_count = self.quarantined_count.saturating_add(1);
+        }
+        self.free_slot(entries, slot);
+        true
+    }
+
+    /// Permanently disables eviction when `UvmCh` becomes `Invalid` (invariant I4): clears both evictable lists so
+    /// [`Self::pick_victim`] always returns `None` and no chunk touched by a dead channel can ever be evicted or reused.
+    pub fn invalidate_all(&mut self) {
+        self.invalid = true;
+        self.unused_head = VRAM_LRU_NONE;
+        self.unused_tail = VRAM_LRU_NONE;
+        self.used_head = VRAM_LRU_NONE;
+        self.used_tail = VRAM_LRU_NONE;
+    }
+
+    /// Structural consistency check for unit and fuzz testing: verifies doubly-linked list symmetry, counts, and no
+    /// pinned/in-eviction/free entries appear on any evictable list.
+    pub fn check_invariants(&self, entries: &[VramLruEntry]) -> bool {
+        let mut active = 0u32;
+        let mut pinned = 0u32;
+        let mut in_evict = 0u32;
+        let limit = (self.next_fresh as usize).min(entries.len());
+        for e in &entries[..limit] {
+            match e.state {
+                LRU_STATE_USED | LRU_STATE_UNUSED => {
+                    active += 1;
+                    if e.pin_count > 0 {
+                        pinned += 1;
+                    }
+                }
+                LRU_STATE_IN_EVICTION => {
+                    active += 1;
+                    in_evict += 1;
+                }
+                LRU_STATE_FREE | LRU_STATE_QUARANTINED => {}
+                _ => return false,
+            }
+        }
+        if active != self.active_count
+            || pinned != self.pinned_count
+            || in_evict != self.in_eviction_count
+        {
+            return false;
+        }
+        if self.invalid {
+            return self.unused_head == VRAM_LRU_NONE
+                && self.unused_tail == VRAM_LRU_NONE
+                && self.used_head == VRAM_LRU_NONE
+                && self.used_tail == VRAM_LRU_NONE;
+        }
+        let mut linked_total = 0u32;
+        for (unused, head, tail) in [
+            (true, self.unused_head, self.unused_tail),
+            (false, self.used_head, self.used_tail),
+        ] {
+            let expected_state = if unused {
+                LRU_STATE_UNUSED
+            } else {
+                LRU_STATE_USED
+            };
+            if (head == VRAM_LRU_NONE) != (tail == VRAM_LRU_NONE) {
+                return false;
+            }
+            let mut prev = VRAM_LRU_NONE;
+            let mut cur = head;
+            let mut steps = 0usize;
+            while cur != VRAM_LRU_NONE {
+                if (cur as usize) >= limit || steps > limit {
+                    return false;
+                }
+                let e = entries[cur as usize];
+                if e.state != expected_state || e.pin_count != 0 || e.prev != prev {
+                    return false;
+                }
+                prev = cur;
+                cur = e.next;
+                linked_total += 1;
+                steps += 1;
+            }
+            if prev != tail {
+                return false;
+            }
+        }
+        linked_total == self.evictable_count()
+    }
+}
+
+/// Self-contained fixed-capacity [`VramLruHeader`] wrapper for offline unit and fuzz tests.
+#[derive(Clone, Debug)]
+pub struct VramLru<const CAP: usize> {
+    pub hdr: VramLruHeader,
+    pub entries: [VramLruEntry; CAP],
+}
+
+impl<const CAP: usize> Default for VramLru<CAP> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const CAP: usize> VramLru<CAP> {
+    pub const fn new() -> Self {
+        Self {
+            hdr: VramLruHeader::new(),
+            entries: [VramLruEntry::EMPTY; CAP],
+        }
+    }
+
+    pub fn register(
+        &mut self,
+        chunk: VramChunk,
+        owner: u64,
+        block_start: u64,
+        pinned: bool,
+    ) -> Option<u32> {
+        self.hdr
+            .register(&mut self.entries, chunk, owner, block_start, pinned)
+    }
+
+    pub fn pin(&mut self, slot: u32, expected_slab_id: u32) -> bool {
+        self.hdr.pin(&mut self.entries, slot, expected_slab_id)
+    }
+
+    pub fn unpin(&mut self, slot: u32, expected_slab_id: u32, mark_unused: bool) -> bool {
+        self.hdr
+            .unpin(&mut self.entries, slot, expected_slab_id, mark_unused)
+    }
+
+    pub fn touch(&mut self, slot: u32, expected_slab_id: u32) -> bool {
+        self.hdr.touch(&mut self.entries, slot, expected_slab_id)
+    }
+
+    pub fn mark_unused(&mut self, slot: u32, expected_slab_id: u32) -> bool {
+        self.hdr
+            .mark_unused(&mut self.entries, slot, expected_slab_id)
+    }
+
+    pub fn pick_victim(
+        &mut self,
+        gpu_id: u32,
+        exclude: Option<(u64, u64)>,
+    ) -> Option<VramLruCandidate> {
+        self.hdr.pick_victim(&mut self.entries, gpu_id, exclude)
+    }
+
+    pub fn finish_eviction_reclaimed(&mut self, slot: u32, expected_slab_id: u32) -> bool {
+        self.hdr
+            .finish_eviction_reclaimed(&mut self.entries, slot, expected_slab_id)
+    }
+
+    pub fn abort_eviction(&mut self, slot: u32, expected_slab_id: u32, move_to_tail: bool) -> bool {
+        self.hdr
+            .abort_eviction(&mut self.entries, slot, expected_slab_id, move_to_tail)
+    }
+
+    pub fn unregister(&mut self, slot: u32, expected_slab_id: u32, quarantine: bool) -> bool {
+        self.hdr
+            .unregister(&mut self.entries, slot, expected_slab_id, quarantine)
+    }
+
+    pub fn invalidate_all(&mut self) {
+        self.hdr.invalidate_all();
+    }
+
+    pub fn check_invariants(&self) -> bool {
+        self.hdr.check_invariants(&self.entries)
+    }
+}
+
+/// Inputs for [`plan_evict_block_to_cpu_into`] (managed plan S6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvictContext {
+    /// Whether `UvmCh` is `Ready` (not `Invalid`). When `false`, eviction MUST NOT proceed (invariant I4).
+    pub uvm_ch_valid: bool,
+    /// `true` when the evicted chunk will be recycled directly to a waiting target block; `false` to release to RM.
+    pub recycle: bool,
+    /// `true` when the victim block and the target block belong to DIFFERENT owners (or when returning to a shared
+    /// cross-owner pool): forces full 2 MiB CE `memset_8(0)` before reuse (zero cross-process VRAM leakage).
+    pub cross_owner: bool,
+}
+
+/// Plans S6 eviction of a cold VRAM victim block to CPU without mapping CPU (`uvm_va_block_evict_chunks`,
+/// `uvm_va_block.c:12982-13150`), strictly enforcing invariants I1–I4:
+/// 1. `RevokeGpuVid` (`ACK_GLOBALLY | SYSMEMBAR`, clears VID PTEs in all trees of the victim owner — I2).
+/// 2. `EnsureCpuChunk` (`account = false`, `zero_nowhere = false`, allocates CPU backing only if needed).
+/// 3. `CeCopyToCpuAndWait` (`LOCAL_FB -> COHERENT_SYSMEM` memcopy of `gpu_resident & live` + sysmembar wait — I3).
+/// 4. `UpdateResidencyCpu` (transitions evicted pages from VRAM to CPU).
+/// 5. `RecycleOrReleaseVramChunk` (detaches `vram_chunk`; sets `scrub_full_chunk = recycle && cross_owner`).
+///
+/// Invariant I1: `masks.cpu_unmap` and `masks.cpu_insert` are ALWAYS empty (VRAM pages are never CPU-mapped, so
+/// eviction never needs `mmap_lock` or `unmap_mapping_range`).
+/// Idle-chunk fast path: if the block retains `vram_chunk` with empty `gpu_resident`, skips CPU alloc and CE copy!
+pub fn plan_evict_block_to_cpu_into(
+    block: &Block,
+    live: &PageMask,
+    state: &BlockResidency,
+    ctx: &EvictContext,
+    masks: &mut PlanMasks,
+    plan: &mut MigrationPlan,
+) {
+    masks.clear_in_place();
+    if state.lost_on_session_stop {
+        plan.init_in_place(PlanOutcome::LostOnSessionStop);
+        return;
+    }
+    if !ctx.uvm_ch_valid {
+        plan.init_in_place(PlanOutcome::ChannelInvalid);
+        return;
+    }
+    let Some(chunk) = state.vram_chunk else {
+        plan.init_in_place(PlanOutcome::NoOp);
+        return;
+    };
+
+    let mut copy_count = 0u16;
+    for w in 0..8 {
+        let g = state.gpu_resident.words[w] & live.words[w];
+        let gv = state.gpu_mapped_vid.words[w];
+        masks.gpu_revoke.words[w] = gv;
+        masks.copy_pages.words[w] = g;
+        masks.residency_migrated.words[w] = g;
+        copy_count += g.count_ones() as u16;
+    }
+
+    plan.init_in_place(PlanOutcome::Planned);
+
+    // 1) RevokeGpuVid: clear VID PTEs in every victim tree + downgrade invalidate ACK_GLOBALLY|SYSMEMBAR + wait (I2).
+    if let Some(region) = masks.gpu_revoke.bounds() {
+        plan.push(PlanStep::RevokeGpuVid {
+            region,
+            ack_globally: true,
+            sysmembar: true,
+        });
+    }
+
+    // 2-4) EnsureCpuChunk -> CeCopyToCpuAndWait -> UpdateResidencyCpu (skipped on idle chunks with 0 VRAM pages).
+    if copy_count != 0 {
+        let order9 = if state.has_cpu_chunk {
+            state.cpu_chunk_order9
+        } else {
+            lazy_chunk_order(block, live) == 9
+        };
+        if !state.has_cpu_chunk {
+            plan.push(PlanStep::EnsureCpuChunk {
+                allocate: true,
+                zero_nowhere: false,
+                account: false,
+                order9,
+            });
+        }
+        plan.push(PlanStep::CeCopyToCpuAndWait {
+            copy_count,
+            coalesce_contiguous: order9,
+        });
+        plan.push(PlanStep::UpdateResidencyCpu {
+            fallback_from_pool_empty: false,
+        });
+    }
+
+    // 5) RecycleOrReleaseVramChunk: detach VRAM chunk; cross-owner reuse mandates full 2 MiB CE scrub (zero leakage).
+    plan.push(PlanStep::RecycleOrReleaseVramChunk {
+        chunk,
+        recycle: ctx.recycle,
+        scrub_full_chunk: ctx.recycle && ctx.cross_owner,
+    });
+}
+
+/// Convenience wrapper returning a [`MigrationPlan`] (<= 256 B) for S6 victim eviction.
+pub fn plan_evict_block_to_cpu(
+    block: &Block,
+    live: &PageMask,
+    state: &BlockResidency,
+    ctx: &EvictContext,
+    masks: &mut PlanMasks,
+) -> MigrationPlan {
+    let mut plan = MigrationPlan::empty(PlanOutcome::NoOp);
+    plan_evict_block_to_cpu_into(block, live, state, ctx, masks, &mut plan);
+    plan
+}
+
+/// Stock `uvm_perf_thrashing_threshold` default (`uvm_perf_thrashing.c:249`).
+pub const THRASHING_THRESHOLD_DEFAULT: u8 = 3;
+/// Stock `UVM_PERF_THRASHING_THRESHOLD_MAX` (`uvm_perf_thrashing.c:250`: 3-bit saturating counter).
+pub const THRASHING_THRESHOLD_MAX: u8 = 7;
+/// Stock `UVM_PERF_THRASHING_LAPSE_USEC_DEFAULT` in nanoseconds (`uvm_perf_thrashing.c:267`: 500 us).
+pub const THRASHING_LAPSE_NS_STOCK_DEFAULT: u64 = 500_000;
+/// S6 block-level lapse window in nanoseconds (50 ms, within stock's `[5 us, 500 ms]` range at `:270-271`, accommodating
+/// discrete-PCIe 2 MiB CE copy + sync round trips without false positives on non-thrashing sequential workloads).
+pub const THRASHING_LAPSE_NS_S6_DEFAULT: u64 = 50_000_000;
+/// Stock `UVM_PERF_THRASHING_EPOCH_DEFAULT * 500 us` (`uvm_perf_thrashing.c:290`: 1.0 s).
+pub const THRASHING_EPOCH_NS_DEFAULT: u64 = 1_000_000_000;
+/// Stock `UVM_PERF_THRASHING_PIN_DEFAULT * 500 us` (`uvm_perf_thrashing.c:304`: 150 ms).
+pub const THRASHING_PIN_NS_DEFAULT: u64 = 150_000_000;
+/// Stock `UVM_PERF_THRASHING_MAX_RESETS_DEFAULT` (`uvm_perf_thrashing.c:314`).
+pub const THRASHING_MAX_RESETS_DEFAULT: u8 = 4;
+
+/// Tunables for stock-faithful thrashing detection & mitigation (`uvm_perf_thrashing.c:244-343`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThrashingConfig {
+    pub enabled: bool,
+    /// Consecutive cross-processor fault/migration events within `lapse_ns` before mitigating (`1..=7`, default 3).
+    pub threshold: u8,
+    /// Maximum interval (ns) between two cross-processor events on a block to count as thrashing.
+    pub lapse_ns: u64,
+    /// Quiet period (ns) after last thrashing event before resetting block state (up to `max_resets`).
+    pub epoch_ns: u64,
+    /// Duration (ns) a thrashing block stays pinned before speculative unpin (`0` = pinned until explicit migrate/reset).
+    pub pin_ns: u64,
+    /// Maximum epoch resets per block (`uvm_perf_thrashing.c:314`, default 4).
+    pub max_resets: u8,
+}
+
+impl ThrashingConfig {
+    /// Exact stock microsecond defaults (`uvm_perf_thrashing.c:244-316`).
+    pub const STOCK_DEFAULT: Self = Self {
+        enabled: true,
+        threshold: THRASHING_THRESHOLD_DEFAULT,
+        lapse_ns: THRASHING_LAPSE_NS_STOCK_DEFAULT,
+        epoch_ns: THRASHING_EPOCH_NS_DEFAULT,
+        pin_ns: THRASHING_PIN_NS_DEFAULT,
+        max_resets: THRASHING_MAX_RESETS_DEFAULT,
+    };
+
+    /// Stage S6 (`uvm_managed=4`) defaults tuned for 2 MiB discrete-PCIe block migrations.
+    pub const S6_DEFAULT: Self = Self {
+        enabled: true,
+        threshold: THRASHING_THRESHOLD_DEFAULT,
+        lapse_ns: THRASHING_LAPSE_NS_S6_DEFAULT,
+        epoch_ns: THRASHING_EPOCH_NS_DEFAULT,
+        pin_ns: THRASHING_PIN_NS_DEFAULT,
+        max_resets: THRASHING_MAX_RESETS_DEFAULT,
+    };
+
+    /// Validates out-of-range tunables back to stock defaults (`INIT_THRASHING_PARAMETER_*`, `uvm_perf_thrashing.c:355`).
+    pub const fn validated(
+        enabled: bool,
+        threshold: u8,
+        lapse_ns: u64,
+        epoch_ns: u64,
+        pin_ns: u64,
+        max_resets: u8,
+    ) -> Self {
+        let threshold = if threshold >= 1 && threshold <= THRASHING_THRESHOLD_MAX {
+            threshold
+        } else {
+            THRASHING_THRESHOLD_DEFAULT
+        };
+        let lapse_ns = if lapse_ns >= 5_000 && lapse_ns <= 500_000_000 {
+            lapse_ns
+        } else {
+            THRASHING_LAPSE_NS_S6_DEFAULT
+        };
+        let epoch_ns = if epoch_ns > 0 {
+            epoch_ns
+        } else {
+            THRASHING_EPOCH_NS_DEFAULT
+        };
+        Self {
+            enabled,
+            threshold,
+            lapse_ns,
+            epoch_ns,
+            pin_ns,
+            max_resets,
+        }
+    }
+}
+
+/// Compact per-block thrashing detection and mitigation state (`block_thrashing_info_t`, `uvm_perf_thrashing.c:91-120`).
+///
+/// Lives inside `S5Block` (heap-allocated per range, never built on the kernel stack) and is protected exclusively by
+/// the block's mutex (`BlockGuard`). Tracks consecutive cross-processor faults within `lapse_ns`, pins the block on
+/// the common accessible residency (`ProcessorId::Cpu` on discrete PCIe) upon hitting `threshold`, returns
+/// `ThrashingHint::MapRemote` to remote processors (GPU -> remote SYS_COH PTE) and `ThrashingHint::Pin` to the pinned
+/// residency processor (CPU), and feeds `thrashing_pages` into [`prefetch_get_hint_va_block`] so stock prefetch never
+/// prefetches thrashing pages (`uvm_perf_prefetch.c:448-449`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockThrashingState {
+    pub last_event_ns: u64,
+    pub last_thrashing_ns: u64,
+    pub pin_deadline_ns: u64,
+    pub last_processor: Option<ProcessorId>,
+    pub pinned_residency: Option<ProcessorId>,
+    pub thrashing_processors: ProcessorMask,
+    pub consecutive_events: u8,
+    pub reset_count: u8,
+    pub pinned: bool,
+    pub thrashing_pages: PageMask,
+    pub pinned_pages: PageMask,
+}
+
+impl BlockThrashingState {
+    pub const fn empty() -> Self {
+        Self {
+            last_event_ns: 0,
+            last_thrashing_ns: 0,
+            pin_deadline_ns: 0,
+            last_processor: None,
+            pinned_residency: None,
+            thrashing_processors: ProcessorMask(0),
+            consecutive_events: 0,
+            reset_count: 0,
+            pinned: false,
+            thrashing_pages: PageMask::empty(),
+            pinned_pages: PageMask::empty(),
+        }
+    }
+
+    /// Zeroes all tracking fields in place without building a stack temporary.
+    pub fn init_in_place(&mut self) {
+        self.last_event_ns = 0;
+        self.last_thrashing_ns = 0;
+        self.pin_deadline_ns = 0;
+        self.last_processor = None;
+        self.pinned_residency = None;
+        self.thrashing_processors = ProcessorMask(0);
+        self.consecutive_events = 0;
+        self.reset_count = 0;
+        self.pinned = false;
+        self.thrashing_pages.clear_all_in_place();
+        self.pinned_pages.clear_all_in_place();
+    }
+
+    /// Clears thrashing history (called on explicit user `UVM_MIGRATE` or policy updates, matching stock
+    /// `thrashing_reset_pages_in_region`, `uvm_perf_thrashing.c:1303-1310`).
+    pub fn reset(&mut self) {
+        self.init_in_place();
+    }
+
+    pub const fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// Returns `Some(&self.thrashing_pages)` when any page in this block is thrashing (for
+    /// [`prefetch_get_hint_va_block`], matching `uvm_perf_thrashing_get_thrashing_pages`, `uvm_perf_thrashing.c:1854`).
+    pub fn thrashing_pages_opt(&self) -> Option<&PageMask> {
+        (!self.thrashing_pages.is_empty()).then_some(&self.thrashing_pages)
+    }
+
+    /// Chooses the common residency accessible by all thrashing processors on discrete PCIe
+    /// (`get_hint_for_migration_thrashing` / `thrashing_processors_common_locations`, `uvm_perf_thrashing.c:1516-1619`).
+    fn choose_pin_residency(
+        thrashing_processors: ProcessorMask,
+        requester: ProcessorId,
+        preferred_location: Option<ProcessorId>,
+    ) -> ProcessorId {
+        let all_can_access = |target: ProcessorId| -> bool {
+            let cpu_ok = !thrashing_processors.test(ProcessorId::Cpu)
+                || pcie_accessible_from(target, ProcessorId::Cpu);
+            if !cpu_ok {
+                return false;
+            }
+            // Any GPU bit set in bits 1..64 requires `pcie_accessible_from(target, Gpu(id))`.
+            let gpu_bits = thrashing_processors.0 >> 1;
+            if gpu_bits == 0 {
+                return true;
+            }
+            match target {
+                ProcessorId::Cpu => true,
+                ProcessorId::Gpu(id) => gpu_bits == (1u64 << id),
+            }
+        };
+        if let Some(pref) = preferred_location
+            && all_can_access(pref)
+        {
+            return pref;
+        }
+        // On discrete PCIe, CPU is the universal common location accessible from both CPU and every GPU.
+        if all_can_access(ProcessorId::Cpu) {
+            return ProcessorId::Cpu;
+        }
+        requester
+    }
+
+    /// Records a fault/migration event by `requester` on `pages` at monotonic timestamp `now_ns` and returns
+    /// `(hint, newly_detected)`.
+    ///
+    /// - Same-processor repeated faults do NOT advance `consecutive_events` (zero false positives on sequential
+    ///   GPU-only or CPU-only faults).
+    /// - Cross-processor faults within `cfg.lapse_ns` increment `consecutive_events` (saturating at 7).
+    /// - Reaching `cfg.threshold` pins the block on the common accessible residency (`Cpu` on discrete PCIe) and
+    ///   returns `ThrashingHint::MapRemote { residency: Cpu }` to remote requesters (GPU -> remote SYS PTE) or
+    ///   `ThrashingHint::Pin { residency: Cpu }` to local requesters (CPU).
+    /// - Explicit eviction (`UVM_MAKE_RESIDENT_CAUSE_EVICTION`) must NOT call this method (`uvm_perf_thrashing.c:1278`).
+    pub fn record_fault_and_get_hint(
+        &mut self,
+        cfg: &ThrashingConfig,
+        now_ns: u64,
+        requester: ProcessorId,
+        pages: &PageMask,
+        preferred_location: Option<ProcessorId>,
+    ) -> (ThrashingHint, bool) {
+        if !cfg.enabled || pages.is_empty() {
+            return (ThrashingHint::None, false);
+        }
+
+        // 1) Speculative unpin after pin_ns deadline (uvm_perf_thrashing.c:300-309, 1874-1910).
+        if self.pinned && cfg.pin_ns > 0 && now_ns >= self.pin_deadline_ns {
+            self.pinned = false;
+            self.pinned_residency = None;
+            self.pin_deadline_ns = 0;
+            self.pinned_pages.clear_all_in_place();
+        }
+
+        // 2) Epoch reset when block has been quiet for > epoch_ns and resets < max_resets (:1696-1724).
+        if !self.pinned
+            && self.last_thrashing_ns != 0
+            && now_ns.saturating_sub(self.last_thrashing_ns) > cfg.epoch_ns
+            && self.reset_count < cfg.max_resets
+        {
+            self.reset_count = self.reset_count.saturating_add(1);
+            self.last_event_ns = 0;
+            self.last_thrashing_ns = 0;
+            self.last_processor = None;
+            self.thrashing_processors = ProcessorMask(0);
+            self.consecutive_events = 0;
+            self.thrashing_pages.clear_all_in_place();
+        }
+
+        // 3) Already pinned: keep mitigating without re-counting newly_detected.
+        if self.pinned
+            && let Some(pin_res) = self.pinned_residency
+        {
+            self.last_event_ns = now_ns;
+            self.last_thrashing_ns = now_ns;
+            self.last_processor = Some(requester);
+            self.thrashing_processors = self.thrashing_processors.with(requester);
+            for w in 0..8 {
+                self.thrashing_pages.words[w] |= pages.words[w];
+                self.pinned_pages.words[w] |= pages.words[w];
+            }
+            let hint = if requester != pin_res && pcie_accessible_from(pin_res, requester) {
+                ThrashingHint::MapRemote { residency: pin_res }
+            } else {
+                ThrashingHint::Pin { residency: pin_res }
+            };
+            return (hint, false);
+        }
+
+        // 4) Track cross-processor transitions within `lapse_ns` (:1341-1399).
+        if self.last_event_ns != 0 {
+            let delta = now_ns.saturating_sub(self.last_event_ns);
+            if self.last_processor != Some(requester) {
+                if delta <= cfg.lapse_ns {
+                    self.consecutive_events = self
+                        .consecutive_events
+                        .saturating_add(1)
+                        .min(THRASHING_THRESHOLD_MAX);
+                    if let Some(prev) = self.last_processor {
+                        self.thrashing_processors = self.thrashing_processors.with(prev);
+                    }
+                    self.thrashing_processors = self.thrashing_processors.with(requester);
+                } else {
+                    self.consecutive_events = 0;
+                    self.thrashing_processors = ProcessorMask::default().with(requester);
+                    self.thrashing_pages.clear_all_in_place();
+                }
+            } else if delta > cfg.lapse_ns {
+                self.consecutive_events = 0;
+                self.thrashing_processors = ProcessorMask::default().with(requester);
+                self.thrashing_pages.clear_all_in_place();
+            }
+        } else {
+            self.consecutive_events = 0;
+            self.thrashing_processors = ProcessorMask::default().with(requester);
+        }
+
+        self.last_event_ns = now_ns;
+        self.last_processor = Some(requester);
+
+        // 5) Threshold reached -> engage pinning / remote mapping mitigation.
+        if self.consecutive_events >= cfg.threshold {
+            let pin_res = Self::choose_pin_residency(
+                self.thrashing_processors,
+                requester,
+                preferred_location,
+            );
+            self.pinned = true;
+            self.pinned_residency = Some(pin_res);
+            self.pin_deadline_ns = if cfg.pin_ns > 0 {
+                now_ns.saturating_add(cfg.pin_ns)
+            } else {
+                0
+            };
+            self.last_thrashing_ns = now_ns;
+            for w in 0..8 {
+                self.thrashing_pages.words[w] |= pages.words[w];
+                self.pinned_pages.words[w] |= pages.words[w];
+            }
+            let hint = if requester != pin_res && pcie_accessible_from(pin_res, requester) {
+                ThrashingHint::MapRemote { residency: pin_res }
+            } else {
+                ThrashingHint::Pin { residency: pin_res }
+            };
+            return (hint, true);
+        }
+
+        (ThrashingHint::None, false)
+    }
 }

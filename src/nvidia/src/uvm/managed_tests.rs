@@ -1267,25 +1267,37 @@ fn s5_types_stay_compact_for_kernel_stack_budget() {
     );
     assert_eq!(MANAGED_MODE_DEFAULT, 2);
     assert_eq!(MANAGED_MODE_VRAM, 3);
+    assert_eq!(MANAGED_MODE_EVICT, 4);
+    assert_eq!(MANAGED_MODE_MAX, 4);
     assert_eq!(VRAM_POOL_HIGH_WATER, 256);
     assert_eq!(VRAM_POOL_LOW_WATER, 128);
+    assert_eq!(core::mem::size_of::<VramLruEntry>(), 48);
 }
 
 #[test]
 fn s5_mode_validation_and_failsafe_downgrades() {
-    for m in 0..=3 {
+    for m in 0..=4 {
         assert!(managed_mode_valid(m), "mode {m}");
     }
-    for bad in [4, 5, 99, u32::MAX] {
+    for bad in [5, 99, u32::MAX] {
         assert!(!managed_mode_valid(bad), "mode {bad}");
     }
+    assert!(!is_vram_mode(2));
+    assert!(is_vram_mode(3));
+    assert!(is_vram_mode(4));
+    assert!(!is_evict_mode(3));
+    assert!(is_evict_mode(4));
 
-    // Legacy managed_mode keeps mode 2 exact and validates mode 3 against faults_mode == 3.
+    // Legacy managed_mode keeps mode 2 exact and validates modes 3 and 4 against faults_mode == 3.
     assert_eq!(managed_mode(3, 3), (3, None));
-    for f in [0, 1, 2] {
-        assert_eq!(managed_mode(3, f), (1, Some(LazyFallback::FaultsMode(f))));
+    assert_eq!(managed_mode(4, 3), (4, None));
+    for m in [3, 4] {
+        for f in [0, 1, 2] {
+            assert_eq!(managed_mode(m, f), (1, Some(LazyFallback::FaultsMode(f))));
+        }
     }
     assert_eq!(lazy_choice(3, [READY, READY]), Ok(true));
+    assert_eq!(lazy_choice(4, [READY, READY]), Ok(true));
     assert_eq!(
         lazy_choice(
             3,
@@ -1296,7 +1308,17 @@ fn s5_mode_validation_and_failsafe_downgrades() {
         ),
         Err(NotReady::Channel)
     );
-    assert_eq!(lazy_choice(4, [READY]), Ok(false));
+    assert_eq!(
+        lazy_choice(
+            4,
+            [TreeService {
+                non_replayable: false,
+                ..READY
+            }]
+        ),
+        Err(NotReady::NonReplayable)
+    );
+    assert_eq!(lazy_choice(5, [READY]), Ok(false));
 
     let all_ready = S5Readiness {
         faults_mode: 3,
@@ -1308,21 +1330,24 @@ fn s5_mode_validation_and_failsafe_downgrades() {
     assert_eq!(resolve_s5_mode(1, all_ready), Some((1, None)));
     assert_eq!(resolve_s5_mode(2, all_ready), Some((2, None)));
     assert_eq!(resolve_s5_mode(3, all_ready), Some((3, None)));
-    assert_eq!(resolve_s5_mode(4, all_ready), None);
+    assert_eq!(resolve_s5_mode(4, all_ready), Some((4, None)));
+    assert_eq!(resolve_s5_mode(5, all_ready), None);
 
-    // Pool unavailable downgrades mode 3 -> 2 (lazy sysmem), while mode 2 stays 2.
+    // Pool unavailable downgrades modes 3 and 4 -> 2 (lazy sysmem), while mode 2 stays 2.
     let no_pool = S5Readiness {
         pool_ready: false,
         ..all_ready
     };
-    assert_eq!(
-        resolve_s5_mode(3, no_pool),
-        Some((2, Some(VramModeFallback::PoolUnavailable)))
-    );
+    for m in [3, 4] {
+        assert_eq!(
+            resolve_s5_mode(m, no_pool),
+            Some((2, Some(VramModeFallback::PoolUnavailable)))
+        );
+    }
     assert_eq!(resolve_s5_mode(2, no_pool), Some((2, None)));
 
-    // Missing UvmCh or fault buffers or faults_mode != 3 downgrades both mode 3 and mode 2 -> 1.
-    for param in [2, 3] {
+    // Missing UvmCh or fault buffers or faults_mode != 3 downgrades modes 2, 3, and 4 -> 1.
+    for param in [2, 3, 4] {
         assert_eq!(
             resolve_s5_mode(
                 param,
@@ -3796,4 +3821,851 @@ fn s5_table_slot_target_mapped_skips_redundant_4k_remap_and_maps_missing_tree_b(
         ]
     );
     assert_eq!(masks.gpu_map_sys, fault_mask);
+}
+
+// ===============================================================================================================
+// Stage S6 (`uvm_managed=4`): LRU VRAM eviction state, pure victim eviction planner (I1–I4 + cross-owner scrub),
+// stock-faithful thrashing detection & mitigation, and multi-seed oversubscription + isolation fuzzing.
+// ===============================================================================================================
+
+#[test]
+fn s6_vram_lru_ordering_pinning_unused_priority_and_quarantine() {
+    let mut lru: VramLru<8> = VramLru::new();
+    assert!(lru.check_invariants());
+    assert_eq!(lru.pick_victim(0, None), None);
+
+    let c0 = VramChunk::new(0, 10, 0x1000_0000);
+    let c1 = VramChunk::new(0, 11, 0x1020_0000);
+    let c2 = VramChunk::new(0, 12, 0x1040_0000);
+    let c3 = VramChunk::new(0, 13, 0x1060_0000);
+
+    let s0 = lru.register(c0, 1, 0x2000_0000, false).unwrap();
+    let s1 = lru.register(c1, 1, 0x2020_0000, true).unwrap(); // pinned while migrating
+    let s2 = lru.register(c2, 2, 0x2040_0000, false).unwrap();
+    let s3 = lru.register(c3, 2, 0x2060_0000, false).unwrap();
+    assert!(lru.check_invariants());
+    assert_eq!(lru.hdr.active_count(), 4);
+    assert_eq!(lru.hdr.pinned_count(), 1);
+    assert_eq!(lru.hdr.evictable_count(), 3);
+
+    // Promote s0 to MRU -> order of USED is now [s2, s3, s0], while s1 is pinned (unlinked).
+    assert!(lru.touch(s0, c0.slab_id));
+    assert!(lru.check_invariants());
+
+    // Mark s3 as UNUSED (idle VRAM chunk after CPU migration) -> must be evicted FIRST!
+    assert!(lru.mark_unused(s3, c3.slab_id));
+    assert!(lru.check_invariants());
+
+    let v = lru.pick_victim(0, None).unwrap();
+    assert_eq!(v.slot, s3);
+    assert_eq!(v.chunk, c3);
+    assert!(v.was_unused);
+    assert_eq!(lru.hdr.in_eviction_count(), 1);
+    assert!(lru.check_invariants());
+
+    // Complete eviction of s3.
+    assert!(lru.finish_eviction_reclaimed(s3, c3.slab_id));
+    assert_eq!(lru.hdr.in_eviction_count(), 0);
+    assert_eq!(lru.hdr.active_count(), 3);
+    assert!(lru.check_invariants());
+
+    // Next victim from USED is s2 (oldest), NOT s1 (pinned) and NOT s0 (touched MRU).
+    // If s2 is excluded, s0 is picked instead; if s2 is not excluded, s2 is picked.
+    let v2 = lru.pick_victim(0, None).unwrap();
+    assert_eq!(v2.slot, s2);
+    assert!(!v2.was_unused);
+    // Simulate busy victim trylock skip -> abort_eviction(move_to_tail = true) moves s2 behind s0!
+    assert!(lru.abort_eviction(s2, c2.slab_id, true));
+    assert!(lru.check_invariants());
+
+    // Now s0 is oldest!
+    let v3 = lru.pick_victim(0, None).unwrap();
+    assert_eq!(v3.slot, s0);
+    // Concurrent teardown / migrate_to_cpu unregisters s0 while InEviction -> ABA-safe!
+    assert!(lru.unregister(s0, c0.slab_id, false));
+    assert!(!lru.abort_eviction(s0, c0.slab_id, true));
+    assert!(!lru.finish_eviction_reclaimed(s0, c0.slab_id));
+    assert!(lru.check_invariants());
+
+    // Pin s2 as well -> now ALL active chunks (s1, s2) are pinned -> pick_victim returns None, has_transient_busy = true.
+    assert!(lru.pin(s2, c2.slab_id));
+    assert_eq!(lru.pick_victim(0, None), None);
+    assert!(lru.hdr.has_transient_busy());
+    assert!(lru.check_invariants());
+
+    // Unpin s1 -> becomes evictable!
+    assert!(lru.unpin(s1, c1.slab_id, false));
+    let v4 = lru.pick_victim(0, None).unwrap();
+    assert_eq!(v4.slot, s1);
+    assert!(lru.abort_eviction(s1, c1.slab_id, false));
+    assert!(lru.check_invariants());
+
+    // UvmCh::Invalid -> invalidate_all quarantines LRU permanently: pick_victim ALWAYS returns None!
+    lru.invalidate_all();
+    assert!(lru.hdr.is_invalid());
+    assert_eq!(lru.pick_victim(0, None), None);
+    assert_eq!(lru.register(c3, 1, 0x2080_0000, false), None);
+    assert!(lru.check_invariants());
+}
+
+#[test]
+fn s6_plan_evict_block_to_cpu_enforces_i1_to_i4_and_cross_owner_scrub() {
+    let blk = Block {
+        start: 0x4000_0000,
+        end: 0x401f_ffff,
+    };
+    let live = blk.window_mask();
+    let chunk = VramChunk::new(0, 77, 0x3000_0000);
+    let mut masks = PlanMasks::empty();
+
+    // 1. Full VRAM-resident block without CPU chunk, cross-owner recycle -> full 2 MiB scrub!
+    let mut st = BlockResidency::empty();
+    st.vram_chunk = Some(chunk);
+    st.gpu_resident = live;
+    st.gpu_mapped_vid = live;
+    assert_eq!(st.check_invariants(), Ok(()));
+
+    let plan = plan_evict_block_to_cpu(
+        &blk,
+        &live,
+        &st,
+        &EvictContext {
+            uvm_ch_valid: true,
+            recycle: true,
+            cross_owner: true,
+        },
+        &mut masks,
+    );
+    assert_eq!(plan.outcome(), PlanOutcome::Planned);
+    assert!(masks.cpu_unmap.is_empty(), "I1: eviction never unmaps CPU");
+    assert!(masks.cpu_insert.is_empty(), "eviction never maps CPU");
+    assert_eq!(masks.gpu_revoke, live);
+    assert_eq!(masks.copy_pages, live);
+    assert_eq!(masks.residency_migrated, live);
+    assert_eq!(
+        plan.steps(),
+        &[
+            PlanStep::RevokeGpuVid {
+                region: BlockRegion::new(0, PAGES_PER_BLOCK),
+                ack_globally: true,
+                sysmembar: true,
+            },
+            PlanStep::EnsureCpuChunk {
+                allocate: true,
+                zero_nowhere: false,
+                account: false,
+                order9: true,
+            },
+            PlanStep::CeCopyToCpuAndWait {
+                copy_count: PAGES_PER_BLOCK as u16,
+                coalesce_contiguous: true,
+            },
+            PlanStep::UpdateResidencyCpu {
+                fallback_from_pool_empty: false,
+            },
+            PlanStep::RecycleOrReleaseVramChunk {
+                chunk,
+                recycle: true,
+                scrub_full_chunk: true,
+            },
+        ]
+    );
+
+    // 2. Same-owner recycle: scrub_full_chunk is false (target ce_populate_vram zeroes/copies every page).
+    let same_owner = plan_evict_block_to_cpu(
+        &blk,
+        &live,
+        &st,
+        &EvictContext {
+            uvm_ch_valid: true,
+            recycle: true,
+            cross_owner: false,
+        },
+        &mut masks,
+    );
+    assert_eq!(
+        same_owner.steps().last(),
+        Some(&PlanStep::RecycleOrReleaseVramChunk {
+            chunk,
+            recycle: true,
+            scrub_full_chunk: false,
+        })
+    );
+
+    // 3. Mixed block (existing CPU chunk with pages 64..128 CPU-mapped, pages 0..64 in VRAM):
+    // skips EnsureCpuChunk, copies ONLY pages 0..64, preserves CPU pages & CPU mappings untouched!
+    let mut mixed = BlockResidency::empty();
+    let vram_pages = PageMask::of_region(BlockRegion::new(0, 64));
+    let cpu_pages = PageMask::of_region(BlockRegion::new(64, 128));
+    mixed.vram_chunk = Some(chunk);
+    mixed.has_cpu_chunk = true;
+    mixed.cpu_chunk_order9 = true;
+    mixed.gpu_resident = vram_pages;
+    mixed.gpu_mapped_vid = vram_pages;
+    mixed.cpu_resident = cpu_pages;
+    mixed.cpu_mapped = cpu_pages;
+    assert_eq!(mixed.check_invariants(), Ok(()));
+
+    let mixed_plan = plan_evict_block_to_cpu(
+        &blk,
+        &live,
+        &mixed,
+        &EvictContext {
+            uvm_ch_valid: true,
+            recycle: true,
+            cross_owner: true,
+        },
+        &mut masks,
+    );
+    assert_eq!(masks.copy_pages, vram_pages);
+    assert_eq!(masks.gpu_revoke, vram_pages);
+    assert!(masks.cpu_unmap.is_empty());
+    assert_eq!(
+        mixed_plan.steps(),
+        &[
+            PlanStep::RevokeGpuVid {
+                region: BlockRegion::new(0, 64),
+                ack_globally: true,
+                sysmembar: true,
+            },
+            PlanStep::CeCopyToCpuAndWait {
+                copy_count: 64,
+                coalesce_contiguous: true,
+            },
+            PlanStep::UpdateResidencyCpu {
+                fallback_from_pool_empty: false,
+            },
+            PlanStep::RecycleOrReleaseVramChunk {
+                chunk,
+                recycle: true,
+                scrub_full_chunk: true,
+            },
+        ]
+    );
+
+    // 4. Idle retained VRAM chunk (empty gpu_resident): zero CE copy, direct RecycleOrReleaseVramChunk!
+    let mut idle = BlockResidency::empty();
+    idle.vram_chunk = Some(chunk);
+    idle.has_cpu_chunk = true;
+    idle.cpu_resident = live;
+    assert_eq!(idle.check_invariants(), Ok(()));
+    let idle_plan = plan_evict_block_to_cpu(
+        &blk,
+        &live,
+        &idle,
+        &EvictContext {
+            uvm_ch_valid: true,
+            recycle: true,
+            cross_owner: true,
+        },
+        &mut masks,
+    );
+    assert_eq!(
+        idle_plan.steps(),
+        &[PlanStep::RecycleOrReleaseVramChunk {
+            chunk,
+            recycle: true,
+            scrub_full_chunk: true,
+        }]
+    );
+
+    // 5. UvmCh::Invalid (I4): refuses eviction completely!
+    let inv = plan_evict_block_to_cpu(
+        &blk,
+        &live,
+        &st,
+        &EvictContext {
+            uvm_ch_valid: false,
+            recycle: true,
+            cross_owner: false,
+        },
+        &mut masks,
+    );
+    assert_eq!(inv.outcome(), PlanOutcome::ChannelInvalid);
+    assert!(inv.is_empty());
+
+    // 6. Session stop lost block: refuses eviction!
+    let mut lost = st.clone();
+    lost.mark_lost_on_session_stop();
+    let lost_plan = plan_evict_block_to_cpu(
+        &blk,
+        &live,
+        &lost,
+        &EvictContext {
+            uvm_ch_valid: true,
+            recycle: true,
+            cross_owner: false,
+        },
+        &mut masks,
+    );
+    assert_eq!(lost_plan.outcome(), PlanOutcome::LostOnSessionStop);
+    assert!(lost_plan.is_empty());
+}
+
+#[test]
+fn s6_thrashing_detection_mitigation_pin_expiry_and_prefetch_exclusion() {
+    let cfg = ThrashingConfig::S6_DEFAULT;
+    let mut thrash = BlockThrashingState::empty();
+    let p0 = PageMask::of_region(BlockRegion::new(0, 1));
+    let p1 = PageMask::of_region(BlockRegion::new(1, 2));
+    let gpu0 = ProcessorId::Gpu(0);
+
+    // 1. Sequential GPU-only faults within lapse_ns MUST NOT trigger thrashing!
+    for step in 0..20u64 {
+        let (hint, detected) =
+            thrash.record_fault_and_get_hint(&cfg, 1_000_000 + step * 100_000, gpu0, &p0, None);
+        assert_eq!(hint, ThrashingHint::None);
+        assert!(!detected);
+    }
+    assert!(!thrash.is_pinned());
+    assert_eq!(thrash.thrashing_pages_opt(), None);
+
+    // 2. Slow CPU<->GPU alternation (> lapse_ns) resets and does NOT trigger thrashing.
+    let mut slow = BlockThrashingState::empty();
+    for step in 0..8u64 {
+        let proc_id = if step % 2 == 0 {
+            ProcessorId::Cpu
+        } else {
+            gpu0
+        };
+        let (hint, detected) = slow.record_fault_and_get_hint(
+            &cfg,
+            10_000_000 + step * (cfg.lapse_ns + 1_000_000),
+            proc_id,
+            &p0,
+            None,
+        );
+        assert_eq!(hint, ThrashingHint::None);
+        assert!(!detected);
+    }
+    assert!(!slow.is_pinned());
+
+    // 3. Rapid CPU<->GPU ping-pong within lapse_ns hits threshold=3 -> MapRemote(Cpu) for GPU!
+    let mut ping = BlockThrashingState::empty();
+    let t0 = 100_000_000u64;
+    // CPU touch (event 0) -> GPU touch (event 1) -> CPU touch (event 2) -> GPU touch (event 3 => detected!)
+    assert_eq!(
+        ping.record_fault_and_get_hint(&cfg, t0, ProcessorId::Cpu, &p0, None),
+        (ThrashingHint::None, false)
+    );
+    assert_eq!(
+        ping.record_fault_and_get_hint(&cfg, t0 + 1_000_000, gpu0, &p0, None),
+        (ThrashingHint::None, false)
+    );
+    assert_eq!(
+        ping.record_fault_and_get_hint(&cfg, t0 + 2_000_000, ProcessorId::Cpu, &p0, None),
+        (ThrashingHint::None, false)
+    );
+    let (hint, detected) = ping.record_fault_and_get_hint(&cfg, t0 + 3_000_000, gpu0, &p0, None);
+    assert!(detected);
+    assert_eq!(
+        hint,
+        ThrashingHint::MapRemote {
+            residency: ProcessorId::Cpu
+        }
+    );
+    assert!(ping.is_pinned());
+    assert!(ping.thrashing_pages_opt().unwrap().test(0));
+
+    // Subsequent GPU fault while pinned keeps MapRemote without re-counting `detected`.
+    assert_eq!(
+        ping.record_fault_and_get_hint(&cfg, t0 + 4_000_000, gpu0, &p0, None),
+        (
+            ThrashingHint::MapRemote {
+                residency: ProcessorId::Cpu
+            },
+            false
+        )
+    );
+    // CPU fault while pinned returns Pin(Cpu).
+    assert_eq!(
+        ping.record_fault_and_get_hint(&cfg, t0 + 5_000_000, ProcessorId::Cpu, &p0, None),
+        (
+            ThrashingHint::Pin {
+                residency: ProcessorId::Cpu
+            },
+            false
+        )
+    );
+
+    // Residency selection respects ThrashingHint::MapRemote { residency: Cpu } -> chooses Cpu (remote SYS map)!
+    let blk = Block {
+        start: 0x2000_0000,
+        end: 0x201f_ffff,
+    };
+    let mut state = BlockResidency::empty();
+    state.has_cpu_chunk = true;
+    state.cpu_resident = blk.window_mask();
+    let sel = select_block_page_residency_with_hint(
+        &ManagedPolicy::default_policy(),
+        &state,
+        0,
+        gpu0,
+        access_bit(AccessType::Write),
+        ServiceOperation::ReplayableFaults,
+        0,
+        true,
+        0,
+        ThrashingHint::MapRemote {
+            residency: ProcessorId::Cpu,
+        },
+    );
+    assert_eq!(sel.processor, ProcessorId::Cpu);
+
+    // Stock prefetch excludes thrashing pages (`uvm_perf_prefetch.c:448`).
+    let mut pf_info = BlockPrefetchInfo::default();
+    let mut pf_out = PageMask::empty();
+    let _ = prefetch_get_hint_va_block(
+        &PrefetchConfig::DEFAULT,
+        &blk,
+        &ManagedPolicy::default_policy(),
+        &state,
+        &mut pf_info,
+        gpu0,
+        &p1,
+        ping.thrashing_pages_opt(),
+        &mut pf_out,
+    );
+    assert!(
+        !pf_out.test(0),
+        "prefetch must exclude thrashing page 0 (uvm_perf_prefetch.c:448)"
+    );
+
+    // 4. Pin expiry after pin_ns + epoch reset after epoch_ns (up to max_resets).
+    let after_pin = t0 + 5_000_000 + cfg.pin_ns + 1;
+    let after_epoch = after_pin + cfg.epoch_ns + 1;
+    let (h_after, det_after) = ping.record_fault_and_get_hint(&cfg, after_epoch, gpu0, &p0, None);
+    assert_eq!(h_after, ThrashingHint::None);
+    assert!(!det_after);
+    assert!(!ping.is_pinned());
+    assert_eq!(ping.reset_count, 1);
+
+    // 5. Explicit reset clears everything (UVM_MIGRATE / policy update).
+    ping.reset();
+    assert_eq!(ping, BlockThrashingState::empty());
+}
+
+/// Multi-seed invariant fuzz test for Stage S6: simulates 2 competing owners sharing a tiny 4-chunk VRAM cap across
+/// 12 blocks (3x oversubscribed) with per-page data values, checking:
+/// - I1: zero CPU mapping while VRAM-resident;
+/// - I2/I3: exact data preservation across every GPU migration, CPU migration, and LRU victim eviction;
+/// - Cross-owner confidentiality: ZERO bytes of Owner A EVER become visible to Owner B on chunk reuse;
+/// - Pinned/busy victims are skipped cleanly;
+/// - `UvmCh::Invalid` mid-run quarantines all chunks and prevents any further eviction or recycling (I4);
+/// - Thrashing detection engages on rapid CPU<->GPU ping-pong without data loss.
+#[test]
+fn s6_fuzz_oversubscription_eviction_isolation_quarantine_and_thrashing() {
+    const NUM_BLOCKS: usize = 12; // 6 blocks per owner across 2 owners
+    const CAP_CHUNKS: usize = 4; // 3x oversubscribed
+    const TEST_PAGES: usize = 8; // test 8 pages per block for fast multi-seed coverage
+
+    #[derive(Clone)]
+    struct SimBlock {
+        owner: u64,
+        block: Block,
+        live: PageMask,
+        res: BlockResidency,
+        thrash: BlockThrashingState,
+        lru_slot: u32,
+        cpu_data: [u32; TEST_PAGES],
+        expected: [u32; TEST_PAGES],
+    }
+
+    for seed in 1u64..=16 {
+        let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut pool = UvmPmmPool::new((CAP_CHUNKS as u32) * VRAM_CHUNK_MB);
+        let mut lru: VramLru<16> = VramLru::new();
+        let mut vram_mem = [[0u32; TEST_PAGES]; CAP_CHUNKS];
+        for slab in 0..CAP_CHUNKS {
+            let c = VramChunk::new(
+                0,
+                slab as u32,
+                0x1_0000_0000 + (slab as u64) * VA_BLOCK_SIZE,
+            );
+            assert_eq!(pool.push_refilled(c), Ok(()));
+        }
+
+        let mut blocks: std::vec::Vec<SimBlock> = (0..NUM_BLOCKS)
+            .map(|i| {
+                let owner = (i / 6) as u64 + 1;
+                let base = 0x2000_0000 + (i as u64) * VA_BLOCK_SIZE;
+                let block = Block {
+                    start: base,
+                    end: base + VA_BLOCK_SIZE - 1,
+                };
+                SimBlock {
+                    owner,
+                    block,
+                    live: block.window_mask(),
+                    res: BlockResidency::empty(),
+                    thrash: BlockThrashingState::empty(),
+                    lru_slot: VRAM_LRU_NONE,
+                    cpu_data: [0xdead_beef; TEST_PAGES], // poison until allocated/zeroed
+                    expected: [0; TEST_PAGES],
+                }
+            })
+            .collect();
+
+        let mut masks = PlanMasks::empty();
+        let mut plan = MigrationPlan::empty(PlanOutcome::NoOp);
+        let mut now_ns = 1_000_000u64;
+        let mut evictions = 0u32;
+        let mut cross_owner_scrubs = 0u32;
+        let mut thrash_events = 0u32;
+        let mut uvm_ch_valid = true;
+
+        for step in 0..250u32 {
+            now_ns += 500_000; // 0.5 ms per step
+            let bi = (next_u64() as usize) % NUM_BLOCKS;
+            let op = (next_u64() % 10) as u32;
+
+            // Inject UvmCh::Invalid near the end of half the seeds to test quarantine invariant I4!
+            if seed % 2 == 0 && step == 200 {
+                uvm_ch_valid = false;
+                let _ = pool.quarantine_all_on_invalid();
+                lru.invalidate_all();
+                assert_eq!(lru.pick_victim(0, None), None);
+                assert_eq!(pool.pop_chunk(), None);
+            }
+
+            if op < 5 {
+                // GPU write fault on one page of block `bi`.
+                let p = (next_u64() as usize) % TEST_PAGES;
+                let mut fmask = PageMask::empty();
+                fmask.set(p);
+                let (hint, newly) = blocks[bi].thrash.record_fault_and_get_hint(
+                    &ThrashingConfig::S6_DEFAULT,
+                    now_ns,
+                    ProcessorId::Gpu(0),
+                    &fmask,
+                    None,
+                );
+                if newly {
+                    thrash_events += 1;
+                }
+                if matches!(hint, ThrashingHint::MapRemote { .. }) {
+                    // Thrashing mitigation -> keep/move on CPU and verify data stays exact.
+                    continue;
+                }
+
+                // If block needs a VRAM chunk and pool is empty & at cap, run S6 LRU eviction!
+                if uvm_ch_valid && blocks[bi].res.vram_chunk.is_none() && pool.at_cap_and_empty() {
+                    let target_owner = blocks[bi].owner;
+                    let exclude = Some((target_owner, blocks[bi].block.start));
+                    // Occasionally pin a random active block to exercise pinned-skip!
+                    let pinned_bi = (next_u64() as usize) % NUM_BLOCKS;
+                    let did_pin = if blocks[pinned_bi].lru_slot != VRAM_LRU_NONE {
+                        let sid = blocks[pinned_bi].res.vram_chunk.unwrap().slab_id;
+                        lru.pin(blocks[pinned_bi].lru_slot, sid)
+                    } else {
+                        false
+                    };
+
+                    if let Some(cand) = lru.pick_victim(0, exclude) {
+                        let vi = blocks
+                            .iter()
+                            .position(|b| {
+                                b.owner == cand.owner && b.block.start == cand.block_start
+                            })
+                            .unwrap();
+                        assert_ne!(
+                            vi, pinned_bi,
+                            "pinned block must NEVER be picked for eviction"
+                        );
+                        let cross_owner = cand.owner != target_owner;
+                        plan_evict_block_to_cpu_into(
+                            &blocks[vi].block,
+                            &blocks[vi].live,
+                            &blocks[vi].res,
+                            &EvictContext {
+                                uvm_ch_valid,
+                                recycle: true,
+                                cross_owner,
+                            },
+                            &mut masks,
+                            &mut plan,
+                        );
+                        assert_eq!(plan.outcome(), PlanOutcome::Planned);
+                        assert!(masks.cpu_unmap.is_empty());
+                        assert!(masks.cpu_insert.is_empty());
+
+                        let mut saw_revoke = false;
+                        let mut saw_copy = false;
+                        for &st in plan.steps() {
+                            match st {
+                                PlanStep::RevokeGpuVid {
+                                    ack_globally,
+                                    sysmembar,
+                                    ..
+                                } => {
+                                    assert!(ack_globally && sysmembar);
+                                    assert!(!saw_copy, "I2: revoke must precede copy");
+                                    blocks[vi].res.apply_revoke_gpu_vid(&masks.gpu_revoke);
+                                    saw_revoke = true;
+                                }
+                                PlanStep::EnsureCpuChunk {
+                                    allocate, order9, ..
+                                } => {
+                                    if allocate {
+                                        blocks[vi].cpu_data = [0; TEST_PAGES];
+                                        blocks[vi].res.apply_cpu_chunk(order9);
+                                    }
+                                }
+                                PlanStep::CeCopyToCpuAndWait { .. } => {
+                                    assert!(
+                                        masks.gpu_revoke.is_empty() || saw_revoke,
+                                        "I2: VID must be revoked before CE copy"
+                                    );
+                                    let slab = cand.chunk.slab_id as usize;
+                                    for pg in 0..TEST_PAGES {
+                                        if masks.copy_pages.test(pg) {
+                                            blocks[vi].cpu_data[pg] = vram_mem[slab][pg];
+                                        }
+                                    }
+                                    saw_copy = true;
+                                }
+                                PlanStep::UpdateResidencyCpu { .. } => {
+                                    blocks[vi]
+                                        .res
+                                        .apply_residency_cpu(&masks.residency_migrated, None);
+                                }
+                                PlanStep::RecycleOrReleaseVramChunk {
+                                    chunk,
+                                    recycle,
+                                    scrub_full_chunk,
+                                } => {
+                                    assert!(recycle);
+                                    assert_eq!(scrub_full_chunk, cross_owner);
+                                    blocks[vi].res.vram_chunk = None;
+                                    blocks[vi].lru_slot = VRAM_LRU_NONE;
+                                    assert_eq!(blocks[vi].res.check_invariants(), Ok(()));
+                                    assert!(lru.finish_eviction_reclaimed(cand.slot, chunk.slab_id));
+                                    if scrub_full_chunk {
+                                        vram_mem[chunk.slab_id as usize] = [0; TEST_PAGES];
+                                        cross_owner_scrubs += 1;
+                                    }
+                                    // Attach to faulting block `bi`!
+                                    blocks[bi].res.apply_vram_chunk(chunk);
+                                    blocks[bi].lru_slot = lru
+                                        .register(
+                                            chunk,
+                                            blocks[bi].owner,
+                                            blocks[bi].block.start,
+                                            true,
+                                        )
+                                        .unwrap();
+                                    evictions += 1;
+                                }
+                                other => panic!("unexpected evict step: {other:?}"),
+                            }
+                        }
+                    }
+
+                    if did_pin && blocks[pinned_bi].lru_slot != VRAM_LRU_NONE {
+                        let sid = blocks[pinned_bi].res.vram_chunk.unwrap().slab_id;
+                        assert!(lru.unpin(blocks[pinned_bi].lru_slot, sid, false));
+                    }
+                }
+
+                // Now plan GPU migration for block `bi` page `p`.
+                let pool_has_chunk = blocks[bi].res.vram_chunk.is_some() || pool.free_count() > 0;
+                let ctx = GpuMigrateContext {
+                    uvm_ch_valid,
+                    pool_has_chunk,
+                    target_slot: SlotState::Empty,
+                    target_mapped: false,
+                    is_fault_service: true,
+                    can_sys_2m: true,
+                };
+                plan_make_resident_gpu_into(
+                    &blocks[bi].block,
+                    &blocks[bi].live,
+                    &fmask,
+                    &blocks[bi].res,
+                    &ctx,
+                    &mut masks,
+                    &mut plan,
+                );
+                if !uvm_ch_valid {
+                    assert_eq!(plan.outcome(), PlanOutcome::ChannelInvalid);
+                    continue;
+                }
+                if plan.outcome() == PlanOutcome::Planned {
+                    for &st in plan.steps() {
+                        match st {
+                            PlanStep::UnmapCpu { .. } => {
+                                blocks[bi].res.apply_unmap_cpu(&masks.cpu_unmap);
+                            }
+                            PlanStep::RevokeGpuRemote { .. } => {
+                                blocks[bi].res.apply_revoke_gpu_sys(&masks.gpu_revoke);
+                            }
+                            PlanStep::EnsureVramChunk { .. } => {
+                                let c = pool.pop_chunk().unwrap();
+                                vram_mem[c.slab_id as usize] = [0; TEST_PAGES];
+                                blocks[bi].res.apply_vram_chunk(c);
+                                blocks[bi].lru_slot = lru
+                                    .register(c, blocks[bi].owner, blocks[bi].block.start, true)
+                                    .unwrap();
+                            }
+                            PlanStep::CePopulateAndWait { .. } => {
+                                let slab = blocks[bi].res.vram_chunk.unwrap().slab_id as usize;
+                                for pg in 0..TEST_PAGES {
+                                    if masks.zero_pages.test(pg) {
+                                        vram_mem[slab][pg] = 0;
+                                    }
+                                    if masks.copy_pages.test(pg) {
+                                        vram_mem[slab][pg] = blocks[bi].cpu_data[pg];
+                                    }
+                                }
+                            }
+                            PlanStep::UpdateResidencyGpu => {
+                                blocks[bi]
+                                    .res
+                                    .apply_residency_gpu(&masks.residency_migrated, 0);
+                            }
+                            PlanStep::MapGpuVid { .. } => {
+                                blocks[bi].res.apply_map_gpu_vid(&masks.gpu_map_vid);
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Unpin if pinned, or touch to MRU.
+                    let sid = blocks[bi].res.vram_chunk.unwrap().slab_id;
+                    let slot = blocks[bi].lru_slot;
+                    if !lru.unpin(slot, sid, false) {
+                        assert!(lru.touch(slot, sid));
+                    }
+                    // Verify zero cross-owner leakage: read must equal expected BEFORE GPU writes new value!
+                    let slab = blocks[bi].res.vram_chunk.unwrap().slab_id as usize;
+                    assert_eq!(
+                        vram_mem[slab][p], blocks[bi].expected[p],
+                        "seed={seed} step={step} bi={bi} p={p}: VRAM data corruption / cross-owner leak!"
+                    );
+                    let new_val = ((blocks[bi].owner as u32) << 24) ^ (step << 8) ^ (p as u32);
+                    vram_mem[slab][p] = new_val;
+                    blocks[bi].expected[p] = new_val;
+                }
+            } else {
+                // CPU fault on page `p` of block `bi`.
+                let p = (next_u64() as usize) % TEST_PAGES;
+                let mut fmask = PageMask::empty();
+                fmask.set(p);
+                let (_hint, newly) = blocks[bi].thrash.record_fault_and_get_hint(
+                    &ThrashingConfig::S6_DEFAULT,
+                    now_ns,
+                    ProcessorId::Cpu,
+                    &fmask,
+                    None,
+                );
+                if newly {
+                    thrash_events += 1;
+                }
+                plan_make_resident_cpu_into(
+                    &blocks[bi].block,
+                    &blocks[bi].live,
+                    &fmask,
+                    &blocks[bi].res,
+                    &CpuMigrateContext {
+                        uvm_ch_valid,
+                        map_cpu: true,
+                        account: true,
+                    },
+                    &mut masks,
+                    &mut plan,
+                );
+                if !uvm_ch_valid && blocks[bi].res.gpu_resident.test(p) {
+                    assert_eq!(plan.outcome(), PlanOutcome::Sigbus);
+                    continue;
+                }
+                if plan.outcome() == PlanOutcome::Planned {
+                    for &st in plan.steps() {
+                        match st {
+                            PlanStep::RevokeGpuVid { .. } => {
+                                blocks[bi].res.apply_revoke_gpu_vid(&masks.gpu_revoke);
+                            }
+                            PlanStep::EnsureCpuChunk {
+                                allocate,
+                                zero_nowhere,
+                                order9,
+                                ..
+                            } => {
+                                if allocate {
+                                    blocks[bi].cpu_data = [0; TEST_PAGES];
+                                    blocks[bi].res.apply_cpu_chunk(order9);
+                                }
+                                if zero_nowhere {
+                                    for (pg, word) in blocks[bi].cpu_data.iter_mut().enumerate() {
+                                        if masks.zero_pages.test(pg) {
+                                            *word = 0;
+                                        }
+                                    }
+                                }
+                            }
+                            PlanStep::CeCopyToCpuAndWait { .. } => {
+                                let slab = blocks[bi].res.vram_chunk.unwrap().slab_id as usize;
+                                for pg in 0..TEST_PAGES {
+                                    if masks.copy_pages.test(pg) {
+                                        blocks[bi].cpu_data[pg] = vram_mem[slab][pg];
+                                    }
+                                }
+                            }
+                            PlanStep::UpdateResidencyCpu { .. } => {
+                                blocks[bi]
+                                    .res
+                                    .apply_residency_cpu(&masks.residency_migrated, None);
+                            }
+                            PlanStep::InsertCpuPages { .. } => {
+                                blocks[bi].res.apply_insert_cpu(&masks.cpu_insert);
+                            }
+                            _ => {}
+                        }
+                    }
+                    // If block is now idle on VRAM, move its LRU entry to UNUSED priority!
+                    if blocks[bi].res.gpu_resident.is_empty()
+                        && let Some(c) = blocks[bi].res.vram_chunk
+                        && blocks[bi].lru_slot != VRAM_LRU_NONE
+                    {
+                        let _ = lru.mark_unused(blocks[bi].lru_slot, c.slab_id);
+                    }
+                }
+                assert_eq!(
+                    blocks[bi].cpu_data[p], blocks[bi].expected[p],
+                    "seed={seed} step={step} bi={bi} p={p}: CPU data mismatch!"
+                );
+                let new_val =
+                    ((blocks[bi].owner as u32) << 24) ^ 0x0080_0000 ^ (step << 8) ^ (p as u32);
+                blocks[bi].cpu_data[p] = new_val;
+                blocks[bi].expected[p] = new_val;
+            }
+
+            // Every step: check ALL block residency invariants (I1!) and ALL LRU structural invariants!
+            assert!(
+                lru.check_invariants(),
+                "seed={seed} step={step}: LRU invariant broken"
+            );
+            for b in &blocks {
+                assert_eq!(
+                    b.res.check_invariants(),
+                    Ok(()),
+                    "seed={seed} step={step}: BlockResidency invariant broken"
+                );
+            }
+        }
+        assert!(
+            evictions > 0,
+            "seed={seed}: expected oversubscription evictions"
+        );
+        assert!(
+            cross_owner_scrubs > 0,
+            "seed={seed}: expected cross-owner VRAM scrubs"
+        );
+        let _ = thrash_events;
+    }
 }

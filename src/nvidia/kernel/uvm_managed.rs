@@ -87,6 +87,8 @@ unsafe extern "C" {
     fn nv_rs_uvm_r620_vram_refill_kick_locked();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_uvm_r620_vram_refill_disarm_locked();
+    /// Monotonic clock in nanoseconds (`clock_adapter.c`), for stage S6 thrashing lapse/epoch/pin windows.
+    fn nv_rs_clock_monotonic_ns() -> u64;
 }
 
 /// The `uvm_managed` mode in effect (0, 1 or 2) and `uvm_managed_sys2m`, set once by `nv_rs_uvm_node_init`: the
@@ -130,6 +132,14 @@ static S5_VID_MAPS_2M: AtomicU64 = AtomicU64::new(0);
 static S5_VID_MAPS_4K: AtomicU64 = AtomicU64::new(0);
 static S5_QUARANTINED: AtomicU64 = AtomicU64::new(0);
 static S5_REFILL_FAILED: AtomicU64 = AtomicU64::new(0);
+/// Stage S6 (`uvm_managed=4`) counters: cold VRAM victims evicted to CPU, evicted chunks directly reused by a
+/// faulting/migrating block, candidate skips (contended trylock / stale / transient retry), thrashing detections,
+/// and GPU faults routed to remote SYS mappings by thrashing mitigation.
+static S6_EVICTIONS: AtomicU64 = AtomicU64::new(0);
+static S6_EVICT_REUSES: AtomicU64 = AtomicU64::new(0);
+static S6_EVICT_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static S6_THRASH_DETECTED: AtomicU64 = AtomicU64::new(0);
+static S6_THRASH_REMOTE_MAPS: AtomicU64 = AtomicU64::new(0);
 
 const ENOMEM: i32 = -12;
 const EFAULT: i32 = -14;
@@ -159,12 +169,13 @@ pub(super) fn resolve_lazy(faults_mode: u32) -> Option<mm::LazyFallback> {
     why
 }
 
-/// Stage S5: resolves `uvm_managed=3` against `uvm_r620_vram_cap_mb` (`managed::resolve_s5_mode`): when `cap_mb < 2`
-/// (0 chunks allowed), downgrades `uvm_managed=3` fail-safe to mode 2 (lazy sysmem) and returns `PoolUnavailable`.
+/// Stage S5/S6: resolves `uvm_managed=3|4` against `uvm_r620_vram_cap_mb` (`managed::resolve_s5_mode`): when
+/// `cap_mb < 2` (0 chunks allowed), downgrades `uvm_managed=3|4` fail-safe to mode 2 (lazy sysmem) and returns
+/// `PoolUnavailable`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(super) fn resolve_vram_cap(faults_mode: u32, cap_mb: u32) -> Option<mm::VramModeFallback> {
     let cur = mode();
-    if cur != mm::MANAGED_MODE_VRAM {
+    if !mm::is_vram_mode(cur) {
         return None;
     }
     let readiness = mm::S5Readiness {
@@ -190,6 +201,17 @@ pub(crate) fn s5_counters() -> [u64; 8] {
         S5_VID_MAPS_4K.load(Ordering::Relaxed),
         S5_QUARANTINED.load(Ordering::Relaxed),
         S5_REFILL_FAILED.load(Ordering::Relaxed),
+    ]
+}
+
+/// Stage S6 counters (`evictions`, `evict_reuses`, `evict_skipped`, `thrash_detected`, `thrash_remote_maps`).
+pub(crate) fn s6_counters() -> [u64; 5] {
+    [
+        S6_EVICTIONS.load(Ordering::Relaxed),
+        S6_EVICT_REUSES.load(Ordering::Relaxed),
+        S6_EVICT_SKIPPED.load(Ordering::Relaxed),
+        S6_THRASH_DETECTED.load(Ordering::Relaxed),
+        S6_THRASH_REMOTE_MAPS.load(Ordering::Relaxed),
     ]
 }
 
@@ -733,7 +755,7 @@ pub(super) fn map_range(
     if blocks.is_null() {
         return status::NO_MEMORY;
     }
-    let s5 = if lazy && mode() == mm::MANAGED_MODE_VRAM {
+    let s5 = if lazy && mm::is_vram_mode(mode()) {
         if !ensure_s5_scratch_and_pending() {
             unsafe { nv_rs_uvm_kvfree(blocks.cast()) };
             return status::NO_MEMORY;
@@ -1256,6 +1278,7 @@ pub(super) fn has_lazy(w: &ManagedWrite, owner: usize) -> bool {
 /// was written; `NV_ERR_NO_MEMORY` when a block could not be populated (stock's make_resident fails the same way). The
 /// caller holds `managed_sem` for reading.
 pub(super) fn prefetch(
+    r: &ManagedRead,
     range: &ManagedRange,
     token: u64,
     base: u64,
@@ -1263,7 +1286,7 @@ pub(super) fn prefetch(
     need: mm::Need,
 ) -> Result<bool, NvStatus> {
     if !range.s5.is_null() {
-        return s5_prefetch(range, token, base, length, need);
+        return s5_prefetch(r, range, token, base, length, need);
     }
     let Some(geo) = geometry(range) else {
         return Ok(false);
@@ -1424,6 +1447,7 @@ pub(crate) fn service_fault(
     let block_guard = BlockGuard::lock(owner, block.window());
     if !range.s5.is_null() {
         return s5_service_fault(
+            &r,
             range,
             b,
             i,
@@ -1435,7 +1459,7 @@ pub(crate) fn service_fault(
             pdb,
             access_mask,
             op,
-            &block_guard,
+            block_guard,
         );
     }
     let _block = block_guard;
@@ -1550,6 +1574,7 @@ pub(crate) fn service_fault_block(
             return BlockServiced::FallbackPerFault;
         }
         return match s5_service_fault_mask(
+            &r,
             range,
             b,
             i,
@@ -1562,7 +1587,7 @@ pub(crate) fn service_fault_block(
             pdb,
             access_mask,
             op,
-            &block_guard,
+            block_guard,
         ) {
             Serviced::Mapped => BlockServiced::AllMapped,
             Serviced::Gone => BlockServiced::Gone,
@@ -1699,12 +1724,16 @@ pub(super) fn revoke(r: &ManagedRead, token: u64, base: u64, length: u64) -> u32
 // Stage S5 (`uvm_managed=3`): VRAM residency, UvmPmmPool + refill/release work, CE migration & teardown executor
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Per-block S5 state allocated alongside [`BlockBacking`] only for lazy `uvm_managed=3` ranges (`range.s5`).
+/// Per-block S5/S6 state allocated alongside [`BlockBacking`] only for lazy `uvm_managed=3|4` ranges (`range.s5`).
 /// Always initialized in place via [`init_s5_block`] (never constructed on the kernel stack).
 pub(super) struct S5Block {
     pub(super) residency: mm::BlockResidency,
     pub(super) prefetch: mm::BlockPrefetchInfo,
     pub(super) policy: ManagedPolicy,
+    /// Stage S6 (`uvm_managed=4`): per-block thrashing detection & mitigation state (`uvm_perf_thrashing.c`).
+    pub(super) thrashing: mm::BlockThrashingState,
+    /// Stage S6 (`uvm_managed=4`): index in `VramPoolState`'s LRU table (`mm::VRAM_LRU_NONE` when untracked).
+    pub(super) lru_slot: u32,
     /// UVM minor index (`ProcessorId::Gpu(minor)`) of the GPU holding `residency.vram_chunk`.
     pub(super) vram_gpu_minor: u8,
     /// GPU id whose `UvmCh` executed `residency.last_ce_payload` (valid when `last_ce_payload != 0`).
@@ -1726,6 +1755,20 @@ unsafe fn init_s5_block(p: *mut S5Block) {
         ptr::write(ptr::addr_of_mut!((*pf).last_migration_proc), None);
         ptr::write(ptr::addr_of_mut!((*pf).fault_migrations_to_last_proc), 0);
         ptr::write(ptr::addr_of_mut!((*p).policy), ManagedPolicy::default_policy());
+        let th = ptr::addr_of_mut!((*p).thrashing);
+        ptr::write(ptr::addr_of_mut!((*th).last_event_ns), 0);
+        ptr::write(ptr::addr_of_mut!((*th).last_thrashing_ns), 0);
+        ptr::write(ptr::addr_of_mut!((*th).pin_deadline_ns), 0);
+        ptr::write(ptr::addr_of_mut!((*th).last_processor), None);
+        ptr::write(ptr::addr_of_mut!((*th).pinned_residency), None);
+        ptr::write(
+            ptr::addr_of_mut!((*th).thrashing_processors),
+            mm::ProcessorMask(0),
+        );
+        ptr::write(ptr::addr_of_mut!((*th).consecutive_events), 0);
+        ptr::write(ptr::addr_of_mut!((*th).reset_count), 0);
+        ptr::write(ptr::addr_of_mut!((*th).pinned), false);
+        ptr::write(ptr::addr_of_mut!((*p).lru_slot), mm::VRAM_LRU_NONE);
         ptr::write(ptr::addr_of_mut!((*p).vram_gpu_minor), 0);
         ptr::write(ptr::addr_of_mut!((*p).last_ce_gpu_id), 0);
         ptr::write(ptr::addr_of_mut!((*p).last_ce_build), 0);
@@ -1800,8 +1843,9 @@ struct PendingChunk {
     slab_and_flags: u32,
 }
 
-/// Per-GPU `UvmPmmPool` plus pending release/quarantine ring, protected exclusively by `VramPoolGuard`
-/// (`lock_order::Lock::VramPool`, rank 10 — process/WQ leaf spinlock, never hardirq, never taken under `PtGuard`).
+/// Per-GPU `UvmPmmPool`, pending release/quarantine ring, and stage S6 LRU eviction table, protected exclusively
+/// by `VramPoolGuard` (`lock_order::Lock::VramPool`, rank 10 — process/WQ leaf spinlock, never hardirq, never taken
+/// under `PtGuard`).
 struct VramPoolState {
     active: bool,
     gpu_id: u32,
@@ -1809,6 +1853,12 @@ struct VramPoolState {
     pending_buf: *mut PendingChunk,
     pending_head: u32,
     pending_len: u32,
+    /// Stage S6 (`uvm_managed=4`): O(1)-initialized LRU eviction header + heap-allocated `VRAM_LRU_CAP` backing.
+    lru: mm::VramLruHeader,
+    lru_buf: *mut mm::VramLruEntry,
+    /// True after a physical RM `uvm_vram_grant_2m_locked` OOM until a chunk is released (allows S6 eviction even
+    /// when `total_held < cap_chunks` if physical VRAM is exhausted).
+    rm_oom: bool,
 }
 
 impl VramPoolState {
@@ -1820,7 +1870,87 @@ impl VramPoolState {
             pending_buf: ptr::null_mut(),
             pending_head: 0,
             pending_len: 0,
+            lru: mm::VramLruHeader::new(),
+            lru_buf: ptr::null_mut(),
+            rm_oom: false,
         }
+    }
+
+    fn lru_register(
+        &mut self,
+        chunk: mm::VramChunk,
+        owner: usize,
+        block_start: u64,
+        pinned: bool,
+    ) -> u32 {
+        if self.lru_buf.is_null() {
+            return mm::VRAM_LRU_NONE;
+        }
+        let entries = unsafe { slice::from_raw_parts_mut(self.lru_buf, mm::VRAM_LRU_CAP) };
+        self.lru
+            .register(entries, chunk, owner as u64, block_start, pinned)
+            .unwrap_or(mm::VRAM_LRU_NONE)
+    }
+
+    fn lru_pin(&mut self, slot: u32, slab_id: u32) -> bool {
+        if slot == mm::VRAM_LRU_NONE || self.lru_buf.is_null() {
+            return false;
+        }
+        let entries = unsafe { slice::from_raw_parts_mut(self.lru_buf, mm::VRAM_LRU_CAP) };
+        self.lru.pin(entries, slot, slab_id)
+    }
+
+    fn lru_unpin(&mut self, slot: u32, slab_id: u32, mark_unused: bool) -> bool {
+        if slot == mm::VRAM_LRU_NONE || self.lru_buf.is_null() {
+            return false;
+        }
+        let entries = unsafe { slice::from_raw_parts_mut(self.lru_buf, mm::VRAM_LRU_CAP) };
+        self.lru.unpin(entries, slot, slab_id, mark_unused)
+    }
+
+    fn lru_mark_unused(&mut self, slot: u32, slab_id: u32) -> bool {
+        if slot == mm::VRAM_LRU_NONE || self.lru_buf.is_null() {
+            return false;
+        }
+        let entries = unsafe { slice::from_raw_parts_mut(self.lru_buf, mm::VRAM_LRU_CAP) };
+        self.lru.mark_unused(entries, slot, slab_id)
+    }
+
+    fn lru_pick_victim(
+        &mut self,
+        gpu_id: u32,
+        exclude: Option<(u64, u64)>,
+    ) -> Option<mm::VramLruCandidate> {
+        if self.lru_buf.is_null() {
+            return None;
+        }
+        let entries = unsafe { slice::from_raw_parts_mut(self.lru_buf, mm::VRAM_LRU_CAP) };
+        self.lru.pick_victim(entries, gpu_id, exclude)
+    }
+
+    fn lru_finish_eviction_reclaimed(&mut self, slot: u32, slab_id: u32) -> bool {
+        if slot == mm::VRAM_LRU_NONE || self.lru_buf.is_null() {
+            return false;
+        }
+        let entries = unsafe { slice::from_raw_parts_mut(self.lru_buf, mm::VRAM_LRU_CAP) };
+        self.lru.finish_eviction_reclaimed(entries, slot, slab_id)
+    }
+
+    fn lru_abort_eviction(&mut self, slot: u32, slab_id: u32, move_to_tail: bool) -> bool {
+        if slot == mm::VRAM_LRU_NONE || self.lru_buf.is_null() {
+            return false;
+        }
+        let entries = unsafe { slice::from_raw_parts_mut(self.lru_buf, mm::VRAM_LRU_CAP) };
+        self.lru
+            .abort_eviction(entries, slot, slab_id, move_to_tail)
+    }
+
+    fn lru_unregister(&mut self, slot: u32, slab_id: u32, quarantine: bool) -> bool {
+        if slot == mm::VRAM_LRU_NONE || self.lru_buf.is_null() {
+            return false;
+        }
+        let entries = unsafe { slice::from_raw_parts_mut(self.lru_buf, mm::VRAM_LRU_CAP) };
+        self.lru.unregister(entries, slot, slab_id, quarantine)
     }
 
     fn push_pending(&mut self, gpu_id: u32, slab_id: u32, quarantine: bool) -> bool {
@@ -1934,7 +2064,38 @@ fn ensure_pending_buf() -> bool {
     true
 }
 
-/// Ensures both the 64-slot [`S5_SCRATCH`] array and the pending VRAM chunk ring exist (caller holds `ManagedWrite`).
+/// Ensures the heap-allocated `lru_buf` for S6 LRU tracking exists (allocated outside the spinlock!).
+fn ensure_lru_buf() -> bool {
+    let already = {
+        let mut g = VramPoolGuard::lock();
+        !vram_pool(&mut g).lru_buf.is_null()
+    };
+    if already {
+        return true;
+    }
+    let fresh = unsafe { nv_rs_uvm_kvzalloc(mm::VRAM_LRU_CAP * mem::size_of::<mm::VramLruEntry>()) }
+        .cast::<mm::VramLruEntry>();
+    if fresh.is_null() {
+        return false;
+    }
+    let drop_buf = {
+        let mut g = VramPoolGuard::lock();
+        let st = vram_pool(&mut g);
+        if st.lru_buf.is_null() {
+            st.lru_buf = fresh;
+            ptr::null_mut()
+        } else {
+            fresh
+        }
+    };
+    if !drop_buf.is_null() {
+        unsafe { nv_rs_uvm_kvfree(drop_buf.cast()) };
+    }
+    true
+}
+
+/// Ensures the 64-slot [`S5_SCRATCH`] array, pending VRAM chunk ring, and (in mode 4) S6 LRU table exist (caller
+/// holds `ManagedWrite`).
 fn ensure_s5_scratch_and_pending() -> bool {
     if S5_SCRATCH.load(Ordering::Acquire).is_null() {
         let mem = unsafe { nv_rs_uvm_kvzalloc(S5_SCRATCH_SLOTS * mem::size_of::<S5Scratch>()) }
@@ -1947,36 +2108,61 @@ fn ensure_s5_scratch_and_pending() -> bool {
         }
         S5_SCRATCH.store(mem, Ordering::Release);
     }
-    ensure_pending_buf()
+    if !ensure_pending_buf() {
+        return false;
+    }
+    if mm::is_evict_mode(mode()) && !ensure_lru_buf() {
+        return false;
+    }
+    true
 }
 
-/// Frees S5 heap buffers during `nv_rs_uvm_node_cleanup` after refill work has been stopped.
+/// Frees S5/S6 heap buffers during `nv_rs_uvm_node_cleanup` after refill work has been stopped.
 pub(super) fn s5_module_exit() {
     let scratch = S5_SCRATCH.swap(ptr::null_mut(), Ordering::AcqRel);
     if !scratch.is_null() {
         unsafe { nv_rs_uvm_kvfree(scratch.cast()) };
     }
-    let pending = {
+    let (pending, lru_buf) = {
         let mut g = VramPoolGuard::lock();
         let st = vram_pool(&mut g);
         st.active = false;
+        st.rm_oom = false;
         st.pending_head = 0;
         st.pending_len = 0;
+        st.lru.init_in_place();
         let p = st.pending_buf;
         st.pending_buf = ptr::null_mut();
-        p
+        let l = st.lru_buf;
+        st.lru_buf = ptr::null_mut();
+        (p, l)
     };
     if !pending.is_null() {
         unsafe { nv_rs_uvm_kvfree(pending.cast()) };
     }
+    if !lru_buf.is_null() {
+        unsafe { nv_rs_uvm_kvfree(lru_buf.cast()) };
+    }
 }
 
-/// Enqueues an in-use VRAM chunk for RM release or permanent quarantine under `VramPoolGuard` and kicks the worker.
-/// Never takes any RM lock inline (safe from block teardown and `UVM_MIGRATE` under `managed_sem`).
-fn release_or_quarantine_vram_chunk(chunk: mm::VramChunk, flush: FlushOutcome) {
+/// Enqueues an in-use VRAM chunk for RM release or permanent quarantine under `VramPoolGuard`, unregisters its S6 LRU
+/// slot if tracked, and kicks the worker. Never takes any RM lock inline.
+fn release_or_quarantine_vram_chunk_with_lru(
+    chunk: mm::VramChunk,
+    lru_slot: Option<&mut u32>,
+    flush: FlushOutcome,
+) {
     let mut g = VramPoolGuard::lock();
     let st = vram_pool(&mut g);
     let action = st.pool.release_in_use_chunk(chunk, flush);
+    let quarantine = matches!(action, mm::ChunkReleaseAction::QuarantineForever);
+    if let Some(slot_ref) = lru_slot
+        && *slot_ref != mm::VRAM_LRU_NONE
+        && !matches!(action, mm::ChunkReleaseAction::DeferUntilFlush)
+    {
+        let _ = st.lru_unregister(*slot_ref, chunk.slab_id, quarantine);
+        *slot_ref = mm::VRAM_LRU_NONE;
+    }
     match action {
         mm::ChunkReleaseAction::ReleaseToRm(c) => {
             let _ = st.push_pending(c.gpu_id, c.slab_id, false);
@@ -1989,6 +2175,11 @@ fn release_or_quarantine_vram_chunk(chunk: mm::VramChunk, flush: FlushOutcome) {
         }
         mm::ChunkReleaseAction::DeferUntilFlush => {}
     }
+}
+
+/// Enqueues an untracked in-use VRAM chunk for RM release or permanent quarantine under `VramPoolGuard`.
+fn release_or_quarantine_vram_chunk(chunk: mm::VramChunk, flush: FlushOutcome) {
+    release_or_quarantine_vram_chunk_with_lru(chunk, None, flush);
 }
 
 /// Stage S5 dedicated refill & release work item (`nv_rs_uvm_r620_vram_refill_work` on `NV_RS_SYSTEM_PERCPU_WQ`).
@@ -2021,6 +2212,10 @@ pub(super) fn vram_refill_run() {
             };
             let _ = unsafe { rmapi_node::uvm_vram_release_2m_locked(gpu_id, slab_id, quarantine) };
             drained += 1;
+        }
+        if drained > 0 {
+            let mut g = VramPoolGuard::lock();
+            vram_pool(&mut g).rm_oom = false;
         }
 
         // Phase 2: grant up to BATCH_LIMIT 2 MiB VRAM chunks to reach HIGH_WATER within vram_cap_mb.
@@ -2057,6 +2252,10 @@ pub(super) fn vram_refill_run() {
                 }
                 Err(_) => {
                     S5_REFILL_FAILED.fetch_add(1, Ordering::Relaxed);
+                    {
+                        let mut g = VramPoolGuard::lock();
+                        vram_pool(&mut g).rm_oom = true;
+                    }
                     grant_failed = true;
                     break;
                 }
@@ -2092,11 +2291,12 @@ pub(super) fn vram_refill_run() {
     }
 }
 
-/// Stage S5: pre-warm and activate the per-GPU `UvmPmmPool` at mode-3 fault-buffer registration.
+/// Stage S5/S6: pre-warm and activate the per-GPU `UvmPmmPool` (and S6 LRU table) at mode-3/4 fault-buffer
+/// registration.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(super) fn vram_pool_activate(gpu_id: u32) {
-    if mode() != mm::MANAGED_MODE_VRAM {
+    if !mm::is_vram_mode(mode()) {
         return;
     }
     let cap_mb = unsafe { nv_rs_uvm_r620_vram_cap_mb() };
@@ -2104,11 +2304,16 @@ pub(super) fn vram_pool_activate(gpu_id: u32) {
         return;
     }
     let _ = ensure_pending_buf();
+    if mm::is_evict_mode(mode()) {
+        let _ = ensure_lru_buf();
+    }
     let mut g = VramPoolGuard::lock();
     let st = vram_pool(&mut g);
     if !st.active || st.gpu_id != gpu_id || st.pool.is_invalid() {
         st.gpu_id = gpu_id;
         st.pool.init_in_place(cap_mb);
+        st.lru.init_in_place();
+        st.rm_oom = false;
         st.active = true;
     } else {
         st.pool.set_vram_cap_mb(cap_mb);
@@ -2119,9 +2324,10 @@ pub(super) fn vram_pool_activate(gpu_id: u32) {
     }
 }
 
-/// Stage S5 (`lock_order::uvmch_invalid_quarantine`): called under `Producer` when `UvmCh` becomes `Invalid`.
-/// Takes ONLY strict leaf `VramPool` spinlock, moves all buffered free chunks into permanent quarantine, upgrades
-/// pending entries to quarantine, and kicks the worker so RM marks every slab quarantined (never returned to allocator).
+/// Stage S5/S6 (`lock_order::uvmch_invalid_quarantine`): called under `Producer` when `UvmCh` becomes `Invalid`.
+/// Takes ONLY strict leaf `VramPool` spinlock, moves all buffered free chunks into permanent quarantine, invalidates
+/// the S6 LRU (no chunk can ever be evicted or recycled after `UvmCh::Invalid`, invariant I4), upgrades pending
+/// entries to quarantine, and kicks the worker so RM marks every slab quarantined.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(super) fn vram_pool_quarantine_all(gpu_id: u32) {
@@ -2130,6 +2336,7 @@ pub(super) fn vram_pool_quarantine_all(gpu_id: u32) {
     if !st.active || st.gpu_id != gpu_id {
         return;
     }
+    st.lru.invalidate_all();
     let mut moved = 0u64;
     while let Some(chunk) = st.pool.pop_chunk() {
         let _ = st.pool.release_in_use_chunk(chunk, FlushOutcome::Failed);
@@ -2147,8 +2354,9 @@ pub(super) fn vram_pool_quarantine_all(gpu_id: u32) {
     }
 }
 
-/// Stage S5: called under `RmapiNode + Uvm` at the GPU's last UVM release (after poller stop, before `UvmCh` destroy).
-/// Disarms refill non-blockingly and drains buffered free chunks and pending releases/quarantines under caller's lock.
+/// Stage S5/S6: called under `RmapiNode + Uvm` at the GPU's last UVM release (after poller stop, before `UvmCh`
+/// destroy). Disarms refill non-blockingly, resets LRU, and drains buffered free chunks and pending
+/// releases/quarantines under caller's lock.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(super) fn vram_pool_last_release(gpu_id: u32) {
@@ -2173,6 +2381,8 @@ pub(super) fn vram_pool_last_release(gpu_id: u32) {
                 }
                 if n == 0 {
                     let _ = st.pool.drain_for_session_stop(|_| {});
+                    st.lru.init_in_place();
+                    st.rm_oom = false;
                     st.active = false;
                 }
             }
@@ -2193,18 +2403,20 @@ pub(super) fn vram_pool_last_release(gpu_id: u32) {
     }
 }
 
-/// Stage S5 (`gsp_client::r620_unpublish`, under `RmapiNode`, after stopping poller/IRQ and draining `UvmCh`, before
-/// teardown sweep & BAR1 unmap): disarms refill, marks VRAM-resident blocks lost & zaps per-file CPU mappings under
-/// `ManagedWrite`, drains pool & pending queues under `VramPool`, and drops RM `Table::uvm_chunks` wholesale.
+/// Stage S5/S6 (`gsp_client::r620_unpublish`, under `RmapiNode`, after stopping poller/IRQ and draining `UvmCh`,
+/// before teardown sweep & BAR1 unmap): disarms refill, invalidates LRU, marks VRAM-resident blocks lost & zaps
+/// per-file CPU mappings under `ManagedWrite`, drains pool & pending queues under `VramPool`, and drops RM
+/// `Table::uvm_chunks` wholesale.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(super) fn s5_session_stop(gpu_id: u32, uvmch_drained_clean: bool) {
-    // 1) Non-blocking disarm + invalidate pool so nothing pops during session stop.
+    // 1) Non-blocking disarm + invalidate pool and LRU so nothing pops or evicts during session stop.
     {
         let mut g = VramPoolGuard::lock();
         let st = vram_pool(&mut g);
         unsafe { nv_rs_uvm_r620_vram_refill_disarm_locked() };
         if st.active && st.gpu_id == gpu_id {
+            st.lru.invalidate_all();
             let _ = st.pool.quarantine_all_on_invalid();
         }
     }
@@ -2231,6 +2443,8 @@ pub(super) fn s5_session_stop(gpu_id: u32, uvmch_drained_clean: bool) {
                 if on_gpu {
                     let had_vram = !s5.residency.gpu_resident.is_empty();
                     s5.residency.mark_lost_on_session_stop();
+                    s5.lru_slot = mm::VRAM_LRU_NONE;
+                    s5.thrashing.reset();
                     if uvmch_drained_clean && !had_vram && (b.flags() & BLOCK_LEAKED == 0) {
                         s5.residency.last_ce_payload = 0;
                         s5.last_ce_build = 0;
@@ -2247,12 +2461,14 @@ pub(super) fn s5_session_stop(gpu_id: u32, uvmch_drained_clean: bool) {
         }
     }
 
-    // 3) Drain pool and pending ring for this GPU under leaf VramPool spinlock.
+    // 3) Drain pool, LRU, and pending ring for this GPU under leaf VramPool spinlock.
     {
         let mut g = VramPoolGuard::lock();
         let st = vram_pool(&mut g);
         if st.active && st.gpu_id == gpu_id {
             let _ = st.pool.drain_for_session_stop(|_| {});
+            st.lru.init_in_place();
+            st.rm_oom = false;
             st.active = false;
         }
         st.clear_pending_for_gpu(gpu_id);
@@ -2322,7 +2538,11 @@ pub(super) fn evict_owner_gpu_to_cpu(owner: usize, gpu_id: u32, gpu_minor: u8) {
                 if !migrated || !s5.residency.gpu_resident.is_empty() {
                     unmap_cpu_runs(range.mapping, block.window(), &b.live_mask);
                     s5.residency.mark_lost_on_session_stop();
-                    release_or_quarantine_vram_chunk(chunk, FlushOutcome::Failed);
+                    release_or_quarantine_vram_chunk_with_lru(
+                        chunk,
+                        Some(&mut s5.lru_slot),
+                        FlushOutcome::Failed,
+                    );
                     continue;
                 }
             }
@@ -2332,7 +2552,7 @@ pub(super) fn evict_owner_gpu_to_cpu(owner: usize, gpu_id: u32, gpu_minor: u8) {
                 } else {
                     FlushOutcome::Failed
                 };
-                release_or_quarantine_vram_chunk(c, flush);
+                release_or_quarantine_vram_chunk_with_lru(c, Some(&mut s5.lru_slot), flush);
             }
         }
     }
@@ -2587,6 +2807,32 @@ fn ce_copy_to_cpu(
     _first_dma: u64,
     _dma_addrs: &[u64; PAGES_PER_BLOCK],
 ) -> Result<(u64, u64), S5CeErr> {
+    Err(S5CeErr {
+        errno: -5,
+        submitted: None,
+    })
+}
+
+/// Stage S6 cross-owner confidentiality scrub: single `UvmCh` push `memset_8(0)` over an entire 2 MiB VRAM chunk
+/// (`mm::VA_BLOCK_SIZE`) + tracking SYS membar semaphore release + wait. Runs whenever an evicted chunk transfers
+/// between two different UVM owners so ZERO stale bytes of the victim owner ever exist in VRAM for the new owner.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn ce_zero_full_vram_chunk(gpu_id: u32, vram_phys: u64) -> Result<(u64, u64), S5CeErr> {
+    use nv_rs_core::gpu::uvm_push::{flag, Address, Aperture, Membar};
+    crate::ga10x_uvmch::push_live_tracked(gpu_id, |p| {
+        p.set_flag(flag::CE_NEXT_PIPELINED);
+        p.set_membar(Membar::None);
+        p.memset_8(Address::Physical(Aperture::Vid, vram_phys), 0, mm::VA_BLOCK_SIZE)
+    })
+    .map_err(|e| S5CeErr {
+        errno: e.errno,
+        submitted: e.submitted,
+    })
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn ce_zero_full_vram_chunk(_gpu_id: u32, _vram_phys: u64) -> Result<(u64, u64), S5CeErr> {
     Err(S5CeErr {
         errno: -5,
         submitted: None,
@@ -2855,19 +3101,324 @@ fn map_sys_into_tree(
     Ok(())
 }
 
-/// Outcome of an S5 GPU migration or fault service execution.
+/// Outcome of an S5/S6 GPU migration or fault service execution.
 enum S5ExecOutcome {
     Done,
     Gone,
     NotManaged,
     NoMemory,
+    /// Stage S6 (`uvm_managed=4`): pool is empty at `cap_chunks` (or physical RM OOM); caller must drop its
+    /// faulting `BlockGuard`, call [`try_evict_for_gpu`], re-acquire `BlockGuard`, and retry once.
+    NeedEvict,
     ChannelErr(i32),
 }
 
-/// Executes `plan_make_resident_gpu_into` for one S5 block (`scratch.target` holds the window-relative target mask).
+enum EvictVictimErr {
+    Retryable,
+    ChannelErr(i32),
+}
+
+enum EvictAttempt {
+    Reclaimed(mm::VramChunk),
+    FromPool(mm::VramChunk),
+    NothingEvictable,
+    ChannelErr(i32),
+}
+
+/// Stage S6 (`plan_evict_block_to_cpu_into`): evicts one cold victim VRAM block to CPU under `ManagedRead` +
+/// victim's `BlockGuard` alone (caller holds ZERO other `BlockGuard`s, `lock_order.rs`). Enforces invariants I1–I4:
+/// `RevokeGpuVid(ACK_GLOBALLY|SYSMEMBAR) -> EnsureCpuChunk(account=false) -> CeCopyToCpuAndWait -> UpdateResidencyCpu
+/// -> RecycleOrReleaseVramChunk`. Never maps CPU or takes `mmap_lock` (I1).
+#[inline(never)]
+fn execute_evict_victim_block(
+    v_range: &ManagedRange,
+    v_b: &BlockBacking,
+    v_s5: &mut S5Block,
+    v_block: &Block,
+    expected_chunk: mm::VramChunk,
+    cross_owner: bool,
+    scratch: &mut S5Scratch,
+) -> Result<(mm::VramChunk, bool), EvictVictimErr> {
+    if v_s5.residency.vram_chunk != Some(expected_chunk) || v_s5.residency.lost_on_session_stop {
+        return Err(EvictVictimErr::Retryable);
+    }
+    let ch_valid = uvm_ch_valid(expected_chunk.gpu_id);
+    let ctx = mm::EvictContext {
+        uvm_ch_valid: ch_valid,
+        recycle: true,
+        cross_owner,
+    };
+    mm::plan_evict_block_to_cpu_into(
+        v_block,
+        &v_b.live_mask,
+        &v_s5.residency,
+        &ctx,
+        &mut scratch.masks,
+        &mut scratch.plan,
+    );
+    match scratch.plan.outcome() {
+        mm::PlanOutcome::Planned => {}
+        mm::PlanOutcome::ChannelInvalid => return Err(EvictVictimErr::ChannelErr(-5)),
+        _ => return Err(EvictVictimErr::Retryable),
+    }
+
+    let mut did_ce_copy = false;
+    let mut result: Option<(mm::VramChunk, bool)> = None;
+    let n_steps = scratch.plan.len();
+    for si in 0..n_steps {
+        let step = scratch.plan.steps()[si];
+        match step {
+            mm::PlanStep::RevokeGpuVid { .. } => {
+                match revoke_gpu_trees_pushed(
+                    v_range.owner,
+                    v_block.window(),
+                    &scratch.masks.gpu_revoke,
+                ) {
+                    Ok(over) => {
+                        if over {
+                            v_s5.residency.gpu_mapped_vid.clear_all_in_place();
+                            v_s5.residency.gpu_mapped_sys.clear_all_in_place();
+                        } else {
+                            v_s5.residency.apply_revoke_gpu_vid(&scratch.masks.gpu_revoke);
+                        }
+                    }
+                    Err(e) => return Err(EvictVictimErr::ChannelErr(e)),
+                }
+            }
+            mm::PlanStep::EnsureCpuChunk {
+                allocate,
+                zero_nowhere,
+                account,
+                order9,
+            } => {
+                let actual_order9 = ensure_cpu_chunk_s5(
+                    v_b,
+                    allocate,
+                    zero_nowhere,
+                    account,
+                    order9,
+                    &scratch.masks.zero_pages,
+                    &scratch.masks.copy_pages,
+                )
+                .map_err(|_| {
+                    POPULATE_FAILED.fetch_add(1, Ordering::Relaxed);
+                    EvictVictimErr::Retryable
+                })?;
+                v_s5.residency.apply_cpu_chunk(actual_order9);
+                if allocate {
+                    POPULATED_OTHER.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            mm::PlanStep::CeCopyToCpuAndWait { .. } => {
+                let Some(chunk) = v_s5.residency.vram_chunk else {
+                    return Err(EvictVictimErr::Retryable);
+                };
+                let (chunk2m, first_dma) = resolve_copy_dmas(
+                    v_b,
+                    chunk.gpu_id,
+                    &scratch.masks.copy_pages,
+                    &mut scratch.dma_addrs,
+                )
+                .map_err(|_| EvictVictimErr::Retryable)?;
+                match ce_copy_to_cpu(
+                    chunk.gpu_id,
+                    chunk.phys_base,
+                    &scratch.masks.copy_pages,
+                    chunk2m,
+                    first_dma,
+                    &scratch.dma_addrs,
+                ) {
+                    Ok((_build, _payload)) => {
+                        if v_b.flags() & BLOCK_LEAKED == 0 {
+                            v_s5.residency.last_ce_payload = 0;
+                            v_s5.last_ce_build = 0;
+                        }
+                        did_ce_copy = true;
+                    }
+                    Err(err) => {
+                        if let Some((build, payload)) = err.submitted {
+                            v_s5.last_ce_gpu_id = chunk.gpu_id;
+                            v_s5.last_ce_build = build;
+                            v_s5.residency.last_ce_payload = payload;
+                            v_b.flags.fetch_or(BLOCK_LEAKED, Ordering::Release);
+                        }
+                        return Err(EvictVictimErr::ChannelErr(err.errno));
+                    }
+                }
+            }
+            mm::PlanStep::UpdateResidencyCpu { .. } => {
+                v_s5.residency
+                    .apply_residency_cpu(&scratch.masks.residency_migrated, None);
+                if did_ce_copy {
+                    S5_CPU_MIGRATIONS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            mm::PlanStep::RecycleOrReleaseVramChunk {
+                chunk,
+                scrub_full_chunk,
+                ..
+            } => {
+                v_s5.residency.vram_chunk = None;
+                v_s5.lru_slot = mm::VRAM_LRU_NONE;
+                result = Some((chunk, scrub_full_chunk));
+            }
+            _ => {}
+        }
+    }
+    result.ok_or(EvictVictimErr::Retryable)
+}
+
+/// Finds the active S5 block matching `(owner, block_start)` under `ManagedRead`.
+fn find_s5_block_by_start(
+    table: &KernelVec<ManagedRange>,
+    owner: usize,
+    block_start: u64,
+) -> Option<(usize, usize, Block)> {
+    for (ri, range) in table.iter().enumerate() {
+        if !range.active || !range.tracked || range.owner != owner || range.s5.is_null() {
+            continue;
+        }
+        let Some(geo) = geometry(range) else {
+            continue;
+        };
+        let Some(i) = geo.block_index(block_start) else {
+            continue;
+        };
+        let Some(block) = geo.block(i) else {
+            continue;
+        };
+        if block.start != block_start {
+            continue;
+        }
+        let b = blocks_of(range).get(i)?;
+        if b.live > 0 {
+            return Some((ri, i, block));
+        }
+    }
+    None
+}
+
+/// Stage S6 bounded LRU victim eviction (`lock_order::servicer_s6_evict_and_fault` / `uvm_migrate_gpu_s6_evict`).
+///
+/// Caller MUST hold `ManagedRead` and MUST NOT hold ANY `BlockGuard` (strictly single-Block-at-a-time: zero AB-BA
+/// or same-bucket deadlock). Acquires victim `BlockGuard` non-blockingly via `BlockGuard::try_lock`, evicts the cold
+/// victim to CPU via CE, drops victim `BlockGuard`, finishes LRU accounting, and if `victim_owner != target_owner`
+/// CE-zeroes the entire 2 MiB chunk (`ce_zero_full_vram_chunk`) before returning it (0 cross-process VRAM leakage).
+#[inline(never)]
+fn try_evict_for_gpu(
+    r: &ManagedRead,
+    gpu_id: u32,
+    target_owner: usize,
+    exclude_start: u64,
+) -> EvictAttempt {
+    let table = ranges(r);
+    for _attempt in 0..mm::VRAM_EVICT_MAX_ATTEMPTS {
+        let cand = {
+            let mut vp = VramPoolGuard::lock();
+            let st = vram_pool(&mut vp);
+            if st.pool.is_invalid() {
+                return EvictAttempt::ChannelErr(-5);
+            }
+            if !st.active || st.gpu_id != gpu_id {
+                return EvictAttempt::NothingEvictable;
+            }
+            if let Some(c) = st.pool.pop_chunk() {
+                if st.pool.try_arm_refill() {
+                    unsafe { nv_rs_uvm_r620_vram_refill_kick_locked() };
+                }
+                return EvictAttempt::FromPool(c);
+            }
+            let Some(c) = st.lru_pick_victim(gpu_id, Some((target_owner as u64, exclude_start)))
+            else {
+                return EvictAttempt::NothingEvictable;
+            };
+            c
+        };
+
+        let victim_owner = cand.owner as usize;
+        let Some((v_ri, v_idx, v_block)) = find_s5_block_by_start(table, victim_owner, cand.block_start)
+        else {
+            let mut vp = VramPoolGuard::lock();
+            let _ = vram_pool(&mut vp).lru_abort_eviction(cand.slot, cand.chunk.slab_id, true);
+            S6_EVICT_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let Some(v_range) = table.as_slice().get(v_ri) else {
+            let mut vp = VramPoolGuard::lock();
+            let _ = vram_pool(&mut vp).lru_abort_eviction(cand.slot, cand.chunk.slab_id, true);
+            S6_EVICT_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let Some(v_b) = blocks_of(v_range).get(v_idx) else {
+            let mut vp = VramPoolGuard::lock();
+            let _ = vram_pool(&mut vp).lru_abort_eviction(cand.slot, cand.chunk.slab_id, true);
+            S6_EVICT_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+
+        let Some(victim_guard) = BlockGuard::try_lock(victim_owner, v_block.window()) else {
+            let mut vp = VramPoolGuard::lock();
+            let _ = vram_pool(&mut vp).lru_abort_eviction(cand.slot, cand.chunk.slab_id, true);
+            S6_EVICT_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+
+        let evict_res = {
+            let Some(scratch) = scratch_for_block(&victim_guard) else {
+                drop(victim_guard);
+                let mut vp = VramPoolGuard::lock();
+                let _ = vram_pool(&mut vp).lru_abort_eviction(cand.slot, cand.chunk.slab_id, true);
+                return EvictAttempt::NothingEvictable;
+            };
+            let v_s5 = unsafe { &mut *v_range.s5.add(v_idx) };
+            let cross_owner = victim_owner != target_owner;
+            execute_evict_victim_block(
+                v_range,
+                v_b,
+                v_s5,
+                &v_block,
+                cand.chunk,
+                cross_owner,
+                scratch,
+            )
+        };
+        drop(victim_guard);
+
+        match evict_res {
+            Ok((chunk, scrub_full_chunk)) => {
+                {
+                    let mut vp = VramPoolGuard::lock();
+                    let _ = vram_pool(&mut vp).lru_finish_eviction_reclaimed(cand.slot, chunk.slab_id);
+                }
+                if scrub_full_chunk
+                    && let Err(err) = ce_zero_full_vram_chunk(gpu_id, chunk.phys_base)
+                {
+                    release_or_quarantine_vram_chunk(chunk, FlushOutcome::Failed);
+                    return EvictAttempt::ChannelErr(err.errno);
+                }
+                S6_EVICTIONS.fetch_add(1, Ordering::Relaxed);
+                return EvictAttempt::Reclaimed(chunk);
+            }
+            Err(EvictVictimErr::ChannelErr(e)) => {
+                let mut vp = VramPoolGuard::lock();
+                let _ = vram_pool(&mut vp).lru_abort_eviction(cand.slot, cand.chunk.slab_id, true);
+                return EvictAttempt::ChannelErr(e);
+            }
+            Err(EvictVictimErr::Retryable) => {
+                let mut vp = VramPoolGuard::lock();
+                let _ = vram_pool(&mut vp).lru_abort_eviction(cand.slot, cand.chunk.slab_id, true);
+                S6_EVICT_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    EvictAttempt::NothingEvictable
+}
+
+/// Executes `plan_make_resident_gpu_into` for one S5/S6 block (`scratch.target` holds the window-relative target mask).
 /// Runs under `ManagedRead` + `BlockGuard`; never takes RM or global UVM locks.
-/// If `EnsureVramChunk` races with another consumer popping the last pool chunk, kicks refill and re-plans once
-/// into the single `PoolEmptySysmemFallback` policy.
+/// In mode 4 (when `allow_evict`), returns `S5ExecOutcome::NeedEvict` if the block needs a VRAM chunk and
+/// `UvmPmmPool` is empty at `cap_chunks` (or RM OOM); otherwise falls back cleanly to `PoolEmptySysmemFallback`.
+/// Always balances LRU pin/unpin on exit (moving migrated blocks to MRU tail, or idle blocks to UNUSED).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn execute_make_resident_gpu(
@@ -2880,21 +3431,94 @@ fn execute_make_resident_gpu(
     gpu_minor: u8,
     expected_pdb: Option<u64>,
     is_fault_service: bool,
+    allow_evict: bool,
+    pre_pinned: bool,
+    scratch: &mut S5Scratch,
+) -> S5ExecOutcome {
+    let evict_mode = mm::is_evict_mode(mode());
+    let mut pinned_lru: Option<(u32, u32)> = if pre_pinned
+        && let Some(c) = s5.residency.vram_chunk
+        && s5.lru_slot != mm::VRAM_LRU_NONE
+    {
+        Some((s5.lru_slot, c.slab_id))
+    } else if evict_mode
+        && let Some(c) = s5.residency.vram_chunk
+        && s5.lru_slot != mm::VRAM_LRU_NONE
+    {
+        let pinned = {
+            let mut vp = VramPoolGuard::lock();
+            vram_pool(&mut vp).lru_pin(s5.lru_slot, c.slab_id)
+        };
+        pinned.then_some((s5.lru_slot, c.slab_id))
+    } else {
+        None
+    };
+
+    let outcome = execute_make_resident_gpu_inner(
+        range,
+        b,
+        s5,
+        block,
+        token,
+        gpu_id,
+        gpu_minor,
+        expected_pdb,
+        is_fault_service,
+        allow_evict && evict_mode,
+        evict_mode,
+        &mut pinned_lru,
+        scratch,
+    );
+
+    if let Some((slot, slab_id)) = pinned_lru {
+        let unused = s5.residency.gpu_resident.is_empty();
+        let mut vp = VramPoolGuard::lock();
+        let _ = vram_pool(&mut vp).lru_unpin(slot, slab_id, unused);
+    }
+    outcome
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn execute_make_resident_gpu_inner(
+    range: &ManagedRange,
+    b: &BlockBacking,
+    s5: &mut S5Block,
+    block: &Block,
+    token: u64,
+    gpu_id: u32,
+    gpu_minor: u8,
+    expected_pdb: Option<u64>,
+    is_fault_service: bool,
+    allow_evict: bool,
+    evict_mode: bool,
+    pinned_lru: &mut Option<(u32, u32)>,
     scratch: &mut S5Scratch,
 ) -> S5ExecOutcome {
     let mut force_pool_empty = false;
 
     for _attempt in 0..2 {
         let ch_valid = uvm_ch_valid(gpu_id);
-        let pool_has_chunk = if force_pool_empty {
-            false
+        let (pool_has_chunk, should_evict) = if force_pool_empty {
+            (false, false)
         } else if s5.residency.vram_chunk.is_some() {
-            true
+            (true, false)
         } else {
             let mut vp = VramPoolGuard::lock();
             let st = vram_pool(&mut vp);
-            st.active && st.gpu_id == gpu_id && st.pool.free_count() > 0
+            if !st.active || st.gpu_id != gpu_id {
+                (false, false)
+            } else if st.pool.free_count() > 0 {
+                (true, false)
+            } else {
+                let at_cap = st.pool.at_cap_and_empty()
+                    || (st.rm_oom && !st.pool.is_invalid() && st.pool.free_count() == 0);
+                (false, allow_evict && at_cap && st.lru.evictable_count() > 0)
+            }
         };
+        if should_evict && ch_valid && !s5.residency.lost_on_session_stop {
+            return S5ExecOutcome::NeedEvict;
+        }
         // On a full-block pool-empty fallback during fault service, map the whole live block in one 2 MiB SYS PTE
         // instead of thrashing 4 KiB/64 KiB fragments while VRAM refill catches up (matching S4b sysmem behavior).
         if is_fault_service
@@ -2977,7 +3601,7 @@ fn execute_make_resident_gpu(
                     }
                 }
                 mm::PlanStep::EnsureVramChunk { .. } => {
-                    let popped = {
+                    let (popped, lru_slot, race_need_evict) = {
                         let mut vp = VramPoolGuard::lock();
                         let st = vram_pool(&mut vp);
                         let c = if st.active && st.gpu_id == gpu_id {
@@ -2985,14 +3609,34 @@ fn execute_make_resident_gpu(
                         } else {
                             None
                         };
+                        let slot = if let Some(chunk) = c
+                            && evict_mode
+                        {
+                            st.lru_register(chunk, range.owner, block.start, true)
+                        } else {
+                            mm::VRAM_LRU_NONE
+                        };
+                        let need_evict = c.is_none()
+                            && allow_evict
+                            && st.active
+                            && st.gpu_id == gpu_id
+                            && (st.pool.at_cap_and_empty()
+                                || (st.rm_oom && !st.pool.is_invalid() && st.pool.free_count() == 0))
+                            && st.lru.evictable_count() > 0;
                         if st.active && st.gpu_id == gpu_id && st.pool.try_arm_refill() {
                             unsafe { nv_rs_uvm_r620_vram_refill_kick_locked() };
                         }
-                        c
+                        (c, slot, need_evict)
                     };
                     if let Some(chunk) = popped {
                         s5.residency.apply_vram_chunk(chunk);
                         s5.vram_gpu_minor = gpu_minor;
+                        if lru_slot != mm::VRAM_LRU_NONE {
+                            s5.lru_slot = lru_slot;
+                            *pinned_lru = Some((lru_slot, chunk.slab_id));
+                        }
+                    } else if race_need_evict {
+                        return S5ExecOutcome::NeedEvict;
                     } else {
                         force_pool_empty = true;
                         retry_pool_empty = true;
@@ -3365,8 +4009,11 @@ fn execute_make_resident_cpu(
     Ok(was_major)
 }
 
-/// GPU fault service when `select_block_page_residency` chooses `ProcessorId::Cpu` (e.g. `preferred_location == Cpu`,
-/// `accessed_by` GPU on CPU-resident page, or GPU pool disabled): ensures CPU residency and maps remotely via SYS PTEs.
+/// GPU fault service when `select_block_page_residency_with_hint` chooses `ProcessorId::Cpu` (e.g.
+/// `preferred_location == Cpu`, `accessed_by` GPU on CPU-resident page, S6 thrashing `MapRemote`/`Pin`, or GPU pool
+/// disabled): ensures CPU residency and maps remotely via SYS PTEs. When `evict_all_gpu` is true (S6 thrashing
+/// mitigation), migrates all remaining VRAM pages of the block to CPU and releases any now-idle `vram_chunk` so a
+/// thrashing block gets a clean 2 MiB remote SYS PTE without holding wasted VRAM.
 /// Runs under `ManagedRead` + `BlockGuard`; never takes RM or global UVM locks.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -3379,10 +4026,15 @@ fn execute_policy_sysmem_fault(
     gpu_id: u32,
     pdb: u64,
     faulted: &PageMask,
+    evict_all_gpu: bool,
     scratch: &mut S5Scratch,
 ) -> S5ExecOutcome {
-    // 1) If any faulted page is currently in VRAM (e.g. preferred_location switched to CPU), move it back to CPU.
-    let gpu_faulted = faulted.and(&s5.residency.gpu_resident);
+    // 1) If any faulted (or, under S6 thrashing mitigation, any block) page is currently in VRAM, move it back to CPU.
+    let gpu_faulted = if evict_all_gpu {
+        s5.residency.gpu_resident.and(&b.live_mask)
+    } else {
+        faulted.and(&s5.residency.gpu_resident)
+    };
     if !gpu_faulted.is_empty() {
         scratch.target = gpu_faulted;
         if let Err(e) = execute_make_resident_cpu(
@@ -3403,6 +4055,18 @@ fn execute_policy_sysmem_fault(
                 S5ExecOutcome::ChannelErr(-5)
             };
         }
+    }
+    if evict_all_gpu
+        && s5.residency.gpu_resident.is_empty()
+        && s5.residency.gpu_mapped_vid.is_empty()
+        && let Some(chunk) = s5.residency.vram_chunk.take()
+    {
+        let flush = if uvm_ch_valid(chunk.gpu_id) {
+            FlushOutcome::Done
+        } else {
+            FlushOutcome::Failed
+        };
+        release_or_quarantine_vram_chunk_with_lru(chunk, Some(&mut s5.lru_slot), flush);
     }
 
     // 2) Populate nowhere pages on CPU (whole live non-VRAM block, matching S4b sysmem population).
@@ -3502,13 +4166,16 @@ fn execute_policy_sysmem_fault(
     }
 }
 
-/// Stage S5 GPU fault service (`uvm_managed=3` with `uvm_r620_faults=3`): services a single-page or
-/// block-coalesced `faulted` mask (`first_page` set in `faulted`), selects residency via
-/// `select_block_page_residency`, computes stock prefetch hint via `prefetch_get_hint_va_block`, and executes
-/// the S5 migration plan under `ManagedRead` + `BlockGuard`.
+/// Stage S5/S6 GPU fault service (`uvm_managed=3|4` with `uvm_r620_faults=3`): services a single-page or
+/// block-coalesced `faulted` mask (`first_page` set in `faulted`), updates S6 thrashing detection under mode 4,
+/// selects residency via `select_block_page_residency_with_hint`, computes stock prefetch hint via
+/// `prefetch_get_hint_va_block`, and executes the S5/S6 migration plan under `ManagedRead` + `BlockGuard`.
+/// Under mode 4, if `execute_make_resident_gpu` hits `NeedEvict`, drops `block_guard` first, runs bounded LRU
+/// victim eviction (`try_evict_for_gpu`), re-acquires `block_guard`, and retries once.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn s5_service_fault_mask(
+    r: &ManagedRead,
     range: &ManagedRange,
     b: &BlockBacking,
     block_idx: usize,
@@ -3521,88 +4188,207 @@ fn s5_service_fault_mask(
     pdb: u64,
     access_mask: u32,
     op: mm::ServiceOperation,
-    block_guard: &BlockGuard,
+    mut block_guard: BlockGuard,
 ) -> nv_rs_core::uvm::r620_service::Serviced {
     use nv_rs_core::uvm::r620_service::Serviced;
-    let Some(scratch) = scratch_for_block(block_guard) else {
-        return Serviced::NotManaged;
-    };
-    // caller holds ManagedRead + BlockGuard::lock for (owner, block.window()): exclusive access to range.s5[block_idx]
-    let s5 = unsafe { &mut *range.s5.add(block_idx) };
-    if s5.residency.lost_on_session_stop {
-        return Serviced::NotManaged;
-    }
-    if !uvm_ch_valid(gpu_id) {
-        return Serviced::Failed(-5);
-    }
+    let evict_mode = mm::is_evict_mode(mode());
+    let mut thrash_recorded = false;
+    let mut thrash_hint = mm::ThrashingHint::None;
+    let mut pre_pinned = false;
 
-    let pool_ready = {
-        let mut vp = VramPoolGuard::lock();
-        let st = vram_pool(&mut vp);
-        st.active && st.gpu_id == gpu_id && st.pool.is_ready()
-    };
-    let gpu_has_memory =
-        s5.residency.vram_chunk.is_some_and(|c| c.gpu_id == gpu_id) || pool_ready;
-
-    let selected = mm::select_block_page_residency(
-        &s5.policy,
-        &s5.residency,
-        first_page,
-        ProcessorId::Gpu(gpu_minor),
-        access_mask,
-        op,
-        gpu_minor,
-        gpu_has_memory,
-        -1,
-    );
-
-    let outcome = match selected.processor {
-        ProcessorId::Gpu(_) => {
-            scratch.faulted = *faulted;
-            let _ = mm::prefetch_get_hint_va_block(
-                &mm::PrefetchConfig::DEFAULT,
-                block,
-                &s5.policy,
-                &s5.residency,
-                &mut s5.prefetch,
-                ProcessorId::Gpu(gpu_minor),
-                &scratch.faulted,
-                None,
-                &mut scratch.prefetch,
-            );
-            for w in 0..8 {
-                scratch.target.words[w] =
-                    (scratch.faulted.words[w] | scratch.prefetch.words[w]) & b.live_mask.words[w];
+    for attempt in 0..2 {
+        let Some(scratch) = scratch_for_block(&block_guard) else {
+            return Serviced::NotManaged;
+        };
+        // caller holds ManagedRead + BlockGuard::lock for (owner, block.window()): exclusive access to range.s5[block_idx]
+        let s5 = unsafe { &mut *range.s5.add(block_idx) };
+        if s5.residency.lost_on_session_stop {
+            if pre_pinned
+                && let Some(c) = s5.residency.vram_chunk
+                && s5.lru_slot != mm::VRAM_LRU_NONE
+            {
+                let mut vp = VramPoolGuard::lock();
+                let _ = vram_pool(&mut vp).lru_unpin(s5.lru_slot, c.slab_id, true);
             }
-            execute_make_resident_gpu(
-                range,
-                b,
-                s5,
-                block,
-                token,
-                gpu_id,
-                gpu_minor,
-                Some(pdb),
-                true,
-                scratch,
-            )
+            return Serviced::NotManaged;
         }
-        ProcessorId::Cpu => execute_policy_sysmem_fault(
-            range, b, s5, block, token, gpu_id, pdb, faulted, scratch,
-        ),
-    };
+        if !uvm_ch_valid(gpu_id) {
+            if pre_pinned
+                && let Some(c) = s5.residency.vram_chunk
+                && s5.lru_slot != mm::VRAM_LRU_NONE
+            {
+                let mut vp = VramPoolGuard::lock();
+                let _ = vram_pool(&mut vp).lru_unpin(s5.lru_slot, c.slab_id, true);
+            }
+            return Serviced::Failed(-5);
+        }
 
-    match outcome {
-        S5ExecOutcome::Done => Serviced::Mapped,
-        S5ExecOutcome::Gone => Serviced::Gone,
-        S5ExecOutcome::NotManaged | S5ExecOutcome::NoMemory => Serviced::NotManaged,
-        S5ExecOutcome::ChannelErr(e) => Serviced::Failed(e),
+        if !thrash_recorded && evict_mode {
+            thrash_recorded = true;
+            let now_ns = unsafe { nv_rs_clock_monotonic_ns() };
+            let (h, detected) = s5.thrashing.record_fault_and_get_hint(
+                &mm::ThrashingConfig::S6_DEFAULT,
+                now_ns,
+                ProcessorId::Gpu(gpu_minor),
+                faulted,
+                s5.policy.preferred_location,
+            );
+            thrash_hint = h;
+            if detected {
+                S6_THRASH_DETECTED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let pool_ready = {
+            let mut vp = VramPoolGuard::lock();
+            let st = vram_pool(&mut vp);
+            st.active && st.gpu_id == gpu_id && st.pool.is_ready()
+        };
+        let gpu_has_memory =
+            s5.residency.vram_chunk.is_some_and(|c| c.gpu_id == gpu_id) || pool_ready;
+
+        let selected = mm::select_block_page_residency_with_hint(
+            &s5.policy,
+            &s5.residency,
+            first_page,
+            ProcessorId::Gpu(gpu_minor),
+            access_mask,
+            op,
+            gpu_minor,
+            gpu_has_memory,
+            -1,
+            thrash_hint,
+        );
+
+        let outcome = match selected.processor {
+            ProcessorId::Gpu(_) => {
+                let was_pre_pinned = pre_pinned;
+                pre_pinned = false;
+                scratch.faulted = *faulted;
+                let thrashing_pages = if evict_mode {
+                    s5.thrashing.thrashing_pages_opt()
+                } else {
+                    None
+                };
+                let _ = mm::prefetch_get_hint_va_block(
+                    &mm::PrefetchConfig::DEFAULT,
+                    block,
+                    &s5.policy,
+                    &s5.residency,
+                    &mut s5.prefetch,
+                    ProcessorId::Gpu(gpu_minor),
+                    &scratch.faulted,
+                    thrashing_pages,
+                    &mut scratch.prefetch,
+                );
+                for w in 0..8 {
+                    scratch.target.words[w] =
+                        (scratch.faulted.words[w] | scratch.prefetch.words[w]) & b.live_mask.words[w];
+                }
+                execute_make_resident_gpu(
+                    range,
+                    b,
+                    s5,
+                    block,
+                    token,
+                    gpu_id,
+                    gpu_minor,
+                    Some(pdb),
+                    true,
+                    attempt == 0,
+                    was_pre_pinned,
+                    scratch,
+                )
+            }
+            ProcessorId::Cpu => {
+                if pre_pinned {
+                    pre_pinned = false;
+                    if let Some(c) = s5.residency.vram_chunk
+                        && s5.lru_slot != mm::VRAM_LRU_NONE
+                    {
+                        let mut vp = VramPoolGuard::lock();
+                        let _ = vram_pool(&mut vp)
+                            .lru_unpin(s5.lru_slot, c.slab_id, s5.residency.gpu_resident.is_empty());
+                    }
+                }
+                let thrash_mitigate = matches!(
+                    thrash_hint,
+                    mm::ThrashingHint::MapRemote { .. } | mm::ThrashingHint::Pin { .. }
+                );
+                let out = execute_policy_sysmem_fault(
+                    range,
+                    b,
+                    s5,
+                    block,
+                    token,
+                    gpu_id,
+                    pdb,
+                    faulted,
+                    thrash_mitigate,
+                    scratch,
+                );
+                if thrash_mitigate && matches!(out, S5ExecOutcome::Done) {
+                    S6_THRASH_REMOTE_MAPS.fetch_add(1, Ordering::Relaxed);
+                }
+                out
+            }
+        };
+
+        if matches!(outcome, S5ExecOutcome::NeedEvict) {
+            // Strictly drop faulting BlockGuard BEFORE picking/locking victim BlockGuard (lock_order.rs)!
+            drop(block_guard);
+            let acquired = try_evict_for_gpu(r, gpu_id, range.owner, block.start);
+            block_guard = BlockGuard::lock(range.owner, block.window());
+            let s5 = unsafe { &mut *range.s5.add(block_idx) };
+            match acquired {
+                EvictAttempt::Reclaimed(chunk) | EvictAttempt::FromPool(chunk) => {
+                    let reclaimed = matches!(acquired, EvictAttempt::Reclaimed(_));
+                    if s5.residency.lost_on_session_stop
+                        || !uvm_ch_valid(gpu_id)
+                        || s5.residency.vram_chunk.is_some()
+                    {
+                        let flush = if uvm_ch_valid(chunk.gpu_id) {
+                            FlushOutcome::Done
+                        } else {
+                            FlushOutcome::Failed
+                        };
+                        release_or_quarantine_vram_chunk(chunk, flush);
+                    } else {
+                        s5.residency.apply_vram_chunk(chunk);
+                        s5.vram_gpu_minor = gpu_minor;
+                        let slot = {
+                            let mut vp = VramPoolGuard::lock();
+                            vram_pool(&mut vp).lru_register(chunk, range.owner, block.start, true)
+                        };
+                        s5.lru_slot = slot;
+                        pre_pinned = slot != mm::VRAM_LRU_NONE;
+                        if reclaimed {
+                            S6_EVICT_REUSES.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                EvictAttempt::ChannelErr(e) => return Serviced::Failed(e),
+                EvictAttempt::NothingEvictable => {}
+            }
+            continue;
+        }
+
+        return match outcome {
+            S5ExecOutcome::Done => Serviced::Mapped,
+            S5ExecOutcome::Gone => Serviced::Gone,
+            S5ExecOutcome::NotManaged | S5ExecOutcome::NoMemory | S5ExecOutcome::NeedEvict => {
+                Serviced::NotManaged
+            }
+            S5ExecOutcome::ChannelErr(e) => Serviced::Failed(e),
+        };
     }
+    Serviced::NotManaged
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn s5_service_fault(
+    r: &ManagedRead,
     range: &ManagedRange,
     b: &BlockBacking,
     block_idx: usize,
@@ -3614,11 +4400,12 @@ fn s5_service_fault(
     pdb: u64,
     access_mask: u32,
     op: mm::ServiceOperation,
-    block_guard: &BlockGuard,
+    block_guard: BlockGuard,
 ) -> nv_rs_core::uvm::r620_service::Serviced {
     let mut faulted = PageMask::empty();
     faulted.set(fault_page);
     s5_service_fault_mask(
+        r,
         range,
         b,
         block_idx,
@@ -3635,9 +4422,10 @@ fn s5_service_fault(
     )
 }
 
-/// Stage S5 CPU `.fault` / `.page_mkwrite` handler: returns `1` (`VM_FAULT_NOPAGE | VM_FAULT_MAJOR`) when pages
+/// Stage S5/S6 CPU `.fault` / `.page_mkwrite` handler: returns `1` (`VM_FAULT_NOPAGE | VM_FAULT_MAJOR`) when pages
 /// migrated from VRAM, `0` (`VM_FAULT_NOPAGE`) on minor fault, `ENOMEM` on OOM, or `EFAULT` (`VM_FAULT_SIGBUS`) on
-/// `lost_on_session_stop` or `UvmCh::Invalid`.
+/// `lost_on_session_stop` or `UvmCh::Invalid`. Under mode 4, updates per-block thrashing tracking, releases idle
+/// VRAM chunks on CPU-pinned thrashing blocks, and marks non-thrashing idle VRAM chunks `UNUSED` in the LRU.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn s5_cpu_fault(
@@ -3659,6 +4447,23 @@ fn s5_cpu_fault(
         return EFAULT;
     }
 
+    let evict_mode = mm::is_evict_mode(mode());
+    if evict_mode {
+        scratch.faulted.clear_all_in_place();
+        scratch.faulted.set(fault_page);
+        let now_ns = unsafe { nv_rs_clock_monotonic_ns() };
+        let (_hint, detected) = s5.thrashing.record_fault_and_get_hint(
+            &mm::ThrashingConfig::S6_DEFAULT,
+            now_ns,
+            ProcessorId::Cpu,
+            &scratch.faulted,
+            s5.policy.preferred_location,
+        );
+        if detected {
+            S6_THRASH_DETECTED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     let ch_valid = s5
         .residency
         .vram_chunk
@@ -3667,9 +4472,18 @@ fn s5_cpu_fault(
     if s5.residency.gpu_resident.is_empty() {
         // Pure CPU/nowhere block: populate and insert all live pages in one fault (matches S1/S4b CPU behavior).
         scratch.target = b.live_mask;
+    } else if evict_mode && s5.thrashing.is_pinned() && ch_valid {
+        // CPU-pinned thrashing block: pull all live VRAM pages to CPU in one CE copy so CPU + GPU remote SYS
+        // mappings stabilize immediately without further faults.
+        scratch.target = b.live_mask;
     } else {
         scratch.faulted.clear_all_in_place();
         scratch.faulted.set(fault_page);
+        let thrashing_pages = if evict_mode {
+            s5.thrashing.thrashing_pages_opt()
+        } else {
+            None
+        };
         let _ = mm::prefetch_get_hint_va_block(
             &mm::PrefetchConfig::DEFAULT,
             block,
@@ -3678,7 +4492,7 @@ fn s5_cpu_fault(
             &mut s5.prefetch,
             ProcessorId::Cpu,
             &scratch.faulted,
-            None,
+            thrashing_pages,
             &mut scratch.prefetch,
         );
         // On a mixed block when UvmCh is Invalid, never let prefetch pull unreachable VRAM neighbors
@@ -3710,6 +4524,30 @@ fn s5_cpu_fault(
         scratch,
     ) {
         Ok(major) => {
+            if evict_mode
+                && s5.residency.gpu_resident.is_empty()
+                && s5.residency.gpu_mapped_vid.is_empty()
+            {
+                if s5.thrashing.is_pinned() {
+                    if let Some(chunk) = s5.residency.vram_chunk.take() {
+                        let flush = if uvm_ch_valid(chunk.gpu_id) {
+                            FlushOutcome::Done
+                        } else {
+                            FlushOutcome::Failed
+                        };
+                        release_or_quarantine_vram_chunk_with_lru(
+                            chunk,
+                            Some(&mut s5.lru_slot),
+                            flush,
+                        );
+                    }
+                } else if let Some(chunk) = s5.residency.vram_chunk
+                    && s5.lru_slot != mm::VRAM_LRU_NONE
+                {
+                    let mut vp = VramPoolGuard::lock();
+                    let _ = vram_pool(&mut vp).lru_mark_unused(s5.lru_slot, chunk.slab_id);
+                }
+            }
             // Re-insert hardware PTEs when `fault_page` was already marked cpu_resident+cpu_mapped
             // (`.page_mkwrite` RO->RW upgrade or hardware PTE zapped by fork/mremap), even when a
             // prefetched VRAM/nowhere neighbor ran without including `fault_page` in `cpu_insert`.
@@ -3865,9 +4703,10 @@ fn execute_set_accessed_by(
     Ok(needs_fallback_flush)
 }
 
-/// Stage S5 `UVM_MIGRATE(GPU)` (`Need::MigrateToGpu`) and `UVM_SET_ACCESSED_BY(GPU)` (`Need::AccessedBy`).
+/// Stage S5/S6 `UVM_MIGRATE(GPU)` (`Need::MigrateToGpu`) and `UVM_SET_ACCESSED_BY(GPU)` (`Need::AccessedBy`).
 #[inline(never)]
 fn s5_prefetch(
+    r: &ManagedRead,
     range: &ManagedRange,
     token: u64,
     base: u64,
@@ -3892,28 +4731,105 @@ fn s5_prefetch(
         if block.end < base || block.start >= end || b.live == 0 {
             continue;
         }
-        let block_guard = BlockGuard::lock(range.owner, block.window());
-        let Some(scratch) = scratch_for_block(&block_guard) else {
-            return Err(status::NO_MEMORY);
-        };
-        let s5 = unsafe { &mut *range.s5.add(i) };
+        let mut block_guard = BlockGuard::lock(range.owner, block.window());
         match need {
             mm::Need::MigrateToGpu => {
-                scratch.target = mm::closing_mask(&block, &b.live_mask, base, end);
-                if scratch.target.is_empty() {
-                    continue;
-                }
-                match execute_make_resident_gpu(
-                    range, b, s5, &block, token, gpu_id, gpu_minor, None, false, scratch,
-                ) {
-                    S5ExecOutcome::Done => {}
-                    S5ExecOutcome::NoMemory => return Err(status::NO_MEMORY),
-                    S5ExecOutcome::Gone
-                    | S5ExecOutcome::NotManaged
-                    | S5ExecOutcome::ChannelErr(_) => return Err(status::INVALID_STATE),
+                let mut pre_pinned = false;
+                for attempt in 0..2 {
+                    let Some(scratch) = scratch_for_block(&block_guard) else {
+                        return Err(status::NO_MEMORY);
+                    };
+                    let s5 = unsafe { &mut *range.s5.add(i) };
+                    if attempt == 0 {
+                        // Explicit user migrate clears thrashing heuristics (`uvm_perf_thrashing.c:1303-1310`).
+                        s5.thrashing.reset();
+                    }
+                    scratch.target = mm::closing_mask(&block, &b.live_mask, base, end);
+                    if scratch.target.is_empty() {
+                        if pre_pinned
+                            && let Some(c) = s5.residency.vram_chunk
+                            && s5.lru_slot != mm::VRAM_LRU_NONE
+                        {
+                            let mut vp = VramPoolGuard::lock();
+                            let _ = vram_pool(&mut vp).lru_unpin(
+                                s5.lru_slot,
+                                c.slab_id,
+                                s5.residency.gpu_resident.is_empty(),
+                            );
+                        }
+                        break;
+                    }
+                    let was_pre_pinned = pre_pinned;
+                    pre_pinned = false;
+                    match execute_make_resident_gpu(
+                        range,
+                        b,
+                        s5,
+                        &block,
+                        token,
+                        gpu_id,
+                        gpu_minor,
+                        None,
+                        false,
+                        attempt == 0,
+                        was_pre_pinned,
+                        scratch,
+                    ) {
+                        S5ExecOutcome::Done => break,
+                        S5ExecOutcome::NeedEvict => {
+                            drop(block_guard);
+                            let acquired = try_evict_for_gpu(r, gpu_id, range.owner, block.start);
+                            block_guard = BlockGuard::lock(range.owner, block.window());
+                            let s5 = unsafe { &mut *range.s5.add(i) };
+                            match acquired {
+                                EvictAttempt::Reclaimed(chunk) | EvictAttempt::FromPool(chunk) => {
+                                    let reclaimed = matches!(acquired, EvictAttempt::Reclaimed(_));
+                                    if s5.residency.lost_on_session_stop
+                                        || !uvm_ch_valid(gpu_id)
+                                        || s5.residency.vram_chunk.is_some()
+                                    {
+                                        let flush = if uvm_ch_valid(chunk.gpu_id) {
+                                            FlushOutcome::Done
+                                        } else {
+                                            FlushOutcome::Failed
+                                        };
+                                        release_or_quarantine_vram_chunk(chunk, flush);
+                                    } else {
+                                        s5.residency.apply_vram_chunk(chunk);
+                                        s5.vram_gpu_minor = gpu_minor;
+                                        let slot = {
+                                            let mut vp = VramPoolGuard::lock();
+                                            vram_pool(&mut vp).lru_register(
+                                                chunk,
+                                                range.owner,
+                                                block.start,
+                                                true,
+                                            )
+                                        };
+                                        s5.lru_slot = slot;
+                                        pre_pinned = slot != mm::VRAM_LRU_NONE;
+                                        if reclaimed {
+                                            S6_EVICT_REUSES.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                                EvictAttempt::ChannelErr(_) => return Err(status::INVALID_STATE),
+                                EvictAttempt::NothingEvictable => {}
+                            }
+                            continue;
+                        }
+                        S5ExecOutcome::NoMemory => return Err(status::NO_MEMORY),
+                        S5ExecOutcome::Gone
+                        | S5ExecOutcome::NotManaged
+                        | S5ExecOutcome::ChannelErr(_) => return Err(status::INVALID_STATE),
+                    }
                 }
             }
             mm::Need::AccessedBy => {
+                let Some(scratch) = scratch_for_block(&block_guard) else {
+                    return Err(status::NO_MEMORY);
+                };
+                let s5 = unsafe { &mut *range.s5.add(i) };
                 needs_flush |= execute_set_accessed_by(b, s5, &block, token, gpu_id, pdb, scratch)?;
             }
             _ => {}
@@ -3922,9 +4838,10 @@ fn s5_prefetch(
     Ok(needs_flush)
 }
 
-/// Stage S5 `UVM_MIGRATE(CPU)` (`uvm_migrate.c:268, 881`): revokes VID PTEs, CE copies VRAM->CPU, updates residency,
-/// and when `mmap_locked` (caller holds `mmap_read_lock(current->mm)`) inserts CPU pages via `nv_rs_uvm_insert_pages_mm`.
-/// Releases an idle `vram_chunk` once the block's `gpu_resident` mask becomes empty.
+/// Stage S5/S6 `UVM_MIGRATE(CPU)` (`uvm_migrate.c:268, 881`): revokes VID PTEs, CE copies VRAM->CPU, updates
+/// residency, resets thrashing heuristics, and when `mmap_locked` (caller holds `mmap_read_lock(current->mm)`)
+/// inserts CPU pages via `nv_rs_uvm_insert_pages_mm`. Releases an idle `vram_chunk` (unregistering its S6 LRU slot)
+/// once the block's `gpu_resident` mask becomes empty.
 #[inline(never)]
 pub(super) fn migrate_to_cpu(
     range: &ManagedRange,
@@ -3948,6 +4865,7 @@ pub(super) fn migrate_to_cpu(
             return Err(status::NO_MEMORY);
         };
         let s5 = unsafe { &mut *range.s5.add(i) };
+        s5.thrashing.reset();
         scratch.target = mm::closing_mask(&block, &b.live_mask, base, end);
         if scratch.target.is_empty() {
             continue;
@@ -3981,7 +4899,7 @@ pub(super) fn migrate_to_cpu(
             } else {
                 FlushOutcome::Failed
             };
-            release_or_quarantine_vram_chunk(chunk, flush);
+            release_or_quarantine_vram_chunk_with_lru(chunk, Some(&mut s5.lru_slot), flush);
         }
     }
     Ok(())
@@ -4055,6 +4973,7 @@ pub(super) fn update_policy(
             let _block = BlockGuard::lock(owner, block.window());
             let s5 = unsafe { &mut *range.s5.add(i) };
             s5.policy = *policy;
+            s5.thrashing.reset();
         }
     }
 }
@@ -4122,7 +5041,11 @@ fn s5_teardown_block_post_flush(
                     // UvmCh timed out / became Invalid while waiting: never free CPU or release VRAM!
                     b.flags.fetch_or(BLOCK_LEAKED, Ordering::Release);
                     if let Some(chunk) = s5.residency.vram_chunk {
-                        release_or_quarantine_vram_chunk(chunk, FlushOutcome::Failed);
+                        release_or_quarantine_vram_chunk_with_lru(
+                            chunk,
+                            Some(&mut s5.lru_slot),
+                            FlushOutcome::Failed,
+                        );
                         cleared_vram = true;
                     }
                     break;
@@ -4133,14 +5056,31 @@ fn s5_teardown_block_post_flush(
                 freed_cpu = true;
             }
             mm::PlanStep::ReleaseVramChunk { chunk } => {
-                release_or_quarantine_vram_chunk(chunk, FlushOutcome::Done);
+                release_or_quarantine_vram_chunk_with_lru(
+                    chunk,
+                    Some(&mut s5.lru_slot),
+                    FlushOutcome::Done,
+                );
                 cleared_vram = true;
             }
             mm::PlanStep::QuarantineVramChunk { chunk } => {
-                release_or_quarantine_vram_chunk(chunk, FlushOutcome::Failed);
+                release_or_quarantine_vram_chunk_with_lru(
+                    chunk,
+                    Some(&mut s5.lru_slot),
+                    FlushOutcome::Failed,
+                );
                 cleared_vram = true;
             }
-            mm::PlanStep::DeferTeardown => {}
+            mm::PlanStep::DeferTeardown => {
+                // Dead block waiting for deferred invalidate must never be picked by S6 eviction!
+                if let Some(chunk) = s5.residency.vram_chunk
+                    && s5.lru_slot != mm::VRAM_LRU_NONE
+                {
+                    let mut vp = VramPoolGuard::lock();
+                    let _ = vram_pool(&mut vp).lru_unregister(s5.lru_slot, chunk.slab_id, false);
+                    s5.lru_slot = mm::VRAM_LRU_NONE;
+                }
+            }
             _ => {}
         }
     }
@@ -4155,7 +5095,7 @@ fn s5_teardown_block_post_flush(
     s5.residency.apply_teardown_complete(freed_cpu, cleared_vram);
 }
 
-/// Stage S5 `close_range` block teardown under `ManagedWrite`, after GPU PTEs were unmapped and invalidated.
+/// Stage S5/S6 `close_range` block teardown under `ManagedWrite`, after GPU PTEs were unmapped and invalidated.
 #[inline(never)]
 fn s5_close_range_blocks(
     range: &mut ManagedRange,
@@ -4187,7 +5127,11 @@ fn s5_close_range_blocks(
                     }
                 }
                 if let Some(chunk) = s5.residency.vram_chunk {
-                    release_or_quarantine_vram_chunk(chunk, flush_outcome);
+                    release_or_quarantine_vram_chunk_with_lru(
+                        chunk,
+                        Some(&mut s5.lru_slot),
+                        flush_outcome,
+                    );
                     s5.residency.apply_teardown_complete(false, flush_outcome != FlushOutcome::Deferred);
                 }
             }
@@ -4201,12 +5145,22 @@ fn s5_close_range_blocks(
     }
 }
 
-/// Stage S5 `retire` under `ManagedWrite`: preserves both `blocks` and `s5` on `Deferred`, or runs post-flush
+/// Stage S5/S6 `retire` under `ManagedWrite`: preserves both `blocks` and `s5` on `Deferred`, or runs post-flush
 /// teardown on every block and frees `s5` + `blocks` on `Done` / `Failed`.
 #[inline(never)]
 fn s5_retire_range(range: &mut ManagedRange, flush: TlbFlush) {
     let flush_outcome = outcome(flush);
     if mm::backing_fate(flush_outcome) == mm::BackingFate::Wait {
+        for i in 0..(range.nblocks as usize) {
+            let s5 = unsafe { &mut *range.s5.add(i) };
+            if let Some(chunk) = s5.residency.vram_chunk
+                && s5.lru_slot != mm::VRAM_LRU_NONE
+            {
+                let mut vp = VramPoolGuard::lock();
+                let _ = vram_pool(&mut vp).lru_unregister(s5.lru_slot, chunk.slab_id, false);
+                s5.lru_slot = mm::VRAM_LRU_NONE;
+            }
+        }
         range.active = false;
         range.retired = true;
         range.mapping = ptr::null_mut();
@@ -4226,7 +5180,11 @@ fn s5_retire_range(range: &mut ManagedRange, flush: TlbFlush) {
                 b.flags.fetch_or(BLOCK_LEAKED, Ordering::Release);
             }
             if let Some(chunk) = s5.residency.vram_chunk {
-                release_or_quarantine_vram_chunk(chunk, flush_outcome);
+                release_or_quarantine_vram_chunk_with_lru(
+                    chunk,
+                    Some(&mut s5.lru_slot),
+                    flush_outcome,
+                );
             }
         }
     }
