@@ -1475,3 +1475,64 @@ fn irq_write_failure_paths_reject_double_arm_report_top_half_bh_mask_and_pause_f
     assert!(st.leaf_mask_unconfirmed());
     assert_eq!(st.storm.last_reason, StormReason::WriteFailed as u8);
 }
+
+#[test]
+fn same_registration_rearm_after_quiesce_requires_bh_drain_reconciliation() {
+    let lb = LeafBit::of(216).unwrap();
+    let mut st = FaultIrqState::EMPTY;
+    assert!(st.prepare(lb, 0, IRQ_MODE_MSI));
+    assert_eq!(st.unmask_hw_step(&mut TraceRegs::new(0)), ArmResult::Armed);
+
+    // Top-half fires and sets bh_masked = true, queuing the IRQ thread just before quiesce.
+    let mut r_top = TraceRegs::new(lb.mask());
+    assert_eq!(st.top_half_step(&mut r_top), TopAction::WakeThread);
+    assert!(st.bh_masked);
+    // While still armed (even with bh_masked == true), unmask_hw_step must report AlreadyArmed
+    // and finish_quiesce_drain must reject mutating state.
+    assert_eq!(
+        st.unmask_hw_step(&mut TraceRegs::new(0)),
+        ArmResult::AlreadyArmed
+    );
+    assert!(!st.finish_quiesce_drain(5));
+    assert!(st.bh_masked);
+
+    // Quiesce fails device readback -> finish_quiesce_drain still rejects until confirmed.
+    assert!(!st.mask_hw_step(&mut TraceRegs::new(u32::MAX), true));
+    assert!(!st.finish_quiesce_drain(5));
+    assert!(st.bh_masked);
+
+    // Quiesce confirms device masking, and adapter clears armed before IRQ thread enters so the
+    // UVM BH callback is skipped (leaving bh_masked == true after synchronize_irq).
+    assert!(st.mask_hw_step(&mut TraceRegs::new(0), true));
+    assert!(!st.handling());
+    assert!(st.leaf_quiesced());
+    assert!(st.bh_masked);
+
+    // Attempting same-registration rearm without reconciling bh_masked must refuse (Inactive, 0 writes)
+    // rather than skipping LEAF_EN_SET + GET and stranding fault delivery.
+    let mut r_rearm_fail = TraceRegs::new(0);
+    assert_eq!(st.unmask_hw_step(&mut r_rearm_fail), ArmResult::Inactive);
+    assert!(!st.handling());
+    assert!(r_rearm_fail.ops.is_empty());
+
+    // After adapter confirms IRQ thread drain, finish_quiesce_drain clears bh_masked and updates
+    // initial_get so same-registration rearm writes LEAF_EN_SET + updated GET + TOP_EN_SET.
+    assert!(st.finish_quiesce_drain(5));
+    assert!(!st.bh_masked);
+    assert_eq!(st.initial_get, 5);
+    let mut r_rearm_ok = TraceRegs::new(0);
+    assert_eq!(st.unmask_hw_step(&mut r_rearm_ok), ArmResult::Armed);
+    assert!(st.handling());
+    assert!(r_rearm_ok
+        .ops
+        .iter()
+        .any(|op| matches!(op, RegOp::Write(off, _) if *off == lb.leaf_en_set_reg())));
+    assert!(r_rearm_ok
+        .ops
+        .iter()
+        .any(|op| matches!(op, RegOp::Write(VF_FAULT_BUFFER_GET, val) if *val == 5)));
+    assert!(r_rearm_ok
+        .ops
+        .iter()
+        .any(|op| matches!(op, RegOp::Write(VF_CPU_INTR_TOP_EN_SET, _))));
+}

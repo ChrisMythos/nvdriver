@@ -133,7 +133,9 @@ pub enum ArmResult {
     Armed,
     /// Handler is already armed (`handling() == true`); no MMIO writes were issued.
     AlreadyArmed,
-    /// State machine was not prepared in [`IrqMode::IrqActive`] with a valid leaf.
+    /// State machine was not prepared in [`IrqMode::IrqActive`] with a valid leaf, or pending bottom-half state
+    /// (`bh_masked`) has not been reconciled after quiesce drain via [`FaultIrqState::finish_quiesce_drain`] or
+    /// [`FaultIrqState::reset_to_poll`] + [`FaultIrqState::prepare`].
     Inactive,
     /// A BAR0 register write failed; `handling` remains `false`. If the leaf was already enabled before the failure,
     /// a best-effort mask+clear rollback was attempted and `rollback_ok` reports whether those rollback writes succeeded.
@@ -533,6 +535,23 @@ impl FaultIrqState {
         self.leaf_quiesced = true;
     }
 
+    /// Reconciles pending bottom-half state (`bh_masked = false`) and refreshes `initial_get` after
+    /// `nv_rs_irq_quiesce` has confirmed device-side leaf masking AND drained/synchronized any queued IRQ thread
+    /// (so no top-half or bottom-half handler for this registration can still be running).
+    ///
+    /// Rejects and returns `false` without mutating state while `handling()` is `true` or device-side quiescence
+    /// is unconfirmed (`leaf_mask_unconfirmed() || !leaf_quiesced()`). Required before same-registration
+    /// [`Self::unmask_hw_step`] rearm when a top-half set `bh_masked` prior to quiesce and the adapter skipped
+    /// invoking the bottom-half callback.
+    pub fn finish_quiesce_drain(&mut self, cached_get: u32) -> bool {
+        if self.handling || self.leaf_mask_unconfirmed || !self.leaf_quiesced {
+            return false;
+        }
+        self.bh_masked = false;
+        self.initial_get = cached_get & PTR_MASK;
+        true
+    }
+
     fn transition_mode(&mut self, next: IrqMode) -> bool {
         if !self.mode.can_transition_to(next) {
             return false;
@@ -737,8 +756,11 @@ impl FaultIrqState {
     /// `TOP_EN_SET(0) = top_bit` -> (`0x0008_8704 = 0` iff `IRQ_MODE_MSI`), setting `handling = true`
     /// only after every required register write succeeds. If a later write fails after enabling the leaf
     /// (or if a prior arm attempt left `leaf_mask_unconfirmed()` set), attempts to mask, clear, and readback-verify
-    /// the leaf before reporting `rollback_ok: true`. Deferred-leaf arming (`bh_masked` or `pause_count > 0`)
-    /// requires confirmed device-side leaf quiescence first and refuses to arm over an unconfirmed leaf.
+    /// the leaf before reporting `rollback_ok: true`. Refuses to arm (returning [`ArmResult::Inactive`]) if
+    /// `bh_masked` is still set from a pre-quiesce top-half (reconcile after IRQ thread drain via
+    /// [`Self::finish_quiesce_drain`] or [`Self::reset_to_poll`] + [`Self::prepare`] so rearm cannot strand
+    /// fault delivery). Deferred-leaf arming (`pause_count > 0`) requires confirmed device-side leaf quiescence
+    /// first and refuses to arm over an unconfirmed leaf.
     pub fn unmask_hw_step(&mut self, regs: &mut impl IrqRegs) -> ArmResult {
         if !self.leaf_valid || self.mode != IrqMode::IrqActive {
             return ArmResult::Inactive;
@@ -746,8 +768,11 @@ impl FaultIrqState {
         if self.handling {
             return ArmResult::AlreadyArmed;
         }
+        if self.bh_masked {
+            return ArmResult::Inactive;
+        }
         let mut leaf_enabled = false;
-        if !self.bh_masked && self.pause_count == 0 {
+        if self.pause_count == 0 {
             let (ok, enabled) = Self::unmask_and_rearm_leaf(regs, self.leaf, self.initial_get);
             leaf_enabled = enabled;
             if enabled {
