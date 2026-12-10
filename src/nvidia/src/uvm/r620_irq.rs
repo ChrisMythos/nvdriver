@@ -506,6 +506,13 @@ impl FaultIrqState {
         self.leaf_mask_unconfirmed
     }
 
+    /// Explicitly acknowledges that hardware quiescence has been independently established (e.g.
+    /// device shutdown, PCI removal, or full GPU reset), clearing [`Self::leaf_mask_unconfirmed`] so
+    /// [`Self::reset_to_poll`] or [`Self::prepare`] may subsequently retire or replace the leaf.
+    pub fn confirm_hardware_quiesced(&mut self) {
+        self.leaf_mask_unconfirmed = false;
+    }
+
     fn transition_mode(&mut self, next: IrqMode) -> bool {
         if !self.mode.can_transition_to(next) {
             return false;
@@ -517,9 +524,11 @@ impl FaultIrqState {
     /// Publishes leaf/initial GET under `FaultIntr` BEFORE `nv_rs_irq_prepare()` (so the
     /// synchronous `ops->mask()` callback during prepare masks the real hardware leaf).
     /// Returns `false` without mutating state if the current mode cannot legally transition to
-    /// [`IrqMode::IrqActive`] (for example while already `IrqActive` or in `ProbeOnly`).
+    /// [`IrqMode::IrqActive`] (for example while already `IrqActive` or in `ProbeOnly`) OR if a prior
+    /// leaf still has `leaf_mask_unconfirmed() == true` (quiesce via [`Self::mask_hw_step`] /
+    /// [`Self::disable_leaf_step`] or [`Self::confirm_hardware_quiesced`] first).
     pub fn prepare(&mut self, leaf: LeafBit, initial_get: u32, irq_mode: u32) -> bool {
-        if !self.transition_mode(IrqMode::IrqActive) {
+        if self.leaf_mask_unconfirmed || !self.transition_mode(IrqMode::IrqActive) {
             return false;
         }
         self.handling = false;
@@ -538,10 +547,11 @@ impl FaultIrqState {
     }
 
     /// Resets state to a non-IRQ polling/probe mode (`PollOnly`, `FallbackPoll`, or `ProbeOnly`).
-    /// Rejects `IrqMode::IrqActive` (returning `false` without mutating state); use [`Self::prepare`] to enter
-    /// `IrqActive` with a valid leaf.
+    /// Rejects `IrqMode::IrqActive` and rejects discarding an unconfirmed leaf (`leaf_mask_unconfirmed() == true`)
+    /// without mutating state; establish quiescence via [`Self::mask_hw_step`] / [`Self::disable_leaf_step`] or
+    /// [`Self::confirm_hardware_quiesced`] before resetting.
     pub fn reset_to_poll(&mut self, mode: IrqMode) -> bool {
-        if !mode.is_poll_mode() || !self.transition_mode(mode) {
+        if self.leaf_mask_unconfirmed || !mode.is_poll_mode() || !self.transition_mode(mode) {
             return false;
         }
         self.handling = false;
@@ -569,15 +579,18 @@ impl FaultIrqState {
         )
     }
 
-    /// Masks (`LEAF_EN_CLEAR`) then clears (`LEAF`) the replayable fault leaf bit
-    /// (`uvm_turing_fault_buffer.c:69-85`). Returns `(en_clear_ok, status_clear_ok)` so callers can
-    /// distinguish a rejected mask write from a status-clear failure after masking took effect.
+    /// Masks (`LEAF_EN_CLEAR`) then, only if masking succeeded, clears (`LEAF`) the replayable fault
+    /// leaf bit (`uvm_turing_fault_buffer.c:69-85`). Returns `(en_clear_ok, status_clear_ok)` so callers
+    /// can distinguish a rejected mask write (never clearing status over an active leaf) from a
+    /// status-clear failure after masking took effect.
     fn mask_and_clear_leaf_detail(regs: &mut impl IrqRegs, leaf: LeafBit) -> (bool, bool) {
         let mask = leaf.mask();
-        let en_clear_ok = regs.write32(leaf.leaf_en_clear_reg(), mask);
+        if !regs.write32(leaf.leaf_en_clear_reg(), mask) {
+            return (false, false);
+        }
         regs.wmb();
         let status_clear_ok = regs.write32(leaf.leaf_reg(), mask);
-        (en_clear_ok, status_clear_ok)
+        (true, status_clear_ok)
     }
 
     /// Unmasks the leaf bit, clears any stale pulse, issues `wmb()`, and executes two-step
@@ -615,14 +628,23 @@ impl FaultIrqState {
         w1 && w2 && w3
     }
 
+    /// Flushes preceding posted BAR0 mask writes via a readback of `LEAF_EN_CLEAR` and checks that
+    /// the device did not report `0xFFFF_FFFF` (link lost) and that `leaf.mask()` is clear.
+    fn verify_leaf_masked_device(regs: &mut impl IrqRegs, leaf: LeafBit) -> bool {
+        let val = regs.read32(leaf.leaf_en_clear_reg());
+        val != u32::MAX && (val & leaf.mask()) == 0
+    }
+
     /// Disables the leaf bit only (`before_channel_destroy` / `session_end` prior to `nv_rs_irq_quiesce`).
-    /// Sets `leaf_mask_unconfirmed()` if `LEAF_EN_CLEAR` failed; clears it once `LEAF_EN_CLEAR` succeeds.
+    /// Issues a BAR0 readback of `LEAF_EN_CLEAR` to flush posted PCI writes and confirm device-side masking;
+    /// sets `leaf_mask_unconfirmed()` if either `LEAF_EN_CLEAR` or the device readback fails.
     pub fn disable_leaf_step(&mut self, regs: &mut impl IrqRegs) -> bool {
         self.handling = false;
         if self.leaf_valid {
             let (en_ok, status_ok) = Self::mask_and_clear_leaf_detail(regs, self.leaf);
-            self.leaf_mask_unconfirmed = !en_ok;
-            en_ok && status_ok
+            let device_ok = en_ok && Self::verify_leaf_masked_device(regs, self.leaf);
+            self.leaf_mask_unconfirmed = !device_ok;
+            device_ok && status_ok
         } else {
             self.leaf_mask_unconfirmed = false;
             true
@@ -630,24 +652,27 @@ impl FaultIrqState {
     }
 
     /// `R620_IRQ_OPS.mask` hardware masking step (`irq_adapter.c:116, 294`).
-    /// Masks & clears leaf, and when `mask_top` is true (no other subtree-1 source attached),
-    /// clears `CPU_INTR_TOP_EN_CLEAR(0) = top_bit`.
+    /// Masks & clears leaf, clears `CPU_INTR_TOP_EN_CLEAR(0) = top_bit` when `mask_top` is true (no other
+    /// subtree-1 source attached), and performs a BAR0 readback of `LEAF_EN_CLEAR` to flush posted PCI writes
+    /// and confirm device-side masking before returning `true`.
     ///
-    /// Returns `true` iff all required leaf/top mask writes succeeded (`false` leaves `leaf_mask_unconfirmed()`
-    /// set whenever `LEAF_EN_CLEAR` failed). `R620_IRQ_OPS.mask` bindings MUST propagate a `false` return as a
-    /// non-zero error to `irq_adapter` — or independently verify hardware shutdown/removal before returning `0` —
-    /// so failed-arm rollback and live quiesce never retire a handler whose interrupt source may still be enabled.
+    /// Returns `true` iff all required leaf/top mask writes AND the device-side readback succeeded (`false`
+    /// leaves `leaf_mask_unconfirmed()` set whenever device-side masking was not confirmed). `R620_IRQ_OPS.mask`
+    /// bindings MUST propagate a `false` return as a non-zero error to `irq_adapter` — or independently verify
+    /// hardware shutdown/removal and call [`Self::confirm_hardware_quiesced`] before acknowledging `0` — so
+    /// failed-arm rollback and live quiesce never retire a handler whose interrupt source may still be enabled.
     pub fn mask_hw_step(&mut self, regs: &mut impl IrqRegs, mask_top: bool) -> bool {
         self.handling = false;
         if self.leaf_valid {
             let (en_ok, status_ok) = Self::mask_and_clear_leaf_detail(regs, self.leaf);
-            self.leaf_mask_unconfirmed = !en_ok;
             let top_ok = if mask_top {
                 regs.write32(VF_CPU_INTR_TOP_EN_CLEAR, self.leaf.top_bit())
             } else {
                 true
             };
-            en_ok && status_ok && top_ok
+            let device_ok = en_ok && Self::verify_leaf_masked_device(regs, self.leaf);
+            self.leaf_mask_unconfirmed = !device_ok;
+            device_ok && status_ok && top_ok
         } else {
             self.leaf_mask_unconfirmed = false;
             true
@@ -655,7 +680,7 @@ impl FaultIrqState {
     }
 
     fn rollback_arm(&mut self, regs: &mut impl IrqRegs, leaf_enabled: bool) -> ArmResult {
-        let rollback_ok = if leaf_enabled {
+        let rollback_ok = if leaf_enabled || self.leaf_mask_unconfirmed {
             let (en_ok, status_ok) = Self::mask_and_clear_leaf_detail(regs, self.leaf);
             self.leaf_mask_unconfirmed = !en_ok;
             en_ok && status_ok
@@ -668,8 +693,10 @@ impl FaultIrqState {
     /// `R620_IRQ_OPS.unmask` initial arming step (`nv_rs_irq_arm`, S7 §1.5(b) & W3):
     /// `LEAF_EN_SET` -> `LEAF` clear -> `wmb()` -> two-step `write_get(initial_get)` ->
     /// `TOP_EN_SET(0) = top_bit` -> (`0x0008_8704 = 0` iff `IRQ_MODE_MSI`), setting `handling = true`
-    /// only after every required register write succeeds. If a later write fails after enabling the leaf,
-    /// attempts to mask and clear the leaf and reports whether that rollback succeeded.
+    /// only after every required register write succeeds. If a later write fails after enabling the leaf
+    /// (or if a prior arm attempt left `leaf_mask_unconfirmed()` set), attempts to mask and clear the leaf
+    /// and reports whether that rollback succeeded. Deferred-leaf arming (`bh_masked` or `pause_count > 0`)
+    /// requires confirmed leaf masking first and refuses to arm over an unconfirmed leaf.
     pub fn unmask_hw_step(&mut self, regs: &mut impl IrqRegs) -> ArmResult {
         if !self.leaf_valid || self.mode != IrqMode::IrqActive {
             return ArmResult::Inactive;
@@ -684,6 +711,8 @@ impl FaultIrqState {
             if !ok {
                 return self.rollback_arm(regs, leaf_enabled);
             }
+        } else if self.leaf_mask_unconfirmed {
+            return self.rollback_arm(regs, false);
         }
         if !regs.write32(VF_CPU_INTR_TOP_EN_SET, self.leaf.top_bit()) {
             return self.rollback_arm(regs, leaf_enabled);
@@ -818,7 +847,7 @@ impl FaultIrqState {
         }
         let (ok, enabled) = Self::unmask_and_rearm_leaf(regs, self.leaf, cached_get);
         if !ok {
-            let leaf_masked = if enabled {
+            let leaf_masked = if enabled || self.leaf_mask_unconfirmed {
                 let (en_ok, _) = Self::mask_and_clear_leaf_detail(regs, self.leaf);
                 self.leaf_mask_unconfirmed = !en_ok;
                 en_ok
@@ -837,6 +866,7 @@ impl FaultIrqState {
                 leaf_masked,
             };
         }
+        self.leaf_mask_unconfirmed = false;
         BhOutcome::Rearmed
     }
 
@@ -886,7 +916,9 @@ impl FaultIrqState {
             && self.leaf_valid
         {
             let (ok, enabled) = Self::unmask_and_rearm_leaf(regs, self.leaf, cached_get);
-            if !ok && enabled {
+            if ok {
+                self.leaf_mask_unconfirmed = false;
+            } else if enabled || self.leaf_mask_unconfirmed {
                 let (en_ok, _) = Self::mask_and_clear_leaf_detail(regs, self.leaf);
                 self.leaf_mask_unconfirmed = !en_ok;
             }

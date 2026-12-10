@@ -100,10 +100,11 @@ fn exact_register_order_initial_enable_top_half_bh_and_disable_msi() {
     let mut st = FaultIrqState::EMPTY;
     st.prepare(lb, 0x15, IRQ_MODE_MSI);
 
-    // 1. Pre-prepare ops->mask: LEAF_EN_CLEAR -> wmb -> LEAF clear -> TOP_EN_CLEAR
+    // 1. Pre-prepare ops->mask: LEAF_EN_CLEAR -> wmb -> LEAF clear -> TOP_EN_CLEAR -> readback flush
     let mut regs = TraceRegs::new(0);
-    st.mask_hw_step(&mut regs, true);
+    assert!(st.mask_hw_step(&mut regs, true));
     assert!(!st.handling());
+    assert!(!st.leaf_mask_unconfirmed());
     assert_eq!(
         regs.ops,
         vec![
@@ -111,6 +112,7 @@ fn exact_register_order_initial_enable_top_half_bh_and_disable_msi() {
             RegOp::Wmb,
             RegOp::Write(lb.leaf_reg(), 1),
             RegOp::Write(VF_CPU_INTR_TOP_EN_CLEAR, 2),
+            RegOp::Read(lb.leaf_en_clear_reg()),
         ]
     );
 
@@ -182,16 +184,18 @@ fn exact_register_order_initial_enable_top_half_bh_and_disable_msi() {
         )
     )));
 
-    // 5. Disable leaf step (before_channel_destroy): LEAF_EN_CLEAR -> wmb -> LEAF clear
+    // 5. Disable leaf step (before_channel_destroy): LEAF_EN_CLEAR -> wmb -> LEAF clear -> readback flush
     let mut regs = TraceRegs::new(0);
-    st.disable_leaf_step(&mut regs);
+    assert!(st.disable_leaf_step(&mut regs));
     assert!(!st.handling());
+    assert!(!st.leaf_mask_unconfirmed());
     assert_eq!(
         regs.ops,
         vec![
             RegOp::Write(lb.leaf_en_clear_reg(), 1),
             RegOp::Wmb,
             RegOp::Write(lb.leaf_reg(), 1),
+            RegOp::Read(lb.leaf_en_clear_reg()),
         ]
     );
 }
@@ -575,6 +579,8 @@ impl IrqRegs for SimHw {
     fn read32(&mut self, offset: u32) -> u32 {
         if offset == self.lb.leaf_reg() {
             self.leaf_status
+        } else if offset == self.lb.leaf_en_clear_reg() || offset == self.lb.leaf_en_set_reg() {
+            self.leaf_en
         } else {
             0
         }
@@ -958,7 +964,9 @@ fn unmask_hw_step_propagates_write_failures_and_rolls_back_leaf() {
         ]
     );
 
-    // 3. TOP_EN_SET AND rollback writes all fail -> Failed { rollback_ok: false }, handling stays false.
+    // 3. TOP_EN_SET AND rollback writes all fail -> Failed { rollback_ok: false }, handling stays false,
+    //    leaf_mask_unconfirmed() stays true, and a subsequent arm retry failing at LEAF_EN_SET STILL reports
+    //    rollback_ok: false while masking fails (and clears the flag once rollback masking succeeds).
     let mut st = FaultIrqState::EMPTY;
     st.prepare(lb, 0x10, IRQ_MODE_MSI);
     let mut regs = TraceRegs::new(0);
@@ -968,8 +976,26 @@ fn unmask_hw_step_propagates_write_failures_and_rolls_back_leaf() {
         ArmResult::Failed { rollback_ok: false }
     );
     assert!(!st.handling());
+    assert!(st.leaf_mask_unconfirmed());
 
-    // 4. reset_to_poll and prepare enforce checked lifecycle transitions.
+    // Arm retry fails at LEAF_EN_SET AND rollback mask also fails -> rollback_ok: false!
+    let mut retry_fail = TraceRegs::new(0);
+    retry_fail.fail_after_write = Some(0);
+    assert_eq!(
+        st.unmask_hw_step(&mut retry_fail),
+        ArmResult::Failed { rollback_ok: false }
+    );
+    assert!(st.leaf_mask_unconfirmed());
+
+    // 4. reset_to_poll and prepare MUST refuse to discard/replace an unconfirmed leaf until quiescence is confirmed.
+    assert!(!st.reset_to_poll(IrqMode::PollOnly));
+    assert!(!st.reset_to_poll(IrqMode::FallbackPoll));
+    assert!(st.leaf_valid());
+    assert!(st.leaf_mask_unconfirmed());
+    // Explicit mask confirmation (or confirm_hardware_quiesced on device removal) unlocks reset/prepare.
+    assert!(st.mask_hw_step(&mut TraceRegs::new(0), true));
+    assert!(!st.leaf_mask_unconfirmed());
+
     assert!(!st.reset_to_poll(IrqMode::IrqActive));
     assert!(!st.reset_to_poll(IrqMode::ProbeOnly));
     assert!(!st.prepare(lb, 0x20, IRQ_MODE_MSI));
@@ -1135,12 +1161,14 @@ fn irq_write_failure_paths_reject_double_arm_report_top_half_bh_mask_and_pause_f
     assert!(regs2.ops.is_empty());
     assert!(st.handling());
 
-    // 2a. pause_step failure on LEAF_EN_CLEAR returns MaskFailed and leaves pause_count/flush_gen untouched.
+    // 2a. pause_step failure on LEAF_EN_CLEAR returns MaskFailed, leaves pause_count/flush_gen untouched,
+    //     and MUST NOT clear LEAF status (preserving any pending fault pulse).
     let mut r_fail = TraceRegs::new(0);
     r_fail.fail_on_write = Some(0);
     assert_eq!(st.pause_step(&mut r_fail), PauseResult::MaskFailed);
     assert_eq!(st.pause_count, 0);
     assert_eq!(st.flush_gen, 0);
+    assert_eq!(r_fail.ops, vec![RegOp::Write(lb.leaf_en_clear_reg(), 1)]);
 
     // 2b. Partial pause failure (LEAF_EN_CLEAR succeeds, status clear fails) returns StatusClearFailedNeedsResume
     //     and commits pause_count/flush_gen so calling resume_step restores delivery cleanly.
@@ -1286,8 +1314,109 @@ fn irq_write_failure_paths_reject_double_arm_report_top_half_bh_mask_and_pause_f
         !hw2.deliver_top_half(&mut st2),
         "WriteFailed {{ wake_thread: false }} must not schedule BH"
     );
+    assert!(!hw2.run_thread, "no-wake path must leave run_thread false");
+    assert_eq!(st2.stats.bh_runs, 0);
     assert_eq!(hw2.run_bh(&mut st2, 16, 5_000), 0);
+    assert_eq!(st2.stats.bh_runs, 0);
     assert_eq!(st2.storm.last_reason, StormReason::WriteFailed as u8);
+
+    // 4d. Deferred/paused arm MUST NOT succeed over an unconfirmed leaf; once confirmed masked, deferred arm works.
+    let mut st_def = FaultIrqState::EMPTY;
+    assert!(st_def.prepare(lb, 0, IRQ_MODE_MSI));
+    let mut r_bad_mask = TraceRegs::new(0);
+    r_bad_mask.fail_on_write = Some(0); // LEAF_EN_CLEAR fails -> leaf_mask_unconfirmed = true
+    assert!(!st_def.mask_hw_step(&mut r_bad_mask, false));
+    assert!(st_def.leaf_mask_unconfirmed());
+    assert_eq!(
+        st_def.pause_step(&mut TraceRegs::new(0)),
+        PauseResult::Paused
+    );
+    assert_eq!(st_def.pause_count, 1);
+    let mut r_def_fail = TraceRegs::new(0);
+    r_def_fail.fail_after_write = Some(0);
+    assert_eq!(
+        st_def.unmask_hw_step(&mut r_def_fail),
+        ArmResult::Failed { rollback_ok: false }
+    );
+    assert!(!st_def.handling());
+    assert!(st_def.leaf_mask_unconfirmed());
+    assert!(!r_def_fail
+        .ops
+        .iter()
+        .any(|op| matches!(op, RegOp::Write(VF_CPU_INTR_TOP_EN_SET, _))));
+    // Confirm mask via mask_hw_step -> deferred arm while paused now succeeds!
+    assert!(st_def.mask_hw_step(&mut TraceRegs::new(0), false));
+    assert!(!st_def.leaf_mask_unconfirmed());
+    assert_eq!(
+        st_def.unmask_hw_step(&mut TraceRegs::new(0)),
+        ArmResult::Armed
+    );
+    assert!(st_def.handling());
+
+    // 4e. resume_step clears leaf_mask_unconfirmed after a successful rearm retry, while preserving it on deferred no-write.
+    let mut st_res = FaultIrqState::EMPTY;
+    assert!(st_res.prepare(lb, 0, IRQ_MODE_MSI));
+    assert_eq!(
+        st_res.unmask_hw_step(&mut TraceRegs::new(0)),
+        ArmResult::Armed
+    );
+    assert_eq!(
+        st_res.pause_step(&mut TraceRegs::new(0)),
+        PauseResult::Paused
+    );
+    let mut r_res_fail = TraceRegs::new(0);
+    // 0:LEAF_EN_SET ok, 1:LEAF clear ok, 2:GET fails -> rollback LEAF_EN_CLEAR fails -> leaf_mask_unconfirmed = true
+    r_res_fail.fail_after_write = Some(2);
+    assert!(!st_res.resume_step(&mut r_res_fail, 0x10));
+    assert!(st_res.leaf_mask_unconfirmed());
+    // Deferred no-write resume (while bh_masked) preserves the warning:
+    st_res.bh_masked = true;
+    assert!(st_res.resume_step(&mut TraceRegs::new(0), 0x10));
+    assert!(st_res.leaf_mask_unconfirmed());
+    // Actual successful resume retry clears the warning:
+    st_res.bh_masked = false;
+    assert!(st_res.resume_step(&mut TraceRegs::new(0), 0x10));
+    assert!(!st_res.leaf_mask_unconfirmed());
+
+    // 4f. FallbackPoll with unconfirmed leaf blocks both reset_to_poll and prepare until confirm_hardware_quiesced.
+    let mut st_fb = FaultIrqState::EMPTY;
+    assert!(st_fb.prepare(lb, 0, IRQ_MODE_MSI));
+    assert_eq!(
+        st_fb.unmask_hw_step(&mut TraceRegs::new(0)),
+        ArmResult::Armed
+    );
+    let mut r_fb_fail = TraceRegs::new(1);
+    r_fb_fail.fail_on_write = Some(0);
+    assert_eq!(
+        st_fb.top_half_step(&mut r_fb_fail),
+        TopAction::WriteFailed {
+            wake_thread: true,
+            leaf_masked: false,
+        }
+    );
+    assert!(st_fb.leaf_mask_unconfirmed());
+    assert!(!st_fb.reset_to_poll(IrqMode::PollOnly));
+    assert!(!st_fb.prepare(lb, 0, IRQ_MODE_MSI));
+    assert!(st_fb.leaf_valid());
+    assert_eq!(
+        st_fb.bh_unmask_rearm_step(
+            &mut TraceRegs::new(0),
+            st_fb.irq_flush_gen,
+            0,
+            false,
+            1_000,
+            0
+        ),
+        BhOutcome::Inactive { leaf_masked: false }
+    );
+    // Device-side readback failure (0xFFFF_FFFF) keeps leaf_mask_unconfirmed set:
+    assert!(!st_fb.mask_hw_step(&mut TraceRegs::new(u32::MAX), true));
+    assert!(st_fb.leaf_mask_unconfirmed());
+    // Independent hardware shutdown acknowledgment unlocks reset_to_poll and prepare:
+    st_fb.confirm_hardware_quiesced();
+    assert!(!st_fb.leaf_mask_unconfirmed());
+    assert!(st_fb.reset_to_poll(IrqMode::PollOnly));
+    assert!(st_fb.prepare(lb, 0, IRQ_MODE_MSI));
 
     // 5. BH fallback reports leaf_masked: false when LEAF_EN_CLEAR fails on channel_lost,
     //    and reports StormReason::WriteFailed on GET write failure.
