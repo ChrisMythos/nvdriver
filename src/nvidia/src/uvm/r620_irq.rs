@@ -154,9 +154,11 @@ pub enum TopAction {
     /// Handler has disarmed into [`IrqMode::FallbackPoll`] with [`StormReason::WriteFailed`]; caller must initiate
     /// polling/recovery.
     /// - `wake_thread`: `true` when a pending fault leaf was observed so the bottom half should still drain.
-    /// - `leaf_masked`: `true` iff `LEAF_EN_CLEAR` succeeded (hardware leaf enable cleared); `false` means the leaf
-    ///   may still be enabled on hardware (and top-level delivery was NOT rearmed) so the caller must establish
-    ///   hardware quiescence before retiring the IRQ owner.
+    /// - `leaf_masked`: `true` iff the posted `LEAF_EN_CLEAR` write succeeded (no BAR0 readback is issued in
+    ///   hardirq, so `leaf_quiesced()` remains `false` until confirmed via [`FaultIrqState::mask_hw_step`] /
+    ///   [`FaultIrqState::disable_leaf_step`] or [`FaultIrqState::confirm_hardware_quiesced`]); `false` means
+    ///   the leaf may still be enabled on hardware (and top-level delivery was NOT rearmed) so the caller must
+    ///   establish hardware quiescence before retiring the IRQ owner.
     WriteFailed {
         wake_thread: bool,
         leaf_masked: bool,
@@ -187,15 +189,18 @@ pub enum BhOutcome {
     /// Leaf left masked because `pause_count > 0` (`flush_locked()` active).
     Paused,
     /// Handler is no longer active (`!handling`, `mode != IrqActive`, or tearing down); BH does not rearm.
-    /// `leaf_masked` separates software inactivity from hardware quiescence: `true` iff the leaf was confirmed
-    /// masked (or no leaf was valid), `false` if a prior mask failure or `LinkLost` left hardware quiescence
-    /// unconfirmed (caller may drain pending work, but MUST independently establish hardware quiescence before
-    /// retiring the IRQ owner).
+    /// `leaf_masked` separates software inactivity from device-confirmed hardware quiescence: `true` iff no leaf
+    /// is valid or the leaf is confirmed quiescent on the device (`leaf_quiesced() && !leaf_mask_unconfirmed()`),
+    /// `false` if a prior mask failure, `LinkLost`, or an unconfirmed posted top-half mask write left device-side
+    /// quiescence unconfirmed (caller may drain pending work, but MUST confirm hardware quiescence via
+    /// [`FaultIrqState::mask_hw_step`] / [`FaultIrqState::disable_leaf_step`] or
+    /// [`FaultIrqState::confirm_hardware_quiesced`] before retiring the IRQ owner).
     Inactive { leaf_masked: bool },
-    /// Transitioned to `FallbackPoll`; leaf mask+clear attempted (`leaf_masked` reports whether `LEAF_EN_CLEAR`
-    /// succeeded — `false` means the hardware source may still be enabled and caller must independently establish
-    /// hardware quiescence before retiring the IRQ owner). When `start_poll` is true, caller must drop `FaultIntr`
-    /// and `FaultService`, disarm `nr_work`, and start `fault_work`.
+    /// Transitioned to `FallbackPoll`; leaf mask+clear and BAR0 `LEAF_EN_CLEAR` readback attempted (`leaf_masked`
+    /// reports whether device-side masking was confirmed — `false` means the hardware source may still be enabled
+    /// and caller must independently establish hardware quiescence before retiring the IRQ owner). When
+    /// `start_poll` is true, caller must drop `FaultIntr` and `FaultService`, disarm `nr_work`, and start
+    /// `fault_work`.
     FallbackToPoll {
         reason: StormReason,
         start_poll: bool,
@@ -849,7 +854,8 @@ impl FaultIrqState {
         self.stats.bh_runs = self.stats.bh_runs.saturating_add(1);
         if !self.leaf_valid || self.mode != IrqMode::IrqActive || !self.handling {
             return BhOutcome::Inactive {
-                leaf_masked: !self.leaf_mask_unconfirmed,
+                leaf_masked: !self.leaf_valid
+                    || (self.leaf_quiesced && !self.leaf_mask_unconfirmed),
             };
         }
         if channel_lost {

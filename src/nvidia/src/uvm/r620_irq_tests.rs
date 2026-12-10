@@ -1263,9 +1263,10 @@ fn irq_write_failure_paths_reject_double_arm_report_top_half_bh_mask_and_pause_f
     );
     assert!(r_bh_after.ops.is_empty());
 
-    // 4b. Top-half TOP_EN_SET write failure AFTER LEAF_EN_CLEAR succeeded returns
+    // 4b. Top-half TOP_EN_SET write failure AFTER posted LEAF_EN_CLEAR succeeded returns
     //     WriteFailed { wake_thread: true, leaf_masked: true }, records StormReason::WriteFailed,
-    //     and BH returns Inactive { leaf_masked: true }.
+    //     and leaves BH reporting Inactive { leaf_masked: false } until device-side BAR0 readback
+    //     confirms quiescence (matching reset_to_poll / prepare guards).
     let mut st = FaultIrqState::EMPTY;
     assert!(st.prepare(lb, 0, IRQ_MODE_MSI));
     assert_eq!(st.unmask_hw_step(&mut TraceRegs::new(0)), ArmResult::Armed);
@@ -1280,8 +1281,15 @@ fn irq_write_failure_paths_reject_double_arm_report_top_half_bh_mask_and_pause_f
     );
     assert!(!st.handling());
     assert!(!st.leaf_mask_unconfirmed());
+    assert!(!st.leaf_quiesced());
     assert_eq!(st.mode(), IrqMode::FallbackPoll);
     assert_eq!(st.storm.last_reason, StormReason::WriteFailed as u8);
+    assert_eq!(
+        st.bh_unmask_rearm_step(&mut TraceRegs::new(0), st.irq_flush_gen, 1, false, 1_000, 1),
+        BhOutcome::Inactive { leaf_masked: false }
+    );
+    assert!(st.mask_hw_step(&mut TraceRegs::new(0), true));
+    assert!(st.leaf_quiesced());
     assert_eq!(
         st.bh_unmask_rearm_step(&mut TraceRegs::new(0), st.irq_flush_gen, 1, false, 1_000, 1),
         BhOutcome::Inactive { leaf_masked: true }
