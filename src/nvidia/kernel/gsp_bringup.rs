@@ -3857,7 +3857,13 @@ pub fn forward_escape(
                     };
                     #[cfg(nv_rs_edu_guest)]
                     let (has_nice_cap, can_unpriv_high, eff_level) = (true, true, req_level);
-                    if !has_nice_cap && (eff_level != 2 || !can_unpriv_high) {
+                    if !nv_rs_core::gpu_nice::interleave_level_permitted(
+                        nv_rs_core::gpu_nice::interleave_table_requires_nice(cmd),
+                        req_level,
+                        eff_level,
+                        has_nice_cap,
+                        can_unpriv_high,
+                    ) {
                         nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS
                     } else {
                         let mut p = eff_level.to_le_bytes();

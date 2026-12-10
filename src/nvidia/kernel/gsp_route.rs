@@ -1965,7 +1965,13 @@ pub(crate) fn pre(
                 has_nice_cap,
             )
             .unwrap_or(req_level);
-            if !has_nice_cap && (eff_level != 2 || !can_unpriv_high) {
+            if !nv_rs_core::gpu_nice::interleave_level_permitted(
+                nv_rs_core::gpu_nice::interleave_table_requires_nice(cmd),
+                req_level,
+                eff_level,
+                has_nice_cap,
+                can_unpriv_high,
+            ) {
                 wr(top, 28, ST_INSUFFICIENT_PERMISSIONS);
                 return Some(0);
             }

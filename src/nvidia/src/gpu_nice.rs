@@ -129,6 +129,46 @@ impl InterleaveLevel {
     }
 }
 
+/// Returns `true` when the active RM control table still gates `cmd` behind `RS_ACCESS_NICE`
+/// or `RMCTRL_FLAGS_PRIVILEGED_IF_RS_ACCESS_DISABLED` (`0x20`).
+///
+/// In 580.178.04 and 615.71.09, `0xa06c_0107` and `0xa06f_0109` carry `(flags=0x10028, acc=2)`;
+/// in 620.85.02+, both flags were dropped (`flags=0x10008, acc=0`) and access control moved into
+/// kfifoValidateInterleaveLevelAccess_IMPL (kernel_fifo.c:4408-4449).
+pub fn interleave_table_requires_nice(cmd: u32) -> bool {
+    crate::rmapi::server::control_info(cmd)
+        .is_none_or(|m| m.access_right != 0 || (m.flags & 0x20) != 0)
+}
+
+/// Returns `true` when a `SET_INTERLEAVE_LEVEL` (`0xa06c_0107` / `0xa06f_0109`) request is
+/// permitted for the calling task.
+///
+/// - When `table_requires_nice` is `true` (580.178.04, 615.71.09), unprivileged callers are
+///   denied unless `gpu_desktop_boost` permits `HIGH` (`eff_level == 2 && can_unpriv_high`).
+/// - When `table_requires_nice` is `false` (620.85.02+), matching stock
+///   kfifoValidateInterleaveLevelAccess_IMPL, unprivileged callers may set `LOW` (`0`) or
+///   `MEDIUM` (`1`), while requesting or applying `HIGH` (`2`) still requires `CAP_SYS_NICE`
+///   or `can_unpriv_high`.
+pub const fn interleave_level_permitted(
+    table_requires_nice: bool,
+    req_level: u32,
+    eff_level: u32,
+    has_nice_cap: bool,
+    can_unpriv_high: bool,
+) -> bool {
+    if req_level > 2 || eff_level > 2 {
+        return false;
+    }
+    if has_nice_cap {
+        return true;
+    }
+    if table_requires_nice {
+        eff_level == 2 && can_unpriv_high
+    } else {
+        (req_level != 2 && eff_level != 2) || can_unpriv_high
+    }
+}
+
 /// Graphics context-switch preemption mode (`NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_GFX_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -6175,5 +6215,58 @@ mod tests {
             tbl.pid_summary(2).unwrap().applied_preempt,
             PreemptionHint::FINE_GRAINED
         );
+    }
+
+    #[test]
+    fn interleave_level_access_matches_580_615_vs_620_tables() {
+        // Out-of-range levels are always rejected.
+        assert!(!interleave_level_permitted(false, 3, 1, true, true));
+        assert!(!interleave_level_permitted(false, 1, 3, true, true));
+
+        // Privileged callers (CAP_SYS_NICE / CAP_SYS_ADMIN) are always permitted for 0..=2.
+        for req in 0..=2 {
+            for table_nice in [true, false] {
+                assert!(interleave_level_permitted(
+                    table_nice, req, req, true, false
+                ));
+            }
+        }
+
+        // 580 / 615 (table_requires_nice = true): unprivileged LOW/MEDIUM denied, HIGH needs boost.
+        assert!(!interleave_level_permitted(true, 0, 0, false, false));
+        assert!(!interleave_level_permitted(true, 1, 1, false, false));
+        assert!(!interleave_level_permitted(true, 2, 1, false, false));
+        assert!(!interleave_level_permitted(true, 2, 2, false, false));
+        assert!(interleave_level_permitted(true, 2, 2, false, true));
+
+        // 620 / 621 (table_requires_nice = false): unprivileged LOW/MEDIUM permitted; HIGH still
+        // denied unless CAP_SYS_NICE or can_unpriv_high (even if policy clamped eff_level to 1).
+        assert!(interleave_level_permitted(false, 0, 0, false, false));
+        assert!(interleave_level_permitted(false, 0, 1, false, false));
+        assert!(interleave_level_permitted(false, 1, 1, false, false));
+        assert!(!interleave_level_permitted(false, 2, 1, false, false));
+        assert!(!interleave_level_permitted(false, 2, 2, false, false));
+        assert!(!interleave_level_permitted(false, 1, 2, false, false));
+        assert!(interleave_level_permitted(false, 2, 2, false, true));
+        assert!(interleave_level_permitted(false, 1, 2, false, true));
+
+        // Verify live control table flags across 580, 615.71.09, 620.85.02, and 621.73.03.
+        for cmd in [
+            CMD_TSG_SET_INTERLEAVE_LEVEL,
+            CMD_CHANNEL_SET_INTERLEAVE_LEVEL,
+        ] {
+            crate::profile::set_thread_override(Some(None));
+            assert!(interleave_table_requires_nice(cmd), "580 {cmd:#x}");
+
+            crate::profile::set_thread_override(Some(Some(&crate::profile::v615_71_09::PROFILE)));
+            assert!(interleave_table_requires_nice(cmd), "615 {cmd:#x}");
+
+            crate::profile::set_thread_override(Some(Some(&crate::profile::v620_85_02::PROFILE)));
+            assert!(!interleave_table_requires_nice(cmd), "620 {cmd:#x}");
+
+            crate::profile::set_thread_override(Some(Some(&crate::profile::v621_73_03::PROFILE)));
+            assert!(!interleave_table_requires_nice(cmd), "621 {cmd:#x}");
+        }
+        crate::profile::set_thread_override(None);
     }
 }
