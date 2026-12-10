@@ -810,6 +810,8 @@ pub(crate) unsafe fn register_forwarded_video(
             va_mode: 0,
             va_plain: false,
             default_space_id: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
         };
         if node.classes.insert_entry(entry).is_err() {
             node.classes.memory.remove(client, handle);

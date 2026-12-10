@@ -1153,6 +1153,13 @@ fn r620_pre_object(
                 return None;
             }
             let r = g.rm_control(client, object, cmd, params);
+            if r == Ok(0)
+                && cmd == 0xa06f_0104
+                && is_gsp_channel_class(m.class)
+                && params.len() >= 4
+            {
+                objs::channel_bind_engine(g, client, object, rd(params, 0));
+            }
             trace(
                 b"R620 control -> GSP-RM (object, command, size, status)\0",
                 object,
@@ -1411,8 +1418,8 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
     let client = rd(top, 0);
     let raw_dev = rd(top, 4);
     let h_dma = rd(top, 8);
-    let h_mem = unwrap_memory_handle(node, client, rd(top, 12));
-    let mem_offset = rd64(top, 0x10);
+    let (h_mem, ctx_off) = node.classes.resolve_memory_with_offset(client, rd(top, 12));
+    let mem_offset = rd64(top, 0x10).checked_add(ctx_off)?;
     let req_len = rd64(top, 0x18);
     let flags = rd(top, 0x20);
     let kind_override = rd(top, 0x28);
@@ -1466,6 +1473,7 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
     let page_off = va & 0xfff;
     let va_base = va & !0xfff;
     let aligned_len = fw::align_up(map_len.saturating_add(page_off), 0x1000);
+    let trace_ap_kind;
     let res = match mem.backing {
         Backing::Video {
             offset, pte_kind, ..
@@ -1475,28 +1483,40 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
             } else {
                 turing_pte_kind(pte_kind)
             };
+            trace_ap_kind = u32::from(kind);
             let pa = offset.saturating_add(mem_offset) & !0xfff;
             g.mem
                 .map4k_range_kind(root, va_base, pa, aligned_len, Aperture::Video, kind)
         }
-        Backing::System { pages, cache, .. } => {
-            let ap = if (flags & (1 << 4)) != 0 || cache == 0 {
-                Aperture::SysCoh
-            } else {
-                Aperture::SysNonCoh
-            };
-            map_sysmem_runs(g, root, gpu, pages, va_base, mem_offset / 0x1000, aligned_len / 0x1000, ap)
+        Backing::System { pages, .. } => {
+            // Always map system memory with coherent snoop (`Aperture::SysCoh`, matching
+            // `ga10x_kchan` and `gsp_client::Aperture::SysCoh`: `SysNonCoh` / PCIe no-snoop
+            // breaks pushbuffer/GPFIFO reads on x86 hosts with WC allocations mapped with flags=0).
+            trace_ap_kind = (Aperture::SysCoh.pte_field() as u32) << 8;
+            map_sysmem_runs(
+                g,
+                root,
+                gpu,
+                pages,
+                va_base,
+                mem_offset / 0x1000,
+                aligned_len / 0x1000,
+                Aperture::SysCoh,
+            )
         }
-        Backing::UserPages { pages, .. } => map_sysmem_runs(
-            g,
-            root,
-            gpu,
-            pages,
-            va_base,
-            mem_offset / 0x1000,
-            aligned_len / 0x1000,
-            Aperture::SysCoh,
-        ),
+        Backing::UserPages { pages, .. } => {
+            trace_ap_kind = (Aperture::SysCoh.pte_field() as u32) << 8;
+            map_sysmem_runs(
+                g,
+                root,
+                gpu,
+                pages,
+                va_base,
+                mem_offset / 0x1000,
+                aligned_len / 0x1000,
+                Aperture::SysCoh,
+            )
+        }
         _ => return None,
     };
     if let Err(e) = res {
@@ -1505,11 +1525,11 @@ fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
     objs::vas_mark_walk(g, client, vas_key);
     let _ = g.mem.tlb_invalidate(root);
     trace(
-        b"DMA map PTEs (vas, va_lo, pages, kind)\0",
-        vas_key,
+        b"DMA map PTEs (va_lo, va_hi, pages, ap<<8|kind)\0",
         va_base as u32,
+        (va_base >> 32) as u32,
         (aligned_len >> 12) as u32,
-        kind_override & 0xff,
+        trace_ap_kind,
     );
     Some(0)
 }
@@ -1595,6 +1615,8 @@ fn post_unmap_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
     let root = objs::vas_root(g, client, vas_key)?;
     let unmap_len = if req_sz != 0 {
         req_sz
+    } else if node.classes.memory.last_unmap_dma_size != 0 {
+        node.classes.memory.last_unmap_dma_size
     } else if let Some(m) = mem_obj {
         m.size
     } else {
@@ -2190,14 +2212,26 @@ fn r620_memdesc(
 ) -> Option<(nv_rs_core::gpu::gsp_rpc::MemDescParams, u64)> {
     use nv_rs_core::gpu::gsp_rpc::{MemDescParams, ADDR_FBMEM, ADDR_SYSMEM};
     use nv_rs_core::rmapi::memory::Backing;
-    let handle = unwrap_memory_handle(node, client, handle);
-    let m = node.classes.memory.find(client, handle)?;
+    let (mem_handle, ctx_off) = node.classes.resolve_memory_with_offset(client, handle);
+    let ctx_limit_bytes = node
+        .classes
+        .find(client, handle)
+        .filter(|e| e.kind == nv_rs_core::rmapi::gpu::Kind::ContextDma && e.ctxdma_limit != 0)
+        .map_or(0, |e| e.ctxdma_limit.saturating_add(1));
+    let m = node.classes.memory.find(client, mem_handle)?;
+    let offset = offset.checked_add(ctx_off)?;
     let size = m.size;
     if offset >= size {
         return None;
     }
-    let len = len.unwrap_or(size - offset);
-    if len == 0 || len > size - offset {
+    let avail = size - offset;
+    let default_len = if ctx_limit_bytes != 0 {
+        ctx_limit_bytes.min(avail)
+    } else {
+        avail
+    };
+    let len = len.unwrap_or(default_len);
+    if len == 0 || len > avail {
         return None;
     }
     match m.backing {
@@ -2274,9 +2308,14 @@ fn r620_channel(
         return Ok(ST_INVALID_OBJECT_HANDLE);
     };
     let err_handle = rd(p, c::H_OBJECT_ERROR);
+    let err_is_ctxdma = err_handle != 0
+        && node
+            .classes
+            .find(client, err_handle)
+            .is_some_and(|e| e.kind == nv_rs_core::rmapi::gpu::Kind::ContextDma);
     let err = if err_handle != 0 {
         match r620_memdesc(node, gpu, client, err_handle, 0, None) {
-            Some(e) => Some(e),
+            Some((m, tok)) => Some((m, tok, err_is_ctxdma)),
             None => return Ok(ST_INVALID_OBJECT_HANDLE),
         }
     } else {
@@ -2295,17 +2334,13 @@ fn r620_channel(
         b"R620 channel memory (USERD, error notifier)\0",
         userd.0.base as u32,
         (userd.0.base >> 32) as u32,
-        err.map_or(0, |(m, _)| m.base as u32),
-        err.map_or(0, |(m, _)| (m.base >> 32) as u32),
+        err.map_or(0, |(m, _, _)| m.base as u32),
+        err.map_or(0, |(m, _, _)| (m.base >> 32) as u32),
     );
     // the work-submit slot moves only within the error notifier's memory object (`Memory::Length`)
     let err_mem_handle = unwrap_memory_handle(node, client, err_handle);
     let err_size = match err {
-        Some(_) => node
-            .classes
-            .memory
-            .find(client, err_mem_handle)
-            .map_or(0, |m| m.size),
+        Some((m, _, _)) => m.size,
         None => 0,
     };
     let dev_space_id = node.classes.device_default_space_id(client, parent);

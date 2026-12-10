@@ -1494,6 +1494,12 @@ fn run_r620_ada_runtime(
         );
     }
     unsafe { nv_rs_bringup_note(pci, NOTE_GSP_UNLOAD, retired.as_ref().err().copied().unwrap_or(0) as u32) };
+    drop(guard);
+    if retired.is_ok() {
+        // Release the RUSD shared-data page pin only after GSP-RM confirmed stop and register
+        // lock is released (preserving `nv_rs_rmapi_node_lock` lock ordering).
+        r620_usd_release();
+    }
     retired
 }
 
@@ -2011,6 +2017,29 @@ pub(crate) fn r620_usd_register(token: u64, dma: u64) {
     state.usd_token = token;
     state.usd_dma = dma;
     state.usd_sent = false;
+}
+
+/// Releases the extra page pin `KernelOs::shared_pages` took for GSP-RM's `RM_USER_SHARED_DATA`
+/// page once GSP-RM is confirmed stopped (WPR2 down and DMA quiesced). Takes the RM API node's
+/// lock so it serializes cleanly with `shared_pages()` and MUST be called without the GPU
+/// register lock held.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_usd_release() {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_node_lock();
+        fn nv_rs_rmapi_node_unlock();
+        fn nv_rs_rmapi_os_free_pages(token: u64);
+    }
+    unsafe { nv_rs_rmapi_node_lock() };
+    let state = rm_forward();
+    let token = state.usd_token;
+    state.usd_token = 0;
+    state.usd_dma = 0;
+    state.usd_sent = false;
+    unsafe { nv_rs_rmapi_node_unlock() };
+    if token != 0 {
+        unsafe { nv_rs_rmapi_os_free_pages(token) };
+    }
 }
 
 /// One forwarded control on `object`; `params` points into `RmForward`. The RM status, or
@@ -6038,21 +6067,31 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     }
     #[cfg(not(nv_rs_edu_guest))]
     if runtime_requested {
-        let mut guard = unsafe { lease.lock_register_io() }?;
-        match unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) } {
-            Ok(raw) => {
-                let owner = unsafe { raw.cast::<R620PreparedDma>().as_ref() };
-                if let Some(error) = owner.start_error {
-                    return Err(error);
+        let mut retired_previous = false;
+        {
+            let mut guard = unsafe { lease.lock_register_io() }?;
+            match unsafe { lease.software_allocation(&mut guard, &R620_OWNER_OPS) } {
+                Ok(raw) => {
+                    let owner = unsafe { raw.cast::<R620PreparedDma>().as_ref() };
+                    if let Some(error) = owner.start_error {
+                        return Err(error);
+                    }
+                    // A runtime that stopped but could not be retired (`run_r620_ada_runtime`: the PCI
+                    // adapter did not confirm the DMA quiesce) is retired now, under the same lock, and
+                    // a fresh runtime boots. An owner that did not complete its stop keeps the GPU busy.
+                    retire_stopped_r620(lease, &mut guard).map_err(|_| -16)?;
+                    retired_previous = true;
                 }
-                // A runtime that stopped but could not be retired (`run_r620_ada_runtime`: the PCI
-                // adapter did not confirm the DMA quiesce) is retired now, under the same lock, and
-                // a fresh runtime boots. An owner that did not complete its stop keeps the GPU busy.
-                retire_stopped_r620(lease, &mut guard).map_err(|_| -16)?;
+                Err(-2) => {}
+                Err(error) => return Err(error),
             }
-            Err(-2) => {}
-            Err(error) => return Err(error),
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        if retired_previous {
+            r620_usd_release();
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = retired_previous;
     }
     // The R620 path: the Ada runtime, and the software-only staging of the bring-up levels below 9
     // (in the QEMU guest, every R620 boot). A runtime open of an R620 GPU that is not the Ada

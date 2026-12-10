@@ -4114,6 +4114,8 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             va_mode: 0,
             va_plain: false,
             default_space_id: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
         })
         .unwrap();
     node.classes
@@ -4129,6 +4131,8 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             va_mode: 0,
             va_plain: false,
             default_space_id: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
         })
         .unwrap();
     let mut ctrl_gv = [0u8; 32];

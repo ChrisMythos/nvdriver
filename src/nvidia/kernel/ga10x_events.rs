@@ -633,11 +633,11 @@ pub(crate) fn r620_attach_nonstall_irq(g: &mut Ga10xGpu) {
     }
     ga10x_gsp::note(
         g.pci,
-        b"R620 non-stall events: on (GR0, NVDEC0, NVENC0, leaves)\0",
-        u64::from(e.vec[0]),
-        u64::from(e.vec[11]),
-        u64::from(e.vec[19]),
-        e.nleaf as u64,
+        b"R620 non-stall events: on (GR0|NVDEC0<<32, CE2|NVENC0<<32, NVENC1|NVENC2<<32, leaves|top<<32)\0",
+        u64::from(e.vec[0]) | (u64::from(e.vec[11]) << 32),
+        u64::from(e.vec[3]) | (u64::from(e.vec[19]) << 32),
+        u64::from(e.vec[20]) | (u64::from(e.vec[21]) << 32),
+        (e.nleaf as u64) | (u64::from(e.top) << 32),
     );
 }
 
@@ -658,6 +658,16 @@ pub(crate) fn r620_detach_nonstall_irq(g: &mut Ga10xGpu) {
     // Wake/exit any in-flight `post()` loop before `synchronize_irq` waits for `r620_thread`.
     e.on.store(false, Ordering::Release);
     r620_nonstall_mask_hw(e);
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 non-stall events: off (irqs, posts, seen[NVENC1]|NVENC2<<32, seen[CE0]|CE2<<32)\0",
+        e.irqs.load(Ordering::Relaxed),
+        e.posts.load(Ordering::Relaxed),
+        (e.seen[20].load(Ordering::Relaxed) & 0xffff_ffff)
+            | (e.seen[21].load(Ordering::Relaxed) << 32),
+        (e.seen[1].load(Ordering::Relaxed) & 0xffff_ffff)
+            | (e.seen[3].load(Ordering::Relaxed) << 32),
+    );
     let remaining = prev & !R620_SRC_NONSTALL;
     if remaining == 0 {
         let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);

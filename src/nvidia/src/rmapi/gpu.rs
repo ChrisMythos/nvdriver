@@ -3874,6 +3874,10 @@ pub struct Entry {
     pub va_plain: bool,
     /// Monotonic identity of a Device's default VA space (shared across Devices linked by `hClientShare`).
     pub default_space_id: u64,
+    /// `NV_CONTEXT_DMA_ALLOCATION_PARAMS.offset` (`+16`) for `Kind::ContextDma` (`0x2`).
+    pub ctxdma_offset: u64,
+    /// `NV_CONTEXT_DMA_ALLOCATION_PARAMS.limit` (`+24`) for `Kind::ContextDma` (`0x2`).
+    pub ctxdma_limit: u64,
 }
 
 /// Address spaces and ThirdPartyP2P objects a node can hold; a full table answers
@@ -3962,6 +3966,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .flatten()
             .find(|e| e.client == client && e.handle == device && e.kind == Kind::Device)
             .map_or(0, |e| e.default_space_id)
+    }
+    /// Unwraps `Kind::ContextDma` (`0x2`) to `(hMemory, ctxdma_offset)`; returns `(handle, 0)` otherwise.
+    pub fn resolve_memory_with_offset(&self, client: u32, handle: u32) -> (u32, u64) {
+        if handle == 0 {
+            return (0, 0);
+        }
+        if let Some(entry) = self.find(client, handle)
+            && entry.kind == Kind::ContextDma
+            && entry.instance != 0
+        {
+            return (entry.instance, entry.ctxdma_offset);
+        }
+        (handle, 0)
     }
     fn alloc_space_id(&mut self) -> u64 {
         let id = self.next_space_id;
@@ -4263,6 +4280,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             va_mode: get(params, 48),
             va_plain: flags == 0 && va_size == 0 && va_start == 0 && va_limit == 0,
             default_space_id,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
         })
     }
 
@@ -4296,6 +4315,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             va_mode: 0,
             va_plain: false,
             default_space_id: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
         })
     }
 
@@ -5535,6 +5556,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             va_mode: 0,
             va_plain: false,
             default_space_id: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
         })
     }
 }
@@ -5624,6 +5647,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     && let Some(entry) = self.classes.find_mut(object.client, object.handle)
                 {
                     entry.instance = get(params, 8);
+                    if params.len() >= 32 {
+                        entry.ctxdma_offset = quad(params, 16);
+                        entry.ctxdma_limit = quad(params, 24);
+                    }
                 }
                 st
             }
@@ -5811,6 +5838,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         // A video memory object that still holds the USERD of a live channel: the frames
         // Freeing a USERD memory object immediately returns its frames to the allocator
         // (verified against the executed original in chan-channel-free line 38818).
+        self.classes
+            .memory
+            .drop_dma_mappings_for_object(object.client, object.handle);
         self.classes
             .channels
             .userd_released(object.client, object.handle);

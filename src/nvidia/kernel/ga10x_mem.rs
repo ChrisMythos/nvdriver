@@ -345,6 +345,11 @@ pub(crate) fn tlb_invalidate(regs: Regs, pdb: u64, update: PteUpdate) -> Result<
     } else {
         InvalidateScope::AllPdbs
     };
+    // `kbusFlushSingle_GV100` (kern_bus_gv100.c:261-272): BAR0 PRAMIN window writes (page
+    // directory / page table updates) are snooped and redirected, not ordered with other BAR0
+    // register writes (`VF_MMU_INVALIDATE_*`) unless a PRAMIN read precedes them.
+    let _ = try_reg_rd(regs, PRAMIN);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     let op = client::vf_tlb_invalidate(scope, update);
     invalidate_wait(regs)?;
     if let Some((low, high)) = op.pdb {

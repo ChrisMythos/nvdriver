@@ -577,6 +577,11 @@ pub(crate) fn ensure_device_vas_kernel_side(
     let mut pb = crate::ga10x_mem::params(0x38)?;
     let va = &mut pb.get()[..0x38];
     fw::zero(va);
+    if g.r620 {
+        // Match `golden_620` and `ga10x_kchan` (`vaspace_api.c:145`): keep kernel-managed
+        // VA spaces heap-managed rather than PMA-managed on GSP-RM 620.
+        let _ = fw::wr32(va, 4, GOLD_VAS_FLAGS_620);
+    }
     let st = g.rm_alloc(client, device, gsp_handle, 0x90f1, va)?;
     if st != 0 {
         return Ok((st, 0));
@@ -2437,7 +2442,7 @@ pub(crate) fn channel_alloc_620(
     class: u32,
     user: &mut [u8],
     (userd, userd_token): (MemDescParams, u64),
-    err: Option<(MemDescParams, u64)>,
+    err: Option<(MemDescParams, u64, bool)>,
     err_mem_handle: u32,
     err_size: u64,
     ecc: Option<(MemDescParams, u64)>,
@@ -2534,8 +2539,8 @@ pub(crate) fn channel_alloc_620(
             address_space: ADDR_SYSMEM,
             cache_attrib: 0,
         },
-        error_notifier: err.map(|(m, _)| m),
-        error_notifier_ctxdma: false,
+        error_notifier: err.map(|(m, _, _)| m),
+        error_notifier_ctxdma: err.is_some_and(|(_, _, ctxdma)| ctxdma),
         ecc_error_notifier: ecc.map(|(m, _)| m),
         privilege: if admin {
             objabi::PRIVILEGE_ADMIN
@@ -2616,10 +2621,10 @@ pub(crate) fn channel_alloc_620(
         ch.flcn_ctx_pa = 0;
         ch.flcn_ctx_va = 0;
         ch.flcn_ctx_size = 0;
-        ch.err = err.map_or(0, |(_, token)| token);
-        ch.err_vram = err.is_some_and(|(m, token)| token == 0 && m.address_space == ADDR_FBMEM);
+        ch.err = err.map_or(0, |(_, token, _)| token);
+        ch.err_vram = err.is_some_and(|(m, token, _)| token == 0 && m.address_space == ADDR_FBMEM);
         ch.err_pa = if ch.err_vram {
-            err.map_or(0, |(m, _)| m.base)
+            err.map_or(0, |(m, _, _)| m.base)
         } else {
             0
         };
@@ -2635,7 +2640,7 @@ pub(crate) fn channel_alloc_620(
         };
         let tokens = [
             userd_token,
-            err.map_or(0, |(_, token)| token),
+            err.map_or(0, |(_, token, _)| token),
             ecc.map_or(0, |(_, token)| token),
         ];
         for (pin, token) in ch.pins.iter_mut().zip(tokens) {
@@ -2970,6 +2975,24 @@ pub(crate) fn work_submit_token_620(
         }
     }
     Ok(token)
+}
+
+/// Records the bound `NV2080_ENGINE_TYPE` on a standalone channel after `NVA06F_CTRL_CMD_BIND`
+/// (`0xa06f_0104`) succeeds (`kchannelBindToRunlist_IMPL`, `kernel_channel.c:2871-2914`).
+pub(crate) fn channel_bind_engine(
+    g: &mut Ga10xGpu,
+    client: u32,
+    channel: u32,
+    nv2080_eng: u32,
+) {
+    if nv2080_eng == 0 {
+        return;
+    }
+    if let Some(c) = g.objs.chan(client, channel)
+        && g.objs.chan[c].engine == 0
+    {
+        g.objs.chan[c].engine = nv2080_eng;
+    }
 }
 
 /// `NVA06F_CTRL_CMD_GET_CONTEXT_ID` on an R620 channel: CPU-RM's cid of it, the one its allocation returned

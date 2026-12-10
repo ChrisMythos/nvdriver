@@ -1100,3 +1100,61 @@ fn falcon_promote_ctx_encoders_match_kernel_falcon() {
     assert_eq!(nonmapped[48 + 30], 1);
     assert_eq!(nonmapped[48 + 31], 1);
 }
+
+#[test]
+fn channel_alloc_620_standalone_ctxdma_sets_ctxdma_and_internal_tsg() {
+    use crate::gpu::gsp_rpc::{ADDR_FBMEM, ADDR_SYSMEM};
+    let mut req = [0u8; channel_620::REQUEST_MIN];
+    put(&mut req, channel_620::H_OBJECT_ERROR, 0x8000_0010);
+    put(&mut req, channel_620::GPFIFO_OFFSET, 0x2000_0000);
+    put(&mut req, channel_620::GPFIFO_OFFSET + 4, 1);
+    put(&mut req, channel_620::GPFIFO_ENTRIES, 0x400);
+    put(&mut req, channel_620::ENGINE_TYPE, 0x1c);
+    put(&mut req, channel_620::H_USERD_MEMORY, 0x8000_0013);
+    let inputs = ChannelInputs {
+        chid: 0x19,
+        instance: MemDescParams {
+            base: 0x5d00_0000,
+            size: 0x1000,
+            address_space: ADDR_FBMEM,
+            cache_attrib: 1,
+        },
+        ramfc: MemDescParams {
+            base: 0x5d00_0000,
+            size: 0x200,
+            address_space: ADDR_FBMEM,
+            cache_attrib: 1,
+        },
+        userd: MemDescParams {
+            base: 0x0613_0000,
+            size: 0x200,
+            address_space: ADDR_FBMEM,
+            cache_attrib: 1,
+        },
+        mthdbuf: MemDescParams {
+            base: 0x7fff_8000_0000,
+            size: 0x10000,
+            address_space: ADDR_SYSMEM,
+            cache_attrib: 0,
+        },
+        error_notifier: Some(MemDescParams {
+            base: 0x7fff_4ab2_8000,
+            size: 0x1000,
+            address_space: ADDR_SYSMEM,
+            cache_attrib: 0,
+        }),
+        error_notifier_ctxdma: true,
+        ecc_error_notifier: None,
+        privilege: PRIVILEGE_USER,
+        process_id: 1234,
+        internal_tsg: Some((0x5a00_0019, 7)),
+    };
+    let mut out = [0u8; channel_620::SIZE];
+    encode_channel_alloc_620(&mut out, &req, &inputs).unwrap();
+    let internal = rd(&out, channel_620::INTERNAL_FLAGS);
+    assert_eq!((internal >> 2) & 3, ERROR_NOTIFIER_CTXDMA);
+    assert_eq!((internal >> 4) & 3, ERROR_NOTIFIER_NONE);
+    assert_ne!(internal & INTERNAL_TSG_ID_VALID, 0);
+    assert_eq!((internal >> INTERNAL_TSG_ID_SHIFT) & 0xffff, 7);
+    assert_eq!(rd(&out, channel_620::H_PHYS_CHANNEL_GROUP), 0x5a00_0019);
+}

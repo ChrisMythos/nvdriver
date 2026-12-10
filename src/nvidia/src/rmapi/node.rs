@@ -851,6 +851,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         caller: &Caller,
         top: &mut [u8],
     ) -> NvStatus {
+        const FLAG_DMA_OFFSET_FIXED: u32 = 0x0000_8000;
         let client = word(top, 0);
         let dma = word(top, 8);
         let handle = word(top, 12);
@@ -862,37 +863,85 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         let mem_offset = quad(top, 0x10);
         let req_len = quad(top, 0x18);
+        let flags = word(top, 0x20);
         let in_va = quad(top, 0x30);
-        let va = if let Some(Backing::Virtual {
-            range: Some(range), ..
-        }) = self.classes.memory.find(client, dma).map(|m| m.backing)
+        let (mem_h, ctx_off) = self.classes.resolve_memory_with_offset(client, handle);
+        let Some(eff_offset) = mem_offset.checked_add(ctx_off) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let (va_space, virt_range) = match self.classes.memory.find(client, dma).map(|m| m.backing)
         {
-            if in_va >= range.base && in_va <= range.last {
+            Some(Backing::Virtual { space, range }) => (space, range),
+            _ => (0, None),
+        };
+        let mem_opt = self.classes.memory.find(client, mem_h);
+        let map_len = match mem_opt {
+            Some(mem) => {
+                let avail = mem.size.saturating_sub(eff_offset);
+                if req_len != 0 {
+                    req_len.min(avail)
+                } else {
+                    avail
+                }
+            }
+            None => req_len,
+        };
+        let pte_adjust = eff_offset & 0xfff;
+        let aligned_len = map_len
+            .saturating_add(pte_adjust)
+            .div_ceil(0x1000)
+            .saturating_mul(0x1000)
+            .max(0x1000);
+        let va = if let Some(range) = virt_range {
+            let candidate = if (flags & FLAG_DMA_OFFSET_FIXED) != 0
+                || (in_va >= range.base && in_va <= range.last)
+            {
                 in_va
             } else {
                 range.base.wrapping_add(in_va)
-            }
-        } else if in_va != 0 {
+            };
+            let _ = self.classes.memory.record_dma_va(
+                client,
+                va_space,
+                dma,
+                handle,
+                candidate & !0xfff,
+                aligned_len,
+            );
+            candidate
+        } else if (flags & FLAG_DMA_OFFSET_FIXED) != 0 && in_va != 0 {
+            let _ = self.classes.memory.record_dma_va(
+                client,
+                va_space,
+                dma,
+                handle,
+                in_va & !0xfff,
+                aligned_len,
+            );
             in_va
         } else {
-            0x2_0000_0000u64 | (u64::from(handle & 0xffff) << 20)
+            // Dynamic `NV01_MEMORY_VIRTUAL` (`0x70`) or un-ranged DMA handle without
+            // `NVOS46_FLAGS_DMA_OFFSET_FIXED`: allocate a fresh non-overlapping VA so
+            // >1 MiB surfaces never collide with neighboring handle mappings.
+            let Some(base) =
+                self.classes
+                    .memory
+                    .alloc_dma_va(client, va_space, dma, handle, aligned_len)
+            else {
+                return status::NO_MEMORY;
+            };
+            base.saturating_add(pte_adjust)
         };
         top[0x30..0x38].copy_from_slice(&va.to_le_bytes());
-        if let Some(mem) = self.classes.memory.find(client, handle) {
-            let (gpu, size, backing) = (mem.gpu, mem.size, mem.backing);
-            let avail = size.saturating_sub(mem_offset);
-            let map_len = if req_len != 0 {
-                req_len.min(avail)
-            } else {
-                avail
-            };
+        if let Some(mem) = mem_opt {
+            let (gpu, backing) = (mem.gpu, mem.backing);
             match backing {
                 Backing::System { pages, .. } | Backing::UserPages { pages, .. } => {
                     return engine.map_default_sysmem(
                         gpu,
                         va,
                         pages,
-                        mem_offset / 0x1000,
+                        eff_offset / 0x1000,
                         map_len.div_ceil(0x1000),
                     );
                 }
@@ -902,7 +951,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return engine.map_default_vram(
                         gpu,
                         va,
-                        offset.saturating_add(mem_offset),
+                        offset.saturating_add(eff_offset),
                         map_len,
                         pte_kind,
                     );
@@ -914,11 +963,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// `NV_ESC_RM_UNMAP_MEMORY_DMA` (`_nv000665rm`, NVOS47_PARAMETERS, 48 bytes).
-    fn unmap_memory_dma(&self, caller: &Caller, top: &[u8]) -> NvStatus {
+    fn unmap_memory_dma(&mut self, caller: &Caller, top: &[u8]) -> NvStatus {
         let client = word(top, 0);
         if self.server.client_owner(client) != Some(caller.owner) {
             return status::INVALID_CLIENT;
         }
+        let dma = word(top, 8);
+        let handle = word(top, 12);
+        let raw_va = quad(top, 0x18);
+        let _ = self.classes.memory.take_dma_va(client, dma, handle, raw_va);
         status::OK
     }
 
@@ -1281,9 +1334,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let freed = self
                     .server
                     .free(caller, word(top, 0), word(top, 8), &mut bound);
-                // A freed client's OS events are purged (`_nv054153rm`).
+                // A freed client's OS events and DMA VA ranges are purged (`_nv054153rm`).
                 if freed.client && freed.status == status::OK {
                     self.classes.events.purge_client(word(top, 0));
+                    self.classes
+                        .memory
+                        .drop_dma_mappings_for_client(word(top, 0));
                 }
                 freed.status
             }
