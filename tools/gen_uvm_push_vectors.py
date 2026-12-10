@@ -21,8 +21,11 @@ The sha256 of every stock file used is recorded in the generated file, so --chec
 as when the vectors do.
 
 usage: gen_uvm_push_vectors.py [--check] [--tree OGKM_620]
-Requires explicit `--tree` or `$NV_RS_OGKM_620` opt-in (never auto-discovers unrequested sibling trees).
-When neither is set, `--check` prints SKIP; when explicitly configured and missing, `--check` exits non-zero.
+Compiling and executing the stock C oracle requires an explicit execution opt-in:
+  - pass `--tree <path>` directly, OR
+  - set `NV_RS_RUN_OGKM_ORACLE=1` together with `NV_RS_OGKM_620=<path>`.
+A read-only `NV_RS_OGKM_620` setting alone never authorizes compilation/execution during `make check` (`--check`
+prints SKIP). When execution IS opted in and the configured tree is missing, `--check` exits non-zero.
 """
 import argparse
 import hashlib
@@ -300,13 +303,18 @@ def main():
     p.add_argument("--check", action="store_true")
     p.add_argument("--tree", type=Path, default=None)
     a = p.parse_args()
-    env_tree = os.environ.get("NV_RS_OGKM_620")
-    tree = a.tree if a.tree is not None else (Path(env_tree) if env_tree else None)
-    if tree is None:
+    if a.tree is not None:
+        tree = a.tree
+    elif os.environ.get("NV_RS_RUN_OGKM_ORACLE") == "1":
+        env_tree = os.environ.get("NV_RS_OGKM_620")
+        if not env_tree:
+            sys.exit("NV_RS_RUN_OGKM_ORACLE=1 requires NV_RS_OGKM_620 to point to an open-gpu-kernel-modules 620 tree")
+        tree = Path(env_tree)
+    else:
         if a.check:
-            print("SKIP: no open-gpu-kernel-modules 620 tree configured (set NV_RS_OGKM_620 or --tree)")
+            print("SKIP: stock C oracle execution not opted in (set NV_RS_RUN_OGKM_ORACLE=1 with NV_RS_OGKM_620, or pass --tree)")
             return
-        sys.exit("no open-gpu-kernel-modules 620 tree configured (set NV_RS_OGKM_620 or --tree)")
+        sys.exit("refusing to compile/run stock C oracle without explicit opt-in (--tree or NV_RS_RUN_OGKM_ORACLE=1 + NV_RS_OGKM_620)")
     if not (tree / HAL_C).is_file():
         sys.exit(f"no open-gpu-kernel-modules 620 tree at {tree} (check NV_RS_OGKM_620 / --tree)")
     text = generate(tree)
