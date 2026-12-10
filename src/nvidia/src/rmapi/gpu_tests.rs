@@ -19872,34 +19872,123 @@ mod pr10_tests {
         assert!(node.gsp_forward_allowed(&user, escape::RM_DUP_OBJECT, &copyable_fwd));
 
         // FD export (`0x0000_3d05` `EXPORT_OBJECT_TO_FD`) mirrors `RmExportObject -> DupObject`
-        // (`rmobjexportimport.c:499-506`) and rejects `0xc639`/`0xc640` with INVALID_ARGUMENT.
+        // (`rmobjexportimport.c:499-506`) and rejects `0xc639`/`0xc640` with INVALID_ARGUMENT,
+        // both on a fresh FD and on an already-initialized FD (never masked by `STATE_IN_USE`).
         os.ctl_fds.push((42, 0x9000_0042));
-        for smc_h in [0xc639_0010u32, 0xc640_0010u32] {
-            let mut exp_top = [0u8; 0x20];
-            exp_top[0..4].copy_from_slice(&cl_user.to_le_bytes());
-            exp_top[4..8].copy_from_slice(&cl_user.to_le_bytes());
-            exp_top[8..12].copy_from_slice(&0x0000_3d05u32.to_le_bytes());
-            exp_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
-            exp_top[24..28].copy_from_slice(&24u32.to_le_bytes());
-            let mut exp_p = [0u8; 24];
-            exp_p[0..4].copy_from_slice(&1u32.to_le_bytes()); // NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TYPE_RM
-            exp_p[4..8].copy_from_slice(&dev.to_le_bytes());
-            exp_p[8..12].copy_from_slice(&dev.to_le_bytes());
-            exp_p[12..16].copy_from_slice(&smc_h.to_le_bytes());
-            exp_p[16..20].copy_from_slice(&42i32.to_le_bytes());
-            assert_eq!(
+        os.ctl_fds.push((43, 0x9000_0043));
+        os.ctl_fds.push((44, 0x9000_0044));
+        let export_one =
+            |node: &mut Node, os: &mut TestOs, eng: &mut TestEngine, fd: i32, h_obj: u32| {
+                let mut exp_top = [0u8; 0x20];
+                exp_top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+                exp_top[4..8].copy_from_slice(&cl_user.to_le_bytes());
+                exp_top[8..12].copy_from_slice(&0x0000_3d05u32.to_le_bytes());
+                exp_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+                exp_top[24..28].copy_from_slice(&24u32.to_le_bytes());
+                let mut exp_p = [0u8; 24];
+                exp_p[0..4].copy_from_slice(&1u32.to_le_bytes()); // NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TYPE_RM
+                exp_p[4..8].copy_from_slice(&dev.to_le_bytes());
+                exp_p[8..12].copy_from_slice(&dev.to_le_bytes());
+                exp_p[12..16].copy_from_slice(&h_obj.to_le_bytes());
+                exp_p[16..20].copy_from_slice(&fd.to_le_bytes());
                 run_escape(
-                    &mut node,
-                    &mut os,
-                    &mut eng,
+                    node,
+                    os,
+                    eng,
                     user,
                     escape::RM_CONTROL,
                     &mut exp_top,
                     &mut exp_p,
-                ),
+                )
+            };
+        let export_info = |node: &mut Node, os: &mut TestOs, eng: &mut TestEngine, fd: i32| {
+            let mut info_top = [0u8; 0x20];
+            info_top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+            info_top[4..8].copy_from_slice(&cl_user.to_le_bytes());
+            info_top[8..12].copy_from_slice(&0x0000_3d08u32.to_le_bytes());
+            info_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            info_top[24..28].copy_from_slice(&80u32.to_le_bytes());
+            let mut info_p = [0u8; 80];
+            info_p[0..4].copy_from_slice(&fd.to_le_bytes());
+            run_escape(
+                node,
+                os,
+                eng,
+                user,
+                escape::RM_CONTROL,
+                &mut info_top,
+                &mut info_p,
+            )
+        };
+        let export_batch = |node: &mut Node,
+                            os: &mut TestOs,
+                            eng: &mut TestEngine,
+                            fd: i32,
+                            max_objs: u16,
+                            index: u16,
+                            handles: &[u32]| {
+            let mut top = [0u8; 0x20];
+            top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+            top[4..8].copy_from_slice(&cl_user.to_le_bytes());
+            top[8..12].copy_from_slice(&0x0000_3d0bu32.to_le_bytes());
+            top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            top[24..28].copy_from_slice(&2128u32.to_le_bytes());
+            let mut p = vec![0u8; 2128];
+            p[0..4].copy_from_slice(&fd.to_le_bytes());
+            p[4..8].copy_from_slice(&dev.to_le_bytes());
+            p[8..10].copy_from_slice(&max_objs.to_le_bytes());
+            for (i, h) in handles.iter().enumerate() {
+                p[0x4c + 4 * i..0x50 + 4 * i].copy_from_slice(&h.to_le_bytes());
+            }
+            p[0x84c..0x84e].copy_from_slice(&(handles.len() as u16).to_le_bytes());
+            p[0x84e..0x850].copy_from_slice(&index.to_le_bytes());
+            run_escape(node, os, eng, user, escape::RM_CONTROL, &mut top, &mut p)
+        };
+        for smc_h in [0xc639_0010u32, 0xc640_0010u32] {
+            assert_eq!(
+                export_one(&mut node, &mut os, &mut eng, 42, smc_h),
                 status::INVALID_ARGUMENT.0
             );
         }
+        // Initialize FD 42 with a copyable object, then re-test single export on the same FD:
+        // SMC sessions must still return INVALID_ARGUMENT rather than STATE_IN_USE.
+        assert_eq!(export_one(&mut node, &mut os, &mut eng, 42, 0x00de_0001), 0);
+        for smc_h in [0xc639_0010u32, 0xc640_0010u32] {
+            assert_eq!(
+                export_one(&mut node, &mut os, &mut eng, 42, smc_h),
+                status::INVALID_ARGUMENT.0
+            );
+        }
+        assert_eq!(export_info(&mut node, &mut os, &mut eng, 42), 0);
+        // Batch export (`0x0000_3d0b`) with a copyable object at index 0 and an SMC session at
+        // index 1 must reject the entire batch BEFORE `init_export_fd` or any slot overwrite:
+        // - Fresh FD 43 stays uninitialized (`GET_EXPORT_OBJECT_INFO` -> `INVALID_PARAMETER`).
+        assert_eq!(
+            export_batch(
+                &mut node,
+                &mut os,
+                &mut eng,
+                43,
+                2,
+                0,
+                &[0x00de_0001, 0xc640_0010]
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            export_info(&mut node, &mut os, &mut eng, 43),
+            status::INVALID_PARAMETER.0
+        );
+        // - Existing FD 44 holding `0x00de_0001` (class 0x00de) in slot 0 keeps slot 0 intact
+        //   when `[sub (class 0x2080), 0xc639_0010]` is rejected.
+        assert_eq!(
+            export_batch(&mut node, &mut os, &mut eng, 44, 2, 0, &[0x00de_0001]),
+            0
+        );
+        assert_eq!(
+            export_batch(&mut node, &mut os, &mut eng, 44, 2, 0, &[sub, 0xc639_0010]),
+            status::INVALID_ARGUMENT.0
+        );
 
         // Prove the class-table capacity precheck runs *before* `commit_dup`: with an
         // already-existing destination handle (`0x00de_0001`), `commit_dup` would return
@@ -19919,24 +20008,25 @@ mod pr10_tests {
             ),
             status::INSUFFICIENT_RESOURCES.0
         );
-        // Free one unrelated 0x00de handle so the class table has room; the exact same call now
-        // passes the precheck, reaches `commit_dup`, and returns `INSERT_DUPLICATE_NAME`.
-        let mut free_top = [0u8; 0x10];
-        free_top[0..4].copy_from_slice(&cl_user.to_le_bytes());
-        free_top[4..8].copy_from_slice(&sub.to_le_bytes());
-        free_top[8..12].copy_from_slice(&(next_h - 1).to_le_bytes());
-        assert_eq!(
-            run_escape(
-                &mut node,
-                &mut os,
-                &mut eng,
-                user,
-                escape::RM_FREE,
-                &mut free_top,
-                &mut [],
-            ),
-            0
-        );
+        // Free two unrelated 0x00de handles so the class table has room for follow-up checks.
+        for dead_h in [next_h - 1, next_h - 2] {
+            let mut free_top = [0u8; 0x10];
+            free_top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+            free_top[4..8].copy_from_slice(&sub.to_le_bytes());
+            free_top[8..12].copy_from_slice(&dead_h.to_le_bytes());
+            assert_eq!(
+                run_escape(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    user,
+                    escape::RM_FREE,
+                    &mut free_top,
+                    &mut [],
+                ),
+                0
+            );
+        }
         assert!(node.classes.has_entry_room());
         assert_eq!(
             dup_call(
@@ -19952,6 +20042,60 @@ mod pr10_tests {
             ),
             status::INSERT_DUPLICATE_NAME.0
         );
+        // Verify FD 44 slot 0 was NOT overwritten by `sub` (class 0x2080): importing slot 0
+        // into `cl_user` yields the original `0x00de` object.
+        let mut imp_top = [0u8; 0x20];
+        imp_top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+        imp_top[4..8].copy_from_slice(&cl_user.to_le_bytes());
+        imp_top[8..12].copy_from_slice(&0x0000_3d06u32.to_le_bytes());
+        imp_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        imp_top[24..28].copy_from_slice(&20u32.to_le_bytes());
+        let mut imp_p = [0u8; 20];
+        imp_p[0..4].copy_from_slice(&44i32.to_le_bytes());
+        imp_p[4..8].copy_from_slice(&1u32.to_le_bytes()); // NV0000_CTRL_OS_UNIX_EXPORT_OBJECT_TYPE_RM
+        imp_p[12..16].copy_from_slice(&sub.to_le_bytes());
+        imp_p[16..20].copy_from_slice(&0x00de_7777u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                escape::RM_CONTROL,
+                &mut imp_top,
+                &mut imp_p,
+            ),
+            0
+        );
+        assert_eq!(
+            node.server.object(cl_user, 0x00de_7777).map(|o| o.class),
+            Some(memory::CLASS_USER_SHARED_DATA)
+        );
+
+        // GSP-forwarded Device recorded ONLY in `GpuClasses` (absent from `Server`) must be
+        // recognized as an existing parent in `validate_dup` so non-copyable SMC duplicates
+        // return `INVALID_ARGUMENT` rather than `INVALID_OBJECT_PARENT`.
+        let gsp_only_dev = 0x80_9999u32;
+        let mut gsp_dev_entry = node.classes.find(cl_user, dev).unwrap();
+        gsp_dev_entry.handle = gsp_only_dev;
+        node.classes.insert_entry(gsp_dev_entry).unwrap();
+        assert!(node.server.object(cl_user, gsp_only_dev).is_none());
+        for smc_h in [0xc639_0010u32, 0xc640_0010u32] {
+            assert_eq!(
+                dup_call(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    user,
+                    cl_user,
+                    gsp_only_dev,
+                    0xc6ff_0098,
+                    cl_user,
+                    smc_h
+                ),
+                status::INVALID_ARGUMENT.0
+            );
+        }
 
         node.close_full(&mut os, &mut eng, user.owner);
         node.close_full(&mut os, &mut eng, other.owner);

@@ -830,11 +830,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// Validates destination ownership, source lookup, destination parent, `resCanCopy`, and
     /// source share policy without mutating server state, matching stock `serverCopyResource`
     /// (`rs_server.c:1701-1729`) and `clientCopyResource` (`rs_client.c:542-552`) status order.
+    /// `dst_parent_in_classes` lets the host preflight recognize a live GSP-forwarded parent
+    /// recorded only in `GpuClasses` so non-copyable SMC sources return `INVALID_ARGUMENT`
+    /// rather than `INVALID_OBJECT_PARENT`.
     pub(crate) fn validate_dup(
         &self,
         caller: &Caller,
         dst_client: u32,
         dst_parent: u32,
+        dst_parent_in_classes: bool,
         src_client: u32,
         src_handle: u32,
     ) -> Result<ValidatedDup, NvStatus> {
@@ -850,7 +854,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(src) = self.resources[src_slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        if !self.object_exists(dst_client, dst_parent) {
+        let parent_in_server = self.object_exists(dst_client, dst_parent);
+        if !parent_in_server && !dst_parent_in_classes {
             return Err(status::INVALID_OBJECT_PARENT);
         }
         // `MIGConfigSession` (`0xc639`) and `MIGMonitorSession` (`0xc640`) inherit
@@ -859,6 +864,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // before `clientCopyResource` runs `rsAccessCheckRights` (`rs_client.c:551`).
         if is_non_copyable_class(src.class) {
             return Err(status::INVALID_ARGUMENT);
+        }
+        if !parent_in_server {
+            return Err(status::INVALID_OBJECT_PARENT);
         }
         if !self.may_share_from(caller, src_client, Some(&src)) {
             return Err(status::INSUFFICIENT_PERMISSIONS);
@@ -925,8 +933,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_client: u32,
         src_handle: u32,
     ) -> Result<ObjectRef, NvStatus> {
-        let validated =
-            self.validate_dup(caller, dst_client, dst_parent, src_client, src_handle)?;
+        let validated = self.validate_dup(
+            caller, dst_client, dst_parent, false, src_client, src_handle,
+        )?;
         self.commit_dup(validated, dst_handle)
     }
 

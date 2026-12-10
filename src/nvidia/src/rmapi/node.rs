@@ -1149,10 +1149,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // before the class-table capacity prechecks so non-copyable classes and auth
         // failures preserve stock `serverCopyResource` status ordering even when tables
         // are full (`rs_server.c:1701-1729`).
-        let validated = match self
-            .server
-            .validate_dup(caller, dst_client, dst_parent, src_client, src_handle)
-        {
+        let dst_parent_in_classes = self.classes.find(dst_client, dst_parent).is_some();
+        let validated = match self.server.validate_dup(
+            caller,
+            dst_client,
+            dst_parent,
+            dst_parent_in_classes,
+            src_client,
+            src_handle,
+        ) {
             Ok(validated) => validated,
             Err(st) => return st,
         };
@@ -5950,6 +5955,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if (flags & 1) != 0 || obj_type != 1 || fd == -1 {
                     return status::INVALID_PARAMETER;
                 }
+                // Match stock `cliresCtrlCmdOsUnixExportObjectToFd_IMPL` (`os.c:2310`):
+                // reject non-copyable classes (`0xc639`/`0xc640`) before FD setup so an
+                // already-initialized export FD cannot mask `INVALID_ARGUMENT` with `STATE_IN_USE`.
+                if self
+                    .server
+                    .is_non_copyable_resource(request.client, h_object)
+                {
+                    return status::INVALID_ARGUMENT;
+                }
                 let Some(fd_owner) = os.ctl_fd_owner(fd) else {
                     return status::INVALID_PARAMETER;
                 };
@@ -6055,10 +6069,35 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let Some(fd_owner) = os.ctl_fd_owner(fd) else {
                     return status::INVALID_PARAMETER;
                 };
-                if self.exports.find_fd(fd_owner).is_none() {
-                    if max_objects == 0 {
-                        return status::INVALID_PARAMETER;
+                if num_objects > 512 {
+                    return status::INVALID_PARAMETER;
+                }
+                let existing_fd = self.exports.find_fd(fd_owner);
+                let fd_max = match existing_fd {
+                    Some(fd_idx) => self.exports.fds[fd_idx].map_or(0, |f| f.max_objects),
+                    None => {
+                        if max_objects == 0 {
+                            return status::INVALID_PARAMETER;
+                        }
+                        max_objects
                     }
+                };
+                if u32::from(index) + u32::from(num_objects) > u32::from(fd_max) {
+                    return status::OUT_OF_RANGE;
+                }
+                // Preflight every nonzero handle before `init_export_fd` or `export_slot` so a
+                // batch containing a non-copyable SMC session (`0xc639`/`0xc640`) fails with
+                // `INVALID_ARGUMENT` without creating FD state or clobbering earlier slots
+                // (matching stock `os.c:2463-2502` two-phase export).
+                let mut i = 0u16;
+                while i < num_objects {
+                    let h_obj = word(params, 0x4c + 4 * usize::from(i));
+                    if h_obj != 0 && self.server.is_non_copyable_resource(request.client, h_obj) {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    i += 1;
+                }
+                if existing_fd.is_none() {
                     let st = self.init_export_fd(
                         fd_owner,
                         request.client,
@@ -6069,16 +6108,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     if st != status::OK {
                         return st;
                     }
-                }
-                if num_objects > 512 {
-                    return status::INVALID_PARAMETER;
-                }
-                let Some(fd_idx) = self.exports.find_fd(fd_owner) else {
-                    return status::INVALID_PARAMETER;
-                };
-                let fd_max = self.exports.fds[fd_idx].map_or(0, |f| f.max_objects);
-                if u32::from(index) + u32::from(num_objects) > u32::from(fd_max) {
-                    return status::OUT_OF_RANGE;
                 }
                 let mut i = 0u16;
                 while i < num_objects {
