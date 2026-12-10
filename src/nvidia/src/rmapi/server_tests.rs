@@ -846,11 +846,18 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
         0x2080_8165,
         0x2080_183c,
         0x2080_0195,
+        0x2080_01a3,
     ] {
         assert!(gsp_host_side_control(cmd), "{cmd:#x}");
     }
     let flags = control_info(0x2080_0195).unwrap().flags;
     assert_eq!(flags & 0x40, 0, "no ROUTE_TO_PHYSICAL");
+    let fabric_flags = control_info(0x2080_01a3).unwrap().flags;
+    assert_eq!(
+        fabric_flags & 0x40,
+        0,
+        "0x208001a3 has no ROUTE_TO_PHYSICAL"
+    );
     assert!(!gsp_host_side_control(0x2080_1303));
     assert!(!gsp_host_side_control(0x90e6_0102));
 }

@@ -5528,8 +5528,11 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         (0x2080_0102, 588),
         (0x2080_0110, 68),
         (0x2080_019f, 688),
+        (0x2080_01a3, 320),
         (0x2080_121b, 10_264),
+        (0x2080_1361, 8_208),
         (0x2080_3002, 27_704),
+        (0x2080_3083, 40),
         (0x2080_852e, 1_432),
         (0x2080_a612, 54_352),
         (0x2080_a618, 20_512),
@@ -6619,6 +6622,48 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     );
     let mut p_852e = std::vec![0u8; 1_432];
     assert_eq!(run_ctrl(&mut node, subdev, 0x2080_852e, &mut p_852e), 0);
+
+    // 0x2080_01a3 (GET_GPU_FABRIC_PROBE_INFO): 320 B (R620) returns NV_OK with state=0 (UNSUPPORTED)
+    // under both R580 and Gmc ABIs; 0x2080_3083 (40 B) returns NV_OK; 0x2080_1361 (8,208 B)
+    // returns NV_ERR_NOT_SUPPORTED (0x56 -> N/A) instead of INVALID_ARGUMENT (0x1f).
+    let mut p_01a3 = std::vec![0xffu8; 320];
+    assert_eq!(
+        run_ctrl(
+            &mut node,
+            subdev,
+            CMD_GPU_GET_FABRIC_PROBE_STATE,
+            &mut p_01a3
+        ),
+        0
+    );
+    assert!(p_01a3.iter().all(|&b| b == 0));
+
+    let mut p_3083 = std::vec![0xa5u8; 40];
+    assert_eq!(
+        run_ctrl(&mut node, subdev, CMD_NVLINK_GET_PLATFORM_INFO, &mut p_3083),
+        0
+    );
+    assert!(p_3083.iter().all(|&b| b == 0));
+
+    let mut p_1361 = std::vec![0u8; 8_208];
+    assert_eq!(
+        run_ctrl(&mut node, subdev, 0x2080_1361, &mut p_1361),
+        status::NOT_SUPPORTED.0
+    );
+
+    // Under Abi::Gmc (615/620/621), 0x2080_01a3 (320 B, CPU-RM local, no ROUTE_TO_PHYSICAL)
+    // runs the native zero-and-OK body rather than returning NOT_SUPPORTED.
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+    let mut p_01a3_gmc = std::vec![0xffu8; 320];
+    let st_gmc = run_ctrl(
+        &mut node,
+        subdev,
+        CMD_GPU_GET_FABRIC_PROBE_STATE,
+        &mut p_01a3_gmc,
+    );
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st_gmc, 0);
+    assert!(p_01a3_gmc.iter().all(|&b| b == 0));
 }
 
 #[test]
