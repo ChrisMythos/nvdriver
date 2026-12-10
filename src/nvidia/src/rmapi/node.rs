@@ -6069,9 +6069,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let Some(fd_owner) = os.ctl_fd_owner(fd) else {
                     return status::INVALID_PARAMETER;
                 };
-                if num_objects > 512 {
-                    return status::INVALID_PARAMETER;
-                }
                 let existing_fd = self.exports.find_fd(fd_owner);
                 let fd_max = match existing_fd {
                     Some(fd_idx) => self.exports.fds[fd_idx].map_or(0, |f| f.max_objects),
@@ -6079,21 +6076,39 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         if max_objects == 0 {
                             return status::INVALID_PARAMETER;
                         }
+                        // Match stock `os.c:2429` (`_initializeExportObjectFd` precedes range
+                        // and object checks): validate `h_device` for a fresh FD now without
+                        // publishing FD state until the batch preflight succeeds.
+                        if let Err(st) = self.export_device_instance(request.client, h_device) {
+                            return st;
+                        }
                         max_objects
                     }
                 };
+                if num_objects > 512 {
+                    return status::INVALID_PARAMETER;
+                }
                 if u32::from(index) + u32::from(num_objects) > u32::from(fd_max) {
                     return status::OUT_OF_RANGE;
                 }
-                // Preflight every nonzero handle before `init_export_fd` or `export_slot` so a
-                // batch containing a non-copyable SMC session (`0xc639`/`0xc640`) fails with
-                // `INVALID_ARGUMENT` without creating FD state or clobbering earlier slots
-                // (matching stock `os.c:2463-2502` two-phase export).
+                // Preflight every nonzero handle in batch order (matching `export_slot` and
+                // stock `os.c:2463-2502` two-phase export) before `init_export_fd` or any slot
+                // write so missing handles (`OBJECT_NOT_FOUND`) and non-copyable SMC sessions
+                // (`INVALID_ARGUMENT`) report the first failing handle's status atomically.
                 let mut i = 0u16;
                 while i < num_objects {
                     let h_obj = word(params, 0x4c + 4 * usize::from(i));
-                    if h_obj != 0 && self.server.is_non_copyable_resource(request.client, h_obj) {
-                        return status::INVALID_ARGUMENT;
+                    if h_obj != 0 {
+                        let Some((class, _, _)) = self.server.resource_meta(request.client, h_obj)
+                        else {
+                            return status::OBJECT_NOT_FOUND;
+                        };
+                        if super::server::is_non_copyable_class(class) {
+                            return status::INVALID_ARGUMENT;
+                        }
+                        if self.classes.find(request.client, h_obj).is_none() {
+                            return status::OBJECT_NOT_FOUND;
+                        }
                     }
                     i += 1;
                 }

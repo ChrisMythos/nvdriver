@@ -19877,6 +19877,7 @@ mod pr10_tests {
         os.ctl_fds.push((42, 0x9000_0042));
         os.ctl_fds.push((43, 0x9000_0043));
         os.ctl_fds.push((44, 0x9000_0044));
+        os.ctl_fds.push((45, 0x9000_0045));
         let export_one =
             |node: &mut Node, os: &mut TestOs, eng: &mut TestEngine, fd: i32, h_obj: u32| {
                 let mut exp_top = [0u8; 0x20];
@@ -19920,13 +19921,14 @@ mod pr10_tests {
                 &mut info_p,
             )
         };
-        let export_batch = |node: &mut Node,
-                            os: &mut TestOs,
-                            eng: &mut TestEngine,
-                            fd: i32,
-                            max_objs: u16,
-                            index: u16,
-                            handles: &[u32]| {
+        let export_batch_dev = |node: &mut Node,
+                                os: &mut TestOs,
+                                eng: &mut TestEngine,
+                                fd: i32,
+                                h_dev: u32,
+                                max_objs: u16,
+                                index: u16,
+                                handles: &[u32]| {
             let mut top = [0u8; 0x20];
             top[0..4].copy_from_slice(&cl_user.to_le_bytes());
             top[4..8].copy_from_slice(&cl_user.to_le_bytes());
@@ -19935,7 +19937,7 @@ mod pr10_tests {
             top[24..28].copy_from_slice(&2128u32.to_le_bytes());
             let mut p = vec![0u8; 2128];
             p[0..4].copy_from_slice(&fd.to_le_bytes());
-            p[4..8].copy_from_slice(&dev.to_le_bytes());
+            p[4..8].copy_from_slice(&h_dev.to_le_bytes());
             p[8..10].copy_from_slice(&max_objs.to_le_bytes());
             for (i, h) in handles.iter().enumerate() {
                 p[0x4c + 4 * i..0x50 + 4 * i].copy_from_slice(&h.to_le_bytes());
@@ -19943,6 +19945,15 @@ mod pr10_tests {
             p[0x84c..0x84e].copy_from_slice(&(handles.len() as u16).to_le_bytes());
             p[0x84e..0x850].copy_from_slice(&index.to_le_bytes());
             run_escape(node, os, eng, user, escape::RM_CONTROL, &mut top, &mut p)
+        };
+        let export_batch = |node: &mut Node,
+                            os: &mut TestOs,
+                            eng: &mut TestEngine,
+                            fd: i32,
+                            max_objs: u16,
+                            index: u16,
+                            handles: &[u32]| {
+            export_batch_dev(node, os, eng, fd, dev, max_objs, index, handles)
         };
         for smc_h in [0xc639_0010u32, 0xc640_0010u32] {
             assert_eq!(
@@ -19988,6 +19999,30 @@ mod pr10_tests {
         assert_eq!(
             export_batch(&mut node, &mut os, &mut eng, 44, 2, 0, &[sub, 0xc639_0010]),
             status::INVALID_ARGUMENT.0
+        );
+        // - Batch preflight reports the first failing handle's status in batch order: missing
+        //   handle at index 0 returns `OBJECT_NOT_FOUND` ahead of `0xc640_0010` at index 1.
+        assert_eq!(
+            export_batch(
+                &mut node,
+                &mut os,
+                &mut eng,
+                44,
+                2,
+                0,
+                &[0xdead_9999, 0xc640_0010]
+            ),
+            status::OBJECT_NOT_FOUND.0
+        );
+        // - Fresh FD 45 with an invalid `hDevice` (Subdevice) preserves stock `INVALID_PARAMETER`
+        //   precedence ahead of `OUT_OF_RANGE` (`index=1, max_objs=1`) without initializing FD 45.
+        assert_eq!(
+            export_batch_dev(&mut node, &mut os, &mut eng, 45, sub, 1, 1, &[0x00de_0001]),
+            status::INVALID_PARAMETER.0
+        );
+        assert_eq!(
+            export_info(&mut node, &mut os, &mut eng, 45),
+            status::INVALID_PARAMETER.0
         );
 
         // Prove the class-table capacity precheck runs *before* `commit_dup`: with an
