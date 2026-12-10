@@ -1535,4 +1535,66 @@ fn same_registration_rearm_after_quiesce_requires_bh_drain_reconciliation() {
         .ops
         .iter()
         .any(|op| matches!(op, RegOp::Write(VF_CPU_INTR_TOP_EN_SET, _))));
+
+    // Completed-BH case: top-half + BH run cleanly (advancing GET to 12 and clearing bh_masked = false),
+    // then quiesce runs. Even with bh_masked == false, same-registration rearm MUST still refuse until
+    // finish_quiesce_drain supplies the fresh GET pointer (12), preventing stale GET = 5 rollback.
+    let mut r_top2 = TraceRegs::new(lb.mask());
+    assert_eq!(st.top_half_step(&mut r_top2), TopAction::WakeThread);
+    assert_eq!(
+        st.bh_unmask_rearm_step(
+            &mut TraceRegs::new(0),
+            st.irq_flush_gen,
+            7,
+            false,
+            1_000,
+            12
+        ),
+        BhOutcome::Rearmed
+    );
+    assert!(!st.bh_masked);
+    assert!(st.mask_hw_step(&mut TraceRegs::new(0), true));
+    let mut r_stale_rearm = TraceRegs::new(0);
+    assert_eq!(st.unmask_hw_step(&mut r_stale_rearm), ArmResult::Inactive);
+    assert!(r_stale_rearm.ops.is_empty());
+    assert!(st.finish_quiesce_drain(12));
+    let mut r_fresh_rearm = TraceRegs::new(0);
+    assert_eq!(st.unmask_hw_step(&mut r_fresh_rearm), ArmResult::Armed);
+    assert!(r_fresh_rearm
+        .ops
+        .iter()
+        .any(|op| matches!(op, RegOp::Write(VF_FAULT_BUFFER_GET, val) if *val == 12)));
+}
+
+#[test]
+fn prepare_rejects_unchecked_or_mismatched_leaf_bit() {
+    let bad_leaves = [
+        LeafBit {
+            vector: 216,
+            leaf: 6,
+            bit: 32, // out-of-range bit -> mask() == 0
+        },
+        LeafBit {
+            vector: 216,
+            leaf: 8, // out-of-range leaf >= CPU_INTR_LEAVES
+            bit: 24,
+        },
+        LeafBit {
+            vector: 216,
+            leaf: 5, // disagrees with vector / 32 == 6
+            bit: 24,
+        },
+        LeafBit {
+            vector: 0xFFFF_FFFF, // NV_INTR_VECTOR_INVALID
+            leaf: 0,
+            bit: 0,
+        },
+    ];
+    for bad in bad_leaves {
+        let mut st = FaultIrqState::EMPTY;
+        assert!(!st.prepare(bad, 0, IRQ_MODE_MSI));
+        assert_eq!(st.mode(), IrqMode::PollOnly);
+        assert!(!st.leaf_valid());
+        assert!(st.leaf_quiesced());
+    }
 }

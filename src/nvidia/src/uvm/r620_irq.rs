@@ -133,9 +133,10 @@ pub enum ArmResult {
     Armed,
     /// Handler is already armed (`handling() == true`); no MMIO writes were issued.
     AlreadyArmed,
-    /// State machine was not prepared in [`IrqMode::IrqActive`] with a valid leaf, or pending bottom-half state
-    /// (`bh_masked`) has not been reconciled after quiesce drain via [`FaultIrqState::finish_quiesce_drain`] or
-    /// [`FaultIrqState::reset_to_poll`] + [`FaultIrqState::prepare`].
+    /// State machine was not prepared in [`IrqMode::IrqActive`] with a valid leaf, or a same-registration
+    /// rearm was attempted after quiesce without reconciling pending bottom-half state and supplying a fresh
+    /// `cached_get` via [`FaultIrqState::finish_quiesce_drain`] (or [`FaultIrqState::reset_to_poll`] +
+    /// [`FaultIrqState::prepare`]).
     Inactive,
     /// A BAR0 register write failed; `handling` remains `false`. If the leaf was already enabled before the failure,
     /// a best-effort mask+clear rollback was attempted and `rollback_ok` reports whether those rollback writes succeeded.
@@ -430,6 +431,10 @@ pub struct FaultIrqState {
     /// confirmed masked via `LEAF_EN_CLEAR` BAR0 readback, or acknowledged via [`Self::confirm_hardware_quiesced`]).
     /// Invalidated whenever arming/rearming enables the leaf; required by [`Self::reset_to_poll`] and [`Self::prepare`].
     leaf_quiesced: bool,
+    /// Set once the current registration has been armed (`handling = true`); requires a fresh `cached_get` via
+    /// [`Self::finish_quiesce_drain`] (or [`Self::reset_to_poll`] + [`Self::prepare`]) before any subsequent
+    /// same-registration [`Self::unmask_hw_step`] restart after quiesce, even if the bottom half completed cleanly.
+    rearm_needs_fresh_get: bool,
     /// Active PCI IRQ transport mode (`IRQ_MODE_MSI = 2`, `IRQ_MODE_MSIX = 1`, etc.).
     pub irq_mode: u32,
     /// `cached_get` snapshotted at registration, written by `unmask_hw_step` (W3).
@@ -460,6 +465,7 @@ impl FaultIrqState {
         leaf_valid: false,
         leaf_mask_unconfirmed: false,
         leaf_quiesced: true,
+        rearm_needs_fresh_get: false,
         irq_mode: 0,
         initial_get: 0,
         bh_masked: false,
@@ -482,6 +488,7 @@ impl FaultIrqState {
         self.leaf_valid = false;
         self.leaf_mask_unconfirmed = false;
         self.leaf_quiesced = true;
+        self.rearm_needs_fresh_get = false;
         self.irq_mode = 0;
         self.initial_get = 0;
         self.bh_masked = false;
@@ -535,19 +542,20 @@ impl FaultIrqState {
         self.leaf_quiesced = true;
     }
 
-    /// Reconciles pending bottom-half state (`bh_masked = false`) and refreshes `initial_get` after
+    /// Reconciles pending bottom-half state (`bh_masked = false`) and supplies a fresh `cached_get` after
     /// `nv_rs_irq_quiesce` has confirmed device-side leaf masking AND drained/synchronized any queued IRQ thread
     /// (so no top-half or bottom-half handler for this registration can still be running).
     ///
     /// Rejects and returns `false` without mutating state while `handling()` is `true` or device-side quiescence
-    /// is unconfirmed (`leaf_mask_unconfirmed() || !leaf_quiesced()`). Required before same-registration
-    /// [`Self::unmask_hw_step`] rearm when a top-half set `bh_masked` prior to quiesce and the adapter skipped
-    /// invoking the bottom-half callback.
+    /// is unconfirmed (`leaf_mask_unconfirmed() || !leaf_quiesced()`). Required before every same-registration
+    /// [`Self::unmask_hw_step`] restart after quiesce (both when a bottom half was skipped and when a completed
+    /// bottom half may have advanced the fault-ring consumer pointer `GET`).
     pub fn finish_quiesce_drain(&mut self, cached_get: u32) -> bool {
         if self.handling || self.leaf_mask_unconfirmed || !self.leaf_quiesced {
             return false;
         }
         self.bh_masked = false;
+        self.rearm_needs_fresh_get = false;
         self.initial_get = cached_get & PTR_MASK;
         true
     }
@@ -562,12 +570,14 @@ impl FaultIrqState {
 
     /// Publishes leaf/initial GET under `FaultIntr` BEFORE `nv_rs_irq_prepare()` (so the
     /// synchronous `ops->mask()` callback during prepare masks the real hardware leaf).
-    /// Returns `false` without mutating state if the current mode cannot legally transition to
-    /// [`IrqMode::IrqActive`] (for example while already `IrqActive` or in `ProbeOnly`) OR if a prior
-    /// leaf is still armed or not confirmed quiescent (quiesce via [`Self::mask_hw_step`] /
+    /// Returns `false` without mutating state if `leaf` does not match [`LeafBit::of`] (rejecting invalid
+    /// vectors, out-of-range leaf/bit fields, or mismatched fields), if the current mode cannot legally
+    /// transition to [`IrqMode::IrqActive`] (for example while already `IrqActive` or in `ProbeOnly`), OR if a
+    /// prior leaf is still armed or not confirmed quiescent (quiesce via [`Self::mask_hw_step`] /
     /// [`Self::disable_leaf_step`] or [`Self::confirm_hardware_quiesced`] first).
     pub fn prepare(&mut self, leaf: LeafBit, initial_get: u32, irq_mode: u32) -> bool {
-        if self.handling
+        if LeafBit::of(leaf.vector) != Some(leaf)
+            || self.handling
             || self.leaf_mask_unconfirmed
             || !self.leaf_quiesced
             || !self.transition_mode(IrqMode::IrqActive)
@@ -579,6 +589,7 @@ impl FaultIrqState {
         self.leaf_valid = true;
         self.leaf_mask_unconfirmed = false;
         self.leaf_quiesced = true;
+        self.rearm_needs_fresh_get = false;
         self.irq_mode = irq_mode;
         self.initial_get = initial_get & PTR_MASK;
         self.bh_masked = false;
@@ -608,6 +619,7 @@ impl FaultIrqState {
         self.leaf_valid = false;
         self.leaf_mask_unconfirmed = false;
         self.leaf_quiesced = true;
+        self.rearm_needs_fresh_get = false;
         self.irq_mode = 0;
         self.initial_get = 0;
         self.bh_masked = false;
@@ -756,10 +768,10 @@ impl FaultIrqState {
     /// `TOP_EN_SET(0) = top_bit` -> (`0x0008_8704 = 0` iff `IRQ_MODE_MSI`), setting `handling = true`
     /// only after every required register write succeeds. If a later write fails after enabling the leaf
     /// (or if a prior arm attempt left `leaf_mask_unconfirmed()` set), attempts to mask, clear, and readback-verify
-    /// the leaf before reporting `rollback_ok: true`. Refuses to arm (returning [`ArmResult::Inactive`]) if
-    /// `bh_masked` is still set from a pre-quiesce top-half (reconcile after IRQ thread drain via
-    /// [`Self::finish_quiesce_drain`] or [`Self::reset_to_poll`] + [`Self::prepare`] so rearm cannot strand
-    /// fault delivery). Deferred-leaf arming (`pause_count > 0`) requires confirmed device-side leaf quiescence
+    /// the leaf before reporting `rollback_ok: true`. Refuses to arm (returning [`ArmResult::Inactive`]) on a
+    /// same-registration restart after quiesce or if `bh_masked` is still set until the caller reconciles drain
+    /// and supplies a fresh `cached_get` via [`Self::finish_quiesce_drain`] (or [`Self::reset_to_poll`] +
+    /// [`Self::prepare`]). Deferred-leaf arming (`pause_count > 0`) requires confirmed device-side leaf quiescence
     /// first and refuses to arm over an unconfirmed leaf.
     pub fn unmask_hw_step(&mut self, regs: &mut impl IrqRegs) -> ArmResult {
         if !self.leaf_valid || self.mode != IrqMode::IrqActive {
@@ -768,7 +780,7 @@ impl FaultIrqState {
         if self.handling {
             return ArmResult::AlreadyArmed;
         }
-        if self.bh_masked {
+        if self.bh_masked || self.rearm_needs_fresh_get {
             return ArmResult::Inactive;
         }
         let mut leaf_enabled = false;
@@ -792,6 +804,7 @@ impl FaultIrqState {
         }
         self.leaf_mask_unconfirmed = false;
         self.leaf_quiesced = false;
+        self.rearm_needs_fresh_get = true;
         self.handling = true;
         ArmResult::Armed
     }
