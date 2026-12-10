@@ -328,7 +328,7 @@ enum SubdevCtrlErr {
 
 /// Two elements: a control larger than one element (0x2080e0af, 80904 B, `nvidia-smi -lgc`) plus its header goes
 /// as a large RPC (`Ga10xGsp::rpc_large`), and its reply is joined here.
-const SCRATCH_BYTES: usize = 2 * fw::MAX_ELEMENT_BYTES;
+pub(crate) const SCRATCH_BYTES: usize = 2 * fw::MAX_ELEMENT_BYTES;
 
 impl Ga10xGpu {
     pub(crate) fn acquire_nvenc_overflow(&mut self, client: u32, object: u32) -> bool {

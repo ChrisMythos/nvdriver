@@ -739,10 +739,10 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
     false
 }
 
-/// The 615 RM's two table-less forwards (`rmapi::abi`): a GSS-legacy command (bit 15; `RmGssLegacyRpcCmd`, ahead of
+/// The 615+ RM's two table-less forwards (`rmapi::abi`): a GSS-legacy command (bit 15; `RmGssLegacyRpcCmd`, ahead of
 /// any table) and any command on a BinaryApi object (`binapiControl_IMPL`). `Some(status)`: the answer, GSP-RM's or a
-/// check's; never nvdriver's own 580 bodies. A block GSP-RM cannot take in one RPC (stock splits it into continuation
-/// records, which the 615 queue here does not send yet) is NOT_SUPPORTED. `None`: neither rule applies.
+/// check's; never nvdriver's own 580 bodies. A block larger than the multi-record scratch limit is NOT_SUPPORTED.
+/// `None`: neither rule applies.
 #[inline(never)]
 fn pass_through_gmc(
     g: &mut Ga10xGpu,
@@ -769,13 +769,16 @@ fn pass_through_gmc(
     } else {
         return None;
     };
-    // the largest block one 615 GSP_RM_CONTROL RPC carries: the element's RPC limit less the RPC and control headers
-    let flat = nv_rs_core::gpu::gsp_gmc::gmc::max_rpc_size() as usize
-        - nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES
-        - nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+    // the largest block a GMC GSP_RM_CONTROL RPC carries across CONTINUATION_RECORDs inside SCRATCH_BYTES
+    let max_payload = (nv_rs_core::gpu::gsp_gmc::gmc::max_rpc_size() as usize)
+        .saturating_sub(nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES);
+    let max_rpc = max_payload
+        .saturating_mul(nv_rs_core::gpu::ga10x_gsp::RPC_LARGE_MAX_RECORDS)
+        .min(crate::ga10x::SCRATCH_BYTES);
+    let max_params = max_rpc.saturating_sub(nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES);
     let st = match checked {
         Err(st) => st,
-        Ok(()) if params.len() > flat => ST_NOT_SUPPORTED,
+        Ok(()) if params.len() > max_params => ST_NOT_SUPPORTED,
         Ok(()) => match g.rm_control(client, object, cmd, params) {
             Ok(st) => st,
             Err(_) => ST_INVALID_STATE,

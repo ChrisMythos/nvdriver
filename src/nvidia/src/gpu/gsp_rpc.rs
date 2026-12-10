@@ -303,6 +303,22 @@ impl RpcHeader {
         }
     }
 
+    /// Constructs an outbound `CONTINUATION_RECORD` (`0x47`) header matching stock `rpc.c`
+    /// `_issueRpcLarge` (`portMemSet(pVgpuRpcHeader, 0, sizeof(rpc_message_header_v))` followed
+    /// by `header_version`, `signature`, `length`, `function = CONTINUATION_RECORD`, `sequence`).
+    pub const fn continuation(payload_bytes: u32, sequence: u32) -> Self {
+        Self {
+            header_version: RPC_HEADER_VERSION,
+            signature: RPC_SIGNATURE,
+            length: payload_bytes.saturating_add(RPC_HEADER_BYTES as u32),
+            function: func::CONTINUATION_RECORD,
+            rpc_result: 0,
+            rpc_result_private: 0,
+            sequence,
+            cpu_rm_gfid: 0,
+        }
+    }
+
     pub fn encode(&self, out: &mut [u8]) -> Result<(), Error> {
         if out.len() < RPC_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
@@ -1849,6 +1865,22 @@ mod tests {
         assert!(asm.is_complete());
         assert_eq!(asm.primary_status(), NvStatus::OK);
         assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn continuation_header_matches_stock_rpc_c() {
+        let hdr = RpcHeader::continuation(0x1234, 99);
+        let mut raw = [0xffu8; RPC_HEADER_BYTES];
+        hdr.encode(&mut raw).unwrap();
+        let dec = RpcHeader::decode(&raw).unwrap();
+        assert_eq!(dec.header_version, RPC_HEADER_VERSION);
+        assert_eq!(dec.signature, RPC_SIGNATURE);
+        assert_eq!(dec.length, RPC_HEADER_BYTES as u32 + 0x1234);
+        assert_eq!(dec.function, func::CONTINUATION_RECORD);
+        assert_eq!(dec.rpc_result, 0);
+        assert_eq!(dec.rpc_result_private, 0);
+        assert_eq!(dec.sequence, 99);
+        assert_eq!(dec.cpu_rm_gfid, 0);
     }
 
     #[test]
