@@ -586,19 +586,49 @@ impl KillQueue {
         self.stale = 0;
     }
 
-    /// `schedule_kill_channel` for `ch`: queued unless a kill of the same channel registration (matching
-    /// `generation`, `token`, `aperture`, `inst_ptr`, `chid`) is queued already (then nothing changes, and true: it is
-    /// queued). False: the queue is full (counted in `dropped` and `dropped_total`).
-    pub fn push(&mut self, ch: &NrChannel, packet: &[u32; 8]) -> bool {
+    fn has_exact(&self, ch: &NrChannel) -> bool {
         let n = self.len();
-        if self.items[..n].iter().any(|k| {
+        self.items[..n].iter().any(|k| {
             k.generation == ch.generation
                 && k.token == ch.token
                 && k.aperture == ch.aperture
                 && k.inst_ptr == ch.inst_ptr
                 && k.chid == ch.chid
-        }) {
+        })
+    }
+
+    /// `schedule_kill_channel` for `ch`: queued unless a kill of the same channel registration (matching
+    /// `generation`, `token`, `aperture`, `inst_ptr`, `chid`) is queued already (then nothing changes, and true: it is
+    /// queued). When the queue is full, first reclaims any provably stale entries superseded by `ch` (matching `token`
+    /// or `(aperture, inst_ptr)` with a different `generation`) in order so replacing a registration never fails with
+    /// spurious overflow. Returns `false` if the queue remains full (counted in `dropped` and `dropped_total`).
+    pub fn push(&mut self, ch: &NrChannel, packet: &[u32; 8]) -> bool {
+        if self.has_exact(ch) {
             return true;
+        }
+        let mut n = self.len();
+        if n >= KILL_QUEUE {
+            let mut write = 0usize;
+            let mut gone = 0u32;
+            for i in 0..n {
+                let k = self.items[i];
+                let superseded = k.generation != ch.generation
+                    && (k.token == ch.token
+                        || (k.aperture == ch.aperture && k.inst_ptr == ch.inst_ptr));
+                if superseded {
+                    gone += 1;
+                } else {
+                    if write != i {
+                        self.items[write] = k;
+                    }
+                    write += 1;
+                }
+            }
+            if gone > 0 {
+                self.len = write as u32;
+                self.stale = self.stale.saturating_add(u64::from(gone));
+                n = write;
+            }
         }
         if n >= KILL_QUEUE {
             self.dropped = self.dropped.saturating_add(1);
@@ -614,6 +644,23 @@ impl KillQueue {
         slot.packet = *packet;
         self.len = (n + 1) as u32;
         true
+    }
+
+    /// Like [`Self::push`], additionally reclaiming any stale entries across the entire `table` via [`Self::purge`]
+    /// before rejecting a full queue.
+    pub fn push_with_reclaim(
+        &mut self,
+        table: &InstanceTable,
+        ch: &NrChannel,
+        packet: &[u32; 8],
+    ) -> bool {
+        if self.has_exact(ch) {
+            return true;
+        }
+        if self.len() >= KILL_QUEUE {
+            let _ = self.purge(table);
+        }
+        self.push(ch, packet)
     }
 
     /// Drops queued kills whose channel registration is no longer live in `table`, compacting surviving items in

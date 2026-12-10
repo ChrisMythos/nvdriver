@@ -222,32 +222,21 @@ fn nonempty_pop_orders_put_read_fence_packet_fence_get_store() {
     m.header[QUEUE_PUT / 8] = 1;
     m.ops.clear();
     assert_eq!(pop(&mut m, 4), Popped::Packet(pkt));
-    let put_pos = m
-        .ops
-        .iter()
-        .position(|&op| op == QueueOp::Rd64(QUEUE_PUT))
-        .unwrap();
-    let f1 = m.ops[put_pos + 1..]
-        .iter()
-        .position(|&op| op == QueueOp::Fence)
-        .map(|i| put_pos + 1 + i)
-        .unwrap();
-    let pkt_pos = m.ops[f1 + 1..]
-        .iter()
-        .position(|&op| op == QueueOp::Packet(0))
-        .map(|i| f1 + 1 + i)
-        .unwrap();
-    let f2 = m.ops[pkt_pos + 1..]
-        .iter()
-        .position(|&op| op == QueueOp::Fence)
-        .map(|i| pkt_pos + 1 + i)
-        .unwrap();
-    let get_wr = m.ops[f2 + 1..]
-        .iter()
-        .position(|&op| op == QueueOp::Wr64(QUEUE_GET, 1))
-        .map(|i| f2 + 1 + i)
-        .unwrap();
-    assert!(put_pos < f1 && f1 < pkt_pos && pkt_pos < f2 && f2 < get_wr);
+    // Assert exact operation sequence so neither an early Wr64(QUEUE_GET) nor an un-fenced Packet read can pass.
+    assert_eq!(
+        m.ops,
+        vec![
+            QueueOp::Rd64(QUEUE_CAPACITY),
+            QueueOp::Rd64(QUEUE_MSG_SIZE),
+            QueueOp::Rd64(QUEUE_GET),
+            QueueOp::Rd64(QUEUE_PUT),
+            QueueOp::Fence,
+            QueueOp::Packet(0),
+            QueueOp::Fence,
+            QueueOp::Wr64(QUEUE_GET, 1),
+        ]
+    );
+    assert_eq!(m.header[QUEUE_GET / 8], 1);
 }
 
 #[test]
@@ -1205,4 +1194,85 @@ fn kill_queue_purge_preserves_lifo_order_of_surviving_kills() {
     let second = d.kq.pop_valid(&t, |_| true).expect("B second");
     assert_eq!((first.token, second.token), (tok_c, tok_b));
     assert_eq!(d.kq.pop_valid(&t, |_| true), None);
+}
+
+#[test]
+fn full_kill_queue_reclaims_stale_slot_before_rejecting_live_replacement() {
+    let mut t = Box::<InstanceTable>::default();
+    let mut d = Box::new(driver(false));
+    for idx in 0..INSTANCE_TABLE_ENTRIES {
+        let tok = (u64::from(CLIENT) << 32) | (0x5c00_0000 + idx as u64);
+        let inst = INST + (idx as u64) * 0x1000;
+        assert!(t.insert(tok, entry(inst, 2, idx as u32), false));
+        let (_, out) = service_one(&mut *d, &mut t, &CTX, &ce_packet(inst, 0x1000, 2, 0, 0x20));
+        assert!(matches!(out, NrOutcome::Killed(_)));
+    }
+    assert_eq!(d.kq.len(), KILL_QUEUE);
+    assert_eq!(d.kq.dropped, 0);
+
+    // 1. Replace channel 0 with the exact same tuple (new generation): push() reclaims channel 0's stale
+    //    slot before deciding the queue is full and stores the replacement packet without dropping.
+    let tok0 = (u64::from(CLIENT) << 32) | 0x5c00_0000;
+    assert!(t.insert(tok0, entry(INST, 2, 0), false));
+    let repl_pkt = ce_packet(INST, 0x9000, 2, 0, 0x20);
+    let (_, out) = service_one(&mut *d, &mut t, &CTX, &repl_pkt);
+    assert!(matches!(out, NrOutcome::Killed(_)));
+    assert_eq!(d.kq.len(), KILL_QUEUE);
+    assert_eq!(d.kq.dropped, 0);
+    assert_eq!(d.kq.stale, 1);
+    let top =
+        d.kq.pop_valid(&t, |_| true)
+            .expect("replacement stored at top");
+    assert_eq!(top.packet, repl_pkt);
+    assert_eq!(top.token, tok0);
+
+    // Re-fill channel 0 so queue is full again, then remove a DIFFERENT channel (channel 1) and push a new
+    // distinct channel via push_with_reclaim: reclaims channel 1's stale slot and succeeds.
+    assert!(d.kq.push(
+        &NrChannel {
+            chid: 0,
+            runlist: 2,
+            pdb: PDB,
+            token: tok0,
+            aperture: Aperture::Vid,
+            inst_ptr: INST,
+            generation: top.generation,
+        },
+        &repl_pkt
+    ));
+    assert_eq!(d.kq.len(), KILL_QUEUE);
+    let tok1 = (u64::from(CLIENT) << 32) | 0x5c00_0001;
+    assert!(t.remove(tok1).is_some());
+    let new_tok = (u64::from(CLIENT) << 32) | 0x5d00_0001;
+    let new_inst = INST + 0x9000_0000;
+    assert!(t.insert(new_tok, entry(new_inst, 2, 77), false));
+    let new_idx = (0..t.entries().len())
+        .find(|&i| t.token_at(i) == Some(new_tok))
+        .unwrap();
+    let new_ch = NrChannel {
+        chid: 77,
+        runlist: 2,
+        pdb: PDB,
+        token: new_tok,
+        aperture: Aperture::Vid,
+        inst_ptr: new_inst,
+        generation: t.generation_at(new_idx).unwrap(),
+    };
+    let new_pkt = ce_packet(new_inst, 0xa000, 2, 0, 0x20);
+    assert!(d.kq.push_with_reclaim(&t, &new_ch, &new_pkt));
+    assert_eq!(d.kq.len(), KILL_QUEUE);
+    assert_eq!(d.kq.dropped, 0);
+
+    // 3. When all 512 slots belong to genuinely live channels, a 513th channel is still rejected.
+    let extra = NrChannel {
+        chid: 999,
+        runlist: 2,
+        pdb: PDB,
+        token: 0xdead_beef,
+        aperture: Aperture::Vid,
+        inst_ptr: 0xf_0000_0000,
+        generation: 99_999,
+    };
+    assert!(!d.kq.push_with_reclaim(&t, &extra, &[3; 8]));
+    assert_eq!(d.kq.dropped, 1);
 }

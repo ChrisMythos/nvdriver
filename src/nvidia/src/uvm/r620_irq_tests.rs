@@ -322,7 +322,8 @@ fn storm_breaker_consecutive_rate_window_flush_raced_and_channel_lost() {
                 out,
                 BhOutcome::FallbackToPoll {
                     reason: StormReason::ConsecutiveEmpty,
-                    start_poll: true
+                    start_poll: true,
+                    leaf_masked: true,
                 }
             );
             // Leaf masked & cleared on trip
@@ -360,7 +361,8 @@ fn storm_breaker_consecutive_rate_window_flush_raced_and_channel_lost() {
                 out,
                 BhOutcome::FallbackToPoll {
                     reason: StormReason::RateWindow,
-                    start_poll: true
+                    start_poll: true,
+                    leaf_masked: true,
                 }
             );
             tripped = true;
@@ -393,7 +395,8 @@ fn storm_breaker_consecutive_rate_window_flush_raced_and_channel_lost() {
         st.bh_unmask_rearm_step(&mut r2, snap, 0, true, 1_000, 0),
         BhOutcome::FallbackToPoll {
             reason: StormReason::ChannelLost,
-            start_poll: false
+            start_poll: false,
+            leaf_masked: true,
         }
     );
     assert_eq!(st.stats.storm_trips, 0);
@@ -529,7 +532,7 @@ impl SimHw {
                 self.run_thread = true;
                 true
             }
-            TopAction::None | TopAction::LinkLost => false,
+            TopAction::None | TopAction::LinkLost | TopAction::WriteFailed { .. } => false,
         }
     }
 
@@ -1030,4 +1033,143 @@ fn top_half_during_active_pause_classifies_drained_bh_as_flush_raced() {
     assert_eq!(st.stats.empty_irqs, 0);
     assert_eq!(st.stats.flush_raced_empty, 1);
     assert_eq!(st.storm.empty_streak, 0);
+}
+
+#[test]
+fn rolling_storm_window_retains_in_window_events_when_oldest_bucket_straddles_cutoff() {
+    let mut sb = StormBreaker::EMPTY;
+    // 2048 empty wakeups near 9 ms (in bucket 0: 0..10 ms) and 2048 near 101 ms (bucket 10):
+    // all 4096 wakeups fall within 92 ms (< 100 ms), so the oldest bucket straddling cutoff (1 ms)
+    // must NOT be discarded prematurely.
+    for i in 0..2048u32 {
+        assert_eq!(sb.on_empty(9_000_000 + u64::from(i)), None);
+        if (i + 1) % 32 == 0 {
+            sb.on_productive();
+        }
+    }
+    let mut tripped = None;
+    for i in 0..2048u32 {
+        tripped = sb.on_empty(101_000_000 + u64::from(i));
+        if tripped.is_some() {
+            break;
+        }
+        if (i + 1) % 32 == 0 {
+            sb.on_productive();
+        }
+    }
+    assert_eq!(tripped, Some(StormReason::RateWindow));
+
+    // Contrast: 2048 wakeups at 0 ms (max_ns < 1 ms cutoff) + 2048 at 101 ms MUST NOT trip.
+    let mut sb2 = StormBreaker::EMPTY;
+    for i in 0..2048u32 {
+        assert_eq!(sb2.on_empty(u64::from(i)), None);
+        if (i + 1) % 32 == 0 {
+            sb2.on_productive();
+        }
+    }
+    for i in 0..2048u32 {
+        assert_eq!(sb2.on_empty(101_000_000 + u64::from(i)), None);
+        if (i + 1) % 32 == 0 {
+            sb2.on_productive();
+        }
+    }
+    assert_eq!(sb2.window_empty, 2048);
+}
+
+#[test]
+fn irq_write_failure_paths_reject_double_arm_report_top_half_bh_mask_and_pause_failures() {
+    let lb = ad102_leaf();
+
+    // 1. Second unmask_hw_step while already armed returns AlreadyArmed with ZERO MMIO writes.
+    let mut st = FaultIrqState::EMPTY;
+    assert!(st.prepare(lb, 0x10, IRQ_MODE_MSI));
+    let mut regs = TraceRegs::new(0);
+    assert_eq!(st.unmask_hw_step(&mut regs), ArmResult::Armed);
+    assert!(st.handling());
+    let mut regs2 = TraceRegs::new(0);
+    regs2.fail_after_write = Some(0);
+    assert_eq!(st.unmask_hw_step(&mut regs2), ArmResult::AlreadyArmed);
+    assert!(regs2.ops.is_empty());
+    assert!(st.handling());
+
+    // 2. pause_step failure on first mask does NOT increment pause_count so retry attempts masking again.
+    let mut r_fail = TraceRegs::new(0);
+    r_fail.fail_on_write = Some(0);
+    assert!(!st.pause_step(&mut r_fail));
+    assert_eq!(st.pause_count, 0);
+    assert_eq!(st.flush_gen, 0);
+    let mut r_ok = TraceRegs::new(0);
+    assert!(st.pause_step(&mut r_ok));
+    assert_eq!(st.pause_count, 1);
+    assert_eq!(st.flush_gen, 1);
+    assert_eq!(
+        r_ok.ops,
+        vec![
+            RegOp::Write(lb.leaf_en_clear_reg(), 1),
+            RegOp::Wmb,
+            RegOp::Write(lb.leaf_reg(), 1),
+        ]
+    );
+    // Nested pause takes no-write path.
+    let mut r_nest = TraceRegs::new(0);
+    assert!(st.pause_step(&mut r_nest));
+    assert_eq!(st.pause_count, 2);
+    assert!(r_nest.ops.is_empty());
+
+    // 3. Top-half XVE MSI latch-clear failure returns WriteFailed { wake_thread: false } and disarms.
+    let mut st = FaultIrqState::EMPTY;
+    assert!(st.prepare(lb, 0, IRQ_MODE_MSI));
+    assert_eq!(st.unmask_hw_step(&mut TraceRegs::new(0)), ArmResult::Armed);
+    let mut r_xve = TraceRegs::new(0);
+    r_xve.fail_on_write = Some(0);
+    assert_eq!(
+        st.top_half_step(&mut r_xve),
+        TopAction::WriteFailed { wake_thread: false }
+    );
+    assert!(!st.handling());
+    assert_eq!(st.mode(), IrqMode::FallbackPoll);
+
+    // 4. Top-half TOP_EN_SET write failure after leaf pending returns WriteFailed { wake_thread: true } and disarms.
+    let mut st = FaultIrqState::EMPTY;
+    assert!(st.prepare(lb, 0, IRQ_MODE_MSI));
+    assert_eq!(st.unmask_hw_step(&mut TraceRegs::new(0)), ArmResult::Armed);
+    let mut r_top = TraceRegs::new(1);
+    r_top.fail_on_write = Some(3); // 0:LEAF_EN_CLEAR, 1:LEAF, 2:TOP_EN_CLEAR, 3:TOP_EN_SET
+    assert_eq!(
+        st.top_half_step(&mut r_top),
+        TopAction::WriteFailed { wake_thread: true }
+    );
+    assert!(!st.handling());
+    assert_eq!(st.mode(), IrqMode::FallbackPoll);
+
+    // 5. BH fallback reports leaf_masked: false when mask_and_clear_leaf fails on channel_lost,
+    //    storm trip, and rollback after GET write failure.
+    let mut st = FaultIrqState::EMPTY;
+    assert!(st.prepare(lb, 0, IRQ_MODE_MSI));
+    assert_eq!(st.unmask_hw_step(&mut TraceRegs::new(0)), ArmResult::Armed);
+    let mut r_ch = TraceRegs::new(0);
+    r_ch.fail_on_write = Some(0);
+    assert_eq!(
+        st.bh_unmask_rearm_step(&mut r_ch, 0, 0, true, 1_000, 0),
+        BhOutcome::FallbackToPoll {
+            reason: StormReason::ChannelLost,
+            start_poll: false,
+            leaf_masked: false,
+        }
+    );
+
+    let mut st = FaultIrqState::EMPTY;
+    assert!(st.prepare(lb, 0, IRQ_MODE_MSI));
+    assert_eq!(st.unmask_hw_step(&mut TraceRegs::new(0)), ArmResult::Armed);
+    let mut r_rb = TraceRegs::new(0);
+    // 0:LEAF_EN_SET ok, 1:LEAF clear ok, 2:GET fails -> rollback 3:LEAF_EN_CLEAR fails -> leaf_masked = false!
+    r_rb.fail_after_write = Some(2);
+    assert_eq!(
+        st.bh_unmask_rearm_step(&mut r_rb, 0, 1, false, 2_000, 0x10),
+        BhOutcome::FallbackToPoll {
+            reason: StormReason::LinkLost,
+            start_poll: true,
+            leaf_masked: false,
+        }
+    );
 }

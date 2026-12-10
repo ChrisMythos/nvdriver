@@ -1283,11 +1283,13 @@ fn try_merge(b: &mut Batch, cur: &mut Fault, cur_index: usize, utlb: usize, same
     let tlb_last = t.last_fault as usize;
     let is_last_tlb_fault = t.num_pending_faults > 0
         && !b.faults[tlb_last].is_fatal
+        && cur.client_type == b.faults[tlb_last].client_type
         && same_instance(cur, &b.faults[tlb_last])
         && cur.fault_address == b.faults[tlb_last].fault_address;
     let global = b.last_fault as usize;
     let is_last_fault = same
         && !b.faults[global].is_fatal
+        && cur.client_type == b.faults[global].client_type
         && cur.fault_address == b.faults[global].fault_address
         && cur.access <= b.faults[global].access;
     if is_last_tlb_fault {

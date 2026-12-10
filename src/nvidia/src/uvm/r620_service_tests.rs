@@ -6,8 +6,8 @@ extern crate std;
 use super::r620_faults::{
     self as rf, decode, Aperture, DecodeCtx, FaultHw, GmmuStaticInfo, InstanceEntry, Lookup,
     ProbeIo, Unfit, ENTRY_BYTES, GMMU_REGISTER_FAULT_BUFFER_CMD, GMMU_REGISTER_FAULT_BUFFER_PARAMS,
-    GMMU_UNREGISTER_FAULT_BUFFER_CMD, INTR_GET_KERNEL_TABLE_PARAMS, MAX_BATCHES_PER_SERVICE,
-    PAGE_SIZE, PRF_FILTER_MASK, PRF_FILTER_SEND_ALL, PRF_FILTER_SEND_NONE,
+    GMMU_UNREGISTER_FAULT_BUFFER_CMD, INTR_GET_KERNEL_TABLE_PARAMS, PAGE_SIZE, PRF_FILTER_MASK,
+    PRF_FILTER_SEND_ALL, PRF_FILTER_SEND_NONE,
 };
 use super::r620_faults_tests::ControlWire;
 use super::r620_service::*;
@@ -492,7 +492,8 @@ struct Gpu {
     /// Block services that found no tree with the PDB ([`Serviced::Gone`]).
     gone: u32,
     fail_invalidate: bool,
-    fail_prefetch_ctrl: bool,
+    fail_prefetch_read: bool,
+    fail_prefetch_write: bool,
     // ---- block-coalesced service (`service_fault_block`) ----
     /// When `true`, `service_fault_block` handles coalesced `(pdb, window)` fault runs directly.
     block_coalesce: bool,
@@ -548,7 +549,8 @@ impl Gpu {
             service_calls: 0,
             gone: 0,
             fail_invalidate: false,
-            fail_prefetch_ctrl: false,
+            fail_prefetch_read: false,
+            fail_prefetch_write: false,
             block_coalesce: false,
             block_live_masks: Vec::new(),
             block_calls: Vec::new(),
@@ -909,7 +911,7 @@ impl ServiceIo for Gpu {
 
     fn read_prefetch_ctrl(&mut self) -> Option<u32> {
         self.check_service();
-        if self.fail_prefetch_ctrl {
+        if self.fail_prefetch_read {
             None
         } else {
             Some(self.ctrl)
@@ -918,7 +920,7 @@ impl ServiceIo for Gpu {
 
     fn write_prefetch_ctrl(&mut self, value: u32) -> bool {
         self.check_service();
-        if self.fail_prefetch_ctrl {
+        if self.fail_prefetch_write {
             return false;
         }
         self.ctrl = value;
@@ -1138,8 +1140,8 @@ fn many_invalid_prefetches_filter_prefetch_faults_for_a_second() {
 #[test]
 fn failed_adaptive_prefetch_write_preserves_state_and_retries() {
     let mut h = Harness::new(256, vec![entry(KNOWN, PDB)]);
-    // 1. Failed disable keeps prefetch_enabled = true and counters at 0 so the next pass retries.
-    h.gpu.fail_prefetch_ctrl = true;
+    // 1. Read succeeds, write fails on disable -> keeps prefetch_enabled = true and counters at 0 so retry works.
+    h.gpu.fail_prefetch_write = true;
     for i in 0..171u64 {
         h.gpu.fault(
             pending(i as u32, KNOWN, 0x7f00_0000_0000 + (i << 12), PREFETCH),
@@ -1151,8 +1153,8 @@ fn failed_adaptive_prefetch_write_preserves_state_and_retries() {
     assert_eq!(h.st.stats.prefetch_disables, 0);
     assert_eq!(h.gpu.ctrl & PRF_FILTER_MASK, PRF_FILTER_SEND_ALL);
 
-    // Next pass succeeds once register I/O recovers.
-    h.gpu.fail_prefetch_ctrl = false;
+    // Next pass succeeds once write I/O recovers.
+    h.gpu.fail_prefetch_write = false;
     for i in 0..171u64 {
         h.gpu.fault(
             pending(
@@ -1169,8 +1171,8 @@ fn failed_adaptive_prefetch_write_preserves_state_and_retries() {
     assert_eq!(h.st.stats.prefetch_disables, 1);
     assert_eq!(h.gpu.ctrl & PRF_FILTER_MASK, PRF_FILTER_SEND_NONE);
 
-    // 2. Failed re-enable past 1000 ms keeps prefetch_enabled = false so a later pass retries.
-    h.gpu.fail_prefetch_ctrl = true;
+    // 2. Read succeeds, write fails on re-enable past 1000 ms -> keeps prefetch_enabled = false so retry works.
+    h.gpu.fail_prefetch_write = true;
     h.gpu.now = 1_000_000_001;
     h.gpu
         .fault(pending(500, KNOWN, 0x7f00_1000_0000, PREFETCH), 0);
@@ -1178,10 +1180,18 @@ fn failed_adaptive_prefetch_write_preserves_state_and_retries() {
     assert!(!h.st.prefetch_enabled);
     assert_eq!(h.st.stats.prefetch_enables, 0);
 
-    // 3. Failed stop() returns false and keeps prefetch_enabled = false so teardown can retry.
+    // 3. Failed start() on a disabled state does NOT flip prefetch_enabled to true, so stop() still restores SEND_ALL.
+    assert!(!h.gpu.locked(|g, l| start(g, l, &mut h.st)));
+    assert!(!h.st.prefetch_enabled);
+
+    // 4. Failed stop() (read failure and write failure) returns false and stays retryable; once recovered it restores SEND_ALL.
+    h.gpu.fail_prefetch_read = true;
     assert!(!h.gpu.locked(|g, l| stop(g, l, &mut h.st)));
     assert!(!h.st.prefetch_enabled);
-    h.gpu.fail_prefetch_ctrl = false;
+    h.gpu.fail_prefetch_read = false;
+    assert!(!h.gpu.locked(|g, l| stop(g, l, &mut h.st)));
+    assert!(!h.st.prefetch_enabled);
+    h.gpu.fail_prefetch_write = false;
     assert!(h.gpu.locked(|g, l| stop(g, l, &mut h.st)));
     assert!(h.st.prefetch_enabled);
     assert_eq!(h.gpu.ctrl & PRF_FILTER_MASK, PRF_FILTER_SEND_ALL);
@@ -1246,15 +1256,14 @@ fn a_failed_push_ends_the_pass() {
 /// work waits for the next pass (the poller requeues at once while entries were fetched).
 #[test]
 fn a_pass_takes_at_most_twenty_batches() {
-    // 25 distinct VA spaces each with one unmanaged WRITE fault: each batch cancels one fatal VA space via
-    // `cancel_precise` and replays the remaining faults, guaranteeing > 20 batches of ready work so removing
-    // `MAX_BATCHES_PER_SERVICE` immediately fails this test.
-    let total = MAX_BATCHES_PER_SERVICE as usize + 5;
-    let table: Vec<InstanceEntry> = (0..total)
+    // Fixed 25-VA-space workload pinned independently of `MAX_BATCHES_PER_SERVICE`:
+    // pass 1 must process exactly 20 batches and pass 2 the remaining 5.
+    const TOTAL: usize = 25;
+    let table: Vec<InstanceEntry> = (0..TOTAL)
         .map(|i| entry(KNOWN + ((i as u64) << 16), PDB + ((i as u64) << 16)))
         .collect();
     let mut h = Harness::new(64, table);
-    for i in 0..total {
+    for i in 0..TOTAL {
         h.gpu.fault(
             pending(
                 i as u32 + 1,
@@ -1267,14 +1276,14 @@ fn a_pass_takes_at_most_twenty_batches() {
     }
     let p1 = h.pass();
     assert!(p1.result.is_ok());
-    assert_eq!(p1.batches, MAX_BATCHES_PER_SERVICE);
-    assert_eq!(h.gpu.cancelled.len(), MAX_BATCHES_PER_SERVICE as usize);
+    assert_eq!(p1.batches, 20);
+    assert_eq!(h.gpu.cancelled.len(), 20);
     assert_eq!(h.gpu.pending.len(), 5);
 
     let p2 = h.pass();
     assert!(p2.result.is_ok());
     assert_eq!(p2.batches, 5);
-    assert_eq!(h.gpu.cancelled.len(), total);
+    assert_eq!(h.gpu.cancelled.len(), TOTAL);
     assert!(h.gpu.pending.is_empty());
 }
 
@@ -1942,6 +1951,30 @@ fn preprocess_does_not_reuse_hub_pdb_for_gpc_subcontext_fault_on_same_instance()
     assert!(!h.gpu.mapped.contains(&(PDB_B, BLOCK)));
     assert!(!h.gpu.mapped.contains(&(PDB, BLOCK + WINDOW)));
     assert_eq!(h.st.stats.serviced, 2);
+
+    // Same-page overlap: HUB Write and GPC Write at the EXACT SAME VA (`BLOCK + 0x4000`) on the same
+    // instance and VEID 0 must NOT coalesce into one another during fetch, so BOTH PDB_B and PDB get mapped!
+    let mut h2 = harness3(
+        64,
+        vec![ch_sub3, ch_sub0],
+        vec![(PDB, blocks(&[BLOCK])), (PDB_B, blocks(&[BLOCK]))],
+    );
+    let mut hub_same = pending(3, KNOWN, BLOCK + 0x4000, WRITE);
+    hub_same.client = 0x20;
+    let mut hub_same_raw = hub_same.packet();
+    hub_same_raw[7] |= 1 << 20;
+    h2.gpu.mem[h2.gpu.put as usize] = hub_same_raw;
+    h2.gpu.put = (h2.gpu.put + 1) % h2.gpu.size;
+    let mut gpc_same = pending(4, KNOWN, BLOCK + 0x4000, WRITE);
+    gpc_same.client = 0x00;
+    h2.gpu.mem[h2.gpu.put as usize] = gpc_same.packet();
+    h2.gpu.put = (h2.gpu.put + 1) % h2.gpu.size;
+
+    let p2 = h2.pass();
+    assert!(p2.result.is_ok());
+    assert!(h2.gpu.mapped.contains(&(PDB_B, BLOCK)));
+    assert!(h2.gpu.mapped.contains(&(PDB, BLOCK)));
+    assert_eq!(h2.st.stats.serviced, 2);
 }
 
 #[test]

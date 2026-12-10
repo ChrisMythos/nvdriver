@@ -210,7 +210,10 @@ def main():
     text = generate(tree)
     if a.check:
         if not OUT.is_file() or OUT.read_text() != text:
-            sys.exit(f"{OUT.relative_to(ROOT)} differs from the stock C oracle; rerun tools/gen_uvm_nr_queue_vectors.py")
+            sys.exit(
+                f"{OUT.relative_to(ROOT)} differs from the stock C oracle; repeat the same invocation "
+                "without --check (preserving --tree / NV_RS_OGKM_620 and --run-oracle / NV_RS_RUN_STOCK_ORACLE=1)"
+            )
         print("r620_nonreplay_vectors.rs matches the stock C oracle")
     else:
         atomic_write_text(OUT, text)

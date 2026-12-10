@@ -1352,10 +1352,16 @@ pub fn set_prefetch_faults(io: &mut impl ServiceIo, enable: bool) -> bool {
 
 /// `fault_buffer_reinit_replayable_faults` (uvm_gpu_replayable_faults.c:120-136) after the registration, with
 /// `prefetch_faults_enabled` set (:215-216): the cached GET and PUT read back, prefetch faults enabled.
+/// Marks `st.prefetch_enabled = true` only when the register write succeeds, preserving a known disabled state on
+/// failure so `stop()` will retry restoring `SEND_ALL`.
 pub fn start(io: &mut impl ServiceIo, _lock: &ServiceLock, st: &mut ServiceState) -> bool {
     st.ring.reinit(io);
-    st.prefetch_enabled = true;
-    set_prefetch_faults(io, true)
+    if set_prefetch_faults(io, true) {
+        st.prefetch_enabled = true;
+        true
+    } else {
+        false
+    }
 }
 
 /// `fault_buffer_deinit_replayable_faults` (uvm_gpu_replayable_faults.c:223-245) before UNREGISTER: prefetch faults
