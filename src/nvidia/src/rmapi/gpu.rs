@@ -2814,15 +2814,22 @@ pub const USERMODE_BYTES: u64 = 0x1_0000;
 
 /// The classes only GSP-RM runs on an Ada GPU of the GSP-RM 620 session, for which nvdriver keeps a
 /// [`Kind::GspObject`] placeholder: KEPLER_CHANNEL_GROUP_A, FERMI_CONTEXT_SHARE_A, AMPERE_CHANNEL_GPFIFO_A,
-/// ADA_COMPUTE_A, ADA_A and AMPERE_DMA_COPY_B (the AD10x class list, g_gpu_class_list.c).
+/// ADA_COMPUTE_A, ADA_A, AMPERE_DMA_COPY_B and AD102 media engines (NVC9B0_VIDEO_DECODER, NVC9B7_VIDEO_ENCODER,
+/// NVC9D1_VIDEO_NVJPG, NVC9FA_VIDEO_OFA; the AD10x class list, g_gpu_class_list.c:1526-1537).
 pub fn r620_gsp_object_class(class: u32) -> bool {
-    matches!(class, 0xa06c | 0x9067 | 0xc56f | 0xc9c0 | 0xc997 | 0xc7b5)
+    matches!(
+        class,
+        0xa06c | 0x9067 | 0xc56f | 0xc9c0 | 0xc997 | 0xc7b5 | 0xc9b0 | 0xc9b7 | 0xc9d1 | 0xc9fa
+    )
 }
 
 /// Whether a [`Kind::GspObject`] of `class` implements `INotifier` (events can be registered on it): channels and
 /// their descendants (`KernelChannel`, `ChannelDescendant`); channel groups and context shares do not.
 pub fn r620_gsp_object_notifies(class: u32) -> bool {
-    matches!(class, 0xc56f | 0xc9c0 | 0xc997 | 0xc7b5)
+    matches!(
+        class,
+        0xc56f | 0xc9c0 | 0xc997 | 0xc7b5 | 0xc9b0 | 0xc9b7 | 0xc9d1 | 0xc9fa
+    )
 }
 
 /// System-wide inputs of the commands above.
@@ -3865,6 +3872,8 @@ pub struct Entry {
     pub va_mode: u32,
     /// A device made without VA flags and sizes: its default address space is the plain one.
     pub va_plain: bool,
+    /// Monotonic identity of a Device's default VA space (shared across Devices linked by `hClientShare`).
+    pub default_space_id: u64,
 }
 
 /// Address spaces and ThirdPartyP2P objects a node can hold; a full table answers
@@ -3909,6 +3918,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     pub channels: channel::Table<A>,
     /// OS event records and registered events (`rmapi::event`).
     pub events: event::Table<A>,
+    next_space_id: u64,
     /// Handles in the order the server destroyed them (the oracle comparison reads it).
     #[cfg(test)]
     pub destroyed: std::vec::Vec<u32>,
@@ -3930,6 +3940,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
             events: event::Table::new(),
+            next_space_id: 1,
             #[cfg(test)]
             destroyed: std::vec::Vec::new(),
         }
@@ -3940,6 +3951,22 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .flatten()
             .find(|entry| entry.client == client && entry.handle == handle)
             .copied()
+    }
+    /// Returns the monotonic default VA-space identity for Device `(client, device)`, or `0` if not found.
+    pub fn device_default_space_id(&self, client: u32, device: u32) -> u64 {
+        if device == 0 {
+            return 0;
+        }
+        self.entries
+            .iter()
+            .flatten()
+            .find(|e| e.client == client && e.handle == device && e.kind == Kind::Device)
+            .map_or(0, |e| e.default_space_id)
+    }
+    fn alloc_space_id(&mut self) -> u64 {
+        let id = self.next_space_id;
+        self.next_space_id = self.next_space_id.wrapping_add(1).max(1);
+        id
     }
     pub fn insert_entry(&mut self, entry: Entry) -> Result<(), NvStatus> {
         self.entries
@@ -4208,6 +4235,22 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.gpus.accessible(gpu_id, scope.caller) {
             return status::INSUFFICIENT_PERMISSIONS;
         }
+        let default_space_id = if share != 0 && share != object.client {
+            self.classes
+                .entries
+                .iter()
+                .flatten()
+                .find(|e| {
+                    e.kind == Kind::Device
+                        && e.client == share
+                        && e.gpu_id == gpu_id
+                        && e.default_space_id != 0
+                })
+                .map(|e| e.default_space_id)
+                .unwrap_or_else(|| self.classes.alloc_space_id())
+        } else {
+            self.classes.alloc_space_id()
+        };
         self.classes.insert(Entry {
             client: object.client,
             handle: object.handle,
@@ -4219,6 +4262,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: get(params, 48),
             va_plain: flags == 0 && va_size == 0 && va_start == 0 && va_limit == 0,
+            default_space_id,
         })
     }
 
@@ -4251,6 +4295,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_space_id: 0,
         })
     }
 
@@ -4933,15 +4978,26 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let reserves = memory::virtual_reserves(params);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let range =
-            match self
-                .classes
-                .memory
-                .virtual_alloc(object.client, handle, &mut reply, &heap)
-            {
-                Ok(range) => range,
-                Err(status) => return status,
-            };
+        let gsp_reserved = self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .is_some_and(|f| f.is_gsp_rm())
+            .then_some(memory::Extent {
+                base: crate::gpu::gsp_client::SPLIT_VAS_SERVER_RM_MANAGED_VA_START,
+                last: crate::gpu::gsp_client::SPLIT_VAS_SERVER_RM_MANAGED_VA_START
+                    + crate::gpu::gsp_client::SPLIT_VAS_SERVER_RM_MANAGED_VA_SIZE
+                    - 1,
+            });
+        let range = match self.classes.memory.virtual_alloc_reserved(
+            object.client,
+            handle,
+            &mut reply,
+            &heap,
+            gsp_reserved,
+        ) {
+            Ok(range) => range,
+            Err(status) => return status,
+        };
         if let (true, Some(range)) = (reserves, range) {
             let size = range.last - range.base + 1;
             if self.os.reserve_page_tables(device.gpu_id, range.base, size) != status::OK {
@@ -5478,6 +5534,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             watchdog: Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_space_id: 0,
         })
     }
 }
@@ -5540,11 +5597,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 | 0xc8b5
                 | 0xc9b5
                 | 0xcab5
-        ) || (object.class == 0x79
-            && self
-                .classes
-                .find(object.client, object.parent)
-                .is_some_and(|p| matches!(p.kind, Kind::BinaryApi)))
+        ) || crate::gpu::ga10x_gsp::is_gsp_media_class(object.class)
+            || (object.class == 0x79
+                && self
+                    .classes
+                    .find(object.client, object.parent)
+                    .is_some_and(|p| matches!(p.kind, Kind::BinaryApi)))
         {
             if let Some(d) = self.classes.ancestor_device(object.client, object.parent) {
                 if self
@@ -7052,10 +7110,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::INVALID_PARAM_STRUCT;
                 }
                 let enc_type = get(params, 0);
-                if enc_type == 2 {
+                // `subdeviceCtrlCmdGpuGetEncoderCapacity_IMPL` (subdevice_ctrl_gpu_kernel.c:984-1010)
+                // and `bGpuNvEncAv1Supported` (g_gpu_nvoc.c:839-849): AV1 (type 2) is supported on
+                // Ada (arch 0x190) and later.
+                if enc_type == 2 && gpu.arch()[0] < 0x190 {
                     return status::NOT_SUPPORTED;
                 }
-                if enc_type > 1 {
+                if enc_type > 2 {
                     return status::INVALID_ARGUMENT;
                 }
                 put(params, 4, 100);

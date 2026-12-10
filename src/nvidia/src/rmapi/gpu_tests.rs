@@ -4113,6 +4113,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_space_id: 0,
         })
         .unwrap();
     node.classes
@@ -4127,6 +4128,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
             va_mode: 0,
             va_plain: false,
+            default_space_id: 0,
         })
         .unwrap();
     let mut ctrl_gv = [0u8; 32];
@@ -4143,4 +4145,38 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         node.escape_target_gpu_id(0x2a, &ctrl_gb, &[]),
         Some(gb203_id)
     );
+}
+
+#[test]
+fn r620_media_classes_and_virtual_alloc_reserved_window() {
+    for cls in [0xc9b0, 0xc9b7, 0xc9d1, 0xc9fa] {
+        assert!(r620_gsp_object_class(cls), "{cls:#x}");
+        assert!(r620_gsp_object_notifies(cls), "{cls:#x}");
+    }
+    let mut mem = crate::rmapi::memory::Table::<crate::rmapi::slab::DefaultAlloc>::new();
+    let heap = crate::rmapi::memory::Heap {
+        start: 0x1_0000_0000,
+        limit: 0x2_0000_0000 - 1,
+        externally_owned: false,
+    };
+    let reserved = crate::rmapi::memory::Extent {
+        base: crate::gpu::gsp_client::SPLIT_VAS_SERVER_RM_MANAGED_VA_START,
+        last: crate::gpu::gsp_client::SPLIT_VAS_SERVER_RM_MANAGED_VA_START
+            + crate::gpu::gsp_client::SPLIT_VAS_SERVER_RM_MANAGED_VA_SIZE
+            - 1,
+    };
+    let mut params = [0u8; crate::rmapi::memory::PARAMS];
+    // owner = 1, flags = VIRTUAL (0x80000), size = 0x10000
+    params[0..4].copy_from_slice(&1u32.to_le_bytes());
+    params[8..12].copy_from_slice(&crate::rmapi::memory::FLAG_VIRTUAL.to_le_bytes());
+    params[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    let range = mem
+        .virtual_alloc_reserved(0xc1d0_0001, 0, &mut params, &heap, Some(reserved))
+        .unwrap()
+        .unwrap();
+    assert!(
+        range.base > reserved.last || range.last < reserved.base,
+        "allocation {range:?} overlapped reserved split-VAS window {reserved:?}"
+    );
+    assert_eq!(range.base, reserved.last + 1);
 }

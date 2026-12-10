@@ -89,6 +89,12 @@ fn is_gsp_copy_class(class: u32) -> bool {
     matches!(class, 0xc5b5 | 0xc6b5 | 0xc7b5 | 0xc8b5 | 0xc9b5 | 0xcab5)
 }
 
+/// Multi-generation GSP-RM media engine classes (NVDEC, NVENC, NVJPG, OFA).
+#[inline]
+fn is_gsp_media_class(class: u32) -> bool {
+    fw::is_gsp_media_class(class)
+}
+
 fn trace(what: &'static [u8], a: u32, b: u32, c: u32, d: u32) {
     unsafe {
         if nv_rs_ga10x_route_trace() {
@@ -180,6 +186,35 @@ fn rd(b: &[u8], off: usize) -> u32 {
     fw::rd32(b, off).unwrap_or(0)
 }
 
+fn rd64(b: &[u8], off: usize) -> u64 {
+    fw::rd64(b, off).unwrap_or(0)
+}
+
+/// Translates Volta/Pascal block-linear PTE kind values into Turing–Blackwell MMU v2 kinds
+/// (`tu102/dev_mmu.h:98-99`: `NV_MMU_PTE_KIND_GENERIC_MEMORY = 0x06`).
+#[inline]
+const fn turing_pte_kind(kind: u8) -> u8 {
+    match kind {
+        0xfe => 0x06,
+        0xca => 0x0f,
+        other => other,
+    }
+}
+
+/// Unwraps `Kind::ContextDma` (`0x2`) to its underlying memory handle (`entry.instance`).
+fn unwrap_memory_handle(node: &Node, client: u32, handle: u32) -> u32 {
+    if handle == 0 {
+        return 0;
+    }
+    if let Some(entry) = node.classes.find(client, handle)
+        && entry.kind == nv_rs_core::rmapi::gpu::Kind::ContextDma
+        && entry.instance != 0
+    {
+        return entry.instance;
+    }
+    handle
+}
+
 /// The GSP-client layer of `gpu`: a GA10x GPU, or the R620 session's GPU when its layer is up.
 fn layer(gpu: u32) -> Option<&'static mut Ga10xGpu> {
     ga10x::get(gpu).or_else(|| gsp_client::r620_get(gpu))
@@ -199,13 +234,19 @@ pub(crate) fn r620_events_live() -> bool {
     R620_EVENTS.load(Ordering::Relaxed) != 0
 }
 
-/// Recounts the R620 event mirrors after the table changed.
+/// Recounts the R620 event mirrors after the table changed, detaching the R620 non-stall IRQ
+/// source once no R620 event mirrors remain (releasing `/proc/interrupts` and `THIS_MODULE` when idle).
 fn recount_r620_events() {
     let n = live()
         .iter()
         .filter(|m| m.used && m.class == 0x79 && gsp_client::r620_gpu(m.gpu))
         .count();
     R620_EVENTS.store(n as u32, Ordering::Relaxed);
+    if n == 0
+        && let Some(g) = gsp_client::r620_any()
+    {
+        crate::ga10x_events::r620_detach_nonstall_irq(g);
+    }
 }
 
 /// The classes only GSP-RM runs on the R620 session, created by this layer: the ones nvdriver's server keeps a
@@ -606,6 +647,17 @@ pub(crate) fn pre(
     if g.r620 {
         return r620_pre_object(g, m, client, object, cmd, top, params, nested);
     }
+    // Deprecated v1 pointer controls on Device (0x80): translate through flat V2 GSP-RM controls.
+    if m.class == 0x80 {
+        if cmd == objabi::CLASS_LIST_V1_CMD && params.len() >= 16 {
+            return class_list_v1_gsp(g, client, object, top, params, nested);
+        }
+        if (cmd == objabi::NVENC_GET_CAPS_CMD && params.len() == 16)
+            || (cmd == objabi::BSP_GET_CAPS_CMD && params.len() == 24)
+        {
+            return media_caps_v1_gsp(g, client, object, cmd, top, params, nested);
+        }
+    }
     if let Err(st) = validate(cmd, params.len()) {
         if st == ST_NOT_SUPPORTED && nv_rs_core::rmapi::server::control_info(cmd).is_none() {
             trace(
@@ -785,10 +837,86 @@ pub(crate) fn pre(
     Some(0)
 }
 
+/// Translates v1 `NV0080_CTRL_CMD_GPU_GET_CLASSLIST` (`0x0080_0201`, 16 B + nested `u32[]`)
+/// through flat GSP-RM `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (`0x0080_0292`, 804 B).
+#[inline(never)]
+fn class_list_v1_gsp(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    top: &mut [u8],
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> Option<i32> {
+    let v2 = scratch(objabi::CLASS_LIST_V2_PARAMS);
+    wr(v2, 0, objabi::CLASS_LIST_MAX as u32);
+    let r = g.rm_control(client, object, objabi::CLASS_LIST_V2_CMD, v2);
+    let st = match r {
+        Ok(0) => objabi::translate_class_list_v1(params, nested, v2).unwrap_or(ST_INVALID_ARGUMENT),
+        other => status(other),
+    };
+    wr(top, 28, st);
+    trace(
+        b"control GET_CLASSLIST -> V2 (device, count, status)\0",
+        object,
+        rd(params, 0),
+        st,
+        0,
+    );
+    Some(0)
+}
+
+/// Translates deprecated v1 `NV0080_CTRL_CMD_NVENC_GET_CAPS` (`0x0080_1b01`, 16 B, 6-byte table)
+/// and `NV0080_CTRL_CMD_BSP_GET_CAPS` (`0x0080_1c01`, 24 B, 8-byte table + `instanceId@16`)
+/// through their flat V2 GSP-RM counterparts (`0x0080_1b02` / `0x0080_1c02`, 12 B;
+/// `rmapi_deprecated_control.c:589-620, 742-776`).
+#[inline(never)]
+fn media_caps_v1_gsp(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    top: &mut [u8],
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> Option<i32> {
+    let (v2_cmd, tbl_size, instance_id) = match cmd {
+        objabi::NVENC_GET_CAPS_CMD if params.len() == 16 => {
+            (objabi::NVENC_GET_CAPS_V2_CMD, objabi::NVENC_CAPS_TBL_SIZE, 0u32)
+        }
+        objabi::BSP_GET_CAPS_CMD if params.len() == 24 => (
+            objabi::BSP_GET_CAPS_V2_CMD,
+            objabi::BSP_CAPS_TBL_SIZE,
+            rd(params, 16),
+        ),
+        _ => return None,
+    };
+    let req_len = rd(params, 0) as usize;
+    let ptr_null = rd(params, 8) == 0 && rd(params, 12) == 0;
+    if req_len != tbl_size || ptr_null || nested.len() < tbl_size {
+        wr(top, 28, ST_INVALID_ARGUMENT);
+        return Some(0);
+    }
+    let mut v2 = [0u8; 12];
+    wr(&mut v2, 8, instance_id);
+    let r = g.rm_control(client, object, v2_cmd, &mut v2);
+    if r == Ok(0) {
+        fw::copy(&mut nested[..tbl_size], &v2[..tbl_size]);
+    }
+    wr(top, 28, status(r));
+    trace(
+        b"control media GET_CAPS v1 -> v2 (device, cmd, instance, status)\0",
+        object,
+        cmd,
+        instance_id,
+        err(r),
+    );
+    Some(0)
+}
+
 /// A control on an R620 object the forwarder mirrors (root, device, subdevice, VA space): only the controls CPU-RM
-/// answers from the objects this layer runs are answered here (the channel list on the device, the context buffer
-/// size and the notification actions on the subdevice); everything else stays with nvdriver's server and the R620
-/// forwarder.
+/// answers from the objects this layer runs (or deprecated v1 pointer controls translated to flat V2 GSP-RM controls)
+/// are answered here; everything else stays with nvdriver's server and the R620 forwarder.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn r620_pre_lazy(
@@ -803,6 +931,33 @@ fn r620_pre_lazy(
 ) -> Option<i32> {
     let g = layer(m.gpu)?;
     match cmd {
+        // NV0080_CTRL_CMD_GPU_GET_CLASSLIST (0x0080_0201) -> NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 (0x0080_0292):
+        // mirror the lazy client/device into GSP-RM first so GSP-RM answers the real AD102 class list.
+        objabi::CLASS_LIST_V1_CMD if m.class == 0x80 && params.len() >= 16 => {
+            let st = crate::gsp_bringup::r620_mirror_client(client);
+            if st != 0 {
+                wr(top, 28, st);
+                return Some(0);
+            }
+            class_list_v1_gsp(g, client, object, top, params, nested)
+        }
+        // NV0080_CTRL_CMD_NVENC_GET_CAPS (0x0080_1b01) & NV0080_CTRL_CMD_BSP_GET_CAPS (0x0080_1c01) -> V2
+        objabi::NVENC_GET_CAPS_CMD if m.class == 0x80 && params.len() == 16 => {
+            let st = crate::gsp_bringup::r620_mirror_client(client);
+            if st != 0 {
+                wr(top, 28, st);
+                return Some(0);
+            }
+            media_caps_v1_gsp(g, client, object, cmd, top, params, nested)
+        }
+        objabi::BSP_GET_CAPS_CMD if m.class == 0x80 && params.len() == 24 => {
+            let st = crate::gsp_bringup::r620_mirror_client(client);
+            if st != 0 {
+                wr(top, 28, st);
+                return Some(0);
+            }
+            media_caps_v1_gsp(g, client, object, cmd, top, params, nested)
+        }
         // NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST (`deviceCtrlCmdFifoGetChannelList`, kernel_fifo_ctrl.c:85-135): the
         // ChID of each listed channel, INVALID_CHANNEL for a handle that is none
         objabi::CHANNEL_LIST_CMD if m.class == 0x80 && params.len() >= 4 => {
@@ -1151,8 +1306,307 @@ pub(crate) fn post(
                 recount_r620_events();
             }
         }
+        0x34 if top.len() >= 28 => {
+            if rd(top, 24) == 0 {
+                if let Some(st) = post_dup_object(node, top, owner) {
+                    if st != 0 {
+                        wr(top, 24, st);
+                    }
+                }
+            }
+        }
+        0x57 if top.len() >= 0x40 => {
+            if rd(top, 0x38) == 0 {
+                if let Some(st) = post_map_memory_dma(node, top) {
+                    if st != 0 {
+                        wr(top, 0x38, st);
+                    }
+                }
+            }
+        }
+        0x58 if top.len() >= 0x30 => {
+            if rd(top, 0x28) == 0 {
+                if let Some(st) = post_unmap_memory_dma(node, top) {
+                    if st != 0 {
+                        wr(top, 0x28, st);
+                    }
+                }
+            }
+        }
         _ => {}
     }
+}
+
+/// Mirrors `NV_ESC_RM_DUP_OBJECT` (`0x34`, `NVOS55_PARAMETERS`) into GSP-RM (both GA10x and R620 Ada)
+/// when the source object is mirrored on a GSP-RM GPU, and shares kernel-managed `0x90f1` roots via `objs::vas_dup`.
+#[inline(never)]
+fn post_dup_object(node: &mut Node, top: &[u8], owner: u64) -> Option<u32> {
+    let dst_client = rd(top, 0);
+    let dst_parent = rd(top, 4);
+    let dst_handle = rd(top, 8);
+    let src_client = rd(top, 12);
+    let src_handle = rd(top, 16);
+    let flags = rd(top, 20);
+    let src_m = find(src_client, src_handle)?;
+    let undo = |node: &mut Node, st: u32| {
+        unsafe { crate::rmapi_node::undo_alloc(node, owner, dst_client, dst_parent, dst_handle) };
+        Some(st)
+    };
+    if let Some(par) = find(dst_client, dst_parent)
+        && src_m.gpu != par.gpu
+    {
+        return undo(node, ST_INVALID_ARGUMENT);
+    }
+    let Some(g) = layer(src_m.gpu) else {
+        return undo(node, ST_INVALID_STATE);
+    };
+    if g.r620 {
+        let st = crate::gsp_bringup::r620_mirror_client(src_client);
+        if st != 0 {
+            return undo(node, st);
+        }
+        let st = crate::gsp_bringup::r620_mirror_client(dst_client);
+        if st != 0 {
+            return undo(node, st);
+        }
+    } else if !ensure_client(g, dst_client, owner) {
+        return undo(node, ST_INVALID_STATE);
+    }
+    let r = g.rm_dup_object(
+        dst_client, dst_parent, dst_handle, src_client, src_handle, flags,
+    );
+    trace(
+        b"dup -> GSP (dst_client, dst_handle, class, status)\0",
+        dst_client,
+        dst_handle,
+        src_m.class,
+        err(r),
+    );
+    if r != Ok(0) {
+        return undo(node, status(r));
+    }
+    if src_m.class == 0x90f1 {
+        objs::vas_dup(g, src_client, src_handle, dst_client, dst_handle);
+    }
+    let m = Mirror {
+        used: true,
+        gpu: src_m.gpu,
+        owner,
+        client: dst_client,
+        parent: dst_parent,
+        object: dst_handle,
+        class: src_m.class,
+        lazy: false,
+    };
+    Some(record(g, m).err().unwrap_or(0))
+}
+
+/// Maps `NV_ESC_RM_MAP_MEMORY_DMA` (`0x57`, `NVOS46_PARAMETERS`, 64 B) into a kernel-managed MMU v2 VA space
+/// (explicit `0x90f1` or Device-default VA space via `ensure_device_vas_kernel_side`) on both GA10x and R620 Ada.
+/// Externally-owned UVM VA spaces (`vas_root == None`) are left untouched.
+#[inline(never)]
+fn post_map_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
+    use nv_rs_core::gpu::gsp_client::Aperture;
+    use nv_rs_core::rmapi::memory::Backing;
+    let client = rd(top, 0);
+    let raw_dev = rd(top, 4);
+    let h_dma = rd(top, 8);
+    let h_mem = unwrap_memory_handle(node, client, rd(top, 12));
+    let mem_offset = rd64(top, 0x10);
+    let req_len = rd64(top, 0x18);
+    let flags = rd(top, 0x20);
+    let kind_override = rd(top, 0x28);
+    let va = rd64(top, 0x30);
+    let mem = node.classes.memory.find(client, h_mem)?;
+    let dma_obj = node.classes.memory.find(client, h_dma);
+    let dev_mirror = find(client, raw_dev);
+    let gpu = dma_obj
+        .map(|m| m.gpu)
+        .filter(|&id| id != 0)
+        .or_else(|| dev_mirror.map(|d| d.gpu))
+        .unwrap_or(mem.gpu);
+    let g = layer(gpu)?;
+    if g.r620 {
+        let st = crate::gsp_bringup::r620_mirror_client(client);
+        if st != 0 {
+            return Some(st);
+        }
+    }
+    let explicit_space = match dma_obj.map(|m| m.backing) {
+        Some(Backing::Virtual { space, .. }) => space,
+        _ => 0,
+    };
+    let vas_key = if explicit_space != 0 {
+        explicit_space
+    } else if let Some(dev) = dev_mirror {
+        let device = if dev.class == 0x2080 {
+            dev.parent
+        } else {
+            raw_dev
+        };
+        let dev_space_id = node.classes.device_default_space_id(client, device);
+        match objs::ensure_device_vas_kernel_side(g, client, device, dev_space_id) {
+            Ok((0, _)) => device,
+            Ok((st, _)) => return Some(st),
+            Err(e) => return Some(status(Err(e))),
+        }
+    } else {
+        return None;
+    };
+    let root = objs::vas_root(g, client, vas_key)?;
+    let avail = mem.size.saturating_sub(mem_offset);
+    let map_len = if req_len != 0 {
+        req_len.min(avail)
+    } else {
+        avail
+    };
+    if map_len == 0 {
+        return Some(0);
+    }
+    let page_off = va & 0xfff;
+    let va_base = va & !0xfff;
+    let aligned_len = fw::align_up(map_len.saturating_add(page_off), 0x1000);
+    let res = match mem.backing {
+        Backing::Video {
+            offset, pte_kind, ..
+        } => {
+            let kind = if flags & (1 << 19) != 0 {
+                (kind_override & 0xff) as u8
+            } else {
+                turing_pte_kind(pte_kind)
+            };
+            let pa = offset.saturating_add(mem_offset) & !0xfff;
+            g.mem
+                .map4k_range_kind(root, va_base, pa, aligned_len, Aperture::Video, kind)
+        }
+        Backing::System { pages, cache, .. } => {
+            let ap = if (flags & (1 << 4)) != 0 || cache == 0 {
+                Aperture::SysCoh
+            } else {
+                Aperture::SysNonCoh
+            };
+            map_sysmem_runs(g, root, gpu, pages, va_base, mem_offset / 0x1000, aligned_len / 0x1000, ap)
+        }
+        Backing::UserPages { pages, .. } => map_sysmem_runs(
+            g,
+            root,
+            gpu,
+            pages,
+            va_base,
+            mem_offset / 0x1000,
+            aligned_len / 0x1000,
+            Aperture::SysCoh,
+        ),
+        _ => return None,
+    };
+    if let Err(e) = res {
+        return Some(status(Err(e)));
+    }
+    objs::vas_mark_walk(g, client, vas_key);
+    let _ = g.mem.tlb_invalidate(root);
+    trace(
+        b"DMA map PTEs (vas, va_lo, pages, kind)\0",
+        vas_key,
+        va_base as u32,
+        (aligned_len >> 12) as u32,
+        kind_override & 0xff,
+    );
+    Some(0)
+}
+
+/// Maps `num_pages` of a system-memory / user-pages OS token into `root`, coalescing contiguous DMA runs
+/// into single `map4k_range_kind` calls to minimize R620 worker round-trips.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn map_sysmem_runs(
+    g: &mut Ga10xGpu,
+    root: u64,
+    gpu: u32,
+    pages: u64,
+    va_base: u64,
+    first_page: u64,
+    num_pages: u64,
+    aperture: nv_rs_core::gpu::gsp_client::Aperture,
+) -> Result<(), i32> {
+    let mut done = 0u64;
+    while done < num_pages {
+        let mut run_pa = 0u64;
+        if unsafe { nv_rs_rmapi_os_page_dma(gpu, pages, first_page + done, &mut run_pa) } != 0 {
+            return Err(-22);
+        }
+        let mut run_len = 1u64;
+        while done + run_len < num_pages {
+            let mut next_pa = 0u64;
+            if unsafe {
+                nv_rs_rmapi_os_page_dma(gpu, pages, first_page + done + run_len, &mut next_pa)
+            } != 0
+            {
+                break;
+            }
+            if next_pa != run_pa + (run_len << 12) {
+                break;
+            }
+            run_len += 1;
+        }
+        g.mem
+            .map4k_range_kind(root, va_base + (done << 12), run_pa, run_len << 12, aperture, 0)?;
+        done += run_len;
+    }
+    Ok(())
+}
+
+/// Clears 4 KiB PTEs on `NV_ESC_RM_UNMAP_MEMORY_DMA` (`0x58`, `NVOS47_PARAMETERS`, 48 B) for a kernel-managed
+/// VA space on GA10x or R620 Ada, followed by a `PteUpdate::Downgrade` TLB invalidation.
+#[inline(never)]
+fn post_unmap_memory_dma(node: &Node, top: &[u8]) -> Option<u32> {
+    use nv_rs_core::rmapi::memory::Backing;
+    let client = rd(top, 0);
+    let raw_dev = rd(top, 4);
+    let h_dma = rd(top, 8);
+    let h_mem = unwrap_memory_handle(node, client, rd(top, 12));
+    let va = rd64(top, 0x18);
+    let req_sz = rd64(top, 0x20);
+    let dma_obj = node.classes.memory.find(client, h_dma);
+    let mem_obj = (h_mem != 0)
+        .then(|| node.classes.memory.find(client, h_mem))
+        .flatten();
+    let dev_mirror = find(client, raw_dev);
+    let gpu = dma_obj
+        .map(|m| m.gpu)
+        .filter(|&id| id != 0)
+        .or_else(|| dev_mirror.map(|d| d.gpu))
+        .or_else(|| mem_obj.map(|m| m.gpu))?;
+    let g = layer(gpu)?;
+    let explicit_space = match dma_obj.map(|m| m.backing) {
+        Some(Backing::Virtual { space, .. }) => space,
+        _ => 0,
+    };
+    let vas_key = if explicit_space != 0 {
+        explicit_space
+    } else if let Some(dev) = dev_mirror {
+        if dev.class == 0x2080 {
+            dev.parent
+        } else {
+            raw_dev
+        }
+    } else {
+        return None;
+    };
+    let root = objs::vas_root(g, client, vas_key)?;
+    let unmap_len = if req_sz != 0 {
+        req_sz
+    } else if let Some(m) = mem_obj {
+        m.size
+    } else {
+        return None;
+    };
+    let page_off = va & 0xfff;
+    let va_base = va & !0xfff;
+    let aligned_len = fw::align_up(unmap_len.saturating_add(page_off), 0x1000);
+    if g.mem.unmap4k_range(root, va_base, aligned_len).is_ok() {
+        let _ = g.mem.tlb_invalidate_downgrade(root);
+    }
+    Some(0)
 }
 
 /// The free of an R620 object the forwarder mirrored: sent to GSP-RM here (and the forwarder forgets it, so it sends
@@ -1303,6 +1757,7 @@ fn gsp_only(class: u32) -> bool {
         || is_gsp_channel_class(class)
         || is_gsp_gr_class(class)
         || is_gsp_copy_class(class)
+        || is_gsp_media_class(class)
 }
 
 /// The mirror of an allocation; `Some(status)` when it concerned a GA10x GPU (non-zero: the escape fails).
@@ -1411,11 +1866,12 @@ fn post_alloc(
             }
             Some(0)
         }
-        // Channel group, context share, channel, compute/3D and copy objects: GSP-RM's, with the kernel-side parts.
+        // Channel group, context share, channel, compute/3D, copy, and media objects: GSP-RM's, with the kernel-side parts.
         c if matches!(c, 0xa06c | 0x9067)
             || is_gsp_channel_class(c)
             || is_gsp_gr_class(c)
-            || is_gsp_copy_class(c) =>
+            || is_gsp_copy_class(c)
+            || is_gsp_media_class(c) =>
         {
             let Some(par) = find(client, parent) else {
                 // a GSP-RM placeholder without a GSP-RM parent: refuse it rather than leave a handle with no object
@@ -1440,6 +1896,9 @@ fn post_alloc(
                     Some(sub) => objs::gr_object_alloc(g, client, sub, parent, object, class, p),
                     None => Ok(ST_INVALID_STATE),
                 }
+            } else if is_gsp_media_class(class) {
+                let sub = subdevice_of(client, par.gpu).unwrap_or(0);
+                objs::media_object_alloc(g, client, sub, parent, object, class, p)
             } else {
                 g.rm_alloc(client, parent, object, class, p)
             };
@@ -1615,6 +2074,9 @@ fn r620_post_alloc(
                     }
                     None => Ok(ST_INVALID_STATE),
                 }
+            } else if is_gsp_media_class(class) {
+                let sub = subdevice_of(client, gpu).unwrap_or(0);
+                objs::media_object_alloc_620(g, client, sub, parent, object, class, params)
             } else {
                 objs::ce_object_alloc_620(g, client, parent, object, class, params)
             };
@@ -1639,6 +2101,7 @@ fn r620_post_alloc(
             let rpc_source = par.class == 0x2080
                 || is_gsp_gr_class(par.class)
                 || is_gsp_copy_class(par.class)
+                || is_gsp_media_class(par.class)
                 || par.class == 0x83de;
             if !rpc_source || params.len() < objabi::EVENT_ALLOC_PARAMS {
                 return None;
@@ -1651,6 +2114,7 @@ fn r620_post_alloc(
                 return None;
             }
             let g = layer(gpu)?;
+            let is_nonstall = par.class == 0x2080 && rd(params, 12) & 0x0800_0000 != 0;
             let st = crate::gsp_bringup::r620_mirror_client(client);
             if st != 0 {
                 trace(
@@ -1678,7 +2142,11 @@ fn r620_post_alloc(
                 // a refusal keeps nvdriver's own event (as the GA10x layer)
                 return Some(0);
             }
-            Some(record(g, entry(gpu, false)).err().unwrap_or(0))
+            let st = record(g, entry(gpu, false)).err().unwrap_or(0);
+            if st == 0 && is_nonstall {
+                crate::ga10x_events::r620_attach_nonstall_irq(g);
+            }
+            Some(st)
         }
         0x83de => {
             // GT200_DEBUGGER below a mirrored object: forwarded as the GA10x layer forwards it
@@ -1722,6 +2190,7 @@ fn r620_memdesc(
 ) -> Option<(nv_rs_core::gpu::gsp_rpc::MemDescParams, u64)> {
     use nv_rs_core::gpu::gsp_rpc::{MemDescParams, ADDR_FBMEM, ADDR_SYSMEM};
     use nv_rs_core::rmapi::memory::Backing;
+    let handle = unwrap_memory_handle(node, client, handle);
     let m = node.classes.memory.find(client, handle)?;
     let size = m.size;
     if offset >= size {
@@ -1830,11 +2299,30 @@ fn r620_channel(
         err.map_or(0, |(m, _)| (m.base >> 32) as u32),
     );
     // the work-submit slot moves only within the error notifier's memory object (`Memory::Length`)
+    let err_mem_handle = unwrap_memory_handle(node, client, err_handle);
     let err_size = match err {
-        Some(_) => node.classes.memory.find(client, err_handle).map_or(0, |m| m.size),
+        Some(_) => node
+            .classes
+            .memory
+            .find(client, err_mem_handle)
+            .map_or(0, |m| m.size),
         None => 0,
     };
-    objs::channel_alloc_620(g, client, parent, object, class, p, userd, err, err_size, ecc)
+    let dev_space_id = node.classes.device_default_space_id(client, parent);
+    objs::channel_alloc_620(
+        g,
+        client,
+        parent,
+        object,
+        class,
+        p,
+        userd,
+        err,
+        err_mem_handle,
+        err_size,
+        ecc,
+        dev_space_id,
+    )
 }
 
 /// Before nvdriver frees `client`'s object `object` (not a GSP-RM one): a GA10x channel that uses it as USERD or
@@ -1906,14 +2394,22 @@ fn channel(
         }
         _ => return Ok(ST_INVALID_ARGUMENT),
     };
-    let (mut err_pa, mut err_token) = (0u64, 0u64);
-    if let Some(m) = node.classes.memory.find(client, rd(p, 0)) {
-        if let nv_rs_core::rmapi::memory::Backing::System { pages, .. } = m.backing {
-            if unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, pages, 0, &mut err_pa) } == 0 {
-                err_token = pages;
-            } else {
-                err_pa = 0;
+    let (mut err_pa, mut err_token, mut err_vram) = (0u64, 0u64, false);
+    let err_mem_handle = unwrap_memory_handle(node, client, rd(p, 0));
+    if let Some(m) = node.classes.memory.find(client, err_mem_handle) {
+        match m.backing {
+            nv_rs_core::rmapi::memory::Backing::System { pages, .. } => {
+                if unsafe { nv_rs_rmapi_os_page_dma(g.gpu_id, pages, 0, &mut err_pa) } == 0 {
+                    err_token = pages;
+                } else {
+                    err_pa = 0;
+                }
             }
+            nv_rs_core::rmapi::memory::Backing::Video { offset, .. } => {
+                err_pa = offset;
+                err_vram = true;
+            }
+            _ => {}
         }
     }
     trace(
@@ -1923,7 +2419,20 @@ fn channel(
         err_pa as u32,
         (err_pa >> 32) as u32,
     );
-    objs::channel_alloc(g, client, parent, object, class, p, userd_pa, err_pa, err_token)
+    let dev_space_id = node.classes.device_default_space_id(client, parent);
+    objs::channel_alloc(
+        g,
+        client,
+        parent,
+        object,
+        class,
+        p,
+        userd_pa,
+        err_pa,
+        err_token,
+        err_vram,
+        dev_space_id,
+    )
 }
 
 fn subdevice_of(client: u32, gpu: u32) -> Option<u32> {

@@ -616,6 +616,7 @@ fn pointer_controls_are_never_forwarded() {
         0x0041_0110,
         0x0080_0201,
         0x0080_1b01,
+        0x0080_1c01,
         0x2080_1823,
         0x2080_0102,
     ] {
@@ -1013,4 +1014,89 @@ fn notify_actions_transitions() {
     a.put(NOTIFIERS_MAXCOUNT, NOTIFY_ACTION_REPEAT);
     assert_eq!(a.get(NOTIFIERS_MAXCOUNT), NOTIFY_ACTION_DISABLE);
     assert!(a.is_empty());
+}
+
+#[test]
+fn class_list_v1_translation_matches_stock_620() {
+    let mut v2 = [0u8; CLASS_LIST_V2_PARAMS];
+    put(&mut v2, 0, 4);
+    put(&mut v2, 4, 0xc9b0);
+    put(&mut v2, 8, 0xc9b7);
+    put(&mut v2, 12, 0xc9d1);
+    put(&mut v2, 16, 0xc9fa);
+
+    // Count-only query (classList == 0)
+    let mut v1 = [0u8; 16];
+    let mut nested = [0u8; 16];
+    assert_eq!(translate_class_list_v1(&mut v1, &mut nested, &v2), Ok(0));
+    assert_eq!(rd(&v1, 0), 4);
+
+    // Full copy (cap >= total)
+    put(&mut v1, 0, 4);
+    put(&mut v1, 8, 0x1000);
+    assert_eq!(translate_class_list_v1(&mut v1, &mut nested, &v2), Ok(0));
+    assert_eq!(rd(&v1, 0), 4);
+    assert_eq!(rd(&nested, 0), 0xc9b0);
+    assert_eq!(rd(&nested, 4), 0xc9b7);
+    assert_eq!(rd(&nested, 8), 0xc9d1);
+    assert_eq!(rd(&nested, 12), 0xc9fa);
+
+    // Undersized buffer (cap < total): copies prefix, returns INVALID_PARAM_STRUCT (0x3a), leaves numClasses untouched
+    let mut v1_small = [0u8; 16];
+    put(&mut v1_small, 0, 2);
+    put(&mut v1_small, 8, 0x1000);
+    let mut nested_small = [0u8; 8];
+    assert_eq!(
+        translate_class_list_v1(&mut v1_small, &mut nested_small, &v2),
+        Ok(0x3a)
+    );
+    assert_eq!(rd(&v1_small, 0), 2);
+    assert_eq!(rd(&nested_small, 0), 0xc9b0);
+    assert_eq!(rd(&nested_small, 4), 0xc9b7);
+}
+
+#[test]
+fn falcon_promote_ctx_encoders_match_kernel_falcon() {
+    let mut mapped = [0u8; PROMOTE_CTX_PARAMS];
+    encode_falcon_promote_ctx_mapped(
+        &mut mapped,
+        0x1b,
+        0xc1d0_0004,
+        7,
+        0x5c00_0010,
+        FLCN_CTX_VA_BASE + 7 * FLCN_CTX_VA_STRIDE,
+        0x4800,
+    )
+    .unwrap();
+    assert_eq!(rd(&mapped, 0), 0x1b);
+    assert_eq!(rd(&mapped, 4), 0xc1d0_0004);
+    assert_eq!(rd(&mapped, 8), 7);
+    assert_eq!(rd(&mapped, 12), 0xc1d0_0004);
+    assert_eq!(rd(&mapped, 16), 0x5c00_0010);
+    assert_eq!(rd64(&mapped, 24), FLCN_CTX_VA_BASE + 7 * FLCN_CTX_VA_STRIDE);
+    assert_eq!(rd64(&mapped, 32), 0x4800);
+    assert_eq!(rd(&mapped, 40), 0);
+
+    let mut nonmapped = [0u8; PROMOTE_CTX_PARAMS];
+    encode_falcon_promote_ctx_nonmapped(
+        &mut nonmapped,
+        0x13,
+        0xc1d0_0004,
+        3,
+        0x5c00_0020,
+        0x5_0010_0000,
+        0x5000,
+        0x4800,
+    )
+    .unwrap();
+    assert_eq!(rd(&nonmapped, 0), 0x13);
+    assert_eq!(rd(&nonmapped, 4), 0xc1d0_0004);
+    assert_eq!(rd(&nonmapped, 8), 3);
+    assert_eq!(rd64(&nonmapped, 32), 0x4800);
+    assert_eq!(rd(&nonmapped, 40), 1);
+    assert_eq!(rd64(&nonmapped, 48), 0x5_0010_0000);
+    assert_eq!(rd64(&nonmapped, 48 + 16), 0x5000);
+    assert_eq!(rd(&nonmapped, 48 + 24), PHYS_ATTR_VIDMEM);
+    assert_eq!(nonmapped[48 + 30], 1);
+    assert_eq!(nonmapped[48 + 31], 1);
 }

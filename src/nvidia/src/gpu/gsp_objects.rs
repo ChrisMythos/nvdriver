@@ -463,6 +463,118 @@ pub fn encode_promote_entry(out: &mut [u8], index: usize, e: &PromoteEntry) -> R
     wr8(out, at + 31, u8::from(e.nonmapped))
 }
 
+/// `NV2080_CTRL_CMD_GPU_GET_CONSTRUCTED_FALCON_INFO` (ctrl2080gpu.h:2044-2085, 620.73.04):
+/// `numConstructedFalcons` (u32 @ 0) + `constructedFalconsList[64]` (20 bytes each: `engDesc` 0,
+/// `ctxAttr` 4, `ctxBufferSize` 8, `addrSpaceList` 12, `registerBase` 16) = 1284 (`0x504`) bytes.
+pub const GET_CONSTRUCTED_FALCON_INFO_CMD: u32 = 0x2080_01b0;
+pub const GET_CONSTRUCTED_FALCON_INFO_PARAMS: usize = 0x504;
+pub const MAX_CONSTRUCTED_FALCONS: usize = 64;
+
+/// Dedicated high GPU VA region for kernel-mapped falcon context buffers (`kflcnAllocContext_IMPL`,
+/// `kernel_falcon.c:218-295`), well clear of user/CUDA/UVM VAs and the 512 MiB split-VAS server window.
+pub const FLCN_CTX_VA_BASE: u64 = 0xf8_0000_0000;
+pub const FLCN_CTX_VA_STRIDE: u64 = 0x10_0000;
+
+/// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST` (v1, 16 B + user pointer) and its flat V2 counterpart
+/// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (`0x0080_0292`, 804 B = `numClasses` + `classList[200]`,
+/// `ctrl0080gpu.h:504-518`).
+pub const CLASS_LIST_V1_CMD: u32 = 0x0080_0201;
+pub const CLASS_LIST_V2_CMD: u32 = 0x0080_0292;
+pub const CLASS_LIST_MAX: usize = 200;
+pub const CLASS_LIST_V2_PARAMS: usize = 4 + 4 * CLASS_LIST_MAX;
+
+/// `NV0080_CTRL_CMD_NVENC_GET_CAPS` / `_V2` (`ctrl0080nvenc.h:59-93`, `NV0080_CTRL_NVENC_CAPS_TBL_SIZE = 6`).
+pub const NVENC_GET_CAPS_CMD: u32 = 0x0080_1b01;
+pub const NVENC_GET_CAPS_V2_CMD: u32 = 0x0080_1b02;
+pub const NVENC_CAPS_TBL_SIZE: usize = 6;
+pub const NVENC_GET_CAPS_V2_PARAMS: usize = 12;
+
+/// `NV0080_CTRL_CMD_BSP_GET_CAPS` / `_V2` (`ctrl0080nvdec.h:62-115`, `NV0080_CTRL_BSP_CAPS_TBL_SIZE = 8`).
+pub const BSP_GET_CAPS_CMD: u32 = 0x0080_1c01;
+pub const BSP_GET_CAPS_V2_CMD: u32 = 0x0080_1c02;
+pub const BSP_CAPS_TBL_SIZE: usize = 8;
+pub const BSP_GET_CAPS_V2_PARAMS: usize = 12;
+
+/// `NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS` for a kernel-mapped falcon context buffer
+/// (`kflcnAllocContext_IMPL`, `kernel_falcon.c:258-295`): `entryCount = 0`, `virtAddress = va`,
+/// `size = ctx_size`.
+pub fn encode_falcon_promote_ctx_mapped(
+    out: &mut [u8],
+    engine_type: u32,
+    client: u32,
+    chid: u32,
+    channel: u32,
+    va: u64,
+    ctx_size: u64,
+) -> Result<()> {
+    let out = out.get_mut(..PROMOTE_CTX_PARAMS).ok_or(Error::Truncated)?;
+    super::ga10x_gsp::zero(out);
+    wr32(out, 0, engine_type)?;
+    wr32(out, 4, client)?;
+    wr32(out, 8, chid)?;
+    wr32(out, 12, client)?;
+    wr32(out, 16, channel)?;
+    wr64(out, 24, va)?;
+    wr64(out, 32, ctx_size)?;
+    wr32(out, 40, 0)
+}
+
+/// `NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS` for an externally-owned VA space falcon context buffer
+/// (non-mapped VRAM entry, `entryCount = 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_falcon_promote_ctx_nonmapped(
+    out: &mut [u8],
+    engine_type: u32,
+    client: u32,
+    chid: u32,
+    channel: u32,
+    pa: u64,
+    alloc_size: u64,
+    ctx_size: u64,
+) -> Result<()> {
+    let entry = PromoteEntry::initialize(buffer_id::MAIN, pa, alloc_size, false);
+    encode_promote_ctx(out, engine_type, client, channel, &[entry])?;
+    wr32(out, 4, client)?;
+    wr32(out, 8, chid)?;
+    wr64(out, 32, ctx_size)
+}
+
+/// Translates a `GET_CLASSLIST_V2` (`0x0080_0292`) reply into a v1 `GET_CLASSLIST` (`0x0080_0201`)
+/// parameter block and nested class-ID array matching `gpuGetClassList_IMPL`
+/// (`gpu_resource_desc.c:314-334`):
+/// - `classList == 0`: writes `numClasses = total` and returns `Ok(0)`.
+/// - `classList != 0`: copies `min(cap, total)` u32 class IDs into `nested`; if `cap < total`,
+///   returns `Ok(NV_ERR_INVALID_PARAM_STRUCT)` (`0x3a`) without overwriting `numClasses`, else
+///   writes `numClasses = total` and returns `Ok(0)`.
+pub fn translate_class_list_v1(
+    v1_params: &mut [u8],
+    nested: &mut [u8],
+    v2_reply: &[u8],
+) -> Result<u32> {
+    const ST_INVALID_PARAM_STRUCT: u32 = 0x3a;
+    if v1_params.len() < 16 || v2_reply.len() < CLASS_LIST_V2_PARAMS {
+        return Err(Error::Truncated);
+    }
+    let total = (rd32(v2_reply, 0)? as usize).min(CLASS_LIST_MAX);
+    let ptr_lo = rd32(v1_params, 8)?;
+    let ptr_hi = rd32(v1_params, 12)?;
+    if ptr_lo == 0 && ptr_hi == 0 {
+        wr32(v1_params, 0, total as u32)?;
+        return Ok(0);
+    }
+    let cap = rd32(v1_params, 0)? as usize;
+    let copy_n = total.min(cap).min(nested.len() / 4);
+    for i in 0..copy_n {
+        let cls = rd32(v2_reply, 4 + i * 4)?;
+        wr32(nested, i * 4, cls)?;
+    }
+    if cap < total || nested.len() < total * 4 {
+        return Ok(ST_INVALID_PARAM_STRUCT);
+    }
+    wr32(v1_params, 0, total as u32)?;
+    Ok(0)
+}
+
 /// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_CONTEXT_BUFFERS_INFO` (ctrl2080internal.h:539-558):
 /// for each of 8 GR engines, `engine[0x1a]` of { size, alignment } (8 bytes each), 1664 bytes.
 pub const CTX_BUFFERS_INFO_CMD: u32 = 0x2080_0a32;

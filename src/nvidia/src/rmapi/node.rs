@@ -547,6 +547,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: len as usize,
             });
         }
+        if cmd == 0x80_1c01 && params.len() == 24 {
+            let len = word(params, 0);
+            let ptr = quad(params, 8);
+            return (len != 0 && len <= 64 && ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: len as usize,
+            });
+        }
         None
     }
 

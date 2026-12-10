@@ -115,6 +115,7 @@ fn other_controls_follow_the_local_status() {
     assert_eq!(control_route(0x00de_0001, NS, None, 8), Route::Local);
     // GSP-RM's answer replaces the local one
     assert_eq!(control_route(0x0080_0289, 0, DEV, 8), Route::Gsp);
+    assert_eq!(control_route(0x0080_1c02, 0, DEV, 12), Route::Gsp);
     // CPU-RM's own answer is final, whatever it is
     for status in [0, NS, 0x1f] {
         assert_eq!(control_route(0x2080_1823, status, SUB, 420), Route::Local);
@@ -159,6 +160,7 @@ fn may_forward_false_means_local_for_every_target() {
         0x2080_01a3,
         0x00de_0001,
         0x0080_0289,
+        0x0080_1c02,
         0x2080_1823,
         0x2080_012f,
         // the rest of `gsp_owned`, GET_ENGINES_V2, and an NV0000 control on hClient

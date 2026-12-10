@@ -250,6 +250,7 @@ fn fb_pte_run(
     count: u64,
     pa: u64,
     aperture: Aperture,
+    kind: u8,
 ) -> Result<(), i32> {
     let end = index.checked_add(count).ok_or(EINVAL)?;
     if end > client::MMU_V2_PT_ENTRIES || pt & 0xfff != 0 {
@@ -261,8 +262,20 @@ fn fb_pte_run(
         fb_wr64(
             regs,
             pt + (index + k) * 8,
-            client::mmu_v2_pte_4k(pa + (k << 12), aperture),
+            client::mmu_v2_pte_4k_kind(pa + (k << 12), aperture, kind),
         );
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn fb_pte_clear(regs: Regs, pt: u64, index: u64, count: u64) -> Result<(), i32> {
+    let end = index.checked_add(count).ok_or(EINVAL)?;
+    if end > client::MMU_V2_PT_ENTRIES || pt & 0xfff != 0 {
+        return Err(EINVAL);
+    }
+    for k in 0..count {
+        fb_wr64(regs, pt + (index + k) * 8, 0);
     }
     Ok(())
 }
@@ -371,6 +384,13 @@ pub(crate) enum MemOp {
         count: u64,
         pa: u64,
         aperture: Aperture,
+        kind: u8,
+    },
+    /// Clears a run of 4 KiB PTEs in one page table ([`fb_pte_clear`]).
+    PteClear {
+        pt: u64,
+        index: u64,
+        count: u64,
     },
     /// The R620 VRAM scrubber's submission ([`scrub_kick`]): GPPut of the USERD at `userd` = `put`, the PRAMIN read
     /// flush, then `token` to the usermode `doorbell` register.
@@ -419,7 +439,9 @@ impl MemOp {
                 count,
                 pa,
                 aperture,
-            } => fb_pte_run(regs, pt, index, count, pa, aperture).map(|()| 0),
+                kind,
+            } => fb_pte_run(regs, pt, index, count, pa, aperture, kind).map(|()| 0),
+            Self::PteClear { pt, index, count } => fb_pte_clear(regs, pt, index, count).map(|()| 0),
             Self::ScrubKick {
                 userd,
                 put,
@@ -836,6 +858,12 @@ impl Ga10xMem {
         self.tlb_invalidate_after(pdb, PteUpdate::Upgrade)
     }
 
+    /// TLB invalidate of `pdb` after unmapping / clearing PTEs (`PteUpdate::Downgrade`, including membar WAR).
+    #[inline(never)]
+    pub fn tlb_invalidate_downgrade(&self, pdb: u64) -> Result<(), i32> {
+        self.tlb_invalidate_after(pdb, PteUpdate::Downgrade)
+    }
+
     /// TLB invalidate of `pdb` (0 = every PDB) after a page-table change of kind `update`.
     fn tlb_invalidate_after(&self, pdb: u64, update: PteUpdate) -> Result<(), i32> {
         if let Some(r) = self.remote(MemOp::TlbInvalidate(pdb, update)) {
@@ -1013,18 +1041,18 @@ impl Ga10xMem {
         Ok(child)
     }
 
+    #[inline(never)]
+    fn pde_child_ro(&self, table: u64, off: u64) -> Result<Option<u64>, i32> {
+        let e = self.try_rd64(table + off)?;
+        if (e >> 1) & 3 != 0 {
+            Ok(Some(((e >> 8) & ((1 << 46) - 1)) << 12))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Maps `bytes` (whole 4 KiB pages, the last one partial) from `va` to `pa` in the kernel-managed space with root
-    /// `root` (PD3): PD3 (4 x 8 B, VA 48:47), PD2 (512 x 8 B, 46:38), PD1 (512 x 8 B, 37:29), PD0 (256 x 16 B,
-    /// 28:21; the small-page table in the upper 8 bytes), PT (512 x 8 B, 20:12). `aperture`: what `pa` is
-    /// (`gsp_client::Aperture`): video memory, or system memory with or without CPU cache snoop. The caller picks it as
-    /// stock's map path for that buffer does: `dmaMapBuffer_GM107` uses the CPU cache attribute, `pRmApi->Map` the
-    /// mapping's snoop flag (virt_mem_allocator_gm107.c:2686-2697, 428-438, 1216-1228).
-    ///
-    /// The directories are walked (and missing tables made, [`Self::pde_child`]) here on the caller, once per page
-    /// table, redoing only the levels the next table does not share (`gsp_client::mmu_v2_walk_shared`); each table's
-    /// PTEs then go as one run ([`MemOp::PteRun`]), as stock's walker maps the entries of one level instance at a
-    /// time (mmu_walk_map.c:163-169, virt_mem_allocator_gm107.c:1894-1944). The tables found are kept only for this
-    /// call: freed tables' addresses are reused. The entries written are the ones a page-by-page walk writes.
+    /// `root` (PD3) using PTE kind 0.
     #[inline(never)]
     pub fn map4k_range(
         &mut self,
@@ -1033,6 +1061,20 @@ impl Ga10xMem {
         pa: u64,
         bytes: u64,
         aperture: Aperture,
+    ) -> Result<(), i32> {
+        self.map4k_range_kind(root, va, pa, bytes, aperture, 0)
+    }
+
+    /// Like [`Self::map4k_range`], with explicit `NV_MMU_VER2_PTE_KIND` (`kind`).
+    #[inline(never)]
+    pub fn map4k_range_kind(
+        &mut self,
+        root: u64,
+        va: u64,
+        pa: u64,
+        bytes: u64,
+        aperture: Aperture,
+        kind: u8,
     ) -> Result<(), i32> {
         let pages = bytes.div_ceil(0x1000);
         // PD2, PD1, PD0, PT of the last table walked, and a VA it maps
@@ -1060,7 +1102,29 @@ impl Ga10xMem {
             }
             walked = Some((v, t));
             let count = client::mmu_v2_pte_run(v, pages - done);
-            self.pte_run(t[3], (v >> 12) & 0x1ff, count, p, aperture)?;
+            self.pte_run(t[3], (v >> 12) & 0x1ff, count, p, aperture, kind)?;
+            done += count;
+        }
+        Ok(())
+    }
+
+    /// Clears `bytes` (whole 4 KiB pages) of 4 KiB PTEs from `va` in the kernel-managed space `root`, skipping
+    /// absent page directories/tables without allocating.
+    #[inline(never)]
+    pub fn unmap4k_range(&self, root: u64, va: u64, bytes: u64) -> Result<(), i32> {
+        let pages = bytes.div_ceil(0x1000);
+        let mut done = 0u64;
+        while done < pages {
+            let off = done << 12;
+            let v = va.checked_add(off).ok_or(EINVAL)?;
+            let count = client::mmu_v2_pte_run(v, pages - done);
+            if let Some(pd2) = self.pde_child_ro(root, ((v >> 47) & 3) * 8)?
+                && let Some(pd1) = self.pde_child_ro(pd2, ((v >> 38) & 0x1ff) * 8)?
+                && let Some(pd0) = self.pde_child_ro(pd1, ((v >> 29) & 0x1ff) * 8)?
+                && let Some(pt) = self.pde_child_ro(pd0, ((v >> 21) & 0xff) * 16 + 8)?
+            {
+                self.pte_clear(pt, (v >> 12) & 0x1ff, count)?;
+            }
             done += count;
         }
         Ok(())
@@ -1075,6 +1139,7 @@ impl Ga10xMem {
         count: u64,
         pa: u64,
         aperture: Aperture,
+        kind: u8,
     ) -> Result<(), i32> {
         let op = MemOp::PteRun {
             pt,
@@ -1082,7 +1147,16 @@ impl Ga10xMem {
             count,
             pa,
             aperture,
+            kind,
         };
+        if let Some(r) = self.remote(op) {
+            return r.map(|_| ());
+        }
+        op.run(self.regs).map(|_| ())
+    }
+
+    fn pte_clear(&self, pt: u64, index: u64, count: u64) -> Result<(), i32> {
+        let op = MemOp::PteClear { pt, index, count };
         if let Some(r) = self.remote(op) {
             return r.map(|_| ());
         }

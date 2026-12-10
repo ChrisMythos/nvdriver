@@ -40,6 +40,7 @@ unsafe extern "C" {
     ) -> i32;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, ctx: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
+    fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
     fn nv_rs_irq_mode(irq: *const c_void) -> u32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -49,9 +50,31 @@ unsafe extern "C" {
     fn nv_rs_ga10x_events_enabled() -> bool;
 }
 
-/// Event slots: 0 = GR0 (subdevice notifier `NV2080_NOTIFIERS_GR0` 12), 1..10 = CE0..9 (`NV2080_NOTIFIERS_CE0`
-/// 23..32).
-pub(crate) const SLOTS: usize = 11;
+/// Event slots:
+/// - `0`: GR0 (`MC_ENGINE_IDX_GR0` 84, `NV2080_NOTIFIERS_GR0` 12)
+/// - `1..=10`: CE0..9 (`MC_ENGINE_IDX_CE0..CE9` 15..=24, `NV2080_NOTIFIERS_CE0..CE9` 23..=32)
+/// - `11..=18`: NVDEC0..7 (`MC_ENGINE_IDX_NVDEC0..NVDEC7` 65..=72, `NV2080_NOTIFIERS_NVDEC0..NVDEC7` 14..=21)
+/// - `19..=22`: NVENC0..3 (`MC_ENGINE_IDX_NVENC0..NVENC3` 38..=41, `NV2080_NOTIFIERS_NVENC0..NVENC2` 38..=40, `NVENC3` 183)
+/// - `23`: NVJPG0 (`MC_ENGINE_IDX_NVJPG` 51, `NV2080_NOTIFIERS_NVJPEG0` 126)
+/// - `24`: OFA0 (`MC_ENGINE_IDX_OFA0` 81, `NV2080_NOTIFIERS_OFA0` 153)
+/// - `25`: SEC2 (`MC_ENGINE_IDX_SEC2` 47, `NV2080_NOTIFIERS_SEC2` 115)
+/// - `26`: FIFO (`MC_ENGINE_IDX_FIFO` 4, `NV2080_NOTIFIERS_FIFO_EVENT_MTHD` 35)
+pub(crate) const SLOTS: usize = 27;
+
+/// Maps an `MC_ENGINE_IDX_*` (`engine_idx.h`) from `INTR_GET_KERNEL_TABLE` (`0x2080_0a5c`) to an event slot.
+fn slot_of_engine_idx(idx: u16) -> Option<usize> {
+    match idx {
+        84 => Some(0),                         // GR0
+        15..=24 => Some(1 + usize::from(idx - 15)), // CE0..9
+        65..=72 => Some(11 + usize::from(idx - 65)), // NVDEC0..7
+        38..=41 => Some(19 + usize::from(idx - 38)), // NVENC0..3
+        51 => Some(23),                        // NVJPG0
+        81 => Some(24),                        // OFA0
+        47 => Some(25),                        // SEC2
+        4 => Some(26),                         // FIFO
+        _ => None,
+    }
+}
 
 fn rd(pci: *mut c_void, a: u32) -> u32 {
     let mut v = u32::MAX;
@@ -112,13 +135,20 @@ pub(crate) struct Events {
     seen: [AtomicU64; SLOTS],
     posts: AtomicU64,
     busy: AtomicU64,
-    /// R620 shared PCI IRQ owner: bitmask of attached R620 interrupt sources (0 = none; bit 0 = replayable faults).
+    /// R620 shared PCI IRQ owner: bitmask of attached R620 interrupt sources
+    /// (bit 0 = replayable faults, bit 1 = non-stall engine events).
     r620_sources: AtomicU32,
     /// `nv_rs_irq_mode(irq)` recorded when the R620 shared PCI IRQ owner was prepared.
     r620_irq_mode: AtomicU32,
+    /// Set by `r620_top` when `uvm_r620::irq_top` asked for `WAKE_THREAD`, consumed by `r620_thread`.
+    r620_fault_wake: AtomicBool,
+    /// True once `r620_attach_nonstall_irq` has queried `0x2080_0a5c` for this session.
+    r620_nonstall_probed: bool,
 }
 
 const INTR: u32 = 0xb8_0000;
+const PCFG_XVE_CYA_2: u32 = 0x0008_8704;
+const IRQ_MODE_MSI: u32 = 2;
 
 impl Events {
     fn leaf_bits(&self, leaf: u32) -> u32 {
@@ -246,10 +276,8 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
         let r = 4 + 16 * i;
         let idx = fw::rd16(b, r).unwrap_or(0);
         let nonstall = fw::rd32(b, r + 12).unwrap_or(u32::MAX);
-        let slot = match idx {
-            84 => 0,
-            15..=24 => 1 + usize::from(idx - 15),
-            _ => continue,
+        let Some(slot) = slot_of_engine_idx(idx) else {
+            continue;
         };
         if nonstall != u32::MAX && nonstall < 32 * 64 {
             e.vec[slot] = nonstall;
@@ -320,20 +348,21 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
 /// At teardown: the enables off, the handler and the vector freed.
 #[inline(never)]
 pub(crate) fn stop(g: &mut Ga10xGpu) {
-    let e = &g.ev;
+    let e = &mut g.ev;
     e.on.store(false, Ordering::Release);
     e.r620_sources.store(0, Ordering::Release);
     e.r620_irq_mode.store(0, Ordering::Release);
+    e.r620_fault_wake.store(false, Ordering::Release);
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !irq.is_null() {
         unsafe { nv_rs_irq_close(irq) };
         if g.r620 {
             ga10x_gsp::note(
                 g.pci,
-                b"R620 events: backstop closed shared PCI IRQ owner at teardown (0, 0, 0, 0)\0",
-                0,
-                0,
-                0,
+                b"R620 events: stopped shared PCI IRQ owner (irqs, posts, busy)\0",
+                e.irqs.load(Ordering::Relaxed),
+                e.posts.load(Ordering::Relaxed),
+                e.busy.load(Ordering::Relaxed),
                 0,
             );
         } else {
@@ -348,31 +377,122 @@ pub(crate) fn stop(g: &mut Ga10xGpu) {
         }
     }
     e.armed.store(false, Ordering::Release);
+    e.r620_nonstall_probed = false;
+    e.nleaf = 0;
+    e.top = 0;
 }
 
-// ---- R620 shared PCI IRQ owner (Managed Plan S7) ----
+// ---- R620 shared PCI IRQ owner (Managed Plan S7 + Non-stall Media/GR/CE Events) ----
 
 const R620_SRC_REPLAYABLE_FAULT: u32 = 1 << 0;
+const R620_SRC_NONSTALL: u32 = 1 << 1;
+
+fn r620_nonstall_mask_hw(e: &Events) {
+    if e.pci.is_null() || e.nleaf == 0 {
+        return;
+    }
+    wr(e.pci, INTR + 0x1610, e.top); // TOP_EN_CLEAR
+    for &leaf in e.leaf[..e.nleaf].iter() {
+        let en = e.leaf_bits(leaf);
+        wr(e.pci, INTR + 0x1400 + 4 * leaf, en); // LEAF_EN_CLEAR
+        wr(e.pci, INTR + 0x1000 + 4 * leaf, en); // clear pending leaf bits
+    }
+}
+
+fn r620_nonstall_unmask_hw(e: &Events) {
+    if e.pci.is_null() || e.nleaf == 0 {
+        return;
+    }
+    for &leaf in e.leaf[..e.nleaf].iter() {
+        let en = e.leaf_bits(leaf);
+        wr(e.pci, INTR + 0x1000 + 4 * leaf, en); // clear stale bits
+        wr(e.pci, INTR + 0x1200 + 4 * leaf, en); // LEAF_EN_SET
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    wr(e.pci, INTR + 0x1608, e.top); // TOP_EN_SET
+    if e.r620_irq_mode.load(Ordering::Acquire) == IRQ_MODE_MSI {
+        wr(e.pci, PCFG_XVE_CYA_2, 0);
+    }
+}
 
 /// Hardware mask callback for the R620 shared IRQ owner (`irq_adapter.c:116, 294`).
 /// MUST unconditionally return 0 so `nv_rs_irq_close()` never aborts cleanup or leaks `THIS_MODULE`.
-unsafe extern "C" fn r620_mask(_ctx: *mut c_void) -> i32 {
-    // Phase 1: replayable faults are the sole subtree-1 source, so mask_top = true.
-    crate::uvm_r620::irq_mask_hw(true);
+unsafe extern "C" fn r620_mask(ctx: *mut c_void) -> i32 {
+    unsafe {
+        let e = &*ctx.cast::<Events>();
+        crate::uvm_r620::irq_mask_hw(true);
+        r620_nonstall_mask_hw(e);
+    }
     0
 }
 
-unsafe extern "C" fn r620_unmask(_ctx: *mut c_void) -> i32 {
-    crate::uvm_r620::irq_unmask_hw();
+unsafe extern "C" fn r620_unmask(ctx: *mut c_void) -> i32 {
+    unsafe {
+        let e = &*ctx.cast::<Events>();
+        let src = e.r620_sources.load(Ordering::Acquire);
+        if src & R620_SRC_REPLAYABLE_FAULT != 0 {
+            crate::uvm_r620::irq_unmask_hw();
+        }
+        if src & R620_SRC_NONSTALL != 0 {
+            r620_nonstall_unmask_hw(e);
+        }
+    }
     0
 }
 
-unsafe extern "C" fn r620_top(_ctx: *mut c_void, vector: u32) -> u32 {
-    crate::uvm_r620::irq_top(vector)
+unsafe extern "C" fn r620_top(ctx: *mut c_void, vector: u32) -> u32 {
+    unsafe {
+        let e = &*ctx.cast::<Events>();
+        let src = e.r620_sources.load(Ordering::Acquire);
+        let fault_rc = if src & R620_SRC_REPLAYABLE_FAULT != 0 {
+            let rc = crate::uvm_r620::irq_top(vector);
+            if rc == WAKE_THREAD {
+                e.r620_fault_wake.store(true, Ordering::Release);
+            }
+            rc
+        } else {
+            NONE
+        };
+        let mut nonstall_got = 0u32;
+        if src & R620_SRC_NONSTALL != 0 {
+            nonstall_got = e.collect();
+            if nonstall_got != 0 {
+                e.irqs.fetch_add(1, Ordering::Relaxed);
+                e.pending.fetch_or(nonstall_got, Ordering::AcqRel);
+                wr(e.pci, INTR + 0x1610, e.top);
+                core::sync::atomic::fence(Ordering::SeqCst);
+                wr(e.pci, INTR + 0x1608, e.top);
+                if e.r620_irq_mode.load(Ordering::Relaxed) == IRQ_MODE_MSI {
+                    wr(e.pci, PCFG_XVE_CYA_2, 0);
+                }
+            }
+        }
+        if fault_rc == WAKE_THREAD || nonstall_got != 0 {
+            WAKE_THREAD
+        } else if fault_rc == HANDLED {
+            HANDLED
+        } else {
+            NONE
+        }
+    }
 }
 
-unsafe extern "C" fn r620_thread(_ctx: *mut c_void, vector: u32) {
-    crate::uvm_r620::irq_thread(vector);
+unsafe extern "C" fn r620_thread(ctx: *mut c_void, vector: u32) {
+    unsafe {
+        let e = &*ctx.cast::<Events>();
+        if e.r620_fault_wake.swap(false, Ordering::AcqRel) {
+            crate::uvm_r620::irq_thread(vector);
+        }
+        if e.on.load(Ordering::Acquire) && e.pending.load(Ordering::Acquire) != 0 {
+            post(
+                e.gpu.load(Ordering::Relaxed),
+                &e.pending,
+                &e.on,
+                &e.posts,
+                &e.busy,
+            );
+        }
+    }
 }
 
 static R620_IRQ_OPS: IrqCallbacks = IrqCallbacks {
@@ -381,6 +501,183 @@ static R620_IRQ_OPS: IrqCallbacks = IrqCallbacks {
     top: r620_top,
     thread: r620_thread,
 };
+
+/// Attaches non-stall engine interrupt delivery (GR0, CE0..9, NVDEC0..7, NVENC0..3, NVJPG0, OFA0, SEC2, FIFO)
+/// to `g.ev`'s shared R620 PCI IRQ owner on non-stall `0x79` event registration.
+/// Queries 620's `0x850`-byte `INTR_GET_KERNEL_TABLE` (`0x2080_0a5c`) once per session and caches the vectors
+/// across attach/detach cycles.
+#[inline(never)]
+pub(crate) fn r620_attach_nonstall_irq(g: &mut Ga10xGpu) {
+    if !g.r620 {
+        return;
+    }
+    if g.ev.r620_sources.load(Ordering::Acquire) & R620_SRC_NONSTALL != 0 {
+        return;
+    }
+    if !g.ev.r620_nonstall_probed {
+        if !unsafe { nv_rs_ga10x_events_enabled() } {
+            g.ev.r620_nonstall_probed = true;
+            return;
+        }
+        const LEN_620: usize = nv_rs_core::uvm::r620_faults::INTR_GET_KERNEL_TABLE_PARAMS;
+        let Ok(mut p) = crate::ga10x_mem::params(LEN_620) else {
+            return;
+        };
+        fw::zero(&mut p.get()[..LEN_620]);
+        let (c, s) = (g.mem.info.client, g.mem.info.subdevice);
+        let Ok(st) = g.rm_control(c, s, 0x2080_0a5c, &mut p.get()[..LEN_620]) else {
+            return;
+        };
+        g.ev.r620_nonstall_probed = true;
+        if st != 0 {
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 non-stall events: INTR_GET_KERNEL_TABLE failed (status)\0",
+                u64::from(st),
+                0,
+                0,
+                0,
+            );
+            return;
+        }
+        let b = p.get();
+        let e = &mut g.ev;
+        for v in e.vec.iter_mut() {
+            *v = u32::MAX;
+        }
+        let n = fw::rd32(b, 0).unwrap_or(0).min(128) as usize;
+        for i in 0..n {
+            let r = 4 + 16 * i;
+            let idx = fw::rd16(b, r).unwrap_or(0);
+            let nonstall = fw::rd32(b, r + 12).unwrap_or(u32::MAX);
+            let Some(slot) = slot_of_engine_idx(idx) else {
+                continue;
+            };
+            if nonstall != u32::MAX && nonstall < 32 * 64 {
+                e.vec[slot] = nonstall;
+            }
+        }
+        e.nleaf = 0;
+        for slot in 0..SLOTS {
+            let v = e.vec[slot];
+            if v == u32::MAX {
+                continue;
+            }
+            if !e.leaf[..e.nleaf].contains(&(v / 32)) {
+                e.leaf[e.nleaf] = v / 32;
+                e.nleaf += 1;
+            }
+        }
+        e.top = 0;
+        for &leaf in e.leaf[..e.nleaf].iter() {
+            e.top |= 1 << (leaf / 2);
+        }
+    }
+    let e = &mut g.ev;
+    if e.nleaf == 0 {
+        return;
+    }
+    e.pci = g.pci;
+    e.gpu.store(g.gpu_id, Ordering::Relaxed);
+    e.on.store(true, Ordering::Release);
+    if e.irq.load(Ordering::Acquire).is_null() {
+        let mut irq = core::ptr::null_mut();
+        let ctx = (e as *mut Events).cast::<c_void>();
+        let rc = unsafe { nv_rs_irq_prepare(g.pci, MSI, 1, &R620_IRQ_OPS, ctx, &mut irq) };
+        if rc != 0 {
+            e.on.store(false, Ordering::Release);
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 non-stall events: irq_prepare failed (rc)\0",
+                rc as u64,
+                0,
+                0,
+                0,
+            );
+            return;
+        }
+        let irq_mode = unsafe { nv_rs_irq_mode(irq) };
+        e.r620_irq_mode.store(irq_mode, Ordering::Release);
+        e.irq.store(irq, Ordering::Release);
+        e.r620_sources
+            .fetch_or(R620_SRC_NONSTALL, Ordering::AcqRel);
+        let rc = unsafe { nv_rs_irq_arm(irq) };
+        if rc != 0 {
+            e.r620_sources
+                .fetch_and(!R620_SRC_NONSTALL, Ordering::AcqRel);
+            e.on.store(false, Ordering::Release);
+            let old = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+            if !old.is_null() {
+                unsafe { nv_rs_irq_close(old) };
+            }
+            e.r620_irq_mode.store(0, Ordering::Release);
+            e.armed.store(false, Ordering::Release);
+            ga10x_gsp::error(
+                g.pci,
+                b"R620 non-stall events: irq_arm failed (rc)\0",
+                rc as u64,
+                0,
+                0,
+                0,
+            );
+            return;
+        }
+        e.armed.store(true, Ordering::Release);
+    } else {
+        let prev = e
+            .r620_sources
+            .fetch_or(R620_SRC_NONSTALL, Ordering::AcqRel);
+        if prev & R620_SRC_NONSTALL == 0 {
+            r620_nonstall_unmask_hw(e);
+        }
+    }
+    ga10x_gsp::note(
+        g.pci,
+        b"R620 non-stall events: on (GR0, NVDEC0, NVENC0, leaves)\0",
+        u64::from(e.vec[0]),
+        u64::from(e.vec[11]),
+        u64::from(e.vec[19]),
+        e.nleaf as u64,
+    );
+}
+
+/// Detaches the R620 non-stall engine event source from `g.ev` when no R620 event mirrors remain.
+/// Keeps the cached `0x2080_0a5c` vectors (`r620_nonstall_probed`, `vec`, `leaf`, `nleaf`, `top`)
+/// so subsequent `0x79` registrations re-attach without re-querying GSP-RM. Closes `e.irq` (releasing
+/// `/proc/interrupts` and `THIS_MODULE`) when no other R620 source remains; otherwise quiesces
+/// (`synchronize_irq`) and re-arms the remaining source(s).
+#[inline(never)]
+pub(crate) fn r620_detach_nonstall_irq(g: &mut Ga10xGpu) {
+    let e = &g.ev;
+    let prev = e
+        .r620_sources
+        .fetch_and(!R620_SRC_NONSTALL, Ordering::AcqRel);
+    if prev & R620_SRC_NONSTALL == 0 {
+        return;
+    }
+    // Wake/exit any in-flight `post()` loop before `synchronize_irq` waits for `r620_thread`.
+    e.on.store(false, Ordering::Release);
+    r620_nonstall_mask_hw(e);
+    let remaining = prev & !R620_SRC_NONSTALL;
+    if remaining == 0 {
+        let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if !irq.is_null() {
+            unsafe { nv_rs_irq_close(irq) };
+        }
+        e.pending.store(0, Ordering::Release);
+        e.armed.store(false, Ordering::Release);
+        e.r620_irq_mode.store(0, Ordering::Release);
+    } else {
+        let irq = e.irq.load(Ordering::Acquire);
+        if !irq.is_null() {
+            unsafe {
+                let _ = nv_rs_irq_quiesce(irq);
+                e.pending.store(0, Ordering::Release);
+                let _ = nv_rs_irq_arm(irq);
+            }
+        }
+    }
+}
 
 /// Attaches the R620 replayable-fault interrupt source to `g.ev`'s shared PCI IRQ owner.
 /// Phase 1 requests single `MSI` only (`nv_rs_irq_prepare(g.pci, MSI, 1, ...)`) so every enabled
@@ -399,12 +696,16 @@ pub(crate) fn r620_attach_fault_irq(g: &mut Ga10xGpu) -> Result<u32, i32> {
             return Err(rc);
         }
         let irq_mode = unsafe { nv_rs_irq_mode(irq) };
-        // Publish transport mode before nv_rs_irq_arm invokes R620_IRQ_OPS.unmask.
+        // Publish transport mode and source bit before nv_rs_irq_arm invokes R620_IRQ_OPS.unmask.
         crate::uvm_r620::irq_set_transport_mode(irq_mode);
         e.r620_irq_mode.store(irq_mode, Ordering::Release);
         e.irq.store(irq, Ordering::Release);
+        e.r620_sources
+            .fetch_or(R620_SRC_REPLAYABLE_FAULT, Ordering::AcqRel);
         let rc = unsafe { nv_rs_irq_arm(irq) };
         if rc != 0 {
+            e.r620_sources
+                .fetch_and(!R620_SRC_REPLAYABLE_FAULT, Ordering::AcqRel);
             let old = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
             if !old.is_null() {
                 unsafe { nv_rs_irq_close(old) };
@@ -414,8 +715,6 @@ pub(crate) fn r620_attach_fault_irq(g: &mut Ga10xGpu) -> Result<u32, i32> {
             return Err(rc);
         }
         e.armed.store(true, Ordering::Release);
-        e.r620_sources
-            .fetch_or(R620_SRC_REPLAYABLE_FAULT, Ordering::AcqRel);
         return Ok(irq_mode);
     }
     let irq_mode = e.r620_irq_mode.load(Ordering::Acquire);
@@ -431,7 +730,10 @@ pub(crate) fn r620_attach_fault_irq(g: &mut Ga10xGpu) -> Result<u32, i32> {
 
 /// Detaches the R620 replayable-fault source from `g.ev`. When the last source detaches, closes
 /// `nv_rs_irq` (`disable_irq` + `synchronize_irq` + `free_irq` + `pci_free_irq_vectors` +
-/// `module_put(THIS_MODULE)`). Idempotent; caller MUST NOT hold `FaultService` or `FaultIntr`.
+/// `module_put(THIS_MODULE)`). When another source (e.g. non-stall events) remains active,
+/// quiesces (`synchronize_irq`) so zero `r620_top`/`r620_thread` callbacks remain in flight,
+/// clears `r620_fault_wake`, and re-arms the remaining source(s). Idempotent; caller MUST NOT
+/// hold `FaultService` or `FaultIntr`.
 #[inline(never)]
 pub(crate) fn r620_detach_fault_irq(g: &mut Ga10xGpu) {
     let e = &g.ev;
@@ -444,13 +746,23 @@ pub(crate) fn r620_detach_fault_irq(g: &mut Ga10xGpu) {
         if !irq.is_null() {
             unsafe { nv_rs_irq_close(irq) };
         }
+        e.r620_fault_wake.store(false, Ordering::Release);
         e.armed.store(false, Ordering::Release);
         e.r620_irq_mode.store(0, Ordering::Release);
+    } else if prev & R620_SRC_REPLAYABLE_FAULT != 0 {
+        let irq = e.irq.load(Ordering::Acquire);
+        if !irq.is_null() {
+            unsafe {
+                let _ = nv_rs_irq_quiesce(irq);
+                e.r620_fault_wake.store(false, Ordering::Release);
+                let _ = nv_rs_irq_arm(irq);
+            }
+        }
     }
 }
 
-/// The deferred retry (rmapi_node.c's work item, under the RM API node's lock): every slot still pending on a GA10x
-/// GPU or a V100 whose events are on is posted through `post_now(gpu, slots)`.
+/// The deferred retry (rmapi_node.c's work item, under the RM API node's lock): every slot still pending on a GA10x,
+/// R620 Ada, or GV100 GPU whose events are on is posted through `post_now(gpu, slots)`.
 pub(crate) fn retry(mut post_now: impl FnMut(u32, u32)) {
     crate::ga10x::each_active(|g| {
         let e = &g.ev;
@@ -462,6 +774,16 @@ pub(crate) fn retry(mut post_now: impl FnMut(u32, u32)) {
             }
         }
     });
+    if let Some(g) = crate::gsp_client::r620_any() {
+        let e = &g.ev;
+        if e.on.load(Ordering::Acquire) {
+            let p = e.pending.swap(0, Ordering::AcqRel);
+            if p != 0 {
+                post_now(e.gpu.load(Ordering::Relaxed), p);
+                e.posts.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
     for cell in GV100.0.iter() {
         let e = unsafe { &*cell.get() };
         if e.pci.load(Ordering::Acquire).is_null() || !e.on.load(Ordering::Acquire) {
@@ -475,11 +797,18 @@ pub(crate) fn retry(mut post_now: impl FnMut(u32, u32)) {
     }
 }
 
-/// The non-stall notifier index of an event slot's engine (subdevice notifiers), or None.
+/// The event slot of a subdevice non-stall notifier index (`cl2080_notification.h`), or `None`.
 pub(crate) fn slot_of_notifier(index: u32) -> Option<u32> {
     match index {
-        12 => Some(0),
-        23..=32 => Some(1 + index - 23),
+        12 => Some(0),                         // GR0
+        23..=32 => Some(1 + index - 23),       // CE0..9
+        14..=21 => Some(11 + index - 14),      // NVDEC0..7
+        38..=40 => Some(19 + index - 38),      // NVENC0..2
+        183 => Some(22),                       // NVENC3
+        126 => Some(23),                       // NVJPG0
+        153 => Some(24),                       // OFA0
+        115 => Some(25),                       // SEC2
+        35 => Some(26),                        // FIFO
         _ => None,
     }
 }

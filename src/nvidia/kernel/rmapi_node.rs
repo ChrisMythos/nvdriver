@@ -809,6 +809,7 @@ pub(crate) unsafe fn register_forwarded_video(
             watchdog: Default::default(),
             va_mode: 0,
             va_plain: false,
+            default_space_id: 0,
         };
         if node.classes.insert_entry(entry).is_err() {
             node.classes.memory.remove(client, handle);

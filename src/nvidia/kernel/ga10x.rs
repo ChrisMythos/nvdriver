@@ -301,6 +301,40 @@ impl Ga10xGpu {
         })
     }
 
+    /// `DUP_OBJECT` (`rpc_dup_object_v03_00` = `NVOS55_PARAMETERS_v03_00`, 28 bytes:
+    /// hClient, hParent, hObject, hClientSrc, hObjectSrc, flags, status; `rpc.c:11864-11876`).
+    #[inline(never)]
+    pub fn rm_dup_object(
+        &mut self,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_object: u32,
+        src_client: u32,
+        src_object: u32,
+        flags: u32,
+    ) -> Result<u32, i32> {
+        const DUP_PAYLOAD_BYTES: usize = 28;
+        let b = self.scratch(DUP_PAYLOAD_BYTES)?;
+        for (o, v) in [
+            (0usize, dst_client),
+            (4, dst_parent),
+            (8, dst_object),
+            (12, src_client),
+            (16, src_object),
+            (20, flags),
+            (24, 0),
+        ] {
+            fw::wr32(b, o, v).map_err(|_| EINVAL)?;
+        }
+        let (res, _) = self.rpc_scratch(function::DUP_OBJECT, DUP_PAYLOAD_BYTES)?;
+        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
+        Ok(if res != 0 {
+            res
+        } else {
+            fw::rd32(b, 24).unwrap_or(0x40)
+        })
+    }
+
     /// A control on GSP-RM's internal subdevice (the kernel side's own queries); RM errors as `EREMOTEIO`.
     #[inline(never)]
     pub(crate) fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(), i32> {

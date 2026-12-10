@@ -52,6 +52,7 @@ pub const fn gsp_owned(cmd: u32) -> bool {
     matches!(
         cmd,
         0x0080_0289
+            | 0x0080_1c02
             | 0x2080_014a
             | 0x2080_1701
             | 0x2080_1801

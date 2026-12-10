@@ -316,8 +316,14 @@ impl Aperture {
 /// An MMU v2 4 KiB PTE (pascal/gp100/dev_mmu.h:120-140): `VALID`, `ADDRESS` 53:8 = `pa >> 12`, kind 0, `APERTURE`
 /// ([`Aperture::pte_field`]) and `VOL` for system memory ([`Aperture::volatile`]).
 pub const fn mmu_v2_pte_4k(pa: u64, aperture: Aperture) -> u64 {
+    mmu_v2_pte_4k_kind(pa, aperture, 0)
+}
+
+/// An MMU v2 4 KiB PTE with `NV_MMU_VER2_PTE_KIND` (`63:56`) set (e.g., `0x06` for Turing+ block-linear
+/// surfaces such as NVENC/NVDEC video buffers).
+pub const fn mmu_v2_pte_4k_kind(pa: u64, aperture: Aperture, kind: u8) -> u64 {
     let vol = if aperture.volatile() { 1 << 3 } else { 0 };
-    (pa >> 4) | 1 | (aperture.pte_field() << 1) | vol
+    (pa >> 4) | 1 | (aperture.pte_field() << 1) | vol | ((kind as u64) << 56)
 }
 
 // ---- the kernel side's own video memory ----

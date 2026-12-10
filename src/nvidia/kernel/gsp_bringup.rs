@@ -2981,6 +2981,13 @@ fn rm_mirror_client(
             wr_u32_le(&mut state.mirror_params, 0, ids.0);
             wr_u32_le(&mut state.mirror_params, 4, pid);
             RM_ROOT_PARAMS
+        } else if ids.3 == 0x80 && len >= 16 {
+            // NV0080_ALLOC_PARAMETERS: GSP-RM has one device (0); shared default VA spaces (`hClientShare`)
+            // are managed host-side via `ensure_device_vas_kernel_side` + `rm_dup_object`.
+            for off in [0usize, 4, 8, 12] {
+                wr_u32_le(&mut state.mirror_params, off, 0);
+            }
+            len
         } else {
             len
         };

@@ -2579,7 +2579,25 @@ impl<A: RmAlloc> Table<A> {
         block: &mut [u8],
         heap: &Heap,
     ) -> Result<Option<Extent>, NvStatus> {
+        self.virtual_alloc_reserved(client, space, block, heap, None)
+    }
+
+    /// Like [`Self::virtual_alloc`], optionally excluding an extra `reserved` range (such as GSP-RM's
+    /// split-VAS server-managed window `[0x1_0000_0000, 0x1_1fff_ffff]`) from dynamic VA placement.
+    pub fn virtual_alloc_reserved(
+        &mut self,
+        client: u32,
+        space: u32,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+    ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
+        if let Some(ext) = reserved
+            && !self.scratch.try_push(ext)
+        {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
         for object in self.objects.iter().flatten() {
             if let Backing::Virtual {
                 space: owner,
