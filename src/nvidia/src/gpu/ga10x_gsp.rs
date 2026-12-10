@@ -3018,6 +3018,66 @@ pub fn resolve_disp_stall_vector(table: &[u8], gmc: bool) -> u32 {
     }
 }
 
+/// `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER` (`0xa06f_0108`, 1 B: `NvBool bNotifyEachChannelInTSG`).
+pub const CMD_CHANNEL_SET_ERROR_NOTIFIER: u32 = 0xa06f_0108;
+/// `NVA06F_CTRL_CMD_GET_CONTEXT_ID` (`0xa06f_0113`, 4 B: `NvU32 contextId`).
+pub const CMD_CHANNEL_GET_CONTEXT_ID: u32 = 0xa06f_0113;
+/// `sizeof(NvNotification)` (`nvgputypes.h:57-64`).
+pub const NV_NOTIFICATION_BYTES: usize = 16;
+/// `ROBUST_CHANNEL_GR_EXCEPTION` (`nverror.h:37`), written to `info32` by `SET_ERROR_NOTIFIER`.
+pub const ROBUST_CHANNEL_GR_EXCEPTION: u32 = 13;
+/// `notifierStatus` (`0xffff`) written by `krcErrorSetNotifier_IMPL`.
+pub const ERROR_NOTIFIER_STATUS: u16 = 0xffff;
+
+/// Encodes a 16-byte `NvNotification` record matching stock `notifyFillNvNotification`
+/// (`method_notification.c:154-186` in 580.178.04 & 620.73.04):
+/// - `+0..+4`: `timeStamp.nanoseconds[0]` = high 32 bits of `time_ns`
+/// - `+4..+8`: `timeStamp.nanoseconds[1]` = low 32 bits of `time_ns`
+/// - `+8..+12`: `info32`
+/// - `+12..+14`: `info16`
+/// - `+14..+16`: `status` (callers must write bytes `0..14` before `14..16` with a release fence).
+pub const fn encode_nv_notification(
+    time_ns: u64,
+    info32: u32,
+    info16: u16,
+    status: u16,
+) -> [u8; NV_NOTIFICATION_BYTES] {
+    let hi = (time_ns >> 32) as u32;
+    let lo = time_ns as u32;
+    [
+        hi as u8,
+        (hi >> 8) as u8,
+        (hi >> 16) as u8,
+        (hi >> 24) as u8,
+        lo as u8,
+        (lo >> 8) as u8,
+        (lo >> 16) as u8,
+        (lo >> 24) as u8,
+        info32 as u8,
+        (info32 >> 8) as u8,
+        (info32 >> 16) as u8,
+        (info32 >> 24) as u8,
+        info16 as u8,
+        (info16 >> 8) as u8,
+        status as u8,
+        (status >> 8) as u8,
+    ]
+}
+
+/// Formats slot 0 of a channel's error notifier for `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER`
+/// (`ROBUST_CHANNEL_GR_EXCEPTION`, `NV2080_ENGINE_TYPE_*` in `info16`, status `0xffff`).
+pub const fn error_notifier_record(
+    time_ns: u64,
+    engine_nv2080: u32,
+) -> [u8; NV_NOTIFICATION_BYTES] {
+    encode_nv_notification(
+        time_ns,
+        ROBUST_CHANNEL_GR_EXCEPTION,
+        engine_nv2080 as u16,
+        ERROR_NOTIFIER_STATUS,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -6844,5 +6904,42 @@ mod tests {
         let events_src = include_str!("../../kernel/ga10x_events.rs");
         assert!(events_src.contains("fw::intr_kernel_table_param_size("));
         assert!(events_src.contains("fw::resolve_disp_stall_vector("));
+    }
+
+    #[test]
+    fn nva06f_error_notifier_and_context_id_match_openrm() {
+        // Export table sizes & CPU-side (non-ROUTE_TO_PHYSICAL) flags in both 580 and GMC ABIs
+        // (`RMCTRL_FLAGS_ROUTE_TO_PHYSICAL = 0x40` in stock 580/620 `control.h`).
+        const ROUTE_TO_PHYSICAL: u32 = 0x40;
+        for abi in [crate::rmapi::abi::Abi::R580, crate::rmapi::abi::Abi::Gmc] {
+            let get_cid =
+                crate::rmapi::server::control_info_in(abi, CMD_CHANNEL_GET_CONTEXT_ID).unwrap();
+            assert_eq!(get_cid.param_size, 4);
+            assert_eq!(get_cid.flags & ROUTE_TO_PHYSICAL, 0);
+
+            let set_err =
+                crate::rmapi::server::control_info_in(abi, CMD_CHANNEL_SET_ERROR_NOTIFIER).unwrap();
+            assert_eq!(set_err.param_size, 1);
+            assert_eq!(set_err.flags & ROUTE_TO_PHYSICAL, 0);
+        }
+
+        // `notifyFillNvNotification` places TimeHi in nanoseconds[0] (+0) and TimeLo in
+        // nanoseconds[1] (+4), then info32 (+8), info16 (+12), status (+14).
+        let rec = error_notifier_record(0x0123_4567_89ab_cdef, 0x0009);
+        assert_eq!(rd32(&rec, 0).unwrap(), 0x0123_4567);
+        assert_eq!(rd32(&rec, 4).unwrap(), 0x89ab_cdef);
+        assert_eq!(rd32(&rec, 8).unwrap(), ROBUST_CHANNEL_GR_EXCEPTION);
+        assert_eq!(rd16(&rec, 12).unwrap(), 0x0009);
+        assert_eq!(rd16(&rec, 14).unwrap(), ERROR_NOTIFIER_STATUS);
+
+        // Confirm `gsp_route` handles both controls host-side and `ga10x_objects` provides
+        // `set_error_notifier` with write-status propagation and host-retired channel gating.
+        let route = include_str!("../../kernel/gsp_route.rs");
+        assert!(route.contains("fw::CMD_CHANNEL_GET_CONTEXT_ID"));
+        assert!(route.contains("fw::CMD_CHANNEL_SET_ERROR_NOTIFIER"));
+        assert!(route.contains("objs::retire_channels_host("));
+        let objs = include_str!("../../kernel/ga10x_objects.rs");
+        assert!(objs.contains("pub(crate) fn set_error_notifier("));
+        assert!(objs.contains("pub(crate) fn retire_channels_host("));
     }
 }

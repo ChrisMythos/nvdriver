@@ -163,8 +163,15 @@ struct Chan {
     userd_pa: u64,
     userd_mem: u32,
     err_mem: u32,
+    /// Monotonic channel insertion sequence (`>= 1`, `0` when free) preserving stock
+    /// `kfifoChannelListAppend` TSG membership order even when freed slots are reused.
+    alloc_seq: u64,
     /// True when allocated with `NVOS04_FLAGS_PRIVILEGED_CHANNEL_TRUE` (root/kernel).
     privileged: bool,
+    /// True once the host mirror was dropped after an unconfirmed GSP-RM free: firmware-owned
+    /// backing memory stays retained until `client_free`/`release_all`, while the entry is no
+    /// longer eligible for host-side control lookup or TSG error-notifier fan-out.
+    host_retired: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -226,6 +233,7 @@ pub(crate) struct Objects {
     unretired_vas_oom: bool,
     chids: [u64; CHIDS / 64],
     tsg_ids: [u64; TSG_IDS / 64],
+    next_chan_seq: u64,
     /// Cached `NV2080_CTRL_CMD_GPU_GET_CONSTRUCTED_FALCON_INFO` (`engDesc`, `ctxBufferSize`).
     flcn_loaded: bool,
     flcn_count: usize,
@@ -272,6 +280,12 @@ impl Objects {
         self.chan
             .iter()
             .position(|c| c.handle != 0 && c.client == client && c.handle == handle)
+    }
+
+    fn live_chan(&self, client: u32, handle: u32) -> Option<usize> {
+        self.chan
+            .iter()
+            .position(|c| c.handle != 0 && !c.host_retired && c.client == client && c.handle == handle)
     }
 
     pub(crate) fn channel_tsg(&self, client: u32, handle: u32) -> Option<u32> {
@@ -1124,7 +1138,9 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.err_size = 0;
     c.notif_index = 0;
     c.userd_pa = 0;
+    c.alloc_seq = 0;
     c.privileged = false;
+    c.host_retired = false;
     c.userd_mem = 0;
     c.err_mem = 0;
     g.mem.free(inst, 0x1000);
@@ -1566,6 +1582,8 @@ pub(crate) fn channel_alloc(
         } else {
             0
         };
+        g.objs.next_chan_seq += 1;
+        let alloc_seq = g.objs.next_chan_seq;
         let c = &mut g.objs.chan[slot];
         c.client = client;
         c.handle = object;
@@ -1594,7 +1612,9 @@ pub(crate) fn channel_alloc(
         c.userd_pa = userd_pa;
         c.userd_mem = fw::rd32(user, l.h_userd_memory).unwrap_or(0);
         c.err_mem = if err_pa != 0 { err_mem } else { 0 };
+        c.alloc_seq = alloc_seq;
         c.privileged = admin;
+        c.host_retired = false;
     }
     g.objs.chid_set(chid as usize, true);
     if user.len() >= l.cid + 4 {
@@ -2434,7 +2454,7 @@ pub(crate) fn set_work_submit_token_notif_index(
 
 #[inline(never)]
 pub(crate) fn channel_chid(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
-    let c = g.objs.chan(client, object)?;
+    let c = g.objs.live_chan(client, object)?;
     Some(g.objs.chan[c].chid)
 }
 
@@ -2442,6 +2462,18 @@ pub(crate) fn channel_chid(g: &mut Ga10xGpu, client: u32, object: u32) -> Option
 pub(crate) fn channel_engine(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
     let c = g.objs.chan(client, object)?;
     Some(g.objs.chan[c].engine)
+}
+
+/// Marks channel slot(s) whose host mirror was dropped after an unconfirmed GSP-RM free as
+/// ineligible for host-side control lookup and TSG error-notifier fan-out, while retaining
+/// firmware-owned backing resources until `client_free`/`release_all`.
+#[inline(never)]
+pub(crate) fn retire_channels_host(g: &mut Ga10xGpu, client: u32, object: Option<u32>) {
+    for c in &mut g.objs.chan {
+        if c.handle != 0 && c.client == client && object.is_none_or(|h| c.handle == h) {
+            c.host_retired = true;
+        }
+    }
 }
 
 pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
@@ -2456,6 +2488,117 @@ pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
 }
 
 
+fn chan_engine_nv2080(g: &mut Ga10xGpu, c: usize) -> Option<u32> {
+    let ch = g.objs.chan[c];
+    if let Some(t) = g.objs.chan_tsg(c) {
+        Some(if g.objs.tsg[t].engine != 0 {
+            g.objs.tsg[t].engine
+        } else {
+            1
+        })
+    } else if ch.tsg != 0 {
+        None
+    } else if ch.engine != 0 {
+        Some(ch.engine)
+    } else {
+        Some(1)
+    }
+}
+
+fn write_error_notifier_slot0(g: &Ga10xGpu, ch: Chan, rec: &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32 {
+    let need = fw::NV_NOTIFICATION_BYTES as u64;
+    if ch.err_mem == 0 || ch.err_size < need {
+        return ST_OBJECT_NOT_FOUND;
+    }
+    if ch.err != 0 && ch.err_off.checked_add(need).is_some() {
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(g.mem.regs.0) };
+        // Aligned offsets publish `info16` + `status` in one atomic 4-byte `WRITE_ONCE`; unaligned
+        // ContextDma offsets write `info16` in the 14-byte prefix and publish `status` last after
+        // a release barrier so `status` is never observable before `info16`.
+        let (prefix_len, tail_len) = if ch.err_off % 4 == 0 {
+            (12usize, 4usize)
+        } else {
+            (14usize, 2usize)
+        };
+        let st = unsafe {
+            nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, ch.err_off, rec.as_ptr(), prefix_len)
+        };
+        if st != 0 {
+            return st;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        return unsafe {
+            nv_rs_rmapi_os_kernel_write(
+                gpu_id,
+                ch.err,
+                ch.err_off + prefix_len as u64,
+                rec[prefix_len..].as_ptr(),
+                tail_len,
+            )
+        };
+    }
+    if ch.err_vram && ch.err_pa != 0 && ch.err_pa % 4 == 0 && ch.err_pa.checked_add(need).is_some() {
+        g.mem.wr32(ch.err_pa, fw::rd32(rec, 0).unwrap_or(0));
+        g.mem.wr32(ch.err_pa + 4, fw::rd32(rec, 4).unwrap_or(0));
+        g.mem.wr32(ch.err_pa + 8, fw::rd32(rec, 8).unwrap_or(0));
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        g.mem.wr32(ch.err_pa + 12, fw::rd32(rec, 12).unwrap_or(0));
+        return 0;
+    }
+    ST_OBJECT_NOT_FOUND
+}
+
+/// `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER` (`0xa06f_0108`): CPU-RM only on GSP-RM
+/// (`kchannelCtrlCmdSetErrorNotifier_IMPL` -> `krcErrorSetNotifier_IMPL` in 580.178.04 & 620.73.04).
+/// Writes slot 0 (`ROBUST_CHANNEL_GR_EXCEPTION`, engine type, status `0xffff`) of the channel's
+/// error notifier, or of every channel in its explicit TSG when `each_in_tsg` is set; stops on
+/// the first channel without a valid error notifier with `NV_ERR_OBJECT_NOT_FOUND`.
+#[inline(never)]
+pub(crate) fn set_error_notifier(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    each_in_tsg: bool,
+) -> u32 {
+    let Some(c) = g.objs.live_chan(client, object) else {
+        return ST_OBJECT_NOT_FOUND;
+    };
+    let engine = chan_engine_nv2080(g, c).unwrap_or(1);
+    let rec = fw::error_notifier_record(ptimer(g), engine);
+    let ch = g.objs.chan[c];
+    if each_in_tsg && ch.tsg != 0 {
+        // Traverse live TSG members in membership insertion order (`alloc_seq`), matching stock
+        // `kfifoChannelListAppend` + `krcErrorSetNotifier_IMPL` (`pChanList->pHead -> pNext`).
+        let mut prev_seq = 0u64;
+        loop {
+            let mut next: Option<(u64, usize)> = None;
+            for i in 0..MAX_CHAN {
+                let member = g.objs.chan[i];
+                if member.handle != 0
+                    && !member.host_retired
+                    && member.client == ch.client
+                    && member.tsg == ch.tsg
+                    && member.alloc_seq > prev_seq
+                    && next.is_none_or(|(best_seq, _)| member.alloc_seq < best_seq)
+                {
+                    next = Some((member.alloc_seq, i));
+                }
+            }
+            let Some((seq, idx)) = next else {
+                break;
+            };
+            let st = write_error_notifier_slot0(g, g.objs.chan[idx], &rec);
+            if st != 0 {
+                return st;
+            }
+            prev_seq = seq;
+        }
+        0
+    } else {
+        write_error_notifier_slot0(g, ch, &rec)
+    }
+}
+
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
 /// (`kfifoGenerateWorkSubmitTokenHal_GA100`). As `kchannelNotifyWorkSubmitToken`, the token also goes into the
 /// channel's error notifier, `NvNotification` slot `token_notif_idx` (default 1 =
@@ -2466,19 +2609,7 @@ pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
 pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
     let c = g.objs.chan(client, object)?;
     let ch = g.objs.chan[c];
-    let engine_nv2080 = if let Some(t) = g.objs.chan_tsg(c) {
-        if g.objs.tsg[t].engine != 0 {
-            g.objs.tsg[t].engine
-        } else {
-            1
-        }
-    } else if ch.tsg != 0 {
-        return None;
-    } else if ch.engine != 0 {
-        ch.engine
-    } else {
-        1
-    };
+    let engine_nv2080 = chan_engine_nv2080(g, c)?;
     let policy = nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id());
     let token = g.engine_topology().work_submit_token(policy, engine_nv2080, ch.chid)?;
     let notif_off = u64::from(ch.notif_index.max(1)) * 16;
