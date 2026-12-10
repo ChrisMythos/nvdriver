@@ -4964,49 +4964,52 @@ fn s6_vram_lru_contended_unused_victims_progress_to_used_while_preserving_unused
     let a2 = VramChunk::new(0, 22, 0x1020_0000);
     let b = VramChunk::new(0, 23, 0x1040_0000);
 
+    // Register `b` at the SAME block address (0x2000_0000) as `a1` under owner 2 so excluding
+    // owner 1's block at 0x2000_0000 verifies both `owner` and `block_start` are compared.
     let sa1 = lru.register(a1, 1, 0x2000_0000, false).unwrap();
     let sa2 = lru.register(a2, 1, 0x2020_0000, false).unwrap();
-    let _sb = lru.register(b, 2, 0x3000_0000, false).unwrap();
+    let _sb = lru.register(b, 2, 0x2000_0000, false).unwrap();
     assert!(lru.mark_unused(sa1, a1.slab_id));
     assert!(lru.mark_unused(sa2, a2.slab_id));
     assert!(lru.check_invariants());
 
-    // Pass 1: faulting block excludes itself + every victim contended earlier in this pass.
-    // Even with two contended UNUSED victims A1 and A2, the pass reaches USED chunk B instead of cycling A1 <-> A2.
-    let mut skip = [(99u64, 0x9000_0000u64); 4];
-    let mut skip_len = 1usize;
-
-    let c1 = lru.pick_victim_excluding(0, &skip[..skip_len]).unwrap();
+    // Pass 1: O(1) pass-scoped skip tags let two contended UNUSED victims (A1, A2) progress cleanly to
+    // USED chunk B without cycling A1 <-> A2 and without demoting A1/A2 out of the UNUSED class.
+    let pass1 = lru.begin_eviction_pass();
+    let c1 = lru
+        .pick_victim_for_pass(0, Some((99, 0x9000_0000)), pass1)
+        .unwrap();
     assert_eq!(c1.chunk, a1);
     assert!(c1.was_unused);
-    assert!(lru.abort_eviction(c1.slot, a1.slab_id, c1.reservation, true));
-    skip[skip_len] = (c1.owner, c1.block_start);
-    skip_len += 1;
+    assert!(lru.abort_eviction_for_pass(c1.slot, a1.slab_id, c1.reservation, true, pass1));
 
-    let c2 = lru.pick_victim_excluding(0, &skip[..skip_len]).unwrap();
+    let c2 = lru
+        .pick_victim_for_pass(0, Some((99, 0x9000_0000)), pass1)
+        .unwrap();
     assert_eq!(c2.chunk, a2);
     assert!(c2.was_unused);
-    assert!(lru.abort_eviction(c2.slot, a2.slab_id, c2.reservation, true));
-    skip[skip_len] = (c2.owner, c2.block_start);
-    skip_len += 1;
+    assert!(lru.abort_eviction_for_pass(c2.slot, a2.slab_id, c2.reservation, true, pass1));
 
-    // Reaches USED chunk B!
-    let c3 = lru.pick_victim_excluding(0, &skip[..skip_len]).unwrap();
+    // Reaches USED chunk B (even while excluding owner 1's block at the same 0x2000_0000 address)!
+    let c3 = lru
+        .pick_victim_for_pass(0, Some((1, 0x2000_0000)), pass1)
+        .unwrap();
     assert_eq!(c3.chunk, b);
     assert!(!c3.was_unused);
-    assert!(lru.abort_eviction(c3.slot, b.slab_id, c3.reservation, false));
+    assert!(lru.abort_eviction_for_pass(c3.slot, b.slab_id, c3.reservation, false, 0));
     assert!(lru.check_invariants());
 
-    // Pass 2 (fresh pass with empty skip): A1 and A2 BOTH retained their UNUSED class and are picked ahead of B!
+    // Pass 2 (fresh pass): A1 and A2 BOTH retained their UNUSED class and are picked ahead of B in O(1)!
     assert_eq!(lru.entries[sa1 as usize].state, LRU_STATE_UNUSED);
     assert_eq!(lru.entries[sa2 as usize].state, LRU_STATE_UNUSED);
-    let next1 = lru.pick_victim_excluding(0, &[]).unwrap();
+    let pass2 = lru.begin_eviction_pass();
+    let next1 = lru.pick_victim_for_pass(0, None, pass2).unwrap();
     assert!(next1.was_unused);
     assert!(next1.chunk == a1 || next1.chunk == a2);
-    let next2 = lru.pick_victim_excluding(0, &[]).unwrap();
+    let next2 = lru.pick_victim_for_pass(0, None, pass2).unwrap();
     assert!(next2.was_unused);
     assert_ne!(next2.chunk, next1.chunk);
-    let next3 = lru.pick_victim_excluding(0, &[]).unwrap();
+    let next3 = lru.pick_victim_for_pass(0, None, pass2).unwrap();
     assert_eq!(next3.chunk, b);
     assert!(!next3.was_unused);
     assert!(lru.check_invariants());
