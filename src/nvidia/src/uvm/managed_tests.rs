@@ -5056,42 +5056,74 @@ fn s6_vram_lru_contended_unused_victims_progress_to_used_while_preserving_unused
 fn s6_vram_lru_pre_wrap_abort_restores_victim_without_poisoning_post_wrap_pass() {
     let mut lru: VramLru<4> = VramLru::new();
     let v = VramChunk::new(0, 31, 0x2000_0000);
+    let b = VramChunk::new(0, 32, 0x2020_0000);
     let sv = lru.register(v, 7, 0x4000_0000, false).unwrap();
+    let _sb = lru.register(b, 8, 0x5000_0000, false).unwrap();
     assert!(lru.mark_unused(sv, v.slab_id));
 
-    // Start pass u32::MAX in generation 0 and reserve the only eligible victim.
-    lru.hdr.set_next_evict_pass_for_test(u32::MAX - 1);
+    // Tag `v` with a nonzero pre-wrap skip_pass (`u32::MAX - 1`) via a contended abort first so the wrap below
+    // actually has a nonzero tag to sweep back to 0.
+    lru.hdr.set_next_evict_pass_for_test(u32::MAX - 2);
+    let pass_prev = lru.begin_eviction_pass();
+    assert_eq!(pass_prev.id, u32::MAX - 1);
+    assert_eq!(pass_prev.generation, 0);
+    let prev_cand = lru.pick_victim_for_pass(0, None, pass_prev).unwrap();
+    assert_eq!(prev_cand.chunk, v);
+    assert!(lru.abort_eviction_for_pass(
+        prev_cand.slot,
+        v.slab_id,
+        prev_cand.reservation,
+        false,
+        pass_prev,
+    ));
+    assert_eq!(lru.entries[sv as usize].skip_pass, u32::MAX - 1);
+
+    // Start pass u32::MAX in generation 0 and reserve `v` (eligible because skip_pass < u32::MAX; its nonzero
+    // pre-wrap skip_pass remains u32::MAX - 1 until the wrap sweeps it).
     let pass_pre = lru.begin_eviction_pass();
     assert_eq!(pass_pre.id, u32::MAX);
     assert_eq!(pass_pre.generation, 0);
+    assert!(lru.is_pass_current(pass_pre));
     let cand = lru.pick_victim_for_pass(0, None, pass_pre).unwrap();
     assert_eq!(cand.chunk, v);
     assert!(cand.was_unused);
 
-    // Another caller begins a pass that wraps 32-bit pass IDs into generation 1 (clearing tags while leaving
-    // pass_pre's reservation intact).
+    // Another caller begins a pass that wraps 32-bit pass IDs into generation 1, sweeping `v`'s nonzero pre-wrap
+    // skip_pass back to 0 while leaving pass_pre's reservation intact.
     let pass_post = lru.begin_eviction_pass();
     assert_eq!(pass_post.id, 1);
     assert_eq!(pass_post.generation, 1);
-    assert!(lru.pick_victim_for_pass(0, None, pass_post).is_none());
+    assert!(!lru.is_pass_current(pass_pre));
+    assert!(lru.is_pass_current(pass_post));
+    assert_eq!(
+        lru.entries[sv as usize].skip_pass, 0,
+        "wrap must sweep nonzero pre-wrap skip_pass back to 0"
+    );
 
-    // Pre-wrap caller aborts with its still-valid reservation: must restore victim to UNUSED WITHOUT writing
-    // stale u32::MAX into generation 1's skip_pass!
+    // Pre-wrap caller aborts `v` to head with its still-valid reservation: must restore `v` to UNUSED WITHOUT
+    // writing stale u32::MAX into generation 1's skip_pass!
     assert!(lru.abort_eviction_for_pass(cand.slot, v.slab_id, cand.reservation, false, pass_pre));
     assert_eq!(lru.entries[sv as usize].state, LRU_STATE_UNUSED);
     assert_eq!(lru.entries[sv as usize].skip_pass, 0);
     assert!(lru.check_invariants());
 
-    // Post-wrap pass 1 (and subsequent passes) immediately pick the restored victim.
+    // Stale pre-wrap pass MUST be rejected before scanning (even though `v` and `b` are evictable) so retry
+    // callers restart cleanly with a fresh pass instead of looping on an untagged contended victim.
+    assert!(lru.pick_victim_for_pass(0, None, pass_pre).is_none());
+
+    // Unscoped `pick_victim` (`EvictionPass::NONE`) still works cleanly, and post-wrap `pass_post` immediately
+    // selects the restored victim `v` ahead of `b`.
     let picked = lru.pick_victim_for_pass(0, None, pass_post).unwrap();
     assert_eq!(picked.chunk, v);
     assert!(picked.was_unused);
 
-    // A fabricated future pass ID in the current generation cannot write a poison skip tag either.
+    // A fabricated future pass ID in the current generation is rejected by both pick and abort-tagging.
     let future_pass = EvictionPass {
         id: 99,
         generation: pass_post.generation,
     };
+    assert!(!lru.is_pass_current(future_pass));
+    assert!(lru.pick_victim_for_pass(0, None, future_pass).is_none());
     assert!(lru.abort_eviction_for_pass(
         picked.slot,
         v.slab_id,

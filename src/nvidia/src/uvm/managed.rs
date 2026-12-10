@@ -2366,7 +2366,7 @@ pub enum PlanOutcome {
     /// GPU migration aborted because the block's VRAM data was lost on session stop (`r620_unpublish`).
     LostOnSessionStop,
     /// Operation was blocked or limited by retained backing because an unresolved CE fence (e.g. an unquiesced
-    /// prior session or invalid channel) or failed TLB flush still pins it:
+    /// prior session), an invalid `UvmCh` channel, or a failed TLB flush still pins it:
     /// - Full teardown: CPU backing may remain attached, and any quarantined VRAM chunk is detached from the block
     ///   without being returned to RM when an emitted [`PlanStep::QuarantineVramChunk`] step is executed.
     /// - Successor-session GPU migration, `SET_ACCESSED_BY` GPU mapping, and VRAM eviction: aborted without
@@ -3776,10 +3776,21 @@ impl VramLruHeader {
         }
     }
 
+    /// Returns `true` iff `pass` is a live non-zero pass token belonging to the current wrap epoch
+    /// (`pass.id != 0 && pass.generation == evict_pass_gen && pass.id <= next_evict_pass`).
+    pub const fn is_pass_current(&self, pass: EvictionPass) -> bool {
+        pass.id != 0 && pass.generation == self.evict_pass_gen && pass.id <= self.next_evict_pass
+    }
+
     /// Picks the coldest evictable chunk for `gpu_id` (checking `UNUSED` before `USED`), skipping `exclude` and
     /// any entry marked contended in the current wrap epoch at or after `pass.id` (`e.skip_pass >= pass.id` when
-    /// `pass.id != 0` and `pass.generation` matches the current epoch) in O(1) per candidate, unlinks it, and
-    /// transitions it to `InEviction` (`uvm_pmm_gpu.c:1417-1537`).
+    /// `pass.id != 0`) in O(1) per candidate, unlinks it, and transitions it to `InEviction`
+    /// (`uvm_pmm_gpu.c:1417-1537`).
+    ///
+    /// Non-zero pass tokens that are stale (from an earlier wrap epoch or pre-reset session) or out of range
+    /// (`!self.is_pass_current(pass)`) are rejected with `None` before scanning so retry callers restart cleanly
+    /// with a fresh [`Self::begin_eviction_pass`] instead of looping on untagged contended entries; pass
+    /// [`EvictionPass::NONE`] (`pass.id == 0`) for unscoped single-attempt picks.
     ///
     /// Guarantees a pass encountering multiple contended `UNUSED` victims progresses cleanly into `USED` chunks
     /// without allocating or scanning an exclusion list and while preserving `UNUSED` entries for later passes.
@@ -3797,9 +3808,13 @@ impl VramLruHeader {
         if self.invalid {
             return None;
         }
-        let check_skip = pass.id != 0
-            && pass.generation == self.evict_pass_gen
-            && pass.id <= self.next_evict_pass;
+        let check_skip = if pass.id == 0 {
+            false
+        } else if self.is_pass_current(pass) {
+            true
+        } else {
+            return None;
+        };
         for unused in [true, false] {
             let mut cur = if unused {
                 self.unused_head
@@ -3915,11 +3930,7 @@ impl VramLruHeader {
         let restore_unused = entries[idx].evicted_from_unused != 0;
         entries[idx].reservation = 0;
         entries[idx].evicted_from_unused = 0;
-        if pass.id != 0
-            && pass.generation == self.evict_pass_gen
-            && pass.id <= self.next_evict_pass
-            && pass.id > entries[idx].skip_pass
-        {
+        if self.is_pass_current(pass) && pass.id > entries[idx].skip_pass {
             entries[idx].skip_pass = pass.id;
         }
         self.in_eviction_count = self.in_eviction_count.saturating_sub(1);
@@ -4140,6 +4151,10 @@ impl<const CAP: usize> VramLru<CAP> {
 
     pub fn begin_eviction_pass(&mut self) -> EvictionPass {
         self.hdr.begin_eviction_pass(&mut self.entries)
+    }
+
+    pub const fn is_pass_current(&self, pass: EvictionPass) -> bool {
+        self.hdr.is_pass_current(pass)
     }
 
     pub fn pick_victim_for_pass(
