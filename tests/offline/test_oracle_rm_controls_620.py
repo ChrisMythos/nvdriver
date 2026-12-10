@@ -100,6 +100,7 @@ static const struct NVOC_EXPORTED_METHOD_DEF entries[] = {
             table = p / "control_table.rs"
             table.write_text(
                 "m(0x4b01b3, 0x20800110, 0x2010a, 0, 132, 1),\n"
+                "m(0x4b01b4, 0x20800110, 0x2010a, 0, 132, 1),\n"
                 "m(0x4b01b3, 0x2080270d, 0x2, 0, 20, 2),\n",
                 encoding="utf-8",
             )
@@ -161,6 +162,21 @@ static const struct NVOC_EXPORTED_METHOD_DEF entries[] = {
             self.assertEqual(len(errors), 3)
             self.assertTrue(any("r620_resized_control 0x20800110" in e for e in errors))
             self.assertTrue(any("SIZE_620_GPU_GET_NAME" in e for e in errors))
+            self.assertTrue(any("control_table.rs 0x2080270d" in e for e in errors))
+
+            # Conflicting duplicate rows in control_table.rs must fail even when one row matches.
+            m620[0x2080_0110]["size"] = 68
+            m580[0x2080_270D]["size"] = 12
+            table.write_text(
+                "m(0x4b01b3, 0x20800110, 0x2010a, 0, 132, 1),\n"
+                "m(0x4b01b4, 0x20800110, 0x2010a, 0, 140, 1),\n"
+                "m(0x4b01b3, 0x2080270d, 0x2, 0, 20, 2),\n"
+                "m(0x4b01b4, 0x2080270d, 0x2, 0, 24, 2),\n",
+                encoding="utf-8",
+            )
+            errors, _ = oracle.check_rust_pins(m580, m620, server, table, translate)
+            self.assertEqual(len(errors), 2)
+            self.assertTrue(any("control_table.rs 0x20800110" in e for e in errors))
             self.assertTrue(any("control_table.rs 0x2080270d" in e for e in errors))
 
     def test_parses_live_repo_rust_tables(self):

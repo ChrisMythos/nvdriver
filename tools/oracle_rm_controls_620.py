@@ -23,6 +23,11 @@ With `--check`, pins nvdriver's Rust tables against the compiled stock sizes:
 Usage:
     OPEN_GPU_ROOT_580=/path/to/ogkm-580 NV_RS_OGKM_620=/path/to/ogkm-620 \\
         python3 tools/oracle_rm_controls_620.py --check [--show-diffs] [--write-record PATH]
+
+Security note:
+    Both selected trees (whether passed via `--root580`/`--root620`, env vars, or defaults) are
+    used as active build inputs: their Makefile flags and headers are fed to `gcc` and the
+    compiled probe is inspected with `gdb`. Point this tool only at trusted local checkouts.
 """
 import argparse
 import hashlib
@@ -453,13 +458,13 @@ def check_rust_pins(
         known = KNOWN_CLOSED_VS_OPEN_580.get(cmd)
         if known is not None:
             closed_sz, open_sz, _reason = known
-            if closed_sz not in ct_sizes[cmd] or info["size"] != open_sz:
+            if ct_sizes[cmd] != {closed_sz} or info["size"] != open_sz:
                 errors.append(
                     f"control_table.rs 0x{cmd:08x} ({info['param_type']}): "
                     f"expected closed={closed_sz}/open={open_sz}, "
                     f"got rust={sorted(ct_sizes[cmd])}/stock580={info['size']}"
                 )
-        elif info["size"] not in ct_sizes[cmd]:
+        elif ct_sizes[cmd] != {info["size"]}:
             errors.append(
                 f"control_table.rs 0x{cmd:08x} ({info['param_type']}): "
                 f"rust={sorted(ct_sizes[cmd])} != stock580={info['size']}"
@@ -487,8 +492,16 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    ap.add_argument("--root580", default=default_root_580(), help="580.x open-gpu-kernel-modules tree")
-    ap.add_argument("--root620", default=default_root_620(), help="620.x open-gpu-kernel-modules tree")
+    ap.add_argument(
+        "--root580",
+        default=default_root_580(),
+        help="trusted local 580.x open-gpu-kernel-modules checkout (Makefile flags/headers compiled via gcc)",
+    )
+    ap.add_argument(
+        "--root620",
+        default=default_root_620(),
+        help="trusted local 620.x open-gpu-kernel-modules checkout (Makefile flags/headers compiled via gcc)",
+    )
     ap.add_argument("--check", action="store_true", help="pin nvdriver Rust control tables against stock")
     ap.add_argument("--skip-if-missing", action="store_true", help="exit 0 with a note when trees are absent")
     ap.add_argument("--show-diffs", action="store_true", help="print changed controls")
