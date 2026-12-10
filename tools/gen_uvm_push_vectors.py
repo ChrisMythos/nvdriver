@@ -21,8 +21,8 @@ The sha256 of every stock file used is recorded in the generated file, so --chec
 as when the vectors do.
 
 usage: gen_uvm_push_vectors.py [--check] [--tree OGKM_620]
-The tree defaults to `$NV_RS_OGKM_620`, else ../nvdriver-refs/ogkm-620.73.04 next to the repository. Without the
-tree, --check prints SKIP.
+Requires explicit `--tree` or `$NV_RS_OGKM_620` opt-in (never auto-discovers unrequested sibling trees).
+When neither is set, `--check` prints SKIP; when explicitly configured and missing, `--check` exits non-zero.
 """
 import argparse
 import hashlib
@@ -298,15 +298,18 @@ def generate(tree):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--check", action="store_true")
-    p.add_argument("--tree", type=Path,
-                   default=Path(os.environ.get("NV_RS_OGKM_620", ROOT.parent / "nvdriver-refs/ogkm-620.73.04")))
+    p.add_argument("--tree", type=Path, default=None)
     a = p.parse_args()
-    if not (a.tree / HAL_C).is_file():
+    env_tree = os.environ.get("NV_RS_OGKM_620")
+    tree = a.tree if a.tree is not None else (Path(env_tree) if env_tree else None)
+    if tree is None:
         if a.check:
-            print(f"SKIP: no open-gpu-kernel-modules 620 tree at {a.tree} (set NV_RS_OGKM_620 or --tree)")
+            print("SKIP: no open-gpu-kernel-modules 620 tree configured (set NV_RS_OGKM_620 or --tree)")
             return
-        sys.exit(f"no open-gpu-kernel-modules 620 tree at {a.tree} (set NV_RS_OGKM_620 or --tree)")
-    text = generate(a.tree)
+        sys.exit("no open-gpu-kernel-modules 620 tree configured (set NV_RS_OGKM_620 or --tree)")
+    if not (tree / HAL_C).is_file():
+        sys.exit(f"no open-gpu-kernel-modules 620 tree at {tree} (check NV_RS_OGKM_620 / --tree)")
+    text = generate(tree)
     if a.check:
         if not OUT.is_file() or OUT.read_text() != text:
             sys.exit(f"{OUT.relative_to(ROOT)} differs from the stock C oracle; rerun tools/gen_uvm_push_vectors.py")

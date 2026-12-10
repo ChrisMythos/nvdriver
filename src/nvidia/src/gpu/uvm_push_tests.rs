@@ -269,9 +269,12 @@ fn ring_and_payload_math_wraps_without_trapping() {
     assert_eq!(pending_gpfifo_entries(5, 10, 1024), 1019);
     assert_eq!(pending_gpfifo_entries(10, 5, 1024), 5);
     assert_eq!(pending_gpfifo_entries(0, u32::MAX, u32::MAX), 0);
-    // a full ring has no entry left; counts past the ring are refused, never wrapped into a large count
+    // a full ring has no entry left; counts past the ring or out-of-range cursors are refused, never wrapped
     assert_eq!(available_gpfifo_entries(1024, 0, 1023, 0), Some(0));
     assert_eq!(available_gpfifo_entries(1024, 1, 1023, 0), None);
+    assert_eq!(available_gpfifo_entries(32, u32::MAX, 1, 0), None);
+    assert_eq!(available_gpfifo_entries(32, 0, 32, 0), None);
+    assert_eq!(available_gpfifo_entries(32, 0, 0, 32), None);
     assert_eq!(available_gpfifo_entries(0, 0, 0, 0), None);
     // the completed value: unchanged, advanced, wrapped past 2^32 and past 2^64, a jump too large
     assert_eq!(tracking_completed(7, 7), Some(7));
@@ -310,6 +313,7 @@ fn refusals_leave_the_push_unchanged() {
         p.tlb_invalidate_va(vid(0x1000), 0, 0x1800, 0x1000, 0x1000, Membar::Sys),
         p.tlb_invalidate_va(vid(0x1000), 0, 0, 0x1000, 0x800, Membar::Sys),
         p.tlb_invalidate_va(vid(0x1000), 0, 0, 0x1000, 0, Membar::Sys),
+        p.tlb_invalidate_va(vid(0x1000), 0, 0x1000, 0x3000, 0x3000, Membar::Sys),
         p.cancel_faults_global(vid(0x1004)),
         p.cancel_faults_va(vid(0x1000), 0x1001, 0, CancelVaMode::All),
         p.cancel_faults_va(vid(0x1000), 0x1000, 0x80, CancelVaMode::All),

@@ -852,8 +852,8 @@ impl<S: Sink> Push<S> {
 
     /// `uvm_hal_ampere_host_tlb_invalidate_va` (uvm_ampere_host.c:270-372): MMU_TLB_INVALIDATE_TARGETED of the
     /// smallest power-of-two range that holds `[base, base + size)`, aligned down by the hardware; a range of 2^64
-    /// is a full invalidate ([`Self::tlb_invalidate_all`]). `page_size` a multiple of 4 KiB, `base` and `size`
-    /// multiples of it, `size` > 0.
+    /// is a full invalidate ([`Self::tlb_invalidate_all`]). `page_size` must be a power-of-two GPU MMU page size
+    /// (`>= 4 KiB`), `base` and `size` multiples of it, `size` > 0.
     pub fn tlb_invalidate_va(
         &mut self,
         pdb: Phys,
@@ -863,7 +863,8 @@ impl<S: Sink> Push<S> {
         page_size: u64,
         membar: Membar,
     ) -> Result<()> {
-        if !is_aligned(page_size, 1 << 12)
+        if !page_size.is_power_of_two()
+            || page_size < (1 << 12)
             || !is_aligned(base, page_size)
             || !is_aligned(size, page_size)
             || size == 0
@@ -1034,24 +1035,23 @@ pub const fn pending_gpfifo_entries(cpu_put: u32, gpu_get: u32, entries: u32) ->
 }
 
 /// `channel_get_available_gpfifo_entries` (uvm_channel.c:278-299): the entries a push may still claim, the sentinel
-/// entry, the ongoing pushes' and the pending ones taken off. `None` where stock's `available < num_gpfifo_entries`
-/// assertion would fail (the counts do not fit the ring).
+/// entry, the ongoing pushes' and the pending ones taken off. `None` when `entries == 0`, either ring cursor is out
+/// of range (`cpu_put >= entries || gpu_get >= entries`), or `ongoing + pending` exceeds the `entries - 1` usable
+/// slots (where stock's `available < num_gpfifo_entries` assertion would fail).
 pub const fn available_gpfifo_entries(
     entries: u32,
     ongoing: u32,
     cpu_put: u32,
     gpu_get: u32,
 ) -> Option<u32> {
-    let pending = pending_gpfifo_entries(cpu_put, gpu_get, entries);
-    let available = entries
-        .wrapping_sub(1)
-        .wrapping_sub(ongoing)
-        .wrapping_sub(pending);
-    if available < entries {
-        Some(available)
-    } else {
-        None
+    if entries == 0 || cpu_put >= entries || gpu_get >= entries {
+        return None;
     }
+    let pending = pending_gpfifo_entries(cpu_put, gpu_get, entries);
+    let Some(rem) = (entries - 1).checked_sub(ongoing) else {
+        return None;
+    };
+    rem.checked_sub(pending)
 }
 
 /// The payload of the next push's tracking-semaphore release: `++tracking_sem.queued_value`
