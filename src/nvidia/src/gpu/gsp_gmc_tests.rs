@@ -344,7 +344,8 @@ fn gmcapi_events_and_drains_match_every_profile() {
 fn gmcapi_620_commands_dispatch_and_codecs() {
     use crate::gpu::gsp_rpc::gmcapi_cmd;
 
-    // 615.71.09 does not have the 4 new 620 commands.
+    // 615.71.09 does not have the 4 new 620 commands, and its gpuSendGmcRpc_KERNEL does NOT
+    // reject max_response_size above max_payload (0xffc0).
     crate::profile::set_thread_override(Some(Some(&crate::profile::v615_71_09::PROFILE)));
     for cmd in [
         gmcapi_cmd::SCHED_RC_DONE,
@@ -357,6 +358,13 @@ fn gmcapi_620_commands_dispatch_and_codecs() {
             Err(gmc::err_invalid_command_id())
         );
     }
+    let max_pay_615 = gmc::max_rpc_size() - GMCAPI_HEADER_BYTES as u32;
+    let mut buf_615 = std::vec![0u8; 0x100];
+    assert_eq!(
+        stage_gmc_request(&mut buf_615, gmcapi_cmd::GSP_INIT, 1, 64, max_pay_615 + 1),
+        Ok(64 + GMCAPI_HEADER_BYTES as u32)
+    );
+    assert!(check_gmc_request(gmcapi_cmd::GSP_INIT, 64, max_pay_615 + 1).is_ok());
 
     // 620.85.02 and 621.73.03 include all 4 GMCAPI_PHYSICAL commands with exact sizes.
     for profile in [
@@ -448,9 +456,21 @@ fn gmcapi_620_commands_dispatch_and_codecs() {
         image_index: 1,
         page_addresses: &pages,
     };
-    let mut kv_buf = std::vec![0u8; 256];
+    // 4 imm32 items (4 * 8 B) + 1 array64 of 3 addresses (8 B hdr + 3 * 8 B) = 64 bytes exact.
+    // Must return 64 (words written * 8), never buffer capacity, even with non-zero trailing bytes.
+    let mut exact_buf = [0xaau8; 64];
+    assert_eq!(
+        encode_gr_copy_golden_ctx_image(&copy_req, &mut exact_buf),
+        Some(64)
+    );
+    assert_eq!(
+        encode_gr_copy_golden_ctx_image(&copy_req, &mut exact_buf[..63]),
+        None
+    );
+    let mut kv_buf = std::vec![0xaau8; 256];
     let bytes = encode_gr_copy_golden_ctx_image(&copy_req, &mut kv_buf).unwrap();
-    assert!(bytes > 0 && bytes.is_multiple_of(8));
+    assert_eq!(bytes, 64);
+    assert_eq!(&kv_buf[..64], &exact_buf[..]);
     let mut seen_aperture = 0u32;
     let mut seen_page_size = 0u32;
     let mut seen_image_index = 0u32;

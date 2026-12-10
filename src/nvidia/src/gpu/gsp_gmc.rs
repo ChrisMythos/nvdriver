@@ -1631,11 +1631,19 @@ pub mod gmc {
     }
 }
 
+/// Whether the active profile's `gpuSendGmcRpc_KERNEL` uses the 620+ `GMCAPI_CONTEXT` shape,
+/// which rejects `max_response_size` above `max_rpc_size - sizeof(GMCAPI_HEADER)` before staging.
+/// 615.71.09 takes the caller's buffers directly and does not reject oversized `max_response_size`.
+fn gmc_enforces_max_response_limit() -> bool {
+    crate::profile::current().major() >= 620
+}
+
 /// `gpuSendGmcRpc_KERNEL` up to `kgspSendRpc`: writes the `GMCAPI_HEADER` (command, request size, `sequence`
 /// from the RPC sequence counter, `max_response_size`, reserved words zero) at the start of `payload` (the queue
 /// element's `noEncryption.payload`). The request data must already be at `payload[GMCAPI_HEADER_BYTES..]`.
-/// Matches 620+ `gpuSendGmcRpc_KERNEL` (`gpu.c:8055-8057`), rejecting both `request_size` and
-/// `max_response_size` above `max_rpc_size - sizeof(GMCAPI_HEADER)` with `NV_ERR_GMCAPI_REQUEST_SIZE_TOO_LARGE`.
+/// On 620+ profiles (`gpu.c:8055-8057`), rejects both `request_size` and `max_response_size` above
+/// `max_rpc_size - sizeof(GMCAPI_HEADER)` with `NV_ERR_GMCAPI_REQUEST_SIZE_TOO_LARGE`; on 615.71.09,
+/// only `request_size` is checked against the single-element payload limit.
 /// Returns the NVDM payload size to send (`size + sizeof(GMCAPI_HEADER)`) or an `NV_STATUS`.
 pub fn stage_gmc_request(
     payload: &mut [u8],
@@ -1646,7 +1654,9 @@ pub fn stage_gmc_request(
 ) -> core::result::Result<u32, u32> {
     use crate::gpu::gsp_rpc::{GmcApiHeader, GMCAPI_HEADER_BYTES};
     let max_payload = gmc::max_rpc_size().saturating_sub(GMCAPI_HEADER_BYTES as u32);
-    if request_size > max_payload || max_response_size > max_payload {
+    if request_size > max_payload
+        || (gmc_enforces_max_response_limit() && max_response_size > max_payload)
+    {
         return Err(gmc::err_request_size_too_large());
     }
     GmcApiHeader::request(
@@ -2047,7 +2057,9 @@ pub fn check_gmc_request(
     }
     if !e.kernel {
         let max_payload = gmc::max_rpc_size().saturating_sub(GMCAPI_HEADER_BYTES as u32);
-        if request_size > max_payload || max_response_size > max_payload {
+        if request_size > max_payload
+            || (gmc_enforces_max_response_limit() && max_response_size > max_payload)
+        {
             return Err(gmc::err_request_size_too_large());
         }
     }
@@ -2069,7 +2081,7 @@ impl SchedRcParams {
         if out.len() < Self::BYTES {
             return None;
         }
-        out[0..4].copy_from_slice(&self.runlist_id.to_le_bytes());
+        crate::le::idx::put_u32(out, 0, self.runlist_id);
         Some(Self::BYTES)
     }
 
@@ -2078,7 +2090,7 @@ impl SchedRcParams {
             return None;
         }
         Some(Self {
-            runlist_id: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            runlist_id: crate::le::idx::u32(bytes, 0),
         })
     }
 }
@@ -2101,12 +2113,12 @@ impl GrGoldenCtxImageInfo {
         if out.len() < Self::BYTES {
             return None;
         }
-        out[0..4].copy_from_slice(&self.image_size.to_le_bytes());
-        out[4..8].copy_from_slice(&self.page_size.to_le_bytes());
-        out[8..12].copy_from_slice(&self.flags.to_le_bytes());
-        out[12..16].copy_from_slice(&self.image_count.to_le_bytes());
-        out[16..20].copy_from_slice(&self.reserved[0].to_le_bytes());
-        out[20..24].copy_from_slice(&self.reserved[1].to_le_bytes());
+        crate::le::idx::put_u32(out, 0, self.image_size);
+        crate::le::idx::put_u32(out, 4, self.page_size);
+        crate::le::idx::put_u32(out, 8, self.flags);
+        crate::le::idx::put_u32(out, 12, self.image_count);
+        crate::le::idx::put_u32(out, 16, self.reserved[0]);
+        crate::le::idx::put_u32(out, 20, self.reserved[1]);
         Some(Self::BYTES)
     }
 
@@ -2114,14 +2126,15 @@ impl GrGoldenCtxImageInfo {
         if bytes.len() < Self::BYTES {
             return None;
         }
-        let r32 =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
         Some(Self {
-            image_size: r32(0),
-            page_size: r32(4),
-            flags: r32(8),
-            image_count: r32(12),
-            reserved: [r32(16), r32(20)],
+            image_size: crate::le::idx::u32(bytes, 0),
+            page_size: crate::le::idx::u32(bytes, 4),
+            flags: crate::le::idx::u32(bytes, 8),
+            image_count: crate::le::idx::u32(bytes, 12),
+            reserved: [
+                crate::le::idx::u32(bytes, 16),
+                crate::le::idx::u32(bytes, 20),
+            ],
         })
     }
 }
@@ -2169,7 +2182,7 @@ pub fn encode_gr_copy_golden_ctx_image(
     if !enc.fits() {
         return None;
     }
-    usize::try_from(enc.limit().checked_mul(8)?).ok()
+    usize::try_from(enc.index().checked_mul(8)?).ok()
 }
 
 #[cfg(test)]
