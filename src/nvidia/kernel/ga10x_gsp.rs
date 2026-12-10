@@ -2239,7 +2239,7 @@ impl fw::LargeRpcIo for GmcLargeRpcIo<'_> {
         seq: u32,
     ) -> core::result::Result<(), i32> {
         self.gsp
-            .push_gmc_record(function, payload, seq, self.max)
+            .push_gmc_record(function, payload, seq, self.max, Some(self.end))
             .map_err(|(e, published)| {
                 if published {
                     self.published_on_err = true;
@@ -2630,6 +2630,7 @@ impl Ga10xGsp {
         payload: &[u8],
         seq: u32,
         max: usize,
+        deadline: Option<u64>,
     ) -> Result<(), (i32, bool)> {
         use nv_rs_core::gpu::gsp_rpc::{func, RpcHeader, NVDM_TYPE_RM_RPC, RPC_HEADER_BYTES};
         if payload.len() + RPC_HEADER_BYTES > max {
@@ -2649,17 +2650,21 @@ impl Ga10xGsp {
             payload,
         );
         // the write pointer moves only after a successful BAR0 head write in msgqTxSubmitBuffers:
-        // no room before it (ETIMEDOUT), a record too long (E2BIG), a failed queue copy (EFAULT),
-        // or a refused head write before writel (ENODEV) published nothing; any other failure is
-        // counted as published (ambiguous)
-        self.send_gmc(NVDM_TYPE_RM_RPC, (RPC_HEADER_BYTES + payload.len()) as u32)
-            .map_err(|e| {
-                let published = e != ETIMEDOUT && e != E2BIG && e != EFAULT && e != ENODEV;
-                if published {
-                    self.mark_stale(function, seq);
-                }
-                (e, published)
-            })
+        // no room or expired deadline before it (ETIMEDOUT), a record too long (E2BIG), a failed
+        // queue copy (EFAULT), or a refused head write before writel (ENODEV) published nothing;
+        // any other failure is counted as published (ambiguous)
+        self.send_gmc_until(
+            NVDM_TYPE_RM_RPC,
+            (RPC_HEADER_BYTES + payload.len()) as u32,
+            deadline,
+        )
+        .map_err(|e| {
+            let published = e != ETIMEDOUT && e != E2BIG && e != EFAULT && e != ENODEV;
+            if published {
+                self.mark_stale(function, seq);
+            }
+            (e, published)
+        })
     }
 
     /// Waits for one RM RPC reply record `(function, seq)` over the MCTP/NVDM status queue
@@ -2781,7 +2786,7 @@ impl Ga10xGsp {
         }
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
-        self.push_gmc_record(function, &buf[..tx_len], seq, max)?;
+        self.push_gmc_record(function, &buf[..tx_len], seq, max, None)?;
         let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
         self.wait_gmc_record(function, seq, buf, max, end)
             .map_err(|e| (e, true))
@@ -4346,19 +4351,73 @@ impl Ga10xGsp {
     /// reference waits up to 1 s per element; here the whole record gets 1 s per element.
     #[inline(never)]
     fn send_gmc(&mut self, nvdm_type: u8, size: u32) -> Result<(), i32> {
+        self.send_gmc_until(nvdm_type, size, None)
+    }
+
+    /// [`Self::send_gmc`] capped by an optional shared `deadline` (nanoseconds): refuses to wait
+    /// or publish the command-head write past `deadline`, returning `ETIMEDOUT` before publishing.
+    #[inline(never)]
+    fn send_gmc_until(
+        &mut self,
+        nvdm_type: u8,
+        size: u32,
+        deadline: Option<u64>,
+    ) -> Result<(), i32> {
+        struct DeadlineRegs<'a> {
+            inner: PciRegIo<'a>,
+            deadline: Option<u64>,
+            expired: bool,
+        }
+        impl msgq_gmc::Regs for DeadlineRegs<'_> {
+            fn read(&mut self, reg: u32) -> u32 {
+                msgq_gmc::Regs::read(&mut self.inner, reg)
+            }
+            fn write(&mut self, reg: u32, value: u32) {
+                msgq_gmc::Regs::write(&mut self.inner, reg, value);
+            }
+            fn try_write(&mut self, reg: u32, value: u32) -> bool {
+                if self.deadline.is_some_and(|d| now_ns() > d) {
+                    self.expired = true;
+                    return false;
+                }
+                msgq_gmc::Regs::try_write(&mut self.inner, reg, value)
+            }
+        }
+        if deadline.is_some_and(|d| now_ns() > d) {
+            self.error(
+                b"gmc: command queue: rpc deadline expired before send (nvdm type, bytes)\0",
+                u64::from(nvdm_type),
+                u64::from(size),
+                0,
+                0,
+            );
+            return Err(ETIMEDOUT);
+        }
         let (cmd, stat) = Self::stat_queue_offset_gmc();
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let elements = msgq_gmc::bytes_to_elements(msgq_gmc::ELEMENT_HDR_BYTES.saturating_add(size));
-        let end = now_ns() + u64::from(elements.max(1)) * 1_000_000_000;
+        let default_end = now_ns() + u64::from(elements.max(1)) * 1_000_000_000;
+        let end = match deadline {
+            Some(d) => default_end.min(d),
+            None => default_end,
+        };
         let mut mem = ShmMem {
             dma: &mut self.dma,
             shm: self.shm,
             cmd,
             stat,
         };
+        let mut regs = DeadlineRegs {
+            inner: PciRegIo(
+                self.pci,
+                self.tearing_down.then_some(&self.teardown_write_failed),
+            ),
+            deadline,
+            expired: false,
+        };
         let r = msgq_gmc::send_command(
             &mut self.mq,
-            &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)),
+            &mut regs,
             &mut mem,
             elem,
             nvdm_type,
@@ -4373,6 +4432,16 @@ impl Ga10xGsp {
             },
         );
         if let Err(e) = r {
+            if e == msgq_gmc::QueueError::RegWrite && regs.expired {
+                self.error(
+                    b"gmc: command queue: rpc deadline expired before publish (nvdm type, bytes)\0",
+                    u64::from(nvdm_type),
+                    u64::from(size),
+                    0,
+                    0,
+                );
+                return Err(ETIMEDOUT);
+            }
             if e == msgq_gmc::QueueError::Memory {
                 self.error(
                     b"gmc: command queue: shared memory write failed (nvdm type, bytes)\0",
