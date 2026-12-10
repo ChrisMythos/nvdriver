@@ -3093,7 +3093,7 @@ pub fn plan_block_teardown_into(
             if let Some(chunk) = state.vram_chunk {
                 plan.push(PlanStep::QuarantineVramChunk { chunk });
             }
-            if state.has_cpu_chunk {
+            if state.has_cpu_chunk || state.vram_chunk.is_some() {
                 plan.set_outcome(PlanOutcome::BackingRetained);
             } else if plan.is_empty() {
                 plan.init_in_place(PlanOutcome::NoOp);
@@ -3117,35 +3117,39 @@ pub fn plan_block_teardown_into(
     let unresolved_foreign_fence = state.unquiesced_session_fence || foreign_session_fence;
     let ce_done = !has_fence
         || (same_session && ce_payload_reached(ctx.uvm_ch_progress, state.last_ce_payload));
-    if same_session && ctx.uvm_ch_valid && !ce_done {
+    // Free CPU chunks only when CE is guaranteed not to be DMA-ing into them (I4):
+    // never wait on or trust a different GSP session's semaphore progress for an unquiesced fence.
+    let can_free_cpu = !unresolved_foreign_fence && (ce_done || (same_session && ctx.uvm_ch_valid));
+    // Release VRAM only when UvmCh is healthy AND no unresolved foreign-session fence remains (I4);
+    // otherwise quarantine forever so the chunk is never returned to RM while DMA may still target it.
+    let can_release_vram =
+        state.vram_chunk.is_some() && ctx.uvm_ch_valid && !unresolved_foreign_fence;
+    let wait_enables_release = (state.has_cpu_chunk && can_free_cpu) || can_release_vram;
+    if same_session && ctx.uvm_ch_valid && !ce_done && wait_enables_release {
         plan.push(PlanStep::WaitUvmChTracker {
             target_payload: state.last_ce_payload,
         });
     }
 
-    // Free CPU chunks only when CE is guaranteed not to be DMA-ing into them (I4):
-    // never wait on or trust a different GSP session's semaphore progress for an unquiesced fence.
-    let can_free_cpu = !unresolved_foreign_fence && (ce_done || (same_session && ctx.uvm_ch_valid));
-    let mut cpu_retained = false;
+    let mut backing_retained = false;
     if state.has_cpu_chunk {
         if can_free_cpu {
             plan.push(PlanStep::FreeCpuChunks);
         } else {
-            cpu_retained = true;
+            backing_retained = true;
         }
     }
 
-    // Release VRAM only when UvmCh is healthy AND no unresolved foreign-session fence remains (I4);
-    // otherwise quarantine forever so the chunk is never returned to RM while DMA may still target it.
     if let Some(chunk) = state.vram_chunk {
-        if ctx.uvm_ch_valid && !unresolved_foreign_fence {
+        if can_release_vram {
             plan.push(PlanStep::ReleaseVramChunk { chunk });
         } else {
             plan.push(PlanStep::QuarantineVramChunk { chunk });
+            backing_retained = true;
         }
     }
 
-    if cpu_retained {
+    if backing_retained {
         plan.set_outcome(PlanOutcome::BackingRetained);
     } else if plan.is_empty() {
         plan.init_in_place(PlanOutcome::NoOp);
@@ -3707,14 +3711,19 @@ impl VramLruHeader {
         true
     }
 
-    /// Picks the coldest evictable chunk for `gpu_id` (checking `UNUSED` before `USED`, skipping `exclude`), unlinks
-    /// it, and transitions it to `InEviction` (stock `pick_root_chunk_to_evict` + `chunk_start_eviction`,
-    /// `uvm_pmm_gpu.c:1417-1537`). Returns `None` if `self.invalid` or no evictable entry matches.
-    pub fn pick_victim(
+    /// Picks the coldest evictable chunk for `gpu_id` (checking `UNUSED` before `USED`), skipping every
+    /// `(owner, block_start)` listed in `exclude` (e.g. the faulting block plus all victims contended earlier in
+    /// the same eviction pass), unlinks it, and transitions it to `InEviction` (stock `pick_root_chunk_to_evict`
+    /// + `chunk_start_eviction`, `uvm_pmm_gpu.c:1417-1537`).
+    ///
+    /// Tracking all contended victims in `exclude` guarantees a pass with multiple contended `UNUSED` victims
+    /// progresses cleanly into `USED` chunks without demoting contended `UNUSED` victims out of the `UNUSED` class
+    /// for subsequent passes. Returns `None` if `self.invalid` or no eligible entry remains.
+    pub fn pick_victim_excluding(
         &mut self,
         entries: &mut [VramLruEntry],
         gpu_id: u32,
-        exclude: Option<(u64, u64)>,
+        exclude: &[(u64, u64)],
     ) -> Option<VramLruCandidate> {
         if self.invalid {
             return None;
@@ -3728,7 +3737,16 @@ impl VramLruHeader {
             while cur != VRAM_LRU_NONE && (cur as usize) < entries.len() {
                 let e = entries[cur as usize];
                 let next = e.next;
-                if e.chunk.gpu_id == gpu_id && exclude != Some((e.owner, e.block_start)) {
+                let mut skipped = false;
+                let mut i = 0usize;
+                while i < exclude.len() {
+                    if exclude[i].0 == e.owner && exclude[i].1 == e.block_start {
+                        skipped = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if e.chunk.gpu_id == gpu_id && !skipped {
                     self.list_unlink(entries, cur, unused);
                     let mut reservation = self.next_reservation.wrapping_add(1);
                     if reservation == 0 {
@@ -3752,6 +3770,19 @@ impl VramLruHeader {
             }
         }
         None
+    }
+
+    /// Convenience wrapper over [`Self::pick_victim_excluding`] for callers excluding at most one block.
+    pub fn pick_victim(
+        &mut self,
+        entries: &mut [VramLruEntry],
+        gpu_id: u32,
+        exclude: Option<(u64, u64)>,
+    ) -> Option<VramLruCandidate> {
+        match exclude {
+            Some(ex) => self.pick_victim_excluding(entries, gpu_id, &[ex]),
+            None => self.pick_victim_excluding(entries, gpu_id, &[]),
+        }
     }
 
     /// Completes a successful eviction after the victim block has detached its `vram_chunk`: validates `(slot,
@@ -4010,6 +4041,15 @@ impl<const CAP: usize> VramLru<CAP> {
     pub fn mark_unused(&mut self, slot: u32, expected_slab_id: u32) -> bool {
         self.hdr
             .mark_unused(&mut self.entries, slot, expected_slab_id)
+    }
+
+    pub fn pick_victim_excluding(
+        &mut self,
+        gpu_id: u32,
+        exclude: &[(u64, u64)],
+    ) -> Option<VramLruCandidate> {
+        self.hdr
+            .pick_victim_excluding(&mut self.entries, gpu_id, exclude)
     }
 
     pub fn pick_victim(

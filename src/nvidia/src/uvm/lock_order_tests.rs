@@ -644,6 +644,11 @@ fn s6_eviction_and_thrashing_paths_are_deadlock_free() {
                     block_depth += 1;
                     block_acqs.push((idx, *s));
                 }
+                Step::TryTakeContended(Lock::Block) => {
+                    panic!(
+                        "{prefix}: unexpected TryTakeContended(Block) in successful eviction trace at step {idx}"
+                    );
+                }
                 Step::Drop(Lock::Block) => {
                     assert_eq!(
                         block_depth, 1,
@@ -813,6 +818,55 @@ fn s6_eviction_and_thrashing_paths_are_deadlock_free() {
                 0,
                 "{prefix}: contended abort VramPool hold must run with no Block held (step {})",
                 contended + 1 + abort_take + step_idx
+            );
+        }
+        // Fallback steps (Pt, CpuDma, Push) MUST run strictly AFTER the faulting Block is reacquired
+        // and BEFORE its matching Drop(Block) (allowing a trailing servicer Push after Drop(Block)).
+        assert!(
+            !abort_window.iter().any(|s| matches!(
+                s,
+                Step::Take(Lock::Pt)
+                    | Step::Drop(Lock::Pt)
+                    | Step::Take(Lock::CpuDma)
+                    | Step::Drop(Lock::CpuDma)
+                    | Step::Push
+            )),
+            "{prefix}: fallback Pt/CpuDma/Push must not occur before faulting Block reacquisition"
+        );
+        let reacquire_drop = p.steps[reacquire + 1..]
+            .iter()
+            .position(|s| *s == Step::Drop(Lock::Block))
+            .map(|o| reacquire + 1 + o)
+            .expect("matching Drop(Block) after faulting Block reacquire");
+        let fallback_window = &p.steps[reacquire + 1..reacquire_drop];
+        let fb_pt_take = fallback_window
+            .iter()
+            .position(|s| *s == Step::Take(Lock::Pt))
+            .expect("fallback Take(Pt) inside reacquired Block hold");
+        let fb_pt_drop = fallback_window
+            .iter()
+            .position(|s| *s == Step::Drop(Lock::Pt))
+            .expect("fallback Drop(Pt) inside reacquired Block hold");
+        let fb_push = fallback_window
+            .iter()
+            .position(|s| *s == Step::Push)
+            .expect("fallback Push inside reacquired Block hold");
+        assert!(
+            fb_pt_take < fb_pt_drop && fb_pt_drop < fb_push,
+            "{prefix}: fallback Pt/Push out of order inside reacquired Block hold"
+        );
+        if expect_servicer {
+            let fb_dma_take = fallback_window
+                .iter()
+                .position(|s| *s == Step::Take(Lock::CpuDma))
+                .expect("contended servicer fallback Take(CpuDma) inside reacquired Block hold");
+            let fb_dma_drop = fallback_window
+                .iter()
+                .position(|s| *s == Step::Drop(Lock::CpuDma))
+                .expect("contended servicer fallback Drop(CpuDma) inside reacquired Block hold");
+            assert!(
+                fb_pt_take < fb_dma_take && fb_dma_take < fb_dma_drop && fb_dma_drop < fb_pt_drop,
+                "{prefix}: contended servicer CpuDma must nest inside fallback Pt under reacquired Block"
             );
         }
     }

@@ -4714,15 +4714,56 @@ fn s5_ce_payload_is_scoped_to_gsp_session_across_session_stop() {
     assert!(!p_foreign_vram.steps().contains(&PlanStep::FreeCpuChunks));
 
     // 4b. Even if a successor-session CE payload (5, session 2) is committed on top of an unquiesced session-1
-    //     fence, unquiesced_session_fence remains sticky so teardown STILL protects CPU backing and quarantines VRAM!
+    //     fence, unquiesced_session_fence remains sticky so teardown STILL protects CPU backing, quarantines VRAM,
+    //     and skips useless WaitUvmChTracker(5) (even when session 2 progress < 5) since no release can proceed.
     let mut successor_ce = unquiesced.clone();
     successor_ce.apply_vram_chunk(chunk2);
     successor_ce.apply_residency_gpu(&live, 5, 2);
     assert!(successor_ce.unquiesced_session_fence);
-    let p_succ = plan_block_teardown(
+    for progress in [0u64, 100] {
+        let p_succ = plan_block_teardown(
+            &live,
+            &PageMask::empty(),
+            &successor_ce,
+            &TeardownContext {
+                uvm_ch_valid: true,
+                uvm_ch_session: 2,
+                uvm_ch_progress: progress,
+                flush: Some(FlushOutcome::Done),
+            },
+            &mut masks,
+        );
+        assert_eq!(p_succ.outcome(), PlanOutcome::BackingRetained);
+        assert!(
+            !p_succ
+                .steps()
+                .iter()
+                .any(|s| matches!(s, PlanStep::WaitUvmChTracker { .. })),
+            "must not emit useless tracker wait when unquiesced prior fence already blocks all releases (progress={progress})"
+        );
+        assert!(!p_succ.steps().contains(&PlanStep::FreeCpuChunks));
+        assert!(!p_succ
+            .steps()
+            .contains(&PlanStep::ReleaseVramChunk { chunk: chunk2 }));
+        assert!(p_succ
+            .steps()
+            .contains(&PlanStep::QuarantineVramChunk { chunk: chunk2 }));
+    }
+
+    // 4c. Starting with a clear retention flag and a recorded session-1 payload, overwriting from session 2 via
+    //     EITHER apply_residency_gpu OR apply_residency_cpu MUST flip unquiesced_session_fence to true and retain
+    //     backing on teardown!
+    let mut overwrite_gpu = BlockResidency::empty();
+    overwrite_gpu.has_cpu_chunk = true;
+    overwrite_gpu.apply_vram_chunk(chunk2);
+    overwrite_gpu.apply_residency_gpu(&live, 100, 1);
+    assert!(!overwrite_gpu.unquiesced_session_fence);
+    overwrite_gpu.apply_residency_gpu(&live, 5, 2);
+    assert!(overwrite_gpu.unquiesced_session_fence);
+    let p_ov_gpu = plan_block_teardown(
         &live,
         &PageMask::empty(),
-        &successor_ce,
+        &overwrite_gpu,
         &TeardownContext {
             uvm_ch_valid: true,
             uvm_ch_session: 2,
@@ -4731,14 +4772,73 @@ fn s5_ce_payload_is_scoped_to_gsp_session_across_session_stop() {
         },
         &mut masks,
     );
-    assert_eq!(p_succ.outcome(), PlanOutcome::BackingRetained);
-    assert!(!p_succ.steps().contains(&PlanStep::FreeCpuChunks));
-    assert!(!p_succ
-        .steps()
-        .contains(&PlanStep::ReleaseVramChunk { chunk: chunk2 }));
-    assert!(p_succ
+    assert_eq!(p_ov_gpu.outcome(), PlanOutcome::BackingRetained);
+    assert!(!p_ov_gpu.steps().contains(&PlanStep::FreeCpuChunks));
+    assert!(p_ov_gpu
         .steps()
         .contains(&PlanStep::QuarantineVramChunk { chunk: chunk2 }));
+
+    let mut overwrite_cpu = BlockResidency::empty();
+    overwrite_cpu.has_cpu_chunk = true;
+    overwrite_cpu.apply_residency_cpu(&live, Some(100), 1);
+    assert!(!overwrite_cpu.unquiesced_session_fence);
+    overwrite_cpu.apply_residency_cpu(&live, Some(6), 2);
+    assert!(overwrite_cpu.unquiesced_session_fence);
+    let p_ov_cpu = plan_block_teardown(
+        &live,
+        &PageMask::empty(),
+        &overwrite_cpu,
+        &TeardownContext {
+            uvm_ch_valid: true,
+            uvm_ch_session: 2,
+            uvm_ch_progress: 100,
+            flush: Some(FlushOutcome::Done),
+        },
+        &mut masks,
+    );
+    assert_eq!(p_ov_cpu.outcome(), PlanOutcome::BackingRetained);
+    assert!(!p_ov_cpu.steps().contains(&PlanStep::FreeCpuChunks));
+
+    // 4d. VRAM-only teardown (has_cpu_chunk == false) that can only quarantine VRAM (foreign fence OR failed flush)
+    //     MUST also report PlanOutcome::BackingRetained alongside QuarantineVramChunk.
+    let mut vram_only = BlockResidency::empty();
+    vram_only.vram_chunk = Some(chunk2);
+    vram_only.last_ce_payload = 100;
+    vram_only.last_ce_session = 1;
+    let p_vram_foreign = plan_block_teardown(
+        &live,
+        &PageMask::empty(),
+        &vram_only,
+        &TeardownContext {
+            uvm_ch_valid: true,
+            uvm_ch_session: 2,
+            uvm_ch_progress: 200,
+            flush: Some(FlushOutcome::Done),
+        },
+        &mut masks,
+    );
+    assert_eq!(p_vram_foreign.outcome(), PlanOutcome::BackingRetained);
+    assert_eq!(
+        p_vram_foreign.steps(),
+        &[PlanStep::QuarantineVramChunk { chunk: chunk2 }]
+    );
+    let p_vram_failed_flush = plan_block_teardown(
+        &live,
+        &PageMask::empty(),
+        &vram_only,
+        &TeardownContext {
+            uvm_ch_valid: true,
+            uvm_ch_session: 1,
+            uvm_ch_progress: 200,
+            flush: Some(FlushOutcome::Failed),
+        },
+        &mut masks,
+    );
+    assert_eq!(p_vram_failed_flush.outcome(), PlanOutcome::BackingRetained);
+    assert_eq!(
+        p_vram_failed_flush.steps(),
+        &[PlanStep::QuarantineVramChunk { chunk: chunk2 }]
+    );
 
     // 5. Same-session invalid channel with CPU chunk and unreached CE payload -> BackingRetained (not NoOp).
     let mut inv_cpu_only = BlockResidency::empty();
@@ -4854,6 +4954,61 @@ fn s6_vram_lru_abort_restores_unused_victim_to_unused_list_with_position() {
     let pick_c = lru.pick_victim(0, None).unwrap();
     assert_eq!(pick_c.chunk, c3);
     assert!(!pick_c.was_unused);
+    assert!(lru.check_invariants());
+}
+
+#[test]
+fn s6_vram_lru_contended_unused_victims_progress_to_used_while_preserving_unused_class() {
+    let mut lru: VramLru<8> = VramLru::new();
+    let a1 = VramChunk::new(0, 21, 0x1000_0000);
+    let a2 = VramChunk::new(0, 22, 0x1020_0000);
+    let b = VramChunk::new(0, 23, 0x1040_0000);
+
+    let sa1 = lru.register(a1, 1, 0x2000_0000, false).unwrap();
+    let sa2 = lru.register(a2, 1, 0x2020_0000, false).unwrap();
+    let _sb = lru.register(b, 2, 0x3000_0000, false).unwrap();
+    assert!(lru.mark_unused(sa1, a1.slab_id));
+    assert!(lru.mark_unused(sa2, a2.slab_id));
+    assert!(lru.check_invariants());
+
+    // Pass 1: faulting block excludes itself + every victim contended earlier in this pass.
+    // Even with two contended UNUSED victims A1 and A2, the pass reaches USED chunk B instead of cycling A1 <-> A2.
+    let mut skip = [(99u64, 0x9000_0000u64); 4];
+    let mut skip_len = 1usize;
+
+    let c1 = lru.pick_victim_excluding(0, &skip[..skip_len]).unwrap();
+    assert_eq!(c1.chunk, a1);
+    assert!(c1.was_unused);
+    assert!(lru.abort_eviction(c1.slot, a1.slab_id, c1.reservation, true));
+    skip[skip_len] = (c1.owner, c1.block_start);
+    skip_len += 1;
+
+    let c2 = lru.pick_victim_excluding(0, &skip[..skip_len]).unwrap();
+    assert_eq!(c2.chunk, a2);
+    assert!(c2.was_unused);
+    assert!(lru.abort_eviction(c2.slot, a2.slab_id, c2.reservation, true));
+    skip[skip_len] = (c2.owner, c2.block_start);
+    skip_len += 1;
+
+    // Reaches USED chunk B!
+    let c3 = lru.pick_victim_excluding(0, &skip[..skip_len]).unwrap();
+    assert_eq!(c3.chunk, b);
+    assert!(!c3.was_unused);
+    assert!(lru.abort_eviction(c3.slot, b.slab_id, c3.reservation, false));
+    assert!(lru.check_invariants());
+
+    // Pass 2 (fresh pass with empty skip): A1 and A2 BOTH retained their UNUSED class and are picked ahead of B!
+    assert_eq!(lru.entries[sa1 as usize].state, LRU_STATE_UNUSED);
+    assert_eq!(lru.entries[sa2 as usize].state, LRU_STATE_UNUSED);
+    let next1 = lru.pick_victim_excluding(0, &[]).unwrap();
+    assert!(next1.was_unused);
+    assert!(next1.chunk == a1 || next1.chunk == a2);
+    let next2 = lru.pick_victim_excluding(0, &[]).unwrap();
+    assert!(next2.was_unused);
+    assert_ne!(next2.chunk, next1.chunk);
+    let next3 = lru.pick_victim_excluding(0, &[]).unwrap();
+    assert_eq!(next3.chunk, b);
+    assert!(!next3.was_unused);
     assert!(lru.check_invariants());
 }
 
