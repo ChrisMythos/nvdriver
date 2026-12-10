@@ -7837,6 +7837,60 @@ u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor)
     return owner;
 }
 
+/* Validates and retains a `/dev/nvidia-caps` file descriptor for `expected_minor`, matching
+ * stock `osRmCapAcquire` / `nv_cap_validate_and_dup_fd` (os.c:4992-5073, nv-caps.c:506-559).
+ * Returns 0 (NV_OK) with a retained `struct file *` token in `*token_out`, 0x56
+ * (NV_ERR_NOT_SUPPORTED) when `nvidia-caps` is not registered, 0x1f (NV_ERR_INVALID_ARGUMENT)
+ * for an unknown minor, or 0x1b (NV_ERR_INSUFFICIENT_PERMISSIONS) when `fd` fails validation. */
+u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out);
+u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out)
+{
+#ifdef CONFIG_PROC_FS
+    struct file *file;
+    struct inode *inode;
+
+    if (token_out)
+        *token_out = 0;
+    if (expected_minor != NV_RS_CAP_MINOR_MIG_CONFIG &&
+        expected_minor != NV_RS_CAP_MINOR_MIG_MONITOR)
+        return 0x1fu; /* NV_ERR_INVALID_ARGUMENT */
+    if (!nv_rs_caps_registered)
+        return 0x56u; /* NV_ERR_NOT_SUPPORTED */
+    if (!token_out || fd < 0)
+        return 0x1bu; /* NV_ERR_INSUFFICIENT_PERMISSIONS */
+    file = fget((unsigned int)fd);
+    if (!file)
+        return 0x1bu; /* NV_ERR_INSUFFICIENT_PERMISSIONS */
+    inode = file_inode(file);
+    if (!inode || file->f_op != &nv_rs_caps_fops || iminor(inode) != expected_minor) {
+        fput(file);
+        return 0x1bu; /* NV_ERR_INSUFFICIENT_PERMISSIONS */
+    }
+    *token_out = (u64)(uintptr_t)file;
+    return 0u;
+#else
+    (void)expected_minor;
+    (void)fd;
+    if (token_out)
+        *token_out = 0;
+    return 0x56u; /* NV_ERR_NOT_SUPPORTED */
+#endif
+}
+
+/* Releases a `struct file *` token previously retained by `nv_rs_rmapi_os_acquire_cap`
+ * (stock `osRmCapRelease`, os.c:4894-4905). */
+void nv_rs_rmapi_os_release_cap(u64 token);
+void nv_rs_rmapi_os_release_cap(u64 token)
+{
+#ifdef CONFIG_PROC_FS
+    struct file *file = (struct file *)(uintptr_t)token;
+    if (file)
+        fput(file);
+#else
+    (void)token;
+#endif
+}
+
 static int nv_rs_rmapi_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_rmapi_file *context;

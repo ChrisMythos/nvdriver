@@ -11826,6 +11826,10 @@ mod pr10_tests {
         fail_match_offset: bool,
         fail_add_context: bool,
         ctl_fds: Vec<(i32, u64)>,
+        caps_enabled: bool,
+        cap_fds: Vec<(i32, u32)>,
+        acquired_caps: Vec<(u32, i32, u64)>,
+        released_caps: Vec<u64>,
     }
 
     impl OsMemory for TestOs {
@@ -11933,6 +11937,30 @@ mod pr10_tests {
                 .iter()
                 .find(|&&(f, _)| f == fd)
                 .map(|&(_, owner)| owner)
+        }
+        fn acquire_cap(&mut self, minor: u32, fd: i32) -> Result<u64, nv_rs_abi::NvStatus> {
+            if !matches!(
+                minor,
+                memory::CAP_MINOR_MIG_CONFIG | memory::CAP_MINOR_MIG_MONITOR
+            ) {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            if !self.caps_enabled {
+                return Err(status::NOT_SUPPORTED);
+            }
+            if fd < 0 {
+                return Err(status::INSUFFICIENT_PERMISSIONS);
+            }
+            if !self.cap_fds.iter().any(|&(f, m)| f == fd && m == minor) {
+                return Err(status::INSUFFICIENT_PERMISSIONS);
+            }
+            self.next_token += 1;
+            let token = 0xc600_0000 + self.next_token;
+            self.acquired_caps.push((minor, fd, token));
+            Ok(token)
+        }
+        fn release_cap(&mut self, token: u64) {
+            self.released_caps.push(token);
         }
     }
 
@@ -19202,6 +19230,425 @@ mod pr10_tests {
             run_ctrl(&mut node, &mut os, &mut eng, CMD_CE_ALL_CAPS, &mut all_caps),
             status::INVALID_STATE.0
         );
+    }
+
+    #[test]
+    fn smc_session_validates_nvidia_caps_minors_and_releases_on_free() {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(ga106(0, 0x1010)).unwrap();
+        node.gpu_open(0).unwrap();
+        let user = caller(91, false, 1);
+        let admin = caller(92, true, 1);
+        let mut os = TestOs {
+            caps_enabled: true,
+            cap_fds: vec![
+                (11, memory::CAP_MINOR_MIG_CONFIG),
+                (12, memory::CAP_MINOR_MIG_MONITOR),
+            ],
+            ..TestOs::default()
+        };
+        let mut eng = TestEngine::active();
+
+        let cl_user = root(&mut node, &user);
+        let dev_p = device_block(cl_user);
+        let (st, dev) = alloc(&mut node, &user, cl_user, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+
+        // Non-root parent is rejected by resource_list.h parent constraint.
+        let mut mon_p = 12u64.to_le_bytes();
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl_user,
+                dev,
+                0xc640_0001,
+                CLASS_AMPERE_SMC_MONITOR_SESSION,
+                &mut mon_p,
+            ),
+            status::INVALID_OBJECT_PARENT.0
+        );
+
+        // Null parameter pointer is rejected (RS_REQUIRED 8-byte params).
+        let mut null_top = [0u8; 0x30];
+        null_top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+        null_top[4..8].copy_from_slice(&cl_user.to_le_bytes());
+        null_top[8..12].copy_from_slice(&0xc640_0002u32.to_le_bytes());
+        null_top[12..16].copy_from_slice(&CLASS_AMPERE_SMC_MONITOR_SESSION.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                escape::RM_ALLOC,
+                &mut null_top,
+                &mut [],
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+
+        // Valid minor 2 fd grants 0xc640 even to an unprivileged caller.
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl_user,
+                cl_user,
+                0xc640_0010,
+                CLASS_AMPERE_SMC_MONITOR_SESSION,
+                &mut mon_p,
+            ),
+            0
+        );
+        assert!(node.classes.client_has_smc_monitor(cl_user));
+        assert!(!node.classes.client_has_smc_config(cl_user));
+        assert_eq!(os.acquired_caps.len(), 1);
+        assert_eq!(os.acquired_caps[0].0, memory::CAP_MINOR_MIG_MONITOR);
+        assert_eq!(os.acquired_caps[0].1, 12);
+        let tok_mon = os.acquired_caps[0].2;
+
+        // Second 0xc640 on the same client fails with STATE_IN_USE (multi_instance: false).
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl_user,
+                cl_user,
+                0xc640_0011,
+                CLASS_AMPERE_SMC_MONITOR_SESSION,
+                &mut mon_p,
+            ),
+            status::STATE_IN_USE.0
+        );
+        assert_eq!(os.acquired_caps.len(), 1);
+
+        // Both 0xc639 and 0xc640 can coexist on the same client when valid fds are presented.
+        let mut cfg_p = 11u64.to_le_bytes();
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl_user,
+                cl_user,
+                0xc639_0010,
+                CLASS_AMPERE_SMC_CONFIG_SESSION,
+                &mut cfg_p,
+            ),
+            0
+        );
+        assert!(node.classes.client_has_smc_config(cl_user));
+        assert!(node.classes.client_has_smc_monitor(cl_user));
+        assert_eq!(os.acquired_caps.len(), 2);
+        assert_eq!(os.acquired_caps[1].0, memory::CAP_MINOR_MIG_CONFIG);
+        assert_eq!(os.acquired_caps[1].1, 11);
+        let tok_cfg = os.acquired_caps[1].2;
+
+        // Wrong minor / negative / unknown fd fails with INSUFFICIENT_PERMISSIONS even for admin
+        // when nvidia-caps is active (matches osRmCapAcquire + mig_config_session.c:79-83).
+        let cl_admin = root(&mut node, &admin);
+        for (class, bad_fd) in [
+            (CLASS_AMPERE_SMC_CONFIG_SESSION, 12u64), // monitor minor for config class
+            (CLASS_AMPERE_SMC_MONITOR_SESSION, 11u64), // config minor for monitor class
+            (CLASS_AMPERE_SMC_CONFIG_SESSION, u64::MAX), // -1 sign-extended
+            (CLASS_AMPERE_SMC_MONITOR_SESSION, 99u64), // unmapped fd
+        ] {
+            let mut bad_p = bad_fd.to_le_bytes();
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    admin,
+                    cl_admin,
+                    cl_admin,
+                    0xc6ff_0001,
+                    class,
+                    &mut bad_p,
+                ),
+                status::INSUFFICIENT_PERMISSIONS.0,
+                "class {class:#x} with bad fd {bad_fd:#x} must fail with INSUFFICIENT_PERMISSIONS"
+            );
+        }
+        assert_eq!(os.acquired_caps.len(), 2);
+
+        // RM_DUP_OBJECT on SMC sessions is rejected with INVALID_ARGUMENT (resCanCopy == false).
+        let mut dup_top = [0u8; 0x1c];
+        dup_top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+        dup_top[4..8].copy_from_slice(&cl_user.to_le_bytes());
+        dup_top[8..12].copy_from_slice(&0xc640_0099u32.to_le_bytes());
+        dup_top[12..16].copy_from_slice(&cl_user.to_le_bytes());
+        dup_top[16..20].copy_from_slice(&0xc640_0010u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                escape::RM_DUP_OBJECT,
+                &mut dup_top,
+                &mut [],
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+
+        // 0x0000_0d01 (GET_ADDR_SPACE_TYPE) returns INVALID_OBJECT (non-GpuResource).
+        let mut addr_p = [0u8; 12];
+        addr_p[0..4].copy_from_slice(&0xc640_0010u32.to_le_bytes());
+        let mut ctrl_top = [0u8; 0x20];
+        ctrl_top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+        ctrl_top[4..8].copy_from_slice(&cl_user.to_le_bytes());
+        ctrl_top[8..12].copy_from_slice(&0x0000_0d01u32.to_le_bytes());
+        ctrl_top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        ctrl_top[24..28].copy_from_slice(&(addr_p.len() as u32).to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                escape::RM_CONTROL,
+                &mut ctrl_top,
+                &mut addr_p,
+            ),
+            status::INVALID_OBJECT.0
+        );
+
+        // Explicit RM_FREE releases the config session token once without affecting monitor.
+        let mut free_top = [0u8; 0x10];
+        free_top[0..4].copy_from_slice(&cl_user.to_le_bytes());
+        free_top[4..8].copy_from_slice(&cl_user.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0xc639_0010u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut [],
+            ),
+            0
+        );
+        assert!(!node.classes.client_has_smc_config(cl_user));
+        assert!(node.classes.client_has_smc_monitor(cl_user));
+        assert_eq!(os.released_caps, vec![tok_cfg]);
+
+        // Closing the owning file destroys remaining sessions and releases the monitor token once.
+        node.close_full(&mut os, &mut eng, user.owner);
+        assert!(!node.classes.client_has_smc_monitor(cl_user));
+        assert_eq!(os.released_caps, vec![tok_cfg, tok_mon]);
+    }
+
+    #[test]
+    fn smc_session_admin_fallback_when_caps_not_supported() {
+        let mut node = Box::new(Node::new());
+        let user = caller(93, false, 0);
+        let admin = caller(94, true, 0);
+        let kernel = Caller {
+            owner: crate::rmapi::server::KERNEL_MODESET_OWNER,
+            pid: 0,
+            admin: false,
+            gpu_access: 0,
+            pinned: false,
+        };
+        // caps_enabled == false -> acquire_cap returns NOT_SUPPORTED (pSys->pOsRmCaps == NULL).
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+
+        let cl_user = root(&mut node, &user);
+        let cl_admin = root(&mut node, &admin);
+        let cl_kernel = root(&mut node, &kernel);
+
+        for class in [
+            CLASS_AMPERE_SMC_CONFIG_SESSION,
+            CLASS_AMPERE_SMC_MONITOR_SESSION,
+        ] {
+            let mut p = u64::MAX.to_le_bytes();
+            assert_eq!(
+                alloc_with(
+                    &mut node, &mut os, &mut eng, user, cl_user, cl_user, 0xc601, class, &mut p,
+                ),
+                status::INSUFFICIENT_PERMISSIONS.0
+            );
+        }
+
+        let mut p_cfg = u64::MAX.to_le_bytes();
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                admin,
+                cl_admin,
+                cl_admin,
+                0xc639_0001,
+                CLASS_AMPERE_SMC_CONFIG_SESSION,
+                &mut p_cfg,
+            ),
+            0
+        );
+        let mut p_mon = u64::MAX.to_le_bytes();
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                admin,
+                cl_admin,
+                cl_admin,
+                0xc640_0001,
+                CLASS_AMPERE_SMC_MONITOR_SESSION,
+                &mut p_mon,
+            ),
+            0
+        );
+        assert!(node.classes.client_has_smc_config(cl_admin));
+        assert!(node.classes.client_has_smc_monitor(cl_admin));
+
+        let mut p_kern = u64::MAX.to_le_bytes();
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                kernel,
+                cl_kernel,
+                cl_kernel,
+                0xc639_0002,
+                CLASS_AMPERE_SMC_CONFIG_SESSION,
+                &mut p_kern,
+            ),
+            0
+        );
+        assert!(node.classes.client_has_smc_config(cl_kernel));
+
+        node.close_full(&mut os, &mut eng, admin.owner);
+        node.close_full(&mut os, &mut eng, kernel.owner);
+        assert!(os.released_caps.is_empty());
+    }
+
+    #[test]
+    fn smc_session_rollback_releases_cap_on_entry_insert_failure() {
+        let mut node = Box::new(Node::new());
+        let user = caller(95, false, 0);
+        let mut os = TestOs {
+            caps_enabled: true,
+            cap_fds: vec![(12, memory::CAP_MINOR_MIG_MONITOR)],
+            ..TestOs::default()
+        };
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &user);
+
+        node.classes.fail_entry_insert = true;
+        let mut p = 12u64.to_le_bytes();
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl,
+                cl,
+                0xc640_0010,
+                CLASS_AMPERE_SMC_MONITOR_SESSION,
+                &mut p,
+            ),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+        node.classes.fail_entry_insert = false;
+        assert!(!node.classes.client_has_smc_monitor(cl));
+        assert_eq!(os.acquired_caps.len(), 1);
+        assert_eq!(os.released_caps, vec![os.acquired_caps[0].2]);
+    }
+
+    #[test]
+    fn smc_session_remove_client_releases_retained_caps() {
+        // Direct `GpuClasses::remove_client` (used by `on_gsp_client_free` without running
+        // `Bound::destruct`) must release every retained `/dev/nvidia-caps` token of the freed
+        // client without disturbing other clients.
+        let mut node = Box::new(Node::new());
+        let user_a = caller(96, false, 0);
+        let user_b = caller(97, false, 0);
+        let mut os = TestOs {
+            caps_enabled: true,
+            cap_fds: vec![
+                (11, memory::CAP_MINOR_MIG_CONFIG),
+                (12, memory::CAP_MINOR_MIG_MONITOR),
+            ],
+            ..TestOs::default()
+        };
+        let mut eng = TestEngine::active();
+
+        let cl_a = root(&mut node, &user_a);
+        let cl_b = root(&mut node, &user_b);
+        let mut cfg_p = 11u64.to_le_bytes();
+        let mut mon_p = 12u64.to_le_bytes();
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user_a,
+                cl_a,
+                cl_a,
+                0xc639_00a1,
+                CLASS_AMPERE_SMC_CONFIG_SESSION,
+                &mut cfg_p,
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user_a,
+                cl_a,
+                cl_a,
+                0xc640_00a2,
+                CLASS_AMPERE_SMC_MONITOR_SESSION,
+                &mut mon_p,
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user_b,
+                cl_b,
+                cl_b,
+                0xc640_00b1,
+                CLASS_AMPERE_SMC_MONITOR_SESSION,
+                &mut mon_p,
+            ),
+            0
+        );
+        assert_eq!(os.acquired_caps.len(), 3);
+        let tok_a_cfg = os.acquired_caps[0].2;
+        let tok_a_mon = os.acquired_caps[1].2;
+        let tok_b_mon = os.acquired_caps[2].2;
+
+        node.classes.remove_client(&mut os, cl_a);
+        assert!(!node.classes.client_has_smc_config(cl_a));
+        assert!(!node.classes.client_has_smc_monitor(cl_a));
+        assert!(node.classes.client_has_smc_monitor(cl_b));
+        assert_eq!(os.released_caps, vec![tok_a_cfg, tok_a_mon]);
+
+        node.close_full(&mut os, &mut eng, user_b.owner);
+        assert!(!node.classes.client_has_smc_monitor(cl_b));
+        assert_eq!(os.released_caps, vec![tok_a_cfg, tok_a_mon, tok_b_mon]);
     }
 }
 

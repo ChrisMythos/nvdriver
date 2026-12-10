@@ -1408,7 +1408,7 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 client,
             );
-            (&mut *ptr).classes.remove_client(client);
+            (&mut *ptr).classes.remove_client(&mut KernelOs, client);
         }
     }
 }

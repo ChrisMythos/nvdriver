@@ -176,6 +176,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
+    fn nv_rs_rmapi_os_acquire_cap(expected_minor: u32, fd: i32, token_out: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_release_cap(token: u64);
     fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
     fn nv_rs_rmapi_file_post(owner: u64);
@@ -383,6 +385,21 @@ impl OsMemory for KernelOs {
         // SAFETY: node mutex held; C helper validates fd via fget/fput.
         let owner = unsafe { nv_rs_rmapi_os_ctl_fd_owner(fd) };
         (owner != 0).then_some(owner)
+    }
+    fn acquire_cap(&mut self, minor: u32, fd: i32) -> Result<u64, NvStatus> {
+        let mut token = 0u64;
+        // SAFETY: `token` is a live local out-pointer; node mutex is held; C helper validates `fd`
+        // via `fget` against `nv_rs_caps_fops` and retains a `struct file *` ref on `NV_OK`.
+        match unsafe { nv_rs_rmapi_os_acquire_cap(minor, fd, &mut token) } {
+            0 => Ok(token),
+            err => Err(NvStatus(err)),
+        }
+    }
+    fn release_cap(&mut self, token: u64) {
+        if token != 0 {
+            // SAFETY: `token` was returned by `nv_rs_rmapi_os_acquire_cap` and released at most once.
+            unsafe { nv_rs_rmapi_os_release_cap(token) };
+        }
     }
     /// BAR1 video-memory mapping (`0x40` video memory / USERD).
     fn map_video(

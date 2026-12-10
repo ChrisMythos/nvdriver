@@ -105,6 +105,8 @@ pub const CLASS_GF100_ZBC_CLEAR: u32 = 0x9096;
 pub const CLASS_MEMORY_MAPPER: u32 = 0x00fe;
 pub const CLASS_AMPERE_SMC_PARTITION_REF: u32 = 0xc637;
 pub const CLASS_AMPERE_SMC_EXEC_PARTITION_REF: u32 = 0xc638;
+pub const CLASS_AMPERE_SMC_CONFIG_SESSION: u32 = 0xc639;
+pub const CLASS_AMPERE_SMC_MONITOR_SESSION: u32 = 0xc640;
 pub const CLASS_KEPLER_DEVICE_VGPU: u32 = 0xa080;
 pub const CLASS_HOST_VGPU_DEVICE: u32 = 0xa082;
 pub const CLASS_GRID_DISPLAYLESS: u32 = 0xa083;
@@ -4901,6 +4903,9 @@ pub enum Kind {
     /// 0x00da (`NV_SEMAPHORE_SURFACE`); `instance` holds the `SemSurfEntry::id` (0 if unbound).
     SemaphoreSurface,
     ConfidentialCompute,
+    /// `0xc639` (`AMPERE_SMC_CONFIG_SESSION`) or `0xc640` (`AMPERE_SMC_MONITOR_SESSION`);
+    /// its retained `/dev/nvidia-caps` descriptor token lives in `cap_sessions`.
+    SmcSession,
     /// 0x90f1; its state is in the space table.
     VaSpace,
     /// 0x503c; its registrations are in the P2P table.
@@ -5018,6 +5023,14 @@ struct P2pEntry {
     client: u32,
     handle: u32,
     state: P2p,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CapSession {
+    client: u32,
+    handle: u32,
+    class: u32,
+    token: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5283,6 +5296,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     p2p_links: Slab<P2pLinkEntry, 0, A>,
     dma_maps: Slab<DmaMapRecord, 0, A>,
     user_shared_data_polls: Slab<UserSharedDataPoll, 0, A>,
+    cap_sessions: Slab<CapSession, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
     next_waiter_order: u64,
@@ -5327,6 +5341,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             p2p_links: Slab::new(),
             dma_maps: Slab::new(),
             user_shared_data_polls: Slab::new(),
+            cap_sessions: Slab::new(),
             semsurfs: Slab::new(),
             semsurf_waiters: Slab::new(),
             next_waiter_order: 0,
@@ -6295,6 +6310,33 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Whether the RUSD poll slab can accept another `UserSharedDataPoll` entry.
     pub fn has_user_shared_data_poll_room(&self) -> bool {
         self.user_shared_data_polls.has_room()
+    }
+    /// Whether `client` holds a live `AMPERE_SMC_CONFIG_SESSION` (`0xc639`) object
+    /// (`_rmclientIsCapable(..., NV_RM_CAP_SYS_SMC_CONFIG)`, `client.c:857-891`).
+    pub fn client_has_smc_config(&self, client: u32) -> bool {
+        self.cap_sessions
+            .iter()
+            .flatten()
+            .any(|s| s.client == client && s.class == CLASS_AMPERE_SMC_CONFIG_SESSION)
+    }
+    /// Whether `client` holds a live `AMPERE_SMC_MONITOR_SESSION` (`0xc640`) object
+    /// (`_rmclientIsCapable(..., NV_RM_CAP_SYS_SMC_MONITOR)`, `client.c:872-891`).
+    pub fn client_has_smc_monitor(&self, client: u32) -> bool {
+        self.cap_sessions
+            .iter()
+            .flatten()
+            .any(|s| s.client == client && s.class == CLASS_AMPERE_SMC_MONITOR_SESSION)
+    }
+    fn remove_cap_session(&mut self, client: u32, handle: u32) -> Option<u64> {
+        for slot in self.cap_sessions.iter_mut() {
+            if let Some(session) = *slot {
+                if session.client == client && session.handle == handle {
+                    *slot = None;
+                    return Some(session.token);
+                }
+            }
+        }
+        None
     }
     /// Looks up the registered `(gpu_id, polled_data_mask)` for a `CLASS_USER_SHARED_DATA` handle.
     pub fn find_user_shared_data_poll(&self, client: u32, handle: u32) -> Option<(u32, u64)> {
@@ -7372,7 +7414,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .flatten()
             .any(|rec| rec.client == client && (rec.gpu == gpu_id || rec.phys_gpu == gpu_id))
     }
-    pub fn remove_client(&mut self, client: u32) {
+    pub fn remove_client(&mut self, os: &mut dyn OsMemory, client: u32) {
         if client == 0 {
             return;
         }
@@ -7389,6 +7431,16 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         for slot in self.p2p_links.iter_mut() {
             if slot.is_some_and(|entry| entry.client == client) {
                 *slot = None;
+            }
+        }
+        for slot in self.cap_sessions.iter_mut() {
+            if let Some(session) = *slot {
+                if session.client == client {
+                    *slot = None;
+                    if session.token != 0 {
+                        os.release_cap(session.token);
+                    }
+                }
             }
         }
         for idx in 0..self.entries.len() {
@@ -8547,7 +8599,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 memory::ADDR_SPACE_FBMEM
             }
             // An object without a GPU behind it.
-            Kind::ConfidentialCompute => return status::INVALID_OBJECT,
+            Kind::ConfidentialCompute | Kind::SmcSession => return status::INVALID_OBJECT,
             _ => return status::NOT_SUPPORTED,
         };
         put(params, 8, kind);
@@ -9236,7 +9288,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             parent: object.parent,
             kind,
             gpu_id,
-            instance: if kind == Kind::BinaryApi {
+            instance: if matches!(kind, Kind::BinaryApi | Kind::SmcSession) {
                 object.class
             } else {
                 0
@@ -9255,6 +9307,63 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ctxdma_limit: 0,
             is_notifier: false,
         })
+    }
+
+    /// `migconfigsessionConstruct_IMPL` (`0xc639`) and `migmonitorsessionConstruct_IMPL`
+    /// (`0xc640`) (`mig_config_session.c:45-86`, `mig_monitor_session.c:45-86`, `os.c:4992-5073`).
+    #[inline(never)]
+    fn construct_smc_session(
+        &mut self,
+        object: &ObjectRef,
+        params: &[u8],
+        scope: &Scope,
+    ) -> NvStatus {
+        let minor = match object.class {
+            CLASS_AMPERE_SMC_CONFIG_SESSION => memory::CAP_MINOR_MIG_CONFIG,
+            CLASS_AMPERE_SMC_MONITOR_SESSION => memory::CAP_MINOR_MIG_MONITOR,
+            _ => return status::INVALID_CLASS,
+        };
+        if params.len() < 8 {
+            return status::INVALID_ARGUMENT;
+        }
+        // `NVC639_ALLOCATION_PARAMETERS` / `NVC640_ALLOCATION_PARAMETERS` (`clc639.h:38-47`,
+        // `clc640.h:38-47`): `{ NvU64 capDescriptor; }`, truncated to `int fd` in `os.c:5001`.
+        let fd = quad(params, 0) as i32;
+        let token = match self.os.acquire_cap(minor, fd) {
+            Ok(token) => token,
+            Err(st) if st == status::NOT_SUPPORTED => {
+                // On platforms without `nvidia-caps` (`pSys->pOsRmCaps == NULL`), stock falls
+                // back to `rmclientIsAdmin` (`mig_config_session.c:71-78`).
+                if !scope.caller.admin && !scope.caller.is_kernel() {
+                    return status::INSUFFICIENT_PERMISSIONS;
+                }
+                0
+            }
+            Err(st) => return st,
+        };
+        let Some(cap_slot) = self.classes.cap_sessions.ensure_slot() else {
+            if token != 0 {
+                self.os.release_cap(token);
+            }
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        *cap_slot = Some(CapSession {
+            client: object.client,
+            handle: object.handle,
+            class: object.class,
+            token,
+        });
+        let st = self.child(object, Kind::SmcSession);
+        if st != status::OK {
+            let _ = self
+                .classes
+                .remove_cap_session(object.client, object.handle);
+            if token != 0 {
+                self.os.release_cap(token);
+            }
+            return st;
+        }
+        status::OK
     }
 
     #[inline(never)]
@@ -9680,6 +9789,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CLASS_CONFIDENTIAL_COMPUTE => self.child(object, Kind::ConfidentialCompute),
+            CLASS_AMPERE_SMC_CONFIG_SESSION | CLASS_AMPERE_SMC_MONITOR_SESSION => {
+                self.construct_smc_session(object, params, scope)
+            }
             vaspace::CLASS_VASPACE => self.va_space(object, params),
             CLASS_P2P => self.p2p_object(object, params),
             vaspace::CLASS_THIRD_PARTY_P2P => self.third_party_p2p(object, params),
@@ -10024,6 +10136,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .channels
                     .group_free(&mut *self.engine, object.client, object.handle)
             }
+            Some(Kind::SmcSession) => {
+                if let Some(token) = self
+                    .classes
+                    .remove_cap_session(object.client, object.handle)
+                {
+                    if token != 0 {
+                        self.os.release_cap(token);
+                    }
+                }
+            }
             Some(Kind::P2p) => {
                 if let Some(link) = self
                     .classes
@@ -10358,7 +10480,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             );
         }
         if object.client == object.handle {
-            self.classes.remove_client(object.client);
+            self.classes.remove_client(self.os, object.client);
             return;
         }
         let Some(entry) = self.classes.remove(object.client, object.handle) else {

@@ -821,6 +821,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(src) = self.resources[src_slot] else {
             return Err(status::OBJECT_NOT_FOUND);
         };
+        // `MIGConfigSession` (`0xc639`) and `MIGMonitorSession` (`0xc640`) inherit
+        // `resCanCopy_IMPL == NV_FALSE` (`g_mig_{config,monitor}_session_nvoc.h:116-117`);
+        // stock `serverCopyResource` returns `NV_ERR_INVALID_ARGUMENT` (`rs_server.c:1725-1729`).
+        if matches!(src.class, 0xc639 | 0xc640) {
+            return Err(status::INVALID_ARGUMENT);
+        }
         let handle = if *dst_handle == 0 {
             self.generate_resource_handle(dst_client_slot)?
         } else {

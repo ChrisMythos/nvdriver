@@ -1987,6 +1987,11 @@ pub struct MappingContext {
     pub caching: u32,
 }
 
+/// Capability minors for [`OsMemory::acquire_cap`], matching `NV_RM_CAP_SYS_SMC_*`
+/// (`os/capability.h:34-35`, `os.c:4908-4909, 5030-5039`) and `/dev/nvidia-caps` minors.
+pub const CAP_MINOR_MIG_CONFIG: u32 = 1;
+pub const CAP_MINOR_MIG_MONITOR: u32 = 2;
+
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
@@ -2083,6 +2088,16 @@ pub trait OsMemory {
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {
         None
     }
+    /// Validates and retains a `/dev/nvidia-caps` file descriptor for `minor`
+    /// (`osRmCapAcquire` / `nv_cap_validate_and_dup_fd`, `os.c:4992-5073`, `nv-caps.c:506-559`).
+    /// Returns `Err(status::NOT_SUPPORTED)` when `nvidia-caps` is not registered so callers can
+    /// fall back to the admin-only check (`mig_config_session.c:71-78`).
+    fn acquire_cap(&mut self, _minor: u32, _fd: i32) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+    /// Releases a capability token previously returned by [`Self::acquire_cap`]
+    /// (`osRmCapRelease`, `os.c:4894-4905`). Token `0` is a no-op.
+    fn release_cap(&mut self, _token: u64) {}
     /// Hardware: a CPU mapping of video memory through BAR1 (`kbusMapFbAperture`); the
     /// address `NV_ESC_RM_MAP_MEMORY` returns.
     fn map_video(
