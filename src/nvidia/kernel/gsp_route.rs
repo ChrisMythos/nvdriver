@@ -779,8 +779,9 @@ fn pass_through_gmc(
     let st = match checked {
         Err(st) => st,
         Ok(()) if params.len() > max_params => ST_NOT_SUPPORTED,
-        Ok(()) => match g.rm_control(client, object, cmd, params) {
-            Ok(st) => st,
+        Ok(()) => match g.rm_control_with_copyback(client, object, cmd, params) {
+            Ok((0, false)) if !params.is_empty() => ST_INVALID_STATE,
+            Ok((st, _)) => st,
             Err(_) => ST_INVALID_STATE,
         },
     };

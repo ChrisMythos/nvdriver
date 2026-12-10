@@ -460,7 +460,10 @@ impl msgq_gmc::Regs for PciRegIo<'_> {
         Regs(self.0).rd(reg)
     }
     fn write(&mut self, reg: u32, value: u32) {
-        PciRegIo::write(self, reg, value);
+        let _ = PciRegIo::write(self, reg, value);
+    }
+    fn try_write(&mut self, reg: u32, value: u32) -> bool {
+        PciRegIo::write(self, reg, value) == 0
     }
 }
 
@@ -2216,6 +2219,8 @@ impl fw::LargeRpcIo for Ga10xGsp {
 struct GmcLargeRpcIo<'a> {
     gsp: &'a mut Ga10xGsp,
     max: usize,
+    /// Shared reply deadline across all fragments of one logical large RPC.
+    end: u64,
     /// Set if `push_gmc_record` failed ambiguously (after `msgqTxSubmitBuffers`), even on record 0.
     published_on_err: bool,
 }
@@ -2249,7 +2254,8 @@ impl fw::LargeRpcIo for GmcLargeRpcIo<'_> {
         seq: u32,
         rx: &mut [u8],
     ) -> core::result::Result<(u32, usize), i32> {
-        self.gsp.wait_gmc_record(function, seq, rx, self.max)
+        self.gsp
+            .wait_gmc_record(function, seq, rx, self.max, self.end)
     }
 
     fn mark_stale_record(&mut self, function: u32, seq: u32) {
@@ -2642,12 +2648,13 @@ impl Ga10xGsp {
             &mut msg[RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload.len()],
             payload,
         );
-        // the write pointer moves only in msgqTxSubmitBuffers: no room before it (ETIMEDOUT), a record too long
-        // (E2BIG) or a failed copy into the queue (EFAULT) published nothing; any other failure is counted as
-        // published (ambiguous)
+        // the write pointer moves only after a successful BAR0 head write in msgqTxSubmitBuffers:
+        // no room before it (ETIMEDOUT), a record too long (E2BIG), a failed queue copy (EFAULT),
+        // or a refused head write before writel (ENODEV) published nothing; any other failure is
+        // counted as published (ambiguous)
         self.send_gmc(NVDM_TYPE_RM_RPC, (RPC_HEADER_BYTES + payload.len()) as u32)
             .map_err(|e| {
-                let published = e != ETIMEDOUT && e != E2BIG && e != EFAULT;
+                let published = e != ETIMEDOUT && e != E2BIG && e != EFAULT && e != ENODEV;
                 if published {
                     self.mark_stale(function, seq);
                 }
@@ -2656,9 +2663,9 @@ impl Ga10xGsp {
     }
 
     /// Waits for one RM RPC reply record `(function, seq)` over the MCTP/NVDM status queue
-    /// (`_kgspRpcRecvPoll`), copying up to `rx.len()` payload bytes into `rx` and returning
-    /// `(rpc_result, payload_bytes)`. Marks `(function, seq)` stale if the wait aborts before the
-    /// reply arrives so any late reply is dropped by [`Self::rpc_event_gmc`].
+    /// (`_kgspRpcRecvPoll`) until `end`, copying up to `rx.len()` payload bytes into `rx` and
+    /// returning `(rpc_result, payload_bytes)`. Marks `(function, seq)` stale if the wait aborts
+    /// before the reply arrives so any late reply is dropped by [`Self::rpc_event_gmc`].
     #[inline(never)]
     fn wait_gmc_record(
         &mut self,
@@ -2666,9 +2673,9 @@ impl Ga10xGsp {
         seq: u32,
         rx: &mut [u8],
         max: usize,
+        end: u64,
     ) -> Result<(u32, usize), i32> {
         use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
-        let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
         loop {
             match self.drain_gmc(function, seq, end, &mut DrainOut::default()) {
                 Ok(true) => break,
@@ -2718,9 +2725,11 @@ impl Ga10xGsp {
         max_payload: usize,
     ) -> Result<(u32, usize), (i32, bool)> {
         let buf_len = buf.len();
+        let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
         let mut io = GmcLargeRpcIo {
             gsp: self,
             max,
+            end,
             published_on_err: false,
         };
         let res = fw::rpc_large_for(&mut io, function, buf, tx_len, max_payload);
@@ -2773,7 +2782,8 @@ impl Ga10xGsp {
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         self.push_gmc_record(function, &buf[..tx_len], seq, max)?;
-        self.wait_gmc_record(function, seq, buf, max)
+        let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+        self.wait_gmc_record(function, seq, buf, max, end)
             .map_err(|e| (e, true))
     }
 
@@ -4371,6 +4381,14 @@ impl Ga10xGsp {
                     0,
                     0,
                 );
+            } else if e == msgq_gmc::QueueError::RegWrite {
+                self.error(
+                    b"gmc: command queue: head register write refused (nvdm type, bytes)\0",
+                    u64::from(nvdm_type),
+                    u64::from(size),
+                    0,
+                    0,
+                );
             } else {
                 self.error(
                     b"gmc: command queue send (NV_STATUS, nvdm type, bytes)\0",
@@ -4380,11 +4398,12 @@ impl Ga10xGsp {
                     0,
                 );
             }
-            // the first three return before msgqTxSubmitBuffers, so the record was not published
+            // the first four return without advancing the command head, so the record was not published
             return Err(match e {
                 msgq_gmc::QueueError::BusyRetry => ETIMEDOUT,
                 msgq_gmc::QueueError::InvalidParamStruct => E2BIG,
                 msgq_gmc::QueueError::Memory => EFAULT,
+                msgq_gmc::QueueError::RegWrite => ENODEV,
                 _ => EIO,
             });
         }
@@ -4609,6 +4628,16 @@ impl Ga10xGsp {
                     u64::from(m.sequence),
                 );
             }
+            return Ok(());
+        }
+        if m.function == nv_rs_core::gpu::gsp_rpc::func::CONTINUATION_RECORD {
+            self.note(
+                b"gmc: unsolicited continuation record dropped (result, seq, len)\0",
+                u64::from(m.result),
+                u64::from(m.sequence),
+                u64::from(m.length),
+                0,
+            );
             return Ok(());
         }
         if m.function == function::EVENT_RUN_CPU_SEQUENCER {
