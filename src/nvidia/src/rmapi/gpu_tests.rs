@@ -19568,7 +19568,249 @@ mod pr10_tests {
         node.classes.fail_entry_insert = false;
         assert!(!node.classes.client_has_smc_monitor(cl));
         assert_eq!(os.acquired_caps.len(), 1);
-        assert_eq!(os.released_caps, vec![os.acquired_caps[0].2]);
+        let first_tok = os.acquired_caps[0].2;
+        assert_eq!(os.released_caps, vec![first_tok]);
+
+        // Retry with the same handle and parent to verify no leaked Server record remained.
+        let mut p_retry = 12u64.to_le_bytes();
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl,
+                cl,
+                0xc640_0010,
+                CLASS_AMPERE_SMC_MONITOR_SESSION,
+                &mut p_retry,
+            ),
+            0
+        );
+        assert!(node.classes.client_has_smc_monitor(cl));
+        assert_eq!(os.acquired_caps.len(), 2);
+        let retry_tok = os.acquired_caps[1].2;
+
+        node.close_full(&mut os, &mut eng, user.owner);
+        assert!(!node.classes.client_has_smc_monitor(cl));
+        assert_eq!(os.released_caps, vec![first_tok, retry_tok]);
+    }
+
+    #[test]
+    fn smc_session_dup_returns_invalid_argument_when_class_table_full() {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(v100(0)).unwrap();
+        node.gpu_open(0).unwrap();
+        let user = Caller {
+            pid: 1000,
+            ..caller(98, false, 1)
+        };
+        let other = Caller {
+            pid: 2000,
+            ..caller(99, false, 1)
+        };
+        let mut os = TestOs {
+            caps_enabled: true,
+            cap_fds: vec![
+                (11, memory::CAP_MINOR_MIG_CONFIG),
+                (12, memory::CAP_MINOR_MIG_MONITOR),
+            ],
+            ..TestOs::default()
+        };
+        let mut eng = TestEngine::active();
+        eng.rusd_backing = Some((0xb300, 0xfeed_face));
+        let cl_user = root(&mut node, &user);
+        let cl_other = root(&mut node, &other);
+
+        // Allocate both SMC sessions, Device, Subdevice, and enough 0x00de handles to fill
+        // Node's 64-entry class table completely.
+        let mut cfg_p = 11u64.to_le_bytes();
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl_user,
+                cl_user,
+                0xc639_0010,
+                CLASS_AMPERE_SMC_CONFIG_SESSION,
+                &mut cfg_p,
+            ),
+            0
+        );
+        let mut mon_p = 12u64.to_le_bytes();
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl_user,
+                cl_user,
+                0xc640_0010,
+                CLASS_AMPERE_SMC_MONITOR_SESSION,
+                &mut mon_p,
+            ),
+            0
+        );
+        let dev = 0x80_0001u32;
+        let sub = 0x2080_0001u32;
+        let mut dev_p = device_block(cl_user);
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl_user,
+                cl_user,
+                dev,
+                CLASS_DEVICE,
+                &mut dev_p
+            ),
+            0
+        );
+        let mut sub_p = [0u8; 4];
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl_user,
+                dev,
+                sub,
+                CLASS_SUBDEVICE,
+                &mut sub_p
+            ),
+            0
+        );
+        let mut next_h = 0x00de_0001u32;
+        while node.classes.has_entry_room() {
+            let mut rusd_p = [0u8; 8];
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    user,
+                    cl_user,
+                    sub,
+                    next_h,
+                    memory::CLASS_USER_SHARED_DATA,
+                    &mut rusd_p,
+                ),
+                0
+            );
+            next_h += 1;
+        }
+        assert!(!node.classes.has_entry_room());
+
+        let dup_call = |node: &mut Node,
+                        os: &mut TestOs,
+                        eng: &mut TestEngine,
+                        who: Caller,
+                        dst_c: u32,
+                        dst_p: u32,
+                        dst_h: u32,
+                        src_c: u32,
+                        src_h: u32| {
+            let mut dup_top = [0u8; 0x1c];
+            dup_top[0..4].copy_from_slice(&dst_c.to_le_bytes());
+            dup_top[4..8].copy_from_slice(&dst_p.to_le_bytes());
+            dup_top[8..12].copy_from_slice(&dst_h.to_le_bytes());
+            dup_top[12..16].copy_from_slice(&src_c.to_le_bytes());
+            dup_top[16..20].copy_from_slice(&src_h.to_le_bytes());
+            run_escape(
+                node,
+                os,
+                eng,
+                who,
+                escape::RM_DUP_OBJECT,
+                &mut dup_top,
+                &mut [],
+            )
+        };
+
+        // Even with zero class-table room, SMC sessions must return INVALID_ARGUMENT
+        // (`resCanCopy == NV_FALSE`) rather than INSUFFICIENT_RESOURCES.
+        assert_eq!(
+            dup_call(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl_user,
+                cl_user,
+                0xc639_0099,
+                cl_user,
+                0xc639_0010
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(
+            dup_call(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl_user,
+                cl_user,
+                0xc640_0099,
+                cl_user,
+                0xc640_0010
+            ),
+            status::INVALID_ARGUMENT.0
+        );
+        // Authorization checks still run ahead of the SMC copy refusal and capacity precheck.
+        assert_eq!(
+            dup_call(
+                &mut node,
+                &mut os,
+                &mut eng,
+                other,
+                cl_user,
+                cl_user,
+                0xc640_0099,
+                cl_user,
+                0xc640_0010
+            ),
+            status::INVALID_CLIENT.0
+        );
+        assert_eq!(
+            dup_call(
+                &mut node,
+                &mut os,
+                &mut eng,
+                other,
+                cl_other,
+                cl_other,
+                0xc640_0099,
+                cl_user,
+                0xc640_0010
+            ),
+            status::INSUFFICIENT_PERMISSIONS.0
+        );
+        // Copyable classes (0x00de) still hit the capacity precheck before Server insertion.
+        assert_eq!(
+            dup_call(
+                &mut node,
+                &mut os,
+                &mut eng,
+                user,
+                cl_user,
+                sub,
+                0x00de_9999,
+                cl_user,
+                0x00de_0001
+            ),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+
+        node.close_full(&mut os, &mut eng, user.owner);
+        node.close_full(&mut os, &mut eng, other.owner);
+        assert_eq!(os.released_caps.len(), 2);
     }
 
     #[test]

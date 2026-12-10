@@ -191,6 +191,18 @@ pub enum ControlPlan {
     Copy(usize),
 }
 
+/// Validated destination/source authorization and `resCanCopy` state produced by
+/// [`Server::validate_dup`] for [`Server::commit_dup`].
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatedDup {
+    dst_client_slot: usize,
+    dst_client: u32,
+    dst_parent: u32,
+    class: u32,
+    internal_class: u32,
+    high_priority: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Freed {
     pub status: NvStatus,
@@ -797,17 +809,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.share_check(caller, client, handle).map(|_| ())
     }
 
-    /// `serverDupResource` (`NV_ESC_RM_DUP_OBJECT`): duplicates `(src_client, src_handle)`
-    /// into `(dst_client, dst_parent, *dst_handle)`.
-    pub fn dup_resource(
-        &mut self,
+    /// Validates destination client/parent ownership, source share policy, and `resCanCopy`
+    /// without mutating server state (`rs_server.c:1701-1729`).
+    pub(crate) fn validate_dup(
+        &self,
         caller: &Caller,
         dst_client: u32,
         dst_parent: u32,
-        dst_handle: &mut u32,
         src_client: u32,
         src_handle: u32,
-    ) -> Result<ObjectRef, NvStatus> {
+    ) -> Result<ValidatedDup, NvStatus> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
         };
@@ -827,15 +838,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if matches!(src.class, 0xc639 | 0xc640) {
             return Err(status::INVALID_ARGUMENT);
         }
+        Ok(ValidatedDup {
+            dst_client_slot,
+            dst_client,
+            dst_parent,
+            class: src.class,
+            internal_class: src.internal_class,
+            high_priority: src.high_priority,
+        })
+    }
+
+    /// Commits a [`ValidatedDup`] by validating/generating `*dst_handle` and inserting the
+    /// duplicated resource record.
+    pub(crate) fn commit_dup(
+        &mut self,
+        validated: ValidatedDup,
+        dst_handle: &mut u32,
+    ) -> Result<ObjectRef, NvStatus> {
         let handle = if *dst_handle == 0 {
-            self.generate_resource_handle(dst_client_slot)?
+            self.generate_resource_handle(validated.dst_client_slot)?
         } else {
-            if *dst_handle == dst_client
+            if *dst_handle == validated.dst_client
                 || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(dst_handle)
             {
                 return Err(status::INVALID_OBJECT_HANDLE);
             }
-            if self.object_exists(dst_client, *dst_handle) {
+            if self.object_exists(validated.dst_client, *dst_handle) {
                 return Err(status::INSERT_DUPLICATE_NAME);
             }
             *dst_handle
@@ -846,12 +874,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         let dup = Resource {
             instance_id: 0,
-            client: dst_client,
+            client: validated.dst_client,
             handle,
-            parent: dst_parent,
-            class: src.class,
-            internal_class: src.internal_class,
-            high_priority: src.high_priority,
+            parent: validated.dst_parent,
+            class: validated.class,
+            internal_class: validated.internal_class,
+            high_priority: validated.high_priority,
             invalidated: false,
             shared_all: false,
             shared_pid: 0,
@@ -859,6 +887,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         };
         self.insert_resource_at(slot, dup);
         Ok(dup.object())
+    }
+
+    /// `serverDupResource` (`NV_ESC_RM_DUP_OBJECT`): duplicates `(src_client, src_handle)`
+    /// into `(dst_client, dst_parent, *dst_handle)`.
+    pub fn dup_resource(
+        &mut self,
+        caller: &Caller,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: &mut u32,
+        src_client: u32,
+        src_handle: u32,
+    ) -> Result<ObjectRef, NvStatus> {
+        let validated =
+            self.validate_dup(caller, dst_client, dst_parent, src_client, src_handle)?;
+        self.commit_dup(validated, dst_handle)
     }
 
     /// Allocates an internal duplicated resource handle (e.g. `semsurfCtrlCmdRefMemory_IMPL`

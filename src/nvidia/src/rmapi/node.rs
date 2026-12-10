@@ -1139,6 +1139,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mut dst_handle = word(top, 8);
         let src_client = word(top, 12);
         let src_handle = word(top, 16);
+        // Validate destination/source authorization and `resCanCopy` (`0xc639`/`0xc640`)
+        // before the class-table capacity prechecks so non-copyable classes and auth
+        // failures preserve stock `serverCopyResource` status ordering even when tables
+        // are full (`rs_server.c:1701-1729`).
+        let validated = match self
+            .server
+            .validate_dup(caller, dst_client, dst_parent, src_client, src_handle)
+        {
+            Ok(validated) => validated,
+            Err(st) => return st,
+        };
         let Some(src_entry) = self.classes.find(src_client, src_handle) else {
             return status::OBJECT_NOT_FOUND;
         };
@@ -1157,14 +1168,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INSUFFICIENT_RESOURCES;
         }
-        let obj = match self.server.dup_resource(
-            caller,
-            dst_client,
-            dst_parent,
-            &mut dst_handle,
-            src_client,
-            src_handle,
-        ) {
+        let obj = match self.server.commit_dup(validated, &mut dst_handle) {
             Ok(obj) => obj,
             Err(st) => return st,
         };
