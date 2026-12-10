@@ -1,11 +1,12 @@
 //! The UVM node's 13-lock hierarchy model after the stage S4a lock split, as data: every lock of
-//! the node and the R620 fault service with its rank, and every path of the kernel side that takes
-//! more than one of them, step by step. The tests check the model: each path takes its
-//! locks in rank order, the fault servicer never takes the RM API node's lock, `mmap_lock`, `nv_rs_uvm_lock` or the
-//! runtime worker and never makes an RPC, no RPC is made under `managed_sem`, a block mutex, the page-tree lock, the
-//! fault service mutex or the UVM channel's producer, and nothing that waits for the poller to stop holds a lock the
-//! poller takes. The kernel side keeps to it by construction (`kernel/uvm_node.rs`'s guard types, `kernel/uvm_r620.rs`);
-//! lockdep in the QEMU guest checks the real acquisitions where the guest kernel has it.
+//! the node and the R620 fault service with its rank, and reference multi-lock paths modeled step by
+//! step in [`PATHS`]. The offline unit tests verify this modeled table: each reference path takes its
+//! locks in rank order, respects leaf-lock nesting constraints, never lets servicer paths take the RM
+//! API node's lock, `mmap_lock`, `nv_rs_uvm_lock`, `ManagedWrite`, or the runtime worker, never makes
+//! an RPC under `managed_sem`, a block mutex, the page-tree lock, the fault service mutex, or the UVM
+//! channel's producer, and never waits for the poller to stop while holding a lock the poller (or a
+//! conflicting `ManagedWrite`) holds. Live kernel enforcement of these paths is separate from this
+//! pure core model.
 //!
 //! The order (plan: "RM API, mmap_lock, nv_rs_uvm_lock, managed_sem, block mutex, then pt_lock, the UvmCh ring mutex and
 //! the pool spinlock"), with the S3 fault service mutex where S3b put it (after `nv_rs_uvm_lock`), S5's leaf
@@ -89,6 +90,12 @@ impl Lock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Take(Lock),
+    /// Nonblocking try-lock acquisition that succeeds (e.g., S6 victim `BlockGuard::try_lock`);
+    /// checked for rank/leaf/servicer rules and must be matched by `Drop(Lock)`.
+    TryTake(Lock),
+    /// Nonblocking try-lock attempt that observes contention and does NOT acquire the lock
+    /// (e.g., S6 victim `BlockGuard::try_lock` busy path that aborts eviction back to LRU).
+    TryTakeContended(Lock),
     Drop(Lock),
     /// An RPC to GSP-RM through the runtime worker (a control, an alloc, a free, the page-directory SET/UNSET).
     Rpc,
@@ -122,8 +129,8 @@ pub struct Path {
 use Lock::*;
 use Step::*;
 
-/// Every path of the kernel side that takes more than one lock of [`Lock`] (`kernel/uvm_node.rs`, `uvm_managed.rs`,
-/// `uvm_r620.rs`, `uvm_node.c`), in the order the code takes them.
+/// Reference multi-lock paths checked by the offline lock-order model tests, in acquisition order.
+/// These are modeled reference traces rather than automatically extracted kernel acquisitions.
 pub const PATHS: &[Path] = &[
     Path {
         name: "replayable pass, mode 3 (nv_rs_uvm_r620_fault_work -> uvm_r620::poll -> service_fault)",
@@ -888,7 +895,7 @@ pub const PATHS: &[Path] = &[
             // Pick cold LRU victim under leaf VramPool, drop VramPool, then try_lock victim Block ALONE.
             Take(VramPool),
             Drop(VramPool),
-            Take(Block),
+            TryTake(Block),
             // Victim RevokeGpuVid -> EnsureCpuChunk -> CeCopyToCpuAndWait -> detach vram_chunk.
             Take(Pt),
             Drop(Pt),
@@ -923,6 +930,40 @@ pub const PATHS: &[Path] = &[
         ],
     },
     Path {
+        name: "servicer_s6_evict_contended (managed S6: GPU fault drops faulting Block, picks LRU victim under leaf VramPool, observes victim BlockGuard::try_lock contention, aborts eviction back to LRU tail under VramPool, and re-acquires faulting Block for fallback)",
+        servicer: true,
+        steps: &[
+            Take(FaultService),
+            Push,
+            Take(ManagedRead),
+            Take(Pt),
+            Drop(Pt),
+            // Faulting block sees pool empty & at cap_chunks, drops faulting Block before victim pick.
+            Take(Block),
+            Take(VramPool),
+            Drop(VramPool),
+            Drop(Block),
+            // Pick victim under leaf VramPool, drop VramPool, then nonblocking try_lock observes contention.
+            Take(VramPool),
+            Drop(VramPool),
+            TryTakeContended(Block),
+            // Abort eviction (`abort_eviction(move_to_tail = true)`) under leaf VramPool.
+            Take(VramPool),
+            Drop(VramPool),
+            // Re-acquire faulting Block for retry or sysmem fallback.
+            Take(Block),
+            Take(Pt),
+            Take(CpuDma),
+            Drop(CpuDma),
+            Drop(Pt),
+            Push,
+            Drop(Block),
+            Drop(ManagedRead),
+            Push,
+            Drop(FaultService),
+        ],
+    },
+    Path {
         name: "uvm_migrate_gpu_s6_evict (managed S6: UVM_MIGRATE to GPU hitting cap_chunks drops faulting Block before LRU victim eviction under RmapiNode -> Uvm -> ManagedRead)",
         servicer: false,
         steps: &[
@@ -935,7 +976,7 @@ pub const PATHS: &[Path] = &[
             Drop(Block),
             Take(VramPool),
             Drop(VramPool),
-            Take(Block),
+            TryTake(Block),
             Take(Pt),
             Drop(Pt),
             Push,
@@ -960,6 +1001,32 @@ pub const PATHS: &[Path] = &[
             Push,
             Take(VramPool),
             Drop(VramPool),
+            Drop(Block),
+            Drop(ManagedRead),
+            Drop(Uvm),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "uvm_migrate_gpu_s6_evict_contended (managed S6: UVM_MIGRATE to GPU drops faulting Block, picks LRU victim under VramPool, observes victim try_lock contention, aborts eviction back to LRU under VramPool, and re-acquires faulting Block)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(Uvm),
+            Take(ManagedRead),
+            Take(Block),
+            Take(VramPool),
+            Drop(VramPool),
+            Drop(Block),
+            Take(VramPool),
+            Drop(VramPool),
+            TryTakeContended(Block),
+            Take(VramPool),
+            Drop(VramPool),
+            Take(Block),
+            Take(Pt),
+            Drop(Pt),
+            Push,
             Drop(Block),
             Drop(ManagedRead),
             Drop(Uvm),
@@ -1069,12 +1136,14 @@ const fn no_worker_under(l: Lock) -> bool {
     )
 }
 
-/// The locks the poller / IRQ servicer / NR worker take: nothing that waits for them to stop may hold one.
+/// The locks the poller / IRQ servicer / NR worker take (or conflict with): nothing that waits for them
+/// to stop may hold one (including `ManagedWrite`, which blocks the servicer's `ManagedRead`).
 const fn poller_takes(l: Lock) -> bool {
     matches!(
         l,
         FaultService
             | ManagedRead
+            | ManagedWrite
             | Block
             | Pt
             | Producer
@@ -1091,21 +1160,52 @@ const fn refill_takes(l: Lock) -> bool {
     matches!(l, RmapiNode | VramPool)
 }
 
+/// Returns `true` if acquiring `taking` while holding `held` violates rank order or leaf-lock rules:
+/// - every acquisition must strictly increase rank (`held.rank() < taking.rank()`);
+/// - `Pt` permits ONLY `CpuDma` beneath it (never `Producer`/`Push`, `CtxLock`, `VramPool`, etc.);
+/// - `VramPool`, `NrWork`, and `FaultIntr` are strict leaves (zero locks may nest beneath them).
+const fn violates_order_or_leaf(held: Lock, taking: Lock) -> bool {
+    if held.rank() >= taking.rank() {
+        return true;
+    }
+    match held {
+        Pt => !matches!(taking, CpuDma),
+        VramPool | NrWork | FaultIntr => true,
+        _ => false,
+    }
+}
+
 /// The first violation of `p`, if any.
 pub fn check(p: &Path) -> Option<Violation> {
     let mut held: [Option<Lock>; 16] = [None; 16];
     let mut n = 0usize;
     for (at, s) in p.steps.iter().enumerate() {
         match *s {
-            Take(l) => {
+            Take(l) | TryTake(l) => {
                 if p.servicer && matches!(l, RmapiNode | MmapLock | Uvm | ManagedWrite) {
                     return Some(Violation::ServicerTakes { at });
                 }
-                if held[..n].iter().flatten().any(|h| h.rank() >= l.rank()) {
+                if held[..n]
+                    .iter()
+                    .flatten()
+                    .any(|h| violates_order_or_leaf(*h, l))
+                {
                     return Some(Violation::OutOfOrder { at });
                 }
                 held[n] = Some(l);
                 n += 1;
+            }
+            TryTakeContended(l) => {
+                if p.servicer && matches!(l, RmapiNode | MmapLock | Uvm | ManagedWrite) {
+                    return Some(Violation::ServicerTakes { at });
+                }
+                if held[..n]
+                    .iter()
+                    .flatten()
+                    .any(|h| violates_order_or_leaf(*h, l))
+                {
+                    return Some(Violation::OutOfOrder { at });
+                }
             }
             Drop(l) => {
                 let Some(i) = held[..n].iter().rposition(|h| *h == Some(l)) else {
@@ -1145,7 +1245,7 @@ pub fn check(p: &Path) -> Option<Violation> {
                 if held[..n]
                     .iter()
                     .flatten()
-                    .any(|h| h.rank() >= Producer.rank())
+                    .any(|h| violates_order_or_leaf(*h, Producer))
                 {
                     return Some(Violation::OutOfOrder { at });
                 }
@@ -1191,7 +1291,7 @@ pub fn edges(out: &mut [[bool; NUM_RANKS]; NUM_RANKS]) {
         let mut n = 0usize;
         for s in p.steps {
             match *s {
-                Take(l) => {
+                Take(l) | TryTake(l) => {
                     for h in held[..n].iter().flatten() {
                         out[h.rank() as usize][l.rank() as usize] = true;
                     }

@@ -58,7 +58,7 @@ fn the_servicer_paths_take_only_what_the_poller_may() {
     for p in PATHS.iter().filter(|p| p.servicer) {
         for s in p.steps {
             match *s {
-                Step::Take(l) => assert!(
+                Step::Take(l) | Step::TryTake(l) | Step::TryTakeContended(l) => assert!(
                     matches!(
                         l,
                         Lock::FaultService
@@ -139,6 +139,51 @@ fn the_checker_catches_each_violation() {
             at: 1,
             lock: ManagedRead
         })
+    );
+    assert_eq!(
+        bad(&[Take(ManagedWrite), StopPoller, Drop(ManagedWrite)], false),
+        Some(Violation::StopUnder {
+            at: 1,
+            lock: ManagedWrite
+        })
+    );
+    assert_eq!(
+        bad(&[Take(Pt), Push, Drop(Pt)], false),
+        Some(Violation::OutOfOrder { at: 1 })
+    );
+    assert_eq!(
+        bad(&[Take(Pt), Take(VramPool), Drop(VramPool), Drop(Pt)], false),
+        Some(Violation::OutOfOrder { at: 1 })
+    );
+    assert_eq!(
+        bad(
+            &[Take(VramPool), Take(NrWork), Drop(NrWork), Drop(VramPool)],
+            false
+        ),
+        Some(Violation::OutOfOrder { at: 1 })
+    );
+    assert_eq!(
+        bad(
+            &[
+                Take(VramPool),
+                Take(FaultIntr),
+                Drop(FaultIntr),
+                Drop(VramPool)
+            ],
+            false
+        ),
+        Some(Violation::OutOfOrder { at: 1 })
+    );
+    assert_eq!(
+        bad(
+            &[Take(NrWork), Take(FaultIntr), Drop(FaultIntr), Drop(NrWork)],
+            false
+        ),
+        Some(Violation::OutOfOrder { at: 1 })
+    );
+    assert_eq!(
+        bad(&[Take(Pt), Take(CpuDma), Drop(CpuDma), Drop(Pt)], false),
+        None
     );
     assert_eq!(
         bad(
@@ -478,7 +523,8 @@ fn s5_paths_obey_vram_pool_and_migrate_lock_rules() {
     assert!(refill.steps.contains(&Step::Take(Lock::RmapiNode)));
     assert!(refill.steps.contains(&Step::Take(Lock::VramPool)));
 
-    // 2. uvm_migrate_cpu: RmapiNode -> MmapLock -> Uvm -> ManagedRead -> Block -> Pt / Push.
+    // 2. uvm_migrate_cpu: RmapiNode -> MmapLock -> Uvm -> ManagedRead -> Block -> Pt / Push,
+    //    and MmapLock MUST remain held through the CE wait and all block migration steps.
     let mig_cpu = path("uvm_migrate_cpu");
     assert!(!mig_cpu.servicer);
     assert_eq!(check(mig_cpu), None);
@@ -488,9 +534,25 @@ fn s5_paths_obey_vram_pool_and_migrate_lock_rules() {
     let uvm = pos(mig_cpu, Step::Take(Lock::Uvm));
     let mread = pos(mig_cpu, Step::Take(Lock::ManagedRead));
     let blk = pos(mig_cpu, Step::Take(Lock::Block));
+    let last_push = mig_cpu
+        .steps
+        .iter()
+        .rposition(|s| *s == Step::Push)
+        .unwrap();
+    let blk_drop = pos(mig_cpu, Step::Drop(Lock::Block));
+    let mread_drop = pos(mig_cpu, Step::Drop(Lock::ManagedRead));
+    let uvm_drop = pos(mig_cpu, Step::Drop(Lock::Uvm));
+    let mmap_drop = pos(mig_cpu, Step::Drop(Lock::MmapLock));
     assert!(rm < mmap && mmap < uvm && uvm < mread && mread < blk);
     assert!(mig_cpu.steps.contains(&Step::Take(Lock::Pt)));
     assert!(mig_cpu.steps.contains(&Step::Push));
+    assert!(
+        last_push < blk_drop
+            && blk_drop < mread_drop
+            && mread_drop < uvm_drop
+            && uvm_drop < mmap_drop,
+        "MmapLock must remain held until after CE wait and all block migration steps finish"
+    );
 
     // 3. servicer_s5_gpu_fault: servicer=true, takes FaultService -> ManagedRead -> Block -> VramPool / Pt / Push.
     let svc = path("servicer_s5_gpu_fault");
@@ -550,23 +612,38 @@ fn s6_eviction_and_thrashing_paths_are_deadlock_free() {
         assert_eq!(p.servicer, expect_servicer, "{prefix}");
         assert_eq!(check(p), None, "{prefix}");
 
-        // Verify strictly at most 1 Block held at any point, and at least 3 distinct Block holds
-        // (faulting -> drop -> victim -> drop -> re-acquire faulting).
+        // Verify strictly at most 1 Block held at any point, 3 nonoverlapping Block holds
+        // (faulting Take -> Drop -> victim selection under VramPool -> victim TryTake -> Drop -> re-acquire faulting),
+        // AND that victim selection runs strictly between releasing the faulting Block and try-locking the victim.
         let mut block_depth = 0usize;
         let mut block_takes = 0usize;
-        for s in p.steps {
+        let mut fault_block_drop = None;
+        let mut victim_try_take = None;
+        for (idx, s) in p.steps.iter().enumerate() {
             match *s {
                 Step::Take(Lock::Block) => {
                     assert_eq!(
                         block_depth, 0,
-                        "{prefix}: must drop faulting Block before acquiring victim Block"
+                        "{prefix}: must drop faulting Block before acquiring another Block"
                     );
                     block_depth += 1;
                     block_takes += 1;
                 }
+                Step::TryTake(Lock::Block) => {
+                    assert_eq!(
+                        block_depth, 0,
+                        "{prefix}: must drop faulting Block before try-locking victim Block"
+                    );
+                    block_depth += 1;
+                    block_takes += 1;
+                    victim_try_take = Some(idx);
+                }
                 Step::Drop(Lock::Block) => {
                     assert_eq!(block_depth, 1, "{prefix}: unmatched Block drop");
                     block_depth -= 1;
+                    if fault_block_drop.is_none() {
+                        fault_block_drop = Some(idx);
+                    }
                 }
                 _ => {}
             }
@@ -576,6 +653,57 @@ fn s6_eviction_and_thrashing_paths_are_deadlock_free() {
             block_takes >= 3,
             "{prefix}: expected faulting -> victim -> faulting Block sequence, got {block_takes}"
         );
+        let fdrop = fault_block_drop.expect("faulting Block drop");
+        let vtry = victim_try_take.expect("victim TryTake(Block)");
+        assert!(
+            fdrop < vtry,
+            "{prefix}: victim TryTake must follow faulting Block drop"
+        );
+        let pick_window = &p.steps[fdrop + 1..vtry];
+        let pick_take = pick_window
+            .iter()
+            .position(|s| *s == Step::Take(Lock::VramPool))
+            .expect("victim-selection Take(VramPool) between faulting Drop(Block) and victim TryTake(Block)");
+        let pick_drop = pick_window
+            .iter()
+            .position(|s| *s == Step::Drop(Lock::VramPool))
+            .expect("victim-selection Drop(VramPool) before victim TryTake(Block)");
+        assert!(
+            pick_take < pick_drop,
+            "{prefix}: victim VramPool must drop before TryTake(Block)"
+        );
+    }
+
+    // Contended S6 victim try-lock paths: drop faulting Block -> pick under VramPool -> TryTakeContended(Block)
+    // -> abort back to LRU under VramPool -> re-acquire faulting Block cleanly with zero nested Blocks.
+    for (prefix, expect_servicer) in [
+        ("servicer_s6_evict_contended", true),
+        ("uvm_migrate_gpu_s6_evict_contended", false),
+    ] {
+        let p = path(prefix);
+        assert_eq!(p.servicer, expect_servicer, "{prefix}");
+        assert_eq!(check(p), None, "{prefix}");
+        let fdrop = p
+            .steps
+            .iter()
+            .position(|s| *s == Step::Drop(Lock::Block))
+            .unwrap();
+        let contended = p
+            .steps
+            .iter()
+            .position(|s| *s == Step::TryTakeContended(Lock::Block))
+            .unwrap();
+        let reacquire = p.steps[contended + 1..]
+            .iter()
+            .position(|s| *s == Step::Take(Lock::Block))
+            .map(|o| contended + 1 + o)
+            .unwrap();
+        assert!(fdrop < contended && contended < reacquire);
+        // Victim selection VramPool hold lies strictly in (fdrop..contended), and abort VramPool hold in (contended..reacquire).
+        assert!(p.steps[fdrop + 1..contended].contains(&Step::Take(Lock::VramPool)));
+        assert!(p.steps[fdrop + 1..contended].contains(&Step::Drop(Lock::VramPool)));
+        assert!(p.steps[contended + 1..reacquire].contains(&Step::Take(Lock::VramPool)));
+        assert!(p.steps[contended + 1..reacquire].contains(&Step::Drop(Lock::VramPool)));
     }
 
     let thrash_gpu = path("servicer_s6_thrash_remote_map");

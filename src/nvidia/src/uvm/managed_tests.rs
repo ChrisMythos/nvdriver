@@ -283,7 +283,7 @@ fn residency_preferred_elsewhere_and_remote_cpu_fault() {
 use super::mmu_v2;
 use super::va_space::Protection;
 extern crate std;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::{vec, vec::Vec};
 
 /// A model of the PDE0 slots of one GPU page tree: the low half (a 2 MiB PTE or 0), the attached 4 KiB table, and
@@ -296,12 +296,20 @@ struct FakeTree {
     table: BTreeMap<u64, usize>,
     detached: BTreeMap<u64, usize>,
     tables: Vec<[u64; PAGES_PER_BLOCK]>,
+    /// Windows whose 4 KiB table was detached via `clear_slot` and MUST observe a TLB invalidate
+    /// before any 2 MiB PTE may be installed (`managed.rs:695-701`).
+    pending_merge_inval: BTreeSet<u64>,
+    invalidates: u64,
     /// attaches that may still allocate a new table; `None`: unlimited
     budget: Option<usize>,
     writes_under_2m: usize,
 }
 
 impl FakeTree {
+    fn invalidate(&mut self) {
+        self.pending_merge_inval.clear();
+        self.invalidates += 1;
+    }
     fn effective(&self, window: u64, page: usize) -> Option<u64> {
         let low = self.low.get(&window).copied().unwrap_or(0);
         let pte = if low & mmu_v2::PTE_VALID_TRUE != 0 {
@@ -336,6 +344,10 @@ impl WindowTables for FakeTree {
             !self.table.contains_key(&window),
             "a 2 MiB PTE written over an attached table"
         );
+        assert!(
+            !self.pending_merge_inval.contains(&window),
+            "a 2 MiB PTE written after detaching a 4 KiB table without an intervening TLB invalidate"
+        );
         self.low.insert(window, pte);
         Ok(())
     }
@@ -343,6 +355,7 @@ impl WindowTables for FakeTree {
         self.low.remove(&window);
         if let Some(t) = self.table.remove(&window) {
             self.detached.insert(window, t);
+            self.pending_merge_inval.insert(window);
         }
     }
     fn attach_table(&mut self, window: u64, fill: &dyn Fn(usize) -> u64) -> Result<(), NoMemory> {
@@ -578,6 +591,7 @@ fn merge_needs_an_empty_table_and_two_phases() {
     assert_eq!(t.slot(WIN), SlotState::Table, "NeedsMerge changes nothing");
     merge_prepare(&mut t, WIN);
     assert_eq!(t.slot(WIN), SlotState::Empty);
+    t.invalidate();
     assert_eq!(
         map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k),
         Ok(MapResult::Mapped2M)
@@ -604,6 +618,7 @@ fn split_and_merge_round_trip_keep_translations() {
     // back to 2 MiB: the 4 KiB entries go (unmapped, invalidated), then the merge
     unmap_window(&mut t, WIN, &full());
     merge_prepare(&mut t, WIN);
+    t.invalidate();
     map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k).unwrap();
     assert_eq!(t.snapshot(WIN), before);
 }
@@ -657,6 +672,7 @@ fn fuzz_block_operations_keep_the_model() {
                         Ok(MapResult::NeedsMerge) => {
                             assert!(model.iter().all(Option::is_none), "a merge with live pages");
                             merge_prepare(&mut t, WIN);
+                            t.invalidate();
                             assert_eq!(
                                 map_window(&mut t, WIN, &mask, want_2m, &four_k),
                                 Ok(MapResult::Mapped2M)
@@ -1264,7 +1280,7 @@ fn s5_types_stay_compact_for_kernel_stack_budget() {
     assert_eq!(MANAGED_MODE_MAX, 4);
     assert_eq!(VRAM_POOL_HIGH_WATER, 256);
     assert_eq!(VRAM_POOL_LOW_WATER, 128);
-    assert_eq!(core::mem::size_of::<VramLruEntry>(), 48);
+    assert_eq!(core::mem::size_of::<VramLruEntry>(), 56);
 }
 
 #[test]
@@ -1732,7 +1748,7 @@ fn s5_plan_make_resident_cpu_skips_zero_when_copied_and_sigbuses_on_invalid_or_l
     // Lost on session stop (r620_unpublish) -> SIGBUS even if channel is healthy again,
     // and check_invariants() + page_residency() remain consistent after mark_lost_on_session_stop().
     let mut lost_state = state.clone();
-    lost_state.mark_lost_on_session_stop();
+    lost_state.mark_lost_on_session_stop(true);
     assert!(lost_state.lost_on_session_stop);
     assert_eq!(lost_state.check_invariants(), Ok(()));
     assert_eq!(lost_state.page_residency(0, 0, 2), None);
@@ -1764,6 +1780,7 @@ fn s5_plan_block_teardown_enforces_i4_tracker_flush_and_quarantine() {
     state.gpu_resident = live;
     state.gpu_mapped_vid = live;
     state.last_ce_payload = 100;
+    state.last_ce_session = 1;
 
     let mut masks = PlanMasks::empty();
 
@@ -1774,6 +1791,7 @@ fn s5_plan_block_teardown_enforces_i4_tracker_flush_and_quarantine() {
         &state,
         &TeardownContext {
             uvm_ch_valid: true,
+            uvm_ch_session: 1,
             uvm_ch_progress: 99,
             flush: Some(FlushOutcome::Done),
         },
@@ -1802,6 +1820,7 @@ fn s5_plan_block_teardown_enforces_i4_tracker_flush_and_quarantine() {
         &state,
         &TeardownContext {
             uvm_ch_valid: true,
+            uvm_ch_session: 1,
             uvm_ch_progress: 200,
             flush: Some(FlushOutcome::Failed),
         },
@@ -1822,6 +1841,7 @@ fn s5_plan_block_teardown_enforces_i4_tracker_flush_and_quarantine() {
         &state,
         &TeardownContext {
             uvm_ch_valid: true,
+            uvm_ch_session: 1,
             uvm_ch_progress: 200,
             flush: Some(FlushOutcome::Deferred),
         },
@@ -1840,6 +1860,7 @@ fn s5_plan_block_teardown_enforces_i4_tracker_flush_and_quarantine() {
         &state,
         &TeardownContext {
             uvm_ch_valid: false,
+            uvm_ch_session: 1,
             uvm_ch_progress: 99,
             flush: Some(FlushOutcome::Done),
         },
@@ -1862,6 +1883,7 @@ fn s5_plan_block_teardown_enforces_i4_tracker_flush_and_quarantine() {
         &state,
         &TeardownContext {
             uvm_ch_valid: true,
+            uvm_ch_session: 1,
             uvm_ch_progress: 200,
             flush: Some(FlushOutcome::Done),
         },
@@ -2260,9 +2282,13 @@ fn s5_2m_merge_from_partial_4k_fills_full_mask_for_both_vid_and_sys() {
         masks.gpu_map_vid.is_full(),
         "2M merge must fill full window mask, not only newly faulted half"
     );
-    // Execute merge + map_window against FakeTree and verify real Pte2M covering all 512 pages.
+    // Execute merge + mandatory TLB invalidate + map_window against FakeTree and verify real Pte2M covering all 512 pages.
     unmap_window(&mut tree, win, &full());
     merge_prepare(&mut tree, win);
+    assert!(tree.pending_merge_inval.contains(&win));
+    let inv_before = tree.invalidates;
+    tree.invalidate();
+    assert_eq!(tree.invalidates, inv_before + 1);
     let res = map_window(
         &mut tree,
         win,
@@ -2326,6 +2352,10 @@ fn s5_2m_merge_from_partial_4k_fills_full_mask_for_both_vid_and_sys() {
     assert!(masks.gpu_map_sys.is_full());
     unmap_window(&mut sys_tree, win, &full());
     merge_prepare(&mut sys_tree, win);
+    assert!(sys_tree.pending_merge_inval.contains(&win));
+    let sys_inv_before = sys_tree.invalidates;
+    sys_tree.invalidate();
+    assert_eq!(sys_tree.invalidates, sys_inv_before + 1);
     let sys_res = map_window(
         &mut sys_tree,
         win,
@@ -2492,7 +2522,7 @@ fn s5_session_stop_preserves_healthy_cpu_block_with_idle_vram_chunk() {
     assert_eq!(state.check_invariants(), Ok(()));
 
     // Session stop drops the idle vram_chunk and zaps mappings, but MUST NOT mark intact CPU data lost!
-    state.mark_lost_on_session_stop();
+    state.mark_lost_on_session_stop(true);
     assert!(!state.lost_on_session_stop);
     assert_eq!(state.vram_chunk, None);
     assert_eq!(state.cpu_resident, live);
@@ -2521,7 +2551,7 @@ fn s5_session_stop_preserves_healthy_cpu_block_with_idle_vram_chunk() {
     vram_state.vram_chunk = Some(VramChunk::new(0, 10, 0x6_0000_0000));
     vram_state.gpu_resident = live;
     vram_state.gpu_mapped_vid = live;
-    vram_state.mark_lost_on_session_stop();
+    vram_state.mark_lost_on_session_stop(true);
     assert!(vram_state.lost_on_session_stop);
     assert_eq!(vram_state.vram_chunk, None);
     assert!(vram_state.gpu_resident.is_empty());
@@ -2810,17 +2840,20 @@ fn fuzz_s5_planner_invariants() {
                                 state.apply_residency_gpu(
                                     &masks.residency_migrated,
                                     uvm_ch_submitted,
+                                    1,
                                 );
                                 cov_gpu_vram += 1;
                             }
                             PlanStep::UpdateResidencyCpu { .. } => {
-                                state.apply_residency_cpu(&masks.residency_migrated, None);
+                                state.apply_residency_cpu(&masks.residency_migrated, None, 1);
                             }
                             PlanStep::MergePrepare2M => {
                                 assert_eq!(tree.slot(win), SlotState::Table);
                                 unmap_window(&mut tree, win, &full());
                                 merge_prepare(&mut tree, win);
                                 assert_eq!(tree.slot(win), SlotState::Empty);
+                                assert!(tree.pending_merge_inval.contains(&win));
+                                tree.invalidate();
                                 saw_merge_prepare = true;
                                 cov_merge_2m += 1;
                             }
@@ -3034,6 +3067,7 @@ fn fuzz_s5_planner_invariants() {
                                 state.apply_residency_cpu(
                                     &masks.residency_migrated,
                                     expected_ce.then_some(uvm_ch_submitted),
+                                    1,
                                 );
                                 if expected_ce {
                                     cov_cpu_mig += 1;
@@ -3094,6 +3128,7 @@ fn fuzz_s5_planner_invariants() {
                                 PlanStep::MergePrepare2M => {
                                     unmap_window(&mut tree, win, &full());
                                     merge_prepare(&mut tree, win);
+                                    tree.invalidate();
                                 }
                                 PlanStep::MapGpuVid { pte_size, prot, .. } => {
                                     let c = state.vram_chunk.unwrap();
@@ -3150,7 +3185,7 @@ fn fuzz_s5_planner_invariants() {
                     && step_idx > 30
                     && (r >> 32).is_multiple_of(10) =>
                 {
-                    state.mark_lost_on_session_stop();
+                    state.mark_lost_on_session_stop(uvm_ch_valid);
                     assert_eq!(
                         state.check_invariants(),
                         Ok(()),
@@ -3184,6 +3219,7 @@ fn fuzz_s5_planner_invariants() {
                         &state,
                         &TeardownContext {
                             uvm_ch_valid,
+                            uvm_ch_session: 1,
                             uvm_ch_progress: progress,
                             flush: Some(flush),
                         },
@@ -3250,6 +3286,7 @@ fn fuzz_s5_planner_invariants() {
             &state,
             &TeardownContext {
                 uvm_ch_valid,
+                uvm_ch_session: 1,
                 uvm_ch_progress: uvm_ch_completed,
                 flush: Some(FlushOutcome::Done),
             },
@@ -3346,6 +3383,7 @@ fn s5_window_mask_mapped_tracks_empty_2m_and_partial_4k_tables() {
     // SlotState::Pte2M -> true for any mask in the window.
     unmap_window(&mut tree, win, &full());
     merge_prepare(&mut tree, win);
+    tree.invalidate();
     map_window(
         &mut tree,
         win,
@@ -3568,7 +3606,7 @@ fn s6_vram_lru_ordering_pinning_unused_priority_and_quarantine() {
     assert!(lru.check_invariants());
 
     // Complete eviction of s3.
-    assert!(lru.finish_eviction_reclaimed(s3, c3.slab_id));
+    assert!(lru.finish_eviction_reclaimed(s3, c3.slab_id, v.reservation));
     assert_eq!(lru.hdr.in_eviction_count(), 0);
     assert_eq!(lru.hdr.active_count(), 3);
     assert!(lru.check_invariants());
@@ -3579,7 +3617,7 @@ fn s6_vram_lru_ordering_pinning_unused_priority_and_quarantine() {
     assert_eq!(v2.slot, s2);
     assert!(!v2.was_unused);
     // Simulate busy victim trylock skip -> abort_eviction(move_to_tail = true) moves s2 behind s0!
-    assert!(lru.abort_eviction(s2, c2.slab_id, true));
+    assert!(lru.abort_eviction(s2, c2.slab_id, v2.reservation, true));
     assert!(lru.check_invariants());
 
     // Now s0 is oldest!
@@ -3587,8 +3625,8 @@ fn s6_vram_lru_ordering_pinning_unused_priority_and_quarantine() {
     assert_eq!(v3.slot, s0);
     // Concurrent teardown / migrate_to_cpu unregisters s0 while InEviction -> ABA-safe!
     assert!(lru.unregister(s0, c0.slab_id, false));
-    assert!(!lru.abort_eviction(s0, c0.slab_id, true));
-    assert!(!lru.finish_eviction_reclaimed(s0, c0.slab_id));
+    assert!(!lru.abort_eviction(s0, c0.slab_id, v3.reservation, true));
+    assert!(!lru.finish_eviction_reclaimed(s0, c0.slab_id, v3.reservation));
     assert!(lru.check_invariants());
 
     // Pin s2 as well -> now ALL active chunks (s1, s2) are pinned -> pick_victim returns None, has_transient_busy = true.
@@ -3601,7 +3639,7 @@ fn s6_vram_lru_ordering_pinning_unused_priority_and_quarantine() {
     assert!(lru.unpin(s1, c1.slab_id, false));
     let v4 = lru.pick_victim(0, None).unwrap();
     assert_eq!(v4.slot, s1);
-    assert!(lru.abort_eviction(s1, c1.slab_id, false));
+    assert!(lru.abort_eviction(s1, c1.slab_id, v4.reservation, false));
     assert!(lru.check_invariants());
 
     // UvmCh::Invalid -> invalidate_all quarantines LRU permanently: pick_victim ALWAYS returns None!
@@ -3790,7 +3828,7 @@ fn s6_plan_evict_block_to_cpu_enforces_i1_to_i4_and_cross_owner_scrub() {
 
     // 6. Session stop lost block: refuses eviction!
     let mut lost = st.clone();
-    lost.mark_lost_on_session_stop();
+    lost.mark_lost_on_session_stop(true);
     let lost_plan = plan_evict_block_to_cpu(
         &blk,
         &live,
@@ -4136,9 +4174,11 @@ fn s6_fuzz_oversubscription_eviction_isolation_quarantine_and_thrashing() {
                                     saw_copy = true;
                                 }
                                 PlanStep::UpdateResidencyCpu { .. } => {
-                                    blocks[vi]
-                                        .res
-                                        .apply_residency_cpu(&masks.residency_migrated, None);
+                                    blocks[vi].res.apply_residency_cpu(
+                                        &masks.residency_migrated,
+                                        None,
+                                        1,
+                                    );
                                 }
                                 PlanStep::RecycleOrReleaseVramChunk {
                                     chunk,
@@ -4147,10 +4187,14 @@ fn s6_fuzz_oversubscription_eviction_isolation_quarantine_and_thrashing() {
                                 } => {
                                     assert!(recycle);
                                     assert_eq!(scrub_full_chunk, cross_owner);
-                                    blocks[vi].res.vram_chunk = None;
+                                    blocks[vi].res.apply_detach_vram_chunk();
                                     blocks[vi].lru_slot = VRAM_LRU_NONE;
                                     assert_eq!(blocks[vi].res.check_invariants(), Ok(()));
-                                    assert!(lru.finish_eviction_reclaimed(cand.slot, chunk.slab_id));
+                                    assert!(lru.finish_eviction_reclaimed(
+                                        cand.slot,
+                                        chunk.slab_id,
+                                        cand.reservation
+                                    ));
                                     if scrub_full_chunk {
                                         vram_mem[chunk.slab_id as usize] = [0; TEST_PAGES];
                                         cross_owner_scrubs += 1;
@@ -4232,7 +4276,7 @@ fn s6_fuzz_oversubscription_eviction_isolation_quarantine_and_thrashing() {
                             PlanStep::UpdateResidencyGpu => {
                                 blocks[bi]
                                     .res
-                                    .apply_residency_gpu(&masks.residency_migrated, 0);
+                                    .apply_residency_gpu(&masks.residency_migrated, 0, 1);
                             }
                             PlanStep::MapGpuVid { .. } => {
                                 blocks[bi].res.apply_map_gpu_vid(&masks.gpu_map_vid);
@@ -4321,9 +4365,11 @@ fn s6_fuzz_oversubscription_eviction_isolation_quarantine_and_thrashing() {
                                 }
                             }
                             PlanStep::UpdateResidencyCpu { .. } => {
-                                blocks[bi]
-                                    .res
-                                    .apply_residency_cpu(&masks.residency_migrated, None);
+                                blocks[bi].res.apply_residency_cpu(
+                                    &masks.residency_migrated,
+                                    None,
+                                    1,
+                                );
                             }
                             PlanStep::InsertCpuPages { .. } => {
                                 blocks[bi].res.apply_insert_cpu(&masks.cpu_insert);
@@ -4479,4 +4525,328 @@ fn s6_thrashing_choose_pin_residency_guards_high_gpu_ids() {
             "bad_gpu={bad_gpu}"
         );
     }
+}
+
+#[test]
+fn unmap_window_empty_mask_preserves_2m_pte_without_table_budget() {
+    let mut t = FakeTree {
+        budget: Some(0),
+        ..FakeTree::default()
+    };
+    assert_eq!(
+        map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k),
+        Ok(MapResult::Mapped2M)
+    );
+    assert_eq!(
+        unmap_window(&mut t, WIN, &PageMask::empty()),
+        UnmapResult::Unmapped
+    );
+    assert_eq!(t.slot(WIN), SlotState::Pte2M(pte_2m()));
+    assert_eq!(
+        translation(&t, WIN, 0),
+        Some(mmu_v2::split_2m_pte(pte_2m(), 0))
+    );
+    assert_eq!(
+        translation(&t, WIN, 511),
+        Some(mmu_v2::split_2m_pte(pte_2m(), 511))
+    );
+}
+
+#[test]
+fn prefetch_compute_large_threshold_does_not_overflow() {
+    let mut faulted = PageMask::empty();
+    faulted.set(0);
+    for thresh in [101u32, 0x8000_0000, u32::MAX] {
+        assert_eq!(
+            prefetch_compute(
+                thresh,
+                &faulted,
+                BlockRegion::new(0, 2),
+                BlockRegion::new(0, 2),
+                None,
+            ),
+            PageMask::empty(),
+            "threshold={thresh:#x}"
+        );
+    }
+}
+
+#[test]
+fn s5_ce_payload_is_scoped_to_gsp_session_across_session_stop() {
+    let live = full();
+    let chunk = VramChunk::new(0, 42, 0x4000_0000);
+    let mut masks = PlanMasks::empty();
+
+    // 1. Clean session stop (`ce_quiesced = true`): clears old session's CE payload so the next healthy
+    //    session (starting at progress 0) does NOT wait on old payload 100 and frees CPU backing cleanly.
+    let mut clean = BlockResidency::empty();
+    clean.has_cpu_chunk = true;
+    clean.vram_chunk = Some(chunk);
+    clean.apply_residency_cpu(&live, Some(100), 1);
+    assert_eq!((clean.last_ce_payload, clean.last_ce_session), (100, 1));
+    clean.mark_lost_on_session_stop(true);
+    assert_eq!((clean.last_ce_payload, clean.last_ce_session), (0, 0));
+    let p_clean = plan_block_teardown(
+        &live,
+        &PageMask::empty(),
+        &clean,
+        &TeardownContext {
+            uvm_ch_valid: true,
+            uvm_ch_session: 2,
+            uvm_ch_progress: 0,
+            flush: Some(FlushOutcome::Done),
+        },
+        &mut masks,
+    );
+    assert_eq!(p_clean.steps(), &[PlanStep::FreeCpuChunks]);
+
+    // 2. Unquiesced session stop (`ce_quiesced = false`): preserves old session 1 fence so session 2
+    //    NEVER emits a bogus cross-session WaitUvmChTracker(100) AND NEVER frees CPU backing prematurely.
+    let mut unquiesced = BlockResidency::empty();
+    unquiesced.has_cpu_chunk = true;
+    unquiesced.vram_chunk = Some(chunk);
+    unquiesced.apply_residency_cpu(&live, Some(100), 1);
+    unquiesced.mark_lost_on_session_stop(false);
+    assert_eq!(
+        (unquiesced.last_ce_payload, unquiesced.last_ce_session),
+        (100, 1)
+    );
+    for progress in [0u64, 200] {
+        let p = plan_block_teardown(
+            &live,
+            &PageMask::empty(),
+            &unquiesced,
+            &TeardownContext {
+                uvm_ch_valid: true,
+                uvm_ch_session: 2,
+                uvm_ch_progress: progress,
+                flush: Some(FlushOutcome::Done),
+            },
+            &mut masks,
+        );
+        assert!(
+            !p.steps()
+                .iter()
+                .any(|s| matches!(s, PlanStep::WaitUvmChTracker { .. })),
+            "must not emit cross-session WaitUvmChTracker (progress={progress})"
+        );
+        assert!(
+            !p.steps().contains(&PlanStep::FreeCpuChunks),
+            "must not free CPU backing while old session's unquiesced DMA fence remains"
+        );
+    }
+}
+
+#[test]
+fn s6_vram_lru_reservation_prevents_slot_reuse_aliasing_and_invalidation_quarantines() {
+    let mut lru: VramLru<4> = VramLru::new();
+    let recycled = VramChunk::new(0, 7, 0x1000_0000);
+
+    // 1. Pick A, unregister A while InEviction, register B with the SAME recycled slab_id (gets same slot!),
+    //    and pick B: stale completion and abort from A MUST be rejected and leave B InEviction.
+    let slot_a = lru.register(recycled, 1, 0x2000_0000, false).unwrap();
+    let cand_a = lru.pick_victim(0, None).unwrap();
+    assert_eq!(cand_a.slot, slot_a);
+    assert_ne!(cand_a.reservation, 0);
+    assert!(lru.unregister(slot_a, recycled.slab_id, false));
+
+    let slot_b = lru.register(recycled, 2, 0x3000_0000, false).unwrap();
+    assert_eq!(slot_b, slot_a, "free list must exercise slot reuse");
+    let cand_b = lru.pick_victim(0, None).unwrap();
+    assert_eq!(cand_b.slot, slot_b);
+    assert_ne!(cand_b.reservation, cand_a.reservation);
+
+    // Stale operations from A fail and leave B untouched in InEviction.
+    assert!(!lru.finish_eviction_reclaimed(slot_a, recycled.slab_id, cand_a.reservation));
+    assert!(!lru.abort_eviction(slot_a, recycled.slab_id, cand_a.reservation, true));
+    assert_eq!(lru.hdr.in_eviction_count(), 1);
+    assert_eq!(lru.hdr.active_count(), 1);
+    assert!(lru.check_invariants());
+
+    // B's own reservation succeeds.
+    assert!(lru.finish_eviction_reclaimed(slot_b, recycled.slab_id, cand_b.reservation));
+    assert_eq!(lru.hdr.in_eviction_count(), 0);
+    assert_eq!(lru.hdr.active_count(), 0);
+    assert!(lru.check_invariants());
+
+    // 2. Invalidation after victim pick: finish_eviction_reclaimed must return false, leave the entry
+    //    quarantined (slot NOT freed), account for it in quarantined_count, and reject retries.
+    let c2 = VramChunk::new(0, 9, 0x1020_0000);
+    let slot_c = lru.register(c2, 3, 0x4000_0000, false).unwrap();
+    let cand_c = lru.pick_victim(0, None).unwrap();
+    lru.invalidate_all();
+    assert!(!lru.finish_eviction_reclaimed(slot_c, c2.slab_id, cand_c.reservation));
+    assert_eq!(lru.hdr.in_eviction_count(), 0);
+    assert_eq!(lru.hdr.active_count(), 0);
+    assert_eq!(lru.hdr.quarantined_count(), 1);
+    assert!(lru.check_invariants());
+    // Retrying completion does not double-count quarantine.
+    assert!(!lru.finish_eviction_reclaimed(slot_c, c2.slab_id, cand_c.reservation));
+    assert_eq!(lru.hdr.quarantined_count(), 1);
+}
+
+#[test]
+fn s6_evict_partial_closed_pages_clears_vram_residency_without_copying_closed_pages() {
+    let blk = Block {
+        start: 0x4000_0000,
+        end: 0x401f_ffff,
+    };
+    let chunk = VramChunk::new(0, 55, 0x3000_0000);
+    let mut p0 = PageMask::empty();
+    p0.set(0);
+    let mut p1 = PageMask::empty();
+    p1.set(1);
+    let both = p0.or(&p1);
+
+    let mut st = BlockResidency::empty();
+    st.vram_chunk = Some(chunk);
+    st.gpu_resident = both;
+    st.gpu_mapped_vid = both;
+    assert_eq!(st.check_invariants(), Ok(()));
+
+    // Close page 0 via partial teardown: revokes page 0's VID mapping, leaves page 0's gpu_resident bit set.
+    let mut masks = PlanMasks::empty();
+    let td = plan_block_teardown(
+        &p0,
+        &p1,
+        &st,
+        &TeardownContext {
+            uvm_ch_valid: true,
+            uvm_ch_session: 1,
+            uvm_ch_progress: 0,
+            flush: Some(FlushOutcome::Done),
+        },
+        &mut masks,
+    );
+    assert_eq!(td.outcome(), PlanOutcome::Planned);
+    st.apply_revoke_all_gpu(&masks.gpu_revoke);
+    assert_eq!(st.check_invariants(), Ok(()));
+
+    // Now evict with only page 1 still live: copy/migrate ONLY page 1, never page 0, and detaching
+    // the chunk clears page 0's remaining VRAM residency so invariants hold.
+    let ev = plan_evict_block_to_cpu(
+        &blk,
+        &p1,
+        &st,
+        &EvictContext {
+            uvm_ch_valid: true,
+            recycle: true,
+            cross_owner: true,
+        },
+        &mut masks,
+    );
+    assert_eq!(ev.outcome(), PlanOutcome::Planned);
+    assert_eq!(masks.copy_pages, p1);
+    assert_eq!(masks.residency_migrated, p1);
+    assert!(!masks.copy_pages.test(0));
+
+    st.apply_revoke_gpu_vid(&masks.gpu_revoke);
+    st.apply_cpu_chunk(false);
+    st.apply_residency_cpu(&masks.residency_migrated, None, 1);
+    st.apply_detach_vram_chunk();
+    assert_eq!(st.check_invariants(), Ok(()));
+    assert_eq!(st.vram_chunk, None);
+    assert!(st.gpu_resident.is_empty());
+    assert_eq!(st.cpu_resident, p1);
+    assert!(!st.cpu_resident.test(0));
+}
+
+#[test]
+fn s6_thrashing_pin_expiry_resets_count_and_disjoint_pages_do_not_thrash() {
+    let cfg = ThrashingConfig::S6_DEFAULT;
+    let gpu0 = ProcessorId::Gpu(0);
+    let mut p0 = PageMask::empty();
+    p0.set(0);
+    let mut p1 = PageMask::empty();
+    p1.set(1);
+    let mut p2 = PageMask::empty();
+    p2.set(2);
+    let mut p3 = PageMask::empty();
+    p3.set(3);
+
+    // 1. Disjoint pages touched by alternating CPU/GPU within lapse_ns MUST NOT trigger thrashing.
+    let mut disjoint = BlockThrashingState::empty();
+    let t0 = 10_000_000u64;
+    assert_eq!(
+        disjoint.record_fault_and_get_hint(&cfg, t0, ProcessorId::Cpu, &p0, None),
+        (ThrashingHint::None, false)
+    );
+    assert_eq!(
+        disjoint.record_fault_and_get_hint(&cfg, t0 + 1_000_000, gpu0, &p1, None),
+        (ThrashingHint::None, false)
+    );
+    assert_eq!(
+        disjoint.record_fault_and_get_hint(&cfg, t0 + 2_000_000, ProcessorId::Cpu, &p2, None),
+        (ThrashingHint::None, false)
+    );
+    assert_eq!(
+        disjoint.record_fault_and_get_hint(&cfg, t0 + 3_000_000, gpu0, &p3, None),
+        (ThrashingHint::None, false)
+    );
+    assert!(!disjoint.is_pinned());
+
+    // 2. Pin expiry resets detection counts: same-GPU faults every 10 ms through pin_deadline_ns
+    //    MUST NOT immediately re-pin after expiry.
+    let mut st = BlockThrashingState::empty();
+    let _ = st.record_fault_and_get_hint(&cfg, t0, ProcessorId::Cpu, &p0, None);
+    let _ = st.record_fault_and_get_hint(&cfg, t0 + 1_000_000, gpu0, &p0, None);
+    let _ = st.record_fault_and_get_hint(&cfg, t0 + 2_000_000, ProcessorId::Cpu, &p0, None);
+    let (h, detected) = st.record_fault_and_get_hint(&cfg, t0 + 3_000_000, gpu0, &p0, None);
+    assert!(detected);
+    assert_eq!(
+        h,
+        ThrashingHint::MapRemote {
+            residency: ProcessorId::Cpu
+        }
+    );
+    let deadline = st.pin_deadline_ns;
+    // Issue same-GPU faults every 10 ms up to just before deadline: remains pinned.
+    let mut ts = t0 + 13_000_000;
+    while ts < deadline {
+        let (hp, det) = st.record_fault_and_get_hint(&cfg, ts, gpu0, &p0, None);
+        assert!(!det);
+        assert_eq!(
+            hp,
+            ThrashingHint::MapRemote {
+                residency: ProcessorId::Cpu
+            }
+        );
+        ts += 10_000_000;
+    }
+    // At deadline: pin expires AND detection count resets; same-GPU fault must return None (NOT re-pin!).
+    let (after_h, after_det) = st.record_fault_and_get_hint(&cfg, deadline, gpu0, &p0, None);
+    assert_eq!(after_h, ThrashingHint::None);
+    assert!(!after_det);
+    assert!(!st.is_pinned());
+    // Another same-GPU fault within lapse_ns still returns None.
+    assert_eq!(
+        st.record_fault_and_get_hint(&cfg, deadline + 1_000_000, gpu0, &p0, None),
+        (ThrashingHint::None, false)
+    );
+    assert!(!st.is_pinned());
+}
+
+#[test]
+fn s5_merge_2m_requires_pre_install_invalidate_in_fake_tree() {
+    let mut t = FakeTree::default();
+    map_window(&mut t, WIN, &full(), None, &pte_4k).unwrap();
+    unmap_window(&mut t, WIN, &full());
+    merge_prepare(&mut t, WIN);
+    assert!(t.pending_merge_inval.contains(&WIN));
+
+    // Installing a 2 MiB PTE before invalidating the detached 4 KiB table MUST be rejected.
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k);
+    }));
+    assert!(
+        rejected.is_err(),
+        "FakeTree must reject 2 MiB install without pre-install invalidate"
+    );
+
+    // Once invalidated, installing the 2 MiB PTE succeeds cleanly.
+    t.invalidate();
+    assert_eq!(
+        map_window(&mut t, WIN, &full(), Some(pte_2m()), &pte_4k),
+        Ok(MapResult::Mapped2M)
+    );
 }
