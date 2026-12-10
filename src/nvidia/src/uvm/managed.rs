@@ -2365,10 +2365,14 @@ pub enum PlanOutcome {
     ChannelInvalid,
     /// GPU migration aborted because the block's VRAM data was lost on session stop (`r620_unpublish`).
     LostOnSessionStop,
-    /// Full teardown (or successor-session GPU migration) could not release or free all backing because an unresolved
-    /// CE fence (e.g. an unquiesced prior session or invalid channel) or failed TLB flush still pins it: CPU backing
-    /// may remain attached, while quarantined VRAM is detached from the block without being returned to RM. Unlike
-    /// [`Self::NoOp`], callers MUST still execute any steps emitted in `plan.steps()` (such as `UnmapCpu`,
+    /// Operation was blocked or limited by retained backing because an unresolved CE fence (e.g. an unquiesced
+    /// prior session or invalid channel) or failed TLB flush still pins it:
+    /// - Full teardown: CPU backing may remain attached, and any quarantined VRAM chunk is detached from the block
+    ///   without being returned to RM when an emitted [`PlanStep::QuarantineVramChunk`] step is executed.
+    /// - Successor-session GPU migration, `SET_ACCESSED_BY` GPU mapping, and VRAM eviction: aborted without
+    ///   migrating, mapping, or reclaiming the victim while `unquiesced_session_fence` remains set.
+    ///
+    /// Unlike [`Self::NoOp`], callers MUST still execute any steps emitted in `plan.steps()` (such as `UnmapCpu`,
     /// `RevokeAllGpuTrees`, or `QuarantineVramChunk`).
     BackingRetained,
 }
@@ -3355,6 +3359,27 @@ impl VramLruEntry {
     };
 }
 
+/// Generation-aware token identifying a single eviction pass across [`VramLruHeader::begin_eviction_pass`],
+/// [`VramLruHeader::pick_victim_for_pass`], and [`VramLruHeader::abort_eviction_for_pass`].
+///
+/// Carrying `generation` prevents an in-flight pre-wrap reservation from pass `u32::MAX` from writing its stale
+/// skip tag into the post-wrap generation (`1..`) if aborted after a subsequent pass wraps the 32-bit counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvictionPass {
+    /// Non-zero pass identifier within `generation` (`0` in [`Self::NONE`] disables pass-scoped skipping).
+    pub id: u32,
+    /// Monotonic wrap epoch incremented whenever `next_evict_pass` wraps from `u32::MAX` back to `1` or on reset.
+    pub generation: u64,
+}
+
+impl EvictionPass {
+    /// Sentinel pass token that disables pass-scoped skip checks and skip tagging.
+    pub const NONE: Self = Self {
+        id: 0,
+        generation: 0,
+    };
+}
+
 /// Victim candidate popped by [`VramLruHeader::pick_victim`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VramLruCandidate {
@@ -3389,6 +3414,7 @@ pub struct VramLruHeader {
     in_eviction_count: u32,
     quarantined_count: u32,
     next_evict_pass: u32,
+    evict_pass_gen: u64,
     next_reservation: u64,
     invalid: bool,
 }
@@ -3413,13 +3439,15 @@ impl VramLruHeader {
             in_eviction_count: 0,
             quarantined_count: 0,
             next_evict_pass: 0,
+            evict_pass_gen: 0,
             next_reservation: 0,
             invalid: false,
         }
     }
 
     /// O(1) in-place reset for a fresh GSP session (does not require sweeping the backing slice).
-    /// Preserves `next_reservation` monotonically so stale reservation tokens can never alias across resets.
+    /// Preserves `next_reservation` and advances `evict_pass_gen` monotonically so stale reservation or pass tokens
+    /// can never alias across resets.
     pub fn init_in_place(&mut self) {
         self.unused_head = VRAM_LRU_NONE;
         self.unused_tail = VRAM_LRU_NONE;
@@ -3431,6 +3459,8 @@ impl VramLruHeader {
         self.pinned_count = 0;
         self.in_eviction_count = 0;
         self.quarantined_count = 0;
+        self.next_evict_pass = 0;
+        self.evict_pass_gen = self.evict_pass_gen.wrapping_add(1);
         self.invalid = false;
     }
 
@@ -3721,9 +3751,14 @@ impl VramLruHeader {
         true
     }
 
-    /// Starts a new eviction pass and returns its monotonic non-zero pass ID for O(1) contended-victim skipping
-    /// across [`Self::pick_victim_for_pass`] and [`Self::abort_eviction_for_pass`].
-    pub fn begin_eviction_pass(&mut self, entries: &mut [VramLruEntry]) -> u32 {
+    #[cfg(test)]
+    pub(crate) fn set_next_evict_pass_for_test(&mut self, next: u32) {
+        self.next_evict_pass = next;
+    }
+
+    /// Starts a new eviction pass and returns its generation-aware pass token for O(1) per-candidate
+    /// contended-victim skip checks across [`Self::pick_victim_for_pass`] and [`Self::abort_eviction_for_pass`].
+    pub fn begin_eviction_pass(&mut self, entries: &mut [VramLruEntry]) -> EvictionPass {
         if self.next_evict_pass == u32::MAX {
             let limit = (self.next_fresh as usize).min(entries.len());
             let mut i = 0usize;
@@ -3731,29 +3766,40 @@ impl VramLruHeader {
                 entries[i].skip_pass = 0;
                 i += 1;
             }
+            self.evict_pass_gen = self.evict_pass_gen.wrapping_add(1);
             self.next_evict_pass = 0;
         }
         self.next_evict_pass += 1;
-        self.next_evict_pass
+        EvictionPass {
+            id: self.next_evict_pass,
+            generation: self.evict_pass_gen,
+        }
     }
 
     /// Picks the coldest evictable chunk for `gpu_id` (checking `UNUSED` before `USED`), skipping `exclude` and
-    /// any entry marked contended in `pass_id` (or a newer concurrent pass, `e.skip_pass >= pass_id` when
-    /// `pass_id != 0`) in O(1) per candidate, unlinks it, and transitions it to `InEviction`
-    /// (`uvm_pmm_gpu.c:1417-1537`).
+    /// any entry marked contended in the current wrap epoch at or after `pass.id` (`e.skip_pass >= pass.id` when
+    /// `pass.id != 0` and `pass.generation` matches the current epoch) in O(1) per candidate, unlinks it, and
+    /// transitions it to `InEviction` (`uvm_pmm_gpu.c:1417-1537`).
     ///
     /// Guarantees a pass encountering multiple contended `UNUSED` victims progresses cleanly into `USED` chunks
-    /// in linear time without rescanning an exclusion list and while preserving `UNUSED` entries for later passes.
+    /// without allocating or scanning an exclusion list and while preserving `UNUSED` entries for later passes.
+    /// Each per-candidate tag check is O(1); because each pick restarts from the `UNUSED` then `USED` list heads,
+    /// repeated picks stay O(1) while untried candidates remain at the head (e.g. under `move_to_tail = true`),
+    /// and scan previously tagged entries when crossing an exhausted `UNUSED` list or after `move_to_tail = false`
+    /// head restores.
     pub fn pick_victim_for_pass(
         &mut self,
         entries: &mut [VramLruEntry],
         gpu_id: u32,
         exclude: Option<(u64, u64)>,
-        pass_id: u32,
+        pass: EvictionPass,
     ) -> Option<VramLruCandidate> {
         if self.invalid {
             return None;
         }
+        let check_skip = pass.id != 0
+            && pass.generation == self.evict_pass_gen
+            && pass.id <= self.next_evict_pass;
         for unused in [true, false] {
             let mut cur = if unused {
                 self.unused_head
@@ -3763,7 +3809,7 @@ impl VramLruHeader {
             while cur != VRAM_LRU_NONE && (cur as usize) < entries.len() {
                 let e = entries[cur as usize];
                 let next = e.next;
-                if pass_id != 0 && e.skip_pass >= pass_id {
+                if check_skip && e.skip_pass >= pass.id {
                     cur = next;
                     continue;
                 }
@@ -3793,14 +3839,14 @@ impl VramLruHeader {
         None
     }
 
-    /// Convenience wrapper over [`Self::pick_victim_for_pass`] for single-attempt picks (`pass_id = 0`).
+    /// Convenience wrapper over [`Self::pick_victim_for_pass`] for single-attempt picks ([`EvictionPass::NONE`]).
     pub fn pick_victim(
         &mut self,
         entries: &mut [VramLruEntry],
         gpu_id: u32,
         exclude: Option<(u64, u64)>,
     ) -> Option<VramLruCandidate> {
-        self.pick_victim_for_pass(entries, gpu_id, exclude, 0)
+        self.pick_victim_for_pass(entries, gpu_id, exclude, EvictionPass::NONE)
     }
 
     /// Completes a successful eviction after the victim block has detached its `vram_chunk`: validates `(slot,
@@ -3841,9 +3887,12 @@ impl VramLruHeader {
 
     /// Aborts an in-flight eviction (e.g. victim `BlockGuard::try_lock` contended or CPU alloc failed), validating
     /// `(slot, expected_slab_id, reservation)`, restoring the entry to its original list class (`UNUSED` or `USED`)
-    /// at tail or head, and when `skip_pass != 0`, tagging `skip_pass` so [`Self::pick_victim_for_pass`] skips this
-    /// entry in O(1) for the rest of `skip_pass` while keeping it in its original class for later passes. If the
-    /// pool became `invalid` concurrently, transitions the entry to `Quarantined`.
+    /// at tail or head, and when `pass` belongs to the current wrap epoch (`pass.id != 0`,
+    /// `pass.generation == evict_pass_gen`, `pass.id <= next_evict_pass`), tagging `skip_pass` so
+    /// [`Self::pick_victim_for_pass`] skips this entry in O(1) for the rest of `pass` while keeping it in its
+    /// original class for later passes. An abort with a valid reservation from an earlier wrap epoch still restores
+    /// the victim without writing a stale skip tag into the current generation. If the pool became `invalid`
+    /// concurrently, transitions the entry to `Quarantined`.
     pub fn abort_eviction_for_pass(
         &mut self,
         entries: &mut [VramLruEntry],
@@ -3851,7 +3900,7 @@ impl VramLruHeader {
         expected_slab_id: u32,
         reservation: u64,
         move_to_tail: bool,
-        skip_pass: u32,
+        pass: EvictionPass,
     ) -> bool {
         let idx = slot as usize;
         if idx >= entries.len() || slot >= self.next_fresh || reservation == 0 {
@@ -3866,8 +3915,12 @@ impl VramLruHeader {
         let restore_unused = entries[idx].evicted_from_unused != 0;
         entries[idx].reservation = 0;
         entries[idx].evicted_from_unused = 0;
-        if skip_pass > entries[idx].skip_pass {
-            entries[idx].skip_pass = skip_pass;
+        if pass.id != 0
+            && pass.generation == self.evict_pass_gen
+            && pass.id <= self.next_evict_pass
+            && pass.id > entries[idx].skip_pass
+        {
+            entries[idx].skip_pass = pass.id;
         }
         self.in_eviction_count = self.in_eviction_count.saturating_sub(1);
         if self.invalid {
@@ -3891,7 +3944,7 @@ impl VramLruHeader {
         true
     }
 
-    /// Convenience wrapper over [`Self::abort_eviction_for_pass`] without a pass skip tag (`skip_pass = 0`).
+    /// Convenience wrapper over [`Self::abort_eviction_for_pass`] without a pass skip tag ([`EvictionPass::NONE`]).
     pub fn abort_eviction(
         &mut self,
         entries: &mut [VramLruEntry],
@@ -3906,7 +3959,7 @@ impl VramLruHeader {
             expected_slab_id,
             reservation,
             move_to_tail,
-            0,
+            EvictionPass::NONE,
         )
     }
 
@@ -4085,7 +4138,7 @@ impl<const CAP: usize> VramLru<CAP> {
             .mark_unused(&mut self.entries, slot, expected_slab_id)
     }
 
-    pub fn begin_eviction_pass(&mut self) -> u32 {
+    pub fn begin_eviction_pass(&mut self) -> EvictionPass {
         self.hdr.begin_eviction_pass(&mut self.entries)
     }
 
@@ -4093,10 +4146,10 @@ impl<const CAP: usize> VramLru<CAP> {
         &mut self,
         gpu_id: u32,
         exclude: Option<(u64, u64)>,
-        pass_id: u32,
+        pass: EvictionPass,
     ) -> Option<VramLruCandidate> {
         self.hdr
-            .pick_victim_for_pass(&mut self.entries, gpu_id, exclude, pass_id)
+            .pick_victim_for_pass(&mut self.entries, gpu_id, exclude, pass)
     }
 
     pub fn pick_victim(
@@ -4123,7 +4176,7 @@ impl<const CAP: usize> VramLru<CAP> {
         expected_slab_id: u32,
         reservation: u64,
         move_to_tail: bool,
-        skip_pass: u32,
+        pass: EvictionPass,
     ) -> bool {
         self.hdr.abort_eviction_for_pass(
             &mut self.entries,
@@ -4131,7 +4184,7 @@ impl<const CAP: usize> VramLru<CAP> {
             expected_slab_id,
             reservation,
             move_to_tail,
-            skip_pass,
+            pass,
         )
     }
 

@@ -4973,8 +4973,39 @@ fn s6_vram_lru_contended_unused_victims_progress_to_used_while_preserving_unused
     assert!(lru.mark_unused(sa2, a2.slab_id));
     assert!(lru.check_invariants());
 
-    // Pass 1: O(1) pass-scoped skip tags let two contended UNUSED victims (A1, A2) progress cleanly to
-    // USED chunk B without cycling A1 <-> A2 and without demoting A1/A2 out of the UNUSED class.
+    // Fresh pass (before any contention skip tags exist): verify explicit exclusion independently of `skip_pass`.
+    // 1. A1 (owner 1, 0x2000_0000) is at UNUSED head; excluding (1, 0x2000_0000) must skip A1 and select A2
+    //    (owner 1, 0x2020_0000).
+    // 2. With A2 still reserved, the same exclusion must still skip A1 yet permit B at A1's address under owner 2.
+    let pass0 = lru.begin_eviction_pass();
+    let ex1 = lru
+        .pick_victim_for_pass(0, Some((1, 0x2000_0000)), pass0)
+        .unwrap();
+    assert_eq!(ex1.chunk, a2);
+    assert!(ex1.was_unused);
+    let ex2 = lru
+        .pick_victim_for_pass(0, Some((1, 0x2000_0000)), pass0)
+        .unwrap();
+    assert_eq!(ex2.chunk, b);
+    assert!(!ex2.was_unused);
+    assert!(lru.abort_eviction_for_pass(
+        ex2.slot,
+        b.slab_id,
+        ex2.reservation,
+        false,
+        EvictionPass::NONE,
+    ));
+    assert!(lru.abort_eviction_for_pass(
+        ex1.slot,
+        a2.slab_id,
+        ex1.reservation,
+        true,
+        EvictionPass::NONE,
+    ));
+    assert!(lru.check_invariants());
+
+    // Pass 1: O(1) per-candidate pass-scoped skip tags let two contended UNUSED victims (A1, A2) progress cleanly
+    // to USED chunk B without cycling A1 <-> A2 and without demoting A1/A2 out of the UNUSED class.
     let pass1 = lru.begin_eviction_pass();
     let c1 = lru
         .pick_victim_for_pass(0, Some((99, 0x9000_0000)), pass1)
@@ -4996,10 +5027,16 @@ fn s6_vram_lru_contended_unused_victims_progress_to_used_while_preserving_unused
         .unwrap();
     assert_eq!(c3.chunk, b);
     assert!(!c3.was_unused);
-    assert!(lru.abort_eviction_for_pass(c3.slot, b.slab_id, c3.reservation, false, 0));
+    assert!(lru.abort_eviction_for_pass(
+        c3.slot,
+        b.slab_id,
+        c3.reservation,
+        false,
+        EvictionPass::NONE,
+    ));
     assert!(lru.check_invariants());
 
-    // Pass 2 (fresh pass): A1 and A2 BOTH retained their UNUSED class and are picked ahead of B in O(1)!
+    // Pass 2 (fresh pass): A1 and A2 BOTH retained their UNUSED class and are picked ahead of B!
     assert_eq!(lru.entries[sa1 as usize].state, LRU_STATE_UNUSED);
     assert_eq!(lru.entries[sa2 as usize].state, LRU_STATE_UNUSED);
     let pass2 = lru.begin_eviction_pass();
@@ -5012,6 +5049,61 @@ fn s6_vram_lru_contended_unused_victims_progress_to_used_while_preserving_unused
     let next3 = lru.pick_victim_for_pass(0, None, pass2).unwrap();
     assert_eq!(next3.chunk, b);
     assert!(!next3.was_unused);
+    assert!(lru.check_invariants());
+}
+
+#[test]
+fn s6_vram_lru_pre_wrap_abort_restores_victim_without_poisoning_post_wrap_pass() {
+    let mut lru: VramLru<4> = VramLru::new();
+    let v = VramChunk::new(0, 31, 0x2000_0000);
+    let sv = lru.register(v, 7, 0x4000_0000, false).unwrap();
+    assert!(lru.mark_unused(sv, v.slab_id));
+
+    // Start pass u32::MAX in generation 0 and reserve the only eligible victim.
+    lru.hdr.set_next_evict_pass_for_test(u32::MAX - 1);
+    let pass_pre = lru.begin_eviction_pass();
+    assert_eq!(pass_pre.id, u32::MAX);
+    assert_eq!(pass_pre.generation, 0);
+    let cand = lru.pick_victim_for_pass(0, None, pass_pre).unwrap();
+    assert_eq!(cand.chunk, v);
+    assert!(cand.was_unused);
+
+    // Another caller begins a pass that wraps 32-bit pass IDs into generation 1 (clearing tags while leaving
+    // pass_pre's reservation intact).
+    let pass_post = lru.begin_eviction_pass();
+    assert_eq!(pass_post.id, 1);
+    assert_eq!(pass_post.generation, 1);
+    assert!(lru.pick_victim_for_pass(0, None, pass_post).is_none());
+
+    // Pre-wrap caller aborts with its still-valid reservation: must restore victim to UNUSED WITHOUT writing
+    // stale u32::MAX into generation 1's skip_pass!
+    assert!(lru.abort_eviction_for_pass(cand.slot, v.slab_id, cand.reservation, false, pass_pre));
+    assert_eq!(lru.entries[sv as usize].state, LRU_STATE_UNUSED);
+    assert_eq!(lru.entries[sv as usize].skip_pass, 0);
+    assert!(lru.check_invariants());
+
+    // Post-wrap pass 1 (and subsequent passes) immediately pick the restored victim.
+    let picked = lru.pick_victim_for_pass(0, None, pass_post).unwrap();
+    assert_eq!(picked.chunk, v);
+    assert!(picked.was_unused);
+
+    // A fabricated future pass ID in the current generation cannot write a poison skip tag either.
+    let future_pass = EvictionPass {
+        id: 99,
+        generation: pass_post.generation,
+    };
+    assert!(lru.abort_eviction_for_pass(
+        picked.slot,
+        v.slab_id,
+        picked.reservation,
+        false,
+        future_pass,
+    ));
+    assert_eq!(lru.entries[sv as usize].skip_pass, 0);
+    assert_eq!(
+        lru.pick_victim_for_pass(0, None, pass_post).unwrap().chunk,
+        v
+    );
     assert!(lru.check_invariants());
 }
 
