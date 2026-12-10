@@ -573,4 +573,22 @@ fn profile_620_and_621_control_diffs_and_guards() {
         assert!(!cache.get(0, fb_info, false, &mut fb_block));
     }
     profile::set_thread_override(None);
+
+    // GPU_GET_INFO_V2 index 0x48 (GPU_CXL_DEVICE): rejected on 564 B (580) and 580 B (615)
+    // layouts, accepted (0) on 588 B (620+) layouts including R620-on-R580.
+    for (len, want) in [
+        (564usize, crate::rmapi::status::INVALID_ARGUMENT),
+        (580, crate::rmapi::status::INVALID_ARGUMENT),
+        (588, crate::rmapi::status::OK),
+    ] {
+        let mut storage = [0u8; 588];
+        let buf = &mut storage[..len];
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x48u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        assert_eq!(crate::rmapi::gpu::gpu_info_v2(buf), want, "len={len}");
+        if want == crate::rmapi::status::OK {
+            assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), 0);
+        }
+    }
 }
