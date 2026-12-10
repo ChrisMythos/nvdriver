@@ -15,10 +15,10 @@ usage: gen_uvm_prefetch_vectors.py [--check] [--run-oracle] [--tree OGKM_620]
 Requires explicit execution opt-in (`--run-oracle` or `NV_RS_RUN_STOCK_ORACLE=1`) AND an explicit
 `--tree` or `$NV_RS_OGKM_620` path (never auto-discovers sibling directories, and never treats
 `$NV_RS_OGKM_620` alone as permission to compile/execute external C). Without execution opt-in and
-without `--tree`, `--check` prints SKIP (after failing if a stale `$NV_RS_OGKM_620` points to a
-missing tree); when opted in (or when `--tree` is explicitly passed), missing/modified inputs fail
-non-zero and every stock input is read once and verified against its pinned 620.73.04 SHA-256
-BEFORE extracting, compiling, or running C code.
+without `--tree`, `--check` prints SKIP without inspecting `$NV_RS_OGKM_620`; when opted in (or
+when `--tree` is explicitly passed), missing/modified inputs fail non-zero and every stock input
+is read once and verified against its pinned 620.73.04 SHA-256 BEFORE extracting, compiling, or
+running C code.
 """
 import argparse
 import hashlib
@@ -193,16 +193,16 @@ def main():
     p.add_argument("--tree", type=Path, default=None)
     a = p.parse_args()
     run_oracle = a.run_oracle or os.environ.get("NV_RS_RUN_STOCK_ORACLE") == "1"
-    env_tree = os.environ.get("NV_RS_OGKM_620")
-    tree = a.tree if a.tree is not None else (Path(env_tree) if env_tree else None)
-    if tree is not None and not (tree / PREFETCH_C).is_file():
-        sys.exit(f"no open-gpu-kernel-modules 620 tree at {tree}")
     if a.check and not run_oracle and a.tree is None:
         print(
             "SKIP: set NV_RS_RUN_STOCK_ORACLE=1 with NV_RS_OGKM_620 (or pass --run-oracle --tree <dir>) "
             "to compile and verify prefetch_vectors.rs against stock 620.73.04"
         )
         return
+    env_tree = os.environ.get("NV_RS_OGKM_620")
+    tree = a.tree if a.tree is not None else (Path(env_tree) if env_tree else None)
+    if tree is not None and not (tree / PREFETCH_C).is_file():
+        sys.exit(f"no open-gpu-kernel-modules 620 tree at {tree}")
     if tree is None:
         sys.exit("set NV_RS_OGKM_620 or --tree to an unmodified open-gpu-kernel-modules 620.73.04 checkout")
     if not run_oracle:
@@ -213,7 +213,11 @@ def main():
     text = generate(tree)
     if a.check:
         if not OUT.is_file() or OUT.read_text() != text:
-            sys.exit(f"{OUT.relative_to(ROOT)} differs from the stock C oracle; rerun tools/gen_uvm_prefetch_vectors.py")
+            sys.exit(
+                f"{OUT.relative_to(ROOT)} differs from the stock C oracle; "
+                "rerun the same tools/gen_uvm_prefetch_vectors.py invocation without --check "
+                "(keeping --run-oracle/NV_RS_RUN_STOCK_ORACLE=1 and --tree/NV_RS_OGKM_620 unchanged)"
+            )
         print("prefetch_vectors.rs matches the stock C oracle")
     else:
         atomic_write_text(OUT, text)

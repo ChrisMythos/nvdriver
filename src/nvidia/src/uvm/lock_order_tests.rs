@@ -3,6 +3,9 @@
 //! violation.
 extern crate std;
 
+use std::vec;
+use std::vec::Vec;
+
 use super::lock_order::*;
 
 #[test]
@@ -524,7 +527,7 @@ fn s5_paths_obey_vram_pool_and_migrate_lock_rules() {
     assert!(refill.steps.contains(&Step::Take(Lock::VramPool)));
 
     // 2. uvm_migrate_cpu: RmapiNode -> MmapLock -> Uvm -> ManagedRead -> Block -> Pt / Push,
-    //    and MmapLock MUST remain held through the CE wait and all block migration steps.
+    //    and MmapLock MUST remain held through the CE copy+wait push and all block migration steps.
     let mig_cpu = path("uvm_migrate_cpu");
     assert!(!mig_cpu.servicer);
     assert_eq!(check(mig_cpu), None);
@@ -534,24 +537,35 @@ fn s5_paths_obey_vram_pool_and_migrate_lock_rules() {
     let uvm = pos(mig_cpu, Step::Take(Lock::Uvm));
     let mread = pos(mig_cpu, Step::Take(Lock::ManagedRead));
     let blk = pos(mig_cpu, Step::Take(Lock::Block));
-    let last_push = mig_cpu
-        .steps
+    let pt_drop = pos(mig_cpu, Step::Drop(Lock::Pt));
+    let revoke_push = mig_cpu.steps[pt_drop + 1..]
         .iter()
-        .rposition(|s| *s == Step::Push)
-        .unwrap();
+        .position(|s| *s == Step::Push)
+        .map(|o| pt_drop + 1 + o)
+        .expect("uvm_migrate_cpu must push downgrade invalidate after Drop(Pt)");
+    let cpu_dma_take = pos(mig_cpu, Step::Take(Lock::CpuDma));
+    let cpu_dma_drop = pos(mig_cpu, Step::Drop(Lock::CpuDma));
     let blk_drop = pos(mig_cpu, Step::Drop(Lock::Block));
+    let ce_copy_push = mig_cpu.steps[cpu_dma_drop + 1..blk_drop]
+        .iter()
+        .position(|s| *s == Step::Push)
+        .map(|o| cpu_dma_drop + 1 + o)
+        .expect("uvm_migrate_cpu must push CE copy+wait after CpuDma setup and before Drop(Block)");
     let mread_drop = pos(mig_cpu, Step::Drop(Lock::ManagedRead));
     let uvm_drop = pos(mig_cpu, Step::Drop(Lock::Uvm));
     let mmap_drop = pos(mig_cpu, Step::Drop(Lock::MmapLock));
     assert!(rm < mmap && mmap < uvm && uvm < mread && mread < blk);
-    assert!(mig_cpu.steps.contains(&Step::Take(Lock::Pt)));
-    assert!(mig_cpu.steps.contains(&Step::Push));
     assert!(
-        last_push < blk_drop
+        blk < pt_drop
+            && pt_drop < revoke_push
+            && revoke_push < cpu_dma_take
+            && cpu_dma_take < cpu_dma_drop
+            && cpu_dma_drop < ce_copy_push
+            && ce_copy_push < blk_drop
             && blk_drop < mread_drop
             && mread_drop < uvm_drop
             && uvm_drop < mmap_drop,
-        "MmapLock must remain held until after CE wait and all block migration steps finish"
+        "MmapLock must remain held through distinct revoke and CE copy+wait pushes until all block migration steps finish"
     );
 
     // 3. servicer_s5_gpu_fault: servicer=true, takes FaultService -> ManagedRead -> Block -> VramPool / Pt / Push.
@@ -612,34 +626,29 @@ fn s6_eviction_and_thrashing_paths_are_deadlock_free() {
         assert_eq!(p.servicer, expect_servicer, "{prefix}");
         assert_eq!(check(p), None, "{prefix}");
 
-        // Verify strictly at most 1 Block held at any point, 3 nonoverlapping Block holds
-        // (faulting Take -> Drop -> victim selection under VramPool -> victim TryTake -> Drop -> re-acquire faulting),
-        // AND that victim selection runs strictly between releasing the faulting Block and try-locking the victim.
+        // Verify strictly at most 1 Block held at any point, the exact 3-step Block acquisition sequence
+        // [Take(faulting), TryTake(victim), Take(reacquire faulting)], AND that victim selection under VramPool
+        // runs strictly between releasing the faulting Block and try-locking the victim with block_depth == 0.
         let mut block_depth = 0usize;
-        let mut block_takes = 0usize;
+        let mut depth_before = Vec::with_capacity(p.steps.len());
+        let mut block_acqs = Vec::new();
         let mut fault_block_drop = None;
-        let mut victim_try_take = None;
         for (idx, s) in p.steps.iter().enumerate() {
+            depth_before.push(block_depth);
             match *s {
-                Step::Take(Lock::Block) => {
+                Step::Take(Lock::Block) | Step::TryTake(Lock::Block) => {
                     assert_eq!(
                         block_depth, 0,
-                        "{prefix}: must drop faulting Block before acquiring another Block"
+                        "{prefix}: must drop previous Block before acquiring {s:?} at step {idx}"
                     );
                     block_depth += 1;
-                    block_takes += 1;
-                }
-                Step::TryTake(Lock::Block) => {
-                    assert_eq!(
-                        block_depth, 0,
-                        "{prefix}: must drop faulting Block before try-locking victim Block"
-                    );
-                    block_depth += 1;
-                    block_takes += 1;
-                    victim_try_take = Some(idx);
+                    block_acqs.push((idx, *s));
                 }
                 Step::Drop(Lock::Block) => {
-                    assert_eq!(block_depth, 1, "{prefix}: unmatched Block drop");
+                    assert_eq!(
+                        block_depth, 1,
+                        "{prefix}: unmatched Block drop at step {idx}"
+                    );
                     block_depth -= 1;
                     if fault_block_drop.is_none() {
                         fault_block_drop = Some(idx);
@@ -649,12 +658,18 @@ fn s6_eviction_and_thrashing_paths_are_deadlock_free() {
             }
         }
         assert_eq!(block_depth, 0, "{prefix}: leaked Block");
-        assert!(
-            block_takes >= 3,
-            "{prefix}: expected faulting -> victim -> faulting Block sequence, got {block_takes}"
+        let acq_kinds: Vec<Step> = block_acqs.iter().map(|&(_, s)| s).collect();
+        assert_eq!(
+            acq_kinds,
+            vec![
+                Step::Take(Lock::Block),
+                Step::TryTake(Lock::Block),
+                Step::Take(Lock::Block),
+            ],
+            "{prefix}: expected exact Block acquisition sequence [Take, TryTake, Take]"
         );
         let fdrop = fault_block_drop.expect("faulting Block drop");
-        let vtry = victim_try_take.expect("victim TryTake(Block)");
+        let vtry = block_acqs[1].0;
         assert!(
             fdrop < vtry,
             "{prefix}: victim TryTake must follow faulting Block drop"
@@ -672,10 +687,24 @@ fn s6_eviction_and_thrashing_paths_are_deadlock_free() {
             pick_take < pick_drop,
             "{prefix}: victim VramPool must drop before TryTake(Block)"
         );
+        let abs_pick_take = fdrop + 1 + pick_take;
+        let abs_pick_drop = fdrop + 1 + pick_drop;
+        for (step_idx, &depth) in depth_before[abs_pick_take..=abs_pick_drop]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                depth,
+                0,
+                "{prefix}: victim selection VramPool hold must run with no Block held (step {})",
+                abs_pick_take + step_idx
+            );
+        }
     }
 
-    // Contended S6 victim try-lock paths: drop faulting Block -> pick under VramPool -> TryTakeContended(Block)
-    // -> abort back to LRU under VramPool -> re-acquire faulting Block cleanly with zero nested Blocks.
+    // Contended S6 victim try-lock paths: drop faulting Block -> pick under VramPool (block_depth == 0)
+    // -> TryTakeContended(Block) -> abort back to LRU under VramPool (block_depth == 0)
+    // -> re-acquire faulting Block cleanly with exact Block sequence [Take, TryTakeContended, Take].
     for (prefix, expect_servicer) in [
         ("servicer_s6_evict_contended", true),
         ("uvm_migrate_gpu_s6_evict_contended", false),
@@ -683,27 +712,109 @@ fn s6_eviction_and_thrashing_paths_are_deadlock_free() {
         let p = path(prefix);
         assert_eq!(p.servicer, expect_servicer, "{prefix}");
         assert_eq!(check(p), None, "{prefix}");
-        let fdrop = p
-            .steps
-            .iter()
-            .position(|s| *s == Step::Drop(Lock::Block))
-            .unwrap();
-        let contended = p
-            .steps
-            .iter()
-            .position(|s| *s == Step::TryTakeContended(Lock::Block))
-            .unwrap();
-        let reacquire = p.steps[contended + 1..]
-            .iter()
-            .position(|s| *s == Step::Take(Lock::Block))
-            .map(|o| contended + 1 + o)
-            .unwrap();
+        let mut block_depth = 0usize;
+        let mut depth_before = Vec::with_capacity(p.steps.len());
+        let mut block_acqs = Vec::new();
+        let mut fault_block_drop = None;
+        for (idx, s) in p.steps.iter().enumerate() {
+            depth_before.push(block_depth);
+            match *s {
+                Step::Take(Lock::Block) | Step::TryTake(Lock::Block) => {
+                    assert_eq!(
+                        block_depth, 0,
+                        "{prefix}: must hold no Block before {s:?} at step {idx}"
+                    );
+                    block_depth += 1;
+                    block_acqs.push((idx, *s));
+                }
+                Step::TryTakeContended(Lock::Block) => {
+                    assert_eq!(
+                        block_depth, 0,
+                        "{prefix}: must hold no Block before TryTakeContended(Block) at step {idx}"
+                    );
+                    block_acqs.push((idx, *s));
+                }
+                Step::Drop(Lock::Block) => {
+                    assert_eq!(
+                        block_depth, 1,
+                        "{prefix}: unmatched Block drop at step {idx}"
+                    );
+                    block_depth -= 1;
+                    if fault_block_drop.is_none() {
+                        fault_block_drop = Some(idx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(block_depth, 0, "{prefix}: leaked Block");
+        let acq_kinds: Vec<Step> = block_acqs.iter().map(|&(_, s)| s).collect();
+        assert_eq!(
+            acq_kinds,
+            vec![
+                Step::Take(Lock::Block),
+                Step::TryTakeContended(Lock::Block),
+                Step::Take(Lock::Block),
+            ],
+            "{prefix}: expected exact Block sequence [Take, TryTakeContended, Take]"
+        );
+        let fdrop = fault_block_drop.expect("faulting Block drop");
+        let contended = block_acqs[1].0;
+        let reacquire = block_acqs[2].0;
         assert!(fdrop < contended && contended < reacquire);
-        // Victim selection VramPool hold lies strictly in (fdrop..contended), and abort VramPool hold in (contended..reacquire).
-        assert!(p.steps[fdrop + 1..contended].contains(&Step::Take(Lock::VramPool)));
-        assert!(p.steps[fdrop + 1..contended].contains(&Step::Drop(Lock::VramPool)));
-        assert!(p.steps[contended + 1..reacquire].contains(&Step::Take(Lock::VramPool)));
-        assert!(p.steps[contended + 1..reacquire].contains(&Step::Drop(Lock::VramPool)));
+
+        // Victim selection VramPool hold lies strictly in (fdrop..contended) with block_depth == 0.
+        let pick_window = &p.steps[fdrop + 1..contended];
+        let pick_take = pick_window
+            .iter()
+            .position(|s| *s == Step::Take(Lock::VramPool))
+            .expect("victim-selection Take(VramPool) before TryTakeContended(Block)");
+        let pick_drop = pick_window
+            .iter()
+            .position(|s| *s == Step::Drop(Lock::VramPool))
+            .expect("victim-selection Drop(VramPool) before TryTakeContended(Block)");
+        assert!(
+            pick_take < pick_drop,
+            "{prefix}: pick VramPool out of order"
+        );
+        for (step_idx, &depth) in depth_before[fdrop + 1 + pick_take..=fdrop + 1 + pick_drop]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                depth,
+                0,
+                "{prefix}: contended victim selection VramPool hold must run with no Block held (step {})",
+                fdrop + 1 + pick_take + step_idx
+            );
+        }
+
+        // Abort VramPool hold lies strictly in (contended..reacquire) with block_depth == 0.
+        let abort_window = &p.steps[contended + 1..reacquire];
+        let abort_take = abort_window
+            .iter()
+            .position(|s| *s == Step::Take(Lock::VramPool))
+            .expect("abort Take(VramPool) after TryTakeContended(Block)");
+        let abort_drop = abort_window
+            .iter()
+            .position(|s| *s == Step::Drop(Lock::VramPool))
+            .expect("abort Drop(VramPool) before faulting Block reacquire");
+        assert!(
+            abort_take < abort_drop,
+            "{prefix}: abort VramPool out of order"
+        );
+        for (step_idx, &depth) in depth_before
+            [contended + 1 + abort_take..=contended + 1 + abort_drop]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                depth,
+                0,
+                "{prefix}: contended abort VramPool hold must run with no Block held (step {})",
+                contended + 1 + abort_take + step_idx
+            );
+        }
     }
 
     let thrash_gpu = path("servicer_s6_thrash_remote_map");

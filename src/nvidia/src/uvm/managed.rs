@@ -2055,6 +2055,10 @@ pub struct BlockResidency {
     pub has_cpu_chunk: bool,
     pub cpu_chunk_order9: bool,
     pub lost_on_session_stop: bool,
+    /// `true` once an unquiesced session stop (`mark_lost_on_session_stop(false)`) or a cross-session fence overwrite
+    /// leaves an unresolved prior-session CE DMA fence targeting this block's backing; never cleared by successor
+    /// session residency updates so teardown never prematurely frees retained CPU backing or releases VRAM.
+    pub unquiesced_session_fence: bool,
     pub last_ce_payload: u64,
     /// GSP session identifier in which `last_ce_payload` was issued (`0` when no CE fence is pending).
     pub last_ce_session: u64,
@@ -2078,6 +2082,7 @@ impl BlockResidency {
             has_cpu_chunk: false,
             cpu_chunk_order9: false,
             lost_on_session_stop: false,
+            unquiesced_session_fence: false,
             last_ce_payload: 0,
             last_ce_session: 0,
         }
@@ -2094,6 +2099,7 @@ impl BlockResidency {
         self.has_cpu_chunk = false;
         self.cpu_chunk_order9 = false;
         self.lost_on_session_stop = false;
+        self.unquiesced_session_fence = false;
         self.last_ce_payload = 0;
         self.last_ce_session = 0;
     }
@@ -2200,6 +2206,9 @@ impl BlockResidency {
             self.gpu_resident.words[w] |= m;
         }
         if ce_payload != 0 {
+            if self.last_ce_payload != 0 && self.last_ce_session != ce_session {
+                self.unquiesced_session_fence = true;
+            }
             self.last_ce_payload = ce_payload;
             self.last_ce_session = ce_session;
         }
@@ -2220,6 +2229,9 @@ impl BlockResidency {
         if let Some(p) = ce_payload
             && p != 0
         {
+            if self.last_ce_payload != 0 && self.last_ce_session != ce_session {
+                self.unquiesced_session_fence = true;
+            }
             self.last_ce_payload = p;
             self.last_ce_session = ce_session;
         }
@@ -2277,6 +2289,8 @@ impl BlockResidency {
         if ce_quiesced {
             self.last_ce_payload = 0;
             self.last_ce_session = 0;
+        } else if self.last_ce_payload != 0 {
+            self.unquiesced_session_fence = true;
         }
     }
 
@@ -2351,6 +2365,10 @@ pub enum PlanOutcome {
     ChannelInvalid,
     /// GPU migration aborted because the block's VRAM data was lost on session stop (`r620_unpublish`).
     LostOnSessionStop,
+    /// Full teardown (or successor-session GPU migration) could not release or reuse backing because an unresolved CE
+    /// fence (e.g. an unquiesced prior session or invalid channel) or failed TLB flush still pins the block's backing.
+    /// Unlike [`Self::NoOp`], backing remains attached and retained/quarantined.
+    BackingRetained,
 }
 
 /// One atomic step of an S5 block migration or teardown plan (`size_of::<PlanStep>() <= 24`).
@@ -2483,6 +2501,10 @@ impl MigrationPlan {
         self.outcome = outcome;
     }
 
+    fn set_outcome(&mut self, outcome: PlanOutcome) {
+        self.outcome = outcome;
+    }
+
     fn push(&mut self, step: PlanStep) {
         let idx = self.len as usize;
         debug_assert!(idx < MAX_PLAN_STEPS);
@@ -2603,6 +2625,10 @@ pub fn plan_make_resident_gpu_into(
     }
     if !ctx.uvm_ch_valid {
         plan.init_in_place(PlanOutcome::ChannelInvalid);
+        return;
+    }
+    if state.unquiesced_session_fence {
+        plan.init_in_place(PlanOutcome::BackingRetained);
         return;
     }
 
@@ -3067,7 +3093,9 @@ pub fn plan_block_teardown_into(
             if let Some(chunk) = state.vram_chunk {
                 plan.push(PlanStep::QuarantineVramChunk { chunk });
             }
-            if plan.is_empty() {
+            if state.has_cpu_chunk {
+                plan.set_outcome(PlanOutcome::BackingRetained);
+            } else if plan.is_empty() {
                 plan.init_in_place(PlanOutcome::NoOp);
             }
             return;
@@ -3084,7 +3112,9 @@ pub fn plan_block_teardown_into(
     }
 
     let has_fence = state.last_ce_payload != 0;
+    let foreign_session_fence = has_fence && state.last_ce_session != ctx.uvm_ch_session;
     let same_session = !has_fence || state.last_ce_session == ctx.uvm_ch_session;
+    let unresolved_foreign_fence = state.unquiesced_session_fence || foreign_session_fence;
     let ce_done = !has_fence
         || (same_session && ce_payload_reached(ctx.uvm_ch_progress, state.last_ce_payload));
     if same_session && ctx.uvm_ch_valid && !ce_done {
@@ -3095,20 +3125,29 @@ pub fn plan_block_teardown_into(
 
     // Free CPU chunks only when CE is guaranteed not to be DMA-ing into them (I4):
     // never wait on or trust a different GSP session's semaphore progress for an unquiesced fence.
-    if state.has_cpu_chunk && (ce_done || (same_session && ctx.uvm_ch_valid)) {
-        plan.push(PlanStep::FreeCpuChunks);
+    let can_free_cpu = !unresolved_foreign_fence && (ce_done || (same_session && ctx.uvm_ch_valid));
+    let mut cpu_retained = false;
+    if state.has_cpu_chunk {
+        if can_free_cpu {
+            plan.push(PlanStep::FreeCpuChunks);
+        } else {
+            cpu_retained = true;
+        }
     }
 
+    // Release VRAM only when UvmCh is healthy AND no unresolved foreign-session fence remains (I4);
+    // otherwise quarantine forever so the chunk is never returned to RM while DMA may still target it.
     if let Some(chunk) = state.vram_chunk {
-        if ctx.uvm_ch_valid {
+        if ctx.uvm_ch_valid && !unresolved_foreign_fence {
             plan.push(PlanStep::ReleaseVramChunk { chunk });
         } else {
-            // UvmCh::Invalid: quarantine forever, NEVER return to RM Table (I4).
             plan.push(PlanStep::QuarantineVramChunk { chunk });
         }
     }
 
-    if plan.is_empty() {
+    if cpu_retained {
+        plan.set_outcome(PlanOutcome::BackingRetained);
+    } else if plan.is_empty() {
         plan.init_in_place(PlanOutcome::NoOp);
     }
 }
@@ -3140,6 +3179,10 @@ pub fn plan_set_accessed_by_gpu_into(
     masks.clear_in_place();
     if state.lost_on_session_stop {
         plan.init_in_place(PlanOutcome::LostOnSessionStop);
+        return;
+    }
+    if state.unquiesced_session_fence {
+        plan.init_in_place(PlanOutcome::BackingRetained);
         return;
     }
 
@@ -3259,11 +3302,11 @@ pub const VRAM_LRU_CAP: usize = 16384;
 /// Bounded number of skipped candidates per eviction pass before falling back to sysmem (prevents unbounded scans).
 pub const VRAM_EVICT_MAX_ATTEMPTS: usize = 16;
 
-const LRU_STATE_FREE: u8 = 0;
-const LRU_STATE_USED: u8 = 1;
-const LRU_STATE_UNUSED: u8 = 2;
-const LRU_STATE_IN_EVICTION: u8 = 3;
-const LRU_STATE_QUARANTINED: u8 = 4;
+pub const LRU_STATE_FREE: u8 = 0;
+pub const LRU_STATE_USED: u8 = 1;
+pub const LRU_STATE_UNUSED: u8 = 2;
+pub const LRU_STATE_IN_EVICTION: u8 = 3;
+pub const LRU_STATE_QUARANTINED: u8 = 4;
 
 /// One slot in the S6 LRU VRAM eviction table (56 bytes; kept off the kernel stack in a `kvzalloc` array).
 #[repr(C)]
@@ -3282,7 +3325,9 @@ pub struct VramLruEntry {
     /// `uvm_pmm_gpu.c:1405`); pinned entries are unlinked from the evictable lists so they are never evicted.
     pub pin_count: u16,
     pub state: u8,
-    pub _pad: u8,
+    /// Non-zero while `state == LRU_STATE_IN_EVICTION` if the victim was popped from the `UNUSED` priority list, so
+    /// [`VramLruHeader::abort_eviction`] restores it to its original list class rather than demoting it to `USED`.
+    pub evicted_from_unused: u8,
 }
 
 impl VramLruEntry {
@@ -3295,7 +3340,7 @@ impl VramLruEntry {
         next: VRAM_LRU_NONE,
         pin_count: 0,
         state: LRU_STATE_FREE,
-        _pad: 0,
+        evicted_from_unused: 0,
     };
 }
 
@@ -3531,7 +3576,7 @@ impl VramLruHeader {
             next: VRAM_LRU_NONE,
             pin_count: u16::from(pinned),
             state: LRU_STATE_USED,
-            _pad: 0,
+            evicted_from_unused: 0,
         };
         self.active_count = self.active_count.saturating_add(1);
         if pinned {
@@ -3692,6 +3737,7 @@ impl VramLruHeader {
                     self.next_reservation = reservation;
                     entries[cur as usize].state = LRU_STATE_IN_EVICTION;
                     entries[cur as usize].reservation = reservation;
+                    entries[cur as usize].evicted_from_unused = u8::from(unused);
                     self.in_eviction_count = self.in_eviction_count.saturating_add(1);
                     return Some(VramLruCandidate {
                         slot: cur,
@@ -3736,6 +3782,7 @@ impl VramLruHeader {
         if self.invalid {
             entries[idx].state = LRU_STATE_QUARANTINED;
             entries[idx].reservation = 0;
+            entries[idx].evicted_from_unused = 0;
             self.quarantined_count = self.quarantined_count.saturating_add(1);
             return false;
         }
@@ -3765,7 +3812,9 @@ impl VramLruHeader {
         {
             return false;
         }
+        let restore_unused = entries[idx].evicted_from_unused != 0;
         entries[idx].reservation = 0;
+        entries[idx].evicted_from_unused = 0;
         self.in_eviction_count = self.in_eviction_count.saturating_sub(1);
         if self.invalid {
             entries[idx].state = LRU_STATE_QUARANTINED;
@@ -3773,12 +3822,16 @@ impl VramLruHeader {
             self.quarantined_count = self.quarantined_count.saturating_add(1);
             return true;
         }
-        entries[idx].state = LRU_STATE_USED;
+        entries[idx].state = if restore_unused {
+            LRU_STATE_UNUSED
+        } else {
+            LRU_STATE_USED
+        };
         if entries[idx].pin_count == 0 {
             if move_to_tail {
-                self.list_link_tail(entries, slot, false);
+                self.list_link_tail(entries, slot, restore_unused);
             } else {
-                self.list_link_head(entries, slot, false);
+                self.list_link_head(entries, slot, restore_unused);
             }
         }
         true
@@ -4047,6 +4100,10 @@ pub fn plan_evict_block_to_cpu_into(
         plan.init_in_place(PlanOutcome::ChannelInvalid);
         return;
     }
+    if state.unquiesced_session_fence {
+        plan.init_in_place(PlanOutcome::BackingRetained);
+        return;
+    }
     let Some(chunk) = state.vram_chunk else {
         plan.init_in_place(PlanOutcome::NoOp);
         return;
@@ -4289,6 +4346,10 @@ impl BlockThrashingState {
             self.page_consecutive[i] = 0;
             i += 1;
         }
+        // Keep active pin exclusions while pinned; otherwise clear expired prefetch exclusions with history.
+        if !self.pinned {
+            self.thrashing_pages.clear_all_in_place();
+        }
     }
 
     /// Zeroes all tracking fields in place without building a stack temporary.
@@ -4358,32 +4419,40 @@ impl BlockThrashingState {
         requester
     }
 
-    /// Records a fault/migration event by `requester` on `pages` at monotonic timestamp `now_ns` and returns
+    /// Records a fault/migration event by `requester` on `pages` at monotonic timestamp `now_ns`, writes the exact
+    /// subset of `pages` covered by the returned mitigation hint into `mitigated_pages`, and returns
     /// `(hint, newly_detected)`.
     ///
     /// - History (`last_event_ns`, `last_proc`, `consecutive_events`, `page_procs`) is tracked per page so disjoint
     ///   pages touched by different processors never false-trigger thrashing.
+    /// - Only pages already present in `self.pinned_pages` (while pinned) receive an active pin's hint directly;
+    ///   unrelated faulting pages still pass through per-page detection and enter `pinned_pages` / `thrashing_pages`
+    ///   ONLY if they reach `cfg.threshold`.
     /// - Same-processor repeated faults do NOT advance a page's `consecutive_events`.
     /// - Cross-processor faults on the same page within `cfg.lapse_ns` increment that page's counter (saturating at 7).
     /// - Reaching `cfg.threshold` pins on the common accessible residency (`Cpu` on discrete PCIe) and returns
     ///   `ThrashingHint::MapRemote { residency: Cpu }` to remote requesters or `ThrashingHint::Pin { residency: Cpu }`
-    ///   to local requesters.
-    /// - Pin expiry clears both pin state and detection counters so re-pinning requires fresh cross-processor faults.
+    ///   to local requesters, scoped strictly to `mitigated_pages`.
+    /// - Pin expiry clears pin state, `thrashing_pages` prefetch exclusions, and detection counters so re-pinning
+    ///   requires fresh cross-processor faults.
     /// - Explicit eviction (`UVM_MAKE_RESIDENT_CAUSE_EVICTION`) must NOT call this method (`uvm_perf_thrashing.c:1278`).
-    pub fn record_fault_and_get_hint(
+    pub fn record_fault_and_get_hint_into(
         &mut self,
         cfg: &ThrashingConfig,
         now_ns: u64,
         requester: ProcessorId,
         pages: &PageMask,
         preferred_location: Option<ProcessorId>,
+        mitigated_pages: &mut PageMask,
     ) -> (ThrashingHint, bool) {
+        mitigated_pages.clear_all_in_place();
         if !cfg.enabled || pages.is_empty() {
             return (ThrashingHint::None, false);
         }
 
         // 1) Speculative unpin after pin_ns deadline (uvm_perf_thrashing.c:300-309, 1874-1910):
-        //    reset detection counts along with pin state so same-processor traffic cannot immediately re-pin.
+        //    reset detection counts and stale prefetch exclusions along with pin state so same-processor traffic
+        //    cannot immediately re-pin and expired pages no longer block prefetch.
         if self.pinned && cfg.pin_ns > 0 && now_ns >= self.pin_deadline_ns {
             self.pinned = false;
             self.pinned_residency = None;
@@ -4408,82 +4477,91 @@ impl BlockThrashingState {
             self.last_processor = None;
             self.thrashing_processors = ProcessorMask(0);
             self.consecutive_events = 0;
-            self.thrashing_pages.clear_all_in_place();
             self.clear_page_history();
         }
 
-        // 3) Already pinned: keep mitigating without re-counting newly_detected.
-        if self.pinned
-            && let Some(pin_res) = self.pinned_residency
-        {
-            self.last_event_ns = now_ns;
-            self.last_thrashing_ns = now_ns;
-            self.last_processor = Some(requester);
-            self.thrashing_processors = self.thrashing_processors.with(requester);
+        // 3) Partition `pages` into pages already covered by an active pin vs unpinned pages that must go through
+        //    per-page detection (never pull unrelated faulting pages into an active pin!).
+        let mut already_pinned = PageMask::empty();
+        let mut any_already_pinned = false;
+        let mut any_unpinned = false;
+        if self.pinned && self.pinned_residency.is_some() {
             for w in 0..8 {
-                self.thrashing_pages.words[w] |= pages.words[w];
-                self.pinned_pages.words[w] |= pages.words[w];
+                let ap = pages.words[w] & self.pinned_pages.words[w];
+                already_pinned.words[w] = ap;
+                if ap != 0 {
+                    any_already_pinned = true;
+                }
+                if (pages.words[w] & !ap) != 0 {
+                    any_unpinned = true;
+                }
             }
-            let hint = if requester != pin_res && pcie_accessible_from(pin_res, requester) {
-                ThrashingHint::MapRemote { residency: pin_res }
-            } else {
-                ThrashingHint::Pin { residency: pin_res }
-            };
-            return (hint, false);
+        } else {
+            any_unpinned = true;
         }
 
-        // 4) Track per-page cross-processor transitions within `lapse_ns` (:1341-1399).
-        let req_code = Self::encode_proc(requester);
-        let mut max_consecutive = 0u8;
-        let mut triggered_procs = ProcessorMask(0);
+        if any_already_pinned {
+            self.last_thrashing_ns = now_ns;
+            self.thrashing_processors = self.thrashing_processors.with(requester);
+        }
+
+        // 4) Track per-page cross-processor transitions within `lapse_ns` (:1341-1399) for unpinned pages only.
         let mut newly_thrashing = PageMask::empty();
-        for page in 0..PAGES_PER_BLOCK {
-            if !pages.test(page) {
-                continue;
-            }
-            let prev_ns = self.page_last_event_ns[page];
-            let prev_code = self.page_last_proc[page];
-            if prev_ns != 0 {
-                let delta = now_ns.saturating_sub(prev_ns);
-                if prev_code != req_code {
-                    if delta <= cfg.lapse_ns {
-                        self.page_consecutive[page] = self.page_consecutive[page]
-                            .saturating_add(1)
-                            .min(THRASHING_THRESHOLD_MAX);
-                        if let Some(prev) = Self::decode_proc(prev_code) {
-                            self.page_procs[page] = self.page_procs[page].with(prev);
+        let mut triggered_procs = ProcessorMask(0);
+        if any_unpinned {
+            let req_code = Self::encode_proc(requester);
+            let mut max_consecutive = 0u8;
+            for page in 0..PAGES_PER_BLOCK {
+                if !pages.test(page) || already_pinned.test(page) {
+                    continue;
+                }
+                let prev_ns = self.page_last_event_ns[page];
+                let prev_code = self.page_last_proc[page];
+                if prev_ns != 0 {
+                    let delta = now_ns.saturating_sub(prev_ns);
+                    if prev_code != req_code {
+                        if delta <= cfg.lapse_ns {
+                            self.page_consecutive[page] = self.page_consecutive[page]
+                                .saturating_add(1)
+                                .min(THRASHING_THRESHOLD_MAX);
+                            if let Some(prev) = Self::decode_proc(prev_code) {
+                                self.page_procs[page] = self.page_procs[page].with(prev);
+                            }
+                            self.page_procs[page] = self.page_procs[page].with(requester);
+                        } else {
+                            self.page_consecutive[page] = 0;
+                            self.page_procs[page] = ProcessorMask::default().with(requester);
+                            self.thrashing_pages.clear(page);
                         }
-                        self.page_procs[page] = self.page_procs[page].with(requester);
-                    } else {
+                    } else if delta > cfg.lapse_ns {
                         self.page_consecutive[page] = 0;
                         self.page_procs[page] = ProcessorMask::default().with(requester);
+                        self.thrashing_pages.clear(page);
                     }
-                } else if delta > cfg.lapse_ns {
+                } else {
                     self.page_consecutive[page] = 0;
                     self.page_procs[page] = ProcessorMask::default().with(requester);
                 }
-            } else {
-                self.page_consecutive[page] = 0;
-                self.page_procs[page] = ProcessorMask::default().with(requester);
+                self.page_last_event_ns[page] = now_ns;
+                self.page_last_proc[page] = req_code;
+                let c = self.page_consecutive[page];
+                if c > max_consecutive {
+                    max_consecutive = c;
+                }
+                if c >= cfg.threshold {
+                    newly_thrashing.set(page);
+                    triggered_procs.0 |= self.page_procs[page].0;
+                }
             }
-            self.page_last_event_ns[page] = now_ns;
-            self.page_last_proc[page] = req_code;
-            let c = self.page_consecutive[page];
-            if c > max_consecutive {
-                max_consecutive = c;
-            }
-            if c >= cfg.threshold {
-                newly_thrashing.set(page);
-                triggered_procs.0 |= self.page_procs[page].0;
-            }
+            self.consecutive_events = max_consecutive;
         }
 
         self.last_event_ns = now_ns;
         self.last_processor = Some(requester);
-        self.consecutive_events = max_consecutive;
 
-        // 5) Threshold reached on at least one page -> engage pinning / remote mapping mitigation.
-        if !newly_thrashing.is_empty() {
+        // 5) Threshold reached on at least one unpinned page -> engage or extend pinning / remote mapping mitigation.
+        let newly_detected = !newly_thrashing.is_empty();
+        if newly_detected {
             self.thrashing_processors.0 |= triggered_procs.0;
             let pin_res = Self::choose_pin_residency(
                 self.thrashing_processors,
@@ -4493,7 +4571,12 @@ impl BlockThrashingState {
             self.pinned = true;
             self.pinned_residency = Some(pin_res);
             self.pin_deadline_ns = if cfg.pin_ns > 0 {
-                now_ns.saturating_add(cfg.pin_ns)
+                let d = now_ns.saturating_add(cfg.pin_ns);
+                if self.pin_deadline_ns > d {
+                    self.pin_deadline_ns
+                } else {
+                    d
+                }
             } else {
                 0
             };
@@ -4502,14 +4585,71 @@ impl BlockThrashingState {
                 self.thrashing_pages.words[w] |= newly_thrashing.words[w];
                 self.pinned_pages.words[w] |= newly_thrashing.words[w];
             }
+        }
+
+        let mut any_mitigated = false;
+        for w in 0..8 {
+            let m = already_pinned.words[w] | newly_thrashing.words[w];
+            mitigated_pages.words[w] = m;
+            if m != 0 {
+                any_mitigated = true;
+            }
+        }
+
+        if any_mitigated && let Some(mut pin_res) = self.pinned_residency {
+            if !newly_detected && requester != pin_res && !pcie_accessible_from(pin_res, requester)
+            {
+                pin_res = Self::choose_pin_residency(
+                    self.thrashing_processors,
+                    requester,
+                    preferred_location,
+                );
+                self.pinned_residency = Some(pin_res);
+            }
             let hint = if requester != pin_res && pcie_accessible_from(pin_res, requester) {
                 ThrashingHint::MapRemote { residency: pin_res }
             } else {
                 ThrashingHint::Pin { residency: pin_res }
             };
-            return (hint, true);
+            return (hint, newly_detected);
         }
 
         (ThrashingHint::None, false)
+    }
+
+    /// Convenience wrapper over [`Self::record_fault_and_get_hint_into`] for uniform (e.g. single-page) fault masks.
+    ///
+    /// Returns a non-[`ThrashingHint::None`] mitigation hint only when every page in `pages` is covered by the active
+    /// pin; for mixed fault masks containing both pinned and non-thrashing pages, callers should use
+    /// [`Self::record_fault_and_get_hint_into`] to split `mitigated_pages` from unmitigated pages before applying it.
+    pub fn record_fault_and_get_hint(
+        &mut self,
+        cfg: &ThrashingConfig,
+        now_ns: u64,
+        requester: ProcessorId,
+        pages: &PageMask,
+        preferred_location: Option<ProcessorId>,
+    ) -> (ThrashingHint, bool) {
+        let mut mitigated = PageMask::empty();
+        let (hint, newly_detected) = self.record_fault_and_get_hint_into(
+            cfg,
+            now_ns,
+            requester,
+            pages,
+            preferred_location,
+            &mut mitigated,
+        );
+        let mut all_covered = true;
+        for w in 0..8 {
+            if mitigated.words[w] != pages.words[w] {
+                all_covered = false;
+                break;
+            }
+        }
+        if all_covered {
+            (hint, newly_detected)
+        } else {
+            (ThrashingHint::None, newly_detected)
+        }
     }
 }

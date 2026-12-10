@@ -4601,12 +4601,14 @@ fn s5_ce_payload_is_scoped_to_gsp_session_across_session_stop() {
     assert_eq!(p_clean.steps(), &[PlanStep::FreeCpuChunks]);
 
     // 2. Unquiesced session stop (`ce_quiesced = false`): preserves old session 1 fence so session 2
-    //    NEVER emits a bogus cross-session WaitUvmChTracker(100) AND NEVER frees CPU backing prematurely.
+    //    NEVER emits a bogus cross-session WaitUvmChTracker(100), NEVER frees CPU backing prematurely,
+    //    and reports PlanOutcome::BackingRetained (NOT NoOp!) while CPU backing remains attached.
     let mut unquiesced = BlockResidency::empty();
     unquiesced.has_cpu_chunk = true;
     unquiesced.vram_chunk = Some(chunk);
     unquiesced.apply_residency_cpu(&live, Some(100), 1);
     unquiesced.mark_lost_on_session_stop(false);
+    assert!(unquiesced.unquiesced_session_fence);
     assert_eq!(
         (unquiesced.last_ce_payload, unquiesced.last_ce_session),
         (100, 1)
@@ -4624,6 +4626,11 @@ fn s5_ce_payload_is_scoped_to_gsp_session_across_session_stop() {
             },
             &mut masks,
         );
+        assert_eq!(
+            p.outcome(),
+            PlanOutcome::BackingRetained,
+            "retained CPU backing under foreign fence must report BackingRetained, not NoOp (progress={progress})"
+        );
         assert!(
             !p.steps()
                 .iter()
@@ -4635,6 +4642,122 @@ fn s5_ce_payload_is_scoped_to_gsp_session_across_session_stop() {
             "must not free CPU backing while old session's unquiesced DMA fence remains"
         );
     }
+
+    // 3. Nothing left to tear down (no CPU chunk, no VRAM chunk, no mappings): preserves PlanOutcome::NoOp.
+    let empty_td = plan_block_teardown(
+        &live,
+        &PageMask::empty(),
+        &BlockResidency::empty(),
+        &TeardownContext {
+            uvm_ch_valid: true,
+            uvm_ch_session: 2,
+            uvm_ch_progress: 0,
+            flush: Some(FlushOutcome::Done),
+        },
+        &mut masks,
+    );
+    assert_eq!(empty_td.outcome(), PlanOutcome::NoOp);
+    assert!(empty_td.is_empty());
+
+    // 4. Successor session cannot migrate a block with an unquiesced prior-session fence to GPU, and even if a
+    //    VRAM chunk is attached (with a zero-payload or successor-session CE update), teardown STILL refuses to
+    //    release VRAM (quarantining it instead) and STILL retains CPU backing with PlanOutcome::BackingRetained.
+    let blk = Block {
+        start: 0x2000_0000,
+        end: 0x201f_ffff,
+    };
+    let mig_after_unquiesced = plan_make_resident_gpu(
+        &blk,
+        &live,
+        &live,
+        &unquiesced,
+        &GpuMigrateContext {
+            uvm_ch_valid: true,
+            pool_has_chunk: true,
+            target_slot: SlotState::Empty,
+            target_mapped: false,
+            is_fault_service: false,
+            can_sys_2m: true,
+        },
+        &mut masks,
+    );
+    assert_eq!(mig_after_unquiesced.outcome(), PlanOutcome::BackingRetained);
+    assert!(mig_after_unquiesced.is_empty());
+
+    // 4a. Attached VRAM chunk + zero-payload update keeping foreign session-1 fence -> QuarantineVramChunk (never Release).
+    let chunk2 = VramChunk::new(0, 43, 0x4020_0000);
+    let mut foreign_vram = unquiesced.clone();
+    foreign_vram.apply_vram_chunk(chunk2);
+    foreign_vram.apply_residency_gpu(&live, 0, 2);
+    let p_foreign_vram = plan_block_teardown(
+        &live,
+        &PageMask::empty(),
+        &foreign_vram,
+        &TeardownContext {
+            uvm_ch_valid: true,
+            uvm_ch_session: 2,
+            uvm_ch_progress: 500,
+            flush: Some(FlushOutcome::Done),
+        },
+        &mut masks,
+    );
+    assert_eq!(p_foreign_vram.outcome(), PlanOutcome::BackingRetained);
+    assert!(
+        !p_foreign_vram
+            .steps()
+            .contains(&PlanStep::ReleaseVramChunk { chunk: chunk2 }),
+        "must not release VRAM chunk while foreign-session fence is unresolved"
+    );
+    assert!(p_foreign_vram
+        .steps()
+        .contains(&PlanStep::QuarantineVramChunk { chunk: chunk2 }));
+    assert!(!p_foreign_vram.steps().contains(&PlanStep::FreeCpuChunks));
+
+    // 4b. Even if a successor-session CE payload (5, session 2) is committed on top of an unquiesced session-1
+    //     fence, unquiesced_session_fence remains sticky so teardown STILL protects CPU backing and quarantines VRAM!
+    let mut successor_ce = unquiesced.clone();
+    successor_ce.apply_vram_chunk(chunk2);
+    successor_ce.apply_residency_gpu(&live, 5, 2);
+    assert!(successor_ce.unquiesced_session_fence);
+    let p_succ = plan_block_teardown(
+        &live,
+        &PageMask::empty(),
+        &successor_ce,
+        &TeardownContext {
+            uvm_ch_valid: true,
+            uvm_ch_session: 2,
+            uvm_ch_progress: 100,
+            flush: Some(FlushOutcome::Done),
+        },
+        &mut masks,
+    );
+    assert_eq!(p_succ.outcome(), PlanOutcome::BackingRetained);
+    assert!(!p_succ.steps().contains(&PlanStep::FreeCpuChunks));
+    assert!(!p_succ
+        .steps()
+        .contains(&PlanStep::ReleaseVramChunk { chunk: chunk2 }));
+    assert!(p_succ
+        .steps()
+        .contains(&PlanStep::QuarantineVramChunk { chunk: chunk2 }));
+
+    // 5. Same-session invalid channel with CPU chunk and unreached CE payload -> BackingRetained (not NoOp).
+    let mut inv_cpu_only = BlockResidency::empty();
+    inv_cpu_only.has_cpu_chunk = true;
+    inv_cpu_only.apply_residency_cpu(&live, Some(50), 1);
+    let p_inv_cpu = plan_block_teardown(
+        &live,
+        &PageMask::empty(),
+        &inv_cpu_only,
+        &TeardownContext {
+            uvm_ch_valid: false,
+            uvm_ch_session: 1,
+            uvm_ch_progress: 10,
+            flush: Some(FlushOutcome::Done),
+        },
+        &mut masks,
+    );
+    assert_eq!(p_inv_cpu.outcome(), PlanOutcome::BackingRetained);
+    assert!(p_inv_cpu.is_empty());
 }
 
 #[test]
@@ -4676,6 +4799,9 @@ fn s6_vram_lru_reservation_prevents_slot_reuse_aliasing_and_invalidation_quarant
     let cand_c = lru.pick_victim(0, None).unwrap();
     lru.invalidate_all();
     assert!(!lru.finish_eviction_reclaimed(slot_c, c2.slab_id, cand_c.reservation));
+    assert_eq!(lru.entries[slot_c as usize].chunk, c2);
+    assert_eq!(lru.entries[slot_c as usize].owner, 3);
+    assert_eq!(lru.entries[slot_c as usize].state, LRU_STATE_QUARANTINED);
     assert_eq!(lru.hdr.in_eviction_count(), 0);
     assert_eq!(lru.hdr.active_count(), 0);
     assert_eq!(lru.hdr.quarantined_count(), 1);
@@ -4683,6 +4809,52 @@ fn s6_vram_lru_reservation_prevents_slot_reuse_aliasing_and_invalidation_quarant
     // Retrying completion does not double-count quarantine.
     assert!(!lru.finish_eviction_reclaimed(slot_c, c2.slab_id, cand_c.reservation));
     assert_eq!(lru.hdr.quarantined_count(), 1);
+    assert_eq!(lru.entries[slot_c as usize].chunk, c2);
+    assert_eq!(lru.entries[slot_c as usize].state, LRU_STATE_QUARANTINED);
+}
+
+#[test]
+fn s6_vram_lru_abort_restores_unused_victim_to_unused_list_with_position() {
+    let mut lru: VramLru<4> = VramLru::new();
+    let c1 = VramChunk::new(0, 11, 0x1000_0000);
+    let c2 = VramChunk::new(0, 12, 0x1020_0000);
+    let c3 = VramChunk::new(0, 13, 0x1040_0000);
+
+    let s1 = lru.register(c1, 1, 0x2000_0000, false).unwrap();
+    let s2 = lru.register(c2, 1, 0x2020_0000, false).unwrap();
+    let _s3 = lru.register(c3, 1, 0x2040_0000, false).unwrap();
+    assert!(lru.mark_unused(s1, c1.slab_id));
+    assert!(lru.mark_unused(s2, c2.slab_id));
+    assert!(lru.check_invariants());
+
+    // Pick oldest UNUSED victim c1, abort with move_to_tail = false -> restores to HEAD of UNUSED
+    // so c1 is STILL picked ahead of later-marked UNUSED c2 and USED c3.
+    let cand1 = lru.pick_victim(0, None).unwrap();
+    assert_eq!(cand1.chunk, c1);
+    assert!(cand1.was_unused);
+    assert!(lru.abort_eviction(cand1.slot, c1.slab_id, cand1.reservation, false));
+    assert_eq!(lru.entries[s1 as usize].state, LRU_STATE_UNUSED);
+    assert!(lru.check_invariants());
+
+    let cand1_again = lru.pick_victim(0, None).unwrap();
+    assert_eq!(cand1_again.chunk, c1);
+    assert!(cand1_again.was_unused);
+
+    // Abort with move_to_tail = true -> restores to TAIL of UNUSED, behind c2 but STILL ahead of USED c3!
+    assert!(lru.abort_eviction(cand1_again.slot, c1.slab_id, cand1_again.reservation, true));
+    assert_eq!(lru.entries[s1 as usize].state, LRU_STATE_UNUSED);
+    assert!(lru.check_invariants());
+
+    let pick_a = lru.pick_victim(0, None).unwrap();
+    assert_eq!(pick_a.chunk, c2);
+    assert!(pick_a.was_unused);
+    let pick_b = lru.pick_victim(0, None).unwrap();
+    assert_eq!(pick_b.chunk, c1);
+    assert!(pick_b.was_unused);
+    let pick_c = lru.pick_victim(0, None).unwrap();
+    assert_eq!(pick_c.chunk, c3);
+    assert!(!pick_c.was_unused);
+    assert!(lru.check_invariants());
 }
 
 #[test]
@@ -4813,17 +4985,119 @@ fn s6_thrashing_pin_expiry_resets_count_and_disjoint_pages_do_not_thrash() {
         );
         ts += 10_000_000;
     }
-    // At deadline: pin expires AND detection count resets; same-GPU fault must return None (NOT re-pin!).
-    let (after_h, after_det) = st.record_fault_and_get_hint(&cfg, deadline, gpu0, &p0, None);
+    // At deadline: pin expires, detection count AND stale thrashing_pages prefetch exclusions clear;
+    // a fault on another page (or same GPU on p0) must return None and leave thrashing_pages_opt() == None!
+    let (after_h, after_det) = st.record_fault_and_get_hint(&cfg, deadline, gpu0, &p1, None);
     assert_eq!(after_h, ThrashingHint::None);
     assert!(!after_det);
     assert!(!st.is_pinned());
-    // Another same-GPU fault within lapse_ns still returns None.
+    assert_eq!(
+        st.thrashing_pages_opt(),
+        None,
+        "pin expiry must clear stale thrashing_pages prefetch exclusions"
+    );
+    // Same-GPU fault on p0 after pin expiry still returns None (not re-pinned).
     assert_eq!(
         st.record_fault_and_get_hint(&cfg, deadline + 1_000_000, gpu0, &p0, None),
         (ThrashingHint::None, false)
     );
     assert!(!st.is_pinned());
+    assert_eq!(st.thrashing_pages_opt(), None);
+}
+
+#[test]
+fn s6_thrashing_active_pin_keeps_unrelated_pages_unpinned_and_scopes_mixed_masks() {
+    let cfg = ThrashingConfig::S6_DEFAULT;
+    let gpu0 = ProcessorId::Gpu(0);
+    let mut p0 = PageMask::empty();
+    p0.set(0);
+    let mut p1 = PageMask::empty();
+    p1.set(1);
+    let p01 = p0.or(&p1);
+    let t0 = 10_000_000u64;
+
+    // 1. Pin page 0 via rapid CPU<->GPU ping-pong.
+    let mut st = BlockThrashingState::empty();
+    let _ = st.record_fault_and_get_hint(&cfg, t0, ProcessorId::Cpu, &p0, None);
+    let _ = st.record_fault_and_get_hint(&cfg, t0 + 1_000_000, gpu0, &p0, None);
+    let _ = st.record_fault_and_get_hint(&cfg, t0 + 2_000_000, ProcessorId::Cpu, &p0, None);
+    let (h0, det0) = st.record_fault_and_get_hint(&cfg, t0 + 3_000_000, gpu0, &p0, None);
+    assert!(det0);
+    assert_eq!(
+        h0,
+        ThrashingHint::MapRemote {
+            residency: ProcessorId::Cpu
+        }
+    );
+    assert!(st.is_pinned());
+    assert!(st.pinned_pages.test(0));
+    assert!(!st.pinned_pages.test(1));
+    assert!(st.thrashing_pages_opt().unwrap().test(0));
+    assert!(!st.thrashing_pages_opt().unwrap().test(1));
+
+    // 2. While page 0 is pinned, a first GPU fault on unrelated page 1 MUST NOT receive MapRemote
+    //    and MUST NOT enter pinned_pages or thrashing_pages.
+    let (h1, det1) = st.record_fault_and_get_hint(&cfg, t0 + 4_000_000, gpu0, &p1, None);
+    assert_eq!(h1, ThrashingHint::None);
+    assert!(!det1);
+    assert!(st.pinned_pages.test(0));
+    assert!(!st.pinned_pages.test(1));
+    assert!(!st.thrashing_pages.test(1));
+
+    // 3. Mixed fault mask {p0 (pinned), p1 (unpinned, below threshold)}:
+    //    - record_fault_and_get_hint_into scopes the returned hint strictly to mitigated_pages == {p0},
+    //      advances p1's per-page detection without pinning p1;
+    //    - convenience wrapper record_fault_and_get_hint refuses to return a blanket MapRemote over p1.
+    let mut mitigated = PageMask::empty();
+    let (hm, detm) = st.record_fault_and_get_hint_into(
+        &cfg,
+        t0 + 5_000_000,
+        ProcessorId::Cpu,
+        &p01,
+        None,
+        &mut mitigated,
+    );
+    assert!(!detm);
+    assert_eq!(
+        hm,
+        ThrashingHint::Pin {
+            residency: ProcessorId::Cpu
+        }
+    );
+    assert_eq!(
+        mitigated, p0,
+        "mixed mask hint must cover ONLY pinned page 0"
+    );
+    assert!(!st.pinned_pages.test(1));
+    assert!(!st.thrashing_pages.test(1));
+
+    // Convenience wrapper on mixed {p0, p1} (GPU fault -> p1 consecutive becomes 2 < 3) returns None (no blanket hint)
+    // and keeps p1 out of pinned_pages/thrashing_pages.
+    let (hm_wrap, det_wrap) = st.record_fault_and_get_hint(&cfg, t0 + 6_000_000, gpu0, &p01, None);
+    assert_eq!(hm_wrap, ThrashingHint::None);
+    assert!(!det_wrap);
+    assert!(!st.pinned_pages.test(1));
+    assert!(!st.thrashing_pages.test(1));
+
+    // 4. Next CPU fault on p1 reaches threshold 3 -> ONLY now does p1 enter pinned_pages/thrashing_pages with newly_detected=true!
+    let (h1_pin, det1_pin) = st.record_fault_and_get_hint_into(
+        &cfg,
+        t0 + 7_000_000,
+        ProcessorId::Cpu,
+        &p01,
+        None,
+        &mut mitigated,
+    );
+    assert!(det1_pin);
+    assert_eq!(
+        h1_pin,
+        ThrashingHint::Pin {
+            residency: ProcessorId::Cpu
+        }
+    );
+    assert_eq!(mitigated, p01);
+    assert!(st.pinned_pages.test(0) && st.pinned_pages.test(1));
+    assert!(st.thrashing_pages.test(0) && st.thrashing_pages.test(1));
 }
 
 #[test]
