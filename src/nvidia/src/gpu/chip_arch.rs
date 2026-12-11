@@ -436,13 +436,10 @@ pub fn execute_ga10x_top<B: Ga10xTopBus>(bus: &mut B, cfg: &Ga10xTopConfig<'_>) 
         GA10X_IRQ_NONE
     };
     if got == 0 {
-        if fault_rc != GA10X_IRQ_NONE {
-            return fault_rc;
-        }
         if cfg.msi_policy.should_rearm_msi_on_isr_exit(got) {
             bus.wr32(GA10X_MSI_REARM, 0);
         }
-        return GA10X_IRQ_NONE;
+        return fault_rc;
     }
 
     if got & (1 << cfg.slot_gsp) != 0 {
@@ -1346,6 +1343,24 @@ mod tests {
                     BusEvent::Wr(GA10X_MSI_REARM, 0),
                 ]
             );
+
+            // 7. Fault-only IRQ (got == 0, fault_attached == true) still rearms single-MSI
+            //    before returning fault_rc (HANDLED or WAKE_THREAD).
+            for fault_rc in [GA10X_IRQ_HANDLED, GA10X_IRQ_WAKE_THREAD] {
+                let mut bus = MockTopBus::new(&[(GA10X_INTR_LEAF0, 0), (GA10X_INTR_TOP0, 1 << 1)]);
+                bus.fault_rc = fault_rc;
+                assert_eq!(execute_ga10x_top(&mut bus, &cfg), fault_rc);
+                assert!(bus.reads.is_empty());
+                assert_eq!(
+                    bus.events,
+                    std::vec![
+                        BusEvent::Rd(GA10X_INTR_LEAF0),
+                        BusEvent::Rd(GA10X_INTR_TOP0),
+                        BusEvent::ServiceFault,
+                        BusEvent::Wr(GA10X_MSI_REARM, 0),
+                    ]
+                );
+            }
         }
     }
 }
