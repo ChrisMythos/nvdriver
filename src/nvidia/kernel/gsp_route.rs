@@ -6325,6 +6325,26 @@ pub(crate) fn invalidate_fast_nonstall_table() {
     unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
 }
 
+/// Returns the `Events` slot bitmask matched by an active non-stall event, or `None` when
+/// disabled by `nonstall_action` or unmapped.
+fn active_nonstall_slot_mask(e: &nv_rs_core::rmapi::event::Event) -> Option<u32> {
+    if !e.nonstall {
+        return None;
+    }
+    let nidx = e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK;
+    if nonstall_action(e.client, e.source, nidx) == 0 {
+        return None;
+    }
+    // 580.196.07 `intrServiceNotificationRecords_IMPL` (`0x22d339..0x22d36d`): on Turing+
+    // (`bDefaultNonstallNotify == true`), every engine non-stall interrupt also notifies
+    // `NV2080_ENGINE_TYPE_HOST` (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`, `0x23`).
+    if nidx == 0x23 {
+        Some(!((1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP)))
+    } else {
+        crate::ga10x_events::slot_of_notifier(nidx).map(|slot| 1u32 << slot)
+    }
+}
+
 /// Rebuilds the C hardirq nonstall fast-post table whenever events, `NONSTALL_ACTIONS`,
 /// or active async SEMSURF/MemMapper waiters change. Caller holds `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
@@ -6368,27 +6388,11 @@ pub(crate) fn sync_fast_nonstall_table(node: &Node) {
     let mut entry_count = 0usize;
     let mut gpu_count = 0usize;
     let mut overflow = false;
-    let engine_nonstall_mask =
-        !((1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP));
 
     for e in node.classes.events.events.iter().flatten() {
-        if !e.nonstall {
+        let Some(slot_mask) = active_nonstall_slot_mask(e) else {
             continue;
-        }
-        let nidx = e.notify_index & 0xffff;
-        if nonstall_action(e.client, e.source, nidx) == 0 {
-            continue;
-        }
-        let slot_mask = if nidx == 0x23 {
-            engine_nonstall_mask
-        } else if let Some(slot) = crate::ga10x_events::slot_of_notifier(nidx) {
-            1u32 << slot
-        } else {
-            0
         };
-        if slot_mask == 0 {
-            continue;
-        }
         let gpu_idx = if let Some(pos) = gpus[..gpu_count]
             .iter()
             .position(|g| g.gpu_id == e.gpu_id)
@@ -7842,29 +7846,16 @@ unsafe fn gpu_events(
                 }
             }
         }
-        let engine_nonstall_mask = mask
-            & !((1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP));
         let mut registered = 0u32;
         for e in events.events.iter().flatten() {
-            if !e.nonstall || e.gpu_id != gpu {
+            if e.gpu_id != gpu {
                 continue;
             }
-            let nidx = e.notify_index & 0xffff;
-            if nonstall_action(e.client, e.source, nidx) == 0 {
+            let Some(slot_mask) = active_nonstall_slot_mask(e) else {
                 continue;
-            }
-            // 580.196.07 `intrServiceNotificationRecords_IMPL` (`0x22d339..0x22d36d`): on Turing+
-            // (`bDefaultNonstallNotify == true`), every engine non-stall interrupt also notifies
-            // `NV2080_ENGINE_TYPE_HOST` (`NV2080_NOTIFIERS_FIFO_EVENT_MTHD`, `0x23`).
-            let fired_bits = if nidx == 0x23 {
-                registered += 1;
-                engine_nonstall_mask
-            } else if let Some(slot) = crate::ga10x_events::slot_of_notifier(nidx) {
-                registered += 1;
-                mask & (1 << slot)
-            } else {
-                0
             };
+            registered += 1;
+            let fired_bits = mask & slot_mask;
             if fired_bits == 0 {
                 continue;
             }

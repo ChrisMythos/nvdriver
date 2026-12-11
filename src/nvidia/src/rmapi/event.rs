@@ -429,13 +429,15 @@ pub fn fast_nonstall_may_mutate(escape: u32, top: &[u8]) -> bool {
             | crate::rmapi::escape::RM_ALLOC
             | ESC_ALLOC_OS_EVENT
             | ESC_FREE_OS_EVENT
-    ) || (top.len() >= 12 && {
-        let word8 = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
-        (escape == crate::rmapi::escape::RM_CONTROL
-            && (matches!(word8, 0x2080_0301 | 0x00da_0001..=0x00da_0006)
-                || (word8 >> 16) == 0x00fe))
-            || (escape == crate::rmapi::escape::RM_VID_HEAP_CONTROL && matches!(word8, 3 | 20))
-    })
+    ) || matches!(
+        crate::le::get::u32(top, 8),
+        Some(word8)
+            if (escape == crate::rmapi::escape::RM_CONTROL
+                && (matches!(word8, 0x2080_0301 | 0x00da_0001..=0x00da_0006)
+                    || (word8 >> 16) == 0x00fe))
+                || (escape == crate::rmapi::escape::RM_VID_HEAP_CONTROL
+                    && matches!(word8, 3 | 20))
+    )
 }
 
 #[cfg(test)]
