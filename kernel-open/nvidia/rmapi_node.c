@@ -6585,6 +6585,23 @@ static noinline u32 nv_rs_rmapi_os_page_dma_batch_per_page_locked(
     return rc;
 }
 
+static inline void nv_rs_rmapi_dma_copy_encoded(const struct nv_rs_rmapi_dma_map *dm,
+                                                u64 start_page, u64 count, u64 *dmas_out)
+{
+    u64 i;
+
+    for (i = 0; i < count; i++)
+        dmas_out[i] = dm->encoded[start_page + i] - 1;
+}
+
+static inline void nv_rs_rmapi_dma_fill_contiguous(u64 base, u64 count, u64 *dmas_out)
+{
+    u64 i;
+
+    for (i = 0; i < count; i++)
+        dmas_out[i] = base + (i << PAGE_SHIFT);
+}
+
 /* Batched DMA address lookup/mapping for `count` contiguous page indices under a single lock. */
 u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out)
 {
@@ -6768,19 +6785,15 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
             start_page > mapped_pages || count > mapped_pages - start_page) {
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
         } else {
-            u64 base = (dm->encoded[0] - 1) + (start_page << PAGE_SHIFT);
-            for (i = 0; i < count; i++)
-                dmas_out[i] = base + (i << PAGE_SHIFT);
+            nv_rs_rmapi_dma_fill_contiguous((dm->encoded[0] - 1) + (start_page << PAGE_SHIFT),
+                                            count, dmas_out);
         }
     } else if (start_page > dm->count || count > dm->count - start_page) {
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (nv_rs_rmapi_dma_single_sg_base(dm, &dma_base)) {
-        dma_base += start_page << PAGE_SHIFT;
-        for (i = 0; i < count; i++)
-            dmas_out[i] = dma_base + (i << PAGE_SHIFT);
+        nv_rs_rmapi_dma_fill_contiguous(dma_base + (start_page << PAGE_SHIFT), count, dmas_out);
     } else if (dm->sg_mapped || dm->contiguous) {
-        for (i = 0; i < count; i++)
-            dmas_out[i] = dm->encoded[start_page + i] - 1;
+        nv_rs_rmapi_dma_copy_encoded(dm, start_page, count, dmas_out);
     } else {
         if (alloc->contiguous && !dm->encoded[start_page]) {
             bool cand_needs_sync = dm->needs_sync || !dev_is_dma_coherent(dm->dev);
@@ -6827,8 +6840,7 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
             }
         }
         if (rc == 0 && dm->contiguous) {
-            for (i = 0; i < count; i++)
-                dmas_out[i] = dm->encoded[start_page + i] - 1;
+            nv_rs_rmapi_dma_copy_encoded(dm, start_page, count, dmas_out);
         } else {
             if (rc == 0 && !created) {
                 bool any_unmapped = false;
@@ -9867,7 +9879,9 @@ static void nv_rs_rmapi_probe_cpu_info(void *state)
             info.cpu_type = 0U; /* UNKNOWN */
 
 #if !defined(CONFIG_X86_64)
-        /* Match ogkm cpu.c:807-816: clear MMX capability bit on x86_64. */
+        /* [S] ogkm 580.178.04 cpu.c:661-662,781-790 / 620.73.04 cpu.c:807-816 (osGetCpuInfo):
+         * on x86_64 (NVCPU_X86_64), NV0000_CTRL_SYSTEM_CPU_CAP_MMX (0x00000001U,
+         * ctrl0000system.h:314) is cleared from pSys->cpuInfo.caps. */
         if (boot_cpu_has(X86_FEATURE_MMX))
             caps |= 0x00000001U;
 #endif
@@ -9902,6 +9916,9 @@ static void nv_rs_rmapi_probe_cpu_info(void *state)
             info.l2_data_cache_kb = (u32)c->x86_cache_size;
         if (c->x86_clflush_size > 0)
             info.data_cache_line_bytes = (u32)c->x86_clflush_size;
+        /* [S] ogkm 580.178.04 cpu.c:1432-1443 / 620.73.04 cpu.c:1458-1469 (cpuidInfoAMD):
+         * when CPUID 0x80000000 >= 0x80000006, leaf 0x80000005 ECX[7:0] sets dataCacheLineSize
+         * and ECX[31:24] sets l1DataCacheSize (KB); l2_data_cache_kb keeps x86_cache_size. */
         if (c->x86_vendor == X86_VENDOR_AMD) {
             if (cpuid_eax(0x80000000U) >= 0x80000006U) {
                 u32 eax, ebx, ecx, edx;
@@ -9911,6 +9928,11 @@ static void nv_rs_rmapi_probe_cpu_info(void *state)
                     info.data_cache_line_bytes = ecx & 0xffU;
                 info.l1_data_cache_kb = ecx >> 24;
             }
+        /* [S] ogkm 580.178.04 cpu.c:983-1039 / 620.73.04 cpu.c:1009-1065 (DecodePrescottCache):
+         * when 4 <= CPUID(0).EAX < 0x80000000, subleaves 0..19 of CPUID(4) filter data (1) or
+         * unified (3) caches; line_size = (EBX[11:0]+1) sets dataCacheLineSize and level == 1
+         * (EAX[7:5]) sets l1DataCacheSize = line_size * (EBX[21:12]+1) * (EBX[31:22]+1) *
+         * (ECX+1) / 1024; l2_data_cache_kb keeps x86_cache_size. */
         } else if (c->x86_vendor == X86_VENDOR_INTEL) {
             u32 max_leaf = cpuid_eax(0);
 
