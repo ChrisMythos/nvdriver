@@ -252,6 +252,13 @@ struct Mirror {
     parent: u32,
     object: u32,
     class: u32,
+    /// Cached `NV2080_ENGINE_TYPE` for channel descendants (`0x906f_0101`), 0 = unknown/SW.
+    engine_id: u32,
+    /// Allocation parameters discriminant `(w0 << 32) | w1` for channel descendants whose
+    /// `engine_id` depends on creation params (e.g. CE/NVDEC/NVENC instance).
+    descendant_alloc_key: u64,
+    /// Per-Device `NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL` (`0x0080_1909`) refcount.
+    cuda_limit_refcnt: u32,
     /// Intrusive hash-chain next slot (`0` = end, else `slot_index + 1`) for `class != CLASS_ROOT`.
     next: u16,
 }
@@ -275,8 +282,222 @@ const EMPTY: Mirror = Mirror {
     parent: 0,
     object: 0,
     class: 0,
+    engine_id: 0,
+    descendant_alloc_key: 0,
+    cuda_limit_refcnt: 0,
     next: 0,
 };
+
+#[derive(Clone, Copy)]
+struct DescendantEngineEntry {
+    used: bool,
+    gpu: u32,
+    class: u32,
+    parent_engine: u32,
+    engine_id: u32,
+    alloc_key: u64,
+}
+
+const EMPTY_DESCENDANT_ENGINE: DescendantEngineEntry = DescendantEngineEntry {
+    used: false,
+    gpu: 0,
+    class: 0,
+    parent_engine: 0,
+    engine_id: 0,
+    alloc_key: 0,
+};
+const DESCENDANT_ENGINE_CAP: usize = 64;
+static mut DESCENDANT_ENGINE_CACHE: [DescendantEngineEntry; DESCENDANT_ENGINE_CAP] =
+    [EMPTY_DESCENDANT_ENGINE; DESCENDANT_ENGINE_CAP];
+static mut DESCENDANT_ENGINE_NEXT: usize = 0;
+
+#[inline]
+fn descendant_alloc_key(class: u32, params: &[u8]) -> u64 {
+    if class == 0x9072 || is_gsp_gr_class(class) || class == 0xa040 {
+        return 0;
+    }
+    let w0 = if params.len() >= 4 { rd(params, 0) } else { 0 };
+    let w1 = if params.len() >= 8 { rd(params, 4) } else { 0 };
+    (u64::from(w0) << 32) | u64::from(w1)
+}
+
+fn descendant_engine_cache_get(gpu: u32, class: u32, parent_engine: u32, alloc_key: u64) -> u32 {
+    let entries = unsafe { &*core::ptr::addr_of!(DESCENDANT_ENGINE_CACHE) };
+    for e in entries {
+        if e.used
+            && e.gpu == gpu
+            && e.class == class
+            && e.parent_engine == parent_engine
+            && e.alloc_key == alloc_key
+        {
+            return e.engine_id;
+        }
+    }
+    0
+}
+
+fn descendant_engine_cache_put(
+    gpu: u32,
+    class: u32,
+    parent_engine: u32,
+    alloc_key: u64,
+    engine_id: u32,
+) {
+    if engine_id == 0 || class == 0x9072 {
+        return;
+    }
+    let entries = unsafe { &mut *core::ptr::addr_of_mut!(DESCENDANT_ENGINE_CACHE) };
+    let mut free_idx = None;
+    for (i, e) in entries.iter_mut().enumerate() {
+        if e.used
+            && e.gpu == gpu
+            && e.class == class
+            && e.parent_engine == parent_engine
+            && e.alloc_key == alloc_key
+        {
+            e.engine_id = engine_id;
+            return;
+        }
+        if !e.used && free_idx.is_none() {
+            free_idx = Some(i);
+        }
+    }
+    let idx = free_idx.unwrap_or_else(|| unsafe {
+        let i = DESCENDANT_ENGINE_NEXT % DESCENDANT_ENGINE_CAP;
+        DESCENDANT_ENGINE_NEXT = (i + 1) % DESCENDANT_ENGINE_CAP;
+        i
+    });
+    entries[idx] = DescendantEngineEntry {
+        used: true,
+        gpu,
+        class,
+        parent_engine,
+        engine_id,
+        alloc_key,
+    };
+}
+
+fn resolve_descendant_engine_id(
+    g: &mut Ga10xGpu,
+    gpu: u32,
+    client: u32,
+    parent: u32,
+    class: u32,
+    params: &[u8],
+) -> (u32, u64) {
+    let alloc_key = descendant_alloc_key(class, params);
+    if class == 0x9072 {
+        return (0, alloc_key);
+    }
+    let parent_engine = objs::channel_engine(g, client, parent).unwrap_or(0);
+    let static_id = if is_gsp_gr_class(class) || class == 0xa040 {
+        if (1..=8).contains(&parent_engine) {
+            parent_engine
+        } else {
+            1
+        }
+    } else if is_gsp_copy_class(class) {
+        if params.len() >= 8 && rd(params, 0) == 1 && rd(params, 4) != 0 {
+            rd(params, 4)
+        } else if (9..=28).contains(&parent_engine) {
+            parent_engine
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let engine_id = if static_id != 0 {
+        static_id
+    } else if parent_engine != 0 {
+        descendant_engine_cache_get(gpu, class, parent_engine, alloc_key)
+    } else {
+        0
+    };
+    (engine_id, alloc_key)
+}
+
+#[inline]
+fn write_class_engine_id(params: &mut [u8], object: u32, class: u32, engine: u32) {
+    if params.len() >= 16 {
+        wr(params, 0, object);
+        wr(params, 4, class & 0xffff);
+        wr(params, 8, class);
+        wr(params, 12, engine);
+    }
+}
+
+const SKYLINE_MAX_BYTES: usize = 704;
+const SKYLINE_CACHE_CAP: usize = 8;
+
+#[derive(Clone, Copy)]
+struct SkylineCacheEntry {
+    valid: bool,
+    gpu: u32,
+    len: u16,
+    data: [u8; SKYLINE_MAX_BYTES],
+}
+
+const EMPTY_SKYLINE: SkylineCacheEntry = SkylineCacheEntry {
+    valid: false,
+    gpu: 0,
+    len: 0,
+    data: [0; SKYLINE_MAX_BYTES],
+};
+static mut SKYLINE_CACHE: [SkylineCacheEntry; SKYLINE_CACHE_CAP] =
+    [EMPTY_SKYLINE; SKYLINE_CACHE_CAP];
+
+#[inline(never)]
+fn skyline_cache_get(gpu: u32, dst: &mut [u8]) -> bool {
+    let entries = unsafe { &*core::ptr::addr_of!(SKYLINE_CACHE) };
+    for e in entries {
+        if e.valid && e.gpu == gpu && dst.len() == e.len as usize {
+            fw::copy(dst, &e.data[..dst.len()]);
+            return true;
+        }
+    }
+    false
+}
+
+#[inline(never)]
+fn skyline_cache_put(gpu: u32, src: &[u8]) {
+    if src.len() > SKYLINE_MAX_BYTES {
+        return;
+    }
+    let entries = unsafe { &mut *core::ptr::addr_of_mut!(SKYLINE_CACHE) };
+    let mut free_idx = None;
+    for (i, e) in entries.iter_mut().enumerate() {
+        if e.valid && e.gpu == gpu {
+            e.len = src.len() as u16;
+            fw::copy(&mut e.data[..src.len()], src);
+            return;
+        }
+        if !e.valid && free_idx.is_none() {
+            free_idx = Some(i);
+        }
+    }
+    if let Some(i) = free_idx {
+        entries[i].valid = true;
+        entries[i].gpu = gpu;
+        entries[i].len = src.len() as u16;
+        fw::copy(&mut entries[i].data[..src.len()], src);
+    }
+}
+
+fn purge_route_caches_gpu(gpu: u32) {
+    let desc = unsafe { &mut *core::ptr::addr_of_mut!(DESCENDANT_ENGINE_CACHE) };
+    for e in desc.iter_mut() {
+        if e.used && e.gpu == gpu {
+            e.used = false;
+        }
+    }
+    let sky = unsafe { &mut *core::ptr::addr_of_mut!(SKYLINE_CACHE) };
+    for e in sky.iter_mut() {
+        if e.valid && e.gpu == gpu {
+            e.valid = false;
+        }
+    }
+}
 const MIRROR_BUCKETS_LEN: usize = 2048;
 /// A CUDA context takes 54, and all GPUs share the table: enough for two GPUs with as many contexts as
 /// `ga10x_objects` has channel groups for (85 each, 9,180 mirrors).
@@ -548,18 +769,24 @@ pub(crate) fn is_live_subdevice(client: u32, gpu: u32, handle: u32) -> bool {
     handle != 0 && find(client, handle).is_some_and(|m| m.class == 0x2080 && m.gpu == gpu)
 }
 
-/// A mirrored object (not a client root) via O(1) hash lookup.
-fn find(client: u32, object: u32) -> Option<Mirror> {
+/// Slot index of a mirrored object (not a client root) via O(1) hash lookup.
+fn find_slot(client: u32, object: u32) -> Option<usize> {
     let t = table();
     let mut cur = mirror_buckets()[mirror_bucket_idx(client, object)];
     while cur != 0 {
-        let m = t[(cur - 1) as usize];
+        let idx = (cur - 1) as usize;
+        let m = t[idx];
         if m.used && m.client == client && m.object == object && m.class != CLASS_ROOT {
-            return Some(m);
+            return Some(idx);
         }
         cur = m.next;
     }
     None
+}
+
+/// A mirrored object (not a client root) via O(1) hash lookup.
+fn find(client: u32, object: u32) -> Option<Mirror> {
+    find_slot(client, object).map(|idx| table()[idx])
 }
 
 fn find_root(gpu: u32, client: u32) -> Option<Mirror> {
@@ -621,6 +848,11 @@ fn drop_mirror_slot(
     if let Some(g) = g {
         if e.class == 0x2080 {
             g.clear_nvenc_overflow_object(client, e.object);
+            if g.compute_mode_res_client == client {
+                g.compute_mode_res_client = 0;
+            }
+        } else if e.class == 0x9096 && g.zbc_mutated {
+            g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
         }
         if release_fw {
             objs::obj_free(g, client, e.object);
@@ -708,6 +940,7 @@ fn drop_client(gpu: u32, client: u32) {
 /// is not aliased; pass `None` only when no `Node` borrow is active.
 pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::GpuNiceTable>) {
     purge_deferred_kcbs_gpu(gpu);
+    purge_route_caches_gpu(gpu);
     for i in 0..MAX_MEM_MAPPERS {
         let mm = mem_mappers()[i];
         if mm.used && mm.gpu == gpu {
@@ -756,6 +989,9 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         parent: 0,
         object: client,
         class: CLASS_ROOT,
+        engine_id: 0,
+        descendant_alloc_key: 0,
+        cuda_limit_refcnt: 0,
         next: 0,
     };
     if add(root) {
@@ -805,11 +1041,27 @@ fn pass_through_gmc(
     let st = match checked {
         Err(st) => st,
         Ok(()) if params.len() > max_params => ST_NOT_SUPPORTED,
-        Ok(()) => match g.rm_control_with_copyback(client, object, cmd, params) {
-            Ok((0, false)) if !params.is_empty() => ST_INVALID_STATE,
-            Ok((st, _)) => st,
-            Err(_) => ST_INVALID_STATE,
-        },
+        Ok(()) => {
+            if (class == 0x2080
+                && cmd == 0x2080_8159
+                && g.rm_ctrl_cache.try_get_info(class, cmd, params, |_| None))
+                || g.rm_ctrl_cache.try_get(class, cmd, params)
+            {
+                return Some(0);
+            }
+            let cache_key_before = g.rm_ctrl_cache.pre_key(class, cmd, params);
+            match g.rm_control_with_copyback(client, object, cmd, params) {
+                Ok((0, false)) if !params.is_empty() => ST_INVALID_STATE,
+                Ok((st, copied)) => {
+                    if st == 0 && copied {
+                        g.rm_ctrl_cache.store_info(class, cmd, params);
+                        g.rm_ctrl_cache.store(class, cmd, cache_key_before, params);
+                    }
+                    st
+                }
+                Err(_) => ST_INVALID_STATE,
+            }
+        }
     };
     trace(
         b"gmc pass-through to GSP-RM (object, command, size, status)\0",
@@ -889,6 +1141,68 @@ fn answer_cpu_rm_entries(g: &Ga10xGpu, cmd: u32, v2: &mut [u8]) {
     }
 }
 
+#[inline]
+fn tail_route_is_default(params: &[u8], min_len: usize) -> bool {
+    params.len() >= min_len && params[params.len() - 16..].iter().all(|&b| b == 0)
+}
+
+/// Resolves an inline `GET_INFO` parameter block from `g.rm_ctrl_cache` + host-side CPU-RM
+/// handlers (`cpu_rm_info` / `patch_fb_info_v2_heap`) without hitting GSP-RM.
+fn try_get_info_cached(g: &Ga10xGpu, class: u32, cmd: u32, params: &mut [u8]) -> bool {
+    match cmd {
+        0x2080_1823 => {
+            let mut caps = None;
+            let family = g.boot_id().arch_family();
+            g.rm_ctrl_cache.try_get_info(class, cmd, params, |idx| {
+                let c = if cpu_rm_info::bus_info_needs_link_caps(idx) {
+                    *caps.get_or_insert_with(|| g.link_caps())
+                } else {
+                    cpu_rm_info::LinkCaps::default()
+                };
+                cpu_rm_info::bus_info(idx, c)
+                    .or_else(|| cpu_rm_info::bus_gart_info(idx, family))
+            })
+        }
+        0x2080_0102 => g
+            .rm_ctrl_cache
+            .try_get_info(class, cmd, params, cpu_rm_info::gpu_info),
+        0x2080_1228 => {
+            tail_route_is_default(params, 20)
+                && g.rm_ctrl_cache.try_get_info(class, cmd, params, |_| None)
+        }
+        0x2080_1303 => {
+            let capped = g.mem.vram_limit_bytes != 0;
+            g.rm_ctrl_cache.try_get_info(class, cmd, params, |idx| match idx {
+                0x09 | 0x12 | 0x16 => Some(0),
+                0x07 | 0x08 if capped => Some(0),
+                _ => None,
+            })
+        }
+        0x2080_0810 | 0x2080_1109 => g.rm_ctrl_cache.try_get_info(class, cmd, params, |_| None),
+        _ => false,
+    }
+}
+
+/// Executes `0x2080_1228` (`NV2080_CTRL_CMD_GR_GET_INFO_V2`), using `g.rm_ctrl_cache`
+/// when `default_route` (`grRouteInfo == 0`) holds and storing full replies back into cache.
+#[inline(never)]
+fn gr_info_v2_cached(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    default_route: bool,
+    v2: &mut [u8],
+) -> Result<u32, i32> {
+    if default_route && try_get_info_cached(g, 0x2080, 0x2080_1228, v2) {
+        return Ok(0);
+    }
+    let res = require_copyback(g.rm_control_with_copyback(client, object, 0x2080_1228, v2));
+    if res == Ok(0) && default_route {
+        g.rm_ctrl_cache.store_info(0x2080, 0x2080_1228, v2);
+    }
+    res
+}
+
 /// An inline info-list control to GSP-RM, its reply completed by [`answer_cpu_rm_entries`]. A success whose reply
 /// does not carry the whole parameter block is answered with `NV_ERR_INVALID_STATE`: `v2` then still holds the
 /// request, and its data fields would go back to the caller as GSP-RM's answer.
@@ -899,14 +1213,20 @@ fn info_v2(
     cmd: u32,
     v2: &mut [u8],
 ) -> Result<u32, i32> {
+    if try_get_info_cached(g, 0x2080, cmd, v2) {
+        return Ok(0);
+    }
     let r = match g.rm_control_with_copyback(client, object, cmd, v2) {
         Ok((0, false)) => Ok(ST_INVALID_STATE),
-        Ok((st, _)) => Ok(st),
+        Ok((st, copied)) => {
+            if st == 0 && copied {
+                answer_cpu_rm_entries(g, cmd, v2);
+                g.rm_ctrl_cache.store_info(0x2080, cmd, v2);
+            }
+            Ok(st)
+        }
         Err(e) => Err(e),
     };
-    if r == Ok(0) {
-        answer_cpu_rm_entries(g, cmd, v2);
-    }
     r
 }
 
@@ -1132,9 +1452,31 @@ pub(crate) fn pre(
     let g = ga10x::get(m.gpu)?;
     // Opt-in: ignore CUDA Force-P2 memory downclock (`NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL`,
     // `0x0080_1909`) so GDDR6/GDDR6X cards stay at full P0 memory clocks during CUDA compute.
-    if cmd == 0x0080_1909 && m.is_device() && params.len() == 1 && disable_cuda_p2() {
-        wr(top, 28, 0);
-        return Some(0);
+    let mut cuda_limit_rollback: Option<(usize, u32)> = None;
+    if cmd == 0x0080_1909 && m.is_device() && params.len() == 1 {
+        if disable_cuda_p2() {
+            wr(top, 28, 0);
+            return Some(0);
+        }
+        // `kperfCudaLimitCtrlCmdSetControl` (`kern_cuda_limit.c:116-136`): refcounts
+        // `nCudaLimitRefCnt` on `Device` and skips the GSP-RM RPC unless `0 <-> 1`.
+        if let Some(slot) = find_slot(client, object) {
+            let prev = table()[slot].cuda_limit_refcnt;
+            let next = if params[0] != 0 {
+                prev.saturating_add(1)
+            } else if prev > 0 {
+                prev - 1
+            } else {
+                wr(top, 28, nv_rs_core::rmapi::status::INVALID_REQUEST.0);
+                return Some(0);
+            };
+            table()[slot].cuda_limit_refcnt = next;
+            if (prev != 0) == (next != 0) {
+                wr(top, 28, 0);
+                return Some(0);
+            }
+            cuda_limit_rollback = Some((slot, prev));
+        }
     }
     // Consume any host-tracked NVENC overflow lock (`0x2080_8164`, kind 0) before forwarding
     // release to GSP-RM so GSP-RM's slot count stays balanced.
@@ -1259,6 +1601,13 @@ pub(crate) fn pre(
             wr(top, 28, 0);
             return Some(0);
         }
+        // NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES (4 B): `deviceCtrlCmdGpuGetNumSubdevices_IMPL`
+        // (`ogkm-620.73.04/.../device_ctrl.c:99-108`, flags 0x40b, no ROUTE_TO_PHYSICAL): always 1.
+        0x0080_0280 if m.class == 0x80 && params.len() >= 4 => {
+            wr(params, 0, 1);
+            wr(top, 28, 0);
+            return Some(0);
+        }
         // NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 under 615: CPU-RM's own answer from its class database (stock does not
         // ask GSP-RM, whose list differs: `nv_rs_core::gpu::class_list_gmc`)
         0x0080_0292 if g.gmc() && m.is_device() => {
@@ -1336,6 +1685,107 @@ pub(crate) fn pre(
                 st,
                 0,
             );
+            return Some(0);
+        }
+        // NV906F_CTRL_CMD_GET_CLASS_ENGINEID (16 bytes): `kchannelCtrlCmdGetClassEngineid_IMPL`
+        // (`kernel_channel.c:2946-2995`) + `kchannelGetClassEngineID_GM107`.
+        0x906f_0101 if is_gsp_channel_class(m.class) && params.len() >= 16 => {
+            let h_obj = rd(params, 0);
+            if h_obj == 0 {
+                wr(top, 28, nv_rs_core::rmapi::status::OBJECT_NOT_FOUND.0);
+                return Some(0);
+            }
+            if h_obj == client {
+                wr(top, 28, ST_INVALID_ARGUMENT);
+                return Some(0);
+            }
+            let Some(child) = find(client, h_obj) else {
+                wr(top, 28, nv_rs_core::rmapi::status::OBJECT_NOT_FOUND.0);
+                return Some(0);
+            };
+            if child.parent != object {
+                wr(top, 28, nv_rs_core::rmapi::status::OBJECT_NOT_FOUND.0);
+                return Some(0);
+            }
+            if child.class != 0x9072 {
+                let eff_engine_id = if child.engine_id != 0 {
+                    child.engine_id
+                } else {
+                    let parent_engine = objs::channel_engine(g, client, object).unwrap_or(0);
+                    let cached = if parent_engine != 0 {
+                        descendant_engine_cache_get(
+                            m.gpu,
+                            child.class,
+                            parent_engine,
+                            child.descendant_alloc_key,
+                        )
+                    } else {
+                        0
+                    };
+                    if cached != 0
+                        && let Some(c_slot) = find_slot(client, h_obj)
+                    {
+                        table()[c_slot].engine_id = cached;
+                    }
+                    cached
+                };
+                if eff_engine_id != 0 {
+                    write_class_engine_id(params, h_obj, child.class, eff_engine_id);
+                    wr(top, 28, 0);
+                    return Some(0);
+                }
+            }
+        }
+        // NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO (4 B): `subdeviceCtrlCmdGpuGetSimulationInfo_IMPL`
+        // (`ogkm-620.73.04/.../subdevice_ctrl_gpu_kernel.c:1393-1413`, flags 0x40b): always NONE (0) on silicon.
+        0x2080_0119 if m.class == 0x2080 && params.len() >= 4 => {
+            wr(params, 0, 0);
+            wr(top, 28, 0);
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_GPU_GET_ID (4 bytes): `subdeviceCtrlCmdGpuGetId_IMPL` returns `gpuId`.
+        0x2080_0142 if m.class == 0x2080 && params.len() >= 4 => {
+            wr(params, 0, g.gpu_id);
+            wr(top, 28, 0);
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_GPU_GET_COMPUTE_MODE_RESERVATION_STATE (4 bytes): 1 = idle, 2 = reserved.
+        0x2080_0128 if m.class == 0x2080 && params.len() >= 4 => {
+            wr(
+                params,
+                0,
+                if g.compute_mode_res_client == 0 { 1 } else { 2 },
+            );
+            wr(top, 28, 0);
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_GPU_ACQUIRE_COMPUTE_MODE_RESERVATION (0 bytes):
+        // `subdeviceCtrlCmdGpuAcquireComputeModeReservation_IMPL` (`subdevice_ctrl_gpu_kernel.c:2190-2257`).
+        0x2080_0145 if m.class == 0x2080 => {
+            let st = match g.compute_mode_rules {
+                0 => {
+                    g.compute_mode_res_client = client;
+                    0
+                }
+                1 | 3 if g.compute_mode_res_client == 0 => {
+                    g.compute_mode_res_client = client;
+                    0
+                }
+                _ => nv_rs_core::rmapi::status::STATE_IN_USE.0,
+            };
+            wr(top, 28, st);
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_GPU_RELEASE_COMPUTE_MODE_RESERVATION (0 bytes):
+        // `subdeviceReleaseComputeModeReservation_IMPL` (`subdevice.c:450-478`).
+        0x2080_0146 if m.class == 0x2080 => {
+            let st = if g.compute_mode_res_client == client {
+                g.compute_mode_res_client = 0;
+                0
+            } else {
+                nv_rs_core::rmapi::status::STATE_IN_USE.0
+            };
+            wr(top, 28, st);
             return Some(0);
         }
         // NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST: the ChIDs of the listed channels (nvdriver's adapter gives the handle
@@ -1451,6 +1901,14 @@ pub(crate) fn pre(
             }
             wr(top, 28, 0);
             return Some(0);
+        }
+        // Host-side KernelWatchdog controls (`ogkm-620.73.04/src/nvidia/src/kernel/gpu/gr/kernel_watchdog.c:245-569`,
+        // `kernel_watchdog_ctrl.c:89-160`, `g_subdevice_nvoc.c:11648-11746`): flags 0x8/0x18/0x118 (no ROUTE_TO_PHYSICAL);
+        // handled 100% by CPU-RM `ControlNode`, never forwarded to GSP-RM.
+        0x2080_2205 | 0x2080_2209 | 0x2080_220a | 0x2080_220b | 0x2080_220c | 0x2080_2210
+            if m.class == 0x2080 =>
+        {
+            return None;
         }
         // NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION (20 B: event @ +0, action @ +4):
         // when `event` is a host-side non-stall engine notifier (`NV01_EVENT_NONSTALL_INTR`,
@@ -1599,17 +2057,20 @@ pub(crate) fn pre(
                 for i in 0..chunk {
                     wr(v2, 4 + i * 8, rd(nested, (offset + i) * 8));
                 }
-                match g.rm_control(client, object, 0x2080_0810, v2) {
-                    Ok(0) => {
-                        for i in 0..chunk {
-                            wr(nested, (offset + i) * 8 + 4, rd(v2, 4 + i * 8 + 4));
+                if !try_get_info_cached(g, 0x2080, 0x2080_0810, v2) {
+                    match g.rm_control(client, object, 0x2080_0810, v2) {
+                        Ok(0) => {
+                            g.rm_ctrl_cache.store_info(0x2080, 0x2080_0810, v2);
+                        }
+                        Ok(ST_NOT_SUPPORTED) | Err(_) if offset == 0 => return None,
+                        r => {
+                            final_st = status(r);
+                            break;
                         }
                     }
-                    Ok(ST_NOT_SUPPORTED) | Err(_) if offset == 0 => return None,
-                    r => {
-                        final_st = status(r);
-                        break;
-                    }
+                }
+                for i in 0..chunk {
+                    wr(nested, (offset + i) * 8 + 4, rd(v2, 4 + i * 8 + 4));
                 }
                 offset += chunk;
             }
@@ -1673,7 +2134,8 @@ pub(crate) fn pre(
                 wr(v2, 4 + i * 8, rd(nested, i * 8));
             }
             fw::copy(&mut v2[route..route + 16], &params[16..32]);
-            let r = require_copyback(g.rm_control_with_copyback(client, object, 0x2080_1228, v2));
+            let default_route = params[16..32].iter().all(|&b| b == 0);
+            let r = gr_info_v2_cached(g, client, object, default_route, v2);
             if r == Ok(0) {
                 for i in 0..n {
                     wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
@@ -1919,9 +2381,17 @@ pub(crate) fn pre(
                 return Some(0);
             }
             let v2 = scratch(340);
-            let r = g.rm_control(client, object, 0x2080_0170, v2);
+            let r = if g.rm_ctrl_cache.try_get(0x2080, 0x2080_0170, v2) {
+                Ok(0)
+            } else {
+                let r = g.rm_control(client, object, 0x2080_0170, v2);
+                if r == Ok(0) {
+                    objs::kernel_view(g, 0x2080_0170, v2);
+                    g.rm_ctrl_cache.store(0x2080, 0x2080_0170, None, v2);
+                }
+                r
+            };
             if r == Ok(0) {
-                objs::kernel_view(g, 0x2080_0170, v2);
                 let total = (rd(v2, 0) as usize).min(0x54);
                 if ptr_is_null {
                     wr(params, 0, total as u32);
@@ -2066,6 +2536,44 @@ pub(crate) fn pre(
             return forward_r620_resized_gsp(g, client, object, cmd, target_len, top, params);
         }
     }
+    if cmd == 0x2080_121b
+        && m.class == 0x2080
+        && tail_route_is_default(params, 20)
+        && g.gr_sm_order_cached
+        && params.len() == g.gr_sm_order_len as usize
+    {
+        fw::copy(params, &g.gr_sm_order_buf[..params.len()]);
+        wr(top, 28, 0);
+        return Some(0);
+    }
+    if cmd == 0x2080_019f && m.class == 0x2080 && skyline_cache_get(m.gpu, params) {
+        wr(top, 28, 0);
+        return Some(0);
+    }
+    if g.rm_ctrl_cache.try_get(m.class, cmd, params) {
+        wr(top, 28, 0);
+        return Some(0);
+    }
+    if try_get_info_cached(g, m.class, cmd, params) {
+        if cmd == 0x2080_1303 && params.len() >= 4 {
+            if let Err(st) = patch_fb_info_v2_heap(g, node, m.gpu, params) {
+                wr(top, 28, st);
+                return Some(0);
+            }
+        }
+        wr(top, 28, 0);
+        return Some(0);
+    }
+    if m.class == 0x9096
+        && matches!(
+            cmd,
+            0x9096_0101 | 0x9096_0102 | 0x9096_0104 | 0x9096_0105
+        )
+    {
+        g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
+        g.zbc_mutated = true;
+    }
+    let cache_key_before = g.rm_ctrl_cache.pre_key(m.class, cmd, params);
     let r = g.rm_control_with_copyback_staged(client, object, cmd, params);
     // Remove artificial GeForce 8-session concurrent NVENC limit (`0x2080_8163`, kind 0) when
     // GSP-RM rejects session 9+ with `0x69`, preserving staged fallback for all other outcomes.
@@ -2094,6 +2602,9 @@ pub(crate) fn pre(
     // The info lists whose entries are completed below require a reply so the request's data fields
     // cannot be returned as GSP-RM's answer (as `info_v2`).
     if matches!(r, Ok((0, false))) && matches!(cmd, 0x2080_1823 | 0x2080_0102) {
+        if let Some((slot, prev)) = cuda_limit_rollback {
+            table()[slot].cuda_limit_refcnt = prev;
+        }
         wr(top, 28, ST_INVALID_STATE);
         return Some(0);
     }
@@ -2104,16 +2615,37 @@ pub(crate) fn pre(
         && (0x2080_a610..=0x2080_a61f).contains(&cmd)
         && cmd != 0x2080_a613
     {
+        if let Some((slot, prev)) = cuda_limit_rollback {
+            table()[slot].cuda_limit_refcnt = prev;
+        }
         wr(top, 28, ST_NOT_SUPPORTED);
         return Some(0);
     }
-    let copied_back = match fw::route_control_copyback(r, params.len())? {
-        Ok(copied) => copied,
-        Err(st) => {
+    let copied_back = match fw::route_control_copyback(r, params.len()) {
+        Some(Ok(copied)) => copied,
+        Some(Err(st)) => {
+            if let Some((slot, prev)) = cuda_limit_rollback {
+                table()[slot].cuda_limit_refcnt = prev;
+            }
             wr(top, 28, st);
             return Some(0);
         }
+        None => {
+            if let Some((slot, prev)) = cuda_limit_rollback {
+                table()[slot].cuda_limit_refcnt = prev;
+            }
+            return None;
+        }
     };
+    if cmd == 0x2080_0130 && m.class == 0x2080 && params.len() >= 4 {
+        let rules = rd(params, 0);
+        if rules < 4 {
+            g.compute_mode_rules = rules;
+        }
+        g.rm_ctrl_cache.invalidate_whole(0x2080_0131);
+    } else if cmd == 0x2080_0143 && m.class == 0x2080 && !g.gmc() && !params.is_empty() {
+        g.compute_mode_rules = if params[0] != 0 { 2 } else { 0 };
+    }
     // the hwmon parsers read 580.178.04 reply layouts (0x2080a613 grew from 16916 to 79936 bytes in 615): in 615
     // mode the replies go to the caller untouched and nothing is mirrored into hwmon
     let mirror_hwmon = copied_back && !g.gmc();
@@ -2169,6 +2701,43 @@ pub(crate) fn pre(
     }
     if copied_back {
         answer_cpu_rm_entries(g, cmd, params);
+        if cmd != 0x2080_1228 || tail_route_is_default(params, 20) {
+            g.rm_ctrl_cache.store_info(m.class, cmd, params);
+        }
+        g.rm_ctrl_cache
+            .store(m.class, cmd, cache_key_before, params);
+        if cmd == 0x2080_019f && m.class == 0x2080 {
+            skyline_cache_put(m.gpu, params);
+        }
+        if cmd == 0x2080_121b
+            && m.class == 0x2080
+            && tail_route_is_default(params, 20)
+            && params.len() <= g.gr_sm_order_buf.len()
+        {
+            g.gr_sm_order_len = params.len() as u16;
+            fw::copy(&mut g.gr_sm_order_buf[..params.len()], params);
+            g.gr_sm_order_cached = true;
+        }
+        if cmd == 0x906f_0101 && is_gsp_channel_class(m.class) && params.len() >= 16 {
+            let h_obj = rd(params, 0);
+            if let Some(c_slot) = find_slot(client, h_obj) {
+                let child = table()[c_slot];
+                let eid = rd(params, 12);
+                if child.class != 0x9072 && rd(params, 4) == (child.class & 0xffff) && eid != 0 {
+                    table()[c_slot].engine_id = eid;
+                    let parent_engine = objs::channel_engine(g, client, object).unwrap_or(0);
+                    if parent_engine != 0 {
+                        descendant_engine_cache_put(
+                            m.gpu,
+                            child.class,
+                            parent_engine,
+                            child.descendant_alloc_key,
+                            eid,
+                        );
+                    }
+                }
+            }
+        }
     }
     wr(top, 28, 0);
     Some(0)
@@ -2283,12 +2852,15 @@ fn ce_get_caps_v2_gsp(
     }
     let idx = (eng - 9) as usize;
     let all = scratch(0x88);
-    let r = g.rm_control(client, object, 0x2080_2a0a, all);
-    if r != Ok(0) {
-        wr(top, 28, status(r));
-        return Some(0);
+    if !g.rm_ctrl_cache.try_get(0x2080, 0x2080_2a0a, all) {
+        let r = g.rm_control(client, object, 0x2080_2a0a, all);
+        if r != Ok(0) {
+            wr(top, 28, status(r));
+            return Some(0);
+        }
+        objs::kernel_view(g, 0x2080_2a0a, all);
+        g.rm_ctrl_cache.store(0x2080, 0x2080_2a0a, None, all);
     }
-    objs::kernel_view(g, 0x2080_2a0a, all);
     let present = u64::from(rd(all, 0x80)) | (u64::from(rd(all, 0x84)) << 32);
     if present & (1u64 << idx) == 0 {
         for b in &mut params[4..caps_end] {
@@ -2335,19 +2907,16 @@ fn fb_get_info_v1_gsp(
     }
     let v2 = scratch(1028);
     wr(v2, 0, n as u32);
-    let mut host_only = true;
     for i in 0..n {
         let idx = rd(nested, i * 8);
         wr(v2, 4 + i * 8, idx);
-        if !matches!(idx, 0x09 | 0x12 | 0x16) {
-            host_only = false;
-        }
     }
-    if !host_only {
+    if !try_get_info_cached(g, 0x2080, 0x2080_1303, v2) {
         let r = g.rm_control(client, object, 0x2080_1303, v2);
         if r != Ok(0) {
             return None;
         }
+        g.rm_ctrl_cache.store_info(0x2080, 0x2080_1303, v2);
     }
     if let Err(st) = patch_fb_info_v2_heap(g, node, gpu_id, v2) {
         wr(top, 28, st);
@@ -2454,20 +3023,23 @@ fn dev_get_caps_v1_gsp(
         return Some(0);
     }
     let v2 = scratch(v2_len);
-    let r = g.rm_control(client, object, v2_cmd, v2);
-    trace(
-        b"control GET_CAPS v1->v2 (v1, v2, req_len, status)\0",
-        cmd,
-        v2_cmd,
-        req_len as u32,
-        err(r),
-    );
-    if r != Ok(0) {
-        wr(top, 28, status(r));
-        return Some(0);
-    }
-    if cmd == 0x0080_1301 {
-        patch_fb_caps_gsp(v2);
+    if !g.rm_ctrl_cache.try_get(0x0080, v2_cmd, v2) {
+        let r = g.rm_control(client, object, v2_cmd, v2);
+        trace(
+            b"control GET_CAPS v1->v2 (v1, v2, req_len, status)\0",
+            cmd,
+            v2_cmd,
+            req_len as u32,
+            err(r),
+        );
+        if r != Ok(0) {
+            wr(top, 28, status(r));
+            return Some(0);
+        }
+        if cmd == 0x0080_1301 {
+            patch_fb_caps_gsp(v2);
+        }
+        g.rm_ctrl_cache.store(0x0080, v2_cmd, None, v2);
     }
     fw::zero(&mut nested[..req_len]);
     let copy_n = req_len.min(tbl_len);
@@ -2498,7 +3070,7 @@ fn dev_gr_get_info_v1_gsp(
     for i in 0..n {
         wr(v2, 4 + i * 8, rd(nested, i * 8));
     }
-    let r = g.rm_control(sub_client, sub_object, 0x2080_1228, v2);
+    let r = gr_info_v2_cached(g, sub_client, sub_object, true, v2);
     if r == Ok(0) {
         for i in 0..n {
             wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
@@ -2527,12 +3099,15 @@ fn gpu_get_engines_v1_gsp(
     nested: &mut [u8],
 ) -> Option<i32> {
     let v2 = scratch(340);
-    let r = g.rm_control(client, object, 0x2080_0170, v2);
-    if r != Ok(0) {
-        wr(top, 28, status(r));
-        return Some(0);
+    if !g.rm_ctrl_cache.try_get(0x2080, 0x2080_0170, v2) {
+        let r = g.rm_control(client, object, 0x2080_0170, v2);
+        if r != Ok(0) {
+            wr(top, 28, status(r));
+            return Some(0);
+        }
+        objs::kernel_view(g, 0x2080_0170, v2);
+        g.rm_ctrl_cache.store(0x2080, 0x2080_0170, None, v2);
     }
-    objs::kernel_view(g, 0x2080_0170, v2);
     let total = (rd(v2, 0) as usize).min(84);
     let ptr = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
     if ptr == 0 {
@@ -3052,6 +3627,9 @@ fn post_dup_object(
         parent: dst_parent,
         object: dst_handle,
         class: src_m.class,
+        engine_id: src_m.engine_id,
+        descendant_alloc_key: src_m.descendant_alloc_key,
+        cuda_limit_refcnt: 0,
         next: 0,
     };
     if let Err(st) = record(g, m) {
@@ -4688,6 +5266,9 @@ fn post_alloc(
         parent,
         object,
         class,
+        engine_id: 0,
+        descendant_alloc_key: 0,
+        cuda_limit_refcnt: 0,
         next: 0,
     };
     match class {
@@ -4914,7 +5495,12 @@ fn post_alloc(
             } else if class == 0x9067 {
                 wr(params, 8, rd(p, 8));
             }
-            if let Err(st) = record(g, mirror(par.gpu)) {
+            let (engine_id, alloc_key) =
+                resolve_descendant_engine_id(g, par.gpu, client, parent, class, params);
+            let mut m = mirror(par.gpu);
+            m.engine_id = engine_id;
+            m.descendant_alloc_key = alloc_key;
+            if let Err(st) = record(g, m) {
                 return Some(st);
             }
             if class == 0xa06c {
@@ -6355,6 +6941,12 @@ fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) {
     for gpu in roots.into_iter().flatten() {
         if let Some(g) = ga10x::get(gpu) {
             g.clear_nvenc_overflow_client(client);
+            if g.compute_mode_res_client == client {
+                g.compute_mode_res_client = 0;
+            }
+            if g.zbc_mutated {
+                g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
+            }
             disp_instmem_unbind_client(g, client);
             purge_modeset_client(client);
             let r = g.rm_free(client, 0, client);
@@ -7747,6 +8339,9 @@ pub(crate) fn modeset_gsp_register_mem(
             parent: h_device,
             object: h_memory,
             class: rm_class,
+            engine_id: 0,
+            descendant_alloc_key: 0,
+            cuda_limit_refcnt: 0,
             next: 0,
         },
     )
@@ -8462,5 +9057,45 @@ mod tests {
             interleave_staged_error_status(false, Ok(ST_INVALID_ARGUMENT)),
             ST_INVALID_ARGUMENT
         );
+    }
+
+    #[test]
+    fn route_caches_key_isolate_and_purge_per_gpu() {
+        purge_route_caches_gpu(0xb00);
+        purge_route_caches_gpu(0xc00);
+
+        // Descendant engine cache: keyed by (gpu, class, parent_engine, alloc_key), ignores 0x9072.
+        let k_empty = descendant_alloc_key(0xc7b5, &[]);
+        let mut v1 = [0u8; 8];
+        wr(&mut v1, 0, 1);
+        wr(&mut v1, 4, 11);
+        let k_ce2 = descendant_alloc_key(0xc7b5, &v1);
+        assert_ne!(k_empty, k_ce2);
+        assert_eq!(descendant_alloc_key(0xc9c0, &v1), 0);
+
+        descendant_engine_cache_put(0xb00, 0xc7b5, 1, k_empty, 11);
+        descendant_engine_cache_put(0xb00, 0xc7b5, 1, k_ce2, 12);
+        descendant_engine_cache_put(0xb00, 0x9072, 1, 0, 99);
+        assert_eq!(descendant_engine_cache_get(0xb00, 0xc7b5, 1, k_empty), 11);
+        assert_eq!(descendant_engine_cache_get(0xb00, 0xc7b5, 1, k_ce2), 12);
+        assert_eq!(descendant_engine_cache_get(0xc00, 0xc7b5, 1, k_empty), 0);
+        assert_eq!(descendant_engine_cache_get(0xb00, 0x9072, 1, 0), 0);
+
+        // Skyline cache (688 B): per-GPU and exact length match.
+        let mut sky = [0u8; 688];
+        wr(&mut sky, 0, 4);
+        wr(&mut sky, 684, 0xdead_beef);
+        skyline_cache_put(0xb00, &sky);
+        let mut sky_out = [0u8; 688];
+        assert!(skyline_cache_get(0xb00, &mut sky_out));
+        assert_eq!(rd(&sky_out, 0), 4);
+        assert_eq!(rd(&sky_out, 684), 0xdead_beef);
+        let mut sky_wrong_len = [0u8; 400];
+        assert!(!skyline_cache_get(0xb00, &mut sky_wrong_len));
+        assert!(!skyline_cache_get(0xc00, &mut sky_out));
+
+        purge_route_caches_gpu(0xb00);
+        assert_eq!(descendant_engine_cache_get(0xb00, 0xc7b5, 1, k_empty), 0);
+        assert!(!skyline_cache_get(0xb00, &mut sky_out));
     }
 }
