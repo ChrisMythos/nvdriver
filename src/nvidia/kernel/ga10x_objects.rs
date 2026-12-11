@@ -775,16 +775,23 @@ pub(crate) fn has_any_device_default_vas(g: &Ga10xGpu) -> bool {
 }
 
 /// Retries FB flush + TLB invalidation for a quarantined `(root, space_id)` whose `vas_release`
-/// invalidation previously failed. Returns `None` if not quarantined, `Some(true)` once retired
-/// (and its page tables freed), or `Some(false)` if invalidation failed again.
+/// invalidation previously failed, bounding each `invalidate_wait` spin to `tlb_timeout_us`.
+/// Returns `None` if not quarantined, `Some(true)` once retired (and its page tables freed), or
+/// `Some(false)` if invalidation failed again.
 #[inline(never)]
-pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) -> Option<bool> {
+pub(crate) fn retry_unretired_vas_bounded(
+    g: &mut Ga10xGpu,
+    root: u64,
+    space_id: u64,
+    tlb_timeout_us: u64,
+) -> Option<bool> {
     if !is_vas_space_unretired(g, root, space_id) {
         return None;
     }
     let global = g.objs.unretired_vas_oom || root == 0;
     let inv_root = if global { 0 } else { root };
-    if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate(inv_root).is_err() {
+    if g.mem.fb_flush().is_err() || g.mem.tlb_invalidate_bounded(inv_root, tlb_timeout_us).is_err()
+    {
         return Some(false);
     }
     let n = g.objs.unretired_vas.len();
@@ -813,6 +820,11 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
         g.objs.unretired_vas.clear();
     }
     matched.then_some(true)
+}
+
+#[inline(never)]
+pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) -> Option<bool> {
+    retry_unretired_vas_bounded(g, root, space_id, 200_000)
 }
 
 #[inline(never)]
@@ -1042,7 +1054,7 @@ fn retire_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
 }
 
 #[inline(never)]
-fn vas_release(g: &mut Ga10xGpu, i: usize) {
+fn vas_release_bounded(g: &mut Ga10xGpu, i: usize, tlb_timeout_us: u64) -> bool {
     let root = g.objs.vas[i].root;
     let space_id = g.objs.vas[i].space_id;
     g.objs.vas[i] = Vas {
@@ -1059,12 +1071,23 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
         // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
         // stale PTEs in a reused root page.
-        if g.mem.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok() {
+        if g.mem.fb_flush().is_ok()
+            && g.mem.tlb_invalidate_bounded(root, tlb_timeout_us).is_ok()
+        {
             retire_vas(g, root, space_id);
+            true
         } else {
             record_unretired_vas(g, root, space_id);
+            false
         }
+    } else {
+        true
     }
+}
+
+#[inline(never)]
+fn vas_release(g: &mut Ga10xGpu, i: usize) {
+    let _ = vas_release_bounded(g, i, 200_000);
 }
 
 /// Releases all kernel-managed VA space entries (live or retained) tracked under
@@ -2798,8 +2821,11 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
 }
 
 /// A client went away in GSP-RM (with everything below it).
+/// Frees kernel-side objects for `client`, bounding each VAS TLB invalidation wait to
+/// `tlb_timeout_us`. Returns `true` when every VAS root retired cleanly (or `client` had none),
+/// or `false` when at least one VAS root was quarantined in `unretired_vas` for bounded retry.
 #[inline(never)]
-pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
+pub(crate) fn client_free_bounded(g: &mut Ga10xGpu, client: u32, tlb_timeout_us: u64) -> bool {
     for i in 0..MAX_CHAN {
         if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
             chan_release(g, i);
@@ -2815,11 +2841,13 @@ pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
             tsg_release(g, i);
         }
     }
+    let mut all_retired = true;
     for i in 0..MAX_VAS {
         if g.objs.vas[i].handle != 0 && g.objs.vas[i].client == client {
-            vas_release(g, i);
+            all_retired &= vas_release_bounded(g, i, tlb_timeout_us);
         }
     }
+    all_retired
 }
 
 /// The GPU's GSP-RM session ends: all kernel-side object state goes.

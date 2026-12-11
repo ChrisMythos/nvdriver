@@ -1047,6 +1047,10 @@ pub(crate) fn retry(
                 modeset_out[modeset_n] = pm;
                 modeset_n += 1;
             }
+        } else if g.has_pending_gsp_msgq() {
+            // Even when event IRQs are not armed (no event registrations on this GPU), service
+            // unread GSP status records such as deferred GMCAPI `EXEC_HS_BINARY` requests.
+            post_now(g.gpu_id, 1 << SLOT_GSP);
         } else if e.has_pending_kcb() && modeset_n < modeset_out.len() {
             modeset_out[modeset_n] = PendingModeset {
                 gpu_id: g.gpu_id,

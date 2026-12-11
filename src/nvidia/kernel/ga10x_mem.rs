@@ -599,8 +599,8 @@ impl Ga10xMem {
 
     // ---- TLB ----
 
-    fn invalidate_wait(&self) -> Result<(), i32> {
-        if crate::ga10x_gsp::poll_busy(200_000, || {
+    fn invalidate_wait(&self, timeout_us: u64) -> Result<(), i32> {
+        if crate::ga10x_gsp::poll_busy(timeout_us, || {
             self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0
         }) {
             Ok(())
@@ -609,18 +609,24 @@ impl Ga10xMem {
         }
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB).
+    /// TLB invalidate of `pdb` (0 = every PDB) with an explicit per-wait busy-poll bound (`us`).
     #[inline(never)]
-    pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
+    pub fn tlb_invalidate_bounded(&self, pdb: u64, timeout_us: u64) -> Result<(), i32> {
         let command = if pdb == 0 {
             VfTlbInvalidate::AllPdbs
         } else {
             VfTlbInvalidate::VideoPdb(pdb)
         };
         command.issue(
-            || self.invalidate_wait(),
+            || self.invalidate_wait(timeout_us),
             |reg, value| self.regs.wr(reg, value),
         )
+    }
+
+    /// TLB invalidate of `pdb` (0 = every PDB).
+    #[inline(never)]
+    pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
+        self.tlb_invalidate_bounded(pdb, 200_000)
     }
 
     fn update_bar1_root(&self, root: u64, entry: u64, turing: bool) -> Result<(), i32> {
@@ -635,7 +641,7 @@ impl Ga10xMem {
             return Err(EIO);
         }
         VfTlbInvalidate::TuringBar1(root).issue(
-            || self.invalidate_wait(),
+            || self.invalidate_wait(200_000),
             |reg, value| self.regs.wr(reg, value),
         )
     }

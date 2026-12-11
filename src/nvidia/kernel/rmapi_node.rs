@@ -4086,6 +4086,7 @@ pub(crate) fn lock_test_engine_pool() -> std::sync::MutexGuard<'static, ()> {
 #[test]
 fn rmapi_shutdown_refuses_to_drop_the_node_with_unresolved_engine_retirement() {
     const GPU_ID: u32 = 0xec00_0111;
+    let _mirror_lock = crate::gsp_route::lock_mirror_test();
     let _lock = lock_test_engine_pool();
     let node = test_rmapi_node();
     let engines = test_engine_pool();
@@ -4225,6 +4226,7 @@ fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
         assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 0);
     }
 
+    let _mirror_lock = crate::gsp_route::lock_mirror_test();
     let _lock = lock_test_engine_pool();
     struct CleanupGuard;
     impl Drop for CleanupGuard {
@@ -4436,6 +4438,7 @@ fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn rmapi_shutdown_invalidates_fast_nonstall_snapshot_without_republishing() {
+    let _mirror_lock = crate::gsp_route::lock_mirror_test();
     let _lock = lock_test_engine_pool();
     unsafe { nv_rs_test_fast_nonstall_reset() };
     crate::gsp_route::test_clear_fast_nonstall_state();

@@ -2993,11 +2993,12 @@ impl Ga10xGsp {
             fw::wr32(&mut payload, o, v).map_err(|_| EINVAL)?;
         }
         if self.gmc {
+            let deadline = now_ns().saturating_add(1_000_000);
             if self.gmc_rx_stalls >= GMC_RX_STALL_RETRIES {
                 // Bounded, non-sleeping recheck of a previously stalled GMC status head while
                 // respecting `POSTED_EVENT_RING` capacity so posted completions are never dropped.
                 let mut out = DrainOut::default();
-                let res = self.drain_gmc_inner(u32::MAX, 0, now_ns() + 1_000_000, true, &mut out);
+                let res = self.drain_gmc_inner(u32::MAX, 0, deadline, true, &mut out);
                 if self.posted_count > 0 {
                     unsafe { nv_rs_rmapi_engine_events_later() };
                 }
@@ -3010,6 +3011,9 @@ impl Ga10xGsp {
                             && self.gmc_rx_stalls < GMC_RX_STALL_RETRIES
                             && self.running => {}
                     _ => return Err(ETIMEDOUT),
+                }
+                if now_ns() > deadline {
+                    return Err(EBUSY);
                 }
             }
             let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
@@ -3024,7 +3028,7 @@ impl Ga10xGsp {
                 &payload,
                 seq,
                 max,
-                Some(now_ns() + 1_000_000),
+                Some(deadline),
             ) {
                 if published {
                     self.mark_stale(function::FREE, seq);
