@@ -8164,18 +8164,36 @@ mod version_negotiation_tests {
         // Unowned caller and unknown handle still get exact Server errors without creating mirrors.
         let mut wd_info = [0u8; 4];
         assert_eq!(
-            run_wd_ctrl(&mut node, other_caller, sub, CMD_RC_GET_WATCHDOG_INFO, &mut wd_info),
+            run_wd_ctrl(
+                &mut node,
+                other_caller,
+                sub,
+                CMD_RC_GET_WATCHDOG_INFO,
+                &mut wd_info
+            ),
             status::INVALID_CLIENT.0
         );
         assert_eq!(
-            run_wd_ctrl(&mut node, caller, 0xdead_beef, CMD_RC_GET_WATCHDOG_INFO, &mut wd_info),
+            run_wd_ctrl(
+                &mut node,
+                caller,
+                0xdead_beef,
+                CMD_RC_GET_WATCHDOG_INFO,
+                &mut wd_info
+            ),
             status::OBJECT_NOT_FOUND.0
         );
         assert!(node.server.resource_meta(client, sub).is_none());
 
         // Host watchdog controls on the legacy GSP-allocated subdevice mirror (dev, sub) cleanly.
         assert_eq!(
-            run_wd_ctrl(&mut node, caller, sub, CMD_RC_GET_WATCHDOG_INFO, &mut wd_info),
+            run_wd_ctrl(
+                &mut node,
+                caller,
+                sub,
+                CMD_RC_GET_WATCHDOG_INFO,
+                &mut wd_info
+            ),
             status::OK.0
         );
         assert_eq!(word(&wd_info, 0), 0);
@@ -8184,7 +8202,13 @@ mod version_negotiation_tests {
 
         let mut timeout = [0u8; 4];
         assert_eq!(
-            run_wd_ctrl(&mut node, caller, sub, CMD_RC_GET_WATCHDOG_TIMEOUT, &mut timeout),
+            run_wd_ctrl(
+                &mut node,
+                caller,
+                sub,
+                CMD_RC_GET_WATCHDOG_TIMEOUT,
+                &mut timeout
+            ),
             status::OK.0
         );
         assert_eq!(word(&timeout, 0), 1);
@@ -8194,17 +8218,39 @@ mod version_negotiation_tests {
             status::OK.0
         );
         assert_eq!(
-            run_wd_ctrl(&mut node, caller, sub, CMD_RC_GET_WATCHDOG_INFO, &mut wd_info),
+            run_wd_ctrl(
+                &mut node,
+                caller,
+                sub,
+                CMD_RC_GET_WATCHDOG_INFO,
+                &mut wd_info
+            ),
             status::OK.0
         );
         assert_eq!(word(&wd_info, 0), 1);
-        assert_eq!(node.gpus.facts_mut(gpu_id).unwrap().props.watchdog.disable_requests, 1);
+        assert_eq!(
+            node.gpus
+                .facts_mut(gpu_id)
+                .unwrap()
+                .props
+                .watchdog
+                .disable_requests,
+            1
+        );
 
         // Freeing the subdevice via `free_native_subtree` (called by `on_gsp_object_free`)
         // cleans up the Server mirror and releases the client's watchdog disable request.
         node.free_native_subtree(&mut os, &mut eng, client, sub);
         assert!(node.server.resource_meta(client, sub).is_none());
-        assert_eq!(node.gpus.facts_mut(gpu_id).unwrap().props.watchdog.disable_requests, 0);
+        assert_eq!(
+            node.gpus
+                .facts_mut(gpu_id)
+                .unwrap()
+                .props
+                .watchdog
+                .disable_requests,
+            0
+        );
 
         // Re-test release/soft-disable/enable controls on a second legacy subdevice mirror.
         let sub2 = 0x2080_0045u32;
@@ -8232,11 +8278,23 @@ mod version_negotiation_tests {
             })
             .unwrap();
         assert_eq!(
-            run_wd_ctrl(&mut node, caller, sub2, CMD_RC_SOFT_DISABLE_WATCHDOG, &mut []),
+            run_wd_ctrl(
+                &mut node,
+                caller,
+                sub2,
+                CMD_RC_SOFT_DISABLE_WATCHDOG,
+                &mut []
+            ),
             status::OK.0
         );
         assert_eq!(
-            run_wd_ctrl(&mut node, caller, sub2, CMD_RC_RELEASE_WATCHDOG_REQUESTS, &mut []),
+            run_wd_ctrl(
+                &mut node,
+                caller,
+                sub2,
+                CMD_RC_RELEASE_WATCHDOG_REQUESTS,
+                &mut []
+            ),
             status::OK.0
         );
         assert_eq!(
@@ -8246,6 +8304,14 @@ mod version_negotiation_tests {
         node.free_native_subtree(&mut os, &mut eng, client, dev);
         assert!(node.server.resource_meta(client, dev).is_none());
         assert!(node.server.resource_meta(client, sub2).is_none());
-        assert_eq!(node.gpus.facts_mut(gpu_id).unwrap().props.watchdog.enable_requests, 0);
+        assert_eq!(
+            node.gpus
+                .facts_mut(gpu_id)
+                .unwrap()
+                .props
+                .watchdog
+                .enable_requests,
+            0
+        );
     }
 }
