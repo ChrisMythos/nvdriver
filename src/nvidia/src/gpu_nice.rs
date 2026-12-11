@@ -169,6 +169,41 @@ pub const fn interleave_level_permitted(
     }
 }
 
+/// Returns the status for `SET_INTERLEAVE_LEVEL` (`0xa06c_0107` / `0xa06f_0109`) when `level > 2`.
+///
+/// - When `table_requires_nice` is `true` (580.178.04, 615.71.09): CPU-RM sends the RPC to GSP-RM
+///   first and converts any non-OK RPC status (`INVALID_ARGUMENT` from `kchangrpSetInterleaveLevel`)
+///   to `NOT_SUPPORTED` via `NV_CHECK_OR_RETURN(LEVEL_INFO, status == NV_OK, NV_ERR_NOT_SUPPORTED)`.
+/// - When `table_requires_nice` is `false` (620.73.04+): `kchangrpapiCtrlCmdSetInterleaveLevel_IMPL`
+///   (`kernel_channel_group_api.c:1408-1413`) and `kchannelCtrlCmdSetInterleaveLevel_IMPL`
+///   (`kernel_channel.c:3264-3269`) call `kfifoValidateInterleaveLevelAccess_IMPL`
+///   (`kernel_fifo.c:4408-4419`) before `NV_RM_RPC_CONTROL`, returning `INVALID_ARGUMENT`.
+pub const fn interleave_invalid_level_status(table_requires_nice: bool) -> nv_rs_abi::NvStatus {
+    if table_requires_nice {
+        crate::rmapi::status::NOT_SUPPORTED
+    } else {
+        crate::rmapi::status::INVALID_ARGUMENT
+    }
+}
+
+/// Maps a non-OK `SET_INTERLEAVE_LEVEL` GSP-RM RPC status to the CPU-RM return status.
+///
+/// - When `table_requires_nice` is `true` (580.178.04, 615.71.09):
+///   `NV_CHECK_OR_RETURN(LEVEL_INFO, status == NV_OK, NV_ERR_NOT_SUPPORTED)` collapses RPC errors
+///   to `NOT_SUPPORTED`.
+/// - When `table_requires_nice` is `false` (620.73.04+): `NV_CHECK_OK_OR_RETURN(LEVEL_INFO, status)`
+///   propagates `rpc_status` directly.
+pub const fn interleave_rpc_error_status(
+    table_requires_nice: bool,
+    rpc_status: nv_rs_abi::NvStatus,
+) -> nv_rs_abi::NvStatus {
+    if table_requires_nice {
+        crate::rmapi::status::NOT_SUPPORTED
+    } else {
+        rpc_status
+    }
+}
+
 /// Graphics context-switch preemption mode (`NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_GFX_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -6250,7 +6285,23 @@ mod tests {
         assert!(interleave_level_permitted(false, 2, 2, false, true));
         assert!(interleave_level_permitted(false, 1, 2, false, true));
 
-        // Verify live control table flags across 580, 615.71.09, 620.85.02, and 621.73.03.
+        // Verify live control table flags and level>2 / RPC error statuses across 580, 615, 620, 621.
+        assert_eq!(
+            interleave_invalid_level_status(true),
+            crate::rmapi::status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            interleave_invalid_level_status(false),
+            crate::rmapi::status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            interleave_rpc_error_status(true, crate::rmapi::status::INVALID_ARGUMENT),
+            crate::rmapi::status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            interleave_rpc_error_status(false, crate::rmapi::status::INVALID_ARGUMENT),
+            crate::rmapi::status::INVALID_ARGUMENT
+        );
         for cmd in [
             CMD_TSG_SET_INTERLEAVE_LEVEL,
             CMD_CHANNEL_SET_INTERLEAVE_LEVEL,
