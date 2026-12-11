@@ -4837,6 +4837,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             None
         };
+        if request.object != request.client
+            && crate::rmapi::providers::kernel_rc::is_host_watchdog_control(request.cmd)
+            && matches!(
+                self.server.control_plan(caller, request),
+                ControlPlan::Copy(size) if params.len() == size
+            )
+        {
+            let st = self.ensure_server_subdevice(caller, request.client, request.object);
+            if st != status::OK {
+                return st;
+            }
+        }
         #[cfg(test)]
         let store = self
             .test_version_store
@@ -5412,6 +5424,43 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .server
                 .import_resource(caller, client, client, &mut dev_h, 0x0080, 0xe0ac20, false)
             {
+                return st;
+            }
+        }
+        status::OK
+    }
+
+    /// Mirrors a forwarded GSP-RM `0x2080` subdevice (recorded only in `self.classes` by
+    /// `on_gsp_legacy_object_alloc`) and its parent `0x0080` device into `self.server` so
+    /// local host-only subdevice controls (`KernelWatchdog` `0x2080_22xx`) resolve through
+    /// `Server::control_with_version` without reconstructing hardware objects.
+    fn ensure_server_subdevice(
+        &mut self,
+        caller: &Caller,
+        client: u32,
+        subdevice: u32,
+    ) -> NvStatus {
+        if self.server.resource_meta(client, subdevice).is_none()
+            && let Some(entry) = self
+                .classes
+                .find(client, subdevice)
+                .filter(|e| e.kind == Kind::Subdevice)
+        {
+            let parent_dev = entry.parent;
+            let st = self.ensure_server_device(caller, client, parent_dev);
+            if st != status::OK {
+                return st;
+            }
+            let mut sub_h = subdevice;
+            if let Err(st) = self.server.import_resource(
+                caller,
+                client,
+                parent_dev,
+                &mut sub_h,
+                crate::rmapi::gpu::CLASS_SUBDEVICE,
+                0x4b01b3,
+                false,
+            ) {
                 return st;
             }
         }
@@ -7981,5 +8030,222 @@ mod version_negotiation_tests {
             node.register_external_user_pages(gsp_client, gsp_dev, gsp_tmp, 0, 0xBEEF, 0x1000),
             status::OK
         );
+    }
+
+    #[test]
+    fn legacy_gsp_subdevice_watchdog_controls_mirror_into_server_and_release_on_free() {
+        use crate::rmapi::gpu::{
+            CMD_RC_DISABLE_WATCHDOG, CMD_RC_ENABLE_WATCHDOG, CMD_RC_GET_WATCHDOG_INFO,
+            CMD_RC_GET_WATCHDOG_TIMEOUT, CMD_RC_RELEASE_WATCHDOG_REQUESTS,
+            CMD_RC_SOFT_DISABLE_WATCHDOG,
+        };
+
+        let mut node = ControlNode::<0, 0>::new();
+        let mut gpu = ga102_gpu();
+        gpu.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1720_00a1,
+            0x2232_10de,
+            0,
+            0xa1,
+        ));
+        let gpu_id = gpu.card.gpu_id;
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let owner = 0x4004u64;
+        let other_owner = 0x5005u64;
+        let client = 0xc1d0_0044u32;
+        let dev = 0x0080_0044u32;
+        let sub = 0x2080_0044u32;
+        alloc_root(&mut node, owner, client);
+
+        // Simulate `on_gsp_legacy_object_alloc`: device and subdevice exist only in `classes`.
+        node.classes
+            .insert_entry(crate::rmapi::gpu::Entry {
+                client,
+                handle: dev,
+                parent: client,
+                kind: Kind::Device,
+                gpu_id,
+                instance: 0,
+                cache_instance: None,
+                watchdog: Default::default(),
+                va_mode: 0,
+                va_plain: false,
+                default_va_geometry: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb: None,
+                default_space_id: 0,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                is_notifier: false,
+            })
+            .unwrap();
+        node.classes
+            .insert_entry(crate::rmapi::gpu::Entry {
+                client,
+                handle: sub,
+                parent: dev,
+                kind: Kind::Subdevice,
+                gpu_id,
+                instance: 0,
+                cache_instance: None,
+                watchdog: Default::default(),
+                va_mode: 0,
+                va_plain: false,
+                default_va_geometry: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb: None,
+                default_space_id: 0,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                is_notifier: false,
+            })
+            .unwrap();
+        assert!(node.server.resource_meta(client, dev).is_none());
+        assert!(node.server.resource_meta(client, sub).is_none());
+
+        let mut os = NoOs;
+        let mut eng = NoEngine;
+        let caller = Caller {
+            owner,
+            pid: 42,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let other_caller = Caller {
+            owner: other_owner,
+            pid: 43,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+
+        let run_wd_ctrl = |node: &mut ControlNode<0, 0>,
+                           caller: Caller,
+                           obj: u32,
+                           cmd: u32,
+                           params: &mut [u8]|
+         -> u32 {
+            let mut local_os = NoOs;
+            let mut local_eng = NoEngine;
+            let mut writes = UserWrites::default();
+            let mut top = [0u8; 32];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, obj);
+            set_word(&mut top, 8, cmd);
+            set_quad(&mut top, 16, if params.is_empty() { 0 } else { 0x1000 });
+            set_word(&mut top, 24, params.len() as u32);
+            let call = Call {
+                caller,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            assert_eq!(
+                node.execute_full(
+                    &mut local_os,
+                    &mut local_eng,
+                    &call,
+                    &mut top,
+                    params,
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            word(&top, 28)
+        };
+
+        // Unowned caller and unknown handle still get exact Server errors without creating mirrors.
+        let mut wd_info = [0u8; 4];
+        assert_eq!(
+            run_wd_ctrl(&mut node, other_caller, sub, CMD_RC_GET_WATCHDOG_INFO, &mut wd_info),
+            status::INVALID_CLIENT.0
+        );
+        assert_eq!(
+            run_wd_ctrl(&mut node, caller, 0xdead_beef, CMD_RC_GET_WATCHDOG_INFO, &mut wd_info),
+            status::OBJECT_NOT_FOUND.0
+        );
+        assert!(node.server.resource_meta(client, sub).is_none());
+
+        // Host watchdog controls on the legacy GSP-allocated subdevice mirror (dev, sub) cleanly.
+        assert_eq!(
+            run_wd_ctrl(&mut node, caller, sub, CMD_RC_GET_WATCHDOG_INFO, &mut wd_info),
+            status::OK.0
+        );
+        assert_eq!(word(&wd_info, 0), 0);
+        assert!(node.server.resource_meta(client, dev).is_some());
+        assert!(node.server.resource_meta(client, sub).is_some());
+
+        let mut timeout = [0u8; 4];
+        assert_eq!(
+            run_wd_ctrl(&mut node, caller, sub, CMD_RC_GET_WATCHDOG_TIMEOUT, &mut timeout),
+            status::OK.0
+        );
+        assert_eq!(word(&timeout, 0), 1);
+
+        assert_eq!(
+            run_wd_ctrl(&mut node, caller, sub, CMD_RC_DISABLE_WATCHDOG, &mut []),
+            status::OK.0
+        );
+        assert_eq!(
+            run_wd_ctrl(&mut node, caller, sub, CMD_RC_GET_WATCHDOG_INFO, &mut wd_info),
+            status::OK.0
+        );
+        assert_eq!(word(&wd_info, 0), 1);
+        assert_eq!(node.gpus.facts_mut(gpu_id).unwrap().props.watchdog.disable_requests, 1);
+
+        // Freeing the subdevice via `free_native_subtree` (called by `on_gsp_object_free`)
+        // cleans up the Server mirror and releases the client's watchdog disable request.
+        node.free_native_subtree(&mut os, &mut eng, client, sub);
+        assert!(node.server.resource_meta(client, sub).is_none());
+        assert_eq!(node.gpus.facts_mut(gpu_id).unwrap().props.watchdog.disable_requests, 0);
+
+        // Re-test release/soft-disable/enable controls on a second legacy subdevice mirror.
+        let sub2 = 0x2080_0045u32;
+        node.classes
+            .insert_entry(crate::rmapi::gpu::Entry {
+                client,
+                handle: sub2,
+                parent: dev,
+                kind: Kind::Subdevice,
+                gpu_id,
+                instance: 0,
+                cache_instance: None,
+                watchdog: Default::default(),
+                va_mode: 0,
+                va_plain: false,
+                default_va_geometry: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb: None,
+                default_space_id: 0,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                is_notifier: false,
+            })
+            .unwrap();
+        assert_eq!(
+            run_wd_ctrl(&mut node, caller, sub2, CMD_RC_SOFT_DISABLE_WATCHDOG, &mut []),
+            status::OK.0
+        );
+        assert_eq!(
+            run_wd_ctrl(&mut node, caller, sub2, CMD_RC_RELEASE_WATCHDOG_REQUESTS, &mut []),
+            status::OK.0
+        );
+        assert_eq!(
+            run_wd_ctrl(&mut node, caller, sub2, CMD_RC_ENABLE_WATCHDOG, &mut []),
+            status::OK.0
+        );
+        node.free_native_subtree(&mut os, &mut eng, client, dev);
+        assert!(node.server.resource_meta(client, dev).is_none());
+        assert!(node.server.resource_meta(client, sub2).is_none());
+        assert_eq!(node.gpus.facts_mut(gpu_id).unwrap().props.watchdog.enable_requests, 0);
     }
 }

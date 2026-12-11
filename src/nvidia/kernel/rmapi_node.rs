@@ -1403,7 +1403,11 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).gpu_nice.remove_client(client);
+            let _ = (&mut *ptr).close_client_full(
+                &mut KernelOs,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                client,
+            );
             (&mut *ptr).classes.remove_client(client);
         }
     }

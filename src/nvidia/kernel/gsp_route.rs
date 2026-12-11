@@ -1254,10 +1254,7 @@ fn gpu_engines_v2_cached(
 /// Host-side `KernelWatchdog` controls (`0x2080_2205`, `0x2080_2209..=0x2080_220c`, `0x2080_2210`):
 /// handled 100% by CPU-RM `ControlNode`, never forwarded to GSP-RM or `gsp_bringup`.
 pub(crate) fn is_host_watchdog_control(cmd: u32) -> bool {
-    matches!(
-        cmd,
-        0x2080_2205 | 0x2080_2209 | 0x2080_220a | 0x2080_220b | 0x2080_220c | 0x2080_2210
-    )
+    nv_rs_core::rmapi::providers::kernel_rc::is_host_watchdog_control(cmd)
 }
 
 #[inline]
@@ -1283,6 +1280,23 @@ fn reconcile_cuda_limit(
         table()[slot].cuda_limit_desynced = true;
     } else {
         table()[slot].cuda_limit_refcnt = prev;
+    }
+}
+
+/// Synchronizes `Mirror::cuda_limit_refcnt` when `0x0080_1909` (`CUDA_LIMIT_SET_CONTROL`)
+/// fell back to native CPU-RM (`GpuProps::cuda_limit_refs`) and succeeded.
+#[inline]
+fn reconcile_cuda_limit_native_fallback(client: u32, object: u32, enable: u8) {
+    if let Some(slot) = find_slot(client, object)
+        && table()[slot].is_device()
+        && !table()[slot].cuda_limit_desynced
+    {
+        let cur = table()[slot].cuda_limit_refcnt;
+        table()[slot].cuda_limit_refcnt = if enable != 0 {
+            cur.saturating_add(1)
+        } else {
+            cur.saturating_sub(1)
+        };
     }
 }
 
@@ -3502,6 +3516,10 @@ pub(crate) fn post(
         0x2a if top.len() >= 32 => {
             let cmd = rd(top, 8);
             let st = rd(top, 28);
+            if cmd == 0x0080_1909 && st == 0 && params.len() == 1 && !disable_cuda_p2() {
+                let (client, object) = (rd(top, 0), rd(top, 4));
+                reconcile_cuda_limit_native_fallback(client, object, params[0]);
+            }
             if cmd == 0x2080_0130 && st == 0 {
                 let (client, object) = (rd(top, 0), rd(top, 4));
                 if let Some(m) = find(client, object)
@@ -9197,7 +9215,7 @@ mod tests {
             cuda_limit_refcnt: 2,
             ..EMPTY
         }));
-        let slot = find(gpu, client, dev).expect("device mirror present");
+        let slot = find_slot(client, dev).expect("device mirror present");
 
         // Definite rejection (copyback=false, status != 0x65) rolls back refcnt without desyncing.
         reconcile_cuda_limit(Some((slot, 1)), Ok((0x1f, false)));
@@ -9215,5 +9233,300 @@ mod tests {
         assert!(table()[slot].cuda_limit_desynced);
 
         drop_client(gpu, client);
+    }
+
+    #[test]
+    fn cuda_limit_native_fallback_syncs_mirror_on_success_and_keeps_rollback_on_failure() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::client::UserWrites;
+        use nv_rs_core::rmapi::memory::NoOs;
+        use nv_rs_core::rmapi::node::Call;
+        use nv_rs_core::rmapi::server::Caller;
+        use nv_rs_core::rmapi::status;
+        use nv_rs_core::rmapi::system::Gpu;
+
+        let gpu = 1u32;
+        let owner = 0x7788u64;
+        let client = 0xc1d0_0099u32;
+        let dev = 0x0080_0099u32;
+
+        let mut node = Node::new();
+        node.gpus
+            .add(Gpu {
+                card: nv_rs_abi::CardInfo {
+                    valid: 0,
+                    pci_info: nv_rs_abi::PciInfo {
+                        domain: 0,
+                        bus: 0x65,
+                        slot: 0,
+                        function: 0,
+                        vendor_id: 0x10de,
+                        device_id: 0x2204,
+                    },
+                    gpu_id: gpu,
+                    interrupt_line: 0xd3,
+                    reg_address: 0xa900_0000,
+                    reg_size: 0x100_0000,
+                    fb_address: 0x3870_0000_0000,
+                    fb_size: 0x4_0000_0000,
+                    minor_number: 0,
+                    dev_name: [0; 10],
+                },
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(nv_rs_core::rmapi::gpu::GpuFacts::new(
+                    0x1720_00a1,
+                    0x2204_10de,
+                    0,
+                    0xa1,
+                )),
+                opens: 0,
+            })
+            .unwrap();
+        node.gpu_open(0).unwrap();
+
+        // Allocate client + device natively in `node` so native `0x0080_1909` fallback executes.
+        let caller = Caller {
+            owner,
+            pid: 100,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut writes = UserWrites::default();
+        let mut root_top = [0u8; 0x30];
+        wr(&mut root_top, 0, client);
+        wr(&mut root_top, 8, client);
+        wr(&mut root_top, 12, 0x0041);
+        assert_eq!(
+            node.execute_full(
+                &mut NoOs,
+                &mut NoEngine,
+                &Call {
+                    caller,
+                    escape: 0x2b,
+                    control_node: true,
+                },
+                &mut root_top,
+                &mut [],
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(rd(&root_top, 40), status::OK.0);
+
+        let mut dev_top = [0u8; 0x30];
+        wr(&mut dev_top, 0, client);
+        wr(&mut dev_top, 4, client);
+        wr(&mut dev_top, 8, dev);
+        wr(&mut dev_top, 12, 0x0080);
+        wr(&mut dev_top, 16, 0x1000);
+        wr(&mut dev_top, 24, 56);
+        let mut dev_params = [0u8; 56];
+        assert_eq!(
+            node.execute_full(
+                &mut NoOs,
+                &mut NoEngine,
+                &Call {
+                    caller,
+                    escape: 0x2b,
+                    control_node: true,
+                },
+                &mut dev_top,
+                &mut dev_params,
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(rd(&dev_top, 40), status::OK.0);
+
+        let result = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                drop_client(gpu, client);
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: dev,
+                    class: 0x80,
+                    ..EMPTY
+                }));
+
+                let slot = find_slot(client, dev).expect("device mirror present");
+                assert_eq!(table()[slot].cuda_limit_refcnt, 0);
+
+                // 1) Failed native fallback (`value != 0` / `st != 0`) keeps rollback at 0.
+                let mut fail_top = [0u8; 32];
+                wr(&mut fail_top, 0, client);
+                wr(&mut fail_top, 4, dev);
+                wr(&mut fail_top, 8, 0x0080_1909);
+                wr(&mut fail_top, 16, 0x1000);
+                wr(&mut fail_top, 24, 1);
+                wr(&mut fail_top, 28, status::INVALID_REQUEST.0);
+                let mut fail_params = [1u8; 1];
+                assert_eq!(
+                    pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut fail_top,
+                        &mut fail_params,
+                        &mut [],
+                    ),
+                    None
+                );
+                assert_eq!(table()[slot].cuda_limit_refcnt, 0);
+                post(
+                    &mut node,
+                    &mut NoOs,
+                    &mut NoEngine,
+                    0x2a,
+                    &mut fail_top,
+                    &mut fail_params,
+                    owner,
+                    0,
+                );
+                assert_eq!(table()[slot].cuda_limit_refcnt, 0);
+
+                // 2) Successful native fallback on enable (`0 -> 1`) syncs Mirror::cuda_limit_refcnt to 1.
+                let mut en_top = [0u8; 32];
+                wr(&mut en_top, 0, client);
+                wr(&mut en_top, 4, dev);
+                wr(&mut en_top, 8, 0x0080_1909);
+                wr(&mut en_top, 16, 0x1000);
+                wr(&mut en_top, 24, 1);
+                let mut en_params = [1u8; 1];
+                assert_eq!(
+                    pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut en_top,
+                        &mut en_params,
+                        &mut [],
+                    ),
+                    None
+                );
+                assert_eq!(table()[slot].cuda_limit_refcnt, 0);
+                let val = node.execute_full(
+                    &mut NoOs,
+                    &mut NoEngine,
+                    &Call {
+                        caller,
+                        escape: 0x2a,
+                        control_node: true,
+                    },
+                    &mut en_top,
+                    &mut en_params,
+                    &mut [],
+                    &mut writes,
+                );
+                assert_eq!(val, 0);
+                assert_eq!(rd(&en_top, 28), status::OK.0);
+                assert_eq!(node.gpus.facts_mut(gpu).unwrap().props.cuda_limit_refs, 1);
+                post(
+                    &mut node,
+                    &mut NoOs,
+                    &mut NoEngine,
+                    0x2a,
+                    &mut en_top,
+                    &mut en_params,
+                    owner,
+                    val,
+                );
+                assert_eq!(table()[slot].cuda_limit_refcnt, 1);
+
+                // 3) Balanced disable (`1 -> 0`) succeeds via native fallback and returns refcnt to 0.
+                let mut dis_top = [0u8; 32];
+                wr(&mut dis_top, 0, client);
+                wr(&mut dis_top, 4, dev);
+                wr(&mut dis_top, 8, 0x0080_1909);
+                wr(&mut dis_top, 16, 0x1000);
+                wr(&mut dis_top, 24, 1);
+                let mut dis_params = [0u8; 1];
+                assert_eq!(
+                    pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut dis_top,
+                        &mut dis_params,
+                        &mut [],
+                    ),
+                    None
+                );
+                let val = node.execute_full(
+                    &mut NoOs,
+                    &mut NoEngine,
+                    &Call {
+                        caller,
+                        escape: 0x2a,
+                        control_node: true,
+                    },
+                    &mut dis_top,
+                    &mut dis_params,
+                    &mut [],
+                    &mut writes,
+                );
+                assert_eq!(val, 0);
+                assert_eq!(rd(&dis_top, 28), status::OK.0);
+                assert_eq!(node.gpus.facts_mut(gpu).unwrap().props.cuda_limit_refs, 0);
+                post(
+                    &mut node,
+                    &mut NoOs,
+                    &mut NoEngine,
+                    0x2a,
+                    &mut dis_top,
+                    &mut dis_params,
+                    owner,
+                    val,
+                );
+                assert_eq!(table()[slot].cuda_limit_refcnt, 0);
+
+                // 4) Extra disable from count 0 is rejected with INVALID_REQUEST.
+                let mut extra_top = [0u8; 32];
+                wr(&mut extra_top, 0, client);
+                wr(&mut extra_top, 4, dev);
+                wr(&mut extra_top, 8, 0x0080_1909);
+                wr(&mut extra_top, 16, 0x1000);
+                wr(&mut extra_top, 24, 1);
+                let mut extra_params = [0u8; 1];
+                assert_eq!(
+                    pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut extra_top,
+                        &mut extra_params,
+                        &mut [],
+                    ),
+                    Some(0)
+                );
+                assert_eq!(rd(&extra_top, 28), status::INVALID_REQUEST.0);
+
+                drop_client(gpu, client);
+            })
+        });
+        let _ = result;
     }
 }
