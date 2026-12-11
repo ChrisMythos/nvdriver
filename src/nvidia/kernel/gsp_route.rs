@@ -130,16 +130,21 @@ fn deliver_matched_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
 /// after `write_error_notifier_slot0` publishes the error record (`krcErrorSetNotifier_IMPL` ->
 /// `notifyEvents(..., NV_OS_WRITE_THEN_AWAKEN)`).
 #[inline(never)]
-fn notify_error_notifier_listeners<A: nv_rs_core::rmapi::slab::RmAlloc>(
+fn notify_error_notifier_listeners<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &Ga10xGpu,
     gpu: u32,
-    events: &nv_rs_core::rmapi::event::Table<A>,
+    classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
     client: u32,
     err_ctxdma: u32,
+    err_ctxdma_id: u64,
 ) -> u32 {
-    if err_ctxdma == 0 {
+    if err_ctxdma == 0 || err_ctxdma_id == 0 {
         return 0;
     }
+    if classes.context_dma_object_id(client, err_ctxdma) != Some(err_ctxdma_id) {
+        return 0;
+    }
+    let events = &classes.events;
     let mut kcb_ring_full = false;
     let mut queued_kcb = false;
     let mut all_delivered = true;
@@ -1968,11 +1973,24 @@ pub(crate) fn pre(
             if is_gsp_channel_class(m.class) && !params.is_empty() =>
         {
             let each_in_tsg = params[0] != 0;
-            let events = &node.classes.events;
+            let classes = &node.classes;
             let gpu = m.gpu;
-            let st = objs::set_error_notifier(g, client, object, each_in_tsg, |g, err_ctxdma| {
-                notify_error_notifier_listeners(g, gpu, events, client, err_ctxdma)
-            });
+            let st = objs::set_error_notifier(
+                g,
+                client,
+                object,
+                each_in_tsg,
+                |g, err_ctxdma, err_ctxdma_id| {
+                    notify_error_notifier_listeners(
+                        g,
+                        gpu,
+                        classes,
+                        client,
+                        err_ctxdma,
+                        err_ctxdma_id,
+                    )
+                },
+            );
             wr(top, 28, st);
             trace(
                 b"kernel-side: set error notifier (channel, each_in_tsg, status)\0",
@@ -6214,7 +6232,8 @@ fn channel(
         mut err_vram,
         mut err_mem,
         mut err_ctxdma,
-    ) = (0u64, 0u64, 0u64, 0u64, false, 0u32, 0u32);
+        mut err_ctxdma_id,
+    ) = (0u64, 0u64, 0u64, 0u64, false, 0u32, 0u32, 0u64);
     let raw_err = rd(p, 0);
     if raw_err != 0 {
         // hObjectError may be a Memory handle directly OR a ContextDma (0x2) wrapping a Memory handle + offset.
@@ -6227,7 +6246,16 @@ fn channel(
             .filter(|e| e.ctxdma_limit != 0)
             .map_or(0, |e| e.ctxdma_limit.saturating_add(1));
         if resolved_err != 0 {
-            err_ctxdma = if ctx_entry.is_some() { raw_err } else { 0 };
+            if ctx_entry.is_some() {
+                err_ctxdma = raw_err;
+                err_ctxdma_id = node
+                    .classes
+                    .context_dma_object_id(client, raw_err)
+                    .unwrap_or(0);
+            } else {
+                err_ctxdma = 0;
+                err_ctxdma_id = 0;
+            }
             wr(p, 0, resolved_err);
             if let Some(m) = node.classes.memory.find(client, resolved_err) {
                 match m.backing {
@@ -6306,6 +6334,7 @@ fn channel(
         err_vram,
         err_mem,
         err_ctxdma,
+        err_ctxdma_id,
         dev_space_id,
     )
 }
@@ -10235,6 +10264,38 @@ mod tests {
         EVENTS_LATER_CALLS.with(|n| n.replace(0))
     }
 
+    fn insert_test_ctxdma<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+        classes: &mut nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+        client: u32,
+        gpu: u32,
+        handle: u32,
+    ) -> u64 {
+        classes
+            .insert_entry(nv_rs_core::rmapi::gpu::Entry {
+                client,
+                handle,
+                parent: client,
+                kind: nv_rs_core::rmapi::gpu::Kind::ContextDma,
+                gpu_id: gpu,
+                instance: 0,
+                cache_instance: None,
+                watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+                va_mode: 0,
+                va_plain: false,
+                default_va_geometry: false,
+                dma_offset: 0,
+                dma_limit: 0,
+                default_pdb: None,
+                default_space_id: 0,
+                ctxdma_flags: 0,
+                ctxdma_offset: 0,
+                ctxdma_limit: 0,
+                is_notifier: false,
+            })
+            .unwrap();
+        classes.context_dma_object_id(client, handle).unwrap()
+    }
+
     #[test]
     fn set_error_notifier_notifies_ctxdma_index0_listeners_only_on_success() {
         use nv_rs_core::rmapi::channel::NoEngine;
@@ -10264,6 +10325,7 @@ mod tests {
         let os_file_other_client = 0xaaaa_0004u64;
 
         let mut node = Node::new();
+        let ctxdma_id = insert_test_ctxdma(&mut node.classes, client, gpu, ctxdma);
         for (c, fd, file) in [
             (client, 10u32, os_file_idx0),
             (client, 11, os_file_idx1),
@@ -10353,7 +10415,14 @@ mod tests {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 let g = ga10x::get(gpu).unwrap();
                 assert_eq!(
-                    notify_error_notifier_listeners(g, gpu, &node.classes.events, client, ctxdma),
+                    notify_error_notifier_listeners(
+                        g,
+                        gpu,
+                        &node.classes,
+                        client,
+                        ctxdma,
+                        ctxdma_id,
+                    ),
                     0
                 );
                 assert_eq!(take_posted_files(), std::vec![os_file_idx0]);
@@ -10365,6 +10434,26 @@ mod tests {
                     0xe000_0005
                 );
                 assert!(!g.ev.has_pending_kcb());
+
+                // Freeing ContextDma `ctxdma` and allocating a new ContextDma with the same handle
+                // must NOT notify listeners attached to the replacement object via stale `ctxdma_id`.
+                assert!(node.classes.remove_entry(client, ctxdma).is_some());
+                let reused_ctxdma_id = insert_test_ctxdma(&mut node.classes, client, gpu, ctxdma);
+                assert_ne!(reused_ctxdma_id, ctxdma_id);
+                assert_eq!(
+                    notify_error_notifier_listeners(
+                        g,
+                        gpu,
+                        &node.classes,
+                        client,
+                        ctxdma,
+                        ctxdma_id,
+                    ),
+                    0
+                );
+                assert!(take_posted_files().is_empty());
+                assert!(!g.ev.has_pending_kcb());
+                assert_eq!(take_events_later_calls(), 0);
 
                 // End-to-end pre() path on a channel with missing notifier (err_pa == 0) must fail
                 // with ST_OBJECT_NOT_FOUND and never notify ContextDma listeners.
@@ -10434,6 +10523,7 @@ mod tests {
         let total = 1100u32;
         let delivered = core::sync::atomic::AtomicU32::new(0);
         let mut node = Node::new();
+        let ctxdma_id = insert_test_ctxdma(&mut node.classes, client, gpu, ctxdma);
         let lookup_source = |_src: u32| Some((Source::Notifier, gpu));
 
         for i in 0..total {
@@ -10470,7 +10560,14 @@ mod tests {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 let g = ga10x::get(gpu).unwrap();
                 assert_eq!(
-                    notify_error_notifier_listeners(g, gpu, &node.classes.events, client, ctxdma),
+                    notify_error_notifier_listeners(
+                        g,
+                        gpu,
+                        &node.classes,
+                        client,
+                        ctxdma,
+                        ctxdma_id,
+                    ),
                     0
                 );
                 assert_eq!(take_events_later_calls(), 1);

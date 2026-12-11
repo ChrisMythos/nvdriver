@@ -163,8 +163,10 @@ struct Chan {
     userd_pa: u64,
     userd_mem: u32,
     err_mem: u32,
-    /// Original `NV01_CONTEXT_DMA` (`0x0002`) handle from `hObjectError`, or `0` if none / direct memory.
+    /// Original `NV01_CONTEXT_DMA` (`0x0002`) handle and monotonic `gpu::Table` entry identity
+    /// from `hObjectError`, or `0` if none / direct memory.
     err_ctxdma: u32,
+    err_ctxdma_id: u64,
     /// Monotonic channel insertion sequence (`>= 1`, `0` when free) preserving stock
     /// `kfifoChannelListAppend` TSG membership order even when freed slots are reused.
     alloc_seq: u64,
@@ -1147,6 +1149,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.userd_mem = 0;
     c.err_mem = 0;
     c.err_ctxdma = 0;
+    c.err_ctxdma_id = 0;
     g.mem.free(inst, 0x1000);
 }
 #[inline(never)]
@@ -1449,6 +1452,7 @@ pub(crate) fn channel_alloc(
     err_vram: bool,
     err_mem: u32,
     err_ctxdma: u32,
+    err_ctxdma_id: u64,
     dev_space_id: u64,
 ) -> Result<u32, i32> {
     if object == 0 {
@@ -1618,6 +1622,11 @@ pub(crate) fn channel_alloc(
         c.userd_mem = fw::rd32(user, l.h_userd_memory).unwrap_or(0);
         c.err_mem = if err_pa != 0 { err_mem } else { 0 };
         c.err_ctxdma = if err_pa != 0 { err_ctxdma } else { 0 };
+        c.err_ctxdma_id = if err_pa != 0 && err_ctxdma != 0 {
+            err_ctxdma_id
+        } else {
+            0
+        };
         c.alloc_seq = alloc_seq;
         c.privileged = admin;
         c.host_retired = false;
@@ -2583,17 +2592,18 @@ fn set_error_notifier_with(
     object: u32,
     each_in_tsg: bool,
     mut write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
-    mut on_write: impl FnMut(&Ga10xGpu, u32) -> u32,
+    mut on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
 ) -> u32 {
     let Some(c) = g.objs.live_chan(client, object) else {
         return ST_OBJECT_NOT_FOUND;
     };
     let engine = chan_engine_nv2080(g, c).unwrap_or(1);
     let rec = fw::error_notifier_record(ptimer(g), engine);
-    let (ch_client, ch_tsg, ch_err_ctxdma) = (
+    let (ch_client, ch_tsg, ch_err_ctxdma, ch_err_ctxdma_id) = (
         g.objs.chan[c].client,
         g.objs.chan[c].tsg,
         g.objs.chan[c].err_ctxdma,
+        g.objs.chan[c].err_ctxdma_id,
     );
     if each_in_tsg && ch_tsg != 0 {
         // Traverse live TSG members in membership insertion order (`alloc_seq`), matching stock
@@ -2622,7 +2632,7 @@ fn set_error_notifier_with(
                 return st;
             }
             if member.err_ctxdma != 0 {
-                let notify_st = on_write(g, member.err_ctxdma);
+                let notify_st = on_write(g, member.err_ctxdma, member.err_ctxdma_id);
                 if notify_st != 0 {
                     return notify_st;
                 }
@@ -2633,7 +2643,7 @@ fn set_error_notifier_with(
     } else {
         let st = write_slot(g, &g.objs.chan[c], &rec);
         if st == 0 && ch_err_ctxdma != 0 {
-            return on_write(g, ch_err_ctxdma);
+            return on_write(g, ch_err_ctxdma, ch_err_ctxdma_id);
         }
         st
     }
@@ -2650,7 +2660,7 @@ pub(crate) fn set_error_notifier(
     client: u32,
     object: u32,
     each_in_tsg: bool,
-    on_write: impl FnMut(&Ga10xGpu, u32) -> u32,
+    on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
 ) -> u32 {
     set_error_notifier_with(
         g,
@@ -3269,7 +3279,7 @@ mod tests {
                     0xc36f_0001,
                     true,
                     |_, _, _| 0,
-                    |_, ctxdma| {
+                    |_, ctxdma, _| {
                         notified.push(ctxdma);
                         0
                     },
@@ -3285,7 +3295,7 @@ mod tests {
                     0xc36f_0001,
                     false,
                     |_, _, _| ST_OBJECT_NOT_FOUND,
-                    |_, ctxdma| {
+                    |_, ctxdma, _| {
                         single_fail.push(ctxdma);
                         0
                     },
@@ -3308,7 +3318,7 @@ mod tests {
                             0
                         }
                     },
-                    |_, ctxdma| {
+                    |_, ctxdma, _| {
                         partial.push(ctxdma);
                         0
                     },
