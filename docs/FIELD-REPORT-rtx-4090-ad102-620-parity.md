@@ -1,10 +1,14 @@
 # Field report: single GeForce RTX 4090 (AD102), Linux 7.3.6: Wave 13 R9 parity vs. True Locked-Stock `620.85.02` and standalone Ada `D2b-v5` `4K@240Hz` display
 
-Status: **observed on physical silicon, 2026-12-10 and 2026-12-11.** This is field evidence, not a parity claim.
+Status: **observed on physical silicon, 2026-12-10 and 2026-12-11.** This is field evidence measured on the stacked Wave 13 integration tree (`feat/wave13-full-parity` @ `0f8fbb32`), **not** on bare `origin/master` alone (bare `master` does not yet reproduce these numbers until the upstream PR stack below lands).
 
-- **Compute, Vulkan & Media (`Run 083`):** Paired idle headless benchmark comparing **True Locked-Stock `620.85.02`** (`ss0=0x0`, no userspace unlock patches) against **`nvidia_rs` Wave 13 R9** (`0f8fbb32`, `unlock_ada_tensor=0`) under identical thermal pre-conditioning (`<= 38.5 °C`): **`49 / 61` metrics `>= Stock` (`80.3%`)**, **`54 / 61 >= 98%`**, only **`7` metrics `> 2%` slower**, and **`-754.904 ms` (`-23.3%`)** total kernel time across four `ioctl_time.so` profiles (`0` Xid, `0` `x86/PAT` errors, `0` hung tasks).
+- **Compute, Vulkan & Media (`Run 083`):** Paired idle headless benchmark comparing **True Locked-Stock `620.85.02`** (`ss0=0x0`, no userspace unlock patches) against **`nvidia_rs` Wave 13 R9** (`feat/wave13-full-parity` @ `0f8fbb32`, `unlock_ada_tensor=0`) under identical thermal pre-conditioning (`<= 38.5 °C`): **`49 / 61` metrics `>= Stock` (`80.3%`)**, **`54 / 61 >= 98%`**, only **`7` metrics `> 2%` slower**, and **`-754.904 ms` (`-23.3%`)** total kernel time across four `ioctl_time.so` profiles (`0` Xid, `0` `x86/PAT` errors, `0` hung tasks).
 - **Standalone Ada Display (`D2b-v5`):** Standalone `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko` driving dual DisplayPort monitors (`2560x1440@144Hz` on `DP-3` and `3840x2160@239.99Hz` `2Heads1OR` DP 1.4a DSC on `DP-5`) with `10bpc` HDR10, dynamic VRR, HW cursor across split heads, and Wayland compositor desktop restore (`0` flip failures, `0` Xids).
 - **Open:** Pageable H2D/D2H throughput (`11.66` vs `14.05 GB/s` H2D, `7.17` vs `8.69 GB/s` D2H) due to `CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS` (`attr 88` = `0` vs stock `1`, Linux HMM/SVM gap), plus 5 other metrics `> 2%` slower (including two 0-ioctl sub-microsecond userspace timings).
+
+### Reproducibility & PR Stack Scope
+
+`feat/wave13-full-parity` (`0f8fbb32`) is a local integration branch combining `master` with the open upstream PR stack listed in [Upstream Pull Requests](#upstream-pull-requests) (`#1241`, `#1233`, `#1236`, `#1226`, `#1227`, `#1230`, `#1231`, `#1232`, `#1234`, `#1306`, `#1308`, `#1309`, `#1310`, `#1311`, plus `#1204`, `#1205`, `#1212`, `#1213`) and unsubmitted local Wave 11/12 display/UVM integration work. Because `#1305` is a docs-only PR, bare `origin/master` (or this PR's HEAD) will not reproduce Run `083` directly; reproduction on `master` requires merging the listed upstream PR stack (and remaining display/UVM follow-ups) and re-running the paired `620.85.02` benchmark suite with `unlock_ada_tensor=0` and `gsp_abi=620`.
 
 Tags: `[O]` observed on physical hardware, `[A]` derived from offline analysis / diagnostics (`diag_r9`, `smaps`, `pat_memtype_list`, `gdb` PC sampling).
 Host identifiers are redacted (hostnames, user names, LAN IPs, local paths, GPU UUID, monitor serial numbers).
