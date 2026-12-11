@@ -616,10 +616,14 @@ impl Ga10xGpu {
     }
 
     /// The GPU's and its root port's PCIe Link Capabilities registers, read now (`cpu_rm_info`).
-    pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
+    pub(crate) fn link_caps_for_pci(pci: *mut c_void) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
         let (mut gpu, mut root) = (0u32, 0u32);
-        unsafe { nv_rs_ga10x_link_caps(self.pci, &mut gpu, &mut root) };
+        unsafe { nv_rs_ga10x_link_caps(pci, &mut gpu, &mut root) };
         nv_rs_core::gpu::cpu_rm_info::LinkCaps { gpu, root }
+    }
+
+    pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
+        Self::link_caps_for_pci(self.pci)
     }
 
     fn scratch(&mut self, len: usize) -> Result<&mut [u8], i32> {

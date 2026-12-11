@@ -14,6 +14,7 @@ const KEYED_MAX_BYTES: usize = 280;
 const LARGE_SLOTS: usize = 8;
 const LARGE_MAX_BYTES: usize = 1536;
 const INFO_SLOTS: usize = 320;
+const MAX_INFO_STAGED: usize = 128;
 
 #[inline]
 fn rd32(buf: &[u8], off: usize) -> u32 {
@@ -113,6 +114,7 @@ pub struct RmCtrlCache {
     keyed_next: usize,
     large_next: usize,
     info_next: usize,
+    info_stage: [u32; MAX_INFO_STAGED],
 }
 
 impl Default for RmCtrlCache {
@@ -137,6 +139,7 @@ impl RmCtrlCache {
             keyed_next: 0,
             large_next: 0,
             info_next: 0,
+            info_stage: [0; MAX_INFO_STAGED],
         }
     }
 
@@ -278,11 +281,13 @@ impl RmCtrlCache {
     }
 
     /// Attempts to satisfy all `{ index, data }` entries of a `GET_INFO` list (`0x2080_0102`,
-    /// `0x2080_1109`, `0x2080_1823`, `0x2080_0810`, `0x2080_1303`) from cached entries plus an
-    /// optional host-side resolver (`host_value`). Leaves `params` untouched on any miss.
+    /// `0x2080_1109`, `0x2080_1823`, `0x2080_0810`, `0x2080_1303`, `0x2080_1228`, `0x2080_8159`)
+    /// from cached entries plus an optional host-side resolver (`host_value`). Resolves each entry
+    /// once into the heap-backed staging buffer and leaves `params` untouched on any miss or
+    /// out-of-bounds count.
     #[inline(never)]
     pub fn try_get_info(
-        &self,
+        &mut self,
         class: u32,
         cmd: u32,
         params: &mut [u8],
@@ -295,20 +300,19 @@ impl RmCtrlCache {
             return false;
         }
         let n = rd32(params, 0) as usize;
-        if n == 0 || n > max_n || params.len() < 4 + n * 8 {
+        let list_bytes = info_list_bytes(cmd, params.len());
+        if n == 0 || n > max_n || n > MAX_INFO_STAGED || n * 8 > list_bytes {
             return false;
         }
-        for i in 0..n {
+        let info = &self.info;
+        for (i, slot) in self.info_stage.iter_mut().take(n).enumerate() {
             let idx = rd32(params, 4 + i * 8);
-            if host_value(idx).is_none() && self.lookup_info(cmd, idx).is_none() {
+            let Some(val) = host_value(idx).or_else(|| lookup_info_in(info, cmd, idx)) else {
                 return false;
-            }
+            };
+            *slot = val;
         }
-        for i in 0..n {
-            let idx = rd32(params, 4 + i * 8);
-            let val = host_value(idx)
-                .or_else(|| self.lookup_info(cmd, idx))
-                .unwrap_or(0);
+        for (i, &val) in self.info_stage.iter().take(n).enumerate() {
             wr32(params, 4 + i * 8 + 4, val);
         }
         true
@@ -323,10 +327,8 @@ impl RmCtrlCache {
         if params.len() < 4 {
             return;
         }
-        let n = (rd32(params, 0) as usize).min(max_n);
-        if params.len() < 4 + n * 8 {
-            return;
-        }
+        let list_bytes = info_list_bytes(cmd, params.len());
+        let n = (rd32(params, 0) as usize).min(max_n).min(list_bytes / 8);
         for i in 0..n {
             let idx = rd32(params, 4 + i * 8);
             if !is_cacheable_info_index(cmd, idx) {
@@ -335,13 +337,6 @@ impl RmCtrlCache {
             let val = rd32(params, 4 + i * 8 + 4);
             self.insert_info(cmd, idx, val);
         }
-    }
-
-    fn lookup_info(&self, cmd: u32, idx: u32) -> Option<u32> {
-        self.info
-            .iter()
-            .find(|s| s.valid && s.cmd == cmd && s.index == idx)
-            .map(|s| s.data)
     }
 
     fn insert_info(&mut self, cmd: u32, idx: u32, val: u32) {
@@ -367,6 +362,12 @@ impl RmCtrlCache {
             valid: true,
         };
     }
+}
+
+fn lookup_info_in(info: &[InfoSlot; INFO_SLOTS], cmd: u32, idx: u32) -> Option<u32> {
+    info.iter()
+        .find(|s| s.valid && s.cmd == cmd && s.index == idx)
+        .map(|s| s.data)
 }
 
 /// Whole-reply GPU-scoped controls marked `RMCTRL_FLAGS_CACHEABLE` or static CPU-RM capabilities
@@ -481,6 +482,16 @@ fn large_slot_matches(cmd: u32, key: u64, want_len: u16, params: &[u8], slot: &L
         }
     }
     true
+}
+
+/// Available payload bytes for `{ index, data }` entries. For `0x2080_1228`
+/// (`NV2080_CTRL_GR_GET_INFO_V2_PARAMS`), reserves the trailing 16-byte `grRouteInfo`.
+const fn info_list_bytes(cmd: u32, params_len: usize) -> usize {
+    if cmd == 0x2080_1228 {
+        params_len.saturating_sub(20)
+    } else {
+        params_len.saturating_sub(4)
+    }
 }
 
 const fn info_list_max(class: u32, cmd: u32) -> Option<usize> {
@@ -821,14 +832,15 @@ mod tests {
         assert!(!is_cacheable_info_index(0x2080_1303, 0x1d));
 
         // 320 INFO_SLOTS holds >256 unique GET_INFO indices without eviction thrashing.
+        // 0x2080_1228 carries a trailing 16-byte `grRouteInfo`, so a 1-entry buffer is >= 28 B.
         for idx in 0..300u32 {
-            let mut g_in = [0u8; 4 + 8];
+            let mut g_in = [0u8; 4 + 8 + 16];
             wr32(&mut g_in, 0, 1);
             wr32(&mut g_in, 4, idx);
             wr32(&mut g_in, 8, 0x7000 + idx);
             cache.store_info(0x2080, 0x2080_1228, &g_in);
         }
-        let mut g_first = [0u8; 4 + 8];
+        let mut g_first = [0u8; 4 + 8 + 16];
         wr32(&mut g_first, 0, 1);
         wr32(&mut g_first, 4, 0);
         assert!(cache.try_get_info(0x2080, 0x2080_1228, &mut g_first, |_| None));
@@ -923,5 +935,49 @@ mod tests {
         let mut pred_out = [0u8; 1];
         assert!(cache.try_get(0x2080, 0x2080_8162, &mut pred_out));
         assert_eq!(pred_out[0], 1);
+
+        // GR_GET_INFO_V2 (0x2080_1228) on 488-byte R580 layout: 58 entries hit, 59 entries must
+        // not overwrite trailing 16-byte grRouteInfo (+472..+488) on lookup or insertion.
+        let mut gr_580 = [0u8; 488];
+        wr32(&mut gr_580, 0, 58);
+        for i in 0..58u32 {
+            wr32(&mut gr_580, 4 + (i as usize) * 8, i);
+            wr32(&mut gr_580, 8 + (i as usize) * 8, 0x5000 + i);
+        }
+        cache.store_info(0x2080, 0x2080_1228, &gr_580);
+        let mut gr_580_hit = [0u8; 488];
+        wr32(&mut gr_580_hit, 0, 58);
+        for i in 0..58u32 {
+            wr32(&mut gr_580_hit, 4 + (i as usize) * 8, i);
+        }
+        assert!(cache.try_get_info(0x2080, 0x2080_1228, &mut gr_580_hit, |_| None));
+        assert_eq!(rd32(&gr_580_hit, 8 + 57 * 8), 0x5039);
+
+        let mut gr_580_overflow = [0u8; 488];
+        wr32(&mut gr_580_overflow, 0, 59);
+        for i in 0..59u32 {
+            wr32(&mut gr_580_overflow, 4 + (i as usize) * 8, i % 58);
+        }
+        wr32(&mut gr_580_overflow, 472, 0x1234_5678);
+        assert!(!cache.try_get_info(0x2080, 0x2080_1228, &mut gr_580_overflow, |_| None));
+        assert_eq!(rd32(&gr_580_overflow, 472), 0x1234_5678);
+
+        // try_get_info calls host_value once per entry and preserves valid 0 results.
+        let mut calls = 0u32;
+        let mut single = [0u8; 20];
+        wr32(&mut single, 0, 2);
+        wr32(&mut single, 4, 0x09);
+        wr32(&mut single, 12, 0x12);
+        assert!(cache.try_get_info(0x2080, 0x2080_1303, &mut single, |idx| {
+            calls += 1;
+            if calls <= 2 {
+                Some(if idx == 0x09 { 0 } else { 7 })
+            } else {
+                None
+            }
+        }));
+        assert_eq!(calls, 2);
+        assert_eq!(rd32(&single, 8), 0);
+        assert_eq!(rd32(&single, 16), 7);
     }
 }

@@ -4641,7 +4641,11 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     .is_some_and(|m| {
                         matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
                     });
+            let host_watchdog_ctrl = escape == 0x2a
+                && top.len() >= 12
+                && crate::gsp_route::is_host_watchdog_control(nv_rs_core::le::idx::u32(top, 8));
             if !local_mem_free
+                && !host_watchdog_ctrl
                 && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {
@@ -4860,7 +4864,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     .is_some_and(|m| {
                         matches!(m.backing, nv_rs_core::rmapi::memory::Backing::UserPages { .. })
                     });
+            let host_watchdog_ctrl = escape == 0x2a
+                && top.len() >= 12
+                && crate::gsp_route::is_host_watchdog_control(nv_rs_core::le::idx::u32(top, 8));
             if !local_mem_free
+                && !host_watchdog_ctrl
                 && crate::gsp_bringup::any_active_session()
                 && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
             {

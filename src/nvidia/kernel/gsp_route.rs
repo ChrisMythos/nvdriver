@@ -259,6 +259,9 @@ struct Mirror {
     descendant_alloc_key: u64,
     /// Per-Device `NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL` (`0x0080_1909`) refcount.
     cuda_limit_refcnt: u32,
+    /// True once an ambiguous/timed-out `0x0080_1909` RPC left GSP-RM's refcount unknown;
+    /// disables local short-circuiting so subsequent calls forward directly to GSP-RM.
+    cuda_limit_desynced: bool,
     /// Intrusive hash-chain next slot (`0` = end, else `slot_index + 1`) for `class != CLASS_ROOT`.
     next: u16,
 }
@@ -285,6 +288,7 @@ const EMPTY: Mirror = Mirror {
     engine_id: 0,
     descendant_alloc_key: 0,
     cuda_limit_refcnt: 0,
+    cuda_limit_desynced: false,
     next: 0,
 };
 
@@ -992,6 +996,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         engine_id: 0,
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
+        cuda_limit_desynced: false,
         next: 0,
     };
     if add(root) {
@@ -1148,14 +1153,15 @@ fn tail_route_is_default(params: &[u8], min_len: usize) -> bool {
 
 /// Resolves an inline `GET_INFO` parameter block from `g.rm_ctrl_cache` + host-side CPU-RM
 /// handlers (`cpu_rm_info` / `patch_fb_info_v2_heap`) without hitting GSP-RM.
-fn try_get_info_cached(g: &Ga10xGpu, class: u32, cmd: u32, params: &mut [u8]) -> bool {
+fn try_get_info_cached(g: &mut Ga10xGpu, class: u32, cmd: u32, params: &mut [u8]) -> bool {
     match cmd {
         0x2080_1823 => {
             let mut caps = None;
+            let pci = g.pci;
             let family = g.boot_id().arch_family();
             g.rm_ctrl_cache.try_get_info(class, cmd, params, |idx| {
                 let c = if cpu_rm_info::bus_info_needs_link_caps(idx) {
-                    *caps.get_or_insert_with(|| g.link_caps())
+                    *caps.get_or_insert_with(|| crate::ga10x::Ga10xGpu::link_caps_for_pci(pci))
                 } else {
                     cpu_rm_info::LinkCaps::default()
                 };
@@ -1170,14 +1176,9 @@ fn try_get_info_cached(g: &Ga10xGpu, class: u32, cmd: u32, params: &mut [u8]) ->
             tail_route_is_default(params, 20)
                 && g.rm_ctrl_cache.try_get_info(class, cmd, params, |_| None)
         }
-        0x2080_1303 => {
-            let capped = g.mem.vram_limit_bytes != 0;
-            g.rm_ctrl_cache.try_get_info(class, cmd, params, |idx| match idx {
-                0x09 | 0x12 | 0x16 => Some(0),
-                0x07 | 0x08 if capped => Some(0),
-                _ => None,
-            })
-        }
+        0x2080_1303 => g.rm_ctrl_cache.try_get_info(class, cmd, params, |idx| {
+            matches!(idx, 0x09 | 0x12 | 0x16).then_some(0)
+        }),
         0x2080_0810 | 0x2080_1109 => g.rm_ctrl_cache.try_get_info(class, cmd, params, |_| None),
         _ => false,
     }
@@ -1228,6 +1229,61 @@ fn info_v2(
         Err(e) => Err(e),
     };
     r
+}
+
+/// Executes `0x2080_0170` (`NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`), serving from `g.rm_ctrl_cache`
+/// when warm and filtering/caching only after a complete copyback (`Ok((0, true))`).
+#[inline(never)]
+fn gpu_engines_v2_cached(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    v2: &mut [u8],
+) -> Result<u32, i32> {
+    if g.rm_ctrl_cache.try_get(0x2080, 0x2080_0170, v2) {
+        return Ok(0);
+    }
+    let st = require_copyback(g.rm_control_with_copyback(client, object, 0x2080_0170, v2))?;
+    if st == 0 {
+        objs::kernel_view(g, 0x2080_0170, v2);
+        g.rm_ctrl_cache.store(0x2080, 0x2080_0170, None, v2);
+    }
+    Ok(st)
+}
+
+/// Host-side `KernelWatchdog` controls (`0x2080_2205`, `0x2080_2209..=0x2080_220c`, `0x2080_2210`):
+/// handled 100% by CPU-RM `ControlNode`, never forwarded to GSP-RM or `gsp_bringup`.
+pub(crate) fn is_host_watchdog_control(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        0x2080_2205 | 0x2080_2209 | 0x2080_220a | 0x2080_220b | 0x2080_220c | 0x2080_2210
+    )
+}
+
+#[inline]
+fn sync_compute_mode_rules(g: &mut Ga10xGpu, params: &[u8]) {
+    if params.len() >= 4 {
+        let rules = rd(params, 0);
+        if rules < 4 {
+            g.compute_mode_rules = rules;
+            g.rm_ctrl_cache.invalidate_whole(0x2080_0131);
+        }
+    }
+}
+
+#[inline]
+fn reconcile_cuda_limit(
+    rollback: Option<(usize, u32)>,
+    r: Result<(u32, bool), (i32, bool)>,
+) {
+    let Some((slot, prev)) = rollback else {
+        return;
+    };
+    if matches!(r, Err((_, true)) | Ok((0x65, _))) {
+        table()[slot].cuda_limit_desynced = true;
+    } else {
+        table()[slot].cuda_limit_refcnt = prev;
+    }
 }
 
 /// The parameter size GSP-RM takes for `cmd`: the active interface's table entry, which is the booted GSP-RM's
@@ -1461,21 +1517,23 @@ pub(crate) fn pre(
         // `kperfCudaLimitCtrlCmdSetControl` (`kern_cuda_limit.c:116-136`): refcounts
         // `nCudaLimitRefCnt` on `Device` and skips the GSP-RM RPC unless `0 <-> 1`.
         if let Some(slot) = find_slot(client, object) {
-            let prev = table()[slot].cuda_limit_refcnt;
-            let next = if params[0] != 0 {
-                prev.saturating_add(1)
-            } else if prev > 0 {
-                prev - 1
-            } else {
-                wr(top, 28, nv_rs_core::rmapi::status::INVALID_REQUEST.0);
-                return Some(0);
-            };
-            table()[slot].cuda_limit_refcnt = next;
-            if (prev != 0) == (next != 0) {
-                wr(top, 28, 0);
-                return Some(0);
+            if !table()[slot].cuda_limit_desynced {
+                let prev = table()[slot].cuda_limit_refcnt;
+                let next = if params[0] != 0 {
+                    prev.saturating_add(1)
+                } else if prev > 0 {
+                    prev - 1
+                } else {
+                    wr(top, 28, nv_rs_core::rmapi::status::INVALID_REQUEST.0);
+                    return Some(0);
+                };
+                table()[slot].cuda_limit_refcnt = next;
+                if (prev != 0) == (next != 0) {
+                    wr(top, 28, 0);
+                    return Some(0);
+                }
+                cuda_limit_rollback = Some((slot, prev));
             }
-            cuda_limit_rollback = Some((slot, prev));
         }
     }
     // Consume any host-tracked NVENC overflow lock (`0x2080_8164`, kind 0) before forwarding
@@ -1905,9 +1963,7 @@ pub(crate) fn pre(
         // Host-side KernelWatchdog controls (`ogkm-620.73.04/src/nvidia/src/kernel/gpu/gr/kernel_watchdog.c:245-569`,
         // `kernel_watchdog_ctrl.c:89-160`, `g_subdevice_nvoc.c:11648-11746`): flags 0x8/0x18/0x118 (no ROUTE_TO_PHYSICAL);
         // handled 100% by CPU-RM `ControlNode`, never forwarded to GSP-RM.
-        0x2080_2205 | 0x2080_2209 | 0x2080_220a | 0x2080_220b | 0x2080_220c | 0x2080_2210
-            if m.class == 0x2080 =>
-        {
+        cmd if m.class == 0x2080 && is_host_watchdog_control(cmd) => {
             return None;
         }
         // NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION (20 B: event @ +0, action @ +4):
@@ -2058,13 +2114,21 @@ pub(crate) fn pre(
                     wr(v2, 4 + i * 8, rd(nested, (offset + i) * 8));
                 }
                 if !try_get_info_cached(g, 0x2080, 0x2080_0810, v2) {
-                    match g.rm_control(client, object, 0x2080_0810, v2) {
-                        Ok(0) => {
+                    match g.rm_control_with_copyback(client, object, 0x2080_0810, v2) {
+                        Ok((0, true)) => {
                             g.rm_ctrl_cache.store_info(0x2080, 0x2080_0810, v2);
                         }
-                        Ok(ST_NOT_SUPPORTED) | Err(_) if offset == 0 => return None,
-                        r => {
-                            final_st = status(r);
+                        Ok((0, false)) => {
+                            final_st = ST_INVALID_STATE;
+                            break;
+                        }
+                        Ok((ST_NOT_SUPPORTED, _)) | Err(_) if offset == 0 => return None,
+                        Ok((st, _)) => {
+                            final_st = st;
+                            break;
+                        }
+                        Err(_) => {
+                            final_st = ST_INVALID_STATE;
                             break;
                         }
                     }
@@ -2381,16 +2445,7 @@ pub(crate) fn pre(
                 return Some(0);
             }
             let v2 = scratch(340);
-            let r = if g.rm_ctrl_cache.try_get(0x2080, 0x2080_0170, v2) {
-                Ok(0)
-            } else {
-                let r = g.rm_control(client, object, 0x2080_0170, v2);
-                if r == Ok(0) {
-                    objs::kernel_view(g, 0x2080_0170, v2);
-                    g.rm_ctrl_cache.store(0x2080, 0x2080_0170, None, v2);
-                }
-                r
-            };
+            let r = gpu_engines_v2_cached(g, client, object, v2);
             if r == Ok(0) {
                 let total = (rd(v2, 0) as usize).min(0x54);
                 if ptr_is_null {
@@ -2602,9 +2657,7 @@ pub(crate) fn pre(
     // The info lists whose entries are completed below require a reply so the request's data fields
     // cannot be returned as GSP-RM's answer (as `info_v2`).
     if matches!(r, Ok((0, false))) && matches!(cmd, 0x2080_1823 | 0x2080_0102) {
-        if let Some((slot, prev)) = cuda_limit_rollback {
-            table()[slot].cuda_limit_refcnt = prev;
-        }
+        reconcile_cuda_limit(cuda_limit_rollback, r);
         wr(top, 28, ST_INVALID_STATE);
         return Some(0);
     }
@@ -2615,36 +2668,24 @@ pub(crate) fn pre(
         && (0x2080_a610..=0x2080_a61f).contains(&cmd)
         && cmd != 0x2080_a613
     {
-        if let Some((slot, prev)) = cuda_limit_rollback {
-            table()[slot].cuda_limit_refcnt = prev;
-        }
+        reconcile_cuda_limit(cuda_limit_rollback, r);
         wr(top, 28, ST_NOT_SUPPORTED);
         return Some(0);
     }
     let copied_back = match fw::route_control_copyback(r, params.len()) {
         Some(Ok(copied)) => copied,
         Some(Err(st)) => {
-            if let Some((slot, prev)) = cuda_limit_rollback {
-                table()[slot].cuda_limit_refcnt = prev;
-            }
+            reconcile_cuda_limit(cuda_limit_rollback, r);
             wr(top, 28, st);
             return Some(0);
         }
         None => {
-            if let Some((slot, prev)) = cuda_limit_rollback {
-                table()[slot].cuda_limit_refcnt = prev;
-            }
+            reconcile_cuda_limit(cuda_limit_rollback, r);
             return None;
         }
     };
-    if cmd == 0x2080_0130 && m.class == 0x2080 && params.len() >= 4 {
-        let rules = rd(params, 0);
-        if rules < 4 {
-            g.compute_mode_rules = rules;
-        }
-        g.rm_ctrl_cache.invalidate_whole(0x2080_0131);
-    } else if cmd == 0x2080_0143 && m.class == 0x2080 && !g.gmc() && !params.is_empty() {
-        g.compute_mode_rules = if params[0] != 0 { 2 } else { 0 };
+    if cmd == 0x2080_0130 && m.class == 0x2080 {
+        sync_compute_mode_rules(g, params);
     }
     // the hwmon parsers read 580.178.04 reply layouts (0x2080a613 grew from 16916 to 79936 bytes in 615): in 615
     // mode the replies go to the caller untouched and nothing is mirrored into hwmon
@@ -2853,7 +2894,7 @@ fn ce_get_caps_v2_gsp(
     let idx = (eng - 9) as usize;
     let all = scratch(0x88);
     if !g.rm_ctrl_cache.try_get(0x2080, 0x2080_2a0a, all) {
-        let r = g.rm_control(client, object, 0x2080_2a0a, all);
+        let r = require_copyback(g.rm_control_with_copyback(client, object, 0x2080_2a0a, all));
         if r != Ok(0) {
             wr(top, 28, status(r));
             return Some(0);
@@ -2912,11 +2953,16 @@ fn fb_get_info_v1_gsp(
         wr(v2, 4 + i * 8, idx);
     }
     if !try_get_info_cached(g, 0x2080, 0x2080_1303, v2) {
-        let r = g.rm_control(client, object, 0x2080_1303, v2);
-        if r != Ok(0) {
-            return None;
+        match g.rm_control_with_copyback(client, object, 0x2080_1303, v2) {
+            Ok((0, true)) => {
+                g.rm_ctrl_cache.store_info(0x2080, 0x2080_1303, v2);
+            }
+            Ok((0, false)) => {
+                wr(top, 28, ST_INVALID_STATE);
+                return Some(0);
+            }
+            _ => return None,
         }
-        g.rm_ctrl_cache.store_info(0x2080, 0x2080_1303, v2);
     }
     if let Err(st) = patch_fb_info_v2_heap(g, node, gpu_id, v2) {
         wr(top, 28, st);
@@ -3024,7 +3070,7 @@ fn dev_get_caps_v1_gsp(
     }
     let v2 = scratch(v2_len);
     if !g.rm_ctrl_cache.try_get(0x0080, v2_cmd, v2) {
-        let r = g.rm_control(client, object, v2_cmd, v2);
+        let r = require_copyback(g.rm_control_with_copyback(client, object, v2_cmd, v2));
         trace(
             b"control GET_CAPS v1->v2 (v1, v2, req_len, status)\0",
             cmd,
@@ -3099,14 +3145,10 @@ fn gpu_get_engines_v1_gsp(
     nested: &mut [u8],
 ) -> Option<i32> {
     let v2 = scratch(340);
-    if !g.rm_ctrl_cache.try_get(0x2080, 0x2080_0170, v2) {
-        let r = g.rm_control(client, object, 0x2080_0170, v2);
-        if r != Ok(0) {
-            wr(top, 28, status(r));
-            return Some(0);
-        }
-        objs::kernel_view(g, 0x2080_0170, v2);
-        g.rm_ctrl_cache.store(0x2080, 0x2080_0170, None, v2);
+    let r = gpu_engines_v2_cached(g, client, object, v2);
+    if r != Ok(0) {
+        wr(top, 28, status(r));
+        return Some(0);
     }
     let total = (rd(v2, 0) as usize).min(84);
     let ptr = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
@@ -3460,6 +3502,15 @@ pub(crate) fn post(
         0x2a if top.len() >= 32 => {
             let cmd = rd(top, 8);
             let st = rd(top, 28);
+            if cmd == 0x2080_0130 && st == 0 {
+                let (client, object) = (rd(top, 0), rd(top, 4));
+                if let Some(m) = find(client, object)
+                    && m.class == 0x2080
+                    && let Some(g) = ga10x::get(m.gpu)
+                {
+                    sync_compute_mode_rules(g, params);
+                }
+            }
             if matches!(cmd, 0x00da_0003 | 0x00da_0004) && matches!(st, 0 | 0x7b) {
                 let (client, object) = (rd(top, 0), rd(top, 4));
                 if let Some(en) = node.classes.find(client, object) {
@@ -3630,6 +3681,7 @@ fn post_dup_object(
         engine_id: src_m.engine_id,
         descendant_alloc_key: src_m.descendant_alloc_key,
         cuda_limit_refcnt: 0,
+        cuda_limit_desynced: false,
         next: 0,
     };
     if let Err(st) = record(g, m) {
@@ -5269,6 +5321,7 @@ fn post_alloc(
         engine_id: 0,
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
+        cuda_limit_desynced: false,
         next: 0,
     };
     match class {
@@ -8342,6 +8395,7 @@ pub(crate) fn modeset_gsp_register_mem(
             engine_id: 0,
             descendant_alloc_key: 0,
             cuda_limit_refcnt: 0,
+            cuda_limit_desynced: false,
             next: 0,
         },
     )
@@ -9061,6 +9115,7 @@ mod tests {
 
     #[test]
     fn route_caches_key_isolate_and_purge_per_gpu() {
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
         purge_route_caches_gpu(0xb00);
         purge_route_caches_gpu(0xc00);
 
@@ -9097,5 +9152,68 @@ mod tests {
         purge_route_caches_gpu(0xb00);
         assert_eq!(descendant_engine_cache_get(0xb00, 0xc7b5, 1, k_empty), 0);
         assert!(!skyline_cache_get(0xb00, &mut sky_out));
+    }
+
+    #[test]
+    fn host_watchdog_controls_match_expected_commands() {
+        for cmd in [
+            0x2080_2205,
+            0x2080_2209,
+            0x2080_220a,
+            0x2080_220b,
+            0x2080_220c,
+            0x2080_2210,
+        ] {
+            assert!(is_host_watchdog_control(cmd), "{cmd:#x}");
+        }
+        for cmd in [0x2080_2204, 0x2080_2206, 0x2080_2208, 0x2080_220d, 0x2080_0130] {
+            assert!(!is_host_watchdog_control(cmd), "{cmd:#x}");
+        }
+    }
+
+    #[test]
+    fn cuda_limit_reconcile_distinguishes_rejected_vs_ambiguous() {
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let gpu = 0xd00;
+        let owner = 0x7777;
+        let client = 0xc1d0_0001;
+        let dev = 0xd1d0_0001;
+        drop_client(gpu, client);
+        assert!(add(Mirror {
+            gpu,
+            owner,
+            client,
+            object: client,
+            class: CLASS_ROOT,
+            ..EMPTY
+        }));
+        assert!(add(Mirror {
+            gpu,
+            owner,
+            client,
+            parent: client,
+            object: dev,
+            class: 0x80,
+            cuda_limit_refcnt: 2,
+            ..EMPTY
+        }));
+        let slot = find(gpu, client, dev).expect("device mirror present");
+
+        // Definite rejection (copyback=false, status != 0x65) rolls back refcnt without desyncing.
+        reconcile_cuda_limit(Some((slot, 1)), Ok((0x1f, false)));
+        assert_eq!(table()[slot].cuda_limit_refcnt, 1);
+        assert!(!table()[slot].cuda_limit_desynced);
+
+        // Post-publish transport failure / timeout (`copyback=true` or `0x65`) latches desynced.
+        table()[slot].cuda_limit_refcnt = 2;
+        reconcile_cuda_limit(Some((slot, 1)), Err((-5, true)));
+        assert_eq!(table()[slot].cuda_limit_refcnt, 2);
+        assert!(table()[slot].cuda_limit_desynced);
+
+        table()[slot].cuda_limit_desynced = false;
+        reconcile_cuda_limit(Some((slot, 1)), Ok((0x65, false)));
+        assert!(table()[slot].cuda_limit_desynced);
+
+        drop_client(gpu, client);
     }
 }
