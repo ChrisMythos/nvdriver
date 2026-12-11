@@ -3828,6 +3828,19 @@ pub fn v1_info_list_count(params: &[u8], nested: &[u8], max: usize) -> Result<us
     Ok(count)
 }
 
+/// Like [`v1_info_list_count`], but rejects `count == 0` with `NV_ERR_INVALID_ARGUMENT`
+/// for info-list controls whose V2 path requires a non-empty list.
+pub fn v1_info_list_nonzero_count(
+    params: &[u8],
+    nested: &[u8],
+    max: usize,
+) -> Result<usize, NvStatus> {
+    match v1_info_list_count(params, nested, max)? {
+        0 => Err(status::INVALID_ARGUMENT),
+        n => Ok(n),
+    }
+}
+
 /// Encodes `NV2080_CTRL_BUS_INFO_INDEX_PCIE_GEN_INFO` (`0x2d`) matching 580.178.04
 /// `_nv017456rm`: bits `[23:20]` = GPU max gen - 1, `[19:16]` = current gen - 1,
 /// `[15:12]` = GPU cap max gen - 1 (each nibble `0 = Gen1 .. 5 = Gen6`).
@@ -3922,8 +3935,7 @@ fn bus_info_v1_for_family(
     params: &[u8],
     nested: &mut [u8],
 ) -> NvStatus {
-    let count = match v1_info_list_count(params, nested, BUS_INFO_MAX_LIST_SIZE) {
-        Ok(0) => return status::INVALID_ARGUMENT,
+    let count = match v1_info_list_nonzero_count(params, nested, BUS_INFO_MAX_LIST_SIZE) {
         Ok(n) => n,
         Err(st) => return st,
     };
@@ -4350,8 +4362,7 @@ fn fb_info_v1_with_stats(
     params: &[u8],
     nested: &mut [u8],
 ) -> NvStatus {
-    let count = match v1_info_list_count(params, nested, FB_INFO_MAX_LIST_SIZE) {
-        Ok(0) => return status::INVALID_ARGUMENT,
+    let count = match v1_info_list_nonzero_count(params, nested, FB_INFO_MAX_LIST_SIZE) {
         Ok(n) => n,
         Err(st) => return st,
     };
