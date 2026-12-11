@@ -2505,24 +2505,30 @@ fn chan_engine_nv2080(g: &mut Ga10xGpu, c: usize) -> Option<u32> {
     }
 }
 
-fn write_error_notifier_slot0(g: &Ga10xGpu, ch: Chan, rec: &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32 {
+fn write_notifier_slot(
+    g: &Ga10xGpu,
+    ch: Chan,
+    slot: u64,
+    rec: &[u8; fw::NV_NOTIFICATION_BYTES],
+) -> u32 {
     let need = fw::NV_NOTIFICATION_BYTES as u64;
-    if ch.err_mem == 0 || ch.err_size < need {
+    let Some(slot_off) = slot.checked_mul(need) else {
+        return ST_OBJECT_NOT_FOUND;
+    };
+    let Some(end) = slot_off.checked_add(need) else {
+        return ST_OBJECT_NOT_FOUND;
+    };
+    if ch.err_mem == 0 || ch.err_size < end {
         return ST_OBJECT_NOT_FOUND;
     }
-    if ch.err != 0 && ch.err_off.checked_add(need).is_some() {
+    if ch.err != 0
+        && let Some(base) = ch.err_off.checked_add(slot_off)
+        && base.checked_add(need).is_some()
+    {
         let gpu_id = unsafe { nv_rs_pci_gpu_id(g.mem.regs.0) };
-        // Aligned offsets publish `info16` + `status` in one atomic 4-byte `WRITE_ONCE`; unaligned
-        // ContextDma offsets write `info16` in the 14-byte prefix and publish `status` last after
-        // a release barrier so `status` is never observable before `info16`.
-        let (prefix_len, tail_len) = if ch.err_off % 4 == 0 {
-            (12usize, 4usize)
-        } else {
-            (14usize, 2usize)
-        };
-        let st = unsafe {
-            nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, ch.err_off, rec.as_ptr(), prefix_len)
-        };
+        let (prefix_len, tail_len) = fw::notifier_prefix_tail(base);
+        let st =
+            unsafe { nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, base, rec.as_ptr(), prefix_len) };
         if st != 0 {
             return st;
         }
@@ -2531,21 +2537,30 @@ fn write_error_notifier_slot0(g: &Ga10xGpu, ch: Chan, rec: &[u8; fw::NV_NOTIFICA
             nv_rs_rmapi_os_kernel_write(
                 gpu_id,
                 ch.err,
-                ch.err_off + prefix_len as u64,
+                base + prefix_len as u64,
                 rec[prefix_len..].as_ptr(),
                 tail_len,
             )
         };
     }
-    if ch.err_vram && ch.err_pa != 0 && ch.err_pa % 4 == 0 && ch.err_pa.checked_add(need).is_some() {
-        g.mem.wr32(ch.err_pa, fw::rd32(rec, 0).unwrap_or(0));
-        g.mem.wr32(ch.err_pa + 4, fw::rd32(rec, 4).unwrap_or(0));
-        g.mem.wr32(ch.err_pa + 8, fw::rd32(rec, 8).unwrap_or(0));
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        g.mem.wr32(ch.err_pa + 12, fw::rd32(rec, 12).unwrap_or(0));
+    if ch.err_vram
+        && ch.err_pa != 0
+        && let Some(pa) = ch.err_pa.checked_add(slot_off)
+        && pa.checked_add(need).is_some()
+    {
+        fw::write_vram_notification_ordered(
+            |addr| g.mem.rd32(addr),
+            |addr, word| g.mem.wr32(addr, word),
+            pa,
+            rec,
+        );
         return 0;
     }
     ST_OBJECT_NOT_FOUND
+}
+
+fn write_error_notifier_slot0(g: &Ga10xGpu, ch: Chan, rec: &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32 {
+    write_notifier_slot(g, ch, 0, rec)
 }
 
 /// `NVA06F_CTRL_CMD_SET_ERROR_NOTIFIER` (`0xa06f_0108`): CPU-RM only on GSP-RM
@@ -2612,32 +2627,22 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
     let engine_nv2080 = chan_engine_nv2080(g, c)?;
     let policy = nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id());
     let token = g.engine_topology().work_submit_token(policy, engine_nv2080, ch.chid)?;
-    let notif_off = u64::from(ch.notif_index.max(1)) * 16;
-    if ch.err != 0
+    let slot = u64::from(ch.notif_index.max(1));
+    let notif_off = slot * 16;
+    if ch.err_mem != 0
         && notif_off
             .checked_add(16)
             .is_some_and(|end| end <= ch.err_size)
-        && ch.err_off.checked_add(notif_off + 16).is_some()
+        && ((ch.err != 0 && ch.err_off.checked_add(notif_off + 16).is_some())
+            || (ch.err_vram && ch.err_pa != 0 && ch.err_pa.checked_add(notif_off + 16).is_some()))
     {
         // NvNotification slot `notif_index` at `err_off`: timeStamp, info32, then info16 + status (written last)
-        let base = ch.err_off + notif_off;
         let ns = ptimer(g);
-        let mut rec = [0u8; 12];
+        let mut rec = [0u8; fw::NV_NOTIFICATION_BYTES];
         let _ = fw::wr64(&mut rec, 0, ns);
         let _ = fw::wr32(&mut rec, 8, token);
-        let tail = 0xffff_0000u32.to_le_bytes();
-        let gpu_id = unsafe { nv_rs_pci_gpu_id(g.mem.regs.0) };
-        unsafe {
-            nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, base, rec.as_ptr(), rec.len());
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, base + 12, tail.as_ptr(), tail.len());
-        }
-    } else if ch.err_vram && ch.err_pa != 0 && notif_off + 16 <= ch.err_size {
-        let ns = ptimer(g);
-        g.mem.wr64(ch.err_pa + notif_off, ns);
-        g.mem.wr32(ch.err_pa + notif_off + 8, token);
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        g.mem.wr32(ch.err_pa + notif_off + 12, 0xffff_0000);
+        let _ = fw::wr32(&mut rec, 12, 0xffff_0000);
+        let _ = write_notifier_slot(g, ch, slot, &rec);
     }
     Some(token)
 }

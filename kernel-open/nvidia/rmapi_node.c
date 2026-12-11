@@ -4344,7 +4344,13 @@ u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *byt
                     memcpy(&v, bytes, sizeof(v));
                     smp_wmb();
                     WRITE_ONCE(*(u64 *)((u8 *)alloc->kernel + offset), v);
+                } else if (length == 2 && (offset & 1) == 0) {
+                    u16 v;
+                    memcpy(&v, bytes, sizeof(v));
+                    smp_wmb();
+                    WRITE_ONCE(*(u16 *)((u8 *)alloc->kernel + offset), v);
                 } else {
+                    smp_wmb();
                     memcpy((u8 *)alloc->kernel + offset, bytes, length);
                 }
                 nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_sync_range_dev, &sync_ctx);

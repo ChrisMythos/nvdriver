@@ -3078,6 +3078,68 @@ pub const fn error_notifier_record(
     )
 }
 
+/// Returns `(prefix_len, tail_len)` for writing a 16-byte `NvNotification` at `addr` so that
+/// `status` (`+14..+16`) is never published before `info16` (`+12..+14`): 4-byte-aligned addresses
+/// publish `info16 + status` together (`12 + 4`), while unaligned addresses write `info16` in the
+/// 14-byte prefix and `status` in the 2-byte tail (`14 + 2`).
+pub const fn notifier_prefix_tail(addr: u64) -> (usize, usize) {
+    if addr.is_multiple_of(4) {
+        (12, 4)
+    } else {
+        (14, 2)
+    }
+}
+
+/// Writes `bytes` to VRAM starting at `addr` using 4-byte-aligned `rd32`/`wr32` accesses.
+pub fn write_vram_bytes(
+    mut rd32: impl FnMut(u64) -> u32,
+    mut wr32: impl FnMut(u64, u32),
+    addr: u64,
+    bytes: &[u8],
+) {
+    let mut cur = addr;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let word_addr = cur & !3;
+        let byte_in_word = (cur & 3) as usize;
+        let take = (4 - byte_in_word).min(bytes.len() - pos);
+        let word = if take == 4 {
+            crate::le::idx::u32(bytes, pos)
+        } else {
+            let mut buf = [0u8; 4];
+            crate::le::idx::put_u32(&mut buf, 0, rd32(word_addr));
+            crate::le::idx::copy(
+                &mut buf[byte_in_word..byte_in_word + take],
+                &bytes[pos..pos + take],
+            );
+            crate::le::idx::u32(&buf, 0)
+        };
+        wr32(word_addr, word);
+        cur = cur.saturating_add(take as u64);
+        pos += take;
+    }
+}
+
+/// Writes a 16-byte `NvNotification` record to VRAM at `addr` (aligned or unaligned) using
+/// 4-byte-aligned `rd32`/`wr32` accesses, ordering `info16` strictly before `status` with a
+/// release fence.
+pub fn write_vram_notification_ordered(
+    mut rd32: impl FnMut(u64) -> u32,
+    mut wr32: impl FnMut(u64, u32),
+    addr: u64,
+    rec: &[u8; NV_NOTIFICATION_BYTES],
+) {
+    let (prefix_len, _) = notifier_prefix_tail(addr);
+    write_vram_bytes(&mut rd32, &mut wr32, addr, &rec[..prefix_len]);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    write_vram_bytes(
+        &mut rd32,
+        &mut wr32,
+        addr + prefix_len as u64,
+        &rec[prefix_len..],
+    );
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -6941,5 +7003,53 @@ mod tests {
         let objs = include_str!("../../kernel/ga10x_objects.rs");
         assert!(objs.contains("pub(crate) fn set_error_notifier("));
         assert!(objs.contains("pub(crate) fn retire_channels_host("));
+        assert!(objs.contains("fn write_notifier_slot("));
+    }
+
+    #[test]
+    fn write_vram_notification_ordered_preserves_info16_before_status_at_every_alignment() {
+        assert_eq!(notifier_prefix_tail(0), (12, 4));
+        assert_eq!(notifier_prefix_tail(51), (14, 2));
+
+        let rec = error_notifier_record(0x1122_3344_5566_7788, 0x0009);
+        for off in [0u64, 1, 2, 3, 4, 51] {
+            let vram = std::cell::RefCell::new([0xaau8; 96]);
+            let mut writes: std::vec::Vec<(u64, u32, [u8; 2], [u8; 2])> = std::vec::Vec::new();
+            let base = 16 + off;
+            write_vram_notification_ordered(
+                |addr| {
+                    assert_eq!(addr & 3, 0, "rd32 must be 4-byte aligned");
+                    let i = addr as usize;
+                    let b = vram.borrow();
+                    u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
+                },
+                |addr, word| {
+                    assert_eq!(addr & 3, 0, "wr32 must be 4-byte aligned");
+                    let i = addr as usize;
+                    let mut v = vram.borrow_mut();
+                    v[i..i + 4].copy_from_slice(&word.to_le_bytes());
+                    let b = base as usize;
+                    let info16 = [v[b + 12], v[b + 13]];
+                    let status = [v[b + 14], v[b + 15]];
+                    writes.push((addr, word, info16, status));
+                },
+                base,
+                &rec,
+            );
+
+            let vram = vram.into_inner();
+            let b = base as usize;
+            // Exact record written and every neighboring sentinel byte untouched.
+            assert_eq!(&vram[b..b + NV_NOTIFICATION_BYTES], &rec);
+            assert!(vram[..b].iter().all(|&x| x == 0xaa));
+            assert!(vram[b + NV_NOTIFICATION_BYTES..].iter().all(|&x| x == 0xaa));
+
+            // Before `status` moves off the sentinel `[0xaa, 0xaa]`, `info16` must already equal `rec[12..14]`.
+            let first_status_change = writes
+                .iter()
+                .position(|(_, _, _, status)| *status != [0xaa, 0xaa])
+                .expect("status must be written");
+            assert_eq!(writes[first_status_change].2, [rec[12], rec[13]]);
+        }
     }
 }
