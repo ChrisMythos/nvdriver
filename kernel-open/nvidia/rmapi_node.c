@@ -975,6 +975,11 @@ static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_pending_unmap_wq);
 #ifndef NV_RS_PCI_TEST_EDU
 static bool nv_rs_rmapi_events_stopping;
 void nv_rs_rmapi_engine_events_later(void);
+static void nv_rs_rmapi_fast_nonstall_purge_owner(u64 owner);
+static void nv_rs_rmapi_fast_nonstall_reset(void);
+#else
+static inline void nv_rs_rmapi_fast_nonstall_purge_owner(u64 owner) { (void)owner; }
+static inline void nv_rs_rmapi_fast_nonstall_reset(void) {}
 #endif
 /* The user mappings of system memory (nv_rs_rmapi_mmap); vm_private_data is the allocation. */
 static const struct vm_operations_struct nv_rs_rmapi_vm_operations;
@@ -1972,6 +1977,18 @@ static void nv_rs_proc_exit(void)
 #else
 static inline void nv_rs_proc_init(void) {}
 static inline void nv_rs_proc_exit(void) {}
+#endif
+
+#ifdef NV_RS_HAVE_SYSTEM_DFL_WQ
+#define NV_RS_SYSTEM_DFL_WQ system_dfl_wq
+#else
+#define NV_RS_SYSTEM_DFL_WQ system_unbound_wq
+#endif
+
+#ifdef NV_RS_HAVE_SYSTEM_PERCPU_WQ
+#define NV_RS_SYSTEM_PERCPU_WQ system_percpu_wq
+#else
+#define NV_RS_SYSTEM_PERCPU_WQ system_wq
 #endif
 
 static u32 nv_rs_sysmem_pool_pop_pages(struct page **pages, u32 limit)
@@ -7987,6 +8004,7 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
     }
     mutex_unlock(&nv_rs_rmapi_lock);
     nv_rs_rmapi_plat_io_release_file(file);
+    nv_rs_rmapi_fast_nonstall_purge_owner(context->owner);
     if (context->control)
         fput(context->control);
     if (context->userd_control)
@@ -9036,14 +9054,18 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
 }
 
 /* Post a dataless OS event to `owner` (matching stock `nv_post_event` without data).
- * Caller must hold `nv_rs_rmapi_lock` so the file context stays alive. */
+ * Caller must hold `nv_rs_rmapi_lock` or `nv_rs_fast_nonstall_lock` (drained in release
+ * before `kfree`) so the file context stays alive. */
 void nv_rs_rmapi_file_post(u64 owner)
 {
     struct nv_rs_rmapi_file *context = (struct nv_rs_rmapi_file *)(unsigned long)owner;
     if (!context)
         return;
-    set_bit(0, &context->events);
-    wake_up_interruptible(&context->wait);
+    if (!test_bit(0, &context->events) && !test_and_set_bit(0, &context->events)) {
+        smp_mb__after_atomic();
+        if (waitqueue_active(&context->wait))
+            wake_up_interruptible(&context->wait);
+    }
 }
 
 /* The engines' non-stall interrupts of `gpu` whose event slots are in `mask` happened (ga10x_events.rs, from an IRQ
@@ -9106,15 +9128,142 @@ void nv_rs_rmapi_engine_events_later(void)
 void nv_rs_rmapi_engine_events_now(void);
 void nv_rs_rmapi_engine_events_now(void)
 {
-    mod_delayed_work(system_wq, &nv_rs_rmapi_events_retry, 0);
+    mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_rmapi_events_retry, 0);
+}
+
+#define NV_RS_FAST_NONSTALL_MAX 64
+
+struct nv_rs_fast_nonstall_entry {
+    u32 gpu_id;
+    u32 slot_mask;
+    u64 owner;
+};
+
+struct nv_rs_fast_nonstall_gpu {
+    u32 gpu_id;
+    u32 fallback_mask;
+};
+
+static DEFINE_SPINLOCK(nv_rs_fast_nonstall_lock);
+static struct nv_rs_fast_nonstall_entry nv_rs_fast_nonstall_entries[NV_RS_FAST_NONSTALL_MAX];
+static struct nv_rs_fast_nonstall_gpu nv_rs_fast_nonstall_gpus[NV_RS_RMAPI_MAX_GPUS];
+static u32 nv_rs_fast_nonstall_count;
+static u32 nv_rs_fast_nonstall_gpu_count;
+static bool nv_rs_fast_nonstall_overflow;
+static bool nv_rs_fast_nonstall_ready;
+
+void nv_rs_rmapi_nonstall_fast_sync(const struct nv_rs_fast_nonstall_entry *entries,
+                                    u32 count,
+                                    const struct nv_rs_fast_nonstall_gpu *gpus,
+                                    u32 gpu_count,
+                                    bool overflow);
+void nv_rs_rmapi_nonstall_fast_sync(const struct nv_rs_fast_nonstall_entry *entries,
+                                    u32 count,
+                                    const struct nv_rs_fast_nonstall_gpu *gpus,
+                                    u32 gpu_count,
+                                    bool overflow)
+{
+    unsigned long flags;
+    u32 n_ent = count > NV_RS_FAST_NONSTALL_MAX ? NV_RS_FAST_NONSTALL_MAX : count;
+    u32 n_gpu = gpu_count > NV_RS_RMAPI_MAX_GPUS ? NV_RS_RMAPI_MAX_GPUS : gpu_count;
+
+    spin_lock_irqsave(&nv_rs_fast_nonstall_lock, flags);
+    if (overflow || count > NV_RS_FAST_NONSTALL_MAX || gpu_count > NV_RS_RMAPI_MAX_GPUS) {
+        nv_rs_fast_nonstall_overflow = true;
+        nv_rs_fast_nonstall_count = 0;
+        nv_rs_fast_nonstall_gpu_count = 0;
+    } else {
+        u32 i;
+
+        nv_rs_fast_nonstall_overflow = false;
+        for (i = 0; i < n_ent; i++)
+            nv_rs_fast_nonstall_entries[i] = entries[i];
+        for (i = 0; i < n_gpu; i++)
+            nv_rs_fast_nonstall_gpus[i] = gpus[i];
+        nv_rs_fast_nonstall_count = n_ent;
+        nv_rs_fast_nonstall_gpu_count = n_gpu;
+    }
+    nv_rs_fast_nonstall_ready = true;
+    spin_unlock_irqrestore(&nv_rs_fast_nonstall_lock, flags);
+}
+
+static void nv_rs_rmapi_fast_nonstall_purge_owner(u64 owner)
+{
+    unsigned long flags;
+    u32 i = 0;
+
+    spin_lock_irqsave(&nv_rs_fast_nonstall_lock, flags);
+    while (i < nv_rs_fast_nonstall_count) {
+        if (nv_rs_fast_nonstall_entries[i].owner == owner) {
+            nv_rs_fast_nonstall_entries[i] =
+                nv_rs_fast_nonstall_entries[--nv_rs_fast_nonstall_count];
+        } else {
+            i++;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_fast_nonstall_lock, flags);
+}
+
+static void nv_rs_rmapi_fast_nonstall_reset(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_fast_nonstall_lock, flags);
+    nv_rs_fast_nonstall_count = 0;
+    nv_rs_fast_nonstall_gpu_count = 0;
+    nv_rs_fast_nonstall_overflow = false;
+    nv_rs_fast_nonstall_ready = false;
+    spin_unlock_irqrestore(&nv_rs_fast_nonstall_lock, flags);
+}
+
+/* Lockless hardirq-safe fast non-stall posting (mirroring stock `unix_intr.c:312-318`).
+ * Returns the subset of `mask` bits that still require IRQ-thread fallback. */
+u32 nv_rs_rmapi_fast_post_nonstall(u32 gpu_id, u32 mask);
+u32 nv_rs_rmapi_fast_post_nonstall(u32 gpu_id, u32 mask)
+{
+    unsigned long flags;
+    u32 i, remaining = 0, fast_mask;
+
+    if (!mask)
+        return 0;
+    spin_lock_irqsave(&nv_rs_fast_nonstall_lock, flags);
+    if (unlikely(!nv_rs_fast_nonstall_ready || nv_rs_fast_nonstall_overflow)) {
+        spin_unlock_irqrestore(&nv_rs_fast_nonstall_lock, flags);
+        return mask;
+    }
+    for (i = 0; i < nv_rs_fast_nonstall_gpu_count; i++) {
+        if (nv_rs_fast_nonstall_gpus[i].gpu_id == gpu_id) {
+            remaining = mask & nv_rs_fast_nonstall_gpus[i].fallback_mask;
+            break;
+        }
+    }
+    fast_mask = mask & ~remaining;
+    if (fast_mask) {
+        for (i = 0; i < nv_rs_fast_nonstall_count; i++) {
+            if (nv_rs_fast_nonstall_entries[i].gpu_id == gpu_id &&
+                (nv_rs_fast_nonstall_entries[i].slot_mask & fast_mask) != 0) {
+                nv_rs_rmapi_file_post(nv_rs_fast_nonstall_entries[i].owner);
+            }
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_fast_nonstall_lock, flags);
+    return remaining;
 }
 #endif
 
 static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
-    if (!(file->f_flags & O_NONBLOCK))
+    if (!(file->f_flags & O_NONBLOCK) && wait) {
         poll_wait(file, &context->wait, wait);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
+        /* Order waitqueue insertion before the lock-free pending check below. */
+        smp_mb();
+#endif
+    }
+    /* Fast-skip atomic LOCK BTR when no dataless event is pending (memory-ordered after poll_wait). */
+    if (!test_bit(0, &context->events))
+        return 0;
     /* Report a posted dataless event once, matching stock `nvidia_poll`. */
     if (test_and_clear_bit(0, &context->events))
         return EPOLLPRI | EPOLLIN;
@@ -10071,6 +10220,7 @@ void nv_rs_rmapi_node_exit(void)
     misc_deregister(&nv_rs_rmapi_device);
     cancel_delayed_work_sync(&nv_rs_gpu_nice_work);
     status = nv_rs_rmapi_close(nv_rs_rmapi_state, U64_MAX);
+    nv_rs_rmapi_fast_nonstall_reset();
     if (status) {
         pr_err("nvidia_rs: RMAPI node shutdown refused, engine retirement unconfirmed (%d)\n",
                status);

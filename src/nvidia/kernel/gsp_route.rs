@@ -6229,13 +6229,52 @@ const EMPTY_NONSTALL_ACTION: NonstallAction = NonstallAction {
 static mut NONSTALL_ACTIONS: [NonstallAction; MAX_NONSTALL_ACTIONS] =
     [EMPTY_NONSTALL_ACTION; MAX_NONSTALL_ACTIONS];
 
+static NONSTALL_ACTION_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static LAST_FAST_EV_GEN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+static LAST_FAST_ACT_GEN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+static LAST_FAST_ASYNC: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(u32::MAX);
+
+const FAST_NONSTALL_MAX: usize = 64;
+const FAST_NONSTALL_MAX_GPUS: usize = 32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FastNonstallEntry {
+    gpu_id: u32,
+    slot_mask: u32,
+    owner: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FastNonstallGpu {
+    gpu_id: u32,
+    fallback_mask: u32,
+}
+
+static mut FAST_NONSTALL_ENTRIES: [FastNonstallEntry; FAST_NONSTALL_MAX] = [FastNonstallEntry {
+    gpu_id: 0,
+    slot_mask: 0,
+    owner: 0,
+}; FAST_NONSTALL_MAX];
+static mut FAST_NONSTALL_GPUS: [FastNonstallGpu; FAST_NONSTALL_MAX_GPUS] = [FastNonstallGpu {
+    gpu_id: 0,
+    fallback_mask: 0,
+}; FAST_NONSTALL_MAX_GPUS];
+
 fn set_nonstall_action(client: u32, source: u32, ev_idx: u32, action: u32) {
     let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
     if let Some(slot) = table
         .iter_mut()
         .find(|e| e.used && e.client == client && e.source == source && e.ev_idx == ev_idx)
     {
-        slot.action = action;
+        if slot.action != action {
+            slot.action = action;
+            NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
         return;
     }
     if let Some(slot) = table.iter_mut().find(|e| !e.used) {
@@ -6246,6 +6285,7 @@ fn set_nonstall_action(client: u32, source: u32, ev_idx: u32, action: u32) {
             ev_idx,
             action,
         };
+        NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -6259,10 +6299,137 @@ fn nonstall_action(client: u32, source: u32, ev_idx: u32) -> u32 {
 
 fn clear_nonstall_actions_client(client: u32) {
     let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
+    let mut changed = false;
     for e in table.iter_mut() {
         if e.used && e.client == client {
             *e = EMPTY_NONSTALL_ACTION;
+            changed = true;
         }
+    }
+    if changed {
+        NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Rebuilds the C hardirq nonstall fast-post table whenever events, `NONSTALL_ACTIONS`,
+/// or active async SEMSURF/MemMapper waiters change. Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn sync_fast_nonstall_table(node: &Node) {
+    use core::sync::atomic::Ordering;
+
+    let ev_gen = node.classes.events.generation;
+    let act_gen = NONSTALL_ACTION_GEN.load(Ordering::Relaxed);
+    let has_async =
+        u32::from(node.classes.has_semsurf_waiters() || mem_mappers().iter().any(|m| m.used));
+    if LAST_FAST_EV_GEN.load(Ordering::Relaxed) == ev_gen
+        && LAST_FAST_ACT_GEN.load(Ordering::Relaxed) == act_gen
+        && LAST_FAST_ASYNC.load(Ordering::Relaxed) == has_async
+    {
+        return;
+    }
+    LAST_FAST_EV_GEN.store(ev_gen, Ordering::Relaxed);
+    LAST_FAST_ACT_GEN.store(act_gen, Ordering::Relaxed);
+    LAST_FAST_ASYNC.store(has_async, Ordering::Relaxed);
+
+    unsafe extern "C" {
+        fn nv_rs_rmapi_nonstall_fast_sync(
+            entries: *const FastNonstallEntry,
+            count: u32,
+            gpus: *const FastNonstallGpu,
+            gpu_count: u32,
+            overflow: bool,
+        );
+    }
+
+    if has_async != 0 {
+        unsafe {
+            nv_rs_rmapi_nonstall_fast_sync(core::ptr::null(), 0, core::ptr::null(), 0, true);
+        }
+        return;
+    }
+
+    let entries = unsafe { &mut *core::ptr::addr_of_mut!(FAST_NONSTALL_ENTRIES) };
+    let gpus = unsafe { &mut *core::ptr::addr_of_mut!(FAST_NONSTALL_GPUS) };
+    let mut entry_count = 0usize;
+    let mut gpu_count = 0usize;
+    let mut overflow = false;
+    let engine_nonstall_mask =
+        !((1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP));
+
+    for e in node.classes.events.events.iter().flatten() {
+        if !e.nonstall {
+            continue;
+        }
+        let nidx = e.notify_index & 0xffff;
+        if nonstall_action(e.client, e.source, nidx) == 0 {
+            continue;
+        }
+        let slot_mask = if nidx == 0x23 {
+            engine_nonstall_mask
+        } else if let Some(slot) = crate::ga10x_events::slot_of_notifier(nidx) {
+            1u32 << slot
+        } else {
+            0
+        };
+        if slot_mask == 0 {
+            continue;
+        }
+        let gpu_idx = if let Some(pos) = gpus[..gpu_count]
+            .iter()
+            .position(|g| g.gpu_id == e.gpu_id)
+        {
+            pos
+        } else if gpu_count < FAST_NONSTALL_MAX_GPUS {
+            gpus[gpu_count] = FastNonstallGpu {
+                gpu_id: e.gpu_id,
+                fallback_mask: 0,
+            };
+            let pos = gpu_count;
+            gpu_count += 1;
+            pos
+        } else {
+            overflow = true;
+            break;
+        };
+
+        if e.callback_fn != 0 {
+            gpus[gpu_idx].fallback_mask |= slot_mask;
+        } else if let Some(os) = node
+            .classes
+            .events
+            .os
+            .iter()
+            .flatten()
+            .find(|o| o.serial == e.record)
+        {
+            if let Some(existing) = entries[..entry_count]
+                .iter_mut()
+                .find(|ent| ent.gpu_id == e.gpu_id && ent.owner == os.file)
+            {
+                existing.slot_mask |= slot_mask;
+            } else if entry_count < FAST_NONSTALL_MAX {
+                entries[entry_count] = FastNonstallEntry {
+                    gpu_id: e.gpu_id,
+                    slot_mask,
+                    owner: os.file,
+                };
+                entry_count += 1;
+            } else {
+                overflow = true;
+                break;
+            }
+        }
+    }
+
+    unsafe {
+        nv_rs_rmapi_nonstall_fast_sync(
+            entries.as_ptr(),
+            entry_count as u32,
+            gpus.as_ptr(),
+            gpu_count as u32,
+            overflow,
+        );
     }
 }
 

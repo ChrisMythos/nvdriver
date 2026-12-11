@@ -91,6 +91,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub os: Slab<OsEvent, 0, A>,
     pub events: Slab<Event, 0, A>,
     serial: u64,
+    pub generation: u64,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -179,6 +180,7 @@ impl<A: RmAlloc> Table<A> {
             os: Slab::new(),
             events: Slab::new(),
             serial: 0,
+            generation: 0,
         }
     }
 
@@ -227,6 +229,7 @@ impl<A: RmAlloc> Table<A> {
             }
             if let Some(slot) = self.os.ensure_slot() {
                 self.serial = serial;
+                self.generation = self.generation.wrapping_add(1);
                 *slot = Some(OsEvent {
                     client,
                     fd,
@@ -263,6 +266,7 @@ impl<A: RmAlloc> Table<A> {
         let result = match idx {
             Some(i) => {
                 let _ = self.os.clear_slot(i);
+                self.generation = self.generation.wrapping_add(1);
                 status::OK
             }
             None => status::INVALID_EVENT,
@@ -281,6 +285,9 @@ impl<A: RmAlloc> Table<A> {
                 purged += 1;
             }
         }
+        if purged != 0 {
+            self.generation = self.generation.wrapping_add(1);
+        }
         purged
     }
 
@@ -294,6 +301,9 @@ impl<A: RmAlloc> Table<A> {
                 let _ = self.os.clear_slot(idx);
                 purged += 1;
             }
+        }
+        if purged != 0 {
+            self.generation = self.generation.wrapping_add(1);
         }
         purged
     }
@@ -386,6 +396,7 @@ impl<A: RmAlloc> Table<A> {
             nonstall,
             gpu_id,
         });
+        self.generation = self.generation.wrapping_add(1);
         status::OK
     }
 
@@ -399,7 +410,9 @@ impl<A: RmAlloc> Table<A> {
                     event.client == client && (event.handle == handle || event.source == handle)
                 })
             })?;
-        Some((idx, self.events.clear_slot(idx)?))
+        let removed = self.events.clear_slot(idx)?;
+        self.generation = self.generation.wrapping_add(1);
+        Some((idx, removed))
     }
 }
 
