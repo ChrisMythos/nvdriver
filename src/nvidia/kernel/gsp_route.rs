@@ -89,13 +89,21 @@ fn post_os_file(owner: u64) {
     unsafe { nv_rs_rmapi_file_post(owner) };
 }
 
+#[inline]
+fn schedule_events_later() {
+    #[cfg(test)]
+    tests::record_events_later();
+    unsafe { nv_rs_rmapi_engine_events_later() };
+}
+
 fn deliver_matched_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &Ga10xGpu,
     gpu: u32,
     events: &nv_rs_core::rmapi::event::Table<A>,
     e: &nv_rs_core::rmapi::event::Event,
     kcb_ring_full: &mut bool,
-) {
+    queued_kcb: &mut bool,
+) -> bool {
     if e.callback_fn != 0 {
         let cb = crate::ga10x_events::PendingKernelCb {
             client: e.client,
@@ -108,10 +116,14 @@ fn deliver_matched_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
             ev_data: [0, 0],
             ev_data_words: 0,
         };
-        let _ = queue_or_defer_kcb(g, gpu, cb, kcb_ring_full);
+        if !queue_or_defer_kcb_inner(g, gpu, cb, kcb_ring_full, true) {
+            return false;
+        }
+        *queued_kcb = true;
     } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
         post_os_file(os.file);
     }
+    true
 }
 
 /// Posts index-0 listeners registered on a channel's error `NV01_CONTEXT_DMA` (`err_ctxdma`)
@@ -124,11 +136,13 @@ fn notify_error_notifier_listeners<A: nv_rs_core::rmapi::slab::RmAlloc>(
     events: &nv_rs_core::rmapi::event::Table<A>,
     client: u32,
     err_ctxdma: u32,
-) {
+) -> u32 {
     if err_ctxdma == 0 {
-        return;
+        return 0;
     }
     let mut kcb_ring_full = false;
+    let mut queued_kcb = false;
+    let mut all_delivered = true;
     for e in events.events.iter().flatten() {
         if e.client != client || e.source != err_ctxdma {
             continue;
@@ -136,11 +150,16 @@ fn notify_error_notifier_listeners<A: nv_rs_core::rmapi::slab::RmAlloc>(
         if (e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK) != 0 {
             continue;
         }
-        deliver_matched_event(g, gpu, events, e, &mut kcb_ring_full);
+        if !deliver_matched_event(g, gpu, events, e, &mut kcb_ring_full, &mut queued_kcb) {
+            all_delivered = false;
+        }
     }
-    if kcb_ring_full {
-        unsafe { nv_rs_rmapi_engine_events_later() };
+    if queued_kcb || kcb_ring_full {
+        // Kernel callers return immediately after `pre()` without draining `kcb_ring`; schedule
+        // async work so callbacks execute outside RM locks even when the ring did not overflow.
+        schedule_events_later();
     }
+    if all_delivered { 0 } else { ST_NO_MEMORY }
 }
 
 const CLASS_ROOT: u32 = 0;
@@ -1952,7 +1971,7 @@ pub(crate) fn pre(
             let events = &node.classes.events;
             let gpu = m.gpu;
             let st = objs::set_error_notifier(g, client, object, each_in_tsg, |g, err_ctxdma| {
-                notify_error_notifier_listeners(g, gpu, events, client, err_ctxdma);
+                notify_error_notifier_listeners(g, gpu, events, client, err_ctxdma)
             });
             wr(top, 28, st);
             trace(
@@ -2122,6 +2141,8 @@ pub(crate) fn pre(
             let h_event = rd(params, 0);
             let events = &node.classes.events;
             let mut kcb_ring_full = false;
+            let mut queued_kcb = false;
+            let mut all_delivered = true;
             for e in events.events.iter().flatten() {
                 if !e.nonstall || e.gpu_id != m.gpu {
                     continue;
@@ -2132,12 +2153,15 @@ pub(crate) fn pre(
                 if h_event != 0 && (e.client != client || e.handle != h_event) {
                     continue;
                 }
-                deliver_matched_event(g, m.gpu, events, e, &mut kcb_ring_full);
+                if !deliver_matched_event(g, m.gpu, events, e, &mut kcb_ring_full, &mut queued_kcb)
+                {
+                    all_delivered = false;
+                }
             }
-            if kcb_ring_full {
-                unsafe { nv_rs_rmapi_engine_events_later() };
+            if queued_kcb || kcb_ring_full {
+                schedule_events_later();
             }
-            wr(top, 28, 0);
+            wr(top, 28, if all_delivered { 0 } else { ST_NO_MEMORY });
             return Some(0);
         }
         // NV2080_CTRL_CMD_FB_GET_INFO_V2 (`0x2080_1303`): when every requested index is a host-
@@ -6618,11 +6642,33 @@ const EMPTY_DEFERRED_KCB: DeferredKernelCb = DeferredKernelCb {
 
 static mut DEFERRED_KCBS: [DeferredKernelCb; DEFERRED_KCB_CAP] =
     [EMPTY_DEFERRED_KCB; DEFERRED_KCB_CAP];
+static mut DEFERRED_KCB_OVERFLOW: crate::kernel_vec::KernelVec<DeferredKernelCb> =
+    crate::kernel_vec::KernelVec::new();
+
+#[inline]
+fn same_deferred_kcb(
+    slot: &DeferredKernelCb,
+    gpu: u32,
+    cb: &crate::ga10x_events::PendingKernelCb,
+) -> bool {
+    slot.used
+        && slot.gpu == gpu
+        && slot.cb.client == cb.client
+        && slot.cb.class == cb.class
+        && slot.cb.h_event == cb.h_event
+        && slot.cb.data == cb.data
+        && slot.cb.status == cb.status
+        && slot.cb.callback_fn == cb.callback_fn
+        && slot.cb.callback_arg == cb.callback_arg
+        && slot.cb.ev_data == cb.ev_data
+        && slot.cb.ev_data_words == cb.ev_data_words
+}
 
 /// True if any deferred kernel callbacks are waiting for `gpu`.
 pub(crate) fn has_deferred_kcbs(gpu: u32) -> bool {
     let buf = unsafe { &*core::ptr::addr_of!(DEFERRED_KCBS) };
-    buf.iter().any(|s| s.used && s.gpu == gpu)
+    let ov = unsafe { &*core::ptr::addr_of!(DEFERRED_KCB_OVERFLOW) };
+    buf.iter().any(|s| s.used && s.gpu == gpu) || ov.as_slice().iter().any(|s| s.used && s.gpu == gpu)
 }
 
 /// Drops deferred kernel callbacks for `(client, h_event)` (or all for `client` if `h_event == 0`).
@@ -6633,6 +6679,13 @@ fn purge_deferred_kcbs(client: u32, h_event: u32) {
             slot.used = false;
         }
     }
+    let ov = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW) };
+    ov.retain(|slot| {
+        !(slot.used && slot.cb.client == client && (h_event == 0 || slot.cb.h_event == h_event))
+    });
+    if ov.is_empty() {
+        ov.clear_and_free();
+    }
 }
 
 /// Drops all deferred kernel callbacks for `gpu` on GPU teardown.
@@ -6642,6 +6695,11 @@ fn purge_deferred_kcbs_gpu(gpu: u32) {
         if slot.used && slot.gpu == gpu {
             slot.used = false;
         }
+    }
+    let ov = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW) };
+    ov.retain(|slot| !(slot.used && slot.gpu == gpu));
+    if ov.is_empty() {
+        ov.clear_and_free();
     }
 }
 
@@ -6658,25 +6716,28 @@ fn flush_deferred_kcbs(g: &crate::ga10x::Ga10xGpu, gpu: u32) -> bool {
             }
         }
     }
-    true
+    let ov = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW) };
+    let mut ring_full = false;
+    ov.retain(|slot| {
+        if slot.used && slot.gpu == gpu && !ring_full {
+            if g.ev.queue_kernel_cb(slot.cb) {
+                return false;
+            }
+            ring_full = true;
+        }
+        true
+    });
+    if ov.is_empty() {
+        ov.clear_and_free();
+    }
+    !ring_full
 }
 
 fn defer_kcb(gpu: u32, cb: crate::ga10x_events::PendingKernelCb) -> bool {
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
     // Coalesce an identical pending entry so repeated interrupts do not exhaust `DEFERRED_KCBS`.
     for slot in buf.iter() {
-        if slot.used
-            && slot.gpu == gpu
-            && slot.cb.client == cb.client
-            && slot.cb.class == cb.class
-            && slot.cb.h_event == cb.h_event
-            && slot.cb.data == cb.data
-            && slot.cb.status == cb.status
-            && slot.cb.callback_fn == cb.callback_fn
-            && slot.cb.callback_arg == cb.callback_arg
-            && slot.cb.ev_data == cb.ev_data
-            && slot.cb.ev_data_words == cb.ev_data_words
-        {
+        if same_deferred_kcb(slot, gpu, &cb) {
             return true;
         }
     }
@@ -6692,6 +6753,44 @@ fn defer_kcb(gpu: u32, cb: crate::ga10x_events::PendingKernelCb) -> bool {
     }
 }
 
+/// Defers `cb` into `DEFERRED_KCBS` first, falling back to the growable `DEFERRED_KCB_OVERFLOW`
+/// slab when all 256 static slots are occupied (for non-IRQ callers holding the RM API lock).
+fn defer_kcb_or_grow(gpu: u32, cb: crate::ga10x_events::PendingKernelCb) -> bool {
+    if defer_kcb(gpu, cb) {
+        return true;
+    }
+    let ov = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW) };
+    for slot in ov.as_slice().iter() {
+        if same_deferred_kcb(slot, gpu, &cb) {
+            return true;
+        }
+    }
+    ov.push(DeferredKernelCb {
+        used: true,
+        gpu,
+        cb,
+    })
+    .is_some()
+}
+
+fn queue_or_defer_kcb_inner(
+    g: &crate::ga10x::Ga10xGpu,
+    gpu: u32,
+    cb: crate::ga10x_events::PendingKernelCb,
+    kcb_ring_full: &mut bool,
+    growable: bool,
+) -> bool {
+    if !*kcb_ring_full && g.ev.queue_kernel_cb(cb) {
+        return true;
+    }
+    *kcb_ring_full = true;
+    if growable {
+        defer_kcb_or_grow(gpu, cb)
+    } else {
+        defer_kcb(gpu, cb)
+    }
+}
+
 /// Queues `cb` into `g.ev.kcb_ring`, falling back to `DEFERRED_KCBS` when the ring is full.
 /// Sets `*kcb_ring_full = true` whenever deferral was needed; returns `false` only if
 /// `DEFERRED_KCBS` is also full so the caller can preserve/re-queue the triggering event source.
@@ -6701,11 +6800,7 @@ fn queue_or_defer_kcb(
     cb: crate::ga10x_events::PendingKernelCb,
     kcb_ring_full: &mut bool,
 ) -> bool {
-    if !*kcb_ring_full && g.ev.queue_kernel_cb(cb) {
-        return true;
-    }
-    *kcb_ring_full = true;
-    defer_kcb(gpu, cb)
+    queue_or_defer_kcb_inner(g, gpu, cb, kcb_ring_full, false)
 }
 
 /// Verifies that `[offset .. offset + span)` of a `Backing::System` allocation is DMA-contiguous
@@ -10121,14 +10216,23 @@ mod tests {
     std::thread_local! {
         static POSTED_FILES: std::cell::RefCell<std::vec::Vec<u64>> =
             const { std::cell::RefCell::new(std::vec::Vec::new()) };
+        static EVENTS_LATER_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     pub(super) fn record_posted_file(owner: u64) {
         POSTED_FILES.with(|files| files.borrow_mut().push(owner));
     }
 
+    pub(super) fn record_events_later() {
+        EVENTS_LATER_CALLS.with(|n| n.set(n.get() + 1));
+    }
+
     fn take_posted_files() -> std::vec::Vec<u64> {
         POSTED_FILES.with(|files| core::mem::take(&mut *files.borrow_mut()))
+    }
+
+    fn take_events_later_calls() -> u32 {
+        EVENTS_LATER_CALLS.with(|n| n.replace(0))
     }
 
     #[test]
@@ -10244,12 +10348,17 @@ mod tests {
         );
 
         let _ = take_posted_files();
+        let _ = take_events_later_calls();
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 let g = ga10x::get(gpu).unwrap();
-                notify_error_notifier_listeners(g, gpu, &node.classes.events, client, ctxdma);
+                assert_eq!(
+                    notify_error_notifier_listeners(g, gpu, &node.classes.events, client, ctxdma),
+                    0
+                );
                 assert_eq!(take_posted_files(), std::vec![os_file_idx0]);
                 assert!(g.ev.has_pending_kcb());
+                assert_eq!(take_events_later_calls(), 1);
                 g.ev.dispatch_kernel_cbs();
                 assert_eq!(
                     kcb_fired.load(core::sync::atomic::Ordering::Relaxed),
@@ -10298,7 +10407,85 @@ mod tests {
                 assert_eq!(rd(&top, 28), ST_OBJECT_NOT_FOUND);
                 assert!(take_posted_files().is_empty());
                 assert!(!g.ev.has_pending_kcb());
+                assert_eq!(take_events_later_calls(), 0);
                 drop_client(gpu, client);
+            });
+        });
+    }
+
+    #[test]
+    fn set_error_notifier_retains_more_than_768_kernel_callbacks_across_flushes() {
+        use nv_rs_core::rmapi::event::{Request, Source, CLASS_KERNEL_CALLBACK_EX};
+
+        extern "C" fn count_kcb(
+            arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            _h_event: u32,
+            _data: u32,
+            _status: u32,
+        ) {
+            let count = unsafe { &*(arg as *const core::sync::atomic::AtomicU32) };
+            count.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+
+        let gpu = 1u32;
+        let client = 0xc1d0_0010u32;
+        let ctxdma = 0x2000_0010u32;
+        let total = 770u32;
+        let delivered = core::sync::atomic::AtomicU32::new(0);
+        let mut node = Node::new();
+        let lookup_source = |_src: u32| Some((Source::Notifier, gpu));
+
+        for i in 0..total {
+            let mut p = [0u8; 24];
+            wr(&mut p, 0, client);
+            wr(&mut p, 4, ctxdma);
+            wr(&mut p, 8, CLASS_KERNEL_CALLBACK_EX);
+            wr(&mut p, 12, 0);
+            assert_eq!(
+                node.classes
+                    .events
+                    .construct(
+                        &mut Request {
+                            client,
+                            handle: 0xe100_0000 + i,
+                            class: CLASS_KERNEL_CALLBACK_EX,
+                            kernel: true,
+                            kernel_cb_ex: Some((
+                                count_kcb as *const () as usize as u64,
+                                (&delivered as *const core::sync::atomic::AtomicU32) as usize
+                                    as u64,
+                            )),
+                            params: &mut p,
+                        },
+                        &lookup_source,
+                    )
+                    .0,
+                0
+            );
+        }
+
+        let _ = take_events_later_calls();
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                assert_eq!(
+                    notify_error_notifier_listeners(g, gpu, &node.classes.events, client, ctxdma),
+                    0
+                );
+                assert_eq!(take_events_later_calls(), 1);
+                assert!(has_deferred_kcbs(gpu));
+                loop {
+                    g.ev.dispatch_kernel_cbs();
+                    if flush_deferred_kcbs(g, gpu) && !g.ev.has_pending_kcb() {
+                        break;
+                    }
+                }
+                assert!(!has_deferred_kcbs(gpu));
+                assert_eq!(
+                    delivered.load(core::sync::atomic::Ordering::Relaxed),
+                    total
+                );
             });
         });
     }

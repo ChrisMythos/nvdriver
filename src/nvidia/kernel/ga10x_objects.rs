@@ -2583,7 +2583,7 @@ fn set_error_notifier_with(
     object: u32,
     each_in_tsg: bool,
     mut write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
-    mut on_write: impl FnMut(&Ga10xGpu, u32),
+    mut on_write: impl FnMut(&Ga10xGpu, u32) -> u32,
 ) -> u32 {
     let Some(c) = g.objs.live_chan(client, object) else {
         return ST_OBJECT_NOT_FOUND;
@@ -2622,7 +2622,10 @@ fn set_error_notifier_with(
                 return st;
             }
             if member.err_ctxdma != 0 {
-                on_write(g, member.err_ctxdma);
+                let notify_st = on_write(g, member.err_ctxdma);
+                if notify_st != 0 {
+                    return notify_st;
+                }
             }
             prev_seq = seq;
         }
@@ -2630,7 +2633,7 @@ fn set_error_notifier_with(
     } else {
         let st = write_slot(g, &g.objs.chan[c], &rec);
         if st == 0 && ch_err_ctxdma != 0 {
-            on_write(g, ch_err_ctxdma);
+            return on_write(g, ch_err_ctxdma);
         }
         st
     }
@@ -2647,7 +2650,7 @@ pub(crate) fn set_error_notifier(
     client: u32,
     object: u32,
     each_in_tsg: bool,
-    on_write: impl FnMut(&Ga10xGpu, u32),
+    on_write: impl FnMut(&Ga10xGpu, u32) -> u32,
 ) -> u32 {
     set_error_notifier_with(
         g,
@@ -3266,7 +3269,10 @@ mod tests {
                     0xc36f_0001,
                     true,
                     |_, _, _| 0,
-                    |_, ctxdma| notified.push(ctxdma),
+                    |_, ctxdma| {
+                        notified.push(ctxdma);
+                        0
+                    },
                 );
                 assert_eq!(st, 0);
                 assert_eq!(notified, std::vec![0x2001, 0x2002]);
@@ -3279,7 +3285,10 @@ mod tests {
                     0xc36f_0001,
                     false,
                     |_, _, _| ST_OBJECT_NOT_FOUND,
-                    |_, ctxdma| single_fail.push(ctxdma),
+                    |_, ctxdma| {
+                        single_fail.push(ctxdma);
+                        0
+                    },
                 );
                 assert_eq!(st, ST_OBJECT_NOT_FOUND);
                 assert!(single_fail.is_empty());
@@ -3299,7 +3308,10 @@ mod tests {
                             0
                         }
                     },
-                    |_, ctxdma| partial.push(ctxdma),
+                    |_, ctxdma| {
+                        partial.push(ctxdma);
+                        0
+                    },
                 );
                 assert_eq!(st, ST_OBJECT_NOT_FOUND);
                 assert_eq!(partial, std::vec![0x2001]);
