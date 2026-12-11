@@ -52,6 +52,7 @@ pub mod display_maps;
 pub mod display_model;
 pub mod display_outputs;
 pub mod dp_aux;
+pub mod dp_dsc;
 pub mod drm_peermem;
 pub mod ecc_poison;
 pub mod edp_power;

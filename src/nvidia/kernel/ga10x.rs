@@ -711,13 +711,15 @@ impl Ga10xGpu {
         fw::copy(&mut b[h..], params);
         let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        rm_control_reply(res, &b[..n.min(b.len())], params, header)
+        rm_control_reply(res, &b[..n.min(b.len())], cmd, params, header)
     }
 
     /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns `(rm_status, copied_back)` where
     /// `copied_back` is `true` only when `rm_status == 0`, `params` is non-empty, and the GSP reply
-    /// carried at least `h + params.len()` bytes (so `params` contains firmware output rather than
-    /// the unchanged request buffer).
+    /// carried at least `h + params.len()` bytes. Note that `copied_back` indicates a full
+    /// successful reply and does not track every mutation of `params`: complete AUX replies
+    /// (`NV0073_CTRL_CMD_DP_AUXCH_CTRL` `0x0073_1341` on `NV_ERR_BUSY_RETRY` / `NV_ERR_TIMEOUT_RETRY`)
+    /// also copy their retry parameters into `params` while returning `(rm_status, false)`.
     #[inline(never)]
     pub fn rm_control_with_copyback(
         &mut self,
@@ -766,8 +768,11 @@ impl Ga10xGpu {
             .map(|(status, _)| status)
     }
 
-    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): the RM status; the parameters come back only on success (on
-    /// an error the caller keeps its own answer).
+    /// `GSP_RM_CONTROL` (`rpc_gsp_rm_control_v03_00`): returns the RM status. Parameters are copied
+    /// back on success (`rm_status == 0` with a full payload), and complete AUX retry replies
+    /// (`NV0073_CTRL_CMD_DP_AUXCH_CTRL` `0x0073_1341` on `NV_ERR_BUSY_RETRY` / `NV_ERR_TIMEOUT_RETRY`)
+    /// also update `params` on error with `retryTimeMs` / `replyType`; other errors leave `params`
+    /// unchanged.
     #[inline(never)]
     pub fn rm_control(
         &mut self,
@@ -2842,6 +2847,7 @@ fn rm_control_status(res: u32, reply: &[u8]) -> Option<u32> {
 fn rm_control_reply(
     res: u32,
     reply: &[u8],
+    cmd: u32,
     params: &mut [u8],
     header: ControlHeader,
 ) -> Result<(u32, bool), (i32, bool)> {
@@ -2856,8 +2862,9 @@ fn rm_control_reply(
         return Err((ga10x_gsp::ETIMEDOUT, true));
     }
     let len = params.len();
-    let copied_back = status == 0 && len != 0 && reply.len() >= RM_CONTROL_HEADER_BYTES + len;
-    if copied_back {
+    let has_full_payload = len != 0 && reply.len() >= RM_CONTROL_HEADER_BYTES + len;
+    let copied_back = status == 0 && has_full_payload;
+    if copied_back || (has_full_payload && fw::control_copies_params_on_error(cmd, status)) {
         fw::copy(params, &reply[RM_CONTROL_HEADER_BYTES..][..len]);
     }
     Ok((status, copied_back))
@@ -2916,7 +2923,7 @@ mod tests {
         let mut reply = [0; RM_CONTROL_HEADER_BYTES - 1];
         fw::wr32(&mut reply, 8, 0x2080_0a48).unwrap();
         let mut params = [0; 8];
-        assert_eq!(rm_control_reply(0, &reply, &mut params, ControlHeader::Optional), Ok((0x40, false)));
+        assert_eq!(rm_control_reply(0, &reply, 0x2080_0a48, &mut params, ControlHeader::Optional), Ok((0x40, false)));
         assert_eq!(params, [0; 8]);
     }
 
@@ -2931,7 +2938,7 @@ mod tests {
             fw::wr32(&mut reply, 16, len as u32).unwrap();
             let mut params = [0xa5; 0x20];
             let mut control = |status, bytes| {
-                rm_control_reply(status, &reply[..bytes], &mut params[..len], ControlHeader::PageDirectory)
+                rm_control_reply(status, &reply[..bytes], cmd, &mut params[..len], ControlHeader::PageDirectory)
                     .map(|(st, _)| st)
             };
             for bytes in 0..RM_CONTROL_HEADER_BYTES {
@@ -2954,11 +2961,11 @@ mod tests {
         let timeout = nv_rs_core::rmapi::status::TIMEOUT.0;
         fw::wr32(&mut reply, 12, timeout).unwrap();
         for (transport_status, reply) in [(timeout, &[][..]), (0, &reply[..])] {
-            let staged = rm_control_reply(transport_status, reply, &mut params, ControlHeader::PageDirectory)
+            let staged = rm_control_reply(transport_status, reply, 0x0080_1813, &mut params, ControlHeader::PageDirectory)
                 .map(|(st, _)| st);
             assert_eq!(PageDirectoryUpdate::from_gsp(staged), PageDirectoryUpdate::Unconfirmed);
             assert_eq!(
-                rm_control_reply(transport_status, reply, &mut params, ControlHeader::Optional),
+                rm_control_reply(transport_status, reply, 0x0080_1813, &mut params, ControlHeader::Optional),
                 Ok((timeout, false))
             );
         }
