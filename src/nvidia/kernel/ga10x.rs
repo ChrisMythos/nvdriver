@@ -249,6 +249,7 @@ pub(crate) const GR_ENGINE_IDS: usize = 0x1a;
 pub(crate) struct DispInstBind {
     pub used: bool,
     pub client: u32,
+    pub device: u32,
     pub ctxdma: u32,
     pub chn_num: u32,
     pub hash_slot: u16,
