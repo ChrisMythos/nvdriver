@@ -6369,19 +6369,38 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	do_modeset = needs_modeset && commit->mode.hdisplay > 0 && commit->mode.vdisplay > 0;
 	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
 			 (hs->hw_cursor_w != commit->cursor_w);
-	will_flip = dev->win_ready[head] && dev->win_pb[head].cpu_va &&
-		    (commit->primary_mem || commit->primary_dma_addr != 0) &&
-		    commit->fb_width > 0 && commit->fb_height > 0;
+	will_flip = false;
+	if (commit->fb_width > 0 || commit->fb_height > 0) {
+		/* Physical display hardware cannot submit an active primary update without
+		 * a ready window channel and valid scanout backing; reject instead of
+		 * silently succeeding while the Window stays on the old framebuffer. */
+		if (commit->fb_width == 0 || commit->fb_height == 0 ||
+		    !dev->win_ready[head] || !dev->win_pb[head].cpu_va ||
+		    (!commit->primary_mem && commit->primary_dma_addr == 0))
+			return -EINVAL;
+		will_flip = true;
+	}
 	if (will_flip) {
 		bool is_vid = commit->primary_mem ? (commit->primary_mem->is_vidmem != 0) : false;
 		u64 addr = is_vid ? (commit->primary_mem->vram_offset + commit->fb_offset)
 				  : (commit->primary_dma_addr + commit->fb_offset);
 
-		if (dev->caps.window_channel_class >= 0xc97eU && addr == 0ULL)
+		/* NVDISP_WIN_SET_PLANAR_STRG0 encodes (fb_pitch >> 6) & 0x1fffU. */
+		if (commit->fb_pitch == 0U || (commit->fb_pitch & 63U) != 0U ||
+		    (commit->fb_pitch >> 6) > 0x1fffU)
 			return -EINVAL;
-		if (dev->caps.window_channel_class < 0xc97eU &&
-		    (!commit->primary_mem || commit->primary_mem->rm_ctxdma_handle == 0))
-			return -EINVAL;
+		if (dev->caps.window_channel_class >= 0xc97eU) {
+			if (!is_vid && commit->primary_dma_addr == 0ULL)
+				return -EINVAL;
+			if (addr == 0ULL || (addr & 0xfULL) != 0ULL)
+				return -EINVAL;
+		} else {
+			if (!commit->primary_mem || commit->primary_mem->rm_ctxdma_handle == 0)
+				return -EINVAL;
+			/* NVDISP_WIN_SET_OFFSET_ISO0 encodes fb_offset in 256-byte units. */
+			if ((commit->fb_offset & 255U) != 0U)
+				return -EINVAL;
+		}
 	} else if (hs->hw_active && !hs->hw_win_blanked && commit->fb_width == 0 &&
 		   dev->win_ready[head] && dev->win_pb[head].cpu_va) {
 		if (!kms_hw_blank_window_sync(dev, head, win_ctrl, false))

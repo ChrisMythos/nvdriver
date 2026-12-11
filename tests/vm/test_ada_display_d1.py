@@ -1354,7 +1354,9 @@ int run_tests(void) {{
         ro_end = drm_init_fn.index("nv_rs_fence_wq =", ro_start)
         drm_ro_snippet = drm_init_fn[ro_start:ro_end]
         put_ret_fn = extract_function(drm, "static void nv_rs_put_retiring_fbs(")
+        has_pin_fn = extract_function(drm, "static bool nv_rs_crtc_has_pinned_fbs(")
         has_ret_fn = extract_function(drm, "static bool nv_rs_crtc_has_retiring_fbs(")
+        crtc_chk_fn = extract_function(drm, "static int nv_rs_crtc_atomic_check(")
         drain_ret_fn = extract_function(drm, "static void nv_rs_crtc_drain_retiring_fbs_locked(")
         try_ret_fn = extract_function(drm, "static int nv_rs_crtc_try_retire_latched(")
         ret_flush_fn = extract_function(drm, "static void nv_rs_crtc_retire_on_flush(")
@@ -1519,7 +1521,15 @@ struct drm_crtc {{ struct drm_device *dev; struct drm_plane *primary; struct drm
 struct drm_plane {{ struct drm_plane_state *state; }};
 struct drm_plane_state {{ struct drm_framebuffer *fb; bool visible; int crtc_x, crtc_y; u32 crtc_w, crtc_h; }};
 struct drm_display_mode {{ u32 clock, hdisplay, hsync_start, hsync_end, htotal, vdisplay, vsync_start, vsync_end, vtotal, flags; }};
-struct drm_crtc_state {{ bool active, async_flip; struct drm_display_mode adjusted_mode; void *event; }};
+struct drm_crtc_state {{ bool enable, active, async_flip; struct drm_display_mode adjusted_mode; void *event; }};
+struct nv_rs_retiring_fb;
+struct nv_rs_crtc_state {{
+    struct drm_crtc_state base;
+    struct nv_rs_retiring_fb *retire_node_p;
+    struct nv_rs_retiring_fb *retire_node_c;
+}};
+#define to_nv_crtc_state(s) container_of((s), struct nv_rs_crtc_state, base)
+#define drm_atomic_crtc_needs_modeset(s) ((void)(s), false)
 struct nv_rs_kms_memory {{ int no_scanout; }};
 struct scatterlist {{ u64 dma; }};
 struct sg_table {{ u32 nents; struct scatterlist *sgl; }};
@@ -1624,7 +1634,9 @@ static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *d, bool m
     if (tracked_td_lock && *tracked_td_lock > 0) put_while_td_locked++;
     retry_schedule_calls++;
 }}
+{crtc_chk_fn}
 {put_ret_fn}
+{has_pin_fn}
 {has_ret_fn}
 {drain_ret_fn}
 {try_ret_fn}
@@ -1641,7 +1653,13 @@ int run_pin_test(void) {{
     struct drm_format_info fmt = {{ .format = 0x34325258U }};
     struct drm_plane primary_plane = {{ 0 }};
     struct drm_plane_state ps = {{ 0 }};
-    struct drm_crtc_state cs = {{ .active = true }};
+    struct nv_rs_crtc_state cs = {{
+        .base = {{
+            .enable = true,
+            .active = true,
+            .adjusted_mode = {{ .clock = 148500, .hdisplay = 1920, .vdisplay = 1080 }},
+        }},
+    }};
     nv_rs_drm_atomic_state_t atomic_state = 0;
     struct drm_framebuffer fb_p = {{ .refs = 1 }}, fb_c = {{ .refs = 1 }};
     struct nv_rs_kms_memory mem_a = {{ 0 }}, mem_b = {{ 0 }}, mem_c = {{ 0 }};
@@ -1704,34 +1722,36 @@ int run_pin_test(void) {{
     INIT_LIST_HEAD(&dev2.crtcs[0].retiring_fbs);
     tracked_td_lock = &dev2.teardown_retained_lock;
     enforce_quiesce_before_zero = false;
-    mock_new_crtc_state = &cs;
+    mock_new_crtc_state = &cs.base;
     commit_calls = 0;
     last_commit_primary_mem = NULL;
     last_commit_rc = 0;
     commit_rc = 0;
     ps.fb = &fb_a.base;
+    if (nv_rs_crtc_atomic_check(&dev2.crtcs[0].base, &atomic_state) != 0) return 19;
     nv_rs_crtc_atomic_flush(&dev2.crtcs[0].base, &atomic_state);
     if (commit_calls != 1 || last_commit_primary_mem != &mem_a || last_commit_rc != 0)
         return 15;
     drm_framebuffer_put(&fb_a.base); /* userspace dropped A */
     if (fb_a.base.refs != 1 || dev2.crtcs[0].pinned_primary_fb != &fb_a.base) return 7;
-    /* Pre-commit OOM allocating retirement tracking MUST skip commit_head so B is never
-     * submitted to hardware without retirement nodes ready, and A remains pinned. */
+    /* Fallible atomic_check MUST reject commit with -ENOMEM when retirement node
+     * reservation fails, before DRM swaps state or calls atomic_flush. */
     fail_kzalloc_after = 1;
-    commit_rc = 0;
-    ps.fb = &fb_b.base;
-    nv_rs_crtc_atomic_flush(&dev2.crtcs[0].base, &atomic_state);
+    if (nv_rs_crtc_atomic_check(&dev2.crtcs[0].base, &atomic_state) != -ENOMEM) return 18;
     fail_kzalloc_after = -1;
+    kfree(cs.retire_node_p); cs.retire_node_p = NULL;
+    kfree(cs.retire_node_c); cs.retire_node_c = NULL;
     if (commit_calls != 1 || last_commit_primary_mem != &mem_a ||
         fb_a.base.refs != 1 || fb_b.base.refs != 1 ||
         dev2.crtcs[0].pinned_primary_fb != &fb_a.base ||
         !list_empty(&dev2.crtcs[0].retiring_fbs))
-        return 18;
+        return 20;
     /* Submit B via production nv_rs_crtc_atomic_flush() with commit_head failing (-EBUSY):
      * verify B actually reached commit_head (all 3 -EBUSY retry attempts) and returned -EBUSY,
      * and that A remains pinned while B acquires no scanout pin. */
     commit_rc = -EBUSY;
     ps.fb = &fb_b.base;
+    if (nv_rs_crtc_atomic_check(&dev2.crtcs[0].base, &atomic_state) != 0) return 21;
     nv_rs_crtc_atomic_flush(&dev2.crtcs[0].base, &atomic_state);
     if (commit_calls != 4 || last_commit_primary_mem != &mem_b || last_commit_rc != -EBUSY)
         return 16;
@@ -1742,6 +1762,7 @@ int run_pin_test(void) {{
     /* C succeeds in atomic_flush: A moves to retiring_fbs WITHOUT dropping A */
     commit_rc = 0;
     ps.fb = &fb_c2.base;
+    if (nv_rs_crtc_atomic_check(&dev2.crtcs[0].base, &atomic_state) != 0) return 22;
     nv_rs_crtc_atomic_flush(&dev2.crtcs[0].base, &atomic_state);
     if (commit_calls != 5 || last_commit_primary_mem != &mem_c || last_commit_rc != 0)
         return 17;
@@ -1763,10 +1784,22 @@ int run_pin_test(void) {{
     nv_rs_put_retiring_fbs(&latched_put);
     if (fb_a.base.refs != 0 || !list_empty(&dev2.crtcs[0].retiring_fbs))
         return 12;
-    /* Clear C pin via disable */
-    commit_rc = 0;
-    if (nv_rs_crtc_try_hw_disable(&dev2, &dev2.crtcs[0]) != 0 || fb_c2.base.refs != 1)
-        return 13;
+    /* Unconfirmed shutdown (disable_pending == false, pinned_primary_fb == C):
+     * teardown MUST route through hw disable / quiesce and keep C pinned while both fail! */
+    drm_framebuffer_put(&fb_c2.base); /* userspace dropped C -> only scanout pin remains */
+    if (fb_c2.base.refs != 1 || dev2.crtcs[0].disable_pending)
+        return 23;
+    commit_rc = -EBUSY;
+    quiesce_rc = -EBUSY;
+    nv_rs_drm_teardown_retained(&dev2);
+    if (fb_c2.base.refs != 1 || !dev2.crtcs[0].disable_pending ||
+        dev2.crtcs[0].pinned_primary_fb != &fb_c2.base)
+        return 24;
+    quiesce_rc = 0;
+    nv_rs_drm_teardown_retained(&dev2);
+    if (fb_c2.base.refs != 0 || dev2.crtcs[0].disable_pending ||
+        dev2.crtcs[0].pinned_primary_fb != NULL)
+        return 25;
     return 0;
 }}
 """

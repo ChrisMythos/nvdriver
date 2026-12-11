@@ -215,7 +215,7 @@ struct nv_rs_kms_drm_callbacks {
 	void (*vblank)(u32 gpu_id, u32 head);
 };
 
-#define NV_RS_KMS_OPS_ABI_VERSION 2U
+#define NV_RS_KMS_OPS_ABI_VERSION 3U
 
 struct nv_rs_kms_ops {
 	u32 (*enumerate_gpus)(u32 *gpu_ids, u32 max_gpus);

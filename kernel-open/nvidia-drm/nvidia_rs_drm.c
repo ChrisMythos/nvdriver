@@ -489,7 +489,9 @@ struct nv_rs_gem_object {
 	struct list_head fence_signal_list;
 	struct mutex fence_signal_mutex;
 	atomic_t fence_signal_err;
-	/* Protected by nv_rs_active_fences_lock: rejects late fence creation on close. */
+	/* Protected by nv_rs_active_fences_lock: driver-owned live GEM handle count
+	 * (maintained by .open/.close) and closing flag rejecting late fences. */
+	u32 fence_ctx_handles;
 	bool fence_ctx_closing;
 };
 
@@ -940,30 +942,57 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 
 static bool nv_rs_cancel_active_fences(struct nv_rs_gem_object *match_ctx);
 
+static int nv_rs_gem_open_object(struct drm_gem_object *obj,
+				 struct drm_file *file_priv)
+{
+	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
+
+	(void)file_priv;
+	if (nv_gem->kind == NV_RS_GEM_FENCE_CTX ||
+	    nv_gem->kind == NV_RS_GEM_PRIME_FENCE_CTX) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&nv_rs_active_fences_lock, flags);
+		if (nv_gem->fence_ctx_closing) {
+			spin_unlock_irqrestore(&nv_rs_active_fences_lock, flags);
+			return -ENODEV;
+		}
+		nv_gem->fence_ctx_handles++;
+		spin_unlock_irqrestore(&nv_rs_active_fences_lock, flags);
+	}
+	return 0;
+}
+
 static void nv_rs_gem_close_object(struct drm_gem_object *obj,
 				   struct drm_file *file_priv)
 {
 	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
 
 	(void)file_priv;
-	if ((nv_gem->kind == NV_RS_GEM_FENCE_CTX ||
-	     nv_gem->kind == NV_RS_GEM_PRIME_FENCE_CTX) &&
-	    READ_ONCE(obj->handle_count) <= 1U) {
+	if (nv_gem->kind == NV_RS_GEM_FENCE_CTX ||
+	    nv_gem->kind == NV_RS_GEM_PRIME_FENCE_CTX) {
 		unsigned long flags;
+		bool last_handle = false;
 
-		/* Match stock __nv_drm_semsurf_fence_ctx_destroy(): mark the context
-		 * closing under nv_rs_active_fences_lock before canceling active fences
-		 * so concurrent fence creation cannot publish an uncanceled fence. */
+		/* Track live handles under nv_rs_active_fences_lock rather than sampling
+		 * obj->handle_count (which DRM decrements after .close()), so concurrent
+		 * close of the last two handles serializes cleanly to one final transition. */
 		spin_lock_irqsave(&nv_rs_active_fences_lock, flags);
-		nv_gem->fence_ctx_closing = true;
+		if (nv_gem->fence_ctx_handles > 0U)
+			nv_gem->fence_ctx_handles--;
+		if (nv_gem->fence_ctx_handles == 0U) {
+			nv_gem->fence_ctx_closing = true;
+			last_handle = true;
+		}
 		spin_unlock_irqrestore(&nv_rs_active_fences_lock, flags);
-		if (nv_rs_cancel_active_fences(nv_gem) && nv_rs_fence_wq)
+		if (last_handle && nv_rs_cancel_active_fences(nv_gem) && nv_rs_fence_wq)
 			flush_workqueue(nv_rs_fence_wq);
 	}
 }
 
 static const struct drm_gem_object_funcs nv_rs_gem_object_funcs = {
 	.free         = nv_rs_gem_free_object,
+	.open         = nv_rs_gem_open_object,
 	.close        = nv_rs_gem_close_object,
 	.export       = drm_gem_prime_export,
 	.get_sg_table = nv_rs_gem_get_sg_table,
@@ -3065,16 +3094,95 @@ typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 #endif
 #endif
 
+static int nv_rs_plane_validate_scanout_backing(struct nv_rs_drm_device *nv_dev,
+						struct drm_plane *plane,
+						struct drm_framebuffer *fb)
+{
+	struct nv_rs_drm_fb *nv_fb = to_nv_fb(fb);
+	struct nv_rs_kms_memory *kms_mem = NULL;
+	u64 dma_addr = 0ULL;
+
+	if (nv_fb->has_unscannable_import)
+		return -EINVAL;
+	if (!nv_dev || !nv_dev->caps.display_present ||
+	    nv_dev->caps.window_channel_class == 0U)
+		return 0;
+
+	if (nv_fb->prime_kms_mem && !nv_fb->prime_kms_mem->no_scanout)
+		kms_mem = nv_fb->prime_kms_mem;
+	if (nv_fb->nv_gem) {
+		if (nv_fb->nv_gem->kind == NV_RS_GEM_USERMEMORY)
+			return -EINVAL;
+		if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
+		    nv_fb->nv_gem->import_sgt &&
+		    nv_fb->nv_gem->import_sgt->nents == 1 &&
+		    nv_fb->nv_gem->import_sgt->sgl)
+			dma_addr = sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
+		else if (!kms_mem && nv_fb->nv_gem->kms_mem &&
+			 !nv_fb->nv_gem->kms_mem->no_scanout)
+			kms_mem = nv_fb->nv_gem->kms_mem;
+	}
+
+	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
+		if (!kms_mem && dma_addr == 0ULL)
+			return -EINVAL;
+		/* NVDISP_WIN_SET_PLANAR_STRG0 encodes (pitch >> 6) & 0x1fffU. */
+		if (fb->pitches[0] == 0U || (fb->pitches[0] & 63U) != 0U ||
+		    (fb->pitches[0] >> 6) > 0x1fffU)
+			return -EINVAL;
+		if (nv_dev->caps.window_channel_class < 0xc97eU) {
+			if (!kms_mem || kms_mem->rm_ctxdma_handle == 0U)
+				return -EINVAL;
+			/* NVDISP_WIN_SET_OFFSET_ISO0 encodes offset in 256-byte units. */
+			if ((fb->offsets[0] & 255U) != 0U)
+				return -EINVAL;
+		} else {
+			bool is_vid = kms_mem && kms_mem->is_vidmem != 0;
+			u64 addr = is_vid ? (kms_mem->vram_offset + fb->offsets[0])
+					  : (dma_addr + fb->offsets[0]);
+
+			if (!is_vid && dma_addr == 0ULL)
+				return -EINVAL;
+			if (addr == 0ULL || (addr & 0xfULL) != 0ULL)
+				return -EINVAL;
+		}
+	} else if (plane->type == DRM_PLANE_TYPE_CURSOR) {
+		/* Hardware cursor path programs SET_OFF_CURSOR{0,1}=0 and
+		 * SET_STORAGE_CURSOR=0 (linear tightly-packed square 32/64/128/256). */
+		if (fb->offsets[0] != 0U)
+			return -EINVAL;
+		if (nv_fb->has_modifier && fb->modifier != DRM_FORMAT_MOD_LINEAR)
+			return -EINVAL;
+		if (fb->width != fb->height ||
+		    (fb->width != 32U && fb->width != 64U &&
+		     fb->width != 128U && fb->width != 256U) ||
+		    fb->pitches[0] != fb->width * 4U)
+			return -EINVAL;
+		if (!kms_mem)
+			return -EINVAL;
+		if (nv_dev->caps.core_channel_class < 0xc97dU) {
+			if (kms_mem->rm_ctxdma_handle == 0U)
+				return -EINVAL;
+		} else if (!kms_mem->is_vidmem || kms_mem->vram_offset == 0ULL) {
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
 static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 				    nv_rs_drm_atomic_state_t *state)
 {
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
 	struct drm_crtc_state *crtc_state;
+	int ret;
 
 	if (!new_state->crtc || !new_state->fb)
 		return 0;
-	if (to_nv_fb(new_state->fb)->has_unscannable_import)
-		return -EINVAL;
+	ret = nv_rs_plane_validate_scanout_backing(nv_dev, plane, new_state->fb);
+	if (ret)
+		return ret;
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
 		return -EINVAL;
@@ -3130,6 +3238,64 @@ static const struct drm_plane_funcs nv_rs_plane_funcs = {
 };
 
 /* ---- CRTCs ---- */
+
+struct nv_rs_crtc_state {
+	struct drm_crtc_state base;
+	/* Pre-allocated in nv_rs_crtc_atomic_check() before DRM swaps atomic state
+	 * so nv_rs_crtc_atomic_flush() never fails allocation after accepting a flip. */
+	struct nv_rs_retiring_fb *retire_node_p;
+	struct nv_rs_retiring_fb *retire_node_c;
+};
+
+#define to_nv_crtc_state(s) container_of((s), struct nv_rs_crtc_state, base)
+
+static void nv_rs_crtc_reset(struct drm_crtc *crtc)
+{
+	struct nv_rs_crtc_state *nv_state;
+
+	if (crtc->state) {
+		struct nv_rs_crtc_state *old = to_nv_crtc_state(crtc->state);
+
+		kfree(old->retire_node_p);
+		kfree(old->retire_node_c);
+		__drm_atomic_helper_crtc_destroy_state(crtc->state);
+		kfree(old);
+		crtc->state = NULL;
+	}
+	nv_state = kzalloc(sizeof(*nv_state), GFP_KERNEL);
+	if (nv_state)
+		__drm_atomic_helper_crtc_reset(crtc, &nv_state->base);
+}
+
+static struct drm_crtc_state *nv_rs_crtc_duplicate_state(struct drm_crtc *crtc)
+{
+	struct nv_rs_crtc_state *nv_state;
+
+	if (!crtc->state)
+		return NULL;
+	nv_state = kzalloc(sizeof(*nv_state), GFP_KERNEL);
+	if (!nv_state)
+		return NULL;
+	__drm_atomic_helper_crtc_duplicate_state(crtc, &nv_state->base);
+	nv_state->retire_node_p = NULL;
+	nv_state->retire_node_c = NULL;
+	return &nv_state->base;
+}
+
+static void nv_rs_crtc_destroy_state(struct drm_crtc *crtc,
+				     struct drm_crtc_state *state)
+{
+	struct nv_rs_crtc_state *nv_state;
+
+	(void)crtc;
+	if (!state)
+		return;
+	nv_state = to_nv_crtc_state(state);
+	kfree(nv_state->retire_node_p);
+	kfree(nv_state->retire_node_c);
+	__drm_atomic_helper_crtc_destroy_state(state);
+	kfree(nv_state);
+}
 
 static int nv_rs_crtc_enable_vblank(struct drm_crtc *crtc)
 {
@@ -3248,6 +3414,22 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 					return -EINVAL;
 			}
 		}
+		if (!readonly_probe) {
+			struct nv_rs_crtc_state *nv_state = to_nv_crtc_state(crtc_state);
+
+			if (!nv_state->retire_node_p) {
+				nv_state->retire_node_p = kzalloc(sizeof(*nv_state->retire_node_p),
+								  GFP_KERNEL);
+				if (!nv_state->retire_node_p)
+					return -ENOMEM;
+			}
+			if (!nv_state->retire_node_c) {
+				nv_state->retire_node_c = kzalloc(sizeof(*nv_state->retire_node_c),
+								  GFP_KERNEL);
+				if (!nv_state->retire_node_c)
+					return -ENOMEM;
+			}
+		}
 	}
 	return 0;
 }
@@ -3269,6 +3451,16 @@ static void nv_rs_put_retiring_fbs(struct list_head *list)
 			drm_framebuffer_put(rfb->fb);
 		kfree(rfb);
 	}
+}
+
+static bool nv_rs_crtc_has_pinned_fbs(struct nv_rs_drm_crtc *nv_crtc)
+{
+	bool has;
+
+	mutex_lock(&nv_crtc->scanout_pin_lock);
+	has = nv_crtc->pinned_primary_fb != NULL || nv_crtc->pinned_cursor_fb != NULL;
+	mutex_unlock(&nv_crtc->scanout_pin_lock);
+	return has;
 }
 
 static bool nv_rs_crtc_has_retiring_fbs(struct nv_rs_drm_crtc *nv_crtc)
@@ -3335,11 +3527,13 @@ static void nv_rs_crtc_retire_on_flush(struct nv_rs_drm_crtc *nv_crtc,
 		if (primary_fb)
 			drm_framebuffer_get(primary_fb);
 		if (nv_crtc->pinned_primary_fb) {
-			INIT_LIST_HEAD(&node_p->link);
-			node_p->fb = nv_crtc->pinned_primary_fb;
-			node_p->seq = ++nv_crtc->retire_seq;
-			list_add_tail(&node_p->link, &nv_crtc->retiring_fbs);
-			node_p = NULL;
+			if (node_p) {
+				INIT_LIST_HEAD(&node_p->link);
+				node_p->fb = nv_crtc->pinned_primary_fb;
+				node_p->seq = ++nv_crtc->retire_seq;
+				list_add_tail(&node_p->link, &nv_crtc->retiring_fbs);
+				node_p = NULL;
+			}
 		}
 		nv_crtc->pinned_primary_fb = primary_fb;
 	}
@@ -3347,11 +3541,13 @@ static void nv_rs_crtc_retire_on_flush(struct nv_rs_drm_crtc *nv_crtc,
 		if (cursor_fb)
 			drm_framebuffer_get(cursor_fb);
 		if (nv_crtc->pinned_cursor_fb) {
-			INIT_LIST_HEAD(&node_c->link);
-			node_c->fb = nv_crtc->pinned_cursor_fb;
-			node_c->seq = ++nv_crtc->retire_seq;
-			list_add_tail(&node_c->link, &nv_crtc->retiring_fbs);
-			node_c = NULL;
+			if (node_c) {
+				INIT_LIST_HEAD(&node_c->link);
+				node_c->fb = nv_crtc->pinned_cursor_fb;
+				node_c->seq = ++nv_crtc->retire_seq;
+				list_add_tail(&node_c->link, &nv_crtc->retiring_fbs);
+				node_c = NULL;
+			}
 		}
 		nv_crtc->pinned_cursor_fb = cursor_fb;
 	}
@@ -3550,37 +3746,33 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 		}
 		{
-			struct nv_rs_retiring_fb *node_p = kzalloc(sizeof(*node_p), GFP_KERNEL);
-			struct nv_rs_retiring_fb *node_c = kzalloc(sizeof(*node_c), GFP_KERNEL);
+			struct nv_rs_crtc_state *nv_state = to_nv_crtc_state(crtc_state);
+			struct nv_rs_retiring_fb *node_p = nv_state->retire_node_p;
+			struct nv_rs_retiring_fb *node_c = nv_state->retire_node_c;
 			int rc = 0, tries;
 
-			if (!node_p || !node_c) {
+			nv_state->retire_node_p = NULL;
+			nv_state->retire_node_c = NULL;
+			for (tries = 0; tries < 3; tries++) {
+				rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+				if (rc != -EBUSY)
+					break;
+				usleep_range(1000, 2000);
+			}
+			if (rc == 0) {
+				struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+
+				WRITE_ONCE(nv_crtc->disable_pending, false);
+				nv_rs_crtc_retire_on_flush(
+					nv_crtc,
+					(ps && ps->fb) ? ps->fb : NULL,
+					(cs && cs->fb && cs->visible) ? cs->fb : NULL,
+					node_p, node_c);
+			} else {
 				kfree(node_p);
 				kfree(node_c);
-				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit skipped (OOM allocating retirement tracking)\n",
-						    commit.head);
-			} else {
-				for (tries = 0; tries < 3; tries++) {
-					rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
-					if (rc != -EBUSY)
-						break;
-					usleep_range(1000, 2000);
-				}
-				if (rc == 0) {
-					struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
-
-					WRITE_ONCE(nv_crtc->disable_pending, false);
-					nv_rs_crtc_retire_on_flush(
-						nv_crtc,
-						(ps && ps->fb) ? ps->fb : NULL,
-						(cs && cs->fb && cs->visible) ? cs->fb : NULL,
-						node_p, node_c);
-				} else {
-					kfree(node_p);
-					kfree(node_c);
-					pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
-							    commit.head, rc);
-				}
+				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
+						    commit.head, rc);
 			}
 		}
 	}
@@ -3626,9 +3818,9 @@ static const struct drm_crtc_funcs nv_rs_crtc_funcs = {
 	.set_config             = drm_atomic_helper_set_config,
 	.page_flip              = drm_atomic_helper_page_flip,
 	.destroy                = drm_crtc_cleanup,
-	.reset                  = drm_atomic_helper_crtc_reset,
-	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
-	.atomic_destroy_state   = drm_atomic_helper_crtc_destroy_state,
+	.reset                  = nv_rs_crtc_reset,
+	.atomic_duplicate_state = nv_rs_crtc_duplicate_state,
+	.atomic_destroy_state   = nv_rs_crtc_destroy_state,
 	.enable_vblank          = nv_rs_crtc_enable_vblank,
 	.disable_vblank         = nv_rs_crtc_disable_vblank,
 };
@@ -4042,7 +4234,9 @@ static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *nv_dev)
 		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
 		struct drm_framebuffer *old_p = NULL, *old_c = NULL;
 
-		if (nv_crtc->disable_pending && !readonly_probe && nv_dev->kms_dev) {
+		if ((READ_ONCE(nv_crtc->disable_pending) ||
+		     nv_rs_crtc_has_pinned_fbs(nv_crtc)) &&
+		    !readonly_probe && nv_dev->kms_dev) {
 			if (nv_rs_crtc_try_hw_disable_collect(nv_dev, nv_crtc,
 							      &old_p, &old_c,
 							      &retired_to_put) != 0)
@@ -4099,6 +4293,7 @@ static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *nv_dev)
 
 	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
 		if (READ_ONCE(nv_dev->crtcs[i].disable_pending) ||
+		    nv_rs_crtc_has_pinned_fbs(&nv_dev->crtcs[i]) ||
 		    nv_rs_crtc_has_retiring_fbs(&nv_dev->crtcs[i]))
 			still_retained = true;
 	}
