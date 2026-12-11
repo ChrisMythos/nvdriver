@@ -2999,12 +2999,13 @@ impl Backend for KernelUvmBackend {
             return Ok(());
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            if !tree.unmap_range(base, length) {
+            let unmapped = tree.unmap_range(base, length);
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            if !unmapped {
                 return Err(Unavailable(
                     "failed to split huge PTE during managed_unmap_gpu",
                 ));
             }
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
         }
         Ok(())
     }
