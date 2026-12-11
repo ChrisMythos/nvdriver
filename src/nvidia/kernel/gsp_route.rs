@@ -2107,7 +2107,7 @@ pub(crate) fn pre(
         // stock `CONVERT_TO_V2` (`rmapi_deprecated_control.c:568@580, :553@620`) to a single
         // `BIOS_GET_INFO_V2` (`0x2080_0810`: count, 15 inline `{ index, data }`, 124 bytes).
         // `count > 15` returns `OUT_OF_RANGE`; `count == 0` passes on to V2 without a list.
-        0x2080_0802 if params.len() >= 16 => {
+        0x2080_0802 if m.class == 0x2080 && params.len() >= 16 => {
             let Some(n) = v1_info_list_or_reply(
                 top,
                 params,
@@ -2159,7 +2159,7 @@ pub(crate) fn pre(
         // NV2080_CTRL_CMD_GR_GET_INFO: its list is behind a user pointer (nested); GSP-RM gets GR_GET_INFO_V2
         // (0x20801228: count, inline { index, data }, route info: [`gr_info_v2_layout`]). Under 615 the caller's list
         // is GSP-RM's (63 entries, indices 0x00..=0x3e): one RPC.
-        0x2080_1201 if params.len() >= 32 && g.gmc() => {
+        0x2080_1201 if m.class == 0x2080 && params.len() >= 32 && g.gmc() => {
             let n = rd(params, 0) as usize;
             let (max, route, bytes) = gr_info_v2_layout();
             if n > max || nested.len() < n * 8 {
@@ -2191,7 +2191,7 @@ pub(crate) fn pre(
         }
         // Under 580 GSP-RM, R620 620.73.04 accepts up to 63 entries (indices 0x00..=0x3e); indices <= 0x39 are batched
         // to R580 GSP-RM and R620-only indices 0x3a..=0x3e are answered locally as 0.
-        0x2080_1201 if params.len() >= 32 => {
+        0x2080_1201 if m.class == 0x2080 && params.len() >= 32 => {
             use nv_rs_core::rmapi::r620_translate as r620;
             let n = rd(params, 0) as usize;
             let plan = match r620::gr_info_plan(n, nested) {
@@ -2239,7 +2239,7 @@ pub(crate) fn pre(
         }
         // NV2080_CTRL_CMD_GPU_GET_INFO (0x20800101): embedded user pointer `gpuInfoList`.
         // Translate to inline V2 (`0x20800102`: 564 bytes on 580, 580 on 615, 588 on 620).
-        0x2080_0101 if params.len() >= 16 => {
+        0x2080_0101 if m.class == 0x2080 && params.len() >= 16 => {
             let bytes = gsp_param_size(0x2080_0102);
             let max = bytes.saturating_sub(4) / 8;
             let Some(n) = v1_info_list_or_reply(top, params, nested, max, false) else {
@@ -2363,11 +2363,14 @@ pub(crate) fn pre(
         }
         _ => {}
     }
+    let abi = if g.gmc() {
+        nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R620
+    } else {
+        nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580
+    };
     if !nested.is_empty()
-        || matches!(
-            cmd,
-            0x0080_1102 | 0x0080_1301 | 0x0080_1401 | 0x0080_1701 | 0x0080_1801 | 0x2080_2a01
-        )
+        || cmd == 0x0080_1801
+        || nv_rs_core::gpu::gsp_pointer_controls::holds_user_pointer(abi, cmd)
     {
         trace(
             b"control with user pointers: nvdriver's (object, command)\0",
@@ -9766,5 +9769,144 @@ mod tests {
         assert_eq!(chan_res, Some(ST_NO_MEMORY));
         assert_eq!(share_cnt, 0);
         assert_eq!(chan_cnt, 0);
+    }
+
+    #[test]
+    fn v1_pointer_controls_never_forward_flat_on_wrong_class_or_size() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 1;
+        let client = 2;
+        let dev = 3;
+        let subdev = 4;
+        let owner = 1;
+
+        for (cmd, wrong_obj, wrong_class) in [
+            (0x2080_1301, dev, 0x0080),
+            (0x2080_1802, dev, 0x0080),
+            (0x2080_0802, dev, 0x0080),
+            (0x2080_0101, dev, 0x0080),
+            (0x2080_0123, dev, 0x0080),
+            (0x0080_0201, subdev, 0x2080),
+            (0x0080_1104, subdev, 0x2080),
+            (0x0080_1b01, subdev, 0x2080),
+        ] {
+            let mut node = Node::new();
+            let mut top_bytes = [0u8; 32];
+            wr(&mut top_bytes, 0, client);
+            wr(&mut top_bytes, 4, wrong_obj);
+            wr(&mut top_bytes, 8, cmd);
+            wr(&mut top_bytes, 24, 16);
+            wr(&mut top_bytes, 28, ST_BUSY_RETRY);
+            let mut params16 = [0u8; 16];
+            let res_wrong_class = crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: wrong_obj,
+                        class: wrong_class,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top_bytes,
+                        &mut params16,
+                        &mut [],
+                    );
+                    drop_client(gpu, client);
+                    r
+                })
+            });
+            assert_eq!(
+                res_wrong_class, None,
+                "{cmd:#x} on class {wrong_class:#x} must fall back to host, never forward flat"
+            );
+
+            // Wrong params length with empty nested must be rejected by validate(), never forwarded flat.
+            wr(&mut top_bytes, 24, 8);
+            wr(&mut top_bytes, 28, ST_BUSY_RETRY);
+            let mut params8 = [0u8; 8];
+            let res_wrong_len = crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: wrong_obj,
+                        class: wrong_class,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top_bytes,
+                        &mut params8,
+                        &mut [],
+                    );
+                    drop_client(gpu, client);
+                    r
+                })
+            });
+            if nv_rs_core::rmapi::server::control_info(cmd).is_some() {
+                assert_eq!(res_wrong_len, Some(0), "{cmd:#x} short params");
+                assert_eq!(rd(&top_bytes, 28), ST_INVALID_ARGUMENT, "{cmd:#x} short params");
+            } else {
+                assert_eq!(res_wrong_len, None, "{cmd:#x} short params host fallback");
+            }
+        }
+
+        // Matching class with short params for 0x2080_1301 & 0x2080_1802 must also reject cleanly,
+        // never forwarding flat.
+        for cmd in [0x2080_1301u32, 0x2080_1802] {
+            let mut node = Node::new();
+            let mut top_bytes = [0u8; 32];
+            wr(&mut top_bytes, 0, client);
+            wr(&mut top_bytes, 4, subdev);
+            wr(&mut top_bytes, 8, cmd);
+            wr(&mut top_bytes, 24, 8);
+            wr(&mut top_bytes, 28, ST_BUSY_RETRY);
+            let mut params8 = [0u8; 8];
+            let res = crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top_bytes,
+                        &mut params8,
+                        &mut [],
+                    );
+                    drop_client(gpu, client);
+                    r
+                })
+            });
+            assert_eq!(res, Some(0), "{cmd:#x} short params on 0x2080");
+            assert_eq!(rd(&top_bytes, 28), ST_INVALID_ARGUMENT, "{cmd:#x} short params on 0x2080");
+        }
     }
 }
