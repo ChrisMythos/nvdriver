@@ -406,6 +406,7 @@ impl SysmemPageTree {
         root_in_use: impl FnOnce(u64, u32, u64) -> bool,
         invalidate: impl FnOnce(u32, u64) -> Result<(), NvStatus>,
     ) {
+        self.quarantine_unset_pending = false;
         if st != status::OK {
             self.hold = TreeHold::PendingUnset;
             return;
@@ -485,6 +486,7 @@ impl SysmemPageTree {
         if self.hold.takes_new_mappings() {
             self.token = 0;
             self.hold = TreeHold::Kept;
+            self.quarantine_unset_pending = false;
         }
         self.owner = KEPT_OWNER;
         self.removal_pending()
@@ -776,7 +778,7 @@ impl SysmemPageTree {
     }
 
     fn is_quarantined(&self) -> bool {
-        self.tlb_rollback_pending || self.pdb_detached
+        self.tlb_rollback_pending || self.pdb_detached || self.quarantine_unset_pending
     }
 
     fn flush_tlb_checked(&mut self) -> Result<(), NvStatus> {
@@ -797,7 +799,7 @@ impl SysmemPageTree {
 
     fn ensure_ready(&mut self) -> Result<(), NvStatus> {
         self.ensure_tlb_clean()?;
-        if self.pdb_detached {
+        if self.pdb_detached || self.quarantine_unset_pending {
             return Err(status::INVALID_STATE);
         }
         Ok(())
@@ -1480,6 +1482,7 @@ impl Backend for KernelUvmBackend {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             tree.token = 0;
             tree.hold = TreeHold::Kept;
+            tree.quarantine_unset_pending = false;
         }
         Ok(())
     }
@@ -2961,23 +2964,41 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         let mut pending_unset = false;
         for tree in trees.iter_mut() {
-            if tree.active && tree.quarantine_unset_pending && !tree.pdb_detached {
-                let client = (tree.token >> 32) as u32;
-                let handle = tree.token as u32;
-                if rmapi_node::set_vaspace_page_directory(client, handle, None, tree.gsp_backed)
-                    == status::OK
-                {
-                    tree.pdb_detached = true;
-                    tree.quarantine_unset_pending = false;
-                } else {
-                    pending_unset = true;
-                }
+            if !retry_live_quarantine_unset(tree, |client, handle, gsp_backed| {
+                rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed)
+            }) {
+                pending_unset = true;
             }
         }
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
         let cursor = &mut *ptr::addr_of_mut!(PENDING_TREE_RETRY_CURSOR);
         retry_pending_tree_removals(trees.as_mut_slice(), pools, cursor, retry_tree_removal)
             || pending_unset
+    }
+}
+
+/// Retries one deferred quarantine `UNSET` on a still-live registered tree (`token != 0`).
+/// Returns `true` if no further retry is needed, `false` if `UNSET` remains unconfirmed.
+fn retry_live_quarantine_unset(
+    tree: &mut SysmemPageTree,
+    unset: impl FnOnce(u32, u32, bool) -> NvStatus,
+) -> bool {
+    if !tree.active
+        || !tree.quarantine_unset_pending
+        || tree.pdb_detached
+        || tree.token == 0
+        || !tree.hold.takes_new_mappings()
+    {
+        return true;
+    }
+    let client = (tree.token >> 32) as u32;
+    let handle = tree.token as u32;
+    if unset(client, handle, tree.gsp_backed) == status::OK {
+        tree.pdb_detached = true;
+        tree.quarantine_unset_pending = false;
+        true
+    } else {
+        false
     }
 }
 
@@ -3867,7 +3888,7 @@ mod tests {
         assert_eq!(tree.alloc_page(0), Some(0));
 
         // Unconfirmed UNSET during quarantine keeps the VA space held, sets tlb_rollback_pending,
-        // and does not mark the directory detached.
+        // and blocks ensure_ready() even after a TLB flush clears tlb_rollback_pending.
         let outcome = quarantine_tree_with(&mut tree, true, |_, _, _| status::BUSY_RETRY);
         assert_eq!(outcome, QuarantineOutcome::UnconfirmedUnset);
         assert_eq!(tree.hold, TreeHold::Unstopped);
@@ -3875,10 +3896,41 @@ mod tests {
         assert!(!tree.pdb_detached);
         assert!(tree.quarantine_unset_pending);
         assert!(tree.is_quarantined());
+        tree.tlb_rollback_pending = false;
+        assert!(tree.is_quarantined());
+        assert_eq!(tree.ensure_ready(), Err(status::INVALID_STATE));
+        assert!(!retry_live_quarantine_unset(&mut tree, |_, _, _| status::BUSY_RETRY));
+        assert!(tree.quarantine_unset_pending);
+        assert!(retry_live_quarantine_unset(&mut tree, |_, _, _| status::OK));
+        assert!(tree.pdb_detached);
+        assert!(!tree.quarantine_unset_pending);
+
+        // Teardown ownership (`finish_va_space_removal`) and kept ownership (`close_owner`)
+        // clear `quarantine_unset_pending` so live-quarantine retry never runs on `token == 0`.
+        tree.pdb_detached = false;
+        tree.quarantine_unset_pending = true;
+        tree.finish_va_space_removal(
+            status::OK,
+            &mut pools,
+            |_, _, _| true,
+            |_, _| Ok(()),
+        );
+        assert!(!tree.quarantine_unset_pending);
+        assert_eq!(tree.hold, TreeHold::PendingRootRetirement);
+        assert!(retry_live_quarantine_unset(&mut tree, |_, _, _| unreachable!()));
+
+        tree.hold = TreeHold::Unstopped;
+        tree.token = (0xc1d0_0001u64 << 32) | 0x5c00_0038u64;
+        tree.quarantine_unset_pending = true;
+        assert!(!tree.close_owner(&mut pools, |_, _| Ok(())));
+        assert!(!tree.quarantine_unset_pending);
+        assert_eq!(tree.hold, TreeHold::Kept);
+        assert!(retry_live_quarantine_unset(&mut tree, |_, _, _| unreachable!()));
 
         // Confirmed UNSET detaches the PDB: clearing tlb_rollback_pending alone does NOT reopen
         // the VA space (`ensure_ready` still rejects until `pdb_detached` is cleared by rebind).
         tree.hold = TreeHold::Normal;
+        tree.token = (0xc1d0_0001u64 << 32) | 0x5c00_0038u64;
         let outcome2 = quarantine_tree_with(&mut tree, true, |_, _, _| status::OK);
         assert_eq!(outcome2, QuarantineOutcome::Confirmed);
         assert!(tree.pdb_detached);
