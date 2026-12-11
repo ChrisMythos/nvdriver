@@ -7429,16 +7429,16 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
     subdevice_of(client, gpu)
 }
 
+/// Cancels any deferred, queued, or in-flight kernel event callbacks for `(client, handle)`
+/// across every active GPU ring. A channel on GPU A may trigger a same-client System ContextDma
+/// event whose source retains GPU B (`ev.gpu_id`), so cancellation must not restrict itself to
+/// `_gpu`.
 #[inline(never)]
-pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
+pub(crate) fn cancel_kernel_event(_gpu: u32, client: u32, handle: u32) {
     purge_deferred_kcbs(client, handle);
-    if let Some(g) = ga10x::get(gpu) {
+    ga10x::each_active(|g| {
         g.ev.cancel_kernel_cb(client, handle);
-    } else {
-        ga10x::each_active(|g| {
-            g.ev.cancel_kernel_cb(client, handle);
-        });
-    }
+    });
 }
 #[inline(never)]
 fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) {
@@ -10599,6 +10599,139 @@ mod tests {
                 assert_eq!(
                     delivered.load(core::sync::atomic::Ordering::Relaxed),
                     total
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn cross_gpu_error_notifier_callback_cancels_across_all_active_rings() {
+        use nv_rs_core::rmapi::event::{Request, Source, CLASS_KERNEL_CALLBACK_EX};
+
+        extern "C" fn record_kcb(
+            arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            h_event: u32,
+            _data: u32,
+            _status: u32,
+        ) {
+            let slot = unsafe { &*(arg as *const core::sync::atomic::AtomicU32) };
+            slot.fetch_add(h_event, core::sync::atomic::Ordering::Relaxed);
+        }
+
+        let gpu_a = 1u32;
+        let gpu_b = 2u32;
+        let client = 0xc1d0_0022u32;
+        let ctxdma_b = 0x2000_0022u32;
+        let ctxdma_a = 0x2000_0023u32;
+        let ev_cross_ring = 0xe200_0001u32;
+        let ev_cross_deferred = 0xe200_0002u32;
+        let ev_same_a = 0xe200_0003u32;
+        let fired_cross = core::sync::atomic::AtomicU32::new(0);
+        let fired_same = core::sync::atomic::AtomicU32::new(0);
+
+        let mut node = Node::new();
+        let ctxdma_b_id = insert_test_ctxdma(&mut node.classes, client, gpu_b, ctxdma_b);
+        let ctxdma_a_id = insert_test_ctxdma(&mut node.classes, client, gpu_a, ctxdma_a);
+
+        let register = |node: &mut Node,
+                        source: u32,
+                        source_gpu: u32,
+                        handle: u32,
+                        counter: &core::sync::atomic::AtomicU32| {
+            let lookup = |_src: u32| Some((Source::Notifier, source_gpu));
+            let mut p = [0u8; 24];
+            wr(&mut p, 0, client);
+            wr(&mut p, 4, source);
+            wr(&mut p, 8, CLASS_KERNEL_CALLBACK_EX);
+            wr(&mut p, 12, 0);
+            assert_eq!(
+                node.classes
+                    .events
+                    .construct(
+                        &mut Request {
+                            client,
+                            handle,
+                            class: CLASS_KERNEL_CALLBACK_EX,
+                            kernel: true,
+                            kernel_cb_ex: Some((
+                                record_kcb as *const () as usize as u64,
+                                (counter as *const core::sync::atomic::AtomicU32) as usize as u64,
+                            )),
+                            params: &mut p,
+                        },
+                        &lookup,
+                    )
+                    .0,
+                0
+            );
+        };
+        register(&mut node, ctxdma_b, gpu_b, ev_cross_ring, &fired_cross);
+        register(&mut node, ctxdma_a, gpu_a, ev_same_a, &fired_same);
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_two_test_control_gpus(gpu_a, gpu_b, gsp, || {
+                let g_a = ga10x::get(gpu_a).unwrap();
+                assert!(ga10x::get(gpu_b).is_some());
+
+                // Queue cross-GPU listener (source on GPU B) onto GPU A's ring, plus a same-GPU
+                // listener on GPU A and a deferred cross-GPU callback tagged with GPU A.
+                assert_eq!(
+                    notify_error_notifier_listeners(
+                        g_a,
+                        gpu_a,
+                        &node.classes,
+                        client,
+                        ctxdma_b,
+                        ctxdma_b_id,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    notify_error_notifier_listeners(
+                        g_a,
+                        gpu_a,
+                        &node.classes,
+                        client,
+                        ctxdma_a,
+                        ctxdma_a_id,
+                    ),
+                    0
+                );
+                let mut ring_full = true;
+                assert!(queue_or_defer_kcb_inner(
+                    g_a,
+                    gpu_a,
+                    crate::ga10x_events::PendingKernelCb {
+                        client,
+                        class: CLASS_KERNEL_CALLBACK_EX,
+                        h_event: ev_cross_deferred,
+                        data: 0,
+                        status: 0,
+                        callback_fn: record_kcb as *const () as usize as u64,
+                        callback_arg: (&fired_cross as *const core::sync::atomic::AtomicU32)
+                            as usize as u64,
+                        ev_data: [0, 0],
+                        ev_data_words: 0,
+                    },
+                    &mut ring_full,
+                    true,
+                ));
+                assert!(has_deferred_kcbs(gpu_a));
+
+                // Source destruction cancels using ev.gpu_id (GPU B); both the ring callback on
+                // GPU A and the deferred callback on GPU A must be cancelled, while same-GPU
+                // delivery on GPU A remains intact.
+                cancel_kernel_event(gpu_b, client, ev_cross_ring);
+                cancel_kernel_event(gpu_b, client, ev_cross_deferred);
+                assert!(!has_deferred_kcbs(gpu_a));
+
+                assert!(flush_deferred_kcbs(g_a, gpu_a));
+                g_a.ev.dispatch_kernel_cbs();
+                assert_eq!(fired_cross.load(core::sync::atomic::Ordering::Relaxed), 0);
+                assert_eq!(
+                    fired_same.load(core::sync::atomic::Ordering::Relaxed),
+                    ev_same_a
                 );
             });
         });
