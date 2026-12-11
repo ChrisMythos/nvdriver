@@ -3096,8 +3096,9 @@ typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 
 static int nv_rs_plane_validate_scanout_backing(struct nv_rs_drm_device *nv_dev,
 						struct drm_plane *plane,
-						struct drm_framebuffer *fb)
+						const struct drm_plane_state *new_state)
 {
+	struct drm_framebuffer *fb = new_state->fb;
 	struct nv_rs_drm_fb *nv_fb = to_nv_fb(fb);
 	struct nv_rs_kms_memory *kms_mem = NULL;
 	u64 dma_addr = 0ULL;
@@ -3124,6 +3125,13 @@ static int nv_rs_plane_validate_scanout_backing(struct nv_rs_drm_device *nv_dev,
 	}
 
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
+		if (nv_dev->kms_dev && nv_kms.get_ready_head_mask) {
+			u32 head = to_nv_crtc(new_state->crtc)->head;
+
+			if (head >= 32U ||
+			    (nv_kms.get_ready_head_mask(nv_dev->kms_dev) & (1U << head)) == 0U)
+				return -EINVAL;
+		}
 		if (!kms_mem && dma_addr == 0ULL)
 			return -EINVAL;
 		/* NVDISP_WIN_SET_PLANAR_STRG0 encodes (pitch >> 6) & 0x1fffU. */
@@ -3148,7 +3156,8 @@ static int nv_rs_plane_validate_scanout_backing(struct nv_rs_drm_device *nv_dev,
 		}
 	} else if (plane->type == DRM_PLANE_TYPE_CURSOR) {
 		/* Hardware cursor path programs SET_OFF_CURSOR{0,1}=0 and
-		 * SET_STORAGE_CURSOR=0 (linear tightly-packed square 32/64/128/256). */
+		 * SET_STORAGE_CURSOR=0 (linear tightly-packed full square 32/64/128/256;
+		 * no source cropping, while screen-edge destination positioning stays valid). */
 		if (fb->offsets[0] != 0U)
 			return -EINVAL;
 		if (nv_fb->has_modifier && fb->modifier != DRM_FORMAT_MOD_LINEAR)
@@ -3157,6 +3166,10 @@ static int nv_rs_plane_validate_scanout_backing(struct nv_rs_drm_device *nv_dev,
 		    (fb->width != 32U && fb->width != 64U &&
 		     fb->width != 128U && fb->width != 256U) ||
 		    fb->pitches[0] != fb->width * 4U)
+			return -EINVAL;
+		if (new_state->src_x != 0U || new_state->src_y != 0U ||
+		    new_state->src_w != (fb->width << 16) ||
+		    new_state->src_h != (fb->height << 16))
 			return -EINVAL;
 		if (!kms_mem)
 			return -EINVAL;
@@ -3180,7 +3193,7 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 
 	if (!new_state->crtc || !new_state->fb)
 		return 0;
-	ret = nv_rs_plane_validate_scanout_backing(nv_dev, plane, new_state->fb);
+	ret = nv_rs_plane_validate_scanout_backing(nv_dev, plane, new_state);
 	if (ret)
 		return ret;
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
@@ -3738,8 +3751,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 
 			commit.cursor_x = cs->crtc_x;
 			commit.cursor_y = cs->crtc_y;
-			commit.cursor_w = cs->crtc_w;
-			commit.cursor_h = cs->crtc_h;
+			commit.cursor_w = cs->fb->width;
+			commit.cursor_h = cs->fb->height;
 			if (cur_fb->prime_kms_mem && !cur_fb->prime_kms_mem->no_scanout)
 				commit.cursor_mem = cur_fb->prime_kms_mem;
 			else if (cur_fb->nv_gem && cur_fb->nv_gem->kms_mem)
@@ -3753,26 +3766,39 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 
 			nv_state->retire_node_p = NULL;
 			nv_state->retire_node_c = NULL;
-			for (tries = 0; tries < 3; tries++) {
-				rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
-				if (rc != -EBUSY)
-					break;
-				usleep_range(1000, 2000);
-			}
-			if (rc == 0) {
-				struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
-
-				WRITE_ONCE(nv_crtc->disable_pending, false);
-				nv_rs_crtc_retire_on_flush(
-					nv_crtc,
-					(ps && ps->fb) ? ps->fb : NULL,
-					(cs && cs->fb && cs->visible) ? cs->fb : NULL,
-					node_p, node_c);
-			} else {
+			/* Serialize hardware submission and pin publication with
+			 * shutdown_done / nv_rs_drm_teardown_retained() so a late
+			 * nonblocking atomic tail can neither submit scanout work
+			 * after teardown nor install a pin after teardown finishes
+			 * checking pinned_primary_fb / pinned_cursor_fb. */
+			mutex_lock(&nv_dev->teardown_retained_lock);
+			if (READ_ONCE(nv_dev->shutdown_done)) {
+				mutex_unlock(&nv_dev->teardown_retained_lock);
 				kfree(node_p);
 				kfree(node_c);
-				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
-						    commit.head, rc);
+			} else {
+				for (tries = 0; tries < 3; tries++) {
+					rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+					if (rc != -EBUSY)
+						break;
+					usleep_range(1000, 2000);
+				}
+				if (rc == 0) {
+					struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+
+					WRITE_ONCE(nv_crtc->disable_pending, false);
+					nv_rs_crtc_retire_on_flush(
+						nv_crtc,
+						(ps && ps->fb) ? ps->fb : NULL,
+						(cs && cs->fb && cs->visible) ? cs->fb : NULL,
+						node_p, node_c);
+				} else {
+					kfree(node_p);
+					kfree(node_c);
+					pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
+							    commit.head, rc);
+				}
+				mutex_unlock(&nv_dev->teardown_retained_lock);
 			}
 		}
 	}
@@ -4654,7 +4680,9 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 		drm_dev_unplug(dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(dev);
+		mutex_lock(&found->teardown_retained_lock);
 		WRITE_ONCE(found->shutdown_done, true);
+		mutex_unlock(&found->teardown_retained_lock);
 		nv_rs_drm_teardown_retained(found);
 	}
 

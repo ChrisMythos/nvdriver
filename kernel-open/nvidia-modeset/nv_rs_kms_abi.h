@@ -324,6 +324,9 @@ struct nv_rs_kms_ops {
 	 * leaving it caller-owned on mem_list. */
 	void (*abandon_memory)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
+	/* Bitmask of heads ready for primary scanout (all heads on synthetic
+	 * devices; heads with ready Window pushbuffers on physical hardware). */
+	u32 (*get_ready_head_mask)(struct nv_rs_kms_device *dev);
 };
 
 int nv_rs_kms_get_ops_v2(u32 abi_version, u32 ops_size,

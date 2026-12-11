@@ -7420,6 +7420,24 @@ static void kms_release_issuer_permissions(u64 issuer_id)
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 }
 
+static u32 kms_get_ready_head_mask(struct nv_rs_kms_device *dev)
+{
+	u32 mask = 0U, h;
+
+	if (!dev)
+		return 0U;
+	/* Synthetic/virtual devices have no physical window channels: all heads ready. */
+	if (!dev->has_physical_connectors)
+		return (dev->num_heads >= 32U) ? ~0U : ((1U << dev->num_heads) - 1U);
+	if (!dev->hw_channels_ready || !dev->disp_bar0 || !dev->core_pb.cpu_va)
+		return 0U;
+	for (h = 0U; h < dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
+		if (dev->win_ready[h] && dev->win_pb[h].cpu_va)
+			mask |= (1U << h);
+	}
+	return mask;
+}
+
 int nv_rs_kms_get_ops_v2(u32 abi_version, u32 ops_size,
 			 struct nv_rs_kms_ops *out_ops)
 {
@@ -7469,6 +7487,7 @@ int nv_rs_kms_get_ops_v2(u32 abi_version, u32 ops_size,
 	out_ops->quiesce_device          = kms_quiesce_device;
 	out_ops->wait_head_latched       = kms_wait_head_latched;
 	out_ops->abandon_memory          = kms_abandon_memory;
+	out_ops->get_ready_head_mask     = kms_get_ready_head_mask;
 	return 0;
 }
 EXPORT_SYMBOL(nv_rs_kms_get_ops_v2);

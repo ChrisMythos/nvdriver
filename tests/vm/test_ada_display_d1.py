@@ -1424,6 +1424,7 @@ static struct nv_rs_kms_memory *kms_import_dmabuf_dma(struct nv_rs_kms_device *d
 static int kms_quiesce_device(struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
 static int kms_wait_head_latched(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return 0; }}
 static void kms_abandon_memory(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m) {{ (void)d; (void)m; }}
+static u32 kms_get_ready_head_mask(struct nv_rs_kms_device *d) {{ (void)d; return 1U; }}
 {ops_v2_fn}
 int run_ops_test(void) {{
     struct nv_rs_kms_ops ops;
@@ -1568,6 +1569,7 @@ struct nv_rs_drm_device {{
     void *kms_dev;
     u32 num_heads;
     u32 num_connectors;
+    bool shutdown_done;
     int teardown_retained_lock;
     int retained_prime_drain_lock;
     int retained_prime_lock;
@@ -1800,6 +1802,16 @@ int run_pin_test(void) {{
     if (fb_c2.base.refs != 0 || dev2.crtcs[0].disable_pending ||
         dev2.crtcs[0].pinned_primary_fb != NULL)
         return 25;
+    /* Late atomic_flush arriving after shutdown_done MUST skip commit_head and publish no pin! */
+    dev2.shutdown_done = true;
+    commit_calls = 0;
+    commit_rc = 0;
+    ps.fb = &fb_b.base;
+    if (nv_rs_crtc_atomic_check(&dev2.crtcs[0].base, &atomic_state) != 0) return 26;
+    nv_rs_crtc_atomic_flush(&dev2.crtcs[0].base, &atomic_state);
+    if (commit_calls != 0 || dev2.crtcs[0].pinned_primary_fb != NULL ||
+        fb_b.base.refs != 1)
+        return 27;
     return 0;
 }}
 """
