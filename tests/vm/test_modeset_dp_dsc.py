@@ -2362,6 +2362,7 @@ struct nv_rs_kms_mem_entry {{ struct list_head link; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
+    struct list_head retiring_link;
     bool retiring;
     u64 seq;
     u32 gpu_id;
@@ -2447,6 +2448,7 @@ static int nv_rs_kms_closing_lock;
 static LIST_HEAD(nv_rs_kms_devices);
 static LIST_HEAD(nv_rs_kms_closing_devices);
 static LIST_HEAD(nv_rs_retained_session_list);
+static LIST_HEAD(nv_rs_kms_retiring_sessions);
 static int nv_rs_kms_close_wq;
 static u64 nv_rs_retire_seq_gen = 0ULL;
 static u64 atomic64_inc_return(u64 *v) {{ return ++(*v); }}
@@ -3078,6 +3080,7 @@ struct nv_rs_kms_mem_entry {{ struct list_head link; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
+    struct list_head retiring_link;
     bool retiring;
     u64 seq;
     u32 gpu_id;
@@ -3134,6 +3137,7 @@ static spinlock_t nv_rs_kms_closing_lock = PTHREAD_MUTEX_INITIALIZER;
 static LIST_HEAD(nv_rs_kms_devices);
 static LIST_HEAD(nv_rs_kms_closing_devices);
 static LIST_HEAD(nv_rs_retained_session_list);
+static LIST_HEAD(nv_rs_kms_retiring_sessions);
 static wq_t nv_rs_kms_close_wq = {{ PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER }};
 static atomic_uint_fast64_t nv_rs_retire_seq_gen = 0;
 static int virtual_heads = 2;
@@ -4360,6 +4364,168 @@ int main(void) {{
 """
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "validate_mode_probe"
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+
+    def test_alloc_device_propagates_open_error_and_retiring_predicate_lockfree(self):
+        """CodeRabbit PRRT_kwDOV-kH5s7DBS6I + PRRT_kwDOV-kH5s7DBS6L:
+        1) kms_has_retiring_session() must use nv_rs_kms_closing_lock spinlock,
+           never mutex_lock(&nv_rs_kms_lock) inside wait_event().
+        2) nv_rs_modeset_alloc_device() must propagate kms_open_device() errors
+           (e.g. -EBUSY from an unretired retained session) for enumerated GPUs
+           instead of publishing STATUS_SUCCESS with num_disps=0, while keeping
+           virtual fallback only for rm_device_id >= count."""
+        src = MODESET_SOURCE.read_text(encoding="utf-8")
+        has_retiring = extract_function(src, "static bool kms_has_retiring_session(u32 gpu_id)")
+        self.assertNotIn("mutex_lock", has_retiring)
+        self.assertIn("nv_rs_kms_closing_lock", has_retiring)
+
+        open_for_rm = extract_function(src, "static int kms_open_for_rm_device(")
+        alloc_dev = extract_function(src, "static long nv_rs_modeset_alloc_device(")
+
+        harness = f"""
+#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define __user
+#define GFP_KERNEL 0
+#define U64_MAX (~0ULL)
+#define NV_RS_KMS_MAX_GPUS 32U
+#define NV_RS_KMS_MAX_HEADS 4U
+#define NV_RS_KMS_MAX_CONNECTORS 16U
+#define NV_RS_KMS_MAX_DEVICES_PER_FILE 8U
+#define NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET 128U
+#define NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS 0U
+
+static void *kcalloc(size_t n, size_t sz, int gfp) {{ (void)gfp; return calloc(n, sz); }}
+static void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
+static void kfree(void *p) {{ free(p); }}
+static int copy_from_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
+static int copy_to_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
+static int nv_rs_modeset_owner_lock, nv_rs_modeset_files_lock;
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+#define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
+#define spin_unlock_irqrestore(l, f) do {{ (void)(l); (void)(f); }} while (0)
+
+struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; u32 cmd; }};
+struct nv_rs_kms_alloc_device_req_head {{ u32 rm_device_id; u32 mig_device; }};
+struct nv_rs_kms_alloc_device_reply_head {{
+    u32 status; u32 device_handle; u32 subdevice_mask; u32 num_heads; u32 num_disps; u32 disp_handles[1];
+}};
+struct nv_rs_kms_connector_info {{ u32 dpy_id; }};
+struct nv_rs_kms_gpu_caps {{ u8 display_present; }};
+struct nv_rs_kms_device {{
+    u32 gpu_id; u32 num_heads; struct nv_rs_kms_gpu_caps caps;
+}};
+struct nv_rs_kms_device_slot {{
+    bool in_use; bool has_ownership; bool conns_valid;
+    u32 handle; u32 rm_device_id; u32 mig_device;
+    u32 num_disps; u32 num_heads; u32 num_conns;
+    u32 dynamic_dpy_interest_mask;
+    struct nv_rs_kms_device *kms_dev;
+    struct nv_rs_kms_connector_info conns[NV_RS_KMS_MAX_CONNECTORS];
+}};
+struct nv_rs_modeset_file {{
+    int lock;
+    u32 next_handle;
+    struct nv_rs_kms_device_slot devices[NV_RS_KMS_MAX_DEVICES_PER_FILE];
+}};
+
+static bool virtual_display = true;
+static u32 mock_gpu_count = 1U;
+static u32 mock_gpu_ids[4] = {{ 0x10U, 0, 0, 0 }};
+static int mock_open_rc = 0;
+static struct nv_rs_kms_device mock_dev_phys = {{ .gpu_id = 0x10U, .num_heads = 2U, .caps = {{ .display_present = 1 }} }};
+static struct nv_rs_kms_device mock_dev_virt = {{ .gpu_id = 0x0U, .num_heads = 1U, .caps = {{ .display_present = 1 }} }};
+
+static u32 kms_enumerate_gpus(u32 *out, u32 max) {{
+    u32 n = mock_gpu_count < max ? mock_gpu_count : max;
+    memcpy(out, mock_gpu_ids, n * sizeof(u32));
+    return n;
+}}
+static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev) {{
+    if (gpu_id == 0x10U) {{
+        if (mock_open_rc != 0) return mock_open_rc;
+        *out_dev = &mock_dev_phys;
+        return 0;
+    }}
+    *out_dev = &mock_dev_virt;
+    return 0;
+}}
+static void kms_close_device(struct nv_rs_kms_device *d) {{ (void)d; }}
+static int kms_query_connectors(struct nv_rs_kms_device *d, struct nv_rs_kms_connector_info *c, u32 max, u32 *out_n) {{
+    (void)d; (void)c; (void)max; *out_n = 1U; return 0;
+}}
+static int nv_rs_nvkms_validate_alloc_device(u64 a, u32 sz, u32 rm_id, u32 mig) {{
+    (void)a; (void)sz; (void)rm_id; (void)mig; return 0;
+}}
+static void nv_rs_modeset_release_owner_locked(struct nv_rs_modeset_file *f, u32 h, bool b) {{
+    (void)f; (void)h; (void)b;
+}}
+static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, struct nv_rs_modeset_file *f, u32 h, bool a) {{
+    (void)d; (void)f; (void)h; (void)a;
+}}
+
+{open_for_rm}
+{alloc_dev}
+
+int main(void) {{
+    struct nv_rs_modeset_file f;
+    u8 buf[256];
+    struct nv_rs_kms_ioctl_params p = {{ .address = (u64)(uintptr_t)buf, .size = sizeof(buf) }};
+    struct nv_rs_kms_alloc_device_req_head *req = (void *)buf;
+    struct nv_rs_kms_alloc_device_reply_head *rep = (void *)(buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET);
+
+    /* 1. Enumerated GPU 0 with unretired retained session (-EBUSY): MUST fail -EBUSY,
+     * NOT publish slot->in_use or write STATUS_SUCCESS / num_disps=0! */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0xaa, sizeof(buf));
+    req->rm_device_id = 0U;
+    req->mig_device = 0U;
+    mock_open_rc = -EBUSY;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -EBUSY);
+    assert(!f.devices[0].in_use);
+    assert(rep->status == 0xaaaaaaaaU);
+
+    /* 2. Once retained session retires (mock_open_rc=0), ALLOC_DEVICE succeeds with real GPU! */
+    mock_open_rc = 0;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[0].in_use && f.devices[0].kms_dev == &mock_dev_phys);
+    assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS && rep->num_disps == 1U);
+
+    /* 3. Out-of-range rm_device_id >= count keeps virtual_display fallback intact! */
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 1U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[1].in_use && f.devices[1].kms_dev == &mock_dev_virt);
+    assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS && rep->num_disps == 1U);
+
+    virtual_display = false;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 2U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL && rep->num_disps == 0U);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "alloc_dev_probe"
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,

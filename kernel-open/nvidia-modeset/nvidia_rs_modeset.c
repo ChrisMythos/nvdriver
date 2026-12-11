@@ -782,6 +782,7 @@ struct nv_rs_kms_head_state {
  * buffers nor sink DSC teardown run until RM confirms teardown of h_client. */
 struct nv_rs_kms_retained_session {
 	struct list_head link;
+	struct list_head retiring_link;
 	bool retiring;
 	u64 seq;
 	u32 gpu_id;
@@ -865,6 +866,7 @@ struct nv_rs_kms_retained_dsc_cleanup {
 static struct nv_rs_kms_retained_dsc_cleanup
 	nv_rs_retained_dsc_cleanups[NV_RS_KMS_MAX_RETAINED_DSC];
 static LIST_HEAD(nv_rs_retained_session_list);
+static LIST_HEAD(nv_rs_kms_retiring_sessions);
 static atomic64_t nv_rs_retire_seq_gen = ATOMIC64_INIT(0);
 static atomic64_t nv_rs_kms_handle_gen = ATOMIC64_INIT(1);
 static struct nv_rs_kms_drm_callbacks nv_rs_drm_cbs;
@@ -1549,7 +1551,12 @@ static void kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu)
 			}
 		}
 		if (target) {
+			unsigned long flags;
+
 			target->retiring = true;
+			spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+			list_add_tail(&target->retiring_link, &nv_rs_kms_retiring_sessions);
+			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 			cursor_seq = target_seq;
 			h_client = target->h_client;
 		}
@@ -1559,7 +1566,12 @@ static void kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu)
 
 		st = kms_rm_free_status(h_client, 0, h_client);
 		if (st == 0U || st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */) {
+			unsigned long flags;
+
 			mutex_lock(&nv_rs_kms_lock);
+			spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+			list_del_init(&target->retiring_link);
+			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 			list_del_init(&target->link);
 			kms_dp_retain_masks_locked(target->gpu_id,
 						   target->unquiesced_sink_mask,
@@ -1577,7 +1589,12 @@ static void kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu)
 			}
 			kfree(target);
 		} else {
+			unsigned long flags;
+
 			mutex_lock(&nv_rs_kms_lock);
+			spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+			list_del_init(&target->retiring_link);
+			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 			target->retiring = false;
 			mutex_unlock(&nv_rs_kms_lock);
 		}
@@ -1598,11 +1615,18 @@ static bool kms_has_retiring_session_locked(u32 gpu_id)
 
 static bool kms_has_retiring_session(u32 gpu_id)
 {
-	bool found;
+	struct nv_rs_kms_retained_session *s;
+	unsigned long flags;
+	bool found = false;
 
-	mutex_lock(&nv_rs_kms_lock);
-	found = kms_has_retiring_session_locked(gpu_id);
-	mutex_unlock(&nv_rs_kms_lock);
+	spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+	list_for_each_entry(s, &nv_rs_kms_retiring_sessions, retiring_link) {
+		if (s->gpu_id == gpu_id) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 	return found;
 }
 
@@ -2100,6 +2124,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					h_client, unquiesced_mask);
 				if (ret) {
 					INIT_LIST_HEAD(&ret->link);
+					INIT_LIST_HEAD(&ret->retiring_link);
 					ret->seq = (u64)atomic64_inc_return(&nv_rs_retire_seq_gen);
 					ret->gpu_id = dev->gpu_id;
 					ret->h_client = h_client;
@@ -5644,22 +5669,28 @@ static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 	return false;
 }
 
-static struct nv_rs_kms_device *kms_open_for_rm_device(u32 rm_device_id)
+static int kms_open_for_rm_device(u32 rm_device_id,
+				  struct nv_rs_kms_device **out_dev)
 {
 	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
 	u32 count;
 	u32 gpu_id = 0;
-	struct nv_rs_kms_device *dev = NULL;
+
+	if (!out_dev)
+		return -EINVAL;
+	*out_dev = NULL;
 
 	count = kms_enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
-	if (rm_device_id < count)
+	if (rm_device_id < count) {
 		gpu_id = gpu_ids[rm_device_id];
-	else if (!virtual_display)
-		return NULL;
+		return kms_open_device(gpu_id, out_dev);
+	}
+	if (!virtual_display)
+		return 0;
 
-	if (kms_open_device(gpu_id, &dev) != 0)
-		return NULL;
-	return dev;
+	if (kms_open_device(gpu_id, out_dev) != 0)
+		*out_dev = NULL;
+	return 0;
 }
 
 static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
@@ -6165,7 +6196,14 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	if (!conns)
 		return -ENOMEM;
 
-	kms_dev = kms_open_for_rm_device(req.rm_device_id);
+	{
+		int open_rc = kms_open_for_rm_device(req.rm_device_id, &kms_dev);
+
+		if (open_rc != 0) {
+			kfree(conns);
+			return open_rc;
+		}
+	}
 	if (kms_dev) {
 		if (kms_query_connectors(kms_dev, conns, NV_RS_KMS_MAX_CONNECTORS,
 					 &num_conns) == 0)
