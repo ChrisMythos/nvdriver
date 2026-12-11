@@ -428,6 +428,21 @@ pub trait Backend {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable>;
+    /// Whether the latest `map_external` failure on `gpu_va_space` left a rollback TLB
+    /// invalidate unconfirmed (meaning the GPU could still hold a cached translation).
+    fn external_map_rollback_pending(&self, _gpu_va_space: u64) -> bool {
+        false
+    }
+    /// Prevents further GPU access to `gpu_va_space` after an unconfirmed rollback TLB
+    /// invalidate (for example by unbinding its page directory when no unstopped channels
+    /// remain).
+    fn quarantine_uninvalidated_va_space(
+        &mut self,
+        _gpu_va_space: u64,
+        _unbind_pdb: bool,
+    ) -> Result<(), Unavailable> {
+        Ok(())
+    }
 }
 
 /// `uvm_read_duplication_policy_t` (`uvm_va_policy.h:36-42`).
@@ -1369,18 +1384,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         backend.semaphore_pool_map_user(range.start, token, protection, owner == Some(gpu.id))
     }
 
-    /// `gpu_va_space_stop_all_channels` and `remove_gpu_va_space` with its deferred frees.
-    /// When a channel of the GPU VA space was not confirmed stopped, now or before
-    /// (`unstopped_gpus`), the bookkeeping goes the same way but nothing is unmapped,
-    /// released or destroyed: the GPU VA space is kept whole (`Backend::keep_gpu_va_space`).
-    fn remove_gpu_va_space(
+    fn stop_gpu_channels(
         &mut self,
         backend: &mut impl Backend,
         gpu: u8,
-    ) -> Result<(), Unavailable> {
-        let Some(token) = self.gpu_va_space(gpu) else {
-            return Ok(());
-        };
+    ) -> Result<bool, Unavailable> {
         for index in 0..C {
             let Some(channel) = self.channels[index]
                 .as_ref()
@@ -1394,7 +1402,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 self.hold_unstopped(backend, gpu)?;
             }
         }
-        let keep = self.unstopped_gpus >> gpu & 1 != 0;
+        Ok(self.unstopped_gpus >> gpu & 1 != 0)
+    }
+
+    /// `gpu_va_space_stop_all_channels` and `remove_gpu_va_space` with its deferred frees.
+    /// When a channel of the GPU VA space was not confirmed stopped, now or before
+    /// (`unstopped_gpus`), the bookkeeping goes the same way but nothing is unmapped,
+    /// released or destroyed: the GPU VA space is kept whole (`Backend::keep_gpu_va_space`).
+    fn remove_gpu_va_space(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: u8,
+    ) -> Result<(), Unavailable> {
+        let Some(token) = self.gpu_va_space(gpu) else {
+            return Ok(());
+        };
+        let keep = self.stop_gpu_channels(backend, gpu)?;
         for index in 0..C {
             if self.channels[index]
                 .as_ref()
@@ -1528,6 +1551,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
             if result != status::OK {
+                if backend.external_map_rollback_pending(token) {
+                    let unstopped = self.stop_gpu_channels(backend, gpu.id)?;
+                    backend.quarantine_uninvalidated_va_space(token, !unstopped)?;
+                }
                 break;
             }
             // `[base, end]` of this GPU is free now, so this keeps the order.
