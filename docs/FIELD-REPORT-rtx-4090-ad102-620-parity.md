@@ -185,12 +185,12 @@ Using standalone `nvidia_rs.ko` + `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko` + 
 
 | Scope | Branch | PR |
 |---|---|---|
-| Sysmem high-order alloc/free, `os_lock_user_pages`, single-sg/batched DMA & x86 CPU cache info | `pr/wave13-sysmem-dma-fastpaths` | *pending* |
-| Static RM control cache, local CPU-RM controls, R620 RPC spin-poll & top-down TSG ID allocation | `pr/wave13-rm-ctrl-cache-rpc` | *pending* |
-| UVM batched 64 KiB dual-PDE sysmem PTEs, 2M/4K external/sempool maps, lockless `0x2f` & `O(1)` policy | `pr/wave13-uvm-64k-ptes-policy` | *pending* |
-| Lockless leaf-0 non-stall IRQ fast-path, `rem0` wakeup fix & Linux 7.3+ `system_dfl_wq` | `pr/wave13-nonstall-irq-fastpath` | *pending* |
-| `/sys/module/nvidia_modeset` sysfs compat symlink | `pr/wave13-modeset-sysfs-compat` | *pending* |
-| RTX 4090 Run `083` visual benchmark chart & field report | `pr/field-report-rtx4090-620-parity` | *this PR* |
+| Sysmem high-order alloc/free, `os_lock_user_pages`, single-sg/batched DMA & x86 CPU cache info | `pr/wave13-sysmem-dma-fastpaths` | [#1306](https://github.com/nvdriver/nvdriver/pull/1306) |
+| Static RM control cache, local CPU-RM controls & R620 GMC RPC spin-poll | `pr/wave13-rm-ctrl-cache-rpc` | [#1308](https://github.com/nvdriver/nvdriver/pull/1308) |
+| UVM batched 64 KiB dual-PDE sysmem PTEs, 2M/4K external/sempool maps, lockless `0x2f` & `O(1)` policy | `pr/wave13-uvm-64k-ptes-policy` | [#1309](https://github.com/nvdriver/nvdriver/pull/1309) |
+| Lockless leaf-0 non-stall IRQ fast-path, `rem0` wakeup fix & Linux 7.3+ `system_dfl_wq` | `pr/wave13-nonstall-irq-fastpath` | [#1310](https://github.com/nvdriver/nvdriver/pull/1310) |
+| `/sys/module/nvidia_modeset` sysfs compat symlink | `pr/wave13-modeset-sysfs-compat` | [#1311](https://github.com/nvdriver/nvdriver/pull/1311) |
+| RTX 4090 Run `083` visual benchmark chart & field report | `pr/field-report-rtx4090-620-parity` | [#1305](https://github.com/nvdriver/nvdriver/pull/1305) |
 
 ### Existing Open Ada Display & Stage 3/4 PRs Referenced
 
