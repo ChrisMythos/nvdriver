@@ -416,6 +416,22 @@ impl<A: RmAlloc> Table<A> {
     }
 }
 
+/// Returns whether an RMAPI escape (and, for `RM_CONTROL`, its command word at `top[8..12]`)
+/// can mutate non-stall event registrations, non-stall action masks, or async SEMSURF/MemMapper
+/// waiters tracked in the C hardirq fast-post snapshot.
+pub fn fast_nonstall_may_mutate(escape: u32, top: &[u8]) -> bool {
+    matches!(
+        escape,
+        crate::rmapi::escape::RM_FREE
+            | crate::rmapi::escape::RM_ALLOC
+            | ESC_ALLOC_OS_EVENT
+            | ESC_FREE_OS_EVENT
+    ) || (escape == crate::rmapi::escape::RM_CONTROL && top.len() >= 12 && {
+        let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+        matches!(cmd, 0x2080_0301 | 0x00da_0001..=0x00da_0006) || (cmd >> 16) == 0x00fe
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,5 +486,35 @@ mod tests {
         assert_eq!(release(0), Some((0, 0xe0)));
         assert_eq!(release(1), None);
         assert_eq!(table.events.count(), 1);
+    }
+
+    #[test]
+    fn fast_nonstall_may_mutate_matches_event_action_and_async_escapes() {
+        assert!(fast_nonstall_may_mutate(0x29, &[]));
+        assert!(fast_nonstall_may_mutate(0x2b, &[]));
+        assert!(fast_nonstall_may_mutate(ESC_ALLOC_OS_EVENT, &[]));
+        assert!(fast_nonstall_may_mutate(ESC_FREE_OS_EVENT, &[]));
+
+        let ctrl_top = |cmd: u32| {
+            let mut top = [0u8; 32];
+            top[8..12].copy_from_slice(&cmd.to_le_bytes());
+            top
+        };
+        assert!(!fast_nonstall_may_mutate(0x2a, &[0u8; 11]));
+        assert!(fast_nonstall_may_mutate(0x2a, &ctrl_top(0x2080_0301)));
+        for cmd in 0x00da_0001..=0x00da_0006 {
+            assert!(fast_nonstall_may_mutate(0x2a, &ctrl_top(cmd)), "{cmd:#x}");
+        }
+        assert!(fast_nonstall_may_mutate(0x2a, &ctrl_top(0x00fe_0000)));
+        assert!(fast_nonstall_may_mutate(0x2a, &ctrl_top(0x00fe_ffff)));
+        assert!(!fast_nonstall_may_mutate(0x2a, &ctrl_top(0x2080_0308)));
+        assert!(!fast_nonstall_may_mutate(0x2a, &ctrl_top(0x00da_0000)));
+        assert!(!fast_nonstall_may_mutate(0x2a, &ctrl_top(0x00da_0007)));
+        assert!(!fast_nonstall_may_mutate(0x2a, &ctrl_top(0x00fd_0001)));
+        assert!(!fast_nonstall_may_mutate(0x2a, &ctrl_top(0x00ff_0001)));
+
+        for esc in [0x27, 0x34, 0x35, 0x4a, 0x4e, 0x4f, 0x54, 0x57, 0x58, 0x59] {
+            assert!(!fast_nonstall_may_mutate(esc, &[0u8; 32]), "{esc:#x}");
+        }
     }
 }

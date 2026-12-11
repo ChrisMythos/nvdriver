@@ -4516,6 +4516,29 @@ pub(crate) unsafe fn query_object_gpu_id(client: u32, handle: u32) -> Option<u32
     node.classes.find(client, handle).map(|e| e.gpu_id)
 }
 
+/// Invalidates the C fast non-stall snapshot before an RMAPI operation that may mutate
+/// event registrations, action masks, or async waiters, and re-syncs it on every return path.
+#[cfg(not(nv_rs_edu_guest))]
+struct FastNonstallSyncGuard(*const Node);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl FastNonstallSyncGuard {
+    #[inline]
+    fn enter(node: *const Node, escape: u32, top: &[u8]) -> Self {
+        if nv_rs_core::rmapi::event::fast_nonstall_may_mutate(escape, top) {
+            crate::gsp_route::invalidate_fast_nonstall_table();
+        }
+        Self(node)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for FastNonstallSyncGuard {
+    fn drop(&mut self) {
+        unsafe { crate::gsp_route::sync_fast_nonstall_table(&*self.0) };
+    }
+}
+
 /// Executes a kernel-mode `rm_kernel_rmapi_op` command from `nvidia_rs_modeset.ko`
 /// against the live `ControlNode` and GSP-RM (caller holds `nv_rs_rmapi_lock`).
 ///
@@ -4587,6 +4610,8 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             escape,
             control_node,
         };
+        #[cfg(not(nv_rs_edu_guest))]
+        let _fast_sync_guard = FastNonstallSyncGuard::enter(node as *const Node, escape, top);
         let (params_ptr, params_len) = match (&mut *node).prepare(&call, top) {
             Step::Finish(_) => return,
             Step::Copy { address, len } => (address as *mut u8, len),
@@ -4823,26 +4848,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             }
         }
         #[cfg(not(nv_rs_edu_guest))]
-        struct FastNonstallSyncGuard(*const Node);
-        #[cfg(not(nv_rs_edu_guest))]
-        impl Drop for FastNonstallSyncGuard {
-            fn drop(&mut self) {
-                unsafe { crate::gsp_route::sync_fast_nonstall_table(&*self.0) };
-            }
-        }
-        #[cfg(not(nv_rs_edu_guest))]
-        let _fast_sync_guard = {
-            let fast_nonstall_may_mutate = matches!(escape, 0x29 | 0x2b | 0xce | 0xcf)
-                || (escape == 0x2a && top.len() >= 12 && {
-                    let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
-                    matches!(cmd, 0x2080_0301 | 0x00da_0001..=0x00da_0006)
-                        || (cmd >> 16) == 0x00fe
-                });
-            if fast_nonstall_may_mutate {
-                crate::gsp_route::invalidate_fast_nonstall_table();
-            }
-            FastNonstallSyncGuard(node as *const Node)
-        };
+        let _fast_sync_guard = FastNonstallSyncGuard::enter(node as *const Node, escape, top);
         #[cfg(not(nv_rs_edu_guest))]
         {
             let params_slice = block(params, params_length);

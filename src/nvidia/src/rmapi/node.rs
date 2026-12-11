@@ -8490,4 +8490,227 @@ mod version_negotiation_tests {
         assert!(node2.classes.find(client, dev).is_some());
         assert!(node2.classes.find(client, sub).is_some());
     }
+
+    #[test]
+    fn kernel_nvos64_subdevice_nonstall_callback_bumps_event_generation() {
+        use crate::rmapi::channel::NoEngine;
+        use crate::rmapi::memory::{MappingContext, NoOs, OsToken};
+
+        struct KernelCbOs;
+        impl OsMemory for KernelCbOs {
+            fn alloc_pages(
+                &mut self,
+                gpu: u32,
+                count: u64,
+                page: u64,
+                contiguous: bool,
+                cache: u32,
+                node: i32,
+            ) -> Result<OsToken, NvStatus> {
+                NoOs.alloc_pages(gpu, count, page, contiguous, cache, node)
+            }
+            fn free_pages(
+                &mut self,
+                gpu: u32,
+                pages: OsToken,
+                count: u64,
+                contiguous: bool,
+                cache: u32,
+            ) {
+                NoOs.free_pages(gpu, pages, count, contiguous, cache)
+            }
+            fn kernel_map(&mut self, gpu: u32, pages: OsToken, size: u64) -> Result<(), NvStatus> {
+                NoOs.kernel_map(gpu, pages, size)
+            }
+            fn kernel_unmap(&mut self, gpu: u32, pages: OsToken) {
+                NoOs.kernel_unmap(gpu, pages)
+            }
+            fn user_map(
+                &mut self,
+                pages: OsToken,
+                page_index: u64,
+                page_offset: u32,
+                size: u64,
+                protection: u32,
+            ) -> Result<u64, NvStatus> {
+                NoOs.user_map(pages, page_index, page_offset, size, protection)
+            }
+            fn user_unmap(&mut self, pages: OsToken, address: u64) {
+                NoOs.user_unmap(pages, address)
+            }
+            fn match_offset(&mut self, pages: OsToken, address: u64) -> Option<u64> {
+                NoOs.match_offset(pages, address)
+            }
+            fn add_context(&mut self, context: &MappingContext) -> NvStatus {
+                NoOs.add_context(context)
+            }
+            fn lock_user_pages(
+                &mut self,
+                address: u64,
+                count: u64,
+                writable: bool,
+            ) -> Result<OsToken, NvStatus> {
+                NoOs.lock_user_pages(address, count, writable)
+            }
+            fn unlock_user_pages(&mut self, lock: OsToken, count: u64, writable: bool) {
+                NoOs.unlock_user_pages(lock, count, writable)
+            }
+            fn lookup_user_io(&mut self, address: u64, count: u64) -> NvStatus {
+                NoOs.lookup_user_io(address, count)
+            }
+            fn register_user_pages(
+                &mut self,
+                gpu: u32,
+                lock: OsToken,
+                count: u64,
+                unprotected: bool,
+            ) -> Result<OsToken, NvStatus> {
+                NoOs.register_user_pages(gpu, lock, count, unprotected)
+            }
+            fn unregister_user_pages(&mut self, gpu: u32, pages: OsToken, count: u64) {
+                NoOs.unregister_user_pages(gpu, pages, count)
+            }
+            fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
+                NoOs.reserve_page_tables(gpu, base, size)
+            }
+            fn flush_gpu_cache(&mut self, gpu: u32) {
+                NoOs.flush_gpu_cache(gpu)
+            }
+            fn map_video(
+                &mut self,
+                gpu: u32,
+                offset: u64,
+                length: u64,
+                descriptor: i32,
+            ) -> Result<u64, NvStatus> {
+                NoOs.map_video(gpu, offset, length, descriptor)
+            }
+            fn unmap_video(&mut self, gpu: u32, address: u64) {
+                NoOs.unmap_video(gpu, address)
+            }
+            fn read_kernel_callback_ex(&self, addr: u64) -> Option<(u64, u64)> {
+                (addr == 0xffff_8880_0000_7770)
+                    .then_some((0xffff_ffff_c002_2220, 0xffff_8880_1234_5678))
+            }
+        }
+
+        let mut node = ControlNode::<0, 0>::new();
+        node.gpus.add(ga102_gpu()).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let owner = crate::rmapi::server::KERNEL_MODESET_OWNER;
+        let caller = Caller {
+            owner,
+            pid: 0,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let client = 0xc1d0_0010u32;
+        alloc_root(&mut node, owner, client);
+        let device = alloc_device(&mut node, owner, client);
+        let subdevice = 0x2080_0010u32;
+
+        let mut os = KernelCbOs;
+        let mut eng = NoEngine;
+        let mut writes = UserWrites::default();
+
+        let mut sub_top = [0u8; 48];
+        set_word(&mut sub_top, 0, client);
+        set_word(&mut sub_top, 4, device);
+        set_word(&mut sub_top, 8, subdevice);
+        set_word(&mut sub_top, 12, 0x2080);
+        sub_top[16..24].copy_from_slice(&0x7000_0200u64.to_le_bytes());
+        let mut sub_params = [0u8; 4];
+        let sub_call = Call {
+            caller,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute_full_kernel(
+                &mut os,
+                &mut eng,
+                &sub_call,
+                &mut sub_top,
+                &mut sub_params,
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&sub_top, 40), status::OK.0);
+
+        let gen_before = node.classes.events.generation;
+        let h_event = 0x007e_0010u32;
+        let mut ev_top = [0u8; 48];
+        set_word(&mut ev_top, 0, client);
+        set_word(&mut ev_top, 4, subdevice);
+        set_word(&mut ev_top, 8, h_event);
+        set_word(&mut ev_top, 12, event::CLASS_KERNEL_CALLBACK_EX);
+        ev_top[16..24].copy_from_slice(&0x7000_0300u64.to_le_bytes());
+        let mut ev_params = [0u8; event::PARAMS];
+        set_word(&mut ev_params, 0, client);
+        set_word(&mut ev_params, 4, subdevice);
+        set_word(&mut ev_params, 8, event::CLASS_KERNEL_CALLBACK_EX);
+        set_word(&mut ev_params, 12, event::FLAG_NONSTALL_INTR | 0x0c);
+        ev_params[16..24].copy_from_slice(&0xffff_8880_0000_7770u64.to_le_bytes());
+
+        assert!(event::fast_nonstall_may_mutate(escape::RM_ALLOC, &ev_top));
+        let ev_call = Call {
+            caller,
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute_full_kernel(
+                &mut os,
+                &mut eng,
+                &ev_call,
+                &mut ev_top,
+                &mut ev_params,
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&ev_top, 40), status::OK.0);
+        assert_eq!(node.classes.events.generation, gen_before + 1);
+        let ev = node
+            .classes
+            .events
+            .events
+            .iter()
+            .flatten()
+            .find(|e| e.client == client && e.handle == h_event)
+            .expect("kernel nonstall callback registered");
+        assert!(ev.nonstall);
+        assert_eq!(ev.notify_index, 0x0800_000c);
+        assert_eq!(ev.callback_fn, 0xffff_ffff_c002_2220);
+
+        let mut free_top = [0u8; 16];
+        set_word(&mut free_top, 0, client);
+        set_word(&mut free_top, 4, subdevice);
+        set_word(&mut free_top, 8, h_event);
+        assert!(event::fast_nonstall_may_mutate(escape::RM_FREE, &free_top));
+        let free_call = Call {
+            caller,
+            escape: escape::RM_FREE,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute_full_kernel(
+                &mut os,
+                &mut eng,
+                &free_call,
+                &mut free_top,
+                &mut [],
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&free_top, 12), status::OK.0);
+        assert_eq!(node.classes.events.generation, gen_before + 2);
+    }
 }
