@@ -6667,6 +6667,98 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
 }
 
 #[test]
+fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let user = caller(41, false, 1);
+    let cl = root(&mut node, &user);
+
+    // Simulate a legacy GSP-forwarded 0x0080 device + 0x2080 subdevice recorded only in
+    // `node.classes` (`on_gsp_legacy_object_alloc`), with no pre-existing `Server` resources.
+    let dev = 0x80_0041u32;
+    let sub = 0x2080_0041u32;
+    node.classes
+        .insert_entry(Entry {
+            client: cl,
+            handle: dev,
+            parent: cl,
+            kind: Kind::Device,
+            gpu_id: 0xb300,
+            instance: 0,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            is_notifier: false,
+        })
+        .unwrap();
+    node.classes
+        .insert_entry(Entry {
+            client: cl,
+            handle: sub,
+            parent: dev,
+            kind: Kind::Subdevice,
+            gpu_id: 0xb300,
+            instance: 0,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            is_notifier: false,
+        })
+        .unwrap();
+    assert!(node.server.resource_meta(cl, dev).is_none());
+    assert!(node.server.resource_meta(cl, sub).is_none());
+
+    let mut params = std::vec![0xffu8; 320];
+    let mut req = [0u8; 0x20];
+    req[0..4].copy_from_slice(&cl.to_le_bytes());
+    req[4..8].copy_from_slice(&sub.to_le_bytes());
+    req[8..12].copy_from_slice(&CMD_GPU_GET_FABRIC_PROBE_STATE.to_le_bytes());
+    req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+    assert!(!node.gsp_forward_allowed(&user, escape::RM_CONTROL, &req));
+    let call = Call {
+        caller: user,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+    crate::rmapi::abi::set_thread_override(None);
+
+    assert_eq!(rc, 0);
+    assert_eq!(word(&top, 28), 0);
+    assert!(params.iter().all(|&b| b == 0));
+    assert!(node.server.resource_meta(cl, dev).is_some());
+    assert!(node.server.resource_meta(cl, sub).is_some());
+
+    let mut no_os = crate::rmapi::memory::NoOs;
+    let mut no_eng = crate::rmapi::channel::NoEngine;
+    assert!(node.close_client_full(&mut no_os, &mut no_eng, cl));
+    assert!(node.classes.find(cl, dev).is_none());
+    assert!(node.classes.find(cl, sub).is_none());
+}
+
+#[test]
 fn gr_tpc_mask_takes_physical_gpc_id_when_a_gpc_is_fused() {
     let check = |fs: GrFloorsweeping, gr: &[(u32, u32)], fermi: &[(u32, u32)]| {
         let mut node = Box::new(Node::new());
