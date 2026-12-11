@@ -2108,16 +2108,14 @@ pub(crate) fn pre(
         // `BIOS_GET_INFO_V2` (`0x2080_0810`: count, 15 inline `{ index, data }`, 124 bytes).
         // `count > 15` returns `OUT_OF_RANGE`; `count == 0` passes on to V2 without a list.
         0x2080_0802 if params.len() >= 16 => {
-            let n = match nv_rs_core::rmapi::gpu::v1_info_list_count(
+            let Some(n) = v1_info_list_or_reply(
+                top,
                 params,
                 nested,
                 nv_rs_core::rmapi::gpu::BIOS_INFO_MAX_SIZE,
-            ) {
-                Ok(n) => n,
-                Err(st) => {
-                    wr(top, 28, st.0);
-                    return Some(0);
-                }
+                true,
+            ) else {
+                return Some(0);
             };
             let v2 = scratch(124);
             wr(v2, 0, n as u32);
@@ -2244,16 +2242,8 @@ pub(crate) fn pre(
         0x2080_0101 if params.len() >= 16 => {
             let bytes = gsp_param_size(0x2080_0102);
             let max = bytes.saturating_sub(4) / 8;
-            let n = match nv_rs_core::rmapi::gpu::v1_info_list_count(params, nested, max) {
-                Ok(0) => {
-                    wr(top, 28, ST_INVALID_ARGUMENT);
-                    return Some(0);
-                }
-                Ok(n) => n,
-                Err(st) => {
-                    wr(top, 28, st.0);
-                    return Some(0);
-                }
+            let Some(n) = v1_info_list_or_reply(top, params, nested, max, false) else {
+                return Some(0);
             };
             let v2 = scratch(bytes);
             wr(v2, 0, n as u32);
@@ -2739,6 +2729,30 @@ fn ce_get_caps_v2_gsp(
 /// Translates deprecated v1 `NV2080_CTRL_CMD_FB_GET_INFO` (`0x2080_1301`, 16 B + nested
 /// `{ index, data }[count]`) through GSP-RM `0x2080_1303` (`FB_GET_INFO_V2`, 1028 B) and
 /// applies `patch_fb_info_v2_heap` for client-side VRAM accounting.
+/// Validates a v1 `{ count, listPtr }` header via [`v1_info_list_count`] /
+/// [`v1_info_list_nonzero_count`], writing the RM error status to `top` on failure.
+#[inline(never)]
+fn v1_info_list_or_reply(
+    top: &mut [u8],
+    params: &[u8],
+    nested: &[u8],
+    max: usize,
+    allow_zero: bool,
+) -> Option<usize> {
+    let res = if allow_zero {
+        nv_rs_core::rmapi::gpu::v1_info_list_count(params, nested, max)
+    } else {
+        nv_rs_core::rmapi::gpu::v1_info_list_nonzero_count(params, nested, max)
+    };
+    match res {
+        Ok(n) => Some(n),
+        Err(st) => {
+            wr(top, 28, st.0);
+            None
+        }
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn fb_get_info_v1_gsp(
@@ -2751,20 +2765,14 @@ fn fb_get_info_v1_gsp(
     params: &[u8],
     nested: &mut [u8],
 ) -> Option<i32> {
-    let n = match nv_rs_core::rmapi::gpu::v1_info_list_count(
+    let Some(n) = v1_info_list_or_reply(
+        top,
         params,
         nested,
         nv_rs_core::rmapi::gpu::FB_INFO_MAX_LIST_SIZE,
-    ) {
-        Ok(0) => {
-            wr(top, 28, ST_INVALID_ARGUMENT);
-            return Some(0);
-        }
-        Ok(n) => n,
-        Err(st) => {
-            wr(top, 28, st.0);
-            return Some(0);
-        }
+        false,
+    ) else {
+        return Some(0);
     };
     let v2 = scratch(1028);
     wr(v2, 0, n as u32);
@@ -3006,20 +3014,14 @@ fn bus_get_info_v1_gsp(
     params: &[u8],
     nested: &mut [u8],
 ) -> Option<i32> {
-    let n = match nv_rs_core::rmapi::gpu::v1_info_list_count(
+    let Some(n) = v1_info_list_or_reply(
+        top,
         params,
         nested,
         nv_rs_core::rmapi::gpu::BUS_INFO_MAX_LIST_SIZE,
-    ) {
-        Ok(0) => {
-            wr(top, 28, ST_INVALID_ARGUMENT);
-            return Some(0);
-        }
-        Ok(n) => n,
-        Err(st) => {
-            wr(top, 28, st.0);
-            return Some(0);
-        }
+        false,
+    ) else {
+        return Some(0);
     };
     let v2 = scratch(420);
     wr(v2, 0, n as u32);

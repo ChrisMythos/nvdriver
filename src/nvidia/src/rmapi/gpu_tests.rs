@@ -22400,8 +22400,8 @@ mod pr10_tests {
     fn v1_info_list_convert_to_v2_bounds_match_stock() {
         use crate::rmapi::gpu::{
             bus_info_v1, bus_info_v2, fb_info_v1_with_usable, v1_info_list_count,
-            BIOS_INFO_MAX_SIZE, BUS_INFO_MAX_LIST_SIZE, CMD_BIOS_INFO, CMD_BUS_INFO,
-            CMD_FB_INFO_V1, FB_INFO_MAX_LIST_SIZE,
+            v1_info_list_nonzero_count, BIOS_INFO_MAX_SIZE, BUS_INFO_MAX_LIST_SIZE, CMD_BIOS_INFO,
+            CMD_BUS_INFO, CMD_FB_INFO_V1, FB_INFO_MAX_LIST_SIZE,
         };
         use crate::rmapi::nvml_ctrl;
         use crate::rmapi::status;
@@ -22439,6 +22439,18 @@ mod pr10_tests {
         );
         assert_eq!(
             v1_info_list_count(&make_v1(15, 0x1000), &[0u8; 120], BIOS_INFO_MAX_SIZE),
+            Ok(15)
+        );
+        assert_eq!(
+            v1_info_list_nonzero_count(&make_v1(0, 0), &[], 15),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            v1_info_list_nonzero_count(&make_v1(0, 0x1000), &[], 15),
+            Err(status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            v1_info_list_nonzero_count(&make_v1(15, 0x1000), &[0u8; 120], BIOS_INFO_MAX_SIZE),
             Ok(15)
         );
 

@@ -808,12 +808,11 @@ pub fn bios_info_v1_with_version(
     params: &[u8],
     nested: &mut [u8],
 ) -> NvStatus {
-    let count = match crate::rmapi::gpu::v1_info_list_count(
+    let count = match crate::rmapi::gpu::v1_info_list_nonzero_count(
         params,
         nested,
         crate::rmapi::gpu::BIOS_INFO_MAX_SIZE,
     ) {
-        Ok(0) => return status::INVALID_ARGUMENT,
         Ok(n) => n,
         Err(st) => return st,
     };
