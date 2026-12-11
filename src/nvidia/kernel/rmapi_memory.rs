@@ -1641,14 +1641,11 @@ pub unsafe extern "C" fn nv_rs_sysmem_pool_push(page: *mut c_void) -> bool {
     }
 }
 
-/// Transfers up to 32 hottest pages into caller-owned output storage.
+/// Transfers up to `limit` hottest pages into caller-owned output storage.
 /// The C caller holds the pool mutex and clears every returned page outside it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_sysmem_pool_pop_batch(
-    out: *mut *mut c_void,
-    limit: u32,
-) -> u32 {
-    if out.is_null() || limit == 0 || limit > 32 {
+pub unsafe extern "C" fn nv_rs_sysmem_pool_pop_batch(out: *mut *mut c_void, limit: u32) -> u32 {
+    if out.is_null() || limit == 0 {
         return 0;
     }
     let pool = unsafe { &mut *ptr::addr_of_mut!(SYSMEM_POOL) };
