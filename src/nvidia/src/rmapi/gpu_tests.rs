@@ -6756,6 +6756,45 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
     assert!(node.close_client_full(&mut no_os, &mut no_eng, cl));
     assert!(node.classes.find(cl, dev).is_none());
     assert!(node.classes.find(cl, sub).is_none());
+
+    // Preserve non-OK status from `ensure_server_host_target` (e.g. a forwarded subdevice whose
+    // parent device is absent returns INVALID_OBJECT_PARENT rather than OBJECT_NOT_FOUND).
+    let cl2 = root(&mut node, &user);
+    let orphan_sub = 0x2080_0042u32;
+    node.classes
+        .insert_entry(Entry {
+            client: cl2,
+            handle: orphan_sub,
+            parent: 0x80_0042,
+            kind: Kind::Subdevice,
+            gpu_id: 0xb300,
+            instance: 0,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            is_notifier: false,
+        })
+        .unwrap();
+    let mut req2 = [0u8; 0x20];
+    req2[0..4].copy_from_slice(&cl2.to_le_bytes());
+    req2[4..8].copy_from_slice(&orphan_sub.to_le_bytes());
+    req2[8..12].copy_from_slice(&CMD_GPU_GET_FABRIC_PROBE_STATE.to_le_bytes());
+    req2[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    req2[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+    let (rc2, top2) = escape_call(&mut node, &call, &req2, &mut params);
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(rc2, 0);
+    assert_eq!(word(&top2, 28), status::INVALID_OBJECT_PARENT.0);
 }
 
 #[test]
