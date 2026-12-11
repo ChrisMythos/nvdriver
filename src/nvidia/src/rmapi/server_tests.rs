@@ -860,6 +860,32 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
     );
     assert!(!gsp_host_side_control(0x2080_1303));
     assert!(!gsp_host_side_control(0x90e6_0102));
+
+    // The GSP-RM escape fallback must never forward host-side 0x2a controls (including 0x2080_01a3)
+    // when an active GSP session exists; short (< 12 B) buffers stay governed by ownership alone.
+    let mut node = std::boxed::Box::new(super::node::ControlNode::<4, 16>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mine = client_for(&mut node.server, &mut objects, &CALLER);
+    for host_cmd in [
+        0x0080_1401,
+        0x0080_1402,
+        0x2080_8165,
+        0x2080_183c,
+        0x2080_0195,
+        0x2080_01a3,
+    ] {
+        let top = escape_top(&[mine, 0xcaf0_0001, host_cmd, 0, 0, 0, 0, 0]);
+        assert!(
+            !node.gsp_forward_allowed(&CALLER, 0x2a, &top),
+            "host-side cmd {host_cmd:#x} must not forward to GSP-RM"
+        );
+    }
+    let normal_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_0102, 0, 0, 0, 0, 0]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &normal_top));
+    let short_top = escape_top(&[mine, 0xcaf0_0001]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &short_top));
 }
 
 #[test]
