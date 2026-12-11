@@ -287,6 +287,10 @@ pub(crate) struct Ga10xGpu {
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
+    /// Parsed `NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE` (`0x2080_1112`) entries (engine type,
+    /// runlist, PBDMA list) for GRCE partner & async copy-engine selection (`ga10x_kchan`).
+    pub engines: [nv_rs_core::gpu::kchan::DeviceInfoEngine; 64],
+    pub num_engines: usize,
     /// Display instance memory (64 KiB VRAM, registered via `0x2080_0a49`).
     pub disp_instmem_pa: u64,
     /// Bound display context DMAs in `disp_instmem_pa` (hash table `[0..0x2000)`, descriptors `[0x2000..0x10000)`).
@@ -616,6 +620,33 @@ impl Ga10xGpu {
         }
     }
 
+    /// Returns `(channel_class, copy_engine_class)` for kernel CE channels across all GSP-RM
+    /// generations (Turing through Blackwell/Rubin).
+    #[allow(dead_code)]
+    pub(crate) fn ce_classes(&self) -> Option<nv_rs_core::gpu::kchan::Classes> {
+        let profile = self.boot_id().profile()?;
+        Some(nv_rs_core::gpu::kchan::Classes {
+            channel: u32::from(profile.channel_class),
+            copy: u32::from(profile.copy_engine_class),
+        })
+    }
+
+    /// True on GB20x (Blackwell 2), where `kfifoGenerateWorkSubmitTokenHal_GB202` sets bit 30.
+    #[allow(dead_code)]
+    pub(crate) fn is_gb20x(&self) -> bool {
+        self.boot_id().arch_family()
+            == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2)
+    }
+
+    /// Ensures GSP-RM's device-info table (`0x2080_1112`) has been queried into `self.engines`.
+    #[allow(dead_code)]
+    pub(crate) fn ensure_device_info(&mut self) -> Result<(), i32> {
+        if self.num_engines == 0 {
+            self.device_info()?;
+        }
+        Ok(())
+    }
+
     /// GSP-RM 615.71.09 (`ga10x_gsp_rm=615`).
     pub(crate) fn gmc(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).gmc }
@@ -659,6 +690,8 @@ impl Ga10xGpu {
     }
 
     /// `GSP_RM_ALLOC` (`rpc_gsp_rm_alloc_v03_00`): the RM status, with the parameters GSP-RM wrote back.
+    /// Reconciles (or rejects with `EBUSY`) any retained kernel VA entry occupying `(client, object)`
+    /// before creating a new firmware object of any class under that key.
     #[inline(never)]
     pub fn rm_alloc(
         &mut self,
@@ -668,6 +701,9 @@ impl Ga10xGpu {
         class: u32,
         params: &mut [u8],
     ) -> Result<u32, i32> {
+        if object != 0 {
+            crate::ga10x_objects::reconcile_retained_vas(self, client, object)?;
+        }
         let h = RM_ALLOC_HEADER_BYTES;
         let len = params.len();
         let b = self.scratch(h + len)?;
@@ -814,12 +850,17 @@ impl Ga10xGpu {
 
     /// `ALLOC_MEMORY` (`rpc_alloc_memory_v13_01`, `func::ALLOC_MEMORY = 0x04`): registers a
     /// contiguous physical/DMA memory descriptor with GSP-RM, returning the RM status.
+    /// Reconciles (or rejects with `EBUSY`) any retained kernel VA entry occupying
+    /// `(hdr.client, hdr.memory)` before registering a new firmware object under that key.
     #[inline(never)]
     pub fn rm_alloc_memory_contiguous(
         &mut self,
         hdr: &nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader,
         phys_addr: u64,
     ) -> Result<u32, i32> {
+        if hdr.memory != 0 {
+            crate::ga10x_objects::reconcile_retained_vas(self, hdr.client, hdr.memory)?;
+        }
         let len = nv_rs_core::gpu::gsp_rpc::ALLOC_MEMORY_HEADER_BYTES + 8;
         let b = self.scratch(len)?;
         hdr.encode(&[phys_addr], b).map_err(|_| EINVAL)?;
@@ -834,16 +875,20 @@ impl Ga10xGpu {
         for (o, v) in [(0usize, client), (4, parent), (8, object)] {
             fw::wr32(b, o, v).map_err(|_| EINVAL)?;
         }
-        let (res, _) = self.rpc_scratch(function::FREE, FREE_PAYLOAD_BYTES)?;
+        let (res, n) = self.rpc_scratch(function::FREE, FREE_PAYLOAD_BYTES)?;
+        if res != 0 {
+            return Ok(res);
+        }
+        if n < FREE_PAYLOAD_BYTES {
+            return Err(EIO);
+        }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        Ok(if res != 0 {
-            res
-        } else {
-            fw::rd32(b, 12).unwrap_or(0x40)
-        })
+        Ok(fw::rd32(b, 12).unwrap_or(0x40))
     }
 
     /// `DUP_OBJECT` (`rpc_dup_object_v03_00` / `NVOS55_PARAMETERS_v03_00`, 28 bytes): the RM status.
+    /// Reconciles (or rejects with `EBUSY`) any retained kernel VA entry occupying
+    /// `(dst_client, dst_object)` before duplicating any firmware object under that key.
     #[inline(never)]
     pub fn rm_dup_object(
         &mut self,
@@ -854,6 +899,9 @@ impl Ga10xGpu {
         src_object: u32,
         flags: u32,
     ) -> Result<u32, i32> {
+        if dst_object != 0 {
+            crate::ga10x_objects::reconcile_retained_vas(self, dst_client, dst_object)?;
+        }
         let b = self.scratch(DUP_OBJECT_PAYLOAD_BYTES)?;
         for (o, v) in [
             (0usize, dst_client),
@@ -1564,20 +1612,25 @@ impl Ga10xGpu {
     }
 
     /// `NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE` (0x20801112): baseIndex, numEntries, bMore, then 32 entries of
-    /// { engineData[16] (RM_ENGINE_TYPE 2, RUNLIST 3), pbdmaIds[2], pbdmaFaultIds[2], numPbdmas, engineName[16] }.
+    /// { engineData[16|17|18] (RM_ENGINE_TYPE 2, RUNLIST 3), pbdmaIds[2], pbdmaFaultIds[2], numPbdmas, engineName[16] }.
     #[inline(never)]
     fn device_info(&mut self) -> Result<(), i32> {
         use nv_rs_core::gpu::gsp_gmc::rm_layout;
-        // NV2080_CTRL_FIFO_DEVICE_ENTRY: 100 bytes on 580, 104 on 615 (engineData 16 -> 17)
-        let (len, stride) = if self.gmc() {
+        // NV2080_CTRL_FIFO_DEVICE_ENTRY: 100 bytes on 580, 104 on 615, 108 on 620.85/621.73.
+        let (len, stride, entries_off, eng_off, rl_off) = if self.gmc() {
             (
                 rm_layout::device_info_table_bytes(),
                 rm_layout::device_info_entry_bytes(),
+                rm_layout::device_info_entries(),
+                rm_layout::engine_info_type_rm_engine_type() * 4,
+                rm_layout::engine_info_type_runlist() * 4,
             )
         } else {
-            (0xc + 32 * 100, 100)
+            (0xc + 32 * 100, 100, 0xc, 8, 12)
         };
         let mut p = crate::ga10x_mem::params(len)?;
+        self.num_engines = 0;
+        let mut count = 0usize;
         let mut base = 0u32;
         for _ in 0..4 {
             let b = p.get();
@@ -1586,12 +1639,27 @@ impl Ga10xGpu {
             self.internal_control(0x2080_1112, &mut b[..len])?;
             let n = fw::rd32(b, 4).unwrap_or(0).min(32);
             for i in 0..n as usize {
-                let e = 0xc + stride * i;
-                let t = fw::rd32(b, e + 8).unwrap_or(u32::MAX) as usize;
-                let rl = fw::rd32(b, e + 12).unwrap_or(0);
-                if t < self.runlist.len() {
-                    self.runlist[t] = rl as u8;
-                    self.runlist_valid[t] = true;
+                let e = entries_off + stride * i;
+                let t = fw::rd32(b, e + eng_off).unwrap_or(u32::MAX);
+                let rl = fw::rd32(b, e + rl_off).unwrap_or(0);
+                if (t as usize) < self.runlist.len() {
+                    self.runlist[t as usize] = rl as u8;
+                    self.runlist_valid[t as usize] = true;
+                }
+                if count < self.engines.len() && stride >= 36 {
+                    // Tail layout invariant across 580 (100 B), 615 (104 B), 620/621 (108 B):
+                    // pbdmaIds[2] at stride-36, pbdmaFaultIds[2] at stride-28,
+                    // numPbdmas at stride-20, engineName[16] at stride-16.
+                    let pbdma0 = fw::rd32(b, e + stride - 36).unwrap_or(0);
+                    let pbdma1 = fw::rd32(b, e + stride - 32).unwrap_or(0);
+                    let num_pbdmas = fw::rd32(b, e + stride - 20).unwrap_or(0);
+                    self.engines[count] = nv_rs_core::gpu::kchan::DeviceInfoEngine {
+                        rm_engine_type: t,
+                        runlist: rl,
+                        pbdma: [pbdma0, pbdma1],
+                        num_pbdmas,
+                    };
+                    count += 1;
                 }
             }
             if fw::rd8(b, 8).unwrap_or(0) == 0 {
@@ -1599,6 +1667,7 @@ impl Ga10xGpu {
             }
             base += n;
         }
+        self.num_engines = count;
         ga10x_gsp::note(
             self.pci,
             b"runlists: GR0, CE2, NVDEC0, NVENC0\0",
@@ -2907,6 +2976,39 @@ mod tests {
                 Ok((timeout, false))
             );
         }
+    }
+
+    #[test]
+    fn copy_server_reserved_pdes_timeout_is_ambiguous_via_page_directory_control() {
+        let gpu_id = 0x0007_0004u32;
+        let timeout = nv_rs_core::rmapi::status::TIMEOUT.0;
+        let mut reply = [0u8; RM_CONTROL_HEADER_BYTES];
+        fw::wr32(&mut reply, 8, 0x90f1_0106).unwrap();
+        fw::wr32(&mut reply, 12, timeout).unwrap();
+
+        let staged_res = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &reply)],
+            |gsp| {
+                with_test_control_gpu(gpu_id, gsp, || {
+                    let g = get(gpu_id).unwrap();
+                    let mut p = [0u8; 0xb8];
+                    g.rm_control_staged(0xc1e0_0004, 0x90f1_0004, 0x90f1_0106, &mut p)
+                })
+            },
+        );
+        assert_eq!(staged_res, Ok(timeout));
+
+        let pd_res = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &reply)],
+            |gsp| {
+                with_test_control_gpu(gpu_id, gsp, || {
+                    let g = get(gpu_id).unwrap();
+                    let mut p = [0u8; 0xb8];
+                    g.rm_page_directory_control(0xc1e0_0004, 0x90f1_0004, 0x90f1_0106, &mut p)
+                })
+            },
+        );
+        assert_eq!(pd_res, Err((ga10x_gsp::ETIMEDOUT, true)));
     }
 
     #[test]

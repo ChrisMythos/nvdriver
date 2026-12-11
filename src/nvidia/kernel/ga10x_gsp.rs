@@ -5389,6 +5389,49 @@ pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&m
 }
 
 #[cfg(test)]
+pub(crate) fn with_test_rm_replies<T>(
+    replies: &[(u32, &[u8])],
+    run: impl FnOnce(&mut Ga10xGsp) -> T,
+) -> T {
+    let total_pages = 32u64;
+    let queues = fw::Queues::new(total_pages * GSP_PAGE);
+    let mut shm = std::vec![0u32; queues.total_bytes() as usize / 4];
+    let mut elem = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.queues = queues;
+    gsp.shm_cpu = shm.as_mut_ptr().cast();
+    gsp.shm_bytes = queues.total_bytes() as usize;
+    gsp.elem = elem.as_mut_ptr();
+    gsp.running = true;
+
+    let mut wptr = 0u32;
+    for (idx, &(function, payload)) in replies.iter().enumerate() {
+        let mut framed = std::vec![0u8; fw::MAX_ELEMENT_BYTES];
+        let len = fw::frame_element_abi(&mut framed, function, payload, idx as u32, idx as u32, RPC_ABI)
+            .unwrap();
+        let hdr = fw::element_header_bytes(RPC_ABI);
+        fw::wr32(&mut framed, hdr + 16, 0).unwrap(); // rpc_result = 0 (reply)
+        fw::wr32(&mut framed, hdr + 20, 0).unwrap(); // rpc_result_private = 0
+        fw::wr32(&mut framed, 32, 0).unwrap();
+        let mut sum = 0u64;
+        for w in 0..len / 8 {
+            sum ^= fw::rd64(&framed, w * 8).unwrap();
+        }
+        fw::wr32(&mut framed, 32, ((sum >> 32) ^ sum) as u32).unwrap();
+        let pages = (len as u64).div_ceil(GSP_PAGE) as u32;
+        assert!(wptr + pages < queues.count);
+        gsp.shm_write(queues.msgq_entry(wptr), &framed[..len]).unwrap();
+        wptr += pages;
+    }
+    gsp.shm_wr32(queues.msgq_write_ptr(), wptr).unwrap();
+
+    let result = run(gsp);
+    assert_eq!(gsp.shm_rd32(queues.msgq_read_ptr()), wptr);
+    result
+}
+
+#[cfg(test)]
 #[test]
 fn stale_prelaunch_cleanup_retains_programmed_flush_dma() {
     let mut state = alloc_state().unwrap();
