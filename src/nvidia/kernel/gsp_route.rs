@@ -494,6 +494,15 @@ fn direct_sched_status(reply: Result<u32, (i32, bool)>) -> Option<u32> {
     }
 }
 
+fn interleave_staged_error_status(table_nice: bool, reply: Result<u32, (i32, bool)>) -> u32 {
+    let raw = match reply {
+        Ok(st) => st,
+        Err((e, _)) if e == crate::ga10x_gsp::ETIMEDOUT => ST_TIMEOUT,
+        Err(_) => ST_INVALID_STATE,
+    };
+    nv_rs_core::gpu_nice::interleave_rpc_error_status(table_nice, nv_rs_abi::NvStatus(raw)).0
+}
+
 #[inline]
 fn classify_ga10x_interleave_result(
     r: Result<u32, (i32, bool)>,
@@ -1999,15 +2008,7 @@ pub(crate) fn pre(
                 if is_ga10x_ambiguous_staged(r) {
                     node.gpu_nice.invalidate_tsg_by_obj(client, object, eff_lvl);
                 }
-                let rpc_st = nv_rs_abi::NvStatus(match r {
-                    Ok(st) => st,
-                    Err(_) => ST_INVALID_STATE,
-                });
-                wr(
-                    top,
-                    28,
-                    nv_rs_core::gpu_nice::interleave_rpc_error_status(table_nice, rpc_st).0,
-                );
+                wr(top, 28, interleave_staged_error_status(table_nice, r));
             }
             return Some(0);
         }
@@ -8440,6 +8441,26 @@ mod tests {
         assert_eq!(
             classify_ga10x_interleave_result(Err((ETIMEDOUT, true))),
             (SchedSyncOutcome::PartialUnknown, true)
+        );
+    }
+
+    #[test]
+    fn interleave_staged_error_status_preserves_620_timeouts() {
+        for reply in [Ok(ST_TIMEOUT), Err((ETIMEDOUT, true)), Err((ETIMEDOUT, false))] {
+            assert_eq!(interleave_staged_error_status(true, reply), ST_NOT_SUPPORTED);
+            assert_eq!(interleave_staged_error_status(false, reply), ST_TIMEOUT);
+        }
+        assert_eq!(
+            interleave_staged_error_status(true, Err((ENODEV, true))),
+            ST_NOT_SUPPORTED
+        );
+        assert_eq!(
+            interleave_staged_error_status(false, Err((ENODEV, true))),
+            ST_INVALID_STATE
+        );
+        assert_eq!(
+            interleave_staged_error_status(false, Ok(ST_INVALID_ARGUMENT)),
+            ST_INVALID_ARGUMENT
         );
     }
 }
