@@ -2605,7 +2605,7 @@ impl Ga10xGsp {
             records += 1;
             let t = match self.recv_gmc() {
                 Ok(GmcRx::Record(t)) => t,
-                Ok(GmcRx::Empty | GmcRx::Incomplete) | Err(_) => break,
+                Ok(GmcRx::Empty | GmcRx::Incomplete | GmcRx::Deferred) | Err(_) => break,
             };
             let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
             match gsp_gmc::classify_status_record(t, status_payload(elem), 0, u32::MAX) {
@@ -3001,7 +3001,7 @@ impl Ga10xGsp {
                 if self.posted_count > 0 {
                     unsafe { nv_rs_rmapi_engine_events_later() };
                 }
-                if out.posted_full {
+                if out.posted_full || out.deferred {
                     return Err(EBUSY);
                 }
                 match res {
@@ -4652,6 +4652,8 @@ enum GmcRx {
     Empty,
     /// The head record is not yet published whole: left queued.
     Incomplete,
+    /// The head record is a blocking GMCAPI request (e.g. `EXEC_HS_BINARY`) deferred by a non-blocking drain: left queued.
+    Deferred,
 }
 
 /// How a `drain_gmc` ended, for a caller that waits on a condition between drains.
@@ -4665,6 +4667,8 @@ struct DrainOut {
     rx_failed: bool,
     /// Stopped early because `POSTED_EVENT_RING` reached capacity so unread firmware records stay intact.
     posted_full: bool,
+    /// Stopped early because the head record was a blocking `EXEC_HS_BINARY` request left queued.
+    deferred: bool,
 }
 
 /// The payload of the status record `recv_gmc` left in `elem`: its logical length is the element header's
@@ -4875,6 +4879,11 @@ impl Ga10xGsp {
     /// retirement of a record's declared elements never passes ones it did not read).
     #[inline(never)]
     fn recv_gmc(&mut self) -> Result<GmcRx, i32> {
+        self.recv_gmc_with(false)
+    }
+
+    #[inline(never)]
+    fn recv_gmc_with(&mut self, defer_exec_hs_binary: bool) -> Result<GmcRx, i32> {
         let (cmd, stat) = Self::stat_queue_offset_gmc();
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let mut mem = ShmMem {
@@ -4883,7 +4892,15 @@ impl Ga10xGsp {
             cmd,
             stat,
         };
-        let r = msgq_gmc::receive_status_whole(&mut self.mq, &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)), &mut mem, elem);
+        let defer_cmd =
+            defer_exec_hs_binary.then_some(nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::EXEC_HS_BINARY);
+        let r = msgq_gmc::receive_status_whole_with_defer(
+            &mut self.mq,
+            &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)),
+            &mut mem,
+            elem,
+            defer_cmd,
+        );
         match r {
             Ok(msgq_gmc::Received::Record(t)) => {
                 self.gmc_rx_stalls = 0;
@@ -4893,6 +4910,7 @@ impl Ga10xGsp {
                 self.gmc_rx_stalls = 0;
                 Ok(GmcRx::Empty)
             }
+            Ok(msgq_gmc::Received::Deferred) => Ok(GmcRx::Deferred),
             Ok(msgq_gmc::Received::Incomplete) => {
                 // counted against the deferred passes, so a record GSP never completes does not keep them going
                 if self.gmc_rx_stalls == 0 {
@@ -4998,7 +5016,7 @@ impl Ga10xGsp {
         expected: u32,
         seq: u32,
         end: u64,
-        respect_posted_cap: bool,
+        non_blocking: bool,
         out: &mut DrainOut,
     ) -> Result<bool, i32> {
         use gsp_gmc::StatusRecord;
@@ -5006,18 +5024,22 @@ impl Ga10xGsp {
             if out.records > 0 && now_ns() > end {
                 return Ok(false);
             }
-            if respect_posted_cap && (self.posted_count as usize) >= POSTED_EVENT_RING {
+            if non_blocking && (self.posted_count as usize) >= POSTED_EVENT_RING {
                 out.posted_full = true;
                 unsafe { nv_rs_rmapi_engine_events_later() };
                 return Ok(false);
             }
-            let t = match self.recv_gmc().inspect_err(|_| out.rx_failed = true)? {
+            let t = match self.recv_gmc_with(non_blocking).inspect_err(|_| out.rx_failed = true)? {
                 GmcRx::Record(t) => t,
                 GmcRx::Empty => {
                     out.empty = true;
                     return Ok(false);
                 }
                 GmcRx::Incomplete => return Ok(false),
+                GmcRx::Deferred => {
+                    out.deferred = true;
+                    return Ok(false);
+                }
             };
             out.records = out.records.saturating_add(1);
             let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };

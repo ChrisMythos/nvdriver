@@ -274,6 +274,9 @@ struct Mirror {
     /// True once an ambiguous/timed-out `0x0080_1909` RPC left GSP-RM's refcount unknown;
     /// disables local short-circuiting so subsequent calls forward directly to GSP-RM.
     cuda_limit_desynced: bool,
+    /// Per-`CLASS_ROOT` earliest retry timestamp (`now_ns`) after a definite non-timeout RM
+    /// failure, so another retained root on the same responsive GPU is not starved behind it.
+    retry_after_ns: u64,
     /// Intrusive hash-chain next slot (`0` = end, else `slot_index + 1`) for `class != CLASS_ROOT`.
     next: u16,
 }
@@ -304,6 +307,7 @@ const EMPTY: Mirror = Mirror {
     descendant_alloc_key: 0,
     cuda_limit_refcnt: 0,
     cuda_limit_desynced: false,
+    retry_after_ns: 0,
     next: 0,
 };
 
@@ -629,16 +633,39 @@ fn gpu_in_retry_backoff(gpu: u32, now_ns: u64) -> bool {
         .any(|b| b.used && b.gpu == gpu && now_ns < b.next_retry_ns)
 }
 
-fn gpu_retry_backoff_remaining_ms(gpu: u32, now_ns: u64) -> u32 {
+fn remaining_backoff_ms(next_retry_ns: u64, now_ns: u64) -> Option<u32> {
     const MAX_MS: u32 = (RETRY_COOLDOWN_NS / 1_000_000) as u32;
-    let Some(slot) = retry_backoff().iter().find(|b| b.used && b.gpu == gpu) else {
-        return 1_000;
-    };
-    if now_ns >= slot.next_retry_ns {
-        return 1_000;
+    if now_ns >= next_retry_ns {
+        return None;
     }
-    let rem_ms = (slot.next_retry_ns - now_ns).div_ceil(1_000_000);
-    rem_ms.clamp(1, u64::from(MAX_MS)) as u32
+    let rem_ms = (next_retry_ns - now_ns).div_ceil(1_000_000);
+    Some(rem_ms.clamp(1, u64::from(MAX_MS)) as u32)
+}
+
+fn note_retained_root_backoff(gpu: u32, client: u32, now_ns: u64, cooldown_ns: u64) {
+    let until = now_ns.saturating_add(cooldown_ns);
+    let hi = mirror_hi();
+    for m in table()[..hi].iter_mut() {
+        if m.used && m.class == CLASS_ROOT && m.gpu == gpu && m.client == client {
+            m.retry_after_ns = m.retry_after_ns.max(until);
+        }
+    }
+}
+
+fn note_async_retained_failure(
+    gpu: u32,
+    client: u32,
+    res: Result<u32, i32>,
+    now_ns: u64,
+    cooldown_ns: u64,
+) {
+    // Definite prompt per-root RM failures back off only that root so sibling retained roots on
+    // the same responsive GPU still get a turn; transport errors/timeouts arm GPU-wide backoff.
+    if matches!(res, Ok(st) if st != 0 && !is_gsp_rpc_timeout(Ok(st))) {
+        note_retained_root_backoff(gpu, client, now_ns, cooldown_ns);
+    } else {
+        note_gpu_retry_backoff(gpu, now_ns, cooldown_ns);
+    }
 }
 
 fn note_gpu_retry_backoff(gpu: u32, now_ns: u64, cooldown_ns: u64) {
@@ -1293,6 +1320,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
+        retry_after_ns: 0,
         next: 0,
     };
     if add(root) {
@@ -4179,6 +4207,7 @@ fn post_dup_object(
         descendant_alloc_key: src_m.descendant_alloc_key,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
+        retry_after_ns: 0,
         next: 0,
     };
     if let Err(st) = record(g, m) {
@@ -5825,6 +5854,7 @@ fn post_alloc(
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
+        retry_after_ns: 0,
         next: 0,
     };
     match class {
@@ -8448,9 +8478,9 @@ where
                 // Do not clear a newer cooldown armed after this probe started.
                 finish_retained_root_drop(gpu_nice, p.gpu, p.client, Some(p.backoff_gen));
             }
-            AsyncFreePoll::Ready(Ok(_) | Err(_)) => {
+            AsyncFreePoll::Ready(res) => {
                 pending_retained_probes()[idx] = EMPTY_RETAINED_PROBE;
-                note_gpu_retry_backoff(p.gpu, now, cooldown_ns);
+                note_async_retained_failure(p.gpu, p.client, res, now, cooldown_ns);
             }
             AsyncFreePoll::Pending => {
                 if now >= p.deadline_ns {
@@ -8477,6 +8507,7 @@ where
         if has_pending_retained_probe(gpu)
             || submitted_gpus[..submitted_len].contains(&gpu)
             || gpu_in_retry_backoff(gpu, now)
+            || now < e.retry_after_ns
         {
             continue;
         }
@@ -8493,8 +8524,8 @@ where
                     AsyncFreePoll::Ready(Ok(0)) => {
                         finish_retained_root_drop(gpu_nice, gpu, client, Some(backoff_gen));
                     }
-                    AsyncFreePoll::Ready(Ok(_) | Err(_)) => {
-                        note_gpu_retry_backoff(gpu, now, cooldown_ns);
+                    AsyncFreePoll::Ready(res) => {
+                        note_async_retained_failure(gpu, client, res, now, cooldown_ns);
                     }
                     AsyncFreePoll::Pending => {
                         if let Some(slot) = pending_retained_probes().iter_mut().find(|s| !s.used) {
@@ -8615,10 +8646,22 @@ fn next_retained_retry_delay_ms_with(
         if !m.used || m.class != CLASS_ROOT || m.owner != retained_owner || m.quarantined {
             continue;
         }
-        let ms = if submitted_gpus.contains(&m.gpu) && !gpu_in_retry_backoff(m.gpu, now_ns) {
-            RETAINED_PROBE_POLL_MS
-        } else {
-            gpu_retry_backoff_remaining_ms(m.gpu, now_ns)
+        let gpu_wait = retry_backoff()
+            .iter()
+            .find(|b| b.used && b.gpu == m.gpu)
+            .and_then(|b| remaining_backoff_ms(b.next_retry_ns, now_ns));
+        let root_wait = remaining_backoff_ms(m.retry_after_ns, now_ns);
+        let ms = match (gpu_wait, root_wait) {
+            (Some(g), Some(r)) => g.max(r),
+            (Some(g), None) => g,
+            (None, Some(r)) => r,
+            (None, None) => {
+                if submitted_gpus.contains(&m.gpu) {
+                    RETAINED_PROBE_POLL_MS
+                } else {
+                    1_000
+                }
+            }
         };
         best = Some(best.map_or(ms, |cur| cur.min(ms)));
     }
@@ -9933,6 +9976,7 @@ pub(crate) fn modeset_gsp_register_mem(
             descendant_alloc_key: 0,
             cuda_limit_refcnt: 0,
             cuda_limit_desynced: false,
+            retry_after_ns: 0,
             next: 0,
         },
     )
@@ -10785,6 +10829,7 @@ mod tests {
 
     #[test]
     fn cuda_limit_native_fallback_syncs_mirror_on_success_and_keeps_rollback_on_failure() {
+        let _guard = MIRROR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::client::UserWrites;
         use nv_rs_core::rmapi::memory::NoOs;
@@ -14188,6 +14233,86 @@ mod tests {
         assert_eq!(delay, RETAINED_PROBE_POLL_MS);
         assert!(!gpu_in_retry_backoff(gpu, now_ns));
         assert!(has_client_root_on_gpu(gpu, cl4));
+
+        // 7. A definite per-root nonzero RM status keeps that root pinned with per-root backoff
+        // without arming a GPU-wide cooldown, so the next pass advances to another eligible root
+        // while preserving the one-submission-per-GPU limit.
+        clear_all_mirrors_for_test();
+        let cl_fail = 0xc1e2_0005u32;
+        let cl_ok = 0xc1e2_0006u32;
+        for cl in [cl_fail, cl_ok] {
+            assert!(add(Mirror {
+                gpu,
+                owner: retained_owner,
+                client: cl,
+                object: cl,
+                class: CLASS_ROOT,
+                unconfirmed: true,
+                ..EMPTY
+            }));
+        }
+        let mut probed = Vec::new();
+        let delay = step_retained_clients_async_with(
+            &mut gpu_nice,
+            retained_owner,
+            None,
+            RETRY_COOLDOWN_NS,
+            RETAINED_PROBE_TIMEOUT_NS,
+            || now_ns,
+            |_g, cl| {
+                probed.push(cl);
+                Ok(Some(777))
+            },
+            |_g, cl, _seq| {
+                if cl == cl_fail {
+                    AsyncFreePoll::Ready(Ok(0x57)) // definite non-timeout RM status
+                } else {
+                    AsyncFreePoll::Ready(Ok(0))
+                }
+            },
+            |g, s| cancelled.push((g, s)),
+        );
+        assert_eq!(probed, vec![cl_fail], "at most one submission per GPU per pass");
+        assert!(!gpu_in_retry_backoff(gpu, now_ns));
+        assert!(has_client_root_on_gpu(gpu, cl_fail));
+        assert!(has_client_root_on_gpu(gpu, cl_ok));
+        assert_eq!(
+            delay, RETAINED_PROBE_POLL_MS,
+            "sibling eligible root cl_ok must be scheduled in 100 ms"
+        );
+
+        now_ns += 100_000_000;
+        let delay = step_retained_clients_async_with(
+            &mut gpu_nice,
+            retained_owner,
+            None,
+            RETRY_COOLDOWN_NS,
+            RETAINED_PROBE_TIMEOUT_NS,
+            || now_ns,
+            |_g, cl| {
+                probed.push(cl);
+                Ok(Some(778))
+            },
+            |_g, cl, _seq| {
+                if cl == cl_ok {
+                    AsyncFreePoll::Ready(Ok(0))
+                } else {
+                    AsyncFreePoll::Ready(Ok(0x57))
+                }
+            },
+            |g, s| cancelled.push((g, s)),
+        );
+        assert_eq!(
+            probed,
+            vec![cl_fail, cl_ok],
+            "second pass must advance past failing cl_fail to cl_ok"
+        );
+        assert!(has_client_root_on_gpu(gpu, cl_fail));
+        assert!(!has_client_root_on_gpu(gpu, cl_ok));
+        assert!(
+            delay > RETAINED_PROBE_POLL_MS,
+            "with only per-root-backed-off cl_fail left, wait for its cooldown ({delay} ms)"
+        );
 
         clear_all_mirrors_for_test();
     }
