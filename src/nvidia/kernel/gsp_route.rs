@@ -6705,7 +6705,7 @@ fn purge_deferred_kcbs_gpu(gpu: u32) {
 
 /// Attempts to flush deferred kernel callbacks for `gpu` into `g.ev.kcb_ring`.
 /// Returns `true` if all deferred callbacks for `gpu` were queued, or `false` if the ring filled.
-fn flush_deferred_kcbs(g: &crate::ga10x::Ga10xGpu, gpu: u32) -> bool {
+pub(crate) fn flush_deferred_kcbs(g: &crate::ga10x::Ga10xGpu, gpu: u32) -> bool {
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
     for slot in buf.iter_mut() {
         if slot.used && slot.gpu == gpu {
@@ -10431,7 +10431,7 @@ mod tests {
         let gpu = 1u32;
         let client = 0xc1d0_0010u32;
         let ctxdma = 0x2000_0010u32;
-        let total = 770u32;
+        let total = 1100u32;
         let delivered = core::sync::atomic::AtomicU32::new(0);
         let mut node = Node::new();
         let lookup_source = |_src: u32| Some((Source::Notifier, gpu));
@@ -10475,9 +10475,26 @@ mod tests {
                 );
                 assert_eq!(take_events_later_calls(), 1);
                 assert!(has_deferred_kcbs(gpu));
+                let mut passes = 0u32;
                 loop {
-                    g.ev.dispatch_kernel_cbs();
-                    if flush_deferred_kcbs(g, gpu) && !g.ev.has_pending_kcb() {
+                    passes += 1;
+                    assert!(passes <= 8, "overflowed callbacks did not drain in time");
+                    let mut modeset_out = [crate::ga10x_events::PendingModeset {
+                        gpu_id: 0,
+                        vblank_heads: 0,
+                        plug_mask: 0,
+                        unplug_mask: 0,
+                    }; 4];
+                    // Drive retry() with g.ev.on == false (no post_now IRQ pass) to verify
+                    // overflowed callbacks still flush and dispatch outside RM locks.
+                    let count = crate::ga10x_events::retry(
+                        |_, _| panic!("post_now must not run while ev.on is false"),
+                        &mut modeset_out,
+                    );
+                    for &pm in &modeset_out[..count] {
+                        crate::ga10x_events::dispatch_one_modeset(pm);
+                    }
+                    if !has_deferred_kcbs(gpu) && !g.ev.has_pending_kcb() {
                         break;
                     }
                 }
