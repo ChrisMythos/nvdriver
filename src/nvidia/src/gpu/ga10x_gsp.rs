@@ -193,7 +193,9 @@ pub const BAR1_DOORBELL_SLOT: u64 = 2 << 20;
 /// BAR is off or the resize found no room), so the page count rounds up and the last PD0 is partial. `None`: no BAR1
 /// or no video memory, or more than the 512 GiB the window's single PD1 page reaches.
 pub const fn bar1_identity_extent(bar1_size: u64, fb_length: u64) -> Option<(u64, usize)> {
-    let fb = align_up(fb_length, BAR1_PD0_SPAN);
+    let Some(fb) = checked_align_up(fb_length, BAR1_PD0_SPAN) else {
+        return None;
+    };
     let len = if bar1_size < fb { bar1_size } else { fb };
     if len == 0 || len > (512 << 30) {
         return None;
@@ -390,9 +392,10 @@ impl InternalVramPlan {
 ///   initial alignment padding from a `pool_align`-aligned `int_floor` otherwise)
 /// - `fixed = align_up(gr_global_bytes, 4 KiB) + floor_pad + align_up(bar1_pt_bytes, 4 KiB)`
 ///   `+ (64 KiB if has_display else 0) + 64 KiB /* CE scrub + boot margin */`
-/// - `headroom = (40 * gr_ctx_bytes + heap / 512).clamp(24 MiB, 256 MiB)` (covers `>= 40`
-///   concurrent GR TSGs — comfortably above 33+ concurrent contexts on 8 GiB cards and ~80
-///   contexts on 40 GiB GA100 — plus worst-case 4 KiB kernel VAS page tables at 4 KiB / 2 MiB)
+/// - `headroom = (40 * gr_ctx_bytes + heap / 512).clamp(24 MiB, 256 MiB)` (heuristic sizing
+///   target for GR context sets and kernel VAS page tables, not a capacity guarantee or admission
+///   limit: clamping to `[24 MiB, 256 MiB]` means larger context sets or denser 4 KiB page-table
+///   workloads can still exhaust the pool earlier)
 /// - `raw_internal = align_up(fixed + headroom, 2 MiB)`
 ///
 /// Placement policy:
@@ -400,7 +403,9 @@ impl InternalVramPlan {
 ///   at `[align_up(heap_base, pool_align), bot_top)` when the effective (`vram_limit_mb`-clamped)
 ///   client range `[bot_top, eff_client_last]` still leaves `>= raw_internal` client bytes and at
 ///   least 128 MiB of CPU-visible BAR1 (`min(bar1_usable, eff_client_last + 1) - bot_top >= 128 MiB`)
-///   for client mappings and display scanout. This unlocks `pt_wc = true` on fixed-256 MiB BAR1 GPUs.
+///   for client mappings and display scanout. This unlocks `pt_wc = true` on fixed-256 MiB BAR1 GPUs
+///   (intentional trade-off under `vram_limit_mb`: crossing the 128 MiB client-BAR1 threshold moves
+///   the pool from top-of-heap into `[bot_floor, bot_top)`, trading that lower span for `pt_wc`).
 /// - Otherwise (ReBAR GPUs where top-of-heap already satisfies `int_top <= bar1_usable`, large
 ///   Attribute CB / tiny BAR1 GPUs, or low `vram_limit_mb` ceilings that would violate the bottom
 ///   guards), places the pool at `[align_down(top - raw_internal, pool_align), top)` with
@@ -4523,9 +4528,21 @@ mod tests {
                 "query_gr_buffer_info must require copyback on {cmd}"
             );
         }
-        assert!(body.contains("(0, true) =>"));
+        let (_, a32_match) = body
+            .split_once("rm_control_with_copyback(c, s, 0x2080_0a32")
+            .expect("0x2080_0a32 match present");
+        let (a32_match, _) = a32_match
+            .split_once("self.gr_max_subctx")
+            .expect("0x2080_0a32 match ends before gr_max_subctx");
+        assert!(a32_match.contains("(0, true) =>"));
+        assert!(a32_match.contains("(st, copied_back) =>"));
+        assert!(a32_match.contains("return Err(EREMOTEIO);"));
         assert!(!body.contains("self.rm_control(c, s, 0x2080_0a2a"));
         assert!(!body.contains("self.rm_control(c, s, 0x2080_0a48"));
+
+        // Overflowing framebuffer lengths must return None rather than panicking in align_up.
+        assert_eq!(bar1_identity_extent(256 << 20, u64::MAX), None);
+        assert_eq!(bar1_usable_and_pt_bytes(256 << 20, u64::MAX, false), None);
     }
 
     #[test]

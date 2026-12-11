@@ -41,8 +41,10 @@ called from `Ga10xMem::init` in `src/nvidia/kernel/ga10x_mem.rs`):
   if a buffer requires `> 64 MiB` alignment) + BAR1 identity page tables +
   optional 64 KiB display instance memory + 64 KiB boot/scrubber margin.
 - `headroom` = `clamp(40 * gr_ctx_bytes + heap / 512, 24 MiB, 256 MiB)`
-  (budgets >= 40 concurrent GR TSG context buffer sets plus worst-case
-  kernel VAS small-page table demand).
+  (heuristic sizing target for GR context sets and kernel VAS small-page
+  table demand, not a capacity guarantee or admission limit — the `256 MiB`
+  cap means larger context sets or denser 4 KiB page-table workloads can
+  still exhaust the pool earlier).
 - `raw_internal` = `align_up(fixed + headroom, 2 MiB)` aligned to
   `pool_align = gr_global_max_align.clamp(2 MiB, 64 MiB).next_power_of_two()`.
 - Placement: on fixed small-BAR1 GPUs, placed at `[align_up(heap_base, pool_align), bot_top)`
@@ -51,6 +53,9 @@ called from `Ga10xMem::init` in `src/nvidia/kernel/ga10x_mem.rs`):
   CPU-visible BAR1 (enabling BAR1 write-combining page-table writes `pt_wc`, falling back
   to PRAMIN writes if `ioremap_wc` fails after the live BAR1 root is programmed); otherwise
   placed at the top of the client heap (`[align_down(top - raw_internal, pool_align), top)`).
+  When raising `vram_limit_mb` crosses the `128 MiB` client-BAR1 threshold (e.g. `225 -> 226 MiB`
+  on a 256 MiB BAR1 card), switching to bottom placement intentionally trades `[bot_floor, bot_top)`
+  out of the capped client span so `pt_wc = true` stays enabled.
 - The patched `FB_GET_INFO_V2` `HEAP_SIZE` index normally publishes the user
   video-memory extent `[client_base, client_last]` with that pool excluded,
   and CUDA's `totalGlobalMem` tracks it.
