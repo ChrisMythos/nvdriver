@@ -69,6 +69,10 @@ pub trait Pde0Entry {
     /// A GPU TLB invalidate covering the window: `true` once the GPU completed it, `false` when it timed out or could
     /// not be issued, so that the GPU may still use translations it cached before.
     fn invalidate(&mut self) -> bool;
+    /// Whether an earlier split published this entry's 4 KiB table with an uncompleted TLB invalidate.
+    fn pending_invalidate(&self) -> bool;
+    /// Records or clears an uncompleted TLB invalidate for this entry's published 4 KiB table.
+    fn set_pending_invalidate(&mut self, pending: bool);
     /// Ends what [`Self::begin_split`] started.
     fn end_split(&mut self);
 }
@@ -137,6 +141,7 @@ pub fn unmap_2m<E: Pde0Entry>(entry: &mut E) {
     } else {
         entry.clear();
         entry.forget_unmapped();
+        entry.set_pending_invalidate(false);
     }
 }
 
@@ -192,6 +197,17 @@ fn split_pte<E: Pde0Entry>(entry: &E, pte_2m: u64, page: u16) -> u64 {
 ///   after every 4 KiB write into a table, the caller's own TLB invalidate makes `pte` visible.
 pub fn write_4k<E: Pde0Entry>(entry: &mut E, index: u16, pte: u64) -> Write4k {
     if let Some(table) = entry.table() {
+        if entry.pending_invalidate() {
+            if !entry.begin_split() {
+                return Write4k::SplitUnavailable;
+            }
+            let ok = entry.invalidate();
+            entry.end_split();
+            if !ok {
+                return Write4k::InvalidateFailed;
+            }
+            entry.set_pending_invalidate(false);
+        }
         entry.write_pte(table, index, pte);
         return Write4k::Written;
     }
@@ -235,9 +251,11 @@ pub fn write_4k<E: Pde0Entry>(entry: &mut E, index: u16, pte: u64) -> Write4k {
     entry.forget_unmapped();
     entry.write_pde(table);
     if !entry.invalidate() {
+        entry.set_pending_invalidate(true);
         entry.end_split();
         return Write4k::InvalidateFailed;
     }
+    entry.set_pending_invalidate(false);
     entry.write_pte(table, index, pte);
     entry.end_split();
     Write4k::Split

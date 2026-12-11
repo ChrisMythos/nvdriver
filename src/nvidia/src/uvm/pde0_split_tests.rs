@@ -42,6 +42,8 @@ struct Model {
     in_split: bool,
     /// The entry held a valid 2 MiB PTE since the last invalidate: the TLB may still cache it.
     tlb_2m: bool,
+    /// Whether the second invalidate of a split failed after publishing `pde`.
+    pending_invalidate: bool,
     /// The pages `set_unmapped` recorded, whether it can record one, and whether one was lost.
     unmapped: Vec<bool>,
     record_memory: bool,
@@ -65,6 +67,7 @@ impl Model {
             issued_invalidates: 0,
             in_split: false,
             tlb_2m: false,
+            pending_invalidate: false,
             unmapped: std::vec![false; 512],
             record_memory: true,
             unmapped_lost: false,
@@ -255,6 +258,14 @@ impl Pde0Entry for Model {
         true
     }
 
+    fn pending_invalidate(&self) -> bool {
+        self.pending_invalidate
+    }
+
+    fn set_pending_invalidate(&mut self, pending: bool) {
+        self.pending_invalidate = pending;
+    }
+
     fn end_split(&mut self) {
         assert!(self.in_split);
         self.in_split = false;
@@ -343,13 +354,14 @@ fn a_failed_first_invalidate_writes_the_2m_pte_back() {
 }
 
 /// The second invalidate of a split does not complete: the entry already points at the new table, which translates
-/// every page as the 2 MiB PTE did (0 for a recorded page); the new PTE is not written, so the caller has nothing to
-/// roll back, and the next write goes into the table.
+/// every page as the 2 MiB PTE did (0 for a recorded page); the new PTE is not written, pending_invalidate stays
+/// armed across retries until an invalidate completes, and only then does the next write publish the replacement PTE.
 #[test]
 fn a_failed_second_invalidate_leaves_the_old_translations() {
     let mut s = Seq::new(sys(0x4000_0000));
     assert_eq!(s.unmap(3), Unmap4k::Recorded);
-    s.m.failing_invalidates = 0b10;
+    // Invalidate 0 succeeds, invalidate 1 (post-PDE) fails, and retry invalidate 2 also fails.
+    s.m.failing_invalidates = 0b110;
     s.m.ops.clear();
     assert_eq!(s.write(7, sys(0x9000)), Write4k::InvalidateFailed);
     assert_eq!(
@@ -357,10 +369,20 @@ fn a_failed_second_invalidate_leaves_the_old_translations() {
         [Op::Forget, Op::Pde(0), Op::Invalidate, Op::End]
     );
     assert_eq!(s.m.pde, Some(0));
+    assert!(s.m.pending_invalidate);
     assert_eq!(s.m.translate(7), Some(sys(0x4000_7000)));
+    // Next write takes the ordinary table path: rechecks the pending invalidate and still refuses while it fails.
+    s.m.ops.clear();
+    assert_eq!(s.write(7, sys(0x9000)), Write4k::InvalidateFailed);
+    assert_eq!(s.m.ops, [Op::Begin, Op::Invalidate, Op::End]);
+    assert!(s.m.pending_invalidate);
+    assert_eq!(s.m.translate(7), Some(sys(0x4000_7000)));
+    // Once invalidate succeeds, pending_invalidate clears and the replacement PTE is published.
     s.m.ops.clear();
     assert_eq!(s.write(7, sys(0x9000)), Write4k::Written);
-    assert_eq!(s.m.ops, [Op::Pte(0, 7)]);
+    assert_eq!(s.m.ops, [Op::Begin, Op::Invalidate, Op::End, Op::Pte(0, 7)]);
+    assert!(!s.m.pending_invalidate);
+    assert_eq!(s.m.translate(7), Some(sys(0x9000)));
 }
 
 #[test]

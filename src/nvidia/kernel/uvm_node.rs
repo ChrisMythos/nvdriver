@@ -137,6 +137,8 @@ struct SysmemPageTree {
     unmapped: KernelVec<UnmappedPages>,
     /// A record could not be stored (no memory): no 2 MiB PTE of this tree is split until `destroy`.
     unmapped_lost: bool,
+    /// A split published a 4 KiB table whose second TLB invalidate did not complete: cleared by the next completed invalidate.
+    pending_split_invalidate: bool,
 }
 
 impl SysmemPageTree {
@@ -157,6 +159,7 @@ impl SysmemPageTree {
             semaphore_pools: KernelVec::new(),
             unmapped: KernelVec::new(),
             unmapped_lost: false,
+            pending_split_invalidate: false,
         }
     }
 
@@ -312,23 +315,27 @@ impl SysmemPageTree {
     }
 
     fn semaphore_mapping_index(&self, pool: usize) -> Option<usize> {
-        self.semaphore_pools.iter().position(|slot| slot.is_some_and(|mapping| mapping.pool == pool))
+        self.semaphore_pools
+            .iter()
+            .position(|slot| slot.is_some_and(|mapping| mapping.pool == pool))
     }
 
     fn semaphore_pool_slot(&mut self, pool: usize) -> Option<usize> {
-        self.semaphore_mapping_index(pool)
-            .or_else(|| {
-                self.semaphore_pools
-                    .iter()
-                    .position(Option::is_none)
-                    .or_else(|| self.semaphore_pools.push(None))
-            })
+        self.semaphore_mapping_index(pool).or_else(|| {
+            self.semaphore_pools
+                .iter()
+                .position(Option::is_none)
+                .or_else(|| self.semaphore_pools.push(None))
+        })
     }
 
     fn reference_semaphore_pool(&mut self, slot: usize, pool_idx: usize, pool: &mut SemPool) {
         let mapping = &mut self.semaphore_pools.as_mut_slice()[slot];
         if mapping.is_none() {
-            *mapping = Some(SemaphoreMapping { pool: pool_idx, ptes_cleared: false });
+            *mapping = Some(SemaphoreMapping {
+                pool: pool_idx,
+                ptes_cleared: false,
+            });
             pool.tree_refs += 1;
         }
     }
@@ -396,7 +403,8 @@ impl SysmemPageTree {
                 return Err(status::BUSY_RETRY);
             }
             if current(self.token).is_some_and(|(id, root)| {
-                id == self.rm_space_id && root.is_none_or(|root| root.sysmem && root.address == self.root_phys)
+                id == self.rm_space_id
+                    && root.is_none_or(|root| root.sysmem && root.address == self.root_phys)
             }) {
                 let result = unset(self.token);
                 if result != status::OK {
@@ -407,7 +415,10 @@ impl SysmemPageTree {
                 return Err(status::BUSY_RETRY);
             }
         }
-        if matches!(self.hold, TreeHold::PendingUnset | TreeHold::PendingRootRetirement) {
+        if matches!(
+            self.hold,
+            TreeHold::PendingUnset | TreeHold::PendingRootRetirement
+        ) {
             if root_in_use(self.rm_space_id, self.gpu_id, self.root_phys) {
                 return Err(status::BUSY_RETRY);
             }
@@ -448,7 +459,12 @@ impl SysmemPageTree {
     }
 
     fn removal_pending(&self) -> bool {
-        matches!(self.hold, TreeHold::PendingUnset | TreeHold::PendingRootRetirement | TreeHold::PendingInvalidation)
+        matches!(
+            self.hold,
+            TreeHold::PendingUnset
+                | TreeHold::PendingRootRetirement
+                | TreeHold::PendingInvalidation
+        )
     }
 
     /// The child-index array of directory `dir`; empty for a page table or an index past the
@@ -682,6 +698,14 @@ impl SysmemPageTree {
             }
         }
     }
+
+    fn flush_tlb_checked(&mut self) -> Result<(), NvStatus> {
+        let res = unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) };
+        if res.is_ok() {
+            self.pending_split_invalidate = false;
+        }
+        res
+    }
 }
 
 /// Where a 2 MiB PTE split ([`pde0_split::write_4k`]) gets its two TLB invalidates (`flush_gpu_tlb_completed`, which
@@ -836,7 +860,20 @@ impl Pde0Entry for Pde0Slot<'_> {
 
     fn invalidate(&mut self) -> bool {
         // `begin_split` holds `nv_rs_rmapi_lock` for the split (taken by the caller, or tried here)
-        unsafe { rmapi_node::flush_gpu_tlb_completed(self.tree.gpu_id, self.tree.root_phys) }
+        let ok =
+            unsafe { rmapi_node::flush_gpu_tlb_completed(self.tree.gpu_id, self.tree.root_phys) };
+        if ok {
+            self.tree.pending_split_invalidate = false;
+        }
+        ok
+    }
+
+    fn pending_invalidate(&self) -> bool {
+        self.tree.pending_split_invalidate
+    }
+
+    fn set_pending_invalidate(&mut self, pending: bool) {
+        self.tree.pending_split_invalidate = pending;
     }
 
     fn end_split(&mut self) {
@@ -877,12 +914,16 @@ fn takes_owner_mappings(tree: &SysmemPageTree, owner: usize) -> bool {
 
 fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-    trees.iter_mut().find(|t| t.active && t.token == token && t.hold.takes_new_mappings())
+    trees
+        .iter_mut()
+        .find(|t| t.active && t.token == token && t.hold.takes_new_mappings())
 }
 
 fn find_tree(token: u64) -> Option<&'static SysmemPageTree> {
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
-    trees.iter().find(|t| t.active && t.token == token && t.hold.takes_new_mappings())
+    trees
+        .iter()
+        .find(|t| t.active && t.token == token && t.hold.takes_new_mappings())
 }
 
 fn find_tree_by_client_and_gpu_mut(
@@ -893,7 +934,10 @@ fn find_tree_by_client_and_gpu_mut(
     let matches_client = |tree: &SysmemPageTree| {
         tree.active && tree.hold.takes_new_mappings() && (tree.token >> 32) as u32 == client
     };
-    if let Some(pos) = trees.iter().position(|t| matches_client(t) && t.gpu_id == gpu_id) {
+    if let Some(pos) = trees
+        .iter()
+        .position(|t| matches_client(t) && t.gpu_id == gpu_id)
+    {
         return Some(&mut trees.as_mut_slice()[pos]);
     }
     trees.iter_mut().find(|t| matches_client(t))
@@ -1014,14 +1058,20 @@ fn alloc_tree(token: u64, gpu_id: u32) -> Result<(), NvStatus> {
     } else {
         trees.push(SysmemPageTree::new()).ok_or(status::NO_MEMORY)?
     };
-    trees.as_mut_slice()[pos].init(token, gpu_id, rm_space_id).then_some(()).ok_or(status::NO_MEMORY)
+    trees.as_mut_slice()[pos]
+        .init(token, gpu_id, rm_space_id)
+        .then_some(())
+        .ok_or(status::NO_MEMORY)
 }
 
 fn rm_system_root_in_use(id: u64, gpu: u32, root: u64) -> bool {
     unsafe { rmapi_node::uvm_system_root_in_use(id, gpu, root) }
 }
 
-fn retry_tree_removal(tree: &mut SysmemPageTree, pools: &mut SemaphorePoolTable) -> Result<(), NvStatus> {
+fn retry_tree_removal(
+    tree: &mut SysmemPageTree,
+    pools: &mut SemaphorePoolTable,
+) -> Result<(), NvStatus> {
     let gsp_backed = tree.gsp_backed;
     tree.retry_failed_removal(
         pools,
@@ -1035,7 +1085,12 @@ fn retry_tree_removal(tree: &mut SysmemPageTree, pools: &mut SemaphorePoolTable)
             }
         },
         |token| unsafe {
-            rmapi_node::set_vaspace_page_directory((token >> 32) as u32, token as u32, None, gsp_backed)
+            rmapi_node::set_vaspace_page_directory(
+                (token >> 32) as u32,
+                token as u32,
+                None,
+                gsp_backed,
+            )
         },
         rm_system_root_in_use,
         invalidate_semaphore_tlb,
@@ -1086,11 +1141,15 @@ struct SemaphorePoolTable {
 
 impl SemaphorePoolTable {
     const fn new() -> Self {
-        Self { pools: KernelVec::new() }
+        Self {
+            pools: KernelVec::new(),
+        }
     }
 
     fn find_pool(&self, owner: usize, base: u64) -> Option<usize> {
-        self.pools.iter().position(|p| !p.pages.is_empty() && p.owner == owner && p.base == base)
+        self.pools
+            .iter()
+            .position(|p| !p.pages.is_empty() && p.owner == owner && p.base == base)
     }
 
     fn alloc(&mut self, owner: usize, base: u64, length: u64) -> NvStatus {
@@ -1098,7 +1157,10 @@ impl SemaphorePoolTable {
         if count == 0 || count > u32::MAX as usize {
             return status::INVALID_ARGUMENT;
         }
-        let Some(index) = self.pools.iter().position(|p| p.pages.is_empty())
+        let Some(index) = self
+            .pools
+            .iter()
+            .position(|p| p.pages.is_empty())
             .or_else(|| self.pools.push(SemPool::empty()))
         else {
             return status::NO_MEMORY;
@@ -1109,7 +1171,7 @@ impl SemaphorePoolTable {
         }
         for _ in 0..count {
             let mut phys = 0u64;
-            let mut cpu  = ptr::null_mut();
+            let mut cpu = ptr::null_mut();
             if unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) } != 0 {
                 pool.free_pages();
                 return status::NO_MEMORY;
@@ -1117,7 +1179,7 @@ impl SemaphorePoolTable {
             let _ = pool.pages.push(cpu);
         }
         pool.owner = owner;
-        pool.base  = base;
+        pool.base = base;
         status::OK
     }
 
@@ -1129,12 +1191,19 @@ impl SemaphorePoolTable {
     ) -> Result<(), NvStatus> {
         let owner = self.pools.as_slice()[index].owner;
         let mut result = Ok(());
-        for tree in trees.iter_mut().filter(|tree| tree.active && tree.owner == owner) {
+        for tree in trees
+            .iter_mut()
+            .filter(|tree| tree.active && tree.owner == owner)
+        {
             let unmap = match tree.hold {
                 TreeHold::PendingInvalidation if tree.semaphore_mapping_index(index).is_some() => {
                     tree.retry_detached_invalidation(self, &invalidate)
                 }
-                _ => tree.unmap_semaphore_pool(index, &mut self.pools.as_mut_slice()[index], &invalidate),
+                _ => tree.unmap_semaphore_pool(
+                    index,
+                    &mut self.pools.as_mut_slice()[index],
+                    &invalidate,
+                ),
             };
             if let Err(error) = unmap {
                 result = Err(error);
@@ -1231,7 +1300,9 @@ impl Backend for KernelUvmBackend {
         }
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
-        Ok(unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys), false) })
+        Ok(unsafe {
+            rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys), false)
+        })
     }
 
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
@@ -1239,10 +1310,16 @@ impl Backend for KernelUvmBackend {
         let handle = gpu_va_space as u32;
         let tree = find_tree_mut(gpu_va_space);
         let gsp_backed = tree.as_ref().is_some_and(|tree| tree.gsp_backed);
-        let st = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed) };
+        let st =
+            unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed) };
         if let Some(tree) = tree {
             let pools = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
-            tree.finish_va_space_removal(st, pools, rm_system_root_in_use, invalidate_semaphore_tlb);
+            tree.finish_va_space_removal(
+                st,
+                pools,
+                rm_system_root_in_use,
+                invalidate_semaphore_tlb,
+            );
             #[cfg(not(feature = "host"))]
             if tree.removal_pending() {
                 crate::uvm_interface_ffi::queue_backing_reclaim();
@@ -1464,8 +1541,10 @@ impl Backend for KernelUvmBackend {
                 }
                 return Ok(st);
             }
-            if wrote_non_bar1 {
+            if wrote_non_bar1 && let Err(st) = tree.flush_tlb_checked() {
+                tree.unmap_range(base, mapped_bytes);
                 unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                return Ok(st);
             }
             return Ok(status::OK);
         }
@@ -1503,7 +1582,17 @@ impl Backend for KernelUvmBackend {
             };
             return Ok(failure.status);
         }
-        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        if let Err(st) = tree.flush_tlb_checked() {
+            tree.unmap_range(base, length);
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            self.diagnostic = ExternalMapDiagnostic {
+                stage: c"tlb-flush".as_ptr(),
+                gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
+                    .map_or(-1, |(minor, _)| i32::from(minor)),
+                mapped_bytes: length,
+            };
+            return Ok(st);
+        }
         Ok(status::OK)
     }
 
@@ -1758,7 +1847,9 @@ impl Backend for KernelUvmBackend {
         let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
         if let Some(pool_idx) = table.find_pool(owner, base) {
             let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-            if let Err(error) = table.release_pool(pool_idx, trees.as_mut_slice(), invalidate_semaphore_tlb) {
+            if let Err(error) =
+                table.release_pool(pool_idx, trees.as_mut_slice(), invalidate_semaphore_tlb)
+            {
                 return Ok(error);
             }
         }
@@ -1934,7 +2025,9 @@ impl Backend for KernelUvmBackend {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
         for pool in table.pools.iter().filter(|pool| pool.owner == owner) {
-            let Some(offset) = addr.checked_sub(pool.base) else { continue };
+            let Some(offset) = addr.checked_sub(pool.base) else {
+                continue;
+            };
             let page_offset = (offset % PAGE_4K) as u32;
             if page_offset <= PAGE_4K as u32 - 4
                 && let Some(&cpu) = pool.pages.as_slice().get((offset / PAGE_4K) as usize)
@@ -2653,7 +2746,10 @@ pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
         free_managed_ranges_for_owner(owner, true);
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         let mut pending = false;
-        for tree in trees.iter_mut().filter(|tree| tree.active && tree.owner == owner) {
+        for tree in trees
+            .iter_mut()
+            .filter(|tree| tree.active && tree.owner == owner)
+        {
             pending |= tree.close_owner(pools, invalidate_semaphore_tlb);
         }
         pools.release_file_pools(owner);
@@ -2751,7 +2847,10 @@ fn retire_page_trees(
     pools: &mut SemaphorePoolTable,
     can_retire: impl Fn(&SysmemPageTree) -> bool,
 ) {
-    for tree in trees.iter_mut().filter(|tree| tree.active && can_retire(tree)) {
+    for tree in trees
+        .iter_mut()
+        .filter(|tree| tree.active && can_retire(tree))
+    {
         tree.destroy(pools);
     }
 }
@@ -2799,7 +2898,10 @@ mod tests {
         assert!(tree.write_pte_4k(base, 1));
         add_reference(&mut pools, index, &mut tree);
         let trees = slice::from_mut(&mut tree);
-        assert_eq!(pools.release_pool(index, trees, |_, _| Err(status::BUSY_RETRY)), Err(status::BUSY_RETRY));
+        assert_eq!(
+            pools.release_pool(index, trees, |_, _| Err(status::BUSY_RETRY)),
+            Err(status::BUSY_RETRY)
+        );
         assert_eq!(pools.find_pool(1, base), Some(index));
         assert_eq!(pools.pools.as_slice()[index].tree_refs, 1);
         assert_eq!(read_pte(&trees[0], base), 0);
@@ -2831,7 +2933,12 @@ mod tests {
             assert_eq!(tree.alloc_page(0), Some(0));
             add_reference(&mut pools, index, &mut tree);
 
-            tree.finish_va_space_removal(status::BUSY_RETRY, &mut pools, |_, _, _| unreachable!(), |_, _| unreachable!());
+            tree.finish_va_space_removal(
+                status::BUSY_RETRY,
+                &mut pools,
+                |_, _, _| unreachable!(),
+                |_, _| unreachable!(),
+            );
             assert_eq!(tree.token, 0x100_0000_0001);
             assert_eq!(tree.hold, TreeHold::PendingUnset);
             assert!(!takes_owner_mappings(&tree, 1));
@@ -2841,11 +2948,16 @@ mod tests {
                 pools.release_file_pools(1);
                 assert_eq!(tree.token, 0x100_0000_0001);
             }
-            let current = |_| Some((9, Some(PageDir {
-                address: if replaced { 0x9000 } else { 0x8000 },
-                entries: 512,
-                sysmem: true,
-            })));
+            let current = |_| {
+                Some((
+                    9,
+                    Some(PageDir {
+                        address: if replaced { 0x9000 } else { 0x8000 },
+                        entries: 512,
+                        sysmem: true,
+                    }),
+                ))
+            };
             let mut unsets = 0;
             assert_eq!(
                 tree.retry_failed_removal(
@@ -2889,13 +3001,20 @@ mod tests {
             assert_eq!(pools.pools.as_slice()[index].tree_refs, 1);
             assert_eq!(
                 tree.retry_failed_removal(
-                    &mut pools, |_| unreachable!(), |_| unreachable!(), |_, _, _| unreachable!(), |_, _| Ok(()),
+                    &mut pools,
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                    |_, _, _| unreachable!(),
+                    |_, _| Ok(()),
                 ),
                 Ok(()),
             );
             assert!(!tree.active);
             assert_eq!(pools.pools.as_slice()[index].tree_refs, 0);
-            assert_eq!(pools.release_pool(index, &mut [], |_, _| unreachable!()), Ok(()));
+            assert_eq!(
+                pools.release_pool(index, &mut [], |_, _| unreachable!()),
+                Ok(())
+            );
             pools.pools.clear_and_free();
         }
     }
@@ -2920,13 +3039,19 @@ mod tests {
 
         tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _| false, invalidate);
         assert_eq!(tree.hold, TreeHold::PendingInvalidation);
-        assert_eq!(tree.retry_detached_invalidation(&mut pools, invalidate), Err(TIMEOUT));
+        assert_eq!(
+            tree.retry_detached_invalidation(&mut pools, invalidate),
+            Err(TIMEOUT)
+        );
         assert!(tree.active);
         assert_eq!(tree.pages.len(), 1);
-        assert_eq!(tree.retry_detached_invalidation(&mut pools, |gpu, address| {
-            assert_eq!((gpu, address), (3, root));
+        assert_eq!(
+            tree.retry_detached_invalidation(&mut pools, |gpu, address| {
+                assert_eq!((gpu, address), (3, root));
+                Ok(())
+            }),
             Ok(())
-        }), Ok(()));
+        );
         assert!(!tree.active);
         assert!(tree.pages.is_empty());
     }
@@ -2944,12 +3069,21 @@ mod tests {
         let root = tree.root_phys;
         tree.gsp_backed = true;
         let current = |_| Some((9, None));
-        tree.finish_va_space_removal(status::INVALID_STATE, &mut pools, |_, _, _| unreachable!(), |_, _| unreachable!());
+        tree.finish_va_space_removal(
+            status::INVALID_STATE,
+            &mut pools,
+            |_, _, _| unreachable!(),
+            |_, _| unreachable!(),
+        );
 
         for unrelated in [None, Some((10, None))] {
             assert_eq!(
                 tree.retry_failed_removal(
-                    &mut pools, |_| unrelated, |_| unreachable!(), |_, _, _| unreachable!(), |_, _| unreachable!(),
+                    &mut pools,
+                    |_| unrelated,
+                    |_| unreachable!(),
+                    |_, _, _| unreachable!(),
+                    |_, _| unreachable!(),
                 ),
                 Err(status::BUSY_RETRY),
             );
@@ -2957,32 +3091,53 @@ mod tests {
             assert_eq!(tree.pages.len(), 1);
         }
 
-        assert_eq!(tree.retry_failed_removal(
-            &mut pools, current, |token| {
-                assert_eq!(token, 1);
-                status::INVALID_STATE
-            }, |_, _, _| unreachable!(), |_, _| unreachable!(),
-        ), Err(status::INVALID_STATE));
+        assert_eq!(
+            tree.retry_failed_removal(
+                &mut pools,
+                current,
+                |token| {
+                    assert_eq!(token, 1);
+                    status::INVALID_STATE
+                },
+                |_, _, _| unreachable!(),
+                |_, _| unreachable!(),
+            ),
+            Err(status::INVALID_STATE)
+        );
         assert_eq!(tree.hold, TreeHold::PendingUnset);
         assert!(tree.active);
         assert_eq!(tree.pages.len(), 1);
 
-        assert_eq!(tree.retry_failed_removal(
-            &mut pools, current, |token| {
-                assert_eq!(token, 1);
-                status::OK
-            }, |_, _, _| true, |_, _| unreachable!(),
-        ), Err(status::BUSY_RETRY));
+        assert_eq!(
+            tree.retry_failed_removal(
+                &mut pools,
+                current,
+                |token| {
+                    assert_eq!(token, 1);
+                    status::OK
+                },
+                |_, _, _| true,
+                |_, _| unreachable!(),
+            ),
+            Err(status::BUSY_RETRY)
+        );
         assert_eq!(tree.hold, TreeHold::PendingRootRetirement);
         assert!(tree.active);
         assert_eq!(tree.pages.len(), 1);
 
-        assert_eq!(tree.retry_failed_removal(
-            &mut pools, |_| unreachable!(), |_| unreachable!(), |_, _, _| false, |gpu, address| {
-                assert_eq!((gpu, address), (3, root));
-                Ok(())
-            },
-        ), Ok(()));
+        assert_eq!(
+            tree.retry_failed_removal(
+                &mut pools,
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_, _, _| false,
+                |gpu, address| {
+                    assert_eq!((gpu, address), (3, root));
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
         assert!(!tree.active);
         assert!(tree.pages.is_empty());
     }
@@ -3008,7 +3163,11 @@ mod tests {
         assert!(tree.close_owner(&mut pools, |_, _| unreachable!()));
         assert_eq!(
             tree.retry_failed_removal(
-                &mut pools, |_| unreachable!(), |_| unreachable!(), uses_root, |_, _| unreachable!(),
+                &mut pools,
+                |_| unreachable!(),
+                |_| unreachable!(),
+                uses_root,
+                |_, _| unreachable!(),
             ),
             Err(status::BUSY_RETRY),
         );
@@ -3016,7 +3175,11 @@ mod tests {
         assert_eq!(tree.pages.len(), 1);
         assert_eq!(
             tree.retry_failed_removal(
-                &mut pools, |_| unreachable!(), |_| unreachable!(), |_, _, _| false, |gpu, root| {
+                &mut pools,
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_, _, _| false,
+                |gpu, root| {
                     assert_eq!((gpu, root), (3, 0x8000));
                     Ok(())
                 },
@@ -3045,7 +3208,12 @@ mod tests {
         tree.root_phys = ROOT;
         assert_eq!(tree.alloc_page(0), Some(0));
         add_reference(&mut pools, index, &mut tree);
-        tree.finish_va_space_removal(status::BUSY_RETRY, &mut pools, |_, _, _| unreachable!(), |_, _| unreachable!());
+        tree.finish_va_space_removal(
+            status::BUSY_RETRY,
+            &mut pools,
+            |_, _, _| unreachable!(),
+            |_, _| unreachable!(),
+        );
         assert!(tree.close_owner(&mut pools, |_, _| unreachable!()));
         assert_eq!(tree.owner, KEPT_OWNER);
         pools.release_file_pools(1);
@@ -3068,7 +3236,14 @@ mod tests {
                         pools,
                         |token| {
                             assert_eq!(token, TOKEN);
-                            Some((id, Some(PageDir { address, entries: 512, sysmem })))
+                            Some((
+                                id,
+                                Some(PageDir {
+                                    address,
+                                    entries: 512,
+                                    sysmem,
+                                }),
+                            ))
                         },
                         |token| {
                             assert_eq!(token, TOKEN);
@@ -3112,7 +3287,10 @@ mod tests {
         tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _| false, |_, _| Ok(()));
         assert!(!tree.active);
         assert_eq!(pools.pools.as_slice()[index].tree_refs, 0);
-        assert_eq!(pools.release_pool(index, &mut [], |_, _| unreachable!()), Ok(()));
+        assert_eq!(
+            pools.release_pool(index, &mut [], |_, _| unreachable!()),
+            Ok(())
+        );
         pools.pools.clear_and_free();
     }
 
@@ -3132,25 +3310,43 @@ mod tests {
             tree.root_phys = 0x8000;
             assert_eq!(tree.alloc_page(0), Some(0));
             add_reference(&mut pools, index, &mut tree);
-            tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _| false, |_, _| Err(TIMEOUT));
+            tree.finish_va_space_removal(
+                status::OK,
+                &mut pools,
+                |_, _, _| false,
+                |_, _| Err(TIMEOUT),
+            );
 
-            assert_eq!(tree.close_owner(&mut pools, |gpu, root| {
-                assert_eq!((gpu, root), (3, 0x8000));
-                confirmed_on_close.then_some(()).ok_or(TIMEOUT)
-            }), !confirmed_on_close);
+            assert_eq!(
+                tree.close_owner(&mut pools, |gpu, root| {
+                    assert_eq!((gpu, root), (3, 0x8000));
+                    confirmed_on_close.then_some(()).ok_or(TIMEOUT)
+                }),
+                !confirmed_on_close
+            );
             pools.release_file_pools(owner);
             assert_eq!(tree.active, !confirmed_on_close);
             if !confirmed_on_close {
                 assert_eq!(tree.owner, KEPT_OWNER);
                 let trees = slice::from_mut(&mut tree);
                 let mut cursor = 0;
-                assert!(retry_pending_invalidations(trees, &mut pools, &mut cursor, |_, _| Err(TIMEOUT)));
+                assert!(retry_pending_invalidations(
+                    trees,
+                    &mut pools,
+                    &mut cursor,
+                    |_, _| Err(TIMEOUT)
+                ));
                 assert_eq!(pools.pools.as_slice()[index].tree_refs, 1);
                 assert!(!pools.pools.as_slice()[index].pages.is_empty());
-                assert!(!retry_pending_invalidations(trees, &mut pools, &mut cursor, |gpu, root| {
-                    assert_eq!((gpu, root), (3, 0x8000));
-                    Ok(())
-                }));
+                assert!(!retry_pending_invalidations(
+                    trees,
+                    &mut pools,
+                    &mut cursor,
+                    |gpu, root| {
+                        assert_eq!((gpu, root), (3, 0x8000));
+                        Ok(())
+                    }
+                ));
             }
             assert!(!tree.active);
             assert!(pools.pools.as_slice()[index].pages.is_empty());
@@ -3169,33 +3365,55 @@ mod tests {
             tree.active = true;
             tree.root_phys = (index as u64 + 1) * PAGE_4K;
             add_reference(&mut pools, pool, &mut tree);
-            tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _| false, |_, _| Err(status::BUSY_RETRY));
+            tree.finish_va_space_removal(
+                status::OK,
+                &mut pools,
+                |_, _, _| false,
+                |_, _| Err(status::BUSY_RETRY),
+            );
             tree
         });
         pools.release_file_pools(1);
 
         let mut cursor = 0;
         let mut calls = 0;
-        assert!(retry_pending_invalidations(&mut trees, &mut pools, &mut cursor, |_, _| {
-            calls += 1;
-            Err(status::BUSY_RETRY)
-        }));
+        assert!(retry_pending_invalidations(
+            &mut trees,
+            &mut pools,
+            &mut cursor,
+            |_, _| {
+                calls += 1;
+                Err(status::BUSY_RETRY)
+            }
+        ));
         assert_eq!(calls, BATCH);
-        assert!(trees.iter().all(|tree| tree.active && tree.hold == TreeHold::PendingInvalidation));
+        assert!(trees
+            .iter()
+            .all(|tree| tree.active && tree.hold == TreeHold::PendingInvalidation));
         assert_eq!(pools.pools.as_slice()[pool].tree_refs, trees.len());
 
         calls = 0;
-        assert!(retry_pending_invalidations(&mut trees, &mut pools, &mut cursor, |_, root| {
-            let index = (BATCH + calls) % (BATCH + 2);
-            assert_eq!(root, (index as u64 + 1) * PAGE_4K);
-            calls += 1;
-            Ok(())
-        }));
+        assert!(retry_pending_invalidations(
+            &mut trees,
+            &mut pools,
+            &mut cursor,
+            |_, root| {
+                let index = (BATCH + calls) % (BATCH + 2);
+                assert_eq!(root, (index as u64 + 1) * PAGE_4K);
+                calls += 1;
+                Ok(())
+            }
+        ));
         assert_eq!(calls, BATCH);
         assert_eq!(pools.pools.as_slice()[pool].tree_refs, 2);
         assert!(!pools.pools.as_slice()[pool].pages.is_empty());
 
-        assert!(!retry_pending_invalidations(&mut trees, &mut pools, &mut cursor, |_, _| Ok(())));
+        assert!(!retry_pending_invalidations(
+            &mut trees,
+            &mut pools,
+            &mut cursor,
+            |_, _| Ok(())
+        ));
         assert!(trees.iter().all(|tree| !tree.active));
         assert_eq!(pools.pools.as_slice()[pool].tree_refs, 0);
         assert!(pools.pools.as_slice()[pool].pages.is_empty());
@@ -3224,7 +3442,9 @@ mod tests {
             assert!(tree.write_pte_4k(va, 1));
             add_reference(&mut pools, pool, &mut tree);
             assert_eq!(
-                tree.unmap_semaphore_pool(pool, &mut pools.pools.as_mut_slice()[pool], |_, _| Err(TIMEOUT)),
+                tree.unmap_semaphore_pool(pool, &mut pools.pools.as_mut_slice()[pool], |_, _| Err(
+                    TIMEOUT
+                )),
                 Err(TIMEOUT),
             );
         }
@@ -3254,7 +3474,10 @@ mod tests {
         assert!(pools.pools.as_slice()[index].pages.is_empty());
         assert_eq!(pools.find_pool(owner, 2 * base), Some(other));
         assert_eq!(pools.pools.as_slice()[other].tree_refs, 0);
-        assert_eq!(pools.release_pool(other, trees, |_, _| unreachable!()), Ok(()));
+        assert_eq!(
+            pools.release_pool(other, trees, |_, _| unreachable!()),
+            Ok(())
+        );
         assert!(pools.pools.as_slice()[other].pages.is_empty());
         pools.pools.clear_and_free();
     }
@@ -3288,8 +3511,13 @@ mod tests {
             }
         }
         let live_pools = |pools: &SemaphorePoolTable| {
-            pools.pools.iter().enumerate()
-                .filter_map(|(index, pool)| (!pool.pages.is_empty()).then_some((index, pool.tree_refs)))
+            pools
+                .pools
+                .iter()
+                .enumerate()
+                .filter_map(|(index, pool)| {
+                    (!pool.pages.is_empty()).then_some((index, pool.tree_refs))
+                })
                 .collect::<Vec<_>>()
         };
 
