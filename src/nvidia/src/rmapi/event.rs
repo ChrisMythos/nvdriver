@@ -416,19 +416,25 @@ impl<A: RmAlloc> Table<A> {
     }
 }
 
-/// Returns whether an RMAPI escape (and, for `RM_CONTROL`, its command word at `top[8..12]`)
-/// can mutate non-stall event registrations, non-stall action masks, or async SEMSURF/MemMapper
-/// waiters tracked in the C hardirq fast-post snapshot.
+/// Returns whether an RMAPI escape (and, for `RM_CONTROL` / `RM_VID_HEAP_CONTROL`, its command
+/// or function word at `top[8..12]`, such as `NVOS32` free functions `3`/`20`, plus
+/// `RM_ALLOC_OBJECT`, `RM_ALLOC`, `RM_FREE`, and OS event escapes) can mutate non-stall event
+/// registrations, non-stall action masks, or async SEMSURF/MemMapper waiters tracked in the C
+/// hardirq fast-post snapshot.
 pub fn fast_nonstall_may_mutate(escape: u32, top: &[u8]) -> bool {
     matches!(
         escape,
-        crate::rmapi::escape::RM_FREE
+        crate::rmapi::escape::RM_ALLOC_OBJECT
+            | crate::rmapi::escape::RM_FREE
             | crate::rmapi::escape::RM_ALLOC
             | ESC_ALLOC_OS_EVENT
             | ESC_FREE_OS_EVENT
-    ) || (escape == crate::rmapi::escape::RM_CONTROL && top.len() >= 12 && {
-        let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
-        matches!(cmd, 0x2080_0301 | 0x00da_0001..=0x00da_0006) || (cmd >> 16) == 0x00fe
+    ) || (top.len() >= 12 && {
+        let word8 = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+        (escape == crate::rmapi::escape::RM_CONTROL
+            && (matches!(word8, 0x2080_0301 | 0x00da_0001..=0x00da_0006)
+                || (word8 >> 16) == 0x00fe))
+            || (escape == crate::rmapi::escape::RM_VID_HEAP_CONTROL && matches!(word8, 3 | 20))
     })
 }
 
@@ -490,6 +496,7 @@ mod tests {
 
     #[test]
     fn fast_nonstall_may_mutate_matches_event_action_and_async_escapes() {
+        assert!(fast_nonstall_may_mutate(0x28, &[]));
         assert!(fast_nonstall_may_mutate(0x29, &[]));
         assert!(fast_nonstall_may_mutate(0x2b, &[]));
         assert!(fast_nonstall_may_mutate(ESC_ALLOC_OS_EVENT, &[]));
@@ -512,6 +519,12 @@ mod tests {
         assert!(!fast_nonstall_may_mutate(0x2a, &ctrl_top(0x00da_0007)));
         assert!(!fast_nonstall_may_mutate(0x2a, &ctrl_top(0x00fd_0001)));
         assert!(!fast_nonstall_may_mutate(0x2a, &ctrl_top(0x00ff_0001)));
+
+        assert!(!fast_nonstall_may_mutate(0x4a, &[0u8; 11]));
+        assert!(fast_nonstall_may_mutate(0x4a, &ctrl_top(3)));
+        assert!(fast_nonstall_may_mutate(0x4a, &ctrl_top(20)));
+        assert!(!fast_nonstall_may_mutate(0x4a, &ctrl_top(2)));
+        assert!(!fast_nonstall_may_mutate(0x4a, &ctrl_top(5)));
 
         for esc in [0x27, 0x34, 0x35, 0x4a, 0x4e, 0x4f, 0x54, 0x57, 0x58, 0x59] {
             assert!(!fast_nonstall_may_mutate(esc, &[0u8; 32]), "{esc:#x}");
