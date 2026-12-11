@@ -4823,6 +4823,27 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
             }
         }
         #[cfg(not(nv_rs_edu_guest))]
+        struct FastNonstallSyncGuard(*const Node);
+        #[cfg(not(nv_rs_edu_guest))]
+        impl Drop for FastNonstallSyncGuard {
+            fn drop(&mut self) {
+                unsafe { crate::gsp_route::sync_fast_nonstall_table(&*self.0) };
+            }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        let _fast_sync_guard = {
+            let fast_nonstall_may_mutate = matches!(escape, 0x29 | 0x2b | 0xce | 0xcf)
+                || (escape == 0x2a && top.len() >= 12 && {
+                    let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+                    matches!(cmd, 0x2080_0301 | 0x00da_0001..=0x00da_0006)
+                        || (cmd >> 16) == 0x00fe
+                });
+            if fast_nonstall_may_mutate {
+                crate::gsp_route::invalidate_fast_nonstall_table();
+            }
+            FastNonstallSyncGuard(node as *const Node)
+        };
+        #[cfg(not(nv_rs_edu_guest))]
         {
             let params_slice = block(params, params_length);
             // GA10x GPUs run by GSP-RM are routed per GPU (gsp_route.rs)
@@ -5056,8 +5077,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 value,
             );
         }
-        #[cfg(not(nv_rs_edu_guest))]
-        crate::gsp_route::sync_fast_nonstall_table(&*node);
         #[cfg(not(nv_rs_edu_guest))]
         if value == 0 {
             // Sync live PMGR power limit (`0x2080e61e` `nvidia-smi -pl`) into per-GPU governor
@@ -5389,6 +5408,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
         crate::gsp_route::close(&mut (*node).gpu_nice, owner);
         #[cfg(not(nv_rs_edu_guest))]
         {
+            crate::gsp_route::invalidate_fast_nonstall_table();
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_bringup::remove_client_tracking(client);
             });

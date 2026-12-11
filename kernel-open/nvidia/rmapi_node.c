@@ -9216,6 +9216,18 @@ static void nv_rs_rmapi_fast_nonstall_reset(void)
     spin_unlock_irqrestore(&nv_rs_fast_nonstall_lock, flags);
 }
 
+/* Marks the C fast-post snapshot temporarily not-ready before mutating Rust event/action
+ * state so any concurrent hardirq falls back to the IRQ thread under `nv_rs_rmapi_lock`. */
+void nv_rs_rmapi_nonstall_fast_invalidate(void);
+void nv_rs_rmapi_nonstall_fast_invalidate(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_fast_nonstall_lock, flags);
+    nv_rs_fast_nonstall_ready = false;
+    spin_unlock_irqrestore(&nv_rs_fast_nonstall_lock, flags);
+}
+
 /* Lockless hardirq-safe fast non-stall posting (mirroring stock `unix_intr.c:312-318`).
  * Returns the subset of `mask` bits that still require IRQ-thread fallback. */
 u32 nv_rs_rmapi_fast_post_nonstall(u32 gpu_id, u32 mask);
@@ -9256,10 +9268,9 @@ static __poll_t nv_rs_rmapi_poll(struct file *file, poll_table *wait)
     struct nv_rs_rmapi_file *context = file->private_data;
     if (!(file->f_flags & O_NONBLOCK) && wait) {
         poll_wait(file, &context->wait, wait);
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 0, 0)
-        /* Order waitqueue insertion before the lock-free pending check below. */
+        /* Order waitqueue insertion before the lock-free pending check below on all kernels
+         * (Linux v6.0..v6.12 poll_wait lacks a full barrier before upstream cacd9ae4bf80). */
         smp_mb();
-#endif
     }
     /* Fast-skip atomic LOCK BTR when no dataless event is pending (memory-ordered after poll_wait). */
     if (!test_bit(0, &context->events))

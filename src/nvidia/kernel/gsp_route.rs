@@ -1997,7 +1997,9 @@ pub(crate) fn pre(
                 })
             {
                 let st = if action <= 2 {
+                    invalidate_fast_nonstall_table();
                     set_nonstall_action(client, object, ev_idx, action);
+                    sync_fast_nonstall_table(node);
                     if action != 0 {
                         crate::ga10x_events::arm(g);
                     }
@@ -6309,6 +6311,18 @@ fn clear_nonstall_actions_client(client: u32) {
     if changed {
         NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Marks the C hardirq nonstall fast-post snapshot temporarily not-ready while Rust
+/// event/action/async-waiter state is about to be mutated under `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+pub(crate) fn invalidate_fast_nonstall_table() {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_nonstall_fast_invalidate();
+    }
+    LAST_FAST_EV_GEN.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+    unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
 }
 
 /// Rebuilds the C hardirq nonstall fast-post table whenever events, `NONSTALL_ACTIONS`,
