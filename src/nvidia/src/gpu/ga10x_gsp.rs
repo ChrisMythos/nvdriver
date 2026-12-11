@@ -568,6 +568,38 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
     })
 }
 
+const fn bar1_probe_page_fits(
+    va: u64,
+    client_base: u64,
+    client_last: u64,
+    mapped_len: u64,
+) -> bool {
+    if (va & 0xfff) != 0 || va < client_base {
+        return false;
+    }
+    match va.checked_add(0x1000) {
+        Some(end) => end <= mapped_len && end - 1 <= client_last,
+        None => false,
+    }
+}
+
+/// Chooses the 4 KiB page for the BAR1/BAR0 loopback check inside `[client_base, client_last]`
+/// and `[0, mapped_len)`. Keeps the second client page (`client_base + 4 KiB`) when it fits;
+/// otherwise falls back to the first page (`client_base`) when it is 4 KiB-aligned and wholly
+/// inside both the client range and BAR1.
+pub const fn bar1_probe_va(client_base: u64, client_last: u64, mapped_len: u64) -> Option<u64> {
+    if let Some(second) = client_base.checked_add(0x1000)
+        && bar1_probe_page_fits(second, client_base, client_last, mapped_len)
+    {
+        return Some(second);
+    }
+    if bar1_probe_page_fits(client_base, client_base, client_last, mapped_len) {
+        Some(client_base)
+    } else {
+        None
+    }
+}
+
 pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
 pub enum VfTlbInvalidate {
@@ -4980,7 +5012,39 @@ mod tests {
                 "limit_mb={limit_mb}"
             );
             assert!(!plan.pt_wc_eligible(bar1_usable));
+            assert_eq!(
+                bar1_probe_va(plan.client_base, plan.client_last, bar1_usable),
+                Some(plan.client_base + 0x1000)
+            );
         }
+
+        // One-page capped client heap (`heap_base = 32 MiB - 4 KiB`, `vram_limit_mb = 32`):
+        // top placement succeeds with a single 4 KiB page and the BAR1 probe falls back to the
+        // first page (`client_base`) when aligned and wholly within both client range and BAR1.
+        let one_page = plan_internal_vram_split(InternalVramSpec {
+            heap_base: 32 * MIB - 0x1000,
+            vram_limit_mb: 32,
+            ..base_spec
+        })
+        .expect("one-page capped client heap");
+        assert_eq!(one_page.client_base, 32 * MIB - 0x1000);
+        assert_eq!(one_page.client_last, 32 * MIB - 1);
+        assert_eq!(
+            bar1_probe_va(one_page.client_base, one_page.client_last, bar1_usable),
+            Some(one_page.client_base)
+        );
+        assert_eq!(
+            bar1_probe_va(one_page.client_base, one_page.client_last, 32 * MIB - 1),
+            None
+        );
+        assert_eq!(
+            bar1_probe_va(
+                one_page.client_base + 0x200,
+                one_page.client_last + 0x2000,
+                bar1_usable
+            ),
+            None
+        );
 
         // Exact threshold: vram_limit_mb=226 leaves 226 - 98 = 128 MiB client BAR1 (>= 128 MiB)
         // and >= 66 MiB client bytes -> keeps bottom placement and pt_wc = true.

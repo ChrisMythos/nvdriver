@@ -856,13 +856,7 @@ impl Ga10xMem {
     /// A word written through the BAR0 window reads back through BAR1, and the other way round.
     #[inline(never)]
     fn bar1_check(&self, mapped_len: u64) -> Result<(), i32> {
-        let va = self.client_base.checked_add(0x1000).ok_or(EINVAL)?;
-        if va
-            .checked_add(0x1000)
-            .is_none_or(|end| end > mapped_len || end - 1 > self.client_last)
-        {
-            return Err(EINVAL);
-        }
+        let va = fw::bar1_probe_va(self.client_base, self.client_last, mapped_len).ok_or(EINVAL)?;
         let pci = self.regs.0;
         if unsafe { nv_rs_pci_bar1_map(pci, va, 0x1000) } != 0 {
             return Err(EIO);
