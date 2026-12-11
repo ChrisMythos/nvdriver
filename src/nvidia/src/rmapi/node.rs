@@ -519,7 +519,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return false;
         }
         match escape {
-            0x2a => !(top.len() >= 12 && server::gsp_host_side_control(word(top, 8))),
+            0x2a => {
+                !(top.len() >= 12
+                    && server::gsp_host_side_control(word(top, 8))
+                    && !super::abi::gss_legacy(super::abi::current(), word(top, 8)))
+            }
             0x34 => {
                 top.len() >= 20
                     && self
