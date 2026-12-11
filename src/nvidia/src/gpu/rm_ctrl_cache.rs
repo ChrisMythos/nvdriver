@@ -979,5 +979,17 @@ mod tests {
         assert_eq!(calls, 2);
         assert_eq!(rd32(&single, 8), 0);
         assert_eq!(rd32(&single, 16), 7);
+
+        // Device class (0x0080) must never hit or populate 0x2080_0102 info cache/host fast-path.
+        let mut dev_info = [0u8; 12];
+        wr32(&mut dev_info, 0, 1);
+        wr32(&mut dev_info, 4, 0x3d);
+        wr32(&mut dev_info, 8, 99);
+        cache.store_info(0x0080, 0x2080_0102, &dev_info);
+        wr32(&mut dev_info, 8, 0);
+        assert!(!cache.try_get_info(0x0080, 0x2080_0102, &mut dev_info, |_| Some(1)));
+        assert_eq!(rd32(&dev_info, 8), 0);
+        assert!(cache.try_get_info(0x2080, 0x2080_0102, &mut dev_info, |_| Some(1)));
+        assert_eq!(rd32(&dev_info, 8), 1);
     }
 }

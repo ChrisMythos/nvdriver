@@ -1209,12 +1209,13 @@ fn gr_info_v2_cached(
 /// request, and its data fields would go back to the caller as GSP-RM's answer.
 fn info_v2(
     g: &mut Ga10xGpu,
+    class: u32,
     client: u32,
     object: u32,
     cmd: u32,
     v2: &mut [u8],
 ) -> Result<u32, i32> {
-    if try_get_info_cached(g, 0x2080, cmd, v2) {
+    if try_get_info_cached(g, class, cmd, v2) {
         return Ok(0);
     }
     let r = match g.rm_control_with_copyback(client, object, cmd, v2) {
@@ -1222,7 +1223,7 @@ fn info_v2(
         Ok((st, copied)) => {
             if st == 0 && copied {
                 answer_cpu_rm_entries(g, cmd, v2);
-                g.rm_ctrl_cache.store_info(0x2080, cmd, v2);
+                g.rm_ctrl_cache.store_info(class, cmd, v2);
             }
             Ok(st)
         }
@@ -2127,10 +2128,10 @@ pub(crate) fn pre(
                 for i in 0..chunk {
                     wr(v2, 4 + i * 8, rd(nested, (offset + i) * 8));
                 }
-                if !try_get_info_cached(g, 0x2080, 0x2080_0810, v2) {
+                if !try_get_info_cached(g, m.class, 0x2080_0810, v2) {
                     match g.rm_control_with_copyback(client, object, 0x2080_0810, v2) {
                         Ok((0, true)) => {
-                            g.rm_ctrl_cache.store_info(0x2080, 0x2080_0810, v2);
+                            g.rm_ctrl_cache.store_info(m.class, 0x2080_0810, v2);
                         }
                         Ok((0, false)) => {
                             final_st = ST_INVALID_STATE;
@@ -2175,7 +2176,7 @@ pub(crate) fn pre(
             for i in 0..n {
                 wr(v2, 4 + i * 8, rd(nested, i * 8));
             }
-            let r = info_v2(g, client, object, 0x2080_1823, v2);
+            let r = info_v2(g, m.class, client, object, 0x2080_1823, v2);
             if r == Ok(0) {
                 for i in 0..n {
                     wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
@@ -2390,7 +2391,7 @@ pub(crate) fn pre(
             for i in 0..n {
                 wr(v2, 4 + i * 8, rd(nested, i * 8));
             }
-            let r = info_v2(g, client, object, 0x2080_1823, v2);
+            let r = info_v2(g, m.class, client, object, 0x2080_1823, v2);
             if r == Ok(0) {
                 for i in 0..n {
                     wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
@@ -2439,7 +2440,7 @@ pub(crate) fn pre(
             for i in 0..n {
                 wr(v2, 4 + i * 8, rd(nested, i * 8));
             }
-            let r = info_v2(g, client, object, 0x2080_0102, v2);
+            let r = info_v2(g, m.class, client, object, 0x2080_0102, v2);
             if r == Ok(0) {
                 for i in 0..n {
                     wr(nested, i * 8 + 4, rd(v2, 4 + i * 8 + 4));
@@ -3210,7 +3211,7 @@ fn bus_get_info_v1_gsp(
     for i in 0..n {
         wr(v2, 4 + i * 8, rd(nested, i * 8));
     }
-    let r = info_v2(g, client, object, 0x2080_1823, v2);
+    let r = info_v2(g, 0x2080, client, object, 0x2080_1823, v2);
     if matches!(r, Err(_) | Ok(ST_NOT_SUPPORTED)) {
         return None;
     }
@@ -9525,6 +9526,28 @@ mod tests {
                 assert_eq!(rd(&extra_top, 28), status::INVALID_REQUEST.0);
 
                 drop_client(gpu, client);
+            })
+        });
+        let _ = result;
+    }
+
+    #[test]
+    fn info_v2_skips_host_fast_path_for_device_class() {
+        let mut v2 = [0u8; 12];
+        wr(&mut v2, 0, 1);
+        wr(&mut v2, 4, 0x3d);
+
+        let result = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(1, gsp, || {
+                let g = ga10x::get(1).expect("test gpu");
+                // Device class (0x0080) must NOT hit the 0x2080_0102 host fast-path;
+                // it falls through to GSP-RM transport (ENODEV -> Err(-19)).
+                assert_eq!(info_v2(g, 0x0080, 1, 2, 0x2080_0102, &mut v2), Err(-19));
+                assert_eq!(rd(&v2, 8), 0);
+
+                // Subdevice class (0x2080) resolves index 0x3d on the host without RPC.
+                assert_eq!(info_v2(g, 0x2080, 1, 2, 0x2080_0102, &mut v2), Ok(0));
+                assert_eq!(rd(&v2, 8), 1);
             })
         });
         let _ = result;

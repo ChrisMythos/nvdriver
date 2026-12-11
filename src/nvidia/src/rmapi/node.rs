@@ -5447,6 +5447,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .filter(|e| e.kind == Kind::Subdevice)
         {
             let parent_dev = entry.parent;
+            let had_parent = self.server.resource_meta(client, parent_dev).is_some();
             let st = self.ensure_server_device(caller, client, parent_dev);
             if st != status::OK {
                 return st;
@@ -5461,6 +5462,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 0x4b01b3,
                 false,
             ) {
+                if !had_parent {
+                    self.server.remove_resource(client, parent_dev);
+                }
                 return st;
             }
         }
@@ -8313,5 +8317,177 @@ mod version_negotiation_tests {
                 .enable_requests,
             0
         );
+    }
+
+    #[test]
+    fn ensure_server_subdevice_rolls_back_parent_only_when_newly_imported() {
+        use crate::rmapi::gpu::CMD_RC_GET_WATCHDOG_INFO;
+
+        let owner = 0x6006u64;
+        let client = 0xc1d0_0066u32;
+        let filler = 0x0080_0065u32;
+        let dev = 0x0080_0066u32;
+        let sub = 0x2080_0066u32;
+        let caller = Caller {
+            owner,
+            pid: 66,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let insert_legacy = |node: &mut ControlNode<0, 2>, gpu_id: u32| {
+            node.classes
+                .insert_entry(crate::rmapi::gpu::Entry {
+                    client,
+                    handle: dev,
+                    parent: client,
+                    kind: Kind::Device,
+                    gpu_id,
+                    instance: 0,
+                    cache_instance: None,
+                    watchdog: Default::default(),
+                    va_mode: 0,
+                    va_plain: false,
+                    default_va_geometry: false,
+                    dma_offset: 0,
+                    dma_limit: 0,
+                    default_pdb: None,
+                    default_space_id: 0,
+                    ctxdma_flags: 0,
+                    ctxdma_offset: 0,
+                    ctxdma_limit: 0,
+                    is_notifier: false,
+                })
+                .unwrap();
+            node.classes
+                .insert_entry(crate::rmapi::gpu::Entry {
+                    client,
+                    handle: sub,
+                    parent: dev,
+                    kind: Kind::Subdevice,
+                    gpu_id,
+                    instance: 0,
+                    cache_instance: None,
+                    watchdog: Default::default(),
+                    va_mode: 0,
+                    va_plain: false,
+                    default_va_geometry: false,
+                    dma_offset: 0,
+                    dma_limit: 0,
+                    default_pdb: None,
+                    default_space_id: 0,
+                    ctxdma_flags: 0,
+                    ctxdma_offset: 0,
+                    ctxdma_limit: 0,
+                    is_notifier: false,
+                })
+                .unwrap();
+        };
+        let alloc_client_2 = |node: &mut ControlNode<0, 2>| {
+            let mut top = [0u8; 48];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 8, client);
+            set_word(&mut top, 12, 0x41);
+            let call = Call {
+                caller,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            let mut writes = UserWrites::default();
+            assert_eq!(node.execute(&call, &mut top, &mut [], &mut writes), 0);
+            assert_eq!(word(&top, 40), 0);
+        };
+        let run_wd_info = |node: &mut ControlNode<0, 2>| -> u32 {
+            let mut os = NoOs;
+            let mut eng = NoEngine;
+            let mut writes = UserWrites::default();
+            let mut top = [0u8; 32];
+            let mut wd_info = [0u8; 4];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, sub);
+            set_word(&mut top, 8, CMD_RC_GET_WATCHDOG_INFO);
+            set_quad(&mut top, 16, 0x1000);
+            set_word(&mut top, 24, 4);
+            let call = Call {
+                caller,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &call,
+                    &mut top,
+                    &mut wd_info,
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            word(&top, 28)
+        };
+
+        // Case 1: cap=2 with 1 slot occupied -> parent import takes last slot, subdevice import
+        // fails with INSUFFICIENT_RESOURCES -> parent mirror must be rolled back cleanly while
+        // preserving live `classes` metadata and freeing the slot for other allocations.
+        let mut node = ControlNode::<0, 2>::new();
+        let gpu = ga102_gpu();
+        let gpu_id = gpu.card.gpu_id;
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        alloc_client_2(&mut node);
+        let mut fh = filler;
+        node.server
+            .import_resource(&caller, client, client, &mut fh, 0x0080, 0xe0ac20, false)
+            .unwrap();
+        insert_legacy(&mut node, gpu_id);
+
+        assert_eq!(run_wd_info(&mut node), status::INSUFFICIENT_RESOURCES.0);
+        assert!(node.server.resource_meta(client, dev).is_none());
+        assert!(node.server.resource_meta(client, sub).is_none());
+        assert!(node.classes.find(client, dev).is_some());
+        assert!(node.classes.find(client, sub).is_some());
+
+        // The rolled-back slot is still available for another resource.
+        let mut probe_h = 0x0080_0067u32;
+        assert!(node
+            .server
+            .import_resource(
+                &caller,
+                client,
+                client,
+                &mut probe_h,
+                0x0080,
+                0xe0ac20,
+                false
+            )
+            .is_ok());
+
+        // Case 2: pre-existing parent mirror (`had_parent == true`) must NOT be removed when
+        // subdevice import fails with INSUFFICIENT_RESOURCES.
+        let mut node2 = ControlNode::<0, 2>::new();
+        let gpu2 = ga102_gpu();
+        let gpu_id2 = gpu2.card.gpu_id;
+        node2.gpus.add(gpu2).unwrap();
+        node2.gpu_open(0).unwrap();
+        alloc_client_2(&mut node2);
+        let mut dh = dev;
+        node2
+            .server
+            .import_resource(&caller, client, client, &mut dh, 0x0080, 0xe0ac20, false)
+            .unwrap();
+        let mut fh2 = filler;
+        node2
+            .server
+            .import_resource(&caller, client, client, &mut fh2, 0x0080, 0xe0ac20, false)
+            .unwrap();
+        insert_legacy(&mut node2, gpu_id2);
+
+        assert_eq!(run_wd_info(&mut node2), status::INSUFFICIENT_RESOURCES.0);
+        assert!(node2.server.resource_meta(client, dev).is_some());
+        assert!(node2.server.resource_meta(client, sub).is_none());
+        assert!(node2.classes.find(client, dev).is_some());
+        assert!(node2.classes.find(client, sub).is_some());
     }
 }
