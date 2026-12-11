@@ -7184,6 +7184,8 @@ fn free_client(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, client: u32) {
     });
     drop_mem_mapper_client(client);
     clear_nonstall_actions_client(client);
+    #[cfg(test)]
+    run_test_close_hook(client, true);
     let roots: [Option<u32>; 8] = {
         let mut r = [None; 8];
         let mut n = 0;
@@ -7385,6 +7387,67 @@ pub(crate) fn apply_gpu_nice_sync(
     (sched_outcome, preempt_outcome, true, timed_out)
 }
 
+#[cfg(test)]
+static TEST_CLOSE_HOOK: std::sync::Mutex<Option<fn(u32, bool)>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn run_test_close_hook(client: u32, after_action_clear: bool) {
+    let hook = *TEST_CLOSE_HOOK.lock().unwrap();
+    if let Some(f) = hook {
+        f(client, after_action_clear);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_close_hook(hook: Option<fn(u32, bool)>) {
+    *TEST_CLOSE_HOOK.lock().unwrap() = hook;
+}
+
+#[cfg(test)]
+pub(crate) fn test_seed_client_root_and_action(
+    gpu: u32,
+    client: u32,
+    owner: u64,
+    source: u32,
+    ev_idx: u32,
+    action: u32,
+) {
+    assert!(add(Mirror {
+        used: true,
+        gpu,
+        owner,
+        client,
+        parent: 0,
+        object: client,
+        class: CLASS_ROOT,
+        engine_id: 0,
+        descendant_alloc_key: 0,
+        cuda_limit_refcnt: 0,
+        cuda_limit_desynced: false,
+        next: 0,
+    }));
+    set_nonstall_action(client, source, ev_idx, action);
+}
+
+#[cfg(test)]
+pub(crate) fn test_has_nonstall_action(client: u32, source: u32, ev_idx: u32) -> bool {
+    let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
+    table
+        .iter()
+        .any(|e| e.used && e.client == client && e.source == source && e.ev_idx == ev_idx)
+}
+
+#[cfg(test)]
+pub(crate) fn test_clear_fast_nonstall_state() {
+    let actions = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
+    for e in actions.iter_mut() {
+        *e = EMPTY_NONSTALL_ACTION;
+    }
+    LAST_FAST_EV_GEN.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+    LAST_FAST_ACT_GEN.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+    LAST_FAST_ASYNC.store(u32::MAX, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// A file was released: its clients go, in GSP-RM too.
 #[inline(never)]
 pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u64) {
@@ -7393,6 +7456,8 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
         .find(|e| e.used && e.class == CLASS_ROOT && e.owner == owner)
         .map(|e| e.client)
     {
+        #[cfg(test)]
+        run_test_close_hook(c, false);
         free_client(gpu_nice, c);
     }
 }

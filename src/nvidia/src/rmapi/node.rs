@@ -6177,12 +6177,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         owner: u64,
     ) -> usize {
+        let mut purged_client_os = false;
         for index in 0..self.classes.events.os.len() {
             if self.classes.events.os[index]
                 .is_some_and(|record| self.server.client_owner(record.client) == Some(owner))
             {
-                self.classes.events.os[index] = None;
+                let _ = self.classes.events.os.clear_slot(index);
+                purged_client_os = true;
             }
+        }
+        if purged_client_os {
+            self.classes.events.generation = self.classes.events.generation.wrapping_add(1);
         }
         self.classes.events.purge_file(owner);
         // Unpin any exported memory backings held by this closing FD owner; release any
@@ -8712,5 +8717,188 @@ mod version_negotiation_tests {
         );
         assert_eq!(word(&free_top, 12), status::OK.0);
         assert_eq!(node.classes.events.generation, gen_before + 2);
+    }
+
+    #[test]
+    fn close_full_purges_separate_file_os_event_and_bumps_generation() {
+        use crate::rmapi::channel::NoEngine;
+        use crate::rmapi::memory::NoOs;
+
+        let mut node = ControlNode::<0, 0>::new();
+        node.gpus.add(ga102_gpu()).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let owner_closing = 0x1001u64;
+        let owner_event_file = 0x2002u64;
+        let owner_live = 0x3003u64;
+        let client_closing = 0xc1d0_0101u32;
+        let client_live = 0xc1d0_0102u32;
+        let client_os_only = 0xc1d0_0103u32;
+        let owner_os_only = 0x4004u64;
+
+        let mut os = NoOs;
+        let mut eng = NoEngine;
+        let mut writes = UserWrites::default();
+
+        let mk_caller = |owner: u64| Caller {
+            owner,
+            pid: 99,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+
+        for (owner, client) in [
+            (owner_closing, client_closing),
+            (owner_live, client_live),
+            (owner_os_only, client_os_only),
+        ] {
+            let mut root_top = [0u8; 48];
+            set_word(&mut root_top, 0, client);
+            set_word(&mut root_top, 8, client);
+            set_word(&mut root_top, 12, 0x0041);
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &Call {
+                        caller: mk_caller(owner),
+                        escape: escape::RM_ALLOC,
+                        control_node: true,
+                    },
+                    &mut root_top,
+                    &mut [],
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            assert_eq!(word(&root_top, 40), status::OK.0);
+        }
+        let dev = alloc_device(&mut node, owner_closing, client_closing);
+        let sub = 0x2080_0101u32;
+
+        // Subdevice for closing client.
+        let mut sub_top = [0u8; 48];
+        set_word(&mut sub_top, 0, client_closing);
+        set_word(&mut sub_top, 4, dev);
+        set_word(&mut sub_top, 8, sub);
+        set_word(&mut sub_top, 12, 0x2080);
+        sub_top[16..24].copy_from_slice(&0x7000_0200u64.to_le_bytes());
+        let mut sub_params = [0u8; 4];
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &Call {
+                    caller: mk_caller(owner_closing),
+                    escape: escape::RM_ALLOC,
+                    control_node: true,
+                },
+                &mut sub_top,
+                &mut sub_params,
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&sub_top, 40), status::OK.0);
+
+        // Register OS-event destinations for all three clients on the same separate event file.
+        for (client, fd) in [
+            (client_closing, 77u32),
+            (client_live, 88),
+            (client_os_only, 99),
+        ] {
+            let mut os_top = [0u8; event::ESCAPE_BYTES];
+            set_word(&mut os_top, 0, client);
+            set_word(&mut os_top, 8, fd);
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &Call {
+                        caller: mk_caller(owner_event_file),
+                        escape: event::ESC_ALLOC_OS_EVENT,
+                        control_node: true,
+                    },
+                    &mut os_top,
+                    &mut [],
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            assert_eq!(word(&os_top, 12), status::OK.0);
+        }
+
+        // Bind a non-stall OS event on `client_closing` targeting `owner_event_file` (`fd = 77`).
+        let mut ev_top = [0u8; 48];
+        set_word(&mut ev_top, 0, client_closing);
+        set_word(&mut ev_top, 4, sub);
+        set_word(&mut ev_top, 8, 0x0079_0101);
+        set_word(&mut ev_top, 12, event::CLASS_OS_EVENT);
+        ev_top[16..24].copy_from_slice(&0x7000_0300u64.to_le_bytes());
+        let mut ev_params = [0u8; event::PARAMS];
+        set_word(&mut ev_params, 0, client_closing);
+        set_word(&mut ev_params, 4, sub);
+        set_word(&mut ev_params, 8, event::CLASS_OS_EVENT);
+        set_word(&mut ev_params, 12, event::FLAG_NONSTALL_INTR | 0x0c);
+        ev_params[16..24].copy_from_slice(&77u64.to_le_bytes());
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &Call {
+                    caller: mk_caller(owner_closing),
+                    escape: escape::RM_ALLOC,
+                    control_node: true,
+                },
+                &mut ev_top,
+                &mut ev_params,
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(word(&ev_top, 40), status::OK.0);
+
+        let find_os_record = |node: &ControlNode<0, 0>, client: u32, fd: u32| {
+            node.classes
+                .events
+                .os
+                .iter()
+                .flatten()
+                .copied()
+                .find(|r| r.client == client && r.fd == fd)
+        };
+
+        // Closing `owner_closing` purges its cross-file OS-event record and non-stall event,
+        // bumps `events.generation`, and preserves `client_live`'s record on `owner_event_file`.
+        let gen_before_close = node.classes.events.generation;
+        assert_eq!(node.close_full(&mut os, &mut eng, owner_closing), 1);
+        assert!(node.classes.events.generation > gen_before_close);
+        assert!(find_os_record(&node, client_closing, 77).is_none());
+        assert!(node
+            .classes
+            .events
+            .events
+            .iter()
+            .flatten()
+            .all(|e| e.client != client_closing));
+        assert_eq!(
+            find_os_record(&node, client_live, 88)
+                .expect("live client OS-event preserved")
+                .file,
+            owner_event_file
+        );
+
+        // Even when a closing client only had a cross-file OS-event record (no event handle),
+        // `close_full` still clears it and bumps `events.generation`.
+        let gen_before_os_only = node.classes.events.generation;
+        assert_eq!(node.close_full(&mut os, &mut eng, owner_os_only), 1);
+        assert_eq!(node.classes.events.generation, gen_before_os_only + 1);
+        assert!(find_os_record(&node, client_os_only, 99).is_none());
+        assert!(find_os_record(&node, client_live, 88).is_some());
     }
 }

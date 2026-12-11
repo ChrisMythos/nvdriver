@@ -3744,6 +3744,367 @@ fn rmapi_shutdown_refuses_to_drop_the_node_with_unresolved_engine_retirement() {
     unsafe { (&mut *engines).clear_test_engine() };
 }
 
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+unsafe extern "C" {
+    fn nv_rs_rmapi_fast_post_nonstall(gpu_id: u32, mask: u32) -> u32;
+    fn nv_rs_test_fast_nonstall_reset();
+    fn nv_rs_test_fast_nonstall_clear_posts();
+    fn nv_rs_test_fast_nonstall_is_ready() -> bool;
+    fn nv_rs_test_fast_nonstall_posted_count(owner: u64) -> u32;
+    fn nv_rs_test_fast_nonstall_total_posts() -> u32;
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use nv_rs_core::gpu::chip_arch::{
+        execute_ga10x_top, Ga10xTopBus, Ga10xTopConfig, GspSingleMsiPolicy, Leaf0Masks,
+        GA10X_INTR_LEAF0, GA10X_IRQ_HANDLED, GA10X_IRQ_NONE, GA10X_IRQ_WAKE_THREAD,
+    };
+    use nv_rs_core::rmapi::{escape, event, status};
+
+    struct MockTopBus {
+        gpu_id: u32,
+        leaf0: u32,
+        queued_pending: u32,
+    }
+
+    impl Ga10xTopBus for MockTopBus {
+        fn rd32(&mut self, addr: u32) -> u32 {
+            if addr == GA10X_INTR_LEAF0 {
+                self.leaf0
+            } else {
+                0
+            }
+        }
+        fn wr32(&mut self, addr: u32, val: u32) {
+            if addr == GA10X_INTR_LEAF0 {
+                self.leaf0 &= !val;
+            }
+        }
+        fn record_seen(&mut self, _slot: usize) {}
+        fn fast_post_nonstall(&mut self, engine_slots: u32) -> u32 {
+            unsafe { nv_rs_rmapi_fast_post_nonstall(self.gpu_id, engine_slots) }
+        }
+        fn queue_pending(&mut self, rm_slots: u32) {
+            self.queued_pending |= rm_slots;
+        }
+        fn service_fault(&mut self) -> u32 {
+            GA10X_IRQ_NONE
+        }
+        fn ack_gsp(&mut self) {}
+        fn ack_disp(&mut self) -> (bool, bool) {
+            (false, false)
+        }
+    }
+
+    const GPU_ID: u32 = 0x0001_0000;
+    const OWNER_CLOSING: u64 = 0x1001;
+    const OWNER_EVENT_DEST: u64 = 0x2002;
+    const OWNER_LIVE: u64 = 0x3003;
+    const OWNER_LIVE_EVENT: u64 = 0x4004;
+    const CLIENT_CLOSING: u32 = 0xc1d0_0001;
+    const CLIENT_LIVE: u32 = 0xc1d0_0002;
+    const DEV_CLOSING: u32 = 0x0080_0001;
+    const SUB_CLOSING: u32 = 0x2080_0001;
+    const EV_CLOSING: u32 = 0x0079_0001;
+    const DEV_LIVE: u32 = 0x0080_0002;
+    const SUB_LIVE: u32 = 0x2080_0002;
+    const EV_LIVE: u32 = 0x0079_0002;
+    // Slot 0 = GR0 (notifier 0x0c, vector 1), Slot 1 = CE0 (notifier 0x17, vector 2).
+    const GR0_NOTIFIER: u32 = 0x0c;
+    const CE0_NOTIFIER: u32 = 0x17;
+    const GR0_SLOT_BIT: u32 = 1u32 << 0;
+    const CE0_SLOT_BIT: u32 = 1u32 << 1;
+    const VECS: [u32; 2] = [1, 2];
+    const LEAVES: [u32; 1] = [0];
+
+    static HOOK_BEFORE_MUTATION_COUNT: AtomicU32 = AtomicU32::new(0);
+    static HOOK_AFTER_ACTION_CLEAR_COUNT: AtomicU32 = AtomicU32::new(0);
+
+    fn fire_leaf0_irq(leaf0_bits: u32) -> (u32, u32) {
+        let cfg = Ga10xTopConfig {
+            vecs: &VECS,
+            leaves: &LEAVES,
+            top_mask: 1,
+            leaf0: Leaf0Masks {
+                nonstall_bits: (1u32 << 1) | (1u32 << 2),
+                other_bits: 0,
+            },
+            msi_policy: GspSingleMsiPolicy {
+                rearm_msi: false,
+                gsp_retrigger: false,
+            },
+            fault_attached: false,
+            fault_top_bit: 0,
+            slot_gsp: crate::ga10x_events::SLOT_GSP,
+            slot_disp: crate::ga10x_events::SLOT_DISP,
+        };
+        let mut bus = MockTopBus {
+            gpu_id: GPU_ID,
+            leaf0: leaf0_bits,
+            queued_pending: 0,
+        };
+        let rc = execute_ga10x_top(&mut bus, &cfg);
+        (rc, bus.queued_pending)
+    }
+
+    fn mid_teardown_irq_hook(client: u32, after_action_clear: bool) {
+        assert_eq!(client, CLIENT_CLOSING);
+        if after_action_clear {
+            HOOK_AFTER_ACTION_CLEAR_COUNT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            HOOK_BEFORE_MUTATION_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        // Snapshot must already be invalidated before gsp_route::close mutates routing or actions,
+        // and must stay invalidated throughout teardown.
+        assert!(
+            unsafe { !nv_rs_test_fast_nonstall_is_ready() },
+            "fast snapshot was still ready during client teardown (after_action_clear={after_action_clear})"
+        );
+        unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+        let (rc, queued) = fire_leaf0_irq((1u32 << 1) | (1u32 << 2));
+        assert_eq!(rc, GA10X_IRQ_WAKE_THREAD);
+        assert_eq!(queued, GR0_SLOT_BIT | CE0_SLOT_BIT);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(OWNER_EVENT_DEST) }, 0);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(OWNER_LIVE_EVENT) }, 0);
+        assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 0);
+    }
+
+    let _lock = lock_test_engine_pool();
+    struct CleanupGuard;
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            crate::gsp_route::test_set_close_hook(None);
+            crate::gsp_route::test_clear_fast_nonstall_state();
+            unsafe { nv_rs_test_fast_nonstall_reset() };
+        }
+    }
+    let _cleanup = CleanupGuard;
+    unsafe { nv_rs_test_fast_nonstall_reset() };
+    crate::gsp_route::test_clear_fast_nonstall_state();
+    HOOK_BEFORE_MUTATION_COUNT.store(0, Ordering::Relaxed);
+    HOOK_AFTER_ACTION_CLEAR_COUNT.store(0, Ordering::Relaxed);
+
+    let test_node = test_rmapi_node();
+    let gpu = RmapiGpu {
+        domain: 1,
+        bus: 0,
+        slot: 0,
+        function: 0,
+        reserved: 0,
+        vendor: 0x10de,
+        device: 0x2204,
+        irq: 0,
+        bar0: 0x1000_0000,
+        bar0_size: 0x0100_0000,
+        bar1: 0x2000_0000,
+        bar1_size: 0x1000_0000,
+        bar2: 0x3000_0000,
+        bar2_size: 0x0200_0000,
+        subsystem_vendor: 0x10de,
+        subsystem: 0x2204,
+        revision: 0xa1,
+        boot0: 0x1720_00a1,
+        pci_class: 0x0300_00,
+    };
+    assert_eq!(unsafe { nv_rs_rmapi_gpu_add(test_node.node, &gpu) }, 0);
+    let node = unsafe { &mut *test_node.node };
+    node.gpu_open(0).unwrap();
+
+    let exec = |node: &mut Node, owner: u64, escape: u32, top: &mut [u8], params: &mut [u8]| {
+        let mut writes = UserWrites::default();
+        let call = Call {
+            caller: Caller {
+                owner,
+                pid: 4242,
+                admin: false,
+                gpu_access: u32::MAX,
+                pinned: false,
+            },
+            escape,
+            control_node: true,
+        };
+        assert_eq!(
+            node.execute_full(
+                &mut nv_rs_core::rmapi::memory::NoOs,
+                &mut nv_rs_core::rmapi::channel::NoEngine,
+                &call,
+                top,
+                params,
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+    };
+
+    let setup_client_with_event = |node: &mut Node,
+                                   owner: u64,
+                                   event_owner: u64,
+                                   client: u32,
+                                   dev: u32,
+                                   sub: u32,
+                                   h_ev: u32,
+                                   fd: u32,
+                                   notifier: u32| {
+        // Root client
+        let mut top = [0u8; 48];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[8..12].copy_from_slice(&client.to_le_bytes());
+        top[12..16].copy_from_slice(&0x0041u32.to_le_bytes());
+        exec(node, owner, escape::RM_ALLOC, &mut top, &mut []);
+        assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), status::OK.0);
+
+        // Device (0x0080)
+        let mut top = [0u8; 48];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&client.to_le_bytes());
+        top[8..12].copy_from_slice(&dev.to_le_bytes());
+        top[12..16].copy_from_slice(&0x0080u32.to_le_bytes());
+        top[16..24].copy_from_slice(&0x7000_0100u64.to_le_bytes());
+        let mut dev_params = [0u8; 56];
+        dev_params[4..8].copy_from_slice(&client.to_le_bytes());
+        dev_params[48] = 2;
+        exec(node, owner, escape::RM_ALLOC, &mut top, &mut dev_params);
+        assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), status::OK.0);
+
+        // Subdevice (0x2080)
+        let mut top = [0u8; 48];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&dev.to_le_bytes());
+        top[8..12].copy_from_slice(&sub.to_le_bytes());
+        top[12..16].copy_from_slice(&0x2080u32.to_le_bytes());
+        top[16..24].copy_from_slice(&0x7000_0200u64.to_le_bytes());
+        let mut sub_params = [0u8; 4];
+        exec(node, owner, escape::RM_ALLOC, &mut top, &mut sub_params);
+        assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), status::OK.0);
+
+        // Register OS event destination on the separate still-open file (`event_owner`).
+        let mut os_ev_top = [0u8; event::ESCAPE_BYTES];
+        os_ev_top[0..4].copy_from_slice(&client.to_le_bytes());
+        os_ev_top[8..12].copy_from_slice(&fd.to_le_bytes());
+        exec(node, event_owner, event::ESC_ALLOC_OS_EVENT, &mut os_ev_top, &mut []);
+        assert_eq!(
+            u32::from_le_bytes(os_ev_top[12..16].try_into().unwrap()),
+            status::OK.0
+        );
+
+        // Non-stall NV01_EVENT_OS_EVENT on subdevice pointing to `fd` (`event_owner`).
+        let mut ev_top = [0u8; 48];
+        ev_top[0..4].copy_from_slice(&client.to_le_bytes());
+        ev_top[4..8].copy_from_slice(&sub.to_le_bytes());
+        ev_top[8..12].copy_from_slice(&h_ev.to_le_bytes());
+        ev_top[12..16].copy_from_slice(&event::CLASS_OS_EVENT.to_le_bytes());
+        ev_top[16..24].copy_from_slice(&0x7000_0300u64.to_le_bytes());
+        let mut ev_params = [0u8; event::PARAMS];
+        ev_params[0..4].copy_from_slice(&client.to_le_bytes());
+        ev_params[4..8].copy_from_slice(&sub.to_le_bytes());
+        ev_params[8..12].copy_from_slice(&event::CLASS_OS_EVENT.to_le_bytes());
+        ev_params[12..16].copy_from_slice(&(event::FLAG_NONSTALL_INTR | notifier).to_le_bytes());
+        ev_params[16..24].copy_from_slice(&u64::from(fd).to_le_bytes());
+        exec(node, owner, escape::RM_ALLOC, &mut ev_top, &mut ev_params);
+        assert_eq!(
+            u32::from_le_bytes(ev_top[40..44].try_into().unwrap()),
+            status::OK.0
+        );
+    };
+
+    setup_client_with_event(
+        node,
+        OWNER_CLOSING,
+        OWNER_EVENT_DEST,
+        CLIENT_CLOSING,
+        DEV_CLOSING,
+        SUB_CLOSING,
+        EV_CLOSING,
+        77,
+        GR0_NOTIFIER,
+    );
+    setup_client_with_event(
+        node,
+        OWNER_LIVE,
+        OWNER_LIVE_EVENT,
+        CLIENT_LIVE,
+        DEV_LIVE,
+        SUB_LIVE,
+        EV_LIVE,
+        88,
+        CE0_NOTIFIER,
+    );
+    crate::gsp_route::test_seed_client_root_and_action(
+        GPU_ID,
+        CLIENT_CLOSING,
+        OWNER_CLOSING,
+        SUB_CLOSING,
+        GR0_NOTIFIER,
+        2,
+    );
+
+    // Publish initial live snapshot and verify direct fast-posting to the separate event file works.
+    crate::gsp_route::sync_fast_nonstall_table(node);
+    assert!(unsafe { nv_rs_test_fast_nonstall_is_ready() });
+    let (rc, queued) = fire_leaf0_irq(1u32 << 1);
+    assert_eq!(rc, GA10X_IRQ_HANDLED);
+    assert_eq!(queued, 0);
+    assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(OWNER_EVENT_DEST) }, 1);
+
+    // Close OWNER_CLOSING while OWNER_EVENT_DEST stays open; interrupt arrives mid-teardown.
+    crate::gsp_route::test_set_close_hook(Some(mid_teardown_irq_hook));
+    let freed = unsafe { nv_rs_rmapi_close(test_node.node, OWNER_CLOSING) };
+    crate::gsp_route::test_set_close_hook(None);
+
+    assert_eq!(freed, 1);
+    assert_eq!(HOOK_BEFORE_MUTATION_COUNT.load(Ordering::Relaxed), 1);
+    assert_eq!(HOOK_AFTER_ACTION_CLEAR_COUNT.load(Ordering::Relaxed), 1);
+    assert!(!crate::gsp_route::test_has_nonstall_action(
+        CLIENT_CLOSING,
+        SUB_CLOSING,
+        GR0_NOTIFIER
+    ));
+
+    // After close completes, the rebuilt snapshot is ready again and excludes the closed client's
+    // separate OS-event destination while preserving unaffected live clients.
+    assert!(unsafe { nv_rs_test_fast_nonstall_is_ready() });
+    unsafe { nv_rs_test_fast_nonstall_clear_posts() };
+    let (rc, queued) = fire_leaf0_irq(1u32 << 1);
+    assert_eq!(rc, GA10X_IRQ_HANDLED);
+    assert_eq!(queued, 0);
+    assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(OWNER_EVENT_DEST) }, 0);
+    assert_eq!(unsafe { nv_rs_test_fast_nonstall_total_posts() }, 0);
+
+    let (rc, queued) = fire_leaf0_irq(1u32 << 2);
+    assert_eq!(rc, GA10X_IRQ_HANDLED);
+    assert_eq!(queued, 0);
+    assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(OWNER_LIVE_EVENT) }, 1);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn rmapi_shutdown_invalidates_fast_nonstall_snapshot_without_republishing() {
+    let _lock = lock_test_engine_pool();
+    unsafe { nv_rs_test_fast_nonstall_reset() };
+    crate::gsp_route::test_clear_fast_nonstall_state();
+
+    let raw = std::boxed::Box::into_raw(std::boxed::Box::<Node>::new_uninit()).cast::<Node>();
+    let previous = unsafe { RMAPI_NODE_PTR };
+    assert_eq!(unsafe { nv_rs_rmapi_init(raw) }, 0);
+    crate::gsp_route::sync_fast_nonstall_table(unsafe { &*raw });
+    assert!(unsafe { nv_rs_test_fast_nonstall_is_ready() });
+
+    let result = unsafe { nv_rs_rmapi_close(raw, CLOSE_SHUTDOWN_OWNER) };
+    assert_eq!(result, 0);
+    assert!(!unsafe { nv_rs_test_fast_nonstall_is_ready() });
+
+    unsafe {
+        RMAPI_NODE_PTR = previous;
+        drop(std::boxed::Box::from_raw(raw.cast::<mem::MaybeUninit<Node>>()));
+        nv_rs_test_fast_nonstall_reset();
+    }
+    crate::gsp_route::test_clear_fast_nonstall_state();
+}
+
 /// Gives the GPU the lowest minor number no listed GPU has and returns it.
 ///
 /// # Safety
@@ -3873,6 +4234,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
             return EINVAL;
         }
         let gpu_id = (domain & 0xffff) << 16 | u32::from(bus) << 8 | u32::from(slot);
+        #[cfg(not(nv_rs_edu_guest))]
+        let _fast_sync_guard = FastNonstallSyncGuard::enter_invalidated(node as *const Node);
         // a GA10x GPU's GSP-RM ends while the PCI lease (BAR0, DMA) still exists
         #[cfg(not(nv_rs_edu_guest))]
         {
@@ -4516,8 +4879,9 @@ pub(crate) unsafe fn query_object_gpu_id(client: u32, handle: u32) -> Option<u32
     node.classes.find(client, handle).map(|e| e.gpu_id)
 }
 
-/// Invalidates the C fast non-stall snapshot before an RMAPI operation that may mutate
-/// event registrations, action masks, or async waiters, and re-syncs it on every return path.
+/// Invalidates the C fast non-stall snapshot before an RMAPI operation or teardown that may
+/// mutate event registrations, action masks, or async waiters, and re-syncs it on every return
+/// path while the caller still holds `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 struct FastNonstallSyncGuard(*const Node);
 
@@ -4528,6 +4892,12 @@ impl FastNonstallSyncGuard {
         if nv_rs_core::rmapi::event::fast_nonstall_may_mutate(escape, top) {
             crate::gsp_route::invalidate_fast_nonstall_table();
         }
+        Self(node)
+    }
+
+    #[inline]
+    fn enter_invalidated(node: *const Node) -> Self {
+        crate::gsp_route::invalidate_fast_nonstall_table();
         Self(node)
     }
 }
@@ -5401,6 +5771,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 if !(&mut *ptr::addr_of_mut!(LIVE_ENGINES)).shutdown_quiesced() {
                     return EBUSY;
                 }
+                crate::gsp_route::invalidate_fast_nonstall_table();
                 crate::ga10x::end_all();
                 crate::gsp_bringup::teardown_all_gsp_sessions();
                 crate::uvm_interface_ffi::nv_rs_uvm_reclaim_backings();
@@ -5411,10 +5782,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             return 0;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        crate::gsp_route::close(&mut (*node).gpu_nice, owner);
-        #[cfg(not(nv_rs_edu_guest))]
         {
-            crate::gsp_route::invalidate_fast_nonstall_table();
+            // Invalidate the hardirq fast-post snapshot before `gsp_route::close` begins mutating
+            // client routing or non-stall action masks, keeping IRQ-thread fallback active until
+            // Rust teardown and snapshot rebuild complete under the caller's node mutex.
+            let fast_sync_guard = FastNonstallSyncGuard::enter_invalidated(node as *const Node);
+            crate::gsp_route::close(&mut (*node).gpu_nice, owner);
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_bringup::remove_client_tracking(client);
             });
@@ -5425,7 +5798,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             ) as i32;
             // the RUSD objects of the closed clients drop out of what GSP-RM polls
             crate::gsp_route::rusd_reconcile(&mut *node);
-            crate::gsp_route::sync_fast_nonstall_table(&*node);
+            drop(fast_sync_guard);
             #[cfg(not(feature = "host"))]
             crate::uvm_interface_ffi::notify_backing_retirement();
             freed
@@ -5959,7 +6332,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
         }
         // the last file: gpu_release_full frees every device of the GPU
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(gpu_id) = (&*node).gpus.last_open_gpu(minor) {
+        let last_open_gpu = (&*node).gpus.last_open_gpu(minor);
+        #[cfg(not(nv_rs_edu_guest))]
+        let fast_sync_guard =
+            last_open_gpu.map(|_| FastNonstallSyncGuard::enter_invalidated(node as *const Node));
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(gpu_id) = last_open_gpu {
             crate::gsp_route::free_channel_groups_of_gpu(
                 &mut *node,
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
@@ -5975,7 +6353,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
         #[cfg(nv_rs_edu_guest)]
         let freed = (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32;
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
+        let retired_gpu = if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
             if freed > 0 && crate::gsp_bringup::has_active_session(gpu_id) {
                 let _ = crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
@@ -5983,9 +6361,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
             if freed > 0 {
                 crate::gsp_route::sync_gpu(&mut *node, gpu_id);
                 crate::gsp_route::rusd_reconcile(&mut *node);
-                #[cfg(not(feature = "host"))]
+            }
+            freed > 0
+        } else {
+            false
+        };
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            drop(fast_sync_guard);
+            #[cfg(not(feature = "host"))]
+            if retired_gpu {
                 crate::uvm_interface_ffi::notify_backing_retirement();
             }
+            #[cfg(feature = "host")]
+            let _ = retired_gpu;
         }
         freed
     }

@@ -76,7 +76,172 @@ bool nv_rs_os_capable_nice(void) { return false; }
 void nv_rs_os_sleep_us(u32) {}
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
-void nv_rs_rmapi_file_post(u64) {}
+void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
+u32 nv_rs_os_tgid(void) { return 1; }
+
+struct nv_rs_fast_nonstall_entry {
+    u32 gpu_id;
+    u32 slot_mask;
+    u64 owner;
+};
+
+struct nv_rs_fast_nonstall_gpu {
+    u32 gpu_id;
+    u32 fallback_mask;
+};
+
+#define NV_RS_TEST_FAST_NONSTALL_MAX 64u
+#define NV_RS_TEST_FAST_NONSTALL_MAX_GPUS 32u
+#define NV_RS_TEST_POST_LOG_MAX 128u
+
+static pthread_mutex_t fast_nonstall_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct nv_rs_fast_nonstall_entry fast_nonstall_entries[NV_RS_TEST_FAST_NONSTALL_MAX];
+static struct nv_rs_fast_nonstall_gpu fast_nonstall_gpus[NV_RS_TEST_FAST_NONSTALL_MAX_GPUS];
+static u32 fast_nonstall_count;
+static u32 fast_nonstall_gpu_count;
+static bool fast_nonstall_overflow;
+static bool fast_nonstall_ready;
+static u64 fast_nonstall_posts[NV_RS_TEST_POST_LOG_MAX];
+static u32 fast_nonstall_post_count;
+
+void nv_rs_rmapi_file_post(u64 owner)
+{
+    if (fast_nonstall_post_count < NV_RS_TEST_POST_LOG_MAX)
+        fast_nonstall_posts[fast_nonstall_post_count++] = owner;
+}
+
+void nv_rs_rmapi_nonstall_fast_sync(const struct nv_rs_fast_nonstall_entry *entries,
+                                    u32 count,
+                                    const struct nv_rs_fast_nonstall_gpu *gpus,
+                                    u32 gpu_count,
+                                    bool overflow)
+{
+    u32 n_ent = count > NV_RS_TEST_FAST_NONSTALL_MAX ? NV_RS_TEST_FAST_NONSTALL_MAX : count;
+    u32 n_gpu = gpu_count > NV_RS_TEST_FAST_NONSTALL_MAX_GPUS
+                    ? NV_RS_TEST_FAST_NONSTALL_MAX_GPUS
+                    : gpu_count;
+
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    if (overflow || count > NV_RS_TEST_FAST_NONSTALL_MAX ||
+        gpu_count > NV_RS_TEST_FAST_NONSTALL_MAX_GPUS) {
+        fast_nonstall_overflow = true;
+        fast_nonstall_count = 0;
+        fast_nonstall_gpu_count = 0;
+    } else {
+        fast_nonstall_overflow = false;
+        for (u32 i = 0; i < n_ent; i++)
+            fast_nonstall_entries[i] = entries[i];
+        for (u32 i = 0; i < n_gpu; i++)
+            fast_nonstall_gpus[i] = gpus[i];
+        fast_nonstall_count = n_ent;
+        fast_nonstall_gpu_count = n_gpu;
+    }
+    fast_nonstall_ready = true;
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+}
+
+void nv_rs_rmapi_nonstall_fast_invalidate(void)
+{
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    fast_nonstall_ready = false;
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+}
+
+u32 nv_rs_rmapi_fast_post_nonstall(u32 gpu_id, u32 mask)
+{
+    u32 remaining = 0;
+    u32 fast_mask;
+
+    if (!mask)
+        return 0;
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    if (!fast_nonstall_ready || fast_nonstall_overflow) {
+        if (pthread_mutex_unlock(&fast_nonstall_lock))
+            abort();
+        return mask;
+    }
+    for (u32 i = 0; i < fast_nonstall_gpu_count; i++) {
+        if (fast_nonstall_gpus[i].gpu_id == gpu_id) {
+            remaining = mask & fast_nonstall_gpus[i].fallback_mask;
+            break;
+        }
+    }
+    fast_mask = mask & ~remaining;
+    if (fast_mask) {
+        for (u32 i = 0; i < fast_nonstall_count; i++) {
+            if (fast_nonstall_entries[i].gpu_id == gpu_id &&
+                (fast_nonstall_entries[i].slot_mask & fast_mask) != 0) {
+                nv_rs_rmapi_file_post(fast_nonstall_entries[i].owner);
+            }
+        }
+    }
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+    return remaining;
+}
+
+void nv_rs_test_fast_nonstall_reset(void)
+{
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    fast_nonstall_count = 0;
+    fast_nonstall_gpu_count = 0;
+    fast_nonstall_overflow = false;
+    fast_nonstall_ready = false;
+    fast_nonstall_post_count = 0;
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+}
+
+void nv_rs_test_fast_nonstall_clear_posts(void)
+{
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    fast_nonstall_post_count = 0;
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+}
+
+bool nv_rs_test_fast_nonstall_is_ready(void)
+{
+    bool ready;
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    ready = fast_nonstall_ready;
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+    return ready;
+}
+
+u32 nv_rs_test_fast_nonstall_posted_count(u64 owner)
+{
+    u32 count = 0;
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    for (u32 i = 0; i < fast_nonstall_post_count; i++) {
+        if (fast_nonstall_posts[i] == owner)
+            count++;
+    }
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+    return count;
+}
+
+u32 nv_rs_test_fast_nonstall_total_posts(void)
+{
+    u32 total;
+    if (pthread_mutex_lock(&fast_nonstall_lock))
+        abort();
+    total = fast_nonstall_post_count;
+    if (pthread_mutex_unlock(&fast_nonstall_lock))
+        abort();
+    return total;
+}
 bool nv_rs_rmapi_gp104_ce_config(u32, u32 *) { return false; }
 u64 nv_rs_rmapi_os_ctl_fd_owner(int) { return 0; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
