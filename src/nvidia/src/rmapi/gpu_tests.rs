@@ -8274,6 +8274,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     assert_eq!(u32::from_le_bytes(share_top[20..24].try_into().unwrap()), 0);
     os.cur_start_time = 4004; // Reused TGID 9999 after original grantee exited
+    os.pid_starts[1] = (9999, 4004);
     assert_eq!(
         node.dup_semsurf_for_modeset(
             &mut os,
@@ -8290,6 +8291,7 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     assert!(node.classes.find(kclient, 0x251).is_none());
     os.cur_start_time = 3003; // Original grantee process instance
+    os.pid_starts[1] = (9999, 3003);
     assert_eq!(
         node.dup_semsurf_for_modeset(
             &mut os,
