@@ -498,7 +498,14 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
     // it fits inside BAR1 and the effective (vram_limit_mb-clamped) client range still leaves
     // >= 128 MiB of CPU-visible BAR1 and >= raw_internal client bytes.
     if spec.bar1_usable < top {
-        if let Some(bot_floor) = checked_align_up(spec.heap_base, pool_align) {
+        // Never include physical address 0 in the internal pool (`0` is the absent sentinel in
+        // `ga10x_mem`/`ga10x_objects`); align up from at least 1 so `bot_floor >= pool_align > 0`.
+        let min_bot_floor = if spec.heap_base == 0 {
+            1
+        } else {
+            spec.heap_base
+        };
+        if let Some(bot_floor) = checked_align_up(min_bot_floor, pool_align) {
             if let Some(bot_top) = bot_floor.checked_add(raw_internal) {
                 if let Some(eff_client_last) = crate::mmu::vram::clamp_client_heap_last(
                     bot_top,
@@ -5196,6 +5203,50 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn plan_internal_vram_split_excludes_pa_zero_on_zero_based_heap() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+
+        // Zero-based 8 GiB heap, fixed 256 MiB BAR1, 2 MiB alignment: bottom placement starts at
+        // `pool_align` (2 MiB) rather than 0 and still fits with >= 128 MiB BAR1 headroom.
+        let plan = plan_internal_vram_split(InternalVramSpec {
+            heap_base: 0,
+            heap_limit: 8 * GIB - 1,
+            bar1_usable: 256 * MIB,
+            vram_limit_mb: 0,
+            gr_global_bytes: 0x98_3000,
+            gr_global_max_align: 0x1_0000,
+            gr_ctx_bytes: 0xf_c000,
+            bar1_pt_bytes: 0x10_0000,
+            has_display: true,
+        })
+        .expect("zero-based bottom plan");
+        assert_eq!(plan.int_floor, 2 * MIB);
+        assert!(plan.int_floor > 0);
+        assert!(plan.int_top <= 256 * MIB - 128 * MIB);
+        assert_eq!(plan.client_base, plan.int_top);
+
+        // When 64 MiB alignment + internal footprint plus the positive floor (`64 MiB`) leaves
+        // less than 128 MiB of BAR1 client headroom (`64 + 66 = 130 > 128`), bottom placement must
+        // fall back cleanly to top-of-heap placement (`int_floor > 0`).
+        let fallback = plan_internal_vram_split(InternalVramSpec {
+            heap_base: 0,
+            heap_limit: 8 * GIB - 1,
+            bar1_usable: 256 * MIB,
+            vram_limit_mb: 0,
+            gr_global_bytes: 16 * MIB,
+            gr_global_max_align: 64 * MIB,
+            gr_ctx_bytes: 0xf_c000,
+            bar1_pt_bytes: 0x10_0000,
+            has_display: true,
+        })
+        .expect("top fallback plan");
+        assert!(fallback.int_floor > 0);
+        assert_eq!(fallback.client_base, 0);
+        assert_eq!(fallback.int_top, 8 * GIB);
     }
 
     #[test]
