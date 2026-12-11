@@ -22542,4 +22542,271 @@ fn gm107_graphics_caps_match_stock() {
         &hex("b0620000000000010000001000080010100000001c8000")[..]
     );
     assert_eq!(params[0x28], 1);
+
+    #[test]
+    fn last_open_gpu_and_gpu_release_except_enforce_gsp_teardown_order() {
+        let mut node = Box::new(Node::new());
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let gpu_id = 0x0000_0100;
+        node.gpus.add(ga106(0, gpu_id)).unwrap();
+
+        // No opens yet -> last_open_gpu is None.
+        assert_eq!(node.gpus.last_open_gpu(0), None);
+
+        // Two open /dev/nvidia0 FDs -> opens == 2, so last_open_gpu is None.
+        node.gpu_open(0).unwrap();
+        assert_eq!(node.gpus.last_open_gpu(0), Some(gpu_id));
+        node.gpu_open(0).unwrap();
+        assert_eq!(node.gpus.last_open_gpu(0), None);
+
+        // Allocate two clients on distinct /dev/nvidiactl FDs holding a 0x0080 device and
+        // sysmem allocations (mirrors abrupt exit while NV_ESC_REGISTER_FD holds control FDs).
+        let who_ok = caller(101, true, 1);
+        let who_stuck = caller(102, true, 1);
+        let cl_ok = root(&mut node, &who_ok);
+        let cl_stuck = root(&mut node, &who_stuck);
+        let (st_ok, dev_ok) = alloc_for_client(
+            &mut node,
+            &who_ok,
+            cl_ok,
+            cl_ok,
+            CLASS_DEVICE,
+            &device_block(cl_ok),
+        );
+        assert_eq!(st_ok, 0);
+        let (st_stuck, dev_stuck) = alloc_for_client(
+            &mut node,
+            &who_stuck,
+            cl_stuck,
+            cl_stuck,
+            CLASS_DEVICE,
+            &device_block(cl_stuck),
+        );
+        assert_eq!(st_stuck, 0);
+
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&(1u32 << 25).to_le_bytes());
+        sys_p[64..72].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_ok,
+                cl_ok,
+                dev_ok,
+                0x3e01,
+                memory::CLASS_SYSTEM,
+                &mut sys_p
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who_stuck,
+                cl_stuck,
+                dev_stuck,
+                0x3e02,
+                memory::CLASS_SYSTEM,
+                &mut sys_p
+            ),
+            0
+        );
+        let tok_ok = match node.classes.memory.find(cl_ok, 0x3e01).unwrap().backing {
+            Backing::System { pages, .. } => pages,
+            other => panic!("expected sysmem backing, got {other:?}"),
+        };
+        let tok_stuck = match node.classes.memory.find(cl_stuck, 0x3e02).unwrap().backing {
+            Backing::System { pages, .. } => pages,
+            other => panic!("expected sysmem backing, got {other:?}"),
+        };
+
+        // First /dev/nvidia0 FD closes: opens 2 -> 1, no device detached yet.
+        assert_eq!(
+            node.gpu_release_full_except(&mut os, &mut eng, 0, |_, _| false),
+            0
+        );
+        assert!(os.freed_pages.is_empty());
+        assert_eq!(node.gpus.last_open_gpu(0), Some(gpu_id));
+
+        // Last /dev/nvidia0 FD closes: unconfirmed client stays pinned while confirmed client's
+        // sysmem allocation is freed.
+        let freed =
+            node.gpu_release_full_except(&mut os, &mut eng, 0, |client, _| client == cl_stuck);
+        assert_eq!(freed, 1);
+        assert_eq!(node.gpus.last_open_gpu(0), None);
+        assert_eq!(os.freed_pages.len(), 1);
+        assert_eq!(os.freed_pages[0], tok_ok);
+        assert!(
+            !os.freed_pages.contains(&tok_stuck),
+            "unconfirmed client's sysmem DMA pages must stay pinned across gpu_release"
+        );
+
+        // Move cl_stuck to a retained owner (mirrors unconfirmed close), then verify clean
+        // GPU removal + close_client_full reclaims both the client root and its pinned sysmem.
+        let retained_owner = u64::MAX - 1;
+        assert!(node.retain_client_owner(cl_stuck, retained_owner));
+        assert_eq!(node.close_full(&mut os, &mut eng, who_stuck.owner), 0);
+        assert!(!os.freed_pages.contains(&tok_stuck));
+        assert_eq!(node.detach_full(&mut os, &mut eng, gpu_id), 1);
+        assert!(os.freed_pages.contains(&tok_stuck));
+        // Client root stays until reclaimed by close_client_full.
+        assert!(node.client_owned_by(cl_stuck, retained_owner));
+        assert!(node.close_client_full(&mut os, &mut eng, cl_stuck));
+        assert!(!node.client_owned_by(cl_stuck, retained_owner));
+    }
+}
+
+/// GPC and MCLK answers of `0x2080a026` for the virtual P-states in `vps`, on a board with
+/// the given `PMC_BOOT_0`, PCI device and parsed VBIOS clocks, before any live reading.
+fn maxwell_vp_clocks(
+    boot0: u32,
+    device_id: u16,
+    clocks: super::nvml_ctrl::VbiosP0Clocks,
+    vps: &[u32],
+) -> Vec<(u32, u32)> {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = device_id;
+    let mut facts = GpuFacts::new(boot0, (u32::from(device_id) << 16) | 0x10de, 0, 0xa2);
+    facts.vbios_clocks = Some(clocks);
+    g.facts = Some(facts);
+    let gpu_id = g.card.gpu_id;
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    assert!(!node.gpus.facts(gpu_id).unwrap().live_mclk_observed);
+
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let run_ctrl = |node: &mut Node, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+    let mut query_vp = |vp_id: u32| -> (u32, u32) {
+        let node = &mut *node;
+        let mut buf = std::vec![0u8; 532];
+        buf[0..4].copy_from_slice(&vp_id.to_le_bytes());
+        buf[16..20].copy_from_slice(&2u32.to_le_bytes());
+        buf[20..24].copy_from_slice(&0x0000_0001u32.to_le_bytes()); // GPCCLK
+        buf[36..40].copy_from_slice(&0x0000_0010u32.to_le_bytes()); // MCLK
+        assert_eq!(
+            run_ctrl(node, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut buf),
+            status::OK.0
+        );
+        (
+            u32::from_le_bytes(buf[28..32].try_into().unwrap()),
+            u32::from_le_bytes(buf[44..48].try_into().unwrap()),
+        )
+    };
+
+    vps.iter().map(|&vp| query_vp(vp)).collect()
+}
+
+/// A Maxwell P-state 4.0 P0 memory clock is the MCLK answer on GM10x for every virtual
+/// P-state, before any live reading, as stock reports it (`MEMORY_CLOCK_RATE`; #1251, #1279):
+/// Tesla M10 2600000 kHz (was 1752000), GTX 750 Ti 2700000 kHz, GTX 850M 900000 kHz. The
+/// graphics clocks that the table does not give keep the GM10x defaults.
+#[test]
+fn maxwell_pstate40_p0_mclk_is_reported_on_gm10x() {
+    let vps = [0x0000_0400, 0x0000_0800, 0x0001_0000];
+    for (device_id, p0_mclk_khz) in [
+        (0x13bdu16, 2_600_000u32),
+        (0x1380, 2_700_000),
+        (0x1391, 900_000),
+    ] {
+        let clocks = super::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 0,
+            boost_gpc_khz: 0,
+            cuda_max_gpc_khz: 0,
+            p0_mclk_khz,
+        };
+        assert_eq!(
+            maxwell_vp_clocks(0x1170_00a1, device_id, clocks, &vps),
+            [
+                (1_215_000, p0_mclk_khz),
+                (1_126_500, p0_mclk_khz),
+                (1_215_000, p0_mclk_khz)
+            ]
+        );
+    }
+}
+
+/// GM20x, which the evidence does not cover, keeps its architecture default memory clock even
+/// if a P-state 4.0 value was parsed.
+#[test]
+fn maxwell_pstate40_p0_mclk_is_not_reported_on_gm20x() {
+    let clocks = super::nvml_ctrl::VbiosP0Clocks {
+        base_gpc_khz: 0,
+        boost_gpc_khz: 0,
+        cuda_max_gpc_khz: 0,
+        p0_mclk_khz: 900_000,
+    };
+    let got = maxwell_vp_clocks(0x1240_00a1, 0x13c2, clocks, &[0x0000_0400, 0x0001_0000]);
+    assert!(got.iter().all(|&(_, mclk)| mclk == 1_752_000), "{got:?}");
+}
+
+/// `0x20801227` on a GM107 returns the table stock 580.196.11 answers on a GTX 850M [O], not the
+/// GV100 one.
+#[test]
+fn gm107_graphics_caps_match_stock() {
+    let mut node = Box::new(Node::new());
+    let mut g = v100(0);
+    g.card.pci_info.device_id = 0x1391;
+    let mut facts = GpuFacts::new(0x1170_00a2, 0x1391_10de, 0x178d_1043, 0xa2);
+    facts.gr_fs = Some(GrFloorsweeping {
+        gpc_mask: 0b1,
+        tpc_masks: [0b11111, 0, 0, 0, 0, 0, 0, 0],
+    });
+    g.facts = Some(facts);
+    node.gpus.add(g).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &device_block(owner));
+    assert_eq!(rc, 0);
+    let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+
+    let mut req = [0u8; 32];
+    req[0..4].copy_from_slice(&owner.to_le_bytes());
+    req[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    req[8..12].copy_from_slice(&CMD_GR_CAPS_V2.to_le_bytes());
+    req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&48u32.to_le_bytes());
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut params = std::vec![0u8; 48];
+    let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+    assert_eq!((rc, word(&top, 28)), (0, 0));
+    assert_eq!(
+        &params[..23],
+        &hex("b0620000000000010000001000080010100000001c8000")[..]
+    );
+    assert_eq!(params[0x28], 1);
 }
