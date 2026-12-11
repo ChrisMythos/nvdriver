@@ -4910,7 +4910,12 @@ impl Ga10xGsp {
                 self.gmc_rx_stalls = 0;
                 Ok(GmcRx::Empty)
             }
-            Ok(msgq_gmc::Received::Deferred) => Ok(GmcRx::Deferred),
+            Ok(msgq_gmc::Received::Deferred) => {
+                // The head was read whole: it is not a stalled record, so the event worker keeps
+                // rescheduling until it consumes the deferred request.
+                self.gmc_rx_stalls = 0;
+                Ok(GmcRx::Deferred)
+            }
             Ok(msgq_gmc::Received::Incomplete) => {
                 // counted against the deferred passes, so a record GSP never completes does not keep them going
                 if self.gmc_rx_stalls == 0 {
@@ -5037,7 +5042,11 @@ impl Ga10xGsp {
                 }
                 GmcRx::Incomplete => return Ok(false),
                 GmcRx::Deferred => {
+                    // Hand the queued EXEC_HS_BINARY to the event worker (the drain that services
+                    // GMCAPI requests on the stall interrupt) so it is processed even when no
+                    // posted event or stall interrupt would otherwise reschedule that worker.
                     out.deferred = true;
+                    unsafe { nv_rs_rmapi_engine_events_later() };
                     return Ok(false);
                 }
             };
