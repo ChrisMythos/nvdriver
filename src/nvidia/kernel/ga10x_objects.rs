@@ -1107,7 +1107,7 @@ pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
 
 // ---- channel groups, context shares, channels ----
 #[inline(never)]
-fn chan_release(g: &mut Ga10xGpu, i: usize) {
+fn chan_release_bounded(g: &mut Ga10xGpu, i: usize, tlb_timeout_us: u64) {
     let c = g.objs.chan[i];
     g.objs.chid_set(c.chid as usize, false);
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
@@ -1121,7 +1121,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
                     g.mem.unmap4k(root, c.flcn_ctx_va + off);
                     off += 0x1000;
                 }
-                let _ = g.mem.tlb_invalidate(root);
+                let _ = g.mem.tlb_invalidate_bounded(root, tlb_timeout_us);
             }
         }
         g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
@@ -1152,8 +1152,20 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.err_mem = 0;
     g.mem.free(inst, 0x1000);
 }
+
 #[inline(never)]
-fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) {
+fn chan_release(g: &mut Ga10xGpu, i: usize) {
+    chan_release_bounded(g, i, 200_000);
+}
+
+#[inline(never)]
+fn unmap_ctx_bufs(
+    g: &mut Ga10xGpu,
+    root: u64,
+    vas: &[u64; 3],
+    lens: &[u64; 3],
+    tlb_timeout_us: u64,
+) {
     if root == 0 {
         return;
     }
@@ -1172,11 +1184,11 @@ fn unmap_ctx_bufs(g: &mut Ga10xGpu, root: u64, vas: &[u64; 3], lens: &[u64; 3]) 
         }
     }
     if any {
-        let _ = g.mem.tlb_invalidate(0);
+        let _ = g.mem.tlb_invalidate_bounded(0, tlb_timeout_us);
     }
 }
 
-fn tsg_release(g: &mut Ga10xGpu, i: usize) {
+fn tsg_release_bounded(g: &mut Ga10xGpu, i: usize, tlb_timeout_us: u64) {
     let mthd_size = u64::from(g.objs.tsg[i].mthd_size);
     let m0 = g.objs.tsg[i].mthd[0];
     let m1 = g.objs.tsg[i].mthd[1];
@@ -1189,7 +1201,7 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     g.sys.free(m0, mthd_size);
     g.sys.free(m1, mthd_size);
     if ctx_map_root != 0 {
-        unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len);
+        unmap_ctx_bufs(g, ctx_map_root, &ctx_map_va, &ctx_map_len, tlb_timeout_us);
     }
     if ctx_promoted {
         for k in 0..3 {
@@ -1214,6 +1226,10 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     }
     t.mthd[0] = core::hint::black_box(0);
     t.mthd[1] = core::hint::black_box(0);
+}
+
+fn tsg_release(g: &mut Ga10xGpu, i: usize) {
+    tsg_release_bounded(g, i, 200_000);
 }
 #[inline(never)]
 fn share_release(g: &mut Ga10xGpu, i: usize) {
@@ -2185,7 +2201,7 @@ pub(crate) fn gr_object_alloc(
                             mapped_va[id as usize] = va;
                             mapped_len[id as usize] = buf_sz;
                         }
-                        unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
+                        unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len, 200_000);
                         for k in 0..3 {
                             g.mem.free(pa[k], ctx[k]);
                         }
@@ -2250,7 +2266,7 @@ pub(crate) fn gr_object_alloc(
                 u64::from(ch_vas),
                 u64::from(st.unwrap_or(u32::MAX)),
             );
-            unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len);
+            unmap_ctx_bufs(g, mapped_root, &mapped_va, &mapped_len, 200_000);
             for k in 0..3 {
                 g.mem.free(pa[k], ctx[k]);
             }
@@ -2828,7 +2844,7 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
 pub(crate) fn client_free_bounded(g: &mut Ga10xGpu, client: u32, tlb_timeout_us: u64) -> bool {
     for i in 0..MAX_CHAN {
         if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
-            chan_release(g, i);
+            chan_release_bounded(g, i, tlb_timeout_us);
         }
     }
     for i in 0..MAX_SHARE {
@@ -2838,7 +2854,7 @@ pub(crate) fn client_free_bounded(g: &mut Ga10xGpu, client: u32, tlb_timeout_us:
     }
     for i in 0..MAX_TSG {
         if g.objs.tsg[i].handle != 0 && g.objs.tsg[i].client == client {
-            tsg_release(g, i);
+            tsg_release_bounded(g, i, tlb_timeout_us);
         }
     }
     let mut all_retired = true;
@@ -2847,7 +2863,15 @@ pub(crate) fn client_free_bounded(g: &mut Ga10xGpu, client: u32, tlb_timeout_us:
             all_retired &= vas_release_bounded(g, i, tlb_timeout_us);
         }
     }
-    all_retired
+    // Also flush any earlier quarantined VAS roots (e.g. from a prior explicit VAS free that
+    // timed out) within the same bound so callers never report complete retirement while an
+    // uninvalidated root still remains on this GPU.
+    if all_retired && is_vas_space_unretired(g, 0, 0) {
+        if let Some(retired) = retry_unretired_vas_bounded(g, 0, 0, tlb_timeout_us) {
+            all_retired &= retired;
+        }
+    }
+    all_retired && !is_vas_space_unretired(g, 0, 0)
 }
 
 /// The GPU's GSP-RM session ends: all kernel-side object state goes.

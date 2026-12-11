@@ -7972,11 +7972,6 @@ fn finish_confirmed_gpu_client_root_bounded(
     objs::client_free_bounded(g, client, tlb_timeout_us)
 }
 
-#[inline(never)]
-fn finish_confirmed_gpu_client_root(g: &mut Ga10xGpu, gpu: u32, client: u32) {
-    let _ = finish_confirmed_gpu_client_root_bounded(g, gpu, client, 200_000);
-}
-
 fn free_client_root_on_gpu_raw(gpu: u32, client: u32) -> Result<u32, i32> {
     let Some(g) = ga10x::get(gpu) else {
         purge_deferred_kcbs_gpu_client(gpu, client, 0);
@@ -7997,7 +7992,10 @@ fn free_client_root_on_gpu_raw(gpu: u32, client: u32) -> Result<u32, i32> {
         0,
     );
     if r == Ok(0) {
-        finish_confirmed_gpu_client_root(g, gpu, client);
+        mark_client_free_confirmed(gpu, client);
+        if !finish_confirmed_gpu_client_root_bounded(g, gpu, client, 200_000) {
+            return Err(crate::ga10x_gsp::ETIMEDOUT);
+        }
     }
     r
 }
@@ -8588,7 +8586,9 @@ where
     let now = now_fn();
     let mut submitted_gpus = [0u32; MAX_RETRY_BACKOFF_GPUS];
     let mut submitted_len = 0usize;
-    let record_submitted = |list: &mut [u32; MAX_RETRY_BACKOFF_GPUS], len: &mut usize, gpu: u32| {
+    let mut vas_retried_gpus = [0u32; MAX_RETRY_BACKOFF_GPUS];
+    let mut vas_retried_len = 0usize;
+    let record_gpu = |list: &mut [u32; MAX_RETRY_BACKOFF_GPUS], len: &mut usize, gpu: u32| {
         if *len < list.len() && !list[..*len].contains(&gpu) {
             list[*len] = gpu;
             *len += 1;
@@ -8616,7 +8616,7 @@ where
                 // Firmware FREE was confirmed, but bounded hardware VAS TLB retirement timed out:
                 // keep the root parked (backing stays pinned) and advance retirement next tick.
                 pending_retained_probes()[idx] = EMPTY_RETAINED_PROBE;
-                record_submitted(&mut submitted_gpus, &mut submitted_len, p.gpu);
+                record_gpu(&mut vas_retried_gpus, &mut vas_retried_len, p.gpu);
             }
             AsyncFreePoll::Ready(res) => {
                 pending_retained_probes()[idx] = EMPTY_RETAINED_PROBE;
@@ -8644,29 +8644,36 @@ where
         if only_gpu.is_some_and(|target| gpu != target) {
             continue;
         }
-        if has_pending_retained_probe(gpu)
-            || submitted_gpus[..submitted_len].contains(&gpu)
-            || gpu_in_retry_backoff(gpu, now)
-            || now < e.retry_after_ns
-        {
+        let already_blocked = if e.free_confirmed {
+            vas_retried_gpus[..vas_retried_len].contains(&gpu)
+                || gpu_in_retry_backoff(gpu, now)
+                || now < e.retry_after_ns
+        } else {
+            has_pending_retained_probe(gpu)
+                || submitted_gpus[..submitted_len].contains(&gpu)
+                || gpu_in_retry_backoff(gpu, now)
+                || now < e.retry_after_ns
+        };
+        if already_blocked {
             continue;
         }
         let backoff_gen = gpu_retry_backoff_gen(gpu);
         match start_probe(gpu, client) {
             Ok(None) => {
-                // GPU already cleanly gone (not quarantined): root is confirmed retired.
+                // GPU already cleanly gone (not quarantined) or VAS retirement confirmed: drop root.
                 finish_retained_root_drop(gpu_nice, gpu, client, Some(backoff_gen));
             }
             Ok(Some(seq)) => {
-                record_submitted(&mut submitted_gpus, &mut submitted_len, gpu);
+                record_gpu(&mut submitted_gpus, &mut submitted_len, gpu);
                 // Fast check once in case the reply arrived immediately; otherwise park for 100 ms poll.
                 match poll_probe(gpu, client, seq) {
                     AsyncFreePoll::Ready(Ok(0)) => {
                         finish_retained_root_drop(gpu_nice, gpu, client, Some(backoff_gen));
                     }
-                    AsyncFreePoll::Ready(Err(e)) if e == crate::ga10x_gsp::EBUSY => {
+                    AsyncFreePoll::Ready(Err(err)) if err == crate::ga10x_gsp::EBUSY => {
                         // Bounded VAS TLB retirement did not finish within the poll budget: keep
                         // the root parked (backing pinned) and retry retirement on the next tick.
+                        record_gpu(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
                     }
                     AsyncFreePoll::Ready(res) => {
                         let _ = note_async_retained_failure(gpu, client, res, now, cooldown_ns);
@@ -8688,10 +8695,15 @@ where
                     }
                 }
             }
-            Err(e) if e == crate::ga10x_gsp::EBUSY => {
-                // Host posted-event FIFO was full during a GMC stall recheck; yield to the event
-                // worker and retry promptly without arming a 30 s firmware failure cooldown.
-                record_submitted(&mut submitted_gpus, &mut submitted_len, gpu);
+            Err(err) if err == crate::ga10x_gsp::EBUSY => {
+                // If `e.free_confirmed`, local VAS TLB retirement is still pending: record only in
+                // `vas_retried_gpus` so sibling roots can still submit their GSP-RM FREE in this
+                // pass; otherwise host posted-event FIFO/GMC recovery yielded without arming 30 s.
+                if e.free_confirmed {
+                    record_gpu(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
+                } else {
+                    record_gpu(&mut submitted_gpus, &mut submitted_len, gpu);
+                }
             }
             Err(_) => {
                 note_gpu_retry_backoff(gpu, now, cooldown_ns);
@@ -8819,7 +8831,7 @@ fn next_retained_retry_delay_ms_with(
             (Some(g), None) => g,
             (None, Some(r)) => r,
             (None, None) => {
-                if submitted_gpus.contains(&m.gpu) {
+                if m.free_confirmed || submitted_gpus.contains(&m.gpu) {
                     RETAINED_PROBE_POLL_MS
                 } else {
                     1_000
@@ -13893,6 +13905,8 @@ mod tests {
     #[test]
     fn native_forwarded_device_alloc_records_gpu_dep_before_failed_stop_teardown() {
         let _guard = lock_mirror();
+        #[cfg(feature = "host")]
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         let _qguard = crate::gsp_bringup::test_quarantine_lock();
         crate::gsp_bringup::reset_native_quarantine_for_test();
         clear_all_mirrors_for_test();
@@ -14525,8 +14539,21 @@ mod tests {
         assert!(has_client_root_on_gpu(gpu, cl_fail));
 
         // 9. Bounded VAS TLB retirement (`EBUSY` after confirmed FREE) keeps the root parked
-        // (host backing stays pinned) and advances in 100 ms steps without a 30 s cooldown.
+        // (host backing stays pinned) and advances in 100 ms steps without a 30 s cooldown,
+        // while still letting a sibling root submit its GSP-RM FREE in the same pass.
         now_ns += RETRY_COOLDOWN_NS;
+        mark_client_free_confirmed(gpu, cl_fail);
+        let cl_sib = 0xc1e2_0008u32;
+        assert!(add(Mirror {
+            gpu,
+            owner: retained_owner,
+            client: cl_sib,
+            object: cl_sib,
+            class: CLASS_ROOT,
+            unconfirmed: true,
+            ..EMPTY
+        }));
+        let mut step9_probed = Vec::new();
         let delay = step_retained_clients_async_with(
             &mut gpu_nice,
             retained_owner,
@@ -14534,13 +14561,32 @@ mod tests {
             RETRY_COOLDOWN_NS,
             RETAINED_PROBE_TIMEOUT_NS,
             || now_ns,
-            |_g, _cl| Ok(Some(888)),
-            |_g, _cl, _seq| AsyncFreePoll::Ready(Err(crate::ga10x_gsp::EBUSY)),
+            |_g, cl| {
+                step9_probed.push(cl);
+                if cl == cl_fail {
+                    Err(crate::ga10x_gsp::EBUSY)
+                } else {
+                    Ok(Some(889))
+                }
+            },
+            |_g, cl, _seq| {
+                if cl == cl_sib {
+                    AsyncFreePoll::Ready(Ok(0))
+                } else {
+                    AsyncFreePoll::Ready(Err(crate::ga10x_gsp::EBUSY))
+                }
+            },
             |g, s| cancelled.push((g, s)),
+        );
+        assert_eq!(
+            step9_probed,
+            vec![cl_fail, cl_sib],
+            "free_confirmed EBUSY on cl_fail must not starve sibling cl_sib FREE submission"
         );
         assert_eq!(delay, RETAINED_PROBE_POLL_MS);
         assert!(!gpu_in_retry_backoff(gpu, now_ns));
         assert!(has_client_root_on_gpu(gpu, cl_fail));
+        assert!(!has_client_root_on_gpu(gpu, cl_sib));
 
         clear_all_mirrors_for_test();
     }

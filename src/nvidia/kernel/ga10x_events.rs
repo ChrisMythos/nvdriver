@@ -1047,18 +1047,22 @@ pub(crate) fn retry(
                 modeset_out[modeset_n] = pm;
                 modeset_n += 1;
             }
-        } else if g.has_pending_gsp_msgq() {
-            // Even when event IRQs are not armed (no event registrations on this GPU), service
-            // unread GSP status records such as deferred GMCAPI `EXEC_HS_BINARY` requests.
-            post_now(g.gpu_id, 1 << SLOT_GSP);
-        } else if e.has_pending_kcb() && modeset_n < modeset_out.len() {
-            modeset_out[modeset_n] = PendingModeset {
-                gpu_id: g.gpu_id,
-                vblank_heads: 0,
-                plug_mask: 0,
-                unplug_mask: 0,
-            };
-            modeset_n += 1;
+        } else {
+            if g.has_pending_gsp_msgq() || g.has_posted_events() {
+                // Even when event IRQs are not armed (no event registrations or IRQ arming failed),
+                // service unread GSP status records (e.g. deferred GMCAPI `EXEC_HS_BINARY`) and
+                // drain software-posted events.
+                post_now(g.gpu_id, 1 << SLOT_GSP);
+            }
+            if e.has_pending_kcb() && modeset_n < modeset_out.len() {
+                modeset_out[modeset_n] = PendingModeset {
+                    gpu_id: g.gpu_id,
+                    vblank_heads: 0,
+                    plug_mask: 0,
+                    unplug_mask: 0,
+                };
+                modeset_n += 1;
+            }
         }
     });
     for (idx, cell) in GSP_EVENTS.0.iter().enumerate() {
