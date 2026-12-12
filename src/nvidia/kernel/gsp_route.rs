@@ -7138,6 +7138,10 @@ fn disp_instmem_unbind_client(g: &mut Ga10xGpu, client: u32) {
 /// Validates that `[base, base + lim]` fits within `[mem_base, mem_base + mem_size)` and
 /// returns the backing-relative `(offset, limit)` pair used by ContextDma binds.
 fn validate_ctxdma_range(mem_base: u64, mem_size: u64, base: u64, lim: u64) -> Option<(u64, u64)> {
+    // ISO ContextDmas require 4 KiB-aligned bases (matching disp_instmem_bind).
+    if base & 0xfff != 0 {
+        return None;
+    }
     let new_off = base.checked_sub(mem_base)?;
     if new_off >= mem_size {
         return None;
