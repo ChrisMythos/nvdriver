@@ -453,6 +453,9 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV_UDISP_NVDISP_CORE_BASE      0x00680000U
 #define NV_UDISP_NVDISP_NONCORE_BASE   0x0068f000U
 #define NV_UDISP_CHANNEL_STRIDE        0x00001000U
+/* Window channel BAR0 space is 4 KiB = 2 KiB ASSY (0x690000+i*0x1000) +
+ * 2 KiB ARMED (0x690800+i*0x1000) (580.178.04 kern_disp_0300.c:231-251, dev_disp.h:61-62). */
+#define NVDISP_WIN_ARMED_BAR0_BASE     0x00010800U
 #define NVDISP_PB_RING_BYTES           0x00001000U
 #define NVDISP_PB_PUT_LIMIT            0x00000fd0U
 #define NVDISP_PB_JUMP_0               0x20000000U
@@ -766,6 +769,7 @@ struct nv_rs_kms_head_state {
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
+	bool hw_win_blanked;             /* Window ISO0 blanked & ARMED==0 before Core detach */
 	bool hw_disable_cleanup_pending; /* Core detach confirmed; retry DSC teardown + DPMS off only */
 	u32  hw_pending_cleanup_dpy_mask;/* Attempted displays needing DSC teardown retry */
 	bool hw_dsc_enabled;
@@ -3192,6 +3196,21 @@ static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put)
 	return false;
 }
 
+/* Bounded (~50 ms) poll waiting for an NVDisplay ARMED BAR0 register masked value. */
+static bool nvdisp_poll_armed_eq(void __iomem *reg, u32 mask, u32 expected)
+{
+	u32 tries;
+
+	if (!reg)
+		return true;
+	for (tries = 0; tries < 100U; tries++) {
+		if ((readl(reg) & mask) == expected)
+			return true;
+		usleep_range(300, 600);
+	}
+	return (readl(reg) & mask) == expected;
+}
+
 static u32 kms_sor_protocol_for_conn(u32 conn_type)
 {
 	switch (conn_type) {
@@ -4338,8 +4357,8 @@ static u32 nvdisp_fourcc_to_hw_fmt(u32 win_class, u32 fourcc)
 
 static u32 nvdisp_cursor_ctrl_disabled(const struct nv_rs_kms_device *dev)
 {
-	/* C67D/C77D+ still validate FORMAT with ENABLE clear. */
-	return dev->caps.core_channel_class >= 0xc67dU ? 0xcfU : 0U;
+	/* C57D/C67D/C77D+ still validate FORMAT with ENABLE clear (clc57d.h:827-833). */
+	return dev->caps.core_channel_class >= 0xc57dU ? 0xcfU : 0U;
 }
 
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
@@ -4450,14 +4469,73 @@ static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)
 	return hs->hw_dsc_enabled || hs->hw_detach_pending;
 }
 
-/* Submits Core channel head detach (window detach, cursor off, CRC off, DISPLAY_ID0=0,
- * CORE_UPDATE) and waits for Core idle so scanout is confirmed quiesced before touching
- * DP sink DSC / GPU FEC link controls. */
+/* Sequential non-interlocked Window NULL flip matching BlankHeadEvo
+ * (580.178.04 nvkms-evo.c:255-284, clc57e.h:53,165-167,265-276): clears ISO0
+ * with BEGIN_MODE=NON_TEARING (0), waits for Window idle, and polls Window ARMED
+ * BAR0 until ISO0==0 is latched before Core detaches the head. */
+static bool kms_hw_blank_window_sync(struct nv_rs_kms_device *dev, u32 head,
+				     void __iomem *win_ctrl)
+{
+	bool idle_ok;
+
+	if (!dev->win_ready[head] || !dev->win_pb[head].cpu_va)
+		return true;
+	if (!nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 64U)) {
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u win blank make_room timeout (win_get=0x%x win_put=0x%x)\n",
+				    head, readl(win_ctrl + 4U), dev->win_put[head]);
+		return false;
+	}
+	if (dev->caps.window_channel_class >= 0xc97eU) {
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				NVDISP_WIN_SET_SURF_HI_ISO0, 0U);
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				NVDISP_WIN_SET_SURF_LO_ISO0, 0U);
+	} else {
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				NVDISP_WIN_SET_CTX_DMA_ISO0, 0U);
+		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+				NVDISP_WIN_SET_OFFSET_ISO0, 0U);
+	}
+	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+			NVDISP_WIN_SET_CONTROL, 0U);
+	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+			NVDISP_WIN_UPDATE, 0U);
+	nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+	idle_ok = nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]);
+	if (!idle_ok) {
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u win blank idle timeout (win_get=0x%x win_put=0x%x)\n",
+				    head, readl(win_ctrl + 4U), dev->win_put[head]);
+		return false;
+	}
+	if (dev->disp_bar0) {
+		void __iomem *win_armed = dev->disp_bar0 + NVDISP_WIN_ARMED_BAR0_BASE +
+					  head * NV_UDISP_CHANNEL_STRIDE;
+		u32 iso_off = (dev->caps.window_channel_class >= 0xc97eU) ?
+			      NVDISP_WIN_SET_SURF_LO_ISO0 : NVDISP_WIN_SET_CTX_DMA_ISO0;
+
+		if (!nvdisp_poll_armed_eq(win_armed + iso_off, 0xffffffffU, 0U)) {
+			pr_warn_ratelimited("nvidia_rs_modeset: head %u win blank ARMED ISO0 timeout (got=0x%x)\n",
+					    head, readl(win_armed + iso_off));
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Submits sequential BlankHeadEvo head detach (Window NULL flip + ARMED confirm
+ * first, then Core cursor off, CRC off, SOR detach, DISPLAY_ID0=0, CORE_UPDATE
+ * without writing OWNER_NONE 0x0f to WIN_SET_CTRL) and waits for Core idle so
+ * scanout is confirmed quiesced before touching DP sink DSC / GPU FEC link
+ * controls (580.178.04 nvkms-evo.c:255-336, nvkms-evo3.c:1259-1267). */
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 {
 	u32 head_stride, hbase, win = head;
+	u32 prev_sor, prev_proto, max_sors, remaining_sor_mask = 0U, h2;
 	void __iomem *core_ctrl;
+	void __iomem *win_ctrl;
 	struct nv_rs_kms_head_state *hs;
+	struct nv_rs_kms_head_commit empty_commit;
+	bool detached;
 
 	if (!dev || head >= NV_RS_KMS_MAX_HEADS || !dev->hw_channels_ready ||
 	    !dev->disp_bar0 || !dev->core_pb.cpu_va)
@@ -4466,30 +4544,64 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	head_stride = (dev->caps.core_channel_class >= 0xc97dU) ? 0x800U : 0x400U;
 	hbase = NVDISP_CORE_HEAD_BASE + head * head_stride;
 	core_ctrl = dev->disp_bar0;
+	win_ctrl = dev->disp_bar0 + 0x10000U + win * NV_UDISP_CHANNEL_STRIDE;
 	hs = &dev->heads[head];
 
-	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 48U))
+	/* Step 1 (BlankHeadEvo): blank Window[head] (ISO0=0, NON_TEARING) and confirm
+	 * ARMED ISO0==0 BEFORE Core detaches the head (prevents C57D/C67D/C77D STATE_ERROR). */
+	if (hs->hw_active && !hs->hw_win_blanked &&
+	    dev->win_ready[head] && dev->win_pb[head].cpu_va != NULL) {
+		if (!kms_hw_blank_window_sync(dev, head, win_ctrl))
+			return false;
+		hs->hw_win_blanked = true;
+	}
+
+	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 128U))
 		return false;
-	/* Detach window from head and issue Core UPDATE. */
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-			NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, 0x0fU);
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-			hbase + NVDISP_HEAD_SET_CTRL_CURSOR,
-			nvdisp_cursor_ctrl_disabled(dev));
+	/* Step 2 (non-interlocked): detach cursor, CRC, SOR, and DISPLAY_ID0 WITHOUT
+	 * changing window ownership to OWNER_NONE (0x0f): stock NVKMS keeps each window
+	 * assigned to its head (nvkms-evo3.c:1259-1267, EvoInitWindowMapping3). */
+	memset(&empty_commit, 0, sizeof(empty_commit));
+	kms_hw_push_cursor_core(dev, hbase, &empty_commit);
 	if (hs->crc_notifier_ready) {
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_CRC_CONTROL, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_CONTEXT_DMA_CRC, 0U);
 	}
+	prev_sor = hs->hw_sor;
+	prev_proto = hs->hw_sor_proto;
+	max_sors = dev->caps.max_sors ? dev->caps.max_sors : 4U;
+	for (h2 = 0; h2 < NV_RS_KMS_MAX_HEADS; h2++) {
+		if (h2 != head && dev->heads[h2].hw_active &&
+		    dev->heads[h2].hw_sor == prev_sor)
+			remaining_sor_mask |= (1U << h2);
+	}
+	if (hs->hw_active && prev_sor < max_sors) {
+		u32 sor_val = remaining_sor_mask ?
+			      (((prev_proto & 0xfU) << 8) | remaining_sor_mask) : 0U;
+
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				NVDISP_CORE_SOR_SET_CTRL_BASE + prev_sor * 0x20U,
+				sor_val);
+	}
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			hbase + NVDISP_HEAD_SET_DISPLAY_ID0, 0U);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			NVDISP_CORE_UPDATE, 0U);
 	nvdisp_pb_kickoff(core_ctrl, dev->core_put);
-	/* Ensure the window detach + Core UPDATE completes before disable/teardown
-	 * so DRM/DP never tear down scanout or link state while active. */
-	return nvdisp_pb_wait_idle(core_ctrl, dev->core_put);
+	/* Ensure the Core detach UPDATE completes before disable/teardown so DRM/DP
+	 * never tear down scanout or link state while active. */
+	detached = nvdisp_pb_wait_idle(core_ctrl, dev->core_put);
+	if (!detached) {
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u Core disable idle timeout (core_get=0x%x core_put=0x%x win_get=0x%x win_put=0x%x)\n",
+				    head, readl(core_ctrl + 4U), dev->core_put,
+				    dev->win_ready[head] ? readl(win_ctrl + 4U) : 0U,
+				    dev->win_put[head]);
+		return false;
+	}
+	hs->hw_win_blanked = false;
+	return true;
 }
 
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
@@ -4977,8 +5089,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			}
 			hs->hw_active = false;
 			hs->hw_detach_pending = false;
+			hs->hw_win_blanked = false;
 			hs->hw_disable_cleanup_pending = false;
 			hs->hw_dpy_id = 0;
+			hs->hw_sor = 0;
+			hs->hw_sor_proto = 0;
 			hs->hw_dsc_enabled = false;
 			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 			hs->hw_cursor_handle_id = 0;
@@ -5016,6 +5131,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	 * and DP/HDMI link training are active before the first Window channel flip. */
 	if (needs_modeset && commit->mode.hdisplay > 0 && commit->mode.vdisplay > 0) {
 		const struct nv_rs_kms_mode_timings *m = &commit->mode;
+		bool is_c57d_plus = dev->caps.core_channel_class >= 0xc57dU;
 		bool is_c67d_plus = dev->caps.core_channel_class >= 0xc67dU;
 		bool is_10bpc = nvdisp_fourcc_is_10bpc(commit->fb_format);
 		u64 pclk_hz = (u64)m->pixel_clock_khz * 1000ULL;
@@ -5146,20 +5262,22 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		kms_set_monitor_power_gsp(dev, commit->dpy_id, true);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, head & 0xfU);
-		/* The primary plane advertises packed RGB at 2, 4 and 8 bytes per pixel. */
+		/* The primary plane advertises packed RGB at 2, 4 and 8 bytes per pixel
+		 * (580.178.04 clc57d.h:346-420 defines bits 0..16 only; C57D+ shares 0x0eU). */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF +
-				win * 0x80U, is_c67d_plus ? 0x0eU : 0x0003ffffU);
+				win * 0x80U, is_c57d_plus ? 0x0eU : 0x0003ffffU);
 		if (dev->caps.core_channel_class >= 0xc57dU) {
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_MAX_SCALE_OFF +
 					win * 0x80U, NVDISP_SCALE_FACTOR_1X_XY);
 		}
-		/* C67D/C77D+ unscaled viewport: allow ILUT/TMO LUT and two input taps.
+		/* C57D/C67D/C77D+ unscaled viewport: allow ILUT/TMO LUT and two input taps
+		 * (580.178.04 clc57d.h:453-466, nvkms-evo3.c:1379-1382,2659-2674).
 		 * At unity scale nvGetMaxPixelsFetchedPerLine is width + 14 + 8. */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF +
-				win * 0x80U, is_c67d_plus ? 0x10110000U | ((m->hdisplay + 22U) & 0x7fffU)
+				win * 0x80U, is_c57d_plus ? 0x10110000U | ((m->hdisplay + 22U) & 0x7fffU)
 							  : 0x00120000U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_SOR_SET_CTRL_BASE + sor * 0x20U,
@@ -5188,9 +5306,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_MAX_OUT_SCALE, NVDISP_SCALE_FACTOR_1X_XY);
-		/* C67D/C77D+: cursor up to 256x256, OLUT allowed, two output scaler taps. */
+		/* C57D/C67D/C77D+: cursor up to 256x256, OLUT allowed, two output scaler taps
+		 * (580.178.04 clc57d.h:716-731). */
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_USAGE_BOUNDS, is_c67d_plus ? 0x1014U : 0x4U);
+				hbase + NVDISP_HEAD_SET_USAGE_BOUNDS, is_c57d_plus ? 0x1014U : 0x4U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_RASTER_SIZE,
 				((m->vtotal & 0x7fffU) << 16) |
@@ -5253,6 +5372,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 		hs->hw_active = true;
 		hs->hw_detach_pending = false;
+		hs->hw_win_blanked = false;
 		hs->hw_disable_cleanup_pending = false;
 		hs->hw_dpy_id = commit->dpy_id;
 		hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
@@ -5356,6 +5476,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_UPDATE, commit->tearing ? 0x1U : 0x0U);
 		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+		hs->hw_win_blanked = false;
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */

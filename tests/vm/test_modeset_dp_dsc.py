@@ -1770,17 +1770,25 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 
 #define __iomem
+#define pr_warn_ratelimited(...) ((void)0)
 #define NV_RS_KMS_MAX_HEADS 4U
+#define NV_UDISP_CHANNEL_STRIDE 0x1000U
+#define NVDISP_WIN_ARMED_BAR0_BASE 0x10800U
 #define NVDISP_CORE_HEAD_BASE 0x2000U
+#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U
 struct nv_rs_kms_mode_timings { u32 dummy; };
+struct nv_rs_kms_memory { bool is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; };
 struct nv_rs_dp_dsc_plan { u32 dsc_enabled; };
 struct nv_rs_modeset_dma_buf { void *cpu_va; };
 struct nv_rs_kms_head_state {
     bool hw_active;
     bool hw_detach_pending;
+    bool hw_win_blanked;
     bool hw_disable_cleanup_pending;
     u32  hw_pending_cleanup_dpy_mask;
     u32  hw_dpy_id;
+    u32  hw_sor;
+    u32  hw_sor_proto;
     bool hw_dsc_enabled;
     struct nv_rs_dp_dsc_plan hw_dsc_plan;
     u64  hw_cursor_handle_id;
@@ -1791,10 +1799,13 @@ struct nv_rs_kms_head_state {
 };
 struct nv_rs_kms_device {
     bool hw_channels_ready;
-    struct { u32 core_channel_class; } caps;
+    struct { u32 core_channel_class; u32 window_channel_class; u32 max_sors; } caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb;
     u32 core_put;
+    struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
+    u32 win_put[NV_RS_KMS_MAX_HEADS];
+    bool win_ready[NV_RS_KMS_MAX_HEADS];
     u32 dsc_teardown_sink_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
@@ -1808,15 +1819,33 @@ struct nv_rs_kms_head_commit {
     u32 enable;
     u32 dpy_id;
     u32 fb_format;
+    struct nv_rs_kms_memory *cursor_mem;
+    u32 cursor_w;
     struct nv_rs_kms_mode_timings mode;
 };
 
 #define NVDISP_CORE_WIN_SET_CTRL_BASE 0x1000U
+#define NVDISP_HEAD_SET_CTX_CURSOR0   0x0088U
+#define NVDISP_HEAD_SET_CTX_CURSOR1   0x008cU
+#define NVDISP_HEAD_SET_OFF_CURSOR0   0x0090U
+#define NVDISP_HEAD_SET_OFF_CURSOR1   0x0094U
+#define NVDISP_HEAD_SET_STORAGE_CURSOR 0x0098U
 #define NVDISP_HEAD_SET_CTRL_CURSOR   0x009cU
+#define NVDISP_HEAD_SET_CTRL_CURSOR_COMP 0x00a0U
+#define NVDISP_HEAD_SET_CUR_ADDR_HI   0x0170U
+#define NVDISP_HEAD_SET_CUR_ADDR_LO   0x0178U
 #define NVDISP_HEAD_SET_CRC_CONTROL   0x0184U
 #define NVDISP_HEAD_SET_CONTEXT_DMA_CRC 0x0180U
 #define NVDISP_HEAD_SET_DISPLAY_ID0   0x0020U
 #define NVDISP_CORE_UPDATE            0x0200U
+#define NVDISP_WIN_UPDATE             0x0200U
+#define NVDISP_WIN_SET_CTX_DMA_ISO0   0x0240U
+#define NVDISP_WIN_SET_OFFSET_ISO0    0x0260U
+#define NVDISP_WIN_SET_CONTROL        0x0308U
+#define NVDISP_WIN_SET_SURF_HI_ISO0   0x0658U
+#define NVDISP_WIN_SET_SURF_LO_ISO0   0x0670U
+static inline u32 readl(const void *p) { (void)p; return 0U; }
+static inline void usleep_range(unsigned int a, unsigned int b) { (void)a; (void)b; }
 
 static bool mock_make_room_ok = true;
 static bool mock_idle_ok = false;
@@ -1839,7 +1868,14 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
     if ((m & 0x3ffU) == NVDISP_HEAD_SET_CTRL_CURSOR && d == 0xcfU)
         saw_cursor_disable_push = true;
 }
-static u32 nvdisp_cursor_ctrl_disabled(struct nv_rs_kms_device *dev) { (void)dev; return 0xcfU; }
+static u32 nvdisp_cursor_ctrl_disabled(const struct nv_rs_kms_device *dev) { (void)dev; return 0xcfU; }
+static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
+                                    const struct nv_rs_kms_head_commit *commit) {
+    (void)commit;
+    nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+                    hbase + NVDISP_HEAD_SET_CTRL_CURSOR,
+                    nvdisp_cursor_ctrl_disabled(dev));
+}
 static void nvdisp_pb_kickoff(void *c, u32 put) {
     (void)c; (void)put;
     if (saw_cursor_disable_push)
@@ -2026,6 +2062,8 @@ fn main() {{
         needs_quiesce_fn = extract_function(
             source, "static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)\n{"
         )
+        poll_armed_fn = extract_function(source, "static bool nvdisp_poll_armed_eq(")
+        blank_win_fn = extract_function(source, "static bool kms_hw_blank_window_sync(")
         detach_fn = extract_function(
             source, "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{"
         )
@@ -2045,6 +2083,8 @@ fn main() {{
 {mark_fn}
 {pending_fn}
 {needs_quiesce_fn}
+{poll_armed_fn}
+{blank_win_fn}
 {detach_fn}
 {drain_fn}
 {quiesce_enable_fn}
@@ -2280,6 +2320,8 @@ int main(void) {{
         needs_quiesce_fn = extract_function(
             source, "static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)\n{"
         )
+        poll_armed_fn = extract_function(source, "static bool nvdisp_poll_armed_eq(")
+        blank_win_fn = extract_function(source, "static bool kms_hw_blank_window_sync(")
         detach_fn = extract_function(
             source, "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{"
         )
@@ -2309,16 +2351,28 @@ typedef int64_t s64;
 #define __user
 #define U64_MAX (~0ULL)
 #define pr_warn(...) ((void)0)
+#define pr_warn_ratelimited(...) ((void)0)
 #define NV_RS_KMS_MAX_HEADS   4U
+#define NV_UDISP_CHANNEL_STRIDE 0x1000U
+#define NVDISP_WIN_ARMED_BAR0_BASE 0x10800U
 #define NV_KMS_H_DEVICE       0x00080001U
 #define NV_KMS_H_NVDISPLAY    0x00080004U
 #define NVDISP_CORE_HEAD_BASE 0x2000U
+#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U
 #define NVDISP_CORE_WIN_SET_CTRL_BASE 0x1000U
 #define NVDISP_HEAD_SET_CTRL_CURSOR   0x009cU
 #define NVDISP_HEAD_SET_CRC_CONTROL   0x0184U
 #define NVDISP_HEAD_SET_CONTEXT_DMA_CRC 0x0180U
 #define NVDISP_HEAD_SET_DISPLAY_ID0   0x0020U
 #define NVDISP_CORE_UPDATE            0x0200U
+#define NVDISP_WIN_UPDATE             0x0200U
+#define NVDISP_WIN_SET_CTX_DMA_ISO0   0x0240U
+#define NVDISP_WIN_SET_OFFSET_ISO0    0x0260U
+#define NVDISP_WIN_SET_CONTROL        0x0308U
+#define NVDISP_WIN_SET_SURF_HI_ISO0   0x0658U
+#define NVDISP_WIN_SET_SURF_LO_ISO0   0x0670U
+static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
+static inline void usleep_range(unsigned int a, unsigned int b) {{ (void)a; (void)b; }}
 
 struct list_head {{ struct list_head *next, *prev; }};
 #define LIST_HEAD(name) struct list_head name = {{ &(name), &(name) }}
@@ -2381,14 +2435,18 @@ struct nv_rs_kms_head_state {{
     int vblank_work;
     bool hw_active;
     bool hw_detach_pending;
+    bool hw_win_blanked;
     bool hw_disable_cleanup_pending;
     u32  hw_pending_cleanup_dpy_mask;
     u32  hw_dpy_id;
+    u32  hw_sor;
+    u32  hw_sor_proto;
     bool hw_dsc_enabled;
     bool crc_notifier_ready;
     u32  crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
 }};
+struct nv_rs_kms_head_commit {{ u32 dummy; }};
 struct nv_rs_kms_device {{
     struct list_head link;
     struct list_head closing_link;
@@ -2397,11 +2455,13 @@ struct nv_rs_kms_device {{
     u32 h_client;
     bool rm_open;
     bool hw_channels_ready;
-    struct {{ u32 core_channel_class; u32 disp_class; }} caps;
+    struct {{ u32 core_channel_class; u32 window_channel_class; u32 disp_class; u32 max_sors; }} caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb;
     u32 core_put;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
+    u32 win_put[NV_RS_KMS_MAX_HEADS];
+    bool win_ready[NV_RS_KMS_MAX_HEADS];
     u32 dsc_teardown_sink_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
@@ -2489,7 +2549,12 @@ static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{
     (void)pb; (void)m; (void)d; *put += 8U;
 }}
-static u32 nvdisp_cursor_ctrl_disabled(struct nv_rs_kms_device *d) {{ (void)d; return 0xcfU; }}
+static u32 nvdisp_cursor_ctrl_disabled(const struct nv_rs_kms_device *d) {{ (void)d; return 0xcfU; }}
+static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_kms_head_commit *c) {{
+    (void)c;
+    nvdisp_pb_push1(&d->core_pb, &d->core_put, hb + NVDISP_HEAD_SET_CTRL_CURSOR,
+                    nvdisp_cursor_ctrl_disabled(d));
+}}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{ (void)c; (void)put; }}
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
     (void)c; (void)put;
@@ -2518,6 +2583,8 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {mark_fn}
 {pending_fn}
 {needs_quiesce_fn}
+{poll_armed_fn}
+{blank_win_fn}
 {detach_fn}
 {retain_block}
 {retain_masks_fn}
@@ -3496,6 +3563,8 @@ int main(void) {{
         needs_quiesce_fn = extract_function(
             source, "static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)\n{"
         )
+        poll_armed_fn = extract_function(source, "static bool nvdisp_poll_armed_eq(")
+        blank_win_fn = extract_function(source, "static bool kms_hw_blank_window_sync(")
         detach_fn = extract_function(
             source, "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{"
         )
@@ -3527,6 +3596,7 @@ typedef int32_t s32;
 #define NVDISP_SOR_PROTO_DP_A 8U
 #define NVDISP_SOR_PROTO_DP_B 9U
 #define NV_UDISP_CHANNEL_STRIDE 0x1000U
+#define NVDISP_WIN_ARMED_BAR0_BASE 0x10800U
 #define NVDISP_CORE_HEAD_BASE 0x2000U
 #define NVDISP_CORE_WIN_SET_CTRL_BASE 0x1000U
 #define NVDISP_CORE_WIN_FMT_BOUNDS_OFF 0x04U
@@ -3572,9 +3642,11 @@ typedef int32_t s32;
 #define NVDISP_WIN_SET_CONTROL 0x0128U
 #define NVDISP_WIN_UPDATE 0x0200U
 #define pr_warn(...) ((void)0)
+#define pr_warn_ratelimited(...) ((void)0)
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
 static inline void writel(u32 v, void *p) {{ (void)v; (void)p; }}
+static inline void usleep_range(unsigned int a, unsigned int b) {{ (void)a; (void)b; }}
 
 struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
@@ -3584,7 +3656,7 @@ struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_o
 struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 struct nv_rs_kms_head_state {{
-    bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
+    bool hw_active, hw_detach_pending, hw_win_blanked, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings hw_mode;
@@ -3640,7 +3712,6 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 
 static bool nvdisp_fourcc_is_10bpc(u32 f) {{ return f == 10U; }}
 static u32 nvdisp_fourcc_to_hw_fmt(u32 c, u32 f) {{ (void)c; (void)f; return 0xcfU; }}
-static u32 nvdisp_cursor_ctrl_disabled(struct nv_rs_kms_device *d) {{ (void)d; return 0xcfU; }}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
     (void)c; (void)pb; (void)put; (void)n; return mock_make_room_ok;
 }}
@@ -3701,6 +3772,8 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 
 {pending_fn}
 {cancel_pwr_fn}
 {needs_quiesce_fn}
+{poll_armed_fn}
+{blank_win_fn}
 {detach_fn}
 {drain_fn}
 {rollback_fn}
@@ -4526,6 +4599,238 @@ int main(void) {{
 """
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "alloc_dev_probe"
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+
+    def test_turing_c57d_c57e_blank_head_evo_detach_order(self):
+        source = MODESET_SOURCE.read_text()
+        defines = "\n".join(
+            line for line in source.splitlines()
+            if line.startswith(("#define NVDISP_", "#define NV_UDISP_"))
+        )
+        size_fn = extract_function(source, "static u32 nvdisp_cursor_size_code(")
+        disabled_fn = extract_function(source, "static u32 nvdisp_cursor_ctrl_disabled(")
+        cursor_fn = extract_function(source, "static void kms_hw_push_cursor_core(")
+        poll_fn = extract_function(source, "static bool nvdisp_poll_armed_eq(")
+        blank_fn = extract_function(source, "static bool kms_hw_blank_window_sync(")
+        detach_fn = extract_function(
+            source, "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{"
+        )
+        harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+#define __iomem
+#define pr_warn_ratelimited(...) ((void)0)
+#define NV_RS_KMS_MAX_HEADS 4U
+{defines}
+
+struct nv_rs_kms_memory {{ bool is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; }};
+struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
+struct nv_rs_kms_head_state {{
+    bool hw_active;
+    bool hw_win_blanked;
+    bool crc_notifier_ready;
+    u32 hw_sor;
+    u32 hw_sor_proto;
+}};
+struct nv_rs_kms_device {{
+    bool hw_channels_ready;
+    struct {{ u32 core_channel_class; u32 window_channel_class; u32 max_sors; }} caps;
+    void __iomem *disp_bar0;
+    struct nv_rs_modeset_dma_buf core_pb;
+    u32 core_put;
+    struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
+    u32 win_put[NV_RS_KMS_MAX_HEADS];
+    bool win_ready[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+}};
+struct nv_rs_kms_head_commit {{
+    struct nv_rs_kms_memory *cursor_mem;
+    u32 cursor_w;
+}};
+
+enum op_kind {{ OP_WIN_PUSH = 1, OP_WIN_KICK, OP_WIN_IDLE, OP_WIN_ARMED, OP_CORE_PUSH, OP_CORE_KICK, OP_CORE_IDLE }};
+struct op_rec {{ enum op_kind kind; u32 off; u32 val; }};
+static struct op_rec ops[128];
+static u32 op_n = 0U;
+static u8 mock_bar0[0x60000];
+static u32 mock_win_armed_val = 0U;
+static bool mock_core_idle_ok = true;
+static bool mock_win_idle_ok = true;
+
+static void record_op(enum op_kind k, u32 off, u32 val) {{
+    assert(op_n < 128U);
+    ops[op_n].kind = k;
+    ops[op_n].off = off;
+    ops[op_n].val = val;
+    op_n++;
+}}
+
+static inline void usleep_range(unsigned int a, unsigned int b) {{ (void)a; (void)b; }}
+static inline u32 readl(const void *p) {{
+    uintptr_t off = (uintptr_t)((const u8 *)p - mock_bar0);
+    if (off >= NVDISP_WIN_ARMED_BAR0_BASE && off < NVDISP_WIN_ARMED_BAR0_BASE + 0x4000U) {{
+        record_op(OP_WIN_ARMED, (u32)off, mock_win_armed_val);
+        return mock_win_armed_val;
+    }}
+    return 0U;
+}}
+static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
+    (void)c; (void)pb; (void)put; (void)n; return true;
+}}
+static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{
+    *put += 8U;
+    if (*(u32 *)pb->cpu_va == 1U)
+        record_op(OP_WIN_PUSH, m, d);
+    else
+        record_op(OP_CORE_PUSH, m, d);
+}}
+static void nvdisp_pb_kickoff(void *c, u32 put) {{
+    uintptr_t off = (uintptr_t)((const u8 *)c - mock_bar0);
+    record_op(off >= 0x10000U ? OP_WIN_KICK : OP_CORE_KICK, (u32)off, put);
+}}
+static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
+    uintptr_t off = (uintptr_t)((const u8 *)c - mock_bar0);
+    if (off >= 0x10000U) {{
+        record_op(OP_WIN_IDLE, (u32)off, put);
+        return mock_win_idle_ok;
+    }}
+    record_op(OP_CORE_IDLE, (u32)off, put);
+    return mock_core_idle_ok;
+}}
+
+{size_fn}
+{disabled_fn}
+{cursor_fn}
+{poll_fn}
+{blank_fn}
+{detach_fn}
+
+int main(void) {{
+    struct nv_rs_kms_device dev;
+    u32 core_tag = 0U, win_tag = 1U;
+    u32 i;
+    int win_armed_idx = -1, core_first_idx = -1;
+    bool saw_win_iso = false, saw_win_ctrl = false, saw_win_upd = false;
+    bool saw_cur_disabled = false, saw_sor_clear = false, saw_dpy_clear = false, saw_owner_none = false;
+
+    /* Case 1: Turing TU106 (C57D/C57E) active head 0 detach runs Window blank + ARMED==0
+     * strictly BEFORE Core detach, clears cursor (0xcf) + SOR + DISPLAY_ID0, and NEVER writes
+     * OWNER_NONE (0x0f) to WIN_SET_CTRL. */
+    memset(&dev, 0, sizeof(dev));
+    dev.hw_channels_ready = true;
+    dev.caps.core_channel_class = 0xc57dU;
+    dev.caps.window_channel_class = 0xc57eU;
+    dev.caps.max_sors = 4U;
+    dev.disp_bar0 = mock_bar0;
+    dev.core_pb.cpu_va = &core_tag;
+    dev.win_pb[0].cpu_va = &win_tag;
+    dev.win_ready[0] = true;
+    dev.heads[0].hw_active = true;
+    dev.heads[0].hw_sor = 2U;
+    dev.heads[0].hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
+    op_n = 0U;
+    mock_win_armed_val = 0U;
+    mock_win_idle_ok = true;
+    mock_core_idle_ok = true;
+    assert(kms_hw_detach_head_core(&dev, 0U));
+    assert(!dev.heads[0].hw_win_blanked);
+    for (i = 0; i < op_n; i++) {{
+        if (ops[i].kind == OP_WIN_PUSH && ops[i].off == NVDISP_WIN_SET_CTX_DMA_ISO0 && ops[i].val == 0U)
+            saw_win_iso = true;
+        if (ops[i].kind == OP_WIN_PUSH && ops[i].off == NVDISP_WIN_SET_CONTROL && ops[i].val == 0U)
+            saw_win_ctrl = true;
+        if (ops[i].kind == OP_WIN_PUSH && ops[i].off == NVDISP_WIN_UPDATE && ops[i].val == 0U)
+            saw_win_upd = true;
+        if (ops[i].kind == OP_WIN_ARMED) {{
+            assert(ops[i].off == NVDISP_WIN_ARMED_BAR0_BASE + NVDISP_WIN_SET_CTX_DMA_ISO0);
+            win_armed_idx = (int)i;
+        }}
+        if (ops[i].kind == OP_CORE_PUSH) {{
+            if (core_first_idx < 0) core_first_idx = (int)i;
+            if (ops[i].off == NVDISP_CORE_WIN_SET_CTRL_BASE && ops[i].val == 0x0fU)
+                saw_owner_none = true;
+            if (ops[i].off == NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_CTRL_CURSOR && ops[i].val == 0xcfU)
+                saw_cur_disabled = true;
+            if (ops[i].off == NVDISP_CORE_SOR_SET_CTRL_BASE + 2U * 0x20U && ops[i].val == 0U)
+                saw_sor_clear = true;
+            if (ops[i].off == NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_DISPLAY_ID0 && ops[i].val == 0U)
+                saw_dpy_clear = true;
+        }}
+    }}
+    assert(saw_win_iso && saw_win_ctrl && saw_win_upd);
+    assert(win_armed_idx >= 0 && core_first_idx > win_armed_idx);
+    assert(saw_cur_disabled && saw_sor_clear && saw_dpy_clear && !saw_owner_none);
+
+    /* Case 2: Shared SOR keeps other active head bit set when detaching head 0. */
+    dev.heads[0].hw_active = true;
+    dev.heads[1].hw_active = true;
+    dev.heads[1].hw_sor = 2U;
+    op_n = 0U;
+    assert(kms_hw_detach_head_core(&dev, 0U));
+    saw_sor_clear = false;
+    for (i = 0; i < op_n; i++) {{
+        if (ops[i].kind == OP_CORE_PUSH &&
+            ops[i].off == NVDISP_CORE_SOR_SET_CTRL_BASE + 2U * 0x20U &&
+            ops[i].val == (((NVDISP_SOR_PROTO_DP_A & 0xfU) << 8) | (1U << 1)))
+            saw_sor_clear = true;
+    }}
+    assert(saw_sor_clear);
+
+    /* Case 3: Window ARMED ISO0 timeout aborts BEFORE any Core push. */
+    dev.heads[0].hw_active = true;
+    dev.heads[0].hw_win_blanked = false;
+    op_n = 0U;
+    mock_win_armed_val = 0xdeadbeefU;
+    assert(!kms_hw_detach_head_core(&dev, 0U));
+    assert(!dev.heads[0].hw_win_blanked);
+    for (i = 0; i < op_n; i++)
+        assert(ops[i].kind != OP_CORE_PUSH && ops[i].kind != OP_CORE_KICK);
+
+    /* Case 4: Window blank succeeds, Core idle times out -> hw_win_blanked stays true so
+     * retry skips redundant Window blank and completes Core detach cleanly. */
+    mock_win_armed_val = 0U;
+    mock_core_idle_ok = false;
+    op_n = 0U;
+    assert(!kms_hw_detach_head_core(&dev, 0U));
+    assert(dev.heads[0].hw_win_blanked);
+    mock_core_idle_ok = true;
+    op_n = 0U;
+    assert(kms_hw_detach_head_core(&dev, 0U));
+    assert(!dev.heads[0].hw_win_blanked);
+    for (i = 0; i < op_n; i++)
+        assert(ops[i].kind != OP_WIN_PUSH && ops[i].kind != OP_WIN_KICK);
+
+    /* Case 5: Blackwell (C97D/C97E) uses SURF_HI_ISO0/SURF_LO_ISO0 and polls ARMED SURF_LO_ISO0. */
+    dev.caps.core_channel_class = 0xc97dU;
+    dev.caps.window_channel_class = 0xc97eU;
+    dev.heads[0].hw_active = true;
+    op_n = 0U;
+    assert(kms_hw_detach_head_core(&dev, 0U));
+    saw_win_iso = false;
+    for (i = 0; i < op_n; i++) {{
+        if (ops[i].kind == OP_WIN_ARMED &&
+            ops[i].off == NVDISP_WIN_ARMED_BAR0_BASE + NVDISP_WIN_SET_SURF_LO_ISO0)
+            saw_win_iso = true;
+    }}
+    assert(saw_win_iso);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "turing_c57x_detach_probe"
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,
