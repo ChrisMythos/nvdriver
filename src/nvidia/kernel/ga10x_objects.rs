@@ -917,6 +917,43 @@ fn record_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
     }
 }
 
+/// Pre-reserves `unretired_ctx` capacity for every live mapped falcon/TSG context backing plus
+/// `extra` newly mapped buffers so a later bounded TLB invalidation failure during teardown or
+/// rollback can always quarantine `(root, pa, size)` without risking OOM.
+#[inline(never)]
+fn reserve_unretired_ctx(g: &mut Ga10xGpu, extra: usize) -> Result<(), i32> {
+    let mut live_ctx = 0usize;
+    for c in &g.objs.chan {
+        if c.handle != 0 && c.flcn_ctx_pa != 0 && c.flcn_ctx_va != 0 && c.flcn_ctx_size != 0 {
+            live_ctx += 1;
+        }
+    }
+    for t in &g.objs.tsg {
+        if t.handle != 0 && t.ctx_promoted && t.ctx_map_root != 0 {
+            for k in 0..3 {
+                if t.ctx[k] != 0
+                    && t.ctx_size[k] != 0
+                    && t.ctx_map_va[k] != 0
+                    && t.ctx_map_len[k] != 0
+                {
+                    live_ctx += 1;
+                }
+            }
+        }
+    }
+    let free_slots = g
+        .objs
+        .unretired_ctx
+        .iter()
+        .filter(|&&(_, pa, _)| pa == 0)
+        .count();
+    let needed = (live_ctx + extra).saturating_sub(free_slots);
+    if needed != 0 && !g.objs.unretired_ctx.reserve(needed) {
+        return Err(ENOMEM);
+    }
+    Ok(())
+}
+
 #[inline(never)]
 fn record_unretired_ctx(g: &mut Ga10xGpu, root: u64, pa: u64, size: u64) {
     if pa == 0 || size == 0 {
@@ -2226,6 +2263,7 @@ pub(crate) fn gr_object_alloc(
         }
     }
     if !g.objs.tsg[t].ctx_promoted {
+        reserve_unretired_ctx(g, 3)?;
         let ctx = g.ctx_sizes();
         let mut pa = [0u64; 3];
         for k in 0..3 {
@@ -2493,6 +2531,12 @@ pub(crate) fn media_object_alloc(
             return Ok(ST_NO_MEMORY);
         };
         let vas_root = vas_root(g, client, chan_vas).unwrap_or(0);
+        if vas_root != 0 {
+            if let Err(e) = reserve_unretired_ctx(g, 1) {
+                g.mem.free(pa, sz);
+                return Err(e);
+            }
+        }
         let mut va = 0u64;
         let mut pb = match crate::ga10x_mem::params(0x230) {
             Ok(b) => b,
@@ -2514,12 +2558,16 @@ pub(crate) fn media_object_alloc(
             let mut off = 0u64;
             while off < sz {
                 if let Err(err) = g.mem.map4k(vas_root, va + off, pa + off, false) {
-                    let mut u = 0u64;
-                    while u < off {
-                        g.mem.unmap4k(vas_root, va + u);
-                        u += 0x1000;
+                    if off != 0 {
+                        unmap_ctx_range(g, vas_root, va, off);
+                        if flush_and_invalidate_tlb_bounded(g, vas_root, 200_000) {
+                            g.mem.free(pa, sz);
+                        } else {
+                            record_unretired_ctx(g, vas_root, pa, sz);
+                        }
+                    } else {
+                        g.mem.free(pa, sz);
                     }
-                    g.mem.free(pa, sz);
                     return Err(err);
                 }
                 off += 0x1000;
@@ -2539,14 +2587,15 @@ pub(crate) fn media_object_alloc(
         let st = g.rm_control(client, subdevice, 0x2080_012b, p);
         if st != Ok(0) {
             if vas_root != 0 {
-                let mut off = 0u64;
-                while off < sz {
-                    g.mem.unmap4k(vas_root, va + off);
-                    off += 0x1000;
+                unmap_ctx_range(g, vas_root, va, sz);
+                if flush_and_invalidate_tlb_bounded(g, vas_root, 200_000) {
+                    g.mem.free(pa, sz);
+                } else {
+                    record_unretired_ctx(g, vas_root, pa, sz);
                 }
-                let _ = g.mem.tlb_invalidate(vas_root);
+            } else {
+                g.mem.free(pa, sz);
             }
-            g.mem.free(pa, sz);
             return st;
         }
         // Retained on the channel until `chan_release` (even if `rm_alloc` below fails)
@@ -3288,9 +3337,15 @@ mod tests {
                     space_id: 0,
                 };
 
+                // Pre-reserve quarantine capacity for the 2 live mapped context backings so
+                // teardown quarantine never requires heap growth.
+                reserve_unretired_ctx(g, 0).unwrap();
+
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
                 let retired = client_free_bounded(g, client, 500);
                 assert!(!retired, "client must not report released while ctx TLB inval failed");
+                assert!(!g.objs.unretired_ctx_oom);
+                assert_eq!(g.objs.unretired_ctx.len(), 2);
                 assert!(is_vas_space_unretired(g, 0, 0));
                 assert!(is_vas_space_unretired(g, root, 0));
                 // Instance block (unmapped from GPU VA) was freed, while flcn_pa & tsg_pa stay owned.
