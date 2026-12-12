@@ -1,4 +1,4 @@
-"""Record C67D core usage and cursor method payloads without a display device."""
+"""Record C57D/C67D/C77D core usage and cursor method payloads without a display device."""
 
 import ctypes
 from pathlib import Path
@@ -39,12 +39,13 @@ class CoreBoundsTests(unittest.TestCase):
         commit = function(source, "static int kms_hw_commit_head(")
         # Keep the actual selection and method calls. Other methods in the commit
         # depend on the display channel and do not affect these payloads.
-        calls = re.findall(r"nvdisp_pb_push1\(.*?\);", detach + "\n" + commit, re.S)
+        calls = re.findall(r"nvdisp_pb_push1\(.*?\);", commit, re.S)
         selected = [call for call in calls if any(method in call for method in (
             "NVDISP_CORE_WIN_FMT_BOUNDS_OFF", "NVDISP_CORE_WIN_USAGE_BOUNDS_OFF",
-            "NVDISP_HEAD_SET_USAGE_BOUNDS", "NVDISP_HEAD_SET_CTRL_CURSOR"))]
-        self.assertEqual(len(selected), 4)
-        selects = "\n".join(line for line in commit.splitlines() if "bool is_c67d_plus =" in line)
+            "NVDISP_HEAD_SET_USAGE_BOUNDS"))]
+        self.assertEqual(len(selected), 3)
+        selects = "\n".join(line for line in commit.splitlines()
+                            if "bool is_c57d_plus =" in line or "bool is_c67d_plus =" in line)
         wrapper = r"""
 u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method) {
     struct nv_rs_kms_device device = {{core}, 0, 0}, *dev = &device;
@@ -53,8 +54,8 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
     struct nv_rs_kms_head_commit commit = {cursor_width ? &mem : 0, cursor_width};
     u32 hbase = 0x2000, win = 0;
     (void)m;
-""" + selects + "\n" + "\n".join(selected) + r"""
-    if (method == 0) {
+""" + selects + "\n    (void)is_c67d_plus;\n" + "\n".join(selected) + r"""
+    if (method == 0 || method == hbase + NVDISP_HEAD_SET_CTRL_CURSOR) {
         kms_hw_push_cursor_core(dev, hbase, &commit);
         method = hbase + NVDISP_HEAD_SET_CTRL_CURSOR;
     }
@@ -71,7 +72,7 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
             run = ctypes.CDLL(str(lib)).run
             run.argtypes = [ctypes.c_uint32] * 4
             run.restype = ctypes.c_uint32
-            for core in (0xc67d, 0xc77d):
+            for core in (0xc57d, 0xc67d, 0xc77d):
                 for width in (640, 1920, 3840, 16384):
                     for method, expected in [(0x1004, 0x0e), (0x1010, 0x10110000 | (width + 22)),
                                              (0x2030, 0x1014), (0x209c, 0xcf), (0, 0xcf)]:
@@ -83,3 +84,13 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
             for method, expected in [(0x1004, 0x3ffff), (0x1010, 0x120000),
                                      (0x2030, 4), (0x209c, 0), (0, 0)]:
                 self.assertEqual(run(0xc37d, 1920, 0, method), expected)
+
+        # Verify Turing C57D does NOT emit C67D+ NVDISP_HEAD_SET_HBLANK_DELAY (0x2364),
+        # Turing C57E keeps pitch storage 0x10 (< 0xc67e), and detach never writes OWNER_NONE (0x0f).
+        self.assertIn(
+            "if (is_c67d_plus) {\n\t\t\tnvdisp_pb_push1(&dev->core_pb, &dev->core_put,\n\t\t\t\t\thbase + NVDISP_HEAD_SET_HBLANK_DELAY, 0U);",
+            commit,
+        )
+        self.assertIn("dev->caps.window_channel_class >= 0xc67eU) ? 0x00U : 0x10U", commit)
+        self.assertNotIn("0x0fU", detach)
+        self.assertIn("kms_hw_blank_window_sync(", detach)
