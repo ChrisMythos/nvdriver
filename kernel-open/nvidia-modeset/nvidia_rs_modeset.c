@@ -2063,6 +2063,15 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	}
 
 	mutex_lock(&nv_rs_kms_lock);
+	/* Recheck same-GPU retirement under nv_rs_kms_lock before adopting retained
+	 * DSC/VRR cleanups and publishing dev: a concurrent opener running
+	 * kms_retire_retained_sessions() outside nv_rs_kms_open_lock can mark a
+	 * quiesced overflow session retiring while dev is initializing. */
+	while (kms_has_retiring_session_locked(gpu_id)) {
+		mutex_unlock(&nv_rs_kms_lock);
+		wait_event(nv_rs_kms_close_wq, !kms_has_retiring_session(gpu_id));
+		mutex_lock(&nv_rs_kms_lock);
+	}
 	if (dev->h_client != 0U)
 		kms_dp_adopt_retained_cleanups_locked(dev);
 	kms_vrr_adopt_retained_cleanups_locked(dev);
@@ -7236,8 +7245,10 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	commit->out_scanout_applied = 0;
 	hs = &dev->heads[commit->head];
 	mutex_lock(&nv_rs_kms_lock);
-	if (dev->h_client != 0U)
+	if (dev->h_client != 0U) {
 		kms_dp_adopt_retained_cleanups_locked(dev);
+		kms_vrr_adopt_retained_cleanups_locked(dev);
+	}
 	ret = kms_hw_commit_head(dev, commit, &submitted, &state_applied,
 				 &scanout_applied);
 	commit->out_applied = submitted ? 1U : 0U;

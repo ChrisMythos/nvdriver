@@ -2549,6 +2549,7 @@ static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv
     (void)d; (void)hs; (void)id;
 }
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) { (void)d; }
+static void kms_vrr_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) { (void)d; }
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_dp_dsc_plan *p) {
     (void)d; (void)hb; (void)p;
 }
