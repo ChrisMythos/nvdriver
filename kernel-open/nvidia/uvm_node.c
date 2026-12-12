@@ -624,22 +624,36 @@ out:
     return 0;
 }
 
+/*
+ * Returns false ONLY for UVM ioctls that are strictly host VA-space metadata
+ * operations and never touch RM handles, GSP-RM, GPU teardown, page tables,
+ * or rmapi_node state (protected by nv_rs_uvm_lock alone, while
+ * drain_deferred_tlb_and_frees(false) uses non-blocking flush_gpu_tlb_trylock
+ * to prevent lock-order inversion).
+ *
+ * [S] 580.178.04 OGKM evidence (zero uvm_rm_locked_call / uvm_va_space_down_read_rm /
+ * nvUvmInterface* calls; hold only uvm_va_space_down_write or down_read):
+ * - 0x2a UVM_SET_PREFERRED_LOCATION:   uvm_policy.c:322-454  (va_space.rs: ManagedPolicy only)
+ * - 0x2b UVM_UNSET_PREFERRED_LOCATION: uvm_policy.c:456-501  (va_space.rs: ManagedPolicy only)
+ * - 0x2c UVM_ENABLE_READ_DUPLICATION:  uvm_policy.c:949-954  (va_space.rs: ManagedPolicy only)
+ * - 0x2d UVM_DISABLE_READ_DUPLICATION: uvm_policy.c:956-961  (va_space.rs: ManagedPolicy only)
+ * - 0x2f UVM_UNSET_ACCESSED_BY:        uvm_policy.c:692-697  (va_space.rs: set_bit=false, no prefetch)
+ * - 0x48 UVM_VALIDATE_VA_RANGE:        uvm_va_range.c:762-776 (va_space.rs: &self lookup only)
+ *
+ * All other opcodes — including 0x2e (UVM_SET_ACCESSED_BY -> managed_prefetch_gpu),
+ * 0x17/0x18/0x28/0x29 (range groups), 0x49 (UVM_CREATE_EXTERNAL_RANGE),
+ * 0x4e (UVM_ALLOC_DEVICE_P2P -> stock uvm_va_range_device_p2p.c:515 calls RM),
+ * and 0x51 (R615+ query residency) — keep nv_rs_rmapi_node_lock held.
+ */
 static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd)
 {
     switch (cmd) {
-    case 0x17: /* UVM_CREATE_RANGE_GROUP */
-    case 0x18: /* UVM_DESTROY_RANGE_GROUP */
-    case 0x28: /* UVM_PREVENT_MIGRATION_RANGE_GROUPS */
-    case 0x29: /* UVM_ALLOW_MIGRATION_RANGE_GROUPS */
     case 0x2a: /* UVM_SET_PREFERRED_LOCATION */
     case 0x2b: /* UVM_UNSET_PREFERRED_LOCATION */
     case 0x2c: /* UVM_ENABLE_READ_DUPLICATION */
     case 0x2d: /* UVM_DISABLE_READ_DUPLICATION */
     case 0x2f: /* UVM_UNSET_ACCESSED_BY (never calls RM / managed_prefetch_gpu) */
     case 0x48: /* UVM_VALIDATE_VA_RANGE */
-    case 0x49: /* UVM_CREATE_EXTERNAL_RANGE */
-    case 0x4e: /* UVM_ALLOC_DEVICE_P2P */
-    case 0x51: /* UVM_QUERY_RESIDENCY */
         return false;
     default:
         return true;

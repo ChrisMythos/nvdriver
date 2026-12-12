@@ -5089,13 +5089,59 @@ mod tests {
         pools.pools.clear_and_free();
     }
 
+    static PAGE_TREES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Serializes host tests that mutate the process-global `PAGE_TREES` vector and clears it
+    /// on drop even if a test panics, preventing aliasing `&mut PAGE_TREES` across parallel tests.
+    struct PageTreesTestGuard(std::sync::MutexGuard<'static, ()>);
+
+    impl PageTreesTestGuard {
+        fn lock() -> Self {
+            let guard = PAGE_TREES_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            unsafe {
+                let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+                let mut pools = SemaphorePoolTable::new();
+                for tree in trees.iter_mut() {
+                    tree.destroy(&mut pools);
+                }
+                trees.clear_and_free();
+                pools.pools.clear_and_free();
+            }
+            Self(guard)
+        }
+
+        fn push(&self, tree: SysmemPageTree) {
+            unsafe {
+                let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+                assert!(trees.push(tree).is_some());
+            }
+        }
+    }
+
+    impl Drop for PageTreesTestGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+                let mut pools = SemaphorePoolTable::new();
+                for tree in trees.iter_mut() {
+                    tree.destroy(&mut pools);
+                }
+                trees.clear_and_free();
+                pools.pools.clear_and_free();
+            }
+            let _ = &self.0;
+        }
+    }
+
     #[test]
     fn unmap_external_split_oom_returns_no_memory_and_preserves_2m_pte() {
         let _tlb = TlbInvalidateGuard::completes();
+        let page_trees = PageTreesTestGuard::lock();
         const TOKEN: u64 = 0x101;
         let base = 0x2_0000_0000u64;
         let phys_2m = 0x4_0000_0000u64;
-        let mut pools = SemaphorePoolTable::new();
         let mut tree = SysmemPageTree::new();
         tree.active = true;
         tree.token = TOKEN;
@@ -5122,8 +5168,7 @@ mod tests {
         .unwrap();
         let expected_2m = expected_sysmem_pte(phys_2m, false);
 
-        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-        assert!(trees.push(tree).is_some());
+        page_trees.push(tree);
 
         let mut backend = KernelUvmBackend::default();
         {
@@ -5159,19 +5204,16 @@ mod tests {
                 };
                 assert_eq!(tree.read64(sp, (page as u32) * 8), expected);
             }
-            tree.destroy(&mut pools);
         }
-        trees.clear_and_free();
-        pools.pools.clear_and_free();
     }
 
     #[test]
     fn prepare_unmap_external_split_preallocates_4k_table_before_unmap() {
         let _tlb = TlbInvalidateGuard::completes();
+        let page_trees = PageTreesTestGuard::lock();
         const TOKEN: u64 = 0x102;
         let base = 0x2_0000_0000u64;
         let phys_2m = 0x4_0000_0000u64;
-        let mut pools = SemaphorePoolTable::new();
         let mut tree = SysmemPageTree::new();
         tree.active = true;
         tree.token = TOKEN;
@@ -5198,8 +5240,7 @@ mod tests {
         .unwrap();
         let expected_2m = expected_sysmem_pte(phys_2m, false);
 
-        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-        assert!(trees.push(tree).is_some());
+        page_trees.push(tree);
 
         let mut backend = KernelUvmBackend::default();
         {
@@ -5250,10 +5291,7 @@ mod tests {
                 tree.read64(sp, 8),
                 expected_sysmem_pte(phys_2m + PAGE_4K, false)
             );
-            tree.destroy(&mut pools);
         }
-        trees.clear_and_free();
-        pools.pools.clear_and_free();
     }
 
     #[test]
@@ -5326,11 +5364,11 @@ mod tests {
     #[test]
     fn prepare_external_replace_tables_preallocates_4k_table_for_64k_mapping() {
         let _tlb = TlbInvalidateGuard::completes();
+        let page_trees = PageTreesTestGuard::lock();
         const TOKEN: u64 = 0x103;
         let base = 0x2_0000_0000u64;
         let phys_old = 0x5_0000_0000u64;
         let phys_new = 0x6_0000_0000u64;
-        let mut pools = SemaphorePoolTable::new();
         let mut tree = SysmemPageTree::new();
         tree.active = true;
         tree.token = TOKEN;
@@ -5364,8 +5402,7 @@ mod tests {
             assert_eq!(tree.read64(bp, 0), expected_64k);
         }
 
-        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-        assert!(trees.push(tree).is_some());
+        page_trees.push(tree);
 
         let mut backend = KernelUvmBackend::default();
         // OOM during preflight fails cleanly BEFORE clearing the 64 KiB translation.
@@ -5437,9 +5474,6 @@ mod tests {
                     expected_sysmem_pte(phys_new + (i as u64) * 2 * PAGE_4K, false)
                 );
             }
-            tree.destroy(&mut pools);
         }
-        trees.clear_and_free();
-        pools.pools.clear_and_free();
     }
 }
