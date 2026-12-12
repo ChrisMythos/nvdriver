@@ -2609,6 +2609,7 @@ fn set_error_notifier_with(
         // Traverse live TSG members in membership insertion order (`alloc_seq`), matching stock
         // `kfifoChannelListAppend` + `krcErrorSetNotifier_IMPL` (`pChanList->pHead -> pNext`).
         let mut prev_seq = 0u64;
+        let mut notify_err = 0u32;
         loop {
             let mut next: Option<(u64, usize)> = None;
             for i in 0..MAX_CHAN {
@@ -2633,13 +2634,13 @@ fn set_error_notifier_with(
             }
             if member.err_ctxdma != 0 {
                 let notify_st = on_write(g, member.err_ctxdma, member.err_ctxdma_id);
-                if notify_st != 0 {
-                    return notify_st;
+                if notify_st != 0 && notify_err == 0 {
+                    notify_err = notify_st;
                 }
             }
             prev_seq = seq;
         }
-        0
+        notify_err
     } else {
         let st = write_slot(g, &g.objs.chan[c], &rec);
         if st == 0 && ch_err_ctxdma != 0 {
@@ -3325,6 +3326,29 @@ mod tests {
                 );
                 assert_eq!(st, ST_OBJECT_NOT_FOUND);
                 assert_eq!(partial, std::vec![0x2001]);
+
+                // Listener-delivery failure on an earlier TSG member must NOT halt notifier writes
+                // or notifications for subsequent valid TSG members; returns the first delivery
+                // error after completing traversal.
+                let mut written = std::vec::Vec::new();
+                let mut delivered = std::vec::Vec::new();
+                let st = set_error_notifier_with(
+                    g,
+                    client,
+                    0xc36f_0001,
+                    true,
+                    |_, ch, _| {
+                        written.push(ch.handle);
+                        0
+                    },
+                    |_, ctxdma, _| {
+                        delivered.push(ctxdma);
+                        if ctxdma == 0x2001 { 0x51 } else { 0 }
+                    },
+                );
+                assert_eq!(st, 0x51);
+                assert_eq!(written, std::vec![0xc36f_0001, 0xc36f_0002, 0xc36f_0003]);
+                assert_eq!(delivered, std::vec![0x2001, 0x2002]);
             });
         });
     }
