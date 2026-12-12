@@ -110,8 +110,11 @@ pub const fn make_single_pde(phys: u64, is_video: bool) -> u64 {
     addr_bits | aperture | PDE_VOL_TRUE
 }
 
-/// Exact `big_half_pde_pascal` (`uvm_turing_mmu.c:91-115` / `dev_mmu.h:582-599`), lower 64 bits
-/// of the 128-bit PDE0 dual entry pointing to a 64 KiB page table (`32` entries covering 2 MiB).
+/// Exact `big_half_pde_pascal` / `big_half_pde_volta` (580.178.04 `uvm_pascal_mmu.c:91-119`,
+/// `uvm_volta_mmu.c:95-123`, `src/common/inc/swref/published/pascal/gp100/dev_mmu.h:98-104`),
+/// lower 64 bits of the 128-bit PDE0 dual entry pointing to a 64 KiB page table (`32` entries
+/// covering 2 MiB; `DUAL_PDE_IS_PDE_TRUE = 0`, `VOL_BIG = bit 3`, `APERTURE_BIG = bits 2:1`,
+/// `ADDRESS_BIG_VID = bits 32:4`, `ADDRESS_BIG_SYS = bits 53:4` with `phys >> 8`).
 #[inline]
 pub const fn make_dual_pde_big(phys: u64, is_video: bool) -> u64 {
     let aperture = if is_video {
