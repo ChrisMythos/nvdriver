@@ -830,7 +830,6 @@ struct nv_rs_kms_head_state {
 	u8   vrr_enabled;
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
-	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
 	bool hw_disable_cleanup_pending; /* Core detach confirmed; retry DSC teardown + DPMS off only */
 	u32  hw_pending_cleanup_dpy_mask;/* Attempted displays needing DSC teardown retry */
 	bool hw_dsc_enabled;
@@ -1082,24 +1081,6 @@ static u32 kms_rm_free_status(u32 h_root, u32 h_parent, u32 h_old)
 static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 {
 	(void)kms_rm_free_status(h_root, h_parent, h_old);
-}
-
-static u32 kms_rm_dup(u32 h_client, u32 h_parent, u32 h_object,
-		      u32 h_client_src, u32 h_object_src, u32 flags)
-{
-	struct nv_rm_op_dup_cmd cmd;
-
-	memset(&cmd, 0, sizeof(cmd));
-	cmd.op = NV_RM_OP_DUP_OBJECT;
-	cmd.h_client = h_client;
-	cmd.h_parent = h_parent;
-	cmd.h_object = h_object;
-	cmd.h_client_src = h_client_src;
-	cmd.h_object_src = h_object_src;
-	cmd.flags = flags;
-	cmd.status = 0xffffU;
-	nv_rs_modeset_op(NULL, &cmd);
-	return cmd.status;
 }
 
 static unsigned long kms_vblank_delay_jiffies(const struct nv_rs_kms_head_state *hs)
@@ -2327,6 +2308,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			bool need_quiesce = (kms_dp_pending_dsc_mask(dev) != 0U);
 			bool has_active_head = false;
 			bool has_vrr_or_active = false;
+			bool ran_core_wait = false;
 			bool core_idle = true;
 			bool nvdisp_freed = false;
 			bool has_unquiesced_vrr = false;
@@ -2334,12 +2316,15 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 				if (kms_head_needs_quiesce(&dev->heads[i])) {
 					need_quiesce = true;
+					ran_core_wait = true;
 					if (kms_hw_detach_head_core(dev, (u32)i)) {
 						dev->heads[i].hw_active = false;
 						dev->heads[i].hw_detach_pending = false;
-					} else if (dev->heads[i].hw_dsc_enabled &&
-						   dev->heads[i].hw_dpy_id != 0) {
-						unquiesced_mask |= dev->heads[i].hw_dpy_id;
+					} else {
+						core_idle = false;
+						if (dev->heads[i].hw_dsc_enabled &&
+						    dev->heads[i].hw_dpy_id != 0)
+							unquiesced_mask |= dev->heads[i].hw_dpy_id;
 					}
 				}
 				if (dev->heads[i].hw_dsc_enabled && dev->heads[i].hw_dpy_id != 0) {
@@ -2354,7 +2339,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				    dev->heads[i].hw_vrr_enabled || dev->heads[i].hw_vrr_dirty)
 					has_vrr_or_active = true;
 			}
-			if (has_vrr_or_active && dev->hw_channels_ready && dev->disp_bar0)
+			if (!ran_core_wait && has_vrr_or_active &&
+			    dev->hw_channels_ready && dev->disp_bar0)
 				core_idle = nvdisp_pb_wait_idle(dev->disp_bar0, dev->core_put);
 			if (dev->disp_bar0) {
 				iounmap(dev->disp_bar0);
