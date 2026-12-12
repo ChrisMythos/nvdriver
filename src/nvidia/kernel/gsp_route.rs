@@ -46,6 +46,13 @@ unsafe extern "C" {
         dmas_out: *mut u64,
     ) -> u32;
     fn nv_rs_rmapi_file_post(owner: u64);
+    fn nv_rs_rmapi_file_post_data(
+        owner: u64,
+        h_object: u32,
+        notify_index: u32,
+        info32: u32,
+        info16: u16,
+    );
     fn nv_rs_rmapi_engine_events_later();
     #[cfg(not(test))]
     fn nv_rs_hwmon_update_sample(
@@ -90,6 +97,13 @@ fn post_os_file(owner: u64) {
 }
 
 #[inline]
+fn post_os_file_data(owner: u64, h_object: u32, notify_index: u32, info32: u32, info16: u16) {
+    #[cfg(test)]
+    tests::record_posted_event_data(owner, h_object, notify_index, info32, info16);
+    unsafe { nv_rs_rmapi_file_post_data(owner, h_object, notify_index, info32, info16) };
+}
+
+#[inline]
 fn schedule_events_later() {
     #[cfg(test)]
     tests::record_events_later();
@@ -101,6 +115,7 @@ fn deliver_matched_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
     gpu: u32,
     events: &nv_rs_core::rmapi::event::Table<A>,
     e: &nv_rs_core::rmapi::event::Event,
+    data: u32,
     kcb_ring_full: &mut bool,
     queued_kcb: &mut bool,
 ) -> bool {
@@ -109,7 +124,7 @@ fn deliver_matched_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
             client: e.client,
             class: e.class,
             h_event: e.handle,
-            data: 0,
+            data,
             status: 0,
             callback_fn: e.callback_fn,
             callback_arg: e.callback_arg,
@@ -121,7 +136,17 @@ fn deliver_matched_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
         }
         *queued_kcb = true;
     } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
-        post_os_file(os.file);
+        if (e.notify_index & nv_rs_core::rmapi::event::FLAG_WITHOUT_EVENT_DATA) != 0 {
+            post_os_file(os.file);
+        } else {
+            post_os_file_data(
+                os.file,
+                e.handle,
+                e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK,
+                0,
+                0,
+            );
+        }
     }
     true
 }
@@ -155,7 +180,15 @@ fn notify_error_notifier_listeners<const N: usize, A: nv_rs_core::rmapi::slab::R
         if (e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK) != 0 {
             continue;
         }
-        if !deliver_matched_event(g, gpu, events, e, &mut kcb_ring_full, &mut queued_kcb) {
+        if !deliver_matched_event(
+            g,
+            gpu,
+            events,
+            e,
+            err_ctxdma,
+            &mut kcb_ring_full,
+            &mut queued_kcb,
+        ) {
             all_delivered = false;
         }
     }
@@ -2171,8 +2204,15 @@ pub(crate) fn pre(
                 if h_event != 0 && (e.client != client || e.handle != h_event) {
                     continue;
                 }
-                if !deliver_matched_event(g, m.gpu, events, e, &mut kcb_ring_full, &mut queued_kcb)
-                {
+                if !deliver_matched_event(
+                    g,
+                    m.gpu,
+                    events,
+                    e,
+                    0,
+                    &mut kcb_ring_full,
+                    &mut queued_kcb,
+                ) {
                     all_delivered = false;
                 }
             }
@@ -10245,11 +10285,26 @@ mod tests {
     std::thread_local! {
         static POSTED_FILES: std::cell::RefCell<std::vec::Vec<u64>> =
             const { std::cell::RefCell::new(std::vec::Vec::new()) };
+        static POSTED_EVENT_DATA: std::cell::RefCell<std::vec::Vec<(u64, u32, u32, u32, u16)>> =
+            const { std::cell::RefCell::new(std::vec::Vec::new()) };
         static EVENTS_LATER_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     pub(super) fn record_posted_file(owner: u64) {
         POSTED_FILES.with(|files| files.borrow_mut().push(owner));
+    }
+
+    pub(super) fn record_posted_event_data(
+        owner: u64,
+        h_object: u32,
+        notify_index: u32,
+        info32: u32,
+        info16: u16,
+    ) {
+        POSTED_EVENT_DATA.with(|evs| {
+            evs.borrow_mut()
+                .push((owner, h_object, notify_index, info32, info16))
+        });
     }
 
     pub(super) fn record_events_later() {
@@ -10258,6 +10313,10 @@ mod tests {
 
     fn take_posted_files() -> std::vec::Vec<u64> {
         POSTED_FILES.with(|files| core::mem::take(&mut *files.borrow_mut()))
+    }
+
+    fn take_posted_event_data() -> std::vec::Vec<(u64, u32, u32, u32, u16)> {
+        POSTED_EVENT_DATA.with(|evs| core::mem::take(&mut *evs.borrow_mut()))
     }
 
     fn take_events_later_calls() -> u32 {
@@ -10306,11 +10365,12 @@ mod tests {
             arg: *mut core::ffi::c_void,
             _ev: *mut core::ffi::c_void,
             h_event: u32,
-            _data: u32,
+            data: u32,
             _status: u32,
         ) {
-            let log = unsafe { &*(arg as *const core::sync::atomic::AtomicU32) };
-            log.store(h_event, core::sync::atomic::Ordering::Relaxed);
+            let log = unsafe { &*(arg as *const [core::sync::atomic::AtomicU32; 2]) };
+            log[0].store(h_event, core::sync::atomic::Ordering::Relaxed);
+            log[1].store(data, core::sync::atomic::Ordering::Relaxed);
         }
 
         let gpu = 1u32;
@@ -10324,6 +10384,7 @@ mod tests {
         let os_file_idx1 = 0xaaaa_0002u64;
         let os_file_other_src = 0xaaaa_0003u64;
         let os_file_other_client = 0xaaaa_0004u64;
+        let os_file_idx0_data = 0xaaaa_0005u64;
 
         let mut node = Node::new();
         let ctxdma_id = insert_test_ctxdma(&mut node.classes, client, gpu, ctxdma);
@@ -10332,6 +10393,7 @@ mod tests {
             (client, 11, os_file_idx1),
             (client, 12, os_file_other_src),
             (other_client, 13, os_file_other_client),
+            (client, 14, os_file_idx0_data),
         ] {
             let mut esc = [0u8; 16];
             wr(&mut esc, 0, c);
@@ -10367,7 +10429,7 @@ mod tests {
                 0
             );
         };
-        // Index-0 OS event with upper-word flags on matching client/ctxdma -> must fire.
+        // Index-0 OS event with FLAG_WITHOUT_EVENT_DATA -> wake-only dataless post.
         register_os(
             client,
             0xe000_0001,
@@ -10375,6 +10437,8 @@ mod tests {
             nv_rs_core::rmapi::event::FLAG_WITHOUT_EVENT_DATA,
             10,
         );
+        // Index-0 data-bearing OS event (without FLAG_WITHOUT_EVENT_DATA) -> queued NvUnixEvent.
+        register_os(client, 0xe000_0006, ctxdma, 0, 14);
         // Index-1 OS event on same ctxdma -> must NOT fire.
         register_os(client, 0xe000_0002, ctxdma, 1, 11);
         // Index-0 OS event on different ctxdma -> must NOT fire.
@@ -10382,8 +10446,11 @@ mod tests {
         // Index-0 OS event on different client -> must NOT fire.
         register_os(other_client, 0xe000_0004, ctxdma, 0, 13);
 
-        // Index-0 kernel callback event on matching client/ctxdma -> must queue KCB.
-        let kcb_fired = core::sync::atomic::AtomicU32::new(0);
+        // Index-0 kernel callback event on matching client/ctxdma -> must queue KCB with data = ctxdma.
+        let kcb_fired = [
+            core::sync::atomic::AtomicU32::new(0),
+            core::sync::atomic::AtomicU32::new(0),
+        ];
         let mut p_kcb = [0u8; 24];
         wr(&mut p_kcb, 0, client);
         wr(&mut p_kcb, 4, ctxdma);
@@ -10400,7 +10467,7 @@ mod tests {
                         kernel: true,
                         kernel_cb_ex: Some((
                             record_kcb as *const () as usize as u64,
-                            (&kcb_fired as *const core::sync::atomic::AtomicU32) as usize as u64,
+                            kcb_fired.as_ptr() as usize as u64,
                         )),
                         params: &mut p_kcb,
                     },
@@ -10411,6 +10478,7 @@ mod tests {
         );
 
         let _ = take_posted_files();
+        let _ = take_posted_event_data();
         let _ = take_events_later_calls();
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
@@ -10427,14 +10495,84 @@ mod tests {
                     0
                 );
                 assert_eq!(take_posted_files(), std::vec![os_file_idx0]);
+                assert_eq!(
+                    take_posted_event_data(),
+                    std::vec![(os_file_idx0_data, 0xe000_0006, 0, 0, 0)]
+                );
                 assert!(g.ev.has_pending_kcb());
                 assert_eq!(take_events_later_calls(), 1);
                 g.ev.dispatch_kernel_cbs();
                 assert_eq!(
-                    kcb_fired.load(core::sync::atomic::Ordering::Relaxed),
+                    kcb_fired[0].load(core::sync::atomic::Ordering::Relaxed),
                     0xe000_0005
                 );
+                assert_eq!(
+                    kcb_fired[1].load(core::sync::atomic::Ordering::Relaxed),
+                    ctxdma
+                );
                 assert!(!g.ev.has_pending_kcb());
+
+                // Repeated error-notifier notifications queue distinct data-bearing records
+                // without coalescing.
+                assert_eq!(
+                    notify_error_notifier_listeners(
+                        g,
+                        gpu,
+                        &node.classes,
+                        client,
+                        ctxdma,
+                        ctxdma_id,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    notify_error_notifier_listeners(
+                        g,
+                        gpu,
+                        &node.classes,
+                        client,
+                        ctxdma,
+                        ctxdma_id,
+                    ),
+                    0
+                );
+                assert_eq!(
+                    take_posted_event_data(),
+                    std::vec![
+                        (os_file_idx0_data, 0xe000_0006, 0, 0, 0),
+                        (os_file_idx0_data, 0xe000_0006, 0, 0, 0),
+                    ]
+                );
+                let _ = take_posted_files();
+                let _ = take_events_later_calls();
+                g.ev.dispatch_kernel_cbs();
+
+                // FIFO trigger path passes data = 0 to CLASS_KERNEL_CALLBACK_EX.
+                let kcb_event = node
+                    .classes
+                    .events
+                    .events
+                    .iter()
+                    .flatten()
+                    .find(|e| e.handle == 0xe000_0005)
+                    .copied()
+                    .unwrap();
+                let mut ring_full = false;
+                let mut queued = false;
+                assert!(deliver_matched_event(
+                    g,
+                    gpu,
+                    &node.classes.events,
+                    &kcb_event,
+                    0,
+                    &mut ring_full,
+                    &mut queued,
+                ));
+                g.ev.dispatch_kernel_cbs();
+                assert_eq!(
+                    kcb_fired[1].load(core::sync::atomic::Ordering::Relaxed),
+                    0
+                );
 
                 // Freeing ContextDma `ctxdma` and allocating a new ContextDma with the same handle
                 // must NOT notify listeners attached to the replacement object via stale `ctxdma_id`.
@@ -10453,6 +10591,7 @@ mod tests {
                     0
                 );
                 assert!(take_posted_files().is_empty());
+                assert!(take_posted_event_data().is_empty());
                 assert!(!g.ev.has_pending_kcb());
                 assert_eq!(take_events_later_calls(), 0);
 
