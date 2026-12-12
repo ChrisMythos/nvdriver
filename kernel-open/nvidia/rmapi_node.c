@@ -10118,8 +10118,9 @@ void nv_rs_rmapi_file_post(u64 owner)
 }
 
 /* Post a data-bearing OS event to `owner` (matching stock `nv_post_event(..., data_valid=TRUE)`).
- * Caller must hold `nv_rs_rmapi_lock` so `context` remains live until `nv_rs_rmapi_close`. */
-void nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, u16 info16)
+ * Caller must hold `nv_rs_rmapi_lock` so `context` remains live until `nv_rs_rmapi_close`.
+ * Returns `true` when queued, `false` on allocation or queue-capacity failure. */
+bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, u16 info16)
 {
     struct nv_rs_rmapi_file *context = (struct nv_rs_rmapi_file *)(unsigned long)owner;
     struct nv_rs_rmapi_event_node *node;
@@ -10127,10 +10128,10 @@ void nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 i
     bool queued = false;
 
     if (!context)
-        return;
+        return false;
     node = kmalloc(sizeof(*node), GFP_ATOMIC);
     if (!node)
-        return;
+        return false;
     node->h_object = h_object;
     node->notify_index = notify_index;
     node->info32 = info32;
@@ -10146,11 +10147,12 @@ void nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 i
 
     if (!queued) {
         kfree(node);
-        return;
+        return false;
     }
     smp_mb();
     if (waitqueue_active(&context->wait))
         wake_up_interruptible(&context->wait);
+    return true;
 }
 
 /* The engines' non-stall interrupts of `gpu` whose event slots are in `mask` happened (ga10x_events.rs, from an IRQ

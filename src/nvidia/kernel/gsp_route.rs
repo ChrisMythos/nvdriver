@@ -52,7 +52,7 @@ unsafe extern "C" {
         notify_index: u32,
         info32: u32,
         info16: u16,
-    );
+    ) -> bool;
     fn nv_rs_rmapi_engine_events_later();
     #[cfg(not(test))]
     fn nv_rs_hwmon_update_sample(
@@ -97,10 +97,20 @@ fn post_os_file(owner: u64) {
 }
 
 #[inline]
-fn post_os_file_data(owner: u64, h_object: u32, notify_index: u32, info32: u32, info16: u16) {
+fn post_os_file_data(
+    owner: u64,
+    h_object: u32,
+    notify_index: u32,
+    info32: u32,
+    info16: u16,
+) -> bool {
+    #[cfg(test)]
+    if tests::event_data_queue_fail() {
+        return false;
+    }
     #[cfg(test)]
     tests::record_posted_event_data(owner, h_object, notify_index, info32, info16);
-    unsafe { nv_rs_rmapi_file_post_data(owner, h_object, notify_index, info32, info16) };
+    unsafe { nv_rs_rmapi_file_post_data(owner, h_object, notify_index, info32, info16) }
 }
 
 #[inline]
@@ -138,14 +148,14 @@ fn deliver_matched_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
     } else if let Some(os) = events.os.iter().flatten().find(|o| o.serial == e.record) {
         if (e.notify_index & nv_rs_core::rmapi::event::FLAG_WITHOUT_EVENT_DATA) != 0 {
             post_os_file(os.file);
-        } else {
-            post_os_file_data(
-                os.file,
-                e.handle,
-                e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK,
-                0,
-                0,
-            );
+        } else if !post_os_file_data(
+            os.file,
+            e.handle,
+            e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK,
+            0,
+            0,
+        ) {
+            return false;
         }
     }
     true
@@ -10287,7 +10297,12 @@ mod tests {
             const { std::cell::RefCell::new(std::vec::Vec::new()) };
         static POSTED_EVENT_DATA: std::cell::RefCell<std::vec::Vec<(u64, u32, u32, u32, u16)>> =
             const { std::cell::RefCell::new(std::vec::Vec::new()) };
+        static EVENT_DATA_QUEUE_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static EVENTS_LATER_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn event_data_queue_fail() -> bool {
+        EVENT_DATA_QUEUE_FAIL.with(|f| f.get())
     }
 
     pub(super) fn record_posted_file(owner: u64) {
@@ -10544,6 +10559,24 @@ mod tests {
                     ]
                 );
                 let _ = take_posted_files();
+                let _ = take_events_later_calls();
+                g.ev.dispatch_kernel_cbs();
+
+                // Queue admission failure (OOM or full event queue) must report ST_NO_MEMORY
+                // while still delivering to sibling listeners.
+                EVENT_DATA_QUEUE_FAIL.with(|f| f.set(true));
+                let fail_st = notify_error_notifier_listeners(
+                    g,
+                    gpu,
+                    &node.classes,
+                    client,
+                    ctxdma,
+                    ctxdma_id,
+                );
+                EVENT_DATA_QUEUE_FAIL.with(|f| f.set(false));
+                assert_eq!(fail_st, ST_NO_MEMORY);
+                assert_eq!(take_posted_files(), std::vec![os_file_idx0]);
+                assert!(take_posted_event_data().is_empty());
                 let _ = take_events_later_calls();
                 g.ev.dispatch_kernel_cbs();
 
