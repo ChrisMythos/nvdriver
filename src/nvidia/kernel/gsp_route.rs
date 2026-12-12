@@ -11333,6 +11333,8 @@ mod tests {
 
     #[test]
     fn failed_record_rollback_preserves_chan_and_blocks_duplicate_retry() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
         let gpu = 0x0007_0003u32;
         let client = 0xc1e0_0003u32;
         let parent = 0xa06c_0003u32;
@@ -11393,6 +11395,8 @@ mod tests {
 
     #[test]
     fn post_alloc_reserves_mirror_slot_before_channel_or_share_alloc() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
         let gpu = 0x0007_0006u32;
         let client = 0xc1e0_0006u32;
         let tsg = 0xa06c_0006u32;
