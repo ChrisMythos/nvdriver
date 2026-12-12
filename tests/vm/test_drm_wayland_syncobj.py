@@ -3218,7 +3218,7 @@ int main(void) {
                 extract_function(source, "static struct nv_rs_kms_vrr_cleanup *\nkms_vrr_alloc_cleanup_slot("),
                 extract_function(source, "static bool kms_vrr_record_pending_cleanup("),
                 extract_function(source, "static bool kms_vrr_record_pending_power_off("),
-                extract_function(source, "static void kms_vrr_retain_slot_locked("),
+                extract_function(source, "static bool kms_vrr_retain_slot_locked("),
                 extract_function(source, "static void kms_vrr_retain_pending_cleanups("),
                 extract_function(source, "static void kms_vrr_adopt_retained_cleanups_locked("),
                 extract_function(source, "static void kms_release_lut_vidmem_entry("),

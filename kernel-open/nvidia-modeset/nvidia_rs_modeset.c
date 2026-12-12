@@ -1621,7 +1621,7 @@ static void kms_dp_retain_pending_cleanups(struct nv_rs_kms_device *dev,
 	mutex_unlock(&nv_rs_kms_lock);
 }
 
-static void kms_vrr_retain_slot_locked(u32 gpu_id,
+static bool kms_vrr_retain_slot_locked(u32 gpu_id,
 				       const struct nv_rs_kms_vrr_cleanup *slot)
 {
 	struct nv_rs_kms_retained_vrr_cleanup *dst = NULL;
@@ -1629,7 +1629,7 @@ static void kms_vrr_retain_slot_locked(u32 gpu_id,
 
 	if (!slot || slot->dpy_id == 0U ||
 	    (!slot->vrr_pending && !slot->power_off_pending))
-		return;
+		return true;
 	for (j = 0; j < NV_RS_KMS_MAX_RETAINED_VRR; j++) {
 		if (nv_rs_retained_vrr_cleanups[j].active &&
 		    nv_rs_retained_vrr_cleanups[j].gpu_id == gpu_id &&
@@ -1658,10 +1658,11 @@ static void kms_vrr_retain_slot_locked(u32 gpu_id,
 			dst->gpu_id = gpu_id;
 			dst->entry = *slot;
 		}
-	} else {
-		pr_warn_ratelimited("nvidia_rs_modeset: retained VRR cleanup table full (gpu=%u dpy=0x%x)\n",
-				    gpu_id, slot->dpy_id);
+		return true;
 	}
+	pr_warn_ratelimited("nvidia_rs_modeset: retained VRR cleanup table full (gpu=%u dpy=0x%x); deferring retention\n",
+			    gpu_id, slot->dpy_id);
+	return false;
 }
 
 static void kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu)
@@ -1712,34 +1713,65 @@ static void kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu)
 		if (!target)
 			break;
 
-		st = kms_rm_free_status(h_client, 0, h_client);
+		st = (h_client == 0U) ? 0U : kms_rm_free_status(h_client, 0, h_client);
 		if (st == 0U || st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */) {
 			unsigned long flags;
+			u32 remaining = 0U;
+			bool free_target = false;
+
+			/* Release DMA buffers while target->retiring == true so a
+			 * deferred VRR slot retry never double-frees them. */
+			if (target->core_pb.os_handle) {
+				nv_rs_modeset_dma_free(&target->core_pb);
+				memset(&target->core_pb, 0, sizeof(target->core_pb));
+			}
+			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+				if (target->crc_notifier_buf[i].os_handle) {
+					nv_rs_modeset_dma_free(&target->crc_notifier_buf[i]);
+					memset(&target->crc_notifier_buf[i], 0,
+					       sizeof(target->crc_notifier_buf[i]));
+				}
+				if (target->win_pb[i].os_handle) {
+					nv_rs_modeset_dma_free(&target->win_pb[i]);
+					memset(&target->win_pb[i], 0,
+					       sizeof(target->win_pb[i]));
+				}
+			}
 
 			mutex_lock(&nv_rs_kms_lock);
-			spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
-			list_del_init(&target->retiring_link);
-			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
-			list_del_init(&target->link);
+			target->h_client = 0U;
 			kms_dp_retain_masks_locked(target->gpu_id,
 						   target->unquiesced_sink_mask,
 						   target->unquiesced_fec_mask,
 						   target->unquiesced_fec_ready_mask,
 						   target->unquiesced_power_off_mask);
+			target->unquiesced_sink_mask = 0U;
+			target->unquiesced_fec_mask = 0U;
+			target->unquiesced_fec_ready_mask = 0U;
+			target->unquiesced_power_off_mask = 0U;
 			for (i = 0; i < (int)target->unquiesced_vrr_count &&
-				    i < NV_RS_KMS_MAX_CONNECTORS; i++)
-				kms_vrr_retain_slot_locked(target->gpu_id,
-							   &target->unquiesced_vrr[i]);
-			mutex_unlock(&nv_rs_kms_lock);
-			if (target->core_pb.os_handle)
-				nv_rs_modeset_dma_free(&target->core_pb);
-			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-				if (target->crc_notifier_buf[i].os_handle)
-					nv_rs_modeset_dma_free(&target->crc_notifier_buf[i]);
-				if (target->win_pb[i].os_handle)
-					nv_rs_modeset_dma_free(&target->win_pb[i]);
+				    i < NV_RS_KMS_MAX_CONNECTORS; i++) {
+				if (!kms_vrr_retain_slot_locked(target->gpu_id,
+								&target->unquiesced_vrr[i])) {
+					if ((u32)i != remaining)
+						target->unquiesced_vrr[remaining] =
+							target->unquiesced_vrr[i];
+					remaining++;
+				}
 			}
-			kfree(target);
+			target->unquiesced_vrr_count = remaining;
+			spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+			list_del_init(&target->retiring_link);
+			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
+			if (remaining == 0U) {
+				list_del_init(&target->link);
+				free_target = true;
+			} else {
+				target->retiring = false;
+			}
+			mutex_unlock(&nv_rs_kms_lock);
+			if (free_target)
+				kfree(target);
 		} else {
 			unsigned long flags;
 
@@ -2431,6 +2463,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				bool head_vrr = hs->hw_vrr_enabled || hs->hw_vrr_dirty;
 				bool head_quiesced = nvdisp_freed ||
 						     (!hs->hw_active &&
+						      !hs->hw_vrr_dirty &&
 						      (!hs->hw_detach_pending || core_idle));
 
 				if (hs->hw_dpy_id == 0U ||
@@ -2493,43 +2526,53 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		kms_dp_retain_pending_cleanups(dev, root_freed ? 0U : unquiesced_mask);
 		kms_vrr_retain_pending_cleanups(dev, root_freed ? 0U : unquiesced_vrr_mask);
 		kms_retire_retained_sessions(dev->gpu_id, true);
-		if (root_freed) {
-			if (dev->core_pb.os_handle)
-				nv_rs_modeset_dma_free(&dev->core_pb);
-			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-				dev->heads[i].crc_notifier_ready = false;
-				dev->heads[i].crc_notifier_ctxdma = 0;
-				if (dev->heads[i].crc_notifier_buf.os_handle)
-					nv_rs_modeset_dma_free(&dev->heads[i].crc_notifier_buf);
-				if (dev->heads[i].lut_buf.os_handle)
-					nv_rs_modeset_dma_free(&dev->heads[i].lut_buf);
-				if (dev->heads[i].lut_vram_token != 0ULL) {
-					nv_rs_modeset_vram_free(dev->gpu_id,
-								dev->heads[i].lut_vram_token);
-					dev->heads[i].lut_vram_token = 0ULL;
-				}
-				dev->heads[i].lut_rm_retained = false;
-				kvfree(dev->heads[i].lut_shadow);
-				dev->heads[i].lut_shadow = NULL;
-				if (dev->win_pb[i].os_handle)
-					nv_rs_modeset_dma_free(&dev->win_pb[i]);
-			}
-		} else {
-			bool has_unconfirmed = (unquiesced_mask != 0U) ||
-					       (dev->core_pb.os_handle != NULL);
+		{
+			bool has_unconfirmed = false;
 
-			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-				dev->heads[i].crc_notifier_ready = false;
-				dev->heads[i].crc_notifier_ctxdma = 0;
-				if (dev->heads[i].crc_notifier_buf.os_handle ||
-				    dev->win_pb[i].os_handle)
-					has_unconfirmed = true;
-				if (dev->heads[i].lut_buf.os_handle ||
-				    dev->heads[i].lut_vram_token != 0ULL ||
-				    dev->heads[i].lut_rm_retained)
-					has_retained_backing = true;
-				kvfree(dev->heads[i].lut_shadow);
-				dev->heads[i].lut_shadow = NULL;
+			if (root_freed) {
+				if (dev->core_pb.os_handle) {
+					nv_rs_modeset_dma_free(&dev->core_pb);
+					memset(&dev->core_pb, 0, sizeof(dev->core_pb));
+				}
+				for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+					dev->heads[i].crc_notifier_ready = false;
+					dev->heads[i].crc_notifier_ctxdma = 0;
+					if (dev->heads[i].crc_notifier_buf.os_handle) {
+						nv_rs_modeset_dma_free(&dev->heads[i].crc_notifier_buf);
+						memset(&dev->heads[i].crc_notifier_buf, 0,
+						       sizeof(dev->heads[i].crc_notifier_buf));
+					}
+					if (dev->heads[i].lut_buf.os_handle)
+						nv_rs_modeset_dma_free(&dev->heads[i].lut_buf);
+					if (dev->heads[i].lut_vram_token != 0ULL) {
+						nv_rs_modeset_vram_free(dev->gpu_id,
+									dev->heads[i].lut_vram_token);
+						dev->heads[i].lut_vram_token = 0ULL;
+					}
+					dev->heads[i].lut_rm_retained = false;
+					kvfree(dev->heads[i].lut_shadow);
+					dev->heads[i].lut_shadow = NULL;
+					if (dev->win_pb[i].os_handle) {
+						nv_rs_modeset_dma_free(&dev->win_pb[i]);
+						memset(&dev->win_pb[i], 0, sizeof(dev->win_pb[i]));
+					}
+				}
+			} else {
+				has_unconfirmed = (unquiesced_mask != 0U) ||
+						  (dev->core_pb.os_handle != NULL);
+				for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+					dev->heads[i].crc_notifier_ready = false;
+					dev->heads[i].crc_notifier_ctxdma = 0;
+					if (dev->heads[i].crc_notifier_buf.os_handle ||
+					    dev->win_pb[i].os_handle)
+						has_unconfirmed = true;
+					if (dev->heads[i].lut_buf.os_handle ||
+					    dev->heads[i].lut_vram_token != 0ULL ||
+					    dev->heads[i].lut_rm_retained)
+						has_retained_backing = true;
+					kvfree(dev->heads[i].lut_shadow);
+					dev->heads[i].lut_shadow = NULL;
+				}
 			}
 			for (i = 0; i < NV_RS_KMS_MAX_CONNECTORS; i++) {
 				const struct nv_rs_kms_vrr_cleanup *slot =
@@ -2545,22 +2588,23 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				struct nv_rs_kms_retained_session *ret = dev->session_retention;
 
 				dev->session_retention = NULL;
-				pr_warn("nvidia_rs_modeset: root RM FREE failed for client 0x%x; retaining channel DMA and unquiesced DSC/VRR state (dsc=0x%x vrr=0x%x)\n",
-					h_client, unquiesced_mask, unquiesced_vrr_mask);
+				if (!root_freed)
+					pr_warn("nvidia_rs_modeset: root RM FREE failed for client 0x%x; retaining channel DMA and unquiesced DSC/VRR state (dsc=0x%x vrr=0x%x)\n",
+						h_client, unquiesced_mask, unquiesced_vrr_mask);
 				if (ret) {
 					INIT_LIST_HEAD(&ret->link);
 					INIT_LIST_HEAD(&ret->retiring_link);
 					ret->seq = (u64)atomic64_inc_return(&nv_rs_retire_seq_gen);
 					ret->gpu_id = dev->gpu_id;
-					ret->h_client = h_client;
+					ret->h_client = root_freed ? 0U : h_client;
 					ret->unquiesced_sink_mask =
-						dev->dsc_teardown_sink_mask & unquiesced_mask;
+						root_freed ? 0U : (dev->dsc_teardown_sink_mask & unquiesced_mask);
 					ret->unquiesced_fec_mask =
-						dev->dsc_teardown_fec_mask & unquiesced_mask;
+						root_freed ? 0U : (dev->dsc_teardown_fec_mask & unquiesced_mask);
 					ret->unquiesced_fec_ready_mask =
-						dev->dsc_teardown_fec_ready_mask & unquiesced_mask;
+						root_freed ? 0U : (dev->dsc_teardown_fec_ready_mask & unquiesced_mask);
 					ret->unquiesced_power_off_mask =
-						dev->dsc_pending_power_off_mask & unquiesced_mask;
+						root_freed ? 0U : (dev->dsc_pending_power_off_mask & unquiesced_mask);
 					ret->unquiesced_vrr_count = 0U;
 					for (i = 0; i < NV_RS_KMS_MAX_CONNECTORS; i++) {
 						struct nv_rs_kms_vrr_cleanup *slot =
@@ -6140,8 +6184,8 @@ static void kms_vrr_retain_pending_cleanups(struct nv_rs_kms_device *dev,
 			continue;
 		if ((slot->dpy_id & exclude_mask) != 0U)
 			continue;
-		kms_vrr_retain_slot_locked(dev->gpu_id, slot);
-		memset(slot, 0, sizeof(*slot));
+		if (kms_vrr_retain_slot_locked(dev->gpu_id, slot))
+			memset(slot, 0, sizeof(*slot));
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 }

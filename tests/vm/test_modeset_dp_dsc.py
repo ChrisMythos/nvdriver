@@ -2530,7 +2530,7 @@ static void kms_release_lut_vidmem_entry(struct nv_rs_kms_device *d, struct nv_r
 static bool kms_vrr_record_pending_cleanup(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h) {{ (void)d; (void)id; (void)p; (void)m; (void)po; (void)h; return true; }}
 static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *d, u32 id, u32 h) {{ (void)d; (void)id; (void)h; return true; }}
 static void kms_vrr_drain_all_pending_cleanups(struct nv_rs_kms_device *d, u32 s, bool a) {{ (void)d; (void)s; (void)a; }}
-static void kms_vrr_retain_slot_locked(u32 g, const struct nv_rs_kms_vrr_cleanup *s) {{ (void)g; (void)s; }}
+static bool kms_vrr_retain_slot_locked(u32 g, const struct nv_rs_kms_vrr_cleanup *s) {{ (void)g; (void)s; return true; }}
 static void kms_vrr_retain_pending_cleanups(struct nv_rs_kms_device *d, u32 m) {{ (void)d; (void)m; }}
 static void kms_retire_retained_luts(void) {{}}
 static u64 nv_rs_retire_seq_gen = 0ULL;
@@ -3274,7 +3274,7 @@ static void kms_vrr_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {
 static bool kms_vrr_record_pending_cleanup(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h) {{ (void)d; (void)id; (void)p; (void)m; (void)po; (void)h; return true; }}
 static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *d, u32 id, u32 h) {{ (void)d; (void)id; (void)h; return true; }}
 static void kms_vrr_drain_all_pending_cleanups(struct nv_rs_kms_device *d, u32 s, bool a) {{ (void)d; (void)s; (void)a; }}
-static void kms_vrr_retain_slot_locked(u32 g, const struct nv_rs_kms_vrr_cleanup *s) {{ (void)g; (void)s; }}
+static bool kms_vrr_retain_slot_locked(u32 g, const struct nv_rs_kms_vrr_cleanup *s) {{ (void)g; (void)s; return true; }}
 static void kms_vrr_retain_pending_cleanups(struct nv_rs_kms_device *d, u32 m) {{ (void)d; (void)m; }}
 static void kms_retire_retained_luts(void) {{}}
 static wq_t nv_rs_kms_close_wq = {{ PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER }};
