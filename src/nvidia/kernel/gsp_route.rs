@@ -828,7 +828,8 @@ fn add(m: Mirror) -> bool {
 
 #[inline]
 fn rm_free_confirmed(r: Result<u32, i32>) -> bool {
-    matches!(r, Ok(0 | objs::ST_OBJECT_NOT_FOUND))
+    const ST_INVALID_CLIENT: u32 = nv_rs_core::rmapi::status::INVALID_CLIENT.0;
+    matches!(r, Ok(0 | objs::ST_OBJECT_NOT_FOUND | ST_INVALID_CLIENT))
 }
 
 /// Records a new GSP-RM object; with the table full it is freed in GSP-RM again and the escape fails.
@@ -8503,12 +8504,6 @@ fn has_modeset_mem(client: u32, h_mem: u32) -> bool {
             .iter()
             .any(|m| m.used && m.client == client && m.h_mem == h_mem)
     }
-}
-
-fn rm_free_confirmed(r: Result<u32, i32>) -> bool {
-    const ST_OBJECT_NOT_FOUND: u32 = nv_rs_core::rmapi::status::OBJECT_NOT_FOUND.0;
-    const ST_INVALID_CLIENT: u32 = nv_rs_core::rmapi::status::INVALID_CLIENT.0;
-    matches!(r, Ok(0) | Ok(ST_OBJECT_NOT_FOUND) | Ok(ST_INVALID_CLIENT))
 }
 
 /// Frees a mirrored kernel-modeset RM client (`object == client`) BEFORE host `Node::execute_full`

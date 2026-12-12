@@ -1035,7 +1035,7 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 ctrl_cmd,
 	return cmd.status;
 }
 
-static u32 kms_rm_free_status(u32 h_root, u32 h_parent, u32 h_old)
+static u32 kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 {
 	struct nv_rm_op_free_cmd cmd;
 
@@ -1049,9 +1049,9 @@ static u32 kms_rm_free_status(u32 h_root, u32 h_parent, u32 h_old)
 	return cmd.status;
 }
 
-static u32 kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
+static u32 kms_rm_free_status(u32 h_root, u32 h_parent, u32 h_old)
 {
-	return kms_rm_free_status(h_root, h_parent, h_old);
+	return kms_rm_free(h_root, h_parent, h_old);
 }
 
 /* NV_OK (0), NV_ERR_OBJECT_NOT_FOUND (0x57), and NV_ERR_INVALID_CLIENT (0x23)

@@ -1407,6 +1407,7 @@ static int kms_export_memory_fd(struct nv_rs_kms_device *d, struct nv_rs_kms_mem
 static int kms_export_dmabuf_sgt_fd(struct nv_rs_kms_device *d, const struct sg_table *s, u64 sz, u32 f, void (*fn)(void *), void *p, struct module *o) {{ (void)d; (void)s; (void)sz; (void)f; (void)fn; (void)p; (void)o; return 0; }}
 static int kms_free_memory(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m) {{ (void)d; (void)m; return 0; }}
 static int kms_commit_head(struct nv_rs_kms_device *d, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)c; return 0; }}
+static int kms_validate_mode(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c, const struct nv_rs_kms_mode_timings *m, u32 f) {{ (void)d; (void)a; (void)b; (void)c; (void)m; (void)f; return 0; }}
 static int kms_enable_vblank(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return 0; }}
 static void kms_disable_vblank(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; }}
 static int kms_get_crc32(struct nv_rs_kms_device *d, u32 h, u32 *a, u32 *b, u32 *c) {{ (void)d; (void)h; (void)a; (void)b; (void)c; return 0; }}
@@ -1583,6 +1584,11 @@ static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {{ re
 static inline struct nv_rs_drm_crtc *to_nv_crtc(struct drm_crtc *c) {{ return container_of(c, struct nv_rs_drm_crtc, base); }}
 static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb) {{ return container_of(fb, struct nv_rs_drm_fb, base); }}
 static inline struct drm_crtc_state *drm_atomic_get_new_crtc_state(nv_rs_drm_atomic_state_t *s, struct drm_crtc *c) {{ (void)s; (void)c; return mock_new_crtc_state; }}
+static inline struct drm_plane_state *drm_atomic_get_new_plane_state(nv_rs_drm_atomic_state_t *s, struct drm_plane *p) {{ (void)s; return p ? p->state : NULL; }}
+static inline struct drm_plane_state *drm_atomic_get_old_plane_state(nv_rs_drm_atomic_state_t *s, struct drm_plane *p) {{ (void)s; return p ? p->state : NULL; }}
+static inline struct drm_connector_state *drm_atomic_get_new_connector_state(nv_rs_drm_atomic_state_t *s, struct drm_connector *c) {{ (void)s; return c ? c->state : NULL; }}
+static inline bool nv_rs_drm_pclk_exceeds_31bit_limit(const struct nv_rs_drm_device *d, int clk) {{ (void)d; (void)clk; return false; }}
+static inline void nv_rs_drm_mode_to_kms_timings(const struct drm_display_mode *m, struct nv_rs_kms_mode_timings *t) {{ (void)m; memset(t, 0, sizeof(*t)); }}
 static inline u64 sg_dma_address(struct scatterlist *s) {{ return s->dma; }}
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0UL; }} while (0)
 #define spin_unlock_irqrestore(l, f) do {{ (void)(l); (void)(f); }} while (0)
@@ -1616,6 +1622,7 @@ static int mock_wait_head_latched(void *dev, u32 head) {{
 }}
 static struct {{
     int (*commit_head)(void *, const struct nv_rs_kms_head_commit *);
+    int (*validate_mode)(void *, u32, u32, u32, const struct nv_rs_kms_mode_timings *, u32);
     int (*quiesce_device)(void *);
     int (*wait_head_latched)(void *, u32);
 }} nv_kms = {{
