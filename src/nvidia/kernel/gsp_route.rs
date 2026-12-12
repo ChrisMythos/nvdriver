@@ -10170,7 +10170,7 @@ mod tests {
                     let mut user = [0u8; 0x170];
                     let retry_st = objs::channel_alloc(
                         g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, 0, 0, 0, 0, false,
-                        0, 0, 0,
+                        0, 0, 0, 0,
                     );
                     let chan_records = g.objs.test_count_chan(client, handle);
                     (rec_res, retry_st, chan_records)
@@ -10291,6 +10291,7 @@ mod tests {
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
                 is_notifier: false,
+                resource_locks: [0; 3],
             })
             .unwrap();
         classes.context_dma_object_id(client, handle).unwrap()

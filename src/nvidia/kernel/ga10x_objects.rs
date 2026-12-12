@@ -3183,7 +3183,7 @@ mod tests {
                 let mut user = [0u8; 0x170];
                 let st = channel_alloc(
                     g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, 0, 0, 0, 0, false, 0,
-                    0,
+                    0, 0, 0,
                 );
                 let count = g
                     .objs
