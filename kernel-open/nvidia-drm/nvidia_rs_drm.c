@@ -2820,8 +2820,7 @@ static void nv_rs_release_prime_fb(struct nv_rs_drm_device *nv_dev,
 			mutex_unlock(&nv_dev->retained_prime_lock);
 			mutex_unlock(&nv_dev->retained_prime_drain_lock);
 			nv_rs_put_drained_primes(&to_put);
-			if (READ_ONCE(nv_dev->shutdown_done))
-				nv_rs_drm_schedule_retained_retry(nv_dev, made_progress);
+			nv_rs_drm_schedule_retained_retry(nv_dev, made_progress);
 			pr_warn_ratelimited("nvidia_rs_drm: PRIME RM_FREE deferred (%d); retaining GEM backing until released\n",
 					    rc);
 			return;
@@ -3137,6 +3136,12 @@ static int nv_rs_plane_validate_scanout_backing(struct nv_rs_drm_device *nv_dev,
 		/* NVDISP_WIN_SET_PLANAR_STRG0 encodes (pitch >> 6) & 0x1fffU. */
 		if (fb->pitches[0] == 0U || (fb->pitches[0] & 63U) != 0U ||
 		    (fb->pitches[0] >> 6) > 0x1fffU)
+			return -EINVAL;
+		/* Window scanout programs full fb dimensions and fb->offsets[0]
+		 * (no source-rectangle cropping yet); reject cropped primary states. */
+		if (new_state->src_x != 0U || new_state->src_y != 0U ||
+		    (u64)new_state->src_w != ((u64)fb->width << 16) ||
+		    (u64)new_state->src_h != ((u64)fb->height << 16))
 			return -EINVAL;
 		if (nv_dev->caps.window_channel_class < 0xc97eU) {
 			if (!kms_mem || kms_mem->rm_ctxdma_handle == 0U)
@@ -3819,14 +3824,22 @@ static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *state)
 	struct drm_device *dev = state->dev;
 	struct nv_rs_drm_device *nv_dev = dev ? to_nv_drm_dev(dev) : NULL;
 	LIST_HEAD(to_put);
+	bool need_retry = false;
+	bool made_progress;
 	u32 i;
 
 	drm_atomic_helper_commit_tail(state);
 	if (!nv_dev)
 		return;
-	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++)
-		(void)nv_rs_crtc_try_retire_latched(nv_dev, &nv_dev->crtcs[i], &to_put);
+	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+		if (nv_rs_crtc_try_retire_latched(nv_dev, &nv_dev->crtcs[i],
+						  &to_put) != 0)
+			need_retry = true;
+	}
+	made_progress = !list_empty(&to_put);
 	nv_rs_put_retiring_fbs(&to_put);
+	if (need_retry)
+		nv_rs_drm_schedule_retained_retry(nv_dev, made_progress);
 }
 
 static const struct drm_mode_config_helper_funcs nv_rs_mode_config_helper_funcs = {
@@ -4187,6 +4200,7 @@ static int nv_rs_drm_open(struct drm_device *dev, struct drm_file *file_priv)
 }
 
 static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *nv_dev);
+static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev);
 
 static void nv_rs_retained_retry_work_fn(struct work_struct *work)
 {
@@ -4194,7 +4208,10 @@ static void nv_rs_retained_retry_work_fn(struct work_struct *work)
 		container_of(work, struct nv_rs_drm_device, retained_retry_work.work);
 	struct drm_device *dev = nv_dev->dev;
 
-	nv_rs_drm_teardown_retained(nv_dev);
+	if (READ_ONCE(nv_dev->shutdown_done))
+		nv_rs_drm_teardown_retained(nv_dev);
+	else
+		nv_rs_drm_retry_active_retained(nv_dev);
 	/* Release the worker's DRM + module references last so nv_rs_drm_release()
 	 * can never self-deadlock on cancel_delayed_work_sync(). */
 	if (dev)
@@ -4208,9 +4225,8 @@ static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *nv_dev,
 	struct drm_device *dev = nv_dev ? nv_dev->dev : NULL;
 	u32 delay_ms;
 
-	if (!dev || !READ_ONCE(nv_dev->shutdown_done) ||
-	    READ_ONCE(nv_dev->releasing) || READ_ONCE(nv_rs_drm_exiting) ||
-	    !nv_rs_fence_wq)
+	if (!dev || READ_ONCE(nv_dev->releasing) ||
+	    READ_ONCE(nv_rs_drm_exiting) || !nv_rs_fence_wq)
 		return;
 
 	mutex_lock(&nv_dev->teardown_retained_lock);
@@ -4341,6 +4357,54 @@ static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *nv_dev)
 
 	for (i = 0; i < old_fb_count; i++)
 		drm_framebuffer_put(old_fbs[i]);
+	nv_rs_put_retiring_fbs(&retired_to_put);
+	nv_rs_put_drained_primes(&to_put);
+
+	if (still_retained)
+		nv_rs_drm_schedule_retained_retry(nv_dev, made_progress);
+}
+
+/* Active-device bounded-backoff retry: re-checks pending framebuffer latch
+ * retirement and drains retained PRIME RM_FREE entries without ever disabling
+ * an active head or invoking emergency quiesce_device(). */
+static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
+{
+	LIST_HEAD(retired_to_put);
+	LIST_HEAD(to_put);
+	bool still_retained = false;
+	bool made_progress = false;
+	u32 i;
+
+	if (!nv_dev)
+		return;
+	mutex_lock(&nv_dev->teardown_retained_lock);
+	if (READ_ONCE(nv_dev->shutdown_done)) {
+		mutex_unlock(&nv_dev->teardown_retained_lock);
+		nv_rs_drm_teardown_retained(nv_dev);
+		return;
+	}
+	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+
+		if (nv_rs_crtc_has_retiring_fbs(nv_crtc))
+			(void)nv_rs_crtc_try_retire_latched(nv_dev, nv_crtc,
+							    &retired_to_put);
+		if (nv_rs_crtc_has_retiring_fbs(nv_crtc))
+			still_retained = true;
+	}
+	mutex_lock(&nv_dev->retained_prime_drain_lock);
+	(void)nv_rs_drain_retained_primes_locked(nv_dev, &to_put);
+	mutex_lock(&nv_dev->retained_prime_lock);
+	if (!list_empty(&nv_dev->retained_prime_list))
+		still_retained = true;
+	mutex_unlock(&nv_dev->retained_prime_lock);
+	mutex_unlock(&nv_dev->retained_prime_drain_lock);
+	if (!still_retained)
+		nv_dev->retained_retry_backoff_ms = 0U;
+	if (!list_empty(&retired_to_put) || !list_empty(&to_put))
+		made_progress = true;
+	mutex_unlock(&nv_dev->teardown_retained_lock);
+
 	nv_rs_put_retiring_fbs(&retired_to_put);
 	nv_rs_put_drained_primes(&to_put);
 
@@ -4620,7 +4684,9 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		drm_dev_unplug(nv_dev->dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(nv_dev->dev);
+		mutex_lock(&nv_dev->teardown_retained_lock);
 		WRITE_ONCE(nv_dev->shutdown_done, true);
+		mutex_unlock(&nv_dev->teardown_retained_lock);
 		nv_rs_drm_teardown_retained(nv_dev);
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
 		 * runs in nv_rs_drm_release() once the last DRM reference is dropped. */

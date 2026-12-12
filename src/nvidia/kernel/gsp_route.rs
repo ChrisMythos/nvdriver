@@ -7135,80 +7135,112 @@ fn disp_instmem_unbind_client(g: &mut Ga10xGpu, client: u32) {
     }
 }
 
-/// Synchronizes host-side ContextDma bind inputs (`node.classes` and `MODESET_CTXS`) with an
-/// updated hardware descriptor `[base, end]` whenever `[base, end]` lies within the backing
-/// memory object's physical range.
-#[inline(never)]
-fn sync_ctxdma_bind_inputs(
-    node: &mut Node,
+/// Validates that `[base, base + lim]` fits within `[mem_base, mem_base + mem_size)` and
+/// returns the backing-relative `(offset, limit)` pair used by ContextDma binds.
+fn validate_ctxdma_range(mem_base: u64, mem_size: u64, base: u64, lim: u64) -> Option<(u64, u64)> {
+    let new_off = base.checked_sub(mem_base)?;
+    if new_off >= mem_size {
+        return None;
+    }
+    let remaining = mem_size - new_off;
+    if lim < remaining && (lim != 0 || remaining == 1) {
+        Some((new_off, lim))
+    } else {
+        None
+    }
+}
+
+/// Resolves the backing `(phys_base, size)` and current exact software `(offset, limit)`
+/// for a `node.classes` ContextDma entry, if one exists for `(client, h_ctxdma)`.
+fn resolve_node_ctxdma(
+    node: &Node,
     gpu_id: u32,
     client: u32,
     h_ctxdma: u32,
-    base: u64,
-    end: u64,
-) {
-    if end < base {
-        return;
+) -> Option<Option<(u64, u64, u64, u64)>> {
+    let entry = node.classes.find(client, h_ctxdma)?;
+    if entry.kind != nv_rs_core::rmapi::gpu::Kind::ContextDma {
+        return None;
     }
-    let new_lim = end - base;
-    if let Some(entry) = node.classes.find(client, h_ctxdma) {
-        if entry.kind == nv_rs_core::rmapi::gpu::Kind::ContextDma {
-            let mem_range = node
-                .classes
-                .memory
-                .find(client, entry.instance)
-                .and_then(|mem| match mem.backing {
-                    nv_rs_core::rmapi::memory::Backing::Video {
-                        offset,
-                        bytes,
-                        scatter_id: 0,
-                        ..
-                    } => Some((offset, bytes)),
-                    nv_rs_core::rmapi::memory::Backing::System {
-                        pages,
-                        contiguous: true,
-                        ..
-                    } if mem.size != 0 => {
-                        sysmem_contiguous_dma(gpu_id, pages, true, 0, mem.size)
-                            .ok()
-                            .map(|phys| (phys, mem.size))
-                    }
-                    _ => None,
-                });
-            if let Some((mem_base, mem_size)) = mem_range {
-                if base >= mem_base {
-                    let new_off = base - mem_base;
-                    if new_off < mem_size {
-                        let remaining = mem_size - new_off;
-                        if new_lim < remaining && (new_lim != 0 || remaining == 1) {
-                            let _ = node
-                                .classes
-                                .update_ctxdma_range(client, h_ctxdma, new_off, new_lim);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let range = node
+        .classes
+        .memory
+        .find(client, entry.instance)
+        .and_then(|mem| match mem.backing {
+            nv_rs_core::rmapi::memory::Backing::Video {
+                offset,
+                bytes,
+                scatter_id: 0,
+                ..
+            } => Some((offset, bytes)),
+            nv_rs_core::rmapi::memory::Backing::System {
+                pages,
+                contiguous: true,
+                ..
+            } if mem.size != 0 => sysmem_contiguous_dma(gpu_id, pages, true, 0, mem.size)
+                .ok()
+                .map(|phys| (phys, mem.size)),
+            _ => None,
+        })
+        .map(|(mem_base, mem_size)| {
+            let sw_off = entry.ctxdma_offset;
+            let sw_lim = if entry.ctxdma_limit != 0 {
+                entry.ctxdma_limit
+            } else {
+                mem_size.saturating_sub(sw_off).saturating_sub(1)
+            };
+            (mem_base, mem_size, sw_off, sw_lim)
+        });
+    Some(range)
+}
+
+/// Resolves the backing `(phys_base, size)` and current exact software `(offset, limit)`
+/// for a `MODESET_CTXS` entry, if one exists for `(client, h_ctxdma)`.
+fn resolve_modeset_ctxdma(client: u32, h_ctxdma: u32) -> Option<Option<(u64, u64, u64, u64)>> {
     unsafe {
         let mems = &*core::ptr::addr_of!(MODESET_MEMS);
-        let ctxs = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);
-        for c in ctxs.iter_mut() {
-            if c.used && c.client == client && c.h_ctxdma == h_ctxdma {
-                if let Some(m) = mems
-                    .iter()
-                    .find(|m| m.used && m.client == client && m.h_mem == c.h_mem)
-                {
-                    if base >= m.phys_addr {
-                        let new_off = base - m.phys_addr;
-                        if new_off < m.size {
-                            let remaining = m.size - new_off;
-                            if new_lim < remaining && (new_lim != 0 || remaining == 1) {
-                                c.offset = new_off;
-                                c.limit = new_lim;
-                            }
-                        }
-                    }
+        let ctxs = &*core::ptr::addr_of!(MODESET_CTXS);
+        let c = ctxs
+            .iter()
+            .find(|c| c.used && c.client == client && c.h_ctxdma == h_ctxdma)?;
+        let range = mems
+            .iter()
+            .find(|m| m.used && m.client == client && m.h_mem == c.h_mem)
+            .map(|m| {
+                let sw_off = c.offset;
+                let sw_lim = if c.limit != 0 {
+                    c.limit
+                } else {
+                    m.size.saturating_sub(sw_off).saturating_sub(1)
+                };
+                (m.phys_addr, m.size, sw_off, sw_lim)
+            });
+        Some(range)
+    }
+}
+
+/// Synchronizes validated host-side ContextDma bind inputs (`node.classes` and `MODESET_CTXS`)
+/// with an updated hardware descriptor.
+#[inline(never)]
+fn sync_ctxdma_bind_inputs(
+    node: &mut Node,
+    client: u32,
+    h_ctxdma: u32,
+    node_range: Option<(u64, u64)>,
+    modeset_range: Option<(u64, u64)>,
+) {
+    if let Some((new_off, new_lim)) = node_range {
+        let _ = node
+            .classes
+            .update_ctxdma_range(client, h_ctxdma, new_off, new_lim);
+    }
+    if let Some((new_off, new_lim)) = modeset_range {
+        unsafe {
+            let ctxs = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);
+            for c in ctxs.iter_mut() {
+                if c.used && c.client == client && c.h_ctxdma == h_ctxdma {
+                    c.offset = new_off;
+                    c.limit = new_lim;
                 }
             }
         }
@@ -7241,27 +7273,57 @@ fn disp_instmem_update(
         return 0;
     };
     let flags = rd(params, 0x20);
+    if flags & 3 == 0 {
+        // Neither base nor limit is being replaced: keep both the hardware
+        // descriptor and exact software range untouched.
+        return 0;
+    }
+    let node_info = resolve_node_ctxdma(node, gpu_id, client, h_ctxdma);
+    let ms_info = resolve_modeset_ctxdma(client, h_ctxdma);
     let desc_pa = g.disp_instmem_pa + (u64::from(idx) << 5);
     let old_base =
         (u64::from(g.mem.rd32(desc_pa + 4)) << 8) | (u64::from(g.mem.rd32(desc_pa + 8)) << 40);
     let old_end =
         (u64::from(g.mem.rd32(desc_pa + 12)) << 8) | (u64::from(g.mem.rd32(desc_pa + 16)) << 40);
-    let mut base = old_base;
-    let mut end = old_end;
-    if flags & 1 != 0 {
-        base = u64::from(rd(params, 0)) | (u64::from(rd(params, 4)) << 32);
-        if flags & 2 == 0 {
-            let rel_lim = old_end.saturating_sub(old_base);
-            end = base.saturating_add(rel_lim);
+    // Preserve exact software base/limit from host tracking when a flag bit is
+    // clear rather than deriving them from the 256B-truncated descriptor words.
+    let (cur_base, cur_lim) = match (node_info.flatten(), ms_info.flatten()) {
+        (Some((mb, _, off, lim)), _) | (None, Some((mb, _, off, lim))) => {
+            (mb.saturating_add(off), lim)
         }
-    }
-    if flags & 2 != 0 {
-        let lim = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
-        end = base.saturating_add(lim);
-    }
-    if end < base {
+        (None, None) => (old_base, old_end.saturating_sub(old_base)),
+    };
+    let base = if flags & 1 != 0 {
+        u64::from(rd(params, 0)) | (u64::from(rd(params, 4)) << 32)
+    } else {
+        cur_base
+    };
+    let new_lim = if flags & 2 != 0 {
+        u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32)
+    } else {
+        cur_lim
+    };
+    let Some(end) = base.checked_add(new_lim) else {
         return ST_INVALID_ARGUMENT;
-    }
+    };
+    // Reject ranges outside the backing BEFORE mutating hardware or cached state
+    // so subsequent binds never observe a descriptor/host-range mismatch.
+    let node_update = match node_info {
+        Some(Some((mb, ms, _, _))) => match validate_ctxdma_range(mb, ms, base, new_lim) {
+            Some(r) => Some(r),
+            None => return ST_INVALID_ARGUMENT,
+        },
+        Some(None) => return ST_INVALID_ARGUMENT,
+        None => None,
+    };
+    let ms_update = match ms_info {
+        Some(Some((mb, ms, _, _))) => match validate_ctxdma_range(mb, ms, base, new_lim) {
+            Some(r) => Some(r),
+            None => return ST_INVALID_ARGUMENT,
+        },
+        Some(None) => return ST_INVALID_ARGUMENT,
+        None => None,
+    };
     let w1 = (base >> 8) as u32;
     let w2 = (base >> 40) as u32;
     let w3 = (end >> 8) as u32;
@@ -7276,7 +7338,7 @@ fn disp_instmem_update(
             b.desc[4] = w4;
         }
     }
-    sync_ctxdma_bind_inputs(node, gpu_id, client, h_ctxdma, base, end);
+    sync_ctxdma_bind_inputs(node, client, h_ctxdma, node_update, ms_update);
     0
 }
 

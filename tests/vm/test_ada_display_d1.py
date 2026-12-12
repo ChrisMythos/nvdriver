@@ -143,9 +143,6 @@ static inline void list_del_init(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev;
     INIT_LIST_HEAD(e);
 }
-static inline void list_move_tail(struct list_head *e, struct list_head *h) {
-    list_del_init(e); list_add_tail(e, h);
-}
 static inline void list_splice_init(struct list_head *list, struct list_head *head) {
     if (!list_empty(list)) {
         struct list_head *first = list->next, *last = list->prev, *at = head->next;
@@ -179,7 +176,6 @@ static inline void kfree(void *p) { free(p); }
 static inline void kvfree(void *p) { free(p); }
 static inline void iounmap(void *p) { (void)p; }
 static inline void vunmap(void *p) { (void)p; }
-static inline void __free_page(struct page *p) { (void)p; }
 
 struct nv_rs_kms_gpu_caps { u32 window_channel_class; };
 struct nv_rs_kms_memory {
@@ -213,14 +209,19 @@ struct nv_rs_kms_device {
     struct list_head deferred_free_list;
     int deferred_free_work;
     u32 deferred_free_backoff_ms;
+    bool deferred_free_armed;
+    unsigned long deferred_free_deadline;
     bool deferred_free_closing;
     u32 fb_slot_next;
     u64 fb_slot_bits[1024];
 };
 static int nv_rs_kms_wq_val = 1;
 static void *nv_rs_kms_wq = &nv_rs_kms_wq_val;
+static unsigned long jiffies = 1000UL;
+#define time_before(a, b) ((long)((a) - (b)) < 0)
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 static inline unsigned long msecs_to_jiffies(u32 m) { return (unsigned long)m; }
+static inline bool delayed_work_pending(int *w) { (void)w; return false; }
 static inline bool queue_delayed_work(void *wq, int *w, unsigned long d) {
     (void)wq; (void)w; (void)d; return true;
 }
@@ -597,7 +598,7 @@ int run_tests(void) {
         # Round-2 R2-7 & R2-9 (Rust gsp_route.rs): fail-closed client free + disp_instmem_update sync
         gsp_route = (ROOT / "src/nvidia/kernel/gsp_route.rs").read_text(encoding="utf-8")
         self.assertIn("fn pre_free_modeset_client(", gsp_route)
-        self.assertIn("sync_ctxdma_bind_inputs(node, gpu_id, client, h_ctxdma, base, end);", gsp_route)
+        self.assertIn("sync_ctxdma_bind_inputs(node, client, h_ctxdma, node_update, ms_update);", gsp_route)
         self.assertIn("b.desc[1] = w1;", gsp_route)
         # Round-3 R3-1..R3-5 invariants:
         # R3-1 + R4-2: hw_teardown_unconfirmed checked BEFORE !hw_channels_ready no-op,
@@ -1886,9 +1887,6 @@ static inline void list_add_tail(struct list_head *n, struct list_head *h) {{
 static inline void list_del_init(struct list_head *e) {{
     e->prev->next = e->next; e->next->prev = e->prev; INIT_LIST_HEAD(e);
 }}
-static inline void list_move_tail(struct list_head *e, struct list_head *h) {{
-    list_del_init(e); list_add_tail(e, h);
-}}
 static inline void list_splice_init(struct list_head *list, struct list_head *head) {{
     if (!list_empty(list)) {{
         struct list_head *first = list->next, *last = list->prev, *at = head->next;
@@ -1932,7 +1930,6 @@ static inline void *kzalloc(size_t sz, int g) {{
 static inline void kfree(void *p) {{ free(p); }}
 static inline void kvfree(void *p) {{ free(p); }}
 static inline void vunmap(void *p) {{ (void)p; }}
-static inline void __free_page(struct page *p) {{ (void)p; }}
 static inline void module_put(struct module *m) {{ (void)m; }}
 
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; u64 dma_addr; u64 size; void *os_handle; }};
@@ -1979,6 +1976,8 @@ struct nv_rs_kms_device {{
     struct list_head deferred_free_list;
     int deferred_free_work;
     u32 deferred_free_backoff_ms;
+    bool deferred_free_armed;
+    unsigned long deferred_free_deadline;
     bool deferred_free_closing;
     u32 fb_slot_next;
     u64 fb_slot_bits[1024];
@@ -1988,8 +1987,11 @@ static void *nv_rs_kms_wq = &nv_rs_kms_wq_val;
 static int defer_queue_calls = 0;
 static bool defer_work_pending = false;
 static unsigned long last_defer_delay = 0;
+static unsigned long jiffies = 1000UL;
+#define time_before(a, b) ((long)((a) - (b)) < 0)
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 static inline unsigned long msecs_to_jiffies(u32 m) {{ return (unsigned long)m; }}
+static inline bool delayed_work_pending(int *w) {{ (void)w; return defer_work_pending; }}
 static inline bool queue_delayed_work(void *wq, int *w, unsigned long d) {{
     (void)wq; (void)w;
     if (defer_work_pending)
@@ -2238,16 +2240,18 @@ static inline void kfree(void *p) {{ free(p); }}
 static inline void kvfree(void *p) {{ free(p); }}
 static inline void vunmap(void *p) {{ (void)p; }}
 static inline void iounmap(void *p) {{ (void)p; }}
-static inline void __free_page(void *p) {{ (void)p; }}
 static inline void nv_rs_modeset_vram_free(u32 g, u64 t) {{ (void)g; (void)t; }}
 static int nv_rs_kms_lock;
 static inline void mutex_lock(int *m) {{ (void)m; }}
 static inline void mutex_unlock(int *m) {{ (void)m; }}
+static unsigned long jiffies = 1000UL;
+#define time_before(a, b) ((long)((a) - (b)) < 0)
 static inline unsigned long msecs_to_jiffies(u32 m) {{ return (unsigned long)m; }}
 static int nv_rs_kms_wq_val = 1;
 static void *nv_rs_kms_wq = &nv_rs_kms_wq_val;
 static bool defer_pending = false;
 static int defer_calls = 0;
+static inline bool delayed_work_pending(int *w) {{ (void)w; return defer_pending; }}
 static inline bool queue_delayed_work(void *wq, int *w, unsigned long d) {{
     (void)wq; (void)w; (void)d;
     if (defer_pending) return false;
@@ -2319,6 +2323,8 @@ struct nv_rs_kms_device {{
     struct list_head mem_list, deferred_free_list;
     int deferred_free_work;
     u32 deferred_free_backoff_ms;
+    bool deferred_free_armed;
+    unsigned long deferred_free_deadline;
     bool deferred_free_closing;
     u64 fb_slot_bits[1024];
 }};

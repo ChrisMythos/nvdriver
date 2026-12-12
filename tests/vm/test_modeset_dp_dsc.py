@@ -1825,6 +1825,7 @@ struct nv_rs_kms_device {
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
     u32 dsc_pending_power_off_mask;
+    u32 unquiesced_dpy_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 };
@@ -2401,7 +2402,9 @@ static inline void list_splice_tail(struct list_head *list, struct list_head *he
          &pos->member != (head); \\
          pos = n, n = container_of(n->member.next, __typeof__(*n), member))
 
-struct nv_rs_kms_mem_entry {{ struct list_head link; }};
+struct nv_rs_kms_mem_entry {{ struct list_head link; int mem; }};
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+static void kms_retire_retained_devices(u32 gpu_id, bool filter_gpu) {{ (void)gpu_id; (void)filter_gpu; }}
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
@@ -2425,6 +2428,7 @@ struct nv_rs_kms_head_state {{
     int hw_vblank_seq;
     u32 flip_seq;
     bool hw_active;
+    bool hw_disable_pending;
     bool hw_detach_pending;
     bool hw_disable_cleanup_pending;
     u32  hw_pending_cleanup_dpy_mask;
@@ -2437,6 +2441,8 @@ struct nv_rs_kms_head_state {{
 struct nv_rs_kms_device {{
     struct list_head link;
     struct list_head closing_link;
+    u64 retire_seq;
+    bool retiring;
     u32 refcount;
     u32 gpu_id;
     u32 h_client;
@@ -2460,6 +2466,7 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
     u32 dsc_pending_power_off_mask;
+    u32 unquiesced_dpy_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_retained_session *session_retention;
     int hotplug_irq_slot;
@@ -2842,6 +2849,7 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
     u32 dsc_pending_power_off_mask;
+    u32 unquiesced_dpy_mask;
     u64 dsc_teardown_gen;
     pthread_mutex_t conn_probe_lock;
 }};
@@ -3158,7 +3166,9 @@ static bool mock_teardown_return = true;
     pthread_mutex_unlock(&(wq)->m); \\
 }} while (0)
 
-struct nv_rs_kms_mem_entry {{ struct list_head link; }};
+struct nv_rs_kms_mem_entry {{ struct list_head link; int mem; }};
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+static void kms_retire_retained_devices(u32 gpu_id, bool filter_gpu) {{ (void)gpu_id; (void)filter_gpu; }}
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
@@ -3190,13 +3200,15 @@ struct nv_rs_kms_head_state {{
     mutex_t vblank_deliver_lock;
     int vblank_work;
     struct list_head vblank_waiters;
-    bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
+    bool hw_active, hw_disable_pending, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
 }};
 struct nv_rs_kms_device {{
     struct list_head link;
     struct list_head closing_link;
+    u64 retire_seq;
+    bool retiring;
     u32 refcount, gpu_id, h_client, num_heads;
     bool rm_open, hw_channels_ready;
     bool pci_removed, hw_retired, hw_quiescing, hw_teardown_unconfirmed;
@@ -3213,7 +3225,7 @@ struct nv_rs_kms_device {{
     u32 core_put;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
-    u32 dsc_disconnected_mask, dsc_pending_power_off_mask;
+    u32 dsc_disconnected_mask, dsc_pending_power_off_mask, unquiesced_dpy_mask;
     u64 dsc_teardown_gen;
     mutex_t conn_probe_lock;
     struct nv_rs_kms_retained_session *session_retention;
