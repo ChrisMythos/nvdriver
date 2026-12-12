@@ -1124,11 +1124,9 @@ static inline long PTR_ERR(const void *ptr) { return (long)(intptr_t)ptr; }
 struct work_struct { void (*fn)(struct work_struct *); };
 struct delayed_work { struct work_struct work; bool scheduled; };
 #define INIT_DELAYED_WORK(dw, f) do { (dw)->work.fn = (f); (dw)->scheduled = false; } while (0)
-static int poll_scheduled_count = 0;
 static unsigned long poll_last_delay = 999;
 static inline bool schedule_delayed_work(struct delayed_work *dw, unsigned long d) {
     dw->scheduled = true;
-    poll_scheduled_count++;
     poll_last_delay = d;
     return true;
 }
@@ -1191,7 +1189,6 @@ static u32 mock_setval_rc = 0;
 static int mock_unreg_calls = 0;
 static int mock_setval_calls = 0;
 static struct nv_rs_kms_rm_kcb_ex saved_rm_kcb;
-static u64 saved_rm_wait_val = 0;
 static bool saved_rm_kcb_armed = false;
 static struct nv_rs_kms_semsurf *g_race_ss = NULL;
 static int g_race_mode = 0; /* 1: signal before 0x00da0003 check -> 0x7b; 2: signal after -> st=0; 3: immediate rm_cb; 4: lower slot & register newer waiter after SET_VALUE */
@@ -1250,7 +1247,6 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *params, u32 sz) {
         assert(kcb_copy.func == kms_semsurf_rm_waiter_cb);
         if (gpu_sem_slots[p[0]] >= p[1]) return 0x7bU; /* NV_ERR_ALREADY_SIGNALLED */
         saved_rm_kcb = kcb_copy;
-        saved_rm_wait_val = p[1];
         saved_rm_kcb_armed = true;
         if (g_race_mode == 2 && g_race_ss) {
             /* Concurrent kms_semsurf_signal runs AFTER RM inserts waiter,
@@ -1926,9 +1922,8 @@ struct nv_rs_kms_memory {
 };
 struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; };
 /* #1272 dynamic BAR1 hooks referenced by the extracted code. */
-static int mock_bar1_unmap_calls = 0;
 static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { (void)m; }
-static void nv_rs_modeset_bar1_unmap(u32 g, u64 c) { (void)g; (void)c; mock_bar1_unmap_calls++; }
+static void nv_rs_modeset_bar1_unmap(u32 g, u64 c) { (void)g; (void)c; }
 static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *e) { (void)e; }
 struct nv_rs_kms_retained_luts {
     struct list_head link; u32 gpu_id; u32 h_client;
@@ -1967,15 +1962,13 @@ static u64 mock_vram_token_val = 0ULL;
 static u64 mock_failed_alloc_retained_tok = 0ULL;
 static u32 mock_rm_free_rc = 0U;
 static int mock_dma_alloc_calls = 0;
-static int mock_free_mem_calls = 0;
 static int mock_vram_free_calls = 0;
-static int mock_iounmap_calls = 0;
 static int mock_bar1_reads = 0;
 
 static void memcpy_toio(void *dst, const void *src, size_t n) { memcpy(dst, src, n); }
 static u32 readl(const void *p) { (void)p; mock_bar1_reads++; return 0; }
 static void *ioremap_wc(u64 phys, size_t sz) { (void)phys; (void)sz; return mock_ioremap_ok ? mock_vram_bar1 : NULL; }
-static void iounmap(void *p) { (void)p; mock_iounmap_calls++; }
+static void iounmap(void *p) { (void)p; }
 static struct nv_rs_kms_memory *kms_alloc_memory_internal(struct nv_rs_kms_device *d, u64 sz, u8 bl, u8 cmp, u32 fl, bool static_bar1_only, u64 *out_retained) {
     (void)bl; (void)cmp; (void)fl;
     /* LUT ioremaps have no BAR1 revoker: never accept a dynamic BAR1 window. */
@@ -1995,7 +1988,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory_internal(struct nv_rs_kms_devic
     return &e->mem;
 }
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {
-    (void)d; free(e); mock_free_mem_calls++;
+    (void)d; free(e);
 }
 static void nv_rs_modeset_vram_free(u32 id, u64 tok) { (void)id; (void)tok; mock_vram_free_calls++; }
 static int nv_rs_modeset_dma_alloc(u32 id, u64 sz, struct nv_rs_modeset_dma_buf *b) {
@@ -3225,6 +3218,7 @@ int main(void) {
                 extract_function(source, "static struct nv_rs_kms_vrr_cleanup *\nkms_vrr_alloc_cleanup_slot("),
                 extract_function(source, "static bool kms_vrr_record_pending_cleanup("),
                 extract_function(source, "static bool kms_vrr_record_pending_power_off("),
+                extract_function(source, "static void kms_vrr_retain_slot_locked("),
                 extract_function(source, "static void kms_vrr_retain_pending_cleanups("),
                 extract_function(source, "static void kms_vrr_adopt_retained_cleanups_locked("),
                 extract_function(source, "static void kms_release_lut_vidmem_entry("),
@@ -3250,7 +3244,7 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int atomic_t;
-typedef int64_t atomic64_t;
+typedef _Atomic int64_t atomic64_t;
 #define __iomem
 #define __force
 #define NV_RS_KMS_MAX_HEADS 2
@@ -3380,6 +3374,8 @@ struct nv_rs_kms_retained_session {
     u32 unquiesced_fec_mask;
     u32 unquiesced_fec_ready_mask;
     u32 unquiesced_power_off_mask;
+    u32 unquiesced_vrr_count;
+    struct nv_rs_kms_vrr_cleanup unquiesced_vrr[NV_RS_KMS_MAX_CONNECTORS];
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
@@ -3421,7 +3417,6 @@ static pthread_mutex_t nv_rs_kms_closing_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t close_wq_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t close_wq_cv = PTHREAD_COND_INITIALIZER;
 static int nv_rs_kms_close_wq = 0;
-static int close_wq_wakeups = 0;
 static LIST_HEAD(nv_rs_kms_devices);
 static LIST_HEAD(nv_rs_kms_closing_devices);
 static LIST_HEAD(nv_rs_retained_session_list);
@@ -3492,13 +3487,12 @@ static void *kzalloc(size_t sz, int fl) {
 static void wake_up_all(int *wq) {
     (void)wq;
     pthread_mutex_lock(&close_wq_mtx);
-    close_wq_wakeups++;
     pthread_cond_broadcast(&close_wq_cv);
     pthread_mutex_unlock(&close_wq_mtx);
 }
 static bool kms_gpu_close_in_progress(u32 gpu_id);
 static void kms_vrr_adopt_retained_cleanups_locked(struct nv_rs_kms_device *dev);
-static void kms_vrr_retain_pending_cleanups(struct nv_rs_kms_device *dev);
+static void kms_vrr_retain_pending_cleanups(struct nv_rs_kms_device *dev, u32 exclude_mask);
 static void kms_init_head_luts(struct nv_rs_kms_device *dev) { (void)dev; }
 static void kms_init_rm_display_session(struct nv_rs_kms_device *dev) { (void)dev; }
 static void kms_vblank_work_fn(void) {}
