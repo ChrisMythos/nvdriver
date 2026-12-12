@@ -2821,7 +2821,6 @@ static void nv_rs_release_prime_fb(struct nv_rs_drm_device *nv_dev,
 			mutex_unlock(&nv_dev->retained_prime_lock);
 			mutex_unlock(&nv_dev->retained_prime_drain_lock);
 			nv_rs_put_drained_primes(&to_put);
-			WRITE_ONCE(nv_dev->active_retry_attempts, 0U);
 			nv_rs_drm_schedule_retained_retry(nv_dev, made_progress);
 			pr_warn_ratelimited("nvidia_rs_drm: PRIME RM_FREE deferred (%d); retaining GEM backing until released\n",
 					    rc);
@@ -3840,10 +3839,8 @@ static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *state)
 	}
 	made_progress = !list_empty(&to_put);
 	nv_rs_put_retiring_fbs(&to_put);
-	if (need_retry) {
-		WRITE_ONCE(nv_dev->active_retry_attempts, 0U);
+	if (need_retry)
 		nv_rs_drm_schedule_retained_retry(nv_dev, made_progress);
-	}
 }
 
 static const struct drm_mode_config_helper_funcs nv_rs_mode_config_helper_funcs = {
@@ -4223,8 +4220,9 @@ static void nv_rs_retained_retry_work_fn(struct work_struct *work)
 	module_put(THIS_MODULE);
 }
 
-static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *nv_dev,
-					      bool made_progress)
+static void nv_rs_drm_schedule_retained_retry_impl(struct nv_rs_drm_device *nv_dev,
+						   bool made_progress,
+						   bool reset_active_budget)
 {
 	struct drm_device *dev = nv_dev ? nv_dev->dev : NULL;
 	u32 delay_ms;
@@ -4234,6 +4232,8 @@ static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *nv_dev,
 		return;
 
 	mutex_lock(&nv_dev->teardown_retained_lock);
+	if (reset_active_budget)
+		nv_dev->active_retry_attempts = 0U;
 	if (nv_dev->retained_retry_backoff_ms == 0U) {
 		nv_dev->retained_retry_backoff_ms = 50U;
 	} else if (!delayed_work_pending(&nv_dev->retained_retry_work)) {
@@ -4256,6 +4256,12 @@ static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *nv_dev,
 		drm_dev_put(dev);
 		module_put(THIS_MODULE);
 	}
+}
+
+static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *nv_dev,
+					      bool made_progress)
+{
+	nv_rs_drm_schedule_retained_retry_impl(nv_dev, made_progress, true);
 }
 
 static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *nv_dev)
@@ -4412,13 +4418,12 @@ static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
 		made_progress = true;
 	if (!still_retained) {
 		nv_dev->retained_retry_backoff_ms = 0U;
-		WRITE_ONCE(nv_dev->active_retry_attempts, 0U);
+		nv_dev->active_retry_attempts = 0U;
 	} else if (made_progress) {
-		WRITE_ONCE(nv_dev->active_retry_attempts, 0U);
+		nv_dev->active_retry_attempts = 0U;
 		schedule_next = true;
-	} else if (READ_ONCE(nv_dev->active_retry_attempts) < NV_RS_DRM_MAX_ACTIVE_RETRIES) {
-		WRITE_ONCE(nv_dev->active_retry_attempts,
-			   READ_ONCE(nv_dev->active_retry_attempts) + 1U);
+	} else if (nv_dev->active_retry_attempts < NV_RS_DRM_MAX_ACTIVE_RETRIES) {
+		nv_dev->active_retry_attempts++;
 		schedule_next = true;
 	} else {
 		nv_dev->retained_retry_backoff_ms = 0U;
@@ -4429,7 +4434,7 @@ static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
 	nv_rs_put_drained_primes(&to_put);
 
 	if (schedule_next)
-		nv_rs_drm_schedule_retained_retry(nv_dev, made_progress);
+		nv_rs_drm_schedule_retained_retry_impl(nv_dev, made_progress, false);
 }
 
 static void nv_rs_drm_postclose(struct drm_device *dev, struct drm_file *file_priv)
