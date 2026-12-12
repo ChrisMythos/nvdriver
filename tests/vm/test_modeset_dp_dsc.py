@@ -1783,6 +1783,7 @@ struct nv_rs_modeset_dma_buf { void *cpu_va; };
 struct nv_rs_kms_head_state {
     bool hw_active;
     bool hw_detach_pending;
+    bool hw_scanout_armed;
     bool hw_win_blanked;
     bool hw_disable_cleanup_pending;
     u32  hw_pending_cleanup_dpy_mask;
@@ -2435,6 +2436,7 @@ struct nv_rs_kms_head_state {{
     int vblank_work;
     bool hw_active;
     bool hw_detach_pending;
+    bool hw_scanout_armed;
     bool hw_win_blanked;
     bool hw_disable_cleanup_pending;
     u32  hw_pending_cleanup_dpy_mask;
@@ -3656,7 +3658,7 @@ struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_o
 struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 struct nv_rs_kms_head_state {{
-    bool hw_active, hw_detach_pending, hw_win_blanked, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
+    bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings hw_mode;
@@ -4063,6 +4065,40 @@ int main(void) {{
     assert(kms_hw_commit_head(&dev, &c) == 0);
     assert(pwr_off_log_n == 0U && dev.dsc_pending_power_off_mask == 0U);
     dev.dsc_disconnected_mask = 0U;
+    /* 10. Major PRRT_kwDOV-kH5s7DTSYN: Failed replacement modeset (e.g. uncompressed RGB8->RGB10
+     * with link training failure) clears hw_active so next enable forces modeset, but preserves
+     * hw_scanout_armed so subsequent disable/quiesce still blanks Window + detaches SOR; failed
+     * first enable keeps hw_scanout_armed == false. */
+    memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+    dev.dsc_teardown_sink_mask = 0U;
+    dev.dsc_teardown_fec_mask = 0U;
+    dev.dsc_teardown_fec_ready_mask = 0U;
+    dev.dsc_disconnected_mask = 0U;
+    dev.dsc_pending_power_off_mask = 0U;
+    mock_power_off_rc = 0;
+    mock_teardown_ok = true;
+    mock_link_train_ok = false;
+    mock_link_train_dsc = false;
+    c.head = 0U; c.enable = 1U; c.dpy_id = 0x2000U; c.fb_format = 8U; c.mode.pixel_clock_khz = 148500U;
+    assert(kms_hw_commit_head(&dev, &c) == -EIO);
+    assert(!dev.heads[0].hw_active && !dev.heads[0].hw_scanout_armed);
+    assert(!kms_head_needs_quiesce(&dev.heads[0]));
+
+    mock_link_train_ok = true;
+    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(dev.heads[0].hw_active && dev.heads[0].hw_scanout_armed);
+    /* Uncompressed RGB8 -> RGB10 replacement fails link training: hw_active cleared, hw_scanout_armed kept! */
+    mock_link_train_ok = false;
+    c.fb_format = 10U;
+    assert(kms_hw_commit_head(&dev, &c) == -EIO);
+    assert(!dev.heads[0].hw_active && dev.heads[0].hw_scanout_armed);
+    assert(kms_head_needs_quiesce(&dev.heads[0]));
+    /* Subsequent disable detaches and clears hw_scanout_armed cleanly. */
+    ko_before = detach_kickoff_calls;
+    c.enable = 0U;
+    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(detach_kickoff_calls > ko_before);
+    assert(!dev.heads[0].hw_active && !dev.heads[0].hw_scanout_armed);
     return 0;
 }}
 """
@@ -4640,6 +4676,7 @@ struct nv_rs_kms_memory {{ bool is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 struct nv_rs_kms_head_state {{
     bool hw_active;
+    bool hw_scanout_armed;
     bool hw_win_blanked;
     bool crc_notifier_ready;
     u32 hw_sor;
@@ -4817,8 +4854,10 @@ int main(void) {{
     dev.caps.core_channel_class = 0xc97dU;
     dev.caps.window_channel_class = 0xc97eU;
     dev.heads[0].hw_active = true;
+    dev.heads[0].hw_scanout_armed = true;
     op_n = 0U;
     assert(kms_hw_detach_head_core(&dev, 0U));
+    assert(!dev.heads[0].hw_scanout_armed);
     saw_win_iso = false;
     for (i = 0; i < op_n; i++) {{
         if (ops[i].kind == OP_WIN_ARMED &&
@@ -4826,6 +4865,41 @@ int main(void) {{
             saw_win_iso = true;
     }}
     assert(saw_win_iso);
+
+    /* Case 6: Failed replacement modeset (hw_active=false, hw_scanout_armed=true) STILL runs
+     * Window blank + ARMED==0 and SOR detach before Core detach, then clears hw_scanout_armed. */
+    dev.caps.core_channel_class = 0xc57dU;
+    dev.caps.window_channel_class = 0xc57eU;
+    dev.heads[0].hw_active = false;
+    dev.heads[0].hw_scanout_armed = true;
+    dev.heads[0].hw_win_blanked = false;
+    dev.heads[0].hw_sor = 2U;
+    dev.heads[0].hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
+    dev.heads[1].hw_active = false;
+    dev.heads[1].hw_scanout_armed = false;
+    op_n = 0U;
+    assert(kms_hw_detach_head_core(&dev, 0U));
+    assert(!dev.heads[0].hw_scanout_armed);
+    saw_win_iso = false;
+    saw_sor_clear = false;
+    for (i = 0; i < op_n; i++) {{
+        if (ops[i].kind == OP_WIN_ARMED &&
+            ops[i].off == NVDISP_WIN_ARMED_BAR0_BASE + NVDISP_WIN_SET_CTX_DMA_ISO0)
+            saw_win_iso = true;
+        if (ops[i].kind == OP_CORE_PUSH &&
+            ops[i].off == NVDISP_CORE_SOR_SET_CTRL_BASE + 2U * 0x20U &&
+            ops[i].val == 0U)
+            saw_sor_clear = true;
+    }}
+    assert(saw_win_iso && saw_sor_clear);
+
+    /* Case 7: Failed first enable (hw_active=false, hw_scanout_armed=false) skips Window blank and SOR detach. */
+    op_n = 0U;
+    assert(kms_hw_detach_head_core(&dev, 0U));
+    for (i = 0; i < op_n; i++) {{
+        assert(ops[i].kind != OP_WIN_PUSH && ops[i].kind != OP_WIN_KICK && ops[i].kind != OP_WIN_ARMED);
+        assert(!(ops[i].kind == OP_CORE_PUSH && ops[i].off == NVDISP_CORE_SOR_SET_CTRL_BASE + 2U * 0x20U));
+    }}
     return 0;
 }}
 """

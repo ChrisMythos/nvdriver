@@ -769,6 +769,7 @@ struct nv_rs_kms_head_state {
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
+	bool hw_scanout_armed;           /* Prior active Window/SOR scanout still armed on HW */
 	bool hw_win_blanked;             /* Window ISO0 blanked & ARMED==0 before Core detach */
 	bool hw_disable_cleanup_pending; /* Core detach confirmed; retry DSC teardown + DPMS off only */
 	u32  hw_pending_cleanup_dpy_mask;/* Attempted displays needing DSC teardown retry */
@@ -4466,7 +4467,8 @@ static void kms_hw_push_dsc_core(struct nv_rs_kms_device *dev, u32 hbase,
 
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)
 {
-	return hs->hw_dsc_enabled || hs->hw_detach_pending;
+	return hs->hw_dsc_enabled || hs->hw_detach_pending ||
+	       (!hs->hw_active && hs->hw_scanout_armed);
 }
 
 /* Sequential non-interlocked Window NULL flip matching BlankHeadEvo
@@ -4535,7 +4537,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	void __iomem *win_ctrl;
 	struct nv_rs_kms_head_state *hs;
 	struct nv_rs_kms_head_commit empty_commit;
-	bool detached;
+	bool has_scanout, detached;
 
 	if (!dev || head >= NV_RS_KMS_MAX_HEADS || !dev->hw_channels_ready ||
 	    !dev->disp_bar0 || !dev->core_pb.cpu_va)
@@ -4546,10 +4548,11 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	core_ctrl = dev->disp_bar0;
 	win_ctrl = dev->disp_bar0 + 0x10000U + win * NV_UDISP_CHANNEL_STRIDE;
 	hs = &dev->heads[head];
+	has_scanout = hs->hw_active || hs->hw_scanout_armed;
 
 	/* Step 1 (BlankHeadEvo): blank Window[head] (ISO0=0, NON_TEARING) and confirm
 	 * ARMED ISO0==0 BEFORE Core detaches the head (prevents C57D/C67D/C77D STATE_ERROR). */
-	if (hs->hw_active && !hs->hw_win_blanked &&
+	if (has_scanout && !hs->hw_win_blanked &&
 	    dev->win_ready[head] && dev->win_pb[head].cpu_va != NULL) {
 		if (!kms_hw_blank_window_sync(dev, head, win_ctrl))
 			return false;
@@ -4573,11 +4576,12 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	prev_proto = hs->hw_sor_proto;
 	max_sors = dev->caps.max_sors ? dev->caps.max_sors : 4U;
 	for (h2 = 0; h2 < NV_RS_KMS_MAX_HEADS; h2++) {
-		if (h2 != head && dev->heads[h2].hw_active &&
+		if (h2 != head &&
+		    (dev->heads[h2].hw_active || dev->heads[h2].hw_scanout_armed) &&
 		    dev->heads[h2].hw_sor == prev_sor)
 			remaining_sor_mask |= (1U << h2);
 	}
-	if (hs->hw_active && prev_sor < max_sors) {
+	if (has_scanout && prev_sor < max_sors) {
 		u32 sor_val = remaining_sor_mask ?
 			      (((prev_proto & 0xfU) << 8) | remaining_sor_mask) : 0U;
 
@@ -4601,6 +4605,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 		return false;
 	}
 	hs->hw_win_blanked = false;
+	hs->hw_scanout_armed = false;
 	return true;
 }
 
@@ -5018,8 +5023,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		bool prev_dsc = hs->hw_dsc_enabled;
 		bool was_cleanup_only = hs->hw_disable_cleanup_pending;
 
-		if (!hs->hw_active && !hs->hw_detach_pending && prev_dpy == 0U &&
-		    hs->hw_pending_cleanup_dpy_mask != 0U) {
+		if (!hs->hw_active && !hs->hw_scanout_armed && !hs->hw_detach_pending &&
+		    prev_dpy == 0U && hs->hw_pending_cleanup_dpy_mask != 0U) {
 			/* Failed first enable never started active scanout: retry pending DSC
 			 * cleanup directly without detaching Core or treating it as active. */
 			if (!kms_dp_drain_head_pending_mask(dev, hs, 0U))
@@ -5089,6 +5094,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			}
 			hs->hw_active = false;
 			hs->hw_detach_pending = false;
+			hs->hw_scanout_armed = false;
 			hs->hw_win_blanked = false;
 			hs->hw_disable_cleanup_pending = false;
 			hs->hw_dpy_id = 0;
@@ -5372,6 +5378,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 		hs->hw_active = true;
 		hs->hw_detach_pending = false;
+		hs->hw_scanout_armed = true;
 		hs->hw_win_blanked = false;
 		hs->hw_disable_cleanup_pending = false;
 		hs->hw_dpy_id = commit->dpy_id;
@@ -5476,6 +5483,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_UPDATE, commit->tearing ? 0x1U : 0x0U);
 		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+		hs->hw_scanout_armed = true;
 		hs->hw_win_blanked = false;
 	}
 
