@@ -446,8 +446,9 @@ HDR10 `tonemap_cuda -> h264_nvenc`, active `COPY2` `0xc5b5` CE scrubber with `0`
 and Head 1 (`1080p@120Hz`, `1440p@100Hz`), `64x64`/`256x256` HW cursor, dynamic VRR toggle, `CTM`/`GAMMA`/`DEGAMMA`,
 isolated `Xorg :2`, bit-exact Vulkan 1.4.312 3D + `vkcube` X11 WSI, and OpenGL 4.6.0 / EGL 1.5 GBM 3D + PRIME exports
 with `0` Xids. Caveats: Stock reference used `550.163.01` vs `580.178.04` on `nvidia_rs`; `cuCtxCreate` reuse
-(`77.35` vs `62.89 ms`) and fresh 1 GiB CE scrub (`24.52 ms` vs `0.162 ms` stock; reuse pool `89.5 µs`) remain slower
-than stock.
+(`77.35` vs `62.89 ms`) and kernel launch enqueue/stream (`2.09`/`1.966` vs `1.95`/`1.89 µs`) trail stock; fresh
+1 GiB `COPY2` CE scrub is `24.52 ms` (no separate fresh-allocation stock number recorded; clean reuse-pool 1 GiB
+allocation is `89.5 µs` vs `162 µs` stock).
 
 ---
 

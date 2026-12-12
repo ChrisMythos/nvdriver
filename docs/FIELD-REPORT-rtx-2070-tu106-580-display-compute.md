@@ -6,7 +6,7 @@ Status: **observed on physical silicon, 2026-12-12.** This is field evidence mea
 - **Standalone Turing Display (`C570`/`C57D`/`C57E`) & 3D Graphics:** Standalone `nvidia_rs_modeset.ko` + `nvidia_rs_drm.ko` (`modeset=1 fbdev=0`) driving a physical DisplayPort monitor (`DP-4`, LG `27GL850`, 256-byte EDID v1.3, 40 modes) across both Head 0 (`1920x1080@120Hz`, `2560x1440@100Hz`) and Head 1 (`1920x1080@120Hz`) with exact vblank cadence, `64x64`/`256x256` HW cursor sweeps, dynamic VRR toggle (`0 -> 1 -> 0`), `CTM`/`GAMMA_LUT`/`DEGAMMA_LUT` color management, isolated `Xorg :2` (`modesetting` DDX), bit-exact Vulkan 1.4.312 3D renderpass + X11 WSI (`vkcube` 60 FIFO + 120 IMMEDIATE frames), and bit-exact OpenGL 4.6.0 / EGL 1.5 GBM 3D renderpass + PRIME `dma-buf` exports.
 - **Open / Caveats:**
   - Stock reference numbers on this card were collected against the host's installed Stock **`550.163.01`** driver (whereas `nvidia_rs` ran with **`580.178.04`** GSP-RM and userspace).
-  - Four of 25 paired metrics trailed Stock `550.163.01` by `> 2%`: `cuCtxCreate` reuse (`77.35` vs `62.89 ms`, `81.3%`), kernel launch enqueue/stream (`2.09`/`1.966` vs `1.95`/`1.89 µs`, `93.3%`/`96.1%`), and Jellyfin 150-frame 4K HDR10 mean (`0.75 s` [`0.72–0.78 s`] vs `0.73 s`, `97.3%`). Fresh-allocation `1 GiB` `COPY2` CE scrub took `24.52 ms` (104× faster than early-`master` `2,550 ms` BAR0 zeroing, vs `0.162 ms` stock), while clean reuse-pool `1 GiB` allocation took `89.5 µs` (`1.81×` faster than stock `162 µs`).
+  - Four of 25 paired metrics trailed Stock `550.163.01` by `> 2%`: `cuCtxCreate` reuse (`77.35` vs `62.89 ms`, `81.3%`), kernel launch enqueue/stream (`2.09`/`1.966` vs `1.95`/`1.89 µs`, `93.3%`/`96.1%`), and Jellyfin 150-frame 4K HDR10 mean (`0.75 s` [`0.72–0.78 s`] vs `0.73 s`, `97.3%`). Fresh-allocation `1 GiB` `COPY2` CE scrub took `24.52 ms` (104× faster than early-`master` `2,550 ms` BAR0 zeroing; no separate fresh-allocation stock measurement was recorded), while clean reuse-pool `1 GiB` allocation took `89.5 µs` (`1.81×` faster than the `162 µs` stock reuse-pool result).
   - Tight back-to-back `SETCRTC DISABLE` transitions logged 6 transient ratelimited `head 0 disable commit failed (-16)` retries while waiting for a pending flip latch before cleanly disabling with `0` subsequent flip errors.
 
 ### Reproducibility & PR Stack Scope
@@ -80,7 +80,7 @@ Note: `v3` (`b5f61368`, compute-only with `580.178.04` userspace) is included to
 
 | Workload / Metric | Observed on `fc485e85` | Notes |
 |---|---|---|
-| `cuMemAlloc 1 GiB` (fresh `COPY2` CE scrub) | `24.52 ms` (vs `28.05 ms` `v3`, `0.162 ms` stock) | 104× faster than early-`master` `2,550 ms` BAR0 zeroing |
+| `cuMemAlloc 1 GiB` (fresh `COPY2` CE scrub) | `24.52 ms` (vs `28.05 ms` `v3`; no fresh-allocation stock ref) | 104× faster than early-`master` `2,550 ms` BAR0 zeroing |
 | `VMM Case B2` 2M-Chunk TLB Walk | `21,138.41 Mpages/s` (`0.047 ns/p`) | `3.4×` faster than `v3` (`6,217 Mpages/s`) via `#1309` |
 | `VMM Case C` 128-Island Scatter Create | `26.5 µs` (`414.66 GB/s`) | `190×` faster than `v3` (`5,022.9 µs`) via `#1309` |
 | `VMM Case E` HostReg Pin / Unpin (64 MiB) | `5,044.1 µs` / `704.1 µs` | `2.5×` / `4.2×` faster than `v3` (`12,631.2` / `2,991.3 µs`) |

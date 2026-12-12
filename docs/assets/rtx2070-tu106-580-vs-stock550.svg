@@ -203,5 +203,5 @@
   <rect x="860" y="899.5" width="114" height="17" rx="4" fill="#451a03" stroke="#f59e0b" stroke-width="0.8" />
   <text class="pill-txt" x="917.0" y="911.5" text-anchor="middle" fill="#fcd34d">97.33%</text>
   <text class="raw-txt" x="986" y="911.5" text-anchor="start">0.75 vs 0.73 s (↓)</text>
-  <text class="meta" x="32" y="938">Note: Excludes cached-vs-JIT cuModuleLoadData and fresh 1 GiB CE scrub (24.52 ms vs 0.162 ms stock; reuse pool 89.5 us shown above). See field report for full tables and PR stack.</text>
+  <text class="meta" x="32" y="938">Note: Excludes cached-vs-JIT cuModuleLoadData and fresh 1 GiB CE scrub (24.52 ms, no fresh stock ref; reuse pool 89.5 vs 162 us shown above). See field report for full tables and PR stack.</text>
 </svg>
