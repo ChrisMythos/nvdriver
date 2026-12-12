@@ -156,6 +156,14 @@ impl Ga10xMem {
         self.info.pma.total(self.access_map, reserved)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_set_pool(&mut self, floor: u64, pages: usize, map: *mut u64) {
+        self.int_floor = floor;
+        self.int_top = floor + (pages as u64) * 0x1000;
+        self.int_pages = pages;
+        self.map = map;
+    }
+
     #[inline(never)]
     pub fn init(
         &mut self,
