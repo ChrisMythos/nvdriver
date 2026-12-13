@@ -7265,14 +7265,81 @@ fn validate_ctxdma_range(mem_base: u64, mem_size: u64, base: u64, lim: u64) -> O
     }
 }
 
-/// Resolves the backing `(phys_base, size)` and current exact software `(offset, limit)`
+/// Backing geometry resolved for a `node.classes` ContextDma entry.
+enum NodeCtxdmaBacking {
+    /// Whole allocation is physically contiguous (`Backing::Video` or contiguous `Backing::System`).
+    Contiguous { mem_base: u64, mem_size: u64 },
+    /// Multi-page `Backing::System` whose pages are not globally contiguous; validate
+    /// actual per-page physical DMA contiguity of the requested subrange.
+    SysmemDiscontiguous {
+        pages: u64,
+        mem_size: u64,
+        sw_off: u64,
+        cur_base: u64,
+    },
+}
+
+/// Validates an updated `[base, base + new_lim]` range against `backing`, verifying
+/// physical DMA contiguity (matching `disp_instmem_bind` / `sysmem_contiguous_dma`).
+fn validate_node_ctxdma_update(
+    gpu_id: u32,
+    backing: &NodeCtxdmaBacking,
+    base: u64,
+    new_lim: u64,
+) -> Option<(u64, u64)> {
+    match *backing {
+        NodeCtxdmaBacking::Contiguous { mem_base, mem_size } => {
+            validate_ctxdma_range(mem_base, mem_size, base, new_lim)
+        }
+        NodeCtxdmaBacking::SysmemDiscontiguous {
+            pages,
+            mem_size,
+            sw_off,
+            cur_base,
+        } => {
+            if base & 0xfff != 0 {
+                return None;
+            }
+            let new_off = if base == cur_base {
+                sw_off
+            } else {
+                let page_count = mem_size.saturating_add(0xfff) >> 12;
+                let mut found = None;
+                for pg in 0..page_count {
+                    let mut dma = 0u64;
+                    if unsafe { nv_rs_rmapi_os_page_dma(gpu_id, pages, pg, &mut dma) } == 0
+                        && dma == base
+                    {
+                        found = Some(pg << 12);
+                        break;
+                    }
+                }
+                found?
+            };
+            if new_off >= mem_size {
+                return None;
+            }
+            let remaining = mem_size - new_off;
+            if !(new_lim < remaining && (new_lim != 0 || remaining == 1)) {
+                return None;
+            }
+            let span = new_lim.checked_add(1)?;
+            if sysmem_contiguous_dma(gpu_id, pages, false, new_off, span).ok()? != base {
+                return None;
+            }
+            Some((new_off, new_lim))
+        }
+    }
+}
+
+/// Resolves the backing geometry and current exact software `(cur_base, cur_limit)`
 /// for a `node.classes` ContextDma entry, if one exists for `(client, h_ctxdma)`.
 fn resolve_node_ctxdma(
     node: &Node,
     gpu_id: u32,
     client: u32,
     h_ctxdma: u32,
-) -> Option<Option<(u64, u64, u64, u64)>> {
+) -> Option<Option<(NodeCtxdmaBacking, u64, u64)>> {
     let entry = node.classes.find(client, h_ctxdma)?;
     if entry.kind != nv_rs_core::rmapi::gpu::Kind::ContextDma {
         return None;
@@ -7287,24 +7354,72 @@ fn resolve_node_ctxdma(
                 bytes,
                 scatter_id: 0,
                 ..
-            } => Some((offset, bytes)),
+            } => {
+                let sw_off = entry.ctxdma_offset;
+                let sw_lim = if entry.ctxdma_limit != 0 {
+                    entry.ctxdma_limit
+                } else {
+                    bytes.saturating_sub(sw_off).saturating_sub(1)
+                };
+                Some((
+                    NodeCtxdmaBacking::Contiguous {
+                        mem_base: offset,
+                        mem_size: bytes,
+                    },
+                    offset.saturating_add(sw_off),
+                    sw_lim,
+                ))
+            }
             nv_rs_core::rmapi::memory::Backing::System {
-                pages,
-                contiguous: true,
-                ..
-            } if mem.size != 0 => sysmem_contiguous_dma(gpu_id, pages, true, 0, mem.size)
-                .ok()
-                .map(|phys| (phys, mem.size)),
+                pages, contiguous, ..
+            } if mem.size != 0 => {
+                // Check actual physical DMA contiguity (matching `disp_instmem_bind` /
+                // `sysmem_contiguous_dma`) rather than requiring the `contiguous` policy flag,
+                // so valid 1-page or physically contiguous `contiguous == false` allocations
+                // are accepted while non-contiguous multi-page ranges remain rejected.
+                if let Ok(mem_base) = sysmem_contiguous_dma(gpu_id, pages, contiguous, 0, mem.size)
+                {
+                    let sw_off = entry.ctxdma_offset;
+                    let sw_lim = if entry.ctxdma_limit != 0 {
+                        entry.ctxdma_limit
+                    } else {
+                        mem.size.saturating_sub(sw_off).saturating_sub(1)
+                    };
+                    Some((
+                        NodeCtxdmaBacking::Contiguous {
+                            mem_base,
+                            mem_size: mem.size,
+                        },
+                        mem_base.saturating_add(sw_off),
+                        sw_lim,
+                    ))
+                } else if entry.ctxdma_offset < mem.size {
+                    let sw_off = entry.ctxdma_offset;
+                    let avail = mem.size - sw_off;
+                    let sw_lim = if entry.ctxdma_limit != 0 {
+                        entry.ctxdma_limit.min(avail.saturating_sub(1))
+                    } else {
+                        avail.saturating_sub(1)
+                    };
+                    sysmem_contiguous_dma(gpu_id, pages, false, sw_off, sw_lim.saturating_add(1))
+                        .ok()
+                        .map(|cur_base| {
+                            (
+                                NodeCtxdmaBacking::SysmemDiscontiguous {
+                                    pages,
+                                    mem_size: mem.size,
+                                    sw_off,
+                                    cur_base,
+                                },
+                                cur_base,
+                                sw_lim,
+                            )
+                        })
+                } else {
+                    None
+                }
+            }
             _ => None,
-        })
-        .map(|(mem_base, mem_size)| {
-            let sw_off = entry.ctxdma_offset;
-            let sw_lim = if entry.ctxdma_limit != 0 {
-                entry.ctxdma_limit
-            } else {
-                mem_size.saturating_sub(sw_off).saturating_sub(1)
-            };
-            (mem_base, mem_size, sw_off, sw_lim)
         });
     Some(range)
 }
@@ -7402,11 +7517,10 @@ fn disp_instmem_update(
         (u64::from(g.mem.rd32(desc_pa + 12)) << 8) | (u64::from(g.mem.rd32(desc_pa + 16)) << 40);
     // Preserve exact software base/limit from host tracking when a flag bit is
     // clear rather than deriving them from the 256B-truncated descriptor words.
-    let (cur_base, cur_lim) = match (node_info.flatten(), ms_info.flatten()) {
-        (Some((mb, _, off, lim)), _) | (None, Some((mb, _, off, lim))) => {
-            (mb.saturating_add(off), lim)
-        }
-        (None, None) => (old_base, old_end.saturating_sub(old_base)),
+    let (cur_base, cur_lim) = match (&node_info, ms_info.flatten()) {
+        (Some(Some((_, cb, cl))), _) => (*cb, *cl),
+        (_, Some((mb, _, off, lim))) => (mb.saturating_add(off), lim),
+        (_, None) => (old_base, old_end.saturating_sub(old_base)),
     };
     let base = if flags & 1 != 0 {
         u64::from(rd(params, 0)) | (u64::from(rd(params, 4)) << 32)
@@ -7424,10 +7538,12 @@ fn disp_instmem_update(
     // Reject ranges outside the backing BEFORE mutating hardware or cached state
     // so subsequent binds never observe a descriptor/host-range mismatch.
     let node_update = match node_info {
-        Some(Some((mb, ms, _, _))) => match validate_ctxdma_range(mb, ms, base, new_lim) {
-            Some(r) => Some(r),
-            None => return ST_INVALID_ARGUMENT,
-        },
+        Some(Some((backing, _, _))) => {
+            match validate_node_ctxdma_update(gpu_id, &backing, base, new_lim) {
+                Some(r) => Some(r),
+                None => return ST_INVALID_ARGUMENT,
+            }
+        }
         Some(None) => return ST_INVALID_ARGUMENT,
         None => None,
     };
@@ -11269,5 +11385,131 @@ mod tests {
         unsafe { nv_rs_test_fast_nonstall_clear_posts() };
         assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
         assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
+    }
+
+    #[test]
+    fn disp_instmem_update_checks_actual_dma_contiguity_for_sysmem() {
+        use nv_rs_core::rmapi::gpu::{Entry, Kind};
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        use nv_rs_core::rmapi::providers::kernel_rc::Requests;
+
+        let gpu = 0x0007_0041u32;
+        let client = 0xc1e0_0041u32;
+        let dev = 0x0080_0041u32;
+
+        let make_ctx_entry = |handle: u32, h_mem: u32, offset: u64, limit: u64| Entry {
+            client,
+            handle,
+            parent: dev,
+            kind: Kind::ContextDma,
+            gpu_id: gpu,
+            instance: h_mem,
+            cache_instance: None,
+            watchdog: Requests::default(),
+            resource_locks: [0; 3],
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            ctxdma_flags: 0,
+            ctxdma_offset: offset,
+            ctxdma_limit: limit,
+            is_notifier: false,
+        };
+        let make_sysmem = |handle: u32, pages: u64, size: u64, contiguous: bool| Object {
+            client,
+            handle,
+            gpu,
+            size,
+            backing: Backing::System {
+                pages,
+                contiguous,
+                cache: 0,
+                gpu_cacheable: true,
+                kernel_mapped: false,
+                shared: false,
+                pte_kind: 0,
+            },
+            p2p: 0,
+            duped: false,
+        };
+
+        let mut node = Node::new();
+        // 1) One-page System allocation with contiguous=false (at 0x10_0000, size 0x1000).
+        let (h_mem_1p, h_ctx_1p) = (0x3e01u32, 0x0201u32);
+        node.classes
+            .memory
+            .insert(make_sysmem(h_mem_1p, 0x10_0000, 0x1000, false))
+            .unwrap();
+        node.classes
+            .insert_entry(make_ctx_entry(h_ctx_1p, h_mem_1p, 0, 0xfff))
+            .unwrap();
+
+        // 2) Two-page System allocation with contiguous=false whose pages ARE contiguous.
+        let (h_mem_2c, h_ctx_2c) = (0x3e02u32, 0x0202u32);
+        node.classes
+            .memory
+            .insert(make_sysmem(h_mem_2c, 0x20_0000, 0x2000, false))
+            .unwrap();
+        node.classes
+            .insert_entry(make_ctx_entry(h_ctx_2c, h_mem_2c, 0, 0xfff))
+            .unwrap();
+
+        // 3) Two-page System allocation with contiguous=false whose pages are NON-contiguous
+        //    (low bit 1 in test_os_page_dma -> page 0 at 0x30_0000, page 1 at 0x40_0000).
+        let (h_mem_2d, h_ctx_2d) = (0x3e03u32, 0x0203u32);
+        node.classes
+            .memory
+            .insert(make_sysmem(h_mem_2d, 0x30_0001, 0x2000, false))
+            .unwrap();
+        node.classes
+            .insert_entry(make_ctx_entry(h_ctx_2d, h_mem_2d, 0, 0xfff))
+            .unwrap();
+
+        // 1a) Exact CodeRabbit case: 1-page contiguous=false at 0x10_0000, flags=2, limit=0x7ff -> accepted.
+        let (b1, cur_base_1, cur_lim_1) = resolve_node_ctxdma(&node, gpu, client, h_ctx_1p)
+            .expect("entry exists")
+            .expect("1-page contiguous=false must resolve");
+        assert_eq!((cur_base_1, cur_lim_1), (0x10_0000, 0xfff));
+        let upd_1p = validate_node_ctxdma_update(gpu, &b1, cur_base_1, 0x7ff);
+        assert_eq!(upd_1p, Some((0, 0x7ff)));
+        sync_ctxdma_bind_inputs(&mut node, client, h_ctx_1p, upd_1p, None);
+        let e1 = node.classes.find(client, h_ctx_1p).unwrap();
+        assert_eq!((e1.ctxdma_offset, e1.ctxdma_limit), (0, 0x7ff));
+
+        // 1b) Out-of-bounds limit (0x1000 for 1-page backing) -> rejected.
+        assert_eq!(validate_node_ctxdma_update(gpu, &b1, cur_base_1, 0x1000), None);
+
+        // 2) Two physically contiguous pages with contiguous=false -> full 2-page update accepted.
+        let (b2, cur_base_2, cur_lim_2) = resolve_node_ctxdma(&node, gpu, client, h_ctx_2c)
+            .expect("entry exists")
+            .expect("physically contiguous 2-page sysmem must resolve");
+        assert_eq!((cur_base_2, cur_lim_2), (0x20_0000, 0xfff));
+        assert_eq!(validate_node_ctxdma_update(gpu, &b2, cur_base_2, 0x1fff), Some((0, 0x1fff)));
+        assert_eq!(validate_node_ctxdma_update(gpu, &b2, 0x20_1000, 0x7ff), Some((0x1000, 0x7ff)));
+        assert_eq!(validate_node_ctxdma_update(gpu, &b2, 0x20_1000, 0x1000), None);
+
+        // 3a) Discontiguous 2-page allocation bound to page 0: shrinking within page 0 -> accepted.
+        let (b3, cur_base_3, cur_lim_3) = resolve_node_ctxdma(&node, gpu, client, h_ctx_2d)
+            .expect("entry exists")
+            .expect("page-0 subrange of discontiguous sysmem must resolve");
+        assert_eq!((cur_base_3, cur_lim_3), (0x30_0000, 0xfff));
+        assert_eq!(validate_node_ctxdma_update(gpu, &b3, cur_base_3, 0x7ff), Some((0, 0x7ff)));
+
+        // 3b) Expanding across non-contiguous page boundary -> rejected.
+        assert_eq!(validate_node_ctxdma_update(gpu, &b3, cur_base_3, 0x1fff), None);
+
+        // 3c) Base in the non-contiguous gap (0x30_1000) -> rejected.
+        assert_eq!(validate_node_ctxdma_update(gpu, &b3, 0x30_1000, 0x7ff), None);
+
+        // 3d) Moving to valid contiguous page 1 (0x40_0000, limit 0x7ff) -> accepted.
+        let upd_p1 = validate_node_ctxdma_update(gpu, &b3, 0x40_0000, 0x7ff);
+        assert_eq!(upd_p1, Some((0x1000, 0x7ff)));
+        sync_ctxdma_bind_inputs(&mut node, client, h_ctx_2d, upd_p1, None);
+        let e3 = node.classes.find(client, h_ctx_2d).unwrap();
+        assert_eq!((e3.ctxdma_offset, e3.ctxdma_limit), (0x1000, 0x7ff));
     }
 }

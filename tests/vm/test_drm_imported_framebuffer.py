@@ -66,19 +66,32 @@ static inline void list_splice_tail(struct list_head *list, struct list_head *he
          pos = n, n = list_next_entry(n, member))
 static inline void mutex_lock(int *m) { (void)m; }
 static inline void mutex_unlock(int *m) { (void)m; }
+#define NV_RS_GEM_USERMEMORY 3
+#define DRM_FORMAT_MOD_LINEAR 0ULL
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
-struct drm_framebuffer { struct drm_device *dev; struct drm_gem_object *obj[4]; };
+struct drm_framebuffer {
+    struct drm_device *dev;
+    struct drm_gem_object *obj[4];
+    u32 width, height, pitches[4], offsets[4];
+    u64 modifier;
+};
 struct scatterlist { u64 dma_addr; u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
-struct nv_rs_kms_memory { u64 dma_addr; u64 dma_len; u8 is_bl; u8 no_scanout; };
+struct nv_rs_kms_memory {
+    u64 dma_addr; u64 dma_len; u8 is_bl; u8 no_scanout;
+    u8 is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle;
+};
 struct nv_rs_prime_retain { struct list_head link; struct nv_rs_kms_memory *kms_mem; struct drm_gem_object *gem_obj; };
-struct nv_rs_gem_object { struct drm_gem_object base; struct nv_rs_drm_device *nv_dev; int kind; struct sg_table *import_sgt; };
+struct nv_rs_gem_object {
+    struct drm_gem_object base; struct nv_rs_drm_device *nv_dev; int kind;
+    struct sg_table *import_sgt; struct nv_rs_kms_memory *kms_mem;
+};
 struct nv_rs_drm_device {
     u64 modifiers[8];
     void *kms_dev;
-    struct { u32 window_channel_class; } caps;
+    struct { u32 display_present; u32 core_channel_class; u32 window_channel_class; } caps;
     bool removing;
     bool shutdown_done;
     int retained_prime_drain_lock;
@@ -87,9 +100,14 @@ struct nv_rs_drm_device {
 };
 struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
-struct drm_plane { int type; };
-struct drm_crtc_state { int unused; };
-struct drm_plane_state { void *crtc; struct drm_framebuffer *fb; unsigned int crtc_w, crtc_h; };
+struct drm_plane { struct drm_device *dev; int type; };
+struct drm_crtc_state { u32 head; };
+struct drm_plane_state {
+    void *crtc; struct drm_framebuffer *fb;
+    unsigned int crtc_w, crtc_h;
+    u32 src_x, src_y, src_w, src_h;
+};
+#define to_nv_crtc(c) ((struct drm_crtc_state *)(c))
 typedef struct { struct drm_plane_state plane; struct drm_crtc_state crtc; } nv_rs_drm_atomic_state_t;
 static bool readonly_probe;
 static int mock_fb_init_ret;
@@ -135,10 +153,12 @@ static struct {
     struct nv_rs_kms_memory *(*import_dmabuf_dma)(void *, u64, u64, u8);
     int (*free_memory)(void *, struct nv_rs_kms_memory *);
     int (*quiesce_device)(void *);
+    u32 (*get_ready_head_mask)(void *);
 } nv_kms = {
     .import_dmabuf_dma = mock_import_dmabuf_dma,
     .free_memory = mock_free_memory,
     .quiesce_device = mock_quiesce_device,
+    .get_ready_head_mask = NULL,
 };
 #define to_nv_drm_dev(dev) (&(dev)->nv)
 #define to_nv_gem(obj) ((struct nv_rs_gem_object *)(obj))
@@ -179,7 +199,7 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
     } else {
         assert((intptr_t)fb > 0);
         nv_rs_drm_atomic_state_t state = { .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 64, .crtc_h = 32} };
-        struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY};
+        struct drm_plane plane = {.dev = &dev, .type = DRM_PLANE_TYPE_PRIMARY};
         assert(nv_rs_plane_atomic_check(&plane, &state) == scanout_error);
         plane.type = DRM_PLANE_TYPE_CURSOR;
         assert(nv_rs_plane_atomic_check(&plane, &state) == scanout_error);
@@ -238,7 +258,7 @@ static void check_prime_import(u32 win_class, u64 mod, bool ro, bool import_fail
         nv_rs_drm_atomic_state_t state = {
             .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 64, .crtc_h = 32},
         };
-        struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY};
+        struct drm_plane plane = {.dev = &dev, .type = DRM_PLANE_TYPE_PRIMARY};
         assert(nv_rs_plane_atomic_check(&plane, &state) == exp_scanout_err);
         nv_rs_release_prime_fb(&dev.nv, to_nv_fb(fb), &fb->obj[0]);
         if (fb->obj[0])
@@ -305,7 +325,7 @@ static void check_prime_failed_free_retains_gem(void) {
     mock_retry_calls = 0;
     fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
     assert(fb == ERR_PTR(-ENOMEM));
-    assert(mock_quiesce_calls == 0 && mock_free_calls == 1 && mock_retry_calls == 0);
+    assert(mock_quiesce_calls == 0 && mock_free_calls == 1 && mock_retry_calls == 1);
     assert(buf.base.refs == 1 && !list_empty(&dev.nv.retained_prime_list));
     mock_free_ret = 0;
     assert(nv_rs_drain_retained_primes(&dev.nv));
@@ -378,7 +398,7 @@ static void check_prime_failed_free_retains_gem(void) {
         nv_rs_drm_atomic_state_t state = {
             .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 64, .crtc_h = 32},
         };
-        struct drm_plane plane = {.type = DRM_PLANE_TYPE_PRIMARY};
+        struct drm_plane plane = {.dev = &dev, .type = DRM_PLANE_TYPE_PRIMARY};
         assert(nv_rs_plane_atomic_check(&plane, &state) == -EINVAL);
     }
     /* FB holds 1 GEM ref + retained_prime_list holds 1 GEM ref = 2 refs total */
@@ -428,6 +448,7 @@ class ImportedFramebufferTest(unittest.TestCase):
                      definition(source, "static void nv_rs_release_prime_fb(", "\n}"),
                      definition(source, "static void nv_rs_fb_destroy(", "\n}"),
                      definition(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
+                     definition(source, "static int nv_rs_plane_validate_scanout_backing(", "\n}"),
                      definition(source, "static int nv_rs_plane_atomic_check(", "\n}")]
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"

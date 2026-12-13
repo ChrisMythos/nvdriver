@@ -15,6 +15,9 @@ MOCK = r"""
 typedef uint32_t u32;
 typedef uint64_t u64;
 struct nv_rs_kms_device { struct { u32 core_channel_class; } caps; u32 core_pb, core_put; };
+static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {
+    return dev->caps.core_channel_class >= 0xc97dU;
+}
 struct memory { bool is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; };
 struct nv_rs_kms_head_commit { struct memory *cursor_mem; u32 cursor_w; };
 static u32 payload[0x3000 / 4];
@@ -44,7 +47,10 @@ class CoreBoundsTests(unittest.TestCase):
             "NVDISP_CORE_WIN_FMT_BOUNDS_OFF", "NVDISP_CORE_WIN_USAGE_BOUNDS_OFF",
             "NVDISP_HEAD_SET_USAGE_BOUNDS"))]
         self.assertEqual(len(selected), 3)
-        selects = "\n".join(line for line in commit.splitlines() if "bool is_c67d_plus =" in line)
+        selects = "\n".join(
+            line for line in commit.splitlines()
+            if "bool is_c57d_plus =" in line
+        )
         wrapper = r"""
 u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method) {
     struct nv_rs_kms_device device = {{core}, 0, 0}, *dev = &device;

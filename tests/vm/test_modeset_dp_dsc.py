@@ -1795,6 +1795,7 @@ struct nv_rs_kms_head_state {
     bool hw_detach_pending;
     bool hw_disable_cleanup_pending;
     bool hw_modeset_retry;
+    bool hw_win_owned;
     bool hw_win_blanked;
     bool hw_disable_pending;
     bool hw_ilut_armed;
@@ -2464,6 +2465,7 @@ struct nv_rs_kms_head_state {{
     int vblank_irq_slot;
     int vblank_work;
     bool hw_active;
+    bool hw_win_owned;
     bool hw_disable_pending;
     bool hw_detach_pending;
     bool hw_disable_cleanup_pending;

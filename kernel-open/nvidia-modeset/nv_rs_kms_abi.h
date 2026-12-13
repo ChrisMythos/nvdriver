@@ -163,6 +163,21 @@ struct nv_rs_kms_bar1_revoker {
 	struct list_head link;
 	void (*revoke)(struct nv_rs_kms_bar1_revoker *rev);
 };
+
+/* Pinned memory backing (LUT/cursor/FB VRAM token or sysmem pages + RM pin token)
+ * transferred from a retained KMS device to nvidia_rs.ko on modeset unload when
+ * root RM_FREE remained unconfirmed. Released only on confirmed RM_FREE or
+ * confirmed GPU stop. */
+struct nv_rs_modeset_retained_mem {
+	struct list_head link;
+	u32 gpu_id;
+	u32 h_client;
+	u8 is_vidmem;
+	u64 vram_token;
+	struct page **pages;
+	u32 page_count;
+	u64 sysmem_pin_token;
+};
 #endif
 
 struct nv_rs_kms_memory {
