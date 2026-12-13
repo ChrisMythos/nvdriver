@@ -494,6 +494,7 @@ struct nv_rs_dp_link_prep {
 	u32 sink_max_lanes;
 	u32 dp_vers;
 	u32 uhbr_mask;
+	u32 eff_uhbr_mask;
 	u64 req_bps;
 	u64 req_mbps;
 	u32 link_bw;
@@ -2141,6 +2142,8 @@ static bool kms_has_closing_device(u32 gpu_id)
 	return found;
 }
 
+static void kms_close_device_locked(struct nv_rs_kms_device *dev);
+
 static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 {
 	struct nv_rs_kms_device *dev, *existing;
@@ -2221,6 +2224,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		return -ENOMEM;
 	}
 
+	INIT_LIST_HEAD(&dev->link);
 	INIT_LIST_HEAD(&dev->closing_link);
 	mutex_init(&dev->conn_probe_lock);
 	dev->refcount = 1;
@@ -2312,6 +2316,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	 * it; the mapping is idempotent and gated on its own pointers. */
 
 	if (dev->rm_open) {
+		bool vblank_irq_failed = false;
+
 		dev->hotplug_irq_slot = nv_rs_modeset_register_irq_callback(
 			1, gpu_id, 0xffffffffU, 0,
 			(unsigned long)kms_hotplug_irq_trampoline,
@@ -2321,6 +2327,15 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				2, gpu_id, (u32)i, 0,
 				(unsigned long)kms_vblank_irq_trampoline,
 				(unsigned long)dev);
+			if (dev->has_physical_connectors && dev->heads[i].vblank_irq_slot < 0)
+				vblank_irq_failed = true;
+		}
+		if (vblank_irq_failed) {
+			pr_warn("nvidia_rs_modeset: vblank IRQ registration failed on physical gpu_id=%u; refusing to publish device\n",
+				gpu_id);
+			kms_close_device_locked(dev);
+			mutex_unlock(&nv_rs_kms_open_lock);
+			return -EOPNOTSUPP;
 		}
 	}
 
@@ -2444,29 +2459,17 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 				  dev ? dev->h_client : 0U, entry);
 }
 
-static void kms_close_device(struct nv_rs_kms_device *dev)
+static void kms_close_device_locked(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry, *tmp;
 	bool client_freed = true;
 	u32 client_h = 0;
 	int i;
 
-	if (!dev)
-		return;
-
-	/* Final close programs the same display registers a concurrent open
-	 * would initialize for a new session on this GPU.  The device is off the
-	 * list by then, so the open side cannot see it; holding the open lock
-	 * across the whole teardown makes the next open wait until the hardware
-	 * is quiet.  Openers take this lock first, and close is always entered
-	 * with no other nv_rs lock held. */
-	mutex_lock(&nv_rs_kms_open_lock);
-
 	mutex_lock(&nv_rs_kms_lock);
 	if (dev->refcount > 1) {
 		dev->refcount--;
 		mutex_unlock(&nv_rs_kms_lock);
-		mutex_unlock(&nv_rs_kms_open_lock);
 		return;
 	}
 	dev->refcount = 0;
@@ -2862,6 +2865,21 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	}
 	wake_up_all(&nv_rs_kms_close_wq);
 	kfree(dev);
+}
+
+static void kms_close_device(struct nv_rs_kms_device *dev)
+{
+	if (!dev)
+		return;
+
+	/* Final close programs the same display registers a concurrent open
+	 * would initialize for a new session on this GPU.  The device is off the
+	 * list by then, so the open side cannot see it; holding the open lock
+	 * across the whole teardown makes the next open wait until the hardware
+	 * is quiet.  Openers take this lock first, and close is always entered
+	 * with no other nv_rs lock held. */
+	mutex_lock(&nv_rs_kms_open_lock);
+	kms_close_device_locked(dev);
 	mutex_unlock(&nv_rs_kms_open_lock);
 }
 
@@ -4618,6 +4636,49 @@ static bool kms_dp_select_sst_rate(const u8 *caps, u32 caps_len,
 	return false;
 }
 
+/* Reads sink DP 2.0/2.1 128b/132b UHBR capability (DPCD 0x02206/0x00006 bit 1 +
+ * 0x02215 bits [2:0]) and maps it to NV0073_CTRL_CMD_DP_GET_CAPS::uhbr_mask
+ * layout (bit 0 = UHBR10, bit 1 = UHBR13.5, bit 2 = UHBR20).
+ * Returns 0 with `*out_mask` populated when DPCD reads succeeded (including a
+ * confirmed zero mask for non-UHBR sinks), or -EIO when AUX reads failed. */
+static int kms_dp_read_rx_uhbr_mask_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+					u32 *out_mask)
+{
+	u8 coding_cap = 0U, rates = 0U;
+	u32 mask = 0U;
+	bool coding_ok;
+
+	if (!out_mask)
+		return -EINVAL;
+	*out_mask = 0U;
+
+	coding_ok = kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD20_MAIN_LINK_CODING_CAP,
+					    &coding_cap, 1U, false);
+	if (!coding_ok || coding_cap == 0U) {
+		u8 base_cap = 0U;
+
+		coding_ok = kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD_MAIN_LINK_CODING_CAP,
+						    &base_cap, 1U, false);
+		if (coding_ok)
+			coding_cap = base_cap;
+	}
+	if (!coding_ok)
+		return -EIO;
+	if ((coding_cap & 0x02U) == 0U)
+		return 0;
+	if (!kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD20_128B_132B_LINK_RATES,
+				     &rates, 1U, false))
+		return -EIO;
+	if (rates & 0x01U)
+		mask |= 0x1U; /* UHBR10 */
+	if (rates & 0x04U)
+		mask |= 0x2U; /* UHBR13.5 */
+	if (rates & 0x02U)
+		mask |= 0x4U; /* UHBR20 */
+	*out_mask = mask;
+	return 0;
+}
+
 static bool kms_dp_prepare_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 				    u32 sor,
 				    const struct nv_rs_kms_mode_timings *mode,
@@ -4704,14 +4765,26 @@ static bool kms_dp_prepare_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	if ((prep->dp_vers & 0x4U) && prep->uhbr_mask != 0U)
 		dev->dp_uhbr_capable = true;
 
+	/* Intersect the assigned SOR's UHBR mask with the sink's DPCD UHBR mask
+	 * (matching kms_validate_mode_locked); fall back to the SOR mask ONLY when
+	 * that AUX read fails. An empty intersection leaves eff_uhbr_mask == 0. */
+	prep->eff_uhbr_mask = prep->uhbr_mask;
+	if (!dev->dp_manual_enabled && prep->uncomp_exceeded &&
+	    (prep->dp_vers & 0x4U) && prep->uhbr_mask != 0U) {
+		u32 sink_uhbr = 0U;
+
+		if (kms_dp_read_rx_uhbr_mask_gsp(dev, dpy_id, &sink_uhbr) == 0)
+			prep->eff_uhbr_mask = prep->uhbr_mask & sink_uhbr;
+	}
+
 	/* DP 2.1 UHBR uses 128b/132b MST MTP timeslots (dp_connectorimpl2x.cpp:614,1355;
 	 * dp_watermark.cpp:172) rather than DP 1.4a SST watermarks; once manual DP mode
 	 * is latched on this device, skip UHBR so the mode never runs without stream
-	 * programming. Require the assigned SOR's UHBR mask to actually support a rate
-	 * covering req_mbps on eff_max_lanes before reporting UHBR-only readiness. */
+	 * programming. Require the effective SOR & sink UHBR mask to actually support
+	 * a rate covering req_mbps on eff_max_lanes before reporting UHBR-only readiness. */
 	prep->try_uhbr = !dev->dp_manual_enabled && prep->uncomp_exceeded &&
 			 (prep->dp_vers & 0x4U) &&
-			 kms_dp2x_uhbr_has_rate(prep->uhbr_mask, prep->eff_max_lanes,
+			 kms_dp2x_uhbr_has_rate(prep->eff_uhbr_mask, prep->eff_max_lanes,
 						prep->req_mbps);
 
 	if (prep->uncomp_exceeded) {
@@ -4866,7 +4939,7 @@ static bool kms_train_dp_link_prepared_gsp(struct nv_rs_kms_device *dev, u32 dpy
 		if (((kms_dp_pending_dsc_mask(dev) & dpy_id) == 0U ||
 		     kms_dp_teardown_dsc_gsp(dev, dpy_id)) &&
 		    kms_train_dp2x_uhbr_gsp(dev, dpy_id, sor, head, prep->eff_max_lanes,
-					    prep->req_mbps, prep->uhbr_mask))
+					    prep->req_mbps, prep->eff_uhbr_mask))
 			return true;
 		if (!prep->use_dsc && !prep->use_sst) {
 			pr_warn("nvidia_rs_modeset: refusing device-wide manual DP mode (0x00731365) on DP 2.1 UHBR-capable GPU (dpy=0x%x uhbr_mask=0x%x) to preserve RM-managed UHBR\n",
@@ -5551,10 +5624,14 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 	return true;
 }
 
-/* Returns true if any other head still actively claims `sor`. Used to prevent an
- * unconfirmed fallback SOR index from detaching a live display on another head. */
-static bool kms_sor_has_other_live_claimant(const struct nv_rs_kms_device *dev,
-					    u32 head, u32 sor)
+/* Returns true if any other head still claims `sor`. When `include_pending_detach`
+ * is true (unconfirmed fallback SOR), even a head with a pending disable blocks
+ * reuse; when false (confirmed RM SOR assignment), only a still-active/armed head
+ * whose disable was not requested blocks takeover so a failed enable can never
+ * leave a still-requested outgoing display detached. */
+static bool kms_sor_has_other_claimant(const struct nv_rs_kms_device *dev,
+				       u32 head, u32 sor,
+				       bool include_pending_detach)
 {
 	u32 h;
 
@@ -5563,7 +5640,12 @@ static bool kms_sor_has_other_live_claimant(const struct nv_rs_kms_device *dev,
 
 		if (h == head || !oh->hw_sor_claimed || oh->hw_sor != sor)
 			continue;
-		if (oh->hw_active || oh->hw_scanout_armed || oh->hw_detach_pending)
+		if (oh->hw_detach_pending) {
+			if (include_pending_detach)
+				return true;
+			continue;
+		}
+		if (oh->hw_active || oh->hw_scanout_armed)
 			return true;
 	}
 	return false;
@@ -5585,49 +5667,6 @@ static bool kms_hw_quiesce_sor_heads(struct nv_rs_kms_device *dev,
 			return false;
 	}
 	return true;
-}
-
-/* Reads sink DP 2.0/2.1 128b/132b UHBR capability (DPCD 0x02206/0x00006 bit 1 +
- * 0x02215 bits [2:0]) and maps it to NV0073_CTRL_CMD_DP_GET_CAPS::uhbr_mask
- * layout (bit 0 = UHBR10, bit 1 = UHBR13.5, bit 2 = UHBR20).
- * Returns 0 with `*out_mask` populated when DPCD reads succeeded (including a
- * confirmed zero mask for non-UHBR sinks), or -EIO when AUX reads failed. */
-static int kms_dp_read_rx_uhbr_mask_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
-					u32 *out_mask)
-{
-	u8 coding_cap = 0U, rates = 0U;
-	u32 mask = 0U;
-	bool coding_ok;
-
-	if (!out_mask)
-		return -EINVAL;
-	*out_mask = 0U;
-
-	coding_ok = kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD20_MAIN_LINK_CODING_CAP,
-					    &coding_cap, 1U, false);
-	if (!coding_ok || coding_cap == 0U) {
-		u8 base_cap = 0U;
-
-		coding_ok = kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD_MAIN_LINK_CODING_CAP,
-						    &base_cap, 1U, false);
-		if (coding_ok)
-			coding_cap = base_cap;
-	}
-	if (!coding_ok)
-		return -EIO;
-	if ((coding_cap & 0x02U) == 0U)
-		return 0;
-	if (!kms_dp_aux_transfer_gsp(dev, dpy_id, NV_DPCD20_128B_132B_LINK_RATES,
-				     &rates, 1U, false))
-		return -EIO;
-	if (rates & 0x01U)
-		mask |= 0x1U; /* UHBR10 */
-	if (rates & 0x04U)
-		mask |= 0x2U; /* UHBR13.5 */
-	if (rates & 0x02U)
-		mask |= 0x4U; /* UHBR20 */
-	*out_mask = mask;
-	return 0;
 }
 
 /* Side-effect-free mode validation shared between DRM mode_valid / atomic_check
@@ -6019,6 +6058,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 	}
 
+	if (dev->rm_open && dev->has_physical_connectors && hs->vblank_irq_slot < 0) {
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u has no HW vblank IRQ callback; refusing active scanout\n",
+				    head);
+		return -EOPNOTSUPP;
+	}
+
 	cur_handle_id = commit->cursor_mem ? commit->cursor_mem->handle_id : 0ULL;
 	needs_modeset = !hs->hw_active ||
 			hs->hw_detach_pending ||
@@ -6169,7 +6214,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			sor = fallback_sor;
 			sor_confirmed = false;
 		}
-		if (!sor_confirmed && kms_sor_has_other_live_claimant(dev, head, sor))
+		if (kms_sor_has_other_claimant(dev, head, sor, !sor_confirmed))
 			return -EBUSY;
 		sor_proto = kms_query_or_protocol_gsp(dev, commit->dpy_id,
 						      commit->connector_type, tmds_hz);
@@ -6516,6 +6561,8 @@ static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
 		return -EINVAL;
 
 	hs = &dev->heads[head];
+	if (dev->rm_open && dev->has_physical_connectors && hs->vblank_irq_slot < 0)
+		return -EOPNOTSUPP;
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	atomic_set(&hs->hw_vblank_seen, 0);
 	if (atomic_xchg(&hs->vblank_enabled, 1) == 0 && nv_rs_kms_wq)

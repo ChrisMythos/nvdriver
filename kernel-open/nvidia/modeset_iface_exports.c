@@ -337,7 +337,12 @@ static LIST_HEAD(nv_rs_retained_prime_pin_list);
 static DEFINE_MUTEX(nv_rs_retained_dma_lock);
 static unsigned int nv_rs_retained_dma_count;
 
-static void nv_rs_modeset_release_parked_scanout_gpu(u32 gpu_id);
+static void nv_rs_modeset_splice_parked_scanout_gpu_locked(u32 gpu_id,
+							   struct list_head *todo_mem,
+							   struct list_head *todo_prime);
+static void nv_rs_modeset_free_parked_scanout_lists(u32 gpu_id,
+						    struct list_head *todo_mem,
+						    struct list_head *todo_prime);
 
 /* Parked buffers exist because a client free was not confirmed, so the firmware may still write
  * through the ctxdma that binds them.  The verdict on whether the device can still do that is
@@ -371,9 +376,17 @@ void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced)
 	enum nv_rs_dma_gpu_state state = quiesced ? NV_RS_DMA_GPU_QUIESCED :
 						    NV_RS_DMA_GPU_MAY_WRITE;
 	struct nv_rs_dma_gpu_verdict *free_slot = NULL;
+	LIST_HEAD(todo_mem);
+	LIST_HEAD(todo_prime);
 	bool updated = false;
 	unsigned int i;
 
+	/* Strict lock order: nv_rs_retained_dma_lock -> nv_rs_dma_gpu_lock.
+	 * Hold nv_rs_retained_dma_lock across recording the confirmed-stop verdict
+	 * and sweeping already-parked scanout entries so concurrent parkers either
+	 * publish before the sweep or observe the confirmed stop under the same lock
+	 * and release immediately. */
+	mutex_lock(&nv_rs_retained_dma_lock);
 	mutex_lock(&nv_rs_dma_gpu_lock);
 	for (i = 0; i < NV_RS_MODESET_QUIESCED_GPUS; i++) {
 		struct nv_rs_dma_gpu_verdict *v = &nv_rs_dma_gpu[i];
@@ -392,7 +405,13 @@ void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced)
 	}
 	mutex_unlock(&nv_rs_dma_gpu_lock);
 	if (quiesced)
-		nv_rs_modeset_release_parked_scanout_gpu(gpu_id);
+		nv_rs_modeset_splice_parked_scanout_gpu_locked(gpu_id, &todo_mem,
+							       &todo_prime);
+	mutex_unlock(&nv_rs_retained_dma_lock);
+
+	if (quiesced)
+		nv_rs_modeset_free_parked_scanout_lists(gpu_id, &todo_mem,
+							&todo_prime);
 }
 
 static bool nv_rs_dma_gpu_quiesced(u32 gpu_id)
@@ -722,53 +741,82 @@ void nv_rs_modeset_prime_pin_put(struct nv_rs_kms_prime_pin *pin)
 
 void nv_rs_modeset_scanout_mem_park(struct nv_rs_modeset_parked_scanout_mem *pm)
 {
+	u32 gpu_id, h_client;
+	bool quiesced;
+
 	if (!pm)
 		return;
+	gpu_id = pm->gpu_id;
+	h_client = pm->h_client;
 	INIT_LIST_HEAD(&pm->link);
 	mutex_lock(&nv_rs_retained_dma_lock);
-	list_add_tail(&pm->link, &nv_rs_retained_scanout_mem_list);
+	quiesced = nv_rs_dma_gpu_quiesced(gpu_id);
+	if (!quiesced)
+		list_add_tail(&pm->link, &nv_rs_retained_scanout_mem_list);
 	mutex_unlock(&nv_rs_retained_dma_lock);
-	pr_warn("nvidia_rs: scanout memory parked for client 0x%x\n", pm->h_client);
+	if (quiesced) {
+		nv_rs_modeset_scanout_mem_release(pm);
+		pr_info("nvidia_rs: released scanout memory of client 0x%x immediately, GPU 0x%x was already confirmed stopped\n",
+			h_client, gpu_id);
+		return;
+	}
+	pr_warn("nvidia_rs: scanout memory parked for client 0x%x\n", h_client);
 }
 
 void nv_rs_modeset_prime_pin_park(struct nv_rs_kms_prime_pin *pin, u32 gpu_id, u32 h_client)
 {
+	bool quiesced;
+
 	if (!pin)
 		return;
 	INIT_LIST_HEAD(&pin->link);
 	pin->gpu_id = gpu_id;
 	pin->h_client = h_client;
 	mutex_lock(&nv_rs_retained_dma_lock);
-	list_add_tail(&pin->link, &nv_rs_retained_prime_pin_list);
+	quiesced = nv_rs_dma_gpu_quiesced(gpu_id);
+	if (!quiesced)
+		list_add_tail(&pin->link, &nv_rs_retained_prime_pin_list);
 	mutex_unlock(&nv_rs_retained_dma_lock);
+	if (quiesced) {
+		nv_rs_modeset_prime_pin_put(pin);
+		pr_info("nvidia_rs: released PRIME scanout mapping of client 0x%x immediately, GPU 0x%x was already confirmed stopped\n",
+			h_client, gpu_id);
+		return;
+	}
 	pr_warn("nvidia_rs: PRIME scanout mapping parked for client 0x%x\n", h_client);
 }
 
-static void nv_rs_modeset_release_parked_scanout_gpu(u32 gpu_id)
+static void nv_rs_modeset_splice_parked_scanout_gpu_locked(u32 gpu_id,
+							   struct list_head *todo_mem,
+							   struct list_head *todo_prime)
 {
-	LIST_HEAD(todo_mem);
-	LIST_HEAD(todo_prime);
+	struct nv_rs_modeset_parked_scanout_mem *pm, *pm_tmp;
+	struct nv_rs_kms_prime_pin *pin, *pin_tmp;
+
+	list_for_each_entry_safe(pm, pm_tmp, &nv_rs_retained_scanout_mem_list, link) {
+		if (pm->gpu_id == gpu_id)
+			list_move_tail(&pm->link, todo_mem);
+	}
+	list_for_each_entry_safe(pin, pin_tmp, &nv_rs_retained_prime_pin_list, link) {
+		if (pin->gpu_id == gpu_id)
+			list_move_tail(&pin->link, todo_prime);
+	}
+}
+
+static void nv_rs_modeset_free_parked_scanout_lists(u32 gpu_id,
+						    struct list_head *todo_mem,
+						    struct list_head *todo_prime)
+{
 	struct nv_rs_modeset_parked_scanout_mem *pm, *pm_tmp;
 	struct nv_rs_kms_prime_pin *pin, *pin_tmp;
 	unsigned int released = 0;
 
-	mutex_lock(&nv_rs_retained_dma_lock);
-	list_for_each_entry_safe(pm, pm_tmp, &nv_rs_retained_scanout_mem_list, link) {
-		if (pm->gpu_id == gpu_id)
-			list_move_tail(&pm->link, &todo_mem);
-	}
-	list_for_each_entry_safe(pin, pin_tmp, &nv_rs_retained_prime_pin_list, link) {
-		if (pin->gpu_id == gpu_id)
-			list_move_tail(&pin->link, &todo_prime);
-	}
-	mutex_unlock(&nv_rs_retained_dma_lock);
-
-	list_for_each_entry_safe(pm, pm_tmp, &todo_mem, link) {
+	list_for_each_entry_safe(pm, pm_tmp, todo_mem, link) {
 		list_del_init(&pm->link);
 		nv_rs_modeset_scanout_mem_release(pm);
 		released++;
 	}
-	list_for_each_entry_safe(pin, pin_tmp, &todo_prime, link) {
+	list_for_each_entry_safe(pin, pin_tmp, todo_prime, link) {
 		list_del_init(&pin->link);
 		nv_rs_modeset_prime_pin_put(pin);
 		released++;
@@ -818,6 +866,7 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 	struct nv_rs_modeset_parked_scanout_mem *pm, *pm_tmp;
 	struct nv_rs_kms_prime_pin *pin, *pin_tmp;
 	u32 released = 0;
+	bool quiesced;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_for_each_entry_safe(r, tmp, &nv_rs_retained_dma_list, link) {
@@ -826,23 +875,15 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 		list_del(&r->link);
 		list_add_tail(&r->link, &todo);
 	}
-	list_for_each_entry_safe(pm, pm_tmp, &nv_rs_retained_scanout_mem_list, link) {
-		if (pm->gpu_id != gpu_id)
-			continue;
-		list_move_tail(&pm->link, &todo_mem);
-	}
-	list_for_each_entry_safe(pin, pin_tmp, &nv_rs_retained_prime_pin_list, link) {
-		if (pin->gpu_id != gpu_id)
-			continue;
-		list_move_tail(&pin->link, &todo_prime);
-	}
+	nv_rs_modeset_splice_parked_scanout_gpu_locked(gpu_id, &todo_mem, &todo_prime);
+	/* Taken, not peeked at, under nv_rs_retained_dma_lock (strict lock order
+	 * nv_rs_retained_dma_lock -> nv_rs_dma_gpu_lock), and taken whether or not
+	 * anything is parked right now: the verdict settles the buffers of the
+	 * teardown that wrote it, and once this GPU is open again a buffer parked
+	 * from now on belongs to the new session and must be released only on
+	 * evidence about that session. */
+	quiesced = nv_rs_dma_gpu_take_quiesced(gpu_id);
 	mutex_unlock(&nv_rs_retained_dma_lock);
-
-	/* Taken, not peeked at, and taken whether or not anything is parked right now: the verdict
-	 * settles the buffers of the teardown that wrote it, and once this GPU is open again a buffer
-	 * parked from now on belongs to the new session and must be released only on evidence about
-	 * that session. */
-	bool quiesced = nv_rs_dma_gpu_take_quiesced(gpu_id);
 
 	/* A GPU whose teardown recorded that the firmware was confirmed stopped has no server
 	 * left to ask.  The client handle died with it, so a retry could only report a missing
