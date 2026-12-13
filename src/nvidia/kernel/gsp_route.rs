@@ -900,7 +900,8 @@ fn add(m: Mirror) -> bool {
 
 #[inline]
 fn rm_free_confirmed(r: Result<u32, i32>) -> bool {
-    matches!(r, Ok(0 | objs::ST_OBJECT_NOT_FOUND))
+    const ST_INVALID_CLIENT: u32 = nv_rs_core::rmapi::status::INVALID_CLIENT.0;
+    matches!(r, Ok(0 | objs::ST_OBJECT_NOT_FOUND | ST_INVALID_CLIENT))
 }
 
 /// Records a new GSP-RM object; with the table full it is freed in GSP-RM again and the escape fails.
@@ -1460,6 +1461,15 @@ pub(crate) fn pre(
     if escape == 0x29 && top.len() >= 16 {
         // NVOS00: hRoot, hObjectParent, hObjectOld, status
         let (client, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
+        let caller_owns_client = node.server.client_owner(client) == Some(owner)
+            || find_owned_root_any(client, owner).is_some();
+        if object == client && owner == KERNEL_MODESET_OWNER && caller_owns_client {
+            if let Some(st) = pre_free_modeset_client(node, client) {
+                wr(top, 12, st);
+                return Some(0);
+            }
+            return None;
+        }
         if let Some(st) = pre_free(node, owner, client, parent, object) {
             wr(top, 12, st);
             return Some(0);
@@ -1545,7 +1555,7 @@ pub(crate) fn pre(
                         }
                         0x0002_0101 if owner != KERNEL_MODESET_OWNER => ST_INSUFFICIENT_PERMISSIONS,
                         0x0002_0101 if params.len() >= 36 => {
-                            disp_instmem_update(g, client, object, params)
+                            disp_instmem_update(g, node, en.gpu_id, client, object, params)
                         }
                         _ => ST_INVALID_ARGUMENT,
                     };
@@ -2002,7 +2012,7 @@ pub(crate) fn pre(
             return Some(0);
         }
         0x0002_0101 if m.class == 0x0002 && params.len() >= 36 => {
-            let st = disp_instmem_update(g, client, object, params);
+            let st = disp_instmem_update(g, node, m.gpu, client, object, params);
             wr(top, 28, st);
             return Some(0);
         }
@@ -4145,19 +4155,30 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
     // (including backing memory and devices), defer modeset cleanup and display instmem
     // unbinding to `post` so a rejected free leaves live bindings intact.
     let caller_owns_client = node.server.client_owner(client) == Some(owner)
-        || find_root_by_client(client).is_some_and(|r| r.owner == owner);
+        || find_owned_root_any(client, owner).is_some();
     if object != client
         && caller_owns_client
         && find(client, object).is_none()
         && node.classes.find(client, object).is_none()
         && remove_host_only_modeset_ctx(client, object)
     {
-        if let Some(root) = find_root_by_client(client) {
+        if let Some(root) = find_owned_root_any(client, owner) {
             if let Some(g) = ga10x::get(root.gpu) {
                 disp_instmem_unbind_all(g, client, object);
             }
         }
         return Some(0);
+    }
+    if object != client
+        && owner == KERNEL_MODESET_OWNER
+        && node.classes.find(client, object).is_none()
+        && find(client, object).is_some_and(|m| {
+            m.owner == KERNEL_MODESET_OWNER && has_modeset_mem(m.gpu, client, object)
+        })
+    {
+        if let Some(st) = pre_free_modeset_gsp_mem(node, client, parent, object) {
+            return Some(st);
+        }
     }
     if object == client || find(client, object).is_some() {
         return None;
@@ -6907,13 +6928,6 @@ fn disp_instmem_bind(
         );
         return ST_INVALID_ARGUMENT;
     };
-    // Already bound to this channel -> idempotent OK.
-    if g.disp_binds
-        .iter()
-        .any(|b| b.used && b.client == client && b.ctxdma == h_ctxdma && b.chn_num == chn_num)
-    {
-        return 0;
-    }
     let Some(entry) = node.classes.find(client, h_ctxdma) else {
         return ST_INVALID_ARGUMENT;
     };
@@ -7043,18 +7057,28 @@ fn disp_instmem_bind_raw(
     if g.disp_instmem_pa == 0 {
         return ST_NOT_SUPPORTED;
     }
+    let end = phys_addr.saturating_add(limit);
+    let w0 = target | if !read_only { 0x4 } else { 0 } | if block_linear { 0x10_0000 } else { 0 };
+    let w1 = (phys_addr >> 8) as u32;
+    let w2 = (phys_addr >> 40) as u32;
+    let w3 = (end >> 8) as u32;
+    let w4 = (end >> 40) as u32;
+    let desc = [w0, w1, w2, w3, w4];
     let hi = usize::from(g.disp_binds_hi);
-    if g.disp_binds[..hi]
-        .iter()
-        .any(|b| b.used && b.client == client && b.ctxdma == h_ctxdma && b.chn_num == chn_num)
-    {
-        return 0;
+    // Reject any live binding on `(client, h_ctxdma)` that refers to a different
+    // backing descriptor; only allow idempotent reuse when `[w0..w4]` matches bit-for-bit.
+    let mut existing_idx = None;
+    for b in g.disp_binds[..hi].iter() {
+        if b.used && b.client == client && b.ctxdma == h_ctxdma {
+            if !b.matches_desc(&desc) {
+                return nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
+            }
+            if b.chn_num == chn_num {
+                return 0;
+            }
+            existing_idx = Some(b.inst_32b_idx);
+        }
     }
-    // Reuse existing descriptor slot if this ctxdma is already committed for another channel.
-    let existing_idx = g.disp_binds[..hi]
-        .iter()
-        .find(|b| b.used && b.client == client && b.ctxdma == h_ctxdma)
-        .map(|b| b.inst_32b_idx);
     let inst_32b_idx = if let Some(idx) = existing_idx {
         idx
     } else {
@@ -7077,14 +7101,7 @@ fn disp_instmem_bind_raw(
         g.disp_next_inst_idx = if idx + 1 >= 0x800 { 0x100 } else { idx + 1 };
         // Commit 5-dword descriptor at disp_instmem_pa + (idx << 5) (`instmemCommitContextDma_v03_00`).
         let desc_pa = g.disp_instmem_pa + (u64::from(idx) << 5);
-        let end = phys_addr.saturating_add(limit);
-        let w0 =
-            target | if !read_only { 0x4 } else { 0 } | if block_linear { 0x10_0000 } else { 0 };
-        let w1 = (phys_addr >> 8) as u32;
-        let w2 = (phys_addr >> 40) as u32;
-        let w3 = (end >> 8) as u32;
-        let w4 = (end >> 40) as u32;
-        g.mem.wr32_words(desc_pa, &[w0, w1, w2, w3, w4]);
+        g.mem.wr32_words(desc_pa, &desc);
         idx
     };
     // Find a free tracking slot in g.disp_binds.
@@ -7120,6 +7137,7 @@ fn disp_instmem_bind_raw(
         chn_num,
         hash_slot: slot as u16,
         inst_32b_idx,
+        desc,
     };
     if bind_slot + 1 > usize::from(g.disp_binds_hi) {
         g.disp_binds_hi = (bind_slot + 1) as u16;
@@ -7228,9 +7246,132 @@ fn disp_instmem_unbind_client(g: &mut Ga10xGpu, client: u32) {
     }
 }
 
+/// Validates that `[base, base + lim]` fits within `[mem_base, mem_base + mem_size)` and
+/// returns the backing-relative `(offset, limit)` pair used by ContextDma binds.
+fn validate_ctxdma_range(mem_base: u64, mem_size: u64, base: u64, lim: u64) -> Option<(u64, u64)> {
+    // ISO ContextDmas require 4 KiB-aligned bases (matching disp_instmem_bind).
+    if base & 0xfff != 0 {
+        return None;
+    }
+    let new_off = base.checked_sub(mem_base)?;
+    if new_off >= mem_size {
+        return None;
+    }
+    let remaining = mem_size - new_off;
+    if lim < remaining && (lim != 0 || remaining == 1) {
+        Some((new_off, lim))
+    } else {
+        None
+    }
+}
+
+/// Resolves the backing `(phys_base, size)` and current exact software `(offset, limit)`
+/// for a `node.classes` ContextDma entry, if one exists for `(client, h_ctxdma)`.
+fn resolve_node_ctxdma(
+    node: &Node,
+    gpu_id: u32,
+    client: u32,
+    h_ctxdma: u32,
+) -> Option<Option<(u64, u64, u64, u64)>> {
+    let entry = node.classes.find(client, h_ctxdma)?;
+    if entry.kind != nv_rs_core::rmapi::gpu::Kind::ContextDma {
+        return None;
+    }
+    let range = node
+        .classes
+        .memory
+        .find(client, entry.instance)
+        .and_then(|mem| match mem.backing {
+            nv_rs_core::rmapi::memory::Backing::Video {
+                offset,
+                bytes,
+                scatter_id: 0,
+                ..
+            } => Some((offset, bytes)),
+            nv_rs_core::rmapi::memory::Backing::System {
+                pages,
+                contiguous: true,
+                ..
+            } if mem.size != 0 => sysmem_contiguous_dma(gpu_id, pages, true, 0, mem.size)
+                .ok()
+                .map(|phys| (phys, mem.size)),
+            _ => None,
+        })
+        .map(|(mem_base, mem_size)| {
+            let sw_off = entry.ctxdma_offset;
+            let sw_lim = if entry.ctxdma_limit != 0 {
+                entry.ctxdma_limit
+            } else {
+                mem_size.saturating_sub(sw_off).saturating_sub(1)
+            };
+            (mem_base, mem_size, sw_off, sw_lim)
+        });
+    Some(range)
+}
+
+/// Resolves the backing `(phys_base, size)` and current exact software `(offset, limit)`
+/// for a `MODESET_CTXS` entry, if one exists for `(client, h_ctxdma)`.
+fn resolve_modeset_ctxdma(client: u32, h_ctxdma: u32) -> Option<Option<(u64, u64, u64, u64)>> {
+    unsafe {
+        let mems = &*core::ptr::addr_of!(MODESET_MEMS);
+        let ctxs = &*core::ptr::addr_of!(MODESET_CTXS);
+        let c = ctxs
+            .iter()
+            .find(|c| c.used && c.client == client && c.h_ctxdma == h_ctxdma)?;
+        let range = mems
+            .iter()
+            .find(|m| m.used && m.client == client && m.h_mem == c.h_mem)
+            .map(|m| {
+                let sw_off = c.offset;
+                let sw_lim = if c.limit != 0 {
+                    c.limit
+                } else {
+                    m.size.saturating_sub(sw_off).saturating_sub(1)
+                };
+                (m.phys_addr, m.size, sw_off, sw_lim)
+            });
+        Some(range)
+    }
+}
+
+/// Synchronizes validated host-side ContextDma bind inputs (`node.classes` and `MODESET_CTXS`)
+/// with an updated hardware descriptor.
+#[inline(never)]
+fn sync_ctxdma_bind_inputs(
+    node: &mut Node,
+    client: u32,
+    h_ctxdma: u32,
+    node_range: Option<(u64, u64)>,
+    modeset_range: Option<(u64, u64)>,
+) {
+    if let Some((new_off, new_lim)) = node_range {
+        let _ = node
+            .classes
+            .update_ctxdma_range(client, h_ctxdma, new_off, new_lim);
+    }
+    if let Some((new_off, new_lim)) = modeset_range {
+        unsafe {
+            let ctxs = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);
+            for c in ctxs.iter_mut() {
+                if c.used && c.client == client && c.h_ctxdma == h_ctxdma {
+                    c.offset = new_off;
+                    c.limit = new_lim;
+                }
+            }
+        }
+    }
+}
+
 /// Updates an existing `NV01_CONTEXT_DMA` descriptor in `disp_instmem_pa` (`0x0002_0101`).
 #[inline(never)]
-fn disp_instmem_update(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32, params: &[u8]) -> u32 {
+fn disp_instmem_update(
+    g: &mut Ga10xGpu,
+    node: &mut Node,
+    gpu_id: u32,
+    client: u32,
+    h_ctxdma: u32,
+    params: &[u8],
+) -> u32 {
     if g.disp_instmem_pa == 0 {
         return 0;
     }
@@ -7247,34 +7388,72 @@ fn disp_instmem_update(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32, params: &[u
         return 0;
     };
     let flags = rd(params, 0x20);
+    if flags & 3 == 0 {
+        // Neither base nor limit is being replaced: keep both the hardware
+        // descriptor and exact software range untouched.
+        return 0;
+    }
+    let node_info = resolve_node_ctxdma(node, gpu_id, client, h_ctxdma);
+    let ms_info = resolve_modeset_ctxdma(client, h_ctxdma);
     let desc_pa = g.disp_instmem_pa + (u64::from(idx) << 5);
     let old_base =
         (u64::from(g.mem.rd32(desc_pa + 4)) << 8) | (u64::from(g.mem.rd32(desc_pa + 8)) << 40);
     let old_end =
         (u64::from(g.mem.rd32(desc_pa + 12)) << 8) | (u64::from(g.mem.rd32(desc_pa + 16)) << 40);
-    let mut base = old_base;
-    let mut end = old_end;
-    if flags & 1 != 0 {
-        base = u64::from(rd(params, 0)) | (u64::from(rd(params, 4)) << 32);
-        if flags & 2 == 0 {
-            let rel_lim = old_end.saturating_sub(old_base);
-            end = base.saturating_add(rel_lim);
+    // Preserve exact software base/limit from host tracking when a flag bit is
+    // clear rather than deriving them from the 256B-truncated descriptor words.
+    let (cur_base, cur_lim) = match (node_info.flatten(), ms_info.flatten()) {
+        (Some((mb, _, off, lim)), _) | (None, Some((mb, _, off, lim))) => {
+            (mb.saturating_add(off), lim)
+        }
+        (None, None) => (old_base, old_end.saturating_sub(old_base)),
+    };
+    let base = if flags & 1 != 0 {
+        u64::from(rd(params, 0)) | (u64::from(rd(params, 4)) << 32)
+    } else {
+        cur_base
+    };
+    let new_lim = if flags & 2 != 0 {
+        u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32)
+    } else {
+        cur_lim
+    };
+    let Some(end) = base.checked_add(new_lim) else {
+        return ST_INVALID_ARGUMENT;
+    };
+    // Reject ranges outside the backing BEFORE mutating hardware or cached state
+    // so subsequent binds never observe a descriptor/host-range mismatch.
+    let node_update = match node_info {
+        Some(Some((mb, ms, _, _))) => match validate_ctxdma_range(mb, ms, base, new_lim) {
+            Some(r) => Some(r),
+            None => return ST_INVALID_ARGUMENT,
+        },
+        Some(None) => return ST_INVALID_ARGUMENT,
+        None => None,
+    };
+    let ms_update = match ms_info {
+        Some(Some((mb, ms, _, _))) => match validate_ctxdma_range(mb, ms, base, new_lim) {
+            Some(r) => Some(r),
+            None => return ST_INVALID_ARGUMENT,
+        },
+        Some(None) => return ST_INVALID_ARGUMENT,
+        None => None,
+    };
+    let w1 = (base >> 8) as u32;
+    let w2 = (base >> 40) as u32;
+    let w3 = (end >> 8) as u32;
+    let w4 = (end >> 40) as u32;
+    g.mem.wr32_words(desc_pa + 4, &[w1, w2, w3, w4]);
+    let _ = g.mem.fb_flush();
+    for b in g.disp_binds[..hi].iter_mut() {
+        if b.used && b.client == client && b.ctxdma == h_ctxdma {
+            b.desc[1] = w1;
+            b.desc[2] = w2;
+            b.desc[3] = w3;
+            b.desc[4] = w4;
         }
     }
-    if flags & 2 != 0 {
-        let lim = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
-        end = base.saturating_add(lim);
-    }
-    g.mem.wr32_words(
-        desc_pa + 4,
-        &[
-            (base >> 8) as u32,
-            (base >> 40) as u32,
-            (end >> 8) as u32,
-            (end >> 40) as u32,
-        ],
-    );
-    let _ = g.mem.fb_flush();
+    sync_ctxdma_bind_inputs(node, client, h_ctxdma, node_update, ms_update);
     0
 }
 
@@ -8665,24 +8844,6 @@ fn has_mirror_capacity() -> bool {
     has_mirror_slots(1)
 }
 
-fn has_modeset_mem_capacity(gpu: u32, client: u32, h_mem: u32) -> bool {
-    unsafe {
-        let tbl = &*core::ptr::addr_of!(MODESET_MEMS);
-        tbl.iter().any(|m| {
-            !m.used || (m.gpu == gpu && m.client == client && m.h_mem == h_mem)
-        })
-    }
-}
-
-fn has_modeset_ctx_capacity(gpu: u32, client: u32, h_ctxdma: u32) -> bool {
-    unsafe {
-        let tbl = &*core::ptr::addr_of!(MODESET_CTXS);
-        tbl.iter().any(|c| {
-            !c.used || (c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma)
-        })
-    }
-}
-
 /// Whether this GPU already has backing for the client's memory object. The client and memory
 /// numbers only identify an allocation inside one GSP-RM session, so a record made for another GPU
 /// says nothing about this one: allocation uses this predicate to decide whether it must register
@@ -8693,6 +8854,145 @@ fn has_modeset_mem(gpu: u32, client: u32, h_mem: u32) -> bool {
             .iter()
             .any(|m| m.used && m.gpu == gpu && m.client == client && m.h_mem == h_mem)
     }
+}
+
+/// Frees a mirrored kernel-modeset RM client (`object == client`) BEFORE host `Node::execute_full`
+/// destroys the client record, propagating any GSP-RM refusal back to `nvidia_rs_modeset` instead
+/// of silently discarding mirrors and returning `NV_OK`.
+#[inline(never)]
+fn pre_free_modeset_client(node: &mut Node, client: u32) -> Option<u32> {
+    let (authorized, nauth) = authorized_gpus(client, KERNEL_MODESET_OWNER);
+    let authorized = &authorized[..nauth];
+    if authorized.is_empty() {
+        return None;
+    }
+    let mut first_err = 0u32;
+    let mut cleared = [0u32; 8];
+    let mut ncleared = 0usize;
+    for &gpu in authorized {
+        if let Some(g) = ga10x::get(gpu) {
+            let r = g.rm_free(client, 0, client);
+            trace(
+                b"modeset free client (client, gpu, status)\0",
+                client,
+                gpu,
+                err(r),
+                0,
+            );
+            if !rm_free_confirmed(r) {
+                // Fail closed: retain GSP mirror, display instmem bindings, modeset tables,
+                // and host client until GSP-RM confirms client teardown so modeset/DRM keep
+                // DMA backing alive.
+                if first_err == 0 {
+                    first_err = status(r);
+                }
+                continue;
+            }
+            g.clear_nvenc_overflow_client(client);
+            if g.compute_mode_res_client == client {
+                g.compute_mode_res_client = 0;
+            }
+            if g.zbc_mutated {
+                g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
+            }
+            disp_instmem_unbind_client(g, client);
+            purge_modeset_client(gpu, client);
+            objs::client_free(g, client);
+            drop_client(gpu, client);
+            g.ev.cancel_kernel_cb(client, 0);
+            if ncleared < cleared.len() {
+                cleared[ncleared] = gpu;
+                ncleared += 1;
+            }
+        } else {
+            if first_err == 0 {
+                first_err = ST_INVALID_STATE;
+            }
+            purge_modeset_client(gpu, client);
+            drop_client(gpu, client);
+            if ncleared < cleared.len() {
+                cleared[ncleared] = gpu;
+                ncleared += 1;
+            }
+        }
+    }
+    if ncleared > 0 {
+        purge_deferred_kcbs_scoped(client, 0, Some(&cleared[..ncleared]));
+        clear_nonstall_actions_client(client, &cleared[..ncleared]);
+        node.gpu_nice
+            .remove_client_scoped(client, Some(&cleared[..ncleared]));
+    }
+    if first_err != 0 {
+        return Some(first_err);
+    }
+    drop_mem_mapper_client(client, KERNEL_MODESET_OWNER);
+    None
+}
+
+/// Frees a GSP-only modeset memory mirror (such as `0x0081` sysmem registered via
+/// `modeset_gsp_register_mem` for imported contiguous PRIME dma-bufs) that has no
+/// `node.classes` entry and would otherwise fail `Node::execute_full(0x29)` before
+/// `gsp_route::post` could release the GSP-RM handle, `MIRRORS` slot, and `MODESET_MEMS` slot.
+#[inline(never)]
+fn pre_free_modeset_gsp_mem(
+    node: &mut Node,
+    client: u32,
+    parent: u32,
+    object: u32,
+) -> Option<u32> {
+    let m = find(client, object)?;
+    if m.owner != KERNEL_MODESET_OWNER {
+        return None;
+    }
+    let st = match ga10x::get(m.gpu) {
+        Some(g) => {
+            let r = g.rm_free(client, parent, object);
+            trace(
+                b"modeset free (client, object, class, status)\0",
+                client,
+                object,
+                m.class,
+                err(r),
+            );
+            if rm_free_confirmed(r) {
+                disp_instmem_unbind_all(g, client, object);
+                purge_and_unbind_modeset(Some(g), client, object);
+                drop_subtree(&mut node.gpu_nice, Some(g), true, m.gpu, client, object);
+                0
+            } else {
+                status(r)
+            }
+        }
+        None => {
+            purge_and_unbind_modeset(None, client, object);
+            drop_subtree(&mut node.gpu_nice, None, false, m.gpu, client, object);
+            0
+        }
+    };
+    Some(st)
+}
+
+fn has_modeset_ctx(gpu: u32, client: u32, h_ctxdma: u32) -> bool {
+    unsafe {
+        (*core::ptr::addr_of!(MODESET_CTXS))
+            .iter()
+            .any(|c| c.used && c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma)
+    }
+}
+
+fn has_disp_bind(g: &Ga10xGpu, client: u32, h_ctxdma: u32) -> bool {
+    let hi = usize::from(g.disp_binds_hi);
+    g.disp_binds[..hi]
+        .iter()
+        .any(|b| b.used && b.client == client && b.ctxdma == h_ctxdma)
+}
+
+fn has_modeset_mem_capacity() -> bool {
+    unsafe { (*core::ptr::addr_of!(MODESET_MEMS)).iter().any(|m| !m.used) }
+}
+
+fn has_modeset_ctx_capacity() -> bool {
+    unsafe { (*core::ptr::addr_of!(MODESET_CTXS)).iter().any(|c| !c.used) }
 }
 
 fn record_modeset_mem(
@@ -8707,11 +9007,13 @@ fn record_modeset_mem(
 ) -> bool {
     unsafe {
         let tbl = &mut *core::ptr::addr_of_mut!(MODESET_MEMS);
-        let idx = tbl
+        if tbl
             .iter()
-            .position(|m| m.used && m.gpu == gpu && m.client == client && m.h_mem == h_mem)
-            .or_else(|| tbl.iter().position(|m| !m.used));
-        if let Some(i) = idx {
+            .any(|m| m.used && m.gpu == gpu && m.client == client && m.h_mem == h_mem)
+        {
+            return false;
+        }
+        if let Some(i) = tbl.iter().position(|m| !m.used) {
             tbl[i] = ModesetMemRec {
                 used: true,
                 gpu,
@@ -8742,11 +9044,13 @@ fn record_modeset_ctx(
 ) -> bool {
     unsafe {
         let tbl = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);
-        let idx = tbl
+        if tbl
             .iter()
-            .position(|c| c.used && c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma)
-            .or_else(|| tbl.iter().position(|c| !c.used));
-        if let Some(i) = idx {
+            .any(|c| c.used && c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma)
+        {
+            return false;
+        }
+        if let Some(i) = tbl.iter().position(|c| !c.used) {
             tbl[i] = ModesetCtxRec {
                 used: true,
                 gpu,
@@ -8965,13 +9269,31 @@ pub(crate) fn modeset_gsp_register_mem(
         0x003e | 0x0081 => (0x0081u32, 1u32, 0x4000_1000u32),     // PCI / SYSMEM (cached)
         other => (other, 0u32, 0x4000_0200u32),
     };
-    if find(h_client, h_memory).is_some() {
+    if has_modeset_mem(gpu_id, h_client, h_memory) {
+        return nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
+    }
+    if let Some(m) = find(h_client, h_memory) {
+        // Only allow populating `MODESET_MEMS` for an already-mirrored RM_ALLOC `0x0040`
+        // VIDMEM object on the same `(gpu_id, h_device)` whose authoritative RM backing
+        // matches `(phys_addr, size)`. Any colliding handle (including wrapped foreign PRIME
+        // `0x003e`/`0x0081` handles) is strictly rejected with `INSERT_DUPLICATE_NAME`.
+        let mut info = crate::modeset_ffi::NvRsModesetVramAlloc::default();
+        let existing_rm_match = rm_class == 0x0082
+            && m.gpu == gpu_id
+            && m.parent == h_device
+            && unsafe { crate::rmapi_node::query_modeset_rm_mem(h_client, h_memory, &mut info) }
+                == 0
+            && info.size == size
+            && info.vram_offset == phys_addr;
+        if !existing_rm_match {
+            return nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
+        }
         if !record_modeset_mem(
             gpu_id,
             h_client,
             h_device,
             h_memory,
-            rm_class == 0x0082,
+            true,
             phys_addr,
             size,
             pte_kind,
@@ -8980,7 +9302,7 @@ pub(crate) fn modeset_gsp_register_mem(
         }
         return 0;
     }
-    if !has_modeset_mem_capacity(gpu_id, h_client, h_memory) || !has_mirror_capacity() {
+    if !has_modeset_mem_capacity() || !has_mirror_capacity() {
         return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
     }
     let hdr = nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader {
@@ -9086,8 +9408,11 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
     // Recording host-side regardless of `g.disp_instmem_pa` ensures `set_disp_channel_pushbuf`
     // (`0x2080_0a58`) always resolves `hObjectBuffer` on Blackwell CA (`0xca7d`/`0xca7e`) even
     // when display instance memory hash binding is unused.
-    let _ = (g, h_subdevice);
-    if !has_modeset_ctx_capacity(gpu_id, h_client, h_ctxdma) {
+    let _ = h_subdevice;
+    if has_modeset_ctx(gpu_id, h_client, h_ctxdma) || has_disp_bind(g, h_client, h_ctxdma) {
+        return nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
+    }
+    if !has_modeset_ctx_capacity() {
         return nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES.0;
     }
     let mut has_mem = has_modeset_mem(gpu_id, h_client, h_memory);
