@@ -15,8 +15,9 @@ The stock code is not transcribed. This script
   channel_get_available_gpfifo_entries (uvm_channel.c);
 - extracts the types, enums, macros and static helpers they need from uvm_hal_types.h, uvm_push.h, uvm_push_macros.h,
   uvm_pushbuffer.h, uvm_common.h, uvm_channel.h and uvm_hal.h;
-- compiles tools/gen_uvm_push_vectors.c (the stub environment and the cases) with them against the class headers UVM
-  compiles against (kernel-open/nvidia-uvm/cl*.h) and kernel-open/common/inc, runs it, and writes its output.
+- reads all 27 required stock 620.73.04 files once in memory, verifies every file against its pinned SHA-256 BEFORE
+  any extraction, compilation, or execution, materializes the verified headers into an isolated temporary snapshot, and
+  compiles both debug-assert and release oracle builds plus the recorded provenance header from that exact snapshot.
 The sha256 of every stock file used is recorded in the generated file, so --check fails when the tree differs as well
 as when the vectors do.
 
@@ -60,6 +61,39 @@ CLASS_HEADERS = [f"{UVM}/{h}" for h in ("cla06fsubch.h", "clc076.h", "clc46f.h",
                                          "clc7b5.h")]
 COMMON_HEADERS = [f"{COMMON_INC}/{h}" for h in ("nvtypes.h", "cpuopsys.h", "nvmisc.h", "nvgputypes.h", "nvstatus.h",
                                                 "nvstatuscodes.h")]
+
+# Pinned SHA-256 digests of the unmodified open-gpu-kernel-modules 620.73.04 files.
+# Verified once in memory before any extraction, compilation, or execution, and materialized into an
+# isolated temp snapshot so every build and recorded hash uses the exact same verified bytes.
+EXPECTED_SHA256 = {
+    HAL_C: "5e9ffb222b48b911ad05ecf305912092d1b163717a3fdc4110cd925cf4345f7e",
+    HAL_H: "22b2c00bbf39af0b536f129e7b870ff57371f4af6b2a5a01e3b4635e74c630b6",
+    HAL_TYPES_H: "92a5f546fd02f3a37a10c3ed454fedfd585a17c436db16ad6a834da4b41e5598",
+    PUSH_H: "ba2970bac58980f83f03ccf7f512c67fcce66451a59cd1367847520fbf72253f",
+    PUSH_MACROS_H: "4dc78376c31240181cf22d938e2055075d1033601b7f8c65c7d8f799752196ee",
+    PUSHBUFFER_H: "e0a62b0bb2b5299e8c4bd2e820ecef1f31f6fb04b725e7a0c838ad81ddef21ee",
+    COMMON_H: "657769c73a78c0439cefb380f0040b60ce187b7914a153c80d14ddf15dd84398",
+    CHANNEL_H: "aa329857c7aaa3f3843bd0a41df8a89ebdfcda7db9b5e692ced987e47335e44c",
+    CHANNEL_C: "eaf4da90b4e66093bbb841b3389356734a383d45ac61a323ec9654619806acb2",
+    SEMAPHORE_C: "1472d3bdcd91b35095fb7ae6aa1f66a075ea495c08d106ed7da497176a3d629f",
+    TURING_CE: "b1a9f0bcf61e8c8e9530690c9d783422a6d972360bd68f149ddd94331203be11",
+    AMPERE_CE: "dde81b36a08bd027e0ff847e8aad961472195c9f42f8530c60e8dbce64060730",
+    TURING_HOST: "25dc6a68ae0d0783276b283f022c3dd29f9728e9257e989fad0b7c627e8bf53c",
+    AMPERE_HOST: "b131cbbd0d427ab1aa6540ceec769a23ecd8ee9693330a60657f9043da6ab820",
+    f"{UVM}/cla06fsubch.h": "86753483826c3b76523c3b72ee0c4f5dac658dcde5b9b91e43b0e95a724cf884",
+    f"{UVM}/clc076.h": "47fb8e1245a3e84de01d1f9efb8d404d0609322c0fe1bc068776629bfc14d319",
+    f"{UVM}/clc46f.h": "f969ba1f00b41ef941579a5afdeab3c91d8241832cee71adb167a3ff1dabb58e",
+    f"{UVM}/clc56f.h": "8b7a6d6d5d5e3538f2f3e3b975d00c4aa94bd2480008c49aefcfc2566e3f658e",
+    f"{UVM}/clc5b5.h": "bcbd67c4b80643d138d51c36394be47d09366882fb6abd9bee746b2f3351c09c",
+    f"{UVM}/clc6b5.h": "38caaf7efa2c9a58849ebf688c042eb43a4e6b1c670155df412e1e82ea580b71",
+    f"{UVM}/clc7b5.h": "9e8dbda2d6741abeb2d2c81bb92cb621445aac7facf8c8113f3cb3d12f1c7660",
+    f"{COMMON_INC}/nvtypes.h": "639261815d0176629b8ff689185ed3c51418a97be1bdf7beda888e837cef2784",
+    f"{COMMON_INC}/cpuopsys.h": "86fc238dc93c01fb02f3378227fd6f62949198285660f05a5ed609a85ce6e5a8",
+    f"{COMMON_INC}/nvmisc.h": "1b46353081c7fb65584edb0c9af8b54864107096d93b3ab1e9f0b5eac813f850",
+    f"{COMMON_INC}/nvgputypes.h": "dcb4bf6a0eae9883ef36438dac4765a47a90555a01e887c380caf0690c7be08d",
+    f"{COMMON_INC}/nvstatus.h": "e8267172a1f7a56420d612c6734b3554b9ff6a3d33fdda21b1371ff4ce4b8675",
+    f"{COMMON_INC}/nvstatuscodes.h": "1909dc11c30763563fdc34b8a7cb00166a9665f18947f7ce43e983b96397bb54",
+}
 
 # The Ada classes (AD10x: RM reports ceClass AMPERE_DMA_COPY_B and hostClass AMPERE_CHANNEL_GPFIFO_A) and the HAL
 # ops the oracle uses.
@@ -182,9 +216,31 @@ def resolve(rows, rid, wanted, table):
     return ops
 
 
-def extract(tree):
+def load_verified_sources(tree, used):
+    """Read each stock 620.73.04 input once and verify its pinned SHA-256 before any extraction or build."""
+    if set(used) != set(EXPECTED_SHA256):
+        sys.exit("internal error: used stock file list does not match EXPECTED_SHA256")
+    raw_bytes = {}
+    hashes = []
+    for rel in used:
+        path = tree / rel
+        if not path.is_file():
+            sys.exit(f"missing stock 620.73.04 input: {path}")
+        raw = path.read_bytes()
+        got = hashlib.sha256(raw).hexdigest()
+        want = EXPECTED_SHA256[rel]
+        if got != want:
+            sys.exit(
+                f"refusing modified stock input {rel}: sha256 {got} != expected 620.73.04 {want}"
+            )
+        raw_bytes[rel] = raw
+        hashes.append((got, rel))
+    return raw_bytes, hashes
+
+
+def extract(raw_bytes):
     def read(rel):
-        return (tree / rel).read_text()
+        return raw_bytes[rel].decode("utf-8")
 
     hal_c = read(HAL_C)
     ce = resolve(hal_table(hal_c, "ce_table"), CE_CLASS, CE_OPS, "ce_table")
@@ -252,8 +308,6 @@ def extract(tree):
     main.append(function(read(SEMAPHORE_C), "update_completed_value_locked", SEMAPHORE_C)[0])
     main.append(function(read(CHANNEL_C), "channel_get_available_gpfifo_entries", CHANNEL_C)[0])
 
-    used = ([HAL_C, HAL_H, HAL_TYPES_H, PUSH_H, PUSH_MACROS_H, PUSHBUFFER_H, COMMON_H, CHANNEL_H, CHANNEL_C,
-             SEMAPHORE_C] + [rel for rel in HAL_FILES if rel != HAL_C] + CLASS_HEADERS + COMMON_HEADERS)
     files = {
         "uvm_stock_asserts.h": "".join(asserts),
         "uvm_ada_hal.h": "".join(ada),
@@ -262,13 +316,21 @@ def extract(tree):
         "uvm_stock_protos.h": "".join(protos),
         "uvm_stock_main.h": "".join(main),
     }
-    return files, units, (ce, host), used
+    return files, units, (ce, host)
 
 
 def generate(tree):
-    files, units, (ce, host), used = extract(tree)
+    used = ([HAL_C, HAL_H, HAL_TYPES_H, PUSH_H, PUSH_MACROS_H, PUSHBUFFER_H, COMMON_H, CHANNEL_H, CHANNEL_C,
+             SEMAPHORE_C] + [rel for rel in HAL_FILES if rel != HAL_C] + CLASS_HEADERS + COMMON_HEADERS)
+    raw_bytes, hashes = load_verified_sources(tree, used)
+    files, units, (ce, host) = extract(raw_bytes)
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
+        snapshot = tmp / "stock"
+        for rel in CLASS_HEADERS + COMMON_HEADERS:
+            dst = snapshot / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(raw_bytes[rel])
         for name, text in files.items():
             (tmp / name).write_text(text)
         sources = [str(ORACLE)]
@@ -278,7 +340,8 @@ def generate(tree):
             sources.append(str(path))
         cc = ["cc", "-std=gnu11", "-O0", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
               "-Wno-unused-parameter", "-Wno-sign-compare", "-Wno-missing-field-initializers",
-              "-I" + str(tmp), "-I" + str(ORACLE.parent), "-I" + str(tree / COMMON_INC), "-I" + str(tree / UVM)]
+              "-I" + str(tmp), "-I" + str(ORACLE.parent), "-I" + str(snapshot / COMMON_INC),
+              "-I" + str(snapshot / UVM)]
         # every stock assertion evaluated: the cases' inputs must pass all of them (the output is discarded)
         debug = tmp / "oracle-debug"
         subprocess.run(cc + ["-DUVM_ORACLE_DEBUG_ASSERTS"] + sources + ["-o", str(debug)], check=True)
@@ -290,8 +353,8 @@ def generate(tree):
     header = ["// Generated by tools/gen_uvm_push_vectors.py (tools/gen_uvm_push_vectors.c over the stock",
               "// open-gpu-kernel-modules 620.73.04 nvidia-uvm functions it extracts); do not edit.",
               "// Stock files (sha256):"]
-    for rel in used:
-        header.append(f"//   {hashlib.sha256((tree / rel).read_bytes()).hexdigest()}  {rel}")
+    for digest, rel in hashes:
+        header.append(f"//   {digest}  {rel}")
     header.append(f"// The Ada HAL from uvm_hal.c's ce_table ({CE_CLASS}) and host_table ({HOST_CLASS}):")
     header += [f"//   ce_hal->{op} = {fn}" for op, fn in ce.items()]
     header += [f"//   host_hal->{op} = {fn}" for op, fn in host.items()]
