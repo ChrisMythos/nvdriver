@@ -10,7 +10,10 @@
 #include <linux/ioctl.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/refcount.h>
 
+struct device;
+struct dma_buf_attachment;
 struct sg_table;
 struct module;
 
@@ -185,6 +188,19 @@ struct nv_rs_kms_memory {
 	u32 refcount;
 };
 
+/* Refcounted PRIME DMA-BUF mapping handle shared between nvidia_rs_drm and
+ * nvidia_rs_modeset so an unquiesced scanout teardown can pin the exact
+ * (attach, sgt) DMA mapping past drm_device release without leaving a
+ * GEM -> drm_device reference cycle. */
+struct nv_rs_kms_prime_pin {
+	struct list_head link;
+	refcount_t refs;
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+	struct device *dev;
+	bool retained;
+};
+
 struct nv_rs_kms_head_commit {
 	u32 head;
 	u32 dpy_id;
@@ -262,6 +278,10 @@ struct nv_rs_kms_ops {
 				    struct module *release_owner);
 	void (*free_memory)(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_memory *mem);
+	void (*put_prime_pin)(struct nv_rs_kms_prime_pin *pin);
+	void (*retain_scanout_backing)(struct nv_rs_kms_device *dev,
+				       struct nv_rs_kms_memory *mem,
+				       struct nv_rs_kms_prime_pin *prime_pin);
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
