@@ -1483,6 +1483,10 @@ fn fetch_window_dmas(
     Ok(())
 }
 
+/// 64 KiB sysmem promotion kill switch. See the comment at the promotion
+/// guard in `map_external_sysmem_runs_into`.
+const ENABLE_64K_SYSMEM_PROMOTION: bool = false;
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn map_external_sysmem_runs_into(
@@ -1542,8 +1546,10 @@ fn map_external_sysmem_runs_into(
                 continue;
             }
         }
-        // 4 KiB and 64 KiB PTEs go into the window's tables directly: a valid 2 MiB PTE is split first and an earlier
-        // split's unconfirmed invalidate completed, as `pde0_split::write_4k` does (the map ioctl holds
+        // 4 KiB PTEs go into the window's tables directly (64 KiB promotion is
+        // disabled, see ENABLE_64K_SYSMEM_PROMOTION): a valid 2 MiB PTE is split
+        // first and an earlier split's unconfirmed invalidate completed, as
+        // `pde0_split::write_4k` does (the map ioctl holds
         // `nv_rs_rmapi_lock`)
         if tree.split_2m(p0, i0, SplitTlb::Locked).is_none()
             || !tree.settle_pending_split(p0, i0, SplitTlb::Locked)
@@ -1555,7 +1561,13 @@ fn map_external_sysmem_runs_into(
         while k < n {
             let cur_ip = (page_in_pt as usize) + k;
             let chunk_va = va + (k as u64) * PAGE_4K;
-            let can_64k = (cur_ip & 0xf) == 0
+            // 64 KiB promotion disabled: big-table entries fault CE on bare-metal
+            // GB203 once a small table attaches in the same window. Suspected
+            // walker precedence: promoted pages resolve through zero small PTEs.
+            // The per-page 4 KiB writes below stay correct. Re-enable only with
+            // hardware evidence for dual-PDE walker precedence. Bisect: clean at
+            // the #1335 tip, CE faults from the first #1309 commit. [T]
+            let can_64k = ENABLE_64K_SYSMEM_PROMOTION && (cur_ip & 0xf) == 0
                 && k + 16 <= n
                 && mmu_v2::is_64k_contiguous_sysmem(&dma_buf[..n], k)
                 && small_pt.is_none_or(|sp| tree.small_chunk_empty(sp, cur_ip as u32));
@@ -4965,25 +4977,31 @@ mod tests {
         )
         .unwrap();
         let (p0_2, i0_2) = tree.pde0_of(win2).unwrap();
-        let bp = tree.find_big_child(p0_2, i0_2).unwrap();
+        // Promotion disabled (see ENABLE_64K_SYSMEM_PROMOTION): no big table is
+        // allocated and the contiguous chunk lands as 16 x 4K PTEs in the small one.
+        assert!(tree.find_big_child(p0_2, i0_2).is_none());
         let sp = tree.find_child(p0_2, i0_2).unwrap();
-        assert_eq!(
-            tree.pde0_low(p0_2, i0_2),
-            tree.pde_big(tree.pages.as_slice()[bp].phys)
-        );
+        assert_eq!(tree.pde0_low(p0_2, i0_2), 0);
         assert_eq!(
             tree.read64(p0_2, u32::from(i0_2) * 16 + 8),
             tree.pde(tree.pages.as_slice()[sp].phys)
         );
-        assert_eq!(tree.read64(bp, 0), expected_sysmem_pte(phys_64k, v3));
-        assert_eq!(tree.read64(bp, 8), 0);
-        assert!(tree.small_chunk_empty(sp, 0));
+        for sub in 0..16usize {
+            assert_eq!(
+                tree.read64(sp, (sub as u32) * 8),
+                expected_sysmem_pte(phys_64k + (sub as u64) * PAGE_4K, v3)
+            );
+        }
         assert_eq!(
             tree.read64(sp, 16 * 8),
             expected_sysmem_pte(0x6_0000_0000 + 32 * PAGE_4K, v3)
         );
 
-        // 3. Unmap one 4K page inside the 64K chunk -> splits 64K PTE into 15 4K PTEs + 0 at target!
+        // 3. Hand-install the promoted entry for the chunk (the pre-existing state a
+        // partial unmap must split), then unmap one 4K page inside it -> the big
+        // entry is split into 15 4K PTEs + 0 at the target.
+        let bp = tree.find_or_alloc_big_child(p0_2, i0_2).unwrap();
+        tree.write64(bp, 0, expected_sysmem_pte(phys_64k, v3));
         assert!(tree.unmap_page_4k(win2 + 3 * PAGE_4K));
         assert_eq!(tree.read64(bp, 0), 0);
         for sub in 0..16usize {
@@ -4995,7 +5013,42 @@ mod tests {
             assert_eq!(tree.read64(sp, (sub as u32) * 8), expected);
         }
 
-        // 4. Batched 64K unmap clears both big and small entries in a 64K slot.
+        // 3b. Hand-install a promoted entry for the second chunk, then remap one
+        // 4K page inside it through the map path -> the map splits the big entry
+        // into the small table first, then writes only the remapped page.
+        let phys_big2 = 0x7_0000_0000u64;
+        let replacement_phys2 = 0x8_0000_0000u64;
+        tree.write64(bp, 8, expected_sysmem_pte(phys_big2, v3));
+        map_external_sysmem_runs_into(
+            &mut tree,
+            &mut dma_buf,
+            win2 + 20 * PAGE_4K,
+            PAGE_4K,
+            0,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v2::PTE_KIND_GENERIC_16BX2,
+            |_page, out| {
+                out[0] = replacement_phys2;
+                0
+            },
+        )
+        .unwrap();
+        assert_eq!(tree.read64(bp, 8), 0);
+        assert_eq!(
+            tree.read64(sp, 16 * 8),
+            expected_sysmem_pte(phys_big2, v3)
+        );
+        assert_eq!(
+            tree.read64(sp, 20 * 8),
+            expected_sysmem_pte(replacement_phys2, v3)
+        );
+        assert_eq!(
+            tree.read64(sp, 31 * 8),
+            expected_sysmem_pte(phys_big2 + 15 * PAGE_4K, v3)
+        );
+
+        // 4. Batched 64K unmap clears the small entries in the second 64K chunk.
         assert!(tree.unmap_range(win2 + PAGE_64K, PAGE_64K));
         for sub in 16..32u32 {
             assert_eq!(tree.read64(sp, sub * 8), 0);
@@ -5006,7 +5059,7 @@ mod tests {
     }
 
     #[test]
-    fn external_sysmem_64k_dual_pde_2m_and_split_round_trip() {
+    fn external_sysmem_64k_2m_and_split_round_trip() {
         run_sysmem_64k_2m_and_split_case(false, 0);
         #[cfg(not(nv_rs_edu_guest))]
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
@@ -5375,26 +5428,15 @@ mod tests {
         tree.owner = 1;
         assert_eq!(tree.alloc_page(0), Some(0));
 
-        // Install a contiguous 64 KiB mapping that allocates ONLY the big table (no small table).
+        // Install a promoted 64 KiB entry directly (big table only, no small
+        // table): promotion is disabled in map_external_sysmem_runs_into, so
+        // this is the pre-existing state prepare_external_replace_tables
+        // must preflight against. dma_buf is reused by the replacement below.
         let mut dma_buf = [0u64; 512];
-        map_external_sysmem_runs_into(
-            &mut tree,
-            &mut dma_buf,
-            base,
-            PAGE_64K,
-            0,
-            Protection::ReadWriteAtomic,
-            false,
-            mmu_v2::PTE_KIND_GENERIC_16BX2,
-            |_page, out| {
-                for (i, slot) in out.iter_mut().enumerate() {
-                    *slot = phys_old + (i as u64) * PAGE_4K;
-                }
-                0
-            },
-        )
-        .unwrap();
         let expected_64k = expected_sysmem_pte(phys_old, false);
+        let (p0, i0) = tree.pde0_alloc(base).unwrap();
+        let bp = tree.find_or_alloc_big_child(p0, i0).unwrap();
+        tree.write64(bp, 0, expected_64k);
         {
             let (p0, i0) = tree.pde0_of(base).unwrap();
             assert!(tree.find_child(p0, i0).is_none());
