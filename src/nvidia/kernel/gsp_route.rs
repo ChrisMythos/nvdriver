@@ -11713,6 +11713,8 @@ mod tests {
 
     #[test]
     fn purge_deferred_kcbs_scoped_preserves_unauthorized_gpu_overflow() {
+        use nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX;
+
         let _qguard = crate::gsp_bringup::test_quarantine_lock();
         let gpu_a = 0x51a0u32;
         let gpu_b = 0x51b0u32;
@@ -11734,12 +11736,12 @@ mod tests {
 
         // Fill the static buffer so subsequent entries spill into DEFERRED_KCB_OVERFLOW.
         for i in 0..DEFERRED_KCB_CAP {
-            assert!(defer_kernel_cb(gpu_a, make_cb(0x1000 + i as u32)));
+            assert!(defer_kcb_or_grow(gpu_a, make_cb(0x1000 + i as u32)));
         }
         let ov_a_ev = 0x2001u32;
         let ov_b_ev = 0x2002u32;
-        assert!(defer_kernel_cb(gpu_a, make_cb(ov_a_ev)));
-        assert!(defer_kernel_cb(gpu_b, make_cb(ov_b_ev)));
+        assert!(defer_kcb_or_grow(gpu_a, make_cb(ov_a_ev)));
+        assert!(defer_kcb_or_grow(gpu_b, make_cb(ov_b_ev)));
         assert!(has_deferred_kcbs(gpu_a));
         assert!(has_deferred_kcbs(gpu_b));
 
