@@ -287,6 +287,31 @@ pub enum CreatedGpuVaSpace {
     Borrowed,
 }
 
+/// Outcome of [`Backend::unmap_external_checked`], separating pre-unmap boundary-split failures
+/// (no PTEs in `[base, base + length)` were removed, so `VaSpace` keeps mapping records intact)
+/// from post-PTE-removal TLB invalidation failures (PTEs were cleared, so `VaSpace` updates
+/// mapping records and quarantines the GPU VA space).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnmapOutcome {
+    /// Unmap and its TLB invalidation completed.
+    Ok,
+    /// Pre-unmap boundary split failed (`NO_MEMORY` or `TIMEOUT`); nothing of the requested
+    /// interval was unmapped and mapping records must remain intact.
+    PreUnmapFailed(NvStatus),
+    /// PTE removal ran, but its TLB invalidation was not confirmed (`TIMEOUT`, etc.); mapping
+    /// records must be updated and the GPU VA space quarantined.
+    PostUnmapUnconfirmed(NvStatus),
+}
+
+impl UnmapOutcome {
+    pub const fn status(self) -> NvStatus {
+        match self {
+            Self::Ok => status::OK,
+            Self::PreUnmapFailed(st) | Self::PostUnmapUnconfirmed(st) => st,
+        }
+    }
+}
+
 /// The GPU- and RM-facing half of the module. Method comments name the calls of the stock
 /// module each one stands for; see `analysis/closed-driver-580/uvm.md` for their effects.
 pub trait Backend {
@@ -376,7 +401,9 @@ pub trait Backend {
     /// `uvm_ext_gpu_map_destroy` and the deferred `FreeDupedHandle`.
     /// Returns [`status::NO_MEMORY`], with nothing of `[base, base + length)` unmapped, when a
     /// page-table split for a partial boundary had no memory; any other non-OK status means
-    /// PTE removal ran but its TLB invalidate was not confirmed.
+    /// PTE removal ran but its TLB invalidate was not confirmed. Backends that can also fail a
+    /// pre-unmap boundary split with a non-`NO_MEMORY` status (e.g. `TIMEOUT` on a 64 KiB/2 MiB
+    /// split's intermediate TLB invalidate) override [`Self::unmap_external_checked`].
     fn unmap_external(
         &mut self,
         gpu_va_space: u64,
@@ -394,6 +421,23 @@ pub trait Backend {
     /// nvidia_rs: drops a reference [`Backend::pin_external`] gave (`FreeDupedHandle`); the
     /// memory is freed when nothing else holds it.
     fn unpin_external(&mut self, pin: u32) -> Result<(), Unavailable>;
+    /// Checked variant of [`Self::unmap_external`] returning [`UnmapOutcome`] so pre-unmap split
+    /// timeouts are kept distinct from post-PTE-removal invalidation timeouts.
+    fn unmap_external_checked(
+        &mut self,
+        gpu_va_space: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<UnmapOutcome, Unavailable> {
+        let st = self.unmap_external(gpu_va_space, base, length)?;
+        Ok(if st == status::OK {
+            UnmapOutcome::Ok
+        } else if st == status::NO_MEMORY {
+            UnmapOutcome::PreUnmapFailed(st)
+        } else {
+            UnmapOutcome::PostUnmapUnconfirmed(st)
+        })
+    }
     /// `nvUvmInterfaceRetainChannel`.
     fn retain_channel(
         &mut self,
@@ -922,13 +966,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// Unmaps through `token` (none: forget only) and drops `gpu`'s mappings inside
     /// `[base, end]`, in address order; `unpin` also drops the reference each one holds to
-    /// its memory. Returns the first non-OK unmap status when any mapping's TLB invalidate
-    /// could not be confirmed, after clearing remaining entries. A [`status::NO_MEMORY`] from
-    /// [`Backend::unmap_external`] (a boundary split had no memory and nothing of that mapping
-    /// was unmapped) stops the walk instead: the entries already unmapped are dropped, the rest
-    /// stay, and `NO_MEMORY` is returned after quarantining the GPU VA space if an earlier
-    /// mapping's TLB invalidate was not confirmed. On a backend error the entries already
-    /// released are dropped too, so the table stays sorted.
+    /// its memory. Returns [`UnmapOutcome::PostUnmapUnconfirmed`] with the first non-OK
+    /// post-unmap status when any mapping's TLB invalidate could not be confirmed, after
+    /// clearing remaining entries. A [`UnmapOutcome::PreUnmapFailed`] (a boundary split had
+    /// no memory or timed out before unmapping anything in that mapping) stops the walk instead:
+    /// the entries already unmapped are dropped, the rest stay, and `PreUnmapFailed` is returned
+    /// after quarantining the GPU VA space if an earlier mapping's TLB invalidate was unconfirmed.
+    /// On a backend error the entries already released are dropped too, so the table stays sorted.
     fn unmap_maps_within(
         &mut self,
         backend: &mut impl Backend,
@@ -937,48 +981,53 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         unpin: bool,
         base: u64,
         end: u64,
-    ) -> Result<NvStatus, Unavailable> {
+    ) -> Result<UnmapOutcome, Unavailable> {
         let (first, last) = self.maps_within(gpu, base, end);
         let mut unconfirmed = status::OK;
         for index in first..last {
             let map = self.maps[index];
-            let mut released = Ok(status::OK);
-            if let Some(token) = token {
-                let st = match backend.unmap_external(token, map.start, map.end - map.start + 1) {
-                    Ok(st) => st,
+            let outcome = if let Some(token) = token {
+                match backend.unmap_external_checked(token, map.start, map.end - map.start + 1) {
+                    Ok(outcome) => outcome,
                     Err(error) => {
                         self.remove_maps(first, index);
                         return Err(error);
                     }
-                };
-                if st == status::NO_MEMORY {
+                }
+            } else {
+                UnmapOutcome::Ok
+            };
+            match outcome {
+                UnmapOutcome::Ok => {
+                    if unpin {
+                        if let Err(error) = backend.unpin_external(map.pin) {
+                            self.remove_maps(first, index);
+                            return Err(error);
+                        }
+                    }
+                }
+                UnmapOutcome::PreUnmapFailed(st) => {
                     self.remove_maps(first, index);
                     if unconfirmed != status::OK {
-                        self.quarantine_gpu_va_space(backend, gpu, Some(token))?;
+                        self.quarantine_gpu_va_space(backend, gpu, token)?;
                     }
-                    return Ok(st);
+                    return Ok(UnmapOutcome::PreUnmapFailed(st));
                 }
-                released = Ok(st);
-            }
-            // An unconfirmed invalidate keeps the pin: the GPU may still reach the memory, so
-            // it stays allocated (a leak on a TLB fault, never a reuse).
-            if released == Ok(status::OK) && unpin {
-                released = backend.unpin_external(map.pin).map(|()| status::OK);
-            }
-            match released {
-                Ok(st) => {
-                    if st != status::OK && unconfirmed == status::OK {
+                UnmapOutcome::PostUnmapUnconfirmed(st) => {
+                    // An unconfirmed invalidate keeps the pin: the GPU may still reach the memory,
+                    // so it stays allocated (a leak on a TLB fault, never a reuse).
+                    if unconfirmed == status::OK {
                         unconfirmed = st;
                     }
-                }
-                Err(error) => {
-                    self.remove_maps(first, index);
-                    return Err(error);
                 }
             }
         }
         self.remove_maps(first, last);
-        Ok(unconfirmed)
+        Ok(if unconfirmed == status::OK {
+            UnmapOutcome::Ok
+        } else {
+            UnmapOutcome::PostUnmapUnconfirmed(unconfirmed)
+        })
     }
 
     pub const fn new(flags: u64) -> Self {
@@ -1623,17 +1672,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         // A kept tree may still be walked: its mappings keep their memory.
-        // NO_MEMORY: a boundary split had no memory and the remaining mappings stay; any other
-        // non-OK status is an unconfirmed invalidate of a tree that teardown retires anyway.
-        if self.unmap_maps_within(
-            backend,
-            gpu,
-            (!keep).then_some(token),
-            !keep,
-            0,
-            u64::MAX,
-        )? == status::NO_MEMORY
-        {
+        // PreUnmapFailed: a boundary split failed and the remaining mappings stay; any
+        // PostUnmapUnconfirmed status is an unconfirmed invalidate of a tree teardown retires anyway.
+        if matches!(
+            self.unmap_maps_within(backend, gpu, (!keep).then_some(token), !keep, 0, u64::MAX)?,
+            UnmapOutcome::PreUnmapFailed(_)
+        ) {
             return Err(Unavailable(
                 "failed to unmap external mappings during GPU VA space teardown",
             ));
@@ -1866,8 +1910,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             for gpu in 0..MAX_GPUS as u8 {
                 if mapped >> gpu & 1 != 0 {
                     let token = self.gpu_va_space(gpu);
-                    let st = self.unmap_maps_within(backend, gpu, token, true, base, end)?;
-                    if st != status::OK && st != status::NO_MEMORY {
+                    if matches!(
+                        self.unmap_maps_within(backend, gpu, token, true, base, end)?,
+                        UnmapOutcome::PostUnmapUnconfirmed(_)
+                    ) {
                         self.quarantine_gpu_va_space(backend, gpu, token)?;
                     }
                 }
@@ -1917,19 +1963,19 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             RangeKind::External => {
                 for gpu in 0..MAX_GPUS as u8 {
                     let token = self.gpu_va_space(gpu);
-                    let st = self.unmap_maps_within(
+                    match self.unmap_maps_within(
                         backend,
                         gpu,
                         token,
                         true,
                         range.start,
                         range.end,
-                    )?;
-                    if st == status::NO_MEMORY {
-                        return Ok(st);
-                    }
-                    if st != status::OK {
-                        self.quarantine_gpu_va_space(backend, gpu, token)?;
+                    )? {
+                        UnmapOutcome::Ok => {}
+                        UnmapOutcome::PreUnmapFailed(st) => return Ok(st),
+                        UnmapOutcome::PostUnmapUnconfirmed(_) => {
+                            self.quarantine_gpu_va_space(backend, gpu, token)?;
+                        }
                     }
                 }
             }
@@ -2102,18 +2148,19 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 Ok(pin) => pin,
                 Err(failed) => return Ok(failed),
             };
-            let st = match backend.unmap_external(token, base, end - base + 1) {
-                Ok(st) => st,
+            let outcome = match backend.unmap_external_checked(token, base, end - base + 1) {
+                Ok(outcome) => outcome,
                 Err(error) => {
                     // The tail piece is not stored: drop its reference, keep the first error.
                     let _ = backend.unpin_external(tail_pin);
                     return Err(error);
                 }
             };
-            if st == status::NO_MEMORY {
+            if let UnmapOutcome::PreUnmapFailed(st) = outcome {
                 let _ = backend.unpin_external(tail_pin);
                 return Ok(st);
             }
+            let st = outcome.status();
             self.maps[first].end = base - 1;
             self.insert_map(
                 first + 1,
@@ -2148,39 +2195,47 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let mut unconfirmed = status::OK;
         if head.start < base {
             // Trim right tail: keep [head.start, base - 1].
-            let st = backend.unmap_external(token, base, head.end - base + 1)?;
-            if st == status::NO_MEMORY {
-                return Ok(st);
+            match backend.unmap_external_checked(token, base, head.end - base + 1)? {
+                UnmapOutcome::Ok => {}
+                UnmapOutcome::PreUnmapFailed(st) => return Ok(st),
+                UnmapOutcome::PostUnmapUnconfirmed(st) => unconfirmed = st,
             }
-            unconfirmed = st;
             self.maps[first].end = base - 1;
             whole += 1;
         }
         // Mappings fully covered by [base, end], then a tail that runs past `end`.
         let tail = self.maps[last - 1];
         let trim_tail = tail.end > end && last > whole;
-        let st = self.unmap_maps_within(backend, gpu_id, Some(token), true, base, end)?;
-        if st == status::NO_MEMORY {
-            // `unmap_maps_within` quarantined for its own unconfirmed invalidates; this covers the head trim's
-            if unconfirmed != status::OK {
-                self.quarantine_gpu_va_space(backend, gpu_id, Some(token))?;
-            }
-            return Ok(st);
-        }
-        if st != status::OK && unconfirmed == status::OK {
-            unconfirmed = st;
-        }
-        if trim_tail {
-            // Trim left head: keep [end + 1, tail.end]. The removal moved it to `whole`.
-            let st = backend.unmap_external(token, tail.start, end - tail.start + 1)?;
-            if st == status::NO_MEMORY {
+        match self.unmap_maps_within(backend, gpu_id, Some(token), true, base, end)? {
+            UnmapOutcome::Ok => {}
+            UnmapOutcome::PreUnmapFailed(st) => {
+                // `unmap_maps_within` quarantined for its own unconfirmed invalidates; this covers the head trim's
                 if unconfirmed != status::OK {
                     self.quarantine_gpu_va_space(backend, gpu_id, Some(token))?;
                 }
                 return Ok(st);
             }
-            if st != status::OK && unconfirmed == status::OK {
-                unconfirmed = st;
+            UnmapOutcome::PostUnmapUnconfirmed(st) => {
+                if unconfirmed == status::OK {
+                    unconfirmed = st;
+                }
+            }
+        }
+        if trim_tail {
+            // Trim left head: keep [end + 1, tail.end]. The removal moved it to `whole`.
+            match backend.unmap_external_checked(token, tail.start, end - tail.start + 1)? {
+                UnmapOutcome::Ok => {}
+                UnmapOutcome::PreUnmapFailed(st) => {
+                    if unconfirmed != status::OK {
+                        self.quarantine_gpu_va_space(backend, gpu_id, Some(token))?;
+                    }
+                    return Ok(st);
+                }
+                UnmapOutcome::PostUnmapUnconfirmed(st) => {
+                    if unconfirmed == status::OK {
+                        unconfirmed = st;
+                    }
+                }
             }
             self.maps[whole] = ExternalMap {
                 start: end + 1,

@@ -56,6 +56,8 @@ struct Mock {
     unconfirmed_quarantine_unset: bool,
     /// Optional per-token failure for `map_external` (for multi-GPU rollback tests).
     fail_map_token: Option<(u64, NvStatus)>,
+    /// Optional pre-unmap failure returned via `unmap_external_checked` (`PreUnmapFailed`).
+    pre_unmap_fail: Option<NvStatus>,
     /// The page tree of each GPU VA space, as the kernel backend keeps them (`uvm_node.rs`):
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
@@ -306,6 +308,26 @@ impl Backend for Mock {
             .expect("unpin of no pin");
         self.pins.remove(at);
         Ok(())
+    }
+    fn unmap_external_checked(
+        &mut self,
+        token: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<UnmapOutcome, Unavailable> {
+        if let Some(st) = self.pre_unmap_fail {
+            self.log
+                .push(format!("unmap_external {token:x} {base:x} {length:x}"));
+            return Ok(UnmapOutcome::PreUnmapFailed(st));
+        }
+        let st = self.unmap_external(token, base, length)?;
+        Ok(if st == status::OK {
+            UnmapOutcome::Ok
+        } else if st == status::NO_MEMORY {
+            UnmapOutcome::PreUnmapFailed(st)
+        } else {
+            UnmapOutcome::PostUnmapUnconfirmed(st)
+        })
     }
     fn retain_channel(
         &mut self,
@@ -7405,5 +7427,66 @@ fn rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
     assert!(
         mock.taken().is_empty(),
         "RM-lock-free UVM opcodes must never invoke RM/GPU backend methods"
+    );
+}
+
+#[test]
+fn unmap_external_pre_unmap_timeout_keeps_mapping_records_and_avoids_quarantine() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000u64;
+    let len = 0x10_0000u64;
+    let page = 0x1000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            len
+        ),
+        0
+    );
+    let attrs = [attributes(&UUID_A, [0; 5])];
+    assert_eq!(map(&mut file, &mut mock, base, len, &attrs, 1), 0);
+    mock.taken();
+
+    let timeout = crate::rmapi::status::TIMEOUT;
+
+    // 1. Interior hole-punch hitting PreUnmapFailed(TIMEOUT) returns TIMEOUT, keeps the mapping
+    //    record intact, and does NOT quarantine the GPU VA space.
+    mock.pre_unmap_fail = Some(timeout);
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, base + page, page, &UUID_A),
+        timeout.0
+    );
+    assert_eq!(checked_maps(&file), [(0, base, base + len - 1, 0)]);
+    assert!(
+        !mock
+            .taken()
+            .iter()
+            .any(|m| m.starts_with("quarantine_uninvalidated_va_space")),
+        "PreUnmapFailed(TIMEOUT) must not quarantine the GPU VA space"
+    );
+
+    // 2. Head trim hitting PreUnmapFailed(TIMEOUT) also preserves mapping records intact.
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, base + len - page, page, &UUID_A),
+        timeout.0
+    );
+    assert_eq!(checked_maps(&file), [(0, base, base + len - 1, 0)]);
+    mock.taken();
+
+    // 3. Clearing the failure lets the unmap succeed normally.
+    mock.pre_unmap_fail = None;
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, base + page, page, &UUID_A),
+        0
+    );
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, base, base + page - 1, 0),
+            (0, base + 2 * page, base + len - 1, 2 * page),
+        ]
     );
 }

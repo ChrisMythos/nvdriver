@@ -17,8 +17,8 @@ use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPa
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
     Backend, ChannelInfo, ChannelResource, ChannelStop, Environment, ExternalHostMapFailure,
-    GpuProperties, KernelFile, Protection, QuarantineOutcome, RmUserObject, TreeHold, Vma,
-    FILE_CHANNELS, FILE_RANGES,
+    GpuProperties, KernelFile, Protection, QuarantineOutcome, RmUserObject, TreeHold, UnmapOutcome,
+    Vma, FILE_CHANNELS, FILE_RANGES,
 };
 use nv_rs_core::uvm::{mmu_v2, mmu_v3};
 
@@ -127,6 +127,8 @@ struct PtPage {
     big_children: *mut u32,
     level: u8,
     coherent: bool,
+    /// Aperture of this page table (`true` = GPU video memory / FB, `false` = host system memory).
+    video: bool,
 }
 
 impl PtPage {
@@ -137,8 +139,15 @@ impl PtPage {
     /// `uvm_pascal_mmu.c:92-112`; 620.73.04 `uvm_hopper_mmu.c:406-442`, `uvm_turing_mmu.c:91-115`).
     #[inline]
     fn is_video(&self) -> bool {
-        false
+        self.video
     }
+}
+
+/// Failure reason for a pre-unmap / pre-replace boundary split or small-table preparation step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitPrepErr {
+    NoMemory,
+    TlbTimeout,
 }
 
 /// Frees a directory's child array ([`PtPage::children`]); null is a no-op.
@@ -265,6 +274,7 @@ impl SysmemPageTree {
             big_children: ptr::null_mut(),
             level,
             coherent,
+            video: false,
         }) else {
             unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys, coherent) };
             free_children(pending_split.cast());
@@ -684,16 +694,20 @@ impl SysmemPageTree {
     /// it split, `Some(false)` when the entry holds no valid 2 MiB PTE, `None` when the split did not happen or did
     /// not complete (no memory, no invalidate in this context, an invalidate that timed out, a lost record): every
     /// page of the window then still translates as before the call.
-    fn split_2m(&mut self, p0: usize, i0: u16, tlb: SplitTlb) -> Option<bool> {
+    fn split_2m_checked(&mut self, p0: usize, i0: u16, tlb: SplitTlb) -> Result<bool, SplitPrepErr> {
         let mut entry = Pde0Slot::new(self, p0, i0, tlb);
         match pde0_split::split_2m(&mut entry) {
-            Split2m::NotNeeded => Some(false),
-            Split2m::Split => Some(true),
-            Split2m::InvalidateFailed
-            | Split2m::NoMemory
-            | Split2m::SplitUnavailable
-            | Split2m::UnmappedUnknown => None,
+            Split2m::NotNeeded => Ok(false),
+            Split2m::Split => Ok(true),
+            Split2m::InvalidateFailed => Err(SplitPrepErr::TlbTimeout),
+            Split2m::NoMemory | Split2m::SplitUnavailable | Split2m::UnmappedUnknown => {
+                Err(SplitPrepErr::NoMemory)
+            }
         }
+    }
+
+    fn split_2m(&mut self, p0: usize, i0: u16, tlb: SplitTlb) -> Option<bool> {
+        self.split_2m_checked(p0, i0, tlb).ok()
     }
 
     /// The 4 KiB table of PDE0 `(p0, i0)`, attached if missing: to an empty entry, or beside the entry's 64 KiB table,
@@ -1152,12 +1166,12 @@ impl SysmemPageTree {
         split_2m: bool,
         tlb: SplitTlb,
         changed: &mut bool,
-    ) -> bool {
+    ) -> Result<(), SplitPrepErr> {
         let Some((p0, i0)) = self.pde0_of(va) else {
-            return true;
+            return Ok(());
         };
-        if split_2m && tlb != SplitTlb::Unavailable && self.split_2m(p0, i0, tlb).is_none() {
-            return false;
+        if split_2m && tlb != SplitTlb::Unavailable {
+            let _ = self.split_2m_checked(p0, i0, tlb)?;
         }
         if ((va & (PAGE_64K - 1)) != 0 || remain < PAGE_64K)
             && let Some(bp) = self.find_big_child(p0, i0)
@@ -1166,22 +1180,22 @@ impl SysmemPageTree {
             let big_idx = (ip >> 4) as u32;
             if self.read64(bp, big_idx * 8) & mmu_v2::PTE_VALID_TRUE != 0 {
                 if tlb == SplitTlb::Unavailable {
-                    return false;
+                    return Err(SplitPrepErr::TlbTimeout);
                 }
                 let had_small = self.find_child(p0, i0).is_some();
                 let Some(pt) = self.attach_small_table(p0, i0) else {
-                    return false;
+                    return Err(SplitPrepErr::NoMemory);
                 };
                 if !had_small {
                     *changed = true;
                 }
                 if !self.split_64k_if_valid(p0, i0, va, pt, false, tlb) {
-                    return false;
+                    return Err(SplitPrepErr::TlbTimeout);
                 }
                 *changed = true;
             }
         }
-        true
+        Ok(())
     }
 
     /// Shared boundary pre-split helper: splits partial 2 MiB boundaries when `allow_2m_split` is
@@ -1192,21 +1206,23 @@ impl SysmemPageTree {
         length: u64,
         allow_2m_split: bool,
         tlb: SplitTlb,
-    ) -> (bool, bool) {
+    ) -> (Result<(), SplitPrepErr>, bool) {
         if !self.active || length == 0 {
-            return (true, false);
+            return (Ok(()), false);
         }
         let mut changed = false;
         let head_partial_2m = allow_2m_split && ((base & (PAGE_2M - 1)) != 0 || length < PAGE_2M);
-        if !self.prepare_partial_unmap_at(base, length, head_partial_2m, tlb, &mut changed) {
-            return (false, changed);
+        if let Err(err) =
+            self.prepare_partial_unmap_at(base, length, head_partial_2m, tlb, &mut changed)
+        {
+            return (Err(err), changed);
         }
         let end_inclusive = base.saturating_add(length - 1);
         let tail_2m = end_inclusive & !(PAGE_2M - 1);
         if tail_2m > base {
             let tail_2m_remain = end_inclusive - tail_2m + 1;
             if tail_2m_remain < PAGE_2M
-                && !self.prepare_partial_unmap_at(
+                && let Err(err) = self.prepare_partial_unmap_at(
                     tail_2m,
                     tail_2m_remain,
                     allow_2m_split,
@@ -1214,7 +1230,7 @@ impl SysmemPageTree {
                     &mut changed,
                 )
             {
-                return (false, changed);
+                return (Err(err), changed);
             }
         }
         let tail_64k = end_inclusive & !(PAGE_64K - 1);
@@ -1223,7 +1239,7 @@ impl SysmemPageTree {
             let in_partial_2m = tail_2m <= base || (end_inclusive - tail_2m + 1) < PAGE_2M;
             if tail_64k_remain < PAGE_64K
                 && in_partial_2m
-                && !self.prepare_partial_unmap_at(
+                && let Err(err) = self.prepare_partial_unmap_at(
                     tail_64k,
                     tail_64k_remain,
                     false,
@@ -1231,18 +1247,24 @@ impl SysmemPageTree {
                     &mut changed,
                 )
             {
-                return (false, changed);
+                return (Err(err), changed);
             }
         }
-        (true, changed)
+        (Ok(()), changed)
     }
 
     /// Pre-splits any 2 MiB or 64 KiB PTE covering the partial head or tail boundaries of
     /// `[base, base + length)` into 4 KiB PTEs without modifying any mapped translations
     /// (2 MiB PTEs only when `tlb` allows the split's invalidates: [`Self::prepare_partial_unmap_at`]).
-    /// Returns `(ok, changed)` so callers invalidate TLBs iff a 64 KiB split rewrote a PDE/PTE
-    /// (including when an earlier boundary split succeeded before a later allocation failed).
-    fn prepare_unmap_boundaries(&mut self, base: u64, length: u64, tlb: SplitTlb) -> (bool, bool) {
+    /// Returns `(res, changed)` so callers invalidate TLBs iff a 64 KiB split rewrote a PDE/PTE
+    /// (including when an earlier boundary split succeeded before a later failure) and distinguish
+    /// allocation OOM from split intermediate-invalidate timeout.
+    fn prepare_unmap_boundaries(
+        &mut self,
+        base: u64,
+        length: u64,
+        tlb: SplitTlb,
+    ) -> (Result<(), SplitPrepErr>, bool) {
         self.prepare_unmap_boundaries_opt(base, length, true, tlb)
     }
 
@@ -1250,16 +1272,20 @@ impl SysmemPageTree {
     /// translation (`big_pt` or 2 MiB PTE) without a 4 KiB small table already has a 4 KiB small
     /// table attached, without altering any existing translations. Skips unpopulated higher-level
     /// page directories by their VA stride so sparse spans never iterate empty 2 MiB windows.
-    /// A 2 MiB PTE is split with its own checked invalidates ([`Self::split_2m`]); the caller holds
-    /// `nv_rs_rmapi_lock` (the map ioctl). Returns `(ok, changed)` so callers invalidate TLBs iff a
-    /// 4 KiB table was attached beside a 64 KiB one.
-    fn prepare_replace_small_tables(&mut self, base: u64, length: u64) -> (bool, bool) {
+    /// A 2 MiB PTE is split with its own checked invalidates ([`Self::split_2m_checked`]); the
+    /// caller holds `nv_rs_rmapi_lock` (the map ioctl). Returns `(res, changed)` so callers
+    /// invalidate TLBs iff a 4 KiB table was attached beside a 64 KiB one.
+    fn prepare_replace_small_tables(
+        &mut self,
+        base: u64,
+        length: u64,
+    ) -> (Result<(), SplitPrepErr>, bool) {
         const PDE0_SPAN: u64 = 1u64 << 29;
         const PDE1_SPAN: u64 = 1u64 << 38;
         const PDE2_SPAN: u64 = 1u64 << 47;
         const PDE3_SPAN: u64 = 1u64 << 56;
         if !self.active || length == 0 {
-            return (true, false);
+            return (Ok(()), false);
         }
         let mut changed = false;
         let end = base.saturating_add(length - 1);
@@ -1273,11 +1299,13 @@ impl SysmemPageTree {
                             if self.find_child(p0, i0).is_none() {
                                 if self.find_big_child(p0, i0).is_some() {
                                     if self.attach_small_table(p0, i0).is_none() {
-                                        return (false, changed);
+                                        return (Err(SplitPrepErr::NoMemory), changed);
                                     }
                                     changed = true;
-                                } else if self.split_2m(p0, i0, SplitTlb::Locked).is_none() {
-                                    return (false, changed);
+                                } else if let Err(err) =
+                                    self.split_2m_checked(p0, i0, SplitTlb::Locked)
+                                {
+                                    return (Err(err), changed);
                                 }
                             }
                             PAGE_2M
@@ -1301,7 +1329,7 @@ impl SysmemPageTree {
             }
             va = next;
         }
-        (true, changed)
+        (Ok(()), changed)
     }
 
     /// Unmaps `[base, base + length)` under `nv_rs_rmapi_lock` ([`Self::unmap_range_in`]).
@@ -1315,9 +1343,10 @@ impl SysmemPageTree {
     /// pages are recorded instead. `false` when a 4 KiB table, intermediate 64 KiB split invalidate, or record failed:
     /// any 64 KiB split failing leaves the range unchanged, a record failing leaves the pages before it unmapped.
     fn unmap_range_in(&mut self, base: u64, length: u64, tlb: SplitTlb) -> bool {
-        if !self
+        if self
             .prepare_unmap_boundaries_opt(base, length, false, tlb)
             .0
+            .is_err()
         {
             return false;
         }
@@ -1461,6 +1490,17 @@ impl SysmemPageTree {
             self.tlb_rollback_pending = false;
         }
         ok
+    }
+
+    fn flush_prepare_tlb_checked(&mut self) -> Result<(), NvStatus> {
+        #[cfg(test)]
+        if tests::tlb_invalidate_result().is_some() {
+            return self.flush_tlb_checked();
+        }
+        if self.gpu_id == 0 {
+            return Ok(());
+        }
+        self.flush_tlb_checked()
     }
 
     fn flush_tlb_checked(&mut self) -> Result<(), NvStatus> {
@@ -2329,27 +2369,40 @@ struct KernelUvmBackend {
 }
 
 impl KernelUvmBackend {
-    fn record_split_pte_oom(&mut self) -> NvStatus {
+    fn record_split_prep_err(&mut self, err: SplitPrepErr) -> NvStatus {
+        let (stage, st) = match err {
+            SplitPrepErr::NoMemory => (c"split-pte".as_ptr(), status::NO_MEMORY),
+            SplitPrepErr::TlbTimeout => (c"split-tlb".as_ptr(), nv_rs_core::rmapi::status::TIMEOUT),
+        };
         self.diagnostic = ExternalMapDiagnostic {
-            stage: c"split-pte".as_ptr(),
+            stage,
             gpu_minor: -1,
             mapped_bytes: 0,
         };
-        status::NO_MEMORY
+        st
     }
 
     fn finish_prepare_step(
         &mut self,
-        gpu_id: u32,
-        root_phys: u64,
-        ok: bool,
+        tree: &mut SysmemPageTree,
+        prep: Result<(), SplitPrepErr>,
         changed: bool,
     ) -> NvStatus {
-        if changed {
-            unsafe { rmapi_node::flush_gpu_tlb(gpu_id, root_phys) };
+        let mut flush_err = None;
+        if changed && let Err(st) = tree.flush_prepare_tlb_checked() {
+            tree.tlb_rollback_pending = true;
+            flush_err = Some(st);
         }
-        if !ok {
-            return self.record_split_pte_oom();
+        if let Err(err) = prep {
+            return self.record_split_prep_err(err);
+        }
+        if let Some(st) = flush_err {
+            self.diagnostic = ExternalMapDiagnostic {
+                stage: c"split-tlb".as_ptr(),
+                gpu_minor: -1,
+                mapped_bytes: 0,
+            };
+            return st;
         }
         status::OK
     }
@@ -2743,9 +2796,8 @@ impl Backend for KernelUvmBackend {
         length: u64,
     ) -> Result<NvStatus, Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            let (gpu_id, root_phys) = (tree.gpu_id, tree.root_phys);
-            let (ok, changed) = tree.prepare_unmap_boundaries(base, length, SplitTlb::Locked);
-            return Ok(self.finish_prepare_step(gpu_id, root_phys, ok, changed));
+            let (prep, changed) = tree.prepare_unmap_boundaries(base, length, SplitTlb::Locked);
+            return Ok(self.finish_prepare_step(tree, prep, changed));
         }
         Ok(status::OK)
     }
@@ -2757,9 +2809,8 @@ impl Backend for KernelUvmBackend {
         length: u64,
     ) -> Result<NvStatus, Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            let (gpu_id, root_phys) = (tree.gpu_id, tree.root_phys);
-            let (ok, changed) = tree.prepare_replace_small_tables(base, length);
-            return Ok(self.finish_prepare_step(gpu_id, root_phys, ok, changed));
+            let (prep, changed) = tree.prepare_replace_small_tables(base, length);
+            return Ok(self.finish_prepare_step(tree, prep, changed));
         }
         Ok(status::OK)
     }
@@ -2770,24 +2821,34 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<NvStatus, Unavailable> {
+        Ok(self
+            .unmap_external_checked(gpu_va_space, base, length)?
+            .status())
+    }
+
+    fn unmap_external_checked(
+        &mut self,
+        gpu_va_space: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<UnmapOutcome, Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            // Split a 2 MiB or 64 KiB PTE that the range covers only in part before anything is unmapped, so a
-            // split without memory returns NO_MEMORY with every translation of the range still in place.
-            let (ok, changed) = tree.prepare_unmap_boundaries(base, length, SplitTlb::Locked);
-            if !ok {
-                if changed {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-                }
-                return Ok(self.record_split_pte_oom());
+            // Split a 2 MiB or 64 KiB PTE that the range covers only in part before anything is
+            // unmapped, so a split OOM or intermediate-invalidate timeout returns PreUnmapFailed
+            // with every translation of the range still in place.
+            let (prep, changed) = tree.prepare_unmap_boundaries(base, length, SplitTlb::Locked);
+            if prep.is_err() {
+                let st = self.finish_prepare_step(tree, prep, changed);
+                return Ok(UnmapOutcome::PreUnmapFailed(st));
             }
             // With the boundaries split this records no page under a 2 MiB PTE, so it cannot run out of memory.
             let _ = tree.unmap_range(base, length);
             if let Err(st) = tree.flush_tlb_checked() {
                 tree.tlb_rollback_pending = true;
-                return Ok(st);
+                return Ok(UnmapOutcome::PostUnmapUnconfirmed(st));
             }
         }
-        Ok(status::OK)
+        Ok(UnmapOutcome::Ok)
     }
 
     fn pin_external(
@@ -5484,6 +5545,7 @@ mod tests {
     fn unmap_external_range(tree: &mut SysmemPageTree, base: u64, length: u64) -> bool {
         tree.prepare_unmap_boundaries(base, length, SplitTlb::Locked)
             .0
+            .is_ok()
             && tree.unmap_range(base, length)
     }
 
@@ -5960,7 +6022,7 @@ mod tests {
             // A repeat preflight on an already-4 KiB table rewrites no PTEs.
             assert_eq!(
                 tree.prepare_unmap_boundaries(base, PAGE_4K, SplitTlb::Locked),
-                (true, false)
+                (Ok(()), false)
             );
         }
         // Once boundary split succeeded, unmap_external needs zero further page-table allocations.
@@ -6123,7 +6185,7 @@ mod tests {
             // sparse span (absent higher directories are skipped by stride).
             assert_eq!(
                 tree.prepare_replace_small_tables(base, 128u64 << 30),
-                (true, false)
+                (Ok(()), false)
             );
         }
         {
@@ -6301,5 +6363,121 @@ mod tests {
                 run_split_64k_two_phase_case(true, 1);
             });
         });
+    }
+
+    #[test]
+    fn pt_page_video_aperture_routes_through_is_video_into_pde_and_pde_big() {
+        let mut pools = SemaphorePoolTable::new();
+        for v3 in [false, true] {
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.v3 = v3;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            let sys_idx = tree.alloc_page(4).unwrap();
+            let vid_idx = tree.alloc_page(4).unwrap();
+            tree.pages.as_mut_slice()[vid_idx].video = true;
+
+            let sys_page = tree.pages.as_slice()[sys_idx];
+            let vid_page = tree.pages.as_slice()[vid_idx];
+            assert!(!sys_page.is_video());
+            assert!(vid_page.is_video());
+
+            assert_eq!(
+                tree.pde(vid_page.phys, vid_page.is_video()),
+                if v3 {
+                    mmu_v3::make_single_pde(Some((vid_page.phys, true)), false)
+                } else {
+                    mmu_v2::make_single_pde(vid_page.phys, true)
+                }
+            );
+            assert_eq!(
+                tree.pde_big(vid_page.phys, vid_page.is_video()),
+                if v3 {
+                    mmu_v3::make_dual_pde(Some((vid_page.phys, true)), None, false)[0]
+                } else {
+                    mmu_v2::make_dual_pde_big(vid_page.phys, true)
+                }
+            );
+            assert_ne!(
+                tree.pde_big(vid_page.phys, vid_page.is_video()),
+                tree.pde_big(vid_page.phys, false)
+            );
+            tree.destroy(&mut pools);
+        }
+        pools.pools.clear_and_free();
+    }
+
+    #[test]
+    fn prepare_step_flush_timeout_marks_rollback_and_split_timeout_is_pre_unmap_failed() {
+        let page_trees = PageTreesTestGuard::lock();
+        const TOKEN: u64 = 0x109;
+        let base = 0x3_0000_0000u64;
+        let phys_64k = 0x5_0000_0000u64;
+
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.token = TOKEN;
+        tree.owner = 1;
+        assert_eq!(tree.alloc_page(0), Some(0));
+
+        let mut dma_buf = [0u64; 512];
+        map_external_sysmem_runs_into(
+            &mut tree,
+            &mut dma_buf,
+            base,
+            PAGE_64K,
+            0,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v2::PTE_KIND_GENERIC_16BX2,
+            |_page, out| {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = phys_64k + (i as u64) * PAGE_4K;
+                }
+                0
+            },
+        )
+        .unwrap();
+        let expected_64k = expected_sysmem_pte(phys_64k, false);
+        page_trees.push(tree);
+
+        let mut backend = KernelUvmBackend::default();
+
+        // 1. Prepare-replace attaches a 4 KiB small table (changed=true); if its TLB flush times
+        //    out, finish_prepare_step reports TIMEOUT and marks tlb_rollback_pending.
+        {
+            let _tlb = TlbInvalidateGuard::fails();
+            assert_eq!(
+                backend.prepare_external_replace_tables(TOKEN, base, PAGE_64K),
+                Ok(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            assert!(tree.tlb_rollback_pending);
+            let (p0, i0) = tree.pde0_of(base).unwrap();
+            assert!(tree.find_child(p0, i0).is_some());
+            assert_eq!(tree.read64(tree.find_big_child(p0, i0).unwrap(), 0), expected_64k);
+        }
+
+        // 2. With the 4 KiB small table already present, unmap_external_checked on a partial 4 KiB
+        //    subrange whose intermediate 64K split invalidate times out returns PreUnmapFailed(TIMEOUT)
+        //    (NOT NO_MEMORY and NOT PostUnmapUnconfirmed), leaving the 64 KiB PTE intact.
+        {
+            let _tlb = TlbInvalidateGuard::fails();
+            assert_eq!(
+                backend.unmap_external_checked(TOKEN, base, PAGE_4K),
+                Ok(UnmapOutcome::PreUnmapFailed(
+                    nv_rs_core::rmapi::status::TIMEOUT
+                ))
+            );
+            let stage = unsafe { core::ffi::CStr::from_ptr(backend.diagnostic.stage) };
+            assert_eq!(stage, c"split-tlb");
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            let (p0, i0) = tree.pde0_of(base).unwrap();
+            assert_eq!(tree.read64(tree.find_big_child(p0, i0).unwrap(), 0), expected_64k);
+        }
     }
 }
