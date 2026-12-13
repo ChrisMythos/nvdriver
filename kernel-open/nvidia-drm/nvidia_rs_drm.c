@@ -5,12 +5,13 @@
  *
  * Pairs directly with standalone `nvidia_rs_modeset.ko` (zero stock companion
  * modules required) and implements the complete NVIDIA 580.178.04
- * `nvidia-drm-ioctl.h` UAPI (all 24 DRM_IOCTL_NVIDIA_* ioctls, exact command
- * numbers 0x00..0x18 and exact struct layouts), multi-GPU PCI binding, Mesa GBM
- * auto-discovery (`compat_drm_name=1` -> `"nvidia-drm"`), Atomic KMS (CRTCs,
- * Planes with NVIDIA BlockLinear 2D modifiers, Encoders, Connectors + live EDID,
- * Framebuffers, Dumb Buffers, Vblank), PRIME DMA-BUF import/export, SEMSURF
- * `dma_fence`/`sync_file` explicit sync, and boot `simpledrm`/`efifb` handoff.
+ * `nvidia-drm-ioctl.h` UAPI (all 24 DRM_IOCTL_NVIDIA_* ioctls 0x00..0x18) plus
+ * R620 explicit-sync syncobj ioctls (0x1d/0x1e), multi-GPU PCI binding, Mesa GBM
+ * auto-discovery (`compat_drm_name=1` -> `"nvidia-drm"`), Atomic KMS (CRTCs with
+ * GAMMA_LUT/DEGAMMA_LUT/CTM and VRR_ENABLED, Planes with NVIDIA BlockLinear 2D
+ * modifiers, Encoders, Connectors + live EDID + vrr_capable, Framebuffers, Dumb
+ * Buffers, Vblank), PRIME DMA-BUF import/export, SEMSURF `dma_fence`/`sync_file`/
+ * `drm_syncobj` explicit sync, and boot `simpledrm`/`efifb` handoff.
  */
 #include <linux/atomic.h>
 #include <linux/capability.h>
@@ -18,6 +19,7 @@
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
+#include <linux/dma-fence-chain.h>
 #include <linux/dma-resv.h>
 #include <linux/file.h>
 #ifdef NV_RS_HAVE_LINUX_IOSYS_MAP_H
@@ -31,7 +33,6 @@
 #include <linux/overflow.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
-#include <linux/refcount.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
@@ -51,6 +52,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_drv.h>
@@ -68,6 +70,7 @@
 #include <drm/drm_plane.h>
 #include <drm/drm_prime.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_syncobj.h>
 #include <drm/drm_vblank.h>
 
 #ifdef NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H
@@ -104,7 +107,7 @@ MODULE_PARM_DESC(compat_drm_name,
 		 "Report DRM driver name \"nvidia-drm\" for Mesa GBM/EGL auto-discovery (default 1; 0=\"nvidia-rs-drm\")");
 
 /* =========================================================================
- * Exact 580.178.04 nvidia-drm-ioctl.h UAPI definitions (ALL 24 ioctls)
+ * Exact 580.178.04 + R620 nvidia-drm UAPI definitions (24 x 580 + 0x1d/0x1e)
  * ========================================================================= */
 
 #define DRM_NVIDIA_GET_CRTC_CRC32                   0x00
@@ -131,6 +134,8 @@ MODULE_PARM_DESC(compat_drm_name,
 #define DRM_NVIDIA_SEMSURF_FENCE_WAIT               0x16
 #define DRM_NVIDIA_SEMSURF_FENCE_ATTACH             0x17
 #define DRM_NVIDIA_GET_DRM_FILE_UNIQUE_ID           0x18
+#define DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT  0x1d
+#define DRM_NVIDIA_SYNCOBJ_GET_SYNCFD               0x1e
 
 #define NV_GEM_ALLOC_NO_SCANOUT                     (1U << 0)
 
@@ -303,6 +308,19 @@ struct drm_nvidia_get_drm_file_unique_id_params {
 	u64 id;
 };
 
+struct drm_nvidia_semsurf_export_to_syncobj_point_params {
+	u32 fence_context_handle;
+	u32 syncobj_handle;
+	u64 wait_value;
+	u64 syncobj_point;
+};
+
+struct drm_nvidia_syncobj_get_syncfd_params {
+	u32 syncobj_handle;
+	s32 fd;
+	u64 syncobj_point;
+};
+
 #define DRM_IOCTL_NVIDIA_GET_CRTC_CRC32 \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_GET_CRTC_CRC32, \
 		 struct drm_nvidia_get_crtc_crc32_params)
@@ -373,6 +391,12 @@ struct drm_nvidia_get_drm_file_unique_id_params {
 #define DRM_IOCTL_NVIDIA_GET_DRM_FILE_UNIQUE_ID \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_GET_DRM_FILE_UNIQUE_ID, \
 		 struct drm_nvidia_get_drm_file_unique_id_params)
+#define DRM_IOCTL_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT, \
+		struct drm_nvidia_semsurf_export_to_syncobj_point_params)
+#define DRM_IOCTL_NVIDIA_SYNCOBJ_GET_SYNCFD \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_SYNCOBJ_GET_SYNCFD, \
+		 struct drm_nvidia_syncobj_get_syncfd_params)
 
 /* =========================================================================
  * Internal Driver Data Structures
@@ -394,12 +418,26 @@ struct nv_rs_drm_crtc {
 	u32 head;
 	struct mutex cursor_lock;
 	u32 hw_cursor_fb_id;
+	bool vrr_enabled;
+	bool color_mgmt_supported;
+	bool color_dirty;
+	bool degamma_lut_enabled;
+	bool gamma_lut_enabled;
+	bool ctm_enabled;
+	u32 degamma_lut_len;
+	u32 gamma_lut_len;
+	s32 ctm_csc[3][4];
+	u64 color_seq;
 };
 
 struct nv_rs_drm_connector {
 	struct drm_connector base;
 	struct drm_encoder encoder;
 	struct nv_rs_kms_connector_info info;
+	bool vrr_prop_attached;
+	bool vrr_capable;
+	u16 vrr_min_hz;
+	u16 vrr_max_hz;
 };
 
 struct nv_rs_drm_device {
@@ -1128,7 +1166,7 @@ static void nv_rs_fence_release(struct dma_fence *fence)
 	if (nv_rs_fence_wq)
 		queue_work(nv_rs_fence_wq, &nf->release_work);
 	else
-		nv_rs_fence_release_work(&nf->release_work);
+		schedule_work(&nf->release_work);
 }
 
 static const struct dma_fence_ops nv_rs_semsurf_fence_ops = {
@@ -1692,7 +1730,7 @@ static void nv_rs_semsurf_wait_cb_fn(struct dma_fence *fence,
 }
 
 /* =========================================================================
- * All 24 DRM_IOCTL_NVIDIA_* Handlers (Exact 580.178.04 ABI)
+ * DRM_IOCTL_NVIDIA_* Handlers (24 x 580.178.04 + R620 0x1d/0x1e Syncobj)
  * ========================================================================= */
 
 static int nv_rs_ioctl_get_dev_info(struct drm_device *dev, void *data,
@@ -1801,6 +1839,14 @@ extern int nv_rs_drm_validate_gem_import_userspace(u64 address, u64 size, u64 pa
 						   u64 *out_pages_count);
 extern int nv_rs_drm_validate_gem_export_dmabuf(u8 modeset_enabled, u32 pad, u32 obj_type,
 						u64 nvkms_params_ptr, u64 nvkms_params_size);
+extern int nv_rs_drm_validate_semsurf_export_to_syncobj_point(u8 modeset_enabled, u32 ctx_type,
+							      u8 syncobj_found);
+extern int nv_rs_drm_validate_syncobj_get_syncfd(u8 modeset_enabled, u8 syncobj_found);
+extern int nv_rs_drm_validate_color_mgmt(u64 degamma_bytes, u64 ctm_bytes, u64 gamma_bytes);
+extern int nv_rs_drm_ctm_to_csc(const u64 *ctm_matrix_9, s32 *out_csc_12);
+extern u8 nv_rs_drm_parse_edid_vrr(u32 conn_type, const u8 *edid, u32 edid_len,
+				   u8 dp_msa_timing_par_ignored,
+				   u16 *out_min_hz, u16 *out_max_hz);
 
 static int nv_rs_ioctl_gem_alloc_nvkms_memory(struct drm_device *dev, void *data,
 					      struct drm_file *file_priv)
@@ -2425,13 +2471,17 @@ static int nv_rs_ioctl_semsurf_fence_ctx_create(struct drm_device *dev,
 		ret = -EOPNOTSUPP;
 		goto out_exit;
 	}
-	if (p->nvkms_params_ptr && p->nvkms_params_size == 16U && nv_kms.semsurf_import) {
+	if (p->nvkms_params_ptr) {
 		struct {
 			u32 rm_client;
 			u32 rm_object;
 			u64 size;
 		} imp;
 
+		if (p->nvkms_params_size != sizeof(imp) || !nv_kms.semsurf_import) {
+			ret = -EINVAL;
+			goto out_exit;
+		}
 		if (copy_from_user(&imp, (void __user *)(uintptr_t)p->nvkms_params_ptr,
 				   sizeof(imp))) {
 			ret = -EFAULT;
@@ -2443,8 +2493,8 @@ static int nv_rs_ioctl_semsurf_fence_ctx_create(struct drm_device *dev,
 	} else {
 		ss = nv_kms.semsurf_create(nv_dev->kms_dev, PAGE_SIZE);
 	}
-	if (!ss) {
-		ret = -ENOMEM;
+	if (IS_ERR_OR_NULL(ss)) {
+		ret = IS_ERR(ss) ? PTR_ERR(ss) : -ENOMEM;
 		goto out_exit;
 	}
 
@@ -2483,13 +2533,31 @@ out_exit:
 	return ret;
 }
 
+static int nv_rs_create_sync_file_fd(struct dma_fence *fence)
+{
+	struct sync_file *sync_file;
+	int fd;
+
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0)
+		return fd;
+
+	sync_file = sync_file_create(fence);
+	if (!sync_file) {
+		put_unused_fd(fd);
+		return -ENOMEM;
+	}
+
+	fd_install(fd, sync_file->file);
+	return fd;
+}
+
 static int nv_rs_ioctl_semsurf_fence_create(struct drm_device *dev, void *data,
 					    struct drm_file *file_priv)
 {
 	struct drm_nvidia_semsurf_fence_create_params *p = data;
 	struct drm_gem_object *ctx_obj;
 	struct dma_fence *fence;
-	struct sync_file *sync_file;
 	int idx, fd, ret = 0;
 
 	if (!drm_dev_enter(dev, &idx))
@@ -2507,22 +2575,13 @@ static int nv_rs_ioctl_semsurf_fence_create(struct drm_device *dev, void *data,
 		goto out_put_ctx;
 	}
 
-	fd = get_unused_fd_flags(O_CLOEXEC);
+	fd = nv_rs_create_sync_file_fd(fence);
+	dma_fence_put(fence);
 	if (fd < 0) {
 		ret = fd;
-		dma_fence_put(fence);
 		goto out_put_ctx;
 	}
 
-	sync_file = sync_file_create(fence);
-	dma_fence_put(fence);
-	if (!sync_file) {
-		put_unused_fd(fd);
-		ret = -ENOMEM;
-		goto out_put_ctx;
-	}
-
-	fd_install(fd, sync_file->file);
 	p->fd = fd;
 out_put_ctx:
 	drm_gem_object_put(ctx_obj);
@@ -2690,6 +2749,163 @@ out:
 	drm_gem_object_put(buf_obj);
 	drm_dev_exit(idx);
 	return ret;
+}
+
+static int nv_rs_ioctl_semsurf_export_to_syncobj_point(struct drm_device *dev,
+						       void *data,
+						       struct drm_file *file_priv)
+{
+#if defined(NV_RS_HAVE_DRM_SYNCOBJ_TIMELINE) || !defined(NV_RS_KBUILD_PROBED)
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	struct drm_nvidia_semsurf_export_to_syncobj_point_params *p = data;
+	struct drm_gem_object *ctx_obj = NULL;
+	struct nv_rs_gem_object *ctx_gem = NULL;
+	struct drm_syncobj *syncobj = NULL;
+	struct dma_fence_chain *chain = NULL;
+	struct dma_fence *fence = NULL;
+	u32 ctx_type = NV_GEM_OBJECT_UNKNOWN;
+	u8 kms_ready;
+	int idx, ret;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
+
+	kms_ready = (modeset && nv_dev->kms_dev) ? 1 : 0;
+	if (!kms_ready) {
+		ret = nv_rs_drm_validate_semsurf_export_to_syncobj_point(0, ctx_type, 0);
+		goto out_exit;
+	}
+
+	ctx_obj = drm_gem_object_lookup(file_priv, p->fence_context_handle);
+	if (ctx_obj) {
+		ctx_gem = to_nv_gem(ctx_obj);
+		if (ctx_gem->kind == NV_RS_GEM_FENCE_CTX)
+			ctx_type = ctx_gem->semsurf ? 3U : NV_GEM_OBJECT_UNKNOWN;
+		else if (ctx_gem->kind == NV_RS_GEM_PRIME_FENCE_CTX)
+			ctx_type = 4U; /* GemObjectType::PrimeFenceCtx */
+		else
+			ctx_type = (u32)ctx_gem->kind;
+	}
+	if (ctx_type != 3U) {
+		ret = nv_rs_drm_validate_semsurf_export_to_syncobj_point(kms_ready, ctx_type, 0);
+		goto out_put_ctx;
+	}
+
+	syncobj = drm_syncobj_find(file_priv, p->syncobj_handle);
+	ret = nv_rs_drm_validate_semsurf_export_to_syncobj_point(kms_ready, ctx_type,
+								 syncobj ? 1 : 0);
+	if (ret)
+		goto out_put_syncobj;
+
+	/* Always allocate a timeline chain and publish via drm_syncobj_add_point(),
+	 * including syncobj_point == 0, matching stock 620.73.04 nvidia-drm-fence.c:1883-1913.
+	 * Per Linux dma_fence_chain_init(), adding an out-of-order point (such as 0 after
+	 * a positive point) creates an unordered chain head inheriting the prior seqno,
+	 * binding lookups at that seqno to both the prior chain and the newly added fence
+	 * rather than replacing the syncobj fence. */
+#ifdef NV_RS_HAVE_DMA_FENCE_CHAIN_ALLOC
+	chain = dma_fence_chain_alloc();
+#else
+	chain = kzalloc(sizeof(*chain), GFP_KERNEL);
+#endif
+	if (!chain) {
+		ret = -ENOMEM;
+		goto out_put_syncobj;
+	}
+
+	fence = nv_rs_create_semsurf_fence(ctx_gem, p->wait_value,
+					   NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS);
+	if (IS_ERR(fence)) {
+		ret = PTR_ERR(fence);
+		fence = NULL;
+#ifdef NV_RS_HAVE_DMA_FENCE_CHAIN_ALLOC
+		dma_fence_chain_free(chain);
+#else
+		kfree(chain);
+#endif
+		chain = NULL;
+		goto out_put_syncobj;
+	}
+
+	drm_syncobj_add_point(syncobj, chain, fence, p->syncobj_point);
+
+	dma_fence_put(fence);
+	ret = 0;
+
+out_put_syncobj:
+	if (syncobj)
+		drm_syncobj_put(syncobj);
+out_put_ctx:
+	if (ctx_obj)
+		drm_gem_object_put(ctx_obj);
+out_exit:
+	drm_dev_exit(idx);
+	return ret;
+#else
+	(void)dev;
+	(void)data;
+	(void)file_priv;
+	return -EOPNOTSUPP;
+#endif
+}
+
+static int nv_rs_ioctl_syncobj_get_syncfd(struct drm_device *dev,
+					  void *data,
+					  struct drm_file *file_priv)
+{
+#if defined(NV_RS_HAVE_DRM_SYNCOBJ_TIMELINE) || !defined(NV_RS_KBUILD_PROBED)
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	struct drm_nvidia_syncobj_get_syncfd_params *p = data;
+	struct drm_syncobj *syncobj = NULL;
+	struct dma_fence *fence = NULL;
+	u8 kms_ready;
+	int idx, fd, ret;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
+
+	kms_ready = (modeset && nv_dev->kms_dev) ? 1 : 0;
+	if (!kms_ready) {
+		ret = nv_rs_drm_validate_syncobj_get_syncfd(0, 0);
+		goto out_exit;
+	}
+
+	syncobj = drm_syncobj_find(file_priv, p->syncobj_handle);
+	ret = nv_rs_drm_validate_syncobj_get_syncfd(kms_ready, syncobj ? 1 : 0);
+	if (ret)
+		goto out_put_syncobj;
+
+	ret = drm_syncobj_find_fence(file_priv, p->syncobj_handle, p->syncobj_point,
+				     0, &fence);
+	if (ret)
+		goto out_put_syncobj;
+	if (!fence) {
+		ret = -EINVAL;
+		goto out_put_syncobj;
+	}
+
+	fd = nv_rs_create_sync_file_fd(fence);
+	dma_fence_put(fence);
+	if (fd < 0) {
+		ret = fd;
+		goto out_put_syncobj;
+	}
+
+	p->fd = fd;
+	ret = 0;
+
+out_put_syncobj:
+	if (syncobj)
+		drm_syncobj_put(syncobj);
+out_exit:
+	drm_dev_exit(idx);
+	return ret;
+#else
+	(void)dev;
+	(void)data;
+	(void)file_priv;
+	return -EOPNOTSUPP;
+#endif
 }
 
 static int nv_rs_ioctl_get_crtc_crc32(struct drm_device *dev, void *data,
@@ -2923,6 +3139,10 @@ static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {
 			  nv_rs_ioctl_semsurf_fence_attach, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(NVIDIA_GET_DRM_FILE_UNIQUE_ID,
 			  nv_rs_ioctl_get_drm_file_unique_id, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT,
+			  nv_rs_ioctl_semsurf_export_to_syncobj_point, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(NVIDIA_SYNCOBJ_GET_SYNCFD,
+			  nv_rs_ioctl_syncobj_get_syncfd, DRM_RENDER_ALLOW),
 };
 
 /* =========================================================================
@@ -3344,6 +3564,25 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 		return 0;
 	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state))
 		return -EINVAL;
+	if (crtc_state->color_mgmt_changed) {
+		u64 degamma_bytes = crtc_state->degamma_lut ? crtc_state->degamma_lut->length : 0;
+		u64 ctm_bytes = crtc_state->ctm ? crtc_state->ctm->length : 0;
+		u64 gamma_bytes = crtc_state->gamma_lut ? crtc_state->gamma_lut->length : 0;
+		int ret = nv_rs_drm_validate_color_mgmt(degamma_bytes, ctm_bytes, gamma_bytes);
+
+		if (ret)
+			return ret;
+		if (crtc_state->ctm && crtc_state->ctm->data &&
+		    crtc_state->ctm->length == sizeof(struct drm_color_ctm)) {
+			const struct drm_color_ctm *drm_ctm =
+				(const struct drm_color_ctm *)crtc_state->ctm->data;
+			s32 tmp_csc[12];
+
+			ret = nv_rs_drm_ctm_to_csc(drm_ctm->matrix, tmp_csc);
+			if (ret)
+				return ret;
+		}
+	}
 	if (!crtc_state->enable)
 		return 0;
 	if (crtc_state->active &&
@@ -3408,6 +3647,75 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 	return 0;
 }
 
+static noinline int nv_rs_crtc_apply_color_mgmt(struct nv_rs_drm_device *nv_dev,
+						struct nv_rs_drm_crtc *nv_crtc,
+						const struct drm_crtc_state *crtc_state)
+{
+	struct nv_rs_kms_color_state color;
+	int rc;
+
+	if (!nv_dev->kms_dev || !crtc_state->active || !nv_crtc->color_mgmt_supported ||
+	    !nv_kms.set_lut)
+		return -EOPNOTSUPP;
+
+	memset(&color, 0, sizeof(color));
+	color.head = nv_crtc->head;
+
+	if (crtc_state->degamma_lut && crtc_state->degamma_lut->data &&
+	    crtc_state->degamma_lut->length >= sizeof(struct drm_color_lut)) {
+		u32 entries = (u32)(crtc_state->degamma_lut->length /
+				    sizeof(struct drm_color_lut));
+
+		if (entries <= NV_RS_KMS_LUT_MAX_ENTRIES) {
+			color.degamma_enabled = 1;
+			color.degamma_len = entries;
+			color.degamma_lut =
+				(const struct nv_rs_kms_lut_entry *)crtc_state->degamma_lut->data;
+		}
+	}
+
+	if (crtc_state->gamma_lut && crtc_state->gamma_lut->data &&
+	    crtc_state->gamma_lut->length >= sizeof(struct drm_color_lut)) {
+		u32 entries = (u32)(crtc_state->gamma_lut->length /
+				    sizeof(struct drm_color_lut));
+
+		if (entries <= NV_RS_KMS_LUT_MAX_ENTRIES) {
+			color.gamma_enabled = 1;
+			color.gamma_len = entries;
+			color.gamma_lut =
+				(const struct nv_rs_kms_lut_entry *)crtc_state->gamma_lut->data;
+		}
+	}
+
+	if (crtc_state->ctm && crtc_state->ctm->data &&
+	    crtc_state->ctm->length == sizeof(struct drm_color_ctm)) {
+		const struct drm_color_ctm *drm_ctm =
+			(const struct drm_color_ctm *)crtc_state->ctm->data;
+
+		if (nv_rs_drm_ctm_to_csc(drm_ctm->matrix, &color.ctm_csc[0][0]) != 0)
+			return -EINVAL;
+		color.ctm_enabled = 1;
+	}
+
+	rc = nv_kms.set_lut(nv_dev->kms_dev, &color);
+	if (rc != 0) {
+		pr_warn_ratelimited("nvidia_rs_drm: head %u color mgmt update failed (%d)\n",
+				    nv_crtc->head, rc);
+		return rc;
+	}
+
+	/* Only publish cached color state and clear dirty once the KMS backend succeeded. */
+	nv_crtc->degamma_lut_enabled = color.degamma_enabled != 0;
+	nv_crtc->degamma_lut_len = color.degamma_len;
+	nv_crtc->gamma_lut_enabled = color.gamma_enabled != 0;
+	nv_crtc->gamma_lut_len = color.gamma_len;
+	nv_crtc->ctm_enabled = color.ctm_enabled != 0;
+	memcpy(nv_crtc->ctm_csc, color.ctm_csc, sizeof(nv_crtc->ctm_csc));
+	nv_crtc->color_seq++;
+	nv_crtc->color_dirty = false;
+	return 0;
+}
+
 static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
 				     nv_rs_drm_atomic_state_t *state)
 {
@@ -3423,6 +3731,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct nv_rs_kms_head_commit commit;
 
 	(void)state;
+	to_nv_crtc(crtc)->vrr_enabled = false;
 	/* Detach scanout window and wait for Core UPDATE completion before
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
 	mutex_lock(&nv_crtc->cursor_lock);
@@ -3434,7 +3743,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 		commit.enable = 0;
 		for (tries = 0; tries < 3; tries++) {
 			rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
-			if (rc != -EBUSY)
+			if (rc != -EBUSY && rc != -EIO)
 				break;
 			usleep_range(1000, 2000);
 		}
@@ -3455,18 +3764,28 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	struct nv_rs_kms_head_commit commit;
 	unsigned long flags;
+	int head_commit_rc = 0;
+	bool head_applied = true;
+
+	if (crtc_state &&
+	    (crtc_state->color_mgmt_changed ||
+	     (crtc_state->active_changed && crtc_state->active)))
+		nv_crtc->color_dirty = true;
 
 	if (nv_dev->kms_dev && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
 		struct drm_plane_state *cs = crtc->cursor ? crtc->cursor->state : NULL;
+		bool conn_vrr_capable = false;
+		bool want_vrr;
+		u16 conn_vrr_min_hz = 0;
 		u32 ci;
 
 		memset(&commit, 0, sizeof(commit));
-		commit.head = to_nv_crtc(crtc)->head;
+		commit.head = nv_crtc->head;
 		commit.enable = 1;
 		commit.tearing = crtc_state->async_flip ? 1 : 0;
 
-		/* Resolve active connector's dpy_id, signal type, and SOR index. */
+		/* Resolve active connector's dpy_id, signal type, SOR index, and VRR cap. */
 		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
 			struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
 
@@ -3474,9 +3793,14 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit.dpy_id = nv_conn->info.dpy_id;
 				commit.connector_type = nv_conn->info.type;
 				commit.sor_index = nv_conn->info.sor_index;
+				conn_vrr_capable = nv_conn->vrr_capable;
+				conn_vrr_min_hz = nv_conn->vrr_min_hz;
 				break;
 			}
 		}
+		want_vrr = crtc_state->vrr_enabled && conn_vrr_capable;
+		commit.vrr_enabled = want_vrr ? 1 : 0;
+		commit.vrr_min_hz = want_vrr ? conn_vrr_min_hz : 0;
 
 		commit.mode.pixel_clock_khz = crtc_state->adjusted_mode.clock;
 		commit.mode.hdisplay = crtc_state->adjusted_mode.hdisplay;
@@ -3524,15 +3848,22 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 		}
 		{
-			int rc = 0, tries;
+			int tries;
+			bool any_scanout_applied = false;
 
 			for (tries = 0; tries < 3; tries++) {
-				rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
-				if (rc != -EBUSY)
+				commit.out_applied = 0;
+				commit.out_scanout_applied = 0;
+				head_commit_rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+				any_scanout_applied |= (commit.out_scanout_applied != 0);
+				if (head_commit_rc != -EBUSY)
 					break;
 				usleep_range(1000, 2000);
 			}
-			if (rc == 0) {
+			head_applied = any_scanout_applied;
+			if (head_applied)
+				nv_crtc->vrr_enabled = want_vrr;
+			if (head_commit_rc == 0) {
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
 					   (commit.cursor_mem && cs && cs->fb) ?
 					   cs->fb->base.id : 0);
@@ -3541,11 +3872,15 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				 * until hardware programming succeeds again. */
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
-						    commit.head, rc);
+						    commit.head, head_commit_rc);
 			}
 		}
 		mutex_unlock(&nv_crtc->cursor_lock);
 	}
+
+	if (head_applied && crtc_state && crtc_state->active &&
+	    nv_crtc->color_dirty && nv_crtc->color_mgmt_supported)
+		(void)nv_rs_crtc_apply_color_mgmt(nv_dev, nv_crtc, crtc_state);
 
 	if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
@@ -3572,6 +3907,9 @@ static const struct drm_crtc_funcs nv_rs_crtc_funcs = {
 	.reset                  = drm_atomic_helper_crtc_reset,
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
 	.atomic_destroy_state   = drm_atomic_helper_crtc_destroy_state,
+#ifdef NV_RS_HAVE_DRM_ATOMIC_HELPER_LEGACY_GAMMA_SET
+	.gamma_set              = drm_atomic_helper_legacy_gamma_set,
+#endif
 	.enable_vblank          = nv_rs_crtc_enable_vblank,
 	.disable_vblank         = nv_rs_crtc_disable_vblank,
 };
@@ -3600,6 +3938,43 @@ static int nv_rs_edid_read_block(void *context, u8 *buf, unsigned int block, siz
 }
 #endif
 
+static bool nv_rs_conn_hw_supports_vrr(struct nv_rs_drm_device *nv_dev,
+				       const struct nv_rs_drm_connector *nv_conn)
+{
+	u32 head, mask;
+
+	if (!nv_dev || !nv_dev->kms_dev || !nv_kms.get_head_features)
+		return false;
+	mask = nv_conn->encoder.possible_crtcs;
+	for (head = 0; head < nv_dev->num_heads; head++) {
+		if ((mask & (1U << head)) != 0U &&
+		    (nv_kms.get_head_features(nv_dev->kms_dev, head) &
+		     NV_RS_KMS_HEAD_FEAT_VRR) != 0U)
+			return true;
+	}
+	return false;
+}
+
+static void nv_rs_conn_update_vrr_capable(struct nv_rs_drm_connector *nv_conn,
+					  const u8 *edid_buf, u32 edid_len)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(nv_conn->base.dev);
+	u16 min_hz = 0, max_hz = 0;
+	bool capable = false;
+
+	if (edid_buf && edid_len >= 128 && nv_rs_conn_hw_supports_vrr(nv_dev, nv_conn))
+		capable = nv_rs_drm_parse_edid_vrr(nv_conn->info.type, edid_buf, edid_len,
+						   nv_conn->info.dp_msa_timing_par_ignored,
+						   &min_hz, &max_hz) != 0;
+	nv_conn->vrr_capable = capable;
+	nv_conn->vrr_min_hz = capable ? min_hz : 0;
+	nv_conn->vrr_max_hz = capable ? max_hz : 0;
+#if defined(NV_RS_HAVE_DRM_VRR_CAPABLE_PROP) || !defined(NV_RS_KBUILD_PROBED)
+	if (nv_conn->vrr_prop_attached)
+		drm_connector_set_vrr_capable_property(&nv_conn->base, capable);
+#endif
+}
+
 static int nv_rs_conn_get_modes(struct drm_connector *connector)
 {
 	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
@@ -3627,8 +4002,10 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 		drm_connector_update_edid_property(connector, (const struct edid *)edid_buf);
 		count = drm_add_edid_modes(connector, (struct edid *)edid_buf);
 #endif
+		nv_rs_conn_update_vrr_capable(nv_conn, edid_buf, edid_len);
 	} else {
 		/* A connected output may have lost its EDID since the previous probe. */
+		nv_rs_conn_update_vrr_capable(nv_conn, NULL, 0);
 #ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
 		drm_edid_connector_update(connector, NULL);
 #else
@@ -3663,18 +4040,32 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 						nv_conn->info.connected = conns[i].connected;
 						nv_conn->info.sor_index = conns[i].sor_index;
 						nv_conn->info.type = conns[i].type;
+						nv_conn->info.dp_msa_timing_par_ignored =
+							conns[i].dp_msa_timing_par_ignored;
 						break;
 					}
 				}
 				/* A full snapshot may have more displays than fit in conns. */
-				if (i == count && count < NV_RS_KMS_MAX_CONNECTORS)
+				if (i == count && count < NV_RS_KMS_MAX_CONNECTORS) {
 					nv_conn->info.connected = 0;
+					nv_conn->info.dp_msa_timing_par_ignored = 0;
+				}
 			}
 			kfree(conns);
 		}
 	}
-	return nv_conn->info.connected ? connector_status_connected
-				       : connector_status_disconnected;
+	if (!nv_conn->info.connected) {
+		nv_conn->info.dp_msa_timing_par_ignored = 0;
+		nv_conn->vrr_capable = false;
+		nv_conn->vrr_min_hz = 0;
+		nv_conn->vrr_max_hz = 0;
+#if defined(NV_RS_HAVE_DRM_VRR_CAPABLE_PROP) || !defined(NV_RS_KBUILD_PROBED)
+		if (nv_conn->vrr_prop_attached)
+			drm_connector_set_vrr_capable_property(connector, false);
+#endif
+		return connector_status_disconnected;
+	}
+	return connector_status_connected;
 }
 
 #ifdef NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST
@@ -3842,6 +4233,46 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	if (conn_count > NV_RS_KMS_MAX_CONNECTORS)
 		conn_count = NV_RS_KMS_MAX_CONNECTORS;
 
+	/* Gate CRTC color management AFTER query_connectors() populates
+	 * has_physical_connectors and BEFORE drm_dev_register() exposes properties. */
+	for (i = 0; i < nv_dev->num_heads; i++) {
+		if (nv_dev->kms_dev && nv_kms.set_lut && nv_kms.get_head_features &&
+		    (nv_kms.get_head_features(nv_dev->kms_dev, i) &
+		     NV_RS_KMS_HEAD_FEAT_COLOR_MGMT) != 0U) {
+			nv_dev->crtcs[i].color_mgmt_supported = true;
+			drm_crtc_enable_color_mgmt(&nv_dev->crtcs[i].base,
+						   NV_RS_KMS_LUT_MAX_ENTRIES,
+						   true,
+						   NV_RS_KMS_LUT_MAX_ENTRIES);
+			if (drm_mode_crtc_set_gamma_size(&nv_dev->crtcs[i].base,
+							 NV_RS_KMS_LUT_MAX_ENTRIES) != 0) {
+				pr_warn("nvidia_rs_drm: failed to set legacy gamma size for head %u\n", i);
+			} else {
+				struct drm_crtc *crtc = &nv_dev->crtcs[i].base;
+				u16 *r = crtc->gamma_store;
+
+				/* drm_mode_crtc_set_gamma_size() initializes entries as (i << 8)
+				 * which wraps at entry 256 for 1024-entry tables; populate a full
+				 * 16-bit identity ramp so GETGAMMA returns a valid curve. */
+				if (r && crtc->gamma_size > 1U) {
+					u16 *g = r + crtc->gamma_size;
+					u16 *b = g + crtc->gamma_size;
+					u32 j;
+
+					for (j = 0; j < crtc->gamma_size; j++) {
+						u16 v = (u16)((j * 65535U +
+							       (crtc->gamma_size - 1U) / 2U) /
+							      (crtc->gamma_size - 1U));
+
+						r[j] = v;
+						g[j] = v;
+						b[j] = v;
+					}
+				}
+			}
+		}
+	}
+
 	for (i = 0; i < conn_count; i++) {
 		struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[i];
 		int enc_type = (conns[i].type == NV_RS_KMS_CONN_VGA)
@@ -3871,6 +4302,12 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 					       ? connector_status_connected
 					       : connector_status_disconnected;
 		drm_connector_attach_encoder(&nv_conn->base, &nv_conn->encoder);
+#if defined(NV_RS_HAVE_DRM_VRR_CAPABLE_PROP) || !defined(NV_RS_KBUILD_PROBED)
+		if (nv_rs_conn_hw_supports_vrr(nv_dev, nv_conn)) {
+			drm_connector_attach_vrr_capable_property(&nv_conn->base);
+			nv_conn->vrr_prop_attached = true;
+		}
+#endif
 	}
 	nv_dev->num_connectors = conn_count;
 	kfree(conns);
@@ -4274,9 +4711,12 @@ static int __init nv_rs_drm_init(void)
 	int ret;
 
 	nv_rs_drm_exiting = false;
-	ret = nv_rs_kms_get_ops(&nv_kms);
+	ret = nv_rs_kms_get_ops_v2(&nv_kms, sizeof(nv_kms));
 	if (ret)
 		return ret;
+	if (nv_kms.abi_version != NV_RS_KMS_OPS_ABI_VERSION ||
+	    nv_kms.ops_size != sizeof(nv_kms))
+		return -EINVAL;
 
 	nv_rs_fence_wq = alloc_workqueue("nv_rs_drm_fence", WQ_UNBOUND, 0);
 	if (!nv_rs_fence_wq)
