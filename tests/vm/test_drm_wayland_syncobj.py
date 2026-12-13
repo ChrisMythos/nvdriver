@@ -107,8 +107,9 @@ struct nv_rs_gem_object {
     enum nv_rs_gem_kind kind;
     void *semsurf;
 };
-struct dma_fence { int refs; u64 wait_val; bool signaled; };
+struct dma_fence { int refs; u64 wait_val; bool signaled; bool is_chain; };
 struct dma_fence_chain {
+    struct dma_fence base;
     int tag;
     struct dma_fence *fence;
     u64 seqno;
@@ -200,11 +201,20 @@ static void drm_syncobj_put(struct drm_syncobj *s) {
 }
 static struct dma_fence signaled_stub_fence = { .refs = 1, .signaled = true };
 static bool is_valid_test_fence(const struct dma_fence *f) {
-    return f == &signaled_stub_fence || (f >= &test_fences[0] && f < &test_fences[8]);
+    return f == &signaled_stub_fence ||
+           (f >= &test_fences[0] && f < &test_fences[8]) ||
+           (f && f->is_chain && chain_live > 0);
 }
+static __attribute__((unused)) void dma_fence_chain_free(struct dma_fence_chain *c);
 static void dma_fence_put(struct dma_fence *f) {
     assert(is_valid_test_fence(f) && !IS_ERR(f) && f->refs > 0);
     f->refs--;
+    if (f->is_chain && f->refs == 0) {
+        struct dma_fence_chain *c = (struct dma_fence_chain *)f;
+        if (c->fence) dma_fence_put(c->fence);
+        if (c->prev) dma_fence_put(&c->prev->base);
+        dma_fence_chain_free(c);
+    }
 }
 static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx, u64 wv, u32 to) {
     struct dma_fence *f;
@@ -240,6 +250,10 @@ static void drm_syncobj_add_point(struct drm_syncobj *s, struct dma_fence_chain 
                                   struct dma_fence *f, u64 point) {
     assert(s == &test_syncobj && c && is_valid_test_fence(f));
     add_point_calls++;
+    c->base.refs = 1;
+    c->base.is_chain = true;
+    c->base.signaled = false;
+    c->base.wait_val = point;
     f->refs++; /* syncobj/chain takes its own ref */
     c->fence = f;
     c->prev = s->chain;
@@ -271,8 +285,14 @@ static bool chain_node_is_signaled(const struct dma_fence_chain *c) {
     }
     return true;
 }
+static bool dma_fence_is_signaled(const struct dma_fence *f) {
+    assert(is_valid_test_fence(f));
+    if (f->is_chain)
+        return chain_node_is_signaled((const struct dma_fence_chain *)f);
+    return f->signaled;
+}
 /* Mirrors Linux drm_syncobj_find_fence() + dma_fence_chain_find_seqno() +
- * dma_fence_chain_walk() (skipping signaled nodes and returning a signaled stub). */
+ * dma_fence_chain_walk() (returning the selected chain fence, or a signaled stub). */
 static int drm_syncobj_find_fence(struct drm_file *fp, u32 handle, u64 point,
                                   u64 flags, struct dma_fence **out) {
     struct dma_fence_chain *cur;
@@ -291,8 +311,8 @@ static int drm_syncobj_find_fence(struct drm_file *fp, u32 handle, u64 point,
                 *out = &signaled_stub_fence;
                 return 0;
             }
-            cur->fence->refs++;
-            *out = cur->fence;
+            cur->base.refs++;
+            *out = &cur->base;
             return 0;
         }
         if (test_syncobj.chain->seqno < point)
@@ -309,8 +329,8 @@ static int drm_syncobj_find_fence(struct drm_file *fp, u32 handle, u64 point,
             *out = &signaled_stub_fence;
             return 0;
         }
-        cur->fence->refs++;
-        *out = cur->fence;
+        cur->base.refs++;
+        *out = &cur->base;
         return 0;
     }
     last_found_chain = NULL;
@@ -409,29 +429,38 @@ int main(void) {
     struct dma_fence *f10 = last_created_fence;
     assert(f10 != f5 && f10->wait_val == 100 && add_point_calls == 2 && chain_live == 2);
 
-    /* Check point 5 identity while still pending, then signal point 5 and verify
-     * 0x1e returns a ready sync-file (signaled stub per Linux dma_fence_chain_walk()). */
+    /* Check point 5 identity while still pending: exported sync-file retains the chain fence. */
     memset(&get, 0, sizeof(get));
     get.syncobj_handle = 20;
     get.syncobj_point = 5;
     assert(nv_rs_ioctl_syncobj_get_syncfd(&dev, &get, &fp) == 0 && get.fd >= 42);
-    assert(fake_sync_file.fence == f5 && !fake_sync_file.fence->signaled);
+    assert(last_found_chain && last_found_chain->fence == f5);
+    assert(fake_sync_file.fence == &last_found_chain->base);
+    assert(!dma_fence_is_signaled(fake_sync_file.fence));
     dma_fence_put(fake_sync_file.fence);
 
-    f5->signaled = true;
-    get.syncobj_point = 5;
-    assert(nv_rs_ioctl_syncobj_get_syncfd(&dev, &get, &fp) == 0 && get.fd >= 43);
-    assert(fake_sync_file.fence->signaled && chain_node_is_signaled(last_found_chain));
-    dma_fence_put(fake_sync_file.fence);
-
+    /* Export point 10 while both point 5 and point 10 are pending, then signal point 10
+     * BEFORE point 5: the exported chain fence in sync-file MUST stay pending until point 5 signals. */
     get.syncobj_point = 10;
+    assert(nv_rs_ioctl_syncobj_get_syncfd(&dev, &get, &fp) == 0 && get.fd >= 43);
+    assert(last_found_chain && last_found_chain->fence == f10);
+    assert(fake_sync_file.fence == &last_found_chain->base);
+    assert(!dma_fence_is_signaled(fake_sync_file.fence) && !chain_node_is_signaled(last_found_chain));
+    f10->signaled = true;
+    assert(!dma_fence_is_signaled(fake_sync_file.fence) && !chain_node_is_signaled(last_found_chain));
+    f5->signaled = true;
+    assert(dma_fence_is_signaled(fake_sync_file.fence) && chain_node_is_signaled(last_found_chain));
+    dma_fence_put(fake_sync_file.fence);
+
+    /* Now that point 5 is signaled, querying point 5 returns a ready sync-file (signaled stub). */
+    get.syncobj_point = 5;
     assert(nv_rs_ioctl_syncobj_get_syncfd(&dev, &get, &fp) == 0 && get.fd >= 44);
-    assert(fake_sync_file.fence == f10 && !chain_node_is_signaled(last_found_chain));
+    assert(last_found_chain == NULL && fake_sync_file.fence == &signaled_stub_fence);
+    assert(dma_fence_is_signaled(fake_sync_file.fence) && chain_node_is_signaled(last_found_chain));
     dma_fence_put(fake_sync_file.fence);
 
     /* Out-of-order point 0 export after point 10 follows stock drm_syncobj_add_point() ->
      * Linux dma_fence_chain_init() creates an unordered head inheriting seqno=10 (never replace_fence). */
-    f10->signaled = true;
     exp.syncobj_point = 0;
     exp.wait_value = 200;
     assert(nv_rs_ioctl_semsurf_export_to_syncobj_point(&dev, &exp, &fp) == 0);
@@ -440,18 +469,16 @@ int main(void) {
     assert(test_syncobj.chain->seqno == 10 && test_syncobj.chain->prev_seqno == 0);
     get.syncobj_point = 10;
     assert(nv_rs_ioctl_syncobj_get_syncfd(&dev, &get, &fp) == 0);
-    assert(fake_sync_file.fence == f0 && !chain_node_is_signaled(last_found_chain));
-    dma_fence_put(fake_sync_file.fence);
+    assert(last_found_chain && last_found_chain->fence == f0);
+    assert(fake_sync_file.fence == &last_found_chain->base);
+    assert(!dma_fence_is_signaled(fake_sync_file.fence) && !chain_node_is_signaled(last_found_chain));
     f0->signaled = true;
-    assert(chain_node_is_signaled(last_found_chain));
+    assert(dma_fence_is_signaled(fake_sync_file.fence) && chain_node_is_signaled(last_found_chain));
+    dma_fence_put(fake_sync_file.fence);
 
     /* Cleanup chain ownership */
-    while (test_syncobj.chain) {
-        struct dma_fence_chain *prev = test_syncobj.chain->prev;
-        dma_fence_put(test_syncobj.chain->fence);
-        dma_fence_chain_free(test_syncobj.chain);
-        test_syncobj.chain = prev;
-    }
+    dma_fence_put(&test_syncobj.chain->base);
+    test_syncobj.chain = NULL;
     assert(chain_live == 0 && f5->refs == 0 && f10->refs == 0 && f0->refs == 0);
 
     /* 0x1e: dev unplugged & modeset disabled */
@@ -4212,7 +4239,9 @@ static int nv_rs_modeset_gsp_alloc_ctxdma(u32 g, u32 c, u32 d, u32 s, u32 h, u32
     (void)g;(void)c;(void)d;(void)s;(void)h;(void)m;(void)f;(void)o;(void)l; return -1; /* Trigger unwind */
 }
 static int nv_rs_modeset_gsp_bind_ctxdma(u32 g, u32 c, u32 ch, u32 h) { (void)g;(void)c;(void)ch;(void)h; return 0; }
-static struct page *alloc_page(int fl) { (void)fl; return NULL; }
+static struct page mock_page = { 0 };
+static int mock_alloc_page_calls = 0;
+static struct page *alloc_page(int fl) { (void)fl; mock_alloc_page_calls++; return &mock_page; }
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) { (void)d; free(e); }
 """
         cases = r"""
@@ -4244,11 +4273,14 @@ int main(void) {
     free(rec);
 
     /* 3. Under OOM before nv_rs_modeset_vram_alloc (cannot reserve parking record),
-     * nv_rs_modeset_vram_alloc MUST NOT be called so no unparkable VRAM token is created. */
+     * scanout allocation MUST abort with NULL (-ENOMEM) without calling
+     * nv_rs_modeset_vram_alloc or falling through to page-backed sysmem. */
     int alloc_before = mock_vram_alloc_calls;
+    mock_alloc_page_calls = 0;
     mock_fail_park_kzalloc = true;
     assert(kms_alloc_memory(&dev, 65536ULL, 0, 0, 0) == NULL);
     assert(mock_vram_alloc_calls == alloc_before);
+    assert(mock_alloc_page_calls == 0);
     mock_fail_park_kzalloc = false;
     return 0;
 }

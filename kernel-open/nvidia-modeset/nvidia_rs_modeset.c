@@ -3919,9 +3919,13 @@ kms_alloc_memory_internal(struct nv_rs_kms_device *dev, u64 size,
 		/* Pre-reserve the core parking record before acquiring a VRAM token
 		 * so module-unload parking requires zero allocation and never fails. */
 		vram_park = kzalloc(sizeof(*vram_park), GFP_KERNEL);
+		if (!vram_park) {
+			kms_destroy_mem_entry_sync(entry);
+			kfree(entry);
+			return NULL;
+		}
 		memset(&va, 0, sizeof(va));
-		if (vram_park &&
-		    nv_rs_modeset_vram_alloc(dev->gpu_id, aligned_size, 65536ULL,
+		if (nv_rs_modeset_vram_alloc(dev->gpu_id, aligned_size, 65536ULL,
 					     1U | (block_linear ? 2U : 0U),
 					     &va) == 0 && va.size >= aligned_size) {
 			u64 hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
