@@ -1512,6 +1512,59 @@ int c_test_main(void) {
                                                    &tu, &wm, &hb, &vb) == -34);
     }
 
+    /* Fix #3 (PRRT_kwDOV-kH5s7DiPl6): Assigned SOR with UHBR10-only (19.34 Gbps on 2 lanes)
+     * MUST reject a 2-lane 30.456 Gbps mode in kms_dp_prepare_link_gsp() BEFORE the caller
+     * detaches an outgoing head, while nominal SST fallback still succeeds when it fits! */
+    {
+        struct nv_rs_dp_link_prep prep;
+        struct nv_rs_dp_dsc_plan plan;
+        struct nv_rs_kms_mode_timings uhbr_mode = {
+            .pixel_clock_khz = 1269000U, .hdisplay = 3840U, .htotal = 4000U,
+            .vdisplay = 2160U, .vtotal = 2222U,
+        };
+        struct nv_rs_kms_mode_timings sst_margin_mode = {
+            .pixel_clock_khz = 538000U, .hdisplay = 2560U, .htotal = 2720U,
+            .vdisplay = 1440U, .vtotal = 1481U,
+        };
+        reset_mock();
+        dev.caps.core_channel_class = 0xc97dU;
+        dev.dp_manual_enabled = false;
+        dev.dp_uhbr_capable = false;
+        mock_dp_vers = 0x4U;
+        mock_uhbr_mask = 0x1U; /* UHBR10 only: 19.34 Gbps on 2 lanes */
+        mock_dpcd_01[0] = 0x1e; /* HBR3 */
+        mock_dpcd_01[1] = 0x82; /* 2 lanes -> nominal SST = 12.96 Gbps, 0.6% margin = 12.882 Gbps */
+        memset(&prep, 0, sizeof(prep));
+        memset(&plan, 0, sizeof(plan));
+        assert(!kms_dp_prepare_link_gsp(&dev, 0x100U, 0U, &uhbr_mode,
+                                        1269000000ULL, false, &prep, &plan));
+        assert(dev.dp_uhbr_capable);
+        assert(!prep.try_uhbr);
+
+        /* Nominal SST fallback (12.912 Gbps: exceeds 0.6% margin 12.882 Gbps, fits nominal 12.96 Gbps)
+         * still succeeds on the same UHBR10-only 2-lane SOR AND even when assigned SOR has uhbr_mask==0! */
+        memset(&prep, 0, sizeof(prep));
+        memset(&plan, 0, sizeof(plan));
+        assert(kms_dp_prepare_link_gsp(&dev, 0x100U, 0U, &sst_margin_mode,
+                                       538000000ULL, false, &prep, &plan));
+        assert(prep.use_sst);
+
+        mock_uhbr_mask = 0x0U; /* Assigned SOR has no UHBR on a dp_uhbr_capable GPU */
+        memset(&prep, 0, sizeof(prep));
+        memset(&plan, 0, sizeof(plan));
+        assert(kms_dp_prepare_link_gsp(&dev, 0x100U, 0U, &sst_margin_mode,
+                                       538000000ULL, false, &prep, &plan));
+        assert(prep.use_sst && !prep.try_uhbr);
+
+        /* Assigned SOR supporting UHBR20 (0x4 -> 38.685 Gbps on 2 lanes) accepts 30.456 Gbps! */
+        mock_uhbr_mask = 0x4U;
+        memset(&prep, 0, sizeof(prep));
+        memset(&plan, 0, sizeof(plan));
+        assert(kms_dp_prepare_link_gsp(&dev, 0x100U, 0U, &uhbr_mode,
+                                       1269000000ULL, false, &prep, &plan));
+        assert(prep.try_uhbr);
+    }
+
     return 0;
 }
 """
@@ -2006,6 +2059,7 @@ class ModesetDpDscTests(unittest.TestCase):
         )
         funcs = [
             extract_function(source, "static bool kms_set_sor_flush_mode_gsp("),
+            extract_function(source, "static bool kms_dp2x_uhbr_has_rate("),
             extract_function(source, "static bool kms_train_dp2x_uhbr_gsp("),
             extract_function(source, "static bool kms_query_dp_caps_gsp("),
             extract_function(source, "static bool kms_dp_aux_transfer_gsp("),
@@ -3775,6 +3829,8 @@ static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
 static inline void writel(u32 v, void *p) {{ (void)v; (void)p; }}
 static inline void usleep_range(unsigned int a, unsigned int b) {{ (void)a; (void)b; }}
+typedef struct {{ int64_t counter; }} atomic64_t;
+static inline int64_t atomic64_read(const atomic64_t *v) {{ return v->counter; }}
 
 struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
@@ -3788,6 +3844,7 @@ struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u64 hw_cursor_handle_id;
+    atomic64_t hw_vblank_seq;
     struct nv_rs_kms_mode_timings hw_mode;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
     struct nv_rs_dp_link_prep pending_dp_prep;
@@ -3805,8 +3862,8 @@ struct nv_rs_kms_device {{
 }};
 struct nv_rs_kms_head_commit {{
     u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
-    u64 fb_modifier, primary_dma_addr;
-    u8 tearing;
+    u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
+    u8 tearing, primary_submitted;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     s32 cursor_x, cursor_y;
@@ -4438,6 +4495,55 @@ int main(void) {{
         c.head = 0U; c.enable = 0U;
         assert(kms_hw_commit_head(&dev, &c) == 0);
         assert(sor_ctrl_writes == sor_writes_before);
+    }}
+
+    /* Fix #2 (PRRT_kwDOV-kH5s7DiPl3): Reject unencodable primary surfaces BEFORE submitting
+     * Core/Window UPDATE and report primary_submitted == 1 ONLY after an actual ISO0 write! */
+    {{
+        struct nv_rs_kms_memory mem_no_ctx = {{ .handle_id = 0x20ULL, .is_vidmem = 1U, .vram_offset = 0x10000ULL, .rm_ctxdma_handle = 0U }};
+        struct nv_rs_kms_memory mem_ok = {{ .handle_id = 0x21ULL, .is_vidmem = 1U, .vram_offset = 0x20000ULL, .rm_ctxdma_handle = 0xfeed0002U }};
+        u32 win_before, core_before;
+
+        /* C57E: single-segment PRIME (primary_dma_addr != 0, primary_mem == NULL) rejected! */
+        dev.caps.core_channel_class = 0xc57dU;
+        dev.caps.window_channel_class = 0xc57eU;
+        dev.heads[0].hw_vblank_seq.counter = 42;
+        memset(&c, 0, sizeof(c));
+        c.head = 0U; c.enable = 1U; c.dpy_id = 0x1000U; c.connector_type = NV_RS_KMS_CONN_HDMI;
+        c.sor_index = 0U; c.fb_format = 8U; c.mode.pixel_clock_khz = 148500U;
+        c.mode.hdisplay = 1920U; c.mode.hsync_start = 2008U; c.mode.hsync_end = 2052U; c.mode.htotal = 2200U;
+        c.mode.vdisplay = 1080U; c.mode.vsync_start = 1084U; c.mode.vsync_end = 1089U; c.mode.vtotal = 1125U;
+        c.primary_mem = NULL; c.primary_dma_addr = 0x80000000ULL;
+        c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 7680U;
+        win_before = win_kickoff_calls; core_before = core_update_pushes;
+        assert(kms_hw_commit_head(&dev, &c) == -EINVAL);
+        assert(c.primary_submitted == 0U && win_kickoff_calls == win_before && core_update_pushes == core_before);
+
+        /* C57E: primary_mem with rm_ctxdma_handle == 0 also rejected before UPDATE! */
+        c.primary_mem = &mem_no_ctx; c.primary_dma_addr = 0ULL;
+        assert(kms_hw_commit_head(&dev, &c) == -EINVAL);
+        assert(c.primary_submitted == 0U && win_kickoff_calls == win_before && core_update_pushes == core_before);
+
+        /* C57E: valid rm_ctxdma_handle submits ISO0 + Window UPDATE and sets primary_submitted = 1! */
+        c.primary_mem = &mem_ok;
+        assert(kms_hw_commit_head(&dev, &c) == 0);
+        assert(c.primary_submitted == 1U && c.hw_vblank_seq == 42ULL && win_kickoff_calls == win_before + 1U);
+
+        /* C97E (Blackwell): preserves single-segment PRIME DMA-address path! */
+        dev.caps.core_channel_class = 0xc97dU;
+        dev.caps.window_channel_class = 0xc97eU;
+        dev.heads[0].hw_vblank_seq.counter = 55;
+        c.primary_mem = NULL; c.primary_dma_addr = 0x80000000ULL;
+        win_before = win_kickoff_calls;
+        assert(kms_hw_commit_head(&dev, &c) == 0);
+        assert(c.primary_submitted == 1U && c.hw_vblank_seq == 55ULL && win_kickoff_calls == win_before + 1U);
+
+        /* C97E: non-vidmem primary_mem with primary_dma_addr == 0 rejected before UPDATE! */
+        mem_no_ctx.is_vidmem = 0U;
+        c.primary_mem = &mem_no_ctx; c.primary_dma_addr = 0ULL; c.fb_offset = 256U;
+        win_before = win_kickoff_calls;
+        assert(kms_hw_commit_head(&dev, &c) == -EINVAL);
+        assert(c.primary_submitted == 0U && win_kickoff_calls == win_before);
     }}
     return 0;
 }}
@@ -5453,6 +5559,258 @@ int main(void) {{
             probe = Path(tmp) / "assign_sor_probe"
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+
+    def test_parked_scanout_backing_reclaim_across_modeset_unload(self):
+        """Verify nvidia_rs.ko owns parked scanout memory and PRIME pins across modeset unload."""
+        iface_source = (
+            Path(__file__).resolve().parents[2]
+            / "kernel-open/nvidia/modeset_iface_exports.c"
+        ).read_text()
+        abi_source = (
+            Path(__file__).resolve().parents[2]
+            / "kernel-open/nvidia-modeset/nv_rs_kms_abi.h"
+        ).read_text()
+
+        parked_mem_struct = extract_block(
+            abi_source,
+            "struct nv_rs_modeset_parked_scanout_mem {",
+            "\tvoid *kmap_addr;\n};",
+        )
+        prime_pin_struct = extract_block(
+            abi_source,
+            "struct nv_rs_kms_prime_pin {",
+            "\tbool retained;\n};",
+        )
+        rm_free_struct = extract_block(
+            abi_source,
+            "#define NV_RS_RM_OP_FREE",
+            "\tu32 status;\n};",
+        )
+        dma_buf_struct = extract_block(
+            abi_source,
+            "struct nv_rs_modeset_dma_buf {",
+            "\tbool  retained;\n};",
+        )
+        fns = "\n".join([
+            extract_function(iface_source, "void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced)\n{"),
+            extract_function(iface_source, "static bool nv_rs_dma_gpu_quiesced(u32 gpu_id)\n{"),
+            extract_function(iface_source, "static bool nv_rs_dma_gpu_take_quiesced(u32 gpu_id)\n{"),
+            extract_function(iface_source, "static void nv_rs_modeset_scanout_mem_release(struct nv_rs_modeset_parked_scanout_mem *pm)\n{"),
+            extract_function(iface_source, "void nv_rs_modeset_prime_pin_put(struct nv_rs_kms_prime_pin *pin)\n{"),
+            extract_function(iface_source, "void nv_rs_modeset_scanout_mem_park(struct nv_rs_modeset_parked_scanout_mem *pm)\n{"),
+            extract_function(iface_source, "void nv_rs_modeset_prime_pin_park(struct nv_rs_kms_prime_pin *pin, u32 gpu_id, u32 h_client)\n{"),
+            extract_function(iface_source, "static void nv_rs_modeset_release_parked_scanout_gpu(u32 gpu_id)\n{"),
+            extract_function(iface_source, "u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)\n{"),
+            extract_function(iface_source, "void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)\n{"),
+            extract_function(iface_source, "void nv_rs_modeset_dma_drain(void)\n{"),
+        ])
+
+        harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef struct {{ unsigned int refs; }} refcount_t;
+static inline bool refcount_dec_and_test(refcount_t *r) {{
+    assert(r->refs > 0U);
+    return --r->refs == 0U;
+}}
+
+#define __iomem
+#define __force
+#define NV_RS_KMS_MAX_GPUS 32U
+#define NV_RS_MODESET_QUIESCED_GPUS NV_RS_KMS_MAX_GPUS
+#define DMA_BIDIRECTIONAL 0
+#define pr_info(...) ((void)0)
+#define pr_warn(...) ((void)0)
+#define pr_err(...) ((void)0)
+#define kfree(p) free(p)
+#define kvfree(p) free(p)
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+
+struct list_head {{ struct list_head *next, *prev; }};
+#define LIST_HEAD_INIT(name) {{ &(name), &(name) }}
+#define LIST_HEAD(name) struct list_head name = LIST_HEAD_INIT(name)
+static inline void INIT_LIST_HEAD(struct list_head *l) {{ l->next = l; l->prev = l; }}
+static inline bool list_empty(const struct list_head *l) {{ return l->next == l; }}
+static inline void list_add_tail(struct list_head *n, struct list_head *head) {{
+    struct list_head *prev = head->prev;
+    prev->next = n; n->prev = prev; n->next = head; head->prev = n;
+}}
+static inline void list_del(struct list_head *e) {{
+    e->prev->next = e->next; e->next->prev = e->prev;
+}}
+static inline void list_del_init(struct list_head *e) {{ list_del(e); INIT_LIST_HEAD(e); }}
+static inline void list_move_tail(struct list_head *e, struct list_head *head) {{
+    list_del(e); list_add_tail(e, head);
+}}
+static inline void list_splice_init(struct list_head *list, struct list_head *head) {{
+    if (!list_empty(list)) {{
+        struct list_head *first = list->next, *last = list->prev, *at = head->next;
+        first->prev = head; head->next = first;
+        last->next = at; at->prev = last;
+        INIT_LIST_HEAD(list);
+    }}
+}}
+#define list_first_entry(ptr, type, member) container_of((ptr)->next, type, member)
+#define list_for_each_entry_safe(pos, n, head, member) \\
+    for (pos = container_of((head)->next, __typeof__(*pos), member), \\
+         n = container_of(pos->member.next, __typeof__(*pos), member); \\
+         &pos->member != (head); \\
+         pos = n, n = container_of(n->member.next, __typeof__(*n), member))
+
+struct mutex {{ int locked; }};
+#define DEFINE_MUTEX(x) static struct mutex x = {{0}}
+static inline void mutex_lock(struct mutex *m) {{ assert(!m->locked); m->locked = 1; }}
+static inline void mutex_unlock(struct mutex *m) {{ assert(m->locked); m->locked = 0; }}
+
+struct page {{ int id; }};
+struct device {{ int refs; }};
+struct dma_buf {{ int refs; }};
+struct dma_buf_attachment {{ struct dma_buf *dmabuf; int detached; }};
+struct sg_table {{ int unmapped; }};
+
+{dma_buf_struct}
+{rm_free_struct}
+{prime_pin_struct}
+{parked_mem_struct}
+
+struct nv_rs_retained_dma {{
+    struct nv_rs_modeset_dma_buf buf;
+    u32 gpu_id;
+    u32 h_client;
+    struct list_head link;
+}};
+
+enum nv_rs_dma_gpu_state {{
+    NV_RS_DMA_GPU_SLOT_FREE = 0,
+    NV_RS_DMA_GPU_QUIESCED,
+    NV_RS_DMA_GPU_MAY_WRITE,
+}};
+struct nv_rs_dma_gpu_verdict {{
+    u32 gpu_id;
+    enum nv_rs_dma_gpu_state state;
+}};
+
+static LIST_HEAD(nv_rs_retained_dma_list);
+static LIST_HEAD(nv_rs_retained_scanout_mem_list);
+static LIST_HEAD(nv_rs_retained_prime_pin_list);
+DEFINE_MUTEX(nv_rs_retained_dma_lock);
+static struct nv_rs_dma_gpu_verdict nv_rs_dma_gpu[NV_RS_MODESET_QUIESCED_GPUS];
+DEFINE_MUTEX(nv_rs_dma_gpu_lock);
+
+static u32 vram_freed = 0, bar1_unmapped = 0, sysmem_released = 0, pages_put = 0;
+static u32 iounmap_calls = 0, vunmap_calls = 0, prime_unmaps = 0, prime_detaches = 0;
+static u32 prime_buf_puts = 0, dev_puts = 0, rm_free_calls = 0;
+static u32 mock_rm_free_status = 0x65U;
+
+static void iounmap(void *p) {{ (void)p; iounmap_calls++; }}
+static void vunmap(void *p) {{ (void)p; vunmap_calls++; }}
+static void put_page(struct page *p) {{ (void)p; pages_put++; }}
+static void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie) {{ (void)gpu_id; (void)cookie; bar1_unmapped++; }}
+static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) {{ (void)gpu_id; (void)token; vram_freed++; }}
+static void nv_rs_rmapi_os_release_kms_pages(u64 token) {{ (void)token; sysmem_released++; }}
+static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{ b->os_handle = NULL; }}
+static void dma_buf_unmap_attachment(struct dma_buf_attachment *a, struct sg_table *s, int d) {{
+    (void)a; (void)d; s->unmapped++; prime_unmaps++;
+}}
+static void dma_buf_detach(struct dma_buf *b, struct dma_buf_attachment *a) {{
+    (void)b; a->detached++; prime_detaches++;
+}}
+static void dma_buf_put(struct dma_buf *b) {{ assert(b->refs > 0); b->refs--; prime_buf_puts++; }}
+static void put_device(struct device *d) {{ assert(d->refs > 0); d->refs--; dev_puts++; }}
+static void nv_rs_modeset_op(void *sp, void *ops_cmd) {{
+    struct nv_rs_rm_free_cmd *cmd = ops_cmd;
+    (void)sp;
+    rm_free_calls++;
+    cmd->status = mock_rm_free_status;
+}}
+
+static void nv_rs_modeset_release_parked_scanout_gpu(u32 gpu_id);
+{fns}
+
+static struct nv_rs_modeset_parked_scanout_mem *make_vidmem(u32 gpu, u32 cli) {{
+    struct nv_rs_modeset_parked_scanout_mem *pm = calloc(1, sizeof(*pm));
+    pm->gpu_id = gpu; pm->h_client = cli; pm->is_vidmem = 1U;
+    pm->vram_token = 0x111ULL; pm->bar1_cookie = 0x222ULL; pm->kmap_addr = (void *)0x333;
+    return pm;
+}}
+static struct nv_rs_modeset_parked_scanout_mem *make_sysmem(u32 gpu, u32 cli) {{
+    static struct page p0, p1;
+    struct nv_rs_modeset_parked_scanout_mem *pm = calloc(1, sizeof(*pm));
+    pm->gpu_id = gpu; pm->h_client = cli; pm->is_vidmem = 0U;
+    pm->page_count = 2U;
+    pm->pages = calloc(2, sizeof(struct page *));
+    pm->pages[0] = &p0; pm->pages[1] = &p1;
+    pm->sysmem_pin_token = 0x444ULL; pm->kmap_addr = (void *)0x555;
+    return pm;
+}}
+static struct nv_rs_kms_prime_pin *make_prime(struct dma_buf *b, struct dma_buf_attachment *a,
+                                              struct sg_table *s, struct device *d) {{
+    struct nv_rs_kms_prime_pin *pin = calloc(1, sizeof(*pin));
+    pin->refs.refs = 1U; pin->attach = a; pin->sgt = s; pin->dev = d;
+    a->dmabuf = b; b->refs = 1; d->refs = 1;
+    return pin;
+}}
+
+int main(void) {{
+    struct dma_buf b1 = {{0}}, b2 = {{0}}, b3 = {{0}}, b4 = {{0}};
+    struct dma_buf_attachment a1 = {{0}}, a2 = {{0}}, a3 = {{0}}, a4 = {{0}};
+    struct sg_table s1 = {{0}}, s2 = {{0}}, s3 = {{0}}, s4 = {{0}};
+    struct device d1 = {{0}}, d2 = {{0}}, d3 = {{0}}, d4 = {{0}};
+
+    /* 1. Park vidmem + sysmem + PRIME on GPU 0x10 client 0xc1 (with NO channel DMA parked!):
+     * Failed RM FREE keeps everything parked; confirmed RM FREE releases all three! */
+    nv_rs_modeset_scanout_mem_park(make_vidmem(0x10U, 0xc1U));
+    nv_rs_modeset_scanout_mem_park(make_sysmem(0x10U, 0xc1U));
+    nv_rs_modeset_prime_pin_park(make_prime(&b1, &a1, &s1, &d1), 0x10U, 0xc1U);
+    mock_rm_free_status = 0x65U;
+    assert(nv_rs_modeset_dma_reclaim(0x10U) == 0U);
+    assert(rm_free_calls == 1U && vram_freed == 0U && sysmem_released == 0U && prime_unmaps == 0U);
+    mock_rm_free_status = 0U;
+    assert(nv_rs_modeset_dma_reclaim(0x10U) == 3U);
+    assert(rm_free_calls == 2U && vram_freed == 1U && bar1_unmapped == 1U && iounmap_calls == 1U);
+    assert(sysmem_released == 1U && pages_put == 2U && vunmap_calls == 1U);
+    assert(prime_unmaps == 1U && prime_detaches == 1U && prime_buf_puts == 1U && dev_puts == 1U);
+
+    /* 2. nv_rs_modeset_dma_release_client releases matching client's parked scanout backing. */
+    nv_rs_modeset_scanout_mem_park(make_vidmem(0x20U, 0xc2U));
+    nv_rs_modeset_prime_pin_park(make_prime(&b2, &a2, &s2, &d2), 0x20U, 0xc2U);
+    nv_rs_modeset_dma_release_client(0x20U, 0xc2U);
+    assert(vram_freed == 2U && prime_unmaps == 2U && list_empty(&nv_rs_retained_scanout_mem_list));
+
+    /* 3. Confirmed GPU stop immediately releases already-parked scanout backing! */
+    nv_rs_modeset_scanout_mem_park(make_vidmem(0x30U, 0xc3U));
+    nv_rs_modeset_prime_pin_park(make_prime(&b3, &a3, &s3, &d3), 0x30U, 0xc3U);
+    nv_rs_modeset_dma_note_gpu_quiescence(0x30U, false);
+    assert(vram_freed == 2U && prime_unmaps == 2U);
+    nv_rs_modeset_dma_note_gpu_quiescence(0x30U, true);
+    assert(vram_freed == 3U && prime_unmaps == 3U);
+
+    /* 4. Module drain releases entries for confirmed-stopped GPUs and keeps unconfirmed pinned! */
+    nv_rs_modeset_scanout_mem_park(make_vidmem(0x30U, 0xc4U));
+    nv_rs_modeset_prime_pin_park(make_prime(&b4, &a4, &s4, &d4), 0x40U, 0xc5U);
+    nv_rs_modeset_dma_note_gpu_quiescence(0x40U, false);
+    nv_rs_modeset_dma_drain();
+    assert(vram_freed == 4U && prime_unmaps == 3U); /* 0x30 freed, 0x40 stayed pinned! */
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "parked_scanout_probe"
+            subprocess.run(
+                ["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,

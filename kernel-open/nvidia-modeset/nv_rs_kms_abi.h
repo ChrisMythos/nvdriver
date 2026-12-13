@@ -191,14 +191,36 @@ struct nv_rs_kms_memory {
 /* Refcounted PRIME DMA-BUF mapping handle shared between nvidia_rs_drm and
  * nvidia_rs_modeset so an unquiesced scanout teardown can pin the exact
  * (attach, sgt) DMA mapping past drm_device release without leaving a
- * GEM -> drm_device reference cycle. */
+ * GEM -> drm_device reference cycle.  Also carries (gpu_id, h_client) so
+ * nvidia_rs_modeset unload can park it directly in nvidia_rs.ko without
+ * allocating and nvidia_rs.ko can release it after confirmed client free or
+ * GPU stop. */
 struct nv_rs_kms_prime_pin {
 	struct list_head link;
 	refcount_t refs;
 	struct dma_buf_attachment *attach;
 	struct sg_table *sgt;
 	struct device *dev;
+	u32 gpu_id;
+	u32 h_client;
 	bool retained;
+};
+
+/* Parked scanout memory backing embedded at offset 0 of nv_rs_kms_mem_entry
+ * so nvidia_rs_modeset unload can transfer unquiesced scanout memory to
+ * nvidia_rs.ko without allocating and nvidia_rs.ko can release every backing
+ * resource after confirmed RM client free or GPU stop. */
+struct nv_rs_modeset_parked_scanout_mem {
+	struct list_head link;
+	u32 gpu_id;
+	u32 h_client;
+	u8  is_vidmem;
+	u32 page_count;
+	u64 vram_token;
+	u64 bar1_cookie;
+	u64 sysmem_pin_token;
+	struct page **pages;
+	void *kmap_addr;
 };
 
 struct nv_rs_kms_head_commit {
@@ -208,7 +230,9 @@ struct nv_rs_kms_head_commit {
 	u32 sor_index;
 	u8  enable;
 	u8  tearing;
-	u8  pad[2];
+	u8  primary_submitted; /* Out: 1 iff KMS submitted a primary ISO0 replacement */
+	u8  pad;
+	u64 hw_vblank_seq;     /* Out: head's hardware vblank sequence at submission */
 	struct nv_rs_kms_mode_timings mode;
 	struct nv_rs_kms_memory *primary_mem;
 	u64 primary_dma_addr; /* Fallback DMA address for foreign DMA-BUF FBs */
@@ -237,7 +261,7 @@ struct nv_rs_kms_drm_callbacks {
 	void (*gpu_suspend)(u32 gpu_id);
 	void (*gpu_resume)(u32 gpu_id);
 	void (*hotplug)(u32 gpu_id, u32 dpy_mask);
-	void (*vblank)(u32 gpu_id, u32 head);
+	void (*vblank)(u32 gpu_id, u32 head, bool hw_vblank, u64 hw_vblank_seq);
 };
 
 struct nv_rs_kms_ops {
@@ -284,7 +308,7 @@ struct nv_rs_kms_ops {
 				       struct nv_rs_kms_prime_pin *prime_pin);
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
-			   const struct nv_rs_kms_head_commit *commit);
+			   struct nv_rs_kms_head_commit *commit);
 	int (*move_cursor)(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y);
 	int (*validate_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
 			     u32 connector_type, u32 sor_index,

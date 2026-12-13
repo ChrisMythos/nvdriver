@@ -31,14 +31,21 @@ typedef uint64_t u64;
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
-struct drm_framebuffer { struct drm_gem_object *obj[4]; };
-struct scatterlist { u64 len; };
+struct drm_framebuffer { struct drm_gem_object *obj[4]; u32 offsets[4]; };
+struct scatterlist { u64 len; u64 dma_addr; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
-struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct sg_table *import_sgt; };
-struct nv_rs_drm_device { u64 modifiers[8]; };
+struct nv_rs_kms_memory { u32 rm_ctxdma_handle; };
+struct nv_rs_gem_object {
+    struct drm_gem_object base;
+    int kind;
+    struct sg_table *import_sgt;
+    struct nv_rs_kms_memory *kms_mem;
+};
+struct nv_rs_kms_gpu_caps { unsigned char display_present; u32 window_channel_class; };
+struct nv_rs_drm_device { u64 modifiers[8]; struct nv_rs_kms_gpu_caps caps; };
 struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
-struct drm_plane { int type; };
+struct drm_plane { struct drm_device *dev; int type; };
 struct drm_crtc_state { int unused; };
 struct drm_plane_state { void *crtc; struct drm_framebuffer *fb; unsigned int crtc_w, crtc_h; };
 typedef struct { struct drm_plane_state plane; struct drm_crtc_state crtc; } nv_rs_drm_atomic_state_t;
@@ -46,6 +53,7 @@ typedef struct { struct drm_plane_state plane; struct drm_crtc_state crtc; } nv_
 #define to_nv_gem(obj) ((struct nv_rs_gem_object *)(obj))
 #define to_nv_fb(fb) ((struct nv_rs_drm_fb *)(fb))
 #define sg_dma_len(sg) ((sg)->len)
+#define sg_dma_address(sg) ((sg)->dma_addr)
 #define drm_format_info_min_pitch(format, plane, width) (4U * (width))
 #define drm_helper_mode_fill_fb_struct(dev, fb, fmt, cmd) ((void)0)
 #define drm_framebuffer_init(dev, fb, funcs) 0
@@ -97,6 +105,62 @@ int main(void) {
     check(1, 1, 8192, 8192, true, 0, 0);
     check(1, 0, 0, 8192, false, 0, 0);
     check(2, 1, 4096, 4096, true, -EINVAL, 0);
+
+    /* Hardware class-aware ISO0 encodability checks:
+     * C57E..C87E requires a ctxdma handle (single-segment PRIME DMA-BUF rejected on primary);
+     * C97E+ accepts single-segment PRIME DMA-BUF when DMA address is nonzero. */
+    {
+        struct drm_device dev_c57e = {
+            .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID},
+            .nv.caps = {.display_present = 1, .window_channel_class = 0xc57eU},
+        };
+        struct drm_device dev_c97e = {
+            .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID},
+            .nv.caps = {.display_present = 1, .window_channel_class = 0xc97eU},
+        };
+        struct drm_format_info fmt = { .num_planes = 1, .hsub = 1, .vsub = 1 };
+        struct scatterlist sg_ok = { .len = 8192, .dma_addr = 0x100000ULL };
+        struct scatterlist sg_zero = { .len = 8192, .dma_addr = 0ULL };
+        struct sg_table sgt_ok = { .nents = 1, .sgl = &sg_ok };
+        struct sg_table sgt_zero = { .nents = 1, .sgl = &sg_zero };
+        struct nv_rs_kms_memory mem_ok = { .rm_ctxdma_handle = 0xfeed0001U };
+        struct nv_rs_kms_memory mem_zero = { .rm_ctxdma_handle = 0U };
+        struct nv_rs_gem_object prime_ok = { .base.size = 8192, .kind = NV_RS_GEM_DMABUF, .import_sgt = &sgt_ok };
+        struct nv_rs_gem_object prime_zero = { .base.size = 8192, .kind = NV_RS_GEM_DMABUF, .import_sgt = &sgt_zero };
+        struct nv_rs_gem_object native_ok = { .base.size = 8192, .kms_mem = &mem_ok };
+        struct nv_rs_gem_object native_zero = { .base.size = 8192, .kms_mem = &mem_zero };
+        struct drm_file f_prime = { .objects = {&prime_ok, &prime_zero} };
+        struct drm_file f_native = { .objects = {&native_ok, &native_zero} };
+        struct drm_mode_fb_cmd2 cmd1 = { .width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
+                                         .handles = {1}, .pitches = {256} };
+        struct drm_mode_fb_cmd2 cmd2 = { .width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
+                                         .handles = {2}, .pitches = {256} };
+        struct drm_framebuffer *fb_prime_ok = nv_rs_fb_create(&dev_c57e, &f_prime, &fmt, &cmd1);
+        struct drm_framebuffer *fb_prime_zero = nv_rs_fb_create(&dev_c97e, &f_prime, &fmt, &cmd2);
+        struct drm_framebuffer *fb_native_ok = nv_rs_fb_create(&dev_c57e, &f_native, &fmt, &cmd1);
+        struct drm_framebuffer *fb_native_zero = nv_rs_fb_create(&dev_c57e, &f_native, &fmt, &cmd2);
+        struct drm_plane p_c57e = { .dev = &dev_c57e, .type = DRM_PLANE_TYPE_PRIMARY };
+        struct drm_plane p_c97e = { .dev = &dev_c97e, .type = DRM_PLANE_TYPE_PRIMARY };
+        nv_rs_drm_atomic_state_t st = { .plane = {.crtc = &st.crtc, .crtc_w = 64, .crtc_h = 32} };
+
+        assert((intptr_t)fb_prime_ok > 0 && (intptr_t)fb_prime_zero > 0);
+        assert((intptr_t)fb_native_ok > 0 && (intptr_t)fb_native_zero > 0);
+
+        st.plane.fb = fb_prime_ok;
+        assert(nv_rs_plane_atomic_check(&p_c57e, &st) == -EINVAL);
+        assert(nv_rs_plane_atomic_check(&p_c97e, &st) == 0);
+        st.plane.fb = fb_prime_zero;
+        assert(nv_rs_plane_atomic_check(&p_c97e, &st) == -EINVAL);
+        st.plane.fb = fb_native_zero;
+        assert(nv_rs_plane_atomic_check(&p_c57e, &st) == -EINVAL);
+        st.plane.fb = fb_native_ok;
+        assert(nv_rs_plane_atomic_check(&p_c57e, &st) == 0);
+
+        drm_gem_object_put(fb_prime_ok->obj[0]); free(fb_prime_ok);
+        drm_gem_object_put(fb_prime_zero->obj[0]); free(fb_prime_zero);
+        drm_gem_object_put(fb_native_ok->obj[0]); free(fb_native_ok);
+        drm_gem_object_put(fb_native_zero->obj[0]); free(fb_native_zero);
+    }
 }
 '''
 
@@ -166,7 +230,12 @@ typedef uint64_t u64;
 #define pr_warn_ratelimited(...) ((void)0)
 #define usleep_range(a, b) ((void)(a), (void)(b))
 
-static inline void *kzalloc(size_t sz, int gfp) { (void)gfp; return calloc(1, sz); }
+static bool mock_fail_kzalloc = false;
+static inline void *kzalloc(size_t sz, int gfp) {
+    (void)gfp;
+    if (mock_fail_kzalloc) return NULL;
+    return calloc(1, sz);
+}
 static inline void kfree(void *p) { free(p); }
 
 struct list_head { struct list_head *next, *prev; };
@@ -282,8 +351,8 @@ struct nv_rs_kms_mode_timings {
 struct nv_rs_kms_head_commit {
     u32 head, enable, dpy_id, connector_type, sor_index;
     u32 fb_width, fb_height, fb_pitch, fb_format, fb_offset;
-    u64 fb_modifier, primary_dma_addr;
-    u8 tearing;
+    u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
+    u8 tearing, primary_submitted;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     s32 cursor_x, cursor_y;
@@ -310,14 +379,19 @@ static int vblank_on_calls = 0;
 static int vblank_off_calls = 0;
 static int vblank_refs = 0;
 static bool mock_vblank_enabled = false;
-static u64 mock_vblank_seq = 10ULL;
+static u64 mock_hw_vblank_seq = 100ULL;
 static int crtc_cleanup_calls = 0;
 static int commit_calls = 0;
 static u32 last_commit_enable = 0xffffffffU;
 static int mock_commit_rc = 0;
+static u8 mock_commit_primary_submitted = 1U;
 static int retain_backing_calls = 0;
 static struct nv_rs_kms_memory *last_retained_mem = NULL;
 static struct nv_rs_kms_prime_pin *last_retained_prime = NULL;
+enum { OP_TRANSFER = 1, OP_FB_PUT = 2 };
+static int op_log[16];
+static int op_log_len = 0;
+static struct drm_framebuffer *tracked_prime_fb = NULL;
 
 static void drm_dev_get(struct drm_device *d) { assert(d && d->refs > 0); d->refs++; }
 static void drm_dev_put(struct drm_device *d) { assert(d && d->refs > 0); d->refs--; }
@@ -327,6 +401,8 @@ static void drm_framebuffer_get(struct drm_framebuffer *fb) {
 }
 static void drm_framebuffer_put(struct drm_framebuffer *fb) {
     assert(fb && fb->refs > 0);
+    if (fb == tracked_prime_fb && op_log_len < 16)
+        op_log[op_log_len++] = OP_FB_PUT;
     fb->refs--;
 }
 static void drm_crtc_vblank_on(struct drm_crtc *crtc) {
@@ -346,10 +422,6 @@ static void drm_crtc_vblank_put(struct drm_crtc *crtc) {
     (void)crtc;
     assert(vblank_refs > 0);
     vblank_refs--;
-}
-static u64 drm_crtc_vblank_count(struct drm_crtc *crtc) {
-    (void)crtc;
-    return mock_vblank_seq;
 }
 static void drm_crtc_arm_vblank_event(struct drm_crtc *crtc, struct drm_pending_vblank_event *e) {
     (void)crtc; (void)e;
@@ -373,10 +445,18 @@ static struct drm_plane_state *drm_atomic_get_old_plane_state(nv_rs_drm_atomic_s
     return NULL;
 }
 
-static int mock_commit_head(struct nv_rs_kms_device *dev, const struct nv_rs_kms_head_commit *c) {
+static int mock_commit_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_commit *c) {
     (void)dev;
     commit_calls++;
     last_commit_enable = c->enable;
+    c->primary_submitted = 0U;
+    c->hw_vblank_seq = 0ULL;
+    if (mock_commit_rc == 0 && c->enable) {
+        if ((c->primary_mem || c->primary_dma_addr != 0ULL) &&
+            c->fb_width > 0U && c->fb_height > 0U)
+            c->primary_submitted = mock_commit_primary_submitted;
+        c->hw_vblank_seq = mock_hw_vblank_seq;
+    }
     return mock_commit_rc;
 }
 static void mock_retain_scanout_backing(struct nv_rs_kms_device *dev,
@@ -385,10 +465,18 @@ static void mock_retain_scanout_backing(struct nv_rs_kms_device *dev,
     (void)dev;
     retain_backing_calls++;
     if (mem) last_retained_mem = mem;
-    if (prime) last_retained_prime = prime;
+    if (prime) {
+        if (tracked_prime_fb) {
+            /* PRIME backing transfer MUST occur while the FB still holds a live ref. */
+            assert(tracked_prime_fb->refs > 0);
+            if (op_log_len < 16)
+                op_log[op_log_len++] = OP_TRANSFER;
+        }
+        last_retained_prime = prime;
+    }
 }
 static struct {
-    int (*commit_head)(struct nv_rs_kms_device *, const struct nv_rs_kms_head_commit *);
+    int (*commit_head)(struct nv_rs_kms_device *, struct nv_rs_kms_head_commit *);
     void (*retain_scanout_backing)(struct nv_rs_kms_device *, struct nv_rs_kms_memory *,
                                    struct nv_rs_kms_prime_pin *);
 } nv_kms = {
@@ -425,11 +513,11 @@ int main(void) {
     struct nv_rs_drm_device nv_dev;
     struct drm_device dev = { .nv = &nv_dev, .refs = 1 };
     struct drm_format_info fmt = { .format = 0x34325258U };
-    struct nv_rs_kms_memory mem1 = { .handle_id = 1ULL }, mem2 = { .handle_id = 2ULL };
+    struct nv_rs_kms_memory mem1 = { .handle_id = 1ULL }, mem2 = { .handle_id = 2ULL }, mem3 = { .handle_id = 3ULL };
     struct nv_rs_kms_prime_pin prime1 = { .dummy = 1 };
-    struct nv_rs_gem_object gem1 = { .kms_mem = &mem1 }, gem2 = { .kms_mem = &mem2 };
+    struct nv_rs_gem_object gem1 = { .kms_mem = &mem1 }, gem2 = { .kms_mem = &mem2 }, gem3 = { .kms_mem = &mem3 };
     struct nv_rs_gem_object gem_prime = { .kind = NV_RS_GEM_DMABUF, .prime_pin = &prime1 };
-    struct nv_rs_drm_fb fb1, fb2, fb_prime, cur_fb;
+    struct nv_rs_drm_fb fb1, fb2, fb3, fb_prime, cur_fb;
     struct drm_plane_state old_ps, new_ps, old_cs, new_cs;
     struct drm_plane primary = { .state = &new_ps }, cursor = { .state = &new_cs };
     struct drm_crtc_state old_crtc_st, new_crtc_st;
@@ -443,6 +531,7 @@ int main(void) {
     nv_dev.crtcs[0].base.primary = &primary;
     nv_dev.crtcs[0].base.cursor = &cursor;
     nv_dev.crtcs[0].head = 0U;
+    nv_dev.crtcs[0].hw_vblank_seq = mock_hw_vblank_seq;
     INIT_LIST_HEAD(&nv_dev.crtcs[0].retiring_fbs);
     nv_dev.crtcs[0].retire_work.fn = nv_rs_crtc_retire_work_fn;
     nv_dev.crtcs[0].pending_quiesce_lock_init = true;
@@ -453,6 +542,9 @@ int main(void) {
     memset(&fb2, 0, sizeof(fb2));
     fb2.base.refs = 1; fb2.base.width = 1920; fb2.base.height = 1080; fb2.base.pitches[0] = 7680;
     fb2.base.format = &fmt; fb2.nv_gem = &gem2; fb2.base.obj[0] = &gem2.base;
+    memset(&fb3, 0, sizeof(fb3));
+    fb3.base.refs = 1; fb3.base.width = 1920; fb3.base.height = 1080; fb3.base.pitches[0] = 7680;
+    fb3.base.format = &fmt; fb3.nv_gem = &gem3; fb3.base.obj[0] = &gem3.base;
     memset(&fb_prime, 0, sizeof(fb_prime));
     fb_prime.base.refs = 1; fb_prime.base.width = 1920; fb_prime.base.height = 1080; fb_prime.base.pitches[0] = 7680;
     fb_prime.base.format = &fmt; fb_prime.nv_gem = &gem_prime; fb_prime.base.obj[0] = &gem_prime.base;
@@ -480,7 +572,7 @@ int main(void) {
     drm_framebuffer_put(&cur_fb.base);
     assert(fb1.base.refs == 1 && cur_fb.base.refs == 1);
 
-    /* 2. Active flush with NO primary surface (!new_ps.fb) MUST NOT release retained fb1 (Finding 2)! */
+    /* 2a. Active flush with NO primary surface (!new_ps.fb) MUST NOT release retained fb1! */
     memset(&old_crtc_st, 0, sizeof(old_crtc_st));
     memset(&new_crtc_st, 0, sizeof(new_crtc_st));
     new_crtc_st.active = true;
@@ -490,61 +582,151 @@ int main(void) {
     nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
     assert(nv_dev.crtcs[0].pending_quiesce_fb == &fb1.base && fb1.base.refs == 1);
 
-    /* 3. Subsequent failed enable/flush (-EIO) MUST NOT drop or overwrite fb1! */
+    /* 2b. Active flush where KMS returns 0 WITHOUT submitting ISO0 (primary_submitted == 0)
+     * MUST NOT schedule retirement of retained fb1! */
     new_ps.fb = &fb2.base;
+    mock_commit_rc = 0;
+    mock_commit_primary_submitted = 0U;
+    nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+    assert(nv_dev.crtcs[0].pending_quiesce_fb == &fb1.base && fb1.base.refs == 1);
+    mock_commit_primary_submitted = 1U;
+
+    /* 3. Subsequent failed active flip (-EIO) with a DIFFERENT old FB (fb2) MUST run commit,
+     * enter nv_rs_crtc_retain_quiesce_fbs with an occupied slot, keep fb1 retained, and NOT
+     * overwrite it with fb2! */
+    old_crtc_st.active = true;
+    old_ps.fb = &fb2.base;
+    new_ps.fb = &fb3.base;
+    old_cs.fb = NULL;
+    commit_calls = 0;
     mock_commit_rc = -EIO;
     nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+    assert(commit_calls == 1);
     assert(nv_dev.crtcs[0].pending_quiesce_fb == &fb1.base);
-    assert(fb1.base.refs == 1 && fb2.base.refs == 1);
+    assert(fb1.base.refs == 1 && fb2.base.refs == 1 && fb3.base.refs == 1);
 
-    /* 4. Off->on recovery commit (rc == 0) defers releasing fb1 until vblank retirement (Finding 3)! */
+    /* 4. Off->on recovery commit (rc == 0, primary_submitted == 1) defers releasing fb1 until
+     * a real hardware vblank after submission (synthetic timer ticks MUST NOT retire it)! */
+    old_crtc_st.active = false;
+    new_ps.fb = &fb2.base;
     mock_commit_rc = 0;
     mock_vblank_enabled = false;
     nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
-    /* Still pinned immediately after submission! */
     assert(nv_dev.crtcs[0].pending_quiesce_fb == NULL);
     assert(!list_empty(&nv_dev.crtcs[0].retiring_fbs));
     assert(fb1.base.refs == 1 && fb2.base.refs == 1);
-    /* atomic_enable turns vblank on and arms retirement for mock_vblank_seq + 1. */
+    /* atomic_enable turns vblank on and arms retirement for mock_hw_vblank_seq + 1. */
     nv_rs_crtc_atomic_enable(&nv_dev.crtcs[0].base, &st);
     assert(vblank_refs == 2); /* fb1 + cur_fb */
-    /* Same vblank count does not retire yet. */
-    nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0]);
+    /* Synthetic timer vblank ticks MUST NOT retire! */
+    nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], false, mock_hw_vblank_seq + 1ULL);
     assert(!nv_dev.crtcs[0].retire_work.pending && fb1.base.refs == 1 && cur_fb.base.refs == 1);
-    /* Next vblank retires fb1 & cur_fb cleanly via retire_work! */
-    mock_vblank_seq++;
-    nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0]);
+    /* Real HW callback at current (pre-next) sequence MUST NOT retire yet. */
+    nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+    assert(!nv_dev.crtcs[0].retire_work.pending && fb1.base.refs == 1 && cur_fb.base.refs == 1);
+    /* Next real HW vblank retires fb1 & cur_fb cleanly via retire_work! */
+    mock_hw_vblank_seq++;
+    nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
     assert(nv_dev.crtcs[0].retire_work.pending);
     nv_dev.crtcs[0].retire_work.pending = false;
     nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
     assert(list_empty(&nv_dev.crtcs[0].retiring_fbs));
     assert(fb1.base.refs == 0 && cur_fb.base.refs == 0 && vblank_refs == 0 && dev.refs == 1);
 
-    /* 5. Same-mode active recovery flip (A->B failed, then B->C succeeds):
-     * A remains pinned across flush submission and drops only after next vblank (Finding 3)! */
+    /* 5a. Same-mode active recovery flip: A(fb1)->B(fb2) fails, then advance plane state to
+     * B(fb2)->C(fb3) while CRTC stays active. fb1 stays referenced on synthetic vblank and at
+     * current HW vblank seq, then retires on the next real HW vblank while CRTC stays active! */
     fb1.base.refs = 1;
+    fb2.base.refs = 1;
+    fb3.base.refs = 1;
     old_crtc_st.active = true;
-    old_ps.fb = &fb2.base;
-    new_ps.fb = &fb1.base;
+    old_ps.fb = &fb1.base;
+    new_ps.fb = &fb2.base;
     old_cs.fb = NULL;
     new_cs.fb = NULL;
     mock_commit_rc = -EBUSY;
     nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
-    assert(nv_dev.crtcs[0].pending_quiesce_fb == &fb2.base && fb2.base.refs == 2);
-    drm_framebuffer_put(&fb2.base);
-    assert(fb2.base.refs == 1);
-    /* Recovery flip to fb1 succeeds while vblank is active: fb2 stays pinned until vblank! */
+    assert(nv_dev.crtcs[0].pending_quiesce_fb == &fb1.base && fb1.base.refs == 2);
+    drm_framebuffer_put(&fb1.base);
+    assert(fb1.base.refs == 1);
+    /* Advance plane state B(fb2) -> C(fb3) while CRTC & vblank stay active. */
+    old_ps.fb = &fb2.base;
+    new_ps.fb = &fb3.base;
     mock_commit_rc = 0;
     nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
-    assert(fb2.base.refs == 1 && vblank_refs == 1 && !list_empty(&nv_dev.crtcs[0].retiring_fbs));
-    /* Synchronous confirmed disable (rc == 0) releases retiring fb2 immediately! */
+    assert(nv_dev.crtcs[0].pending_quiesce_fb == NULL);
+    assert(fb1.base.refs == 1 && vblank_refs == 1 && !list_empty(&nv_dev.crtcs[0].retiring_fbs));
+    /* Synthetic vblank and current HW vblank seq MUST keep fb1 referenced. */
+    nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], false, mock_hw_vblank_seq + 1ULL);
+    nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+    assert(!nv_dev.crtcs[0].retire_work.pending && fb1.base.refs == 1);
+    /* Next real HW vblank releases fb1 while CRTC stays active! */
+    mock_hw_vblank_seq++;
+    nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+    assert(nv_dev.crtcs[0].retire_work.pending);
+    nv_dev.crtcs[0].retire_work.pending = false;
+    nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
+    assert(list_empty(&nv_dev.crtcs[0].retiring_fbs) && fb1.base.refs == 0 && vblank_refs == 0);
+
+    /* 5b. Separate case: confirmed synchronous disable (rc == 0) immediately drains retiring_fbs
+     * without waiting for a hardware vblank. */
+    fb1.base.refs = 1;
+    old_ps.fb = &fb1.base;
+    new_ps.fb = &fb2.base;
+    mock_commit_rc = -EBUSY;
+    nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+    drm_framebuffer_put(&fb1.base);
+    assert(nv_dev.crtcs[0].pending_quiesce_fb == &fb1.base && fb1.base.refs == 1);
+    old_ps.fb = &fb2.base;
+    new_ps.fb = &fb3.base;
+    mock_commit_rc = 0;
+    nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+    assert(fb1.base.refs == 1 && vblank_refs == 1 && !list_empty(&nv_dev.crtcs[0].retiring_fbs));
     nv_rs_crtc_atomic_disable(&nv_dev.crtcs[0].base, &st);
-    assert(list_empty(&nv_dev.crtcs[0].retiring_fbs) && fb2.base.refs == 0 && vblank_refs == 0);
+    assert(list_empty(&nv_dev.crtcs[0].retiring_fbs) && fb1.base.refs == 0 && vblank_refs == 0);
+
+    /* 5c. Retirement-record allocation failure MUST abort BEFORE submitting replacement so
+     * pending_quiesce_fb cannot block retaining the next scanout FB! */
+    nv_rs_crtc_atomic_enable(&nv_dev.crtcs[0].base, &st);
+    fb1.base.refs = 1;
+    fb2.base.refs = 1;
+    fb3.base.refs = 1;
+    old_crtc_st.active = true;
+    old_ps.fb = &fb1.base;
+    new_ps.fb = &fb2.base;
+    mock_commit_rc = -EIO;
+    nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+    drm_framebuffer_put(&fb1.base);
+    assert(nv_dev.crtcs[0].pending_quiesce_fb == &fb1.base && fb1.base.refs == 1);
+    /* Inject kzalloc failure on recovery flip B->C: commit_head MUST NOT run! */
+    old_ps.fb = &fb2.base;
+    new_ps.fb = &fb3.base;
+    commit_calls = 0;
+    mock_commit_rc = 0;
+    mock_fail_kzalloc = true;
+    nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+    mock_fail_kzalloc = false;
+    assert(commit_calls == 0);
+    assert(nv_dev.crtcs[0].pending_quiesce_fb == &fb1.base && fb1.base.refs == 1);
+    /* Once allocation succeeds, B->C submits and vacates pending_quiesce_fb, so a subsequent
+     * failed C->D flip cleanly retains C! */
+    nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+    assert(commit_calls == 1 && nv_dev.crtcs[0].pending_quiesce_fb == NULL);
+    assert(!list_empty(&nv_dev.crtcs[0].retiring_fbs));
+    old_ps.fb = &fb3.base;
+    new_ps.fb = &fb2.base;
+    mock_commit_rc = -EIO;
+    nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+    assert(nv_dev.crtcs[0].pending_quiesce_fb == &fb3.base && fb3.base.refs == 2);
+    drm_framebuffer_put(&fb3.base);
+    mock_commit_rc = 0;
+    nv_rs_crtc_atomic_disable(&nv_dev.crtcs[0].base, &st);
+    assert(fb1.base.refs == 0 && fb3.base.refs == 0 && vblank_refs == 0);
 
     /* 6. Device teardown drain:
      * (a) When disable retry succeeds (rc == 0), drops retained FB without transferring backing.
      * (b) When disable retry FAILS (rc == -EBUSY), transfers KMS & PRIME backing refs to KMS
-     *     BEFORE releasing DRM FB wrappers (Finding 1)! */
+     *     BEFORE releasing DRM FB wrappers (asserting live ref & exact op order)! */
     fb1.base.refs = 1;
     old_ps.fb = &fb1.base;
     new_ps.fb = NULL;
@@ -559,7 +741,7 @@ int main(void) {
     assert(commit_calls == 1 && last_commit_enable == 0U && retain_backing_calls == 0);
     assert(nv_dev.crtcs[0].pending_quiesce_fb == NULL && fb1.base.refs == 0);
 
-    /* (b) Unquiesced teardown with PRIME FB transfers prime_pin to KMS before FB put! */
+    /* (b) Unquiesced teardown with PRIME FB transfers prime_pin to KMS BEFORE final FB put! */
     fb_prime.base.refs = 1;
     old_ps.fb = &fb_prime.base;
     mock_commit_rc = -EBUSY;
@@ -569,8 +751,12 @@ int main(void) {
     commit_calls = 0;
     retain_backing_calls = 0;
     last_retained_prime = NULL;
+    op_log_len = 0;
+    tracked_prime_fb = &fb_prime.base;
     nv_rs_drm_drain_pending_quiesce_fbs(&nv_dev);
+    tracked_prime_fb = NULL;
     assert(commit_calls == 3 && retain_backing_calls == 1 && last_retained_prime == &prime1);
+    assert(op_log_len == 2 && op_log[0] == OP_TRANSFER && op_log[1] == OP_FB_PUT);
     assert(nv_dev.crtcs[0].pending_quiesce_fb == NULL && fb_prime.base.refs == 0);
 
     /* 7. Partially initialized CRTC (pending_quiesce_lock_init == false) skips private mutex
