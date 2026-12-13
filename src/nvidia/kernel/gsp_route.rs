@@ -6832,25 +6832,20 @@ fn purge_deferred_kcbs(client: u32, h_event: u32) {
 /// table in scope, which is right for a live owner; a retry under a stale owner must pass the
 /// authorized set, because by then the handle may name another session on another GPU.
 fn purge_deferred_kcbs_scoped(client: u32, h_event: u32, authorized: Option<&[u32]>) {
+    let matches = |slot: &DeferredKernelCb| {
+        slot.used
+            && slot.cb.client == client
+            && (h_event == 0 || slot.cb.h_event == h_event)
+            && authorized.is_none_or(|ids| ids.contains(&slot.gpu))
+    };
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
     for slot in buf.iter_mut() {
-        if !slot.used || slot.cb.client != client {
-            continue;
+        if matches(slot) {
+            slot.used = false;
         }
-        if h_event != 0 && slot.cb.h_event != h_event {
-            continue;
-        }
-        if let Some(authorized) = authorized {
-            if !authorized.contains(&slot.gpu) {
-                continue;
-            }
-        }
-        slot.used = false;
     }
     let ov = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW) };
-    ov.retain(|slot| {
-        !(slot.used && slot.cb.client == client && (h_event == 0 || slot.cb.h_event == h_event))
-    });
+    ov.retain(|slot| !matches(slot));
     if ov.is_empty() {
         ov.clear_and_free();
     }
@@ -11714,5 +11709,48 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn purge_deferred_kcbs_scoped_preserves_unauthorized_gpu_overflow() {
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let gpu_a = 0x51a0u32;
+        let gpu_b = 0x51b0u32;
+        let client = 0xc1d0_5100u32;
+        purge_deferred_kcbs_gpu(gpu_a);
+        purge_deferred_kcbs_gpu(gpu_b);
+
+        let make_cb = |h_event: u32| crate::ga10x_events::PendingKernelCb {
+            client,
+            class: CLASS_KERNEL_CALLBACK_EX,
+            h_event,
+            data: 0,
+            status: 0,
+            callback_fn: 1,
+            callback_arg: 0,
+            ev_data: [0, 0],
+            ev_data_words: 0,
+        };
+
+        // Fill the static buffer so subsequent entries spill into DEFERRED_KCB_OVERFLOW.
+        for i in 0..DEFERRED_KCB_CAP {
+            assert!(defer_kernel_cb(gpu_a, make_cb(0x1000 + i as u32)));
+        }
+        let ov_a_ev = 0x2001u32;
+        let ov_b_ev = 0x2002u32;
+        assert!(defer_kernel_cb(gpu_a, make_cb(ov_a_ev)));
+        assert!(defer_kernel_cb(gpu_b, make_cb(ov_b_ev)));
+        assert!(has_deferred_kcbs(gpu_a));
+        assert!(has_deferred_kcbs(gpu_b));
+
+        // Scoped purge for GPU A removes GPU A's static + overflow entries while keeping GPU B's
+        // overflow entry intact.
+        purge_deferred_kcbs_scoped(client, 0, Some(&[gpu_a]));
+        assert!(!has_deferred_kcbs(gpu_a));
+        assert!(has_deferred_kcbs(gpu_b));
+
+        // Unscoped purge (authorized = None) removes the remaining GPU B overflow entry.
+        purge_deferred_kcbs_scoped(client, 0, None);
+        assert!(!has_deferred_kcbs(gpu_b));
     }
 }
