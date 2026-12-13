@@ -560,6 +560,9 @@ static mut MIRRORS: [Mirror; MAX_MIRRORS] = [EMPTY; MAX_MIRRORS];
 /// Hash buckets for non-root mirrors (`0` = empty, else `slot_index + 1`).
 static mut MIRROR_BUCKETS: [u16; MIRROR_BUCKETS_LEN] = [0; MIRROR_BUCKETS_LEN];
 static mut MIRROR_HI: usize = 0;
+/// Count of live `CLASS_ROOT` mirrors with `unconfirmed || quarantined`, keeping
+/// `has_any_unconfirmed_root` and `is_teardown_only_with_server` O(1) on non-teardown hot paths.
+static mut UNCONFIRMED_ROOTS: u32 = 0;
 
 static GPU_NICE_FULL_NOTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -790,11 +793,35 @@ fn mirror_bucket_idx(client: u32, object: u32) -> usize {
     ((h ^ (h >> 11)) as usize) & (MIRROR_BUCKETS_LEN - 1)
 }
 
+fn unconfirmed_roots() -> u32 {
+    unsafe { core::ptr::read(core::ptr::addr_of!(UNCONFIRMED_ROOTS)) }
+}
+
+fn set_unconfirmed_roots(cnt: u32) {
+    unsafe { core::ptr::write(core::ptr::addr_of_mut!(UNCONFIRMED_ROOTS), cnt) };
+}
+
+fn mark_mirror_root_flags(idx: usize, unconfirmed: bool, quarantined: bool) {
+    let m = &mut table()[idx];
+    if !m.used || m.class != CLASS_ROOT {
+        return;
+    }
+    let was = m.unconfirmed || m.quarantined;
+    m.unconfirmed |= unconfirmed;
+    m.quarantined |= quarantined;
+    if !was && (m.unconfirmed || m.quarantined) {
+        set_unconfirmed_roots(unconfirmed_roots().saturating_add(1));
+    }
+}
+
 fn clear_mirror_slot(idx: usize) {
     let t = table();
     let e = t[idx];
     if !e.used {
         return;
+    }
+    if e.class == CLASS_ROOT && (e.unconfirmed || e.quarantined) {
+        set_unconfirmed_roots(unconfirmed_roots().saturating_sub(1));
     }
     if e.class != CLASS_ROOT {
         let b = mirror_bucket_idx(e.client, e.object);
@@ -1366,7 +1393,7 @@ fn forget_gpu_with(
                 // (including live clients with active DMA that never had a prior failed `rm_free`,
                 // and PM suspend paths without `Node` access) so neither GPU removal nor a later
                 // close/free releases DMA pages hardware may still write.
-                table()[i].quarantined = true;
+                mark_mirror_root_flags(i, false, true);
             } else {
                 clear_mirror_slot(i);
             }
@@ -1793,11 +1820,15 @@ fn is_teardown_only_with_server<const C: usize, const R: usize, A: nv_rs_core::r
     server: &nv_rs_core::rmapi::server::Server<C, R, A>,
     client: u32,
 ) -> bool {
+    let any_dma_q = crate::rmapi_node::any_gpu_dma_quarantined();
+    if !has_any_unconfirmed_root() && !server.has_any_teardown_only_client() && !any_dma_q {
+        return false;
+    }
     has_unconfirmed_client_root(client)
         || server.is_client_teardown_only(client)
         || server.client_has_any_gpu_dep(
             client,
-            crate::rmapi_node::any_gpu_dma_quarantined(),
+            any_dma_q,
             crate::rmapi_node::is_gpu_dma_quarantined,
         )
 }
@@ -7922,20 +7953,18 @@ pub(crate) fn has_client_root_on_gpu(gpu: u32, client: u32) -> bool {
 }
 
 /// Returns `true` if any `CLASS_ROOT` mirror across all GPUs is `unconfirmed` or `quarantined`
-/// (keeps `gsp_route::pre` active even after the last GA10x runtime stops or enters quarantine).
+/// (O(1) via `UNCONFIRMED_ROOTS`; keeps `gsp_route::pre` active even after the last GA10x runtime
+/// stops or enters quarantine).
 pub(crate) fn has_any_unconfirmed_root() -> bool {
-    let hi = mirror_hi();
-    if hi == 0 {
-        return false;
-    }
-    table()[..hi]
-        .iter()
-        .any(|m| m.used && m.class == CLASS_ROOT && (m.unconfirmed || m.quarantined))
+    unconfirmed_roots() != 0
 }
 
 /// Returns `true` if `client` has any `CLASS_ROOT` mirror on any GPU whose teardown is
 /// `unconfirmed` or `quarantined`.
 pub(crate) fn has_unconfirmed_client_root(client: u32) -> bool {
+    if !has_any_unconfirmed_root() {
+        return false;
+    }
     let hi = mirror_hi();
     table()[..hi].iter().any(|m| {
         m.used && m.class == CLASS_ROOT && m.client == client && (m.unconfirmed || m.quarantined)
@@ -7945,6 +7974,9 @@ pub(crate) fn has_unconfirmed_client_root(client: u32) -> bool {
 /// Returns `true` if `client` has a `CLASS_ROOT` mirror on any GPU that was preserved across
 /// DMA-quarantined GPU teardown (`quarantined == true`).
 pub(crate) fn has_quarantined_client_root(client: u32) -> bool {
+    if !has_any_unconfirmed_root() {
+        return false;
+    }
     let hi = mirror_hi();
     table()[..hi]
         .iter()
@@ -7954,6 +7986,9 @@ pub(crate) fn has_quarantined_client_root(client: u32) -> bool {
 /// Drops all `quarantined` `CLASS_ROOT` mirror slots for `client` once `Node` has promoted
 /// `client` onto `QUARANTINED_UNCONFIRMED_OWNER`.
 pub(crate) fn clear_quarantined_client_roots(client: u32) {
+    if !has_any_unconfirmed_root() {
+        return;
+    }
     let hi = mirror_hi();
     for i in 0..hi {
         let m = table()[i];
@@ -7966,6 +8001,9 @@ pub(crate) fn clear_quarantined_client_roots(client: u32) {
 /// Returns `true` if `client` has a `CLASS_ROOT` mirror on `gpu` whose GSP-RM teardown was not
 /// confirmed (`unconfirmed || quarantined`).
 pub(crate) fn is_client_unconfirmed_on_gpu(gpu: u32, client: u32) -> bool {
+    if !has_any_unconfirmed_root() {
+        return false;
+    }
     let hi = mirror_hi();
     table()[..hi].iter().any(|m| {
         m.used
@@ -7980,9 +8018,10 @@ pub(crate) fn is_client_unconfirmed_on_gpu(gpu: u32, client: u32) -> bool {
 fn mark_client_unconfirmed_on_gpu(gpu: u32, client: u32) -> bool {
     let hi = mirror_hi();
     let mut found = false;
-    for m in table()[..hi].iter_mut() {
+    for i in 0..hi {
+        let m = table()[i];
         if m.used && m.class == CLASS_ROOT && m.gpu == gpu && m.client == client {
-            m.unconfirmed = true;
+            mark_mirror_root_flags(i, true, false);
             found = true;
         }
     }
@@ -8527,7 +8566,7 @@ where
             if m.quarantined || gpu_in_retry_backoff(gpu, now_fn()) {
                 remove_confirmed(&mut confirmed_gpus, &mut confirmed_len, gpu);
                 table()[j].owner = retained_owner;
-                table()[j].unconfirmed = true;
+                mark_mirror_root_flags(j, true, false);
                 any_failed = true;
             } else if rm_free_root(gpu, client).is_ok() {
                 clear_gpu_retry_backoff(gpu);
@@ -8548,7 +8587,7 @@ where
                 remove_confirmed(&mut confirmed_gpus, &mut confirmed_len, gpu);
                 note_gpu_retry_backoff(gpu, now_fn(), cooldown_ns);
                 table()[j].owner = retained_owner;
-                table()[j].unconfirmed = true;
+                mark_mirror_root_flags(j, true, false);
                 any_failed = true;
             }
         }
@@ -15571,6 +15610,71 @@ mod tests {
         assert!(!gpu_in_retry_backoff(gpu, now_ns));
         assert!(has_client_root_on_gpu(gpu, cl_fail));
         assert!(!has_client_root_on_gpu(gpu, cl_sib));
+
+        clear_all_mirrors_for_test();
+    }
+
+    #[test]
+    fn unconfirmed_root_counter_stays_exact_across_mark_quarantine_and_clear() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+        assert_eq!(unconfirmed_roots(), 0);
+        assert!(!has_any_unconfirmed_root());
+
+        let gpu_a = 0x9100u32;
+        let gpu_b = 0x9200u32;
+        let owner = 0x9999u64;
+        let retained = 0x8888u64;
+        let cl1 = 0xc1d0_9101u32;
+        let cl2 = 0xc1d0_9102u32;
+        for (gpu, cl) in [(gpu_a, cl1), (gpu_b, cl1), (gpu_a, cl2)] {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client: cl,
+                object: cl,
+                class: CLASS_ROOT,
+                ..EMPTY
+            }));
+        }
+        assert_eq!(unconfirmed_roots(), 0);
+
+        // Marking unconfirmed twice on the same slot increments once.
+        assert!(mark_client_unconfirmed_on_gpu(gpu_a, cl1));
+        assert!(mark_client_unconfirmed_on_gpu(gpu_a, cl1));
+        assert_eq!(unconfirmed_roots(), 1);
+        assert!(has_any_unconfirmed_root());
+
+        // DMA-quarantined forget marks both cl1 and cl2 on gpu_a; cl1 was already unconfirmed so
+        // only cl2 increments the counter (1 -> 2).
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        forget_gpu_with(gpu_a, Some(&mut gpu_nice), true);
+        assert_eq!(unconfirmed_roots(), 2);
+
+        // Closing owner fails gpu_b for cl1 (2 -> 3) and re-tags already-quarantined gpu_a roots
+        // without double-counting.
+        let mut retained_cls = Vec::new();
+        let _ = close_with(
+            &mut gpu_nice,
+            owner,
+            retained,
+            RETRY_COOLDOWN_NS,
+            || 1_000,
+            |_g, _c| Err(ST_TIMEOUT),
+            |c| retained_cls.push(c),
+        );
+        assert_eq!(unconfirmed_roots(), 3);
+
+        // Clearing quarantined roots for cl1 (gpu_a) and cl2 (gpu_a) drops 2 -> 1.
+        clear_quarantined_client_roots(cl1);
+        clear_quarantined_client_roots(cl2);
+        assert_eq!(unconfirmed_roots(), 1);
+        assert!(has_any_unconfirmed_root());
+
+        // Confirmed drop of remaining unconfirmed root (gpu_b, cl1) returns counter to 0.
+        drop_client(gpu_b, cl1);
+        assert_eq!(unconfirmed_roots(), 0);
+        assert!(!has_any_unconfirmed_root());
 
         clear_all_mirrors_for_test();
     }
