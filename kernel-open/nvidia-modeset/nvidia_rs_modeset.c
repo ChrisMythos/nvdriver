@@ -2327,7 +2327,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				2, gpu_id, (u32)i, 0,
 				(unsigned long)kms_vblank_irq_trampoline,
 				(unsigned long)dev);
-			if (dev->has_physical_connectors && dev->heads[i].vblank_irq_slot < 0)
+			if ((dev->caps.display_present || dev->has_physical_connectors) &&
+			    dev->heads[i].vblank_irq_slot < 0)
 				vblank_irq_failed = true;
 		}
 		if (vblank_irq_failed) {
@@ -2970,6 +2971,21 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 			u32 retries;
 			bool conn_state_ok = false;
 			u64 probe_gen;
+
+			/* Refuse physical-display handoff before DRM removes the firmware
+			 * framebuffer if any head lacks a registered HW vblank IRQ slot. */
+			if (dev->rm_open) {
+				u32 h;
+
+				for (h = 0; h < dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
+					if (dev->heads[h].vblank_irq_slot < 0) {
+						pr_warn("nvidia_rs_modeset: physical connectors found on gpu_id=%u but head %u has no vblank IRQ slot\n",
+							dev->gpu_id, h);
+						*out_count = 0;
+						return -EOPNOTSUPP;
+					}
+				}
+			}
 
 			/* Record physical-connector presence as soon as GET_SUPPORTED reports
 			 * hardware displays so a transient GET_CONNECT_STATE failure never leaves

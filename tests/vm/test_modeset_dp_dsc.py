@@ -2084,7 +2084,12 @@ def extract_function(source: str, signature: str) -> str:
 
 def detach_head_core(source):
     signature = "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{"
-    return "#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U\n" + extract_function(source, signature)
+    return (
+        "#ifndef NVDISP_CORE_SOR_SET_CTRL_BASE\n"
+        "#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U\n"
+        "#endif\n"
+        + extract_function(source, signature)
+    )
 
 
 CLOSE_CHANNEL_FIELDS = r"""
@@ -2628,6 +2633,13 @@ static inline void list_del_init(struct list_head *e) {{
     INIT_LIST_HEAD(e);
 }}
 static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
+static inline void list_splice_init(struct list_head *list, struct list_head *head) {{
+    if (!list_empty(list)) {{
+        struct list_head *first = list->next, *last = list->prev, *at = head->next;
+        first->prev = head; head->next = first; last->next = at; at->prev = last;
+        INIT_LIST_HEAD(list);
+    }}
+}}
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define list_for_each_entry(pos, head, member) \\
     for (pos = container_of((head)->next, __typeof__(*pos), member); \\
@@ -2662,11 +2674,9 @@ struct nv_rs_kms_retained_session {{
 }};
 struct nv_rs_kms_head_state {{
     int vblank_enabled, hw_vblank_seq;
-    u32 vblank_seq;
+    u64 vblank_seq;
     int vblank_irq_slot;
     int vblank_work;
-    int hw_vblank_seq;
-    u64 vblank_seq;
     bool hw_active;
     bool hw_detach_pending;
     bool hw_scanout_armed;
@@ -3065,6 +3075,8 @@ typedef uint64_t u64;
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define msleep(ms) ((void)(ms))
+#define pr_warn(...) ((void)0)
+#define NV_RS_KMS_MAX_HEADS 4U
 
 {nv0073_macros}
 #define NV_RS_KMS_CONN_DP                   1U
@@ -3083,12 +3095,15 @@ struct nv_rs_kms_connector_info {{
     u8 display_type, connected, internal;
 }};
 struct nv_rs_kms_device {{
+    u32 gpu_id;
     u32 h_client;
+    bool rm_open;
     bool rm_disp_ready;
     bool has_physical_connectors;
     bool connector_probe_ok;
     u32 num_heads;
     struct {{ u32 max_sors; }} caps;
+    struct {{ int vblank_irq_slot; }} heads[NV_RS_KMS_MAX_HEADS];
     u32 dsc_teardown_sink_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
@@ -3286,6 +3301,18 @@ int main(void) {{
     pthread_mutex_unlock(&bar_mtx);
     assert(pthread_join(ta, NULL) == 0);
     assert(conn_sample_seq == 2U && dev.dsc_disconnected_mask == 0x2000U); /* A's newer RM disconnect wins! */
+
+    /* 6. Physical connector discovery refuses handoff (-EOPNOTSUPP) if any head lacks a HW vblank IRQ slot. */
+    bar_mode = 0;
+    dev.rm_open = true;
+    dev.heads[0].vblank_irq_slot = 10;
+    dev.heads[1].vblank_irq_slot = -1;
+    dev.heads[2].vblank_irq_slot = 12;
+    dev.heads[3].vblank_irq_slot = 13;
+    count = 99U;
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == -EOPNOTSUPP && count == 0U);
+    dev.heads[1].vblank_irq_slot = 11;
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U);
     return 0;
 }}
 """
@@ -3353,6 +3380,7 @@ typedef int64_t s64;
 struct list_head {{ struct list_head *next, *prev; }};
 #define LIST_HEAD(name) struct list_head name = {{ &(name), &(name) }}
 static inline void INIT_LIST_HEAD(struct list_head *l) {{ l->next = l; l->prev = l; }}
+static inline bool list_empty(const struct list_head *l) {{ return l->next == l; }}
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {{
     struct list_head *p = h->prev;
     n->next = h; n->prev = p; p->next = n; h->prev = n;
@@ -3362,6 +3390,13 @@ static inline void list_del_init(struct list_head *e) {{
     INIT_LIST_HEAD(e);
 }}
 static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
+static inline void list_splice_init(struct list_head *list, struct list_head *head) {{
+    if (!list_empty(list)) {{
+        struct list_head *first = list->next, *last = list->prev, *at = head->next;
+        first->prev = head; head->next = first; last->next = at; at->prev = last;
+        INIT_LIST_HEAD(list);
+    }}
+}}
 #define container_of_var(ptr, var, member) ((typeof(var))((char *)(ptr) - ((char *)&(var)->member - (char *)(var))))
 #define list_for_each_entry(pos, head, member) \\
     for (pos = (typeof(pos))((char *)((head)->next) - ((char *)&((typeof(pos))0)->member - (char *)0)); \\
@@ -3492,18 +3527,18 @@ static u64 atomic64_inc_return(atomic_uint_fast64_t *v) {{ return (u64)atomic_fe
 #define kms_vblank_irq_trampoline NULL
 static void *ioremap(u64 a, unsigned long s) {{ (void)a; (void)s; return NULL; }}
 static void iounmap(void *p) {{ (void)p; }}
-static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{ (void)g; memset(c, 0, sizeof(*c)); c->max_heads = 2; return 0; }}
+static u8 mock_display_present = 0U;
+static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{ (void)g; memset(c, 0, sizeof(*c)); c->max_heads = 2; c->display_present = mock_display_present; return 0; }}
 static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return 0; }}
 static void nv_rs_modeset_close_gpu(u32 g, void *p) {{ (void)g; (void)p; }}
 static bool mock_init_rm_ok = true;
-static bool mock_has_physical_connectors = false;
 static int mock_fail_vblank_head = -1;
 static int mock_irq_next_slot = 10;
 static u32 mock_irq_unreg_calls = 0U;
 static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
     if (mock_init_rm_ok)
         d->h_client = 0xc1d00001U;
-    d->has_physical_connectors = mock_has_physical_connectors;
+    /* Production leaves has_physical_connectors == false until kms_query_connectors() runs after open. */
 }}
 static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a) {{
     (void)g; (void)z; (void)f; (void)a;
@@ -3835,13 +3870,15 @@ int main(void) {{
         kms_close_device(live30);
     }}
 
-    /* Round-4 Finding 1 (PRRT_kwDOV-kH5s7DiqsH): Physical GPU open MUST refuse to publish
-     * when vblank IRQ registration fails for any head, and unregister already-registered slots! */
+    /* Round-4/5 Finding 1 (PRRT_kwDOV-kH5s7DiqsH / PRRT_kwDOV-kH5s7Di89n): Physical display GPU
+     * open MUST refuse to publish when vblank IRQ registration fails for any head (even while
+     * has_physical_connectors is still false before kms_query_connectors()), and unregister
+     * already-registered slots! */
     {{
         struct nv_rs_kms_device *phys_dev = NULL;
 
         mock_init_rm_ok = true;
-        mock_has_physical_connectors = true;
+        mock_display_present = 1U;
         mock_fail_vblank_head = 1; /* hotplug + head 0 succeed; head 1 fails */
         mock_irq_next_slot = 10;
         mock_irq_unreg_calls = 0U;
@@ -3850,15 +3887,24 @@ int main(void) {{
         assert(mock_irq_unreg_calls == 2U); /* head 0 + hotplug slots cleanly unregistered */
         assert(list_empty(&nv_rs_kms_devices));
 
-        /* When all heads register cleanly, physical GPU publishes with valid vblank_irq_slot! */
+        /* Fresh open retries registration cleanly and publishes once all heads succeed! */
         mock_fail_vblank_head = 99; /* none fail */
         mock_irq_unreg_calls = 0U;
         assert(kms_open_device(0x40U, &phys_dev) == 0 && phys_dev != NULL);
+        assert(!phys_dev->has_physical_connectors); /* matches production discovery order */
         assert(phys_dev->hotplug_irq_slot >= 0);
         assert(phys_dev->heads[0].vblank_irq_slot >= 0 && phys_dev->heads[1].vblank_irq_slot >= 0);
         kms_close_device(phys_dev);
         assert(mock_irq_unreg_calls == 3U);
-        mock_has_physical_connectors = false;
+
+        /* Headless/virtual GPU (display_present == 0) still opens cleanly even without HW vblank IRQ. */
+        mock_display_present = 0U;
+        mock_fail_vblank_head = 1;
+        mock_irq_unreg_calls = 0U;
+        assert(kms_open_device(0x41U, &phys_dev) == 0 && phys_dev != NULL);
+        assert(phys_dev->heads[1].vblank_irq_slot < 0);
+        kms_close_device(phys_dev);
+        assert(mock_irq_unreg_calls == 2U);
         mock_fail_vblank_head = -1;
     }}
     return 0;
@@ -3934,6 +3980,7 @@ typedef int32_t s32;
 #define NVDISP_CORE_WIN_FMT_BOUNDS_OFF 0x04U
 #define NVDISP_CORE_WIN_MAX_SCALE_OFF 0x0cU
 #define NVDISP_CORE_WIN_USAGE_BOUNDS_OFF 0x10U
+#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U
 #define NVDISP_CORE_UPDATE 0x0200U
 #define NVDISP_SCALE_FACTOR_1X_XY 0x00100010U
 #define NVDISP_HEAD_SET_CONTROL_OR 0x0000U
@@ -4029,7 +4076,7 @@ static bool mock_link_train_dsc = false;
 static bool mock_teardown_ok = true;
 static int mock_power_off_rc = 0;
 static int mock_validate_mode_rc = 0;
-static u32 detach_kickoff_calls = 0, dp_prepare_calls = 0, link_train_calls = 0, pwr_on_calls = 0, pwr_off_calls = 0, teardown_calls = 0;
+static u32 detach_kickoff_calls = 0, link_train_calls = 0, pwr_on_calls = 0, pwr_off_calls = 0, teardown_calls = 0;
 static u32 pwr_off_dpy_log[16];
 static u32 pwr_off_log_n = 0;
 
@@ -4058,7 +4105,6 @@ static u32 mock_sor_proto = NVDISP_SOR_PROTO_DP_A;
 static bool mock_sor_confirmed = true;
 static u32 mock_assigned_sor = 0xffffffffU;
 static u32 sor_ctrl_writes = 0U;
-static u32 last_sor_ctrl_val = 0U;
 static u32 core_update_pushes = 0U;
 static u32 win_kickoff_calls = 0U;
 static u32 last_win_kickoff_put = 0U;
@@ -4081,8 +4127,8 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
         if (m == NVDISP_CORE_UPDATE)
             core_update_pushes++;
         if (m >= NVDISP_CORE_SOR_SET_CTRL_BASE && m < NVDISP_CORE_SOR_SET_CTRL_BASE + 4U * 0x20U) {{
+            (void)d;
             sor_ctrl_writes++;
-            last_sor_ctrl_val = d;
         }}
     }}
 }}
@@ -4136,7 +4182,6 @@ static bool kms_dp_prepare_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u3
                                     bool is_10bpc, struct nv_rs_dp_link_prep *prep,
                                     struct nv_rs_dp_dsc_plan *out_plan) {{
     (void)dev; (void)dpy_id; (void)sor; (void)m; (void)pclk_hz; (void)is_10bpc;
-    dp_prepare_calls++;
     if (prep)
         memset(prep, 0, sizeof(*prep));
     if (out_plan)
@@ -4178,7 +4223,6 @@ static bool kms_train_dp_link_prepared_gsp(struct nv_rs_kms_device *dev, u32 dpy
 {quiesce_enable_fn}
 {sor_claimant_fn}
 {quiesce_sor_fn}
-{extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
 {commit_fn}
 
 int main(void) {{
@@ -4601,16 +4645,18 @@ int main(void) {{
 
         /* 12a (Round-4 Finding 4, PRRT_kwDOV-kH5s7DiqsR): Confirmed SOR takeover against a
          * STILL-ACTIVE (!hw_detach_pending) head 0 MUST reject with -EBUSY BEFORE detaching
-         * head 0 or attempting DP link training (even when training would fail)! */
+         * head 0, blanking its Window, or attempting DP link training! */
         dev.heads[0].hw_dsc_enabled = false;
         ko_snap = detach_kickoff_calls;
+        u32 win_snap = win_kickoff_calls;
         lt_snap = link_train_calls;
         mock_sor_confirmed = true;
         mock_sor_proto = NVDISP_SOR_PROTO_DP_A;
         mock_dp_prepare_ok = true;
         mock_link_train_ok = false;
         assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
-        assert(detach_kickoff_calls == ko_snap && link_train_calls == lt_snap);
+        assert(detach_kickoff_calls == ko_snap && win_kickoff_calls == win_snap &&
+               link_train_calls == lt_snap);
         assert(dev.heads[0].hw_active && dev.heads[0].hw_scanout_armed &&
                dev.heads[0].hw_sor_claimed && dev.heads[0].hw_sor == 2U);
         mock_link_train_ok = true;

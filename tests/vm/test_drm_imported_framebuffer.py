@@ -227,19 +227,10 @@ typedef uint64_t u64;
 #define NV_RS_KMS_MAX_CONNECTORS 4U
 #define NV_RS_GEM_DMABUF 1
 #define DRM_FORMAT_MOD_INVALID UINT64_MAX
-#define GFP_KERNEL 0
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define pr_warn_ratelimited(...) ((void)0)
 #define usleep_range(a, b) ((void)(a), (void)(b))
-
-static bool mock_fail_kzalloc = false;
-static inline void *kzalloc(size_t sz, int gfp) {
-    (void)gfp;
-    if (mock_fail_kzalloc) return NULL;
-    return calloc(1, sz);
-}
-static inline void kfree(void *p) { free(p); }
 
 struct list_head { struct list_head *next, *prev; };
 #define LIST_HEAD_INIT(name) { &(name), &(name) }
@@ -255,17 +246,6 @@ static inline void list_del(struct list_head *e) {
 }
 static inline void list_del_init(struct list_head *e) { list_del(e); INIT_LIST_HEAD(e); }
 #define list_first_entry(ptr, type, member) container_of((ptr)->next, type, member)
-static inline void list_move_tail(struct list_head *e, struct list_head *head) {
-    list_del(e); list_add_tail(e, head);
-}
-static inline void list_splice_init(struct list_head *list, struct list_head *head) {
-    if (!list_empty(list)) {
-        struct list_head *first = list->next, *last = list->prev, *at = head->next;
-        first->prev = head; head->next = first;
-        last->next = at; at->prev = last;
-        INIT_LIST_HEAD(list);
-    }
-}
 #define list_for_each_entry(pos, head, member) \
     for (pos = container_of((head)->next, __typeof__(*pos), member); \
          &pos->member != (head); \
@@ -380,8 +360,6 @@ struct drm_device {
     int refs;
 };
 
-static int vblank_on_calls = 0;
-static int vblank_off_calls = 0;
 static int vblank_refs = 0;
 static bool mock_vblank_enabled = false;
 static u64 mock_hw_vblank_seq = 100ULL;
@@ -391,7 +369,6 @@ static u32 last_commit_enable = 0xffffffffU;
 static int mock_commit_rc = 0;
 static u8 mock_commit_primary_submitted = 1U;
 static int retain_backing_calls = 0;
-static struct nv_rs_kms_memory *last_retained_mem = NULL;
 static struct nv_rs_kms_prime_pin *last_retained_prime = NULL;
 enum { OP_TRANSFER = 1, OP_FB_PUT = 2 };
 static int op_log[16];
@@ -411,10 +388,10 @@ static void drm_framebuffer_put(struct drm_framebuffer *fb) {
     fb->refs--;
 }
 static void drm_crtc_vblank_on(struct drm_crtc *crtc) {
-    (void)crtc; mock_vblank_enabled = true; vblank_on_calls++;
+    (void)crtc; mock_vblank_enabled = true;
 }
 static void drm_crtc_vblank_off(struct drm_crtc *crtc) {
-    (void)crtc; mock_vblank_enabled = false; vblank_off_calls++;
+    (void)crtc; mock_vblank_enabled = false;
 }
 static void drm_crtc_cleanup(struct drm_crtc *crtc) { (void)crtc; crtc_cleanup_calls++; }
 static int drm_crtc_vblank_get(struct drm_crtc *crtc) {
@@ -468,8 +445,8 @@ static void mock_retain_scanout_backing(struct nv_rs_kms_device *dev,
                                         struct nv_rs_kms_memory *mem,
                                         struct nv_rs_kms_prime_pin *prime) {
     (void)dev;
+    (void)mem;
     retain_backing_calls++;
-    if (mem) last_retained_mem = mem;
     if (prime) {
         if (tracked_prime_fb) {
             /* PRIME backing transfer MUST occur while the FB still holds a live ref. */
@@ -690,8 +667,8 @@ int main(void) {
     nv_rs_crtc_atomic_disable(&nv_dev.crtcs[0].base, &st);
     assert(list_empty(&nv_dev.crtcs[0].retiring_fbs) && fb1.base.refs == 0 && vblank_refs == 0);
 
-    /* 5c. Allocation-free retirement handoff: even when kzalloc fails, recovery flip B->C
-     * MUST submit and vacate pending_quiesce_fb without post-swap -ENOMEM, allowing a
+    /* 5c. Allocation-free retirement handoff: embedded retire slots let recovery flip B->C
+     * submit and vacate pending_quiesce_fb with zero dynamic allocation, allowing a
      * subsequent failed C->D flip to retain C cleanly! */
     nv_rs_crtc_atomic_enable(&nv_dev.crtcs[0].base, &st);
     fb1.base.refs = 1;
@@ -704,14 +681,12 @@ int main(void) {
     nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
     drm_framebuffer_put(&fb1.base);
     assert(nv_dev.crtcs[0].pending_quiesce_fb == &fb1.base && fb1.base.refs == 1);
-    /* Inject kzalloc failure on recovery flip B->C: commit_head STILL submits and vacates slot! */
+    /* Recovery flip B->C uses the embedded retirement slot (allocation-free) and vacates pending_quiesce_fb! */
     old_ps.fb = &fb2.base;
     new_ps.fb = &fb3.base;
     commit_calls = 0;
     mock_commit_rc = 0;
-    mock_fail_kzalloc = true;
     nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
-    mock_fail_kzalloc = false;
     assert(commit_calls == 1 && nv_dev.crtcs[0].pending_quiesce_fb == NULL);
     assert(!list_empty(&nv_dev.crtcs[0].retiring_fbs) && fb1.base.refs == 1 && vblank_refs == 1);
     /* Re-retiring an already-queued fb1 on the same head bumps retire_vblank without
