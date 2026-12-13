@@ -649,6 +649,8 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
  * is really gone, and nvidia_rs exit releases whatever is left after the GPU itself is gone.  A parked
  * entry is never returned to the allocator without a confirmed free. */
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client);
+bool nv_rs_modeset_vram_park(u32 gpu_id, u32 h_client, u64 token);
+bool nv_rs_modeset_root_park(u32 gpu_id, u32 h_client);
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
@@ -656,10 +658,141 @@ bool nv_rs_modeset_vrr_park(const struct nv_rs_modeset_parked_vrr *entry);
 bool nv_rs_modeset_vrr_take_one_ready(u32 gpu_id,
 				      struct nv_rs_modeset_parked_vrr *out);
 bool nv_rs_modeset_vrr_has_unquiesced(u32 gpu_id);
+bool nv_rs_modeset_vrr_has_parked_dpy(u32 gpu_id, u32 dpy_id);
+
+#define NV_RS_MODESET_MAX_PARKED_ROOTS 32U
+#define NV_RS_MODESET_VRAM_POOL_SIZE 64U
+
+struct nv_rs_retained_vram {
+	u32 gpu_id;
+	u32 h_client;
+	u64 token;
+	bool from_pool;
+	struct list_head link;
+};
+
+struct nv_rs_parked_root {
+	u32 gpu_id;
+	u32 h_client;
+};
+
+static LIST_HEAD(nv_rs_retained_vram_list);
+static struct nv_rs_retained_vram nv_rs_retained_vram_pool[NV_RS_MODESET_VRAM_POOL_SIZE];
+static bool nv_rs_retained_vram_pool_used[NV_RS_MODESET_VRAM_POOL_SIZE];
 
 static struct nv_rs_modeset_parked_vrr nv_rs_parked_vrr[NV_RS_MODESET_MAX_PARKED_VRR];
 static bool nv_rs_parked_vrr_active[NV_RS_MODESET_MAX_PARKED_VRR];
+static struct nv_rs_parked_root nv_rs_parked_roots[NV_RS_MODESET_MAX_PARKED_ROOTS];
 static DEFINE_MUTEX(nv_rs_parked_vrr_lock);
+
+static void nv_rs_retained_vram_free_node(struct nv_rs_retained_vram *rv)
+{
+	if (!rv)
+		return;
+	if (rv->from_pool) {
+		ptrdiff_t idx = rv - nv_rs_retained_vram_pool;
+
+		mutex_lock(&nv_rs_retained_dma_lock);
+		if (idx >= 0 && (size_t)idx < NV_RS_MODESET_VRAM_POOL_SIZE) {
+			memset(&nv_rs_retained_vram_pool[idx], 0,
+			       sizeof(nv_rs_retained_vram_pool[idx]));
+			nv_rs_retained_vram_pool_used[idx] = false;
+		}
+		mutex_unlock(&nv_rs_retained_dma_lock);
+		return;
+	}
+	kfree(rv);
+}
+
+bool nv_rs_modeset_vram_park(u32 gpu_id, u32 h_client, u64 token)
+{
+	struct nv_rs_retained_vram *rv, *existing;
+	u32 i;
+
+	if (token == 0ULL || h_client == 0U)
+		return true;
+
+	rv = kzalloc(sizeof(*rv), GFP_KERNEL);
+	mutex_lock(&nv_rs_retained_dma_lock);
+	list_for_each_entry(existing, &nv_rs_retained_vram_list, link) {
+		if (existing->gpu_id == gpu_id && existing->token == token) {
+			mutex_unlock(&nv_rs_retained_dma_lock);
+			kfree(rv);
+			return true;
+		}
+	}
+	if (!rv) {
+		for (i = 0; i < NV_RS_MODESET_VRAM_POOL_SIZE; i++) {
+			if (!nv_rs_retained_vram_pool_used[i]) {
+				nv_rs_retained_vram_pool_used[i] = true;
+				rv = &nv_rs_retained_vram_pool[i];
+				memset(rv, 0, sizeof(*rv));
+				rv->from_pool = true;
+				break;
+			}
+		}
+	}
+	if (!rv) {
+		mutex_unlock(&nv_rs_retained_dma_lock);
+		pr_err("nvidia_rs: no descriptor to park VRAM token of client 0x%x, keeping it allocated\n",
+		       h_client);
+		return false;
+	}
+	rv->gpu_id = gpu_id;
+	rv->h_client = h_client;
+	rv->token = token;
+	list_add_tail(&rv->link, &nv_rs_retained_vram_list);
+	mutex_unlock(&nv_rs_retained_dma_lock);
+	pr_warn("nvidia_rs: VRAM token parked for client 0x%x\n", h_client);
+	return true;
+}
+
+bool nv_rs_modeset_root_park(u32 gpu_id, u32 h_client)
+{
+	int free_idx = -1;
+	u32 i;
+
+	if (gpu_id == 0U || h_client == 0U)
+		return true;
+
+	mutex_lock(&nv_rs_parked_vrr_lock);
+	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_ROOTS; i++) {
+		if (nv_rs_parked_roots[i].h_client == h_client &&
+		    nv_rs_parked_roots[i].gpu_id == gpu_id) {
+			mutex_unlock(&nv_rs_parked_vrr_lock);
+			return true;
+		}
+		if (nv_rs_parked_roots[i].h_client == 0U && free_idx < 0)
+			free_idx = (int)i;
+	}
+	if (free_idx >= 0) {
+		nv_rs_parked_roots[free_idx].gpu_id = gpu_id;
+		nv_rs_parked_roots[free_idx].h_client = h_client;
+		mutex_unlock(&nv_rs_parked_vrr_lock);
+		return true;
+	}
+	mutex_unlock(&nv_rs_parked_vrr_lock);
+	pr_err("nvidia_rs: parked RM root retry table full (gpu=0x%x client=0x%x)\n",
+	       gpu_id, h_client);
+	return false;
+}
+
+static void nv_rs_modeset_root_clear_client(u32 gpu_id, u32 h_client)
+{
+	u32 i;
+
+	if (h_client == 0U)
+		return;
+	mutex_lock(&nv_rs_parked_vrr_lock);
+	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_ROOTS; i++) {
+		if (nv_rs_parked_roots[i].gpu_id == gpu_id &&
+		    nv_rs_parked_roots[i].h_client == h_client) {
+			nv_rs_parked_roots[i].gpu_id = 0U;
+			nv_rs_parked_roots[i].h_client = 0U;
+		}
+	}
+	mutex_unlock(&nv_rs_parked_vrr_lock);
+}
 
 bool nv_rs_modeset_vrr_park(const struct nv_rs_modeset_parked_vrr *entry)
 {
@@ -746,6 +879,47 @@ bool nv_rs_modeset_vrr_has_unquiesced(u32 gpu_id)
 	return found;
 }
 
+bool nv_rs_modeset_vrr_has_parked_dpy(u32 gpu_id, u32 dpy_id)
+{
+	u32 i;
+	bool found = false;
+
+	if (dpy_id == 0U)
+		return false;
+	mutex_lock(&nv_rs_parked_vrr_lock);
+	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
+		if (nv_rs_parked_vrr_active[i] &&
+		    nv_rs_parked_vrr[i].gpu_id == gpu_id &&
+		    nv_rs_parked_vrr[i].dpy_id == dpy_id &&
+		    (nv_rs_parked_vrr[i].vrr_pending != 0U ||
+		     nv_rs_parked_vrr[i].h_client != 0U)) {
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_parked_vrr_lock);
+	return found;
+}
+
+static bool nv_rs_modeset_rm_free_client(u32 h_client, u32 *out_status)
+{
+	struct nv_rs_rm_free_cmd cmd;
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.op = NV_RS_RM_OP_FREE;
+	cmd.h_root = h_client;
+	cmd.h_old = h_client;
+	/* The kernel RM op leaves the word untouched when the node is not
+	 * usable, so only a status the free itself wrote may confirm it.
+	 * OBJECT_NOT_FOUND means the client is already gone, which is the
+	 * same retirement the session list accepts. */
+	cmd.status = 0xffffU;
+	nv_rs_modeset_op(NULL, &cmd);
+	if (out_status)
+		*out_status = cmd.status;
+	return cmd.status == 0U || cmd.status == 0x57U;
+}
+
 static void nv_rs_modeset_vrr_unblock_client(u32 gpu_id, u32 h_client)
 {
 	u32 i;
@@ -762,11 +936,77 @@ static void nv_rs_modeset_vrr_unblock_client(u32 gpu_id, u32 h_client)
 	mutex_unlock(&nv_rs_parked_vrr_lock);
 }
 
-static void nv_rs_modeset_vrr_settle_gpu(u32 gpu_id, bool gpu_quiesced)
+static u32 nv_rs_modeset_release_client_buffers(u32 gpu_id, u32 h_client,
+						bool verbose)
 {
-	u32 clients[NV_RS_MODESET_MAX_PARKED_VRR];
+	LIST_HEAD(dma_todo);
+	LIST_HEAD(vram_todo);
+	struct nv_rs_retained_dma *r, *tmp;
+	struct nv_rs_retained_vram *rv, *rv_tmp;
+	u32 released = 0;
+
+	if (h_client == 0U)
+		return 0;
+
+	nv_rs_modeset_vrr_unblock_client(gpu_id, h_client);
+	nv_rs_modeset_root_clear_client(gpu_id, h_client);
+
+	mutex_lock(&nv_rs_retained_dma_lock);
+	list_for_each_entry_safe(r, tmp, &nv_rs_retained_dma_list, link) {
+		if (r->gpu_id != gpu_id || r->h_client != h_client)
+			continue;
+		list_del(&r->link);
+		list_add_tail(&r->link, &dma_todo);
+	}
+	list_for_each_entry_safe(rv, rv_tmp, &nv_rs_retained_vram_list, link) {
+		if (rv->gpu_id != gpu_id || rv->h_client != h_client)
+			continue;
+		list_del(&rv->link);
+		list_add_tail(&rv->link, &vram_todo);
+	}
+	mutex_unlock(&nv_rs_retained_dma_lock);
+
+	list_for_each_entry_safe(r, tmp, &dma_todo, link) {
+		list_del(&r->link);
+		if (verbose)
+			pr_info("nvidia_rs: released the parked buffer of client 0x%x\n",
+				h_client);
+		nv_rs_modeset_dma_free(&r->buf);
+		kfree(r);
+		released++;
+	}
+	list_for_each_entry_safe(rv, rv_tmp, &vram_todo, link) {
+		list_del(&rv->link);
+		if (verbose)
+			pr_info("nvidia_rs: released the parked VRAM token of client 0x%x\n",
+				h_client);
+		nv_rs_modeset_vram_free(rv->gpu_id, rv->token);
+		nv_rs_retained_vram_free_node(rv);
+		released++;
+	}
+	return released;
+}
+
+static void nv_rs_modeset_collect_client(u32 *clients, u32 *n_clients,
+					 u32 max_clients, u32 h_client)
+{
+	u32 j;
+
+	if (h_client == 0U || *n_clients >= max_clients)
+		return;
+	for (j = 0; j < *n_clients; j++) {
+		if (clients[j] == h_client)
+			return;
+	}
+	clients[(*n_clients)++] = h_client;
+}
+
+static u32 nv_rs_modeset_vrr_settle_gpu(u32 gpu_id, bool gpu_quiesced)
+{
+	u32 clients[NV_RS_MODESET_MAX_PARKED_VRR + NV_RS_MODESET_MAX_PARKED_ROOTS];
 	u32 n_clients = 0U;
-	u32 i, j;
+	u32 released = 0U;
+	u32 i;
 
 	mutex_lock(&nv_rs_parked_vrr_lock);
 	if (gpu_quiesced) {
@@ -776,41 +1016,38 @@ static void nv_rs_modeset_vrr_settle_gpu(u32 gpu_id, bool gpu_quiesced)
 			    nv_rs_parked_vrr[i].h_client != 0U)
 				nv_rs_parked_vrr[i].h_client = 0U;
 		}
-		mutex_unlock(&nv_rs_parked_vrr_lock);
-		return;
-	}
-	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
-		u32 hc;
-		bool dup = false;
-
-		if (!nv_rs_parked_vrr_active[i] ||
-		    nv_rs_parked_vrr[i].gpu_id != gpu_id ||
-		    nv_rs_parked_vrr[i].h_client == 0U)
-			continue;
-		hc = nv_rs_parked_vrr[i].h_client;
-		for (j = 0; j < n_clients; j++) {
-			if (clients[j] == hc) {
-				dup = true;
-				break;
+		for (i = 0; i < NV_RS_MODESET_MAX_PARKED_ROOTS; i++) {
+			if (nv_rs_parked_roots[i].gpu_id == gpu_id &&
+			    nv_rs_parked_roots[i].h_client != 0U) {
+				nv_rs_parked_roots[i].gpu_id = 0U;
+				nv_rs_parked_roots[i].h_client = 0U;
 			}
 		}
-		if (!dup && n_clients < NV_RS_MODESET_MAX_PARKED_VRR)
-			clients[n_clients++] = hc;
+		mutex_unlock(&nv_rs_parked_vrr_lock);
+		return 0U;
+	}
+	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
+		if (nv_rs_parked_vrr_active[i] &&
+		    nv_rs_parked_vrr[i].gpu_id == gpu_id)
+			nv_rs_modeset_collect_client(clients, &n_clients,
+						     ARRAY_SIZE(clients),
+						     nv_rs_parked_vrr[i].h_client);
+	}
+	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_ROOTS; i++) {
+		if (nv_rs_parked_roots[i].gpu_id == gpu_id)
+			nv_rs_modeset_collect_client(clients, &n_clients,
+						     ARRAY_SIZE(clients),
+						     nv_rs_parked_roots[i].h_client);
 	}
 	mutex_unlock(&nv_rs_parked_vrr_lock);
 
 	for (i = 0; i < n_clients; i++) {
-		struct nv_rs_rm_free_cmd cmd;
-
-		memset(&cmd, 0, sizeof(cmd));
-		cmd.op = NV_RS_RM_OP_FREE;
-		cmd.h_root = clients[i];
-		cmd.h_old = clients[i];
-		cmd.status = 0xffffU;
-		nv_rs_modeset_op(NULL, &cmd);
-		if (cmd.status == 0U || cmd.status == 0x57U || cmd.status == 0x23U)
-			nv_rs_modeset_vrr_unblock_client(gpu_id, clients[i]);
+		if (nv_rs_modeset_rm_free_client(clients[i], NULL))
+			released += nv_rs_modeset_release_client_buffers(gpu_id,
+									 clients[i],
+									 true);
 	}
+	return released;
 }
 
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client)
@@ -847,7 +1084,9 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 {
 	LIST_HEAD(todo);
+	LIST_HEAD(vram_todo);
 	struct nv_rs_retained_dma *r, *tmp;
+	struct nv_rs_retained_vram *rv, *rv_tmp;
 	u32 released = 0;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
@@ -856,6 +1095,12 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			continue;
 		list_del(&r->link);
 		list_add_tail(&r->link, &todo);
+	}
+	list_for_each_entry_safe(rv, rv_tmp, &nv_rs_retained_vram_list, link) {
+		if (rv->gpu_id != gpu_id)
+			continue;
+		list_del(&rv->link);
+		list_add_tail(&rv->link, &vram_todo);
 	}
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
@@ -879,38 +1124,41 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			kfree(r);
 			released++;
 		}
+		list_for_each_entry_safe(rv, rv_tmp, &vram_todo, link) {
+			list_del(&rv->link);
+			pr_info("nvidia_rs: released the parked VRAM token of client 0x%x, its GPU was confirmed stopped\n",
+				rv->h_client);
+			nv_rs_modeset_vram_free(rv->gpu_id, rv->token);
+			nv_rs_retained_vram_free_node(rv);
+			released++;
+		}
 		nv_rs_modeset_vrr_settle_gpu(gpu_id, true);
 		return released;
 	}
 
 	/* One free covers the whole client, so the retry runs client by client: each pass takes
-	 * one distinct handle out of `todo`, sends it to the firmware once and settles every buffer
-	 * parked for it.  A client whose free is refused goes back on the parked list, but this
-	 * pass has already moved on to the next handle, so a client that keeps failing cannot keep
-	 * another one from being retried. */
-	while (!list_empty(&todo)) {
-		struct nv_rs_rm_free_cmd cmd;
+	 * one distinct handle out of `todo`/`vram_todo`, sends it to the firmware once and settles
+	 * every buffer and VRAM token parked for it.  A client whose free is refused goes back on
+	 * the parked list, but this pass has already moved on to the next handle, so a client that
+	 * keeps failing cannot keep another one from being retried. */
+	while (!list_empty(&todo) || !list_empty(&vram_todo)) {
 		u32 h_client;
+		u32 free_status = 0xffffU;
 		bool freed;
 
-		r = list_first_entry(&todo, struct nv_rs_retained_dma, link);
-		h_client = r->h_client;
-		memset(&cmd, 0, sizeof(cmd));
-		cmd.op = NV_RS_RM_OP_FREE;
-		cmd.h_root = h_client;
-		cmd.h_old = h_client;
-		/* The kernel RM op leaves the word untouched when the node is not
-		 * usable, so only a status the free itself wrote may confirm it.
-		 * OBJECT_NOT_FOUND means the client is already gone, which is the
-		 * same retirement the session list accepts. */
-		cmd.status = 0xffffU;
-		nv_rs_modeset_op(NULL, &cmd);
-		freed = cmd.status == 0U || cmd.status == 0x57U;
+		if (!list_empty(&todo)) {
+			r = list_first_entry(&todo, struct nv_rs_retained_dma, link);
+			h_client = r->h_client;
+		} else {
+			rv = list_first_entry(&vram_todo, struct nv_rs_retained_vram, link);
+			h_client = rv->h_client;
+		}
+		freed = nv_rs_modeset_rm_free_client(h_client, &free_status);
 		if (!freed)
 			pr_warn("nvidia_rs: retained client 0x%x free rc=0x%x, buffer stays parked\n",
-				h_client, cmd.status);
+				h_client, free_status);
 		else
-			nv_rs_modeset_vrr_unblock_client(gpu_id, h_client);
+			released += nv_rs_modeset_release_client_buffers(gpu_id, h_client, true);
 
 		list_for_each_entry_safe(r, tmp, &todo, link) {
 			if (r->h_client != h_client)
@@ -927,9 +1175,25 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			kfree(r);
 			released++;
 		}
+		list_for_each_entry_safe(rv, rv_tmp, &vram_todo, link) {
+			if (rv->h_client != h_client)
+				continue;
+			list_del(&rv->link);
+			if (!freed) {
+				mutex_lock(&nv_rs_retained_dma_lock);
+				list_add_tail(&rv->link, &nv_rs_retained_vram_list);
+				mutex_unlock(&nv_rs_retained_dma_lock);
+				continue;
+			}
+			pr_info("nvidia_rs: released the parked VRAM token of client 0x%x\n",
+				h_client);
+			nv_rs_modeset_vram_free(rv->gpu_id, rv->token);
+			nv_rs_retained_vram_free_node(rv);
+			released++;
+		}
 	}
 
-	nv_rs_modeset_vrr_settle_gpu(gpu_id, false);
+	released += nv_rs_modeset_vrr_settle_gpu(gpu_id, false);
 	return released;
 }
 
@@ -940,41 +1204,24 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
  * no longer exists, so the buffers are released here without touching the firmware. */
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
 {
-	LIST_HEAD(todo);
-	struct nv_rs_retained_dma *r, *tmp;
-	unsigned int released = 0;
+	u32 released = nv_rs_modeset_release_client_buffers(gpu_id, h_client, false);
 
-	if (h_client == 0U)
-		return;
-	nv_rs_modeset_vrr_unblock_client(gpu_id, h_client);
-	mutex_lock(&nv_rs_retained_dma_lock);
-	list_for_each_entry_safe(r, tmp, &nv_rs_retained_dma_list, link) {
-		if (r->gpu_id != gpu_id || r->h_client != h_client)
-			continue;
-		list_del(&r->link);
-		list_add_tail(&r->link, &todo);
-	}
-	mutex_unlock(&nv_rs_retained_dma_lock);
-
-	list_for_each_entry_safe(r, tmp, &todo, link) {
-		list_del(&r->link);
-		nv_rs_modeset_dma_free(&r->buf);
-		kfree(r);
-		released++;
-	}
 	if (released)
-		pr_info("nvidia_rs: released %u parked buffer(s) of client 0x%x after a confirmed free\n",
+		pr_info("nvidia_rs: released %u parked buffer(s)/VRAM allocation(s) of client 0x%x after a confirmed free\n",
 			released, h_client);
 }
 
 void nv_rs_modeset_dma_drain(void)
 {
 	LIST_HEAD(todo);
+	LIST_HEAD(vram_todo);
 	struct nv_rs_retained_dma *r, *tmp;
-	unsigned int drained = 0, kept = 0;
+	struct nv_rs_retained_vram *rv, *rv_tmp;
+	unsigned int drained = 0, kept = 0, vram_drained = 0, vram_kept = 0;
 
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_splice_init(&nv_rs_retained_dma_list, &todo);
+	list_splice_init(&nv_rs_retained_vram_list, &vram_todo);
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
 	list_for_each_entry_safe(r, tmp, &todo, link) {
@@ -996,14 +1243,33 @@ void nv_rs_modeset_dma_drain(void)
 		kfree(r);
 		drained++;
 	}
+	list_for_each_entry_safe(rv, rv_tmp, &vram_todo, link) {
+		list_del(&rv->link);
+		if (!nv_rs_dma_gpu_quiesced(rv->gpu_id)) {
+			vram_kept++;
+			nv_rs_retained_vram_free_node(rv);
+			continue;
+		}
+		pr_warn("nvidia_rs: releasing the parked VRAM token of client 0x%x, the GPU is gone\n",
+			rv->h_client);
+		nv_rs_modeset_vram_free(rv->gpu_id, rv->token);
+		nv_rs_retained_vram_free_node(rv);
+		vram_drained++;
+	}
 	if (kept)
 		pr_err("nvidia_rs: leaving %u parked buffer(s) allocated, their GPU teardown never confirmed the firmware stopped\n",
 		       kept);
 	if (drained)
 		pr_warn("nvidia_rs: drained %u parked buffer(s), the GPU is gone\n", drained);
+	if (vram_kept)
+		pr_err("nvidia_rs: leaving %u parked VRAM token(s) allocated, their GPU teardown never confirmed the firmware stopped\n",
+		       vram_kept);
+	if (vram_drained)
+		pr_warn("nvidia_rs: drained %u parked VRAM token(s), the GPU is gone\n",
+			vram_drained);
 
 	{
-		u32 i, rem_vrr = 0U;
+		u32 i, rem_vrr = 0U, rem_roots = 0U;
 
 		mutex_lock(&nv_rs_parked_vrr_lock);
 		for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
@@ -1013,19 +1279,30 @@ void nv_rs_modeset_dma_drain(void)
 			}
 		}
 		memset(nv_rs_parked_vrr, 0, sizeof(nv_rs_parked_vrr));
+		for (i = 0; i < NV_RS_MODESET_MAX_PARKED_ROOTS; i++) {
+			if (nv_rs_parked_roots[i].h_client != 0U)
+				rem_roots++;
+		}
+		memset(nv_rs_parked_roots, 0, sizeof(nv_rs_parked_roots));
 		mutex_unlock(&nv_rs_parked_vrr_lock);
 		if (rem_vrr > 0U)
 			pr_warn("nvidia_rs: %u parked VRR cleanup(s) remained unresolved at core unload; display reset is required\n",
 				rem_vrr);
+		if (rem_roots > 0U)
+			pr_warn("nvidia_rs: %u parked RM root(s) remained unconfirmed at core unload\n",
+				rem_roots);
 	}
 }
 
 EXPORT_SYMBOL(nv_rs_modeset_dma_park);
+EXPORT_SYMBOL(nv_rs_modeset_vram_park);
+EXPORT_SYMBOL(nv_rs_modeset_root_park);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
 EXPORT_SYMBOL(nv_rs_modeset_vrr_park);
 EXPORT_SYMBOL(nv_rs_modeset_vrr_take_one_ready);
 EXPORT_SYMBOL(nv_rs_modeset_vrr_has_unquiesced);
+EXPORT_SYMBOL(nv_rs_modeset_vrr_has_parked_dpy);
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);
