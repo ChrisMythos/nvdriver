@@ -107,6 +107,11 @@ extern void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 /* True while the core module still records that the last teardown of this GPU confirmed the
  * firmware stopped and has not yet settled its parked buffers with that verdict. */
 extern bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id);
+/* Unresolved VRR/power-off cleanups parked in nvidia_rs.ko across modeset module unload/reload. */
+extern bool nv_rs_modeset_vrr_park(const struct nv_rs_modeset_parked_vrr *entry);
+extern bool nv_rs_modeset_vrr_take_one_ready(u32 gpu_id,
+					     struct nv_rs_modeset_parked_vrr *out);
+extern bool nv_rs_modeset_vrr_has_unquiesced(u32 gpu_id);
 extern u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client, u32 h_device,
 					  u32 h_memory, u32 h_class,
 					  u64 phys_addr, u64 size,
@@ -1428,12 +1433,43 @@ static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev)
 	return dev->caps.core_channel_class >= 0xc97dU;
 }
 
-static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
+/* Allocates the minimal RM display-control hierarchy (Root -> Device -> Subdevice ->
+ * NV04_DISPLAY_COMMON 0x0073) shared by normal session bring-up and exit-time VRR drain. */
+static bool kms_rm_alloc_disp_common(struct nv_rs_kms_device *dev, u32 dev_inst,
+				     u32 *out_client)
 {
 	u32 h_client = 0;
 	u8 dev_params[56];
-	u32 dev_inst = kms_find_device_instance(dev->gpu_id);
 	u32 sub_params = 0;
+	u32 st;
+
+	st = kms_rm_alloc_root(&h_client);
+	if (st != 0 || h_client == 0)
+		return false;
+	dev->h_client = h_client;
+	if (out_client)
+		*out_client = h_client;
+
+	memset(dev_params, 0, sizeof(dev_params));
+	memcpy(dev_params, &dev_inst, sizeof(dev_inst));
+	st = kms_rm_alloc(h_client, h_client, NV_KMS_H_DEVICE, 0x0080U, dev_params);
+	if (st != 0)
+		return false;
+
+	st = kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_SUBDEVICE,
+			  0x2080U, &sub_params);
+	if (st != 0)
+		return false;
+
+	st = kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_DISP_COMMON,
+			  0x0073U, NULL);
+	return st == 0;
+}
+
+static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
+{
+	u32 h_client = 0;
+	u32 dev_inst = kms_find_device_instance(dev->gpu_id);
 	u32 disp_params = 0;
 	u32 st, h, head_count;
 	struct nv0073_get_num_heads_params heads_p;
@@ -1458,32 +1494,9 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 		dev->caps.window_channel_class, dev->caps.display_present,
 		dev->disp_bar0 ? 1U : 0U);
 
-	/* Root client (NV01_ROOT_CLIENT = 0x0000): capture RM-assigned client handle. */
-	st = kms_rm_alloc_root(&h_client);
-	if (st != 0 || h_client == 0)
+	if (!kms_rm_alloc_disp_common(dev, dev_inst, &h_client))
 		goto done;
-	dev->h_client = h_client;
-	KMS_MARK("root-client");
-
-	/* Device (0x0080): bind to the exact device instance matching dev->gpu_id. */
-	memset(dev_params, 0, sizeof(dev_params));
-	memcpy(dev_params, &dev_inst, sizeof(dev_inst));
-	st = kms_rm_alloc(h_client, h_client, NV_KMS_H_DEVICE, 0x0080U, dev_params);
-	if (st != 0)
-		goto done;
-
-	/* Subdevice (0x2080). */
-	st = kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_SUBDEVICE,
-			  0x2080U, &sub_params);
-	if (st != 0)
-		goto done;
-	KMS_MARK("device+subdevice");
-
-	/* NV04_DISPLAY_COMMON (0x0073) -> routed to GSP-RM on Turing-Blackwell. */
-	st = kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_DISP_COMMON,
-			  0x0073U, NULL);
-	if (st != 0)
-		goto done;
+	KMS_MARK("disp-common");
 
 	/* Arch NvDisplay object (e.g. 0xc570/0xc670/0xc770/0xc970/0xca70/0xcb70; 0-byte params). */
 	if (dev->caps.disp_class != 0) {
@@ -2248,6 +2261,35 @@ static void kms_vrr_adopt_retained_cleanups_locked(struct nv_rs_kms_device *dev)
 static void kms_vrr_retain_pending_cleanups(struct nv_rs_kms_device *dev,
 					    u32 exclude_mask);
 
+static void kms_vrr_reclaim_parked_for_gpu(u32 gpu_id)
+{
+	struct nv_rs_modeset_parked_vrr parked;
+	u32 iter;
+
+	for (iter = 0; iter < NV_RS_MODESET_MAX_PARKED_VRR; iter++) {
+		struct nv_rs_kms_vrr_cleanup slot;
+		bool retained;
+
+		if (!nv_rs_modeset_vrr_take_one_ready(gpu_id, &parked))
+			break;
+		memset(&slot, 0, sizeof(slot));
+		slot.vrr_pending = parked.vrr_pending != 0U;
+		slot.power_off_pending = parked.power_off_pending != 0U;
+		slot.head = parked.head;
+		slot.dpy_id = parked.dpy_id;
+		slot.sor_proto = parked.sor_proto;
+		slot.mode = parked.mode;
+		mutex_lock(&nv_rs_kms_lock);
+		retained = kms_vrr_retain_slot_locked(gpu_id, &slot);
+		mutex_unlock(&nv_rs_kms_lock);
+		if (!retained) {
+			/* Local table full: preserve in core parking for next attempt. */
+			(void)nv_rs_modeset_vrr_park(&parked);
+			break;
+		}
+	}
+}
+
 static bool kms_gpu_close_in_progress(u32 gpu_id)
 {
 	return kms_has_closing_device(gpu_id);
@@ -2397,11 +2439,13 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			if (nv_rs_modeset_open_gpu(gpu_id, NULL) == 0) {
 				dev->rm_open = true;
 				/* A teardown whose client free GSP-RM refused parked its
-				 * buffers in the core module.  Retry that free here: the RM
-				 * path is alive again, and no client of this open exists yet,
-				 * so the numeric handle the parked entry names cannot belong
-				 * to a live client of ours. */
+				 * buffers and VRR cleanups in the core module.  Retry that
+				 * free here: the RM path is alive again, and no client of
+				 * this open exists yet, so the numeric handle the parked
+				 * entry names cannot belong to a live client of ours. */
 				nv_rs_modeset_dma_reclaim(gpu_id);
+				if (nv_rs_modeset_vrr_has_unquiesced(gpu_id))
+					goto err_open_busy;
 				kms_init_rm_display_session(dev);
 			}
 		} else {
@@ -2426,6 +2470,9 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		dev->caps.page_kind_generation = 2;
 		dev->caps.sector_layout = 1;
 	}
+
+	if (!dev->rm_open && nv_rs_modeset_vrr_has_unquiesced(gpu_id))
+		goto err_open_busy;
 
 	if (dev->num_heads == 0) {
 		dev->num_heads = dev->caps.max_heads;
@@ -2453,6 +2500,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		}
 	}
 
+	kms_vrr_reclaim_parked_for_gpu(gpu_id);
 	mutex_lock(&nv_rs_kms_lock);
 	/* Recheck same-GPU retirement under nv_rs_kms_lock before adopting retained
 	 * DSC/VRR cleanups and publishing dev: a concurrent opener running
@@ -2472,6 +2520,25 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 
 	*out_dev = dev;
 	return 0;
+
+err_open_busy:
+	if (dev->rm_open) {
+		nv_rs_modeset_close_gpu(gpu_id, NULL);
+		dev->rm_open = false;
+	}
+	if (dev->disp_bar0) {
+		iounmap(dev->disp_bar0);
+		dev->disp_bar0 = NULL;
+	}
+	if (dev->disp_fe) {
+		iounmap(dev->disp_fe);
+		dev->disp_fe = NULL;
+	}
+	kfree(dev->lut_retention);
+	kfree(dev->session_retention);
+	kfree(dev);
+	mutex_unlock(&nv_rs_kms_open_lock);
+	return -EBUSY;
 }
 
 static void kms_init_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
@@ -13213,22 +13280,156 @@ static int __init nv_rs_modeset_init(void)
 	return 0;
 }
 
-static void __exit nv_rs_modeset_exit(void)
+static bool kms_vrr_park_slot(u32 gpu_id, u32 h_client,
+			      const struct nv_rs_kms_vrr_cleanup *slot)
 {
-	nv_rs_modeset_register_bar1_revoke(NULL);
-	nv_rs_modeset_set_callbacks(NULL);
-	/* Buffers whose client free never confirmed stay parked in the core module: it owns them
-	 * after this unload and releases them once the GPU itself is gone. */
-	if (nv_rs_sysfs_nvidia_modeset_linked) {
-		sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia_modeset");
-		nv_rs_sysfs_nvidia_modeset_linked = false;
+	struct nv_rs_modeset_parked_vrr parked;
+
+	if (!kms_vrr_slot_in_use(slot) || slot->dpy_id == 0U)
+		return true;
+	memset(&parked, 0, sizeof(parked));
+	parked.gpu_id = gpu_id;
+	parked.h_client = h_client;
+	parked.head = slot->head;
+	parked.dpy_id = slot->dpy_id;
+	parked.sor_proto = slot->sor_proto;
+	parked.vrr_pending = slot->vrr_pending ? 1U : 0U;
+	parked.power_off_pending = slot->power_off_pending ? 1U : 0U;
+	parked.mode = slot->mode;
+	return nv_rs_modeset_vrr_park(&parked);
+}
+
+/* Actively drains ready/quiesced VRR and monitor power-off cleanups for `gpu_id`
+ * before module unload by opening a short-lived NV04_DISPLAY_COMMON RM session.
+ * Any slot whose monitor-side teardown still fails is handed to nvidia_rs.ko via
+ * nv_rs_modeset_vrr_park() so a subsequent modeset reload adopts and retries it. */
+static void kms_vrr_exit_drain_gpu(u32 gpu_id, u32 *parked_out, u32 *dropped_out)
+{
+	struct nv_rs_kms_device *tmp_dev;
+	u32 h_client = 0U;
+	u32 pass;
+
+	if (gpu_id == 0U)
+		return;
+	tmp_dev = kzalloc(sizeof(*tmp_dev), GFP_KERNEL);
+	if (!tmp_dev)
+		return;
+	tmp_dev->gpu_id = gpu_id;
+	tmp_dev->num_heads = NV_RS_KMS_MAX_HEADS;
+	if (nv_rs_modeset_open_gpu(gpu_id, NULL) != 0) {
+		kfree(tmp_dev);
+		return;
 	}
-	kms_retire_retained_sessions(0U, false);
-	kms_retire_retained_luts();
-	/* A session whose root free never confirmed still owns buffers the firmware may be writing
-	 * through.  Parking hands them to the core module instead: it outlives this unload,
-	 * retries the free on the next open of the GPU, and keeps them allocated when the GPU
-	 * itself is gone. */
+	if (!kms_rm_alloc_disp_common(tmp_dev, kms_find_device_instance(gpu_id),
+				      &h_client)) {
+		if (tmp_dev->h_client != 0U)
+			(void)kms_rm_free_status(tmp_dev->h_client, 0, tmp_dev->h_client);
+		nv_rs_modeset_close_gpu(gpu_id, NULL);
+		kfree(tmp_dev);
+		return;
+	}
+	tmp_dev->rm_disp_ready = true;
+
+	for (pass = 0; pass < NV_RS_KMS_MAX_RETAINED_VRR + NV_RS_KMS_MAX_CONNECTORS; pass++) {
+		u32 adopted = 0U;
+		u32 i;
+
+		mutex_lock(&nv_rs_kms_lock);
+		kms_vrr_adopt_retained_cleanups_locked(tmp_dev);
+		mutex_unlock(&nv_rs_kms_lock);
+		for (i = 0; i < NV_RS_KMS_MAX_CONNECTORS; i++) {
+			if (kms_vrr_slot_in_use(&tmp_dev->vrr_pending_cleanups[i]))
+				adopted++;
+		}
+		if (adopted == 0U)
+			break;
+
+		kms_vrr_drain_all_pending_cleanups(tmp_dev, 0U, true);
+		for (i = 0; i < NV_RS_KMS_MAX_CONNECTORS; i++) {
+			struct nv_rs_kms_vrr_cleanup *slot =
+				&tmp_dev->vrr_pending_cleanups[i];
+
+			if (!kms_vrr_slot_in_use(slot))
+				continue;
+			if (kms_vrr_park_slot(gpu_id, 0U, slot)) {
+				if (parked_out)
+					(*parked_out)++;
+			} else if (dropped_out) {
+				(*dropped_out)++;
+			}
+			memset(slot, 0, sizeof(*slot));
+		}
+	}
+
+	if (h_client != 0U) {
+		u32 tries;
+
+		for (tries = 0; tries < 5U; tries++) {
+			u32 st = kms_rm_free_status(h_client, 0, h_client);
+
+			if (st != 0x65U)
+				break;
+			usleep_range(5000, 10000);
+		}
+	}
+	nv_rs_modeset_close_gpu(gpu_id, NULL);
+	kfree(tmp_dev);
+}
+
+static void kms_vrr_drain_and_park_at_exit(void)
+{
+	u32 drain_gpus[NV_RS_KMS_MAX_GPUS];
+	u32 n_gpus = 0U;
+	u32 parked_vrr = 0U, dropped_vrr = 0U;
+	u32 j, g;
+
+	/* 1. Collect all GPUs with already-quiesced VRR cleanups ready to drain. */
+	mutex_lock(&nv_rs_kms_lock);
+	for (j = 0; j < NV_RS_KMS_MAX_RETAINED_VRR; j++) {
+		u32 gid;
+		bool dup = false;
+
+		if (!nv_rs_retained_vrr_cleanups[j].active)
+			continue;
+		gid = nv_rs_retained_vrr_cleanups[j].gpu_id;
+		if (gid == 0U)
+			continue;
+		for (g = 0; g < n_gpus; g++) {
+			if (drain_gpus[g] == gid) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup && n_gpus < NV_RS_KMS_MAX_GPUS)
+			drain_gpus[n_gpus++] = gid;
+	}
+	{
+		struct nv_rs_kms_retained_session *s;
+
+		list_for_each_entry(s, &nv_rs_retained_session_list, link) {
+			bool dup = false;
+
+			if (s->gpu_id == 0U || s->h_client != 0U ||
+			    s->unquiesced_vrr_count == 0U)
+				continue;
+			for (g = 0; g < n_gpus; g++) {
+				if (drain_gpus[g] == s->gpu_id) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup && n_gpus < NV_RS_KMS_MAX_GPUS)
+				drain_gpus[n_gpus++] = s->gpu_id;
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+
+	/* 2. Deterministically attempt monitor-side VRR/DP/power-off teardown per GPU. */
+	for (g = 0; g < n_gpus; g++)
+		kms_vrr_exit_drain_gpu(drain_gpus[g], &parked_vrr, &dropped_vrr);
+
+	/* 3. Park remaining retained sessions (DMA buffers + still-gated/overflow VRR
+	 *    cleanups) in nvidia_rs.ko so a modeset reload adopts and retries them. */
 	for (;;) {
 		struct nv_rs_kms_retained_session *s;
 		int i;
@@ -13255,23 +13456,68 @@ static void __exit nv_rs_modeset_exit(void)
 				nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id,
 						       s->h_client);
 		}
+		for (i = 0; i < (int)s->unquiesced_vrr_count &&
+			    i < NV_RS_KMS_MAX_CONNECTORS; i++) {
+			if (!kms_vrr_slot_in_use(&s->unquiesced_vrr[i]))
+				continue;
+			if (kms_vrr_park_slot(s->gpu_id, s->h_client,
+					      &s->unquiesced_vrr[i]))
+				parked_vrr++;
+			else
+				dropped_vrr++;
+		}
 		kfree(s);
 	}
+
+	/* 4. Park any remaining active entries in nv_rs_retained_vrr_cleanups[] (e.g.
+	 *    gpu_id==0 or a GPU whose RM open failed during exit drain). */
+	for (j = 0; j < NV_RS_KMS_MAX_RETAINED_VRR; j++) {
+		struct nv_rs_kms_vrr_cleanup entry;
+		u32 gid = 0U;
+		bool active = false;
+
+		mutex_lock(&nv_rs_kms_lock);
+		if (nv_rs_retained_vrr_cleanups[j].active) {
+			active = true;
+			gid = nv_rs_retained_vrr_cleanups[j].gpu_id;
+			entry = nv_rs_retained_vrr_cleanups[j].entry;
+			memset(&nv_rs_retained_vrr_cleanups[j], 0,
+			       sizeof(nv_rs_retained_vrr_cleanups[j]));
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+		if (!active)
+			continue;
+		if (kms_vrr_park_slot(gid, 0U, &entry))
+			parked_vrr++;
+		else
+			dropped_vrr++;
+	}
+
+	if (parked_vrr > 0U)
+		pr_warn("nvidia_rs_modeset: parked %u unresolved VRR cleanup(s) in nvidia_rs for adoption on reload (display reset required if not reloaded)\n",
+			parked_vrr);
+	if (dropped_vrr > 0U)
+		pr_err("nvidia_rs_modeset: %u unresolved VRR cleanup(s) exceeded core park capacity at unload; display reset is required\n",
+		       dropped_vrr);
+}
+
+static void __exit nv_rs_modeset_exit(void)
+{
+	nv_rs_modeset_register_bar1_revoke(NULL);
+	nv_rs_modeset_set_callbacks(NULL);
+	/* Buffers and unresolved VRR cleanups whose teardown never confirmed stay
+	 * parked in the core module: it outlives this unload and hands them back on
+	 * reload or records the display-reset requirement when nvidia_rs unloads. */
+	if (nv_rs_sysfs_nvidia_modeset_linked) {
+		sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia_modeset");
+		nv_rs_sysfs_nvidia_modeset_linked = false;
+	}
+	kms_retire_retained_sessions(0U, false);
+	kms_retire_retained_luts();
+	kms_vrr_drain_and_park_at_exit();
 	mutex_lock(&nv_rs_kms_lock);
 	if (!list_empty(&nv_rs_retained_lut_list))
 		pr_warn("nvidia_rs_modeset: leaving retained LUT/VRAM backing unfreed because RM root teardown never completed\n");
-	{
-		u32 j, rem_vrr = 0U;
-
-		for (j = 0; j < NV_RS_KMS_MAX_RETAINED_VRR; j++) {
-			if (nv_rs_retained_vrr_cleanups[j].active)
-				rem_vrr++;
-		}
-		if (rem_vrr > 0U)
-			pr_warn("nvidia_rs_modeset: %u pending VRR cleanup(s) remained unresolved at unload\n",
-				rem_vrr);
-		memset(nv_rs_retained_vrr_cleanups, 0, sizeof(nv_rs_retained_vrr_cleanups));
-	}
 	mutex_unlock(&nv_rs_kms_lock);
 	if (nv_rs_modeset_compat_registered) {
 		misc_deregister(&nv_rs_modeset_compat_misc);

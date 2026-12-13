@@ -652,6 +652,166 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
+bool nv_rs_modeset_vrr_park(const struct nv_rs_modeset_parked_vrr *entry);
+bool nv_rs_modeset_vrr_take_one_ready(u32 gpu_id,
+				      struct nv_rs_modeset_parked_vrr *out);
+bool nv_rs_modeset_vrr_has_unquiesced(u32 gpu_id);
+
+static struct nv_rs_modeset_parked_vrr nv_rs_parked_vrr[NV_RS_MODESET_MAX_PARKED_VRR];
+static bool nv_rs_parked_vrr_active[NV_RS_MODESET_MAX_PARKED_VRR];
+static DEFINE_MUTEX(nv_rs_parked_vrr_lock);
+
+bool nv_rs_modeset_vrr_park(const struct nv_rs_modeset_parked_vrr *entry)
+{
+	int free_idx = -1;
+	u32 i;
+
+	if (!entry || entry->dpy_id == 0U ||
+	    (!entry->vrr_pending && !entry->power_off_pending))
+		return true;
+
+	mutex_lock(&nv_rs_parked_vrr_lock);
+	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
+		if (nv_rs_parked_vrr_active[i] &&
+		    nv_rs_parked_vrr[i].gpu_id == entry->gpu_id &&
+		    nv_rs_parked_vrr[i].dpy_id == entry->dpy_id &&
+		    nv_rs_parked_vrr[i].h_client == entry->h_client) {
+			nv_rs_parked_vrr[i].vrr_pending =
+				(nv_rs_parked_vrr[i].vrr_pending || entry->vrr_pending) ? 1U : 0U;
+			nv_rs_parked_vrr[i].power_off_pending =
+				(nv_rs_parked_vrr[i].power_off_pending ||
+				 entry->power_off_pending) ? 1U : 0U;
+			if (entry->vrr_pending) {
+				nv_rs_parked_vrr[i].sor_proto = entry->sor_proto;
+				nv_rs_parked_vrr[i].mode = entry->mode;
+			}
+			if (entry->power_off_pending)
+				nv_rs_parked_vrr[i].head = entry->head;
+			mutex_unlock(&nv_rs_parked_vrr_lock);
+			return true;
+		}
+		if (!nv_rs_parked_vrr_active[i] && free_idx < 0)
+			free_idx = (int)i;
+	}
+	if (free_idx >= 0) {
+		nv_rs_parked_vrr_active[free_idx] = true;
+		nv_rs_parked_vrr[free_idx] = *entry;
+		mutex_unlock(&nv_rs_parked_vrr_lock);
+		return true;
+	}
+	mutex_unlock(&nv_rs_parked_vrr_lock);
+	pr_err("nvidia_rs: parked VRR cleanup table full (gpu=0x%x dpy=0x%x); display reset required\n",
+	       entry->gpu_id, entry->dpy_id);
+	return false;
+}
+
+bool nv_rs_modeset_vrr_take_one_ready(u32 gpu_id,
+				      struct nv_rs_modeset_parked_vrr *out)
+{
+	u32 i;
+
+	if (!out)
+		return false;
+	mutex_lock(&nv_rs_parked_vrr_lock);
+	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
+		if (!nv_rs_parked_vrr_active[i] ||
+		    nv_rs_parked_vrr[i].gpu_id != gpu_id ||
+		    nv_rs_parked_vrr[i].h_client != 0U)
+			continue;
+		*out = nv_rs_parked_vrr[i];
+		nv_rs_parked_vrr_active[i] = false;
+		memset(&nv_rs_parked_vrr[i], 0, sizeof(nv_rs_parked_vrr[i]));
+		mutex_unlock(&nv_rs_parked_vrr_lock);
+		return true;
+	}
+	mutex_unlock(&nv_rs_parked_vrr_lock);
+	return false;
+}
+
+bool nv_rs_modeset_vrr_has_unquiesced(u32 gpu_id)
+{
+	u32 i;
+	bool found = false;
+
+	mutex_lock(&nv_rs_parked_vrr_lock);
+	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
+		if (nv_rs_parked_vrr_active[i] &&
+		    nv_rs_parked_vrr[i].gpu_id == gpu_id &&
+		    nv_rs_parked_vrr[i].h_client != 0U) {
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_parked_vrr_lock);
+	return found;
+}
+
+static void nv_rs_modeset_vrr_unblock_client(u32 gpu_id, u32 h_client)
+{
+	u32 i;
+
+	if (h_client == 0U)
+		return;
+	mutex_lock(&nv_rs_parked_vrr_lock);
+	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
+		if (nv_rs_parked_vrr_active[i] &&
+		    nv_rs_parked_vrr[i].gpu_id == gpu_id &&
+		    nv_rs_parked_vrr[i].h_client == h_client)
+			nv_rs_parked_vrr[i].h_client = 0U;
+	}
+	mutex_unlock(&nv_rs_parked_vrr_lock);
+}
+
+static void nv_rs_modeset_vrr_settle_gpu(u32 gpu_id, bool gpu_quiesced)
+{
+	u32 clients[NV_RS_MODESET_MAX_PARKED_VRR];
+	u32 n_clients = 0U;
+	u32 i, j;
+
+	mutex_lock(&nv_rs_parked_vrr_lock);
+	if (gpu_quiesced) {
+		for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
+			if (nv_rs_parked_vrr_active[i] &&
+			    nv_rs_parked_vrr[i].gpu_id == gpu_id &&
+			    nv_rs_parked_vrr[i].h_client != 0U)
+				nv_rs_parked_vrr[i].h_client = 0U;
+		}
+		mutex_unlock(&nv_rs_parked_vrr_lock);
+		return;
+	}
+	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
+		u32 hc;
+		bool dup = false;
+
+		if (!nv_rs_parked_vrr_active[i] ||
+		    nv_rs_parked_vrr[i].gpu_id != gpu_id ||
+		    nv_rs_parked_vrr[i].h_client == 0U)
+			continue;
+		hc = nv_rs_parked_vrr[i].h_client;
+		for (j = 0; j < n_clients; j++) {
+			if (clients[j] == hc) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup && n_clients < NV_RS_MODESET_MAX_PARKED_VRR)
+			clients[n_clients++] = hc;
+	}
+	mutex_unlock(&nv_rs_parked_vrr_lock);
+
+	for (i = 0; i < n_clients; i++) {
+		struct nv_rs_rm_free_cmd cmd;
+
+		memset(&cmd, 0, sizeof(cmd));
+		cmd.op = NV_RS_RM_OP_FREE;
+		cmd.h_root = clients[i];
+		cmd.h_old = clients[i];
+		cmd.status = 0xffffU;
+		nv_rs_modeset_op(NULL, &cmd);
+		if (cmd.status == 0U || cmd.status == 0x57U || cmd.status == 0x23U)
+			nv_rs_modeset_vrr_unblock_client(gpu_id, clients[i]);
+	}
+}
 
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client)
 {
@@ -719,6 +879,7 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			kfree(r);
 			released++;
 		}
+		nv_rs_modeset_vrr_settle_gpu(gpu_id, true);
 		return released;
 	}
 
@@ -748,6 +909,8 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 		if (!freed)
 			pr_warn("nvidia_rs: retained client 0x%x free rc=0x%x, buffer stays parked\n",
 				h_client, cmd.status);
+		else
+			nv_rs_modeset_vrr_unblock_client(gpu_id, h_client);
 
 		list_for_each_entry_safe(r, tmp, &todo, link) {
 			if (r->h_client != h_client)
@@ -766,6 +929,7 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 		}
 	}
 
+	nv_rs_modeset_vrr_settle_gpu(gpu_id, false);
 	return released;
 }
 
@@ -782,6 +946,7 @@ void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
 
 	if (h_client == 0U)
 		return;
+	nv_rs_modeset_vrr_unblock_client(gpu_id, h_client);
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_for_each_entry_safe(r, tmp, &nv_rs_retained_dma_list, link) {
 		if (r->gpu_id != gpu_id || r->h_client != h_client)
@@ -836,11 +1001,31 @@ void nv_rs_modeset_dma_drain(void)
 		       kept);
 	if (drained)
 		pr_warn("nvidia_rs: drained %u parked buffer(s), the GPU is gone\n", drained);
+
+	{
+		u32 i, rem_vrr = 0U;
+
+		mutex_lock(&nv_rs_parked_vrr_lock);
+		for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
+			if (nv_rs_parked_vrr_active[i]) {
+				rem_vrr++;
+				nv_rs_parked_vrr_active[i] = false;
+			}
+		}
+		memset(nv_rs_parked_vrr, 0, sizeof(nv_rs_parked_vrr));
+		mutex_unlock(&nv_rs_parked_vrr_lock);
+		if (rem_vrr > 0U)
+			pr_warn("nvidia_rs: %u parked VRR cleanup(s) remained unresolved at core unload; display reset is required\n",
+				rem_vrr);
+	}
 }
 
 EXPORT_SYMBOL(nv_rs_modeset_dma_park);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
+EXPORT_SYMBOL(nv_rs_modeset_vrr_park);
+EXPORT_SYMBOL(nv_rs_modeset_vrr_take_one_ready);
+EXPORT_SYMBOL(nv_rs_modeset_vrr_has_unquiesced);
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);

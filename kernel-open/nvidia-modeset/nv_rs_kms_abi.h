@@ -150,6 +150,23 @@ struct nv_rs_modeset_dma_buf {
 	bool  retained;
 };
 
+#define NV_RS_MODESET_MAX_PARKED_VRR 32U
+
+/* VRR/power-off display cleanup entry parked in nvidia_rs.ko across
+ * nvidia_rs_modeset.ko unload/reload when module exit cannot complete
+ * monitor-side teardown (or an unconfirmed RM root still gates it). */
+struct nv_rs_modeset_parked_vrr {
+	u32 gpu_id;
+	u32 h_client; /* 0 = quiesced & ready to adopt/retry; nonzero = gated */
+	u32 head;
+	u32 dpy_id;
+	u32 sor_proto;
+	u8  vrr_pending;
+	u8  power_off_pending;
+	u8  pad[2];
+	struct nv_rs_kms_mode_timings mode;
+};
+
 /* The free opcode of the kernel RM control node (`NVOS00`): six words, the status of the call left
  * in the last one.  Shared so the core module can re-issue a free for a client whose notifier
  * buffer it holds, without the modeset module being loaded. */

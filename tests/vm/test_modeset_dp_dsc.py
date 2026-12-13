@@ -3334,6 +3334,8 @@ static inline bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 g) {{ (void)g; retur
 static inline void nv_rs_modeset_dma_reclaim(u32 g) {{ (void)g; }}
 static inline void nv_rs_modeset_dma_release_client(u32 g, u32 c) {{ (void)g; (void)c; }}
 static inline void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *b, u32 g, u32 c) {{ (void)g; (void)c; memset(b, 0, sizeof(*b)); }}
+static inline bool nv_rs_modeset_vrr_has_unquiesced(u32 g) {{ (void)g; return false; }}
+static inline void kms_vrr_reclaim_parked_for_gpu(u32 g) {{ (void)g; }}
 static inline void kms_map_disp_bar0(struct nv_rs_kms_device *d) {{ (void)d; }}
 
 static void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
