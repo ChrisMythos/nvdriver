@@ -1270,15 +1270,20 @@ impl SysmemPageTree {
 
     /// Ensures every PDE0 slot in `[base, base + length)` that currently carries a large/huge
     /// translation (`big_pt` or 2 MiB PTE) without a 4 KiB small table already has a 4 KiB small
-    /// table attached, without altering any existing translations. Skips unpopulated higher-level
-    /// page directories by their VA stride so sparse spans never iterate empty 2 MiB windows.
-    /// A 2 MiB PTE is split with its own checked invalidates ([`Self::split_2m_checked`]); the
-    /// caller holds `nv_rs_rmapi_lock` (the map ioctl). Returns `(res, changed)` so callers
-    /// invalidate TLBs iff a 4 KiB table was attached beside a 64 KiB one.
+    /// table attached, without altering any existing translations — except a valid 2 MiB leaf
+    /// whose full 2 MiB window is covered by `[base, base + length)` and for which
+    /// `can_replace_as_2m(win_va)` returns `true` (so unmap clears the old leaf directly and
+    /// `map_external` installs the new 2 MiB leaf without allocating a 4 KiB table). Skips
+    /// unpopulated higher-level page directories by their VA stride so sparse spans never iterate
+    /// empty 2 MiB windows. A 2 MiB PTE that must be split uses its own checked invalidates
+    /// ([`Self::split_2m_checked`]); the caller holds `nv_rs_rmapi_lock` (the map ioctl). Returns
+    /// `(res, changed)` so callers invalidate TLBs iff a 4 KiB table was attached beside a 64 KiB
+    /// one.
     fn prepare_replace_small_tables(
         &mut self,
         base: u64,
         length: u64,
+        mut can_replace_as_2m: impl FnMut(u64) -> bool,
     ) -> (Result<(), SplitPrepErr>, bool) {
         const PDE0_SPAN: u64 = 1u64 << 29;
         const PDE1_SPAN: u64 = 1u64 << 38;
@@ -1302,10 +1307,18 @@ impl SysmemPageTree {
                                         return (Err(SplitPrepErr::NoMemory), changed);
                                     }
                                     changed = true;
-                                } else if let Err(err) =
-                                    self.split_2m_checked(p0, i0, SplitTlb::Locked)
-                                {
-                                    return (Err(err), changed);
+                                } else if (self.pde0_low(p0, i0) & mmu_v2::PTE_VALID_TRUE) != 0 {
+                                    let full_window = va >= base
+                                        && va
+                                            .checked_add(PAGE_2M - 1)
+                                            .is_some_and(|w_end| w_end <= end);
+                                    if !full_window || !can_replace_as_2m(va) {
+                                        if let Err(err) =
+                                            self.split_2m_checked(p0, i0, SplitTlb::Locked)
+                                        {
+                                            return (Err(err), changed);
+                                        }
+                                    }
                                 }
                             }
                             PAGE_2M
@@ -1469,6 +1482,22 @@ impl SysmemPageTree {
         self.has_pending_splits = false;
     }
 
+    fn has_any_pending_split(&self) -> bool {
+        if !self.has_pending_splits {
+            return false;
+        }
+        for page in self.pages.iter() {
+            if !page.pending_split.is_null() {
+                for w in 0..8 {
+                    if unsafe { *page.pending_split.add(w) } != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn is_quarantined(&self) -> bool {
         self.tlb_rollback_pending || self.pdb_detached || self.quarantine_unset_pending
     }
@@ -1498,6 +1527,8 @@ impl SysmemPageTree {
             return self.flush_tlb_checked();
         }
         if self.gpu_id == 0 {
+            self.clear_all_pending_splits();
+            self.tlb_rollback_pending = false;
             return Ok(());
         }
         self.flush_tlb_checked()
@@ -2389,7 +2420,9 @@ impl KernelUvmBackend {
         changed: bool,
     ) -> NvStatus {
         let mut flush_err = None;
-        if changed && let Err(st) = tree.flush_prepare_tlb_checked() {
+        let need_flush = changed
+            || (prep.is_ok() && (tree.tlb_rollback_pending || tree.has_any_pending_split()));
+        if need_flush && let Err(st) = tree.flush_prepare_tlb_checked() {
             tree.tlb_rollback_pending = true;
             flush_err = Some(st);
         }
@@ -2405,6 +2438,94 @@ impl KernelUvmBackend {
             return st;
         }
         status::OK
+    }
+
+    fn lookup_replacement_mem(
+        memory: &RmUserObject,
+        base: u64,
+        length: u64,
+        offset: u64,
+    ) -> Option<(bool, u32, u64)> {
+        if (base & (PAGE_4K - 1)) != 0
+            || (offset & (PAGE_4K - 1)) != 0
+            || (length & (PAGE_4K - 1)) != 0
+        {
+            return None;
+        }
+        if unsafe {
+            rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
+        } != status::OK
+        {
+            return None;
+        }
+        let (is_video, mem_gpu_id, token_or_vram, size, _) =
+            unsafe { rmapi_node::lookup_memory(memory.client, memory.object) }?;
+        if offset.checked_add(length).is_none_or(|end| end > size) {
+            return None;
+        }
+        Some((is_video, mem_gpu_id, token_or_vram))
+    }
+
+    fn replacement_window_uses_2m(
+        tree_gpu_id: u32,
+        memory: &RmUserObject,
+        mem: (bool, u32, u64),
+        win_off: u64,
+    ) -> bool {
+        let (is_video, mem_gpu_id, token_or_vram) = mem;
+        if is_video {
+            let _is_peer_vram = tree_gpu_id != 0 && mem_gpu_id != tree_gpu_id;
+            let mut single_aligned_2m = false;
+            let mut seg_count = 0u32;
+            let visit_res = unsafe {
+                rmapi_node::visit_video_range(
+                    memory.client,
+                    memory.object,
+                    win_off,
+                    PAGE_2M,
+                    |cur, seg_phys, seg_len| {
+                        seg_count = seg_count.saturating_add(1);
+                        if seg_count == 1
+                            && cur == 0
+                            && seg_len == PAGE_2M
+                            && (seg_phys & (PAGE_2M - 1)) == 0
+                        {
+                            #[cfg(not(nv_rs_edu_guest))]
+                            let bar1_ok = if _is_peer_vram {
+                                crate::gsp_route::ga10x_peer_bar1(
+                                    tree_gpu_id,
+                                    mem_gpu_id,
+                                    seg_phys,
+                                    seg_len,
+                                )
+                                .is_none_or(|bus| (bus & (PAGE_2M - 1)) == 0)
+                            } else {
+                                true
+                            };
+                            #[cfg(nv_rs_edu_guest)]
+                            let bar1_ok = true;
+                            single_aligned_2m = bar1_ok;
+                        }
+                        Ok(())
+                    },
+                )
+            };
+            visit_res.is_ok() && seg_count == 1 && single_aligned_2m
+        } else {
+            let start_page = win_off / PAGE_4K;
+            let dma_buf = unsafe { &mut *ptr::addr_of_mut!(PT_DMA_SCRATCH) };
+            fetch_window_dmas(start_page, dma_buf, &mut |page, out| unsafe {
+                nv_rs_rmapi_os_page_dma_batch(
+                    tree_gpu_id,
+                    token_or_vram,
+                    page,
+                    out.len() as u64,
+                    out.as_mut_ptr(),
+                )
+            })
+            .is_ok()
+                && mmu_v2::is_2m_contiguous_sysmem(dma_buf)
+        }
     }
 }
 
@@ -2807,9 +2928,24 @@ impl Backend for KernelUvmBackend {
         gpu_va_space: u64,
         base: u64,
         length: u64,
+        memory: &RmUserObject,
+        offset: u64,
     ) -> Result<NvStatus, Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            let (prep, changed) = tree.prepare_replace_small_tables(base, length);
+            let tree_gpu_id = tree.gpu_id;
+            let mut mem_cache: Option<Option<(bool, u32, u64)>> = None;
+            let (prep, changed) = tree.prepare_replace_small_tables(base, length, |win_va| {
+                let mem = *mem_cache.get_or_insert_with(|| {
+                    Self::lookup_replacement_mem(memory, base, length, offset)
+                });
+                let Some(mem) = mem else {
+                    return false;
+                };
+                let Some(win_off) = offset.checked_add(win_va - base) else {
+                    return false;
+                };
+                Self::replacement_window_uses_2m(tree_gpu_id, memory, mem, win_off)
+            });
             return Ok(self.finish_prepare_step(tree, prep, changed));
         }
         Ok(status::OK)
@@ -3493,6 +3629,12 @@ impl Backend for KernelUvmBackend {
             return Ok(());
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
+            let (prep, changed) = tree.prepare_unmap_boundaries(base, length, SplitTlb::Locked);
+            if self.finish_prepare_step(tree, prep, changed) != status::OK {
+                return Err(Unavailable(
+                    "failed to split huge PTE during managed_unmap_gpu",
+                ));
+            }
             let unmapped = tree.unmap_range(base, length);
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
             if !unmapped {
@@ -6153,11 +6295,16 @@ mod tests {
         page_trees.push(tree);
 
         let mut backend = KernelUvmBackend::default();
+        let dummy_mem = RmUserObject {
+            control_fd: -1,
+            client: 0,
+            object: 0,
+        };
         // OOM during preflight fails cleanly BEFORE clearing the 64 KiB translation.
         {
             let _oom = PtAllocOomGuard::enable();
             assert_eq!(
-                backend.prepare_external_replace_tables(TOKEN, base, PAGE_64K),
+                backend.prepare_external_replace_tables(TOKEN, base, PAGE_64K, &dummy_mem, 0),
                 Ok(status::NO_MEMORY)
             );
         }
@@ -6172,7 +6319,7 @@ mod tests {
         // Once preflight succeeds, the old 64 KiB PTE is still valid AND the 4 KiB table is ready,
         // so unmapping and installing a non-contiguous 4 KiB replacement needs zero allocations.
         assert_eq!(
-            backend.prepare_external_replace_tables(TOKEN, base, PAGE_64K),
+            backend.prepare_external_replace_tables(TOKEN, base, PAGE_64K, &dummy_mem, 0),
             Ok(status::OK)
         );
         {
@@ -6184,7 +6331,7 @@ mod tests {
             // Repeat preflight does no work once small table is present, even across a huge
             // sparse span (absent higher directories are skipped by stride).
             assert_eq!(
-                tree.prepare_replace_small_tables(base, 128u64 << 30),
+                tree.prepare_replace_small_tables(base, 128u64 << 30, |_| false),
                 (Ok(()), false)
             );
         }
@@ -6442,13 +6589,18 @@ mod tests {
         page_trees.push(tree);
 
         let mut backend = KernelUvmBackend::default();
+        let dummy_mem = RmUserObject {
+            control_fd: -1,
+            client: 0,
+            object: 0,
+        };
 
         // 1. Prepare-replace attaches a 4 KiB small table (changed=true); if its TLB flush times
         //    out, finish_prepare_step reports TIMEOUT and marks tlb_rollback_pending.
         {
             let _tlb = TlbInvalidateGuard::fails();
             assert_eq!(
-                backend.prepare_external_replace_tables(TOKEN, base, PAGE_64K),
+                backend.prepare_external_replace_tables(TOKEN, base, PAGE_64K, &dummy_mem, 0),
                 Ok(nv_rs_core::rmapi::status::TIMEOUT)
             );
         }
@@ -6478,6 +6630,447 @@ mod tests {
             let tree = find_tree_mut(TOKEN).unwrap();
             let (p0, i0) = tree.pde0_of(base).unwrap();
             assert_eq!(tree.read64(tree.find_big_child(p0, i0).unwrap(), 0), expected_64k);
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn prepare_external_replace_keeps_aligned_2m_vram_leaf_without_small_table() {
+        let _tlb = TlbInvalidateGuard::completes();
+        let _rm_lock = rmapi_node::lock_test_engine_pool();
+        let rm_node = rmapi_node::test_rmapi_node();
+        let page_trees = PageTreesTestGuard::lock();
+
+        // Create a real RM client owned by this test process and register two 2 MiB VRAM objects:
+        // one 2 MiB-aligned (`H_ALIGNED`) and one only 4 KiB-aligned (`H_UNALIGNED`).
+        let caller = nv_rs_core::rmapi::server::Caller {
+            owner: 1,
+            pid: std::process::id(),
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut alloc = nv_rs_core::rmapi::server::Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        struct NoOpObjects;
+        impl nv_rs_core::rmapi::server::Objects for NoOpObjects {
+            fn construct(
+                &mut self,
+                _: &nv_rs_core::rmapi::server::ObjectRef,
+                _: &'static nv_rs_core::resources::ResourceDescriptor,
+                _: &mut [u8],
+                _: &nv_rs_core::rmapi::server::Scope,
+            ) -> NvStatus {
+                status::OK
+            }
+            fn destruct(&mut self, _: &nv_rs_core::rmapi::server::ObjectRef) {}
+            fn control(
+                &mut self,
+                _: &nv_rs_core::rmapi::server::ObjectRef,
+                _: &nv_rs_core::rmapi::control_table::ControlMethod,
+                _: &mut [u8],
+            ) -> NvStatus {
+                status::OK
+            }
+        }
+        let mut noop = NoOpObjects;
+        assert_eq!(
+            unsafe {
+                (&mut *rm_node.node)
+                    .server
+                    .alloc(&caller, &mut alloc, false, &mut [], &mut noop)
+            },
+            status::OK
+        );
+        let client = alloc.new;
+        let mut device = 0x2000u32;
+        assert!(
+            unsafe {
+                (&mut *rm_node.node).server.import_resource(
+                    &caller,
+                    client,
+                    client,
+                    &mut device,
+                    0x0080,
+                    0xe0ac20,
+                    false,
+                )
+            }
+            .is_ok()
+        );
+        const H_ALIGNED: u32 = 0x3001;
+        const H_UNALIGNED: u32 = 0x3002;
+        let phys_old = 0x4_0000_0000u64;
+        let phys_aligned = 0x6_0000_0000u64;
+        let phys_unaligned = 0x7_0000_1000u64;
+        assert_eq!(
+            unsafe {
+                (&mut *rm_node.node).register_external_video_memory(
+                    client,
+                    device,
+                    H_ALIGNED,
+                    0,
+                    phys_aligned,
+                    PAGE_2M,
+                    mmu_v2::PTE_KIND_PITCH as u8,
+                )
+            },
+            status::OK
+        );
+        assert_eq!(
+            unsafe {
+                (&mut *rm_node.node).register_external_video_memory(
+                    client,
+                    device,
+                    H_UNALIGNED,
+                    0,
+                    phys_unaligned,
+                    PAGE_2M,
+                    mmu_v2::PTE_KIND_PITCH as u8,
+                )
+            },
+            status::OK
+        );
+
+        const TOKEN: u64 = 0x10a;
+        let base = 0x2_0000_0000u64;
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.token = TOKEN;
+        tree.owner = 1;
+        assert_eq!(tree.alloc_page(0), Some(0));
+
+        let old_pte = mmu_v2::make_pte_4k_kind(
+            phys_old,
+            true,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v2::PTE_KIND_PITCH,
+        );
+        assert_eq!(tree.write_pte_2m(base, old_pte), HugeMapResult::Mapped);
+        let pages_before = tree.pages.len();
+        page_trees.push(tree);
+
+        let aligned_mem = RmUserObject {
+            control_fd: -1,
+            client,
+            object: H_ALIGNED,
+        };
+        let unaligned_mem = RmUserObject {
+            control_fd: -1,
+            client,
+            object: H_UNALIGNED,
+        };
+        let attrs = MappingAttributes {
+            gpu_uuid: [0; 16],
+            mapping_type: 1, // ReadWriteAtomic
+            caching_type: 1, // ForceUncached
+            format_type: 0,
+            element_bits: 0,
+            compression_type: 0,
+        };
+        let mut backend = KernelUvmBackend::default();
+
+        // 1. Aligned 2 MiB VRAM -> aligned 2 MiB VRAM replacement must keep the old 2 MiB leaf
+        //    intact during preflight, allocate ZERO page tables (even under OOM), clear the leaf
+        //    directly on unmap, and install the new 2 MiB leaf via write_pte_2m.
+        {
+            let _oom = PtAllocOomGuard::enable();
+            assert_eq!(
+                backend.prepare_external_replace_tables(TOKEN, base, PAGE_2M, &aligned_mem, 0),
+                Ok(status::OK)
+            );
+            {
+                let tree = find_tree_mut(TOKEN).unwrap();
+                let (p0, i0) = tree.pde0_of(base).unwrap();
+                assert_eq!(tree.pde0_low(p0, i0), old_pte);
+                assert!(tree.find_child(p0, i0).is_none());
+                assert_eq!(tree.pages.len(), pages_before);
+            }
+            assert_eq!(backend.unmap_external(TOKEN, base, PAGE_2M), Ok(status::OK));
+            assert_eq!(
+                backend.map_external(TOKEN, &aligned_mem, base, PAGE_2M, 0, &attrs),
+                Ok(status::OK)
+            );
+        }
+        let expected_new_2m = mmu_v2::make_pte_4k_kind(
+            phys_aligned,
+            true,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v2::PTE_KIND_PITCH,
+        );
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            let (p0, i0) = tree.pde0_of(base).unwrap();
+            assert_eq!(tree.pde0_low(p0, i0), expected_new_2m);
+            assert!(tree.find_child(p0, i0).is_none());
+            assert!(tree.find_big_child(p0, i0).is_none());
+            assert_eq!(tree.pages.len(), pages_before);
+        }
+
+        // 2. Replacing that 2 MiB leaf with a non-2M-aligned VRAM allocation STILL pre-allocates
+        //    the 4 KiB table during preflight (failing cleanly on OOM before clearing the old leaf),
+        //    and once preflight succeeds, unmap + 4 KiB replacement needs zero further allocations.
+        {
+            let _oom = PtAllocOomGuard::enable();
+            assert_eq!(
+                backend.prepare_external_replace_tables(TOKEN, base, PAGE_2M, &unaligned_mem, 0),
+                Ok(status::NO_MEMORY)
+            );
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            let (p0, i0) = tree.pde0_of(base).unwrap();
+            assert_eq!(tree.pde0_low(p0, i0), expected_new_2m);
+            assert!(tree.find_child(p0, i0).is_none());
+        }
+        assert_eq!(
+            backend.prepare_external_replace_tables(TOKEN, base, PAGE_2M, &unaligned_mem, 0),
+            Ok(status::OK)
+        );
+        {
+            let _oom = PtAllocOomGuard::enable();
+            assert_eq!(backend.unmap_external(TOKEN, base, PAGE_2M), Ok(status::OK));
+            assert_eq!(
+                backend.map_external(TOKEN, &unaligned_mem, base, PAGE_2M, 0, &attrs),
+                Ok(status::OK)
+            );
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            let (p0, i0) = tree.pde0_of(base).unwrap();
+            let sp = tree.find_child(p0, i0).unwrap();
+            assert_eq!(tree.pde0_low(p0, i0), 0);
+            assert_eq!(
+                tree.read64(sp, 0),
+                mmu_v2::make_pte_4k_kind(
+                    phys_unaligned,
+                    true,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_PITCH,
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn finish_prepare_step_retries_unconfirmed_flush_until_succeeding() {
+        let page_trees = PageTreesTestGuard::lock();
+        const TOKEN: u64 = 0x10b;
+        let base_64k = 0x3_0000_0000u64;
+        let base_2m = 0x3_0020_0000u64;
+        let phys_64k = 0x5_0000_0000u64;
+        let phys_2m = 0x6_0000_0000u64;
+
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.token = TOKEN;
+        tree.owner = 1;
+        assert_eq!(tree.alloc_page(0), Some(0));
+
+        let mut dma_buf = [0u64; 512];
+        map_external_sysmem_runs_into(
+            &mut tree,
+            &mut dma_buf,
+            base_64k,
+            PAGE_64K,
+            0,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v2::PTE_KIND_GENERIC_16BX2,
+            |_page, out| {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = phys_64k + (i as u64) * PAGE_4K;
+                }
+                0
+            },
+        )
+        .unwrap();
+        let pte_2m = expected_sysmem_pte(phys_2m, false);
+        assert_eq!(tree.write_pte_2m(base_2m, pte_2m), HugeMapResult::Mapped);
+        page_trees.push(tree);
+
+        let mut backend = KernelUvmBackend::default();
+        let dummy_mem = RmUserObject {
+            control_fd: -1,
+            client: 0,
+            object: 0,
+        };
+
+        // 1. Preparation flush timeout after attaching a small table beside a 64 KiB table leaves
+        //    `tlb_rollback_pending = true`. Retrying preparation while the flush still fails must
+        //    NOT report OK (even though `changed` is now false) — it must keep returning TIMEOUT
+        //    until a checked invalidate succeeds.
+        {
+            let _tlb = TlbInvalidateGuard::fails();
+            assert_eq!(
+                backend.prepare_external_replace_tables(TOKEN, base_64k, PAGE_64K, &dummy_mem, 0),
+                Ok(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+            assert!(find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
+            // Retry while flush still fails: `changed == false`, must still re-flush and fail!
+            assert_eq!(
+                backend.prepare_external_replace_tables(TOKEN, base_64k, PAGE_64K, &dummy_mem, 0),
+                Ok(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+            assert!(find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
+        }
+        {
+            let _tlb = TlbInvalidateGuard::completes();
+            assert_eq!(
+                backend.prepare_external_replace_tables(TOKEN, base_64k, PAGE_64K, &dummy_mem, 0),
+                Ok(status::OK)
+            );
+            assert!(!find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
+        }
+
+        // 2. A 2 MiB split that completes its first invalidate and times out on its second
+        //    invalidate publishes the 4 KiB child table and marks `pending_split_slot`. Retrying
+        //    preparation sees the child already attached (`changed == false`), so finish_prepare_step
+        //    must still retry the checked invalidate and keep failing until it succeeds.
+        {
+            let _tlb = TlbInvalidateGuard::completes();
+            let calls = std::cell::Cell::new(0u32);
+            let _hook = TlbInvalidateHookGuard::install(move || {
+                let n = calls.get() + 1;
+                calls.set(n);
+                if n >= 2 {
+                    TLB_INVALIDATE.with(|cell| cell.set(Some(false)));
+                }
+            });
+            assert_eq!(
+                backend.prepare_unmap_external_split(TOKEN, base_2m, PAGE_4K),
+                Ok(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            let (p0, i0) = tree.pde0_of(base_2m).unwrap();
+            assert!(tree.find_child(p0, i0).is_some());
+            assert!(tree.has_any_pending_split());
+        }
+        {
+            let _tlb = TlbInvalidateGuard::fails();
+            assert_eq!(
+                backend.prepare_unmap_external_split(TOKEN, base_2m, PAGE_4K),
+                Ok(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+            let tree = find_tree_mut(TOKEN).unwrap();
+            assert!(tree.has_any_pending_split());
+            assert!(tree.tlb_rollback_pending);
+        }
+        {
+            let _tlb = TlbInvalidateGuard::completes();
+            assert_eq!(
+                backend.prepare_unmap_external_split(TOKEN, base_2m, PAGE_4K),
+                Ok(status::OK)
+            );
+            let tree = find_tree_mut(TOKEN).unwrap();
+            assert!(!tree.has_any_pending_split());
+            assert!(!tree.tlb_rollback_pending);
+        }
+    }
+
+    #[test]
+    fn managed_unmap_gpu_splits_partial_2m_pte_and_direct_clears_whole_2m() {
+        let page_trees = PageTreesTestGuard::lock();
+        const TOKEN: u64 = 0x10c;
+        let base_a = 0x4_0000_0000u64;
+        let base_b = 0x4_0020_0000u64;
+        let phys_a = 0x5_0000_0000u64;
+        let phys_b = 0x6_0000_0000u64;
+
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.token = TOKEN;
+        tree.owner = 1;
+        assert_eq!(tree.alloc_page(0), Some(0));
+
+        let pte_a = expected_sysmem_pte(phys_a, false);
+        let pte_b = expected_sysmem_pte(phys_b, false);
+        assert_eq!(tree.write_pte_2m(base_a, pte_a), HugeMapResult::Mapped);
+        assert_eq!(tree.write_pte_2m(base_b, pte_b), HugeMapResult::Mapped);
+        page_trees.push(tree);
+
+        let mut backend = KernelUvmBackend::default();
+
+        // 1. Partial 4 KiB managed unmap hitting OOM returns Err so the caller's all-GPU loop
+        //    can continue to remaining GPUs, leaving the 2 MiB leaf intact.
+        {
+            let _tlb = TlbInvalidateGuard::completes();
+            let _oom = PtAllocOomGuard::enable();
+            assert!(
+                backend
+                    .managed_unmap_gpu(TOKEN, base_a + 3 * PAGE_4K, PAGE_4K)
+                    .is_err()
+            );
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            let (p0, i0) = tree.pde0_of(base_a).unwrap();
+            assert_eq!(tree.pde0_low(p0, i0), pte_a);
+            assert!(tree.find_child(p0, i0).is_none());
+        }
+
+        // 2. Partial 4 KiB managed unmap hitting TLB timeout also returns Err and keeps the 2 MiB
+        //    leaf intact.
+        {
+            let _tlb = TlbInvalidateGuard::fails();
+            assert!(
+                backend
+                    .managed_unmap_gpu(TOKEN, base_a + 3 * PAGE_4K, PAGE_4K)
+                    .is_err()
+            );
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            let (p0, i0) = tree.pde0_of(base_a).unwrap();
+            assert_eq!(tree.pde0_low(p0, i0), pte_a);
+            assert!(tree.find_child(p0, i0).is_none());
+        }
+
+        // 3. Once memory and TLB invalidates succeed, partial 4 KiB managed unmap splits the 2 MiB
+        //    PTE into a 4 KiB table and clears ONLY page 3 while keeping neighboring translations.
+        {
+            let _tlb = TlbInvalidateGuard::completes();
+            assert_eq!(
+                backend.managed_unmap_gpu(TOKEN, base_a + 3 * PAGE_4K, PAGE_4K),
+                Ok(())
+            );
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            let (p0, i0) = tree.pde0_of(base_a).unwrap();
+            assert_eq!(tree.pde0_low(p0, i0), 0);
+            let sp = tree.find_child(p0, i0).unwrap();
+            for page in [0usize, 2, 3, 4, 511] {
+                let expected = if page == 3 {
+                    0
+                } else {
+                    expected_sysmem_pte(phys_a + (page as u64) * PAGE_4K, false)
+                };
+                assert_eq!(tree.read64(sp, (page as u32) * 8), expected);
+            }
+        }
+
+        // 4. Whole 2 MiB window managed unmap stays on the direct-clear path with ZERO allocations.
+        {
+            let _tlb = TlbInvalidateGuard::completes();
+            let _oom = PtAllocOomGuard::enable();
+            assert_eq!(backend.managed_unmap_gpu(TOKEN, base_b, PAGE_2M), Ok(()));
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            let (p0, i0) = tree.pde0_of(base_b).unwrap();
+            assert_eq!(tree.pde0_low(p0, i0), 0);
+            assert!(tree.find_child(p0, i0).is_none());
         }
     }
 }

@@ -389,12 +389,16 @@ pub trait Backend {
     /// Pre-allocates 4 KiB small tables for existing large/huge page-table entries covering
     /// `[base, base + length)` before an external mapping replacement clears the old translations,
     /// so installing non-promotable 4 KiB replacement PTEs cannot fail on small-table OOM after
-    /// removing the old mapping.
+    /// removing the old mapping. Passes the replacement `(memory, offset)` corresponding to `base`
+    /// so full 2 MiB replacements that can install a 2 MiB PTE directly keep the existing 2 MiB
+    /// leaf intact without splitting or allocating a 4 KiB table.
     fn prepare_external_replace_tables(
         &mut self,
         _gpu_va_space: u64,
         _base: u64,
         _length: u64,
+        _memory: &RmUserObject,
+        _offset: u64,
     ) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
     }
@@ -1791,8 +1795,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     break;
                 }
                 if (prepared_gpus >> gpu.id) & 1 == 0 {
-                    let st =
-                        self.prepare_external_replace_for_gpu(backend, gpu.id, token, base, end)?;
+                    let st = self.prepare_external_replace_for_gpu(
+                        backend, gpu.id, token, base, end, &memory, offset,
+                    )?;
                     if st != status::OK {
                         return Ok(st);
                     }
@@ -1853,7 +1858,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 token,
                 base,
                 end,
-                !already_prepared,
+                (!already_prepared).then_some((&memory, offset)),
                 already_prepared,
             )?;
             if split_status != status::OK {
@@ -2021,8 +2026,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(result)
     }
 
-    /// Prepares any boundary page-table splits (and, when `for_replace` is set, small-table
-    /// pre-allocations for existing overlapping mappings) across `self.maps[first..last]`
+    /// Prepares any boundary page-table splits (and, when `replace` is `Some((memory, offset))`,
+    /// small-table pre-allocations for existing overlapping mappings) across `self.maps[first..last]`
     /// overlapping `[base, end]` before any `unmap_external` or `maps` mutation runs.
     #[allow(clippy::too_many_arguments)]
     fn prepare_unmap_external_in_range(
@@ -2033,15 +2038,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         last: usize,
         base: u64,
         end: u64,
-        for_replace: bool,
+        replace: Option<(&RmUserObject, u64)>,
     ) -> Result<NvStatus, Unavailable> {
         let mut prepare_subrange = |sub_base: u64, sub_len: u64| -> Result<NvStatus, Unavailable> {
             let st = backend.prepare_unmap_external_split(token, sub_base, sub_len)?;
             if st != status::OK {
                 return Ok(st);
             }
-            if for_replace {
-                let st = backend.prepare_external_replace_tables(token, sub_base, sub_len)?;
+            if let Some((memory, offset)) = replace {
+                let sub_offset = offset.saturating_add(sub_base - base);
+                let st = backend.prepare_external_replace_tables(
+                    token, sub_base, sub_len, memory, sub_offset,
+                )?;
                 if st != status::OK {
                     return Ok(st);
                 }
@@ -2078,6 +2086,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     /// Prepares boundary page-table splits and small-table pre-allocations for any existing
     /// external mappings of `gpu_id` overlapping `[base, end]` without mutating `self.maps`
     /// or clearing any existing translations.
+    #[allow(clippy::too_many_arguments)]
     fn prepare_external_replace_for_gpu(
         &self,
         backend: &mut impl Backend,
@@ -2085,6 +2094,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         token: u64,
         base: u64,
         end: u64,
+        memory: &RmUserObject,
+        offset: u64,
     ) -> Result<NvStatus, Unavailable> {
         let first = self.map_lower(gpu_id, base);
         let mut last = first;
@@ -2102,9 +2113,17 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             if st != status::OK {
                 return Ok(st);
             }
-            return backend.prepare_external_replace_tables(token, base, sub_len);
+            return backend.prepare_external_replace_tables(token, base, sub_len, memory, offset);
         }
-        self.prepare_unmap_external_in_range(backend, token, first, last, base, end, true)
+        self.prepare_unmap_external_in_range(
+            backend,
+            token,
+            first,
+            last,
+            base,
+            end,
+            Some((memory, offset)),
+        )
     }
 
     /// `uvm_unmap_external_in_range` + `uvm_ext_gpu_map_split` (`uvm_map_external.c`):
@@ -2118,7 +2137,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         token: u64,
         base: u64,
         end: u64,
-        for_replace: bool,
+        replace: Option<(&RmUserObject, u64)>,
         already_prepared: bool,
     ) -> Result<NvStatus, Unavailable> {
         let first = self.map_lower(gpu_id, base);
@@ -2137,8 +2156,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 backend.external_map_table_full(gpu_id);
                 return Ok(status::NO_MEMORY);
             }
-            if for_replace && !already_prepared {
-                let st = backend.prepare_external_replace_tables(token, base, end - base + 1)?;
+            if let Some((memory, offset)) = replace
+                && !already_prepared
+            {
+                let st = backend.prepare_external_replace_tables(
+                    token,
+                    base,
+                    end - base + 1,
+                    memory,
+                    offset,
+                )?;
                 if st != status::OK {
                     return Ok(st);
                 }
@@ -2178,15 +2205,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(st);
         }
         if !already_prepared {
-            let st = self.prepare_unmap_external_in_range(
-                backend,
-                token,
-                first,
-                last,
-                base,
-                end,
-                for_replace,
-            )?;
+            let st = self
+                .prepare_unmap_external_in_range(backend, token, first, last, base, end, replace)?;
             if st != status::OK {
                 return Ok(st);
             }
@@ -2273,7 +2293,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let Some((gpu, token)) = self.gpu_with_va_space(&uuid(block, 0x10)) else {
             return Ok(status::INVALID_DEVICE);
         };
-        self.unmap_external_in_range(backend, gpu.id, token, base, end, false, false)
+        self.unmap_external_in_range(backend, gpu.id, token, base, end, None, false)
     }
 
     /// `uvm_api_validate_va_range`.

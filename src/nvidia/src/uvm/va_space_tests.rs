@@ -74,6 +74,26 @@ struct MockTree {
     mapped: Vec<(u64, u64)>,
 }
 
+impl MockTree {
+    fn subtract_mapped(&mut self, base: u64, length: u64) {
+        let unmap_end = base.saturating_add(length);
+        let mut next = Vec::with_capacity(self.mapped.len());
+        for &(start, end) in &self.mapped {
+            if end <= base || start >= unmap_end {
+                next.push((start, end));
+            } else {
+                if start < base {
+                    next.push((start, base));
+                }
+                if end > unmap_end {
+                    next.push((unmap_end, end));
+                }
+            }
+        }
+        self.mapped = next;
+    }
+}
+
 impl Mock {
     fn tree(&mut self, token: u64) -> Option<&mut MockTree> {
         self.trees.iter_mut().find(|tree| tree.token == token)
@@ -249,6 +269,8 @@ impl Backend for Mock {
         token: u64,
         base: u64,
         length: u64,
+        _memory: &RmUserObject,
+        _offset: u64,
     ) -> Result<NvStatus, Unavailable> {
         let key = format!("prepare_external_replace_tables {token:x} {base:x} {length:x}");
         match self.fail {
@@ -279,8 +301,7 @@ impl Backend for Mock {
         if result != status::NO_MEMORY
             && let Some(tree) = self.tree(token)
         {
-            tree.mapped
-                .retain(|&(start, end)| end <= base || start >= base + length);
+            tree.subtract_mapped(base, length);
         }
         Ok(result)
     }
@@ -511,21 +532,7 @@ impl Backend for Mock {
             return Err(Unavailable("mock managed_unmap_gpu failure"));
         }
         if let Some(tree) = self.tree(token) {
-            let unmap_end = base.saturating_add(length);
-            let mut next = Vec::with_capacity(tree.mapped.len());
-            for &(start, end) in &tree.mapped {
-                if end <= base || start >= unmap_end {
-                    next.push((start, end));
-                } else {
-                    if start < base {
-                        next.push((start, base));
-                    }
-                    if end > unmap_end {
-                        next.push((unmap_end, end));
-                    }
-                }
-            }
-            tree.mapped = next;
+            tree.subtract_mapped(base, length);
         }
         Ok(())
     }
@@ -7460,23 +7467,41 @@ fn unmap_external_pre_unmap_timeout_keeps_mapping_records_and_avoids_quarantine(
         timeout.0
     );
     assert_eq!(checked_maps(&file), [(0, base, base + len - 1, 0)]);
+    assert_eq!(mock.mapped(0x101), vec![(base, base + len)]);
+    let log = mock.taken();
     assert!(
-        !mock
-            .taken()
-            .iter()
-            .any(|m| m.starts_with("quarantine_uninvalidated_va_space")),
-        "PreUnmapFailed(TIMEOUT) must not quarantine the GPU VA space"
+        !log.iter().any(|m| m.starts_with("quarantine_va_space")),
+        "PreUnmapFailed(TIMEOUT) must not quarantine the GPU VA space: {log:?}"
+    );
+    assert_eq!(
+        log,
+        vec![format!("unmap_external 101 {:x} {:x}", base + page, page)]
     );
 
-    // 2. Head trim hitting PreUnmapFailed(TIMEOUT) also preserves mapping records intact.
+    // 2. Tail trim hitting PreUnmapFailed(TIMEOUT) also preserves mapping records intact without
+    //    quarantine.
     assert_eq!(
         unmap_external(&mut file, &mut mock, base + len - page, page, &UUID_A),
         timeout.0
     );
     assert_eq!(checked_maps(&file), [(0, base, base + len - 1, 0)]);
-    mock.taken();
+    assert_eq!(mock.mapped(0x101), vec![(base, base + len)]);
+    let log = mock.taken();
+    assert!(
+        !log.iter().any(|m| m.starts_with("quarantine_va_space")),
+        "PreUnmapFailed(TIMEOUT) on tail trim must not quarantine the GPU VA space: {log:?}"
+    );
+    assert_eq!(
+        log,
+        vec![format!(
+            "unmap_external 101 {:x} {:x}",
+            base + len - page,
+            page
+        )]
+    );
 
-    // 3. Clearing the failure lets the unmap succeed normally.
+    // 3. Clearing the failure lets the unmap succeed normally and preserves both surviving
+    //    intervals in the mapping table and the mock page tree.
     mock.pre_unmap_fail = None;
     assert_eq!(
         unmap_external(&mut file, &mut mock, base + page, page, &UUID_A),
@@ -7488,5 +7513,9 @@ fn unmap_external_pre_unmap_timeout_keeps_mapping_records_and_avoids_quarantine(
             (0, base, base + page - 1, 0),
             (0, base + 2 * page, base + len - 1, 2 * page),
         ]
+    );
+    assert_eq!(
+        mock.mapped(0x101),
+        vec![(base, base + page), (base + 2 * page, base + len)]
     );
 }
