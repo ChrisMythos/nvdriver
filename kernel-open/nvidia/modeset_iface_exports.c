@@ -636,6 +636,8 @@ void nv_rs_modeset_mem_park(struct nv_rs_modeset_retained_mem *rec);
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 bool nv_rs_modeset_has_unquiesced_parked(u32 gpu_id);
+void nv_rs_modeset_record_settled_cleanups(u32 gpu_id, u32 sink_mask, u32 fec_mask,
+					   u32 fec_ready_mask, u32 power_off_mask);
 void nv_rs_modeset_take_settled_cleanups(u32 gpu_id, u32 *sink_mask, u32 *fec_mask,
 					 u32 *fec_ready_mask, u32 *power_off_mask);
 void nv_rs_modeset_dma_drain(void);
@@ -652,18 +654,18 @@ struct nv_rs_settled_dsc_cleanup {
 static struct nv_rs_settled_dsc_cleanup
 	nv_rs_settled_dsc_cleanups[NV_RS_KMS_MAX_GPUS];
 
-static void nv_rs_retained_mem_record_settled(const struct nv_rs_modeset_retained_mem *m)
+void nv_rs_modeset_record_settled_cleanups(u32 gpu_id, u32 sink_mask, u32 fec_mask,
+					   u32 fec_ready_mask, u32 power_off_mask)
 {
 	u32 i;
 	struct nv_rs_settled_dsc_cleanup *slot = NULL;
 
-	if (!m || (m->dsc_teardown_sink_mask | m->dsc_teardown_fec_mask |
-		   m->dsc_teardown_fec_ready_mask | m->dsc_pending_power_off_mask) == 0U)
+	if (gpu_id == 0U || (sink_mask | fec_mask | fec_ready_mask | power_off_mask) == 0U)
 		return;
 	mutex_lock(&nv_rs_retained_dma_lock);
 	for (i = 0; i < NV_RS_KMS_MAX_GPUS; i++) {
 		if (nv_rs_settled_dsc_cleanups[i].active &&
-		    nv_rs_settled_dsc_cleanups[i].gpu_id == m->gpu_id) {
+		    nv_rs_settled_dsc_cleanups[i].gpu_id == gpu_id) {
 			slot = &nv_rs_settled_dsc_cleanups[i];
 			break;
 		}
@@ -672,13 +674,23 @@ static void nv_rs_retained_mem_record_settled(const struct nv_rs_modeset_retaine
 	}
 	if (slot) {
 		slot->active = true;
-		slot->gpu_id = m->gpu_id;
-		slot->sink_mask |= m->dsc_teardown_sink_mask;
-		slot->fec_mask |= m->dsc_teardown_fec_mask;
-		slot->fec_ready_mask |= m->dsc_teardown_fec_ready_mask;
-		slot->power_off_mask |= m->dsc_pending_power_off_mask;
+		slot->gpu_id = gpu_id;
+		slot->sink_mask |= sink_mask;
+		slot->fec_mask |= fec_mask;
+		slot->fec_ready_mask |= fec_ready_mask;
+		slot->power_off_mask |= power_off_mask;
 	}
 	mutex_unlock(&nv_rs_retained_dma_lock);
+}
+
+static void nv_rs_retained_mem_record_settled(const struct nv_rs_modeset_retained_mem *m)
+{
+	if (!m)
+		return;
+	nv_rs_modeset_record_settled_cleanups(m->gpu_id, m->dsc_teardown_sink_mask,
+					      m->dsc_teardown_fec_mask,
+					      m->dsc_teardown_fec_ready_mask,
+					      m->dsc_pending_power_off_mask);
 }
 
 bool nv_rs_modeset_has_unquiesced_parked(u32 gpu_id)
@@ -855,6 +867,7 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			list_del(&m->link);
 			pr_info("nvidia_rs: released parked retained memory of client 0x%x, its GPU was confirmed stopped\n",
 				m->h_client);
+			nv_rs_retained_mem_record_settled(m);
 			nv_rs_retained_mem_release(m);
 			released++;
 		}
@@ -1037,6 +1050,7 @@ EXPORT_SYMBOL(nv_rs_modeset_mem_park);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
 EXPORT_SYMBOL(nv_rs_modeset_has_unquiesced_parked);
+EXPORT_SYMBOL(nv_rs_modeset_record_settled_cleanups);
 EXPORT_SYMBOL(nv_rs_modeset_take_settled_cleanups);
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);

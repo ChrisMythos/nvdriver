@@ -95,6 +95,8 @@ extern u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
  * answer. */
 extern void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 extern bool nv_rs_modeset_has_unquiesced_parked(u32 gpu_id);
+extern void nv_rs_modeset_record_settled_cleanups(u32 gpu_id, u32 sink_mask, u32 fec_mask,
+						  u32 fec_ready_mask, u32 power_off_mask);
 extern void nv_rs_modeset_take_settled_cleanups(u32 gpu_id, u32 *sink_mask, u32 *fec_mask,
 						u32 *fec_ready_mask, u32 *power_off_mask);
 /* True while the core module still records that the last teardown of this GPU confirmed the
@@ -13085,6 +13087,28 @@ static void __exit nv_rs_modeset_exit(void)
 		list_del_init(&dev->link);
 		mutex_unlock(&nv_rs_kms_lock);
 		kms_park_retained_device(dev);
+	}
+	/* Hand any settled module-local DSC/FEC/power-off cleanup masks
+	 * (including those produced by connector-only close or successful
+	 * exit-time retirement) to nvidia_rs.ko so reload still runs them. */
+	{
+		u32 i;
+
+		mutex_lock(&nv_rs_kms_lock);
+		for (i = 0; i < NV_RS_KMS_MAX_RETAINED_DSC; i++) {
+			struct nv_rs_kms_retained_dsc_cleanup *r =
+				&nv_rs_retained_dsc_cleanups[i];
+
+			if (!r->active)
+				continue;
+			nv_rs_modeset_record_settled_cleanups(r->gpu_id,
+							      r->sink_mask,
+							      r->fec_mask,
+							      r->fec_ready_mask,
+							      r->power_off_mask);
+			memset(r, 0, sizeof(*r));
+		}
+		mutex_unlock(&nv_rs_kms_lock);
 	}
 	pr_info("nvidia_rs_modeset: unloaded\n");
 }

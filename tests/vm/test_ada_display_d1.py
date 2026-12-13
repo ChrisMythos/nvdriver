@@ -3047,6 +3047,7 @@ int run_tests(void) {{
         note_q_fn = extract_function(exp, "void nv_rs_modeset_dma_note_gpu_quiescence(")
         is_q_fn = extract_function(exp, "static bool nv_rs_dma_gpu_quiesced(")
         take_q_fn = extract_function(exp, "static bool nv_rs_dma_gpu_take_quiesced(")
+        rec_settled_pub_fn = extract_function(exp, "void nv_rs_modeset_record_settled_cleanups(")
         rec_settled_fn = extract_function(exp, "static void nv_rs_retained_mem_record_settled(")
         has_unq_fn = extract_function(exp, "bool nv_rs_modeset_has_unquiesced_parked(")
         take_settled_fn = extract_function(exp, "void nv_rs_modeset_take_settled_cleanups(")
@@ -3078,6 +3079,7 @@ typedef uint64_t u64;
 #define GFP_KERNEL 0
 #define NV_RS_KMS_MAX_GPUS 32
 #define NV_RS_KMS_MAX_HEADS 4
+#define NV_RS_KMS_MAX_RETAINED_DSC 8
 #define NV_RS_MODESET_QUIESCED_GPUS 8U
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define pr_info(...) do {{}} while (0)
@@ -3176,6 +3178,7 @@ static void nv_rs_modeset_op(void *sp, void *cmd_p) {{
 {note_q_fn}
 {is_q_fn}
 {take_q_fn}
+{rec_settled_pub_fn}
 {rec_settled_fn}
 {has_unq_fn}
 {take_settled_fn}
@@ -3221,6 +3224,11 @@ struct nv_rs_kms_device {{
 
 static LIST_HEAD(nv_rs_retained_session_list);
 static LIST_HEAD(nv_rs_kms_retained_devices);
+struct nv_rs_kms_retained_dsc_cleanup {{
+    bool active; u32 gpu_id, sink_mask, fec_mask, fec_ready_mask, power_off_mask;
+}};
+static struct nv_rs_kms_retained_dsc_cleanup
+    nv_rs_retained_dsc_cleanups[NV_RS_KMS_MAX_RETAINED_DSC];
 static bool nv_rs_sysfs_nvidia_modeset_linked = false;
 static bool nv_rs_modeset_compat_registered = false;
 static int nv_rs_modeset_misc, nv_rs_modeset_compat_misc;
@@ -3360,6 +3368,44 @@ int run_tests(void) {{
     nv_rs_modeset_dma_drain();
     if (rm_free_calls != 0 || dma_freed_cnt != 4 || vram_freed_cnt != 1 ||
         page_put_cnt != 2 || pin_rel_cnt != 1 || p4.ref != 0 || p5.ref != 0) return 14;
+
+    /* 3b2. Confirmed GPU stop in nv_rs_modeset_dma_reclaim() releases backing AND publishes
+     * pending DSC/FEC/power-off masks for successor adoption. */
+    dma_freed_cnt = vram_freed_cnt = page_put_cnt = pin_rel_cnt = rm_free_calls = 0;
+    p0.ref = p1.ref = 0;
+    d = make_retained_dev(0x35U, 0xc1e00035U, &p0, &p1);
+    d->unquiesced_dpy_mask = 0x10U;
+    d->dsc_teardown_sink_mask = 0x10U;
+    d->dsc_teardown_fec_mask = 0x20U;
+    d->dsc_teardown_fec_ready_mask = 0x40U;
+    d->dsc_pending_power_off_mask = 0x80U;
+    list_add_tail(&d->link, &nv_rs_kms_retained_devices);
+    nv_rs_modeset_exit();
+    nv_rs_modeset_dma_note_gpu_quiescence(0x35U, true);
+    if (nv_rs_modeset_dma_reclaim(0x35U) != 6U) return 26;
+    if (rm_free_calls != 0 || nv_rs_modeset_has_unquiesced_parked(0x35U)) return 27;
+    {{
+        u32 cs = 0U, cf = 0U, cfr = 0U, cpo = 0U;
+        nv_rs_modeset_take_settled_cleanups(0x35U, &cs, &cf, &cfr, &cpo);
+        if (cs != 0x10U || cf != 0x20U || cfr != 0x40U || cpo != 0x80U) return 28;
+    }}
+
+    /* 3b3. Module-local nv_rs_retained_dsc_cleanups[] (e.g. from connector-only close or
+     * successful exit-time retirement) is transferred to core before unload. */
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+    nv_rs_retained_dsc_cleanups[0].active = true;
+    nv_rs_retained_dsc_cleanups[0].gpu_id = 0x38U;
+    nv_rs_retained_dsc_cleanups[0].sink_mask = 0x1000U;
+    nv_rs_retained_dsc_cleanups[0].fec_mask = 0x2000U;
+    nv_rs_retained_dsc_cleanups[0].fec_ready_mask = 0x4000U;
+    nv_rs_retained_dsc_cleanups[0].power_off_mask = 0x8000U;
+    nv_rs_modeset_exit();
+    if (nv_rs_retained_dsc_cleanups[0].active) return 29;
+    {{
+        u32 cs = 0U, cf = 0U, cfr = 0U, cpo = 0U;
+        nv_rs_modeset_take_settled_cleanups(0x38U, &cs, &cf, &cfr, &cpo);
+        if (cs != 0x1000U || cf != 0x2000U || cfr != 0x4000U || cpo != 0x8000U) return 30;
+    }}
 
     /* 3c. Successful exit retry is unchanged and parks ZERO items. */
     mock_exit_retry_succeeds = true;
