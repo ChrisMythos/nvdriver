@@ -23,6 +23,7 @@
 //   38caaf7efa2c9a58849ebf688c042eb43a4e6b1c670155df412e1e82ea580b71  kernel-open/nvidia-uvm/clc6b5.h
 //   9e8dbda2d6741abeb2d2c81bb92cb621445aac7facf8c8113f3cb3d12f1c7660  kernel-open/nvidia-uvm/clc7b5.h
 //   639261815d0176629b8ff689185ed3c51418a97be1bdf7beda888e837cef2784  kernel-open/common/inc/nvtypes.h
+//   86fc238dc93c01fb02f3378227fd6f62949198285660f05a5ed609a85ce6e5a8  kernel-open/common/inc/cpuopsys.h
 //   1b46353081c7fb65584edb0c9af8b54864107096d93b3ab1e9f0b5eac813f850  kernel-open/common/inc/nvmisc.h
 //   dcb4bf6a0eae9883ef36438dac4765a47a90555a01e887c380caf0690c7be08d  kernel-open/common/inc/nvgputypes.h
 //   e8267172a1f7a56420d612c6734b3554b9ff6a3d33fdda21b1371ff4ce4b8675  kernel-open/common/inc/nvstatus.h

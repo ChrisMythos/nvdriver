@@ -58,7 +58,7 @@ TURING_HOST = f"{UVM}/uvm_turing_host.c"
 AMPERE_HOST = f"{UVM}/uvm_ampere_host.c"
 CLASS_HEADERS = [f"{UVM}/{h}" for h in ("cla06fsubch.h", "clc076.h", "clc46f.h", "clc56f.h", "clc5b5.h", "clc6b5.h",
                                          "clc7b5.h")]
-COMMON_HEADERS = [f"{COMMON_INC}/{h}" for h in ("nvtypes.h", "nvmisc.h", "nvgputypes.h", "nvstatus.h",
+COMMON_HEADERS = [f"{COMMON_INC}/{h}" for h in ("nvtypes.h", "cpuopsys.h", "nvmisc.h", "nvgputypes.h", "nvstatus.h",
                                                 "nvstatuscodes.h")]
 
 # The Ada classes (AD10x: RM reports ceClass AMPERE_DMA_COPY_B and hostClass AMPERE_CHANNEL_GPFIFO_A) and the HAL
