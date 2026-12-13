@@ -2116,7 +2116,7 @@ fn main() {{
         blank_win_fn = extract_function(source, "static bool kms_hw_blank_window_sync(")
         drain_fn = extract_function(source, "static bool kms_dp_drain_head_pending_mask(")
         quiesce_one_fn = extract_function(
-            source, "static bool kms_hw_quiesce_one_head(struct nv_rs_kms_device *dev, u32 h,\n\t\t\t\t    u32 caller_head)\n{"
+            source, "static bool kms_hw_quiesce_one_head("
         )
         quiesce_enable_fn = extract_function(
             source, "static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t    u32 head, u32 new_dpy_id)\n{"
@@ -3233,6 +3233,19 @@ static LIST_HEAD(nv_rs_kms_closing_devices);
 static LIST_HEAD(nv_rs_retained_session_list);
 static LIST_HEAD(nv_rs_kms_retiring_sessions);
 static wq_t nv_rs_kms_close_wq = {{ PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER }};
+static void mock_mutex_lock(mutex_t *m) {{
+    if (m == &nv_rs_kms_open_lock) {{
+        if (pthread_mutex_trylock(m) == 0)
+            return;
+        pthread_mutex_lock(&nv_rs_kms_close_wq.m);
+        open_wait_entered = true;
+        pthread_cond_broadcast(&nv_rs_kms_close_wq.c);
+        pthread_mutex_unlock(&nv_rs_kms_close_wq.m);
+    }}
+    pthread_mutex_lock(m);
+}}
+#undef mutex_lock
+#define mutex_lock(m) mock_mutex_lock(m)
 static atomic_uint_fast64_t nv_rs_retire_seq_gen = 0;
 static int virtual_heads = 2;
 
@@ -3606,10 +3619,13 @@ int main(void) {{
         drain_fn = extract_function(source, "static bool kms_dp_drain_head_pending_mask(")
         rollback_fn = extract_function(source, "static void kms_dp_record_rollback_cleanup(")
         quiesce_one_fn = extract_function(
-            source, "static bool kms_hw_quiesce_one_head(struct nv_rs_kms_device *dev, u32 h,\n\t\t\t\t    u32 caller_head)\n{"
+            source, "static bool kms_hw_quiesce_one_head("
         )
         quiesce_enable_fn = extract_function(
             source, "static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t    u32 head, u32 new_dpy_id)\n{"
+        )
+        sor_claimant_fn = extract_function(
+            source, "static bool kms_sor_has_other_live_claimant("
         )
         quiesce_sor_fn = extract_function(
             source, "static bool kms_hw_quiesce_sor_heads(struct nv_rs_kms_device *dev,\n\t\t\t\t     u32 head, u32 sor)\n{"
@@ -3679,7 +3695,8 @@ typedef int32_t s32;
 #define NVDISP_WIN_SET_OFFSET_ISO0 0x011cU
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0120U
 #define NVDISP_WIN_SET_SIZE_OUT 0x0124U
-#define NVDISP_WIN_SET_CONTROL 0x0128U
+#define NVDISP_WIN_SET_CONTROL 0x0308U
+#define NVDISP_WIN_SET_CONTROL_BEGIN_MODE_IMMEDIATE (0x1U << 4)
 #define NVDISP_WIN_UPDATE 0x0200U
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited pr_warn
@@ -3756,18 +3773,45 @@ static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *
     (void)c; (void)pb; (void)put; (void)n; return mock_make_room_ok;
 }}
 static u32 mock_sor_proto = NVDISP_SOR_PROTO_DP_A;
+static bool mock_sor_confirmed = true;
+static u32 mock_assigned_sor = 0xffffffffU;
 static u32 sor_ctrl_writes = 0U;
 static u32 last_sor_ctrl_val = 0U;
+static u32 core_update_pushes = 0U;
+static u32 win_kickoff_calls = 0U;
+static u32 last_win_ctrl_val = 0xffffffffU;
+static u32 last_win_update_val = 0xffffffffU;
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{
-    (void)pb; *put += 8U;
-    if (m >= NVDISP_CORE_SOR_SET_CTRL_BASE && m < NVDISP_CORE_SOR_SET_CTRL_BASE + 4U * 0x20U) {{
-        sor_ctrl_writes++;
-        last_sor_ctrl_val = d;
+    bool is_win = (pb->cpu_va != NULL && *(u32 *)pb->cpu_va == 1U);
+    *put += 8U;
+    if (is_win) {{
+        if (m == NVDISP_WIN_SET_CONTROL)
+            last_win_ctrl_val = d;
+        else if (m == NVDISP_WIN_UPDATE)
+            last_win_update_val = d;
+    }} else {{
+        if (m == NVDISP_CORE_UPDATE)
+            core_update_pushes++;
+        if (m >= NVDISP_CORE_SOR_SET_CTRL_BASE && m < NVDISP_CORE_SOR_SET_CTRL_BASE + 4U * 0x20U) {{
+            sor_ctrl_writes++;
+            last_sor_ctrl_val = d;
+        }}
     }}
 }}
-static void nvdisp_pb_kickoff(void *c, u32 put) {{ (void)c; (void)put; detach_kickoff_calls++; }}
+static void nvdisp_pb_kickoff(void *c, u32 put) {{
+    (void)put;
+    if (c != NULL && *(const u8 *)c == 0x57U)
+        win_kickoff_calls++;
+    else
+        detach_kickoff_calls++;
+}}
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; return mock_idle_ok; }}
-static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb) {{ (void)d; (void)dpy; return fb; }}
+static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb, bool *out_confirmed) {{
+    (void)d; (void)dpy;
+    if (out_confirmed)
+        *out_confirmed = mock_sor_confirmed;
+    return (mock_sor_confirmed && mock_assigned_sor != 0xffffffffU) ? mock_assigned_sor : fb;
+}}
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{
     (void)d; (void)dpy; (void)ct; (void)hz; return mock_sor_proto;
 }}
@@ -3829,6 +3873,7 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 
 {rollback_fn}
 {quiesce_one_fn}
 {quiesce_enable_fn}
+{sor_claimant_fn}
 {quiesce_sor_fn}
 {extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
 {commit_fn}
@@ -4181,22 +4226,94 @@ int main(void) {{
     assert(kms_hw_commit_head(&dev, &c) == 0);
     assert(!dev.heads[0].hw_sor_claimed && !dev.heads[0].hw_detach_pending);
     assert(dev.heads[1].hw_sor == 2U && dev.heads[1].hw_sor_proto == NVDISP_SOR_PROTO_DP_A && dev.heads[1].hw_sor_claimed);
-    /* Direct SOR takeover while head 0 still active on SOR 2 -> clears head 0's hw_sor_claimed,
-     * so detaching head 0 afterwards emits ZERO SOR_SET_CTRL writes! */
-    dev.heads[0].hw_active = true;
-    dev.heads[0].hw_scanout_armed = true;
-    dev.heads[0].hw_sor = 2U;
-    dev.heads[0].hw_sor_proto = 1U;
-    dev.heads[0].hw_sor_claimed = true;
-    dev.heads[1].hw_active = false;
-    dev.heads[1].hw_scanout_armed = false;
-    dev.heads[1].hw_sor_claimed = false;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
-    assert(!dev.heads[0].hw_sor_claimed && dev.heads[1].hw_sor_claimed);
-    u32 sor_writes_before = sor_ctrl_writes;
-    c.head = 0U; c.enable = 0U;
-    assert(kms_hw_commit_head(&dev, &c) == 0);
-    assert(sor_ctrl_writes == sor_writes_before);
+    /* Direct confirmed SOR takeover while head 0 is active uncompressed on SOR 2 ->
+     * quiesces head 0 (clears hw_active, hw_scanout_armed, hw_sor_claimed) so:
+     * (1) head 0 cannot take the Window-only fast-flip path after losing SOR 2, and
+     * (2) detaching head 0 afterwards emits ZERO SOR_SET_CTRL writes! */
+    {{
+        u32 win_tag = 1U;
+        struct nv_rs_kms_memory fb_mem;
+
+        memset(&fb_mem, 0, sizeof(fb_mem));
+        fb_mem.rm_ctxdma_handle = 0xfeed0001U;
+        dev.win_pb[0].cpu_va = &win_tag;
+        dev.win_ready[0] = true;
+        bar0[0x10000U] = 0x57U; /* Mark head 0 win_ctrl for win_kickoff_calls */
+        memset(dev.heads, 0, sizeof(dev.heads));
+        mock_idle_ok = true;
+        mock_link_train_ok = true;
+        mock_sor_confirmed = true;
+        mock_assigned_sor = 0xffffffffU;
+        mock_sor_proto = 1U; /* SINGLE_TMDS_A */
+        c.head = 0U; c.enable = 1U; c.dpy_id = 0x1000U; c.connector_type = NV_RS_KMS_CONN_HDMI;
+        c.sor_index = 2U; c.fb_format = 8U; c.mode.pixel_clock_khz = 148500U;
+        c.primary_mem = &fb_mem; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 7680U;
+        c.tearing = 0U;
+        assert(kms_hw_commit_head(&dev, &c) == 0);
+        assert(dev.heads[0].hw_active && dev.heads[0].hw_sor_claimed && dev.heads[0].hw_sor == 2U);
+        /* Verify C57E+ tearing bit belongs in SET_PRESENT_CONTROL (0x308) bits 6:4,
+         * while UPDATE.RELEASE_ELV (0x200 bit 0) stays 0x1U independent of tearing! */
+        assert(last_win_ctrl_val == 0U && last_win_update_val == 0x1U);
+        c.tearing = 1U;
+        assert(kms_hw_commit_head(&dev, &c) == 0);
+        assert(last_win_ctrl_val == NVDISP_WIN_SET_CONTROL_BEGIN_MODE_IMMEDIATE &&
+               last_win_update_val == 0x1U);
+        c.tearing = 0U;
+
+        /* 12. Fallback SOR collision (unconfirmed RM assignment) MUST reject with -EBUSY
+         * BEFORE detaching a live claimant (DSC or uncompressed) on that SOR! */
+        dev.heads[0].hw_dsc_enabled = true;
+        u32 ko_snap = detach_kickoff_calls;
+        u32 lt_snap = link_train_calls;
+        mock_sor_confirmed = false;
+        c.head = 1U; c.enable = 1U; c.dpy_id = 0x2000U; c.connector_type = NV_RS_KMS_CONN_DP;
+        c.sor_index = 2U; c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U;
+        assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+        assert(detach_kickoff_calls == ko_snap && link_train_calls == lt_snap);
+        assert(dev.heads[0].hw_active && dev.heads[0].hw_sor_claimed &&
+               dev.heads[0].hw_dsc_enabled && !dev.heads[0].hw_detach_pending);
+
+        /* Now test confirmed SOR takeover of an active UNCOMPRESSED head 0 (no pending detach):
+         * head 0 must be quiesced and invalidated (hw_active=false, hw_sor_claimed=false). */
+        dev.heads[0].hw_dsc_enabled = false;
+        mock_sor_confirmed = true;
+        mock_sor_proto = NVDISP_SOR_PROTO_DP_A;
+        assert(kms_hw_commit_head(&dev, &c) == 0);
+        assert(!dev.heads[0].hw_active && !dev.heads[0].hw_scanout_armed &&
+               !dev.heads[0].hw_sor_claimed);
+        assert(dev.heads[1].hw_active && dev.heads[1].hw_sor_claimed && dev.heads[1].hw_sor == 2U);
+
+        /* Head 0's next same-mode flip MUST NOT take the Window-only fast-flip path:
+         * with fallback SOR 2 colliding with live head 1 -> rejected with -EBUSY and 0 win flips! */
+        u32 win_ko_before = win_kickoff_calls;
+        u32 core_upd_before = core_update_pushes;
+        mock_sor_confirmed = false;
+        c.head = 0U; c.enable = 1U; c.dpy_id = 0x1000U; c.connector_type = NV_RS_KMS_CONN_HDMI;
+        c.sor_index = 2U; c.fb_format = 8U; c.mode.pixel_clock_khz = 148500U;
+        c.primary_mem = &fb_mem; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 7680U;
+        assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
+        assert(win_kickoff_calls == win_ko_before && core_update_pushes == core_upd_before);
+        assert(dev.heads[1].hw_active && dev.heads[1].hw_sor_claimed);
+
+        /* Re-enabling head 0 with a confirmed fresh SOR 3 runs a full Core modeset cleanly. */
+        mock_sor_confirmed = true;
+        mock_assigned_sor = 3U;
+        assert(kms_hw_commit_head(&dev, &c) == 0);
+        assert(core_update_pushes > core_upd_before && win_kickoff_calls == win_ko_before + 1U);
+        assert(dev.heads[0].hw_active && dev.heads[0].hw_sor == 3U && dev.heads[0].hw_sor_claimed);
+        assert(dev.heads[1].hw_active && dev.heads[1].hw_sor == 2U && dev.heads[1].hw_sor_claimed);
+
+        /* And detaching an already-superseded head 0 emits ZERO SOR_SET_CTRL writes on SOR 3. */
+        mock_assigned_sor = 0xffffffffU;
+        c.head = 1U; c.enable = 1U; c.dpy_id = 0x4000U; c.sor_index = 3U;
+        c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U;
+        assert(kms_hw_commit_head(&dev, &c) == 0);
+        assert(!dev.heads[0].hw_active && !dev.heads[0].hw_sor_claimed);
+        u32 sor_writes_before = sor_ctrl_writes;
+        c.head = 0U; c.enable = 0U;
+        assert(kms_hw_commit_head(&dev, &c) == 0);
+        assert(sor_ctrl_writes == sor_writes_before);
+    }}
     return 0;
 }}
 """
@@ -4808,6 +4925,13 @@ static u8 mock_bar0[0x60000];
 static u32 mock_win_armed_val = 0U;
 static bool mock_core_idle_ok = true;
 static bool mock_win_idle_ok = true;
+static bool mock_win_kicked = false;
+static u32 mock_win_kicked_put = 0U;
+static bool mock_core_kicked = false;
+static u32 mock_core_kicked_put = 0U;
+static bool mock_c9_null_track = false;
+static bool mock_c9_saw_hi_zero = false;
+static bool mock_c9_saw_lo_zero = false;
 
 static void record_op(enum op_kind k, u32 off, u32 val) {{
     assert(op_n < 512U);
@@ -4831,23 +4955,40 @@ static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *
 }}
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{
     *put += 8U;
-    if (*(u32 *)pb->cpu_va == 1U)
+    if (*(u32 *)pb->cpu_va == 1U) {{
+        if (mock_c9_null_track) {{
+            if (m == NVDISP_WIN_SET_SURF_HI_ISO0 && d == 0U)
+                mock_c9_saw_hi_zero = true;
+            if (m == NVDISP_WIN_SET_SURF_LO_ISO0 && d == 0U)
+                mock_c9_saw_lo_zero = true;
+        }}
         record_op(OP_WIN_PUSH, m, d);
-    else
+    }} else {{
         record_op(OP_CORE_PUSH, m, d);
+    }}
 }}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{
     uintptr_t off = (uintptr_t)((const u8 *)c - mock_bar0);
-    record_op(off >= 0x10000U ? OP_WIN_KICK : OP_CORE_KICK, (u32)off, put);
+    if (off >= 0x10000U) {{
+        mock_win_kicked = true;
+        mock_win_kicked_put = put;
+        if (mock_c9_null_track && mock_c9_saw_hi_zero && mock_c9_saw_lo_zero)
+            mock_win_armed_val = 0U;
+        record_op(OP_WIN_KICK, (u32)off, put);
+    }} else {{
+        mock_core_kicked = true;
+        mock_core_kicked_put = put;
+        record_op(OP_CORE_KICK, (u32)off, put);
+    }}
 }}
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
     uintptr_t off = (uintptr_t)((const u8 *)c - mock_bar0);
     if (off >= 0x10000U) {{
         record_op(OP_WIN_IDLE, (u32)off, put);
-        return mock_win_idle_ok;
+        return mock_win_idle_ok && mock_win_kicked && put != 0U && put == mock_win_kicked_put;
     }}
     record_op(OP_CORE_IDLE, (u32)off, put);
-    return mock_core_idle_ok;
+    return mock_core_idle_ok && mock_core_kicked && put != 0U && put == mock_core_kicked_put;
 }}
 
 {c9_plus_fn}
@@ -4864,12 +5005,14 @@ int main(void) {{
     struct nv_rs_kms_device dev;
     u32 core_tag = 0U, win_tag = 1U;
     u32 i;
-    int win_armed_idx = -1, core_first_idx = -1;
+    int win_upd_idx = -1, win_kick_idx = -1, win_idle_idx = -1, win_armed_idx = -1;
+    int core_first_idx = -1, core_upd_idx = -1, core_kick_idx = -1, core_idle_idx = -1;
     bool saw_win_iso = false, saw_win_ctrl = false, saw_win_upd = false;
     bool saw_cur_disabled = false, saw_sor_clear = false, saw_dpy_clear = false, saw_owner_none = false;
 
     /* Case 1: Turing TU106 (C57D/C57E) active head 0 detach runs Window blank + ARMED==0
-     * strictly BEFORE Core detach, clears cursor (0xcf) + SOR + DISPLAY_ID0, and NEVER writes
+     * strictly BEFORE Core detach, submits OP_CORE_KICK after Core UPDATE with matching
+     * OP_CORE_IDLE PUT, clears cursor (0xcf) + SOR + DISPLAY_ID0, and NEVER writes
      * OWNER_NONE (0x0f) to WIN_SET_CTRL. */
     memset(&dev, 0, sizeof(dev));
     dev.hw_channels_ready = true;
@@ -4885,6 +5028,8 @@ int main(void) {{
     dev.heads[0].hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
     dev.heads[0].hw_sor_claimed = true;
     op_n = 0U;
+    mock_win_kicked = false;
+    mock_core_kicked = false;
     mock_win_armed_val = 0U;
     mock_win_idle_ok = true;
     mock_core_idle_ok = true;
@@ -4895,14 +5040,22 @@ int main(void) {{
             saw_win_iso = true;
         if (ops[i].kind == OP_WIN_PUSH && ops[i].off == NVDISP_WIN_SET_CONTROL && ops[i].val == 0U)
             saw_win_ctrl = true;
-        if (ops[i].kind == OP_WIN_PUSH && ops[i].off == NVDISP_WIN_UPDATE && ops[i].val == 0U)
+        if (ops[i].kind == OP_WIN_PUSH && ops[i].off == NVDISP_WIN_UPDATE && ops[i].val == 0U) {{
             saw_win_upd = true;
+            win_upd_idx = (int)i;
+        }}
+        if (ops[i].kind == OP_WIN_KICK)
+            win_kick_idx = (int)i;
+        if (ops[i].kind == OP_WIN_IDLE)
+            win_idle_idx = (int)i;
         if (ops[i].kind == OP_WIN_ARMED) {{
             assert(ops[i].off == NVDISP_WIN_ARMED_BAR0_BASE + NVDISP_WIN_SET_CTX_DMA_ISO0);
             win_armed_idx = (int)i;
         }}
         if (ops[i].kind == OP_CORE_PUSH) {{
             if (core_first_idx < 0) core_first_idx = (int)i;
+            if (ops[i].off == NVDISP_CORE_UPDATE && ops[i].val == 0U)
+                core_upd_idx = (int)i;
             if (ops[i].off == NVDISP_CORE_WIN_SET_CTRL_BASE && ops[i].val == 0x0fU)
                 saw_owner_none = true;
             if (ops[i].off == NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_CTRL_CURSOR && ops[i].val == 0xcfU)
@@ -4912,9 +5065,20 @@ int main(void) {{
             if (ops[i].off == NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_DISPLAY_ID0 && ops[i].val == 0U)
                 saw_dpy_clear = true;
         }}
+        if (ops[i].kind == OP_CORE_KICK) {{
+            assert(ops[i].val == dev.core_put);
+            core_kick_idx = (int)i;
+        }}
+        if (ops[i].kind == OP_CORE_IDLE) {{
+            assert(ops[i].val == dev.core_put);
+            core_idle_idx = (int)i;
+        }}
     }}
     assert(saw_win_iso && saw_win_ctrl && saw_win_upd);
-    assert(win_armed_idx >= 0 && core_first_idx > win_armed_idx);
+    assert(win_upd_idx >= 0 && win_kick_idx > win_upd_idx &&
+           win_idle_idx > win_kick_idx && win_armed_idx > win_idle_idx);
+    assert(core_first_idx > win_armed_idx && core_upd_idx >= core_first_idx &&
+           core_kick_idx > core_upd_idx && core_idle_idx > core_kick_idx);
     assert(saw_cur_disabled && saw_sor_clear && saw_dpy_clear && !saw_owner_none);
 
     /* Case 2: Shared SOR keeps other active head bit AND surviving head's protocol when detaching head 0. */
@@ -4961,21 +5125,45 @@ int main(void) {{
     for (i = 0; i < op_n; i++)
         assert(ops[i].kind != OP_WIN_PUSH && ops[i].kind != OP_WIN_KICK);
 
-    /* Case 5: Blackwell (C97D/C97E) uses SURF_HI_ISO0/SURF_LO_ISO0 and polls ARMED SURF_LO_ISO0. */
+    /* Case 5: Blackwell (C97D/C97E) starts with an enabled nonzero descriptor, emits BOTH
+     * zero-valued SURF_HI_ISO0 and SURF_LO_ISO0 before Window kickoff, transitions mock ARMED
+     * to 0 only after both submissions, and succeeds after that transition. */
     dev.caps.core_channel_class = 0xc97dU;
     dev.caps.window_channel_class = 0xc97eU;
     dev.heads[0].hw_active = true;
     dev.heads[0].hw_scanout_armed = true;
+    dev.heads[0].hw_win_blanked = false;
     op_n = 0U;
+    mock_win_kicked = false;
+    mock_core_kicked = false;
+    mock_win_armed_val = 0x12340005U; /* Enabled VALID=1 | VIDMEM=0x4 nonzero descriptor */
+    mock_c9_null_track = true;
+    mock_c9_saw_hi_zero = false;
+    mock_c9_saw_lo_zero = false;
     assert(kms_hw_detach_head_core(&dev, 0U));
+    mock_c9_null_track = false;
+    assert(mock_c9_saw_hi_zero && mock_c9_saw_lo_zero && mock_win_armed_val == 0U);
     assert(!dev.heads[0].hw_scanout_armed);
-    saw_win_iso = false;
-    for (i = 0; i < op_n; i++) {{
-        if (ops[i].kind == OP_WIN_ARMED &&
-            ops[i].off == NVDISP_WIN_ARMED_BAR0_BASE + NVDISP_WIN_SET_SURF_LO_ISO0)
-            saw_win_iso = true;
+    {{
+        int hi_idx = -1, lo_idx = -1, c9_win_kick_idx = -1, c9_armed_idx = -1, c9_core_kick_idx = -1;
+
+        for (i = 0; i < op_n; i++) {{
+            if (ops[i].kind == OP_WIN_PUSH && ops[i].off == NVDISP_WIN_SET_SURF_HI_ISO0 && ops[i].val == 0U)
+                hi_idx = (int)i;
+            if (ops[i].kind == OP_WIN_PUSH && ops[i].off == NVDISP_WIN_SET_SURF_LO_ISO0 && ops[i].val == 0U)
+                lo_idx = (int)i;
+            if (ops[i].kind == OP_WIN_KICK)
+                c9_win_kick_idx = (int)i;
+            if (ops[i].kind == OP_WIN_ARMED &&
+                ops[i].off == NVDISP_WIN_ARMED_BAR0_BASE + NVDISP_WIN_SET_SURF_LO_ISO0 &&
+                ops[i].val == 0U)
+                c9_armed_idx = (int)i;
+            if (ops[i].kind == OP_CORE_KICK)
+                c9_core_kick_idx = (int)i;
+        }}
+        assert(hi_idx >= 0 && lo_idx >= 0 && c9_win_kick_idx > hi_idx && c9_win_kick_idx > lo_idx);
+        assert(c9_armed_idx > c9_win_kick_idx && c9_core_kick_idx > c9_armed_idx);
     }}
-    assert(saw_win_iso);
 
     /* Case 6: Failed replacement modeset (hw_active=false, hw_scanout_armed=true) STILL runs
      * Window blank + ARMED==0 and SOR detach before Core detach, then clears hw_scanout_armed. */
@@ -5046,6 +5234,88 @@ int main(void) {{
 """
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "turing_c57x_detach_probe"
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                input=harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+
+    def test_assign_sor_gsp_confirmed_vs_fallback(self):
+        source = MODESET_SOURCE.read_text()
+        assign_fn = extract_function(source, "static u32 kms_assign_sor_gsp(")
+        harness = f"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+
+#define NV_KMS_H_DISP_COMMON 0x00080003U
+#define NV0073_CMD_DFP_ASSIGN_SOR 0x00731152U
+
+struct nv_rs_kms_device {{ u32 h_client; }};
+
+static u32 mock_rm_st = 0U;
+static u32 mock_sor_idx = 0U;
+static u32 mock_sor_dpy_mask = 0U;
+static u32 mock_sor_type = 0U;
+
+static u32 kms_rm_control(u32 h_client, u32 h_obj, u32 cmd, void *params, u32 len) {{
+    u8 *p = (u8 *)params;
+    (void)h_client; (void)h_obj;
+    assert(cmd == NV0073_CMD_DFP_ASSIGN_SOR && len == 80U);
+    if (mock_rm_st != 0U)
+        return mock_rm_st;
+    if (mock_sor_idx < 4U) {{
+        memcpy(p + 0x28 + mock_sor_idx * 8U, &mock_sor_dpy_mask, sizeof(u32));
+        memcpy(p + 0x2c + mock_sor_idx * 8U, &mock_sor_type, sizeof(u32));
+    }}
+    return 0U;
+}}
+
+{assign_fn}
+
+int main(void) {{
+    struct nv_rs_kms_device dev = {{ .h_client = 0xc1d00001U }};
+    bool confirmed = true;
+    u32 sor;
+
+    /* 1. RM failure -> returns fallback with confirmed=false. */
+    mock_rm_st = 0x56U;
+    sor = kms_assign_sor_gsp(&dev, 0x2000U, 2U, &confirmed);
+    assert(sor == 2U && !confirmed);
+
+    /* 2. RM returns 0 but sorAssignList has no match -> fallback with confirmed=false. */
+    mock_rm_st = 0U;
+    mock_sor_idx = 1U;
+    mock_sor_dpy_mask = 0x1000U;
+    mock_sor_type = 1U;
+    confirmed = true;
+    sor = kms_assign_sor_gsp(&dev, 0x2000U, 2U, &confirmed);
+    assert(sor == 2U && !confirmed);
+
+    /* 3. RM returns matching primary SOR 3 -> returns 3 with confirmed=true. */
+    mock_sor_idx = 3U;
+    mock_sor_dpy_mask = 0x2000U;
+    mock_sor_type = 1U;
+    confirmed = false;
+    sor = kms_assign_sor_gsp(&dev, 0x2000U, 2U, &confirmed);
+    assert(sor == 3U && confirmed);
+
+    /* 4. Missing h_client -> returns fallback with confirmed=false. */
+    dev.h_client = 0U;
+    confirmed = true;
+    sor = kms_assign_sor_gsp(&dev, 0x2000U, 1U, &confirmed);
+    assert(sor == 1U && !confirmed);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "assign_sor_probe"
             subprocess.run(
                 ["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                 input=harness,

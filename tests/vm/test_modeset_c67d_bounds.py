@@ -182,6 +182,10 @@ static u32 mock_armed_read_count = 0U;
 static bool mock_armed_stuck = false;
 static u32 core_push_count = 0U;
 static bool saw_win_kick = false;
+static u32 win_kicked_put = 0U;
+static bool saw_win_idle_ok = false;
+static bool saw_core_kick = false;
+static u32 core_kicked_put = 0U;
 static bool saw_owner_none_write = false;
 static bool saw_core_before_armed_zero = false;
 static bool saw_sor_write = false;
@@ -190,6 +194,8 @@ static u32 last_sor_val = 0xffffffffU;
 static u32 readl(const void *p) {{
     uintptr_t off = (uintptr_t)p - (uintptr_t)mock_bar0_dummy;
     if (off == NVDISP_WIN_ARMED_BAR0_BASE + NVDISP_WIN_SET_CTX_DMA_ISO0) {{
+        if (!saw_win_idle_ok)
+            return 0xc0ffee01U;
         mock_armed_read_count++;
         if (mock_armed_stuck)
             return 0x12345678U;
@@ -207,7 +213,7 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
     *put += 8U;
     if (pb->cpu_va == (void *)0x1000) {{
         core_push_count++;
-        if (mock_armed_read_count <= mock_armed_reads_before_zero)
+        if (!saw_win_idle_ok || mock_armed_read_count <= mock_armed_reads_before_zero)
             saw_core_before_armed_zero = true;
         if (m == NVDISP_CORE_WIN_SET_CTRL_BASE)
             saw_owner_none_write = true;
@@ -218,11 +224,27 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
     }}
 }}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{
-    (void)put;
-    if ((uintptr_t)c - (uintptr_t)mock_bar0_dummy == 0x10000U)
+    uintptr_t off = (uintptr_t)c - (uintptr_t)mock_bar0_dummy;
+    if (off == 0x10000U) {{
         saw_win_kick = true;
+        win_kicked_put = put;
+    }} else if (off == 0U) {{
+        saw_core_kick = true;
+        core_kicked_put = put;
+    }}
 }}
-static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; return true; }}
+static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
+    uintptr_t off = (uintptr_t)c - (uintptr_t)mock_bar0_dummy;
+    if (off == 0x10000U) {{
+        if (!saw_win_kick || put == 0U || put != win_kicked_put)
+            return false;
+        saw_win_idle_ok = true;
+        return true;
+    }}
+    if (off == 0U)
+        return saw_core_kick && put != 0U && put == core_kicked_put;
+    return false;
+}}
 
 {c9_plus_fn}
 {poll_fn}
@@ -246,8 +268,8 @@ int main(void) {{
     dev.win_pb[0].cpu_va = (void *)0x2000;
     dev.win_ready[0] = true;
 
-    /* 1. Non-zero ARMED ISO0 transitions to 0 on 4th poll -> Window blanks before Core,
-     * no OWNER_NONE (WIN_SET_CTRL) emitted, SOR cleared cleanly. */
+    /* 1. Non-zero ARMED ISO0 transitions to 0 on 4th poll after Window kickoff + idle ->
+     * Window blanks before Core, no OWNER_NONE (WIN_SET_CTRL) emitted, SOR cleared cleanly. */
     dev.heads[0].hw_active = true;
     dev.heads[0].hw_scanout_armed = true;
     dev.heads[0].hw_sor = 1U;
@@ -256,26 +278,40 @@ int main(void) {{
     mock_armed_reads_before_zero = 3U;
     mock_armed_read_count = 0U;
     mock_armed_stuck = false;
+    saw_win_kick = false;
+    win_kicked_put = 0U;
+    saw_win_idle_ok = false;
+    saw_core_kick = false;
+    core_kicked_put = 0U;
     assert(kms_hw_detach_head_core(&dev, 0U));
-    assert(saw_win_kick);
+    assert(saw_win_kick && saw_win_idle_ok && win_kicked_put == dev.win_put[0]);
+    assert(saw_core_kick && core_kicked_put == dev.core_put);
     assert(mock_armed_read_count == 4U);
     assert(!saw_core_before_armed_zero);
     assert(!saw_owner_none_write);
     assert(saw_sor_write && last_sor_val == 0U);
     assert(!dev.heads[0].hw_sor_claimed && !dev.heads[0].hw_scanout_armed);
 
-    /* 2. Stuck non-zero ARMED ISO0 fails Window blank and aborts before ANY Core push. */
+    /* 2. Stuck non-zero ARMED ISO0 fails a real Window blank attempt and aborts before ANY Core push. */
+    dev.win_put[0] = 0U;
+    dev.core_put = 0U;
     dev.heads[0].hw_active = true;
     dev.heads[0].hw_scanout_armed = true;
     dev.heads[0].hw_win_blanked = false;
     dev.heads[0].hw_sor = 1U;
     dev.heads[0].hw_sor_claimed = true;
     core_push_count = 0U;
+    saw_win_kick = false;
+    win_kicked_put = 0U;
+    saw_win_idle_ok = false;
+    saw_core_kick = false;
+    core_kicked_put = 0U;
     mock_armed_read_count = 0U;
     mock_armed_stuck = true;
     assert(!kms_hw_detach_head_core(&dev, 0U));
+    assert(saw_win_kick && saw_win_idle_ok && win_kicked_put == dev.win_put[0]);
     assert(!dev.heads[0].hw_win_blanked);
-    assert(core_push_count == 0U);
+    assert(core_push_count == 0U && !saw_core_kick);
     assert(mock_armed_read_count >= 200U);
     return 0;
 }}

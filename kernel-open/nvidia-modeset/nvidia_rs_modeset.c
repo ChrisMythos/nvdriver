@@ -550,6 +550,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0298U
 #define NVDISP_WIN_SET_SIZE_OUT        0x02a4U
 #define NVDISP_WIN_SET_CONTROL         0x0308U
+#define NVDISP_WIN_SET_CONTROL_BEGIN_MODE_IMMEDIATE (0x1U << 4)
 #define NVDISP_WIN_SET_SURF_HI_ISO0    0x0658U
 #define NVDISP_WIN_SET_SURF_LO_ISO0    0x0670U
 
@@ -3838,12 +3839,16 @@ static u32 kms_sor_protocol_for_conn(u32 conn_type)
 /* Issues NV0073_CTRL_CMD_DFP_ASSIGN_SOR (0x00731152, 80 bytes, REA nvAssignSOREvo &
  * RefreshSORAssignments) so GSP-RM assigns the SOR crossbar for `dpy_id`, and returns
  * the assigned primary SOR index from `sorAssignList[4]` at +0x28 (stride 8:
- * `{ u32 displayMask, u32 sorType }`, sorType 1=primary / 2=secondary), or `fallback`. */
-static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 fallback)
+ * `{ u32 displayMask, u32 sorType }`, sorType 1=primary / 2=secondary), or `fallback`.
+ * Sets `*out_confirmed` to true only when RM confirmed the assignment. */
+static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 fallback,
+			      bool *out_confirmed)
 {
 	u8 params[80];
 	u32 st, sor;
 
+	if (out_confirmed)
+		*out_confirmed = false;
 	if (!dev || !dev->h_client || dpy_id == 0)
 		return fallback;
 	memset(params, 0, sizeof(params));
@@ -3858,8 +3863,11 @@ static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 fall
 
 		memcpy(&dpy_mask, params + 0x28 + sor * 8U, sizeof(dpy_mask));
 		memcpy(&sor_type, params + 0x2c + sor * 8U, sizeof(sor_type));
-		if ((dpy_mask & dpy_id) == dpy_id && (sor_type == 1U || sor_type == 2U))
+		if ((dpy_mask & dpy_id) == dpy_id && (sor_type == 1U || sor_type == 2U)) {
+			if (out_confirmed)
+				*out_confirmed = true;
 			return sor;
+		}
 	}
 	return fallback;
 }
@@ -5099,12 +5107,13 @@ static void kms_hw_push_window_iso0(struct nv_rs_kms_device *dev, u32 head,
 	}
 }
 
-/* Shared Window CONTROL + UPDATE + doorbell kickoff emitter used by flip and NULL-blank paths. */
+/* Shared Window SET_PRESENT_CONTROL + UPDATE + doorbell kickoff emitter used by flip and NULL-blank paths. */
 static void kms_hw_kick_window_update(struct nv_rs_kms_device *dev, u32 head,
-				      void __iomem *win_ctrl, u32 update_word)
+				      void __iomem *win_ctrl, u32 present_ctrl,
+				      u32 update_word)
 {
 	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-			NVDISP_WIN_SET_CONTROL, 0U);
+			NVDISP_WIN_SET_CONTROL, present_ctrl);
 	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 			NVDISP_WIN_UPDATE, update_word);
 	nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
@@ -5127,7 +5136,7 @@ static bool kms_hw_blank_window_sync(struct nv_rs_kms_device *dev, u32 head,
 		return false;
 	}
 	kms_hw_push_window_iso0(dev, head, 0U, 0U);
-	kms_hw_kick_window_update(dev, head, win_ctrl, 0U);
+	kms_hw_kick_window_update(dev, head, win_ctrl, 0U, 0U);
 	idle_ok = nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]);
 	if (!idle_ok) {
 		pr_warn_ratelimited("nvidia_rs_modeset: head %u win blank idle timeout (win_get=0x%x win_put=0x%x)\n",
@@ -5304,13 +5313,17 @@ static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *dev,
 }
 
 /* Quiesces a single head `h` if needed before `caller_head` mutates SOR/DP link
- * controls or sink DSC/FEC state. Returns true once safe to proceed. */
+ * controls or sink DSC/FEC state. When `force_active` is true (confirmed SOR
+ * takeover), any active or SOR-claiming outgoing head is quiesced and invalidated
+ * so it cannot take the Window-only fast-flip path after losing its SOR route.
+ * Returns true once safe to proceed. */
 static bool kms_hw_quiesce_one_head(struct nv_rs_kms_device *dev, u32 h,
-				    u32 caller_head)
+				    u32 caller_head, bool force_active)
 {
 	struct nv_rs_kms_head_state *oh = &dev->heads[h];
 
-	if (!kms_head_needs_quiesce(oh))
+	if (!kms_head_needs_quiesce(oh) &&
+	    !(force_active && (oh->hw_active || oh->hw_sor_claimed)))
 		return true;
 	if (!kms_hw_detach_head_core(dev, h)) {
 		oh->hw_detach_pending = true;
@@ -5350,7 +5363,7 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 
 		if (h != head && oh->hw_dpy_id != new_dpy_id)
 			continue;
-		if (!kms_hw_quiesce_one_head(dev, h, head))
+		if (!kms_hw_quiesce_one_head(dev, h, head, false))
 			return false;
 		/* Preserve oh->hw_disable_cleanup_pending and oh->hw_dpy_id on h != head
 		 * until the enabling head completes link cleanup or takes Core ownership. */
@@ -5358,8 +5371,26 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 	return true;
 }
 
-/* Quiesces any other head with a pending/unconfirmed detach still claiming `sor`
- * before `head` reprograms link training or SOR_SET_CTRL[sor]. */
+/* Returns true if any other head still actively claims `sor`. Used to prevent an
+ * unconfirmed fallback SOR index from detaching a live display on another head. */
+static bool kms_sor_has_other_live_claimant(const struct nv_rs_kms_device *dev,
+					    u32 head, u32 sor)
+{
+	u32 h;
+
+	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
+		const struct nv_rs_kms_head_state *oh = &dev->heads[h];
+
+		if (h == head || !oh->hw_sor_claimed || oh->hw_sor != sor)
+			continue;
+		if (oh->hw_active || oh->hw_scanout_armed || oh->hw_detach_pending)
+			return true;
+	}
+	return false;
+}
+
+/* Quiesces and invalidates any other head still claiming `sor` on a confirmed SOR
+ * handoff before `head` reprograms link training or SOR_SET_CTRL[sor]. */
 static bool kms_hw_quiesce_sor_heads(struct nv_rs_kms_device *dev,
 				     u32 head, u32 sor)
 {
@@ -5370,7 +5401,7 @@ static bool kms_hw_quiesce_sor_heads(struct nv_rs_kms_device *dev,
 
 		if (h == head || !oh->hw_sor_claimed || oh->hw_sor != sor)
 			continue;
-		if (!kms_hw_quiesce_one_head(dev, h, head))
+		if (!kms_hw_quiesce_one_head(dev, h, head, true))
 			return false;
 	}
 	return true;
@@ -5865,6 +5896,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		u32 max_sors = dev->caps.max_sors ? dev->caps.max_sors : 4U;
 		u32 fallback_sor = (commit->sor_index < max_sors) ? commit->sor_index : (head % max_sors);
 		u32 sor;
+		bool sor_confirmed = false;
 		u32 sor_proto;
 		bool link_ok = true;
 		/* NVC57D/NVC67D/NVC77D/NVC97D/NVCA7D_HEAD_SET_CONTROL_OUTPUT_RESOURCE:
@@ -5920,9 +5952,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_disable_cleanup_pending = false;
 		}
 		(void)kms_dp_drain_head_pending_mask(dev, hs, commit->dpy_id);
-		sor = kms_assign_sor_gsp(dev, commit->dpy_id, fallback_sor);
-		if (sor >= max_sors)
+		sor = kms_assign_sor_gsp(dev, commit->dpy_id, fallback_sor, &sor_confirmed);
+		if (sor >= max_sors) {
 			sor = fallback_sor;
+			sor_confirmed = false;
+		}
+		if (!sor_confirmed && kms_sor_has_other_live_claimant(dev, head, sor))
+			return -EBUSY;
 		if (!kms_hw_quiesce_sor_heads(dev, head, sor))
 			return -EBUSY;
 		sor_proto = kms_query_or_protocol_gsp(dev, commit->dpy_id,
@@ -6181,11 +6217,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				NVDISP_WIN_SET_CROPPED_SIZE_IN, wh);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_SIZE_OUT, wh);
-		/* UPDATE is the trigger for this window, not the tearing selector.  Tearing is
-		 * SET_PRESENT_CONTROL.BEGIN_MODE (0x308), which this driver does not program yet; a 0
-		 * here -- what commit->tearing would produce for a synchronous flip -- asks for no
-		 * update at all, and nouveau always writes 1 | interlock (wndwc37e.c). */
-		kms_hw_kick_window_update(dev, head, win_ctrl, 0x1U);
+		/* Encode tearing in SET_PRESENT_CONTROL (0x308) bits 6:4
+		 * (BEGIN_MODE_IMMEDIATE = 0x1 << 4, 580.178.04 clc57e.h:265-269);
+		 * UPDATE.RELEASE_ELV (0x200 bit 0) stays independent of tearing. */
+		kms_hw_kick_window_update(dev, head, win_ctrl,
+					  commit->tearing ?
+					  NVDISP_WIN_SET_CONTROL_BEGIN_MODE_IMMEDIATE : 0U,
+					  0x1U);
 		hs->hw_scanout_armed = true;
 		hs->hw_win_blanked = false;
 	}
