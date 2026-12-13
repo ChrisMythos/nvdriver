@@ -148,6 +148,25 @@ pub const fn split_64k_pte(pte_64k: u64, page: usize, v3: bool) -> u64 {
     pte_64k | ((page as u64 & 0xf) << shift)
 }
 
+/// Exact stock `unmapped_pte` for a 64 KiB big-page table entry used as the Phase-1 barrier when
+/// splitting a valid 64 KiB PTE to 4 KiB PTEs (`580.178.04 uvm_va_block.c:7191-7268`,
+/// `620.73.04 uvm_va_block.c:6991-7070`):
+/// - MMU V3 (Hopper/Blackwell, including GB20x): `VALID=0 | PCF=NO_VALID_4KB_PAGE(3)` = `0x18`
+///   (`580.178.04 uvm_hopper_mmu.c:239-251`, `620.73.04 uvm_hopper_mmu.c:244-254`).
+/// - MMU V2 (Pascal–Ada): `VALID=0 | VOL=0 | PRIVILEGE=1` = `0x20`
+///   (`580.178.04 uvm_pascal_mmu.c:229-242`, `620.73.04 uvm_turing_mmu.c:228-239`).
+///
+/// Causes the GMMU to stop at the unmapped 64 KiB entry without walking the 4 KiB table until
+/// the intermediate TLB invalidate completes and the big entry is cleared to `0` (`INVALID`).
+#[inline]
+pub const fn unmapped_pte_64k(v3: bool) -> u64 {
+    if v3 {
+        super::mmu_v3::unmapped_pte(super::mmu_v3::PAGE_64K)
+    } else {
+        PTE_PRIVILEGE_TRUE
+    }
+}
+
 /// Returns true when `dmas[start..start + 16]` form a single 64 KiB-aligned contiguous run
 /// (`16` x 4 KiB pages), checking `dmas[start + 15]` before scanning interior entries for O(1) rejection.
 #[inline]
@@ -762,6 +781,14 @@ mod tests {
         }
         // Sub-4K 256B offset bits [11:8] -> PDE_BIG bits [7:4] (53:4 field).
         assert_eq!(make_dual_pde_big(0x8_0000_0300, false) & 0xf0, 0x30);
+        // Video-memory dual-PDE big half encodes APERTURE_BIG_VIDEO_MEMORY (1 << 1) and ADDRESS_BIG_VID.
+        assert_eq!(
+            make_dual_pde_big(0x0_7fff_f300, true),
+            ((0x0_7fff_f300u64 >> 8) << 4) | PDE_APERTURE_VIDEO_MEMORY | PDE_VOL_TRUE
+        );
+        // Stock unmapped_pte(64K): V2 = PRIVILEGE_TRUE (0x20), V3 = NO_VALID_4KB_PAGE << 3 (0x18).
+        assert_eq!(unmapped_pte_64k(false), 0x20);
+        assert_eq!(unmapped_pte_64k(true), 0x18);
 
         // `is_64k_contiguous_sysmem`: 16-page contiguous 64K-aligned run + O(1) tail/alignment/short checks.
         let mut dmas = [0u64; 32];
