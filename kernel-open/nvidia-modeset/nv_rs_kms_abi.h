@@ -150,6 +150,17 @@ struct nv_rs_modeset_dma_buf {
 	bool  retained;
 };
 
+/* Core-owned parking record for an allocator-backed VRAM token whose RM
+ * teardown did not confirm before nvidia_rs_modeset.ko unloads.
+ * Pre-allocated before acquiring a VRAM token so parking at module exit
+ * requires zero allocation and cannot fail even under OOM. */
+struct nv_rs_modeset_parked_vram {
+	u32 gpu_id;
+	u32 h_client;
+	u64 token;
+	struct list_head link;
+};
+
 #define NV_RS_MODESET_MAX_PARKED_VRR 32U
 
 /* VRR/power-off display cleanup entry parked in nvidia_rs.ko across

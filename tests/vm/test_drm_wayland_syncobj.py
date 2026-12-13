@@ -1932,11 +1932,12 @@ static inline void list_del_init(struct list_head *e) {
 }
 
 struct nv_rs_modeset_dma_buf { void *cpu_va; u64 dma_addr; u64 size; void *os_handle; };
+struct nv_rs_modeset_parked_vram { u32 gpu_id; u32 h_client; u64 token; struct list_head link; };
 struct nv_rs_kms_memory {
     u64 size; u8 is_vidmem; u64 vram_offset; u64 vram_token; u64 bar1_phys; u64 bar1_cookie;
     void *kmap_addr; u32 rm_mem_handle; u32 rm_ctxdma_handle;
 };
-struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; };
+struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; struct nv_rs_modeset_parked_vram *vram_park; };
 /* #1272 dynamic BAR1 hooks referenced by the extracted code. */
 static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { (void)m; }
 static void nv_rs_modeset_bar1_unmap(u32 g, u64 c) { (void)g; (void)c; }
@@ -1945,6 +1946,7 @@ struct nv_rs_kms_retained_luts {
     struct list_head link; u32 gpu_id; u32 h_client;
     struct nv_rs_modeset_dma_buf bufs[NV_RS_KMS_MAX_HEADS];
     u64 vram_tokens[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_modeset_parked_vram *vram_parks[NV_RS_KMS_MAX_HEADS];
     struct list_head retained_vram_list;
 };
 struct nv_rs_kms_gpu_caps { u32 core_channel_class; u32 window_channel_class; u64 bar1_phys; };
@@ -1953,6 +1955,7 @@ struct nv_rs_kms_head_state {
     struct nv_rs_kms_memory *lut_mem;
     void *lut_bar1_va;
     u64 lut_vram_token;
+    struct nv_rs_modeset_parked_vram *lut_vram_park;
     bool lut_rm_retained;
     u8 *lut_shadow;
     u32 lut_ctxdma;
@@ -1985,19 +1988,24 @@ static void memcpy_toio(void *dst, const void *src, size_t n) { memcpy(dst, src,
 static u32 readl(const void *p) { (void)p; mock_bar1_reads++; return 0; }
 static void *ioremap_wc(u64 phys, size_t sz) { (void)phys; (void)sz; return mock_ioremap_ok ? mock_vram_bar1 : NULL; }
 static void iounmap(void *p) { (void)p; }
-static struct nv_rs_kms_memory *kms_alloc_memory_internal(struct nv_rs_kms_device *d, u64 sz, u8 bl, u8 cmp, u32 fl, bool static_bar1_only, u64 *out_retained) {
+static struct nv_rs_kms_memory *kms_alloc_memory_internal(struct nv_rs_kms_device *d, u64 sz, u8 bl, u8 cmp, u32 fl, bool static_bar1_only, u64 *out_retained, struct nv_rs_modeset_parked_vram **out_park) {
     (void)bl; (void)cmp; (void)fl;
     /* LUT ioremaps have no BAR1 revoker: never accept a dynamic BAR1 window. */
     assert(static_bar1_only);
     if (out_retained) *out_retained = 0ULL;
+    if (out_park) *out_park = NULL;
     if (!mock_vidmem_ok) {
         if (out_retained) *out_retained = mock_failed_alloc_retained_tok;
+        if (out_park && mock_failed_alloc_retained_tok != 0ULL)
+            *out_park = calloc(1, sizeof(**out_park));
         return NULL;
     }
     struct nv_rs_kms_mem_entry *e = calloc(1, sizeof(*e));
     INIT_LIST_HEAD(&e->link);
     e->mem.size = sz; e->mem.is_vidmem = 1; e->mem.vram_offset = 0x400000ULL; e->mem.bar1_phys = 0xf0000000ULL;
     e->mem.vram_token = mock_vram_token_val;
+    if (mock_vram_token_val != 0ULL)
+        e->vram_park = calloc(1, sizeof(*e->vram_park));
     e->mem.rm_mem_handle = 0x00090042U;
     e->mem.rm_ctxdma_handle = 0x000a0042U;
     list_add_tail(&e->link, &d->mem_list);
@@ -2064,7 +2072,9 @@ int main(void) {
     mock_vram_free_calls = 0; mock_dma_alloc_calls = 0;
     kms_init_head_luts(&dev);
     assert(!dev.heads[0].lut_ready && mock_vram_free_calls == 0 && dev.heads[0].lut_vram_token == 0x7777ULL);
+    assert(dev.heads[0].lut_vram_park != NULL);
     assert(dev.lut_retention != NULL);
+    free(dev.heads[0].lut_vram_park);
     free(dev.lut_retention);
     mock_ioremap_ok = true; mock_vram_token_val = 0ULL; mock_rm_free_rc = 0U;
 
@@ -2079,6 +2089,8 @@ int main(void) {
     mock_vidmem_ok = false; mock_failed_alloc_retained_tok = 0x8888ULL; mock_dma_alloc_calls = 0;
     kms_init_head_luts(&dev);
     assert(!dev.heads[0].lut_ready && mock_dma_alloc_calls == 0 && dev.heads[0].lut_vram_token == 0x8888ULL);
+    assert(dev.heads[0].lut_vram_park != NULL);
+    free(dev.heads[0].lut_vram_park); dev.heads[0].lut_vram_park = NULL;
     mock_failed_alloc_retained_tok = 0ULL;
 
     /* 3. Blackwell (C97D/C97E) fallback when VRAM alloc fails uses sysmem + preallocated lut_retention! */
@@ -2129,6 +2141,7 @@ int main(void) {
                 extract_function(source, "static bool kms_vrr_record_pending_power_off("),
                 extract_function(source, "static void kms_vrr_cancel_pending_power_off("),
                 extract_function(source, "static bool kms_vrr_drain_slot("),
+                extract_function(source, "static bool kms_vrr_has_retained_dpy_locked("),
                 extract_function(source, "static int kms_vrr_drain_dpy_vrr_only("),
                 extract_function(source, "static bool kms_vrr_drain_head_power_off_cleanups("),
                 extract_function(source, "static void kms_vrr_retry_head_power_off_only("),
@@ -2181,6 +2194,21 @@ static int nv_rs_kms_lock = 0;
 
 #define NV_RS_KMS_MAX_HEADS 4
 #define NV_RS_KMS_MAX_CONNECTORS 16
+#define NV_RS_KMS_MAX_RETAINED_VRR 32U
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+struct list_head { struct list_head *next, *prev; };
+#define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
+static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
+static inline void list_add_tail(struct list_head *n, struct list_head *h) {
+    n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n;
+}
+static inline void list_del_init(struct list_head *e) {
+    e->prev->next = e->next; e->next->prev = e->prev; INIT_LIST_HEAD(e);
+}
+#define list_for_each_entry(pos, head, member) \
+    for (pos = container_of((head)->next, __typeof__(*pos), member); \
+         &pos->member != (head); \
+         pos = container_of(pos->member.next, __typeof__(*pos), member))
 #define NV_RS_KMS_LUT_MAX_ENTRIES 1024U
 #define NV_RS_KMS_HEAD_FEAT_COLOR_MGMT (1U << 0)
 #define NV_RS_KMS_HEAD_FEAT_VRR        (1U << 1)
@@ -2342,6 +2370,19 @@ struct nv_rs_kms_vrr_cleanup {
     u32 sor_proto;
     struct nv_rs_kms_mode_timings mode;
 };
+struct nv_rs_kms_retained_vrr_cleanup {
+    bool active;
+    u32 gpu_id;
+    struct nv_rs_kms_vrr_cleanup entry;
+};
+struct nv_rs_kms_retained_session {
+    struct list_head link;
+    u32 gpu_id;
+    u32 unquiesced_vrr_count;
+    struct nv_rs_kms_vrr_cleanup unquiesced_vrr[NV_RS_KMS_MAX_CONNECTORS];
+};
+static struct nv_rs_kms_retained_vrr_cleanup nv_rs_retained_vrr_cleanups[NV_RS_KMS_MAX_RETAINED_VRR];
+static LIST_HEAD(nv_rs_retained_session_list);
 struct nv_rs_kms_device {
     u32 gpu_id;
     u32 h_client;
@@ -3263,6 +3304,44 @@ int main(void) {
     c.dpy_id = 0x200U;
     assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x200U);
     mock_core_parked_dpy = 0U;
+    c.enable = 0;
+    assert(kms_commit_head(&dev, &c) == 0 && !dev.heads[0].hw_active);
+
+    /* PR #1233 r2 Finding 1 regression: while a display has a pending VRR or power-off record
+     * in local retention (nv_rs_retained_vrr_cleanups[]) or overflow retained sessions,
+     * a non-VRR fixed-rate commit to that display MUST fail with -EIO while unrelated displays succeed! */
+    memset(nv_rs_retained_vrr_cleanups, 0, sizeof(nv_rs_retained_vrr_cleanups));
+    nv_rs_retained_vrr_cleanups[0].active = true;
+    nv_rs_retained_vrr_cleanups[0].gpu_id = 0x10U;
+    nv_rs_retained_vrr_cleanups[0].entry.dpy_id = 0x100U;
+    nv_rs_retained_vrr_cleanups[0].entry.vrr_pending = true;
+    c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+    assert(kms_commit_head(&dev, &c) == -EIO && !dev.heads[0].hw_active);
+    /* Power-off-only local retention record also blocks reuse of dpy 0x100U. */
+    nv_rs_retained_vrr_cleanups[0].entry.vrr_pending = false;
+    nv_rs_retained_vrr_cleanups[0].entry.power_off_pending = true;
+    assert(kms_commit_head(&dev, &c) == -EIO && !dev.heads[0].hw_active);
+    /* Unrelated display 0x200U still succeeds! */
+    c.dpy_id = 0x200U;
+    assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x200U);
+    c.enable = 0;
+    assert(kms_commit_head(&dev, &c) == 0 && !dev.heads[0].hw_active);
+    memset(nv_rs_retained_vrr_cleanups, 0, sizeof(nv_rs_retained_vrr_cleanups));
+
+    /* Overflow retained session entry on nv_rs_retained_session_list also blocks reuse with -EIO! */
+    struct nv_rs_kms_retained_session ovf_sess;
+    memset(&ovf_sess, 0, sizeof(ovf_sess));
+    INIT_LIST_HEAD(&ovf_sess.link);
+    ovf_sess.gpu_id = 0x10U;
+    ovf_sess.unquiesced_vrr_count = 1U;
+    ovf_sess.unquiesced_vrr[0].dpy_id = 0x100U;
+    ovf_sess.unquiesced_vrr[0].vrr_pending = true;
+    list_add_tail(&ovf_sess.link, &nv_rs_retained_session_list);
+    c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.vrr_enabled = 0;
+    assert(kms_commit_head(&dev, &c) == -EIO && !dev.heads[0].hw_active);
+    c.dpy_id = 0x200U;
+    assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x200U);
+    list_del_init(&ovf_sess.link);
 
     free(dev.heads[0].lut_shadow);
     return 0;
@@ -3293,6 +3372,7 @@ int main(void) {
                 extract_function(source, "static bool kms_vrr_adopt_slot_locked("),
                 extract_function(source, "static void kms_vrr_adopt_retained_cleanups_locked("),
                 extract_function(source, "static void kms_release_lut_vidmem_entry("),
+                extract_function(source, "static bool kms_park_vram_slot("),
                 extract_function(source, "static void kms_retire_retained_luts("),
                 extract_function(source, "static int kms_open_device("),
                 extract_function(source, "static void kms_close_device("),
@@ -3380,12 +3460,13 @@ static inline void list_splice_tail(struct list_head *list, struct list_head *he
          pos = n, n = container_of(n->member.next, __typeof__(*n), member))
 
 struct nv_rs_modeset_dma_buf { void *cpu_va; u64 dma_addr; u64 size; void *os_handle; };
+struct nv_rs_modeset_parked_vram { u32 gpu_id; u32 h_client; u64 token; struct list_head link; };
 struct nv_rs_kms_memory {
     u8 is_vidmem; u64 vram_token; void *kmap_addr;
     u64 bar1_phys; u64 bar1_cookie;
     u32 rm_mem_handle; u32 rm_ctxdma_handle;
 };
-struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; };
+struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; struct nv_rs_modeset_parked_vram *vram_park; };
 /* #1272 dynamic BAR1 hooks referenced by the extracted code. */
 static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { (void)m; }
 static void nv_rs_modeset_bar1_unmap(u32 g, u64 c) { (void)g; (void)c; }
@@ -3428,6 +3509,7 @@ struct nv_rs_kms_head_state {
     struct nv_rs_kms_memory *lut_mem;
     void *lut_bar1_va;
     u64 lut_vram_token;
+    struct nv_rs_modeset_parked_vram *lut_vram_park;
     bool lut_rm_retained;
     u8 *lut_shadow;
     u32 lut_ctxdma;
@@ -3464,6 +3546,7 @@ struct nv_rs_kms_retained_luts {
     u32 h_client;
     struct nv_rs_modeset_dma_buf bufs[NV_RS_KMS_MAX_HEADS];
     u64 vram_tokens[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_modeset_parked_vram *vram_parks[NV_RS_KMS_MAX_HEADS];
     struct list_head retained_vram_list;
 };
 struct nv_rs_kms_device {
@@ -3520,6 +3603,8 @@ static inline void kms_map_disp_bar0(struct nv_rs_kms_device *d) { (void)d; }
 static inline void nv_rs_modeset_dma_reclaim(u32 g) { (void)g; }
 static inline void nv_rs_modeset_dma_release_client(u32 g, u32 c) { (void)g; (void)c; }
 static inline void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *b, u32 g, u32 c) { (void)g;(void)c; memset(b, 0, sizeof(*b)); }
+static inline void nv_rs_modeset_vram_park_rec(struct nv_rs_modeset_parked_vram *r, u32 g, u32 c, u64 t) { (void)g;(void)c;(void)t; free(r); }
+static inline bool nv_rs_modeset_root_park(u32 g, u32 c) { (void)g;(void)c; return true; }
 static inline bool nv_rs_modeset_vrr_has_unquiesced(u32 g) { (void)g; return false; }
 static inline void kms_vrr_reclaim_parked_locked(struct nv_rs_kms_device *d, u32 g) { (void)d; (void)g; }
 static bool kms_has_closing_device(u32 gpu_id) {
@@ -4045,7 +4130,7 @@ typedef int64_t atomic64_t;
 #define NV_KMS_H_WIN_CH_BASE 0x80030U
 #define NV_KMS_H_FB_MEM_BASE 0x80080U
 #define NV_KMS_H_FB_CTX_BASE 0x80090U
-#define kzalloc(sz, fl) calloc(1, (sz))
+#define kzalloc(sz, fl) mock_kzalloc((sz), (fl))
 #define kvcalloc(n, sz, fl) calloc((n), (sz))
 #define kfree free
 #define mutex_lock(m) ((void)(m))
@@ -4060,6 +4145,15 @@ static inline bool list_empty(const struct list_head *h) { return h->next == h; 
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
     n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n;
 }
+static bool mock_fail_park_kzalloc = false;
+static int mock_vram_alloc_calls = 0;
+struct nv_rs_modeset_parked_vram { u32 gpu_id; u32 h_client; u64 token; struct list_head link; };
+static void *mock_kzalloc(size_t sz, int fl) {
+    (void)fl;
+    if (mock_fail_park_kzalloc && sz == sizeof(struct nv_rs_modeset_parked_vram))
+        return NULL;
+    return calloc(1, sz);
+}
 struct page { int dummy; };
 struct nv_rs_modeset_vram_alloc { u64 vram_offset, size, token, bar1_phys; u32 pte_kind; };
 struct nv_rs_kms_memory {
@@ -4069,7 +4163,7 @@ struct nv_rs_kms_memory {
     bool bar1_revoked, bar1_zap_done;
     struct page **pages;
 };
-struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; };
+struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; struct nv_rs_modeset_parked_vram *vram_park; };
 struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind, window_channel_class; };
 struct nv_rs_kms_device {
     u32 gpu_id, h_client;
@@ -4106,6 +4200,7 @@ static void kms_rm_free(u32 hc, u32 hp, u32 ho) { (void)hc;(void)hp;(void)ho; }
 static u32 kms_rm_free_status(u32 hc, u32 hp, u32 ho) { (void)hc;(void)hp;(void)ho; return mock_rm_free_status; }
 static int nv_rs_modeset_vram_alloc(u32 g, u64 sz, u64 al, u32 fl, struct nv_rs_modeset_vram_alloc *va) {
     (void)g;(void)al;(void)fl;
+    mock_vram_alloc_calls++;
     va->vram_offset = 0x200000ULL; va->size = sz; va->token = mock_next_token++; va->bar1_phys = 0xe0200000ULL; va->pte_kind = 0U;
     return 0;
 }
@@ -4144,7 +4239,17 @@ int main(void) {
     assert(!list_empty(&dev.retained_vram_list));
     struct nv_rs_kms_mem_entry *rec = container_of(dev.retained_vram_list.next, struct nv_rs_kms_mem_entry, link);
     assert(rec->mem.vram_token == 0x5556ULL);
+    assert(rec->vram_park != NULL);
+    free(rec->vram_park);
     free(rec);
+
+    /* 3. Under OOM before nv_rs_modeset_vram_alloc (cannot reserve parking record),
+     * nv_rs_modeset_vram_alloc MUST NOT be called so no unparkable VRAM token is created. */
+    int alloc_before = mock_vram_alloc_calls;
+    mock_fail_park_kzalloc = true;
+    assert(kms_alloc_memory(&dev, 65536ULL, 0, 0, 0) == NULL);
+    assert(mock_vram_alloc_calls == alloc_before);
+    mock_fail_park_kzalloc = false;
     return 0;
 }
 """
@@ -4171,8 +4276,7 @@ int main(void) {
 
         core_funcs = "\n\n".join(
             [
-                extract_function(core_src, "static void nv_rs_retained_vram_free_node("),
-                extract_function(core_src, "bool nv_rs_modeset_vram_park("),
+                extract_function(core_src, "void nv_rs_modeset_vram_park_rec("),
                 extract_function(core_src, "bool nv_rs_modeset_root_park("),
                 extract_function(core_src, "static void nv_rs_modeset_root_clear_client("),
                 extract_function(core_src, "bool nv_rs_modeset_vrr_park("),
@@ -4198,11 +4302,14 @@ int main(void) {
                 extract_function(modeset_src, "static struct nv_rs_kms_vrr_cleanup *\nkms_vrr_find_pending_cleanup("),
                 extract_function(modeset_src, "static struct nv_rs_kms_vrr_cleanup *\nkms_vrr_alloc_cleanup_slot("),
                 extract_function(modeset_src, "static bool kms_vrr_drain_slot("),
+                extract_function(modeset_src, "static bool kms_vrr_has_retained_dpy_locked("),
+                extract_function(modeset_src, "static int kms_vrr_drain_dpy_vrr_only("),
                 extract_function(modeset_src, "static void kms_vrr_drain_all_pending_cleanups("),
                 extract_function(modeset_src, "static bool kms_vrr_retain_slot_locked("),
                 extract_function(modeset_src, "static bool kms_vrr_adopt_slot_locked("),
                 extract_function(modeset_src, "static void kms_vrr_adopt_retained_cleanups_locked("),
                 extract_function(modeset_src, "static void kms_vrr_reclaim_parked_locked("),
+                extract_function(modeset_src, "static bool kms_park_vram_slot("),
                 extract_function(modeset_src, "static void kms_retire_retained_luts("),
                 extract_function(modeset_src, "static bool kms_vrr_park_slot("),
                 extract_function(modeset_src, "static void kms_vrr_release_or_park_temp_root("),
@@ -4215,6 +4322,7 @@ int main(void) {
         harness = r"""
 #define _GNU_SOURCE
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -4232,7 +4340,6 @@ typedef uint64_t u64;
 #define NV_RS_KMS_MAX_RETAINED_VRR 32U
 #define NV_RS_MODESET_MAX_PARKED_VRR 32U
 #define NV_RS_MODESET_MAX_PARKED_ROOTS 32U
-#define NV_RS_MODESET_VRAM_POOL_SIZE 64U
 #define NV_KMS_H_DEVICE 0x00080001U
 #define NV_KMS_H_SUBDEVICE 0x00080002U
 #define NV_KMS_H_DISP_COMMON 0x00080003U
@@ -4291,11 +4398,10 @@ struct nv_rs_modeset_dma_handle {
     u32 gpu_id;
     struct nv_rs_retained_dma *park;
 };
-struct nv_rs_retained_vram {
+struct nv_rs_modeset_parked_vram {
     u32 gpu_id;
     u32 h_client;
     u64 token;
-    bool from_pool;
     struct list_head link;
 };
 struct nv_rs_parked_root {
@@ -4322,6 +4428,7 @@ struct nv_rs_kms_memory { u64 vram_token; };
 struct nv_rs_kms_mem_entry {
     struct list_head link;
     struct nv_rs_kms_memory mem;
+    struct nv_rs_modeset_parked_vram *vram_park;
 };
 struct nv_rs_kms_retained_luts {
     struct list_head link;
@@ -4329,6 +4436,7 @@ struct nv_rs_kms_retained_luts {
     u32 h_client;
     struct nv_rs_modeset_dma_buf bufs[NV_RS_KMS_MAX_HEADS];
     u64 vram_tokens[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_modeset_parked_vram *vram_parks[NV_RS_KMS_MAX_HEADS];
     struct list_head retained_vram_list;
 };
 struct nv_rs_kms_retained_session {
@@ -4347,8 +4455,9 @@ struct nv_rs_kms_head_state {
     u32 hw_dpy_id;
 };
 struct nv_rs_kms_device {
-    u32 gpu_id, h_client, num_heads;
-    bool rm_disp_ready;
+    u32 gpu_id, h_client, num_heads, core_put;
+    bool rm_disp_ready, hw_channels_ready;
+    void *disp_bar0;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_vrr_cleanup vrr_pending_cleanups[NV_RS_KMS_MAX_CONNECTORS];
 };
@@ -4356,10 +4465,17 @@ struct nv_rs_kms_device {
 static int nv_rs_parked_vrr_lock = 0;
 static int nv_rs_retained_dma_lock = 0;
 static int nv_rs_kms_lock = 0;
+static bool mock_oom = false;
+static u32 mock_kzalloc_calls = 0U;
 static inline void mutex_lock(int *m) { (void)m; }
 static inline void mutex_unlock(int *m) { (void)m; }
-static inline void *kzalloc(size_t s, int f) { (void)f; return calloc(1, s); }
+static inline void *kzalloc(size_t s, int f) {
+    (void)f;
+    mock_kzalloc_calls++;
+    return mock_oom ? NULL : calloc(1, s);
+}
 static inline void kfree(void *p) { free(p); }
+static inline bool nvdisp_pb_wait_idle(void *c, u32 put) { (void)c; (void)put; return true; }
 static inline void usleep_range(unsigned long a, unsigned long b) { (void)a; (void)b; }
 static inline void pr_info(const char *fmt, ...) { (void)fmt; }
 static inline void pr_warn(const char *fmt, ...) { (void)fmt; }
@@ -4368,8 +4484,6 @@ static inline void pr_warn_ratelimited(const char *fmt, ...) { (void)fmt; }
 
 static LIST_HEAD(nv_rs_retained_dma_list);
 static LIST_HEAD(nv_rs_retained_vram_list);
-static struct nv_rs_retained_vram nv_rs_retained_vram_pool[NV_RS_MODESET_VRAM_POOL_SIZE];
-static bool nv_rs_retained_vram_pool_used[NV_RS_MODESET_VRAM_POOL_SIZE];
 static struct nv_rs_modeset_parked_vrr nv_rs_parked_vrr[NV_RS_MODESET_MAX_PARKED_VRR];
 static bool nv_rs_parked_vrr_active[NV_RS_MODESET_MAX_PARKED_VRR];
 static struct nv_rs_parked_root nv_rs_parked_roots[NV_RS_MODESET_MAX_PARKED_ROOTS];
@@ -4394,7 +4508,7 @@ static int mock_close_gpu_calls = 0;
 static int mock_dma_free_calls = 0;
 static int mock_retained_slots_held = 0;
 static int mock_vram_free_calls = 0;
-static u64 mock_vram_freed_tokens[16];
+static u64 mock_vram_freed_tokens[128];
 static u32 next_temp_client = 0xc1d10001U;
 
 static struct nv_rs_modeset_dma_buf make_mock_dma_buf(u32 gpu_id) {
@@ -4422,7 +4536,7 @@ static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {
 }
 static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) {
     (void)gpu_id;
-    if (mock_vram_free_calls < 16)
+    if (mock_vram_free_calls < 128)
         mock_vram_freed_tokens[mock_vram_free_calls] = token;
     mock_vram_free_calls++;
 }
@@ -4506,12 +4620,17 @@ static u32 count_parked_dma(u32 gpu_id) {
     return n;
 }
 static u32 count_parked_vram(u32 gpu_id) {
-    struct nv_rs_retained_vram *rv;
+    struct nv_rs_modeset_parked_vram *rv;
     u32 n = 0U;
     list_for_each_entry(rv, &nv_rs_retained_vram_list, link) {
         if (rv->gpu_id == gpu_id) n++;
     }
     return n;
+}
+static struct nv_rs_modeset_parked_vram *make_mock_vram_park(void) {
+    struct nv_rs_modeset_parked_vram *p = calloc(1, sizeof(*p));
+    assert(p != NULL);
+    return p;
 }
 
 int main(void) {
@@ -4593,6 +4712,22 @@ int main(void) {
     assert(nv_rs_modeset_vrr_take_one_ready(0x20U, &tmp_out) && tmp_out.dpy_id == 0x2ffU);
     memset(nv_rs_retained_vrr_cleanups, 0, sizeof(nv_rs_retained_vrr_cleanups));
 
+    /* PR #1233 r2 Finding 1 end-to-end: when dev->vrr_pending_cleanups[] (16 slots) is full
+     * and local retention has room, kms_vrr_reclaim_parked_locked() moves display 0x2feU from
+     * core into local retention; kms_vrr_drain_dpy_vrr_only() MUST still return -EIO for 0x2feU
+     * while unrelated display 0x2fdU returns 0! */
+    struct nv_rs_modeset_parked_vrr local_extra = {
+        .gpu_id = 0x20U, .h_client = 0U, .dpy_id = 0x2feU, .vrr_pending = 1U
+    };
+    assert(nv_rs_modeset_vrr_park(&local_extra));
+    kms_vrr_reclaim_parked_locked(&reloaded, 0x20U);
+    assert(count_core_parked(0x20U) == 0U);
+    assert(nv_rs_retained_vrr_cleanups[0].active &&
+           nv_rs_retained_vrr_cleanups[0].entry.dpy_id == 0x2feU);
+    assert(kms_vrr_drain_dpy_vrr_only(&reloaded, 0x2feU) == -EIO);
+    assert(kms_vrr_drain_dpy_vrr_only(&reloaded, 0x2fdU) == 0);
+    memset(nv_rs_retained_vrr_cleanups, 0, sizeof(nv_rs_retained_vrr_cleanups));
+
     /* 3. Unquiesced retained session (h_client != 0) at exit: parked in nvidia_rs.ko
      *    WITH h_client gating preserved! Reload blocks while RM free refuses, then
      *    unblocks and adopts once RM free succeeds (or GPU stop is confirmed). */
@@ -4617,7 +4752,7 @@ int main(void) {
      * confirms FREE (0x0), BOTH the DMA buffer (with its retention slot!), parked VRAM
      * token, AND the VRR record settle via the SAME confirmed-free path and are included
      * in the reclaim count! Also 0x23 (INVALID_CLIENT) must NOT settle unconfirmed entries! */
-    assert(nv_rs_modeset_vram_park(0x30U, 0xc1d00077U, 0xdeadbeef01ULL));
+    nv_rs_modeset_vram_park_rec(make_mock_vram_park(), 0x30U, 0xc1d00077U, 0xdeadbeef01ULL);
     assert(count_parked_vram(0x30U) == 1U);
     mock_rm_free_op_seq_len = 2U; mock_rm_free_op_seq_idx = 0U;
     mock_rm_free_op_seq[0] = 0x65U; mock_rm_free_op_seq[1] = 0x23U;
@@ -4693,9 +4828,11 @@ int main(void) {
     rl1->gpu_id = 0x60U; rl1->h_client = 0xc1d00060U;
     rl1->bufs[0] = make_mock_dma_buf(0x60U);
     rl1->vram_tokens[1] = 0x6001ULL;
+    rl1->vram_parks[1] = make_mock_vram_park();
     struct nv_rs_kms_mem_entry *ve = calloc(1, sizeof(*ve));
     INIT_LIST_HEAD(&ve->link);
     ve->mem.vram_token = 0x6002ULL;
+    ve->vram_park = make_mock_vram_park();
     list_add_tail(&ve->link, &rl1->retained_vram_list);
     list_add_tail(&rl1->link, &nv_rs_retained_lut_list);
 
@@ -4729,9 +4866,42 @@ int main(void) {
     assert(mock_vram_free_calls == vram_free_before + 2);
     assert(count_parked_dma(0x60U) == 0U && count_parked_vram(0x60U) == 0U && count_parked_roots(0x60U) == 0U);
 
+    /* PR #1233 r2 Finding 2 regression: unload parking of retained VRAM tokens requires ZERO
+     * allocations and has NO pool cap! Queue 80 tokens (head LUT + retained_vram_list) and
+     * force OOM (kzalloc returns NULL) during kms_park_retained_luts_at_exit(); ALL 80 tokens
+     * MUST park in core with 0 allocations and ALL 80 MUST free on confirmed root reclaim! */
+    struct nv_rs_kms_retained_luts *rl_oom = calloc(1, sizeof(*rl_oom));
+    INIT_LIST_HEAD(&rl_oom->link);
+    INIT_LIST_HEAD(&rl_oom->retained_vram_list);
+    rl_oom->gpu_id = 0x68U; rl_oom->h_client = 0xc1d00068U;
+    for (u32 k = 0; k < NV_RS_KMS_MAX_HEADS; k++) {
+        rl_oom->vram_tokens[k] = 0x6800ULL + k + 1ULL;
+        rl_oom->vram_parks[k] = make_mock_vram_park();
+    }
+    for (u32 k = 0; k < 76U; k++) {
+        struct nv_rs_kms_mem_entry *e = calloc(1, sizeof(*e));
+        INIT_LIST_HEAD(&e->link);
+        e->mem.vram_token = 0x6900ULL + k + 1ULL;
+        e->vram_park = make_mock_vram_park();
+        list_add_tail(&e->link, &rl_oom->retained_vram_list);
+    }
+    list_add_tail(&rl_oom->link, &nv_rs_retained_lut_list);
+    u32 kzalloc_before = mock_kzalloc_calls;
+    mock_oom = true;
+    kms_park_retained_luts_at_exit();
+    mock_oom = false;
+    assert(mock_kzalloc_calls == kzalloc_before); /* ZERO allocations during unload parking! */
+    assert(list_empty(&nv_rs_retained_lut_list));
+    assert(count_parked_vram(0x68U) == 80U);
+    mock_rm_free_op_status = 0U;
+    vram_free_before = mock_vram_free_calls;
+    assert(nv_rs_modeset_dma_reclaim(0x68U) == 80U);
+    assert(mock_vram_free_calls == vram_free_before + 80);
+    assert(count_parked_vram(0x68U) == 0U);
+
     /* Core unload drain: quiesced GPU releases parked VRAM token; unquiesced GPU keeps it! */
-    assert(nv_rs_modeset_vram_park(0x70U, 0xc1d00070U, 0x7001ULL));
-    assert(nv_rs_modeset_vram_park(0x71U, 0xc1d00071U, 0x7101ULL));
+    nv_rs_modeset_vram_park_rec(make_mock_vram_park(), 0x70U, 0xc1d00070U, 0x7001ULL);
+    nv_rs_modeset_vram_park_rec(make_mock_vram_park(), 0x71U, 0xc1d00071U, 0x7101ULL);
     mock_quiesced_gpu = 0x70U;
     vram_free_before = mock_vram_free_calls;
     nv_rs_modeset_dma_drain();

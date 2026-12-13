@@ -2430,8 +2430,9 @@ static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
          pos = n, n = container_of(n->member.next, __typeof__(*n), member))
 
 #define NV_RS_KMS_MAX_CONNECTORS 16U
+struct nv_rs_modeset_parked_vram {{ u32 gpu_id; u32 h_client; u64 token; struct list_head link; }};
 struct nv_rs_kms_memory {{ u64 vram_token; }};
-struct nv_rs_kms_mem_entry {{ struct list_head link; struct nv_rs_kms_memory mem; }};
+struct nv_rs_kms_mem_entry {{ struct list_head link; struct nv_rs_kms_memory mem; struct nv_rs_modeset_parked_vram *vram_park; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_mode_timings {{ u32 pixel_clock_khz; }};
 struct nv_rs_kms_vrr_cleanup {{
@@ -2448,6 +2449,7 @@ struct nv_rs_kms_retained_luts {{
     u32 h_client;
     struct nv_rs_modeset_dma_buf bufs[NV_RS_KMS_MAX_HEADS];
     u64 vram_tokens[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_modeset_parked_vram *vram_parks[NV_RS_KMS_MAX_HEADS];
     struct list_head retained_vram_list;
 }};
 struct nv_rs_kms_retained_session {{
@@ -2493,6 +2495,7 @@ struct nv_rs_kms_head_state {{
     void *lut_bar1_va;
     struct nv_rs_modeset_dma_buf lut_buf;
     u64 lut_vram_token;
+    struct nv_rs_modeset_parked_vram *lut_vram_park;
     bool lut_rm_retained;
     void *lut_shadow;
 }};
@@ -2564,6 +2567,12 @@ static inline void nv_rs_irq_stats_dump(void) {{}}
 static inline u32 nv_rs_modeset_gsp_detach_pushbuf(u32 g, u32 c, u32 cl, u32 i) {{ (void)g;(void)c;(void)cl;(void)i; return 0U; }}
 static inline void nv_rs_modeset_dma_release_client(u32 g, u32 c) {{ (void)g; (void)c; }}
 static inline void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *b, u32 g, u32 c) {{ (void)g; (void)c; memset(b, 0, sizeof(*b)); }}
+static inline void nv_rs_modeset_vram_park_rec(struct nv_rs_modeset_parked_vram *r, u32 g, u32 c, u64 t) {{ (void)g; (void)c; (void)t; free(r); }}
+static inline bool nv_rs_modeset_root_park(u32 g, u32 c) {{ (void)g; (void)c; return true; }}
+static inline bool kms_park_vram_slot(struct nv_rs_modeset_parked_vram **p, u32 g, u32 c, u64 *t) {{
+    if (*t != 0ULL) {{ nv_rs_modeset_vram_park_rec(*p, g, c, *t); *p = NULL; *t = 0ULL; return true; }}
+    free(*p); *p = NULL; return false;
+}}
 static LIST_HEAD(nv_rs_kms_devices);
 static LIST_HEAD(nv_rs_kms_closing_devices);
 static LIST_HEAD(nv_rs_retained_session_list);
@@ -3213,8 +3222,9 @@ static bool mock_teardown_return = true;
 }} while (0)
 
 #define NV_RS_KMS_MAX_CONNECTORS 16U
+struct nv_rs_modeset_parked_vram {{ u32 gpu_id; u32 h_client; u64 token; struct list_head link; }};
 struct nv_rs_kms_memory {{ u64 vram_token; }};
-struct nv_rs_kms_mem_entry {{ struct list_head link; struct nv_rs_kms_memory mem; }};
+struct nv_rs_kms_mem_entry {{ struct list_head link; struct nv_rs_kms_memory mem; struct nv_rs_modeset_parked_vram *vram_park; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_mode_timings {{ u32 pixel_clock_khz; }};
 struct nv_rs_kms_vrr_cleanup {{
@@ -3254,6 +3264,7 @@ struct nv_rs_kms_retained_luts {{
     u32 h_client;
     struct nv_rs_modeset_dma_buf bufs[NV_RS_KMS_MAX_HEADS];
     u64 vram_tokens[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_modeset_parked_vram *vram_parks[NV_RS_KMS_MAX_HEADS];
     struct list_head retained_vram_list;
 }};
 struct nv_rs_kms_head_state {{
@@ -3277,6 +3288,7 @@ struct nv_rs_kms_head_state {{
     void *lut_bar1_va;
     struct nv_rs_modeset_dma_buf lut_buf;
     u64 lut_vram_token;
+    struct nv_rs_modeset_parked_vram *lut_vram_park;
     bool lut_rm_retained;
     void *lut_shadow;
 }};
@@ -3339,6 +3351,12 @@ static inline bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 g) {{ (void)g; retur
 static inline void nv_rs_modeset_dma_reclaim(u32 g) {{ (void)g; }}
 static inline void nv_rs_modeset_dma_release_client(u32 g, u32 c) {{ (void)g; (void)c; }}
 static inline void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *b, u32 g, u32 c) {{ (void)g; (void)c; memset(b, 0, sizeof(*b)); }}
+static inline void nv_rs_modeset_vram_park_rec(struct nv_rs_modeset_parked_vram *r, u32 g, u32 c, u64 t) {{ (void)g; (void)c; (void)t; free(r); }}
+static inline bool nv_rs_modeset_root_park(u32 g, u32 c) {{ (void)g; (void)c; return true; }}
+static inline bool kms_park_vram_slot(struct nv_rs_modeset_parked_vram **p, u32 g, u32 c, u64 *t) {{
+    if (*t != 0ULL) {{ nv_rs_modeset_vram_park_rec(*p, g, c, *t); *p = NULL; *t = 0ULL; return true; }}
+    free(*p); *p = NULL; return false;
+}}
 static inline bool nv_rs_modeset_vrr_has_unquiesced(u32 g) {{ (void)g; return false; }}
 static inline void kms_vrr_reclaim_parked_locked(struct nv_rs_kms_device *d, u32 g) {{ (void)d; (void)g; }}
 static inline void kms_vrr_reclaim_parked_for_gpu(u32 g) {{ (void)g; }}
