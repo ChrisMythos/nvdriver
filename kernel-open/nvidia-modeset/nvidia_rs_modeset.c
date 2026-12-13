@@ -94,6 +94,9 @@ extern u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
  * released with their retention slots instead of waiting for a second free that handle cannot
  * answer. */
 extern void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
+extern bool nv_rs_modeset_has_unquiesced_parked(u32 gpu_id);
+extern void nv_rs_modeset_take_settled_cleanups(u32 gpu_id, u32 *sink_mask, u32 *fec_mask,
+						u32 *fec_ready_mask, u32 *power_off_mask);
 /* True while the core module still records that the last teardown of this GPU confirmed the
  * firmware stopped and has not yet settled its parked buffers with that verdict. */
 extern bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id);
@@ -896,6 +899,7 @@ struct nv_rs_kms_retained_session {
 	struct nv_rs_modeset_dma_buf core_pb;
 	struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
 	struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
+	struct nv_rs_modeset_retained_mem *exit_park;
 };
 
 struct nv_rs_kms_device {
@@ -955,6 +959,7 @@ struct nv_rs_kms_device {
 	u64 dsc_teardown_gen;            /* bumped under nv_rs_kms_lock on cleanup/reuse */
 	struct mutex conn_probe_lock;    /* serializes RM GET_CONNECT_STATE sample + publish */
 	struct nv_rs_kms_retained_session *session_retention;
+	struct nv_rs_modeset_retained_mem *exit_park;
 	int hotplug_irq_slot;
 	struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 	struct list_head mem_list;
@@ -2023,6 +2028,7 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 	 * for it is free too: a second free of the same handle would only come back
 	 * invalid and leave those buffers parked. */
 	nv_rs_modeset_dma_release_client(s->gpu_id, s->h_client);
+	kfree(s->exit_park);
 	kfree(s);
 }
 
@@ -2213,6 +2219,7 @@ static bool kms_has_unquiesced_retained_session_locked(u32 gpu_id)
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *dev)
 {
 	u32 i;
+	u32 s_mask = 0U, f_mask = 0U, fr_mask = 0U, po_mask = 0U;
 
 	if (!dev)
 		return;
@@ -2222,15 +2229,29 @@ static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *dev)
 
 		if (!r->active || r->gpu_id != dev->gpu_id)
 			continue;
-		dev->dsc_teardown_sink_mask |= r->sink_mask;
-		dev->dsc_teardown_fec_mask |= r->fec_mask;
-		dev->dsc_teardown_fec_ready_mask |= r->fec_ready_mask;
-		dev->dsc_pending_power_off_mask |= r->power_off_mask;
-		if (r->power_off_mask != 0U)
-			dev->heads[0].hw_pending_cleanup_dpy_mask |= r->power_off_mask;
-		if ((r->sink_mask | r->fec_mask | r->fec_ready_mask | r->power_off_mask) != 0U)
-			dev->dsc_teardown_gen++;
+		s_mask |= r->sink_mask;
+		f_mask |= r->fec_mask;
+		fr_mask |= r->fec_ready_mask;
+		po_mask |= r->power_off_mask;
 		memset(r, 0, sizeof(*r));
+	}
+	if (dev->gpu_id != 0U) {
+		u32 cs = 0U, cf = 0U, cfr = 0U, cpo = 0U;
+
+		nv_rs_modeset_take_settled_cleanups(dev->gpu_id, &cs, &cf, &cfr, &cpo);
+		s_mask |= cs;
+		f_mask |= cf;
+		fr_mask |= cfr;
+		po_mask |= cpo;
+	}
+	if ((s_mask | f_mask | fr_mask | po_mask) != 0U) {
+		dev->dsc_teardown_sink_mask |= s_mask;
+		dev->dsc_teardown_fec_mask |= f_mask;
+		dev->dsc_teardown_fec_ready_mask |= fr_mask;
+		dev->dsc_pending_power_off_mask |= po_mask;
+		if (po_mask != 0U)
+			dev->heads[0].hw_pending_cleanup_dpy_mask |= po_mask;
+		dev->dsc_teardown_gen++;
 	}
 }
 
@@ -2331,7 +2352,10 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		return -ENOMEM;
 	}
 	dev->session_retention = kzalloc(sizeof(*dev->session_retention), GFP_KERNEL);
-	if (!dev->session_retention) {
+	dev->exit_park = kzalloc(sizeof(*dev->exit_park), GFP_KERNEL);
+	if (!dev->session_retention || !dev->exit_park) {
+		kfree(dev->session_retention);
+		kfree(dev->exit_park);
 		kfree(dev);
 		mutex_unlock(&nv_rs_kms_open_lock);
 		return -ENOMEM;
@@ -2388,6 +2412,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 						dev->disp_fe = NULL;
 					}
 					kfree(dev->session_retention);
+					kfree(dev->exit_park);
 					kfree(dev);
 					mutex_unlock(&nv_rs_kms_open_lock);
 					return -ENODEV;
@@ -2401,6 +2426,23 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				 * so the numeric handle the parked entry names cannot belong
 				 * to a live client of ours. */
 				nv_rs_modeset_dma_reclaim(gpu_id);
+				if (nv_rs_modeset_has_unquiesced_parked(gpu_id)) {
+					nv_rs_modeset_close_gpu(gpu_id, NULL);
+					dev->rm_open = false;
+					if (dev->disp_bar0) {
+						iounmap(dev->disp_bar0);
+						dev->disp_bar0 = NULL;
+					}
+					if (dev->disp_fe) {
+						iounmap(dev->disp_fe);
+						dev->disp_fe = NULL;
+					}
+					kfree(dev->session_retention);
+					kfree(dev->exit_park);
+					kfree(dev);
+					mutex_unlock(&nv_rs_kms_open_lock);
+					return -EBUSY;
+				}
 				kms_init_rm_display_session(dev);
 			}
 		} else {
@@ -2944,6 +2986,8 @@ static void kms_retire_retained_devices(u32 gpu_id, bool filter_gpu)
 			}
 			kfree(target->session_retention);
 			target->session_retention = NULL;
+			kfree(target->exit_park);
+			target->exit_park = NULL;
 			mutex_unlock(&target->teardown_lock);
 			if (target->rm_open) {
 				nv_rs_modeset_close_gpu(target->gpu_id, NULL);
@@ -3364,6 +3408,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		kms_dma_release(&dev->notify_pb, dev->gpu_id, h_client, true);
 		kfree(dev->session_retention);
 		dev->session_retention = NULL;
+		kfree(dev->exit_park);
+		dev->exit_park = NULL;
 		mutex_unlock(&dev->teardown_lock);
 		if (dev->rm_open) {
 			nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
@@ -3467,6 +3513,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					dev->dsc_teardown_fec_ready_mask & unquiesced_mask;
 				ret->unquiesced_power_off_mask =
 					dev->dsc_pending_power_off_mask & unquiesced_mask;
+				ret->exit_park = dev->exit_park;
+				dev->exit_park = NULL;
 				ret->core_pb = dev->core_pb;
 				memset(&dev->core_pb, 0, sizeof(dev->core_pb));
 				for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
@@ -3490,6 +3538,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	}
 	kfree(dev->session_retention);
 	dev->session_retention = NULL;
+	kfree(dev->exit_park);
+	dev->exit_park = NULL;
 	mutex_unlock(&dev->teardown_lock);
 	if (dev->rm_open) {
 		nv_rs_modeset_close_gpu(dev->gpu_id, NULL);
@@ -12841,6 +12891,12 @@ static void kms_park_retained_device(struct nv_rs_kms_device *dev)
 		}
 	}
 
+	bool masks_parked = false;
+	bool has_unquiesced_masks =
+		(dev->unquiesced_dpy_mask | dev->dsc_teardown_sink_mask |
+		 dev->dsc_teardown_fec_mask | dev->dsc_teardown_fec_ready_mask |
+		 dev->dsc_pending_power_off_mask) != 0U;
+
 	list_splice_init(&dev->mem_list, &entries);
 	list_splice_tail_init(&dev->deferred_free_list, &entries);
 	list_for_each_entry_safe(entry, tmp, &entries, link) {
@@ -12890,6 +12946,18 @@ static void kms_park_retained_device(struct nv_rs_kms_device *dev)
 					entry->mem.page_count = 0;
 					entry->mem.sysmem_pin_token = 0;
 				}
+				if (has_unquiesced_masks && !masks_parked) {
+					park->unquiesced_dpy_mask = dev->unquiesced_dpy_mask;
+					park->dsc_teardown_sink_mask =
+						dev->dsc_teardown_sink_mask;
+					park->dsc_teardown_fec_mask =
+						dev->dsc_teardown_fec_mask;
+					park->dsc_teardown_fec_ready_mask =
+						dev->dsc_teardown_fec_ready_mask;
+					park->dsc_pending_power_off_mask =
+						dev->dsc_pending_power_off_mask;
+					masks_parked = true;
+				}
 				nv_rs_modeset_mem_park(park);
 				parked_any = true;
 			} else {
@@ -12900,19 +12968,29 @@ static void kms_park_retained_device(struct nv_rs_kms_device *dev)
 		kms_free_mem_entry_shell(entry);
 	}
 
-	if (!parked_any && h_client != 0U) {
-		struct nv_rs_modeset_retained_mem *park = kzalloc(sizeof(*park), GFP_KERNEL);
+	if ((!parked_any && h_client != 0U) || (has_unquiesced_masks && !masks_parked)) {
+		struct nv_rs_modeset_retained_mem *park = dev->exit_park;
 
+		dev->exit_park = NULL;
+		if (!park)
+			park = kzalloc(sizeof(*park), GFP_KERNEL);
 		if (park) {
 			INIT_LIST_HEAD(&park->link);
 			park->gpu_id = gpu_id;
 			park->h_client = h_client;
+			park->unquiesced_dpy_mask = dev->unquiesced_dpy_mask;
+			park->dsc_teardown_sink_mask = dev->dsc_teardown_sink_mask;
+			park->dsc_teardown_fec_mask = dev->dsc_teardown_fec_mask;
+			park->dsc_teardown_fec_ready_mask = dev->dsc_teardown_fec_ready_mask;
+			park->dsc_pending_power_off_mask = dev->dsc_pending_power_off_mask;
 			nv_rs_modeset_mem_park(park);
 		}
 	}
 
 	kfree(dev->session_retention);
 	dev->session_retention = NULL;
+	kfree(dev->exit_park);
+	dev->exit_park = NULL;
 	if (dev->rm_open) {
 		nv_rs_modeset_close_gpu(gpu_id, NULL);
 		dev->rm_open = false;
@@ -12963,6 +13041,27 @@ static void __exit nv_rs_modeset_exit(void)
 				nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id,
 						       s->h_client);
 		}
+		if ((s->unquiesced_sink_mask | s->unquiesced_fec_mask |
+		     s->unquiesced_fec_ready_mask | s->unquiesced_power_off_mask) != 0U) {
+			struct nv_rs_modeset_retained_mem *park = s->exit_park;
+
+			s->exit_park = NULL;
+			if (!park)
+				park = kzalloc(sizeof(*park), GFP_KERNEL);
+			if (park) {
+				INIT_LIST_HEAD(&park->link);
+				park->gpu_id = s->gpu_id;
+				park->h_client = s->h_client;
+				park->dsc_teardown_sink_mask = s->unquiesced_sink_mask;
+				park->dsc_teardown_fec_mask = s->unquiesced_fec_mask;
+				park->dsc_teardown_fec_ready_mask =
+					s->unquiesced_fec_ready_mask;
+				park->dsc_pending_power_off_mask =
+					s->unquiesced_power_off_mask;
+				nv_rs_modeset_mem_park(park);
+			}
+		}
+		kfree(s->exit_park);
 		kfree(s);
 	}
 	if (nv_rs_modeset_compat_registered) {

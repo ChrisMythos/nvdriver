@@ -635,7 +635,102 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 void nv_rs_modeset_mem_park(struct nv_rs_modeset_retained_mem *rec);
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
+bool nv_rs_modeset_has_unquiesced_parked(u32 gpu_id);
+void nv_rs_modeset_take_settled_cleanups(u32 gpu_id, u32 *sink_mask, u32 *fec_mask,
+					 u32 *fec_ready_mask, u32 *power_off_mask);
 void nv_rs_modeset_dma_drain(void);
+
+struct nv_rs_settled_dsc_cleanup {
+	bool active;
+	u32 gpu_id;
+	u32 sink_mask;
+	u32 fec_mask;
+	u32 fec_ready_mask;
+	u32 power_off_mask;
+};
+
+static struct nv_rs_settled_dsc_cleanup
+	nv_rs_settled_dsc_cleanups[NV_RS_KMS_MAX_GPUS];
+
+static void nv_rs_retained_mem_record_settled(const struct nv_rs_modeset_retained_mem *m)
+{
+	u32 i;
+	struct nv_rs_settled_dsc_cleanup *slot = NULL;
+
+	if (!m || (m->dsc_teardown_sink_mask | m->dsc_teardown_fec_mask |
+		   m->dsc_teardown_fec_ready_mask | m->dsc_pending_power_off_mask) == 0U)
+		return;
+	mutex_lock(&nv_rs_retained_dma_lock);
+	for (i = 0; i < NV_RS_KMS_MAX_GPUS; i++) {
+		if (nv_rs_settled_dsc_cleanups[i].active &&
+		    nv_rs_settled_dsc_cleanups[i].gpu_id == m->gpu_id) {
+			slot = &nv_rs_settled_dsc_cleanups[i];
+			break;
+		}
+		if (!slot && !nv_rs_settled_dsc_cleanups[i].active)
+			slot = &nv_rs_settled_dsc_cleanups[i];
+	}
+	if (slot) {
+		slot->active = true;
+		slot->gpu_id = m->gpu_id;
+		slot->sink_mask |= m->dsc_teardown_sink_mask;
+		slot->fec_mask |= m->dsc_teardown_fec_mask;
+		slot->fec_ready_mask |= m->dsc_teardown_fec_ready_mask;
+		slot->power_off_mask |= m->dsc_pending_power_off_mask;
+	}
+	mutex_unlock(&nv_rs_retained_dma_lock);
+}
+
+bool nv_rs_modeset_has_unquiesced_parked(u32 gpu_id)
+{
+	struct nv_rs_modeset_retained_mem *m;
+	bool found = false;
+
+	mutex_lock(&nv_rs_retained_dma_lock);
+	list_for_each_entry(m, &nv_rs_retained_mem_list, link) {
+		if (m->gpu_id == gpu_id &&
+		    (m->unquiesced_dpy_mask | m->dsc_teardown_sink_mask |
+		     m->dsc_teardown_fec_mask | m->dsc_teardown_fec_ready_mask |
+		     m->dsc_pending_power_off_mask) != 0U) {
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_retained_dma_lock);
+	return found;
+}
+
+void nv_rs_modeset_take_settled_cleanups(u32 gpu_id, u32 *sink_mask, u32 *fec_mask,
+					 u32 *fec_ready_mask, u32 *power_off_mask)
+{
+	u32 i;
+
+	if (sink_mask)
+		*sink_mask = 0U;
+	if (fec_mask)
+		*fec_mask = 0U;
+	if (fec_ready_mask)
+		*fec_ready_mask = 0U;
+	if (power_off_mask)
+		*power_off_mask = 0U;
+	mutex_lock(&nv_rs_retained_dma_lock);
+	for (i = 0; i < NV_RS_KMS_MAX_GPUS; i++) {
+		struct nv_rs_settled_dsc_cleanup *slot = &nv_rs_settled_dsc_cleanups[i];
+
+		if (!slot->active || slot->gpu_id != gpu_id)
+			continue;
+		if (sink_mask)
+			*sink_mask |= slot->sink_mask;
+		if (fec_mask)
+			*fec_mask |= slot->fec_mask;
+		if (fec_ready_mask)
+			*fec_ready_mask |= slot->fec_ready_mask;
+		if (power_off_mask)
+			*power_off_mask |= slot->power_off_mask;
+		memset(slot, 0, sizeof(*slot));
+	}
+	mutex_unlock(&nv_rs_retained_dma_lock);
+}
 
 static void nv_rs_retained_mem_release(struct nv_rs_modeset_retained_mem *m)
 {
@@ -830,6 +925,7 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 			}
 			pr_info("nvidia_rs: released parked retained memory of client 0x%x\n",
 				h_client);
+			nv_rs_retained_mem_record_settled(m);
 			nv_rs_retained_mem_release(m);
 			released++;
 		}
@@ -876,6 +972,7 @@ void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client)
 	}
 	list_for_each_entry_safe(m, mtmp, &todo_mem, link) {
 		list_del(&m->link);
+		nv_rs_retained_mem_record_settled(m);
 		nv_rs_retained_mem_release(m);
 		released++;
 	}
@@ -895,6 +992,7 @@ void nv_rs_modeset_dma_drain(void)
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_splice_init(&nv_rs_retained_dma_list, &todo);
 	list_splice_init(&nv_rs_retained_mem_list, &todo_mem);
+	memset(nv_rs_settled_dsc_cleanups, 0, sizeof(nv_rs_settled_dsc_cleanups));
 	mutex_unlock(&nv_rs_retained_dma_lock);
 
 	list_for_each_entry_safe(r, tmp, &todo, link) {
@@ -938,6 +1036,8 @@ EXPORT_SYMBOL(nv_rs_modeset_dma_park);
 EXPORT_SYMBOL(nv_rs_modeset_mem_park);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
+EXPORT_SYMBOL(nv_rs_modeset_has_unquiesced_parked);
+EXPORT_SYMBOL(nv_rs_modeset_take_settled_cleanups);
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);

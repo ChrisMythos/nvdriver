@@ -2458,6 +2458,7 @@ struct nv_rs_kms_retained_session {{
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_modeset_retained_mem *exit_park;
 }};
 struct nv_rs_kms_head_state {{
     int vblank_enabled, hw_vblank_seq;
@@ -2505,6 +2506,7 @@ struct nv_rs_kms_device {{
     u32 unquiesced_dpy_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_retained_session *session_retention;
+    struct nv_rs_modeset_retained_mem *exit_park;
     int hotplug_irq_slot;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
@@ -3206,6 +3208,7 @@ static bool mock_teardown_return = true;
 struct nv_rs_kms_mem_entry {{ struct list_head link; int mem; }};
 static void kms_retire_retained_devices(u32 gpu_id, bool filter_gpu) {{ (void)gpu_id; (void)filter_gpu; }}
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
+struct nv_rs_modeset_retained_mem {{ u32 unused; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
     struct list_head retiring_link;
@@ -3220,6 +3223,7 @@ struct nv_rs_kms_retained_session {{
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_modeset_retained_mem *exit_park;
 }};
 struct nv_rs_kms_gpu_caps {{
     u32 gpu_id, max_heads, max_sors, max_windows, generic_page_kind, page_kind_generation, sector_layout;
@@ -3262,6 +3266,7 @@ struct nv_rs_kms_device {{
     u64 dsc_teardown_gen;
     mutex_t conn_probe_lock;
     struct nv_rs_kms_retained_session *session_retention;
+    struct nv_rs_modeset_retained_mem *exit_park;
     int hotplug_irq_slot;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
@@ -3280,6 +3285,14 @@ static atomic_uint_fast64_t nv_rs_retire_seq_gen = 0;
 static int virtual_heads = 2;
 static bool readonly_probe = false;
 static inline bool kms_rm_free_confirmed(u32 st) {{ return st == 0U || st == 0x57U || st == 0x23U; }}
+static inline bool nv_rs_modeset_has_unquiesced_parked(u32 g) {{ (void)g; return false; }}
+static inline void nv_rs_modeset_take_settled_cleanups(u32 g, u32 *s, u32 *f, u32 *fr, u32 *po) {{
+    (void)g;
+    if (s) *s = 0U;
+    if (f) *f = 0U;
+    if (fr) *fr = 0U;
+    if (po) *po = 0U;
+}}
 static inline void list_splice_tail_init(struct list_head *list, struct list_head *head) {{
     if (!list_empty(list)) {{
         struct list_head *first = list->next, *last = list->prev, *at = head->prev;

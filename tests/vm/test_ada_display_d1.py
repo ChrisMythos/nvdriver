@@ -1490,6 +1490,10 @@ static inline void list_move_tail(struct list_head *e, struct list_head *h) {{
 #define list_entry(ptr, type, member) container_of(ptr, type, member)
 #define list_first_entry(ptr, type, member) list_entry((ptr)->next, type, member)
 #define list_next_entry(pos, member) list_entry((pos)->member.next, typeof(*(pos)), member)
+#define list_for_each_entry(pos, head, member) \\
+    for (pos = list_first_entry(head, typeof(*(pos)), member); \\
+         &pos->member != (head); \\
+         pos = list_next_entry(pos, member))
 #define list_for_each_entry_safe(pos, n, head, member) \\
     for (pos = list_first_entry(head, typeof(*(pos)), member), \\
          n = list_next_entry(pos, member); \\
@@ -1910,6 +1914,10 @@ static inline void list_splice_tail(struct list_head *list, struct list_head *he
 #define list_entry(ptr, type, member) container_of(ptr, type, member)
 #define list_first_entry(ptr, type, member) list_entry((ptr)->next, type, member)
 #define list_next_entry(pos, member) list_entry((pos)->member.next, typeof(*(pos)), member)
+#define list_for_each_entry(pos, head, member) \\
+    for (pos = list_first_entry(head, typeof(*(pos)), member); \\
+         &pos->member != (head); \\
+         pos = list_next_entry(pos, member))
 #define list_for_each_entry_safe(pos, n, head, member) \\
     for (pos = list_first_entry(head, typeof(*(pos)), member), \\
          n = list_next_entry(pos, member); \\
@@ -2232,6 +2240,10 @@ static inline void list_splice_tail(struct list_head *list, struct list_head *he
 #define list_entry(ptr, type, member) container_of(ptr, type, member)
 #define list_first_entry(ptr, type, member) list_entry((ptr)->next, type, member)
 #define list_next_entry(pos, member) list_entry((pos)->member.next, typeof(*(pos)), member)
+#define list_for_each_entry(pos, head, member) \\
+    for (pos = list_first_entry(head, typeof(*(pos)), member); \\
+         &pos->member != (head); \\
+         pos = list_next_entry(pos, member))
 #define list_for_each_entry_safe(pos, n, head, member) \\
     for (pos = list_first_entry(head, typeof(*(pos)), member), \\
          n = list_next_entry(pos, member); \\
@@ -2533,6 +2545,10 @@ static inline void list_splice_tail_init(struct list_head *l, struct list_head *
 #define list_entry(ptr, type, member) container_of(ptr, type, member)
 #define list_first_entry(ptr, type, member) list_entry((ptr)->next, type, member)
 #define list_next_entry(pos, member) list_entry((pos)->member.next, typeof(*(pos)), member)
+#define list_for_each_entry(pos, head, member) \\
+    for (pos = list_first_entry(head, typeof(*(pos)), member); \\
+         &pos->member != (head); \\
+         pos = list_next_entry(pos, member))
 #define list_for_each_entry_safe(pos, n, head, member) \\
     for (pos = list_first_entry(head, typeof(*(pos)), member), \\
          n = list_next_entry(pos, member); \\
@@ -2548,7 +2564,6 @@ static inline s64 atomic64_inc_return(atomic64_t *a) {{ return ++a->v; }}
 static int nv_rs_kms_open_lock, nv_rs_kms_lock, nv_rs_kms_closing_lock, nv_rs_kms_close_wq;
 static inline void mutex_lock(int *m) {{ (void)m; }}
 static inline void mutex_unlock(int *m) {{ (void)m; }}
-static inline void spin_lock_irqsave(int *l, unsigned long f) {{ (void)l; (void)f; }}
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
 static inline void spin_unlock_irqrestore(int *l, unsigned long f) {{ (void)l; (void)f; }}
 static inline void wake_up_all(int *w) {{ (void)w; }}
@@ -2579,6 +2594,7 @@ struct nv_rs_kms_retained_session {{
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
+    void *exit_park;
 }};
 struct nv_rs_kms_device {{
     struct list_head link, closing_link;
@@ -2600,6 +2616,7 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
     u32 dsc_pending_power_off_mask, unquiesced_dpy_mask;
     struct nv_rs_kms_retained_session *session_retention;
+    void *exit_park;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list, deferred_free_list;
 }};
@@ -3030,6 +3047,9 @@ int run_tests(void) {{
         note_q_fn = extract_function(exp, "void nv_rs_modeset_dma_note_gpu_quiescence(")
         is_q_fn = extract_function(exp, "static bool nv_rs_dma_gpu_quiesced(")
         take_q_fn = extract_function(exp, "static bool nv_rs_dma_gpu_take_quiesced(")
+        rec_settled_fn = extract_function(exp, "static void nv_rs_retained_mem_record_settled(")
+        has_unq_fn = extract_function(exp, "bool nv_rs_modeset_has_unquiesced_parked(")
+        take_settled_fn = extract_function(exp, "void nv_rs_modeset_take_settled_cleanups(")
         rel_mem_fn = extract_function(exp, "static void nv_rs_retained_mem_release(")
         mem_park_fn = extract_function(exp, "void nv_rs_modeset_mem_park(")
         dma_park_fn = extract_function(exp, "void nv_rs_modeset_dma_park(")
@@ -3056,6 +3076,7 @@ typedef uint64_t u64;
 #define __iomem
 #define __force
 #define GFP_KERNEL 0
+#define NV_RS_KMS_MAX_GPUS 32
 #define NV_RS_KMS_MAX_HEADS 4
 #define NV_RS_MODESET_QUIESCED_GPUS 8U
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
@@ -3088,6 +3109,10 @@ static inline void list_splice_tail_init(struct list_head *l, struct list_head *
 #define list_entry(ptr, type, member) container_of(ptr, type, member)
 #define list_first_entry(ptr, type, member) list_entry((ptr)->next, type, member)
 #define list_next_entry(pos, member) list_entry((pos)->member.next, typeof(*(pos)), member)
+#define list_for_each_entry(pos, head, member) \\
+    for (pos = list_first_entry(head, typeof(*(pos)), member); \\
+         &pos->member != (head); \\
+         pos = list_next_entry(pos, member))
 #define list_for_each_entry_safe(pos, n, head, member) \\
     for (pos = list_first_entry(head, typeof(*(pos)), member), \\
          n = list_next_entry(pos, member); \\
@@ -3115,6 +3140,10 @@ struct nv_rs_dma_gpu_verdict {{ u32 gpu_id; enum nv_rs_dma_gpu_state state; }};
 static struct nv_rs_dma_gpu_verdict nv_rs_dma_gpu[NV_RS_MODESET_QUIESCED_GPUS];
 static LIST_HEAD(nv_rs_retained_dma_list);
 static LIST_HEAD(nv_rs_retained_mem_list);
+struct nv_rs_settled_dsc_cleanup {{
+    bool active; u32 gpu_id, sink_mask, fec_mask, fec_ready_mask, power_off_mask;
+}};
+static struct nv_rs_settled_dsc_cleanup nv_rs_settled_dsc_cleanups[NV_RS_KMS_MAX_GPUS];
 
 static int dma_freed_cnt, vram_freed_cnt, page_put_cnt, pin_rel_cnt, rm_free_calls;
 static int page_put_before_pin_rel_ok = 1;
@@ -3147,6 +3176,9 @@ static void nv_rs_modeset_op(void *sp, void *cmd_p) {{
 {note_q_fn}
 {is_q_fn}
 {take_q_fn}
+{rec_settled_fn}
+{has_unq_fn}
+{take_settled_fn}
 {rel_mem_fn}
 {mem_park_fn}
 {dma_park_fn}
@@ -3166,13 +3198,17 @@ struct nv_rs_kms_mem_entry {{
 struct nv_rs_kms_head_state {{ struct nv_rs_modeset_dma_buf crc_notifier_buf; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link; u32 gpu_id, h_client;
+    u32 unquiesced_sink_mask, unquiesced_fec_mask, unquiesced_fec_ready_mask, unquiesced_power_off_mask;
     struct nv_rs_modeset_dma_buf core_pb;
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_modeset_retained_mem *exit_park;
 }};
 struct nv_rs_kms_device {{
     struct list_head link;
     u32 gpu_id, h_client;
+    u32 unquiesced_dpy_mask;
+    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_pending_power_off_mask;
     bool rm_open;
     void *disp_bar0; void *disp_fe;
     struct nv_rs_modeset_dma_buf core_pb, notify_pb;
@@ -3180,6 +3216,7 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list, deferred_free_list;
     struct nv_rs_kms_retained_session *session_retention;
+    struct nv_rs_modeset_retained_mem *exit_park;
 }};
 
 static LIST_HEAD(nv_rs_retained_session_list);
@@ -3266,29 +3303,47 @@ int run_tests(void) {{
     struct page p0 = {{0}}, p1 = {{0}}, p2 = {{0}}, p3 = {{0}}, p4 = {{0}}, p5 = {{0}};
     struct nv_rs_kms_device *d;
 
-    /* 3a. Failed exit retry transfers complete retained device to nvidia_rs.ko;
-     * refused RM_FREE keeps ALL backing pinned; confirmed RM_FREE releases ALL cleanly. */
+    /* 3a. Failed exit retry transfers complete retained device + unquiesced DSC/power-off
+     * masks to nvidia_rs.ko; refused RM_FREE keeps backing pinned AND keeps the reopen gate
+     * armed; confirmed RM_FREE releases backing, clears the gate, and transfers the 4 DSC/FEC/
+     * power-off masks to the successor via nv_rs_modeset_take_settled_cleanups(). */
     mock_exit_retry_succeeds = false;
     d = make_retained_dev(0x10U, 0xc1e00010U, &p0, &p1);
+    d->unquiesced_dpy_mask = 0x100U;
+    d->dsc_teardown_sink_mask = 0x100U;
+    d->dsc_teardown_fec_mask = 0x200U;
+    d->dsc_teardown_fec_ready_mask = 0x400U;
+    d->dsc_pending_power_off_mask = 0x800U;
     list_add_tail(&d->link, &nv_rs_kms_retained_devices);
     nv_rs_modeset_exit();
     if (!list_empty(&nv_rs_kms_retained_devices)) return 1;
     if (list_empty(&nv_rs_retained_dma_list) || list_empty(&nv_rs_retained_mem_list)) return 2;
+    if (!nv_rs_modeset_has_unquiesced_parked(0x10U)) return 21;
     if (dma_freed_cnt != 0 || vram_freed_cnt != 0 || page_put_cnt != 0 || pin_rel_cnt != 0) return 3;
 
     mock_rm_free_st = 0x65U; /* refused */
     if (nv_rs_modeset_dma_reclaim(0x10U) != 0U) return 4;
+    if (!nv_rs_modeset_has_unquiesced_parked(0x10U)) return 22;
     if (dma_freed_cnt != 0 || vram_freed_cnt != 0 || page_put_cnt != 0 || pin_rel_cnt != 0) return 5;
     if (p0.ref != 1 || p1.ref != 1) return 6;
 
     mock_rm_free_st = 0x23U; /* NV_ERR_INVALID_CLIENT confirms gone */
     if (nv_rs_modeset_dma_reclaim(0x10U) != 6U) return 7; /* 4 dma + 2 mem */
+    if (nv_rs_modeset_has_unquiesced_parked(0x10U)) return 23;
+    {{
+        u32 cs = 0U, cf = 0U, cfr = 0U, cpo = 0U;
+        nv_rs_modeset_take_settled_cleanups(0x10U, &cs, &cf, &cfr, &cpo);
+        if (cs != 0x100U || cf != 0x200U || cfr != 0x400U || cpo != 0x800U) return 24;
+        nv_rs_modeset_take_settled_cleanups(0x10U, &cs, &cf, &cfr, &cpo);
+        if ((cs | cf | cfr | cpo) != 0U) return 25;
+    }}
     if (dma_freed_cnt != 4 || vram_freed_cnt != 1 || page_put_cnt != 2 || pin_rel_cnt != 1) return 8;
     if (!page_put_before_pin_rel_ok || p0.ref != 0 || p1.ref != 0) return 9;
     if (!list_empty(&nv_rs_retained_dma_list) || !list_empty(&nv_rs_retained_mem_list)) return 10;
 
-    /* 3b. Drain without positive GPU stop evidence keeps backing pinned;
-     * with positive stop evidence releases all backing without touching RM. */
+    /* 3b. Module-exit drain without positive GPU stop evidence keeps backing pinned;
+     * with positive stop evidence releases all backing via nv_rs_modeset_dma_drain()
+     * without touching RM. */
     dma_freed_cnt = vram_freed_cnt = page_put_cnt = pin_rel_cnt = rm_free_calls = 0;
     d = make_retained_dev(0x20U, 0xc1e00020U, &p2, &p3);
     list_add_tail(&d->link, &nv_rs_kms_retained_devices);
@@ -3302,7 +3357,7 @@ int run_tests(void) {{
     list_add_tail(&d->link, &nv_rs_kms_retained_devices);
     nv_rs_modeset_exit();
     nv_rs_modeset_dma_note_gpu_quiescence(0x30U, true);
-    if (nv_rs_modeset_dma_reclaim(0x30U) != 6U) return 13;
+    nv_rs_modeset_dma_drain();
     if (rm_free_calls != 0 || dma_freed_cnt != 4 || vram_freed_cnt != 1 ||
         page_put_cnt != 2 || pin_rel_cnt != 1 || p4.ref != 0 || p5.ref != 0) return 14;
 
