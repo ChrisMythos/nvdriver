@@ -62,6 +62,7 @@ extern bool nv_rs_modeset_unregister_irq_callback(u32 slot);
 extern int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 size, u64 align, u32 flags,
 				    struct nv_rs_modeset_vram_alloc *out);
 extern void nv_rs_modeset_vram_free(u32 gpu_id, u64 token);
+extern void nv_rs_modeset_vram_park(u32 gpu_id, u32 h_client, u64 token);
 extern int nv_rs_modeset_vram_bar1_info(u32 gpu_id, u64 vram_offset, u64 size,
 					u64 *out_bar1_phys);
 extern int nv_rs_modeset_bar1_map(u32 gpu_id, u64 vram_offset, u64 size,
@@ -840,6 +841,7 @@ struct nv_rs_kms_device {
 	bool rm_open;
 	bool rm_disp_ready;
 	bool hw_channels_ready;
+	bool has_parked_vram;
 	/* The core channel object exists, whether or not its initialization
 	 * batch completed.  Teardown must free it either way: leaving it to the
 	 * client cascade is exactly what wedged the display engine. */
@@ -1020,6 +1022,25 @@ static void kms_dma_release(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id,
 		nv_rs_modeset_dma_free(buf);
 	else
 		nv_rs_modeset_dma_park(buf, gpu_id, client_h);
+}
+
+static bool kms_rm_free_confirmed(u32 h_root, u32 h_parent, u32 h_old)
+{
+	u32 st = kms_rm_free_status(h_root, h_parent, h_old);
+
+	return st == 0U || st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */;
+}
+
+static void kms_vram_release(struct nv_rs_kms_device *dev, u64 token, bool rm_freed)
+{
+	if (!dev || !token)
+		return;
+	if (rm_freed || !dev->h_client) {
+		nv_rs_modeset_vram_free(dev->gpu_id, token);
+	} else {
+		dev->has_parked_vram = true;
+		nv_rs_modeset_vram_park(dev->gpu_id, dev->h_client, token);
+	}
 }
 
 static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
@@ -2299,18 +2320,22 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 			entry->mem.bar1_cookie = 0;
 			entry->mem.bar1_phys = 0;
 		}
+		bool rm_freed = true;
+
 		if (dev && entry->mem.rm_ctxdma_handle && dev->h_client) {
-			kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
-				    entry->mem.rm_ctxdma_handle);
+			if (!kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE,
+						   entry->mem.rm_ctxdma_handle))
+				rm_freed = false;
 			entry->mem.rm_ctxdma_handle = 0;
 		}
 		if (dev && entry->mem.rm_mem_handle && dev->h_client) {
-			kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
-				    entry->mem.rm_mem_handle);
+			if (!kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE,
+						   entry->mem.rm_mem_handle))
+				rm_freed = false;
 			entry->mem.rm_mem_handle = 0;
 		}
 		if (dev && entry->mem.vram_token) {
-			nv_rs_modeset_vram_free(dev->gpu_id, entry->mem.vram_token);
+			kms_vram_release(dev, entry->mem.vram_token, rm_freed);
 			entry->mem.vram_token = 0;
 		}
 		kms_destroy_mem_entry_sync(entry);
@@ -2683,9 +2708,12 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				if (dev->win_pb[i].os_handle)
 					nv_rs_modeset_dma_free(&dev->win_pb[i]);
 			}
+			if (dev->has_parked_vram && client_h)
+				nv_rs_modeset_dma_release_client(dev->gpu_id, client_h);
 		} else {
 			bool has_unconfirmed = (unquiesced_mask != 0U) ||
-					       (dev->core_pb.os_handle != NULL);
+					       (dev->core_pb.os_handle != NULL) ||
+					       dev->has_parked_vram;
 
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 				dev->heads[i].crc_notifier_ready = false;
@@ -3235,6 +3263,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				u32 h_mem = NV_KMS_H_FB_MEM_BASE + slot;
 				u32 h_ctx = NV_KMS_H_FB_CTX_BASE + slot;
 				bool ctx_ok = false;
+				bool rm_freed = true;
 
 				if (nv_rs_modeset_gsp_register_mem(
 					    dev->gpu_id, dev->h_client, NV_KMS_H_DEVICE,
@@ -3268,16 +3297,20 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 						if (bind_ok) {
 							entry->mem.rm_ctxdma_handle = h_ctx;
 							ctx_ok = true;
-						} else {
-							kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
+						} else if (!kms_rm_free_confirmed(
+								   dev->h_client,
+								   NV_KMS_H_DEVICE, h_ctx)) {
+							rm_freed = false;
 						}
 					}
 				}
 				if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
-					if (entry->mem.rm_mem_handle)
-						kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
-							    entry->mem.rm_mem_handle);
-					nv_rs_modeset_vram_free(dev->gpu_id, va.token);
+					if (entry->mem.rm_mem_handle &&
+					    !kms_rm_free_confirmed(dev->h_client,
+								   NV_KMS_H_DEVICE,
+								   entry->mem.rm_mem_handle))
+						rm_freed = false;
+					kms_vram_release(dev, va.token, rm_freed);
 					kms_destroy_mem_entry_sync(entry);
 					kfree(entry);
 					return NULL;
