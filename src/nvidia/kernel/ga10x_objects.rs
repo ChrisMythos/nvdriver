@@ -826,6 +826,7 @@ fn has_unretired_ctx_for(g: &Ga10xGpu, root: u64, client: u32) -> bool {
 std::thread_local! {
     static TEST_TLB_INVAL_OK: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
     static TEST_TLB_INVAL_CALLS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    static TEST_LAST_TLB_DEADLINE: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
     static TEST_PT_MEM: core::cell::RefCell<std::collections::BTreeMap<u64, u64>> =
         const { core::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
@@ -858,6 +859,7 @@ fn flush_and_invalidate_tlb_until(g: &Ga10xGpu, root: u64, deadline_ns: u64) -> 
     #[cfg(test)]
     if g.mem.regs.0.is_null() {
         TEST_TLB_INVAL_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+        TEST_LAST_TLB_DEADLINE.with(|c| c.set(deadline_ns));
         if let Some(ok) = TEST_TLB_INVAL_OK.with(|c| c.get()) {
             return ok;
         }
@@ -1308,64 +1310,76 @@ pub(crate) fn ensure_device_vas_kernel_side(
 pub(crate) const BOUNDED_FREE_TREE_NODES: u32 = 16;
 
 /// Shared retirement budget carried across one or more `client_free_with_budget` calls during a
-/// single locked pass (e.g. `step_retained_clients_async` or `retry_retained_clients_on_gpu`),
-/// bounding aggregate wall time and page-table frees across all roots retired under the same
-/// `nv_rs_rmapi_lock` hold.
+/// single locked pass (e.g. `free_client_root_on_gpu`, `close`, `step_retained_clients_async`, or
+/// `retry_retained_clients_on_gpu`), bounding aggregate local retirement time and page-table frees
+/// across all roots retired under the same `nv_rs_rmapi_lock` hold.
+///
+/// Local retirement time is tracked as `remaining_ns` and charged only while local teardown runs
+/// inside `client_free_with_budget_using`, so blocking firmware `RM_FREE` RPCs before or between
+/// local retirements never consume the FB-flush / TLB-invalidation window.
 pub(crate) struct ClientRetireBudget {
-    deadline_ns: u64,
+    remaining_ns: u64,
     tlb_timeout_zero: bool,
-    walk_budget: Option<WalkBudget>,
+    walk_nodes_left: Option<u32>,
     started_any: bool,
 }
 
 impl ClientRetireBudget {
-    pub(crate) fn new(now_ns: u64, tlb_timeout_us: u64, node_quota: Option<u32>) -> Self {
-        let deadline_ns = now_ns.saturating_add(tlb_timeout_us.saturating_mul(1_000));
+    pub(crate) fn new(tlb_timeout_us: u64, node_quota: Option<u32>) -> Self {
         Self {
-            deadline_ns,
+            remaining_ns: tlb_timeout_us.saturating_mul(1_000),
             tlb_timeout_zero: tlb_timeout_us == 0,
-            walk_budget: node_quota.map(|q| WalkBudget::new(deadline_ns, q)),
+            walk_nodes_left: node_quota,
             started_any: false,
         }
     }
 
     #[inline]
-    fn can_start_work<T: FnMut() -> u64>(&self, now_fn: &mut T) -> bool {
-        if self.walk_budget.as_ref().is_some_and(|b| b.nodes_left == 0) {
+    fn can_start_work<T: FnMut() -> u64>(
+        &self,
+        walk_budget: Option<&WalkBudget>,
+        call_deadline: u64,
+        now_fn: &mut T,
+    ) -> bool {
+        if walk_budget.is_some_and(|b| b.nodes_left == 0) {
             return false;
         }
         if self.tlb_timeout_zero {
             return !self.started_any;
         }
         let now = now_fn();
-        !self.started_any || now < self.deadline_ns
+        !self.started_any || (self.remaining_ns > 0 && now < call_deadline)
     }
 
     /// Returns `true` once this shared pass budget has no remaining capacity (table quota spent,
-    /// or deadline reached after retirement work has started).
+    /// or local retirement time budget exhausted after work has started).
     #[inline]
-    pub(crate) fn is_exhausted<T: FnMut() -> u64>(&self, now_fn: &mut T) -> bool {
-        if self.walk_budget.as_ref().is_some_and(|b| b.nodes_left == 0) {
+    pub(crate) fn is_exhausted(&self) -> bool {
+        if self.walk_nodes_left == Some(0) {
             return true;
         }
         if !self.started_any {
             return false;
         }
-        self.tlb_timeout_zero || now_fn() >= self.deadline_ns
+        self.tlb_timeout_zero || self.remaining_ns == 0
     }
 
     #[cfg(test)]
     pub(crate) fn charge_nodes(&mut self, count: u32) {
         self.started_any = true;
-        if let Some(b) = self.walk_budget.as_mut() {
-            b.made_progress = true;
-            b.nodes_left = b.nodes_left.saturating_sub(count);
+        if let Some(left) = self.walk_nodes_left.as_mut() {
+            *left = left.saturating_sub(count);
         }
     }
 
     #[cfg(test)]
     pub(crate) fn nodes_left(&self) -> Option<u32> {
-        self.walk_budget.as_ref().map(|b| b.nodes_left)
+        self.walk_nodes_left
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remaining_ns(&self) -> u64 {
+        self.remaining_ns
     }
 }
 
@@ -3428,72 +3442,91 @@ fn client_free_with_budget_using<T>(
 where
     T: FnMut() -> u64,
 {
-    for i in 0..MAX_CHAN {
-        if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
-            if !budget.can_start_work(&mut now_fn) {
-                return false;
-            }
-            budget.started_any = true;
-            if !chan_release_until(g, i, budget.deadline_ns) {
-                return false;
-            }
-        }
-    }
-    for i in 0..MAX_SHARE {
-        if g.objs.share[i].handle != 0 && g.objs.share[i].client == client {
-            share_release(g, i);
-        }
-    }
-    for i in 0..MAX_TSG {
-        if g.objs.tsg[i].handle != 0 && g.objs.tsg[i].client == client {
-            if !budget.can_start_work(&mut now_fn) {
-                return false;
-            }
-            budget.started_any = true;
-            if !tsg_release_until(g, i, budget.deadline_ns) {
-                return false;
+    let call_start = now_fn();
+    let call_deadline = call_start.saturating_add(budget.remaining_ns);
+    let mut walk_budget = budget
+        .walk_nodes_left
+        .map(|q| WalkBudget::new(call_deadline, q));
+    let mut did_work = false;
+    let done = 'retire: {
+        for i in 0..MAX_CHAN {
+            if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
+                if !budget.can_start_work(walk_budget.as_ref(), call_deadline, &mut now_fn) {
+                    break 'retire false;
+                }
+                budget.started_any = true;
+                did_work = true;
+                if !chan_release_until(g, i, call_deadline) {
+                    break 'retire false;
+                }
             }
         }
-    }
-    for i in 0..MAX_VAS {
-        if g.objs.vas[i].handle != 0 && g.objs.vas[i].client == client {
-            if !budget.can_start_work(&mut now_fn) {
-                return false;
+        for i in 0..MAX_SHARE {
+            if g.objs.share[i].handle != 0 && g.objs.share[i].client == client {
+                share_release(g, i);
+            }
+        }
+        for i in 0..MAX_TSG {
+            if g.objs.tsg[i].handle != 0 && g.objs.tsg[i].client == client {
+                if !budget.can_start_work(walk_budget.as_ref(), call_deadline, &mut now_fn) {
+                    break 'retire false;
+                }
+                budget.started_any = true;
+                did_work = true;
+                if !tsg_release_until(g, i, call_deadline) {
+                    break 'retire false;
+                }
+            }
+        }
+        for i in 0..MAX_VAS {
+            if g.objs.vas[i].handle != 0 && g.objs.vas[i].client == client {
+                if !budget.can_start_work(walk_budget.as_ref(), call_deadline, &mut now_fn) {
+                    break 'retire false;
+                }
+                budget.started_any = true;
+                did_work = true;
+                if !vas_release_until(
+                    g,
+                    i,
+                    call_deadline,
+                    walk_budget.as_mut(),
+                    &mut now_fn,
+                ) {
+                    break 'retire false;
+                }
+            }
+        }
+        // Also flush any earlier quarantined VAS roots / context backings owned by `client` (plus
+        // shared `client == 0` / OOM fallbacks) within the remaining shared pass budget without
+        // blocking unrelated clients on another client's quarantined queue entries.
+        if is_vas_space_unretired_for(g, 0, 0, client) {
+            if !budget.can_start_work(walk_budget.as_ref(), call_deadline, &mut now_fn) {
+                break 'retire false;
             }
             budget.started_any = true;
-            if !vas_release_until(
+            did_work = true;
+            if let Some(false) = retry_unretired_vas_until(
                 g,
-                i,
-                budget.deadline_ns,
-                budget.walk_budget.as_mut(),
+                0,
+                0,
+                client,
+                call_deadline,
+                walk_budget.as_mut(),
                 &mut now_fn,
             ) {
-                return false;
+                break 'retire false;
             }
         }
+        !is_vas_space_unretired_for(g, 0, 0, client)
+    };
+    if let Some(wb) = walk_budget {
+        budget.walk_nodes_left = Some(wb.nodes_left);
     }
-    // Also flush any earlier quarantined VAS roots / context backings owned by `client` (plus
-    // shared `client == 0` / OOM fallbacks) within the remaining shared pass budget without
-    // blocking unrelated clients on another client's quarantined queue entries.
-    if is_vas_space_unretired_for(g, 0, 0, client) {
-        if !budget.can_start_work(&mut now_fn) {
-            return false;
-        }
-        budget.started_any = true;
-        if let Some(false) = retry_unretired_vas_until(
-            g,
-            0,
-            0,
-            client,
-            budget.deadline_ns,
-            budget.walk_budget.as_mut(),
-            &mut now_fn,
-        ) {
-            return false;
-        }
+    if did_work {
+        let elapsed = now_fn().saturating_sub(call_start);
+        budget.remaining_ns = budget.remaining_ns.saturating_sub(elapsed);
     }
-    budget.started_any = true;
-    !is_vas_space_unretired_for(g, 0, 0, client)
+    done
 }
 
 #[cfg(test)]
@@ -3502,17 +3535,17 @@ fn client_free_bounded_with<T>(
     client: u32,
     tlb_timeout_us: u64,
     node_quota: Option<u32>,
-    mut now_fn: T,
+    now_fn: T,
 ) -> bool
 where
     T: FnMut() -> u64,
 {
-    let mut budget = ClientRetireBudget::new(now_fn(), tlb_timeout_us, node_quota);
+    let mut budget = ClientRetireBudget::new(tlb_timeout_us, node_quota);
     client_free_with_budget_using(g, client, &mut budget, now_fn)
 }
 
-/// Frees kernel-side objects for `client`, charging wall time and page-table frees against a
-/// caller-owned `ClientRetireBudget` shared across all roots retired in one locked pass.
+/// Frees kernel-side objects for `client`, charging local retirement time and page-table frees
+/// against a caller-owned `ClientRetireBudget` shared across all roots retired in one locked pass.
 #[inline(never)]
 pub(crate) fn client_free_with_budget(
     g: &mut Ga10xGpu,
@@ -3526,7 +3559,7 @@ pub(crate) fn client_free_with_budget(
 /// Frees kernel-side objects for `client`, enforcing one aggregate absolute deadline
 /// (`tlb_timeout_us`) across FB flushes and both pre- and post-trigger TLB invalidate waits.
 /// When `node_quota` is `Some(q)` (background/retained retry paths), page-table reclamation also
-/// yields after freeing `q` tables or hitting `deadline_ns` so `nv_rs_rmapi_lock` is never held
+/// yields after freeing `q` tables or hitting the deadline so `nv_rs_rmapi_lock` is never held
 /// across huge trees; explicit synchronous `RM_FREE` passes `None` so healthy large VA spaces
 /// complete in one call once TLB invalidation succeeds.
 #[cfg(test)]
@@ -3537,8 +3570,7 @@ pub(crate) fn client_free_bounded(
     tlb_timeout_us: u64,
     node_quota: Option<u32>,
 ) -> bool {
-    let mut budget =
-        ClientRetireBudget::new(crate::ga10x_gsp::now_ns(), tlb_timeout_us, node_quota);
+    let mut budget = ClientRetireBudget::new(tlb_timeout_us, node_quota);
     client_free_with_budget_using(g, client, &mut budget, crate::ga10x_gsp::now_ns)
 }
 
@@ -4223,7 +4255,7 @@ mod tests {
                 // - client_a frees 2 tables -> succeeds (2 left)
                 // - client_b frees 2 tables -> succeeds (0 left, budget now exhausted!)
                 // - client_c must NOT get a fresh quota -> yields immediately with vas[2] intact.
-                let mut pass_budget = ClientRetireBudget::new(1_000_000, 500, Some(4));
+                let mut pass_budget = ClientRetireBudget::new(500, Some(4));
                 assert!(client_free_with_budget_using(
                     g,
                     client_a,
@@ -4231,7 +4263,7 @@ mod tests {
                     || 1_000_000
                 ));
                 assert_eq!(pass_budget.nodes_left(), Some(2));
-                assert!(!pass_budget.is_exhausted(&mut || 1_000_000));
+                assert!(!pass_budget.is_exhausted());
 
                 assert!(client_free_with_budget_using(
                     g,
@@ -4240,7 +4272,7 @@ mod tests {
                     || 1_000_000
                 ));
                 assert_eq!(pass_budget.nodes_left(), Some(0));
-                assert!(pass_budget.is_exhausted(&mut || 1_000_000));
+                assert!(pass_budget.is_exhausted());
 
                 assert!(
                     !client_free_with_budget_using(g, client_c, &mut pass_budget, || 1_000_000),
@@ -4249,7 +4281,7 @@ mod tests {
                 assert_ne!(g.objs.vas[2].handle, 0, "client_c vas must remain untouched");
 
                 // Next tick with a fresh pass budget retires client_c cleanly.
-                let mut pass2_budget = ClientRetireBudget::new(2_000_000, 500, Some(4));
+                let mut pass2_budget = ClientRetireBudget::new(500, Some(4));
                 assert!(client_free_with_budget_using(
                     g,
                     client_c,
@@ -4261,6 +4293,112 @@ mod tests {
 
                 TEST_PT_MEM.with(|m| m.borrow_mut().clear());
                 TEST_TLB_INVAL_OK.with(|c| c.set(None));
+                g.objs.unretired_vas.clear_and_free();
+                g.mem.test_set_pool(0, 0, core::ptr::null_mut());
+            });
+        });
+    }
+
+    #[test]
+    fn client_retire_budget_excludes_blocking_rpc_wait_before_and_between_retirements() {
+        let gpu_id = 0x0007_0007u32;
+        let client_a = 0xc1e0_0071u32;
+        let client_b = 0xc1e0_0072u32;
+        let client_c = 0xc1e0_0073u32;
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                let mut bitmap = [0b111u64; 1];
+                let base = 0x10_0000u64;
+                g.mem.test_set_pool(base, 8, bitmap.as_mut_ptr());
+                g.mem.int_used = 3 * 0x1000;
+                g.mem.v3 = false;
+                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
+
+                for (idx, cl) in [client_a, client_b, client_c].into_iter().enumerate() {
+                    let root = base + (idx as u64) * 0x1000;
+                    g.objs.vas[idx] = Vas {
+                        client: cl,
+                        parent: cl,
+                        handle: 0x0007_0001 + idx as u32,
+                        gsp_handle: 0x0007_0001 + idx as u32,
+                        retained: false,
+                        root,
+                        space_id: 300 + idx as u64,
+                    };
+                }
+                assert!(g.objs.unretired_vas.reserve(4));
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+                TEST_LAST_TLB_DEADLINE.with(|c| c.set(0));
+
+                // 200 ms shared local retirement budget (like `free_client_root_on_gpu` / `close`).
+                // Simulate a 250 ms blocking `g.rm_free()` RPC before client_a's local teardown
+                // starts at `t = 1_250_000_000`: local teardown must receive the full 200 ms
+                // deadline (`1_450_000_000`), NOT an already-expired deadline from budget creation.
+                let mut budget = ClientRetireBudget::new(200_000, Some(BOUNDED_FREE_TREE_NODES));
+                assert!(!budget.is_exhausted());
+
+                let mut clock_a = [1_250_000_000u64, 1_250_000_000, 1_250_000_000, 1_300_000_000]
+                    .into_iter();
+                assert!(client_free_with_budget_using(g, client_a, &mut budget, || {
+                    clock_a.next().unwrap_or(1_300_000_000)
+                }));
+                assert_eq!(
+                    TEST_LAST_TLB_DEADLINE.with(|c| c.get()),
+                    1_450_000_000,
+                    "first local teardown after a 250 ms RPC must get the full 200 ms deadline"
+                );
+                assert_eq!(budget.remaining_ns(), 150_000_000);
+                assert!(!budget.is_exhausted());
+
+                // Simulate a 400 ms blocking `g.rm_free()` RPC for client_b (`t` jumps to
+                // `1_700_000_000`, well past client_a's `1_450_000_000` deadline): RPC wait must
+                // NOT exhaust the local budget, and client_b receives the remaining 150 ms.
+                assert!(!budget.is_exhausted());
+                let mut clock_b = [1_700_000_000u64, 1_700_000_000, 1_700_000_000, 1_850_000_000]
+                    .into_iter();
+                assert!(client_free_with_budget_using(g, client_b, &mut budget, || {
+                    clock_b.next().unwrap_or(1_850_000_000)
+                }));
+                assert_eq!(
+                    TEST_LAST_TLB_DEADLINE.with(|c| c.get()),
+                    1_850_000_000,
+                    "subsequent root after a 400 ms RPC must receive the remaining 150 ms local budget"
+                );
+                assert_eq!(budget.remaining_ns(), 0);
+                assert!(
+                    budget.is_exhausted(),
+                    "spending 50 ms + 150 ms of local teardown must exhaust the 200 ms pass budget"
+                );
+
+                // Client_c must be deferred once the 200 ms aggregate local budget is spent.
+                let calls_before_c = TEST_TLB_INVAL_CALLS.with(|c| c.get());
+                assert!(!client_free_with_budget_using(
+                    g,
+                    client_c,
+                    &mut budget,
+                    || 1_850_000_000
+                ));
+                assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), calls_before_c);
+                assert_ne!(g.objs.vas[2].handle, 0);
+
+                // A fresh pass retires client_c cleanly.
+                let mut budget2 = ClientRetireBudget::new(200_000, None);
+                assert!(client_free_with_budget_using(
+                    g,
+                    client_c,
+                    &mut budget2,
+                    || 2_000_000_000
+                ));
+                assert_eq!(TEST_LAST_TLB_DEADLINE.with(|c| c.get()), 2_200_000_000);
+                assert_eq!(bitmap[0], 0);
+                assert_eq!(g.mem.int_used, 0);
+
+                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
+                TEST_TLB_INVAL_OK.with(|c| c.set(None));
+                TEST_LAST_TLB_DEADLINE.with(|c| c.set(0));
                 g.objs.unretired_vas.clear_and_free();
                 g.mem.test_set_pool(0, 0, core::ptr::null_mut());
             });

@@ -8223,7 +8223,7 @@ fn free_client_root_on_gpu_raw_mode(
         return Ok(0);
     };
     if is_client_free_confirmed(gpu, client) {
-        if defer_local_retire || budget.is_exhausted(&mut crate::ga10x_gsp::now_ns) {
+        if defer_local_retire || budget.is_exhausted() {
             return Err(crate::ga10x_gsp::EBUSY);
         }
         return if objs::client_free_with_budget(g, client, budget) {
@@ -8244,7 +8244,7 @@ fn free_client_root_on_gpu_raw_mode(
         mark_client_free_confirmed(gpu, client);
         finish_confirmed_gpu_client_root_host_state(g, gpu, client);
         if defer_local_retire
-            || budget.is_exhausted(&mut crate::ga10x_gsp::now_ns)
+            || budget.is_exhausted()
             || !objs::client_free_with_budget(g, client, budget)
         {
             return Err(crate::ga10x_gsp::EBUSY);
@@ -8255,7 +8255,7 @@ fn free_client_root_on_gpu_raw_mode(
 }
 
 fn free_client_root_on_gpu(gpu: u32, client: u32) -> Result<(), u32> {
-    let mut budget = objs::ClientRetireBudget::new(crate::ga10x_gsp::now_ns(), 200_000, None);
+    let mut budget = objs::ClientRetireBudget::new(200_000, None);
     match free_client_root_on_gpu_raw_mode(gpu, client, false, &mut budget) {
         Ok(0) => Ok(()),
         r => Err(status(r)),
@@ -8798,11 +8798,8 @@ pub(crate) fn close<G: FnMut(u32)>(
     retained_owner: u64,
     on_unconfirmed: G,
 ) {
-    let mut retire_budget = objs::ClientRetireBudget::new(
-        crate::ga10x_gsp::now_ns(),
-        200_000,
-        Some(objs::BOUNDED_FREE_TREE_NODES),
-    );
+    let mut retire_budget =
+        objs::ClientRetireBudget::new(200_000, Some(objs::BOUNDED_FREE_TREE_NODES));
     let (confirmed_gpus, confirmed_len) = close_raw_with(
         gpu_nice,
         owner,
@@ -9121,7 +9118,7 @@ where
         if confirmed_len > 0 {
             let gpu_start = next_retire_gpu_index() % confirmed_len;
             'confirmed_pass: for g_off in 0..confirmed_len {
-                if retire_budget.is_exhausted(&mut now_fn) {
+                if retire_budget.is_exhausted() {
                     set_next_retire_gpu_index((gpu_start + g_off) % confirmed_len);
                     break 'confirmed_pass;
                 }
@@ -9134,7 +9131,7 @@ where
                 }
                 let slot_start = gpu_retire_cursor(gpu) % hi;
                 for off in 0..hi {
-                    if retire_budget.is_exhausted(&mut now_fn) {
+                    if retire_budget.is_exhausted() {
                         set_next_retire_gpu_index((g_idx + 1) % confirmed_len);
                         break 'confirmed_pass;
                     }
@@ -9159,7 +9156,7 @@ where
                         }
                         Err(err) if err == crate::ga10x_gsp::EBUSY => {
                             record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
-                            if retire_budget.is_exhausted(&mut now_fn) {
+                            if retire_budget.is_exhausted() {
                                 set_next_retire_gpu_index((g_idx + 1) % confirmed_len);
                                 break 'confirmed_pass;
                             }
@@ -9265,7 +9262,7 @@ fn step_retained_clients_async_with<T, S, P, C>(
     only_gpu: Option<u32>,
     cooldown_ns: u64,
     probe_timeout_ns: u64,
-    mut now_fn: T,
+    now_fn: T,
     mut start_probe: S,
     mut poll_probe: P,
     cancel_probe: C,
@@ -9277,7 +9274,6 @@ where
     C: FnMut(u32, u32),
 {
     let mut retire_budget = objs::ClientRetireBudget::new(
-        now_fn(),
         ASYNC_RETAINED_TLB_TIMEOUT_US,
         Some(objs::BOUNDED_FREE_TREE_NODES),
     );
@@ -9302,7 +9298,6 @@ fn step_retained_clients_async_inner(
 ) -> u32 {
     use crate::ga10x_gsp::AsyncFreePoll;
     let mut retire_budget = objs::ClientRetireBudget::new(
-        crate::ga10x_gsp::now_ns(),
         ASYNC_RETAINED_TLB_TIMEOUT_US,
         Some(objs::BOUNDED_FREE_TREE_NODES),
     );
@@ -9341,9 +9336,7 @@ fn step_retained_clients_async_inner(
             {
                 mark_client_free_confirmed(gpu, client);
                 finish_confirmed_gpu_client_root_host_state(g, gpu, client);
-                if budget.is_exhausted(&mut crate::ga10x_gsp::now_ns)
-                    || !objs::client_free_with_budget(g, client, budget)
-                {
+                if budget.is_exhausted() || !objs::client_free_with_budget(g, client, budget) {
                     return AsyncFreePoll::Ready(Err(crate::ga10x_gsp::EBUSY));
                 }
                 return AsyncFreePoll::Ready(Ok(0));
@@ -9381,11 +9374,8 @@ pub(crate) fn retry_retained_clients_on_gpu(
         let _ = step_retained_clients_async_inner(gpu_nice, retained_owner, Some(gpu_id));
         return;
     }
-    let mut retire_budget = objs::ClientRetireBudget::new(
-        crate::ga10x_gsp::now_ns(),
-        200_000,
-        Some(objs::BOUNDED_FREE_TREE_NODES),
-    );
+    let mut retire_budget =
+        objs::ClientRetireBudget::new(200_000, Some(objs::BOUNDED_FREE_TREE_NODES));
     retry_retained_clients_for_gpu_raw_with(
         gpu_nice,
         retained_owner,
@@ -16554,7 +16544,7 @@ mod tests {
         // - Phase 2a `cl_conf1` charges 8 nodes and succeeds (0 left -> budget exhausted!).
         // - Phase 2a `cl_conf2` is deferred to the next tick (NOT given a fresh budget!).
         // - Phase 2b `cl_unconf` STILL gets its separate firmware FREE submission!
-        let mut budget = objs::ClientRetireBudget::new(now, ASYNC_RETAINED_TLB_TIMEOUT_US, Some(16));
+        let mut budget = objs::ClientRetireBudget::new(ASYNC_RETAINED_TLB_TIMEOUT_US, Some(16));
         let mut started = Vec::new();
         let delay = step_retained_clients_async_budgeted_with(
             &mut gpu_nice,
@@ -16601,8 +16591,7 @@ mod tests {
         assert!(has_pending_retained_probe(gpu));
 
         // Next tick with a fresh budget retires deferred `cl_conf2`.
-        let mut budget2 =
-            objs::ClientRetireBudget::new(now + 100_000_000, ASYNC_RETAINED_TLB_TIMEOUT_US, Some(16));
+        let mut budget2 = objs::ClientRetireBudget::new(ASYNC_RETAINED_TLB_TIMEOUT_US, Some(16));
         started.clear();
         let _ = step_retained_clients_async_budgeted_with(
             &mut gpu_nice,
