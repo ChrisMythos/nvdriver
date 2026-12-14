@@ -304,11 +304,11 @@ impl Ga10xMem {
     /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
     /// and pulses `NV_UFLUSH_FB_FLUSH` (`BAR0 + 0x70000`) so Display FE and GPU engines observe
     /// updated instance memory and page tables immediately before `tlb_invalidate()`.
-    /// When `deadline_ns` is `Some(d)`, aborts with `Err(ETIMEDOUT)` once `now_ns() > d`.
+    /// When `deadline_ns` is `Some(d)`, aborts with `Err(ETIMEDOUT)` once `now_ns() >= d`.
     /// Returns `Err(ETIMEDOUT)` if the flush busy bits remain set after polling.
     pub fn fb_flush_until(&self, deadline_ns: Option<u64>) -> Result<(), i32> {
         if let Some(deadline) = deadline_ns
-            && crate::ga10x_gsp::now_ns() > deadline
+            && crate::ga10x_gsp::now_ns() >= deadline
         {
             return Err(ETIMEDOUT);
         }
@@ -646,27 +646,29 @@ impl Ga10xMem {
 
     // ---- TLB ----
 
-    fn invalidate_wait_until(&self, deadline_ns: u64) -> Result<(), i32> {
-        if crate::ga10x_gsp::poll_busy_until(deadline_ns, || {
-            self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0
-        }) {
-            Ok(())
+    fn invalidate_wait_until(&self, deadline_ns: u64, allow_at_deadline: bool) -> Result<(), i32> {
+        let ready = || self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0;
+        let ok = if allow_at_deadline {
+            crate::ga10x_gsp::poll_busy_until(deadline_ns, ready)
         } else {
-            Err(ETIMEDOUT)
-        }
+            crate::ga10x_gsp::poll_busy_before(deadline_ns, ready)
+        };
+        if ok { Ok(()) } else { Err(ETIMEDOUT) }
     }
 
     fn invalidate_wait(&self, timeout_us: u64) -> Result<(), i32> {
         let deadline_ns =
             crate::ga10x_gsp::now_ns().saturating_add(timeout_us.saturating_mul(1_000));
-        self.invalidate_wait_until(deadline_ns)
+        self.invalidate_wait_until(deadline_ns, true)
     }
 
     /// TLB invalidate of `pdb` (0 = every PDB) bounded by one absolute monotonic `deadline_ns`
     /// shared across both pre-trigger and post-trigger waits in `VfTlbInvalidate::issue`.
+    /// The pre-trigger wait refuses to issue register writes once `now_ns() >= deadline_ns`;
+    /// the post-trigger wait observes completion up to the deadline without starting another wait.
     #[inline(never)]
     pub fn tlb_invalidate_until(&self, pdb: u64, deadline_ns: u64) -> Result<(), i32> {
-        if crate::ga10x_gsp::now_ns() > deadline_ns {
+        if crate::ga10x_gsp::now_ns() >= deadline_ns {
             return Err(ETIMEDOUT);
         }
         let command = if pdb == 0 {
@@ -674,24 +676,29 @@ impl Ga10xMem {
         } else {
             VfTlbInvalidate::VideoPdb(pdb)
         };
+        let post_trigger = core::cell::Cell::new(false);
         command.issue(
-            || self.invalidate_wait_until(deadline_ns),
+            || {
+                let allow_at_deadline = post_trigger.replace(true);
+                self.invalidate_wait_until(deadline_ns, allow_at_deadline)
+            },
             |reg, value| self.regs.wr(reg, value),
         )
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB) with an aggregate busy-poll bound (`us`).
-    #[inline(never)]
-    pub fn tlb_invalidate_bounded(&self, pdb: u64, timeout_us: u64) -> Result<(), i32> {
-        let deadline_ns =
-            crate::ga10x_gsp::now_ns().saturating_add(timeout_us.saturating_mul(1_000));
-        self.tlb_invalidate_until(pdb, deadline_ns)
-    }
-
-    /// TLB invalidate of `pdb` (0 = every PDB).
+    /// TLB invalidate of `pdb` (0 = every PDB) with the standard 200 ms per-wait timeout
+    /// (preserving pre-existing non-Turing BAR1 setup and live mapping headroom).
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
-        self.tlb_invalidate_bounded(pdb, 200_000)
+        let command = if pdb == 0 {
+            VfTlbInvalidate::AllPdbs
+        } else {
+            VfTlbInvalidate::VideoPdb(pdb)
+        };
+        command.issue(
+            || self.invalidate_wait(200_000),
+            |reg, value| self.regs.wr(reg, value),
+        )
     }
     // ---- page-table entries ----
 

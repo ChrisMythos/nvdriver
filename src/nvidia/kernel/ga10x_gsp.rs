@@ -281,24 +281,36 @@ pub(crate) fn busy_us(us: u32) {
 
 fn poll_busy_until_with(
     deadline_ns: u64,
+    allow_at_deadline: bool,
     mut now_fn: impl FnMut() -> u64,
     mut wait_fn: impl FnMut(),
     mut cond: impl FnMut() -> bool,
 ) -> bool {
     loop {
+        if !allow_at_deadline && now_fn() >= deadline_ns {
+            return false;
+        }
         if cond() {
             return true;
         }
-        if now_fn() > deadline_ns {
-            return cond();
+        if now_fn() >= deadline_ns {
+            return false;
         }
         wait_fn();
     }
 }
 
-/// Busy-polls `cond` until absolute monotonic deadline `deadline_ns`.
+/// Busy-polls `cond` until absolute monotonic deadline `deadline_ns` (observing `cond` once at
+/// the deadline without starting another wait).
 pub(crate) fn poll_busy_until(deadline_ns: u64, cond: impl FnMut() -> bool) -> bool {
-    poll_busy_until_with(deadline_ns, now_ns, || busy_us(1), cond)
+    poll_busy_until_with(deadline_ns, true, now_ns, || busy_us(1), cond)
+}
+
+/// Strict variant of [`poll_busy_until`] for pre-command waits: returns `false` once
+/// `now_ns() >= deadline_ns` so a clear observed at or after expiry never authorizes issuing a
+/// new hardware command.
+pub(crate) fn poll_busy_before(deadline_ns: u64, cond: impl FnMut() -> bool) -> bool {
+    poll_busy_until_with(deadline_ns, false, now_ns, || busy_us(1), cond)
 }
 
 /// Busy-polls `cond` for up to `us` microseconds (short waits).
@@ -6591,6 +6603,7 @@ mod poll_deadline_tests {
         let phase = core::cell::Cell::new(0u32);
         let pre_spins = core::cell::Cell::new(0u32);
         let post_spins = core::cell::Cell::new(0u32);
+        let writes = core::cell::Cell::new(0u32);
 
         let res = fw::VfTlbInvalidate::VideoPdb(0x10_0000).issue(
             || {
@@ -6598,6 +6611,7 @@ mod poll_deadline_tests {
                 phase.set(p + 1);
                 let ok = poll_busy_until_with(
                     deadline_ns,
+                    p > 0,
                     || now_ns.get(),
                     || {
                         // Advance 100 us per spin iteration.
@@ -6615,15 +6629,46 @@ mod poll_deadline_tests {
                 );
                 if ok { Ok(()) } else { Err(ETIMEDOUT) }
             },
-            |_reg, _val| {},
+            |_reg, _val| writes.set(writes.get() + 1),
         );
         assert_eq!(res, Err(ETIMEDOUT));
         assert_eq!(pre_spins.get(), 4, "pre-trigger wait consumed 400 us");
         assert_eq!(
             post_spins.get(),
-            2,
-            "post-trigger wait must stop as soon as shared 500 us deadline expires (not restart 500 us)"
+            1,
+            "post-trigger wait must stop at the shared 500 us deadline without starting another delay"
         );
-        assert_eq!(now_ns.get(), 1_600_000);
+        assert_eq!(now_ns.get(), 1_500_000);
+        assert!(writes.get() > 0, "command was issued before deadline");
+
+        // Pre-trigger reaching the deadline must NOT authorize issuing invalidate register writes,
+        // even if the hardware becomes clear right at expiry.
+        now_ns.set(2_000_000);
+        let deadline2 = now_ns.get() + 500_000;
+        let spins2 = core::cell::Cell::new(0u32);
+        let writes2 = core::cell::Cell::new(0u32);
+        let res2 = fw::VfTlbInvalidate::VideoPdb(0x10_0000).issue(
+            || {
+                let ok = poll_busy_until_with(
+                    deadline2,
+                    false,
+                    || now_ns.get(),
+                    || {
+                        now_ns.set(now_ns.get() + 100_000);
+                        spins2.set(spins2.get() + 1);
+                    },
+                    || spins2.get() >= 5,
+                );
+                if ok { Ok(()) } else { Err(ETIMEDOUT) }
+            },
+            |_reg, _val| writes2.set(writes2.get() + 1),
+        );
+        assert_eq!(res2, Err(ETIMEDOUT));
+        assert_eq!(now_ns.get(), deadline2);
+        assert_eq!(
+            writes2.get(),
+            0,
+            "late pre-trigger clear at deadline must not issue a new invalidate command"
+        );
     }
 }

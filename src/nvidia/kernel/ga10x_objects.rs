@@ -1215,10 +1215,10 @@ pub(crate) fn ensure_device_vas_kernel_side(
     }
 }
 
-/// Default per-pass table-free quota for bounded VAS page-table reclamation.
-/// Small VA spaces finish in one pass while very large spaces yield across retry ticks instead of
-/// holding `nv_rs_rmapi_lock` indefinitely.
-const BOUNDED_FREE_TREE_NODES: u32 = 16;
+/// Default per-pass table-free quota for bounded VAS page-table reclamation on background /
+/// retained-owner retry paths. Small VA spaces finish in one pass while very large spaces yield
+/// across retry ticks instead of holding `nv_rs_rmapi_lock` indefinitely.
+pub(crate) const BOUNDED_FREE_TREE_NODES: u32 = 16;
 
 struct WalkBudget {
     deadline_ns: u64,
@@ -1326,6 +1326,11 @@ fn free_tree_inner<T: FnMut() -> u64>(
                 }
             }
         }
+    }
+    if let Some(b) = budget.as_deref()
+        && b.exhausted(now_fn)
+    {
+        return false;
     }
     g.mem.free(table, 0x1000);
     if let Some(b) = budget.as_deref_mut() {
@@ -2599,7 +2604,7 @@ pub(crate) fn gr_object_alloc(
                             &pa,
                             &ctx,
                             true,
-                            200_000,
+                            crate::ga10x_gsp::now_ns().saturating_add(200_000_000),
                         );
                         return Err(err);
                     }
@@ -2670,7 +2675,7 @@ pub(crate) fn gr_object_alloc(
                 &pa,
                 &ctx,
                 true,
-                200_000,
+                crate::ga10x_gsp::now_ns().saturating_add(200_000_000),
             );
             return st;
         }
@@ -3261,14 +3266,14 @@ fn client_free_bounded_with<T>(
     g: &mut Ga10xGpu,
     client: u32,
     tlb_timeout_us: u64,
-    node_quota: u32,
+    node_quota: Option<u32>,
     mut now_fn: T,
 ) -> bool
 where
     T: FnMut() -> u64,
 {
     let deadline_ns = now_fn().saturating_add(tlb_timeout_us.saturating_mul(1_000));
-    let mut walk_budget = WalkBudget::new(deadline_ns, node_quota);
+    let mut walk_budget = node_quota.map(|q| WalkBudget::new(deadline_ns, q));
     let check_budget = |started_any: bool, now_fn: &mut T| -> bool {
         if tlb_timeout_us == 0 {
             return !started_any;
@@ -3311,7 +3316,7 @@ where
                 return false;
             }
             did_work = true;
-            if !vas_release_until(g, i, deadline_ns, Some(&mut walk_budget), &mut now_fn) {
+            if !vas_release_until(g, i, deadline_ns, walk_budget.as_mut(), &mut now_fn) {
                 return false;
             }
         }
@@ -3328,7 +3333,7 @@ where
             0,
             0,
             deadline_ns,
-            Some(&mut walk_budget),
+            walk_budget.as_mut(),
             &mut now_fn,
         ) {
             return false;
@@ -3339,18 +3344,23 @@ where
 
 /// A client went away in GSP-RM (with everything below it).
 /// Frees kernel-side objects for `client`, enforcing one aggregate absolute deadline
-/// (`tlb_timeout_us`) across FB flushes, both pre- and post-trigger TLB invalidate waits, and a
-/// resumable page-table walk quota (`BOUNDED_FREE_TREE_NODES`) so callers holding
-/// `nv_rs_rmapi_lock` never spin unboundedly. Unfinished channels, TSGs, VAS roots, and
-/// partially-walked page tables remain tracked for the next bounded retry tick. Returns `true`
-/// when every object of `client` and all quarantined VAS/context backings on `g` have retired.
+/// (`tlb_timeout_us`) across FB flushes and both pre- and post-trigger TLB invalidate waits.
+/// When `node_quota` is `Some(q)` (background/retained retry paths), page-table reclamation also
+/// yields after freeing `q` tables or hitting `deadline_ns` so `nv_rs_rmapi_lock` is never held
+/// across huge trees; explicit synchronous `RM_FREE` passes `None` so healthy large VA spaces
+/// complete in one call once TLB invalidation succeeds.
 #[inline(never)]
-pub(crate) fn client_free_bounded(g: &mut Ga10xGpu, client: u32, tlb_timeout_us: u64) -> bool {
+pub(crate) fn client_free_bounded(
+    g: &mut Ga10xGpu,
+    client: u32,
+    tlb_timeout_us: u64,
+    node_quota: Option<u32>,
+) -> bool {
     client_free_bounded_with(
         g,
         client,
         tlb_timeout_us,
-        BOUNDED_FREE_TREE_NODES,
+        node_quota,
         crate::ga10x_gsp::now_ns,
     )
 }
@@ -3639,7 +3649,7 @@ mod tests {
                 // First pass stops immediately after chan[0]'s missed TLB wait, bounding the
                 // pass under `nv_rs_rmapi_lock` while keeping tsg[0] live & pinned for retry!
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
-                let retired = client_free_bounded(g, client, 500);
+                let retired = client_free_bounded(g, client, 500, Some(BOUNDED_FREE_TREE_NODES));
                 assert!(!retired, "client must not report released while ctx TLB inval failed");
                 assert!(!g.objs.unretired_ctx_oom);
                 assert_eq!(g.objs.unretired_ctx.len(), 1);
@@ -3651,7 +3661,7 @@ mod tests {
 
                 // Second pass while invalidation still fails resumes at tsg[0], quarantines
                 // tsg_pa as well, and keeps both context backings owned.
-                assert!(!client_free_bounded(g, client, 500));
+                assert!(!client_free_bounded(g, client, 500, Some(BOUNDED_FREE_TREE_NODES)));
                 assert_eq!(g.objs.unretired_ctx.len(), 2);
                 assert_eq!(g.objs.tsg[0].handle, 0);
                 assert_eq!(bitmap[0], 0b011);
@@ -3659,7 +3669,7 @@ mod tests {
                 // Once TLB invalidation succeeds, client_free_bounded finishes retiring both
                 // quarantined context backings and frees them cleanly.
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
-                assert!(client_free_bounded(g, client, 500));
+                assert!(client_free_bounded(g, client, 500, Some(BOUNDED_FREE_TREE_NODES)));
                 assert!(!is_vas_space_unretired(g, 0, 0));
                 assert_eq!(bitmap[0], 0);
                 TEST_TLB_INVAL_OK.with(|c| c.set(None));
@@ -3722,11 +3732,12 @@ mod tests {
                 // the next retry tick.
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
                 let mut ticks = 0u64;
-                let done_pass1 = client_free_bounded_with(g, client, 500, BOUNDED_FREE_TREE_NODES, || {
-                    let t = ticks;
-                    ticks = ticks.saturating_add(300_000); // +300 us per clock read
-                    t
-                });
+                let done_pass1 =
+                    client_free_bounded_with(g, client, 500, Some(BOUNDED_FREE_TREE_NODES), || {
+                        let t = ticks;
+                        ticks = ticks.saturating_add(300_000); // +300 us per clock read
+                        t
+                    });
                 assert!(!done_pass1, "exhausted aggregate budget must stop pass early");
                 assert_eq!(g.objs.chan[0].handle, 0);
                 assert_ne!(g.objs.chan[1].handle, 0, "chan[1] must stay live & pinned for retry");
@@ -3734,8 +3745,13 @@ mod tests {
                 assert_eq!(bitmap[0], 0b11_1100, "only chan[0] backing should be freed on pass 1");
 
                 // Next pass with ample remaining budget finishes chan[1], chan[2], and vas[0].
-                let done_pass2 =
-                    client_free_bounded_with(g, client, 500, BOUNDED_FREE_TREE_NODES, || 1_000_000);
+                let done_pass2 = client_free_bounded_with(
+                    g,
+                    client,
+                    500,
+                    Some(BOUNDED_FREE_TREE_NODES),
+                    || 1_000_000,
+                );
                 assert!(done_pass2, "small remaining client work must finish on next pass");
                 assert_eq!(g.objs.chan[1].handle, 0);
                 assert_eq!(g.objs.chan[2].handle, 0);
@@ -3795,33 +3811,66 @@ mod tests {
                 // Quota of 3 tables per pass: pass 1 invalidates TLB once, frees 3 leaf PTs,
                 // zeroes their PDEs, and leaves `root` tracked in `unretired_vas` with
                 // `tlb_invalidated = true`.
-                assert!(!client_free_bounded_with(g, client, 500, 3, || 1_000_000));
+                assert!(!client_free_bounded_with(g, client, 500, Some(3), || 1_000_000));
                 assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
                 assert!(is_vas_space_unretired(g, root, space_id));
                 assert!(!has_retired_vas(g, root, space_id));
                 assert_eq!(g.mem.int_used, 7 * 0x1000);
                 assert_eq!(bitmap[0] & 1, 1, "root must stay allocated until walk finishes");
 
-                // Pass 2 resumes directly from the remaining PDEs WITHOUT re-invalidating TLB.
-                assert!(!client_free_bounded_with(g, client, 500, 3, || 2_000_000));
+                // Pass 2 resumes directly from the remaining 3 leaf PTs WITHOUT re-invalidating
+                // TLB, and stops before freeing PD0 (charging directory frees against quota!).
+                assert!(!client_free_bounded_with(g, client, 500, Some(3), || 2_000_000));
                 assert_eq!(
                     TEST_TLB_INVAL_CALLS.with(|c| c.get()),
                     1,
                     "resumed walk must not re-run TLB invalidation"
                 );
+                assert_eq!(
+                    g.mem.int_used,
+                    4 * 0x1000,
+                    "directory free must respect remaining node quota (PD0..PD3 stay until next pass)"
+                );
                 assert!(is_vas_space_unretired(g, root, space_id));
                 assert_eq!(bitmap[0] & 1, 1, "root still pinned while directories remain");
 
-                // Pass 3 finishes the remaining directory tables and frees `root`.
-                assert!(client_free_bounded_with(g, client, 500, 4, || 3_000_000));
+                // Pass 3 finishes the remaining 4 directory tables (PD0..PD3) and frees `root`.
+                assert!(client_free_bounded_with(g, client, 500, Some(4), || 3_000_000));
                 assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
                 assert!(!is_vas_space_unretired(g, root, space_id));
                 assert!(has_retired_vas(g, root, space_id));
                 assert_eq!(bitmap[0], 0);
                 assert_eq!(g.mem.int_used, 0);
 
-                // Small tree (<= BOUNDED_FREE_TREE_NODES) completes in a single pass.
+                // Large tree (21 tables > BOUNDED_FREE_TREE_NODES) with `node_quota: None`
+                // (explicit synchronous RM_FREE) finishes in a single call once TLB invalidates.
+                let mut big_bitmap = [(1u64 << 21) - 1; 1];
+                g.mem.test_set_pool(base, 32, big_bitmap.as_mut_ptr());
+                g.mem.int_used = 21 * 0x1000;
+                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
+                pt_wr64(g, root, v2_pde(pd2));
+                pt_wr64(g, pd2, v2_pde(pd1));
+                pt_wr64(g, pd1, v2_pde(pd0));
+                for k in 0..17u64 {
+                    pt_wr64(g, pd0 + k * 16, v2_pde(base + (4 + k) * 0x1000));
+                }
+                g.objs.vas[0] = Vas {
+                    client,
+                    parent: client,
+                    handle: vas_handle,
+                    gsp_handle: vas_handle,
+                    retained: false,
+                    root,
+                    space_id: space_id + 1,
+                };
+                assert!(client_free_bounded_with(g, client, 500, None, || 4_000_000));
+                assert_eq!(big_bitmap[0], 0);
+                assert_eq!(g.mem.int_used, 0);
+                assert!(has_retired_vas(g, root, space_id + 1));
+
+                // Small tree (<= BOUNDED_FREE_TREE_NODES) completes in a single bounded pass.
                 bitmap[0] = 0b1_1111;
+                g.mem.test_set_pool(base, 16, bitmap.as_mut_ptr());
                 g.mem.int_used = 5 * 0x1000;
                 TEST_PT_MEM.with(|m| m.borrow_mut().clear());
                 pt_wr64(g, root, v2_pde(pd2));
@@ -3835,18 +3884,18 @@ mod tests {
                     gsp_handle: vas_handle,
                     retained: false,
                     root,
-                    space_id: space_id + 1,
+                    space_id: space_id + 2,
                 };
                 assert!(client_free_bounded_with(
                     g,
                     client,
                     500,
-                    BOUNDED_FREE_TREE_NODES,
-                    || 4_000_000,
+                    Some(BOUNDED_FREE_TREE_NODES),
+                    || 5_000_000,
                 ));
                 assert_eq!(bitmap[0], 0);
                 assert_eq!(g.mem.int_used, 0);
-                assert!(has_retired_vas(g, root, space_id + 1));
+                assert!(has_retired_vas(g, root, space_id + 2));
 
                 TEST_PT_MEM.with(|m| m.borrow_mut().clear());
                 TEST_TLB_INVAL_OK.with(|c| c.set(None));
