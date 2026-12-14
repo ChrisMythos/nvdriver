@@ -7519,3 +7519,91 @@ fn unmap_external_pre_unmap_timeout_keeps_mapping_records_and_avoids_quarantine(
         vec![(base, base + page), (base + 2 * page, base + len)]
     );
 }
+
+#[test]
+fn remove_gpu_va_space_continues_teardown_on_pre_unmap_split_failure() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000u64;
+    let len = 0x2000u64;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            len,
+        ),
+        0
+    );
+    let attrs = [attributes(&UUID_A, [0; 5])];
+    assert_eq!(map(&mut file, &mut mock, base, len, &attrs, 1), 0);
+    mock.taken();
+
+    // Even when per-mapping unmap hits PreUnmapFailed(NO_MEMORY) during file teardown,
+    // remove_gpu_va_space must drop the records, destroy the GPU VA space, and release the GPU.
+    mock.pre_unmap_fail = Some(status::NO_MEMORY);
+    assert!(file.release(&mut mock).is_ok());
+    let log = mock.taken();
+    assert!(
+        log.iter().any(|m| m == "destroy_gpu_va_space 101"),
+        "teardown must still call destroy_gpu_va_space: {log:?}"
+    );
+    assert!(
+        log.iter().any(|m| m == "release_gpu 0"),
+        "teardown must still release retained GPU: {log:?}"
+    );
+}
+
+#[test]
+fn external_replace_prepares_whole_interval_including_gap_between_records() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000u64;
+    let total = 0x40_1000u64; // [base, base+4K), 4 MiB gap, [base+4MiB, base+4MiB+4K)
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            total,
+        ),
+        0
+    );
+    let attrs = [attributes(&UUID_A, [0; 5])];
+    assert_eq!(map(&mut file, &mut mock, base, 0x1000, &attrs, 1), 0);
+    assert_eq!(
+        map(&mut file, &mut mock, base + 0x40_0000, 0x1000, &attrs, 1),
+        0
+    );
+    mock.taken();
+
+    // Replacing the spanning interval [base, base + total) must prepare the whole interval
+    // (including the gap 2 MiB window) before unmapping either existing record.
+    mock.fail = Some((
+        "prepare_external_replace_tables 101 200000000 401000",
+        status::NO_MEMORY,
+    ));
+    assert_eq!(
+        map(&mut file, &mut mock, base, total, &attrs, 1),
+        status::NO_MEMORY.0
+    );
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, base, base + 0x1000 - 1, 0),
+            (0, base + 0x40_0000, base + 0x40_1000 - 1, 0),
+        ]
+    );
+    let log = mock.taken();
+    assert!(
+        !log.iter().any(|m| m.starts_with("unmap_external")),
+        "failed whole-interval prepare must preserve existing mappings: {log:?}"
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|m| m.starts_with("prepare_external_replace_tables"))
+            .count(),
+        1,
+        "expected a single whole-interval prepare_external_replace_tables call: {log:?}"
+    );
+}

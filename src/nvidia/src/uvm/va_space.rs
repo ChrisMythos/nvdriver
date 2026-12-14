@@ -1676,15 +1676,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         // A kept tree may still be walked: its mappings keep their memory.
-        // PreUnmapFailed: a boundary split failed and the remaining mappings stay; any
-        // PostUnmapUnconfirmed status is an unconfirmed invalidate of a tree teardown retires anyway.
+        // The tree is destroyed below (or kept whole), which retires every remaining PTE, so
+        // neither a pre-unmap split failure nor an unconfirmed invalidate stops teardown.
         if matches!(
             self.unmap_maps_within(backend, gpu, (!keep).then_some(token), !keep, 0, u64::MAX)?,
             UnmapOutcome::PreUnmapFailed(_)
         ) {
-            return Err(Unavailable(
-                "failed to unmap external mappings during GPU VA space teardown",
-            ));
+            let (first, last) = self.maps_within(gpu, 0, u64::MAX);
+            self.remove_maps(first, last);
         }
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
             let length = range.end - range.start + 1;
@@ -2050,8 +2049,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// Prepares any boundary page-table splits (and, when `replace` is `Some((memory, offset))`,
-    /// small-table pre-allocations for existing overlapping mappings) across `self.maps[first..last]`
-    /// overlapping `[base, end]` before any `unmap_external` or `maps` mutation runs.
+    /// small-table pre-allocations across the whole replacement interval `[base, end]`, including
+    /// any gap 2 MiB windows between overlapping records) before any `unmap_external` or `maps`
+    /// mutation runs.
     #[allow(clippy::too_many_arguments)]
     fn prepare_unmap_external_in_range(
         &self,
@@ -2063,26 +2063,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         end: u64,
         replace: Option<(&RmUserObject, u64)>,
     ) -> Result<NvStatus, Unavailable> {
-        let mut prepare_subrange = |sub_base: u64, sub_len: u64| -> Result<NvStatus, Unavailable> {
-            let st = backend.prepare_unmap_external_split(token, sub_base, sub_len)?;
-            if st != status::OK {
-                return Ok(st);
-            }
-            if let Some((memory, offset)) = replace {
-                let sub_offset = offset.saturating_add(sub_base - base);
-                let st = backend.prepare_external_replace_tables(
-                    token, sub_base, sub_len, memory, sub_offset,
-                )?;
-                if st != status::OK {
-                    return Ok(st);
-                }
-            }
-            Ok(status::OK)
-        };
         let head = self.maps[first];
         let mut whole = first;
         if head.start < base {
-            let st = prepare_subrange(base, head.end - base + 1)?;
+            let st = backend.prepare_unmap_external_split(token, base, head.end - base + 1)?;
             if st != status::OK {
                 return Ok(st);
             }
@@ -2092,13 +2076,27 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let trim_tail = tail.end > end && last > whole;
         let whole_end = if trim_tail { last - 1 } else { last };
         for map in &self.maps[whole..whole_end] {
-            let st = prepare_subrange(map.start, map.end - map.start + 1)?;
+            let st =
+                backend.prepare_unmap_external_split(token, map.start, map.end - map.start + 1)?;
             if st != status::OK {
                 return Ok(st);
             }
         }
         if trim_tail {
-            let st = prepare_subrange(tail.start, end - tail.start + 1)?;
+            let st =
+                backend.prepare_unmap_external_split(token, tail.start, end - tail.start + 1)?;
+            if st != status::OK {
+                return Ok(st);
+            }
+        }
+        if let Some((memory, offset)) = replace {
+            let st = backend.prepare_external_replace_tables(
+                token,
+                base,
+                end - base + 1,
+                memory,
+                offset,
+            )?;
             if st != status::OK {
                 return Ok(st);
             }
