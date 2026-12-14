@@ -6234,9 +6234,13 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 		if (h != head && oh->hw_dpy_id != new_dpy_id)
 			continue;
 		if (kms_head_needs_quiesce(oh) || (h != head && oh->hw_switch_pending)) {
+			u32 put_before = dev->core_put;
+
 			if (!kms_hw_detach_head_core(dev, h)) {
-				oh->hw_detach_pending = true;
-				oh->hw_switch_pending = false;
+				if (dev->core_put != put_before) {
+					oh->hw_detach_pending = true;
+					oh->hw_switch_pending = false;
+				}
 				if (oh->hw_dsc_enabled && oh->hw_dpy_id != 0)
 					kms_dp_mark_dsc_cleanup(dev, oh->hw_dpy_id,
 								oh->hw_dpy_id,

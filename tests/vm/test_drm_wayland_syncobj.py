@@ -2486,6 +2486,7 @@ static u32 dp_train_calls = 0;
 static bool dp_train_fail = false;
 static u32 core_kickoff_calls = 0, core_last_kickoff_put = 0, win_kickoff_calls = 0;
 static u32 monitor_power_off_calls = 0, monitor_power_off_last_dpy = 0;
+static u32 monitor_power_off_attempts = 0, monitor_power_off_attempt_last_dpy = 0;
 static int mock_monitor_power_off_rc = 0;
 static u32 bar1_lut_read_flushes = 0;
 static const u8 *g_lut_bar1_base = NULL;
@@ -2682,6 +2683,8 @@ static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hb, const struc
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 id, bool on) {
     (void)d;
     if (!on) {
+        monitor_power_off_attempts++;
+        monitor_power_off_attempt_last_dpy = id;
         if (mock_monitor_power_off_rc != 0)
             return mock_monitor_power_off_rc;
         monitor_power_off_calls++;
@@ -3583,17 +3586,88 @@ int main(void) {
     c.enable = 0; c.head = 1;
     assert(kms_commit_head(&dev, &c) == 0);
 
+    /* Branch 1c-timeout: first Core wait (prior switch to B) succeeds, second Core wait (after
+     * B's detach kickoff in kms_hw_detach_head_core) times out -> must return -EBUSY, keep B
+     * powered on with cleanup record intact, and power off B once on retry after detach settles! */
+    dev.core_put = 0; dev.win_put[0] = 0; dev.win_put[1] = 0;
+    assert(kms_vrr_record_pending_power_off(&dev, 0x200U, 0U));
+    c.enable = 1; c.head = 1; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
+    assert(kms_commit_head(&dev, &c) == 0 && dev.heads[1].hw_active);
+    pb_wait_idle_ok = false;
+    c.enable = 1; c.head = 1; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+    assert(kms_commit_head(&dev, &c) == -EBUSY && dev.heads[1].hw_switch_pending);
+    pwroff_before = monitor_power_off_calls;
+    c.enable = 0; c.head = 0;
+    assert(kms_commit_head(&dev, &c) == 0 && monitor_power_off_calls == pwroff_before);
+    pb_wait_idle_ok = true;
+    pb_wait_idle_calls = 0;
+    pb_wait_idle_fail_on_call = 2; /* Call 1: pre-detach idle OK; Call 2: B detach kickoff wait times out */
+    c.enable = 1; c.head = 1; c.dpy_id = 0x300U; c.sor_index = 2U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+    assert(kms_commit_head(&dev, &c) == -EBUSY && c.out_applied == 1U);
+    assert(pb_wait_idle_calls == 2);
+    assert(!dev.heads[1].hw_switch_pending && dev.heads[1].hw_detach_pending &&
+           dev.heads[1].hw_dpy_id == 0x200U);
+    assert(monitor_power_off_calls == pwroff_before);
+    assert(kms_vrr_find_pending_cleanup(&dev, 0x200U) != NULL);
+    /* Core completes detach -> retry commit to C powers off B exactly once and clears record! */
+    pb_wait_idle_fail_on_call = 0;
+    assert(kms_commit_head(&dev, &c) == 0 && dev.heads[1].hw_active &&
+           !dev.heads[1].hw_detach_pending && !dev.heads[1].hw_switch_pending &&
+           dev.heads[1].hw_dpy_id == 0x300U);
+    assert(monitor_power_off_calls == pwroff_before + 1 && monitor_power_off_last_dpy == 0x200U);
+    assert(kms_vrr_find_pending_cleanup(&dev, 0x200U) == NULL);
+    c.enable = 0; c.head = 1;
+    assert(kms_commit_head(&dev, &c) == 0);
+
+    /* Branch 1d: cross-head quiesce fails BEFORE submitting a detach (Core push buffer full) ->
+     * must keep oh->hw_switch_pending set and oh->hw_detach_pending clear so a later modeset on
+     * head 1 still submits Core detach before tearing down / powering off B! */
+    dev.core_put = 0; dev.win_put[0] = 0; dev.win_put[1] = 0;
+    assert(kms_vrr_record_pending_power_off(&dev, 0x200U, 0U));
+    c.enable = 1; c.head = 1; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
+    assert(kms_commit_head(&dev, &c) == 0 && dev.heads[1].hw_active);
+    pb_wait_idle_ok = false;
+    c.enable = 1; c.head = 1; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+    assert(kms_commit_head(&dev, &c) == -EBUSY && dev.heads[1].hw_switch_pending);
+    pb_wait_idle_ok = true;
+    pb_room_fail = true;
+    c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+    assert(kms_commit_head(&dev, &c) == -EBUSY);
+    assert(dev.heads[1].hw_switch_pending && !dev.heads[1].hw_detach_pending);
+    pb_room_fail = false;
+    /* Subsequent head 1 modeset to C must still submit Core detach (core_kickoff_calls increments
+     * for detach + modeset) before powering off B! */
+    {
+        u32 kickoffs_before = core_kickoff_calls;
+        pwroff_before = monitor_power_off_calls;
+        c.enable = 1; c.head = 1; c.dpy_id = 0x300U; c.sor_index = 2U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[1].hw_active &&
+               !dev.heads[1].hw_switch_pending && dev.heads[1].hw_dpy_id == 0x300U);
+        assert(core_kickoff_calls >= kickoffs_before + 2);
+        assert(monitor_power_off_calls == pwroff_before + 1 && monitor_power_off_last_dpy == 0x200U);
+    }
+    c.enable = 0; c.head = 1;
+    assert(kms_commit_head(&dev, &c) == 0);
+
     /* PR #1233 r4 Finding 2: cancel deferred power-off intent on a pending detach when explicit
      * DPMS-on succeeds before any cleanup record exists, while preserving retry without DPMS-on
      * and preserving VRR teardown state. */
     /* Branch 2a: fixed-rate detach times out + RM rejects power-off -> DPMS-on cancels intent ->
      * Core catches up + modeset to B sends ZERO power-off to A. */
+    dev.core_put = 0; dev.win_put[0] = 0; dev.win_put[1] = 0;
     c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
     assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active);
     pb_wait_idle_ok = false;
     mock_monitor_power_off_rc = -EIO;
-    c.enable = 0; c.head = 0;
-    assert(kms_commit_head(&dev, &c) == -EBUSY);
+    {
+        u32 attempts_before = monitor_power_off_attempts;
+        pwroff_before = monitor_power_off_calls;
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) == -EBUSY);
+        assert(monitor_power_off_attempts == attempts_before + 1 &&
+               monitor_power_off_attempt_last_dpy == 0x100U);
+        assert(monitor_power_off_calls == pwroff_before);
+    }
     assert(dev.heads[0].hw_detach_pending && dev.heads[0].hw_detach_power_off_pending);
     assert(kms_vrr_find_pending_cleanup(&dev, 0x100U) == NULL);
     /* Explicit DPMS-on for A clears pending-detach power-off intent without clearing hw_detach_pending. */
@@ -3601,11 +3675,15 @@ int main(void) {
     assert(dev.heads[0].hw_detach_pending && !dev.heads[0].hw_detach_power_off_pending);
     pb_wait_idle_ok = true;
     mock_monitor_power_off_rc = 0;
-    pwroff_before = monitor_power_off_calls;
-    c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
-    assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active &&
-           !dev.heads[0].hw_detach_pending && dev.heads[0].hw_dpy_id == 0x200U);
-    assert(monitor_power_off_calls == pwroff_before);
+    {
+        u32 attempts_before = monitor_power_off_attempts;
+        pwroff_before = monitor_power_off_calls;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active &&
+               !dev.heads[0].hw_detach_pending && dev.heads[0].hw_dpy_id == 0x200U);
+        assert(monitor_power_off_attempts == attempts_before);
+        assert(monitor_power_off_calls == pwroff_before);
+    }
     assert(kms_vrr_find_pending_cleanup(&dev, 0x100U) == NULL);
     c.enable = 0; c.head = 0;
     assert(kms_commit_head(&dev, &c) == 0);
@@ -3616,16 +3694,28 @@ int main(void) {
     assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active);
     pb_wait_idle_ok = false;
     mock_monitor_power_off_rc = -EIO;
-    c.enable = 0; c.head = 0;
-    assert(kms_commit_head(&dev, &c) == -EBUSY);
+    {
+        u32 attempts_before = monitor_power_off_attempts;
+        pwroff_before = monitor_power_off_calls;
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) == -EBUSY);
+        assert(monitor_power_off_attempts == attempts_before + 1 &&
+               monitor_power_off_attempt_last_dpy == 0x100U);
+        assert(monitor_power_off_calls == pwroff_before);
+    }
     assert(dev.heads[0].hw_detach_pending && dev.heads[0].hw_detach_power_off_pending);
     pb_wait_idle_ok = true;
     mock_monitor_power_off_rc = 0;
-    pwroff_before = monitor_power_off_calls;
-    c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
-    assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active &&
-           !dev.heads[0].hw_detach_pending && !dev.heads[0].hw_detach_power_off_pending);
-    assert(monitor_power_off_calls == pwroff_before + 1 && monitor_power_off_last_dpy == 0x100U);
+    {
+        u32 attempts_before = monitor_power_off_attempts;
+        pwroff_before = monitor_power_off_calls;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active &&
+               !dev.heads[0].hw_detach_pending && !dev.heads[0].hw_detach_power_off_pending);
+        assert(monitor_power_off_attempts == attempts_before + 1 &&
+               monitor_power_off_attempt_last_dpy == 0x100U);
+        assert(monitor_power_off_calls == pwroff_before + 1 && monitor_power_off_last_dpy == 0x100U);
+    }
     c.enable = 0; c.head = 0;
     assert(kms_commit_head(&dev, &c) == 0);
 
