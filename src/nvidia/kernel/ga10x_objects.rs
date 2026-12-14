@@ -175,6 +175,8 @@ impl Vas {
 /// Quarantined VA space awaiting TLB invalidation and/or resumable bounded page-table reclamation.
 #[derive(Clone, Copy)]
 struct UnretiredVas {
+    /// Owning RM client handle, or `0` when shared/unknown (blocks any client's completion).
+    client: u32,
     root: u64,
     space_id: u64,
     /// `true` once FB flush + TLB invalidation has already succeeded for `root` and only
@@ -184,9 +186,30 @@ struct UnretiredVas {
 
 impl UnretiredVas {
     const EMPTY: Self = Self {
+        client: 0,
         root: 0,
         space_id: 0,
         tlb_invalidated: false,
+    };
+}
+
+/// Quarantined VRAM context backing awaiting FB flush + TLB invalidation before `g.mem.free`.
+#[derive(Clone, Copy)]
+struct UnretiredCtx {
+    /// Owning RM client handle, or `0` when global/unowned.
+    client: u32,
+    /// VA root the backing was mapped into, or `0` when a global TLB invalidation is required.
+    root: u64,
+    pa: u64,
+    size: u64,
+}
+
+impl UnretiredCtx {
+    const EMPTY: Self = Self {
+        client: 0,
+        root: 0,
+        pa: 0,
+        size: 0,
     };
 }
 
@@ -205,10 +228,10 @@ pub(crate) struct Objects {
     /// Defensive fallback set only if kernel-heap growth fails when quarantining a root;
     /// forces global TLB invalidation on retry.
     unretired_vas_oom: bool,
-    /// VRAM context backings (`(root, pa, size)`) unmapped from a VAS whose bounded FB flush /
-    /// TLB invalidation timed out, retained until invalidation succeeds so `g.mem` cannot reuse
-    /// pages still cached in GPU TLBs. `root == 0` requires a global TLB invalidation.
-    unretired_ctx: KernelVec<(u64, u64, u64)>,
+    /// VRAM context backings unmapped from a VAS whose bounded FB flush / TLB invalidation timed
+    /// out, retained until invalidation succeeds so `g.mem` cannot reuse pages still cached in
+    /// GPU TLBs. `root == 0` requires a global TLB invalidation.
+    unretired_ctx: KernelVec<UnretiredCtx>,
     /// Defensive fallback set only if kernel-heap growth fails when quarantining context backing;
     /// forces global TLB invalidation on retry (the untracked pages stay leaked until GPU reset).
     unretired_ctx_oom: bool,
@@ -785,16 +808,18 @@ pub(crate) fn has_retired_vas(g: &Ga10xGpu, root: u64, space_id: u64) -> bool {
         && !is_vas_space_unretired(g, root, space_id)
 }
 
-/// Returns `true` if any quarantined context backing is awaiting TLB invalidation for `root`
-/// (or globally when `root == 0` or an entry requires global invalidation).
-fn has_unretired_ctx(g: &Ga10xGpu, root: u64) -> bool {
+/// Returns `true` if any quarantined context backing is awaiting TLB invalidation for
+/// `(root, client)` (`root == 0` matches any root; `client == 0` matches any client; unowned
+/// entries with `entry.client == 0` and OOM fallbacks match every client).
+fn has_unretired_ctx_for(g: &Ga10xGpu, root: u64, client: u32) -> bool {
     if g.objs.unretired_ctx_oom {
         return true;
     }
-    g.objs
-        .unretired_ctx
-        .iter()
-        .any(|&(r, pa, _)| pa != 0 && (root == 0 || r == 0 || r == root))
+    g.objs.unretired_ctx.iter().any(|u| {
+        u.pa != 0
+            && (client == 0 || u.client == 0 || u.client == client)
+            && (root == 0 || u.root == 0 || u.root == root)
+    })
 }
 
 #[cfg(test)]
@@ -860,15 +885,25 @@ fn unmap_ctx_range(g: &mut Ga10xGpu, root: u64, va: u64, len: u64) {
     }
 }
 
-/// Returns `true` if `(root, space_id)` (or any context backing mapped under `root`) is still
-/// quarantined awaiting TLB invalidation.
-pub(crate) fn is_vas_space_unretired(g: &Ga10xGpu, root: u64, space_id: u64) -> bool {
-    if g.objs.unretired_vas_oom || has_unretired_ctx(g, root) {
+/// Returns `true` if `(root, space_id)` (or any context backing mapped under `root`) owned by
+/// `client` (or unowned / global when `client == 0`, `entry.client == 0`, or OOM) is still
+/// quarantined awaiting TLB invalidation or bounded page-table reclamation.
+fn is_vas_space_unretired_for(g: &Ga10xGpu, root: u64, space_id: u64, client: u32) -> bool {
+    if g.objs.unretired_vas_oom || has_unretired_ctx_for(g, root, client) {
         return true;
     }
     g.objs.unretired_vas.iter().any(|u| {
-        u.root != 0 && (root == 0 || u.root == root) && (space_id == 0 || u.space_id == space_id)
+        u.root != 0
+            && (client == 0 || u.client == 0 || u.client == client)
+            && (root == 0 || u.root == root)
+            && (space_id == 0 || u.space_id == space_id)
     })
+}
+
+/// Returns `true` if `(root, space_id)` (or any context backing mapped under `root`) is still
+/// quarantined awaiting TLB invalidation.
+pub(crate) fn is_vas_space_unretired(g: &Ga10xGpu, root: u64, space_id: u64) -> bool {
+    is_vas_space_unretired_for(g, root, space_id, 0)
 }
 
 /// Returns `true` if `g` has any live implicit device default VA space or quarantined unretired
@@ -884,68 +919,115 @@ pub(crate) fn has_any_device_default_vas(g: &Ga10xGpu) -> bool {
 }
 
 /// Retries FB flush + TLB invalidation and/or resumable page-table freeing for quarantined
-/// `(root, space_id)` VA roots and context backings under one absolute `deadline_ns` and optional
-/// page-table `WalkBudget`. Returns `None` if nothing is quarantined, `Some(true)` once retired
-/// (and backing freed), or `Some(false)` if invalidation or page-table freeing remains pending.
+/// `(root, space_id)` VA roots and context backings scoped to `client_filter` (`0` = any client,
+/// nonzero = entries owned by `client_filter` plus unowned `client == 0` / OOM fallbacks) under
+/// one absolute `deadline_ns` and optional page-table `WalkBudget`. Returns `None` if nothing
+/// matching is quarantined, `Some(true)` once matching entries retire, or `Some(false)` if
+/// invalidation or page-table freeing remains pending.
 #[inline(never)]
 fn retry_unretired_vas_until<T: FnMut() -> u64>(
     g: &mut Ga10xGpu,
     root: u64,
     space_id: u64,
+    client_filter: u32,
     deadline_ns: u64,
     mut budget: Option<&mut WalkBudget>,
     now_fn: &mut T,
 ) -> Option<bool> {
-    if !is_vas_space_unretired(g, root, space_id) {
+    if !is_vas_space_unretired_for(g, root, space_id, client_filter) {
         return None;
     }
-    let global = g.objs.unretired_vas_oom
+    let client_matches = |owner: u32| client_filter == 0 || owner == 0 || owner == client_filter;
+    let vas_matches = |u: UnretiredVas| {
+        u.root != 0
+            && client_matches(u.client)
+            && (root == 0 || u.root == root)
+            && (space_id == 0 || u.space_id == space_id)
+    };
+    let ctx_matches = |u: UnretiredCtx| {
+        u.pa != 0 && client_matches(u.client) && (root == 0 || u.root == 0 || u.root == root)
+    };
+    let global_inval = g.objs.unretired_vas_oom
         || g.objs.unretired_ctx_oom
-        || root == 0
+        || (client_filter == 0 && root == 0)
         || g.objs
             .unretired_ctx
             .iter()
-            .any(|&(r, pa, _)| pa != 0 && r == 0);
-    let mut matched = root == 0 || g.objs.unretired_vas_oom || g.objs.unretired_ctx_oom;
+            .any(|&u| ctx_matches(u) && u.root == 0);
     let needs_tlb_inval = g.objs.unretired_vas_oom
-        || has_unretired_ctx(g, if global { 0 } else { root })
-        || g.objs.unretired_vas.iter().any(|u| {
-            u.root != 0
-                && !u.tlb_invalidated
-                && (global || (u.root == root && (space_id == 0 || u.space_id == space_id)))
-        });
+        || g.objs.unretired_ctx_oom
+        || g.objs.unretired_ctx.iter().any(|&u| ctx_matches(u))
+        || g.objs
+            .unretired_vas
+            .iter()
+            .any(|&u| vas_matches(u) && !u.tlb_invalidated);
     if needs_tlb_inval {
-        let inv_root = if global { 0 } else { root };
+        let inv_root = if global_inval {
+            0
+        } else if root != 0 {
+            root
+        } else {
+            let mut single: Option<u64> = None;
+            let mut multi = false;
+            for &u in g.objs.unretired_vas.iter() {
+                if vas_matches(u) && !u.tlb_invalidated {
+                    match single {
+                        None => single = Some(u.root),
+                        Some(r) if r == u.root => {}
+                        Some(_) => {
+                            multi = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !multi {
+                for &u in g.objs.unretired_ctx.iter() {
+                    if ctx_matches(u) {
+                        if u.root == 0 {
+                            multi = true;
+                            break;
+                        }
+                        match single {
+                            None => single = Some(u.root),
+                            Some(r) if r == u.root => {}
+                            Some(_) => {
+                                multi = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if multi { 0 } else { single.unwrap_or(0) }
+        };
         if !flush_and_invalidate_tlb_until(g, inv_root, deadline_ns) {
             return Some(false);
         }
+        let invalidated_all = inv_root == 0;
         for u in g.objs.unretired_vas.iter_mut() {
-            if u.root != 0
-                && (global || (u.root == root && (space_id == 0 || u.space_id == space_id)))
-            {
+            if u.root != 0 && (invalidated_all || u.root == inv_root) {
                 u.tlb_invalidated = true;
             }
         }
-        if global {
+        if invalidated_all {
             g.objs.unretired_vas_oom = false;
         }
         let ctx_n = g.objs.unretired_ctx.len();
         let mut ctx_remaining = false;
         for i in 0..ctx_n {
-            let (r, pa, size) = g.objs.unretired_ctx.as_slice()[i];
-            if pa == 0 {
+            let u = g.objs.unretired_ctx.as_slice()[i];
+            if u.pa == 0 {
                 continue;
             }
-            let matches = global || r == 0 || r == root;
-            matched |= matches;
-            if matches {
-                g.objs.unretired_ctx.as_mut_slice()[i] = (0, 0, 0);
-                g.mem.free(pa, size);
+            if invalidated_all || u.root == inv_root {
+                g.objs.unretired_ctx.as_mut_slice()[i] = UnretiredCtx::EMPTY;
+                g.mem.free(u.pa, u.size);
             } else {
                 ctx_remaining = true;
             }
         }
-        if global {
+        if invalidated_all {
             g.objs.unretired_ctx_oom = false;
         }
         if !ctx_remaining && !g.objs.unretired_ctx_oom {
@@ -960,9 +1042,7 @@ fn retry_unretired_vas_until<T: FnMut() -> u64>(
         if u.root == 0 {
             continue;
         }
-        let matches = u.root == root && (space_id == 0 || u.space_id == space_id);
-        matched |= matches;
-        if !(global || matches) {
+        if !vas_matches(u) {
             remaining = true;
             continue;
         }
@@ -997,31 +1077,37 @@ fn retry_unretired_vas_until<T: FnMut() -> u64>(
         // failed invalidation never needs a heap allocation; `release_all` frees the buffer.
         g.objs.unretired_vas.clear();
     }
-    if incomplete {
-        Some(false)
-    } else {
-        matched.then_some(true)
-    }
+    Some(!incomplete)
 }
 
 #[inline(never)]
 pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) -> Option<bool> {
     let deadline_ns = crate::ga10x_gsp::now_ns().saturating_add(200_000_000);
-    retry_unretired_vas_until(g, root, space_id, deadline_ns, None, &mut || 0)
+    retry_unretired_vas_until(g, root, space_id, 0, deadline_ns, None, &mut || 0)
 }
 
 #[inline(never)]
-fn record_unretired_vas_state(g: &mut Ga10xGpu, root: u64, space_id: u64, tlb_invalidated: bool) {
+fn record_unretired_vas_state(
+    g: &mut Ga10xGpu,
+    client: u32,
+    root: u64,
+    space_id: u64,
+    tlb_invalidated: bool,
+) {
     if root == 0 {
         return;
     }
     for slot in g.objs.unretired_vas.iter_mut() {
         if slot.root == root && slot.space_id == space_id {
             slot.tlb_invalidated |= tlb_invalidated;
+            if slot.client != client {
+                slot.client = 0;
+            }
             return;
         }
     }
     let entry = UnretiredVas {
+        client,
         root,
         space_id,
         tlb_invalidated,
@@ -1039,7 +1125,7 @@ fn record_unretired_vas_state(g: &mut Ga10xGpu, root: u64, space_id: u64, tlb_in
 
 /// Pre-reserves `unretired_ctx` capacity for every live mapped falcon/TSG context backing plus
 /// `extra` newly mapped buffers so a later bounded TLB invalidation failure during teardown or
-/// rollback can always quarantine `(root, pa, size)` without risking OOM.
+/// rollback can always quarantine `UnretiredCtx` without risking OOM.
 #[inline(never)]
 fn reserve_unretired_ctx(g: &mut Ga10xGpu, extra: usize) -> Result<(), i32> {
     let mut live_ctx = 0usize;
@@ -1061,12 +1147,7 @@ fn reserve_unretired_ctx(g: &mut Ga10xGpu, extra: usize) -> Result<(), i32> {
             }
         }
     }
-    let free_slots = g
-        .objs
-        .unretired_ctx
-        .iter()
-        .filter(|&&(_, pa, _)| pa == 0)
-        .count();
+    let free_slots = g.objs.unretired_ctx.iter().filter(|u| u.pa == 0).count();
     let needed = (live_ctx + extra).saturating_sub(free_slots);
     if needed != 0 && !g.objs.unretired_ctx.reserve(needed) {
         return Err(ENOMEM);
@@ -1075,17 +1156,23 @@ fn reserve_unretired_ctx(g: &mut Ga10xGpu, extra: usize) -> Result<(), i32> {
 }
 
 #[inline(never)]
-fn record_unretired_ctx(g: &mut Ga10xGpu, root: u64, pa: u64, size: u64) {
+fn record_unretired_ctx(g: &mut Ga10xGpu, client: u32, root: u64, pa: u64, size: u64) {
     if pa == 0 || size == 0 {
         return;
     }
+    let entry = UnretiredCtx {
+        client,
+        root,
+        pa,
+        size,
+    };
     for slot in g.objs.unretired_ctx.iter_mut() {
-        if slot.1 == 0 {
-            *slot = (root, pa, size);
+        if slot.pa == 0 {
+            *slot = entry;
             return;
         }
     }
-    if g.objs.unretired_ctx.push((root, pa, size)).is_none() {
+    if g.objs.unretired_ctx.push(entry).is_none() {
         g.objs.unretired_ctx_oom = true;
     }
 }
@@ -1219,6 +1306,68 @@ pub(crate) fn ensure_device_vas_kernel_side(
 /// retained-owner retry paths. Small VA spaces finish in one pass while very large spaces yield
 /// across retry ticks instead of holding `nv_rs_rmapi_lock` indefinitely.
 pub(crate) const BOUNDED_FREE_TREE_NODES: u32 = 16;
+
+/// Shared retirement budget carried across one or more `client_free_with_budget` calls during a
+/// single locked pass (e.g. `step_retained_clients_async` or `retry_retained_clients_on_gpu`),
+/// bounding aggregate wall time and page-table frees across all roots retired under the same
+/// `nv_rs_rmapi_lock` hold.
+pub(crate) struct ClientRetireBudget {
+    deadline_ns: u64,
+    tlb_timeout_zero: bool,
+    walk_budget: Option<WalkBudget>,
+    started_any: bool,
+}
+
+impl ClientRetireBudget {
+    pub(crate) fn new(now_ns: u64, tlb_timeout_us: u64, node_quota: Option<u32>) -> Self {
+        let deadline_ns = now_ns.saturating_add(tlb_timeout_us.saturating_mul(1_000));
+        Self {
+            deadline_ns,
+            tlb_timeout_zero: tlb_timeout_us == 0,
+            walk_budget: node_quota.map(|q| WalkBudget::new(deadline_ns, q)),
+            started_any: false,
+        }
+    }
+
+    #[inline]
+    fn can_start_work<T: FnMut() -> u64>(&self, now_fn: &mut T) -> bool {
+        if self.walk_budget.as_ref().is_some_and(|b| b.nodes_left == 0) {
+            return false;
+        }
+        if self.tlb_timeout_zero {
+            return !self.started_any;
+        }
+        let now = now_fn();
+        !self.started_any || now < self.deadline_ns
+    }
+
+    /// Returns `true` once this shared pass budget has no remaining capacity (table quota spent,
+    /// or deadline reached after retirement work has started).
+    #[inline]
+    pub(crate) fn is_exhausted<T: FnMut() -> u64>(&self, now_fn: &mut T) -> bool {
+        if self.walk_budget.as_ref().is_some_and(|b| b.nodes_left == 0) {
+            return true;
+        }
+        if !self.started_any {
+            return false;
+        }
+        self.tlb_timeout_zero || now_fn() >= self.deadline_ns
+    }
+
+    #[cfg(test)]
+    pub(crate) fn charge_nodes(&mut self, count: u32) {
+        self.started_any = true;
+        if let Some(b) = self.walk_budget.as_mut() {
+            b.made_progress = true;
+            b.nodes_left = b.nodes_left.saturating_sub(count);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn nodes_left(&self) -> Option<u32> {
+        self.walk_budget.as_ref().map(|b| b.nodes_left)
+    }
+}
 
 struct WalkBudget {
     deadline_ns: u64,
@@ -1398,6 +1547,7 @@ fn vas_release_until<T: FnMut() -> u64>(
     budget: Option<&mut WalkBudget>,
     now_fn: &mut T,
 ) -> bool {
+    let client = g.objs.vas[i].client;
     let root = g.objs.vas[i].root;
     let space_id = g.objs.vas[i].space_id;
     g.objs.vas[i] = Vas {
@@ -1412,16 +1562,16 @@ fn vas_release_until<T: FnMut() -> u64>(
     if root != 0 && !g.objs.vas.iter().any(|v| v.handle != 0 && v.root == root) {
         g.mem.invalidate_pd0_cache_root(root);
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
-        // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
-        // stale PTEs in a reused root page.
+        // TLB invalidation; otherwise quarantine `(client, root, space_id)` so hardware cannot
+        // walk stale PTEs in a reused root page.
         if flush_and_invalidate_tlb_until(g, root, deadline_ns) {
             if let Some(b) = budget {
                 if b.nodes_left == 0 || now_fn() > b.deadline_ns {
-                    record_unretired_vas_state(g, root, space_id, true);
+                    record_unretired_vas_state(g, client, root, space_id, true);
                     return false;
                 }
                 if !free_space_until(g, root, b, now_fn) {
-                    record_unretired_vas_state(g, root, space_id, true);
+                    record_unretired_vas_state(g, client, root, space_id, true);
                     return false;
                 }
                 record_retired_vas(g, root, space_id);
@@ -1431,7 +1581,7 @@ fn vas_release_until<T: FnMut() -> u64>(
                 true
             }
         } else {
-            record_unretired_vas_state(g, root, space_id, false);
+            record_unretired_vas_state(g, client, root, space_id, false);
             false
         }
     } else {
@@ -1476,13 +1626,13 @@ fn chan_release_until(g: &mut Ga10xGpu, i: usize, deadline_ns: u64) -> bool {
                 if flush_and_invalidate_tlb_until(g, root, deadline_ns) {
                     g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
                 } else {
-                    record_unretired_ctx(g, root, c.flcn_ctx_pa, c.flcn_ctx_size);
+                    record_unretired_ctx(g, c.client, root, c.flcn_ctx_pa, c.flcn_ctx_size);
                     ctx_retired = false;
                 }
             } else if is_vas_space_unretired(g, 0, 0) {
                 // VAS was already removed from `g.objs.vas` with pending TLB invalidation; keep
                 // context backing quarantined until the pending invalidation succeeds.
-                record_unretired_ctx(g, 0, c.flcn_ctx_pa, c.flcn_ctx_size);
+                record_unretired_ctx(g, c.client, 0, c.flcn_ctx_pa, c.flcn_ctx_size);
                 ctx_retired = false;
             } else {
                 g.mem.free(c.flcn_ctx_pa, c.flcn_ctx_size);
@@ -1554,8 +1704,10 @@ fn unmap_ctx_bufs(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn release_or_quarantine_ctx_bufs(
     g: &mut Ga10xGpu,
+    client: u32,
     root: u64,
     vas: &[u64; 3],
     lens: &[u64; 3],
@@ -1573,7 +1725,7 @@ fn release_or_quarantine_ctx_bufs(
             if retired || root == 0 || vas[k] == 0 || lens[k] == 0 {
                 g.mem.free(pas[k], sizes[k]);
             } else {
-                record_unretired_ctx(g, 0, pas[k], sizes[k]);
+                record_unretired_ctx(g, client, 0, pas[k], sizes[k]);
             }
         }
     }
@@ -1581,6 +1733,7 @@ fn release_or_quarantine_ctx_bufs(
 }
 
 fn tsg_release_until(g: &mut Ga10xGpu, i: usize, deadline_ns: u64) -> bool {
+    let client = g.objs.tsg[i].client;
     let mthd_size = u64::from(g.objs.tsg[i].mthd_size);
     let m0 = g.objs.tsg[i].mthd[0];
     let m1 = g.objs.tsg[i].mthd[1];
@@ -1594,6 +1747,7 @@ fn tsg_release_until(g: &mut Ga10xGpu, i: usize, deadline_ns: u64) -> bool {
     g.sys.free(m1, mthd_size);
     let ctx_retired = release_or_quarantine_ctx_bufs(
         g,
+        client,
         ctx_map_root,
         &ctx_map_va,
         &ctx_map_len,
@@ -2598,6 +2752,7 @@ pub(crate) fn gr_object_alloc(
                         }
                         let _ = release_or_quarantine_ctx_bufs(
                             g,
+                            client,
                             mapped_root,
                             &mapped_va,
                             &mapped_len,
@@ -2669,6 +2824,7 @@ pub(crate) fn gr_object_alloc(
             );
             let _ = release_or_quarantine_ctx_bufs(
                 g,
+                client,
                 mapped_root,
                 &mapped_va,
                 &mapped_len,
@@ -2795,7 +2951,7 @@ pub(crate) fn media_object_alloc(
                         if flush_and_invalidate_tlb_bounded(g, vas_root, 200_000) {
                             g.mem.free(pa, sz);
                         } else {
-                            record_unretired_ctx(g, vas_root, pa, sz);
+                            record_unretired_ctx(g, client, vas_root, pa, sz);
                         }
                     } else {
                         g.mem.free(pa, sz);
@@ -2823,7 +2979,7 @@ pub(crate) fn media_object_alloc(
                 if flush_and_invalidate_tlb_bounded(g, vas_root, 200_000) {
                     g.mem.free(pa, sz);
                 } else {
-                    record_unretired_ctx(g, vas_root, pa, sz);
+                    record_unretired_ctx(g, client, vas_root, pa, sz);
                 }
             } else {
                 g.mem.free(pa, sz);
@@ -3262,34 +3418,23 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
     release_kernel_vas(g, client, object);
 }
 
-fn client_free_bounded_with<T>(
+#[inline(never)]
+fn client_free_with_budget_using<T>(
     g: &mut Ga10xGpu,
     client: u32,
-    tlb_timeout_us: u64,
-    node_quota: Option<u32>,
+    budget: &mut ClientRetireBudget,
     mut now_fn: T,
 ) -> bool
 where
     T: FnMut() -> u64,
 {
-    let deadline_ns = now_fn().saturating_add(tlb_timeout_us.saturating_mul(1_000));
-    let mut walk_budget = node_quota.map(|q| WalkBudget::new(deadline_ns, q));
-    let check_budget = |started_any: bool, now_fn: &mut T| -> bool {
-        if tlb_timeout_us == 0 {
-            return !started_any;
-        }
-        let now = now_fn();
-        !started_any || now < deadline_ns
-    };
-
-    let mut did_work = false;
     for i in 0..MAX_CHAN {
         if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
-            if !check_budget(did_work, &mut now_fn) {
+            if !budget.can_start_work(&mut now_fn) {
                 return false;
             }
-            did_work = true;
-            if !chan_release_until(g, i, deadline_ns) {
+            budget.started_any = true;
+            if !chan_release_until(g, i, budget.deadline_ns) {
                 return false;
             }
         }
@@ -3301,45 +3446,80 @@ where
     }
     for i in 0..MAX_TSG {
         if g.objs.tsg[i].handle != 0 && g.objs.tsg[i].client == client {
-            if !check_budget(did_work, &mut now_fn) {
+            if !budget.can_start_work(&mut now_fn) {
                 return false;
             }
-            did_work = true;
-            if !tsg_release_until(g, i, deadline_ns) {
+            budget.started_any = true;
+            if !tsg_release_until(g, i, budget.deadline_ns) {
                 return false;
             }
         }
     }
     for i in 0..MAX_VAS {
         if g.objs.vas[i].handle != 0 && g.objs.vas[i].client == client {
-            if !check_budget(did_work, &mut now_fn) {
+            if !budget.can_start_work(&mut now_fn) {
                 return false;
             }
-            did_work = true;
-            if !vas_release_until(g, i, deadline_ns, walk_budget.as_mut(), &mut now_fn) {
+            budget.started_any = true;
+            if !vas_release_until(
+                g,
+                i,
+                budget.deadline_ns,
+                budget.walk_budget.as_mut(),
+                &mut now_fn,
+            ) {
                 return false;
             }
         }
     }
-    // Also flush any earlier quarantined VAS roots / context backings (or resume a partially
-    // walked page-table tree) within the remaining pass budget so callers never report complete
-    // retirement while an uninvalidated or partially-freed root still remains on this GPU.
-    if is_vas_space_unretired(g, 0, 0) {
-        if !check_budget(did_work, &mut now_fn) {
+    // Also flush any earlier quarantined VAS roots / context backings owned by `client` (plus
+    // shared `client == 0` / OOM fallbacks) within the remaining shared pass budget without
+    // blocking unrelated clients on another client's quarantined queue entries.
+    if is_vas_space_unretired_for(g, 0, 0, client) {
+        if !budget.can_start_work(&mut now_fn) {
             return false;
         }
+        budget.started_any = true;
         if let Some(false) = retry_unretired_vas_until(
             g,
             0,
             0,
-            deadline_ns,
-            walk_budget.as_mut(),
+            client,
+            budget.deadline_ns,
+            budget.walk_budget.as_mut(),
             &mut now_fn,
         ) {
             return false;
         }
     }
-    !is_vas_space_unretired(g, 0, 0)
+    budget.started_any = true;
+    !is_vas_space_unretired_for(g, 0, 0, client)
+}
+
+#[cfg(test)]
+fn client_free_bounded_with<T>(
+    g: &mut Ga10xGpu,
+    client: u32,
+    tlb_timeout_us: u64,
+    node_quota: Option<u32>,
+    mut now_fn: T,
+) -> bool
+where
+    T: FnMut() -> u64,
+{
+    let mut budget = ClientRetireBudget::new(now_fn(), tlb_timeout_us, node_quota);
+    client_free_with_budget_using(g, client, &mut budget, now_fn)
+}
+
+/// Frees kernel-side objects for `client`, charging wall time and page-table frees against a
+/// caller-owned `ClientRetireBudget` shared across all roots retired in one locked pass.
+#[inline(never)]
+pub(crate) fn client_free_with_budget(
+    g: &mut Ga10xGpu,
+    client: u32,
+    budget: &mut ClientRetireBudget,
+) -> bool {
+    client_free_with_budget_using(g, client, budget, crate::ga10x_gsp::now_ns)
 }
 
 /// A client went away in GSP-RM (with everything below it).
@@ -3349,6 +3529,7 @@ where
 /// yields after freeing `q` tables or hitting `deadline_ns` so `nv_rs_rmapi_lock` is never held
 /// across huge trees; explicit synchronous `RM_FREE` passes `None` so healthy large VA spaces
 /// complete in one call once TLB invalidation succeeds.
+#[cfg(test)]
 #[inline(never)]
 pub(crate) fn client_free_bounded(
     g: &mut Ga10xGpu,
@@ -3356,13 +3537,9 @@ pub(crate) fn client_free_bounded(
     tlb_timeout_us: u64,
     node_quota: Option<u32>,
 ) -> bool {
-    client_free_bounded_with(
-        g,
-        client,
-        tlb_timeout_us,
-        node_quota,
-        crate::ga10x_gsp::now_ns,
-    )
+    let mut budget =
+        ClientRetireBudget::new(crate::ga10x_gsp::now_ns(), tlb_timeout_us, node_quota);
+    client_free_with_budget_using(g, client, &mut budget, crate::ga10x_gsp::now_ns)
 }
 
 /// The GPU's GSP-RM session ends: all kernel-side object state goes.
@@ -3400,10 +3577,10 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
     g.objs.unretired_vas_oom = false;
     let ctx_n = g.objs.unretired_ctx.len();
     for i in 0..ctx_n {
-        let (_, pa, size) = g.objs.unretired_ctx.as_slice()[i];
-        if pa != 0 {
-            g.objs.unretired_ctx.as_mut_slice()[i] = (0, 0, 0);
-            g.mem.free(pa, size);
+        let u = g.objs.unretired_ctx.as_slice()[i];
+        if u.pa != 0 {
+            g.objs.unretired_ctx.as_mut_slice()[i] = UnretiredCtx::EMPTY;
+            g.mem.free(u.pa, u.size);
         }
     }
     g.objs.unretired_ctx.clear_and_free();
@@ -3899,6 +4076,192 @@ mod tests {
 
                 TEST_PT_MEM.with(|m| m.borrow_mut().clear());
                 TEST_TLB_INVAL_OK.with(|c| c.set(None));
+                g.mem.test_set_pool(0, 0, core::ptr::null_mut());
+            });
+        });
+    }
+
+    #[test]
+    fn client_free_quarantine_is_scoped_per_client_while_shared_and_oom_pin_all() {
+        let gpu_id = 0x0007_0005u32;
+        let client_a = 0xc1e0_0051u32;
+        let client_b = 0xc1e0_0052u32;
+        let v2_pde = |pa: u64| ((pa >> 12) << 8) | (1 << 1);
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                let mut bitmap = [0b11_1111u64; 1];
+                let base = 0x10_0000u64;
+                g.mem.test_set_pool(base, 16, bitmap.as_mut_ptr());
+                g.mem.int_used = 6 * 0x1000;
+                g.mem.v3 = false;
+
+                let root_a = base;
+                let root_b = base + 0x1000;
+                let ctx_a = base + 0x2000;
+                let shared_root = base + 0x3000;
+                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
+                // client_a has a quarantined VAS and quarantined ctx backing; client_b has no
+                // dependency on client_a.
+                assert!(g.objs.unretired_vas.reserve(4));
+                assert!(g.objs.unretired_ctx.reserve(2));
+                record_unretired_vas_state(g, client_a, root_a, 101, false);
+                record_unretired_ctx(g, client_a, root_a, ctx_a, 0x1000);
+
+                // Even while TLB invalidation fails, unrelated client_b with its own empty VAS or
+                // no local objects is NOT blocked by client_a's quarantine.
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+                assert!(
+                    !client_free_bounded_with(g, client_a, 500, Some(BOUNDED_FREE_TREE_NODES), || {
+                        1_000_000
+                    }),
+                    "client_a must stay pinned while its own quarantined VAS/ctx fail TLB inval"
+                );
+                assert!(
+                    client_free_bounded_with(g, client_b, 500, Some(BOUNDED_FREE_TREE_NODES), || {
+                        1_000_000
+                    }),
+                    "unrelated client_b must complete without waiting on client_a's quarantine"
+                );
+
+                // Client B's own VAS succeeds independently once TLB inval works for B while A
+                // still has a partially walked PT tree waiting in `unretired_vas`.
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                pt_wr64(g, root_b, v2_pde(base + 0x4000));
+                g.objs.vas[0] = Vas {
+                    client: client_b,
+                    parent: client_b,
+                    handle: 0x0005_0001,
+                    gsp_handle: 0x0005_0001,
+                    retained: false,
+                    root: root_b,
+                    space_id: 102,
+                };
+                assert!(client_free_bounded_with(
+                    g,
+                    client_b,
+                    500,
+                    Some(BOUNDED_FREE_TREE_NODES),
+                    || 2_000_000
+                ));
+                assert!(has_retired_vas(g, root_b, 102));
+                assert!(
+                    is_vas_space_unretired_for(g, 0, 0, client_a),
+                    "retiring client_b must leave client_a's quarantined VAS intact"
+                );
+                assert!(!is_vas_space_unretired_for(g, 0, 0, client_b));
+
+                // An unowned/shared (`client == 0`) quarantined entry blocks every client until
+                // TLB invalidation succeeds.
+                record_unretired_vas_state(g, 0, shared_root, 103, false);
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+                assert!(
+                    !client_free_bounded_with(g, client_b, 500, Some(BOUNDED_FREE_TREE_NODES), || {
+                        3_000_000
+                    }),
+                    "shared/unowned client==0 quarantine must pin client_b too"
+                );
+
+                // Once TLB invalidation recovers, client_a drains both its own and shared entries.
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                assert!(client_free_bounded_with(
+                    g,
+                    client_a,
+                    500,
+                    Some(BOUNDED_FREE_TREE_NODES),
+                    || 4_000_000
+                ));
+                assert!(!is_vas_space_unretired(g, 0, 0));
+
+                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
+                TEST_TLB_INVAL_OK.with(|c| c.set(None));
+                g.objs.unretired_vas.clear_and_free();
+                g.objs.unretired_ctx.clear_and_free();
+                g.mem.test_set_pool(0, 0, core::ptr::null_mut());
+            });
+        });
+    }
+
+    #[test]
+    fn shared_client_retire_budget_bounds_multiple_successful_roots_in_one_pass() {
+        let gpu_id = 0x0007_0006u32;
+        let client_a = 0xc1e0_0061u32;
+        let client_b = 0xc1e0_0062u32;
+        let client_c = 0xc1e0_0063u32;
+        let v2_pde = |pa: u64| ((pa >> 12) << 8) | (1 << 1);
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                // 3 small 2-table trees (root + 1 PD2 each = 2 tables per client, 6 total).
+                let mut bitmap = [(1u64 << 6) - 1; 1];
+                let base = 0x10_0000u64;
+                g.mem.test_set_pool(base, 16, bitmap.as_mut_ptr());
+                g.mem.int_used = 6 * 0x1000;
+                g.mem.v3 = false;
+                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
+
+                for (idx, cl) in [client_a, client_b, client_c].into_iter().enumerate() {
+                    let root = base + ((idx * 2) as u64) * 0x1000;
+                    let child = root + 0x1000;
+                    pt_wr64(g, root, v2_pde(child));
+                    g.objs.vas[idx] = Vas {
+                        client: cl,
+                        parent: cl,
+                        handle: 0x0006_0001 + idx as u32,
+                        gsp_handle: 0x0006_0001 + idx as u32,
+                        retained: false,
+                        root,
+                        space_id: 200 + idx as u64,
+                    };
+                }
+                assert!(g.objs.unretired_vas.reserve(4));
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+
+                // Shared budget of 4 tables total across the whole pass:
+                // - client_a frees 2 tables -> succeeds (2 left)
+                // - client_b frees 2 tables -> succeeds (0 left, budget now exhausted!)
+                // - client_c must NOT get a fresh quota -> yields immediately with vas[2] intact.
+                let mut pass_budget = ClientRetireBudget::new(1_000_000, 500, Some(4));
+                assert!(client_free_with_budget_using(
+                    g,
+                    client_a,
+                    &mut pass_budget,
+                    || 1_000_000
+                ));
+                assert_eq!(pass_budget.nodes_left(), Some(2));
+                assert!(!pass_budget.is_exhausted(&mut || 1_000_000));
+
+                assert!(client_free_with_budget_using(
+                    g,
+                    client_b,
+                    &mut pass_budget,
+                    || 1_000_000
+                ));
+                assert_eq!(pass_budget.nodes_left(), Some(0));
+                assert!(pass_budget.is_exhausted(&mut || 1_000_000));
+
+                assert!(
+                    !client_free_with_budget_using(g, client_c, &mut pass_budget, || 1_000_000),
+                    "exhausted shared budget must defer client_c to next tick"
+                );
+                assert_ne!(g.objs.vas[2].handle, 0, "client_c vas must remain untouched");
+
+                // Next tick with a fresh pass budget retires client_c cleanly.
+                let mut pass2_budget = ClientRetireBudget::new(2_000_000, 500, Some(4));
+                assert!(client_free_with_budget_using(
+                    g,
+                    client_c,
+                    &mut pass2_budget,
+                    || 2_000_000
+                ));
+                assert_eq!(bitmap[0], 0);
+                assert_eq!(g.mem.int_used, 0);
+
+                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
+                TEST_TLB_INVAL_OK.with(|c| c.set(None));
+                g.objs.unretired_vas.clear_and_free();
                 g.mem.test_set_pool(0, 0, core::ptr::null_mut());
             });
         });

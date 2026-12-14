@@ -7860,6 +7860,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_retry_retained(node: *mut Node) -> u32 {
             &mut *ptr::addr_of_mut!(LIVE_ENGINES),
             false,
         );
+        crate::gsp_route::sync_fast_nonstall_table(node);
         #[cfg(not(feature = "host"))]
         crate::uvm_interface_ffi::notify_backing_retirement();
         next_ms

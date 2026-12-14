@@ -335,6 +335,18 @@ static atomic_t nv_rs_gpu_nice_stopping = ATOMIC_INIT(0);
 static void nv_rs_gpu_nice_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_gpu_nice_work, nv_rs_gpu_nice_work_fn);
 
+#ifdef NV_RS_HAVE_SYSTEM_DFL_WQ
+#define NV_RS_SYSTEM_DFL_WQ system_dfl_wq
+#else
+#define NV_RS_SYSTEM_DFL_WQ system_unbound_wq
+#endif
+
+#ifdef NV_RS_HAVE_SYSTEM_PERCPU_WQ
+#define NV_RS_SYSTEM_PERCPU_WQ system_percpu_wq
+#else
+#define NV_RS_SYSTEM_PERCPU_WQ system_wq
+#endif
+
 #ifndef NV_RS_PCI_TEST_EDU
 /* RUSD: the 620-layout shadows of GSP-RM 580 buffers that 0xde objects map are refreshed from
  * GSP-RM's page at the poll interval (gsp_route::rusd_refresh) while any is mapped. */
@@ -366,6 +378,9 @@ static void nv_rs_rusd_work_fn(struct work_struct *work)
 /* Bounded background retry for clients retained after an unconfirmed GSP-RM root FREE so an open
  * idle GPU can reclaim them once its retry cooldown expires without blocking unrelated closes. */
 extern u32 nv_rs_rmapi_retry_retained(void *node);
+static DEFINE_SPINLOCK(nv_rs_retained_retry_lock);
+static bool nv_rs_retained_retry_armed;
+static unsigned long nv_rs_retained_retry_deadline;
 static atomic_t nv_rs_retained_retry_stopping = ATOMIC_INIT(0);
 static void nv_rs_retained_retry_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_retained_retry_work, nv_rs_retained_retry_work_fn);
@@ -373,20 +388,40 @@ static DECLARE_DELAYED_WORK(nv_rs_retained_retry_work, nv_rs_retained_retry_work
 void nv_rs_retained_retry_schedule(u32 ms);
 void nv_rs_retained_retry_schedule(u32 ms)
 {
-    if (!atomic_read(&nv_rs_retained_retry_stopping))
-        schedule_delayed_work(&nv_rs_retained_retry_work, msecs_to_jiffies(ms));
+    unsigned long delay = msecs_to_jiffies(ms);
+    unsigned long deadline = jiffies + delay;
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_retained_retry_lock, flags);
+    if (!atomic_read(&nv_rs_retained_retry_stopping)) {
+        bool pending = delayed_work_pending(&nv_rs_retained_retry_work);
+        if (!pending || !nv_rs_retained_retry_armed ||
+            time_before(deadline, nv_rs_retained_retry_deadline)) {
+            nv_rs_retained_retry_armed = true;
+            nv_rs_retained_retry_deadline = deadline;
+            mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_retained_retry_work, delay);
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_retained_retry_lock, flags);
 }
 
 static void nv_rs_retained_retry_work_fn(struct work_struct *work)
 {
+    unsigned long flags;
     u32 ms = 0;
 
+    spin_lock_irqsave(&nv_rs_retained_retry_lock, flags);
+    if (!delayed_work_pending(&nv_rs_retained_retry_work))
+        nv_rs_retained_retry_armed = false;
+    spin_unlock_irqrestore(&nv_rs_retained_retry_lock, flags);
+
     mutex_lock(&nv_rs_rmapi_lock);
-    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_retained_retry_stopping))
+    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_retained_retry_stopping)) {
         ms = nv_rs_rmapi_retry_retained(nv_rs_rmapi_state);
+        if (ms)
+            nv_rs_retained_retry_schedule(ms);
+    }
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (ms)
-        nv_rs_retained_retry_schedule(ms);
 }
 #endif
 
@@ -12091,7 +12126,13 @@ void nv_rs_rmapi_node_exit(void)
     cancel_work_sync(&nv_rs_pgraph_rc_work);
     atomic_set(&nv_rs_rusd_stopping, 1);
     cancel_delayed_work_sync(&nv_rs_rusd_work);
-    atomic_set(&nv_rs_retained_retry_stopping, 1);
+    {
+        unsigned long flags;
+        spin_lock_irqsave(&nv_rs_retained_retry_lock, flags);
+        atomic_set(&nv_rs_retained_retry_stopping, 1);
+        nv_rs_retained_retry_armed = false;
+        spin_unlock_irqrestore(&nv_rs_retained_retry_lock, flags);
+    }
     cancel_delayed_work_sync(&nv_rs_retained_retry_work);
 #endif
     nv_rs_rmapi_stop_backing_reclaim();
