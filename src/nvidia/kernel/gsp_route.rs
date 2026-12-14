@@ -299,9 +299,9 @@ struct Mirror {
     /// ticks advance hardware retirement without sending a duplicate `FREE` RPC or releasing
     /// host DMA backing prematurely.
     free_confirmed: bool,
-    /// Set on a `CLASS_ROOT` mirror when `disp_instmem_unbind_matching` cleared one or more
-    /// display binding slots on confirmed root free without a confirmed FB flush (budget
-    /// exhausted, deferred, or bounded flush timed out). Later local-retirement retries must
+    /// Set on a `CLASS_ROOT` mirror when display instance-memory unbind (on confirmed root free or
+    /// confirmed device detach) cleared one or more display binding slots without a confirmed FB
+    /// flush (budget exhausted, deferred, or flush timed out). Later local-retirement retries must
     /// confirm `budget.fb_flush_bounded(g)` before declaring the root retired.
     disp_fb_flush_pending: bool,
     /// Per-`CLASS_ROOT` earliest retry timestamp (`now_ns`) after a definite non-timeout RM
@@ -4055,10 +4055,10 @@ pub(crate) fn post_forwarded_free(gpu_id: u32, top: &[u8]) {
         }
         purge_modeset_client(gpu_id, root);
     } else if let Some(g) = ga10x::get(gpu_id) {
-        disp_instmem_unbind_all(g, root, object);
-        purge_and_unbind_modeset(Some(g), root, object);
+        let _ = disp_instmem_unbind_all(g, root, object);
+        let _ = purge_and_unbind_modeset(Some(g), root, object);
     } else {
-        purge_and_unbind_modeset(None, root, object);
+        let _ = purge_and_unbind_modeset(None, root, object);
     }
 }
 
@@ -4836,7 +4836,7 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
     {
         if let Some(root) = find_root_by_client(client) {
             if let Some(g) = ga10x::get(root.gpu) {
-                disp_instmem_unbind_all(g, client, object);
+                let _ = disp_instmem_unbind_all(g, client, object);
             }
         }
         return Some(0);
@@ -6625,12 +6625,12 @@ fn rm_free_object(
     drop_mem_mapper(root, object);
     let Some(m) = find(root, object) else {
         ga10x::each_active(|g| {
-            disp_instmem_unbind_all(g, root, object);
+            let _ = disp_instmem_unbind_all(g, root, object);
         });
         if let Some(root_m) = find_root_by_client(root) {
-            purge_and_unbind_modeset(ga10x::get(root_m.gpu), root, object);
+            let _ = purge_and_unbind_modeset(ga10x::get(root_m.gpu), root, object);
         } else {
-            purge_and_unbind_modeset(None, root, object);
+            let _ = purge_and_unbind_modeset(None, root, object);
         }
         return None;
     };
@@ -6647,8 +6647,8 @@ fn rm_free_object(
         err(r),
     );
     if r == Ok(0) {
-        disp_instmem_unbind_all(g, root, object);
-        purge_and_unbind_modeset(Some(g), root, object);
+        let _ = disp_instmem_unbind_all(g, root, object);
+        let _ = purge_and_unbind_modeset(Some(g), root, object);
     }
     // kernel-side state (and memory) goes only once GSP-RM freed the object; after a failure GSP-RM may still use it,
     // so that stays (a leak, not a reuse)
@@ -7919,10 +7919,11 @@ fn disp_instmem_unbind(
 }
 
 /// Unbinds all hash entries for `(client, h_ctxdma)` on `0x0002` free.
+/// Returns `true` when one or more bindings were cleared without a confirmed FB flush.
 #[inline(never)]
-fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
+fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) -> bool {
     if g.disp_instmem_pa == 0 {
-        return;
+        return false;
     }
     let mut cleared = false;
     let hi = usize::from(g.disp_binds_hi);
@@ -7933,9 +7934,7 @@ fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
             cleared = true;
         }
     }
-    if cleared {
-        let _ = g.mem.fb_flush();
-    }
+    cleared && g.mem.fb_flush().is_err()
 }
 
 enum DispUnbindFlush<'a> {
@@ -7982,10 +7981,11 @@ fn disp_instmem_unbind_matching(
 }
 
 /// Unbinds all hash entries for `(client, device)` on single-device teardown without disturbing
-/// bindings owned by sibling devices of the same client on `g`.
+/// bindings owned by sibling devices of the same client on `g`. Returns `true` when one or more
+/// bindings were cleared without a confirmed FB flush.
 #[inline(never)]
-fn disp_instmem_unbind_device(g: &mut Ga10xGpu, client: u32, device: u32) {
-    let _ = disp_instmem_unbind_matching(g, client, Some(device), DispUnbindFlush::Unbounded);
+fn disp_instmem_unbind_device(g: &mut Ga10xGpu, client: u32, device: u32) -> bool {
+    disp_instmem_unbind_matching(g, client, Some(device), DispUnbindFlush::Unbounded)
 }
 
 /// Unbinds all hash entries for `client` on client teardown.
@@ -8209,8 +8209,8 @@ fn pre_free_mirrored_object(
                 return Some(status(r));
             }
             drop_mem_mapper(client, object);
-            disp_instmem_unbind_all(g, client, object);
-            purge_and_unbind_modeset(Some(g), client, object);
+            let _ = disp_instmem_unbind_all(g, client, object);
+            let _ = purge_and_unbind_modeset(Some(g), client, object);
             // `drop_subtree` also cancels pending kernel callbacks and drops any `0x00fe`
             // MemoryMapper for `object` and every child in its confirmed freed subtree without
             // disturbing sibling devices or unconfirmed frees.
@@ -8454,8 +8454,10 @@ where
         }
         r
     };
-    let mut cleared = [0u32; 8];
+    let mut cleared = [0u32; MAX_RETRY_BACKOFF_GPUS];
     let mut ncleared = 0usize;
+    let mut ev_cleared = [0u32; MAX_RETRY_BACKOFF_GPUS];
+    let mut nev_cleared = 0usize;
     let mut first_err: Option<u32> = None;
     for (gpu, quarantined, was_confirmed) in roots.into_iter().flatten() {
         let res = if quarantined {
@@ -8471,13 +8473,12 @@ where
                 purge_deferred_kcbs_gpu_client(gpu, client, 0);
                 drop_mem_mapper_gpu_client(gpu, client);
                 drop_client(gpu, client);
-                if ncleared < cleared.len() {
-                    cleared[ncleared] = gpu;
-                    ncleared += 1;
-                }
+                record_gpu_unique(&mut cleared, &mut ncleared, gpu);
+                record_gpu_unique(&mut ev_cleared, &mut nev_cleared, gpu);
             }
             Err(st) => {
-                if !was_confirmed && is_client_free_confirmed(gpu, client) {
+                let confirmed_now = is_client_free_confirmed(gpu, client);
+                if !was_confirmed && confirmed_now {
                     clear_gpu_retry_backoff(gpu);
                 }
                 if first_err.is_none() {
@@ -8488,14 +8489,20 @@ where
                     // the stale mirror instead of retrying forever while preserving the error status.
                     purge_deferred_kcbs_gpu_client(gpu, client, 0);
                     drop_client(gpu, client);
-                    if ncleared < cleared.len() {
-                        cleared[ncleared] = gpu;
-                        ncleared += 1;
+                    record_gpu_unique(&mut cleared, &mut ncleared, gpu);
+                    record_gpu_unique(&mut ev_cleared, &mut nev_cleared, gpu);
+                } else {
+                    if confirmed_now {
+                        // Firmware confirmed the root FREE, while local display flush or VAS
+                        // retirement still needs another pass: stop event delivery on `gpu` now
+                        // while keeping the root mirror and backing pinned until retirement ends.
+                        record_gpu_unique(&mut ev_cleared, &mut nev_cleared, gpu);
                     }
-                } else if !drop_on_error {
-                    // Mark remaining live roots teardown-only so partial multi-GPU root free
-                    // rejects ordinary client operations until retry or close finishes teardown.
-                    let _ = mark_client_unconfirmed_on_gpu(gpu, client);
+                    if !drop_on_error {
+                        // Mark remaining live roots teardown-only so partial multi-GPU root free
+                        // rejects ordinary client operations until retry or close finishes teardown.
+                        let _ = mark_client_unconfirmed_on_gpu(gpu, client);
+                    }
                 }
             }
         }
@@ -8507,18 +8514,23 @@ where
             None
         };
         finish_reclaimed_client_scoped(gpu_nice, client, owner, scope);
-    } else if ncleared > 0 {
-        let scope = &cleared[..ncleared];
-        purge_deferred_kcbs_scoped(client, 0, Some(scope));
-        // Remove the confirmed GPUs' host event records BEFORE clearing their nonstall action
-        // overrides: clearing an `action == 0` override while the event record stays alive would
-        // fall back to default `action == 2` and re-enable a disabled event on both fast and slow
-        // dispatch paths while the client waits to retry its refused GPU.
-        if let Some(ev) = events {
-            ev.release_client_gpus(client, scope);
-            clear_nonstall_actions_client_scoped(client, Some(scope));
+    } else {
+        if nev_cleared > 0 {
+            let ev_scope = &ev_cleared[..nev_cleared];
+            purge_deferred_kcbs_scoped(client, 0, Some(ev_scope));
+            // Remove the firmware-confirmed GPUs' host event records BEFORE clearing their
+            // nonstall action overrides: clearing an `action == 0` override while the event
+            // record stays alive would fall back to default `action == 2` and re-enable a
+            // disabled event on both fast and slow dispatch paths while the client waits to retry
+            // a refused GPU or finish local display/VAS retirement.
+            if let Some(ev) = events {
+                ev.release_client_gpus(client, ev_scope);
+                clear_nonstall_actions_client_scoped(client, Some(ev_scope));
+            }
         }
-        gpu_nice.remove_client_scoped(client, Some(scope));
+        if ncleared > 0 {
+            gpu_nice.remove_client_scoped(client, Some(&cleared[..ncleared]));
+        }
     }
     match first_err {
         None => Ok(()),
@@ -8869,13 +8881,9 @@ where
                     Ok(0) => {
                         if !was_confirmed {
                             clear_gpu_retry_backoff(gpu);
-                        }
-                        if !defer_local_retire
-                            && confirmed_len < confirmed_gpus.len()
-                            && !confirmed_gpus[..confirmed_len].contains(&gpu)
-                        {
-                            confirmed_gpus[confirmed_len] = gpu;
-                            confirmed_len += 1;
+                            if !defer_local_retire {
+                                record_gpu_unique(&mut confirmed_gpus, &mut confirmed_len, gpu);
+                            }
                         }
                         purge_deferred_kcbs_gpu_client(gpu, client, 0);
                         drop_mem_mapper_gpu_client(gpu, client);
@@ -8895,12 +8903,7 @@ where
                             clear_gpu_retry_backoff(gpu);
                         }
                         remove_confirmed(&mut confirmed_gpus, &mut confirmed_len, gpu);
-                        if vas_retried_len < vas_retried_gpus.len()
-                            && !vas_retried_gpus[..vas_retried_len].contains(&gpu)
-                        {
-                            vas_retried_gpus[vas_retried_len] = gpu;
-                            vas_retried_len += 1;
-                        }
+                        record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
                         table()[j].owner = retained_owner;
                         mark_mirror_root_flags(j, true, false);
                         any_failed = true;
@@ -9731,6 +9734,29 @@ where
     all_tracked
 }
 
+/// Finalizes display instance-memory unbind after a confirmed device FREE on last-FD detach.
+/// If cleared display entries could not be FB-flushed, records `disp_fb_flush_pending` on the
+/// client's `CLASS_ROOT` mirror and returns `Err(EBUSY)` so `detach_gpu_devices_with` marks the
+/// client unconfirmed/teardown-only (retaining its backing until a later root retirement confirms
+/// the FB flush, or failing closed when no `CLASS_ROOT` mirror tracks the client) without arming
+/// a GPU-wide RPC timeout cooldown.
+fn detach_confirmed_device_disp_unbind<F>(
+    gpu: u32,
+    client: u32,
+    rm_res: Result<u32, i32>,
+    mut unbind_disp_flush_pending: F,
+) -> Result<u32, i32>
+where
+    F: FnMut() -> bool,
+{
+    if rm_free_confirmed(rm_res) && unbind_disp_flush_pending() {
+        clear_gpu_retry_backoff(gpu);
+        set_client_disp_fb_flush_pending(gpu, client, true);
+        return Err(crate::ga10x_gsp::EBUSY);
+    }
+    rm_res
+}
+
 /// Tears down every GSP-RM `0x0080` device mirror on `gpu` BEFORE `Node::gpu_release_full_except`
 /// unmaps GPU page tables and IOMMU-unmaps / frees client sysmem allocations when the last
 /// `/dev/nvidia<minor>` file descriptor closes (including abrupt process exit while
@@ -9738,7 +9764,7 @@ where
 ///
 /// Matches stock `ogkm-620.73.04` (`kernel_channel.c:1303` / `device.c:280`): GSP-RM must
 /// preempt and destroy all channels under a device while VA PTEs and sysmem DMA pages are still
-/// mapped. Any client whose GSP-RM device free is not confirmed (`!rm_free_confirmed`) is marked
+/// mapped. Any client whose GSP-RM device free or display FB flush is not confirmed is marked
 /// `unconfirmed` on its `CLASS_ROOT` mirror so `Node` skips releasing its local DMA pages
 /// without any fixed-capacity overflow. Returns `false` only if a failed device had no
 /// `CLASS_ROOT` mirror (caller fails closed).
@@ -9767,11 +9793,11 @@ pub(crate) fn detach_gpu_pre(node: &mut Node, gpu: u32) -> bool {
                 err(r),
                 0,
             );
-            if rm_free_confirmed(r) {
-                disp_instmem_unbind_device(g, client, object);
-                purge_and_unbind_modeset(Some(g), client, object);
-            }
-            r
+            detach_confirmed_device_disp_unbind(gpu, client, r, || {
+                let mut flush_pending = disp_instmem_unbind_device(g, client, object);
+                flush_pending |= purge_and_unbind_modeset(Some(g), client, object);
+                flush_pending
+            })
         },
         |client| {
             let _ = server.mark_client_teardown_only(client);
@@ -10896,9 +10922,11 @@ fn remove_host_only_modeset_ctx(client: u32, object: u32) -> bool {
 ///
 /// Entries of another GPU are left alone when the caller knows which GPU it is freeing on: the same
 /// client number can be live in two GSP-RM sessions at once.
-fn purge_and_unbind_modeset(g: Option<&mut Ga10xGpu>, client: u32, object: u32) {
+/// Returns `true` when one or more display bindings were cleared without a confirmed FB flush.
+fn purge_and_unbind_modeset(g: Option<&mut Ga10xGpu>, client: u32, object: u32) -> bool {
     let mut g = g;
     let gpu = g.as_deref().map(|gpu| gpu.gpu_id);
+    let mut flush_pending = false;
     unsafe {
         let mems = &mut *core::ptr::addr_of_mut!(MODESET_MEMS);
         let ctxs = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);
@@ -10920,7 +10948,7 @@ fn purge_and_unbind_modeset(g: Option<&mut Ga10xGpu>, client: u32, object: u32) 
                         let h_ctx = c.h_ctxdma;
                         c.used = false;
                         if let Some(gpu) = g.as_deref_mut() {
-                            disp_instmem_unbind_all(gpu, client, h_ctx);
+                            flush_pending |= disp_instmem_unbind_all(gpu, client, h_ctx);
                         }
                     }
                 }
@@ -10936,11 +10964,12 @@ fn purge_and_unbind_modeset(g: Option<&mut Ga10xGpu>, client: u32, object: u32) 
                 let h_ctx = c.h_ctxdma;
                 c.used = false;
                 if let Some(gpu) = g.as_deref_mut() {
-                    disp_instmem_unbind_all(gpu, client, h_ctx);
+                    flush_pending |= disp_instmem_unbind_all(gpu, client, h_ctx);
                 }
             }
         }
     }
+    flush_pending
 }
 
 fn find_root_by_client(client: u32) -> Option<Mirror> {
@@ -16090,7 +16119,8 @@ mod tests {
             },
             |_g, cl, _seq| {
                 if cl == cl_fail {
-                    AsyncFreePoll::Ready(Ok(0x57)) // definite non-timeout RM status
+                    // Definite prompt per-root RM refusal (`NV_ERR_IN_USE`).
+                    AsyncFreePoll::Ready(Ok(nv_rs_core::rmapi::status::IN_USE.0))
                 } else {
                     AsyncFreePoll::Ready(Ok(0))
                 }
@@ -16122,7 +16152,7 @@ mod tests {
                 if cl == cl_ok {
                     AsyncFreePoll::Ready(Ok(0))
                 } else {
-                    AsyncFreePoll::Ready(Ok(0x57))
+                    AsyncFreePoll::Ready(Ok(nv_rs_core::rmapi::status::IN_USE.0))
                 }
             },
             |g, s| cancelled.push((g, s)),
@@ -16163,7 +16193,7 @@ mod tests {
                 if cl == cl_sync_ok {
                     Ok(())
                 } else {
-                    Err(0x57)
+                    Err(nv_rs_core::rmapi::status::IN_USE.0)
                 }
             },
         );
@@ -16991,7 +17021,8 @@ mod tests {
             |g, cl, _defer_local_retire| {
                 called.push((g, cl));
                 if cl == cl_a {
-                    Ok(0x57) // definite non-timeout RM refusal
+                    // Definite prompt per-root RM refusal (`NV_ERR_IN_USE`).
+                    Ok(nv_rs_core::rmapi::status::IN_USE.0)
                 } else {
                     Ok(0)
                 }
@@ -17523,6 +17554,367 @@ mod tests {
             !gpu_in_retry_backoff(gpu, now_ns + 1_000_000),
             "fresh firmware FREE confirmation must clear GPU cooldown"
         );
+
+        clear_all_mirrors_for_test();
+    }
+
+    #[test]
+    fn detach_gpu_device_unconfirmed_disp_flush_retains_backing_until_root_flush_confirms() {
+        use crate::ga10x_gsp::EBUSY;
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+
+        let gpu = 0x7501u32;
+        let owner_a = 0x7502u64;
+        let owner_b = 0x7503u64;
+        let cl_a = 0xc1d0_7501u32;
+        let cl_b = 0xc1d0_7502u32;
+        let dev_a = 0x0080_7501u32;
+        let dev_b = 0x0080_7502u32;
+        let now_ns = 10_000_000_000u64;
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+
+        for (owner, cl, dev) in [(owner_a, cl_a, dev_a), (owner_b, cl_b, dev_b)] {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client: cl,
+                object: cl,
+                class: CLASS_ROOT,
+                ..EMPTY
+            }));
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client: cl,
+                parent: cl,
+                object: dev,
+                class: 0x0080,
+                ..EMPTY
+            }));
+        }
+
+        // Case 1: Client A's device FREE confirms in firmware, but its display unbind FB flush
+        // times out (`true`). Client B's device FREE and display unbind flush both succeed.
+        // Client A must be marked unconfirmed + disp_fb_flush_pending (keeping backing retained)
+        // without arming a GPU-wide RPC timeout backoff that would skip Client B.
+        let mut unconfirmed = Vec::new();
+        let all_tracked = detach_gpu_devices_with(
+            &mut gpu_nice,
+            None,
+            gpu,
+            RETRY_COOLDOWN_NS,
+            || now_ns,
+            |_g, cl, _parent, _obj| {
+                detach_confirmed_device_disp_unbind(gpu, cl, Ok(0), || cl == cl_a)
+            },
+            |cl| unconfirmed.push(cl),
+        );
+        assert!(all_tracked);
+        assert_eq!(unconfirmed, vec![cl_a]);
+        assert!(is_client_unconfirmed_on_gpu(gpu, cl_a));
+        assert!(is_client_disp_fb_flush_pending(gpu, cl_a));
+        assert!(!is_client_unconfirmed_on_gpu(gpu, cl_b));
+        assert!(!is_client_disp_fb_flush_pending(gpu, cl_b));
+        assert!(!gpu_in_retry_backoff(gpu, now_ns));
+
+        // When Client A later confirms its root FREE (with no remaining display slots left to
+        // unbind), the latched `disp_fb_flush_pending` still forces `EBUSY` until a bounded FB
+        // flush confirms.
+        let mut budget_root =
+            objs::ClientRetireBudget::new(500, Some(objs::BOUNDED_FREE_TREE_NODES));
+        let res_root = finish_newly_confirmed_gpu_client_root_with(
+            &mut (),
+            gpu,
+            cl_a,
+            false,
+            &mut budget_root,
+            |_ctx, _skip_flush, _b| false,
+            |_ctx, _b| true,
+        );
+        assert_eq!(res_root, Err(EBUSY));
+        assert!(is_client_free_confirmed(gpu, cl_a));
+        assert!(is_client_disp_fb_flush_pending(gpu, cl_a));
+
+        // First local retry: bounded FB flush still fails -> object retirement skipped, flag stays.
+        let mut flush_calls = 0usize;
+        let mut obj_calls = 0usize;
+        let mut budget_fail =
+            objs::ClientRetireBudget::new(500, Some(objs::BOUNDED_FREE_TREE_NODES));
+        assert!(!retire_confirmed_client_local_with(
+            &mut (),
+            gpu,
+            cl_a,
+            &mut budget_fail,
+            |_ctx, _b| {
+                flush_calls += 1;
+                false
+            },
+            |_ctx, _b| {
+                obj_calls += 1;
+                true
+            },
+        ));
+        assert_eq!((flush_calls, obj_calls), (1, 0));
+        assert!(is_client_disp_fb_flush_pending(gpu, cl_a));
+
+        // Second local retry: bounded FB flush confirms -> flag clears and retirement completes.
+        let mut budget_ok = objs::ClientRetireBudget::new(500, Some(objs::BOUNDED_FREE_TREE_NODES));
+        assert!(retire_confirmed_client_local_with(
+            &mut (),
+            gpu,
+            cl_a,
+            &mut budget_ok,
+            |_ctx, _b| {
+                flush_calls += 1;
+                true
+            },
+            |_ctx, _b| {
+                obj_calls += 1;
+                true
+            },
+        ));
+        assert_eq!((flush_calls, obj_calls), (2, 1));
+        assert!(!is_client_disp_fb_flush_pending(gpu, cl_a));
+
+        // Case 2: Device with no `CLASS_ROOT` mirror on `gpu` whose display flush fails must fail
+        // detach (`all_tracked == false`) so `gpu_release_with_ops` quarantines GPU backing.
+        let cl_orphan = 0xc1d0_7503u32;
+        let dev_orphan = 0x0080_7503u32;
+        assert!(add(Mirror {
+            gpu,
+            owner: owner_a,
+            client: cl_orphan,
+            parent: cl_orphan,
+            object: dev_orphan,
+            class: 0x0080,
+            ..EMPTY
+        }));
+        let tracked_orphan = detach_gpu_devices_with(
+            &mut gpu_nice,
+            None,
+            gpu,
+            RETRY_COOLDOWN_NS,
+            || now_ns,
+            |_g, cl, _parent, _obj| detach_confirmed_device_disp_unbind(gpu, cl, Ok(0), || true),
+            |_| {},
+        );
+        assert!(
+            !tracked_orphan,
+            "untracked device with failed display FB flush must fail detach closed"
+        );
+
+        clear_all_mirrors_for_test();
+    }
+
+    #[test]
+    fn confirmed_root_free_pending_local_retire_removes_events_only_on_confirmed_gpu() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+        test_clear_fast_nonstall_state();
+
+        let gpu_a = 0x7601u32;
+        let gpu_b = 0x7602u32;
+        let gpu_c = 0x7603u32;
+        let owner = 0x7600u64;
+        let client_multi = 0xc1d0_7601u32;
+        let client_single = 0xc1d0_7602u32;
+        let sub_a = 0x2080_7601u32;
+        let sub_b = 0x2080_7602u32;
+        let sub_c = 0x2080_7603u32;
+        let ev_a = 0x0079_7601u32;
+        let ev_b = 0x0079_7602u32;
+        let ev_c = 0x0079_7603u32;
+        let gr0_notifier = 12u32;
+
+        let mut node = Box::new(Node::new());
+        for (client, handle, source, gpu_id) in [
+            (client_multi, ev_a, sub_a, gpu_a),
+            (client_multi, ev_b, sub_b, gpu_b),
+            (client_single, ev_c, sub_c, gpu_c),
+        ] {
+            *node.classes.events.events.ensure_slot().unwrap() =
+                Some(nv_rs_core::rmapi::event::Event {
+                    client,
+                    handle,
+                    class: nv_rs_core::rmapi::event::CLASS_OS_EVENT,
+                    source,
+                    notify_index: gr0_notifier | nv_rs_core::rmapi::event::FLAG_NONSTALL_INTR,
+                    record: 1,
+                    callback_fn: 0,
+                    callback_arg: 0,
+                    nonstall: true,
+                    gpu_id,
+                });
+            set_nonstall_action(client, gpu_id, source, gr0_notifier, 0);
+            assert!(add(Mirror {
+                gpu: gpu_id,
+                owner,
+                client,
+                object: client,
+                class: CLASS_ROOT,
+                ..EMPTY
+            }));
+        }
+
+        // Multi-GPU case: GPU A confirms firmware FREE but defers local display/VAS retirement
+        // (`ST_BUSY_RETRY`), while GPU B refuses the FREE (`IN_USE`).
+        let res_multi = free_client_inner_scoped_with(
+            &mut node.gpu_nice,
+            Some(&mut node.classes.events),
+            client_multi,
+            Some(owner),
+            false,
+            |gpu, cl| {
+                if gpu == gpu_a {
+                    mark_client_free_confirmed(gpu, cl);
+                    Err(ST_BUSY_RETRY)
+                } else {
+                    Err(nv_rs_core::rmapi::status::IN_USE.0)
+                }
+            },
+        );
+        assert_eq!(res_multi, Err(ST_BUSY_RETRY));
+        // GPU A: event record & action override removed immediately, mirror/backing kept.
+        assert!(node.classes.events.event(client_multi, ev_a).is_none());
+        assert!(!test_has_nonstall_action(client_multi, sub_a, gr0_notifier));
+        assert!(has_client_root_on_gpu(gpu_a, client_multi));
+        assert!(is_client_free_confirmed(gpu_a, client_multi));
+        assert!(is_client_unconfirmed_on_gpu(gpu_a, client_multi));
+        // GPU B: refused FREE keeps its event record, disabled action override, and mirror.
+        let rem_b = node
+            .classes
+            .events
+            .event(client_multi, ev_b)
+            .expect("refused GPU B must retain its event record");
+        assert!(active_nonstall_slot_mask(&rem_b).is_none());
+        assert_eq!(nonstall_action(gpu_b, client_multi, sub_b, gr0_notifier), 0);
+        assert!(has_client_root_on_gpu(gpu_b, client_multi));
+        assert!(!is_client_free_confirmed(gpu_b, client_multi));
+
+        // Single-GPU case (`ncleared == 0`): GPU C confirms firmware FREE but defers local
+        // retirement. Its event record and action override must still be removed while its mirror
+        // stays pinned.
+        let res_single = free_client_inner_scoped_with(
+            &mut node.gpu_nice,
+            Some(&mut node.classes.events),
+            client_single,
+            Some(owner),
+            false,
+            |gpu, cl| {
+                mark_client_free_confirmed(gpu, cl);
+                Err(ST_BUSY_RETRY)
+            },
+        );
+        assert_eq!(res_single, Err(ST_BUSY_RETRY));
+        assert!(node.classes.events.event(client_single, ev_c).is_none());
+        assert!(!test_has_nonstall_action(client_single, sub_c, gr0_notifier));
+        assert!(has_client_root_on_gpu(gpu_c, client_single));
+        assert!(is_client_free_confirmed(gpu_c, client_single));
+        assert!(is_client_unconfirmed_on_gpu(gpu_c, client_single));
+
+        clear_all_mirrors_for_test();
+        test_clear_fast_nonstall_state();
+    }
+
+    #[test]
+    fn close_local_only_retire_reclaims_root_without_triggering_sync_retry_of_retained_roots() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+
+        let gpu = 0x7701u32;
+        let owner_a = 0x7702u64;
+        let owner_b = 0x7703u64;
+        let owner_c = 0x7704u64;
+        let retained = 0x77ffu64;
+        let cl_a = 0xc1d0_7701u32;
+        let cl_b = 0xc1d0_7702u32;
+        let cl_c = 0xc1d0_7703u32;
+        let mut now_ns = 10_000_000_000u64;
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+
+        for (owner, cl, free_confirmed) in [
+            (owner_a, cl_a, true),
+            (owner_b, cl_b, false),
+            (owner_c, cl_c, false),
+        ] {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client: cl,
+                object: cl,
+                class: CLASS_ROOT,
+                free_confirmed,
+                ..EMPTY
+            }));
+        }
+
+        // 1. Client B's close times out on `gpu`, parking B on `retained` and arming cooldown.
+        let mut budget_b =
+            objs::ClientRetireBudget::new(200_000, Some(objs::BOUNDED_FREE_TREE_NODES));
+        close_and_retry_with_budget(
+            &mut gpu_nice,
+            owner_b,
+            retained,
+            RETRY_COOLDOWN_NS,
+            &mut budget_b,
+            || now_ns,
+            |_g, _cl, _defer, _b| Err(crate::ga10x_gsp::ETIMEDOUT),
+            |_cl| {},
+            |_gn, _ret, _g, _b| panic!("timed-out close must not retry retained roots"),
+        );
+        assert!(gpu_in_retry_backoff(gpu, now_ns));
+        assert!(has_client_root_on_gpu(gpu, cl_b));
+
+        // 2. Cooldown expires before the async worker runs. Client A (already `free_confirmed`)
+        //    closes and finishes local retirement without sending any firmware RPC.
+        //    A must be reclaimed, while B must NOT be synchronously retried (left to delayed worker).
+        now_ns += RETRY_COOLDOWN_NS + 1;
+        let mut retried_after_a = Vec::new();
+        let mut budget_a =
+            objs::ClientRetireBudget::new(200_000, Some(objs::BOUNDED_FREE_TREE_NODES));
+        close_and_retry_with_budget(
+            &mut gpu_nice,
+            owner_a,
+            retained,
+            RETRY_COOLDOWN_NS,
+            &mut budget_a,
+            || now_ns,
+            |_g, cl, _defer, _b| {
+                assert_eq!(cl, cl_a);
+                Ok(0)
+            },
+            |cl| panic!("locally retired client {cl:#x} should not be reported unconfirmed"),
+            |_gn, _ret, g, _b| retried_after_a.push(g),
+        );
+        assert!(!has_client_root_on_gpu(gpu, cl_a));
+        assert!(has_client_root_on_gpu(gpu, cl_b));
+        assert!(
+            retried_after_a.is_empty(),
+            "local-only close retirement must not trigger synchronous retry of retained roots"
+        );
+
+        // 3. Contrast: Client C (not yet `free_confirmed`) closing with a fresh firmware
+        //    confirmation DOES add `gpu` to `confirmed_gpus` and triggers the follow-up retry.
+        let mut retried_after_c = Vec::new();
+        let mut budget_c =
+            objs::ClientRetireBudget::new(200_000, Some(objs::BOUNDED_FREE_TREE_NODES));
+        close_and_retry_with_budget(
+            &mut gpu_nice,
+            owner_c,
+            retained,
+            RETRY_COOLDOWN_NS,
+            &mut budget_c,
+            || now_ns,
+            |_g, cl, _defer, _b| {
+                assert_eq!(cl, cl_c);
+                Ok(0)
+            },
+            |cl| panic!("confirmed client {cl:#x} should not be reported unconfirmed"),
+            |_gn, _ret, g, _b| retried_after_c.push(g),
+        );
+        assert!(!has_client_root_on_gpu(gpu, cl_c));
+        assert_eq!(retried_after_c, vec![gpu]);
 
         clear_all_mirrors_for_test();
     }
