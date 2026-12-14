@@ -74,7 +74,7 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
             run = ctypes.CDLL(str(lib)).run
             run.argtypes = [ctypes.c_uint32] * 4
             run.restype = ctypes.c_uint32
-            for core in (0xc67d, 0xc77d):
+            for core in (0xc57d, 0xc67d, 0xc77d):
                 for width in (640, 1920, 3840, 16384):
                     for method, expected in [(0x1004, 0x0e), (0x1010, 0x10110000 | (width + 22)),
                                              (0x2030, 0x1014), (0x209c, 0xcf), (0, 0xcf)]:
