@@ -2643,12 +2643,17 @@ static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 id, u32 t, 
 static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 id, bool en) { (void)d; (void)id; (void)en; }
 static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 id, u64 hz) { (void)d; (void)id; (void)hz; return true; }
 #define pr_warn(...) ((void)0)
+static bool dp_train_enable_dsc = false;
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *d, u32 id, u32 s, u32 h,
                                   u32 proto, const struct nv_rs_kms_mode_timings *m,
                                   u64 hz, bool b, bool prev_dsc,
                                   struct nv_rs_dp_dsc_plan *plan) {
     (void)d; (void)id; (void)s; (void)h; (void)proto; (void)m; (void)hz; (void)b; (void)prev_dsc;
-    if (plan) memset(plan, 0, sizeof(*plan));
+    if (plan) {
+        memset(plan, 0, sizeof(*plan));
+        if (dp_train_enable_dsc)
+            plan->dsc_enabled = 1U;
+    }
     dp_train_calls++;
     return !dp_train_fail;
 }
@@ -3716,6 +3721,24 @@ int main(void) {
     assert(kms_vrr_find_pending_cleanup(&dev, 0x200U) == NULL);
     c.enable = 0; c.head = 1;
     assert(kms_commit_head(&dev, &c) == 0);
+
+    /* Branch 1f: Core switch timeout MUST record the incoming display's planned DSC state
+     * so close, cross-head quiesce, and retries observe hw_dsc_enabled/hw_dsc_plan. */
+    dev.core_put = 0; dev.win_put[0] = 0; dev.win_put[1] = 0;
+    memset(dev.vrr_pending_cleanups, 0, sizeof(dev.vrr_pending_cleanups));
+    dp_train_enable_dsc = false;
+    c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
+    assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && !dev.heads[0].hw_dsc_enabled);
+    pb_wait_idle_ok = false;
+    dp_train_enable_dsc = true;
+    c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+    assert(kms_commit_head(&dev, &c) == -EBUSY && c.out_applied == 1U);
+    assert(dev.heads[0].hw_switch_pending && dev.heads[0].hw_dpy_id == 0x200U &&
+           dev.heads[0].hw_dsc_enabled && dev.heads[0].hw_dsc_plan.dsc_enabled == 1U);
+    dp_train_enable_dsc = false;
+    pb_wait_idle_ok = true;
+    c.enable = 0; c.head = 0;
+    assert(kms_commit_head(&dev, &c) == 0 && !dev.heads[0].hw_dsc_enabled);
 
     /* PR #1233 r4 Finding 2: cancel deferred power-off intent on a pending detach when explicit
      * DPMS-on succeeds before any cleanup record exists, while preserving retry without DPMS-on

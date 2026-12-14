@@ -8235,6 +8235,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				hs->hw_detach_pending = false;
 				hs->hw_detach_power_off_pending = false;
 				hs->hw_switch_pending = true;
+				hs->hw_dsc_enabled = (hs->pending_dsc_plan.dsc_enabled != 0U);
+				hs->hw_dsc_plan = hs->pending_dsc_plan;
 				return -EBUSY;
 			}
 			/* Always retain failed teardown keyed to the outgoing display
