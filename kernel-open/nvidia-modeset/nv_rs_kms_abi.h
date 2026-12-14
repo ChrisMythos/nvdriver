@@ -170,6 +170,9 @@ struct nv_rs_kms_memory {
 	u8  no_scanout;
 	u64 vram_offset;
 	u64 vram_token;
+	/* Pre-reserved descriptor for nv_rs_modeset_vram_park() so parking after an unconfirmed
+	 * RM FREE cannot fail for want of an allocation. */
+	void *vram_park_desc;
 	u64 bar1_phys;
 	u64 bar1_cookie;
 	struct mutex bar1_lock;

@@ -629,7 +629,9 @@ void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf)
  * is really gone, and nvidia_rs exit releases whatever is left after the GPU itself is gone.  A parked
  * entry is never returned to the allocator without a confirmed free. */
 void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h_client);
-void nv_rs_modeset_vram_park(u32 gpu_id, u32 h_client, u64 token);
+void *nv_rs_modeset_vram_park_reserve(void);
+void nv_rs_modeset_vram_park_discard(void *reserved);
+void nv_rs_modeset_vram_park(u32 gpu_id, u32 h_client, u64 token, void *reserved);
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
@@ -675,20 +677,36 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 	pr_warn("nvidia_rs: buffer parked for client 0x%x\n", h_client);
 }
 
-void nv_rs_modeset_vram_park(u32 gpu_id, u32 h_client, u64 token)
+void *nv_rs_modeset_vram_park_reserve(void)
 {
-	struct nv_rs_retained_dma *r;
+	return kzalloc(sizeof(struct nv_rs_retained_dma), GFP_KERNEL);
+}
 
-	if (token == 0ULL)
-		return;
-	r = kzalloc(sizeof(*r), GFP_KERNEL);
-	if (!r) {
-		/* Keeping the VRAM allocation reserved rather than freeing it while display/firmware
-		 * cleanup is unconfirmed is strictly safer than premature reuse. */
-		pr_err("nvidia_rs: failed to allocate descriptor to park VRAM token 0x%llx of client 0x%x, keeping it allocated\n",
-		       (unsigned long long)token, h_client);
+void nv_rs_modeset_vram_park_discard(void *reserved)
+{
+	kfree(reserved);
+}
+
+void nv_rs_modeset_vram_park(u32 gpu_id, u32 h_client, u64 token, void *reserved)
+{
+	struct nv_rs_retained_dma *r = (struct nv_rs_retained_dma *)reserved;
+
+	if (token == 0ULL) {
+		kfree(r);
 		return;
 	}
+	if (!r) {
+		/* Unreachable for allocations that reserved a descriptor up front; fall back to
+		 * kzalloc, and if that still fails keep the VRAM reserved rather than freeing it
+		 * while display/firmware cleanup is unconfirmed. */
+		r = kzalloc(sizeof(*r), GFP_KERNEL);
+		if (!r) {
+			pr_err("nvidia_rs: no reserved descriptor to park VRAM token 0x%llx of client 0x%x, keeping it allocated\n",
+			       (unsigned long long)token, h_client);
+			return;
+		}
+	}
+	memset(r, 0, sizeof(*r));
 	r->vram_token = token;
 	r->gpu_id = gpu_id;
 	r->h_client = h_client;
@@ -854,6 +872,8 @@ void nv_rs_modeset_dma_drain(void)
 }
 
 EXPORT_SYMBOL(nv_rs_modeset_dma_park);
+EXPORT_SYMBOL(nv_rs_modeset_vram_park_reserve);
+EXPORT_SYMBOL(nv_rs_modeset_vram_park_discard);
 EXPORT_SYMBOL(nv_rs_modeset_vram_park);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);

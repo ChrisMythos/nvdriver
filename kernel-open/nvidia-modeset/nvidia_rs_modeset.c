@@ -62,7 +62,9 @@ extern bool nv_rs_modeset_unregister_irq_callback(u32 slot);
 extern int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 size, u64 align, u32 flags,
 				    struct nv_rs_modeset_vram_alloc *out);
 extern void nv_rs_modeset_vram_free(u32 gpu_id, u64 token);
-extern void nv_rs_modeset_vram_park(u32 gpu_id, u32 h_client, u64 token);
+extern void *nv_rs_modeset_vram_park_reserve(void);
+extern void nv_rs_modeset_vram_park_discard(void *reserved);
+extern void nv_rs_modeset_vram_park(u32 gpu_id, u32 h_client, u64 token, void *reserved);
 extern int nv_rs_modeset_vram_bar1_info(u32 gpu_id, u64 vram_offset, u64 size,
 					u64 *out_bar1_phys);
 extern int nv_rs_modeset_bar1_map(u32 gpu_id, u64 vram_offset, u64 size,
@@ -1031,15 +1033,26 @@ static bool kms_rm_free_confirmed(u32 h_root, u32 h_parent, u32 h_old)
 	return st == 0U || st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */;
 }
 
-static void kms_vram_release(struct nv_rs_kms_device *dev, u64 token, bool rm_freed)
+static void kms_vram_release(struct nv_rs_kms_device *dev, u64 *token_p,
+			     void **park_desc_p, bool rm_freed)
 {
-	if (!dev || !token)
+	u64 token = token_p ? *token_p : 0ULL;
+	void *park_desc = park_desc_p ? *park_desc_p : NULL;
+
+	if (token_p)
+		*token_p = 0ULL;
+	if (park_desc_p)
+		*park_desc_p = NULL;
+	if (!dev || !token) {
+		nv_rs_modeset_vram_park_discard(park_desc);
 		return;
+	}
 	if (rm_freed || !dev->h_client) {
 		nv_rs_modeset_vram_free(dev->gpu_id, token);
+		nv_rs_modeset_vram_park_discard(park_desc);
 	} else {
 		dev->has_parked_vram = true;
-		nv_rs_modeset_vram_park(dev->gpu_id, dev->h_client, token);
+		nv_rs_modeset_vram_park(dev->gpu_id, dev->h_client, token, park_desc);
 	}
 }
 
@@ -2334,9 +2347,9 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 				rm_freed = false;
 			entry->mem.rm_mem_handle = 0;
 		}
-		if (dev && entry->mem.vram_token) {
-			kms_vram_release(dev, entry->mem.vram_token, rm_freed);
-			entry->mem.vram_token = 0;
+		if (entry->mem.vram_token || entry->mem.vram_park_desc) {
+			kms_vram_release(dev, &entry->mem.vram_token,
+					 &entry->mem.vram_park_desc, rm_freed);
 		}
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
@@ -3239,9 +3252,11 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 
 	if (dev->rm_open && dev->caps.bar1_phys != 0 && !(flags & 1U)) {
 		struct nv_rs_modeset_vram_alloc va;
+		void *park_desc = nv_rs_modeset_vram_park_reserve();
 
 		memset(&va, 0, sizeof(va));
-		if (nv_rs_modeset_vram_alloc(dev->gpu_id, aligned_size, 65536ULL,
+		if (park_desc &&
+		    nv_rs_modeset_vram_alloc(dev->gpu_id, aligned_size, 65536ULL,
 					     1U | (block_linear ? 2U : 0U),
 					     &va) == 0 && va.size >= aligned_size) {
 			u64 hid = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
@@ -3255,6 +3270,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			entry->mem.no_scanout = 0;
 			entry->mem.vram_offset = va.vram_offset;
 			entry->mem.vram_token = va.token;
+			entry->mem.vram_park_desc = park_desc;
 			entry->mem.bar1_phys = va.bar1_phys;
 			entry->mem.refcount = 1;
 
@@ -3310,7 +3326,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 								   NV_KMS_H_DEVICE,
 								   entry->mem.rm_mem_handle))
 						rm_freed = false;
-					kms_vram_release(dev, va.token, rm_freed);
+					kms_vram_release(dev, &entry->mem.vram_token,
+							 &entry->mem.vram_park_desc, rm_freed);
 					kms_destroy_mem_entry_sync(entry);
 					kfree(entry);
 					return NULL;
@@ -3322,6 +3339,9 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			mutex_unlock(&nv_rs_kms_lock);
 			return &entry->mem;
 		}
+		if (va.token)
+			nv_rs_modeset_vram_free(dev->gpu_id, va.token);
+		nv_rs_modeset_vram_park_discard(park_desc);
 	}
 
 	entry->mem.pages = kvcalloc(page_count, sizeof(struct page *), GFP_KERNEL);
