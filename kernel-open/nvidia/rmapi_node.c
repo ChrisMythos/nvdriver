@@ -2079,6 +2079,8 @@ static DEFINE_SPINLOCK(nv_rs_pat_pool_lock);
 static struct nv_rs_pat_pool_state nv_rs_pat_pool;
 static atomic64_t nv_rs_pat_pool_total = ATOMIC64_INIT(0);
 static atomic64_t nv_rs_pat_in_scrub_total = ATOMIC64_INIT(0);
+static atomic64_t nv_rs_pat_pending_free_total = ATOMIC64_INIT(0);
+static atomic64_t nv_rs_pat_leaked_total = ATOMIC64_INIT(0);
 static atomic_t nv_rs_pat_pool_stopping = ATOMIC_INIT(1);
 static bool nv_rs_pat_pool_inited;
 static struct work_struct nv_rs_pat_scrub_work;
@@ -2195,32 +2197,46 @@ static bool nv_rs_pat_scrub_chunk(struct nv_rs_pat_chunk *chunk, bool check_stop
 }
 
 /* Restores write-back PAT attribute and returns every chunk on `free_list` to
- * the page allocator. Runs outside all pool and registry locks. */
-static void nv_rs_pat_chunk_free_list(struct list_head *free_list)
+ * the page allocator. Every chunk on `free_list` stays counted in both
+ * `nv_rs_pat_pool_total` and `nv_rs_pat_pending_free_total` until release
+ * completes (preserving the charge-until-release invariant across trim,
+ * shrinker, bad-scrub, and exit callers). Pages whose WB restoration fails
+ * remain accounted in `nv_rs_pat_pool_total` (and `nv_rs_pat_leaked_total`)
+ * without re-entering reusable pool lists. Runs outside all locks. */
+static u64 nv_rs_pat_chunk_free_list(struct list_head *free_list)
 {
     struct nv_rs_pat_chunk *chunk, *tmp;
+    u64 freed = 0;
 
     list_for_each_entry_safe(chunk, tmp, free_list, node) {
+        u32 nr = chunk->nr_pages;
         int rc;
 
         list_del(&chunk->node);
-        rc = set_pages_wb(chunk->head, (int)chunk->nr_pages);
+        rc = set_pages_wb(chunk->head, (int)nr);
         if (rc == 0) {
             u32 k;
-            for (k = 0; k < chunk->nr_pages; k++)
+            for (k = 0; k < nr; k++)
                 __free_page(chunk->head + k);
+            atomic64_sub((s64)nr, &nv_rs_pat_pool_total);
+            freed += nr;
         } else {
+            atomic64_add((s64)nr, &nv_rs_pat_leaked_total);
             pr_warn_ratelimited("nvidia_rs: leaking %u PAT-pooled pages whose WB attribute could not be restored (%d)\n",
-                                chunk->nr_pages, rc);
+                                nr, rc);
         }
+        atomic64_sub((s64)nr, &nv_rs_pat_pending_free_total);
         kfree(chunk);
     }
+    return freed;
 }
 
 /* Detaches up to (at least) `target_pages` of pooled chunks into `reclaim`
  * while caller holds `nv_rs_rmapi_alloc_lock`, returning the exact order-0
  * page count removed and updating `AllocLedger::pool_claim` strictly for
- * `NV_RS_POOL_PAT` (never wiping `NV_RS_POOL_WB` claims). */
+ * `NV_RS_POOL_PAT` (never wiping `NV_RS_POOL_WB` claims). Detached pages stay
+ * accounted in `nv_rs_pat_pool_total` (tracked via `nv_rs_pat_pending_free_total`)
+ * until `nv_rs_pat_chunk_free_list()` completes WB restoration and release. */
 static u64 nv_rs_pat_pool_detach_locked(struct list_head *reclaim, u64 target_pages)
 {
     u64 detached = 0, avail_after;
@@ -2247,7 +2263,7 @@ static u64 nv_rs_pat_pool_detach_locked(struct list_head *reclaim, u64 target_pa
         }
     }
     if (detached)
-        atomic64_sub((s64)detached, &nv_rs_pat_pool_total);
+        atomic64_add((s64)detached, &nv_rs_pat_pending_free_total);
     avail_after = nv_rs_pat_pool.pages > nv_rs_pat_pool.in_scrub_pages
                       ? nv_rs_pat_pool.pages - nv_rs_pat_pool.in_scrub_pages
                       : 0;
@@ -2502,6 +2518,8 @@ static u64 nv_rs_pat_pool_pop_pages(struct page **out_pages, u64 count,
     list_for_each_entry_safe(chunk, tmp, &dirty_chunks, node) {
         u32 k;
         if (!nv_rs_pat_scrub_chunk(chunk, false)) {
+            atomic64_add((s64)chunk->nr_pages, &nv_rs_pat_pool_total);
+            atomic64_add((s64)chunk->nr_pages, &nv_rs_pat_pending_free_total);
             list_move_tail(&chunk->node, &bad_chunks);
             continue;
         }
@@ -2512,7 +2530,7 @@ static u64 nv_rs_pat_pool_pop_pages(struct page **out_pages, u64 count,
         cond_resched();
     }
     if (!list_empty(&bad_chunks))
-        nv_rs_pat_chunk_free_list(&bad_chunks);
+        (void)nv_rs_pat_chunk_free_list(&bad_chunks);
     return filled;
 }
 
@@ -2522,19 +2540,19 @@ static void nv_rs_pat_pool_trim_to(u64 target_total_pages)
 
     for (;;) {
         LIST_HEAD(reclaim);
-        u64 total, freed = 0;
+        u64 total, detached = 0;
         bool need_flush = false;
 
         mutex_lock(&nv_rs_rmapi_alloc_lock);
         total = nv_rs_rmapi_total_pool_pages();
         if (total > target_total_pages) {
-            freed = nv_rs_pat_pool_detach_locked(&reclaim, total - target_total_pages);
-            if (!freed && !flushed_scrub && atomic64_read(&nv_rs_pat_in_scrub_total) > 0)
+            detached = nv_rs_pat_pool_detach_locked(&reclaim, total - target_total_pages);
+            if (!detached && !flushed_scrub && atomic64_read(&nv_rs_pat_in_scrub_total) > 0)
                 need_flush = true;
         }
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
-        if (freed) {
-            nv_rs_pat_chunk_free_list(&reclaim);
+        if (detached) {
+            (void)nv_rs_pat_chunk_free_list(&reclaim);
             continue;
         }
         if (need_flush) {
@@ -2548,7 +2566,10 @@ static void nv_rs_pat_pool_trim_to(u64 target_total_pages)
 
 static unsigned long nv_rs_pat_shrinker_count(struct shrinker *s, struct shrink_control *sc)
 {
-    s64 total = atomic64_read(&nv_rs_pat_pool_total) - atomic64_read(&nv_rs_pat_in_scrub_total);
+    s64 total = atomic64_read(&nv_rs_pat_pool_total) -
+                atomic64_read(&nv_rs_pat_in_scrub_total) -
+                atomic64_read(&nv_rs_pat_pending_free_total) -
+                atomic64_read(&nv_rs_pat_leaked_total);
 
     (void)s;
     (void)sc;
@@ -2565,7 +2586,7 @@ static unsigned long nv_rs_pat_shrinker_count(struct shrinker *s, struct shrink_
 static unsigned long nv_rs_pat_shrinker_scan(struct shrinker *s, struct shrink_control *sc)
 {
     LIST_HEAD(reclaim);
-    u64 freed;
+    u64 detached;
     unsigned long target = sc ? sc->nr_to_scan : 0;
 
     (void)s;
@@ -2577,13 +2598,15 @@ static unsigned long nv_rs_pat_shrinker_scan(struct shrinker *s, struct shrink_c
      * runs under nv_rs_rmapi_alloc_lock. */
     if (!mutex_trylock(&nv_rs_rmapi_alloc_lock))
         return SHRINK_STOP;
-    freed = nv_rs_pat_pool_detach_locked(&reclaim, (u64)target);
+    detached = nv_rs_pat_pool_detach_locked(&reclaim, (u64)target);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 
-    if (!freed)
+    if (!detached)
         return SHRINK_STOP;
-    nv_rs_pat_chunk_free_list(&reclaim);
-    return (unsigned long)freed;
+    {
+        u64 freed = nv_rs_pat_chunk_free_list(&reclaim);
+        return freed ? (unsigned long)freed : SHRINK_STOP;
+    }
 }
 
 static void nv_rs_pat_pool_init(void)
@@ -2600,6 +2623,8 @@ static void nv_rs_pat_pool_init(void)
     nv_rs_pat_pool.in_scrub_pages = 0;
     atomic64_set(&nv_rs_pat_pool_total, 0);
     atomic64_set(&nv_rs_pat_in_scrub_total, 0);
+    atomic64_set(&nv_rs_pat_pending_free_total, 0);
+    atomic64_set(&nv_rs_pat_leaked_total, 0);
     INIT_WORK(&nv_rs_pat_scrub_work, nv_rs_pat_scrub_work_fn);
     atomic_set(&nv_rs_pat_pool_stopping, 1);
     smp_store_release(&nv_rs_pat_pool_inited, false);
@@ -2672,8 +2697,9 @@ static void nv_rs_pat_pool_exit(void)
     (void)nv_rs_pat_pool_detach_locked(&reclaim, U64_MAX);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 
-    nv_rs_pat_chunk_free_list(&reclaim);
-    WARN_ON_ONCE(atomic64_read(&nv_rs_pat_pool_total) != 0);
+    (void)nv_rs_pat_chunk_free_list(&reclaim);
+    WARN_ON_ONCE(atomic64_read(&nv_rs_pat_pool_total) != atomic64_read(&nv_rs_pat_leaked_total));
+    WARN_ON_ONCE(atomic64_read(&nv_rs_pat_pending_free_total) != 0);
     WARN_ON_ONCE(atomic64_read(&nv_rs_pat_in_scrub_total) != 0);
     smp_store_release(&nv_rs_pat_pool_inited, false);
 }
