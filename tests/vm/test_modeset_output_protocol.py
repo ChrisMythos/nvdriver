@@ -17,6 +17,7 @@ typedef uint8_t u8;
 enum { NV_RS_KMS_CONN_DP=1, NV_RS_KMS_CONN_HDMI=2, NV_RS_KMS_CONN_EDP=3, NV_RS_KMS_CONN_DVI=4 };
 #define NV_KMS_H_DISP_COMMON 1
 #define NV0073_CMD_SPECIFIC_OR_GET_INFO 0x0073028bU
+#define EBUSY 16
 struct nv_rs_kms_device { u32 h_client; };
 static bool dp_ok = true;
 static u32 protocol, query_rc, dp_calls, hdmi_calls, frl_calls;
@@ -27,7 +28,9 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, u8 *p, u32 len) {
     memcpy(p + 0x10, &protocol, 4);
     return query_rc;
 }
-#define kms_train_dp_link_gsp(...) (dp_calls++, dp_ok)
+#define kms_dp_prepare_link_gsp(...) true
+#define kms_hw_quiesce_sor_heads(...) true
+#define kms_train_dp_link_prepared_gsp(...) (dp_calls++, dp_ok)
 #define kms_enable_hdmi_gsp(...) ((void)hdmi_calls++)
 #define kms_train_hdmi_frl_gsp(...) (frl_calls++, true)
 '''
@@ -79,8 +82,13 @@ class OutputProtocolTests(unittest.TestCase):
 static bool setup_link(u32 port, u64 tmds_hz) {
     struct nv_rs_kms_device device = {1}, *dev = &device;
     struct { u32 connector_type, dpy_id; } params = {port, 4}, *commit = &params;
-    u32 sor_proto;
+    struct { int pending_dp_prep, pending_dsc_plan; bool hw_dsc_enabled; } hs_val = {0}, *hs = &hs_val;
+    u32 sor = 0, head = 0, sor_proto;
+    const void *m = NULL;
+    u64 pclk_hz = tmds_hz;
+    bool is_10bpc = false;
     bool link_ok = true;
+    (void)sor; (void)head; (void)m; (void)pclk_hz; (void)is_10bpc; (void)hs;
 ''' + commit[start:end] + "return link_ok; }"
         parts = (MOCK, defines, function("static u32 kms_sor_protocol_for_conn("),
                  function("static u32 kms_query_or_protocol_gsp("), dispatch, CASES)
