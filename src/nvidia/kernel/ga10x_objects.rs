@@ -1364,6 +1364,39 @@ impl ClientRetireBudget {
         self.tlb_timeout_zero || self.remaining_ns == 0
     }
 
+    /// Executes a bounded FB flush (e.g. after clearing display instance-memory bindings on
+    /// confirmed client-root free) under this shared retirement budget, charging elapsed time
+    /// against `remaining_ns` and skipping the wait once the time budget is exhausted.
+    #[inline]
+    pub(crate) fn fb_flush_bounded(&mut self, g: &Ga10xGpu) -> bool {
+        self.fb_flush_bounded_using(
+            crate::ga10x_gsp::now_ns,
+            |deadline_ns| g.mem.fb_flush_until(Some(deadline_ns)).is_ok(),
+        )
+    }
+
+    pub(crate) fn fb_flush_bounded_using<T, F>(&mut self, mut now_fn: T, mut flush_until: F) -> bool
+    where
+        T: FnMut() -> u64,
+        F: FnMut(u64) -> bool,
+    {
+        self.started_any = true;
+        if self.tlb_timeout_zero || self.remaining_ns == 0 {
+            self.remaining_ns = 0;
+            return false;
+        }
+        let start = now_fn();
+        let deadline_ns = start.saturating_add(self.remaining_ns);
+        let ok = flush_until(deadline_ns);
+        let elapsed = now_fn().saturating_sub(start);
+        self.remaining_ns = if ok {
+            self.remaining_ns.saturating_sub(elapsed)
+        } else {
+            0
+        };
+        ok
+    }
+
     #[cfg(test)]
     pub(crate) fn charge_nodes(&mut self, count: u32) {
         self.started_any = true;
@@ -4432,5 +4465,56 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn fb_flush_bounded_charges_and_exhausts_shared_budget() {
+        let mut budget = ClientRetireBudget::new(500, Some(BOUNDED_FREE_TREE_NODES));
+        let now = core::cell::Cell::new(1_000_000u64);
+        let mut seen_deadlines = [0u64; 3];
+        let mut flush_calls = 0usize;
+
+        // First flush succeeds after 150 us: deadline is start + 500 us, 350 us left.
+        let ok1 = budget.fb_flush_bounded_using(
+            || now.get(),
+            |deadline| {
+                seen_deadlines[flush_calls] = deadline;
+                flush_calls += 1;
+                now.set(now.get() + 150_000);
+                true
+            },
+        );
+        assert!(ok1);
+        assert_eq!(seen_deadlines[0], 1_500_000);
+        assert_eq!(budget.remaining_ns(), 350_000);
+        assert!(!budget.is_exhausted());
+
+        // Second flush times out: deadline uses remaining 350 us and exhausts the pass budget.
+        let ok2 = budget.fb_flush_bounded_using(
+            || now.get(),
+            |deadline| {
+                seen_deadlines[flush_calls] = deadline;
+                flush_calls += 1;
+                now.set(now.get() + 350_000);
+                false
+            },
+        );
+        assert!(!ok2);
+        assert_eq!(seen_deadlines[1], 1_500_000);
+        assert_eq!(budget.remaining_ns(), 0);
+        assert!(budget.is_exhausted());
+
+        // Third flush on the already-exhausted budget must not invoke flush_until at all.
+        let ok3 = budget.fb_flush_bounded_using(
+            || now.get(),
+            |deadline| {
+                seen_deadlines[flush_calls] = deadline;
+                flush_calls += 1;
+                true
+            },
+        );
+        assert!(!ok3);
+        assert_eq!(flush_calls, 2);
+        assert!(budget.is_exhausted());
     }
 }

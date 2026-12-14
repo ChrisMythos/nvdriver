@@ -7909,7 +7909,23 @@ fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
     }
 }
 
-fn disp_instmem_unbind_matching(g: &mut Ga10xGpu, client: u32, device: Option<u32>) {
+enum DispUnbindFlush<'a> {
+    /// Explicit synchronous unbind paths (`disp_instmem_unbind_device`, `disp_instmem_unbind_client`).
+    Unbounded,
+    /// Confirmed client-root free under a shared retirement budget: bounds `fb_flush_until` to
+    /// the remaining pass budget and charges elapsed time against it.
+    Bounded(&'a mut objs::ClientRetireBudget),
+    /// Sibling confirmed root free while local retirement on this GPU is already deferred:
+    /// clears host binding slots without starting another blocking FB flush.
+    Skip,
+}
+
+fn disp_instmem_unbind_matching(
+    g: &mut Ga10xGpu,
+    client: u32,
+    device: Option<u32>,
+    flush: DispUnbindFlush<'_>,
+) {
     if g.disp_instmem_pa == 0 {
         return;
     }
@@ -7927,7 +7943,15 @@ fn disp_instmem_unbind_matching(g: &mut Ga10xGpu, client: u32, device: Option<u3
         }
     }
     if cleared {
-        let _ = g.mem.fb_flush();
+        match flush {
+            DispUnbindFlush::Unbounded => {
+                let _ = g.mem.fb_flush();
+            }
+            DispUnbindFlush::Bounded(budget) => {
+                let _ = budget.fb_flush_bounded(g);
+            }
+            DispUnbindFlush::Skip => {}
+        }
     }
 }
 
@@ -7935,13 +7959,13 @@ fn disp_instmem_unbind_matching(g: &mut Ga10xGpu, client: u32, device: Option<u3
 /// bindings owned by sibling devices of the same client on `g`.
 #[inline(never)]
 fn disp_instmem_unbind_device(g: &mut Ga10xGpu, client: u32, device: u32) {
-    disp_instmem_unbind_matching(g, client, Some(device));
+    disp_instmem_unbind_matching(g, client, Some(device), DispUnbindFlush::Unbounded);
 }
 
 /// Unbinds all hash entries for `client` on client teardown.
 #[inline(never)]
 fn disp_instmem_unbind_client(g: &mut Ga10xGpu, client: u32) {
-    disp_instmem_unbind_matching(g, client, None);
+    disp_instmem_unbind_matching(g, client, None, DispUnbindFlush::Unbounded);
 }
 
 /// Updates an existing `NV01_CONTEXT_DMA` descriptor in `disp_instmem_pa` (`0x0002_0101`).
@@ -8190,13 +8214,19 @@ fn clear_gpu_client_host_state(g: &mut Ga10xGpu, client: u32) {
 /// post-trigger TLB invalidate waits, and bounded page-table reclamation.
 const ASYNC_RETAINED_TLB_TIMEOUT_US: u64 = 500;
 
-/// Cancels host-side callbacks/state immediately upon confirmed firmware root FREE (non-blocking).
+/// Cancels host-side callbacks/state immediately upon confirmed firmware root FREE, bounding any
+/// display instance-memory FB flush to `flush` so retained-root retirement never blocks for 100 ms.
 #[inline(never)]
-fn finish_confirmed_gpu_client_root_host_state(g: &mut Ga10xGpu, gpu: u32, client: u32) {
+fn finish_confirmed_gpu_client_root_host_state(
+    g: &mut Ga10xGpu,
+    gpu: u32,
+    client: u32,
+    flush: DispUnbindFlush<'_>,
+) {
     purge_deferred_kcbs_gpu_client(gpu, client, 0);
     g.ev.cancel_kernel_cb(client, 0);
     clear_gpu_client_host_state(g, client);
-    disp_instmem_unbind_client(g, client);
+    disp_instmem_unbind_matching(g, client, None, flush);
     purge_modeset_client(gpu, client);
     // the client's events posted before the free must not wake a later client with the same handle
     g.purge_gsp_posted_events(client, None);
@@ -8242,7 +8272,12 @@ fn free_client_root_on_gpu_raw_mode(
     );
     if rm_free_confirmed(r) {
         mark_client_free_confirmed(gpu, client);
-        finish_confirmed_gpu_client_root_host_state(g, gpu, client);
+        let flush = if defer_local_retire {
+            DispUnbindFlush::Skip
+        } else {
+            DispUnbindFlush::Bounded(budget)
+        };
+        finish_confirmed_gpu_client_root_host_state(g, gpu, client, flush);
         if defer_local_retire
             || budget.is_exhausted()
             || !objs::client_free_with_budget(g, client, budget)
@@ -9366,7 +9401,12 @@ fn step_retained_clients_async_with_budget(
                 && rm_free_confirmed(r)
             {
                 mark_client_free_confirmed(gpu, client);
-                finish_confirmed_gpu_client_root_host_state(g, gpu, client);
+                finish_confirmed_gpu_client_root_host_state(
+                    g,
+                    gpu,
+                    client,
+                    DispUnbindFlush::Bounded(budget),
+                );
                 if budget.is_exhausted() || !objs::client_free_with_budget(g, client, budget) {
                     return AsyncFreePoll::Ready(Err(crate::ga10x_gsp::EBUSY));
                 }
