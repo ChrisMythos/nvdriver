@@ -652,29 +652,57 @@ const FB_FLUSH_FAST_READS: u32 = 1000;
 /// (`kmemsysDoCacheOp_GM107`).
 const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
 
-/// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
-/// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
-/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy.
-pub fn fb_flush_wait(
+/// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`].
+///
+/// When `deadline_ns` is `None`, performs [`FB_FLUSH_FAST_READS`] reads without reading the clock,
+/// then polls for up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. When `deadline_ns` is
+/// `Some(deadline)`, bounds both the fast-read loop and the timed poll by `now_ns() >= deadline`
+/// (with a final register check on timeout) so bounded callers never overrun their pass budget.
+pub fn fb_flush_wait_until(
     mut read: impl FnMut() -> u32,
     mut now_ns: impl FnMut() -> u64,
     mut pause: impl FnMut(),
+    deadline_ns: Option<u64>,
 ) -> bool {
     for _ in 0..FB_FLUSH_FAST_READS {
         if read() & FB_FLUSH_BUSY == 0 {
             return true;
         }
+        if let Some(deadline) = deadline_ns
+            && now_ns() >= deadline
+        {
+            return read() & FB_FLUSH_BUSY == 0;
+        }
     }
-    let end = now_ns() + FB_FLUSH_TIMEOUT_US * 1000;
+    let end = match deadline_ns {
+        Some(deadline) => deadline,
+        None => now_ns().saturating_add(FB_FLUSH_TIMEOUT_US * 1000),
+    };
     loop {
         if read() & FB_FLUSH_BUSY == 0 {
             return true;
         }
-        if now_ns() > end {
+        let expired = if deadline_ns.is_some() {
+            now_ns() >= end
+        } else {
+            now_ns() > end
+        };
+        if expired {
             return read() & FB_FLUSH_BUSY == 0;
         }
         pause();
     }
+}
+
+/// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
+/// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
+/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy.
+pub fn fb_flush_wait(
+    read: impl FnMut() -> u32,
+    now_ns: impl FnMut() -> u64,
+    pause: impl FnMut(),
+) -> bool {
+    fb_flush_wait_until(read, now_ns, pause, None)
 }
 
 /// Which invalidate a BAR1 change uses. All-zero is [`Self::AllPdbs`], so a zeroed

@@ -8105,8 +8105,9 @@ fn clear_gpu_client_host_state(g: &mut Ga10xGpu, client: u32) {
     }
 }
 
-/// Per-wait TLB busy-poll bound (us) for async retained-root retirement; two waits in
-/// `VfTlbInvalidate::issue` stay <= 1 ms total under `nv_rs_rmapi_lock`.
+/// Aggregate retirement time budget (us) for async retained-root retirement under
+/// `nv_rs_rmapi_lock`, shared as one absolute deadline across FB flush, both pre- and
+/// post-trigger TLB invalidate waits, and bounded page-table reclamation.
 const ASYNC_RETAINED_TLB_TIMEOUT_US: u64 = 500;
 
 /// Sends `g.rm_free(client, 0, client)` for one `(gpu, client)` root and cancels pending
@@ -8522,7 +8523,7 @@ pub(crate) fn test_clear_fast_nonstall_state() {
     LAST_FAST_ASYNC.store(u32::MAX, core::sync::atomic::Ordering::Relaxed);
 }
 
-fn close_with<T, F, G>(
+fn close_raw_with<T, F, G>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     owner: u64,
     retained_owner: u64,
@@ -8533,11 +8534,13 @@ fn close_with<T, F, G>(
 ) -> ([u32; MAX_RETRY_BACKOFF_GPUS], usize)
 where
     T: FnMut() -> u64,
-    F: FnMut(u32, u32) -> Result<(), u32>,
+    F: FnMut(u32, u32) -> Result<u32, i32>,
     G: FnMut(u32),
 {
     let mut confirmed_gpus = [0u32; MAX_RETRY_BACKOFF_GPUS];
     let mut confirmed_len = 0usize;
+    let mut vas_retried_gpus = [0u32; MAX_RETRY_BACKOFF_GPUS];
+    let mut vas_retried_len = 0usize;
     if owner == retained_owner {
         return (confirmed_gpus, 0);
     }
@@ -8564,32 +8567,63 @@ where
                 continue;
             }
             let gpu = m.gpu;
-            if m.quarantined || gpu_in_retry_backoff(gpu, now_fn()) {
+            if m.quarantined
+                || gpu_in_retry_backoff(gpu, now_fn())
+                || (m.free_confirmed && vas_retried_gpus[..vas_retried_len].contains(&gpu))
+            {
                 remove_confirmed(&mut confirmed_gpus, &mut confirmed_len, gpu);
                 table()[j].owner = retained_owner;
                 mark_mirror_root_flags(j, true, false);
                 any_failed = true;
-            } else if rm_free_root(gpu, client).is_ok() {
-                clear_gpu_retry_backoff(gpu);
-                if confirmed_len < confirmed_gpus.len()
-                    && !confirmed_gpus[..confirmed_len].contains(&gpu)
-                {
-                    confirmed_gpus[confirmed_len] = gpu;
-                    confirmed_len += 1;
-                }
-                purge_deferred_kcbs_gpu_client(gpu, client, 0);
-                drop_mem_mapper_gpu_client(gpu, client);
-                drop_client(gpu, client);
             } else {
-                // Keep the unconfirmed `CLASS_ROOT` mirror parked on `retained_owner` so a later
-                // retry (once GSP-RM recovers) or GPU removal can reclaim the client and its DMA.
-                // Arm retry backoff immediately and exclude `gpu` from deferred retries in this
-                // close so a superseded earlier success on `gpu` never re-probes a hung GPU.
-                remove_confirmed(&mut confirmed_gpus, &mut confirmed_len, gpu);
-                note_gpu_retry_backoff(gpu, now_fn(), cooldown_ns);
-                table()[j].owner = retained_owner;
-                mark_mirror_root_flags(j, true, false);
-                any_failed = true;
+                match rm_free_root(gpu, client) {
+                    Ok(0) => {
+                        clear_gpu_retry_backoff(gpu);
+                        if !vas_retried_gpus[..vas_retried_len].contains(&gpu)
+                            && confirmed_len < confirmed_gpus.len()
+                            && !confirmed_gpus[..confirmed_len].contains(&gpu)
+                        {
+                            confirmed_gpus[confirmed_len] = gpu;
+                            confirmed_len += 1;
+                        }
+                        purge_deferred_kcbs_gpu_client(gpu, client, 0);
+                        drop_mem_mapper_gpu_client(gpu, client);
+                        drop_client(gpu, client);
+                    }
+                    Err(err)
+                        if err == crate::ga10x_gsp::EBUSY
+                            && is_client_free_confirmed(gpu, client) =>
+                    {
+                        // Firmware FREE is already confirmed; only local VAS/object retirement
+                        // exhausted its pass budget. Park this root on `retained_owner` without
+                        // arming GPU-wide cooldown so sibling unconfirmed roots on the same
+                        // responsive GPU can still attempt their firmware FREE, while skipping
+                        // synchronous post-close retry on `gpu` so we do not re-spin immediately.
+                        clear_gpu_retry_backoff(gpu);
+                        remove_confirmed(&mut confirmed_gpus, &mut confirmed_len, gpu);
+                        if vas_retried_len < vas_retried_gpus.len()
+                            && !vas_retried_gpus[..vas_retried_len].contains(&gpu)
+                        {
+                            vas_retried_gpus[vas_retried_len] = gpu;
+                            vas_retried_len += 1;
+                        }
+                        table()[j].owner = retained_owner;
+                        mark_mirror_root_flags(j, true, false);
+                        any_failed = true;
+                    }
+                    _ => {
+                        // Keep the unconfirmed `CLASS_ROOT` mirror parked on `retained_owner` so a
+                        // later retry (once GSP-RM recovers) or GPU removal can reclaim the client
+                        // and its DMA. Arm retry backoff immediately and exclude `gpu` from
+                        // deferred retries in this close so a superseded earlier success on `gpu`
+                        // never re-probes a hung GPU.
+                        remove_confirmed(&mut confirmed_gpus, &mut confirmed_len, gpu);
+                        note_gpu_retry_backoff(gpu, now_fn(), cooldown_ns);
+                        table()[j].owner = retained_owner;
+                        mark_mirror_root_flags(j, true, false);
+                        any_failed = true;
+                    }
+                }
             }
         }
         if !has_client_root(client) {
@@ -8607,6 +8641,35 @@ where
     (confirmed_gpus, confirmed_len)
 }
 
+#[cfg(test)]
+fn close_with<T, F, G>(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    owner: u64,
+    retained_owner: u64,
+    cooldown_ns: u64,
+    now_fn: T,
+    mut rm_free_root: F,
+    on_unconfirmed: G,
+) -> ([u32; MAX_RETRY_BACKOFF_GPUS], usize)
+where
+    T: FnMut() -> u64,
+    F: FnMut(u32, u32) -> Result<(), u32>,
+    G: FnMut(u32),
+{
+    close_raw_with(
+        gpu_nice,
+        owner,
+        retained_owner,
+        cooldown_ns,
+        now_fn,
+        |gpu, client| match rm_free_root(gpu, client) {
+            Ok(()) => Ok(0),
+            Err(_) => Err(crate::ga10x_gsp::ENODEV),
+        },
+        on_unconfirmed,
+    )
+}
+
 /// A file was released: its clients go in GSP-RM first, BEFORE `Node::close_full` unmaps GPU
 /// VA PTEs and frees sysmem DMA pages. For every client whose GSP-RM teardown fails on any GPU,
 /// its unconfirmed `CLASS_ROOT` mirror is re-tagged onto `retained_owner` (preserving mirror
@@ -8614,8 +8677,8 @@ where
 /// so only failed clients are retained in `Node`.
 ///
 /// Only GPUs that just confirmed a clean `RM_FREE` during this close (and did not enter retry
-/// backoff) retry `retained_owner` roots, so unrelated file closes never synchronously probe a
-/// hung GPU under the shared RMAPI mutex.
+/// backoff or exhaust local retirement budget) retry `retained_owner` roots, so unrelated file
+/// closes never synchronously probe a hung GPU or double-spin under the shared RMAPI mutex.
 #[inline(never)]
 pub(crate) fn close<G: FnMut(u32)>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
@@ -8623,13 +8686,13 @@ pub(crate) fn close<G: FnMut(u32)>(
     retained_owner: u64,
     on_unconfirmed: G,
 ) {
-    let (confirmed_gpus, confirmed_len) = close_with(
+    let (confirmed_gpus, confirmed_len) = close_raw_with(
         gpu_nice,
         owner,
         retained_owner,
         RETRY_COOLDOWN_NS,
         crate::ga10x_gsp::now_ns,
-        free_client_root_on_gpu,
+        free_client_root_on_gpu_raw,
         on_unconfirmed,
     );
     for &gpu in &confirmed_gpus[..confirmed_len] {
@@ -15800,6 +15863,106 @@ mod tests {
         assert!(has_unconfirmed_client_root(cl_refused));
         assert!(find(cl_absent, dev_absent).is_none());
         assert!(find(cl_refused, dev_refused).is_none());
+
+        clear_all_mirrors_for_test();
+    }
+
+    #[test]
+    fn close_raw_confirmed_free_local_ebusy_does_not_arm_gpu_cooldown_for_siblings() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+
+        let gpu = 0x9500u32;
+        let owner = 0x8500u64;
+        let retained = 0x85ffu64;
+        let cl_a = 0xc1d0_9501u32;
+        let cl_b = 0xc1d0_9502u32;
+        let cl_c = 0xc1d0_9503u32;
+        let cl_d = 0xc1d0_9504u32;
+        for cl in [cl_a, cl_b, cl_c, cl_d] {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client: cl,
+                object: cl,
+                class: CLASS_ROOT,
+                ..EMPTY
+            }));
+        }
+
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        let now = 6_000_000_000u64;
+        let mut called = Vec::new();
+        let mut unconfirmed = Vec::new();
+        let (confirmed_gpus, confirmed_len) = close_raw_with(
+            &mut gpu_nice,
+            owner,
+            retained,
+            RETRY_COOLDOWN_NS,
+            || now,
+            |g, cl| {
+                called.push(cl);
+                if cl == cl_a {
+                    // Firmware FREE succeeded, local VAS retirement exhausted its pass budget.
+                    mark_client_free_confirmed(g, cl);
+                    Err(crate::ga10x_gsp::EBUSY)
+                } else if cl == cl_b {
+                    Ok(0)
+                } else {
+                    // Real transport failure on cl_c arms GPU-wide cooldown and skips cl_d.
+                    Err(crate::ga10x_gsp::ETIMEDOUT)
+                }
+            },
+            |cl| unconfirmed.push(cl),
+        );
+
+        assert_eq!(called, vec![cl_a, cl_b, cl_c]);
+        assert_eq!(unconfirmed, vec![cl_a, cl_c, cl_d]);
+        assert!(has_client_root_on_gpu(gpu, cl_a));
+        assert!(is_client_free_confirmed(gpu, cl_a));
+        assert!(!has_client_root_on_gpu(gpu, cl_b));
+        assert!(has_client_root_on_gpu(gpu, cl_c));
+        assert!(has_client_root_on_gpu(gpu, cl_d));
+        assert!(gpu_in_retry_backoff(gpu, now + 1));
+        assert_eq!(confirmed_len, 0);
+        let _ = confirmed_gpus;
+
+        // Pure local-retirement EBUSY + sibling Ok(0) must NOT arm GPU cooldown, while still
+        // withholding `gpu` from synchronous post-close retry so close() does not double-spin.
+        clear_all_mirrors_for_test();
+        for cl in [cl_a, cl_b] {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client: cl,
+                object: cl,
+                class: CLASS_ROOT,
+                ..EMPTY
+            }));
+        }
+        called.clear();
+        unconfirmed.clear();
+        let (_, confirmed_len2) = close_raw_with(
+            &mut gpu_nice,
+            owner,
+            retained,
+            RETRY_COOLDOWN_NS,
+            || now,
+            |g, cl| {
+                called.push(cl);
+                if cl == cl_a {
+                    mark_client_free_confirmed(g, cl);
+                    Err(crate::ga10x_gsp::EBUSY)
+                } else {
+                    Ok(0)
+                }
+            },
+            |cl| unconfirmed.push(cl),
+        );
+        assert_eq!(called, vec![cl_a, cl_b]);
+        assert_eq!(unconfirmed, vec![cl_a]);
+        assert!(!gpu_in_retry_backoff(gpu, now + 1));
+        assert_eq!(confirmed_len2, 0);
 
         clear_all_mirrors_for_test();
     }

@@ -304,22 +304,33 @@ impl Ga10xMem {
     /// Drains any posted BAR1 WC page-table writes (matching `kbusFlushSingle_GV100` BAR1 readback)
     /// and pulses `NV_UFLUSH_FB_FLUSH` (`BAR0 + 0x70000`) so Display FE and GPU engines observe
     /// updated instance memory and page tables immediately before `tlb_invalidate()`.
+    /// When `deadline_ns` is `Some(d)`, aborts with `Err(ETIMEDOUT)` once `now_ns() > d`.
     /// Returns `Err(ETIMEDOUT)` if the flush busy bits remain set after polling.
-    pub fn fb_flush(&self) -> Result<(), i32> {
+    pub fn fb_flush_until(&self, deadline_ns: Option<u64>) -> Result<(), i32> {
+        if let Some(deadline) = deadline_ns
+            && crate::ga10x_gsp::now_ns() > deadline
+        {
+            return Err(ETIMEDOUT);
+        }
         if self.pt_wc {
             let mut dummy = 0u64;
             let _ = unsafe { nv_rs_pci_bar1_wc_read64(self.regs.0, 0, &mut dummy) };
         }
         self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
-        if fw::fb_flush_wait(
+        if fw::fb_flush_wait_until(
             || self.regs.rd(fw::UFLUSH_FB_FLUSH),
             crate::ga10x_gsp::now_ns,
             || crate::ga10x_gsp::busy_us(1),
+            deadline_ns,
         ) {
             Ok(())
         } else {
             Err(ETIMEDOUT)
         }
+    }
+
+    pub fn fb_flush(&self) -> Result<(), i32> {
+        self.fb_flush_until(None)
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
@@ -635,8 +646,8 @@ impl Ga10xMem {
 
     // ---- TLB ----
 
-    fn invalidate_wait(&self, timeout_us: u64) -> Result<(), i32> {
-        if crate::ga10x_gsp::poll_busy(timeout_us, || {
+    fn invalidate_wait_until(&self, deadline_ns: u64) -> Result<(), i32> {
+        if crate::ga10x_gsp::poll_busy_until(deadline_ns, || {
             self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0
         }) {
             Ok(())
@@ -645,18 +656,36 @@ impl Ga10xMem {
         }
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB) with an explicit per-wait busy-poll bound (`us`).
+    fn invalidate_wait(&self, timeout_us: u64) -> Result<(), i32> {
+        let deadline_ns =
+            crate::ga10x_gsp::now_ns().saturating_add(timeout_us.saturating_mul(1_000));
+        self.invalidate_wait_until(deadline_ns)
+    }
+
+    /// TLB invalidate of `pdb` (0 = every PDB) bounded by one absolute monotonic `deadline_ns`
+    /// shared across both pre-trigger and post-trigger waits in `VfTlbInvalidate::issue`.
     #[inline(never)]
-    pub fn tlb_invalidate_bounded(&self, pdb: u64, timeout_us: u64) -> Result<(), i32> {
+    pub fn tlb_invalidate_until(&self, pdb: u64, deadline_ns: u64) -> Result<(), i32> {
+        if crate::ga10x_gsp::now_ns() > deadline_ns {
+            return Err(ETIMEDOUT);
+        }
         let command = if pdb == 0 {
             VfTlbInvalidate::AllPdbs
         } else {
             VfTlbInvalidate::VideoPdb(pdb)
         };
         command.issue(
-            || self.invalidate_wait(timeout_us),
+            || self.invalidate_wait_until(deadline_ns),
             |reg, value| self.regs.wr(reg, value),
         )
+    }
+
+    /// TLB invalidate of `pdb` (0 = every PDB) with an aggregate busy-poll bound (`us`).
+    #[inline(never)]
+    pub fn tlb_invalidate_bounded(&self, pdb: u64, timeout_us: u64) -> Result<(), i32> {
+        let deadline_ns =
+            crate::ga10x_gsp::now_ns().saturating_add(timeout_us.saturating_mul(1_000));
+        self.tlb_invalidate_until(pdb, deadline_ns)
     }
 
     /// TLB invalidate of `pdb` (0 = every PDB).

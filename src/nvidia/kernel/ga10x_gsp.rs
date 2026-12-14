@@ -279,18 +279,31 @@ pub(crate) fn busy_us(us: u32) {
     unsafe { nv_rs_os_busy_us(us) };
 }
 
-/// Busy-polls `cond` for up to `us` microseconds (short waits).
-pub(crate) fn poll_busy(us: u64, mut cond: impl FnMut() -> bool) -> bool {
-    let end = now_ns() + us * 1000;
+fn poll_busy_until_with(
+    deadline_ns: u64,
+    mut now_fn: impl FnMut() -> u64,
+    mut wait_fn: impl FnMut(),
+    mut cond: impl FnMut() -> bool,
+) -> bool {
     loop {
         if cond() {
             return true;
         }
-        if now_ns() > end {
+        if now_fn() > deadline_ns {
             return cond();
         }
-        busy_us(1);
+        wait_fn();
     }
+}
+
+/// Busy-polls `cond` until absolute monotonic deadline `deadline_ns`.
+pub(crate) fn poll_busy_until(deadline_ns: u64, cond: impl FnMut() -> bool) -> bool {
+    poll_busy_until_with(deadline_ns, now_ns, || busy_us(1), cond)
+}
+
+/// Busy-polls `cond` for up to `us` microseconds (short waits).
+pub(crate) fn poll_busy(us: u64, cond: impl FnMut() -> bool) -> bool {
+    poll_busy_until(now_ns().saturating_add(us.saturating_mul(1_000)), cond)
 }
 
 /// Sleeping poll for up to `us` microseconds (process context): brief spin for the first 250 us
@@ -6565,4 +6578,52 @@ pub(crate) fn boot(
         });
     }
     Ok(h)
+}
+
+#[cfg(test)]
+mod poll_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn shared_deadline_caps_combined_pre_and_post_trigger_tlb_waits() {
+        let now_ns = core::cell::Cell::new(1_000_000u64);
+        let deadline_ns = now_ns.get() + 500_000; // 500 us total budget
+        let phase = core::cell::Cell::new(0u32);
+        let pre_spins = core::cell::Cell::new(0u32);
+        let post_spins = core::cell::Cell::new(0u32);
+
+        let res = fw::VfTlbInvalidate::VideoPdb(0x10_0000).issue(
+            || {
+                let p = phase.get();
+                phase.set(p + 1);
+                let ok = poll_busy_until_with(
+                    deadline_ns,
+                    || now_ns.get(),
+                    || {
+                        // Advance 100 us per spin iteration.
+                        now_ns.set(now_ns.get() + 100_000);
+                        if p == 0 {
+                            pre_spins.set(pre_spins.get() + 1);
+                        } else {
+                            post_spins.set(post_spins.get() + 1);
+                        }
+                    },
+                    || {
+                        // Pre-trigger wait finishes after 400 us; post-trigger stays busy.
+                        p == 0 && pre_spins.get() >= 4
+                    },
+                );
+                if ok { Ok(()) } else { Err(ETIMEDOUT) }
+            },
+            |_reg, _val| {},
+        );
+        assert_eq!(res, Err(ETIMEDOUT));
+        assert_eq!(pre_spins.get(), 4, "pre-trigger wait consumed 400 us");
+        assert_eq!(
+            post_spins.get(),
+            2,
+            "post-trigger wait must stop as soon as shared 500 us deadline expires (not restart 500 us)"
+        );
+        assert_eq!(now_ns.get(), 1_600_000);
+    }
 }
