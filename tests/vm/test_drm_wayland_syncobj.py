@@ -2153,7 +2153,9 @@ int main(void) {
                 extract_function(source, "static noinline void kms_vrr_arm_lwsv_gsp("),
                 extract_function(source, "static noinline bool kms_vrr_config_pstate_switch_gsp("),
                 extract_function(source, "static noinline void kms_hw_push_vrr_core("),
+                extract_function(source, "static bool kms_head_needs_quiesce("),
                 extract_function(source, "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{"),
+                extract_function(source, "static bool kms_hw_quiesce_heads_for_enable("),
                 extract_function(source, "static bool kms_head_lut_backed("),
                 extract_function(source, "static void kms_head_lut_c9_addr("),
                 extract_function(source, "static noinline void kms_hw_push_olut_core("),
@@ -2466,8 +2468,10 @@ static u32 core_log_n = 0;
 static struct pb_rec win_log[256];
 static u32 win_log_n = 0;
 static bool pb_room_fail = false;
+static bool pb_core_room_fail = false;
 static bool pb_win_room_fail = false;
 static u32 mock_core_get = 0U, mock_win_get = 0U;
+static u32 core_get_reads = 0U;
 static bool pb_wait_idle_ok = true;
 static int pb_wait_idle_fail_on_call = 0;
 static int pb_wait_idle_calls = 0;
@@ -2621,6 +2625,8 @@ static u32 readl(const void *p) {
         if (pb_win_room_fail) return 0xffffffffU;
         return mock_win_get;
     }
+    core_get_reads++;
+    if (pb_core_room_fail) return 0xffffffffU;
     return mock_core_get;
 }
 static void writel(u32 v, void *p) {
@@ -2650,9 +2656,7 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *d, u32 id, u32 ct, 
                                     const struct nv_rs_kms_mode_timings *m, u32 fmt) {
     (void)d; (void)id; (void)ct; (void)sor; (void)m; (void)fmt; return 0;
 }
-static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 id) {
-    (void)d; (void)h; (void)id; return true;
-}
+static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev, u32 head, u32 new_dpy_id);
 static bool nvdisp_pb_make_room(void __iomem *ctrl, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 bytes);
 static u32 mock_core_parked_dpy = 0U;
 static bool nv_rs_modeset_vrr_has_parked_dpy(u32 gpu_id, u32 dpy_id) {
@@ -3620,7 +3624,9 @@ int main(void) {
     assert(kms_commit_head(&dev, &c) == 0);
 
     /* Branch 1d: cross-head quiesce fails BEFORE submitting a detach (Core push buffer full) ->
-     * must keep oh->hw_switch_pending set and oh->hw_detach_pending clear so a later modeset on
+     * exercise the real kms_hw_quiesce_heads_for_enable() (failing only Core reservation while
+     * Window reservation succeeds), assert detach was attempted without a kickoff, and verify
+     * oh->hw_switch_pending stays set with oh->hw_detach_pending clear so a later modeset on
      * head 1 still submits Core detach before tearing down / powering off B! */
     dev.core_put = 0; dev.win_put[0] = 0; dev.win_put[1] = 0;
     assert(kms_vrr_record_pending_power_off(&dev, 0x200U, 0U));
@@ -3630,11 +3636,19 @@ int main(void) {
     c.enable = 1; c.head = 1; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
     assert(kms_commit_head(&dev, &c) == -EBUSY && dev.heads[1].hw_switch_pending);
     pb_wait_idle_ok = true;
-    pb_room_fail = true;
-    c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
-    assert(kms_commit_head(&dev, &c) == -EBUSY);
-    assert(dev.heads[1].hw_switch_pending && !dev.heads[1].hw_detach_pending);
-    pb_room_fail = false;
+    {
+        u32 reads_before = core_get_reads;
+        u32 kickoffs_before = core_kickoff_calls;
+        u32 put_before = dev.core_put;
+        pb_core_room_fail = true;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == -EBUSY);
+        pb_core_room_fail = false;
+        assert(core_get_reads > reads_before);
+        assert(core_kickoff_calls == kickoffs_before);
+        assert(dev.core_put == put_before);
+        assert(dev.heads[1].hw_switch_pending && !dev.heads[1].hw_detach_pending);
+    }
     /* Subsequent head 1 modeset to C must still submit Core detach (core_kickoff_calls increments
      * for detach + modeset) before powering off B! */
     {
