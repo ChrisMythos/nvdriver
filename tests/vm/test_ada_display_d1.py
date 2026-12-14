@@ -171,7 +171,6 @@ static inline int64_t atomic64_inc_return(atomic64_t *a) { return ++a->v; }
 static int nv_rs_kms_lock;
 static inline void mutex_lock(int *m) { (void)m; }
 static inline void mutex_unlock(int *m) { (void)m; }
-static inline void *kzalloc(size_t sz, int g) { (void)g; return calloc(1, sz); }
 static inline void kfree(void *p) { free(p); }
 static inline void kvfree(void *p) { free(p); }
 static inline void iounmap(void *p) { (void)p; }
