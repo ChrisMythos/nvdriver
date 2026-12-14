@@ -1020,12 +1020,32 @@ pub(crate) unsafe fn lookup_video_page_size(client: u32, handle: u32) -> Option<
     }
 }
 
+/// Shared UVM admission check against `node`: enforces the RM dup share policy
+/// (`Server::may_share`) first, then rejects new references from clients latched teardown-only
+/// (e.g. refused root FREE, unconfirmed GSP-RM teardown, or DMA-quarantined GPU dependency).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn uvm_may_use_rm_object_on_node(
+    node: &Node,
+    caller: &Caller,
+    client: u32,
+    handle: u32,
+) -> nv_rs_abi::NvStatus {
+    if let Err(st) = node.server.may_share(caller, client, handle) {
+        return st;
+    }
+    if crate::gsp_route::is_client_teardown_only(node, client) {
+        return nv_rs_core::rmapi::status::INVALID_STATE;
+    }
+    nv_rs_core::rmapi::status::OK
+}
+
 /// Whether the process calling into `/dev/nvidia-rs-uvm` may use the RM object
 /// `(client, handle)` it names in a `uvm_rm_user_object_t` (`rmCtrlFd`, `hClient`, `hObject`).
 /// The original dups that object through RM, so the RM dup share policy applies
 /// (`Server::may_share`): the `/dev/nvidiactl` file behind `control_fd` owns the client, the
 /// client was created by the calling process, the caller is admin, or the object was shared
-/// with it. The caller holds the RM API node's lock (the UVM ioctl path takes it).
+/// with it. Teardown-only clients are rejected with `INVALID_STATE`. The caller holds the RM API
+/// node's lock (the UVM ioctl path takes it).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_may_use_rm_object(
     control_fd: i32,
@@ -1055,10 +1075,7 @@ pub(crate) unsafe fn uvm_may_use_rm_object(
             gpu_access: 0,
             pinned: false,
         };
-        match (&*ptr).server.may_share(&caller, client, handle) {
-            Ok(()) => nv_rs_core::rmapi::status::OK,
-            Err(st) => st,
-        }
+        uvm_may_use_rm_object_on_node(&*ptr, &caller, client, handle)
     }
 }
 
