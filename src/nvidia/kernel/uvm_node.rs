@@ -80,6 +80,13 @@ unsafe extern "C" {
         dmas_out: *mut u64,
     ) -> u32;
     fn nv_rs_uvm_eager_budget_bytes() -> u64;
+    fn nv_rs_rmapi_os_page_dma_peek_batch(
+        gpu_id: u32,
+        token: u64,
+        start_page: u64,
+        count: u64,
+        dmas_out: *mut u64,
+    ) -> u32;
     fn nv_rs_rmapi_node_trylock() -> i32;
     fn nv_rs_rmapi_node_unlock();
 }
@@ -1270,12 +1277,16 @@ impl SysmemPageTree {
 
     /// Ensures every PDE0 slot in `[base, base + length)` that currently carries a large/huge
     /// translation (`big_pt` or 2 MiB PTE) without a 4 KiB small table already has a 4 KiB small
-    /// table attached, without altering any existing translations — except a valid 2 MiB leaf
-    /// whose full 2 MiB window is covered by `[base, base + length)` and for which
-    /// `can_replace_as_2m(win_va)` returns `true` (so unmap clears the old leaf directly and
-    /// `map_external` installs the new 2 MiB leaf without allocating a 4 KiB table). Skips
-    /// unpopulated higher-level page directories by their VA stride so sparse spans never iterate
-    /// empty 2 MiB windows. A 2 MiB PTE that must be split uses its own checked invalidates
+    /// table attached, without altering any existing translations — except:
+    /// - a `big_pt` slot whose covered sub-range `[win_start, win_start + win_len)` is 64 KiB
+    ///   aligned and for which `can_replace_as_64k(win_start, win_len)` returns `true` (so unmap
+    ///   clears the old big PTE without detaching the table and `map_external` reuses that same
+    ///   big table without allocating a 4 KiB table);
+    /// - a valid 2 MiB leaf whose full 2 MiB window is covered by `[base, base + length)` and for
+    ///   which `can_replace_as_2m(win_va)` returns `true` (so unmap clears the old leaf directly
+    ///   and `map_external` installs the new 2 MiB leaf without allocating a 4 KiB table).
+    /// Skips unpopulated higher-level page directories by their VA stride so sparse spans never
+    /// iterate empty 2 MiB windows. A 2 MiB PTE that must be split uses its own checked invalidates
     /// ([`Self::split_2m_checked`]); the caller holds `nv_rs_rmapi_lock` (the map ioctl). Returns
     /// `(res, changed)` so callers invalidate TLBs iff a 4 KiB table was attached beside a 64 KiB
     /// one.
@@ -1284,6 +1295,7 @@ impl SysmemPageTree {
         base: u64,
         length: u64,
         mut can_replace_as_2m: impl FnMut(u64) -> bool,
+        mut can_replace_as_64k: impl FnMut(u64, u64) -> bool,
     ) -> (Result<(), SplitPrepErr>, bool) {
         const PDE0_SPAN: u64 = 1u64 << 29;
         const PDE1_SPAN: u64 = 1u64 << 38;
@@ -1303,10 +1315,17 @@ impl SysmemPageTree {
                         if let Some(p0) = self.find_child(p1, i1) {
                             if self.find_child(p0, i0).is_none() {
                                 if self.find_big_child(p0, i0).is_some() {
-                                    if self.attach_small_table(p0, i0).is_none() {
-                                        return (Err(SplitPrepErr::NoMemory), changed);
+                                    let win_start = va.max(base);
+                                    let win_end = va.saturating_add(PAGE_2M - 1).min(end);
+                                    let win_len = win_end - win_start + 1;
+                                    let aligned_64k = (win_start & (PAGE_64K - 1)) == 0
+                                        && (win_len & (PAGE_64K - 1)) == 0;
+                                    if !aligned_64k || !can_replace_as_64k(win_start, win_len) {
+                                        if self.attach_small_table(p0, i0).is_none() {
+                                            return (Err(SplitPrepErr::NoMemory), changed);
+                                        }
+                                        changed = true;
                                     }
-                                    changed = true;
                                 } else if (self.pde0_low(p0, i0) & mmu_v2::PTE_VALID_TRUE) != 0 {
                                     let full_window = va >= base
                                         && va
@@ -1536,10 +1555,13 @@ impl SysmemPageTree {
 
     fn flush_tlb_checked(&mut self) -> Result<(), NvStatus> {
         #[cfg(test)]
-        let res = match tests::tlb_invalidate_result() {
-            Some(true) => Ok(()),
-            Some(false) => Err(nv_rs_core::rmapi::status::TIMEOUT),
-            None => unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) },
+        let res = {
+            tests::run_tlb_invalidate_hook();
+            match tests::tlb_invalidate_result() {
+                Some(true) => Ok(()),
+                Some(false) => Err(nv_rs_core::rmapi::status::TIMEOUT),
+                None => unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) },
+            }
         };
         #[cfg(not(test))]
         let res = unsafe { rmapi_node::flush_gpu_tlb_checked(self.gpu_id, self.root_phys) };
@@ -2466,6 +2488,24 @@ impl KernelUvmBackend {
         Some((is_video, mem_gpu_id, token_or_vram))
     }
 
+    /// Inspection-only sysmem DMA lookup for replacement preflight: reads already-mapped DMA
+    /// addresses without creating, charging, or publishing any new DMA mapping.
+    fn peek_page_dma_batch(gpu_id: u32, token: u64, start_page: u64, out: &mut [u64]) -> u32 {
+        #[cfg(test)]
+        if let Some(rc) = tests::run_peek_dma_hook(gpu_id, token, start_page, out) {
+            return rc;
+        }
+        unsafe {
+            nv_rs_rmapi_os_page_dma_peek_batch(
+                gpu_id,
+                token,
+                start_page,
+                out.len() as u64,
+                out.as_mut_ptr(),
+            )
+        }
+    }
+
     fn replacement_window_uses_2m(
         tree_gpu_id: u32,
         memory: &RmUserObject,
@@ -2514,18 +2554,32 @@ impl KernelUvmBackend {
         } else {
             let start_page = win_off / PAGE_4K;
             let dma_buf = unsafe { &mut *ptr::addr_of_mut!(PT_DMA_SCRATCH) };
-            fetch_window_dmas(start_page, dma_buf, &mut |page, out| unsafe {
-                nv_rs_rmapi_os_page_dma_batch(
-                    tree_gpu_id,
-                    token_or_vram,
-                    page,
-                    out.len() as u64,
-                    out.as_mut_ptr(),
-                )
-            })
-            .is_ok()
+            Self::peek_page_dma_batch(tree_gpu_id, token_or_vram, start_page, dma_buf) == 0
                 && mmu_v2::is_2m_contiguous_sysmem(dma_buf)
         }
+    }
+
+    /// Returns `true` when every 64 KiB chunk of `[win_off, win_off + win_len)` in `mem` is
+    /// already-known, 64 KiB-aligned, contiguous sysmem DMA so `map_external` is guaranteed to
+    /// install big PTEs in the existing `big_pt` without touching a 4 KiB small table.
+    fn replacement_window_uses_64k(
+        tree_gpu_id: u32,
+        mem: (bool, u32, u64),
+        win_off: u64,
+        win_len: u64,
+    ) -> bool {
+        let (is_video, _, token_or_vram) = mem;
+        if is_video || win_len == 0 || (win_len & (PAGE_64K - 1)) != 0 || win_len > PAGE_2M {
+            return false;
+        }
+        let pages = (win_len / PAGE_4K) as usize;
+        let start_page = win_off / PAGE_4K;
+        let dma_buf = unsafe { &mut *ptr::addr_of_mut!(PT_DMA_SCRATCH) };
+        Self::peek_page_dma_batch(tree_gpu_id, token_or_vram, start_page, &mut dma_buf[..pages])
+            == 0
+            && (0..pages)
+                .step_by(16)
+                .all(|k| mmu_v2::is_64k_contiguous_sysmem(&dma_buf[..pages], k))
     }
 }
 
@@ -2933,19 +2987,36 @@ impl Backend for KernelUvmBackend {
     ) -> Result<NvStatus, Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             let tree_gpu_id = tree.gpu_id;
-            let mut mem_cache: Option<Option<(bool, u32, u64)>> = None;
-            let (prep, changed) = tree.prepare_replace_small_tables(base, length, |win_va| {
-                let mem = *mem_cache.get_or_insert_with(|| {
-                    Self::lookup_replacement_mem(memory, base, length, offset)
-                });
-                let Some(mem) = mem else {
-                    return false;
-                };
-                let Some(win_off) = offset.checked_add(win_va - base) else {
-                    return false;
-                };
-                Self::replacement_window_uses_2m(tree_gpu_id, memory, mem, win_off)
-            });
+            let mem_cache: core::cell::Cell<Option<Option<(bool, u32, u64)>>> =
+                core::cell::Cell::new(None);
+            let resolve_mem_off = |win_va: u64| {
+                let mem = match mem_cache.get() {
+                    Some(cached) => cached,
+                    None => {
+                        let looked_up = Self::lookup_replacement_mem(memory, base, length, offset);
+                        mem_cache.set(Some(looked_up));
+                        looked_up
+                    }
+                }?;
+                let win_off = offset.checked_add(win_va - base)?;
+                Some((mem, win_off))
+            };
+            let (prep, changed) = tree.prepare_replace_small_tables(
+                base,
+                length,
+                |win_va| {
+                    let Some((mem, win_off)) = resolve_mem_off(win_va) else {
+                        return false;
+                    };
+                    Self::replacement_window_uses_2m(tree_gpu_id, memory, mem, win_off)
+                },
+                |win_start, win_len| {
+                    let Some((mem, win_off)) = resolve_mem_off(win_start) else {
+                        return false;
+                    };
+                    Self::replacement_window_uses_64k(tree_gpu_id, mem, win_off, win_len)
+                },
+            );
             return Ok(self.finish_prepare_step(tree, prep, changed));
         }
         Ok(status::OK)
@@ -3624,26 +3695,26 @@ impl Backend for KernelUvmBackend {
         gpu_va_space: u64,
         base: u64,
         length: u64,
-    ) -> Result<(), Unavailable> {
+    ) -> Result<NvStatus, Unavailable> {
         if length == 0 {
-            return Ok(());
+            return Ok(status::OK);
         }
         if let Some(tree) = find_tree_mut(gpu_va_space) {
             let (prep, changed) = tree.prepare_unmap_boundaries(base, length, SplitTlb::Locked);
-            if self.finish_prepare_step(tree, prep, changed) != status::OK {
-                return Err(Unavailable(
-                    "failed to split huge PTE during managed_unmap_gpu",
-                ));
+            let prep_st = self.finish_prepare_step(tree, prep, changed);
+            if prep_st != status::OK {
+                return Ok(prep_st);
             }
             let unmapped = tree.unmap_range(base, length);
-            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            if let Err(st) = tree.flush_tlb_checked() {
+                tree.tlb_rollback_pending = true;
+                return Ok(st);
+            }
             if !unmapped {
-                return Err(Unavailable(
-                    "failed to split huge PTE during managed_unmap_gpu",
-                ));
+                return Ok(status::NO_MEMORY);
             }
         }
-        Ok(())
+        Ok(status::OK)
     }
 }
 
@@ -4474,10 +4545,46 @@ mod tests {
         PT_ALLOC_OOM.with(|cell| cell.get())
     }
 
+    type PeekDmaHook = Box<dyn FnMut(u32, u64, u64, &mut [u64]) -> u32>;
+
     thread_local! {
         static TLB_INVALIDATE: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
         static TLB_INVALIDATE_HOOK: core::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { core::cell::RefCell::new(None) };
+        static PEEK_DMA_HOOK: core::cell::RefCell<Option<PeekDmaHook>> =
+            const { core::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn run_peek_dma_hook(
+        gpu_id: u32,
+        token: u64,
+        start_page: u64,
+        out: &mut [u64],
+    ) -> Option<u32> {
+        PEEK_DMA_HOOK.with(|cell| {
+            cell.borrow_mut()
+                .as_mut()
+                .map(|hook| hook(gpu_id, token, start_page, out))
+        })
+    }
+
+    struct PeekDmaGuard;
+
+    impl PeekDmaGuard {
+        fn install(hook: impl FnMut(u32, u64, u64, &mut [u64]) -> u32 + 'static) -> Self {
+            PEEK_DMA_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(hook));
+            });
+            Self
+        }
+    }
+
+    impl Drop for PeekDmaGuard {
+        fn drop(&mut self) {
+            PEEK_DMA_HOOK.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
     }
 
     /// The result a test forces on every GPU TLB invalidate of the page tree (a 2 MiB split's
@@ -6331,7 +6438,7 @@ mod tests {
             // Repeat preflight does no work once small table is present, even across a huge
             // sparse span (absent higher directories are skipped by stride).
             assert_eq!(
-                tree.prepare_replace_small_tables(base, 128u64 << 30, |_| false),
+                tree.prepare_replace_small_tables(base, 128u64 << 30, |_| false, |_, _| false),
                 (Ok(()), false)
             );
         }
@@ -7001,52 +7108,61 @@ mod tests {
 
         let mut backend = KernelUvmBackend::default();
 
-        // 1. Partial 4 KiB managed unmap hitting OOM returns Err so the caller's all-GPU loop
-        //    can continue to remaining GPUs, leaving the 2 MiB leaf intact.
+        // 1. Partial 4 KiB managed unmap hitting OOM returns Ok(NO_MEMORY) (not Err(Unavailable))
+        //    so ioctl callers receive rmStatus=NO_MEMORY while the all-GPU loop continues to
+        //    remaining GPUs, leaving the 2 MiB leaf intact.
         {
             let _tlb = TlbInvalidateGuard::completes();
             let _oom = PtAllocOomGuard::enable();
-            assert!(
-                backend
-                    .managed_unmap_gpu(TOKEN, base_a + 3 * PAGE_4K, PAGE_4K)
-                    .is_err()
-            );
-        }
-        {
-            let tree = find_tree_mut(TOKEN).unwrap();
-            let (p0, i0) = tree.pde0_of(base_a).unwrap();
-            assert_eq!(tree.pde0_low(p0, i0), pte_a);
-            assert!(tree.find_child(p0, i0).is_none());
-        }
-
-        // 2. Partial 4 KiB managed unmap hitting TLB timeout also returns Err and keeps the 2 MiB
-        //    leaf intact.
-        {
-            let _tlb = TlbInvalidateGuard::fails();
-            assert!(
-                backend
-                    .managed_unmap_gpu(TOKEN, base_a + 3 * PAGE_4K, PAGE_4K)
-                    .is_err()
-            );
-        }
-        {
-            let tree = find_tree_mut(TOKEN).unwrap();
-            let (p0, i0) = tree.pde0_of(base_a).unwrap();
-            assert_eq!(tree.pde0_low(p0, i0), pte_a);
-            assert!(tree.find_child(p0, i0).is_none());
-        }
-
-        // 3. Once memory and TLB invalidates succeed, partial 4 KiB managed unmap splits the 2 MiB
-        //    PTE into a 4 KiB table and clears ONLY page 3 while keeping neighboring translations.
-        {
-            let _tlb = TlbInvalidateGuard::completes();
             assert_eq!(
                 backend.managed_unmap_gpu(TOKEN, base_a + 3 * PAGE_4K, PAGE_4K),
-                Ok(())
+                Ok(status::NO_MEMORY)
             );
         }
         {
             let tree = find_tree_mut(TOKEN).unwrap();
+            let (p0, i0) = tree.pde0_of(base_a).unwrap();
+            assert_eq!(tree.pde0_low(p0, i0), pte_a);
+            assert!(tree.find_child(p0, i0).is_none());
+        }
+
+        // 2. Partial 4 KiB managed unmap hitting split TLB timeout returns Ok(TIMEOUT) (not
+        //    Err(Unavailable)) and keeps the 2 MiB leaf intact.
+        {
+            let _tlb = TlbInvalidateGuard::fails();
+            assert_eq!(
+                backend.managed_unmap_gpu(TOKEN, base_a + 3 * PAGE_4K, PAGE_4K),
+                Ok(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            let (p0, i0) = tree.pde0_of(base_a).unwrap();
+            assert_eq!(tree.pde0_low(p0, i0), pte_a);
+            assert!(tree.find_child(p0, i0).is_none());
+        }
+
+        // 3. Partial 4 KiB managed unmap where BOTH split invalidates succeed, page 3's PTE is
+        //    cleared, and the FINAL post-clear invalidate times out: must return Ok(TIMEOUT) and
+        //    retain `tlb_rollback_pending = true` until a retry confirms completion.
+        {
+            let _tlb = TlbInvalidateGuard::completes();
+            let calls = std::cell::Cell::new(0u32);
+            let _hook = TlbInvalidateHookGuard::install(move || {
+                let n = calls.get() + 1;
+                calls.set(n);
+                if n >= 3 {
+                    TLB_INVALIDATE.with(|cell| cell.set(Some(false)));
+                }
+            });
+            assert_eq!(
+                backend.managed_unmap_gpu(TOKEN, base_a + 3 * PAGE_4K, PAGE_4K),
+                Ok(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            assert!(tree.tlb_rollback_pending);
             let (p0, i0) = tree.pde0_of(base_a).unwrap();
             assert_eq!(tree.pde0_low(p0, i0), 0);
             let sp = tree.find_child(p0, i0).unwrap();
@@ -7059,18 +7175,273 @@ mod tests {
                 assert_eq!(tree.read64(sp, (page as u32) * 8), expected);
             }
         }
+        // Retry while the TLB invalidate still fails: must stay TIMEOUT with rollback pending.
+        {
+            let _tlb = TlbInvalidateGuard::fails();
+            assert_eq!(
+                backend.managed_unmap_gpu(TOKEN, base_a + 3 * PAGE_4K, PAGE_4K),
+                Ok(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+            assert!(find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
+        }
+        // Retry once the TLB invalidate succeeds: confirms completion and clears pending state.
+        {
+            let _tlb = TlbInvalidateGuard::completes();
+            assert_eq!(
+                backend.managed_unmap_gpu(TOKEN, base_a + 3 * PAGE_4K, PAGE_4K),
+                Ok(status::OK)
+            );
+            assert!(!find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
+        }
 
         // 4. Whole 2 MiB window managed unmap stays on the direct-clear path with ZERO allocations.
         {
             let _tlb = TlbInvalidateGuard::completes();
             let _oom = PtAllocOomGuard::enable();
-            assert_eq!(backend.managed_unmap_gpu(TOKEN, base_b, PAGE_2M), Ok(()));
+            assert_eq!(
+                backend.managed_unmap_gpu(TOKEN, base_b, PAGE_2M),
+                Ok(status::OK)
+            );
         }
         {
             let tree = find_tree_mut(TOKEN).unwrap();
             let (p0, i0) = tree.pde0_of(base_b).unwrap();
             assert_eq!(tree.pde0_low(p0, i0), 0);
             assert!(tree.find_child(p0, i0).is_none());
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn prepare_external_replace_reuses_big_table_for_aligned_64k_sysmem_via_peek_only() {
+        let _tlb = TlbInvalidateGuard::completes();
+        let _rm_lock = rmapi_node::lock_test_engine_pool();
+        let rm_node = rmapi_node::test_rmapi_node();
+        let page_trees = PageTreesTestGuard::lock();
+
+        let caller = nv_rs_core::rmapi::server::Caller {
+            owner: 1,
+            pid: std::process::id(),
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut alloc = nv_rs_core::rmapi::server::Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        struct NoOpObjects;
+        impl nv_rs_core::rmapi::server::Objects for NoOpObjects {
+            fn construct(
+                &mut self,
+                _: &nv_rs_core::rmapi::server::ObjectRef,
+                _: &'static nv_rs_core::resources::ResourceDescriptor,
+                _: &mut [u8],
+                _: &nv_rs_core::rmapi::server::Scope,
+            ) -> NvStatus {
+                status::OK
+            }
+            fn destruct(&mut self, _: &nv_rs_core::rmapi::server::ObjectRef) {}
+            fn control(
+                &mut self,
+                _: &nv_rs_core::rmapi::server::ObjectRef,
+                _: &nv_rs_core::rmapi::control_table::ControlMethod,
+                _: &mut [u8],
+            ) -> NvStatus {
+                status::OK
+            }
+        }
+        let mut noop = NoOpObjects;
+        assert_eq!(
+            unsafe {
+                (&mut *rm_node.node)
+                    .server
+                    .alloc(&caller, &mut alloc, false, &mut [], &mut noop)
+            },
+            status::OK
+        );
+        let client = alloc.new;
+        let mut device = 0x2000u32;
+        assert!(
+            unsafe {
+                (&mut *rm_node.node).server.import_resource(
+                    &caller,
+                    client,
+                    client,
+                    &mut device,
+                    0x0080,
+                    0xe0ac20,
+                    false,
+                )
+            }
+            .is_ok()
+        );
+        const H_SYSMEM: u32 = 0x3101;
+        const OS_TOKEN: u64 = 0x9001;
+        assert_eq!(
+            unsafe {
+                (&mut *rm_node.node).register_external_user_pages(
+                    client,
+                    device,
+                    H_SYSMEM,
+                    0,
+                    OS_TOKEN,
+                    PAGE_2M,
+                )
+            },
+            status::OK
+        );
+
+        const TOKEN: u64 = 0x10d;
+        let base = 0x5_0000_0000u64;
+        let phys_old = 0x7_0000_0000u64;
+        let phys_new = 0x8_0000_0000u64;
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.token = TOKEN;
+        tree.owner = 1;
+        assert_eq!(tree.alloc_page(0), Some(0));
+
+        let mut dma_buf = [0u64; 512];
+        map_external_sysmem_runs_into(
+            &mut tree,
+            &mut dma_buf,
+            base,
+            PAGE_64K,
+            0,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v2::PTE_KIND_GENERIC_16BX2,
+            |_page, out| {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = phys_old + (i as u64) * PAGE_4K;
+                }
+                0
+            },
+        )
+        .unwrap();
+        let pages_before = tree.pages.len();
+        page_trees.push(tree);
+
+        let sysmem_obj = RmUserObject {
+            control_fd: -1,
+            client,
+            object: H_SYSMEM,
+        };
+        let mut backend = KernelUvmBackend::default();
+
+        // 1. Complete 64 KiB aligned, contiguous sysmem replacement skips small-table allocation
+        //    during preflight (using inspection-only peek, never nv_rs_rmapi_os_page_dma_batch),
+        //    clears the old big PTE without detaching big_pt, and installs the new 64 KiB big PTE
+        //    in that same big_pt with ZERO page-table allocations even under OOM.
+        let peek_calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        {
+            let calls = peek_calls.clone();
+            let _peek = PeekDmaGuard::install(move |_gpu, tok, start_page, out| {
+                assert_eq!(tok, OS_TOKEN);
+                assert_eq!(start_page, 0);
+                assert_eq!(out.len(), 16);
+                calls.set(calls.get() + 1);
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = phys_new + (i as u64) * PAGE_4K;
+                }
+                0
+            });
+            let _oom = PtAllocOomGuard::enable();
+            assert_eq!(
+                backend.prepare_external_replace_tables(TOKEN, base, PAGE_64K, &sysmem_obj, 0),
+                Ok(status::OK)
+            );
+            assert_eq!(peek_calls.get(), 1);
+            {
+                let tree = find_tree_mut(TOKEN).unwrap();
+                let (p0, i0) = tree.pde0_of(base).unwrap();
+                assert!(tree.find_child(p0, i0).is_none());
+                assert_eq!(tree.pages.len(), pages_before);
+                let bp = tree.find_big_child(p0, i0).unwrap();
+                assert_eq!(tree.read64(bp, 0), expected_sysmem_pte(phys_old, false));
+            }
+            assert_eq!(backend.unmap_external(TOKEN, base, PAGE_64K), Ok(status::OK));
+            let tree = find_tree_mut(TOKEN).unwrap();
+            map_external_sysmem_runs_into(
+                tree,
+                &mut dma_buf,
+                base,
+                PAGE_64K,
+                0,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v2::PTE_KIND_GENERIC_16BX2,
+                |_page, out| {
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        *slot = phys_new + (i as u64) * PAGE_4K;
+                    }
+                    0
+                },
+            )
+            .unwrap();
+            let (p0, i0) = tree.pde0_of(base).unwrap();
+            assert!(tree.find_child(p0, i0).is_none());
+            assert_eq!(tree.pages.len(), pages_before);
+            let bp = tree.find_big_child(p0, i0).unwrap();
+            assert_eq!(tree.read64(bp, 0), expected_sysmem_pte(phys_new, false));
+        }
+
+        // 2. Partial 4 KiB replacement inside the 64 KiB window STILL reserves the small table
+        //    (fails cleanly with NO_MEMORY under OOM without detaching/altering the big PTE).
+        {
+            let _peek = PeekDmaGuard::install(move |_gpu, _tok, _start, out| {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = phys_new + (i as u64) * PAGE_4K;
+                }
+                0
+            });
+            let _oom = PtAllocOomGuard::enable();
+            assert_eq!(
+                backend.prepare_external_replace_tables(TOKEN, base, PAGE_4K, &sysmem_obj, 0),
+                Ok(status::NO_MEMORY)
+            );
+        }
+
+        // 3. When the inspection-only probe reports no pre-existing DMA mapping (OBJECT_NOT_FOUND)
+        //    or non-contiguous DMA addresses, preflight conservatively reserves the small table.
+        {
+            let _peek = PeekDmaGuard::install(|_gpu, _tok, _start, _out| {
+                nv_rs_core::rmapi::status::OBJECT_NOT_FOUND.0
+            });
+            let _oom = PtAllocOomGuard::enable();
+            assert_eq!(
+                backend.prepare_external_replace_tables(TOKEN, base, PAGE_64K, &sysmem_obj, 0),
+                Ok(status::NO_MEMORY)
+            );
+        }
+        {
+            let _peek = PeekDmaGuard::install(move |_gpu, _tok, _start, out| {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = phys_new + (i as u64) * 2 * PAGE_4K;
+                }
+                0
+            });
+            let _oom = PtAllocOomGuard::enable();
+            assert_eq!(
+                backend.prepare_external_replace_tables(TOKEN, base, PAGE_64K, &sysmem_obj, 0),
+                Ok(status::NO_MEMORY)
+            );
+        }
+        {
+            let _peek = PeekDmaGuard::install(|_gpu, _tok, _start, _out| {
+                nv_rs_core::rmapi::status::OBJECT_NOT_FOUND.0
+            });
+            assert_eq!(
+                backend.prepare_external_replace_tables(TOKEN, base, PAGE_64K, &sysmem_obj, 0),
+                Ok(status::OK)
+            );
+            let tree = find_tree_mut(TOKEN).unwrap();
+            let (p0, i0) = tree.pde0_of(base).unwrap();
+            assert!(tree.find_child(p0, i0).is_some());
         }
     }
 }

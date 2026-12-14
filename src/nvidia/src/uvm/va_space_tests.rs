@@ -58,6 +58,8 @@ struct Mock {
     fail_map_token: Option<(u64, NvStatus)>,
     /// Optional pre-unmap failure returned via `unmap_external_checked` (`PreUnmapFailed`).
     pre_unmap_fail: Option<NvStatus>,
+    /// Every `prepare_external_replace_tables` call observed (even when succeeding).
+    prepare_replace_calls: Vec<String>,
     /// The page tree of each GPU VA space, as the kernel backend keeps them (`uvm_node.rs`):
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
@@ -273,6 +275,7 @@ impl Backend for Mock {
         _offset: u64,
     ) -> Result<NvStatus, Unavailable> {
         let key = format!("prepare_external_replace_tables {token:x} {base:x} {length:x}");
+        self.prepare_replace_calls.push(key.clone());
         match self.fail {
             Some((failing, result))
                 if failing == "prepare_external_replace_tables" || failing == key =>
@@ -523,18 +526,23 @@ impl Backend for Mock {
             format!("managed_prefetch_gpu {token:x} {base:x} {length:x}"),
         ))
     }
-    fn managed_unmap_gpu(&mut self, token: u64, base: u64, length: u64) -> Result<(), Unavailable> {
+    fn managed_unmap_gpu(
+        &mut self,
+        token: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<NvStatus, Unavailable> {
         let st = self.step(
             "managed_unmap_gpu",
             format!("managed_unmap_gpu {token:x} {base:x} {length:x}"),
         );
         if st != status::OK {
-            return Err(Unavailable("mock managed_unmap_gpu failure"));
+            return Ok(st);
         }
         if let Some(tree) = self.tree(token) {
             tree.subtract_mapped(base, length);
         }
-        Ok(())
+        Ok(status::OK)
     }
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
         Ok(self.step(
@@ -4389,15 +4397,15 @@ fn set_range_group_matches_580_layout_and_non_migratable_migration() {
     put64(&mut set_rg, 0, rg_id);
     put64(&mut set_rg, 8, 0x5002_0000);
     put64(&mut set_rg, 16, 0x2_0000);
-    assert!(file
-        .ioctl(
-            &ENV,
+    assert_eq!(
+        run(
+            &mut file,
             &mut mock,
             ioctl::UVM_SET_RANGE_GROUP,
-            &mut set_rg,
-            MmTarget::NotUvm
-        )
-        .is_err());
+            &mut set_rg
+        ),
+        status::NO_MEMORY.0
+    );
     assert_eq!(rg_at(&file, 0x5002_0000), 0);
 
     mock.fail = Some(("managed_prefetch_gpu", status::NO_MEMORY));
@@ -7089,22 +7097,18 @@ fn uvm_discard_unmap_continues_across_remaining_gpus_on_split_failure() {
     assert_eq!(mock.mapped(0x102), vec![(base, base + len_2m)]);
     mock.taken();
 
-    // 1. UVM_DISCARD(flags=1) on the first 4 KiB: GPU 0 (0x101) fails partial 2 MiB split,
-    //    but GPU 1 (0x102) must still have its 4 KiB translation revoked while returning Err.
+    // 1. UVM_DISCARD(flags=1) on the first 4 KiB: GPU 0 (0x101) fails partial 2 MiB split with
+    //    NO_MEMORY, GPU 1 (0x102) still has its 4 KiB translation revoked, and the ioctl writes
+    //    rmStatus=NO_MEMORY (rc=0) rather than Err(Unavailable).
     mock.fail = Some(("managed_unmap_gpu 101 50000000 1000", status::NO_MEMORY));
     let mut discard = vec![0u8; 0x20];
     put64(&mut discard, 0, base);
     put64(&mut discard, 8, PAGE_SIZE);
     put64(&mut discard, 16, 1); // UVM_DISCARD_FLAGS_UNMAP
-    assert!(file
-        .ioctl(
-            &ENV,
-            &mut mock,
-            ioctl::UVM_DISCARD,
-            &mut discard,
-            MmTarget::NotUvm
-        )
-        .is_err());
+    assert_eq!(
+        run_uvm_ioctl(&mut file, &mut mock, ioctl::UVM_DISCARD, &mut discard),
+        status::NO_MEMORY.0
+    );
     assert_eq!(
         mock.taken(),
         vec![
@@ -7164,15 +7168,15 @@ fn uvm_discard_unmap_continues_across_remaining_gpus_on_split_failure() {
     put64(&mut set_rg, 0, rg_id);
     put64(&mut set_rg, 8, page1);
     put64(&mut set_rg, 16, PAGE_SIZE);
-    assert!(file
-        .ioctl(
-            &ENV,
+    assert_eq!(
+        run_uvm_ioctl(
+            &mut file,
             &mut mock,
             ioctl::UVM_SET_RANGE_GROUP,
-            &mut set_rg,
-            MmTarget::NotUvm
-        )
-        .is_err());
+            &mut set_rg
+        ),
+        status::NO_MEMORY.0
+    );
     assert_eq!(
         mock.taken(),
         vec![
@@ -7194,6 +7198,43 @@ fn uvm_discard_unmap_continues_across_remaining_gpus_on_split_failure() {
             _ => u64::MAX,
         });
     assert_eq!(committed_rg, Some(0));
+
+    // 3. UVM_MIGRATE -> CPU when GPU 0's post-clear TLB invalidate times out: GPU 1 is still
+    //    revoked, the ioctl returns rmStatus=TIMEOUT (not Err(Unavailable)), and `last_prefetch`
+    //    is NOT recorded as Cpu while revocation remains unconfirmed.
+    let timeout = crate::rmapi::status::TIMEOUT;
+    let page2 = base + 2 * PAGE_SIZE;
+    mock.fail = Some(("managed_unmap_gpu 101 50002000 1000", timeout));
+    let mut migrate = vec![0u8; 0x50];
+    put64(&mut migrate, 0, page2);
+    put64(&mut migrate, 8, PAGE_SIZE);
+    migrate[16..32].copy_from_slice(&CPU_UUID);
+    put32(&mut migrate, 52, (-1i32) as u32);
+    assert_eq!(
+        run_uvm_ioctl(&mut file, &mut mock, ioctl::UVM_MIGRATE, &mut migrate),
+        timeout.0
+    );
+    assert_eq!(
+        mock.taken(),
+        vec![
+            "managed_unmap_gpu 101 50002000 1000",
+            "managed_unmap_gpu 102 50002000 1000",
+        ]
+    );
+    assert_eq!(
+        mock.mapped(0x102),
+        vec![(base + 3 * PAGE_SIZE, base + len_2m)]
+    );
+    let recorded_prefetch = file
+        .va_space()
+        .unwrap()
+        .ranges()
+        .find(|r| r.start <= page2 && page2 <= r.end)
+        .and_then(|r| match r.kind {
+            RangeKind::Managed { policy, .. } => policy.last_prefetch,
+            _ => None,
+        });
+    assert_eq!(recorded_prefetch, None);
 }
 
 /// Multi-GPU external replacement must prepare required splits and small tables across ALL
@@ -7297,10 +7338,12 @@ fn multi_gpu_external_replace_prepares_all_gpus_before_unmapping_any() {
     assert_eq!(mock.mapped(0x101), vec![(base, base + page_2m)]);
     assert_eq!(mock.mapped(0x102), vec![(base, base + page_2m)]);
 
-    // 4. Repeated GPU entry in a multi-GPU call (`[A, B, B]` where B starts unmapped): Phase 2
-    //    must NOT re-run `prepare_external_replace_tables` on the repeated entry (which maps the
-    //    exact same `(base, length, offset, memory)` into tables already installed by B's first
-    //    entry), so an injected OOM on `prepare_external_replace_tables` for B cannot tear down A.
+    // 4. Multi-GPU replacement when GPU B has NO overlapping ExternalMap record (`first == last`,
+    //    e.g. after a prior whole-64 KiB unmap that left its big table attached): Phase 1 must
+    //    STILL call `prepare_external_replace_tables` on GPU B before mutating GPU A, so an OOM on
+    //    GPU B aborts cleanly with GPU A's existing mapping untouched. Once OOM clears, a repeated
+    //    GPU entry `[A, B, B]` runs `prepare_external_replace_tables` for B ONLY once in Phase 1
+    //    and never again during Phase 2.
     assert_eq!(
         unmap_external(&mut file, &mut mock, base, page_2m, &UUID_B),
         0
@@ -7315,6 +7358,27 @@ fn multi_gpu_external_replace_prepares_all_gpus_before_unmapping_any() {
         "prepare_external_replace_tables 102 200000000 200000",
         status::NO_MEMORY,
     ));
+    assert_eq!(
+        map(&mut file, &mut mock, base, page_2m, &repeated, 3),
+        status::NO_MEMORY.0
+    );
+    assert_eq!(checked_maps(&file), [(0, base, base + page_2m - 1, 0)]);
+    assert_eq!(mock.mapped(0x101), vec![(base, base + page_2m)]);
+    assert!(mock.mapped(0x102).is_empty());
+    let log = mock.taken();
+    assert!(
+        !log.iter()
+            .any(|m| m.starts_with("unmap_external") || m.starts_with("map_external")),
+        "unexpected mutation when later GPU with no overlapping record fails preflight: {log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|m| m == "prepare_external_replace_tables 102 200000000 200000"),
+        "expected prepare_external_replace_tables for unmapped GPU B: {log:?}"
+    );
+
+    mock.fail = None;
+    mock.prepare_replace_calls.clear();
     assert_eq!(map(&mut file, &mut mock, base, page_2m, &repeated, 3), 0);
     assert_eq!(
         checked_maps(&file),
@@ -7325,12 +7389,22 @@ fn multi_gpu_external_replace_prepares_all_gpus_before_unmapping_any() {
     );
     assert_eq!(mock.mapped(0x101), vec![(base, base + page_2m)]);
     assert_eq!(mock.mapped(0x102), vec![(base, base + page_2m)]);
+    assert_eq!(
+        mock.prepare_replace_calls,
+        vec![
+            "prepare_external_replace_tables 101 200000000 200000",
+            "prepare_external_replace_tables 102 200000000 200000",
+        ],
+        "repeated GPU B entry must prepare only once in Phase 1 and never in Phase 2"
+    );
 }
 
-/// Verifies that every opcode in `nv_rs_uvm_cmd_needs_rm_lock == false`
-/// (`0x2a`, `0x2b`, `0x2c`, `0x2d`, `0x2f`, `0x48`) is strictly host VA-space metadata and
-/// invokes zero RM, GPU, or page-table backend methods (only `managed_policy_changed`, which is
-/// a no-op on `KernelUvmBackend`).
+/// Core-handler test verifying that the 6 opcodes classified as RM-lock-free
+/// (`0x2a`, `0x2b`, `0x2c`, `0x2d`, `0x2f`, `0x48`) touch only host VA-space metadata in
+/// `KernelFile::ioctl` and invoke zero RM, GPU, or page-table `Backend` methods (only
+/// `managed_policy_changed`, which is a no-op on `KernelUvmBackend`).
+/// Scoped to the core handler: does not cover the C lock classifier (`nv_rs_uvm_cmd_needs_rm_lock`)
+/// or the Rust FFI entry point's deferred drain (`drain_deferred_tlb_and_frees(false)`).
 #[test]
 fn rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
     let (mut file, mut mock) = ready();
@@ -7344,6 +7418,28 @@ fn rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
         same_mm: true,
     };
     assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(0));
+
+    // Setup: set the GPU accessed-by bit with UVM_SET_ACCESSED_BY so UVM_UNSET_ACCESSED_BY below
+    // exercises a real set -> clear transition rather than a no-op on an already-clear bit.
+    let mut acc = vec![0u8; 0x28];
+    put64(&mut acc, 0, base);
+    put64(&mut acc, 8, len);
+    acc[16..32].copy_from_slice(&UUID_A);
+    assert_eq!(
+        run_uvm_ioctl(&mut file, &mut mock, ioctl::UVM_SET_ACCESSED_BY, &mut acc),
+        0
+    );
+    let gpu0_accessed = |f: &TestFile| {
+        f.va_space()
+            .unwrap()
+            .ranges()
+            .find(|r| r.start == base)
+            .is_some_and(|r| match r.kind {
+                RangeKind::Managed { policy, .. } => policy.is_accessed_by(ProcessorId::Gpu(0)),
+                _ => false,
+            })
+    };
+    assert!(gpu0_accessed(&file));
     mock.taken();
 
     // 0x2a UVM_SET_PREFERRED_LOCATION
@@ -7401,20 +7497,12 @@ fn rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
         0
     );
 
-    // 0x2f UVM_UNSET_ACCESSED_BY
-    let mut unset_acc = vec![0u8; 0x28];
-    put64(&mut unset_acc, 0, base);
-    put64(&mut unset_acc, 8, len);
-    unset_acc[16..32].copy_from_slice(&UUID_A);
+    // 0x2f UVM_UNSET_ACCESSED_BY (real set -> clear transition)
     assert_eq!(
-        run_uvm_ioctl(
-            &mut file,
-            &mut mock,
-            ioctl::UVM_UNSET_ACCESSED_BY,
-            &mut unset_acc
-        ),
+        run_uvm_ioctl(&mut file, &mut mock, ioctl::UVM_UNSET_ACCESSED_BY, &mut acc),
         0
     );
+    assert!(!gpu0_accessed(&file));
 
     // 0x48 UVM_VALIDATE_VA_RANGE
     let mut validate = vec![0u8; 0x18];
@@ -7430,7 +7518,7 @@ fn rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
         0
     );
 
-    // None of the 6 RM-lock-free opcodes may touch ANY Backend RM/GPU/PT operation!
+    // None of the 6 core-handler opcodes may invoke ANY RM/GPU/PT Backend method!
     assert!(
         mock.taken().is_empty(),
         "RM-lock-free UVM opcodes must never invoke RM/GPU backend methods"
