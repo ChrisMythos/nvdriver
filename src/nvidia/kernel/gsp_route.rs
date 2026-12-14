@@ -841,6 +841,13 @@ fn set_client_disp_fb_flush_pending(gpu: u32, client: u32, pending: bool) {
     }
 }
 
+/// Latches a pending display FB flush and marks the client's `CLASS_ROOT` mirror on `gpu`
+/// unconfirmed so local backing stays retained until a later bounded FB flush confirms cleanup.
+fn record_client_disp_fb_flush_pending(gpu: u32, client: u32) {
+    set_client_disp_fb_flush_pending(gpu, client, true);
+    let _ = mark_client_unconfirmed_on_gpu(gpu, client);
+}
+
 fn is_client_disp_fb_flush_pending(gpu: u32, client: u32) -> bool {
     let hi = mirror_hi();
     table()[..hi].iter().any(|m| {
@@ -4248,15 +4255,18 @@ pub(crate) fn post(
                 if st != 0 {
                     wr(top, 12, st);
                 }
-            } else {
-                rm_free_object(
-                    &mut node.gpu_nice,
-                    Some(&mut node.classes.events),
-                    root,
-                    parent,
-                    object,
-                    true,
-                );
+            } else if let Some(res) = rm_free_object(
+                &mut node.gpu_nice,
+                Some(&mut node.classes.events),
+                root,
+                parent,
+                object,
+                true,
+            ) {
+                if res.disp_flush_pending {
+                    let _ = node.server.mark_client_teardown_only(root);
+                    wr(top, 12, ST_INVALID_STATE);
+                }
             }
             clear_pre_unmapped_dma();
         }
@@ -4893,12 +4903,17 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
         && node.classes.find(client, object).is_none()
         && remove_host_only_modeset_ctx(client, object)
     {
+        let mut flush_pending = false;
         if let Some(root) = find_root_by_client(client) {
             if let Some(g) = ga10x::get(root.gpu) {
-                let _ = disp_instmem_unbind_all(g, client, object);
+                if disp_instmem_unbind_all(g, client, object) {
+                    record_client_disp_fb_flush_pending(root.gpu, client);
+                    let _ = node.server.mark_client_teardown_only(client);
+                    flush_pending = true;
+                }
             }
         }
-        return Some(0);
+        return Some(if flush_pending { ST_INVALID_STATE } else { 0 });
     }
     if object == client || find(client, object).is_some() {
         return None;
@@ -6661,9 +6676,21 @@ fn free_memory_users(
     None
 }
 
+/// Result of an object-level `RM_FREE` routed through [`rm_free_object`].
+struct RmFreeObjectResult {
+    rm: Result<u32, i32>,
+    /// True when display instance-memory unbind cleared one or more slots without a confirmed FB
+    /// flush; `CLASS_ROOT` has `disp_fb_flush_pending` + `unconfirmed` latched and callers must
+    /// keep the host client in teardown-only state and report failure until a bounded flush confirms.
+    disp_flush_pending: bool,
+}
+
 /// Finalizes mirror and event-table cleanup after an object-level `RM_FREE` RPC.
 /// Removes event registrations and firmware-side state ONLY when firmware confirmed
 /// the free (`confirmed == true`); unconfirmed frees preserve event registrations and backing.
+/// When `confirmed && flush_pending`, records `disp_fb_flush_pending` + `unconfirmed` on the
+/// client's `CLASS_ROOT` mirror and keeps firmware-side backing pinned (`release_fw = false`)
+/// while stopping callbacks, mappers, events, and mirrors for the confirmed-freed subtree.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn finish_rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
@@ -6674,15 +6701,20 @@ fn finish_rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
     root: u32,
     object: u32,
     confirmed: bool,
+    flush_pending: bool,
     drop_on_failure: bool,
 ) {
+    if confirmed && flush_pending {
+        record_client_disp_fb_flush_pending(gpu, root);
+    }
     if confirmed || drop_on_failure {
+        let release_fw = confirmed && !flush_pending;
         let drop_mappers = confirmed || g.is_none();
         drop_subtree_with(
             gpu_nice,
             if confirmed { events } else { None },
             g,
-            confirmed,
+            release_fw,
             drop_mappers,
             gpu,
             root,
@@ -6693,9 +6725,11 @@ fn finish_rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
 }
 
 /// The kernel side of an `RM_FREE` of `object` (not a client) below `parent`: its callbacks and memory mappers go, and
-/// GSP-RM frees it if it is mirrored. Then its mirrors go, and its kernel-side state once GSP-RM confirmed; after a
-/// refusal or an RPC error the mirrors stay unless `drop_on_failure`. A mirror whose GPU is gone just goes. Returns
-/// GSP-RM's answer; `None` when no free went to GSP-RM.
+/// GSP-RM frees it if it is mirrored. Then its mirrors go, and its kernel-side state once GSP-RM confirmed (unless a
+/// cleared display binding failed its FB flush, which latches `disp_fb_flush_pending` on `CLASS_ROOT` and keeps backing
+/// pinned); after a refusal or an RPC error the mirrors stay unless `drop_on_failure`. A mirror whose GPU is gone just
+/// goes. Returns GSP-RM's answer and display-flush receipt; `None` when no free went to GSP-RM and no display flush
+/// failed.
 #[inline(never)]
 fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
@@ -6704,7 +6738,7 @@ fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
     parent: u32,
     object: u32,
     drop_on_failure: bool,
-) -> Option<Result<u32, i32>> {
+) -> Option<RmFreeObjectResult> {
     // Cancel any queued or in-flight `0x78`/`0x7e` callbacks for this object before
     // returning to the caller.
     purge_deferred_kcbs(root, object);
@@ -6715,15 +6749,25 @@ fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
     // host-side in 580.196.07
     drop_mem_mapper(root, object);
     let Some(m) = find(root, object) else {
+        let mut flush_pending = false;
         ga10x::each_active(|g| {
-            let _ = disp_instmem_unbind_all(g, root, object);
+            if disp_instmem_unbind_all(g, root, object) {
+                record_client_disp_fb_flush_pending(g.gpu_id, root);
+                flush_pending = true;
+            }
         });
         if let Some(root_m) = find_root_by_client(root) {
-            let _ = purge_and_unbind_modeset(ga10x::get(root_m.gpu), root, object);
+            if purge_and_unbind_modeset(ga10x::get(root_m.gpu), root, object) {
+                record_client_disp_fb_flush_pending(root_m.gpu, root);
+                flush_pending = true;
+            }
         } else {
             let _ = purge_and_unbind_modeset(None, root, object);
         }
-        return None;
+        return flush_pending.then_some(RmFreeObjectResult {
+            rm: Ok(0),
+            disp_flush_pending: true,
+        });
     };
     let Some(g) = ga10x::get(m.gpu) else {
         drop_subtree(gpu_nice, None, false, m.gpu, root, object);
@@ -6738,13 +6782,15 @@ fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
         err(r),
     );
     let confirmed = rm_free_confirmed(r);
+    let mut flush_pending = false;
     if confirmed {
-        let _ = disp_instmem_unbind_object(g, root, object, m.is_device());
-        let _ = purge_and_unbind_modeset(Some(g), root, object);
+        flush_pending = disp_instmem_unbind_object(g, root, object, m.is_device());
+        flush_pending |= purge_and_unbind_modeset(Some(g), root, object);
     }
     // kernel-side state (and memory) goes only once GSP-RM freed the object (or confirmed
-    // absence via OBJECT_NOT_FOUND); after a refusal or transport error GSP-RM may still use it,
-    // so that stays (a leak, not a reuse)
+    // absence via OBJECT_NOT_FOUND) and any display unbind FB flush succeeded; after a refusal,
+    // transport error, or failed display FB flush GSP-RM / display HW may still use it, so that
+    // stays (a leak, not a reuse)
     finish_rm_free_object(
         gpu_nice,
         events,
@@ -6753,9 +6799,13 @@ fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
         root,
         object,
         confirmed,
+        flush_pending,
         drop_on_failure,
     );
-    Some(r)
+    Some(RmFreeObjectResult {
+        rm: r,
+        disp_flush_pending: flush_pending,
+    })
 }
 
 /// The GPUs that answered an early free ([`free_channel_groups_first`]) with an RPC error: they get no more. Only a
@@ -6814,7 +6864,7 @@ fn free_channel_groups_first(
             continue;
         };
         if !failed.contains(m.gpu) {
-            if let Some(r) = rm_free_object(
+            if let Some(res) = rm_free_object(
                 &mut node.gpu_nice,
                 Some(&mut node.classes.events),
                 client,
@@ -6822,8 +6872,11 @@ fn free_channel_groups_first(
                 handle,
                 false,
             ) {
-                if r.is_err() || (owner.is_none() && is_gsp_rpc_timeout(r)) {
-                    if owner.is_none() && is_gsp_rpc_timeout(r) {
+                if res.disp_flush_pending {
+                    let _ = node.server.mark_client_teardown_only(client);
+                }
+                if res.rm.is_err() || (owner.is_none() && is_gsp_rpc_timeout(res.rm)) {
+                    if owner.is_none() && is_gsp_rpc_timeout(res.rm) {
                         note_gpu_retry_backoff(m.gpu, crate::ga10x_gsp::now_ns(), RETRY_COOLDOWN_NS);
                     }
                     failed.insert(m.gpu);
@@ -8317,10 +8370,56 @@ fn finish_reclaimed_client_scoped(
     gpu_nice.remove_client_scoped(client, authorized);
 }
 
+/// Finalizes a confirmed mirrored-object FREE during `0x29` `pre`, preserving any unconfirmed
+/// display FB flush receipt on the client's `CLASS_ROOT` mirror (`disp_fb_flush_pending` +
+/// `unconfirmed`) and blocking local `Node` teardown (`Some(ST_INVALID_STATE)`) until a later
+/// bounded flush confirms display cleanup.
+#[allow(clippy::too_many_arguments)]
+fn finish_pre_free_mirrored_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    mut g: Option<&mut Ga10xGpu>,
+    gpu: u32,
+    client: u32,
+    object: u32,
+    rm_res: Result<u32, i32>,
+    mut unbind_disp_flush_pending: impl FnMut(Option<&mut Ga10xGpu>) -> bool,
+    mut on_unconfirmed: impl FnMut(u32),
+) -> Option<u32> {
+    if !rm_free_confirmed(rm_res) {
+        return Some(status(rm_res));
+    }
+    drop_mem_mapper(client, object);
+    let flush_pending = unbind_disp_flush_pending(g.as_deref_mut());
+    // `finish_rm_free_object` cancels pending kernel callbacks, drops `0x00fe` MemoryMappers,
+    // removes host event registrations, and drops mirrors for `object` and every child in its
+    // confirmed freed subtree. When `flush_pending` is `true`, it also latches
+    // `disp_fb_flush_pending` + `unconfirmed` on `CLASS_ROOT` and keeps firmware-side backing
+    // pinned (`release_fw = false`) until a later bounded FB flush confirms display cleanup.
+    finish_rm_free_object(
+        gpu_nice,
+        events,
+        g,
+        gpu,
+        client,
+        object,
+        true,
+        flush_pending,
+        false,
+    );
+    if flush_pending {
+        on_unconfirmed(client);
+        Some(ST_INVALID_STATE)
+    } else {
+        None
+    }
+}
+
 /// Frees a single GSP-mirrored object during `0x29` (`NV_ESC_RM_FREE`) `pre` BEFORE
 /// `Node::execute_full` tears down local memory objects and DMA mappings. Returns `Some(st)`
-/// if GSP-RM rejected/failed the free (aborts local teardown so DMA pages and pending callbacks
-/// remain intact), or `None` once GSP-RM confirmed the free (or the GPU is no longer active).
+/// if GSP-RM rejected/failed the free or display unbind FB flush did not confirm (aborts local
+/// teardown so DMA pages remain intact), or `None` once GSP-RM confirmed the free and display
+/// cleanup completed (or the GPU is no longer active).
 #[inline(never)]
 fn pre_free_mirrored_object(
     node: &mut Node,
@@ -8340,17 +8439,28 @@ fn pre_free_mirrored_object(
                 m.class,
                 err(r),
             );
-            if !rm_free_confirmed(r) {
-                return Some(status(r));
-            }
-            drop_mem_mapper(client, object);
-            let _ = disp_instmem_unbind_object(g, client, object, m.is_device());
-            let _ = purge_and_unbind_modeset(Some(g), client, object);
-            // `drop_subtree` also cancels pending kernel callbacks and drops any `0x00fe`
-            // MemoryMapper for `object` and every child in its confirmed freed subtree without
-            // disturbing sibling devices or unconfirmed frees.
-            drop_subtree(&mut node.gpu_nice, Some(g), true, m.gpu, client, object);
-            None
+            let is_device = m.is_device();
+            let server = &mut node.server;
+            finish_pre_free_mirrored_object(
+                &mut node.gpu_nice,
+                Some(&mut node.classes.events),
+                Some(g),
+                m.gpu,
+                client,
+                object,
+                r,
+                |g| {
+                    let Some(g) = g else {
+                        return false;
+                    };
+                    let mut flush_pending = disp_instmem_unbind_object(g, client, object, is_device);
+                    flush_pending |= purge_and_unbind_modeset(Some(g), client, object);
+                    flush_pending
+                },
+                |cl| {
+                    let _ = server.mark_client_teardown_only(cl);
+                },
+            )
         }
         None => {
             drop_mem_mapper(client, object);
@@ -18938,6 +19048,7 @@ mod tests {
             tsg_fail,
             false,
             false,
+            false,
         );
         assert!(find(cl, ch_fail).is_some());
         assert!(node.classes.events.event(cl, ev_fail).is_some());
@@ -18961,6 +19072,7 @@ mod tests {
             tsg_ok,
             rm_free_confirmed(Ok(crate::ga10x_objects::ST_OBJECT_NOT_FOUND)),
             false,
+            false,
         );
         assert!(find(cl, tsg_ok).is_none());
         assert!(find(cl, ch_ok).is_none());
@@ -18969,6 +19081,182 @@ mod tests {
         assert!(!test_has_nonstall_action(cl, ch_ok, notifier));
         assert!(node.classes.events.event(cl, ev_fail).is_some());
         assert!(test_has_nonstall_action(cl, ch_fail, notifier));
+
+        clear_all_mirrors_for_test();
+        test_clear_fast_nonstall_state();
+    }
+
+    #[test]
+    fn pre_free_and_rm_free_preserve_failed_device_disp_fb_flush_until_confirmed() {
+        let _guard = lock_mirror_test();
+        clear_all_mirrors_for_test();
+        test_clear_fast_nonstall_state();
+
+        let gpu = 0x5555_0015u32;
+        let owner = 0x5555_1500u64;
+        let cl_pre = 0xc1d0_8101u32;
+        let dev_pre = 0x0080_8101u32;
+        let ch_pre = 0x5001_8101u32;
+        let ev_pre = 0xe001_8101u32;
+        let cl_ok = 0xc1d0_8102u32;
+        let dev_ok = 0x0080_8102u32;
+        let cl_rm = 0xc1d0_8103u32;
+        let dev_rm = 0x0080_8103u32;
+        let notifier = 0x11u32;
+
+        for (cl, parent, object, class) in [
+            (cl_pre, 0, cl_pre, CLASS_ROOT),
+            (cl_pre, cl_pre, dev_pre, 0x0080),
+            (cl_pre, dev_pre, ch_pre, 0xc56f),
+            (cl_ok, 0, cl_ok, CLASS_ROOT),
+            (cl_ok, cl_ok, dev_ok, 0x0080),
+            (cl_rm, 0, cl_rm, CLASS_ROOT),
+            (cl_rm, cl_rm, dev_rm, 0x0080),
+        ] {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client: cl,
+                parent,
+                object,
+                class,
+                ..EMPTY
+            }));
+        }
+
+        let mut node = Node::default();
+        *node.classes.events.events.ensure_slot().unwrap() =
+            Some(nv_rs_core::rmapi::event::Event {
+                client: cl_pre,
+                handle: ev_pre,
+                class: nv_rs_core::rmapi::event::CLASS_OS_EVENT,
+                source: ch_pre,
+                notify_index: notifier | nv_rs_core::rmapi::event::FLAG_NONSTALL_INTR,
+                record: 1,
+                callback_fn: 0,
+                callback_arg: 0,
+                nonstall: true,
+                gpu_id: gpu,
+            });
+        set_nonstall_action(cl_pre, gpu, ch_pre, notifier, 1);
+
+        // 1. Confirmed device FREE in `pre_free_mirrored_object` whose display FB flush fails:
+        //    must block local teardown (`Some(ST_INVALID_STATE)`), latch `disp_fb_flush_pending` +
+        //    `unconfirmed` on `CLASS_ROOT`, mark the client teardown-only, and clear the freed
+        //    device subtree's mirrors/events while keeping `CLASS_ROOT` pinned.
+        let mut unconfirmed_clients = Vec::new();
+        let pre_res = finish_pre_free_mirrored_object(
+            &mut node.gpu_nice,
+            Some(&mut node.classes.events),
+            None,
+            gpu,
+            cl_pre,
+            dev_pre,
+            Ok(0),
+            |_g| true,
+            |cl| unconfirmed_clients.push(cl),
+        );
+        assert_eq!(pre_res, Some(ST_INVALID_STATE));
+        assert_eq!(unconfirmed_clients, vec![cl_pre]);
+        assert!(is_client_disp_fb_flush_pending(gpu, cl_pre));
+        assert!(is_client_unconfirmed_on_gpu(gpu, cl_pre));
+        assert!(find(cl_pre, dev_pre).is_none());
+        assert!(find(cl_pre, ch_pre).is_none());
+        assert!(node.classes.events.event(cl_pre, ev_pre).is_none());
+        assert!(!test_has_nonstall_action(cl_pre, ch_pre, notifier));
+        assert!(find_root(gpu, cl_pre).is_some());
+
+        // Later client root retirement stays blocked (`EBUSY`) even when no display slots remain,
+        // until a bounded FB flush confirms and clears `disp_fb_flush_pending`.
+        let mut budget = objs::ClientRetireBudget::new(500, Some(objs::BOUNDED_FREE_TREE_NODES));
+        assert_eq!(
+            finish_newly_confirmed_gpu_client_root_with(
+                &mut (),
+                gpu,
+                cl_pre,
+                false,
+                &mut budget,
+                |_ctx, _skip, _b| false,
+                |_ctx, _b| true,
+            ),
+            Err(crate::ga10x_gsp::EBUSY)
+        );
+        assert!(is_client_disp_fb_flush_pending(gpu, cl_pre));
+        let mut flush_calls = 0usize;
+        let mut obj_calls = 0usize;
+        let mut budget_fail =
+            objs::ClientRetireBudget::new(500, Some(objs::BOUNDED_FREE_TREE_NODES));
+        assert!(!retire_confirmed_client_local_with(
+            &mut (),
+            gpu,
+            cl_pre,
+            &mut budget_fail,
+            |_ctx, _b| {
+                flush_calls += 1;
+                false
+            },
+            |_ctx, _b| {
+                obj_calls += 1;
+                true
+            },
+        ));
+        assert_eq!((flush_calls, obj_calls), (1, 0));
+        assert!(is_client_disp_fb_flush_pending(gpu, cl_pre));
+
+        let mut budget_ok = objs::ClientRetireBudget::new(500, Some(objs::BOUNDED_FREE_TREE_NODES));
+        assert!(retire_confirmed_client_local_with(
+            &mut (),
+            gpu,
+            cl_pre,
+            &mut budget_ok,
+            |_ctx, _b| {
+                flush_calls += 1;
+                true
+            },
+            |_ctx, _b| {
+                obj_calls += 1;
+                true
+            },
+        ));
+        assert_eq!((flush_calls, obj_calls), (2, 1));
+        assert!(!is_client_disp_fb_flush_pending(gpu, cl_pre));
+
+        // 2. Confirmed device FREE whose display FB flush succeeds allows local teardown (`None`)
+        //    without latching `disp_fb_flush_pending` or `unconfirmed`.
+        let ok_res = finish_pre_free_mirrored_object(
+            &mut node.gpu_nice,
+            Some(&mut node.classes.events),
+            None,
+            gpu,
+            cl_ok,
+            dev_ok,
+            Ok(0),
+            |_g| false,
+            |cl| unconfirmed_clients.push(cl),
+        );
+        assert_eq!(ok_res, None);
+        assert_eq!(unconfirmed_clients, vec![cl_pre]);
+        assert!(!is_client_disp_fb_flush_pending(gpu, cl_ok));
+        assert!(!is_client_unconfirmed_on_gpu(gpu, cl_ok));
+        assert!(find(cl_ok, dev_ok).is_none());
+
+        // 3. Confirmed device FREE through `finish_rm_free_object` with `flush_pending=true`
+        //    likewise latches `disp_fb_flush_pending` + `unconfirmed` on `CLASS_ROOT`.
+        finish_rm_free_object(
+            &mut node.gpu_nice,
+            Some(&mut node.classes.events),
+            None,
+            gpu,
+            cl_rm,
+            dev_rm,
+            true,
+            true,
+            true,
+        );
+        assert!(is_client_disp_fb_flush_pending(gpu, cl_rm));
+        assert!(is_client_unconfirmed_on_gpu(gpu, cl_rm));
+        assert!(find(cl_rm, dev_rm).is_none());
+        assert!(find_root(gpu, cl_rm).is_some());
 
         clear_all_mirrors_for_test();
         test_clear_fast_nonstall_state();
