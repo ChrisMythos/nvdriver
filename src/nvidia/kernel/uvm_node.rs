@@ -786,7 +786,9 @@ impl SysmemPageTree {
     /// 2. Write the `16` 4 KiB PTEs into `small_pt` and clear `big_pt[big_idx]` to `0` (`INVALID`).
     ///
     /// Returns `false` (leaving `big_pt[big_idx]` intact and `small_pt` untouched) when `tlb`
-    /// cannot invalidate or the intermediate TLB invalidate fails.
+    /// cannot invalidate or the intermediate TLB invalidate fails. On an intermediate invalidate
+    /// failure, latches `self.tlb_rollback_pending = true` so dependent GPU operations remain
+    /// gated until a checked TLB invalidate evicts any cached `unmapped_pte_64k` entry.
     fn split_64k_if_valid(
         &mut self,
         p0: usize,
@@ -813,8 +815,10 @@ impl SysmemPageTree {
         let ok = self.invalidate_for_split();
         if !ok {
             // Invalidate did not complete: restore the valid 64 KiB PTE without writing 4 KiB
-            // entries, matching `pde0_split::split_valid_2m` rollback semantics.
+            // entries, and latch `tlb_rollback_pending` so dependent GPU work cannot proceed
+            // until a checked TLB invalidate evicts any cached temporary `unmapped_pte_64k` entry.
             self.write64(big_pt, big_idx * 8, pte_64k);
+            self.tlb_rollback_pending = true;
             SplitTlb::end(locked);
             return false;
         }
@@ -6601,13 +6605,17 @@ mod tests {
         assert_eq!(tree.read64(bp, 0), expected_64k);
         assert!(tree.small_chunk_empty(sp, 0));
 
-        // 1. SplitTlb::Unavailable refuses the split and leaves both tables untouched.
+        // 1. SplitTlb::Unavailable refuses the split and leaves both tables and recovery state untouched.
         assert!(!tree.split_64k_if_valid(p0, i0, base + PAGE_4K, sp, true, SplitTlb::Unavailable));
         assert_eq!(tree.read64(bp, 0), expected_64k);
         assert!(tree.small_chunk_empty(sp, 0));
+        assert!(!tree.tlb_rollback_pending);
+        assert!(!tree.is_quarantined());
 
         // 2. Failed intermediate TLB invalidate observes unmapped_pte_64k(v3) during the flush,
-        //    then restores the valid 64 KiB PTE and leaves small_pt untouched.
+        //    restores the valid 64 KiB PTE, leaves small_pt untouched, and latches
+        //    `tlb_rollback_pending` so `ensure_ready()` blocks GPU use until a checked flush
+        //    succeeds.
         let bp_cpu = tree.pages.as_slice()[bp].cpu as usize;
         let sp_cpu = tree.pages.as_slice()[sp].cpu as usize;
         let observed = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(u64, u64)>::new()));
@@ -6620,14 +6628,25 @@ mod tests {
                 obs.borrow_mut().push((big_val, small0));
             });
             assert!(!tree.split_64k_if_valid(p0, i0, base + PAGE_4K, sp, true, SplitTlb::Locked));
+            assert!(tree.tlb_rollback_pending);
+            assert!(tree.is_quarantined());
+            assert_eq!(tree.ensure_ready(), Err(nv_rs_core::rmapi::status::TIMEOUT));
+            assert!(tree.tlb_rollback_pending);
         }
-        assert_eq!(*observed.borrow(), vec![(mmu_v2::unmapped_pte_64k(v3), 0)]);
+        assert_eq!(
+            *observed.borrow(),
+            vec![
+                (mmu_v2::unmapped_pte_64k(v3), 0),
+                (expected_64k, 0),
+            ]
+        );
         assert_eq!(tree.read64(bp, 0), expected_64k);
         assert!(tree.small_chunk_empty(sp, 0));
 
         // 3. Successful two-phase split: during the intermediate TLB invalidate big_pt[0] holds
         //    unmapped_pte_64k(v3) (0x18 V3 / 0x20 V2) and small_pt[0..16] are still zero; after
-        //    completion all 16 4K PTEs (0 at target sub-page 1) are populated and big_pt[0] == 0.
+        //    completion all 16 4K PTEs (0 at target sub-page 1) are populated, big_pt[0] == 0,
+        //    and `tlb_rollback_pending` is cleared.
         observed.borrow_mut().clear();
         {
             let _tlb = TlbInvalidateGuard::completes();
@@ -6642,6 +6661,8 @@ mod tests {
             });
             assert!(tree.split_64k_if_valid(p0, i0, base + PAGE_4K, sp, true, SplitTlb::Locked));
         }
+        assert!(!tree.tlb_rollback_pending);
+        assert!(!tree.is_quarantined());
         assert_eq!(*observed.borrow(), vec![(mmu_v2::unmapped_pte_64k(v3), 0)]);
         assert_eq!(tree.read64(bp, 0), 0);
         for sub in 0..16usize {
