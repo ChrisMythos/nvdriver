@@ -666,16 +666,24 @@ fn any_pending_retained_probe() -> bool {
 }
 
 #[derive(Clone, Copy)]
+enum GpuCursorKind {
+    Retire,
+    Probe,
+}
+
+#[derive(Clone, Copy)]
 struct GpuRetireCursor {
     used: bool,
     gpu: u32,
-    next_slot: usize,
+    next_retire_slot: usize,
+    next_probe_slot: usize,
 }
 
 const EMPTY_RETIRE_CURSOR: GpuRetireCursor = GpuRetireCursor {
     used: false,
     gpu: 0,
-    next_slot: 0,
+    next_retire_slot: 0,
+    next_probe_slot: 0,
 };
 
 static mut GPU_RETIRE_CURSORS: [GpuRetireCursor; MAX_RETRY_BACKOFF_GPUS] =
@@ -697,34 +705,44 @@ fn set_next_retire_gpu_index(idx: usize) {
 }
 
 #[inline(never)]
-fn gpu_retire_cursor(gpu: u32) -> usize {
+fn gpu_cursor(gpu: u32, kind: GpuCursorKind) -> usize {
     gpu_retire_cursors()
         .iter()
         .find(|c| c.used && c.gpu == gpu)
-        .map_or(0, |c| c.next_slot)
+        .map_or(0, |c| match kind {
+            GpuCursorKind::Retire => c.next_retire_slot,
+            GpuCursorKind::Probe => c.next_probe_slot,
+        })
 }
 
 #[inline(never)]
-fn advance_gpu_retire_cursor(gpu: u32, slot: usize, hi: usize) {
+fn advance_gpu_cursor(gpu: u32, kind: GpuCursorKind, slot: usize, hi: usize) {
     let next_slot = if hi == 0 { 0 } else { (slot + 1) % hi };
     let cursors = gpu_retire_cursors();
     if let Some(c) = cursors.iter_mut().find(|c| c.used && c.gpu == gpu) {
-        c.next_slot = next_slot;
+        match kind {
+            GpuCursorKind::Retire => c.next_retire_slot = next_slot,
+            GpuCursorKind::Probe => c.next_probe_slot = next_slot,
+        }
         return;
     }
-    if let Some(c) = cursors.iter_mut().find(|c| !c.used) {
-        *c = GpuRetireCursor {
-            used: true,
-            gpu,
-            next_slot,
-        };
-        return;
-    }
-    cursors[0] = GpuRetireCursor {
+    let entry = GpuRetireCursor {
         used: true,
         gpu,
-        next_slot,
+        next_retire_slot: match kind {
+            GpuCursorKind::Retire => next_slot,
+            GpuCursorKind::Probe => 0,
+        },
+        next_probe_slot: match kind {
+            GpuCursorKind::Retire => 0,
+            GpuCursorKind::Probe => next_slot,
+        },
     };
+    if let Some(c) = cursors.iter_mut().find(|c| !c.used) {
+        *c = entry;
+        return;
+    }
+    cursors[0] = entry;
 }
 
 #[inline(never)]
@@ -1314,13 +1332,16 @@ fn free_obj_fw(g: Option<&mut Ga10xGpu>, client: u32, obj: u32, _class: u32) {
 /// `tsg_release` unmap their context buffers while the VA-space page tables are still live.
 /// Host-side NVENC overflow entries for dropped `0x2080` mirrors are always cleared when `g` is
 /// present; firmware-owned kernel-side state goes via `on_release_fw` only when `release_fw` is
-/// `true` (GSP-RM confirmed the free). When `drop_mappers` is `true`, host-side `0x00fe`
-/// MemoryMappers and pending callbacks in the subtree are cleared; unconfirmed device teardown
-/// passes `drop_mappers = false` so failed devices retain their mapper queues.
+/// `true` (GSP-RM confirmed the free and backing can be released). When `drop_mappers` is `true`
+/// (firmware confirmed the free, even if display FB flush still pins backing), host-side `0x00fe`
+/// MemoryMappers, pending callbacks, and (when `events` is provided) host event registrations and
+/// nonstall action overrides in the subtree are cleared; unconfirmed device teardown passes
+/// `drop_mappers = false` so failed devices retain their mapper queues and notifications.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn drop_subtree_with<F>(
+fn drop_subtree_with<A, F>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    mut events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
     mut g: Option<&mut Ga10xGpu>,
     release_fw: bool,
     drop_mappers: bool,
@@ -1329,6 +1350,7 @@ fn drop_subtree_with<F>(
     object: u32,
     mut on_release_fw: F,
 ) where
+    A: nv_rs_core::rmapi::slab::RmAlloc,
     F: FnMut(Option<&mut Ga10xGpu>, u32, u32),
 {
     let hi = mirror_hi();
@@ -1400,14 +1422,26 @@ fn drop_subtree_with<F>(
             continue;
         }
         clear_mirror_slot(i);
-        // Clear any host-side `0x00fe` MemoryMapper and pending kernel callbacks for any object
-        // in this confirmed/detached subtree (including non-`0x2080` children of a freed `0x0080`
-        // device), without disturbing sibling devices or unconfirmed frees.
+        // Clear any host-side `0x00fe` MemoryMapper, pending kernel callbacks, and host event
+        // registrations for any object in this confirmed/detached subtree (including non-`0x2080`
+        // children of a freed `0x0080` device), without disturbing sibling devices or unconfirmed
+        // frees.
         if drop_mappers {
             drop_mem_mapper(client, e.object);
             purge_deferred_kcbs_gpu_client(gpu, client, e.object);
             if let Some(gpu_ref) = g.as_deref() {
                 gpu_ref.ev.cancel_kernel_cb(client, e.object);
+            }
+            if let Some(ev_table) = events.as_deref_mut() {
+                let mut from = 0;
+                while let Some((idx, ev)) = ev_table.release(client, e.object, from) {
+                    from = idx + 1;
+                    purge_deferred_kcbs_gpu_client(gpu, client, ev.handle);
+                    if let Some(gpu_ref) = g.as_deref() {
+                        gpu_ref.ev.cancel_kernel_cb(client, ev.handle);
+                    }
+                }
+                clear_nonstall_actions_where(client, Some(&[gpu]), Some(e.object));
             }
         }
         if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
@@ -1445,6 +1479,7 @@ fn drop_subtree(
     let drop_mappers = release_fw || g.is_none();
     drop_subtree_with(
         gpu_nice,
+        None::<&mut nv_rs_core::rmapi::event::Table>,
         g,
         release_fw,
         drop_mappers,
@@ -7080,12 +7115,21 @@ fn nonstall_action(gpu: u32, client: u32, source: u32, ev_idx: u32) -> u32 {
         .map_or(2, |e| e.action)
 }
 
-/// Drops the nonstall action records of `client`, optionally restricted to `authorized` GPUs.
-fn clear_nonstall_actions_client_scoped(client: u32, authorized: Option<&[u32]>) {
+/// Drops the nonstall action records of `client`, optionally restricted to `authorized` GPUs
+/// and/or a specific `source` object handle.
+fn clear_nonstall_actions_where(
+    client: u32,
+    authorized: Option<&[u32]>,
+    source: Option<u32>,
+) {
     let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
     let mut changed = false;
     for e in table.iter_mut() {
-        if e.used && e.client == client && authorized.is_none_or(|a| a.contains(&e.gpu)) {
+        if e.used
+            && e.client == client
+            && authorized.is_none_or(|a| a.contains(&e.gpu))
+            && source.is_none_or(|s| e.source == s)
+        {
             *e = EMPTY_NONSTALL_ACTION;
             changed = true;
         }
@@ -7093,6 +7137,11 @@ fn clear_nonstall_actions_client_scoped(client: u32, authorized: Option<&[u32]>)
     if changed {
         NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// Drops the nonstall action records of `client`, optionally restricted to `authorized` GPUs.
+fn clear_nonstall_actions_client_scoped(client: u32, authorized: Option<&[u32]>) {
+    clear_nonstall_actions_where(client, authorized, None);
 }
 
 /// Marks the C hardirq nonstall fast-post snapshot temporarily not-ready while Rust
@@ -8868,7 +8917,7 @@ where
             let gpu = m.gpu;
             let defer_local_retire = vas_retried_gpus[..vas_retried_len].contains(&gpu);
             if m.quarantined
-                || gpu_in_retry_backoff(gpu, now_fn())
+                || (!m.free_confirmed && gpu_in_retry_backoff(gpu, now_fn()))
                 || (m.free_confirmed && defer_local_retire)
             {
                 remove_confirmed(&mut confirmed_gpus, &mut confirmed_len, gpu);
@@ -8911,10 +8960,19 @@ where
                     res => {
                         // Keep the unconfirmed `CLASS_ROOT` mirror parked on `retained_owner` so a
                         // later retry (once GSP-RM recovers) or GPU removal can reclaim the client
-                        // and its DMA. Back off only the refused root on a definite RM refusal;
-                        // arm GPU-wide backoff and exclude `gpu` from deferred retries in this
-                        // close only on transport errors and timeouts.
-                        if note_async_retained_failure(gpu, client, res, now_fn(), cooldown_ns) {
+                        // and its DMA. For already-confirmed roots (no firmware RPC ran), back off
+                        // only this root without touching GPU-wide transport cooldown; otherwise
+                        // back off only the refused root on a definite RM refusal and arm GPU-wide
+                        // backoff on transport errors and timeouts.
+                        if was_confirmed {
+                            note_retained_root_backoff(gpu, client, now_fn(), cooldown_ns);
+                        } else if note_async_retained_failure(
+                            gpu,
+                            client,
+                            res,
+                            now_fn(),
+                            cooldown_ns,
+                        ) {
                             remove_confirmed(&mut confirmed_gpus, &mut confirmed_len, gpu);
                         }
                         table()[j].owner = retained_owner;
@@ -9043,9 +9101,10 @@ fn record_gpu_unique(list: &mut [u32; MAX_RETRY_BACKOFF_GPUS], len: &mut usize, 
     }
 }
 
-fn collect_confirmed_retained_gpus(
+fn collect_retained_gpus(
     retained_owner: u64,
     only_gpu: Option<u32>,
+    free_confirmed: bool,
     hi: usize,
 ) -> ([u32; MAX_RETRY_BACKOFF_GPUS], usize) {
     let mut gpus = [0u32; MAX_RETRY_BACKOFF_GPUS];
@@ -9056,7 +9115,7 @@ fn collect_confirmed_retained_gpus(
             && e.class == CLASS_ROOT
             && e.owner == retained_owner
             && !e.quarantined
-            && e.free_confirmed
+            && e.free_confirmed == free_confirmed
             && only_gpu.is_none_or(|target| e.gpu == target)
         {
             record_gpu_unique(&mut gpus, &mut len, e.gpu);
@@ -9086,11 +9145,13 @@ fn retry_retained_clients_for_gpu_raw_with<T, F>(
     }
 
     // 1. Advance firmware-confirmed roots per GPU in round-robin order so a stuck root returning
-    // `EBUSY` never starves sibling firmware-confirmed roots on later sweeps.
+    // `EBUSY` never starves sibling firmware-confirmed roots on later sweeps. Confirmed roots only
+    // perform local display flush / VAS retirement (no firmware RPC), so GPU transport cooldown
+    // does not delay them and finishing local retirement must not clear another root's cooldown.
     let (confirmed_gpus, confirmed_len) =
-        collect_confirmed_retained_gpus(retained_owner, only_gpu, hi);
+        collect_retained_gpus(retained_owner, only_gpu, true, hi);
     for &gpu in &confirmed_gpus[..confirmed_len] {
-        let slot_start = gpu_retire_cursor(gpu) % hi;
+        let slot_start = gpu_cursor(gpu, GpuCursorKind::Retire) % hi;
         for off in 0..hi {
             let i = (slot_start + off) % hi;
             let e = table()[i];
@@ -9104,73 +9165,76 @@ fn retry_retained_clients_for_gpu_raw_with<T, F>(
                 continue;
             }
             let now = now_fn();
-            if failed_gpus[..failed_len].contains(&gpu)
-                || vas_retried_gpus[..vas_retried_len].contains(&gpu)
-                || has_pending_retained_probe(gpu)
-                || gpu_in_retry_backoff(gpu, now)
-                || now < e.retry_after_ns
-            {
+            if vas_retried_gpus[..vas_retried_len].contains(&gpu) || now < e.retry_after_ns {
                 continue;
             }
-            advance_gpu_retire_cursor(gpu, i, hi);
+            advance_gpu_cursor(gpu, GpuCursorKind::Retire, i, hi);
             let client = e.client;
             match rm_free_root(gpu, client, false) {
                 Ok(0) => {
-                    finish_retained_root_drop(gpu_nice, gpu, client, None);
+                    finish_retained_root_drop(gpu_nice, gpu, client, BackoffClear::Keep);
+                }
+                Err(err)
+                    if err == crate::ga10x_gsp::EBUSY && is_client_free_confirmed(gpu, client) =>
+                {
+                    record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
+                    break;
+                }
+                _ => {
+                    note_retained_root_backoff(gpu, client, now_fn(), cooldown_ns);
+                }
+            }
+        }
+    }
+
+    // 2. Submit firmware FREE for remaining unconfirmed roots per GPU in round-robin order
+    // (deferring local retirement on any GPU whose local retirement already yielded `EBUSY` in
+    // step 1), so a root that repeatedly times out cannot starve sibling unconfirmed roots on the
+    // same GPU after cooldown expires.
+    let (unconfirmed_gpus, unconfirmed_len) =
+        collect_retained_gpus(retained_owner, only_gpu, false, hi);
+    for &gpu in &unconfirmed_gpus[..unconfirmed_len] {
+        let slot_start = gpu_cursor(gpu, GpuCursorKind::Probe) % hi;
+        for off in 0..hi {
+            let i = (slot_start + off) % hi;
+            let e = table()[i];
+            if !e.used
+                || e.class != CLASS_ROOT
+                || e.owner != retained_owner
+                || e.quarantined
+                || e.free_confirmed
+                || e.gpu != gpu
+            {
+                continue;
+            }
+            let now = now_fn();
+            if failed_gpus[..failed_len].contains(&gpu)
+                || has_pending_retained_probe(gpu)
+                || gpu_in_retry_backoff(gpu, now)
+            {
+                break;
+            }
+            if now < e.retry_after_ns {
+                continue;
+            }
+            advance_gpu_cursor(gpu, GpuCursorKind::Probe, i, hi);
+            let client = e.client;
+            let defer_local_retire = vas_retried_gpus[..vas_retried_len].contains(&gpu);
+            match rm_free_root(gpu, client, defer_local_retire) {
+                Ok(0) => {
+                    finish_retained_root_drop(gpu_nice, gpu, client, BackoffClear::ClearAll);
                 }
                 Err(err)
                     if err == crate::ga10x_gsp::EBUSY && is_client_free_confirmed(gpu, client) =>
                 {
                     clear_gpu_retry_backoff(gpu);
                     record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
-                    break;
                 }
                 res => {
                     if note_async_retained_failure(gpu, client, res, now_fn(), cooldown_ns) {
                         record_gpu_unique(&mut failed_gpus, &mut failed_len, gpu);
                         break;
                     }
-                }
-            }
-        }
-    }
-
-    // 2. Submit firmware FREE for remaining unconfirmed roots (deferring local retirement on any
-    // GPU whose local retirement already yielded `EBUSY` in step 1).
-    for i in 0..hi {
-        let e = table()[i];
-        if !e.used
-            || e.class != CLASS_ROOT
-            || e.owner != retained_owner
-            || e.quarantined
-            || e.free_confirmed
-        {
-            continue;
-        }
-        let (gpu, client) = (e.gpu, e.client);
-        if only_gpu.is_some_and(|target| gpu != target) {
-            continue;
-        }
-        let now = now_fn();
-        let defer_local_retire = vas_retried_gpus[..vas_retried_len].contains(&gpu);
-        if failed_gpus[..failed_len].contains(&gpu)
-            || has_pending_retained_probe(gpu)
-            || gpu_in_retry_backoff(gpu, now)
-            || now < e.retry_after_ns
-        {
-            continue;
-        }
-        match rm_free_root(gpu, client, defer_local_retire) {
-            Ok(0) => {
-                finish_retained_root_drop(gpu_nice, gpu, client, None);
-            }
-            Err(err) if err == crate::ga10x_gsp::EBUSY && is_client_free_confirmed(gpu, client) => {
-                clear_gpu_retry_backoff(gpu);
-                record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
-            }
-            res => {
-                if note_async_retained_failure(gpu, client, res, now_fn(), cooldown_ns) {
-                    record_gpu_unique(&mut failed_gpus, &mut failed_len, gpu);
                 }
             }
         }
@@ -9224,15 +9288,28 @@ fn retry_retained_clients_with<T, F>(
     );
 }
 
+#[derive(Clone, Copy)]
+enum BackoffClear {
+    /// Preserve any active GPU transport cooldown (local-only retirement).
+    Keep,
+    /// Clear the GPU transport cooldown unconditionally (fresh synchronous firmware confirmation).
+    ClearAll,
+    /// Clear the GPU transport cooldown only if its generation has not changed since probe start.
+    ClearIfUnchanged(u64),
+}
+
 fn finish_retained_root_drop(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     gpu: u32,
     client: u32,
-    expected_backoff_gen: Option<u64>,
+    backoff_clear: BackoffClear,
 ) {
-    match expected_backoff_gen {
-        Some(armed_gen) => clear_gpu_retry_backoff_if_unchanged(gpu, armed_gen),
-        None => clear_gpu_retry_backoff(gpu),
+    match backoff_clear {
+        BackoffClear::Keep => {}
+        BackoffClear::ClearAll => clear_gpu_retry_backoff(gpu),
+        BackoffClear::ClearIfUnchanged(armed_gen) => {
+            clear_gpu_retry_backoff_if_unchanged(gpu, armed_gen);
+        }
     }
     purge_deferred_kcbs_gpu_client(gpu, client, 0);
     drop_mem_mapper_gpu_client(gpu, client);
@@ -9304,7 +9381,12 @@ where
             AsyncFreePoll::Ready(Ok(0)) => {
                 pending_retained_probes()[idx] = EMPTY_RETAINED_PROBE;
                 // Do not clear a newer cooldown armed after this probe started.
-                finish_retained_root_drop(gpu_nice, p.gpu, p.client, Some(p.backoff_gen));
+                finish_retained_root_drop(
+                    gpu_nice,
+                    p.gpu,
+                    p.client,
+                    BackoffClear::ClearIfUnchanged(p.backoff_gen),
+                );
             }
             AsyncFreePoll::Ready(Err(e)) if e == crate::ga10x_gsp::EBUSY => {
                 // Firmware FREE was confirmed, but bounded hardware VAS TLB retirement timed out
@@ -9332,9 +9414,11 @@ where
         // 2a. Advance firmware-confirmed roots using per-GPU round-robin cursors (and inter-GPU
         // rotation across passes) within the shared `retire_budget`, charging completed as well as
         // unfinished retirements so N healthy roots share one pass budget and a stuck root
-        // returning `EBUSY` cannot starve sibling firmware-confirmed roots.
+        // returning `EBUSY` cannot starve sibling firmware-confirmed roots. Confirmed roots do not
+        // issue firmware RPCs, so GPU transport cooldown neither delays them nor gets cleared when
+        // their local retirement finishes.
         let (confirmed_gpus, confirmed_len) =
-            collect_confirmed_retained_gpus(retained_owner, only_gpu, hi);
+            collect_retained_gpus(retained_owner, only_gpu, true, hi);
         if confirmed_len > 0 {
             let gpu_start = next_retire_gpu_index() % confirmed_len;
             'confirmed_pass: for g_off in 0..confirmed_len {
@@ -9344,12 +9428,10 @@ where
                 }
                 let g_idx = (gpu_start + g_off) % confirmed_len;
                 let gpu = confirmed_gpus[g_idx];
-                if vas_retried_gpus[..vas_retried_len].contains(&gpu)
-                    || gpu_in_retry_backoff(gpu, now)
-                {
+                if vas_retried_gpus[..vas_retried_len].contains(&gpu) {
                     continue;
                 }
-                let slot_start = gpu_retire_cursor(gpu) % hi;
+                let slot_start = gpu_cursor(gpu, GpuCursorKind::Retire) % hi;
                 for off in 0..hi {
                     if retire_budget.is_exhausted() {
                         set_next_retire_gpu_index((g_idx + 1) % confirmed_len);
@@ -9367,12 +9449,11 @@ where
                     {
                         continue;
                     }
-                    advance_gpu_retire_cursor(gpu, i, hi);
+                    advance_gpu_cursor(gpu, GpuCursorKind::Retire, i, hi);
                     let client = e.client;
-                    let backoff_gen = gpu_retry_backoff_gen(gpu);
                     match start_probe(gpu, client, retire_budget) {
                         Ok(None) => {
-                            finish_retained_root_drop(gpu_nice, gpu, client, Some(backoff_gen));
+                            finish_retained_root_drop(gpu_nice, gpu, client, BackoffClear::Keep);
                         }
                         Err(err) if err == crate::ga10x_gsp::EBUSY => {
                             record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
@@ -9383,7 +9464,7 @@ where
                             break;
                         }
                         Err(_) => {
-                            note_gpu_retry_backoff(gpu, now, cooldown_ns);
+                            note_retained_root_backoff(gpu, client, now, cooldown_ns);
                             break;
                         }
                         Ok(Some(seq)) => {
@@ -9397,75 +9478,100 @@ where
         }
 
         // 2b. Start at most one non-blocking firmware FREE probe per due GPU in this pass
-        // (independent of `retire_budget`, even if the reply arrives immediately) so a backlog of
-        // ready replies never monopolizes `nv_rs_rmapi_lock` while firmware submissions still run.
-        for i in 0..hi {
-            let e = table()[i];
-            if !e.used
-                || e.class != CLASS_ROOT
-                || e.owner != retained_owner
-                || e.quarantined
-                || e.free_confirmed
-            {
-                continue;
-            }
-            let (gpu, client) = (e.gpu, e.client);
-            if only_gpu.is_some_and(|target| gpu != target) {
-                continue;
-            }
+        // (independent of `retire_budget`, even if the reply arrives immediately) using a per-GPU
+        // round-robin cursor so a root that repeatedly times out cannot starve sibling unconfirmed
+        // roots on the same GPU once cooldown expires.
+        let (unconfirmed_gpus, unconfirmed_len) =
+            collect_retained_gpus(retained_owner, only_gpu, false, hi);
+        for &gpu in &unconfirmed_gpus[..unconfirmed_len] {
             if has_pending_retained_probe(gpu)
                 || submitted_gpus[..submitted_len].contains(&gpu)
                 || gpu_in_retry_backoff(gpu, now)
-                || now < e.retry_after_ns
             {
                 continue;
             }
-            let backoff_gen = gpu_retry_backoff_gen(gpu);
-            match start_probe(gpu, client, retire_budget) {
-                Ok(None) => {
-                    // GPU already cleanly gone (not quarantined): drop root.
-                    finish_retained_root_drop(gpu_nice, gpu, client, Some(backoff_gen));
+            let slot_start = gpu_cursor(gpu, GpuCursorKind::Probe) % hi;
+            for off in 0..hi {
+                let i = (slot_start + off) % hi;
+                let e = table()[i];
+                if !e.used
+                    || e.class != CLASS_ROOT
+                    || e.owner != retained_owner
+                    || e.quarantined
+                    || e.free_confirmed
+                    || e.gpu != gpu
+                    || now < e.retry_after_ns
+                {
+                    continue;
                 }
-                Ok(Some(seq)) => {
-                    record_gpu_unique(&mut submitted_gpus, &mut submitted_len, gpu);
-                    // Fast check once in case the reply arrived immediately; otherwise park for 100 ms poll.
-                    match poll_probe(gpu, client, seq, retire_budget) {
-                        AsyncFreePoll::Ready(Ok(0)) => {
-                            finish_retained_root_drop(gpu_nice, gpu, client, Some(backoff_gen));
-                        }
-                        AsyncFreePoll::Ready(Err(err)) if err == crate::ga10x_gsp::EBUSY => {
-                            // Bounded VAS TLB retirement did not finish within the shared pass
-                            // budget: keep the root parked (backing pinned) and retry next tick.
-                            record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
-                        }
-                        AsyncFreePoll::Ready(res) => {
-                            let _ = note_async_retained_failure(gpu, client, res, now, cooldown_ns);
-                        }
-                        AsyncFreePoll::Pending => {
-                            if let Some(slot) =
-                                pending_retained_probes().iter_mut().find(|s| !s.used)
-                            {
-                                *slot = PendingRetainedProbe {
-                                    used: true,
+                advance_gpu_cursor(gpu, GpuCursorKind::Probe, i, hi);
+                let client = e.client;
+                let backoff_gen = gpu_retry_backoff_gen(gpu);
+                match start_probe(gpu, client, retire_budget) {
+                    Ok(None) => {
+                        // GPU already cleanly gone (not quarantined): drop root.
+                        finish_retained_root_drop(
+                            gpu_nice,
+                            gpu,
+                            client,
+                            BackoffClear::ClearIfUnchanged(backoff_gen),
+                        );
+                    }
+                    Ok(Some(seq)) => {
+                        record_gpu_unique(&mut submitted_gpus, &mut submitted_len, gpu);
+                        // Fast check once in case the reply arrived immediately; otherwise park for 100 ms poll.
+                        match poll_probe(gpu, client, seq, retire_budget) {
+                            AsyncFreePoll::Ready(Ok(0)) => {
+                                finish_retained_root_drop(
+                                    gpu_nice,
                                     gpu,
                                     client,
-                                    seq,
-                                    deadline_ns: now.saturating_add(probe_timeout_ns),
-                                    backoff_gen,
-                                };
-                            } else {
-                                cancel_probe(gpu, seq);
-                                note_gpu_retry_backoff(gpu, now, cooldown_ns);
+                                    BackoffClear::ClearIfUnchanged(backoff_gen),
+                                );
+                            }
+                            AsyncFreePoll::Ready(Err(err)) if err == crate::ga10x_gsp::EBUSY => {
+                                // Bounded VAS TLB retirement did not finish within the shared pass
+                                // budget: keep the root parked (backing pinned) and retry next tick.
+                                record_gpu_unique(&mut vas_retried_gpus, &mut vas_retried_len, gpu);
+                            }
+                            AsyncFreePoll::Ready(res) => {
+                                let _ = note_async_retained_failure(
+                                    gpu,
+                                    client,
+                                    res,
+                                    now,
+                                    cooldown_ns,
+                                );
+                            }
+                            AsyncFreePoll::Pending => {
+                                if let Some(slot) =
+                                    pending_retained_probes().iter_mut().find(|s| !s.used)
+                                {
+                                    *slot = PendingRetainedProbe {
+                                        used: true,
+                                        gpu,
+                                        client,
+                                        seq,
+                                        deadline_ns: now.saturating_add(probe_timeout_ns),
+                                        backoff_gen,
+                                    };
+                                } else {
+                                    cancel_probe(gpu, seq);
+                                    note_gpu_retry_backoff(gpu, now, cooldown_ns);
+                                }
                             }
                         }
+                        break;
                     }
-                }
-                Err(err) if err == crate::ga10x_gsp::EBUSY => {
-                    // Host posted-event FIFO/GMC recovery yielded without arming 30 s.
-                    record_gpu_unique(&mut submitted_gpus, &mut submitted_len, gpu);
-                }
-                Err(_) => {
-                    note_gpu_retry_backoff(gpu, now, cooldown_ns);
+                    Err(err) if err == crate::ga10x_gsp::EBUSY => {
+                        // Host posted-event FIFO/GMC recovery yielded without arming 30 s.
+                        record_gpu_unique(&mut submitted_gpus, &mut submitted_len, gpu);
+                        break;
+                    }
+                    Err(_) => {
+                        note_gpu_retry_backoff(gpu, now, cooldown_ns);
+                        break;
+                    }
                 }
             }
         }
@@ -9646,10 +9752,14 @@ fn next_retained_retry_delay_ms_with(
         if !m.used || m.class != CLASS_ROOT || m.owner != retained_owner || m.quarantined {
             continue;
         }
-        let gpu_wait = retry_backoff()
-            .iter()
-            .find(|b| b.used && b.gpu == m.gpu)
-            .and_then(|b| remaining_backoff_ms(b.next_retry_ns, now_ns));
+        let gpu_wait = if m.free_confirmed {
+            None
+        } else {
+            retry_backoff()
+                .iter()
+                .find(|b| b.used && b.gpu == m.gpu)
+                .and_then(|b| remaining_backoff_ms(b.next_retry_ns, now_ns))
+        };
         let root_wait = remaining_backoff_ms(m.retry_after_ns, now_ns);
         let ms = match (gpu_wait, root_wait) {
             (Some(g), Some(r)) => g.max(r),
@@ -9675,9 +9785,35 @@ pub(crate) fn next_retained_retry_delay_ms(retained_owner: u64) -> u32 {
     next_retained_retry_delay_ms_with(retained_owner, crate::ga10x_gsp::now_ns(), &[])
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DetachDeviceOutcome {
+    /// Firmware confirmed device FREE and display unbind FB flush completed cleanly.
+    Confirmed,
+    /// Firmware confirmed device FREE (so subtree callbacks, mappers, and host notifications
+    /// must stop now), while the display unbind FB flush timed out so client backing stays pinned
+    /// until a later root retirement confirms the flush.
+    ConfirmedFlushPending,
+    /// Firmware did not confirm device FREE; keep both backing and notifications intact.
+    Unconfirmed { timed_out: bool },
+}
+
+#[cfg(test)]
+impl DetachDeviceOutcome {
+    fn from_rm_result(r: Result<u32, i32>) -> Self {
+        if rm_free_confirmed(r) {
+            Self::Confirmed
+        } else {
+            Self::Unconfirmed {
+                timed_out: is_gsp_rpc_timeout(r),
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn detach_gpu_devices_with<T, F, U>(
+fn detach_gpu_devices_with_outcome<A, T, F, U>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    mut events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
     mut g: Option<&mut Ga10xGpu>,
     gpu: u32,
     cooldown_ns: u64,
@@ -9686,8 +9822,9 @@ fn detach_gpu_devices_with<T, F, U>(
     mut on_unconfirmed: U,
 ) -> bool
 where
+    A: nv_rs_core::rmapi::slab::RmAlloc,
     T: FnMut() -> u64,
-    F: FnMut(Option<&mut Ga10xGpu>, u32, u32, u32) -> Result<u32, i32>,
+    F: FnMut(Option<&mut Ga10xGpu>, u32, u32, u32) -> DetachDeviceOutcome,
     U: FnMut(u32),
 {
     let mut all_tracked = true;
@@ -9699,22 +9836,29 @@ where
             .find(|m| m.used && m.gpu == gpu && m.class == 0x80)
             .copied();
         let Some(m) = next else { break };
-        let ok = if skip_rpc {
-            false
+        let outcome = if skip_rpc {
+            DetachDeviceOutcome::Unconfirmed { timed_out: false }
         } else {
-            let r = rm_free_device(g.as_deref_mut(), m.client, m.parent, m.object);
-            if rm_free_confirmed(r) {
-                clear_gpu_retry_backoff(gpu);
-                true
-            } else {
-                if is_gsp_rpc_timeout(r) {
-                    skip_rpc = true;
-                    note_gpu_retry_backoff(gpu, now_fn(), cooldown_ns);
+            let outcome = rm_free_device(g.as_deref_mut(), m.client, m.parent, m.object);
+            match outcome {
+                DetachDeviceOutcome::Confirmed | DetachDeviceOutcome::ConfirmedFlushPending => {
+                    clear_gpu_retry_backoff(gpu);
                 }
-                false
+                DetachDeviceOutcome::Unconfirmed { timed_out } => {
+                    if timed_out {
+                        skip_rpc = true;
+                        note_gpu_retry_backoff(gpu, now_fn(), cooldown_ns);
+                    }
+                }
             }
+            outcome
         };
-        if !ok {
+        let fw_confirmed = matches!(
+            outcome,
+            DetachDeviceOutcome::Confirmed | DetachDeviceOutcome::ConfirmedFlushPending
+        );
+        let release_fw = outcome == DetachDeviceOutcome::Confirmed;
+        if !release_fw {
             on_unconfirmed(m.client);
             if !mark_client_unconfirmed_on_gpu(gpu, m.client) {
                 all_tracked = false;
@@ -9722,9 +9866,10 @@ where
         }
         drop_subtree_with(
             gpu_nice,
+            events.as_deref_mut(),
             g.as_deref_mut(),
-            ok,
-            ok,
+            release_fw,
+            fw_confirmed,
             gpu,
             m.client,
             m.object,
@@ -9734,27 +9879,65 @@ where
     all_tracked
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn detach_gpu_devices_with<T, F, U>(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    g: Option<&mut Ga10xGpu>,
+    gpu: u32,
+    cooldown_ns: u64,
+    now_fn: T,
+    mut rm_free_device: F,
+    on_unconfirmed: U,
+) -> bool
+where
+    T: FnMut() -> u64,
+    F: FnMut(Option<&mut Ga10xGpu>, u32, u32, u32) -> Result<u32, i32>,
+    U: FnMut(u32),
+{
+    detach_gpu_devices_with_outcome(
+        gpu_nice,
+        None::<&mut nv_rs_core::rmapi::event::Table>,
+        g,
+        gpu,
+        cooldown_ns,
+        now_fn,
+        |g, client, parent, object| {
+            DetachDeviceOutcome::from_rm_result(rm_free_device(g, client, parent, object))
+        },
+        on_unconfirmed,
+    )
+}
+
 /// Finalizes display instance-memory unbind after a confirmed device FREE on last-FD detach.
-/// If cleared display entries could not be FB-flushed, records `disp_fb_flush_pending` on the
-/// client's `CLASS_ROOT` mirror and returns `Err(EBUSY)` so `detach_gpu_devices_with` marks the
-/// client unconfirmed/teardown-only (retaining its backing until a later root retirement confirms
-/// the FB flush, or failing closed when no `CLASS_ROOT` mirror tracks the client) without arming
-/// a GPU-wide RPC timeout cooldown.
+/// Keeps firmware confirmation distinct from a pending display FB flush: when cleared display
+/// entries could not be FB-flushed, records `disp_fb_flush_pending` on the client's `CLASS_ROOT`
+/// mirror and returns `DetachDeviceOutcome::ConfirmedFlushPending` so `detach_gpu_devices_with_outcome`
+/// stops the freed device subtree's callbacks/mappers/notifications while marking the client
+/// unconfirmed/teardown-only (retaining backing until a later root retirement confirms the FB flush,
+/// or failing closed when no `CLASS_ROOT` mirror tracks the client) without arming a GPU-wide
+/// RPC timeout cooldown.
 fn detach_confirmed_device_disp_unbind<F>(
     gpu: u32,
     client: u32,
     rm_res: Result<u32, i32>,
     mut unbind_disp_flush_pending: F,
-) -> Result<u32, i32>
+) -> DetachDeviceOutcome
 where
     F: FnMut() -> bool,
 {
-    if rm_free_confirmed(rm_res) && unbind_disp_flush_pending() {
-        clear_gpu_retry_backoff(gpu);
-        set_client_disp_fb_flush_pending(gpu, client, true);
-        return Err(crate::ga10x_gsp::EBUSY);
+    if rm_free_confirmed(rm_res) {
+        if unbind_disp_flush_pending() {
+            set_client_disp_fb_flush_pending(gpu, client, true);
+            DetachDeviceOutcome::ConfirmedFlushPending
+        } else {
+            DetachDeviceOutcome::Confirmed
+        }
+    } else {
+        DetachDeviceOutcome::Unconfirmed {
+            timed_out: is_gsp_rpc_timeout(rm_res),
+        }
     }
-    rm_res
 }
 
 /// Tears down every GSP-RM `0x0080` device mirror on `gpu` BEFORE `Node::gpu_release_full_except`
@@ -9774,16 +9957,18 @@ pub(crate) fn detach_gpu_pre(node: &mut Node, gpu: u32) -> bool {
         return true;
     };
     let gpu_nice = &mut node.gpu_nice;
+    let events = &mut node.classes.events;
     let server = &mut node.server;
-    detach_gpu_devices_with(
+    detach_gpu_devices_with_outcome(
         gpu_nice,
+        Some(events),
         Some(&mut *g),
         gpu,
         RETRY_COOLDOWN_NS,
         crate::ga10x_gsp::now_ns,
         |g, client, parent, object| {
             let Some(g) = g else {
-                return Err(crate::ga10x_gsp::ENODEV);
+                return DetachDeviceOutcome::Unconfirmed { timed_out: false };
             };
             let r = g.rm_free(client, parent, object);
             trace(
@@ -13156,6 +13341,7 @@ mod tests {
         let mut released: Vec<(u32, u32)> = Vec::new();
         drop_subtree_with(
             &mut gpu_nice,
+            None::<&mut nv_rs_core::rmapi::event::Table>,
             None,
             true,
             true,
@@ -13262,6 +13448,7 @@ mod tests {
         let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
         drop_subtree_with(
             &mut gpu_nice,
+            None::<&mut nv_rs_core::rmapi::event::Table>,
             None,
             true,
             true,
@@ -15966,8 +16153,9 @@ mod tests {
         assert_eq!(delay, (RETRY_COOLDOWN_NS / 1_000_000) as u32);
         assert!(has_client_root_on_gpu(gpu, cl1));
 
-        // 4. After 30 s cooldown expires and GPU recovers with immediate replies, each pass still
-        // enforces at most ONE submission per GPU and schedules a 100 ms follow-up for cl2.
+        // 4. After 30 s cooldown expires and GPU recovers with immediate replies, the probe cursor
+        // rotated past the timed-out cl1 so cl2 gets probed first, while each pass still enforces
+        // at most ONE submission per GPU and schedules a 100 ms follow-up for cl1.
         now_ns += RETRY_COOLDOWN_NS;
         reply_ready = true;
         let delay = step_retained_clients_async_with(
@@ -15993,8 +16181,8 @@ mod tests {
             |g, s| cancelled.push((g, s)),
         );
         assert_eq!(delay, RETAINED_PROBE_POLL_MS);
-        assert!(!has_client_root_on_gpu(gpu, cl1));
-        assert!(has_client_root_on_gpu(gpu, cl2));
+        assert!(!has_client_root_on_gpu(gpu, cl2));
+        assert!(has_client_root_on_gpu(gpu, cl1));
 
         let delay = step_retained_clients_async_with(
             &mut gpu_nice,
@@ -16013,7 +16201,7 @@ mod tests {
             |g, s| cancelled.push((g, s)),
         );
         assert_eq!(delay, 0);
-        assert!(!has_client_root_on_gpu(gpu, cl2));
+        assert!(!has_client_root_on_gpu(gpu, cl1));
 
         // 5. Completing an older pending probe MUST NOT clear a newer GPU cooldown armed after it started.
         let cl3 = 0xc1e2_0003u32;
@@ -17599,8 +17787,9 @@ mod tests {
         // Client A must be marked unconfirmed + disp_fb_flush_pending (keeping backing retained)
         // without arming a GPU-wide RPC timeout backoff that would skip Client B.
         let mut unconfirmed = Vec::new();
-        let all_tracked = detach_gpu_devices_with(
+        let all_tracked = detach_gpu_devices_with_outcome(
             &mut gpu_nice,
+            None::<&mut nv_rs_core::rmapi::event::Table>,
             None,
             gpu,
             RETRY_COOLDOWN_NS,
@@ -17690,8 +17879,9 @@ mod tests {
             class: 0x0080,
             ..EMPTY
         }));
-        let tracked_orphan = detach_gpu_devices_with(
+        let tracked_orphan = detach_gpu_devices_with_outcome(
             &mut gpu_nice,
+            None::<&mut nv_rs_core::rmapi::event::Table>,
             None,
             gpu,
             RETRY_COOLDOWN_NS,
@@ -17917,5 +18107,562 @@ mod tests {
         assert_eq!(retried_after_c, vec![gpu]);
 
         clear_all_mirrors_for_test();
+    }
+
+    #[test]
+    fn confirmed_root_local_retire_bypasses_gpu_cooldown_and_preserves_it() {
+        use crate::ga10x_gsp::AsyncFreePoll;
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+
+        let gpu = 0x7801u32;
+        let owner_close = 0x7802u64;
+        let owner_b = 0x7803u64;
+        let retained = 0x78ffu64;
+        let cl_close = 0xc1d0_7801u32;
+        let cl_sync = 0xc1d0_7802u32;
+        let cl_async = 0xc1d0_7803u32;
+        let cl_quar = 0xc1d0_7804u32;
+        let cl_b = 0xc1d0_7805u32;
+        let now_ns = 10_000_000_000u64;
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+
+        for (owner, cl, free_confirmed, quarantined) in [
+            (owner_close, cl_close, true, false),
+            (retained, cl_sync, true, false),
+            (retained, cl_async, true, false),
+            (retained, cl_quar, true, true),
+            (owner_b, cl_b, false, false),
+        ] {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client: cl,
+                object: cl,
+                class: CLASS_ROOT,
+                free_confirmed,
+                ..EMPTY
+            }));
+            if quarantined {
+                let idx = (0..mirror_hi())
+                    .find(|&i| {
+                        let m = table()[i];
+                        m.used && m.class == CLASS_ROOT && m.gpu == gpu && m.client == cl
+                    })
+                    .unwrap();
+                mark_mirror_root_flags(idx, true, true);
+            } else if owner == retained {
+                assert!(mark_client_unconfirmed_on_gpu(gpu, cl));
+            }
+        }
+
+        // 1. Client B times out on close, arming GPU-wide transport cooldown.
+        let _ = close_raw_with(
+            &mut gpu_nice,
+            owner_b,
+            retained,
+            RETRY_COOLDOWN_NS,
+            || now_ns,
+            |_g, _cl, _defer| Err(crate::ga10x_gsp::ETIMEDOUT),
+            |_cl| {},
+        );
+        assert!(gpu_in_retry_backoff(gpu, now_ns));
+
+        // 2. Async scheduler delay sees confirmed retained roots due in RETAINED_PROBE_POLL_MS
+        //    (not delayed by B's 30 s transport cooldown).
+        assert_eq!(
+            next_retained_retry_delay_ms_with(retained, now_ns + 1_000_000, &[]),
+            RETAINED_PROBE_POLL_MS
+        );
+
+        // 3. Closing an already free_confirmed root runs local retirement despite B's cooldown,
+        //    reclaims itself without clearing B's cooldown or adding `gpu` to confirmed_gpus.
+        let mut close_called = Vec::new();
+        let (confirmed_gpus, confirmed_len) = close_raw_with(
+            &mut gpu_nice,
+            owner_close,
+            retained,
+            RETRY_COOLDOWN_NS,
+            || now_ns + 1_000_000,
+            |_g, cl, _defer| {
+                close_called.push(cl);
+                Ok(0)
+            },
+            |cl| panic!("locally retired client {cl:#x} must not report unconfirmed"),
+        );
+        assert_eq!(close_called, vec![cl_close]);
+        assert_eq!(confirmed_len, 0);
+        assert_eq!(&confirmed_gpus[..confirmed_len], &[]);
+        assert!(!has_client_root_on_gpu(gpu, cl_close));
+        assert!(
+            gpu_in_retry_backoff(gpu, now_ns + 1_000_000),
+            "local-only close must not clear B's GPU transport cooldown"
+        );
+
+        // 4. Sync retry retires `cl_sync` (leaving `cl_async` on EBUSY and skipping quarantined
+        //    `cl_quar` and unconfirmed `cl_b` under cooldown), without clearing B's cooldown.
+        let mut sync_called = Vec::new();
+        retry_retained_clients_for_gpu_raw_with(
+            &mut gpu_nice,
+            retained,
+            Some(gpu),
+            RETRY_COOLDOWN_NS,
+            || now_ns + 2_000_000,
+            |_g, cl, _defer| {
+                sync_called.push(cl);
+                if cl == cl_sync {
+                    Ok(0)
+                } else {
+                    Err(crate::ga10x_gsp::EBUSY)
+                }
+            },
+        );
+        assert_eq!(sync_called, vec![cl_sync, cl_async]);
+        assert!(!has_client_root_on_gpu(gpu, cl_sync));
+        assert!(has_client_root_on_gpu(gpu, cl_async));
+        assert!(has_client_root_on_gpu(gpu, cl_quar));
+        assert!(has_client_root_on_gpu(gpu, cl_b));
+        assert!(
+            gpu_in_retry_backoff(gpu, now_ns + 2_000_000),
+            "sync local-only retirement must not clear B's GPU transport cooldown"
+        );
+
+        // 5. Async worker respects retirement budget even for confirmed roots, then retires
+        //    `cl_async` on the next tick while B's cooldown remains active and B stays skipped.
+        let mut exhausted_budget =
+            objs::ClientRetireBudget::new(ASYNC_RETAINED_TLB_TIMEOUT_US, Some(0));
+        let mut async_called = Vec::new();
+        let delay_exhausted = step_retained_clients_async_budgeted_with(
+            &mut gpu_nice,
+            retained,
+            None,
+            RETRY_COOLDOWN_NS,
+            RETAINED_PROBE_TIMEOUT_NS,
+            &mut exhausted_budget,
+            || now_ns + 3_000_000,
+            |_g, cl, _b| {
+                async_called.push(cl);
+                Ok(None)
+            },
+            |_g, _cl, _seq, _b| AsyncFreePoll::Pending,
+            |_g, _seq| {},
+        );
+        assert!(
+            async_called.is_empty(),
+            "exhausted retirement budget must still gate confirmed roots"
+        );
+        assert_eq!(delay_exhausted, RETAINED_PROBE_POLL_MS);
+
+        let mut fresh_budget =
+            objs::ClientRetireBudget::new(ASYNC_RETAINED_TLB_TIMEOUT_US, Some(16));
+        let delay_after = step_retained_clients_async_budgeted_with(
+            &mut gpu_nice,
+            retained,
+            None,
+            RETRY_COOLDOWN_NS,
+            RETAINED_PROBE_TIMEOUT_NS,
+            &mut fresh_budget,
+            || now_ns + 4_000_000,
+            |_g, cl, _b| {
+                async_called.push(cl);
+                Ok(None)
+            },
+            |_g, _cl, _seq, _b| AsyncFreePoll::Pending,
+            |_g, _seq| {},
+        );
+        assert_eq!(async_called, vec![cl_async]);
+        assert!(!has_client_root_on_gpu(gpu, cl_async));
+        assert!(has_client_root_on_gpu(gpu, cl_quar));
+        assert!(has_client_root_on_gpu(gpu, cl_b));
+        assert!(
+            gpu_in_retry_backoff(gpu, now_ns + 4_000_000),
+            "async local-only retirement must not clear B's GPU transport cooldown"
+        );
+        // Once only unconfirmed B remains (plus quarantined cl_quar), delay reflects B's cooldown.
+        assert!(
+            delay_after > RETAINED_PROBE_POLL_MS,
+            "scheduler must wait for B's remaining cooldown once confirmed roots retire, got {delay_after} ms"
+        );
+
+        clear_all_mirrors_for_test();
+    }
+
+    #[test]
+    fn unconfirmed_firmware_free_probes_rotate_after_st_timeout() {
+        use crate::ga10x_gsp::AsyncFreePoll;
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+
+        let gpu = 0x7901u32;
+        let retained = 0x79ffu64;
+        let cl_a = 0xc1d0_7901u32;
+        let cl_b = 0xc1d0_7902u32;
+        let cl_c = 0xc1d0_7903u32;
+        for cl in [cl_a, cl_b, cl_c] {
+            assert!(add(Mirror {
+                gpu,
+                owner: retained,
+                client: cl,
+                object: cl,
+                class: CLASS_ROOT,
+                ..EMPTY
+            }));
+            assert!(mark_client_unconfirmed_on_gpu(gpu, cl));
+        }
+
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        let mut now = 10_000_000_000u64;
+        let mut probed = Vec::new();
+
+        // Async tick 1: starts at cl_a, immediate poll returns ST_TIMEOUT -> arms GPU-wide
+        // cooldown, keeps one-submission-per-GPU limit, and advances probe cursor past cl_a.
+        let delay1 = step_retained_clients_async_with(
+            &mut gpu_nice,
+            retained,
+            None,
+            RETRY_COOLDOWN_NS,
+            RETAINED_PROBE_TIMEOUT_NS,
+            || now,
+            |_g, cl| {
+                probed.push(cl);
+                Ok(Some(1))
+            },
+            |_g, cl, _seq| {
+                if cl == cl_a {
+                    AsyncFreePoll::Ready(Ok(ST_TIMEOUT))
+                } else {
+                    AsyncFreePoll::Ready(Ok(0))
+                }
+            },
+            |_g, _seq| {},
+        );
+        assert_eq!(probed, vec![cl_a]);
+        assert!(gpu_in_retry_backoff(gpu, now));
+        assert!(delay1 > RETAINED_PROBE_POLL_MS);
+
+        // Async tick 2 (after cooldown expires): resumes at cl_b (NOT cl_a!), reclaims cl_b,
+        // and still enforces the one-submission-per-GPU limit so cl_c waits for next tick.
+        now += RETRY_COOLDOWN_NS + 1;
+        probed.clear();
+        let delay2 = step_retained_clients_async_with(
+            &mut gpu_nice,
+            retained,
+            None,
+            RETRY_COOLDOWN_NS,
+            RETAINED_PROBE_TIMEOUT_NS,
+            || now,
+            |_g, cl| {
+                probed.push(cl);
+                Ok(Some(2))
+            },
+            |_g, cl, _seq| {
+                if cl == cl_a {
+                    AsyncFreePoll::Ready(Ok(ST_TIMEOUT))
+                } else {
+                    AsyncFreePoll::Ready(Ok(0))
+                }
+            },
+            |_g, _seq| {},
+        );
+        assert_eq!(probed, vec![cl_b]);
+        assert!(!has_client_root_on_gpu(gpu, cl_b));
+        assert!(has_client_root_on_gpu(gpu, cl_c));
+        assert_eq!(delay2, RETAINED_PROBE_POLL_MS);
+
+        // Async tick 3: probe for cl_c parks Pending, then times out via async ST_TIMEOUT on tick 4;
+        // after cooldown expires on tick 5, cursor wraps cleanly back to cl_a.
+        now += 100_000_000;
+        probed.clear();
+        let _ = step_retained_clients_async_with(
+            &mut gpu_nice,
+            retained,
+            None,
+            RETRY_COOLDOWN_NS,
+            RETAINED_PROBE_TIMEOUT_NS,
+            || now,
+            |_g, cl| {
+                probed.push(cl);
+                Ok(Some(3))
+            },
+            |_g, _cl, _seq| AsyncFreePoll::Pending,
+            |_g, _seq| {},
+        );
+        assert_eq!(probed, vec![cl_c]);
+        assert!(has_pending_retained_probe(gpu));
+
+        now += 100_000_000;
+        let _ = step_retained_clients_async_with(
+            &mut gpu_nice,
+            retained,
+            None,
+            RETRY_COOLDOWN_NS,
+            RETAINED_PROBE_TIMEOUT_NS,
+            || now,
+            |_g, _cl| panic!("GPU with pending probe must not submit another probe"),
+            |_g, _cl, _seq| AsyncFreePoll::Ready(Ok(ST_TIMEOUT)),
+            |_g, _seq| {},
+        );
+        assert!(gpu_in_retry_backoff(gpu, now));
+
+        now += RETRY_COOLDOWN_NS + 1;
+        probed.clear();
+        let _ = step_retained_clients_async_with(
+            &mut gpu_nice,
+            retained,
+            None,
+            RETRY_COOLDOWN_NS,
+            RETAINED_PROBE_TIMEOUT_NS,
+            || now,
+            |_g, cl| {
+                probed.push(cl);
+                Ok(Some(4))
+            },
+            |_g, _cl, _seq| AsyncFreePoll::Ready(Ok(0)),
+            |_g, _seq| {},
+        );
+        assert_eq!(probed, vec![cl_a]);
+        assert!(!has_client_root_on_gpu(gpu, cl_a));
+
+        // Sync sweep (`retry_retained_clients_for_gpu_raw_with`) also rotates after ST_TIMEOUT.
+        clear_all_mirrors_for_test();
+        for cl in [cl_a, cl_b] {
+            assert!(add(Mirror {
+                gpu,
+                owner: retained,
+                client: cl,
+                object: cl,
+                class: CLASS_ROOT,
+                ..EMPTY
+            }));
+            assert!(mark_client_unconfirmed_on_gpu(gpu, cl));
+        }
+        let mut sync_probed = Vec::new();
+        retry_retained_clients_for_gpu_raw_with(
+            &mut gpu_nice,
+            retained,
+            Some(gpu),
+            RETRY_COOLDOWN_NS,
+            || now,
+            |_g, cl, _defer| {
+                sync_probed.push(cl);
+                if cl == cl_a {
+                    Ok(ST_TIMEOUT)
+                } else {
+                    Ok(0)
+                }
+            },
+        );
+        assert_eq!(sync_probed, vec![cl_a]);
+        assert!(gpu_in_retry_backoff(gpu, now));
+
+        now += RETRY_COOLDOWN_NS + 1;
+        sync_probed.clear();
+        retry_retained_clients_for_gpu_raw_with(
+            &mut gpu_nice,
+            retained,
+            Some(gpu),
+            RETRY_COOLDOWN_NS,
+            || now,
+            |_g, cl, _defer| {
+                sync_probed.push(cl);
+                if cl == cl_a {
+                    Ok(ST_TIMEOUT)
+                } else {
+                    Ok(0)
+                }
+            },
+        );
+        assert_eq!(sync_probed, vec![cl_b, cl_a]);
+        assert!(!has_client_root_on_gpu(gpu, cl_b));
+        assert!(has_client_root_on_gpu(gpu, cl_a));
+
+        clear_all_mirrors_for_test();
+    }
+
+    #[test]
+    fn detach_confirmed_device_pending_disp_flush_stops_notifications_while_retaining_backing() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+        test_clear_fast_nonstall_state();
+        for i in 0..MAX_MEM_MAPPERS {
+            if mem_mappers()[i].used {
+                mm_clear_queue(i);
+                mem_mappers()[i] = EMPTY_MEM_MAPPER;
+            }
+        }
+
+        let gpu = 0x7a01u32;
+        let owner_a = 0x7a02u64;
+        let owner_b = 0x7a03u64;
+        let cl_a = 0xc1d0_7a01u32;
+        let cl_b = 0xc1d0_7a02u32;
+        let dev_a = 0x0080_7a01u32;
+        let sub_a = 0x2080_7a01u32;
+        let ev_a = 0x0079_7a01u32;
+        let dev_b = 0x0080_7a02u32;
+        let sub_b = 0x2080_7a02u32;
+        let ev_b = 0x0079_7a02u32;
+        let gr0_notifier = 12u32;
+        let now_ns = 10_000_000_000u64;
+
+        let mut node = Box::new(Node::new());
+        for (idx, (owner, cl, dev, sub, ev_handle, action)) in [
+            (owner_a, cl_a, dev_a, sub_a, ev_a, 2u32),
+            (owner_b, cl_b, dev_b, sub_b, ev_b, 0u32),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client: cl,
+                object: cl,
+                class: CLASS_ROOT,
+                ..EMPTY
+            }));
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client: cl,
+                parent: cl,
+                object: dev,
+                class: 0x0080,
+                ..EMPTY
+            }));
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client: cl,
+                parent: dev,
+                object: sub,
+                class: 0x2080,
+                ..EMPTY
+            }));
+            *node.classes.events.events.ensure_slot().unwrap() =
+                Some(nv_rs_core::rmapi::event::Event {
+                    client: cl,
+                    handle: ev_handle,
+                    class: nv_rs_core::rmapi::event::CLASS_OS_EVENT,
+                    source: sub,
+                    notify_index: gr0_notifier | nv_rs_core::rmapi::event::FLAG_NONSTALL_INTR,
+                    record: (idx as u64) + 1,
+                    callback_fn: 0,
+                    callback_arg: 0,
+                    nonstall: true,
+                    gpu_id: gpu,
+                });
+            set_nonstall_action(cl, gpu, sub, gr0_notifier, action);
+            mem_mappers()[idx] = MemMapper {
+                used: true,
+                gpu,
+                owner,
+                client: cl,
+                parent: sub,
+                object: 0xfe00 + idx as u32,
+                h_device: dev,
+                h_semsurf: 0xda01,
+                semsurf_instance: 1,
+                notification: MemMapperNotification {
+                    handle: 0x3e01,
+                    instance: 2,
+                    offset: 0,
+                },
+                notification_pending: false,
+                queue: MemMapperQueue::with_max_size(4),
+            };
+            unsafe {
+                (*core::ptr::addr_of_mut!(DEFERRED_KCBS))[idx] = DeferredKernelCb {
+                    used: true,
+                    gpu,
+                    cb: crate::ga10x_events::PendingKernelCb {
+                        client: cl,
+                        class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+                        h_event: ev_handle,
+                        data: 0,
+                        status: 0,
+                        callback_fn: 0x1000,
+                        callback_arg: 0,
+                        ev_data: [0, 0],
+                        ev_data_words: 0,
+                    },
+                };
+            }
+        }
+        let gen_before = node.classes.events.generation;
+
+        // Device A confirms firmware FREE but display FB flush times out (ConfirmedFlushPending).
+        // Device B is refused by firmware (Unconfirmed).
+        let mut unconfirmed = Vec::new();
+        let all_tracked = detach_gpu_devices_with_outcome(
+            &mut node.gpu_nice,
+            Some(&mut node.classes.events),
+            None,
+            gpu,
+            RETRY_COOLDOWN_NS,
+            || now_ns,
+            |_g, cl, _parent, _obj| {
+                if cl == cl_a {
+                    detach_confirmed_device_disp_unbind(gpu, cl, Ok(0), || true)
+                } else {
+                    detach_confirmed_device_disp_unbind(gpu, cl, Ok(ST_INVALID_STATE), || false)
+                }
+            },
+            |cl| unconfirmed.push(cl),
+        );
+        assert!(all_tracked);
+        assert_eq!(unconfirmed, vec![cl_a, cl_b]);
+        assert!(!gpu_in_retry_backoff(gpu, now_ns));
+
+        // Client A (firmware FREE confirmed, display flush pending):
+        // - Backing stays pinned (`unconfirmed` + `disp_fb_flush_pending` latched on CLASS_ROOT).
+        // - Subtree notifications, nonstall actions, deferred callbacks, and mappers are STOPPED.
+        assert!(is_client_unconfirmed_on_gpu(gpu, cl_a));
+        assert!(is_client_disp_fb_flush_pending(gpu, cl_a));
+        assert!(
+            node.classes.events.event(cl_a, ev_a).is_none(),
+            "confirmed device FREE with pending flush must remove host event registrations"
+        );
+        assert!(
+            node.classes.events.generation > gen_before,
+            "removing confirmed device events must bump event generation for fast-nonstall sync"
+        );
+        assert!(!test_has_nonstall_action(cl_a, sub_a, gr0_notifier));
+        assert!(
+            !mem_mappers()[0].used,
+            "confirmed device FREE with pending flush must drop subtree MemoryMapper"
+        );
+        let kcb_a_alive = unsafe { (*core::ptr::addr_of!(DEFERRED_KCBS))[0].used };
+        assert!(
+            !kcb_a_alive,
+            "confirmed device FREE with pending flush must cancel subtree deferred callbacks"
+        );
+
+        // Client B (firmware FREE NOT confirmed):
+        // - Backing, host event registration, disabled nonstall action, deferred callback, and
+        //   MemoryMapper ALL remain intact.
+        assert!(is_client_unconfirmed_on_gpu(gpu, cl_b));
+        assert!(!is_client_disp_fb_flush_pending(gpu, cl_b));
+        let rem_b = node
+            .classes
+            .events
+            .event(cl_b, ev_b)
+            .expect("unconfirmed device FREE must retain host event registration");
+        assert!(active_nonstall_slot_mask(&rem_b).is_none());
+        assert_eq!(nonstall_action(gpu, cl_b, sub_b, gr0_notifier), 0);
+        assert!(
+            mem_mappers()[1].used,
+            "unconfirmed device FREE must retain subtree MemoryMapper"
+        );
+        let kcb_b_alive = unsafe { (*core::ptr::addr_of!(DEFERRED_KCBS))[1].used };
+        assert!(
+            kcb_b_alive,
+            "unconfirmed device FREE must retain subtree deferred callbacks"
+        );
+
+        mm_clear_queue(1);
+        mem_mappers()[1] = EMPTY_MEM_MAPPER;
+        clear_all_mirrors_for_test();
+        test_clear_fast_nonstall_state();
     }
 }
