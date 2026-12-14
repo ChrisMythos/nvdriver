@@ -6739,7 +6739,7 @@ fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
     );
     let confirmed = rm_free_confirmed(r);
     if confirmed {
-        let _ = disp_instmem_unbind_all(g, root, object);
+        let _ = disp_instmem_unbind_object(g, root, object, m.is_device());
         let _ = purge_and_unbind_modeset(Some(g), root, object);
     }
     // kernel-side state (and memory) goes only once GSP-RM freed the object (or confirmed
@@ -8109,6 +8109,20 @@ fn disp_instmem_unbind_device(g: &mut Ga10xGpu, client: u32, device: u32) -> boo
     disp_instmem_unbind_matching(g, client, Some(device), DispUnbindFlush::Unbounded)
 }
 
+/// Unbinds display instance-memory hash entries for a freed mirrored object:
+/// device frees (`0x0080`) clear device-keyed bindings via `disp_instmem_unbind_device`,
+/// while non-device frees (such as `0x0002` context DMAs) clear only entries matching
+/// `ctxdma == object` via `disp_instmem_unbind_all` without disturbing unrelated `device == 0`
+/// bindings.
+#[inline]
+fn disp_instmem_unbind_object(g: &mut Ga10xGpu, client: u32, object: u32, is_device: bool) -> bool {
+    if is_device {
+        disp_instmem_unbind_device(g, client, object)
+    } else {
+        disp_instmem_unbind_all(g, client, object)
+    }
+}
+
 /// Unbinds all hash entries for `client` on client teardown.
 #[inline(never)]
 fn disp_instmem_unbind_client(g: &mut Ga10xGpu, client: u32) {
@@ -8330,7 +8344,7 @@ fn pre_free_mirrored_object(
                 return Some(status(r));
             }
             drop_mem_mapper(client, object);
-            let _ = disp_instmem_unbind_all(g, client, object);
+            let _ = disp_instmem_unbind_object(g, client, object, m.is_device());
             let _ = purge_and_unbind_modeset(Some(g), client, object);
             // `drop_subtree` also cancels pending kernel callbacks and drops any `0x00fe`
             // MemoryMapper for `object` and every child in its confirmed freed subtree without
