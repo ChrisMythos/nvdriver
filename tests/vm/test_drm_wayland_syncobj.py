@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -36,8 +37,8 @@ def extract_function(source: str, signature_prefix: str) -> str:
         pos = close_paren + 1
 
 
-def cc_cmd() -> str:
-    return os.environ.get("CC", "cc")
+def cc_cmd() -> list[str]:
+    return shlex.split(os.environ.get("CC", "cc")) or ["cc"]
 
 
 class TestDrmSemsurfRefcount(unittest.TestCase):
@@ -396,7 +397,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "drm_semsurf_wait_cb_fifo_test"
             subprocess.run(
-                [cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 input="\n".join([harness, funcs, cases]),
                 text=True,
                 check=True,
@@ -933,11 +934,12 @@ int main(void) {
     assert(foreign.refs == 0 && list_empty(&nv_rs_pending_waits));
     assert(gem.base.refs == 1 && g_mod_refs == 0 && g_live_allocs == 0 && g_signal_calls == 1);
 
-    /* 3. Concurrent close race during dma_fence_add_callback in SEMSURF_FENCE_WAIT. */
+    /* 3. Concurrent close race during dma_fence_add_callback in SEMSURF_FENCE_WAIT:
+     *    callback removed before firing -> returns -ENODEV and balances all refs. */
     init_semsurf_ctx(&gem, &ss);
     init_foreign_fence(&foreign, false);
     g_add_cb_mode = 2;
-    assert(nv_rs_ioctl_semsurf_fence_wait(&dev, &wp, &fp) == 0);
+    assert(nv_rs_ioctl_semsurf_fence_wait(&dev, &wp, &fp) == -ENODEV);
     g_add_cb_mode = 0;
     dma_fence_put(&foreign);
     assert(foreign.refs == 0 && list_empty(&foreign.cb_list) && list_empty(&nv_rs_pending_waits));
@@ -1188,7 +1190,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "drm_refleak_test"
             subprocess.run(
-                [cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 input="\n".join([harness, funcs, cases]),
                 text=True,
                 check=True,
@@ -1951,7 +1953,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "drm_concurrent_races_test"
             subprocess.run(
-                [cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", str(exe)],
                 input="\n".join([harness, funcs, cases]),
                 text=True,
                 check=True,

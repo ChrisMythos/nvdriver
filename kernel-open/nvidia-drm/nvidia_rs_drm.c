@@ -2638,6 +2638,7 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 
 		if (closing) {
 			if (!fired && dma_fence_remove_callback(in_fence, &wcb->cb)) {
+				ret = -ENODEV;
 				nv_rs_semsurf_put_wcb(wcb); /* Drop callback ownership ref. */
 			} else {
 				wait_for_completion(&wcb->handoff_done);
