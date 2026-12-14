@@ -3842,6 +3842,7 @@ int main(void) {
                 extract_function(source, "static void kms_release_lut_vidmem_entry("),
                 extract_function(source, "static bool kms_park_vram_slot("),
                 extract_function(source, "static void kms_retire_retained_luts("),
+                extract_function(source, "static bool kms_head_needs_quiesce("),
                 extract_function(source, "static int kms_open_device("),
                 extract_function(source, "static void kms_close_device("),
             ]
@@ -4106,8 +4107,12 @@ static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) { (void)d; 
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c) { (void)d; (void)a; (void)b; (void)c; }
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 id) { (void)d; (void)id; return true; }
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 id, bool on) { (void)d; (void)id; (void)on; return 0; }
-static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs) { return hs->hw_dsc_enabled; }
-static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; return true; }
+static int close_detach_calls = 0;
+static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {
+    (void)d; (void)h;
+    close_detach_calls++;
+    return true;
+}
 static struct nv_rs_kms_retained_vrr_cleanup nv_rs_retained_vrr_cleanups[NV_RS_KMS_MAX_RETAINED_VRR];
 static u32 virtual_heads = 2;
 static bool allow_kzalloc = false;
@@ -4434,7 +4439,9 @@ int main(void) {
     dev_po->heads[0].hw_detach_pending = true;
     dev_po->heads[0].hw_detach_power_off_pending = true;
     mock_nvdisp_free_status = 0U;
+    int detaches_before = close_detach_calls;
     kms_close_device(dev_po);
+    assert(close_detach_calls == detaches_before + 1);
     assert(nv_rs_retained_vrr_cleanups[0].active &&
            nv_rs_retained_vrr_cleanups[0].entry.dpy_id == 0x500U &&
            !nv_rs_retained_vrr_cleanups[0].entry.vrr_pending &&
@@ -4452,7 +4459,9 @@ int main(void) {
     dev_nopo->heads[0].hw_dpy_id = 0x600U;
     dev_nopo->heads[0].hw_detach_pending = true;
     dev_nopo->heads[0].hw_detach_power_off_pending = false;
+    detaches_before = close_detach_calls;
     kms_close_device(dev_nopo);
+    assert(close_detach_calls == detaches_before + 1);
     assert(!nv_rs_retained_vrr_cleanups[0].active);
 
     mock_close_wait_idle_ok = true;
