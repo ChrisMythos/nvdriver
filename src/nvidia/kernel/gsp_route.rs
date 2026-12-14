@@ -266,6 +266,8 @@ fn status(r: Result<u32, i32>) -> u32 {
 #[derive(Clone, Copy)]
 struct Mirror {
     used: bool,
+    /// True when this `0x9096` ZBC object executed a mutating ZBC control (`0x9096_0101..0105`).
+    zbc_mutated: bool,
     gpu: u32,
     owner: u64,
     client: u32,
@@ -299,6 +301,7 @@ impl Mirror {
 
 const EMPTY: Mirror = Mirror {
     used: false,
+    zbc_mutated: false,
     gpu: 0,
     owner: 0,
     client: 0,
@@ -529,18 +532,109 @@ const MAX_MIRRORS: usize = 16384;
 /// Per-owner quota for non-kernel files so one unprivileged client cannot exhaust the
 /// entire global mirror table and starve other clients on GSP-RM.
 const MAX_MIRRORS_PER_OWNER: usize = MAX_MIRRORS / 2;
+const MAX_ROOTS: usize = 512;
 // hash chains store `slot_index + 1` in a u16
 const _: () = assert!(MAX_MIRRORS < u16::MAX as usize);
+
+#[derive(Clone, Copy)]
+struct RootSlot {
+    used: bool,
+    /// Number of live `0x9096` objects under `(gpu, client)` that executed a ZBC table write.
+    zbc_mutated_count: u16,
+    /// Backing slot index inside `MIRRORS`.
+    mirror_idx: u16,
+    gpu: u32,
+    client: u32,
+    owner: u64,
+}
+
+const EMPTY_ROOT: RootSlot = RootSlot {
+    used: false,
+    zbc_mutated_count: 0,
+    mirror_idx: 0,
+    gpu: 0,
+    client: 0,
+    owner: 0,
+};
+
 static mut MIRRORS: [Mirror; MAX_MIRRORS] = [EMPTY; MAX_MIRRORS];
 /// Hash buckets for non-root mirrors (`0` = empty, else `slot_index + 1`).
 static mut MIRROR_BUCKETS: [u16; MIRROR_BUCKETS_LEN] = [0; MIRROR_BUCKETS_LEN];
 static mut MIRROR_HI: usize = 0;
+/// Compact table of live `CLASS_ROOT` mirrors so root lookups and `free_memory_users` run in
+/// O(live clients) rather than scanning `0..MIRROR_HI` (up to 16,384 slots).
+static mut ROOTS: [RootSlot; MAX_ROOTS] = [EMPTY_ROOT; MAX_ROOTS];
+static mut ROOTS_HI: usize = 0;
 
 static GPU_NICE_FULL_NOTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 fn table() -> &'static mut [Mirror; MAX_MIRRORS] {
     unsafe { &mut *core::ptr::addr_of_mut!(MIRRORS) }
+}
+
+fn roots_table() -> &'static mut [RootSlot; MAX_ROOTS] {
+    unsafe { &mut *core::ptr::addr_of_mut!(ROOTS) }
+}
+
+#[inline]
+fn roots_hi() -> usize {
+    unsafe { core::ptr::read(core::ptr::addr_of!(ROOTS_HI)) }
+}
+
+#[inline]
+fn set_roots_hi(hi: usize) {
+    unsafe { core::ptr::write(core::ptr::addr_of_mut!(ROOTS_HI), hi) };
+}
+
+fn active_roots() -> &'static [RootSlot] {
+    let roots = unsafe { &*core::ptr::addr_of!(ROOTS) };
+    &roots[..roots_hi()]
+}
+
+fn find_root_slot(gpu: u32, client: u32) -> Option<usize> {
+    active_roots()
+        .iter()
+        .position(|r| r.used && r.gpu == gpu && r.client == client)
+}
+
+fn root_inc_zbc_mutated(gpu: u32, client: u32) -> bool {
+    let Some(i) = find_root_slot(gpu, client) else {
+        return false;
+    };
+    let r = &mut roots_table()[i];
+    let Some(next) = r.zbc_mutated_count.checked_add(1) else {
+        return false;
+    };
+    r.zbc_mutated_count = next;
+    true
+}
+
+fn root_dec_zbc_mutated(gpu: u32, client: u32) {
+    if let Some(i) = find_root_slot(gpu, client) {
+        let r = &mut roots_table()[i];
+        r.zbc_mutated_count = r.zbc_mutated_count.saturating_sub(1);
+    }
+}
+
+fn root_has_zbc_mutated(gpu: u32, client: u32) -> bool {
+    find_root_slot(gpu, client).is_some_and(|i| roots_table()[i].zbc_mutated_count != 0)
+}
+
+fn remove_root_slot(mirror_idx: usize) {
+    let roots = roots_table();
+    let hi = roots_hi();
+    for slot in &mut roots[..hi] {
+        if slot.used && slot.mirror_idx as usize == mirror_idx {
+            *slot = EMPTY_ROOT;
+            break;
+        }
+    }
+    let mut new_hi = hi;
+    while new_hi > 0 && !roots[new_hi - 1].used {
+        new_hi -= 1;
+    }
+    set_roots_hi(new_hi);
 }
 
 fn mirror_buckets() -> &'static mut [u16; MIRROR_BUCKETS_LEN] {
@@ -587,8 +681,11 @@ fn clear_mirror_slot(idx: usize) {
                 cur = nxt;
             }
         }
+    } else {
+        remove_root_slot(idx);
     }
     t[idx].used = false;
+    t[idx].zbc_mutated = false;
     t[idx].next = 0;
     let mut hi = mirror_hi();
     while hi > 0 && !t[hi - 1].used {
@@ -672,6 +769,7 @@ const MAX_MEM_MAPPERS: usize = 128;
 const MAX_MM_PENDING: usize = 4096;
 const MAX_MM_OPS_PER_DRAIN: usize = 64;
 static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_MEM_MAPPERS];
+static mut MEM_MAPPERS_HI: usize = 0;
 static mut MM_POOL: [MemMapperNode; MAX_MM_PENDING] = [MemMapperNode::EMPTY; MAX_MM_PENDING];
 
 static mut MM_PENDING_COUNT: u32 = 0;
@@ -679,6 +777,30 @@ static mut MM_PUMP_CURSOR: usize = 0;
 
 fn mem_mappers() -> &'static mut [MemMapper; MAX_MEM_MAPPERS] {
     unsafe { &mut *core::ptr::addr_of_mut!(MEM_MAPPERS) }
+}
+
+#[inline]
+fn mem_mappers_hi() -> usize {
+    unsafe { core::ptr::read(core::ptr::addr_of!(MEM_MAPPERS_HI)) }
+}
+
+#[inline]
+fn mem_mapper_set(idx: usize, mm: MemMapper) {
+    mem_mappers()[idx] = mm;
+    if mm.used && idx + 1 > mem_mappers_hi() {
+        unsafe { core::ptr::write(core::ptr::addr_of_mut!(MEM_MAPPERS_HI), idx + 1) };
+    }
+}
+
+#[inline]
+fn mem_mapper_clear(idx: usize) {
+    let tbl = mem_mappers();
+    tbl[idx] = EMPTY_MEM_MAPPER;
+    let mut hi = mem_mappers_hi();
+    while hi > 0 && !tbl[hi - 1].used {
+        hi -= 1;
+    }
+    unsafe { core::ptr::write(core::ptr::addr_of_mut!(MEM_MAPPERS_HI), hi) };
 }
 
 fn mm_pool() -> &'static mut [MemMapperNode; MAX_MM_PENDING] {
@@ -693,7 +815,7 @@ fn mm_pending_count() -> &'static mut u32 {
 /// Kernel (modeset) mappers are not counted. The key is the uid, not the file: one user who
 /// opens many files still gets one share.
 fn mm_uid_used(uid: u32, nodes: bool) -> usize {
-    mem_mappers()
+    mem_mappers()[..mem_mappers_hi()]
         .iter()
         .filter(|m| m.used && m.uid == uid && m.owner != KERNEL_MODESET_OWNER)
         .map(|m| if nodes { m.queue.q_len as usize } else { 1 })
@@ -723,7 +845,11 @@ fn mm_clear_queue(idx: usize) {
 }
 
 fn drop_mem_mapper(client: u32, object: u32) {
-    for i in 0..MAX_MEM_MAPPERS {
+    let hi = mem_mappers_hi();
+    if hi == 0 {
+        return;
+    }
+    for i in 0..hi {
         let mm = mem_mappers()[i];
         if mm.used
             && mm.client == client
@@ -733,7 +859,7 @@ fn drop_mem_mapper(client: u32, object: u32) {
                 || mm.notification.handle == object)
         {
             mm_clear_queue(i);
-            mem_mappers()[i] = EMPTY_MEM_MAPPER;
+            mem_mapper_clear(i);
         }
     }
 }
@@ -742,13 +868,17 @@ fn drop_mem_mapper(client: u32, object: u32) {
 const CLOSE_FREE_TRIES: usize = 3;
 
 fn drop_mem_mapper_client(client: u32, owner: u64) {
-    for i in 0..MAX_MEM_MAPPERS {
+    let hi = mem_mappers_hi();
+    if hi == 0 {
+        return;
+    }
+    for i in 0..hi {
         let mm = mem_mappers()[i];
         // Same per-file naming as the root mirror: this tears down the DMA mappings the firmware may
         // still be writing through, so only the owner of the mapper may release it.
         if mm.used && mm.client == client && mm.owner == owner {
             mm_clear_queue(i);
-            mem_mappers()[i] = EMPTY_MEM_MAPPER;
+            mem_mapper_clear(i);
         }
     }
 }
@@ -846,11 +976,9 @@ fn find(client: u32, object: u32) -> Option<Mirror> {
 }
 
 fn find_root(gpu: u32, client: u32) -> Option<Mirror> {
-    let hi = mirror_hi();
-    table()[..hi]
-        .iter()
-        .find(|m| m.used && m.class == CLASS_ROOT && m.gpu == gpu && m.client == client)
-        .copied()
+    let i = find_root_slot(gpu, client)?;
+    let r = active_roots()[i];
+    Some(table()[r.mirror_idx as usize])
 }
 
 fn has_mirror_capacity_for_owner(owner: u64) -> bool {
@@ -874,6 +1002,14 @@ fn add(m: Mirror) -> bool {
     if !has_mirror_capacity_for_owner(m.owner) {
         return false;
     }
+    let root_slot = if m.class == CLASS_ROOT {
+        let Some(ri) = roots_table().iter().position(|r| !r.used) else {
+            return false;
+        };
+        Some(ri)
+    } else {
+        None
+    };
     let t = table();
     let Some(idx) = t.iter().position(|e| !e.used) else {
         return false;
@@ -885,6 +1021,19 @@ fn add(m: Mirror) -> bool {
         buckets[b] = (idx + 1) as u16;
         prev
     } else {
+        if let Some(ri) = root_slot {
+            roots_table()[ri] = RootSlot {
+                used: true,
+                zbc_mutated_count: 0,
+                mirror_idx: idx as u16,
+                gpu: m.gpu,
+                client: m.client,
+                owner: m.owner,
+            };
+            if ri + 1 > roots_hi() {
+                set_roots_hi(ri + 1);
+            }
+        }
         0
     };
     t[idx] = Mirror {
@@ -933,7 +1082,7 @@ fn drop_mirror_slot(
             if g.compute_mode_res_client == client {
                 g.compute_mode_res_client = 0;
             }
-        } else if e.class == 0x9096 && g.zbc_mutated {
+        } else if e.class == 0x9096 && (e.zbc_mutated || g.zbc_mutated) {
             g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
         }
         // An event GSP-RM posted before its free must not wake a later event of the client with the same handle
@@ -944,6 +1093,9 @@ fn drop_mirror_slot(
         } else {
             objs::mark_vas_retained(g, client, e.object);
         }
+    }
+    if e.class == 0x9096 && e.zbc_mutated {
+        root_dec_zbc_mutated(e.gpu, client);
     }
 }
 
@@ -1027,12 +1179,15 @@ fn drop_client(gpu: u32, client: u32) {
 /// is not aliased; pass `None` only when no `Node` borrow is active.
 pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::GpuNiceTable>) {
     purge_deferred_kcbs_gpu(gpu);
+    kcb_track_remove_all_gpu(gpu);
+    disp_bind_track_remove_gpu(gpu);
     purge_route_caches_gpu(gpu);
-    for i in 0..MAX_MEM_MAPPERS {
+    let mm_hi = mem_mappers_hi();
+    for i in 0..mm_hi {
         let mm = mem_mappers()[i];
         if mm.used && mm.gpu == gpu {
             mm_clear_queue(i);
-            mem_mappers()[i] = EMPTY_MEM_MAPPER;
+            mem_mapper_clear(i);
         }
     }
     let hi = mirror_hi();
@@ -1079,6 +1234,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
     }
     let root = Mirror {
         used: true,
+        zbc_mutated: false,
         gpu: g.gpu_id,
         owner,
         client,
@@ -1460,15 +1616,20 @@ pub(crate) fn pre(
     if escape == 0x29 && top.len() >= 16 {
         // NVOS00: hRoot, hObjectParent, hObjectOld, status
         let (client, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
-        if let Some(st) = pre_free(node, owner, client, parent, object) {
-            wr(top, 12, st);
-            return Some(0);
+        let in_mirror = object != client && find(client, object).is_some();
+        if object != client && !in_mirror {
+            if let Some(st) = pre_free(node, owner, client, parent, object) {
+                wr(top, 12, st);
+                return Some(0);
+            }
         }
         // only an RM_FREE the native path accepts (size, node)
-        if matches!(
-            nv_rs_core::rmapi::escape::route(escape, top.len(), control_node, 0),
-            nv_rs_core::rmapi::escape::Route::Accept { .. }
-        ) {
+        if (object == client || in_mirror)
+            && matches!(
+                nv_rs_core::rmapi::escape::route(escape, top.len(), control_node, 0),
+                nv_rs_core::rmapi::escape::Route::Accept { .. }
+            )
+        {
             free_channel_groups_first(
                 node,
                 engine,
@@ -1575,7 +1736,8 @@ pub(crate) fn pre(
             return Some(0);
         }
     }
-    let m = find(client, object)?;
+    let m_slot = find_slot(client, object)?;
+    let m = table()[m_slot];
     // the caller must own the client (nvdriver's server answers otherwise)
     if find_root(m.gpu, client).is_none_or(|r| r.owner != owner) {
         trace(
@@ -1598,24 +1760,22 @@ pub(crate) fn pre(
         }
         // `kperfCudaLimitCtrlCmdSetControl` (`kern_cuda_limit.c:116-136`): refcounts
         // `nCudaLimitRefCnt` on `Device` and skips the GSP-RM RPC unless `0 <-> 1`.
-        if let Some(slot) = find_slot(client, object) {
-            if !table()[slot].cuda_limit_desynced {
-                let prev = table()[slot].cuda_limit_refcnt;
-                let next = if params[0] != 0 {
-                    prev.saturating_add(1)
-                } else if prev > 0 {
-                    prev - 1
-                } else {
-                    wr(top, 28, nv_rs_core::rmapi::status::INVALID_REQUEST.0);
-                    return Some(0);
-                };
-                table()[slot].cuda_limit_refcnt = next;
-                if (prev != 0) == (next != 0) {
-                    wr(top, 28, 0);
-                    return Some(0);
-                }
-                cuda_limit_rollback = Some((slot, prev));
+        if !table()[m_slot].cuda_limit_desynced {
+            let prev = table()[m_slot].cuda_limit_refcnt;
+            let next = if params[0] != 0 {
+                prev.saturating_add(1)
+            } else if prev > 0 {
+                prev - 1
+            } else {
+                wr(top, 28, nv_rs_core::rmapi::status::INVALID_REQUEST.0);
+                return Some(0);
+            };
+            table()[m_slot].cuda_limit_refcnt = next;
+            if (prev != 0) == (next != 0) {
+                wr(top, 28, 0);
+                return Some(0);
             }
+            cuda_limit_rollback = Some((m_slot, prev));
         }
     }
     // Consume any host-tracked NVENC overflow lock (`0x2080_8164`, kind 0) before forwarding
@@ -2505,7 +2665,12 @@ pub(crate) fn pre(
         )
     {
         g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
-        g.zbc_mutated = true;
+        if !table()[m_slot].zbc_mutated {
+            table()[m_slot].zbc_mutated = true;
+            if !root_inc_zbc_mutated(m.gpu, client) {
+                g.zbc_mutated = true;
+            }
+        }
     }
     let cache_key_before = g.rm_ctrl_cache.pre_key(m.class, cmd, params);
     let r = g.rm_control_with_copyback_staged(client, object, cmd, params);
@@ -2565,6 +2730,11 @@ pub(crate) fn pre(
     };
     if cmd == 0x2080_0130 && m.class == 0x2080 {
         sync_compute_mode_rules(g, params);
+    } else if matches!(cmd, 0x2080_0174 | 0x2080_0176 | 0x2080_0183) && m.class == 0x2080 {
+        // NV2080_CTRL_CMD_GPU_{SET_PARTITIONS, CONFIGURE_PARTITION, SET_PARTITIONING_MODE}.
+        g.rm_ctrl_cache.note_mig_active();
+    } else if cmd == 0x2080_e0af && m.class == 0x2080 {
+        g.rm_ctrl_cache.invalidate_large(0x2080_a026);
     }
     // the hwmon parsers read 580.178.04 reply layouts (0x2080a613 grew from 16916 to 79936 bytes in 615): in 615
     // mode the replies go to the caller untouched and nothing is mirrored into hwmon
@@ -2976,12 +3146,24 @@ fn dev_get_caps_v1_gsp(
         return Some(0);
     }
     let v2 = scratch(v2_len);
-    if !g.rm_ctrl_cache.try_get(0x0080, v2_cmd, v2) {
-        let r = require_copyback(g.rm_control_with_copyback(client, object, v2_cmd, v2));
+    let hit = g.rm_ctrl_cache.try_get(0x0080, v2_cmd, v2)
+        || (cmd == 0x0080_1102 && g.rm_ctrl_cache.try_get(0x2080, 0x2080_1227, v2));
+    if !hit {
+        let pre_dev = g.rm_ctrl_cache.pre_key(0x0080, v2_cmd, v2);
+        let mut r = require_copyback(g.rm_control_with_copyback(client, object, v2_cmd, v2));
+        let mut used_sub = false;
+        let mut pre_sub = None;
+        if cmd == 0x0080_1102 && r == Ok(ST_NOT_SUPPORTED) {
+            fw::zero(v2);
+            pre_sub = g.rm_ctrl_cache.pre_key(0x2080, 0x2080_1227, v2);
+            let (ic, is) = (g.mem.info.client, g.mem.info.subdevice);
+            r = require_copyback(g.rm_control_with_copyback(ic, is, 0x2080_1227, v2));
+            used_sub = true;
+        }
         trace(
             b"control GET_CAPS v1->v2 (v1, v2, req_len, status)\0",
             cmd,
-            v2_cmd,
+            if used_sub { 0x2080_1227 } else { v2_cmd },
             req_len as u32,
             err(r),
         );
@@ -2992,7 +3174,11 @@ fn dev_get_caps_v1_gsp(
         if cmd == 0x0080_1301 {
             patch_fb_caps_gsp(v2);
         }
-        g.rm_ctrl_cache.store(0x0080, v2_cmd, None, v2);
+        if used_sub {
+            g.rm_ctrl_cache.store(0x2080, 0x2080_1227, pre_sub, v2);
+        } else {
+            g.rm_ctrl_cache.store(0x0080, v2_cmd, pre_dev, v2);
+        }
     }
     fw::zero(&mut nested[..req_len]);
     let copy_n = req_len.min(tbl_len);
@@ -3637,6 +3823,7 @@ fn post_dup_object(
     }
     let m = Mirror {
         used: true,
+        zbc_mutated: src_m.zbc_mutated,
         gpu: src_m.gpu,
         owner,
         client: dst_client,
@@ -3652,6 +3839,12 @@ fn post_dup_object(
     if let Err(st) = record(g, m) {
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(st);
+    }
+    if src_m.class == 0x9096 {
+        // Duped `0x9096` handles share the underlying RM ZBC refcount (even if duped before
+        // mutation); conservatively latch GPU-wide `zbc_mutated` so freeing either handle
+        // invalidates `0x9096_0107`.
+        g.zbc_mutated = true;
     }
     if src_m.class == 0x90f1
         && objs::vas_dup(g, src_client, src_handle, dst_client, dst_parent, dst_handle).is_err()
@@ -4140,27 +4333,27 @@ fn sync_dev_dir(node: &mut Node, client: u32, binding: Ga10xMapSpaceBinding) {
 /// `Some(status)`: the free is answered here with it.
 #[inline(never)]
 fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) -> Option<u32> {
+    if object == client || find(client, object).is_some() {
+        return None;
+    }
     // Only handle host-only modeset ContextDma objects here (objects that have no
     // GSP mirror and no `node.classes` entry). For mirrored or `node.classes` objects
     // (including backing memory and devices), defer modeset cleanup and display instmem
     // unbinding to `post` so a rejected free leaves live bindings intact.
-    let caller_owns_client = node.server.client_owner(client) == Some(owner)
-        || find_root_by_client(client).is_some_and(|r| r.owner == owner);
-    if object != client
-        && caller_owns_client
-        && find(client, object).is_none()
-        && node.classes.find(client, object).is_none()
-        && remove_host_only_modeset_ctx(client, object)
-    {
-        if let Some(root) = find_root_by_client(client) {
-            if let Some(g) = ga10x::get(root.gpu) {
-                disp_instmem_unbind_all(g, client, object);
+    if modeset_may_have_client(client) {
+        let caller_owns_client = node.server.client_owner(client) == Some(owner)
+            || find_root_by_client(client).is_some_and(|r| r.owner == owner);
+        if caller_owns_client
+            && node.classes.find(client, object).is_none()
+            && remove_host_only_modeset_ctx(client, object)
+        {
+            if let Some(root) = find_root_by_client(client) {
+                if let Some(g) = ga10x::get(root.gpu) {
+                    disp_instmem_unbind_all(g, client, object);
+                }
             }
+            return Some(0);
         }
-        return Some(0);
-    }
-    if object == client || find(client, object).is_some() {
-        return None;
     }
     if let Some(st) = free_memory_users(&mut node.gpu_nice, client, owner, object) {
         return Some(st);
@@ -4553,24 +4746,27 @@ fn post_alloc_mem_mapper(
     ) {
         return Some(ST_NO_MEMORY);
     }
-    let Some(slot) = mem_mappers().iter_mut().find(|m| !m.used) else {
+    let Some(idx) = mem_mappers().iter().position(|m| !m.used) else {
         return Some(ST_NO_MEMORY);
     };
-    *slot = MemMapper {
-        used: true,
-        gpu: par.gpu,
-        owner,
-        uid,
-        client,
-        parent,
-        object,
-        h_device,
-        h_semsurf,
-        semsurf_instance,
-        notification,
-        notification_pending: false,
-        queue: MemMapperQueue::with_max_size(max_queue_size),
-    };
+    mem_mapper_set(
+        idx,
+        MemMapper {
+            used: true,
+            gpu: par.gpu,
+            owner,
+            uid,
+            client,
+            parent,
+            object,
+            h_device,
+            h_semsurf,
+            semsurf_instance,
+            notification,
+            notification_pending: false,
+            queue: MemMapperQueue::with_max_size(max_queue_size),
+        },
+    );
     trace(
         b"alloc mem_mapper 0x00fe (client, obj, semsurf, qsz)\0",
         client,
@@ -5370,6 +5566,7 @@ fn post_alloc(
 ) -> Option<u32> {
     let mirror = |gpu: u32| Mirror {
         used: true,
+        zbc_mutated: false,
         gpu,
         owner,
         client,
@@ -5876,14 +6073,9 @@ fn free_memory_users(
 ) -> Option<u32> {
     let mut gpus = [u32::MAX; 8];
     let mut n = 0;
-    for m in table()[..mirror_hi()].iter() {
-        if m.used
-            && m.class == CLASS_ROOT
-            && m.client == client
-            && m.owner == owner
-            && n < gpus.len()
-        {
-            gpus[n] = m.gpu;
+    for r in active_roots() {
+        if r.used && r.client == client && r.owner == owner && n < gpus.len() {
+            gpus[n] = r.gpu;
             n += 1;
         }
     }
@@ -5922,21 +6114,30 @@ fn rm_free_object(
 ) -> Option<Result<u32, i32>> {
     // Cancel any queued or in-flight `0x78`/`0x7e` callbacks for this object before
     // returning to the caller.
-    purge_deferred_kcbs(root, object);
-    ga10x::each_active(|g| {
-        g.ev.cancel_kernel_cb(root, object);
-    });
+    if kcb_may_exist(root, object) {
+        purge_deferred_kcbs(root, object);
+        ga10x::each_active(|g| {
+            g.ev.cancel_kernel_cb(root, object);
+        });
+        kcb_track_remove(root, object);
+    }
     // host-side state keyed by `object`: `NV01_CONTEXT_DMA` (`0x0002`) and `NV_MEMORY_MAPPER` (`0x00fe`) live
     // host-side in 580.196.07
     drop_mem_mapper(root, object);
     let Some(m) = find(root, object) else {
-        ga10x::each_active(|g| {
-            disp_instmem_unbind_all(g, root, object);
-        });
-        if let Some(root_m) = find_root_by_client(root) {
-            purge_and_unbind_modeset(ga10x::get(root_m.gpu), root, object);
-        } else {
-            purge_and_unbind_modeset(None, root, object);
+        if disp_bind_may_have_client(root) {
+            ga10x::each_active(|g| {
+                if g.disp_instmem_pa != 0 && g.disp_binds_hi != 0 {
+                    disp_instmem_unbind_all(g, root, object);
+                }
+            });
+        }
+        if modeset_may_have_client(root) {
+            if let Some(root_m) = find_root_by_client(root) {
+                purge_and_unbind_modeset(ga10x::get(root_m.gpu), root, object);
+            } else {
+                purge_and_unbind_modeset(None, root, object);
+            }
         }
         return None;
     };
@@ -5953,8 +6154,12 @@ fn rm_free_object(
         err(r),
     );
     if r == Ok(0) {
-        disp_instmem_unbind_all(g, root, object);
-        purge_and_unbind_modeset(Some(g), root, object);
+        if g.disp_instmem_pa != 0 && g.disp_binds_hi != 0 {
+            disp_instmem_unbind_all(g, root, object);
+        }
+        if modeset_may_have_client(root) {
+            purge_and_unbind_modeset(Some(g), root, object);
+        }
     }
     // kernel-side state (and memory) goes only once GSP-RM freed the object; after a failure GSP-RM may still use it,
     // so that stays (a leak, not a reuse)
@@ -6581,6 +6786,301 @@ const EMPTY_DEFERRED_KCB: DeferredKernelCb = DeferredKernelCb {
 static mut DEFERRED_KCBS: [DeferredKernelCb; DEFERRED_KCB_CAP] =
     [EMPTY_DEFERRED_KCB; DEFERRED_KCB_CAP];
 
+const KCB_TRACK_CAP: usize = 64;
+
+/// Tracks `(gpu, client, h_event)` triples for which a `0x78`/`0x7e` kernel callback has been
+/// queued or deferred and not yet canceled, allowing `RM_FREE 0x29` on unrelated objects to skip
+/// `DEFERRED_KCBS` and `g.ev.cancel_kernel_cb` (which acquires `kcb_lock`) in O(1).
+struct KcbTracker {
+    entries: [(u32, u32, u32); KCB_TRACK_CAP],
+    len: usize,
+    overflow: bool,
+}
+
+impl KcbTracker {
+    const EMPTY: Self = Self {
+        entries: [(0, 0, 0); KCB_TRACK_CAP],
+        len: 0,
+        overflow: false,
+    };
+
+    fn add(&mut self, gpu: u32, client: u32, handle: u32) {
+        if client == 0 || handle == 0 {
+            self.overflow = true;
+            return;
+        }
+        for &(g, c, h) in &self.entries[..self.len] {
+            if g == gpu && c == client && h == handle {
+                return;
+            }
+        }
+        if self.len < KCB_TRACK_CAP {
+            self.entries[self.len] = (gpu, client, handle);
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    #[inline]
+    fn may_exist(&self, client: u32, handle: u32) -> bool {
+        if self.overflow {
+            return true;
+        }
+        if self.len == 0 {
+            return false;
+        }
+        for &(.., c, h) in &self.entries[..self.len] {
+            if c == client && (handle == 0 || h == handle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn may_exist_gpu(&self, gpu: u32, client: u32, handle: u32) -> bool {
+        if self.overflow {
+            return true;
+        }
+        if self.len == 0 {
+            return false;
+        }
+        for &(g, c, h) in &self.entries[..self.len] {
+            if (gpu == 0 || g == gpu) && c == client && (handle == 0 || h == handle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn remove(&mut self, client: u32, handle: u32) {
+        let mut i = 0;
+        while i < self.len {
+            let (_, c, h) = self.entries[i];
+            if c == client && (handle == 0 || h == handle) {
+                self.len -= 1;
+                self.entries[i] = self.entries[self.len];
+                self.entries[self.len] = (0, 0, 0);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn remove_gpu(&mut self, gpu: u32, client: u32, handle: u32) {
+        let mut i = 0;
+        while i < self.len {
+            let (g, c, h) = self.entries[i];
+            if g == gpu && c == client && (handle == 0 || h == handle) {
+                self.len -= 1;
+                self.entries[i] = self.entries[self.len];
+                self.entries[self.len] = (0, 0, 0);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn remove_all_gpu(&mut self, gpu: u32) {
+        let mut i = 0;
+        while i < self.len {
+            if self.entries[i].0 == gpu {
+                self.len -= 1;
+                self.entries[i] = self.entries[self.len];
+                self.entries[self.len] = (0, 0, 0);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Small per-`(gpu, client)` live-entry counter set with automatic overflow fallback and recovery
+/// once total live count drops back to zero.
+struct ClientRefTracker<const CAP: usize> {
+    entries: [(u32, u32, u16); CAP],
+    len: usize,
+    total: usize,
+    overflow: bool,
+}
+
+impl<const CAP: usize> ClientRefTracker<CAP> {
+    const EMPTY: Self = Self {
+        entries: [(0, 0, 0); CAP],
+        len: 0,
+        total: 0,
+        overflow: false,
+    };
+
+    fn inc(&mut self, gpu: u32, client: u32) {
+        self.total += 1;
+        for entry in &mut self.entries[..self.len] {
+            if entry.0 == gpu && entry.1 == client {
+                match entry.2.checked_add(1) {
+                    Some(next) => entry.2 = next,
+                    None => self.overflow = true,
+                }
+                return;
+            }
+        }
+        if self.len < CAP {
+            self.entries[self.len] = (gpu, client, 1);
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn dec(&mut self, gpu: u32, client: u32) {
+        self.total = self.total.saturating_sub(1);
+        for i in 0..self.len {
+            if self.entries[i].0 == gpu && self.entries[i].1 == client {
+                if self.entries[i].2 > 1 {
+                    self.entries[i].2 -= 1;
+                } else {
+                    self.len -= 1;
+                    self.entries[i] = self.entries[self.len];
+                    self.entries[self.len] = (0, 0, 0);
+                }
+                break;
+            }
+        }
+        if self.total == 0 {
+            self.len = 0;
+            self.overflow = false;
+        }
+    }
+
+    fn mark(&mut self, gpu: u32, client: u32) {
+        for entry in &self.entries[..self.len] {
+            if entry.0 == gpu && entry.1 == client {
+                return;
+            }
+        }
+        self.inc(gpu, client);
+    }
+
+    fn remove_gpu_client(&mut self, gpu: u32, client: u32) {
+        let mut i = 0;
+        while i < self.len {
+            if self.entries[i].0 == gpu && self.entries[i].1 == client {
+                let cnt = usize::from(self.entries[i].2);
+                self.total = self.total.saturating_sub(cnt);
+                self.len -= 1;
+                self.entries[i] = self.entries[self.len];
+                self.entries[self.len] = (0, 0, 0);
+            } else {
+                i += 1;
+            }
+        }
+        if self.total == 0 && !self.overflow {
+            self.len = 0;
+        }
+    }
+
+    fn remove_gpu(&mut self, gpu: u32) {
+        let mut i = 0;
+        while i < self.len {
+            if self.entries[i].0 == gpu {
+                let cnt = usize::from(self.entries[i].2);
+                self.total = self.total.saturating_sub(cnt);
+                self.len -= 1;
+                self.entries[i] = self.entries[self.len];
+                self.entries[self.len] = (0, 0, 0);
+            } else {
+                i += 1;
+            }
+        }
+        if self.total == 0 && !self.overflow {
+            self.len = 0;
+        }
+    }
+
+    #[inline]
+    fn may_have_client(&self, client: u32) -> bool {
+        if self.total == 0 {
+            return false;
+        }
+        if self.overflow {
+            return true;
+        }
+        for &(_, c, cnt) in &self.entries[..self.len] {
+            if c == client && cnt > 0 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+static mut KCB_TRACK: KcbTracker = KcbTracker::EMPTY;
+static mut DISP_BIND_CLIENTS: ClientRefTracker<8> = ClientRefTracker::EMPTY;
+
+#[inline]
+fn kcb_track_add(gpu: u32, client: u32, handle: u32) {
+    unsafe { (*core::ptr::addr_of_mut!(KCB_TRACK)).add(gpu, client, handle) };
+}
+
+#[inline]
+fn kcb_may_exist(client: u32, handle: u32) -> bool {
+    unsafe { (*core::ptr::addr_of!(KCB_TRACK)).may_exist(client, handle) }
+}
+
+#[inline]
+fn kcb_may_exist_gpu(gpu: u32, client: u32, handle: u32) -> bool {
+    unsafe { (*core::ptr::addr_of!(KCB_TRACK)).may_exist_gpu(gpu, client, handle) }
+}
+
+#[inline]
+fn kcb_track_remove(client: u32, handle: u32) {
+    unsafe { (*core::ptr::addr_of_mut!(KCB_TRACK)).remove(client, handle) };
+}
+
+#[inline]
+fn kcb_track_remove_gpu(gpu: u32, client: u32, handle: u32) {
+    unsafe { (*core::ptr::addr_of_mut!(KCB_TRACK)).remove_gpu(gpu, client, handle) };
+}
+
+#[inline]
+fn kcb_track_remove_all_gpu(gpu: u32) {
+    unsafe { (*core::ptr::addr_of_mut!(KCB_TRACK)).remove_all_gpu(gpu) };
+}
+
+#[inline]
+fn disp_bind_track_mark(gpu: u32, client: u32) {
+    unsafe { (*core::ptr::addr_of_mut!(DISP_BIND_CLIENTS)).mark(gpu, client) };
+}
+
+#[inline]
+fn disp_bind_track_remove_gpu_client(gpu: u32, client: u32) {
+    unsafe { (*core::ptr::addr_of_mut!(DISP_BIND_CLIENTS)).remove_gpu_client(gpu, client) };
+}
+
+#[inline]
+fn disp_bind_track_remove_gpu(gpu: u32) {
+    unsafe { (*core::ptr::addr_of_mut!(DISP_BIND_CLIENTS)).remove_gpu(gpu) };
+}
+
+#[inline]
+fn disp_bind_may_have_client(client: u32) -> bool {
+    unsafe { (*core::ptr::addr_of!(DISP_BIND_CLIENTS)).may_have_client(client) }
+}
+
+#[inline]
+fn queue_kernel_cb_tracked(
+    g: &crate::ga10x::Ga10xGpu,
+    gpu: u32,
+    cb: crate::ga10x_events::PendingKernelCb,
+) -> bool {
+    if g.ev.queue_kernel_cb(cb) {
+        kcb_track_add(gpu, cb.client, cb.h_event);
+        true
+    } else {
+        false
+    }
+}
+
 /// True if any deferred kernel callbacks are waiting for `gpu`.
 pub(crate) fn has_deferred_kcbs(gpu: u32) -> bool {
     let buf = unsafe { &*core::ptr::addr_of!(DEFERRED_KCBS) };
@@ -6629,7 +7129,7 @@ fn flush_deferred_kcbs(g: &crate::ga10x::Ga10xGpu, gpu: u32) -> bool {
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
     for slot in buf.iter_mut() {
         if slot.used && slot.gpu == gpu {
-            if g.ev.queue_kernel_cb(slot.cb) {
+            if queue_kernel_cb_tracked(g, gpu, slot.cb) {
                 slot.used = false;
             } else {
                 return false;
@@ -6655,6 +7155,7 @@ fn defer_kcb(gpu: u32, cb: crate::ga10x_events::PendingKernelCb) -> bool {
             && slot.cb.ev_data == cb.ev_data
             && slot.cb.ev_data_words == cb.ev_data_words
         {
+            kcb_track_add(gpu, cb.client, cb.h_event);
             return true;
         }
     }
@@ -6664,6 +7165,7 @@ fn defer_kcb(gpu: u32, cb: crate::ga10x_events::PendingKernelCb) -> bool {
             gpu,
             cb,
         };
+        kcb_track_add(gpu, cb.client, cb.h_event);
         true
     } else {
         false
@@ -6679,7 +7181,7 @@ fn queue_or_defer_kcb(
     cb: crate::ga10x_events::PendingKernelCb,
     kcb_ring_full: &mut bool,
 ) -> bool {
-    if !*kcb_ring_full && g.ev.queue_kernel_cb(cb) {
+    if !*kcb_ring_full && queue_kernel_cb_tracked(g, gpu, cb) {
         return true;
     }
     *kcb_ring_full = true;
@@ -7012,7 +7514,7 @@ fn disp_instmem_bind(
         }
         _ => return ST_INVALID_ARGUMENT,
     };
-    disp_instmem_bind_raw(
+    let st = disp_instmem_bind_raw(
         g,
         client,
         h_ctxdma,
@@ -7023,7 +7525,11 @@ fn disp_instmem_bind(
         target,
         block_linear,
         read_only,
-    )
+    );
+    if st == 0 {
+        disp_bind_track_mark(g.gpu_id, client);
+    }
+    st
 }
 
 #[inline(never)]
@@ -7291,13 +7797,18 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
 
 #[inline(never)]
 pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
+    if !kcb_may_exist_gpu(gpu, client, handle) {
+        return;
+    }
     purge_deferred_kcbs(client, handle);
     if let Some(g) = ga10x::get(gpu) {
         g.ev.cancel_kernel_cb(client, handle);
+        kcb_track_remove_gpu(gpu, client, handle);
     } else {
         ga10x::each_active(|g| {
             g.ev.cancel_kernel_cb(client, handle);
         });
+        kcb_track_remove(client, handle);
     }
 }
 #[inline(never)]
@@ -7322,9 +7833,9 @@ fn forget_client(client: u32, owner: u64) {
 fn authorized_gpus(client: u32, owner: u64) -> ([u32; 8], usize) {
     let mut a = [0u32; 8];
     let mut n = 0;
-    for m in table().iter() {
-        if m.used && m.class == CLASS_ROOT && m.client == client && m.owner == owner && n < 8 {
-            a[n] = m.gpu;
+    for r in active_roots() {
+        if r.used && r.client == client && r.owner == owner && n < 8 {
+            a[n] = r.gpu;
             n += 1;
         }
     }
@@ -7342,10 +7853,13 @@ fn free_client(
     // Every host-side cleanup below runs on the same authorization: after a handle is reused by a
     // session on another GPU, an unscoped purge would wipe that session's records and still leave
     // its firmware root bound.
-    purge_deferred_kcbs_scoped(client, 0, Some(authorized));
-    for &gpu in authorized {
-        if let Some(g) = ga10x::get(gpu) {
-            g.ev.cancel_kernel_cb(client, 0);
+    if kcb_may_exist(client, 0) {
+        purge_deferred_kcbs_scoped(client, 0, Some(authorized));
+        for &gpu in authorized {
+            if let Some(g) = ga10x::get(gpu) {
+                g.ev.cancel_kernel_cb(client, 0);
+            }
+            kcb_track_remove_gpu(gpu, client, 0);
         }
     }
     drop_mem_mapper_client(client, owner);
@@ -7364,10 +7878,13 @@ fn free_client(
             if g.compute_mode_res_client == client {
                 g.compute_mode_res_client = 0;
             }
-            if g.zbc_mutated {
+            if root_has_zbc_mutated(gpu, client) || g.zbc_mutated {
                 g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
             }
-            disp_instmem_unbind_client(g, client);
+            if g.disp_instmem_pa != 0 && g.disp_binds_hi != 0 && disp_bind_may_have_client(client) {
+                disp_instmem_unbind_client(g, client);
+            }
+            disp_bind_track_remove_gpu_client(gpu, client);
             purge_modeset_client(gpu, client);
             let r = g.rm_free(client, 0, client);
             trace(
@@ -7607,6 +8124,7 @@ pub(crate) fn test_seed_client_root_and_action(
 ) {
     assert!(add(Mirror {
         used: true,
+        zbc_mutated: false,
         gpu,
         owner,
         client,
@@ -7644,9 +8162,9 @@ pub(crate) fn test_clear_fast_nonstall_state() {
 /// A file was released: its clients go, in GSP-RM too.
 #[inline(never)]
 pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u64) {
-    while let Some(c) = table()
+    while let Some(c) = active_roots()
         .iter()
-        .find(|e| e.used && e.class == CLASS_ROOT && e.owner == owner)
+        .find(|e| e.used && e.owner == owner)
         .map(|e| e.client)
     {
         // One hook per client, not per attempt: it injects the interrupt that arrives
@@ -7751,17 +8269,21 @@ fn poll_semsurf_waiters_and_queue(
             for f in &batch[..n] {
                 if f.callback_fn != 0 {
                     if let Some(g) = ga10x::get(f.gpu) {
-                        let _ = g.ev.queue_kernel_cb(crate::ga10x_events::PendingKernelCb {
-                            client: f.client,
-                            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
-                            h_event: f.handle,
-                            data: 0,
-                            status: 0,
-                            callback_fn: f.callback_fn,
-                            callback_arg: f.callback_arg,
-                            ev_data: [0, 0],
-                            ev_data_words: 0,
-                        });
+                        let _ = queue_kernel_cb_tracked(
+                            g,
+                            f.gpu,
+                            crate::ga10x_events::PendingKernelCb {
+                                client: f.client,
+                                class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+                                h_event: f.handle,
+                                data: 0,
+                                status: 0,
+                                callback_fn: f.callback_fn,
+                                callback_arg: f.callback_arg,
+                                ev_data: [0, 0],
+                                ev_data_words: 0,
+                            },
+                        );
                     }
                 } else if f.os_file != 0 {
                     unsafe { nv_rs_rmapi_file_post(f.os_file) };
@@ -8647,6 +9169,14 @@ impl ModesetCtxRec {
 
 static mut MODESET_MEMS: [ModesetMemRec; 128] = [ModesetMemRec::EMPTY; 128];
 static mut MODESET_CTXS: [ModesetCtxRec; 128] = [ModesetCtxRec::EMPTY; 128];
+static mut MODESET_MEMS_LIVE: usize = 0;
+static mut MODESET_CTXS_LIVE: usize = 0;
+static mut MODESET_CLIENTS: ClientRefTracker<8> = ClientRefTracker::EMPTY;
+
+#[inline]
+fn modeset_may_have_client(client: u32) -> bool {
+    unsafe { (*core::ptr::addr_of!(MODESET_CLIENTS)).may_have_client(client) }
+}
 
 fn has_mirror_slots(need: usize) -> bool {
     let mut free = 0usize;
@@ -8689,6 +9219,9 @@ fn has_modeset_ctx_capacity(gpu: u32, client: u32, h_ctxdma: u32) -> bool {
 /// the backing, and bind resolves the record through the same three fields.
 fn has_modeset_mem(gpu: u32, client: u32, h_mem: u32) -> bool {
     unsafe {
+        if *core::ptr::addr_of!(MODESET_MEMS_LIVE) == 0 || !modeset_may_have_client(client) {
+            return false;
+        }
         (*core::ptr::addr_of!(MODESET_MEMS))
             .iter()
             .any(|m| m.used && m.gpu == gpu && m.client == client && m.h_mem == h_mem)
@@ -8712,6 +9245,7 @@ fn record_modeset_mem(
             .position(|m| m.used && m.gpu == gpu && m.client == client && m.h_mem == h_mem)
             .or_else(|| tbl.iter().position(|m| !m.used));
         if let Some(i) = idx {
+            let was_used = tbl[i].used;
             tbl[i] = ModesetMemRec {
                 used: true,
                 gpu,
@@ -8723,6 +9257,10 @@ fn record_modeset_mem(
                 size,
                 pte_kind,
             };
+            if !was_used {
+                *core::ptr::addr_of_mut!(MODESET_MEMS_LIVE) += 1;
+                (*core::ptr::addr_of_mut!(MODESET_CLIENTS)).inc(gpu, client);
+            }
             true
         } else {
             false
@@ -8747,6 +9285,7 @@ fn record_modeset_ctx(
             .position(|c| c.used && c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma)
             .or_else(|| tbl.iter().position(|c| !c.used));
         if let Some(i) = idx {
+            let was_used = tbl[i].used;
             tbl[i] = ModesetCtxRec {
                 used: true,
                 gpu,
@@ -8758,6 +9297,10 @@ fn record_modeset_ctx(
                 offset,
                 limit,
             };
+            if !was_used {
+                *core::ptr::addr_of_mut!(MODESET_CTXS_LIVE) += 1;
+                (*core::ptr::addr_of_mut!(MODESET_CLIENTS)).inc(gpu, client);
+            }
             true
         } else {
             false
@@ -8798,9 +9341,15 @@ fn lookup_modeset_ctxdma(
 fn remove_host_only_modeset_ctx(client: u32, object: u32) -> bool {
     let mut removed = false;
     unsafe {
+        if *core::ptr::addr_of!(MODESET_CTXS_LIVE) == 0 || !modeset_may_have_client(client) {
+            return false;
+        }
         for c in (*core::ptr::addr_of_mut!(MODESET_CTXS)).iter_mut() {
             if c.used && c.client == client && c.h_ctxdma == object {
                 c.used = false;
+                let live = &mut *core::ptr::addr_of_mut!(MODESET_CTXS_LIVE);
+                *live = live.saturating_sub(1);
+                (*core::ptr::addr_of_mut!(MODESET_CLIENTS)).dec(c.gpu, client);
                 removed = true;
             }
         }
@@ -8814,46 +9363,64 @@ fn remove_host_only_modeset_ctx(client: u32, object: u32) -> bool {
 /// Entries of another GPU are left alone when the caller knows which GPU it is freeing on: the same
 /// client number can be live in two GSP-RM sessions at once.
 fn purge_and_unbind_modeset(g: Option<&mut Ga10xGpu>, client: u32, object: u32) {
+    if !modeset_may_have_client(client) {
+        return;
+    }
     let mut g = g;
     let gpu = g.as_deref().map(|gpu| gpu.gpu_id);
     unsafe {
         let mems = &mut *core::ptr::addr_of_mut!(MODESET_MEMS);
         let ctxs = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);
+        let mems_live = &mut *core::ptr::addr_of_mut!(MODESET_MEMS_LIVE);
+        let ctxs_live = &mut *core::ptr::addr_of_mut!(MODESET_CTXS_LIVE);
+        let clients = &mut *core::ptr::addr_of_mut!(MODESET_CLIENTS);
         // Clear any memory entries matching `object` directly or owned by device `object`.
-        for m in mems.iter_mut() {
-            if m.used
-                && m.client == client
-                && gpu.is_none_or(|gpu| m.gpu == gpu)
-                && (m.h_mem == object || m.h_device == object)
-            {
-                let freed_mem = m.h_mem;
-                m.used = false;
-                for c in ctxs.iter_mut() {
-                    if c.used
-                        && c.client == client
-                        && gpu.is_none_or(|gpu| c.gpu == gpu)
-                        && c.h_mem == freed_mem
-                    {
-                        let h_ctx = c.h_ctxdma;
-                        c.used = false;
-                        if let Some(gpu) = g.as_deref_mut() {
-                            disp_instmem_unbind_all(gpu, client, h_ctx);
+        if *mems_live > 0 {
+            for m in mems.iter_mut() {
+                if m.used
+                    && m.client == client
+                    && gpu.is_none_or(|gpu| m.gpu == gpu)
+                    && (m.h_mem == object || m.h_device == object)
+                {
+                    let freed_mem = m.h_mem;
+                    m.used = false;
+                    *mems_live = mems_live.saturating_sub(1);
+                    clients.dec(m.gpu, client);
+                    if *ctxs_live > 0 {
+                        for c in ctxs.iter_mut() {
+                            if c.used
+                                && c.client == client
+                                && gpu.is_none_or(|gpu| c.gpu == gpu)
+                                && c.h_mem == freed_mem
+                            {
+                                let h_ctx = c.h_ctxdma;
+                                c.used = false;
+                                *ctxs_live = ctxs_live.saturating_sub(1);
+                                clients.dec(c.gpu, client);
+                                if let Some(gpu) = g.as_deref_mut() {
+                                    disp_instmem_unbind_all(gpu, client, h_ctx);
+                                }
+                            }
                         }
                     }
                 }
             }
         }
         // Clear any ContextDma entries matching `object` directly or owned by device `object`.
-        for c in ctxs.iter_mut() {
-            if c.used
-                && c.client == client
-                && gpu.is_none_or(|gpu| c.gpu == gpu)
-                && (c.h_ctxdma == object || c.h_device == object)
-            {
-                let h_ctx = c.h_ctxdma;
-                c.used = false;
-                if let Some(gpu) = g.as_deref_mut() {
-                    disp_instmem_unbind_all(gpu, client, h_ctx);
+        if *ctxs_live > 0 {
+            for c in ctxs.iter_mut() {
+                if c.used
+                    && c.client == client
+                    && gpu.is_none_or(|gpu| c.gpu == gpu)
+                    && (c.h_ctxdma == object || c.h_device == object)
+                {
+                    let h_ctx = c.h_ctxdma;
+                    c.used = false;
+                    *ctxs_live = ctxs_live.saturating_sub(1);
+                    clients.dec(c.gpu, client);
+                    if let Some(gpu) = g.as_deref_mut() {
+                        disp_instmem_unbind_all(gpu, client, h_ctx);
+                    }
                 }
             }
         }
@@ -8861,12 +9428,10 @@ fn purge_and_unbind_modeset(g: Option<&mut Ga10xGpu>, client: u32, object: u32) 
 }
 
 fn find_root_by_client(client: u32) -> Option<Mirror> {
-    unsafe {
-        (*core::ptr::addr_of!(MIRRORS))
-            .iter()
-            .copied()
-            .find(|m| m.used && m.client == client && m.object == client)
-    }
+    active_roots()
+        .iter()
+        .find(|r| r.used && r.client == client)
+        .map(|r| table()[r.mirror_idx as usize])
 }
 
 /// The root mirror that `client`'s number still has for `owner`, on whichever GPU holds it.
@@ -8876,29 +9441,38 @@ fn find_root_by_client(client: u32) -> Option<Mirror> {
 /// `free_client()` scopes its work by the same owner, so this only decides whether the retry has anything
 /// of the caller's to act on.
 fn find_owned_root_any(client: u32, owner: u64) -> Option<Mirror> {
-    unsafe {
-        (*core::ptr::addr_of!(MIRRORS)).iter().copied().find(|m| {
-            m.used
-                && m.class == CLASS_ROOT
-                && m.client == client
-                && m.object == client
-                && m.owner == owner
-        })
-    }
+    active_roots()
+        .iter()
+        .find(|r| r.used && r.client == client && r.owner == owner)
+        .map(|r| table()[r.mirror_idx as usize])
 }
 
 /// Drops the display bookkeeping of `client` on `gpu` only.  Scoping it to the GPU is what keeps a close
 /// from clearing the records of a live session on another GPU that happens to hold the same client number.
 fn purge_modeset_client(gpu: u32, client: u32) {
+    if !modeset_may_have_client(client) {
+        return;
+    }
     unsafe {
-        for m in (*core::ptr::addr_of_mut!(MODESET_MEMS)).iter_mut() {
-            if m.used && m.gpu == gpu && m.client == client {
-                m.used = false;
+        let mems_live = &mut *core::ptr::addr_of_mut!(MODESET_MEMS_LIVE);
+        let ctxs_live = &mut *core::ptr::addr_of_mut!(MODESET_CTXS_LIVE);
+        let clients = &mut *core::ptr::addr_of_mut!(MODESET_CLIENTS);
+        if *mems_live > 0 {
+            for m in (*core::ptr::addr_of_mut!(MODESET_MEMS)).iter_mut() {
+                if m.used && m.gpu == gpu && m.client == client {
+                    m.used = false;
+                    *mems_live = mems_live.saturating_sub(1);
+                    clients.dec(gpu, client);
+                }
             }
         }
-        for c in (*core::ptr::addr_of_mut!(MODESET_CTXS)).iter_mut() {
-            if c.used && c.gpu == gpu && c.client == client {
-                c.used = false;
+        if *ctxs_live > 0 {
+            for c in (*core::ptr::addr_of_mut!(MODESET_CTXS)).iter_mut() {
+                if c.used && c.gpu == gpu && c.client == client {
+                    c.used = false;
+                    *ctxs_live = ctxs_live.saturating_sub(1);
+                    clients.dec(gpu, client);
+                }
             }
         }
     }
@@ -9037,6 +9611,7 @@ pub(crate) fn modeset_gsp_register_mem(
         g,
         Mirror {
             used: true,
+            zbc_mutated: false,
             gpu: gpu_id,
             owner: KERNEL_MODESET_OWNER,
             client: h_client,
@@ -9175,7 +9750,7 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
                             2 => false,
                             _ => is_vidmem && pte_kind != 0,
                         };
-                        return disp_instmem_bind_raw(
+                        let st = disp_instmem_bind_raw(
                             g,
                             h_client,
                             h_ctxdma,
@@ -9187,6 +9762,10 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
                             block_linear,
                             read_only,
                         );
+                        if st == 0 {
+                            disp_bind_track_mark(g.gpu_id, h_client);
+                        }
+                        return st;
                     }
                 }
             }
@@ -9502,7 +10081,7 @@ mod tests {
                 },
                 ..EMPTY_MEM_MAPPER
             };
-            mem_mappers()[idx] = mm;
+            mem_mapper_set(idx, mm);
             let mut op = MemMapperNode {
                 op_type,
                 h_virt: if op_type <= 2 { h_virt } else { 0 },
@@ -9619,7 +10198,7 @@ mod tests {
         }));
         assert_eq!(remaining, MAX_MM_OPS_PER_DRAIN - 1);
         assert_eq!(*mm_pending_count(), 0);
-        mem_mappers()[idx] = EMPTY_MEM_MAPPER;
+        mem_mapper_clear(idx);
     }
 
     #[test]
@@ -10944,5 +11523,152 @@ mod tests {
         unsafe { nv_rs_test_fast_nonstall_clear_posts() };
         assert_eq!(crate::ga10x_events::fast_post_nonstall(gpu, ce0_bit), 0);
         assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
+    }
+
+    #[test]
+    fn roots_index_and_per_client_zbc_tracking_o3_o6a() {
+        // Use high synthetic client/gpu handles isolated from any other test.
+        let gpu = 0x7777_0001u32;
+        let c1 = 0xc1e1_0001u32;
+        let c2 = 0xc1e1_0002u32;
+
+        let make_root = |client| Mirror {
+            used: true,
+            gpu,
+            owner: 0xfeed_0001,
+            client,
+            parent: client,
+            object: client,
+            class: CLASS_ROOT,
+            ..EMPTY
+        };
+
+        assert!(add(make_root(c1)));
+        assert!(add(make_root(c2)));
+        assert_eq!(find_root(gpu, c1).map(|m| m.client), Some(c1));
+        assert_eq!(find_root(gpu, c2).map(|m| m.client), Some(c2));
+        assert_eq!(find_root_by_client(c1).map(|m| m.gpu), Some(gpu));
+        assert_eq!(
+            find_owned_root_any(c1, 0xfeed_0001).map(|m| m.gpu),
+            Some(gpu)
+        );
+        assert!(find_owned_root_any(c1, 0xfeed_0002).is_none());
+
+        // Neither client has mutated ZBC yet.
+        assert!(!root_has_zbc_mutated(gpu, c1));
+        assert!(!root_has_zbc_mutated(gpu, c2));
+
+        // Client 1 mutates a 0x9096 object: only client 1 tracks ZBC mutation; client 2 stays clean.
+        assert!(root_inc_zbc_mutated(gpu, c1));
+        assert!(root_has_zbc_mutated(gpu, c1));
+        assert!(!root_has_zbc_mutated(gpu, c2));
+
+        // Freeing client 1's mutated object decrements its count back to 0.
+        root_dec_zbc_mutated(gpu, c1);
+        assert!(!root_has_zbc_mutated(gpu, c1));
+
+        // Clean up both synthetic roots and verify hi-water shrinks / lookup returns None.
+        let r1 = find_root_slot(gpu, c1).unwrap();
+        let m1 = active_roots()[r1].mirror_idx as usize;
+        clear_mirror_slot(m1);
+        let r2 = find_root_slot(gpu, c2).unwrap();
+        let m2 = active_roots()[r2].mirror_idx as usize;
+        clear_mirror_slot(m2);
+        assert!(find_root(gpu, c1).is_none());
+        assert!(find_root(gpu, c2).is_none());
+    }
+
+    #[test]
+    fn kcb_and_client_ref_trackers_fast_skip_and_recover() {
+        // KcbTracker: empty -> false; add -> exact GPU/client/handle match; remove clears.
+        let mut kcb = KcbTracker::EMPTY;
+        assert!(!kcb.may_exist(0xc1, 0x10));
+        assert!(!kcb.may_exist_gpu(1, 0xc1, 0x10));
+
+        kcb.add(1, 0xc1, 0x10);
+        kcb.add(1, 0xc1, 0x10); // dedup
+        kcb.add(2, 0xc1, 0x10);
+        kcb.add(1, 0xc2, 0x20);
+        assert_eq!(kcb.len, 3);
+        assert!(kcb.may_exist(0xc1, 0x10));
+        assert!(kcb.may_exist(0xc1, 0));
+        assert!(!kcb.may_exist(0xc1, 0x99));
+        assert!(!kcb.may_exist(0xc3, 0x10));
+
+        // Removing on GPU 1 leaves GPU 2 tracked.
+        kcb.remove_gpu(1, 0xc1, 0x10);
+        assert!(!kcb.may_exist_gpu(1, 0xc1, 0x10));
+        assert!(kcb.may_exist_gpu(2, 0xc1, 0x10));
+        assert!(kcb.may_exist(0xc1, 0x10));
+
+        // Wildcard remove for client 0xc1 clears GPU 2 too without disturbing 0xc2.
+        kcb.remove(0xc1, 0);
+        assert!(!kcb.may_exist(0xc1, 0x10));
+        assert!(kcb.may_exist(0xc2, 0x20));
+
+        // GPU teardown drops remaining GPU 1 entries.
+        kcb.remove_all_gpu(1);
+        assert_eq!(kcb.len, 0);
+        assert!(!kcb.may_exist(0xc2, 0x20));
+
+        // Overflow stays conservatively true.
+        for i in 0..(KCB_TRACK_CAP as u32 + 2) {
+            kcb.add(1, 0xc100 + i, 1);
+        }
+        assert!(kcb.overflow);
+        assert!(kcb.may_exist(0xffff, 0xdead));
+
+        // ClientRefTracker: per-(gpu, client) counts, remove_gpu, overflow & auto-recovery.
+        let mut refs = ClientRefTracker::<2>::EMPTY;
+        assert!(!refs.may_have_client(0xa1));
+        refs.inc(1, 0xa1);
+        refs.inc(1, 0xa1);
+        refs.inc(2, 0xa2);
+        assert!(refs.may_have_client(0xa1));
+        assert!(refs.may_have_client(0xa2));
+        assert!(!refs.may_have_client(0xa3));
+
+        refs.dec(1, 0xa1);
+        assert!(refs.may_have_client(0xa1));
+        refs.dec(1, 0xa1);
+        assert!(!refs.may_have_client(0xa1));
+        assert!(refs.may_have_client(0xa2));
+
+        // Trigger overflow with 3 distinct clients, then drain back to 0 to verify recovery.
+        refs.inc(1, 0xb1);
+        refs.inc(1, 0xb2);
+        assert!(refs.overflow);
+        assert!(refs.may_have_client(0xdead));
+        refs.dec(2, 0xa2);
+        refs.dec(1, 0xb1);
+        refs.dec(1, 0xb2);
+        assert_eq!(refs.total, 0);
+        assert!(!refs.overflow);
+        assert!(!refs.may_have_client(0xdead));
+
+        // remove_gpu drops only matching GPU entries; mark/remove_gpu_client preserve other GPUs.
+        let mut refs_multi = ClientRefTracker::<4>::EMPTY;
+        refs_multi.inc(1, 0xc1);
+        refs_multi.inc(2, 0xc1);
+        refs_multi.inc(2, 0xc2);
+        refs_multi.remove_gpu(1);
+        assert!(refs_multi.may_have_client(0xc1));
+        assert!(refs_multi.may_have_client(0xc2));
+        refs_multi.remove_gpu_client(2, 0xc1);
+        assert!(!refs_multi.may_have_client(0xc1));
+        refs_multi.mark(2, 0xc2);
+        refs_multi.mark(2, 0xc2);
+        assert!(refs_multi.may_have_client(0xc2));
+        refs_multi.remove_gpu_client(2, 0xc2);
+        assert!(!refs_multi.may_have_client(0xc2));
+        assert_eq!(refs_multi.total, 0);
+
+        // Overflowing remove_gpu stays fail-closed while untracked refs remain.
+        refs.inc(1, 0xd1);
+        refs.inc(2, 0xd2);
+        refs.inc(2, 0xd3);
+        assert!(refs.overflow);
+        refs.remove_gpu(1);
+        assert!(refs.may_have_client(0xd3));
     }
 }
