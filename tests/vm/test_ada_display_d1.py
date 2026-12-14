@@ -3714,6 +3714,9 @@ static u32 mock_rm_free_st = 0x65U;
 static int init_session_calls = 0;
 static int lut_freed_calls = 0;
 static int vram_freed_cnt = 0;
+static int irq_reg_calls = 0;
+static int irq_reg_hotplug_calls = 0;
+static int irq_reg_vblank_calls = 0;
 static bool mock_blank_ok = false;
 
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{ memset(b, 0, sizeof(*b)); }}
@@ -3859,7 +3862,13 @@ static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{
 static int nv_rs_modeset_open_gpu(u32 g, void *sp) {{ (void)g;(void)sp; return 0; }}
 static void nv_rs_modeset_close_gpu(u32 g, void *sp) {{ (void)g;(void)sp; }}
 static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a) {{
-    (void)t;(void)g;(void)h;(void)z;(void)f;(void)a; return -1;
+    (void)g;(void)h;(void)z;(void)f;(void)a;
+    irq_reg_calls++;
+    if (t == 1)
+        irq_reg_hotplug_calls++;
+    else if (t == 2)
+        irq_reg_vblank_calls++;
+    return irq_reg_calls;
 }}
 static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
     init_session_calls++;
@@ -4095,6 +4104,34 @@ int run_tests(void) {{
         return 32;
     list_del_init(&d->link);
     free(d);
+    kms_close_device(reopened);
+    reopened = NULL;
+
+    /* 1g. readonly_probe=1 must NOT register hotplug or vblank IRQ callbacks
+     * (which would call set_vblank_intr() / touch Display FE BAR0); normal
+     * !readonly_probe opens still register hotplug + per-head vblank callbacks. */
+    mock_rm_free_st = 0U;
+    irq_reg_calls = 0;
+    irq_reg_hotplug_calls = 0;
+    irq_reg_vblank_calls = 0;
+    readonly_probe = true;
+    if (kms_open_device(0x17U, &reopened) != 0 || reopened == NULL) return 33;
+    if (!reopened->rm_open || irq_reg_calls != 0 || irq_reg_hotplug_calls != 0 ||
+        irq_reg_vblank_calls != 0 || reopened->hotplug_irq_slot != -1 ||
+        reopened->heads[0].vblank_irq_slot != -1 || reopened->heads[1].vblank_irq_slot != -1)
+        return 34;
+    kms_close_device(reopened);
+    reopened = NULL;
+
+    readonly_probe = false;
+    irq_reg_calls = 0;
+    irq_reg_hotplug_calls = 0;
+    irq_reg_vblank_calls = 0;
+    if (kms_open_device(0x18U, &reopened) != 0 || reopened == NULL) return 35;
+    if (!reopened->rm_open || irq_reg_hotplug_calls != 1 || irq_reg_vblank_calls != 2 ||
+        reopened->hotplug_irq_slot < 0 || reopened->heads[0].vblank_irq_slot < 0 ||
+        reopened->heads[1].vblank_irq_slot < 0)
+        return 36;
     kms_close_device(reopened);
     reopened = NULL;
 

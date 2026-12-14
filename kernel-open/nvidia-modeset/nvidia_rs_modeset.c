@@ -2500,7 +2500,9 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	    dev->caps.core_channel_class < 0xc97dU)
 		kms_init_default_lut(dev);
 
-	if (dev->rm_open) {
+	/* Skip IRQ callback registration in readonly_probe=1 mode so D0b probes
+	 * never call set_vblank_intr() or touch Display FE BAR0 interrupt regs. */
+	if (dev->rm_open && !readonly_probe) {
 		dev->hotplug_irq_slot = nv_rs_modeset_register_irq_callback(
 			1, gpu_id, 0xffffffffU, 0,
 			(unsigned long)kms_hotplug_irq_trampoline,
