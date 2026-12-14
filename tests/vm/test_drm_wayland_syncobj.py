@@ -1270,7 +1270,12 @@ struct completion {
 #define spin_unlock_irqrestore(l, f) do { (void)(f); pthread_mutex_unlock(l); } while (0)
 #define lockdep_assert_held(mx) ((void)(mx))
 #define mutex_init(mx) pthread_mutex_init(&(mx)->m, NULL)
-#define mutex_lock(mx) pthread_mutex_lock(&(mx)->m)
+static void (*g_on_mutex_lock)(struct mutex *mx) = NULL;
+static inline void mutex_lock(struct mutex *mx) {
+    if (g_on_mutex_lock)
+        g_on_mutex_lock(mx);
+    pthread_mutex_lock(&mx->m);
+}
 #define mutex_unlock(mx) pthread_mutex_unlock(&(mx)->m)
 #define atomic_read(p) atomic_load(p)
 #define atomic_set(p, v) atomic_store((p), (v))
@@ -1764,16 +1769,33 @@ static struct nv_rs_gem_object *g_reopen_gem = NULL;
 static pthread_mutex_t g_reopen_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_reopen_cv = PTHREAD_COND_INITIALIZER;
 static bool g_close_in_drain = false;
+static bool g_open_hit_lifecycle_lock = false;
 static bool g_open_finished = false;
+static __thread bool tls_in_reopen_worker = false;
+static void on_mutex_lock_for_reopen_race(struct mutex *mx) {
+    if (tls_in_reopen_worker && g_reopen_gem &&
+        mx == &g_reopen_gem->fence_ctx_lifecycle_lock) {
+        pthread_mutex_lock(&g_reopen_mu);
+        g_open_hit_lifecycle_lock = true;
+        pthread_cond_broadcast(&g_reopen_cv);
+        pthread_mutex_unlock(&g_reopen_mu);
+    }
+}
 static void on_flush_wq_for_reopen_race(void) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += 5;
+
     pthread_mutex_lock(&g_reopen_mu);
     g_close_in_drain = true;
     pthread_cond_broadcast(&g_reopen_cv);
-    pthread_mutex_unlock(&g_reopen_mu);
-    /* Give the concurrent .open thread time to hit fence_ctx_lifecycle_lock. */
-    usleep(20000);
-    /* .open MUST still be blocked and fence_ctx_closing MUST still be true! */
-    pthread_mutex_lock(&g_reopen_mu);
+    /* Wait deterministically until .open attempts fence_ctx_lifecycle_lock. */
+    while (!g_open_hit_lifecycle_lock && !g_open_finished) {
+        if (pthread_cond_timedwait(&g_reopen_cv, &g_reopen_mu, &deadline) == ETIMEDOUT)
+            break;
+    }
+    /* .open MUST have hit the lock, still be blocked, and fence_ctx_closing MUST remain true! */
+    assert(g_open_hit_lifecycle_lock);
     assert(!g_open_finished);
     assert(READ_ONCE(g_reopen_gem->fence_ctx_closing) == true);
     pthread_mutex_unlock(&g_reopen_mu);
@@ -1785,9 +1807,12 @@ static void *reopen_worker(void *arg) {
     while (!g_close_in_drain)
         pthread_cond_wait(&g_reopen_cv, &g_reopen_mu);
     pthread_mutex_unlock(&g_reopen_mu);
+    tls_in_reopen_worker = true;
     assert(nv_rs_gem_open_object(&gem->base, &fp) == 0);
+    tls_in_reopen_worker = false;
     pthread_mutex_lock(&g_reopen_mu);
     g_open_finished = true;
+    pthread_cond_broadcast(&g_reopen_cv);
     pthread_mutex_unlock(&g_reopen_mu);
     return NULL;
 }
@@ -1871,13 +1896,16 @@ int main(void) {
     dma_fence_put(&foreign);
     g_reopen_gem = &gem;
     g_close_in_drain = false;
+    g_open_hit_lifecycle_lock = false;
     g_open_finished = false;
+    g_on_mutex_lock = on_mutex_lock_for_reopen_race;
     g_on_flush_wq = on_flush_wq_for_reopen_race;
     pthread_t topen;
     assert(pthread_create(&topen, NULL, reopen_worker, &gem) == 0);
     nv_rs_gem_close_object(&gem.base, &fp);
     pthread_join(topen, NULL);
     g_on_flush_wq = NULL;
+    g_on_mutex_lock = NULL;
 
     /* Reopened cleanly in Generation 2 after Generation 1 completely drained! */
     assert(g_open_finished && !gem.fence_ctx_closing);
