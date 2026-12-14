@@ -1789,6 +1789,8 @@ struct nv_rs_kms_vrr_cleanup { bool vrr_pending; bool power_off_pending; u32 hea
 struct nv_rs_kms_head_state {
     bool hw_active;
     bool hw_detach_pending;
+    bool hw_detach_power_off_pending;
+    bool hw_switch_pending;
     bool hw_disable_cleanup_pending;
     u32  hw_pending_cleanup_dpy_mask;
     u32  hw_dpy_id;
@@ -1845,9 +1847,10 @@ static void kms_vrr_clear_elv_block_gsp(struct nv_rs_kms_device *d, u32 id) { (v
 static void kms_hw_push_vrr_core(struct nv_rs_kms_device *d, u32 hb, bool en, u16 hz) { (void)d; (void)hb; (void)en; (void)hz; }
 static bool kms_vrr_teardown_rm_and_dp(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m) { (void)d; (void)id; (void)p; (void)m; return true; }
 static bool kms_vrr_record_pending_cleanup(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h) { (void)d; (void)id; (void)p; (void)m; (void)po; (void)h; return true; }
+static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *d, u32 id, u32 h) { (void)d; (void)id; (void)h; return true; }
 static struct nv_rs_kms_vrr_cleanup *kms_vrr_find_pending_cleanup(struct nv_rs_kms_device *d, u32 id) { (void)d; (void)id; return NULL; }
 static bool kms_vrr_drain_slot(struct nv_rs_kms_device *d, struct nv_rs_kms_vrr_cleanup *s, bool a) { (void)d; (void)s; (void)a; return true; }
-static bool kms_vrr_dpy_active_on_any_head(const struct nv_rs_kms_device *d, u32 id) { (void)d; (void)id; return false; }
+static int kms_vrr_dpy_head_ownership(const struct nv_rs_kms_device *d, u32 id) { (void)d; (void)id; return 0; }
 static bool kms_vrr_drain_head_cleanups(struct nv_rs_kms_device *d, u32 h, u32 skip) { (void)d; (void)h; (void)skip; return true; }
 
 static bool mock_make_room_ok = true;
@@ -2484,6 +2487,8 @@ struct nv_rs_kms_head_state {{
     u32 vblank_seq;
     bool hw_active;
     bool hw_detach_pending;
+    bool hw_detach_power_off_pending;
+    bool hw_switch_pending;
     bool hw_disable_cleanup_pending;
     bool hw_vrr_enabled;
     bool hw_vrr_dirty;
@@ -3305,7 +3310,7 @@ struct nv_rs_kms_head_state {{
     mutex_t vblank_deliver_lock;
     int vblank_work;
     struct list_head vblank_waiters;
-    bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
+    bool hw_active, hw_detach_pending, hw_detach_power_off_pending, hw_switch_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
     bool hw_vrr_enabled, hw_vrr_dirty;
     u32 hw_sor_proto;
     struct nv_rs_kms_mode_timings hw_mode;
@@ -3931,7 +3936,7 @@ struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 struct nv_rs_kms_vrr_cleanup {{ bool vrr_pending; bool power_off_pending; u32 head; }};
 struct nv_rs_kms_head_state {{
-    bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
+    bool hw_active, hw_detach_pending, hw_detach_power_off_pending, hw_switch_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
     bool hw_vrr_enabled, hw_vrr_dirty, lut_ready, color_programmed, hw_win_color_dirty;
     u16 hw_vrr_min_hz;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
@@ -4012,7 +4017,7 @@ static bool kms_vrr_record_pending_cleanup(struct nv_rs_kms_device *d, u32 id, u
 static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *d, u32 id, u32 h) {{ (void)d; (void)id; (void)h; return true; }}
 static struct nv_rs_kms_vrr_cleanup *kms_vrr_find_pending_cleanup(struct nv_rs_kms_device *d, u32 id) {{ (void)d; (void)id; return NULL; }}
 static bool kms_vrr_drain_slot(struct nv_rs_kms_device *d, struct nv_rs_kms_vrr_cleanup *s, bool a) {{ (void)d; (void)s; (void)a; return true; }}
-static bool kms_vrr_dpy_active_on_any_head(const struct nv_rs_kms_device *d, u32 id) {{ (void)d; (void)id; return false; }}
+static int kms_vrr_dpy_head_ownership(const struct nv_rs_kms_device *d, u32 id) {{ (void)d; (void)id; return 0; }}
 static bool kms_vrr_drain_head_cleanups(struct nv_rs_kms_device *d, u32 h, u32 skip) {{ (void)d; (void)h; (void)skip; return true; }}
 static int kms_vrr_drain_dpy_vrr_only(struct nv_rs_kms_device *d, u32 id) {{ (void)d; (void)id; return 0; }}
 static int kms_vrr_setup_rm_and_dp(struct nv_rs_kms_device *d, u32 id, u32 p, bool dr, bool wa, const struct nv_rs_kms_mode_timings *m, const struct nv_rs_kms_mode_timings *pm, u16 hz, u16 phz, bool *rb) {{ (void)d; (void)id; (void)p; (void)dr; (void)wa; (void)m; (void)pm; (void)hz; (void)phz; if (rb) *rb = false; return 0; }}

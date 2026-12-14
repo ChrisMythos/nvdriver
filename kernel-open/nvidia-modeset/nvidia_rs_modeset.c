@@ -864,6 +864,8 @@ struct nv_rs_kms_head_state {
 	/* Last programmed hardware display state so page flips skip full modeset/link training. */
 	bool hw_active;
 	bool hw_detach_pending;
+	bool hw_detach_power_off_pending;
+	bool hw_switch_pending;
 	u32  hw_dpy_id;
 	u32  hw_sor;
 	u32  hw_sor_proto;
@@ -3106,12 +3108,15 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			bool has_unquiesced_vrr = false;
 
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-				if (kms_head_needs_quiesce(&dev->heads[i])) {
+				if (kms_head_needs_quiesce(&dev->heads[i]) ||
+				    dev->heads[i].hw_switch_pending) {
 					need_quiesce = true;
 					ran_core_wait = true;
 					if (kms_hw_detach_head_core(dev, (u32)i)) {
 						dev->heads[i].hw_active = false;
 						dev->heads[i].hw_detach_pending = false;
+						dev->heads[i].hw_detach_power_off_pending = false;
+						dev->heads[i].hw_switch_pending = false;
 					} else {
 						core_idle = false;
 						if (dev->heads[i].hw_dsc_enabled &&
@@ -3125,11 +3130,12 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					kms_dp_mark_dsc_cleanup(dev, dpy, dpy, dpy);
 					dev->heads[i].hw_dsc_enabled = false;
 				}
-				if (dev->heads[i].hw_vrr_dirty)
+				if (dev->heads[i].hw_vrr_dirty || dev->heads[i].hw_switch_pending)
 					need_quiesce = true;
 				if (dev->heads[i].hw_active)
 					has_active_head = true;
 				if (dev->heads[i].hw_active || dev->heads[i].hw_detach_pending ||
+				    dev->heads[i].hw_switch_pending ||
 				    dev->heads[i].hw_vrr_enabled || dev->heads[i].hw_vrr_dirty)
 					has_vrr_or_active = true;
 			}
@@ -3221,13 +3227,19 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 				struct nv_rs_kms_head_state *hs = &dev->heads[i];
 				bool head_vrr = hs->hw_vrr_enabled || hs->hw_vrr_dirty;
+				bool head_power_off = hs->hw_active ||
+						      hs->hw_switch_pending ||
+						      (hs->hw_detach_pending &&
+						       hs->hw_detach_power_off_pending);
 				bool head_quiesced = nvdisp_freed ||
 						     (!hs->hw_active &&
 						      !hs->hw_vrr_dirty &&
+						      !hs->hw_switch_pending &&
 						      (!hs->hw_detach_pending || core_idle));
 
 				if (hs->hw_dpy_id == 0U ||
-				    (!hs->hw_active && !hs->hw_detach_pending && !head_vrr))
+				    (!hs->hw_active && !hs->hw_detach_pending &&
+				     !hs->hw_switch_pending && !head_vrr))
 					continue;
 				if (!head_quiesced) {
 					has_unquiesced_vrr = true;
@@ -3236,15 +3248,16 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				if (head_vrr) {
 					(void)kms_vrr_record_pending_cleanup(
 						dev, hs->hw_dpy_id, hs->hw_sor_proto,
-						&hs->hw_mode,
-						hs->hw_active || hs->hw_detach_pending,
+						&hs->hw_mode, head_power_off,
 						(u32)i);
-				} else if (hs->hw_active || hs->hw_detach_pending) {
+				} else if (head_power_off) {
 					(void)kms_vrr_record_pending_power_off(
 						dev, hs->hw_dpy_id, (u32)i);
 				}
 				hs->hw_active = false;
 				hs->hw_detach_pending = false;
+				hs->hw_detach_power_off_pending = false;
+				hs->hw_switch_pending = false;
 				hs->hw_vrr_enabled = false;
 				hs->hw_vrr_dirty = false;
 				hs->hw_dpy_id = 0U;
@@ -6153,6 +6166,7 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
 		u32 dpy = 1U << bit;
 		u32 h;
 		bool owned_elsewhere = false;
+		bool switch_pending_elsewhere = false;
 
 		if (!(pending & dpy))
 			continue;
@@ -6160,14 +6174,19 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
 		for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
 			const struct nv_rs_kms_head_state *oh = &dev->heads[h];
 
-			if (oh != hs && (oh->hw_active || oh->hw_detach_pending) &&
-			    oh->hw_dpy_id == dpy) {
-				owned_elsewhere = true;
-				break;
+			if (oh != hs && oh->hw_dpy_id == dpy) {
+				if (oh->hw_active || oh->hw_detach_pending) {
+					owned_elsewhere = true;
+					break;
+				}
+				if (oh->hw_switch_pending)
+					switch_pending_elsewhere = true;
 			}
 		}
 		if (owned_elsewhere) {
 			hs->hw_pending_cleanup_dpy_mask &= ~dpy;
+		} else if (switch_pending_elsewhere) {
+			/* Keep pending cleanup deferred until the submitted Core switch resolves. */
 		} else if ((kms_dp_pending_dsc_mask(dev) & dpy) == 0U ||
 			   kms_dp_teardown_dsc_gsp(dev, dpy)) {
 			if ((dev->dsc_pending_power_off_mask & dpy) != 0U) {
@@ -6214,9 +6233,10 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 
 		if (h != head && oh->hw_dpy_id != new_dpy_id)
 			continue;
-		if (kms_head_needs_quiesce(oh)) {
+		if (kms_head_needs_quiesce(oh) || (h != head && oh->hw_switch_pending)) {
 			if (!kms_hw_detach_head_core(dev, h)) {
 				oh->hw_detach_pending = true;
+				oh->hw_switch_pending = false;
 				if (oh->hw_dsc_enabled && oh->hw_dpy_id != 0)
 					kms_dp_mark_dsc_cleanup(dev, oh->hw_dpy_id,
 								oh->hw_dpy_id,
@@ -6225,6 +6245,8 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 			}
 			oh->hw_active = false;
 			oh->hw_detach_pending = false;
+			oh->hw_detach_power_off_pending = false;
+			oh->hw_switch_pending = false;
 			if (oh->hw_dsc_enabled && oh->hw_dpy_id != 0) {
 				kms_dp_mark_dsc_cleanup(dev, oh->hw_dpy_id,
 							oh->hw_dpy_id,
@@ -6576,19 +6598,28 @@ static bool kms_vrr_slot_in_use(const struct nv_rs_kms_vrr_cleanup *slot)
 	return slot && (slot->vrr_pending || slot->power_off_pending);
 }
 
-static bool kms_vrr_dpy_active_on_any_head(const struct nv_rs_kms_device *dev,
-					   u32 dpy_id)
+/* Returns head ownership status for `dpy_id`:
+ *   0 = unowned on all heads
+ *   1 = unconfirmed transition (pending detach or submitted Core switch)
+ *   2 = confirmed active on at least one head */
+static int kms_vrr_dpy_head_ownership(const struct nv_rs_kms_device *dev,
+				      u32 dpy_id)
 {
+	int state = 0;
 	u32 h;
 
 	if (dpy_id == 0U)
-		return false;
+		return 0;
 	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
-		if ((dev->heads[h].hw_active || dev->heads[h].hw_detach_pending) &&
-		    dev->heads[h].hw_dpy_id == dpy_id)
-			return true;
+		if (dev->heads[h].hw_dpy_id != dpy_id)
+			continue;
+		if (dev->heads[h].hw_active && !dev->heads[h].hw_detach_pending)
+			return 2;
+		if (dev->heads[h].hw_detach_pending ||
+		    dev->heads[h].hw_switch_pending)
+			state = 1;
 	}
-	return false;
+	return state;
 }
 
 static struct nv_rs_kms_vrr_cleanup *
@@ -6686,9 +6717,17 @@ static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *dev,
 static void kms_vrr_cancel_pending_power_off(struct nv_rs_kms_device *dev,
 					     u32 dpy_id)
 {
-	struct nv_rs_kms_vrr_cleanup *slot =
-		kms_vrr_find_pending_cleanup(dev, dpy_id);
+	struct nv_rs_kms_vrr_cleanup *slot;
+	u32 h;
 
+	if (!dev || dpy_id == 0U)
+		return;
+	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
+		if (dev->heads[h].hw_detach_pending &&
+		    dev->heads[h].hw_dpy_id == dpy_id)
+			dev->heads[h].hw_detach_power_off_pending = false;
+	}
+	slot = kms_vrr_find_pending_cleanup(dev, dpy_id);
 	if (!slot)
 		return;
 	slot->power_off_pending = false;
@@ -6797,7 +6836,15 @@ static bool kms_vrr_drain_slot(struct nv_rs_kms_device *dev,
 		slot->vrr_head = 0U;
 	}
 	if (allow_power_off && slot->power_off_pending) {
-		if (dpy_id != 0U && !kms_vrr_dpy_active_on_any_head(dev, dpy_id)) {
+		int owner = kms_vrr_dpy_head_ownership(dev, dpy_id);
+
+		if (owner == 1) {
+			/* Another head has an unconfirmed Core switch or pending detach
+			 * targeting dpy_id: defer power-off without canceling it until
+			 * ownership is confirmed or abandoned. */
+			return true;
+		}
+		if (dpy_id != 0U && owner == 0) {
 			if (kms_set_monitor_power_gsp(dev, dpy_id, false) != 0)
 				return false;
 		}
@@ -7566,7 +7613,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		bool prev_dsc = hs->hw_dsc_enabled;
 		bool was_cleanup_only = hs->hw_disable_cleanup_pending;
 
-		if (!hs->hw_active && !hs->hw_detach_pending && prev_dpy == 0U && !prev_vrr) {
+		if (!hs->hw_active && !hs->hw_detach_pending && !hs->hw_switch_pending &&
+		    prev_dpy == 0U && !prev_vrr) {
 			if (hs->hw_pending_cleanup_dpy_mask != 0U) {
 				/* Failed first enable or deferred power-off never started active
 				 * scanout: retry pending DSC/power-off cleanup without Core detach. */
@@ -7599,6 +7647,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				if (!prev_dsc)
 					hs->hw_active = false;
 				hs->hw_detach_pending = true;
+				hs->hw_switch_pending = false;
+				hs->hw_detach_power_off_pending =
+					(prev_dpy != 0U &&
+					 (dev->dsc_disconnected_mask & prev_dpy) == 0U);
 				if (prev_vrr)
 					hs->hw_vrr_dirty = true;
 				if (prev_dsc && prev_dpy != 0) {
@@ -7614,6 +7666,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			}
 			hs->hw_active = false;
 			hs->hw_detach_pending = false;
+			hs->hw_detach_power_off_pending = false;
+			hs->hw_switch_pending = false;
 			hs->hw_disable_cleanup_pending = true;
 		}
 		/* Core detach is confirmed (now or on a prior attempt). Stock
@@ -7644,6 +7698,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 			hs->hw_active = false;
 			hs->hw_detach_pending = false;
+			hs->hw_detach_power_off_pending = false;
+			hs->hw_switch_pending = false;
 			hs->hw_disable_cleanup_pending = false;
 			hs->hw_dpy_id = 0;
 			hs->hw_sor = 0;
@@ -7678,15 +7734,21 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 						vrr_drain_ok = false;
 				} else if ((dev->dsc_disconnected_mask & prev_dpy) == 0U &&
 					   (!was_cleanup_only ||
-					    (dev->dsc_pending_power_off_mask & prev_dpy) != 0U) &&
-					   !kms_vrr_dpy_active_on_any_head(dev, prev_dpy)) {
-					if (kms_set_monitor_power_gsp(dev, prev_dpy, false) == 0) {
-						dev->dsc_pending_power_off_mask &= ~prev_dpy;
-					} else {
-						dev->dsc_pending_power_off_mask |= prev_dpy;
-						dev->dsc_teardown_gen++;
-						hs->hw_pending_cleanup_dpy_mask |= prev_dpy;
-						power_off_ok = false;
+					    (dev->dsc_pending_power_off_mask & prev_dpy) != 0U)) {
+					int owner = kms_vrr_dpy_head_ownership(dev, prev_dpy);
+
+					if (owner == 1) {
+						(void)kms_vrr_record_pending_power_off(
+							dev, prev_dpy, head);
+					} else if (owner == 0) {
+						if (kms_set_monitor_power_gsp(dev, prev_dpy, false) == 0) {
+							dev->dsc_pending_power_off_mask &= ~prev_dpy;
+						} else {
+							dev->dsc_pending_power_off_mask |= prev_dpy;
+							dev->dsc_teardown_gen++;
+							hs->hw_pending_cleanup_dpy_mask |= prev_dpy;
+							power_off_ok = false;
+						}
 					}
 				}
 			}
@@ -7706,6 +7768,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	want_vrr = (commit->vrr_enabled != 0) && (dev->caps.core_channel_class >= 0xc37dU);
 	needs_modeset = !hs->hw_active ||
 			hs->hw_detach_pending ||
+			hs->hw_switch_pending ||
 			hs->hw_dpy_id != commit->dpy_id ||
 			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
 			(nvdisp_fourcc_is_10bpc(commit->fb_format) !=
@@ -7722,7 +7785,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			return drain_rc;
 	}
 	if ((want_vrr && !kms_vrr_has_free_cleanup_slot(dev, commit->dpy_id)) ||
-	    ((hs->hw_vrr_enabled || hs->hw_vrr_dirty || hs->hw_detach_pending) &&
+	    ((hs->hw_vrr_enabled || hs->hw_vrr_dirty ||
+	      hs->hw_detach_pending || hs->hw_switch_pending) &&
 	     hs->hw_dpy_id != 0U &&
 	     !kms_vrr_has_free_cleanup_slot(dev, hs->hw_dpy_id)))
 		return -EIO;
@@ -7821,33 +7885,79 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			}
 		}
 		/* Before starting a modeset to a different display while an earlier
-		 * detach is unconfirmed, confirm Core processed the detach and finish
-		 * outgoing VRR/power-off teardown; preserve same-display reattach untouched. */
-		if (hs->hw_detach_pending && !hs->hw_dsc_enabled && prev_dpy != 0U &&
-		    prev_dpy != commit->dpy_id) {
+		 * detach or submitted Core switch is unconfirmed, wait for Core idle
+		 * (detaching any abandoned switch), finish outgoing VRR teardown, and
+		 * retry/defer outgoing power-off; preserve same-display reattach untouched. */
+		if (((hs->hw_detach_pending && !hs->hw_dsc_enabled) ||
+		     hs->hw_switch_pending) &&
+		    prev_dpy != 0U && prev_dpy != commit->dpy_id) {
+			bool was_switch_pending = hs->hw_switch_pending;
+			bool want_power_off = hs->hw_detach_pending &&
+					      hs->hw_detach_power_off_pending;
+			struct nv_rs_kms_vrr_cleanup *existing;
+			bool carry_power_off;
+
 			if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put))
 				return -EBUSY;
+			if (was_switch_pending) {
+				u32 put_before = dev->core_put;
+				bool detached = kms_hw_detach_head_core(dev, head);
+				bool submitted_detach = (dev->core_put != put_before);
+
+				if (out_submitted && submitted_detach)
+					*out_submitted = true;
+				if (!detached) {
+					if (submitted_detach) {
+						hs->hw_active = false;
+						hs->hw_switch_pending = false;
+						hs->hw_detach_pending = true;
+						hs->hw_detach_power_off_pending = false;
+					}
+					return -EBUSY;
+				}
+			}
 			hs->hw_active = false;
 			hs->hw_detach_pending = false;
+			hs->hw_detach_power_off_pending = false;
+			hs->hw_switch_pending = false;
 			hs->hw_dpy_id = 0U;
 			hs->hw_vrr_enabled = false;
 			hs->hw_vrr_dirty = false;
 			hs->hw_vrr_min_hz = 0U;
 			memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
+			existing = kms_vrr_find_pending_cleanup(dev, prev_dpy);
+			carry_power_off = want_power_off ||
+					  (existing && existing->power_off_pending);
 			if (prev_vrr &&
 			    !kms_vrr_teardown_rm_and_dp(dev, prev_dpy, prev_proto,
 							&prev_mode)) {
 				(void)kms_vrr_record_pending_cleanup(
 					dev, prev_dpy, prev_proto, &prev_mode,
-					true, head);
-			} else if (!kms_vrr_dpy_active_on_any_head(dev, prev_dpy) &&
-				   kms_set_monitor_power_gsp(dev, prev_dpy, false) != 0) {
-				(void)kms_vrr_record_pending_power_off(
-					dev, prev_dpy, head);
+					carry_power_off, head);
+			} else if (carry_power_off) {
+				if (existing) {
+					existing->power_off_pending = true;
+					existing->head = head;
+					(void)kms_vrr_drain_slot(dev, existing, true);
+				} else {
+					int owner = kms_vrr_dpy_head_ownership(dev, prev_dpy);
+
+					if (owner == 1 ||
+					    (owner == 0 &&
+					     kms_set_monitor_power_gsp(dev, prev_dpy, false) != 0)) {
+						(void)kms_vrr_record_pending_power_off(
+							dev, prev_dpy, head);
+					}
+				}
 			}
 			prev_vrr = false;
 			prev_dpy = 0U;
 			same_dpy_vrr = false;
+		} else if (hs->hw_switch_pending) {
+			/* Reconciling the same display after an unconfirmed Core switch:
+			 * require prior Core work to reach idle before proceeding. */
+			if (!nvdisp_pb_wait_idle(core_ctrl, dev->core_put))
+				return -EBUSY;
 		}
 		if (!kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id))
 			return -EBUSY;
@@ -8090,6 +8200,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				}
 				hs->hw_vrr_dirty = true;
 				hs->hw_active = false;
+				hs->hw_detach_pending = false;
+				hs->hw_detach_power_off_pending = false;
+				hs->hw_switch_pending = true;
 				return -EBUSY;
 			}
 			/* Always retain failed teardown keyed to the outgoing display
@@ -8106,6 +8219,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 		hs->hw_active = true;
 		hs->hw_detach_pending = false;
+		hs->hw_detach_power_off_pending = false;
+		hs->hw_switch_pending = false;
 		hs->hw_disable_cleanup_pending = false;
 		hs->hw_dpy_id = commit->dpy_id;
 		hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
@@ -8120,6 +8235,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					oh->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
 					if (!oh->hw_active && oh->hw_dpy_id == commit->dpy_id) {
 						oh->hw_disable_cleanup_pending = false;
+						oh->hw_detach_power_off_pending = false;
+						oh->hw_switch_pending = false;
 						oh->hw_dpy_id = 0;
 					}
 				}
