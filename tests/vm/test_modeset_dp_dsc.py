@@ -3951,6 +3951,8 @@ int main(void) {{
         quiesce_sor_fn = extract_function(
             source, "static bool kms_hw_quiesce_sor_heads(struct nv_rs_kms_device *dev,\n\t\t\t\t     u32 head, u32 sor)\n{"
         )
+        hw_vblank_seq_fn = extract_function(source, "static u64 kms_head_hw_vblank_seq(")
+        vblank_tramp_fn = extract_function(source, "static void kms_vblank_irq_trampoline(")
         commit_fn = extract_function(source, "static int kms_hw_commit_head(")
         harness = f"""
 #include <assert.h>
@@ -3964,6 +3966,7 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int32_t s32;
+typedef int64_t s64;
 
 #define __iomem
 #define NV_RS_KMS_MAX_HEADS 4U
@@ -4026,8 +4029,28 @@ static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
 static inline void writel(u32 v, void *p) {{ (void)v; (void)p; }}
 static inline void usleep_range(unsigned int a, unsigned int b) {{ (void)a; (void)b; }}
+typedef struct {{ int counter; }} atomic_t;
 typedef struct {{ int64_t counter; }} atomic64_t;
+static inline int atomic_read(const atomic_t *v) {{ return v->counter; }}
+static inline void atomic_set(atomic_t *v, int i) {{ v->counter = i; }}
 static inline int64_t atomic64_read(const atomic64_t *v) {{ return v->counter; }}
+static inline void atomic64_inc(atomic64_t *v) {{ v->counter++; }}
+static inline int64_t atomic64_cmpxchg(atomic64_t *v, int64_t old, int64_t nw) {{
+    int64_t cur = v->counter;
+    if (cur == old)
+        v->counter = nw;
+    return cur;
+}}
+#define smp_mb__after_atomic() ((void)0)
+static void *nv_rs_kms_wq = NULL;
+static inline bool mod_delayed_work(void *wq, void *dw, unsigned long delay) {{
+    (void)wq; (void)dw; (void)delay; return true;
+}}
+static u64 mock_hw_vblank_capture_seq = 0ULL;
+static u64 nv_rs_modeset_hw_vblank_seq(u32 gpu_id, u32 head) {{
+    (void)gpu_id; (void)head;
+    return mock_hw_vblank_capture_seq;
+}}
 
 struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
@@ -4043,11 +4066,14 @@ struct nv_rs_kms_head_state {{
     int vblank_irq_slot;
     u64 hw_cursor_handle_id;
     atomic64_t hw_vblank_seq;
+    atomic_t hw_vblank_seen, vblank_enabled, vblank_waiters_count;
+    int vblank_work;
     struct nv_rs_kms_mode_timings hw_mode;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
     struct nv_rs_dp_link_prep pending_dp_prep;
 }};
 struct nv_rs_kms_device {{
+    u32 gpu_id;
     bool rm_open, rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; }} caps;
     void __iomem *disp_bar0;
@@ -4223,6 +4249,8 @@ static bool kms_train_dp_link_prepared_gsp(struct nv_rs_kms_device *dev, u32 dpy
 {quiesce_enable_fn}
 {sor_claimant_fn}
 {quiesce_sor_fn}
+{hw_vblank_seq_fn}
+{vblank_tramp_fn}
 {commit_fn}
 
 int main(void) {{
@@ -4634,12 +4662,14 @@ int main(void) {{
          * BEFORE detaching a live claimant (DSC or uncompressed) on that SOR! */
         dev.heads[0].hw_dsc_enabled = true;
         u32 ko_snap = detach_kickoff_calls;
+        u32 win_snap = win_kickoff_calls;
         u32 lt_snap = link_train_calls;
         mock_sor_confirmed = false;
         c.head = 1U; c.enable = 1U; c.dpy_id = 0x2000U; c.connector_type = NV_RS_KMS_CONN_DP;
         c.sor_index = 2U; c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U;
         assert(kms_hw_commit_head(&dev, &c) == -EBUSY);
-        assert(detach_kickoff_calls == ko_snap && link_train_calls == lt_snap);
+        assert(detach_kickoff_calls == ko_snap && win_kickoff_calls == win_snap &&
+               link_train_calls == lt_snap);
         assert(dev.heads[0].hw_active && dev.heads[0].hw_sor_claimed &&
                dev.heads[0].hw_dsc_enabled && !dev.heads[0].hw_detach_pending);
 
@@ -4648,7 +4678,7 @@ int main(void) {{
          * head 0, blanking its Window, or attempting DP link training! */
         dev.heads[0].hw_dsc_enabled = false;
         ko_snap = detach_kickoff_calls;
-        u32 win_snap = win_kickoff_calls;
+        win_snap = win_kickoff_calls;
         lt_snap = link_train_calls;
         mock_sor_confirmed = true;
         mock_sor_proto = NVDISP_SOR_PROTO_DP_A;
@@ -4671,12 +4701,14 @@ int main(void) {{
         mock_idle_ok = true;
 
         ko_snap = detach_kickoff_calls;
+        win_snap = win_kickoff_calls;
         lt_snap = link_train_calls;
         c.head = 1U; c.enable = 1U; c.dpy_id = 0x2000U; c.connector_type = NV_RS_KMS_CONN_DP;
         c.sor_index = 2U; c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U;
         mock_dp_prepare_ok = false;
         assert(kms_hw_commit_head(&dev, &c) == -EIO);
-        assert(detach_kickoff_calls == ko_snap && link_train_calls == lt_snap);
+        assert(detach_kickoff_calls == ko_snap && win_kickoff_calls == win_snap &&
+               link_train_calls == lt_snap);
         assert(dev.heads[0].hw_detach_pending && dev.heads[0].hw_sor_claimed &&
                dev.heads[0].hw_sor == 2U);
         mock_dp_prepare_ok = true;
@@ -4781,6 +4813,26 @@ int main(void) {{
         win_before = win_kickoff_calls;
         assert(kms_hw_commit_head(&dev, &c) == -EINVAL);
         assert(c.primary_submitted == 0U && win_kickoff_calls == win_before);
+
+        /* Pre-submission hardware vblank capture (PRRT_kwDOV-kH5s7Dw-0K):
+         * Hard-IRQ captures vblank 56 while threaded delivery has not yet advanced
+         * heads[0].hw_vblank_seq past 55. Submission returns capture seq 56 (not 55),
+         * and delayed delivery of capture seq 56 sets hw_vblank_seq to 56 (NOT 57)! */
+        dev.rm_open = true;
+        dev.heads[0].vblank_irq_slot = 0;
+        dev.heads[0].hw_vblank_seq.counter = 55;
+        mock_hw_vblank_capture_seq = 56ULL;
+        c.primary_mem = NULL; c.primary_dma_addr = 0x80000000ULL; c.fb_offset = 0U;
+        assert(kms_hw_commit_head(&dev, &c) == 0);
+        assert(c.primary_submitted == 1U && c.hw_vblank_seq == 56ULL);
+        kms_vblank_irq_trampoline((unsigned long)&dev, 0U, 56ULL);
+        assert(dev.heads[0].hw_vblank_seq.counter == 56);
+        /* Coalesced/duplicate delivery of 56 must stay at 56; next real capture 57 advances to 57. */
+        kms_vblank_irq_trampoline((unsigned long)&dev, 0U, 56ULL);
+        assert(dev.heads[0].hw_vblank_seq.counter == 56);
+        kms_vblank_irq_trampoline((unsigned long)&dev, 0U, 57ULL);
+        assert(dev.heads[0].hw_vblank_seq.counter == 57);
+        dev.rm_open = false;
     }}
     return 0;
 }}

@@ -20,7 +20,7 @@ enum { NV_RS_KMS_CONN_DP=1, NV_RS_KMS_CONN_HDMI=2, NV_RS_KMS_CONN_EDP=3, NV_RS_K
 #define EBUSY 16
 struct nv_rs_kms_device { u32 h_client; };
 static bool dp_ok = true;
-static u32 protocol, query_rc, dp_calls, hdmi_calls, frl_calls;
+static u32 protocol, query_rc, dp_prep_calls, dp_calls, hdmi_calls, frl_calls;
 static u32 kms_rm_control(u32 client, u32 object, u32 cmd, u8 *p, u32 len) {
     u32 sor_type = 2;
     assert(client && object && cmd == NV0073_CMD_SPECIFIC_OR_GET_INFO && len == 56);
@@ -28,7 +28,7 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, u8 *p, u32 len) {
     memcpy(p + 0x10, &protocol, 4);
     return query_rc;
 }
-#define kms_dp_prepare_link_gsp(...) true
+#define kms_dp_prepare_link_gsp(...) (dp_prep_calls++, true)
 #define kms_hw_quiesce_sor_heads(...) true
 #define kms_train_dp_link_prepared_gsp(...) (dp_calls++, dp_ok)
 #define kms_enable_hdmi_gsp(...) ((void)hdmi_calls++)
@@ -39,9 +39,9 @@ int main(void) {
     for (u32 port = NV_RS_KMS_CONN_DP; port <= NV_RS_KMS_CONN_EDP; port += 2) {
         const u32 wire[] = {1, 2, 5, 8, 9}; /* single/dual TMDS, then DP A and B */
         for (u32 i = 0; i < 5; i++) {
-            protocol = wire[i]; dp_calls = hdmi_calls = frl_calls = 0;
+            protocol = wire[i]; dp_prep_calls = dp_calls = hdmi_calls = frl_calls = 0;
             assert(setup_link(port, 148500000));
-            assert(dp_calls == (i >= 3) && hdmi_calls == 0 && frl_calls == 0);
+            assert(dp_prep_calls == (i >= 3) && dp_calls == (i >= 3) && hdmi_calls == 0 && frl_calls == 0);
         }
     }
     const struct { u64 tmds_hz; u32 frl; } hdmi[] = {
@@ -49,20 +49,23 @@ int main(void) {
     };
     protocol = 1;
     for (u32 i = 0; i < sizeof(hdmi) / sizeof(hdmi[0]); i++) {
-        dp_calls = hdmi_calls = frl_calls = 0;
+        dp_prep_calls = dp_calls = hdmi_calls = frl_calls = 0;
         assert(setup_link(NV_RS_KMS_CONN_HDMI, hdmi[i].tmds_hz));
-        assert(hdmi_calls == 1 && frl_calls == hdmi[i].frl && dp_calls == 0);
+        assert(hdmi_calls == 1 && frl_calls == hdmi[i].frl && dp_prep_calls == 0 && dp_calls == 0);
     }
-    assert(setup_link(NV_RS_KMS_CONN_DVI, 148500000) && dp_calls == 0);
+    dp_prep_calls = dp_calls = 0;
+    assert(setup_link(NV_RS_KMS_CONN_DVI, 148500000) && dp_prep_calls == 0 && dp_calls == 0);
     dp_ok = false;
     protocol = 8;
-    assert(!setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_calls == 1);
+    dp_prep_calls = dp_calls = 0;
+    assert(!setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_prep_calls == 1 && dp_calls == 1);
     protocol = 1;
-    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_calls == 1);
+    dp_prep_calls = dp_calls = 0;
+    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_prep_calls == 0 && dp_calls == 0);
     dp_ok = true;
-    dp_calls = 0;
+    dp_prep_calls = dp_calls = 0;
     query_rc = 1;
-    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_calls == 1);
+    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_prep_calls == 1 && dp_calls == 1);
 }
 '''
 

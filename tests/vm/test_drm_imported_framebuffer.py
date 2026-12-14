@@ -187,10 +187,15 @@ class ImportedFramebufferTest(unittest.TestCase):
 
     def test_crtc_retains_scanout_fb_on_disable_failure(self):
         source = DRIVER.read_text()
+        retire_vblanks_def = next(
+            line for line in source.splitlines()
+            if line.startswith("#define NV_RS_FB_RETIRE_VBLANKS ")
+        )
         extracted = [
             definition(source, "struct nv_rs_drm_fb_retire_slot {", "\n};"),
             definition(source, "struct nv_rs_drm_fb {", "\n};"),
             definition(source, "struct nv_rs_drm_crtc {", "\n};"),
+            retire_vblanks_def,
             definition(source, "static struct drm_framebuffer *nv_rs_plane_old_fb(", "\n}"),
             definition(source, "static void nv_rs_crtc_retain_quiesce_fbs(", "\n}"),
             definition(source, "static void nv_rs_crtc_release_quiesce_fbs(", "\n}"),
@@ -597,16 +602,21 @@ int main(void) {
     assert(nv_dev.crtcs[0].pending_quiesce_fb == NULL);
     assert(!list_empty(&nv_dev.crtcs[0].retiring_fbs));
     assert(fb1.base.refs == 1 && fb2.base.refs == 1);
-    /* atomic_enable turns vblank on and arms retirement for mock_hw_vblank_seq + 1. */
+    /* atomic_enable turns vblank on and arms retirement for mock_hw_vblank_seq + 2. */
     nv_rs_crtc_atomic_enable(&nv_dev.crtcs[0].base, &st);
     assert(vblank_refs == 2); /* fb1 + cur_fb */
     /* Synthetic timer vblank ticks MUST NOT retire! */
-    nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], false, mock_hw_vblank_seq + 1ULL);
+    nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], false, mock_hw_vblank_seq + 2ULL);
     assert(!nv_dev.crtcs[0].retire_work.pending && fb1.base.refs == 1 && cur_fb.base.refs == 1);
     /* Real HW callback at current (pre-next) sequence MUST NOT retire yet. */
     nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
     assert(!nv_dev.crtcs[0].retire_work.pending && fb1.base.refs == 1 && cur_fb.base.refs == 1);
-    /* Next real HW vblank retires fb1 & cur_fb cleanly via retire_work! */
+    /* First post-submission HW vblank (+1) can still belong to an in-flight pre-submission
+     * edge or race with Window FE DMA fetch, so it MUST NOT retire yet! */
+    mock_hw_vblank_seq++;
+    nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+    assert(!nv_dev.crtcs[0].retire_work.pending && fb1.base.refs == 1 && cur_fb.base.refs == 1);
+    /* Second post-submission HW vblank (+2) retires fb1 & cur_fb cleanly via retire_work! */
     mock_hw_vblank_seq++;
     nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
     assert(nv_dev.crtcs[0].retire_work.pending);
@@ -616,8 +626,8 @@ int main(void) {
     assert(fb1.base.refs == 0 && cur_fb.base.refs == 0 && vblank_refs == 0 && dev.refs == 1);
 
     /* 5a. Same-mode active recovery flip: A(fb1)->B(fb2) fails, then advance plane state to
-     * B(fb2)->C(fb3) while CRTC stays active. fb1 stays referenced on synthetic vblank and at
-     * current HW vblank seq, then retires on the next real HW vblank while CRTC stays active! */
+     * B(fb2)->C(fb3) while CRTC stays active. fb1 stays referenced on synthetic vblank, at
+     * current HW vblank seq, and on +1, then retires on +2 real HW vblank while CRTC stays active! */
     fb1.base.refs = 1;
     fb2.base.refs = 1;
     fb3.base.refs = 1;
@@ -638,11 +648,13 @@ int main(void) {
     nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
     assert(nv_dev.crtcs[0].pending_quiesce_fb == NULL);
     assert(fb1.base.refs == 1 && vblank_refs == 1 && !list_empty(&nv_dev.crtcs[0].retiring_fbs));
-    /* Synthetic vblank and current HW vblank seq MUST keep fb1 referenced. */
-    nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], false, mock_hw_vblank_seq + 1ULL);
+    /* Synthetic vblank, current HW vblank seq, and first (+1) HW vblank MUST keep fb1 referenced. */
+    nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], false, mock_hw_vblank_seq + 2ULL);
+    nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+    mock_hw_vblank_seq++;
     nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
     assert(!nv_dev.crtcs[0].retire_work.pending && fb1.base.refs == 1);
-    /* Next real HW vblank releases fb1 while CRTC stays active! */
+    /* Second (+2) real HW vblank releases fb1 while CRTC stays active! */
     mock_hw_vblank_seq++;
     nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
     assert(nv_dev.crtcs[0].retire_work.pending);
@@ -707,7 +719,7 @@ int main(void) {
     nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
     assert(nv_dev.crtcs[0].pending_quiesce_fb == NULL);
     assert(fb1.base.refs == 1 && vblank_refs == 1);
-    assert(fb1.retire[0][0].retire_vblank == mock_hw_vblank_seq + 1ULL &&
+    assert(fb1.retire[0][0].retire_vblank == mock_hw_vblank_seq + NV_RS_FB_RETIRE_VBLANKS &&
            fb1.retire[0][0].retire_vblank > orig_retire_vb);
     /* Subsequent failed C->D flip cleanly retains C! */
     old_ps.fb = &fb3.base;
@@ -750,6 +762,48 @@ int main(void) {
     assert(!fb1.retire[0][0].queued && fb1.retire[1][0].queued && fb1.base.refs == 1 && vblank_refs == 1);
     nv_rs_crtc_atomic_disable(&nv_dev.crtcs[1].base, &st);
     assert(!fb1.retire[1][0].queued && fb1.base.refs == 0 && vblank_refs == 0);
+
+    /* 5e. Pre-submission captured vblank delivered AFTER replacement submission (PRRT_kwDOV-kH5s7Dw-0K):
+     * Hard-IRQ captured vblank N+1 before submission while DRM still holds hw_vblank_seq == N.
+     * Replacement commit samples capture_seq == N+1; delayed delivery of N+1 and an in-flight
+     * N+2 MUST NOT retire fb1; only N+3 (submit_seq + 2) retires fb1! */
+    nv_rs_crtc_atomic_enable(&nv_dev.crtcs[0].base, &st);
+    fb1.base.refs = 1;
+    old_crtc_st.active = true;
+    old_ps.fb = &fb1.base;
+    new_ps.fb = &fb2.base;
+    old_cs.fb = NULL;
+    new_cs.fb = NULL;
+    mock_commit_rc = -EIO;
+    nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+    drm_framebuffer_put(&fb1.base);
+    assert(nv_dev.crtcs[0].pending_quiesce_fb == &fb1.base && fb1.base.refs == 1);
+    {
+        u64 pre_submit_drm_seq = nv_dev.crtcs[0].hw_vblank_seq;
+        /* Hard-IRQ captures pre-submission vblank (N+1) before threaded delivery reaches DRM. */
+        u64 pre_submit_capture_seq = pre_submit_drm_seq + 1ULL;
+        mock_hw_vblank_seq = pre_submit_capture_seq;
+        old_ps.fb = &fb2.base;
+        new_ps.fb = &fb3.base;
+        mock_commit_rc = 0;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        assert(nv_dev.crtcs[0].pending_quiesce_fb == NULL);
+        assert(fb1.retire[0][0].queued && fb1.retire[0][0].retire_vblank == pre_submit_capture_seq + 2ULL);
+        /* Delayed delivery of the pre-submission captured vblank (N+1) MUST NOT retire fb1! */
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, pre_submit_capture_seq);
+        assert(!nv_dev.crtcs[0].retire_work.pending && fb1.base.refs == 1);
+        /* First post-submission capture (N+2) MUST ALSO keep fb1 pinned (guards in-flight edge/DMA race). */
+        mock_hw_vblank_seq = pre_submit_capture_seq + 1ULL;
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+        assert(!nv_dev.crtcs[0].retire_work.pending && fb1.base.refs == 1);
+        /* Second post-submission capture (N+3) confirms replacement and retires fb1! */
+        mock_hw_vblank_seq = pre_submit_capture_seq + 2ULL;
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+        assert(nv_dev.crtcs[0].retire_work.pending);
+        nv_dev.crtcs[0].retire_work.pending = false;
+        nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
+        assert(list_empty(&nv_dev.crtcs[0].retiring_fbs) && fb1.base.refs == 0 && vblank_refs == 0);
+    }
 
     /* 6. Device teardown drain:
      * (a) When disable retry succeeds (rc == 0), drops retained FB without transferring backing.

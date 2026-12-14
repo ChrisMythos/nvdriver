@@ -3561,6 +3561,14 @@ static void nv_rs_crtc_release_quiesce_fbs(struct nv_rs_drm_crtc *nv_crtc)
 		drm_framebuffer_put(cursor_fb);
 }
 
+/* Require two hardware-captured vblanks past the post-submission capture
+ * sequence before retiring a replaced scanout FB: submit_seq + 1 can still
+ * belong to a hardware vblank edge raised just before PUT/CursorImm kickoff
+ * (whose MSI had not yet reached ack_disp) or racing with Window FE DMA fetch,
+ * whereas submit_seq + 2 occurs strictly after the W1C clear of submit_seq + 1
+ * and therefore strictly after submission has latched into Window ARMED state. */
+#define NV_RS_FB_RETIRE_VBLANKS 2ULL
+
 static void nv_rs_crtc_enqueue_retiring_fb_locked(struct nv_rs_drm_crtc *nv_crtc,
 						  struct drm_framebuffer **slot,
 						  unsigned int plane_kind,
@@ -3590,7 +3598,7 @@ static void nv_rs_crtc_enqueue_retiring_fb_locked(struct nv_rs_drm_crtc *nv_crtc
 	base_seq = nv_crtc->hw_vblank_seq;
 	if ((s64)(submit_hw_vblank_seq - base_seq) > 0)
 		base_seq = submit_hw_vblank_seq;
-	target_vblank = base_seq + 1ULL;
+	target_vblank = base_seq + NV_RS_FB_RETIRE_VBLANKS;
 	if (rslot->queued) {
 		/* Already queued on this (head, plane_kind): bump the retirement
 		 * sequence without double-referencing the FB or leaking a vblank ref. */
@@ -3667,8 +3675,8 @@ static void nv_rs_crtc_arm_retiring_vblanks(struct nv_rs_drm_crtc *nv_crtc)
 			continue;
 		if (drm_crtc_vblank_get(&nv_crtc->base) == 0) {
 			spin_lock_irqsave(&nv_crtc->retiring_lock, flags);
-			if ((s64)(rslot->retire_vblank - (nv_crtc->hw_vblank_seq + 1ULL)) < 0)
-				rslot->retire_vblank = nv_crtc->hw_vblank_seq + 1ULL;
+			if ((s64)(rslot->retire_vblank - (nv_crtc->hw_vblank_seq + NV_RS_FB_RETIRE_VBLANKS)) < 0)
+				rslot->retire_vblank = nv_crtc->hw_vblank_seq + NV_RS_FB_RETIRE_VBLANKS;
 			rslot->vblank_ref = true;
 			spin_unlock_irqrestore(&nv_crtc->retiring_lock, flags);
 		}

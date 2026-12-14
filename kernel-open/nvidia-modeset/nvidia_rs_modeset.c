@@ -60,6 +60,7 @@ extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
 					       unsigned long callback_fn,
 					       unsigned long user_data);
 extern bool nv_rs_modeset_unregister_irq_callback(u32 slot);
+extern u64 nv_rs_modeset_hw_vblank_seq(u32 gpu_id, u32 head);
 extern int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 size, u64 align, u32 flags,
 				    struct nv_rs_modeset_vram_alloc *out);
 extern void nv_rs_modeset_vram_free(u32 gpu_id, u64 token);
@@ -1197,13 +1198,38 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	}
 }
 
-static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head)
+static u64 kms_head_hw_vblank_seq(struct nv_rs_kms_device *dev, u32 head)
+{
+	u64 seq = (u64)atomic64_read(&dev->heads[head].hw_vblank_seq);
+
+	if (dev->rm_open) {
+		u64 cap = nv_rs_modeset_hw_vblank_seq(dev->gpu_id, head);
+
+		if ((s64)(cap - seq) > 0)
+			seq = cap;
+	}
+	return seq;
+}
+
+static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head, u64 capture_seq)
 {
 	struct nv_rs_kms_device *dev = (struct nv_rs_kms_device *)user_data;
 
 	if (!dev || head >= NV_RS_KMS_MAX_HEADS)
 		return;
-	atomic64_inc(&dev->heads[head].hw_vblank_seq);
+	if (capture_seq != 0ULL) {
+		s64 cur = atomic64_read(&dev->heads[head].hw_vblank_seq);
+
+		while ((s64)(capture_seq - (u64)cur) > 0) {
+			s64 old = atomic64_cmpxchg(&dev->heads[head].hw_vblank_seq,
+						   cur, (s64)capture_seq);
+			if (old == cur)
+				break;
+			cur = old;
+		}
+	} else {
+		atomic64_inc(&dev->heads[head].hw_vblank_seq);
+	}
 	smp_mb__after_atomic();
 	atomic_set(&dev->heads[head].hw_vblank_seen, 1);
 	smp_mb__after_atomic();
@@ -1215,10 +1241,11 @@ static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head)
 
 static void nv_rs_modeset_broadcast_hotplug_event(u32 gpu_id, u32 dpy_mask);
 
-static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
+static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask, u64 event_seq)
 {
 	struct nv_rs_kms_device *dev = (struct nv_rs_kms_device *)user_data;
 
+	(void)event_seq;
 	if (!dev)
 		return;
 	nv_rs_modeset_broadcast_hotplug_event(dev->gpu_id, dpy_mask);
@@ -6518,7 +6545,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	if (commit->cursor_mem && dev->cursor_ready[head] &&
 	    dev->caps.cursor_channel_class != 0)
 		kms_hw_cursor_imm_move(dev, head, commit->cursor_x, commit->cursor_y);
-	commit->hw_vblank_seq = (u64)atomic64_read(&hs->hw_vblank_seq);
+	commit->hw_vblank_seq = kms_head_hw_vblank_seq(dev, head);
 	return 0;
 }
 
@@ -9225,7 +9252,7 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 		unsigned long flags;
 
 		waiter->is_hw = kms_dev->has_physical_connectors;
-		waiter->arm_seq = (u64)atomic64_read(&hs->hw_vblank_seq);
+		waiter->arm_seq = kms_head_hw_vblank_seq(kms_dev, req[2]);
 		list_add_tail(&waiter->link, &hs->vblank_waiters);
 		spin_lock_irqsave(&hs->vblank_work_lock, flags);
 		atomic_inc(&hs->vblank_waiters_count);
