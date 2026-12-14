@@ -6981,12 +6981,7 @@ fn disp_instmem_bind(
                 // Match `dispchnBindCtx_IMPL` (0x1a5c1d..0x1a5cb2): ISO ctx dmas must be 4K aligned.
                 return 0x37; // NV_ERR_INVALID_OBJECT_BUFFER
             }
-            let avail = bytes - ctxdma_offset;
-            let lim = if ctxdma_limit != 0 {
-                ctxdma_limit.min(avail.saturating_sub(1))
-            } else {
-                avail.saturating_sub(1)
-            };
+            let lim = clipped_ctxdma_limit(ctxdma_limit, bytes, ctxdma_offset);
             let bl = match kind_mode {
                 1 => true,
                 2 => false,
@@ -7000,13 +6995,7 @@ fn disp_instmem_bind(
             if mem.size == 0 || ctxdma_offset >= mem.size {
                 return ST_INVALID_ARGUMENT;
             }
-            let avail = mem.size - ctxdma_offset;
-            let max_lim = avail - 1;
-            let lim = if ctxdma_limit != 0 {
-                ctxdma_limit.min(max_lim)
-            } else {
-                max_lim
-            };
+            let lim = clipped_ctxdma_limit(ctxdma_limit, mem.size, ctxdma_offset);
             let phys = match sysmem_contiguous_dma(
                 gpu_id,
                 pages,
@@ -7246,6 +7235,18 @@ fn disp_instmem_unbind_client(g: &mut Ga10xGpu, client: u32) {
     }
 }
 
+/// Clips a stored ContextDma limit to the backing allocation bounds from `offset`,
+/// matching `disp_instmem_bind` (`0` means "full remaining allocation").
+#[inline]
+fn clipped_ctxdma_limit(stored_limit: u64, size: u64, offset: u64) -> u64 {
+    let max_lim = size.saturating_sub(offset).saturating_sub(1);
+    if stored_limit != 0 {
+        stored_limit.min(max_lim)
+    } else {
+        max_lim
+    }
+}
+
 /// Validates that `[base, base + lim]` fits within `[mem_base, mem_base + mem_size)` and
 /// returns the backing-relative `(offset, limit)` pair used by ContextDma binds.
 fn validate_ctxdma_range(mem_base: u64, mem_size: u64, base: u64, lim: u64) -> Option<(u64, u64)> {
@@ -7356,11 +7357,7 @@ fn resolve_node_ctxdma(
                 ..
             } => {
                 let sw_off = entry.ctxdma_offset;
-                let sw_lim = if entry.ctxdma_limit != 0 {
-                    entry.ctxdma_limit
-                } else {
-                    bytes.saturating_sub(sw_off).saturating_sub(1)
-                };
+                let sw_lim = clipped_ctxdma_limit(entry.ctxdma_limit, bytes, sw_off);
                 Some((
                     NodeCtxdmaBacking::Contiguous {
                         mem_base: offset,
@@ -7380,11 +7377,7 @@ fn resolve_node_ctxdma(
                 if let Ok(mem_base) = sysmem_contiguous_dma(gpu_id, pages, contiguous, 0, mem.size)
                 {
                     let sw_off = entry.ctxdma_offset;
-                    let sw_lim = if entry.ctxdma_limit != 0 {
-                        entry.ctxdma_limit
-                    } else {
-                        mem.size.saturating_sub(sw_off).saturating_sub(1)
-                    };
+                    let sw_lim = clipped_ctxdma_limit(entry.ctxdma_limit, mem.size, sw_off);
                     Some((
                         NodeCtxdmaBacking::Contiguous {
                             mem_base,
@@ -7395,12 +7388,7 @@ fn resolve_node_ctxdma(
                     ))
                 } else if entry.ctxdma_offset < mem.size {
                     let sw_off = entry.ctxdma_offset;
-                    let avail = mem.size - sw_off;
-                    let sw_lim = if entry.ctxdma_limit != 0 {
-                        entry.ctxdma_limit.min(avail.saturating_sub(1))
-                    } else {
-                        avail.saturating_sub(1)
-                    };
+                    let sw_lim = clipped_ctxdma_limit(entry.ctxdma_limit, mem.size, sw_off);
                     sysmem_contiguous_dma(gpu_id, pages, false, sw_off, sw_lim.saturating_add(1))
                         .ok()
                         .map(|cur_base| {
@@ -7438,11 +7426,7 @@ fn resolve_modeset_ctxdma(client: u32, h_ctxdma: u32) -> Option<Option<(u64, u64
             .find(|m| m.used && m.client == client && m.h_mem == c.h_mem)
             .map(|m| {
                 let sw_off = c.offset;
-                let sw_lim = if c.limit != 0 {
-                    c.limit
-                } else {
-                    m.size.saturating_sub(sw_off).saturating_sub(1)
-                };
+                let sw_lim = clipped_ctxdma_limit(c.limit, m.size, sw_off);
                 (m.phys_addr, m.size, sw_off, sw_lim)
             });
         Some(range)
@@ -7477,6 +7461,73 @@ fn sync_ctxdma_bind_inputs(
     }
 }
 
+struct PreparedCtxdmaUpdate {
+    base: u64,
+    end: u64,
+    node_update: Option<(u64, u64)>,
+    ms_update: Option<(u64, u64)>,
+}
+
+fn prepare_ctxdma_update(
+    node: &Node,
+    gpu_id: u32,
+    client: u32,
+    h_ctxdma: u32,
+    params: &[u8],
+    old_base: u64,
+    old_end: u64,
+) -> Result<PreparedCtxdmaUpdate, u32> {
+    let flags = rd(params, 0x20);
+    let node_info = resolve_node_ctxdma(node, gpu_id, client, h_ctxdma);
+    let ms_info = resolve_modeset_ctxdma(client, h_ctxdma);
+    // Preserve exact software base/limit from host tracking when a flag bit is
+    // clear rather than deriving them from the 256B-truncated descriptor words.
+    let (cur_base, cur_lim) = match (&node_info, ms_info.flatten()) {
+        (Some(Some((_, cb, cl))), _) => (*cb, *cl),
+        (_, Some((mb, _, off, lim))) => (mb.saturating_add(off), lim),
+        (_, None) => (old_base, old_end.saturating_sub(old_base)),
+    };
+    let base = if flags & 1 != 0 {
+        u64::from(rd(params, 0)) | (u64::from(rd(params, 4)) << 32)
+    } else {
+        cur_base
+    };
+    let new_lim = if flags & 2 != 0 {
+        u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32)
+    } else {
+        cur_lim
+    };
+    let Some(end) = base.checked_add(new_lim) else {
+        return Err(ST_INVALID_ARGUMENT);
+    };
+    // Reject ranges outside the backing BEFORE mutating hardware or cached state
+    // so subsequent binds never observe a descriptor/host-range mismatch.
+    let node_update = match node_info {
+        Some(Some((backing, _, _))) => {
+            match validate_node_ctxdma_update(gpu_id, &backing, base, new_lim) {
+                Some(r) => Some(r),
+                None => return Err(ST_INVALID_ARGUMENT),
+            }
+        }
+        Some(None) => return Err(ST_INVALID_ARGUMENT),
+        None => None,
+    };
+    let ms_update = match ms_info {
+        Some(Some((mb, ms, _, _))) => match validate_ctxdma_range(mb, ms, base, new_lim) {
+            Some(r) => Some(r),
+            None => return Err(ST_INVALID_ARGUMENT),
+        },
+        Some(None) => return Err(ST_INVALID_ARGUMENT),
+        None => None,
+    };
+    Ok(PreparedCtxdmaUpdate {
+        base,
+        end,
+        node_update,
+        ms_update,
+    })
+}
+
 /// Updates an existing `NV01_CONTEXT_DMA` descriptor in `disp_instmem_pa` (`0x0002_0101`).
 #[inline(never)]
 fn disp_instmem_update(
@@ -7508,52 +7559,19 @@ fn disp_instmem_update(
         // descriptor and exact software range untouched.
         return 0;
     }
-    let node_info = resolve_node_ctxdma(node, gpu_id, client, h_ctxdma);
-    let ms_info = resolve_modeset_ctxdma(client, h_ctxdma);
     let desc_pa = g.disp_instmem_pa + (u64::from(idx) << 5);
     let old_base =
         (u64::from(g.mem.rd32(desc_pa + 4)) << 8) | (u64::from(g.mem.rd32(desc_pa + 8)) << 40);
     let old_end =
         (u64::from(g.mem.rd32(desc_pa + 12)) << 8) | (u64::from(g.mem.rd32(desc_pa + 16)) << 40);
-    // Preserve exact software base/limit from host tracking when a flag bit is
-    // clear rather than deriving them from the 256B-truncated descriptor words.
-    let (cur_base, cur_lim) = match (&node_info, ms_info.flatten()) {
-        (Some(Some((_, cb, cl))), _) => (*cb, *cl),
-        (_, Some((mb, _, off, lim))) => (mb.saturating_add(off), lim),
-        (_, None) => (old_base, old_end.saturating_sub(old_base)),
-    };
-    let base = if flags & 1 != 0 {
-        u64::from(rd(params, 0)) | (u64::from(rd(params, 4)) << 32)
-    } else {
-        cur_base
-    };
-    let new_lim = if flags & 2 != 0 {
-        u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32)
-    } else {
-        cur_lim
-    };
-    let Some(end) = base.checked_add(new_lim) else {
-        return ST_INVALID_ARGUMENT;
-    };
-    // Reject ranges outside the backing BEFORE mutating hardware or cached state
-    // so subsequent binds never observe a descriptor/host-range mismatch.
-    let node_update = match node_info {
-        Some(Some((backing, _, _))) => {
-            match validate_node_ctxdma_update(gpu_id, &backing, base, new_lim) {
-                Some(r) => Some(r),
-                None => return ST_INVALID_ARGUMENT,
-            }
-        }
-        Some(None) => return ST_INVALID_ARGUMENT,
-        None => None,
-    };
-    let ms_update = match ms_info {
-        Some(Some((mb, ms, _, _))) => match validate_ctxdma_range(mb, ms, base, new_lim) {
-            Some(r) => Some(r),
-            None => return ST_INVALID_ARGUMENT,
-        },
-        Some(None) => return ST_INVALID_ARGUMENT,
-        None => None,
+    let PreparedCtxdmaUpdate {
+        base,
+        end,
+        node_update,
+        ms_update,
+    } = match prepare_ctxdma_update(node, gpu_id, client, h_ctxdma, params, old_base, old_end) {
+        Ok(u) => u,
+        Err(st) => return st,
     };
     let w1 = (base >> 8) as u32;
     let w2 = (base >> 40) as u32;
@@ -11387,20 +11405,22 @@ mod tests {
         assert_eq!(unsafe { nv_rs_test_fast_nonstall_posted_count(0x1002) }, 1);
     }
 
-    #[test]
-    fn disp_instmem_update_checks_actual_dma_contiguity_for_sysmem() {
+    fn test_ctxdma_entry(
+        gpu: u32,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        h_mem: u32,
+        offset: u64,
+        limit: u64,
+    ) -> nv_rs_core::rmapi::gpu::Entry {
         use nv_rs_core::rmapi::gpu::{Entry, Kind};
-        use nv_rs_core::rmapi::memory::{Backing, Object};
         use nv_rs_core::rmapi::providers::kernel_rc::Requests;
 
-        let gpu = 0x0007_0041u32;
-        let client = 0xc1e0_0041u32;
-        let dev = 0x0080_0041u32;
-
-        let make_ctx_entry = |handle: u32, h_mem: u32, offset: u64, limit: u64| Entry {
+        Entry {
             client,
             handle,
-            parent: dev,
+            parent,
             kind: Kind::ContextDma,
             gpu_id: gpu,
             instance: h_mem,
@@ -11418,8 +11438,20 @@ mod tests {
             ctxdma_offset: offset,
             ctxdma_limit: limit,
             is_notifier: false,
-        };
-        let make_sysmem = |handle: u32, pages: u64, size: u64, contiguous: bool| Object {
+        }
+    }
+
+    fn test_sysmem_object(
+        gpu: u32,
+        client: u32,
+        handle: u32,
+        pages: u64,
+        size: u64,
+        contiguous: bool,
+    ) -> nv_rs_core::rmapi::memory::Object {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+
+        Object {
             client,
             handle,
             gpu,
@@ -11435,27 +11467,70 @@ mod tests {
             },
             p2p: 0,
             duped: false,
-        };
+        }
+    }
+
+    fn test_vidmem_object(
+        gpu: u32,
+        client: u32,
+        handle: u32,
+        offset: u64,
+        bytes: u64,
+    ) -> nv_rs_core::rmapi::memory::Object {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+
+        Object {
+            client,
+            handle,
+            gpu,
+            size: bytes,
+            backing: Backing::Video {
+                offset,
+                bytes,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            duped: false,
+        }
+    }
+
+    fn test_ctxdma_update_params(base: u64, limit: u64, flags: u32) -> [u8; 0x24] {
+        let mut params = [0u8; 0x24];
+        wr(&mut params, 0, base as u32);
+        wr(&mut params, 4, (base >> 32) as u32);
+        wr(&mut params, 8, limit as u32);
+        wr(&mut params, 12, (limit >> 32) as u32);
+        wr(&mut params, 0x20, flags);
+        params
+    }
+
+    #[test]
+    fn disp_instmem_update_checks_actual_dma_contiguity_for_sysmem() {
+        let gpu = 0x0007_0041u32;
+        let client = 0xc1e0_0041u32;
+        let dev = 0x0080_0041u32;
 
         let mut node = Node::new();
         // 1) One-page System allocation with contiguous=false (at 0x10_0000, size 0x1000).
         let (h_mem_1p, h_ctx_1p) = (0x3e01u32, 0x0201u32);
         node.classes
             .memory
-            .insert(make_sysmem(h_mem_1p, 0x10_0000, 0x1000, false))
+            .insert(test_sysmem_object(gpu, client, h_mem_1p, 0x10_0000, 0x1000, false))
             .unwrap();
         node.classes
-            .insert_entry(make_ctx_entry(h_ctx_1p, h_mem_1p, 0, 0xfff))
+            .insert_entry(test_ctxdma_entry(gpu, client, dev, h_ctx_1p, h_mem_1p, 0, 0xfff))
             .unwrap();
 
         // 2) Two-page System allocation with contiguous=false whose pages ARE contiguous.
         let (h_mem_2c, h_ctx_2c) = (0x3e02u32, 0x0202u32);
         node.classes
             .memory
-            .insert(make_sysmem(h_mem_2c, 0x20_0000, 0x2000, false))
+            .insert(test_sysmem_object(gpu, client, h_mem_2c, 0x20_0000, 0x2000, false))
             .unwrap();
         node.classes
-            .insert_entry(make_ctx_entry(h_ctx_2c, h_mem_2c, 0, 0xfff))
+            .insert_entry(test_ctxdma_entry(gpu, client, dev, h_ctx_2c, h_mem_2c, 0, 0xfff))
             .unwrap();
 
         // 3) Two-page System allocation with contiguous=false whose pages are NON-contiguous
@@ -11463,10 +11538,10 @@ mod tests {
         let (h_mem_2d, h_ctx_2d) = (0x3e03u32, 0x0203u32);
         node.classes
             .memory
-            .insert(make_sysmem(h_mem_2d, 0x30_0001, 0x2000, false))
+            .insert(test_sysmem_object(gpu, client, h_mem_2d, 0x30_0001, 0x2000, false))
             .unwrap();
         node.classes
-            .insert_entry(make_ctx_entry(h_ctx_2d, h_mem_2d, 0, 0xfff))
+            .insert_entry(test_ctxdma_entry(gpu, client, dev, h_ctx_2d, h_mem_2d, 0, 0xfff))
             .unwrap();
 
         // 1a) Exact CodeRabbit case: 1-page contiguous=false at 0x10_0000, flags=2, limit=0x7ff -> accepted.
@@ -11511,5 +11586,143 @@ mod tests {
         sync_ctxdma_bind_inputs(&mut node, client, h_ctx_2d, upd_p1, None);
         let e3 = node.classes.find(client, h_ctx_2d).unwrap();
         assert_eq!((e3.ctxdma_offset, e3.ctxdma_limit), (0x1000, 0x7ff));
+    }
+
+    #[test]
+    fn disp_instmem_update_clips_stored_limit_on_base_only_update() {
+        let gpu = 0x0007_0042u32;
+        let client = 0xc1e0_0042u32;
+        let dev = 0x0080_0042u32;
+
+        let mut node = Node::new();
+        // 1) 4 KiB Video backing at 0x10_0000 with oversized stored ctxdma_limit (0x1fff).
+        let (h_vid, h_ctx_vid) = (0x4001u32, 0x0301u32);
+        node.classes
+            .memory
+            .insert(test_vidmem_object(gpu, client, h_vid, 0x10_0000, 0x1000))
+            .unwrap();
+        node.classes
+            .insert_entry(test_ctxdma_entry(gpu, client, dev, h_ctx_vid, h_vid, 0, 0x1fff))
+            .unwrap();
+
+        // 2) 4 KiB contiguous System backing at 0x20_0000 with oversized stored ctxdma_limit (0x1fff).
+        let (h_sys, h_ctx_sys) = (0x4002u32, 0x0302u32);
+        node.classes
+            .memory
+            .insert(test_sysmem_object(gpu, client, h_sys, 0x20_0000, 0x1000, true))
+            .unwrap();
+        node.classes
+            .insert_entry(test_ctxdma_entry(gpu, client, dev, h_ctx_sys, h_sys, 0, 0x1fff))
+            .unwrap();
+
+        // 3) 8 KiB Video backing at 0x30_0000 bound at offset 0x1000 with oversized stored limit 0x3fff.
+        let (h_vid2, h_ctx_vid2) = (0x4003u32, 0x0303u32);
+        node.classes
+            .memory
+            .insert(test_vidmem_object(gpu, client, h_vid2, 0x30_0000, 0x2000))
+            .unwrap();
+        node.classes
+            .insert_entry(test_ctxdma_entry(
+                gpu,
+                client,
+                dev,
+                h_ctx_vid2,
+                h_vid2,
+                0x1000,
+                0x3fff,
+            ))
+            .unwrap();
+
+        for (h_ctx, base) in [(h_ctx_vid, 0x10_0000u64), (h_ctx_sys, 0x20_0000u64)] {
+            // Resolver clips the stored oversized limit to the 4 KiB backing (0xfff), matching bind.
+            let (_, cur_base, cur_lim) = resolve_node_ctxdma(&node, gpu, client, h_ctx)
+                .expect("entry exists")
+                .expect("backing must resolve");
+            assert_eq!((cur_base, cur_lim), (base, 0xfff));
+
+            // Base-only UPDATE (flags=1) preserves the clipped 0xfff limit and succeeds.
+            let p_base_only = test_ctxdma_update_params(base, 0, 1);
+            let upd = prepare_ctxdma_update(
+                &node,
+                gpu,
+                client,
+                h_ctx,
+                &p_base_only,
+                base,
+                base + 0xfff,
+            )
+            .expect("base-only flags=1 update must succeed with clipped stored limit");
+            assert_eq!(upd.base, base);
+            assert_eq!(upd.end, base + 0xfff);
+            assert_eq!(upd.node_update, Some((0, 0xfff)));
+
+            // Explicit oversized limit (flags=2 and flags=3) must still be rejected.
+            let p_oversized_lim = test_ctxdma_update_params(0, 0x1fff, 2);
+            assert_eq!(
+                prepare_ctxdma_update(
+                    &node,
+                    gpu,
+                    client,
+                    h_ctx,
+                    &p_oversized_lim,
+                    base,
+                    base + 0xfff,
+                )
+                .err(),
+                Some(ST_INVALID_ARGUMENT),
+            );
+            let p_both_oversized = test_ctxdma_update_params(base, 0x1fff, 3);
+            assert_eq!(
+                prepare_ctxdma_update(
+                    &node,
+                    gpu,
+                    client,
+                    h_ctx,
+                    &p_both_oversized,
+                    base,
+                    base + 0xfff,
+                )
+                .err(),
+                Some(ST_INVALID_ARGUMENT),
+            );
+
+            // Syncing the accepted base-only update records the clipped limit cleanly.
+            sync_ctxdma_bind_inputs(&mut node, client, h_ctx, upd.node_update, upd.ms_update);
+            let e = node.classes.find(client, h_ctx).unwrap();
+            assert_eq!((e.ctxdma_offset, e.ctxdma_limit), (0, 0xfff));
+        }
+
+        // Offset-shifted Video backing: stored 0x3fff at sw_off=0x1000 clips to 0xfff, so moving
+        // base back to 0x30_0000 with flags=1 succeeds with clipped limit 0xfff, while supplying
+        // an explicit oversized limit with flags=2 (0x1000 at offset 0x1000) is rejected.
+        let p_shift_base = test_ctxdma_update_params(0x30_0000, 0, 1);
+        let upd2 = prepare_ctxdma_update(
+            &node,
+            gpu,
+            client,
+            h_ctx_vid2,
+            &p_shift_base,
+            0x30_1000,
+            0x30_1fff,
+        )
+        .expect("base-only flags=1 update moving base within backing must succeed");
+        assert_eq!(upd2.base, 0x30_0000);
+        assert_eq!(upd2.end, 0x30_0fff);
+        assert_eq!(upd2.node_update, Some((0, 0xfff)));
+
+        let p_oversized_at_off = test_ctxdma_update_params(0, 0x1000, 2);
+        assert_eq!(
+            prepare_ctxdma_update(
+                &node,
+                gpu,
+                client,
+                h_ctx_vid2,
+                &p_oversized_at_off,
+                0x30_1000,
+                0x30_1fff,
+            )
+            .err(),
+            Some(ST_INVALID_ARGUMENT),
+        );
     }
 }

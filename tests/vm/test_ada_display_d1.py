@@ -3149,6 +3149,35 @@ static struct nv_rs_settled_dsc_cleanup nv_rs_settled_dsc_cleanups[NV_RS_KMS_MAX
 static int dma_freed_cnt, vram_freed_cnt, page_put_cnt, pin_rel_cnt, rm_free_calls;
 static int page_put_before_pin_rel_ok = 1;
 static u32 mock_rm_free_st = 0x65U;
+struct mock_pin_entry {{
+    u64 tok;
+    struct page *pages[2];
+    u32 page_count;
+    bool active;
+}};
+static struct mock_pin_entry mock_pins[8];
+static u64 next_pin_tok = 0x201ULL;
+
+static void mock_pin_register(u64 tok, struct page *p0, struct page *p1) {{
+    for (int i = 0; i < 8; i++) {{
+        if (!mock_pins[i].active) {{
+            mock_pins[i].tok = tok;
+            mock_pins[i].pages[0] = p0;
+            mock_pins[i].pages[1] = p1;
+            mock_pins[i].page_count = 2U;
+            mock_pins[i].active = true;
+            return;
+        }}
+    }}
+}}
+static void mock_pin_forget(u64 tok) {{
+    for (int i = 0; i < 8; i++) {{
+        if (mock_pins[i].active && mock_pins[i].tok == tok) {{
+            mock_pins[i].active = false;
+            return;
+        }}
+    }}
+}}
 
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{
     if (b && b->os_handle) {{
@@ -3163,7 +3192,22 @@ static void nv_rs_modeset_vram_free(u32 g, u64 tok) {{ (void)g; if (tok) vram_fr
 static void put_page(struct page *p) {{ if (p) {{ p->ref--; page_put_cnt++; }} }}
 static void nv_rs_rmapi_os_release_kms_pages(u64 tok) {{
     if (tok) {{
-        if (page_put_cnt == 0) page_put_before_pin_rel_ok = 0;
+        bool found = false;
+        for (int i = 0; i < 8; i++) {{
+            if (mock_pins[i].active && mock_pins[i].tok == tok) {{
+                found = true;
+                if (page_put_cnt < (int)mock_pins[i].page_count)
+                    page_put_before_pin_rel_ok = 0;
+                for (u32 j = 0; j < mock_pins[i].page_count; j++) {{
+                    if (mock_pins[i].pages[j]->ref != 0)
+                        page_put_before_pin_rel_ok = 0;
+                }}
+                mock_pins[i].active = false;
+                break;
+            }}
+        }}
+        if (!found)
+            page_put_before_pin_rel_ok = 0;
         pin_rel_cnt++;
     }}
 }}
@@ -3300,7 +3344,8 @@ static struct nv_rs_kms_device *make_retained_dev(u32 gpu_id, u32 h_client, stru
     sys->mem.pages[0] = p0; p0->ref = 1;
     sys->mem.pages[1] = p1; p1->ref = 1;
     sys->mem.page_count = 2;
-    sys->mem.sysmem_pin_token = 0x202ULL;
+    sys->mem.sysmem_pin_token = next_pin_tok++;
+    mock_pin_register(sys->mem.sysmem_pin_token, p0, p1);
     INIT_LIST_HEAD(&sys->link);
     list_add_tail(&sys->link, &d->deferred_free_list);
     return d;
@@ -3352,25 +3397,72 @@ int run_tests(void) {{
      * with positive stop evidence releases all backing via nv_rs_modeset_dma_drain()
      * without touching RM. */
     dma_freed_cnt = vram_freed_cnt = page_put_cnt = pin_rel_cnt = rm_free_calls = 0;
+    page_put_before_pin_rel_ok = 1;
     d = make_retained_dev(0x20U, 0xc1e00020U, &p2, &p3);
     list_add_tail(&d->link, &nv_rs_kms_retained_devices);
     nv_rs_modeset_exit();
-    nv_rs_modeset_dma_note_gpu_quiescence(0x20U, false);
-    nv_rs_modeset_dma_drain();
-    if (dma_freed_cnt != 0 || vram_freed_cnt != 0 || page_put_cnt != 0 || pin_rel_cnt != 0) return 11;
-    if (p2.ref != 1 || p3.ref != 1) return 12;
+    {{
+        struct nv_rs_retained_dma *unconf_dmas[4] = {{NULL, NULL, NULL, NULL}};
+        struct nv_rs_modeset_retained_mem *unconf_mems[2] = {{NULL, NULL}};
+        int unconf_dma_cnt = 0, unconf_mem_cnt = 0;
+        struct nv_rs_retained_dma *r;
+        struct nv_rs_modeset_retained_mem *m;
+        list_for_each_entry(r, &nv_rs_retained_dma_list, link) {{
+            if (unconf_dma_cnt < 4) unconf_dmas[unconf_dma_cnt++] = r;
+        }}
+        list_for_each_entry(m, &nv_rs_retained_mem_list, link) {{
+            if (unconf_mem_cnt < 2) unconf_mems[unconf_mem_cnt++] = m;
+        }}
+        if (unconf_dma_cnt != 4 || unconf_mem_cnt != 2) return 16;
 
+        nv_rs_modeset_dma_note_gpu_quiescence(0x20U, false);
+        nv_rs_modeset_dma_drain();
+        if (dma_freed_cnt != 0 || vram_freed_cnt != 0 || page_put_cnt != 0 || pin_rel_cnt != 0) return 11;
+        if (p2.ref != 1 || p3.ref != 1) return 12;
+        if (!list_empty(&nv_rs_retained_dma_list) || !list_empty(&nv_rs_retained_mem_list)) return 13;
+        for (int i = 0; i < unconf_dma_cnt; i++) {{
+            if (!unconf_dmas[i]->buf.os_handle) return 17;
+        }}
+        for (int i = 0; i < unconf_mem_cnt; i++) {{
+            if (unconf_mems[i]->is_vidmem) {{
+                if (!unconf_mems[i]->vram_token) return 18;
+            }} else {{
+                if (!unconf_mems[i]->pages || unconf_mems[i]->page_count != 2U ||
+                    !unconf_mems[i]->sysmem_pin_token) return 19;
+            }}
+        }}
+        /* Test-only fixture disposal: preserve fail-closed driver behavior while
+         * preventing the host harness from leaking the unlinked test allocations. */
+        for (int i = 0; i < unconf_dma_cnt; i++) {{
+            struct nv_rs_modeset_dma_handle *h =
+                (struct nv_rs_modeset_dma_handle *)unconf_dmas[i]->buf.os_handle;
+            free(h->park);
+            free(h);
+            free(unconf_dmas[i]);
+        }}
+        for (int i = 0; i < unconf_mem_cnt; i++) {{
+            if (!unconf_mems[i]->is_vidmem) {{
+                mock_pin_forget(unconf_mems[i]->sysmem_pin_token);
+                free(unconf_mems[i]->pages);
+            }}
+            free(unconf_mems[i]);
+        }}
+    }}
+
+    page_put_before_pin_rel_ok = 1;
     d = make_retained_dev(0x30U, 0xc1e00030U, &p4, &p5);
     list_add_tail(&d->link, &nv_rs_kms_retained_devices);
     nv_rs_modeset_exit();
     nv_rs_modeset_dma_note_gpu_quiescence(0x30U, true);
     nv_rs_modeset_dma_drain();
     if (rm_free_calls != 0 || dma_freed_cnt != 4 || vram_freed_cnt != 1 ||
-        page_put_cnt != 2 || pin_rel_cnt != 1 || p4.ref != 0 || p5.ref != 0) return 14;
+        page_put_cnt != 2 || pin_rel_cnt != 1 || !page_put_before_pin_rel_ok ||
+        p4.ref != 0 || p5.ref != 0) return 14;
 
     /* 3b2. Confirmed GPU stop in nv_rs_modeset_dma_reclaim() releases backing AND publishes
      * pending DSC/FEC/power-off masks for successor adoption. */
     dma_freed_cnt = vram_freed_cnt = page_put_cnt = pin_rel_cnt = rm_free_calls = 0;
+    page_put_before_pin_rel_ok = 1;
     p0.ref = p1.ref = 0;
     d = make_retained_dev(0x35U, 0xc1e00035U, &p0, &p1);
     d->unquiesced_dpy_mask = 0x10U;
@@ -3382,7 +3474,8 @@ int run_tests(void) {{
     nv_rs_modeset_exit();
     nv_rs_modeset_dma_note_gpu_quiescence(0x35U, true);
     if (nv_rs_modeset_dma_reclaim(0x35U) != 6U) return 26;
-    if (rm_free_calls != 0 || nv_rs_modeset_has_unquiesced_parked(0x35U)) return 27;
+    if (rm_free_calls != 0 || nv_rs_modeset_has_unquiesced_parked(0x35U) ||
+        !page_put_before_pin_rel_ok || p0.ref != 0 || p1.ref != 0) return 27;
     {{
         u32 cs = 0U, cf = 0U, cfr = 0U, cpo = 0U;
         nv_rs_modeset_take_settled_cleanups(0x35U, &cs, &cf, &cfr, &cpo);
@@ -3420,6 +3513,10 @@ int run_tests(void) {{
     nv_rs_modeset_exit();
     if (exit_retry_freed_cnt != 1 || !list_empty(&nv_rs_retained_dma_list) ||
         !list_empty(&nv_rs_retained_mem_list)) return 15;
+
+    for (int i = 0; i < 8; i++) {{
+        if (mock_pins[i].active) return 31;
+    }}
 
     return 0;
 }}
