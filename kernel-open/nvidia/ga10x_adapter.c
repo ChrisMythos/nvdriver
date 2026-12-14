@@ -361,8 +361,11 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
         u32 devcap2 = 0;
         struct pci_dev *rp;
 
-        if (pcie_cap > 0)
-            pci_read_config_dword(pdev, pcie_cap + PCI_EXP_DEVCTL2, &out->pf0_device_control2);
+        if (pcie_cap > 0) {
+            u32 devctl2 = 0;
+            if (pci_read_config_dword(pdev, pcie_cap + PCI_EXP_DEVCTL2, &devctl2) == 0)
+                out->pf0_device_control2 = devctl2;
+        }
         if (pcie_capability_read_dword(pdev, PCI_EXP_DEVCAP2, &devcap2) == 0) {
             u32 cpl = 0;
             if (devcap2 & PCI_EXP_DEVCAP2_ATOMIC_COMP32)
@@ -377,20 +380,30 @@ int nv_rs_ga10x_pci_info(struct nv_rs_pci *pci, struct nv_rs_ga10x_pci_info *out
         if (rp) {
 #ifdef PCI_EXT_CAP_ID_L1SS
             int l1ss = pci_find_ext_capability(rp, PCI_EXT_CAP_ID_L1SS);
-            if (l1ss > 0)
-                pci_read_config_dword(rp, l1ss + PCI_L1SS_CTL1, &out->chipset_l1ss_enable);
+            if (l1ss > 0) {
+                u32 l1ss_ctl1 = 0;
+                if (pci_read_config_dword(rp, l1ss + PCI_L1SS_CTL1, &l1ss_ctl1) == 0)
+                    out->chipset_l1ss_enable = l1ss_ctl1;
+            }
+#endif
+#ifndef PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK
+#define PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK 0x0080
 #endif
             if (out->pf0_device_control2 & PCI_EXP_DEVCTL2_ATOMIC_REQ) {
                 bool routing_ok = true;
                 struct pci_dev *up = pci_upstream_bridge(pdev);
 
-                /* Verify every intervening switch/bridge supports PCIe AtomicOp routing. */
+                /* Verify every intervening switch/bridge supports PCIe AtomicOp routing
+                 * and does not block AtomicOp egress. */
                 while (up && up != rp) {
                     u32 br_devcap2 = 0;
+                    u16 br_devctl2 = 0;
 
                     if (!pci_is_pcie(up) ||
                         pcie_capability_read_dword(up, PCI_EXP_DEVCAP2, &br_devcap2) != 0 ||
-                        !(br_devcap2 & PCI_EXP_DEVCAP2_ATOMIC_ROUTE)) {
+                        !(br_devcap2 & PCI_EXP_DEVCAP2_ATOMIC_ROUTE) ||
+                        pcie_capability_read_word(up, PCI_EXP_DEVCTL2, &br_devctl2) != 0 ||
+                        (br_devctl2 & PCI_EXP_DEVCTL2_ATOMIC_EGRESS_BLOCK)) {
                         routing_ok = false;
                         break;
                     }

@@ -539,6 +539,10 @@ const _: () = assert!(MAX_MIRRORS < u16::MAX as usize);
 #[derive(Clone, Copy)]
 struct RootSlot {
     used: bool,
+    /// Sticky marker latched when a mutated `0x9096` mirror under this root was dropped
+    /// without firmware confirming its individual free, so root teardown still evicts the
+    /// `0x9096_0107` ZBC cache.
+    zbc_unconfirmed: bool,
     /// Number of live `0x9096` objects under `(gpu, client)` that executed a ZBC table write.
     zbc_mutated_count: u16,
     /// Backing slot index inside `MIRRORS`.
@@ -550,6 +554,7 @@ struct RootSlot {
 
 const EMPTY_ROOT: RootSlot = RootSlot {
     used: false,
+    zbc_unconfirmed: false,
     zbc_mutated_count: 0,
     mirror_idx: 0,
     gpu: 0,
@@ -617,8 +622,19 @@ fn root_dec_zbc_mutated(gpu: u32, client: u32) {
     }
 }
 
+fn root_mark_zbc_unconfirmed(gpu: u32, client: u32) -> bool {
+    let Some(i) = find_root_slot(gpu, client) else {
+        return false;
+    };
+    let r = &mut roots_table()[i];
+    r.zbc_mutated_count = r.zbc_mutated_count.saturating_sub(1);
+    r.zbc_unconfirmed = true;
+    true
+}
+
 fn root_has_zbc_mutated(gpu: u32, client: u32) -> bool {
-    find_root_slot(gpu, client).is_some_and(|i| roots_table()[i].zbc_mutated_count != 0)
+    find_root_slot(gpu, client)
+        .is_some_and(|i| roots_table()[i].zbc_mutated_count != 0 || roots_table()[i].zbc_unconfirmed)
 }
 
 fn remove_root_slot(mirror_idx: usize) {
@@ -1024,6 +1040,7 @@ fn add(m: Mirror) -> bool {
         if let Some(ri) = root_slot {
             roots_table()[ri] = RootSlot {
                 used: true,
+                zbc_unconfirmed: false,
                 zbc_mutated_count: 0,
                 mirror_idx: idx as u16,
                 gpu: m.gpu,
@@ -1076,6 +1093,14 @@ fn drop_mirror_slot(
     if e.class == 0xa06c || is_gsp_channel_class(e.class) || e.class == 0x2080 {
         gpu_nice.remove_object(client, e.object);
     }
+    let mut unconfirmed_zbc_fallback = false;
+    if e.class == 0x9096 && e.zbc_mutated {
+        if release_fw {
+            root_dec_zbc_mutated(e.gpu, client);
+        } else {
+            unconfirmed_zbc_fallback = !root_mark_zbc_unconfirmed(e.gpu, client);
+        }
+    }
     if let Some(g) = g {
         if e.class == 0x2080 {
             g.clear_nvenc_overflow_object(client, e.object);
@@ -1085,6 +1110,9 @@ fn drop_mirror_slot(
         } else if e.class == 0x9096 && (e.zbc_mutated || g.zbc_mutated) {
             g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
         }
+        if unconfirmed_zbc_fallback {
+            g.zbc_mutated = true;
+        }
         // An event GSP-RM posted before its free must not wake a later event of the client with the same handle
         // (posts match by `(client, hEvent)`; a handle names one object of a client, so only an event's can match).
         g.purge_gsp_posted_events(client, Some(e.object));
@@ -1093,9 +1121,6 @@ fn drop_mirror_slot(
         } else {
             objs::mark_vas_retained(g, client, e.object);
         }
-    }
-    if e.class == 0x9096 && e.zbc_mutated {
-        root_dec_zbc_mutated(e.gpu, client);
     }
 }
 
@@ -1254,6 +1279,57 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
     false
 }
 
+/// Applies post-control cache invalidations for mutating subdevice (`0x2080`) controls.
+#[inline]
+fn invalidate_cache_for_control(
+    cache: &mut nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache,
+    class: u32,
+    cmd: u32,
+) {
+    if class != 0x2080 {
+        return;
+    }
+    if matches!(cmd, 0x2080_0174 | 0x2080_0176 | 0x2080_0183) {
+        // NV2080_CTRL_CMD_GPU_{SET_PARTITIONS, CONFIGURE_PARTITION, SET_PARTITIONING_MODE}.
+        cache.note_mig_active();
+    } else if cmd == 0x2080_e0af {
+        cache.invalidate_large(0x2080_a026);
+    }
+}
+
+/// Reconciles RM control cache invalidation and population for a GMC pass-through RPC reply.
+/// Preserves cached entries on definite non-zero RM rejections; invalidates on success (`0`) or
+/// ambiguous outcomes (`Ok((0, false))` / transport error).
+#[inline]
+fn finish_gmc_pass_through(
+    cache: &mut nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache,
+    class: u32,
+    cmd: u32,
+    cache_key_before: Option<u64>,
+    params: &[u8],
+    r: Result<(u32, bool), i32>,
+) -> u32 {
+    match r {
+        Ok((0, false)) if !params.is_empty() => {
+            invalidate_cache_for_control(cache, class, cmd);
+            ST_INVALID_STATE
+        }
+        Ok((0, copied)) => {
+            invalidate_cache_for_control(cache, class, cmd);
+            if copied {
+                cache.store_info(class, cmd, params);
+                cache.store(class, cmd, cache_key_before, params);
+            }
+            0
+        }
+        Ok((st, _)) => st,
+        Err(_) => {
+            invalidate_cache_for_control(cache, class, cmd);
+            ST_INVALID_STATE
+        }
+    }
+}
+
 /// The 615+ RM's two table-less forwards (`rmapi::abi`): a GSS-legacy command (bit 15; `RmGssLegacyRpcCmd`, ahead of
 /// any table) and any command on a BinaryApi object (`binapiControl_IMPL`). `Some(status)`: the answer, GSP-RM's or a
 /// check's; never nvdriver's own 580 bodies. A block larger than the multi-record scratch limit is NOT_SUPPORTED.
@@ -1303,17 +1379,15 @@ fn pass_through_gmc(
                 return Some(0);
             }
             let cache_key_before = g.rm_ctrl_cache.pre_key(class, cmd, params);
-            match g.rm_control_with_copyback(client, object, cmd, params) {
-                Ok((0, false)) if !params.is_empty() => ST_INVALID_STATE,
-                Ok((st, copied)) => {
-                    if st == 0 && copied {
-                        g.rm_ctrl_cache.store_info(class, cmd, params);
-                        g.rm_ctrl_cache.store(class, cmd, cache_key_before, params);
-                    }
-                    st
-                }
-                Err(_) => ST_INVALID_STATE,
-            }
+            let r = g.rm_control_with_copyback(client, object, cmd, params);
+            finish_gmc_pass_through(
+                &mut g.rm_ctrl_cache,
+                class,
+                cmd,
+                cache_key_before,
+                params,
+                r,
+            )
         }
     };
     trace(
@@ -2730,11 +2804,8 @@ pub(crate) fn pre(
     };
     if cmd == 0x2080_0130 && m.class == 0x2080 {
         sync_compute_mode_rules(g, params);
-    } else if matches!(cmd, 0x2080_0174 | 0x2080_0176 | 0x2080_0183) && m.class == 0x2080 {
-        // NV2080_CTRL_CMD_GPU_{SET_PARTITIONS, CONFIGURE_PARTITION, SET_PARTITIONING_MODE}.
-        g.rm_ctrl_cache.note_mig_active();
-    } else if cmd == 0x2080_e0af && m.class == 0x2080 {
-        g.rm_ctrl_cache.invalidate_large(0x2080_a026);
+    } else {
+        invalidate_cache_for_control(&mut g.rm_ctrl_cache, m.class, cmd);
     }
     // the hwmon parsers read 580.178.04 reply layouts (0x2080a613 grew from 16916 to 79936 bytes in 615): in 615
     // mode the replies go to the caller untouched and nothing is mirrored into hwmon
@@ -7797,14 +7868,18 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
 
 #[inline(never)]
 pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
-    if !kcb_may_exist_gpu(gpu, client, handle) {
-        return;
-    }
-    purge_deferred_kcbs(client, handle);
     if let Some(g) = ga10x::get(gpu) {
+        if !kcb_may_exist_gpu(gpu, client, handle) {
+            return;
+        }
+        purge_deferred_kcbs(client, handle);
         g.ev.cancel_kernel_cb(client, handle);
         kcb_track_remove_gpu(gpu, client, handle);
     } else {
+        if !kcb_may_exist(client, handle) {
+            return;
+        }
+        purge_deferred_kcbs(client, handle);
         ga10x::each_active(|g| {
             g.ev.cancel_kernel_cb(client, handle);
         });
@@ -11670,5 +11745,262 @@ mod tests {
         assert!(refs.overflow);
         refs.remove_gpu(1);
         assert!(refs.may_have_client(0xd3));
+    }
+
+    #[test]
+    fn unconfirmed_zbc_free_keeps_root_eviction_pending() {
+        let gpu = 0x7777_0002u32;
+        let c1 = 0xc1e2_0001u32;
+        let c2 = 0xc1e2_0002u32;
+        let zbc_obj = 0x9096_0001u32;
+        let zbc_obj2 = 0x9096_0002u32;
+
+        let make_zbc_reply = |val: u32| {
+            let mut buf = [0u8; 56];
+            wr(&mut buf, 44, 5); // index
+            wr(&mut buf, 52, 1); // tableType = COLOR
+            wr(&mut buf, 0, val);
+            buf
+        };
+
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).expect("test gpu");
+                let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+
+                assert!(add(Mirror {
+                    used: true,
+                    gpu,
+                    owner: 0xfeed_1001,
+                    client: c1,
+                    parent: c1,
+                    object: c1,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    used: true,
+                    gpu,
+                    owner: 0xfeed_1002,
+                    client: c2,
+                    parent: c2,
+                    object: c2,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    used: true,
+                    gpu,
+                    owner: 0xfeed_1001,
+                    client: c1,
+                    parent: c1,
+                    object: zbc_obj,
+                    class: 0x9096,
+                    zbc_mutated: true,
+                    ..EMPTY
+                }));
+                assert!(root_inc_zbc_mutated(gpu, c1));
+
+                // Populate cached 0x9096_0107 entry.
+                let reply1 = make_zbc_reply(0xaaaa);
+                let k1 = g.rm_ctrl_cache.pre_key(0x9096, 0x9096_0107, &reply1);
+                g.rm_ctrl_cache.store(0x9096, 0x9096_0107, k1, &reply1);
+
+                // Firmware refuses individual free (`release_fw = false`) while host drops mirror.
+                let slot = find_slot(c1, zbc_obj).expect("zbc mirror slot");
+                let m = table()[slot];
+                drop_mirror_slot(&mut gpu_nice, Some(g), false, slot, c1, m);
+
+                // Immediate drop evicted the cache, AND root stays marked for later root free.
+                let mut probe = make_zbc_reply(0);
+                assert!(!g.rm_ctrl_cache.try_get(0x9096, 0x9096_0107, &mut probe));
+                assert!(root_has_zbc_mutated(gpu, c1));
+                assert!(!root_has_zbc_mutated(gpu, c2));
+                assert!(!g.zbc_mutated);
+
+                // A later confirmed free of another mutated object must NOT clear the sticky marker.
+                assert!(add(Mirror {
+                    used: true,
+                    gpu,
+                    owner: 0xfeed_1001,
+                    client: c1,
+                    parent: c1,
+                    object: zbc_obj2,
+                    class: 0x9096,
+                    zbc_mutated: true,
+                    ..EMPTY
+                }));
+                assert!(root_inc_zbc_mutated(gpu, c1));
+                let slot2 = find_slot(c1, zbc_obj2).expect("second zbc mirror slot");
+                let m2 = table()[slot2];
+                drop_mirror_slot(&mut gpu_nice, Some(g), true, slot2, c1, m2);
+                assert!(root_has_zbc_mutated(gpu, c1));
+
+                // Client B repopulates the cache; c1's root teardown still sees `root_has_zbc_mutated`
+                // and evicts it.
+                let reply2 = make_zbc_reply(0xbbbb);
+                let k2 = g.rm_ctrl_cache.pre_key(0x9096, 0x9096_0107, &reply2);
+                g.rm_ctrl_cache.store(0x9096, 0x9096_0107, k2, &reply2);
+                assert!(g.rm_ctrl_cache.try_get(0x9096, 0x9096_0107, &mut probe));
+                if root_has_zbc_mutated(gpu, c1) || g.zbc_mutated {
+                    g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
+                }
+                assert!(!g.rm_ctrl_cache.try_get(0x9096, 0x9096_0107, &mut probe));
+
+                // Dropping an unconfirmed mutated mirror whose root is already gone latches `g.zbc_mutated`.
+                drop_client(gpu, c1);
+                drop_client(gpu, c2);
+                assert!(add(Mirror {
+                    used: true,
+                    gpu,
+                    owner: 0xfeed_1001,
+                    client: c1,
+                    parent: c1,
+                    object: zbc_obj,
+                    class: 0x9096,
+                    zbc_mutated: true,
+                    ..EMPTY
+                }));
+                let orphan_slot = find_slot(c1, zbc_obj).expect("orphan zbc mirror");
+                let orphan = table()[orphan_slot];
+                drop_mirror_slot(&mut gpu_nice, Some(g), false, orphan_slot, c1, orphan);
+                assert!(g.zbc_mutated);
+            });
+        });
+    }
+
+    #[test]
+    fn gmc_pass_through_e0af_invalidates_a026_except_definite_rejection() {
+        let mut cache = nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache::new();
+        let seed_a026 = |cache: &mut nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache| {
+            let mut vp = [0u8; 532];
+            wr(&mut vp, 0, 3);
+            let key = cache.pre_key(0x2080, 0x2080_a026, &vp);
+            assert!(key.is_some());
+            wr(&mut vp, 8, 2_100_000);
+            cache.store(0x2080, 0x2080_a026, key, &vp);
+        };
+        let has_a026 = |cache: &nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache| {
+            let mut req = [0u8; 532];
+            wr(&mut req, 0, 3);
+            cache.try_get(0x2080, 0x2080_a026, &mut req)
+        };
+
+        let params = [0u8; 16];
+        seed_a026(&mut cache);
+        assert!(has_a026(&cache));
+
+        // Definite RM rejection preserves cached 0x2080_a026 reply.
+        let st_rej = finish_gmc_pass_through(
+            &mut cache,
+            0x2080,
+            0x2080_e0af,
+            None,
+            &params,
+            Ok((ST_INSUFFICIENT_PERMISSIONS, false)),
+        );
+        assert_eq!(st_rej, ST_INSUFFICIENT_PERMISSIONS);
+        assert!(has_a026(&cache));
+
+        // Successful GMC pass-through invalidates cached 0x2080_a026.
+        let st_ok = finish_gmc_pass_through(
+            &mut cache,
+            0x2080,
+            0x2080_e0af,
+            None,
+            &params,
+            Ok((0, true)),
+        );
+        assert_eq!(st_ok, 0);
+        assert!(!has_a026(&cache));
+
+        // Successful status without copyback and transport errors also invalidate conservatively.
+        seed_a026(&mut cache);
+        let st_nocopy = finish_gmc_pass_through(
+            &mut cache,
+            0x2080,
+            0x2080_e0af,
+            None,
+            &params,
+            Ok((0, false)),
+        );
+        assert_eq!(st_nocopy, ST_INVALID_STATE);
+        assert!(!has_a026(&cache));
+
+        seed_a026(&mut cache);
+        let st_err = finish_gmc_pass_through(
+            &mut cache,
+            0x2080,
+            0x2080_e0af,
+            None,
+            &params,
+            Err(-5),
+        );
+        assert_eq!(st_err, ST_INVALID_STATE);
+        assert!(!has_a026(&cache));
+    }
+
+    #[test]
+    fn cancel_kernel_event_inactive_gpu_cancels_callback_on_other_active_gpu() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        static FIRED: AtomicUsize = AtomicUsize::new(0);
+        static LAST_ARG: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn test_kcb(arg: *mut core::ffi::c_void) {
+            FIRED.fetch_add(1, Ordering::SeqCst);
+            LAST_ARG.store(arg as usize, Ordering::SeqCst);
+        }
+
+        FIRED.store(0, Ordering::SeqCst);
+        LAST_ARG.store(0, Ordering::SeqCst);
+        let gpu_inactive = 0x7777_00a1u32;
+        let gpu_active = 0x7777_00b2u32;
+        let client = 0xc1e3_0001u32;
+        let h_cancel = 0xe700_0001u32;
+        let h_keep = 0xe700_0002u32;
+
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu_active, gsp, || {
+                let g = ga10x::get(gpu_active).expect("active test gpu");
+                assert!(ga10x::get(gpu_inactive).is_none());
+
+                let cb_cancel = crate::ga10x_events::PendingKernelCb {
+                    client,
+                    class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                    h_event: h_cancel,
+                    data: 0,
+                    status: 0,
+                    callback_fn: test_kcb as *const () as usize as u64,
+                    callback_arg: h_cancel as u64,
+                    ev_data: [0; 2],
+                    ev_data_words: 0,
+                };
+                let cb_keep = crate::ga10x_events::PendingKernelCb {
+                    h_event: h_keep,
+                    callback_arg: h_keep as u64,
+                    ..cb_cancel
+                };
+                assert!(g.ev.queue_kernel_cb(cb_cancel));
+                kcb_track_add(gpu_active, client, h_cancel);
+                assert!(g.ev.queue_kernel_cb(cb_keep));
+                kcb_track_add(gpu_active, client, h_keep);
+
+                assert!(!kcb_may_exist_gpu(gpu_inactive, client, h_cancel));
+                assert!(kcb_may_exist(client, h_cancel));
+
+                // Freeing registration on inactive GPU A must still cancel the callback queued on
+                // active GPU B's ring via the GPU-independent `may_exist` fallback.
+                cancel_kernel_event(gpu_inactive, client, h_cancel);
+                assert!(!kcb_may_exist(client, h_cancel));
+                assert!(kcb_may_exist_gpu(gpu_active, client, h_keep));
+
+                // Dispatching GPU B's ring invokes only the surviving callback (`h_keep`), never `h_cancel`.
+                g.ev.dispatch_kernel_cbs();
+                assert_eq!(FIRED.load(Ordering::SeqCst), 1);
+                assert_eq!(LAST_ARG.load(Ordering::SeqCst), h_keep as usize);
+
+                kcb_track_remove_all_gpu(gpu_active);
+            });
+        });
     }
 }

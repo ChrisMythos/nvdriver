@@ -131,6 +131,20 @@ struct InfoSlot {
     valid: bool,
 }
 
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MigState {
+    /// MIG/SMC mode has not yet been confirmed on this GPU (valid all-zero default).
+    /// MIG-sensitive shared cache entries stay ineligible until MIG is confirmed disabled.
+    Unknown = 0,
+    /// Confirmed MIG unsupported (`0x2a == 0`) or disabled (`0x2a == 2`) with no MIG
+    /// activation seen since load.
+    Disabled = 1,
+    /// Latched when MIG is observed active/pending (`0x2a` not in `{0, 2}`) or a MIG
+    /// partition/mode control is executed; never returns to `Disabled`.
+    Active = 2,
+}
+
 /// Fixed-capacity per-GPU RM control cache (valid all-zero, zero heap allocation).
 pub struct RmCtrlCache {
     whole: [WholeSlot; WHOLE_SLOTS],
@@ -147,9 +161,9 @@ pub struct RmCtrlCache {
     nvlink_nolink_hdr: [u8; NVLINK_HDR_BYTES],
     nvlink_nolink_len: u16,
     nvlink_nolink_valid: bool,
-    /// Latched when MIG/SMC is observed active or pending so dynamic MIG GR floorsweeping
-    /// (`0x2080_3801`) is never served from cache.
-    mig_active: bool,
+    /// Tri-state MIG/SMC observation gate (0 = `Unknown` so all-zero initialization is safe
+    /// and never assumes MIG is disabled before `0x2080_0102` index `0x2a` confirms it).
+    mig_state: MigState,
 }
 
 impl Default for RmCtrlCache {
@@ -178,7 +192,19 @@ impl RmCtrlCache {
             nvlink_nolink_hdr: [0; NVLINK_HDR_BYTES],
             nvlink_nolink_len: 0,
             nvlink_nolink_valid: false,
-            mig_active: false,
+            mig_state: MigState::Unknown,
+        }
+    }
+
+    #[inline]
+    fn mig_known_disabled(&self) -> bool {
+        self.mig_state == MigState::Disabled
+    }
+
+    #[inline]
+    fn note_mig_disabled(&mut self) {
+        if self.mig_state == MigState::Unknown {
+            self.mig_state = MigState::Disabled;
         }
     }
 
@@ -218,7 +244,7 @@ impl RmCtrlCache {
             }
             return false;
         }
-        if let Some(key) = large_cache_key(class, cmd, params, self.mig_active) {
+        if let Some(key) = large_cache_key(class, cmd, params, self.mig_known_disabled()) {
             if params.len() <= LARGE_MAX_BYTES {
                 let want_len = params.len() as u16;
                 for slot in &self.large {
@@ -291,7 +317,7 @@ impl RmCtrlCache {
             && params.len() <= LARGE_MAX_BYTES
             && let Some(key) = key_before
         {
-            if cmd == 0x2080_3801 && self.mig_active {
+            if cmd == 0x2080_3801 && !self.mig_known_disabled() {
                 return;
             }
             if cmd == 0x2080_012f && !ecc_status_all_disabled(params) {
@@ -334,7 +360,7 @@ impl RmCtrlCache {
             .then_some(0);
         }
         keyed_cache_key(class, cmd, params)
-            .or_else(|| large_cache_key(class, cmd, params, self.mig_active))
+            .or_else(|| large_cache_key(class, cmd, params, self.mig_known_disabled()))
     }
 
     /// Invalidates all keyed cache entries for `cmd` (e.g. `0x9096_0107` after a ZBC table write).
@@ -370,7 +396,7 @@ impl RmCtrlCache {
     /// Marks MIG/SMC as potentially active on this GPU and evicts MIG-sensitive topology/FB caches.
     #[inline]
     pub fn note_mig_active(&mut self) {
-        self.mig_active = true;
+        self.mig_state = MigState::Active;
         self.invalidate_large(0x2080_3801);
         for slot in &mut self.info {
             if slot.valid && is_mig_sensitive_info_index(slot.cmd, slot.index) {
@@ -404,10 +430,11 @@ impl RmCtrlCache {
             return false;
         }
         let info = &self.info;
-        let mig_active = self.mig_active;
+        let mig_known_disabled = self.mig_known_disabled();
         for (i, slot) in self.info_stage.iter_mut().take(n).enumerate() {
             let idx = rd32(params, 4 + i * 8);
-            let Some(val) = host_value(idx).or_else(|| lookup_info_in(info, mig_active, cmd, idx))
+            let Some(val) =
+                host_value(idx).or_else(|| lookup_info_in(info, mig_known_disabled, cmd, idx))
             else {
                 return false;
             };
@@ -434,18 +461,26 @@ impl RmCtrlCache {
             let idx = rd32(params, 4 + i * 8);
             let val = rd32(params, 4 + i * 8 + 4);
             // NV2080_CTRL_GPU_INFO_INDEX_GPU_SMC_MODE (0x2a): static ONLY when MIG is unsupported
-            // (0 = UNSUPPORTED). On MIG-capable GPUs (ENABLED/DISABLED/PENDING), never cache 0x2a,
-            // and latch `mig_active` if enabled/pending so `0x2080_3801` is not cached.
+            // (0 = UNSUPPORTED). Confirm `Disabled` on `0` (UNSUPPORTED) or `2` (DISABLED) so
+            // MIG-sensitive caches (`0x2080_3801` and FB `0x0a/0x11/0x15/0x1e`) become eligible
+            // only once MIG is known off; latch `Active` on enabled/pending (`1`/`3`/other).
             if cmd == 0x2080_0102 && idx == 0x2a {
-                if val == 0 {
-                    self.insert_info(cmd, idx, val);
-                } else if val == 1 || val == 3 {
-                    self.note_mig_active();
+                match val {
+                    0 => {
+                        self.insert_info(cmd, idx, val);
+                        self.note_mig_disabled();
+                    }
+                    2 => {
+                        self.note_mig_disabled();
+                    }
+                    _ => {
+                        self.note_mig_active();
+                    }
                 }
                 continue;
             }
             if !is_cacheable_info_index(cmd, idx)
-                || (self.mig_active && is_mig_sensitive_info_index(cmd, idx))
+                || (!self.mig_known_disabled() && is_mig_sensitive_info_index(cmd, idx))
             {
                 continue;
             }
@@ -480,11 +515,11 @@ impl RmCtrlCache {
 
 fn lookup_info_in(
     info: &[InfoSlot; INFO_SLOTS],
-    mig_active: bool,
+    mig_known_disabled: bool,
     cmd: u32,
     idx: u32,
 ) -> Option<u32> {
-    if mig_active && is_mig_sensitive_info_index(cmd, idx) {
+    if !mig_known_disabled && is_mig_sensitive_info_index(cmd, idx) {
         return None;
     }
     info.iter()
@@ -628,7 +663,7 @@ const fn grmgr_query_has_gpc_in(qtype: u16) -> bool {
     matches!(qtype, 2 | 3 | 4 | 10)
 }
 
-fn large_cache_key(class: u32, cmd: u32, params: &[u8], mig_active: bool) -> Option<u64> {
+fn large_cache_key(class: u32, cmd: u32, params: &[u8], mig_known_disabled: bool) -> Option<u64> {
     if params.len() > LARGE_MAX_BYTES {
         return None;
     }
@@ -648,7 +683,9 @@ fn large_cache_key(class: u32, cmd: u32, params: &[u8], mig_active: bool) -> Opt
         // when MIG is inactive (`numQueries` @ +0, 96 x 20-byte `queries[]` @ +8).
         // Requires unused trailing entries and input padding to be zero so no caller bytes leak.
         (0x2080, 0x2080_3801)
-            if !mig_active && params.len() == 1928 && params[2..8].iter().all(|&b| b == 0) =>
+            if mig_known_disabled
+                && params.len() == 1928
+                && params[2..8].iter().all(|&b| b == 0) =>
         {
             let count = rd16(params, 0) as usize;
             if count == 0 || count > 96 || !all_zero(&params[8 + count * 20..]) {
@@ -761,11 +798,12 @@ fn scrub_large_slot_padding(cmd: u32, data: &mut [u8]) {
     }
 }
 
-/// FB_GET_INFO_V2 indices that reflect per-partition `pMemoryPartitionHeap` when MIG is active
-/// (`kern_mem_sys_ctrl.c:450,541`): cached only while `!mig_active` and evicted on `note_mig_active()`.
+/// FB_GET_INFO_V2 indices that reflect per-partition `pMemoryPartitionHeap` / SMC state when MIG
+/// is active (`kern_mem_sys_ctrl.c:450,541` + `VISTA_RESERVED_HEAP_SIZE` `0x15`): cached only once
+/// MIG is confirmed disabled/unsupported and evicted on `note_mig_active()`.
 #[inline]
 const fn is_mig_sensitive_info_index(cmd: u32, index: u32) -> bool {
-    cmd == 0x2080_1303 && matches!(index, 0x0a | 0x11 | 0x1e)
+    cmd == 0x2080_1303 && matches!(index, 0x0a | 0x11 | 0x15 | 0x1e)
 }
 
 fn large_slot_matches(cmd: u32, key: u64, want_len: u16, params: &[u8], slot: &LargeSlot) -> bool {
@@ -1455,11 +1493,37 @@ mod tests {
         assert_eq!(rd32(&nvl_hit, 0), 0);
         assert_eq!(rd32(&nvl_hit, 4), 0x0000_0001);
 
-        // 4. 0x2080_3801 (GRMGR_GET_GR_FS_INFO, 1928 B): caches static non-SMC queries,
-        //    rejects SMC queries, and invalidates when MIG becomes active.
+        // 4. Before MIG state is confirmed (`0x2080_0102` index `0x2a`), MIG-sensitive
+        //    `0x2080_3801` and FB indices (`0x0a`/`0x11`/`0x15`/`0x1e`) must stay ineligible.
         let mut fs = vec![0u8; 1928];
         wr32(&mut fs, 0, 1); // numQueries = 1
         wr32(&mut fs, 8, 1); // queryType = 1 (TPC_MASK, static)
+        assert!(cache.pre_key(0x2080, 0x2080_3801, &fs).is_none());
+        let mut fb_mig = [0u8; 12];
+        wr32(&mut fb_mig, 0, 1);
+        wr32(&mut fb_mig, 4, 0x0a); // MAPPABLE_HEAP_SIZE
+        wr32(&mut fb_mig, 8, 0x1234);
+        cache.store_info(0x2080, 0x2080_1303, &fb_mig);
+        let mut fb_mig_req = [0u8; 12];
+        wr32(&mut fb_mig_req, 0, 1);
+        wr32(&mut fb_mig_req, 4, 0x0a);
+        assert!(!cache.try_get_info(0x2080, 0x2080_1303, &mut fb_mig_req, |_| None));
+
+        // 5. 0x2080_0102 index 0x2a (GPU_SMC_MODE): cached ONLY when value == 0 (UNSUPPORTED),
+        //    and confirms MIG is disabled so MIG-sensitive entries become cacheable.
+        let mut smc0 = [0u8; 12];
+        wr32(&mut smc0, 0, 1);
+        wr32(&mut smc0, 4, 0x2a);
+        wr32(&mut smc0, 8, 0); // UNSUPPORTED
+        cache.store_info(0x2080, 0x2080_0102, &smc0);
+        let mut smc_req = [0u8; 12];
+        wr32(&mut smc_req, 0, 1);
+        wr32(&mut smc_req, 4, 0x2a);
+        assert!(cache.try_get_info(0x2080, 0x2080_0102, &mut smc_req, |_| None));
+        assert_eq!(rd32(&smc_req, 8), 0);
+
+        // Now 0x2080_3801 (GRMGR_GET_GR_FS_INFO, 1928 B) caches static non-SMC queries,
+        // rejects SMC queries, and invalidates when MIG becomes active.
         let k_fs = cache.pre_key(0x2080, 0x2080_3801, &fs);
         assert!(k_fs.is_some());
         wr32(&mut fs, 16, 0x00ff_ffff);
@@ -1477,7 +1541,7 @@ mod tests {
         wr32(&mut fs_smc, 8, 9);
         assert!(cache.pre_key(0x2080, 0x2080_3801, &fs_smc).is_none());
 
-        // 5. 0x2080_012f (QUERY_ECC_STATUS, 1824 B): cached ONLY when all units disabled.
+        // 6. 0x2080_012f (QUERY_ECC_STATUS, 1824 B): cached ONLY when all units disabled.
         let mut ecc_on = vec![0u8; 1824];
         let k_ecc = cache.pre_key(0x2080, 0x2080_012f, &ecc_on);
         assert!(k_ecc.is_some());
@@ -1512,32 +1576,13 @@ mod tests {
         ecc_dirty_in[5] = 0x11; // non-zero padding in input
         assert!(cache.pre_key(0x2080, 0x2080_012f, &ecc_dirty_in).is_none());
 
-        // MIG-sensitive FB_GET_INFO_V2 indices (0x0a, 0x11, 0x1e) cache while MIG is off,
-        // and are evicted/blocked once MIG activates.
-        let mut fb_mig = [0u8; 12];
-        wr32(&mut fb_mig, 0, 1);
-        wr32(&mut fb_mig, 4, 0x0a); // MAPPABLE_HEAP_SIZE
-        wr32(&mut fb_mig, 8, 0x1234);
+        // MIG-sensitive FB_GET_INFO_V2 indices (0x0a, 0x11, 0x15, 0x1e) cache once MIG is
+        // confirmed off, and are evicted/blocked once MIG activates.
         cache.store_info(0x2080, 0x2080_1303, &fb_mig);
-        let mut fb_mig_req = [0u8; 12];
-        wr32(&mut fb_mig_req, 0, 1);
-        wr32(&mut fb_mig_req, 4, 0x0a);
         assert!(cache.try_get_info(0x2080, 0x2080_1303, &mut fb_mig_req, |_| None));
         assert_eq!(rd32(&fb_mig_req, 8), 0x1234);
 
-        // 6. 0x2080_0102 index 0x2a (GPU_SMC_MODE): cached ONLY when value == 0 (UNSUPPORTED).
-        let mut smc0 = [0u8; 12];
-        wr32(&mut smc0, 0, 1);
-        wr32(&mut smc0, 4, 0x2a);
-        wr32(&mut smc0, 8, 0); // UNSUPPORTED
-        cache.store_info(0x2080, 0x2080_0102, &smc0);
-        let mut smc_req = [0u8; 12];
-        wr32(&mut smc_req, 0, 1);
-        wr32(&mut smc_req, 4, 0x2a);
-        assert!(cache.try_get_info(0x2080, 0x2080_0102, &mut smc_req, |_| None));
-        assert_eq!(rd32(&smc_req, 8), 0);
-
-        // Enabling MIG invalidates 0x2080_3801 and MIG-sensitive FB indices (0x0a/0x11/0x1e).
+        // Enabling MIG invalidates 0x2080_3801 and MIG-sensitive FB indices (0x0a/0x11/0x15/0x1e).
         let mut smc1 = [0u8; 12];
         wr32(&mut smc1, 0, 1);
         wr32(&mut smc1, 4, 0x2a);
@@ -1579,5 +1624,80 @@ mod tests {
         wr32(&mut fb_req, 4, 0x06);
         assert!(cache.try_get_info(0x2080, 0x2080_1303, &mut fb_req, |_| None));
         assert_eq!(rd32(&fb_req, 8), 6);
+    }
+
+    #[test]
+    fn mig_unknown_gates_sensitive_fb_and_fs_and_includes_0x15() {
+        let mut cache = Box::new(RmCtrlCache::default());
+
+        // Before MIG state is known, all MIG-sensitive FB indices (0x0a, 0x11, 0x15, 0x1e)
+        // and 0x2080_3801 must neither store nor hit, while non-MIG-sensitive FB indices work.
+        for &idx in &[0x0au32, 0x11, 0x15, 0x1e] {
+            let mut reply = [0u8; 12];
+            wr32(&mut reply, 0, 1);
+            wr32(&mut reply, 4, idx);
+            wr32(&mut reply, 8, 0x1000 + idx);
+            cache.store_info(0x2080, 0x2080_1303, &reply);
+            let mut req = [0u8; 12];
+            wr32(&mut req, 0, 1);
+            wr32(&mut req, 4, idx);
+            assert!(
+                !cache.try_get_info(0x2080, 0x2080_1303, &mut req, |_| None),
+                "FB index {idx:#x} must not hit before MIG state is known"
+            );
+        }
+
+        let mut static_fb = [0u8; 12];
+        wr32(&mut static_fb, 0, 1);
+        wr32(&mut static_fb, 4, 0x06); // PARTITION_COUNT (not MIG-sensitive)
+        wr32(&mut static_fb, 8, 8);
+        cache.store_info(0x2080, 0x2080_1303, &static_fb);
+        let mut static_req = [0u8; 12];
+        wr32(&mut static_req, 0, 1);
+        wr32(&mut static_req, 4, 0x06);
+        assert!(cache.try_get_info(0x2080, 0x2080_1303, &mut static_req, |_| None));
+        assert_eq!(rd32(&static_req, 8), 8);
+
+        // Observing 0x2080_0102 index 0x2a == 2 (DISABLED) confirms MIG is off without caching
+        // 0x2a itself, unlocking 0x0a/0x11/0x15/0x1e and 0x2080_3801.
+        let mut smc_disabled = [0u8; 12];
+        wr32(&mut smc_disabled, 0, 1);
+        wr32(&mut smc_disabled, 4, 0x2a);
+        wr32(&mut smc_disabled, 8, 2); // DISABLED
+        cache.store_info(0x2080, 0x2080_0102, &smc_disabled);
+        let mut smc_probe = [0u8; 12];
+        wr32(&mut smc_probe, 0, 1);
+        wr32(&mut smc_probe, 4, 0x2a);
+        assert!(!cache.try_get_info(0x2080, 0x2080_0102, &mut smc_probe, |_| None));
+
+        for &idx in &[0x0au32, 0x11, 0x15, 0x1e] {
+            let mut reply = [0u8; 12];
+            wr32(&mut reply, 0, 1);
+            wr32(&mut reply, 4, idx);
+            wr32(&mut reply, 8, 0x2000 + idx);
+            cache.store_info(0x2080, 0x2080_1303, &reply);
+            let mut req = [0u8; 12];
+            wr32(&mut req, 0, 1);
+            wr32(&mut req, 4, idx);
+            assert!(
+                cache.try_get_info(0x2080, 0x2080_1303, &mut req, |_| None),
+                "FB index {idx:#x} should hit once MIG is confirmed disabled"
+            );
+            assert_eq!(rd32(&req, 8), 0x2000 + idx);
+        }
+
+        // Enabling MIG evicts all four MIG-sensitive indices (including 0x15), and a later
+        // DISABLED observation cannot clear the latched Active state.
+        cache.note_mig_active();
+        cache.store_info(0x2080, 0x2080_0102, &smc_disabled);
+        for &idx in &[0x0au32, 0x11, 0x15, 0x1e] {
+            let mut req = [0u8; 12];
+            wr32(&mut req, 0, 1);
+            wr32(&mut req, 4, idx);
+            assert!(
+                !cache.try_get_info(0x2080, 0x2080_1303, &mut req, |_| None),
+                "FB index {idx:#x} must stay evicted after MIG activation"
+            );
+        }
     }
 }

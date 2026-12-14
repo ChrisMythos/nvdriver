@@ -7550,8 +7550,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
 
     #[inline]
     fn dma_maps_active_may_ref(&self, client: u32, handle: u32) -> bool {
-        if self.dma_maps_live <= self.dma_maps_pending || client == 0 || handle == 0 {
+        if self.dma_maps_live <= self.dma_maps_pending || client == 0 {
             return false;
+        }
+        // `map_memory_dma` accepts `hDma == 0` with a valid client/Device/backing handle; zero
+        // handles are not bucket-indexed, so fall back to a conservative scan when any active
+        // mapping exists while keeping O(1) bucket lookup for non-zero keys.
+        if handle == 0 {
+            return true;
         }
         if self.dma_map_refs_disabled || self.dma_map_ref_buckets.len() != DMA_MAP_REF_BUCKETS {
             return true;
@@ -13820,6 +13826,52 @@ mod lowest_indexed_slot_tests {
         assert!(classes.dma_map_clear(idx).is_some());
         assert_eq!(classes.dma_maps_live, 0);
         assert_eq!(classes.dma_maps_pending, 0);
+
+        // 2b) Valid `hDma == 0` mappings (accepted by `map_memory_dma`) stay discoverable,
+        // bindable, cancelable, and consumable via conservative scan while non-zero keys remain O(1).
+        assert!(!classes.dma_maps_active_may_ref(1, 0));
+        assert_eq!(
+            classes.reserve_dma_map(1, 0, 0x20, 1, 0x1000, 1, 0x30_0000, 0x1_0000),
+            Ok(())
+        );
+        assert!(classes.dma_maps_active_may_ref(1, 0));
+        classes.cancel_dma_map(1, 0, 0x30_0000);
+        assert_eq!(classes.dma_maps_live, 0);
+        assert!(!classes.dma_maps_active_may_ref(1, 0));
+
+        let zero_dma_rec = DmaMapRecord {
+            client: 1,
+            dma: 0,
+            memory: 0x21,
+            resolved_mem: 0x31,
+            gpu: 1,
+            space_pdb: 0,
+            space_id: 0,
+            va: 0x40_0000,
+            size: 0x1_0000,
+            phys_gpu: 1,
+            phys_size: 0x1_0000,
+            phys_backing: None,
+            pending_cleanup: false,
+            hw_mapped: true,
+            mem_mapper_cleanup: false,
+            dma_sparse: false,
+        };
+        assert!(classes.record_dma_map(zero_dma_rec).unwrap().is_none());
+        assert!(classes.dma_maps_active_may_ref(1, 0));
+        assert!(classes.dma_maps_active_may_ref(1, 0x21));
+        assert!(!classes.dma_maps_active_may_ref(1, 0x99));
+        classes.bind_dma_map_space(1, 0, 0x21, 0x40_0000, 0x2000, 2);
+        let found_zero = classes.find_dma_map(1, 0, 0x21, 0x40_0000).unwrap();
+        assert_eq!(found_zero.space_pdb, 0x2000);
+        assert_eq!(found_zero.space_id, 2);
+        let (consumed_zero, full_zero) = classes
+            .consume_dma_map(1, 0, 0x21, 0x40_0000, 0x1_0000)
+            .unwrap();
+        assert_eq!(consumed_zero.memory, 0x21);
+        assert!(full_zero);
+        assert_eq!(classes.dma_maps_live, 0);
+        assert!(!classes.dma_maps_active_may_ref(1, 0));
 
         // 3) UserSharedDataPoll live counter tracks insert cleanly.
         assert_eq!(classes.user_shared_data_polls_live, 0);
