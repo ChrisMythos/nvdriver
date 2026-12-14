@@ -6896,12 +6896,14 @@ pub(crate) fn flush_deferred_kcbs(g: &crate::ga10x::Ga10xGpu, gpu: u32) -> bool 
     !ring_full
 }
 
-fn defer_kcb(gpu: u32, cb: crate::ga10x_events::PendingKernelCb) -> bool {
+fn defer_kcb_static(gpu: u32, cb: crate::ga10x_events::PendingKernelCb, coalesce: bool) -> bool {
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
-    // Coalesce an identical pending entry so repeated interrupts do not exhaust `DEFERRED_KCBS`.
-    for slot in buf.iter() {
-        if same_deferred_kcb(slot, gpu, &cb) {
-            return true;
+    if coalesce {
+        // Coalesce an identical pending entry so repeated interrupts do not exhaust `DEFERRED_KCBS`.
+        for slot in buf.iter() {
+            if same_deferred_kcb(slot, gpu, &cb) {
+                return true;
+            }
         }
     }
     if let Some(slot) = buf.iter_mut().find(|s| !s.used) {
@@ -6916,18 +6918,19 @@ fn defer_kcb(gpu: u32, cb: crate::ga10x_events::PendingKernelCb) -> bool {
     }
 }
 
+fn defer_kcb(gpu: u32, cb: crate::ga10x_events::PendingKernelCb) -> bool {
+    defer_kcb_static(gpu, cb, true)
+}
+
 /// Defers `cb` into `DEFERRED_KCBS` first, falling back to the growable `DEFERRED_KCB_OVERFLOW`
-/// slab when all 256 static slots are occupied (for non-IRQ callers holding the RM API lock).
+/// slab when all 256 static slots are occupied (for explicit non-IRQ control notifications
+/// holding the RM API lock). Does not coalesce identical pending entries so separate notifier
+/// writes on channels sharing one `ContextDma` each retain their own callback delivery.
 fn defer_kcb_or_grow(gpu: u32, cb: crate::ga10x_events::PendingKernelCb) -> bool {
-    if defer_kcb(gpu, cb) {
+    if defer_kcb_static(gpu, cb, false) {
         return true;
     }
     let ov = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW) };
-    for slot in ov.as_slice().iter() {
-        if same_deferred_kcb(slot, gpu, &cb) {
-            return true;
-        }
-    }
     ov.push(DeferredKernelCb {
         used: true,
         gpu,
@@ -11754,5 +11757,82 @@ mod tests {
         // Unscoped purge (authorized = None) removes the remaining GPU B overflow entry.
         purge_deferred_kcbs_scoped(client, 0, None);
         assert!(!has_deferred_kcbs(gpu_b));
+    }
+
+    #[test]
+    fn defer_kcb_or_grow_preserves_duplicate_explicit_deliveries_while_irq_coalesces() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        use nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX;
+
+        unsafe extern "C" fn count_kcb(
+            arg: *mut core::ffi::c_void,
+            _p_event_data: *mut core::ffi::c_void,
+            _h_event: u32,
+            _data: u32,
+            _status: u32,
+        ) {
+            let counter = unsafe { &*(arg as *const AtomicU32) };
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let gpu_id = 0x51c0u32;
+        let client = 0xc1d0_5200u32;
+
+        let make_cb = |h_event: u32, counter: &AtomicU32| crate::ga10x_events::PendingKernelCb {
+            client,
+            class: CLASS_KERNEL_CALLBACK_EX,
+            h_event,
+            data: 0,
+            status: 0,
+            callback_fn: count_kcb as *const () as usize as u64,
+            callback_arg: (counter as *const AtomicU32) as usize as u64,
+            ev_data: [0, 0],
+            ev_data_words: 0,
+        };
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                purge_deferred_kcbs_gpu(gpu_id);
+                let g = ga10x::get(gpu_id).unwrap();
+
+                // 1. Explicit deferral in static DEFERRED_KCBS retains duplicate deliveries.
+                let explicit_static = AtomicU32::new(0);
+                let cb_static = make_cb(0x3001, &explicit_static);
+                assert!(defer_kcb_or_grow(gpu_id, cb_static));
+                assert!(defer_kcb_or_grow(gpu_id, cb_static));
+
+                // 2. Interrupt deferral in DEFERRED_KCBS still coalesces identical retries.
+                let irq_counter = AtomicU32::new(0);
+                let cb_irq = make_cb(0x3002, &irq_counter);
+                assert!(defer_kcb(gpu_id, cb_irq));
+                assert!(defer_kcb(gpu_id, cb_irq));
+
+                assert!(flush_deferred_kcbs(g, gpu_id));
+                g.ev.dispatch_kernel_cbs();
+                assert_eq!(explicit_static.load(Ordering::Relaxed), 2);
+                assert_eq!(irq_counter.load(Ordering::Relaxed), 1);
+
+                // 3. Explicit deferral spilling into DEFERRED_KCB_OVERFLOW retains duplicates too.
+                let filler_counter = AtomicU32::new(0);
+                for i in 0..DEFERRED_KCB_CAP {
+                    assert!(defer_kcb_or_grow(
+                        gpu_id,
+                        make_cb(0x4000 + i as u32, &filler_counter)
+                    ));
+                }
+                let explicit_ov = AtomicU32::new(0);
+                let cb_ov = make_cb(0x5001, &explicit_ov);
+                assert!(defer_kcb_or_grow(gpu_id, cb_ov));
+                assert!(defer_kcb_or_grow(gpu_id, cb_ov));
+
+                while !flush_deferred_kcbs(g, gpu_id) {
+                    g.ev.dispatch_kernel_cbs();
+                }
+                g.ev.dispatch_kernel_cbs();
+                assert_eq!(filler_counter.load(Ordering::Relaxed), DEFERRED_KCB_CAP as u32);
+                assert_eq!(explicit_ov.load(Ordering::Relaxed), 2);
+                purge_deferred_kcbs_gpu(gpu_id);
+            });
+        });
     }
 }
