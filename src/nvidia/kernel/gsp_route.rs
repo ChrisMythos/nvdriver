@@ -6718,7 +6718,8 @@ fn active_nonstall_slot_mask(e: &nv_rs_core::rmapi::event::Event) -> Option<u32>
 
 #[cfg(not(nv_rs_edu_guest))]
 fn has_async_waiters(node: &Node) -> bool {
-    node.classes.has_semsurf_waiters() || mem_mappers().iter().any(|m| m.used)
+    node.classes.has_semsurf_waiters()
+        || mem_mappers()[..mem_mappers_hi()].iter().any(|m| m.used)
 }
 
 /// Builds the hardirq non-stall fast-post table (`entries[..entry_count]` for OS-events and
@@ -11510,14 +11511,17 @@ mod tests {
             .iter()
             .position(|m| !m.used)
             .expect("mapper slot");
-        mem_mappers()[mm_idx] = MemMapper {
-            used: true,
-            gpu,
-            client: 0x9999_0001,
-            parent: 0x9999_0002,
-            object: 0x9999_0003,
-            ..EMPTY_MEM_MAPPER
-        };
+        mem_mapper_set(
+            mm_idx,
+            MemMapper {
+                used: true,
+                gpu,
+                client: 0x9999_0001,
+                parent: 0x9999_0002,
+                object: 0x9999_0003,
+                ..EMPTY_MEM_MAPPER
+            },
+        );
 
         let mut entries = [FastNonstallEntry {
             gpu_id: 0,
