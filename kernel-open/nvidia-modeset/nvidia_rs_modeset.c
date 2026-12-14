@@ -2730,6 +2730,9 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 }
 
 static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put);
+static noinline bool kms_vrr_teardown_rm_and_dp(struct nv_rs_kms_device *dev,
+						u32 dpy_id, u32 sor_proto,
+						const struct nv_rs_kms_mode_timings *mode);
 static bool kms_vrr_record_pending_cleanup(struct nv_rs_kms_device *dev,
 					   u32 dpy_id, u32 sor_proto,
 					   const struct nv_rs_kms_mode_timings *mode,
@@ -3113,9 +3116,13 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					need_quiesce = true;
 					ran_core_wait = true;
 					if (kms_hw_detach_head_core(dev, (u32)i)) {
+						bool keep_power_off =
+							dev->heads[i].hw_detach_pending &&
+							dev->heads[i].hw_detach_power_off_pending;
+
 						dev->heads[i].hw_active = false;
 						dev->heads[i].hw_detach_pending = false;
-						dev->heads[i].hw_detach_power_off_pending = false;
+						dev->heads[i].hw_detach_power_off_pending = keep_power_off;
 						dev->heads[i].hw_switch_pending = false;
 					} else {
 						core_idle = false;
@@ -3229,8 +3236,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				bool head_vrr = hs->hw_vrr_enabled || hs->hw_vrr_dirty;
 				bool head_power_off = hs->hw_active ||
 						      hs->hw_switch_pending ||
-						      (hs->hw_detach_pending &&
-						       hs->hw_detach_power_off_pending);
+						      hs->hw_detach_power_off_pending;
 				bool head_quiesced = nvdisp_freed ||
 						     (!hs->hw_active &&
 						      !hs->hw_vrr_dirty &&
@@ -3239,7 +3245,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 
 				if (hs->hw_dpy_id == 0U ||
 				    (!hs->hw_active && !hs->hw_detach_pending &&
-				     !hs->hw_switch_pending && !head_vrr))
+				     !hs->hw_switch_pending && !head_vrr &&
+				     !hs->hw_detach_power_off_pending))
 					continue;
 				if (!head_quiesced) {
 					has_unquiesced_vrr = true;
@@ -6233,7 +6240,9 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 
 		if (h != head && oh->hw_dpy_id != new_dpy_id)
 			continue;
-		if (kms_head_needs_quiesce(oh) || (h != head && oh->hw_switch_pending)) {
+		if (kms_head_needs_quiesce(oh) ||
+		    (h != head && (oh->hw_switch_pending ||
+				   (!oh->hw_active && (oh->hw_vrr_enabled || oh->hw_vrr_dirty))))) {
 			u32 put_before = dev->core_put;
 
 			if (!kms_hw_detach_head_core(dev, h)) {
@@ -6263,6 +6272,23 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 			}
 			oh->hw_dsc_enabled = false;
 			memset(&oh->hw_dsc_plan, 0, sizeof(oh->hw_dsc_plan));
+			if (h != head && oh->hw_dpy_id != 0U &&
+			    (oh->hw_vrr_enabled || oh->hw_vrr_dirty)) {
+				u32 old_dpy = oh->hw_dpy_id;
+				u32 old_proto = oh->hw_sor_proto;
+				struct nv_rs_kms_mode_timings old_mode = oh->hw_mode;
+
+				oh->hw_vrr_enabled = false;
+				oh->hw_vrr_dirty = false;
+				oh->hw_vrr_min_hz = 0U;
+				if (!kms_vrr_teardown_rm_and_dp(dev, old_dpy, old_proto,
+								&old_mode)) {
+					(void)kms_vrr_record_pending_cleanup(
+						dev, old_dpy, old_proto, &old_mode,
+						false, h);
+					return false;
+				}
+			}
 		}
 		/* Preserve oh->hw_disable_cleanup_pending and oh->hw_dpy_id on h != head
 		 * until the enabling head completes link cleanup or takes Core ownership. */
@@ -8201,8 +8227,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					hs->hw_mode = *m;
 					hs->hw_vrr_enabled = want_vrr;
 					hs->hw_vrr_min_hz = want_vrr ? commit->vrr_min_hz : 0U;
+					hs->hw_vrr_dirty = want_vrr;
+				} else {
+					hs->hw_vrr_dirty = true;
 				}
-				hs->hw_vrr_dirty = true;
 				hs->hw_active = false;
 				hs->hw_detach_pending = false;
 				hs->hw_detach_power_off_pending = false;

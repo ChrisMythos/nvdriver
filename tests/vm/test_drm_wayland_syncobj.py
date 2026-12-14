@@ -2155,7 +2155,6 @@ int main(void) {
                 extract_function(source, "static noinline void kms_hw_push_vrr_core("),
                 extract_function(source, "static bool kms_head_needs_quiesce("),
                 extract_function(source, "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{"),
-                extract_function(source, "static bool kms_hw_quiesce_heads_for_enable("),
                 extract_function(source, "static bool kms_head_lut_backed("),
                 extract_function(source, "static void kms_head_lut_c9_addr("),
                 extract_function(source, "static noinline void kms_hw_push_olut_core("),
@@ -2168,6 +2167,7 @@ int main(void) {
                 extract_function(source, "static bool kms_vrr_has_free_cleanup_slot("),
                 extract_function(source, "static void kms_vrr_clear_slot_keep_park("),
                 extract_function(source, "static bool kms_vrr_record_pending_cleanup("),
+                extract_function(source, "static bool kms_hw_quiesce_heads_for_enable("),
                 extract_function(source, "static bool kms_vrr_record_pending_power_off("),
                 extract_function(source, "static void kms_vrr_cancel_pending_power_off("),
                 extract_function(source, "static void kms_retained_session_free_if_empty_locked("),
@@ -3529,7 +3529,7 @@ int main(void) {
     pb_wait_idle_ok = false;
     c.enable = 1; c.head = 1; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
     assert(kms_commit_head(&dev, &c) == -EBUSY && c.out_applied == 1U);
-    assert(!dev.heads[1].hw_active && dev.heads[1].hw_vrr_dirty &&
+    assert(!dev.heads[1].hw_active && !dev.heads[1].hw_vrr_dirty &&
            dev.heads[1].hw_switch_pending && dev.heads[1].hw_dpy_id == 0x200U);
     /* Head 0 disable while head 1's switch is unconfirmed MUST defer B's power-off. */
     pwroff_before = monitor_power_off_calls;
@@ -3544,11 +3544,14 @@ int main(void) {
     c.enable = 1; c.head = 1; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
     assert(kms_commit_head(&dev, &c) == -EBUSY && c.out_applied == 0U);
     assert(dev.heads[1].hw_switch_pending && kms_vrr_find_pending_cleanup(&dev, 0x200U) != NULL);
-    /* Core catches up and head 1 confirms B -> cancels B's deferred power-off, zero power-off sent! */
+    /* Core catches up and head 1 confirms fixed-rate B even if AUX writes fail (must NOT run
+     * spurious VRR teardown on fixed-rate B!) -> cancels B's deferred power-off, zero power-off! */
     pb_wait_idle_ok = true;
+    aux_inject_mode = 5;
     assert(kms_commit_head(&dev, &c) == 0 && dev.heads[1].hw_active &&
            !dev.heads[1].hw_switch_pending && !dev.heads[1].hw_vrr_dirty &&
            dev.heads[1].hw_dpy_id == 0x200U);
+    aux_inject_mode = 0;
     assert(monitor_power_off_calls == pwroff_before);
     assert(kms_vrr_find_pending_cleanup(&dev, 0x200U) == NULL);
     c.enable = 0; c.head = 1;
@@ -3660,6 +3663,57 @@ int main(void) {
         assert(core_kickoff_calls >= kickoffs_before + 2);
         assert(monitor_power_off_calls == pwroff_before + 1 && monitor_power_off_last_dpy == 0x200U);
     }
+    c.enable = 0; c.head = 1;
+    assert(kms_commit_head(&dev, &c) == 0);
+
+    /* Branch 1e (PR #1233 r6 Finding 2): Head 0 switches VRR A (0x100U) -> VRR B (0x200U) and
+     * Core wait_idle times out (hw_switch_pending && hw_vrr_enabled && hw_vrr_dirty on B).
+     * When Head 1 takes over B at fixed rate, cross-head quiesce MUST tear down B's VRR setup
+     * (or record it in vrr_pending_cleanups and block takeover if teardown fails) rather than
+     * silently leaking B's RM/DP VRR state! */
+    dev.core_put = 0; dev.win_put[0] = 0; dev.win_put[1] = 0;
+    memset(dev.vrr_pending_cleanups, 0, sizeof(dev.vrr_pending_cleanups));
+    dpcd_107_dpy1 = 0x10U; dpcd_107_dpy2 = 0x10U;
+    c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
+    assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && dpcd_107_dpy1 == 0x90U);
+    pb_wait_idle_ok = false;
+    c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
+    assert(kms_commit_head(&dev, &c) == -EBUSY && dev.heads[0].hw_switch_pending &&
+           dev.heads[0].hw_vrr_enabled && dev.heads[0].hw_vrr_dirty && dpcd_107_dpy2 == 0x90U);
+    /* Subcase 1e-fail: AUX NACK during cross-head quiesce VRR teardown records B for retry and blocks! */
+    pb_wait_idle_ok = true;
+    aux_inject_mode = 5;
+    c.enable = 1; c.head = 1; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+    assert(kms_commit_head(&dev, &c) == -EBUSY && !dev.heads[1].hw_active);
+    {
+        struct nv_rs_kms_vrr_cleanup *vslot = kms_vrr_find_pending_cleanup(&dev, 0x200U);
+        assert(vslot && vslot->vrr_pending && !vslot->power_off_pending);
+    }
+    assert(dpcd_107_dpy2 == 0x90U);
+    /* Subcase 1e-recover: AUX recovers -> retrying Head 1 fixed-rate B drains B's VRR and activates B! */
+    aux_inject_mode = 0;
+    assert(kms_commit_head(&dev, &c) == 0 && dev.heads[1].hw_active &&
+           dev.heads[1].hw_dpy_id == 0x200U && !dev.heads[1].hw_vrr_enabled);
+    assert(dpcd_107_dpy2 == 0x10U);
+    assert(kms_vrr_find_pending_cleanup(&dev, 0x200U) == NULL);
+    c.enable = 0; c.head = 1;
+    assert(kms_commit_head(&dev, &c) == 0);
+    /* Subcase 1e-clean: healthy AUX tears down B's VRR directly during cross-head quiesce in one call! */
+    dev.core_put = 0; dev.win_put[0] = 0; dev.win_put[1] = 0;
+    memset(dev.vrr_pending_cleanups, 0, sizeof(dev.vrr_pending_cleanups));
+    dpcd_107_dpy1 = 0x10U; dpcd_107_dpy2 = 0x10U;
+    c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
+    assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active);
+    pb_wait_idle_ok = false;
+    c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
+    assert(kms_commit_head(&dev, &c) == -EBUSY && dev.heads[0].hw_switch_pending && dpcd_107_dpy2 == 0x90U);
+    pb_wait_idle_ok = true;
+    c.enable = 1; c.head = 1; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+    assert(kms_commit_head(&dev, &c) == 0 && dev.heads[1].hw_active &&
+           dev.heads[1].hw_dpy_id == 0x200U && !dev.heads[1].hw_vrr_enabled &&
+           !dev.heads[0].hw_vrr_enabled && !dev.heads[0].hw_vrr_dirty);
+    assert(dpcd_107_dpy2 == 0x10U);
+    assert(kms_vrr_find_pending_cleanup(&dev, 0x200U) == NULL);
     c.enable = 0; c.head = 1;
     assert(kms_commit_head(&dev, &c) == 0);
 
@@ -4365,6 +4419,42 @@ int main(void) {
     drains_before = close_drain_calls;
     kms_close_device(dev_act);
     assert(close_drain_calls == drains_before + 1);
+    memset(nv_rs_retained_vrr_cleanups, 0, sizeof(nv_rs_retained_vrr_cleanups));
+
+    /* 5. PR #1233 r6 Finding 1: final close confirming a pending fixed-rate detach MUST preserve
+     * hw_detach_power_off_pending intent into the power-off cleanup record (and NOT recreate it
+     * when DPMS-on already cleared hw_detach_power_off_pending)! */
+    struct nv_rs_kms_device *dev_po = NULL;
+    assert(kms_open_device(0x400U, &dev_po) == 0 && dev_po != NULL);
+    dev_po->h_client = 0xc1d000bbU;
+    dev_po->hw_channels_ready = true;
+    dev_po->disp_bar0 = (void *)0xba200003;
+    dev_po->caps.disp_class = 0xc770U;
+    dev_po->heads[0].hw_dpy_id = 0x500U;
+    dev_po->heads[0].hw_detach_pending = true;
+    dev_po->heads[0].hw_detach_power_off_pending = true;
+    mock_nvdisp_free_status = 0U;
+    kms_close_device(dev_po);
+    assert(nv_rs_retained_vrr_cleanups[0].active &&
+           nv_rs_retained_vrr_cleanups[0].entry.dpy_id == 0x500U &&
+           !nv_rs_retained_vrr_cleanups[0].entry.vrr_pending &&
+           nv_rs_retained_vrr_cleanups[0].entry.power_off_pending);
+    memset(nv_rs_retained_vrr_cleanups, 0, sizeof(nv_rs_retained_vrr_cleanups));
+
+    /* 6. When DPMS-on already cleared hw_detach_power_off_pending, final close confirming detach
+     * MUST NOT recreate a power-off cleanup record! */
+    struct nv_rs_kms_device *dev_nopo = NULL;
+    assert(kms_open_device(0x401U, &dev_nopo) == 0 && dev_nopo != NULL);
+    dev_nopo->h_client = 0xc1d000bcU;
+    dev_nopo->hw_channels_ready = true;
+    dev_nopo->disp_bar0 = (void *)0xba200004;
+    dev_nopo->caps.disp_class = 0xc770U;
+    dev_nopo->heads[0].hw_dpy_id = 0x600U;
+    dev_nopo->heads[0].hw_detach_pending = true;
+    dev_nopo->heads[0].hw_detach_power_off_pending = false;
+    kms_close_device(dev_nopo);
+    assert(!nv_rs_retained_vrr_cleanups[0].active);
+
     mock_close_wait_idle_ok = true;
     kms_close_device(dev_other_2);
     kms_close_device(dev_other);
