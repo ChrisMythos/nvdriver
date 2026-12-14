@@ -161,21 +161,24 @@ struct nv_rs_modeset_parked_vram {
 	struct list_head link;
 };
 
-#define NV_RS_MODESET_MAX_PARKED_VRR 32U
-
-/* VRR/power-off display cleanup entry parked in nvidia_rs.ko across
- * nvidia_rs_modeset.ko unload/reload when module exit cannot complete
- * monitor-side teardown (or an unconfirmed RM root still gates it). */
+/* Core-owned parking record for an unresolved VRR/power-off display cleanup
+ * parked in nvidia_rs.ko across nvidia_rs_modeset.ko unload/reload when module
+ * exit cannot complete monitor-side teardown (or an unconfirmed RM root still
+ * gates it). Pre-allocated per device cleanup slot so parking at module exit
+ * requires zero allocation and cannot fail even under OOM. */
 struct nv_rs_modeset_parked_vrr {
 	u32 gpu_id;
 	u32 h_client; /* 0 = quiesced & ready to adopt/retry; nonzero = gated */
 	u32 head;
+	u32 vrr_head;
 	u32 dpy_id;
 	u32 sor_proto;
 	u8  vrr_pending;
 	u8  power_off_pending;
-	u8  pad[2];
+	u8  has_vrr_head;
+	u8  pad;
 	struct nv_rs_kms_mode_timings mode;
+	struct list_head link;
 };
 
 /* The free opcode of the kernel RM control node (`NVOS00`): six words, the status of the call left

@@ -655,11 +655,12 @@ bool nv_rs_modeset_root_park(u32 gpu_id, u32 h_client);
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
-bool nv_rs_modeset_vrr_park(const struct nv_rs_modeset_parked_vrr *entry);
+void nv_rs_modeset_vrr_park_rec(struct nv_rs_modeset_parked_vrr *rec);
 bool nv_rs_modeset_vrr_take_one_ready(u32 gpu_id,
-				      struct nv_rs_modeset_parked_vrr *out);
+				      struct nv_rs_modeset_parked_vrr **out_rec);
 bool nv_rs_modeset_vrr_has_unquiesced(u32 gpu_id);
 bool nv_rs_modeset_vrr_has_parked_dpy(u32 gpu_id, u32 dpy_id);
+void nv_rs_modeset_vrr_cancel_power_off(u32 gpu_id, u32 dpy_id);
 
 #define NV_RS_MODESET_MAX_PARKED_ROOTS 32U
 
@@ -669,9 +670,7 @@ struct nv_rs_parked_root {
 };
 
 static LIST_HEAD(nv_rs_retained_vram_list);
-
-static struct nv_rs_modeset_parked_vrr nv_rs_parked_vrr[NV_RS_MODESET_MAX_PARKED_VRR];
-static bool nv_rs_parked_vrr_active[NV_RS_MODESET_MAX_PARKED_VRR];
+static LIST_HEAD(nv_rs_parked_vrr_list);
 static struct nv_rs_parked_root nv_rs_parked_roots[NV_RS_MODESET_MAX_PARKED_ROOTS];
 static DEFINE_MUTEX(nv_rs_parked_vrr_lock);
 
@@ -757,66 +756,64 @@ static void nv_rs_modeset_root_clear_client(u32 gpu_id, u32 h_client)
 	mutex_unlock(&nv_rs_parked_vrr_lock);
 }
 
-bool nv_rs_modeset_vrr_park(const struct nv_rs_modeset_parked_vrr *entry)
+void nv_rs_modeset_vrr_park_rec(struct nv_rs_modeset_parked_vrr *rec)
 {
-	int free_idx = -1;
-	u32 i;
+	struct nv_rs_modeset_parked_vrr *existing;
 
-	if (!entry || entry->dpy_id == 0U ||
-	    (!entry->vrr_pending && !entry->power_off_pending))
-		return true;
+	if (!rec) {
+		pr_err("nvidia_rs: no reserved record to park VRR cleanup; display reset required\n");
+		return;
+	}
+	if (rec->dpy_id == 0U ||
+	    (!rec->vrr_pending && !rec->power_off_pending)) {
+		kfree(rec);
+		return;
+	}
 
 	mutex_lock(&nv_rs_parked_vrr_lock);
-	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
-		if (nv_rs_parked_vrr_active[i] &&
-		    nv_rs_parked_vrr[i].gpu_id == entry->gpu_id &&
-		    nv_rs_parked_vrr[i].dpy_id == entry->dpy_id &&
-		    nv_rs_parked_vrr[i].h_client == entry->h_client) {
-			nv_rs_parked_vrr[i].vrr_pending =
-				(nv_rs_parked_vrr[i].vrr_pending || entry->vrr_pending) ? 1U : 0U;
-			nv_rs_parked_vrr[i].power_off_pending =
-				(nv_rs_parked_vrr[i].power_off_pending ||
-				 entry->power_off_pending) ? 1U : 0U;
-			if (entry->vrr_pending) {
-				nv_rs_parked_vrr[i].sor_proto = entry->sor_proto;
-				nv_rs_parked_vrr[i].mode = entry->mode;
+	list_for_each_entry(existing, &nv_rs_parked_vrr_list, link) {
+		if (existing->gpu_id == rec->gpu_id &&
+		    existing->dpy_id == rec->dpy_id &&
+		    existing->h_client == rec->h_client) {
+			existing->vrr_pending =
+				(existing->vrr_pending || rec->vrr_pending) ? 1U : 0U;
+			existing->power_off_pending =
+				(existing->power_off_pending ||
+				 rec->power_off_pending) ? 1U : 0U;
+			if (rec->vrr_pending) {
+				existing->sor_proto = rec->sor_proto;
+				existing->mode = rec->mode;
+				if (rec->has_vrr_head) {
+					existing->has_vrr_head = 1U;
+					existing->vrr_head = rec->vrr_head;
+				}
 			}
-			if (entry->power_off_pending)
-				nv_rs_parked_vrr[i].head = entry->head;
+			if (rec->power_off_pending)
+				existing->head = rec->head;
 			mutex_unlock(&nv_rs_parked_vrr_lock);
-			return true;
+			kfree(rec);
+			return;
 		}
-		if (!nv_rs_parked_vrr_active[i] && free_idx < 0)
-			free_idx = (int)i;
 	}
-	if (free_idx >= 0) {
-		nv_rs_parked_vrr_active[free_idx] = true;
-		nv_rs_parked_vrr[free_idx] = *entry;
-		mutex_unlock(&nv_rs_parked_vrr_lock);
-		return true;
-	}
+	INIT_LIST_HEAD(&rec->link);
+	list_add_tail(&rec->link, &nv_rs_parked_vrr_list);
 	mutex_unlock(&nv_rs_parked_vrr_lock);
-	pr_err("nvidia_rs: parked VRR cleanup table full (gpu=0x%x dpy=0x%x); display reset required\n",
-	       entry->gpu_id, entry->dpy_id);
-	return false;
 }
 
 bool nv_rs_modeset_vrr_take_one_ready(u32 gpu_id,
-				      struct nv_rs_modeset_parked_vrr *out)
+				      struct nv_rs_modeset_parked_vrr **out_rec)
 {
-	u32 i;
+	struct nv_rs_modeset_parked_vrr *e, *tmp;
 
-	if (!out)
+	if (!out_rec)
 		return false;
+	*out_rec = NULL;
 	mutex_lock(&nv_rs_parked_vrr_lock);
-	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
-		if (!nv_rs_parked_vrr_active[i] ||
-		    nv_rs_parked_vrr[i].gpu_id != gpu_id ||
-		    nv_rs_parked_vrr[i].h_client != 0U)
+	list_for_each_entry_safe(e, tmp, &nv_rs_parked_vrr_list, link) {
+		if (e->gpu_id != gpu_id || e->h_client != 0U)
 			continue;
-		*out = nv_rs_parked_vrr[i];
-		nv_rs_parked_vrr_active[i] = false;
-		memset(&nv_rs_parked_vrr[i], 0, sizeof(nv_rs_parked_vrr[i]));
+		list_del_init(&e->link);
+		*out_rec = e;
 		mutex_unlock(&nv_rs_parked_vrr_lock);
 		return true;
 	}
@@ -826,14 +823,12 @@ bool nv_rs_modeset_vrr_take_one_ready(u32 gpu_id,
 
 bool nv_rs_modeset_vrr_has_unquiesced(u32 gpu_id)
 {
-	u32 i;
+	struct nv_rs_modeset_parked_vrr *e;
 	bool found = false;
 
 	mutex_lock(&nv_rs_parked_vrr_lock);
-	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
-		if (nv_rs_parked_vrr_active[i] &&
-		    nv_rs_parked_vrr[i].gpu_id == gpu_id &&
-		    nv_rs_parked_vrr[i].h_client != 0U) {
+	list_for_each_entry(e, &nv_rs_parked_vrr_list, link) {
+		if (e->gpu_id == gpu_id && e->h_client != 0U) {
 			found = true;
 			break;
 		}
@@ -844,25 +839,49 @@ bool nv_rs_modeset_vrr_has_unquiesced(u32 gpu_id)
 
 bool nv_rs_modeset_vrr_has_parked_dpy(u32 gpu_id, u32 dpy_id)
 {
-	u32 i;
+	struct nv_rs_modeset_parked_vrr *e;
 	bool found = false;
 
 	if (dpy_id == 0U)
 		return false;
 	mutex_lock(&nv_rs_parked_vrr_lock);
-	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
-		if (nv_rs_parked_vrr_active[i] &&
-		    nv_rs_parked_vrr[i].gpu_id == gpu_id &&
-		    nv_rs_parked_vrr[i].dpy_id == dpy_id &&
-		    (nv_rs_parked_vrr[i].vrr_pending != 0U ||
-		     nv_rs_parked_vrr[i].power_off_pending != 0U ||
-		     nv_rs_parked_vrr[i].h_client != 0U)) {
+	list_for_each_entry(e, &nv_rs_parked_vrr_list, link) {
+		if (e->gpu_id == gpu_id && e->dpy_id == dpy_id &&
+		    (e->vrr_pending != 0U || e->power_off_pending != 0U ||
+		     e->h_client != 0U)) {
 			found = true;
 			break;
 		}
 	}
 	mutex_unlock(&nv_rs_parked_vrr_lock);
 	return found;
+}
+
+void nv_rs_modeset_vrr_cancel_power_off(u32 gpu_id, u32 dpy_id)
+{
+	LIST_HEAD(to_free);
+	struct nv_rs_modeset_parked_vrr *e, *tmp;
+
+	if (dpy_id == 0U)
+		return;
+	mutex_lock(&nv_rs_parked_vrr_lock);
+	list_for_each_entry_safe(e, tmp, &nv_rs_parked_vrr_list, link) {
+		if (e->gpu_id != gpu_id || e->dpy_id != dpy_id ||
+		    e->h_client != 0U || e->power_off_pending == 0U)
+			continue;
+		e->power_off_pending = 0U;
+		e->head = 0U;
+		if (e->vrr_pending == 0U) {
+			list_del_init(&e->link);
+			list_add_tail(&e->link, &to_free);
+		}
+	}
+	mutex_unlock(&nv_rs_parked_vrr_lock);
+
+	list_for_each_entry_safe(e, tmp, &to_free, link) {
+		list_del(&e->link);
+		kfree(e);
+	}
 }
 
 static bool nv_rs_modeset_rm_free_client(u32 h_client, u32 *out_status)
@@ -886,16 +905,14 @@ static bool nv_rs_modeset_rm_free_client(u32 h_client, u32 *out_status)
 
 static void nv_rs_modeset_vrr_unblock_client(u32 gpu_id, u32 h_client)
 {
-	u32 i;
+	struct nv_rs_modeset_parked_vrr *e;
 
 	if (h_client == 0U)
 		return;
 	mutex_lock(&nv_rs_parked_vrr_lock);
-	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
-		if (nv_rs_parked_vrr_active[i] &&
-		    nv_rs_parked_vrr[i].gpu_id == gpu_id &&
-		    nv_rs_parked_vrr[i].h_client == h_client)
-			nv_rs_parked_vrr[i].h_client = 0U;
+	list_for_each_entry(e, &nv_rs_parked_vrr_list, link) {
+		if (e->gpu_id == gpu_id && e->h_client == h_client)
+			e->h_client = 0U;
 	}
 	mutex_unlock(&nv_rs_parked_vrr_lock);
 }
@@ -967,18 +984,18 @@ static void nv_rs_modeset_collect_client(u32 *clients, u32 *n_clients,
 
 static u32 nv_rs_modeset_vrr_settle_gpu(u32 gpu_id, bool gpu_quiesced)
 {
-	u32 clients[NV_RS_MODESET_MAX_PARKED_VRR + NV_RS_MODESET_MAX_PARKED_ROOTS];
+	LIST_HEAD(vrr_todo);
+	struct nv_rs_modeset_parked_vrr *e, *tmp;
+	u32 clients[NV_RS_MODESET_MAX_PARKED_ROOTS];
 	u32 n_clients = 0U;
 	u32 released = 0U;
 	u32 i;
 
 	mutex_lock(&nv_rs_parked_vrr_lock);
 	if (gpu_quiesced) {
-		for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
-			if (nv_rs_parked_vrr_active[i] &&
-			    nv_rs_parked_vrr[i].gpu_id == gpu_id &&
-			    nv_rs_parked_vrr[i].h_client != 0U)
-				nv_rs_parked_vrr[i].h_client = 0U;
+		list_for_each_entry(e, &nv_rs_parked_vrr_list, link) {
+			if (e->gpu_id == gpu_id && e->h_client != 0U)
+				e->h_client = 0U;
 		}
 		for (i = 0; i < NV_RS_MODESET_MAX_PARKED_ROOTS; i++) {
 			if (nv_rs_parked_roots[i].gpu_id == gpu_id &&
@@ -990,13 +1007,38 @@ static u32 nv_rs_modeset_vrr_settle_gpu(u32 gpu_id, bool gpu_quiesced)
 		mutex_unlock(&nv_rs_parked_vrr_lock);
 		return 0U;
 	}
-	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
-		if (nv_rs_parked_vrr_active[i] &&
-		    nv_rs_parked_vrr[i].gpu_id == gpu_id)
-			nv_rs_modeset_collect_client(clients, &n_clients,
-						     ARRAY_SIZE(clients),
-						     nv_rs_parked_vrr[i].h_client);
+	list_for_each_entry_safe(e, tmp, &nv_rs_parked_vrr_list, link) {
+		if (e->gpu_id == gpu_id && e->h_client != 0U) {
+			list_del_init(&e->link);
+			list_add_tail(&e->link, &vrr_todo);
+		}
 	}
+	mutex_unlock(&nv_rs_parked_vrr_lock);
+
+	while (!list_empty(&vrr_todo)) {
+		u32 h_client;
+		bool freed;
+
+		e = list_first_entry(&vrr_todo, struct nv_rs_modeset_parked_vrr, link);
+		h_client = e->h_client;
+		freed = nv_rs_modeset_rm_free_client(h_client, NULL);
+		if (freed)
+			released += nv_rs_modeset_release_client_buffers(gpu_id,
+									 h_client,
+									 true);
+		mutex_lock(&nv_rs_parked_vrr_lock);
+		list_for_each_entry_safe(e, tmp, &vrr_todo, link) {
+			if (e->h_client != h_client)
+				continue;
+			list_del_init(&e->link);
+			if (freed)
+				e->h_client = 0U;
+			list_add_tail(&e->link, &nv_rs_parked_vrr_list);
+		}
+		mutex_unlock(&nv_rs_parked_vrr_lock);
+	}
+
+	mutex_lock(&nv_rs_parked_vrr_lock);
 	for (i = 0; i < NV_RS_MODESET_MAX_PARKED_ROOTS; i++) {
 		if (nv_rs_parked_roots[i].gpu_id == gpu_id)
 			nv_rs_modeset_collect_client(clients, &n_clients,
@@ -1233,22 +1275,24 @@ void nv_rs_modeset_dma_drain(void)
 			vram_drained);
 
 	{
+		LIST_HEAD(vrr_todo);
+		struct nv_rs_modeset_parked_vrr *ve, *ve_tmp;
 		u32 i, rem_vrr = 0U, rem_roots = 0U;
 
 		mutex_lock(&nv_rs_parked_vrr_lock);
-		for (i = 0; i < NV_RS_MODESET_MAX_PARKED_VRR; i++) {
-			if (nv_rs_parked_vrr_active[i]) {
-				rem_vrr++;
-				nv_rs_parked_vrr_active[i] = false;
-			}
-		}
-		memset(nv_rs_parked_vrr, 0, sizeof(nv_rs_parked_vrr));
+		list_splice_init(&nv_rs_parked_vrr_list, &vrr_todo);
 		for (i = 0; i < NV_RS_MODESET_MAX_PARKED_ROOTS; i++) {
 			if (nv_rs_parked_roots[i].h_client != 0U)
 				rem_roots++;
 		}
 		memset(nv_rs_parked_roots, 0, sizeof(nv_rs_parked_roots));
 		mutex_unlock(&nv_rs_parked_vrr_lock);
+
+		list_for_each_entry_safe(ve, ve_tmp, &vrr_todo, link) {
+			list_del(&ve->link);
+			kfree(ve);
+			rem_vrr++;
+		}
 		if (rem_vrr > 0U)
 			pr_warn("nvidia_rs: %u parked VRR cleanup(s) remained unresolved at core unload; display reset is required\n",
 				rem_vrr);
@@ -1263,10 +1307,11 @@ EXPORT_SYMBOL(nv_rs_modeset_vram_park_rec);
 EXPORT_SYMBOL(nv_rs_modeset_root_park);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
-EXPORT_SYMBOL(nv_rs_modeset_vrr_park);
+EXPORT_SYMBOL(nv_rs_modeset_vrr_park_rec);
 EXPORT_SYMBOL(nv_rs_modeset_vrr_take_one_ready);
 EXPORT_SYMBOL(nv_rs_modeset_vrr_has_unquiesced);
 EXPORT_SYMBOL(nv_rs_modeset_vrr_has_parked_dpy);
+EXPORT_SYMBOL(nv_rs_modeset_vrr_cancel_power_off);
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
 EXPORT_SYMBOL(nv_rs_modeset_alloc_stack);
