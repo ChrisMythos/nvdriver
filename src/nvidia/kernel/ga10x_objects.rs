@@ -3039,16 +3039,40 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
     release_kernel_vas(g, client, object);
 }
 
-/// A client went away in GSP-RM (with everything below it).
-/// Frees kernel-side objects for `client`, bounding each VAS TLB invalidation wait to
-/// `tlb_timeout_us`. Returns `true` when every VAS root retired cleanly (or `client` had none),
-/// or `false` when at least one VAS root was quarantined in `unretired_vas` for bounded retry.
-#[inline(never)]
-pub(crate) fn client_free_bounded(g: &mut Ga10xGpu, client: u32, tlb_timeout_us: u64) -> bool {
-    let mut all_retired = true;
+fn client_free_bounded_with<T>(
+    g: &mut Ga10xGpu,
+    client: u32,
+    tlb_timeout_us: u64,
+    mut now_fn: T,
+) -> bool
+where
+    T: FnMut() -> u64,
+{
+    let deadline_ns = now_fn().saturating_add(tlb_timeout_us.saturating_mul(1_000));
+    let mut rem_budget_us = |started_any: bool| -> Option<u64> {
+        if tlb_timeout_us == 0 {
+            return Some(0);
+        }
+        let rem_ns = deadline_ns.saturating_sub(now_fn());
+        if rem_ns == 0 {
+            if started_any {
+                return None;
+            }
+            return Some(1);
+        }
+        Some(rem_ns.div_ceil(1_000))
+    };
+
+    let mut did_work = false;
     for i in 0..MAX_CHAN {
         if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
-            all_retired &= chan_release_bounded(g, i, tlb_timeout_us);
+            let Some(rem) = rem_budget_us(did_work) else {
+                return false;
+            };
+            did_work = true;
+            if !chan_release_bounded(g, i, rem) {
+                return false;
+            }
         }
     }
     for i in 0..MAX_SHARE {
@@ -3058,23 +3082,50 @@ pub(crate) fn client_free_bounded(g: &mut Ga10xGpu, client: u32, tlb_timeout_us:
     }
     for i in 0..MAX_TSG {
         if g.objs.tsg[i].handle != 0 && g.objs.tsg[i].client == client {
-            all_retired &= tsg_release_bounded(g, i, tlb_timeout_us);
+            let Some(rem) = rem_budget_us(did_work) else {
+                return false;
+            };
+            did_work = true;
+            if !tsg_release_bounded(g, i, rem) {
+                return false;
+            }
         }
     }
     for i in 0..MAX_VAS {
         if g.objs.vas[i].handle != 0 && g.objs.vas[i].client == client {
-            all_retired &= vas_release_bounded(g, i, tlb_timeout_us);
+            let Some(rem) = rem_budget_us(did_work) else {
+                return false;
+            };
+            did_work = true;
+            if !vas_release_bounded(g, i, rem) {
+                return false;
+            }
         }
     }
-    // Also flush any earlier quarantined VAS roots / context backings (e.g. from a prior explicit
-    // free that timed out) within the same bound so callers never report complete retirement while
-    // an uninvalidated root or context backing still remains on this GPU.
-    if all_retired && is_vas_space_unretired(g, 0, 0) {
-        if let Some(retired) = retry_unretired_vas_bounded(g, 0, 0, tlb_timeout_us) {
-            all_retired &= retired;
+    // Also flush any earlier quarantined VAS roots / context backings within the remaining pass
+    // budget so callers never report complete retirement while an uninvalidated root or context
+    // backing still remains on this GPU.
+    if is_vas_space_unretired(g, 0, 0) {
+        let Some(rem) = rem_budget_us(did_work) else {
+            return false;
+        };
+        if let Some(false) = retry_unretired_vas_bounded(g, 0, 0, rem) {
+            return false;
         }
     }
-    all_retired && !is_vas_space_unretired(g, 0, 0)
+    !is_vas_space_unretired(g, 0, 0)
+}
+
+/// A client went away in GSP-RM (with everything below it).
+/// Frees kernel-side objects for `client`, enforcing an aggregate time budget of
+/// `tlb_timeout_us` across the entire pass (and stopping immediately if any TLB invalidation
+/// times out) so callers holding `nv_rs_rmapi_lock` never spin `N * tlb_timeout_us`.
+/// Unfinished channels, TSGs, and VAS roots remain live and pinned in `g.objs` for the next
+/// bounded retry tick. Returns `true` when every object of `client` and all quarantined
+/// VAS/context backings on `g` have retired cleanly.
+#[inline(never)]
+pub(crate) fn client_free_bounded(g: &mut Ga10xGpu, client: u32, tlb_timeout_us: u64) -> bool {
+    client_free_bounded_with(g, client, tlb_timeout_us, crate::ga10x_gsp::now_ns)
 }
 
 /// The GPU's GSP-RM session ends: all kernel-side object state goes.
@@ -3358,28 +3409,112 @@ mod tests {
                 // teardown quarantine never requires heap growth.
                 reserve_unretired_ctx(g, 0).unwrap();
 
+                // First pass stops immediately after chan[0]'s missed TLB wait, bounding the
+                // pass under `nv_rs_rmapi_lock` while keeping tsg[0] live & pinned for retry!
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
                 let retired = client_free_bounded(g, client, 500);
                 assert!(!retired, "client must not report released while ctx TLB inval failed");
                 assert!(!g.objs.unretired_ctx_oom);
-                assert_eq!(g.objs.unretired_ctx.len(), 2);
+                assert_eq!(g.objs.unretired_ctx.len(), 1);
+                assert_eq!(g.objs.tsg[0].handle, tsg_handle);
                 assert!(is_vas_space_unretired(g, 0, 0));
                 assert!(is_vas_space_unretired(g, root, 0));
                 // Instance block (unmapped from GPU VA) was freed, while flcn_pa & tsg_pa stay owned.
                 assert_eq!(bitmap[0], 0b011);
 
-                // Retry while invalidation still fails keeps backing owned.
-                assert_eq!(retry_unretired_vas_bounded(g, 0, 0, 500), Some(false));
+                // Second pass while invalidation still fails resumes at tsg[0], quarantines
+                // tsg_pa as well, and keeps both context backings owned.
+                assert!(!client_free_bounded(g, client, 500));
+                assert_eq!(g.objs.unretired_ctx.len(), 2);
+                assert_eq!(g.objs.tsg[0].handle, 0);
                 assert_eq!(bitmap[0], 0b011);
 
-                // Once TLB invalidation succeeds, quarantined context backings are freed and cleared.
+                // Once TLB invalidation succeeds, client_free_bounded finishes retiring both
+                // quarantined context backings and frees them cleanly.
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
-                assert_eq!(retry_unretired_vas_bounded(g, 0, 0, 500), Some(true));
+                assert!(client_free_bounded(g, client, 500));
                 assert!(!is_vas_space_unretired(g, 0, 0));
                 assert_eq!(bitmap[0], 0);
                 TEST_TLB_INVAL_OK.with(|c| c.set(None));
 
                 g.objs.unretired_ctx.clear_and_free();
+                g.mem.test_set_pool(0, 0, core::ptr::null_mut());
+            });
+        });
+    }
+
+    #[test]
+    fn client_free_bounded_enforces_aggregate_time_budget_and_resumes_pinned_objs() {
+        let gpu_id = 0x0007_0003u32;
+        let client = 0xc1e0_0003u32;
+        let vas_handle = 0x0003_0001u32;
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                let mut bitmap = [0b11_1111u64; 1];
+                g.mem.test_set_pool(0x10_0000, 8, bitmap.as_mut_ptr());
+                g.mem.int_used = 6 * 0x1000;
+
+                let root = 0x20_0000u64;
+                // Keep VAS owned by another client so channel release exercises TLB wait without
+                // invoking BAR0 PRAMIN page-table walk in `free_space`.
+                g.objs.vas[0] = Vas {
+                    client,
+                    parent: client,
+                    handle: vas_handle,
+                    gsp_handle: vas_handle,
+                    retained: false,
+                    root,
+                    space_id: 0,
+                };
+                g.objs.vas[1] = Vas {
+                    client: client + 1,
+                    parent: client + 1,
+                    handle: vas_handle,
+                    gsp_handle: vas_handle,
+                    retained: false,
+                    root,
+                    space_id: 0,
+                };
+                for idx in 0..3usize {
+                    let ctx_pa = 0x10_0000u64 + ((idx * 2) as u64) * 0x1000;
+                    let inst_pa = 0x10_0000u64 + ((idx * 2 + 1) as u64) * 0x1000;
+                    g.objs.chan[idx].client = client;
+                    g.objs.chan[idx].handle = 0x00c0_0001 + idx as u32;
+                    g.objs.chan[idx].vas = vas_handle;
+                    g.objs.chan[idx].inst = inst_pa;
+                    g.objs.chan[idx].flcn_ctx_pa = ctx_pa;
+                    g.objs.chan[idx].flcn_ctx_va = 0x1_0000_0000 + (idx as u64) * 0x1_0000;
+                    g.objs.chan[idx].flcn_ctx_size = 0x1000;
+                }
+                assert_eq!(bitmap[0], 0b11_1111);
+
+                // Simulate clock advancing past the 500 us aggregate pass budget after releasing
+                // chan[0]: chan[1] and chan[2] (and their backing) must stay live & pinned until
+                // the next retry tick.
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                let mut ticks = 0u64;
+                let done_pass1 = client_free_bounded_with(g, client, 500, || {
+                    let t = ticks;
+                    ticks = ticks.saturating_add(300_000); // +300 us per clock read
+                    t
+                });
+                assert!(!done_pass1, "exhausted aggregate budget must stop pass early");
+                assert_eq!(g.objs.chan[0].handle, 0);
+                assert_ne!(g.objs.chan[1].handle, 0, "chan[1] must stay live & pinned for retry");
+                assert_ne!(g.objs.chan[2].handle, 0, "chan[2] must stay live & pinned for retry");
+                assert_eq!(bitmap[0], 0b11_1100, "only chan[0] backing should be freed on pass 1");
+
+                // Next pass with ample remaining budget finishes chan[1], chan[2], and vas[0].
+                let done_pass2 = client_free_bounded_with(g, client, 500, || 1_000_000);
+                assert!(done_pass2, "small remaining client work must finish on next pass");
+                assert_eq!(g.objs.chan[1].handle, 0);
+                assert_eq!(g.objs.chan[2].handle, 0);
+                assert_eq!(g.objs.vas[0].handle, 0);
+                assert_eq!(bitmap[0], 0);
+                TEST_TLB_INVAL_OK.with(|c| c.set(None));
+
                 g.mem.test_set_pool(0, 0, core::ptr::null_mut());
             });
         });

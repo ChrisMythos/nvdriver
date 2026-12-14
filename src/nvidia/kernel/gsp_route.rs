@@ -8139,9 +8139,10 @@ fn free_client_root_on_gpu_raw(gpu: u32, client: u32) -> Result<u32, i32> {
         return Ok(0);
     };
     if is_client_free_confirmed(gpu, client) {
-        return match objs::retry_unretired_vas(g, 0, 0) {
-            Some(false) => Err(crate::ga10x_gsp::ETIMEDOUT),
-            Some(true) | None => Ok(0),
+        return if objs::client_free_bounded(g, client, 200_000) {
+            Ok(0)
+        } else {
+            Err(crate::ga10x_gsp::EBUSY)
         };
     }
     let r = g.rm_free(client, 0, client);
@@ -8155,7 +8156,7 @@ fn free_client_root_on_gpu_raw(gpu: u32, client: u32) -> Result<u32, i32> {
     if rm_free_confirmed(r) {
         mark_client_free_confirmed(gpu, client);
         if !finish_confirmed_gpu_client_root_bounded(g, gpu, client, 200_000) {
-            return Err(crate::ga10x_gsp::ETIMEDOUT);
+            return Err(crate::ga10x_gsp::EBUSY);
         }
         return Ok(0);
     }
@@ -8649,6 +8650,8 @@ fn retry_retained_clients_for_gpu_raw_with<T, F>(
 {
     let mut failed_gpus = [0u32; MAX_RETRY_BACKOFF_GPUS];
     let mut failed_len = 0usize;
+    let mut vas_retried_gpus = [0u32; MAX_RETRY_BACKOFF_GPUS];
+    let mut vas_retried_len = 0usize;
     let hi = mirror_hi();
     for i in 0..hi {
         let e = table()[i];
@@ -8661,6 +8664,7 @@ fn retry_retained_clients_for_gpu_raw_with<T, F>(
         }
         let now = now_fn();
         if failed_gpus[..failed_len].contains(&gpu)
+            || (e.free_confirmed && vas_retried_gpus[..vas_retried_len].contains(&gpu))
             || has_pending_retained_probe(gpu)
             || gpu_in_retry_backoff(gpu, now)
             || now < e.retry_after_ns
@@ -8675,6 +8679,18 @@ fn retry_retained_clients_for_gpu_raw_with<T, F>(
                 drop_client(gpu, client);
                 if !has_client_root(client) {
                     finish_reclaimed_client(gpu_nice, client);
+                }
+            }
+            Err(err) if err == crate::ga10x_gsp::EBUSY && is_client_free_confirmed(gpu, client) => {
+                // Firmware FREE is already confirmed; only local VAS/object retirement is still
+                // pending. Keep this root pinned without arming GPU-wide RPC cooldown so sibling
+                // unconfirmed roots on the same responsive GPU can still submit their FREE.
+                clear_gpu_retry_backoff(gpu);
+                if vas_retried_len < vas_retried_gpus.len()
+                    && !vas_retried_gpus[..vas_retried_len].contains(&gpu)
+                {
+                    vas_retried_gpus[vas_retried_len] = gpu;
+                    vas_retried_len += 1;
                 }
             }
             res => {
@@ -8949,14 +8965,10 @@ fn step_retained_clients_async_inner(
                 return Ok(None);
             };
             if is_client_free_confirmed(gpu, client) {
-                return match objs::retry_unretired_vas_bounded(
-                    g,
-                    0,
-                    0,
-                    ASYNC_RETAINED_TLB_TIMEOUT_US,
-                ) {
-                    Some(false) => Err(crate::ga10x_gsp::EBUSY),
-                    Some(true) | None => Ok(None),
+                return if objs::client_free_bounded(g, client, ASYNC_RETAINED_TLB_TIMEOUT_US) {
+                    Ok(None)
+                } else {
+                    Err(crate::ga10x_gsp::EBUSY)
                 };
             }
             g.start_async_rm_free(client, 0, client).map(Some)
@@ -9094,7 +9106,7 @@ where
             false
         } else {
             let r = rm_free_device(g.as_deref_mut(), m.client, m.parent, m.object);
-            if r == Ok(0) {
+            if rm_free_confirmed(r) {
                 clear_gpu_retry_backoff(gpu);
                 true
             } else {
@@ -9132,7 +9144,7 @@ where
 ///
 /// Matches stock `ogkm-620.73.04` (`kernel_channel.c:1303` / `device.c:280`): GSP-RM must
 /// preempt and destroy all channels under a device while VA PTEs and sysmem DMA pages are still
-/// mapped. Any client whose GSP-RM device free is not confirmed (`!= Ok(0)`) is marked
+/// mapped. Any client whose GSP-RM device free is not confirmed (`!rm_free_confirmed`) is marked
 /// `unconfirmed` on its `CLASS_ROOT` mirror so `Node` skips releasing its local DMA pages
 /// without any fixed-capacity overflow. Returns `false` only if a failed device had no
 /// `CLASS_ROOT` mirror (caller fails closed).
@@ -9161,7 +9173,7 @@ pub(crate) fn detach_gpu_pre(node: &mut Node, gpu: u32) -> bool {
                 err(r),
                 0,
             );
-            if r == Ok(0) {
+            if rm_free_confirmed(r) {
                 disp_instmem_unbind_device(g, client, object);
                 purge_and_unbind_modeset(Some(g), client, object);
             }
@@ -15675,6 +15687,119 @@ mod tests {
         drop_client(gpu_b, cl1);
         assert_eq!(unconfirmed_roots(), 0);
         assert!(!has_any_unconfirmed_root());
+
+        clear_all_mirrors_for_test();
+    }
+
+    #[test]
+    fn sync_retained_sweep_keeps_local_vas_pending_out_of_gpu_cooldown() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+
+        let gpu = 0x9300u32;
+        let retained = 0x8300u64;
+        let cl_a = 0xc1d0_9301u32;
+        let cl_b = 0xc1d0_9302u32;
+        let cl_c = 0xc1d0_9303u32;
+        for cl in [cl_a, cl_b, cl_c] {
+            assert!(add(Mirror {
+                gpu,
+                owner: retained,
+                client: cl,
+                object: cl,
+                class: CLASS_ROOT,
+                ..EMPTY
+            }));
+            assert!(mark_client_unconfirmed_on_gpu(gpu, cl));
+        }
+        mark_client_free_confirmed(gpu, cl_a);
+
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        let now = 5_000_000_000u64;
+        let mut called = Vec::new();
+        retry_retained_clients_for_gpu_raw_with(
+            &mut gpu_nice,
+            retained,
+            Some(gpu),
+            RETRY_COOLDOWN_NS,
+            || now,
+            |_g, cl| {
+                called.push(cl);
+                if cl == cl_a {
+                    Err(crate::ga10x_gsp::EBUSY)
+                } else if cl == cl_b {
+                    Ok(0)
+                } else {
+                    Err(crate::ga10x_gsp::ETIMEDOUT)
+                }
+            },
+        );
+        // cl_a returned confirmed-free EBUSY (local VAS pending): must NOT arm GPU cooldown,
+        // so sibling cl_b submits FREE and is reclaimed cleanly; cl_c's actual ETIMEDOUT arms
+        // GPU-wide cooldown.
+        assert_eq!(called, vec![cl_a, cl_b, cl_c]);
+        assert!(has_client_root_on_gpu(gpu, cl_a));
+        assert!(!has_client_root_on_gpu(gpu, cl_b));
+        assert!(has_client_root_on_gpu(gpu, cl_c));
+        assert!(gpu_in_retry_backoff(gpu, now + 1));
+
+        clear_all_mirrors_for_test();
+    }
+
+    #[test]
+    fn detach_gpu_devices_accepts_object_not_found_as_confirmed() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+
+        let gpu = 0x9400u32;
+        let owner = 0x8400u64;
+        let cl_absent = 0xc1d0_9401u32;
+        let cl_refused = 0xc1d0_9402u32;
+        let dev_absent = 0xde00_9401u32;
+        let dev_refused = 0xde00_9402u32;
+        for (cl, dev) in [(cl_absent, dev_absent), (cl_refused, dev_refused)] {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client: cl,
+                object: cl,
+                class: CLASS_ROOT,
+                ..EMPTY
+            }));
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client: cl,
+                parent: cl,
+                object: dev,
+                class: 0x0080,
+                ..EMPTY
+            }));
+        }
+
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        let mut unconfirmed = Vec::new();
+        let tracked = detach_gpu_devices_with(
+            &mut gpu_nice,
+            None,
+            gpu,
+            RETRY_COOLDOWN_NS,
+            || 1_000_000,
+            |_g, cl, _parent, _obj| {
+                if cl == cl_absent {
+                    Ok(objs::ST_OBJECT_NOT_FOUND)
+                } else {
+                    Ok(ST_INVALID_STATE)
+                }
+            },
+            |cl| unconfirmed.push(cl),
+        );
+        assert!(tracked);
+        assert_eq!(unconfirmed, vec![cl_refused]);
+        assert!(!has_unconfirmed_client_root(cl_absent));
+        assert!(has_unconfirmed_client_root(cl_refused));
+        assert!(find(cl_absent, dev_absent).is_none());
+        assert!(find(cl_refused, dev_refused).is_none());
 
         clear_all_mirrors_for_test();
     }
