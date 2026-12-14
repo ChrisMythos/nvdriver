@@ -1821,9 +1821,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(status::INVALID_ADDRESS);
         }
         // Phase 1 (multi-GPU only; single-GPU prepares inside `unmap_external_in_range` without an
-        // extra `map_lower` lookup): preflight boundary splits and small-table allocations for any
-        // existing overlapping mappings across ALL target GPUs before mutating any GPU's mappings,
-        // so a split/table NO_MEMORY on a later GPU leaves every earlier GPU's existing mapping
+        // extra `map_lower` lookup): preflight boundary splits and page-table directory/leaf
+        // reservations across ALL target GPUs before mutating any GPU's mappings, so a split or
+        // directory/table NO_MEMORY on a later GPU leaves every earlier GPU's existing mapping
         // intact.
         if count > 1 {
             let mut prepared_gpus = 0u32;
@@ -2109,9 +2109,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// Prepares boundary page-table splits for any existing external mappings of `gpu_id`
-    /// overlapping `[base, end]` and replacement small-table pre-allocations across `[base, end]`
-    /// (including when `gpu_id` has no overlapping record, since a prior whole-64 KiB unmap leaves
-    /// its big table attached) without mutating `self.maps` or clearing any existing translations.
+    /// overlapping `[base, end]` and reserves page-table directories and required leaf tables
+    /// across `[base, end]` (including unmapped holes and GPUs with no overlapping record) without
+    /// mutating `self.maps` or clearing any existing translations.
     #[allow(clippy::too_many_arguments)]
     fn prepare_external_replace_for_gpu(
         &self,
