@@ -3447,7 +3447,6 @@ where
     let mut walk_budget = budget
         .walk_nodes_left
         .map(|q| WalkBudget::new(call_deadline, q));
-    let mut did_work = false;
     let done = 'retire: {
         for i in 0..MAX_CHAN {
             if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
@@ -3455,7 +3454,6 @@ where
                     break 'retire false;
                 }
                 budget.started_any = true;
-                did_work = true;
                 if !chan_release_until(g, i, call_deadline) {
                     break 'retire false;
                 }
@@ -3472,7 +3470,6 @@ where
                     break 'retire false;
                 }
                 budget.started_any = true;
-                did_work = true;
                 if !tsg_release_until(g, i, call_deadline) {
                     break 'retire false;
                 }
@@ -3484,7 +3481,6 @@ where
                     break 'retire false;
                 }
                 budget.started_any = true;
-                did_work = true;
                 if !vas_release_until(
                     g,
                     i,
@@ -3504,7 +3500,6 @@ where
                 break 'retire false;
             }
             budget.started_any = true;
-            did_work = true;
             if let Some(false) = retry_unretired_vas_until(
                 g,
                 0,
@@ -3522,10 +3517,9 @@ where
     if let Some(wb) = walk_budget {
         budget.walk_nodes_left = Some(wb.nodes_left);
     }
-    if did_work {
-        let elapsed = now_fn().saturating_sub(call_start);
-        budget.remaining_ns = budget.remaining_ns.saturating_sub(elapsed);
-    }
+    let elapsed = now_fn().saturating_sub(call_start);
+    budget.remaining_ns = budget.remaining_ns.saturating_sub(elapsed);
+    budget.started_any = true;
     done
 }
 
@@ -4401,6 +4395,41 @@ mod tests {
                 TEST_LAST_TLB_DEADLINE.with(|c| c.set(0));
                 g.objs.unretired_vas.clear_and_free();
                 g.mem.test_set_pool(0, 0, core::ptr::null_mut());
+            });
+        });
+    }
+
+    #[test]
+    fn client_free_with_budget_charges_scan_time_even_without_local_objects() {
+        let gpu_id = 0x0007_0008u32;
+        let client_empty = 0xc1e0_0081u32;
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                // 500 us pass budget shared across device-only roots with zero local objects:
+                // each scan advances the clock by 200 us, so after 3 scans the 500 us budget
+                // must be exhausted even though no channel/TSG/VAS release ran.
+                let mut budget = ClientRetireBudget::new(500, Some(BOUNDED_FREE_TREE_NODES));
+                let mut now = 1_000_000u64;
+                for expected_left in [300_000u64, 100_000, 0] {
+                    let mut calls = 0u32;
+                    assert!(client_free_with_budget_using(
+                        g,
+                        client_empty,
+                        &mut budget,
+                        || {
+                            let t = now;
+                            if calls == 0 {
+                                now += 200_000;
+                            }
+                            calls += 1;
+                            t
+                        },
+                    ));
+                    assert_eq!(budget.remaining_ns(), expected_left);
+                    assert_eq!(budget.is_exhausted(), expected_left == 0);
+                }
             });
         });
     }

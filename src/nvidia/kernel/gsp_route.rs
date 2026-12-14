@@ -8782,6 +8782,42 @@ where
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn close_and_retry_with_budget<T, F, G, R>(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    owner: u64,
+    retained_owner: u64,
+    cooldown_ns: u64,
+    retire_budget: &mut objs::ClientRetireBudget,
+    now_fn: T,
+    mut rm_free_root: F,
+    on_unconfirmed: G,
+    mut retry_gpu: R,
+) where
+    T: FnMut() -> u64,
+    F: FnMut(u32, u32, bool, &mut objs::ClientRetireBudget) -> Result<u32, i32>,
+    G: FnMut(u32),
+    R: FnMut(&mut nv_rs_core::gpu_nice::GpuNiceTable, u64, u32, &mut objs::ClientRetireBudget),
+{
+    let (confirmed_gpus, confirmed_len) = close_raw_with(
+        gpu_nice,
+        owner,
+        retained_owner,
+        cooldown_ns,
+        now_fn,
+        |gpu, client, defer_local_retire| {
+            rm_free_root(gpu, client, defer_local_retire, retire_budget)
+        },
+        on_unconfirmed,
+    );
+    for &gpu in &confirmed_gpus[..confirmed_len] {
+        if retire_budget.is_exhausted() {
+            break;
+        }
+        retry_gpu(gpu_nice, retained_owner, gpu, retire_budget);
+    }
+}
+
 /// A file was released: its clients go in GSP-RM first, BEFORE `Node::close_full` unmaps GPU
 /// VA PTEs and frees sysmem DMA pages. For every client whose GSP-RM teardown fails on any GPU,
 /// its unconfirmed `CLASS_ROOT` mirror is re-tagged onto `retained_owner` (preserving mirror
@@ -8789,8 +8825,9 @@ where
 /// so only failed clients are retained in `Node`.
 ///
 /// Only GPUs that just confirmed a clean `RM_FREE` during this close (and did not enter retry
-/// backoff or exhaust local retirement budget) retry `retained_owner` roots, so unrelated file
-/// closes never synchronously probe a hung GPU or double-spin under the shared RMAPI mutex.
+/// backoff or exhaust the shared local retirement budget) retry `retained_owner` roots under the
+/// same `retire_budget`, so unrelated file closes never synchronously probe a hung GPU or consume
+/// extra local teardown budgets under the shared RMAPI mutex.
 #[inline(never)]
 pub(crate) fn close<G: FnMut(u32)>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
@@ -8800,20 +8837,17 @@ pub(crate) fn close<G: FnMut(u32)>(
 ) {
     let mut retire_budget =
         objs::ClientRetireBudget::new(200_000, Some(objs::BOUNDED_FREE_TREE_NODES));
-    let (confirmed_gpus, confirmed_len) = close_raw_with(
+    close_and_retry_with_budget(
         gpu_nice,
         owner,
         retained_owner,
         RETRY_COOLDOWN_NS,
+        &mut retire_budget,
         crate::ga10x_gsp::now_ns,
-        |gpu, client, defer_local_retire| {
-            free_client_root_on_gpu_raw_mode(gpu, client, defer_local_retire, &mut retire_budget)
-        },
+        free_client_root_on_gpu_raw_mode,
         on_unconfirmed,
+        retry_retained_clients_on_gpu_with_budget,
     );
-    for &gpu in &confirmed_gpus[..confirmed_len] {
-        retry_retained_clients_on_gpu(gpu_nice, retained_owner, gpu);
-    }
 }
 
 fn record_gpu_unique(list: &mut [u32; MAX_RETRY_BACKOFF_GPUS], len: &mut usize, gpu: u32) {
@@ -9291,23 +9325,20 @@ where
     )
 }
 
-fn step_retained_clients_async_inner(
+fn step_retained_clients_async_with_budget(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     retained_owner: u64,
     only_gpu: Option<u32>,
+    retire_budget: &mut objs::ClientRetireBudget,
 ) -> u32 {
     use crate::ga10x_gsp::AsyncFreePoll;
-    let mut retire_budget = objs::ClientRetireBudget::new(
-        ASYNC_RETAINED_TLB_TIMEOUT_US,
-        Some(objs::BOUNDED_FREE_TREE_NODES),
-    );
     step_retained_clients_async_budgeted_with(
         gpu_nice,
         retained_owner,
         only_gpu,
         RETRY_COOLDOWN_NS,
         RETAINED_PROBE_TIMEOUT_NS,
-        &mut retire_budget,
+        retire_budget,
         crate::ga10x_gsp::now_ns,
         |gpu, client, budget| {
             let Some(g) = ga10x::get(gpu) else {
@@ -9351,6 +9382,18 @@ fn step_retained_clients_async_inner(
     )
 }
 
+fn step_retained_clients_async_inner(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    retained_owner: u64,
+    only_gpu: Option<u32>,
+) -> u32 {
+    let mut retire_budget = objs::ClientRetireBudget::new(
+        ASYNC_RETAINED_TLB_TIMEOUT_US,
+        Some(objs::BOUNDED_FREE_TREE_NODES),
+    );
+    step_retained_clients_async_with_budget(gpu_nice, retained_owner, only_gpu, &mut retire_budget)
+}
+
 /// Production non-blocking step invoked by `nv_rs_rmapi_retry_retained` under `nv_rs_rmapi_lock`.
 #[inline(never)]
 pub(crate) fn step_retained_clients_async(
@@ -9358,6 +9401,33 @@ pub(crate) fn step_retained_clients_async(
     retained_owner: u64,
 ) -> u32 {
     step_retained_clients_async_inner(gpu_nice, retained_owner, None)
+}
+
+fn retry_retained_clients_on_gpu_with_budget(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    retained_owner: u64,
+    gpu_id: u32,
+    retire_budget: &mut objs::ClientRetireBudget,
+) {
+    if has_pending_retained_probe(gpu_id) {
+        let _ = step_retained_clients_async_with_budget(
+            gpu_nice,
+            retained_owner,
+            Some(gpu_id),
+            retire_budget,
+        );
+        return;
+    }
+    retry_retained_clients_for_gpu_raw_with(
+        gpu_nice,
+        retained_owner,
+        Some(gpu_id),
+        RETRY_COOLDOWN_NS,
+        crate::ga10x_gsp::now_ns,
+        |gpu, client, defer_local_retire| {
+            free_client_root_on_gpu_raw_mode(gpu, client, defer_local_retire, retire_budget)
+        },
+    );
 }
 
 /// Retries GSP-RM `rm_free(client, 0, client)` for clients parked on `retained_owner` scoped
@@ -9376,16 +9446,7 @@ pub(crate) fn retry_retained_clients_on_gpu(
     }
     let mut retire_budget =
         objs::ClientRetireBudget::new(200_000, Some(objs::BOUNDED_FREE_TREE_NODES));
-    retry_retained_clients_for_gpu_raw_with(
-        gpu_nice,
-        retained_owner,
-        Some(gpu_id),
-        RETRY_COOLDOWN_NS,
-        crate::ga10x_gsp::now_ns,
-        |gpu, client, defer_local_retire| {
-            free_client_root_on_gpu_raw_mode(gpu, client, defer_local_retire, &mut retire_budget)
-        },
-    );
+    retry_retained_clients_on_gpu_with_budget(gpu_nice, retained_owner, gpu_id, &mut retire_budget);
 }
 
 fn next_retained_retry_delay_ms_with(
@@ -12386,7 +12447,7 @@ mod tests {
 
     #[test]
     fn post_alloc_routes_kepler_device_vgpu_a080_to_gsp() {
-        let _guard = MIRROR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_mirror();
         let gpu = 0x0007_0007u32;
         let client = 0xc1e0_0007u32;
         let device = 0x0080_0007u32;
@@ -16612,6 +16673,101 @@ mod tests {
         assert_eq!(started, vec![cl_conf2]);
         assert!(!has_client_root_on_gpu(gpu, cl_conf2));
         assert_eq!(budget2.nodes_left(), Some(12));
+
+        clear_all_mirrors_for_test();
+    }
+
+    #[test]
+    fn close_reuses_budget_for_followup_retained_sweeps_and_stops_when_exhausted() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+        let owner = 0x5555_6666u64;
+        let retained = 0x9999_8888u64;
+        let gpu0 = 0x0041_0001u32;
+        let gpu1 = 0x0041_0002u32;
+        let cl_owner0 = 0xc1e0_4101u32;
+        let cl_owner1 = 0xc1e0_4102u32;
+
+        // Case 1: Owner root finishes right on its 16th table free (`nodes_left == 0`).
+        // The follow-up retained sweep on `gpu0` must be skipped instead of allocating a fresh budget.
+        assert!(add(Mirror {
+            gpu: gpu0,
+            owner,
+            client: cl_owner0,
+            object: cl_owner0,
+            class: CLASS_ROOT,
+            ..EMPTY
+        }));
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        let mut budget1 =
+            objs::ClientRetireBudget::new(200_000, Some(objs::BOUNDED_FREE_TREE_NODES));
+        let mut retried_gpus = Vec::new();
+        close_and_retry_with_budget(
+            &mut gpu_nice,
+            owner,
+            retained,
+            RETRY_COOLDOWN_NS,
+            &mut budget1,
+            || 1_000_000_000,
+            |_gpu, _cl, _defer, b| {
+                b.charge_nodes(objs::BOUNDED_FREE_TREE_NODES);
+                Ok(0)
+            },
+            |_cl| {},
+            |_gn, _ret, gpu, _b| retried_gpus.push(gpu),
+        );
+        assert!(budget1.is_exhausted());
+        assert!(
+            retried_gpus.is_empty(),
+            "exhausted close budget must skip follow-up retained sweeps"
+        );
+
+        // Case 2: Owner roots consume 10 of 16 tables across two confirmed GPUs (`gpu0`, `gpu1`).
+        // `gpu0` follow-up sweep receives the remaining 6 tables and exhausts the shared budget,
+        // so `gpu1` follow-up sweep is deferred instead of receiving a fresh budget.
+        assert!(add(Mirror {
+            gpu: gpu0,
+            owner,
+            client: cl_owner0,
+            object: cl_owner0,
+            class: CLASS_ROOT,
+            ..EMPTY
+        }));
+        assert!(add(Mirror {
+            gpu: gpu1,
+            owner,
+            client: cl_owner1,
+            object: cl_owner1,
+            class: CLASS_ROOT,
+            ..EMPTY
+        }));
+        let mut budget2 =
+            objs::ClientRetireBudget::new(200_000, Some(objs::BOUNDED_FREE_TREE_NODES));
+        let mut seen_nodes_left = Vec::new();
+        close_and_retry_with_budget(
+            &mut gpu_nice,
+            owner,
+            retained,
+            RETRY_COOLDOWN_NS,
+            &mut budget2,
+            || 1_000_000_000,
+            |_gpu, _cl, _defer, b| {
+                b.charge_nodes(5);
+                Ok(0)
+            },
+            |_cl| {},
+            |_gn, _ret, gpu, b| {
+                seen_nodes_left.push((gpu, b.nodes_left()));
+                b.charge_nodes(6);
+            },
+        );
+        assert_eq!(
+            seen_nodes_left,
+            vec![(gpu0, Some(6))],
+            "follow-up sweep must share the remaining close quota and stop before gpu1 once exhausted"
+        );
+        assert_eq!(budget2.nodes_left(), Some(0));
+        assert!(budget2.is_exhausted());
 
         clear_all_mirrors_for_test();
     }
