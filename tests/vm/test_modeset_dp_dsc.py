@@ -420,6 +420,7 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put,
 
 MOCK_PLANNER = r"""
 static int mock_plan_calls;
+static u8  mock_last_plan_bw;
 static u8  mock_last_plan_lanes;
 
 /* Deterministic stub mirroring Rust nv_rs_modeset_plan_dp_dsc() link-limit & budget checks
@@ -437,6 +438,7 @@ int nv_rs_modeset_plan_dp_dsc(const u8 *dp_caps_raw, u32 dp_caps_len,
     mock_plan_calls++;
     if (!dp_caps_raw || !sink_dpcd_60 || !m || !out || sink_dpcd_60_len < 16U)
         return -22;
+    mock_last_plan_bw = m->sink_max_link_bw;
     mock_last_plan_lanes = m->sink_max_lanes;
     if (dp_caps_len < 60U || dp_caps_raw[dsc_off] == 0 || dp_caps_raw[0x19] == 0)
         return -95;
@@ -2384,15 +2386,9 @@ typedef int64_t s64;
 #define __user
 #define U64_MAX (~0ULL)
 #define pr_warn(...) ((void)0)
-#define pr_warn_ratelimited(...) ((void)0)
-static inline void pr_info(const char *fmt, ...) {{ (void)fmt; }}
 #define NV_RS_KMS_MAX_HEADS   4U
 #define NV_KMS_H_DEVICE       0x00080001U
 #define NV_KMS_H_NVDISPLAY    0x00080004U
-#define NV_KMS_H_CORE_CH      0x00080005U
-#define NV_KMS_H_WIN_CH_BASE  0x00080010U
-#define NV_KMS_H_CURSOR_CH_BASE 0x00080020U
-#define NV_UDISP_CHANNEL_STRIDE 0x1000U
 #define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U
 #define NVDISP_CORE_HEAD_BASE 0x2000U
 #define NVDISP_CORE_WIN_SET_CTRL_BASE 0x1000U
@@ -2419,6 +2415,20 @@ static inline void list_del_init(struct list_head *e) {{
     INIT_LIST_HEAD(e);
 }}
 static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
+static inline void list_splice_init(struct list_head *list, struct list_head *head) {{
+    if (!list_empty(list)) {{
+        struct list_head *first = list->next, *last = list->prev, *at = head->next;
+        first->prev = head; head->next = first; last->next = at; at->prev = last;
+        INIT_LIST_HEAD(list);
+    }}
+}}
+static inline void list_splice_tail(struct list_head *list, struct list_head *head) {{
+    if (!list_empty(list)) {{
+        struct list_head *first = list->next, *last = list->prev, *at = head->prev;
+        first->prev = at; at->next = first; last->next = head; head->prev = last;
+        INIT_LIST_HEAD(list);
+    }}
+}}
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define list_for_each_entry(pos, head, member) \\
     for (pos = container_of((head)->next, __typeof__(*pos), member); \\
@@ -2568,17 +2578,6 @@ static void log_ev_push(enum close_ev e, u32 arg) {{
 static int nv_rs_kms_open_lock;
 static int nv_rs_kms_lock;
 static int nv_rs_kms_closing_lock;
-static bool detach_pushbuf = false;
-static inline u32 readl(const volatile void *p) {{ (void)p; return 0U; }}
-static inline void writel(u32 v, volatile void *p) {{ (void)v; (void)p; }}
-static inline void udelay(unsigned long u) {{ (void)u; }}
-static inline void usleep_range(unsigned long a, unsigned long b) {{ (void)a; (void)b; }}
-static inline int atomic_read(const int *v) {{ return *v; }}
-static inline u64 atomic64_read(const int *v) {{ return (u64)(*v); }}
-static inline void nv_rs_irq_stats_dump(void) {{}}
-static inline u32 nv_rs_modeset_gsp_detach_pushbuf(u32 g, u32 c, u32 cl, u32 i) {{ (void)g;(void)c;(void)cl;(void)i; return 0U; }}
-static inline void nv_rs_modeset_dma_release_client(u32 g, u32 c) {{ (void)g; (void)c; }}
-static inline void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *b, u32 g, u32 c) {{ (void)g; (void)c; memset(b, 0, sizeof(*b)); }}
 static inline void nv_rs_modeset_vram_park_rec(struct nv_rs_modeset_parked_vram *r, u32 g, u32 c, u64 t) {{ (void)g; (void)c; (void)t; free(r); }}
 static inline bool nv_rs_modeset_root_park(u32 g, u32 c) {{ (void)g; (void)c; return true; }}
 static inline bool kms_park_vram_slot(struct nv_rs_modeset_parked_vram **p, u32 g, u32 c, u64 *t) {{
@@ -2630,11 +2629,6 @@ static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{
     assert(b && b->os_handle != NULL);
     dma_free_calls++;
     memset(b, 0, sizeof(*b));
-}}
-static void kms_dma_release(struct nv_rs_modeset_dma_buf *b, u32 g, u32 c, bool freed) {{
-    if (!b->os_handle) return;
-    if (freed) nv_rs_modeset_dma_free(b);
-    else nv_rs_modeset_dma_park(b, g, c);
 }}
 static void nv_rs_modeset_close_gpu(u32 g, void *p) {{ (void)g; (void)p; }}
 static void kfree(void *p) {{ free(p); }}
@@ -3185,21 +3179,16 @@ typedef int64_t s64;
 #define __user
 #define U64_MAX (~0ULL)
 #define pr_warn(...) ((void)0)
-#define pr_warn_ratelimited(...) ((void)0)
-static inline void pr_info(const char *fmt, ...) {{ (void)fmt; }}
 #define GFP_KERNEL 0
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_KMS_H_DEVICE 0x00080001U
 #define NV_KMS_H_NVDISPLAY 0x00080004U
-#define NV_KMS_H_CORE_CH 0x00080005U
-#define NV_KMS_H_WIN_CH_BASE 0x00080010U
-#define NV_KMS_H_CURSOR_CH_BASE 0x00080020U
-#define NV_UDISP_CHANNEL_STRIDE 0x1000U
 #define NV_UDISP_NVDISP_CORE_BASE 0x680000ULL
 
 struct list_head {{ struct list_head *next, *prev; }};
 #define LIST_HEAD(name) struct list_head name = {{ &(name), &(name) }}
 static inline void INIT_LIST_HEAD(struct list_head *l) {{ l->next = l; l->prev = l; }}
+static inline bool list_empty(const struct list_head *l) {{ return l->next == l; }}
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {{
     struct list_head *p = h->prev;
     n->next = h; n->prev = p; p->next = n; h->prev = n;
@@ -3209,6 +3198,20 @@ static inline void list_del_init(struct list_head *e) {{
     INIT_LIST_HEAD(e);
 }}
 static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
+static inline void list_splice_init(struct list_head *list, struct list_head *head) {{
+    if (!list_empty(list)) {{
+        struct list_head *first = list->next, *last = list->prev, *at = head->next;
+        first->prev = head; head->next = first; last->next = at; at->prev = last;
+        INIT_LIST_HEAD(list);
+    }}
+}}
+static inline void list_splice_tail(struct list_head *list, struct list_head *head) {{
+    if (!list_empty(list)) {{
+        struct list_head *first = list->next, *last = list->prev, *at = head->prev;
+        first->prev = at; at->next = first; last->next = head; head->prev = last;
+        INIT_LIST_HEAD(list);
+    }}
+}}
 #define container_of_var(ptr, var, member) ((typeof(var))((char *)(ptr) - ((char *)&(var)->member - (char *)(var))))
 #define list_for_each_entry(pos, head, member) \\
     for (pos = (typeof(pos))((char *)((head)->next) - ((char *)&((typeof(pos))0)->member - (char *)0)); \\
@@ -3370,19 +3373,6 @@ static void kms_retire_retained_luts(void) {{}}
 static wq_t nv_rs_kms_close_wq = {{ PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER }};
 static atomic_uint_fast64_t nv_rs_retire_seq_gen = 0;
 static int virtual_heads = 2;
-static bool detach_pushbuf = false;
-static inline u32 readl(const volatile void *p) {{ (void)p; return 0U; }}
-static inline void writel(u32 v, volatile void *p) {{ (void)v; (void)p; }}
-static inline void udelay(unsigned long u) {{ (void)u; }}
-static inline void usleep_range(unsigned long a, unsigned long b) {{ (void)a; (void)b; }}
-static inline int atomic_read(const int *v) {{ return *v; }}
-static inline u64 atomic64_read(const int *v) {{ return (u64)(*v); }}
-static inline void nv_rs_irq_stats_dump(void) {{}}
-static inline u32 nv_rs_modeset_gsp_detach_pushbuf(u32 g, u32 c, u32 cl, u32 i) {{ (void)g;(void)c;(void)cl;(void)i; return 0U; }}
-static inline bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 g) {{ (void)g; return false; }}
-static inline void nv_rs_modeset_dma_reclaim(u32 g) {{ (void)g; }}
-static inline void nv_rs_modeset_dma_release_client(u32 g, u32 c) {{ (void)g; (void)c; }}
-static inline void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *b, u32 g, u32 c) {{ (void)g; (void)c; memset(b, 0, sizeof(*b)); }}
 static inline void nv_rs_modeset_vram_park_rec(struct nv_rs_modeset_parked_vram *r, u32 g, u32 c, u64 t) {{ (void)g; (void)c; (void)t; free(r); }}
 static inline bool nv_rs_modeset_root_park(u32 g, u32 c) {{ (void)g; (void)c; return true; }}
 static inline bool kms_park_vram_slot(struct nv_rs_modeset_parked_vram **p, u32 g, u32 c, u64 *t) {{
@@ -3406,7 +3396,6 @@ struct nv_rs_kms_retained_vrr_cleanup {{
 }};
 static struct nv_rs_kms_retained_vrr_cleanup nv_rs_retained_vrr_cleanups[NV_RS_KMS_MAX_RETAINED_VRR];
 static inline void kms_vrr_reclaim_parked_locked(struct nv_rs_kms_device *d, u32 g) {{ (void)d; (void)g; }}
-static inline void kms_map_disp_bar0(struct nv_rs_kms_device *d) {{ (void)d; }}
 
 static void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
 static void kfree(void *p) {{ free(p); }}
@@ -3417,6 +3406,7 @@ static u64 atomic64_inc_return(atomic_uint_fast64_t *v) {{ return (u64)atomic_fe
 #define kms_vblank_work_fn NULL
 #define kms_hotplug_irq_trampoline NULL
 #define kms_vblank_irq_trampoline NULL
+static void *ioremap(u64 phys, size_t sz) {{ (void)phys; (void)sz; return NULL; }}
 static void iounmap(void *p) {{ (void)p; }}
 static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{ (void)g; memset(c, 0, sizeof(*c)); c->max_heads = 2; return 0; }}
 static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return 0; }}
@@ -3432,11 +3422,6 @@ static void cancel_delayed_work_sync(int *w) {{ (void)w; }}
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{ (void)d;(void)f;(void)h;(void)a; }}
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d;(void)e; }}
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{ b->os_handle = NULL; }}
-static void kms_dma_release(struct nv_rs_modeset_dma_buf *b, u32 g, u32 c, bool freed) {{
-    if (!b->os_handle) return;
-    if (freed) nv_rs_modeset_dma_free(b);
-    else nv_rs_modeset_dma_park(b, g, c);
-}}
 static int mock_pwr_set_rc = 0;
 static u32 pwr_set_calls = 0U;
 static u32 pwr_set_last_dpy = 0U;
@@ -3955,10 +3940,6 @@ struct nv_rs_kms_device {{
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 }};
-static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {{
-    return dev->caps.core_channel_class >= 0xc97dU;
-}}
-#define pr_warn_ratelimited(...) ((void)0)
 struct nv_rs_kms_head_commit {{
     u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
     u64 fb_modifier, primary_dma_addr;
@@ -4121,7 +4102,7 @@ int main(void) {{
     assert(kms_hw_commit_head(&dev, &c) == -EINVAL);
     assert(dev.heads[0].hw_active && dev.heads[0].hw_dsc_enabled && dev.heads[0].hw_dpy_id == 0x2000U);
     assert(detach_kickoff_calls == 0U && link_train_calls == 0U);
-    assert(pwr_on_calls == 0U && pwr_off_calls == 0U);
+    assert(pwr_on_calls == 0U && pwr_off_log_n == 0U);
 
     c.mode.pixel_clock_khz = 2147483U;
     mock_link_train_dsc = true;
