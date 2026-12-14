@@ -1610,6 +1610,18 @@ int c_test_main(void) {
         }
         mock_dpcd_2215_fail = false;
 
+        /* Successful AUX read reporting zero UHBR rates (0x02215 == 0) MUST reject the
+         * 30.456 Gbps mode with eff_uhbr_mask == 0 instead of falling back to SOR mask. */
+        mock_dpcd_uhbr_ok = true;
+        mock_dpcd_2206 = 0x02U;
+        mock_dpcd_2215 = 0x00U;
+        mock_uhbr_mask = 0x4U;
+        memset(&prep, 0, sizeof(prep));
+        memset(&plan, 0, sizeof(plan));
+        assert(!kms_dp_prepare_link_gsp(&dev, 0x100U, 0U, &uhbr_mode,
+                                        1269000000ULL, false, &prep, &plan));
+        assert(!prep.try_uhbr && prep.eff_uhbr_mask == 0U);
+
         /* Round-4 Finding 3 (PRRT_kwDOV-kH5s7DiqsN): Sink-vs-SOR UHBR intersection!
          * (a) SOR advertises UHBR20 (0x4) only, sink advertises UHBR13.5 only (DPCD 0x2215=0x04 -> 0x2):
          *     intersection == 0 -> 2-lane 24 Gbps mode rejected in prepare BEFORE SOR detach! */
@@ -5533,10 +5545,12 @@ static u32 mock_core_kicked_put = 0U;
 static bool mock_c5_null_track = false;
 static bool mock_c5_saw_ctx_zero = false;
 static bool mock_c5_saw_upd_zero = false;
+static u32 mock_c5_upd_put = 0U;
 static bool mock_c9_null_track = false;
 static bool mock_c9_saw_hi_zero = false;
 static bool mock_c9_saw_lo_zero = false;
 static bool mock_c9_saw_upd_zero = false;
+static u32 mock_c9_upd_put = 0U;
 
 static void record_op(enum op_kind k, u32 off, u32 val) {{
     assert(op_n < 512U);
@@ -5564,8 +5578,10 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
         if (mock_c5_null_track) {{
             if (m == NVDISP_WIN_SET_CTX_DMA_ISO0 && d == 0U)
                 mock_c5_saw_ctx_zero = true;
-            if (m == NVDISP_WIN_UPDATE && d == 0U && mock_c5_saw_ctx_zero)
+            if (m == NVDISP_WIN_UPDATE && d == 0U && mock_c5_saw_ctx_zero) {{
                 mock_c5_saw_upd_zero = true;
+                mock_c5_upd_put = *put;
+            }}
         }}
         if (mock_c9_null_track) {{
             if (m == NVDISP_WIN_SET_SURF_HI_ISO0 && d == 0U)
@@ -5573,8 +5589,10 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
             if (m == NVDISP_WIN_SET_SURF_LO_ISO0 && d == 0U)
                 mock_c9_saw_lo_zero = true;
             if (m == NVDISP_WIN_UPDATE && d == 0U &&
-                mock_c9_saw_hi_zero && mock_c9_saw_lo_zero)
+                mock_c9_saw_hi_zero && mock_c9_saw_lo_zero) {{
                 mock_c9_saw_upd_zero = true;
+                mock_c9_upd_put = *put;
+            }}
         }}
         record_op(OP_WIN_PUSH, m, d);
     }} else {{
@@ -5586,10 +5604,12 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {{
     if (off >= 0x10000U) {{
         mock_win_kicked = true;
         mock_win_kicked_put = put;
-        if (mock_c5_null_track && mock_c5_saw_ctx_zero && mock_c5_saw_upd_zero)
+        if (mock_c5_null_track && mock_c5_saw_ctx_zero && mock_c5_saw_upd_zero &&
+            mock_c5_upd_put != 0U && put >= mock_c5_upd_put)
             mock_win_armed_val = 0U;
         if (mock_c9_null_track && mock_c9_saw_hi_zero &&
-            mock_c9_saw_lo_zero && mock_c9_saw_upd_zero)
+            mock_c9_saw_lo_zero && mock_c9_saw_upd_zero &&
+            mock_c9_upd_put != 0U && put >= mock_c9_upd_put)
             mock_win_armed_val = 0U;
         record_op(OP_WIN_KICK, (u32)off, put);
     }} else {{
@@ -5652,11 +5672,13 @@ int main(void) {{
     mock_c5_null_track = true;
     mock_c5_saw_ctx_zero = false;
     mock_c5_saw_upd_zero = false;
+    mock_c5_upd_put = 0U;
     mock_win_idle_ok = true;
     mock_core_idle_ok = true;
     assert(kms_hw_detach_head_core(&dev, 0U));
     mock_c5_null_track = false;
-    assert(mock_c5_saw_ctx_zero && mock_c5_saw_upd_zero && mock_win_armed_val == 0U);
+    assert(mock_c5_saw_ctx_zero && mock_c5_saw_upd_zero && mock_c5_upd_put != 0U &&
+           mock_win_kicked_put >= mock_c5_upd_put && mock_win_armed_val == 0U);
     assert(!dev.heads[0].hw_win_blanked);
     for (i = 0; i < op_n; i++) {{
         if (ops[i].kind == OP_WIN_PUSH && ops[i].off == NVDISP_WIN_SET_CTX_DMA_ISO0 && ops[i].val == 0U) {{
@@ -5737,15 +5759,25 @@ int main(void) {{
     for (i = 0; i < op_n; i++)
         assert(ops[i].kind != OP_CORE_PUSH && ops[i].kind != OP_CORE_KICK);
 
-    /* Case 4: Window blank succeeds, Core idle times out -> hw_win_blanked stays true so
-     * retry skips redundant Window blank and completes a fresh Core UPDATE -> kickoff -> idle wait. */
+    /* Case 4: Head 0 is sole SOR owner; Window blank succeeds, Core idle times out ->
+     * BOTH hw_win_blanked AND hw_sor_claimed stay true so the retry skips redundant Window
+     * blank, emits SOR clear before Core UPDATE -> kickoff -> idle wait, and clears the claim. */
+    dev.heads[1].hw_active = false;
+    dev.heads[1].hw_sor_claimed = false;
+    dev.heads[0].hw_active = true;
+    dev.heads[0].hw_sor = 2U;
+    dev.heads[0].hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
+    dev.heads[0].hw_sor_claimed = true;
+    dev.heads[0].hw_win_blanked = false;
     mock_win_armed_val = 0U;
     mock_core_idle_ok = false;
     op_n = 0U;
     assert(!kms_hw_detach_head_core(&dev, 0U));
     assert(dev.heads[0].hw_win_blanked);
+    assert(dev.heads[0].hw_sor_claimed);
     {{
         u32 retry_core_put_before = dev.core_put;
+        int retry_sor_clear_idx = -1;
         int retry_core_upd_idx = -1, retry_core_kick_idx = -1, retry_core_idle_idx = -1;
         u32 retry_core_kick_put = 0U, retry_core_idle_put = 0U;
 
@@ -5754,10 +5786,15 @@ int main(void) {{
         op_n = 0U;
         assert(kms_hw_detach_head_core(&dev, 0U));
         assert(!dev.heads[0].hw_win_blanked);
+        assert(!dev.heads[0].hw_sor_claimed);
         assert(dev.core_put > retry_core_put_before);
         for (i = 0; i < op_n; i++) {{
             assert(ops[i].kind != OP_WIN_PUSH && ops[i].kind != OP_WIN_KICK &&
                    ops[i].kind != OP_WIN_IDLE && ops[i].kind != OP_WIN_ARMED);
+            if (ops[i].kind == OP_CORE_PUSH &&
+                ops[i].off == NVDISP_CORE_SOR_SET_CTRL_BASE + 2U * 0x20U &&
+                ops[i].val == 0U)
+                retry_sor_clear_idx = (int)i;
             if (ops[i].kind == OP_CORE_PUSH && ops[i].off == NVDISP_CORE_UPDATE && ops[i].val == 0U)
                 retry_core_upd_idx = (int)i;
             if (ops[i].kind == OP_CORE_KICK) {{
@@ -5769,14 +5806,15 @@ int main(void) {{
                 retry_core_idle_put = ops[i].val;
             }}
         }}
-        assert(retry_core_upd_idx >= 0 && retry_core_kick_idx > retry_core_upd_idx &&
+        assert(retry_sor_clear_idx >= 0 && retry_core_upd_idx > retry_sor_clear_idx &&
+               retry_core_kick_idx > retry_core_upd_idx &&
                retry_core_idle_idx > retry_core_kick_idx);
         assert(retry_core_kick_put == dev.core_put && retry_core_idle_put == retry_core_kick_put);
     }}
 
     /* Case 5: Blackwell (C97D/C97E) starts with an enabled nonzero descriptor, emits BOTH
-     * zero-valued SURF_HI_ISO0 and SURF_LO_ISO0 before Window kickoff, transitions mock ARMED
-     * to 0 only after both submissions, and succeeds after that transition. */
+     * zero-valued SURF_HI_ISO0 and SURF_LO_ISO0 before Window kickoff covering UPDATE PUT,
+     * transitions mock ARMED to 0 only after that submission, and succeeds after that transition. */
     dev.caps.core_channel_class = 0xc97dU;
     dev.caps.window_channel_class = 0xc97eU;
     dev.heads[0].hw_active = true;
@@ -5790,9 +5828,11 @@ int main(void) {{
     mock_c9_saw_hi_zero = false;
     mock_c9_saw_lo_zero = false;
     mock_c9_saw_upd_zero = false;
+    mock_c9_upd_put = 0U;
     assert(kms_hw_detach_head_core(&dev, 0U));
     mock_c9_null_track = false;
     assert(mock_c9_saw_hi_zero && mock_c9_saw_lo_zero && mock_c9_saw_upd_zero &&
+           mock_c9_upd_put != 0U && mock_win_kicked_put >= mock_c9_upd_put &&
            mock_win_armed_val == 0U);
     assert(!dev.heads[0].hw_scanout_armed);
     {{
