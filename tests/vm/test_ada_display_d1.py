@@ -4065,6 +4065,33 @@ int run_tests(void) {{
     kms_retire_retained_devices(0x14U, true);
     if (!list_empty(&nv_rs_kms_retained_devices)) return 25;
 
+    /* 1f. Live device remaining on nv_rs_kms_devices with hw_teardown_unconfirmed=true
+     * (after a failed root RM_FREE during quiesce) blocks same-GPU kms_open_device with
+     * -EBUSY without starting a second RM session; unrelated GPUs remain openable, and
+     * once teardown is confirmed (hw_teardown_unconfirmed=false), same-GPU open succeeds. */
+    mock_blank_ok = true;
+    mock_rm_free_st = 0x65U;
+    init_session_calls = 0;
+    reopened = NULL;
+    d = make_active_non_dsc_dev(0x15U, 0xc1e00015U, false, 0U);
+    list_add_tail(&d->link, &nv_rs_kms_devices);
+    d->hw_retired = true;
+    if (kms_teardown_hw_client(d) != -EBUSY || !d->hw_teardown_unconfirmed) return 26;
+    if (kms_open_device(0x15U, &reopened) != -EBUSY || reopened != NULL || init_session_calls != 0)
+        return 27;
+    if (kms_open_device(0x16U, &reopened) != 0 || reopened == NULL || init_session_calls != 1)
+        return 28;
+    mock_rm_free_st = 0U;
+    kms_close_device(reopened);
+    reopened = NULL;
+    if (kms_teardown_hw_client(d) != 0 || d->hw_teardown_unconfirmed) return 29;
+    list_del_init(&d->link);
+    free(d);
+    if (kms_open_device(0x15U, &reopened) != 0 || reopened == NULL || init_session_calls != 2)
+        return 30;
+    kms_close_device(reopened);
+    reopened = NULL;
+
     return 0;
 }}
 """

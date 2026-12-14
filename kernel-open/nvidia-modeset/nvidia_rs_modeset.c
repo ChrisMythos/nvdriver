@@ -2224,6 +2224,10 @@ static bool kms_has_unquiesced_retained_session_locked(u32 gpu_id)
 		      d->dsc_teardown_fec_ready_mask | d->dsc_pending_power_off_mask) != 0U))
 			return true;
 	}
+	list_for_each_entry(d, &nv_rs_kms_devices, link) {
+		if (d->gpu_id == gpu_id && d->hw_teardown_unconfirmed)
+			return true;
+	}
 	return false;
 }
 
