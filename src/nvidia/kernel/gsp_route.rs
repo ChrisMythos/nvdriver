@@ -715,9 +715,26 @@ fn gpu_cursor(gpu: u32, kind: GpuCursorKind) -> usize {
         })
 }
 
+#[inline]
+fn gpu_cursor_start(gpu: u32, kind: GpuCursorKind, hi: usize) -> usize {
+    let raw = gpu_cursor(gpu, kind);
+    if raw >= hi { 0 } else { raw }
+}
+
 #[inline(never)]
 fn advance_gpu_cursor(gpu: u32, kind: GpuCursorKind, slot: usize, hi: usize) {
-    let next_slot = if hi == 0 { 0 } else { (slot + 1) % hi };
+    let next_slot = match kind {
+        GpuCursorKind::Retire => {
+            if hi == 0 {
+                0
+            } else {
+                (slot + 1) % hi
+            }
+        }
+        // Preserve `slot + 1` without wrapping against the current `hi` so a root
+        // appended during cooldown is probed next; callers wrap via `gpu_cursor_start`.
+        GpuCursorKind::Probe => slot.saturating_add(1),
+    };
     let cursors = gpu_retire_cursors();
     if let Some(c) = cursors.iter_mut().find(|c| c.used && c.gpu == gpu) {
         match kind {
@@ -4232,7 +4249,14 @@ pub(crate) fn post(
                     wr(top, 12, st);
                 }
             } else {
-                rm_free_object(&mut node.gpu_nice, root, parent, object, true);
+                rm_free_object(
+                    &mut node.gpu_nice,
+                    Some(&mut node.classes.events),
+                    root,
+                    parent,
+                    object,
+                    true,
+                );
             }
             clear_pre_unmapped_dma();
         }
@@ -6637,13 +6661,45 @@ fn free_memory_users(
     None
 }
 
+/// Finalizes mirror and event-table cleanup after an object-level `RM_FREE` RPC.
+/// Removes event registrations and firmware-side state ONLY when firmware confirmed
+/// the free (`confirmed == true`); unconfirmed frees preserve event registrations and backing.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    g: Option<&mut Ga10xGpu>,
+    gpu: u32,
+    root: u32,
+    object: u32,
+    confirmed: bool,
+    drop_on_failure: bool,
+) {
+    if confirmed || drop_on_failure {
+        let drop_mappers = confirmed || g.is_none();
+        drop_subtree_with(
+            gpu_nice,
+            if confirmed { events } else { None },
+            g,
+            confirmed,
+            drop_mappers,
+            gpu,
+            root,
+            object,
+            |g, obj, class| free_obj_fw(g, root, obj, class),
+        );
+    }
+}
+
 /// The kernel side of an `RM_FREE` of `object` (not a client) below `parent`: its callbacks and memory mappers go, and
 /// GSP-RM frees it if it is mirrored. Then its mirrors go, and its kernel-side state once GSP-RM confirmed; after a
 /// refusal or an RPC error the mirrors stay unless `drop_on_failure`. A mirror whose GPU is gone just goes. Returns
 /// GSP-RM's answer; `None` when no free went to GSP-RM.
 #[inline(never)]
-fn rm_free_object(
+fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
     root: u32,
     parent: u32,
     object: u32,
@@ -6687,9 +6743,16 @@ fn rm_free_object(
     }
     // kernel-side state (and memory) goes only once GSP-RM freed the object; after a failure GSP-RM may still use it,
     // so that stays (a leak, not a reuse)
-    if r == Ok(0) || drop_on_failure {
-        drop_subtree(gpu_nice, Some(g), r == Ok(0), m.gpu, root, object);
-    }
+    finish_rm_free_object(
+        gpu_nice,
+        events,
+        Some(g),
+        m.gpu,
+        root,
+        object,
+        r == Ok(0),
+        drop_on_failure,
+    );
     Some(r)
 }
 
@@ -6749,7 +6812,14 @@ fn free_channel_groups_first(
             continue;
         };
         if !failed.contains(m.gpu) {
-            if let Some(r) = rm_free_object(&mut node.gpu_nice, client, m.parent, handle, false) {
+            if let Some(r) = rm_free_object(
+                &mut node.gpu_nice,
+                Some(&mut node.classes.events),
+                client,
+                m.parent,
+                handle,
+                false,
+            ) {
                 if r.is_err() || (owner.is_none() && is_gsp_rpc_timeout(r)) {
                     if owner.is_none() && is_gsp_rpc_timeout(r) {
                         note_gpu_retry_backoff(m.gpu, crate::ga10x_gsp::now_ns(), RETRY_COOLDOWN_NS);
@@ -9194,7 +9264,7 @@ fn retry_retained_clients_for_gpu_raw_with<T, F>(
     let (unconfirmed_gpus, unconfirmed_len) =
         collect_retained_gpus(retained_owner, only_gpu, false, hi);
     for &gpu in &unconfirmed_gpus[..unconfirmed_len] {
-        let slot_start = gpu_cursor(gpu, GpuCursorKind::Probe) % hi;
+        let slot_start = gpu_cursor_start(gpu, GpuCursorKind::Probe, hi);
         for off in 0..hi {
             let i = (slot_start + off) % hi;
             let e = table()[i];
@@ -9314,6 +9384,12 @@ fn finish_retained_root_drop(
     purge_deferred_kcbs_gpu_client(gpu, client, 0);
     drop_mem_mapper_gpu_client(gpu, client);
     drop_client(gpu, client);
+    if !table()[..mirror_hi()]
+        .iter()
+        .any(|m| m.used && m.class == CLASS_ROOT && m.gpu == gpu && m.unconfirmed)
+    {
+        clear_gpu_retire_cursor(gpu);
+    }
     if !has_client_root(client) {
         finish_reclaimed_client(gpu_nice, client);
     }
@@ -9490,7 +9566,7 @@ where
             {
                 continue;
             }
-            let slot_start = gpu_cursor(gpu, GpuCursorKind::Probe) % hi;
+            let slot_start = gpu_cursor_start(gpu, GpuCursorKind::Probe, hi);
             for off in 0..hi {
                 let i = (slot_start + off) % hi;
                 let e = table()[i];
@@ -18662,6 +18738,216 @@ mod tests {
 
         mm_clear_queue(1);
         mem_mappers()[1] = EMPTY_MEM_MAPPER;
+        clear_all_mirrors_for_test();
+        test_clear_fast_nonstall_state();
+    }
+
+    #[test]
+    fn probe_cursor_advances_to_appended_root_after_last_slot_timeout() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+
+        let gpu = 0x33u32;
+        let cl_a = 0xc1d0_4401u32;
+        let cl_b = 0xc1d0_4402u32;
+        let cl_c = 0xc1d0_4403u32;
+        let retained = 0x5555_4401u64;
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+
+        // Place root A in the last occupied slot (slot 0, hi = 1).
+        assert!(add(Mirror {
+            gpu,
+            owner: retained,
+            client: cl_a,
+            object: cl_a,
+            class: CLASS_ROOT,
+            ..EMPTY
+        }));
+        assert!(mark_client_unconfirmed_on_gpu(gpu, cl_a));
+        assert_eq!(mirror_hi(), 1);
+
+        // Root A times out on sync probe -> cursor must save `slot + 1` (1), not wrapped 0.
+        let mut now_ns = 1_000_000_000u64;
+        let mut probed = Vec::new();
+        retry_retained_clients_for_gpu_raw_with(
+            &mut gpu_nice,
+            retained,
+            Some(gpu),
+            RETRY_COOLDOWN_NS,
+            || now_ns,
+            |_g, cl, _defer| {
+                probed.push(cl);
+                Ok(ST_TIMEOUT)
+            },
+        );
+        assert_eq!(probed, vec![cl_a]);
+        assert_eq!(gpu_cursor(gpu, GpuCursorKind::Probe), 1);
+
+        // If the table does NOT grow, `gpu_cursor_start` wraps cleanly to 0.
+        assert_eq!(gpu_cursor_start(gpu, GpuCursorKind::Probe, mirror_hi()), 0);
+
+        // New client B appends at slot 1 during cooldown (hi grows to 2) and is parked unconfirmed.
+        assert!(add(Mirror {
+            gpu,
+            owner: retained,
+            client: cl_b,
+            object: cl_b,
+            class: CLASS_ROOT,
+            ..EMPTY
+        }));
+        assert!(mark_client_unconfirmed_on_gpu(gpu, cl_b));
+        assert_eq!(mirror_hi(), 2);
+        assert_eq!(gpu_cursor_start(gpu, GpuCursorKind::Probe, mirror_hi()), 1);
+
+        // Once cooldown expires, sync probe visits newly appended B FIRST before A.
+        now_ns += RETRY_COOLDOWN_NS + 1;
+        probed.clear();
+        retry_retained_clients_for_gpu_raw_with(
+            &mut gpu_nice,
+            retained,
+            Some(gpu),
+            RETRY_COOLDOWN_NS,
+            || now_ns,
+            |_g, cl, _defer| {
+                probed.push(cl);
+                Ok(ST_TIMEOUT)
+            },
+        );
+        assert_eq!(
+            probed,
+            vec![cl_b],
+            "sync probe after cooldown must visit newly appended root B before re-probing A"
+        );
+        assert_eq!(gpu_cursor(gpu, GpuCursorKind::Probe), 2);
+
+        // Async step 2b likewise probes newly appended C FIRST after cooldown expires.
+        assert!(add(Mirror {
+            gpu,
+            owner: retained,
+            client: cl_c,
+            object: cl_c,
+            class: CLASS_ROOT,
+            ..EMPTY
+        }));
+        assert!(mark_client_unconfirmed_on_gpu(gpu, cl_c));
+        assert_eq!(mirror_hi(), 3);
+        now_ns += RETRY_COOLDOWN_NS + 1;
+        probed.clear();
+        let _ = step_retained_clients_async_with(
+            &mut gpu_nice,
+            retained,
+            None,
+            RETRY_COOLDOWN_NS,
+            RETAINED_PROBE_TIMEOUT_NS,
+            || now_ns,
+            |_g, cl| {
+                probed.push(cl);
+                Ok(Some(1))
+            },
+            |_g, _cl, _seq| crate::ga10x_gsp::AsyncFreePoll::Pending,
+            |_g, _seq| {},
+        );
+        assert_eq!(
+            probed,
+            vec![cl_c],
+            "async probe after cooldown must visit newly appended root C before wrapping"
+        );
+
+        clear_all_mirrors_for_test();
+    }
+
+    #[test]
+    fn early_channel_group_free_removes_events_only_when_confirmed() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+        test_clear_fast_nonstall_state();
+
+        let gpu = 0x34u32;
+        let owner = 0x5555_4501u64;
+        let cl = 0xc1d0_4501u32;
+        let dev = 0xd001u32;
+        let tsg_ok = 0x5001u32;
+        let ch_ok = 0x5002u32;
+        let ev_ok = 0xe001u32;
+        let tsg_fail = 0x5011u32;
+        let ch_fail = 0x5012u32;
+        let ev_fail = 0xe002u32;
+        let notifier = 0x10u32;
+
+        for (parent, object, class) in [
+            (0, cl, CLASS_ROOT),
+            (cl, dev, 0x0080),
+            (dev, tsg_ok, 0xa06c),
+            (tsg_ok, ch_ok, 0xc56f),
+            (dev, tsg_fail, 0xa06c),
+            (tsg_fail, ch_fail, 0xc56f),
+        ] {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client: cl,
+                parent,
+                object,
+                class,
+                ..EMPTY
+            }));
+        }
+
+        let mut node = Node::default();
+        for (idx, (ch, ev_h)) in [(ch_ok, ev_ok), (ch_fail, ev_fail)].into_iter().enumerate() {
+            *node.classes.events.events.ensure_slot().unwrap() =
+                Some(nv_rs_core::rmapi::event::Event {
+                    client: cl,
+                    handle: ev_h,
+                    class: nv_rs_core::rmapi::event::CLASS_OS_EVENT,
+                    source: ch,
+                    notify_index: notifier | nv_rs_core::rmapi::event::FLAG_NONSTALL_INTR,
+                    record: (idx as u64) + 1,
+                    callback_fn: 0,
+                    callback_arg: 0,
+                    nonstall: true,
+                    gpu_id: gpu,
+                });
+            set_nonstall_action(cl, gpu, ch, notifier, 1);
+        }
+
+        // 1. Unconfirmed early channel-group FREE (`confirmed=false`, `drop_on_failure=false`)
+        //    must keep both mirrors and event registrations intact.
+        finish_rm_free_object(
+            &mut node.gpu_nice,
+            Some(&mut node.classes.events),
+            None,
+            gpu,
+            cl,
+            tsg_fail,
+            false,
+            false,
+        );
+        assert!(find(cl, ch_fail).is_some());
+        assert!(node.classes.events.event(cl, ev_fail).is_some());
+        assert!(test_has_nonstall_action(cl, ch_fail, notifier));
+
+        // 2. Confirmed early channel-group FREE (`confirmed=true`) removes child channel mirror,
+        //    its host event registration, and its nonstall action override, leaving sibling intact.
+        let gen_before = node.classes.events.generation;
+        finish_rm_free_object(
+            &mut node.gpu_nice,
+            Some(&mut node.classes.events),
+            None,
+            gpu,
+            cl,
+            tsg_ok,
+            true,
+            false,
+        );
+        assert!(find(cl, tsg_ok).is_none());
+        assert!(find(cl, ch_ok).is_none());
+        assert!(node.classes.events.event(cl, ev_ok).is_none());
+        assert!(node.classes.events.generation > gen_before);
+        assert!(!test_has_nonstall_action(cl, ch_ok, notifier));
+        assert!(node.classes.events.event(cl, ev_fail).is_some());
+        assert!(test_has_nonstall_action(cl, ch_fail, notifier));
+
         clear_all_mirrors_for_test();
         test_clear_fast_nonstall_state();
     }
