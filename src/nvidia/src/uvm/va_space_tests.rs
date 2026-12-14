@@ -58,6 +58,9 @@ struct Mock {
     fail_map_token: Option<(u64, NvStatus)>,
     /// Optional pre-unmap failure returned via `unmap_external_checked` (`PreUnmapFailed`).
     pre_unmap_fail: Option<NvStatus>,
+    /// Optional post-clear failure for `managed_unmap_gpu`: clears the matching mapping before
+    /// returning the injected status (modelling a post-clear TLB invalidate timeout).
+    managed_unmap_post_clear_fail: Option<(&'static str, NvStatus)>,
     /// Every `prepare_external_replace_tables` call observed (even when succeeding).
     prepare_replace_calls: Vec<String>,
     /// The page tree of each GPU VA space, as the kernel backend keeps them (`uvm_node.rs`):
@@ -532,15 +535,18 @@ impl Backend for Mock {
         base: u64,
         length: u64,
     ) -> Result<NvStatus, Unavailable> {
-        let st = self.step(
-            "managed_unmap_gpu",
-            format!("managed_unmap_gpu {token:x} {base:x} {length:x}"),
-        );
+        let key = format!("managed_unmap_gpu {token:x} {base:x} {length:x}");
+        let st = self.step("managed_unmap_gpu", key.clone());
         if st != status::OK {
             return Ok(st);
         }
         if let Some(tree) = self.tree(token) {
             tree.subtract_mapped(base, length);
+        }
+        if let Some((failing, result)) = self.managed_unmap_post_clear_fail
+            && (failing == "managed_unmap_gpu" || failing == key)
+        {
+            return Ok(result);
         }
         Ok(status::OK)
     }
@@ -7199,12 +7205,14 @@ fn uvm_discard_unmap_continues_across_remaining_gpus_on_split_failure() {
         });
     assert_eq!(committed_rg, Some(0));
 
-    // 3. UVM_MIGRATE -> CPU when GPU 0's post-clear TLB invalidate times out: GPU 1 is still
-    //    revoked, the ioctl returns rmStatus=TIMEOUT (not Err(Unavailable)), and `last_prefetch`
-    //    is NOT recorded as Cpu while revocation remains unconfirmed.
+    // 3. UVM_MIGRATE -> CPU when GPU 0's post-clear TLB invalidate times out: GPU 0's PTE is
+    //    already cleared before TIMEOUT is returned, GPU 1 is still revoked, the ioctl returns
+    //    rmStatus=TIMEOUT (not Err(Unavailable)), and `last_prefetch` is NOT recorded as Cpu
+    //    while revocation remains unconfirmed.
     let timeout = crate::rmapi::status::TIMEOUT;
     let page2 = base + 2 * PAGE_SIZE;
-    mock.fail = Some(("managed_unmap_gpu 101 50002000 1000", timeout));
+    mock.fail = None;
+    mock.managed_unmap_post_clear_fail = Some(("managed_unmap_gpu 101 50002000 1000", timeout));
     let mut migrate = vec![0u8; 0x50];
     put64(&mut migrate, 0, page2);
     put64(&mut migrate, 8, PAGE_SIZE);
@@ -7220,6 +7228,10 @@ fn uvm_discard_unmap_continues_across_remaining_gpus_on_split_failure() {
             "managed_unmap_gpu 101 50002000 1000",
             "managed_unmap_gpu 102 50002000 1000",
         ]
+    );
+    assert_eq!(
+        mock.mapped(0x101),
+        vec![(base, page2), (base + 3 * PAGE_SIZE, base + len_2m)]
     );
     assert_eq!(
         mock.mapped(0x102),

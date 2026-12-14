@@ -2511,16 +2511,22 @@ impl KernelUvmBackend {
         memory: &RmUserObject,
         mem: (bool, u32, u64),
         win_off: u64,
+        video_cursor: &mut Option<Result<nv_rs_core::rmapi::memory::VideoRangeCursor, NvStatus>>,
     ) -> bool {
         let (is_video, mem_gpu_id, token_or_vram) = mem;
         if is_video {
+            let cursor = video_cursor.get_or_insert_with(|| unsafe {
+                rmapi_node::video_range_cursor(memory.client, memory.object)
+            });
+            let Ok(cursor) = cursor.as_mut() else {
+                return false;
+            };
             let _is_peer_vram = tree_gpu_id != 0 && mem_gpu_id != tree_gpu_id;
             let mut single_aligned_2m = false;
             let mut seg_count = 0u32;
             let visit_res = unsafe {
-                rmapi_node::visit_video_range(
-                    memory.client,
-                    memory.object,
+                rmapi_node::visit_video_range_cursor(
+                    cursor,
                     win_off,
                     PAGE_2M,
                     |cur, seg_phys, seg_len| {
@@ -2989,6 +2995,9 @@ impl Backend for KernelUvmBackend {
             let tree_gpu_id = tree.gpu_id;
             let mem_cache: core::cell::Cell<Option<Option<(bool, u32, u64)>>> =
                 core::cell::Cell::new(None);
+            let mut video_cursor: Option<
+                Result<nv_rs_core::rmapi::memory::VideoRangeCursor, NvStatus>,
+            > = None;
             let resolve_mem_off = |win_va: u64| {
                 let mem = match mem_cache.get() {
                     Some(cached) => cached,
@@ -3008,7 +3017,13 @@ impl Backend for KernelUvmBackend {
                     let Some((mem, win_off)) = resolve_mem_off(win_va) else {
                         return false;
                     };
-                    Self::replacement_window_uses_2m(tree_gpu_id, memory, mem, win_off)
+                    Self::replacement_window_uses_2m(
+                        tree_gpu_id,
+                        memory,
+                        mem,
+                        win_off,
+                        &mut video_cursor,
+                    )
                 },
                 |win_start, win_len| {
                     let Some((mem, win_off)) = resolve_mem_off(win_start) else {
@@ -6764,27 +6779,6 @@ mod tests {
             class: 0x41,
             flags: 0,
         };
-        struct NoOpObjects;
-        impl nv_rs_core::rmapi::server::Objects for NoOpObjects {
-            fn construct(
-                &mut self,
-                _: &nv_rs_core::rmapi::server::ObjectRef,
-                _: &'static nv_rs_core::resources::ResourceDescriptor,
-                _: &mut [u8],
-                _: &nv_rs_core::rmapi::server::Scope,
-            ) -> NvStatus {
-                status::OK
-            }
-            fn destruct(&mut self, _: &nv_rs_core::rmapi::server::ObjectRef) {}
-            fn control(
-                &mut self,
-                _: &nv_rs_core::rmapi::server::ObjectRef,
-                _: &nv_rs_core::rmapi::control_table::ControlMethod,
-                _: &mut [u8],
-            ) -> NvStatus {
-                status::OK
-            }
-        }
         let mut noop = NoOpObjects;
         assert_eq!(
             unsafe {
@@ -7212,6 +7206,31 @@ mod tests {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
+    struct NoOpObjects;
+
+    #[cfg(not(nv_rs_edu_guest))]
+    impl nv_rs_core::rmapi::server::Objects for NoOpObjects {
+        fn construct(
+            &mut self,
+            _: &nv_rs_core::rmapi::server::ObjectRef,
+            _: &'static nv_rs_core::resources::ResourceDescriptor,
+            _: &mut [u8],
+            _: &nv_rs_core::rmapi::server::Scope,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn destruct(&mut self, _: &nv_rs_core::rmapi::server::ObjectRef) {}
+        fn control(
+            &mut self,
+            _: &nv_rs_core::rmapi::server::ObjectRef,
+            _: &nv_rs_core::rmapi::control_table::ControlMethod,
+            _: &mut [u8],
+        ) -> NvStatus {
+            status::OK
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn prepare_external_replace_reuses_big_table_for_aligned_64k_sysmem_via_peek_only() {
         let _tlb = TlbInvalidateGuard::completes();
@@ -7233,27 +7252,6 @@ mod tests {
             class: 0x41,
             flags: 0,
         };
-        struct NoOpObjects;
-        impl nv_rs_core::rmapi::server::Objects for NoOpObjects {
-            fn construct(
-                &mut self,
-                _: &nv_rs_core::rmapi::server::ObjectRef,
-                _: &'static nv_rs_core::resources::ResourceDescriptor,
-                _: &mut [u8],
-                _: &nv_rs_core::rmapi::server::Scope,
-            ) -> NvStatus {
-                status::OK
-            }
-            fn destruct(&mut self, _: &nv_rs_core::rmapi::server::ObjectRef) {}
-            fn control(
-                &mut self,
-                _: &nv_rs_core::rmapi::server::ObjectRef,
-                _: &nv_rs_core::rmapi::control_table::ControlMethod,
-                _: &mut [u8],
-            ) -> NvStatus {
-                status::OK
-            }
-        }
         let mut noop = NoOpObjects;
         assert_eq!(
             unsafe {
@@ -7442,6 +7440,221 @@ mod tests {
             let tree = find_tree_mut(TOKEN).unwrap();
             let (p0, i0) = tree.pde0_of(base).unwrap();
             assert!(tree.find_child(p0, i0).is_some());
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn prepare_external_replace_fragmented_vram_cursor_preserves_aligned_2m_and_splits_unaligned() {
+        use nv_rs_core::rmapi::memory::{Backing, Object, VideoRegion, PARAMS};
+
+        let _tlb = TlbInvalidateGuard::completes();
+        let _rm_lock = rmapi_node::lock_test_engine_pool();
+        let rm_node = rmapi_node::test_rmapi_node();
+        let page_trees = PageTreesTestGuard::lock();
+
+        let caller = nv_rs_core::rmapi::server::Caller {
+            owner: 1,
+            pid: std::process::id(),
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut alloc = nv_rs_core::rmapi::server::Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        let mut noop = NoOpObjects;
+        assert_eq!(
+            unsafe {
+                (&mut *rm_node.node)
+                    .server
+                    .alloc(&caller, &mut alloc, false, &mut [], &mut noop)
+            },
+            status::OK
+        );
+        let client = alloc.new;
+        let mut device = 0x2000u32;
+        assert!(
+            unsafe {
+                (&mut *rm_node.node).server.import_resource(
+                    &caller,
+                    client,
+                    client,
+                    &mut device,
+                    0x0080,
+                    0xe0ac20,
+                    false,
+                )
+            }
+            .is_ok()
+        );
+        const GPU_ID: u32 = 7;
+        const H_VRAM: u32 = 0x3201;
+        let mut h_vram = H_VRAM;
+        assert!(
+            unsafe {
+                (&mut *rm_node.node).server.import_resource(
+                    &caller,
+                    client,
+                    device,
+                    &mut h_vram,
+                    nv_rs_core::rmapi::memory::CLASS_VIDEO,
+                    0xed948f,
+                    false,
+                )
+            }
+            .is_ok()
+        );
+
+        // Build a fragmented 10 MiB VRAM allocation spanning 4 non-contiguous scatter segments
+        // (4 MiB + 2 MiB + 2 MiB + 2 MiB) separated by 2 MiB blockers.
+        let region = VideoRegion {
+            base: 0,
+            last: 0x013f_ffff,
+        };
+        let granted = unsafe {
+            let mem = &mut (&mut *rm_node.node).classes.memory;
+            for (i, blocker_base) in [0x0040_0000u64, 0x0080_0000, 0x00c0_0000]
+                .into_iter()
+                .enumerate()
+            {
+                mem.insert(Object {
+                    client,
+                    handle: 0x3210 + i as u32,
+                    gpu: GPU_ID,
+                    size: PAGE_2M,
+                    backing: Backing::Video {
+                        offset: blocker_base,
+                        bytes: PAGE_2M,
+                        page: PAGE_2M,
+                        pte_kind: 0,
+                        scatter_id: 0,
+                    },
+                    p2p: 0,
+                    duped: false,
+                })
+                .unwrap();
+            }
+            let mut blk = [0u8; PARAMS];
+            blk[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+            blk[24..28].copy_from_slice(&(3u32 << 27).to_le_bytes()); // ALLOW_NONCONTIGUOUS
+            blk[64..72].copy_from_slice(&(5 * PAGE_2M).to_le_bytes());
+            let granted = mem.video_alloc(GPU_ID, &mut blk, &region).unwrap();
+            assert_ne!(granted.scatter_id, 0);
+            let mut segs = 0usize;
+            mem.visit_video_extents(granted.offset, granted.size, granted.scatter_id, |_| {
+                segs += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(segs, 4);
+            mem.insert(Object {
+                client,
+                handle: H_VRAM,
+                gpu: GPU_ID,
+                size: granted.size,
+                backing: Backing::Video {
+                    offset: granted.offset,
+                    bytes: granted.size,
+                    page: granted.page,
+                    pte_kind: granted.pte_kind,
+                    scatter_id: granted.scatter_id,
+                },
+                p2p: 0,
+                duped: false,
+            })
+            .unwrap();
+            granted
+        };
+
+        const TOKEN: u64 = 0x10e;
+        let base = 0x6_0000_0000u64;
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.token = TOKEN;
+        tree.gpu_id = GPU_ID;
+        tree.owner = 1;
+        assert_eq!(tree.alloc_page(0), Some(0));
+
+        // Install 2 MiB leaves at windows 0, 1, 2, 4 and a 4 KiB mapping at window 3 so preflight
+        // skips window 3 while advancing the single forward scatter cursor across all 4 segments.
+        for win in [0u64, 1, 2, 4] {
+            let va = base + win * PAGE_2M;
+            let pte = expected_sysmem_pte(0x9_0000_0000 + win * PAGE_2M, false);
+            assert_eq!(tree.write_pte_2m(va, pte), HugeMapResult::Mapped);
+        }
+        assert!(tree.write_pte_4k(
+            base + 3 * PAGE_2M,
+            expected_sysmem_pte(0x9_0060_0000, false)
+        ));
+        let pages_before = tree.pages.len();
+        page_trees.push(tree);
+
+        let vram_obj = RmUserObject {
+            control_fd: -1,
+            client,
+            object: H_VRAM,
+        };
+        let mut backend = KernelUvmBackend::default();
+
+        // 1. Aligned replacement at offset=0 reuses all four 2 MiB slots across the 4-segment
+        //    scatter chain with ZERO small-table allocations even under OOM.
+        {
+            let _oom = PtAllocOomGuard::enable();
+            assert_eq!(
+                backend.prepare_external_replace_tables(TOKEN, base, granted.size, &vram_obj, 0),
+                Ok(status::OK)
+            );
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            assert_eq!(tree.pages.len(), pages_before);
+            for win in [0u64, 1, 2, 4] {
+                let (p0, i0) = tree.pde0_of(base + win * PAGE_2M).unwrap();
+                assert!(tree.find_child(p0, i0).is_none());
+            }
+        }
+
+        // 2. Replacing windows 0..4 with an unaligned 4 KiB offset shifts every 2 MiB window off
+        //    alignment (and straddles segment boundaries), so preflight must split every intact
+        //    2 MiB leaf into a 4 KiB child table (failing under OOM, succeeding otherwise).
+        let unaligned_len = 4 * PAGE_2M;
+        {
+            let _oom = PtAllocOomGuard::enable();
+            assert_eq!(
+                backend.prepare_external_replace_tables(
+                    TOKEN,
+                    base,
+                    unaligned_len,
+                    &vram_obj,
+                    PAGE_4K
+                ),
+                Ok(status::NO_MEMORY)
+            );
+        }
+        assert_eq!(
+            backend.prepare_external_replace_tables(
+                TOKEN,
+                base,
+                unaligned_len,
+                &vram_obj,
+                PAGE_4K
+            ),
+            Ok(status::OK)
+        );
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            for win in [0u64, 1, 2] {
+                let (p0, i0) = tree.pde0_of(base + win * PAGE_2M).unwrap();
+                assert!(tree.find_child(p0, i0).is_some());
+            }
+            // Window 4 was outside [base, base + 4 * PAGE_2M) and stays an intact 2 MiB leaf.
+            let (p0, i0) = tree.pde0_of(base + 4 * PAGE_2M).unwrap();
+            assert!(tree.find_child(p0, i0).is_none());
         }
     }
 }
