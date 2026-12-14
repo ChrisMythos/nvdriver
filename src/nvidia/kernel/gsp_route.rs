@@ -13377,7 +13377,7 @@ mod tests {
         impl Drop for CleanupGuard {
             fn drop(&mut self) {
                 drop_mem_mapper(0x9999_0001, 0x9999_0003);
-                clear_nonstall_actions_client(1, &[self.0]);
+                clear_nonstall_actions_client_scoped(1, Some(&[self.0]));
                 test_clear_fast_nonstall_state();
                 unsafe { nv_rs_test_fast_nonstall_reset() };
             }
