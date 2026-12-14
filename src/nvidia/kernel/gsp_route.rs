@@ -6737,11 +6737,13 @@ fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
         m.class,
         err(r),
     );
-    if r == Ok(0) {
+    let confirmed = rm_free_confirmed(r);
+    if confirmed {
         let _ = disp_instmem_unbind_all(g, root, object);
         let _ = purge_and_unbind_modeset(Some(g), root, object);
     }
-    // kernel-side state (and memory) goes only once GSP-RM freed the object; after a failure GSP-RM may still use it,
+    // kernel-side state (and memory) goes only once GSP-RM freed the object (or confirmed
+    // absence via OBJECT_NOT_FOUND); after a refusal or transport error GSP-RM may still use it,
     // so that stays (a leak, not a reuse)
     finish_rm_free_object(
         gpu_nice,
@@ -6750,7 +6752,7 @@ fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
         m.gpu,
         root,
         object,
-        r == Ok(0),
+        confirmed,
         drop_on_failure,
     );
     Some(r)
@@ -18927,8 +18929,14 @@ mod tests {
         assert!(node.classes.events.event(cl, ev_fail).is_some());
         assert!(test_has_nonstall_action(cl, ch_fail, notifier));
 
-        // 2. Confirmed early channel-group FREE (`confirmed=true`) removes child channel mirror,
+        // 2. Confirmed early channel-group FREE (`rm_free_confirmed(Ok(0))` or
+        //    `rm_free_confirmed(Ok(ST_OBJECT_NOT_FOUND))`) removes child channel mirror,
         //    its host event registration, and its nonstall action override, leaving sibling intact.
+        assert!(rm_free_confirmed(Ok(0)));
+        assert!(rm_free_confirmed(Ok(
+            crate::ga10x_objects::ST_OBJECT_NOT_FOUND
+        )));
+        assert!(!rm_free_confirmed(Ok(ST_INVALID_STATE)));
         let gen_before = node.classes.events.generation;
         finish_rm_free_object(
             &mut node.gpu_nice,
@@ -18937,7 +18945,7 @@ mod tests {
             gpu,
             cl,
             tsg_ok,
-            true,
+            rm_free_confirmed(Ok(crate::ga10x_objects::ST_OBJECT_NOT_FOUND)),
             false,
         );
         assert!(find(cl, tsg_ok).is_none());
