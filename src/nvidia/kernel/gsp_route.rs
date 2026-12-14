@@ -1299,7 +1299,7 @@ fn invalidate_cache_for_control(
 
 /// Reconciles RM control cache invalidation and population for a GMC pass-through RPC reply.
 /// Preserves cached entries on definite non-zero RM rejections; invalidates on success (`0`) or
-/// ambiguous outcomes (`Ok((0, false))` / transport error).
+/// ambiguous outcomes (`Ok((0, false))`, `Ok((ST_TIMEOUT, _))`, or transport error).
 #[inline]
 fn finish_gmc_pass_through(
     cache: &mut nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache,
@@ -1321,6 +1321,10 @@ fn finish_gmc_pass_through(
                 cache.store(class, cmd, cache_key_before, params);
             }
             0
+        }
+        Ok((st, _)) if st == ST_TIMEOUT => {
+            invalidate_cache_for_control(cache, class, cmd);
+            st
         }
         Ok((st, _)) => st,
         Err(_) => {
@@ -7875,12 +7879,13 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
 #[inline(never)]
 pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
     if let Some(g) = ga10x::get(gpu) {
-        if !kcb_may_exist_gpu(gpu, client, handle) {
-            return;
+        if kcb_may_exist(client, handle) {
+            purge_deferred_kcbs(client, handle);
         }
-        purge_deferred_kcbs(client, handle);
-        g.ev.cancel_kernel_cb(client, handle);
-        kcb_track_remove_gpu(gpu, client, handle);
+        if kcb_may_exist_gpu(gpu, client, handle) {
+            g.ev.cancel_kernel_cb(client, handle);
+            kcb_track_remove_gpu(gpu, client, handle);
+        }
     } else {
         if !kcb_may_exist(client, handle) {
             return;
@@ -11933,6 +11938,20 @@ mod tests {
         assert_eq!(st_nocopy, ST_INVALID_STATE);
         assert!(!has_a026(&cache));
 
+        // Timeout is ambiguous (firmware may still apply the update): invalidate cached
+        // 0x2080_a026 reply and return ST_TIMEOUT unchanged.
+        seed_a026(&mut cache);
+        let st_timeout = finish_gmc_pass_through(
+            &mut cache,
+            0x2080,
+            0x2080_e0af,
+            None,
+            &params,
+            Ok((ST_TIMEOUT, false)),
+        );
+        assert_eq!(st_timeout, ST_TIMEOUT);
+        assert!(!has_a026(&cache));
+
         seed_a026(&mut cache);
         let st_err = finish_gmc_pass_through(
             &mut cache,
@@ -12006,6 +12025,69 @@ mod tests {
                 assert_eq!(LAST_ARG.load(Ordering::SeqCst), h_keep as usize);
 
                 kcb_track_remove_all_gpu(gpu_active);
+            });
+        });
+    }
+
+    #[test]
+    fn cancel_kernel_event_active_gpu_purges_deferred_callback_tracked_on_other_gpu() {
+        extern "C" fn noop_kcb(_arg: *mut core::ffi::c_void) {}
+
+        let gpu_a = 0x7777_00c3u32;
+        let gpu_b = 0x7777_00d4u32;
+        let client = 0xc1e3_0002u32;
+        let h_cancel = 0xe700_0011u32;
+        let h_keep = 0xe700_0012u32;
+
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu_a, gsp, || {
+                assert!(ga10x::get(gpu_a).is_some());
+
+                let cb_cancel = crate::ga10x_events::PendingKernelCb {
+                    client,
+                    class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                    h_event: h_cancel,
+                    data: 0,
+                    status: 0,
+                    callback_fn: noop_kcb as *const () as usize as u64,
+                    callback_arg: h_cancel as u64,
+                    ev_data: [0; 2],
+                    ev_data_words: 0,
+                };
+                let cb_keep = crate::ga10x_events::PendingKernelCb {
+                    h_event: h_keep,
+                    callback_arg: h_keep as u64,
+                    ..cb_cancel
+                };
+
+                assert!(defer_kcb(gpu_b, cb_cancel));
+                assert!(defer_kcb(gpu_b, cb_keep));
+                assert!(has_deferred_kcbs(gpu_b));
+                assert!(!kcb_may_exist_gpu(gpu_a, client, h_cancel));
+                assert!(kcb_may_exist_gpu(gpu_b, client, h_cancel));
+                assert!(kcb_may_exist(client, h_cancel));
+
+                // Freeing registration on active GPU A must still purge deferred callbacks
+                // tracked under GPU B via the GPU-independent `kcb_may_exist` check.
+                cancel_kernel_event(gpu_a, client, h_cancel);
+
+                let buf = unsafe { &*core::ptr::addr_of!(DEFERRED_KCBS) };
+                assert!(
+                    !buf.iter().any(|s| {
+                        s.used && s.gpu == gpu_b && s.cb.client == client && s.cb.h_event == h_cancel
+                    }),
+                    "deferred callback for canceled handle on GPU B must be purged"
+                );
+                assert!(
+                    buf.iter().any(|s| {
+                        s.used && s.gpu == gpu_b && s.cb.client == client && s.cb.h_event == h_keep
+                    }),
+                    "unrelated deferred callback on GPU B must be preserved"
+                );
+
+                purge_deferred_kcbs_gpu(gpu_b);
+                kcb_track_remove_all_gpu(gpu_b);
+                kcb_track_remove_all_gpu(gpu_a);
             });
         });
     }
