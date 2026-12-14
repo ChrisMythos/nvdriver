@@ -1740,6 +1740,54 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
     }
 
+    /// Validates one per-GPU entry of `UVM_MAP_EXTERNAL_ALLOCATION` before any
+    /// table preflight or unmap side effects.
+    #[allow(clippy::too_many_arguments)]
+    fn validate_external_map_entry(
+        &self,
+        environment: &Environment,
+        backend: &mut impl Backend,
+        block: &[u8],
+        index: usize,
+        base: u64,
+        length: u64,
+        offset: u64,
+        memory: &RmUserObject,
+    ) -> Result<Result<(GpuProperties, u64, MappingAttributes), NvStatus>, Unavailable> {
+        let attributes = MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
+        if mapping_type_invalid(attributes.mapping_type)
+            || caching_type_invalid(attributes.caching_type)
+            || kind_type_invalid(&attributes)
+        {
+            return Ok(Err(status::INVALID_ARGUMENT));
+        }
+        let Some((gpu, token)) = self.gpu_with_va_space(&attributes.gpu_uuid) else {
+            return Ok(Err(status::INVALID_DEVICE));
+        };
+        // uvm_map_external_allocation_on_gpu.
+        if attributes.compression_type == COMPRESSION_ENABLED_NO_PLC && !gpu.plc_supported {
+            return Ok(Err(status::INVALID_DEVICE));
+        }
+        if !can_address(environment, &gpu, base, length) {
+            return Ok(Err(status::OUT_OF_RANGE));
+        }
+        // A rejected object or a range past the allocation must not drop the
+        // mapping that already covers this VA. Addressability alone does not
+        // check either. The 57-bit window reaches this path; the old 49-bit
+        // window returned OUT_OF_RANGE first.
+        let bounds = backend.external_alloc_bounds(token, memory, length, offset)?;
+        if bounds != status::OK {
+            return Ok(Err(bounds));
+        }
+        // Video and system memory reject an offset that is not a multiple of
+        // 4 KiB. That used to run after the unmap below. Base and length
+        // already failed above. Refuse here so the old mapping stays.
+        if !offset.is_multiple_of(PAGE_SIZE_4K) {
+            return Ok(Err(status::INVALID_ARGUMENT));
+        }
+        Ok(Ok((gpu, token, attributes)))
+    }
+
     /// `uvm_api_map_external_allocation` -> `uvm_map_external_allocation`.
     fn map_external_allocation(
         &mut self,
@@ -1777,23 +1825,19 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if count > 1 {
             let mut prepared_gpus = 0u32;
             for index in 0..count as usize {
-                let attributes =
-                    MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
-                if mapping_type_invalid(attributes.mapping_type)
-                    || caching_type_invalid(attributes.caching_type)
-                    || kind_type_invalid(&attributes)
-                {
-                    break;
-                }
-                let Some((gpu, token)) = self.gpu_with_va_space(&attributes.gpu_uuid) else {
+                let Ok((gpu, token, _)) = self.validate_external_map_entry(
+                    environment,
+                    backend,
+                    block,
+                    index,
+                    base,
+                    length,
+                    offset,
+                    &memory,
+                )?
+                else {
                     break;
                 };
-                if attributes.compression_type == COMPRESSION_ENABLED_NO_PLC && !gpu.plc_supported {
-                    break;
-                }
-                if !can_address(environment, &gpu, base, length) {
-                    break;
-                }
                 if (prepared_gpus >> gpu.id) & 1 == 0 {
                     let st = self.prepare_external_replace_for_gpu(
                         backend, gpu.id, token, base, end, &memory, offset,
@@ -1808,43 +1852,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let mut mapped = 0u32;
         let mut result = status::OK;
         for index in 0..count as usize {
-            let attributes = MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
-            if mapping_type_invalid(attributes.mapping_type)
-                || caching_type_invalid(attributes.caching_type)
-                || kind_type_invalid(&attributes)
-            {
-                result = status::INVALID_ARGUMENT;
-                break;
-            }
-            let Some((gpu, token)) = self.gpu_with_va_space(&attributes.gpu_uuid) else {
-                result = status::INVALID_DEVICE;
-                break;
+            let (gpu, token, attributes) = match self.validate_external_map_entry(
+                environment,
+                backend,
+                block,
+                index,
+                base,
+                length,
+                offset,
+                &memory,
+            )? {
+                Ok(entry) => entry,
+                Err(st) => {
+                    result = st;
+                    break;
+                }
             };
-            // uvm_map_external_allocation_on_gpu.
-            if attributes.compression_type == COMPRESSION_ENABLED_NO_PLC && !gpu.plc_supported {
-                result = status::INVALID_DEVICE;
-                break;
-            }
-            if !can_address(environment, &gpu, base, length) {
-                result = status::OUT_OF_RANGE;
-                break;
-            }
-            // A rejected object or a range past the allocation must not drop the
-            // mapping that already covers this VA. Addressability alone does not
-            // check either. The 57-bit window reaches this path; the old 49-bit
-            // window returned OUT_OF_RANGE first.
-            let bounds = backend.external_alloc_bounds(token, &memory, length, offset)?;
-            if bounds != status::OK {
-                result = bounds;
-                break;
-            }
-            // Video and system memory reject an offset that is not a multiple of
-            // 4 KiB. That used to run after the unmap below. Base and length
-            // already failed above. Refuse here so the old mapping stays.
-            if !offset.is_multiple_of(PAGE_SIZE_4K) {
-                result = status::INVALID_ARGUMENT;
-                break;
-            }
             // For multi-GPU calls, Phase 1 already prepared boundary splits and replacement small
             // tables for every target GPU. A repeated entry for the same GPU overwrites the exact
             // same `(base, length, offset, memory)` window and reuses the tables just installed by
