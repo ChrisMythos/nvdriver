@@ -8758,14 +8758,15 @@ where
                         mark_mirror_root_flags(j, true, false);
                         any_failed = true;
                     }
-                    _ => {
+                    res => {
                         // Keep the unconfirmed `CLASS_ROOT` mirror parked on `retained_owner` so a
                         // later retry (once GSP-RM recovers) or GPU removal can reclaim the client
-                        // and its DMA. Arm retry backoff immediately and exclude `gpu` from
-                        // deferred retries in this close so a superseded earlier success on `gpu`
-                        // never re-probes a hung GPU.
-                        remove_confirmed(&mut confirmed_gpus, &mut confirmed_len, gpu);
-                        note_gpu_retry_backoff(gpu, now_fn(), cooldown_ns);
+                        // and its DMA. Back off only the refused root on a definite RM refusal;
+                        // arm GPU-wide backoff and exclude `gpu` from deferred retries in this
+                        // close only on transport errors and timeouts.
+                        if note_async_retained_failure(gpu, client, res, now_fn(), cooldown_ns) {
+                            remove_confirmed(&mut confirmed_gpus, &mut confirmed_len, gpu);
+                        }
                         table()[j].owner = retained_owner;
                         mark_mirror_root_flags(j, true, false);
                         any_failed = true;
@@ -12534,6 +12535,9 @@ mod tests {
     #[test]
     fn v1_pointer_controls_never_forward_flat_on_wrong_class_or_size() {
         use nv_rs_core::rmapi::channel::NoEngine;
+
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
 
         let gpu = 1;
         let client = 2;
@@ -16808,6 +16812,65 @@ mod tests {
         );
         assert_eq!(budget2.nodes_left(), Some(0));
         assert!(budget2.is_exhausted());
+
+        clear_all_mirrors_for_test();
+    }
+
+    #[test]
+    fn close_definite_rm_refusal_backs_off_only_refused_root_and_frees_sibling() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+
+        let gpu = 0x7101u32;
+        let owner = 0x7102u64;
+        let retained = 0x7103u64;
+        let cl_a = 0xc1d0_7101u32;
+        let cl_b = 0xc1d0_7102u32;
+        let now_ns = 1_000_000_000u64;
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+
+        for cl in [cl_a, cl_b] {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client: cl,
+                object: cl,
+                class: CLASS_ROOT,
+                ..EMPTY
+            }));
+        }
+
+        let mut called = Vec::new();
+        let mut unconfirmed = Vec::new();
+        let (confirmed_gpus, confirmed_len) = close_raw_with(
+            &mut gpu_nice,
+            owner,
+            retained,
+            RETRY_COOLDOWN_NS,
+            || now_ns,
+            |g, cl, _defer_local_retire| {
+                called.push((g, cl));
+                if cl == cl_a {
+                    Ok(0x57) // definite non-timeout RM refusal
+                } else {
+                    Ok(0)
+                }
+            },
+            |cl| unconfirmed.push(cl),
+        );
+
+        assert_eq!(called, vec![(gpu, cl_a), (gpu, cl_b)]);
+        assert_eq!(unconfirmed, vec![cl_a]);
+        assert!(!gpu_in_retry_backoff(gpu, now_ns));
+        assert_eq!(&confirmed_gpus[..confirmed_len], &[gpu]);
+        assert!(has_client_root_on_gpu(gpu, cl_a));
+        assert!(!has_client_root_on_gpu(gpu, cl_b));
+        assert!(table()[..mirror_hi()].iter().any(|m| m.used
+            && m.class == CLASS_ROOT
+            && m.gpu == gpu
+            && m.client == cl_a
+            && m.owner == retained
+            && m.retry_after_ns == now_ns + RETRY_COOLDOWN_NS));
 
         clear_all_mirrors_for_test();
     }
