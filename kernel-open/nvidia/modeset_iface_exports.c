@@ -701,7 +701,8 @@ bool nv_rs_modeset_has_unquiesced_parked(u32 gpu_id)
 	mutex_lock(&nv_rs_retained_dma_lock);
 	list_for_each_entry(m, &nv_rs_retained_mem_list, link) {
 		if (m->gpu_id == gpu_id &&
-		    (m->unquiesced_dpy_mask | m->dsc_teardown_sink_mask |
+		    (m->unquiesced_dpy_mask | m->unconfirmed_scanout_mask |
+		     m->dsc_teardown_sink_mask |
 		     m->dsc_teardown_fec_mask | m->dsc_teardown_fec_ready_mask |
 		     m->dsc_pending_power_off_mask) != 0U) {
 			found = true;

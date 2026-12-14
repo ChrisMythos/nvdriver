@@ -91,6 +91,7 @@ struct rm_event {
 static struct rm_event log_ev[128];
 static u32 log_n;
 static u32 sleep_calls, last_sleep_ms;
+static bool readonly_probe = false;
 
 /* Configurable mock hardware / GSP-RM behavior. */
 static bool mock_caps_620_ok = true;
@@ -1828,6 +1829,7 @@ struct nv_rs_kms_device {
     u32 dsc_disconnected_mask;
     u32 dsc_pending_power_off_mask;
     u32 unquiesced_dpy_mask;
+    u32 unconfirmed_scanout_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 };
@@ -2451,6 +2453,7 @@ struct nv_rs_kms_retained_session {{
     u64 seq;
     u32 gpu_id;
     u32 h_client;
+    u32 unconfirmed_scanout_mask;
     u32 unquiesced_sink_mask;
     u32 unquiesced_fec_mask;
     u32 unquiesced_fec_ready_mask;
@@ -2504,6 +2507,7 @@ struct nv_rs_kms_device {{
     u32 dsc_disconnected_mask;
     u32 dsc_pending_power_off_mask;
     u32 unquiesced_dpy_mask;
+    u32 unconfirmed_scanout_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_retained_session *session_retention;
     struct nv_rs_modeset_retained_mem *exit_park;
@@ -2528,6 +2532,7 @@ static u32 ev_n;
 static bool mock_idle_ok = true;
 static u32 mock_free_nvdisp_st = 0U;
 static u32 mock_free_root_st = 0U;
+static bool readonly_probe = false;
 static bool mock_teardown_ok = true;
 static int mock_power_off_rc = 0;
 static u32 pwr_off_calls = 0U;
@@ -2890,6 +2895,7 @@ struct nv_rs_kms_device {{
     u32 dsc_disconnected_mask;
     u32 dsc_pending_power_off_mask;
     u32 unquiesced_dpy_mask;
+    u32 unconfirmed_scanout_mask;
     u64 dsc_teardown_gen;
     pthread_mutex_t conn_probe_lock;
 }};
@@ -3207,6 +3213,7 @@ static bool mock_teardown_return = true;
 
 struct nv_rs_kms_mem_entry {{ struct list_head link; int mem; }};
 static void kms_retire_retained_devices(u32 gpu_id, bool filter_gpu) {{ (void)gpu_id; (void)filter_gpu; }}
+static bool kms_release_stopped_retained_devices(u32 gpu_id) {{ (void)gpu_id; return true; }}
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_modeset_retained_mem {{ u32 unused; }};
 struct nv_rs_kms_retained_session {{
@@ -3216,6 +3223,7 @@ struct nv_rs_kms_retained_session {{
     u64 seq;
     u32 gpu_id;
     u32 h_client;
+    u32 unconfirmed_scanout_mask;
     u32 unquiesced_sink_mask;
     u32 unquiesced_fec_mask;
     u32 unquiesced_fec_ready_mask;
@@ -3263,6 +3271,7 @@ struct nv_rs_kms_device {{
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask, dsc_pending_power_off_mask, unquiesced_dpy_mask;
+    u32 unconfirmed_scanout_mask;
     u64 dsc_teardown_gen;
     mutex_t conn_probe_lock;
     struct nv_rs_kms_retained_session *session_retention;

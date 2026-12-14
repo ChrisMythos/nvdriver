@@ -177,9 +177,10 @@ struct nv_rs_modeset_retained_mem {
 	struct page **pages;
 	u32 page_count;
 	u64 sysmem_pin_token;
-	/* Pending display-quiesce / DSC-FEC / power-off cleanup masks carried
-	 * across modeset unload while root RM_FREE remained unconfirmed. */
+	/* Pending display-quiesce / unconfirmed-scanout / DSC-FEC / power-off
+	 * masks carried across modeset unload while root RM_FREE remained unconfirmed. */
 	u32 unquiesced_dpy_mask;
+	u32 unconfirmed_scanout_mask;
 	u32 dsc_teardown_sink_mask;
 	u32 dsc_teardown_fec_mask;
 	u32 dsc_teardown_fec_ready_mask;
