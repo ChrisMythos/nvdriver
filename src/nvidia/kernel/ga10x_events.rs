@@ -181,8 +181,11 @@ pub(crate) struct Events {
     on: AtomicBool,
     armed: AtomicBool,
     pending: AtomicU32,
-    /// Bit `head` (0..4) set in hard IRQ when `NV_PDISP_FE_RM_INTR_STAT_HEAD_TIMING(head)` VBLANK fires.
-    vblank_pending: AtomicU32,
+    /// Per-head pending hard-IRQ vblank capture sequence (`0` = no pending vblank for that head).
+    /// Published in `ack_disp()` immediately after advancing `vblank_capture_seq[head]` and
+    /// consumed atomically via `swap(0, AcqRel)` in `take_pending_modeset()` so pending state
+    /// and sequence are claimed together in a single atomic operation.
+    vblank_pending_seq: [AtomicU64; MAX_DISP_HEADS as usize],
     /// Monotonic per-head hardware vblank capture sequence incremented in the hard-IRQ
     /// top half (`ack_disp`) immediately after W1C-clearing `NV_PDISP_FE_EVT_STAT_HEAD_TIMING`.
     vblank_capture_seq: [AtomicU64; MAX_DISP_HEADS as usize],
@@ -329,20 +332,48 @@ impl Events {
         }
     }
 
-    /// Atomically steals pending modeset IRQ state for this GPU, snapshotting each
-    /// pending head's hard-IRQ vblank capture sequence so delayed delivery cannot
-    /// assign a post-submission sequence to a pre-submission vblank.
-    pub(crate) fn take_pending_modeset(&self) -> PendingModeset {
-        let vblank_heads = self.vblank_pending.swap(0, Ordering::AcqRel);
-        let mut vblank_seqs = [0u64; MAX_DISP_HEADS as usize];
-        if vblank_heads != 0 {
-            let mut head = 0usize;
-            while head < MAX_DISP_HEADS as usize {
-                if (vblank_heads & (1u32 << head)) != 0 {
-                    vblank_seqs[head] = self.vblank_capture_seq[head].load(Ordering::Acquire);
-                }
-                head += 1;
+    /// Records a hard-IRQ vblank capture on `head`, advancing the monotonic capture
+    /// sequence and publishing it atomically as the pending sequence for `head`.
+    /// Skips `0` on `u64` wrap so `0` unambiguously means "no pending vblank".
+    pub(crate) fn record_vblank_capture(&self, head: usize) -> u64 {
+        if head >= MAX_DISP_HEADS as usize {
+            return 0;
+        }
+        let mut cur = self.vblank_capture_seq[head].load(Ordering::Acquire);
+        let next = loop {
+            let cand = match cur.wrapping_add(1) {
+                0 => 1,
+                v => v,
+            };
+            match self.vblank_capture_seq[head].compare_exchange_weak(
+                cur,
+                cand,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break cand,
+                Err(actual) => cur = actual,
             }
+        };
+        self.vblank_pending_seq[head].store(next, Ordering::Release);
+        next
+    }
+
+    /// Atomically steals pending modeset IRQ state for this GPU, claiming each
+    /// pending head's bit and hard-IRQ vblank capture sequence together in one
+    /// atomic operation so a concurrent capture cannot overwrite the sequence
+    /// being dispatched or cause duplicate delivery.
+    pub(crate) fn take_pending_modeset(&self) -> PendingModeset {
+        let mut vblank_heads = 0u32;
+        let mut vblank_seqs = [0u64; MAX_DISP_HEADS as usize];
+        let mut head = 0usize;
+        while head < MAX_DISP_HEADS as usize {
+            let seq = self.vblank_pending_seq[head].swap(0, Ordering::AcqRel);
+            if seq != 0 {
+                vblank_heads |= 1u32 << head;
+                vblank_seqs[head] = seq;
+            }
+            head += 1;
         }
         PendingModeset {
             gpu_id: self.gpu.load(Ordering::Relaxed),
@@ -574,7 +605,19 @@ impl Events {
                 )
             });
         if retry.vblank_heads != 0 || retry.plug_mask != 0 || retry.unplug_mask != 0 {
-            self.vblank_pending.fetch_or(retry.vblank_heads, Ordering::AcqRel);
+            for head in 0..MAX_DISP_HEADS as usize {
+                if retry.vblank_heads & (1 << head) != 0 {
+                    let seq = retry.vblank_seqs[head];
+                    if seq != 0 {
+                        let _ = self.vblank_pending_seq[head].compare_exchange(
+                            0,
+                            seq,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                }
+            }
             self.queue_hotplug(retry.plug_mask, retry.unplug_mask);
             // The acknowledged IRQ may be the last one, so kick the RM event worker.
             unsafe { nv_rs_rmapi_engine_events_later() };
@@ -765,13 +808,10 @@ impl Ga10xTopBus for EventsTopBus<'_> {
             if clr != 0 {
                 wr(self.e.pci, PDISP_HEAD_TIMING_EVT_STAT_BASE + 4 * head, clr);
                 if vb_last != 0 {
-                    self.e.vblank_capture_seq[head as usize].fetch_add(1, Ordering::AcqRel);
+                    self.e.record_vblank_capture(head as usize);
                 }
                 handled_disp = true;
             }
-        }
-        if vblank_heads != 0 {
-            self.e.vblank_pending.fetch_or(vblank_heads, Ordering::AcqRel);
         }
         let mut masked_storm = false;
         if handled_disp {
@@ -888,6 +928,9 @@ pub(crate) fn setup(g: &mut Ga10xGpu) -> Result<(), i32> {
     e.msi_policy = GspSingleMsiPolicy::default();
     e.gpu.store(g.gpu_id, Ordering::Relaxed);
     e.pending.store(0, Ordering::Release);
+    for seq in e.vblank_pending_seq.iter() {
+        seq.store(0, Ordering::Release);
+    }
     for v in e.vec.iter_mut() {
         *v = u32::MAX;
     }
@@ -1088,7 +1131,9 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
     }
     if closed {
         // The IRQ thread can no longer restore undelivered modeset events.
-        e.vblank_pending.store(0, Ordering::Release);
+        for seq in e.vblank_pending_seq.iter() {
+            seq.store(0, Ordering::Release);
+        }
         e.hotplug_plug_pending.store(0, Ordering::Release);
         e.hotplug_unplug_pending.store(0, Ordering::Release);
         e.armed.store(false, Ordering::Release);
@@ -1259,7 +1304,7 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     on: AtomicBool::new(false),
     armed: AtomicBool::new(false),
     pending: AtomicU32::new(0),
-    vblank_pending: AtomicU32::new(0),
+    vblank_pending_seq: [const { AtomicU64::new(0) }; MAX_DISP_HEADS as usize],
     vblank_capture_seq: [const { AtomicU64::new(0) }; MAX_DISP_HEADS as usize],
     awaken_win_pending: AtomicU32::new(0),
     awaken_core_pending: AtomicU32::new(0),
@@ -1365,6 +1410,9 @@ pub(crate) fn setup_and_arm_gsp(
         e.on.store(false, Ordering::Release);
         e.armed.store(false, Ordering::Release);
         e.pending.store(0, Ordering::Release);
+        for seq in e.vblank_pending_seq.iter() {
+            seq.store(0, Ordering::Release);
+        }
         for seq in e.vblank_capture_seq.iter() {
             seq.store(0, Ordering::Release);
         }
@@ -2073,8 +2121,7 @@ mod tests {
         assert_eq!(e.vblank_capture_seq(MAX_DISP_HEADS), 0);
 
         // Simulate hard-IRQ capture on head 0 before threaded delivery.
-        e.vblank_capture_seq[0].fetch_add(1, Ordering::AcqRel);
-        e.vblank_pending.fetch_or(1u32 << 0, Ordering::AcqRel);
+        assert_eq!(e.record_vblank_capture(0), 1);
         // Post-submission reader observes capture seq 1 even before delivery.
         assert_eq!(e.vblank_capture_seq(0), 1);
 
@@ -2082,15 +2129,69 @@ mod tests {
         assert_eq!(pm.gpu_id, 0x1234);
         assert_eq!(pm.vblank_heads, 1u32 << 0);
         assert_eq!(pm.vblank_seqs, [1, 0, 0, 0]);
-        // Consuming pending state must not advance capture seq.
+        // Consuming pending state must not advance capture seq or leave head pending.
         assert_eq!(e.vblank_capture_seq(0), 1);
+        let empty = e.take_pending_modeset();
+        assert_eq!(empty.vblank_heads, 0);
+        assert_eq!(empty.vblank_seqs, [0, 0, 0, 0]);
 
-        // Coalesced two hard-IRQ captures on head 2 carry the latest capture seq (2).
-        e.vblank_capture_seq[2].fetch_add(1, Ordering::AcqRel);
-        e.vblank_capture_seq[2].fetch_add(1, Ordering::AcqRel);
-        e.vblank_pending.fetch_or(1u32 << 2, Ordering::AcqRel);
+        // Coalesced two hard-IRQ captures on head 2 carry the latest capture seq (2) once.
+        assert_eq!(e.record_vblank_capture(2), 1);
+        assert_eq!(e.record_vblank_capture(2), 2);
         let pm2 = e.take_pending_modeset();
         assert_eq!(pm2.vblank_heads, 1u32 << 2);
         assert_eq!(pm2.vblank_seqs, [0, 0, 2, 0]);
+        let pm2_after = e.take_pending_modeset();
+        assert_eq!(pm2_after.vblank_heads, 0);
+        assert_eq!(pm2_after.vblank_seqs, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn take_pending_modeset_isolates_capture_between_claim_and_dispatch() {
+        let cell = GSP_EVENT_EMPTY;
+        let e = unsafe { &*cell.get() };
+        e.gpu.store(0x5678, Ordering::Relaxed);
+
+        // Hard IRQ captures sequence N (= 1) on head 0.
+        assert_eq!(e.record_vblank_capture(0), 1);
+
+        // Consumer (e.g. RM retry worker) atomically claims head 0's pending state + seq N.
+        let claimed_n = e.take_pending_modeset();
+        assert_eq!(claimed_n.gpu_id, 0x5678);
+        assert_eq!(claimed_n.vblank_heads, 1u32 << 0);
+        assert_eq!(claimed_n.vblank_seqs, [1, 0, 0, 0]);
+
+        // Hard IRQ captures N+1 (= 2) after N was claimed, before N is dispatched.
+        assert_eq!(e.record_vblank_capture(0), 2);
+        // Submission sampler sees N+1 immediately while claimed_n stays pinned to N.
+        assert_eq!(e.vblank_capture_seq(0), 2);
+        assert_eq!(claimed_n.vblank_seqs, [1, 0, 0, 0]);
+
+        // Next claim receives N+1 exactly once, followed by an empty claim.
+        let claimed_n1 = e.take_pending_modeset();
+        assert_eq!(claimed_n1.vblank_heads, 1u32 << 0);
+        assert_eq!(claimed_n1.vblank_seqs, [2, 0, 0, 0]);
+        let after = e.take_pending_modeset();
+        assert_eq!(after.vblank_heads, 0);
+        assert_eq!(after.vblank_seqs, [0, 0, 0, 0]);
+
+        // Two captures before claim coalesce to one delivery of the latest seq (4), never twice.
+        assert_eq!(e.record_vblank_capture(0), 3);
+        assert_eq!(e.record_vblank_capture(0), 4);
+        assert_eq!(e.record_vblank_capture(3), 1);
+        let coalesced = e.take_pending_modeset();
+        assert_eq!(coalesced.vblank_heads, (1u32 << 0) | (1u32 << 3));
+        assert_eq!(coalesced.vblank_seqs, [4, 0, 0, 1]);
+        let coalesced_after = e.take_pending_modeset();
+        assert_eq!(coalesced_after.vblank_heads, 0);
+        assert_eq!(coalesced_after.vblank_seqs, [0, 0, 0, 0]);
+
+        // Wraparound skips 0 so pending sequence never aliases the "not pending" sentinel.
+        e.vblank_capture_seq[1].store(u64::MAX, Ordering::Release);
+        assert_eq!(e.record_vblank_capture(1), 1);
+        assert_eq!(e.vblank_capture_seq(1), 1);
+        let wrapped = e.take_pending_modeset();
+        assert_eq!(wrapped.vblank_heads, 1u32 << 1);
+        assert_eq!(wrapped.vblank_seqs, [0, 1, 0, 0]);
     }
 }
