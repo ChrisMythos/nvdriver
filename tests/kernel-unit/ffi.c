@@ -350,6 +350,7 @@ void nv_rs_uvm_fault_poll_start(void) {}
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_dev_put, void *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_tgid, void)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_current_start_time, void)
+UNEXPECTED_KERNEL_CALL(u64, nv_rs_pid_start_time, u32)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_current_uid, void)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_current_nice, void)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_current_has_desktop_cap, void)
