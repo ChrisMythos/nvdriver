@@ -4,14 +4,14 @@ Status: **observed on physical silicon, 2026-12-14.** This is field evidence mea
 
 - **Same-Ambient Paired Compute, VMM, Vulkan & Media (`Run 098`, `3×` Median per Arm):** Single-GPU bare-metal Debian 13 server (`Linux 6.12.121+deb13-amd64`) running an NVIDIA GeForce RTX 2070 (`TU106`, `10de:1f02`, 36 SMs `sm_75`, 8 GiB GDDR6 / **`7,923 MiB`** usable VRAM [`+24 MiB` vs. `v4`], 256 MiB BAR1, PCIe Gen3 x8) with `580.178.04` GSP-RM (`gsp_tu10x.bin`, `1,452 ms` boot) and active `COPY2` (`0xc5b5`, `chid=1`) async CE VRAM scrubber (`< 1 s` boot prescrub). Comparing **`nvidia_rs` Wave 19 R13.2 + `580.178.04` userspace** against the same card on host-installed **Stock `550.163.01`**:
   - **Paired 90-Metric Scorecard:** **`60 / 90 >= 100%`** (`66.7%`; per-sample hits `[54, 69, 58]`, `55` strictly faster, `5` exact ties, `30` slower), **`71 / 90 >= 98%`** (`78.9%`), **median ratio `102.90%`**, **geometric mean `105.09%`** across all 90 metrics.
-  - **Excluding the 5 GSP-580 Eager-Sysmem Managed Architectural Losses** (`cuda_api/managed_alloc_256m`, `managed_full/256m_alloc_ms`, `cuda_api/managed_gpu_retouch`, `managed_full/256m_rw_gbs`, `cuda_api/managed_free_256m`): **`60 / 85 >= 100%`** (`70.6%`), **geometric mean `142.71%`** (excluding all 10 managed metrics: **`57 / 80 >= 100%`**, **geometric mean `143.87%`**).
+  - **Excluding the 5 Observed `256 MiB` Managed-Memory Losses vs. Stock `550.163.01`** (`cuda_api/managed_alloc_256m`, `managed_full/256m_alloc_ms`, `cuda_api/managed_gpu_retouch`, `managed_full/256m_rw_gbs`, `cuda_api/managed_free_256m` — Stock `580` was not measured on this card, so this comparison records the observed delta against Stock `550.163.01` without isolating GSP-580 as the cause): **`60 / 85 >= 100%`** (`70.6%`), **geometric mean `142.71%`** (excluding all 10 managed metrics: **`57 / 80 >= 100%`**, **geometric mean `143.87%`**).
   - **Clean Subsystem Sweeps vs. Paired Stock `550.163.01`:** **`10/10`** Vulkan + Media (`vk_compute 5.11×`, `vulkaninfo 5.04×`, `vk_full 4.48×`, `vk_3d_render 4.42×`, NVENC H.264/HEVC `158.7%/162.1%`, NVDEC H.264/HEVC `192.6%/218.6%`, cold-cache 4K HDR10 `150f/600f 108.3%/109.9%`), **`3/3`** SM 7.5 raw compute (`fp32_fma 136.3%`, `gemm_fp32_2048 134.2%`, `gemm_wmma_fp16 101.0%`), **`7/7`** CUDA PCIe bandwidth, and **`6/6`** PyTorch `2.6.0+cu124` GEMM + training (`matmul_fp32/tf32/fp16/bf16`, `transformer_train`, `convnet_train`).
-  - **4-Profile `ioctl_time.so` Summary:** **`1.237×` faster** across the 3 non-eager-managed profiles (`973.812` vs. `1,204.919 ms`, `-231.107 ms`; `vk_full 1.901×`, `bench_quick 1.134×`, `ctx_churn3 1.133×`), while `api_bench` totaled `3,630.151` vs. `2,785.790 ms` (`+844.361 ms`) purely from GSP-580 eager `256 MiB` managed sysmem (`nvidia-uvm mmap0 +762.3 ms`, `0x1c +129.1 ms`) even as RM `nvidiactl 0x2b` (`-111.4 ms`) and `nvidia0 0x27` (`-111.2 ms`) were both substantially faster than Stock.
+  - **4-Profile `ioctl_time.so` Summary:** **`1.237×` faster** across the 3 non-`api_bench` profiles (`973.812` vs. `1,204.919 ms`, `-231.107 ms`; `vk_full 1.901×`, `bench_quick 1.134×`, `ctx_churn3 1.133×`), while `api_bench` totaled `3,630.151` vs. `2,785.790 ms` (`+844.361 ms`), driven by the `256 MiB` managed-memory path (`nvidia-uvm mmap0 +762.3 ms`, `nvidia-uvm 0x1c +129.1 ms`) even as RM `nvidiactl 0x2b` (`-111.4 ms`) and `nvidia0 0x27` (`-111.2 ms`) were both substantially faster than Stock `550.163.01`.
 - **Standalone Turing Display (`C57D`/`C57E`), 3D Graphics & Live Production Restore:** Both pre-Stock and post-Stock display runs passed **`TU106_DISPLAY_PHASE1_100PCT_PASS`** on `card0-DP-4` (`2560x1440@100Hz`, modeset `20.31 ms`, `64×64` & `256×256` atomic HW cursor 9-pos sweep + legacy `CURSOR2` + disable, VRR `0 -> 1 -> 0`, 3×3 `CTM` + 1024-entry `GAMMA`/`DEGAMMA` LUT + restore, 5-port reprobe, clean disable `20.81 ms`) with **`0` `-EBUSY` / `0` head-disable retries** (eliminating `v4`'s 6 ratelimited `-16` retries) and **`nvidia_rs_drm refcnt=0`** on close. Vulkan `1.4.312` (`4096/4096` + `8,192/57,344 px`), OpenGL `4.6.0` / EGL `1.5` GBM PRIME, `vram_leak` (`1 GiB` + `7.67 GiB` `SIGKILL` + `8.19 GB` sweep, `0` non-zero), warm Ollama `qwen3:8b` (`60.97 tok/s`, **`+16.2%`** vs. Stock `550` `52.45 tok/s`), warm 4K HDR10 transcoding (`150f 0.65 s / 7.51× RT`, `600f 324 fps / 10.8× RT`), and `6/6` restored GPU containers (`restarts=0`) all passed with **`0` Xid / `0` BUG/Oops/WARNING/PAT** across `1,351` lines of `kernel.log` (`tainted=12289`, oops bit `0`).
 - **Open / Caveats (Explicitly Documented Below):**
   1. **Cross-branch baseline & boost clock:** Stock reference ran host-installed **`550.163.01`** (Debian package, reporting `1410 MHz` GPC in `nvidia-smi`), whereas `nvidia_rs` ran **`580.178.04`** GSP-RM + userspace (boosting to `1890–1905 MHz` GPC — explaining the `+34%..+36%` raw FP32 burst gains).
   2. **Shared server background load:** Non-GPU host services remained active during both arms (`1m load 6.01–6.91` on R13.2 vs. `5.34–8.26` on Stock; all 6 GPU containers were stopped for the paired benchmark and restored afterward).
-  3. **All `30 / 90` metrics `< 100%` Paired Stock itemized explicitly:** `5` GSP-580 eager-sysmem managed architectural losses (`0.04%–5.87%`; `managed_alloc_1g` returns expected `rc=999` on `gsp_abi=580`), `1` BAR1/64M scrub path (`cuda_api/memalloc_64m` `7.44%`), `13` moderate `78.43%–97.31%` deltas, and `11` near-parity `98.02%–99.93%` metrics.
+  3. **All `30 / 90` metrics `< 100%` Paired Stock itemized explicitly:** `5` observed `256 MiB` managed-memory losses against Stock `550.163.01` (`0.04%–5.87%`; `managed_alloc_1g` returns `rc=999` on this tested build), `1` BAR1/64M scrub path (`cuda_api/memalloc_64m` `7.44%`), `13` moderate `78.43%–97.31%` deltas, and `11` near-parity `98.02%–99.93%` metrics.
 
 ### Reproducibility & PR Stack Scope
 
@@ -19,6 +19,171 @@ The tested build combines Wave 19 R13.2 (`feat/wave13-r13-perf` @ `bdc95f85`, it
 1. `kernel-open/nvidia-modeset/nvidia_rs_modeset.c`: Turing `C57D` usage bounds (`WINDOW_FORMAT_USAGE_BOUNDS 0x0e`, `WINDOW_USAGE_BOUNDS 0x10110000|(w+22)`, `HEAD_USAGE_BOUNDS 0x1014`) and `nvdisp_cursor_ctrl_disabled` (`0xcf` for `>= 0xc57d`), keeping `HBLANK_DELAY` gated to `>= 0xc67d` (upstreamed in [#1421](https://github.com/nvdriver/nvdriver/pull/1421)).
 2. `src/nvidia/kernel/rmapi_node.rs`: `modeset_vram_alloc` BAR1 `scrub_reap` + `scrub_pending_overlap` / `scrub_wait` retry for 256 MiB BAR1 cards.
 3. `kernel-open/compat_probes.mk` + `kernel-open/nvidia-drm/nvidia_rs_drm.c`: `NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST` probe guarding Linux `6.12` non-const `drm_connector_helper_funcs::mode_valid`.
+
+<details>
+<summary>Exact 4-file TU106 / Linux 6.12 overlay patch applied on top of <code>bdc95f85</code> (157 lines)</summary>
+
+```diff
+--- kernel-open/nvidia-modeset/nvidia_rs_modeset.c.orig	2026-12-14 12:05:30.000000000 +0100
++++ kernel-open/nvidia-modeset/nvidia_rs_modeset.c	2026-12-14 12:33:18.020884186 +0100
+@@ -5024,8 +5024,8 @@
+ 
+ static u32 nvdisp_cursor_ctrl_disabled(const struct nv_rs_kms_device *dev)
+ {
+-	/* C67D/C77D+ still validate FORMAT with ENABLE clear. */
+-	return dev->caps.core_channel_class >= 0xc67dU ? 0xcfU : 0U;
++	/* C57D/C67D/C77D+ still validate FORMAT with ENABLE clear (clc57d.h:831-833). */
++	return dev->caps.core_channel_class >= 0xc57dU ? 0xcfU : 0U;
+ }
+ 
+ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
+@@ -6562,6 +6562,7 @@
+ 	u32 pclk_lo;
+ 	u32 pclk_hi;
+ 	u32 ctrl_or;
++	bool is_c57d_plus;
+ 	bool is_c67d_plus;
+ 	bool want_2h1or;
+ 	bool want_vrr;
+@@ -6585,20 +6586,22 @@
+ 
+ 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+ 			NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, win & 0xfU);
+-	/* The primary plane advertises packed RGB at 2, 4 and 8 bytes per pixel. */
++	/* The primary plane advertises packed RGB at 2, 4 and 8 bytes per pixel
++	 * (clc57d.h:346-420 defines bits 0..16 only; C57D+ shares 0x0eU). */
+ 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+ 			NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF +
+-			win * 0x80U, cfg->is_c67d_plus ? 0x0eU : 0x0003ffffU);
++			win * 0x80U, cfg->is_c57d_plus ? 0x0eU : 0x0003ffffU);
+ 	if (dev->caps.core_channel_class >= 0xc57dU) {
+ 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+ 				NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_MAX_SCALE_OFF +
+ 				win * 0x80U, NVDISP_SCALE_FACTOR_1X_XY);
+ 	}
+-	/* C67D/C77D+ unscaled viewport: allow ILUT/TMO LUT and two input taps.
+-	 * At unity scale nvGetMaxPixelsFetchedPerLine is head_w + 14 + 8. */
++	/* C57D/C67D/C77D+ unscaled viewport: allow ILUT/TMO LUT and two input taps
++	 * (clc57d.h:453-466, nvkms-evo3.c:1379,2659). At unity scale
++	 * nvGetMaxPixelsFetchedPerLine is head_w + 14 + 8. */
+ 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+ 			NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF +
+-			win * 0x80U, cfg->is_c67d_plus ? 0x10110000U | ((cfg->head_w + 22U) & 0x7fffU)
++			win * 0x80U, cfg->is_c57d_plus ? 0x10110000U | ((cfg->head_w + 22U) & 0x7fffU)
+ 						       : 0x00120000U);
+ 	if (dev->caps.core_channel_class >= 0xc57dU) {
+ 		/* NVC57D_HEAD_SET_PROCAMP: RGB | CHROMA_LPF_DISABLE | DYNAMIC_RANGE_VESA (0). */
+@@ -6642,9 +6645,10 @@
+ 	}
+ 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+ 			hbase + NVDISP_HEAD_SET_MAX_OUT_SCALE, NVDISP_SCALE_FACTOR_1X_XY);
+-	/* C67D/C77D+: cursor up to 256x256, OLUT allowed, two output scaler taps. */
++	/* C57D/C67D/C77D+: cursor up to 256x256, OLUT allowed, two output scaler taps
++	 * (clc57d.h:716-731). */
+ 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+-			hbase + NVDISP_HEAD_SET_USAGE_BOUNDS, cfg->is_c67d_plus ? 0x1014U : 0x4U);
++			hbase + NVDISP_HEAD_SET_USAGE_BOUNDS, cfg->is_c57d_plus ? 0x1014U : 0x4U);
+ 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+ 			hbase + NVDISP_HEAD_SET_RASTER_SIZE,
+ 			((m->vtotal & 0x7fffU) << 16) | (cfg->head_htotal & 0x7fffU));
+@@ -6906,6 +6910,7 @@
+ 	/* 1. Full Core modeset (ONLY on off->on, mode change, connector change, or bpc change). */
+ 	if (needs_modeset && commit->mode.hdisplay > 0 && commit->mode.vdisplay > 0) {
+ 		const struct nv_rs_kms_mode_timings *m = &commit->mode;
++		bool is_c57d_plus = dev->caps.core_channel_class >= 0xc57dU;
+ 		bool is_c67d_plus = dev->caps.core_channel_class >= 0xc67dU;
+ 		bool is_10bpc = kms_head_commit_wants_10bpc(commit);
+ 		bool want_2h1or = kms_mode_needs_2heads1or(&dev->caps, m);
+@@ -7177,6 +7182,7 @@
+ 		cfg.pclk_lo = pclk_lo;
+ 		cfg.pclk_hi = pclk_hi;
+ 		cfg.ctrl_or = ctrl_or;
++		cfg.is_c57d_plus = is_c57d_plus;
+ 		cfg.is_c67d_plus = is_c67d_plus;
+ 		cfg.want_2h1or = want_2h1or;
+ 		cfg.want_vrr = want_vrr;
+--- src/nvidia/kernel/rmapi_node.rs.orig	2026-12-14 12:05:30.000000000 +0100
++++ src/nvidia/kernel/rmapi_node.rs	2026-12-14 12:33:18.024884172 +0100
+@@ -4061,7 +4061,39 @@
+         wr64(block, 64, size);
+         wr64(block, 72, eff_align);
+ 
+-        let granted = match node.classes.memory.video_alloc(gpu_id, block, &region) {
++        #[cfg(not(nv_rs_edu_guest))]
++        let granted_res = {
++            let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
++            let mut progress = nv_rs_core::rmapi::channel::Engine::scrub_progress(engine, gpu_id);
++            node.classes.memory.scrub_reap(gpu_id, progress);
++            let mut res = node.classes.memory.video_alloc(gpu_id, block, &region);
++            if res == Err(nv_rs_core::rmapi::status::NO_MEMORY)
++                && progress.state == nv_rs_core::rmapi::channel::ScrubberState::Valid
++            {
++                let span = region.last.saturating_sub(region.base).saturating_add(1);
++                if let Some(wait_seq) =
++                    node.classes
++                        .memory
++                        .scrub_pending_overlap(gpu_id, region.base, span, progress.done)
++                {
++                    let _ = nv_rs_core::rmapi::channel::Engine::scrub_wait(
++                        engine, gpu_id, wait_seq,
++                    );
++                    progress = nv_rs_core::rmapi::channel::Engine::scrub_progress(engine, gpu_id);
++                    node.classes.memory.scrub_reap(gpu_id, progress);
++                    wr32(block, 0, MODESET_VRAM_CLIENT);
++                    wr32(block, 8, nv_rs_core::rmapi::memory::FLAG_ALIGNMENT_FORCE);
++                    wr32(block, 24, (2u32 << 27) | (2u32 << 23));
++                    wr64(block, 64, size);
++                    wr64(block, 72, eff_align);
++                    res = node.classes.memory.video_alloc(gpu_id, block, &region);
++                }
++            }
++            res
++        };
++        #[cfg(nv_rs_edu_guest)]
++        let granted_res = node.classes.memory.video_alloc(gpu_id, block, &region);
++        let granted = match granted_res {
+             Ok(v) => v,
+             Err(st) if st == nv_rs_core::rmapi::status::INVALID_ARGUMENT => return EINVAL,
+             Err(_) => return -12, // -ENOMEM
+--- kernel-open/compat_probes.mk.orig	2026-12-14 12:05:30.000000000 +0100
++++ kernel-open/compat_probes.mk	2026-12-14 12:35:33.940352806 +0100
+@@ -196,3 +196,8 @@
+ ifeq ($(shell grep -qsw 'system_dfl_wq' $(NV_RS_WORKQUEUE_H) && echo y),y)
+ ccflags-y += -DNV_RS_HAVE_SYSTEM_DFL_WQ
+ endif
++
++NV_RS_DRM_MODESET_HELPER_H := $(srctree)/include/drm/drm_modeset_helper_vtables.h
++ifeq ($(shell grep -A1 'mode_valid.*struct drm_connector \*connector' $(NV_RS_DRM_MODESET_HELPER_H) 2>/dev/null | grep -q 'const struct drm_display_mode' && echo y),y)
++ccflags-y += -DNV_RS_HAVE_DRM_CONN_MODE_VALID_CONST
++endif
+--- kernel-open/nvidia-drm/nvidia_rs_drm.c.orig	2026-12-14 12:05:30.000000000 +0100
++++ kernel-open/nvidia-drm/nvidia_rs_drm.c	2026-12-14 12:35:33.940352806 +0100
+@@ -4184,9 +4184,21 @@
+ 	return connector_status_connected;
+ }
+ 
++#if defined(NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST)
++typedef const struct drm_display_mode nv_rs_drm_mode_valid_t;
++#elif !defined(NV_RS_KBUILD_PROBED)
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
++typedef const struct drm_display_mode nv_rs_drm_mode_valid_t;
++#else
++typedef struct drm_display_mode nv_rs_drm_mode_valid_t;
++#endif
++#else
++typedef struct drm_display_mode nv_rs_drm_mode_valid_t;
++#endif
++
+ static enum drm_mode_status nv_rs_conn_mode_valid(
+ 	struct drm_connector *connector,
+-	const struct drm_display_mode *mode)
++	nv_rs_drm_mode_valid_t *mode)
+ {
+ 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
+ 	int rc;
+```
+
+</details>
 
 Because this PR is docs-only, bare `origin/master` alone will not reproduce Run `098` directly; reproducing on `master` requires landing the listed open prerequisite, Turing display (`#1421`), CE scrubber (`#932`), Wave 19 R13.2, and Linux 6.12 compat PRs and running with `580.178.04` GSP-RM (`gsp_tu10x.bin`) and userspace.
 
@@ -73,7 +238,7 @@ Clock & memory observations `[O]`: Stock `550.163.01` reported `1410 MHz` GPC / 
 - **Overall Paired Scorecard (`3×` Median R13.2 vs. `3×` Median Paired Stock `550.163.01`):**
   - **`60 / 90 >= 100%`** (`66.7%`; per-sample R13.2 hits vs. Paired Stock median: **`[54, 69, 58]`**; `55` strictly faster, `5` exact ties, `30` slower); **`71 / 90 >= 98%`** (`78.9%`).
   - **Median ratio:** **`102.90%`** | **Geometric mean (all 90):** **`105.09%`**.
-  - **Excluding the 5 GSP-580 eager-sysmem managed architectural losses** (`managed_alloc_256m`, `256m_alloc_ms`, `managed_gpu_retouch`, `256m_rw_gbs`, `managed_free_256m`): **`60 / 85 >= 100%`** (`70.6%`), **geometric mean `142.71%`** (excluding all 10 managed metrics: **`57 / 80 >= 100%`**, **geometric mean `143.87%`**).
+  - **Excluding the 5 observed `256 MiB` managed-memory losses vs. Stock `550.163.01`** (`managed_alloc_256m`, `256m_alloc_ms`, `managed_gpu_retouch`, `256m_rw_gbs`, `managed_free_256m`): **`60 / 85 >= 100%`** (`70.6%`), **geometric mean `142.71%`** (excluding all 10 managed metrics: **`57 / 80 >= 100%`**, **geometric mean `143.87%`**).
 - **Subsystem Clean Sweeps vs. Paired Stock `550.163.01`:**
   - **Vulkan + Media (`10 / 10`):** `vk_compute` **`5.11×`** (`241` vs. `1,232 ms`), `vulkaninfo` **`5.04×`** (`233` vs. `1,174 ms`), `vk_full` **`4.48×`** (`261` vs. `1,169 ms`), `vk_3d_render` **`4.42×`** (`272` vs. `1,201 ms`), NVENC H.264 **`158.66%`** (`163.67` vs. `103.16 fps`), NVENC HEVC **`162.11%`** (`159.40` vs. `98.33 fps`), NVDEC H.264 **`192.56%`** (`220.91` vs. `114.72 fps`), NVDEC HEVC **`218.61%`** (`267.14` vs. `122.20 fps`), cold-cache 4K HDR10 `150f` **`108.27%`** (`12.24` vs. `13.26 s`), `600f` **`109.94%`** (`13.45` vs. `14.78 s`).
   - **SM 7.5 Raw Compute (`3 / 3`):** `fp32_fma` **`136.30%`** (`8,608.1` vs. `6,315.7 GFLOP/s`), `gemm_fp32_2048` **`134.18%`** (`1.06` vs. `0.79 TFLOP/s`), `gemm_wmma_fp16_4096` **`100.99%`** (`4.08` vs. `4.04 TFLOP/s`).
@@ -180,16 +345,16 @@ Every cell lists the `3×` median followed by `[S1, S2, S3]`. `media/hdr10_*_wal
 
 ## Complete 4-Profile Kernel Ioctl Comparison (`ioctl_time.so`) `[O]`
 
-Across the three non-eager-managed workloads (`vk_full`, `ctx_churn3`, `bench_quick`), Wave 19 R13.2 cut aggregate kernel ioctl time by **`-231.107 ms`** (`80.82%` of Stock / **`1.237×` faster**). In `api_bench`, non-managed RM ioctls were markedly faster (`nvidiactl 0x2b -111.373 ms`, `nvidia0 0x27 -111.190 ms`, `nvidia-uvm 0x22 -31.030 ms`, `nvidia-uvm 0x25 -18.104 ms`), while the total was `+844.361 ms` higher solely because GSP-580 eager `256 MiB` managed allocation performs synchronous `nvidia-uvm mmap0` (`+762.306 ms`) and `nvidia-uvm 0x1c` (`+129.074 ms`) upfront versus Stock `550`'s lazy demand paging:
+Across the three non-`api_bench` workloads (`vk_full`, `ctx_churn3`, `bench_quick`), Wave 19 R13.2 cut aggregate kernel ioctl time by **`-231.107 ms`** (`80.82%` of Stock / **`1.237×` faster**). In `api_bench`, non-managed RM ioctls were markedly faster (`nvidiactl 0x2b -111.373 ms`, `nvidia0 0x27 -111.190 ms`, `nvidia-uvm 0x22 -31.030 ms`, `nvidia-uvm 0x25 -18.104 ms`), while the total was `+844.361 ms` higher against Stock `550.163.01` due to the tested build's `256 MiB` managed-memory path (`nvidia-uvm mmap0 +762.306 ms` and `nvidia-uvm 0x1c +129.074 ms`; Stock `580` was not measured on this card, so this comparison does not isolate GSP-580 as the cause):
 
 | Profile | Paired Stock `550.163.01` `[S1, S2, S3]` | `nvidia_rs` R13.2 `[S1, S2, S3]` | Delta | `%` Stock Time / Speedup | Top Per-Ioctl Drivers (Median Sample) |
 |---|---:|---:|---:|---:|---|
 | **`vk_full`** | `249.689 ms` (`1,425`) [249.689, 247.079, 250.036] | **`131.322 ms`** (`1,349`) [130.383, 131.322, 132.927] | **`-118.367 ms`** (`-47.41%`) | **`52.59%` / `1.901×`** | `nvidia-modeset 0` `-135.064 ms`, `nvidiactl 0x4a` `-10.308 ms`, `0x4e` `-1.829 ms`, `0x57` `-1.801 ms` (offset by `0x2b` `+20.978 ms`, `0x29` `+8.111 ms`) |
 | **`ctx_churn3`** | `345.880 ms` (`1,817`) [381.696, 296.146, 345.880] | **`305.267 ms`** (`1,766`) [320.861, 305.267, 294.629] | **`-40.613 ms`** (`-11.74%`) | **`88.26%` / `1.133×`** | `nvidiactl 0x2b` `-49.025 ms`, `uvm 0x25` `-17.041 ms`, `uvm 0x22` `-9.159 ms`, `nvidia0 0xd7` `-6.134 ms` (offset by `uvm 0x1c` `+26.449 ms`, `0x29` `+14.746 ms`) |
 | **`bench_quick`** | `609.350 ms` (`1,335`) [519.715, 697.610, 609.350] | **`537.223 ms`** (`1,334`) [571.007, 537.223, 520.573] | **`-72.127 ms`** (`-11.84%`) | **`88.16%` / `1.134×`** | `nvidia0 0x27` `-90.089 ms`, `uvm 0x25` `-14.792 ms`, `uvm 0x22` `-4.092 ms` (offset by `0x2b` `+15.164 ms`, `0x2a` `+12.863 ms`, `uvm 0x21` `+8.249 ms`) |
-| **Subtotal (3 non-eager)** | **`1,204.919 ms`** (`4,577` calls) | **`973.812 ms`** (`4,449` calls) | **`-231.107 ms`** (`-19.18%`) | **`80.82%` / `1.237×`** | Faster on all 3 non-eager-managed workloads |
-| **`api_bench`** | `2,785.790 ms` (`11,134`) [2,742.965, 2,785.790, 3,034.360] | `3,630.151 ms` (`10,817`) [3,600.477, 3,661.392, 3,630.151] | `+844.361 ms` (`+30.31%`) | `130.31%` / `0.767×` | Faster: `0x2b` `-111.373 ms`, `nvidia0 0x27` `-111.190 ms`, `uvm 0x22` `-31.030 ms`, `uvm 0x25` `-18.104 ms`; Eager managed: `uvm mmap0` `+762.306 ms`, `uvm 0x1c` `+129.074 ms` |
-| **Grand Total (all 4)** | **`3,990.709 ms`** (`15,711` calls) | **`4,603.963 ms`** (`15,266` calls) | `+613.254 ms` (`+15.37%`) | `115.37%` / `0.867×` | Dominated by GSP-580 eager `256 MiB` managed sysmem in `api_bench` |
+| **Subtotal (3 profiles)** | **`1,204.919 ms`** (`4,577` calls) | **`973.812 ms`** (`4,449` calls) | **`-231.107 ms`** (`-19.18%`) | **`80.82%` / `1.237×`** | Faster on all 3 non-`api_bench` workloads |
+| **`api_bench`** | `2,785.790 ms` (`11,134`) [2,742.965, 2,785.790, 3,034.360] | `3,630.151 ms` (`10,817`) [3,600.477, 3,661.392, 3,630.151] | `+844.361 ms` (`+30.31%`) | `130.31%` / `0.767×` | Faster: `0x2b` `-111.373 ms`, `nvidia0 0x27` `-111.190 ms`, `uvm 0x22` `-31.030 ms`, `uvm 0x25` `-18.104 ms`; Managed `256 MiB` path: `uvm mmap0` `+762.306 ms`, `uvm 0x1c` `+129.074 ms` |
+| **Grand Total (all 4)** | **`3,990.709 ms`** (`15,711` calls) | **`4,603.963 ms`** (`15,266` calls) | `+613.254 ms` (`+15.37%`) | `115.37%` / `0.867×` | Dominated by `api_bench` `256 MiB` managed `uvm mmap0` (`+762.3 ms`) + `uvm 0x1c` (`+129.1 ms`) vs. Stock `550` |
 
 ---
 
@@ -221,15 +386,15 @@ Upgrading the same physical RTX 2070 from the earlier stacked `v4` build (`fc485
 
 ## All 30 Metrics `< 100%` Paired Stock (`Run 098`) `[O]` + `[A]`
 
-Every metric where R13.2's `3×` median trailed Paired Stock `550.163.01` is itemized below in ascending order of ratio (`5` GSP-580 eager-sysmem architectural diffs, `1` BAR1/64M scrub path, `13` moderate `78.43%–97.31%` deltas, and `11` near-parity `98.02%–99.93%` metrics):
+Every metric where R13.2's `3×` median trailed Paired Stock `550.163.01` is itemized below in ascending order of ratio (`5` observed `256 MiB` managed-memory losses against Stock `550.163.01`, `1` BAR1/64M scrub path, `13` moderate `78.43%–97.31%` deltas, and `11` near-parity `98.02%–99.93%` metrics; Stock `580` was not measured on this card, so the managed-memory rows record observed behavior on this build vs. Stock `550` without isolating GSP-580 as the cause):
 
 | # | Metric | R13.2 Median `[S1, S2, S3]` | Paired Stock Median `[S1, S2, S3]` | vs. Stock | Category / Analysis |
 |---:|---|---:|---:|---:|---|
-| 1 | `cuda_api/managed_alloc_256m` | `142,929.4` [182,240.1, 142,929.4, 142,098.6] `us` | `56.2` [56.2, 56.0, 62.4] `us` | `0.04%` | **GSP-580 eager-sysmem architectural diff `[A]`:** Eagerly allocates and pins `256 MiB` sysmem at `cuMemAllocManaged` time vs. Stock `550` lazy virtual reservation. |
-| 2 | `managed_full/256m_alloc_ms` | `144.18` [142.24, 144.18, 145.04] `ms` | `0.08` [0.06, 0.08, 0.08] `ms` | `0.06%` | **GSP-580 eager-sysmem architectural diff `[A]`:** Same eager `256 MiB` allocation path (`1.583×` faster than `v4`'s `228.20 ms`). |
-| 3 | `cuda_api/managed_gpu_retouch` | `6.77` [6.77, 6.77, 6.65] `GB/s` | `415.92` [417.53, 415.92, 415.50] `GB/s` | `1.63%` | **GSP-580 eager-sysmem architectural diff `[A]`:** GPU reads sysmem over PCIe Gen3 x8 (`6.77 GB/s`) instead of migrating pages to GDDR6 VRAM (`415.92 GB/s` on Stock `550`). |
-| 4 | `managed_full/256m_rw_gbs` | `11.83` [11.83, 11.83, 11.46] `GB/s` | `379.68` [379.68, 381.03, 377.98] `GB/s` | `3.12%` | **GSP-580 eager-sysmem architectural diff `[A]`:** Same PCIe Gen3 x8 sysmem R+W ceiling (`11.83 GB/s`) vs. Stock `550` VRAM-migrated GDDR6 (`379.68 GB/s`). |
-| 5 | `cuda_api/managed_free_256m` | `89,255.5` [99,495.2, 89,255.5, 85,747.1] `us` | `5,242.1` [5,242.1, 5,113.9, 5,827.9] `us` | `5.87%` | **GSP-580 eager-sysmem architectural diff `[A]`:** Eager teardown/unmap of `256 MiB` pinned sysmem vs. Stock `550` lazy faulted teardown. |
+| 1 | `cuda_api/managed_alloc_256m` | `142,929.4` [182,240.1, 142,929.4, 142,098.6] `us` | `56.2` [56.2, 56.0, 62.4] `us` | `0.04%` | **Observed `256 MiB` managed loss vs. Stock `550` `[O]`:** This build allocates and pins `256 MiB` sysmem upfront at `cuMemAllocManaged` time vs. Stock `550`'s lazy virtual reservation. |
+| 2 | `managed_full/256m_alloc_ms` | `144.18` [142.24, 144.18, 145.04] `ms` | `0.08` [0.06, 0.08, 0.08] `ms` | `0.06%` | **Observed `256 MiB` managed loss vs. Stock `550` `[O]`:** Same upfront `256 MiB` allocation path (`1.583×` faster than `v4`'s `228.20 ms`). |
+| 3 | `cuda_api/managed_gpu_retouch` | `6.77` [6.77, 6.77, 6.65] `GB/s` | `415.92` [417.53, 415.92, 415.50] `GB/s` | `1.63%` | **Observed `256 MiB` managed loss vs. Stock `550` `[O]`:** GPU reads sysmem at PCIe Gen3 x8 rate (`6.77 GB/s`) in this tested build instead of migrating pages to GDDR6 VRAM (`415.92 GB/s` on Stock `550`). |
+| 4 | `managed_full/256m_rw_gbs` | `11.83` [11.83, 11.83, 11.46] `GB/s` | `379.68` [379.68, 381.03, 377.98] `GB/s` | `3.12%` | **Observed `256 MiB` managed loss vs. Stock `550` `[O]`:** Same PCIe Gen3 x8 sysmem R+W ceiling (`11.83 GB/s`) vs. Stock `550` VRAM-migrated GDDR6 (`379.68 GB/s`). |
+| 5 | `cuda_api/managed_free_256m` | `89,255.5` [99,495.2, 89,255.5, 85,747.1] `us` | `5,242.1` [5,242.1, 5,113.9, 5,827.9] `us` | `5.87%` | **Observed `256 MiB` managed loss vs. Stock `550` `[O]`:** Synchronous teardown/unmap of `256 MiB` pinned sysmem vs. Stock `550` lazy faulted teardown. |
 | 6 | `cuda_api/memalloc_64m` | `1,298.4` [1,315.5, 1,283.4, 1,298.4] `us` | `96.6` [90.9, 96.6, 112.6] `us` | `7.44%` | **256 MiB BAR1 / 64M scrub path `[O]`:** Hits synchronous 64 MiB CE scrub/reap (`1.30 ms`), whereas `memalloc_1g` hits the clean reuse pool (`89.4` vs. `172.2 us`, `192.62%`). |
 | 7 | `pytorch/launch_sync_us` | `26.52` [26.52, 23.14, 32.33] `us` | `20.80` [20.80, 21.15, 20.07] `us` | `78.43%` | **PyTorch sync overhead (`+5.72 us`) `[O]`:** Elevated sample spread (`23.14–32.33 us`) under host background CPU load (`~6.4`); native `cuda_launch/sync_us` beat Stock (`4.632` vs. `4.842 us`, `104.53%`). |
 | 8 | `pytorch/launch_us` | `9.93` [10.22, 9.64, 9.93] `us` | `8.17` [8.17, 8.65, 7.65] `us` | `82.28%` | **PyTorch dispatch overhead (`+1.76 us`) `[O]`:** Cross-branch `580` vs. `550` userspace + host CPU load (`~6.4`). |
