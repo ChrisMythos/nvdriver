@@ -799,11 +799,12 @@ fn scrub_large_slot_padding(cmd: u32, data: &mut [u8]) {
 }
 
 /// FB_GET_INFO_V2 indices that reflect per-partition `pMemoryPartitionHeap` / SMC state when MIG
-/// is active (`kern_mem_sys_ctrl.c:450,541` + `VISTA_RESERVED_HEAP_SIZE` `0x15`): cached only once
-/// MIG is confirmed disabled/unsupported and evicted on `note_mig_active()`.
+/// is active (`PARTITION_COUNT` `0x04`, `kern_mem_sys_ctrl.c:450,541` `0x0a`/`0x11`/`0x1e`, and
+/// `VISTA_RESERVED_HEAP_SIZE` `0x15`): cached only once MIG is confirmed disabled/unsupported and
+/// evicted on `note_mig_active()`.
 #[inline]
 const fn is_mig_sensitive_info_index(cmd: u32, index: u32) -> bool {
-    cmd == 0x2080_1303 && matches!(index, 0x0a | 0x11 | 0x15 | 0x1e)
+    cmd == 0x2080_1303 && matches!(index, 0x04 | 0x0a | 0x11 | 0x15 | 0x1e)
 }
 
 fn large_slot_matches(cmd: u32, key: u64, want_len: u16, params: &[u8], slot: &LargeSlot) -> bool {
@@ -1616,23 +1617,24 @@ mod tests {
         // New static 0x2080_1303 / 0x2080_1823 / 0x2080_0102 indices ARE cached.
         let mut fb_static = [0u8; 12];
         wr32(&mut fb_static, 0, 1);
-        wr32(&mut fb_static, 4, 0x06); // PARTITION_COUNT
-        wr32(&mut fb_static, 8, 6);
+        wr32(&mut fb_static, 4, 0x06); // BUS_WIDTH (static, non-MIG-sensitive)
+        wr32(&mut fb_static, 8, 384);
         cache.store_info(0x2080, 0x2080_1303, &fb_static);
         let mut fb_req = [0u8; 12];
         wr32(&mut fb_req, 0, 1);
         wr32(&mut fb_req, 4, 0x06);
         assert!(cache.try_get_info(0x2080, 0x2080_1303, &mut fb_req, |_| None));
-        assert_eq!(rd32(&fb_req, 8), 6);
+        assert_eq!(rd32(&fb_req, 8), 384);
     }
 
     #[test]
-    fn mig_unknown_gates_sensitive_fb_and_fs_and_includes_0x15() {
+    fn mig_unknown_gates_sensitive_fb_and_fs_and_includes_0x04_and_0x15() {
         let mut cache = Box::new(RmCtrlCache::default());
 
-        // Before MIG state is known, all MIG-sensitive FB indices (0x0a, 0x11, 0x15, 0x1e)
-        // and 0x2080_3801 must neither store nor hit, while non-MIG-sensitive FB indices work.
-        for &idx in &[0x0au32, 0x11, 0x15, 0x1e] {
+        // Before MIG state is known, all MIG-sensitive FB indices
+        // (0x04 PARTITION_COUNT, 0x0a, 0x11, 0x15, 0x1e) and 0x2080_3801 must neither
+        // store nor hit, while non-MIG-sensitive FB indices work.
+        for &idx in &[0x04u32, 0x0a, 0x11, 0x15, 0x1e] {
             let mut reply = [0u8; 12];
             wr32(&mut reply, 0, 1);
             wr32(&mut reply, 4, idx);
@@ -1649,17 +1651,17 @@ mod tests {
 
         let mut static_fb = [0u8; 12];
         wr32(&mut static_fb, 0, 1);
-        wr32(&mut static_fb, 4, 0x06); // PARTITION_COUNT (not MIG-sensitive)
-        wr32(&mut static_fb, 8, 8);
+        wr32(&mut static_fb, 4, 0x06); // BUS_WIDTH (not MIG-sensitive)
+        wr32(&mut static_fb, 8, 384);
         cache.store_info(0x2080, 0x2080_1303, &static_fb);
         let mut static_req = [0u8; 12];
         wr32(&mut static_req, 0, 1);
         wr32(&mut static_req, 4, 0x06);
         assert!(cache.try_get_info(0x2080, 0x2080_1303, &mut static_req, |_| None));
-        assert_eq!(rd32(&static_req, 8), 8);
+        assert_eq!(rd32(&static_req, 8), 384);
 
         // Observing 0x2080_0102 index 0x2a == 2 (DISABLED) confirms MIG is off without caching
-        // 0x2a itself, unlocking 0x0a/0x11/0x15/0x1e and 0x2080_3801.
+        // 0x2a itself, unlocking 0x04/0x0a/0x11/0x15/0x1e and 0x2080_3801.
         let mut smc_disabled = [0u8; 12];
         wr32(&mut smc_disabled, 0, 1);
         wr32(&mut smc_disabled, 4, 0x2a);
@@ -1670,7 +1672,7 @@ mod tests {
         wr32(&mut smc_probe, 4, 0x2a);
         assert!(!cache.try_get_info(0x2080, 0x2080_0102, &mut smc_probe, |_| None));
 
-        for &idx in &[0x0au32, 0x11, 0x15, 0x1e] {
+        for &idx in &[0x04u32, 0x0a, 0x11, 0x15, 0x1e] {
             let mut reply = [0u8; 12];
             wr32(&mut reply, 0, 1);
             wr32(&mut reply, 4, idx);
@@ -1686,11 +1688,11 @@ mod tests {
             assert_eq!(rd32(&req, 8), 0x2000 + idx);
         }
 
-        // Enabling MIG evicts all four MIG-sensitive indices (including 0x15), and a later
-        // DISABLED observation cannot clear the latched Active state.
+        // Enabling MIG evicts all five MIG-sensitive indices (including 0x04 PARTITION_COUNT and
+        // 0x15), and a later DISABLED observation cannot clear the latched Active state.
         cache.note_mig_active();
         cache.store_info(0x2080, 0x2080_0102, &smc_disabled);
-        for &idx in &[0x0au32, 0x11, 0x15, 0x1e] {
+        for &idx in &[0x04u32, 0x0a, 0x11, 0x15, 0x1e] {
             let mut req = [0u8; 12];
             wr32(&mut req, 0, 1);
             wr32(&mut req, 4, idx);

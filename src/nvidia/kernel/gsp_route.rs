@@ -1379,7 +1379,13 @@ fn pass_through_gmc(
                 return Some(0);
             }
             let cache_key_before = g.rm_ctrl_cache.pre_key(class, cmd, params);
-            let r = g.rm_control_with_copyback(client, object, cmd, params);
+            // Require the RM control header so a headerless transport reply (`res == 0`,
+            // `len < RM_CONTROL_HEADER_BYTES`) surfaces as `Err(EIO)` instead of a synthetic
+            // `Ok((0x40, false))`, ensuring `finish_gmc_pass_through` invalidates mutating
+            // controls (e.g. `0x2080_e0af`) while still returning `ST_INVALID_STATE` (`0x40`).
+            let r = g
+                .rm_control_with_copyback_staged(client, object, cmd, params)
+                .map_err(|(e, _)| e);
             finish_gmc_pass_through(
                 &mut g.rm_ctrl_cache,
                 class,
