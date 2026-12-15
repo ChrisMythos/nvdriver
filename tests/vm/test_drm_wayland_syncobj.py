@@ -1974,6 +1974,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
+                extract_function(source, "static void kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
@@ -2101,7 +2102,7 @@ struct nv_rs_kms_mem_entry {
     u64 export_token;
     u32 fb_slot;
     u8 scanout_vram_valid;
-    bool fb_slot_pinned;
+    u32 unconfirmed_ctxdma_handle;
     bool exported;
 };
 struct nv_rs_kms_device {
@@ -2348,6 +2349,52 @@ int run_tests(void) {
         slot3 = container_of(m3, struct nv_rs_kms_mem_entry, mem)->fb_slot;
         if (slot3 != slot2) return 35;
         kms_free_memory(&dev, m3);
+    }
+
+    /* (e) Unconfirmed ctxdma cleanup after bind failure:
+     * 1) While ctx cleanup remains unconfirmed, retry fails and teardown keeps slot pinned.
+     * 2) Once ctx cleanup is confirmed on retry, retry succeeds and final free releases slot.
+     * 3) Without retry, teardown confirms ctx cleanup and releases slot when RM recovers. */
+    {
+        int baseline_slots = live_ida_slots;
+        struct nv_rs_kms_memory *m4 = kms_import_memory_fd(&dev, 804, 65536ULL, 1);
+        struct nv_rs_kms_memory *m5 = kms_import_memory_fd(&dev, 805, 65536ULL, 1);
+        struct nv_rs_kms_memory *m6 = kms_import_memory_fd(&dev, 806, 65536ULL, 1);
+        struct nv_rs_kms_mem_entry *e4, *e5, *e6;
+        if (!m4 || !m5 || !m6) return 36;
+        e4 = container_of(m4, struct nv_rs_kms_mem_entry, mem);
+        e5 = container_of(m5, struct nv_rs_kms_mem_entry, mem);
+        e6 = container_of(m6, struct nv_rs_kms_mem_entry, mem);
+
+        /* Sub-case 1: bind fails + free unconfirmed -> teardown still unconfirmed -> slot stays pinned */
+        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU;
+        if (kms_prepare_scanout(&dev, m4) != -ENOMEM) return 37;
+        fail_bind_at = 0;
+        if (e4->unconfirmed_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + e4->fb_slot)) return 38;
+        if (kms_prepare_scanout(&dev, m4) != -ENOMEM) return 39;
+        kms_free_memory(&dev, m4);
+        rm_free_status_rc = 0U;
+        if (live_ida_slots != baseline_slots + 3) return 40; /* m4 pinned + m5 + m6 */
+
+        /* Sub-case 2: bind fails + free unconfirmed -> RM recovers -> retry succeeds -> final free releases slot */
+        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU;
+        if (kms_prepare_scanout(&dev, m5) != -ENOMEM) return 41;
+        fail_bind_at = 0; rm_free_status_rc = 0x57U;
+        if (kms_prepare_scanout(&dev, m5) != 0) return 42;
+        if (e5->unconfirmed_ctxdma_handle != 0U ||
+            m5->rm_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + e5->fb_slot))
+            return 43;
+        rm_free_status_rc = 0U;
+        kms_free_memory(&dev, m5);
+        if (live_ida_slots != baseline_slots + 2) return 44; /* m4 pinned + m6 only */
+
+        /* Sub-case 3: bind fails + free unconfirmed -> no retry -> RM recovers before teardown -> slot released */
+        bind_calls = 0; fail_bind_at = 2; rm_free_status_rc = 0xffffU;
+        if (kms_prepare_scanout(&dev, m6) != -ENOMEM) return 45;
+        if (e6->unconfirmed_ctxdma_handle != (NV_KMS_H_FB_CTX_BASE + e6->fb_slot)) return 46;
+        fail_bind_at = 0; rm_free_status_rc = 0U;
+        kms_free_memory(&dev, m6);
+        if (live_ida_slots != baseline_slots + 1) return 47; /* only m4 pinned */
     }
 
     ida_destroy(&dev.fb_slot_ida);
