@@ -1941,6 +1941,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                             return Ok(status::INVALID_DEVICE);
                         };
                         if (prepared_gpus >> gpu.id) & 1 == 0 {
+                            let reserve_status = backend.reserve_deferred_external_pins(
+                                token,
+                                projected_maps.max(self.map_count.saturating_add(2)),
+                            )?;
+                            if reserve_status != status::OK {
+                                return Ok(reserve_status);
+                            }
                             prepared_gpus |= 1 << gpu.id;
                             let st = self.prepare_external_replace_for_gpu(
                                 backend, gpu.id, token, base, end, &memory, offset,
@@ -1971,6 +1978,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         break;
                     }
                 };
+                // Reserve deferred-pin capacity before removing or splitting any
+                // existing mappings of this GPU so a NO_MEMORY failure leaves
+                // prior records and PTEs intact.
+                let reserve_status = backend
+                    .reserve_deferred_external_pins(token, self.map_count.saturating_add(2))?;
+                if reserve_status != status::OK {
+                    result = reserve_status;
+                    break;
+                }
                 // For multi-GPU replacements, Phase 1 already prepared boundary splits and
                 // unpublished page-table reservations for every target GPU. A repeated entry for
                 // the same GPU overwrites the exact same `(base, length, offset, memory)` window
@@ -1999,12 +2015,6 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 let ready_status = backend.flush_pending_external_rollback(token)?;
                 if ready_status != status::OK {
                     result = ready_status;
-                    break;
-                }
-                let reserve_status =
-                    backend.reserve_deferred_external_pins(token, self.map_count + 1)?;
-                if reserve_status != status::OK {
-                    result = reserve_status;
                     break;
                 }
                 let pin = match backend.pin_external(memory.client, memory.object)? {
