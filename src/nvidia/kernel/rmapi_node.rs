@@ -6604,6 +6604,60 @@ pub(crate) unsafe fn acquire_modeset_rm_sysmem_pages(
     }
 }
 
+/// Reads slot `index` of a `0x00da` `NV_SEMAPHORE_SURFACE` handle owned by modeset client
+/// `h_client` directly from its retained RM sysmem backing via `read_semsurf_value`
+/// (`_semsurfGetValue`, handling both 64-bit and 32-bit + `maxSubmitted` layouts).
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` order).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn read_modeset_semsurf_value(
+    h_client: u32,
+    h_semsurf: u32,
+    index: u64,
+    out_value: &mut u64,
+) -> i32 {
+    unsafe {
+        *out_value = 0;
+        if h_client == 0 || h_semsurf == 0 {
+            return -22; // -EINVAL
+        }
+        let node_ptr = RMAPI_NODE_PTR;
+        if !valid(node_ptr) {
+            return -19; // -ENODEV
+        }
+        let node = &mut *node_ptr;
+        if node.server.client_owner(h_client) != Some(nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER)
+        {
+            return -1; // -EPERM
+        }
+        let Some(entry) = node.classes.find(h_client, h_semsurf) else {
+            return -2; // -ENOENT
+        };
+        if entry.kind != nv_rs_core::rmapi::gpu::Kind::SemaphoreSurface {
+            return -22; // -EINVAL
+        }
+        let Some(rec) = node.classes.find_semsurf(entry.instance) else {
+            return -2; // -ENOENT
+        };
+        let Some(slot_count) = node.classes.semsurf_slot_count(&rec) else {
+            return -2; // -ENOENT
+        };
+        if index >= slot_count {
+            return -22; // -EINVAL
+        }
+        match node.classes.read_semsurf_value(&rec, index, &mut KernelOs) {
+            Ok(v) => {
+                *out_value = v;
+                0
+            }
+            Err(st) if st == nv_rs_core::rmapi::status::BUSY_RETRY => -11, // -EAGAIN
+            Err(_) => -5,                                                  // -EIO
+        }
+    }
+}
+
 /// Resolves the CPU-accessible BAR1 physical address for `[vram_offset, vram_offset + size)`
 /// on `gpu_id`, returning `0` on success, `-19` (`-ENODEV`) if `gpu_id` is unknown,
 /// `-22` (`-EINVAL`) on invalid range, or `-34` (`-ERANGE`) if outside the BAR1 window.
@@ -6822,6 +6876,46 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         };
         let top = slice::from_raw_parts_mut(top_ptr, top_len);
         const MODESET_OWNER: u64 = nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER;
+        // When modeset duplicates an object on behalf of a userspace ioctl requester
+        // (e.g. DRM SEMSURF_FENCE_CTX_CREATE), enforce the requesting process's RM
+        // share policy before elevating to MODESET_OWNER. Also refuse unprivileged
+        // duplication of any `0x00da` semaphore surface alias owned by MODESET_OWNER
+        // itself so a caller cannot bypass requester checks by naming modeset's own
+        // `dev->h_client` and duplicated alias handle. Because the DRM import ABI
+        // carries only numeric `(rm_client, rm_object)` handles with no `/dev/nvidiactl`
+        // file descriptor, authorization intentionally relies on `Server::may_dup_from`
+        // (same TGID, CAP_SYS_ADMIN, or explicit `NV_ESC_RM_SHARE`).
+        #[cfg(not(nv_rs_edu_guest))]
+        if escape == 0x34 && top.len() >= 0x1c {
+            let h_client_src = nv_rs_core::le::idx::u32(top, 0x0c);
+            let h_object_src = nv_rs_core::le::idx::u32(top, 0x10);
+            let src_is_modeset = (&*node).server.client_owner(h_client_src) == Some(MODESET_OWNER);
+            let src_is_semsurf = (&*node)
+                .server
+                .object(h_client_src, h_object_src)
+                .is_some_and(|obj| obj.class == nv_rs_core::rmapi::gpu::CLASS_SEMAPHORE_SURFACE);
+            if !src_is_modeset || src_is_semsurf {
+                let user_caller = Caller {
+                    owner: u64::MAX,
+                    pid: nv_rs_current_tgid(),
+                    admin: nv_rs_os_capable_admin(),
+                    gpu_access: 0,
+                    pinned: false,
+                };
+                if src_is_modeset
+                    || !(&*node)
+                        .server
+                        .may_dup_from(&user_caller, h_client_src, h_object_src)
+                {
+                    nv_rs_core::le::idx::put_u32(
+                        top,
+                        0x18,
+                        nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS.0,
+                    );
+                    return;
+                }
+            }
+        }
         let call = Call {
             caller: Caller {
                 owner: MODESET_OWNER,
