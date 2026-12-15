@@ -2087,9 +2087,20 @@ fn teardown_only_client_status(
             || same_pid_os_event
             || find_root_by_client(client).is_some_and(|r| r.owner == owner)
             || unsafe { nv_rs_os_capable_admin() });
-    let dup_src_blocked = escape == esc::RM_DUP_OBJECT
-        && top.len() >= 16
-        && is_client_teardown_only(node, rd(top, 12));
+    let dup_src_blocked = escape == esc::RM_DUP_OBJECT && top.len() >= 20 && {
+        let src = rd(top, 12);
+        let src_obj = rd(top, 16);
+        let dup_caller = nv_rs_core::rmapi::server::Caller {
+            owner,
+            pid: caller_pid,
+            admin: unsafe { nv_rs_os_capable_admin() },
+            gpu_access: 0,
+            pinned: false,
+        };
+        is_client_teardown_only(node, src)
+            && (node.server.may_dup_from(&dup_caller, src, src_obj)
+                || find_root_by_client(src).is_some_and(|r| r.owner == owner))
+    };
     if client_blocked || dup_src_blocked {
         Some((st_off, ST_INVALID_STATE))
     } else {
@@ -14320,6 +14331,12 @@ mod tests {
         assert_eq!(
             teardown_only_client_status(&node, owner, 0, true, 0x34, &dup_top),
             Some((24, ST_INVALID_STATE))
+        );
+        // An unrelated caller without share/owner/admin authorization on `src` must not
+        // observe `ST_INVALID_STATE` ahead of native share/authorization checks.
+        assert_eq!(
+            teardown_only_client_status(&node, owner.wrapping_add(1), 0, true, 0x34, &dup_top),
+            None
         );
         let mut os_event_top = [0u8; 0x10];
         wr(&mut os_event_top, 0, cl);

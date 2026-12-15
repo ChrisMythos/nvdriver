@@ -5291,17 +5291,17 @@ impl Ga10xGsp {
             if out.records > 0 && now_ns() > end {
                 return Ok(false);
             }
+            if non_blocking && (self.posted_count as usize) >= POSTED_EVENT_RING {
+                out.posted_full = true;
+                unsafe { nv_rs_rmapi_engine_events_later() };
+                return Ok(false);
+            }
             // an awaited record can sit behind posts read while the ring is full, as in `wait`
             if expected != u32::MAX {
                 if let Some(rx) = self.posted_room_for_gmc_read(expected, seq)? {
                     out.empty = rx == GmcRx::Empty;
                     return Ok(false);
                 }
-            }
-            if non_blocking && (self.posted_count as usize) >= POSTED_EVENT_RING {
-                out.posted_full = true;
-                unsafe { nv_rs_rmapi_engine_events_later() };
-                return Ok(false);
             }
             let t = match self.recv_gmc_with(non_blocking).inspect_err(|_| out.rx_failed = true)? {
                 GmcRx::Record(t) => t,
@@ -6453,6 +6453,27 @@ fn gmc_drain_reads_the_awaited_reply_when_the_full_ring_has_no_overflow_slot() {
         assert_eq!(out.records, 0);
         assert!(gsp.has_pending_msgq());
         assert_eq!(usize::from(gsp.posted_count), POSTED_EVENT_RING);
+        assert_eq!(gsp.posted_spill.0.len(), 0);
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn non_blocking_gmc_drain_returns_posted_full_before_overflow_alloc() {
+    use nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_RM_RPC as RM_RPC;
+    let post = test_gmc_rpc_header(function::EVENT_POST_EVENT, 0);
+    with_test_gmc_status(&[(RM_RPC, &post)], |gsp| {
+        let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+        // Non-blocking drain (used by async FREE probe) must report `posted_full` without
+        // attempting overflow allocation or failing with ENOMEM when the ring is full.
+        let mut out = DrainOut::default();
+        assert_eq!(
+            gsp.drain_gmc_inner(function::FREE, 7, u64::MAX, true, &mut out),
+            Ok(false)
+        );
+        assert!(out.posted_full);
+        assert_eq!(out.records, 0);
+        assert!(gsp.has_pending_msgq());
         assert_eq!(gsp.posted_spill.0.len(), 0);
     });
 }
