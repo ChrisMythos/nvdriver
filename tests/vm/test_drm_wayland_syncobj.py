@@ -314,13 +314,15 @@ static int drm_syncobj_find_fence(struct drm_file *fp, u32 handle, u64 point,
             return -EINVAL;
         cur = test_syncobj.chain;
         /* Walk down to the chain node covering `point`, skipping signaled predecessors only
-         * while advancing past higher-seqno nodes (mirrors dma_fence_chain_find_seqno). */
-        while (cur->prev && cur->prev_seqno >= point) {
+         * while advancing past higher-seqno nodes (mirrors dma_fence_chain_find_seqno).
+         * Return the selected node regardless of readiness; return the signaled stub only
+         * when walking exhausts the chain. */
+        while (cur && cur->prev_seqno >= point) {
             cur = cur->prev;
-            while (cur->prev && cur->fence->signaled)
+            while (cur && cur->fence->signaled)
                 cur = cur->prev;
         }
-        if (chain_node_is_signaled(cur)) {
+        if (!cur) {
             last_found_chain = NULL;
             signaled_stub_fence.refs++;
             *out = &signaled_stub_fence;
@@ -471,7 +473,17 @@ int main(void) {
     assert(dma_fence_is_signaled(saved_exported));
     dma_fence_put(saved_exported);
 
-    /* Now that point 5 is signaled, querying point 5 returns a ready sync-file (signaled stub). */
+    /* Fresh lookup of point 10 AFTER both f5 and f10 signal still retains the head chain
+     * (prev_seqno=5 < 10 so lookup stops before walking) and reports signaled. */
+    get.syncobj_point = 10;
+    assert(nv_rs_ioctl_syncobj_get_syncfd(&dev, &get, &fp) == 0);
+    assert(last_found_chain == test_syncobj.chain && last_found_chain->fence == f10);
+    assert(fake_sync_file.fence == &test_syncobj.chain->base);
+    assert(dma_fence_is_signaled(fake_sync_file.fence));
+    dma_fence_put(fake_sync_file.fence);
+
+    /* Now that point 5 is signaled, querying point 5 walks past signaled f5 to NULL and
+     * returns a ready sync-file (signaled stub). */
     get.syncobj_point = 5;
     assert(nv_rs_ioctl_syncobj_get_syncfd(&dev, &get, &fp) == 0 && get.fd >= 44);
     assert(last_found_chain == NULL && fake_sync_file.fence == &signaled_stub_fence);
@@ -950,18 +962,33 @@ def _discover_drm_uapi_compile_args() -> tuple[list[str], str, str]:
     """Locate DRM UAPI headers portably across default paths, libdrm (Debian/Ubuntu),
     and exported kernel UAPI trees (`KDIR` or `/lib/modules/<rel>/build/include/uapi`).
     Returns `(extra_cflags, drm_header, drm_mode_header)`."""
-    candidates: list[tuple[list[str], str, str]] = [
-        ([], "drm/drm.h", "drm/drm_mode.h"),
-    ]
-    pkg = subprocess.run(
-        ["pkg-config", "--cflags", "libdrm"],
-        capture_output=True,
-        text=True,
-    )
-    if pkg.returncode == 0 and pkg.stdout.strip():
-        flags = pkg.stdout.strip().split()
-        candidates.append((flags, "drm/drm.h", "drm/drm_mode.h"))
-        candidates.append((flags, "drm.h", "drm_mode.h"))
+    def _probe(flags: list[str], drm_h: str, mode_h: str) -> bool:
+        probe = f"#include <{drm_h}>\n#include <{mode_h}>\nint main(void) {{ return 0; }}\n"
+        res = subprocess.run(
+            ["cc", "-std=gnu11", "-Wall", "-Werror", *flags, "-fsyntax-only", "-x", "c", "-"],
+            input=probe,
+            capture_output=True,
+            text=True,
+        )
+        return res.returncode == 0
+
+    # Try default compiler search path first before invoking optional tools like pkg-config.
+    if _probe([], "drm/drm.h", "drm/drm_mode.h"):
+        return [], "drm/drm.h", "drm/drm_mode.h"
+
+    candidates: list[tuple[list[str], str, str]] = []
+    try:
+        pkg = subprocess.run(
+            ["pkg-config", "--cflags", "libdrm"],
+            capture_output=True,
+            text=True,
+        )
+        if pkg.returncode == 0 and pkg.stdout.strip():
+            flags = pkg.stdout.strip().split()
+            candidates.append((flags, "drm/drm.h", "drm/drm_mode.h"))
+            candidates.append((flags, "drm.h", "drm_mode.h"))
+    except FileNotFoundError:
+        pass
     if Path("/usr/include/libdrm/drm.h").is_file():
         candidates.append((["-I/usr/include/libdrm"], "drm.h", "drm_mode.h"))
     kdir = os.environ.get("KDIR")
@@ -977,14 +1004,7 @@ def _discover_drm_uapi_compile_args() -> tuple[list[str], str, str]:
     except OSError:
         pass
     for flags, drm_h, mode_h in candidates:
-        probe = f"#include <{drm_h}>\n#include <{mode_h}>\nint main(void) {{ return 0; }}\n"
-        res = subprocess.run(
-            ["cc", "-std=gnu11", *flags, "-fsyntax-only", "-x", "c", "-"],
-            input=probe,
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode == 0:
+        if _probe(flags, drm_h, mode_h):
             return flags, drm_h, mode_h
     raise RuntimeError(
         "Unable to locate DRM UAPI headers (<drm/drm.h> / <drm/drm_mode.h>). "
@@ -1188,9 +1208,10 @@ typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define NV_KMS_H_DEVICE 0x80001U
 #define NV_KMS_H_SUBDEVICE 0x80002U
-struct mock_alloc_rec { void *ptr; size_t size; bool live; };
+struct mock_alloc_rec { void *ptr; size_t size; bool live; u32 frees; };
 static struct mock_alloc_rec mock_allocs[256];
 static size_t mock_alloc_count = 0;
+static const void *last_rm_kcb_ptr = NULL;
 static void *mock_kzalloc_track(size_t sz, int fl) {
     (void)fl;
     void *p = calloc(1, sz);
@@ -1198,6 +1219,7 @@ static void *mock_kzalloc_track(size_t sz, int fl) {
     mock_allocs[mock_alloc_count].ptr = p;
     mock_allocs[mock_alloc_count].size = sz;
     mock_allocs[mock_alloc_count].live = true;
+    mock_allocs[mock_alloc_count].frees = 0U;
     mock_alloc_count++;
     return p;
 }
@@ -1207,20 +1229,28 @@ static void mock_kfree_track(void *p) {
         if (mock_allocs[i - 1].ptr == p) {
             assert(mock_allocs[i - 1].live);
             mock_allocs[i - 1].live = false;
+            mock_allocs[i - 1].frees++;
             break;
         }
     }
     free(p);
 }
-static bool mock_alloc_range_is_live(const void *p, size_t len) {
+static int mock_alloc_find_range(const void *p, size_t len) {
     uintptr_t a = (uintptr_t)p;
     for (size_t i = mock_alloc_count; i > 0; i--) {
-        if (!mock_allocs[i - 1].live) continue;
         uintptr_t base = (uintptr_t)mock_allocs[i - 1].ptr;
         if (a >= base && a + len <= base + mock_allocs[i - 1].size)
-            return true;
+            return (int)(i - 1);
     }
-    return false;
+    return -1;
+}
+static bool mock_alloc_range_is_live(const void *p, size_t len) {
+    int idx = mock_alloc_find_range(p, len);
+    return idx >= 0 && mock_allocs[idx].live;
+}
+static u32 mock_alloc_range_frees(const void *p, size_t len) {
+    int idx = mock_alloc_find_range(p, len);
+    return idx >= 0 ? mock_allocs[idx].frees : 0U;
 }
 #define kzalloc(sz, fl) mock_kzalloc_track((sz), (fl))
 #define kfree(p) mock_kfree_track((p))
@@ -1406,7 +1436,8 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *params, u32 sz) {
             assert(kms_semsurf_signal(g_race_ss, p[0], p[1]) == 0);
         }
         /* Verify &w->rm_kcb is still inside a live allocation BEFORE dereferencing (proves zero UAF)! */
-        assert(mock_alloc_range_is_live((const void *)(uintptr_t)p[3], sizeof(kcb_copy)));
+        last_rm_kcb_ptr = (const void *)(uintptr_t)p[3];
+        assert(mock_alloc_range_is_live(last_rm_kcb_ptr, sizeof(kcb_copy)));
         kcb_copy = *(struct nv_rs_kms_rm_kcb_ex *)(uintptr_t)p[3];
         assert(kcb_copy.func == kms_semsurf_rm_waiter_cb);
         if (gpu_sem_slots[p[0]] >= p[1]) return 0x7bU; /* NV_ERR_ALREADY_SIGNALLED */
@@ -1521,12 +1552,17 @@ int main(void) {
     assert(kms_semsurf_signal(ss, 0, 20) == 0);
     assert(mock_setval_calls == 1 && gpu_sem_slots[0] == 20 && cb_fired == 3 && cb_last_ctx == (void *)0x55);
 
-    /* 8. Concurrent kms_semsurf_signal racing in-flight 0x00da0003 -> 0x7b (no UAF, no double-fire!). */
+    /* 8. Concurrent kms_semsurf_signal racing in-flight 0x00da0003 -> 0x7b (no UAF, no double-fire,
+     * and the waiter allocation is released exactly once before register_waiter returns!). */
     g_race_ss = ss;
     g_race_mode = 1;
+    last_rm_kcb_ptr = NULL;
     w3 = (struct nv_rs_kms_semsurf_waiter *)0xdeadbeef;
     assert(kms_semsurf_register_waiter(ss, 0, 30, on_waiter_fired, (void *)0x66, &w3) == 1);
     assert(w3 == NULL && cb_fired == 3 && gpu_sem_slots[0] == 30);
+    assert(last_rm_kcb_ptr != NULL &&
+           !mock_alloc_range_is_live(last_rm_kcb_ptr, sizeof(struct nv_rs_kms_rm_kcb_ex)) &&
+           mock_alloc_range_frees(last_rm_kcb_ptr, sizeof(struct nv_rs_kms_rm_kcb_ex)) == 1U);
 
     /* 9. Concurrent kms_semsurf_signal after RM insert, before rm_registered=true -> immediate 0-delay poll! */
     g_race_mode = 2;
@@ -1734,7 +1770,10 @@ static bool mock_ioremap_ok = true;
 static u64 mock_vram_token_val = 0ULL;
 static u64 mock_failed_alloc_retained_tok = 0ULL;
 static u32 mock_rm_free_rc = 0U;
+static int mock_vidmem_alloc_calls = 0;
 static int mock_dma_alloc_calls = 0;
+static int mock_alloc_seq[8]; /* 1 = vidmem attempt, 2 = sysmem dma alloc */
+static int mock_alloc_seq_n = 0;
 static int mock_vram_free_calls = 0;
 static int mock_bar1_reads = 0;
 
@@ -1744,6 +1783,8 @@ static void *ioremap_wc(u64 phys, size_t sz) { (void)phys; (void)sz; return mock
 static void iounmap(void *p) { (void)p; }
 static struct nv_rs_kms_memory *kms_alloc_memory_internal(struct nv_rs_kms_device *d, u64 sz, u8 bl, u8 cmp, u32 fl, bool static_bar1_only, u64 *out_retained, struct nv_rs_modeset_parked_vram **out_park) {
     (void)bl; (void)cmp; (void)fl;
+    mock_vidmem_alloc_calls++;
+    if (mock_alloc_seq_n < 8) mock_alloc_seq[mock_alloc_seq_n++] = 1;
     /* LUT ioremaps have no BAR1 revoker: never accept a dynamic BAR1 window. */
     assert(static_bar1_only);
     if (out_retained) *out_retained = 0ULL;
@@ -1771,6 +1812,7 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_m
 static void nv_rs_modeset_vram_free(u32 id, u64 tok) { (void)id; (void)tok; mock_vram_free_calls++; }
 static int nv_rs_modeset_dma_alloc(u32 id, u64 sz, struct nv_rs_modeset_dma_buf *b) {
     (void)id; mock_dma_alloc_calls++;
+    if (mock_alloc_seq_n < 8) mock_alloc_seq[mock_alloc_seq_n++] = 2;
     b->cpu_va = mock_sysmem_dma; b->dma_addr = 0x100000ULL; b->size = sz; b->os_handle = (void *)0x1;
     return 0;
 }
@@ -1855,10 +1897,13 @@ int main(void) {
     dev.gpu_id = 0x100; dev.h_client = 0xc1d00001U; dev.num_heads = 1;
     dev.rm_open = true; dev.rm_disp_ready = true; dev.hw_channels_ready = true;
     dev.win_ready[0] = true; dev.caps.core_channel_class = 0xc97dU; dev.caps.window_channel_class = 0xc97eU; dev.caps.bar1_phys = 0xe0000000ULL;
-    mock_vidmem_ok = false; mock_failed_alloc_retained_tok = 0ULL; mock_dma_alloc_calls = 0;
+    mock_vidmem_ok = false; mock_failed_alloc_retained_tok = 0ULL;
+    mock_vidmem_alloc_calls = 0; mock_dma_alloc_calls = 0; mock_alloc_seq_n = 0;
     assert(dev.lut_retention == NULL && dev.heads[0].lut_vram_token == 0ULL);
     kms_init_head_luts(&dev);
-    assert(dev.heads[0].lut_ready && dev.lut_retention != NULL && dev.heads[0].lut_vram_token == 0ULL && mock_dma_alloc_calls == 1);
+    assert(mock_vidmem_alloc_calls == 1 && mock_dma_alloc_calls == 1 &&
+           mock_alloc_seq_n == 2 && mock_alloc_seq[0] == 1 && mock_alloc_seq[1] == 2);
+    assert(dev.heads[0].lut_ready && dev.lut_retention != NULL && dev.heads[0].lut_vram_token == 0ULL);
     assert(mock_sysmem_dma[NV_RS_KMS_ILUT_OFF + 32] == 0x55U && mock_sysmem_dma[NV_RS_KMS_OLUT_OFF + 32] == 0xaaU);
     free(dev.lut_retention);
     return 0;
@@ -2335,6 +2380,11 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {
         if (lut_ev_n < 16) lut_ev[lut_ev_n++] = 2;
     } else {
         win_kickoff_calls++;
+        if (win_log_n < 256) {
+            win_log[win_log_n].off = 0xffff0001U; /* sentinel: Window kickoff */
+            win_log[win_log_n].val = put;
+            win_log_n++;
+        }
         if (lut_ev_n < 16) lut_ev[lut_ev_n++] = 3;
     }
 }
@@ -2469,10 +2519,18 @@ static u32 nv_rs_drm_vrr_max_vblank_ext_lines(u32 pclk, u32 ht, u32 vt, u16 min_
     (void)ht; (void)vt; return min_hz ? (pclk / 100U + min_hz) : 0U;
 }
 
-static bool log_has(const struct pb_rec *log, u32 n, u32 off, u32 val) {
+static int log_find(const struct pb_rec *log, u32 n, u32 off, u32 val) {
     for (u32 i = 0; i < n; i++)
-        if (log[i].off == off && log[i].val == val) return true;
-    return false;
+        if (log[i].off == off && log[i].val == val) return (int)i;
+    return -1;
+}
+static int log_find_off(const struct pb_rec *log, u32 n, u32 off) {
+    for (u32 i = 0; i < n; i++)
+        if (log[i].off == off) return (int)i;
+    return -1;
+}
+static bool log_has(const struct pb_rec *log, u32 n, u32 off, u32 val) {
+    return log_find(log, n, off, val) >= 0;
 }
 """
         cases = r"""
@@ -2896,11 +2954,16 @@ int main(void) {
     c.primary_mem = &fb_mem2;
     c.fb_offset = 0x1200U;
     assert(kms_commit_head(&dev, &c) == -EIO);
-    assert(c.out_applied == 1U); /* Core + Window BOTH submitted before returning -EIO! */
+    assert(c.out_applied == 1U && c.out_scanout_applied == 1U); /* Core + Window BOTH submitted before returning -EIO! */
     assert(win_kickoff_calls == win_k_before + 1);
-    assert(log_has(win_log, win_log_n, NVDISP_WIN_SET_CTX_DMA_ISO0, 0x90004U));
-    assert(log_has(win_log, win_log_n, NVDISP_WIN_SET_OFFSET_ISO0, 0x1200U >> 8));
-    assert(log_has(win_log, win_log_n, NVDISP_WIN_UPDATE, 1U));
+    {
+        int idx_ctx = log_find(win_log, win_log_n, NVDISP_WIN_SET_CTX_DMA_ISO0, 0x90004U);
+        int idx_off = log_find(win_log, win_log_n, NVDISP_WIN_SET_OFFSET_ISO0, 0x1200U >> 8);
+        int idx_upd = log_find(win_log, win_log_n, NVDISP_WIN_UPDATE, 1U);
+        int idx_kick = log_find_off(win_log, win_log_n, 0xffff0001U);
+        assert(idx_ctx >= 0 && idx_off >= 0 && idx_upd >= 0 && idx_kick >= 0);
+        assert(idx_ctx < idx_upd && idx_off < idx_upd && idx_upd < idx_kick);
+    }
     assert(!dev.heads[0].hw_vrr_enabled && kms_vrr_find_pending_cleanup(&dev, 0x100U) != NULL);
     c.primary_mem = &fb_mem;
     c.fb_offset = 0U;
@@ -5300,6 +5363,8 @@ int main(void) {
          * that merges power_off_pending into the existing 0x800U record and frees its park once! */
         nv_rs_retained_vrr_cleanups[k].entry.vrr_pending = (k != 0U);
         nv_rs_retained_vrr_cleanups[k].entry.power_off_pending = (k == 0U);
+        if (k == 0U)
+            nv_rs_retained_vrr_cleanups[k].entry.head = 3U; /* Distinct power-off owner head */
         nv_rs_retained_vrr_cleanups[k].entry.dpy_id = 0x800U + k;
         nv_rs_retained_vrr_cleanups[k].entry.park = make_mock_vrr_park();
     }
@@ -5317,6 +5382,10 @@ int main(void) {
     }
     s_rdy->unquiesced_vrr[10].vrr_pending = true;
     s_rdy->unquiesced_vrr[10].power_off_pending = false;
+    s_rdy->unquiesced_vrr[10].has_vrr_head = true;
+    s_rdy->unquiesced_vrr[10].vrr_head = 2U; /* Distinct VRR owner head + teardown metadata */
+    s_rdy->unquiesced_vrr[10].sor_proto = 9U;
+    s_rdy->unquiesced_vrr[10].mode.pixel_clock_khz = 594000U;
     s_rdy->unquiesced_vrr[10].dpy_id = 0x800U;
     s_rdy->unquiesced_vrr[10].park = make_mock_vrr_park();
     list_add_tail(&s_rdy->link, &nv_rs_retained_session_list);
@@ -5339,7 +5408,8 @@ int main(void) {
     mock_tracked_kfree_ptr = NULL;
     assert(count_core_parked(0x80U) == 50U); /* 32 + 10 + 8 = 50 distinct parked, ZERO dropped! */
     assert(nv_rs_modeset_vrr_has_unquiesced(0x80U));
-    /* Verify BOTH vrr_pending and merged power_off_pending survived on 0x800U BEFORE cancel! */
+    /* Verify BOTH flags, BOTH distinct cleanup owners (vrr_head=2, head=3), and VRR teardown
+     * metadata survived the merge on 0x800U BEFORE cancel! */
     {
         struct nv_rs_modeset_parked_vrr *p800 = NULL, *cur_p;
         list_for_each_entry(cur_p, &nv_rs_parked_vrr_list, link) {
@@ -5349,6 +5419,8 @@ int main(void) {
             }
         }
         assert(p800 != NULL && p800->vrr_pending == 1U && p800->power_off_pending == 1U);
+        assert(p800->head == 3U && p800->has_vrr_head == 1U && p800->vrr_head == 2U);
+        assert(p800->sor_proto == 9U && p800->mode.pixel_clock_khz == 594000U);
     }
     for (u32 k = 0; k < 32U; k++)
         assert(nv_rs_modeset_vrr_has_parked_dpy(0x80U, 0x800U + k));
