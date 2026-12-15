@@ -4357,6 +4357,11 @@ pub(crate) fn post(
                 if res.disp_flush_pending {
                     let _ = node.server.mark_client_teardown_only(root);
                     wr(top, 12, ST_INVALID_STATE);
+                } else {
+                    let st = err(res.rm);
+                    if st != 0 {
+                        wr(top, 12, st);
+                    }
                 }
             }
             clear_pre_unmapped_dma();
@@ -5020,6 +5025,36 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
             }
         }
         return Some(if flush_pending { ST_INVALID_STATE } else { 0 });
+    }
+    if object != client && caller_owns_client {
+        if let Some(m) = find(client, object) {
+            if has_modeset_mem(m.gpu, client, object)
+                && node.classes.memory.find(client, object).is_some_and(|mem| {
+                    matches!(
+                        mem.backing,
+                        nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                    )
+                })
+            {
+                if let Some(res) = rm_free_object(
+                    &mut node.gpu_nice,
+                    Some(&mut node.classes.events),
+                    client,
+                    parent,
+                    object,
+                    false,
+                ) {
+                    if res.disp_flush_pending {
+                        let _ = node.server.mark_client_teardown_only(client);
+                        return Some(ST_INVALID_STATE);
+                    }
+                    let st = err(res.rm);
+                    if st != 0 {
+                        return Some(st);
+                    }
+                }
+            }
+        }
     }
     if object == client || find(client, object).is_some() {
         return None;
