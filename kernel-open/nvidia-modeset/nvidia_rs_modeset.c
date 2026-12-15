@@ -8041,6 +8041,18 @@ static int kms_poll_head_latched_locked(struct nv_rs_kms_device *dev, u32 head)
 	return 0;
 }
 
+static int kms_poll_head_latched(struct nv_rs_kms_device *dev, u32 head)
+{
+	int rc;
+
+	if (!dev || head >= NV_RS_KMS_MAX_HEADS)
+		return -EINVAL;
+	mutex_lock(&nv_rs_kms_lock);
+	rc = kms_poll_head_latched_locked(dev, head);
+	mutex_unlock(&nv_rs_kms_lock);
+	return rc;
+}
+
 static int kms_wait_head_latched(struct nv_rs_kms_device *dev, u32 head)
 {
 	u32 tries;
@@ -8536,6 +8548,7 @@ int nv_rs_kms_get_ops_v2(u32 abi_version, u32 ops_size,
 	out_ops->wait_head_latched       = kms_wait_head_latched;
 	out_ops->abandon_memory          = kms_abandon_memory;
 	out_ops->get_ready_head_mask     = kms_get_ready_head_mask;
+	out_ops->poll_head_latched       = kms_poll_head_latched;
 	return 0;
 }
 EXPORT_SYMBOL(nv_rs_kms_get_ops_v2);

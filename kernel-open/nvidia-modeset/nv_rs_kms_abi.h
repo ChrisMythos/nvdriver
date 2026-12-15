@@ -369,6 +369,10 @@ struct nv_rs_kms_ops {
 	/* Bitmask of heads ready for primary scanout (all heads on synthetic
 	 * devices; heads with ready Window pushbuffers on physical hardware). */
 	u32 (*get_ready_head_mask)(struct nv_rs_kms_device *dev);
+	/* Non-sleeping single-sample check matching wait_head_latched(): returns 0
+	 * once the pending flip has latched, -EAGAIN while still pending, or -EBUSY
+	 * if hardware/PCI state is unconfirmed. */
+	int (*poll_head_latched)(struct nv_rs_kms_device *dev, u32 head);
 };
 
 int nv_rs_kms_get_ops_v2(u32 abi_version, u32 ops_size,

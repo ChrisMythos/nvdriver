@@ -420,6 +420,7 @@ struct nv_rs_drm_crtc {
 	 * nv_dev->teardown_retained_lock. */
 	bool pending_flip_valid;
 	bool pending_flip_awaiting_latch;
+	bool pending_flip_vblank_ref;
 	bool pending_event_is_disable;
 	int pending_flip_last_rc;
 	struct nv_rs_kms_head_commit pending_flip_commit;
@@ -4102,13 +4103,34 @@ static void nv_rs_crtc_deliver_event(struct drm_crtc *crtc,
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 }
 
+static void nv_rs_crtc_deliver_event_with_vblank_ref(
+	struct drm_crtc *crtc,
+	struct drm_pending_vblank_event *e,
+	bool has_vblank_ref)
+{
+	unsigned long flags;
+
+	if (!crtc || !e) {
+		if (crtc && has_vblank_ref)
+			drm_crtc_vblank_put(crtc);
+		return;
+	}
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (has_vblank_ref || drm_crtc_vblank_get(crtc) == 0)
+		drm_crtc_arm_vblank_event(crtc, e);
+	else
+		drm_crtc_send_vblank_event(crtc, e);
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+
 static void nv_rs_crtc_take_pending_locked(struct nv_rs_drm_crtc *nv_crtc,
 					   struct drm_pending_vblank_event **out_event,
 					   int *out_err,
 					   struct drm_framebuffer **out_p_fb,
 					   struct drm_framebuffer **out_c_fb,
 					   struct nv_rs_retiring_fb **out_node_p,
-					   struct nv_rs_retiring_fb **out_node_c)
+					   struct nv_rs_retiring_fb **out_node_c,
+					   bool *out_vblank_ref)
 {
 	*out_event = nv_crtc->pending_event;
 	*out_err = nv_crtc->pending_flip_last_rc ? nv_crtc->pending_flip_last_rc : -EIO;
@@ -4116,9 +4138,12 @@ static void nv_rs_crtc_take_pending_locked(struct nv_rs_drm_crtc *nv_crtc,
 	*out_c_fb = nv_crtc->pending_flip_cursor_fb;
 	*out_node_p = nv_crtc->pending_flip_node_p;
 	*out_node_c = nv_crtc->pending_flip_node_c;
+	if (out_vblank_ref)
+		*out_vblank_ref = nv_crtc->pending_flip_vblank_ref;
 
 	nv_crtc->pending_flip_valid = false;
 	nv_crtc->pending_flip_awaiting_latch = false;
+	nv_crtc->pending_flip_vblank_ref = false;
 	nv_crtc->pending_event_is_disable = false;
 	nv_crtc->pending_flip_last_rc = 0;
 	nv_crtc->pending_event = NULL;
@@ -4192,6 +4217,8 @@ static bool nv_rs_crtc_retry_pending_event(struct nv_rs_drm_device *nv_dev,
 	LIST_HEAD(retired);
 	bool deliver = false;
 	bool deliver_vblank = true;
+	bool deliver_has_vblank_ref = false;
+	bool put_vblank_ref = false;
 	bool cancel = false;
 	bool made_progress = false;
 	int err = -EIO;
@@ -4207,7 +4234,7 @@ static bool nv_rs_crtc_retry_pending_event(struct nv_rs_drm_device *nv_dev,
 	}
 	if (!nv_rs_crtc_event_has_client(&nv_crtc->base, nv_crtc->pending_event)) {
 		nv_rs_crtc_take_pending_locked(nv_crtc, &ev, &err, &p_fb, &c_fb,
-					       &node_p, &node_c);
+					       &node_p, &node_c, &put_vblank_ref);
 		cancel = true;
 		made_progress = true;
 	} else if (nv_crtc->pending_flip_valid && !readonly_probe && nv_dev->kms_dev) {
@@ -4226,19 +4253,29 @@ static bool nv_rs_crtc_retry_pending_event(struct nv_rs_drm_device *nv_dev,
 			nv_rs_crtc_retire_on_flush(nv_crtc, p_fb, c_fb, node_p, node_c);
 			node_p = NULL;
 			node_c = NULL;
+			/* Keep DRM vblank active from resubmission through latch
+			 * confirmation so the armed completion event carries the
+			 * replacement frame's vblank count and timestamp (never a
+			 * stale counter frozen after vblank-off delay). */
+			if (!nv_crtc->pending_flip_vblank_ref &&
+			    drm_crtc_vblank_get(&nv_crtc->base) == 0)
+				nv_crtc->pending_flip_vblank_ref = true;
 			nv_crtc->pending_flip_awaiting_latch = true;
 			made_progress = true;
-			/* Hold DRM_EVENT_FLIP_COMPLETE until the replacement FB's
-			 * Window latch completes so completion never precedes HW latch. */
-			rc = nv_kms.wait_head_latched ?
-			     nv_kms.wait_head_latched(nv_dev->kms_dev, nv_crtc->head) : 0;
+			/* Single non-sleeping latch sample so we never hold
+			 * teardown_retained_lock across a multi-poll timeout; if
+			 * still pending, release lock and reschedule the worker. */
+			rc = nv_kms.poll_head_latched ?
+			     nv_kms.poll_head_latched(nv_dev->kms_dev, nv_crtc->head) : 0;
 			if (rc == 0) {
 				ev = nv_crtc->pending_event;
+				deliver_has_vblank_ref = nv_crtc->pending_flip_vblank_ref;
 				nv_crtc->pending_event = NULL;
 				nv_crtc->pending_flip_awaiting_latch = false;
+				nv_crtc->pending_flip_vblank_ref = false;
 				nv_crtc->pending_flip_last_rc = 0;
 				deliver = true;
-				deliver_vblank = (nv_kms.wait_head_latched == NULL);
+				deliver_vblank = true;
 			} else {
 				nv_crtc->pending_flip_last_rc = rc;
 				if (out_has_client_event)
@@ -4250,16 +4287,18 @@ static bool nv_rs_crtc_retry_pending_event(struct nv_rs_drm_device *nv_dev,
 				*out_has_client_event = true;
 		}
 	} else if (nv_crtc->pending_flip_awaiting_latch && !readonly_probe && nv_dev->kms_dev) {
-		/* Poll Window latch state without resubmitting commit_head(). */
-		rc = nv_kms.wait_head_latched ?
-		     nv_kms.wait_head_latched(nv_dev->kms_dev, nv_crtc->head) : 0;
+		/* Take one non-sleeping latch sample without resubmitting commit_head(). */
+		rc = nv_kms.poll_head_latched ?
+		     nv_kms.poll_head_latched(nv_dev->kms_dev, nv_crtc->head) : 0;
 		if (rc == 0) {
 			ev = nv_crtc->pending_event;
+			deliver_has_vblank_ref = nv_crtc->pending_flip_vblank_ref;
 			nv_crtc->pending_event = NULL;
 			nv_crtc->pending_flip_awaiting_latch = false;
+			nv_crtc->pending_flip_vblank_ref = false;
 			nv_crtc->pending_flip_last_rc = 0;
 			deliver = true;
-			deliver_vblank = (nv_kms.wait_head_latched == NULL);
+			deliver_vblank = true;
 			made_progress = true;
 		} else {
 			nv_crtc->pending_flip_last_rc = rc;
@@ -4272,7 +4311,7 @@ static bool nv_rs_crtc_retry_pending_event(struct nv_rs_drm_device *nv_dev,
 						       &retired);
 		if (rc == 0) {
 			nv_rs_crtc_take_pending_locked(nv_crtc, &ev, &err, &p_fb, &c_fb,
-						       &node_p, &node_c);
+						       &node_p, &node_c, &put_vblank_ref);
 			deliver = true;
 			deliver_vblank = false;
 			made_progress = true;
@@ -4284,10 +4323,17 @@ static bool nv_rs_crtc_retry_pending_event(struct nv_rs_drm_device *nv_dev,
 	}
 	mutex_unlock(&nv_dev->teardown_retained_lock);
 
-	if (deliver)
-		nv_rs_crtc_deliver_event(&nv_crtc->base, ev, deliver_vblank);
-	else if (cancel)
+	if (deliver) {
+		if (deliver_vblank)
+			nv_rs_crtc_deliver_event_with_vblank_ref(
+				&nv_crtc->base, ev, deliver_has_vblank_ref);
+		else
+			nv_rs_crtc_deliver_event(&nv_crtc->base, ev, false);
+	} else if (cancel) {
 		nv_rs_crtc_cancel_failed_event(&nv_crtc->base, ev, err);
+	}
+	if (put_vblank_ref)
+		drm_crtc_vblank_put(&nv_crtc->base);
 
 	kfree(node_p);
 	kfree(node_c);
@@ -4315,6 +4361,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct drm_framebuffer *old_primary = NULL, *old_cursor = NULL;
 	struct nv_rs_retiring_fb *stale_np = NULL, *stale_nc = NULL;
 	LIST_HEAD(retired);
+	bool stale_vblank_ref = false;
 	int stale_err = -EIO;
 	int disable_rc;
 
@@ -4323,7 +4370,8 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	mutex_lock(&nv_crtc->cursor_lock);
 	mutex_lock(&nv_dev->teardown_retained_lock);
 	nv_rs_crtc_take_pending_locked(nv_crtc, &stale_ev, &stale_err,
-				       &stale_p, &stale_c, &stale_np, &stale_nc);
+				       &stale_p, &stale_c, &stale_np, &stale_nc,
+				       &stale_vblank_ref);
 	disable_rc = nv_rs_crtc_try_hw_disable_collect(nv_dev, nv_crtc,
 						       &old_primary, &old_cursor,
 						       &retired);
@@ -4333,6 +4381,8 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	if (stale_ev)
 		nv_rs_crtc_cancel_failed_event(crtc, stale_ev, stale_err);
+	if (stale_vblank_ref)
+		drm_crtc_vblank_put(crtc);
 	kfree(stale_np);
 	kfree(stale_nc);
 	if (stale_p)
@@ -4362,6 +4412,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct completion *retain_comp = NULL;
 	void (*retain_comp_release)(struct completion *) = NULL;
 	struct nv_rs_kms_head_commit commit;
+	bool stale_vblank_ref = false;
 	bool need_retry = false;
 	int stale_err = -EIO;
 	int commit_rc = 0;
@@ -4455,7 +4506,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			mutex_lock(&nv_dev->teardown_retained_lock);
 			nv_rs_crtc_take_pending_locked(nv_crtc, &stale_ev, &stale_err,
 						       &stale_p, &stale_c,
-						       &stale_np, &stale_nc);
+						       &stale_np, &stale_nc,
+						       &stale_vblank_ref);
 			if (READ_ONCE(nv_dev->shutdown_done)) {
 				commit_rc = -ENODEV;
 				mutex_unlock(&nv_dev->teardown_retained_lock);
@@ -4540,7 +4592,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				} else {
 					nv_rs_crtc_take_pending_locked(
 						nv_crtc, &stale_ev, &stale_err,
-						&stale_p, &stale_c, &stale_np, &stale_nc);
+						&stale_p, &stale_c, &stale_np, &stale_nc,
+						&stale_vblank_ref);
 					nv_rs_crtc_detach_event_completion(
 						crtc_state->event,
 						&retain_comp, &retain_comp_release);
@@ -4559,6 +4612,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	nv_rs_crtc_complete_detached(retain_comp, retain_comp_release);
 	if (stale_ev)
 		nv_rs_crtc_cancel_failed_event(crtc, stale_ev, stale_err);
+	if (stale_vblank_ref)
+		drm_crtc_vblank_put(crtc);
 	kfree(stale_np);
 	kfree(stale_nc);
 	if (stale_p)
@@ -5035,8 +5090,10 @@ static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *nv_dev)
 	struct drm_framebuffer *old_fbs[NV_RS_KMS_MAX_HEADS * 6];
 	struct drm_pending_vblank_event *cancel_evs[NV_RS_KMS_MAX_HEADS];
 	struct drm_crtc *cancel_crtcs[NV_RS_KMS_MAX_HEADS];
+	struct drm_crtc *vblank_put_crtcs[NV_RS_KMS_MAX_HEADS];
 	u32 old_fb_count = 0;
 	u32 cancel_ev_count = 0;
+	u32 vblank_put_count = 0;
 	LIST_HEAD(retired_to_put);
 	LIST_HEAD(to_put);
 	bool need_quiesce = false;
@@ -5057,11 +5114,13 @@ static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *nv_dev)
 		struct drm_framebuffer *pend_p = NULL, *pend_c = NULL;
 		struct nv_rs_retiring_fb *pend_np = NULL, *pend_nc = NULL;
 		struct drm_framebuffer *old_p = NULL, *old_c = NULL;
+		bool pend_vblank_ref = false;
 		int pend_err = -ENODEV;
 
 		nv_rs_crtc_take_pending_locked(nv_crtc, &pend_ev, &pend_err,
 					       &pend_p, &pend_c,
-					       &pend_np, &pend_nc);
+					       &pend_np, &pend_nc,
+					       &pend_vblank_ref);
 		kfree(pend_np);
 		kfree(pend_nc);
 		if (pend_ev && cancel_ev_count < ARRAY_SIZE(cancel_evs)) {
@@ -5069,6 +5128,8 @@ static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *nv_dev)
 			cancel_evs[cancel_ev_count++] = pend_ev;
 			made_progress = true;
 		}
+		if (pend_vblank_ref && vblank_put_count < ARRAY_SIZE(vblank_put_crtcs))
+			vblank_put_crtcs[vblank_put_count++] = &nv_crtc->base;
 		if (pend_p && old_fb_count < ARRAY_SIZE(old_fbs))
 			old_fbs[old_fb_count++] = pend_p;
 		if (pend_c && old_fb_count < ARRAY_SIZE(old_fbs))
@@ -5155,6 +5216,8 @@ static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *nv_dev)
 
 	for (i = 0; i < cancel_ev_count; i++)
 		nv_rs_crtc_cancel_failed_event(cancel_crtcs[i], cancel_evs[i], -ENODEV);
+	for (i = 0; i < vblank_put_count; i++)
+		drm_crtc_vblank_put(vblank_put_crtcs[i]);
 	for (i = 0; i < old_fb_count; i++)
 		drm_framebuffer_put(old_fbs[i]);
 	nv_rs_put_retiring_fbs(&retired_to_put);

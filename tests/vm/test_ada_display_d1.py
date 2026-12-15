@@ -538,10 +538,12 @@ int run_tests(void) {
             alloc_dev_fn.index("atomic_set(&f->abi_established, 1);"),
         )
         self.assertIn("nv_rs_drm_schedule_retained_retry(nv_dev, true);", rel_prime)
+        self.assertIn("verify_stage2_matches_running_srcversion", reload_stage1)
         self.assertIn("stage_and_verify_stage2_rollback", reload_stage1)
         self.assertIn('"nv_rs_kms_get_ops_v2"', reload_stage1)
         self.assertIn('"nv_rs_kms_get_ops"', reload_stage1)
         self.assertIn("awk -v sym=", reload_stage1)
+        self.assertIn("modinfo -F srcversion", reload_stage1)
         self.assertIn("modinfo -F parm", reload_stage1)
         self.assertIn("modinfo -F vermagic", reload_stage1)
         stop_vbl_fn = extract_function(ms, "static void kms_stop_vblanks_and_irqs(")
@@ -1395,6 +1397,9 @@ int run_tests(void) {{
         retry_dis_fn = extract_function(drm, "static bool nv_rs_crtc_retry_pending_disable(")
         ev_client_fn = extract_function(drm, "static bool nv_rs_crtc_event_has_client(")
         ev_deliver_fn = extract_function(drm, "static void nv_rs_crtc_deliver_event(")
+        ev_deliver_vbl_fn = extract_function(
+            drm, "static void nv_rs_crtc_deliver_event_with_vblank_ref("
+        )
         take_pend_fn = extract_function(drm, "static void nv_rs_crtc_take_pending_locked(")
         detach_comp_fn = extract_function(drm, "static void nv_rs_crtc_detach_event_completion(")
         complete_det_fn = extract_function(drm, "static void nv_rs_crtc_complete_detached(")
@@ -1464,6 +1469,7 @@ static void kms_release_issuer_permissions(u64 i) {{ (void)i; }}
 static struct nv_rs_kms_memory *kms_import_dmabuf_dma(struct nv_rs_kms_device *d, u64 a, u64 s, u8 b) {{ (void)d; (void)a; (void)s; (void)b; return NULL; }}
 static int kms_quiesce_device(struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
 static int kms_wait_head_latched(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return 0; }}
+static int kms_poll_head_latched(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return 0; }}
 static void kms_abandon_memory(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m) {{ (void)d; (void)m; }}
 static u32 kms_get_ready_head_mask(struct nv_rs_kms_device *d) {{ (void)d; return 1U; }}
 {ops_v2_fn}
@@ -1476,7 +1482,7 @@ int run_ops_test(void) {{
     if (nv_rs_kms_get_ops_v2(NV_RS_KMS_OPS_ABI_VERSION, (u32)sizeof(ops), &ops) != 0) return 4;
     if (ops.abi_version != NV_RS_KMS_OPS_ABI_VERSION || ops.ops_size != (u32)sizeof(ops) ||
         ops.readonly_probe != 1U || !ops.import_dmabuf_dma || !ops.quiesce_device ||
-        !ops.wait_head_latched || !ops.abandon_memory)
+        !ops.wait_head_latched || !ops.poll_head_latched || !ops.abandon_memory)
         return 5;
     {{
         bool eff_ro = false;
@@ -1643,6 +1649,7 @@ struct nv_rs_drm_crtc {{
     bool disable_pending;
     bool pending_flip_valid;
     bool pending_flip_awaiting_latch;
+    bool pending_flip_vblank_ref;
     bool pending_event_is_disable;
     int pending_flip_last_rc;
     struct nv_rs_kms_head_commit pending_flip_commit;
@@ -1680,8 +1687,23 @@ static inline void nv_rs_drm_mode_to_kms_timings(const struct drm_display_mode *
 static inline u64 sg_dma_address(struct scatterlist *s) {{ return s->dma; }}
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0UL; }} while (0)
 #define spin_unlock_irqrestore(l, f) do {{ (void)(l); (void)(f); }} while (0)
-static inline int drm_crtc_vblank_get(struct drm_crtc *c) {{ (void)c; return -EINVAL; }}
-static inline void drm_crtc_arm_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e) {{ (void)c; (void)e; event_send_calls++; }}
+static int vblank_refcount = 0;
+static int vblank_get_rc = 0;
+static int event_arm_calls = 0;
+static inline int drm_crtc_vblank_get(struct drm_crtc *c) {{
+    (void)c;
+    if (vblank_get_rc != 0) return vblank_get_rc;
+    vblank_refcount++;
+    return 0;
+}}
+static inline void drm_crtc_vblank_put(struct drm_crtc *c) {{ (void)c; vblank_refcount--; }}
+static inline void drm_crtc_arm_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e) {{
+    (void)c; (void)e;
+    /* Linux drm_crtc_arm_vblank_event consumes the caller's vblank reference on delivery. */
+    vblank_refcount--;
+    event_arm_calls++;
+    event_send_calls++;
+}}
 static inline void drm_crtc_send_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e) {{ (void)c; (void)e; event_send_calls++; }}
 static bool modeset = true;
 static bool readonly_probe = false;
@@ -1695,6 +1717,8 @@ static int commit_rc = -EBUSY;
 static int quiesce_rc = 0;
 static int wait_latch_rc = 0;
 static int wait_latch_calls = 0;
+static int poll_latch_rc = 0;
+static int poll_latch_calls = 0;
 static int commit_calls = 0;
 static struct nv_rs_kms_memory *last_commit_primary_mem = NULL;
 static int last_commit_rc = 0;
@@ -1717,6 +1741,11 @@ static int mock_wait_head_latched(void *dev, u32 head) {{
     wait_latch_calls++;
     return wait_latch_rc;
 }}
+static int mock_poll_head_latched(void *dev, u32 head) {{
+    (void)dev; (void)head;
+    poll_latch_calls++;
+    return poll_latch_rc;
+}}
 static int mock_free_mem_rc = 0;
 static int mock_free_mem_calls = 0;
 static int mock_free_memory(void *dev, struct nv_rs_kms_memory *m) {{
@@ -1729,11 +1758,13 @@ static struct {{
     int (*validate_mode)(void *, u32, u32, u32, const struct nv_rs_kms_mode_timings *, u32);
     int (*quiesce_device)(void *);
     int (*wait_head_latched)(void *, u32);
+    int (*poll_head_latched)(void *, u32);
     int (*free_memory)(void *, struct nv_rs_kms_memory *);
 }} nv_kms = {{
     .commit_head = mock_commit_head,
     .quiesce_device = mock_quiesce_device,
     .wait_head_latched = mock_wait_head_latched,
+    .poll_head_latched = mock_poll_head_latched,
     .free_memory = mock_free_memory,
 }};
 static bool nv_rs_drain_retained_primes_locked(struct nv_rs_drm_device *d, struct list_head *to_put) {{
@@ -1769,6 +1800,7 @@ static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *d, bool m
 {retry_dis_fn}
 {ev_client_fn}
 {ev_deliver_fn}
+{ev_deliver_vbl_fn}
 {take_pend_fn}
 {detach_comp_fn}
 {complete_det_fn}
@@ -2106,9 +2138,14 @@ int run_pin_test(void) {{
             ps.fb = &fb_e.base;
             mock_new_crtc_state = &ev_cs.base;
             commit_rc = -EBUSY;
-            wait_latch_rc = -EBUSY;
+            poll_latch_rc = -EAGAIN;
+            wait_latch_rc = 0;
+            vblank_refcount = 0;
+            vblank_get_rc = 0;
             commit_calls = 0;
+            poll_latch_calls = 0;
             wait_latch_calls = 0;
+            event_arm_calls = 0;
             event_send_calls = 0;
             event_cancel_calls = 0;
             retry_schedule_calls = 0;
@@ -2119,7 +2156,7 @@ int run_pin_test(void) {{
             if (ev_cs.base.event != NULL || event_send_calls != 0 || event_cancel_calls != 0 ||
                 !dev3.crtcs[0].pending_flip_valid || dev3.crtcs[0].pending_flip_awaiting_latch ||
                 dev3.crtcs[0].pending_event != &ev_only || ev_only.base.completion != NULL ||
-                ev_comp.done != 1 || ev_comp.released != 1 ||
+                ev_comp.done != 1 || ev_comp.released != 1 || vblank_refcount != 0 ||
                 fb_e.base.refs != 2 || retry_schedule_calls != 1)
                 return 37;
 
@@ -2132,40 +2169,122 @@ int run_pin_test(void) {{
                 event_cancel_calls != 0 || active_retry_schedule_calls != 1)
                 return 38;
 
-            /* Hardware accepts commit_head, but Window latch is still pending (-EBUSY):
-             * MUST pin fb_e, clear pending_flip_valid, hold event pending until latch! */
+            /* Hardware accepts commit_head, but Window latch is still pending (-EAGAIN):
+             * MUST use single-sample poll_head_latched (never sleeping wait_head_latched!),
+             * take 1 vblank ref so counter stays live, pin fb_e, and hold event until latch! */
             commit_rc = 0;
             commit_calls = 0;
+            poll_latch_calls = 0;
             wait_latch_calls = 0;
             active_retry_schedule_calls = 0;
             nv_rs_drm_retry_active_retained(&dev3);
-            if (commit_calls != 1 || wait_latch_calls < 1 ||
+            if (commit_calls != 1 || poll_latch_calls != 1 || wait_latch_calls != 0 ||
                 dev3.crtcs[0].pending_flip_valid || !dev3.crtcs[0].pending_flip_awaiting_latch ||
+                !dev3.crtcs[0].pending_flip_vblank_ref || vblank_refcount != 1 ||
                 dev3.crtcs[0].pending_event != &ev_only ||
                 event_send_calls != 0 || event_cancel_calls != 0 ||
                 dev3.crtcs[0].pinned_primary_fb != &fb_e.base || fb_e.base.refs != 2 ||
                 active_retry_schedule_calls != 1)
                 return 39;
 
-            /* While latch is still pending, retry polls wait_head_latched WITHOUT resubmitting! */
+            /* While latch is still pending, retry polls poll_head_latched WITHOUT resubmitting! */
             commit_calls = 0;
+            poll_latch_calls = 0;
             wait_latch_calls = 0;
             active_retry_schedule_calls = 0;
             nv_rs_drm_retry_active_retained(&dev3);
-            if (commit_calls != 0 || wait_latch_calls < 1 ||
-                !dev3.crtcs[0].pending_flip_awaiting_latch ||
+            if (commit_calls != 0 || poll_latch_calls != 1 || wait_latch_calls != 0 ||
+                !dev3.crtcs[0].pending_flip_awaiting_latch || vblank_refcount != 1 ||
                 event_send_calls != 0 || active_retry_schedule_calls != 1)
                 return 44;
 
-            /* Once latch completes (wait_latch_rc == 0), deliver event once without resubmitting! */
-            wait_latch_rc = 0;
+            /* Once latch completes (poll_latch_rc == 0), arm vblank event once using the
+             * held vblank ref (no extra get, refcount returns to 0 after delivery)! */
+            poll_latch_rc = 0;
             commit_calls = 0;
+            poll_latch_calls = 0;
             nv_rs_drm_retry_active_retained(&dev3);
-            if (commit_calls != 0 || dev3.crtcs[0].pending_flip_valid ||
-                dev3.crtcs[0].pending_flip_awaiting_latch || dev3.crtcs[0].pending_event != NULL ||
-                event_send_calls != 1 || event_cancel_calls != 0 ||
+            if (commit_calls != 0 || poll_latch_calls != 1 || dev3.crtcs[0].pending_flip_valid ||
+                dev3.crtcs[0].pending_flip_awaiting_latch || dev3.crtcs[0].pending_flip_vblank_ref ||
+                dev3.crtcs[0].pending_event != NULL || event_arm_calls != 1 ||
+                event_send_calls != 1 || event_cancel_calls != 0 || vblank_refcount != 0 ||
                 dev3.crtcs[0].pinned_primary_fb != &fb_e.base || fb_e.base.refs != 2)
                 return 45;
+
+            /* Client close while awaiting latch MUST release held vblank ref (vblank_refcount -> 0)! */
+            {{
+                struct drm_pending_vblank_event close_ev = {{
+                    .base = {{ .file_priv = &fake_file }},
+                }};
+                commit_rc = -EBUSY;
+                poll_latch_rc = -EAGAIN;
+                event_arm_calls = 0;
+                event_send_calls = 0;
+                event_cancel_calls = 0;
+                ev_cs.base.event = &close_ev;
+                if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
+                    return 49;
+                nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
+                commit_rc = 0;
+                nv_rs_drm_retry_active_retained(&dev3);
+                if (!dev3.crtcs[0].pending_flip_awaiting_latch || vblank_refcount != 1)
+                    return 50;
+                close_ev.base.file_priv = NULL;
+                nv_rs_drm_retry_active_retained(&dev3);
+                if (dev3.crtcs[0].pending_event != NULL || dev3.crtcs[0].pending_flip_vblank_ref ||
+                    event_cancel_calls != 1 || vblank_refcount != 0)
+                    return 51;
+            }}
+
+            /* Superseding active flip while awaiting latch MUST release held vblank ref! */
+            {{
+                struct drm_pending_vblank_event sup_ev = {{
+                    .base = {{ .file_priv = &fake_file }},
+                }};
+                commit_rc = -EBUSY;
+                poll_latch_rc = -EAGAIN;
+                event_cancel_calls = 0;
+                ev_cs.base.event = &sup_ev;
+                if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
+                    return 52;
+                nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
+                commit_rc = 0;
+                nv_rs_drm_retry_active_retained(&dev3);
+                if (!dev3.crtcs[0].pending_flip_awaiting_latch || vblank_refcount != 1)
+                    return 53;
+                ev_cs.base.event = NULL;
+                if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
+                    return 54;
+                nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
+                if (dev3.crtcs[0].pending_event != NULL || dev3.crtcs[0].pending_flip_vblank_ref ||
+                    event_cancel_calls != 1 || vblank_refcount != 0)
+                    return 55;
+            }}
+
+            /* Teardown while awaiting latch MUST cancel event and release held vblank ref! */
+            {{
+                struct drm_pending_vblank_event td_ev = {{
+                    .base = {{ .file_priv = &fake_file }},
+                }};
+                commit_rc = -EBUSY;
+                poll_latch_rc = -EAGAIN;
+                event_cancel_calls = 0;
+                ev_cs.base.event = &td_ev;
+                if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
+                    return 56;
+                nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
+                commit_rc = 0;
+                nv_rs_drm_retry_active_retained(&dev3);
+                if (!dev3.crtcs[0].pending_flip_awaiting_latch || vblank_refcount != 1)
+                    return 57;
+                nv_rs_drm_teardown_retained(&dev3);
+                if (dev3.crtcs[0].pending_event != NULL || dev3.crtcs[0].pending_flip_vblank_ref ||
+                    event_cancel_calls != 1 || vblank_refcount != 0 || fb_e.base.refs != 1)
+                    return 58;
+                /* Re-pin fb_e so the following disable retention test exercises ref drop. */
+                nv_rs_crtc_retire_on_flush(&dev3.crtcs[0], &fb_e.base, NULL, NULL, NULL);
+                poll_latch_rc = 0;
+            }}
 
             /* Event-only disable retention settles internal flip_done immediately and
              * delivers the userspace event once HW disable succeeds. */
