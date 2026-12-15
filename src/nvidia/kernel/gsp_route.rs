@@ -7879,6 +7879,8 @@ impl FastSemSurf {
 struct FastSemWaiter {
     active: bool,
     firing: bool,
+    satisfied: bool,
+    cancel_requested: bool,
     direct_cb: bool,
     threshold_pending: bool,
     surf_slot: u16,
@@ -7899,6 +7901,8 @@ impl FastSemWaiter {
     const EMPTY: Self = Self {
         active: false,
         firing: false,
+        satisfied: false,
+        cancel_requested: false,
         direct_cb: false,
         threshold_pending: false,
         surf_slot: 0,
@@ -8687,7 +8691,12 @@ fn update_fast_semsurf_threshold(
             let mut i = 0usize;
             while i < MAX_FAST_SEMSURF_WAITERS {
                 let w = &waiters[i];
-                if w.active && !w.firing && w.semsurf_id == rec.semsurf_id && w.index == index {
+                if w.active
+                    && !w.firing
+                    && !w.satisfied
+                    && w.semsurf_id == rec.semsurf_id
+                    && w.index == index
+                {
                     min_w = Some(match min_w {
                         Some(cur) => cur.min(w.wait_val),
                         None => w.wait_val,
@@ -8866,6 +8875,7 @@ fn pump_fast_semsurf_waiters_inner(
                             w.wait_val,
                             w.new_val,
                             w.order,
+                            w.satisfied,
                             w.threshold_pending,
                             w.direct_cb,
                             w.gpu,
@@ -8877,6 +8887,8 @@ fn pump_fast_semsurf_waiters_inner(
                     } else {
                         w.active = false;
                         w.firing = false;
+                        w.satisfied = false;
+                        w.cancel_requested = false;
                         FAST_SEMSURF_WAITER_COUNT
                             .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                         None
@@ -8889,6 +8901,7 @@ fn pump_fast_semsurf_waiters_inner(
                 wait_val,
                 new_val,
                 order,
+                already_satisfied,
                 thresh_pend,
                 direct_cb,
                 gpu,
@@ -8901,24 +8914,31 @@ fn pump_fast_semsurf_waiters_inner(
                 i += 1;
                 continue;
             };
-            let Ok(cur) = read_fast_semsurf_value(&pin.rec, index, os) else {
-                drop(pin);
-                i += 1;
-                continue;
-            };
-            if cur < wait_val {
-                if thresh_pend && lower_fast_semsurf_threshold(&pin.rec, index, wait_val, os) == 0 {
-                    let _guard = FastSemSurfLockGuard::acquire();
-                    let w = unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i] };
-                    if w.active && w.order == order {
-                        w.threshold_pending = false;
+            let need_write = if already_satisfied {
+                false
+            } else {
+                let Ok(cur) = read_fast_semsurf_value(&pin.rec, index, os) else {
+                    drop(pin);
+                    i += 1;
+                    continue;
+                };
+                if cur < wait_val {
+                    if thresh_pend
+                        && lower_fast_semsurf_threshold(&pin.rec, index, wait_val, os) == 0
+                    {
+                        let _guard = FastSemSurfLockGuard::acquire();
+                        let w =
+                            unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i] };
+                        if w.active && w.order == order {
+                            w.threshold_pending = false;
+                        }
                     }
+                    drop(pin);
+                    i += 1;
+                    continue;
                 }
-                drop(pin);
-                i += 1;
-                continue;
-            }
-            let need_write = new_val != 0 && new_val > cur;
+                new_val != 0 && new_val > cur
+            };
             let invoke_direct = callback_fn != 0 && can_invoke_direct && direct_cb;
             let need_queued_kcb = callback_fn != 0 && !invoke_direct;
             let hold_firing = need_write || need_queued_kcb;
@@ -8931,8 +8951,11 @@ fn pump_fast_semsurf_waiters_inner(
                 if w.active && !w.firing && w.order == order {
                     if hold_firing {
                         w.firing = true;
+                        w.cancel_requested = false;
                     } else {
                         w.active = false;
+                        w.satisfied = false;
+                        w.cancel_requested = false;
                         FAST_SEMSURF_WAITER_COUNT
                             .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                     }
@@ -8964,20 +8987,35 @@ fn pump_fast_semsurf_waiters_inner(
                             };
                             if w.active && w.order == order {
                                 w.new_val = 0;
+                                w.satisfied = true;
                             }
                         }
                     }
                     Err(st) => {
-                        {
+                        let retired_on_cancel = {
                             let _guard = FastSemSurfLockGuard::acquire();
                             let w = unsafe {
                                 &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i]
                             };
                             if w.active && w.order == order {
                                 w.firing = false;
+                                if w.cancel_requested {
+                                    w.active = false;
+                                    w.satisfied = false;
+                                    w.cancel_requested = false;
+                                    FAST_SEMSURF_WAITER_COUNT
+                                        .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
                             }
-                        }
-                        if st == ST_BUSY_RETRY {
+                        };
+                        if retired_on_cancel {
+                            update_fast_semsurf_threshold(pin.idx, &pin.rec, index, os);
+                        } else if st == ST_BUSY_RETRY {
                             need_rm_kick = true;
                         }
                         drop(pin);
@@ -9021,16 +9059,38 @@ fn pump_fast_semsurf_waiters_inner(
                     }
                     KcbQueueOutcome::Stopped => {}
                     KcbQueueOutcome::Full => {
-                        {
+                        let retired_on_cancel = {
                             let _guard = FastSemSurfLockGuard::acquire();
                             let w = unsafe {
                                 &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i]
                             };
                             if w.active && w.order == order {
                                 w.firing = false;
+                                if w.cancel_requested {
+                                    // Concurrent UNREGISTER_WAITER returned ST_OBJECT_NOT_FOUND
+                                    // while we were attempting to enqueue; retire instead of
+                                    // retrying so the callback never fires after cancel.
+                                    w.active = false;
+                                    w.satisfied = false;
+                                    w.cancel_requested = false;
+                                    FAST_SEMSURF_WAITER_COUNT
+                                        .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                                    true
+                                } else {
+                                    // Preserve satisfaction so a later lower SET_VALUE cannot
+                                    // prevent delivery of an already-satisfied waiter's callback.
+                                    w.satisfied = true;
+                                    w.new_val = 0;
+                                    false
+                                }
+                            } else {
+                                false
                             }
+                        };
+                        update_fast_semsurf_threshold(pin.idx, &pin.rec, index, os);
+                        if !retired_on_cancel {
+                            need_rm_kick = true;
                         }
-                        need_rm_kick = true;
                         drop(pin);
                         i += 1;
                         continue;
@@ -9043,6 +9103,8 @@ fn pump_fast_semsurf_waiters_inner(
                 if w.active && w.order == order {
                     w.active = false;
                     w.firing = false;
+                    w.satisfied = false;
+                    w.cancel_requested = false;
                     FAST_SEMSURF_WAITER_COUNT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                 }
             }
@@ -9466,28 +9528,42 @@ fn fast_semsurf_control_with(
                 let _guard = FastSemSurfLockGuard::acquire();
                 let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
                 let mut first: Option<(u64, usize)> = None;
+                let mut first_firing: Option<(u64, usize)> = None;
                 let mut i = 0usize;
                 while i < MAX_FAST_SEMSURF_WAITERS {
                     let w = &waiters[i];
                     if w.active
-                        && !w.firing
                         && w.client == h_client
                         && w.semsurf_id == pin.rec.semsurf_id
                         && w.index == index
                         && w.wait_val == wait_val
                         && w.notify_handle == notify_handle
-                        && first.is_none_or(|(ord, _)| w.order < ord)
                     {
-                        first = Some((w.order, i));
+                        if !w.firing {
+                            if first.is_none_or(|(ord, _)| w.order < ord) {
+                                first = Some((w.order, i));
+                            }
+                        } else if !w.cancel_requested
+                            && first_firing.is_none_or(|(ord, _)| w.order < ord)
+                        {
+                            first_firing = Some((w.order, i));
+                        }
                     }
                     i += 1;
                 }
                 if let Some((_, idx)) = first {
                     waiters[idx].active = false;
+                    waiters[idx].satisfied = false;
+                    waiters[idx].cancel_requested = false;
                     FAST_SEMSURF_WAITER_COUNT
                         .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                     true
                 } else {
+                    if let Some((_, idx)) = first_firing {
+                        // Waiter is mid-fire: mark cancel_requested so a Full/retry rollback
+                        // retires it instead of firing its callback after ST_OBJECT_NOT_FOUND.
+                        waiters[idx].cancel_requested = true;
+                    }
                     false
                 }
             };
@@ -14154,15 +14230,85 @@ mod tests {
         assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
         assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), 0);
         assert_eq!(TEST_RM_ENGINE_EVENTS_KICKS.load(Ordering::Acquire), 1);
-        // Next pump delivers the queued callback and retires the waiter cleanly.
-        assert!(pump_fast_semsurf_waiters_inner(
+        // 4a. Even if a subsequent SET_VALUE lowers the 64-bit slot below wait_val (25 -> 10),
+        //     the already-satisfied waiter MUST still deliver its callback on retry!
+        set_v[0..8].copy_from_slice(&0u64.to_le_bytes());
+        set_v[8..16].copy_from_slice(&10u64.to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(
+                0xc1d5_0001,
+                0x000b_0501,
+                0x00da_0004,
+                &mut set_v,
+                false,
+                &mut os
+            ),
+            Some(0)
+        );
+        assert_eq!(os.rd64(0x1001, 0), 10);
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
+        assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), 1);
+
+        // 5. Concurrent UNREGISTER_WAITER while a waiter is firing + Full retry:
+        //    UNREGISTER_WAITER returns ST_OBJECT_NOT_FOUND and marks cancel_requested=true;
+        //    on Full rollback, the pump retires the waiter so a later pump NEVER fires it!
+        static UNREG_NOTIFY_HANDLE: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        UNREG_NOTIFY_HANDLE.store(kcb.as_ptr() as usize as u64, Ordering::Release);
+        os.wr64(0x1001, 0, 0);
+        reg[0..8].copy_from_slice(&0u64.to_le_bytes());
+        reg[8..16].copy_from_slice(&30u64.to_le_bytes());
+        reg[16..24].copy_from_slice(&35u64.to_le_bytes());
+        reg[24..32].copy_from_slice(&(kcb.as_ptr() as usize as u64).to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(
+                0xc1d5_0001,
+                0x000b_0501,
+                0x00da_0003,
+                &mut reg,
+                false,
+                &mut os
+            ),
+            Some(0)
+        );
+        os.wr64(0x1001, 0, 30);
+        TEST_QUEUED_KCBS.store(0, Ordering::Release);
+        TEST_FORCE_KCB_FULL.store(true, Ordering::Release);
+        os.on_cmpxchg_mut_once = Some(|_mem, _max| {
+            let mut u = [0u8; 24];
+            u[0..8].copy_from_slice(&0u64.to_le_bytes());
+            u[8..16].copy_from_slice(&30u64.to_le_bytes());
+            u[16..24].copy_from_slice(&UNREG_NOTIFY_HANDLE.load(Ordering::Acquire).to_le_bytes());
+            let mut dummy_os = MockSemOs::new();
+            assert_eq!(
+                fast_semsurf_control_with(
+                    0xc1d5_0001,
+                    0x000b_0501,
+                    0x00da_0005,
+                    &mut u,
+                    false,
+                    &mut dummy_os
+                ),
+                Some(ST_OBJECT_NOT_FOUND)
+            );
+        });
+        assert!(!pump_fast_semsurf_waiters_inner(
             Some(0x205),
             None,
             false,
             true,
             &mut os
         ));
+        TEST_FORCE_KCB_FULL.store(false, Ordering::Release);
+        // Pump retired the cancelled waiter on Full instead of leaving it active for retry!
         assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
-        assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), 1);
+        assert!(!pump_fast_semsurf_waiters_inner(
+            Some(0x205),
+            None,
+            false,
+            true,
+            &mut os
+        ));
+        assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), 0);
     }
 }
