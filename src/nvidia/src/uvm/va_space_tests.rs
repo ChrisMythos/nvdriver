@@ -7502,6 +7502,41 @@ fn multi_gpu_external_replace_prepares_all_gpus_before_unmapping_any() {
         ],
         "backend Err(Unavailable) must still release all Phase 1 reservations"
     );
+
+    // 6. Phase 1 validation error on a later GPU (e.g. invalid mapping_type = 4 on GPU B) must
+    //    return INVALID_ARGUMENT immediately, release GPU A's Phase 1 reservations, and leave
+    //    both GPUs' existing mappings untouched (no Phase 2 unmap/map/rollback).
+    mock.unavailable = None;
+    mock.release_replace_calls.clear();
+    mock.taken();
+    let bad_second = [
+        attributes(&UUID_A, [0; 5]),
+        attributes(&UUID_B, [4, 0, 0, 0, 0]),
+    ];
+    assert_eq!(
+        map(&mut file, &mut mock, base, page_2m, &bad_second, 2),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, base, base + page_2m - 1, 0),
+            (1, base, base + page_2m - 1, 0),
+        ]
+    );
+    assert_eq!(mock.mapped(0x101), vec![(base, base + page_2m)]);
+    assert_eq!(mock.mapped(0x102), vec![(base, base + page_2m)]);
+    assert_eq!(
+        mock.release_replace_calls,
+        vec!["release_external_replace_reservations 101"],
+        "Phase 1 validation failure must release GPU A's reservations"
+    );
+    let log = mock.taken();
+    assert!(
+        !log.iter()
+            .any(|m| m.starts_with("unmap_external") || m.starts_with("map_external")),
+        "Phase 1 validation failure must not mutate existing mappings: {log:?}"
+    );
 }
 
 /// Core-handler test verifying that the 6 opcodes classified as RM-lock-free

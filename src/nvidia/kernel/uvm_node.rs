@@ -328,13 +328,26 @@ impl SysmemPageTree {
         })
     }
 
-    #[cfg(test)]
     fn reserved_page_count(&self) -> usize {
         let mut total = 0usize;
         for pool in self.reserved_pages.iter() {
             total = total.saturating_add(pool.len());
         }
         total
+    }
+
+    fn reserve_pages_capacity(&mut self, additional: usize) -> bool {
+        #[cfg(test)]
+        if tests::pages_vec_grow_oom()
+            && self
+                .pages
+                .len()
+                .checked_add(additional)
+                .is_none_or(|req| req > self.pages.cap())
+        {
+            return false;
+        }
+        self.pages.reserve(additional)
     }
 
     fn take_reserved_page(&mut self, reserved_level: u8, actual_level: u8) -> Option<PtPage> {
@@ -344,6 +357,11 @@ impl SysmemPageTree {
     }
 
     fn push_page(&mut self, page: PtPage) -> Option<usize> {
+        #[cfg(test)]
+        if tests::pages_vec_grow_oom() && self.pages.len() >= self.pages.cap() {
+            Self::release_page(self.dev, &page);
+            return None;
+        }
         let Some(idx) = self.pages.push(page) else {
             Self::release_page(self.dev, &page);
             return None;
@@ -375,6 +393,8 @@ impl SysmemPageTree {
     /// existing small table (`allow_reserved_big`) may consume a dedicated
     /// `RESERVED_BIG_LEAF_LEVEL` reservation so optional 64 KiB promotion on a mixed window can
     /// neither steal a 4 KiB fallback reservation nor starve a later pure 64 KiB window.
+    /// An optional fresh allocation also preserves `self.pages` vector capacity for every
+    /// outstanding reserved page so it cannot consume the last slot reserved for a required table.
     fn alloc_big_page(&mut self, allow_reserved_big: bool) -> Option<usize> {
         if self.pages.len() >= u32::MAX as usize {
             return None;
@@ -383,6 +403,16 @@ impl SysmemPageTree {
             && let Some(page) = self.take_reserved_page(RESERVED_BIG_LEAF_LEVEL, 4)
         {
             return self.push_page(page);
+        }
+        let need_slots = self.reserved_page_count().checked_add(1)?;
+        if self
+            .pages
+            .len()
+            .checked_add(need_slots)
+            .is_none_or(|total| total > u32::MAX as usize)
+            || !self.reserve_pages_capacity(need_slots)
+        {
+            return None;
         }
         let page = self.alloc_pt_page(4)?;
         self.push_page(page)
@@ -434,7 +464,7 @@ impl SysmemPageTree {
         {
             return false;
         }
-        if !self.pages.reserve(total_reserved) {
+        if !self.reserve_pages_capacity(total_reserved) {
             return false;
         }
         if total_extra == 0 {
@@ -4857,10 +4887,30 @@ mod tests {
 
     std::thread_local! {
         static PT_ALLOC_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        static PAGES_VEC_GROW_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
 
     pub(super) fn pt_alloc_oom() -> bool {
         PT_ALLOC_OOM.with(|cell| cell.get())
+    }
+
+    pub(super) fn pages_vec_grow_oom() -> bool {
+        PAGES_VEC_GROW_OOM.with(|cell| cell.get())
+    }
+
+    struct PagesVecGrowOomGuard;
+
+    impl PagesVecGrowOomGuard {
+        fn enable() -> Self {
+            PAGES_VEC_GROW_OOM.with(|cell| cell.set(true));
+            Self
+        }
+    }
+
+    impl Drop for PagesVecGrowOomGuard {
+        fn drop(&mut self) {
+            PAGES_VEC_GROW_OOM.with(|cell| cell.set(false));
+        }
     }
 
     type PeekDmaHook = Box<dyn FnMut(u32, u64, u64, &mut [u64]) -> u32>;
@@ -8611,5 +8661,117 @@ mod tests {
                 expected_sysmem_pte(0xc_0000_0000u64 + 31 * 2 * PAGE_64K, false)
             );
         }
+    }
+
+    #[test]
+    fn optional_64k_promotion_preserves_vector_capacity_for_reserved_small_table() {
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.token = 0xfeed_000c;
+        tree.owner = 1;
+        assert_eq!(tree.alloc_page(0), Some(0));
+
+        // Populate root + 3 directories + 3 unrelated leaf tables = 7 live entries inside an
+        // 8-slot `pages` vector (`cap == 8`), leaving exactly ONE vacant vector slot.
+        let dir_base = 0x2_0000_0000u64;
+        for w in 0..3u64 {
+            let va = dir_base + w * PAGE_2M;
+            assert!(tree.write_pte_4k(va, expected_sysmem_pte(0x5_0000_0000 + w * PAGE_4K, false)));
+        }
+        assert_eq!(tree.pages.len(), 7);
+        assert_eq!(tree.pages.cap(), 8);
+
+        // Preflight an empty fourth slot under those existing directories for a mixed window
+        // (64 KiB contiguous prefix + 4 KiB non-contiguous tail): reserves 1 small leaf, and the
+        // 8th slot already satisfies `pages.cap()`.
+        let target_va = dir_base + 3 * PAGE_2M;
+        let len = PAGE_64K + PAGE_4K;
+        assert_eq!(
+            tree.prepare_replace_small_tables(target_va, len, |_| false, |_, _| false),
+            (Ok(()), false)
+        );
+        assert_eq!(tree.reserved_pages[4].len(), 1);
+        assert_eq!(tree.pages.len(), 7);
+        assert_eq!(tree.pages.cap(), 8);
+
+        let fill_mixed = |_start_page: u64, out: &mut [u64]| {
+            for (i, slot) in out.iter_mut().enumerate() {
+                if i < 16 {
+                    *slot = 0x7_0000_0000u64 + (i as u64) * PAGE_4K;
+                } else {
+                    *slot = 0x7_0010_0000u64 + ((i - 16) as u64) * 2 * PAGE_4K;
+                }
+            }
+            0
+        };
+
+        // 1. Force `pages` vector growth failure ONLY (fresh page allocation still succeeds):
+        //    optional 64 KiB promotion must NOT consume slot 8, falling back cleanly to the
+        //    reserved 4 KiB table so installation succeeds using slot 8 with zero growth.
+        {
+            let _vec_oom = PagesVecGrowOomGuard::enable();
+            let mut dma_buf = [0u64; 512];
+            map_external_sysmem_runs_into(
+                &mut tree,
+                &mut dma_buf,
+                target_va,
+                len,
+                0,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v2::PTE_KIND_GENERIC_16BX2,
+                fill_mixed,
+            )
+            .unwrap();
+        }
+        assert_eq!(tree.reserved_page_count(), 0);
+        assert_eq!(tree.pages.len(), 8);
+        assert_eq!(tree.pages.cap(), 8);
+        {
+            let (p0, i0) = tree.pde0_of(target_va).unwrap();
+            assert!(tree.find_big_child(p0, i0).is_none());
+            let sp = tree.find_child(p0, i0).unwrap();
+            assert_eq!(tree.read64(sp, 0), expected_sysmem_pte(0x7_0000_0000, false));
+            assert_eq!(
+                tree.read64(sp, 16 * 8),
+                expected_sysmem_pte(0x7_0010_0000, false)
+            );
+        }
+
+        // 2. When vector growth is allowed, optional 64 KiB promotion remains available on a
+        //    mixed window while still preserving capacity for the reserved 4 KiB tail table.
+        let target_va2 = dir_base + 4 * PAGE_2M;
+        assert_eq!(
+            tree.prepare_replace_small_tables(target_va2, len, |_| false, |_, _| false),
+            (Ok(()), false)
+        );
+        {
+            let mut dma_buf = [0u64; 512];
+            map_external_sysmem_runs_into(
+                &mut tree,
+                &mut dma_buf,
+                target_va2,
+                len,
+                0,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v2::PTE_KIND_GENERIC_16BX2,
+                fill_mixed,
+            )
+            .unwrap();
+        }
+        assert_eq!(tree.reserved_page_count(), 0);
+        let (p0, i0) = tree.pde0_of(target_va2).unwrap();
+        let bp = tree.find_big_child(p0, i0).unwrap();
+        let sp = tree.find_child(p0, i0).unwrap();
+        assert_eq!(tree.read64(bp, 0), expected_sysmem_pte(0x7_0000_0000, false));
+        assert_eq!(
+            tree.read64(sp, 16 * 8),
+            expected_sysmem_pte(0x7_0010_0000, false)
+        );
+
+        tree.destroy(&mut pools);
+        pools.pools.clear_and_free();
     }
 }
