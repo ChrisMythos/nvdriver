@@ -7849,6 +7849,7 @@ fn reclaim_retained_unconfirmed_clients_for_gpu(
     promote_quarantined_retained_clients(node);
     crate::gsp_route::retry_retained_clients_on_gpu(
         &mut node.gpu_nice,
+        Some(&mut node.classes.events),
         RETAINED_UNCONFIRMED_OWNER,
         gpu_id,
     );
@@ -7870,9 +7871,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_retry_retained(node: *mut Node) -> u32 {
             return 0;
         }
         let node = &mut *node;
+        let fast_sync_guard = FastNonstallSyncGuard::enter_invalidated(node as *const Node);
         promote_quarantined_retained_clients(node);
         let next_ms = crate::gsp_route::step_retained_clients_async(
             &mut node.gpu_nice,
+            Some(&mut node.classes.events),
             RETAINED_UNCONFIRMED_OWNER,
         );
         // Leave RUSD reconciliation pending (`false`) so the background retained-root worker
@@ -7883,7 +7886,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_retry_retained(node: *mut Node) -> u32 {
             &mut *ptr::addr_of_mut!(LIVE_ENGINES),
             false,
         );
-        crate::gsp_route::sync_fast_nonstall_table(node);
+        drop(fast_sync_guard);
         #[cfg(not(feature = "host"))]
         crate::uvm_interface_ffi::notify_backing_retirement();
         next_ms
@@ -7924,6 +7927,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             // client routing or non-stall action masks, keeping IRQ-thread fallback active until
             // Rust teardown and snapshot rebuild complete under the caller's node mutex.
             let fast_sync_guard = FastNonstallSyncGuard::enter_invalidated(node as *const Node);
+            (&*node).server.for_each_client_of_owner(owner, |client| {
+                crate::gsp_route::unpublish_fast_semsurf_client(client);
+            });
             // Close `owner`'s GSP-RM roots first (and retry `RETAINED_UNCONFIRMED_OWNER` roots
             // only on GPUs where this close just received a confirmed `RM_FREE` reply, never
             // blocking unrelated file closes on another hung GPU under the shared RMAPI mutex).
@@ -7934,9 +7940,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 let server = &mut node_ref.server;
                 crate::gsp_route::close(
                     gpu_nice,
+                    Some(events),
                     owner,
                     RETAINED_UNCONFIRMED_OWNER,
-                    |client| {
+                    |ev, client| {
                         let target_owner = if crate::gsp_route::has_quarantined_client_root(client)
                         {
                             crate::gsp_route::clear_quarantined_client_roots(client);
@@ -7944,7 +7951,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                         } else {
                             RETAINED_UNCONFIRMED_OWNER
                         };
-                        let _ = Node::retain_client_owner_parts(events, server, client, target_owner);
+                        if let Some(ev) = ev {
+                            let _ = Node::retain_client_owner_parts(ev, server, client, target_owner);
+                        }
                     },
                 );
             }
