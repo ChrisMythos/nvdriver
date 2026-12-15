@@ -3487,6 +3487,15 @@ pub(crate) fn post(
                         crate::ga10x_events::arm(g);
                     }
                 }
+            } else if cmd == 0x00da_0005 && st == ST_OBJECT_NOT_FOUND && params.len() >= 24 {
+                let (client, object) = (rd(top, 0), rd(top, 4));
+                mark_firing_fast_waiter_canceled(
+                    client,
+                    object,
+                    rd64(params, 0),
+                    rd64(params, 8),
+                    rd64(params, 16),
+                );
             }
         }
         0x2b if top.len() >= 0x20 => {
@@ -8298,6 +8307,8 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(pred: F) {
                     {
                         waiters[w_idx].active = false;
                         waiters[w_idx].firing = false;
+                        waiters[w_idx].satisfied = false;
+                        waiters[w_idx].cancel_requested = false;
                         FAST_SEMSURF_WAITER_COUNT
                             .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                     }
@@ -8790,6 +8801,82 @@ fn rearm_fast_semsurf_thresholds(gpu_filter: Option<u32>, os: &mut dyn FastSemSu
     }
 }
 
+/// Rolls back a `firing = true` waiter after a transient error or KCB `Full`.
+/// Returns `true` if a concurrent `UNREGISTER_WAITER` marked `cancel_requested` and the
+/// waiter was retired instead of kept active for retry.
+fn rollback_firing_waiter(slot: usize, order: u64, mark_satisfied_on_keep: bool) -> bool {
+    let _guard = FastSemSurfLockGuard::acquire();
+    let w = unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[slot] };
+    if w.active && w.order == order {
+        w.firing = false;
+        if w.cancel_requested {
+            w.active = false;
+            w.satisfied = false;
+            w.cancel_requested = false;
+            FAST_SEMSURF_WAITER_COUNT.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+            true
+        } else {
+            if mark_satisfied_on_keep {
+                w.satisfied = true;
+                w.new_val = 0;
+            }
+            false
+        }
+    } else {
+        false
+    }
+}
+
+/// Marks the lowest-order firing fast waiter matching `(client, handle, index, wait_val, notify_handle)`
+/// as `cancel_requested = true` after both fast and RM unregister paths found no removable waiter.
+fn mark_firing_fast_waiter_canceled(
+    h_client: u32,
+    h_semsurf: u32,
+    index: u64,
+    wait_val: u64,
+    notify_handle: u64,
+) {
+    if FAST_SEMSURF_WAITER_COUNT.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    let _guard = FastSemSurfLockGuard::acquire();
+    let surfs = unsafe { &*core::ptr::addr_of!(FAST_SEMSURFS) };
+    let mut sid = 0u32;
+    let mut s_i = 0usize;
+    while s_i < MAX_FAST_SEMSURFS {
+        if surfs[s_i].active && surfs[s_i].client == h_client && surfs[s_i].handle == h_semsurf {
+            sid = surfs[s_i].semsurf_id;
+            break;
+        }
+        s_i += 1;
+    }
+    if sid == 0 {
+        return;
+    }
+    let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
+    let mut first_firing: Option<(u64, usize)> = None;
+    let mut i = 0usize;
+    while i < MAX_FAST_SEMSURF_WAITERS {
+        let w = &waiters[i];
+        if w.active
+            && w.firing
+            && !w.cancel_requested
+            && w.client == h_client
+            && w.semsurf_id == sid
+            && w.index == index
+            && w.wait_val == wait_val
+            && w.notify_handle == notify_handle
+            && first_firing.is_none_or(|(ord, _)| w.order < ord)
+        {
+            first_firing = Some((w.order, i));
+        }
+        i += 1;
+    }
+    if let Some((_, idx)) = first_firing {
+        waiters[idx].cancel_requested = true;
+    }
+}
+
 #[inline(never)]
 fn dispatch_fired_fast_waiters(
     batch: &[core::mem::MaybeUninit<FiredFastSemWaiter>],
@@ -8941,15 +9028,17 @@ fn pump_fast_semsurf_waiters_inner(
             };
             let invoke_direct = callback_fn != 0 && can_invoke_direct && direct_cb;
             let need_queued_kcb = callback_fn != 0 && !invoke_direct;
-            let hold_firing = need_write || need_queued_kcb;
             // Claim exclusive ownership BEFORE writing `new_val` or queueing a deferred KCB
             // so a cancelled (`0x00da_0005`) or concurrently fired waiter can never write
-            // `new_val`, and a full KCB ring+deferred table preserves the waiter for retry.
-            let claimed = {
+            // `new_val`, and revalidate write state under the claim lock so a stale pump
+            // snapshot cannot repeat an already-committed auto-update after a lower SET_VALUE.
+            let (claimed, do_write, hold_firing) = {
                 let _guard = FastSemSurfLockGuard::acquire();
                 let w = unsafe { &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i] };
                 if w.active && !w.firing && w.order == order {
-                    if hold_firing {
+                    let do_write = need_write && !w.satisfied && w.new_val != 0;
+                    let hold = do_write || need_queued_kcb;
+                    if hold {
                         w.firing = true;
                         w.cancel_requested = false;
                     } else {
@@ -8959,9 +9048,9 @@ fn pump_fast_semsurf_waiters_inner(
                         FAST_SEMSURF_WAITER_COUNT
                             .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                     }
-                    true
+                    (true, do_write, hold)
                 } else {
-                    false
+                    (false, false, false)
                 }
             };
             if !claimed {
@@ -8969,7 +9058,7 @@ fn pump_fast_semsurf_waiters_inner(
                 i += 1;
                 continue;
             }
-            if need_write {
+            if do_write {
                 match raise_fast_semsurf_value(&pin.rec, index, new_val, os) {
                     Ok(raised) => {
                         if raised {
@@ -8992,28 +9081,7 @@ fn pump_fast_semsurf_waiters_inner(
                         }
                     }
                     Err(st) => {
-                        let retired_on_cancel = {
-                            let _guard = FastSemSurfLockGuard::acquire();
-                            let w = unsafe {
-                                &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i]
-                            };
-                            if w.active && w.order == order {
-                                w.firing = false;
-                                if w.cancel_requested {
-                                    w.active = false;
-                                    w.satisfied = false;
-                                    w.cancel_requested = false;
-                                    FAST_SEMSURF_WAITER_COUNT
-                                        .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
-                            }
-                        };
-                        if retired_on_cancel {
+                        if rollback_firing_waiter(i, order, false) {
                             update_fast_semsurf_threshold(pin.idx, &pin.rec, index, os);
                         } else if st == ST_BUSY_RETRY {
                             need_rm_kick = true;
@@ -9059,34 +9127,7 @@ fn pump_fast_semsurf_waiters_inner(
                     }
                     KcbQueueOutcome::Stopped => {}
                     KcbQueueOutcome::Full => {
-                        let retired_on_cancel = {
-                            let _guard = FastSemSurfLockGuard::acquire();
-                            let w = unsafe {
-                                &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[i]
-                            };
-                            if w.active && w.order == order {
-                                w.firing = false;
-                                if w.cancel_requested {
-                                    // Concurrent UNREGISTER_WAITER returned ST_OBJECT_NOT_FOUND
-                                    // while we were attempting to enqueue; retire instead of
-                                    // retrying so the callback never fires after cancel.
-                                    w.active = false;
-                                    w.satisfied = false;
-                                    w.cancel_requested = false;
-                                    FAST_SEMSURF_WAITER_COUNT
-                                        .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
-                                    true
-                                } else {
-                                    // Preserve satisfaction so a later lower SET_VALUE cannot
-                                    // prevent delivery of an already-satisfied waiter's callback.
-                                    w.satisfied = true;
-                                    w.new_val = 0;
-                                    false
-                                }
-                            } else {
-                                false
-                            }
-                        };
+                        let retired_on_cancel = rollback_firing_waiter(i, order, true);
                         update_fast_semsurf_threshold(pin.idx, &pin.rec, index, os);
                         if !retired_on_cancel {
                             need_rm_kick = true;
@@ -9316,6 +9357,8 @@ fn fast_semsurf_control_with(
                         let w = &mut waiters[s];
                         w.active = true;
                         w.firing = false;
+                        w.satisfied = false;
+                        w.cancel_requested = false;
                         w.direct_cb = direct_cb;
                         w.threshold_pending = false;
                         w.surf_slot = pin.idx as u16;
@@ -9379,28 +9422,39 @@ fn fast_semsurf_control_with(
             if let Ok(cur2) = read_fast_semsurf_value(&pin.rec, index, os) {
                 if cur2 >= wait_val {
                     let need_write = new_val != 0 && new_val > cur2;
-                    let claimed = {
+                    let (claimed, do_write) = {
                         let _guard = FastSemSurfLockGuard::acquire();
                         let w = unsafe {
                             &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))[w_slot]
                         };
                         if w.active && !w.firing && w.order == my_order {
-                            if need_write {
-                                w.firing = true;
+                            if w.satisfied {
+                                // Another pump already committed the auto-update and rolled
+                                // back on KCB Full; leave it for the pump retry so we never
+                                // double-write `new_val` or return `ST_ALREADY_SIGNALLED`.
+                                (false, false)
                             } else {
-                                w.active = false;
-                                FAST_SEMSURF_WAITER_COUNT
-                                    .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                                let do_write = need_write && w.new_val != 0;
+                                if do_write {
+                                    w.firing = true;
+                                    w.cancel_requested = false;
+                                } else {
+                                    w.active = false;
+                                    w.satisfied = false;
+                                    w.cancel_requested = false;
+                                    FAST_SEMSURF_WAITER_COUNT
+                                        .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+                                }
+                                (true, do_write)
                             }
-                            true
                         } else {
-                            false
+                            (false, false)
                         }
                     };
                     if claimed {
                         let sid = pin.rec.semsurf_id;
                         let mut wrote = false;
-                        if need_write {
+                        if do_write {
                             match raise_fast_semsurf_value(&pin.rec, index, new_val, os) {
                                 Ok(raised) => {
                                     wrote = raised;
@@ -9412,23 +9466,19 @@ fn fast_semsurf_control_with(
                                     if w.active && w.order == my_order {
                                         w.active = false;
                                         w.firing = false;
+                                        w.satisfied = false;
+                                        w.cancel_requested = false;
                                         FAST_SEMSURF_WAITER_COUNT
                                             .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                                     }
                                 }
                                 Err(ST_BUSY_RETRY) => {
-                                    {
-                                        let _guard = FastSemSurfLockGuard::acquire();
-                                        let w = unsafe {
-                                            &mut (*core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS))
-                                                [w_slot]
-                                        };
-                                        if w.active && w.order == my_order {
-                                            w.firing = false;
-                                        }
+                                    if rollback_firing_waiter(w_slot, my_order, false) {
+                                        update_fast_semsurf_threshold(pin.idx, &pin.rec, index, os);
+                                    } else {
+                                        schedule_engine_events_now();
                                     }
                                     drop(pin);
-                                    schedule_engine_events_now();
                                     return Some(0);
                                 }
                                 Err(st) => {
@@ -9441,6 +9491,8 @@ fn fast_semsurf_control_with(
                                         if w.active && w.order == my_order {
                                             w.active = false;
                                             w.firing = false;
+                                            w.satisfied = false;
+                                            w.cancel_requested = false;
                                             FAST_SEMSURF_WAITER_COUNT
                                                 .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                                         }
@@ -9524,6 +9576,8 @@ fn fast_semsurf_control_with(
             if index >= pin.rec.slots {
                 return Some(ST_OUT_OF_RANGE);
             }
+            let overflowed = FAST_SEMSURF_WAITERS_OVERFLOWED
+                .load(core::sync::atomic::Ordering::Acquire);
             let removed = {
                 let _guard = FastSemSurfLockGuard::acquire();
                 let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
@@ -9559,10 +9613,13 @@ fn fast_semsurf_control_with(
                         .fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
                     true
                 } else {
-                    if let Some((_, idx)) = first_firing {
-                        // Waiter is mid-fire: mark cancel_requested so a Full/retry rollback
-                        // retires it instead of firing its callback after ST_OBJECT_NOT_FOUND.
-                        waiters[idx].cancel_requested = true;
+                    // Only mark a firing fast waiter canceled when no RM fallback can remove
+                    // a different same-key RM waiter (if overflowed, post_dispatch marks the
+                    // firing fast waiter only if RM unregister also returns ST_OBJECT_NOT_FOUND).
+                    if !overflowed {
+                        if let Some((_, idx)) = first_firing {
+                            waiters[idx].cancel_requested = true;
+                        }
                     }
                     false
                 }
@@ -9571,7 +9628,7 @@ fn fast_semsurf_control_with(
                 update_fast_semsurf_threshold(pin.idx, &pin.rec, index, os);
                 return Some(0);
             }
-            if FAST_SEMSURF_WAITERS_OVERFLOWED.load(core::sync::atomic::Ordering::Acquire) {
+            if overflowed {
                 return None;
             }
             Some(ST_OBJECT_NOT_FOUND)
@@ -14310,5 +14367,85 @@ mod tests {
             &mut os
         ));
         assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), 0);
+
+        // 6. Reused waiter slot after unpublish MUST reset `satisfied` and `cancel_requested`:
+        //    poison slot 0 inactive with satisfied=true, register a waiter with wait_val=100
+        //    while slot value is 0 -> next pump MUST NOT spuriously fire it!
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
+            waiters[0].active = false;
+            waiters[0].satisfied = true;
+            waiters[0].cancel_requested = true;
+        }
+        os.wr64(0x1001, 0, 0);
+        reg[0..8].copy_from_slice(&0u64.to_le_bytes());
+        reg[8..16].copy_from_slice(&100u64.to_le_bytes());
+        reg[16..24].copy_from_slice(&0u64.to_le_bytes());
+        reg[24..32].copy_from_slice(&(kcb.as_ptr() as usize as u64).to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(
+                0xc1d5_0001,
+                0x000b_0501,
+                0x00da_0003,
+                &mut reg,
+                false,
+                &mut os
+            ),
+            Some(0)
+        );
+        assert!(!pump_fast_semsurf_waiters_inner(
+            Some(0x205),
+            None,
+            false,
+            true,
+            &mut os
+        ));
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
+        assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), 0);
+
+        // 7. Overflowed fast table: UNREGISTER_WAITER returns None (RM fallback) WITHOUT
+        //    marking a firing fast waiter canceled; only mark_firing_fast_waiter_canceled()
+        //    (invoked on RM ST_OBJECT_NOT_FOUND) sets cancel_requested=true!
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
+            waiters[0].firing = true;
+        }
+        FAST_SEMSURF_WAITERS_OVERFLOWED.store(true, Ordering::Release);
+        let mut u = [0u8; 24];
+        u[0..8].copy_from_slice(&0u64.to_le_bytes());
+        u[8..16].copy_from_slice(&100u64.to_le_bytes());
+        u[16..24].copy_from_slice(&(kcb.as_ptr() as usize as u64).to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(
+                0xc1d5_0001,
+                0x000b_0501,
+                0x00da_0005,
+                &mut u,
+                false,
+                &mut os
+            ),
+            None
+        );
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
+            assert!(!waiters[0].cancel_requested);
+        }
+        mark_firing_fast_waiter_canceled(
+            0xc1d5_0001,
+            0x000b_0501,
+            0,
+            100,
+            kcb.as_ptr() as usize as u64,
+        );
+        assert!(rollback_firing_waiter(
+            0,
+            unsafe { (*core::ptr::addr_of!(FAST_SEMSURF_WAITERS))[0].order },
+            false
+        ));
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
+        FAST_SEMSURF_WAITERS_OVERFLOWED.store(false, Ordering::Release);
     }
 }
