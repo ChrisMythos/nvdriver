@@ -428,12 +428,20 @@ struct nv_rs_drm_crtc {
 	u32 gamma_lut_len;
 	s32 ctm_csc[3][4];
 	u64 color_seq;
+	struct drm_pending_vblank_event *pending_color_event;
+	struct nv_rs_kms_color_state pending_color_req;
+	struct drm_property_blob *pending_degamma_blob;
+	struct drm_property_blob *pending_gamma_blob;
+	struct delayed_work color_retry_work;
+	u32 color_retry_attempts;
+	bool pending_color_valid;
 };
 
 struct nv_rs_drm_connector {
 	struct drm_connector base;
 	struct drm_encoder encoder;
 	struct nv_rs_kms_connector_info info;
+	spinlock_t vrr_lock;
 	bool vrr_prop_attached;
 	bool vrr_capable;
 	u16 vrr_min_hz;
@@ -452,6 +460,7 @@ struct nv_rs_drm_device {
 	u32 num_connectors;
 	bool mode_config_inited;
 	bool removing;
+	struct work_struct vrr_reconcile_work;
 	u64 modifiers[8];
 	struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
 	struct drm_plane primary_planes[NV_RS_KMS_MAX_HEADS];
@@ -3647,6 +3656,110 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 	return 0;
 }
 
+static void nv_rs_crtc_publish_color_state(struct nv_rs_drm_crtc *nv_crtc,
+					   const struct nv_rs_kms_color_state *color)
+{
+	nv_crtc->degamma_lut_enabled = color->degamma_enabled != 0;
+	nv_crtc->degamma_lut_len = color->degamma_len;
+	nv_crtc->gamma_lut_enabled = color->gamma_enabled != 0;
+	nv_crtc->gamma_lut_len = color->gamma_len;
+	nv_crtc->ctm_enabled = color->ctm_enabled != 0;
+	memcpy(nv_crtc->ctm_csc, color->ctm_csc, sizeof(nv_crtc->ctm_csc));
+	nv_crtc->color_seq++;
+	nv_crtc->color_dirty = false;
+}
+
+static void nv_rs_crtc_clear_pending_color_locked(struct nv_rs_drm_crtc *nv_crtc)
+{
+	if (nv_crtc->pending_degamma_blob) {
+		drm_property_blob_put(nv_crtc->pending_degamma_blob);
+		nv_crtc->pending_degamma_blob = NULL;
+	}
+	if (nv_crtc->pending_gamma_blob) {
+		drm_property_blob_put(nv_crtc->pending_gamma_blob);
+		nv_crtc->pending_gamma_blob = NULL;
+	}
+	memset(&nv_crtc->pending_color_req, 0, sizeof(nv_crtc->pending_color_req));
+	nv_crtc->color_retry_attempts = 0;
+	nv_crtc->pending_color_valid = false;
+}
+
+static void nv_rs_crtc_deliver_event_locked(struct drm_crtc *crtc,
+					    struct drm_pending_vblank_event *ev)
+{
+	if (!ev)
+		return;
+	if (drm_crtc_vblank_get(crtc) == 0)
+		drm_crtc_arm_vblank_event(crtc, ev);
+	else
+		drm_crtc_send_vblank_event(crtc, ev);
+}
+
+static void nv_rs_crtc_flush_pending_color_event(struct drm_crtc *crtc, bool cancel)
+{
+	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+	struct drm_pending_vblank_event *ev;
+	unsigned long flags;
+
+	if (!crtc->dev)
+		return;
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	ev = nv_crtc->pending_color_event;
+	nv_crtc->pending_color_event = NULL;
+	if (ev) {
+		if (cancel)
+			drm_event_cancel_free(crtc->dev, &ev->base);
+		else
+			nv_rs_crtc_deliver_event_locked(crtc, ev);
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+
+static int nv_rs_crtc_build_color_req(struct nv_rs_drm_crtc *nv_crtc,
+				      const struct drm_crtc_state *crtc_state,
+				      struct nv_rs_kms_color_state *color)
+{
+	memset(color, 0, sizeof(*color));
+	color->head = nv_crtc->head;
+
+	if (crtc_state->degamma_lut && crtc_state->degamma_lut->data &&
+	    crtc_state->degamma_lut->length >= sizeof(struct drm_color_lut)) {
+		u32 entries = (u32)(crtc_state->degamma_lut->length /
+				    sizeof(struct drm_color_lut));
+
+		if (entries <= NV_RS_KMS_LUT_MAX_ENTRIES) {
+			color->degamma_enabled = 1;
+			color->degamma_len = entries;
+			color->degamma_lut =
+				(const struct nv_rs_kms_lut_entry *)crtc_state->degamma_lut->data;
+		}
+	}
+
+	if (crtc_state->gamma_lut && crtc_state->gamma_lut->data &&
+	    crtc_state->gamma_lut->length >= sizeof(struct drm_color_lut)) {
+		u32 entries = (u32)(crtc_state->gamma_lut->length /
+				    sizeof(struct drm_color_lut));
+
+		if (entries <= NV_RS_KMS_LUT_MAX_ENTRIES) {
+			color->gamma_enabled = 1;
+			color->gamma_len = entries;
+			color->gamma_lut =
+				(const struct nv_rs_kms_lut_entry *)crtc_state->gamma_lut->data;
+		}
+	}
+
+	if (crtc_state->ctm && crtc_state->ctm->data &&
+	    crtc_state->ctm->length == sizeof(struct drm_color_ctm)) {
+		const struct drm_color_ctm *drm_ctm =
+			(const struct drm_color_ctm *)crtc_state->ctm->data;
+
+		if (nv_rs_drm_ctm_to_csc(drm_ctm->matrix, &color->ctm_csc[0][0]) != 0)
+			return -EINVAL;
+		color->ctm_enabled = 1;
+	}
+	return 0;
+}
+
 static noinline int nv_rs_crtc_apply_color_mgmt(struct nv_rs_drm_device *nv_dev,
 						struct nv_rs_drm_crtc *nv_crtc,
 						const struct drm_crtc_state *crtc_state)
@@ -3658,44 +3771,9 @@ static noinline int nv_rs_crtc_apply_color_mgmt(struct nv_rs_drm_device *nv_dev,
 	    !nv_kms.set_lut)
 		return -EOPNOTSUPP;
 
-	memset(&color, 0, sizeof(color));
-	color.head = nv_crtc->head;
-
-	if (crtc_state->degamma_lut && crtc_state->degamma_lut->data &&
-	    crtc_state->degamma_lut->length >= sizeof(struct drm_color_lut)) {
-		u32 entries = (u32)(crtc_state->degamma_lut->length /
-				    sizeof(struct drm_color_lut));
-
-		if (entries <= NV_RS_KMS_LUT_MAX_ENTRIES) {
-			color.degamma_enabled = 1;
-			color.degamma_len = entries;
-			color.degamma_lut =
-				(const struct nv_rs_kms_lut_entry *)crtc_state->degamma_lut->data;
-		}
-	}
-
-	if (crtc_state->gamma_lut && crtc_state->gamma_lut->data &&
-	    crtc_state->gamma_lut->length >= sizeof(struct drm_color_lut)) {
-		u32 entries = (u32)(crtc_state->gamma_lut->length /
-				    sizeof(struct drm_color_lut));
-
-		if (entries <= NV_RS_KMS_LUT_MAX_ENTRIES) {
-			color.gamma_enabled = 1;
-			color.gamma_len = entries;
-			color.gamma_lut =
-				(const struct nv_rs_kms_lut_entry *)crtc_state->gamma_lut->data;
-		}
-	}
-
-	if (crtc_state->ctm && crtc_state->ctm->data &&
-	    crtc_state->ctm->length == sizeof(struct drm_color_ctm)) {
-		const struct drm_color_ctm *drm_ctm =
-			(const struct drm_color_ctm *)crtc_state->ctm->data;
-
-		if (nv_rs_drm_ctm_to_csc(drm_ctm->matrix, &color.ctm_csc[0][0]) != 0)
-			return -EINVAL;
-		color.ctm_enabled = 1;
-	}
+	rc = nv_rs_crtc_build_color_req(nv_crtc, crtc_state, &color);
+	if (rc != 0)
+		return rc;
 
 	rc = nv_kms.set_lut(nv_dev->kms_dev, &color);
 	if (rc != 0) {
@@ -3705,15 +3783,47 @@ static noinline int nv_rs_crtc_apply_color_mgmt(struct nv_rs_drm_device *nv_dev,
 	}
 
 	/* Only publish cached color state and clear dirty once the KMS backend succeeded. */
-	nv_crtc->degamma_lut_enabled = color.degamma_enabled != 0;
-	nv_crtc->degamma_lut_len = color.degamma_len;
-	nv_crtc->gamma_lut_enabled = color.gamma_enabled != 0;
-	nv_crtc->gamma_lut_len = color.gamma_len;
-	nv_crtc->ctm_enabled = color.ctm_enabled != 0;
-	memcpy(nv_crtc->ctm_csc, color.ctm_csc, sizeof(nv_crtc->ctm_csc));
-	nv_crtc->color_seq++;
-	nv_crtc->color_dirty = false;
+	nv_rs_crtc_publish_color_state(nv_crtc, &color);
 	return 0;
+}
+
+static void nv_rs_crtc_color_retry_work_fn(struct work_struct *work)
+{
+	struct nv_rs_drm_crtc *nv_crtc =
+		container_of(work, struct nv_rs_drm_crtc, color_retry_work.work);
+	struct drm_crtc *crtc = &nv_crtc->base;
+	struct nv_rs_drm_device *nv_dev = crtc->dev ? to_nv_drm_dev(crtc->dev) : NULL;
+	int rc;
+
+	if (!nv_dev)
+		return;
+	mutex_lock(&nv_crtc->cursor_lock);
+	if (READ_ONCE(nv_dev->removing) || !nv_dev->kms_dev || !nv_kms.set_lut ||
+	    !nv_crtc->pending_color_valid || !nv_crtc->color_dirty) {
+		nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+		mutex_unlock(&nv_crtc->cursor_lock);
+		nv_rs_crtc_flush_pending_color_event(crtc, true);
+		return;
+	}
+	rc = nv_kms.set_lut(nv_dev->kms_dev, &nv_crtc->pending_color_req);
+	if (rc == 0) {
+		nv_rs_crtc_publish_color_state(nv_crtc, &nv_crtc->pending_color_req);
+		nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+		mutex_unlock(&nv_crtc->cursor_lock);
+		nv_rs_crtc_flush_pending_color_event(crtc, false);
+		return;
+	}
+	if (rc == -EBUSY && nv_crtc->color_retry_attempts < 50U &&
+	    !READ_ONCE(nv_dev->removing) && nv_rs_fence_wq) {
+		nv_crtc->color_retry_attempts++;
+		queue_delayed_work(nv_rs_fence_wq, &nv_crtc->color_retry_work,
+				   msecs_to_jiffies(2));
+		mutex_unlock(&nv_crtc->cursor_lock);
+		return;
+	}
+	nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+	mutex_unlock(&nv_crtc->cursor_lock);
+	nv_rs_crtc_flush_pending_color_event(crtc, true);
 }
 
 static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
@@ -3731,10 +3841,13 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct nv_rs_kms_head_commit commit;
 
 	(void)state;
+	cancel_delayed_work_sync(&nv_crtc->color_retry_work);
 	to_nv_crtc(crtc)->vrr_enabled = false;
 	/* Detach scanout window and wait for Core UPDATE completion before
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
 	mutex_lock(&nv_crtc->cursor_lock);
+	nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+	nv_rs_crtc_flush_pending_color_event(crtc, true);
 	if (nv_dev->kms_dev) {
 		int rc = 0, tries;
 
@@ -3765,7 +3878,9 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct nv_rs_kms_head_commit commit;
 	unsigned long flags;
 	int head_commit_rc = 0;
+	int color_rc = 0;
 	bool head_applied = true;
+	bool color_attempted = false;
 
 	if (crtc_state &&
 	    (crtc_state->color_mgmt_changed ||
@@ -3785,16 +3900,22 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		commit.enable = 1;
 		commit.tearing = crtc_state->async_flip ? 1 : 0;
 
-		/* Resolve active connector's dpy_id, signal type, SOR index, and VRR cap. */
+		/* Resolve active connector's dpy_id, signal type, SOR index, and VRR cap
+		 * as one synchronized snapshot so a concurrent EDID/disconnect update
+		 * cannot split vrr_capable from vrr_min_hz. */
 		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
 			struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
 
 			if (nv_conn->base.state && nv_conn->base.state->crtc == crtc) {
+				unsigned long vflags;
+
 				commit.dpy_id = nv_conn->info.dpy_id;
 				commit.connector_type = nv_conn->info.type;
 				commit.sor_index = nv_conn->info.sor_index;
+				spin_lock_irqsave(&nv_conn->vrr_lock, vflags);
 				conn_vrr_capable = nv_conn->vrr_capable;
 				conn_vrr_min_hz = nv_conn->vrr_min_hz;
+				spin_unlock_irqrestore(&nv_conn->vrr_lock, vflags);
 				break;
 			}
 		}
@@ -3879,15 +4000,58 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	}
 
 	if (head_applied && crtc_state && crtc_state->active &&
-	    nv_crtc->color_dirty && nv_crtc->color_mgmt_supported)
-		(void)nv_rs_crtc_apply_color_mgmt(nv_dev, nv_crtc, crtc_state);
+	    nv_crtc->color_dirty && nv_crtc->color_mgmt_supported) {
+		mutex_lock(&nv_crtc->cursor_lock);
+		color_attempted = true;
+		color_rc = nv_rs_crtc_apply_color_mgmt(nv_dev, nv_crtc, crtc_state);
+		if (color_rc == 0) {
+			nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+			mutex_unlock(&nv_crtc->cursor_lock);
+			nv_rs_crtc_flush_pending_color_event(crtc, false);
+		} else if (color_rc == -EBUSY &&
+			   nv_rs_crtc_build_color_req(nv_crtc, crtc_state,
+						      &nv_crtc->pending_color_req) == 0) {
+			/* Hold the completion event until deferred retry actually applies
+			 * the requested CTM/LUT, rather than reporting success early. */
+			struct drm_pending_vblank_event *stale = NULL;
+
+			if (nv_crtc->pending_degamma_blob)
+				drm_property_blob_put(nv_crtc->pending_degamma_blob);
+			if (nv_crtc->pending_gamma_blob)
+				drm_property_blob_put(nv_crtc->pending_gamma_blob);
+			nv_crtc->pending_degamma_blob = crtc_state->degamma_lut ?
+				drm_property_blob_get(crtc_state->degamma_lut) : NULL;
+			nv_crtc->pending_gamma_blob = crtc_state->gamma_lut ?
+				drm_property_blob_get(crtc_state->gamma_lut) : NULL;
+			nv_crtc->color_retry_attempts = 0;
+			nv_crtc->pending_color_valid = true;
+			if (crtc_state->event) {
+				spin_lock_irqsave(&crtc->dev->event_lock, flags);
+				stale = nv_crtc->pending_color_event;
+				nv_crtc->pending_color_event = crtc_state->event;
+				crtc_state->event = NULL;
+				if (stale)
+					drm_event_cancel_free(crtc->dev, &stale->base);
+				spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+			}
+			if (!READ_ONCE(nv_dev->removing) && nv_rs_fence_wq)
+				mod_delayed_work(nv_rs_fence_wq, &nv_crtc->color_retry_work,
+						 msecs_to_jiffies(2));
+			mutex_unlock(&nv_crtc->cursor_lock);
+			return;
+		} else {
+			nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+			mutex_unlock(&nv_crtc->cursor_lock);
+			nv_rs_crtc_flush_pending_color_event(crtc, true);
+		}
+	}
 
 	if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (drm_crtc_vblank_get(crtc) == 0)
-			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
+		if (color_attempted && color_rc != 0)
+			drm_event_cancel_free(crtc->dev, &crtc_state->event->base);
 		else
-			drm_crtc_send_vblank_event(crtc, crtc_state->event);
+			nv_rs_crtc_deliver_event_locked(crtc, crtc_state->event);
 		crtc_state->event = NULL;
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
@@ -3955,24 +4119,138 @@ static bool nv_rs_conn_hw_supports_vrr(struct nv_rs_drm_device *nv_dev,
 	return false;
 }
 
+static void nv_rs_drm_vrr_reconcile_work_fn(struct work_struct *work)
+{
+	struct nv_rs_drm_device *nv_dev =
+		container_of(work, struct nv_rs_drm_device, vrr_reconcile_work);
+	struct drm_device *dev = nv_dev->dev;
+	u32 hi;
+
+	if (!dev || !nv_dev->kms_dev || READ_ONCE(nv_dev->removing))
+		return;
+
+	drm_modeset_lock_all(dev);
+	for (hi = 0; hi < nv_dev->num_heads && !READ_ONCE(nv_dev->removing); hi++) {
+		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[hi];
+		struct drm_crtc *crtc = &nv_crtc->base;
+		struct drm_crtc_state *crtc_state = crtc->state;
+		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
+		struct drm_plane_state *cs = crtc->cursor ? crtc->cursor->state : NULL;
+		struct nv_rs_drm_connector *active_conn = NULL;
+		struct nv_rs_kms_head_commit commit;
+		bool conn_vrr_capable = false;
+		unsigned long vflags;
+		u32 ci;
+		int rc;
+
+		if (!crtc_state || !crtc_state->active || !nv_crtc->vrr_enabled)
+			continue;
+
+		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
+			struct nv_rs_drm_connector *c = &nv_dev->connectors[ci];
+
+			if (c->base.state && c->base.state->crtc == crtc) {
+				active_conn = c;
+				break;
+			}
+		}
+		if (!active_conn)
+			continue;
+
+		/* Re-check current connector's synchronized VRR capability so a recovered
+		 * or replaced VRR-capable display is never torn down by stale work. */
+		spin_lock_irqsave(&active_conn->vrr_lock, vflags);
+		conn_vrr_capable = active_conn->vrr_capable;
+		spin_unlock_irqrestore(&active_conn->vrr_lock, vflags);
+		if (conn_vrr_capable)
+			continue;
+
+		memset(&commit, 0, sizeof(commit));
+		commit.head = nv_crtc->head;
+		commit.enable = 1;
+		commit.dpy_id = active_conn->info.dpy_id;
+		commit.connector_type = active_conn->info.type;
+		commit.sor_index = active_conn->info.sor_index;
+		commit.vrr_enabled = 0;
+		commit.vrr_min_hz = 0;
+		commit.mode.pixel_clock_khz = crtc_state->adjusted_mode.clock;
+		commit.mode.hdisplay = crtc_state->adjusted_mode.hdisplay;
+		commit.mode.hsync_start = crtc_state->adjusted_mode.hsync_start;
+		commit.mode.hsync_end = crtc_state->adjusted_mode.hsync_end;
+		commit.mode.htotal = crtc_state->adjusted_mode.htotal;
+		commit.mode.vdisplay = crtc_state->adjusted_mode.vdisplay;
+		commit.mode.vsync_start = crtc_state->adjusted_mode.vsync_start;
+		commit.mode.vsync_end = crtc_state->adjusted_mode.vsync_end;
+		commit.mode.vtotal = crtc_state->adjusted_mode.vtotal;
+		commit.mode.flags = crtc_state->adjusted_mode.flags;
+		if (ps && ps->fb) {
+			struct nv_rs_drm_fb *nv_fb = to_nv_fb(ps->fb);
+
+			commit.fb_width = ps->fb->width;
+			commit.fb_height = ps->fb->height;
+			commit.fb_pitch = ps->fb->pitches[0];
+			commit.fb_format = ps->fb->format ? ps->fb->format->format : 0;
+			commit.fb_modifier = nv_fb->has_modifier ?
+					     ps->fb->modifier : DRM_FORMAT_MOD_INVALID;
+			commit.fb_offset = ps->fb->offsets[0];
+			if (nv_fb->nv_gem) {
+				if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
+				    nv_fb->nv_gem->import_sgt &&
+				    nv_fb->nv_gem->import_sgt->nents == 1 &&
+				    nv_fb->nv_gem->import_sgt->sgl)
+					commit.primary_dma_addr =
+						sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
+				else if (nv_fb->nv_gem->kms_mem)
+					commit.primary_mem = nv_fb->nv_gem->kms_mem;
+			}
+		}
+		mutex_lock(&nv_crtc->cursor_lock);
+		if (cs && cs->fb && cs->visible) {
+			struct nv_rs_drm_fb *cur_fb = to_nv_fb(cs->fb);
+
+			commit.cursor_x = cs->crtc_x;
+			commit.cursor_y = cs->crtc_y;
+			commit.cursor_w = cs->crtc_w;
+			commit.cursor_h = cs->crtc_h;
+			if (cur_fb->nv_gem && cur_fb->nv_gem->kms_mem)
+				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
+		}
+		rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+		if (commit.out_scanout_applied != 0)
+			nv_crtc->vrr_enabled = false;
+		if (rc != 0)
+			pr_warn_ratelimited("nvidia_rs_drm: head %u VRR teardown reconciliation failed (%d)\n",
+					    nv_crtc->head, rc);
+		mutex_unlock(&nv_crtc->cursor_lock);
+	}
+	drm_modeset_unlock_all(dev);
+}
+
 static void nv_rs_conn_update_vrr_capable(struct nv_rs_drm_connector *nv_conn,
 					  const u8 *edid_buf, u32 edid_len)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(nv_conn->base.dev);
+	unsigned long vflags;
 	u16 min_hz = 0, max_hz = 0;
 	bool capable = false;
+	bool was_capable;
 
 	if (edid_buf && edid_len >= 128 && nv_rs_conn_hw_supports_vrr(nv_dev, nv_conn))
 		capable = nv_rs_drm_parse_edid_vrr(nv_conn->info.type, edid_buf, edid_len,
 						   nv_conn->info.dp_msa_timing_par_ignored,
 						   &min_hz, &max_hz) != 0;
+	spin_lock_irqsave(&nv_conn->vrr_lock, vflags);
+	was_capable = nv_conn->vrr_capable;
 	nv_conn->vrr_capable = capable;
 	nv_conn->vrr_min_hz = capable ? min_hz : 0;
 	nv_conn->vrr_max_hz = capable ? max_hz : 0;
+	spin_unlock_irqrestore(&nv_conn->vrr_lock, vflags);
 #if defined(NV_RS_HAVE_DRM_VRR_CAPABLE_PROP) || !defined(NV_RS_KBUILD_PROBED)
 	if (nv_conn->vrr_prop_attached)
 		drm_connector_set_vrr_capable_property(&nv_conn->base, capable);
 #endif
+	if (was_capable && !capable && !READ_ONCE(nv_dev->removing) && nv_rs_fence_wq)
+		queue_work(nv_rs_fence_wq, &nv_dev->vrr_reconcile_work);
 }
 
 static int nv_rs_conn_get_modes(struct drm_connector *connector)
@@ -4056,13 +4334,7 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 	}
 	if (!nv_conn->info.connected) {
 		nv_conn->info.dp_msa_timing_par_ignored = 0;
-		nv_conn->vrr_capable = false;
-		nv_conn->vrr_min_hz = 0;
-		nv_conn->vrr_max_hz = 0;
-#if defined(NV_RS_HAVE_DRM_VRR_CAPABLE_PROP) || !defined(NV_RS_KBUILD_PROBED)
-		if (nv_conn->vrr_prop_attached)
-			drm_connector_set_vrr_capable_property(connector, false);
-#endif
+		nv_rs_conn_update_vrr_capable(nv_conn, NULL, 0);
 		return connector_status_disconnected;
 	}
 	return connector_status_connected;
@@ -4196,6 +4468,8 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 
 		nv_dev->crtcs[i].head = i;
 		mutex_init(&nv_dev->crtcs[i].cursor_lock);
+		INIT_DELAYED_WORK(&nv_dev->crtcs[i].color_retry_work,
+				  nv_rs_crtc_color_retry_work_fn);
 		ret = drm_crtc_init_with_planes(dev, &nv_dev->crtcs[i].base,
 						&nv_dev->primary_planes[i],
 						&nv_dev->cursor_planes[i],
@@ -4280,6 +4554,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 				       : DRM_MODE_ENCODER_TMDS;
 
 		nv_conn->info = conns[i];
+		spin_lock_init(&nv_conn->vrr_lock);
 		nv_conn->encoder.possible_crtcs = conns[i].possible_heads
 							  ? conns[i].possible_heads
 							  : ((1U << nv_dev->num_heads) - 1U);
@@ -4304,7 +4579,11 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		drm_connector_attach_encoder(&nv_conn->base, &nv_conn->encoder);
 #if defined(NV_RS_HAVE_DRM_VRR_CAPABLE_PROP) || !defined(NV_RS_KBUILD_PROBED)
 		if (nv_rs_conn_hw_supports_vrr(nv_dev, nv_conn)) {
-			drm_connector_attach_vrr_capable_property(&nv_conn->base);
+			ret = drm_connector_attach_vrr_capable_property(&nv_conn->base);
+			if (ret) {
+				kfree(conns);
+				goto err_cleanup;
+			}
 			nv_conn->vrr_prop_attached = true;
 		}
 #endif
@@ -4312,6 +4591,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	nv_dev->num_connectors = conn_count;
 	kfree(conns);
 
+	INIT_WORK(&nv_dev->vrr_reconcile_work, nv_rs_drm_vrr_reconcile_work_fn);
 	drm_mode_config_reset(dev);
 	mutex_lock(&dev->mode_config.mutex);
 	for (i = 0; i < nv_dev->num_connectors; i++) {
@@ -4358,12 +4638,32 @@ static void nv_rs_drm_postclose(struct drm_device *dev, struct drm_file *file_pr
 	file_priv->driver_priv = NULL;
 }
 
+static void nv_rs_drm_cancel_async_work(struct nv_rs_drm_device *nv_dev)
+{
+	u32 i;
+
+	if (!nv_dev || !nv_dev->mode_config_inited)
+		return;
+	WRITE_ONCE(nv_dev->removing, true);
+	cancel_work_sync(&nv_dev->vrr_reconcile_work);
+	for (i = 0; i < nv_dev->num_heads; i++) {
+		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+
+		cancel_delayed_work_sync(&nv_crtc->color_retry_work);
+		mutex_lock(&nv_crtc->cursor_lock);
+		nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+		mutex_unlock(&nv_crtc->cursor_lock);
+		nv_rs_crtc_flush_pending_color_event(&nv_crtc->base, true);
+	}
+}
+
 static void nv_rs_drm_release(struct drm_device *dev)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 
 	if (!nv_dev)
 		return;
+	nv_rs_drm_cancel_async_work(nv_dev);
 	dev->dev_private = NULL;
 	if (nv_dev->mode_config_inited) {
 		drm_kms_helper_poll_fini(dev);
@@ -4560,6 +4860,7 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		return;
 	if (nv_dev->dev) {
 		drm_dev_unplug(nv_dev->dev);
+		nv_rs_drm_cancel_async_work(nv_dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(nv_dev->dev);
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
@@ -4616,6 +4917,7 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
 	if (dev) {
 		drm_dev_unplug(dev);
+		nv_rs_drm_cancel_async_work(found);
 		if (modeset)
 			drm_atomic_helper_shutdown(dev);
 	}

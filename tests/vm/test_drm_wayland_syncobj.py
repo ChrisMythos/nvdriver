@@ -20,6 +20,10 @@ KMS_ABI_H = ROOT / "kernel-open/nvidia-modeset/nv_rs_kms_abi.h"
 ABI_CHECKER = ROOT / "tools/check_drm_ioctl_abi.py"
 
 
+def cc_cmd() -> list[str]:
+    return shlex.split(os.environ.get("CC", "cc")) or ["cc"]
+
+
 def extract_function(source: str, signature_prefix: str) -> str:
     """Extract a complete C function definition starting with signature_prefix."""
     pos = 0
@@ -656,13 +660,40 @@ struct drm_plane { struct drm_plane_state *state; };
 struct drm_crtc { struct drm_device *dev; struct drm_plane *primary, *cursor; };
 struct drm_connector_state { struct drm_crtc *crtc; };
 struct drm_connector { struct drm_connector_state *state; };
+#include <stddef.h>
+struct drm_pending_event { int dummy; };
+struct drm_pending_vblank_event { struct drm_pending_event base; };
+struct work_struct { int dummy; };
+struct delayed_work { struct work_struct work; };
+static void *nv_rs_fence_wq = (void *)1;
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define READ_ONCE(x) (x)
+#define msecs_to_jiffies(ms) (ms)
+static int color_retry_queued = 0;
+static int color_retry_canceled = 0;
+static int event_sent_calls = 0;
+static int event_canceled_calls = 0;
+static inline bool mod_delayed_work(void *wq, struct delayed_work *dw, unsigned long d) {
+    (void)wq; (void)dw; (void)d; color_retry_queued++; return true;
+}
+static inline bool queue_delayed_work(void *wq, struct delayed_work *dw, unsigned long d) {
+    (void)wq; (void)dw; (void)d; color_retry_queued++; return true;
+}
+static inline bool cancel_delayed_work_sync(struct delayed_work *dw) {
+    (void)dw; color_retry_canceled++; return false;
+}
+static struct drm_property_blob *drm_property_blob_get(struct drm_property_blob *b) { return b; }
+static void drm_property_blob_put(struct drm_property_blob *b) { (void)b; }
+static void drm_event_cancel_free(struct drm_device *d, struct drm_pending_event *e) {
+    (void)d; (void)e; event_canceled_calls++;
+}
 struct drm_crtc_state {
     bool enable, active, active_changed, async_flip, vrr_enabled, color_mgmt_changed;
     struct drm_display_mode adjusted_mode;
     struct drm_property_blob *degamma_lut;
     struct drm_property_blob *ctm;
     struct drm_property_blob *gamma_lut;
-    void *event;
+    struct drm_pending_vblank_event *event;
 };
 typedef struct { struct drm_crtc_state crtc_state; bool needs_modeset; } nv_rs_drm_atomic_state_t;
 
@@ -681,16 +712,25 @@ struct nv_rs_drm_crtc {
     u32 gamma_lut_len;
     s32 ctm_csc[3][4];
     u64 color_seq;
+    struct drm_pending_vblank_event *pending_color_event;
+    struct nv_rs_kms_color_state pending_color_req;
+    struct drm_property_blob *pending_degamma_blob;
+    struct drm_property_blob *pending_gamma_blob;
+    struct delayed_work color_retry_work;
+    u32 color_retry_attempts;
+    bool pending_color_valid;
 };
 struct nv_rs_drm_connector {
     struct drm_connector base;
     struct nv_rs_kms_connector_info info;
+    int vrr_lock;
     bool vrr_capable;
     u16 vrr_min_hz, vrr_max_hz;
 };
 struct nv_rs_drm_device {
     void *kms_dev;
     u32 num_connectors;
+    bool removing;
     struct nv_rs_drm_connector connectors[NV_RS_KMS_MAX_CONNECTORS];
 };
 struct nv_rs_gem_object { int kind; void *kms_mem; struct sg_table *import_sgt; };
@@ -714,8 +754,8 @@ static void nv_rs_drm_mode_to_kms_timings(const struct drm_display_mode *m,
 }
 #define drm_crtc_vblank_off(c) (vblank_off_calls++)
 #define drm_crtc_vblank_get(c) 1
-#define drm_crtc_arm_vblank_event(c, e) ((void)0)
-#define drm_crtc_send_vblank_event(c, e) ((void)0)
+#define drm_crtc_arm_vblank_event(c, e) ((void)(c), (void)(e), event_sent_calls++)
+#define drm_crtc_send_vblank_event(c, e) ((void)(c), (void)(e), event_sent_calls++)
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
 #define WRITE_ONCE(x, val) ((x) = (val))
@@ -952,6 +992,32 @@ int main(void) {
     mock_commit_applied = 0;
     mock_commit_scanout_applied = 1;
 
+    /* -EBUSY on set_lut MUST hold the atomic completion event until deferred retry succeeds */
+    {
+        struct drm_pending_vblank_event ev = { 0 };
+        int sent_before = event_sent_calls;
+        int queued_before = color_retry_queued;
+        st.crtc_state.color_mgmt_changed = true;
+        st.crtc_state.ctm = &ctm_blob;
+        st.crtc_state.event = &ev;
+        mock_commit_rc = 0;
+        mock_commit_scanout_applied = 1;
+        mock_set_lut_rc = -EBUSY;
+        nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+        assert(st.crtc_state.event == NULL);
+        assert(event_sent_calls == sent_before);
+        assert(nv_crtc.pending_color_event == &ev && nv_crtc.pending_color_valid && nv_crtc.color_dirty);
+        assert(color_retry_queued == queued_before + 1);
+        /* Retry while still busy keeps event held */
+        nv_rs_crtc_color_retry_work_fn(&nv_crtc.color_retry_work.work);
+        assert(event_sent_calls == sent_before && nv_crtc.pending_color_event == &ev);
+        /* Retry succeeds -> publishes color state and delivers held event */
+        mock_set_lut_rc = 0;
+        nv_rs_crtc_color_retry_work_fn(&nv_crtc.color_retry_work.work);
+        assert(event_sent_calls == sent_before + 1);
+        assert(nv_crtc.pending_color_event == NULL && !nv_crtc.pending_color_valid && !nv_crtc.color_dirty);
+    }
+
     /* Disable clears vrr_enabled and retries transient -EIO (e.g. DP AUX teardown failure) up to 3x */
     nv_crtc.vrr_enabled = true;
     int commits_before_dis = commit_calls;
@@ -971,7 +1037,7 @@ def _discover_drm_uapi_compile_args() -> tuple[list[str], str, str]:
     def _probe(flags: list[str], drm_h: str, mode_h: str) -> bool:
         probe = f"#include <{drm_h}>\n#include <{mode_h}>\nint main(void) {{ return 0; }}\n"
         res = subprocess.run(
-            ["cc", "-std=gnu11", "-Wall", "-Werror", *flags, "-fsyntax-only", "-x", "c", "-"],
+            [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", *flags, "-fsyntax-only", "-x", "c", "-"],
             input=probe,
             capture_output=True,
             text=True,
@@ -1054,6 +1120,8 @@ int main(void) {
     assert(_Alignof(struct drm_nvidia_syncobj_get_syncfd_params) == 8);
     assert(offsetof(struct drm_nvidia_syncobj_get_syncfd_params, syncobj_handle) == 0);
     assert(offsetof(struct drm_nvidia_syncobj_get_syncfd_params, fd) == 4);
+    _Static_assert((typeof(((struct drm_nvidia_syncobj_get_syncfd_params *)0)->fd))(-1) < 0,
+                   "drm_nvidia_syncobj_get_syncfd_params.fd must be signed");
     assert(offsetof(struct drm_nvidia_syncobj_get_syncfd_params, syncobj_point) == 8);
     assert((unsigned long)DRM_IOCTL_NVIDIA_SYNCOBJ_GET_SYNCFD == 0xc010645eUL);
     return 0;
@@ -1063,7 +1131,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "abi_probe"
             subprocess.run(
-                ["cc", "-std=gnu11", "-Wall", "-Werror", *drm_cflags, "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", *drm_cflags, "-x", "c", "-", "-o", str(exe)],
                 input=probe_c,
                 text=True,
                 check=True,
@@ -1095,7 +1163,7 @@ int main(void) {
             for flags in ([], ["-DNV_RS_HAVE_DMA_FENCE_CHAIN_ALLOC"]):
                 with self.subTest(flags=flags):
                     subprocess.run(
-                        ["cc", "-std=gnu11", "-Wall", "-Werror", *flags, "-x", "c", "-", "-o", str(exe)],
+                        [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", *flags, "-x", "c", "-", "-o", str(exe)],
                         input="\n".join([SYNCOBJ_MOCK, funcs, SYNCOBJ_CASES]),
                         text=True,
                         check=True,
@@ -1113,7 +1181,13 @@ int main(void) {
         funcs = "\n".join(
             [
                 extract_function(source, "static int nv_rs_crtc_atomic_check("),
+                extract_function(source, "static void nv_rs_crtc_publish_color_state("),
+                extract_function(source, "static void nv_rs_crtc_clear_pending_color_locked("),
+                extract_function(source, "static void nv_rs_crtc_deliver_event_locked("),
+                extract_function(source, "static void nv_rs_crtc_flush_pending_color_event("),
+                extract_function(source, "static int nv_rs_crtc_build_color_req("),
                 extract_function(source, "static noinline int nv_rs_crtc_apply_color_mgmt("),
+                extract_function(source, "static void nv_rs_crtc_color_retry_work_fn("),
                 extract_function(source, "static void nv_rs_crtc_atomic_disable("),
                 extract_function(source, "static void nv_rs_crtc_atomic_flush("),
             ]
@@ -1121,7 +1195,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "color_vrr"
             subprocess.run(
-                ["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 input="\n".join([COLOR_VRR_MOCK, funcs, COLOR_VRR_CASES]),
                 text=True,
                 check=True,
@@ -1153,7 +1227,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "lut_abi"
             subprocess.run(
-                ["cc", "-std=gnu11", "-Wall", "-Werror", *drm_cflags, "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", *drm_cflags, "-x", "c", "-", "-o", str(exe)],
                 input=probe_c,
                 text=True,
                 check=True,
@@ -1641,7 +1715,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "semsurf_rm_test"
             subprocess.run(
-                ["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 input="\n".join([harness, funcs, cases]),
                 text=True,
                 check=True,
@@ -1918,7 +1992,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "modeset_init_head_luts_test"
             subprocess.run(
-                ["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 input="\n".join([harness, funcs, cases]),
                 text=True,
                 check=True,
@@ -1950,7 +2024,9 @@ int main(void) {
                 extract_function(source, "static int kms_vrr_dpy_head_ownership("),
                 extract_function(source, "static struct nv_rs_kms_vrr_cleanup *\nkms_vrr_find_pending_cleanup("),
                 extract_function(source, "static struct nv_rs_kms_vrr_cleanup *\nkms_vrr_alloc_cleanup_slot("),
+                extract_function(source, "static u32 kms_vrr_count_free_cleanup_slots("),
                 extract_function(source, "static bool kms_vrr_has_free_cleanup_slot("),
+                extract_function(source, "static bool kms_vrr_has_cleanup_slots_for_commit("),
                 extract_function(source, "static void kms_vrr_clear_slot_keep_park("),
                 extract_function(source, "static bool kms_vrr_record_pending_cleanup("),
                 extract_function(source, "static bool kms_hw_quiesce_heads_for_enable("),
@@ -3651,7 +3727,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "modeset_color_vrr_test"
             subprocess.run(
-                ["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 input="\n".join([harness, funcs, cases]),
                 text=True,
                 check=True,
@@ -4309,7 +4385,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "modeset_close_lut_retain_test"
             subprocess.run(
-                ["cc", "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", str(exe)],
                 input="\n".join([harness, funcs, cases]),
                 text=True,
                 check=True,
@@ -4449,7 +4525,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "modeset_dp_msa_probe_test"
             subprocess.run(
-                ["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 input="\n".join([harness, funcs, cases]),
                 text=True,
                 check=True,
@@ -4619,7 +4695,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "modeset_alloc_retain_vram_test"
             subprocess.run(
-                ["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 input="\n".join([harness, funcs, cases]),
                 text=True,
                 check=True,
@@ -5518,7 +5594,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "modeset_vrr_exit_drain_test"
             subprocess.run(
-                ["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 input="\n".join([harness, core_funcs, modeset_funcs, cases]),
                 text=True,
                 check=True,
@@ -5527,8 +5603,7 @@ int main(void) {
 
 
 
-def cc_cmd() -> list[str]:
-    return shlex.split(os.environ.get("CC", "cc")) or ["cc"]
+# cc_cmd() is defined near the top of this module so all fixtures honor CC.
 
 
 class TestDrmSemsurfRefcount(unittest.TestCase):

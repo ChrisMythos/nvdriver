@@ -45,6 +45,15 @@ static int query(void *dev, struct nv_rs_kms_connector_info *out, u32 capacity, 
     return query_error;
 }
 static const struct { __typeof__(&query) query_connectors; } nv_kms = { query };
+static void nv_rs_conn_update_vrr_capable(struct nv_rs_drm_connector *nv_conn,
+                                          const u8 *edid_buf, u32 edid_len) {
+    (void)edid_buf; (void)edid_len;
+    nv_conn->vrr_capable = false;
+    nv_conn->vrr_min_hz = 0;
+    nv_conn->vrr_max_hz = 0;
+    if (nv_conn->vrr_prop_attached)
+        drm_connector_set_vrr_capable_property(&nv_conn->base, false);
+}
 '''
 CASES = r'''
 int main(void) {

@@ -399,6 +399,11 @@ def build_drm_probe_body(include_620: bool = False) -> str:
             lines.append('    printf("      \\"fields\\": {\\n");')
             for j, field in enumerate(fields):
                 fcomma = "," if j + 1 < len(fields) else ""
+                if field == "fd":
+                    lines.append(
+                        f'    _Static_assert((typeof(((struct {struct_name} *)0)->{field}))(-1) < 0, '
+                        f'"struct {struct_name}.{field} must be signed");'
+                    )
                 lines.append(
                     f'    printf("        \\"{field}\\": {{\\"offset\\": %zu, \\"size\\": %zu}}{fcomma}\\n", '
                     f"offsetof(struct {struct_name}, {field}), "
