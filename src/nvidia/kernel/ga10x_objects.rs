@@ -2452,7 +2452,7 @@ pub(crate) fn set_work_submit_token_notif_index(
     object: u32,
     index: u32,
 ) -> u32 {
-    let Some(c) = g.objs.chan(client, object) else {
+    let Some(c) = g.objs.live_chan(client, object) else {
         return ST_OBJECT_NOT_FOUND;
     };
     // Clobbering slot 0 (NV_CHANNELGPFIFO_NOTIFICATION_TYPE_ERROR) is illegal.
@@ -2584,13 +2584,15 @@ fn write_notifier_slot(
         && let Some(pa) = ch.err_pa.checked_add(slot_off)
         && pa.checked_add(need).is_some()
     {
-        fw::write_vram_notification_ordered(
-            |addr| g.mem.rd32(addr),
-            |addr, word| g.mem.wr32(addr, word),
+        return match fw::write_vram_notification_ordered(
+            |addr| g.mem.try_rd32(addr),
+            |addr, word| g.mem.try_wr32(addr, word),
             pa,
             rec,
-        );
-        return 0;
+        ) {
+            Ok(()) => 0,
+            Err(_) => ST_INVALID_STATE,
+        };
     }
     ST_OBJECT_NOT_FOUND
 }
@@ -2608,6 +2610,7 @@ fn set_error_notifier_with(
     client: u32,
     object: u32,
     each_in_tsg: bool,
+    mut sample_time: impl FnMut(&Ga10xGpu) -> u64,
     mut write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
     mut on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
 ) -> u32 {
@@ -2615,7 +2618,6 @@ fn set_error_notifier_with(
         return ST_OBJECT_NOT_FOUND;
     };
     let engine = chan_engine_nv2080(g, c).unwrap_or(1);
-    let rec = fw::error_notifier_record(ptimer(g), engine);
     let (ch_client, ch_tsg, ch_err_ctxdma, ch_err_ctxdma_id) = (
         g.objs.chan[c].client,
         g.objs.chan[c].tsg,
@@ -2645,9 +2647,12 @@ fn set_error_notifier_with(
                 break;
             };
             let member = &g.objs.chan[idx];
+            // Stock `krcErrorSetNotifier_IMPL` invokes the notifier writer per TSG member,
+            // sampling PTIMER independently inside each member's write (`method_notification.c`).
+            let rec = fw::error_notifier_record(sample_time(g), engine);
             let st = write_slot(g, member, &rec);
             if st != 0 {
-                return st;
+                return if notify_err != 0 { notify_err } else { st };
             }
             if member.err_ctxdma != 0 {
                 let notify_st = on_write(g, member.err_ctxdma, member.err_ctxdma_id);
@@ -2659,6 +2664,7 @@ fn set_error_notifier_with(
         }
         notify_err
     } else {
+        let rec = fw::error_notifier_record(sample_time(g), engine);
         let st = write_slot(g, &g.objs.chan[c], &rec);
         if st == 0 && ch_err_ctxdma != 0 {
             return on_write(g, ch_err_ctxdma, ch_err_ctxdma_id);
@@ -2685,6 +2691,7 @@ pub(crate) fn set_error_notifier(
         client,
         object,
         each_in_tsg,
+        ptimer,
         write_error_notifier_slot0,
         on_write,
     )
@@ -2697,12 +2704,29 @@ pub(crate) fn set_error_notifier(
 /// timeStamp (PTIMER ns), info32 = token, info16 = 0, status = IN_PROGRESS | 0x7fff, the status written last. libcuda
 /// reads the token there and rings the doorbell only once it has it.
 #[inline(never)]
-pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
-    let c = g.objs.chan(client, object)?;
+pub(crate) fn work_submit_token(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+) -> Result<Option<u32>, u32> {
+    let Some(c) = g.objs.live_chan(client, object) else {
+        return if g.objs.chan(client, object).is_some() {
+            Err(ST_OBJECT_NOT_FOUND)
+        } else {
+            Ok(None)
+        };
+    };
     let ch = g.objs.chan[c];
-    let engine_nv2080 = chan_engine_nv2080(g, c)?;
+    let Some(engine_nv2080) = chan_engine_nv2080(g, c) else {
+        return Ok(None);
+    };
     let policy = nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id());
-    let token = g.engine_topology().work_submit_token(policy, engine_nv2080, ch.chid)?;
+    let Some(token) = g
+        .engine_topology()
+        .work_submit_token(policy, engine_nv2080, ch.chid)
+    else {
+        return Ok(None);
+    };
     let slot = u64::from(ch.notif_index.max(1));
     let notif_off = slot * 16;
     if ch.err_mem != 0
@@ -2718,9 +2742,12 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
         let _ = fw::wr64(&mut rec, 0, ns);
         let _ = fw::wr32(&mut rec, 8, token);
         let _ = fw::wr32(&mut rec, 12, 0xffff_0000);
-        let _ = write_notifier_slot(g, &g.objs.chan[c], slot, &rec);
+        let st = write_notifier_slot(g, &g.objs.chan[c], slot, &rec);
+        if st != 0 {
+            return Err(st);
+        }
     }
-    Some(token)
+    Ok(Some(token))
 }
 
 /// UVM stops a channel before it unmaps the channel's context buffers (`uvm_va_space_destroy` ->
@@ -3291,12 +3318,23 @@ mod tests {
                 }
 
                 let mut notified = std::vec::Vec::new();
+                let mut ts_samples = 0u64;
+                let mut seen_ts = std::vec::Vec::new();
                 let st = set_error_notifier_with(
                     g,
                     client,
                     0xc36f_0001,
                     true,
-                    |_, _, _| 0,
+                    |_| {
+                        ts_samples += 1;
+                        0x1000_0000_0000_0000 + ts_samples
+                    },
+                    |_, _, rec| {
+                        let hi = u64::from(fw::rd32(rec, 0).unwrap());
+                        let lo = u64::from(fw::rd32(rec, 4).unwrap());
+                        seen_ts.push((hi << 32) | lo);
+                        0
+                    },
                     |_, ctxdma, _| {
                         notified.push(ctxdma);
                         0
@@ -3304,14 +3342,28 @@ mod tests {
                 );
                 assert_eq!(st, 0);
                 assert_eq!(notified, std::vec![0x2001, 0x2002]);
+                assert_eq!(
+                    seen_ts,
+                    std::vec![
+                        0x1000_0000_0000_0001,
+                        0x1000_0000_0000_0002,
+                        0x1000_0000_0000_0003,
+                    ],
+                    "each live TSG member must sample ptimer independently"
+                );
 
-                // Failed write on single channel does not notify.
+                // Failed write on single channel does not notify and samples ptimer exactly once.
                 let mut single_fail = std::vec::Vec::new();
+                let mut single_samples = 0u64;
                 let st = set_error_notifier_with(
                     g,
                     client,
                     0xc36f_0001,
                     false,
+                    |_| {
+                        single_samples += 1;
+                        single_samples
+                    },
                     |_, _, _| ST_OBJECT_NOT_FOUND,
                     |_, ctxdma, _| {
                         single_fail.push(ctxdma);
@@ -3319,6 +3371,7 @@ mod tests {
                     },
                 );
                 assert_eq!(st, ST_OBJECT_NOT_FOUND);
+                assert_eq!(single_samples, 1);
                 assert!(single_fail.is_empty());
 
                 // Mid-TSG write failure stops and skips notification for the failing channel, while
@@ -3329,6 +3382,7 @@ mod tests {
                     client,
                     0xc36f_0001,
                     true,
+                    |_| 1,
                     |_, ch, _| {
                         if ch.handle == 0xc36f_0002 {
                             ST_OBJECT_NOT_FOUND
@@ -3344,6 +3398,31 @@ mod tests {
                 assert_eq!(st, ST_OBJECT_NOT_FOUND);
                 assert_eq!(partial, std::vec![0x2001]);
 
+                // Earlier listener-delivery failure must be preserved if a later TSG member's write
+                // fails, while still stopping traversal at the failing member.
+                let mut written_before_stop = std::vec::Vec::new();
+                let st = set_error_notifier_with(
+                    g,
+                    client,
+                    0xc36f_0001,
+                    true,
+                    |_| 1,
+                    |_, ch, _| {
+                        written_before_stop.push(ch.handle);
+                        if ch.handle == 0xc36f_0002 {
+                            ST_OBJECT_NOT_FOUND
+                        } else {
+                            0
+                        }
+                    },
+                    |_, ctxdma, _| if ctxdma == 0x2001 { 0x51 } else { 0 },
+                );
+                assert_eq!(
+                    st, 0x51,
+                    "first nonzero failure (earlier notify_err) must not be hidden by later write failure"
+                );
+                assert_eq!(written_before_stop, std::vec![0xc36f_0001, 0xc36f_0002]);
+
                 // Listener-delivery failure on an earlier TSG member must NOT halt notifier writes
                 // or notifications for subsequent valid TSG members; returns the first delivery
                 // error after completing traversal.
@@ -3354,6 +3433,7 @@ mod tests {
                     client,
                     0xc36f_0001,
                     true,
+                    |_| 1,
                     |_, ch, _| {
                         written.push(ch.handle);
                         0
@@ -3366,6 +3446,16 @@ mod tests {
                 assert_eq!(st, 0x51);
                 assert_eq!(written, std::vec![0xc36f_0001, 0xc36f_0002, 0xc36f_0003]);
                 assert_eq!(delivered, std::vec![0x2001, 0x2002]);
+
+                // Host-retired channel must be rejected by token and notifier-index controls.
+                assert_eq!(
+                    set_work_submit_token_notif_index(g, client, 0xc36f_0004, 2),
+                    ST_OBJECT_NOT_FOUND
+                );
+                assert_eq!(
+                    work_submit_token(g, client, 0xc36f_0004),
+                    Err(ST_OBJECT_NOT_FOUND)
+                );
             });
         });
     }

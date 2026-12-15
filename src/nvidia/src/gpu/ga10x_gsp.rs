@@ -3602,15 +3602,17 @@ pub const fn notifier_prefix_tail(addr: u64) -> (usize, usize) {
     }
 }
 
-/// Writes `bytes` to VRAM starting at `addr` using 4-byte-aligned `rd32`/`wr32` accesses.
-pub fn write_vram_bytes(
-    mut rd32: impl FnMut(u64) -> u32,
-    mut wr32: impl FnMut(u64, u32),
+/// Writes `bytes` to VRAM starting at `addr` using checked 4-byte-aligned `rd32`/`wr32` accesses.
+/// Returns the last written 4-byte-aligned address when `bytes` is non-empty.
+pub fn write_vram_bytes<E>(
+    mut rd32: impl FnMut(u64) -> core::result::Result<u32, E>,
+    mut wr32: impl FnMut(u64, u32) -> core::result::Result<(), E>,
     addr: u64,
     bytes: &[u8],
-) {
+) -> core::result::Result<Option<u64>, E> {
     let mut cur = addr;
     let mut pos = 0usize;
+    let mut last_word = None;
     while pos < bytes.len() {
         let word_addr = cur & !3;
         let byte_in_word = (cur & 3) as usize;
@@ -3619,37 +3621,43 @@ pub fn write_vram_bytes(
             crate::le::idx::u32(bytes, pos)
         } else {
             let mut buf = [0u8; 4];
-            crate::le::idx::put_u32(&mut buf, 0, rd32(word_addr));
+            crate::le::idx::put_u32(&mut buf, 0, rd32(word_addr)?);
             crate::le::idx::copy(
                 &mut buf[byte_in_word..byte_in_word + take],
                 &bytes[pos..pos + take],
             );
             crate::le::idx::u32(&buf, 0)
         };
-        wr32(word_addr, word);
+        wr32(word_addr, word)?;
+        last_word = Some(word_addr);
         cur = cur.saturating_add(take as u64);
         pos += take;
     }
+    Ok(last_word)
 }
 
 /// Writes a 16-byte `NvNotification` record to VRAM at `addr` (aligned or unaligned) using
-/// 4-byte-aligned `rd32`/`wr32` accesses, ordering `info16` strictly before `status` with a
-/// release fence.
-pub fn write_vram_notification_ordered(
-    mut rd32: impl FnMut(u64) -> u32,
-    mut wr32: impl FnMut(u64, u32),
+/// checked 4-byte-aligned `rd32`/`wr32` accesses, ordering `info16` strictly before `status`
+/// with a release fence and performing a same-device readback of the final written word so
+/// posted PCI writes are drained before reporting success.
+pub fn write_vram_notification_ordered<E>(
+    mut rd32: impl FnMut(u64) -> core::result::Result<u32, E>,
+    mut wr32: impl FnMut(u64, u32) -> core::result::Result<(), E>,
     addr: u64,
     rec: &[u8; NV_NOTIFICATION_BYTES],
-) {
+) -> core::result::Result<(), E> {
     let (prefix_len, _) = notifier_prefix_tail(addr);
-    write_vram_bytes(&mut rd32, &mut wr32, addr, &rec[..prefix_len]);
+    write_vram_bytes(&mut rd32, &mut wr32, addr, &rec[..prefix_len])?;
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-    write_vram_bytes(
+    if let Some(last_word) = write_vram_bytes(
         &mut rd32,
         &mut wr32,
         addr + prefix_len as u64,
         &rec[prefix_len..],
-    );
+    )? {
+        let _ = rd32(last_word)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -8097,16 +8105,19 @@ mod tests {
         for off in [0u64, 1, 2, 3, 4, 51] {
             let vram = std::cell::RefCell::new([0xaau8; 96]);
             let mut writes: std::vec::Vec<(u64, u32, [u8; 2], [u8; 2])> = std::vec::Vec::new();
+            let ops = std::cell::RefCell::new(std::vec::Vec::<(bool, u64)>::new());
             let base = 16 + off;
-            write_vram_notification_ordered(
+            write_vram_notification_ordered::<i32>(
                 |addr| {
                     assert_eq!(addr & 3, 0, "rd32 must be 4-byte aligned");
+                    ops.borrow_mut().push((false, addr));
                     let i = addr as usize;
                     let b = vram.borrow();
-                    u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
+                    Ok(u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]))
                 },
                 |addr, word| {
                     assert_eq!(addr & 3, 0, "wr32 must be 4-byte aligned");
+                    ops.borrow_mut().push((true, addr));
                     let i = addr as usize;
                     let mut v = vram.borrow_mut();
                     v[i..i + 4].copy_from_slice(&word.to_le_bytes());
@@ -8114,10 +8125,12 @@ mod tests {
                     let info16 = [v[b + 12], v[b + 13]];
                     let status = [v[b + 14], v[b + 15]];
                     writes.push((addr, word, info16, status));
+                    Ok(())
                 },
                 base,
                 &rec,
-            );
+            )
+            .unwrap();
 
             let vram = vram.into_inner();
             let b = base as usize;
@@ -8132,6 +8145,45 @@ mod tests {
                 .position(|(_, _, _, status)| *status != [0xaa, 0xaa])
                 .expect("status must be written");
             assert_eq!(writes[first_status_change].2, [rec[12], rec[13]]);
+
+            // The final operation must be a same-device readback of the final written word to drain posted PCI writes.
+            let ops = ops.into_inner();
+            let last_written_word = writes.last().unwrap().0;
+            assert_eq!(ops.last(), Some(&(false, last_written_word)));
         }
+
+        // Write and readback failures must propagate immediately without continuing writes.
+        let mut wr_calls = 0usize;
+        let err = write_vram_notification_ordered::<i32>(
+            |_| Ok(0),
+            |_, _| {
+                wr_calls += 1;
+                if wr_calls == 2 {
+                    Err(-19)
+                } else {
+                    Ok(())
+                }
+            },
+            16,
+            &rec,
+        );
+        assert_eq!(err, Err(-19));
+        assert_eq!(wr_calls, 2);
+
+        let mut rd_calls = 0usize;
+        let err = write_vram_notification_ordered::<i32>(
+            |_| {
+                rd_calls += 1;
+                Err(-19)
+            },
+            |_, _| Ok(()),
+            16,
+            &rec,
+        );
+        assert_eq!(err, Err(-19));
+        assert_eq!(
+            rd_calls, 1,
+            "readback failure after aligned writes must propagate"
+        );
     }
 }
