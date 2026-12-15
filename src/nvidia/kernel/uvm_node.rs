@@ -7599,7 +7599,9 @@ mod tests {
             blk[0..4].copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
             blk[24..28].copy_from_slice(&(3u32 << 27).to_le_bytes()); // ALLOW_NONCONTIGUOUS
             blk[64..72].copy_from_slice(&(5 * PAGE_2M).to_le_bytes());
-            let granted = mem.video_alloc(GPU_ID, &mut blk, &region).unwrap();
+            let granted = mem
+                .video_alloc_for_arch(GPU_ID, &mut blk, &region, false)
+                .unwrap();
             assert_ne!(granted.scatter_id, 0);
             let mut segs = 0usize;
             mem.visit_video_extents(granted.offset, granted.size, granted.scatter_id, |_| {

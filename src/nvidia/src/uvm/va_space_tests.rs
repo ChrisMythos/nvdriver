@@ -6664,6 +6664,16 @@ mod policy_tests {
         ) -> Result<NvStatus, Unavailable> {
             Ok(status::OK)
         }
+        fn pin_external(
+            &mut self,
+            _client: u32,
+            _object: u32,
+        ) -> Result<Result<u32, NvStatus>, Unavailable> {
+            Ok(Ok(1))
+        }
+        fn unpin_external(&mut self, _pin: u32) -> Result<(), Unavailable> {
+            Ok(())
+        }
         fn retain_channel(
             &mut self,
             _gpu_va_space: u64,
