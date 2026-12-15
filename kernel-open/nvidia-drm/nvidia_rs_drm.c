@@ -3173,24 +3173,35 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 	 * .atomic_commit from userspace (current->mm != NULL), which allows both
 	 * the root DRM master and DRM lessees and can race with master transfer.
 	 * Under master_lock, verify that current->files holds the active root
-	 * master's exact struct file * (active_master_filp set only by master_set)
-	 * so neither a stale pre-transfer master nor a lessee can replace the
-	 * root compositor's desktop boost (while logind SCM_RIGHTS fd-passing
-	 * preserves the exact struct file *). */
+	 * master's exact struct file * (resolved from active_master_file after
+	 * DRM open completes) so neither a stale pre-transfer master nor a lessee
+	 * can replace the root compositor's desktop boost (while logind
+	 * SCM_RIGHTS fd-passing preserves the exact struct file *). */
 	if (nv_dev && current->mm != NULL && current->files != NULL) {
 		u32 pid = (u32)task_tgid_nr(current);
 
 		if (unlikely(pid != 0 &&
 			     (u32)atomic_read(&nv_dev->master_pid) != pid)) {
 			u64 start_time = nv_rs_drm_current_start_time();
+			struct file *master_filp;
 
 			mutex_lock(&nv_dev->master_lock);
+			master_filp = nv_dev->active_master_filp;
+			if (!master_filp && nv_dev->active_master_file != NULL) {
+				/* On initial open (from_open=true), drm_master_open()
+				 * calls master_set before drm_open_helper() assigns
+				 * file_priv->filp. Resolve and cache it once open
+				 * has completed. */
+				master_filp = READ_ONCE(nv_dev->active_master_file->filp);
+				if (master_filp)
+					nv_dev->active_master_filp = master_filp;
+			}
 			if (!nv_dev->removing &&
 			    nv_dev->active_master_file != NULL &&
-			    nv_dev->active_master_filp != NULL &&
+			    master_filp != NULL &&
 			    iterate_fd(current->files, 0,
 				       nv_rs_drm_match_master_filp,
-				       nv_dev->active_master_filp) != 0 &&
+				       master_filp) != 0 &&
 			    ((u32)atomic_read(&nv_dev->master_pid) != pid ||
 			     nv_dev->master_start_time != start_time)) {
 				nv_dev->master_start_time = start_time;
@@ -3916,14 +3927,19 @@ static void nv_rs_drm_master_set(struct drm_device *dev,
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 
-	(void)from_open;
 	if (!nv_dev)
 		return;
 	mutex_lock(&nv_dev->master_lock);
 	if (nv_dev->active_master_file != file_priv) {
 		nv_dev->active_master_file = file_priv;
-		nv_dev->active_master_filp = file_priv ? file_priv->filp : NULL;
+		/* During initial open (from_open=true), drm_open_helper() has not yet
+		 * assigned file_priv->filp; defer capture until the first post-open
+		 * commit under master_lock. */
+		nv_dev->active_master_filp =
+			(!from_open && file_priv) ? READ_ONCE(file_priv->filp) : NULL;
 		nv_rs_drm_clear_master_locked(nv_dev);
+	} else if (!from_open && file_priv && !nv_dev->active_master_filp) {
+		nv_dev->active_master_filp = READ_ONCE(file_priv->filp);
 	}
 	mutex_unlock(&nv_dev->master_lock);
 }
