@@ -279,6 +279,7 @@ static inline bool queue_work(int *wq, struct work_struct *w) {
 struct drm_format_info { u32 format; };
 struct drm_gem_object { int refs; };
 struct drm_framebuffer {
+    struct { u32 id; } base;
     int refs;
     u32 width, height;
     u32 pitches[4], offsets[4];
@@ -418,6 +419,7 @@ static void drm_crtc_send_vblank_event(struct drm_crtc *crtc, struct drm_pending
 }
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0UL)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
+#define WRITE_ONCE(x, val) ((x) = (val))
 
 static struct drm_crtc_state *drm_atomic_get_old_crtc_state(nv_rs_drm_atomic_state_t *s, struct drm_crtc *c) {
     (void)c; return s ? s->old_crtc_state : NULL;
