@@ -7467,6 +7467,41 @@ fn multi_gpu_external_replace_prepares_all_gpus_before_unmapping_any() {
         ],
         "repeated GPU B entry must prepare only once in Phase 1 and never in Phase 2"
     );
+
+    // 5. Backend `Err(Unavailable)` during Phase 2 checked unmap must STILL release all Phase 1
+    //    replacement reservations across both GPUs before propagating the error.
+    mock.release_replace_calls.clear();
+    mock.unavailable = Some("unmap_external");
+    let route = ioctl::route_of(ioctl::UVM_MAP_EXTERNAL_ALLOCATION).unwrap();
+    let mut b = vec![0u8; route.size];
+    put64(&mut b, 0, base);
+    put64(&mut b, 8, page_2m);
+    put64(&mut b, 0x10, 0);
+    for (i, a) in both.iter().enumerate() {
+        b[0x18 + i * ioctl::ATTRIBUTES_SIZE..0x18 + (i + 1) * ioctl::ATTRIBUTES_SIZE]
+            .copy_from_slice(a);
+    }
+    put64(&mut b, 0x2418, 2);
+    put32(&mut b, 0x2420, 3);
+    put32(&mut b, 0x2424, 0xc1);
+    put32(&mut b, 0x2428, 0xab);
+    assert!(file
+        .ioctl(
+            &ENV,
+            &mut mock,
+            ioctl::UVM_MAP_EXTERNAL_ALLOCATION,
+            &mut b,
+            MmTarget::NotUvm,
+        )
+        .is_err());
+    assert_eq!(
+        mock.release_replace_calls,
+        vec![
+            "release_external_replace_reservations 101",
+            "release_external_replace_reservations 102",
+        ],
+        "backend Err(Unavailable) must still release all Phase 1 reservations"
+    );
 }
 
 /// Core-handler test verifying that the 6 opcodes classified as RM-lock-free
