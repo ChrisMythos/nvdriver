@@ -7202,12 +7202,36 @@ static u32 kms_vrr_count_free_cleanup_slots(struct nv_rs_kms_device *dev)
 	return free_cnt;
 }
 
+static u32 kms_vrr_count_reserved_head_slots(struct nv_rs_kms_device *dev,
+					     u32 skip_dpy1, u32 skip_dpy2)
+{
+	u32 h, reserved = 0, seen_mask = 0;
+
+	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
+		struct nv_rs_kms_head_state *hs = &dev->heads[h];
+		u32 dpy = hs->hw_dpy_id;
+
+		if (dpy == 0U || !(hs->hw_vrr_enabled || hs->hw_vrr_dirty))
+			continue;
+		if (dpy == skip_dpy1 || dpy == skip_dpy2)
+			continue;
+		if ((seen_mask & dpy) != 0U)
+			continue;
+		if (kms_vrr_find_pending_cleanup(dev, dpy))
+			continue;
+		seen_mask |= dpy;
+		reserved++;
+	}
+	return reserved;
+}
+
 static bool kms_vrr_has_free_cleanup_slot(struct nv_rs_kms_device *dev,
 					  u32 dpy_id)
 {
-	if (dpy_id == 0U)
+	if (dpy_id == 0U || kms_vrr_find_pending_cleanup(dev, dpy_id))
 		return true;
-	return kms_vrr_alloc_cleanup_slot(dev, dpy_id) != NULL;
+	return kms_vrr_count_free_cleanup_slots(dev) >
+	       kms_vrr_count_reserved_head_slots(dev, dpy_id, 0U);
 }
 
 static bool kms_vrr_has_cleanup_slots_for_commit(struct nv_rs_kms_device *dev,
@@ -7215,6 +7239,7 @@ static bool kms_vrr_has_cleanup_slots_for_commit(struct nv_rs_kms_device *dev,
 						 u32 in_dpy, bool need_in)
 {
 	u32 needed_new = 0;
+	u32 reserved;
 
 	if (need_out && out_dpy != 0U && !kms_vrr_find_pending_cleanup(dev, out_dpy))
 		needed_new++;
@@ -7222,7 +7247,10 @@ static bool kms_vrr_has_cleanup_slots_for_commit(struct nv_rs_kms_device *dev,
 	    (!need_out || in_dpy != out_dpy) &&
 	    !kms_vrr_find_pending_cleanup(dev, in_dpy))
 		needed_new++;
-	return kms_vrr_count_free_cleanup_slots(dev) >= needed_new;
+	reserved = kms_vrr_count_reserved_head_slots(dev,
+						     need_out ? out_dpy : 0U,
+						     need_in ? in_dpy : 0U);
+	return kms_vrr_count_free_cleanup_slots(dev) >= reserved + needed_new;
 }
 
 static void kms_vrr_clear_slot_keep_park(struct nv_rs_kms_vrr_cleanup *slot)
@@ -7267,6 +7295,10 @@ static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *dev,
 
 	if (dpy_id == 0U)
 		return true;
+	if (!kms_vrr_find_pending_cleanup(dev, dpy_id) &&
+	    kms_vrr_count_free_cleanup_slots(dev) <=
+	    kms_vrr_count_reserved_head_slots(dev, dpy_id, 0U))
+		return false;
 	slot = kms_vrr_alloc_cleanup_slot(dev, dpy_id);
 	if (!slot)
 		return false;
@@ -7880,6 +7912,10 @@ static bool kms_vrr_adopt_slot_locked(struct nv_rs_kms_device *dev,
 		src->park = NULL;
 		return true;
 	}
+	if (!kms_vrr_find_pending_cleanup(dev, src->dpy_id) &&
+	    kms_vrr_count_free_cleanup_slots(dev) <=
+	    kms_vrr_count_reserved_head_slots(dev, src->dpy_id, 0U))
+		return false;
 	dst = kms_vrr_alloc_cleanup_slot(dev, src->dpy_id);
 	if (!dst)
 		return false;
@@ -14402,6 +14438,37 @@ static bool kms_vrr_park_slot(u32 gpu_id, u32 h_client,
 	return true;
 }
 
+static void kms_park_power_off_mask(u32 gpu_id, u32 h_client, u32 mask,
+				    u32 *parked_out, u32 *dropped_out)
+{
+	u32 bit;
+
+	for (bit = 0U; bit < 32U && mask != 0U; bit++) {
+		u32 dpy_bit = 1U << bit;
+		struct nv_rs_modeset_parked_vrr *rec;
+
+		if ((mask & dpy_bit) == 0U)
+			continue;
+		mask &= ~dpy_bit;
+		rec = kzalloc(sizeof(*rec), GFP_KERNEL);
+		if (!rec) {
+			pr_err("nvidia_rs_modeset: failed to allocate record to park power-off cleanup (gpu=0x%x dpy=0x%x)\n",
+			       gpu_id, dpy_bit);
+			if (dropped_out)
+				(*dropped_out)++;
+			continue;
+		}
+		INIT_LIST_HEAD(&rec->link);
+		rec->gpu_id = gpu_id;
+		rec->h_client = h_client;
+		rec->dpy_id = dpy_bit;
+		rec->power_off_pending = 1U;
+		nv_rs_modeset_vrr_park_rec(rec);
+		if (parked_out)
+			(*parked_out)++;
+	}
+}
+
 /* Attempts to confirm-free a temporary exit-drain RM root handle; if GSP-RM
  * never confirms the free (status neither 0 nor NV_ERR_OBJECT_NOT_FOUND),
  * hands the root handle to nvidia_rs.ko so a subsequent reload/reclaim retries
@@ -14502,6 +14569,35 @@ static void kms_vrr_exit_drain_gpu(u32 gpu_id, u32 *parked_out, u32 *dropped_out
 		}
 	}
 
+	/* Also adopt and drain any retained quiesced DSC/overflow monitor power-off
+	 * requests for this GPU; any bit whose power-off RM rejects (or that is
+	 * still gated on pending DSC teardown) is parked in nvidia_rs.ko so reload
+	 * adopts and retries it. */
+	mutex_lock(&nv_rs_kms_lock);
+	kms_dp_adopt_retained_cleanups_locked(tmp_dev);
+	mutex_unlock(&nv_rs_kms_lock);
+	if (tmp_dev->dsc_pending_power_off_mask != 0U) {
+		u32 pwr_off_mask = tmp_dev->dsc_pending_power_off_mask &
+				   ~kms_dp_pending_dsc_mask(tmp_dev);
+		u32 bit;
+
+		for (bit = 0U; bit < 32U && pwr_off_mask != 0U; bit++) {
+			u32 dpy_bit = 1U << bit;
+
+			if ((pwr_off_mask & dpy_bit) == 0U)
+				continue;
+			if (kms_set_monitor_power_gsp(tmp_dev, dpy_bit, false) == 0)
+				tmp_dev->dsc_pending_power_off_mask &= ~dpy_bit;
+			pwr_off_mask &= ~dpy_bit;
+		}
+		if (tmp_dev->dsc_pending_power_off_mask != 0U) {
+			kms_park_power_off_mask(gpu_id, 0U,
+						tmp_dev->dsc_pending_power_off_mask,
+						parked_out, dropped_out);
+			tmp_dev->dsc_pending_power_off_mask = 0U;
+		}
+	}
+
 	kms_vrr_release_or_park_temp_root(gpu_id, h_client);
 	nv_rs_modeset_close_gpu(gpu_id, NULL);
 	kfree(tmp_dev);
@@ -14534,6 +14630,25 @@ static void kms_vrr_drain_and_park_at_exit(void)
 		if (!dup && n_gpus < NV_RS_KMS_MAX_GPUS)
 			drain_gpus[n_gpus++] = gid;
 	}
+	for (j = 0; j < NV_RS_KMS_MAX_RETAINED_DSC; j++) {
+		u32 gid;
+		bool dup = false;
+
+		if (!nv_rs_retained_dsc_cleanups[j].active ||
+		    nv_rs_retained_dsc_cleanups[j].power_off_mask == 0U)
+			continue;
+		gid = nv_rs_retained_dsc_cleanups[j].gpu_id;
+		if (gid == 0U)
+			continue;
+		for (g = 0; g < n_gpus; g++) {
+			if (drain_gpus[g] == gid) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup && n_gpus < NV_RS_KMS_MAX_GPUS)
+			drain_gpus[n_gpus++] = gid;
+	}
 	{
 		struct nv_rs_kms_retained_session *s;
 
@@ -14541,7 +14656,8 @@ static void kms_vrr_drain_and_park_at_exit(void)
 			bool dup = false;
 
 			if (s->gpu_id == 0U || s->h_client != 0U ||
-			    s->unquiesced_vrr_count == 0U)
+			    (s->unquiesced_vrr_count == 0U &&
+			     s->unquiesced_power_off_mask == 0U))
 				continue;
 			for (g = 0; g < n_gpus; g++) {
 				if (drain_gpus[g] == s->gpu_id) {
@@ -14587,24 +14703,35 @@ static void kms_vrr_drain_and_park_at_exit(void)
 				nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id,
 						       s->h_client);
 		}
-		for (i = 0; i < (int)s->unquiesced_vrr_count &&
-			    i < NV_RS_KMS_MAX_CONNECTORS; i++) {
-			if (!kms_vrr_slot_in_use(&s->unquiesced_vrr[i])) {
-				kfree(s->unquiesced_vrr[i].park);
-				s->unquiesced_vrr[i].park = NULL;
-				continue;
+		{
+			u32 parked_pwr_mask = 0U;
+
+			for (i = 0; i < (int)s->unquiesced_vrr_count &&
+				    i < NV_RS_KMS_MAX_CONNECTORS; i++) {
+				if (!kms_vrr_slot_in_use(&s->unquiesced_vrr[i])) {
+					kfree(s->unquiesced_vrr[i].park);
+					s->unquiesced_vrr[i].park = NULL;
+					continue;
+				}
+				if (s->unquiesced_vrr[i].power_off_pending)
+					parked_pwr_mask |= s->unquiesced_vrr[i].dpy_id;
+				if (kms_vrr_park_slot(s->gpu_id, s->h_client,
+						      &s->unquiesced_vrr[i]))
+					parked_vrr++;
+				else
+					dropped_vrr++;
 			}
-			if (kms_vrr_park_slot(s->gpu_id, s->h_client,
-					      &s->unquiesced_vrr[i]))
-				parked_vrr++;
-			else
-				dropped_vrr++;
+			if ((s->unquiesced_power_off_mask & ~parked_pwr_mask) != 0U)
+				kms_park_power_off_mask(s->gpu_id, s->h_client,
+							s->unquiesced_power_off_mask & ~parked_pwr_mask,
+							&parked_vrr, &dropped_vrr);
 		}
 		kfree(s);
 	}
 
-	/* 4. Park any remaining active entries in nv_rs_retained_vrr_cleanups[] (e.g.
-	 *    gpu_id==0 or a GPU whose RM open failed during exit drain). */
+	/* 4. Park any remaining active entries in nv_rs_retained_vrr_cleanups[] and
+	 *    nv_rs_retained_dsc_cleanups[] (e.g. gpu_id==0 or a GPU whose RM open
+	 *    failed during exit drain). */
 	for (j = 0; j < NV_RS_KMS_MAX_RETAINED_VRR; j++) {
 		struct nv_rs_kms_vrr_cleanup entry;
 		u32 gid = 0U;
@@ -14625,6 +14752,25 @@ static void kms_vrr_drain_and_park_at_exit(void)
 			parked_vrr++;
 		else
 			dropped_vrr++;
+	}
+	for (j = 0; j < NV_RS_KMS_MAX_RETAINED_DSC; j++) {
+		u32 gid = 0U, pwr_mask = 0U;
+
+		mutex_lock(&nv_rs_kms_lock);
+		if (nv_rs_retained_dsc_cleanups[j].active &&
+		    nv_rs_retained_dsc_cleanups[j].power_off_mask != 0U) {
+			gid = nv_rs_retained_dsc_cleanups[j].gpu_id;
+			pwr_mask = nv_rs_retained_dsc_cleanups[j].power_off_mask;
+			nv_rs_retained_dsc_cleanups[j].power_off_mask = 0U;
+			if ((nv_rs_retained_dsc_cleanups[j].sink_mask |
+			     nv_rs_retained_dsc_cleanups[j].fec_mask |
+			     nv_rs_retained_dsc_cleanups[j].fec_ready_mask) == 0U)
+				nv_rs_retained_dsc_cleanups[j].active = false;
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+		if (pwr_mask != 0U)
+			kms_park_power_off_mask(gid, 0U, pwr_mask,
+						&parked_vrr, &dropped_vrr);
 	}
 
 	if (parked_vrr > 0U)

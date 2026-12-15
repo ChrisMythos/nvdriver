@@ -235,7 +235,7 @@ struct nv_rs_kms_head_commit {
 	u8  tearing;
 	u8  vrr_enabled;
 	u8  out_applied;          /* Set to 1 by commit_head iff HW Core/Window work submitted */
-	u8  out_scanout_applied;  /* Set to 1 by commit_head iff Window/scanout commit applied */
+	u8  out_scanout_applied;  /* Set to 1 by commit_head iff effective head state applied (Window commit when primary flip requested, or active head state on Core-only/no-op commits) */
 	u8  pad2;
 	u16 vrr_min_hz;           /* Connector EDID VRR min refresh (Hz), 0 if unset */
 	struct nv_rs_kms_mode_timings mode;
