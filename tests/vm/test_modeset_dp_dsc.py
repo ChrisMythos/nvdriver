@@ -1824,6 +1824,11 @@ static struct drm_plane_state *drm_atomic_get_new_plane_state(nv_rs_drm_atomic_s
     (void)s; (void)p;
     return mock_new_ps;
 }
+static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
+                                             struct drm_plane_state *ps) {
+    (void)nv_dev; (void)ps;
+    return true;
+}
 static struct drm_plane_state *drm_atomic_get_old_plane_state(nv_rs_drm_atomic_state_t *s,
                                                               struct drm_plane *p) {
     (void)s; (void)p;
@@ -4087,8 +4092,12 @@ typedef int64_t s64;
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0120U
 #define NVDISP_WIN_SET_SIZE_OUT 0x0124U
 #define NVDISP_WIN_SET_CONTROL 0x0308U
-#define NVDISP_WIN_SET_CONTROL_BEGIN_MODE_IMMEDIATE (0x1U << 4)
+#define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
+#define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
 #define NVDISP_WIN_UPDATE 0x0200U
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 110
+#endif
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited pr_warn
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
@@ -4724,7 +4733,7 @@ int main(void) {{
          * while UPDATE.RELEASE_ELV (0x200 bit 0) stays 0x1U independent of tearing, AND
          * verify both sync and tearing flips actually submit the Window kickoff covering both packets! */
         assert(win_kickoff_calls == ko_before_sync + 1U);
-        assert(last_win_ctrl_val == 0U && last_win_update_val == 0x1U);
+        assert(last_win_ctrl_val == NVDISP_WIN_PRESENT_CTRL_NON_TEARING && last_win_update_val == 0x1U);
         assert(last_win_ctrl_put > put_before_sync &&
                last_win_update_put > last_win_ctrl_put &&
                last_win_kickoff_put == dev.win_put[0] &&
@@ -4736,7 +4745,7 @@ int main(void) {{
             c.tearing = 1U;
             assert(kms_hw_commit_head(&dev, &c) == 0);
             assert(win_kickoff_calls == ko_before_tear + 1U);
-            assert(last_win_ctrl_val == NVDISP_WIN_SET_CONTROL_BEGIN_MODE_IMMEDIATE &&
+            assert(last_win_ctrl_val == NVDISP_WIN_PRESENT_CTRL_IMMEDIATE &&
                    last_win_update_val == 0x1U);
             assert(last_win_ctrl_put > put_before_tear &&
                    last_win_update_put > last_win_ctrl_put &&

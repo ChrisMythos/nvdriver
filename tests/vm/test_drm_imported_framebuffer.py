@@ -334,6 +334,7 @@ struct drm_crtc {
     struct drm_device *dev;
     struct drm_plane *primary;
     struct drm_plane *cursor;
+    struct drm_crtc_state *state;
 };
 struct drm_connector_state { struct drm_crtc *crtc; };
 struct drm_connector { struct drm_connector_state *state; };

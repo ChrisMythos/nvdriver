@@ -587,7 +587,10 @@ struct nv_rs_dp_link_prep {
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0298U
 #define NVDISP_WIN_SET_SIZE_OUT        0x02a4U
 #define NVDISP_WIN_SET_CONTROL         0x0308U
-#define NVDISP_WIN_SET_CONTROL_BEGIN_MODE_IMMEDIATE (0x1U << 4)
+/* NVC37E/NVC57E/NVC67E/NVC97E_SET_PRESENT_CONTROL (0x0308):
+ * bits [3:0] = MIN_PRESENT_INTERVAL, bits [6:4] = BEGIN_MODE (0=NON_TEARING, 1=IMMEDIATE). */
+#define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
+#define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
 #define NVDISP_WIN_SET_SURF_HI_ISO0    0x0658U
 #define NVDISP_WIN_SET_SURF_LO_ISO0    0x0670U
 
@@ -6529,16 +6532,23 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				NVDISP_WIN_SET_CROPPED_SIZE_IN, wh);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_SIZE_OUT, wh);
-		/* Encode tearing in SET_PRESENT_CONTROL (0x308) bits 6:4
-		 * (BEGIN_MODE_IMMEDIATE = 0x1 << 4, 580.178.04 clc57e.h:265-269);
-		 * UPDATE.RELEASE_ELV (0x200 bit 0) stays independent of tearing. */
+		/* Program NVC37E..NVC97E_SET_PRESENT_CONTROL (0x0308, EvoFlipC3Common):
+		 * - async/tearing flip: BEGIN_MODE=IMMEDIATE (1<<4), MIN_PRESENT_INTERVAL=0
+		 * - vsync flip:         BEGIN_MODE=NON_TEARING (0),  MIN_PRESENT_INTERVAL=1
+		 * UPDATE (0x0200) is always the flip trigger (0x1). */
 		kms_hw_kick_window_update(dev, head, win_ctrl,
 					  commit->tearing ?
-					  NVDISP_WIN_SET_CONTROL_BEGIN_MODE_IMMEDIATE : 0U,
+					  NVDISP_WIN_PRESENT_CTRL_IMMEDIATE :
+					  NVDISP_WIN_PRESENT_CTRL_NON_TEARING,
 					  0x1U);
 		hs->hw_scanout_armed = true;
 		hs->hw_win_blanked = false;
 		commit->primary_submitted = 1U;
+		/* For immediate tearing flips, wait for the window channel to consume
+		 * the UPDATE method before returning so DRM does not signal async flip
+		 * completion before hardware has latched the new scanout surface. */
+		if (commit->tearing && !nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]))
+			return -ETIMEDOUT;
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */
