@@ -3755,6 +3755,32 @@ static bool nv_rs_drm_fourcc_is_fp16(u32 fourcc)
 	return false;
 }
 
+static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
+					     struct drm_plane_state *ps)
+{
+	struct nv_rs_drm_fb *afb;
+	struct nv_rs_gem_object *agem;
+	struct nv_rs_kms_memory *mem;
+
+	if (!ps || !ps->fb || ps->fb->width == 0 || ps->fb->height == 0)
+		return false;
+	afb = to_nv_fb(ps->fb);
+	agem = afb->nv_gem;
+	mem = (afb->prime_kms_mem && !afb->prime_kms_mem->no_scanout) ?
+	      afb->prime_kms_mem : (agem ? agem->kms_mem : NULL);
+	if (nv_dev->caps.window_channel_class >= 0xc97eU) {
+		if (agem && agem->kind == NV_RS_GEM_DMABUF &&
+		    agem->import_sgt &&
+		    agem->import_sgt->nents == 1 &&
+		    agem->import_sgt->sgl)
+			return (sg_dma_address(agem->import_sgt->sgl) + ps->fb->offsets[0]) != 0;
+		return mem != NULL &&
+		       mem->is_vidmem != 0 &&
+		       (mem->vram_offset + ps->fb->offsets[0]) != 0;
+	}
+	return mem != NULL && mem->rm_ctxdma_handle != 0;
+}
+
 static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 				   nv_rs_drm_atomic_state_t *state)
 {
@@ -3780,33 +3806,39 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 		if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev,
 						       crtc_state->adjusted_mode.clock))
 			return -EINVAL;
-		if (crtc->primary) {
-			struct drm_plane_state *ps =
-				drm_atomic_get_new_plane_state(state, crtc->primary);
-			struct drm_plane_state *old_ps =
-				drm_atomic_get_old_plane_state(state, crtc->primary);
+		{
+			struct drm_plane_state *ps = NULL;
+			struct drm_plane_state *old_ps = NULL;
 
-			if (!ps)
-				ps = crtc->primary->state;
-			if (!old_ps)
-				old_ps = crtc->primary->state;
-			if (ps && ps->fb && ps->fb->format)
-				fb_format = ps->fb->format->format;
-			if (old_ps && old_ps->fb && old_ps->fb->format)
-				old_fb_format = old_ps->fb->format->format;
+			if (crtc->primary) {
+				ps = drm_atomic_get_new_plane_state(state, crtc->primary);
+				old_ps = drm_atomic_get_old_plane_state(state, crtc->primary);
+				if (!ps)
+					ps = crtc->primary->state;
+				if (!old_ps)
+					old_ps = crtc->primary->state;
+				if (ps && ps->fb && ps->fb->format)
+					fb_format = ps->fb->format->format;
+				if (old_ps && old_ps->fb && old_ps->fb->format)
+					old_fb_format = old_ps->fb->format->format;
+			}
+			if (crtc_state->async_flip) {
+				if (!nv_rs_async_flip_fb_programmable(nv_dev, ps))
+					return -EINVAL;
+				/* On Turing/Ampere/Ada FP16-pipe heads (C57D..C87D), toggling
+				 * between integer and FP16 primary formats requires changing
+				 * the Window ILUT, which hardware forbids under IMMEDIATE/tearing
+				 * presentation. Reject such async transitions at atomic check so
+				 * userspace can retry synchronously. */
+				if (nv_dev->caps.display_present &&
+				    nv_dev->caps.core_channel_class >= 0xc57dU &&
+				    nv_dev->caps.core_channel_class < 0xc97dU &&
+				    fb_format != 0U && old_fb_format != 0U &&
+				    nv_rs_drm_fourcc_is_fp16(fb_format) !=
+				    nv_rs_drm_fourcc_is_fp16(old_fb_format))
+					return -EINVAL;
+			}
 		}
-		/* On Turing/Ampere/Ada FP16-pipe heads (C57D..C87D), toggling between
-		 * integer and FP16 primary formats requires changing the Window ILUT,
-		 * which hardware forbids under IMMEDIATE/tearing presentation. Reject
-		 * such async transitions at atomic check so userspace can retry sync. */
-		if (crtc_state->async_flip &&
-		    nv_dev->caps.display_present &&
-		    nv_dev->caps.core_channel_class >= 0xc57dU &&
-		    nv_dev->caps.core_channel_class < 0xc97dU &&
-		    fb_format != 0U && old_fb_format != 0U &&
-		    nv_rs_drm_fourcc_is_fp16(fb_format) !=
-		    nv_rs_drm_fourcc_is_fp16(old_fb_format))
-			return -EINVAL;
 		if (nv_dev->kms_dev && nv_kms.validate_mode) {
 			bool need_validate = drm_atomic_crtc_needs_modeset(crtc_state) ||
 					     (fb_format != old_fb_format);
@@ -4695,7 +4727,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		if (commit_rc != 0)
 			nv_rs_crtc_cancel_failed_event(crtc, e, commit_rc);
 		else
-			nv_rs_crtc_deliver_event(crtc, e, true);
+			nv_rs_crtc_deliver_event(crtc, e, !crtc_state->async_flip);
 	}
 	if (need_retry)
 		nv_rs_drm_schedule_retained_retry(nv_dev, false);
@@ -4710,7 +4742,18 @@ static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *state)
 	bool made_progress;
 	u32 i;
 
-	drm_atomic_helper_commit_tail(state);
+	/* Wait on flip_done rather than vblanks so async tearing flips retire old
+	 * framebuffers as soon as the immediate flip event fires, while synchronous
+	 * flips still wait for their armed vblank event. Keep enables before planes
+	 * and commit all planes (flags=0) so atomic_flush still handles disabled
+	 * CRTCs (and failed-disable event retention). */
+	drm_atomic_helper_commit_modeset_disables(dev, state);
+	drm_atomic_helper_commit_modeset_enables(dev, state);
+	drm_atomic_helper_commit_planes(dev, state, 0);
+	drm_atomic_helper_fake_vblank(state);
+	drm_atomic_helper_commit_hw_done(state);
+	drm_atomic_helper_wait_for_flip_done(dev, state);
+	drm_atomic_helper_cleanup_planes(dev, state);
 	if (!nv_dev)
 		return;
 	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {

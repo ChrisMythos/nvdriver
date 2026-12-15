@@ -864,8 +864,28 @@ pub const WIN_SET_OFFSET_ISO_0: u32 = 0x0260;
 pub const WIN_SET_CROPPED_SIZE_IN: u32 = 0x0298;
 /// Window scaled output size (`NVC37E_SET_SIZE_OUT`: `((h & 0x7fff) << 16) | (w & 0x7fff)`).
 pub const WIN_SET_SIZE_OUT: u32 = 0x02a4;
-/// Window flip/present control (`NVC37E_SET_CONTROL`).
+/// Window flip/present control (`NVC37E_SET_PRESENT_CONTROL` / `NVC67E`/`NVC97E`).
 pub const WIN_SET_CONTROL: u32 = 0x0308;
+/// `NVC37E_SET_PRESENT_CONTROL_MIN_PRESENT_INTERVAL` (`bits [3:0]`).
+pub const WIN_PRESENT_CTRL_MIN_INTERVAL_MASK: u32 = 0x0f;
+/// `NVC37E_SET_PRESENT_CONTROL_BEGIN_MODE` (`bits [6:4]`).
+pub const WIN_PRESENT_CTRL_BEGIN_MODE_SHIFT: u32 = 4;
+/// `NVC37E_SET_PRESENT_CONTROL_BEGIN_MODE_NON_TEARING` (`0x0`).
+pub const WIN_PRESENT_CTRL_BEGIN_MODE_NON_TEARING: u32 = 0x0;
+/// `NVC37E_SET_PRESENT_CONTROL_BEGIN_MODE_IMMEDIATE` (`0x1`, tearing flip).
+pub const WIN_PRESENT_CTRL_BEGIN_MODE_IMMEDIATE: u32 = 0x1;
+
+/// Encodes `NVC37E_SET_PRESENT_CONTROL` (`0x0308`, identical across `C37E`–`CA7E`):
+/// - `tearing == true`: `BEGIN_MODE_IMMEDIATE` (`1 << 4`) with `MIN_PRESENT_INTERVAL = 0`
+/// - `tearing == false`: `BEGIN_MODE_NON_TEARING` (`0 << 4`) with `MIN_PRESENT_INTERVAL = min_present_interval & 0xf`
+pub const fn pack_win_present_control(tearing: bool, min_present_interval: u8) -> u32 {
+    if tearing {
+        WIN_PRESENT_CTRL_BEGIN_MODE_IMMEDIATE << WIN_PRESENT_CTRL_BEGIN_MODE_SHIFT
+    } else {
+        (WIN_PRESENT_CTRL_BEGIN_MODE_NON_TEARING << WIN_PRESENT_CTRL_BEGIN_MODE_SHIFT)
+            | ((min_present_interval as u32) & WIN_PRESENT_CTRL_MIN_INTERVAL_MASK)
+    }
+}
 /// Blackwell C9+ plane 0 ISO 64-bit address upper 32 bits (`NVC97E_SET_SURFACE_ADDRESS_HI_ISO(0)`).
 pub const WIN_SET_SURFACE_ADDR_HI_ISO_0: u32 = 0x0658;
 /// Blackwell C9+ plane 0 ISO 64-bit address lower 32 bits + flags (`NVC97E_SET_SURFACE_ADDRESS_LO_ISO(0)`).
@@ -876,22 +896,6 @@ pub const WIN_PARAMS_CLAMP_LIMITED_RANGE: u32 = 0x0004_0000;
 
 /// `NVC37E/NVC67E/NVC97E_UPDATE_RELEASE_ELV_TRUE` (bit 0 of `WIN_UPDATE` `0x0200`).
 pub const WIN_UPDATE_RELEASE_ELV_TRUE: u32 = 0x0000_0001;
-/// `NVC37E/NVC67E/NVC97E_SET_PRESENT_CONTROL` (`0x0308`) bitfields (`clc67e.h:279-290`).
-pub const WIN_PRESENT_CONTROL_MIN_INTERVAL_1: u32 = 0x0000_0001;
-pub const WIN_PRESENT_CONTROL_BEGIN_NON_TEARING: u32 = 0x0 << 4;
-pub const WIN_PRESENT_CONTROL_BEGIN_IMMEDIATE: u32 = 0x1 << 4;
-
-/// Encodes `NVC37E/NVC67E/NVC97E_SET_PRESENT_CONTROL` (`0x0308`) matching stock
-/// `nvidia-drm-crtc.c:1812-1823` and `nvkms-evo3.c:3811-3844`:
-/// - Synchronized flip (`tearing == false`): `MIN_PRESENT_INTERVAL=1 | BEGIN_MODE_NON_TEARING`.
-/// - Async / tearing flip (`tearing == true`): `MIN_PRESENT_INTERVAL=0 | BEGIN_MODE_IMMEDIATE`.
-pub const fn pack_win_present_control(tearing: bool) -> u32 {
-    if tearing {
-        WIN_PRESENT_CONTROL_BEGIN_IMMEDIATE
-    } else {
-        WIN_PRESENT_CONTROL_MIN_INTERVAL_1 | WIN_PRESENT_CONTROL_BEGIN_NON_TEARING
-    }
-}
 
 /// Helper to construct a little-endian DRM fourcc code (`fourcc_code(a, b, c, d)`).
 pub const fn drm_fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
@@ -1746,8 +1750,8 @@ mod tests {
     #[test]
     fn ada_c67e_present_control_and_update_encoding() {
         // clc67e.h:279-290 + nvkms-evo3.c:3811-3844 + nvidia-drm-crtc.c:1812-1823
-        assert_eq!(pack_win_present_control(false), 0x0000_0001);
-        assert_eq!(pack_win_present_control(true), 0x0000_0010);
+        assert_eq!(pack_win_present_control(false, 1), 0x0000_0001);
+        assert_eq!(pack_win_present_control(true, 1), 0x0000_0010);
         assert_eq!(WIN_UPDATE_RELEASE_ELV_TRUE, 0x0000_0001);
 
         for (tearing, expected_ctrl) in [(false, 0x0000_0001u32), (true, 0x0000_0010u32)] {
@@ -1768,7 +1772,7 @@ mod tests {
                 surface_addr: 0,
                 aperture: C9_ADDR_LO_APERTURE_SYSMEM_COH,
                 clamp_limited_range: false,
-                control: pack_win_present_control(tearing),
+                control: pack_win_present_control(tearing, 1),
                 update_flags: WIN_UPDATE_RELEASE_ELV_TRUE,
             };
             encode_window_flip(&mut win_pb, ArchFamily::Ada, &flip).unwrap();
@@ -1923,5 +1927,18 @@ mod tests {
         .unwrap();
         CoreEncoder::set_head_dsc_disable(&mut v_pb, ArchFamily::Volta, 0).unwrap();
         assert!(v_pb.written().is_empty());
+    }
+
+    #[test]
+    fn pack_win_present_control_matches_c37e_c97e_layout() {
+        // Non-tearing vsync flip: BEGIN_MODE=NON_TEARING (0), MIN_PRESENT_INTERVAL=1.
+        assert_eq!(pack_win_present_control(false, 1), 0x0000_0001);
+        // Non-tearing with interval 0 (collapsed flip): 0.
+        assert_eq!(pack_win_present_control(false, 0), 0x0000_0000);
+        // Non-tearing masks interval to 4 bits (3:0).
+        assert_eq!(pack_win_present_control(false, 0x1f), 0x0000_000f);
+        // Tearing / async flip: BEGIN_MODE=IMMEDIATE (1 << 4), MIN_PRESENT_INTERVAL=0.
+        assert_eq!(pack_win_present_control(true, 1), 0x0000_0010);
+        assert_eq!(pack_win_present_control(true, 0), 0x0000_0010);
     }
 }

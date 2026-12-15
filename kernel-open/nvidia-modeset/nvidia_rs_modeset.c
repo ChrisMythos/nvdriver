@@ -7934,6 +7934,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		if (ilut_changing)
 			hs->hw_ilut_armed = need_ilut;
+		/* For immediate tearing flips, give the window channel a brief chance
+		 * to consume UPDATE before returning so DRM's poll_head_latched can
+		 * confirm the latch and signal immediately; if still pending, DRM
+		 * defers the event onto pending_flip_awaiting_latch without losing
+		 * track of the submitted kickoff. */
+		if (!ilut_changing && commit->tearing)
+			(void)nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]);
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */

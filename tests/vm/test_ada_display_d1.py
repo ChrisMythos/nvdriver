@@ -1391,6 +1391,7 @@ int run_tests(void) {{
         has_pin_fn = extract_function(drm, "static bool nv_rs_crtc_has_pinned_fbs(")
         has_ret_fn = extract_function(drm, "static bool nv_rs_crtc_has_retiring_fbs(")
         fp16_fn = extract_function(drm, "static bool nv_rs_drm_fourcc_is_fp16(")
+        async_prog_fn = extract_function(drm, "static bool nv_rs_async_flip_fb_programmable(")
         crtc_chk_fn = extract_function(drm, "static int nv_rs_crtc_atomic_check(")
         drain_ret_fn = extract_function(drm, "static void nv_rs_crtc_drain_retiring_fbs_locked(")
         try_ret_ex_fn = extract_function(drm, "static int nv_rs_crtc_try_retire_latched_ex(")
@@ -1621,7 +1622,7 @@ struct nv_rs_crtc_state {{
 }};
 #define to_nv_crtc_state(s) container_of((s), struct nv_rs_crtc_state, base)
 #define drm_atomic_crtc_needs_modeset(s) ((void)(s), false)
-struct nv_rs_kms_memory {{ int no_scanout; }};
+struct nv_rs_kms_memory {{ int no_scanout; u8 is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; }};
 struct scatterlist {{ u64 dma; }};
 struct sg_table {{ u32 nents; struct scatterlist *sgl; }};
 struct nv_rs_gem_object {{ int kind; struct sg_table *import_sgt; struct nv_rs_kms_memory *kms_mem; }};
@@ -1669,7 +1670,7 @@ struct nv_rs_drm_crtc {{
     struct drm_pending_vblank_event *pending_event;
 }};
 struct nv_rs_drm_device {{
-    struct {{ u8 display_present; u32 core_channel_class; }} caps;
+    struct {{ u8 display_present; u32 core_channel_class; u32 window_channel_class; }} caps;
     void *kms_dev;
     u32 num_heads;
     u32 num_connectors;
@@ -1799,6 +1800,7 @@ static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *d, bool m
     retry_schedule_calls++;
 }}
 {fp16_fn}
+{async_prog_fn}
 {crtc_chk_fn}
 {put_ret_fn}
 {has_pin_fn}
@@ -1840,7 +1842,7 @@ int run_pin_test(void) {{
     }};
     nv_rs_drm_atomic_state_t atomic_state = 0;
     struct drm_framebuffer fb_p = {{ .refs = 1 }}, fb_c = {{ .refs = 1 }};
-    struct nv_rs_kms_memory mem_a = {{ 0 }}, mem_b = {{ 0 }}, mem_c = {{ 0 }};
+    struct nv_rs_kms_memory mem_a = {{ .rm_ctxdma_handle = 1U }}, mem_b = {{ .rm_ctxdma_handle = 2U }}, mem_c = {{ .rm_ctxdma_handle = 3U }};
     struct nv_rs_drm_fb fb_a = {{ .base = {{ .refs = 1, .width = 64, .height = 64, .pitches = {{ 256 }}, .format = &fmt }}, .prime_kms_mem = &mem_a }};
     struct nv_rs_drm_fb fb_b = {{ .base = {{ .refs = 1, .width = 64, .height = 64, .pitches = {{ 256 }}, .format = &fmt }}, .prime_kms_mem = &mem_b }};
     struct nv_rs_drm_fb fb_c2 = {{ .base = {{ .refs = 1, .width = 64, .height = 64, .pitches = {{ 256 }}, .format = &fmt }}, .prime_kms_mem = &mem_c }};

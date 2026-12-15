@@ -1645,6 +1645,11 @@ static struct drm_plane_state *drm_atomic_get_new_plane_state(nv_rs_drm_atomic_s
     (void)s; (void)p;
     return mock_new_ps;
 }
+static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
+                                             struct drm_plane_state *ps) {
+    (void)nv_dev; (void)ps;
+    return true;
+}
 static struct drm_plane_state *drm_atomic_get_old_plane_state(nv_rs_drm_atomic_state_t *s,
                                                               struct drm_plane *p) {
     (void)s; (void)p;
@@ -3815,6 +3820,9 @@ typedef int32_t s32;
 #define NVDISP_LUT_OLUT_BYTE_OFFSET 0x4000U
 #define NVDISP_CORE_ARMED_BAR0_OFF 0x20000U
 #define NVDISP_WIN_UPDATE 0x0200U
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 110
+#endif
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited pr_warn
 static bool readonly_probe = false;
