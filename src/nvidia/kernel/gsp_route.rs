@@ -2076,24 +2076,29 @@ fn teardown_only_client_status(
     };
     let client = rd(top, 0);
     let owner_matches = node.server.client_owner(client) == Some(owner);
-    let is_owner_root_free =
-        escape == esc::RM_FREE && owner_matches && top.len() >= 12 && rd(top, 8) == client;
+    let is_owner_root_free = owner_matches
+        && ((escape == esc::RM_FREE && top.len() >= 12 && rd(top, 8) == client)
+            || (escape == esc::RM_VID_HEAP_CONTROL
+                && top.len() >= 0xb8
+                && (rd(top, 0x10) as u16 as i16) <= 0
+                && nv_rs_core::rmapi::node::vid_heap_free_handle(top) == Some(client)));
     let same_pid_os_event = is_os_event
         && caller_pid != 0
         && node.server.client_pid(client) == Some(caller_pid);
+    let is_admin = owner == KERNEL_MODESET_OWNER || unsafe { nv_rs_os_capable_admin() };
     let client_blocked = !is_owner_root_free
         && is_client_teardown_only(node, client)
         && (owner_matches
             || same_pid_os_event
             || find_root_by_client(client).is_some_and(|r| r.owner == owner)
-            || unsafe { nv_rs_os_capable_admin() });
+            || is_admin);
     let dup_src_blocked = escape == esc::RM_DUP_OBJECT && top.len() >= 20 && {
         let src = rd(top, 12);
         let src_obj = rd(top, 16);
         let dup_caller = nv_rs_core::rmapi::server::Caller {
             owner,
             pid: caller_pid,
-            admin: unsafe { nv_rs_os_capable_admin() },
+            admin: is_admin,
             gpu_access: 0,
             pinned: false,
         };
@@ -14333,10 +14338,16 @@ mod tests {
             Some((24, ST_INVALID_STATE))
         );
         // An unrelated caller without share/owner/admin authorization on `src` must not
-        // observe `ST_INVALID_STATE` ahead of native share/authorization checks.
+        // observe `ST_INVALID_STATE` ahead of native share/authorization checks, while
+        // kernel modeset duplicates (`KERNEL_MODESET_OWNER`, which run with `admin: true`)
+        // MUST still be blocked even when the current task lacks CAP_SYS_ADMIN.
         assert_eq!(
             teardown_only_client_status(&node, owner.wrapping_add(1), 0, true, 0x34, &dup_top),
             None
+        );
+        assert_eq!(
+            teardown_only_client_status(&node, KERNEL_MODESET_OWNER, 0, true, 0x34, &dup_top),
+            Some((24, ST_INVALID_STATE))
         );
         let mut os_event_top = [0u8; 0x10];
         wr(&mut os_event_top, 0, cl);
@@ -19705,6 +19716,37 @@ mod tests {
         assert!(node.server.is_client_teardown_only(fail_client));
         assert_eq!(node.server.client_owner(fail_client), Some(owner));
 
+        // 2b. Retrying the owner-authorized 0x4a root FREE on the now teardown-only client
+        //     must bypass `reject_teardown_only` and succeed once firmware recovers.
+        let mut retry_top = make_vid_heap_free(fail_client);
+        let (retry_res, retry_sent) = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::FREE, &free_reply)],
+            |gsp| {
+                let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    pre(
+                        &mut node,
+                        &mut eng,
+                        owner,
+                        true,
+                        0x4a,
+                        &mut retry_top,
+                        &mut [],
+                        &mut [],
+                    )
+                });
+                (res, gsp.test_cmdq_payload(0, 16))
+            },
+        );
+        assert_eq!(
+            retry_res, None,
+            "owner-authorized 0x4a root-free retry must proceed after firmware recovers"
+        );
+        assert_eq!(
+            [rd(&retry_sent, 0), rd(&retry_sent, 4), rd(&retry_sent, 8)],
+            [fail_client, 0, fail_client]
+        );
+        assert!(find_owned_root_any(fail_client, owner).is_none());
+
         // 3. Owned DMA-quarantined client: 0x4a HW_FREE naming `q_client` must short-circuit with
         //    `ST_INVALID_STATE`, latch teardown-only, and prevent native teardown.
         //    Acquire `test_quarantine_lock()` here (after `with_test_control_gpu`, which
@@ -19794,6 +19836,7 @@ mod tests {
         );
         assert_eq!(rd(&q_top, 0x14), ST_INVALID_STATE);
         assert!(is_client_teardown_only(&node, q_client));
+        assert!(node.server.is_client_teardown_only(q_client));
         assert_eq!(node.server.client_owner(q_client), Some(owner));
     }
 }
