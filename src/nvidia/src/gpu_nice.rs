@@ -2411,8 +2411,9 @@ impl GpuNiceTable {
         }
     }
 
-    /// Removes all TSGs belonging to `gpu_id`.
-    pub fn remove_gpu(&mut self, gpu_id: u32) {
+    /// Removes all TSGs and channels belonging to `gpu_id` while preserving DRM master
+    /// ownership (used across temporary GSP teardown such as suspend/resume).
+    pub fn clear_gpu_scheduling(&mut self, gpu_id: u32) {
         let mut changed = false;
         let mut i = 0usize;
         while i < MAX_TRACKED_TSGS {
@@ -2437,6 +2438,12 @@ impl GpuNiceTable {
         if changed {
             self.recompute_pid_tsg_counts();
         }
+    }
+
+    /// Removes all TSGs belonging to `gpu_id` and clears its DRM master ownership record
+    /// (used for physical GPU removal / full detach).
+    pub fn remove_gpu(&mut self, gpu_id: u32) {
+        self.clear_gpu_scheduling(gpu_id);
         let _ = self.set_drm_master(gpu_id, 0, 0);
     }
 
@@ -6658,5 +6665,71 @@ mod tests {
         // 6. pid=0 clear on GPU 2 cleanly drops any remaining master without error.
         assert_eq!(tbl.set_drm_master(2, 0, 0), 0);
         assert!(!tbl.can_unpriv_high_interleave(200_000, 300_000));
+    }
+
+    #[test]
+    fn drm_master_survives_clear_gpu_scheduling_and_clears_on_remove_gpu() {
+        let mut tbl = GpuNiceTable::new();
+        assert_eq!(tbl.set_drm_master(2, 200_000, 200_000), 0);
+        let initial_pol = tbl
+            .register_tsg(
+                200_000,
+                200_000,
+                1000,
+                b"Hyprland",
+                false,
+                0,
+                2,
+                0xc1d0_2001,
+                0x11,
+                0x21,
+                1,
+            )
+            .unwrap();
+        assert_eq!(initial_pol.class, GpuPrioClass::Desktop);
+        assert_eq!(initial_pol.interleave, InterleaveLevel::High);
+        assert_eq!(initial_pol.timeslice_us, 4000);
+
+        // Temporary scheduling teardown (suspend/resume) removes TSGs while preserving DRM
+        // master ownership so recreated TSGs after resume keep DESKTOP priority.
+        tbl.clear_gpu_scheduling(2);
+        let resumed_pol = tbl
+            .register_tsg(
+                200_000,
+                200_000,
+                1000,
+                b"Hyprland",
+                false,
+                0,
+                2,
+                0xc1d0_2002,
+                0x13,
+                0x23,
+                1,
+            )
+            .unwrap();
+        assert_eq!(resumed_pol.class, GpuPrioClass::Desktop);
+        assert_eq!(resumed_pol.interleave, InterleaveLevel::High);
+        assert_eq!(resumed_pol.timeslice_us, 4000);
+
+        // Physical GPU removal clears both TSGs and the DRM master ownership record.
+        tbl.remove_gpu(2);
+        let after_remove_pol = tbl
+            .register_tsg(
+                200_000,
+                200_000,
+                1000,
+                b"Hyprland",
+                false,
+                0,
+                2,
+                0xc1d0_2003,
+                0x14,
+                0x24,
+                1,
+            )
+            .unwrap();
+        assert_eq!(after_remove_pol.class, GpuPrioClass::Normal);
+        assert_eq!(after_remove_pol.interleave, InterleaveLevel::Medium);
     }
 }

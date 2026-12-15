@@ -19,6 +19,7 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-resv.h>
+#include <linux/fdtable.h>
 #include <linux/file.h>
 #ifdef NV_RS_HAVE_LINUX_IOSYS_MAP_H
 #include <linux/iosys-map.h>
@@ -414,6 +415,7 @@ struct nv_rs_drm_device {
 	bool removing;
 	struct mutex master_lock;
 	struct drm_file *active_master_file;
+	struct file *active_master_filp;
 	atomic_t master_pid;
 	u64 master_start_time;
 	u64 modifiers[8];
@@ -3143,12 +3145,20 @@ static void nv_rs_drm_clear_master_locked(struct nv_rs_drm_device *nv_dev)
 		nv_kms.set_drm_master(nv_dev->gpu_id, 0, 0);
 }
 
+static int nv_rs_drm_match_master_filp(const void *target, struct file *f,
+				       unsigned fd)
+{
+	(void)fd;
+	return f == target ? 1 : 0;
+}
+
 static void nv_rs_drm_clear_master(struct nv_rs_drm_device *nv_dev)
 {
 	if (!nv_dev)
 		return;
 	mutex_lock(&nv_dev->master_lock);
 	nv_dev->active_master_file = NULL;
+	nv_dev->active_master_filp = NULL;
 	nv_rs_drm_clear_master_locked(nv_dev);
 	mutex_unlock(&nv_dev->master_lock);
 }
@@ -3160,10 +3170,14 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 
 	/* DRM core enforces drm_is_current_master(file_priv) before invoking
-	 * .atomic_commit from userspace (current->mm != NULL), so any userspace
-	 * task reaching this point is kernel-verified as the active DRM Master
-	 * (immune to systemd-logind SCM_RIGHTS fd-passing and prctl spoofing). */
-	if (nv_dev && current->mm != NULL) {
+	 * .atomic_commit from userspace (current->mm != NULL), which allows both
+	 * the root DRM master and DRM lessees and can race with master transfer.
+	 * Under master_lock, verify that current->files holds the active root
+	 * master's exact struct file * (active_master_filp set only by master_set)
+	 * so neither a stale pre-transfer master nor a lessee can replace the
+	 * root compositor's desktop boost (while logind SCM_RIGHTS fd-passing
+	 * preserves the exact struct file *). */
+	if (nv_dev && current->mm != NULL && current->files != NULL) {
 		u32 pid = (u32)task_tgid_nr(current);
 
 		if (unlikely(pid != 0 &&
@@ -3173,6 +3187,10 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 			mutex_lock(&nv_dev->master_lock);
 			if (!nv_dev->removing &&
 			    nv_dev->active_master_file != NULL &&
+			    nv_dev->active_master_filp != NULL &&
+			    iterate_fd(current->files, 0,
+				       nv_rs_drm_match_master_filp,
+				       nv_dev->active_master_filp) != 0 &&
 			    ((u32)atomic_read(&nv_dev->master_pid) != pid ||
 			     nv_dev->master_start_time != start_time)) {
 				nv_dev->master_start_time = start_time;
@@ -3874,9 +3892,18 @@ static int nv_rs_drm_open(struct drm_device *dev, struct drm_file *file_priv)
 
 static void nv_rs_drm_postclose(struct drm_device *dev, struct drm_file *file_priv)
 {
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	u64 issuer_id = nv_rs_drm_issuer_id(file_priv);
 
-	(void)dev;
+	if (nv_dev) {
+		mutex_lock(&nv_dev->master_lock);
+		if (nv_dev->active_master_file == file_priv) {
+			nv_dev->active_master_file = NULL;
+			nv_dev->active_master_filp = NULL;
+			nv_rs_drm_clear_master_locked(nv_dev);
+		}
+		mutex_unlock(&nv_dev->master_lock);
+	}
 	if (issuer_id && nv_kms.release_issuer_permissions)
 		nv_kms.release_issuer_permissions(issuer_id);
 	kfree(file_priv->driver_priv);
@@ -3895,6 +3922,7 @@ static void nv_rs_drm_master_set(struct drm_device *dev,
 	mutex_lock(&nv_dev->master_lock);
 	if (nv_dev->active_master_file != file_priv) {
 		nv_dev->active_master_file = file_priv;
+		nv_dev->active_master_filp = file_priv ? file_priv->filp : NULL;
 		nv_rs_drm_clear_master_locked(nv_dev);
 	}
 	mutex_unlock(&nv_dev->master_lock);
@@ -3911,6 +3939,7 @@ static void nv_rs_drm_master_drop(struct drm_device *dev,
 	if (nv_dev->active_master_file == file_priv ||
 	    nv_dev->active_master_file == NULL) {
 		nv_dev->active_master_file = NULL;
+		nv_dev->active_master_filp = NULL;
 		nv_rs_drm_clear_master_locked(nv_dev);
 	}
 	mutex_unlock(&nv_dev->master_lock);
