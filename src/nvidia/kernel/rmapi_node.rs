@@ -8652,6 +8652,33 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_copy_custom_comms(
     }
 }
 
+/// Sets (or clears when `pid == 0`) the active kernel-verified DRM Master for `gpu_id`
+/// and immediately drains any affected TSG scheduling updates.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_drm_master(
+    node: *mut Node,
+    gpu_id: u32,
+    pid: u32,
+    start_time: u64,
+) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        let dirty = (&mut *node)
+            .gpu_nice
+            .set_drm_master(gpu_id, pid, start_time);
+        #[cfg(not(nv_rs_edu_guest))]
+        if dirty > 0 {
+            drain_gpu_nice_sync(node);
+        }
+        dirty as i32
+    }
+}
+
 /// Returns the DMA addressable bit width derived from `NV_PMC_BOOT_0` for `rmapi_node.c`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_uvm_dma_bits_for_boot0(boot0: u32) -> u8 {

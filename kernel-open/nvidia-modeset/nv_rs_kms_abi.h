@@ -295,6 +295,7 @@ struct nv_rs_kms_ops {
 	int (*revoke_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				  u32 dpy_id, u32 type);
 	void (*release_issuer_permissions)(u64 issuer_id);
+	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
 };
 
 int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops);
