@@ -8363,6 +8363,7 @@ mod tests {
             size: 0x20_0000,
             backing,
             p2p: 0,
+            device_read_only: false,
             duped,
         };
         table.insert(mk(10, 1, vid_a, false)).unwrap();
