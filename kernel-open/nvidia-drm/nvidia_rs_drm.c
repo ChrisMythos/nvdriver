@@ -3055,6 +3055,19 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	nv_fb->nv_gem = to_nv_gem(objs[0]);
 	nv_fb->has_modifier = (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) != 0;
 	nv_fb->has_unscannable_import = has_unscannable_import;
+	if (nv_fb->nv_gem->kind == NV_RS_GEM_NVKMS &&
+	    nv_fb->nv_gem->kms_mem) {
+		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+
+		if (nv_dev && nv_dev->kms_dev && nv_kms.prepare_scanout) {
+			ret = nv_kms.prepare_scanout(nv_dev->kms_dev,
+						     nv_fb->nv_gem->kms_mem);
+			if (ret) {
+				kfree(nv_fb);
+				goto err_put_objs;
+			}
+		}
+	}
 	for (i = 0; i < num_planes; i++)
 		nv_fb->base.obj[i] = objs[i];
 #ifdef NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO

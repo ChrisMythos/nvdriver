@@ -8645,8 +8645,8 @@ impl ModesetCtxRec {
     };
 }
 
-static mut MODESET_MEMS: [ModesetMemRec; 128] = [ModesetMemRec::EMPTY; 128];
-static mut MODESET_CTXS: [ModesetCtxRec; 128] = [ModesetCtxRec::EMPTY; 128];
+static mut MODESET_MEMS: [ModesetMemRec; 512] = [ModesetMemRec::EMPTY; 512];
+static mut MODESET_CTXS: [ModesetCtxRec; 512] = [ModesetCtxRec::EMPTY; 512];
 
 fn has_mirror_slots(need: usize) -> bool {
     let mut free = 0usize;

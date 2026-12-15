@@ -2436,6 +2436,8 @@ struct nv_rs_kms_device {{
     int hotplug_irq_slot;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
+    int fb_slot_ida;
+    int scanout_bind_lock;
 }};
 
 enum close_ev {{
@@ -2479,6 +2481,8 @@ static u64 nv_rs_retire_seq_gen = 0ULL;
 static u64 atomic64_inc_return(u64 *v) {{ return ++(*v); }}
 static void mutex_lock(int *m) {{ (void)m; }}
 static void mutex_unlock(int *m) {{ (void)m; }}
+static void mutex_destroy(int *m) {{ (void)m; }}
+static void ida_destroy(int *i) {{ (void)i; }}
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
 #define spin_unlock_irqrestore(l, f) do {{ (void)(l); (void)(f); }} while (0)
 static void wake_up_all(int *wq) {{ (void)wq; }}
@@ -3067,6 +3071,9 @@ typedef struct {{ pthread_mutex_t m; pthread_cond_t c; }} wq_t;
 #define mutex_lock(m) pthread_mutex_lock(m)
 #define mutex_unlock(m) pthread_mutex_unlock(m)
 #define mutex_init(m) pthread_mutex_init(m, NULL)
+#define mutex_destroy(m) pthread_mutex_destroy(m)
+#define ida_init(i) ((void)(i))
+#define ida_destroy(i) ((void)(i))
 #define spin_lock_init(l) pthread_mutex_init(l, NULL)
 #define spin_lock_irqsave(l, f) do {{ (void)(f); pthread_mutex_lock(l); }} while (0)
 #define spin_unlock_irqrestore(l, f) do {{ (void)(f); pthread_mutex_unlock(l); }} while (0)
@@ -3138,6 +3145,8 @@ struct nv_rs_kms_device {{
     int hotplug_irq_slot;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
+    int fb_slot_ida;
+    mutex_t scanout_bind_lock;
 }};
 
 static mutex_t nv_rs_kms_open_lock = PTHREAD_MUTEX_INITIALIZER;
