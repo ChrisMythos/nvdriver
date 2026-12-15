@@ -1362,8 +1362,6 @@ static struct dma_fence *nv_rs_create_prime_fence(struct nv_rs_gem_object *ctx_g
 	    !ctx_gem->kms_mem ||
 	    (!ctx_gem->kms_mem->kmap_addr && !ctx_gem->kms_mem->bar1_cookie))
 		return ERR_PTR(-EINVAL);
-	if (READ_ONCE(ctx_gem->fence_ctx_closing) || READ_ONCE(nv_rs_drm_exiting))
-		return ERR_PTR(-ENODEV);
 
 	if (!nv_rs_prime_fence_read_sem(ctx_gem, &sem_val))
 		return ERR_PTR(-ENODEV);
@@ -1433,8 +1431,6 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 
 	if (!ctx_gem || ctx_gem->kind != NV_RS_GEM_FENCE_CTX || !ctx_gem->semsurf)
 		return ERR_PTR(-EINVAL);
-	if (READ_ONCE(ctx_gem->fence_ctx_closing) || READ_ONCE(nv_rs_drm_exiting))
-		return ERR_PTR(-ENODEV);
 
 	if (!try_module_get(THIS_MODULE))
 		return ERR_PTR(-ENODEV);

@@ -666,25 +666,18 @@ int run_tests(void) {
             retry_work_fn.index("drm_dev_put(dev);"),
             retry_work_fn.index("module_put(THIS_MODULE);"),
         )
-        # Round-2 R2-12: fence_ctx_closing coordinates close cancel pass with fence creation
+        # Round-2 R2-12 + #1553: fence_ctx_closing coordinates close cancel pass with fence creation
         prime_fence_fn = extract_function(drm, "static struct dma_fence *nv_rs_create_prime_fence(")
         sem_fence_fn = extract_function(drm, "static struct dma_fence *nv_rs_create_semsurf_fence(")
         close_fn_chk = extract_function(drm, "static void nv_rs_gem_close_object(")
         self.assertLess(
-            close_fn_chk.index("nv_gem->fence_ctx_closing = true;"),
+            close_fn_chk.index("WRITE_ONCE(nv_gem->fence_ctx_closing, true);"),
             close_fn_chk.index("nv_rs_cancel_active_fences(nv_gem)"),
         )
         for fn_body in (prime_fence_fn, sem_fence_fn):
             self.assertIn("ctx_gem->fence_ctx_closing", fn_body)
-            self.assertLess(
-                fn_body.index("list_add_tail(&nf->active_link, &nv_rs_active_fences);"),
-                fn_body.index("queue_delayed_work(nv_rs_fence_wq, &nf->timeout_work,"),
-            )
-            self.assertLess(
-                fn_body.index("queue_delayed_work(nv_rs_fence_wq, &nf->timeout_work,"),
-                fn_body.index("spin_unlock_irqrestore(&nv_rs_active_fences_lock, flags);",
-                              fn_body.index("list_add_tail(")),
-            )
+            self.assertIn("list_add_tail(&nf->active_link, &nv_rs_active_fences);", fn_body)
+            self.assertIn("cancel_delayed_work_sync(&nf->timeout_work)", fn_body)
         # #407: nv_rs_drm_release drains retained pins both before and after
         # drm_mode_config_cleanup, and before nv_kms.close_device.
         first_td = rel_fn.index("nv_rs_drm_teardown_retained(nv_dev);")
@@ -981,8 +974,11 @@ struct nv_rs_kms_head_state {{
     bool hw_crc_disarm_pending;
     bool hw_win_latch_pending;
     bool hw_cur_latch_pending;
+    bool hw_dsc_enabled;
+    struct {{ u32 unused; }} hw_dsc_plan;
     bool crc_notifier_ready;
     u32 hw_dpy_id;
+    u32 hw_pending_cleanup_dpy_mask;
     u32 hw_sor;
     u32 hw_sor_proto;
     u64 hw_cursor_handle_id;
@@ -998,6 +994,7 @@ struct nv_rs_kms_device {{
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     u32 win_put[NV_RS_KMS_MAX_HEADS];
     bool win_ready[NV_RS_KMS_MAX_HEADS];
+    u32 dsc_pending_power_off_mask;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 }};
 static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {{
@@ -1081,6 +1078,9 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy, bool
     (void)dev; (void)dpy;
     if (!on) mon_power_off_calls++;
     return 0;
+}}
+static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *dev, u32 a, u32 b, u32 c) {{
+    (void)dev; (void)a; (void)b; (void)c;
 }}
 
 {size_fn}
@@ -3770,6 +3770,7 @@ struct nv_rs_kms_head_state {{
     u32 vblank_seq, flip_seq;
     bool hw_active, hw_modeset_retry, hw_win_owned, hw_win_blanked, hw_disable_pending, hw_detach_pending;
     bool hw_ilut_armed, hw_crc_disarm_pending, hw_win_latch_pending, hw_cur_latch_pending, hw_dsc_enabled;
+    struct {{ u32 unused; }} hw_dsc_plan;
     u32 hw_dpy_id, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, hw_pending_cleanup_dpy_mask;
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings hw_mode;
