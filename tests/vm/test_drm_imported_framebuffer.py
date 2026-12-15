@@ -36,7 +36,7 @@ struct drm_gem_object { u64 size; int refs; };
 struct drm_framebuffer { struct drm_gem_object *obj[4]; u32 offsets[4]; };
 struct scatterlist { u64 len; u64 dma_addr; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
-struct nv_rs_kms_memory { u32 rm_ctxdma_handle; };
+struct nv_rs_kms_memory { unsigned char is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; };
 struct nv_rs_gem_object {
     struct drm_gem_object base;
     int kind;
@@ -125,8 +125,9 @@ int main(void) {
         struct scatterlist sg_zero = { .len = 8192, .dma_addr = 0ULL };
         struct sg_table sgt_ok = { .nents = 1, .sgl = &sg_ok };
         struct sg_table sgt_zero = { .nents = 1, .sgl = &sg_zero };
-        struct nv_rs_kms_memory mem_ok = { .rm_ctxdma_handle = 0xfeed0001U };
-        struct nv_rs_kms_memory mem_zero = { .rm_ctxdma_handle = 0U };
+        struct nv_rs_kms_memory mem_ok = { .is_vidmem = 1, .vram_offset = 0x10000ULL, .rm_ctxdma_handle = 0xfeed0001U };
+        struct nv_rs_kms_memory mem_zero = { .is_vidmem = 0, .vram_offset = 0ULL, .rm_ctxdma_handle = 0U };
+        struct nv_rs_kms_memory mem_vram_zero = { .is_vidmem = 1, .vram_offset = 0ULL, .rm_ctxdma_handle = 0xfeed0002U };
         struct nv_rs_gem_object prime_ok = { .base.size = 8192, .kind = NV_RS_GEM_DMABUF, .import_sgt = &sgt_ok };
         struct nv_rs_gem_object prime_zero = { .base.size = 8192, .kind = NV_RS_GEM_DMABUF, .import_sgt = &sgt_zero };
         struct nv_rs_gem_object native_ok = { .base.size = 8192, .kms_mem = &mem_ok };
@@ -153,10 +154,16 @@ int main(void) {
         assert(nv_rs_plane_atomic_check(&p_c97e, &st) == 0);
         st.plane.fb = fb_prime_zero;
         assert(nv_rs_plane_atomic_check(&p_c97e, &st) == -EINVAL);
+        /* C97E rejects non-vidmem (page-backed flags=1) and zero-offset VRAM buffers in atomic check. */
         st.plane.fb = fb_native_zero;
         assert(nv_rs_plane_atomic_check(&p_c57e, &st) == -EINVAL);
+        assert(nv_rs_plane_atomic_check(&p_c97e, &st) == -EINVAL);
         st.plane.fb = fb_native_ok;
         assert(nv_rs_plane_atomic_check(&p_c57e, &st) == 0);
+        assert(nv_rs_plane_atomic_check(&p_c97e, &st) == 0);
+        native_ok.kms_mem = &mem_vram_zero;
+        assert(nv_rs_plane_atomic_check(&p_c97e, &st) == -EINVAL);
+        native_ok.kms_mem = &mem_ok;
 
         drm_gem_object_put(fb_prime_ok->obj[0]); free(fb_prime_ok);
         drm_gem_object_put(fb_prime_zero->obj[0]); free(fb_prime_zero);

@@ -3197,17 +3197,26 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		    nv_dev->caps.window_channel_class != 0U &&
 		    plane->type == DRM_PLANE_TYPE_PRIMARY) {
 			if (nv_fb->nv_gem && nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF) {
+				u64 dma_addr;
+
 				if (nv_dev->caps.window_channel_class < 0xc97eU)
 					return -EINVAL;
 				if (!nv_fb->nv_gem->import_sgt ||
 				    nv_fb->nv_gem->import_sgt->nents != 1U ||
-				    !nv_fb->nv_gem->import_sgt->sgl ||
-				    (sg_dma_address(nv_fb->nv_gem->import_sgt->sgl) +
+				    !nv_fb->nv_gem->import_sgt->sgl)
+					return -EINVAL;
+				dma_addr = sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
+				if (dma_addr == 0ULL ||
+				    (dma_addr + new_state->fb->offsets[0]) == 0ULL)
+					return -EINVAL;
+			} else if (nv_dev->caps.window_channel_class >= 0xc97eU) {
+				if (!nv_fb->nv_gem || !nv_fb->nv_gem->kms_mem ||
+				    !nv_fb->nv_gem->kms_mem->is_vidmem ||
+				    (nv_fb->nv_gem->kms_mem->vram_offset +
 				     new_state->fb->offsets[0]) == 0ULL)
 					return -EINVAL;
-			} else if (nv_dev->caps.window_channel_class < 0xc97eU &&
-				   (!nv_fb->nv_gem || !nv_fb->nv_gem->kms_mem ||
-				    nv_fb->nv_gem->kms_mem->rm_ctxdma_handle == 0U)) {
+			} else if (!nv_fb->nv_gem || !nv_fb->nv_gem->kms_mem ||
+				   nv_fb->nv_gem->kms_mem->rm_ctxdma_handle == 0U) {
 				return -EINVAL;
 			}
 		}
