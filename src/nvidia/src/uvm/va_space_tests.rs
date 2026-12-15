@@ -6663,8 +6663,8 @@ mod policy_tests {
             &mut self,
             _gpu: u8,
             _rm: &RmUserObject,
-        ) -> Result<Result<u64, NvStatus>, Unavailable> {
-            Ok(Ok(1))
+        ) -> Result<Result<CreatedGpuVaSpace, NvStatus>, Unavailable> {
+            Ok(Ok(CreatedGpuVaSpace::New(1)))
         }
         fn set_page_directory(&mut self, _gpu_va_space: u64) -> Result<NvStatus, Unavailable> {
             Ok(status::OK)

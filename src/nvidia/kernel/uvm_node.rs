@@ -2784,18 +2784,8 @@ impl KernelUvmBackend {
         {
             return None;
         }
-        if unsafe {
-            rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
-        } != status::OK
-        {
-            return None;
-        }
-        let (is_video, mem_gpu_id, token_or_vram, size, _) =
-            unsafe { rmapi_node::lookup_memory(memory.client, memory.object) }?;
-        if offset.checked_add(length).is_none_or(|end| end > size) {
-            return None;
-        }
-        Some((is_video, mem_gpu_id, token_or_vram))
+        let backing = external_object_bounds(memory, length, offset).ok()?;
+        Some((backing.is_video, backing.gpu, backing.address))
     }
 
     /// Inspection-only sysmem DMA lookup for replacement preflight: reads already-mapped DMA
@@ -7923,6 +7913,7 @@ mod tests {
                     },
                     p2p: 0,
                     duped: false,
+                    device_read_only: false,
                 })
                 .unwrap();
             }
@@ -7955,6 +7946,7 @@ mod tests {
                 },
                 p2p: 0,
                 duped: false,
+                device_read_only: false,
             })
             .unwrap();
             granted
@@ -8178,6 +8170,7 @@ mod tests {
                         },
                         p2p: 0,
                         duped: false,
+                        device_read_only: false,
                     })
                     .unwrap();
             }
