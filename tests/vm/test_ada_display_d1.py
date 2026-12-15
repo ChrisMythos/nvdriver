@@ -1390,6 +1390,7 @@ int run_tests(void) {{
         put_ret_fn = extract_function(drm, "static void nv_rs_put_retiring_fbs(")
         has_pin_fn = extract_function(drm, "static bool nv_rs_crtc_has_pinned_fbs(")
         has_ret_fn = extract_function(drm, "static bool nv_rs_crtc_has_retiring_fbs(")
+        fp16_fn = extract_function(drm, "static bool nv_rs_drm_fourcc_is_fp16(")
         crtc_chk_fn = extract_function(drm, "static int nv_rs_crtc_atomic_check(")
         drain_ret_fn = extract_function(drm, "static void nv_rs_crtc_drain_retiring_fbs_locked(")
         try_ret_ex_fn = extract_function(drm, "static int nv_rs_crtc_try_retire_latched_ex(")
@@ -1569,6 +1570,8 @@ static void drm_framebuffer_put(struct drm_framebuffer *fb) {{
     if (enforce_quiesce_before_zero && fb->refs == 0 && !quiesce_confirmed) fb_drop_before_quiesce++;
 }}
 #define DRM_FORMAT_MOD_INVALID UINT64_MAX
+#define DRM_FORMAT_ABGR16161616F 0x48344241U
+#define DRM_FORMAT_XBGR16161616F 0x48344258U
 #define NV_RS_GEM_DMABUF 1
 typedef int nv_rs_drm_atomic_state_t;
 struct drm_format_info {{ u32 format; }};
@@ -1666,6 +1669,7 @@ struct nv_rs_drm_crtc {{
     struct drm_pending_vblank_event *pending_event;
 }};
 struct nv_rs_drm_device {{
+    struct {{ u8 display_present; u32 core_channel_class; }} caps;
     void *kms_dev;
     u32 num_heads;
     u32 num_connectors;
@@ -1794,6 +1798,7 @@ static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *d, bool m
     last_retry_made_progress = made_progress;
     retry_schedule_calls++;
 }}
+{fp16_fn}
 {crtc_chk_fn}
 {put_ret_fn}
 {has_pin_fn}
@@ -2343,6 +2348,51 @@ int run_pin_test(void) {{
                     nv_rs_drm_retry_active_retained(&dev3);
                     if (poll_latch_calls != 1 || wait_latch_calls != 0 || fb_old_r.refs != 0)
                         return 64;
+                }}
+                /* Async flip succeeding (commit_rc == 0) while HW latch is still pending
+                 * MUST park pending_event (pending_flip_awaiting_latch=true,
+                 * pending_flip_valid=false) with a held vblank ref and deliver it once
+                 * poll_head_latched succeeds — without resubmitting commit_head!
+                 * Also verify an OUT_FENCE-only event (file_priv == NULL, fence != NULL)
+                 * is delivered rather than canceled. */
+                {{
+                    struct dma_fence async_fence = {{ .refs = 1 }};
+                    struct drm_pending_vblank_event async_ev = {{
+                        .base = {{ .fence = &async_fence, .file_priv = NULL }},
+                    }};
+                    commit_rc = 0;
+                    commit_calls = 0;
+                    poll_latch_rc = -EAGAIN;
+                    poll_latch_calls = 0;
+                    event_send_calls = 0;
+                    event_cancel_calls = 0;
+                    ev_cs.base.async_flip = true;
+                    ev_cs.base.event = &async_ev;
+                    if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
+                        return 65;
+                    nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
+                    if (commit_calls != 1 || ev_cs.base.event != NULL ||
+                        !dev3.crtcs[0].pending_flip_awaiting_latch ||
+                        dev3.crtcs[0].pending_flip_valid ||
+                        !dev3.crtcs[0].pending_flip_vblank_ref ||
+                        vblank_refcount != 1 ||
+                        event_send_calls != 0 || event_cancel_calls != 0)
+                        return 66;
+                    /* While still pending, retry polls latch without re-calling commit_head. */
+                    nv_rs_drm_retry_active_retained(&dev3);
+                    if (commit_calls != 1 || !dev3.crtcs[0].pending_flip_awaiting_latch ||
+                        event_send_calls != 0 || event_cancel_calls != 0)
+                        return 67;
+                    /* Once latched, retry delivers the OUT_FENCE-only event and drops vblank ref. */
+                    poll_latch_rc = 0;
+                    nv_rs_drm_retry_active_retained(&dev3);
+                    if (commit_calls != 1 || dev3.crtcs[0].pending_flip_awaiting_latch ||
+                        dev3.crtcs[0].pending_event != NULL ||
+                        dev3.crtcs[0].pending_flip_vblank_ref ||
+                        vblank_refcount != 0 ||
+                        event_send_calls != 1 || event_cancel_calls != 0)
+                        return 68;
+                    ev_cs.base.async_flip = false;
                 }}
                 poll_latch_rc = 0;
             }}
@@ -3477,7 +3527,7 @@ struct nv_rs_kms_device {{
 static bool readonly_probe = false;
 static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *d) {{ return d->caps.core_channel_class >= 0xc97dU; }}
 
-enum ev_kind {{ EV_OWNER_NONE = 1, EV_OWNER_ATTACH = 2, EV_WIN_BLANK = 3, EV_CORE_MODESET_OWNER = 4 }};
+enum ev_kind {{ EV_OWNER_NONE = 1, EV_OWNER_ATTACH = 2, EV_WIN_BLANK = 3, EV_CORE_MODESET_OWNER = 4, EV_CORE_DETACH = 5 }};
 static int events[64];
 static int ev_len;
 static int idle_fail_at = -1;
@@ -3501,6 +3551,9 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
     if (pb->cpu_va == &core_pb_buf && m == NVDISP_CORE_UPDATE && last_core_win_owner_val == 0U) {{
         if (ev_len < 64) events[ev_len++] = EV_OWNER_ATTACH;
         last_core_win_owner_val = 0xffffffffU;
+    }}
+    if (pb->cpu_va == &core_pb_buf && m == (NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_DISPLAY_ID0) && d == 0U) {{
+        if (ev_len < 64) events[ev_len++] = EV_CORE_DETACH;
     }}
     if (pb->cpu_va == &win_pb_buf && m == NVDISP_WIN_UPDATE) {{
         if (ev_len < 64) events[ev_len++] = EV_WIN_BLANK;
@@ -3629,13 +3682,20 @@ int run_tests(void) {{
     }}
     if (idx_attach < 0 || idx_blank <= idx_attach || !dev.heads[0].hw_win_owned) return 10;
 
-    /* 2c. Sequential disable path preserves hw_win_owned == true and does NOT write OWNER_NONE. */
+    /* 2c. Sequential disable path actually stops the head (hw_active == false + Core detach
+     * emitted) while preserving hw_win_owned == true and NOT writing OWNER_NONE. */
     reset_trace();
     c.enable = 0U;
     if (kms_hw_commit_head(&dev, &c) != 0) return 11;
-    if (!dev.heads[0].hw_win_owned) return 12;
-    for (i = 0; i < ev_len; i++) {{
-        if (events[i] == EV_OWNER_NONE) return 13;
+    if (dev.heads[0].hw_active) return 12;
+    if (!dev.heads[0].hw_win_owned) return 13;
+    {{
+        int saw_detach = 0;
+        for (i = 0; i < ev_len; i++) {{
+            if (events[i] == EV_OWNER_NONE) return 14;
+            if (events[i] == EV_CORE_DETACH) saw_detach = 1;
+        }}
+        if (!saw_detach) return 15;
     }}
 
     return 0;
@@ -4724,6 +4784,10 @@ int run_tests(void) {{
     if (kms_open_device(0x15U, &reopened) != 0 || reopened == NULL || init_session_calls != 2)
         return 32;
     list_del_init(&d->link);
+    free(d->session_retention);
+    d->session_retention = NULL;
+    free(d->exit_park);
+    d->exit_park = NULL;
     free(d);
     kms_close_device(reopened);
     reopened = NULL;

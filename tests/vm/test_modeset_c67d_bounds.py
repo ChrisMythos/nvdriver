@@ -12,6 +12,7 @@ SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidi
 MOCK = r"""
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 typedef uint32_t u32;
 typedef uint64_t u64;
 struct nv_rs_kms_device { struct { u32 core_channel_class; } caps; u32 core_pb, core_put; };
@@ -21,9 +22,11 @@ static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {
 struct memory { bool is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; };
 struct nv_rs_kms_head_commit { struct memory *cursor_mem; u32 cursor_w; };
 static u32 payload[0x3000 / 4];
+static u32 written[0x3000 / 4];
 static void nvdisp_pb_push1(u32 *pb, u32 *put, u32 method, u32 word) {
     (void)pb; (void)put;
     payload[method / 4] = word;
+    written[method / 4] = 1U;
 }
 """
 
@@ -40,13 +43,17 @@ class CoreBoundsTests(unittest.TestCase):
         cursor = function(source, "static void kms_hw_push_cursor_core(")
         detach = function(source, "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{")
         commit = function(source, "static int kms_hw_commit_head(")
-        # Keep the actual selection and method calls. Other methods in the commit
-        # depend on the display channel and do not affect these payloads.
-        calls = re.findall(r"nvdisp_pb_push1\(.*?\);", detach + "\n" + commit, re.S)
-        selected = [call for call in calls if any(method in call for method in (
+        # Keep the actual selection and method calls. Separate the detach cursor
+        # write from the cursor helper check so removing the detach write cannot
+        # silently pass via kms_hw_push_cursor_core().
+        commit_calls = re.findall(r"nvdisp_pb_push1\(.*?\);", commit, re.S)
+        detach_calls = re.findall(r"nvdisp_pb_push1\(.*?\);", detach, re.S)
+        selected = [call for call in commit_calls if any(method in call for method in (
             "NVDISP_CORE_WIN_FMT_BOUNDS_OFF", "NVDISP_CORE_WIN_USAGE_BOUNDS_OFF",
             "NVDISP_HEAD_SET_USAGE_BOUNDS"))]
+        detach_cursor = [call for call in detach_calls if "NVDISP_HEAD_SET_CTRL_CURSOR" in call]
         self.assertEqual(len(selected), 3)
+        self.assertEqual(len(detach_cursor), 1)
         selects = "\n".join(
             line for line in commit.splitlines()
             if "bool is_c57d_plus =" in line
@@ -59,11 +66,24 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
     struct nv_rs_kms_head_commit commit = {cursor_width ? &mem : 0, cursor_width};
     u32 hbase = 0x2000, win = 0;
     (void)m;
+    memset(payload, 0, sizeof(payload));
+    memset(written, 0, sizeof(written));
 """ + selects + "\n" + "\n".join(selected) + r"""
-    if (method == 0 || method == hbase + NVDISP_HEAD_SET_CTRL_CURSOR) {
+    if (method == hbase + NVDISP_HEAD_SET_CTRL_CURSOR) {
+        """ + "\n        ".join(detach_cursor) + r"""
+        if (!written[method / 4])
+            return 0xdeadbeefU;
+        return payload[method / 4];
+    }
+    if (method == 0) {
         kms_hw_push_cursor_core(dev, hbase, &commit);
         method = hbase + NVDISP_HEAD_SET_CTRL_CURSOR;
+        if (!written[method / 4])
+            return 0xdeadbeefU;
+        return payload[method / 4];
     }
+    if (!written[method / 4])
+        return 0xdeadbeefU;
     return payload[method / 4];
 }
 """

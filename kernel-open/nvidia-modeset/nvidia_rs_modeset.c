@@ -7100,8 +7100,11 @@ static int kms_hw_disable_head(struct nv_rs_kms_device *dev, u32 head,
 			hs->hw_pending_cleanup_dpy_mask |= prev_dpy;
 			hs->hw_dsc_enabled = false;
 			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-		} else {
-			kms_set_monitor_power_gsp(dev, prev_dpy, false);
+		} else if (kms_set_monitor_power_gsp(dev, prev_dpy, false) != 0) {
+			/* Keep confirmed scanout stop separate so DRM releases the FB safely,
+			 * while recording failed monitor power-off for later close/retry. */
+			dev->dsc_pending_power_off_mask |= prev_dpy;
+			hs->hw_pending_cleanup_dpy_mask |= prev_dpy;
 		}
 	}
 	hs->hw_active = false;

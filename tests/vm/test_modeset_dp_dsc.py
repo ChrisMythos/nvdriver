@@ -1529,6 +1529,8 @@ DRM_CLOCK_TEST_HEADER = r"""
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#define DRM_FORMAT_ABGR16161616F 0x48344241U
+#define DRM_FORMAT_XBGR16161616F 0x48344258U
 
 struct drm_device { int dummy; };
 struct drm_format_info { u32 format; };
@@ -1696,6 +1698,39 @@ int main(void) {
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
     st.adjusted_mode.clock = -1;
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+
+    /* FP16 <-> integer async_flip transitions rejected on C57D..C87D, allowed on C97D+. */
+    {
+        struct drm_format_info fmt_xrgb = { .format = 0x34325258U };
+        struct drm_format_info fmt_fp16 = { .format = DRM_FORMAT_ABGR16161616F };
+        struct drm_framebuffer fb_int = { .format = &fmt_xrgb };
+        struct drm_framebuffer fb_fp = { .format = &fmt_fp16 };
+        struct drm_plane_state old_ps = { .fb = &fb_int };
+        struct drm_plane_state new_ps = { .fb = &fb_fp };
+        struct drm_plane pri = { .state = &old_ps };
+        crtc.primary = &pri;
+        mock_old_ps = &old_ps;
+        mock_new_ps = &new_ps;
+        st.adjusted_mode.clock = 148500;
+        st.async_flip = true;
+        mock_nv_dev.caps.display_present = 1;
+        mock_nv_dev.caps.core_channel_class = 0xc77dU;
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+        /* Same-class FP16 -> FP16 async flip allowed on C77D. */
+        old_ps.fb = &fb_fp;
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        /* Integer -> FP16 async flip allowed on Blackwell C97D. */
+        old_ps.fb = &fb_int;
+        mock_nv_dev.caps.core_channel_class = 0xc97dU;
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        /* Synchronous flip (async_flip=false) integer -> FP16 allowed on C77D. */
+        mock_nv_dev.caps.core_channel_class = 0xc77dU;
+        st.async_flip = false;
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        crtc.primary = NULL;
+        mock_old_ps = NULL;
+        mock_new_ps = NULL;
+    }
 
     /* Connector mode_valid mirrors pre-C97D 31-bit filter so 4K@240Hz is pruned
      * before atomic modeset, letting userspace auto-select 4K@120Hz DSC. */
@@ -2077,6 +2112,7 @@ fn main() {{
         drm_source = DRM_SOURCE.read_text()
         timings_helper = extract_function(drm_source, "static void nv_rs_drm_mode_to_kms_timings(")
         pclk_helper = extract_function(drm_source, "static bool nv_rs_drm_pclk_exceeds_31bit_limit(")
+        fp16_helper = extract_function(drm_source, "static bool nv_rs_drm_fourcc_is_fp16(")
         atomic_check = extract_function(drm_source, "static int nv_rs_crtc_atomic_check(")
         mode_valid_typedef = extract_block(
             drm_source,
@@ -2089,6 +2125,7 @@ fn main() {{
                 DRM_CLOCK_TEST_HEADER,
                 timings_helper,
                 pclk_helper,
+                fp16_helper,
                 atomic_check,
                 mode_valid_typedef,
                 conn_mode_valid,
@@ -4614,6 +4651,7 @@ int main(void) {{
         self.assertNotIn("mutex_lock", has_retiring)
         self.assertIn("nv_rs_kms_closing_lock", has_retiring)
 
+        ver_is_580 = extract_function(src, "static bool nv_rs_modeset_version_is_580(")
         open_for_rm = extract_function(src, "static int kms_open_for_rm_device(")
         alloc_dev = extract_function(src, "static long nv_rs_modeset_alloc_device(")
 
@@ -4636,18 +4674,18 @@ typedef uint64_t u64;
 #define NV_RS_KMS_MAX_GPUS 32U
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_RS_KMS_MAX_CONNECTORS 16U
-#define NV_RS_KMS_MAX_DEVICES_PER_FILE 8U
-#define NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET 128U
+#define NV_RS_KMS_MAX_DEVICES_PER_FILE 16U
+#define NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET 624U
 #define NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS 0U
 #define NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH 1U
 #define NV_RS_KMS_VERSION_LEN 32U
-#define NV_RS_KMS_ALLOC_DEVICE_SIZE_580 256U
+#define NV_RS_KMS_ALLOC_DEVICE_SIZE_580 1512U
 #define pr_warn_ratelimited(...) ((void)0)
-#define current ((const void *)0)
+#define current ((void *)0)
 #define task_pid_nr(t) ((void)(t), 1)
 static inline void atomic_set(int *v, int x) {{ *v = x; }}
 static inline int atomic_read(const int *v) {{ return *v; }}
-static inline bool nv_rs_modeset_version_is_580(const char *v, size_t n) {{ (void)v; (void)n; return true; }}
+{ver_is_580}
 
 static void *kcalloc(size_t n, size_t sz, int gfp) {{ (void)gfp; return calloc(n, sz); }}
 static void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
@@ -4726,7 +4764,7 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, struct nv_rs_m
 
 int main(void) {{
     struct nv_rs_modeset_file f;
-    u8 buf[256];
+    u8 buf[NV_RS_KMS_ALLOC_DEVICE_SIZE_580];
     struct nv_rs_kms_ioctl_params p = {{ .address = (u64)(uintptr_t)buf, .size = sizeof(buf) }};
     struct nv_rs_kms_alloc_device_req_head *req = (void *)buf;
     struct nv_rs_kms_alloc_device_reply_head *rep = (void *)(buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET);
@@ -4736,6 +4774,8 @@ int main(void) {{
     memset(&f, 0, sizeof(f));
     f.next_handle = 1U;
     memset(buf, 0xaa, sizeof(buf));
+    memset(req->version_string, 0, sizeof(req->version_string));
+    memcpy(req->version_string, "580.178.04", sizeof("580.178.04"));
     req->rm_device_id = 0U;
     req->mig_device = 0U;
     mock_open_rc = -EBUSY;
@@ -4751,6 +4791,7 @@ int main(void) {{
 
     /* 3. Out-of-range rm_device_id >= count keeps virtual_display fallback intact! */
     memset(buf, 0, sizeof(buf));
+    memcpy(req->version_string, "580.178.04", sizeof("580.178.04"));
     req->rm_device_id = 1U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
     assert(f.devices[1].in_use && f.devices[1].kms_dev == &mock_dev_virt);
@@ -4758,23 +4799,49 @@ int main(void) {{
 
     virtual_display = false;
     memset(buf, 0, sizeof(buf));
+    memcpy(req->version_string, "580.178.04", sizeof("580.178.04"));
     req->rm_device_id = 2U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
     assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL && rep->num_disps == 0U);
     assert(f.abi_established == 1 && f.abi_mismatch == 0);
 
-    /* 4. Malformed second ALLOC_DEVICE (wrong size) on an established 580 file returns
-     * -ENOTTY + STATUS_VERSION_MISMATCH WITHOUT setting abi_mismatch (so FREE_DEVICE
-     * for existing devices keeps working), whereas a fresh file DOES latch abi_mismatch! */
+    /* 4. Malformed ALLOC_DEVICE (wrong size >= reply header end, or non-580 version) on an
+     * established 580 file returns -ENOTTY + STATUS_VERSION_MISMATCH WITHOUT setting
+     * abi_mismatch — even after the last live slot is freed — whereas a fresh file DOES
+     * write STATUS_VERSION_MISMATCH and latch abi_mismatch! */
     {{
-        struct nv_rs_kms_ioctl_params bad_p = {{ .address = (u64)(uintptr_t)buf, .size = 240U }};
+        struct nv_rs_kms_ioctl_params bad_p = {{ .address = (u64)(uintptr_t)buf, .size = 700U }};
         struct nv_rs_modeset_file fresh;
+
+        /* Live slots present: wrong size returns -ENOTTY + VERSION_MISMATCH, abi_mismatch stays 0. */
+        rep->status = 0x55555555U;
         assert(nv_rs_modeset_alloc_device(&f, &bad_p) == -ENOTTY);
         assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH);
         assert(f.abi_mismatch == 0);
 
+        /* Non-580 version string with valid 580 size is also rejected via real predicate. */
+        memset(req->version_string, 0, sizeof(req->version_string));
+        memcpy(req->version_string, "620.73.04", sizeof("620.73.04"));
+        rep->status = 0x66666666U;
+        assert(nv_rs_modeset_alloc_device(&f, &p) == -ENOTTY);
+        assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH);
+        assert(f.abi_mismatch == 0);
+        memcpy(req->version_string, "580.178.04", sizeof("580.178.04"));
+
+        /* Free all live slots while keeping abi_established == 1: abi_mismatch must stay clear. */
+        f.devices[0].in_use = false;
+        f.devices[1].in_use = false;
+        f.devices[2].in_use = false;
+        rep->status = 0x77777777U;
+        assert(nv_rs_modeset_alloc_device(&f, &bad_p) == -ENOTTY);
+        assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH);
+        assert(f.abi_mismatch == 0);
+
+        /* Fresh file: reset rep->status to sentinel and verify both status write and latch. */
         memset(&fresh, 0, sizeof(fresh));
+        rep->status = 0xdeadbeefU;
         assert(nv_rs_modeset_alloc_device(&fresh, &bad_p) == -ENOTTY);
+        assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH);
         assert(fresh.abi_mismatch == 1);
     }}
     return 0;

@@ -3742,6 +3742,19 @@ static bool nv_rs_drm_pclk_exceeds_31bit_limit(const struct nv_rs_drm_device *nv
 	       (u64)clock_khz * 1000ULL > 0x7fffffffULL;
 }
 
+static bool nv_rs_drm_fourcc_is_fp16(u32 fourcc)
+{
+#ifdef DRM_FORMAT_ABGR16161616F
+	if (fourcc == DRM_FORMAT_ABGR16161616F)
+		return true;
+#endif
+#ifdef DRM_FORMAT_XBGR16161616F
+	if (fourcc == DRM_FORMAT_XBGR16161616F)
+		return true;
+#endif
+	return false;
+}
+
 static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 				   nv_rs_drm_atomic_state_t *state)
 {
@@ -3762,31 +3775,42 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 		return -EINVAL;
 	if (crtc_state->active) {
 		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
+		u32 fb_format = 0U, old_fb_format = 0U;
 
 		if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev,
 						       crtc_state->adjusted_mode.clock))
 			return -EINVAL;
+		if (crtc->primary) {
+			struct drm_plane_state *ps =
+				drm_atomic_get_new_plane_state(state, crtc->primary);
+			struct drm_plane_state *old_ps =
+				drm_atomic_get_old_plane_state(state, crtc->primary);
+
+			if (!ps)
+				ps = crtc->primary->state;
+			if (!old_ps)
+				old_ps = crtc->primary->state;
+			if (ps && ps->fb && ps->fb->format)
+				fb_format = ps->fb->format->format;
+			if (old_ps && old_ps->fb && old_ps->fb->format)
+				old_fb_format = old_ps->fb->format->format;
+		}
+		/* On Turing/Ampere/Ada FP16-pipe heads (C57D..C87D), toggling between
+		 * integer and FP16 primary formats requires changing the Window ILUT,
+		 * which hardware forbids under IMMEDIATE/tearing presentation. Reject
+		 * such async transitions at atomic check so userspace can retry sync. */
+		if (crtc_state->async_flip &&
+		    nv_dev->caps.display_present &&
+		    nv_dev->caps.core_channel_class >= 0xc57dU &&
+		    nv_dev->caps.core_channel_class < 0xc97dU &&
+		    fb_format != 0U && old_fb_format != 0U &&
+		    nv_rs_drm_fourcc_is_fp16(fb_format) !=
+		    nv_rs_drm_fourcc_is_fp16(old_fb_format))
+			return -EINVAL;
 		if (nv_dev->kms_dev && nv_kms.validate_mode) {
-			u32 fb_format = 0U, old_fb_format = 0U;
-			bool need_validate = drm_atomic_crtc_needs_modeset(crtc_state);
+			bool need_validate = drm_atomic_crtc_needs_modeset(crtc_state) ||
+					     (fb_format != old_fb_format);
 
-			if (crtc->primary) {
-				struct drm_plane_state *ps =
-					drm_atomic_get_new_plane_state(state, crtc->primary);
-				struct drm_plane_state *old_ps =
-					drm_atomic_get_old_plane_state(state, crtc->primary);
-
-				if (!ps)
-					ps = crtc->primary->state;
-				if (!old_ps)
-					old_ps = crtc->primary->state;
-				if (ps && ps->fb && ps->fb->format)
-					fb_format = ps->fb->format->format;
-				if (old_ps && old_ps->fb && old_ps->fb->format)
-					old_fb_format = old_ps->fb->format->format;
-				if (fb_format != old_fb_format)
-					need_validate = true;
-			}
 			if (need_validate) {
 				struct nv_rs_kms_mode_timings tm;
 				u32 dpy_id = 0U, conn_type = 0U, sor_index = 0U, ci;
@@ -4252,7 +4276,8 @@ static bool nv_rs_crtc_retry_pending_event(struct nv_rs_drm_device *nv_dev,
 		mutex_unlock(&nv_dev->teardown_retained_lock);
 		return false;
 	}
-	if (!nv_rs_crtc_event_has_client(&nv_crtc->base, nv_crtc->pending_event)) {
+	if (!nv_crtc->pending_event->base.fence &&
+	    !nv_rs_crtc_event_has_client(&nv_crtc->base, nv_crtc->pending_event)) {
 		nv_rs_crtc_take_pending_locked(nv_crtc, &ev, &err, &p_fb, &c_fb,
 					       &node_p, &node_c, &put_vblank_ref);
 		cancel = true;
@@ -4552,6 +4577,28 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 						node_p, node_c);
 					node_p = NULL;
 					node_c = NULL;
+					if (commit.tearing != 0 && crtc_state->event) {
+						int latch_rc = nv_kms.poll_head_latched ?
+							nv_kms.poll_head_latched(nv_dev->kms_dev,
+										 nv_crtc->head) : 0;
+
+						if (latch_rc != 0) {
+							/* Async flip succeeded in Window pushbuffer
+							 * but has not latched yet: keep the event
+							 * pending until latch confirms without
+							 * resubmitting commit_head(). */
+							if (!nv_crtc->pending_flip_vblank_ref &&
+							    drm_crtc_vblank_get(crtc) == 0)
+								nv_crtc->pending_flip_vblank_ref = true;
+							nv_crtc->pending_flip_valid = false;
+							nv_crtc->pending_flip_awaiting_latch = true;
+							nv_crtc->pending_event_is_disable = false;
+							nv_crtc->pending_flip_last_rc = latch_rc;
+							nv_crtc->pending_event = crtc_state->event;
+							crtc_state->event = NULL;
+							need_retry = true;
+						}
+					}
 				} else if (crtc_state->event &&
 					   !crtc_state->event->base.fence &&
 					   nv_rs_crtc_event_has_client(crtc, crtc_state->event)) {
@@ -4667,8 +4714,11 @@ static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *state)
 	if (!nv_dev)
 		return;
 	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
-		if (nv_rs_crtc_try_retire_latched(nv_dev, &nv_dev->crtcs[i],
-						  &to_put) != 0)
+		bool in_commit =
+			drm_atomic_get_new_crtc_state(state, &nv_dev->crtcs[i].base) != NULL;
+
+		if (nv_rs_crtc_try_retire_latched_ex(nv_dev, &nv_dev->crtcs[i],
+						     &to_put, !in_commit) != 0)
 			need_retry = true;
 	}
 	made_progress = !list_empty(&to_put);
