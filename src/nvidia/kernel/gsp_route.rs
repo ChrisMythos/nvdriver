@@ -12984,14 +12984,24 @@ mod tests {
                 (client, event),
             ],
             &mut |node| {
-                assert_eq!(
-                    rm_free_object(&mut node.gpu_nice, client, compute, event, true),
-                    Some(Ok(0))
-                );
+                let res = rm_free_object(
+                    &mut node.gpu_nice,
+                    Some(&mut node.classes.events),
+                    client,
+                    compute,
+                    event,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(res.rm, Ok(0));
+                assert!(!res.disp_flush_pending);
             },
         );
         let after_client_free = free_with_queued(&after_event_free, &mut |node| {
-            assert_eq!(free_client(&mut node.gpu_nice, client, owner), 0);
+            assert_eq!(
+                free_client(&mut node.gpu_nice, &mut node.classes.events, client, owner),
+                0
+            );
         });
         drop_client(gpu, client);
         // the freed event's posts go; another client's post for the same handle and the client's other event stay
