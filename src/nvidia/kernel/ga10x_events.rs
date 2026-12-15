@@ -410,6 +410,13 @@ impl Events {
         self.kcb_stopped.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_stopped_for_test() -> Self {
+        let ev = GSP_EVENT_EMPTY.into_inner();
+        ev.kcb_stopped.store(true, Ordering::Release);
+        ev
+    }
+
     /// Queues a `0x78`/`0x7e` kernel callback from GSP `EVENT_POST_EVENT` for post-lock delivery.
     pub(crate) fn queue_kernel_cb(&self, cb: PendingKernelCb) -> bool {
         self.lock_kcb();
