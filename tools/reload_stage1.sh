@@ -76,12 +76,83 @@ fi
 # the same release. Refuse before anything is replaced when it is not (a driver update since the stack was loaded):
 # boot the Stage 1 entry instead. A running Stage 2 (nvidia_rs_modeset, 580 only) has no stock nvidia_modeset
 # version to compare: it needs a 580 reload and its own modules still installed, which a 615 install withdraws.
+# Capture running Stage 2 module parameters during preflight so rollback can verify
+# that the staged rollback modules support every saved option before teardown starts.
+SAVED_MODESET_ARGS=()
+for p in modeset_sysfs_compat readonly_probe; do
+    if [ -r "/sys/module/nvidia_rs_modeset/parameters/${p}" ]; then
+        case "$(cat "/sys/module/nvidia_rs_modeset/parameters/${p}" 2>/dev/null || true)" in
+            Y|y|1) SAVED_MODESET_ARGS+=("${p}=1") ;;
+            N|n|0) SAVED_MODESET_ARGS+=("${p}=0") ;;
+        esac
+    fi
+done
+SAVED_DRM_ARGS=()
+if [ -r /sys/module/nvidia_rs_drm/parameters/readonly_probe ]; then
+    case "$(cat /sys/module/nvidia_rs_drm/parameters/readonly_probe 2>/dev/null || true)" in
+        Y|y|1) SAVED_DRM_ARGS+=("readonly_probe=1") ;;
+        N|n|0) SAVED_DRM_ARGS+=("readonly_probe=0") ;;
+    esac
+fi
+
+stage_and_verify_stage2_rollback() {
+    local ko parm arg vermagic
+    ROLLBACK_RS_MODESET="$(stage_module "${MOD_DIR}/nvidia_rs_modeset.ko")" || return 1
+    ROLLBACK_RS_DRM="$(stage_module "${MOD_DIR}/nvidia_rs_drm.ko")" || return 1
+    for ko in "${ROLLBACK_RS_MODESET}" "${ROLLBACK_RS_DRM}"; do
+        vermagic="$(modinfo -F vermagic "${ko}" 2>/dev/null || true)"
+        case "${vermagic}" in
+            "${KVER} "*) ;;
+            *)
+                echo "error: rollback module ${ko} vermagic ('${vermagic}') does not match running kernel ${KVER}; aborting before teardown" >&2
+                return 1
+                ;;
+        esac
+    done
+    # Verify Stage 2 rollback KAPI symbol compatibility between nvidia_rs_modeset and nvidia_rs_drm.
+    if ! modinfo -F depends "${ROLLBACK_RS_MODESET}" 2>/dev/null | tr ',' '\n' | grep -qx 'nvidia_rs'; then
+        echo "error: rollback ${ROLLBACK_RS_MODESET} does not depend on nvidia_rs; aborting before teardown" >&2
+        return 1
+    fi
+    if ! modinfo -F depends "${ROLLBACK_RS_DRM}" 2>/dev/null | tr ',' '\n' | grep -qx 'nvidia_rs_modeset'; then
+        echo "error: rollback ${ROLLBACK_RS_DRM} does not depend on nvidia_rs_modeset; aborting before teardown" >&2
+        return 1
+    fi
+    if command -v nm >/dev/null 2>&1; then
+        if ! nm --defined-only "${ROLLBACK_RS_MODESET}" 2>/dev/null | awk '{print $3}' | grep -qx 'nv_rs_kms_get_ops' ||
+           ! nm -u "${ROLLBACK_RS_DRM}" 2>/dev/null | awk '{print $2}' | grep -qx 'nv_rs_kms_get_ops'; then
+            echo "error: rollback Stage 2 pair lacks matching nv_rs_kms_get_ops KAPI symbol; aborting before teardown" >&2
+            return 1
+        fi
+    fi
+    # Verify every saved parameter (including readonly_probe) is declared by the rollback module
+    # so insmod cannot silently ignore an unknown option and lose read-only mode on rollback.
+    for arg in "${SAVED_MODESET_ARGS[@]}"; do
+        parm="${arg%%=*}"
+        if ! modinfo -F parm "${ROLLBACK_RS_MODESET}" 2>/dev/null | grep -q "^${parm}:"; then
+            echo "error: rollback ${MOD_DIR}/nvidia_rs_modeset.ko does not support saved parameter '${parm}'; aborting before teardown" >&2
+            return 1
+        fi
+    done
+    for arg in modeset=1 compat_drm_name=1 "${SAVED_DRM_ARGS[@]}"; do
+        parm="${arg%%=*}"
+        if ! modinfo -F parm "${ROLLBACK_RS_DRM}" 2>/dev/null | grep -q "^${parm}:"; then
+            echo "error: rollback ${MOD_DIR}/nvidia_rs_drm.ko does not support required parameter '${parm}'; aborting before teardown" >&2
+            return 1
+        fi
+    done
+    return 0
+}
+
+ROLLBACK_RS_MODESET=""
+ROLLBACK_RS_DRM=""
 if [ -d /sys/module/nvidia_rs_modeset ] || [ -d /sys/module/nvidia_rs_drm ]; then
     if [ "${NV_RS_FORM}" != 580 ] || [ ! -f "${MOD_DIR}/nvidia_rs_modeset.ko" ] || [ ! -f "${MOD_DIR}/nvidia_rs_drm.ko" ]; then
         echo "error: Stage 2 (nvidia_rs_modeset) is running and this reload (${DRIVER_VER}) could not restore it" \
             "after a failed teardown. Boot the Stage 1 entry instead." >&2
         exit 1
     fi
+    stage_and_verify_stage2_rollback || exit 1
 fi
 if [ -r /sys/module/nvidia_modeset/version ]; then
     RUNNING_VER="$(cat /sys/module/nvidia_modeset/version)"
@@ -228,6 +299,14 @@ for ko in "${RS_KO}" "${BRIDGE_KO}"; do
         exit 1
     fi
 done
+if [ -n "${ROLLBACK_RS_MODESET}" ] && [ "${VERIFY_SIGNATURES}" -eq 1 ]; then
+    for ko in "${ROLLBACK_RS_MODESET}" "${ROLLBACK_RS_DRM}"; do
+        if ! module_matches_mok "${ko}"; then
+            echo "error: Stage 2 rollback module signature failed verification against ${SELECTED_MOK_CERT:-<none>}: ${ko}; aborting before teardown" >&2
+            exit 1
+        fi
+    done
+fi
 # The installed files are the verified copies, which are also the ones loaded below.
 install -d -m 0755 "${MOD_DIR}"
 install -m 0644 "${RS_KO}" "${MOD_DIR}/nvidia_rs.ko"
@@ -256,13 +335,13 @@ restore_module() { # fails when the module could not be loaded again
             insmod "${STOCK_DRM}" modeset=1 || return 1
             ;;
         nvidia_rs_modeset)
-            insmod "${MOD_DIR}/nvidia_rs_modeset.ko" "${SAVED_MODESET_ARGS[@]}" || return 1
+            insmod "${ROLLBACK_RS_MODESET:-${MOD_DIR}/nvidia_rs_modeset.ko}" "${SAVED_MODESET_ARGS[@]}" || return 1
             if [ -e /dev/nvidia-rs-modeset ] && [ ! -e /dev/nvidia-modeset ]; then
                 ln -sf nvidia-rs-modeset /dev/nvidia-modeset || true
             fi
             ;;
         nvidia_rs_drm)
-            insmod "${MOD_DIR}/nvidia_rs_drm.ko" modeset=1 compat_drm_name=1 "${SAVED_DRM_ARGS[@]}" || return 1
+            insmod "${ROLLBACK_RS_DRM:-${MOD_DIR}/nvidia_rs_drm.ko}" modeset=1 compat_drm_name=1 "${SAVED_DRM_ARGS[@]}" || return 1
             ;;
     esac
 }
@@ -331,22 +410,6 @@ done
 
 REMOVED_MODS=()
 UNBOUND_NVIDIA_RS=0
-SAVED_MODESET_ARGS=()
-for p in modeset_sysfs_compat readonly_probe; do
-    if [ -r "/sys/module/nvidia_rs_modeset/parameters/${p}" ]; then
-        case "$(cat "/sys/module/nvidia_rs_modeset/parameters/${p}" 2>/dev/null || true)" in
-            Y|y|1) SAVED_MODESET_ARGS+=("${p}=1") ;;
-            N|n|0) SAVED_MODESET_ARGS+=("${p}=0") ;;
-        esac
-    fi
-done
-SAVED_DRM_ARGS=()
-if [ -r /sys/module/nvidia_rs_drm/parameters/readonly_probe ]; then
-    case "$(cat /sys/module/nvidia_rs_drm/parameters/readonly_probe 2>/dev/null || true)" in
-        Y|y|1) SAVED_DRM_ARGS+=("readonly_probe=1") ;;
-        N|n|0) SAVED_DRM_ARGS+=("readonly_probe=0") ;;
-    esac
-fi
 echo "=== 2. Unloading Stage 1/2 modules ==="
 for mod in nvidia_rs_drm nvidia_rs_modeset nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge; do
     if lsmod | awk '{print $1}' | grep -qx "${mod}"; then

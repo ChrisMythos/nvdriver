@@ -516,11 +516,26 @@ int run_tests(void) {
         destroy_fn = extract_function(drm, "static void nv_rs_drm_destroy_device(")
         remove_fn = extract_function(drm, "static void nv_rs_drm_cb_gpu_remove(")
         postclose_fn = extract_function(drm, "static void nv_rs_drm_postclose(")
+        retry_dis_fn = extract_function(drm, "static bool nv_rs_crtc_retry_pending_disable(")
+        retry_act_fn = extract_function(drm, "static void nv_rs_drm_retry_active_retained(")
+        conn_det_fn = extract_function(drm, "static enum drm_connector_status nv_rs_conn_detect(")
+        setup_kms_fn = extract_function(drm, "static int nv_rs_setup_kms_objects(")
+        alloc_dev_fn = extract_function(ms, "static long nv_rs_modeset_alloc_device(")
         self.assertIn("nv_kms.quiesce_device(", teardown_ret)
         self.assertIn("nv_rs_drm_teardown_retained(", destroy_fn)
         self.assertIn("nv_rs_drm_teardown_retained(", remove_fn)
-        self.assertIn("drm_modeset_lock(&nv_crtc->base.mutex, NULL)", postclose_fn)
-        self.assertIn("!nv_crtc->base.state->active", postclose_fn)
+        self.assertIn("nv_rs_crtc_retry_pending_disable(", postclose_fn)
+        self.assertIn("nv_rs_crtc_retry_pending_disable(", retry_act_fn)
+        self.assertIn("drm_modeset_lock(&nv_crtc->base.mutex, NULL)", retry_dis_fn)
+        self.assertIn("!nv_crtc->base.state->active", retry_dis_fn)
+        self.assertNotIn("nv_rs_drain_retained_primes_locked(", rel_prime)
+        self.assertIn("if ((force || readonly_probe) && nv_dev->kms_dev)", conn_det_fn)
+        self.assertIn("DRM_CONNECTOR_POLL_CONNECT", setup_kms_fn)
+        self.assertIn("DRM_CONNECTOR_POLL_DISCONNECT", setup_kms_fn)
+        self.assertIn("!has_device && !atomic_read(&f->abi_established)", alloc_dev_fn)
+        self.assertIn("stage_and_verify_stage2_rollback", reload_stage1)
+        self.assertIn("modinfo -F parm", reload_stage1)
+        self.assertIn("modinfo -F vermagic", reload_stage1)
         stop_vbl_fn = extract_function(ms, "static void kms_stop_vblanks_and_irqs(")
         td_hw_fn = extract_function(ms, "static int kms_teardown_hw_client(")
         self.assertLess(
@@ -1370,8 +1385,11 @@ int run_tests(void) {{
         swap_fn = extract_function(drm, "static void nv_rs_crtc_swap_pinned_fbs(")
         dis_col_fn = extract_function(drm, "static int nv_rs_crtc_try_hw_disable_collect(")
         dis_fn = extract_function(drm, "static int nv_rs_crtc_try_hw_disable(")
+        retry_dis_fn = extract_function(drm, "static bool nv_rs_crtc_retry_pending_disable(")
+        cancel_ev_fn = extract_function(drm, "static void nv_rs_crtc_cancel_failed_event(")
         flush_fn = extract_function(drm, "static void nv_rs_crtc_atomic_flush(")
         td_fn = extract_function(drm, "static void nv_rs_drm_teardown_retained(")
+        retry_act_fn = extract_function(drm, "static void nv_rs_drm_retry_active_retained(")
 
         ops_harness = f"""
 #include <errno.h>
@@ -1529,12 +1547,33 @@ static void drm_framebuffer_put(struct drm_framebuffer *fb) {{
 #define NV_RS_GEM_DMABUF 1
 typedef int nv_rs_drm_atomic_state_t;
 struct drm_format_info {{ u32 format; }};
+struct completion {{ int done; int released; }};
+struct dma_fence {{ int err; int signaled; int refs; }};
+struct drm_pending_event {{
+    struct completion *completion;
+    void (*completion_release)(struct completion *);
+    struct dma_fence *fence;
+}};
+struct drm_pending_vblank_event {{ struct drm_pending_event base; }};
+static int event_send_calls = 0;
+static int event_cancel_calls = 0;
+static inline void dma_fence_set_error(struct dma_fence *f, int err) {{ f->err = err; }}
+static inline void dma_fence_signal(struct dma_fence *f) {{ f->signaled++; }}
+static inline void dma_fence_put(struct dma_fence *f) {{ f->refs--; }}
+static inline void complete_all(struct completion *c) {{ c->done++; }}
+struct drm_device;
+static inline void drm_event_cancel_free(struct drm_device *d, struct drm_pending_event *p) {{
+    (void)d; (void)p; event_cancel_calls++;
+}}
+static inline void drm_modeset_lock(int *m, void *ctx) {{ (void)ctx; (*m)++; }}
+static inline void drm_modeset_unlock(int *m) {{ (*m)--; }}
 struct drm_device {{ struct nv_rs_drm_device *dev_private; int event_lock; }};
-struct drm_crtc {{ struct drm_device *dev; struct drm_plane *primary; struct drm_plane *cursor; }};
+struct drm_crtc_state;
+struct drm_crtc {{ struct drm_device *dev; struct drm_plane *primary; struct drm_plane *cursor; struct drm_crtc_state *state; int mutex; }};
 struct drm_plane {{ struct drm_plane_state *state; }};
 struct drm_plane_state {{ struct drm_framebuffer *fb; bool visible; int crtc_x, crtc_y; u32 crtc_w, crtc_h; }};
 struct drm_display_mode {{ u32 clock, hdisplay, hsync_start, hsync_end, htotal, vdisplay, vsync_start, vsync_end, vtotal, flags; }};
-struct drm_crtc_state {{ bool enable, active, async_flip; struct drm_display_mode adjusted_mode; void *event; }};
+struct drm_crtc_state {{ bool enable, active, async_flip; struct drm_display_mode adjusted_mode; struct drm_pending_vblank_event *event; }};
 struct nv_rs_retiring_fb;
 struct nv_rs_crtc_state {{
     struct drm_crtc_state base;
@@ -1581,12 +1620,14 @@ struct nv_rs_drm_device {{
     void *kms_dev;
     u32 num_heads;
     u32 num_connectors;
+    bool mode_config_inited;
     bool shutdown_done;
     int teardown_retained_lock;
     int retained_prime_drain_lock;
     int retained_prime_lock;
     struct list_head retained_prime_list;
     u32 retained_retry_backoff_ms;
+    u32 active_retry_attempts;
     struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_drm_connector connectors[4];
 }};
@@ -1604,9 +1645,16 @@ static inline u64 sg_dma_address(struct scatterlist *s) {{ return s->dma; }}
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0UL; }} while (0)
 #define spin_unlock_irqrestore(l, f) do {{ (void)(l); (void)(f); }} while (0)
 static inline int drm_crtc_vblank_get(struct drm_crtc *c) {{ (void)c; return -EINVAL; }}
-static inline void drm_crtc_arm_vblank_event(struct drm_crtc *c, void *e) {{ (void)c; (void)e; }}
-static inline void drm_crtc_send_vblank_event(struct drm_crtc *c, void *e) {{ (void)c; (void)e; }}
+static inline void drm_crtc_arm_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e) {{ (void)c; (void)e; event_send_calls++; }}
+static inline void drm_crtc_send_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e) {{ (void)c; (void)e; event_send_calls++; }}
+static bool modeset = true;
 static bool readonly_probe = false;
+#define NV_RS_DRM_MAX_ACTIVE_RETRIES 6U
+static int active_retry_schedule_calls = 0;
+static void nv_rs_drm_schedule_retained_retry_impl(struct nv_rs_drm_device *d, bool made_progress, bool reset_attempts) {{
+    (void)d; (void)made_progress; (void)reset_attempts;
+    active_retry_schedule_calls++;
+}}
 static int commit_rc = -EBUSY;
 static int quiesce_rc = 0;
 static int wait_latch_rc = 0;
@@ -1664,8 +1712,12 @@ static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *d, bool m
 {swap_fn}
 {dis_col_fn}
 {dis_fn}
+{retry_dis_fn}
+{cancel_ev_fn}
 {flush_fn}
 {td_fn}
+{retry_act_fn}
+static void mock_comp_release(struct completion *c) {{ c->released++; }}
 int run_pin_test(void) {{
     int dummy_kms = 1;
     struct nv_rs_drm_device dev;
@@ -1768,22 +1820,49 @@ int run_pin_test(void) {{
         return 20;
     /* Submit B via production nv_rs_crtc_atomic_flush() with commit_head failing (-EBUSY):
      * verify B actually reached commit_head (all 3 -EBUSY retry attempts) and returned -EBUSY,
-     * and that A remains pinned while B acquires no scanout pin. */
-    commit_rc = -EBUSY;
-    ps.fb = &fb_b.base;
-    if (nv_rs_crtc_atomic_check(&dev2.crtcs[0].base, &atomic_state) != 0) return 21;
-    nv_rs_crtc_atomic_flush(&dev2.crtcs[0].base, &atomic_state);
-    if (commit_calls != 4 || last_commit_primary_mem != &mem_b || last_commit_rc != -EBUSY)
-        return 16;
+     * A remains pinned while B acquires no scanout pin, AND the flip event is CANCELED with
+     * -EBUSY on its out-fence (NEVER falsely reported as a completed flip!). */
+    {{
+        struct completion fail_comp = {{ 0 }};
+        struct dma_fence fail_fence = {{ .refs = 1 }};
+        struct drm_pending_vblank_event fail_ev = {{
+            .base = {{
+                .completion = &fail_comp,
+                .completion_release = mock_comp_release,
+                .fence = &fail_fence,
+            }},
+        }};
+        event_send_calls = 0;
+        event_cancel_calls = 0;
+        cs.base.event = &fail_ev;
+        commit_rc = -EBUSY;
+        ps.fb = &fb_b.base;
+        if (nv_rs_crtc_atomic_check(&dev2.crtcs[0].base, &atomic_state) != 0) return 21;
+        nv_rs_crtc_atomic_flush(&dev2.crtcs[0].base, &atomic_state);
+        if (commit_calls != 4 || last_commit_primary_mem != &mem_b || last_commit_rc != -EBUSY)
+            return 16;
+        if (cs.base.event != NULL || event_send_calls != 0 || event_cancel_calls != 1 ||
+            fail_fence.err != -EBUSY || fail_fence.signaled != 1 || fail_fence.refs != 0 ||
+            fail_comp.done != 1 || fail_comp.released != 1)
+            return 28;
+    }}
     if (fb_a.base.refs != 1 || fb_b.base.refs != 1 ||
         dev2.crtcs[0].pinned_primary_fb != &fb_a.base ||
         !list_empty(&dev2.crtcs[0].retiring_fbs))
         return 14;
-    /* C succeeds in atomic_flush: A moves to retiring_fbs WITHOUT dropping A */
-    commit_rc = 0;
-    ps.fb = &fb_c2.base;
-    if (nv_rs_crtc_atomic_check(&dev2.crtcs[0].base, &atomic_state) != 0) return 22;
-    nv_rs_crtc_atomic_flush(&dev2.crtcs[0].base, &atomic_state);
+    /* C succeeds in atomic_flush: delivers flip event normally and moves A to retiring_fbs */
+    {{
+        struct drm_pending_vblank_event ok_ev = {{ 0 }};
+        event_send_calls = 0;
+        event_cancel_calls = 0;
+        cs.base.event = &ok_ev;
+        commit_rc = 0;
+        ps.fb = &fb_c2.base;
+        if (nv_rs_crtc_atomic_check(&dev2.crtcs[0].base, &atomic_state) != 0) return 22;
+        nv_rs_crtc_atomic_flush(&dev2.crtcs[0].base, &atomic_state);
+        if (cs.base.event != NULL || event_send_calls != 1 || event_cancel_calls != 0)
+            return 29;
+    }}
     if (commit_calls != 5 || last_commit_primary_mem != &mem_c || last_commit_rc != 0)
         return 17;
     if (fb_a.base.refs != 1 || fb_b.base.refs != 1 || fb_c2.base.refs != 2 ||
@@ -1830,6 +1909,58 @@ int run_pin_test(void) {{
     if (commit_calls != 0 || dev2.crtcs[0].pinned_primary_fb != NULL ||
         fb_b.base.refs != 1)
         return 27;
+
+    /* 6. Active retry worker retries pending disable even when retiring_fbs and
+     * retained_prime_list are BOTH empty, and NEVER disables a head re-enabled by
+     * another atomic commit! */
+    {{
+        struct nv_rs_drm_device dev3;
+        struct drm_device drm_dev3;
+        struct drm_crtc_state st3 = {{ .active = false }};
+        struct drm_framebuffer fb_d = {{ .refs = 1 }};
+        memset(&dev3, 0, sizeof(dev3));
+        memset(&drm_dev3, 0, sizeof(drm_dev3));
+        drm_dev3.dev_private = &dev3;
+        dev3.kms_dev = &dummy_kms2;
+        dev3.num_heads = 1;
+        dev3.mode_config_inited = true;
+        dev3.crtcs[0].base.dev = &drm_dev3;
+        dev3.crtcs[0].base.state = &st3;
+        INIT_LIST_HEAD(&dev3.retained_prime_list);
+        INIT_LIST_HEAD(&dev3.crtcs[0].retiring_fbs);
+        tracked_td_lock = &dev3.teardown_retained_lock;
+        nv_rs_crtc_retire_on_flush(&dev3.crtcs[0], &fb_d, NULL, NULL, NULL);
+        drm_framebuffer_put(&fb_d); /* only scanout pin remains */
+        dev3.crtcs[0].disable_pending = true;
+        active_retry_schedule_calls = 0;
+
+        /* 6a. Re-enabled CRTC (state->active == true) must NOT be disabled by retry worker! */
+        st3.active = true;
+        commit_calls = 0;
+        commit_rc = 0;
+        nv_rs_drm_retry_active_retained(&dev3);
+        if (commit_calls != 0 || !dev3.crtcs[0].disable_pending || fb_d.refs != 1)
+            return 30;
+
+        /* 6b. Inactive CRTC with -EBUSY retries hardware disable and reschedules active worker! */
+        st3.active = false;
+        commit_calls = 0;
+        commit_rc = -EBUSY;
+        active_retry_schedule_calls = 0;
+        nv_rs_drm_retry_active_retained(&dev3);
+        if (commit_calls != 3 || !dev3.crtcs[0].disable_pending || fb_d.refs != 1 ||
+            active_retry_schedule_calls != 1)
+            return 31;
+
+        /* 6c. Inactive CRTC when KMS recovers clears disable_pending, drops FB pin, stops retry! */
+        commit_calls = 0;
+        commit_rc = 0;
+        active_retry_schedule_calls = 0;
+        nv_rs_drm_retry_active_retained(&dev3);
+        if (commit_calls != 1 || dev3.crtcs[0].disable_pending || fb_d.refs != 0 ||
+            active_retry_schedule_calls != 0)
+            return 32;
+    }}
     return 0;
 }}
 """

@@ -8718,6 +8718,7 @@ struct nv_rs_modeset_file {
 	wait_queue_head_t event_wq;
 	atomic_t fd_role;
 	atomic_t abi_mismatch;
+	atomic_t abi_established;
 	u32 next_handle;
 	u32 event_interest_mask;
 	bool unicast_event_pending;
@@ -8972,8 +8973,18 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	if (!nv_rs_modeset_version_is_580(ver, NV_RS_KMS_VERSION_LEN) ||
 	    p->size != NV_RS_KMS_ALLOC_DEVICE_SIZE_580) {
 		u32 mismatch_status = NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH;
+		bool has_device = false;
 
-		atomic_set(&f->abi_mismatch, 1);
+		mutex_lock(&f->lock);
+		for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
+			if (f->devices[i].in_use) {
+				has_device = true;
+				break;
+			}
+		}
+		if (!has_device && !atomic_read(&f->abi_established))
+			atomic_set(&f->abi_mismatch, 1);
+		mutex_unlock(&f->lock);
 		if (p->size >= NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET + sizeof(mismatch_status)) {
 			if (copy_to_user((u8 __user *)(uintptr_t)p->address +
 					 NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET,
@@ -9057,6 +9068,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 		slot->in_use = true;
 		spin_unlock_irqrestore(&nv_rs_modeset_files_lock, flags);
 	}
+	atomic_set(&f->abi_established, 1);
 	mutex_unlock(&f->lock);
 	kfree(conns);
 

@@ -3055,15 +3055,15 @@ static void nv_rs_release_prime_fb(struct nv_rs_drm_device *nv_dev,
 				   struct nv_rs_drm_fb *nv_fb,
 				   struct drm_gem_object **obj0_slot)
 {
-	LIST_HEAD(to_put);
 	int rc = 0;
 
 	if (!nv_fb)
 		return;
-	if (nv_dev) {
+	/* Keep foreground FB destruction O(1): attempt only the current FB's free
+	 * (serialized under retained_prime_drain_lock -> retained_prime_lock) and
+	 * let the bounded retry worker or terminal teardown drain earlier entries. */
+	if (nv_dev)
 		mutex_lock(&nv_dev->retained_prime_drain_lock);
-		(void)nv_rs_drain_retained_primes_locked(nv_dev, &to_put);
-	}
 	if (nv_fb->prime_kms_mem && nv_dev && nv_dev->kms_dev) {
 		rc = nv_kms.free_memory(nv_dev->kms_dev, nv_fb->prime_kms_mem);
 		if (rc != 0 && READ_ONCE(nv_dev->shutdown_done) && nv_kms.quiesce_device) {
@@ -3077,7 +3077,6 @@ static void nv_rs_release_prime_fb(struct nv_rs_drm_device *nv_dev,
 			 * and retain the KMS memory pointer for later retry or
 			 * confirmed quiesce so DMA-BUF stays mapped until released. */
 			struct nv_rs_prime_retain *r = nv_fb->prime_retain;
-			bool made_progress = !list_empty(&to_put);
 
 			INIT_LIST_HEAD(&r->link);
 			r->kms_mem = nv_fb->prime_kms_mem;
@@ -3089,8 +3088,7 @@ static void nv_rs_release_prime_fb(struct nv_rs_drm_device *nv_dev,
 			list_add_tail(&r->link, &nv_dev->retained_prime_list);
 			mutex_unlock(&nv_dev->retained_prime_lock);
 			mutex_unlock(&nv_dev->retained_prime_drain_lock);
-			nv_rs_put_drained_primes(&to_put);
-			nv_rs_drm_schedule_retained_retry(nv_dev, made_progress);
+			nv_rs_drm_schedule_retained_retry(nv_dev, false);
 			pr_warn_ratelimited("nvidia_rs_drm: PRIME RM_FREE deferred (%d); retaining GEM backing until released\n",
 					    rc);
 			return;
@@ -3099,7 +3097,6 @@ static void nv_rs_release_prime_fb(struct nv_rs_drm_device *nv_dev,
 	}
 	if (nv_dev)
 		mutex_unlock(&nv_dev->retained_prime_drain_lock);
-	nv_rs_put_drained_primes(&to_put);
 	kfree(nv_fb->prime_retain);
 	nv_fb->prime_retain = NULL;
 }
@@ -4033,6 +4030,76 @@ static int nv_rs_crtc_try_hw_disable(struct nv_rs_drm_device *nv_dev,
 	return rc;
 }
 
+static bool nv_rs_crtc_retry_pending_disable(struct nv_rs_drm_device *nv_dev,
+					     struct nv_rs_drm_crtc *nv_crtc)
+{
+	struct drm_framebuffer *old_primary = NULL;
+	struct drm_framebuffer *old_cursor = NULL;
+	LIST_HEAD(retired);
+	bool cleared = false;
+
+	if (!nv_dev || !nv_crtc || !READ_ONCE(nv_crtc->disable_pending))
+		return false;
+
+	/* Strict lock order: crtc->mutex -> teardown_retained_lock (matching atomic_flush).
+	 * Re-check shutdown_done, disable_pending, and inactive CRTC state under lock so
+	 * we never race terminal teardown or disable a head another commit re-enabled. */
+	drm_modeset_lock(&nv_crtc->base.mutex, NULL);
+	mutex_lock(&nv_dev->teardown_retained_lock);
+	if (!READ_ONCE(nv_dev->shutdown_done) &&
+	    READ_ONCE(nv_crtc->disable_pending) &&
+	    (!nv_crtc->base.state || !nv_crtc->base.state->active)) {
+		if (nv_rs_crtc_try_hw_disable_collect(nv_dev, nv_crtc,
+						      &old_primary, &old_cursor,
+						      &retired) == 0)
+			cleared = true;
+	}
+	mutex_unlock(&nv_dev->teardown_retained_lock);
+	drm_modeset_unlock(&nv_crtc->base.mutex);
+
+	if (old_primary)
+		drm_framebuffer_put(old_primary);
+	if (old_cursor)
+		drm_framebuffer_put(old_cursor);
+	nv_rs_put_retiring_fbs(&retired);
+	return cleared;
+}
+
+static void nv_rs_crtc_cancel_failed_event(struct drm_crtc *crtc,
+					   struct drm_pending_vblank_event *e,
+					   int err)
+{
+	struct dma_fence *fence;
+	struct completion *comp;
+	void (*comp_release)(struct completion *);
+
+	if (!crtc || !e)
+		return;
+	/* Signal any attached OUT_FENCE with the negative submission errno so fence
+	 * waiters observe failure instead of a false completion. */
+	fence = e->base.fence;
+	e->base.fence = NULL;
+	if (fence) {
+		dma_fence_set_error(fence, err < 0 ? err : -EIO);
+		dma_fence_signal(fence);
+		dma_fence_put(fence);
+	}
+	/* Complete the internal atomic flip_done completion (and release its
+	 * drm_crtc_commit ref) so subsequent commits never stall for 10s, while
+	 * canceling the userspace DRM_EVENT_FLIP_COMPLETE delivery via
+	 * drm_event_cancel_free(). */
+	comp = e->base.completion;
+	comp_release = e->base.completion_release;
+	e->base.completion = NULL;
+	e->base.completion_release = NULL;
+	if (comp) {
+		complete_all(comp);
+		if (comp_release)
+			comp_release(comp);
+	}
+	drm_event_cancel_free(crtc->dev, &e->base);
+}
+
 static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 				      nv_rs_drm_atomic_state_t *state)
 {
@@ -4057,6 +4124,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	struct nv_rs_kms_head_commit commit;
 	unsigned long flags;
+	int commit_rc = 0;
 
 	if (!readonly_probe && nv_dev->kms_dev && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
@@ -4144,6 +4212,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			 * checking pinned_primary_fb / pinned_cursor_fb. */
 			mutex_lock(&nv_dev->teardown_retained_lock);
 			if (READ_ONCE(nv_dev->shutdown_done)) {
+				commit_rc = -ENODEV;
 				mutex_unlock(&nv_dev->teardown_retained_lock);
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 				kfree(node_p);
@@ -4155,6 +4224,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 						break;
 					usleep_range(1000, 2000);
 				}
+				commit_rc = rc;
 				if (rc == 0) {
 					WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
 						   (commit.cursor_mem && cs && cs->fb) ?
@@ -4181,13 +4251,20 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	}
 
 	if (crtc_state && crtc_state->event) {
-		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (drm_crtc_vblank_get(crtc) == 0)
-			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
-		else
-			drm_crtc_send_vblank_event(crtc, crtc_state->event);
-		crtc_state->event = NULL;
-		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		if (commit_rc != 0) {
+			struct drm_pending_vblank_event *e = crtc_state->event;
+
+			crtc_state->event = NULL;
+			nv_rs_crtc_cancel_failed_event(crtc, e, commit_rc);
+		} else {
+			spin_lock_irqsave(&crtc->dev->event_lock, flags);
+			if (drm_crtc_vblank_get(crtc) == 0)
+				drm_crtc_arm_vblank_event(crtc, crtc_state->event);
+			else
+				drm_crtc_send_vblank_event(crtc, crtc_state->event);
+			crtc_state->event = NULL;
+			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		}
 	}
 }
 
@@ -4310,7 +4387,7 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
 
-	if (force && nv_dev->kms_dev) {
+	if ((force || readonly_probe) && nv_dev->kms_dev) {
 		struct nv_rs_kms_connector_info *conns;
 		u32 count = 0, i;
 
@@ -4528,7 +4605,13 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 			goto err_cleanup;
 		}
 		drm_connector_helper_add(&nv_conn->base, &nv_rs_conn_helper_funcs);
-		nv_conn->base.polled = DRM_CONNECTOR_POLL_HPD;
+		/* In readonly_probe=1 mode IRQ callbacks stay disabled so display BAR0
+		 * is never touched; use DRM connector polling (refreshing status via
+		 * read-only RM query_connectors) so hotplug/unplug notifications work. */
+		nv_conn->base.polled = readonly_probe
+					       ? (DRM_CONNECTOR_POLL_CONNECT |
+						  DRM_CONNECTOR_POLL_DISCONNECT)
+					       : DRM_CONNECTOR_POLL_HPD;
 		nv_conn->base.status = conns[i].connected
 					       ? connector_status_connected
 					       : connector_status_disconnected;
@@ -4757,6 +4840,7 @@ static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
 {
 	LIST_HEAD(retired_to_put);
 	LIST_HEAD(to_put);
+	bool disable_progress = false;
 	bool still_retained = false;
 	bool made_progress = false;
 	bool schedule_next = false;
@@ -4764,6 +4848,12 @@ static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
 
 	if (!nv_dev)
 		return;
+	if (!READ_ONCE(nv_dev->shutdown_done) && modeset && nv_dev->mode_config_inited) {
+		for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+			if (nv_rs_crtc_retry_pending_disable(nv_dev, &nv_dev->crtcs[i]))
+				disable_progress = true;
+		}
+	}
 	mutex_lock(&nv_dev->teardown_retained_lock);
 	if (READ_ONCE(nv_dev->shutdown_done)) {
 		mutex_unlock(&nv_dev->teardown_retained_lock);
@@ -4776,7 +4866,8 @@ static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
 		if (nv_rs_crtc_has_retiring_fbs(nv_crtc))
 			(void)nv_rs_crtc_try_retire_latched(nv_dev, nv_crtc,
 							    &retired_to_put);
-		if (nv_rs_crtc_has_retiring_fbs(nv_crtc))
+		if (READ_ONCE(nv_crtc->disable_pending) ||
+		    nv_rs_crtc_has_retiring_fbs(nv_crtc))
 			still_retained = true;
 	}
 	mutex_lock(&nv_dev->retained_prime_drain_lock);
@@ -4786,7 +4877,7 @@ static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
 		still_retained = true;
 	mutex_unlock(&nv_dev->retained_prime_lock);
 	mutex_unlock(&nv_dev->retained_prime_drain_lock);
-	if (!list_empty(&retired_to_put) || !list_empty(&to_put))
+	if (disable_progress || !list_empty(&retired_to_put) || !list_empty(&to_put))
 		made_progress = true;
 	if (!still_retained) {
 		nv_dev->retained_retry_backoff_ms = 0U;
@@ -4825,15 +4916,7 @@ static void nv_rs_drm_postclose(struct drm_device *dev, struct drm_file *file_pr
 				for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
 					struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
 
-					if (READ_ONCE(nv_crtc->disable_pending)) {
-						/* Serialize with active atomic commits and never disable a CRTC
-						 * that another client has since re-enabled. */
-						drm_modeset_lock(&nv_crtc->base.mutex, NULL);
-						if (nv_crtc->disable_pending &&
-						    (!nv_crtc->base.state || !nv_crtc->base.state->active))
-							(void)nv_rs_crtc_try_hw_disable(nv_dev, nv_crtc);
-						drm_modeset_unlock(&nv_crtc->base.mutex);
-					}
+					(void)nv_rs_crtc_retry_pending_disable(nv_dev, nv_crtc);
 					(void)nv_rs_crtc_try_retire_latched(
 						nv_dev, nv_crtc, &retired_to_put);
 				}

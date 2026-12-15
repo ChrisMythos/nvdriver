@@ -4645,6 +4645,7 @@ typedef uint64_t u64;
 #define current ((const void *)0)
 #define task_pid_nr(t) ((void)(t), 1)
 static inline void atomic_set(int *v, int x) {{ *v = x; }}
+static inline int atomic_read(const int *v) {{ return *v; }}
 static inline bool nv_rs_modeset_version_is_580(const char *v, size_t n) {{ (void)v; (void)n; return true; }}
 
 static void *kcalloc(size_t n, size_t sz, int gfp) {{ (void)gfp; return calloc(n, sz); }}
@@ -4679,6 +4680,7 @@ struct nv_rs_kms_device_slot {{
 struct nv_rs_modeset_file {{
     int lock;
     int abi_mismatch;
+    int abi_established;
     u32 next_handle;
     struct nv_rs_kms_device_slot devices[NV_RS_KMS_MAX_DEVICES_PER_FILE];
 }};
@@ -4758,6 +4760,22 @@ int main(void) {{
     req->rm_device_id = 2U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
     assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL && rep->num_disps == 0U);
+    assert(f.abi_established == 1 && f.abi_mismatch == 0);
+
+    /* 4. Malformed second ALLOC_DEVICE (wrong size) on an established 580 file returns
+     * -ENOTTY + STATUS_VERSION_MISMATCH WITHOUT setting abi_mismatch (so FREE_DEVICE
+     * for existing devices keeps working), whereas a fresh file DOES latch abi_mismatch! */
+    {{
+        struct nv_rs_kms_ioctl_params bad_p = {{ .address = (u64)(uintptr_t)buf, .size = 240U }};
+        struct nv_rs_modeset_file fresh;
+        assert(nv_rs_modeset_alloc_device(&f, &bad_p) == -ENOTTY);
+        assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH);
+        assert(f.abi_mismatch == 0);
+
+        memset(&fresh, 0, sizeof(fresh));
+        assert(nv_rs_modeset_alloc_device(&fresh, &bad_p) == -ENOTTY);
+        assert(fresh.abi_mismatch == 1);
+    }}
     return 0;
 }}
 """
