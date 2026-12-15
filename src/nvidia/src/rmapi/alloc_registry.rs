@@ -1889,9 +1889,7 @@ mod tests {
     fn fresh_trim_plan_distinguishes_already_fits_from_cannot_fit() {
         let mut ledger = AllocLedger::new();
         let mut slots = [None; 2];
-        ledger
-            .insert(&mut slots, 0x1000, 68, 68, 0, false)
-            .unwrap();
+        ledger.insert(&mut slots, 0x1000, 68, 68, 0, false).unwrap();
         // With 32 idle PAT pages pooled and total_max=100, a 2-page private pin cannot fit yet.
         assert_eq!(
             ledger.fresh_trim_plan(2, true, 32, 100, 100),
