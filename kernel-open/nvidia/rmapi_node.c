@@ -2335,7 +2335,7 @@ static bool nv_rs_pat_run_contiguous(struct page **pages, u64 start, u32 span)
     u8 *base_addr;
     u32 k;
 
-    if (!head || PageHighMem(head))
+    if (!head || PageHighMem(head) || PageCompound(head) || page_count(head) != 1)
         return false;
     base_pfn = page_to_pfn(head);
     if (!IS_ALIGNED(base_pfn, span))
@@ -2345,7 +2345,7 @@ static bool nv_rs_pat_run_contiguous(struct page **pages, u64 start, u32 span)
         return false;
     for (k = 1; k < span; k++) {
         struct page *p = pages[start + k];
-        if (p != head + k)
+        if (p != head + k || PageCompound(p) || page_count(p) != 1)
             return false;
         if (page_to_pfn(p) != base_pfn + k)
             return false;
