@@ -574,9 +574,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// The UVM bridge for stock `nvidia-uvm.ko` names an RM object by handle only: stock passes no control file
-    /// (its "Bug 1624521" TODO). The object gets the RM dup share policy of `Server::may_share` with no control
-    /// file, and it must be on the UVM device's GPU `gpu_id` (0: not known) as `nvGpuOpsDupAddressSpace` and
-    /// `nvGpuOpsVerifyChannel` require (`OTHER_DEVICE_FOUND`).
+    /// (its "Bug 1624521" TODO). The object gets the RM dup share policy of `Server::may_share_with_start_time`
+    /// with no control file, and it must be on the UVM device's GPU `gpu_id` (0: not known) as
+    /// `nvGpuOpsDupAddressSpace` and `nvGpuOpsVerifyChannel` require (`OTHER_DEVICE_FOUND`).
+    #[inline(never)]
+    pub fn uvm_bridge_may_use_with_start_time(
+        &self,
+        caller: &Caller,
+        caller_start_time: u64,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+    ) -> NvStatus {
+        if let Err(st) =
+            self.server
+                .may_share_with_start_time(caller, caller_start_time, client, handle)
+        {
+            return st;
+        }
+        self.uvm_bridge_on_gpu(client, handle, gpu_id)
+    }
+
     #[inline(never)]
     pub fn uvm_bridge_may_use(
         &self,
@@ -585,10 +603,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         gpu_id: u32,
     ) -> NvStatus {
-        if let Err(st) = self.server.may_share(caller, client, handle) {
-            return st;
-        }
-        self.uvm_bridge_on_gpu(client, handle, gpu_id)
+        self.uvm_bridge_may_use_with_start_time(caller, 0, client, handle, gpu_id)
     }
 
     fn uvm_bridge_on_gpu(&self, client: u32, handle: u32, gpu_id: u32) -> NvStatus {
@@ -599,8 +614,43 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
-    /// `uvm_bridge_may_use` at dup time, and the identity the bridge stores with the handle: the caller and
-    /// the creator pid of `client`.
+    /// `uvm_bridge_may_use_with_start_time` at dup time, and the identity the bridge stores with
+    /// the handle: the caller `(pid, start_time, admin)` and the creator `(pid, start_time)` of
+    /// `client`.
+    #[inline(never)]
+    pub fn uvm_bridge_owner_with_start_time(
+        &self,
+        caller: &Caller,
+        caller_start_time: u64,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+    ) -> Result<crate::uvm::interface_dispatch::BridgeOwner, NvStatus> {
+        let st = self.uvm_bridge_may_use_with_start_time(
+            caller,
+            caller_start_time,
+            client,
+            handle,
+            gpu_id,
+        );
+        if st != status::OK {
+            return Err(st);
+        }
+        let (client_pid, client_start_time) =
+            self.server.client_pid_identity(client).unwrap_or((0, 0));
+        Ok(crate::uvm::interface_dispatch::BridgeOwner {
+            pid: caller.pid,
+            start_time: caller_start_time,
+            admin: caller.admin,
+            client_pid,
+            client_start_time,
+            object_id: self
+                .server
+                .resource_instance_id(client, handle)
+                .unwrap_or(0),
+        })
+    }
+
     #[inline(never)]
     pub fn uvm_bridge_owner(
         &self,
@@ -609,24 +659,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         gpu_id: u32,
     ) -> Result<crate::uvm::interface_dispatch::BridgeOwner, NvStatus> {
-        let st = self.uvm_bridge_may_use(caller, client, handle, gpu_id);
-        if st != status::OK {
-            return Err(st);
-        }
-        Ok(crate::uvm::interface_dispatch::BridgeOwner {
-            pid: caller.pid,
-            admin: caller.admin,
-            client_pid: self.server.client_pid(client).unwrap_or(0),
-            object_id: self
-                .server
-                .resource_instance_id(client, handle)
-                .unwrap_or(0),
-        })
+        self.uvm_bridge_owner_with_start_time(caller, 0, client, handle, gpu_id)
     }
 
     /// The re-check at each later use of a stored bridge handle. The client may have been freed and
-    /// its handles re-created by another user, so the client must still have the dup-time creator pid, and
-    /// the dup-time caller must still pass `uvm_bridge_may_use`.
+    /// its handles re-created by another user or reused PID, so the client must still have the
+    /// dup-time creator `(pid, start_time)`, and the dup-time caller must still pass
+    /// `uvm_bridge_may_use_with_start_time`.
     #[inline(never)]
     pub fn uvm_bridge_recheck(
         &self,
@@ -635,7 +674,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         gpu_id: u32,
     ) -> NvStatus {
-        if self.server.client_pid(client) != Some(owner.client_pid) {
+        if self.server.client_pid_identity(client)
+            != Some((owner.client_pid, owner.client_start_time))
+        {
             return status::OBJECT_NOT_FOUND;
         }
         if owner.object_id != 0
@@ -650,12 +691,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             gpu_access: 0,
             pinned: false,
         };
-        self.uvm_bridge_may_use(&caller, client, handle, gpu_id)
+        self.uvm_bridge_may_use_with_start_time(&caller, owner.start_time, client, handle, gpu_id)
     }
 
     /// Teardown (unset page directory, stop channel): the stored handle must still name the same
-    /// object (dup-time creator pid of the client, object on `gpu_id`). The share policy is not checked: a
-    /// revoked share must not stop UVM from undoing what it did to that object.
+    /// object (dup-time creator `(pid, start_time)` of the client, object on `gpu_id`). The share
+    /// policy is not checked: a revoked share must not stop UVM from undoing what it did to that
+    /// object.
     #[inline(never)]
     pub fn uvm_bridge_same_object(
         &self,
@@ -664,7 +706,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         handle: u32,
         gpu_id: u32,
     ) -> NvStatus {
-        if self.server.client_pid(client) != Some(owner.client_pid) {
+        if self.server.client_pid_identity(client)
+            != Some((owner.client_pid, owner.client_start_time))
+        {
             return status::OBJECT_NOT_FOUND;
         }
         if owner.object_id != 0

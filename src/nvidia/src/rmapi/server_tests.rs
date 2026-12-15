@@ -1402,3 +1402,78 @@ fn lce_shim_info_needs_no_administrator_under_the_580_interface_only() {
     assert!(!unprivileged_since_r615(LCE_SHIM_INFO));
     set_thread_override(None);
 }
+
+#[test]
+fn debugger_alloc_matches_caller_start_time_and_rejects_reused_pid() {
+    struct TimedObjects(u64);
+    impl Objects for TimedObjects {
+        fn current_process_start_time(&self) -> u64 {
+            self.0
+        }
+        fn construct(
+            &mut self,
+            _: &ObjectRef,
+            _: &'static ResourceDescriptor,
+            _: &mut [u8],
+            _: &Scope,
+        ) -> NvStatus {
+            status::OK
+        }
+        fn destruct(&mut self, _: &ObjectRef) {}
+        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+            status::OK
+        }
+    }
+
+    let mut server = Server::<4, 64>::new();
+    let mut objects = TimedObjects(11_111);
+    let client_a = Caller {
+        owner: 10,
+        pid: 4242,
+        admin: false,
+        gpu_access: 1,
+        pinned: false,
+    };
+    let client_b = Caller {
+        owner: 11,
+        pid: 4242,
+        admin: false,
+        gpu_access: 1,
+        pinned: false,
+    };
+    let app = subdevice_tree(&mut server, &mut objects, &client_a);
+    let dbg_client = subdevice_tree(&mut server, &mut objects, &client_b);
+    let mut params = [0u8; 12];
+    params[4..8].copy_from_slice(&app.to_le_bytes());
+    params[8..12].copy_from_slice(&0x101u32.to_le_bytes());
+
+    // Same process instance (same PID + same nonzero start time) across two control clients succeeds.
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &client_b,
+        (dbg_client, 0x100, 0x200, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::OK);
+
+    // Reused PID with a different process start time is refused.
+    objects.0 = 22_222;
+    let reused_pid_caller = Caller {
+        owner: 12,
+        pid: 4242,
+        admin: false,
+        gpu_access: 1,
+        pinned: false,
+    };
+    let reused_client = subdevice_tree(&mut server, &mut objects, &reused_pid_caller);
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &reused_pid_caller,
+        (reused_client, 0x100, 0x201, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::INSUFFICIENT_PERMISSIONS);
+    assert!(server.object(reused_client, 0x201).is_none());
+}

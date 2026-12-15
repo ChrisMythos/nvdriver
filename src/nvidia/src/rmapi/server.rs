@@ -895,7 +895,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// (`hAppClient` at +4, 0 = the caller's) must exist and hold `hClass3dObject` (+8), and the caller needs debug
     /// rights on that object (`rsAccessCheckRights` RS_ACCESS_DEBUG, the share policy here).
     #[inline(never)]
-    fn debugger_target(&self, caller: &Caller, root: u32, params: &[u8]) -> NvStatus {
+    fn debugger_target(
+        &self,
+        caller: &Caller,
+        caller_start_time: u64,
+        root: u32,
+        params: &[u8],
+    ) -> NvStatus {
         // a short buffer reads as zero: the API checks the application's PID, never the layout
         let field = |at: usize| crate::le::u32(params, at);
         let app = match field(4) {
@@ -909,7 +915,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if object == app || self.object(app, object).is_none() {
             return status::INVALID_OBJECT_PARENT;
         }
-        if !self.may_dup_from(caller, app, object) {
+        if !self.may_dup_from_with_start_time(caller, caller_start_time, app, object) {
             return status::INSUFFICIENT_PERMISSIONS;
         }
         status::OK
@@ -1626,7 +1632,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
         }
         if request.class == 0x83de && !caller.is_kernel() {
-            let st = self.debugger_target(caller, request.root, params);
+            let st = self.debugger_target(
+                caller,
+                objects.current_process_start_time(),
+                request.root,
+                params,
+            );
             if st != status::OK {
                 return st;
             }

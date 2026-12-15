@@ -7950,6 +7950,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_detach_pending = false;
 			hs->hw_detach_power_off_pending = false;
 			hs->hw_switch_pending = false;
+			if (hs->hw_dsc_enabled) {
+				kms_dp_mark_dsc_cleanup(dev, prev_dpy, prev_dpy, prev_dpy);
+				if (!kms_dp_teardown_dsc_gsp(dev, prev_dpy))
+					hs->hw_pending_cleanup_dpy_mask |= prev_dpy;
+				hs->hw_dsc_enabled = false;
+				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
+			}
 			hs->hw_dpy_id = 0U;
 			hs->hw_vrr_enabled = false;
 			hs->hw_vrr_dirty = false;

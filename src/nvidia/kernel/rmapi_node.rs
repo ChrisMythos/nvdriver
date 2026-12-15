@@ -1154,7 +1154,13 @@ pub(crate) unsafe fn uvm_bridge_owner(
             gpu_access: 0,
             pinned: false,
         };
-        (&*ptr).uvm_bridge_owner(&caller, client, handle, gpu_id)
+        (&*ptr).uvm_bridge_owner_with_start_time(
+            &caller,
+            current_process_start_time(),
+            client,
+            handle,
+            gpu_id,
+        )
     }
 }
 

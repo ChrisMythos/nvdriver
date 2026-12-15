@@ -13509,8 +13509,10 @@ fn uvm_bridge_recheck_refuses_a_reused_client_handle() {
         owner,
         BridgeOwner {
             pid: 77,
+            start_time: 0,
             admin: false,
             client_pid: 77,
+            client_start_time: 0,
             object_id: node.server.resource_instance_id(client, device).unwrap(),
         }
     );
@@ -13624,8 +13626,10 @@ fn uvm_bridge_teardown_check_survives_a_revoked_share() {
     let orig_id = node.server.resource_instance_id(client, device).unwrap();
     let revoked = BridgeOwner {
         pid: 99,
+        start_time: 0,
         admin: false,
         client_pid: 77,
+        client_start_time: 0,
         object_id: orig_id,
     };
     assert_ne!(
@@ -13693,6 +13697,190 @@ fn uvm_bridge_teardown_check_survives_a_revoked_share() {
         node.uvm_bridge_same_object(revoked, client, device, gpu),
         status::OBJECT_NOT_FOUND,
         "teardown must reject a same-creator replacement object reusing the handle"
+    );
+}
+
+#[test]
+fn uvm_bridge_owner_preserves_nonzero_start_time_and_rejects_reused_pid() {
+    use crate::rmapi::{channel, memory};
+    use nv_rs_abi::NvStatus;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let gpu = v100(0).card.gpu_id;
+    let user_a = Caller {
+        pid: 77,
+        ..caller(31, false, 1)
+    };
+    let bridge = |pid, admin| Caller {
+        owner: u64::MAX,
+        pid,
+        admin,
+        gpu_access: 0,
+        pinned: false,
+    };
+    let mut engine = channel::NoEngine;
+    // Allocate a client with a nonzero process start time (matching real Linux tasks).
+    struct TimedOs(u64);
+    impl memory::OsMemory for TimedOs {
+        fn current_process_start_time(&self) -> u64 {
+            self.0
+        }
+        fn alloc_pages(
+            &mut self,
+            _: u32,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: u32,
+            _: i32,
+        ) -> Result<memory::OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn free_pages(&mut self, _: u32, _: memory::OsToken, _: u64, _: bool, _: u32) {}
+        fn kernel_map(&mut self, _: u32, _: memory::OsToken, _: u64) -> Result<(), NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn kernel_unmap(&mut self, _: u32, _: memory::OsToken) {}
+        fn user_map(
+            &mut self,
+            _: memory::OsToken,
+            _: u64,
+            _: u32,
+            _: u64,
+            _: u32,
+        ) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn user_unmap(&mut self, _: memory::OsToken, _: u64) {}
+        fn match_offset(&mut self, _: memory::OsToken, _: u64) -> Option<u64> {
+            None
+        }
+        fn add_context(&mut self, _: &memory::MappingContext) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn lock_user_pages(
+            &mut self,
+            _: u64,
+            _: u64,
+            _: bool,
+        ) -> Result<memory::OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unlock_user_pages(&mut self, _: memory::OsToken, _: u64, _: bool) {}
+        fn lookup_user_io(&mut self, _: u64, _: u64) -> NvStatus {
+            status::NOT_SUPPORTED
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            _: memory::OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<memory::OsToken, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: memory::OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+            status::OK
+        }
+        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn map_video_scatter(
+            &mut self,
+            _: u32,
+            _: &[memory::Extent],
+            _: i32,
+        ) -> Result<u64, NvStatus> {
+            Err(status::NOT_SUPPORTED)
+        }
+        fn unmap_video(&mut self, _: u32, _: u64) {}
+    }
+
+    let start_a = 987_654_321u64;
+    let mut timed = TimedOs(start_a);
+    let mut req = [0u8; 0x30];
+    assert_eq!(
+        node.execute_full(
+            &mut timed,
+            &mut engine,
+            &Call {
+                caller: user_a,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            },
+            &mut req,
+            &mut [],
+            &mut [],
+            &mut crate::rmapi::client::UserWrites::default(),
+        ),
+        0
+    );
+    assert_eq!(word(&req, 40), 0);
+    let client = word(&req, 8);
+    let mut dev_params = device_block(client);
+    let mut dev_req = [0u8; 0x30];
+    dev_req[0..4].copy_from_slice(&client.to_le_bytes());
+    dev_req[4..8].copy_from_slice(&client.to_le_bytes());
+    dev_req[12..16].copy_from_slice(&CLASS_DEVICE.to_le_bytes());
+    dev_req[16..24].copy_from_slice(&(dev_params.as_mut_ptr() as u64).to_le_bytes());
+    dev_req[24..28].copy_from_slice(&(dev_params.len() as u32).to_le_bytes());
+    assert_eq!(
+        node.execute_full(
+            &mut timed,
+            &mut engine,
+            &Call {
+                caller: user_a,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            },
+            &mut dev_req,
+            &mut dev_params,
+            &mut [],
+            &mut crate::rmapi::client::UserWrites::default(),
+        ),
+        0
+    );
+    assert_eq!(word(&dev_req, 40), 0);
+    let device = word(&dev_req, 8);
+
+    // Zero start time (stale wrapper) or reused PID with a different start time must fail.
+    assert_eq!(
+        node.uvm_bridge_owner_with_start_time(&bridge(77, false), 0, client, device, gpu),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    assert_eq!(
+        node.uvm_bridge_owner_with_start_time(&bridge(77, false), start_a + 1, client, device, gpu),
+        Err(status::INSUFFICIENT_PERMISSIONS)
+    );
+    // Exact same process instance succeeds at dup time and on later recheck/teardown.
+    let owner = node
+        .uvm_bridge_owner_with_start_time(&bridge(77, false), start_a, client, device, gpu)
+        .expect("matching process start_time must authorize UVM bridge import");
+    assert_eq!(owner.start_time, start_a);
+    assert_eq!(owner.client_start_time, start_a);
+    assert_eq!(
+        node.uvm_bridge_recheck(owner, client, device, gpu),
+        status::OK
+    );
+    assert_eq!(
+        node.uvm_bridge_same_object(owner, client, device, gpu),
+        status::OK
+    );
+    // Mutating stored client_start_time fails both recheck and teardown.
+    let wrong_client_start = crate::uvm::interface_dispatch::BridgeOwner {
+        client_start_time: start_a + 1,
+        ..owner
+    };
+    assert_eq!(
+        node.uvm_bridge_recheck(wrong_client_start, client, device, gpu),
+        status::OBJECT_NOT_FOUND
+    );
+    assert_eq!(
+        node.uvm_bridge_same_object(wrong_client_start, client, device, gpu),
+        status::OBJECT_NOT_FOUND
     );
 }
 
