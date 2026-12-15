@@ -1960,6 +1960,80 @@ int main(void) {
             )
             subprocess.run([str(exe)], check=True)
 
+    def test_semsurf_lock_decoupled_fast_path_invariants(self) -> None:
+        """Verify 0x00da hot paths bypass global RM locks (NO_API_LOCK|NO_GPUS_LOCK) and drain safely on teardown."""
+        root = DRM_SOURCE.parents[2]
+        ffi_src = (root / "src/nvidia/kernel/modeset_ffi.rs").read_text(encoding="utf-8")
+        route_src = (root / "src/nvidia/kernel/gsp_route.rs").read_text(encoding="utf-8")
+        events_src = (root / "src/nvidia/kernel/ga10x_events.rs").read_text(encoding="utf-8")
+        node_rs_src = (root / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8")
+        node_c_src = (root / "kernel-open/nvidia/rmapi_node.c").read_text(encoding="utf-8")
+
+        op_body = ffi_src[ffi_src.index('pub unsafe extern "C" fn nv_rs_modeset_op(') :]
+        op_body = op_body[: op_body.index("\n/// Contiguous VRAM scanout")]
+        self.assertLess(
+            op_body.index("crate::gsp_route::fast_semsurf_control("),
+            op_body.index("LockGuard::acquire()"),
+            "0x00da fast_semsurf_control must execute BEFORE nv_rs_rm_api_lock",
+        )
+        self.assertLess(
+            op_body.index("unpublish_fast_semsurf("),
+            op_body.index("execute_kernel_rmapi_op("),
+            "unpublish_fast_semsurf must drain in-flight pins BEFORE RM free",
+        )
+
+        post_body = events_src[events_src.index("fn post(") :]
+        post_body = post_body[: post_body.index("\n// ---- GA10x ----")]
+        self.assertLess(
+            post_body.index("crate::gsp_route::pump_fast_semsurf_waiters(gpu);"),
+            post_body.index("nv_rs_rmapi_engine_events(gpu, p)"),
+            "pump_fast_semsurf_waiters must execute BEFORE nv_rs_rmapi_engine_events",
+        )
+
+        rel_body = node_rs_src[node_rs_src.index('pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(') :]
+        rel_body = rel_body[: rel_body.index("gpu_release_full(")]
+        self.assertIn("crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);", rel_body)
+
+        close_body = node_rs_src[node_rs_src.index('pub unsafe extern "C" fn nv_rs_rmapi_close(') :]
+        close_body = close_body[: close_body.index("crate::gsp_route::close(")]
+        self.assertIn("crate::gsp_route::unpublish_fast_semsurf_client(client);", close_body)
+
+        self.assertIn("pub(crate) fn pump_fast_semsurf_waiters(gpu: u32)", route_src)
+        self.assertIn("FAST_SEMSURF_INFLIGHT", route_src)
+
+        funcs = "\n".join(
+            [
+                extract_function(node_c_src, "void nv_rs_fast_semsurf_lock_acquire("),
+                extract_function(node_c_src, "void nv_rs_fast_semsurf_lock_release("),
+            ]
+        )
+        harness = r"""
+#include <assert.h>
+typedef struct { int depth; int acquires; int releases; } spinlock_t;
+#define DEFINE_SPINLOCK(name) static spinlock_t name = { 0, 0, 0 }
+static spinlock_t nv_rs_fast_semsurf_lock = { 0, 0, 0 };
+static inline void spin_lock(spinlock_t *l) { assert(l->depth == 0); l->depth = 1; l->acquires++; }
+static inline void spin_unlock(spinlock_t *l) { assert(l->depth == 1); l->depth = 0; l->releases++; }
+"""
+        cases = r"""
+int main(void) {
+    nv_rs_fast_semsurf_lock_acquire();
+    assert(nv_rs_fast_semsurf_lock.depth == 1 && nv_rs_fast_semsurf_lock.acquires == 1);
+    nv_rs_fast_semsurf_lock_release();
+    assert(nv_rs_fast_semsurf_lock.depth == 0 && nv_rs_fast_semsurf_lock.releases == 1);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "fast_semsurf_spinlock_test"
+            subprocess.run(
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                input="\n".join([harness, funcs, cases]),
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()
