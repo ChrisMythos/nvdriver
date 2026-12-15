@@ -5693,6 +5693,16 @@ pub struct FiredSemWaiter {
     pub os_file: u64,
 }
 
+static SEMSURF_WAITER_ORDER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// Allocates the next globally monotonic semaphore-surface waiter registration order.
+/// Shared between RM's `GpuClasses::semsurf_waiters` and the kernel lock-decoupled fast
+/// waiter table so duplicate-key `UNREGISTER_WAITER` removes the oldest waiter across both.
+#[inline]
+pub fn next_semsurf_waiter_order() -> u64 {
+    SEMSURF_WAITER_ORDER.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
 /// State of the GPU-bound objects, beside the resource server's handle database.
 pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     entries: Slab<Entry, N, A>,
@@ -5708,7 +5718,6 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     cap_sessions: Slab<CapSession, 0, A>,
     semsurfs: Slab<SemSurfEntry, 0, A>,
     semsurf_waiters: Slab<SemSurfWaiter, 0, A>,
-    next_waiter_order: u64,
     next_semsurf_id: u32,
     /// Memory objects and their CPU mappings (`rmapi::memory`).
     pub memory: memory::Table<A>,
@@ -5839,7 +5848,6 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             cap_sessions: Slab::new(),
             semsurfs: Slab::new(),
             semsurf_waiters: Slab::new(),
-            next_waiter_order: 0,
             next_semsurf_id: 1,
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
@@ -5968,8 +5976,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
 
     fn add_semsurf_waiter(&mut self, mut waiter: SemSurfWaiter) -> Option<usize> {
-        waiter.order = self.next_waiter_order;
-        self.next_waiter_order += 1;
+        waiter.order = next_semsurf_waiter_order();
         self.semsurf_waiters.insert(waiter)
     }
 
@@ -5995,15 +6002,14 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         status::OK
     }
 
-    /// Removes the waiter. Of several that match, the one registered first.
-    pub fn remove_semsurf_waiter(
-        &mut self,
+    fn find_oldest_semsurf_waiter(
+        &self,
         client: u32,
         semsurf_id: u32,
         index: u64,
         wait_val: u64,
         notify_handle: u64,
-    ) -> bool {
+    ) -> Option<(u64, usize)> {
         let mut first: Option<(u64, usize)> = None;
         for (idx, slot) in self.semsurf_waiters.iter().enumerate() {
             if let Some(w) = slot {
@@ -6018,6 +6024,33 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
             }
         }
+        first
+    }
+
+    /// Returns the lowest registration `order` of a matching waiter, if any.
+    pub fn oldest_semsurf_waiter_order(
+        &self,
+        client: u32,
+        semsurf_id: u32,
+        index: u64,
+        wait_val: u64,
+        notify_handle: u64,
+    ) -> Option<u64> {
+        self.find_oldest_semsurf_waiter(client, semsurf_id, index, wait_val, notify_handle)
+            .map(|(order, _)| order)
+    }
+
+    /// Removes the waiter. Of several that match, the one registered first.
+    pub fn remove_semsurf_waiter(
+        &mut self,
+        client: u32,
+        semsurf_id: u32,
+        index: u64,
+        wait_val: u64,
+        notify_handle: u64,
+    ) -> bool {
+        let first =
+            self.find_oldest_semsurf_waiter(client, semsurf_id, index, wait_val, notify_handle);
         if let Some((_, idx)) = first {
             self.semsurf_waiters[idx] = None;
         }
