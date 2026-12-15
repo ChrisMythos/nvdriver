@@ -415,6 +415,18 @@ struct nv_rs_drm_crtc {
 	struct list_head retiring_fbs;
 	u64 retire_seq;
 	bool disable_pending;
+	/* Retained event-only active flip or disable waiting for hardware retry
+	 * after DRM accepted the commit (no OUT_FENCE). Protected by
+	 * nv_dev->teardown_retained_lock. */
+	bool pending_flip_valid;
+	bool pending_event_is_disable;
+	int pending_flip_last_rc;
+	struct nv_rs_kms_head_commit pending_flip_commit;
+	struct drm_framebuffer *pending_flip_primary_fb;
+	struct drm_framebuffer *pending_flip_cursor_fb;
+	struct nv_rs_retiring_fb *pending_flip_node_p;
+	struct nv_rs_retiring_fb *pending_flip_node_c;
+	struct drm_pending_vblank_event *pending_event;
 };
 
 struct nv_rs_prime_retain {
@@ -3055,6 +3067,7 @@ static void nv_rs_release_prime_fb(struct nv_rs_drm_device *nv_dev,
 				   struct nv_rs_drm_fb *nv_fb,
 				   struct drm_gem_object **obj0_slot)
 {
+	bool has_retained = false;
 	int rc = 0;
 
 	if (!nv_fb)
@@ -3094,9 +3107,16 @@ static void nv_rs_release_prime_fb(struct nv_rs_drm_device *nv_dev,
 			return;
 		}
 		nv_fb->prime_kms_mem = NULL;
+		if (rc == 0) {
+			mutex_lock(&nv_dev->retained_prime_lock);
+			has_retained = !list_empty(&nv_dev->retained_prime_list);
+			mutex_unlock(&nv_dev->retained_prime_lock);
+		}
 	}
 	if (nv_dev)
 		mutex_unlock(&nv_dev->retained_prime_drain_lock);
+	if (has_retained)
+		nv_rs_drm_schedule_retained_retry(nv_dev, true);
 	kfree(nv_fb->prime_retain);
 	nv_fb->prime_retain = NULL;
 }
@@ -3617,6 +3637,10 @@ struct nv_rs_crtc_state {
 	 * so nv_rs_crtc_atomic_flush() never fails allocation after accepting a flip. */
 	struct nv_rs_retiring_fb *retire_node_p;
 	struct nv_rs_retiring_fb *retire_node_c;
+	/* Per-commit hardware disable status captured in atomic_disable() and
+	 * consumed by atomic_flush() so failed disables propagate to OUT_FENCE /
+	 * event handling without conflating with shared disable_pending. */
+	int disable_rc;
 };
 
 #define to_nv_crtc_state(s) container_of((s), struct nv_rs_crtc_state, base)
@@ -3651,6 +3675,7 @@ static struct drm_crtc_state *nv_rs_crtc_duplicate_state(struct drm_crtc *crtc)
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &nv_state->base);
 	nv_state->retire_node_p = NULL;
 	nv_state->retire_node_c = NULL;
+	nv_state->disable_rc = 0;
 	return &nv_state->base;
 }
 
@@ -4011,25 +4036,6 @@ static int nv_rs_crtc_try_hw_disable_collect(struct nv_rs_drm_device *nv_dev,
 	return rc;
 }
 
-static int nv_rs_crtc_try_hw_disable(struct nv_rs_drm_device *nv_dev,
-				     struct nv_rs_drm_crtc *nv_crtc)
-{
-	struct drm_framebuffer *old_primary = NULL;
-	struct drm_framebuffer *old_cursor = NULL;
-	LIST_HEAD(retired);
-	int rc;
-
-	rc = nv_rs_crtc_try_hw_disable_collect(nv_dev, nv_crtc,
-					       &old_primary, &old_cursor,
-					       &retired);
-	if (old_primary)
-		drm_framebuffer_put(old_primary);
-	if (old_cursor)
-		drm_framebuffer_put(old_cursor);
-	nv_rs_put_retiring_fbs(&retired);
-	return rc;
-}
-
 static bool nv_rs_crtc_retry_pending_disable(struct nv_rs_drm_device *nv_dev,
 					     struct nv_rs_drm_crtc *nv_crtc)
 {
@@ -4063,6 +4069,61 @@ static bool nv_rs_crtc_retry_pending_disable(struct nv_rs_drm_device *nv_dev,
 		drm_framebuffer_put(old_cursor);
 	nv_rs_put_retiring_fbs(&retired);
 	return cleared;
+}
+
+static bool nv_rs_crtc_event_has_client(struct drm_crtc *crtc,
+					struct drm_pending_vblank_event *e)
+{
+	unsigned long flags;
+	bool has_client;
+
+	if (!crtc || !e)
+		return false;
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	has_client = e->base.file_priv != NULL;
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	return has_client;
+}
+
+static void nv_rs_crtc_deliver_event(struct drm_crtc *crtc,
+				     struct drm_pending_vblank_event *e,
+				     bool allow_vblank)
+{
+	unsigned long flags;
+
+	if (!crtc || !e)
+		return;
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (allow_vblank && drm_crtc_vblank_get(crtc) == 0)
+		drm_crtc_arm_vblank_event(crtc, e);
+	else
+		drm_crtc_send_vblank_event(crtc, e);
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+
+static void nv_rs_crtc_take_pending_locked(struct nv_rs_drm_crtc *nv_crtc,
+					   struct drm_pending_vblank_event **out_event,
+					   int *out_err,
+					   struct drm_framebuffer **out_p_fb,
+					   struct drm_framebuffer **out_c_fb,
+					   struct nv_rs_retiring_fb **out_node_p,
+					   struct nv_rs_retiring_fb **out_node_c)
+{
+	*out_event = nv_crtc->pending_event;
+	*out_err = nv_crtc->pending_flip_last_rc ? nv_crtc->pending_flip_last_rc : -EIO;
+	*out_p_fb = nv_crtc->pending_flip_primary_fb;
+	*out_c_fb = nv_crtc->pending_flip_cursor_fb;
+	*out_node_p = nv_crtc->pending_flip_node_p;
+	*out_node_c = nv_crtc->pending_flip_node_c;
+
+	nv_crtc->pending_flip_valid = false;
+	nv_crtc->pending_event_is_disable = false;
+	nv_crtc->pending_flip_last_rc = 0;
+	nv_crtc->pending_event = NULL;
+	nv_crtc->pending_flip_primary_fb = NULL;
+	nv_crtc->pending_flip_cursor_fb = NULL;
+	nv_crtc->pending_flip_node_p = NULL;
+	nv_crtc->pending_flip_node_c = NULL;
 }
 
 static void nv_rs_crtc_cancel_failed_event(struct drm_crtc *crtc,
@@ -4100,19 +4161,129 @@ static void nv_rs_crtc_cancel_failed_event(struct drm_crtc *crtc,
 	drm_event_cancel_free(crtc->dev, &e->base);
 }
 
+static bool nv_rs_crtc_retry_pending_event(struct nv_rs_drm_device *nv_dev,
+					   struct nv_rs_drm_crtc *nv_crtc,
+					   bool *out_has_client_event)
+{
+	struct drm_pending_vblank_event *ev = NULL;
+	struct drm_framebuffer *p_fb = NULL, *c_fb = NULL;
+	struct drm_framebuffer *old_primary = NULL, *old_cursor = NULL;
+	struct nv_rs_retiring_fb *node_p = NULL, *node_c = NULL;
+	LIST_HEAD(retired);
+	bool deliver = false;
+	bool deliver_vblank = true;
+	bool cancel = false;
+	int err = -EIO;
+	int rc;
+
+	if (!nv_dev || !nv_crtc || !READ_ONCE(nv_crtc->pending_event))
+		return false;
+
+	mutex_lock(&nv_dev->teardown_retained_lock);
+	if (READ_ONCE(nv_dev->shutdown_done) || !nv_crtc->pending_event) {
+		mutex_unlock(&nv_dev->teardown_retained_lock);
+		return false;
+	}
+	if (!nv_rs_crtc_event_has_client(&nv_crtc->base, nv_crtc->pending_event)) {
+		nv_rs_crtc_take_pending_locked(nv_crtc, &ev, &err, &p_fb, &c_fb,
+					       &node_p, &node_c);
+		cancel = true;
+	} else if (nv_crtc->pending_flip_valid && !readonly_probe && nv_dev->kms_dev) {
+		rc = nv_kms.commit_head(nv_dev->kms_dev, &nv_crtc->pending_flip_commit);
+		if (rc == 0) {
+			WRITE_ONCE(nv_crtc->disable_pending, false);
+			nv_rs_crtc_take_pending_locked(nv_crtc, &ev, &err, &p_fb, &c_fb,
+						       &node_p, &node_c);
+			nv_rs_crtc_retire_on_flush(nv_crtc, p_fb, c_fb, node_p, node_c);
+			node_p = NULL;
+			node_c = NULL;
+			deliver = true;
+			deliver_vblank = true;
+		} else {
+			nv_crtc->pending_flip_last_rc = rc;
+			if (out_has_client_event)
+				*out_has_client_event = true;
+		}
+	} else if (nv_crtc->pending_event_is_disable) {
+		rc = nv_rs_crtc_try_hw_disable_collect(nv_dev, nv_crtc,
+						       &old_primary, &old_cursor,
+						       &retired);
+		if (rc == 0) {
+			nv_rs_crtc_take_pending_locked(nv_crtc, &ev, &err, &p_fb, &c_fb,
+						       &node_p, &node_c);
+			deliver = true;
+			deliver_vblank = false;
+		} else {
+			nv_crtc->pending_flip_last_rc = rc;
+			if (out_has_client_event)
+				*out_has_client_event = true;
+		}
+	}
+	mutex_unlock(&nv_dev->teardown_retained_lock);
+
+	if (deliver)
+		nv_rs_crtc_deliver_event(&nv_crtc->base, ev, deliver_vblank);
+	else if (cancel)
+		nv_rs_crtc_cancel_failed_event(&nv_crtc->base, ev, err);
+
+	kfree(node_p);
+	kfree(node_c);
+	if (p_fb)
+		drm_framebuffer_put(p_fb);
+	if (c_fb)
+		drm_framebuffer_put(c_fb);
+	if (old_primary)
+		drm_framebuffer_put(old_primary);
+	if (old_cursor)
+		drm_framebuffer_put(old_cursor);
+	nv_rs_put_retiring_fbs(&retired);
+	return deliver || cancel;
+}
+
 static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 				      nv_rs_drm_atomic_state_t *state)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+	struct drm_crtc_state *new_crtc_state =
+		state ? drm_atomic_get_new_crtc_state(state, crtc) : NULL;
+	struct drm_pending_vblank_event *stale_ev = NULL;
+	struct drm_framebuffer *stale_p = NULL, *stale_c = NULL;
+	struct drm_framebuffer *old_primary = NULL, *old_cursor = NULL;
+	struct nv_rs_retiring_fb *stale_np = NULL, *stale_nc = NULL;
+	LIST_HEAD(retired);
+	int stale_err = -EIO;
+	int disable_rc;
 
-	(void)state;
 	/* Detach scanout window and wait for Core UPDATE completion before
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
 	mutex_lock(&nv_crtc->cursor_lock);
-	(void)nv_rs_crtc_try_hw_disable(nv_dev, nv_crtc);
+	mutex_lock(&nv_dev->teardown_retained_lock);
+	nv_rs_crtc_take_pending_locked(nv_crtc, &stale_ev, &stale_err,
+				       &stale_p, &stale_c, &stale_np, &stale_nc);
+	disable_rc = nv_rs_crtc_try_hw_disable_collect(nv_dev, nv_crtc,
+						       &old_primary, &old_cursor,
+						       &retired);
 	WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
+	mutex_unlock(&nv_dev->teardown_retained_lock);
 	mutex_unlock(&nv_crtc->cursor_lock);
+
+	if (stale_ev)
+		nv_rs_crtc_cancel_failed_event(crtc, stale_ev, stale_err);
+	kfree(stale_np);
+	kfree(stale_nc);
+	if (stale_p)
+		drm_framebuffer_put(stale_p);
+	if (stale_c)
+		drm_framebuffer_put(stale_c);
+	if (old_primary)
+		drm_framebuffer_put(old_primary);
+	if (old_cursor)
+		drm_framebuffer_put(old_cursor);
+	nv_rs_put_retiring_fbs(&retired);
+
+	if (new_crtc_state)
+		to_nv_crtc_state(new_crtc_state)->disable_rc = disable_rc;
 	drm_crtc_vblank_off(crtc);
 }
 
@@ -4122,17 +4293,23 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	struct drm_pending_vblank_event *stale_ev = NULL;
+	struct drm_framebuffer *stale_p = NULL, *stale_c = NULL;
+	struct nv_rs_retiring_fb *stale_np = NULL, *stale_nc = NULL;
 	struct nv_rs_kms_head_commit commit;
-	unsigned long flags;
+	bool need_retry = false;
+	int stale_err = -EIO;
 	int commit_rc = 0;
 
 	if (!readonly_probe && nv_dev->kms_dev && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
 		struct drm_plane_state *cs = crtc->cursor ? crtc->cursor->state : NULL;
+		struct drm_framebuffer *primary_fb = (ps && ps->fb) ? ps->fb : NULL;
+		struct drm_framebuffer *cursor_fb = (cs && cs->fb && cs->visible) ? cs->fb : NULL;
 		u32 ci;
 
 		memset(&commit, 0, sizeof(commit));
-		commit.head = to_nv_crtc(crtc)->head;
+		commit.head = nv_crtc->head;
 		commit.enable = 1;
 		commit.tearing = crtc_state->async_flip ? 1 : 0;
 
@@ -4211,6 +4388,9 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			 * after teardown nor install a pin after teardown finishes
 			 * checking pinned_primary_fb / pinned_cursor_fb. */
 			mutex_lock(&nv_dev->teardown_retained_lock);
+			nv_rs_crtc_take_pending_locked(nv_crtc, &stale_ev, &stale_err,
+						       &stale_p, &stale_c,
+						       &stale_np, &stale_nc);
 			if (READ_ONCE(nv_dev->shutdown_done)) {
 				commit_rc = -ENODEV;
 				mutex_unlock(&nv_dev->teardown_retained_lock);
@@ -4231,41 +4411,96 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 						   cs->fb->base.id : 0);
 					WRITE_ONCE(nv_crtc->disable_pending, false);
 					nv_rs_crtc_retire_on_flush(
-						nv_crtc,
-						(ps && ps->fb) ? ps->fb : NULL,
-						(cs && cs->fb && cs->visible) ? cs->fb : NULL,
+						nv_crtc, primary_fb, cursor_fb,
 						node_p, node_c);
+					node_p = NULL;
+					node_c = NULL;
+				} else if (crtc_state->event &&
+					   !crtc_state->event->base.fence &&
+					   nv_rs_crtc_event_has_client(crtc, crtc_state->event)) {
+					/* Event-only accepted flip (no OUT_FENCE): retain the
+					 * commit, FB references, and event for retry so the
+					 * waiting client never loses its sole completion. */
+					WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
+					nv_crtc->pending_flip_valid = true;
+					nv_crtc->pending_event_is_disable = false;
+					nv_crtc->pending_flip_last_rc = rc;
+					nv_crtc->pending_flip_commit = commit;
+					if (primary_fb) {
+						drm_framebuffer_get(primary_fb);
+						nv_crtc->pending_flip_primary_fb = primary_fb;
+					}
+					if (cursor_fb) {
+						drm_framebuffer_get(cursor_fb);
+						nv_crtc->pending_flip_cursor_fb = cursor_fb;
+					}
+					nv_crtc->pending_flip_node_p = node_p;
+					nv_crtc->pending_flip_node_c = node_c;
+					node_p = NULL;
+					node_c = NULL;
+					nv_crtc->pending_event = crtc_state->event;
+					crtc_state->event = NULL;
+					need_retry = true;
+					pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d); retaining event-only flip for retry\n",
+							    commit.head, rc);
 				} else {
 					/* Force subsequent cursor moves through a full commit
 					 * until hardware programming succeeds again. */
 					WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
-					kfree(node_p);
-					kfree(node_c);
 					pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
 							    commit.head, rc);
 				}
 				mutex_unlock(&nv_dev->teardown_retained_lock);
+				kfree(node_p);
+				kfree(node_c);
 			}
 		}
 		mutex_unlock(&nv_crtc->cursor_lock);
-	}
-
-	if (crtc_state && crtc_state->event) {
-		if (commit_rc != 0) {
-			struct drm_pending_vblank_event *e = crtc_state->event;
-
-			crtc_state->event = NULL;
-			nv_rs_crtc_cancel_failed_event(crtc, e, commit_rc);
-		} else {
-			spin_lock_irqsave(&crtc->dev->event_lock, flags);
-			if (drm_crtc_vblank_get(crtc) == 0)
-				drm_crtc_arm_vblank_event(crtc, crtc_state->event);
-			else
-				drm_crtc_send_vblank_event(crtc, crtc_state->event);
-			crtc_state->event = NULL;
-			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	} else if (crtc_state && !crtc_state->active) {
+		commit_rc = to_nv_crtc_state(crtc_state)->disable_rc;
+		if (commit_rc != 0 && crtc_state->event && !crtc_state->event->base.fence) {
+			mutex_lock(&nv_dev->teardown_retained_lock);
+			if (!READ_ONCE(nv_dev->shutdown_done) &&
+			    nv_rs_crtc_event_has_client(crtc, crtc_state->event)) {
+				if (!READ_ONCE(nv_crtc->disable_pending)) {
+					/* Hardware disable completed between atomic_disable
+					 * and atomic_flush; deliver the event normally. */
+					commit_rc = 0;
+				} else {
+					nv_rs_crtc_take_pending_locked(
+						nv_crtc, &stale_ev, &stale_err,
+						&stale_p, &stale_c, &stale_np, &stale_nc);
+					nv_crtc->pending_event = crtc_state->event;
+					crtc_state->event = NULL;
+					nv_crtc->pending_event_is_disable = true;
+					nv_crtc->pending_flip_last_rc = commit_rc;
+					need_retry = true;
+				}
+			}
+			mutex_unlock(&nv_dev->teardown_retained_lock);
 		}
 	}
+
+	if (stale_ev)
+		nv_rs_crtc_cancel_failed_event(crtc, stale_ev, stale_err);
+	kfree(stale_np);
+	kfree(stale_nc);
+	if (stale_p)
+		drm_framebuffer_put(stale_p);
+	if (stale_c)
+		drm_framebuffer_put(stale_c);
+
+	if (crtc_state && crtc_state->event) {
+		struct drm_pending_vblank_event *e = crtc_state->event;
+
+		crtc_state->event = NULL;
+		if (commit_rc != 0)
+			nv_rs_crtc_cancel_failed_event(crtc, e, commit_rc);
+		else
+			nv_rs_crtc_deliver_event(crtc, e, true);
+	}
+	if (need_retry)
+		nv_rs_drm_schedule_retained_retry(nv_dev, false);
 }
 
 static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *state)
@@ -4721,8 +4956,11 @@ static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *nv_dev,
 
 static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *nv_dev)
 {
-	struct drm_framebuffer *old_fbs[NV_RS_KMS_MAX_HEADS * 4];
+	struct drm_framebuffer *old_fbs[NV_RS_KMS_MAX_HEADS * 6];
+	struct drm_pending_vblank_event *cancel_evs[NV_RS_KMS_MAX_HEADS];
+	struct drm_crtc *cancel_crtcs[NV_RS_KMS_MAX_HEADS];
 	u32 old_fb_count = 0;
+	u32 cancel_ev_count = 0;
 	LIST_HEAD(retired_to_put);
 	LIST_HEAD(to_put);
 	bool need_quiesce = false;
@@ -4732,14 +4970,33 @@ static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *nv_dev)
 
 	if (!nv_dev)
 		return;
-	/* Collect all detached FBs and drained PRIME records while holding
-	 * teardown_retained_lock, then release ALL locks BEFORE dropping
-	 * drm_framebuffer / drm_gem references (which may invoke nv_rs_fb_destroy
-	 * or nv_rs_drm_release and kfree(nv_dev)). */
+	/* Collect all detached FBs, pending events, and drained PRIME records while
+	 * holding teardown_retained_lock, then release ALL locks BEFORE canceling
+	 * events or dropping drm_framebuffer / drm_gem references (which may invoke
+	 * nv_rs_fb_destroy or nv_rs_drm_release and kfree(nv_dev)). */
 	mutex_lock(&nv_dev->teardown_retained_lock);
 	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
 		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+		struct drm_pending_vblank_event *pend_ev = NULL;
+		struct drm_framebuffer *pend_p = NULL, *pend_c = NULL;
+		struct nv_rs_retiring_fb *pend_np = NULL, *pend_nc = NULL;
 		struct drm_framebuffer *old_p = NULL, *old_c = NULL;
+		int pend_err = -ENODEV;
+
+		nv_rs_crtc_take_pending_locked(nv_crtc, &pend_ev, &pend_err,
+					       &pend_p, &pend_c,
+					       &pend_np, &pend_nc);
+		kfree(pend_np);
+		kfree(pend_nc);
+		if (pend_ev && cancel_ev_count < ARRAY_SIZE(cancel_evs)) {
+			cancel_crtcs[cancel_ev_count] = &nv_crtc->base;
+			cancel_evs[cancel_ev_count++] = pend_ev;
+			made_progress = true;
+		}
+		if (pend_p && old_fb_count < ARRAY_SIZE(old_fbs))
+			old_fbs[old_fb_count++] = pend_p;
+		if (pend_c && old_fb_count < ARRAY_SIZE(old_fbs))
+			old_fbs[old_fb_count++] = pend_c;
 
 		if ((READ_ONCE(nv_crtc->disable_pending) ||
 		     nv_rs_crtc_has_pinned_fbs(nv_crtc)) &&
@@ -4820,6 +5077,8 @@ static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *nv_dev)
 		made_progress = true;
 	mutex_unlock(&nv_dev->teardown_retained_lock);
 
+	for (i = 0; i < cancel_ev_count; i++)
+		nv_rs_crtc_cancel_failed_event(cancel_crtcs[i], cancel_evs[i], -ENODEV);
 	for (i = 0; i < old_fb_count; i++)
 		drm_framebuffer_put(old_fbs[i]);
 	nv_rs_put_retiring_fbs(&retired_to_put);
@@ -4841,6 +5100,8 @@ static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
 	LIST_HEAD(retired_to_put);
 	LIST_HEAD(to_put);
 	bool disable_progress = false;
+	bool event_progress = false;
+	bool has_live_client_event = false;
 	bool still_retained = false;
 	bool made_progress = false;
 	bool schedule_next = false;
@@ -4850,8 +5111,17 @@ static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
 		return;
 	if (!READ_ONCE(nv_dev->shutdown_done) && modeset && nv_dev->mode_config_inited) {
 		for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
-			if (nv_rs_crtc_retry_pending_disable(nv_dev, &nv_dev->crtcs[i]))
+			struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+			bool head_has_event = false;
+
+			if (nv_rs_crtc_retry_pending_event(nv_dev, nv_crtc,
+							   &head_has_event))
+				event_progress = true;
+			if (head_has_event) {
+				has_live_client_event = true;
+			} else if (nv_rs_crtc_retry_pending_disable(nv_dev, nv_crtc)) {
 				disable_progress = true;
+			}
 		}
 	}
 	mutex_lock(&nv_dev->teardown_retained_lock);
@@ -4866,6 +5136,8 @@ static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
 		if (nv_rs_crtc_has_retiring_fbs(nv_crtc))
 			(void)nv_rs_crtc_try_retire_latched(nv_dev, nv_crtc,
 							    &retired_to_put);
+		if (nv_crtc->pending_event != NULL)
+			has_live_client_event = true;
 		if (READ_ONCE(nv_crtc->disable_pending) ||
 		    nv_rs_crtc_has_retiring_fbs(nv_crtc))
 			still_retained = true;
@@ -4877,16 +5149,18 @@ static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
 		still_retained = true;
 	mutex_unlock(&nv_dev->retained_prime_lock);
 	mutex_unlock(&nv_dev->retained_prime_drain_lock);
-	if (disable_progress || !list_empty(&retired_to_put) || !list_empty(&to_put))
+	if (event_progress || disable_progress || !list_empty(&retired_to_put) || !list_empty(&to_put))
 		made_progress = true;
-	if (!still_retained) {
+	if (!still_retained && !has_live_client_event) {
 		nv_dev->retained_retry_backoff_ms = 0U;
 		nv_dev->active_retry_attempts = 0U;
 	} else if (made_progress) {
 		nv_dev->active_retry_attempts = 0U;
 		schedule_next = true;
-	} else if (nv_dev->active_retry_attempts < NV_RS_DRM_MAX_ACTIVE_RETRIES) {
-		nv_dev->active_retry_attempts++;
+	} else if (has_live_client_event ||
+		   nv_dev->active_retry_attempts < NV_RS_DRM_MAX_ACTIVE_RETRIES) {
+		if (nv_dev->active_retry_attempts < NV_RS_DRM_MAX_ACTIVE_RETRIES)
+			nv_dev->active_retry_attempts++;
 		schedule_next = true;
 	} else {
 		nv_dev->retained_retry_backoff_ms = 0U;
@@ -4915,8 +5189,13 @@ static void nv_rs_drm_postclose(struct drm_device *dev, struct drm_file *file_pr
 
 				for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
 					struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+					bool head_has_event = false;
 
-					(void)nv_rs_crtc_retry_pending_disable(nv_dev, nv_crtc);
+					(void)nv_rs_crtc_retry_pending_event(
+						nv_dev, nv_crtc, &head_has_event);
+					if (!head_has_event)
+						(void)nv_rs_crtc_retry_pending_disable(
+							nv_dev, nv_crtc);
 					(void)nv_rs_crtc_try_retire_latched(
 						nv_dev, nv_crtc, &retired_to_put);
 				}

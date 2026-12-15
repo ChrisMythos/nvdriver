@@ -119,9 +119,9 @@ stage_and_verify_stage2_rollback() {
         return 1
     fi
     if command -v nm >/dev/null 2>&1; then
-        if ! nm --defined-only "${ROLLBACK_RS_MODESET}" 2>/dev/null | awk '{print $3}' | grep -qx 'nv_rs_kms_get_ops' ||
-           ! nm -u "${ROLLBACK_RS_DRM}" 2>/dev/null | awk '{print $2}' | grep -qx 'nv_rs_kms_get_ops'; then
-            echo "error: rollback Stage 2 pair lacks matching nv_rs_kms_get_ops KAPI symbol; aborting before teardown" >&2
+        if ! nm --defined-only "${ROLLBACK_RS_MODESET}" 2>/dev/null | awk '{print $3}' | grep -qx 'nv_rs_kms_get_ops_v2' ||
+           ! nm -u "${ROLLBACK_RS_DRM}" 2>/dev/null | awk '{print $2}' | grep -qx 'nv_rs_kms_get_ops_v2'; then
+            echo "error: rollback Stage 2 pair lacks matching nv_rs_kms_get_ops_v2 KAPI symbol; aborting before teardown" >&2
             return 1
         fi
     fi

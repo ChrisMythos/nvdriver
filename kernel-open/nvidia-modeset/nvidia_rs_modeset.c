@@ -9032,6 +9032,13 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	}
 
 	mutex_lock(&f->lock);
+	if (atomic_read(&f->abi_mismatch)) {
+		mutex_unlock(&f->lock);
+		kfree(conns);
+		if (kms_dev)
+			kms_close_device(kms_dev);
+		return -ENOTTY;
+	}
 	for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
 		if (!f->devices[i].in_use) {
 			slot = &f->devices[i];
