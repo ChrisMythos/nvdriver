@@ -3548,17 +3548,11 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
         base_bit: 0,
         extent_bit: 31,
     };
-    let raw_count = (raw[0] >> 16) & 0xfff;
-    let entry_index: usize = if raw_count == 0 {
-        0
-    } else {
-        (raw_count - 1).min(31) as usize
-    };
     match decode_crc32_notifier(
         raw,
         10,
         32,
-        entry_index,
+        0,
         count_f,
         overflow_f,
         comp_f,

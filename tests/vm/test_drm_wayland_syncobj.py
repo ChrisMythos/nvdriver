@@ -2053,6 +2053,8 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static struct nv_rs_kms_mem_entry *kms_alloc_mem_entry("),
                 extract_function(source, "static void kms_free_mem_entry_shell("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
+                extract_function(source, "static void kms_release_sysmem_pages("),
+                extract_function(source, "static void kms_release_sysmem_dma("),
                 extract_function(source, "static int kms_free_memory_entry("),
                 extract_function(source, "static int kms_free_memory_impl("),
                 extract_function(source, "static int kms_free_memory("),
@@ -2159,6 +2161,12 @@ static inline void kvfree(void *p) { free(p); }
 static inline void iounmap(void *p) { (void)p; }
 static inline void vunmap(void *p) { (void)p; }
 static inline void put_page(struct page *p) { (void)p; }
+#define DMA_TO_DEVICE 1
+static inline void dma_unmap_sgtable(void *dev, void *sgt, int dir, unsigned long attrs) {
+    (void)dev; (void)sgt; (void)dir; (void)attrs;
+}
+static inline void sg_free_table(void *sgt) { (void)sgt; }
+static inline void put_device(void *dev) { (void)dev; }
 
 struct nv_rs_kms_gpu_caps { u32 window_channel_class; };
 struct nv_rs_modeset_vram_alloc {
@@ -2189,6 +2197,8 @@ struct nv_rs_kms_mem_entry {
     u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle;
     bool exported;
+    void *sysmem_dma_sgt;
+    void *sysmem_dma_dev;
 };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;

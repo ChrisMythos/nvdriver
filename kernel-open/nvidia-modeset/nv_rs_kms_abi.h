@@ -21,6 +21,7 @@ struct module;
 #define NV_RS_KMS_MAX_HEADS        4
 #define NV_RS_KMS_MAX_CONNECTORS  16
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
+#define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
 #define NV_RS_KMS_ELD_MAX_BYTES    96U
 
 /* Exact 580.178.04 /dev/nvidia-modeset ioctl wrapper (nvkms-ioctl.h). */
@@ -377,8 +378,9 @@ struct nv_rs_kms_ops {
 	 * devices; heads with ready Window pushbuffers on physical hardware). */
 	u32 (*get_ready_head_mask)(struct nv_rs_kms_device *dev);
 	/* Non-sleeping single-sample check matching wait_head_latched(): returns 0
-	 * once the pending flip has latched, -EAGAIN while still pending, or -EBUSY
-	 * if hardware/PCI state is unconfirmed. */
+	 * once the pending flip has latched, -EAGAIN while hardware is still pending,
+	 * -ENOLCK on lock contention (hardware not sampled), or -EBUSY if
+	 * hardware/PCI state is unconfirmed. */
 	int (*poll_head_latched)(struct nv_rs_kms_device *dev, u32 head);
 };
 

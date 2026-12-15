@@ -1810,6 +1810,10 @@ int main(void) {
     mock_new_ps = &ps10;
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
     assert(mock_validate_calls == 1U && mock_validate_last_fmt == 0x30335258U);
+    free(mock_nv_crtc_state.retire_node_p);
+    free(mock_nv_crtc_state.retire_node_c);
+    mock_nv_crtc_state.retire_node_p = NULL;
+    mock_nv_crtc_state.retire_node_c = NULL;
     return 0;
 }
 """
@@ -2507,6 +2511,7 @@ struct nv_rs_kms_retained_session {{
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_retained_mem *exit_park;
+    struct list_head retained_mem_list;
 }};
 struct nv_rs_kms_head_state {{
     int vblank_enabled, hw_vblank_seq;
@@ -2559,10 +2564,13 @@ struct nv_rs_kms_device {{
     int hotplug_irq_slot;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
+    int retained_mem_lock;
+    struct list_head retained_mem_list;
     struct list_head deferred_free_list;
     int fb_slot_ida;
     int scanout_bind_lock;
 }};
+static inline void kms_release_retained_mem_list(struct list_head *list) {{ (void)list; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
     (void)dev; (void)hs; (void)pre_modeset;
 }}
@@ -2714,6 +2722,7 @@ static struct nv_rs_kms_device *make_dev(u32 *bar0, u32 *pb) {{
     INIT_LIST_HEAD(&d->link);
     INIT_LIST_HEAD(&d->closing_link);
     INIT_LIST_HEAD(&d->mem_list);
+    INIT_LIST_HEAD(&d->retained_mem_list);
     INIT_LIST_HEAD(&d->deferred_free_list);
     d->session_retention = calloc(1, sizeof(*d->session_retention));
     assert(d->session_retention != NULL);
@@ -3287,6 +3296,7 @@ struct nv_rs_kms_retained_session {{
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_retained_mem *exit_park;
+    struct list_head retained_mem_list;
 }};
 struct nv_rs_kms_gpu_caps {{
     u32 gpu_id, max_heads, max_sors, max_windows, generic_page_kind, page_kind_generation, sector_layout;
@@ -3334,9 +3344,12 @@ struct nv_rs_kms_device {{
     int hotplug_irq_slot;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
+    spinlock_t retained_mem_lock;
+    struct list_head retained_mem_list;
     int fb_slot_ida;
     mutex_t scanout_bind_lock;
 }};
+static inline void kms_release_retained_mem_list(struct list_head *list) {{ (void)list; }}
 
 static mutex_t nv_rs_kms_open_lock = PTHREAD_MUTEX_INITIALIZER;
 static mutex_t nv_rs_kms_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3611,6 +3624,7 @@ int main(void) {{
         struct nv_rs_kms_retained_session *rs = calloc(1, sizeof(*rs));
         assert(rs != NULL);
         INIT_LIST_HEAD(&rs->link);
+        INIT_LIST_HEAD(&rs->retained_mem_list);
         rs->gpu_id = 0x10U;
         rs->h_client = 0xc1d09999U;
         rs->unquiesced_sink_mask = 0x2000U;
@@ -4799,43 +4813,52 @@ int main(void) {{
     struct nv_rs_modeset_file f;
     u8 buf[NV_RS_KMS_ALLOC_DEVICE_SIZE_580];
     struct nv_rs_kms_ioctl_params p = {{ .address = (u64)(uintptr_t)buf, .size = sizeof(buf) }};
-    struct nv_rs_kms_alloc_device_req_head *req = (void *)buf;
-    struct nv_rs_kms_alloc_device_reply_head *rep = (void *)(buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET);
+    struct nv_rs_kms_alloc_device_req_head req;
+    struct nv_rs_kms_alloc_device_reply_head rep;
 
     /* 1. Enumerated GPU 0 with unretired retained session (-EBUSY): MUST fail -EBUSY,
      * NOT publish slot->in_use or write STATUS_SUCCESS / num_disps=0! */
     memset(&f, 0, sizeof(f));
     f.next_handle = 1U;
     memset(buf, 0xaa, sizeof(buf));
-    memset(req->version_string, 0, sizeof(req->version_string));
-    memcpy(req->version_string, "580.178.04", sizeof("580.178.04"));
-    req->rm_device_id = 0U;
-    req->mig_device = 0U;
+    memset(&req, 0, sizeof(req));
+    memcpy(req.version_string, "580.178.04", sizeof("580.178.04"));
+    req.rm_device_id = 0U;
+    req.mig_device = 0U;
+    memcpy(buf, &req, sizeof(req));
     mock_open_rc = -EBUSY;
     assert(nv_rs_modeset_alloc_device(&f, &p) == -EBUSY);
     assert(!f.devices[0].in_use);
-    assert(rep->status == 0xaaaaaaaaU);
+    memcpy(&rep, buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, sizeof(rep));
+    assert(rep.status == 0xaaaaaaaaU);
 
     /* 2. Once retained session retires (mock_open_rc=0), ALLOC_DEVICE succeeds with real GPU! */
     mock_open_rc = 0;
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
     assert(f.devices[0].in_use && f.devices[0].kms_dev == &mock_dev_phys);
-    assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS && rep->num_disps == 1U);
+    memcpy(&rep, buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, sizeof(rep));
+    assert(rep.status == NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS && rep.num_disps == 1U);
 
     /* 3. Out-of-range rm_device_id >= count keeps virtual_display fallback intact! */
     memset(buf, 0, sizeof(buf));
-    memcpy(req->version_string, "580.178.04", sizeof("580.178.04"));
-    req->rm_device_id = 1U;
+    memset(&req, 0, sizeof(req));
+    memcpy(req.version_string, "580.178.04", sizeof("580.178.04"));
+    req.rm_device_id = 1U;
+    memcpy(buf, &req, sizeof(req));
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
     assert(f.devices[1].in_use && f.devices[1].kms_dev == &mock_dev_virt);
-    assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS && rep->num_disps == 1U);
+    memcpy(&rep, buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, sizeof(rep));
+    assert(rep.status == NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS && rep.num_disps == 1U);
 
     virtual_display = false;
     memset(buf, 0, sizeof(buf));
-    memcpy(req->version_string, "580.178.04", sizeof("580.178.04"));
-    req->rm_device_id = 2U;
+    memset(&req, 0, sizeof(req));
+    memcpy(req.version_string, "580.178.04", sizeof("580.178.04"));
+    req.rm_device_id = 2U;
+    memcpy(buf, &req, sizeof(req));
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
-    assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL && rep->num_disps == 0U);
+    memcpy(&rep, buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, sizeof(rep));
+    assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL && rep.num_disps == 0U);
     assert(f.abi_established == 1 && f.abi_mismatch == 0);
 
     /* 4. Malformed ALLOC_DEVICE (wrong size >= reply header end, or non-580 version) on an
@@ -4847,50 +4870,66 @@ int main(void) {{
         struct nv_rs_modeset_file fresh;
 
         /* Live slots present: wrong size returns -ENOTTY + VERSION_MISMATCH, abi_mismatch stays 0. */
-        rep->status = 0x55555555U;
+        memset(&rep, 0, sizeof(rep));
+        rep.status = 0x55555555U;
+        memcpy(buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, &rep, sizeof(rep));
         assert(nv_rs_modeset_alloc_device(&f, &bad_p) == -ENOTTY);
-        assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH);
+        memcpy(&rep, buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, sizeof(rep));
+        assert(rep.status == NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH);
         assert(f.abi_mismatch == 0);
 
         /* Non-580 version string with valid 580 size is also rejected via real predicate. */
-        memset(req->version_string, 0, sizeof(req->version_string));
-        memcpy(req->version_string, "620.73.04", sizeof("620.73.04"));
-        rep->status = 0x66666666U;
+        memset(req.version_string, 0, sizeof(req.version_string));
+        memcpy(req.version_string, "620.73.04", sizeof("620.73.04"));
+        memcpy(buf, &req, sizeof(req));
+        rep.status = 0x66666666U;
+        memcpy(buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, &rep, sizeof(rep));
         assert(nv_rs_modeset_alloc_device(&f, &p) == -ENOTTY);
-        assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH);
+        memcpy(&rep, buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, sizeof(rep));
+        assert(rep.status == NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH);
         assert(f.abi_mismatch == 0);
-        memcpy(req->version_string, "580.178.04", sizeof("580.178.04"));
+        memset(req.version_string, 0, sizeof(req.version_string));
+        memcpy(req.version_string, "580.178.04", sizeof("580.178.04"));
+        memcpy(buf, &req, sizeof(req));
 
         /* Free all live slots while keeping abi_established == 1: abi_mismatch must stay clear. */
         f.devices[0].in_use = false;
         f.devices[1].in_use = false;
         f.devices[2].in_use = false;
-        rep->status = 0x77777777U;
+        rep.status = 0x77777777U;
+        memcpy(buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, &rep, sizeof(rep));
         assert(nv_rs_modeset_alloc_device(&f, &bad_p) == -ENOTTY);
-        assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH);
+        memcpy(&rep, buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, sizeof(rep));
+        assert(rep.status == NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH);
         assert(f.abi_mismatch == 0);
 
-        /* Fresh file: reset rep->status to sentinel and verify both status write and latch. */
+        /* Fresh file: reset rep.status to sentinel and verify both status write and latch. */
         memset(&fresh, 0, sizeof(fresh));
-        rep->status = 0xdeadbeefU;
+        rep.status = 0xdeadbeefU;
+        memcpy(buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, &rep, sizeof(rep));
         assert(nv_rs_modeset_alloc_device(&fresh, &bad_p) == -ENOTTY);
-        assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH);
+        memcpy(&rep, buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, sizeof(rep));
+        assert(rep.status == NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH);
         assert(fresh.abi_mismatch == 1);
 
         /* Short header (< 624 + sizeof(reply_head) = 676): returns -EINVAL without
-         * touching rep->status or latching abi_mismatch on either established or fresh files! */
+         * touching rep.status or latching abi_mismatch on either established or fresh files! */
         {{
             struct nv_rs_kms_ioctl_params short_p = {{ .address = (u64)(uintptr_t)buf, .size = 648U }};
             struct nv_rs_modeset_file fresh2;
 
-            rep->status = 0x88888888U;
+            rep.status = 0x88888888U;
+            memcpy(buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, &rep, sizeof(rep));
             assert(nv_rs_modeset_alloc_device(&f, &short_p) == -EINVAL);
-            assert(rep->status == 0x88888888U && f.abi_mismatch == 0);
+            memcpy(&rep, buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, sizeof(rep));
+            assert(rep.status == 0x88888888U && f.abi_mismatch == 0);
 
             memset(&fresh2, 0, sizeof(fresh2));
-            rep->status = 0x99999999U;
+            rep.status = 0x99999999U;
+            memcpy(buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, &rep, sizeof(rep));
             assert(nv_rs_modeset_alloc_device(&fresh2, &short_p) == -EINVAL);
-            assert(rep->status == 0x99999999U && fresh2.abi_mismatch == 0);
+            memcpy(&rep, buf + NV_RS_KMS_ALLOC_DEVICE_REPLY_OFFSET, sizeof(rep));
+            assert(rep.status == 0x99999999U && fresh2.abi_mismatch == 0);
         }}
     }}
     return 0;

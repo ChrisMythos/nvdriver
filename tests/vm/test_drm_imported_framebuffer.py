@@ -123,10 +123,12 @@ static int mock_import_calls;
 static int mock_free_calls;
 static int mock_quiesce_calls;
 static int mock_retry_calls;
+static bool mock_retry_last_progress;
 static int mock_prepare_scanout_rc = 0;
 static int mock_prepare_scanout_calls = 0;
 static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *nv_dev, bool made_progress) {
-    (void)nv_dev; (void)made_progress;
+    (void)nv_dev;
+    mock_retry_last_progress = made_progress;
     mock_retry_calls++;
 }
 static struct nv_rs_kms_memory mock_prime_mem;
@@ -291,10 +293,12 @@ static void check_prime_import(u32 win_class, u64 mod, bool ro, bool import_fail
         };
         struct drm_plane plane = {.dev = &dev, .type = DRM_PLANE_TYPE_PRIMARY};
         assert(nv_rs_plane_atomic_check(&plane, &state) == exp_scanout_err);
-        nv_rs_release_prime_fb(&dev.nv, to_nv_fb(fb), &fb->obj[0]);
-        if (fb->obj[0])
-            drm_gem_object_put(fb->obj[0]);
-        free(fb);
+        {
+            int frees_before = mock_free_calls;
+
+            nv_rs_fb_destroy(fb);
+            assert(mock_free_calls == frees_before + (exp_prime_mem ? 1 : 0));
+        }
     }
     assert(!buf.base.refs);
     assert(list_empty(&dev.nv.retained_prime_list));
@@ -355,9 +359,11 @@ static void check_prime_failed_free_retains_gem(void) {
     mock_free_calls = 0;
     mock_quiesce_calls = 0;
     mock_retry_calls = 0;
+    mock_retry_last_progress = true;
     fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
     assert(fb == ERR_PTR(-ENOMEM));
-    assert(mock_quiesce_calls == 0 && mock_free_calls == 1 && mock_retry_calls == 1);
+    assert(mock_quiesce_calls == 0 && mock_free_calls == 1 &&
+           mock_retry_calls == 1 && !mock_retry_last_progress);
     assert(buf.base.refs == 1 && !list_empty(&dev.nv.retained_prime_list));
     mock_free_ret = 0;
     assert(nv_rs_drain_retained_primes(&dev.nv));
@@ -372,9 +378,11 @@ static void check_prime_failed_free_retains_gem(void) {
     mock_free_calls = 0;
     mock_quiesce_calls = 0;
     mock_retry_calls = 0;
+    mock_retry_last_progress = true;
     fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
     assert(fb == ERR_PTR(-ENOMEM));
-    assert(mock_quiesce_calls == 1 && mock_free_calls == 1 && mock_retry_calls == 1);
+    assert(mock_quiesce_calls == 1 && mock_free_calls == 1 &&
+           mock_retry_calls == 1 && !mock_retry_last_progress);
     assert(buf.base.refs == 1 && !list_empty(&dev.nv.retained_prime_list));
     mock_free_ret = 0;
     assert(nv_rs_drain_retained_primes(&dev.nv));
@@ -402,11 +410,13 @@ static void check_prime_failed_free_retains_gem(void) {
     mock_free_ret = -EBUSY;
     mock_import_calls = 0;
     mock_free_calls = 0;
+    mock_retry_calls = 0;
+    mock_retry_last_progress = true;
     fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
     assert((intptr_t)fb > 0);
     assert(buf.base.refs == 1);
     nv_rs_fb_destroy(fb);
-    assert(mock_free_calls == 1);
+    assert(mock_free_calls == 1 && mock_retry_calls == 1 && !mock_retry_last_progress);
     assert(buf.base.refs == 1 && !list_empty(&dev.nv.retained_prime_list));
     mock_free_ret = 0;
     assert(nv_rs_drain_retained_primes(&dev.nv));
@@ -435,13 +445,23 @@ static void check_prime_failed_free_retains_gem(void) {
     }
     /* FB holds 1 GEM ref + retained_prime_list holds 1 GEM ref = 2 refs total */
     assert(buf.base.refs == 2 && !list_empty(&dev.nv.retained_prime_list));
-    drm_gem_object_put(fb->obj[0]);
-    free(fb);
-    /* After FB destroy, retained_prime_list still pins GEM until RM confirms free */
-    assert(buf.base.refs == 1 && !list_empty(&dev.nv.retained_prime_list));
-    mock_free_ret = 0;
-    assert(nv_rs_drain_retained_primes(&dev.nv));
-    assert(buf.base.refs == 0 && list_empty(&dev.nv.retained_prime_list));
+    {
+        int frees_before_destroy = mock_free_calls;
+
+        nv_rs_fb_destroy(fb);
+        assert(mock_free_calls == frees_before_destroy);
+        /* After FB destroy, retained_prime_list still holds exactly 1 GEM ref */
+        assert(buf.base.refs == 1 && !list_empty(&dev.nv.retained_prime_list));
+        /* Drain with -EBUSY confirms free_memory ran while GEM stays pinned */
+        assert(!nv_rs_drain_retained_primes(&dev.nv));
+        assert(mock_free_calls == frees_before_destroy + 1 &&
+               buf.base.refs == 1 && !list_empty(&dev.nv.retained_prime_list));
+        /* Drain with 0 confirms second free_memory call empties list & releases GEM */
+        mock_free_ret = 0;
+        assert(nv_rs_drain_retained_primes(&dev.nv));
+        assert(mock_free_calls == frees_before_destroy + 2 &&
+               buf.base.refs == 0 && list_empty(&dev.nv.retained_prime_list));
+    }
     mock_import_no_scanout = false;
     mock_fb_init_ret = 0;
 }
@@ -485,9 +505,18 @@ int main(void) {
         fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
         assert((intptr_t)fb > 0);
         assert(mock_prepare_scanout_calls == 2 && kmem.prepared == 1 && nvkms.base.refs == 1);
-        drm_gem_object_put(fb->obj[0]);
-        free(fb);
+        nv_rs_fb_destroy(fb);
         assert(nvkms.base.refs == 0);
+
+        /* Read-only probe skips native NVKMS prepare_scanout while preserving FB metadata. */
+        kmem.prepared = 0;
+        readonly_probe = true;
+        fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+        assert((intptr_t)fb > 0);
+        assert(mock_prepare_scanout_calls == 2 && kmem.prepared == 0 && nvkms.base.refs == 1);
+        nv_rs_fb_destroy(fb);
+        assert(nvkms.base.refs == 0);
+        readonly_probe = false;
     }
 }
 '''

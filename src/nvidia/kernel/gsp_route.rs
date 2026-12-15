@@ -3561,8 +3561,11 @@ pub(crate) fn post(
                 if st != 0 {
                     wr(top, 12, st);
                 }
-            } else {
-                rm_free_object(&mut node.gpu_nice, root, parent, object, true);
+            } else if let Some(r) = rm_free_object(&mut node.gpu_nice, root, parent, object, true) {
+                let st = err(r);
+                if st != 0 {
+                    wr(top, 12, st);
+                }
             }
             clear_pre_unmapped_dma();
         }
@@ -4212,6 +4215,25 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
     {
         if let Some(st) = pre_free_modeset_gsp_mem(node, client, parent, object) {
             return Some(st);
+        }
+    }
+    if object != client && caller_owns_client {
+        if let Some(m) = find(client, object) {
+            if has_modeset_mem(m.gpu, client, object)
+                && node.classes.memory.find(client, object).is_some_and(|mem| {
+                    matches!(
+                        mem.backing,
+                        nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                    )
+                })
+            {
+                if let Some(r) = rm_free_object(&mut node.gpu_nice, client, parent, object, false) {
+                    let st = err(r);
+                    if st != 0 {
+                        return Some(st);
+                    }
+                }
+            }
         }
     }
     if object == client || find(client, object).is_some() {
@@ -7532,17 +7554,21 @@ fn resolve_node_ctxdma(
 }
 
 /// Resolves the backing `(phys_base, size)` and current exact software `(offset, limit)`
-/// for a `MODESET_CTXS` entry, if one exists for `(client, h_ctxdma)`.
-fn resolve_modeset_ctxdma(client: u32, h_ctxdma: u32) -> Option<Option<(u64, u64, u64, u64)>> {
+/// for a `MODESET_CTXS` entry, if one exists for `(gpu, client, h_ctxdma)`.
+fn resolve_modeset_ctxdma(
+    gpu: u32,
+    client: u32,
+    h_ctxdma: u32,
+) -> Option<Option<(u64, u64, u64, u64)>> {
     unsafe {
         let mems = &*core::ptr::addr_of!(MODESET_MEMS);
         let ctxs = &*core::ptr::addr_of!(MODESET_CTXS);
         let c = ctxs
             .iter()
-            .find(|c| c.used && c.client == client && c.h_ctxdma == h_ctxdma)?;
+            .find(|c| c.used && c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma)?;
         let range = mems
             .iter()
-            .find(|m| m.used && m.client == client && m.h_mem == c.h_mem)
+            .find(|m| m.used && m.gpu == gpu && m.client == client && m.h_mem == c.h_mem)
             .map(|m| {
                 let sw_off = c.offset;
                 let sw_lim = clipped_ctxdma_limit(c.limit, m.size, sw_off);
@@ -7557,6 +7583,7 @@ fn resolve_modeset_ctxdma(client: u32, h_ctxdma: u32) -> Option<Option<(u64, u64
 #[inline(never)]
 fn sync_ctxdma_bind_inputs(
     node: &mut Node,
+    gpu: u32,
     client: u32,
     h_ctxdma: u32,
     node_range: Option<(u64, u64)>,
@@ -7571,7 +7598,7 @@ fn sync_ctxdma_bind_inputs(
         unsafe {
             let ctxs = &mut *core::ptr::addr_of_mut!(MODESET_CTXS);
             for c in ctxs.iter_mut() {
-                if c.used && c.client == client && c.h_ctxdma == h_ctxdma {
+                if c.used && c.gpu == gpu && c.client == client && c.h_ctxdma == h_ctxdma {
                     c.offset = new_off;
                     c.limit = new_lim;
                 }
@@ -7598,7 +7625,7 @@ fn prepare_ctxdma_update(
 ) -> Result<PreparedCtxdmaUpdate, u32> {
     let flags = rd(params, 0x20);
     let node_info = resolve_node_ctxdma(node, gpu_id, client, h_ctxdma);
-    let ms_info = resolve_modeset_ctxdma(client, h_ctxdma);
+    let ms_info = resolve_modeset_ctxdma(gpu_id, client, h_ctxdma);
     // Preserve exact software base/limit from host tracking when a flag bit is
     // clear rather than deriving them from the 256B-truncated descriptor words.
     let (cur_base, cur_lim) = match (&node_info, ms_info.flatten()) {
@@ -7697,7 +7724,9 @@ fn disp_instmem_update(
     let w3 = (end >> 8) as u32;
     let w4 = (end >> 40) as u32;
     g.mem.wr32_words(desc_pa + 4, &[w1, w2, w3, w4]);
-    let _ = g.mem.fb_flush();
+    if g.mem.fb_flush().is_err() {
+        return ST_TIMEOUT;
+    }
     for b in g.disp_binds[..hi].iter_mut() {
         if b.used && b.client == client && b.ctxdma == h_ctxdma {
             b.desc[1] = w1;
@@ -7706,7 +7735,7 @@ fn disp_instmem_update(
             b.desc[4] = w4;
         }
     }
-    sync_ctxdma_bind_inputs(node, client, h_ctxdma, node_update, ms_update);
+    sync_ctxdma_bind_inputs(node, gpu_id, client, h_ctxdma, node_update, ms_update);
     0
 }
 
@@ -11174,6 +11203,7 @@ fn pre_free_modeset_client(node: &mut Node, client: u32) -> Option<u32> {
             disp_instmem_unbind_client(g, client);
             purge_modeset_client(gpu, client);
             objs::client_free(g, client);
+            g.purge_gsp_posted_events(client, None);
             drop_client(gpu, client);
             g.ev.cancel_kernel_cb(client, 0);
             if ncleared < cleared.len() {
@@ -15670,7 +15700,7 @@ mod tests {
         assert_eq!((cur_base_1, cur_lim_1), (0x10_0000, 0xfff));
         let upd_1p = validate_node_ctxdma_update(gpu, &b1, cur_base_1, 0x7ff);
         assert_eq!(upd_1p, Some((0, 0x7ff)));
-        sync_ctxdma_bind_inputs(&mut node, client, h_ctx_1p, upd_1p, None);
+        sync_ctxdma_bind_inputs(&mut node, gpu, client, h_ctx_1p, upd_1p, None);
         let e1 = node.classes.find(client, h_ctx_1p).unwrap();
         assert_eq!((e1.ctxdma_offset, e1.ctxdma_limit), (0, 0x7ff));
 
@@ -15702,7 +15732,7 @@ mod tests {
         // 3d) Moving to valid contiguous page 1 (0x40_0000, limit 0x7ff) -> accepted.
         let upd_p1 = validate_node_ctxdma_update(gpu, &b3, 0x40_0000, 0x7ff);
         assert_eq!(upd_p1, Some((0x1000, 0x7ff)));
-        sync_ctxdma_bind_inputs(&mut node, client, h_ctx_2d, upd_p1, None);
+        sync_ctxdma_bind_inputs(&mut node, gpu, client, h_ctx_2d, upd_p1, None);
         let e3 = node.classes.find(client, h_ctx_2d).unwrap();
         assert_eq!((e3.ctxdma_offset, e3.ctxdma_limit), (0x1000, 0x7ff));
     }
@@ -15806,7 +15836,7 @@ mod tests {
             );
 
             // Syncing the accepted base-only update records the clipped limit cleanly.
-            sync_ctxdma_bind_inputs(&mut node, client, h_ctx, upd.node_update, upd.ms_update);
+            sync_ctxdma_bind_inputs(&mut node, gpu, client, h_ctx, upd.node_update, upd.ms_update);
             let e = node.classes.find(client, h_ctx).unwrap();
             assert_eq!((e.ctxdma_offset, e.ctxdma_limit), (0, 0xfff));
         }
