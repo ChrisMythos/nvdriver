@@ -2128,6 +2128,37 @@ pub(crate) fn reject_teardown_only(
 /// Before native execution: a control aimed at a mirrored object goes to GSP-RM, or is answered here when it is the
 /// kernel side's own. `Some(ioctl result)` when handled. Also enforces teardown-only gating while any unconfirmed or
 /// DMA-quarantined client root remains live.
+/// Applies pre-free root-client teardown safeguards shared by `NV_ESC_RM_FREE` (`0x29`)
+/// and `NV_ESC_RM_VID_HEAP_CONTROL` (`0x4a`, FREE/HW_FREE naming `client` itself):
+/// refuses quarantined clients with `ST_INVALID_STATE`, frees any owned GSP-RM root before
+/// native teardown releases DMA mappings, and latches teardown-only on failure.
+fn pre_free_owned_client_root(
+    node: &mut crate::rmapi_node::Node,
+    owner: u64,
+    client: u32,
+) -> Option<u32> {
+    if crate::rmapi_node::is_client_dma_quarantined(node, client) {
+        let _ = node.server.mark_client_teardown_only(client);
+        return Some(ST_INVALID_STATE);
+    }
+    if find_owned_root_any(client, owner).is_some() {
+        if let Err(st) = free_client_inner_for_owner(
+            &mut node.gpu_nice,
+            Some(&mut node.classes.events),
+            client,
+            Some(owner),
+            false,
+        ) {
+            // Latch teardown-only on the host client too so a subsequent clean stop
+            // that erases the last firmware mirror cannot reopen ordinary ops while
+            // the host client remains alive.
+            let _ = node.server.mark_client_teardown_only(client);
+            return Some(st);
+        }
+    }
+    None
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pre(
@@ -2166,26 +2197,9 @@ pub(crate) fn pre(
         // preempted and stopped while all DMA mappings remain valid.
         if node.server.client_owner(client) == Some(owner) {
             if object == client {
-                if crate::rmapi_node::is_client_dma_quarantined(node, client) {
-                    let _ = node.server.mark_client_teardown_only(client);
-                    wr(top, 12, ST_INVALID_STATE);
+                if let Some(st) = pre_free_owned_client_root(node, owner, client) {
+                    wr(top, 12, st);
                     return Some(0);
-                }
-                if find_owned_root_any(client, owner).is_some() {
-                    if let Err(st) = free_client_inner_for_owner(
-                        &mut node.gpu_nice,
-                        Some(&mut node.classes.events),
-                        client,
-                        Some(owner),
-                        false,
-                    ) {
-                        // Latch teardown-only on the host client too so a subsequent clean stop
-                        // that erases the last firmware mirror cannot reopen ordinary ops while
-                        // the host client remains alive.
-                        let _ = node.server.mark_client_teardown_only(client);
-                        wr(top, 12, st);
-                        return Some(0);
-                    }
                 }
                 return None;
             }
@@ -2230,7 +2244,14 @@ pub(crate) fn pre(
                 wr(top, 0x14, st);
                 return Some(0);
             }
-            if object != client && node.server.client_owner(client) == Some(owner) {
+            if node.server.client_owner(client) == Some(owner) {
+                if object == client {
+                    if let Some(st) = pre_free_owned_client_root(node, owner, client) {
+                        wr(top, 0x14, st);
+                        return Some(0);
+                    }
+                    return None;
+                }
                 if is_client_teardown_only(node, client) {
                     wr(top, 0x14, ST_INVALID_STATE);
                     return Some(0);
@@ -19499,5 +19520,263 @@ mod tests {
         assert!(node.server.object(client, ctx_fail).is_some());
 
         clear_all_mirrors_for_test();
+    }
+
+    #[test]
+    fn vid_heap_control_free_client_root_prefrees_firmware_and_blocks_quarantined() {
+        use nv_rs_core::gpu::gsp_rpc::FREE_PAYLOAD_BYTES;
+        use nv_rs_core::rmapi::{
+            channel::NoEngine,
+            client::UserWrites,
+            node::Call,
+            server::{Alloc, Caller, NoObjects},
+        };
+
+        let _guard = lock_mirror_test();
+        struct MirrorCleanup;
+        impl Drop for MirrorCleanup {
+            fn drop(&mut self) {
+                clear_all_mirrors_for_test();
+            }
+        }
+        let _mirror_cleanup = MirrorCleanup;
+        clear_all_mirrors_for_test();
+
+        let gpu = 0x0007_004au32;
+        let owner = 0x774au64;
+        let caller = Caller {
+            owner,
+            pid: 42,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut node = Box::new(Node::new());
+        let mut noop = NoObjects;
+        let mut eng = NoEngine;
+        let mut root_alloc = Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        assert_eq!(
+            node.server
+                .alloc(&caller, &mut root_alloc, false, &mut [], &mut noop),
+            nv_rs_core::rmapi::status::OK
+        );
+        let client = root_alloc.new;
+        assert!(add(Mirror {
+            gpu,
+            owner,
+            client,
+            object: client,
+            class: CLASS_ROOT,
+            ..EMPTY
+        }));
+
+        // Build NVOS32 (0xb8 bytes): function=3 (FREE), flags bit 0 (hMemory valid), hMemory=client.
+        let make_vid_heap_free = |cl: u32| {
+            let mut top = [0u8; 0xb8];
+            wr(&mut top, 0x00, cl); // hRoot
+            wr(&mut top, 0x04, cl); // hObjectParent
+            wr(&mut top, 0x08, 3); // NVOS32_FUNCTION_FREE
+            wr(&mut top, 0x2c, cl); // data.Free.hMemory == client
+            wr(&mut top, 0x30, 1); // NVOS32_FREE_FLAGS_MEMORY_HANDLE_PROVIDED
+            top
+        };
+        let make_vid_heap_hw_free = |cl: u32| {
+            let mut top = [0u8; 0xb8];
+            wr(&mut top, 0x00, cl); // hRoot
+            wr(&mut top, 0x04, cl); // hObjectParent
+            wr(&mut top, 0x08, 20); // NVOS32_FUNCTION_HW_FREE
+            wr(&mut top, 0x28, cl); // data.HwFree.hMemory == client
+            top
+        };
+
+        // 1. Owned GSP-RM root: 0x4a FREE naming `client` must issue firmware FREE BEFORE
+        //    returning `None` for native teardown.
+        let free_reply = [0u8; FREE_PAYLOAD_BYTES];
+        let mut top = make_vid_heap_free(client);
+        let (res, sent) = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::FREE, &free_reply)],
+            |gsp| {
+                let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    pre(
+                        &mut node,
+                        &mut eng,
+                        owner,
+                        true,
+                        0x4a,
+                        &mut top,
+                        &mut [],
+                        &mut [],
+                    )
+                });
+                (res, gsp.test_cmdq_payload(0, 16))
+            },
+        );
+        assert_eq!(
+            res, None,
+            "confirmed firmware root free proceeds to native teardown"
+        );
+        assert_eq!(
+            [rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)],
+            [client, 0, client],
+            "firmware FREE RPC for client root must precede native teardown"
+        );
+        assert!(
+            find_owned_root_any(client, owner).is_none(),
+            "confirmed firmware root mirror must be dropped before native teardown"
+        );
+        assert_eq!(
+            node.server.client_owner(client),
+            Some(owner),
+            "native client stays alive until native teardown runs after pre()"
+        );
+
+        // 2. Owned GSP-RM root whose firmware FREE fails: 0x4a FREE naming `client` must abort
+        //    with the firmware status at `+0x14`, latch teardown-only, and prevent native teardown.
+        let mut fail_alloc = Alloc {
+            root: 0,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        assert_eq!(
+            node.server
+                .alloc(&caller, &mut fail_alloc, false, &mut [], &mut noop),
+            nv_rs_core::rmapi::status::OK
+        );
+        let fail_client = fail_alloc.new;
+        assert!(add(Mirror {
+            gpu,
+            owner,
+            client: fail_client,
+            object: fail_client,
+            class: CLASS_ROOT,
+            ..EMPTY
+        }));
+        let mut fail_reply = [0u8; FREE_PAYLOAD_BYTES];
+        wr(&mut fail_reply, 0x0c, ST_INVALID_STATE);
+        let mut fail_top = make_vid_heap_free(fail_client);
+        let fail_res = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::FREE, &fail_reply)],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    pre(
+                        &mut node,
+                        &mut eng,
+                        owner,
+                        true,
+                        0x4a,
+                        &mut fail_top,
+                        &mut [],
+                        &mut [],
+                    )
+                })
+            },
+        );
+        assert_eq!(
+            fail_res,
+            Some(0),
+            "failed firmware root free must abort before native teardown"
+        );
+        assert_eq!(rd(&fail_top, 0x14), ST_INVALID_STATE);
+        assert!(node.server.is_client_teardown_only(fail_client));
+        assert_eq!(node.server.client_owner(fail_client), Some(owner));
+
+        // 3. Owned DMA-quarantined client: 0x4a HW_FREE naming `q_client` must short-circuit with
+        //    `ST_INVALID_STATE`, latch teardown-only, and prevent native teardown.
+        //    Acquire `test_quarantine_lock()` here (after `with_test_control_gpu`, which
+        //    internally acquires the same non-reentrant test mutex).
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        struct QuarantineCleanup;
+        impl Drop for QuarantineCleanup {
+            fn drop(&mut self) {
+                crate::gsp_bringup::reset_native_quarantine_for_test();
+            }
+        }
+        let _quarantine_cleanup = QuarantineCleanup;
+        crate::gsp_bringup::reset_native_quarantine_for_test();
+        let gpu_id = 0x204u32;
+        node.gpus.add(test_gsp_gpu(0, 2, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut os = TrackOs {
+            freed: Vec::new(),
+            next_tok: 200,
+        };
+        let mut writes = UserWrites::default();
+        let mut q_top_alloc = [0u8; 0x30];
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &Call {
+                    caller,
+                    escape: 0x2b,
+                    control_node: true,
+                },
+                &mut q_top_alloc,
+                &mut [],
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(rd(&q_top_alloc, 40), 0);
+        let q_client = rd(&q_top_alloc, 8);
+        let mut dev_top = [0u8; 0x30];
+        wr(&mut dev_top, 0, q_client);
+        wr(&mut dev_top, 4, q_client);
+        wr(&mut dev_top, 12, 0x0080);
+        wr(&mut dev_top, 16, 0x1000);
+        let mut dev_p = [0u8; 56];
+        wr(&mut dev_p, 4, q_client);
+        dev_p[48] = 2;
+        wr(&mut dev_top, 24, dev_p.len() as u32);
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &Call {
+                    caller,
+                    escape: 0x2b,
+                    control_node: true,
+                },
+                &mut dev_top,
+                &mut dev_p,
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(rd(&dev_top, 40), 0);
+        crate::gsp_bringup::mark_native_quarantine_for_test(gpu_id);
+        assert_eq!(node.server.client_owner(q_client), Some(owner));
+        assert!(crate::rmapi_node::is_client_dma_quarantined(
+            &node, q_client
+        ));
+
+        let mut q_top = make_vid_heap_hw_free(q_client);
+        assert_eq!(
+            pre(
+                &mut node,
+                &mut eng,
+                owner,
+                true,
+                0x4a,
+                &mut q_top,
+                &mut [],
+                &mut [],
+            ),
+            Some(0),
+            "quarantined client 0x4a HW_FREE must abort before native teardown"
+        );
+        assert_eq!(rd(&q_top, 0x14), ST_INVALID_STATE);
+        assert!(is_client_teardown_only(&node, q_client));
+        assert_eq!(node.server.client_owner(q_client), Some(owner));
     }
 }
