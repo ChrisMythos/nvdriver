@@ -386,12 +386,12 @@ pub trait Backend {
     ) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
     }
-    /// Pre-allocates 4 KiB small tables for existing large/huge page-table entries covering
-    /// `[base, base + length)` before an external mapping replacement clears the old translations,
-    /// so installing non-promotable 4 KiB replacement PTEs cannot fail on small-table OOM after
+    /// Pre-allocates unpublished page-table reservations for existing/missing directories and leaf
+    /// tables covering `[base, base + length)` before an external mapping replacement clears the
+    /// old translations, so installing replacement PTEs cannot fail on page-table OOM after
     /// removing the old mapping. Passes the replacement `(memory, offset)` corresponding to `base`
     /// so full 2 MiB replacements that can install a 2 MiB PTE directly keep the existing 2 MiB
-    /// leaf intact without splitting or allocating a 4 KiB table.
+    /// leaf intact without splitting or reserving a leaf table.
     fn prepare_external_replace_tables(
         &mut self,
         _gpu_va_space: u64,
@@ -401,6 +401,26 @@ pub trait Backend {
         _offset: u64,
     ) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
+    }
+    /// Releases any unpublished page-table reservations still held by `gpu_va_space` after
+    /// [`Self::prepare_external_replace_tables`] (called on preflight abort and once
+    /// `map_external_allocation` completes).
+    fn release_external_replace_reservations(
+        &mut self,
+        _gpu_va_space: u64,
+    ) -> Result<(), Unavailable> {
+        Ok(())
+    }
+    /// Attaches an external memory pin (`map.pin`) to `gpu_va_space` during VA-space teardown when
+    /// per-mapping unmap aborted (`UnmapOutcome::PreUnmapFailed`), so the pin stays held while the
+    /// page tree may still be walked and is released via `unpin_external` only once
+    /// [`Self::destroy_gpu_va_space`] confirms the tree is retired and destroyed.
+    fn defer_external_pin_on_va_space_destroy(
+        &mut self,
+        _gpu_va_space: u64,
+        _pin: u32,
+    ) -> Result<(), Unavailable> {
+        Ok(())
     }
     /// `uvm_ext_gpu_map_destroy` and the deferred `FreeDupedHandle`.
     /// Returns [`status::NO_MEMORY`], with nothing of `[base, base + length)` unmapped, when a
@@ -1682,11 +1702,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         // A kept tree may still be walked: its mappings keep their memory.
         // The tree is destroyed below (or kept whole), which retires every remaining PTE, so
         // neither a pre-unmap split failure nor an unconfirmed invalidate stops teardown.
+        // When `!keep` and per-mapping unmap aborted (`PreUnmapFailed`), hand the remaining pins
+        // to the GPU VA space so they stay held until tree destruction confirms retirement.
         if matches!(
             self.unmap_maps_within(backend, gpu, (!keep).then_some(token), !keep, 0, u64::MAX)?,
             UnmapOutcome::PreUnmapFailed(_)
         ) {
             let (first, last) = self.maps_within(gpu, 0, u64::MAX);
+            if !keep {
+                for map in &self.maps[first..last] {
+                    backend.defer_external_pin_on_va_space_destroy(token, map.pin)?;
+                }
+            }
             self.remove_maps(first, last);
         }
         for range in self.ranges[..self.range_count].iter_mut().flatten() {
@@ -1820,35 +1847,52 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if !covered {
             return Ok(status::INVALID_ADDRESS);
         }
-        // Phase 1 (multi-GPU only; single-GPU prepares inside `unmap_external_in_range` without an
-        // extra `map_lower` lookup): preflight boundary splits and page-table directory/leaf
-        // reservations across ALL target GPUs before mutating any GPU's mappings, so a split or
-        // directory/table NO_MEMORY on a later GPU leaves every earlier GPU's existing mapping
-        // intact.
+        // Phase 1 (multi-GPU replacement only; skipped on initial mappings where no target GPU
+        // has an existing overlap on `[base, end]`): preflight boundary splits and unpublished
+        // page-table reservations across ALL target GPUs before mutating any GPU's mappings, so a
+        // split or reservation NO_MEMORY on a later GPU leaves every earlier GPU's existing
+        // mapping intact and releases any unused reservations cleanly.
+        let mut prepared_gpus = 0u32;
         if count > 1 {
-            let mut prepared_gpus = 0u32;
+            let mut any_overlap = false;
             for index in 0..count as usize {
-                let Ok((gpu, token, _)) = self.validate_external_map_entry(
-                    environment,
-                    backend,
-                    block,
-                    index,
-                    base,
-                    length,
-                    offset,
-                    &memory,
-                )?
-                else {
+                let attributes =
+                    MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
+                if let Some((gpu, _)) = self.gpu_with_va_space(&attributes.gpu_uuid)
+                    && self.has_map_overlap(gpu.id, base, end)
+                {
+                    any_overlap = true;
                     break;
-                };
-                if (prepared_gpus >> gpu.id) & 1 == 0 {
-                    let st = self.prepare_external_replace_for_gpu(
-                        backend, gpu.id, token, base, end, &memory, offset,
-                    )?;
-                    if st != status::OK {
-                        return Ok(st);
+                }
+            }
+            if any_overlap {
+                for index in 0..count as usize {
+                    let Ok((gpu, token, _)) = self.validate_external_map_entry(
+                        environment,
+                        backend,
+                        block,
+                        index,
+                        base,
+                        length,
+                        offset,
+                        &memory,
+                    )?
+                    else {
+                        break;
+                    };
+                    if (prepared_gpus >> gpu.id) & 1 == 0 {
+                        let st = self.prepare_external_replace_for_gpu(
+                            backend, gpu.id, token, base, end, &memory, offset,
+                        )?;
+                        if st != status::OK {
+                            self.release_external_replace_reservations(
+                                backend,
+                                prepared_gpus | (1 << gpu.id),
+                            )?;
+                            return Ok(st);
+                        }
+                        prepared_gpus |= 1 << gpu.id;
                     }
-                    prepared_gpus |= 1 << gpu.id;
                 }
             }
         }
@@ -1871,11 +1915,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     break;
                 }
             };
-            // For multi-GPU calls, Phase 1 already prepared boundary splits and replacement small
-            // tables for every target GPU. A repeated entry for the same GPU overwrites the exact
-            // same `(base, length, offset, memory)` window and reuses the tables just installed by
-            // its first entry, so it never needs another replacement-table preflight mid-request.
-            let already_prepared = count > 1;
+            // For multi-GPU replacements, Phase 1 already prepared boundary splits and
+            // unpublished page-table reservations for every target GPU. A repeated entry for the
+            // same GPU overwrites the exact same `(base, length, offset, memory)` window and
+            // reuses the tables just installed by its first entry.
+            let already_prepared = (prepared_gpus >> gpu.id) & 1 != 0;
             // uvm_unmap_external_in_range: unmap or split any existing mappings of this GPU
             // overlapping [base, end] (matches `uvm_ext_gpu_map_split` in `uvm_map_external.c`).
             let split_status = self.unmap_external_in_range(
@@ -1885,7 +1929,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 base,
                 end,
                 (!already_prepared).then_some((&memory, offset)),
-                already_prepared,
+                Some(&mut prepared_gpus),
             )?;
             if split_status != status::OK {
                 result = split_status;
@@ -1935,6 +1979,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 },
             );
             mapped |= 1 << gpu.id;
+        }
+        if prepared_gpus != 0 {
+            self.release_external_replace_reservations(backend, prepared_gpus)?;
         }
         if result != status::OK {
             // Tear down only the mappings this call created.
@@ -2108,6 +2155,26 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(status::OK)
     }
 
+    fn has_map_overlap(&self, gpu_id: u8, base: u64, end: u64) -> bool {
+        let first = self.map_lower(gpu_id, base);
+        first < self.map_count && self.maps[first].gpu == gpu_id && self.maps[first].start <= end
+    }
+
+    fn release_external_replace_reservations(
+        &self,
+        backend: &mut impl Backend,
+        gpus: u32,
+    ) -> Result<(), Unavailable> {
+        for gpu in 0..MAX_GPUS as u8 {
+            if (gpus >> gpu) & 1 != 0
+                && let Some(token) = self.gpu_va_space(gpu)
+            {
+                backend.release_external_replace_reservations(token)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Prepares boundary page-table splits for any existing external mappings of `gpu_id`
     /// overlapping `[base, end]` and reserves page-table directories and required leaf tables
     /// across `[base, end]` (including unmapped holes and GPUs with no overlapping record) without
@@ -2170,8 +2237,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         base: u64,
         end: u64,
         replace: Option<(&RmUserObject, u64)>,
-        already_prepared: bool,
+        prepared_gpus: Option<&mut u32>,
     ) -> Result<NvStatus, Unavailable> {
+        let already_prepared = prepared_gpus
+            .as_deref()
+            .is_some_and(|mask| (*mask >> gpu_id) & 1 != 0);
         let first = self.map_lower(gpu_id, base);
         let mut last = first;
         while last < self.map_count && self.maps[last].gpu == gpu_id && self.maps[last].start <= end
@@ -2191,6 +2261,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             if let Some((memory, offset)) = replace
                 && !already_prepared
             {
+                if let Some(mask) = prepared_gpus {
+                    *mask |= 1 << gpu_id;
+                }
                 let st = backend.prepare_external_replace_tables(
                     token,
                     base,
@@ -2237,6 +2310,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(st);
         }
         if !already_prepared {
+            if replace.is_some()
+                && let Some(mask) = prepared_gpus
+            {
+                *mask |= 1 << gpu_id;
+            }
             let st = self
                 .prepare_unmap_external_in_range(backend, token, first, last, base, end, replace)?;
             if st != status::OK {
@@ -2325,7 +2403,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let Some((gpu, token)) = self.gpu_with_va_space(&uuid(block, 0x10)) else {
             return Ok(status::INVALID_DEVICE);
         };
-        self.unmap_external_in_range(backend, gpu.id, token, base, end, None, false)
+        self.unmap_external_in_range(backend, gpu.id, token, base, end, None, None)
     }
 
     /// `uvm_api_validate_va_range`.

@@ -173,6 +173,11 @@ struct UnmappedPages {
     pages: [u64; 8],
 }
 
+/// Sentinel `PtPage::level` tag inside `SysmemPageTree::reserved_pages` distinguishing an
+/// unpublished 64 KiB big-page leaf reservation from a 4 KiB small-page leaf reservation (`4`) so
+/// optional 64 KiB promotion cannot consume a fallback 4 KiB leaf reservation.
+const RESERVED_BIG_LEAF_LEVEL: u8 = 5;
+
 /// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
 /// version 3 (`v3`) a PDE4 page is the root.
 struct SysmemPageTree {
@@ -190,6 +195,14 @@ struct SysmemPageTree {
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
     /// directory's child index ([`PtPage::children`]) never goes stale.
     pages: KernelVec<PtPage>,
+    /// Unpublished page tables reserved during replacement preflight
+    /// ([`Self::prepare_replace_small_tables`]), consumed by [`Self::alloc_page`] /
+    /// [`Self::alloc_big_page`] and freed by [`Self::release_reserved_pages`] on abort or after
+    /// installation completes.
+    reserved_pages: KernelVec<PtPage>,
+    /// External memory pins retained across a `PreUnmapFailed` VA-space teardown until
+    /// [`Self::destroy`] confirms the tree is retired and invalidated.
+    deferred_external_pins: KernelVec<u32>,
     semaphore_pools: KernelVec<Option<SemaphoreMapping>>,
     /// The windows held by a valid 2 MiB PTE that have unmapped pages ([`Pde0Entry::set_unmapped`]).
     unmapped: KernelVec<UnmappedPages>,
@@ -207,6 +220,7 @@ struct SysmemPageTree {
 }
 
 impl SysmemPageTree {
+    #[cfg(test)]
     const fn new() -> Self {
         Self {
             active: false,
@@ -221,6 +235,8 @@ impl SysmemPageTree {
             dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
+            reserved_pages: KernelVec::new(),
+            deferred_external_pins: KernelVec::new(),
             semaphore_pools: KernelVec::new(),
             unmapped: KernelVec::new(),
             unmapped_lost: false,
@@ -231,15 +247,34 @@ impl SysmemPageTree {
         }
     }
 
-    /// A zeroed table at `level`, and for a directory its zeroed child array, allocated
-    /// before the table enters `pages`; on any failure both go again.
-    fn alloc_page(&mut self, level: u8) -> Option<usize> {
+    /// Initializes an uninitialized `SysmemPageTree` slot in place without creating a stack
+    /// temporary or lowering to `memset`.
+    ///
+    /// # Safety
+    /// `dst` must be valid, properly aligned, and writable for `SysmemPageTree`.
+    #[inline(never)]
+    unsafe fn init_empty(dst: *mut Self) {
+        let bytes = dst.cast::<u8>();
+        for i in 0..mem::size_of::<Self>() {
+            // SAFETY: byte-wise volatile zeroing clears scalar fields and padding without `memset`.
+            unsafe { ptr::write_volatile(bytes.add(i), 0) };
+        }
+        // SAFETY: explicit writes initialize non-scalar fields regardless of representation.
+        unsafe {
+            ptr::addr_of_mut!((*dst).hold).write(TreeHold::Normal);
+            ptr::addr_of_mut!((*dst).pages).write(KernelVec::new());
+            ptr::addr_of_mut!((*dst).reserved_pages).write(KernelVec::new());
+            ptr::addr_of_mut!((*dst).deferred_external_pins).write(KernelVec::new());
+            ptr::addr_of_mut!((*dst).semaphore_pools).write(KernelVec::new());
+            ptr::addr_of_mut!((*dst).unmapped).write(KernelVec::new());
+        }
+    }
+
+    /// Allocates one fresh zeroed table at `level` (and for directories its zeroed child array
+    /// and PDE0 pending-split bitmap) without inserting it into `pages`.
+    fn alloc_pt_page(&self, level: u8) -> Option<PtPage> {
         #[cfg(test)]
         if tests::pt_alloc_oom() {
-            return None;
-        }
-        // the index of every table fits its parent's u32 child slot
-        if self.pages.len() >= u32::MAX as usize {
             return None;
         }
         let slots = self.child_slots(level);
@@ -273,7 +308,7 @@ impl SysmemPageTree {
             free_children(children);
             return None;
         }
-        let Some(idx) = self.pages.push(PtPage {
+        Some(PtPage {
             phys,
             cpu,
             children,
@@ -282,13 +317,141 @@ impl SysmemPageTree {
             level,
             coherent,
             video: false,
-        }) else {
-            unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys, coherent) };
-            free_children(pending_split.cast());
-            free_children(children);
+        })
+    }
+
+    fn take_reserved_page(&mut self, reserved_level: u8, actual_level: u8) -> Option<PtPage> {
+        let pos = self
+            .reserved_pages
+            .iter()
+            .rposition(|p| p.level == reserved_level)?;
+        let last = self.reserved_pages.len() - 1;
+        if pos != last {
+            let picked = self.reserved_pages.as_slice()[pos];
+            let tail = self.reserved_pages.as_slice()[last];
+            let slice = self.reserved_pages.as_mut_slice();
+            slice[pos] = tail;
+            slice[last] = picked;
+        }
+        let mut page = self.reserved_pages.pop()?;
+        page.level = actual_level;
+        Some(page)
+    }
+
+    fn push_page(&mut self, page: PtPage) -> Option<usize> {
+        let Some(idx) = self.pages.push(page) else {
+            Self::release_page(self.dev, &page);
             return None;
         };
         Some(idx)
+    }
+
+    /// A zeroed table at `level` (consuming an unpublished reservation first when available), and
+    /// for a directory its zeroed child array, allocated before the table enters `pages`; on any
+    /// failure both go again.
+    fn alloc_page(&mut self, level: u8) -> Option<usize> {
+        // the index of every table fits its parent's u32 child slot
+        if self.pages.len() >= u32::MAX as usize {
+            return None;
+        }
+        if let Some(page) = self.take_reserved_page(level, level) {
+            return self.push_page(page);
+        }
+        if level == 4
+            && let Some(page) = self.take_reserved_page(RESERVED_BIG_LEAF_LEVEL, 4)
+        {
+            return self.push_page(page);
+        }
+        let page = self.alloc_pt_page(level)?;
+        self.push_page(page)
+    }
+
+    /// Allocates a 64 KiB big-page leaf table (`level == 4`), consuming only a dedicated
+    /// `RESERVED_BIG_LEAF_LEVEL` reservation so optional 64 KiB promotion cannot steal a reserved
+    /// 4 KiB fallback table.
+    fn alloc_big_page(&mut self) -> Option<usize> {
+        if self.pages.len() >= u32::MAX as usize {
+            return None;
+        }
+        if let Some(page) = self.take_reserved_page(RESERVED_BIG_LEAF_LEVEL, 4) {
+            return self.push_page(page);
+        }
+        let page = self.alloc_pt_page(4)?;
+        self.push_page(page)
+    }
+
+    fn truncate_reserved_pages(&mut self, keep_len: usize) {
+        let dev = self.dev;
+        while self.reserved_pages.len() > keep_len {
+            if let Some(page) = self.reserved_pages.pop() {
+                Self::release_page(dev, &page);
+            }
+        }
+    }
+
+    fn release_reserved_pages(&mut self) {
+        self.truncate_reserved_pages(0);
+        self.reserved_pages.clear_and_free();
+    }
+
+    fn reserve_pages_for_levels(&mut self, need: &[usize; 6]) -> bool {
+        let mut have = [0usize; 6];
+        for page in self.reserved_pages.iter() {
+            let lvl = usize::from(page.level);
+            if lvl < have.len() {
+                have[lvl] += 1;
+            }
+        }
+        let mut total_extra = 0usize;
+        for lvl in 0..need.len() {
+            let extra = need[lvl].saturating_sub(have[lvl]);
+            let Some(sum) = total_extra.checked_add(extra) else {
+                return false;
+            };
+            total_extra = sum;
+        }
+        let Some(total_reserved) = self.reserved_pages.len().checked_add(total_extra) else {
+            return false;
+        };
+        if self
+            .pages
+            .len()
+            .checked_add(total_reserved)
+            .is_none_or(|total| total > u32::MAX as usize)
+        {
+            return false;
+        }
+        if !self.pages.reserve(total_reserved) {
+            return false;
+        }
+        if total_extra == 0 {
+            return true;
+        }
+        if !self.reserved_pages.reserve(total_extra) {
+            return false;
+        }
+        let prev_len = self.reserved_pages.len();
+        for (lvl, &want) in need.iter().enumerate() {
+            let extra = want.saturating_sub(have[lvl]);
+            let alloc_level = if lvl == usize::from(RESERVED_BIG_LEAF_LEVEL) {
+                4
+            } else {
+                lvl as u8
+            };
+            for _ in 0..extra {
+                let Some(mut page) = self.alloc_pt_page(alloc_level) else {
+                    self.truncate_reserved_pages(prev_len);
+                    return false;
+                };
+                page.level = lvl as u8;
+                if self.reserved_pages.push(page).is_none() {
+                    Self::release_page(self.dev, &page);
+                    self.truncate_reserved_pages(prev_len);
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn init(&mut self, token: u64, gpu_id: u32, rm_space_id: u64) -> bool {
@@ -384,6 +547,11 @@ impl SysmemPageTree {
     }
 
     fn destroy(&mut self, pools: &mut SemaphorePoolTable) {
+        self.release_reserved_pages();
+        for &pin in self.deferred_external_pins.iter() {
+            unsafe { rmapi_node::uvm_unpin_memory(pin) };
+        }
+        self.deferred_external_pins.clear_and_free();
         let dev = self.dev;
         for page in self.pages.iter() {
             Self::release_page(dev, page);
@@ -610,22 +778,20 @@ impl SysmemPageTree {
         mmu_v2::dir_child(slice, slot, self.pages.len())
     }
 
-    /// Lazily allocates a 64 KiB big-page table (`32` entries) under PDE0 `slot` of `p0`,
-    /// optionally writing an initial 64 KiB PTE at `big_idx` bottom-up (`580.178.04
-    /// uvm_mmu.c:708`, `620.73.04 uvm_mmu.c:727-730`), and then publishes the dual-PDE big half at
-    /// `slot * 16` using the child table's actual aperture (`VIDEO_MEMORY` vs
-    /// `SYSTEM_COHERENT_MEMORY`). Returns `None` without memory or if the slot holds a valid 2 MiB
-    /// PTE.
-    fn attach_big_table_opt(
+    /// Lazily allocates a 64 KiB big-page table (`32` entries) under PDE0 `slot` of `p0`, writes
+    /// its initial 64 KiB PTE at `big_idx` bottom-up (`580.178.04 uvm_mmu.c:708`, `620.73.04
+    /// uvm_mmu.c:727-730`), and then publishes the dual-PDE big half at `slot * 16` using the
+    /// child table's actual aperture (`VIDEO_MEMORY` vs `SYSTEM_COHERENT_MEMORY`). Returns `None`
+    /// without memory or if the slot holds a valid 2 MiB PTE.
+    fn alloc_big_child_with_pte(
         &mut self,
         p0: usize,
         slot: u16,
-        init: Option<(u32, u64)>,
+        big_idx: u32,
+        pte_64k: u64,
     ) -> Option<usize> {
         if let Some(i) = self.find_big_child(p0, slot) {
-            if let Some((big_idx, pte_64k)) = init {
-                self.write64(i, big_idx * 8, pte_64k);
-            }
+            self.write64(i, big_idx * 8, pte_64k);
             return Some(i);
         }
         if self.pde0_low(p0, slot) & mmu_v2::PTE_VALID_TRUE != 0 {
@@ -649,38 +815,18 @@ impl SysmemPageTree {
             }
             self.pages.as_mut_slice()[p0].big_children = arr;
         }
-        let table = self.alloc_page(4)?;
+        let table = self.alloc_big_page()?;
         let arr = self.pages.as_slice()[p0].big_children;
         let slice = unsafe { slice::from_raw_parts_mut(arr, slots) };
         if !mmu_v2::set_dir_child(slice, slot, table) {
             return None;
         }
-        if let Some((big_idx, pte_64k)) = init {
-            // Populate the initial 64 KiB PTE before publishing PDE0.low (bottom-up order).
-            self.write64(table, big_idx * 8, pte_64k);
-        }
+        // Populate the initial 64 KiB PTE before publishing PDE0.low (bottom-up order).
+        self.write64(table, big_idx * 8, pte_64k);
         let child = self.pages.as_slice()[table];
         let pde = self.pde_big(child.phys, child.is_video());
         self.write64(p0, u32::from(slot) * 16, pde);
         Some(table)
-    }
-
-    /// Attaches an empty 64 KiB big-page table under PDE0 `slot` of `p0` (for preflight
-    /// reservation before clearing existing translations).
-    fn attach_big_table(&mut self, p0: usize, slot: u16) -> Option<usize> {
-        self.attach_big_table_opt(p0, slot, None)
-    }
-
-    /// Lazily allocates a 64 KiB big-page table (`32` entries) under PDE0 `slot` of `p0`, writes
-    /// its initial 64 KiB PTE at `big_idx` bottom-up, and publishes the dual-PDE big half.
-    fn alloc_big_child_with_pte(
-        &mut self,
-        p0: usize,
-        slot: u16,
-        big_idx: u32,
-        pte_64k: u64,
-    ) -> Option<usize> {
-        self.attach_big_table_opt(p0, slot, Some((big_idx, pte_64k)))
     }
 
     /// The low half of PDE0 `slot` of directory `p0` (a 2 MiB PTE when bit 0 is set).
@@ -1305,29 +1451,30 @@ impl SysmemPageTree {
         self.prepare_unmap_boundaries_opt(base, length, true, tlb)
     }
 
-    /// Reserves every page-table directory (`PDE3..PDE0`) and leaf page table that `map_external`
-    /// may allocate across `[base, base + length)` before any existing translation is cleared,
-    /// without altering any existing translations — while keeping preflight allocation-free where
-    /// installation reuses an existing table or writes a 2 MiB leaf:
-    /// - every 2 MiB window intersecting `[base, base + length)` reserves its `PDE3..PDE0` chain
-    ///   via [`Self::pde0_alloc`] (including on unmapped target GPUs and holes in spanning
-    ///   replacements);
-    /// - a slot that already has a 4 KiB `small_pt` needs no further allocation (sysmem 64 KiB
-    ///   promotion falls back to `small_pt` on OOM);
+    /// Reserves unpublished page-table directories (`PDE3..PDE0`) and leaf page tables that
+    /// `map_external` may allocate across `[base, base + length)` before any existing translation
+    /// is cleared, without publishing empty directories/leaf tables into the live GPU tree:
+    /// - every missing directory level (`PDE3..PDE0`) intersecting `[base, base + length)` is
+    ///   reserved in [`Self::reserved_pages`] (deduplicated per distinct parent index) and
+    ///   `self.pages` capacity is pre-reserved so installation cannot fail on page-table OOM;
+    /// - a slot that already has a 4 KiB `small_pt` needs no further leaf reservation (sysmem
+    ///   64 KiB promotion falls back to `small_pt` on OOM);
     /// - a `big_pt`-only slot whose covered sub-range `[win_start, win_start + win_len)` is
     ///   64 KiB aligned and satisfies `can_replace_as_64k(win_start, win_len)` reuses `big_pt`
-    ///   without allocating a 4 KiB table; otherwise a 4 KiB table is attached;
-    /// - a valid 2 MiB leaf whose full 2 MiB window is covered by `[base, base + length)` and
-    ///   satisfies `can_replace_as_2m(va)` stays untouched (unmap clears the old leaf and
-    ///   `map_external` installs the new 2 MiB leaf directly); otherwise it is split via
-    ///   [`Self::split_2m_checked`] (the caller holds `nv_rs_rmapi_lock`);
-    /// - an empty PDE0 slot leaves its leaf unallocated when the full 2 MiB window satisfies
-    ///   `can_replace_as_2m(va)` (2 MiB leaf install), pre-attaches `big_pt` when 64 KiB aligned
-    ///   and `can_replace_as_64k(win_start, win_len)` returns `true`, or pre-attaches `small_pt`
-    ///   otherwise.
+    ///   without reserving a 4 KiB leaf; otherwise an unpublished 4 KiB leaf is reserved;
+    /// - a valid 2 MiB leaf partially overlapped by `[base, base + length)` is split via
+    ///   [`Self::split_2m_checked`] (the caller holds `nv_rs_rmapi_lock`); a full-window 2 MiB
+    ///   leaf stays intact so unmap clears it directly and `map_external` keeps the 2 MiB leaf
+    ///   path open even if a DMA peek missed (reserving an unpublished leaf fallback only when
+    ///   `can_replace_as_2m(va)` is `false`);
+    /// - an empty or absent PDE0 slot reserves no leaf when `full_window && can_replace_as_2m(va)`,
+    ///   reserves a dedicated `RESERVED_BIG_LEAF_LEVEL` page when `aligned_64k &&
+    ///   can_replace_as_64k(win_start, win_len)`, or reserves an unpublished 4 KiB fallback leaf
+    ///   otherwise (leaving the PDE0 slot unattached so a 2 MiB leaf can still be written if DMA
+    ///   turns out 2 MiB contiguous at install time).
     ///
-    /// Returns `(res, changed)` so callers invalidate TLBs iff any new directory or leaf-table
-    /// PDE was published.
+    /// On OOM, rolls back every unpublished reservation added by this call so aborted multi-GPU
+    /// preflight leaves zero leaked tables. Returns `(res, changed)`.
     fn prepare_replace_small_tables(
         &mut self,
         base: u64,
@@ -1338,21 +1485,43 @@ impl SysmemPageTree {
         if !self.active || length == 0 {
             return (Ok(()), false);
         }
-        let mut changed = false;
+        let mut need = [0usize; 6];
+        let mut last_l0: Option<u16> = None;
+        let mut last_l1: Option<(u16, u16)> = None;
+        let mut last_l2: Option<(u16, u16, u16)> = None;
+        let mut last_l3: Option<(u16, u16, u16, u16)> = None;
         let end = base.saturating_add(length - 1);
         let mut va = base & !(PAGE_2M - 1);
         loop {
-            let before_pages = self.pages.len();
-            let Some((p0, i0)) = self.pde0_alloc(va) else {
-                if self.pages.len() != before_pages {
-                    changed = true;
-                }
-                return (Err(SplitPrepErr::NoMemory), changed);
+            let i4 = if self.v3 {
+                mmu_v3::va_indices_4k(va).0
+            } else {
+                0
             };
-            if self.pages.len() != before_pages {
-                changed = true;
+            let (i3, i2, i1, i0, _) = self.indices(va);
+            let p3 = self.pde3(va);
+            if p3.is_none() && last_l0 != Some(i4) {
+                need[0] += 1;
+                last_l0 = Some(i4);
             }
-            if self.find_child(p0, i0).is_none() {
+            let p2 = p3.and_then(|p| self.find_child(p, i3));
+            if p2.is_none() && last_l1 != Some((i4, i3)) {
+                need[1] += 1;
+                last_l1 = Some((i4, i3));
+            }
+            let p1 = p2.and_then(|p| self.find_child(p, i2));
+            if p1.is_none() && last_l2 != Some((i4, i3, i2)) {
+                need[2] += 1;
+                last_l2 = Some((i4, i3, i2));
+            }
+            let p0 = p1.and_then(|p| self.find_child(p, i1));
+            if p0.is_none() && last_l3 != Some((i4, i3, i2, i1)) {
+                need[3] += 1;
+                last_l3 = Some((i4, i3, i2, i1));
+            }
+
+            let has_small = p0.is_some_and(|p0| self.find_child(p0, i0).is_some());
+            if !has_small {
                 let win_start = va.max(base);
                 let win_end = va.saturating_add(PAGE_2M - 1).min(end);
                 let win_len = win_end - win_start + 1;
@@ -1362,32 +1531,24 @@ impl SysmemPageTree {
                         .is_some_and(|w_end| w_end <= end);
                 let aligned_64k =
                     (win_start & (PAGE_64K - 1)) == 0 && (win_len & (PAGE_64K - 1)) == 0;
-                if self.find_big_child(p0, i0).is_some() {
+                let has_big = p0.is_some_and(|p0| self.find_big_child(p0, i0).is_some());
+                let valid_2m = p0.is_some_and(|p0| {
+                    !has_big && (self.pde0_low(p0, i0) & mmu_v2::PTE_VALID_TRUE) != 0
+                });
+                if has_big {
                     if !aligned_64k || !can_replace_as_64k(win_start, win_len) {
-                        if self.attach_small_table(p0, i0).is_none() {
-                            return (Err(SplitPrepErr::NoMemory), changed);
-                        }
-                        changed = true;
+                        need[4] += 1;
                     }
-                } else if (self.pde0_low(p0, i0) & mmu_v2::PTE_VALID_TRUE) != 0 {
-                    if !full_window || !can_replace_as_2m(va) {
-                        if let Err(err) = self.split_2m_checked(p0, i0, SplitTlb::Locked) {
-                            return (Err(err), changed);
-                        }
+                } else if valid_2m && !full_window {
+                    if let Err(err) = self.split_2m_checked(p0.unwrap(), i0, SplitTlb::Locked) {
+                        return (Err(err), false);
                     }
                 } else if full_window && can_replace_as_2m(va) {
-                    // Empty PDE0 slot replaced by a full 2 MiB leaf: keep leaf unallocated so
-                    // installation writes the 2 MiB PTE directly into `(p0, i0)`.
+                    // Full 2 MiB leaf replacement writes directly into PDE0: no leaf table needed.
                 } else if aligned_64k && can_replace_as_64k(win_start, win_len) {
-                    if self.attach_big_table(p0, i0).is_none() {
-                        return (Err(SplitPrepErr::NoMemory), changed);
-                    }
-                    changed = true;
+                    need[usize::from(RESERVED_BIG_LEAF_LEVEL)] += 1;
                 } else {
-                    if self.attach_small_table(p0, i0).is_none() {
-                        return (Err(SplitPrepErr::NoMemory), changed);
-                    }
-                    changed = true;
+                    need[4] += 1;
                 }
             }
             let Some(next) = va.checked_add(PAGE_2M) else {
@@ -1398,7 +1559,10 @@ impl SysmemPageTree {
             }
             va = next;
         }
-        (Ok(()), changed)
+        if !self.reserve_pages_for_levels(&need) {
+            return (Err(SplitPrepErr::NoMemory), false);
+        }
+        (Ok(()), false)
     }
 
     /// Unmaps `[base, base + length)` under `nv_rs_rmapi_lock` ([`Self::unmap_range_in`]).
@@ -1967,6 +2131,7 @@ fn map_external_sysmem_runs_into(
         }
         small_pt = tree.find_child(p0, i0);
         let mut k = 0usize;
+        let mut batch_start: Option<usize> = None;
         while k < n {
             let cur_ip = (page_in_pt as usize) + k;
             let chunk_va = va + (k as u64) * PAGE_4K;
@@ -1977,12 +2142,24 @@ fn map_external_sysmem_runs_into(
             if can_64k {
                 let big_idx = (cur_ip >> 4) as u32;
                 let pte_64k = mmu_v2::sysmem_pte_from_template(tpl, dma_buf[k], tree_v3);
-                if let Some(bp) = big_pt {
+                let promoted = if let Some(bp) = big_pt {
                     tree.write64(bp, big_idx * 8, pte_64k);
-                    k += 16;
-                    continue;
+                    true
                 } else if let Some(bp) = tree.alloc_big_child_with_pte(p0, i0, big_idx, pte_64k) {
                     big_pt = Some(bp);
+                    true
+                } else {
+                    false
+                };
+                if promoted {
+                    flush_small_batch(
+                        tree,
+                        small_pt,
+                        page_in_pt as usize,
+                        dma_buf,
+                        &mut batch_start,
+                        k,
+                    );
                     k += 16;
                     continue;
                 }
@@ -1997,25 +2174,59 @@ fn map_external_sysmem_runs_into(
                     sp
                 }
             };
-            if big_pt.is_some()
-                && !tree.split_64k_if_valid(p0, i0, chunk_va, sp, false, SplitTlb::Locked)
-            {
-                return Err(ExternalHostMapFailure {
-                    status: nv_rs_core::rmapi::status::TIMEOUT,
-                    stage: c"host-pte",
-                    mapped_bytes: cur + (k as u64) * PAGE_4K,
-                });
+            if let Some(bp) = big_pt {
+                let big_idx = (cur_ip >> 4) as u32;
+                if (tree.read64(bp, big_idx * 8) & mmu_v2::PTE_VALID_TRUE) != 0 {
+                    flush_small_batch(
+                        tree,
+                        small_pt,
+                        page_in_pt as usize,
+                        dma_buf,
+                        &mut batch_start,
+                        k,
+                    );
+                    if !tree.split_64k_if_valid(p0, i0, chunk_va, sp, false, SplitTlb::Locked) {
+                        return Err(ExternalHostMapFailure {
+                            status: nv_rs_core::rmapi::status::TIMEOUT,
+                            stage: c"host-pte",
+                            mapped_bytes: cur + (k as u64) * PAGE_4K,
+                        });
+                    }
+                }
             }
             let count = (16 - (cur_ip & 0xf)).min(n - k);
             for j in 0..count {
                 dma_buf[k + j] = mmu_v2::sysmem_pte_from_template(tpl, dma_buf[k + j], tree_v3);
             }
-            tree.write64_batch(sp, (cur_ip as u32) * 8, &dma_buf[k..k + count]);
+            if batch_start.is_none() {
+                batch_start = Some(k);
+            }
             k += count;
         }
+        flush_small_batch(
+            tree,
+            small_pt,
+            page_in_pt as usize,
+            dma_buf,
+            &mut batch_start,
+            n,
+        );
         cur += (n as u64) * PAGE_4K;
     }
     Ok(())
+}
+
+fn flush_small_batch(
+    tree: &mut SysmemPageTree,
+    small_pt: Option<usize>,
+    page_in_pt: usize,
+    dma_buf: &[u64; 512],
+    batch_start: &mut Option<usize>,
+    end: usize,
+) {
+    if let (Some(start), Some(sp)) = (batch_start.take(), small_pt) {
+        tree.write64_batch(sp, ((page_in_pt + start) as u32) * 8, &dma_buf[start..end]);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2152,7 +2363,7 @@ fn alloc_tree(
     let pos = if let Some(pos) = trees.iter().position(|t| !t.active) {
         pos
     } else {
-        trees.push(SysmemPageTree::new()).ok_or(status::NO_MEMORY)?
+        unsafe { trees.push_with(|dst| SysmemPageTree::init_empty(dst)) }.ok_or(status::NO_MEMORY)?
     };
     trees.as_mut_slice()[pos]
         .init(token, gpu_id, rm_space_id)
@@ -2478,6 +2689,9 @@ impl KernelUvmBackend {
         prep: Result<(), SplitPrepErr>,
         changed: bool,
     ) -> NvStatus {
+        if matches!(prep, Err(SplitPrepErr::TlbTimeout)) {
+            tree.tlb_rollback_pending = true;
+        }
         let mut flush_err = None;
         let need_flush = changed
             || (prep.is_ok() && (tree.tlb_rollback_pending || tree.has_any_pending_split()));
@@ -3072,6 +3286,29 @@ impl Backend for KernelUvmBackend {
             return Ok(self.finish_prepare_step(tree, prep, changed));
         }
         Ok(status::OK)
+    }
+
+    fn release_external_replace_reservations(
+        &mut self,
+        gpu_va_space: u64,
+    ) -> Result<(), Unavailable> {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
+            tree.release_reserved_pages();
+        }
+        Ok(())
+    }
+
+    fn defer_external_pin_on_va_space_destroy(
+        &mut self,
+        gpu_va_space: u64,
+        pin: u32,
+    ) -> Result<(), Unavailable> {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
+            // If tracking allocation itself OOMs, retain the pin safely rather than unpinning
+            // backing memory before the page tree is confirmed retired.
+            let _ = tree.deferred_external_pins.push(pin);
+        }
+        Ok(())
     }
 
     fn unmap_external(
@@ -6475,8 +6712,9 @@ mod tests {
             assert_eq!(tree.read64(bp, 0), expected_64k);
         }
 
-        // Once preflight succeeds, the old 64 KiB PTE is still valid AND the 4 KiB table is ready,
-        // so unmapping and installing a non-contiguous 4 KiB replacement needs zero allocations.
+        // Once preflight succeeds, the old 64 KiB PTE is still valid AND an unpublished 4 KiB
+        // leaf table is reserved (not yet linked into PDE0), so unmapping and installing a
+        // non-contiguous 4 KiB replacement needs zero allocations.
         assert_eq!(
             backend.prepare_external_replace_tables(TOKEN, base, PAGE_64K, &dummy_mem, 0),
             Ok(status::OK)
@@ -6484,10 +6722,11 @@ mod tests {
         {
             let tree = find_tree_mut(TOKEN).unwrap();
             let (p0, i0) = tree.pde0_of(base).unwrap();
-            assert!(tree.find_child(p0, i0).is_some());
+            assert!(tree.find_child(p0, i0).is_none());
+            assert_eq!(tree.reserved_pages.len(), 1);
             let bp = tree.find_big_child(p0, i0).unwrap();
             assert_eq!(tree.read64(bp, 0), expected_64k);
-            // Repeat preflight does no work once directories and the small table are present.
+            // Repeat preflight does no work once directories and the small-table reservation exist.
             {
                 let _oom = PtAllocOomGuard::enable();
                 assert_eq!(
@@ -6767,18 +7006,14 @@ mod tests {
         page_trees.push(tree);
 
         let mut backend = KernelUvmBackend::default();
-        let dummy_mem = RmUserObject {
-            control_fd: -1,
-            client: 0,
-            object: 0,
-        };
 
-        // 1. Prepare-replace attaches a 4 KiB small table (changed=true); if its TLB flush times
-        //    out, finish_prepare_step reports TIMEOUT and marks tlb_rollback_pending.
+        // 1. Prepare-unmap split attaches a 4 KiB small table and attempts the 64 KiB split; if
+        //    its TLB flush times out, finish_prepare_step reports TIMEOUT and marks
+        //    tlb_rollback_pending while keeping the 64 KiB PTE intact.
         {
             let _tlb = TlbInvalidateGuard::fails();
             assert_eq!(
-                backend.prepare_external_replace_tables(TOKEN, base, PAGE_64K, &dummy_mem, 0),
+                backend.prepare_unmap_external_split(TOKEN, base, PAGE_4K),
                 Ok(nv_rs_core::rmapi::status::TIMEOUT)
             );
         }
@@ -7061,14 +7296,14 @@ mod tests {
             object: 0,
         };
 
-        // 1. Preparation flush timeout after attaching a small table beside a 64 KiB table leaves
-        //    `tlb_rollback_pending = true`. Retrying preparation while the flush still fails must
-        //    NOT report OK (even though `changed` is now false) — it must keep returning TIMEOUT
-        //    until a checked invalidate succeeds.
+        // 1. A 64 KiB partial split invalidate timeout leaves `tlb_rollback_pending = true`.
+        //    Retrying preparation while the flush still fails must NOT report OK (even when
+        //    `changed` is false) — it must keep returning TIMEOUT until a checked invalidate
+        //    succeeds.
         {
             let _tlb = TlbInvalidateGuard::fails();
             assert_eq!(
-                backend.prepare_external_replace_tables(TOKEN, base_64k, PAGE_64K, &dummy_mem, 0),
+                backend.prepare_unmap_external_split(TOKEN, base_64k, PAGE_4K),
                 Ok(nv_rs_core::rmapi::status::TIMEOUT)
             );
             assert!(find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
@@ -7086,12 +7321,18 @@ mod tests {
                 Ok(status::OK)
             );
             assert!(!find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
+            assert_eq!(
+                backend.release_external_replace_reservations(TOKEN),
+                Ok(())
+            );
         }
 
         // 2. A 2 MiB split that completes its first invalidate and times out on its second
-        //    invalidate publishes the 4 KiB child table and marks `pending_split_slot`. Retrying
-        //    preparation sees the child already attached (`changed == false`), so finish_prepare_step
-        //    must still retry the checked invalidate and keep failing until it succeeds.
+        //    invalidate publishes the 4 KiB child table, marks `pending_split_slot`, AND
+        //    immediately latches `tlb_rollback_pending = true` so `ensure_ready()` gates GPU use.
+        //    Retrying preparation sees the child already attached (`changed == false`), so
+        //    finish_prepare_step must still retry the checked invalidate and keep failing until
+        //    it succeeds.
         {
             let _tlb = TlbInvalidateGuard::completes();
             let calls = std::cell::Cell::new(0u32);
@@ -7112,6 +7353,8 @@ mod tests {
             let (p0, i0) = tree.pde0_of(base_2m).unwrap();
             assert!(tree.find_child(p0, i0).is_some());
             assert!(tree.has_any_pending_split());
+            assert!(tree.tlb_rollback_pending);
+            assert!(tree.ensure_ready().is_err());
         }
         {
             let _tlb = TlbInvalidateGuard::fails();
@@ -7495,7 +7738,16 @@ mod tests {
             );
             let tree = find_tree_mut(TOKEN).unwrap();
             let (p0, i0) = tree.pde0_of(base).unwrap();
-            assert!(tree.find_child(p0, i0).is_some());
+            // Fallback small leaf is reserved unpublished so big_pt stays the only live leaf table
+            // if the actual DMA map turns out 64 KiB contiguous, and release frees it cleanly.
+            assert!(tree.find_child(p0, i0).is_none());
+            assert_eq!(tree.reserved_pages.len(), 1);
+            assert_eq!(tree.pages.len(), pages_before);
+            assert_eq!(
+                backend.release_external_replace_reservations(TOKEN),
+                Ok(())
+            );
+            assert!(find_tree_mut(TOKEN).unwrap().reserved_pages.is_empty());
         }
     }
 
@@ -7678,8 +7930,9 @@ mod tests {
         }
 
         // 2. Replacing windows 0..4 with an unaligned 4 KiB offset shifts every 2 MiB window off
-        //    alignment (and straddles segment boundaries), so preflight must split every intact
-        //    2 MiB leaf into a 4 KiB child table (failing under OOM, succeeding otherwise).
+        //    alignment (and straddles segment boundaries), so preflight must reserve unpublished
+        //    4 KiB leaf tables for all 4 windows (failing under OOM, succeeding otherwise) while
+        //    leaving existing 2 MiB leaves intact until unmap + map_external runs under OOM.
         let unaligned_len = 4 * PAGE_2M;
         {
             let _oom = PtAllocOomGuard::enable();
@@ -7706,7 +7959,38 @@ mod tests {
         );
         {
             let tree = find_tree_mut(TOKEN).unwrap();
-            for win in [0u64, 1, 2] {
+            assert_eq!(tree.pages.len(), pages_before);
+            // Windows 0, 1, 2 are 2 MiB leaves (3 unpublished 4 KiB leaf reservations); window 3
+            // already has a 4 KiB table so it needs no new reservation.
+            assert_eq!(tree.reserved_pages.len(), 3);
+            for win in [0u64, 1, 2, 4] {
+                let (p0, i0) = tree.pde0_of(base + win * PAGE_2M).unwrap();
+                assert!(tree.find_child(p0, i0).is_none());
+            }
+        }
+        let attrs = MappingAttributes {
+            gpu_uuid: [0; 16],
+            mapping_type: 1,
+            caching_type: 1,
+            format_type: 0,
+            element_bits: 0,
+            compression_type: 0,
+        };
+        {
+            let _oom = PtAllocOomGuard::enable();
+            assert_eq!(
+                backend.unmap_external(TOKEN, base, unaligned_len),
+                Ok(status::OK)
+            );
+            assert_eq!(
+                backend.map_external(TOKEN, &vram_obj, base, unaligned_len, PAGE_4K, &attrs),
+                Ok(status::OK)
+            );
+        }
+        {
+            let tree = find_tree_mut(TOKEN).unwrap();
+            assert!(tree.reserved_pages.is_empty());
+            for win in [0u64, 1, 2, 3] {
                 let (p0, i0) = tree.pde0_of(base + win * PAGE_2M).unwrap();
                 assert!(tree.find_child(p0, i0).is_some());
             }
@@ -7884,9 +8168,9 @@ mod tests {
         let mut backend = KernelUvmBackend::default();
 
         // 1. Unmapped GPU B with 2 MiB aligned VRAM: under OOM, preflight MUST fail with
-        //    NO_MEMORY before GPU A is touched; once preflight succeeds, GPU B has PDE3..PDE0
-        //    reserved with NO leaf small/big table, so map_external installs a 2 MiB leaf with
-        //    zero further allocations under OOM.
+        //    NO_MEMORY before GPU A is touched; once preflight succeeds, GPU B holds unpublished
+        //    PDE3..PDE0 directory reservations (live tree still untouched, NO leaf table), so
+        //    map_external installs a 2 MiB leaf with zero further allocations under OOM.
         {
             let _oom = PtAllocOomGuard::enable();
             assert_eq!(
@@ -7898,18 +8182,18 @@ mod tests {
             backend.prepare_external_replace_tables(TOKEN_B, span_base, PAGE_2M, &vram_2m, 0),
             Ok(status::OK)
         );
-        let b_pages_after_prep = {
+        let b_expected_pages = {
             let tree_b = find_tree_mut(TOKEN_B).unwrap();
-            let (p0, i0) = tree_b.pde0_of(span_base).unwrap();
-            assert!(tree_b.find_child(p0, i0).is_none());
-            assert!(tree_b.find_big_child(p0, i0).is_none());
-            // Repeat preflight on the reserved 2 MiB slot is allocation-free and reports changed=false.
+            assert!(tree_b.pde0_of(span_base).is_none());
+            assert_eq!(tree_b.pages.len(), 1);
+            assert_eq!(tree_b.reserved_pages.len(), 3); // PDE2, PDE1, PDE0
+            // Repeat preflight with matching reservations is allocation-free and reports changed=false.
             let _oom = PtAllocOomGuard::enable();
             assert_eq!(
                 tree_b.prepare_replace_small_tables(span_base, PAGE_2M, |_| true, |_, _| false),
                 (Ok(()), false)
             );
-            tree_b.pages.len()
+            tree_b.pages.len() + tree_b.reserved_pages.len()
         };
         {
             let _oom = PtAllocOomGuard::enable();
@@ -7921,7 +8205,8 @@ mod tests {
         {
             let tree_b = find_tree_mut(TOKEN_B).unwrap();
             let (p0, i0) = tree_b.pde0_of(span_base).unwrap();
-            assert_eq!(tree_b.pages.len(), b_pages_after_prep);
+            assert_eq!(tree_b.pages.len(), b_expected_pages);
+            assert!(tree_b.reserved_pages.is_empty());
             assert!(tree_b.find_child(p0, i0).is_none());
             assert!(tree_b.find_big_child(p0, i0).is_none());
             assert_eq!(
@@ -7937,8 +8222,8 @@ mod tests {
         }
 
         // 2. Unmapped slot on GPU B with 64 KiB-aligned contiguous sysmem: preflight reserves
-        //    directories + big_pt (no small_pt), and installation under OOM writes the 64 KiB PTE
-        //    with zero allocations.
+        //    unpublished directories + dedicated big leaf (no small_pt), and installation under
+        //    OOM writes the 64 KiB PTE with zero fresh allocations.
         let va_64k = 0x6000_0000u64;
         {
             let _peek = PeekDmaGuard::install(move |_gpu, _tok, _start, out| {
@@ -7964,11 +8249,10 @@ mod tests {
                 backend.prepare_external_replace_tables(TOKEN_B, va_64k, PAGE_64K, &sysmem_64k, 0),
                 Ok(status::OK)
             );
-            let pages_after_64k_prep = {
+            let pages_after_64k_install = {
                 let tree_b = find_tree_mut(TOKEN_B).unwrap();
-                let (p0, i0) = tree_b.pde0_of(va_64k).unwrap();
-                assert!(tree_b.find_child(p0, i0).is_none());
-                assert!(tree_b.find_big_child(p0, i0).is_some());
+                assert!(tree_b.pde0_of(va_64k).is_none());
+                assert!(!tree_b.reserved_pages.is_empty());
                 let _oom = PtAllocOomGuard::enable();
                 assert_eq!(
                     tree_b.prepare_replace_small_tables(
@@ -7979,7 +8263,7 @@ mod tests {
                     ),
                     (Ok(()), false)
                 );
-                tree_b.pages.len()
+                tree_b.pages.len() + tree_b.reserved_pages.len()
             };
             let _oom = PtAllocOomGuard::enable();
             let mut dma_buf = [0u64; 512];
@@ -8002,7 +8286,8 @@ mod tests {
             )
             .unwrap();
             let (p0, i0) = tree_b.pde0_of(va_64k).unwrap();
-            assert_eq!(tree_b.pages.len(), pages_after_64k_prep);
+            assert_eq!(tree_b.pages.len(), pages_after_64k_install);
+            assert!(tree_b.reserved_pages.is_empty());
             assert!(tree_b.find_child(p0, i0).is_none());
             let bp = tree_b.find_big_child(p0, i0).unwrap();
             assert_eq!(tree_b.read64(bp, 0), expected_sysmem_pte(phys_64k, false));
@@ -8011,8 +8296,10 @@ mod tests {
         // 3. Single-GPU spanning replacement on GPU A across [0x3fe0_0000, 0x4020_0000): window 0
         //    holds an existing 2 MiB leaf and window 1 (0x4000_0000) is a hole in an unallocated
         //    PDE0 directory. Under OOM preflight fails before clearing window 0; once preflight
-        //    succeeds, both windows have their directories + 4 KiB tables reserved so unmap +
-        //    map_external across the whole 4 MiB span succeeds under OOM with zero allocations.
+        //    succeeds, unpublished directories + 4 KiB tables are reserved so unmap + map_external
+        //    across the whole 4 MiB span succeeds under OOM with zero fresh allocations.
+        //    First verify that aborting preflight via `release_external_replace_reservations`
+        //    releases every unpublished reservation and leaves the live tree completely untouched!
         {
             let _oom = PtAllocOomGuard::enable();
             assert_eq!(
@@ -8029,18 +8316,34 @@ mod tests {
             let (p0, i0) = tree_a.pde0_of(span_base).unwrap();
             assert_eq!(tree_a.pde0_low(p0, i0), old_pte_a);
             assert!(tree_a.pde0_of(hole_va).is_none());
+            assert!(tree_a.reserved_pages.is_empty());
         }
+        let a_pages_before = find_tree_mut(TOKEN_A).unwrap().pages.len();
         assert_eq!(
             backend.prepare_external_replace_tables(TOKEN_A, span_base, 2 * PAGE_2M, &vram_span, 0),
             Ok(status::OK)
         );
         {
             let tree_a = find_tree_mut(TOKEN_A).unwrap();
-            let (p0_a, i0_a) = tree_a.pde0_of(span_base).unwrap();
-            let (p0_h, i0_h) = tree_a.pde0_of(hole_va).unwrap();
-            assert!(tree_a.find_child(p0_a, i0_a).is_some());
-            assert!(tree_a.find_child(p0_h, i0_h).is_some());
+            assert_eq!(tree_a.pages.len(), a_pages_before);
+            assert!(tree_a.pde0_of(hole_va).is_none());
+            assert!(!tree_a.reserved_pages.is_empty());
         }
+        assert_eq!(
+            backend.release_external_replace_reservations(TOKEN_A),
+            Ok(())
+        );
+        {
+            let tree_a = find_tree_mut(TOKEN_A).unwrap();
+            assert_eq!(tree_a.pages.len(), a_pages_before);
+            assert!(tree_a.reserved_pages.is_empty());
+            assert!(tree_a.pde0_of(hole_va).is_none());
+        }
+        // Now re-prepare and complete unmap + map_external under OOM.
+        assert_eq!(
+            backend.prepare_external_replace_tables(TOKEN_A, span_base, 2 * PAGE_2M, &vram_span, 0),
+            Ok(status::OK)
+        );
         {
             let _oom = PtAllocOomGuard::enable();
             assert_eq!(
@@ -8054,6 +8357,7 @@ mod tests {
         }
         {
             let tree_a = find_tree_mut(TOKEN_A).unwrap();
+            assert!(tree_a.reserved_pages.is_empty());
             let (p0_h, i0_h) = tree_a.pde0_of(hole_va).unwrap();
             let sp_h = tree_a.find_child(p0_h, i0_h).unwrap();
             assert_eq!(
@@ -8066,6 +8370,98 @@ mod tests {
                     mmu_v2::PTE_KIND_PITCH,
                 )
             );
+        }
+
+        // 4. DMA peek miss (`OBJECT_NOT_FOUND`) on an empty 2 MiB slot reserves unpublished
+        //    fallback pages without pre-attaching `small_pt`, so when the actual DMA fetch returns
+        //    2 MiB-contiguous sysmem, `map_external_sysmem_runs_into` STILL installs a 2 MiB leaf
+        //    under OOM and `release_external_replace_reservations` frees the unused leaf reserve.
+        let va_2m_peek_miss = 0x8000_0000u64;
+        let phys_2m_sys = 0x9_0000_0000u64;
+        {
+            let _peek = PeekDmaGuard::install(|_gpu, _tok, _start, _out| {
+                nv_rs_core::rmapi::status::OBJECT_NOT_FOUND.0
+            });
+            assert_eq!(
+                backend.prepare_external_replace_tables(
+                    TOKEN_B,
+                    va_2m_peek_miss,
+                    PAGE_2M,
+                    &sysmem_64k,
+                    0
+                ),
+                Ok(status::OK)
+            );
+        }
+        {
+            let _oom = PtAllocOomGuard::enable();
+            let mut dma_buf = [0u64; 512];
+            let tree_b = find_tree_mut(TOKEN_B).unwrap();
+            map_external_sysmem_runs_into(
+                tree_b,
+                &mut dma_buf,
+                va_2m_peek_miss,
+                PAGE_2M,
+                0,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v2::PTE_KIND_GENERIC_16BX2,
+                |_page, out| {
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        *slot = phys_2m_sys + (i as u64) * PAGE_4K;
+                    }
+                    0
+                },
+            )
+            .unwrap();
+            let (p0, i0) = tree_b.pde0_of(va_2m_peek_miss).unwrap();
+            assert!(tree_b.find_child(p0, i0).is_none());
+            assert!(tree_b.find_big_child(p0, i0).is_none());
+            assert_eq!(
+                tree_b.pde0_low(p0, i0),
+                expected_sysmem_pte(phys_2m_sys, false)
+            );
+            // The unused fallback 4 KiB leaf reservation is still in `reserved_pages` until released.
+            assert_eq!(tree_b.reserved_pages.len(), 1);
+        }
+        assert_eq!(
+            backend.release_external_replace_reservations(TOKEN_B),
+            Ok(())
+        );
+        assert!(find_tree_mut(TOKEN_B).unwrap().reserved_pages.is_empty());
+
+        // 5. Full 2 MiB non-contiguous 4 KiB fallback run coalesces across 64 KiB chunk boundaries
+        //    and populates all 512 4 KiB PTEs accurately.
+        let va_4k_batch = 0x8020_0000u64;
+        {
+            let mut dma_buf = [0u64; 512];
+            let tree_b = find_tree_mut(TOKEN_B).unwrap();
+            map_external_sysmem_runs_into(
+                tree_b,
+                &mut dma_buf,
+                va_4k_batch,
+                PAGE_2M,
+                0,
+                Protection::ReadWriteAtomic,
+                false,
+                mmu_v2::PTE_KIND_GENERIC_16BX2,
+                |_page, out| {
+                    for (i, slot) in out.iter_mut().enumerate() {
+                        *slot = 0xa_0000_0000u64 + (i as u64) * 2 * PAGE_4K;
+                    }
+                    0
+                },
+            )
+            .unwrap();
+            let (p0, i0) = tree_b.pde0_of(va_4k_batch).unwrap();
+            assert!(tree_b.find_big_child(p0, i0).is_none());
+            let sp = tree_b.find_child(p0, i0).unwrap();
+            for i in 0..512usize {
+                assert_eq!(
+                    tree_b.read64(sp, (i as u32) * 8),
+                    expected_sysmem_pte(0xa_0000_0000u64 + (i as u64) * 2 * PAGE_4K, false)
+                );
+            }
         }
     }
 }

@@ -63,6 +63,11 @@ struct Mock {
     managed_unmap_post_clear_fail: Option<(&'static str, NvStatus)>,
     /// Every `prepare_external_replace_tables` call observed (even when succeeding).
     prepare_replace_calls: Vec<String>,
+    /// Every `release_external_replace_reservations` call observed.
+    release_replace_calls: Vec<String>,
+    /// When true, `destroy_gpu_va_space` keeps the tree alive (modelling deferred root retirement
+    /// or pending TLB invalidation) until [`Self::complete_deferred_destroy`] runs.
+    defer_destroy: bool,
     /// The page tree of each GPU VA space, as the kernel backend keeps them (`uvm_node.rs`):
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
@@ -77,6 +82,8 @@ struct MockTree {
     hold: TreeHold,
     /// `[start, end)` of each mapping.
     mapped: Vec<(u64, u64)>,
+    /// External memory pins deferred until confirmed tree destruction.
+    deferred_pins: Vec<u32>,
 }
 
 impl MockTree {
@@ -118,6 +125,14 @@ impl Mock {
     }
     fn taken(&mut self) -> Vec<String> {
         core::mem::take(&mut self.log)
+    }
+    fn complete_deferred_destroy(&mut self, token: u64) {
+        if let Some(pos) = self.trees.iter().position(|tree| tree.token == token) {
+            let tree = self.trees.remove(pos);
+            for pin in tree.deferred_pins {
+                self.unpin_external(pin).unwrap();
+            }
+        }
     }
 }
 
@@ -174,6 +189,7 @@ impl Backend for Mock {
                     token,
                     hold: TreeHold::Normal,
                     mapped: Vec::new(),
+                    deferred_pins: Vec::new(),
                 });
                 Ok(CreatedGpuVaSpace::New(token))
             }
@@ -189,7 +205,9 @@ impl Backend for Mock {
     }
     fn destroy_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
         self.log.push(format!("destroy_gpu_va_space {token:x}"));
-        self.trees.retain(|tree| tree.token != token);
+        if !self.defer_destroy {
+            self.complete_deferred_destroy(token);
+        }
         Ok(())
     }
     fn hold_gpu_va_space(&mut self, token: u64) -> Result<(), Unavailable> {
@@ -288,6 +306,21 @@ impl Backend for Mock {
             }
             _ => Ok(status::OK),
         }
+    }
+    fn release_external_replace_reservations(&mut self, token: u64) -> Result<(), Unavailable> {
+        let key = format!("release_external_replace_reservations {token:x}");
+        self.release_replace_calls.push(key);
+        Ok(())
+    }
+    fn defer_external_pin_on_va_space_destroy(
+        &mut self,
+        token: u64,
+        pin: u32,
+    ) -> Result<(), Unavailable> {
+        if let Some(tree) = self.tree(token) {
+            tree.deferred_pins.push(pin);
+        }
+        Ok(())
     }
     fn unmap_external(
         &mut self,
@@ -7281,7 +7314,13 @@ fn multi_gpu_external_replace_prepares_all_gpus_before_unmapping_any() {
         0
     );
     let both = [attributes(&UUID_A, [0; 5]), attributes(&UUID_B, [0; 5])];
+    mock.prepare_replace_calls.clear();
     assert_eq!(map(&mut file, &mut mock, base, page_2m, &both, 2), 0);
+    assert!(
+        mock.prepare_replace_calls.is_empty(),
+        "initial multi-GPU map with no prior overlap must skip replacement preflight: {:?}",
+        mock.prepare_replace_calls
+    );
     assert_eq!(
         checked_maps(&file),
         [
@@ -7294,7 +7333,9 @@ fn multi_gpu_external_replace_prepares_all_gpus_before_unmapping_any() {
     mock.taken();
 
     // 1. Whole-range replacement: GPU 1 (0x102) fails prepare_external_replace_tables with
-    //    NO_MEMORY -> ZERO unmap_external / map_external calls on GPU 0 or GPU 1!
+    //    NO_MEMORY -> ZERO unmap_external / map_external calls on GPU 0 or GPU 1, and GPU 0's
+    //    unpublished reservations are released immediately.
+    mock.release_replace_calls.clear();
     mock.fail = Some((
         "prepare_external_replace_tables 102 200000000 200000",
         status::NO_MEMORY,
@@ -7302,6 +7343,13 @@ fn multi_gpu_external_replace_prepares_all_gpus_before_unmapping_any() {
     assert_eq!(
         map(&mut file, &mut mock, base, page_2m, &both, 2),
         status::NO_MEMORY.0
+    );
+    assert!(
+        mock.release_replace_calls
+            .iter()
+            .any(|m| m == "release_external_replace_reservations 101"),
+        "expected aborted preflight to release GPU 0 reservations: {:?}",
+        mock.release_replace_calls
     );
     assert_eq!(
         checked_maps(&file),
@@ -7650,7 +7698,9 @@ fn remove_gpu_va_space_continues_teardown_on_pre_unmap_split_failure() {
     mock.taken();
 
     // Even when per-mapping unmap hits PreUnmapFailed(NO_MEMORY) during file teardown,
-    // remove_gpu_va_space must drop the records, destroy the GPU VA space, and release the GPU.
+    // remove_gpu_va_space must drop the records, destroy the GPU VA space, release the GPU,
+    // and unpin the deferred external memory once confirmed tree destruction completes.
+    assert_eq!(mock.pins.len(), 1);
     mock.pre_unmap_fail = Some(status::NO_MEMORY);
     assert!(file.release(&mut mock).is_ok());
     let log = mock.taken();
@@ -7661,6 +7711,42 @@ fn remove_gpu_va_space_continues_teardown_on_pre_unmap_split_failure() {
     assert!(
         log.iter().any(|m| m == "release_gpu 0"),
         "teardown must still release retained GPU: {log:?}"
+    );
+    assert!(
+        mock.pins.is_empty(),
+        "confirmed tree destruction must release deferred external pins: {:?}",
+        mock.pins
+    );
+
+    // Deferred retirement: while destroy_gpu_va_space keeps the page tree pending (e.g.
+    // PendingRootRetirement / PendingInvalidation), the deferred external pin MUST stay live
+    // until retirement and invalidation complete, then drop to zero.
+    let (mut file2, mut mock2) = ready();
+    assert_eq!(
+        range(
+            &mut file2,
+            &mut mock2,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            len,
+        ),
+        0
+    );
+    assert_eq!(map(&mut file2, &mut mock2, base, len, &attrs, 1), 0);
+    assert_eq!(mock2.pins.len(), 1);
+    mock2.pre_unmap_fail = Some(status::NO_MEMORY);
+    mock2.defer_destroy = true;
+    assert!(file2.release(&mut mock2).is_ok());
+    assert_eq!(
+        mock2.pins.len(),
+        1,
+        "pin must stay held while GPU VA space retirement is deferred"
+    );
+    mock2.complete_deferred_destroy(0x101);
+    assert!(
+        mock2.pins.is_empty(),
+        "deferred pins must be released once GPU VA space destruction completes: {:?}",
+        mock2.pins
     );
 }
 
