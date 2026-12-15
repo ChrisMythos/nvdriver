@@ -407,6 +407,7 @@ struct nv_rs_drm_crtc {
 	spinlock_t retiring_lock;
 	u64 hw_vblank_seq;
 	struct drm_framebuffer *pending_quiesce_fb;
+	struct drm_framebuffer *pending_quiesce_fb_submitted;
 	struct drm_framebuffer *pending_quiesce_cursor_fb;
 	struct list_head retiring_fbs;
 	struct work_struct retire_work;
@@ -3538,6 +3539,7 @@ static struct drm_framebuffer *nv_rs_plane_old_fb(struct drm_plane *plane,
 
 static void nv_rs_crtc_retain_quiesce_fbs(struct nv_rs_drm_crtc *nv_crtc,
 					  struct drm_framebuffer *primary_fb,
+					  struct drm_framebuffer *submitted_primary_fb,
 					  struct drm_framebuffer *cursor_fb)
 {
 	if (!nv_crtc->pending_quiesce_lock_init)
@@ -3546,6 +3548,16 @@ static void nv_rs_crtc_retain_quiesce_fbs(struct nv_rs_drm_crtc *nv_crtc,
 	if (!nv_crtc->pending_quiesce_fb && primary_fb) {
 		drm_framebuffer_get(primary_fb);
 		nv_crtc->pending_quiesce_fb = primary_fb;
+	}
+	if (submitted_primary_fb &&
+	    submitted_primary_fb != nv_crtc->pending_quiesce_fb) {
+		if (!nv_crtc->pending_quiesce_fb) {
+			drm_framebuffer_get(submitted_primary_fb);
+			nv_crtc->pending_quiesce_fb = submitted_primary_fb;
+		} else if (!nv_crtc->pending_quiesce_fb_submitted) {
+			drm_framebuffer_get(submitted_primary_fb);
+			nv_crtc->pending_quiesce_fb_submitted = submitted_primary_fb;
+		}
 	}
 	if (!nv_crtc->pending_quiesce_cursor_fb && cursor_fb) {
 		drm_framebuffer_get(cursor_fb);
@@ -3556,7 +3568,7 @@ static void nv_rs_crtc_retain_quiesce_fbs(struct nv_rs_drm_crtc *nv_crtc,
 
 static void nv_rs_crtc_release_quiesce_fbs(struct nv_rs_drm_crtc *nv_crtc)
 {
-	struct drm_framebuffer *primary_fb, *cursor_fb;
+	struct drm_framebuffer *primary_fb, *submitted_fb, *cursor_fb;
 	unsigned long flags;
 
 	if (!nv_crtc->pending_quiesce_lock_init)
@@ -3564,6 +3576,8 @@ static void nv_rs_crtc_release_quiesce_fbs(struct nv_rs_drm_crtc *nv_crtc)
 	mutex_lock(&nv_crtc->pending_quiesce_lock);
 	primary_fb = nv_crtc->pending_quiesce_fb;
 	nv_crtc->pending_quiesce_fb = NULL;
+	submitted_fb = nv_crtc->pending_quiesce_fb_submitted;
+	nv_crtc->pending_quiesce_fb_submitted = NULL;
 	cursor_fb = nv_crtc->pending_quiesce_cursor_fb;
 	nv_crtc->pending_quiesce_cursor_fb = NULL;
 	mutex_unlock(&nv_crtc->pending_quiesce_lock);
@@ -3600,6 +3614,8 @@ static void nv_rs_crtc_release_quiesce_fbs(struct nv_rs_drm_crtc *nv_crtc)
 	}
 	if (primary_fb)
 		drm_framebuffer_put(primary_fb);
+	if (submitted_fb)
+		drm_framebuffer_put(submitted_fb);
 	if (cursor_fb)
 		drm_framebuffer_put(cursor_fb);
 }
@@ -3672,20 +3688,29 @@ static void nv_rs_crtc_schedule_retire_quiesce_fbs(struct nv_rs_drm_crtc *nv_crt
 						   u64 submit_hw_vblank_seq)
 {
 	struct drm_framebuffer *dup_primary_fb = NULL;
+	struct drm_framebuffer *dup_submitted_fb = NULL;
 	struct drm_framebuffer *dup_cursor_fb = NULL;
 	bool put_primary_vblank = false;
+	bool put_submitted_vblank = false;
 	bool put_cursor_vblank = false;
 
 	if (!nv_crtc->pending_quiesce_lock_init)
 		return;
 	mutex_lock(&nv_crtc->pending_quiesce_lock);
-	if (retire_primary)
+	if (retire_primary) {
 		nv_rs_crtc_enqueue_retiring_fb_locked(nv_crtc,
 						      &nv_crtc->pending_quiesce_fb,
 						      0U,
 						      submit_hw_vblank_seq,
 						      &dup_primary_fb,
 						      &put_primary_vblank);
+		nv_rs_crtc_enqueue_retiring_fb_locked(nv_crtc,
+						      &nv_crtc->pending_quiesce_fb_submitted,
+						      0U,
+						      submit_hw_vblank_seq,
+						      &dup_submitted_fb,
+						      &put_submitted_vblank);
+	}
 	if (retire_cursor)
 		nv_rs_crtc_enqueue_retiring_fb_locked(nv_crtc,
 						      &nv_crtc->pending_quiesce_cursor_fb,
@@ -3697,10 +3722,14 @@ static void nv_rs_crtc_schedule_retire_quiesce_fbs(struct nv_rs_drm_crtc *nv_crt
 
 	if (put_primary_vblank)
 		drm_crtc_vblank_put(&nv_crtc->base);
+	if (put_submitted_vblank)
+		drm_crtc_vblank_put(&nv_crtc->base);
 	if (put_cursor_vblank)
 		drm_crtc_vblank_put(&nv_crtc->base);
 	if (dup_primary_fb)
 		drm_framebuffer_put(dup_primary_fb);
+	if (dup_submitted_fb)
+		drm_framebuffer_put(dup_submitted_fb);
 	if (dup_cursor_fb)
 		drm_framebuffer_put(dup_cursor_fb);
 }
@@ -3897,6 +3926,7 @@ static void nv_rs_drm_drain_pending_quiesce_fbs(struct nv_rs_drm_device *nv_dev)
 		mutex_lock(&nv_crtc->pending_quiesce_lock);
 		spin_lock_irqsave(&nv_crtc->retiring_lock, flags);
 		has_pending = nv_crtc->pending_quiesce_fb != NULL ||
+			      nv_crtc->pending_quiesce_fb_submitted != NULL ||
 			      nv_crtc->pending_quiesce_cursor_fb != NULL ||
 			      !list_empty(&nv_crtc->retiring_fbs);
 		spin_unlock_irqrestore(&nv_crtc->retiring_lock, flags);
@@ -3921,6 +3951,8 @@ static void nv_rs_drm_drain_pending_quiesce_fbs(struct nv_rs_drm_device *nv_dev)
 				mutex_lock(&nv_crtc->pending_quiesce_lock);
 				nv_rs_drm_transfer_fb_backing_to_kms(
 					nv_dev, nv_crtc->pending_quiesce_fb);
+				nv_rs_drm_transfer_fb_backing_to_kms(
+					nv_dev, nv_crtc->pending_quiesce_fb_submitted);
 				nv_rs_drm_transfer_fb_backing_to_kms(
 					nv_dev, nv_crtc->pending_quiesce_cursor_fb);
 				list_for_each_entry(rslot, &nv_crtc->retiring_fbs, link)
@@ -3960,7 +3992,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 			nv_rs_crtc_release_quiesce_fbs(nv_crtc);
 		} else {
 			nv_rs_crtc_disarm_retiring_vblanks(nv_crtc);
-			nv_rs_crtc_retain_quiesce_fbs(nv_crtc, old_primary_fb, old_cursor_fb);
+			nv_rs_crtc_retain_quiesce_fbs(nv_crtc, old_primary_fb, NULL, old_cursor_fb);
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, rc);
 		}
@@ -4080,11 +4112,22 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				/* Force subsequent cursor moves through a full commit
 				 * until hardware programming succeeds again. */
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
-				if (old_crtc_state && old_crtc_state->active)
-					nv_rs_crtc_retain_quiesce_fbs(
-						nv_crtc,
-						nv_rs_plane_old_fb(crtc->primary, state),
-						nv_rs_plane_old_fb(crtc->cursor, state));
+				{
+					struct drm_framebuffer *old_primary =
+						(old_crtc_state && old_crtc_state->active) ?
+						nv_rs_plane_old_fb(crtc->primary, state) : NULL;
+					struct drm_framebuffer *old_cursor =
+						(old_crtc_state && old_crtc_state->active) ?
+						nv_rs_plane_old_fb(crtc->cursor, state) : NULL;
+					struct drm_framebuffer *sub_primary =
+						(commit.primary_submitted != 0U && ps) ?
+						ps->fb : NULL;
+
+					if (old_primary || sub_primary || old_cursor)
+						nv_rs_crtc_retain_quiesce_fbs(
+							nv_crtc, old_primary,
+							sub_primary, old_cursor);
+				}
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
 						    commit.head, commit_rc);
 			}

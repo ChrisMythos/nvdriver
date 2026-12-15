@@ -1106,6 +1106,11 @@ pub(crate) fn arm(g: &mut Ga10xGpu) {
     );
 }
 
+/// Returns true once `arm()` has successfully armed the GA10x+ hardware IRQ handler.
+pub(crate) fn is_armed(g: &Ga10xGpu) -> bool {
+    g.ev.armed.load(Ordering::Acquire)
+}
+
 /// At teardown: the enables off, the handler and the vector freed.
 #[inline(never)]
 pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {

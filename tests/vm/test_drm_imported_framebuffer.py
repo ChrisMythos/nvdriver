@@ -453,6 +453,10 @@ static int mock_commit_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_
             c->fb_width > 0U && c->fb_height > 0U)
             c->primary_submitted = mock_commit_primary_submitted;
         c->hw_vblank_seq = mock_hw_vblank_seq;
+    } else if (mock_commit_rc == -ETIMEDOUT && c->enable && c->tearing) {
+        if ((c->primary_mem || c->primary_dma_addr != 0ULL) &&
+            c->fb_width > 0U && c->fb_height > 0U)
+            c->primary_submitted = mock_commit_primary_submitted;
     }
     return mock_commit_rc;
 }
@@ -813,6 +817,56 @@ int main(void) {
         nv_dev.crtcs[0].retire_work.pending = false;
         nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
         assert(list_empty(&nv_dev.crtcs[0].retiring_fbs) && fb1.base.refs == 0 && vblank_refs == 0);
+    }
+
+    /* 5b. Post-submission tearing -ETIMEDOUT MUST retain BOTH old FB (A) and submitted FB (B),
+     * survive a subsequent failed disable without dropping B, and retire BOTH after 2 vblanks
+     * once a replacement flip succeeds! */
+    {
+        fb1.base.refs = 1;
+        fb2.base.refs = 1;
+        fb3.base.refs = 1;
+        old_crtc_st.active = true;
+        new_crtc_st.active = true;
+        new_crtc_st.async_flip = true;
+        old_ps.fb = &fb1.base;
+        new_ps.fb = &fb2.base;
+        mock_commit_rc = -ETIMEDOUT;
+        mock_commit_primary_submitted = 1U;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        assert(nv_dev.crtcs[0].pending_quiesce_fb == &fb1.base);
+        assert(nv_dev.crtcs[0].pending_quiesce_fb_submitted == &fb2.base);
+        assert(fb1.base.refs == 2 && fb2.base.refs == 2);
+        /* Subsequent failed disable with B still keeps BOTH A and B pinned! */
+        old_ps.fb = &fb2.base;
+        new_ps.fb = NULL;
+        mock_commit_rc = -EBUSY;
+        nv_rs_crtc_atomic_disable(&nv_dev.crtcs[0].base, &st);
+        drm_framebuffer_put(&fb1.base);
+        drm_framebuffer_put(&fb2.base);
+        assert(fb1.base.refs == 1 && fb2.base.refs == 1);
+        /* Replacement flip to C succeeds -> schedules BOTH A and B for 2-vblank retirement! */
+        old_crtc_st.active = false;
+        new_crtc_st.active = true;
+        new_crtc_st.async_flip = false;
+        old_ps.fb = NULL;
+        new_ps.fb = &fb3.base;
+        mock_commit_rc = 0;
+        mock_hw_vblank_seq = 500ULL;
+        nv_dev.crtcs[0].hw_vblank_seq = 500ULL;
+        mock_vblank_enabled = true;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        assert(nv_dev.crtcs[0].pending_quiesce_fb == NULL);
+        assert(nv_dev.crtcs[0].pending_quiesce_fb_submitted == NULL);
+        assert(fb1.base.refs == 1 && fb2.base.refs == 1);
+        mock_hw_vblank_seq = 502ULL;
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+        assert(nv_dev.crtcs[0].retire_work.pending);
+        nv_dev.crtcs[0].retire_work.pending = false;
+        nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
+        assert(list_empty(&nv_dev.crtcs[0].retiring_fbs) && fb1.base.refs == 0 && fb2.base.refs == 0 && vblank_refs == 0);
+        new_ps.fb = NULL;
+        old_crtc_st.active = true;
     }
 
     /* 6. Device teardown drain:
