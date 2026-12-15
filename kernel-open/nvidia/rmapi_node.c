@@ -9135,6 +9135,33 @@ reply:
     return 0;
 }
 
+/* Locked fallback to nv_rs_rmapi_prepare() when the single-lock 0x2a RM_CONTROL
+ * pre-copy hits a kvmalloc() failure or user copy fault, preserving RM status
+ * precedence (e.g. INVALID_CLIENT Finish instead of returning -ENOMEM/-EFAULT). */
+static int nv_rs_rmapi_ctrl_prepare_fallback(struct nv_rs_rmapi_file *context,
+                                             u64 owner, u64 file_owner,
+                                             bool admin, bool control_node,
+                                             const struct nv_rs_rmapi_access *access,
+                                             const struct nv_rs_request *request,
+                                             u8 *top, int *result)
+{
+    u64 addr = 0;
+    size_t len = 0;
+    u32 gpu_access;
+    int step;
+
+    if (nv_rs_rmapi_lock_acquire_interruptible())
+        return -ERESTARTSYS;
+    if (context->control)
+        owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
+    gpu_access = nv_rs_rmapi_gpu_access(access);
+    step = nv_rs_rmapi_prepare(nv_rs_rmapi_state, owner, file_owner, admin,
+                               control_node, gpu_access, request->command, top,
+                               request->size, &addr, &len, result);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    return step;
+}
+
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)
 {
     struct nv_rs_rmapi_file *context = file->private_data;
@@ -9284,23 +9311,28 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         } else {
             params = kvmalloc(length, GFP_KERNEL_ACCOUNT);
             if (!params) {
+                if (request.command == 0x2a) {
+                    step = nv_rs_rmapi_ctrl_prepare_fallback(
+                        context, owner, file_owner, admin, control_node,
+                        &access, &request, top, &result);
+                    if (step < 0) {
+                        result = step;
+                        goto out;
+                    }
+                    if (step == 1) {
+                        length = 0;
+                        goto copy_top;
+                    }
+                }
                 result = -ENOMEM;
                 goto out;
             }
         }
         if (copy_from_user(params, u64_to_user_ptr(address), length)) {
             if (request.command == 0x2a) {
-                if (nv_rs_rmapi_lock_acquire_interruptible()) {
-                    result = -ERESTARTSYS;
-                    goto out;
-                }
-                if (context->control)
-                    owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
-                gpu_access = nv_rs_rmapi_gpu_access(&access);
-                step = nv_rs_rmapi_prepare(nv_rs_rmapi_state, owner, file_owner, admin,
-                                           control_node, gpu_access, request.command, top,
-                                           request.size, &address, &length, &result);
-                mutex_unlock(&nv_rs_rmapi_lock);
+                step = nv_rs_rmapi_ctrl_prepare_fallback(
+                    context, owner, file_owner, admin, control_node,
+                    &access, &request, top, &result);
                 if (step < 0) {
                     result = step;
                     goto out;
@@ -9318,22 +9350,28 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                                     &nested_len) == 1 && nested_len) {
             nested = kvmalloc(nested_len, GFP_KERNEL_ACCOUNT);
             if (!nested) {
+                if (request.command == 0x2a) {
+                    step = nv_rs_rmapi_ctrl_prepare_fallback(
+                        context, owner, file_owner, admin, control_node,
+                        &access, &request, top, &result);
+                    if (step < 0) {
+                        result = step;
+                        goto out;
+                    }
+                    if (step == 1) {
+                        length = 0;
+                        nested_len = 0;
+                        goto copy_top;
+                    }
+                }
                 result = -ENOMEM;
                 goto out;
             }
             if (copy_from_user(nested, u64_to_user_ptr(nested_in), nested_len)) {
                 if (request.command == 0x2a) {
-                    if (nv_rs_rmapi_lock_acquire_interruptible()) {
-                        result = -ERESTARTSYS;
-                        goto out;
-                    }
-                    if (context->control)
-                        owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
-                    gpu_access = nv_rs_rmapi_gpu_access(&access);
-                    step = nv_rs_rmapi_prepare(nv_rs_rmapi_state, owner, file_owner, admin,
-                                               control_node, gpu_access, request.command, top,
-                                               request.size, &address, &length, &result);
-                    mutex_unlock(&nv_rs_rmapi_lock);
+                    step = nv_rs_rmapi_ctrl_prepare_fallback(
+                        context, owner, file_owner, admin, control_node,
+                        &access, &request, top, &result);
                     if (step < 0) {
                         result = step;
                         goto out;
