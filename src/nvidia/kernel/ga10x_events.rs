@@ -405,6 +405,11 @@ impl Events {
         KERNEL_CB_RING.saturating_sub(used)
     }
 
+    /// True once kernel-callback delivery has been stopped for GPU teardown.
+    pub(crate) fn kcb_is_stopped(&self) -> bool {
+        self.kcb_stopped.load(Ordering::Acquire)
+    }
+
     /// Queues a `0x78`/`0x7e` kernel callback from GSP `EVENT_POST_EVENT` for post-lock delivery.
     pub(crate) fn queue_kernel_cb(&self, cb: PendingKernelCb) -> bool {
         self.lock_kcb();
