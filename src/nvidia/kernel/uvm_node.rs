@@ -1262,6 +1262,12 @@ impl SysmemPageTree {
             wrote_all &= self.write64(small_pt, ((chunk_base_ip + sub) as u32) * 8, pte_4k);
         }
         if !wrote_all || !self.write64(big_pt, big_idx * 8, 0) {
+            // The GPU must not see a partial set of 4 KiB PTEs beside the restored 64 KiB PTE.
+            for sub in 0..16usize {
+                let _ = self.write64(small_pt, ((chunk_base_ip + sub) as u32) * 8, 0);
+            }
+            let _ = self.write64(big_pt, big_idx * 8, pte_64k);
+            self.tlb_rollback_pending = true;
             SplitTlb::end(locked);
             return false;
         }
@@ -2569,7 +2575,7 @@ fn map_external_sysmem_runs_into(
         // may draw from `RESERVED_BIG_LEAF_LEVEL` (guaranteeing every window consumes at most its
         // own 1-leaf reservation so a mixed window's optional 64 KiB prefix cannot starve a later
         // pure 64 KiB window under OOM).
-        let allow_reserved_big = small_pt.is_none()
+        let mut allow_reserved_big = small_pt.is_none()
             && (page_in_pt & 0xf) == 0
             && (n & 0xf) == 0
             && (0..n)
@@ -2598,6 +2604,9 @@ fn map_external_sysmem_runs_into(
                     big_pt = Some(bp);
                     true
                 } else {
+                    // Any fallback in this window may consume its single big-leaf reservation
+                    // via `attach_small_table`; never draw a second reserved big-leaf page.
+                    allow_reserved_big = false;
                     false
                 };
                 if promoted {
@@ -2618,6 +2627,7 @@ fn map_external_sysmem_runs_into(
             let sp = match small_pt {
                 Some(sp) => sp,
                 None => {
+                    allow_reserved_big = false;
                     let Some(sp) = tree.attach_small_table(p0, i0) else {
                         return Err(no_mem(cur + (k as u64) * PAGE_4K));
                     };
@@ -3789,15 +3799,35 @@ impl Backend for KernelUvmBackend {
         Ok(())
     }
 
+    fn reserve_deferred_external_pins(
+        &mut self,
+        gpu_va_space: u64,
+        count: usize,
+    ) -> Result<NvStatus, Unavailable> {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
+            let Some(required) = tree.deferred_external_pins.len().checked_add(count) else {
+                return Ok(status::NO_MEMORY);
+            };
+            if !tree.deferred_external_pins.reserve_total(required) {
+                return Ok(status::NO_MEMORY);
+            }
+        }
+        Ok(status::OK)
+    }
+
     fn defer_external_pin_on_va_space_destroy(
         &mut self,
         gpu_va_space: u64,
         pin: u32,
     ) -> Result<(), Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space) {
-            // If tracking allocation itself OOMs, retain the pin safely rather than unpinning
-            // backing memory before the page tree is confirmed retired.
-            let _ = tree.deferred_external_pins.push(pin);
+            // Capacity is pre-reserved via `reserve_deferred_external_pins` before every external
+            // mapping and middle-split pin insertion so teardown handoff cannot OOM and lose ownership.
+            let pushed = tree.deferred_external_pins.push(pin);
+            debug_assert!(
+                pushed.is_some(),
+                "deferred_external_pins must have pre-reserved capacity"
+            );
         }
         Ok(())
     }
@@ -3828,9 +3858,16 @@ impl Backend for KernelUvmBackend {
                 let st = self.finish_prepare_step(tree, prep, changed);
                 return Ok(UnmapOutcome::PreUnmapFailed(st));
             }
-            // With the boundaries split this records no page under a 2 MiB PTE, so it cannot run out of memory.
-            let _ = tree.unmap_range(base, length);
-            if let Err(st) = tree.flush_tlb_checked() {
+            // Every PTE clear must succeed before returning `Ok` and allowing VaSpace to unpin
+            // backing memory; if any VRAM write or PDE0 read was refused, latch rollback and report
+            // `PostUnmapUnconfirmed` so the pin stays held and the VA space is quarantined.
+            let unmapped = tree.unmap_range(base, length);
+            let flushed = tree.flush_tlb_checked();
+            if !unmapped {
+                tree.tlb_rollback_pending = true;
+                return Ok(UnmapOutcome::PostUnmapUnconfirmed(status::NO_MEMORY));
+            }
+            if let Err(st) = flushed {
                 tree.tlb_rollback_pending = true;
                 return Ok(UnmapOutcome::PostUnmapUnconfirmed(st));
             }
@@ -4082,7 +4119,9 @@ impl Backend for KernelUvmBackend {
                 }
             };
             let pte = mmu_v2::sysmem_pte_from_template(tpl, dma, tree_v3);
-            tree.write64(pt, ip * 8, pte);
+            if !tree.write64(pt, ip * 8, pte) {
+                return Ok(status::NO_MEMORY);
+            }
             tree.reference_semaphore_pool(mapping_slot, pool_idx, pool);
         }
         if let Err(st) = tree.flush_tlb_checked() {
@@ -10267,5 +10306,140 @@ mod tests {
         }
         tree_grow.destroy(&mut pools);
         pools.pools.clear_and_free();
+    }
+
+    #[test]
+    fn split_64k_phase2_failure_restores_64k_pte_zeros_small_ptes_and_latches_rollback() {
+        let _tlb = TlbInvalidateGuard::completes();
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = SysmemPageTree::new();
+        tree.token = 0xfeed_1001;
+        tree.gpu_id = 0x10;
+        tree.active = true;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        let va = 0x0000_0001_0000_0000u64;
+        let base_dma = 0x0000_0005_0000_0000u64;
+        let mut dma_buf = [0u64; 512];
+        map_external_sysmem_runs_into(
+            &mut tree,
+            &mut dma_buf,
+            va,
+            64 * 1024,
+            0,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v2::PTE_KIND_GENERIC_16BX2,
+            |_off, dst| {
+                for (i, slot) in dst.iter_mut().enumerate() {
+                    *slot = base_dma + (i as u64) * PAGE_4K;
+                }
+                0
+            },
+        )
+        .unwrap();
+        let (p0, i0) = tree.pde0_of(va).unwrap();
+        let big_pt = tree.find_big_child(p0, i0).unwrap();
+        let orig_pte = tree.read64(big_pt, 0).unwrap();
+        assert_ne!(orig_pte & mmu_v2::PTE_VALID_TRUE, 0);
+        // Attach a small table with an unreachable/stale vid generation so phase-2 small_pt
+        // writes fail after phase-1 `unmapped_pte_64k` + TLB invalidate already succeeded.
+        let small_pt = tree.attach_small_table(p0, i0).unwrap();
+        tree.pages.as_mut_slice()[small_pt].vid_gen = 99;
+        assert!(!tree.tlb_rollback_pending);
+
+        let ok = tree.split_64k_if_valid(p0, i0, va, small_pt, true, SplitTlb::Locked);
+        assert!(!ok, "phase-2 small_pt write failure must fail split");
+        assert_eq!(
+            tree.read64(big_pt, 0).unwrap(),
+            orig_pte,
+            "64 KiB PTE must be restored after phase-2 failure"
+        );
+        assert!(
+            tree.tlb_rollback_pending,
+            "phase-2 failure after phase-1 invalidate must latch tlb_rollback_pending"
+        );
+        // Restore vid_gen to inspect small_pt entries (none may remain valid beside big_pt).
+        tree.pages.as_mut_slice()[small_pt].vid_gen = 0;
+        for sub in 0..16u32 {
+            assert_eq!(tree.read64(small_pt, sub * 8).unwrap(), 0);
+        }
+
+        tree.destroy(&mut pools);
+        pools.pools.clear_and_free();
+    }
+
+    #[test]
+    fn unmap_external_checked_reports_post_unmap_unconfirmed_when_vram_write_fails() {
+        let _tlb = TlbInvalidateGuard::completes();
+        let page_trees = PageTreesTestGuard::lock();
+        let token = 0xfeed_1002u64;
+        let va = 0x0000_0002_0000_0000u64;
+        let mut tree = SysmemPageTree::new();
+        tree.token = token;
+        tree.gpu_id = 0x11;
+        tree.active = true;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        let mut dma_buf = [0u64; 512];
+        map_external_sysmem_runs_into(
+            &mut tree,
+            &mut dma_buf,
+            va,
+            64 * 1024,
+            0,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v2::PTE_KIND_GENERIC_16BX2,
+            |_off, dst| {
+                for (i, slot) in dst.iter_mut().enumerate() {
+                    *slot = 0x0000_0006_0000_0000u64 + (i as u64) * PAGE_4K;
+                }
+                0
+            },
+        )
+        .unwrap();
+        // Force VRAM write refusal on the leaf big_pt so `unmap_range` returns `false`.
+        let (p0, i0) = tree.pde0_of(va).unwrap();
+        let big_pt = tree.find_big_child(p0, i0).unwrap();
+        tree.pages.as_mut_slice()[big_pt].vid_gen = 99;
+        page_trees.push(tree);
+
+        let mut backend = KernelUvmBackend::default();
+        let outcome = backend.unmap_external_checked(token, va, 64 * 1024).unwrap();
+        assert_eq!(
+            outcome,
+            UnmapOutcome::PostUnmapUnconfirmed(status::NO_MEMORY),
+            "refused leaf PTE clear must never return Ok and unpin backing"
+        );
+        let tree = find_tree_mut(token).unwrap();
+        assert!(tree.tlb_rollback_pending);
+        tree.pages.as_mut_slice()[big_pt].vid_gen = 0;
+    }
+
+    #[test]
+    fn reserve_deferred_external_pins_preallocates_capacity_for_teardown() {
+        let page_trees = PageTreesTestGuard::lock();
+        let token = 0xfeed_1003u64;
+        let mut tree = SysmemPageTree::new();
+        tree.token = token;
+        tree.gpu_id = 0x12;
+        tree.active = true;
+        page_trees.push(tree);
+
+        let mut backend = KernelUvmBackend::default();
+        assert_eq!(
+            backend.reserve_deferred_external_pins(token, 32).unwrap(),
+            status::OK
+        );
+        let cap = find_tree_mut(token).unwrap().deferred_external_pins.cap();
+        assert!(cap >= 32);
+        for pin in 1u32..=32 {
+            backend
+                .defer_external_pin_on_va_space_destroy(token, pin)
+                .unwrap();
+        }
+        let tree = find_tree_mut(token).unwrap();
+        assert_eq!(tree.deferred_external_pins.len(), 32);
+        assert_eq!(tree.deferred_external_pins.cap(), cap);
+        tree.deferred_external_pins.clear_and_free();
     }
 }

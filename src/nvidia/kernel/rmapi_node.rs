@@ -4743,9 +4743,10 @@ unsafe fn rc_recover_fault_inner(
                     gpu.props.last_mmu_fault_info = 0x8012_0080;
                 }
                 let mut os = KernelOs;
-                // Signal adaptive HBM2 stability backoff only on genuine DRAM/ECC Xids (48/63/64/94/95),
-                // not on generic RM/UVM/MMU page faults like Xid 31 (#260).
-                if nv_rs_core::gpu::hbm_clock::is_hbm_ecc_xid(xid_code) {
+                // Signal adaptive HBM2 stability backoff only on genuine FB/DRAM ECC Xids
+                // (48/63/64/94/95) — never on deferred PGRAPH SM SRAM ECC faults or generic
+                // RM/UVM/MMU page faults like Xid 31 (#260).
+                if !deferred && nv_rs_core::gpu::hbm_clock::is_hbm_ecc_xid(xid_code) {
                     signal_hbm_instability(
                         gpu_id,
                         nv_rs_core::gpu::hbm_clock::HbmBackoffReason::EccPoisonXid,
@@ -4802,7 +4803,8 @@ unsafe fn rc_recover_fault_inner(
                         eng, &mut os, gpu_id, inst_ptr, xid_code,
                         1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
                     );
-                    let cancel_mmu = xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
+                    let cancel_mmu =
+                        !deferred && xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
                     let rl = res.map_or(0, |(_, _, r, _)| r);
                     let diag = {
                         let table = &node.classes.channels;
@@ -7593,6 +7595,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             // client routing or non-stall action masks, keeping IRQ-thread fallback active until
             // Rust teardown and snapshot rebuild complete under the caller's node mutex.
             let fast_sync_guard = FastNonstallSyncGuard::enter_invalidated(node as *const Node);
+            (&*node).server.for_each_client_of_owner(owner, |client| {
+                crate::gsp_route::unpublish_fast_semsurf_client(client);
+            });
             crate::gsp_route::close(&mut (*node).gpu_nice, owner);
             (&*node).server.for_each_client_of_owner(owner, |client| {
                 crate::gsp_bringup::remove_client_tracking(client);
@@ -8166,6 +8171,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
             last_open_gpu.map(|_| FastNonstallSyncGuard::enter_invalidated(node as *const Node));
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(gpu_id) = last_open_gpu {
+            crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
             crate::gsp_route::free_channel_groups_of_gpu(
                 &mut *node,
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),

@@ -424,6 +424,16 @@ pub trait Backend {
     ) -> Result<(), Unavailable> {
         Ok(())
     }
+    /// Reserves capacity in `gpu_va_space` for up to `count` deferred external pins so a later
+    /// VA-space teardown (`defer_external_pin_on_va_space_destroy`) cannot run out of memory and
+    /// drop pin ownership.
+    fn reserve_deferred_external_pins(
+        &mut self,
+        _gpu_va_space: u64,
+        _count: usize,
+    ) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
+    }
     /// Attaches an external memory pin (`map.pin`) to `gpu_va_space` during VA-space teardown when
     /// per-mapping unmap aborted (`UnmapOutcome::PreUnmapFailed`), so the pin stays held while the
     /// page tree may still be walked and is released via `unpin_external` only once
@@ -1991,6 +2001,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     result = ready_status;
                     break;
                 }
+                let reserve_status =
+                    backend.reserve_deferred_external_pins(token, self.map_count + 1)?;
+                if reserve_status != status::OK {
+                    result = reserve_status;
+                    break;
+                }
                 let pin = match backend.pin_external(memory.client, memory.object)? {
                     Ok(pin) => pin,
                     Err(failed) => {
@@ -2376,6 +2392,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if st != status::OK {
                     return Ok(st);
                 }
+            }
+            // Reserve deferred-pin tracking before taking the split tail's extra pin so teardown
+            // cannot OOM while handing remaining pins to the tree.
+            let reserve_status =
+                backend.reserve_deferred_external_pins(token, self.map_count + 1)?;
+            if reserve_status != status::OK {
+                return Ok(reserve_status);
             }
             // The piece after the hole holds the memory too.
             let tail_pin = match backend.pin_external(0, head.pin)? {
