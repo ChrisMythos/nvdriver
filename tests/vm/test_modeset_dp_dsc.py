@@ -3805,20 +3805,20 @@ typedef int32_t s32;
 #define NVDISP_WIN_SET_COMP_CONTROL 0x02ecU
 #define NVDISP_WIN_SET_COMP_CONST_ALPHA 0x02f0U
 #define NVDISP_WIN_SET_COMP_FACTOR_SELECT 0x02f4U
-#define NVDISP_WIN_COMP_CTRL_DEPTH_1 0x10U
-#define NVDISP_WIN_COMP_CONST_ALPHA_OPAQUE 0xffffU
-#define NVDISP_WIN_COMP_FACTOR_OPAQUE 0x11U
-#define NVDISP_WIN_SET_ILUT_CONTROL 0x0300U
-#define NVDISP_WIN_SET_CTX_ILUT 0x0304U
-#define NVDISP_WIN_SET_OFF_ILUT 0x0308U
+#define NVDISP_WIN_COMP_CTRL_DEPTH_1 0x00000010U
+#define NVDISP_WIN_COMP_CONST_ALPHA_OPAQUE 0x000000ffU
+#define NVDISP_WIN_COMP_FACTOR_OPAQUE 0x00000022U
+#define NVDISP_WIN_SET_ILUT_CONTROL 0x0440U
+#define NVDISP_WIN_SET_CTX_ILUT 0x0444U
+#define NVDISP_WIN_SET_OFF_ILUT 0x0448U
 #define NVDISP_HEAD_SET_OLUT_CONTROL 0x0280U
 #define NVDISP_HEAD_SET_OLUT_FP_NORM_SCALE 0x0284U
 #define NVDISP_HEAD_SET_CTX_OLUT 0x0288U
 #define NVDISP_HEAD_SET_OFF_OLUT 0x028cU
-#define NVDISP_LUT_DIRECT10_CTRL 0x1U
-#define NVDISP_OLUT_FP_NORM_SCALE_DEFAULT 0x3f800000U
-#define NVDISP_LUT_OLUT_BYTE_OFFSET 0x4000U
-#define NVDISP_CORE_ARMED_BAR0_OFF 0x20000U
+#define NVDISP_LUT_DIRECT10_CTRL ((1029U << 8) | 0x00000008U)
+#define NVDISP_OLUT_FP_NORM_SCALE_DEFAULT 0xffffffffU
+#define NVDISP_LUT_OLUT_BYTE_OFFSET 0x2100U
+#define NVDISP_CORE_ARMED_BAR0_OFF 0x08000U
 #define NVDISP_WIN_UPDATE 0x0200U
 #ifndef ETIMEDOUT
 #define ETIMEDOUT 110
@@ -4709,7 +4709,7 @@ static int nv_rs_modeset_owner_lock, nv_rs_modeset_files_lock;
 struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; u32 cmd; }};
 struct nv_rs_kms_alloc_device_req_head {{ char version_string[NV_RS_KMS_VERSION_LEN]; u32 rm_device_id; u32 mig_device; }};
 struct nv_rs_kms_alloc_device_reply_head {{
-    u32 status; u32 device_handle; u32 subdevice_mask; u32 num_heads; u32 num_disps; u32 disp_handles[1];
+    u32 status; u32 device_handle; u32 subdevice_mask; u32 num_heads; u32 num_disps; u32 disp_handles[8];
 }};
 struct nv_rs_kms_connector_info {{ u32 dpy_id; }};
 struct nv_rs_kms_gpu_caps {{ u8 display_present; }};
@@ -4851,6 +4851,22 @@ int main(void) {{
         assert(nv_rs_modeset_alloc_device(&fresh, &bad_p) == -ENOTTY);
         assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_VERSION_MISMATCH);
         assert(fresh.abi_mismatch == 1);
+
+        /* Short header (< 624 + sizeof(reply_head) = 676): returns -EINVAL without
+         * touching rep->status or latching abi_mismatch on either established or fresh files! */
+        {{
+            struct nv_rs_kms_ioctl_params short_p = {{ .address = (u64)(uintptr_t)buf, .size = 648U }};
+            struct nv_rs_modeset_file fresh2;
+
+            rep->status = 0x88888888U;
+            assert(nv_rs_modeset_alloc_device(&f, &short_p) == -EINVAL);
+            assert(rep->status == 0x88888888U && f.abi_mismatch == 0);
+
+            memset(&fresh2, 0, sizeof(fresh2));
+            rep->status = 0x99999999U;
+            assert(nv_rs_modeset_alloc_device(&fresh2, &short_p) == -EINVAL);
+            assert(rep->status == 0x99999999U && fresh2.abi_mismatch == 0);
+        }}
     }}
     return 0;
 }}

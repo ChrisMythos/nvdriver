@@ -894,7 +894,7 @@ pub const WIN_SET_SURFACE_ADDR_LO_ISO_0: u32 = 0x0670;
 /// Bit 18 (`0x4_0000`) of `WIN_SET_PARAMS`: `CLAMP_BEFORE_BLEND_ENABLE` (bit 19 is `SWAP_UV`).
 pub const WIN_PARAMS_CLAMP_LIMITED_RANGE: u32 = 0x0004_0000;
 
-/// `NVC37E/NVC67E/NVC97E_UPDATE_RELEASE_ELV_TRUE` (bit 0 of `WIN_UPDATE` `0x0200`).
+/// `NVC67E_UPDATE_RELEASE_ELV_TRUE` (bit 0 of `WIN_UPDATE` `0x0200`, ogkm-620.73.04 `clc67e.h`).
 pub const WIN_UPDATE_RELEASE_ELV_TRUE: u32 = 0x0000_0001;
 
 /// Helper to construct a little-endian DRM fourcc code (`fourcc_code(a, b, c, d)`).
@@ -1749,7 +1749,7 @@ mod tests {
 
     #[test]
     fn ada_c67e_present_control_and_update_encoding() {
-        // clc67e.h:279-290 + nvkms-evo3.c:3811-3844 + nvidia-drm-crtc.c:1812-1823
+        // ogkm-620.73.04 clc67e.h:279-290 + nvkms-evo3.c:3811-3844
         assert_eq!(pack_win_present_control(false, 1), 0x0000_0001);
         assert_eq!(pack_win_present_control(true, 1), 0x0000_0010);
         assert_eq!(WIN_UPDATE_RELEASE_ELV_TRUE, 0x0000_0001);

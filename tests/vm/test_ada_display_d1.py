@@ -2358,9 +2358,15 @@ int run_pin_test(void) {{
                  * Also verify an OUT_FENCE-only event (file_priv == NULL, fence != NULL)
                  * is delivered rather than canceled. */
                 {{
+                    struct completion async_comp = {{ 0 }};
                     struct dma_fence async_fence = {{ .refs = 1 }};
                     struct drm_pending_vblank_event async_ev = {{
-                        .base = {{ .fence = &async_fence, .file_priv = NULL }},
+                        .base = {{
+                            .completion = &async_comp,
+                            .completion_release = mock_comp_release,
+                            .fence = &async_fence,
+                            .file_priv = NULL,
+                        }},
                     }};
                     commit_rc = 0;
                     commit_calls = 0;
@@ -2378,6 +2384,8 @@ int run_pin_test(void) {{
                         dev3.crtcs[0].pending_flip_valid ||
                         !dev3.crtcs[0].pending_flip_vblank_ref ||
                         vblank_refcount != 1 ||
+                        async_ev.base.completion != NULL ||
+                        async_comp.done != 1 || async_comp.released != 1 ||
                         event_send_calls != 0 || event_cancel_calls != 0)
                         return 66;
                     /* While still pending, retry polls latch without re-calling commit_head. */

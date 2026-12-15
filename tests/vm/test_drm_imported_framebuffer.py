@@ -114,6 +114,7 @@ static int mock_fb_init_ret;
 static int mock_free_ret;
 static bool mock_import_fail;
 static bool mock_import_no_scanout;
+static u32 mock_import_ctxdma_handle = 0x1234U;
 static int mock_quiesce_ret;
 static int mock_import_calls;
 static int mock_free_calls;
@@ -134,6 +135,7 @@ static struct nv_rs_kms_memory *mock_import_dmabuf_dma(
     mock_prime_mem.dma_len = dma_len;
     mock_prime_mem.is_bl = is_bl;
     mock_prime_mem.no_scanout = mock_import_no_scanout ? 1 : 0;
+    mock_prime_mem.rm_ctxdma_handle = mock_import_ctxdma_handle;
     return &mock_prime_mem;
 }
 static int mock_free_memory(void *kms_dev, struct nv_rs_kms_memory *mem) {
@@ -166,7 +168,14 @@ static struct {
 #define sg_dma_address(sg) ((sg)->dma_addr)
 #define sg_dma_len(sg) ((sg)->len)
 #define drm_format_info_min_pitch(format, plane, width) (4U * (width))
-#define drm_helper_mode_fill_fb_struct(dev, fb, fmt, cmd) ((void)0)
+#define drm_helper_mode_fill_fb_struct(dev, fb, fmt, cmd) do { \
+    (void)(dev); (void)(fmt); \
+    (fb)->width = (cmd)->width; \
+    (fb)->height = (cmd)->height; \
+    (fb)->pitches[0] = (cmd)->pitches[0]; \
+    (fb)->offsets[0] = (cmd)->offsets[0]; \
+    (fb)->modifier = ((cmd)->flags & DRM_MODE_FB_MODIFIERS) ? (cmd)->modifier[0] : 0ULL; \
+} while (0)
 #define drm_framebuffer_init(d, fb, funcs) (mock_fb_init_ret ? mock_fb_init_ret : (((fb)->dev = (d)), 0))
 #define drm_framebuffer_cleanup(fb) ((void)0)
 #define drm_atomic_get_new_plane_state(s, p) (&(s)->plane)
@@ -211,13 +220,14 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
     assert(!native.base.refs && !buf.base.refs);
 }
 static void check_prime_import(u32 win_class, u64 mod, bool ro, bool import_fail,
-                               int fb_init_ret, int exp_import_calls,
-                               int exp_free_calls, u8 exp_is_bl,
-                               bool exp_prime_mem, int exp_scanout_err) {
+                               u32 import_ctxdma_handle, int fb_init_ret,
+                               int exp_import_calls, int exp_free_calls,
+                               u8 exp_is_bl, bool exp_prime_mem, int exp_scanout_err) {
     int dummy_kms = 1;
     struct drm_device dev = {
         .nv.modifiers = {0, 0x0300000000606014ULL, DRM_FORMAT_MOD_INVALID},
         .nv.kms_dev = &dummy_kms,
+        .nv.caps.display_present = 1,
         .nv.caps.window_channel_class = win_class,
     };
     INIT_LIST_HEAD(&dev.nv.retained_prime_list);
@@ -234,6 +244,7 @@ static void check_prime_import(u32 win_class, u64 mod, bool ro, bool import_fail
     mock_fb_init_ret = fb_init_ret;
     mock_free_ret = 0;
     mock_import_fail = import_fail;
+    mock_import_ctxdma_handle = import_ctxdma_handle;
     mock_import_calls = 0;
     mock_free_calls = 0;
     mock_prime_mem = (struct nv_rs_kms_memory){0};
@@ -256,7 +267,11 @@ static void check_prime_import(u32 win_class, u64 mod, bool ro, bool import_fail
             assert(to_nv_fb(fb)->prime_retain == NULL);
         }
         nv_rs_drm_atomic_state_t state = {
-            .plane = {.crtc = &state.crtc, .fb = fb, .crtc_w = 64, .crtc_h = 32},
+            .plane = {
+                .crtc = &state.crtc, .fb = fb,
+                .crtc_w = 64, .crtc_h = 32,
+                .src_w = 64U << 16, .src_h = 32U << 16,
+            },
         };
         struct drm_plane plane = {.dev = &dev, .type = DRM_PLANE_TYPE_PRIMARY};
         assert(nv_rs_plane_atomic_check(&plane, &state) == exp_scanout_err);
@@ -271,6 +286,7 @@ static void check_prime_import(u32 win_class, u64 mod, bool ro, bool import_fail
     mock_fb_init_ret = 0;
     mock_free_ret = 0;
     mock_import_fail = false;
+    mock_import_ctxdma_handle = 0x1234U;
 }
 static void check_prime_failed_free_retains_gem(void) {
     int dummy_kms = 1;
@@ -421,13 +437,16 @@ int main(void) {
     check(1, 1, 8192, 8192, true, 0, 0);
     check(1, 0, 0, 8192, false, 0, 0);
     check(2, 1, 4096, 4096, true, -EINVAL, 0);
-    /* Ada C67E contiguous PRIME dma-buf import: pitch, block-linear, readonly, failure, cleanup, Blackwell */
-    check_prime_import(0xc67eU, 0ULL, false, false, 0, 1, 0, 0, true, 0);
-    check_prime_import(0xc67eU, 0x0300000000606014ULL, false, false, 0, 1, 0, 1, true, 0);
-    check_prime_import(0xc67eU, 0ULL, true, false, 0, 0, 0, 0, false, 0);
-    check_prime_import(0xc67eU, 0ULL, false, true, 0, 1, 0, 0, false, -EINVAL);
-    check_prime_import(0xc67eU, 0ULL, false, false, -ENOMEM, 1, 1, 0, false, 0);
-    check_prime_import(0xc97eU, 0ULL, false, false, 0, 0, 0, 0, false, 0);
+    /* Ada C67E contiguous PRIME dma-buf import with display_present=1 validation:
+     * pitch, block-linear, zero ContextDma handle rejected, readonly skips import,
+     * import failure, fb_init failure cleanup, and Blackwell C97E direct DMA-addr scanout. */
+    check_prime_import(0xc67eU, 0ULL, false, false, 0x1234U, 0, 1, 0, 0, true, 0);
+    check_prime_import(0xc67eU, 0x0300000000606014ULL, false, false, 0x1234U, 0, 1, 0, 1, true, 0);
+    check_prime_import(0xc67eU, 0ULL, false, false, 0U, 0, 1, 0, 0, true, -EINVAL);
+    check_prime_import(0xc67eU, 0ULL, true, false, 0x1234U, 0, 0, 0, 0, false, -EINVAL);
+    check_prime_import(0xc67eU, 0ULL, false, true, 0x1234U, 0, 1, 0, 0, false, -EINVAL);
+    check_prime_import(0xc67eU, 0ULL, false, false, 0x1234U, -ENOMEM, 1, 1, 0, false, 0);
+    check_prime_import(0xc97eU, 0ULL, false, false, 0U, 0, 0, 0, 0, false, 0);
     check_prime_failed_free_retains_gem();
 }
 '''

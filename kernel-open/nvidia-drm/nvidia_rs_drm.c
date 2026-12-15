@@ -4626,6 +4626,9 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 							nv_crtc->pending_flip_awaiting_latch = true;
 							nv_crtc->pending_event_is_disable = false;
 							nv_crtc->pending_flip_last_rc = latch_rc;
+							nv_rs_crtc_detach_event_completion(
+								crtc_state->event,
+								&retain_comp, &retain_comp_release);
 							nv_crtc->pending_event = crtc_state->event;
 							crtc_state->event = NULL;
 							need_retry = true;
