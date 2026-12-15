@@ -9537,6 +9537,8 @@ fn fast_semsurf_control_with(
                             .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
                         InsertFastWaiter::Inserted(s)
                     } else {
+                        FAST_SEMSURF_WAITERS_OVERFLOWED
+                            .store(true, core::sync::atomic::Ordering::Release);
                         InsertFastWaiter::TableFull
                     }
                 }
@@ -9544,11 +9546,7 @@ fn fast_semsurf_control_with(
             let w_slot = match insert_res {
                 InsertFastWaiter::Inserted(s) => s,
                 InsertFastWaiter::SurfaceGone => return Some(ST_OBJECT_NOT_FOUND),
-                InsertFastWaiter::TableFull => {
-                    FAST_SEMSURF_WAITERS_OVERFLOWED
-                        .store(true, core::sync::atomic::Ordering::Release);
-                    return None;
-                }
+                InsertFastWaiter::TableFull => return None,
             };
             let tst = lower_fast_semsurf_threshold(&pin.rec, index, wait_val, os);
             let mut need_threshold_retry = false;
@@ -9729,14 +9727,15 @@ fn fast_semsurf_control_with(
             if index >= pin.rec.slots {
                 return Some(ST_OUT_OF_RANGE);
             }
-            if FAST_SEMSURF_WAITERS_OVERFLOWED.load(core::sync::atomic::Ordering::Acquire) {
-                // Overflowed waiters may sit in RM's table with an older registration order;
-                // defer to `pre_semsurf_unregister_with` under `nv_rs_rmapi_lock` so both
-                // tables are arbitrated together without a firing-rollback race window.
-                return None;
-            }
             let removed = {
                 let _guard = FastSemSurfLockGuard::acquire();
+                if FAST_SEMSURF_WAITERS_OVERFLOWED.load(core::sync::atomic::Ordering::Acquire) {
+                    // Checked under `FastSemSurfLockGuard` (the same lock held by
+                    // `mark_fast_semsurf_overflowed` and `TableFull`): overflowed waiters may
+                    // sit in RM's table with an older registration order, so defer to
+                    // `pre_semsurf_unregister_with` under `nv_rs_rmapi_lock`.
+                    return None;
+                }
                 let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
                 let (first, first_firing) = find_fast_semsurf_waiter_candidates(
                     waiters,
