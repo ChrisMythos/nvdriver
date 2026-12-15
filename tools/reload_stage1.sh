@@ -96,15 +96,21 @@ if [ -r /sys/module/nvidia_rs_drm/parameters/readonly_probe ]; then
 fi
 
 verify_stage2_matches_running_srcversion() {
+    local require_both="${1:-0}"
     local live_ms live_drm ko_ms ko_drm
-    [ -r /sys/module/nvidia_rs_modeset/srcversion ] || return 1
-    [ -r /sys/module/nvidia_rs_drm/srcversion ] || return 1
-    live_ms="$(cat /sys/module/nvidia_rs_modeset/srcversion 2>/dev/null || true)"
-    live_drm="$(cat /sys/module/nvidia_rs_drm/srcversion 2>/dev/null || true)"
-    ko_ms="$(modinfo -F srcversion "${ROLLBACK_RS_MODESET}" 2>/dev/null || true)"
-    ko_drm="$(modinfo -F srcversion "${ROLLBACK_RS_DRM}" 2>/dev/null || true)"
-    [ -n "${live_ms}" ] && [ -n "${live_drm}" ] &&
-        [ "${ko_ms}" = "${live_ms}" ] && [ "${ko_drm}" = "${live_drm}" ]
+    if [ "${require_both}" -eq 1 ] || [ -d /sys/module/nvidia_rs_modeset ]; then
+        [ -r /sys/module/nvidia_rs_modeset/srcversion ] || return 1
+        live_ms="$(cat /sys/module/nvidia_rs_modeset/srcversion 2>/dev/null || true)"
+        ko_ms="$(modinfo -F srcversion "${ROLLBACK_RS_MODESET}" 2>/dev/null || true)"
+        [ -n "${live_ms}" ] && [ "${ko_ms}" = "${live_ms}" ] || return 1
+    fi
+    if [ "${require_both}" -eq 1 ] || [ -d /sys/module/nvidia_rs_drm ]; then
+        [ -r /sys/module/nvidia_rs_drm/srcversion ] || return 1
+        live_drm="$(cat /sys/module/nvidia_rs_drm/srcversion 2>/dev/null || true)"
+        ko_drm="$(modinfo -F srcversion "${ROLLBACK_RS_DRM}" 2>/dev/null || true)"
+        [ -n "${live_drm}" ] && [ "${ko_drm}" = "${live_drm}" ] || return 1
+    fi
+    return 0
 }
 
 stage_and_verify_stage2_rollback() {
@@ -131,11 +137,11 @@ stage_and_verify_stage2_rollback() {
         return 1
     fi
     if command -v nm >/dev/null 2>&1; then
-        # Accept a matching versioned v2 pair (nv_rs_kms_get_ops_v2 validates ABI version and
-        # struct size at load time), or a matching legacy nv_rs_kms_get_ops pair ONLY when both
-        # staged modules match the currently running kernel modules' srcversion (proving the
-        # exact pair was already loaded and linked together with compatible ops layout).
-        # Drain all nm output inside awk so pipefail never trips on an early-exiting grep SIGPIPE.
+        # Verify staged modules share a matching KAPI entry point (v2 or legacy) AND that
+        # every currently loaded Stage 2 module's running srcversion matches the staged .ko
+        # (proving rollback DRM is layout-compatible with both the staged and still-loaded
+        # modeset provider on partial teardown). Drain all nm output inside awk so pipefail
+        # never trips on an early-exiting grep SIGPIPE.
         drm_ops_sym="$(nm -u "${ROLLBACK_RS_DRM}" 2>/dev/null | awk '
             $2 == "nv_rs_kms_get_ops_v2" || $2 == "nv_rs_kms_get_ops" {
                 if (sym == "") sym = $2
@@ -148,11 +154,16 @@ stage_and_verify_stage2_rollback() {
             echo "error: rollback Stage 2 pair lacks matching KAPI entry point ('${drm_ops_sym:-none}'); aborting before teardown" >&2
             return 1
         fi
-        if [ "${drm_ops_sym}" = "nv_rs_kms_get_ops" ] && ! verify_stage2_matches_running_srcversion; then
-            echo "error: legacy Stage 2 rollback pair cannot be proven layout-compatible (staged srcversion does not match running nvidia_rs_modeset + nvidia_rs_drm); aborting before teardown" >&2
+        if [ "${drm_ops_sym}" = "nv_rs_kms_get_ops" ]; then
+            if ! verify_stage2_matches_running_srcversion 1; then
+                echo "error: legacy Stage 2 rollback pair cannot be proven layout-compatible (staged srcversion does not match running nvidia_rs_modeset + nvidia_rs_drm); aborting before teardown" >&2
+                return 1
+            fi
+        elif ! verify_stage2_matches_running_srcversion 0; then
+            echo "error: v2 Stage 2 rollback modules do not match running module srcversion (partial teardown rollback could mismatch loaded modeset provider); aborting before teardown" >&2
             return 1
         fi
-    elif ! verify_stage2_matches_running_srcversion; then
+    elif ! verify_stage2_matches_running_srcversion 1; then
         echo "error: nm unavailable and rollback Stage 2 pair srcversion does not match running nvidia_rs_modeset + nvidia_rs_drm; aborting before teardown" >&2
         return 1
     fi

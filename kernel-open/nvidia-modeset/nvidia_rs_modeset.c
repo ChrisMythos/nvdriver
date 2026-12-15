@@ -8047,7 +8047,8 @@ static int kms_poll_head_latched(struct nv_rs_kms_device *dev, u32 head)
 
 	if (!dev || head >= NV_RS_KMS_MAX_HEADS)
 		return -EINVAL;
-	mutex_lock(&nv_rs_kms_lock);
+	if (!mutex_trylock(&nv_rs_kms_lock))
+		return -EAGAIN;
 	rc = kms_poll_head_latched_locked(dev, head);
 	mutex_unlock(&nv_rs_kms_lock);
 	return rc;

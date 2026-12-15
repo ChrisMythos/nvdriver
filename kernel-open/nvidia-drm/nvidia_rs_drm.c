@@ -3884,9 +3884,10 @@ static void nv_rs_crtc_drain_retiring_fbs_locked(struct nv_rs_drm_crtc *nv_crtc,
 	}
 }
 
-static int nv_rs_crtc_try_retire_latched(struct nv_rs_drm_device *nv_dev,
-					 struct nv_rs_drm_crtc *nv_crtc,
-					 struct list_head *out_list)
+static int nv_rs_crtc_try_retire_latched_ex(struct nv_rs_drm_device *nv_dev,
+					    struct nv_rs_drm_crtc *nv_crtc,
+					    struct list_head *out_list,
+					    bool nonblocking)
 {
 	u64 target_seq;
 	int rc;
@@ -3902,10 +3903,16 @@ static int nv_rs_crtc_try_retire_latched(struct nv_rs_drm_device *nv_dev,
 	target_seq = nv_crtc->retire_seq;
 	mutex_unlock(&nv_crtc->scanout_pin_lock);
 
-	if (!readonly_probe && nv_dev && nv_dev->kms_dev && nv_kms.wait_head_latched) {
-		rc = nv_kms.wait_head_latched(nv_dev->kms_dev, nv_crtc->head);
-		if (rc != 0)
-			return rc;
+	if (!readonly_probe && nv_dev && nv_dev->kms_dev) {
+		if (nonblocking && nv_kms.poll_head_latched) {
+			rc = nv_kms.poll_head_latched(nv_dev->kms_dev, nv_crtc->head);
+			if (rc != 0)
+				return rc;
+		} else if (!nonblocking && nv_kms.wait_head_latched) {
+			rc = nv_kms.wait_head_latched(nv_dev->kms_dev, nv_crtc->head);
+			if (rc != 0)
+				return rc;
+		}
 	}
 
 	mutex_lock(&nv_crtc->scanout_pin_lock);
@@ -3913,6 +3920,13 @@ static int nv_rs_crtc_try_retire_latched(struct nv_rs_drm_device *nv_dev,
 		nv_rs_crtc_drain_retiring_fbs_locked(nv_crtc, out_list, target_seq, false);
 	mutex_unlock(&nv_crtc->scanout_pin_lock);
 	return 0;
+}
+
+static int nv_rs_crtc_try_retire_latched(struct nv_rs_drm_device *nv_dev,
+					 struct nv_rs_drm_crtc *nv_crtc,
+					 struct list_head *out_list)
+{
+	return nv_rs_crtc_try_retire_latched_ex(nv_dev, nv_crtc, out_list, false);
 }
 
 static void nv_rs_crtc_retire_on_flush(struct nv_rs_drm_crtc *nv_crtc,
@@ -4116,11 +4130,17 @@ static void nv_rs_crtc_deliver_event_with_vblank_ref(
 		return;
 	}
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
-	if (has_vblank_ref || drm_crtc_vblank_get(crtc) == 0)
+	/* Recheck live vblank enable state under event_lock: a retained vblank ref
+	 * does not prevent a concurrent drm_crtc_vblank_off(), so only arm when a
+	 * fresh drm_crtc_vblank_get() succeeds (consuming that fresh ref); otherwise
+	 * send immediately. Drop the previously retained ref on both paths. */
+	if (drm_crtc_vblank_get(crtc) == 0)
 		drm_crtc_arm_vblank_event(crtc, e);
 	else
 		drm_crtc_send_vblank_event(crtc, e);
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	if (has_vblank_ref)
+		drm_crtc_vblank_put(crtc);
 }
 
 static void nv_rs_crtc_take_pending_locked(struct nv_rs_drm_crtc *nv_crtc,
@@ -5273,8 +5293,9 @@ static void nv_rs_drm_retry_active_retained(struct nv_rs_drm_device *nv_dev)
 		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
 
 		if (nv_rs_crtc_has_retiring_fbs(nv_crtc))
-			(void)nv_rs_crtc_try_retire_latched(nv_dev, nv_crtc,
-							    &retired_to_put);
+			(void)nv_rs_crtc_try_retire_latched_ex(nv_dev, nv_crtc,
+							       &retired_to_put,
+							       true);
 		if (nv_crtc->pending_event != NULL)
 			has_live_client_event = true;
 		if (READ_ONCE(nv_crtc->disable_pending) ||

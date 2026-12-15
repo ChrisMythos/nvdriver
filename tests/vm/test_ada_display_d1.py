@@ -538,8 +538,10 @@ int run_tests(void) {
             alloc_dev_fn.index("atomic_set(&f->abi_established, 1);"),
         )
         self.assertIn("nv_rs_drm_schedule_retained_retry(nv_dev, true);", rel_prime)
-        self.assertIn("verify_stage2_matches_running_srcversion", reload_stage1)
+        self.assertIn("verify_stage2_matches_running_srcversion 0", reload_stage1)
+        self.assertIn("verify_stage2_matches_running_srcversion 1", reload_stage1)
         self.assertIn("stage_and_verify_stage2_rollback", reload_stage1)
+        self.assertIn("mutex_trylock(&nv_rs_kms_lock)", extract_function(ms, "static int kms_poll_head_latched("))
         self.assertIn('"nv_rs_kms_get_ops_v2"', reload_stage1)
         self.assertIn('"nv_rs_kms_get_ops"', reload_stage1)
         self.assertIn("awk -v sym=", reload_stage1)
@@ -1390,6 +1392,7 @@ int run_tests(void) {{
         has_ret_fn = extract_function(drm, "static bool nv_rs_crtc_has_retiring_fbs(")
         crtc_chk_fn = extract_function(drm, "static int nv_rs_crtc_atomic_check(")
         drain_ret_fn = extract_function(drm, "static void nv_rs_crtc_drain_retiring_fbs_locked(")
+        try_ret_ex_fn = extract_function(drm, "static int nv_rs_crtc_try_retire_latched_ex(")
         try_ret_fn = extract_function(drm, "static int nv_rs_crtc_try_retire_latched(")
         ret_flush_fn = extract_function(drm, "static void nv_rs_crtc_retire_on_flush(")
         swap_fn = extract_function(drm, "static void nv_rs_crtc_swap_pinned_fbs(")
@@ -1793,6 +1796,7 @@ static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *d, bool m
 {has_pin_fn}
 {has_ret_fn}
 {drain_ret_fn}
+{try_ret_ex_fn}
 {try_ret_fn}
 {ret_flush_fn}
 {swap_fn}
@@ -2211,6 +2215,36 @@ int run_pin_test(void) {{
                 dev3.crtcs[0].pinned_primary_fb != &fb_e.base || fb_e.base.refs != 2)
                 return 45;
 
+            /* Concurrent drm_crtc_vblank_off() (drm_crtc_vblank_get -> -EINVAL) while
+             * delivering latch-confirmed event MUST send immediately (not arm) and still
+             * drop the previously retained vblank reference (vblank_refcount -> 0)! */
+            {{
+                struct drm_pending_vblank_event off_ev = {{
+                    .base = {{ .file_priv = &fake_file }},
+                }};
+                commit_rc = -EBUSY;
+                poll_latch_rc = -EAGAIN;
+                vblank_get_rc = 0;
+                event_arm_calls = 0;
+                event_send_calls = 0;
+                ev_cs.base.event = &off_ev;
+                if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
+                    return 59;
+                nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
+                commit_rc = 0;
+                nv_rs_drm_retry_active_retained(&dev3);
+                if (!dev3.crtcs[0].pending_flip_awaiting_latch || vblank_refcount != 1)
+                    return 60;
+                /* Now simulate concurrent drm_crtc_vblank_off() right as latch confirms! */
+                poll_latch_rc = 0;
+                vblank_get_rc = -EINVAL;
+                nv_rs_drm_retry_active_retained(&dev3);
+                vblank_get_rc = 0;
+                if (dev3.crtcs[0].pending_event != NULL || dev3.crtcs[0].pending_flip_vblank_ref ||
+                    event_arm_calls != 0 || event_send_calls != 1 || vblank_refcount != 0)
+                    return 61;
+            }}
+
             /* Client close while awaiting latch MUST release held vblank ref (vblank_refcount -> 0)! */
             {{
                 struct drm_pending_vblank_event close_ev = {{
@@ -2283,6 +2317,30 @@ int run_pin_test(void) {{
                     return 58;
                 /* Re-pin fb_e so the following disable retention test exercises ref drop. */
                 nv_rs_crtc_retire_on_flush(&dev3.crtcs[0], &fb_e.base, NULL, NULL, NULL);
+                /* Verify retry worker retires retiring_fbs using non-sleeping poll_head_latched
+                 * (wait_latch_calls == 0), retaining FB while pending and retiring once latched! */
+                {{
+                    struct drm_framebuffer fb_old_r = {{ .refs = 1 }};
+                    struct nv_rs_retiring_fb *rnode = kzalloc(sizeof(*rnode), GFP_KERNEL);
+                    if (!rnode)
+                        return 62;
+                    INIT_LIST_HEAD(&rnode->link);
+                    rnode->fb = &fb_old_r;
+                    rnode->seq = ++dev3.crtcs[0].retire_seq;
+                    list_add_tail(&rnode->link, &dev3.crtcs[0].retiring_fbs);
+                    poll_latch_rc = -EAGAIN;
+                    poll_latch_calls = 0;
+                    wait_latch_calls = 0;
+                    nv_rs_drm_retry_active_retained(&dev3);
+                    if (poll_latch_calls != 1 || wait_latch_calls != 0 || fb_old_r.refs != 1)
+                        return 63;
+                    poll_latch_rc = 0;
+                    poll_latch_calls = 0;
+                    wait_latch_calls = 0;
+                    nv_rs_drm_retry_active_retained(&dev3);
+                    if (poll_latch_calls != 1 || wait_latch_calls != 0 || fb_old_r.refs != 0)
+                        return 64;
+                }}
                 poll_latch_rc = 0;
             }}
 
