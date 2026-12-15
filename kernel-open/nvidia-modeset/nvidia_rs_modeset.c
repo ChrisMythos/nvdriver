@@ -7088,8 +7088,22 @@ static int kms_hw_disable_head(struct nv_rs_kms_device *dev, u32 head,
 		hs->hw_disable_pending = true;
 		return -EBUSY;
 	}
-	if (prev_dpy != 0)
-		kms_set_monitor_power_gsp(dev, prev_dpy, false);
+	if (prev_dpy != 0U) {
+		if (hs->hw_dsc_enabled) {
+			/* Keep sink DSC / GPU FEC / FEC_READY teardown queued and
+			 * defer DPMS off until DSC teardown completes (matching
+			 * kms_hw_disable_head_commit), so retries after an
+			 * unconfirmed root RM_FREE never drop DSC cleanup or power
+			 * the sink off ahead of DPCD 0x00160/0x00120 writes. */
+			kms_dp_mark_dsc_cleanup(dev, prev_dpy, prev_dpy, prev_dpy);
+			dev->dsc_pending_power_off_mask |= prev_dpy;
+			hs->hw_pending_cleanup_dpy_mask |= prev_dpy;
+			hs->hw_dsc_enabled = false;
+			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
+		} else {
+			kms_set_monitor_power_gsp(dev, prev_dpy, false);
+		}
+	}
 	hs->hw_active = false;
 	hs->hw_modeset_retry = false;
 	hs->hw_win_blanked = false;
