@@ -144,8 +144,6 @@ typedef int64_t s64;
 typedef struct {{ int64_t counter; }} atomic64_t;
 static inline int64_t atomic64_read(const atomic64_t *v) {{ return v->counter; }}
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
-static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
-static inline void writel(u32 v, void *p) {{ (void)v; (void)p; }}
 static inline u64 nv_rs_modeset_hw_vblank_seq(u32 gpu_id, u32 head) {{ (void)gpu_id; (void)head; return 0ULL; }}
 
 struct nv_rs_kms_mode_timings {{
@@ -156,9 +154,13 @@ struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_o
 struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
 struct nv_rs_dp_link_prep {{ u32 dummy; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
+#define NV_RS_KMS_ELD_MAX_BYTES 96U
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 struct nv_rs_kms_head_state {{
-    bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
+    bool hw_active, hw_detach_pending, hw_scanout_armed, hw_win_blanked, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
+    u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
+    u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     int vblank_irq_slot;
     u64 hw_cursor_handle_id;
     atomic64_t hw_vblank_seq;
@@ -181,11 +183,12 @@ struct nv_rs_kms_device {{
 struct nv_rs_kms_head_commit {{
     u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
     u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
-    u8 tearing, primary_submitted;
+    u8 tearing, primary_submitted, cursor_submitted;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     s32 cursor_x, cursor_y;
     u32 cursor_w, cursor_h;
+    u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
 }};
 
 static u32 hblank_delay_writes = 0U;
@@ -208,6 +211,14 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
     }}
 }}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{ (void)c; (void)put; }}
+static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; return true; }}
+static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
+    (void)d; (void)hs; (void)pre_modeset;
+}}
+static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 head, struct nv_rs_kms_head_state *hs,
+                                  const struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)head; (void)hs; (void)c;
+}}
 static int kms_validate_mode_locked(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u32 sor,
                                     const struct nv_rs_kms_mode_timings *m, u32 fmt) {{
     (void)d; (void)dpy; (void)ct; (void)sor; (void)m; (void)fmt; return 0;
@@ -445,6 +456,10 @@ static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
     if (off == 0U)
         return saw_core_kick && put != 0U && put == core_kicked_put;
     return false;
+}}
+
+static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
+    (void)d; (void)hs; (void)pre_modeset;
 }}
 
 {c9_plus_fn}

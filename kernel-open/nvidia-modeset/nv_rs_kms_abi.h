@@ -21,6 +21,7 @@ struct module;
 #define NV_RS_KMS_MAX_HEADS        4
 #define NV_RS_KMS_MAX_CONNECTORS  16
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
+#define NV_RS_KMS_ELD_MAX_BYTES    96U
 
 /* Exact 580.178.04 /dev/nvidia-modeset ioctl wrapper (nvkms-ioctl.h). */
 struct nv_rs_nvkms_ioctl_params {
@@ -231,7 +232,7 @@ struct nv_rs_kms_head_commit {
 	u8  enable;
 	u8  tearing;
 	u8  primary_submitted; /* Out: 1 iff KMS submitted a primary ISO0 replacement */
-	u8  pad;
+	u8  cursor_submitted;  /* Out: 1 iff KMS submitted a Core cursor update */
 	u64 hw_vblank_seq;     /* Out: head's hardware vblank sequence at submission */
 	struct nv_rs_kms_mode_timings mode;
 	struct nv_rs_kms_memory *primary_mem;
@@ -247,6 +248,10 @@ struct nv_rs_kms_head_commit {
 	s32 cursor_y;
 	u32 cursor_w;
 	u32 cursor_h;
+	u8  audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
+	u8  audio_eld_len;
+	u8  audio_max_freq;
+	u8  audio_pad[2];
 };
 
 struct nv_rs_kms_device;
@@ -340,8 +345,13 @@ struct nv_rs_kms_ops {
 	int (*revoke_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				  u32 dpy_id, u32 type);
 	void (*release_issuer_permissions)(u64 issuer_id);
+	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
+			       struct nv_rs_kms_memory *mem);
 };
 
-int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops);
+#define NV_RS_KMS_ABI_VERSION      2U
+
+int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
+			 size_t ops_size, size_t head_commit_size);
 
 #endif /* _NV_RS_KMS_ABI_H_ */
