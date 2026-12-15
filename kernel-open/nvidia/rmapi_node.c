@@ -2869,6 +2869,45 @@ static noinline bool nv_rs_rmapi_pool_fit_fresh(u64 need, bool user_pinned)
     return nv_rs_rmapi_trim_pools_to(target, total_pool);
 }
 
+/* Protected by `nv_rs_rmapi_alloc_lock`: records the last required extra-charge
+ * shortfall (from PFN-index admission in `nv_rs_rmapi_alloc_ensure_sorted_pfns` or
+ * `nv_rs_rmapi_dma_map_ensure_sorted_pfns`) so outer sleepable DMA-map entry points
+ * can drop the lock, trim idle WB/PAT pool pages to fit, and retry with a bound. */
+static u64 nv_rs_rmapi_extra_charge_need;
+static bool nv_rs_rmapi_extra_charge_user_pinned;
+
+static bool nv_rs_rmapi_charge_extra_locked(u64 charge, bool user_pinned)
+{
+    if (nv_rs_alloc_reg_charge_extra(charge, user_pinned, nv_rs_rmapi_total_pool_pages(),
+                                     nv_rs_rmapi_total_max_pages(),
+                                     nv_rs_rmapi_memory_max_pages()))
+        return true;
+    nv_rs_rmapi_extra_charge_need = charge;
+    nv_rs_rmapi_extra_charge_user_pinned = user_pinned;
+    return false;
+}
+
+/* Attempts a bounded WB/PAT pool trim when a required PFN-index charge failed with
+ * NO_MEMORY. Caller must have already dropped `nv_rs_rmapi_alloc_lock` and unwound any
+ * unpublished DMA mapping (passing `fresh_map = dm->charge - dm->reserved` refunded by
+ * that unwind so the trim frees headroom for both the map and the index together). */
+static bool nv_rs_rmapi_extra_charge_try_reclaim(u32 status, int *attempt,
+                                                 u64 fresh_map, bool dm_user_pinned,
+                                                 u64 extra_need, bool extra_pinned)
+{
+    u64 trim_need;
+    bool trim_pinned;
+
+    if (status != NV_RS_STATUS_NO_MEMORY || *attempt >= 2 || !extra_need)
+        return false;
+    trim_need = (U64_MAX - fresh_map < extra_need) ? U64_MAX : fresh_map + extra_need;
+    trim_pinned = extra_pinned && (!fresh_map || dm_user_pinned);
+    if (!nv_rs_rmapi_pool_fit_fresh(trim_need, trim_pinned))
+        return false;
+    (*attempt)++;
+    return true;
+}
+
 /* A pool that fills the driver's own cap leaves no room for the fresh pages an admission also needs - a record's DMA
  * map - and nothing else reclaims it: retained pages are a cache, and -1 retention never trims them on client close, so
  * every such admission would be refused until the module unloads. The pool is therefore trimmed to the target the
@@ -5733,9 +5772,7 @@ static int nv_rs_rmapi_alloc_ensure_sorted_pfns(struct nv_rs_rmapi_alloc *alloc)
     if (alloc->count > SIZE_MAX / sizeof(*pfns))
         return -ENOMEM;
     charge = nv_rs_rmapi_pfn_array_pages(alloc->count);
-    if (!nv_rs_alloc_reg_charge_extra(charge, alloc->user_pinned, nv_rs_rmapi_total_pool_pages(),
-                                      nv_rs_rmapi_total_max_pages(),
-                                      nv_rs_rmapi_memory_max_pages()))
+    if (!nv_rs_rmapi_charge_extra_locked(charge, alloc->user_pinned))
         return -ENOMEM;
     pfns = kvmalloc_array((size_t)alloc->count, sizeof(*pfns), GFP_KERNEL_ACCOUNT);
     if (!pfns) {
@@ -5826,9 +5863,7 @@ static int nv_rs_rmapi_dma_map_ensure_sorted_pfns(struct nv_rs_rmapi_dma_map *dm
     if (dm->mapped_pages_count > SIZE_MAX / sizeof(*pfns))
         return -ENOMEM;
     charge = nv_rs_rmapi_pfn_array_pages(dm->mapped_pages_count);
-    if (!nv_rs_alloc_reg_charge_extra(charge, dm->user_pinned, nv_rs_rmapi_total_pool_pages(),
-                                      nv_rs_rmapi_total_max_pages(),
-                                      nv_rs_rmapi_memory_max_pages()))
+    if (!nv_rs_rmapi_charge_extra_locked(charge, dm->user_pinned))
         return -ENOMEM;
     pfns = kvmalloc_array((size_t)dm->mapped_pages_count, sizeof(*pfns), GFP_KERNEL_ACCOUNT);
     if (!pfns) {
@@ -6560,8 +6595,11 @@ static void nv_rs_rmapi_dma_map_build_pfn_bits(struct nv_rs_rmapi_alloc *alloc,
 {
     u64 i, words;
 
-    if (nv_rs_rmapi_alloc_ensure_sorted_pfns(alloc) ||
-        alloc->sorted_pfn_count == alloc->count)
+    if (nv_rs_rmapi_alloc_ensure_sorted_pfns(alloc)) {
+        nv_rs_rmapi_extra_charge_need = 0;
+        return;
+    }
+    if (alloc->sorted_pfn_count == alloc->count)
         return;
     words = BITS_TO_LONGS(alloc->sorted_pfn_count);
     dm->mapped_pfn_ranks = nv_rs_rmapi_dma_map_alloc_pfn_index(dm, dm->count + words);
@@ -7542,12 +7580,19 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
 
     if (!dma_out)
         return NV_RS_STATUS_INVALID_ARGUMENT;
+
+retry_dev:
+    dm = NULL;
+    created = false;
+    rc = 0;
     dev = nv_rs_rmapi_gpu_device_get(gpu_id);
-    if (dev)
+    if (dev && !attempt)
         nv_rs_rmapi_gpu_ensure_default_dma(gpu_id);
 
 retry_lookup:
     mutex_lock(&nv_rs_rmapi_alloc_lock);
+    nv_rs_rmapi_extra_charge_need = 0;
+    nv_rs_rmapi_extra_charge_user_pinned = false;
     alloc = nv_rs_rmapi_alloc_find(token);
     if (!alloc || page_index >= alloc->count) {
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -7592,9 +7637,16 @@ retry_lookup:
 
         pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, req_start, req_count);
         if (pend != 0) {
+            u64 extra_need = nv_rs_rmapi_extra_charge_need;
+            bool extra_pinned = nv_rs_rmapi_extra_charge_user_pinned;
+            u32 pend_rc = pend < 0 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_BUSY_RETRY;
+
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             put_device(dev);
-            return pend < 0 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_BUSY_RETRY;
+            if (nv_rs_rmapi_extra_charge_try_reclaim(pend_rc, &attempt, 0, true,
+                                                     extra_need, extra_pinned))
+                goto retry_dev;
+            return pend_rc;
         }
         /* Reject mixed coherent + non-coherent/bounced states and multiple bounced mappings
          * across both pinned and unpinned allocations (including physical-page aliases) so
@@ -7603,8 +7655,14 @@ retry_lookup:
         admit_rc = nv_rs_rmapi_dma_can_admit_range_locked(alloc, NULL, req_start, req_count,
                                                           dev_needs_sync);
         if (admit_rc != 0) {
+            u64 extra_need = nv_rs_rmapi_extra_charge_need;
+            bool extra_pinned = nv_rs_rmapi_extra_charge_user_pinned;
+
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             put_device(dev);
+            if (nv_rs_rmapi_extra_charge_try_reclaim(admit_rc, &attempt, 0, true,
+                                                     extra_need, extra_pinned))
+                goto retry_dev;
             return admit_rc;
         }
         /* What the map costs - the encoded addresses and, for a range of more than one page, the scatterlist of the
@@ -7619,8 +7677,8 @@ retry_lookup:
                                         nv_rs_rmapi_memory_max_pages(), &reserved)) {
             u64 fresh_need = nv_rs_alloc_reg_map_fresh_need(alloc->token, map_pages);
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
-            if (!attempt && fresh_need && nv_rs_rmapi_pool_fit_fresh(fresh_need, user_pinned)) {
-                attempt = 1;
+            if (attempt < 2 && fresh_need && nv_rs_rmapi_pool_fit_fresh(fresh_need, user_pinned)) {
+                attempt++;
                 goto retry_lookup;
             }
             put_device(dev);
@@ -7660,6 +7718,7 @@ retry_lookup:
                 if (whole_rc != 0)
                     try_whole = false;
             }
+            nv_rs_rmapi_extra_charge_need = 0;
         }
         /* The whole-allocation path is attempted whenever it applies: its scatterlist was admitted with the record,
          * and the per-page fallback can lose the DMA adjacency a display span needs (nv_rs_rmapi_dma_map_pages). When
@@ -7690,9 +7749,19 @@ retry_lookup:
                             nv_rs_rmapi_dma_unmap_whole_discard(dm);
                             dm_needs_sync = false;
                             whole_mapped = false;
+                            nv_rs_rmapi_extra_charge_need = 0;
                         } else {
+                            u64 extra_need = nv_rs_rmapi_extra_charge_need;
+                            bool extra_pinned = nv_rs_rmapi_extra_charge_user_pinned;
+                            u64 fresh_map = dm->charge - dm->reserved;
+                            bool dm_pinned = dm->user_pinned;
+
                             nv_rs_rmapi_dma_map_unmap_pending_unlock(alloc, dm,
                                                                      DMA_ATTR_SKIP_CPU_SYNC);
+                            if (nv_rs_rmapi_extra_charge_try_reclaim(admit_rc, &attempt, fresh_map,
+                                                                     dm_pinned, extra_need,
+                                                                     extra_pinned))
+                                goto retry_dev;
                             return admit_rc;
                         }
                     }
@@ -7806,15 +7875,31 @@ retry_lookup:
         *dma_out = dm->encoded[page_index] - 1;
     }
     if (rc && created) {
+        u64 extra_need = nv_rs_rmapi_extra_charge_need;
+        bool extra_pinned = nv_rs_rmapi_extra_charge_user_pinned;
+        u64 fresh_map = dm->charge - dm->reserved;
+        bool dm_pinned = dm->user_pinned;
+
         /* This call created the map and failed: remove it from the registry and unmap any
          * mappings it populated with DMA_ATTR_SKIP_CPU_SYNC (publishing it on
          * `nv_rs_rmapi_pending_unmap_list` across the unlocked unmap) rather than retaining
          * a partially-mapped or empty record. */
         nv_rs_dma_reg_remove(alloc, gpu_id, dev);
         nv_rs_rmapi_dma_map_unmap_pending_unlock(alloc, dm, DMA_ATTR_SKIP_CPU_SYNC);
+        if (nv_rs_rmapi_extra_charge_try_reclaim(rc, &attempt, fresh_map, dm_pinned,
+                                                 extra_need, extra_pinned))
+            goto retry_dev;
         return rc;
     }
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    {
+        u64 extra_need = nv_rs_rmapi_extra_charge_need;
+        bool extra_pinned = nv_rs_rmapi_extra_charge_user_pinned;
+
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (nv_rs_rmapi_extra_charge_try_reclaim(rc, &attempt, 0, true,
+                                                 extra_need, extra_pinned))
+            goto retry_dev;
+    }
     return rc;
 }
 
@@ -7920,13 +8005,27 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 cou
 
     if (!dmas_out || count == 0)
         return NV_RS_STATUS_INVALID_ARGUMENT;
+
+retry_dev:
+    dm = NULL;
+    created = false;
+    rc = 0;
+    memset(inline_bits, 0, sizeof(inline_bits));
+    newly_mapped_bits = NULL;
+    newly_mapped_count = 0;
+    prev_needs_sync = false;
+    prev_min_pfn = 0;
+    prev_max_pfn = 0;
+    prev_mapped_pages_count = 0;
     dev = nv_rs_rmapi_gpu_device_get(gpu_id);
-    if (dev)
+    if (dev && !attempt)
         nv_rs_rmapi_gpu_ensure_default_dma(gpu_id);
 
 retry_lookup:
     scan_budget = NV_RS_DMA_SCAN_BUDGET;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
+    nv_rs_rmapi_extra_charge_need = 0;
+    nv_rs_rmapi_extra_charge_user_pinned = false;
     alloc = nv_rs_rmapi_alloc_find(token);
     if (!alloc || start_page >= alloc->count || count > alloc->count - start_page) {
         mutex_unlock(&nv_rs_rmapi_alloc_lock);
@@ -7974,9 +8073,16 @@ retry_lookup:
 
         pend = nv_rs_rmapi_has_pending_dma_unmap_budget_locked(alloc, req_start, req_count, &scan_budget);
         if (pend != 0) {
+            u64 extra_need = nv_rs_rmapi_extra_charge_need;
+            bool extra_pinned = nv_rs_rmapi_extra_charge_user_pinned;
+            u32 pend_rc = pend < 0 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_BUSY_RETRY;
+
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             put_device(dev);
-            return pend < 0 ? NV_RS_STATUS_NO_MEMORY : NV_RS_STATUS_BUSY_RETRY;
+            if (nv_rs_rmapi_extra_charge_try_reclaim(pend_rc, &attempt, 0, true,
+                                                     extra_need, extra_pinned))
+                goto retry_dev;
+            return pend_rc;
         }
         /* Reject mixed coherent + non-coherent/bounced states and multiple bounced mappings
          * across both pinned and unpinned allocations (including physical-page aliases) so
@@ -7985,8 +8091,14 @@ retry_lookup:
         admit_rc = nv_rs_rmapi_dma_can_admit_range_budget_locked(alloc, NULL, req_start, req_count,
                                                                  dev_needs_sync, &scan_budget);
         if (admit_rc != 0) {
+            u64 extra_need = nv_rs_rmapi_extra_charge_need;
+            bool extra_pinned = nv_rs_rmapi_extra_charge_user_pinned;
+
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
             put_device(dev);
+            if (nv_rs_rmapi_extra_charge_try_reclaim(admit_rc, &attempt, 0, true,
+                                                     extra_need, extra_pinned))
+                goto retry_dev;
             return admit_rc;
         }
         /* This lookup maps page by page and builds no scatterlist, so it pays for the encoded addresses only; a
@@ -8000,8 +8112,8 @@ retry_lookup:
                                         nv_rs_rmapi_memory_max_pages(), &reserved)) {
             u64 fresh_need = nv_rs_alloc_reg_map_fresh_need(alloc->token, map_pages);
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
-            if (!attempt && fresh_need && nv_rs_rmapi_pool_fit_fresh(fresh_need, user_pinned)) {
-                attempt = 1;
+            if (attempt < 2 && fresh_need && nv_rs_rmapi_pool_fit_fresh(fresh_need, user_pinned)) {
+                attempt++;
                 goto retry_lookup;
             }
             put_device(dev);
@@ -8042,6 +8154,7 @@ retry_lookup:
                 if (whole_rc != 0)
                     try_whole = false;
             }
+            nv_rs_rmapi_extra_charge_need = 0;
         }
         /* As in nv_rs_rmapi_os_page_dma: false leaves dm->encoded all zero, and the contiguous or per-page
          * dma_map_page path below maps each page when it is asked for. A batched lookup then gets the same layout
@@ -8067,9 +8180,19 @@ retry_lookup:
                          * admission for only the requested batch pages. */
                         nv_rs_rmapi_dma_unmap_whole_discard(dm);
                         dm_needs_sync = false;
+                        nv_rs_rmapi_extra_charge_need = 0;
                     } else {
+                        u64 extra_need = nv_rs_rmapi_extra_charge_need;
+                        bool extra_pinned = nv_rs_rmapi_extra_charge_user_pinned;
+                        u64 fresh_map = dm->charge - dm->reserved;
+                        bool dm_pinned = dm->user_pinned;
+
                         nv_rs_rmapi_dma_map_unmap_pending_unlock(alloc, dm,
                                                                  DMA_ATTR_SKIP_CPU_SYNC);
+                        if (nv_rs_rmapi_extra_charge_try_reclaim(admit_rc, &attempt, fresh_map,
+                                                                 dm_pinned, extra_need,
+                                                                 extra_pinned))
+                            goto retry_dev;
                         return admit_rc;
                     }
                 }
@@ -8217,6 +8340,11 @@ retry_lookup:
     if (newly_mapped_bits && newly_mapped_bits != inline_bits)
         kvfree(newly_mapped_bits);
     if (rc && created) {
+        u64 extra_need = nv_rs_rmapi_extra_charge_need;
+        bool extra_pinned = nv_rs_rmapi_extra_charge_user_pinned;
+        u64 fresh_map = dm->charge - dm->reserved;
+        bool dm_pinned = dm->user_pinned;
+
         /* This call created the map and failed (either before mapping anything or mid-batch
          * after mapping earlier pages): detach it from the registry and unmap any mapped pages
          * with DMA_ATTR_SKIP_CPU_SYNC under pending-unmap publication so a failed batch never
@@ -8224,9 +8352,20 @@ retry_lookup:
          * and successful batches keep their entries. */
         nv_rs_dma_reg_remove(alloc, gpu_id, dev);
         nv_rs_rmapi_dma_map_unmap_pending_unlock(alloc, dm, DMA_ATTR_SKIP_CPU_SYNC);
+        if (nv_rs_rmapi_extra_charge_try_reclaim(rc, &attempt, fresh_map, dm_pinned,
+                                                 extra_need, extra_pinned))
+            goto retry_dev;
         return rc;
     }
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    {
+        u64 extra_need = nv_rs_rmapi_extra_charge_need;
+        bool extra_pinned = nv_rs_rmapi_extra_charge_user_pinned;
+
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        if (nv_rs_rmapi_extra_charge_try_reclaim(rc, &attempt, 0, true,
+                                                 extra_need, extra_pinned))
+            goto retry_dev;
+    }
     return rc;
 }
 
