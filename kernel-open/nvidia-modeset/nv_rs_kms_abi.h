@@ -21,6 +21,7 @@ struct module;
 #define NV_RS_KMS_MAX_HEADS        4
 #define NV_RS_KMS_MAX_CONNECTORS  16
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
+#define NV_RS_KMS_ELD_MAX_BYTES    96U
 
 /* Exact 580.178.04 /dev/nvidia-modeset ioctl wrapper (nvkms-ioctl.h). */
 struct nv_rs_nvkms_ioctl_params {
@@ -239,6 +240,10 @@ struct nv_rs_kms_head_commit {
 	s32 cursor_y;
 	u32 cursor_w;
 	u32 cursor_h;
+	u8  audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
+	u8  audio_eld_len;
+	u8  audio_max_freq;
+	u8  audio_pad[2];
 };
 
 struct nv_rs_kms_device;
@@ -332,6 +337,8 @@ struct nv_rs_kms_ops {
 	int (*revoke_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				  u32 dpy_id, u32 type);
 	void (*release_issuer_permissions)(u64 issuer_id);
+	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
+			       struct nv_rs_kms_memory *mem);
 
 	/* ABI v2 extensions (appended to preserve v1 prefix offsets): */
 	u32 abi_version;
@@ -375,25 +382,9 @@ struct nv_rs_kms_ops {
 	int (*poll_head_latched)(struct nv_rs_kms_device *dev, u32 head);
 };
 
-int nv_rs_kms_get_ops_v2(u32 abi_version, u32 ops_size,
-			 struct nv_rs_kms_ops *out_ops);
+#define NV_RS_KMS_ABI_VERSION      2U
 
-#ifdef __KERNEL__
-static inline int nv_rs_kms_get_ops(struct nv_rs_kms_ops *out_ops)
-{
-	int ret;
-
-	if (!out_ops)
-		return -EINVAL;
-	ret = nv_rs_kms_get_ops_v2(NV_RS_KMS_OPS_ABI_VERSION,
-				   (u32)sizeof(*out_ops), out_ops);
-	if (ret)
-		return ret;
-	if (out_ops->abi_version != NV_RS_KMS_OPS_ABI_VERSION ||
-	    out_ops->ops_size != (u32)sizeof(*out_ops))
-		return -EPROTO;
-	return 0;
-}
-#endif
+int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
+			 size_t ops_size, size_t head_commit_size);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

@@ -90,7 +90,11 @@ class AdaDisplayD1UnitTests(unittest.TestCase):
         kms_free_memory_entry, and kms_free_memory with mocks and assert zero leaks,
         slot-wrap collision safety, and retryable RM_FREE failure recovery."""
         source = MODESET_C.read_text(encoding="utf-8")
-        confirmed_fn = extract_function(source, "static inline bool kms_rm_free_confirmed(")
+        confirmed_fn = (
+            extract_function(source, "static inline bool kms_rm_free_status_confirmed(")
+            + "\n"
+            + extract_function(source, "static bool kms_rm_free_confirmed(")
+        )
         reserve_fn = extract_function(source, "static bool kms_reserve_fb_slot(")
         release_fn = extract_function(source, "static void kms_release_fb_slot(")
         sched_fn = extract_function(source, "static void kms_schedule_deferred_free_locked(")
@@ -190,9 +194,27 @@ struct nv_rs_kms_mem_entry {
     struct nv_rs_kms_memory mem;
     u64 export_token;
     u32 fb_slot;
+    u32 unconfirmed_ctxdma_handle;
     bool exported;
     bool deferred_free;
 };
+struct ida { u64 bits[1024]; };
+static inline int ida_alloc_range(struct ida *ida, unsigned int min, unsigned int max, int gfp) {
+    unsigned int s;
+    (void)gfp;
+    for (s = min; s <= max && s < 65536U; s++) {
+        u64 mask = 1ULL << (s & 63U);
+        if ((ida->bits[s >> 6] & mask) == 0ULL) {
+            ida->bits[s >> 6] |= mask;
+            return (int)s;
+        }
+    }
+    return -28;
+}
+static inline void ida_free(struct ida *ida, unsigned int id) {
+    if (id < 65536U)
+        ida->bits[id >> 6] &= ~(1ULL << (id & 63U));
+}
 /* #1272 dynamic BAR1 / sysmem-pin hooks used by kms_free_memory_entry. */
 static inline void put_page(struct page *p) { (void)p; }
 static inline void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { (void)m; }
@@ -215,8 +237,7 @@ struct nv_rs_kms_device {
     bool deferred_free_armed;
     unsigned long deferred_free_deadline;
     bool deferred_free_closing;
-    u32 fb_slot_next;
-    u64 fb_slot_bits[1024];
+    struct ida fb_slot_ida;
 };
 static int nv_rs_kms_wq_val = 1;
 static void *nv_rs_kms_wq = &nv_rs_kms_wq_val;
@@ -272,7 +293,7 @@ static u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client, u32 h_channel
     if (fail_bind_at > 0 && bind_calls == fail_bind_at) return 1;
     return 0;
 }
-static u32 kms_rm_free(u32 h_root, u32 h_parent, u32 h_old) {
+static u32 kms_rm_free_status(u32 h_root, u32 h_parent, u32 h_old) {
     (void)h_root; (void)h_parent;
     if ((h_old & 0xffff0000U) == NV_KMS_H_FB_CTX_BASE) {
         if (fail_free_ctx) return 0x17U;
@@ -304,7 +325,6 @@ int run_tests(void) {
     dev.win_ready[0] = true;
     dev.win_ready[1] = true;
     dev.caps.window_channel_class = 0xc67eU;
-    dev.fb_slot_next = 1U;
     INIT_LIST_HEAD(&dev.mem_list);
     INIT_LIST_HEAD(&dev.deferred_free_list);
 
@@ -352,11 +372,9 @@ int run_tests(void) {
     fail_bind_at = 0;
     if (live_mem_handles != 0 || live_ctx_handles != 0) return 14;
 
-    /* 5. Slot-wrap uniqueness: force fb_slot_next onto a live slot and assert no collision */
-    dev.fb_slot_next = 1U;
+    /* 5. Slot-wrap uniqueness: IDA never collides with a live slot */
     m1 = kms_import_dmabuf_dma(&dev, 0x300000000ULL, 4096, 0);
     if (!m1 || m1->rm_mem_handle != (NV_KMS_H_FB_MEM_BASE + 1U)) return 15;
-    dev.fb_slot_next = 1U; /* simulate 65,535-allocation wrap back onto slot 1 */
     m2 = kms_import_dmabuf_dma(&dev, 0x300010000ULL, 4096, 0);
     if (!m2 || m2->rm_mem_handle == m1->rm_mem_handle ||
         m2->rm_ctxdma_handle == m1->rm_ctxdma_handle)
@@ -368,8 +386,7 @@ int run_tests(void) {
     if (live_mem_handles != 2 || live_ctx_handles != 1 || m2->rm_mem_handle == 0 ||
         m2->rm_ctxdma_handle != 0)
         return 18;
-    /* Wrapping back onto m2's slot MUST skip m2 while RM_FREE is still pending */
-    dev.fb_slot_next = m2->rm_mem_handle - NV_KMS_H_FB_MEM_BASE;
+    /* Subsequent allocation MUST skip m2's slot while RM_FREE is still pending */
     m3 = kms_import_dmabuf_dma(&dev, 0x300020000ULL, 4096, 0);
     if (!m3 || m3->rm_mem_handle == m2->rm_mem_handle ||
         m3->rm_mem_handle == m1->rm_mem_handle)
@@ -508,7 +525,7 @@ int run_tests(void) {
         self.assertIn("__free_page(entry->mem.pages[j]);", page_loop)
         self.assertIn("if (nv_kms.readonly_probe && !readonly_probe)", drm_init)
         self.assertIn("readonly_probe = true;", drm_init)
-        rm_free_fn = extract_function(ms, "static u32 kms_rm_free(")
+        rm_free_fn = extract_function(ms, "static u32 kms_rm_free_status(")
         self.assertIn("cmd.status = 0xffffU;", rm_free_fn)
 
         # Scanout pinning & emergency quiesce on failed head disable / teardown
@@ -726,9 +743,10 @@ int run_tests(void) {
         self.assertIn("dev->hw_retired = true;", quiesce_fn)
         # KAPI ABI v2 version + size negotiation
         ops_v2 = extract_function(ms, "int nv_rs_kms_get_ops_v2(")
-        self.assertIn("abi_version != NV_RS_KMS_OPS_ABI_VERSION", ops_v2)
-        self.assertIn("ops_size != (u32)sizeof(*out_ops)", ops_v2)
-        self.assertIn("return -EPROTO;", ops_v2)
+        self.assertIn("abi_version != NV_RS_KMS_ABI_VERSION", ops_v2)
+        self.assertIn("ops_size != sizeof(*out_ops)", ops_v2)
+        self.assertIn("head_commit_size != sizeof(struct nv_rs_kms_head_commit)", ops_v2)
+        self.assertIn("return -EINVAL;", ops_v2)
 
         # Teardown safety: closing last handle of private fence context cancels active fences
         self.assertIn(".close        = nv_rs_gem_close_object,", drm)
@@ -1405,7 +1423,11 @@ int run_tests(void) {{
         ev_deliver_vbl_fn = extract_function(
             drm, "static void nv_rs_crtc_deliver_event_with_vblank_ref("
         )
-        take_pend_fn = extract_function(drm, "static void nv_rs_crtc_take_pending_locked(")
+        take_pend_fn = (
+            extract_function(drm, "static bool nv_rs_crtc_pending_latched_locked(")
+            + "\n"
+            + extract_function(drm, "static void nv_rs_crtc_take_pending_locked(")
+        )
         detach_comp_fn = extract_function(drm, "static void nv_rs_crtc_detach_event_completion(")
         complete_det_fn = extract_function(drm, "static void nv_rs_crtc_complete_detached(")
         cancel_ev_fn = extract_function(drm, "static void nv_rs_crtc_cancel_failed_event(")
@@ -1472,6 +1494,7 @@ static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *s, struct nv_rs_
 static int kms_grant_permissions(struct nv_rs_kms_device *d, u64 i, s32 f, u32 p, u32 t) {{ (void)d; (void)i; (void)f; (void)p; (void)t; return 0; }}
 static int kms_revoke_permissions(struct nv_rs_kms_device *d, u64 i, u32 p, u32 t) {{ (void)d; (void)i; (void)p; (void)t; return 0; }}
 static void kms_release_issuer_permissions(u64 i) {{ (void)i; }}
+static int kms_prepare_scanout(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m) {{ (void)d; (void)m; return 0; }}
 static struct nv_rs_kms_memory *kms_import_dmabuf_dma(struct nv_rs_kms_device *d, u64 a, u64 s, u8 b) {{ (void)d; (void)a; (void)s; (void)b; return NULL; }}
 static int kms_quiesce_device(struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
 static int kms_wait_head_latched(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return 0; }}
@@ -1482,12 +1505,12 @@ static u32 kms_get_ready_head_mask(struct nv_rs_kms_device *d) {{ (void)d; retur
 int run_ops_test(void) {{
     struct nv_rs_kms_ops ops;
     memset(&ops, 0xaa, sizeof(ops));
-    if (nv_rs_kms_get_ops_v2(1U, (u32)sizeof(ops), &ops) != -EPROTO) return 1;
-    if (nv_rs_kms_get_ops_v2(NV_RS_KMS_OPS_ABI_VERSION, (u32)sizeof(ops) - 8U, &ops) != -EPROTO) return 2;
+    if (nv_rs_kms_get_ops_v2(&ops, 1U, sizeof(ops), sizeof(struct nv_rs_kms_head_commit)) != -EINVAL) return 1;
+    if (nv_rs_kms_get_ops_v2(&ops, NV_RS_KMS_ABI_VERSION, sizeof(ops) - 8U, sizeof(struct nv_rs_kms_head_commit)) != -EINVAL) return 2;
     if (ops.abi_version != 0xaaaaaaaaU) return 3; /* untouched on mismatch */
-    if (nv_rs_kms_get_ops_v2(NV_RS_KMS_OPS_ABI_VERSION, (u32)sizeof(ops), &ops) != 0) return 4;
-    if (ops.abi_version != NV_RS_KMS_OPS_ABI_VERSION || ops.ops_size != (u32)sizeof(ops) ||
-        ops.readonly_probe != 1U || !ops.import_dmabuf_dma || !ops.quiesce_device ||
+    if (nv_rs_kms_get_ops_v2(&ops, NV_RS_KMS_ABI_VERSION, sizeof(ops), sizeof(struct nv_rs_kms_head_commit)) != 0) return 4;
+    if (ops.abi_version != NV_RS_KMS_ABI_VERSION || ops.ops_size != (u32)sizeof(ops) ||
+        ops.readonly_probe != 1U || !ops.prepare_scanout || !ops.import_dmabuf_dma || !ops.quiesce_device ||
         !ops.wait_head_latched || !ops.poll_head_latched || !ops.abandon_memory)
         return 5;
     {{
@@ -1821,6 +1844,7 @@ static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *d, bool m
 {cancel_ev_fn}
 {retry_ev_fn}
 {atomic_dis_fn}
+static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *c, struct nv_rs_kms_head_commit *cm) {{ (void)c; (void)cm; }}
 {flush_fn}
 {rel_prime_fn}
 {td_fn}
@@ -2402,6 +2426,50 @@ int run_pin_test(void) {{
                         vblank_refcount != 0 ||
                         event_send_calls != 1 || event_cancel_calls != 0)
                         return 68;
+                    /* PR #1241 PRRT_kwDOV-kH5s7EqSa3: if parked flip B latches BEFORE the
+                     * next nonblocking flip C arrives, superseding B must deliver B's OUT_FENCE
+                     * normally (event_send_calls++) instead of cancelling it with -EAGAIN. */
+                    {{
+                        struct completion async_comp_b = {{ 0 }}, async_comp_c = {{ 0 }};
+                        struct dma_fence async_fence_b = {{ .refs = 1 }}, async_fence_c = {{ .refs = 1 }};
+                        struct drm_pending_vblank_event async_ev_b = {{
+                            .base = {{
+                                .completion = &async_comp_b,
+                                .completion_release = mock_comp_release,
+                                .file_priv = NULL,
+                                .fence = &async_fence_b,
+                            }},
+                        }};
+                        struct drm_pending_vblank_event async_ev_c = {{
+                            .base = {{
+                                .completion = &async_comp_c,
+                                .completion_release = mock_comp_release,
+                                .file_priv = NULL,
+                                .fence = &async_fence_c,
+                            }},
+                        }};
+                        poll_latch_rc = -EAGAIN;
+                        event_send_calls = 0;
+                        event_cancel_calls = 0;
+                        ev_cs.base.event = &async_ev_b;
+                        if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
+                            return 69;
+                        nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
+                        if (!dev3.crtcs[0].pending_flip_awaiting_latch ||
+                            dev3.crtcs[0].pending_event != &async_ev_b ||
+                            async_comp_b.done != 1 || async_comp_b.released != 1)
+                            return 70;
+                        /* B latches before retry worker runs, then flip C arrives. */
+                        poll_latch_rc = 0;
+                        ev_cs.base.event = &async_ev_c;
+                        if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
+                            return 71;
+                        nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
+                        if (event_send_calls != 2 || event_cancel_calls != 0 ||
+                            dev3.crtcs[0].pending_event != NULL ||
+                            vblank_refcount != 0)
+                            return 72;
+                    }}
                     ev_cs.base.async_flip = false;
                 }}
                 poll_latch_rc = 0;
@@ -2535,7 +2603,11 @@ int run_pin_test(void) {{
         failure and frees slot only once RM confirms; (2) kms_teardown_hw_client refuses to
         free pushbuffer DMA backing or clear h_client when root RM_FREE fails."""
         ms = MODESET_C.read_text(encoding="utf-8")
-        confirmed_fn = extract_function(ms, "static inline bool kms_rm_free_confirmed(")
+        confirmed_fn = (
+            extract_function(ms, "static inline bool kms_rm_free_status_confirmed(")
+            + "\n"
+            + extract_function(ms, "static bool kms_rm_free_confirmed(")
+        )
         reserve_fn = extract_function(ms, "static bool kms_reserve_fb_slot(")
         release_fn = extract_function(ms, "static void kms_release_fb_slot(")
         free_entry_fn = extract_function(ms, "static int kms_free_memory_entry(")
@@ -2639,9 +2711,27 @@ struct nv_rs_kms_mem_entry {{
     struct nv_rs_kms_memory mem;
     u64 export_token;
     u32 fb_slot;
+    u32 unconfirmed_ctxdma_handle;
     bool exported;
     bool deferred_free;
 }};
+struct ida {{ u64 bits[1024]; }};
+static inline int ida_alloc_range(struct ida *ida, unsigned int min, unsigned int max, int gfp) {{
+    unsigned int s;
+    (void)gfp;
+    for (s = min; s <= max && s < 65536U; s++) {{
+        u64 mask = 1ULL << (s & 63U);
+        if ((ida->bits[s >> 6] & mask) == 0ULL) {{
+            ida->bits[s >> 6] |= mask;
+            return (int)s;
+        }}
+    }}
+    return -28;
+}}
+static inline void ida_free(struct ida *ida, unsigned int id) {{
+    if (id < 65536U)
+        ida->bits[id >> 6] &= ~(1ULL << (id & 63U));
+}}
 /* #1272 dynamic BAR1 / sysmem-pin hooks used by kms_free_memory_entry. */
 static inline void put_page(struct page *p) {{ (void)p; }}
 static inline void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) {{ (void)m; }}
@@ -2675,8 +2765,7 @@ struct nv_rs_kms_device {{
     bool deferred_free_armed;
     unsigned long deferred_free_deadline;
     bool deferred_free_closing;
-    u32 fb_slot_next;
-    u64 fb_slot_bits[1024];
+    struct ida fb_slot_ida;
 }};
 static int nv_rs_kms_wq_val = 1;
 static void *nv_rs_kms_wq = &nv_rs_kms_wq_val;
@@ -2728,7 +2817,7 @@ static u32 kms_rm_control(u32 c, u32 o, u32 cmd, void *p, u32 sz) {{
     (void)c; (void)o; (void)cmd; (void)p; (void)sz;
     return export_ctrl_st;
 }}
-static u32 kms_rm_free(u32 r, u32 p, u32 o) {{
+static u32 kms_rm_free_status(u32 r, u32 p, u32 o) {{
     (void)p;
     if (o == r)
         return free_root_st;
@@ -2741,6 +2830,7 @@ static u32 kms_rm_free(u32 r, u32 p, u32 o) {{
     live_tmp_handles--;
     return 0;
 }}
+static u32 kms_rm_free(u32 r, u32 p, u32 o) {{ return kms_rm_free_status(r, p, o); }}
 {confirmed_fn}
 {reserve_fn}
 {release_fn}
@@ -2765,7 +2855,6 @@ int run_r2_tests(void) {{
     dev.core_pb.os_handle = &dummy_core;
     dev.win_pb[0].os_handle = &dummy_win;
     dev.heads[0].crc_notifier_buf.os_handle = &dummy_crc;
-    dev.fb_slot_next = 1U;
     dev.deferred_free_backoff_ms = 50U;
     INIT_LIST_HEAD(&dev.mem_list);
     INIT_LIST_HEAD(&dev.deferred_free_list);
@@ -2777,13 +2866,13 @@ int run_r2_tests(void) {{
     if (live_tmp_handles != 1 || !list_empty(&dev.mem_list) ||
         list_empty(&dev.deferred_free_list) || !defer_work_pending ||
         defer_queue_calls != 1 || last_defer_delay != 50UL ||
-        (dev.fb_slot_bits[0] & (1ULL << 1)) == 0)
+        (dev.fb_slot_ida.bits[0] & (1ULL << 1)) == 0)
         return 2;
     /* Foreground retry while initial 50 ms work is still pending does NOT advance backoff */
     kms_retry_deferred_entries(&dev);
     if (live_tmp_handles != 1 || !defer_work_pending || defer_queue_calls != 1 ||
         dev.deferred_free_backoff_ms != 50U || last_defer_delay != 50UL ||
-        (dev.fb_slot_bits[0] & (1ULL << 1)) == 0)
+        (dev.fb_slot_ida.bits[0] & (1ULL << 1)) == 0)
         return 11;
     /* Dispatching the pending 50 ms worker item while still busy doubles backoff 50 -> 100 ms */
     defer_work_pending = false;
@@ -2795,7 +2884,7 @@ int run_r2_tests(void) {{
     if (kms_export_dmabuf_sgt_fd(&dev, &sgt, 4096, 11, NULL, NULL, NULL) != -EINVAL) return 3;
     if (live_tmp_handles != 2 || !list_empty(&dev.mem_list) ||
         !defer_work_pending || dev.deferred_free_backoff_ms != 50U || last_defer_delay != 50UL ||
-        (dev.fb_slot_bits[0] & ((1ULL << 1) | (1ULL << 2))) != ((1ULL << 1) | (1ULL << 2)))
+        (dev.fb_slot_ida.bits[0] & ((1ULL << 1) | (1ULL << 2))) != ((1ULL << 1) | (1ULL << 2)))
         return 4;
     /* Once RM_FREE returns OBJECT_NOT_FOUND (0x57), retry clears deferred entries, releases slots & resets backoff */
     free_tmp_st = 0x57U;
@@ -2803,7 +2892,7 @@ int run_r2_tests(void) {{
     if (kms_export_dmabuf_sgt_fd(&dev, &sgt, 4096, 12, NULL, NULL, NULL) != 0) return 5;
     if (live_tmp_handles != 0 || !list_empty(&dev.deferred_free_list) ||
         dev.deferred_free_backoff_ms != 50U ||
-        (dev.fb_slot_bits[0] & ((1ULL << 1) | (1ULL << 2) | (1ULL << 3))) != 0)
+        (dev.fb_slot_ida.bits[0] & ((1ULL << 1) | (1ULL << 2) | (1ULL << 3))) != 0)
         return 6;
 
     /* 2. Refused root RM_FREE keeps h_client, DMA, AND hw_teardown_unconfirmed = true */
@@ -2859,7 +2948,11 @@ int run_r2_tests(void) {{
             if line.startswith("#define NVDISP_")
             or line.startswith("#define NV_UDISP_CHANNEL_STRIDE")
         )
-        confirmed_fn = extract_function(ms, "static inline bool kms_rm_free_confirmed(")
+        confirmed_fn = (
+            extract_function(ms, "static inline bool kms_rm_free_status_confirmed(")
+            + "\n"
+            + extract_function(ms, "static bool kms_rm_free_confirmed(")
+        )
         release_fn = extract_function(ms, "static void kms_release_fb_slot(")
         free_entry_fn = extract_function(ms, "static int kms_free_memory_entry(")
         sched_fn = extract_function(ms, "static void kms_schedule_deferred_free_locked(")
@@ -2978,11 +3071,16 @@ static void writel_fake(u32 off, u32 v) {{
 
 static u32 rm_free_status = 0x17U;
 static int live_handles = 0;
-static u32 kms_rm_free(u32 c, u32 p, u32 o) {{
+static u32 kms_rm_free_status(u32 c, u32 p, u32 o) {{
     (void)c; (void)p; (void)o;
     if (rm_free_status != 0U) return rm_free_status;
     live_handles--;
     return 0U;
+}}
+struct ida {{ u64 bits[1024]; }};
+static inline void ida_free(struct ida *ida, unsigned int id) {{
+    if (id < 65536U)
+        ida->bits[id >> 6] &= ~(1ULL << (id & 63U));
 }}
 
 struct nv_rs_kms_memory {{
@@ -2997,6 +3095,7 @@ struct nv_rs_kms_mem_entry {{
     struct list_head link;
     struct nv_rs_kms_memory mem;
     u32 fb_slot;
+    u32 unconfirmed_ctxdma_handle;
     bool exported;
     bool deferred_free;
 }};
@@ -3027,7 +3126,7 @@ struct nv_rs_kms_device {{
     bool deferred_free_armed;
     unsigned long deferred_free_deadline;
     bool deferred_free_closing;
-    u64 fb_slot_bits[1024];
+    struct ida fb_slot_ida;
 }};
 
 {confirmed_fn}
@@ -3051,7 +3150,7 @@ int run_tests(void) {{
     dev.h_client = 0xc1d00001U;
     dev.num_heads = 1;
     dev.deferred_free_backoff_ms = 50U;
-    dev.fb_slot_bits[0] = (1ULL << 1) | (1ULL << 2);
+    dev.fb_slot_ida.bits[0] = (1ULL << 1) | (1ULL << 2);
     INIT_LIST_HEAD(&dev.mem_list);
     INIT_LIST_HEAD(&dev.deferred_free_list);
 
@@ -3068,7 +3167,7 @@ int run_tests(void) {{
     rm_free_status = 0x17U;
     kms_abandon_memory(&dev, &nat->mem);
     if (live_handles != 2 || !defer_pending || defer_calls != 1 ||
-        dev.deferred_free_list.next != &nat->link || (dev.fb_slot_bits[0] & (1ULL << 1)) == 0)
+        dev.deferred_free_list.next != &nat->link || (dev.fb_slot_ida.bits[0] & (1ULL << 1)) == 0)
         return 1;
 
     /* 2. PRIME kms_free_memory on -EBUSY stays on mem_list (caller-owned) */
@@ -3083,11 +3182,11 @@ int run_tests(void) {{
     defer_pending = false;
     kms_retry_deferred_entries_impl(&dev, true);
     if (live_handles != 1 || !list_empty(&dev.deferred_free_list) ||
-        (dev.fb_slot_bits[0] & (1ULL << 1)) != 0 ||
+        (dev.fb_slot_ida.bits[0] & (1ULL << 1)) != 0 ||
         dev.mem_list.next != &pri->link)
         return 4;
     if (kms_free_memory(&dev, &pri->mem) != 0 || live_handles != 0 ||
-        !list_empty(&dev.mem_list) || (dev.fb_slot_bits[0] & (1ULL << 2)) != 0)
+        !list_empty(&dev.mem_list) || (dev.fb_slot_ida.bits[0] & (1ULL << 2)) != 0)
         return 5;
 
     /* 4. kms_poll_head_latched_locked isolates PB idle vs ARMED match and skips BAR0 on pci_removed */
@@ -3298,7 +3397,14 @@ struct nv_rs_kms_device {{
     void *exit_park;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list, deferred_free_list;
+    int fb_slot_ida, scanout_bind_lock;
 }};
+static inline void ida_init(int *ida) {{ (void)ida; }}
+static inline void ida_destroy(int *ida) {{ (void)ida; }}
+static inline void mutex_destroy(int *m) {{ (void)m; }}
+static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre) {{
+    (void)d; (void)hs; (void)pre;
+}}
 
 static LIST_HEAD(nv_rs_kms_closing_devices);
 static LIST_HEAD(nv_rs_kms_retained_devices);
@@ -3328,7 +3434,7 @@ static void nv_rs_modeset_close_gpu(u32 g, void *sp) {{ (void)g; (void)sp; }}
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{ memset(b, 0, sizeof(*b)); }}
 static void kms_dma_release(struct nv_rs_modeset_dma_buf *b, u32 g, u32 c, bool f) {{ (void)g;(void)c;(void)f; memset(b, 0, sizeof(*b)); }}
 static u32 kms_rm_free_status(u32 r, u32 p, u32 o) {{ (void)r; (void)p; (void)o; return 0x65U; /* NV_ERR_TIMEOUT */ }}
-static bool kms_rm_free_confirmed(u32 st) {{ return st == 0U || st == 0x57U || st == 0x23U; }}
+static bool kms_rm_free_status_confirmed(u32 st) {{ return st == 0U || st == 0x57U || st == 0x23U; }}
 static u32 nvdisp_cursor_ctrl_disabled(const struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
 static bool nvdisp_pb_make_room(void *ctrl, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 need) {{ (void)ctrl;(void)pb;(void)put;(void)need; return true; }}
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{ (void)pb;(void)m;(void)d; *put += 8U; }}
@@ -3500,6 +3606,8 @@ struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz; u32 hdisplay, hsync_start, hsync_end, htotal;
     u32 vdisplay, vsync_start, vsync_end, vtotal; u32 flags;
 }};
+#define NV_RS_KMS_ELD_MAX_BYTES 96U
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 struct nv_rs_dp_dsc_plan {{ u8 dsc_enabled; }};
 struct nv_rs_kms_head_commit {{
     u32 head, dpy_id, connector_type, sor_index;
@@ -3508,17 +3616,27 @@ struct nv_rs_kms_head_commit {{
     struct nv_rs_kms_memory *primary_mem; u64 primary_dma_addr;
     u32 fb_width, fb_height, fb_pitch, fb_format, fb_offset; u64 fb_modifier;
     struct nv_rs_kms_memory *cursor_mem; s32 cursor_x, cursor_y; u32 cursor_w, cursor_h;
+    u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
 }};
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_modeset_retry, hw_win_owned, hw_win_blanked, hw_disable_pending;
     bool hw_ilut_armed, hw_crc_disarm_pending, hw_win_latch_pending, hw_cur_latch_pending;
-    bool hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready;
+    bool hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_pending_cleanup_dpy_mask, hw_dpy_id, hw_sor, hw_sor_proto, hw_fb_format, hw_cursor_w;
     u32 hw_latch_win_hi, hw_latch_win_lo, hw_latch_win_ctx, hw_latch_win_off;
+    u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
+    u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings hw_mode;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
 }};
+struct nv_rs_kms_device;
+static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre) {{
+    (void)d; (void)hs; (void)pre;
+}}
+static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 head, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)head; (void)hs; (void)c;
+}}
 struct nv_rs_kms_device {{
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     bool hw_teardown_unconfirmed, hw_quiescing, pci_removed;
@@ -4249,7 +4367,7 @@ int run_tests(void) {{
         )
 
         # Extract real driver functions
-        rm_conf_fn = extract_function(ms, "static inline bool kms_rm_free_confirmed(")
+        rm_conf_fn = extract_function(ms, "static inline bool kms_rm_free_status_confirmed(")
         retain_masks_fn = extract_function(ms, "static void kms_dp_retain_masks_locked(")
         retain_pend_fn = extract_function(ms, "static void kms_dp_retain_pending_cleanups(")
         rel_sess_fn = extract_function(ms, "static void kms_retained_session_release(")
@@ -4505,7 +4623,14 @@ struct nv_rs_kms_device {{
     int hotplug_irq_slot;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list, deferred_free_list;
+    int fb_slot_ida, scanout_bind_lock;
 }};
+static inline void ida_init(int *ida) {{ (void)ida; }}
+static inline void ida_destroy(int *ida) {{ (void)ida; }}
+static inline void mutex_destroy(int *m) {{ (void)m; }}
+static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre) {{
+    (void)d; (void)hs; (void)pre;
+}}
 
 struct nv_rs_kms_retained_dsc_cleanup {{
     bool active; u32 gpu_id, sink_mask, fec_mask, fec_ready_mask, power_off_mask;
@@ -4979,7 +5104,14 @@ struct nv_rs_kms_device {{
     void *exit_park;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list, deferred_free_list;
+    int fb_slot_ida, scanout_bind_lock;
 }};
+static inline void ida_init(int *ida) {{ (void)ida; }}
+static inline void ida_destroy(int *ida) {{ (void)ida; }}
+static inline void mutex_destroy(int *m) {{ (void)m; }}
+static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre) {{
+    (void)d; (void)hs; (void)pre;
+}}
 
 static LIST_HEAD(nv_rs_kms_closing_devices);
 static LIST_HEAD(nv_rs_kms_retained_devices);
@@ -5009,7 +5141,7 @@ static u32 kms_rm_free_status(u32 r, u32 p, u32 o) {{
         free_cur_mask |= (1 << (o - NV_KMS_H_CURSOR_CH_BASE));
     return 0U;
 }}
-static bool kms_rm_free_confirmed(u32 st) {{ return st == 0U || st == 0x57U || st == 0x23U; }}
+static bool kms_rm_free_status_confirmed(u32 st) {{ return st == 0U || st == 0x57U || st == 0x23U; }}
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *h) {{ (void)h; return false; }}
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {{ (void)d;(void)h; return true; }}
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ (void)d; return 0U; }}
@@ -5248,7 +5380,14 @@ struct nv_rs_kms_device {{
     void *exit_park;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list, deferred_free_list;
+    int fb_slot_ida, scanout_bind_lock;
 }};
+static inline void ida_init(int *ida) {{ (void)ida; }}
+static inline void ida_destroy(int *ida) {{ (void)ida; }}
+static inline void mutex_destroy(int *m) {{ (void)m; }}
+static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre) {{
+    (void)d; (void)hs; (void)pre;
+}}
 
 struct nv_rs_kms_retained_dsc_cleanup {{
     bool active; u32 gpu_id, sink_mask, fec_mask, fec_ready_mask, power_off_mask;
@@ -5283,7 +5422,7 @@ static void kms_stop_vblanks_and_irqs(struct nv_rs_kms_device *d) {{ (void)d; }}
 static void nv_rs_irq_stats_dump(void) {{}}
 static u32 nv_rs_modeset_gsp_detach_pushbuf(u32 g, u32 c, u32 cls, u32 inst) {{ (void)g;(void)c;(void)cls;(void)inst; return 0U; }}
 static u32 kms_rm_free_status(u32 r, u32 p, u32 o) {{ (void)r;(void)p;(void)o; return 0U; }}
-static bool kms_rm_free_confirmed(u32 st) {{ return st == 0U || st == 0x57U || st == 0x23U; }}
+static bool kms_rm_free_status_confirmed(u32 st) {{ return st == 0U || st == 0x57U || st == 0x23U; }}
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *h) {{ (void)h; return false; }}
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {{ (void)d;(void)h; return true; }}
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c) {{

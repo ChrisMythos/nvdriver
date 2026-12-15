@@ -31,6 +31,7 @@ typedef uint64_t u64;
 #define DRM_PLANE_TYPE_PRIMARY 1
 #define DRM_PLANE_TYPE_CURSOR 2
 #define DRM_PLANE_NO_SCALING (1 << 16)
+#define NV_RS_GEM_NVKMS 0
 #define NV_RS_GEM_DMABUF 2
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 struct list_head { struct list_head *next, *prev; };
@@ -79,9 +80,11 @@ struct drm_framebuffer {
 };
 struct scatterlist { u64 dma_addr; u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
+struct nv_rs_kms_device { int dummy; };
 struct nv_rs_kms_memory {
     u64 dma_addr; u64 dma_len; u8 is_bl; u8 no_scanout;
     u8 is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle;
+    int prepared;
 };
 struct nv_rs_prime_retain { struct list_head link; struct nv_rs_kms_memory *kms_mem; struct drm_gem_object *gem_obj; };
 struct nv_rs_gem_object {
@@ -90,7 +93,7 @@ struct nv_rs_gem_object {
 };
 struct nv_rs_drm_device {
     u64 modifiers[8];
-    void *kms_dev;
+    struct nv_rs_kms_device *kms_dev;
     struct { u32 display_present; u32 core_channel_class; u32 window_channel_class; } caps;
     bool removing;
     bool shutdown_done;
@@ -120,13 +123,15 @@ static int mock_import_calls;
 static int mock_free_calls;
 static int mock_quiesce_calls;
 static int mock_retry_calls;
+static int mock_prepare_scanout_rc = 0;
+static int mock_prepare_scanout_calls = 0;
 static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *nv_dev, bool made_progress) {
     (void)nv_dev; (void)made_progress;
     mock_retry_calls++;
 }
 static struct nv_rs_kms_memory mock_prime_mem;
 static struct nv_rs_kms_memory *mock_import_dmabuf_dma(
-    void *kms_dev, u64 dma_addr, u64 dma_len, u8 is_bl) {
+    struct nv_rs_kms_device *kms_dev, u64 dma_addr, u64 dma_len, u8 is_bl) {
     (void)kms_dev;
     mock_import_calls++;
     if (mock_import_fail)
@@ -138,29 +143,39 @@ static struct nv_rs_kms_memory *mock_import_dmabuf_dma(
     mock_prime_mem.rm_ctxdma_handle = mock_import_ctxdma_handle;
     return &mock_prime_mem;
 }
-static int mock_free_memory(void *kms_dev, struct nv_rs_kms_memory *mem) {
+static int mock_free_memory(struct nv_rs_kms_device *kms_dev, struct nv_rs_kms_memory *mem) {
     (void)kms_dev;
     assert(mem == &mock_prime_mem);
     mock_free_calls++;
     return mock_free_ret;
 }
-static int mock_quiesce_device(void *kms_dev) {
+static int mock_quiesce_device(struct nv_rs_kms_device *kms_dev) {
     (void)kms_dev;
     mock_quiesce_calls++;
     if (mock_quiesce_ret == 0)
         mock_free_ret = 0;
     return mock_quiesce_ret;
 }
+static int mock_prepare_scanout(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem) {
+    (void)dev;
+    mock_prepare_scanout_calls++;
+    if (mock_prepare_scanout_rc)
+        return mock_prepare_scanout_rc;
+    mem->prepared = 1;
+    return 0;
+}
 static struct {
-    struct nv_rs_kms_memory *(*import_dmabuf_dma)(void *, u64, u64, u8);
-    int (*free_memory)(void *, struct nv_rs_kms_memory *);
-    int (*quiesce_device)(void *);
-    u32 (*get_ready_head_mask)(void *);
+    struct nv_rs_kms_memory *(*import_dmabuf_dma)(struct nv_rs_kms_device *, u64, u64, u8);
+    int (*free_memory)(struct nv_rs_kms_device *, struct nv_rs_kms_memory *);
+    int (*quiesce_device)(struct nv_rs_kms_device *);
+    u32 (*get_ready_head_mask)(struct nv_rs_kms_device *);
+    int (*prepare_scanout)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
 } nv_kms = {
     .import_dmabuf_dma = mock_import_dmabuf_dma,
     .free_memory = mock_free_memory,
     .quiesce_device = mock_quiesce_device,
     .get_ready_head_mask = NULL,
+    .prepare_scanout = mock_prepare_scanout,
 };
 #define to_nv_drm_dev(dev) (&(dev)->nv)
 #define to_nv_gem(obj) ((struct nv_rs_gem_object *)(obj))
@@ -193,12 +208,13 @@ static void drm_gem_object_put(struct drm_gem_object *obj) { assert(obj->refs > 
 CASES = r'''
 static void check(unsigned int planes, unsigned int segments, u64 first_len, u64 size,
                   bool imported, int register_error, int scanout_error) {
-    struct drm_device dev = { .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID} };
+    struct nv_rs_kms_device kms_dev = { 0 };
+    struct drm_device dev = { .nv = { .kms_dev = &kms_dev, .modifiers = {0, DRM_FORMAT_MOD_INVALID} } };
     struct drm_format_info format = { .num_planes = planes, .hsub = 1, .vsub = 1 };
     struct scatterlist sg = {.len = first_len};
     struct sg_table sgt = {.nents = segments, .sgl = &sg};
     struct nv_rs_gem_object native = {.base.size = 8192};
-    struct nv_rs_gem_object buf = {.base.size = size, .kind = imported ? NV_RS_GEM_DMABUF : 0, .import_sgt = &sgt};
+    struct nv_rs_gem_object buf = {.base.size = size, .kind = imported ? NV_RS_GEM_DMABUF : NV_RS_GEM_NVKMS, .import_sgt = &sgt};
     struct drm_file file = { .objects = {&native, &buf} };
     struct drm_mode_fb_cmd2 cmd = {.width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
                                    .handles = {planes == 1 ? 2 : 1, 2}, .pitches = {256, 256}};
@@ -223,7 +239,7 @@ static void check_prime_import(u32 win_class, u64 mod, bool ro, bool import_fail
                                u32 import_ctxdma_handle, int fb_init_ret,
                                int exp_import_calls, int exp_free_calls,
                                u8 exp_is_bl, bool exp_prime_mem, int exp_scanout_err) {
-    int dummy_kms = 1;
+    struct nv_rs_kms_device dummy_kms = { 1 };
     struct drm_device dev = {
         .nv.modifiers = {0, 0x0300000000606014ULL, DRM_FORMAT_MOD_INVALID},
         .nv.kms_dev = &dummy_kms,
@@ -289,7 +305,7 @@ static void check_prime_import(u32 win_class, u64 mod, bool ro, bool import_fail
     mock_import_ctxdma_handle = 0x1234U;
 }
 static void check_prime_failed_free_retains_gem(void) {
-    int dummy_kms = 1;
+    struct nv_rs_kms_device dummy_kms = { 1 };
     struct drm_device dev = {
         .nv.modifiers = {0, DRM_FORMAT_MOD_INVALID},
         .nv.kms_dev = &dummy_kms,
@@ -448,6 +464,31 @@ int main(void) {
     check_prime_import(0xc67eU, 0ULL, false, false, 0x1234U, -ENOMEM, 1, 1, 0, false, 0);
     check_prime_import(0xc97eU, 0ULL, false, false, 0U, 0, 0, 0, 0, false, 0);
     check_prime_failed_free_retains_gem();
+    {
+        struct nv_rs_kms_device kms_dev = { 0 };
+        struct drm_device dev = { .nv = { .kms_dev = &kms_dev, .modifiers = {0, DRM_FORMAT_MOD_INVALID} } };
+        struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
+        struct nv_rs_kms_memory kmem = { .prepared = 0 };
+        struct nv_rs_gem_object nvkms = { .base.size = 8192, .kind = NV_RS_GEM_NVKMS, .kms_mem = &kmem };
+        struct drm_file file = { .objects = {&nvkms, NULL} };
+        struct drm_mode_fb_cmd2 cmd = {.width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
+                                       .handles = {1}, .pitches = {256}};
+        struct drm_framebuffer *fb;
+
+        mock_prepare_scanout_calls = 0;
+        mock_prepare_scanout_rc = -ENOMEM;
+        fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+        assert(fb == ERR_PTR(-ENOMEM));
+        assert(mock_prepare_scanout_calls == 1 && kmem.prepared == 0 && nvkms.base.refs == 0);
+
+        mock_prepare_scanout_rc = 0;
+        fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+        assert((intptr_t)fb > 0);
+        assert(mock_prepare_scanout_calls == 2 && kmem.prepared == 1 && nvkms.base.refs == 1);
+        drm_gem_object_put(fb->obj[0]);
+        free(fb);
+        assert(nvkms.base.refs == 0);
+    }
 }
 '''
 

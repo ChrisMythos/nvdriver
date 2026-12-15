@@ -441,6 +441,9 @@ struct nv_rs_drm_connector {
 	struct drm_connector base;
 	struct drm_encoder encoder;
 	struct nv_rs_kms_connector_info info;
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+	bool edid_has_audio;
+#endif
 };
 
 struct nv_rs_drm_device {
@@ -3299,6 +3302,18 @@ static struct drm_framebuffer *nv_rs_fb_create(
 				}
 			}
 		}
+	} else if (nv_fb->nv_gem->kind == NV_RS_GEM_NVKMS &&
+		   nv_fb->nv_gem->kms_mem) {
+		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+
+		if (nv_dev && nv_dev->kms_dev && nv_kms.prepare_scanout) {
+			ret = nv_kms.prepare_scanout(nv_dev->kms_dev,
+						     nv_fb->nv_gem->kms_mem);
+			if (ret) {
+				kfree(nv_fb);
+				goto err_put_objs;
+			}
+		}
 	}
 	for (i = 0; i < num_planes; i++)
 		nv_fb->base.obj[i] = objs[i];
@@ -4199,6 +4214,21 @@ static void nv_rs_crtc_deliver_event_with_vblank_ref(
 		drm_crtc_vblank_put(crtc);
 }
 
+/* Check whether a parked awaiting-latch flip has already latched in hardware
+ * before superseding its event; if so, deliver it normally (signaling its
+ * OUT_FENCE with success) instead of cancelling it with the stale -EAGAIN. */
+static bool nv_rs_crtc_pending_latched_locked(struct nv_rs_drm_device *nv_dev,
+					      struct nv_rs_drm_crtc *nv_crtc)
+{
+	if (!nv_crtc->pending_event || !nv_crtc->pending_flip_awaiting_latch)
+		return false;
+	if (!nv_dev || !nv_dev->kms_dev || readonly_probe)
+		return true;
+	if (!nv_kms.poll_head_latched)
+		return true;
+	return nv_kms.poll_head_latched(nv_dev->kms_dev, nv_crtc->head) == 0;
+}
+
 static void nv_rs_crtc_take_pending_locked(struct nv_rs_drm_crtc *nv_crtc,
 					   struct drm_pending_vblank_event **out_event,
 					   int *out_err,
@@ -4439,6 +4469,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct nv_rs_retiring_fb *stale_np = NULL, *stale_nc = NULL;
 	LIST_HEAD(retired);
 	bool stale_vblank_ref = false;
+	bool stale_latched = false;
 	int stale_err = -EIO;
 	int disable_rc;
 
@@ -4446,6 +4477,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
 	mutex_lock(&nv_crtc->cursor_lock);
 	mutex_lock(&nv_dev->teardown_retained_lock);
+	stale_latched = nv_rs_crtc_pending_latched_locked(nv_dev, nv_crtc);
 	nv_rs_crtc_take_pending_locked(nv_crtc, &stale_ev, &stale_err,
 				       &stale_p, &stale_c, &stale_np, &stale_nc,
 				       &stale_vblank_ref);
@@ -4456,8 +4488,12 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	mutex_unlock(&nv_dev->teardown_retained_lock);
 	mutex_unlock(&nv_crtc->cursor_lock);
 
-	if (stale_ev)
-		nv_rs_crtc_cancel_failed_event(crtc, stale_ev, stale_err);
+	if (stale_ev) {
+		if (stale_latched)
+			nv_rs_crtc_deliver_event(crtc, stale_ev, false);
+		else
+			nv_rs_crtc_cancel_failed_event(crtc, stale_ev, stale_err);
+	}
 	if (stale_vblank_ref)
 		drm_crtc_vblank_put(crtc);
 	kfree(stale_np);
@@ -4477,6 +4513,92 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	drm_crtc_vblank_off(crtc);
 }
 
+/* Extract highest CEA-861 SAD sample-rate code (1..7: 32..192 kHz) matching
+ * NVIDIA 580.178.04 nvkms-hdmi.c:GetMaxSampleRateExtBlock(), defaulting to
+ * 3 (48 kHz basic audio) when no SAD rate bits are present. */
+static u8 nv_rs_eld_max_freq_code(const u8 *eld, u32 len)
+{
+	u32 ver, mnl, sad_count, i;
+	u8 rate_mask = 0;
+
+	if (!eld || len < 20U)
+		return 3U;
+	ver = (eld[0] >> 3) & 0x1fU;
+	if (ver != 2U && ver != 31U)
+		return 3U;
+	mnl = eld[4] & 0x1fU;
+	if (mnl > 16U)
+		return 3U;
+	sad_count = (eld[5] >> 4) & 0x0fU;
+	for (i = 0; i < sad_count; i++) {
+		u32 off = 20U + mnl + i * 3U;
+
+		if (off + 2U >= len)
+			break;
+		if (eld[off] == 0U)
+			continue;
+		rate_mask |= eld[off + 1U] & 0x7fU;
+	}
+	for (i = 7U; i >= 1U; i--) {
+		if (rate_mask & (1U << (i - 1U)))
+			return (u8)i;
+	}
+	return 3U;
+}
+
+static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *nv_conn,
+					struct nv_rs_kms_head_commit *commit)
+{
+	struct drm_connector *conn = &nv_conn->base;
+	u8 raw[NV_RS_KMS_ELD_MAX_BYTES];
+	u32 ver, baseline_len, copy_len;
+
+	if (nv_conn->info.internal ||
+	    (nv_conn->info.type != NV_RS_KMS_CONN_HDMI &&
+	     nv_conn->info.type != NV_RS_KMS_CONN_DP))
+		return;
+#ifdef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+	if (!conn->display_info.has_audio)
+		return;
+#else
+	if (!nv_conn->edid_has_audio)
+		return;
+#endif
+
+#ifdef NV_RS_HAVE_DRM_CONN_ELD_MUTEX
+	mutex_lock(&conn->eld_mutex);
+#endif
+	memcpy(raw, conn->eld, sizeof(raw));
+#ifdef NV_RS_HAVE_DRM_CONN_ELD_MUTEX
+	mutex_unlock(&conn->eld_mutex);
+#endif
+
+	ver = (raw[0] >> 3) & 0x1fU;
+	baseline_len = 4U + (u32)raw[2] * 4U;
+	if ((ver != 2U && ver != 31U) || baseline_len < 20U)
+		return;
+
+	copy_len = min_t(u32, baseline_len, NV_RS_KMS_ELD_MAX_BYTES);
+	memset(commit->audio_eld, 0, sizeof(commit->audio_eld));
+	memcpy(commit->audio_eld, raw, copy_len);
+
+	/* Stock nvkms-hdmi.c:FillELDBuffer sets Conn_Type (bits [3:2]) and
+	 * Port_ID bytes 8..11 = displayId LE for HDA pin/device correlation. */
+	commit->audio_eld[5] = (commit->audio_eld[5] & ~0x0cU) |
+		((nv_conn->info.type == NV_RS_KMS_CONN_DP) ? (1U << 2) : 0U);
+	commit->audio_eld[8]  = (u8)(commit->dpy_id & 0xffU);
+	commit->audio_eld[9]  = (u8)((commit->dpy_id >> 8) & 0xffU);
+	commit->audio_eld[10] = (u8)((commit->dpy_id >> 16) & 0xffU);
+	commit->audio_eld[11] = (u8)((commit->dpy_id >> 24) & 0xffU);
+	commit->audio_eld[12] = 0;
+	commit->audio_eld[13] = 0;
+	commit->audio_eld[14] = 0;
+	commit->audio_eld[15] = 0;
+
+	commit->audio_eld_len = NV_RS_KMS_ELD_MAX_BYTES;
+	commit->audio_max_freq = nv_rs_eld_max_freq_code(commit->audio_eld, copy_len);
+}
+
 static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				    nv_rs_drm_atomic_state_t *state)
 {
@@ -4490,6 +4612,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	void (*retain_comp_release)(struct completion *) = NULL;
 	struct nv_rs_kms_head_commit commit;
 	bool stale_vblank_ref = false;
+	bool stale_latched = false;
 	bool need_retry = false;
 	int stale_err = -EIO;
 	int commit_rc = 0;
@@ -4514,6 +4637,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit.dpy_id = nv_conn->info.dpy_id;
 				commit.connector_type = nv_conn->info.type;
 				commit.sor_index = nv_conn->info.sor_index;
+				nv_rs_fill_commit_audio_eld(nv_conn, &commit);
 				break;
 			}
 		}
@@ -4581,6 +4705,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			 * after teardown nor install a pin after teardown finishes
 			 * checking pinned_primary_fb / pinned_cursor_fb. */
 			mutex_lock(&nv_dev->teardown_retained_lock);
+			stale_latched = nv_rs_crtc_pending_latched_locked(nv_dev, nv_crtc);
 			nv_rs_crtc_take_pending_locked(nv_crtc, &stale_ev, &stale_err,
 						       &stale_p, &stale_c,
 						       &stale_np, &stale_nc,
@@ -4692,6 +4817,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					 * and atomic_flush; deliver the event normally. */
 					commit_rc = 0;
 				} else {
+					stale_latched = nv_rs_crtc_pending_latched_locked(
+						nv_dev, nv_crtc);
 					nv_rs_crtc_take_pending_locked(
 						nv_crtc, &stale_ev, &stale_err,
 						&stale_p, &stale_c, &stale_np, &stale_nc,
@@ -4712,8 +4839,12 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	}
 
 	nv_rs_crtc_complete_detached(retain_comp, retain_comp_release);
-	if (stale_ev)
-		nv_rs_crtc_cancel_failed_event(crtc, stale_ev, stale_err);
+	if (stale_ev) {
+		if (stale_latched)
+			nv_rs_crtc_deliver_event(crtc, stale_ev, false);
+		else
+			nv_rs_crtc_cancel_failed_event(crtc, stale_ev, stale_err);
+	}
 	if (stale_vblank_ref)
 		drm_crtc_vblank_put(crtc);
 	kfree(stale_np);
@@ -4842,9 +4973,19 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 			count = drm_edid_connector_add_modes(connector);
 			drm_edid_free(drm_edid);
 		}
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+		nv_conn->edid_has_audio = drm_edid &&
+			edid_len >= (1U + (u32)edid_buf[0x7e]) * 128U &&
+			drm_detect_monitor_audio((const struct edid *)edid_buf);
+#endif
 #else
 		drm_connector_update_edid_property(connector, (const struct edid *)edid_buf);
 		count = drm_add_edid_modes(connector, (struct edid *)edid_buf);
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+		nv_conn->edid_has_audio =
+			edid_len >= (1U + (u32)edid_buf[0x7e]) * 128U &&
+			drm_detect_monitor_audio((const struct edid *)edid_buf);
+#endif
 #endif
 	} else {
 		/* A connected output may have lost its EDID since the previous probe. */
@@ -4852,6 +4993,9 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 		drm_edid_connector_update(connector, NULL);
 #else
 		drm_connector_update_edid_property(connector, NULL);
+#endif
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+		nv_conn->edid_has_audio = false;
 #endif
 	}
 	kfree(edid_buf);
@@ -5858,7 +6002,9 @@ static int __init nv_rs_drm_init(void)
 	int ret;
 
 	nv_rs_drm_exiting = false;
-	ret = nv_rs_kms_get_ops(&nv_kms);
+	ret = nv_rs_kms_get_ops_v2(&nv_kms, NV_RS_KMS_ABI_VERSION,
+				   sizeof(nv_kms),
+				   sizeof(struct nv_rs_kms_head_commit));
 	if (ret)
 		return ret;
 	if (readonly_probe && !nv_kms.readonly_probe) {

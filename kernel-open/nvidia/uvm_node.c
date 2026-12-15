@@ -50,6 +50,7 @@ extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
 extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
+extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
 extern bool nv_rs_uvm_drain_deferred_frees(void);
 extern u32 nv_rs_uvm_service_replayable_faults(u32 *pages_mapped_out, u32 *replays_out,
                                                u32 *cancelled_gpu_id_out,
@@ -443,6 +444,15 @@ void nv_rs_uvm_retire_pci_dma(struct device *dev)
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_retire_gpu_page_trees(dev);
     nv_rs_uvm_unmap_gpu_dev(dev);
+    mutex_unlock(&nv_rs_uvm_lock);
+}
+
+/* GA10x end (ga10x.rs) calls this under the RM API node lock, before the GPU's kernel-side video memory allocator
+ * and its BAR1 window go: page trees with tables there stop using them (same rmapi -> uvm order as elsewhere). */
+void nv_rs_uvm_vid_area_ending(u32 gpu_id)
+{
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_vid_area_lost(gpu_id);
     mutex_unlock(&nv_rs_uvm_lock);
 }
 
@@ -864,6 +874,20 @@ static struct miscdevice nv_rs_uvm_device = {
     .fops = &nv_rs_uvm_fops,
     .mode = 0666,
 };
+
+/* Stock 580.178.04 nvidia-uvm option (uvm_mmu.c:70-97): unset = video memory with a system memory fallback,
+ * sys = system memory. vid keeps the fallback here: tables made under .mmap cannot reach the video memory
+ * allocator. Other values keep the default, as in stock. */
+static char *uvm_page_table_location;
+module_param(uvm_page_table_location, charp, 0444);
+MODULE_PARM_DESC(uvm_page_table_location,
+                 "Set the location for UVM-allocated page tables. Choices are: vid, sys.");
+
+bool nv_rs_uvm_pt_location_vid(void);
+bool nv_rs_uvm_pt_location_vid(void)
+{
+    return !uvm_page_table_location || strcmp(uvm_page_table_location, "sys") != 0;
+}
 
 static bool uvm_sysfs_compat;
 module_param(uvm_sysfs_compat, bool, 0444);
