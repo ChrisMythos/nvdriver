@@ -361,6 +361,19 @@ pub trait Backend {
     ) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
     }
+    /// Backing access-permission preflight (e.g. rejecting writable `mapping_type` on a
+    /// `device_read_only` backing with `INVALID_ACCESS_TYPE`) before any overlapping external
+    /// mapping is removed or page tables are prepared.
+    fn external_alloc_access(
+        &mut self,
+        _gpu_va_space: u64,
+        _memory: &RmUserObject,
+        _length: u64,
+        _offset: u64,
+        _attributes: &MappingAttributes,
+    ) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
+    }
     /// `uvm_map_external_allocation_on_gpu` after its address checks, the bounds
     /// preflight, and the removal of overlapping mappings: placement,
     /// `GetExternalAllocPtes`, page-table writes and the TLB invalidate.
@@ -1815,6 +1828,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if !offset.is_multiple_of(PAGE_SIZE_4K) {
             return Ok(Err(status::INVALID_ARGUMENT));
         }
+        let access = backend.external_alloc_access(token, memory, length, offset, &attributes)?;
+        if access != status::OK {
+            return Ok(Err(access));
+        }
         Ok(Ok((gpu, token, attributes)))
     }
 
@@ -1880,6 +1897,30 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                             &memory,
                         )? {
                             return Ok(st);
+                        }
+                    }
+                    // Preflight bookkeeping table capacity across all target GPUs in execution
+                    // order before preparing any tables or removing any mappings.
+                    let mut checked_gpus = 0u32;
+                    let mut projected_maps = self.map_count;
+                    for index in 0..count as usize {
+                        let attributes =
+                            MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
+                        let Some((gpu, _)) = self.gpu_with_va_space(&attributes.gpu_uuid) else {
+                            return Ok(status::INVALID_DEVICE);
+                        };
+                        if (checked_gpus >> gpu.id) & 1 == 0 {
+                            checked_gpus |= 1 << gpu.id;
+                            projected_maps = self.projected_map_count_after_replace(
+                                projected_maps,
+                                gpu.id,
+                                base,
+                                end,
+                            );
+                            if projected_maps > R {
+                                backend.external_map_table_full(gpu.id);
+                                return Ok(status::NO_MEMORY);
+                            }
                         }
                     }
                     for index in 0..count as usize {
@@ -2170,6 +2211,45 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         first < self.map_count && self.maps[first].gpu == gpu_id && self.maps[first].start <= end
     }
 
+    /// Computes the peak/resulting `self.map_count` after unmapping `[base, end]` across the
+    /// overlapping span `first..last` and installing one replacement record `[base, end]`.
+    fn projected_map_count_for_span(
+        &self,
+        current_count: usize,
+        first: usize,
+        last: usize,
+        base: u64,
+        end: u64,
+    ) -> usize {
+        if first == last {
+            return current_count + 1;
+        }
+        let head = self.maps[first];
+        if head.start < base && head.end > end {
+            // Interior hole punch splits `head` into two halves (+1) and installs the new map (+1).
+            return current_count + 2;
+        }
+        let keep_head = usize::from(head.start < base);
+        let keep_tail = usize::from(self.maps[last - 1].end > end);
+        current_count - (last - first) + keep_head + keep_tail + 1
+    }
+
+    fn projected_map_count_after_replace(
+        &self,
+        current_count: usize,
+        gpu_id: u8,
+        base: u64,
+        end: u64,
+    ) -> usize {
+        let first = self.map_lower(gpu_id, base);
+        let mut last = first;
+        while last < self.map_count && self.maps[last].gpu == gpu_id && self.maps[last].start <= end
+        {
+            last += 1;
+        }
+        self.projected_map_count_for_span(current_count, first, last, base, end)
+    }
+
     fn release_external_replace_reservations(
         &self,
         backend: &mut impl Backend,
@@ -2266,6 +2346,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         if first == last {
             return Ok(status::OK);
+        }
+        if replace.is_some()
+            && self.projected_map_count_for_span(self.map_count, first, last, base, end) > R
+        {
+            backend.external_map_table_full(gpu_id);
+            return Ok(status::NO_MEMORY);
         }
         let head = self.maps[first];
         if head.start < base && head.end > end {

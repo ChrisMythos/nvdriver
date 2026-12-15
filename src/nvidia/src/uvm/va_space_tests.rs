@@ -65,6 +65,13 @@ struct Mock {
     prepare_replace_calls: Vec<String>,
     /// Every `release_external_replace_reservations` call observed.
     release_replace_calls: Vec<String>,
+    /// Every `flush_pending_external_rollback` call observed.
+    rollback_flush_calls: Vec<String>,
+    /// Every `external_alloc_access` call observed.
+    external_access_calls: Vec<String>,
+    /// When true, `external_alloc_access` models a `device_read_only` backing (rejecting
+    /// writable `mapping_type` 1/2 with `INVALID_ACCESS_TYPE`).
+    read_only_backing: bool,
     /// When true, `destroy_gpu_va_space` keeps the tree alive (modelling deferred root retirement
     /// or pending TLB invalidation) until [`Self::complete_deferred_destroy`] runs.
     defer_destroy: bool,
@@ -238,6 +245,24 @@ impl Backend for Mock {
     ) -> Result<NvStatus, Unavailable> {
         if let Some(("external_alloc_bounds", result)) = self.fail {
             return Ok(result);
+        }
+        Ok(status::OK)
+    }
+    fn external_alloc_access(
+        &mut self,
+        token: u64,
+        _memory: &RmUserObject,
+        _length: u64,
+        _offset: u64,
+        attributes: &MappingAttributes,
+    ) -> Result<NvStatus, Unavailable> {
+        self.external_access_calls.push(format!(
+            "external_alloc_access {token:x} {}",
+            attributes.mapping_type
+        ));
+        if self.read_only_backing && (attributes.mapping_type == 1 || attributes.mapping_type == 2)
+        {
+            return Ok(status::INVALID_ACCESS_TYPE);
         }
         Ok(status::OK)
     }
@@ -601,6 +626,11 @@ impl Backend for Mock {
     }
     fn external_map_rollback_pending(&self, _token: u64) -> bool {
         self.rollback_pending
+    }
+    fn flush_pending_external_rollback(&mut self, token: u64) -> Result<NvStatus, Unavailable> {
+        self.rollback_flush_calls
+            .push(format!("flush_pending_external_rollback {token:x}"));
+        Ok(status::OK)
     }
     fn quarantine_uninvalidated_va_space(
         &mut self,
@@ -7028,11 +7058,15 @@ mod policy_tests {
             ),
             0
         );
-        assert_eq!(spy.changes.len(), 2);
-        assert!(spy
+        let accessed_state: Vec<(u64, u64, bool)> = spy
             .changes
             .iter()
-            .all(|(_, _, p)| p.is_accessed_by(ProcessorId::Gpu(0))));
+            .map(|(start, len, p)| (*start, *len, p.is_accessed_by(ProcessorId::Gpu(0))))
+            .collect();
+        assert_eq!(
+            accessed_state,
+            vec![(base, 0x1_0000, true), (base + 0x1_0000, 0x1_0000, true)]
+        );
         spy.changes.clear();
         assert_eq!(
             run_policy_ioctl(
@@ -7043,11 +7077,15 @@ mod policy_tests {
             ),
             0
         );
-        assert_eq!(spy.changes.len(), 2);
-        assert!(spy
+        let cleared_state: Vec<(u64, u64, bool)> = spy
             .changes
             .iter()
-            .all(|(_, _, p)| !p.is_accessed_by(ProcessorId::Gpu(0))));
+            .map(|(start, len, p)| (*start, *len, p.is_accessed_by(ProcessorId::Gpu(0))))
+            .collect();
+        assert_eq!(
+            cleared_state,
+            vec![(base, 0x1_0000, false), (base + 0x1_0000, 0x1_0000, false)]
+        );
         spy.changes.clear();
         assert_eq!(
             run_policy_ioctl(
@@ -7147,9 +7185,12 @@ fn uvm_discard_unmap_continues_across_remaining_gpus_on_split_failure() {
     mock.taken();
 
     // 1. UVM_DISCARD(flags=1) on the first 4 KiB: GPU 0 (0x101) fails partial 2 MiB split with
-    //    NO_MEMORY, GPU 1 (0x102) still has its 4 KiB translation revoked, and the ioctl writes
-    //    rmStatus=NO_MEMORY (rc=0) rather than Err(Unavailable).
+    //    NO_MEMORY, GPU 1 (0x102) also hits a post-clear TIMEOUT after revoking its 4 KiB
+    //    translation, and the ioctl preserves the first error rmStatus=NO_MEMORY (rc=0) rather
+    //    than overwriting it with GPU 1's TIMEOUT or returning Err(Unavailable).
+    let timeout = crate::rmapi::status::TIMEOUT;
     mock.fail = Some(("managed_unmap_gpu 101 50000000 1000", status::NO_MEMORY));
+    mock.managed_unmap_post_clear_fail = Some(("managed_unmap_gpu 102 50000000 1000", timeout));
     let mut discard = vec![0u8; 0x20];
     put64(&mut discard, 0, base);
     put64(&mut discard, 8, PAGE_SIZE);
@@ -7168,6 +7209,7 @@ fn uvm_discard_unmap_continues_across_remaining_gpus_on_split_failure() {
     // GPU 0 retained its unsplit 2 MiB range; GPU 1's [base, base + 4K) is revoked.
     assert_eq!(mock.mapped(0x101), vec![(base, base + len_2m)]);
     assert_eq!(mock.mapped(0x102), vec![(base + PAGE_SIZE, base + len_2m)]);
+    mock.managed_unmap_post_clear_fail = None;
 
     // 2. Non-migratable CPU-preferred UVM_SET_RANGE_GROUP over the second 4 KiB page:
     //    GPU 0 fails split, GPU 1 is still revoked, and range_group_id stays uncommitted (0).
@@ -7252,7 +7294,6 @@ fn uvm_discard_unmap_continues_across_remaining_gpus_on_split_failure() {
     //    already cleared before TIMEOUT is returned, GPU 1 is still revoked, the ioctl returns
     //    rmStatus=TIMEOUT (not Err(Unavailable)), and `last_prefetch` is NOT recorded as Cpu
     //    while revocation remains unconfirmed.
-    let timeout = crate::rmapi::status::TIMEOUT;
     let page2 = base + 2 * PAGE_SIZE;
     mock.fail = None;
     mock.managed_unmap_post_clear_fail = Some(("managed_unmap_gpu 101 50002000 1000", timeout));
@@ -7280,16 +7321,16 @@ fn uvm_discard_unmap_continues_across_remaining_gpus_on_split_failure() {
         mock.mapped(0x102),
         vec![(base + 3 * PAGE_SIZE, base + len_2m)]
     );
-    let recorded_prefetch = file
+    let range = file
         .va_space()
         .unwrap()
         .ranges()
         .find(|r| r.start <= page2 && page2 <= r.end)
-        .and_then(|r| match r.kind {
-            RangeKind::Managed { policy, .. } => policy.last_prefetch,
-            _ => None,
-        });
-    assert_eq!(recorded_prefetch, None);
+        .expect("managed range covering page2 must survive migration timeout");
+    match range.kind {
+        RangeKind::Managed { policy, .. } => assert_eq!(policy.last_prefetch, None),
+        other => panic!("expected Managed range covering page2, got {other:?}"),
+    }
 }
 
 /// Multi-GPU external replacement must prepare required splits and small tables across ALL
@@ -7467,6 +7508,19 @@ fn multi_gpu_external_replace_prepares_all_gpus_before_unmapping_any() {
         ],
         "repeated GPU B entry must prepare only once in Phase 1 and never in Phase 2"
     );
+    let gpu_b_maps: Vec<String> = mock
+        .taken()
+        .into_iter()
+        .filter(|m| m.starts_with("map_external 102 "))
+        .collect();
+    assert_eq!(
+        gpu_b_maps,
+        vec![
+            "map_external 102 5c000052 200000000 200000 0 0",
+            "map_external 102 5c000052 200000000 200000 0 1",
+        ],
+        "repeated GPU B entry must install both mappings in order so mapping_type=1 wins last"
+    );
 
     // 5. Backend `Err(Unavailable)` during Phase 2 checked unmap must STILL release all Phase 1
     //    replacement reservations across both GPUs before propagating the error.
@@ -7543,6 +7597,132 @@ fn multi_gpu_external_replace_prepares_all_gpus_before_unmapping_any() {
             .any(|m| m.starts_with("unmap_external") || m.starts_with("map_external")),
         "Phase 1 validation failure must not mutate existing mappings: {log:?}"
     );
+
+    // 7. Read-only backing access check (`INVALID_ACCESS_TYPE` on GPU B with mapping_type=1 after
+    //    valid GPU A with mapping_type=0) must fail in Phase 1 BEFORE preparing tables or
+    //    unmapping GPU A.
+    mock.read_only_backing = true;
+    mock.prepare_replace_calls.clear();
+    mock.release_replace_calls.clear();
+    mock.taken();
+    let ro_conflict = [
+        attributes(&UUID_A, [0, 0, 0, 0, 0]),
+        attributes(&UUID_B, [1, 0, 0, 0, 0]),
+    ];
+    assert_eq!(
+        map(&mut file, &mut mock, base, page_2m, &ro_conflict, 2),
+        status::INVALID_ACCESS_TYPE.0
+    );
+    assert_eq!(
+        checked_maps(&file),
+        [
+            (0, base, base + page_2m - 1, 0),
+            (1, base, base + page_2m - 1, 0),
+        ]
+    );
+    assert_eq!(mock.mapped(0x101), vec![(base, base + page_2m)]);
+    assert_eq!(mock.mapped(0x102), vec![(base, base + page_2m)]);
+    assert!(mock.prepare_replace_calls.is_empty());
+    assert!(mock.release_replace_calls.is_empty());
+    let log = mock.taken();
+    assert!(
+        !log.iter()
+            .any(|m| m.starts_with("unmap_external") || m.starts_with("map_external")),
+        "read-only backing preflight failure must not mutate GPU A: {log:?}"
+    );
+    mock.read_only_backing = false;
+
+    // 8. Bookkeeping table-capacity exhaustion on a later GPU's interior hole-punch (when filling
+    //    the 64-entry map table leaves < 2 free slots for GPU B's split + install) must fail in
+    //    Phase 1 BEFORE preparing tables or unmapping GPU A.
+    let (mut fill_file, mut fill_mock) = ready();
+    assert_eq!(register_gpu(&mut fill_file, &mut fill_mock, &UUID_B).0, 0);
+    assert_eq!(
+        register_va_space(&mut fill_file, &mut fill_mock, &UUID_B),
+        0
+    );
+    let fill_base = 0x3_0000_0000u64;
+    assert_eq!(
+        range(
+            &mut fill_file,
+            &mut fill_mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            fill_base,
+            128 * PAGE_SIZE
+        ),
+        0
+    );
+    // 2 initial 3-page mappings (GPU A + GPU B) + 61 single-page fillers on GPU A = 63 records
+    // (1 free slot left out of R=64). Replacing the middle page [fill_base + 4K, +8K) on both
+    // GPUs: GPU A alone needs +2 slots (65 > 64) or if GPU A replaces whole 1-page record at
+    // fill_base + 3*4K (net 0) and GPU B punches an interior hole in [fill_base, +12K) (needs +2
+    // -> 65 > 64), GPU B overflows R=64. Put GPU A's single-page record at the exact interior
+    // page `fill_base + PAGE_SIZE` so GPU A has net delta 0 while GPU B needs +2 slots!
+    let only_a = [attributes(&UUID_A, [0; 5])];
+    let only_b = [attributes(&UUID_B, [0; 5])];
+    assert_eq!(
+        map(
+            &mut fill_file,
+            &mut fill_mock,
+            fill_base + PAGE_SIZE,
+            PAGE_SIZE,
+            &only_a,
+            1
+        ),
+        0
+    );
+    assert_eq!(
+        map(
+            &mut fill_file,
+            &mut fill_mock,
+            fill_base,
+            3 * PAGE_SIZE,
+            &only_b,
+            1
+        ),
+        0
+    );
+    for i in 3..64 {
+        assert_eq!(
+            map(
+                &mut fill_file,
+                &mut fill_mock,
+                fill_base + i * PAGE_SIZE,
+                PAGE_SIZE,
+                &only_a,
+                1
+            ),
+            0
+        );
+    }
+    fill_mock.prepare_replace_calls.clear();
+    fill_mock.release_replace_calls.clear();
+    fill_mock.taken();
+    assert_eq!(
+        map(
+            &mut fill_file,
+            &mut fill_mock,
+            fill_base + PAGE_SIZE,
+            PAGE_SIZE,
+            &both,
+            2
+        ),
+        status::NO_MEMORY.0
+    );
+    assert!(fill_mock.prepare_replace_calls.is_empty());
+    assert!(fill_mock.release_replace_calls.is_empty());
+    assert_eq!(
+        fill_mock.taken(),
+        vec!["external map table full gpu=1"],
+        "GPU B bookkeeping overflow must abort in Phase 1 before touching GPU A"
+    );
+    assert!(fill_mock
+        .mapped(0x101)
+        .contains(&(fill_base + PAGE_SIZE, fill_base + 2 * PAGE_SIZE)));
+    assert_eq!(
+        fill_mock.mapped(0x102),
+        vec![(fill_base, fill_base + 3 * PAGE_SIZE)]
+    );
 }
 
 /// Core-handler test verifying that the 6 opcodes classified as RM-lock-free
@@ -7587,6 +7767,10 @@ fn rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
     };
     assert!(gpu0_accessed(&file));
     mock.taken();
+    mock.prepare_replace_calls.clear();
+    mock.release_replace_calls.clear();
+    mock.rollback_flush_calls.clear();
+    mock.external_access_calls.clear();
 
     // 0x2a UVM_SET_PREFERRED_LOCATION
     let mut set_pref = vec![0u8; 0x28];
@@ -7666,7 +7850,11 @@ fn rm_lock_free_uvm_opcodes_never_invoke_rm_or_gpu_backend() {
 
     // None of the 6 core-handler opcodes may invoke ANY RM/GPU/PT Backend method!
     assert!(
-        mock.taken().is_empty(),
+        mock.taken().is_empty()
+            && mock.prepare_replace_calls.is_empty()
+            && mock.release_replace_calls.is_empty()
+            && mock.rollback_flush_calls.is_empty()
+            && mock.external_access_calls.is_empty(),
         "RM-lock-free UVM opcodes must never invoke RM/GPU backend methods"
     );
 }

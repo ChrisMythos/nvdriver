@@ -2815,48 +2815,53 @@ impl KernelUvmBackend {
     ) -> bool {
         let (is_video, mem_gpu_id, token_or_vram) = mem;
         if is_video {
-            let cursor = video_cursor.get_or_insert_with(|| unsafe {
-                rmapi_node::video_range_cursor(memory.client, memory.object)
-            });
-            let Ok(cursor) = cursor.as_mut() else {
+            #[cfg(nv_rs_edu_guest)]
+            {
+                let _ = (memory, mem_gpu_id, video_cursor);
                 return false;
-            };
-            let _is_peer_vram = tree_gpu_id != 0 && mem_gpu_id != tree_gpu_id;
-            let mut single_aligned_2m = false;
-            let mut seg_count = 0u32;
-            let visit_res = unsafe {
-                rmapi_node::visit_video_range_cursor(
-                    cursor,
-                    win_off,
-                    PAGE_2M,
-                    |cur, seg_phys, seg_len| {
-                        seg_count = seg_count.saturating_add(1);
-                        if seg_count == 1
-                            && cur == 0
-                            && seg_len == PAGE_2M
-                            && (seg_phys & (PAGE_2M - 1)) == 0
-                        {
-                            #[cfg(not(nv_rs_edu_guest))]
-                            let bar1_ok = if _is_peer_vram {
-                                crate::gsp_route::ga10x_peer_bar1(
-                                    tree_gpu_id,
-                                    mem_gpu_id,
-                                    seg_phys,
-                                    seg_len,
-                                )
-                                .is_none_or(|bus| (bus & (PAGE_2M - 1)) == 0)
-                            } else {
-                                true
-                            };
-                            #[cfg(nv_rs_edu_guest)]
-                            let bar1_ok = true;
-                            single_aligned_2m = bar1_ok;
-                        }
-                        Ok(())
-                    },
-                )
-            };
-            visit_res.is_ok() && seg_count == 1 && single_aligned_2m
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            {
+                let cursor = video_cursor.get_or_insert_with(|| unsafe {
+                    rmapi_node::video_range_cursor(memory.client, memory.object)
+                });
+                let Ok(cursor) = cursor.as_mut() else {
+                    return false;
+                };
+                let is_peer_vram = tree_gpu_id != 0 && mem_gpu_id != tree_gpu_id;
+                let mut single_aligned_2m = false;
+                let mut seg_count = 0u32;
+                let visit_res = unsafe {
+                    rmapi_node::visit_video_range_cursor(
+                        cursor,
+                        win_off,
+                        PAGE_2M,
+                        |cur, seg_phys, seg_len| {
+                            seg_count = seg_count.saturating_add(1);
+                            if seg_count == 1
+                                && cur == 0
+                                && seg_len == PAGE_2M
+                                && (seg_phys & (PAGE_2M - 1)) == 0
+                            {
+                                let bar1_ok = if is_peer_vram {
+                                    crate::gsp_route::ga10x_peer_bar1(
+                                        tree_gpu_id,
+                                        mem_gpu_id,
+                                        seg_phys,
+                                        seg_len,
+                                    )
+                                    .is_none_or(|bus| (bus & (PAGE_2M - 1)) == 0)
+                                } else {
+                                    true
+                                };
+                                single_aligned_2m = bar1_ok;
+                            }
+                            Ok(())
+                        },
+                    )
+                };
+                visit_res.is_ok() && seg_count == 1 && single_aligned_2m
+            }
         } else {
             let start_page = win_off / PAGE_4K;
             let dma_buf = unsafe { &mut *ptr::addr_of_mut!(PT_DMA_SCRATCH) };
@@ -3024,6 +3029,31 @@ impl Backend for KernelUvmBackend {
             Ok(_) => status::OK,
             Err(st) => st,
         })
+    }
+
+    fn external_alloc_access(
+        &mut self,
+        _gpu_va_space: u64,
+        memory: &RmUserObject,
+        length: u64,
+        offset: u64,
+        attributes: &MappingAttributes,
+    ) -> Result<NvStatus, Unavailable> {
+        let backing = match external_object_bounds(memory, length, offset) {
+            Ok(info) => info,
+            Err(st) => return Ok(st),
+        };
+        Ok(
+            match mmu_v2::external_mapping_attributes(
+                attributes.mapping_type,
+                attributes.caching_type,
+                backing.device_read_only,
+                backing.gpu_cacheable,
+            ) {
+                Ok(_) => status::OK,
+                Err(st) => st,
+            },
+        )
     }
 
     fn map_external(
