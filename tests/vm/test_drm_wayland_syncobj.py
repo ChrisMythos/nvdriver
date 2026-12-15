@@ -1440,11 +1440,10 @@ int main(void) {
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         funcs = "\n".join(
             [
-                extract_function(source, "static void kms_semsurf_rm_unregister_waiter("),
-                extract_function(source, "static void kms_semsurf_rm_waiter_cb("),
-                extract_function(source, "static noinline void kms_semsurf_rm_poll_work("),
                 extract_function(source, "static struct nv_rs_kms_semsurf *kms_semsurf_create("),
                 extract_function(source, "static struct nv_rs_kms_semsurf *kms_semsurf_import("),
+                extract_function(source, "static void kms_semsurf_waiter_put("),
+                extract_function(source, "static void kms_semsurf_rm_callback_ex("),
                 extract_function(source, "static void kms_semsurf_destroy("),
                 extract_function(source, "static u64 kms_semsurf_read("),
                 extract_function(source, "static int kms_semsurf_signal("),
@@ -1469,15 +1468,26 @@ typedef int32_t  s32;
 typedef int spinlock_t;
 typedef long atomic_long_t;
 typedef int64_t atomic64_t;
+typedef struct { int v; } refcount_t;
 typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
 
-#define noinline
 #define GFP_KERNEL 0
 #define PAGE_SIZE 4096U
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define NV_KMS_H_DEVICE 0x80001U
 #define NV_KMS_H_SUBDEVICE 0x80002U
+#define NV_SEMSURF_CMD_REF_MEMORY        0x00da0001U
+#define NV_SEMSURF_CMD_REGISTER_WAITER   0x00da0003U
+#define NV_SEMSURF_CMD_SET_VALUE         0x00da0004U
+#define NV_SEMSURF_CMD_UNREGISTER_WAITER 0x00da0005U
+#define NV_ERR_BUSY_RETRY                0x00000003U
+#define NV_RM_STATUS_ALREADY_SIGNALLED   0x0000007bU
+
+static inline void refcount_set(refcount_t *r, int v) { r->v = v; }
+static inline void refcount_inc(refcount_t *r) { assert(r->v > 0); r->v++; }
+static inline bool refcount_dec_and_test(refcount_t *r) { assert(r->v > 0); return --r->v == 0; }
+
 struct mock_alloc_rec { void *ptr; size_t size; bool live; u32 frees; };
 static struct mock_alloc_rec mock_allocs[256];
 static size_t mock_alloc_count = 0;
@@ -1527,13 +1537,10 @@ static u32 mock_alloc_range_frees(const void *p, size_t len) {
 #define kvcalloc(n, sz, fl) calloc((n), (sz))
 #define kvfree free
 #define spin_lock_init(l) (*(l) = 0)
-#define DEFINE_SPINLOCK(name) spinlock_t name = 0
 #define spin_lock_irqsave(l, f) do { (*(l))++; (f) = 0; } while (0)
 #define spin_unlock_irqrestore(l, f) do { assert(*(l) > 0); (*(l))--; (void)(f); } while (0)
-#define ATOMIC_LONG_INIT(v) (v)
 #define atomic_long_inc_return(p) (++(*(p)))
 #define atomic64_inc_return(p) (++(*(p)))
-#define msecs_to_jiffies(ms) (ms)
 
 struct list_head { struct list_head *next, *prev; };
 #define LIST_HEAD_INIT(name) { &(name), &(name) }
@@ -1558,17 +1565,8 @@ static inline void list_splice_init(struct list_head *list, struct list_head *he
         INIT_LIST_HEAD(list);
     }
 }
-static inline void list_splice_tail(const struct list_head *list, struct list_head *head) {
-    if (!list_empty(list)) {
-        struct list_head *first = list->next, *last = list->prev;
-        struct list_head *at = head->prev;
-        first->prev = at; at->next = first;
-        last->next = head; head->prev = last;
-    }
-}
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define list_entry(ptr, type, member) container_of(ptr, type, member)
-#define list_first_entry(ptr, type, member) list_entry((ptr)->next, type, member)
 static inline void *ERR_PTR(long err) { return (void *)(intptr_t)err; }
 static inline bool IS_ERR(const void *ptr) {
     return (uintptr_t)ptr >= (uintptr_t)-4095L;
@@ -1584,65 +1582,38 @@ static inline long PTR_ERR(const void *ptr) { return (long)(intptr_t)ptr; }
          &pos->member != (head); \
          pos = n, n = list_entry(n->member.next, __typeof__(*n), member))
 
-struct work_struct { void (*fn)(struct work_struct *); };
-struct delayed_work { struct work_struct work; bool scheduled; };
-#define INIT_DELAYED_WORK(dw, f) do { (dw)->work.fn = (f); (dw)->scheduled = false; } while (0)
-static unsigned long poll_last_delay = 999;
-static int poll_cancel_calls = 0;
-static bool poll_last_scheduled = false;
-static inline bool schedule_delayed_work(struct delayed_work *dw, unsigned long d) {
-    dw->scheduled = true;
-    poll_last_scheduled = true;
-    poll_last_delay = d;
-    return true;
-}
-static inline bool cancel_delayed_work_sync(struct delayed_work *dw) {
-    bool was = dw->scheduled;
-    dw->scheduled = false;
-    poll_last_scheduled = false;
-    poll_cancel_calls++;
-    return was;
-}
-
 struct nv_rs_kms_device { u32 gpu_id; u32 h_client; };
-struct nv_rs_kms_rm_kcb_ex {
-    void (*func)(void *arg, void *ev_data, u32 h_event, u32 data, u32 status);
+struct nv_rs_rm_kernel_cb_ex {
+    void (*func)(void *arg, void *data, u32 h_event, u32 data_val, u32 status);
     void *arg;
 };
 struct nv_rs_kms_semsurf;
 struct nv_rs_kms_semsurf_waiter {
     struct list_head link;
-    struct list_head rm_link;
     struct nv_rs_kms_semsurf *ss;
+    struct nv_rs_rm_kernel_cb_ex kcb;
+    refcount_t refs;
     unsigned long id;
-    u64 reg_seq;
     u64 index;
     u64 wait_value;
     nv_rs_kms_semsurf_cb_t cb;
     void *ctx;
-    struct nv_rs_kms_rm_kcb_ex rm_kcb;
-    bool rm_registered;
     bool armed;
+    bool rm_backed;
 };
 struct nv_rs_kms_semsurf {
     spinlock_t lock;
     u64 *values;
     u64 count;
-    u64 op_seq;
     u32 rm_client;
     u32 rm_semsurf_handle;
     u32 rm_sem_mem_handle;
     u32 rm_max_mem_handle;
-    bool rm_backed;
-    bool destroying;
-    struct delayed_work rm_poll_work;
     struct list_head waiters;
 };
 
 static atomic64_t nv_rs_kms_handle_gen = 0;
 static atomic_long_t nv_rs_kms_waiter_id_gen = 0;
-static DEFINE_SPINLOCK(nv_rs_kms_semsurf_lock);
-static LIST_HEAD(nv_rs_kms_rm_waiters);
 
 /* Simulated GPU-shared 0x00da backing memory and RM waiter table. */
 static u64 gpu_sem_slots[16];
@@ -1661,6 +1632,7 @@ struct mock_rm_reg_rec {
     u64 index;
     u64 wait_value;
     u64 kcb_ptr;
+    struct nv_rs_rm_kernel_cb_ex kcb;
 };
 static struct mock_rm_reg_rec mock_rm_regs[64];
 static u32 mock_rm_active_regs(void) {
@@ -1673,19 +1645,14 @@ static u32 mock_rm_active_regs(void) {
 static u32 mock_ref_rc = 0;
 static u32 mock_waiter_rc = 0;
 static u32 mock_setval_rc = 0;
+static u32 mock_unreg_rc = 0;
 static int mock_unreg_calls = 0;
 static int mock_setval_calls = 0;
-static struct nv_rs_kms_rm_kcb_ex saved_rm_kcb;
+static struct nv_rs_rm_kernel_cb_ex saved_rm_kcb;
 static bool saved_rm_kcb_armed = false;
-static struct nv_rs_kms_semsurf *g_race_ss = NULL;
-static int g_race_mode = 0; /* 1: signal before 0x00da0003 check -> 0x7b; 2: signal after -> st=0; 3: immediate rm_cb; 4: lower slot & register newer waiter after SET_VALUE */
-static struct nv_rs_kms_semsurf_waiter *g_late_waiter = NULL;
-static nv_rs_kms_semsurf_cb_t g_late_cb = NULL;
-static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value);
-static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss, u64 index, u64 wait_value,
-                                       nv_rs_kms_semsurf_cb_t cb, void *ctx,
-                                       struct nv_rs_kms_semsurf_waiter **out_waiter);
-static void kms_semsurf_rm_waiter_cb(void *arg, void *ev_data, u32 h_event, u32 data, u32 status);
+static int g_race_mode = 0; /* 3: immediate rm_cb during 0x00da0003 */
+static void kms_semsurf_rm_callback_ex(void *arg, void *data, u32 h_event, u32 data_val, u32 status);
+static void kms_semsurf_destroy(struct nv_rs_kms_device *dev, struct nv_rs_kms_semsurf *ss);
 
 static int nv_rs_modeset_semsurf_import_dup(u32 gpu_id, u32 dst_c, u32 dst_p, u32 dst_h,
                                             u32 src_c, u32 src_h) {
@@ -1704,16 +1671,22 @@ static void kms_rm_free(u32 hr, u32 hp, u32 ho) {
         mock_free_log[mock_free_log_n].obj = ho;
         mock_free_log_n++;
     }
+    /* Purging the 0x00da object cancels all RM-queued registrations on it. */
+    for (u32 i = 0; i < 64; i++) {
+        if (mock_rm_regs[i].active && mock_rm_regs[i].client == hr &&
+            mock_rm_regs[i].handle == ho) {
+            mock_rm_regs[i].active = false;
+        }
+    }
 }
-static int nv_rs_modeset_semsurf_read(u32 hc, u32 hs, u64 idx, u64 *out) {
+static int nv_rs_modeset_read_semsurf(u32 hc, u32 hs, u64 idx, u64 *out) {
     (void)hc; (void)hs;
-    if (idx >= 16) return -ERANGE;
+    if (idx >= 16) return -EINVAL;
     *out = gpu_sem_slots[idx];
     return 0;
 }
 static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *params, u32 sz) {
-    (void)hc; (void)ho;
-    if (cmd == 0x00da0001U) {
+    if (cmd == NV_SEMSURF_CMD_REF_MEMORY) {
         u32 *r = (u32 *)params;
         assert(sz == 8);
         if (mock_ref_rc) return mock_ref_rc;
@@ -1721,25 +1694,17 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *params, u32 sz) {
         r[1] = 0x5002U;
         return 0;
     }
-    if (cmd == 0x00da0003U) {
+    if (cmd == NV_SEMSURF_CMD_REGISTER_WAITER) {
         u64 *p = (u64 *)params;
-        struct nv_rs_kms_rm_kcb_ex kcb_copy;
+        struct nv_rs_rm_kernel_cb_ex kcb_copy;
         assert(sz == 32);
         if (mock_waiter_rc) return mock_waiter_rc;
         if (p[0] >= 16) return 0x2cU;
-        if (g_race_mode == 1 && g_race_ss) {
-            /* Concurrent kms_semsurf_signal runs BEFORE RM checks value:
-             * must skip !w->rm_registered so &w->rm_kcb stays live (no UAF)
-             * and 0x00da0003 returns 0x7b without double-firing cb! */
-            g_race_mode = 0;
-            assert(kms_semsurf_signal(g_race_ss, p[0], p[1]) == 0);
-        }
-        /* Verify &w->rm_kcb is still inside a live allocation BEFORE dereferencing (proves zero UAF)! */
         last_rm_kcb_ptr = (const void *)(uintptr_t)p[3];
         assert(mock_alloc_range_is_live(last_rm_kcb_ptr, sizeof(kcb_copy)));
-        kcb_copy = *(struct nv_rs_kms_rm_kcb_ex *)(uintptr_t)p[3];
-        assert(kcb_copy.func == kms_semsurf_rm_waiter_cb);
-        if (gpu_sem_slots[p[0]] >= p[1]) return 0x7bU; /* NV_ERR_ALREADY_SIGNALLED */
+        kcb_copy = *(struct nv_rs_rm_kernel_cb_ex *)(uintptr_t)p[3];
+        assert(kcb_copy.func == kms_semsurf_rm_callback_ex);
+        if (gpu_sem_slots[p[0]] >= p[1]) return NV_RM_STATUS_ALREADY_SIGNALLED;
         saved_rm_kcb = kcb_copy;
         saved_rm_kcb_armed = true;
         {
@@ -1752,22 +1717,17 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *params, u32 sz) {
                     mock_rm_regs[i].index = p[0];
                     mock_rm_regs[i].wait_value = p[1];
                     mock_rm_regs[i].kcb_ptr = p[3];
+                    mock_rm_regs[i].kcb = kcb_copy;
                     stored = true;
                     break;
                 }
             }
             assert(stored);
         }
-        if (g_race_mode == 2 && g_race_ss) {
-            /* Concurrent kms_semsurf_signal runs AFTER RM inserts waiter,
-             * before register_waiter sets rm_registered=true. */
-            g_race_mode = 0;
-            assert(kms_semsurf_signal(g_race_ss, p[0], p[1]) == 0);
-        } else if (g_race_mode == 3) {
+        if (g_race_mode == 3) {
             /* RM callback fires immediately before 0x00da0003 returns 0. */
             g_race_mode = 0;
             gpu_sem_slots[p[0]] = p[1];
-            /* RM retires its own registration when firing the callback. */
             for (u32 i = 0; i < 64; i++) {
                 if (mock_rm_regs[i].active && mock_rm_regs[i].client == hc &&
                     mock_rm_regs[i].handle == ho && mock_rm_regs[i].index == p[0] &&
@@ -1780,27 +1740,29 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *params, u32 sz) {
         }
         return 0;
     }
-    if (cmd == 0x00da0004U) {
+    if (cmd == NV_SEMSURF_CMD_SET_VALUE) {
         u64 *p = (u64 *)params;
         assert(sz == 16);
         if (mock_setval_rc) return mock_setval_rc;
         if (p[0] >= 16) return 0x2cU;
         gpu_sem_slots[p[0]] = p[1];
         mock_setval_calls++;
-        if (g_race_mode == 4 && g_race_ss && g_late_cb) {
-            /* Simulate owner lowering the RM slot AFTER SET_VALUE(p[1]) and a new waiter
-             * registering for a threshold below p[1] BEFORE kms_semsurf_signal scans waiters! */
-            g_race_mode = 0;
-            gpu_sem_slots[p[0]] = 2;
-            assert(kms_semsurf_register_waiter(g_race_ss, p[0], 5, g_late_cb,
-                                               (void *)0xbad1, &g_late_waiter) == 0);
+        /* RM SET_VALUE dispatches satisfied waiters via their kernel callbacks. */
+        for (u32 i = 0; i < 64; i++) {
+            if (mock_rm_regs[i].active && mock_rm_regs[i].client == hc &&
+                mock_rm_regs[i].handle == ho && mock_rm_regs[i].index == p[0] &&
+                p[1] >= mock_rm_regs[i].wait_value) {
+                struct nv_rs_rm_kernel_cb_ex fire = mock_rm_regs[i].kcb;
+                mock_rm_regs[i].active = false;
+                fire.func(fire.arg, NULL, ho, 0, 0);
+            }
         }
         return 0;
     }
-    if (cmd == 0x00da0005U) {
+    if (cmd == NV_SEMSURF_CMD_UNREGISTER_WAITER) {
         u64 *p = (u64 *)params;
-        bool matched = false;
         assert(sz == 24);
+        if (mock_unreg_rc) return mock_unreg_rc;
         for (u32 i = 0; i < 64; i++) {
             if (mock_rm_regs[i].active &&
                 mock_rm_regs[i].client == hc &&
@@ -1809,14 +1771,12 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *params, u32 sz) {
                 mock_rm_regs[i].wait_value == p[1] &&
                 mock_rm_regs[i].kcb_ptr == p[2]) {
                 mock_rm_regs[i].active = false;
-                matched = true;
-                break;
+                mock_unreg_calls++;
+                saved_rm_kcb_armed = false;
+                return 0;
             }
         }
-        assert(matched);
-        mock_unreg_calls++;
-        saved_rm_kcb_armed = false;
-        return 0;
+        return 0x57U;
     }
     return 0x56U;
 }
@@ -1835,12 +1795,14 @@ int main(void) {
     struct nv_rs_kms_semsurf_waiter *w1 = NULL, *w2 = NULL, *w3 = NULL;
 
     /* 1. Unauthorized import returns -EPERM without freeing an unacquired duplicate handle;
-     * REF_MEMORY failure frees the acquired duplicate handle under NV_KMS_H_SUBDEVICE. */
+     * self-client alias returns -EINVAL; REF_MEMORY failure frees duplicate under SUBDEVICE. */
     mock_free_calls = 0;
     mock_dup_last_h = 0;
     mock_dup_rc = -EPERM;
     ss = kms_semsurf_import(&dev, 0x1001U, 0x2001U, 4096);
     assert(IS_ERR(ss) && PTR_ERR(ss) == -EPERM && mock_free_calls == 0);
+    ss = kms_semsurf_import(&dev, dev.h_client, 0x2001U, 4096);
+    assert(IS_ERR(ss) && PTR_ERR(ss) == -EINVAL && mock_free_calls == 0);
     mock_dup_rc = 0;
     mock_ref_rc = 0x56U;
     ss = kms_semsurf_import(&dev, 0x1001U, 0x2001U, 4096);
@@ -1852,20 +1814,19 @@ int main(void) {
     /* 2. Successful import reads live GPU memory slot 0 (NOT disconnected ss->values). */
     gpu_sem_slots[0] = 0;
     ss = kms_semsurf_import(&dev, 0x1001U, 0x2001U, 4096);
-    assert(!IS_ERR(ss) && ss != NULL && ss->rm_backed);
+    assert(!IS_ERR(ss) && ss != NULL && ss->rm_client == dev.h_client && ss->rm_semsurf_handle != 0U);
     assert(kms_semsurf_read(ss, 0) == 0);
-    gpu_sem_slots[0] = 1; /* GPU advances semaphore 0 -> 1 directly in memory! */
+    gpu_sem_slots[0] = 1;
     assert(kms_semsurf_read(ss, 0) == 1);
 
     /* 3. Registering waiter for already-reached value 1 returns 1 immediately via 0x00da0003. */
     assert(kms_semsurf_register_waiter(ss, 0, 1, on_waiter_fired, (void *)0x11, &w1) == 1);
     assert(w1 == NULL && cb_fired == 0);
 
-    /* 4. Registering waiter for future value 2: RM kernel callback fires waiter once! */
+    /* 4. Registering waiter for future value 2: RM kernel callback fires waiter once and frees it. */
     assert(kms_semsurf_register_waiter(ss, 0, 2, on_waiter_fired, (void *)0x22, &w1) == 0);
     assert(w1 != NULL && saved_rm_kcb_armed);
     gpu_sem_slots[0] = 2;
-    /* RM retires its own waiter registration upon firing the callback. */
     for (u32 ri = 0; ri < 64; ri++) {
         if (mock_rm_regs[ri].active && mock_rm_regs[ri].index == 0 && mock_rm_regs[ri].wait_value == 2) {
             mock_rm_regs[ri].active = false;
@@ -1874,146 +1835,84 @@ int main(void) {
     }
     saved_rm_kcb.func(saved_rm_kcb.arg, NULL, ss->rm_semsurf_handle, 0, 0);
     assert(cb_fired == 1 && cb_last_ctx == (void *)0x22);
-    /* Duplicate / stale RM callback or cancel after fire is a safe no-op (zero UAF/double-fire!). */
-    saved_rm_kcb.func(saved_rm_kcb.arg, NULL, ss->rm_semsurf_handle, 0, 0);
-    assert(cb_fired == 1);
+    assert(!mock_alloc_range_is_live(last_rm_kcb_ptr, sizeof(struct nv_rs_rm_kernel_cb_ex)));
     assert(!kms_semsurf_cancel_waiter(ss, w1));
 
-    /* 5. Poll fallback fires waiter when GPU advances memory 2 -> 3 without RM callback. */
-    assert(kms_semsurf_register_waiter(ss, 0, 3, on_waiter_fired, (void *)0x33, &w2) == 0);
-    assert(ss->rm_poll_work.scheduled);
-    gpu_sem_slots[0] = 3;
-    kms_semsurf_rm_poll_work(&ss->rm_poll_work.work);
-    assert(cb_fired == 2 && cb_last_ctx == (void *)0x33 && mock_unreg_calls == 1);
+    /* 5. Cancel waiter unregisters via 0x00da0005 and frees allocation once. */
+    assert(kms_semsurf_register_waiter(ss, 0, 10, on_waiter_fired, (void *)0x44, &w2) == 0);
+    assert(kms_semsurf_cancel_waiter(ss, w2));
+    assert(mock_unreg_calls == 1);
+    assert(!mock_alloc_range_is_live(last_rm_kcb_ptr, sizeof(struct nv_rs_rm_kernel_cb_ex)));
+    assert(mock_alloc_range_frees(last_rm_kcb_ptr, sizeof(struct nv_rs_rm_kernel_cb_ex)) == 1U);
 
-    /* 6. Cancel waiter unregisters via 0x00da0005, and late RM callback is safely ignored! */
-    assert(kms_semsurf_register_waiter(ss, 0, 10, on_waiter_fired, (void *)0x44, &w3) == 0);
-    assert(kms_semsurf_cancel_waiter(ss, w3));
-    assert(mock_unreg_calls == 2);
+    /* 6. Cancel racing with in-flight callback (0x00da0005 returns 0x57): returns false,
+     * waiter stays alive until callback executes without UAF. */
+    assert(kms_semsurf_register_waiter(ss, 0, 15, on_waiter_fired, (void *)0x45, &w2) == 0);
+    mock_unreg_rc = 0x57U;
+    assert(!kms_semsurf_cancel_waiter(ss, w2));
+    assert(mock_alloc_range_is_live(last_rm_kcb_ptr, sizeof(struct nv_rs_rm_kernel_cb_ex)));
+    mock_unreg_rc = 0;
+    for (u32 ri = 0; ri < 64; ri++) {
+        if (mock_rm_regs[ri].active && mock_rm_regs[ri].index == 0 && mock_rm_regs[ri].wait_value == 15) {
+            mock_rm_regs[ri].active = false;
+            break;
+        }
+    }
     saved_rm_kcb.func(saved_rm_kcb.arg, NULL, ss->rm_semsurf_handle, 0, 0);
-    assert(cb_fired == 2);
+    assert(cb_fired == 2 && cb_last_ctx == (void *)0x45);
+    assert(!mock_alloc_range_is_live(last_rm_kcb_ptr, sizeof(struct nv_rs_rm_kernel_cb_ex)));
 
-    /* 7. kms_semsurf_signal updates GPU memory via 0x00da0004 and signals waiters. */
+    /* 7. kms_semsurf_signal updates GPU memory via 0x00da0004 and RM dispatches waiters. */
     assert(kms_semsurf_register_waiter(ss, 0, 20, on_waiter_fired, (void *)0x55, &w3) == 0);
     assert(kms_semsurf_signal(ss, 0, 20) == 0);
     assert(mock_setval_calls == 1 && gpu_sem_slots[0] == 20 && cb_fired == 3 && cb_last_ctx == (void *)0x55);
 
-    /* 8. Concurrent kms_semsurf_signal racing in-flight 0x00da0003 -> 0x7b (no UAF, no double-fire,
-     * and the waiter allocation is released exactly once before register_waiter returns!). */
-    g_race_ss = ss;
-    g_race_mode = 1;
-    last_rm_kcb_ptr = NULL;
-    w3 = (struct nv_rs_kms_semsurf_waiter *)0xdeadbeef;
-    assert(kms_semsurf_register_waiter(ss, 0, 30, on_waiter_fired, (void *)0x66, &w3) == 1);
-    assert(w3 == NULL && cb_fired == 3 && gpu_sem_slots[0] == 30);
-    assert(last_rm_kcb_ptr != NULL &&
-           !mock_alloc_range_is_live(last_rm_kcb_ptr, sizeof(struct nv_rs_kms_rm_kcb_ex)) &&
-           mock_alloc_range_frees(last_rm_kcb_ptr, sizeof(struct nv_rs_kms_rm_kcb_ex)) == 1U);
-
-    /* 9. Concurrent kms_semsurf_signal after RM insert, before rm_registered=true -> immediate 0-delay poll! */
-    g_race_mode = 2;
-    ss->rm_poll_work.scheduled = false;
-    poll_last_delay = 999;
-    assert(kms_semsurf_register_waiter(ss, 0, 40, on_waiter_fired, (void *)0x77, &w3) == 0);
-    assert(w3 != NULL && ss->rm_poll_work.scheduled && poll_last_delay == 0 && cb_fired == 3);
-    kms_semsurf_rm_poll_work(&ss->rm_poll_work.work);
-    assert(cb_fired == 4 && cb_last_ctx == (void *)0x77);
-
-    /* 10. Synchronous RM callback firing during 0x00da0003 leaves *out_waiter == NULL and fires once! */
+    /* 8. Synchronous RM callback firing during 0x00da0003 stays refcounted until return (zero UAF)! */
     g_race_mode = 3;
-    w3 = (struct nv_rs_kms_semsurf_waiter *)0xdeadbeef;
     assert(kms_semsurf_register_waiter(ss, 0, 50, on_waiter_fired, (void *)0x88, &w3) == 0);
-    assert(w3 == NULL && cb_fired == 5 && cb_last_ctx == (void *)0x88);
+    assert(cb_fired == 4 && cb_last_ctx == (void *)0x88);
+    assert(!mock_alloc_range_is_live(last_rm_kcb_ptr, sizeof(struct nv_rs_rm_kernel_cb_ex)));
+    assert(mock_alloc_range_frees(last_rm_kcb_ptr, sizeof(struct nv_rs_rm_kernel_cb_ex)) == 1U);
 
-    /* 11. BUSY_RETRY (0x03) on BOTH 0x00da0004 (signal) AND 0x00da0003 (register waiter) maps to -EAGAIN. */
-    mock_setval_rc = 0x03U;
+    /* 9. BUSY_RETRY (0x03) on BOTH 0x00da0004 (signal) AND 0x00da0003 (register waiter) maps to -EAGAIN. */
+    mock_setval_rc = NV_ERR_BUSY_RETRY;
     assert(kms_semsurf_signal(ss, 0, 51) == -EAGAIN);
     mock_setval_rc = 0;
-    mock_waiter_rc = 0x03U;
+    mock_waiter_rc = NV_ERR_BUSY_RETRY;
     w3 = (struct nv_rs_kms_semsurf_waiter *)0xdeadbeef;
     assert(kms_semsurf_register_waiter(ss, 0, 55, on_waiter_fired, (void *)0x89, &w3) == -EAGAIN);
     assert(w3 == NULL && list_empty(&ss->waiters));
     mock_waiter_rc = 0;
 
-    /* 12. Poll rotation: 8 unsatisfied waiters + 9th satisfied waiter -> Pass 1 MUST reschedule itself,
-     * and Pass 2 reaches waiter #9! */
-    struct nv_rs_kms_semsurf_waiter *pending8[8];
-    struct nv_rs_kms_semsurf_waiter *ninth = NULL;
-    for (int i = 0; i < 8; i++) {
-        assert(kms_semsurf_register_waiter(ss, 0, 500 + (u64)i, on_waiter_fired, (void *)(uintptr_t)(0x100 + i), &pending8[i]) == 0);
-    }
-    assert(kms_semsurf_register_waiter(ss, 0, 60, on_waiter_fired, (void *)0x999, &ninth) == 0);
-    gpu_sem_slots[0] = 60; /* Satisfies ONLY the 9th waiter! */
-    int before_cb = cb_fired;
-    ss->rm_poll_work.scheduled = false;
-    kms_semsurf_rm_poll_work(&ss->rm_poll_work.work); /* Pass 1 scans 1..8 and rotates 9 to front */
-    assert(cb_fired == before_cb);
-    assert(ss->rm_poll_work.scheduled); /* Pass 1 MUST schedule Pass 2! */
-    ss->rm_poll_work.scheduled = false;
-    kms_semsurf_rm_poll_work(&ss->rm_poll_work.work); /* Pass 2 reaches and fires waiter #9! */
-    assert(cb_fired == before_cb + 1 && cb_last_ctx == (void *)0x999);
-    assert(ss->rm_poll_work.scheduled); /* 8 unsatisfied waiters still remain! */
-
-    /* 13. Stale SET_VALUE(70) MUST NOT falsely complete a newer waiter registered AFTER the
-     * owner lowered the slot (70 -> 2), while still completing an older waiter registered BEFORE
-     * SET_VALUE(70) AND preserving 0x7b immediate completion when slot >= wait_value! */
-    struct nv_rs_kms_semsurf_waiter *older_w = NULL;
-    gpu_sem_slots[1] = 0;
-    assert(kms_semsurf_register_waiter(ss, 1, 5, on_waiter_fired, (void *)0x01d0, &older_w) == 0);
-    g_race_ss = ss;
-    g_late_cb = on_waiter_fired;
-    g_late_waiter = NULL;
-    g_race_mode = 4;
-    before_cb = cb_fired;
-    assert(kms_semsurf_signal(ss, 1, 70) == 0);
-    assert(cb_fired == before_cb + 1 && cb_last_ctx == (void *)0x01d0); /* Older waiter completed */
-    assert(g_late_waiter != NULL); /* Newer waiter registered after lower-to-2 stayed pending! */
-    assert(kms_semsurf_cancel_waiter(ss, g_late_waiter)); /* Proves it was NOT completed! */
-    /* Immediate 0x7b completion remains intact when slot is already >= wait_value. */
-    assert(kms_semsurf_register_waiter(ss, 1, 2, on_waiter_fired, (void *)0x01d1, &w3) == 1);
-    assert(w3 == NULL && cb_fired == before_cb + 1);
-
+    /* 10. Destroy frees the 0x00da handle FIRST (purging RM callbacks) and releases all pending waiters. */
     {
+        struct nv_rs_kms_semsurf_waiter *pending4[4];
+        int pending_idx[4];
         u32 expected_ss_handle = ss->rm_semsurf_handle;
         u32 expected_sem_mem = ss->rm_sem_mem_handle;
         u32 expected_max_mem = ss->rm_max_mem_handle;
-        int unreg_before_destroy = mock_unreg_calls;
-        int cancel_before_destroy = poll_cancel_calls;
         u32 free_log_before_destroy = mock_free_log_n;
-        int pending8_alloc_idx[8];
-        int pending_n = 0;
-        struct nv_rs_kms_semsurf_waiter *cur_w;
-        list_for_each_entry(cur_w, &ss->waiters, link) {
-            assert(pending_n < 8);
-            pending8_alloc_idx[pending_n] = mock_alloc_find_range(cur_w, sizeof(*cur_w));
-            assert(pending8_alloc_idx[pending_n] >= 0 && mock_allocs[pending8_alloc_idx[pending_n]].live);
-            pending_n++;
+        for (int i = 0; i < 4; i++) {
+            assert(kms_semsurf_register_waiter(ss, 0, 500 + (u64)i, on_waiter_fired,
+                                               (void *)(uintptr_t)(0x100 + i), &pending4[i]) == 0);
+            pending_idx[i] = mock_alloc_find_range(last_rm_kcb_ptr, sizeof(struct nv_rs_rm_kernel_cb_ex));
+            assert(pending_idx[i] >= 0 && mock_allocs[pending_idx[i]].live);
         }
-        assert(pending_n == 8);
-        assert(mock_rm_active_regs() == 8U);
         kms_semsurf_destroy(&dev, ss);
-        assert(list_empty(&nv_rs_kms_rm_waiters));
-        /* Every one of the 8 pending waiter allocations must be freed exactly once. */
-        for (int i = 0; i < 8; i++) {
-            assert(!mock_allocs[pending8_alloc_idx[i]].live &&
-                   mock_allocs[pending8_alloc_idx[i]].frees == 1U);
+        for (int i = 0; i < 4; i++) {
+            assert(!mock_allocs[pending_idx[i]].live && mock_allocs[pending_idx[i]].frees == 1U);
         }
-        /* All 8 pending high-threshold RM registrations must be individually unregistered with exact keys. */
-        assert(mock_unreg_calls == unreg_before_destroy + 8);
         assert(mock_rm_active_regs() == 0U);
-        /* Poll work must be canceled and no longer scheduled. */
-        assert(poll_cancel_calls == cancel_before_destroy + 1 && !poll_last_scheduled);
-        /* All 3 imported RM handles must be freed under their exact RM parents. */
         assert(mock_free_log_n == free_log_before_destroy + 3U);
         assert(mock_free_log[free_log_before_destroy + 0].root == dev.h_client &&
-               mock_free_log[free_log_before_destroy + 0].parent == NV_KMS_H_DEVICE &&
-               mock_free_log[free_log_before_destroy + 0].obj == expected_max_mem);
+               mock_free_log[free_log_before_destroy + 0].parent == NV_KMS_H_SUBDEVICE &&
+               mock_free_log[free_log_before_destroy + 0].obj == expected_ss_handle);
         assert(mock_free_log[free_log_before_destroy + 1].root == dev.h_client &&
                mock_free_log[free_log_before_destroy + 1].parent == NV_KMS_H_DEVICE &&
-               mock_free_log[free_log_before_destroy + 1].obj == expected_sem_mem);
+               mock_free_log[free_log_before_destroy + 1].obj == expected_max_mem);
         assert(mock_free_log[free_log_before_destroy + 2].root == dev.h_client &&
-               mock_free_log[free_log_before_destroy + 2].parent == NV_KMS_H_SUBDEVICE &&
-               mock_free_log[free_log_before_destroy + 2].obj == expected_ss_handle);
+               mock_free_log[free_log_before_destroy + 2].parent == NV_KMS_H_DEVICE &&
+               mock_free_log[free_log_before_destroy + 2].obj == expected_sem_mem);
     }
     return 0;
 }
@@ -5104,6 +5003,8 @@ int main(void) {
         core_funcs = "\n\n".join(
             [
                 extract_function(core_src, "void nv_rs_modeset_vram_park_rec("),
+                extract_function(core_src, "static void nv_rs_modeset_sysmem_release_rec("),
+                extract_function(core_src, "void nv_rs_modeset_sysmem_park_rec("),
                 extract_function(core_src, "bool nv_rs_modeset_root_park("),
                 extract_function(core_src, "static void nv_rs_modeset_root_clear_client("),
                 extract_function(core_src, "void nv_rs_modeset_vrr_park_rec("),
@@ -5144,7 +5045,11 @@ int main(void) {
                 extract_function(modeset_src, "static bool kms_park_vram_slot("),
                 extract_function(modeset_src, "static void kms_retire_retained_luts("),
                 extract_function(modeset_src, "static bool kms_vrr_park_slot("),
-                extract_function(modeset_src, "static void kms_park_power_off_mask("),
+                extract_function(modeset_src, "static void kms_park_dsc_power_off_masks("),
+                extract_function(modeset_src, "static void kms_release_sysmem_pages("),
+                extract_function(modeset_src, "static void kms_release_sysmem_dma("),
+                extract_function(modeset_src, "static void kms_release_retained_mem_list("),
+                extract_function(modeset_src, "static void kms_park_retained_sysmem_list("),
                 extract_function(modeset_src, "static void kms_vrr_release_or_park_temp_root("),
                 extract_function(modeset_src, "static void kms_vrr_exit_drain_gpu("),
                 extract_function(modeset_src, "static void kms_vrr_drain_and_park_at_exit("),
@@ -5236,6 +5141,38 @@ struct nv_rs_modeset_parked_vram {
     u64 token;
     struct list_head link;
 };
+struct page { int dummy; };
+struct sg_table { int dummy; };
+struct device { int refs; };
+#define DMA_TO_DEVICE 1
+static int mock_dma_unmap_sgt_calls = 0;
+static int mock_sg_free_calls = 0;
+static int mock_put_device_calls = 0;
+static int mock_put_page_calls = 0;
+static int mock_release_pin_calls = 0;
+static inline void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt, int dir, unsigned long attrs) {
+    (void)dev; (void)sgt; (void)dir; (void)attrs;
+    mock_dma_unmap_sgt_calls++;
+}
+static inline void sg_free_table(struct sg_table *sgt) { (void)sgt; mock_sg_free_calls++; }
+static inline void put_device(struct device *dev) {
+    assert(dev && dev->refs > 0);
+    dev->refs--;
+    mock_put_device_calls++;
+}
+static inline void put_page(struct page *p) { (void)p; mock_put_page_calls++; }
+static inline void kvfree(void *p) { free(p); }
+static inline void nv_rs_rmapi_os_release_kms_pages(u64 tok) { (void)tok; mock_release_pin_calls++; }
+struct nv_rs_modeset_parked_sysmem {
+    u32 gpu_id;
+    u32 h_client;
+    struct page **pages;
+    u32 page_count;
+    u64 sysmem_pin_token;
+    struct sg_table *sysmem_dma_sgt;
+    struct device *sysmem_dma_dev;
+    struct list_head link;
+};
 struct nv_rs_parked_root {
     u32 gpu_id;
     u32 h_client;
@@ -5243,7 +5180,8 @@ struct nv_rs_parked_root {
 struct nv_rs_rm_free_cmd { u32 op, pad, h_root, h_parent, h_old, status; };
 struct nv_rs_modeset_parked_vrr {
     u32 gpu_id, h_client, head, vrr_head, dpy_id, sor_proto;
-    u8 vrr_pending, power_off_pending, has_vrr_head, pad;
+    u8 vrr_pending, power_off_pending, has_vrr_head;
+    u8 dsc_sink_pending, dsc_fec_pending, dsc_fec_ready_pending, pad[2];
     struct nv_rs_kms_mode_timings mode;
     struct list_head link;
 };
@@ -5258,11 +5196,19 @@ struct nv_rs_kms_retained_vrr_cleanup {
     u32 gpu_id;
     struct nv_rs_kms_vrr_cleanup entry;
 };
-struct nv_rs_kms_memory { u64 vram_token; };
+struct nv_rs_kms_memory {
+    u64 vram_token;
+    struct page **pages;
+    u32 page_count;
+    u64 sysmem_pin_token;
+};
 struct nv_rs_kms_mem_entry {
     struct list_head link;
     struct nv_rs_kms_memory mem;
     struct nv_rs_modeset_parked_vram *vram_park;
+    struct nv_rs_modeset_parked_sysmem *sysmem_park;
+    struct sg_table *sysmem_dma_sgt;
+    struct device *sysmem_dma_dev;
 };
 struct nv_rs_kms_retained_luts {
     struct list_head link;
@@ -5309,6 +5255,33 @@ static struct nv_rs_kms_retained_dsc_cleanup nv_rs_retained_dsc_cleanups[NV_RS_K
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev) {
     return dev->dsc_teardown_sink_mask | dev->dsc_teardown_fec_mask | dev->dsc_teardown_fec_ready_mask;
 }
+static void kms_dp_retain_masks_locked(u32 gpu_id, u32 sink_mask, u32 fec_mask,
+                                       u32 fec_ready_mask, u32 power_off_mask) {
+    if ((sink_mask | fec_mask | fec_ready_mask | power_off_mask) == 0U)
+        return;
+    for (u32 i = 0; i < NV_RS_KMS_MAX_RETAINED_DSC; i++) {
+        struct nv_rs_kms_retained_dsc_cleanup *r = &nv_rs_retained_dsc_cleanups[i];
+        if (r->active && r->gpu_id == gpu_id) {
+            r->sink_mask |= sink_mask;
+            r->fec_mask |= fec_mask;
+            r->fec_ready_mask |= fec_ready_mask;
+            r->power_off_mask |= power_off_mask;
+            return;
+        }
+    }
+    for (u32 i = 0; i < NV_RS_KMS_MAX_RETAINED_DSC; i++) {
+        struct nv_rs_kms_retained_dsc_cleanup *r = &nv_rs_retained_dsc_cleanups[i];
+        if (!r->active) {
+            r->active = true;
+            r->gpu_id = gpu_id;
+            r->sink_mask = sink_mask;
+            r->fec_mask = fec_mask;
+            r->fec_ready_mask = fec_ready_mask;
+            r->power_off_mask = power_off_mask;
+            return;
+        }
+    }
+}
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *dev) {
     for (u32 i = 0; i < NV_RS_KMS_MAX_RETAINED_DSC; i++) {
         struct nv_rs_kms_retained_dsc_cleanup *r = &nv_rs_retained_dsc_cleanups[i];
@@ -5352,6 +5325,7 @@ static inline void pr_warn_ratelimited(const char *fmt, ...) { (void)fmt; }
 
 static LIST_HEAD(nv_rs_retained_dma_list);
 static LIST_HEAD(nv_rs_retained_vram_list);
+static LIST_HEAD(nv_rs_retained_sysmem_list);
 static LIST_HEAD(nv_rs_parked_vrr_list);
 static struct nv_rs_parked_root nv_rs_parked_roots[NV_RS_MODESET_MAX_PARKED_ROOTS];
 static struct nv_rs_kms_retained_vrr_cleanup nv_rs_retained_vrr_cleanups[NV_RS_KMS_MAX_RETAINED_VRR];
@@ -5626,6 +5600,7 @@ int main(void) {
     nv_rs_retained_vrr_cleanups[0].entry.park = make_mock_vrr_park();
     struct nv_rs_kms_retained_session *ovf = calloc(1, sizeof(*ovf));
     INIT_LIST_HEAD(&ovf->link);
+    INIT_LIST_HEAD(&ovf->retained_mem_list);
     ovf->gpu_id = 0x20U; ovf->h_client = 0U; ovf->unquiesced_vrr_count = 1U;
     ovf->unquiesced_vrr[0].vrr_pending = true;
     ovf->unquiesced_vrr[0].dpy_id = 0x201U;
@@ -5699,6 +5674,7 @@ int main(void) {
      *    unblocks and adopts once RM free succeeds (or GPU stop is confirmed). */
     struct nv_rs_kms_retained_session *unq = calloc(1, sizeof(*unq));
     INIT_LIST_HEAD(&unq->link);
+    INIT_LIST_HEAD(&unq->retained_mem_list);
     unq->gpu_id = 0x30U; unq->h_client = 0xc1d00077U;
     unq->core_pb = make_mock_dma_buf(0x30U);
     unq->unquiesced_vrr_count = 1U;
@@ -5914,6 +5890,7 @@ int main(void) {
      * plus the first (0x80, 0x800, 0) record carrying VRR teardown only. */
     struct nv_rs_kms_retained_session *s_rdy = calloc(1, sizeof(*s_rdy));
     INIT_LIST_HEAD(&s_rdy->link);
+    INIT_LIST_HEAD(&s_rdy->retained_mem_list);
     s_rdy->gpu_id = 0x80U; s_rdy->h_client = 0U; s_rdy->unquiesced_vrr_count = 11U;
     for (u32 k = 0; k < 10U; k++) {
         s_rdy->unquiesced_vrr[k].vrr_pending = true;
@@ -5933,6 +5910,7 @@ int main(void) {
     for (u32 c = 0; c < 8U; c++) {
         struct nv_rs_kms_retained_session *s_g = calloc(1, sizeof(*s_g));
         INIT_LIST_HEAD(&s_g->link);
+        INIT_LIST_HEAD(&s_g->retained_mem_list);
         s_g->gpu_id = 0x80U; s_g->h_client = 0xc1d08000U + c; s_g->unquiesced_vrr_count = 1U;
         s_g->unquiesced_vrr[0].vrr_pending = true;
         s_g->unquiesced_vrr[0].dpy_id = 0x840U + c;
@@ -6012,6 +5990,7 @@ int main(void) {
     }
     struct nv_rs_kms_retained_session *s_81 = calloc(1, sizeof(*s_81));
     INIT_LIST_HEAD(&s_81->link);
+    INIT_LIST_HEAD(&s_81->retained_mem_list);
     s_81->gpu_id = 0x81U; s_81->h_client = 0U; s_81->unquiesced_vrr_count = 8U;
     for (u32 k = 0; k < 8U; k++) {
         s_81->unquiesced_vrr[k].vrr_pending = true;
@@ -6062,6 +6041,7 @@ int main(void) {
     nv_rs_retained_dsc_cleanups[0].power_off_mask = (1U << 5);
     struct nv_rs_kms_retained_session *s_82 = calloc(1, sizeof(*s_82));
     INIT_LIST_HEAD(&s_82->link);
+    INIT_LIST_HEAD(&s_82->retained_mem_list);
     s_82->gpu_id = 0x82U;
     s_82->h_client = 0xc1d00082U;
     s_82->unquiesced_power_off_mask = (1U << 6);
@@ -6098,6 +6078,153 @@ int main(void) {
     assert(count_parked_vram(0x70U) == 0U && count_parked_vram(0x71U) == 0U);
     assert(count_core_parked_all() == 0U);
     assert(mock_rm_free_op_calls > 0U);
+
+    /* Case 11 (PRRT_kwDOV-kH5s7EtMUx): DSC/FEC cleanup prerequisites survive exit drain,
+     * session-mask handoff, and fallback-table handoff into core parking, and reload
+     * restores them to dev->dsc_teardown_* (NOT a power-off-only VRR slot). */
+    {
+        struct nv_rs_kms_device dev_reload;
+        struct nv_rs_kms_retained_session *sess;
+        mock_open_gpu_rc = 0;
+        mock_fail_power_off = false;
+        mock_pwr_off_calls = 0;
+        memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+
+        /* 11a: Main exit drain path (gpu 0x710, dpy 0x04 has sink+fec+power_off). */
+        nv_rs_retained_dsc_cleanups[0].active = true;
+        nv_rs_retained_dsc_cleanups[0].gpu_id = 0x710U;
+        nv_rs_retained_dsc_cleanups[0].sink_mask = 0x04U;
+        nv_rs_retained_dsc_cleanups[0].fec_mask = 0x04U;
+        nv_rs_retained_dsc_cleanups[0].fec_ready_mask = 0x04U;
+        nv_rs_retained_dsc_cleanups[0].power_off_mask = 0x04U;
+        kms_vrr_drain_and_park_at_exit();
+        /* Must NOT power off while DSC/FEC cleanup is still pending! */
+        assert(mock_pwr_off_calls == 0);
+        memset(&dev_reload, 0, sizeof(dev_reload));
+        dev_reload.gpu_id = 0x710U;
+        kms_vrr_reclaim_parked_locked(&dev_reload, 0x710U);
+        assert(dev_reload.dsc_teardown_sink_mask == 0x04U);
+        assert(dev_reload.dsc_teardown_fec_mask == 0x04U);
+        assert(dev_reload.dsc_teardown_fec_ready_mask == 0x04U);
+        assert(dev_reload.dsc_pending_power_off_mask == 0x04U);
+        assert(dev_reload.vrr_pending_cleanups[0].dpy_id == 0U);
+
+        /* 11b: Session-mask handoff (gpu 0x711, unquiesced h_client 0xc711, dpy 0x08). */
+        sess = calloc(1, sizeof(*sess));
+        INIT_LIST_HEAD(&sess->link);
+        INIT_LIST_HEAD(&sess->retained_mem_list);
+        sess->gpu_id = 0x711U;
+        sess->h_client = 0xc711U;
+        sess->unquiesced_sink_mask = 0x08U;
+        sess->unquiesced_fec_mask = 0x08U;
+        sess->unquiesced_power_off_mask = 0x08U;
+        list_add_tail(&sess->link, &nv_rs_retained_session_list);
+        kms_vrr_drain_and_park_at_exit();
+        mock_rm_free_op_status = 0U;
+        mock_rm_free_op_expect_client = 0U;
+        nv_rs_modeset_dma_reclaim(0x711U);
+        memset(&dev_reload, 0, sizeof(dev_reload));
+        dev_reload.gpu_id = 0x711U;
+        kms_vrr_reclaim_parked_locked(&dev_reload, 0x711U);
+        assert(dev_reload.dsc_teardown_sink_mask == 0x08U);
+        assert(dev_reload.dsc_teardown_fec_mask == 0x08U);
+        assert(dev_reload.dsc_pending_power_off_mask == 0x08U);
+
+        /* 11c: Fallback-table handoff when exit drain cannot open GPU (gpu 0x712, dpy 0x10). */
+        mock_open_gpu_rc = -ENODEV;
+        nv_rs_retained_dsc_cleanups[0].active = true;
+        nv_rs_retained_dsc_cleanups[0].gpu_id = 0x712U;
+        nv_rs_retained_dsc_cleanups[0].sink_mask = 0x10U;
+        nv_rs_retained_dsc_cleanups[0].fec_ready_mask = 0x10U;
+        nv_rs_retained_dsc_cleanups[0].power_off_mask = 0x10U;
+        kms_vrr_drain_and_park_at_exit();
+        mock_open_gpu_rc = 0;
+        memset(&dev_reload, 0, sizeof(dev_reload));
+        dev_reload.gpu_id = 0x712U;
+        kms_vrr_reclaim_parked_locked(&dev_reload, 0x712U);
+        assert(dev_reload.dsc_teardown_sink_mask == 0x10U);
+        assert(dev_reload.dsc_teardown_fec_ready_mask == 0x10U);
+        assert(dev_reload.dsc_pending_power_off_mask == 0x10U);
+    }
+
+    /* Case 12 (PRRT_kwDOV-kH5s7EtoV7): Retained sysmem entries in s->retained_mem_list are
+     * transferred into core-owned retention on unload when h_client != 0, stay alive while
+     * RM free fails, and release DMA/pages/device refs once reclaim confirms root teardown;
+     * when h_client == 0, unload releases them immediately. */
+    {
+        struct nv_rs_kms_retained_session *sess;
+        struct nv_rs_kms_mem_entry *ent;
+        struct device fake_dev = { .refs = 2 };
+        struct page fake_pg = { .dummy = 1 };
+        struct page **pg_arr = calloc(1, sizeof(*pg_arr));
+        struct sg_table *sgt = calloc(1, sizeof(*sgt));
+        pg_arr[0] = &fake_pg;
+
+        mock_dma_unmap_sgt_calls = 0;
+        mock_sg_free_calls = 0;
+        mock_put_device_calls = 0;
+        mock_put_page_calls = 0;
+        mock_release_pin_calls = 0;
+
+        sess = calloc(1, sizeof(*sess));
+        INIT_LIST_HEAD(&sess->link);
+        INIT_LIST_HEAD(&sess->retained_mem_list);
+        sess->gpu_id = 0x720U;
+        sess->h_client = 0xc720U;
+        ent = calloc(1, sizeof(*ent));
+        INIT_LIST_HEAD(&ent->link);
+        ent->mem.pages = pg_arr;
+        ent->mem.page_count = 1U;
+        ent->mem.sysmem_pin_token = 0x999ULL;
+        ent->sysmem_dma_sgt = sgt;
+        ent->sysmem_dma_dev = &fake_dev;
+        ent->sysmem_park = calloc(1, sizeof(*ent->sysmem_park));
+        list_add_tail(&ent->link, &sess->retained_mem_list);
+        list_add_tail(&sess->link, &nv_rs_retained_session_list);
+
+        kms_vrr_drain_and_park_at_exit();
+        /* Unload parked into core without freeing while h_client 0xc720 is unconfirmed. */
+        assert(mock_dma_unmap_sgt_calls == 0 && mock_put_device_calls == 0 &&
+               mock_put_page_calls == 0 && mock_release_pin_calls == 0);
+        assert(!list_empty(&nv_rs_retained_sysmem_list));
+
+        /* Failed reclaim keeps sysmem parked. */
+        mock_rm_free_op_status = 0x65U;
+        assert(nv_rs_modeset_dma_reclaim(0x720U) == 0U);
+        assert(mock_dma_unmap_sgt_calls == 0 && !list_empty(&nv_rs_retained_sysmem_list));
+
+        /* Confirmed reclaim releases DMA, sg_table, device ref, pages, and pin token. */
+        mock_rm_free_op_status = 0U;
+        assert(nv_rs_modeset_dma_reclaim(0x720U) == 1U);
+        assert(list_empty(&nv_rs_retained_sysmem_list));
+        assert(mock_dma_unmap_sgt_calls == 1 && mock_sg_free_calls == 1 &&
+               mock_put_device_calls == 1 && mock_put_page_calls == 1 &&
+               mock_release_pin_calls == 1 && fake_dev.refs == 1);
+
+        /* Confirmed-teardown session (h_client == 0) releases immediately at unload. */
+        pg_arr = calloc(1, sizeof(*pg_arr));
+        sgt = calloc(1, sizeof(*sgt));
+        pg_arr[0] = &fake_pg;
+        sess = calloc(1, sizeof(*sess));
+        INIT_LIST_HEAD(&sess->link);
+        INIT_LIST_HEAD(&sess->retained_mem_list);
+        sess->gpu_id = 0x721U;
+        sess->h_client = 0U;
+        ent = calloc(1, sizeof(*ent));
+        INIT_LIST_HEAD(&ent->link);
+        ent->mem.pages = pg_arr;
+        ent->mem.page_count = 1U;
+        ent->mem.sysmem_pin_token = 0xaaaULL;
+        ent->sysmem_dma_sgt = sgt;
+        ent->sysmem_dma_dev = &fake_dev;
+        ent->sysmem_park = calloc(1, sizeof(*ent->sysmem_park));
+        list_add_tail(&ent->link, &sess->retained_mem_list);
+        list_add_tail(&sess->link, &nv_rs_retained_session_list);
+        kms_vrr_drain_and_park_at_exit();
+        assert(mock_dma_unmap_sgt_calls == 2 && mock_put_device_calls == 2 &&
+               mock_put_page_calls == 2 && mock_release_pin_calls == 2 &&
+               fake_dev.refs == 0 && list_empty(&nv_rs_retained_sysmem_list));
+    }
     return 0;
 }
 """
@@ -8263,6 +8390,7 @@ struct nv_rs_kms_mem_entry {
     bool exported;
     void *sysmem_dma_sgt;
     void *sysmem_dma_dev;
+    void *sysmem_park;
 };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;

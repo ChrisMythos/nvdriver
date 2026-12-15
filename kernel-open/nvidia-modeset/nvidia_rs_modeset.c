@@ -33,6 +33,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/poll.h>
 #include <linux/random.h>
+#include <linux/refcount.h>
 #include <linux/rwsem.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
@@ -79,12 +80,12 @@ extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
 						 u32 *out_page_count,
 						 u64 *out_size,
 						 u64 *out_pin_token);
+extern int nv_rs_modeset_read_semsurf(u32 h_client, u32 h_semsurf,
+				      u64 index, u64 *out_value);
 extern int nv_rs_rmapi_register_kms_pages(u32 client, u32 device, u32 handle,
 					  u32 gpu_id, struct page *const *pages,
 					  u32 page_count);
 extern void nv_rs_rmapi_os_release_kms_pages(u64 token);
-extern int nv_rs_modeset_semsurf_read(u32 h_client, u32 h_semsurf, u64 index,
-				      u64 *out_value);
 extern int nv_rs_modeset_semsurf_import_dup(u32 gpu_id, u32 dst_client,
 					    u32 dst_parent, u32 dst_handle,
 					    u32 src_client, u32 src_handle);
@@ -105,6 +106,8 @@ extern void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id
 				   u32 h_client);
 extern void nv_rs_modeset_vram_park_rec(struct nv_rs_modeset_parked_vram *rec,
 					u32 gpu_id, u32 h_client, u64 token);
+extern void nv_rs_modeset_sysmem_park_rec(struct nv_rs_modeset_parked_sysmem *rec,
+					  u32 gpu_id, u32 h_client);
 extern bool nv_rs_modeset_root_park(u32 gpu_id, u32 h_client);
 extern u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 /* Settles the buffers parked for a client whose free was confirmed by another path, so they are
@@ -795,6 +798,7 @@ struct nv_rs_kms_mem_entry {
 	struct list_head link;
 	struct nv_rs_kms_memory mem;
 	struct nv_rs_modeset_parked_vram *vram_park;
+	struct nv_rs_modeset_parked_sysmem *sysmem_park;
 	u64 export_token;
 	u32 fb_slot;
 	u8 scanout_vram_valid;
@@ -804,43 +808,43 @@ struct nv_rs_kms_mem_entry {
 	bool exported;
 };
 
-/* Matches RM NVOS10_EVENT_KERNEL_CALLBACK_EX ({ func, arg }, 16 bytes). */
-struct nv_rs_kms_rm_kcb_ex {
-	void (*func)(void *arg, void *ev_data, u32 h_event, u32 data, u32 status);
+#define NV_SEMSURF_CMD_REF_MEMORY        0x00da0001U
+#define NV_SEMSURF_CMD_REGISTER_WAITER   0x00da0003U
+#define NV_SEMSURF_CMD_SET_VALUE         0x00da0004U
+#define NV_SEMSURF_CMD_UNREGISTER_WAITER 0x00da0005U
+#define NV_RM_STATUS_ALREADY_SIGNALLED   0x0000007bU
+
+/* Exact NVOS10_EVENT_KERNEL_CALLBACK_EX layout read by nvidia_rs.ko's
+ * read_kernel_callback_ex() (rmapi_memory.rs) and dispatched by ga10x_events.rs. */
+struct nv_rs_rm_kernel_cb_ex {
+	void (*func)(void *arg, void *data, u32 h_event, u32 data_val, u32 status);
 	void *arg;
 };
 
 struct nv_rs_kms_semsurf_waiter {
 	struct list_head link;
-	struct list_head rm_link;
 	struct nv_rs_kms_semsurf *ss;
+	struct nv_rs_rm_kernel_cb_ex kcb;
+	refcount_t refs;
 	unsigned long id;
-	u64 reg_seq;
 	u64 index;
 	u64 wait_value;
 	nv_rs_kms_semsurf_cb_t cb;
 	void *ctx;
-	struct nv_rs_kms_rm_kcb_ex rm_kcb;
-	bool rm_registered;
 	bool armed;
+	bool rm_backed;
 };
 
 static atomic_long_t nv_rs_kms_waiter_id_gen = ATOMIC_LONG_INIT(0);
-static DEFINE_SPINLOCK(nv_rs_kms_semsurf_lock);
-static LIST_HEAD(nv_rs_kms_rm_waiters);
 
 struct nv_rs_kms_semsurf {
 	spinlock_t lock;
 	u64 *values;
 	u64 count;
-	u64 op_seq;
 	u32 rm_client;
 	u32 rm_semsurf_handle;
 	u32 rm_sem_mem_handle;
 	u32 rm_max_mem_handle;
-	bool rm_backed;
-	bool destroying;
-	struct delayed_work rm_poll_work;
 	struct list_head waiters;
 };
 
@@ -2385,10 +2389,33 @@ static void kms_vrr_reclaim_parked_locked(struct nv_rs_kms_device *dev, u32 gpu_
 	for (;;) {
 		struct nv_rs_modeset_parked_vrr *rec = NULL;
 		struct nv_rs_kms_vrr_cleanup slot;
+		u32 dsc_sink, dsc_fec, dsc_fec_ready, dsc_any;
 		bool placed;
 
 		if (!nv_rs_modeset_vrr_take_one_ready(gpu_id, &rec))
 			break;
+		dsc_sink = rec->dsc_sink_pending ? rec->dpy_id : 0U;
+		dsc_fec = rec->dsc_fec_pending ? rec->dpy_id : 0U;
+		dsc_fec_ready = rec->dsc_fec_ready_pending ? rec->dpy_id : 0U;
+		dsc_any = dsc_sink | dsc_fec | dsc_fec_ready;
+		if (dsc_any != 0U && rec->vrr_pending == 0U) {
+			u32 dsc_pwr = rec->power_off_pending ? rec->dpy_id : 0U;
+
+			if (dev != NULL) {
+				dev->dsc_teardown_sink_mask |= dsc_sink;
+				dev->dsc_teardown_fec_mask |= dsc_fec;
+				dev->dsc_teardown_fec_ready_mask |= dsc_fec_ready;
+				dev->dsc_pending_power_off_mask |= dsc_pwr;
+				if (dsc_pwr != 0U)
+					dev->heads[0].hw_pending_cleanup_dpy_mask |= dsc_pwr;
+				dev->dsc_teardown_gen++;
+			} else {
+				kms_dp_retain_masks_locked(gpu_id, dsc_sink, dsc_fec,
+							   dsc_fec_ready, dsc_pwr);
+			}
+			kfree(rec);
+			continue;
+		}
 		memset(&slot, 0, sizeof(slot));
 		slot.vrr_pending = rec->vrr_pending != 0U;
 		slot.power_off_pending = rec->power_off_pending != 0U;
@@ -2409,6 +2436,17 @@ static void kms_vrr_reclaim_parked_locked(struct nv_rs_kms_device *dev, u32 gpu_
 			 * before allowing reuse of this display. */
 			nv_rs_modeset_vrr_park_rec(rec);
 			break;
+		}
+		if (dsc_any != 0U) {
+			if (dev != NULL) {
+				dev->dsc_teardown_sink_mask |= dsc_sink;
+				dev->dsc_teardown_fec_mask |= dsc_fec;
+				dev->dsc_teardown_fec_ready_mask |= dsc_fec_ready;
+				dev->dsc_teardown_gen++;
+			} else {
+				kms_dp_retain_masks_locked(gpu_id, dsc_sink, dsc_fec,
+							   dsc_fec_ready, 0U);
+			}
 		}
 	}
 }
@@ -2811,6 +2849,8 @@ static void kms_release_retained_mem_list(struct list_head *list)
 		list_del_init(&entry->link);
 		kms_release_sysmem_dma(entry);
 		kms_release_sysmem_pages(entry);
+		kfree(entry->sysmem_park);
+		entry->sysmem_park = NULL;
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
 	}
@@ -2875,6 +2915,8 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		kms_release_sysmem_pages(entry);
 		(void)kms_release_entry_rm_handles(dev, entry, false);
 	}
+	kfree(entry->sysmem_park);
+	entry->sysmem_park = NULL;
 	kms_destroy_mem_entry_sync(entry);
 	kfree(entry);
 }
@@ -4081,8 +4123,10 @@ static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *dev,
 	    dev->caps.os_device_ptr && entry->mem.pages && entry->mem.page_count > 0) {
 		struct device *dma_dev = (struct device *)dev->caps.os_device_ptr;
 		struct sg_table *sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+		struct nv_rs_modeset_parked_sysmem *park =
+			kzalloc(sizeof(*park), GFP_KERNEL);
 
-		if (sgt) {
+		if (sgt && park) {
 			dma_addr_t dma_base = 0;
 
 			if (sg_alloc_table_from_pages(sgt, entry->mem.pages,
@@ -4099,6 +4143,7 @@ static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *dev,
 						    0, 0) == 0) {
 						bool ctx_freed = true;
 
+						entry->sysmem_park = park;
 						entry->sysmem_dma_sgt = sgt;
 						entry->sysmem_dma_dev = get_device(dma_dev);
 						if (!kms_bind_fb_ctxdma(dev, entry, h_mem,
@@ -4111,8 +4156,9 @@ static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *dev,
 				}
 				sg_free_table(sgt);
 			}
-			kfree(sgt);
 		}
+		kfree(park);
+		kfree(sgt);
 	}
 	return 0;
 }
@@ -7641,10 +7687,10 @@ static bool kms_vrr_drain_slot(struct nv_rs_kms_device *dev,
 	if (allow_power_off && slot->power_off_pending) {
 		int owner = kms_vrr_dpy_head_ownership(dev, dpy_id);
 
-		if (owner == 1) {
+		if (owner == 1 || (kms_dp_pending_dsc_mask(dev) & dpy_id) != 0U) {
 			/* Another head has an unconfirmed Core switch or pending detach
-			 * targeting dpy_id: defer power-off without canceling it until
-			 * ownership is confirmed or abandoned. */
+			 * targeting dpy_id, or DSC/FEC teardown is still pending for it:
+			 * defer power-off without canceling it until prerequisites clear. */
 			return true;
 		}
 		if (dpy_id != 0U && owner == 0) {
@@ -9401,147 +9447,6 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 
 /* ---- Semaphore Surface Explicit Sync Engine ---- */
 
-static void kms_semsurf_rm_unregister_waiter(u32 rm_client, u32 rm_handle,
-					     u64 index, u64 wait_value,
-					     u64 notify_handle)
-{
-	/* NV_SEMAPHORE_SURFACE_CTRL_CMD_UNREGISTER_WAITER (0x00da0005, 24 bytes). */
-	u64 params[3] = { index, wait_value, notify_handle };
-
-	if (rm_client != 0 && rm_handle != 0 && notify_handle != 0)
-		(void)kms_rm_control(rm_client, rm_handle, 0x00da0005U,
-				     params, sizeof(params));
-}
-
-/* Kernel callback invoked by nvidia_rs.ko (`NVOS10_EVENT_KERNEL_CALLBACK_EX`) when
- * RM observes the GPU-shared 0x00da backing slot reach `wait_value`. Uses an opaque
- * integer waiter ID looked up under `nv_rs_kms_semsurf_lock` so concurrent cancel or
- * destroy can never cause use-after-free or double-notification. */
-static void kms_semsurf_rm_waiter_cb(void *arg, void *ev_data,
-				     u32 h_event, u32 data, u32 status)
-{
-	unsigned long target_id = (unsigned long)(uintptr_t)arg;
-	struct nv_rs_kms_semsurf_waiter *w, *tmp, *matched = NULL;
-	nv_rs_kms_semsurf_cb_t cb = NULL;
-	void *ctx = NULL;
-	unsigned long flags;
-
-	(void)ev_data;
-	(void)h_event;
-	(void)data;
-	(void)status;
-	if (target_id == 0)
-		return;
-
-	spin_lock_irqsave(&nv_rs_kms_semsurf_lock, flags);
-	list_for_each_entry_safe(w, tmp, &nv_rs_kms_rm_waiters, rm_link) {
-		if (w->id == target_id) {
-			list_del_init(&w->link);
-			list_del_init(&w->rm_link);
-			w->armed = false;
-			matched = w;
-			cb = w->cb;
-			ctx = w->ctx;
-			break;
-		}
-	}
-	spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
-
-	if (matched) {
-		kfree(matched);
-		if (cb)
-			cb(ctx);
-	}
-}
-
-/* Fallback poll work for RM-backed 0x00da surfaces (covers non-interrupt / GV100 GPU
- * memory advances while active waiters exist). Reads the live GPU-shared 0x00da backing
- * slot via `nv_rs_modeset_semsurf_read` outside spinlocks and synchronizes with
- * `kms_semsurf_rm_waiter_cb` / `kms_semsurf_cancel_waiter` via `nv_rs_kms_semsurf_lock`. */
-static noinline void kms_semsurf_rm_poll_work(struct work_struct *work)
-{
-	struct nv_rs_kms_semsurf *ss =
-		container_of(work, struct nv_rs_kms_semsurf, rm_poll_work.work);
-	struct {
-		unsigned long id;
-		u64 index;
-		u64 wait_value;
-	} snap[8];
-	unsigned long flags;
-	u32 n = 0, i;
-	bool more_waiters = false;
-	struct nv_rs_kms_semsurf_waiter *w, *tmp;
-	LIST_HEAD(scanned);
-
-	spin_lock_irqsave(&nv_rs_kms_semsurf_lock, flags);
-	if (ss->destroying || !ss->rm_backed) {
-		spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
-		return;
-	}
-	/* Snapshot a bounded batch while rotating scanned entries to the tail so
-	 * waiters beyond batch size (e.g. a satisfied 9th waiter behind 8 pending
-	 * waits) are always polled on the next pass rather than starved. */
-	while (!list_empty(&ss->waiters) && n < ARRAY_SIZE(snap)) {
-		w = list_first_entry(&ss->waiters, struct nv_rs_kms_semsurf_waiter, link);
-		list_move_tail(&w->link, &scanned);
-		if (!w->rm_registered)
-			continue;
-		snap[n].id = w->id;
-		snap[n].index = w->index;
-		snap[n].wait_value = w->wait_value;
-		n++;
-	}
-	more_waiters = !list_empty(&ss->waiters);
-	list_splice_tail(&scanned, &ss->waiters);
-	spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
-
-	for (i = 0; i < n; i++) {
-		u64 cur = 0;
-
-		if (nv_rs_modeset_semsurf_read(ss->rm_client, ss->rm_semsurf_handle,
-					       snap[i].index, &cur) == 0 &&
-		    cur >= snap[i].wait_value) {
-			struct nv_rs_kms_semsurf_waiter *matched = NULL;
-			nv_rs_kms_semsurf_cb_t cb = NULL;
-			void *ctx = NULL;
-			u64 notify_addr = 0;
-			bool was_rm_reg = false;
-
-			spin_lock_irqsave(&nv_rs_kms_semsurf_lock, flags);
-			list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
-				if (w->id == snap[i].id) {
-					list_del_init(&w->link);
-					list_del_init(&w->rm_link);
-					w->armed = false;
-					matched = w;
-					cb = w->cb;
-					ctx = w->ctx;
-					was_rm_reg = w->rm_registered;
-					notify_addr = (u64)(uintptr_t)&w->rm_kcb;
-					break;
-				}
-			}
-			spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
-
-			if (matched) {
-				if (was_rm_reg)
-					kms_semsurf_rm_unregister_waiter(
-						ss->rm_client, ss->rm_semsurf_handle,
-						snap[i].index, snap[i].wait_value,
-						notify_addr);
-				kfree(matched);
-				if (cb)
-					cb(ctx);
-			}
-		}
-	}
-
-	spin_lock_irqsave(&nv_rs_kms_semsurf_lock, flags);
-	if (!ss->destroying && (!list_empty(&ss->waiters) || more_waiters))
-		schedule_delayed_work(&ss->rm_poll_work, msecs_to_jiffies(2));
-	spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
-}
-
 static struct nv_rs_kms_semsurf *kms_semsurf_create(struct nv_rs_kms_device *dev,
 						    u64 size)
 {
@@ -9563,10 +9468,12 @@ static struct nv_rs_kms_semsurf *kms_semsurf_create(struct nv_rs_kms_device *dev
 	}
 	ss->count = count;
 	spin_lock_init(&ss->lock);
-	INIT_DELAYED_WORK(&ss->rm_poll_work, kms_semsurf_rm_poll_work);
 	INIT_LIST_HEAD(&ss->waiters);
 	return ss;
 }
+
+static void kms_semsurf_destroy(struct nv_rs_kms_device *dev,
+				struct nv_rs_kms_semsurf *ss);
 
 static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev,
 						    u32 rm_client, u32 rm_object,
@@ -9580,7 +9487,8 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev
 
 	if (rm_client == 0 && rm_object == 0)
 		return kms_semsurf_create(dev, size);
-	if (!dev || !dev->h_client || rm_client == 0 || rm_object == 0)
+	if (!dev || !dev->h_client || rm_client == 0 || rm_object == 0 ||
+	    rm_client == dev->h_client)
 		return ERR_PTR(-EINVAL);
 
 	ss = kms_semsurf_create(dev, size);
@@ -9591,8 +9499,8 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev
 		((u32)atomic64_inc_return(&nv_rs_kms_handle_gen) & 0xffffU);
 	/* Exact ogkm-620.73.04 `nvKmsKapiImportSemaphoreSurface` sequence with
 	 * requesting-process authorization:
-	 * 1. Authorize requester via RM share policy (`Server::may_share`) and
-	 *    atomically dup the user's `0x00da` NV_SEMAPHORE_SURFACE under h_subdevice.
+	 * 1. Authorize requester via RM share policy (`Server::may_share_with_start_time`)
+	 *    and atomically dup the user's `0x00da` NV_SEMAPHORE_SURFACE under h_subdevice.
 	 * 2. NV_SEMSURF_CTRL_CMD_REF_MEMORY (0x00da0001, 8 bytes) to pin backing mem.
 	 * 3. Verify the backing 0x00da sysmem slot 0 is live and readable via RM. */
 	dup_rc = nv_rs_modeset_semsurf_import_dup(dev->gpu_id, dev->h_client,
@@ -9605,7 +9513,7 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev
 
 	ss->rm_client = dev->h_client;
 	ss->rm_semsurf_handle = h_dup;
-	if (kms_rm_control(dev->h_client, h_dup, 0x00da0001U,
+	if (kms_rm_control(dev->h_client, h_dup, NV_SEMSURF_CMD_REF_MEMORY,
 			   ref_mem, sizeof(ref_mem)) != 0) {
 		err = -EINVAL;
 		goto err_fail;
@@ -9613,28 +9521,54 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev
 
 	ss->rm_sem_mem_handle = ref_mem[0];
 	ss->rm_max_mem_handle = ref_mem[1];
-	probe_rc = nv_rs_modeset_semsurf_read(dev->h_client, h_dup, 0, &probe_val);
+	probe_rc = nv_rs_modeset_read_semsurf(dev->h_client, h_dup, 0, &probe_val);
 	if (probe_rc != 0 && probe_rc != -EAGAIN) {
 		err = probe_rc;
 		goto err_fail;
 	}
 
-	ss->rm_backed = true;
 	return ss;
 
 err_fail:
-	if (ss->rm_client != 0) {
-		if (ss->rm_max_mem_handle &&
-		    ss->rm_max_mem_handle != ss->rm_sem_mem_handle)
-			kms_rm_free(ss->rm_client, NV_KMS_H_DEVICE, ss->rm_max_mem_handle);
-		if (ss->rm_sem_mem_handle)
-			kms_rm_free(ss->rm_client, NV_KMS_H_DEVICE, ss->rm_sem_mem_handle);
-		if (ss->rm_semsurf_handle)
-			kms_rm_free(ss->rm_client, NV_KMS_H_SUBDEVICE, ss->rm_semsurf_handle);
-	}
-	kvfree(ss->values);
-	kfree(ss);
+	kms_semsurf_destroy(dev, ss);
 	return ERR_PTR(err);
+}
+
+static void kms_semsurf_waiter_put(struct nv_rs_kms_semsurf_waiter *w)
+{
+	if (w && refcount_dec_and_test(&w->refs))
+		kfree(w);
+}
+
+static void kms_semsurf_rm_callback_ex(void *arg, void *data, u32 h_event,
+				       u32 data_val, u32 status)
+{
+	struct nv_rs_kms_semsurf_waiter *w = arg;
+	struct nv_rs_kms_semsurf *ss;
+	nv_rs_kms_semsurf_cb_t cb = NULL;
+	void *ctx = NULL;
+	unsigned long flags;
+
+	(void)data;
+	(void)h_event;
+	(void)data_val;
+	(void)status;
+
+	if (!w || !w->ss)
+		return;
+	ss = w->ss;
+	spin_lock_irqsave(&ss->lock, flags);
+	if (w->armed) {
+		w->armed = false;
+		list_del_init(&w->link);
+		cb = w->cb;
+		ctx = w->ctx;
+	}
+	spin_unlock_irqrestore(&ss->lock, flags);
+
+	if (cb)
+		cb(ctx);
+	kms_semsurf_waiter_put(w);
 }
 
 static void kms_semsurf_destroy(struct nv_rs_kms_device *dev,
@@ -9647,34 +9581,26 @@ static void kms_semsurf_destroy(struct nv_rs_kms_device *dev,
 	if (!ss)
 		return;
 
-	spin_lock_irqsave(&nv_rs_kms_semsurf_lock, flags);
-	ss->destroying = true;
-	list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
-		list_del_init(&w->rm_link);
-		w->armed = false;
-	}
-	list_splice_init(&ss->waiters, &pending);
-	spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
-
-	cancel_delayed_work_sync(&ss->rm_poll_work);
-
-	list_for_each_entry_safe(w, tmp, &pending, link) {
-		list_del(&w->link);
-		if (ss->rm_backed && w->rm_registered)
-			kms_semsurf_rm_unregister_waiter(
-				ss->rm_client, ss->rm_semsurf_handle,
-				w->index, w->wait_value,
-				(u64)(uintptr_t)&w->rm_kcb);
-		kfree(w);
-	}
+	/* Free the RM 0x00da object BEFORE freeing waiters/ss: kms_rm_free()
+	 * purges queued kernel callbacks and waits for any in-flight callback
+	 * on this handle to return, preventing use-after-free. */
 	if (dev && ss->rm_client != 0) {
+		if (ss->rm_semsurf_handle)
+			kms_rm_free(ss->rm_client, NV_KMS_H_SUBDEVICE, ss->rm_semsurf_handle);
 		if (ss->rm_max_mem_handle &&
 		    ss->rm_max_mem_handle != ss->rm_sem_mem_handle)
 			kms_rm_free(ss->rm_client, NV_KMS_H_DEVICE, ss->rm_max_mem_handle);
 		if (ss->rm_sem_mem_handle)
 			kms_rm_free(ss->rm_client, NV_KMS_H_DEVICE, ss->rm_sem_mem_handle);
-		if (ss->rm_semsurf_handle)
-			kms_rm_free(ss->rm_client, NV_KMS_H_SUBDEVICE, ss->rm_semsurf_handle);
+	}
+
+	spin_lock_irqsave(&ss->lock, flags);
+	list_splice_init(&ss->waiters, &pending);
+	spin_unlock_irqrestore(&ss->lock, flags);
+
+	list_for_each_entry_safe(w, tmp, &pending, link) {
+		list_del_init(&w->link);
+		kms_semsurf_waiter_put(w);
 	}
 	kvfree(ss->values);
 	kfree(ss);
@@ -9687,17 +9613,18 @@ static u64 kms_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 index)
 
 	if (!ss)
 		return 0;
-	if (ss->rm_backed) {
-		if (nv_rs_modeset_semsurf_read(ss->rm_client, ss->rm_semsurf_handle,
-					       index, &val) == 0)
-			return val;
-		return 0;
+	if (ss->rm_client != 0U && ss->rm_semsurf_handle != 0U) {
+		if (nv_rs_modeset_read_semsurf(ss->rm_client,
+					       ss->rm_semsurf_handle,
+					       index, &val) != 0)
+			return 0;
+		return val;
 	}
 	if (index >= ss->count)
 		return 0;
-	spin_lock_irqsave(&nv_rs_kms_semsurf_lock, flags);
+	spin_lock_irqsave(&ss->lock, flags);
 	val = ss->values[index];
-	spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
+	spin_unlock_irqrestore(&ss->lock, flags);
 	return val;
 }
 
@@ -9709,65 +9636,23 @@ static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value
 
 	if (!ss)
 		return -EINVAL;
-	if (ss->rm_backed) {
-		/* NV_SEMAPHORE_SURFACE_CTRL_CMD_SET_VALUE (0x00da0004, 16 bytes):
-		 * updates the real GPU-shared backing sysmem and pumps RM waiters.
-		 * Snapshot `op_seq` BEFORE issuing SET_VALUE so the local waiter scan
-		 * only completes waiters already registered before this write (a waiter
-		 * registered after a subsequent lower write has reg_seq > sig_seq and
-		 * cannot be falsely completed by this stale value). */
+
+	if (ss->rm_client != 0U && ss->rm_semsurf_handle != 0U) {
 		u64 params[2] = { index, value };
-		u64 sig_seq;
-		u32 st;
-
-		spin_lock_irqsave(&nv_rs_kms_semsurf_lock, flags);
-		sig_seq = ss->op_seq;
-		spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
-
-		st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
-				    0x00da0004U, params, sizeof(params));
-		if (st != 0) {
-			if (st == 0x03U) /* NV_ERR_BUSY_RETRY */
-				return -EAGAIN;
-			return (st == 0x2cU) ? -ERANGE : -EINVAL;
-		}
-		/* Drain already-registered local waiters whose registration preceded
-		 * this write and whose threshold is satisfied. Waiters registered after
-		 * `sig_seq` either received 0x7b (ALREADY_SIGNALLED) from RM or will be
-		 * completed by RM's waiter callback / rm_poll_work reading live RM state. */
-		spin_lock_irqsave(&nv_rs_kms_semsurf_lock, flags);
-		list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
-			if (!w->rm_registered || w->reg_seq > sig_seq)
-				continue;
-			if (w->index == index && value >= w->wait_value) {
-				w->armed = false;
-				list_del_init(&w->rm_link);
-				list_move_tail(&w->link, &ready);
-			}
-		}
-		spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
-
-		list_for_each_entry_safe(w, tmp, &ready, link) {
-			nv_rs_kms_semsurf_cb_t cb = w->cb;
-			void *ctx = w->ctx;
-
-			list_del(&w->link);
-			if (w->rm_registered)
-				kms_semsurf_rm_unregister_waiter(
-					ss->rm_client, ss->rm_semsurf_handle,
-					w->index, w->wait_value,
-					(u64)(uintptr_t)&w->rm_kcb);
-			kfree(w);
-			if (cb)
-				cb(ctx);
-		}
+		u32 st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
+					NV_SEMSURF_CMD_SET_VALUE,
+					params, sizeof(params));
+		if (st == NV_ERR_BUSY_RETRY)
+			return -EAGAIN;
+		if (st != 0U)
+			return -EIO;
 		return 0;
 	}
 
 	if (index >= ss->count)
 		return -EINVAL;
 
-	spin_lock_irqsave(&nv_rs_kms_semsurf_lock, flags);
+	spin_lock_irqsave(&ss->lock, flags);
 	ss->values[index] = value;
 	list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
 		if (w->index == index && value >= w->wait_value) {
@@ -9775,14 +9660,14 @@ static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value
 			list_move_tail(&w->link, &ready);
 		}
 	}
-	spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
+	spin_unlock_irqrestore(&ss->lock, flags);
 
 	list_for_each_entry_safe(w, tmp, &ready, link) {
 		nv_rs_kms_semsurf_cb_t cb = w->cb;
 		void *ctx = w->ctx;
 
-		list_del(&w->link);
-		kfree(w);
+		list_del_init(&w->link);
+		kms_semsurf_waiter_put(w);
 		if (cb)
 			cb(ctx);
 	}
@@ -9797,23 +9682,24 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 	struct nv_rs_kms_semsurf_waiter *w;
 	unsigned long flags;
 	unsigned long id;
+	bool rm_backed;
 
 	if (!ss || !out_waiter)
 		return -EINVAL;
-	if (!ss->rm_backed && index >= ss->count)
+	rm_backed = (ss->rm_client != 0U && ss->rm_semsurf_handle != 0U);
+	if (!rm_backed && index >= ss->count)
 		return -EINVAL;
 	*out_waiter = NULL;
 
 	w = kzalloc(sizeof(*w), GFP_KERNEL);
 	if (!w)
 		return -ENOMEM;
-	INIT_LIST_HEAD(&w->link);
-	INIT_LIST_HEAD(&w->rm_link);
 
 	do {
 		id = (unsigned long)atomic_long_inc_return(&nv_rs_kms_waiter_id_gen);
 	} while (id == 0);
 
+	INIT_LIST_HEAD(&w->link);
 	w->ss = ss;
 	w->id = id;
 	w->index = index;
@@ -9821,87 +9707,64 @@ static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *ss,
 	w->cb = cb;
 	w->ctx = ctx;
 	w->armed = true;
+	w->rm_backed = rm_backed;
 
-	if (ss->rm_backed) {
-		/* NV_SEMAPHORE_SURFACE_CTRL_CMD_REGISTER_WAITER (0x00da0003, 32 bytes):
-		 * +0x00 index, +0x08 waitValue, +0x10 newValue=0, +0x18 &NVOS10_KERNEL_CALLBACK_EX. */
+	if (rm_backed) {
 		u64 params[4];
 		u32 st;
 
-		w->rm_kcb.func = kms_semsurf_rm_waiter_cb;
-		w->rm_kcb.arg = (void *)(uintptr_t)id;
-		w->rm_registered = false;
+		/* Ref 1: RM callback/list ownership. Ref 2: local register_waiter
+		 * ownership so an immediate callback on another CPU cannot free w
+		 * before we inspect st below. */
+		refcount_set(&w->refs, 2);
+		w->kcb.func = kms_semsurf_rm_callback_ex;
+		w->kcb.arg = w;
 
-		spin_lock_irqsave(&nv_rs_kms_semsurf_lock, flags);
-		if (ss->destroying) {
-			spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
-			kfree(w);
-			return -ENODEV;
-		}
+		spin_lock_irqsave(&ss->lock, flags);
 		list_add_tail(&w->link, &ss->waiters);
-		list_add_tail(&w->rm_link, &nv_rs_kms_rm_waiters);
-		spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
+		spin_unlock_irqrestore(&ss->lock, flags);
 
+		*out_waiter = (struct nv_rs_kms_semsurf_waiter *)(uintptr_t)id;
 		params[0] = index;
 		params[1] = wait_value;
-		params[2] = 0ULL;
-		params[3] = (u64)(uintptr_t)&w->rm_kcb;
+		params[2] = 0ULL; /* newValue = 0 (notify only, no auto-update) */
+		params[3] = (u64)(uintptr_t)&w->kcb;
 		st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
-				    0x00da0003U, params, sizeof(params));
+				    NV_SEMSURF_CMD_REGISTER_WAITER,
+				    params, sizeof(params));
 		if (st == 0U) {
-			struct nv_rs_kms_semsurf_waiter *cur_w;
-			bool still_waiting = false;
-
-			spin_lock_irqsave(&nv_rs_kms_semsurf_lock, flags);
-			list_for_each_entry(cur_w, &ss->waiters, link) {
-				if (cur_w->id == id) {
-					cur_w->reg_seq = ++ss->op_seq;
-					cur_w->rm_registered = true;
-					still_waiting = true;
-					break;
-				}
-			}
-			if (still_waiting) {
-				*out_waiter = (struct nv_rs_kms_semsurf_waiter *)(uintptr_t)id;
-				if (!ss->destroying)
-					schedule_delayed_work(&ss->rm_poll_work, 0);
-			}
-			spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
+			kms_semsurf_waiter_put(w); /* Drop local ref; RM owns remaining ref. */
 			return 0;
 		}
 
-		/* Already signaled (0x7b) or error: look up by ID under lock and free cleanly. */
-		{
-			struct nv_rs_kms_semsurf_waiter *cur_w, *tmp_w, *matched = NULL;
-
-			spin_lock_irqsave(&nv_rs_kms_semsurf_lock, flags);
-			list_for_each_entry_safe(cur_w, tmp_w, &ss->waiters, link) {
-				if (cur_w->id == id) {
-					list_del_init(&cur_w->link);
-					list_del_init(&cur_w->rm_link);
-					matched = cur_w;
-					break;
-				}
-			}
-			spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
-			kfree(matched);
+		/* Not registered in RM (already signaled or error): unlink & free. */
+		*out_waiter = NULL;
+		spin_lock_irqsave(&ss->lock, flags);
+		if (w->armed) {
+			w->armed = false;
+			list_del_init(&w->link);
 		}
-		if (st == 0x7bU) /* NV_ERR_ALREADY_SIGNALLED */
+		spin_unlock_irqrestore(&ss->lock, flags);
+		kms_semsurf_waiter_put(w); /* Drop RM/list ref. */
+		kms_semsurf_waiter_put(w); /* Drop local ref. */
+
+		if (st == NV_RM_STATUS_ALREADY_SIGNALLED)
 			return 1;
-		if (st == 0x03U) /* NV_ERR_BUSY_RETRY */
+		if (st == NV_ERR_BUSY_RETRY)
 			return -EAGAIN;
-		return (st == 0x2cU) ? -ERANGE : -EINVAL;
+		return -EIO;
 	}
 
-	spin_lock_irqsave(&nv_rs_kms_semsurf_lock, flags);
+	refcount_set(&w->refs, 1);
+	spin_lock_irqsave(&ss->lock, flags);
 	if (ss->values[index] >= wait_value) {
-		spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
+		spin_unlock_irqrestore(&ss->lock, flags);
 		kfree(w);
 		return 1; /* Already signaled. */
 	}
 	*out_waiter = (struct nv_rs_kms_semsurf_waiter *)(uintptr_t)id;
 	list_add_tail(&w->link, &ss->waiters);
-	spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
+	spin_unlock_irqrestore(&ss->lock, flags);
 
 	return 0;
 }
@@ -9912,39 +9775,60 @@ static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *ss,
 	struct nv_rs_kms_semsurf_waiter *w, *tmp, *matched = NULL;
 	unsigned long target_id = (unsigned long)(uintptr_t)waiter;
 	unsigned long flags;
-	u64 idx = 0, wval = 0, notify_addr = 0;
-	bool rm_unreg = false;
+	u64 index = 0, wait_value = 0, notify_handle = 0;
+	bool rm_backed = false;
 
 	if (!ss || target_id == 0)
 		return false;
 
-	spin_lock_irqsave(&nv_rs_kms_semsurf_lock, flags);
+	spin_lock_irqsave(&ss->lock, flags);
 	list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
-		if (w->id == target_id) {
-			list_del_init(&w->link);
-			list_del_init(&w->rm_link);
-			w->armed = false;
+		if (w->id == target_id && w->armed) {
 			matched = w;
-			if (ss->rm_backed && w->rm_registered) {
-				rm_unreg = true;
-				idx = w->index;
-				wval = w->wait_value;
-				notify_addr = (u64)(uintptr_t)&w->rm_kcb;
+			rm_backed = w->rm_backed;
+			if (rm_backed) {
+				refcount_inc(&w->refs);
+				index = w->index;
+				wait_value = w->wait_value;
+				notify_handle = (u64)(uintptr_t)&w->kcb;
+			} else {
+				w->armed = false;
+				list_del_init(&w->link);
 			}
 			break;
 		}
 	}
-	spin_unlock_irqrestore(&nv_rs_kms_semsurf_lock, flags);
+	spin_unlock_irqrestore(&ss->lock, flags);
 
-	if (matched) {
-		if (rm_unreg)
-			kms_semsurf_rm_unregister_waiter(ss->rm_client,
-							 ss->rm_semsurf_handle,
-							 idx, wval, notify_addr);
-		kfree(matched);
+	if (!matched)
+		return false;
+
+	if (!rm_backed) {
+		kms_semsurf_waiter_put(matched);
 		return true;
 	}
-	return false;
+
+	{
+		u64 params[3] = { index, wait_value, notify_handle };
+		u32 st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
+					NV_SEMSURF_CMD_UNREGISTER_WAITER,
+					params, sizeof(params));
+		bool canceled = false;
+
+		if (st == 0U) {
+			spin_lock_irqsave(&ss->lock, flags);
+			if (matched->armed) {
+				matched->armed = false;
+				list_del_init(&matched->link);
+				canceled = true;
+			}
+			spin_unlock_irqrestore(&ss->lock, flags);
+			if (canceled)
+				kms_semsurf_waiter_put(matched); /* Drop RM/list ref. */
+		}
+		kms_semsurf_waiter_put(matched); /* Drop temporary lookup ref. */
+		return canceled;
+	}
 }
 
 static int kms_open_for_rm_device(u32 rm_device_id,
@@ -14657,9 +14541,12 @@ static bool kms_vrr_park_slot(u32 gpu_id, u32 h_client,
 	return true;
 }
 
-static void kms_park_power_off_mask(u32 gpu_id, u32 h_client, u32 mask,
-				    u32 *parked_out, u32 *dropped_out)
+static void kms_park_dsc_power_off_masks(u32 gpu_id, u32 h_client,
+					 u32 sink_mask, u32 fec_mask,
+					 u32 fec_ready_mask, u32 power_off_mask,
+					 u32 *parked_out, u32 *dropped_out)
 {
+	u32 mask = sink_mask | fec_mask | fec_ready_mask | power_off_mask;
 	u32 bit;
 
 	for (bit = 0U; bit < 32U && mask != 0U; bit++) {
@@ -14671,7 +14558,7 @@ static void kms_park_power_off_mask(u32 gpu_id, u32 h_client, u32 mask,
 		mask &= ~dpy_bit;
 		rec = kzalloc(sizeof(*rec), GFP_KERNEL);
 		if (!rec) {
-			pr_err("nvidia_rs_modeset: failed to allocate record to park power-off cleanup (gpu=0x%x dpy=0x%x)\n",
+			pr_err("nvidia_rs_modeset: failed to allocate record to park DSC/power-off cleanup (gpu=0x%x dpy=0x%x)\n",
 			       gpu_id, dpy_bit);
 			if (dropped_out)
 				(*dropped_out)++;
@@ -14681,10 +14568,53 @@ static void kms_park_power_off_mask(u32 gpu_id, u32 h_client, u32 mask,
 		rec->gpu_id = gpu_id;
 		rec->h_client = h_client;
 		rec->dpy_id = dpy_bit;
-		rec->power_off_pending = 1U;
+		rec->power_off_pending = (power_off_mask & dpy_bit) ? 1U : 0U;
+		rec->dsc_sink_pending = (sink_mask & dpy_bit) ? 1U : 0U;
+		rec->dsc_fec_pending = (fec_mask & dpy_bit) ? 1U : 0U;
+		rec->dsc_fec_ready_pending = (fec_ready_mask & dpy_bit) ? 1U : 0U;
 		nv_rs_modeset_vrr_park_rec(rec);
 		if (parked_out)
 			(*parked_out)++;
+	}
+}
+
+static void kms_park_retained_sysmem_list(struct list_head *list,
+					  u32 gpu_id, u32 h_client)
+{
+	struct nv_rs_kms_mem_entry *entry, *tmp;
+
+	if (h_client == 0U) {
+		kms_release_retained_mem_list(list);
+		return;
+	}
+	list_for_each_entry_safe(entry, tmp, list, link) {
+		struct nv_rs_modeset_parked_sysmem *rec = entry->sysmem_park;
+
+		list_del_init(&entry->link);
+		entry->sysmem_park = NULL;
+		if (!rec)
+			rec = kzalloc(sizeof(*rec), GFP_KERNEL);
+		if (rec) {
+			memset(rec, 0, sizeof(*rec));
+			INIT_LIST_HEAD(&rec->link);
+			rec->pages = entry->mem.pages;
+			rec->page_count = entry->mem.page_count;
+			rec->sysmem_pin_token = entry->mem.sysmem_pin_token;
+			rec->sysmem_dma_sgt = entry->sysmem_dma_sgt;
+			rec->sysmem_dma_dev = entry->sysmem_dma_dev;
+			entry->mem.pages = NULL;
+			entry->mem.page_count = 0;
+			entry->mem.sysmem_pin_token = 0;
+			entry->sysmem_dma_sgt = NULL;
+			entry->sysmem_dma_dev = NULL;
+			nv_rs_modeset_sysmem_park_rec(rec, gpu_id, h_client);
+		} else {
+			/* Keep pages/DMA alive rather than freeing while firmware may reference them. */
+			pr_err("nvidia_rs_modeset: failed to park retained sysmem backing for client 0x%x\n",
+			       h_client);
+		}
+		kms_destroy_mem_entry_sync(entry);
+		kfree(entry);
 	}
 }
 
@@ -14795,7 +14725,8 @@ static void kms_vrr_exit_drain_gpu(u32 gpu_id, u32 *parked_out, u32 *dropped_out
 	mutex_lock(&nv_rs_kms_lock);
 	kms_dp_adopt_retained_cleanups_locked(tmp_dev);
 	mutex_unlock(&nv_rs_kms_lock);
-	if (tmp_dev->dsc_pending_power_off_mask != 0U) {
+	if ((tmp_dev->dsc_pending_power_off_mask |
+	     kms_dp_pending_dsc_mask(tmp_dev)) != 0U) {
 		u32 pwr_off_mask = tmp_dev->dsc_pending_power_off_mask &
 				   ~kms_dp_pending_dsc_mask(tmp_dev);
 		u32 bit;
@@ -14809,10 +14740,18 @@ static void kms_vrr_exit_drain_gpu(u32 gpu_id, u32 *parked_out, u32 *dropped_out
 				tmp_dev->dsc_pending_power_off_mask &= ~dpy_bit;
 			pwr_off_mask &= ~dpy_bit;
 		}
-		if (tmp_dev->dsc_pending_power_off_mask != 0U) {
-			kms_park_power_off_mask(gpu_id, 0U,
-						tmp_dev->dsc_pending_power_off_mask,
-						parked_out, dropped_out);
+		if ((tmp_dev->dsc_pending_power_off_mask |
+		     kms_dp_pending_dsc_mask(tmp_dev)) != 0U) {
+			kms_park_dsc_power_off_masks(
+				gpu_id, 0U,
+				tmp_dev->dsc_teardown_sink_mask,
+				tmp_dev->dsc_teardown_fec_mask,
+				tmp_dev->dsc_teardown_fec_ready_mask,
+				tmp_dev->dsc_pending_power_off_mask,
+				parked_out, dropped_out);
+			tmp_dev->dsc_teardown_sink_mask = 0U;
+			tmp_dev->dsc_teardown_fec_mask = 0U;
+			tmp_dev->dsc_teardown_fec_ready_mask = 0U;
 			tmp_dev->dsc_pending_power_off_mask = 0U;
 		}
 	}
@@ -14922,6 +14861,8 @@ static void kms_vrr_drain_and_park_at_exit(void)
 				nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id,
 						       s->h_client);
 		}
+		kms_park_retained_sysmem_list(&s->retained_mem_list,
+					      s->gpu_id, s->h_client);
 		{
 			u32 parked_pwr_mask = 0U;
 
@@ -14940,10 +14881,16 @@ static void kms_vrr_drain_and_park_at_exit(void)
 				else
 					dropped_vrr++;
 			}
-			if ((s->unquiesced_power_off_mask & ~parked_pwr_mask) != 0U)
-				kms_park_power_off_mask(s->gpu_id, s->h_client,
-							s->unquiesced_power_off_mask & ~parked_pwr_mask,
-							&parked_vrr, &dropped_vrr);
+			if ((s->unquiesced_sink_mask | s->unquiesced_fec_mask |
+			     s->unquiesced_fec_ready_mask |
+			     (s->unquiesced_power_off_mask & ~parked_pwr_mask)) != 0U)
+				kms_park_dsc_power_off_masks(
+					s->gpu_id, s->h_client,
+					s->unquiesced_sink_mask,
+					s->unquiesced_fec_mask,
+					s->unquiesced_fec_ready_mask,
+					s->unquiesced_power_off_mask & ~parked_pwr_mask,
+					&parked_vrr, &dropped_vrr);
 		}
 		kfree(s);
 	}
@@ -14973,23 +14920,24 @@ static void kms_vrr_drain_and_park_at_exit(void)
 			dropped_vrr++;
 	}
 	for (j = 0; j < NV_RS_KMS_MAX_RETAINED_DSC; j++) {
-		u32 gid = 0U, pwr_mask = 0U;
+		u32 gid = 0U, sink_mask = 0U, fec_mask = 0U, fec_ready_mask = 0U;
+		u32 pwr_mask = 0U;
 
 		mutex_lock(&nv_rs_kms_lock);
-		if (nv_rs_retained_dsc_cleanups[j].active &&
-		    nv_rs_retained_dsc_cleanups[j].power_off_mask != 0U) {
+		if (nv_rs_retained_dsc_cleanups[j].active) {
 			gid = nv_rs_retained_dsc_cleanups[j].gpu_id;
+			sink_mask = nv_rs_retained_dsc_cleanups[j].sink_mask;
+			fec_mask = nv_rs_retained_dsc_cleanups[j].fec_mask;
+			fec_ready_mask = nv_rs_retained_dsc_cleanups[j].fec_ready_mask;
 			pwr_mask = nv_rs_retained_dsc_cleanups[j].power_off_mask;
-			nv_rs_retained_dsc_cleanups[j].power_off_mask = 0U;
-			if ((nv_rs_retained_dsc_cleanups[j].sink_mask |
-			     nv_rs_retained_dsc_cleanups[j].fec_mask |
-			     nv_rs_retained_dsc_cleanups[j].fec_ready_mask) == 0U)
-				nv_rs_retained_dsc_cleanups[j].active = false;
+			memset(&nv_rs_retained_dsc_cleanups[j], 0,
+			       sizeof(nv_rs_retained_dsc_cleanups[j]));
 		}
 		mutex_unlock(&nv_rs_kms_lock);
-		if (pwr_mask != 0U)
-			kms_park_power_off_mask(gid, 0U, pwr_mask,
-						&parked_vrr, &dropped_vrr);
+		if ((sink_mask | fec_mask | fec_ready_mask | pwr_mask) != 0U)
+			kms_park_dsc_power_off_masks(gid, 0U, sink_mask, fec_mask,
+						     fec_ready_mask, pwr_mask,
+						     &parked_vrr, &dropped_vrr);
 	}
 
 	if (parked_vrr > 0U)

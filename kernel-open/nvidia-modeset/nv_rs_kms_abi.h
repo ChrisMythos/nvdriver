@@ -164,7 +164,23 @@ struct nv_rs_modeset_parked_vram {
 	struct list_head link;
 };
 
-/* Core-owned parking record for an unresolved VRR/power-off display cleanup
+/* Core-owned parking record for retained sysmem scanout/RM-mirrored backing
+ * (pages, pin token, DMA scatter-gather mapping, and PCI device reference)
+ * whose RM teardown did not confirm before nvidia_rs_modeset.ko unloads.
+ * Pre-allocated per sysmem memory entry so parking at module exit requires
+ * zero allocation and cannot fail even under OOM. */
+struct nv_rs_modeset_parked_sysmem {
+	u32 gpu_id;
+	u32 h_client;
+	struct page **pages;
+	u32 page_count;
+	u64 sysmem_pin_token;
+	struct sg_table *sysmem_dma_sgt;
+	struct device *sysmem_dma_dev;
+	struct list_head link;
+};
+
+/* Core-owned parking record for an unresolved VRR/DSC/power-off display cleanup
  * parked in nvidia_rs.ko across nvidia_rs_modeset.ko unload/reload when module
  * exit cannot complete monitor-side teardown (or an unconfirmed RM root still
  * gates it). Pre-allocated per device cleanup slot so parking at module exit
@@ -179,7 +195,10 @@ struct nv_rs_modeset_parked_vrr {
 	u8  vrr_pending;
 	u8  power_off_pending;
 	u8  has_vrr_head;
-	u8  pad;
+	u8  dsc_sink_pending;
+	u8  dsc_fec_pending;
+	u8  dsc_fec_ready_pending;
+	u8  pad[2];
 	struct nv_rs_kms_mode_timings mode;
 	struct list_head link;
 };

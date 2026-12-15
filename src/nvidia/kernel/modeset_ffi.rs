@@ -1280,14 +1280,14 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
     }
 }
 
-/// Reads slot `index` of a duplicated `NV_SEMAPHORE_SURFACE` (`0x00da`) handle directly from
-/// its GPU-shared backing memory pages so `nvidia_rs_modeset.ko` / `nvidia_rs_drm.ko` explicit-sync
-/// fences observe real GPU semaphore completions.
+/// Reads slot `index` of a `0x00da` `NV_SEMAPHORE_SURFACE` handle owned by modeset client
+/// `h_client` directly from its retained RM backing (via the lock-decoupled fast table when
+/// published, falling back to RM under lock).
 ///
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_semsurf_read(
+pub unsafe extern "C" fn nv_rs_modeset_read_semsurf(
     h_client: u32,
     h_semsurf: u32,
     index: u64,
@@ -1313,7 +1313,7 @@ pub unsafe extern "C" fn nv_rs_modeset_semsurf_read(
             }
             let _guard = LockGuard::acquire();
             let _node_guard = RmapiNodeLockGuard::acquire();
-            crate::rmapi_node::modeset_semsurf_read(h_client, h_semsurf, index, &mut *out_value)
+            crate::rmapi_node::read_modeset_semsurf_value(h_client, h_semsurf, index, &mut *out_value)
         }
         #[cfg(nv_rs_edu_guest)]
         {
@@ -1353,7 +1353,6 @@ pub unsafe extern "C" fn nv_rs_modeset_semsurf_import_dup(
         -19
     }
 }
-
 /// Registers a VRAM or DMA-coherent display memory handle with GSP-RM when active.
 /// Returns `NV_OK` (`0`) on success or `0x56` (`NV_ERR_NOT_SUPPORTED`) when no GSP-RM GPU is active.
 ///
