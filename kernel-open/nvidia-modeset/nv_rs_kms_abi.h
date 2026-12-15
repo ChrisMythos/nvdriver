@@ -19,7 +19,9 @@ struct module;
 #define NV_RS_KMS_MAX_CONNECTORS  16
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
 #define NV_RS_KMS_LUT_MAX_ENTRIES 1024U
-#define NV_RS_KMS_OPS_ABI_VERSION 2U
+#define NV_RS_KMS_ELD_MAX_BYTES    96U
+#define NV_RS_KMS_ABI_VERSION      2U
+#define NV_RS_KMS_OPS_ABI_VERSION  NV_RS_KMS_ABI_VERSION
 
 /* Bitmask returned by nv_rs_kms_ops::get_head_features(). */
 #define NV_RS_KMS_HEAD_FEAT_COLOR_MGMT (1U << 0)
@@ -250,6 +252,10 @@ struct nv_rs_kms_head_commit {
 	s32 cursor_y;
 	u32 cursor_w;
 	u32 cursor_h;
+	u8  audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
+	u8  audio_eld_len;
+	u8  audio_max_freq;
+	u8  audio_pad[2];
 };
 
 /* Layout-identical to Linux UAPI struct drm_color_lut (4 x u16 = 8 bytes). */
@@ -363,12 +369,14 @@ struct nv_rs_kms_ops {
 	int (*revoke_permissions)(struct nv_rs_kms_device *dev, u64 issuer_id,
 				  u32 dpy_id, u32 type);
 	void (*release_issuer_permissions)(u64 issuer_id);
-
+	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
+			       struct nv_rs_kms_memory *mem);
 	u32 (*get_head_features)(struct nv_rs_kms_device *dev, u32 head);
 	int (*set_lut)(struct nv_rs_kms_device *dev,
 		       const struct nv_rs_kms_color_state *color);
 };
 
-int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, size_t ops_size);
+int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
+			 size_t ops_size, size_t head_commit_size);
 
 #endif /* _NV_RS_KMS_ABI_H_ */

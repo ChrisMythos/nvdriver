@@ -419,6 +419,7 @@ struct nv_rs_drm_crtc {
 	struct mutex cursor_lock;
 	u32 hw_cursor_fb_id;
 	bool vrr_enabled;
+	bool vrr_submitted;
 	bool color_mgmt_supported;
 	bool color_dirty;
 	bool degamma_lut_enabled;
@@ -446,6 +447,9 @@ struct nv_rs_drm_connector {
 	bool vrr_capable;
 	u16 vrr_min_hz;
 	u16 vrr_max_hz;
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+	bool edid_has_audio;
+#endif
 };
 
 struct nv_rs_drm_device {
@@ -3287,6 +3291,19 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	nv_fb->nv_gem = to_nv_gem(objs[0]);
 	nv_fb->has_modifier = (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) != 0;
 	nv_fb->has_unscannable_import = has_unscannable_import;
+	if (nv_fb->nv_gem->kind == NV_RS_GEM_NVKMS &&
+	    nv_fb->nv_gem->kms_mem) {
+		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+
+		if (nv_dev && nv_dev->kms_dev && nv_kms.prepare_scanout) {
+			ret = nv_kms.prepare_scanout(nv_dev->kms_dev,
+						     nv_fb->nv_gem->kms_mem);
+			if (ret) {
+				kfree(nv_fb);
+				goto err_put_objs;
+			}
+		}
+	}
 	for (i = 0; i < num_planes; i++)
 		nv_fb->base.obj[i] = objs[i];
 #ifdef NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO
@@ -3353,8 +3370,12 @@ static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
  */
 #ifdef NV_RS_HAVE_DRM_ATOMIC_COMMIT
 typedef struct drm_atomic_commit nv_rs_drm_atomic_state_t;
+#define nv_rs_drm_atomic_state_alloc(dev) drm_atomic_commit_alloc(dev)
+#define nv_rs_drm_atomic_state_put(state) drm_atomic_commit_put(state)
 #else
 typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
+#define nv_rs_drm_atomic_state_alloc(dev) drm_atomic_state_alloc(dev)
+#define nv_rs_drm_atomic_state_put(state) drm_atomic_state_put(state)
 #endif
 
 /* Linux 6.1 renamed DRM_PLANE_HELPER_NO_SCALING (1 << 16) to DRM_PLANE_NO_SCALING. */
@@ -3731,11 +3752,15 @@ static void nv_rs_crtc_deliver_event_locked(struct drm_crtc *crtc,
 }
 
 /* Settle a failed or abandoned DRM event outside dev->event_lock:
- * 1) complete DRM's internal flip_done completion and release its commit ref so
- *    later nonblocking atomic commits on this CRTC never stall with -EBUSY;
- * 2) error-signal any attached OUT_FENCE;
- * 3) cancel/free the userspace event via drm_event_cancel_free() (which takes
- *    dev->event_lock internally and therefore MUST NOT run under event_lock). */
+ * 1) for event-only NONBLOCK | PAGE_FLIP_EVENT commits (file_priv != NULL and
+ *    no OUT_FENCE), the atomic ioctl already returned 0 and drm_event_cancel_free()
+ *    would discard the only userspace completion notification; deliver the event
+ *    so the compositor does not hang (caller leaves color_dirty set so unapplied
+ *    color updates are never published as applied);
+ * 2) otherwise complete DRM's internal flip_done completion and release its commit
+ *    ref so later nonblocking atomic commits on this CRTC never stall with -EBUSY,
+ *    error-signal any attached OUT_FENCE, and cancel/free via drm_event_cancel_free()
+ *    outside event_lock. */
 static void nv_rs_crtc_cancel_failed_event(struct drm_crtc *crtc,
 					   struct drm_pending_vblank_event *ev,
 					   int err)
@@ -3748,6 +3773,11 @@ static void nv_rs_crtc_cancel_failed_event(struct drm_crtc *crtc,
 	if (!crtc || !crtc->dev || !ev)
 		return;
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (!ev->base.fence && ev->base.file_priv) {
+		drm_crtc_send_vblank_event(crtc, ev);
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		return;
+	}
 	comp = ev->base.completion;
 	comp_release = ev->base.completion_release;
 	ev->base.completion = NULL;
@@ -3918,6 +3948,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
 	mutex_lock(&nv_crtc->cursor_lock);
 	nv_crtc->vrr_enabled = false;
+	nv_crtc->vrr_submitted = false;
 	nv_rs_crtc_clear_pending_color_locked(nv_crtc);
 	nv_rs_crtc_flush_pending_color_event(crtc, true, -ECANCELED);
 	if (nv_dev->kms_dev) {
@@ -3947,6 +3978,92 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 		crtc->state->event = NULL;
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
+}
+
+/* Extract highest CEA-861 SAD sample-rate code (1..7: 32..192 kHz) matching
+ * NVIDIA 580.178.04 nvkms-hdmi.c:GetMaxSampleRateExtBlock(), defaulting to
+ * 3 (48 kHz basic audio) when no SAD rate bits are present. */
+static u8 nv_rs_eld_max_freq_code(const u8 *eld, u32 len)
+{
+	u32 ver, mnl, sad_count, i;
+	u8 rate_mask = 0;
+
+	if (!eld || len < 20U)
+		return 3U;
+	ver = (eld[0] >> 3) & 0x1fU;
+	if (ver != 2U && ver != 31U)
+		return 3U;
+	mnl = eld[4] & 0x1fU;
+	if (mnl > 16U)
+		return 3U;
+	sad_count = (eld[5] >> 4) & 0x0fU;
+	for (i = 0; i < sad_count; i++) {
+		u32 off = 20U + mnl + i * 3U;
+
+		if (off + 2U >= len)
+			break;
+		if (eld[off] == 0U)
+			continue;
+		rate_mask |= eld[off + 1U] & 0x7fU;
+	}
+	for (i = 7U; i >= 1U; i--) {
+		if (rate_mask & (1U << (i - 1U)))
+			return (u8)i;
+	}
+	return 3U;
+}
+
+static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *nv_conn,
+					struct nv_rs_kms_head_commit *commit)
+{
+	struct drm_connector *conn = &nv_conn->base;
+	u8 raw[NV_RS_KMS_ELD_MAX_BYTES];
+	u32 ver, baseline_len, copy_len;
+
+	if (nv_conn->info.internal ||
+	    (nv_conn->info.type != NV_RS_KMS_CONN_HDMI &&
+	     nv_conn->info.type != NV_RS_KMS_CONN_DP))
+		return;
+#ifdef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+	if (!conn->display_info.has_audio)
+		return;
+#else
+	if (!nv_conn->edid_has_audio)
+		return;
+#endif
+
+#ifdef NV_RS_HAVE_DRM_CONN_ELD_MUTEX
+	mutex_lock(&conn->eld_mutex);
+#endif
+	memcpy(raw, conn->eld, sizeof(raw));
+#ifdef NV_RS_HAVE_DRM_CONN_ELD_MUTEX
+	mutex_unlock(&conn->eld_mutex);
+#endif
+
+	ver = (raw[0] >> 3) & 0x1fU;
+	baseline_len = 4U + (u32)raw[2] * 4U;
+	if ((ver != 2U && ver != 31U) || baseline_len < 20U)
+		return;
+
+	copy_len = min_t(u32, baseline_len, NV_RS_KMS_ELD_MAX_BYTES);
+	memset(commit->audio_eld, 0, sizeof(commit->audio_eld));
+	memcpy(commit->audio_eld, raw, copy_len);
+
+	/* Stock nvkms-hdmi.c:FillELDBuffer sets Conn_Type (bits [3:2]) and
+	 * Port_ID bytes 8..11 = displayId LE for HDA pin/device correlation. */
+	commit->audio_eld[5] = (commit->audio_eld[5] & ~0x0cU) |
+		((nv_conn->info.type == NV_RS_KMS_CONN_DP) ? (1U << 2) : 0U);
+	commit->audio_eld[8]  = (u8)(commit->dpy_id & 0xffU);
+	commit->audio_eld[9]  = (u8)((commit->dpy_id >> 8) & 0xffU);
+	commit->audio_eld[10] = (u8)((commit->dpy_id >> 16) & 0xffU);
+	commit->audio_eld[11] = (u8)((commit->dpy_id >> 24) & 0xffU);
+	commit->audio_eld[12] = 0;
+	commit->audio_eld[13] = 0;
+	commit->audio_eld[14] = 0;
+	commit->audio_eld[15] = 0;
+
+	commit->audio_eld_len = NV_RS_KMS_ELD_MAX_BYTES;
+	commit->audio_max_freq = nv_rs_eld_max_freq_code(commit->audio_eld, copy_len);
 }
 
 static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
@@ -3990,6 +4107,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit.connector_type = nv_conn->info.type;
 				commit.sor_index = nv_conn->info.sor_index;
 				active_conn = nv_conn;
+				nv_rs_fill_commit_audio_eld(nv_conn, &commit);
 				break;
 			}
 		}
@@ -4051,20 +4169,29 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		}
 		{
 			int tries;
+			bool any_submitted = false;
 			bool any_scanout_applied = false;
 
 			for (tries = 0; tries < 3; tries++) {
 				commit.out_applied = 0;
 				commit.out_scanout_applied = 0;
 				head_commit_rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+				any_submitted |= (commit.out_applied != 0);
 				any_scanout_applied |= (commit.out_scanout_applied != 0);
 				if (head_commit_rc != -EBUSY)
 					break;
 				usleep_range(1000, 2000);
 			}
 			head_applied = any_scanout_applied;
-			if (head_applied)
+			if (head_applied) {
 				nv_crtc->vrr_enabled = want_vrr;
+				nv_crtc->vrr_submitted = want_vrr;
+			} else if (any_submitted && want_vrr) {
+				/* Core accepted a VRR enable before timing out without a Window
+				 * submission; KMS retains VRR setup + hw_vrr_dirty so capability
+				 * loss must still reconcile this head. */
+				nv_crtc->vrr_submitted = true;
+			}
 			if (head_commit_rc == 0) {
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
 					   (commit.cursor_mem && cs && cs->fb) ?
@@ -4178,6 +4305,151 @@ static const struct drm_encoder_funcs nv_rs_encoder_funcs = {
 	.destroy = drm_encoder_cleanup,
 };
 
+/* Reconcile VRR capability loss through a real DRM atomic commit so any in-flight
+ * nonblocking commit's input fences and hw_done/flip_done dependencies are honored
+ * before atomic_flush re-evaluates conn_vrr_capable and disables VRR in KMS. */
+static void nv_rs_drm_vrr_reconcile_work_fn(struct work_struct *work)
+{
+	struct nv_rs_drm_device *nv_dev =
+		container_of(work, struct nv_rs_drm_device, vrr_reconcile_work.work);
+	struct drm_device *dev = nv_dev->dev;
+	struct drm_modeset_acquire_ctx ctx;
+	nv_rs_drm_atomic_state_t *state;
+	struct nv_rs_drm_connector *checked_conns[NV_RS_KMS_MAX_HEADS];
+	u32 checked_heads = 0U;
+	bool need_commit = false;
+	bool need_retry = false;
+	u32 hi;
+	int ret = 0;
+
+	if (!dev || !nv_dev->kms_dev || READ_ONCE(nv_dev->removing))
+		return;
+
+	drm_modeset_acquire_init(&ctx, 0);
+retry_acquire:
+	state = nv_rs_drm_atomic_state_alloc(dev);
+	if (!state) {
+		need_retry = true;
+		goto out_acquire_fini;
+	}
+	state->acquire_ctx = &ctx;
+	memset(checked_conns, 0, sizeof(checked_conns));
+	checked_heads = 0U;
+	need_commit = false;
+	ret = 0;
+
+	for (hi = 0; hi < nv_dev->num_heads && hi < NV_RS_KMS_MAX_HEADS &&
+		     !READ_ONCE(nv_dev->removing); hi++) {
+		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[hi];
+		struct drm_crtc *crtc = &nv_crtc->base;
+		struct drm_crtc_state *crtc_state;
+		struct nv_rs_drm_connector *active_conn = NULL;
+		bool conn_vrr_capable = false;
+		bool vrr_active;
+		unsigned long vflags;
+		u32 ci;
+
+		ret = drm_modeset_lock(&crtc->mutex, &ctx);
+		if (ret)
+			goto err_state;
+		if (!crtc->state || !crtc->state->active)
+			continue;
+
+		ret = drm_modeset_lock(&dev->mode_config.connection_mutex, &ctx);
+		if (ret)
+			goto err_state;
+		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
+			struct nv_rs_drm_connector *c = &nv_dev->connectors[ci];
+
+			if (c->base.state && c->base.state->crtc == crtc) {
+				active_conn = c;
+				break;
+			}
+		}
+		if (!active_conn)
+			continue;
+
+		mutex_lock(&nv_crtc->cursor_lock);
+		spin_lock_irqsave(&active_conn->vrr_lock, vflags);
+		conn_vrr_capable = active_conn->vrr_capable;
+		spin_unlock_irqrestore(&active_conn->vrr_lock, vflags);
+		vrr_active = nv_crtc->vrr_enabled || nv_crtc->vrr_submitted;
+		mutex_unlock(&nv_crtc->cursor_lock);
+		if (!vrr_active || conn_vrr_capable)
+			continue;
+
+		crtc_state = drm_atomic_get_crtc_state(state, crtc);
+		if (IS_ERR(crtc_state)) {
+			ret = PTR_ERR(crtc_state);
+			goto err_state;
+		}
+		if (crtc->primary) {
+			struct drm_plane_state *ps =
+				drm_atomic_get_plane_state(state, crtc->primary);
+
+			if (IS_ERR(ps)) {
+				ret = PTR_ERR(ps);
+				goto err_state;
+			}
+		}
+		checked_conns[hi] = active_conn;
+		checked_heads |= (1U << hi);
+		need_commit = true;
+	}
+
+	if (need_commit && !READ_ONCE(nv_dev->removing)) {
+		ret = drm_atomic_commit(state);
+		if (ret)
+			goto err_state;
+	}
+	nv_rs_drm_atomic_state_put(state);
+	goto check_remaining;
+
+err_state:
+	nv_rs_drm_atomic_state_put(state);
+	if (ret == -EDEADLK) {
+		drm_modeset_backoff(&ctx);
+		goto retry_acquire;
+	}
+	if (ret != 0)
+		need_retry = true;
+
+check_remaining:
+	drm_modeset_drop_locks(&ctx);
+	for (hi = 0; hi < nv_dev->num_heads && hi < NV_RS_KMS_MAX_HEADS &&
+		     !READ_ONCE(nv_dev->removing); hi++) {
+		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[hi];
+		struct nv_rs_drm_connector *c = checked_conns[hi];
+		bool conn_vrr_capable = false;
+		bool vrr_active;
+		unsigned long vflags;
+
+		if ((checked_heads & (1U << hi)) == 0U || !c)
+			continue;
+		mutex_lock(&nv_crtc->cursor_lock);
+		spin_lock_irqsave(&c->vrr_lock, vflags);
+		conn_vrr_capable = c->vrr_capable;
+		spin_unlock_irqrestore(&c->vrr_lock, vflags);
+		vrr_active = nv_crtc->vrr_enabled || nv_crtc->vrr_submitted;
+		mutex_unlock(&nv_crtc->cursor_lock);
+		if (vrr_active && !conn_vrr_capable)
+			need_retry = true;
+	}
+
+out_acquire_fini:
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+
+	if (need_retry && !READ_ONCE(nv_dev->removing) && nv_rs_fence_wq &&
+	    nv_dev->vrr_reconcile_retries < 20U) {
+		nv_dev->vrr_reconcile_retries++;
+		queue_delayed_work(nv_rs_fence_wq, &nv_dev->vrr_reconcile_work,
+				   msecs_to_jiffies(10));
+	} else {
+		nv_dev->vrr_reconcile_retries = 0U;
+	}
+}
+
 #ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
 struct nv_rs_edid_ctx {
 	const u8 *buf;
@@ -4211,126 +4483,6 @@ static bool nv_rs_conn_hw_supports_vrr(struct nv_rs_drm_device *nv_dev,
 			return true;
 	}
 	return false;
-}
-
-static void nv_rs_drm_vrr_reconcile_work_fn(struct work_struct *work)
-{
-	struct nv_rs_drm_device *nv_dev =
-		container_of(work, struct nv_rs_drm_device, vrr_reconcile_work.work);
-	struct drm_device *dev = nv_dev->dev;
-	bool need_retry = false;
-	u32 hi;
-
-	if (!dev || !nv_dev->kms_dev || READ_ONCE(nv_dev->removing))
-		return;
-
-	drm_modeset_lock_all(dev);
-	for (hi = 0; hi < nv_dev->num_heads && !READ_ONCE(nv_dev->removing); hi++) {
-		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[hi];
-		struct drm_crtc *crtc = &nv_crtc->base;
-		struct drm_crtc_state *crtc_state = crtc->state;
-		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
-		struct drm_plane_state *cs = crtc->cursor ? crtc->cursor->state : NULL;
-		struct nv_rs_drm_connector *active_conn = NULL;
-		struct nv_rs_kms_head_commit commit;
-		bool conn_vrr_capable = false;
-		unsigned long vflags;
-		u32 ci;
-		int rc;
-
-		if (!crtc_state || !crtc_state->active)
-			continue;
-
-		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
-			struct nv_rs_drm_connector *c = &nv_dev->connectors[ci];
-
-			if (c->base.state && c->base.state->crtc == crtc) {
-				active_conn = c;
-				break;
-			}
-		}
-		if (!active_conn)
-			continue;
-
-		memset(&commit, 0, sizeof(commit));
-		commit.head = nv_crtc->head;
-		commit.enable = 1;
-		commit.dpy_id = active_conn->info.dpy_id;
-		commit.connector_type = active_conn->info.type;
-		commit.sor_index = active_conn->info.sor_index;
-		commit.vrr_enabled = 0;
-		commit.vrr_min_hz = 0;
-		commit.mode.pixel_clock_khz = crtc_state->adjusted_mode.clock;
-		commit.mode.hdisplay = crtc_state->adjusted_mode.hdisplay;
-		commit.mode.hsync_start = crtc_state->adjusted_mode.hsync_start;
-		commit.mode.hsync_end = crtc_state->adjusted_mode.hsync_end;
-		commit.mode.htotal = crtc_state->adjusted_mode.htotal;
-		commit.mode.vdisplay = crtc_state->adjusted_mode.vdisplay;
-		commit.mode.vsync_start = crtc_state->adjusted_mode.vsync_start;
-		commit.mode.vsync_end = crtc_state->adjusted_mode.vsync_end;
-		commit.mode.vtotal = crtc_state->adjusted_mode.vtotal;
-		commit.mode.flags = crtc_state->adjusted_mode.flags;
-		if (ps && ps->fb) {
-			struct nv_rs_drm_fb *nv_fb = to_nv_fb(ps->fb);
-
-			commit.fb_width = ps->fb->width;
-			commit.fb_height = ps->fb->height;
-			commit.fb_pitch = ps->fb->pitches[0];
-			commit.fb_format = ps->fb->format ? ps->fb->format->format : 0;
-			commit.fb_modifier = nv_fb->has_modifier ?
-					     ps->fb->modifier : DRM_FORMAT_MOD_INVALID;
-			commit.fb_offset = ps->fb->offsets[0];
-			if (nv_fb->nv_gem) {
-				if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
-				    nv_fb->nv_gem->import_sgt &&
-				    nv_fb->nv_gem->import_sgt->nents == 1 &&
-				    nv_fb->nv_gem->import_sgt->sgl)
-					commit.primary_dma_addr =
-						sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
-				else if (nv_fb->nv_gem->kms_mem)
-					commit.primary_mem = nv_fb->nv_gem->kms_mem;
-			}
-		}
-		/* Serialize against atomic_flush's VRR capability read + vrr_enabled
-		 * publication (nonblocking commit tail does not hold modeset locks). */
-		mutex_lock(&nv_crtc->cursor_lock);
-		spin_lock_irqsave(&active_conn->vrr_lock, vflags);
-		conn_vrr_capable = active_conn->vrr_capable;
-		spin_unlock_irqrestore(&active_conn->vrr_lock, vflags);
-		if (!nv_crtc->vrr_enabled || conn_vrr_capable) {
-			mutex_unlock(&nv_crtc->cursor_lock);
-			continue;
-		}
-		if (cs && cs->fb && cs->visible) {
-			struct nv_rs_drm_fb *cur_fb = to_nv_fb(cs->fb);
-
-			commit.cursor_x = cs->crtc_x;
-			commit.cursor_y = cs->crtc_y;
-			commit.cursor_w = cs->crtc_w;
-			commit.cursor_h = cs->crtc_h;
-			if (cur_fb->nv_gem && cur_fb->nv_gem->kms_mem)
-				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
-		}
-		rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
-		if (commit.out_scanout_applied != 0)
-			nv_crtc->vrr_enabled = false;
-		else if (rc == -EBUSY)
-			need_retry = true;
-		if (rc != 0)
-			pr_warn_ratelimited("nvidia_rs_drm: head %u VRR teardown reconciliation failed (%d)\n",
-					    nv_crtc->head, rc);
-		mutex_unlock(&nv_crtc->cursor_lock);
-	}
-	drm_modeset_unlock_all(dev);
-
-	if (need_retry && !READ_ONCE(nv_dev->removing) && nv_rs_fence_wq &&
-	    nv_dev->vrr_reconcile_retries < 20U) {
-		nv_dev->vrr_reconcile_retries++;
-		queue_delayed_work(nv_rs_fence_wq, &nv_dev->vrr_reconcile_work,
-				   msecs_to_jiffies(10));
-	} else {
-		nv_dev->vrr_reconcile_retries = 0U;
-	}
 }
 
 static void nv_rs_conn_update_vrr_capable(struct nv_rs_drm_connector *nv_conn,
@@ -4385,9 +4537,19 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 			count = drm_edid_connector_add_modes(connector);
 			drm_edid_free(drm_edid);
 		}
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+		nv_conn->edid_has_audio = drm_edid &&
+			edid_len >= (1U + (u32)edid_buf[0x7e]) * 128U &&
+			drm_detect_monitor_audio((const struct edid *)edid_buf);
+#endif
 #else
 		drm_connector_update_edid_property(connector, (const struct edid *)edid_buf);
 		count = drm_add_edid_modes(connector, (struct edid *)edid_buf);
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+		nv_conn->edid_has_audio =
+			edid_len >= (1U + (u32)edid_buf[0x7e]) * 128U &&
+			drm_detect_monitor_audio((const struct edid *)edid_buf);
+#endif
 #endif
 		nv_rs_conn_update_vrr_capable(nv_conn, edid_buf, edid_len);
 	} else {
@@ -4397,6 +4559,9 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 		drm_edid_connector_update(connector, NULL);
 #else
 		drm_connector_update_edid_property(connector, NULL);
+#endif
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+		nv_conn->edid_has_audio = false;
 #endif
 	}
 	kfree(edid_buf);
@@ -5146,7 +5311,9 @@ static int __init nv_rs_drm_init(void)
 	int ret;
 
 	nv_rs_drm_exiting = false;
-	ret = nv_rs_kms_get_ops_v2(&nv_kms, sizeof(nv_kms));
+	ret = nv_rs_kms_get_ops_v2(&nv_kms, NV_RS_KMS_ABI_VERSION,
+				   sizeof(nv_kms),
+				   sizeof(struct nv_rs_kms_head_commit));
 	if (ret)
 		return ret;
 	if (nv_kms.abi_version != NV_RS_KMS_OPS_ABI_VERSION ||

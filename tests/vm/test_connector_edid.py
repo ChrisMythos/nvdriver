@@ -18,20 +18,44 @@ MOCK = r"""
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
+typedef int spinlock_t;
+struct delayed_work { int dummy; };
 #define NV_RS_KMS_EDID_MAX_BYTES 256
 #define NV_RS_KMS_HEAD_FEAT_VRR (1U << 1)
 #define GFP_KERNEL 0
-struct nv_rs_drm_device { void *kms_dev; u32 num_heads; };
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
+static void *nv_rs_fence_wq = (void *)1;
+static int vrr_reconcile_scheduled;
+static int mod_delayed_work(void *wq, struct delayed_work *dw, unsigned long delay)
+{
+    (void)wq;
+    (void)dw;
+    (void)delay;
+    vrr_reconcile_scheduled++;
+    return 1;
+}
+struct nv_rs_drm_device {
+    void *kms_dev;
+    u32 num_heads;
+    bool removing;
+    u32 vrr_reconcile_retries;
+    struct delayed_work vrr_reconcile_work;
+};
 struct drm_connector { struct nv_rs_drm_device *dev; int blob; int vrr_prop; };
 struct drm_encoder { u32 possible_crtcs; };
 struct nv_rs_drm_connector {
     struct drm_connector base;
     struct drm_encoder encoder;
     struct { u32 dpy_id; u32 type; u8 dp_msa_timing_par_ignored; } info;
+    spinlock_t vrr_lock;
     bool vrr_prop_attached;
     bool vrr_capable;
     u16 vrr_min_hz;
     u16 vrr_max_hz;
+    bool edid_has_audio;
 };
 #define to_nv_conn(c) ((struct nv_rs_drm_connector *)(c))
 #define to_nv_drm_dev(d) (d)
@@ -76,6 +100,7 @@ static struct {
 } nv_kms = { get_edid, get_head_features };
 
 #ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
+struct edid;
 struct drm_edid { u8 bytes[128]; };
 static const struct drm_edid *drm_edid_read_custom(struct drm_connector *c,
         int (*read_block)(void *, u8 *, unsigned int, size_t), void *ctx)
@@ -91,6 +116,7 @@ struct edid { u8 bytes[128]; };
 #define drm_connector_update_edid_property(c, e) ((c)->blob = (e) ? ((const struct edid *)(e))->bytes[0] : 0)
 #define drm_add_edid_modes(c, e) mode_count
 #endif
+static bool drm_detect_monitor_audio(const struct edid *e) { (void)e; return false; }
 #define drm_add_modes_noedid(c, w, h) ((w) == 1920 && (h) == 1080 ? 2 : 0)
 #define drm_set_preferred_mode(c, w, h) (preferred_fallback = (w) == 1920 && (h) == 1080)
 """
@@ -116,8 +142,10 @@ int main(void)
     struct drm_connector *c = &out.base;
 
     check(c, 3, 42, 0, 1);
+    assert(vrr_reconcile_scheduled == 0);
     read_error = -EIO;
     check(c, 2, 0, 1, 0);
+    assert(vrr_reconcile_scheduled == 1);
     read_error = 0;
     marker = 43;
     check(c, 3, 43, 0, 1);
