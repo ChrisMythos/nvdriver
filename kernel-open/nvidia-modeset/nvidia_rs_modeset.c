@@ -582,6 +582,10 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0298U
 #define NVDISP_WIN_SET_SIZE_OUT        0x02a4U
 #define NVDISP_WIN_SET_CONTROL         0x0308U
+/* NVC37E/NVC67E/NVC97E_SET_PRESENT_CONTROL (0x0308):
+ * bits [3:0] = MIN_PRESENT_INTERVAL, bits [6:4] = BEGIN_MODE (0=NON_TEARING, 1=IMMEDIATE). */
+#define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
+#define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
 #define NVDISP_WIN_SET_ILUT_CONTROL    0x0440U
 #define NVDISP_WIN_SET_CTX_DMA_ILUT    0x0444U
 #define NVDISP_WIN_SET_OFFSET_ILUT     0x0448U
@@ -8425,21 +8429,41 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				NVDISP_WIN_SET_CROPPED_SIZE_IN, wh);
 		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 				NVDISP_WIN_SET_SIZE_OUT, wh);
-		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-				NVDISP_WIN_SET_CONTROL, 0U);
-		if (hs->hw_win_color_dirty && hs->color_programmed && kms_head_lut_backed(hs)) {
-			kms_hw_push_win_color(dev, head, hs);
-			hs->hw_win_color_dirty = false;
+		{
+			bool win_color_dirty = hs->hw_win_color_dirty &&
+					       hs->color_programmed &&
+					       kms_head_lut_backed(hs);
+
+			/* Writing ILUT/CSC11 requires NON_TEARING; steady-state tearing flips
+			 * use BEGIN_MODE=IMMEDIATE (1<<4) with MIN_PRESENT_INTERVAL=0. */
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					NVDISP_WIN_SET_CONTROL,
+					(!win_color_dirty && commit->tearing) ?
+					NVDISP_WIN_PRESENT_CTRL_IMMEDIATE :
+					NVDISP_WIN_PRESENT_CTRL_NON_TEARING);
+			if (win_color_dirty) {
+				kms_hw_push_win_color(dev, head, hs);
+				hs->hw_win_color_dirty = false;
+			}
+			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+					NVDISP_WIN_UPDATE, 0x1U);
+			nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+			hw_submitted = true;
+			win_submitted = true;
+			/* For immediate tearing flips, wait for the window channel to consume
+			 * the UPDATE method before returning so DRM does not signal async flip
+			 * completion before hardware has latched the new scanout surface. */
+			if (!win_color_dirty && commit->tearing &&
+			    !nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head])) {
+				if (out_submitted)
+					*out_submitted = hw_submitted;
+				if (out_state_applied)
+					*out_state_applied = hw_submitted;
+				if (out_scanout_applied)
+					*out_scanout_applied = win_submitted;
+				return -ETIMEDOUT;
+			}
 		}
-		/* UPDATE is the trigger for this window, not the tearing selector.  Tearing is
-		 * SET_PRESENT_CONTROL.BEGIN_MODE (0x308), which this driver does not program yet; a 0
-		 * here -- what commit->tearing would produce for a synchronous flip -- asks for no
-		 * update at all, and nouveau always writes 1 | interlock (wndwc37e.c). */
-		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-				NVDISP_WIN_UPDATE, 0x1U);
-		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
-		hw_submitted = true;
-		win_submitted = true;
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */

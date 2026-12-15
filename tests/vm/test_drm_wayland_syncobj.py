@@ -601,8 +601,8 @@ typedef int32_t  s32;
 #define NV_RS_KMS_MAX_CONNECTORS 4
 #define pr_warn_ratelimited(...) ((void)0)
 #define usleep_range(a, b) ((void)0)
-#define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
-#define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
+#define spin_lock_irqsave(l, f) do { (*(l))++; (f) = 0; } while (0)
+#define spin_unlock_irqrestore(l, f) do { assert(*(l) > 0); (*(l))--; (void)(f); } while (0)
 
 struct drm_color_lut { u16 red, green, blue, reserved; };
 struct drm_color_ctm { u64 matrix[9]; };
@@ -657,12 +657,24 @@ struct sg_table { unsigned int nents; void *sgl; };
 struct drm_device { void *dev_private; int event_lock; };
 struct drm_plane_state { struct drm_framebuffer *fb; bool visible; s32 crtc_x, crtc_y; u32 crtc_w, crtc_h; };
 struct drm_plane { struct drm_plane_state *state; };
-struct drm_crtc { struct drm_device *dev; struct drm_plane *primary, *cursor; };
+struct drm_crtc_state;
+struct drm_crtc { struct drm_device *dev; struct drm_plane *primary, *cursor; struct drm_crtc_state *state; };
 struct drm_connector_state { struct drm_crtc *crtc; };
 struct drm_connector { struct drm_connector_state *state; };
 #include <stddef.h>
-struct drm_pending_event { int dummy; };
+struct completion { int done; int released; };
+struct dma_fence { int err; int signaled; int refs; };
+struct drm_pending_event {
+    struct completion *completion;
+    void (*completion_release)(struct completion *);
+    struct dma_fence *fence;
+};
 struct drm_pending_vblank_event { struct drm_pending_event base; };
+static inline void complete_all(struct completion *c) { c->done++; }
+static inline void dma_fence_set_error(struct dma_fence *f, int err) { f->err = err; }
+static inline void dma_fence_signal(struct dma_fence *f) { f->signaled++; }
+static inline void dma_fence_put(struct dma_fence *f) { f->refs--; }
+static void mock_comp_release(struct completion *c) { c->released++; }
 struct work_struct { int dummy; };
 struct delayed_work { struct work_struct work; };
 static void *nv_rs_fence_wq = (void *)1;
@@ -685,7 +697,10 @@ static inline bool cancel_delayed_work_sync(struct delayed_work *dw) {
 static struct drm_property_blob *drm_property_blob_get(struct drm_property_blob *b) { return b; }
 static void drm_property_blob_put(struct drm_property_blob *b) { (void)b; }
 static void drm_event_cancel_free(struct drm_device *d, struct drm_pending_event *e) {
-    (void)d; (void)e; event_canceled_calls++;
+    /* Linux drm_event_cancel_free() acquires dev->event_lock internally! */
+    assert(d->event_lock == 0);
+    (void)e;
+    event_canceled_calls++;
 }
 struct drm_crtc_state {
     bool enable, active, active_changed, async_flip, vrr_enabled, color_mgmt_changed;
@@ -747,6 +762,9 @@ struct nv_rs_drm_fb { struct drm_framebuffer base; struct nv_rs_gem_object *nv_g
 #define drm_atomic_crtc_needs_modeset(cs) (g_needs_modeset)
 static bool nv_rs_drm_pclk_exceeds_31bit_limit(const struct nv_rs_drm_device *d, int clk) {
     (void)d; (void)clk; return false;
+}
+static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *d, struct drm_plane_state *ps) {
+    (void)d; (void)ps; return true;
 }
 static void nv_rs_drm_mode_to_kms_timings(const struct drm_display_mode *m,
                                           struct nv_rs_kms_mode_timings *t) {
@@ -1016,6 +1034,51 @@ int main(void) {
         nv_rs_crtc_color_retry_work_fn(&nv_crtc.color_retry_work.work);
         assert(event_sent_calls == sent_before + 1);
         assert(nv_crtc.pending_color_event == NULL && !nv_crtc.pending_color_valid && !nv_crtc.color_dirty);
+
+        /* Retry exhaustion settles flip_done completion + fence error and cancels outside event_lock */
+        {
+            struct completion ex_comp = { 0 };
+            struct dma_fence ex_fence = { .refs = 1 };
+            struct drm_pending_vblank_event ex_ev = {
+                .base = { .completion = &ex_comp, .completion_release = mock_comp_release, .fence = &ex_fence },
+            };
+            int cancel_before = event_canceled_calls;
+            st.crtc_state.color_mgmt_changed = true;
+            st.crtc_state.event = &ex_ev;
+            mock_set_lut_rc = -EBUSY;
+            nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+            assert(nv_crtc.pending_color_event == &ex_ev && ex_comp.done == 0);
+            nv_crtc.color_retry_attempts = 50U;
+            nv_rs_crtc_color_retry_work_fn(&nv_crtc.color_retry_work.work);
+            assert(nv_crtc.pending_color_event == NULL && !nv_crtc.pending_color_valid);
+            assert(event_canceled_calls == cancel_before + 1);
+            assert(ex_comp.done == 1 && ex_comp.released == 1);
+            assert(ex_fence.signaled == 1 && ex_fence.err == -EBUSY && ex_fence.refs == 0);
+            mock_set_lut_rc = 0;
+        }
+
+        /* Pre-submit commit_head -EBUSY MUST NOT deliver event as success (even though set_lut wasn't reached) */
+        {
+            struct completion busy_comp = { 0 };
+            struct dma_fence busy_fence = { .refs = 1 };
+            struct drm_pending_vblank_event busy_ev = {
+                .base = { .completion = &busy_comp, .completion_release = mock_comp_release, .fence = &busy_fence },
+            };
+            int sent_b = event_sent_calls;
+            int cancel_b = event_canceled_calls;
+            st.crtc_state.color_mgmt_changed = true;
+            st.crtc_state.event = &busy_ev;
+            mock_commit_rc = -EBUSY;
+            mock_commit_scanout_applied = 0;
+            nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+            assert(st.crtc_state.event == NULL);
+            assert(event_sent_calls == sent_b);
+            assert(event_canceled_calls == cancel_b + 1);
+            assert(busy_comp.done == 1 && busy_comp.released == 1);
+            assert(busy_fence.signaled == 1 && busy_fence.err == -EBUSY && busy_fence.refs == 0);
+            mock_commit_rc = 0;
+            mock_commit_scanout_applied = 1;
+        }
     }
 
     /* Disable clears vrr_enabled and retries transient -EIO (e.g. DP AUX teardown failure) up to 3x */
@@ -1184,6 +1247,7 @@ int main(void) {
                 extract_function(source, "static void nv_rs_crtc_publish_color_state("),
                 extract_function(source, "static void nv_rs_crtc_clear_pending_color_locked("),
                 extract_function(source, "static void nv_rs_crtc_deliver_event_locked("),
+                extract_function(source, "static void nv_rs_crtc_cancel_failed_event("),
                 extract_function(source, "static void nv_rs_crtc_flush_pending_color_event("),
                 extract_function(source, "static int nv_rs_crtc_build_color_req("),
                 extract_function(source, "static noinline int nv_rs_crtc_apply_color_mgmt("),
@@ -1338,8 +1402,8 @@ static u32 mock_alloc_range_frees(const void *p, size_t len) {
 #define kvfree free
 #define spin_lock_init(l) (*(l) = 0)
 #define DEFINE_SPINLOCK(name) spinlock_t name = 0
-#define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
-#define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
+#define spin_lock_irqsave(l, f) do { (*(l))++; (f) = 0; } while (0)
+#define spin_unlock_irqrestore(l, f) do { assert(*(l) > 0); (*(l))--; (void)(f); } while (0)
 #define ATOMIC_LONG_INIT(v) (v)
 #define atomic_long_inc_return(p) (++(*(p)))
 #define atomic64_inc_return(p) (++(*(p)))
@@ -2178,6 +2242,8 @@ static inline void kfree(void *p) { free(p); }
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0298U
 #define NVDISP_WIN_SET_SIZE_OUT        0x02a4U
 #define NVDISP_WIN_SET_CONTROL         0x0308U
+#define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
+#define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
 #define NVDISP_WIN_SET_ILUT_CONTROL    0x0440U
 #define NVDISP_WIN_SET_CTX_DMA_ILUT    0x0444U
 #define NVDISP_WIN_SET_OFFSET_ILUT     0x0448U
