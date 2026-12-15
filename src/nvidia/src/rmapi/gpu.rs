@@ -5483,26 +5483,37 @@ fn dma_record_matches_space(rec: &DmaMapRecord, gpu: u32, space_pdb: u64, space_
     }
 }
 
-/// The lowest slot of `entries` holding `(client, handle)`, found through an active `index`.
-/// The index chains newest first; taking the lowest slot keeps the inactive-index scan's answer
-/// when a key is held twice (a native FD import over a forwarded Device mirror's handle).
-fn lowest_indexed_slot<const N: usize, A: RmAlloc>(
+/// The lowest slot of `entries` holding `(client, handle)` matching `pred`, found through an
+/// active `index`. The index chains newest first; taking the lowest slot keeps the
+/// inactive-index scan's answer when a key is held twice (a native FD import over a forwarded
+/// Device mirror's handle).
+fn lowest_indexed_slot_where<const N: usize, A: RmAlloc>(
     entries: &Slab<Entry, N, A>,
     index: &HandleIndex<A>,
     client: u32,
     handle: u32,
+    mut pred: impl FnMut(&Entry) -> bool,
 ) -> Option<usize> {
     let mut lowest: Option<usize> = None;
     index.find(client, handle, |slot| {
         if entries
             .get(slot)
-            .is_some_and(|e| e.client == client && e.handle == handle)
+            .is_some_and(|e| e.client == client && e.handle == handle && pred(&e))
         {
             lowest = Some(lowest.map_or(slot, |l| l.min(slot)));
         }
         false
     });
     lowest
+}
+
+fn lowest_indexed_slot<const N: usize, A: RmAlloc>(
+    entries: &Slab<Entry, N, A>,
+    index: &HandleIndex<A>,
+    client: u32,
+    handle: u32,
+) -> Option<usize> {
+    lowest_indexed_slot_where(entries, index, client, handle, |_| true)
 }
 
 /// Pushes occupied extents of `dma_maps` matching `(gpu, space_pdb, space_id)` (when `match_space`
@@ -5618,7 +5629,7 @@ fn push_matching_dma_maps_in<A: RmAlloc>(
         }
     }
     if let Some((client, dma)) = client_dma {
-        if client != 0 && dma != 0 && dma_maps_dma_live > 0 {
+        if dma_maps_dma_live > 0 {
             if dma_maps_by_dma
                 .find(client, dma, |idx| {
                     if let Some(rec) = dma_maps[idx] {
@@ -7226,6 +7237,23 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let slot = self.entry_slot(client, handle)?;
         self.entries[slot]
     }
+    fn find_device(&self, client: u32, handle: u32) -> Option<Entry> {
+        if handle == 0 {
+            return None;
+        }
+        if self.entry_index.is_active() {
+            let slot =
+                lowest_indexed_slot_where(&self.entries, &self.entry_index, client, handle, |e| {
+                    e.kind == Kind::Device
+                })?;
+            return self.entries[slot];
+        }
+        self.entries
+            .iter()
+            .flatten()
+            .find(|e| e.client == client && e.handle == handle && e.kind == Kind::Device)
+            .copied()
+    }
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().flatten()
     }
@@ -7577,8 +7605,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         virt_or_dma_handle: u32,
     ) -> Result<Option<(u32, PageDir)>, NvStatus> {
         let device_default = self
-            .find(client, device_handle)
-            .filter(|entry| entry.kind == Kind::Device)
+            .find_device(client, device_handle)
             .or_else(|| self.ancestor_device(client, virt_or_dma_handle))
             .or_else(|| self.ancestor_device(client, va_space_handle));
         if va_space_handle != 0 {
@@ -7695,11 +7722,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Returns the monotonic default VA-space identity (`Entry::default_space_id`) for Device
     /// `(client, device)`, or `0` if not found.
     pub fn device_default_space_id(&self, client: u32, device: u32) -> u64 {
-        if device == 0 {
-            return 0;
-        }
-        self.find(client, device)
-            .filter(|e| e.kind == Kind::Device)
+        self.find_device(client, device)
             .map_or(0, |e| e.default_space_id)
     }
 
@@ -7717,8 +7740,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 return sid;
             }
         }
-        self.find(client, device_handle)
-            .filter(|entry| entry.kind == Kind::Device)
+        self.find_device(client, device_handle)
             .or_else(|| self.ancestor_device(client, virt_or_dma_handle))
             .or_else(|| self.ancestor_device(client, va_space_handle))
             .map_or(0, |d| d.default_space_id)
@@ -7737,10 +7759,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if rec.space_pdb != 0 && rec.space_id == 0 {
             self.dma_maps_nosid_pdb_live += 1;
         }
-        if rec.client != 0 && rec.dma != 0 {
-            self.dma_maps_by_dma.insert(rec.client, rec.dma, idx);
-            self.dma_maps_dma_live += 1;
-        }
+        self.dma_maps_by_dma.insert(rec.client, rec.dma, idx);
+        self.dma_maps_dma_live += 1;
     }
 
     fn dma_map_account_remove(&mut self, idx: usize, rec: &DmaMapRecord) {
@@ -7756,10 +7776,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if rec.space_pdb != 0 && rec.space_id == 0 {
             self.dma_maps_nosid_pdb_live = self.dma_maps_nosid_pdb_live.saturating_sub(1);
         }
-        if rec.client != 0 && rec.dma != 0 {
-            self.dma_maps_by_dma.remove(rec.client, rec.dma, idx);
-            self.dma_maps_dma_live = self.dma_maps_dma_live.saturating_sub(1);
-        }
+        self.dma_maps_by_dma.remove(rec.client, rec.dma, idx);
+        self.dma_maps_dma_live = self.dma_maps_dma_live.saturating_sub(1);
     }
 
     #[inline(never)]
@@ -7878,8 +7896,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         directory: Option<PageDir>,
     ) -> NvStatus {
         let Some((gpu_id, space_id)) = self
-            .find(client, handle)
-            .filter(|entry| entry.kind == Kind::Device)
+            .find_device(client, handle)
             .map(|entry| (entry.gpu_id, entry.default_space_id))
         else {
             return status::OBJECT_NOT_FOUND;
@@ -7957,8 +7974,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     }
     /// Returns the Device (`0x80`) default VA space page directory, if recorded.
     pub fn device_default_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
-        self.find(client, handle)
-            .filter(|entry| entry.kind == Kind::Device)
+        self.find_device(client, handle)
             .and_then(|entry| entry.default_pdb)
     }
     /// The page directory recorded for an address space (`None`: none, or no such space).
@@ -14751,5 +14767,150 @@ mod lowest_indexed_slot_tests {
             lowest_indexed_slot(&entries, &index, first.client, 0x1002),
             None
         );
+    }
+
+    #[test]
+    fn find_device_survives_same_key_memory_and_zero_hdma_is_indexed_for_placement() {
+        let mut classes: GpuClasses<64> = GpuClasses::new();
+        let client = 0xc1d0_0001;
+        let dev_h = 0x8001;
+        let gpu_id = 0x0b00;
+        let pdb_a = PageDir {
+            address: 0x1000_0000,
+            entries: 1024,
+            sysmem: false,
+        };
+        let pdb_b = PageDir {
+            address: 0x2000_0000,
+            entries: 1024,
+            sysmem: false,
+        };
+
+        let dev_entry = Entry {
+            client,
+            handle: dev_h,
+            parent: client,
+            kind: Kind::Device,
+            gpu_id,
+            instance: 0,
+            cache_instance: None,
+            watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: Some(pdb_a),
+            default_space_id: 77,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            is_notifier: false,
+        };
+        assert!(classes.insert_entry(dev_entry).is_ok());
+        // Insert a newer Memory entry sharing `(client, dev_h)` (as a native FD import over a
+        // forwarded Device mirror can produce). `entry_index` chains newest first, so plain
+        // `find()` sees the Memory entry, while all 5 Device lookup paths must still find Device.
+        assert!(classes
+            .insert_entry(Entry {
+                kind: Kind::Memory,
+                default_pdb: None,
+                default_space_id: 0,
+                ..dev_entry
+            })
+            .is_ok());
+        assert!(classes.entry_index.is_active());
+        assert_eq!(
+            classes.find(client, dev_h).map(|e| e.kind),
+            Some(Kind::Memory)
+        );
+        assert_eq!(classes.device_default_space_id(client, dev_h), 77);
+        assert_eq!(classes.resolve_space_id(client, 0, dev_h, 0), 77);
+        assert_eq!(classes.device_default_directory(client, dev_h), Some(pdb_a));
+        assert_eq!(
+            classes.resolve_space_page_dir_checked_with_gpu(client, 0, dev_h, 0),
+            Ok(Some((gpu_id, pdb_a)))
+        );
+        assert_eq!(
+            classes.set_device_default_directory(client, dev_h, Some(pdb_b)),
+            status::OK
+        );
+        assert_eq!(classes.device_default_directory(client, dev_h), Some(pdb_b));
+
+        // Zero-hDma mapping committed in root A must appear as an occupied extent for a
+        // same-client zero-hDma placement query in root B, without duplicates in root A.
+        let rec = DmaMapRecord {
+            client,
+            dma: 0,
+            memory: 0x5001,
+            resolved_mem: 0x5001,
+            gpu: gpu_id,
+            space_pdb: pdb_a.address,
+            space_id: 101,
+            va: 0x4000_0000,
+            size: 0x20_0000,
+            phys_gpu: gpu_id,
+            phys_size: 0x20_0000,
+            phys_backing: None,
+            pending_cleanup: false,
+            hw_mapped: false,
+            mem_mapper_cleanup: false,
+            dma_sparse: false,
+        };
+        assert!(classes.dma_map_push(rec).is_some());
+        assert!(classes.dma_maps_by_dma.is_active());
+
+        let mut extents_root_b = std::vec::Vec::new();
+        assert!(push_matching_dma_maps_in(
+            &classes.dma_maps,
+            classes.dma_maps_live,
+            &classes.dma_maps_by_sid,
+            classes.dma_maps_sid_live,
+            &classes.dma_maps_by_pdb,
+            classes.dma_maps_pdb_live,
+            &classes.dma_maps_by_dma,
+            classes.dma_maps_dma_live,
+            classes.dma_maps_nosid_pdb_live,
+            true,
+            gpu_id,
+            pdb_b.address,
+            202,
+            Some((client, 0)),
+            &mut |ext| {
+                extents_root_b.push(ext);
+                true
+            },
+        ));
+        assert_eq!(
+            extents_root_b,
+            std::vec![memory::Extent {
+                base: 0x4000_0000,
+                last: 0x401f_ffff,
+            }]
+        );
+
+        let mut extents_root_a = std::vec::Vec::new();
+        assert!(push_matching_dma_maps_in(
+            &classes.dma_maps,
+            classes.dma_maps_live,
+            &classes.dma_maps_by_sid,
+            classes.dma_maps_sid_live,
+            &classes.dma_maps_by_pdb,
+            classes.dma_maps_pdb_live,
+            &classes.dma_maps_by_dma,
+            classes.dma_maps_dma_live,
+            classes.dma_maps_nosid_pdb_live,
+            true,
+            gpu_id,
+            pdb_a.address,
+            101,
+            Some((client, 0)),
+            &mut |ext| {
+                extents_root_a.push(ext);
+                true
+            },
+        ));
+        assert_eq!(extents_root_a.len(), 1);
     }
 }
