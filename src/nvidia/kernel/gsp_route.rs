@@ -11467,6 +11467,7 @@ mod tests {
             },
             p2p: 0,
             duped: false,
+            device_read_only: false,
         }
     }
 
@@ -11493,6 +11494,7 @@ mod tests {
             },
             p2p: 0,
             duped: false,
+            device_read_only: false,
         }
     }
 

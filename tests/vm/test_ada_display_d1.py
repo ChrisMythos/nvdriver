@@ -1455,6 +1455,7 @@ static int kms_export_memory_fd(struct nv_rs_kms_device *d, struct nv_rs_kms_mem
 static int kms_export_dmabuf_sgt_fd(struct nv_rs_kms_device *d, const struct sg_table *s, u64 sz, u32 f, void (*fn)(void *), void *p, struct module *o) {{ (void)d; (void)s; (void)sz; (void)f; (void)fn; (void)p; (void)o; return 0; }}
 static int kms_free_memory(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m) {{ (void)d; (void)m; return 0; }}
 static int kms_commit_head(struct nv_rs_kms_device *d, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)c; return 0; }}
+static int kms_move_cursor(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y) {{ (void)d; (void)h; (void)x; (void)y; return 0; }}
 static int kms_validate_mode(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c, const struct nv_rs_kms_mode_timings *m, u32 f) {{ (void)d; (void)a; (void)b; (void)c; (void)m; (void)f; return 0; }}
 static int kms_enable_vblank(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return 0; }}
 static void kms_disable_vblank(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; }}
@@ -1555,7 +1556,7 @@ static int put_while_td_locked = 0;
 static int retry_schedule_calls = 0;
 static inline void mutex_lock(int *m) {{ (*m)++; }}
 static inline void mutex_unlock(int *m) {{ (*m)--; }}
-struct drm_framebuffer {{ int refs; u32 width, height; u32 pitches[4]; u32 offsets[4]; u64 modifier; struct drm_format_info *format; }};
+struct drm_framebuffer {{ struct {{ u32 id; }} base; int refs; u32 width, height; u32 pitches[4]; u32 offsets[4]; u64 modifier; struct drm_format_info *format; }};
 static int quiesce_calls = 0;
 static bool quiesce_confirmed = false;
 static int fb_drop_before_quiesce = 0;
@@ -1644,6 +1645,8 @@ struct nv_rs_retiring_fb {{
 struct nv_rs_drm_crtc {{
     struct drm_crtc base;
     u32 head;
+    int cursor_lock;
+    u32 hw_cursor_fb_id;
     int scanout_pin_lock;
     struct drm_framebuffer *pinned_primary_fb;
     struct drm_framebuffer *pinned_cursor_fb;
@@ -3515,6 +3518,7 @@ static bool nvdisp_pb_wait_idle(void *ctrl, u32 put) {{
 static bool nvdisp_poll_armed_eq(void *reg, u32 mask, u32 exp) {{ (void)reg;(void)mask;(void)exp; return true; }}
 static u32 nvdisp_cursor_ctrl_disabled(const struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_kms_head_commit *c) {{ (void)d;(void)hb;(void)c; }}
+static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y) {{ (void)d;(void)h;(void)x;(void)y; }}
 static bool kms_hw_disarm_crc_sync(struct nv_rs_kms_device *d, u32 h, u32 hb, void *c) {{ (void)d;(void)h;(void)hb;(void)c; return true; }}
 static int kms_hw_disable_head(struct nv_rs_kms_device *d, u32 h, u32 hb, void *c, void *w) {{ (void)d;(void)h;(void)hb;(void)c;(void)w; return 0; }}
 static void kms_record_cur_latch_locked(const struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d;(void)hs;(void)c; }}
