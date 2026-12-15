@@ -4702,9 +4702,10 @@ unsafe fn rc_recover_fault_inner(
                     gpu.props.last_mmu_fault_info = 0x8012_0080;
                 }
                 let mut os = KernelOs;
-                // Signal adaptive HBM2 stability backoff only on genuine DRAM/ECC Xids (48/63/64/94/95),
-                // not on generic RM/UVM/MMU page faults like Xid 31 (#260).
-                if nv_rs_core::gpu::hbm_clock::is_hbm_ecc_xid(xid_code) {
+                // Signal adaptive HBM2 stability backoff only on genuine FB/DRAM ECC Xids
+                // (48/63/64/94/95) — never on deferred PGRAPH SM SRAM ECC faults or generic
+                // RM/UVM/MMU page faults like Xid 31 (#260).
+                if !deferred && nv_rs_core::gpu::hbm_clock::is_hbm_ecc_xid(xid_code) {
                     signal_hbm_instability(
                         gpu_id,
                         nv_rs_core::gpu::hbm_clock::HbmBackoffReason::EccPoisonXid,
@@ -4761,7 +4762,8 @@ unsafe fn rc_recover_fault_inner(
                         eng, &mut os, gpu_id, inst_ptr, xid_code,
                         1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
                     );
-                    let cancel_mmu = xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
+                    let cancel_mmu =
+                        !deferred && xid_code != nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
                     let rl = res.map_or(0, |(_, _, r, _)| r);
                     let diag = {
                         let table = &node.classes.channels;
@@ -5641,6 +5643,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // Devices bound to the GPU go first, whoever owns them.
         #[cfg(not(nv_rs_edu_guest))]
         (&mut *node).detach_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id);
+        // Retire internal modeset VRAM objects bound to this GPU instance (already revoked
+        // and drained by `nv_rs_modeset_unregister_gpu` above) so surviving GEM objects cannot
+        // leak VRAM extents across removal + reprobe while deferred frees remain gated by
+        // GPU instance generation (#1525).
+        #[cfg(not(nv_rs_edu_guest))]
+        (&mut *node)
+            .classes
+            .memory
+            .remove_client_gpu(&mut KernelOs, MODESET_VRAM_CLIENT, gpu_id);
         // then the GPU's RUSD buffer, unless GSP-RM was not confirmed stopped and may still write it
         #[cfg(not(nv_rs_edu_guest))]
         (&mut *node).rusd_release(
@@ -6219,6 +6230,10 @@ pub(crate) unsafe fn modeset_vram_alloc(
             node.classes.memory.free_scatter_id(granted.scatter_id);
             return -12; // -ENOMEM
         }
+        let Some(gpu_gen) = node.gpus.instance_gen(gpu_id) else {
+            node.classes.memory.free_scatter_id(granted.scatter_id);
+            return -19; // -ENODEV
+        };
         if node
             .classes
             .memory
@@ -6253,7 +6268,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
             vram_offset: granted.offset,
             bar1_phys: out_bar1_phys,
             size: granted.size,
-            token: (u64::from(MODESET_VRAM_CLIENT) << 32) | u64::from(handle),
+            token: nv_rs_core::rmapi::system::GpuTable::encode_modeset_vram_token(gpu_gen, handle),
             pte_kind,
             bar1_mappable: u8::from(is_bar1),
             pad: [0; 6],
@@ -6270,9 +6285,9 @@ pub(crate) unsafe fn modeset_vram_alloc(
 #[inline(never)]
 pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
     unsafe {
-        let client = (token >> 32) as u32;
-        let handle = token as u32;
-        if client != MODESET_VRAM_CLIENT || handle == 0 {
+        let (token_gen, handle) =
+            nv_rs_core::rmapi::system::GpuTable::decode_modeset_vram_token(token);
+        if token_gen == 0 || handle == 0 {
             return;
         }
         #[cfg(not(nv_rs_edu_guest))]
@@ -6284,9 +6299,14 @@ pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
         }
         let node = &mut *node_ptr;
         if let Some(obj) = node.classes.memory.find(MODESET_VRAM_CLIENT, handle) {
-            if gpu_id == 0 || obj.gpu == gpu_id {
-                let gpu = obj.gpu;
-                let backing = obj.backing;
+            let obj_gpu = obj.gpu;
+            let backing = obj.backing;
+            if node
+                .gpus
+                .modeset_vram_token_matches(gpu_id, obj_gpu, token)
+                .is_some()
+            {
+                let gpu = obj_gpu;
                 // BAR1 first: a kernel `ioremap` and a dynamic BAR1 cookie go before the
                 // frames are scrubbed or handed back (#1272).
                 node.classes

@@ -3822,8 +3822,11 @@ pub(crate) fn post(
                 if st != 0 {
                     wr(top, 12, st);
                 }
-            } else {
-                rm_free_object(&mut node.gpu_nice, root, parent, object, true);
+            } else if let Some(r) = rm_free_object(&mut node.gpu_nice, root, parent, object, true) {
+                let st = err(r);
+                if st != 0 {
+                    wr(top, 12, st);
+                }
             }
             clear_pre_unmapped_dma();
         }
@@ -4452,17 +4455,15 @@ fn sync_dev_dir(node: &mut Node, client: u32, binding: Ga10xMapSpaceBinding) {
 /// `Some(status)`: the free is answered here with it.
 #[inline(never)]
 fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) -> Option<u32> {
-    if object == client || find(client, object).is_some() {
-        return None;
-    }
-    // Only handle host-only modeset ContextDma objects here (objects that have no
-    // GSP mirror and no `node.classes` entry). For mirrored or `node.classes` objects
-    // (including backing memory and devices), defer modeset cleanup and display instmem
-    // unbinding to `post` so a rejected free leaves live bindings intact.
     if modeset_may_have_client(client) {
         let caller_owns_client = node.server.client_owner(client) == Some(owner)
             || find_root_by_client(client).is_some_and(|r| r.owner == owner);
+        // Handle host-only modeset ContextDma objects here (objects with no GSP mirror
+        // and no `node.classes` entry) and pre-free mirrored UserPages modeset memory
+        // objects before host page teardown (#1525).
         if caller_owns_client
+            && object != client
+            && find(client, object).is_none()
             && node.classes.find(client, object).is_none()
             && remove_host_only_modeset_ctx(client, object)
         {
@@ -4473,6 +4474,30 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
             }
             return Some(0);
         }
+        if object != client && caller_owns_client {
+            if let Some(m) = find(client, object) {
+                if has_modeset_mem(m.gpu, client, object)
+                    && node.classes.memory.find(client, object).is_some_and(|mem| {
+                        matches!(
+                            mem.backing,
+                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                        )
+                    })
+                {
+                    if let Some(r) =
+                        rm_free_object(&mut node.gpu_nice, client, parent, object, false)
+                    {
+                        let st = err(r);
+                        if st != 0 {
+                            return Some(st);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if object == client || find(client, object).is_some() {
+        return None;
     }
     if let Some(st) = free_memory_users(&mut node.gpu_nice, client, owner, object) {
         return Some(st);
