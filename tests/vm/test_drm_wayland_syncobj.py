@@ -642,6 +642,7 @@ struct drm_display_mode {
 };
 struct drm_format_info { u32 format; };
 struct drm_framebuffer {
+    struct { u32 id; } base;
     u32 width, height;
     u32 pitches[4];
     u32 offsets[4];
@@ -668,6 +669,8 @@ typedef struct { struct drm_crtc_state crtc_state; bool needs_modeset; } nv_rs_d
 struct nv_rs_drm_crtc {
     struct drm_crtc base;
     u32 head;
+    int cursor_lock;
+    u32 hw_cursor_fb_id;
     bool vrr_enabled;
     bool color_mgmt_supported;
     bool color_dirty;
@@ -713,6 +716,9 @@ static void nv_rs_drm_mode_to_kms_timings(const struct drm_display_mode *m,
 #define drm_crtc_vblank_get(c) 1
 #define drm_crtc_arm_vblank_event(c, e) ((void)0)
 #define drm_crtc_send_vblank_event(c, e) ((void)0)
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+#define WRITE_ONCE(x, val) ((x) = (val))
 
 static bool g_needs_modeset = false;
 static int vblank_off_calls = 0;
@@ -1959,6 +1965,7 @@ int main(void) {
                 extract_function(source, "static void kms_vrr_retry_head_power_off_only("),
                 extract_function(source, "static noinline int kms_vrr_setup_rm_and_dp("),
                 extract_function(source, "static noinline int kms_hw_apply_vrr_transition("),
+                extract_function(source, "static bool kms_hw_cursor_imm_move("),
                 extract_function(source, "static int kms_hw_commit_head("),
                 extract_function(source, "static int kms_commit_head("),
                 extract_function(source, "static u32 kms_get_head_features_locked("),
