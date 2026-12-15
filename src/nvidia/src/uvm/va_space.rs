@@ -1913,6 +1913,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     // order before preparing any tables or removing any mappings.
                     let mut checked_gpus = 0u32;
                     let mut projected_maps = self.map_count;
+                    let mut peak_maps = self.map_count;
                     for index in 0..count as usize {
                         let attributes =
                             MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
@@ -1931,6 +1932,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                                 backend.external_map_table_full(gpu.id);
                                 return Ok(status::NO_MEMORY);
                             }
+                            peak_maps = peak_maps.max(projected_maps);
                         }
                     }
                     for index in 0..count as usize {
@@ -1943,7 +1945,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         if (prepared_gpus >> gpu.id) & 1 == 0 {
                             let reserve_status = backend.reserve_deferred_external_pins(
                                 token,
-                                projected_maps.max(self.map_count.saturating_add(2)),
+                                peak_maps.saturating_add(2),
                             )?;
                             if reserve_status != status::OK {
                                 return Ok(reserve_status);
