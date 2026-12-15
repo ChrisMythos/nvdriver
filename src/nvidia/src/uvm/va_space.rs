@@ -1869,7 +1869,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
                 if any_overlap {
                     for index in 0..count as usize {
-                        let (gpu, token, _) = match self.validate_external_map_entry(
+                        if let Err(st) = self.validate_external_map_entry(
                             environment,
                             backend,
                             block,
@@ -1879,8 +1879,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                             offset,
                             &memory,
                         )? {
-                            Ok(entry) => entry,
-                            Err(st) => return Ok(st),
+                            return Ok(st);
+                        }
+                    }
+                    for index in 0..count as usize {
+                        let attributes =
+                            MappingAttributes::read(block, 0x18 + ioctl::ATTRIBUTES_SIZE * index);
+                        let Some((gpu, token)) = self.gpu_with_va_space(&attributes.gpu_uuid)
+                        else {
+                            return Ok(status::INVALID_DEVICE);
                         };
                         if (prepared_gpus >> gpu.id) & 1 == 0 {
                             prepared_gpus |= 1 << gpu.id;

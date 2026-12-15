@@ -7504,9 +7504,10 @@ fn multi_gpu_external_replace_prepares_all_gpus_before_unmapping_any() {
     );
 
     // 6. Phase 1 validation error on a later GPU (e.g. invalid mapping_type = 4 on GPU B) must
-    //    return INVALID_ARGUMENT immediately, release GPU A's Phase 1 reservations, and leave
-    //    both GPUs' existing mappings untouched (no Phase 2 unmap/map/rollback).
+    //    return INVALID_ARGUMENT BEFORE preparing page tables on GPU A, leaving GPU A's page
+    //    tables and both GPUs' existing mappings completely untouched.
     mock.unavailable = None;
+    mock.prepare_replace_calls.clear();
     mock.release_replace_calls.clear();
     mock.taken();
     let bad_second = [
@@ -7526,10 +7527,15 @@ fn multi_gpu_external_replace_prepares_all_gpus_before_unmapping_any() {
     );
     assert_eq!(mock.mapped(0x101), vec![(base, base + page_2m)]);
     assert_eq!(mock.mapped(0x102), vec![(base, base + page_2m)]);
-    assert_eq!(
-        mock.release_replace_calls,
-        vec!["release_external_replace_reservations 101"],
-        "Phase 1 validation failure must release GPU A's reservations"
+    assert!(
+        mock.prepare_replace_calls.is_empty(),
+        "Phase 1 validation failure must not prepare tables on earlier GPUs: {:?}",
+        mock.prepare_replace_calls
+    );
+    assert!(
+        mock.release_replace_calls.is_empty(),
+        "no reservations should exist when Phase 1 rejects before preparing: {:?}",
+        mock.release_replace_calls
     );
     let log = mock.taken();
     assert!(
