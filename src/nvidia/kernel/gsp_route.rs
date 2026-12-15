@@ -2213,6 +2213,16 @@ pub(crate) fn pre(
     }
     // NV_ESC_RM_VID_HEAP_CONTROL FREE / HW_FREE free like NV_ESC_RM_FREE: same hooks.
     if escape == 0x4a {
+        // Validate exact NVOS32 size (0xb8), control-node kind, and ivcHeapNumber <= 0 BEFORE
+        // any firmware RPC or local teardown so requests the native handler rejects leave
+        // firmware and host state intact.
+        if !matches!(
+            nv_rs_core::rmapi::escape::route(escape, top.len(), control_node, 0),
+            nv_rs_core::rmapi::escape::Route::Accept { .. }
+        ) || (rd(top, 0x10) as u16 as i16) > 0
+        {
+            return None;
+        }
         if let Some(object) = nv_rs_core::rmapi::node::vid_heap_free_handle(top) {
             // NVOS32: hRoot, hObjectParent (the device), status at +0x14
             let client = rd(top, 0);
@@ -13397,6 +13407,7 @@ mod tests {
             fn nv_rs_test_fast_nonstall_total_posts() -> u32;
         }
 
+        let _mirror = lock_mirror();
         let _lock = crate::rmapi_node::lock_test_engine_pool();
         struct CleanupGuard(u32);
         impl Drop for CleanupGuard {
