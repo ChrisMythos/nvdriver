@@ -7795,7 +7795,7 @@ fn set_disp_channel_pushbuf(
                     _ => return ST_INVALID_STATE,
                 }
             } else if let Some(res) = lookup_modeset_ctxdma(gpu_id, client, h_ctxdma) {
-                let (is_vidmem, phys_addr, limit, _pte_kind, _flags) = match res {
+                let (is_vidmem, phys_addr, limit, _pte_kind, _flags, _h_device) = match res {
                     Ok(v) => v,
                     Err(st) => return st,
                 };
@@ -7890,13 +7890,37 @@ fn owning_device_of(client: u32, mut obj: u32) -> u32 {
     0
 }
 
-fn owning_device_for_disp_bind(client: u32, h_channel: u32, h_ctxdma: u32) -> u32 {
+fn owning_device_for_disp_bind(
+    node: Option<&Node>,
+    client: u32,
+    h_channel: u32,
+    h_ctxdma: u32,
+    h_mem: u32,
+) -> u32 {
     let d = owning_device_of(client, h_channel);
     if d != 0 {
-        d
-    } else {
-        owning_device_of(client, h_ctxdma)
+        return d;
     }
+    let d = owning_device_of(client, h_ctxdma);
+    if d != 0 {
+        return d;
+    }
+    if let Some(node) = node {
+        if h_channel != 0 {
+            if let Some(e) = node.classes.ancestor_device(client, h_channel) {
+                return e.handle;
+            }
+        }
+        if let Some(e) = node.classes.ancestor_device(client, h_ctxdma) {
+            return e.handle;
+        }
+        if h_mem != 0 {
+            if let Some(e) = node.classes.ancestor_device(client, h_mem) {
+                return e.handle;
+            }
+        }
+    }
+    0
 }
 
 fn disp_instmem_bind(
@@ -8025,7 +8049,7 @@ fn disp_instmem_bind(
         }
         _ => return ST_INVALID_ARGUMENT,
     };
-    let device = owning_device_for_disp_bind(client, h_channel, h_ctxdma);
+    let device = owning_device_for_disp_bind(Some(node), client, h_channel, h_ctxdma, h_mem);
     disp_instmem_bind_raw(
         g,
         client,
@@ -11382,7 +11406,7 @@ fn lookup_modeset_ctxdma(
     gpu: u32,
     client: u32,
     h_ctxdma: u32,
-) -> Option<Result<(bool, u64, u64, u32, u32), u32>> {
+) -> Option<Result<(bool, u64, u64, u32, u32, u32), u32>> {
     unsafe {
         let ctxs = &*core::ptr::addr_of!(MODESET_CTXS);
         let mems = &*core::ptr::addr_of!(MODESET_MEMS);
@@ -11404,7 +11428,7 @@ fn lookup_modeset_ctxdma(
             return Some(Err(ST_INVALID_ARGUMENT));
         };
         let lim = if c.limit != 0 { c.limit } else { max_lim };
-        Some(Ok((m.is_vidmem, phys, lim, m.pte_kind, c.flags)))
+        Some(Ok((m.is_vidmem, phys, lim, m.pte_kind, c.flags, c.h_device)))
     }
 }
 
@@ -11772,7 +11796,7 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
     }
     if g.disp_instmem_pa != 0 {
         if let Some(res) = lookup_modeset_ctxdma(gpu_id, h_client, h_ctxdma) {
-            let (is_vidmem, phys_addr, limit, pte_kind, ctxdma_flags) = match res {
+            let (is_vidmem, phys_addr, limit, pte_kind, ctxdma_flags, h_device) = match res {
                 Ok(v) => v,
                 Err(st) => return st,
             };
@@ -11797,7 +11821,11 @@ pub(crate) fn modeset_gsp_bind_ctxdma(
                             2 => false,
                             _ => is_vidmem && pte_kind != 0,
                         };
-                        let device = owning_device_for_disp_bind(h_client, h_channel, h_ctxdma);
+                        let mut device =
+                            owning_device_for_disp_bind(None, h_client, h_channel, h_ctxdma, 0);
+                        if device == 0 {
+                            device = h_device;
+                        }
                         return disp_instmem_bind_raw(
                             g,
                             h_client,
@@ -19838,5 +19866,141 @@ mod tests {
         assert!(is_client_teardown_only(&node, q_client));
         assert!(node.server.is_client_teardown_only(q_client));
         assert_eq!(node.server.client_owner(q_client), Some(owner));
+    }
+
+    #[test]
+    fn owning_device_for_disp_bind_resolves_native_ctxdma_and_isolates_sibling_devices() {
+        use nv_rs_core::rmapi::{
+            channel::NoEngine, client::UserWrites, node::Call, server::Caller,
+        };
+
+        let _guard = lock_mirror_test();
+        struct MirrorCleanup;
+        impl Drop for MirrorCleanup {
+            fn drop(&mut self) {
+                clear_all_mirrors_for_test();
+            }
+        }
+        let _mirror_cleanup = MirrorCleanup;
+        clear_all_mirrors_for_test();
+
+        let gpu_id = 0x55a1_u32;
+        let mut node = Box::new(Node::new());
+        node.gpus.add(test_gsp_gpu(0, 2, gpu_id)).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let mut os = TrackOs {
+            freed: Vec::new(),
+            next_tok: 200,
+        };
+        let mut eng = NoEngine;
+        let caller = Caller {
+            owner: 0x77,
+            pid: 42,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut writes = UserWrites::default();
+        let mut top = [0u8; 0x30];
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut eng,
+                &Call {
+                    caller,
+                    escape: 0x2b,
+                    control_node: true,
+                },
+                &mut top,
+                &mut [],
+                &mut [],
+                &mut writes,
+            ),
+            0
+        );
+        assert_eq!(rd(&top, 40), 0);
+        let client = rd(&top, 8);
+
+        let dev_a = 0x1080_u32;
+        let dev_b = 0x2080_u32;
+        for h_dev in [dev_a, dev_b] {
+            let mut dev_top = [0u8; 0x30];
+            wr(&mut dev_top, 0, client);
+            wr(&mut dev_top, 4, client);
+            wr(&mut dev_top, 8, h_dev);
+            wr(&mut dev_top, 12, 0x0080);
+            wr(&mut dev_top, 16, 0x1000);
+            let mut dev_p = [0u8; 56];
+            wr(&mut dev_p, 4, client);
+            dev_p[48] = 2;
+            wr(&mut dev_top, 24, dev_p.len() as u32);
+            assert_eq!(
+                node.execute_full(
+                    &mut os,
+                    &mut eng,
+                    &Call {
+                        caller,
+                        escape: 0x2b,
+                        control_node: true,
+                    },
+                    &mut dev_top,
+                    &mut dev_p,
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            assert_eq!(rd(&dev_top, 40), 0);
+        }
+
+        // Native (unmirrored) ContextDma parented directly under dev_a, and another
+        // parented under client whose backing memory handle lives under dev_a.
+        let ctx_under_dev_a = 0x0002_a001_u32;
+        let mem_under_dev_a = 0x003e_a001_u32;
+        let ctx_under_client = 0x0002_a002_u32;
+        let ctx_orphan = 0x0002_a003_u32;
+        assert_eq!(
+            node.classes
+                .insert_gsp_placeholder(client, ctx_under_dev_a, dev_a, 0x0002),
+            nv_rs_core::rmapi::status::OK
+        );
+        assert_eq!(
+            node.classes
+                .insert_gsp_placeholder(client, mem_under_dev_a, dev_a, 0x003e),
+            nv_rs_core::rmapi::status::OK
+        );
+        assert_eq!(
+            node.classes
+                .insert_gsp_placeholder(client, ctx_under_client, client, 0x0002),
+            nv_rs_core::rmapi::status::OK
+        );
+        assert_eq!(
+            node.classes
+                .insert_gsp_placeholder(client, ctx_orphan, client, 0x0002),
+            nv_rs_core::rmapi::status::OK
+        );
+
+        assert_eq!(
+            owning_device_for_disp_bind(Some(&node), client, 0, ctx_under_dev_a, 0),
+            dev_a,
+            "native ContextDma under dev_a must resolve dev_a from node.classes"
+        );
+        assert_eq!(
+            owning_device_for_disp_bind(
+                Some(&node),
+                client,
+                0,
+                ctx_under_client,
+                mem_under_dev_a
+            ),
+            dev_a,
+            "client-parented native ContextDma must resolve dev_a via its backing memory"
+        );
+        assert_eq!(
+            owning_device_for_disp_bind(Some(&node), client, 0, ctx_orphan, 0),
+            0,
+            "unresolvable ContextDma retains device == 0"
+        );
     }
 }
