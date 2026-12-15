@@ -538,7 +538,7 @@ const MAX_MIRRORS: usize = 16384;
 /// Per-owner quota for non-kernel files so one unprivileged client cannot exhaust the
 /// entire global mirror table and starve other clients on GSP-RM.
 const MAX_MIRRORS_PER_OWNER: usize = MAX_MIRRORS / 2;
-const MAX_ROOTS: usize = 512;
+const MAX_ROOTS: usize = MAX_MIRRORS;
 // hash chains store `slot_index + 1` in a u16
 const _: () = assert!(MAX_MIRRORS < u16::MAX as usize);
 
@@ -2833,6 +2833,9 @@ pub(crate) fn pre(
     let copied_back = match fw::route_control_copyback(r, params.len()) {
         Some(Ok(copied)) => copied,
         Some(Err(st)) => {
+            if matches!(r, Err(_)) || matches!(r, Ok((st, _)) if st == ST_TIMEOUT) {
+                invalidate_cache_for_control(&mut g.rm_ctrl_cache, m.class, cmd);
+            }
             reconcile_cuda_limit(cuda_limit_rollback, r);
             wr(top, 28, st);
             return Some(0);
@@ -7162,6 +7165,7 @@ fn kcb_track_add_locked(gpu: u32, client: u32, handle: u32) {
     unsafe { (*core::ptr::addr_of_mut!(KCB_TRACK)).add(gpu, client, handle) };
 }
 
+#[cfg(test)]
 #[inline]
 fn kcb_track_add(gpu: u32, client: u32, handle: u32) {
     let _guard = FastSemSurfLockGuard::acquire();
@@ -7218,18 +7222,34 @@ fn disp_bind_may_have_client(client: u32) -> bool {
     unsafe { (*core::ptr::addr_of!(DISP_BIND_CLIENTS)).may_have_client(client) }
 }
 
+/// Queues `cb` into `g.ev.kcb_ring` and records it in `KCB_TRACK` under the
+/// caller's `FastSemSurfLockGuard`. Holding the guard across both operations
+/// prevents `rm_free_object`'s `kcb_may_exist` check from observing a callback
+/// already in `g.ev.kcb_ring` before its tracker record is published, and avoids
+/// re-acquiring the spinlock from `flush_deferred_kcbs`.
+#[inline]
+fn queue_kernel_cb_tracked_locked(
+    _guard: &FastSemSurfLockGuard,
+    g: &crate::ga10x::Ga10xGpu,
+    gpu: u32,
+    cb: crate::ga10x_events::PendingKernelCb,
+) -> bool {
+    if g.ev.queue_kernel_cb(cb) {
+        kcb_track_add_locked(gpu, cb.client, cb.h_event);
+        true
+    } else {
+        false
+    }
+}
+
 #[inline]
 fn queue_kernel_cb_tracked(
     g: &crate::ga10x::Ga10xGpu,
     gpu: u32,
     cb: crate::ga10x_events::PendingKernelCb,
 ) -> bool {
-    if g.ev.queue_kernel_cb(cb) {
-        kcb_track_add(gpu, cb.client, cb.h_event);
-        true
-    } else {
-        false
-    }
+    let guard = FastSemSurfLockGuard::acquire();
+    queue_kernel_cb_tracked_locked(&guard, g, gpu, cb)
 }
 
 /// True if any deferred kernel callbacks are waiting for `gpu`.
@@ -7288,11 +7308,11 @@ fn purge_deferred_kcbs_gpu(gpu: u32) {
 /// Attempts to flush deferred kernel callbacks for `gpu` into `g.ev.kcb_ring`.
 /// Returns `true` if all deferred callbacks for `gpu` were queued, or `false` if the ring filled.
 fn flush_deferred_kcbs(g: &crate::ga10x::Ga10xGpu, gpu: u32) -> bool {
-    let _guard = FastSemSurfLockGuard::acquire();
+    let guard = FastSemSurfLockGuard::acquire();
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
     for slot in buf.iter_mut() {
         if slot.used && slot.gpu == gpu {
-            if queue_kernel_cb_tracked(g, gpu, slot.cb) {
+            if queue_kernel_cb_tracked_locked(&guard, g, gpu, slot.cb) {
                 slot.used = false;
             } else {
                 return false;
@@ -16222,6 +16242,46 @@ mod tests {
                 purge_deferred_kcbs_gpu(gpu_b);
                 kcb_track_remove_all_gpu(gpu_b);
                 kcb_track_remove_all_gpu(gpu_a);
+            });
+        });
+    }
+
+    #[test]
+    fn flush_deferred_kcbs_reuses_held_guard_and_roots_match_mirrors() {
+        extern "C" fn noop_kcb(_arg: *mut core::ffi::c_void) {}
+
+        assert_eq!(MAX_ROOTS, MAX_MIRRORS);
+
+        let gpu = 0x7777_00e5u32;
+        let client = 0xc1e3_0009u32;
+        let h_ev = 0xe700_0099u32;
+
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).expect("test gpu");
+                let cb = crate::ga10x_events::PendingKernelCb {
+                    client,
+                    class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+                    h_event: h_ev,
+                    data: 0,
+                    status: 0,
+                    callback_fn: noop_kcb as *const () as usize as u64,
+                    callback_arg: h_ev as u64,
+                    ev_data: [0; 2],
+                    ev_data_words: 0,
+                };
+                assert_eq!(
+                    defer_kcb_inner(gpu, Some(&g.ev), cb, false, false),
+                    KcbQueueOutcome::Queued
+                );
+                assert!(has_deferred_kcbs(gpu));
+                // Must flush cleanly without re-acquiring FastSemSurfLockGuard.
+                assert!(flush_deferred_kcbs(g, gpu));
+                assert!(!has_deferred_kcbs(gpu));
+                assert!(kcb_may_exist_gpu(gpu, client, h_ev));
+
+                g.ev.cancel_kernel_cb(client, h_ev);
+                kcb_track_remove_all_gpu(gpu);
             });
         });
     }
