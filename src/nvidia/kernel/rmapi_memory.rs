@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::alloc_registry::{
     pinned_area_bytes, sysmem_make_uncached, sysmem_may_release, AllocLedger, AllocRecord,
-    DmaMapLedger, DmaMapRecord, FileMappingLedger, FileMappingRecord, GpuSlotLedger,
+    DmaMapLedger, DmaMapRecord, FileMappingLedger, FileMappingRecord, FreshTrimPlan, GpuSlotLedger,
     PinnedRangeCache, PinnedSources, SysmemPageAttrs, SysmemPagePool, SysmemUncached,
     UvmCpuDmaLedger, UvmCpuDmaRecord, UvmCpuDmaSlot,
 };
@@ -994,11 +994,20 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_pool_popped(pages: u64) {
     ledger.pool_popped(pages);
 }
 
-/// Returns an admission whose pages were never registered.
+/// Returns an admission whose pages were never registered. Per-pool claim credit is retired
+/// explicitly by C via `nv_rs_alloc_reg_pool_popped`, so `unreserve` leaves `pool_claim` intact
+/// to avoid double-debiting another pool's in-flight claim.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_alloc_reg_unreserve(count: u64, user_pinned: bool) {
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
-    ledger.unreserve(count, user_pinned);
+    ledger.unreserve_with_claim(count, user_pinned, 0);
+}
+
+/// Pool pages currently claimed by in-flight driver reservations in the aggregate ledger.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_pool_claim() -> u64 {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    ledger.pool_claim()
 }
 
 /// Pages admitted and reserved whose record does not exist yet (0 while the driver is idle).
@@ -1031,9 +1040,11 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_pool_trim_target(
     true
 }
 
-/// The pool size to trim to before retrying a failed fresh charge of `pages` (which cannot reuse
-/// pooled pages), or `false` when even an empty pool cannot admit `pages` or the pool already fits
-/// (`AllocLedger::pool_trim_target_fresh`). Called with `nv_rs_rmapi_alloc_lock` held.
+/// Plans pool trimming before retrying a failed fresh charge of `pages` (which cannot reuse
+/// pooled pages), returning `true` when the charge can fit (setting `*out_target = pool_pages`
+/// when it already fits after concurrent reclaim, or `*out_target < pool_pages` when trimming to
+/// that size is needed) and `false` only when even an empty pool cannot admit `pages`.
+/// Called with `nv_rs_rmapi_alloc_lock` held.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_alloc_reg_pool_trim_target_fresh(
     pages: u64,
@@ -1044,10 +1055,10 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_pool_trim_target_fresh(
     out_target: *mut u64,
 ) -> bool {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
-    let Some(target) =
-        ledger.pool_trim_target_fresh(pages, user_pinned, pool_pages, total_max, mem_max)
-    else {
-        return false;
+    let target = match ledger.fresh_trim_plan(pages, user_pinned, pool_pages, total_max, mem_max) {
+        FreshTrimPlan::CannotFit => return false,
+        FreshTrimPlan::AlreadyFits => pool_pages,
+        FreshTrimPlan::TrimTo(t) => t,
     };
     if !out_target.is_null() {
         unsafe { *out_target = target };
@@ -1180,13 +1191,14 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_insert(
     }
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
-    if let Some(tok) = ledger.insert(
+    if let Some(tok) = ledger.insert_with_claim(
         slots.as_mut_slice(),
         alloc_ptr as usize,
         count,
         charge,
         map_charge,
         user_pinned,
+        0,
     ) {
         unsafe { *out_token = tok };
         return true;
@@ -1194,13 +1206,14 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_insert(
     if slots.push(None).is_none() {
         return false;
     }
-    if let Some(tok) = ledger.insert(
+    if let Some(tok) = ledger.insert_with_claim(
         slots.as_mut_slice(),
         alloc_ptr as usize,
         count,
         charge,
         map_charge,
         user_pinned,
+        0,
     ) {
         unsafe { *out_token = tok };
         return true;
@@ -2232,6 +2245,35 @@ mod tests {
                 &mut target
             ));
             assert_eq!(target, 22);
+            // Concurrent shrinker already reclaimed the pool -> AlreadyFits returns true with target == pool_pages.
+            assert!(nv_rs_alloc_reg_pool_trim_target_fresh(
+                150,
+                true,
+                0,
+                240,
+                98,
+                &mut target
+            ));
+            assert_eq!(target, 0);
+            // Exceeding total_max even with an empty pool -> CannotFit returns false.
+            assert!(!nv_rs_alloc_reg_pool_trim_target_fresh(
+                200,
+                true,
+                0,
+                240,
+                98,
+                &mut target
+            ));
+
+            // Per-pool claim isolation through FFI: unreserve does not wipe sibling pool_claim.
+            assert!(nv_rs_alloc_reg_reserve(16, false, true, 32, 1000, 200));
+            assert_eq!(nv_rs_alloc_reg_pool_claim(), 16);
+            assert!(nv_rs_alloc_reg_reserve(8, false, false, 32, 1000, 200));
+            nv_rs_alloc_reg_unreserve(8, false);
+            assert_eq!(nv_rs_alloc_reg_pool_claim(), 16);
+            nv_rs_alloc_reg_pool_popped(16);
+            nv_rs_alloc_reg_unreserve(16, false);
+            assert_eq!(nv_rs_alloc_reg_pool_claim(), 0);
 
             // Clean up all charges and records.
             nv_rs_alloc_reg_uncharge_extra(2, false);
