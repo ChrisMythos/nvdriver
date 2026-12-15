@@ -2760,10 +2760,13 @@ struct nv_rs_kms_device {{
     int hotplug_irq_slot;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
+    int retained_mem_lock;
+    struct list_head retained_mem_list;
     struct list_head retained_prime_pins;
     int fb_slot_ida;
     int scanout_bind_lock;
 }};
+static inline void kms_release_retained_mem_list(struct list_head *list) {{ (void)list; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
     (void)dev; (void)hs; (void)pre_modeset;
 }}
@@ -2914,6 +2917,7 @@ static struct nv_rs_kms_device *make_dev(u32 *bar0, u32 *pb) {{
     INIT_LIST_HEAD(&d->link);
     INIT_LIST_HEAD(&d->closing_link);
     INIT_LIST_HEAD(&d->mem_list);
+    INIT_LIST_HEAD(&d->retained_mem_list);
     INIT_LIST_HEAD(&d->retained_prime_pins);
     d->session_retention = calloc(1, sizeof(*d->session_retention));
     assert(d->session_retention != NULL);
@@ -3546,10 +3550,13 @@ struct nv_rs_kms_device {{
     int hotplug_irq_slot;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
+    spinlock_t retained_mem_lock;
+    struct list_head retained_mem_list;
     struct list_head retained_prime_pins;
     int fb_slot_ida;
     mutex_t scanout_bind_lock;
 }};
+static inline void kms_release_retained_mem_list(struct list_head *list) {{ (void)list; }}
 
 static mutex_t nv_rs_kms_open_lock = PTHREAD_MUTEX_INITIALIZER;
 static mutex_t nv_rs_kms_lock = PTHREAD_MUTEX_INITIALIZER;

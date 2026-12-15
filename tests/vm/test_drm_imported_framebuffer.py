@@ -341,13 +341,19 @@ struct drm_framebuffer {
 };
 struct scatterlist { u64 dma_addr; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
-struct nv_rs_kms_memory { u64 handle_id; };
+struct nv_rs_kms_memory { u64 handle_id; u8 is_vidmem; };
+struct pci_dev { int dev; };
+#define DMA_TO_DEVICE 1
+static inline void dma_sync_sgtable_for_device(int *dev, struct sg_table *sgt, int dir) {
+    (void)dev; (void)sgt; (void)dir;
+}
 struct nv_rs_kms_prime_pin { int dummy; };
 struct nv_rs_gem_object {
     struct drm_gem_object base;
     int kind;
     struct nv_rs_kms_memory *kms_mem;
     struct sg_table *import_sgt;
+    struct sg_table *fbdev_sgt;
     struct nv_rs_kms_prime_pin *prime_pin;
 };
 #define sg_dma_address(sg) ((sg)->dma_addr)
@@ -543,6 +549,7 @@ static struct {
 
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
+    struct pci_dev *pdev;
     u32 num_heads;
     u32 num_connectors;
     bool mode_config_inited;
@@ -670,19 +677,20 @@ int main(void) {
     assert(fb1.retire[0][0].retained && fb2.retire[0][0].retained);
     assert(fb1.base.refs == 1 && fb2.base.refs == 2 && fb3.base.refs == 1);
 
-    /* 4. Off->on recovery commit (rc == 0, primary_submitted == 1) defers releasing fb1 & fb2
-     * until a real hardware vblank after submission (synthetic timer ticks MUST NOT retire)! */
+    /* 4. Off->on recovery commit (rc == 0, primary_submitted == 1) in production commit-tail
+     * order (atomic_enable before atomic_flush) arms retirement directly on flush and defers
+     * releasing fb1 & fb2 until a real hardware vblank after submission (synthetic timer ticks
+     * MUST NOT retire)! */
     old_crtc_st.active = false;
     new_ps.fb = &fb2.base;
     mock_commit_rc = 0;
     mock_vblank_enabled = false;
+    nv_rs_crtc_atomic_enable(&nv_dev.crtcs[0].base, &st);
     nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
     assert(list_empty(&nv_dev.crtcs[0].pending_quiesce_fbs[0]));
     assert(!list_empty(&nv_dev.crtcs[0].retiring_fbs));
     assert(fb1.base.refs == 1 && fb2.base.refs == 2);
-    /* atomic_enable turns vblank on and arms retirement for mock_hw_vblank_seq + 2. */
-    nv_rs_crtc_atomic_enable(&nv_dev.crtcs[0].base, &st);
-    assert(vblank_refs == 3); /* fb1 + fb2 + cur_fb */
+    assert(vblank_refs == 3); /* fb1 + fb2 + cur_fb armed immediately on flush */
     /* Synthetic timer vblank ticks MUST NOT retire! */
     nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], false, mock_hw_vblank_seq + 2ULL);
     assert(!nv_dev.crtcs[0].retire_work.pending && fb1.base.refs == 1 && fb2.base.refs == 2 && cur_fb.base.refs == 1);
@@ -702,6 +710,33 @@ int main(void) {
     nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
     assert(list_empty(&nv_dev.crtcs[0].retiring_fbs));
     assert(fb1.base.refs == 0 && fb2.base.refs == 1 && cur_fb.base.refs == 0 && vblank_refs == 0 && dev.refs == 1);
+
+    /* 4b. Flush-then-enable rearming: an entry queued while vblank is still disabled is armed
+     * when nv_rs_crtc_atomic_enable() subsequently turns vblank on. */
+    fb1.base.refs = 1;
+    fb2.base.refs = 1;
+    old_crtc_st.active = true;
+    old_ps.fb = &fb1.base;
+    new_ps.fb = &fb2.base;
+    old_cs.fb = NULL;
+    mock_commit_rc = -EIO;
+    nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+    assert(fb1.retire[0][0].retained && fb1.base.refs == 2);
+    old_crtc_st.active = false;
+    mock_commit_rc = 0;
+    mock_vblank_enabled = false;
+    nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+    assert(list_empty(&nv_dev.crtcs[0].pending_quiesce_fbs[0]));
+    assert(!list_empty(&nv_dev.crtcs[0].retiring_fbs) && vblank_refs == 0);
+    nv_rs_crtc_atomic_enable(&nv_dev.crtcs[0].base, &st);
+    assert(vblank_refs == 1);
+    mock_hw_vblank_seq += 2ULL;
+    nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+    assert(nv_dev.crtcs[0].retire_work.pending);
+    nv_dev.crtcs[0].retire_work.pending = false;
+    nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
+    assert(list_empty(&nv_dev.crtcs[0].retiring_fbs));
+    assert(fb1.base.refs == 1 && vblank_refs == 0 && dev.refs == 1);
 
     /* 5a. Same-mode active recovery flip: A(fb1)->B(fb2) fails, then advance plane state to
      * B(fb2)->C(fb3) while CRTC stays active. fb1 stays referenced on synthetic vblank, at
