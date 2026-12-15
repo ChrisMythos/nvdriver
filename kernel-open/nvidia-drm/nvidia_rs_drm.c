@@ -417,7 +417,7 @@ struct nv_rs_drm_device {
 	struct drm_file *active_master_file;
 	struct file *active_master_filp;
 	atomic_t master_pid;
-	u64 master_start_time;
+	atomic64_t master_start_time;
 	u64 modifiers[8];
 	struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
 	struct drm_plane primary_planes[NV_RS_KMS_MAX_HEADS];
@@ -3138,9 +3138,8 @@ static u64 nv_rs_drm_current_start_time(void)
 static void nv_rs_drm_clear_master_locked(struct nv_rs_drm_device *nv_dev)
 {
 	u32 prev_pid = (u32)atomic_xchg(&nv_dev->master_pid, 0);
-	u64 prev_start = nv_dev->master_start_time;
+	u64 prev_start = (u64)atomic64_xchg(&nv_dev->master_start_time, 0);
 
-	nv_dev->master_start_time = 0;
 	if ((prev_pid != 0 || prev_start != 0) && nv_kms.set_drm_master)
 		nv_kms.set_drm_master(nv_dev->gpu_id, 0, 0);
 }
@@ -3179,10 +3178,11 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 	 * SCM_RIGHTS fd-passing preserves the exact struct file *). */
 	if (nv_dev && current->mm != NULL && current->files != NULL) {
 		u32 pid = (u32)task_tgid_nr(current);
+		u64 start_time = nv_rs_drm_current_start_time();
 
 		if (unlikely(pid != 0 &&
-			     (u32)atomic_read(&nv_dev->master_pid) != pid)) {
-			u64 start_time = nv_rs_drm_current_start_time();
+			     ((u32)atomic_read(&nv_dev->master_pid) != pid ||
+			      (u64)atomic64_read(&nv_dev->master_start_time) != start_time))) {
 			struct file *master_filp;
 
 			mutex_lock(&nv_dev->master_lock);
@@ -3203,8 +3203,8 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 				       nv_rs_drm_match_master_filp,
 				       master_filp) != 0 &&
 			    ((u32)atomic_read(&nv_dev->master_pid) != pid ||
-			     nv_dev->master_start_time != start_time)) {
-				nv_dev->master_start_time = start_time;
+			     (u64)atomic64_read(&nv_dev->master_start_time) != start_time)) {
+				atomic64_set(&nv_dev->master_start_time, (s64)start_time);
 				atomic_set(&nv_dev->master_pid, (int)pid);
 				if (nv_kms.set_drm_master)
 					nv_kms.set_drm_master(nv_dev->gpu_id,
@@ -4071,6 +4071,7 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	INIT_LIST_HEAD(&nv_dev->link);
 	mutex_init(&nv_dev->master_lock);
 	atomic_set(&nv_dev->master_pid, 0);
+	atomic64_set(&nv_dev->master_start_time, 0);
 
 	nv_dev->gpu_id = gpu_id;
 	ret = nv_kms.open_device(gpu_id, &nv_dev->kms_dev);
