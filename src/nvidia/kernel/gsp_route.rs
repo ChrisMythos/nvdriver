@@ -1236,9 +1236,10 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         // Only the owner that the mirror records may continue it.
         return root.owner == owner;
     }
-    // Check both per-owner quota and global mirror capacity before allocating the
-    // firmware root so a rejected mirror can never orphan an untracked root on GSP-RM.
-    if !has_mirror_capacity_for_owner(owner) {
+    // Check per-owner quota, global mirror capacity, and root-slot capacity before
+    // allocating the firmware root so a rejected mirror can never orphan an untracked
+    // root on GSP-RM.
+    if !has_mirror_capacity_for_owner(owner) || !roots_table().iter().any(|r| !r.used) {
         return false;
     }
     // NV0000_ALLOC_PARAMETERS: hClient, processID, processName[100], pOsPidInfo (8-aligned): 120 bytes
@@ -3902,6 +3903,12 @@ fn post_dup_object(
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(status(r));
     }
+    if src_m.class == 0x9096 {
+        // Duped `0x9096` handles share the underlying RM ZBC refcount (even if duped before
+        // mutation, or if `record()` fails and rollback free is unconfirmed); conservatively
+        // latch GPU-wide `zbc_mutated` as soon as the firmware dup succeeds.
+        g.zbc_mutated = true;
+    }
     let m = Mirror {
         used: true,
         zbc_mutated: src_m.zbc_mutated,
@@ -3920,12 +3927,6 @@ fn post_dup_object(
     if let Err(st) = record(g, m) {
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(st);
-    }
-    if src_m.class == 0x9096 {
-        // Duped `0x9096` handles share the underlying RM ZBC refcount (even if duped before
-        // mutation); conservatively latch GPU-wide `zbc_mutated` so freeing either handle
-        // invalidates `0x9096_0107`.
-        g.zbc_mutated = true;
     }
     if src_m.class == 0x90f1
         && objs::vas_dup(g, src_client, src_handle, dst_client, dst_parent, dst_handle).is_err()
