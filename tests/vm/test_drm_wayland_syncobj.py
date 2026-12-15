@@ -1970,6 +1970,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         funcs = "\n".join(
             [
+                extract_function(source, "static bool kms_rm_free_confirmed("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
@@ -2100,6 +2101,7 @@ struct nv_rs_kms_mem_entry {
     u64 export_token;
     u32 fb_slot;
     u8 scanout_vram_valid;
+    bool fb_slot_pinned;
     bool exported;
 };
 struct nv_rs_kms_device {
@@ -2171,10 +2173,14 @@ static u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client, u32 h_channel
     if (fail_bind_at > 0 && bind_calls == fail_bind_at) return 1;
     return 0;
 }
-static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old) {
+static u32 rm_free_status_rc = 0U;
+static u32 kms_rm_free_status(u32 h_root, u32 h_parent, u32 h_old) {
     (void)h_root; (void)h_parent;
-    if ((h_old & 0xffff0000U) == NV_KMS_H_FB_CTX_BASE) live_ctx_handles--;
-    else if ((h_old & 0xffff0000U) == NV_KMS_H_FB_MEM_BASE) live_mem_handles--;
+    if (rm_free_status_rc == 0U || rm_free_status_rc == 0x57U) {
+        if ((h_old & 0xffff0000U) == NV_KMS_H_FB_CTX_BASE) live_ctx_handles--;
+        else if ((h_old & 0xffff0000U) == NV_KMS_H_FB_MEM_BASE) live_mem_handles--;
+    }
+    return rm_free_status_rc;
 }
 static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) { (void)gpu_id; (void)token; }
 """ + "\n" + funcs + r"""
@@ -2316,6 +2322,33 @@ int run_tests(void) {
     }
     if (live_mem_handles != 0 || live_ctx_handles != 0 || live_ida_slots != 0)
         return 26;
+
+    /* (d) Failed RM free (0xffff) MUST keep the IDA slot reserved so the next import
+     * never reuses a potentially live RM handle, while 0x57 (NOT_FOUND) releases it. */
+    {
+        struct nv_rs_kms_memory *m1 = kms_import_memory_fd(&dev, 801, 65536ULL, 1);
+        struct nv_rs_kms_memory *m2, *m3;
+        u32 slot1, slot2, slot3;
+        if (!m1) return 29;
+        slot1 = container_of(m1, struct nv_rs_kms_mem_entry, mem)->fb_slot;
+        rm_free_status_rc = 0xffffU;
+        kms_free_memory(&dev, m1);
+        rm_free_status_rc = 0U;
+        if (live_ida_slots != 1) return 30;
+        m2 = kms_import_memory_fd(&dev, 802, 65536ULL, 1);
+        if (!m2) return 31;
+        slot2 = container_of(m2, struct nv_rs_kms_mem_entry, mem)->fb_slot;
+        if (slot2 == slot1 || live_ida_slots != 2) return 32;
+        rm_free_status_rc = 0x57U;
+        kms_free_memory(&dev, m2);
+        rm_free_status_rc = 0U;
+        if (live_ida_slots != 1) return 33;
+        m3 = kms_import_memory_fd(&dev, 803, 65536ULL, 1);
+        if (!m3) return 34;
+        slot3 = container_of(m3, struct nv_rs_kms_mem_entry, mem)->fb_slot;
+        if (slot3 != slot2) return 35;
+        kms_free_memory(&dev, m3);
+    }
 
     ida_destroy(&dev.fb_slot_ida);
     mutex_destroy(&dev.scanout_bind_lock);

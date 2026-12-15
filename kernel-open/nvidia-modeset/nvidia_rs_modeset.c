@@ -733,6 +733,7 @@ struct nv_rs_kms_mem_entry {
 	u64 export_token;
 	u32 fb_slot;
 	u8 scanout_vram_valid;
+	bool fb_slot_pinned;
 	bool exported;
 };
 
@@ -1025,6 +1026,14 @@ static void kms_dma_release(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id,
 		nv_rs_modeset_dma_free(buf);
 	else
 		nv_rs_modeset_dma_park(buf, gpu_id, client_h);
+}
+
+static bool kms_rm_free_confirmed(u32 h_root, u32 h_parent, u32 h_old)
+{
+	u32 st = kms_rm_free_status(h_root, h_parent, h_old);
+
+	/* 0 = NV_OK, 0x57 = NV_ERR_OBJECT_NOT_FOUND (object already absent). */
+	return st == 0U || st == 0x57U;
 }
 
 static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
@@ -2294,23 +2303,30 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 			entry->mem.bar1_cookie = 0;
 			entry->mem.bar1_phys = 0;
 		}
-		if (dev && entry->mem.rm_ctxdma_handle && dev->h_client) {
-			kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
-				    entry->mem.rm_ctxdma_handle);
-			entry->mem.rm_ctxdma_handle = 0;
-		}
-		if (dev && entry->mem.rm_mem_handle && dev->h_client) {
-			kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
-				    entry->mem.rm_mem_handle);
-			entry->mem.rm_mem_handle = 0;
-		}
-		if (dev && entry->mem.vram_token) {
-			nv_rs_modeset_vram_free(dev->gpu_id, entry->mem.vram_token);
-			entry->mem.vram_token = 0;
-		}
-		if (dev && entry->fb_slot != 0) {
-			ida_free(&dev->fb_slot_ida, entry->fb_slot);
-			entry->fb_slot = 0;
+		{
+			bool slot_free_ok = !entry->fb_slot_pinned;
+
+			if (dev && entry->mem.rm_ctxdma_handle && dev->h_client) {
+				if (!kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE,
+							   entry->mem.rm_ctxdma_handle))
+					slot_free_ok = false;
+				entry->mem.rm_ctxdma_handle = 0;
+			}
+			if (dev && entry->mem.rm_mem_handle && dev->h_client) {
+				if (!kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE,
+							   entry->mem.rm_mem_handle))
+					slot_free_ok = false;
+				entry->mem.rm_mem_handle = 0;
+			}
+			if (dev && entry->mem.vram_token) {
+				nv_rs_modeset_vram_free(dev->gpu_id, entry->mem.vram_token);
+				entry->mem.vram_token = 0;
+			}
+			if (dev && entry->fb_slot != 0) {
+				if (slot_free_ok)
+					ida_free(&dev->fb_slot_ida, entry->fb_slot);
+				entry->fb_slot = 0;
+			}
 		}
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
@@ -2335,19 +2351,26 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 		nv_rs_rmapi_os_release_kms_pages(entry->mem.sysmem_pin_token);
 		entry->mem.sysmem_pin_token = 0;
 	}
-	if (dev && entry->mem.rm_ctxdma_handle && dev->h_client) {
-		kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
-			    entry->mem.rm_ctxdma_handle);
-		entry->mem.rm_ctxdma_handle = 0;
-	}
-	if (dev && entry->mem.rm_mem_handle && dev->h_client) {
-		kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
-			    entry->mem.rm_mem_handle);
-		entry->mem.rm_mem_handle = 0;
-	}
-	if (dev && entry->fb_slot != 0) {
-		ida_free(&dev->fb_slot_ida, entry->fb_slot);
-		entry->fb_slot = 0;
+	{
+		bool slot_free_ok = !entry->fb_slot_pinned;
+
+		if (dev && entry->mem.rm_ctxdma_handle && dev->h_client) {
+			if (!kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE,
+						   entry->mem.rm_ctxdma_handle))
+				slot_free_ok = false;
+			entry->mem.rm_ctxdma_handle = 0;
+		}
+		if (dev && entry->mem.rm_mem_handle && dev->h_client) {
+			if (!kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE,
+						   entry->mem.rm_mem_handle))
+				slot_free_ok = false;
+			entry->mem.rm_mem_handle = 0;
+		}
+		if (dev && entry->fb_slot != 0) {
+			if (slot_free_ok)
+				ida_free(&dev->fb_slot_ida, entry->fb_slot);
+			entry->fb_slot = 0;
+		}
 	}
 	kms_destroy_mem_entry_sync(entry);
 	kfree(entry);
@@ -3144,8 +3167,8 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				if (!bar1_ok) {
 					/* Non-ReBAR GPU (e.g. 256 MiB BAR1): allocation landed above BAR1
 					 * or dynamic BAR1 window is full; free and fall through. */
-					kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
-					ida_free(&dev->fb_slot_ida, slot);
+					if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
+						ida_free(&dev->fb_slot_ida, slot);
 				} else {
 					entry->fb_slot = slot;
 					entry->scanout_vram_valid = 1;
@@ -3165,6 +3188,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 
 					{
 						bool ctx_ok = false;
+						bool ctx_freed = true;
 
 						if (dev->caps.window_channel_class < 0xc97eU &&
 						    nv_rs_modeset_gsp_register_mem(
@@ -3198,14 +3222,19 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 								entry->mem.rm_ctxdma_handle = h_ctx;
 								ctx_ok = true;
 							} else {
-								kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
+								ctx_freed = kms_rm_free_confirmed(
+									dev->h_client, NV_KMS_H_DEVICE, h_ctx);
 							}
 						}
 						if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
+							bool mem_freed;
+
 							if (bar1_cookie)
 								nv_rs_modeset_bar1_unmap(dev->gpu_id, bar1_cookie);
-							kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
-							ida_free(&dev->fb_slot_ida, slot);
+							mem_freed = kms_rm_free_confirmed(
+								dev->h_client, NV_KMS_H_DEVICE, h_mem);
+							if (ctx_freed && mem_freed)
+								ida_free(&dev->fb_slot_ida, slot);
 							entry->fb_slot = 0;
 							kms_destroy_mem_entry_sync(entry);
 							kfree(entry);
@@ -3258,6 +3287,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 				int slot_id = ida_alloc_range(&dev->fb_slot_ida, 1, 0xffff, GFP_KERNEL);
 				u32 slot, h_mem, h_ctx;
 				bool ctx_ok = false;
+				bool ctx_freed = true;
 
 				if (slot_id < 0) {
 					nv_rs_modeset_vram_free(dev->gpu_id, va.token);
@@ -3303,15 +3333,20 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 							entry->mem.rm_ctxdma_handle = h_ctx;
 							ctx_ok = true;
 						} else {
-							kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
+							ctx_freed = kms_rm_free_confirmed(
+								dev->h_client, NV_KMS_H_DEVICE, h_ctx);
 						}
 					}
 				}
 				if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU) {
+					bool mem_freed = true;
+
 					if (entry->mem.rm_mem_handle)
-						kms_rm_free(dev->h_client, NV_KMS_H_DEVICE,
-							    entry->mem.rm_mem_handle);
-					ida_free(&dev->fb_slot_ida, slot);
+						mem_freed = kms_rm_free_confirmed(
+							dev->h_client, NV_KMS_H_DEVICE,
+							entry->mem.rm_mem_handle);
+					if (ctx_freed && mem_freed)
+						ida_free(&dev->fb_slot_ida, slot);
 					entry->fb_slot = 0;
 					nv_rs_modeset_vram_free(dev->gpu_id, va.token);
 					kms_destroy_mem_entry_sync(entry);
@@ -3428,8 +3463,8 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 
 	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
 	if (!entry) {
-		kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
-		ida_free(&dev->fb_slot_ida, slot);
+		if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
+			ida_free(&dev->fb_slot_ida, slot);
 		return NULL;
 	}
 	kms_init_mem_entry_sync(entry);
@@ -3457,8 +3492,8 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 			if (va.size == 0 || aligned_size > va.size) {
 				kms_destroy_mem_entry_sync(entry);
 				kfree(entry);
-				kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
-				ida_free(&dev->fb_slot_ida, slot);
+				if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
+					ida_free(&dev->fb_slot_ida, slot);
 				return NULL;
 			}
 			if (va.bar1_phys == 0) {
@@ -3518,8 +3553,8 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 					nv_rs_rmapi_os_release_kms_pages(sys_pin_token);
 					kms_destroy_mem_entry_sync(entry);
 					kfree(entry);
-					kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
-					ida_free(&dev->fb_slot_ida, slot);
+					if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
+						ida_free(&dev->fb_slot_ida, slot);
 					return NULL;
 				}
 				entry->mem.is_vidmem = 0;
@@ -3530,8 +3565,8 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 			} else if (sys_rc == -ENOMEM || sys_rc == -EBUSY) {
 				kms_destroy_mem_entry_sync(entry);
 				kfree(entry);
-				kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_mem);
-				ida_free(&dev->fb_slot_ida, slot);
+				if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem))
+					ida_free(&dev->fb_slot_ida, slot);
 				return NULL;
 			} else {
 				entry->mem.is_vidmem = 0;
@@ -3663,8 +3698,8 @@ static int kms_export_dmabuf_sgt_fd(struct nv_rs_kms_device *dev,
 	/* Always drop the temporary handle to avoid circular refcounting:
 	 * on success, the export FD holds the pin; on failure, freeing `h_tmp`
 	 * releases the backing and schedules `release_fn(release_priv)`. */
-	kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_tmp);
-	ida_free(&dev->fb_slot_ida, slot);
+	if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_tmp))
+		ida_free(&dev->fb_slot_ida, slot);
 	return (st == 0) ? 0 : -EINVAL;
 
 err_release:
@@ -3734,7 +3769,8 @@ static int kms_prepare_scanout(struct nv_rs_kms_device *dev,
 				bind_ok = false;
 		}
 		if (!bind_ok) {
-			kms_rm_free(dev->h_client, NV_KMS_H_DEVICE, h_ctx);
+			if (!kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_ctx))
+				entry->fb_slot_pinned = true;
 			mutex_unlock(&dev->scanout_bind_lock);
 			return -ENOMEM;
 		}
