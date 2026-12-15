@@ -2220,6 +2220,19 @@ pub(crate) fn pre(
                 wr(top, 0x14, st);
                 return Some(0);
             }
+            if object != client && node.server.client_owner(client) == Some(owner) {
+                if is_client_teardown_only(node, client) {
+                    wr(top, 0x14, ST_INVALID_STATE);
+                    return Some(0);
+                }
+                if let Some(m) = find(client, object) {
+                    if let Some(st) = pre_free_mirrored_object(node, client, m.parent, object, m) {
+                        wr(top, 0x14, st);
+                        return Some(0);
+                    }
+                    return None;
+                }
+            }
         }
         return None;
     }
@@ -4298,7 +4311,19 @@ pub(crate) fn post(
                     // NVOS32 +0x04 is the device, not the object's parent: use the mirror's.
                     let root = rd(top, 0);
                     if let Some(m) = find(root, object) {
-                        rm_free_object(&mut node.gpu_nice, root, m.parent, object, true);
+                        if let Some(res) = rm_free_object(
+                            &mut node.gpu_nice,
+                            Some(&mut node.classes.events),
+                            root,
+                            m.parent,
+                            object,
+                            true,
+                        ) {
+                            if res.disp_flush_pending {
+                                let _ = node.server.mark_client_teardown_only(root);
+                                wr(top, 0x14, ST_INVALID_STATE);
+                            }
+                        }
                     }
                 }
             }
@@ -13666,6 +13691,7 @@ mod tests {
             used: true,
             gpu,
             owner,
+            uid: 0,
             client: cl,
             parent,
             object,
@@ -14562,6 +14588,7 @@ mod tests {
             used: true,
             gpu,
             owner,
+            uid: 0,
             client: cl,
             parent,
             object,
@@ -15151,6 +15178,7 @@ mod tests {
             used: true,
             gpu,
             owner,
+            uid: 0,
             client: cl,
             parent: 0xbeef_0010,
             object: 0xfe20,
@@ -15273,6 +15301,7 @@ mod tests {
             used: true,
             gpu,
             owner,
+            uid: 0,
             client: 0xc1d0_b002,
             parent: 0xbeef_b002,
             object: 0xfe30,
@@ -18820,6 +18849,7 @@ mod tests {
                 used: true,
                 gpu,
                 owner,
+                uid: 0,
                 client: cl,
                 parent: sub,
                 object: 0xfe00 + idx as u32,
