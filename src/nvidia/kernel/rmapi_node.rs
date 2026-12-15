@@ -6928,6 +6928,27 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 }
             }
         }
+        if escape == nv_rs_core::rmapi::escape::RM_CONTROL && control_node && top.len() == 0x20 {
+            let call = Call {
+                caller,
+                escape,
+                control_node,
+            };
+            match (&*node).prepare_with_file_owner(&call, file_owner, None, top) {
+                Step::Finish(0) => return 1,
+                Step::Finish(value) => return value,
+                Step::Copy { len, .. } => {
+                    if params_length != len {
+                        let st = nv_rs_core::rmapi::status::INVALID_ARGUMENT.0.to_le_bytes();
+                        top[28] = st[0];
+                        top[29] = st[1];
+                        top[30] = st[2];
+                        top[31] = st[3];
+                        return 1;
+                    }
+                }
+            }
+        }
         #[cfg(not(nv_rs_edu_guest))]
         let _fast_sync_guard = FastNonstallSyncGuard::enter(node as *const Node, escape, top);
         #[cfg(not(nv_rs_edu_guest))]

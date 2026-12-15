@@ -95,6 +95,7 @@ unsafe extern "C" {
         func: *mut u8,
     ) -> bool;
     fn nv_rs_rmapi_engine_events_later();
+    fn nv_rs_rmapi_lock_is_contended() -> bool;
 }
 
 /// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
@@ -285,11 +286,41 @@ pub(crate) fn poll_busy(us: u64, mut cond: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// Sleeping poll for up to `us` microseconds (process context): brief spin for the first 250 us
-/// so fast GSP-RM RPCs complete without scheduler sleep latency, then `sleep_us(20)`.
+/// Uncontended busy-spin ceiling for GSP-RM RPC polling (200 us).
+const RPC_SPIN_NS: u64 = 200_000;
+/// Contended busy-spin ceiling when another thread is waiting on `nv_rs_rmapi_lock` (50 us).
+/// Yielding to `sleep_us(20)` past 50 us under contention stops Linux `mutex_spin_on_owner`
+/// and `osq_lock` from burning multiple cores while the lock owner spins on-CPU.
+const RPC_CONTENDED_SPIN_NS: u64 = 50_000;
+
+#[inline]
+const fn rpc_spin_should_continue(elapsed_ns: u64, lock_contended: bool) -> bool {
+    if elapsed_ns < RPC_CONTENDED_SPIN_NS {
+        true
+    } else if elapsed_ns < RPC_SPIN_NS {
+        !lock_contended
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn keep_rpc_spinning(now: u64, start: u64) -> bool {
+    let elapsed = now.saturating_sub(start);
+    if elapsed < RPC_CONTENDED_SPIN_NS {
+        return true;
+    }
+    if elapsed >= RPC_SPIN_NS {
+        return false;
+    }
+    rpc_spin_should_continue(elapsed, unsafe { nv_rs_rmapi_lock_is_contended() })
+}
+
+/// Sleeping poll for up to `us` microseconds (process context): brief spin for up to 200 us
+/// (capped at 50 us when `nv_rs_rmapi_lock` is contended) so fast GSP-RM RPCs complete without
+/// scheduler sleep latency while contended stalls fall back to `sleep_us(20)`.
 pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
     let start = now_ns();
-    let spin_end = start + 250_000;
     let end = start + us * 1000;
     loop {
         if cond() {
@@ -299,7 +330,7 @@ pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
         if now > end {
             return cond();
         }
-        if now < spin_end {
+        if keep_rpc_spinning(now, start) {
             for _ in 0..16 {
                 core::hint::spin_loop();
                 if cond() {
@@ -3008,10 +3039,10 @@ impl Ga10xGsp {
         end: u64,
     ) -> Result<(u32, usize), i32> {
         use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
-        // Spin-poll first (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 20 ms so
-        // runtime alloc/control/ctx RPCs complete without scheduler `usleep_range` wakeup
-        // latency, then fall back to `sleep_us(20)` on long stalls/boot waits.
-        let spin_end = now_ns() + 20_000_000;
+        // Spin-poll briefly (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 200 us
+        // normally, or 50 us when `nv_rs_rmapi_lock` is contended, then fall back to `sleep_us(20)`
+        // so waiters sleep instead of burning cores in `osq_lock` / `mutex_spin_on_owner`.
+        let start = now_ns();
         loop {
             match self.drain_gmc(function, seq, end, &mut DrainOut::default()) {
                 Ok(true) => break,
@@ -3034,7 +3065,7 @@ impl Ga10xGsp {
                 self.mark_stale(function, seq);
                 return Err(ETIMEDOUT);
             }
-            if now < spin_end {
+            if keep_rpc_spinning(now, start) {
                 for _ in 0..8 {
                     core::hint::spin_loop();
                 }
@@ -6237,4 +6268,22 @@ pub(crate) fn boot(
         });
     }
     Ok(h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rpc_spin_should_continue;
+
+    #[test]
+    fn rpc_spin_policy_respects_50us_contended_and_200us_uncontended_ceilings() {
+        assert!(rpc_spin_should_continue(0, false));
+        assert!(rpc_spin_should_continue(0, true));
+        assert!(rpc_spin_should_continue(49_999, true));
+        assert!(!rpc_spin_should_continue(50_000, true));
+        assert!(rpc_spin_should_continue(50_000, false));
+        assert!(rpc_spin_should_continue(199_999, false));
+        assert!(!rpc_spin_should_continue(199_999, true));
+        assert!(!rpc_spin_should_continue(200_000, false));
+        assert!(!rpc_spin_should_continue(200_000, true));
+    }
 }
