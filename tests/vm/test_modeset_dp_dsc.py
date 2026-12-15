@@ -3574,6 +3574,11 @@ static bool mock_init_rm_ok = true;
 static int mock_fail_vblank_head = -1;
 static int mock_irq_next_slot = 10;
 static u32 mock_irq_unreg_calls = 0U;
+static bool mock_irq_slot_live[64];
+static u32 mock_irq_live_count = 0U;
+static u32 mock_irq_reg_slots[64];
+static u32 mock_irq_reg_count = 0U;
+static u32 mock_irq_unreg_slots[64];
 static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
     if (mock_init_rm_ok)
         d->h_client = 0xc1d00001U;
@@ -3582,13 +3587,26 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
 static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a) {{
     (void)g; (void)z; (void)f; (void)a;
     if (mock_fail_vblank_head >= 0) {{
+        int slot;
         if (t == 2 && (int)h == mock_fail_vblank_head)
             return -22;
-        return mock_irq_next_slot++;
+        slot = mock_irq_next_slot++;
+        assert(slot >= 0 && slot < 64 && !mock_irq_slot_live[slot]);
+        mock_irq_slot_live[slot] = true;
+        mock_irq_live_count++;
+        assert(mock_irq_reg_count < 64U);
+        mock_irq_reg_slots[mock_irq_reg_count++] = (u32)slot;
+        return slot;
     }}
     return -1;
 }}
-static void nv_rs_modeset_unregister_irq_callback(u32 s) {{ (void)s; mock_irq_unreg_calls++; }}
+static void nv_rs_modeset_unregister_irq_callback(u32 s) {{
+    assert(s < 64U && mock_irq_slot_live[s]);
+    mock_irq_slot_live[s] = false;
+    mock_irq_live_count--;
+    assert(mock_irq_unreg_calls < 64U);
+    mock_irq_unreg_slots[mock_irq_unreg_calls++] = s;
+}}
 static void cancel_delayed_work_sync(int *w) {{ (void)w; }}
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{ (void)d;(void)f;(void)h;(void)a; }}
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d;(void)e; }}
@@ -3921,29 +3939,38 @@ int main(void) {{
         mock_fail_vblank_head = 1; /* hotplug + head 0 succeed; head 1 fails */
         mock_irq_next_slot = 10;
         mock_irq_unreg_calls = 0U;
+        mock_irq_reg_count = 0U;
+        mock_irq_live_count = 0U;
+        memset(mock_irq_slot_live, 0, sizeof(mock_irq_slot_live));
         assert(kms_open_device(0x40U, &phys_dev) == -EOPNOTSUPP);
         assert(phys_dev == NULL);
-        assert(mock_irq_unreg_calls == 2U); /* head 0 + hotplug slots cleanly unregistered */
+        assert(mock_irq_reg_count == 2U);
+        assert(mock_irq_unreg_calls == 2U && mock_irq_live_count == 0U); /* head 0 + hotplug slots cleanly unregistered once each */
+        assert(!mock_irq_slot_live[mock_irq_reg_slots[0]] && !mock_irq_slot_live[mock_irq_reg_slots[1]]);
         assert(list_empty(&nv_rs_kms_devices));
 
         /* Fresh open retries registration cleanly and publishes once all heads succeed! */
         mock_fail_vblank_head = 99; /* none fail */
         mock_irq_unreg_calls = 0U;
+        mock_irq_reg_count = 0U;
         assert(kms_open_device(0x40U, &phys_dev) == 0 && phys_dev != NULL);
         assert(!phys_dev->has_physical_connectors); /* matches production discovery order */
         assert(phys_dev->hotplug_irq_slot >= 0);
         assert(phys_dev->heads[0].vblank_irq_slot >= 0 && phys_dev->heads[1].vblank_irq_slot >= 0);
+        assert(mock_irq_reg_count == 3U && mock_irq_live_count == 3U);
         kms_close_device(phys_dev);
-        assert(mock_irq_unreg_calls == 3U);
+        assert(mock_irq_unreg_calls == 3U && mock_irq_live_count == 0U);
 
         /* Headless/virtual GPU (display_present == 0) still opens cleanly even without HW vblank IRQ. */
         mock_display_present = 0U;
         mock_fail_vblank_head = 1;
         mock_irq_unreg_calls = 0U;
+        mock_irq_reg_count = 0U;
         assert(kms_open_device(0x41U, &phys_dev) == 0 && phys_dev != NULL);
         assert(phys_dev->heads[1].vblank_irq_slot < 0);
+        assert(mock_irq_reg_count == 2U && mock_irq_live_count == 2U);
         kms_close_device(phys_dev);
-        assert(mock_irq_unreg_calls == 2U);
+        assert(mock_irq_unreg_calls == 2U && mock_irq_live_count == 0U);
         mock_fail_vblank_head = -1;
     }}
     return 0;
@@ -5542,6 +5569,7 @@ static bool mock_win_kicked = false;
 static u32 mock_win_kicked_put = 0U;
 static bool mock_core_kicked = false;
 static u32 mock_core_kicked_put = 0U;
+static u32 mock_core_upd_put = 0U;
 static bool mock_c5_null_track = false;
 static bool mock_c5_saw_ctx_zero = false;
 static bool mock_c5_saw_upd_zero = false;
@@ -5596,6 +5624,8 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
         }}
         record_op(OP_WIN_PUSH, m, d);
     }} else {{
+        if (m == NVDISP_CORE_UPDATE)
+            mock_core_upd_put = *put;
         record_op(OP_CORE_PUSH, m, d);
     }}
 }}
@@ -5625,7 +5655,9 @@ static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
         return mock_win_idle_ok && mock_win_kicked && put != 0U && put == mock_win_kicked_put;
     }}
     record_op(OP_CORE_IDLE, (u32)off, put);
-    return mock_core_idle_ok && mock_core_kicked && put != 0U && put == mock_core_kicked_put;
+    return mock_core_idle_ok && mock_core_kicked && put != 0U &&
+           mock_core_upd_put != 0U && mock_core_kicked_put >= mock_core_upd_put &&
+           put == mock_core_kicked_put;
 }}
 
 {c9_plus_fn}
@@ -5783,11 +5815,15 @@ int main(void) {{
 
         mock_core_idle_ok = true;
         mock_core_kicked = false;
+        mock_core_kicked_put = 0U;
+        mock_core_upd_put = 0U;
         op_n = 0U;
         assert(kms_hw_detach_head_core(&dev, 0U));
         assert(!dev.heads[0].hw_win_blanked);
         assert(!dev.heads[0].hw_sor_claimed);
-        assert(dev.core_put > retry_core_put_before);
+        assert(mock_core_upd_put > retry_core_put_before &&
+               mock_core_kicked_put >= mock_core_upd_put &&
+               dev.core_put >= mock_core_upd_put);
         for (i = 0; i < op_n; i++) {{
             assert(ops[i].kind != OP_WIN_PUSH && ops[i].kind != OP_WIN_KICK &&
                    ops[i].kind != OP_WIN_IDLE && ops[i].kind != OP_WIN_ARMED);

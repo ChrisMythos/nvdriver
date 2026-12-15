@@ -264,6 +264,13 @@ const PDISP_HEAD_TIMING_RG_LINE_MASK: u32 = 0x60;
 const PDISP_HEAD_TIMING_RG_SEM_MASK: u32 = 0x003f_0000;
 const MAX_DISP_HEADS: u32 = 4;
 
+/// Top bit of `vblank_pending_seq[head]`: set atomically when a consumer claims the
+/// pending sequence, preserving the claimed sequence value in the low 63 bits so a
+/// contended IRQ-thread retry can restore it via CAS iff no newer capture or `stop()`
+/// has superseded it.
+const VBLANK_PENDING_CLAIMED_BIT: u64 = 1u64 << 63;
+const VBLANK_SEQ_MASK: u64 = u64::MAX >> 1;
+
 impl Events {
     fn leaf_bits(&self, leaf: u32) -> u32 {
         let mut en = 0u32;
@@ -332,16 +339,16 @@ impl Events {
         }
     }
 
-    /// Records a hard-IRQ vblank capture on `head`, advancing the monotonic capture
+    /// Records a hard-IRQ vblank capture on `head`, advancing the monotonic 63-bit capture
     /// sequence and publishing it atomically as the pending sequence for `head`.
-    /// Skips `0` on `u64` wrap so `0` unambiguously means "no pending vblank".
+    /// Skips `0` on wrap so `0` unambiguously means "no capture / cleared by stop()".
     pub(crate) fn record_vblank_capture(&self, head: usize) -> u64 {
         if head >= MAX_DISP_HEADS as usize {
             return 0;
         }
         let mut cur = self.vblank_capture_seq[head].load(Ordering::Acquire);
         let next = loop {
-            let cand = match cur.wrapping_add(1) {
+            let cand = match cur.wrapping_add(1) & VBLANK_SEQ_MASK {
                 0 => 1,
                 v => v,
             };
@@ -361,17 +368,29 @@ impl Events {
 
     /// Atomically steals pending modeset IRQ state for this GPU, claiming each
     /// pending head's bit and hard-IRQ vblank capture sequence together in one
-    /// atomic operation so a concurrent capture cannot overwrite the sequence
-    /// being dispatched or cause duplicate delivery.
+    /// atomic operation by setting `VBLANK_PENDING_CLAIMED_BIT` while keeping the
+    /// claimed sequence in the low 63 bits so a contended retry can only restore
+    /// the exact unsuperseded capture.
     pub(crate) fn take_pending_modeset(&self) -> PendingModeset {
         let mut vblank_heads = 0u32;
         let mut vblank_seqs = [0u64; MAX_DISP_HEADS as usize];
         let mut head = 0usize;
         while head < MAX_DISP_HEADS as usize {
-            let seq = self.vblank_pending_seq[head].swap(0, Ordering::AcqRel);
-            if seq != 0 {
-                vblank_heads |= 1u32 << head;
-                vblank_seqs[head] = seq;
+            let mut cur = self.vblank_pending_seq[head].load(Ordering::Acquire);
+            while cur != 0 && (cur & VBLANK_PENDING_CLAIMED_BIT) == 0 {
+                match self.vblank_pending_seq[head].compare_exchange_weak(
+                    cur,
+                    cur | VBLANK_PENDING_CLAIMED_BIT,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        vblank_heads |= 1u32 << head;
+                        vblank_seqs[head] = cur;
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
             }
             head += 1;
         }
@@ -382,6 +401,23 @@ impl Events {
             unplug_mask: self.hotplug_unplug_pending.swap(0, Ordering::AcqRel),
             vblank_seqs,
         }
+    }
+
+    /// Re-publishes an undelivered claimed capture `seq` on `head` only if the slot still
+    /// holds `seq | VBLANK_PENDING_CLAIMED_BIT` (meaning neither a newer capture nor
+    /// `stop()` has superseded it). Returns `true` if `seq` was restored.
+    fn restore_vblank_pending_if_current(&self, head: usize, seq: u64) -> bool {
+        if head >= MAX_DISP_HEADS as usize || seq == 0 || (seq & VBLANK_PENDING_CLAIMED_BIT) != 0 {
+            return false;
+        }
+        self.vblank_pending_seq[head]
+            .compare_exchange(
+                seq | VBLANK_PENDING_CLAIMED_BIT,
+                seq,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     pub(crate) fn take_awaken_win(&self) -> u32 {
@@ -605,22 +641,19 @@ impl Events {
                 )
             });
         if retry.vblank_heads != 0 || retry.plug_mask != 0 || retry.unplug_mask != 0 {
+            let mut restored_vblank = false;
             for head in 0..MAX_DISP_HEADS as usize {
-                if retry.vblank_heads & (1 << head) != 0 {
-                    let seq = retry.vblank_seqs[head];
-                    if seq != 0 {
-                        let _ = self.vblank_pending_seq[head].compare_exchange(
-                            0,
-                            seq,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
-                    }
+                if retry.vblank_heads & (1 << head) != 0
+                    && self.restore_vblank_pending_if_current(head, retry.vblank_seqs[head])
+                {
+                    restored_vblank = true;
                 }
             }
             self.queue_hotplug(retry.plug_mask, retry.unplug_mask);
-            // The acknowledged IRQ may be the last one, so kick the RM event worker.
-            unsafe { nv_rs_rmapi_engine_events_later() };
+            if restored_vblank || retry.plug_mask != 0 || retry.unplug_mask != 0 {
+                // The acknowledged IRQ may be the last one, so kick the RM event worker.
+                unsafe { nv_rs_rmapi_engine_events_later() };
+            }
         }
         self.dispatch_kernel_cbs();
     }
@@ -2186,12 +2219,44 @@ mod tests {
         assert_eq!(coalesced_after.vblank_heads, 0);
         assert_eq!(coalesced_after.vblank_seqs, [0, 0, 0, 0]);
 
-        // Wraparound skips 0 so pending sequence never aliases the "not pending" sentinel.
-        e.vblank_capture_seq[1].store(u64::MAX, Ordering::Release);
+        // Wraparound skips 0 and keeps bit 63 free for `VBLANK_PENDING_CLAIMED_BIT`.
+        e.vblank_capture_seq[1].store(VBLANK_SEQ_MASK, Ordering::Release);
         assert_eq!(e.record_vblank_capture(1), 1);
         assert_eq!(e.vblank_capture_seq(1), 1);
         let wrapped = e.take_pending_modeset();
         assert_eq!(wrapped.vblank_heads, 1u32 << 1);
         assert_eq!(wrapped.vblank_seqs, [0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn restore_vblank_pending_rejects_superseded_and_stopped_captures() {
+        let cell = GSP_EVENT_EMPTY;
+        let e = unsafe { &*cell.get() };
+        e.gpu.store(0x9abc, Ordering::Relaxed);
+
+        // 1. Unsuperseded claimed capture N can be restored once on contention and re-claimed.
+        assert_eq!(e.record_vblank_capture(0), 1);
+        let claimed = e.take_pending_modeset();
+        assert_eq!(claimed.vblank_seqs[0], 1);
+        assert!(e.restore_vblank_pending_if_current(0, 1));
+        let retried = e.take_pending_modeset();
+        assert_eq!(retried.vblank_heads, 1u32 << 0);
+        assert_eq!(retried.vblank_seqs[0], 1);
+
+        // 2. If N+1 is captured AND already claimed by the RM worker before N's retry
+        //    attempts restoration, stale N MUST NOT be re-published.
+        assert_eq!(e.record_vblank_capture(0), 2);
+        let claimed_n1 = e.take_pending_modeset();
+        assert_eq!(claimed_n1.vblank_seqs[0], 2);
+        assert!(!e.restore_vblank_pending_if_current(0, 1));
+        assert_eq!(e.take_pending_modeset().vblank_heads, 0);
+
+        // 3. If stop() cleared the slot to 0, restoring N MUST fail.
+        assert_eq!(e.record_vblank_capture(0), 3);
+        let claimed_n2 = e.take_pending_modeset();
+        assert_eq!(claimed_n2.vblank_seqs[0], 3);
+        e.vblank_pending_seq[0].store(0, Ordering::Release);
+        assert!(!e.restore_vblank_pending_if_current(0, 3));
+        assert_eq!(e.take_pending_modeset().vblank_heads, 0);
     }
 }
