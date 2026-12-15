@@ -419,6 +419,7 @@ struct nv_rs_drm_crtc {
 	 * after DRM accepted the commit (no OUT_FENCE). Protected by
 	 * nv_dev->teardown_retained_lock. */
 	bool pending_flip_valid;
+	bool pending_flip_awaiting_latch;
 	bool pending_event_is_disable;
 	int pending_flip_last_rc;
 	struct nv_rs_kms_head_commit pending_flip_commit;
@@ -4117,6 +4118,7 @@ static void nv_rs_crtc_take_pending_locked(struct nv_rs_drm_crtc *nv_crtc,
 	*out_node_c = nv_crtc->pending_flip_node_c;
 
 	nv_crtc->pending_flip_valid = false;
+	nv_crtc->pending_flip_awaiting_latch = false;
 	nv_crtc->pending_event_is_disable = false;
 	nv_crtc->pending_flip_last_rc = 0;
 	nv_crtc->pending_event = NULL;
@@ -4124,6 +4126,31 @@ static void nv_rs_crtc_take_pending_locked(struct nv_rs_drm_crtc *nv_crtc,
 	nv_crtc->pending_flip_cursor_fb = NULL;
 	nv_crtc->pending_flip_node_p = NULL;
 	nv_crtc->pending_flip_node_c = NULL;
+}
+
+static void nv_rs_crtc_detach_event_completion(
+	struct drm_pending_vblank_event *e,
+	struct completion **out_comp,
+	void (**out_release)(struct completion *))
+{
+	*out_comp = NULL;
+	*out_release = NULL;
+	if (!e)
+		return;
+	*out_comp = e->base.completion;
+	*out_release = e->base.completion_release;
+	e->base.completion = NULL;
+	e->base.completion_release = NULL;
+}
+
+static void nv_rs_crtc_complete_detached(struct completion *comp,
+					 void (*comp_release)(struct completion *))
+{
+	if (!comp)
+		return;
+	complete_all(comp);
+	if (comp_release)
+		comp_release(comp);
 }
 
 static void nv_rs_crtc_cancel_failed_event(struct drm_crtc *crtc,
@@ -4149,15 +4176,8 @@ static void nv_rs_crtc_cancel_failed_event(struct drm_crtc *crtc,
 	 * drm_crtc_commit ref) so subsequent commits never stall for 10s, while
 	 * canceling the userspace DRM_EVENT_FLIP_COMPLETE delivery via
 	 * drm_event_cancel_free(). */
-	comp = e->base.completion;
-	comp_release = e->base.completion_release;
-	e->base.completion = NULL;
-	e->base.completion_release = NULL;
-	if (comp) {
-		complete_all(comp);
-		if (comp_release)
-			comp_release(comp);
-	}
+	nv_rs_crtc_detach_event_completion(e, &comp, &comp_release);
+	nv_rs_crtc_complete_detached(comp, comp_release);
 	drm_event_cancel_free(crtc->dev, &e->base);
 }
 
@@ -4173,6 +4193,7 @@ static bool nv_rs_crtc_retry_pending_event(struct nv_rs_drm_device *nv_dev,
 	bool deliver = false;
 	bool deliver_vblank = true;
 	bool cancel = false;
+	bool made_progress = false;
 	int err = -EIO;
 	int rc;
 
@@ -4188,17 +4209,58 @@ static bool nv_rs_crtc_retry_pending_event(struct nv_rs_drm_device *nv_dev,
 		nv_rs_crtc_take_pending_locked(nv_crtc, &ev, &err, &p_fb, &c_fb,
 					       &node_p, &node_c);
 		cancel = true;
+		made_progress = true;
 	} else if (nv_crtc->pending_flip_valid && !readonly_probe && nv_dev->kms_dev) {
 		rc = nv_kms.commit_head(nv_dev->kms_dev, &nv_crtc->pending_flip_commit);
 		if (rc == 0) {
 			WRITE_ONCE(nv_crtc->disable_pending, false);
-			nv_rs_crtc_take_pending_locked(nv_crtc, &ev, &err, &p_fb, &c_fb,
-						       &node_p, &node_c);
+			p_fb = nv_crtc->pending_flip_primary_fb;
+			c_fb = nv_crtc->pending_flip_cursor_fb;
+			node_p = nv_crtc->pending_flip_node_p;
+			node_c = nv_crtc->pending_flip_node_c;
+			nv_crtc->pending_flip_valid = false;
+			nv_crtc->pending_flip_primary_fb = NULL;
+			nv_crtc->pending_flip_cursor_fb = NULL;
+			nv_crtc->pending_flip_node_p = NULL;
+			nv_crtc->pending_flip_node_c = NULL;
 			nv_rs_crtc_retire_on_flush(nv_crtc, p_fb, c_fb, node_p, node_c);
 			node_p = NULL;
 			node_c = NULL;
+			nv_crtc->pending_flip_awaiting_latch = true;
+			made_progress = true;
+			/* Hold DRM_EVENT_FLIP_COMPLETE until the replacement FB's
+			 * Window latch completes so completion never precedes HW latch. */
+			rc = nv_kms.wait_head_latched ?
+			     nv_kms.wait_head_latched(nv_dev->kms_dev, nv_crtc->head) : 0;
+			if (rc == 0) {
+				ev = nv_crtc->pending_event;
+				nv_crtc->pending_event = NULL;
+				nv_crtc->pending_flip_awaiting_latch = false;
+				nv_crtc->pending_flip_last_rc = 0;
+				deliver = true;
+				deliver_vblank = (nv_kms.wait_head_latched == NULL);
+			} else {
+				nv_crtc->pending_flip_last_rc = rc;
+				if (out_has_client_event)
+					*out_has_client_event = true;
+			}
+		} else {
+			nv_crtc->pending_flip_last_rc = rc;
+			if (out_has_client_event)
+				*out_has_client_event = true;
+		}
+	} else if (nv_crtc->pending_flip_awaiting_latch && !readonly_probe && nv_dev->kms_dev) {
+		/* Poll Window latch state without resubmitting commit_head(). */
+		rc = nv_kms.wait_head_latched ?
+		     nv_kms.wait_head_latched(nv_dev->kms_dev, nv_crtc->head) : 0;
+		if (rc == 0) {
+			ev = nv_crtc->pending_event;
+			nv_crtc->pending_event = NULL;
+			nv_crtc->pending_flip_awaiting_latch = false;
+			nv_crtc->pending_flip_last_rc = 0;
 			deliver = true;
-			deliver_vblank = true;
+			deliver_vblank = (nv_kms.wait_head_latched == NULL);
+			made_progress = true;
 		} else {
 			nv_crtc->pending_flip_last_rc = rc;
 			if (out_has_client_event)
@@ -4213,6 +4275,7 @@ static bool nv_rs_crtc_retry_pending_event(struct nv_rs_drm_device *nv_dev,
 						       &node_p, &node_c);
 			deliver = true;
 			deliver_vblank = false;
+			made_progress = true;
 		} else {
 			nv_crtc->pending_flip_last_rc = rc;
 			if (out_has_client_event)
@@ -4237,7 +4300,7 @@ static bool nv_rs_crtc_retry_pending_event(struct nv_rs_drm_device *nv_dev,
 	if (old_cursor)
 		drm_framebuffer_put(old_cursor);
 	nv_rs_put_retiring_fbs(&retired);
-	return deliver || cancel;
+	return made_progress;
 }
 
 static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -4296,6 +4359,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	struct drm_pending_vblank_event *stale_ev = NULL;
 	struct drm_framebuffer *stale_p = NULL, *stale_c = NULL;
 	struct nv_rs_retiring_fb *stale_np = NULL, *stale_nc = NULL;
+	struct completion *retain_comp = NULL;
+	void (*retain_comp_release)(struct completion *) = NULL;
 	struct nv_rs_kms_head_commit commit;
 	bool need_retry = false;
 	int stale_err = -EIO;
@@ -4419,10 +4484,16 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					   !crtc_state->event->base.fence &&
 					   nv_rs_crtc_event_has_client(crtc, crtc_state->event)) {
 					/* Event-only accepted flip (no OUT_FENCE): retain the
-					 * commit, FB references, and event for retry so the
-					 * waiting client never loses its sole completion. */
+					 * commit, FB references, and userspace event for retry
+					 * while settling DRM's internal flip_done completion so
+					 * a later nonblocking replacement flip can supersede
+					 * this request instead of failing with -EBUSY. */
 					WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
+					nv_rs_crtc_detach_event_completion(
+						crtc_state->event,
+						&retain_comp, &retain_comp_release);
 					nv_crtc->pending_flip_valid = true;
+					nv_crtc->pending_flip_awaiting_latch = false;
 					nv_crtc->pending_event_is_disable = false;
 					nv_crtc->pending_flip_last_rc = rc;
 					nv_crtc->pending_flip_commit = commit;
@@ -4470,8 +4541,12 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					nv_rs_crtc_take_pending_locked(
 						nv_crtc, &stale_ev, &stale_err,
 						&stale_p, &stale_c, &stale_np, &stale_nc);
+					nv_rs_crtc_detach_event_completion(
+						crtc_state->event,
+						&retain_comp, &retain_comp_release);
 					nv_crtc->pending_event = crtc_state->event;
 					crtc_state->event = NULL;
+					nv_crtc->pending_flip_awaiting_latch = false;
 					nv_crtc->pending_event_is_disable = true;
 					nv_crtc->pending_flip_last_rc = commit_rc;
 					need_retry = true;
@@ -4481,6 +4556,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		}
 	}
 
+	nv_rs_crtc_complete_detached(retain_comp, retain_comp_release);
 	if (stale_ev)
 		nv_rs_crtc_cancel_failed_event(crtc, stale_ev, stale_err);
 	kfree(stale_np);

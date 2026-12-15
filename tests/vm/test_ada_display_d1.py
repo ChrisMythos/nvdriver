@@ -539,8 +539,9 @@ int run_tests(void) {
         )
         self.assertIn("nv_rs_drm_schedule_retained_retry(nv_dev, true);", rel_prime)
         self.assertIn("stage_and_verify_stage2_rollback", reload_stage1)
-        self.assertIn("nv_rs_kms_get_ops_v2", reload_stage1)
-        self.assertNotIn("'nv_rs_kms_get_ops'", reload_stage1)
+        self.assertIn('"nv_rs_kms_get_ops_v2"', reload_stage1)
+        self.assertIn('"nv_rs_kms_get_ops"', reload_stage1)
+        self.assertIn("awk -v sym=", reload_stage1)
         self.assertIn("modinfo -F parm", reload_stage1)
         self.assertIn("modinfo -F vermagic", reload_stage1)
         stop_vbl_fn = extract_function(ms, "static void kms_stop_vblanks_and_irqs(")
@@ -1395,6 +1396,8 @@ int run_tests(void) {{
         ev_client_fn = extract_function(drm, "static bool nv_rs_crtc_event_has_client(")
         ev_deliver_fn = extract_function(drm, "static void nv_rs_crtc_deliver_event(")
         take_pend_fn = extract_function(drm, "static void nv_rs_crtc_take_pending_locked(")
+        detach_comp_fn = extract_function(drm, "static void nv_rs_crtc_detach_event_completion(")
+        complete_det_fn = extract_function(drm, "static void nv_rs_crtc_complete_detached(")
         cancel_ev_fn = extract_function(drm, "static void nv_rs_crtc_cancel_failed_event(")
         retry_ev_fn = extract_function(drm, "static bool nv_rs_crtc_retry_pending_event(")
         atomic_dis_fn = extract_function(drm, "static void nv_rs_crtc_atomic_disable(")
@@ -1639,6 +1642,7 @@ struct nv_rs_drm_crtc {{
     u64 retire_seq;
     bool disable_pending;
     bool pending_flip_valid;
+    bool pending_flip_awaiting_latch;
     bool pending_event_is_disable;
     int pending_flip_last_rc;
     struct nv_rs_kms_head_commit pending_flip_commit;
@@ -1690,6 +1694,7 @@ static void nv_rs_drm_schedule_retained_retry_impl(struct nv_rs_drm_device *d, b
 static int commit_rc = -EBUSY;
 static int quiesce_rc = 0;
 static int wait_latch_rc = 0;
+static int wait_latch_calls = 0;
 static int commit_calls = 0;
 static struct nv_rs_kms_memory *last_commit_primary_mem = NULL;
 static int last_commit_rc = 0;
@@ -1709,6 +1714,7 @@ static int mock_quiesce_device(void *dev) {{
 }}
 static int mock_wait_head_latched(void *dev, u32 head) {{
     (void)dev; (void)head;
+    wait_latch_calls++;
     return wait_latch_rc;
 }}
 static int mock_free_mem_rc = 0;
@@ -1764,6 +1770,8 @@ static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *d, bool m
 {ev_client_fn}
 {ev_deliver_fn}
 {take_pend_fn}
+{detach_comp_fn}
+{complete_det_fn}
 {cancel_ev_fn}
 {retry_ev_fn}
 {atomic_dis_fn}
@@ -2066,8 +2074,13 @@ int run_pin_test(void) {{
         }}
 
         /* 8. Event-only accepted active flip (file_priv != NULL, fence == NULL):
-         * on commit_head failure, retain and retry until hardware succeeds and delivers
-         * DRM_EVENT_FLIP_COMPLETE; if client closes fd (file_priv == NULL), cancel & drop ref! */
+         * - on commit_head failure, retain commit/FB/event AND settle internal flip_done
+         *   completion immediately so a replacement nonblocking flip never gets -EBUSY;
+         * - when commit_head succeeds while Window latch is still pending, keep the event
+         *   pending and poll latch state without resubmitting commit_head, delivering
+         *   DRM_EVENT_FLIP_COMPLETE only after latch is confirmed;
+         * - event-only disable retention also settles internal flip_done immediately;
+         * - if client closes fd (file_priv == NULL), cancel & drop ref! */
         {{
             int fake_file = 1;
             struct nv_rs_crtc_state ev_cs = {{
@@ -2077,8 +2090,13 @@ int run_pin_test(void) {{
                     .adjusted_mode = {{ .clock = 148500, .hdisplay = 1920, .vdisplay = 1080 }},
                 }},
             }};
+            struct completion ev_comp = {{ 0 }};
             struct drm_pending_vblank_event ev_only = {{
-                .base = {{ .file_priv = &fake_file }},
+                .base = {{
+                    .completion = &ev_comp,
+                    .completion_release = mock_comp_release,
+                    .file_priv = &fake_file,
+                }},
             }};
             struct nv_rs_drm_fb fb_e = {{
                 .base = {{ .refs = 1, .width = 64, .height = 64, .pitches = {{ 256 }}, .format = &fmt }},
@@ -2088,7 +2106,9 @@ int run_pin_test(void) {{
             ps.fb = &fb_e.base;
             mock_new_crtc_state = &ev_cs.base;
             commit_rc = -EBUSY;
+            wait_latch_rc = -EBUSY;
             commit_calls = 0;
+            wait_latch_calls = 0;
             event_send_calls = 0;
             event_cancel_calls = 0;
             retry_schedule_calls = 0;
@@ -2097,7 +2117,9 @@ int run_pin_test(void) {{
                 return 36;
             nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
             if (ev_cs.base.event != NULL || event_send_calls != 0 || event_cancel_calls != 0 ||
-                !dev3.crtcs[0].pending_flip_valid || dev3.crtcs[0].pending_event != &ev_only ||
+                !dev3.crtcs[0].pending_flip_valid || dev3.crtcs[0].pending_flip_awaiting_latch ||
+                dev3.crtcs[0].pending_event != &ev_only || ev_only.base.completion != NULL ||
+                ev_comp.done != 1 || ev_comp.released != 1 ||
                 fb_e.base.refs != 2 || retry_schedule_calls != 1)
                 return 37;
 
@@ -2110,13 +2132,73 @@ int run_pin_test(void) {{
                 event_cancel_calls != 0 || active_retry_schedule_calls != 1)
                 return 38;
 
-            /* Hardware recovers -> retry commits, pins fb_e, delivers event, drops temp ref! */
+            /* Hardware accepts commit_head, but Window latch is still pending (-EBUSY):
+             * MUST pin fb_e, clear pending_flip_valid, hold event pending until latch! */
             commit_rc = 0;
+            commit_calls = 0;
+            wait_latch_calls = 0;
+            active_retry_schedule_calls = 0;
             nv_rs_drm_retry_active_retained(&dev3);
-            if (dev3.crtcs[0].pending_flip_valid || dev3.crtcs[0].pending_event != NULL ||
+            if (commit_calls != 1 || wait_latch_calls < 1 ||
+                dev3.crtcs[0].pending_flip_valid || !dev3.crtcs[0].pending_flip_awaiting_latch ||
+                dev3.crtcs[0].pending_event != &ev_only ||
+                event_send_calls != 0 || event_cancel_calls != 0 ||
+                dev3.crtcs[0].pinned_primary_fb != &fb_e.base || fb_e.base.refs != 2 ||
+                active_retry_schedule_calls != 1)
+                return 39;
+
+            /* While latch is still pending, retry polls wait_head_latched WITHOUT resubmitting! */
+            commit_calls = 0;
+            wait_latch_calls = 0;
+            active_retry_schedule_calls = 0;
+            nv_rs_drm_retry_active_retained(&dev3);
+            if (commit_calls != 0 || wait_latch_calls < 1 ||
+                !dev3.crtcs[0].pending_flip_awaiting_latch ||
+                event_send_calls != 0 || active_retry_schedule_calls != 1)
+                return 44;
+
+            /* Once latch completes (wait_latch_rc == 0), deliver event once without resubmitting! */
+            wait_latch_rc = 0;
+            commit_calls = 0;
+            nv_rs_drm_retry_active_retained(&dev3);
+            if (commit_calls != 0 || dev3.crtcs[0].pending_flip_valid ||
+                dev3.crtcs[0].pending_flip_awaiting_latch || dev3.crtcs[0].pending_event != NULL ||
                 event_send_calls != 1 || event_cancel_calls != 0 ||
                 dev3.crtcs[0].pinned_primary_fb != &fb_e.base || fb_e.base.refs != 2)
-                return 39;
+                return 45;
+
+            /* Event-only disable retention settles internal flip_done immediately and
+             * delivers the userspace event once HW disable succeeds. */
+            {{
+                struct nv_rs_crtc_state dis_ev_cs = {{ .base = {{ .enable = false, .active = false }} }};
+                struct completion dis_ev_comp = {{ 0 }};
+                struct drm_pending_vblank_event dis_ev_only = {{
+                    .base = {{
+                        .completion = &dis_ev_comp,
+                        .completion_release = mock_comp_release,
+                        .file_priv = &fake_file,
+                    }},
+                }};
+                mock_new_crtc_state = &dis_ev_cs.base;
+                commit_rc = -EBUSY;
+                event_send_calls = 0;
+                event_cancel_calls = 0;
+                nv_rs_crtc_atomic_disable(&dev3.crtcs[0].base, &atomic_state);
+                dis_ev_cs.base.event = &dis_ev_only;
+                nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
+                if (dis_ev_cs.base.event != NULL || !dev3.crtcs[0].pending_event_is_disable ||
+                    dev3.crtcs[0].pending_event != &dis_ev_only ||
+                    dis_ev_only.base.completion != NULL ||
+                    dis_ev_comp.done != 1 || dis_ev_comp.released != 1 ||
+                    event_send_calls != 0 || event_cancel_calls != 0)
+                    return 46;
+                commit_rc = 0;
+                nv_rs_drm_retry_active_retained(&dev3);
+                if (dev3.crtcs[0].pending_event != NULL || dev3.crtcs[0].pending_event_is_disable ||
+                    event_send_calls != 1 || event_cancel_calls != 0 || fb_e.base.refs != 1)
+                    return 47;
+                mock_new_crtc_state = &ev_cs.base;
+            }}
 
             /* Orphaned event-only flip whose client closes fd (file_priv -> NULL) is canceled
              * immediately on retry and releases its retained FB ref! */
@@ -2140,7 +2222,8 @@ int run_pin_test(void) {{
             if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
                 return 40;
             nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
-            if (!dev3.crtcs[0].pending_flip_valid || fb_f.base.refs != 2)
+            if (!dev3.crtcs[0].pending_flip_valid || fb_f.base.refs != 2 ||
+                orph_comp.done != 1 || orph_comp.released != 1)
                 return 41;
             orph_ev.base.file_priv = NULL; /* client closed DRM fd */
             nv_rs_drm_retry_active_retained(&dev3);
@@ -2148,7 +2231,17 @@ int run_pin_test(void) {{
                 event_send_calls != 0 || event_cancel_calls != 1 ||
                 orph_comp.done != 1 || orph_comp.released != 1 || fb_f.base.refs != 1)
                 return 42;
-            nv_rs_crtc_swap_pinned_fbs(&dev3.crtcs[0], NULL, NULL, NULL, NULL);
+            {{
+                struct drm_framebuffer *displaced_p = NULL, *displaced_c = NULL;
+                nv_rs_crtc_swap_pinned_fbs(&dev3.crtcs[0], NULL, NULL,
+                                           &displaced_p, &displaced_c);
+                if (displaced_p)
+                    drm_framebuffer_put(displaced_p);
+                if (displaced_c)
+                    drm_framebuffer_put(displaced_c);
+                if (fb_e.base.refs != 1)
+                    return 48;
+            }}
         }}
 
         /* 9. Successful nv_rs_release_prime_fb MUST re-arm retained retry worker after

@@ -96,7 +96,7 @@ if [ -r /sys/module/nvidia_rs_drm/parameters/readonly_probe ]; then
 fi
 
 stage_and_verify_stage2_rollback() {
-    local ko parm arg vermagic
+    local ko parm arg vermagic drm_ops_sym
     ROLLBACK_RS_MODESET="$(stage_module "${MOD_DIR}/nvidia_rs_modeset.ko")" || return 1
     ROLLBACK_RS_DRM="$(stage_module "${MOD_DIR}/nvidia_rs_drm.ko")" || return 1
     for ko in "${ROLLBACK_RS_MODESET}" "${ROLLBACK_RS_DRM}"; do
@@ -119,9 +119,19 @@ stage_and_verify_stage2_rollback() {
         return 1
     fi
     if command -v nm >/dev/null 2>&1; then
-        if ! nm --defined-only "${ROLLBACK_RS_MODESET}" 2>/dev/null | awk '{print $3}' | grep -qx 'nv_rs_kms_get_ops_v2' ||
-           ! nm -u "${ROLLBACK_RS_DRM}" 2>/dev/null | awk '{print $2}' | grep -qx 'nv_rs_kms_get_ops_v2'; then
-            echo "error: rollback Stage 2 pair lacks matching nv_rs_kms_get_ops_v2 KAPI symbol; aborting before teardown" >&2
+        # Accept either a matching v2 pair (nv_rs_kms_get_ops_v2) or a matching legacy pair
+        # (nv_rs_kms_get_ops); reject mixed/unmatched pairs. Drain all nm output inside awk
+        # so pipefail never trips on an early-exiting grep SIGPIPE.
+        drm_ops_sym="$(nm -u "${ROLLBACK_RS_DRM}" 2>/dev/null | awk '
+            $2 == "nv_rs_kms_get_ops_v2" || $2 == "nv_rs_kms_get_ops" {
+                if (sym == "") sym = $2
+                else if (sym != $2) sym = "CONFLICT"
+            }
+            END { print sym }
+        ')" || return 1
+        if [ -z "${drm_ops_sym}" ] || [ "${drm_ops_sym}" = "CONFLICT" ] ||
+           ! nm --defined-only "${ROLLBACK_RS_MODESET}" 2>/dev/null | awk -v sym="${drm_ops_sym}" '$3 == sym { found = 1 } END { exit !found }'; then
+            echo "error: rollback Stage 2 pair lacks matching KAPI entry point ('${drm_ops_sym:-none}'); aborting before teardown" >&2
             return 1
         fi
     fi
