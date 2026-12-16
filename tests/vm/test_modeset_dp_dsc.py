@@ -5470,6 +5470,7 @@ struct nv_rs_kms_device_slot {{
     u32 handle; u32 rm_device_id; u32 mig_device;
     u32 num_disps; u32 num_heads; u32 num_conns;
     u32 dynamic_dpy_interest_mask;
+    u32 gpu_id;
     struct nv_rs_kms_device *kms_dev;
     struct nv_rs_kms_connector_info conns[NV_RS_KMS_MAX_CONNECTORS];
 }};
