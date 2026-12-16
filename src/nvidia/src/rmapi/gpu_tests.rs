@@ -9113,6 +9113,225 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     );
     assert_eq!(u32::from_le_bytes(dup_top[24..28].try_into().unwrap()), 0);
 
+    // Verify `dup_semsurf_for_modeset` enforces requester RM ownership/sharing policy:
+    let owner_proc = Caller {
+        owner: 77,
+        pid: 4242,
+        admin: false,
+        gpu_access: 1,
+        pinned: false,
+    };
+    let mut oclient_top = [0u8; 32];
+    oclient_top[12..16].copy_from_slice(&escape::ROOT_CLIENT_CLASS.to_le_bytes());
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        owner_proc,
+        escape::RM_ALLOC,
+        &mut oclient_top,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(oclient_top[28..32].try_into().unwrap()),
+        0
+    );
+    let oclient = u32::from_le_bytes(oclient_top[8..12].try_into().unwrap());
+    let mut odev_p = device_block(oclient);
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            owner_proc,
+            oclient,
+            oclient,
+            0x301,
+            CLASS_DEVICE,
+            &mut odev_p,
+            &mut writes
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            owner_proc,
+            oclient,
+            0x301,
+            0x302,
+            CLASS_SUBDEVICE,
+            &mut [0; 4],
+            &mut writes
+        ),
+        0
+    );
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            owner_proc,
+            oclient,
+            0x301,
+            0x303,
+            memory::CLASS_SYSTEM,
+            &mut sys_p,
+            &mut writes
+        ),
+        0
+    );
+    let mut oss_p = [0u8; 16];
+    oss_p[0..4].copy_from_slice(&0x303u32.to_le_bytes());
+    oss_p[4..8].copy_from_slice(&0x303u32.to_le_bytes());
+    assert_eq!(
+        alloc_obj(
+            &mut node,
+            &mut os,
+            &mut engine,
+            owner_proc,
+            oclient,
+            0x302,
+            0x304,
+            CLASS_SEMAPHORE_SURFACE,
+            &mut oss_p,
+            &mut writes
+        ),
+        0
+    );
+    let other_proc = Caller {
+        owner: u64::MAX,
+        pid: 9999,
+        admin: false,
+        gpu_access: 0,
+        pinned: false,
+    };
+    let same_pid_req = Caller {
+        owner: u64::MAX,
+        pid: 4242,
+        admin: false,
+        gpu_access: 0,
+        pinned: false,
+    };
+    // 1. Unprivileged different-PID caller is denied and no modeset handle is created.
+    assert_eq!(
+        node.dup_semsurf_for_modeset(
+            &mut os,
+            &mut engine,
+            &other_proc,
+            0x0100,
+            kclient,
+            0x202,
+            0x250,
+            oclient,
+            0x304
+        ),
+        status::INSUFFICIENT_PERMISSIONS
+    );
+    assert!(node.classes.find(kclient, 0x250).is_none());
+    // 2. Non-SemaphoreSurface handle (0x303 Memory) and wrong GPU ID are rejected.
+    assert_eq!(
+        node.dup_semsurf_for_modeset(
+            &mut os,
+            &mut engine,
+            &same_pid_req,
+            0x0100,
+            kclient,
+            0x202,
+            0x250,
+            oclient,
+            0x303
+        ),
+        status::INVALID_OBJECT_HANDLE
+    );
+    assert_eq!(
+        node.dup_semsurf_for_modeset(
+            &mut os,
+            &mut engine,
+            &same_pid_req,
+            0x0200,
+            kclient,
+            0x202,
+            0x250,
+            oclient,
+            0x304
+        ),
+        status::INVALID_OBJECT_HANDLE
+    );
+    // 3. Same-PID caller succeeds cleanly.
+    assert_eq!(
+        node.dup_semsurf_for_modeset(
+            &mut os,
+            &mut engine,
+            &same_pid_req,
+            0x0100,
+            kclient,
+            0x202,
+            0x250,
+            oclient,
+            0x304
+        ),
+        status::OK
+    );
+    assert!(node.classes.find(kclient, 0x250).is_some());
+    // 4. After explicit NV_ESC_RM_SHARE (PID=9999), other_proc succeeds cleanly.
+    let mut share_top = [0u8; 24];
+    share_top[0..4].copy_from_slice(&oclient.to_le_bytes());
+    share_top[4..8].copy_from_slice(&0x304u32.to_le_bytes());
+    share_top[8..12].copy_from_slice(&9999u32.to_le_bytes());
+    share_top[16..18].copy_from_slice(&4u16.to_le_bytes());
+    share_top[18] = 0;
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        owner_proc,
+        escape::RM_SHARE,
+        &mut share_top,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(u32::from_le_bytes(share_top[20..24].try_into().unwrap()), 0);
+    assert_eq!(
+        node.dup_semsurf_for_modeset(
+            &mut os,
+            &mut engine,
+            &other_proc,
+            0x0100,
+            kclient,
+            0x202,
+            0x251,
+            oclient,
+            0x304
+        ),
+        status::OK
+    );
+    assert!(node.classes.find(kclient, 0x251).is_some());
+    for (who, cli, par, h) in [
+        (kern, kclient, 0x202u32, 0x251u32),
+        (kern, kclient, 0x202u32, 0x250u32),
+        (owner_proc, oclient, 0u32, oclient),
+    ] {
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cli.to_le_bytes());
+        free_top[4..8].copy_from_slice(&par.to_le_bytes());
+        free_top[8..12].copy_from_slice(&h.to_le_bytes());
+        exec(
+            &mut node,
+            &mut os,
+            &mut engine,
+            who,
+            escape::RM_FREE,
+            &mut free_top,
+            &mut [],
+            &mut writes,
+        );
+        assert_eq!(u32::from_le_bytes(free_top[12..16].try_into().unwrap()), 0);
+    }
+
     let mut ctrl_top = [0u8; 32];
     ctrl_top[0..4].copy_from_slice(&kclient.to_le_bytes());
     ctrl_top[4..8].copy_from_slice(&0x204u32.to_le_bytes());

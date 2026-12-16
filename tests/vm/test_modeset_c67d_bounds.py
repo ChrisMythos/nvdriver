@@ -24,6 +24,9 @@ struct nv_rs_kms_head_state {
     u32 hw_sor;
     bool hw_win_owned;
     bool crc_notifier_ready;
+    bool hw_vrr_enabled;
+    bool hw_vrr_dirty;
+    bool lut_ready;
 };
 struct nv_rs_kms_device {
     struct { u32 core_channel_class; } caps;
@@ -33,6 +36,8 @@ struct nv_rs_kms_device {
     u32 core_put;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 };
+static void kms_vrr_clear_elv_block_gsp(struct nv_rs_kms_device *d, u32 id);
+static void kms_hw_push_vrr_core(struct nv_rs_kms_device *d, u32 hb, bool en, unsigned short hz);
 static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {
     return dev->caps.core_channel_class >= 0xc97dU;
 }
@@ -55,6 +60,8 @@ static bool nvdisp_pb_make_room(void *ctrl, struct nv_rs_modeset_dma_buf *pb, u3
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre) {
     (void)dev; (void)hs; (void)pre;
 }
+static void kms_vrr_clear_elv_block_gsp(struct nv_rs_kms_device *d, u32 id) { (void)d; (void)id; }
+static void kms_hw_push_vrr_core(struct nv_rs_kms_device *d, u32 hb, bool en, unsigned short hz) { (void)d; (void)hb; (void)en; (void)hz; }
 static void nvdisp_pb_kickoff(void *ctrl, u32 put) { (void)ctrl; (void)put; }
 static bool nvdisp_pb_wait_idle(void *ctrl, u32 put) { (void)ctrl; (void)put; return true; }
 """
@@ -138,7 +145,8 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
 }
 """
         disabled = "static u32 nvdisp_cursor_ctrl_disabled("
-        program = "\n".join((MOCK, defines, function(source, "static u32 nvdisp_cursor_size_code("),
+        program = "\n".join((MOCK, defines,
+                             function(source, "static u32 nvdisp_cursor_size_code("),
                              function(source, disabled) if disabled in source else "",
                              cursor, detach, wrapper))
         with tempfile.TemporaryDirectory() as tmp:
@@ -208,12 +216,15 @@ struct nv_rs_kms_mode_timings {{
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
 }};
 struct nv_rs_dp_dsc_plan {{ u8 dsc_enabled; }};
+struct nv_rs_kms_vrr_cleanup {{ bool vrr_pending; bool power_off_pending; u32 head; }};
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_modeset_retry, hw_win_owned, hw_win_blanked, hw_disable_pending;
-    bool hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled;
+    bool hw_detach_pending, hw_detach_power_off_pending, hw_switch_pending, hw_disable_cleanup_pending, hw_dsc_enabled;
     bool hw_ilut_armed, hw_ilut_dirty, hw_crc_disarm_pending, hw_win_latch_pending, hw_cur_latch_pending;
+    bool hw_vrr_enabled, hw_vrr_dirty, lut_ready, color_programmed, hw_win_color_dirty, color_degamma_en;
     bool hw_audio_active, crc_notifier_ready;
-    u32 hw_dpy_id, hw_sor, hw_sor_proto, hw_pending_cleanup_dpy_mask;
+    u16 hw_vrr_min_hz;
+    u32 hw_dpy_id, hw_sor, hw_sor_proto, hw_pending_cleanup_dpy_mask, lut_ctxdma;
     u32 hw_audio_cleanup_mask, hw_audio_dpy_id, hw_audio_cleanup_dpy_id;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u32 hw_cursor_w, hw_fb_format;
@@ -236,7 +247,8 @@ struct nv_rs_kms_device {{
 }};
 struct nv_rs_kms_head_commit {{
     u32 head, dpy_id, connector_type, sor_index;
-    u8 enable, tearing;
+    u8 enable, tearing, vrr_enabled;
+    u16 vrr_min_hz;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     u32 fb_width, fb_height, fb_pitch, fb_format, fb_offset;
@@ -271,13 +283,13 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
 static void nvdisp_pb_kickoff(void __iomem *c, u32 put) {{ (void)c; (void)put; }}
 static bool nvdisp_pb_wait_idle(void __iomem *c, u32 put) {{ (void)c; (void)put; return true; }}
 static bool nvdisp_poll_armed_eq(void __iomem *a, u32 m, u32 e) {{ (void)a;(void)m;(void)e; return true; }}
-static u32 nvdisp_win_present_control(u8 t) {{ (void)t; return 0x00000101U; }}
+static inline u32 nvdisp_win_present_control(u8 t) {{ (void)t; return 0x00000101U; }}
 static void kms_hw_push_win_update(struct nv_rs_kms_device *d, u32 w, u32 pctl, u32 flags) {{ (void)d;(void)w;(void)pctl;(void)flags; }}
 static bool kms_uses_fp16_pipe(const struct nv_rs_kms_device *d) {{ (void)d; return false; }}
 static bool nvdisp_fourcc_is_fp16(u32 f) {{ (void)f; return false; }}
 static bool kms_hw_attach_window_owner(struct nv_rs_kms_device *d, u32 h, void __iomem *cc) {{ (void)d;(void)h;(void)cc; return true; }}
 static int kms_hw_disable_head(struct nv_rs_kms_device *d, u32 h, u32 hb, void __iomem *cc, void __iomem *wc) {{ (void)d;(void)h;(void)hb;(void)cc;(void)wc; return 0; }}
-static int kms_hw_disable_head_commit(struct nv_rs_kms_device *d, u32 h, u32 hb, void __iomem *cc, void __iomem *wc) {{ (void)d;(void)h;(void)hb;(void)cc;(void)wc; return 0; }}
+static int kms_hw_disable_head_commit(struct nv_rs_kms_device *d, u32 h, u32 hb, void __iomem *cc, void __iomem *wc, bool *os, bool *osa, bool *osca) {{ (void)d;(void)h;(void)hb;(void)cc;(void)wc;(void)os;(void)osa;(void)osca; return 0; }}
 static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy) {{ (void)d;(void)h;(void)dpy; return true; }}
 static bool kms_hw_blank_window_sync(struct nv_rs_kms_device *d, u32 h, void __iomem *wc, bool w) {{ (void)d;(void)h;(void)wc;(void)w; return true; }}
 static bool kms_hw_disarm_crc_sync(struct nv_rs_kms_device *d, u32 h, u32 hb, void __iomem *cc) {{ (void)d;(void)h;(void)hb;(void)cc; return true; }}
@@ -293,9 +305,10 @@ static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{
 static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) {{ (void)d;(void)dpy;(void)hz; return true; }}
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_dp_dsc_plan *p) {{ (void)d;(void)hb;(void)p; }}
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_kms_head_commit *c) {{ (void)d;(void)hb;(void)c; }}
-static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y) {{ (void)d;(void)h;(void)x;(void)y; }}
+static bool kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y, bool r) {{ (void)d;(void)h;(void)x;(void)y;(void)r; return true; }}
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{ (void)d;(void)dpy;(void)on; return 0; }}
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ (void)d; return 0U; }}
+static bool kms_dp_is_disconnected(const struct nv_rs_kms_device *d, u32 dpy) {{ (void)d;(void)dpy; return false; }}
 static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d;(void)dpy; }}
 static bool kms_dp_has_pending_power_off(const struct nv_rs_kms_device *d, u32 dpy) {{ (void)d;(void)dpy; return false; }}
 static void kms_dp_clear_pending_power_off(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d;(void)dpy; }}
@@ -303,6 +316,27 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 dpy) {{ (voi
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 s) {{ (void)d;(void)hs;(void)s; return true; }}
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d;(void)hs;(void)dpy; }}
 static void kms_record_cur_latch_locked(const struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d;(void)hs;(void)c; }}
+#define KMS_VRR_STEP_ALL 3U
+static int kms_vrr_drain_dpy_vrr_only(struct nv_rs_kms_device *d, u32 id) {{ (void)d;(void)id; return 0; }}
+static bool kms_vrr_has_cleanup_slots_for_commit(struct nv_rs_kms_device *d, u32 o, bool no, u32 i, bool ni) {{ (void)d;(void)o;(void)no;(void)i;(void)ni; return true; }}
+static void kms_vrr_clear_elv_block_gsp(struct nv_rs_kms_device *d, u32 id) {{ (void)d;(void)id; }}
+static void kms_hw_push_vrr_core(struct nv_rs_kms_device *d, u32 hb, bool en, u16 hz) {{ (void)d;(void)hb;(void)en;(void)hz; }}
+static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {{ (void)d;(void)h; return true; }}
+static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 s, u32 f, u32 fr) {{ (void)d;(void)s;(void)f;(void)fr; }}
+static struct nv_rs_kms_vrr_cleanup *kms_vrr_find_pending_cleanup(struct nv_rs_kms_device *d, u32 id) {{ (void)d;(void)id; return NULL; }}
+static u8 kms_vrr_teardown_rm_and_dp_steps(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, u8 w) {{ (void)d;(void)id;(void)p;(void)m;(void)w; return 0U; }}
+static bool kms_vrr_record_pending_cleanup_steps(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h, u8 st) {{ (void)d;(void)id;(void)p;(void)m;(void)po;(void)h;(void)st; return true; }}
+static bool kms_vrr_record_pending_cleanup(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h) {{ (void)d;(void)id;(void)p;(void)m;(void)po;(void)h; return true; }}
+static bool kms_vrr_drain_slot(struct nv_rs_kms_device *d, struct nv_rs_kms_vrr_cleanup *s, bool a) {{ (void)d;(void)s;(void)a; return true; }}
+static int kms_vrr_dpy_head_ownership(const struct nv_rs_kms_device *d, u32 id) {{ (void)d;(void)id; return 0; }}
+static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *d, u32 id, u32 h) {{ (void)d;(void)id;(void)h; return true; }}
+static int kms_vrr_setup_rm_and_dp(struct nv_rs_kms_device *d, u32 id, u32 p, bool dr, bool wa, const struct nv_rs_kms_mode_timings *m, const struct nv_rs_kms_mode_timings *pm, u16 hz, u16 phz, bool *rb) {{ (void)d;(void)id;(void)p;(void)dr;(void)wa;(void)m;(void)pm;(void)hz;(void)phz; if (rb) *rb = false; return 0; }}
+static bool kms_head_lut_backed(const struct nv_rs_kms_head_state *hs) {{ (void)hs; return false; }}
+static void kms_hw_push_olut_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_kms_head_state *hs) {{ (void)d;(void)hb;(void)hs; }}
+static void kms_hw_push_win_color(struct nv_rs_kms_device *d, u32 h, const struct nv_rs_kms_head_state *hs) {{ (void)d;(void)h;(void)hs; }}
+static void kms_vrr_cancel_pending_power_off(struct nv_rs_kms_device *d, u32 id) {{ (void)d;(void)id; }}
+static void kms_vrr_retry_head_power_off_only(struct nv_rs_kms_device *d, u32 h, u32 skip) {{ (void)d;(void)h;(void)skip; }}
+static int kms_hw_apply_vrr_transition(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 hb, const struct nv_rs_kms_head_commit *c, bool wv, bool cc, bool *os, bool *ot) {{ (void)d;(void)hs;(void)hb;(void)c;(void)wv;(void)cc;(void)os;(void)ot; return 0; }}
 
 {c9_plus_fn}
 {kick_fn}
@@ -334,7 +368,7 @@ int main(void) {{
     c.mode.vdisplay = 1080U; c.mode.vsync_start = 1084U; c.mode.vsync_end = 1089U; c.mode.vtotal = 1125U;
     c.primary_mem = &fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 1920U * 4U;
 
-    assert(kms_hw_commit_head(&dev, &c, &wait_ctrl, &wait_put) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL, NULL, &wait_ctrl, &wait_put) == 0);
     assert(core_update_put > 0U);
     assert(core_written_put[0x1004U / 4U] > 0U && core_written_put[0x1004U / 4U] < core_update_put);
     assert(core_written_put[0x1010U / 4U] > 0U && core_written_put[0x1010U / 4U] < core_update_put);

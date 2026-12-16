@@ -2766,7 +2766,7 @@ pub(crate) fn pre(
         let has_native_client = node.server.client_owner(client) == Some(owner);
         let caller_owns_client = has_native_client || find_owned_root_any(client, owner).is_some();
         if object == client && owner == KERNEL_MODESET_OWNER && caller_owns_client {
-            if let Some(st) = pre_free_modeset_client(node, client) {
+            if let Some(st) = pre_free_owned_client_root(node, owner, client) {
                 wr(top, 12, st);
                 return Some(0);
             }
@@ -12591,7 +12591,7 @@ fn schedule_engine_events_now() {
 /// Registers a KMS-owned `0x00da` SemaphoreSurface handle into the lock-decoupled fast table.
 /// Caller holds `nv_rs_rmapi_lock`.
 #[inline(never)]
-fn register_fast_semsurf(node: &Node, client: u32, handle: u32) {
+pub(crate) fn register_fast_semsurf(node: &Node, client: u32, handle: u32) {
     if client == 0 || handle == 0 {
         return;
     }
@@ -13851,9 +13851,7 @@ pub(crate) fn pump_fast_semsurf_waiters(gpu: u32) {
     );
 }
 
-/// Lock-decoupled fast path for `nv_rs_modeset_semsurf_read` (wired once PR #1233 merges).
-#[cfg(test)]
-#[allow(dead_code)]
+/// Lock-decoupled fast path for `nv_rs_modeset_read_semsurf`.
 #[inline(never)]
 pub(crate) fn fast_semsurf_read(
     h_client: u32,
@@ -13863,7 +13861,6 @@ pub(crate) fn fast_semsurf_read(
     fast_semsurf_read_with(h_client, h_semsurf, index, &mut AllocLockedSemMem)
 }
 
-#[cfg(test)]
 #[inline(never)]
 fn fast_semsurf_read_with(
     h_client: u32,
@@ -13998,7 +13995,7 @@ fn fast_semsurf_control_with(
                         }
                         i += 1;
                     }
-                    if let Some(s) = slot {
+                    if slot.is_some() {
                         let kcb_reserved = if callback_fn != 0 {
                             if !crate::ga10x_events::SEMSURF_KCB
                                 .try_reserve(RM_DEFERRED_KCB_RESERVE)
@@ -15343,85 +15340,6 @@ fn has_modeset_mem(gpu: u32, client: u32, h_mem: u32) -> bool {
             .iter()
             .any(|m| m.used && m.gpu == gpu && m.client == client && m.h_mem == h_mem)
     }
-}
-
-/// Frees a mirrored kernel-modeset RM client (`object == client`) BEFORE host `Node::execute_full`
-/// destroys the client record, propagating any GSP-RM refusal back to `nvidia_rs_modeset` instead
-/// of silently discarding mirrors and returning `NV_OK`.
-#[inline(never)]
-fn pre_free_modeset_client(node: &mut Node, client: u32) -> Option<u32> {
-    if crate::rmapi_node::is_client_dma_quarantined(node, client) {
-        let _ = node.server.mark_client_teardown_only(client);
-        return Some(ST_INVALID_STATE);
-    }
-    let (authorized, nauth) = authorized_gpus(client, KERNEL_MODESET_OWNER);
-    let authorized = &authorized[..nauth];
-    if authorized.is_empty() {
-        return None;
-    }
-    let mut first_err = 0u32;
-    let mut cleared = [0u32; 8];
-    let mut ncleared = 0usize;
-    for &gpu in authorized {
-        if let Some(g) = ga10x::get(gpu) {
-            let r = g.rm_free(client, 0, client);
-            trace(
-                b"modeset free client (client, gpu, status)\0",
-                client,
-                gpu,
-                err(r),
-                0,
-            );
-            if !rm_free_confirmed(r) {
-                // Fail closed: retain GSP mirror, display instmem bindings, modeset tables,
-                // and host client until GSP-RM confirms client teardown so modeset/DRM keep
-                // DMA backing alive.
-                if first_err == 0 {
-                    first_err = status(r);
-                }
-                continue;
-            }
-            g.clear_nvenc_overflow_client(client);
-            if g.compute_mode_res_client == client {
-                g.compute_mode_res_client = 0;
-            }
-            if g.zbc_mutated {
-                g.rm_ctrl_cache.invalidate_keyed(0x9096_0107);
-            }
-            disp_instmem_unbind_client(g, client);
-            purge_modeset_client(gpu, client);
-            objs::client_free(g, client);
-            g.purge_gsp_posted_events(client, None);
-            drop_client(gpu, client);
-            g.ev.cancel_kernel_cb(client, 0);
-            if ncleared < cleared.len() {
-                cleared[ncleared] = gpu;
-                ncleared += 1;
-            }
-        } else {
-            if first_err == 0 {
-                first_err = ST_INVALID_STATE;
-            }
-            purge_modeset_client(gpu, client);
-            drop_client(gpu, client);
-            if ncleared < cleared.len() {
-                cleared[ncleared] = gpu;
-                ncleared += 1;
-            }
-        }
-    }
-    if ncleared > 0 {
-        purge_deferred_kcbs_scoped(client, 0, Some(&cleared[..ncleared]));
-        clear_nonstall_actions_client(client, &cleared[..ncleared]);
-        node.gpu_nice
-            .remove_client_scoped(client, Some(&cleared[..ncleared]));
-    }
-    if first_err != 0 {
-        let _ = node.server.mark_client_teardown_only(client);
-        return Some(first_err);
-    }
-    drop_mem_mapper_client(client, KERNEL_MODESET_OWNER);
-    None
 }
 
 /// Frees a GSP-only modeset memory mirror (such as `0x0081` sysmem registered via

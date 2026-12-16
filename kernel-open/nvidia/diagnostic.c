@@ -273,6 +273,10 @@ static void __exit nvidia_rs_exit(void)
     nv_rs_modeset_dma_drain();
     nv_rs_sriov_reveal_exit();
     nv_rs_uvm_node_exit();
+    /* The PCI devices and their GSP-RM sessions are gone and their stop verdicts are
+     * recorded; drain parked display DMA buffers and VRAM tokens while RMAPI node state
+     * is still live so nv_rs_modeset_vram_free() can release quiesced VRAM allocations. */
+    nv_rs_modeset_dma_drain();
     nv_rs_rmapi_node_exit();
     nv_rs_event_workqueue_destroy();
     /* No retained delayed item can coexist with module exit: each owns a pin.

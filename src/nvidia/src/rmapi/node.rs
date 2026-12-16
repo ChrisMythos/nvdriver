@@ -1449,6 +1449,63 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    /// Authorizes `req_caller` against RM's ownership/sharing policy (`Server::may_share`)
+    /// and atomically duplicates a `Kind::SemaphoreSurface` (`0x00da`) handle into
+    /// the kernel modeset client `(dst_client, dst_parent, dst_handle)`.
+    ///
+    /// Evaluating `req_caller` before invoking `dup_object` as `KERNEL_MODESET_OWNER`
+    /// prevents render-node callers from aliasing another process's live semaphore
+    /// surface by guessing numeric `(hClient, hObject)` handles, and eliminates any
+    /// TOCTOU gap between authorization and duplication.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dup_semsurf_for_modeset(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        req_caller: &Caller,
+        gpu_id: u32,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: u32,
+        src_client: u32,
+        src_handle: u32,
+    ) -> NvStatus {
+        if dst_client == 0
+            || dst_parent == 0
+            || dst_handle == 0
+            || src_client == 0
+            || src_handle == 0
+        {
+            return status::INVALID_ARGUMENT;
+        }
+        if let Err(st) = self.server.may_share(req_caller, src_client, src_handle) {
+            return st;
+        }
+        let Some(src_entry) = self.classes.find(src_client, src_handle) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if src_entry.kind != Kind::SemaphoreSurface {
+            return status::INVALID_OBJECT_HANDLE;
+        }
+        if gpu_id != 0 && src_entry.gpu_id != 0 && src_entry.gpu_id != gpu_id {
+            return status::INVALID_OBJECT_HANDLE;
+        }
+        let mut top = [0u8; 28];
+        set_word(&mut top, 0, dst_client);
+        set_word(&mut top, 4, dst_parent);
+        set_word(&mut top, 8, dst_handle);
+        set_word(&mut top, 12, src_client);
+        set_word(&mut top, 16, src_handle);
+        let modeset_caller = Caller {
+            owner: super::server::KERNEL_MODESET_OWNER,
+            pid: 0,
+            admin: true,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        self.dup_object(os, engine, &modeset_caller, &mut top)
+    }
+
     /// `NV_ESC_RM_SHARE` (`_nv000663rm`, NVOS57_PARAMETERS): records/validates share policy.
     fn share_object(&mut self, caller: &Caller, top: &[u8]) -> NvStatus {
         let client = word(top, 0);

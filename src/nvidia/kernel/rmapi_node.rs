@@ -6926,6 +6926,67 @@ pub(crate) unsafe fn read_modeset_semsurf_value(
     }
 }
 
+/// Authorizes the calling userspace process against RM's ownership/sharing policy
+/// (`Server::may_share`) and atomically duplicates a `Kind::SemaphoreSurface` (`0x00da`)
+/// handle `(src_client, src_handle)` into `(dst_client, dst_parent, dst_handle)` under
+/// `nv_rs_rmapi_lock` (zero TOCTOU between share check and dup).
+///
+/// Returns `0` on success, `-1` (`-EPERM`) on `INSUFFICIENT_PERMISSIONS`, `-2` (`-ENOENT`)
+/// on `OBJECT_NOT_FOUND`, `-12` (`-ENOMEM`) on resource exhaustion, `-19` (`-ENODEV`) if RM
+/// is inactive, or `-22` (`-EINVAL`) on invalid handle/class/GPU mismatch.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` order).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn modeset_semsurf_import_dup(
+    gpu_id: u32,
+    dst_client: u32,
+    dst_parent: u32,
+    dst_handle: u32,
+    src_client: u32,
+    src_handle: u32,
+) -> i32 {
+    unsafe {
+        let node_ptr = RMAPI_NODE_PTR;
+        if !valid(node_ptr) {
+            return -19; // -ENODEV
+        }
+        // Evaluate the requesting userspace process (tgid / CAP_SYS_ADMIN / NV_ESC_RM_SHARE),
+        // never matching kernel-internal clients (owner = u64::MAX).
+        let req_caller = Caller {
+            owner: u64::MAX,
+            pid: nv_rs_current_tgid(),
+            admin: nv_rs_os_capable_admin(),
+            gpu_access: 0,
+            pinned: false,
+        };
+        let st = (&mut *node_ptr).dup_semsurf_for_modeset(
+            &mut KernelOs,
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            &req_caller,
+            gpu_id,
+            dst_client,
+            dst_parent,
+            dst_handle,
+            src_client,
+            src_handle,
+        );
+        if st == nv_rs_core::rmapi::status::OK {
+            crate::gsp_route::register_fast_semsurf(&*node_ptr, dst_client, dst_handle);
+            0
+        } else if st == nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS {
+            -1 // -EPERM
+        } else if st == nv_rs_core::rmapi::status::OBJECT_NOT_FOUND {
+            -2 // -ENOENT
+        } else if st == nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES {
+            -12 // -ENOMEM
+        } else {
+            EINVAL
+        }
+    }
+}
+
 /// Resolves the CPU-accessible BAR1 physical address for `[vram_offset, vram_offset + size)`
 /// on `gpu_id`, returning `0` on success, `-19` (`-ENODEV`) if `gpu_id` is unknown,
 /// `-22` (`-EINVAL`) on invalid range, or `-34` (`-ERANGE`) if outside the BAR1 window.
