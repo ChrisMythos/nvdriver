@@ -1480,11 +1480,19 @@ pub(crate) fn pre(
                 unpublish_fast_semsurf(client, object);
             }
         }
-        let caller_owns_client = node.server.client_owner(client) == Some(owner)
-            || find_owned_root_any(client, owner).is_some();
+        let has_native_client = node.server.client_owner(client) == Some(owner);
+        let caller_owns_client = has_native_client || find_owned_root_any(client, owner).is_some();
         if object == client && owner == KERNEL_MODESET_OWNER && caller_owns_client {
             if let Some(st) = pre_free_modeset_client(node, client) {
                 wr(top, 12, st);
+                return Some(0);
+            }
+            // Firmware confirmed teardown of the kernel-modeset root and its mirrors are now
+            // dropped. If the native client is already gone (retained-root retry after native
+            // teardown), report NV_OK directly rather than letting native FREE return
+            // INVALID_OBJECT_HANDLE with no mirror left for `post()` to convert to success.
+            if !has_native_client {
+                wr(top, 12, 0);
                 return Some(0);
             }
             return None;
@@ -11337,9 +11345,10 @@ fn pre_free_modeset_gsp_mem(
             }
         }
         None => {
-            purge_and_unbind_modeset(None, Some(m.gpu), client, object);
-            drop_subtree(&mut node.gpu_nice, None, false, m.gpu, client, object);
-            0
+            // Fail closed when the GPU session is absent (e.g. QUARANTINED after an unconfirmed
+            // DMA stop): retain the kernel-owned mirror and modeset tracking and return
+            // ST_INVALID_STATE so KMS keeps the handle and DMA backing alive.
+            ST_INVALID_STATE
         }
     };
     Some(st)
