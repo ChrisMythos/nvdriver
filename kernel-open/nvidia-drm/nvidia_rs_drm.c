@@ -5280,9 +5280,9 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 			goto err_cleanup;
 		}
 		drm_connector_helper_add(&nv_conn->base, &nv_rs_conn_helper_funcs);
-		/* In readonly_probe=1 mode IRQ callbacks stay disabled so display BAR0
-		 * is never touched; use DRM connector polling (refreshing status via
-		 * read-only RM query_connectors) so hotplug/unplug notifications work. */
+		/* In readonly_probe=1 mode vblank IRQ callbacks stay disabled so display
+		 * BAR0 is never touched; keep DRM connector polling enabled alongside
+		 * hotplug notifications so read-only RM query_connectors refreshes status. */
 		nv_conn->base.polled = readonly_probe
 					       ? (DRM_CONNECTOR_POLL_CONNECT |
 						  DRM_CONNECTOR_POLL_DISCONNECT)

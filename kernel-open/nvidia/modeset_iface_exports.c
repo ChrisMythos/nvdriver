@@ -6,12 +6,14 @@
  * standalone nvidia_rs_modeset_bridge.ko module to expose nvidia_get_rm_ops with
  * the exact 580.178.04 C prototype and CONFIG_MODVERSIONS CRC to stock
  * nvidia-modeset.ko and nvidia-drm.ko. */
+#include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -759,6 +761,22 @@ static void nv_rs_retained_mem_release(struct nv_rs_modeset_retained_mem *m)
 			m->vram_token = 0;
 		}
 	} else {
+		/* Unmap any retained DMA scatter-gather table and drop its device
+		 * reference before dropping page references / RM sysmem pin token,
+		 * matching kms_release_sysmem_dma() -> kms_release_sysmem_pages(). */
+		if (m->sysmem_dma_sgt) {
+			if (m->sysmem_dma_dev)
+				dma_unmap_sgtable(m->sysmem_dma_dev,
+						  m->sysmem_dma_sgt,
+						  DMA_TO_DEVICE, 0);
+			sg_free_table(m->sysmem_dma_sgt);
+			kfree(m->sysmem_dma_sgt);
+			m->sysmem_dma_sgt = NULL;
+		}
+		if (m->sysmem_dma_dev) {
+			put_device(m->sysmem_dma_dev);
+			m->sysmem_dma_dev = NULL;
+		}
 		/* Drop page references before releasing the RM sysmem pin token so
 		 * imported 0x003e pages cannot return to the pool while referenced. */
 		if (m->pages) {

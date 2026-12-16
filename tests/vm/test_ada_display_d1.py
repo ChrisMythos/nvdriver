@@ -794,7 +794,7 @@ int run_tests(void) {
         self.assertIn("kms_hw_blank_window_sync(dev, head, win_ctrl, true)", commit_fn)
         self.assertIn("NVDISP_HEAD_SET_CTX_OLUT", commit_fn)
         self.assertIn("NVDISP_WIN_SET_CTX_ILUT", commit_fn)
-        self.assertIn("if (do_modeset ? need_ilut : (need_ilut != hs->hw_ilut_armed))", commit_fn)
+        self.assertIn("if (do_modeset ? need_ilut : (hs->hw_ilut_dirty || need_ilut != hs->hw_ilut_armed))", commit_fn)
         self.assertIn("nvdisp_win_present_control(commit->tearing != 0)", commit_fn)
         open_fn = extract_function(ms, "static int kms_open_device(")
         self.assertIn("kms_init_default_lut(dev);", open_fn)
@@ -1032,6 +1032,7 @@ struct nv_rs_kms_head_state {{
     bool hw_win_blanked;
     bool hw_disable_pending;
     bool hw_ilut_armed;
+    bool hw_ilut_dirty;
     bool hw_crc_disarm_pending;
     bool hw_win_latch_pending;
     bool hw_cur_latch_pending;
@@ -2852,7 +2853,7 @@ static inline void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) {{
 }}
 struct nv_rs_kms_head_state {{
     bool hw_active; bool hw_modeset_retry; bool hw_win_owned; bool hw_win_blanked;
-    bool hw_disable_pending; bool hw_detach_pending; bool hw_ilut_armed; bool hw_crc_disarm_pending;
+    bool hw_disable_pending; bool hw_detach_pending; bool hw_ilut_armed; bool hw_ilut_dirty; bool hw_crc_disarm_pending;
     bool hw_win_latch_pending; bool hw_cur_latch_pending;
     bool crc_notifier_ready; u32 crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
@@ -3752,7 +3753,7 @@ struct nv_rs_kms_head_commit {{
 }};
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_modeset_retry, hw_win_owned, hw_win_blanked, hw_disable_pending;
-    bool hw_ilut_armed, hw_crc_disarm_pending, hw_win_latch_pending, hw_cur_latch_pending;
+    bool hw_ilut_armed, hw_ilut_dirty, hw_crc_disarm_pending, hw_win_latch_pending, hw_cur_latch_pending;
     bool hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_pending_cleanup_dpy_mask, hw_dpy_id, hw_sor, hw_sor_proto, hw_fb_format, hw_cursor_w;
     u32 hw_latch_win_hi, hw_latch_win_lo, hw_latch_win_ctx, hw_latch_win_off;
@@ -3787,17 +3788,18 @@ struct nv_rs_kms_device {{
 static bool readonly_probe = false;
 static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *d) {{ return d->caps.core_channel_class >= 0xc97dU; }}
 
-enum ev_kind {{ EV_OWNER_NONE = 1, EV_OWNER_ATTACH = 2, EV_WIN_BLANK = 3, EV_CORE_MODESET_OWNER = 4, EV_CORE_DETACH = 5 }};
+enum ev_kind {{ EV_OWNER_NONE = 1, EV_OWNER_ATTACH = 2, EV_WIN_BLANK = 3, EV_CORE_MODESET_OWNER = 4, EV_CORE_DETACH = 5, EV_WIN_ILUT_ARM = 6 }};
 static int events[64];
 static int ev_len;
 static int idle_fail_at = -1;
+static int win_idle_fail = 0;
 static int core_idle_seq;
 static u32 last_core_win_owner_val = 0xffffffffU;
 static int core_pb_buf, win_pb_buf;
 static u8 fake_bar0[0x20000];
 
 static void reset_trace(void) {{
-    ev_len = 0; idle_fail_at = -1; core_idle_seq = 0; last_core_win_owner_val = 0xffffffffU;
+    ev_len = 0; idle_fail_at = -1; win_idle_fail = 0; core_idle_seq = 0; last_core_win_owner_val = 0xffffffffU;
 }}
 static bool nvdisp_pb_make_room(void *ctrl, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 need) {{
     (void)ctrl;(void)pb;(void)put;(void)need; return true;
@@ -3815,6 +3817,9 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
     if (pb->cpu_va == &core_pb_buf && m == (NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_DISPLAY_ID0) && d == 0U) {{
         if (ev_len < 64) events[ev_len++] = EV_CORE_DETACH;
     }}
+    if (pb->cpu_va == &win_pb_buf && m == NVDISP_WIN_SET_CTX_ILUT && d != 0U) {{
+        if (ev_len < 64) events[ev_len++] = EV_WIN_ILUT_ARM;
+    }}
     if (pb->cpu_va == &win_pb_buf && m == NVDISP_WIN_UPDATE) {{
         if (ev_len < 64) events[ev_len++] = EV_WIN_BLANK;
     }}
@@ -3825,6 +3830,8 @@ static bool nvdisp_pb_wait_idle(void *ctrl, u32 put) {{
     if (ctrl == fake_bar0) {{
         int seq = core_idle_seq++;
         if (idle_fail_at == seq) return false;
+    }} else if (win_idle_fail) {{
+        return false;
     }}
     return true;
 }}
@@ -3958,6 +3965,46 @@ int run_tests(void) {{
         if (!saw_detach) return 15;
     }}
 
+    /* 2d. Timed-out primary-only Window blank invalidates cached ILUT state:
+     * hw_ilut_dirty is set, a subsequent tearing flip is rejected (-EINVAL),
+     * and the next same-mode synchronous integer flip MUST reprogram ILUT. */
+    {{
+        struct nv_rs_kms_memory fb = {{ .rm_ctxdma_handle = 0xbb0001U }};
+        int saw_ilut_arm = 0;
+
+        dev.heads[0].hw_active = true;
+        dev.heads[0].hw_win_owned = true;
+        dev.heads[0].hw_win_blanked = false;
+        dev.heads[0].hw_ilut_armed = true;
+        dev.heads[0].hw_ilut_dirty = false;
+        dev.heads[0].hw_dpy_id = 0x2000U;
+        dev.heads[0].hw_mode = c.mode;
+        memset(&c, 0, sizeof(c));
+        c.head = 0U; c.enable = 1U; c.dpy_id = 0x2000U; c.connector_type = NV_RS_KMS_CONN_DP;
+        c.mode = dev.heads[0].hw_mode;
+        c.fb_width = 0U; c.fb_height = 0U;
+        reset_trace();
+        win_idle_fail = 1;
+        if (kms_hw_commit_head(&dev, &c) != -EBUSY) return 16;
+        if (!dev.heads[0].hw_ilut_dirty) return 17;
+
+        /* Tearing integer flip must be rejected while hw_ilut_dirty is set. */
+        reset_trace();
+        c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 1920U * 4U;
+        c.primary_mem = &fb;
+        c.tearing = 1U;
+        if (kms_hw_commit_head(&dev, &c) != -EINVAL) return 18;
+
+        /* Same-mode synchronous integer flip must reprogram ILUT and clear hw_ilut_dirty. */
+        reset_trace();
+        c.tearing = 0U;
+        if (kms_hw_commit_head(&dev, &c) != 0) return 19;
+        for (i = 0; i < ev_len; i++) {{
+            if (events[i] == EV_WIN_ILUT_ARM) saw_ilut_arm = 1;
+        }}
+        if (!saw_ilut_arm || !dev.heads[0].hw_ilut_armed || dev.heads[0].hw_ilut_dirty) return 20;
+    }}
+
     return 0;
 }}
 """
@@ -4072,6 +4119,9 @@ static inline void iounmap(void *p) {{ (void)p; }}
 static inline void vunmap(void *p) {{ (void)p; }}
 
 struct page {{ int ref; }};
+struct sg_table {{ int mapped; }};
+struct device {{ int ref; }};
+#define DMA_TO_DEVICE 1
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; u64 dma_addr; u64 size; void *os_handle; bool retained; }};
 struct nv_rs_retained_dma {{ struct nv_rs_modeset_dma_buf buf; u32 gpu_id; u32 h_client; struct list_head link; }};
 struct nv_rs_modeset_dma_handle {{ u32 id; struct nv_rs_retained_dma *park; }};
@@ -4089,7 +4139,19 @@ struct nv_rs_settled_dsc_cleanup {{
 static struct nv_rs_settled_dsc_cleanup nv_rs_settled_dsc_cleanups[NV_RS_KMS_MAX_GPUS];
 
 static int dma_freed_cnt, vram_freed_cnt, page_put_cnt, pin_rel_cnt, rm_free_calls;
+static int dma_unmap_cnt, sg_free_cnt, dev_put_cnt;
 static int page_put_before_pin_rel_ok = 1;
+static int dma_unmap_before_page_put_ok = 1;
+static void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt, int dir, unsigned long attrs) {{
+    (void)dir; (void)attrs;
+    if (page_put_cnt != 0 || pin_rel_cnt != 0) dma_unmap_before_page_put_ok = 0;
+    if (dev && sgt) {{ sgt->mapped = 0; dma_unmap_cnt++; }}
+}}
+static void sg_free_table(struct sg_table *sgt) {{ if (sgt) sg_free_cnt++; }}
+static void put_device(struct device *dev) {{
+    if (page_put_cnt != 0 || pin_rel_cnt != 0) dma_unmap_before_page_put_ok = 0;
+    if (dev) {{ dev->ref--; dev_put_cnt++; }}
+}}
 static u32 mock_rm_free_st = 0x65U;
 struct mock_pin_entry {{
     u64 tok;
@@ -4182,6 +4244,8 @@ struct nv_rs_kms_mem_entry {{
     struct list_head link;
     struct nv_rs_kms_memory mem;
     struct nv_rs_modeset_retained_mem *park;
+    struct sg_table *sysmem_dma_sgt;
+    struct device *sysmem_dma_dev;
 }};
 struct nv_rs_kms_head_state {{ struct nv_rs_modeset_dma_buf crc_notifier_buf; }};
 struct nv_rs_kms_retained_session {{
@@ -4291,6 +4355,10 @@ static struct nv_rs_kms_device *make_retained_dev(u32 gpu_id, u32 h_client, stru
     sys->mem.page_count = 2;
     sys->mem.sysmem_pin_token = next_pin_tok++;
     mock_pin_register(sys->mem.sysmem_pin_token, p0, p1);
+    sys->sysmem_dma_sgt = (struct sg_table *)calloc(1, sizeof(*sys->sysmem_dma_sgt));
+    sys->sysmem_dma_sgt->mapped = 1;
+    sys->sysmem_dma_dev = (struct device *)calloc(1, sizeof(*sys->sysmem_dma_dev));
+    sys->sysmem_dma_dev->ref = 1;
     INIT_LIST_HEAD(&sys->link);
     list_add_tail(&sys->link, &d->deferred_free_list);
     return d;
@@ -4335,6 +4403,7 @@ int run_tests(void) {{
         if ((cs | cf | cfr | cpo) != 0U) return 25;
     }}
     if (dma_freed_cnt != 4 || vram_freed_cnt != 1 || page_put_cnt != 2 || pin_rel_cnt != 1) return 8;
+    if (dma_unmap_cnt != 1 || sg_free_cnt != 1 || dev_put_cnt != 1 || !dma_unmap_before_page_put_ok) return 26;
     if (!page_put_before_pin_rel_ok || p0.ref != 0 || p1.ref != 0) return 9;
     if (!list_empty(&nv_rs_retained_dma_list) || !list_empty(&nv_rs_retained_mem_list)) return 10;
 
@@ -4342,7 +4411,9 @@ int run_tests(void) {{
      * with positive stop evidence releases all backing via nv_rs_modeset_dma_drain()
      * without touching RM. */
     dma_freed_cnt = vram_freed_cnt = page_put_cnt = pin_rel_cnt = rm_free_calls = 0;
+    dma_unmap_cnt = sg_free_cnt = dev_put_cnt = 0;
     page_put_before_pin_rel_ok = 1;
+    dma_unmap_before_page_put_ok = 1;
     d = make_retained_dev(0x20U, 0xc1e00020U, &p2, &p3);
     list_add_tail(&d->link, &nv_rs_kms_retained_devices);
     nv_rs_modeset_exit();
@@ -4362,7 +4433,8 @@ int run_tests(void) {{
 
         nv_rs_modeset_dma_note_gpu_quiescence(0x20U, false);
         nv_rs_modeset_dma_drain();
-        if (dma_freed_cnt != 0 || vram_freed_cnt != 0 || page_put_cnt != 0 || pin_rel_cnt != 0) return 11;
+        if (dma_freed_cnt != 0 || vram_freed_cnt != 0 || page_put_cnt != 0 || pin_rel_cnt != 0 ||
+            dma_unmap_cnt != 0 || sg_free_cnt != 0 || dev_put_cnt != 0) return 11;
         if (p2.ref != 1 || p3.ref != 1) return 12;
         if (!list_empty(&nv_rs_retained_dma_list) || !list_empty(&nv_rs_retained_mem_list)) return 13;
         for (int i = 0; i < unconf_dma_cnt; i++) {{
@@ -4373,7 +4445,8 @@ int run_tests(void) {{
                 if (!unconf_mems[i]->vram_token) return 18;
             }} else {{
                 if (!unconf_mems[i]->pages || unconf_mems[i]->page_count != 2U ||
-                    !unconf_mems[i]->sysmem_pin_token) return 19;
+                    !unconf_mems[i]->sysmem_pin_token ||
+                    !unconf_mems[i]->sysmem_dma_sgt || !unconf_mems[i]->sysmem_dma_dev) return 19;
             }}
         }}
         /* Test-only fixture disposal: preserve fail-closed driver behavior while
@@ -4388,6 +4461,8 @@ int run_tests(void) {{
         for (int i = 0; i < unconf_mem_cnt; i++) {{
             if (!unconf_mems[i]->is_vidmem) {{
                 mock_pin_forget(unconf_mems[i]->sysmem_pin_token);
+                free(unconf_mems[i]->sysmem_dma_sgt);
+                free(unconf_mems[i]->sysmem_dma_dev);
                 free(unconf_mems[i]->pages);
             }}
             free(unconf_mems[i]);
@@ -4395,6 +4470,7 @@ int run_tests(void) {{
     }}
 
     page_put_before_pin_rel_ok = 1;
+    dma_unmap_before_page_put_ok = 1;
     d = make_retained_dev(0x30U, 0xc1e00030U, &p4, &p5);
     list_add_tail(&d->link, &nv_rs_kms_retained_devices);
     nv_rs_modeset_exit();
@@ -4402,6 +4478,8 @@ int run_tests(void) {{
     nv_rs_modeset_dma_drain();
     if (rm_free_calls != 0 || dma_freed_cnt != 4 || vram_freed_cnt != 1 ||
         page_put_cnt != 2 || pin_rel_cnt != 1 || !page_put_before_pin_rel_ok ||
+        dma_unmap_cnt != 1 || sg_free_cnt != 1 || dev_put_cnt != 1 ||
+        !dma_unmap_before_page_put_ok ||
         p4.ref != 0 || p5.ref != 0) return 14;
 
     /* 3b2. Confirmed GPU stop in nv_rs_modeset_dma_reclaim() releases backing AND publishes
@@ -4637,6 +4715,9 @@ static inline void kfree(void *p) {{ free(p); }}
 static inline void kvfree(void *p) {{ free(p); }}
 
 struct page {{ int ref; }};
+struct sg_table {{ int mapped; }};
+struct device {{ int ref; }};
+#define DMA_TO_DEVICE 1
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; u64 dma_addr; u64 size; void *os_handle; bool retained; }};
 struct nv_rs_retained_dma {{ struct nv_rs_modeset_dma_buf buf; u32 gpu_id; u32 h_client; struct list_head link; }};
 struct nv_rs_modeset_dma_handle {{ u32 id; struct nv_rs_retained_dma *park; }};
@@ -4667,6 +4748,9 @@ static void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *b, u32 g, u32 c
 static void nv_rs_modeset_vram_free(u32 g, u64 tok) {{ (void)g; if (tok) vram_freed_cnt++; }}
 static void put_page(struct page *p) {{ if (p) p->ref--; }}
 static void nv_rs_rmapi_os_release_kms_pages(u64 tok) {{ (void)tok; }}
+static void dma_unmap_sgtable(struct device *d, struct sg_table *s, int dir, unsigned long a) {{ (void)d;(void)s;(void)dir;(void)a; }}
+static void sg_free_table(struct sg_table *s) {{ (void)s; }}
+static void put_device(struct device *d) {{ (void)d; }}
 static void nv_rs_modeset_op(void *sp, void *cmd_p) {{
     struct nv_rs_rm_free_cmd *c = (struct nv_rs_rm_free_cmd *)cmd_p;
     (void)sp;
@@ -4700,6 +4784,8 @@ struct nv_rs_kms_mem_entry {{
     struct list_head link;
     struct nv_rs_kms_memory mem;
     struct nv_rs_modeset_retained_mem *park;
+    struct sg_table *sysmem_dma_sgt;
+    struct device *sysmem_dma_dev;
 }};
 struct nv_rs_kms_mode_timings {{ u32 unused; }};
 struct nv_rs_kms_head_commit {{ u32 unused; }};
@@ -4712,7 +4798,7 @@ struct nv_rs_kms_head_state {{
     struct list_head vblank_waiters;
     u32 vblank_seq, flip_seq;
     bool hw_active, hw_modeset_retry, hw_win_owned, hw_win_blanked, hw_disable_pending, hw_detach_pending;
-    bool hw_ilut_armed, hw_crc_disarm_pending, hw_win_latch_pending, hw_cur_latch_pending, hw_dsc_enabled;
+    bool hw_ilut_armed, hw_ilut_dirty, hw_crc_disarm_pending, hw_win_latch_pending, hw_cur_latch_pending, hw_dsc_enabled;
     struct {{ u32 unused; }} hw_dsc_plan;
     u32 hw_dpy_id, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, hw_pending_cleanup_dpy_mask;
     u64 hw_cursor_handle_id;
@@ -5067,17 +5153,18 @@ int run_tests(void) {{
     kms_close_device(reopened);
     reopened = NULL;
 
-    /* 1g. readonly_probe=1 must NOT register hotplug or vblank IRQ callbacks
-     * (which would call set_vblank_intr() / touch Display FE BAR0); normal
-     * !readonly_probe opens still register hotplug + per-head vblank callbacks. */
+    /* 1g. readonly_probe=1 registers the hotplug callback (kind=1 does not
+     * call set_vblank_intr() or touch Display FE BAR0) so NVKMS DPY_CHANGED
+     * subscribers still wake, while keeping vblank IRQ registration disabled;
+     * normal !readonly_probe opens register hotplug + per-head vblank callbacks. */
     mock_rm_free_st = 0U;
     irq_reg_calls = 0;
     irq_reg_hotplug_calls = 0;
     irq_reg_vblank_calls = 0;
     readonly_probe = true;
     if (kms_open_device(0x17U, &reopened) != 0 || reopened == NULL) return 33;
-    if (!reopened->rm_open || irq_reg_calls != 0 || irq_reg_hotplug_calls != 0 ||
-        irq_reg_vblank_calls != 0 || reopened->hotplug_irq_slot != -1 ||
+    if (!reopened->rm_open || irq_reg_calls != 1 || irq_reg_hotplug_calls != 1 ||
+        irq_reg_vblank_calls != 0 || reopened->hotplug_irq_slot < 0 ||
         reopened->heads[0].vblank_irq_slot != -1 || reopened->heads[1].vblank_irq_slot != -1)
         return 34;
     kms_close_device(reopened);

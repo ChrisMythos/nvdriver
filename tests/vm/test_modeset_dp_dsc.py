@@ -1844,6 +1844,7 @@ struct nv_rs_kms_head_state {
     bool hw_win_blanked;
     bool hw_disable_pending;
     bool hw_ilut_armed;
+    bool hw_ilut_dirty;
     bool hw_crc_disarm_pending;
     bool hw_win_latch_pending;
     bool hw_cur_latch_pending;
@@ -3874,7 +3875,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     bool hw_modeset_retry, hw_disable_pending, hw_crc_disarm_pending, hw_win_blanked, hw_win_owned;
-    bool hw_ilut_armed, hw_win_latch_pending, hw_cur_latch_pending;
+    bool hw_ilut_armed, hw_ilut_dirty, hw_win_latch_pending, hw_cur_latch_pending;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_latch_win_hi, hw_latch_win_lo, hw_latch_win_ctx, hw_latch_win_off;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;

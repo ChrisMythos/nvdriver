@@ -15,6 +15,7 @@
 #endif
 
 struct sg_table;
+struct device;
 struct module;
 
 #define NV_RS_KMS_MAX_GPUS        32
@@ -179,6 +180,8 @@ struct nv_rs_modeset_retained_mem {
 	struct page **pages;
 	u32 page_count;
 	u64 sysmem_pin_token;
+	struct sg_table *sysmem_dma_sgt;
+	struct device *sysmem_dma_dev;
 	/* Pending display-quiesce / unconfirmed-scanout / DSC-FEC / power-off
 	 * masks carried across modeset unload while root RM_FREE remained unconfirmed. */
 	u32 unquiesced_dpy_mask;

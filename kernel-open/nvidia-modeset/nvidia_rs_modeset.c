@@ -890,6 +890,7 @@ struct nv_rs_kms_head_state {
 	bool hw_win_blanked;
 	bool hw_disable_pending;
 	bool hw_ilut_armed;
+	bool hw_ilut_dirty;
 	bool hw_crc_disarm_pending;
 	bool hw_win_latch_pending;
 	u32  hw_latch_win_hi;
@@ -2559,18 +2560,23 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	    dev->caps.core_channel_class < 0xc97dU)
 		kms_init_default_lut(dev);
 
-	/* Skip IRQ callback registration in readonly_probe=1 mode so D0b probes
-	 * never call set_vblank_intr() or touch Display FE BAR0 interrupt regs. */
-	if (dev->rm_open && !readonly_probe) {
+	/* Register hotplug callback even in readonly_probe=1 mode (kind=1 only
+	 * subscribes to GSP hotplug notifications and never calls set_vblank_intr()
+	 * or writes Display FE BAR0 interrupt regs), so NVKMS DPY_CHANGED
+	 * subscribers still wake on hotplug/unplug. Keep vblank IRQ registration
+	 * disabled in readonly_probe=1 mode. */
+	if (dev->rm_open) {
 		dev->hotplug_irq_slot = nv_rs_modeset_register_irq_callback(
 			1, gpu_id, 0xffffffffU, 0,
 			(unsigned long)kms_hotplug_irq_trampoline,
 			(unsigned long)dev);
-		for (i = 0; i < (int)dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
-			dev->heads[i].vblank_irq_slot = nv_rs_modeset_register_irq_callback(
-				2, gpu_id, (u32)i, 0,
-				(unsigned long)kms_vblank_irq_trampoline,
-				(unsigned long)dev);
+		if (!readonly_probe) {
+			for (i = 0; i < (int)dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+				dev->heads[i].vblank_irq_slot = nv_rs_modeset_register_irq_callback(
+					2, gpu_id, (u32)i, 0,
+					(unsigned long)kms_vblank_irq_trampoline,
+					(unsigned long)dev);
+			}
 		}
 	}
 
@@ -3013,6 +3019,7 @@ static int kms_teardown_hw_client(struct nv_rs_kms_device *dev)
 		dev->heads[i].hw_disable_pending = false;
 		dev->heads[i].hw_detach_pending = false;
 		dev->heads[i].hw_ilut_armed = false;
+		dev->heads[i].hw_ilut_dirty = false;
 		dev->heads[i].hw_crc_disarm_pending = false;
 		dev->heads[i].hw_win_latch_pending = false;
 		dev->heads[i].hw_cur_latch_pending = false;
@@ -7227,25 +7234,38 @@ static bool kms_hw_blank_window_sync(struct nv_rs_kms_device *dev, u32 head,
 	kms_hw_push_win_update(dev, head, 0U, 0U);
 	nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
 	idle_ok = nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]);
-	if (!idle_ok)
+	if (!idle_ok) {
+		if (has_ilut)
+			dev->heads[head].hw_ilut_dirty = true;
 		return false;
+	}
 	if (dev->disp_bar0) {
 		void __iomem *win_armed = dev->disp_bar0 + NVDISP_WIN_ARMED_BAR0_BASE +
 					  head * NV_UDISP_CHANNEL_STRIDE;
 		u32 iso_off = (dev->caps.window_channel_class >= 0xc97eU) ?
 			      NVDISP_WIN_SET_SURF_LO_ISO0 : NVDISP_WIN_SET_CTX_DMA_ISO0;
 
-		if (!nvdisp_poll_armed_eq(win_armed + iso_off, 0xffffffffU, 0U))
+		if (!nvdisp_poll_armed_eq(win_armed + iso_off, 0xffffffffU, 0U)) {
+			if (has_ilut)
+				dev->heads[head].hw_ilut_dirty = true;
 			return false;
+		}
 		if (has_ilut &&
 		    !nvdisp_poll_armed_eq(win_armed + NVDISP_WIN_SET_CTX_ILUT,
-					  0xffffffffU, 0U))
+					  0xffffffffU, 0U)) {
+			dev->heads[head].hw_ilut_dirty = true;
 			return false;
+		}
 		if (clear_bypass &&
 		    !nvdisp_poll_armed_eq(win_armed + NVDISP_WIN_SET_COMP_CONTROL,
-					  NVDISP_WIN_COMP_BYPASS_BIT, 0U))
+					  NVDISP_WIN_COMP_BYPASS_BIT, 0U)) {
+			if (has_ilut)
+				dev->heads[head].hw_ilut_dirty = true;
 			return false;
+		}
 	}
+	if (has_ilut)
+		dev->heads[head].hw_ilut_dirty = false;
 	return true;
 }
 
@@ -7605,10 +7625,12 @@ static int kms_hw_disable_head(struct nv_rs_kms_device *dev, u32 head,
 	    dev->win_ready[head] && dev->win_pb[head].cpu_va != NULL) {
 		if (!kms_hw_blank_window_sync(dev, head, win_ctrl, false)) {
 			hs->hw_disable_pending = true;
+			hs->hw_ilut_dirty = true;
 			return -EBUSY;
 		}
 		hs->hw_win_blanked = true;
 		hs->hw_ilut_armed = false;
+		hs->hw_ilut_dirty = false;
 	}
 
 	/* Resolve any pending one-shot CRC disarm before Core detach (prevents C77D State Error 0x43). */
@@ -7683,6 +7705,7 @@ static int kms_hw_disable_head(struct nv_rs_kms_device *dev, u32 head,
 	hs->hw_win_blanked = false;
 	hs->hw_disable_pending = false;
 	hs->hw_ilut_armed = false;
+	hs->hw_ilut_dirty = false;
 	hs->hw_win_latch_pending = false;
 	hs->hw_cur_latch_pending = false;
 	hs->hw_dpy_id = 0;
@@ -7752,10 +7775,12 @@ static int kms_hw_disable_head_commit(struct nv_rs_kms_device *dev, u32 head,
 		    dev->win_ready[head] && dev->win_pb[head].cpu_va != NULL) {
 			if (!kms_hw_blank_window_sync(dev, head, win_ctrl, false)) {
 				hs->hw_disable_pending = true;
+				hs->hw_ilut_dirty = true;
 				return -EBUSY;
 			}
 			hs->hw_win_blanked = true;
 			hs->hw_ilut_armed = false;
+			hs->hw_ilut_dirty = false;
 		}
 		if (hs->hw_crc_disarm_pending &&
 		    !kms_hw_disarm_crc_sync(dev, head, hbase, core_ctrl)) {
@@ -7878,6 +7903,7 @@ static int kms_hw_disable_head_commit(struct nv_rs_kms_device *dev, u32 head,
 		hs->hw_win_blanked = false;
 		hs->hw_disable_pending = false;
 		hs->hw_ilut_armed = false;
+		hs->hw_ilut_dirty = false;
 		hs->hw_win_latch_pending = false;
 		hs->hw_cur_latch_pending = false;
 		hs->hw_dpy_id = 0;
@@ -8013,22 +8039,25 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	} else if (hs->hw_active && hs->hw_win_owned && !hs->hw_win_blanked &&
 		   commit->fb_width == 0 && dev->win_ready[head] &&
 		   dev->win_pb[head].cpu_va) {
-		if (!kms_hw_blank_window_sync(dev, head, win_ctrl, false))
+		if (!kms_hw_blank_window_sync(dev, head, win_ctrl, false)) {
+			hs->hw_ilut_dirty = true;
 			return -EBUSY;
+		}
 		hs->hw_win_blanked = true;
 		hs->hw_ilut_armed = false;
+		hs->hw_ilut_dirty = false;
 		hs->hw_win_latch_pending = false;
 	}
 	use_fp16_pipe = kms_uses_fp16_pipe(dev);
 
 	/* Changing the C57D..C87D Window ILUT requires NON_TEARING (avoids Window
-	 * STATE_ERROR 0x11). If an earlier failed synchronous flip left HW ILUT out
-	 * of sync with DRM's plane format, reject an async/tearing flip upfront so
-	 * it never silently degrades to NON_TEARING. */
+	 * STATE_ERROR 0x11). If an earlier failed synchronous flip or unconfirmed
+	 * Window blank left HW ILUT out of sync/untrusted, reject an async/tearing
+	 * flip upfront so it never silently degrades to NON_TEARING. */
 	if (will_flip && commit->tearing != 0 && use_fp16_pipe) {
 		bool need_ilut = !nvdisp_fourcc_is_fp16(commit->fb_format);
 
-		if (do_modeset ? need_ilut : (need_ilut != hs->hw_ilut_armed))
+		if (do_modeset ? need_ilut : (hs->hw_ilut_dirty || need_ilut != hs->hw_ilut_armed))
 			return -EINVAL;
 	}
 
@@ -8211,12 +8240,14 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (!kms_hw_blank_window_sync(dev, head, win_ctrl, true)) {
 				kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
 				hs->hw_modeset_retry = true;
+				hs->hw_ilut_dirty = true;
 				hs->hw_dsc_enabled = false;
 				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 				return -EBUSY;
 			}
 			hs->hw_win_blanked = true;
 			hs->hw_ilut_armed = false;
+			hs->hw_ilut_dirty = false;
 		}
 
 		/* Reserve Step-2 Window flip room and Core modeset (+ DSC PPS + post-OLUT cursor)
@@ -8457,7 +8488,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      (commit->primary_mem ? (commit->primary_mem->block_linear != 0) : false));
 		bool is_vid = commit->primary_mem ? (commit->primary_mem->is_vidmem != 0) : false;
 		bool need_ilut = use_fp16_pipe && !nvdisp_fourcc_is_fp16(commit->fb_format);
-		bool ilut_changing = use_fp16_pipe && (need_ilut != hs->hw_ilut_armed);
+		bool ilut_changing = use_fp16_pipe &&
+				     (hs->hw_ilut_dirty || need_ilut != hs->hw_ilut_armed);
 		u32 storage;
 		u64 addr = is_vid ? (commit->primary_mem->vram_offset + commit->fb_offset)
 				  : (commit->primary_dma_addr + commit->fb_offset);
@@ -8555,8 +8587,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_latch_win_ctx = commit->primary_mem->rm_ctxdma_handle;
 			hs->hw_latch_win_off = (u32)(commit->fb_offset >> 8);
 		}
-		if (ilut_changing)
+		if (ilut_changing) {
 			hs->hw_ilut_armed = need_ilut;
+			hs->hw_ilut_dirty = false;
+		}
 		/* For immediate tearing flips, give the window channel a brief chance
 		 * to consume UPDATE before returning so DRM's poll_head_latched can
 		 * confirm the latch and signal immediately; if still pending, DRM
@@ -13898,7 +13932,9 @@ static void kms_park_retained_device(struct nv_rs_kms_device *dev)
 		has_backing = (entry->mem.is_vidmem && entry->mem.vram_token != 0ULL) ||
 			      (!entry->mem.is_vidmem &&
 			       (entry->mem.pages != NULL ||
-				entry->mem.sysmem_pin_token != 0ULL));
+				entry->mem.sysmem_pin_token != 0ULL ||
+				entry->sysmem_dma_sgt != NULL ||
+				entry->sysmem_dma_dev != NULL));
 		if (has_backing || (h_client != 0U && !parked_any)) {
 			struct nv_rs_modeset_retained_mem *park = entry->park;
 
@@ -13917,9 +13953,13 @@ static void kms_park_retained_device(struct nv_rs_kms_device *dev)
 					park->pages = entry->mem.pages;
 					park->page_count = entry->mem.page_count;
 					park->sysmem_pin_token = entry->mem.sysmem_pin_token;
+					park->sysmem_dma_sgt = entry->sysmem_dma_sgt;
+					park->sysmem_dma_dev = entry->sysmem_dma_dev;
 					entry->mem.pages = NULL;
 					entry->mem.page_count = 0;
 					entry->mem.sysmem_pin_token = 0;
+					entry->sysmem_dma_sgt = NULL;
+					entry->sysmem_dma_dev = NULL;
 				}
 				if (has_unquiesced_masks && !masks_parked) {
 					park->unquiesced_dpy_mask = dev->unquiesced_dpy_mask;
