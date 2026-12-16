@@ -153,6 +153,21 @@ NV_RS_DRM_CONNECTOR_H := $(srctree)/include/drm/drm_connector.h
 ifeq ($(shell grep -q 'drm_connector_attach_vrr_capable_property' $(NV_RS_DRM_CONNECTOR_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_VRR_CAPABLE_PROP
 endif
+ifeq ($(shell grep -q 'drm_connector_attach_hdr_output_metadata_property' $(NV_RS_DRM_CONNECTOR_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_HDR_OUTPUT_METADATA
+endif
+ifeq ($(shell grep -q 'drm_connector_attach_colorspace_property' $(NV_RS_DRM_CONNECTOR_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_COLORSPACE_PROP
+endif
+ifeq ($(shell grep -A2 'drm_mode_create_dp_colorspace_property' $(NV_RS_DRM_CONNECTOR_H) 2>/dev/null | grep -q 'supported_colorspaces' && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_COLORSPACE_SUPPORTED_ARG
+endif
+ifeq ($(shell grep -q 'drm_connector_attach_max_bpc_property' $(NV_RS_DRM_CONNECTOR_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_MAX_BPC_PROP
+endif
+ifeq ($(shell grep -q 'drm_connector_set_link_status_property' $(NV_RS_DRM_CONNECTOR_H) 2>/dev/null && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_LINK_STATUS_PROP
+endif
 
 NV_RS_DRM_ATOMIC_HELPER_H := $(srctree)/include/drm/drm_atomic_helper.h
 ifeq ($(shell grep -q 'drm_atomic_helper_legacy_gamma_set' $(NV_RS_DRM_ATOMIC_HELPER_H) 2>/dev/null && echo y),y)

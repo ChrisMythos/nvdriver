@@ -241,6 +241,7 @@ struct nv_rs_kms_mode_timings {{
 }};
 struct nv_rs_dp_dsc_plan {{ u8 dsc_enabled; }};
 struct nv_rs_dp_link_prep {{ u32 dummy; }};
+struct nv_rs_kms_hdr_metadata {{ u8 enabled, eotf; u8 pad[42]; }};
 struct nv_rs_kms_vrr_cleanup {{ bool vrr_pending; bool power_off_pending; u32 head; }};
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_modeset_retry, hw_win_owned, hw_win_blanked, hw_disable_pending;
@@ -248,22 +249,25 @@ struct nv_rs_kms_head_state {{
     bool hw_scanout_armed, hw_sor_claimed;
     bool hw_ilut_armed, hw_ilut_dirty, hw_crc_disarm_pending, hw_win_latch_pending, hw_cur_latch_pending;
     bool hw_vrr_enabled, hw_vrr_dirty, lut_ready, color_programmed, hw_win_color_dirty, color_degamma_en;
-    bool hw_audio_active, crc_notifier_ready;
+    bool hw_audio_active, crc_notifier_ready, hdr_sdr_transitioning;
+    u8 hw_bpc, hw_colorspace;
     u16 hw_vrr_min_hz;
     int vblank_irq_slot;
     atomic64_t hw_vblank_seq;
     u32 hw_dpy_id, hw_sor, hw_sor_proto, hw_pending_cleanup_dpy_mask, lut_ctxdma;
+    u32 hw_conn_type;
     u32 hw_audio_cleanup_mask, hw_audio_dpy_id, hw_audio_cleanup_dpy_id;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u32 hw_cursor_w, hw_fb_format;
     u32 hw_latch_win_ctx, hw_latch_win_off, hw_latch_win_hi, hw_latch_win_lo, hw_latch_cur_ctx;
     u64 hw_cursor_handle_id, flip_seq;
     struct nv_rs_kms_mode_timings hw_mode;
+    struct nv_rs_kms_hdr_metadata hw_hdr;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
     struct nv_rs_dp_link_prep pending_dp_prep;
 }};
 struct nv_rs_kms_device {{
-    u32 gpu_id;
+    u32 gpu_id, dp_link_bad_mask;
     bool rm_open, rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     bool hw_teardown_unconfirmed, hw_quiescing, pci_removed;
     struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; }} caps;
@@ -277,8 +281,10 @@ struct nv_rs_kms_device {{
 struct nv_rs_kms_head_commit {{
     u32 head, dpy_id, connector_type, sor_index;
     u8 enable, tearing, vrr_enabled, primary_submitted, cursor_submitted;
+    u8 max_bpc, colorspace, hdr_changed, colorspace_changed;
     u16 vrr_min_hz;
     struct nv_rs_kms_mode_timings mode;
+    struct nv_rs_kms_hdr_metadata hdr;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     u32 fb_width, fb_height, fb_pitch, fb_format, fb_offset;
     u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
@@ -325,7 +331,11 @@ static bool kms_hw_disarm_crc_sync(struct nv_rs_kms_device *d, u32 h, u32 hb, vo
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool p) {{ (void)d;(void)hs;(void)p; }}
 static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d;(void)h;(void)hs;(void)c; }}
 static int kms_validate_mode_locked(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u32 sor, const struct nv_rs_kms_mode_timings *m, u32 fmt) {{ (void)d;(void)dpy;(void)ct;(void)sor;(void)m;(void)fmt; return 0; }}
-static bool nvdisp_fourcc_is_10bpc(u32 f) {{ (void)f; return false; }}
+static __attribute__((unused)) bool nvdisp_fourcc_is_10bpc(u32 f) {{ (void)f; return false; }}
+static bool kms_head_commit_wants_10bpc(const struct nv_rs_kms_head_commit *c) {{ (void)c; return false; }}
+static u32 kms_head_ctrl_or_val(const struct nv_rs_kms_device *d, const struct nv_rs_kms_mode_timings *m, u32 ct, u8 cs, bool b10) {{ (void)d;(void)m;(void)ct;(void)cs;(void)b10; return 1U; }}
+static void kms_head_update_hdr_colorspace(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d;(void)hs;(void)c; }}
+static void kms_apply_head_color_and_hdr_gsp(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool f) {{ (void)d;(void)hs;(void)f; }}
 static u32 nvdisp_fourcc_to_hw_fmt(u32 c, u32 f) {{ (void)c;(void)f; return 0xcfU; }}
 static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb, bool *conf) {{ (void)d;(void)dpy; if (conf) *conf = true; return fb; }}
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{ (void)d;(void)dpy;(void)ct;(void)hz; return 1U; }}
@@ -472,6 +482,7 @@ struct nv_rs_kms_mode_timings {{
 }};
 struct nv_rs_dp_dsc_plan {{ u8 dsc_enabled; }};
 struct nv_rs_dp_link_prep {{ u32 dummy; }};
+struct nv_rs_kms_hdr_metadata {{ u8 enabled, eotf; u8 pad[42]; }};
 struct nv_rs_kms_vrr_cleanup {{ bool vrr_pending; bool power_off_pending; u32 head; }};
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_modeset_retry, hw_win_owned, hw_win_blanked, hw_disable_pending;
@@ -479,22 +490,25 @@ struct nv_rs_kms_head_state {{
     bool hw_scanout_armed, hw_sor_claimed;
     bool hw_ilut_armed, hw_ilut_dirty, hw_crc_disarm_pending, hw_win_latch_pending, hw_cur_latch_pending;
     bool hw_vrr_enabled, hw_vrr_dirty, lut_ready, color_programmed, hw_win_color_dirty, color_degamma_en;
-    bool hw_audio_active, crc_notifier_ready;
+    bool hw_audio_active, crc_notifier_ready, hdr_sdr_transitioning;
+    u8 hw_bpc, hw_colorspace;
     u16 hw_vrr_min_hz;
     int vblank_irq_slot;
     atomic64_t hw_vblank_seq;
     u32 hw_dpy_id, hw_sor, hw_sor_proto, hw_pending_cleanup_dpy_mask, lut_ctxdma;
+    u32 hw_conn_type;
     u32 hw_audio_cleanup_mask, hw_audio_dpy_id, hw_audio_cleanup_dpy_id;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u32 hw_cursor_w, hw_fb_format;
     u32 hw_latch_win_ctx, hw_latch_win_off, hw_latch_win_hi, hw_latch_win_lo, hw_latch_cur_ctx;
     u64 hw_cursor_handle_id, flip_seq;
     struct nv_rs_kms_mode_timings hw_mode;
+    struct nv_rs_kms_hdr_metadata hw_hdr;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
     struct nv_rs_dp_link_prep pending_dp_prep;
 }};
 struct nv_rs_kms_device {{
-    u32 gpu_id;
+    u32 gpu_id, dp_link_bad_mask;
     bool rm_open, rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     bool hw_teardown_unconfirmed, hw_quiescing, pci_removed;
     struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; }} caps;
@@ -508,8 +522,10 @@ struct nv_rs_kms_device {{
 struct nv_rs_kms_head_commit {{
     u32 head, dpy_id, connector_type, sor_index;
     u8 enable, tearing, vrr_enabled, primary_submitted, cursor_submitted;
+    u8 max_bpc, colorspace, hdr_changed, colorspace_changed;
     u16 vrr_min_hz;
     struct nv_rs_kms_mode_timings mode;
+    struct nv_rs_kms_hdr_metadata hdr;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     u32 fb_width, fb_height, fb_pitch, fb_format, fb_offset;
     u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
@@ -625,7 +641,11 @@ static bool kms_hw_disarm_crc_sync(struct nv_rs_kms_device *d, u32 h, u32 hb, vo
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool p) {{ (void)d;(void)hs;(void)p; }}
 static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d;(void)h;(void)hs;(void)c; }}
 static int kms_validate_mode_locked(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u32 sor, const struct nv_rs_kms_mode_timings *m, u32 fmt) {{ (void)d;(void)dpy;(void)ct;(void)sor;(void)m;(void)fmt; return 0; }}
-static bool nvdisp_fourcc_is_10bpc(u32 f) {{ (void)f; return false; }}
+static __attribute__((unused)) bool nvdisp_fourcc_is_10bpc(u32 f) {{ (void)f; return false; }}
+static bool kms_head_commit_wants_10bpc(const struct nv_rs_kms_head_commit *c) {{ (void)c; return false; }}
+static u32 kms_head_ctrl_or_val(const struct nv_rs_kms_device *d, const struct nv_rs_kms_mode_timings *m, u32 ct, u8 cs, bool b10) {{ (void)d;(void)m;(void)ct;(void)cs;(void)b10; return 1U; }}
+static void kms_head_update_hdr_colorspace(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d;(void)hs;(void)c; }}
+static void kms_apply_head_color_and_hdr_gsp(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool f) {{ (void)d;(void)hs;(void)f; }}
 static u32 nvdisp_fourcc_to_hw_fmt(u32 c, u32 f) {{ (void)c;(void)f; return 0xcfU; }}
 static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb, bool *conf) {{ (void)d;(void)dpy; if (conf) *conf = true; return fb; }}
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{ (void)d;(void)dpy;(void)ct;(void)hz; return 1U; }}

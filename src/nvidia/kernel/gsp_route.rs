@@ -7406,18 +7406,7 @@ fn post_alloc(
             let p = scratch(len);
             fw::copy(p, &params[..len]);
             if is_event && len >= 0x18 {
-                if rd(p, 4) == 0 {
-                    wr(p, 4, parent);
-                }
-                wr(p, 0x10, 0);
-                wr(p, 0x14, 0);
-                // As NVIDIA's GSP client does (`NV_RM_RPC_ALLOC_EVENT` on FW clients, 580.196.07
-                // through 621.73.04): with `NV01_EVENT_CLIENT_RM` GSP-RM posts the event back to the
-                // client RM as `EVENT_POST_EVENT` (hClient, hEvent; `_kgspRpcPostEvent`), which the
-                // posted-event path delivers. Without it the compute object's SM-exception notifiers
-                // never reach libcuda, and a CUDA trap, breakpoint or misaligned-address fault leaves
-                // it waiting forever.
-                wr(p, 0x0c, rd(p, 0x0c) | nv_rs_core::rmapi::event::FLAG_CLIENT_RM);
+                prepare_gsp_event_alloc_params(p, client, parent, eff_class);
             }
             let r = g.rm_alloc(client, parent, object, eff_class, p);
             trace(
@@ -7428,7 +7417,18 @@ fn post_alloc(
                 err(r),
             );
             if r != Ok(0) {
-                return Some(if is_event { 0 } else { status(r) });
+                let propagate = !is_event || should_propagate_event_alloc_error(eff_class, par.class);
+                if is_event && propagate {
+                    crate::ga10x_gsp::error(
+                        g.pci,
+                        b"alloc event refused by GSP-RM (client, object, class, status)\0",
+                        u64::from(client),
+                        u64::from(object),
+                        u64::from(eff_class),
+                        u64::from(err(r)),
+                    );
+                }
+                return Some(if propagate { status(r) } else { 0 });
             }
             Some(
                 record(
@@ -14532,10 +14532,8 @@ unsafe fn gpu_events(
                     break;
                 };
                 let idx = pe.notify_index & 0xffff;
-                // NV2080_NOTIFIERS_HOTPLUG (0x70) or explicit plug/unplug display masks.
-                if idx == 0x70 || pe.plug_mask != 0 || pe.unplug_mask != 0 {
-                    g.ev.queue_hotplug(pe.plug_mask, pe.unplug_mask);
-                }
+                let (ev_data, ev_words) = posted_event_kcb_payload(&pe);
+                let mut hotplug_kcb_matched = false;
                 let _ = (pe.data, pe.info16, pe.notify_list);
                 for e in events.events.iter().flatten() {
                     // `gpu`'s GSP-RM posted the record, so only an event on `gpu` is its target. The same
@@ -14547,11 +14545,9 @@ unsafe fn gpu_events(
                     let by_idx = on_gpu && pe.event == 0 && (e.notify_index & 0xffff) == idx;
                     if exact || by_idx {
                         if e.callback_fn != 0 {
-                            let ev_words = if pe.plug_mask != 0 || pe.unplug_mask != 0 {
-                                2
-                            } else {
-                                0
-                            };
+                            if idx == 1 || idx == 0x70 {
+                                hotplug_kcb_matched = true;
+                            }
                             let cb = crate::ga10x_events::PendingKernelCb {
                                 gpu,
                                 client: e.client,
@@ -14561,7 +14557,7 @@ unsafe fn gpu_events(
                                 status: pe.status,
                                 callback_fn: e.callback_fn,
                                 callback_arg: e.callback_arg,
-                                ev_data: [pe.plug_mask, pe.unplug_mask],
+                                ev_data,
                                 ev_data_words: ev_words,
                             };
                             if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
@@ -14580,6 +14576,14 @@ unsafe fn gpu_events(
                             nv_rs_rmapi_file_post(os.file);
                         }
                     }
+                }
+                // Fall back to the legacy hotplug IRQ slot when no `0x7e` callback consumed a
+                // `NV2080_NOTIFIERS_HOTPLUG` (`1`, or legacy `0x70`) event. Never route
+                // `NV2080_NOTIFIERS_DP_IRQ` (`7`) into `queue_hotplug`: word 0 is a `displayId`.
+                if !hotplug_kcb_matched
+                    && (idx == 1 || idx == 0x70 || (idx != 7 && (pe.plug_mask != 0 || pe.unplug_mask != 0)))
+                {
+                    g.ev.queue_hotplug(pe.plug_mask, pe.unplug_mask);
                 }
             }
             g.log_gsp_xids(gpu);
@@ -16245,6 +16249,59 @@ fn require_copyback(r: Result<(u32, bool), i32>) -> Result<u32, i32> {
         Ok((0, false)) => Ok(ST_INVALID_STATE),
         Ok((st, _)) => Ok(st),
         Err(e) => Err(e),
+    }
+}
+
+/// Rewrites host `NV0005_ALLOC_PARAMETERS` (24B) for `GSP_RM_ALLOC` (`0x67`), matching
+/// `NV_RM_RPC_ALLOC_EVENT` (`ogkm-620.73.04` `rpc.h:343-352`):
+/// fills zero `hParentClient`/`hSrcResource`/`hClass`, sets `NV01_EVENT_CLIENT_RM` (`0x0400_0000`)
+/// in `notifyIndex` (`event_notification.c:822` -> GSP posts `EVENT_POST_EVENT` `0x1003`), and
+/// clears the host callback/FD `data` pointer (`+0x10..+0x18`).
+#[inline]
+fn prepare_gsp_event_alloc_params(p: &mut [u8], client: u32, parent: u32, eff_class: u32) {
+    if p.len() < 0x18 {
+        return;
+    }
+    if rd(p, 0) == 0 {
+        wr(p, 0, client);
+    }
+    if rd(p, 4) == 0 {
+        wr(p, 4, parent);
+    }
+    if rd(p, 8) == 0 {
+        wr(p, 8, eff_class);
+    }
+    wr(p, 0x0c, rd(p, 0x0c) | nv_rs_core::rmapi::event::FLAG_CLIENT_RM);
+    wr(p, 0x10, 0);
+    wr(p, 0x14, 0);
+}
+
+/// Returns `true` when a failed GSP-RM `NV01_EVENT` allocation must propagate back to the caller
+/// rather than silently returning `NV_OK`: kernel callbacks (`0x78`/`0x7e`) and Subdevice (`0x2080`)
+/// or Display RM events (`ogkm-620.73.04` `event_api.c:162-201`).
+#[inline]
+fn should_propagate_event_alloc_error(eff_class: u32, parent_class: u32) -> bool {
+    matches!(eff_class, 0x78 | 0x7e) || parent_class == 0x2080 || is_gsp_display_class(parent_class)
+}
+
+/// Selects the `NVOS10_EVENT_KERNEL_CALLBACK_EX` `pEventData` payload words for a GSP
+/// `EVENT_POST_EVENT` (`0x1003`) record (`cl2080_notification.h`: `HOTPLUG=1` 8B, `DP_IRQ=7` 4B).
+fn posted_event_kcb_payload(pe: &crate::ga10x_gsp::PostedEvent) -> ([u32; 2], u8) {
+    let idx = pe.notify_index & 0xffff;
+    if idx == 7 {
+        if pe.event_data_size >= 4 || pe.plug_mask != 0 {
+            ([pe.plug_mask, 0], 1)
+        } else {
+            ([0, 0], 0)
+        }
+    } else if idx == 1 || pe.event_data_size >= 8 || pe.plug_mask != 0 || pe.unplug_mask != 0 {
+        if pe.event_data_size >= 8 || pe.plug_mask != 0 || pe.unplug_mask != 0 {
+            ([pe.plug_mask, pe.unplug_mask], 2)
+        } else {
+            ([0, 0], 0)
+        }
+    } else {
+        ([0, 0], 0)
     }
 }
 
@@ -28149,5 +28206,78 @@ mod tests {
         assert!(has_modeset_ctx(gpu_b, client, h_ctx));
 
         purge_modeset_client(gpu_b, client);
+    }
+
+    #[test]
+    fn posted_event_kcb_payload_matches_hotplug_and_dp_irq_layouts() {
+        let hp = crate::ga10x_gsp::PostedEvent {
+            notify_index: 1,
+            event_data_size: 8,
+            plug_mask: 0x0100,
+            unplug_mask: 0x0200,
+            ..Default::default()
+        };
+        assert_eq!(posted_event_kcb_payload(&hp), ([0x0100, 0x0200], 2));
+
+        let dp = crate::ga10x_gsp::PostedEvent {
+            notify_index: 7,
+            event_data_size: 4,
+            plug_mask: 0x0100,
+            unplug_mask: 0,
+            ..Default::default()
+        };
+        assert_eq!(posted_event_kcb_payload(&dp), ([0x0100, 0], 1));
+
+        let empty = crate::ga10x_gsp::PostedEvent {
+            notify_index: 0x10,
+            event_data_size: 0,
+            ..Default::default()
+        };
+        assert_eq!(posted_event_kcb_payload(&empty), ([0, 0], 0));
+    }
+
+    #[test]
+    fn prepare_gsp_event_alloc_params_sets_client_rm_and_clears_data() {
+        let mut p = [0u8; 24];
+        wr(&mut p, 0x0c, 1); // NV2080_NOTIFIERS_HOTPLUG
+        wr(&mut p, 0x10, 0xdead_beef);
+        wr(&mut p, 0x14, 0xcafe_babe);
+        prepare_gsp_event_alloc_params(&mut p, 0xaaaa_0001, 0x0008_0002, 0x7e);
+        assert_eq!(rd(&p, 0x00), 0xaaaa_0001);
+        assert_eq!(rd(&p, 0x04), 0x0008_0002);
+        assert_eq!(rd(&p, 0x08), 0x7e);
+        assert_eq!(
+            rd(&p, 0x0c),
+            1 | nv_rs_core::rmapi::event::FLAG_CLIENT_RM
+        );
+        assert_eq!(rd(&p, 0x10), 0);
+        assert_eq!(rd(&p, 0x14), 0);
+
+        // Existing non-zero handles/class and high flags are preserved while adding CLIENT_RM.
+        let mut p2 = [0u8; 24];
+        wr(&mut p2, 0x00, 0x1111_2222);
+        wr(&mut p2, 0x04, 0x3333_4444);
+        wr(&mut p2, 0x08, 0x7e);
+        wr(&mut p2, 0x0c, 7 | 0x1000_0000);
+        wr(&mut p2, 0x10, 0x1234_5678);
+        prepare_gsp_event_alloc_params(&mut p2, 0x9999_0000, 0x8888_0000, 0x79);
+        assert_eq!(rd(&p2, 0x00), 0x1111_2222);
+        assert_eq!(rd(&p2, 0x04), 0x3333_4444);
+        assert_eq!(rd(&p2, 0x08), 0x7e);
+        assert_eq!(
+            rd(&p2, 0x0c),
+            7 | 0x1000_0000 | nv_rs_core::rmapi::event::FLAG_CLIENT_RM
+        );
+        assert_eq!(rd(&p2, 0x10), 0);
+        assert_eq!(rd(&p2, 0x14), 0);
+    }
+
+    #[test]
+    fn should_propagate_event_alloc_error_covers_callbacks_subdevice_and_display() {
+        assert!(should_propagate_event_alloc_error(0x7e, 0x2080));
+        assert!(should_propagate_event_alloc_error(0x78, 0x0080));
+        assert!(should_propagate_event_alloc_error(0x79, 0x2080));
+        assert!(should_propagate_event_alloc_error(0x79, 0x0073));
+        assert!(!should_propagate_event_alloc_error(0x79, 0x0080));
     }
 }

@@ -28,7 +28,7 @@ struct module;
 #define NV_RS_KMS_LUT_MAX_ENTRIES 1024U
 #define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
 #define NV_RS_KMS_ELD_MAX_BYTES    96U
-#define NV_RS_KMS_ABI_VERSION      2U
+#define NV_RS_KMS_ABI_VERSION      3U
 #define NV_RS_KMS_OPS_ABI_VERSION  NV_RS_KMS_ABI_VERSION
 
 /* Bitmask returned by nv_rs_kms_ops::get_head_features(). */
@@ -123,7 +123,8 @@ struct nv_rs_kms_connector_info {
 	u32 possible_heads;   /* Bitmask of heads able to drive this connector */
 	u8  type;             /* enum nv_rs_kms_connector_type */
 	u8  dp_msa_timing_par_ignored; /* NV_RS_KMS_DP_MSA_* (DPCD 0x00007 bit 6) */
-	u8  reserved[2];
+	u8  max_bpc;          /* EDID sink max bpc (6/8/10/12), or 0 if unknown */
+	u8  link_status_bad;  /* 1 if active DP link recovery failed (DRM_MODE_LINK_STATUS_BAD) */
 	u8  connected;
 	u8  is_dp_mst;
 	u8  internal;
@@ -341,6 +342,29 @@ struct nv_rs_modeset_parked_scanout_mem {
 	struct device *sysmem_dma_dev;
 };
 
+/* Normalized DRM colorspace enums passed from nvidia_rs_drm to nvidia_rs_modeset. */
+#define NV_RS_KMS_COLORSPACE_DEFAULT     0U
+#define NV_RS_KMS_COLORSPACE_BT601       1U
+#define NV_RS_KMS_COLORSPACE_BT709       2U
+#define NV_RS_KMS_COLORSPACE_BT2020_RGB  3U
+#define NV_RS_KMS_COLORSPACE_BT2020_YCC  4U
+
+/* CTA-861.3 Static Metadata Type 1 payload passed from DRM HDR_OUTPUT_METADATA. */
+struct nv_rs_kms_hdr_metadata {
+	u8  enabled;
+	u8  eotf;
+	u8  metadata_type;
+	u8  pad;
+	u16 display_primaries_x[3];
+	u16 display_primaries_y[3];
+	u16 white_point_x;
+	u16 white_point_y;
+	u16 max_display_mastering_luminance;
+	u16 min_display_mastering_luminance;
+	u16 max_cll;
+	u16 max_fall;
+};
+
 struct nv_rs_kms_head_commit {
 	u32 head;
 	u32 dpy_id;
@@ -353,9 +377,14 @@ struct nv_rs_kms_head_commit {
 	u8  out_scanout_applied;  /* Set to 1 by commit_head iff effective head state applied (Window commit when primary flip requested, or active head state on Core-only/no-op commits) */
 	u8  primary_submitted;    /* Out: 1 iff KMS submitted a primary ISO0 replacement */
 	u8  cursor_submitted;     /* Out: 1 iff KMS submitted a Core cursor update */
-	u8  pad2;
+	u8  max_bpc;              /* Requested max_bpc (0 = auto, or 6/8/10/12) */
 	u16 vrr_min_hz;           /* Connector EDID VRR min refresh (Hz), 0 if unset */
+	u8  colorspace;           /* NV_RS_KMS_COLORSPACE_* */
+	u8  hdr_changed;
+	u8  colorspace_changed;
+	u8  pad2[5];
 	u64 hw_vblank_seq;        /* Out: head's hardware vblank sequence at submission */
+	struct nv_rs_kms_hdr_metadata hdr;
 	struct nv_rs_kms_mode_timings mode;
 	struct nv_rs_kms_memory *primary_mem;
 	u64 primary_dma_addr; /* Fallback DMA address for foreign DMA-BUF FBs */
@@ -543,6 +572,8 @@ struct nv_rs_kms_ops {
 	int (*set_lut)(struct nv_rs_kms_device *dev,
 		       const struct nv_rs_kms_color_state *color);
 	int (*poll_win_idle)(struct nv_rs_kms_device *dev, u32 head);
+	int (*get_dp_link_bad_mask)(struct nv_rs_kms_device *dev,
+				    u32 *out_bad_mask);
 };
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,

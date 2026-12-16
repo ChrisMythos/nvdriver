@@ -2070,6 +2070,7 @@ typedef uint64_t u64;
 struct nv_rs_kms_mode_timings { u32 dummy; };
 struct nv_rs_kms_memory { bool is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; };
 struct nv_rs_dp_dsc_plan { u32 dsc_enabled; };
+struct nv_rs_kms_hdr_metadata { u8 enabled, eotf; u8 pad[42]; };
 struct nv_rs_modeset_dma_buf { void *cpu_va; };
 struct nv_rs_kms_vrr_cleanup { bool vrr_pending; bool power_off_pending; u32 head; };
 struct nv_rs_kms_head_state {
@@ -2088,6 +2089,10 @@ struct nv_rs_kms_head_state {
     bool hw_crc_disarm_pending;
     bool hw_win_latch_pending;
     bool hw_cur_latch_pending;
+    bool hdr_sdr_transitioning;
+    u8   hw_bpc;
+    u8   hw_colorspace;
+    u32  hw_conn_type;
     u32  hw_pending_cleanup_dpy_mask;
     u32  hw_dpy_id;
     u32  hw_sor;
@@ -2103,6 +2108,7 @@ struct nv_rs_kms_head_state {
     u32  hw_cursor_w;
     u32  hw_fb_format;
     struct nv_rs_kms_mode_timings hw_mode;
+    struct nv_rs_kms_hdr_metadata hw_hdr;
     bool crc_notifier_ready;
 };
 struct nv_rs_kms_device {
@@ -2122,6 +2128,7 @@ struct nv_rs_kms_device {
     u32 dsc_pending_power_off_mask;
     u32 unquiesced_dpy_mask;
     u32 unconfirmed_scanout_mask;
+    u32 dp_link_bad_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     u32 detached_heads_since_reclaim;
@@ -2131,10 +2138,14 @@ struct nv_rs_kms_head_commit {
     u32 enable;
     u32 dpy_id;
     u32 fb_format;
+    u8 max_bpc, colorspace, hdr_changed, colorspace_changed;
+    struct nv_rs_kms_hdr_metadata hdr;
     struct nv_rs_kms_memory *cursor_mem;
     u32 cursor_w;
     struct nv_rs_kms_mode_timings mode;
 };
+
+#define NVDISP_HEAD_SET_PROCAMP       0x0000U
 
 #define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U
 #define NVDISP_CORE_WIN_SET_CTRL_BASE 0x1000U
@@ -2210,6 +2221,10 @@ static bool saw_cursor_disable_push = false;
 static bool cursor_disable_before_kickoff = false;
 
 static bool nvdisp_fourcc_is_10bpc(u32 f) { return f == 10U; }
+static bool kms_head_commit_wants_10bpc(const struct nv_rs_kms_head_commit *c) { return nvdisp_fourcc_is_10bpc(c->fb_format); }
+static inline __attribute__((unused)) u32 kms_head_ctrl_or_val(const struct nv_rs_kms_device *d, const struct nv_rs_kms_mode_timings *m, u32 ct, u8 cs, bool b10) { (void)d;(void)m;(void)ct;(void)cs;(void)b10; return 1U; }
+static inline __attribute__((unused)) void kms_head_update_hdr_colorspace(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) { (void)d;(void)hs;(void)c; }
+static inline __attribute__((unused)) void kms_apply_head_color_and_hdr_gsp(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool f) { (void)d;(void)hs;(void)f; }
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {
     (void)c; (void)pb; (void)put; (void)n;
     make_room_calls++;
@@ -2385,6 +2400,7 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *dev)\n{"),
             extract_function(source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"),
             extract_function(source, "static void kms_dp_clear_disconnected(struct nv_rs_kms_device *dev, u32 dpy_id)\n{"),
+            "static bool kms_dp_is_dpy_connected_gsp(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; return true; }",
             extract_function(source, "static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id)\n{"),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
             extract_function(source, "static bool kms_dp_prepare_link_gsp("),
@@ -2531,8 +2547,8 @@ fn main() {{
         commit_fn = extract_function(source, "static int kms_hw_commit_head(")
         needs_modeset_stmt = extract_block(
             commit_fn,
-            "\tneeds_modeset = !hs->hw_active ||",
-            "nvdisp_fourcc_is_10bpc(hs->hw_fb_format));",
+            "\tu8 target_bpc = kms_head_commit_wants_10bpc(commit) ? 10U : 8U;",
+            "hs->hw_bpc != target_bpc;",
         )
         harness = f"""
 {DISABLE_ORDER_HEADER}
@@ -2576,6 +2592,7 @@ int main(void) {{
     dev.heads[0].hw_active = true;
     dev.heads[0].hw_dpy_id = 0x2000U;
     dev.heads[0].hw_fb_format = 10U;
+    dev.heads[0].hw_bpc = 10U;
     dev.heads[0].hw_mode.dummy = 42U;
     dev.heads[0].hw_dsc_enabled = true;
     dev.heads[0].hw_dsc_plan.dsc_enabled = 1U;
@@ -2627,6 +2644,7 @@ int main(void) {{
     dev.heads[0].hw_detach_pending = false;
     dev.heads[0].hw_disable_cleanup_pending = false;
     dev.heads[0].hw_fb_format = 10U;
+    dev.heads[0].hw_bpc = 10U;
     dev.heads[0].hw_mode.dummy = 42U;
     assert(run_disable(&dev, &dev.heads[0], &dis_commit) == -EBUSY);
     assert(kickoff_calls == 3U && teardown_calls == 2U && pwr_off_calls == 2U);
@@ -3030,6 +3048,7 @@ struct nv_rs_kms_head_state {{
     struct nv_rs_modeset_parked_vram *lut_vram_park;
     bool lut_rm_retained;
     void *lut_shadow;
+    int hdr_sdr_work;
 }};
 struct nv_rs_kms_head_commit {{ u32 dummy; }};
 struct nv_rs_kms_device {{
@@ -3593,6 +3612,7 @@ typedef uint64_t u64;
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define msleep(ms) ((void)(ms))
 #define pr_warn(...) ((void)0)
+#define READ_ONCE(x) (x)
 #define NV_RS_KMS_MAX_HEADS 4U
 
 {nv0073_macros}
@@ -3609,7 +3629,7 @@ struct nv0073_specific_get_connector_data_params {{
 }};
 struct nv_rs_kms_connector_info {{
     u32 dpy_id, physical_index, sor_index, possible_heads, type;
-    u8 display_type, connected, internal, dp_msa_timing_par_ignored;
+    u8 display_type, connected, internal, dp_msa_timing_par_ignored, max_bpc, link_status_bad;
 }};
 #ifndef NV_RS_KMS_CONN_EDP
 #define NV_RS_KMS_CONN_EDP 3U
@@ -3636,6 +3656,7 @@ struct nv_rs_kms_device {{
     u32 dsc_pending_power_off_mask;
     u32 unquiesced_dpy_mask;
     u32 unconfirmed_scanout_mask;
+    u32 dp_link_bad_mask;
     u64 dsc_teardown_gen;
     pthread_mutex_t conn_probe_lock;
 }};
@@ -4079,6 +4100,7 @@ struct nv_rs_kms_head_state {{
     struct nv_rs_modeset_parked_vram *lut_vram_park;
     bool lut_rm_retained;
     void *lut_shadow;
+    int hdr_sdr_work;
 }};
 struct nv_rs_kms_device {{
     struct list_head link;
@@ -4088,6 +4110,9 @@ struct nv_rs_kms_device {{
     u32 refcount, gpu_id, h_client, num_heads;
     bool rm_open, is_placeholder, has_physical_connectors, hw_channels_ready;
     bool pci_removed, hw_retired, hw_quiescing, hw_teardown_unconfirmed;
+    int closing;
+    pthread_mutex_t hpd_work_lock;
+    int hpd_work;
     u32 fb_slot_next;
     mutex_t teardown_lock;
     struct list_head deferred_free_list;
@@ -4208,9 +4233,12 @@ static void kfree(void *p) {{ free(p); }}
 static void atomic_set(int *v, int x) {{ *v = x; }}
 static void atomic64_set(int *v, int x) {{ *v = x; }}
 static u64 atomic64_inc_return(atomic_uint_fast64_t *v) {{ return (u64)atomic_fetch_add(v, 1) + 1ULL; }}
+#define INIT_WORK(w, fn) ((void)(w), (void)(fn))
 #define INIT_DELAYED_WORK(w, fn) ((void)(w), (void)(fn))
 #define kms_vblank_work_fn NULL
 #define kms_deferred_free_work_fn NULL
+#define kms_hpd_work_fn NULL
+#define kms_hdr_sdr_work_fn NULL
 #define kms_hotplug_irq_trampoline NULL
 #define kms_vblank_irq_trampoline NULL
 static void kms_init_default_lut(struct nv_rs_kms_device *d) {{ (void)d; }}
@@ -4916,18 +4944,24 @@ struct nv_rs_kms_mode_timings {{
 struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; }};
 struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
 struct nv_rs_dp_link_prep {{ u32 dummy; }};
+struct nv_rs_kms_hdr_metadata {{ u8 enabled, eotf; u8 pad[42]; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define NV_RS_KMS_ELD_MAX_BYTES 96U
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 #define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
 #define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
+#ifndef NVDISP_HEAD_SET_PROCAMP
+#define NVDISP_HEAD_SET_PROCAMP             0x0000U
+#endif
 struct nv_rs_kms_vrr_cleanup {{ bool vrr_pending; bool power_off_pending; u32 head; }};
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_detach_pending, hw_detach_power_off_pending, hw_switch_pending, hw_scanout_armed, hw_win_blanked, hw_sor_claimed, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     bool hw_modeset_retry, hw_disable_pending, hw_crc_disarm_pending, hw_win_owned;
     bool hw_ilut_armed, hw_ilut_dirty, hw_win_latch_pending, hw_cur_latch_pending;
-    bool hw_vrr_enabled, hw_vrr_dirty, lut_ready, color_programmed, hw_win_color_dirty, color_degamma_en;
+    bool hw_vrr_enabled, hw_vrr_dirty, lut_ready, color_programmed, hw_win_color_dirty, color_degamma_en, hdr_sdr_transitioning;
+    u8 hw_bpc, hw_colorspace;
     u16 hw_vrr_min_hz;
+    u32 hw_conn_type;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma, lut_ctxdma;
     u32 hw_latch_win_hi, hw_latch_win_lo, hw_latch_win_ctx, hw_latch_win_off;
     int vblank_irq_slot;
@@ -4938,6 +4972,7 @@ struct nv_rs_kms_head_state {{
     atomic_t hw_vblank_seen, vblank_enabled, vblank_waiters_count;
     int vblank_work;
     struct nv_rs_kms_mode_timings hw_mode;
+    struct nv_rs_kms_hdr_metadata hw_hdr;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
     struct nv_rs_dp_link_prep pending_dp_prep;
 }};
@@ -4951,7 +4986,7 @@ struct nv_rs_kms_device {{
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
-    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_disconnected_mask, vrr_power_off_retired_mask, dsc_pending_power_off_mask;
+    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_disconnected_mask, vrr_power_off_retired_mask, dsc_pending_power_off_mask, dp_link_bad_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     u32 detached_heads_since_reclaim;
@@ -4960,8 +4995,10 @@ struct nv_rs_kms_head_commit {{
     u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
     u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
     u8 tearing, vrr_enabled, primary_submitted, cursor_submitted;
+    u8 max_bpc, colorspace, hdr_changed, colorspace_changed;
     u16 vrr_min_hz;
     struct nv_rs_kms_mode_timings mode;
+    struct nv_rs_kms_hdr_metadata hdr;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     s32 cursor_x, cursor_y;
     u32 cursor_w, cursor_h;
@@ -4999,7 +5036,11 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
     return mock_validate_mode_rc;
 }}
 
-static bool nvdisp_fourcc_is_10bpc(u32 f) {{ return f == 10U; }}
+static __attribute__((unused)) bool nvdisp_fourcc_is_10bpc(u32 f) {{ return f == 10U; }}
+static bool kms_head_commit_wants_10bpc(const struct nv_rs_kms_head_commit *c) {{ return nvdisp_fourcc_is_10bpc(c->fb_format); }}
+static u32 kms_head_ctrl_or_val(const struct nv_rs_kms_device *d, const struct nv_rs_kms_mode_timings *m, u32 ct, u8 cs, bool b10) {{ (void)d;(void)m;(void)ct;(void)cs;(void)b10; return 1U; }}
+static void kms_head_update_hdr_colorspace(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d;(void)hs;(void)c; }}
+static void kms_apply_head_color_and_hdr_gsp(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool f) {{ (void)d;(void)hs;(void)f; }}
 static u32 nvdisp_fourcc_to_hw_fmt(u32 c, u32 f) {{ (void)c; (void)f; return 0xcfU; }}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
     (void)c; (void)pb; (void)put; (void)n; return mock_make_room_ok;

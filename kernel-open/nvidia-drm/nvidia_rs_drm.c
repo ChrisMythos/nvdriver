@@ -55,6 +55,7 @@
 #include <drm/drm_blend.h>
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_connector.h>
+#include <linux/hdmi.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
@@ -1339,9 +1340,16 @@ static void nv_rs_fence_release(struct dma_fence *fence)
 		schedule_work(&nf->release_work);
 }
 
+static bool nv_rs_fence_enable_signaling(struct dma_fence *fence)
+{
+	(void)fence;
+	return true;
+}
+
 static const struct dma_fence_ops nv_rs_semsurf_fence_ops = {
 	.get_driver_name   = nv_rs_fence_driver_name,
 	.get_timeline_name = nv_rs_fence_timeline_name,
+	.enable_signaling  = nv_rs_fence_enable_signaling,
 	.release           = nv_rs_fence_release,
 };
 
@@ -6255,6 +6263,11 @@ static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *nv_conn,
 	commit->audio_max_freq = nv_rs_eld_max_freq_code(commit->audio_eld, copy_len);
 }
 
+static void nv_rs_fill_conn_commit_props(const struct drm_connector *conn,
+					 const struct drm_connector_state *old_cs,
+					 const struct drm_connector_state *new_cs,
+					 struct nv_rs_kms_head_commit *commit);
+
 static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				    nv_rs_drm_atomic_state_t *state)
 {
@@ -6305,16 +6318,24 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		commit.enable = 1;
 		commit.tearing = crtc_state->async_flip ? 1 : 0;
 
-		/* Resolve active connector's dpy_id, signal type, and SOR index. */
+		/* Resolve active connector's dpy_id, signal type, SOR index, and HDR/colorspace/bpc. */
 		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
 			struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
+			struct drm_connector_state *new_cs =
+				drm_atomic_get_new_connector_state(state, &nv_conn->base);
+			struct drm_connector_state *old_cs =
+				drm_atomic_get_old_connector_state(state, &nv_conn->base);
+			struct drm_connector_state *cur_cs =
+				new_cs ? new_cs : nv_conn->base.state;
 
-			if (nv_conn->base.state && nv_conn->base.state->crtc == crtc) {
+			if (cur_cs && cur_cs->crtc == crtc) {
 				commit.dpy_id = nv_conn->info.dpy_id;
 				commit.connector_type = nv_conn->info.type;
 				commit.sor_index = nv_conn->info.sor_index;
 				active_conn = nv_conn;
 				nv_rs_fill_commit_audio_eld(nv_conn, &commit);
+				nv_rs_fill_conn_commit_props(&nv_conn->base, old_cs,
+							     cur_cs, &commit);
 				break;
 			}
 		}
@@ -7383,9 +7404,149 @@ static enum drm_mode_status nv_rs_conn_mode_valid(
 	return MODE_OK;
 }
 
+static int nv_rs_drm_colorspace_to_kms(enum drm_colorspace cs, u8 *out_kms)
+{
+	switch (cs) {
+	case DRM_MODE_COLORIMETRY_DEFAULT:
+		*out_kms = NV_RS_KMS_COLORSPACE_DEFAULT;
+		return 0;
+	case DRM_MODE_COLORIMETRY_BT601_YCC:
+		*out_kms = NV_RS_KMS_COLORSPACE_BT601;
+		return 0;
+	case DRM_MODE_COLORIMETRY_BT709_YCC:
+		*out_kms = NV_RS_KMS_COLORSPACE_BT709;
+		return 0;
+	case DRM_MODE_COLORIMETRY_BT2020_RGB:
+		*out_kms = NV_RS_KMS_COLORSPACE_BT2020_RGB;
+		return 0;
+	case DRM_MODE_COLORIMETRY_BT2020_YCC:
+		*out_kms = NV_RS_KMS_COLORSPACE_BT2020_YCC;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int nv_rs_validate_hdr_blob(const struct drm_connector_state *cs,
+				   struct nv_rs_kms_hdr_metadata *out_hdr)
+{
+	if (out_hdr)
+		memset(out_hdr, 0, sizeof(*out_hdr));
+#if defined(NV_RS_HAVE_DRM_HDR_OUTPUT_METADATA) || !defined(NV_RS_KBUILD_PROBED)
+	if (cs && cs->hdr_output_metadata && cs->hdr_output_metadata->data) {
+		const struct hdr_output_metadata *meta = cs->hdr_output_metadata->data;
+		const struct hdr_metadata_infoframe *info = &meta->hdmi_metadata_type1;
+		u32 i;
+
+		if (cs->hdr_output_metadata->length < sizeof(*meta) ||
+		    meta->metadata_type != HDMI_STATIC_METADATA_TYPE1)
+			return -EINVAL;
+		if (out_hdr) {
+			out_hdr->enabled = 1U;
+			out_hdr->eotf = info->eotf;
+			out_hdr->metadata_type = info->metadata_type;
+			for (i = 0; i < 3U; i++) {
+				out_hdr->display_primaries_x[i] = info->display_primaries[i].x;
+				out_hdr->display_primaries_y[i] = info->display_primaries[i].y;
+			}
+			out_hdr->white_point_x = info->white_point.x;
+			out_hdr->white_point_y = info->white_point.y;
+			out_hdr->max_display_mastering_luminance =
+				info->max_display_mastering_luminance;
+			out_hdr->min_display_mastering_luminance =
+				info->min_display_mastering_luminance;
+			out_hdr->max_cll = info->max_cll;
+			out_hdr->max_fall = info->max_fall;
+		}
+	}
+#else
+	(void)cs;
+#endif
+	return 0;
+}
+
+static void nv_rs_fill_conn_commit_props(const struct drm_connector *conn,
+					 const struct drm_connector_state *old_cs,
+					 const struct drm_connector_state *new_cs,
+					 struct nv_rs_kms_head_commit *commit)
+{
+	u8 kms_cs = NV_RS_KMS_COLORSPACE_DEFAULT;
+	u8 req_bpc = 0U;
+
+	if (!new_cs || !commit)
+		return;
+#if defined(NV_RS_HAVE_DRM_MAX_BPC_PROP) || !defined(NV_RS_KBUILD_PROBED)
+	req_bpc = new_cs->max_requested_bpc;
+	if (conn && conn->display_info.bpc >= 6U &&
+	    (req_bpc == 0U || req_bpc > conn->display_info.bpc))
+		req_bpc = (u8)conn->display_info.bpc;
+#else
+	(void)conn;
+#endif
+	commit->max_bpc = req_bpc;
+
+#if defined(NV_RS_HAVE_DRM_COLORSPACE_PROP) || !defined(NV_RS_KBUILD_PROBED)
+	if (nv_rs_drm_colorspace_to_kms(new_cs->colorspace, &kms_cs) == 0)
+		commit->colorspace = kms_cs;
+	if (old_cs && old_cs->colorspace != new_cs->colorspace)
+		commit->colorspace_changed = 1U;
+#endif
+
+	(void)nv_rs_validate_hdr_blob(new_cs, &commit->hdr);
+#if defined(NV_RS_HAVE_DRM_HDR_OUTPUT_METADATA) || !defined(NV_RS_KBUILD_PROBED)
+	if (old_cs && !drm_connector_atomic_hdr_metadata_equal(
+			(struct drm_connector_state *)old_cs,
+			(struct drm_connector_state *)new_cs))
+		commit->hdr_changed = 1U;
+#endif
+}
+
+static int nv_rs_conn_atomic_check(struct drm_connector *connector,
+				   nv_rs_drm_atomic_state_t *state)
+{
+	struct drm_connector_state *new_cs =
+		drm_atomic_get_new_connector_state(state, connector);
+	struct drm_connector_state *old_cs =
+		drm_atomic_get_old_connector_state(state, connector);
+	bool prop_changed = false;
+	u8 kms_cs = NV_RS_KMS_COLORSPACE_DEFAULT;
+	int ret;
+
+	if (!new_cs)
+		return 0;
+	ret = nv_rs_validate_hdr_blob(new_cs, NULL);
+	if (ret != 0)
+		return ret;
+#if defined(NV_RS_HAVE_DRM_COLORSPACE_PROP) || !defined(NV_RS_KBUILD_PROBED)
+	ret = nv_rs_drm_colorspace_to_kms(new_cs->colorspace, &kms_cs);
+	if (ret != 0)
+		return ret;
+	if (old_cs && old_cs->colorspace != new_cs->colorspace)
+		prop_changed = true;
+#else
+	(void)kms_cs;
+#endif
+#if defined(NV_RS_HAVE_DRM_HDR_OUTPUT_METADATA) || !defined(NV_RS_KBUILD_PROBED)
+	if (old_cs && !drm_connector_atomic_hdr_metadata_equal(old_cs, new_cs))
+		prop_changed = true;
+#endif
+#if defined(NV_RS_HAVE_DRM_MAX_BPC_PROP) || !defined(NV_RS_KBUILD_PROBED)
+	if (old_cs && old_cs->max_requested_bpc != new_cs->max_requested_bpc)
+		prop_changed = true;
+#endif
+	if (prop_changed && new_cs->crtc) {
+		struct drm_crtc_state *crtc_state =
+			drm_atomic_get_crtc_state(state, new_cs->crtc);
+		if (IS_ERR(crtc_state))
+			return PTR_ERR(crtc_state);
+	}
+	return 0;
+}
+
 static const struct drm_connector_helper_funcs nv_rs_conn_helper_funcs = {
-	.get_modes  = nv_rs_conn_get_modes,
-	.mode_valid = nv_rs_conn_mode_valid,
+	.get_modes    = nv_rs_conn_get_modes,
+	.mode_valid   = nv_rs_conn_mode_valid,
+	.atomic_check = nv_rs_conn_atomic_check,
 };
 
 static const struct drm_connector_funcs nv_rs_conn_funcs = {
@@ -7615,12 +7776,61 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 			nv_conn->vrr_prop_attached = true;
 		}
 #endif
+		if (conns[i].type == NV_RS_KMS_CONN_DP ||
+		    conns[i].type == NV_RS_KMS_CONN_EDP ||
+		    conns[i].type == NV_RS_KMS_CONN_HDMI) {
+#if defined(NV_RS_HAVE_DRM_COLORSPACE_PROP) || !defined(NV_RS_KBUILD_PROBED)
+			static const u32 supported_cs =
+				BIT(DRM_MODE_COLORIMETRY_BT2020_RGB) |
+				BIT(DRM_MODE_COLORIMETRY_BT2020_YCC);
+			int cs_ret = -EINVAL;
+
+			if (conns[i].type == NV_RS_KMS_CONN_HDMI) {
+#if defined(NV_RS_HAVE_DRM_COLORSPACE_SUPPORTED_ARG) || !defined(NV_RS_KBUILD_PROBED)
+				cs_ret = drm_mode_create_hdmi_colorspace_property(
+					&nv_conn->base, supported_cs);
+#else
+				cs_ret = drm_mode_create_hdmi_colorspace_property(
+					&nv_conn->base);
+#endif
+			} else {
+#if defined(NV_RS_HAVE_DRM_COLORSPACE_SUPPORTED_ARG) || !defined(NV_RS_KBUILD_PROBED)
+				cs_ret = drm_mode_create_dp_colorspace_property(
+					&nv_conn->base, supported_cs);
+#else
+				cs_ret = drm_mode_create_dp_colorspace_property(
+					&nv_conn->base);
+#endif
+			}
+			if (cs_ret == 0)
+				drm_connector_attach_colorspace_property(&nv_conn->base);
+#endif
+#if defined(NV_RS_HAVE_DRM_HDR_OUTPUT_METADATA) || !defined(NV_RS_KBUILD_PROBED)
+			drm_connector_attach_hdr_output_metadata_property(&nv_conn->base);
+#endif
+		}
 	}
 	nv_dev->num_connectors = conn_count;
 	kfree(conns);
 
 	INIT_DELAYED_WORK(&nv_dev->vrr_reconcile_work, nv_rs_drm_vrr_reconcile_work_fn);
 	drm_mode_config_reset(dev);
+#if defined(NV_RS_HAVE_DRM_MAX_BPC_PROP) || !defined(NV_RS_KBUILD_PROBED)
+	/*
+	 * Linux 7.x drm_connector_attach_max_bpc_property() dereferences
+	 * connector->state unconditionally to initialize max_requested_bpc /
+	 * max_bpc, so it must run after drm_mode_config_reset(dev) allocates
+	 * connector->state.
+	 */
+	for (i = 0; i < nv_dev->num_connectors; i++) {
+		struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[i];
+
+		if (nv_conn->info.type == NV_RS_KMS_CONN_DP ||
+		    nv_conn->info.type == NV_RS_KMS_CONN_EDP ||
+		    nv_conn->info.type == NV_RS_KMS_CONN_HDMI)
+			(void)drm_connector_attach_max_bpc_property(&nv_conn->base, 8, 12);
+	}
+#endif
 	mutex_lock(&dev->mode_config.mutex);
 	for (i = 0; i < nv_dev->num_connectors; i++) {
 		(void)drm_helper_probe_single_connector_modes(
@@ -8577,15 +8787,54 @@ static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 
 static void nv_rs_drm_cb_hotplug(u32 gpu_id, u32 dpy_mask)
 {
-	struct nv_rs_drm_device *nv_dev;
+	struct nv_rs_drm_device *nv_dev, *matched = NULL;
+	struct drm_device *dev = NULL;
+	struct nv_rs_kms_device *kms_dev = NULL;
+	int idx;
 
 	(void)dpy_mask;
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev)
-			drm_kms_helper_hotplug_event(nv_dev->dev);
+		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev && !nv_dev->removing) {
+			matched = nv_dev;
+			dev = nv_dev->dev;
+			kms_dev = nv_dev->kms_dev;
+			drm_dev_get(dev);
+			break;
+		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
+
+	if (!dev)
+		return;
+	if (drm_dev_enter(dev, &idx)) {
+#if defined(NV_RS_HAVE_DRM_LINK_STATUS_PROP) || !defined(NV_RS_KBUILD_PROBED)
+		if (kms_dev && nv_kms.get_dp_link_bad_mask) {
+			u32 bad_mask = 0U, ci;
+
+			if (nv_kms.get_dp_link_bad_mask(kms_dev, &bad_mask) == 0) {
+				for (ci = 0; ci < matched->num_connectors; ci++) {
+					struct nv_rs_drm_connector *nv_conn = &matched->connectors[ci];
+
+					if (nv_conn->info.type == NV_RS_KMS_CONN_DP ||
+					    nv_conn->info.type == NV_RS_KMS_CONN_EDP) {
+						u64 st = (bad_mask & nv_conn->info.dpy_id)
+								 ? DRM_MODE_LINK_STATUS_BAD
+								 : DRM_MODE_LINK_STATUS_GOOD;
+
+						drm_connector_set_link_status_property(&nv_conn->base, st);
+					}
+				}
+			}
+		}
+#else
+		(void)matched;
+		(void)kms_dev;
+#endif
+		drm_kms_helper_hotplug_event(dev);
+		drm_dev_exit(idx);
+	}
+	drm_dev_put(dev);
 }
 
 static void nv_rs_drm_cb_vblank(u32 gpu_id, u32 head, bool hw_vblank, u64 hw_vblank_seq)

@@ -443,6 +443,7 @@ pub mod ctrl {
     pub const NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET: u32 = 0x0073_0288;
     pub const NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET_CTRL: u32 = 0x0073_02a9;
     pub const NV0073_CTRL_CMD_SYSTEM_GET_HOTPLUG_UNPLUG_STATE: u32 = 0x0073_0401;
+    pub const NV0073_CTRL_CMD_SYSTEM_GET_HOTPLUG_UNPLUG_STATE_PUBLIC: u32 = 0x0073_012d;
     pub const NV0073_CTRL_CMD_SYSTEM_SET_RG_LINE_CALLBACK: u32 = 0x0073_0402;
     pub const NV0073_CTRL_CMD_DFP_GET_INFO: u32 = 0x0073_1140;
     /// `NV0073_CTRL_DFP_FLAGS_*` from `ctrl0073dfp.h`.
@@ -1615,6 +1616,63 @@ impl Hdr10StaticMetadata {
             return Err(NV_ERR_INVALID_ARGUMENT);
         }
         Ok(())
+    }
+
+    /// Packs DP 1.4a HDR DRM InfoFrame SDP (`ConstructHdrInfoFrameSdp` / `nvkms-dpy.c:2787-2822`):
+    /// `HB = {0x00, 0x87, 29, 0x4c}`, `DB0=1, DB1=26, DB2..DB27=NVT_HDR_INFOFRAME_PAYLOAD`.
+    pub const fn pack_dp_hdr_sdp(&self) -> [u8; 32] {
+        let cta = self.pack_cta861_drm_infoframe();
+        let mut sdp = [0u8; 32];
+        sdp[0] = 0x00;
+        sdp[1] = CTA861_DRM_INFOFRAME_TYPE;
+        sdp[2] = 29;
+        sdp[3] = 0x4c;
+        sdp[4] = CTA861_DRM_INFOFRAME_VERSION;
+        sdp[5] = CTA861_DRM_INFOFRAME_PAYLOAD_LEN;
+        let mut i = 0;
+        while i < 26 {
+            sdp[6 + i] = cta[4 + i];
+            i += 1;
+        }
+        sdp
+    }
+
+    /// Validates a 32-byte DP HDR DRM InfoFrame SDP (`HB1=0x87`, `DB0=1`, `DB1=26`).
+    pub const fn validate_dp_hdr_sdp(pkt: &[u8]) -> Result<(), u32> {
+        if pkt.len() < 32 {
+            return Err(NV_ERR_INVALID_ARGUMENT);
+        }
+        if pkt[0] != 0x00
+            || pkt[1] != CTA861_DRM_INFOFRAME_TYPE
+            || pkt[2] != 29
+            || pkt[3] != 0x4c
+            || pkt[4] != CTA861_DRM_INFOFRAME_VERSION
+            || pkt[5] != CTA861_DRM_INFOFRAME_PAYLOAD_LEN
+        {
+            return Err(NV_ERR_INVALID_ARGUMENT);
+        }
+        Ok(())
+    }
+
+    /// Packs DP 1.3+ VSC SDP (`nvConstructDpVscSdp`, `dpsdp.h:157-223`, `nvkms-dpy.c:2946-2971`).
+    pub const fn pack_dp_vsc_sdp(bt2020_rgb: bool, bpc: u8) -> [u8; 23] {
+        let mut sdp = [0u8; 23];
+        sdp[0] = 0x00;
+        sdp[1] = 0x07;
+        sdp[2] = 0x05;
+        sdp[3] = 19;
+        sdp[4 + 16] = if bt2020_rgb { 0x06 } else { 0x00 };
+        sdp[4 + 17] = if bpc >= 12 {
+            0x03
+        } else if bpc >= 10 {
+            0x02
+        } else if bpc <= 6 {
+            0x00
+        } else {
+            0x01
+        };
+        sdp[4 + 18] = 0x01;
+        sdp
     }
 }
 
@@ -3520,7 +3578,23 @@ impl DisplayEngineState {
                     if let Err(e) = Hdr10StaticMetadata::validate_cta861_drm_infoframe(pkt_slice) {
                         return Some(e);
                     }
-                    self.hdr10_active_mask |= display_id;
+                    if (pkt_slice[4] & 0x7) != 0 {
+                        self.hdr10_active_mask |= display_id;
+                    } else {
+                        self.hdr10_active_mask &= !display_id;
+                    }
+                } else if len >= 32
+                    && pkt_slice[0] == 0x00
+                    && pkt_slice[1] == CTA861_DRM_INFOFRAME_TYPE
+                {
+                    if let Err(e) = Hdr10StaticMetadata::validate_dp_hdr_sdp(pkt_slice) {
+                        return Some(e);
+                    }
+                    if (pkt_slice[6] & 0x7) != 0 {
+                        self.hdr10_active_mask |= display_id;
+                    } else {
+                        self.hdr10_active_mask &= !display_id;
+                    }
                 }
                 let mut i = 0;
                 while i < len && i < 36 {
@@ -3530,7 +3604,8 @@ impl DisplayEngineState {
                 self.last_infoframe_len = len as u8;
                 Some(NV_OK)
             }
-            ctrl::NV0073_CTRL_CMD_SYSTEM_GET_HOTPLUG_UNPLUG_STATE => {
+            ctrl::NV0073_CTRL_CMD_SYSTEM_GET_HOTPLUG_UNPLUG_STATE
+            | ctrl::NV0073_CTRL_CMD_SYSTEM_GET_HOTPLUG_UNPLUG_STATE_PUBLIC => {
                 if params.len() < core::mem::size_of::<Nv0073HotplugStateParams>() {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
@@ -5613,5 +5688,89 @@ mod tests {
             assert_eq!(params[i], 0, "unsupported window {i} was assigned");
             i += 1;
         }
+    }
+
+    #[test]
+    fn public_hotplug_unplug_state_and_dp_hdr_vsc_sdp_roundtrip() {
+        let mut disp = DisplayEngineState::new_headless();
+        disp.configure_display(ArchFamily::Ada, 4, 0xff, 0x200, &[]);
+        let mut irqs = DispIrqRegistry::new();
+
+        // 1. Public NV0073_CTRL_CMD_SYSTEM_GET_HOTPLUG_UNPLUG_STATE (0x0073_012d) returns queued plug/unplug.
+        irqs.record_hotplug(0x200, 0x000);
+        let mut hp_params = [0u8; 16];
+        assert_eq!(
+            disp.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_HOTPLUG_UNPLUG_STATE_PUBLIC,
+                &mut hp_params,
+                &mut irqs,
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(
+            u32::from_le_bytes(hp_params[8..12].try_into().unwrap()),
+            0x200
+        );
+        assert_eq!(u32::from_le_bytes(hp_params[12..16].try_into().unwrap()), 0);
+
+        // 2. DP HDR DRM InfoFrame SDP (INFOFRAME1, 0x101) activates hdr10_active_mask.
+        let hdr_sdp = Hdr10StaticMetadata {
+            eotf: 2,
+            max_display_mastering_luminance: 1000,
+            min_display_mastering_luminance: 1,
+            max_cll: 1000,
+            max_fall: 400,
+            ..Default::default()
+        }
+        .pack_dp_hdr_sdp();
+        assert_eq!(&hdr_sdp[0..6], &[0x00, 0x87, 29, 0x4c, 1, 26]);
+        let mut od = [0u8; 60];
+        od[4..8].copy_from_slice(&0x200u32.to_le_bytes());
+        od[8..12].copy_from_slice(&0x101u32.to_le_bytes());
+        od[12..16].copy_from_slice(&32u32.to_le_bytes());
+        od[21..53].copy_from_slice(&hdr_sdp);
+        assert_eq!(
+            disp.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET,
+                &mut od,
+                &mut irqs
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(disp.hdr10_active_mask, 0x200);
+
+        // 3. DP VSC SDP (INFOFRAME0, 0x001, BT2020_RGB + 10bpc).
+        let vsc = Hdr10StaticMetadata::pack_dp_vsc_sdp(true, 10);
+        assert_eq!(&vsc[0..4], &[0x00, 0x07, 0x05, 19]);
+        assert_eq!(vsc[4 + 16], 0x06);
+        assert_eq!(vsc[4 + 17], 0x02);
+        assert_eq!(vsc[4 + 18], 0x01);
+        let mut od_vsc = [0u8; 60];
+        od_vsc[4..8].copy_from_slice(&0x200u32.to_le_bytes());
+        od_vsc[8..12].copy_from_slice(&0x001u32.to_le_bytes());
+        od_vsc[12..16].copy_from_slice(&23u32.to_le_bytes());
+        od_vsc[21..44].copy_from_slice(&vsc);
+        assert_eq!(
+            disp.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET,
+                &mut od_vsc,
+                &mut irqs
+            ),
+            Some(NV_OK)
+        );
+
+        // 4. HDR -> SDR single-frame disable clears hdr10_active_mask cleanly.
+        let sdr_sdp = Hdr10StaticMetadata::default().pack_dp_hdr_sdp();
+        od[8..12].copy_from_slice(&0x105u32.to_le_bytes());
+        od[21..53].copy_from_slice(&sdr_sdp);
+        assert_eq!(
+            disp.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET,
+                &mut od,
+                &mut irqs
+            ),
+            Some(NV_OK)
+        );
+        assert_eq!(disp.hdr10_active_mask, 0);
     }
 }

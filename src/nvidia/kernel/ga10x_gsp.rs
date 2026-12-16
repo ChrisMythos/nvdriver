@@ -714,7 +714,7 @@ fn rom_slice(p: *mut u8) -> &'static [u8] {
 /// verified against `_kgspRpcDrainEvents` (`0x21c760`) in 580.178.04 `nv-kernel.o_binary`.
 ///
 /// Valid all-zero so it embeds directly inside zero-initialized `Ga10xGsp`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PostedEvent {
     pub client: u32,
     pub event: u32,
@@ -722,9 +722,42 @@ pub(crate) struct PostedEvent {
     pub data: u32,
     pub info16: u16,
     pub status: u32,
+    pub event_data_size: u32,
     pub notify_list: bool,
     pub plug_mask: u32,
     pub unplug_mask: u32,
+}
+
+/// Decodes a `rpc_post_event_v17_00` (`NV_VGPU_MSG_EVENT_POST_EVENT`, `0x1003`) payload.
+///
+/// Handles both 8-byte `Nv2080HotplugNotification { plugDisplayMask, unplugDisplayMask }`
+/// (`NV2080_NOTIFIERS_HOTPLUG = 1`) and 4-byte `Nv2080DpIrqNotification { displayId }`
+/// (`NV2080_NOTIFIERS_DP_IRQ = 7`) as well as dataless events (`eventDataSize == 0`).
+pub(crate) fn decode_posted_event(p: &[u8]) -> Option<PostedEvent> {
+    if p.len() < 0x1d {
+        return None;
+    }
+    let event_data_size = fw::rd32(p, 0x18).unwrap_or(0);
+    let mut plug_mask = 0u32;
+    let mut unplug_mask = 0u32;
+    if p.len() >= 0x1d + 4 && (event_data_size == 0 || event_data_size >= 4) {
+        plug_mask = fw::rd32(p, 0x1d).unwrap_or(0);
+    }
+    if p.len() >= 0x1d + 8 && (event_data_size == 0 || event_data_size >= 8) {
+        unplug_mask = fw::rd32(p, 0x21).unwrap_or(0);
+    }
+    Some(PostedEvent {
+        client: fw::rd32(p, 0x00).unwrap_or(0),
+        event: fw::rd32(p, 0x04).unwrap_or(0),
+        notify_index: fw::rd32(p, 0x08).unwrap_or(0),
+        data: fw::rd32(p, 0x0c).unwrap_or(0),
+        info16: fw::rd16(p, 0x10).unwrap_or(0),
+        status: fw::rd32(p, 0x14).unwrap_or(0),
+        event_data_size,
+        notify_list: p[0x1c] != 0,
+        plug_mask,
+        unplug_mask,
+    })
 }
 
 const POSTED_EVENT_RING: usize = 256;
@@ -2664,29 +2697,7 @@ impl Ga10xGsp {
                 self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0)
             }
             function::EVENT_POST_EVENT => {
-                // Exact `rpc_post_event_v17_00` (`_kgspRpcDrainEvents` 0x21c760, 580.178.04):
-                // +0x00 hClient, +0x04 hEvent, +0x08 notifyIndex, +0x0c data,
-                // +0x10 info16 (u16), +0x14 status, +0x18 eventDataSize,
-                // +0x1c bNotifyList (u8), +0x1d eventData[].
-                if n >= 0x1d {
-                    let notify_index = fw::rd32(p, 0x08).unwrap_or(0);
-                    let mut plug_mask = 0u32;
-                    let mut unplug_mask = 0u32;
-                    if n >= 0x1d + 8 {
-                        plug_mask = fw::rd32(p, 0x1d).unwrap_or(0);
-                        unplug_mask = fw::rd32(p, 0x21).unwrap_or(0);
-                    }
-                    let ev = PostedEvent {
-                        client: fw::rd32(p, 0x00).unwrap_or(0),
-                        event: fw::rd32(p, 0x04).unwrap_or(0),
-                        notify_index,
-                        data: fw::rd32(p, 0x0c).unwrap_or(0),
-                        info16: fw::rd16(p, 0x10).unwrap_or(0),
-                        status: fw::rd32(p, 0x14).unwrap_or(0),
-                        notify_list: p[0x1c] != 0,
-                        plug_mask,
-                        unplug_mask,
-                    };
+                if let Some(ev) = decode_posted_event(p) {
                     if !self.push_posted_event(ev) {
                         self.error(
                             b"msgq: posted_events FIFO full and its overflow not grown: post lost (client, event, notify_index, overflow)\0",
@@ -2830,7 +2841,9 @@ impl Ga10xGsp {
                 && cur.data == ev.data
                 && cur.info16 == ev.info16
                 && cur.status == ev.status
+                && cur.event_data_size == ev.event_data_size
                 && cur.notify_list == ev.notify_list
+                && ((ev.notify_index & 0xffff) != 7 || cur.plug_mask == ev.plug_mask)
             {
                 cur.plug_mask |= ev.plug_mask;
                 cur.unplug_mask |= ev.unplug_mask;
@@ -7241,5 +7254,58 @@ mod tests {
         assert!(!rpc_spin_should_continue(199_999, true));
         assert!(!rpc_spin_should_continue(200_000, false));
         assert!(!rpc_spin_should_continue(200_000, true));
+    }
+}
+
+#[cfg(test)]
+mod posted_event_tests {
+    use super::*;
+
+    fn build_post_event(
+        client: u32,
+        event: u32,
+        notify_index: u32,
+        data: u32,
+        info16: u16,
+        status: u32,
+        event_data: &[u8],
+    ) -> std::vec::Vec<u8> {
+        let mut p = std::vec![0u8; 0x1d + event_data.len()];
+        p[0x00..0x04].copy_from_slice(&client.to_le_bytes());
+        p[0x04..0x08].copy_from_slice(&event.to_le_bytes());
+        p[0x08..0x0c].copy_from_slice(&notify_index.to_le_bytes());
+        p[0x0c..0x10].copy_from_slice(&data.to_le_bytes());
+        p[0x10..0x12].copy_from_slice(&info16.to_le_bytes());
+        p[0x14..0x18].copy_from_slice(&status.to_le_bytes());
+        p[0x18..0x1c].copy_from_slice(&(event_data.len() as u32).to_le_bytes());
+        p[0x1c] = 1;
+        p[0x1d..].copy_from_slice(event_data);
+        p
+    }
+
+    #[test]
+    fn decodes_hotplug_8byte_and_dp_irq_4byte_payloads() {
+        // NV2080_NOTIFIERS_HOTPLUG (1): Nv2080HotplugNotification { plug=0x200, unplug=0x100 }
+        let mut hp_data = [0u8; 8];
+        hp_data[0..4].copy_from_slice(&0x200u32.to_le_bytes());
+        hp_data[4..8].copy_from_slice(&0x100u32.to_le_bytes());
+        let hp_raw = build_post_event(0xc1d0_0001, 0xaa00_0010, 1, 0, 0, 0, &hp_data);
+        let hp = decode_posted_event(&hp_raw).expect("hotplug event decoded");
+        assert_eq!(hp.notify_index, 1);
+        assert_eq!(hp.event_data_size, 8);
+        assert_eq!(hp.plug_mask, 0x200);
+        assert_eq!(hp.unplug_mask, 0x100);
+
+        // NV2080_NOTIFIERS_DP_IRQ (7): Nv2080DpIrqNotification { displayId=0x200 }
+        let dp_data = 0x200u32.to_le_bytes();
+        let dp_raw = build_post_event(0xc1d0_0001, 0xaa00_0011, 7, 0, 0, 0, &dp_data);
+        let dp = decode_posted_event(&dp_raw).expect("dp irq event decoded");
+        assert_eq!(dp.notify_index, 7);
+        assert_eq!(dp.event_data_size, 4);
+        assert_eq!(dp.plug_mask, 0x200);
+        assert_eq!(dp.unplug_mask, 0);
+
+        // Truncated header rejects cleanly.
+        assert!(decode_posted_event(&dp_raw[..0x1c]).is_none());
     }
 }

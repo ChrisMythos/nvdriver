@@ -931,6 +931,18 @@ static inline void drm_crtc_send_vblank_event(struct drm_crtc *crtc, struct drm_
 static struct drm_crtc_state *drm_atomic_get_new_crtc_state(nv_rs_drm_atomic_state_t *s, struct drm_crtc *c) {
     (void)c; return s ? s->new_crtc_state : NULL;
 }
+static inline struct drm_connector_state *drm_atomic_get_new_connector_state(nv_rs_drm_atomic_state_t *s, struct drm_connector *c) {
+    (void)s; (void)c; return NULL;
+}
+static inline struct drm_connector_state *drm_atomic_get_old_connector_state(nv_rs_drm_atomic_state_t *s, struct drm_connector *c) {
+    (void)s; (void)c; return NULL;
+}
+static inline void nv_rs_fill_conn_commit_props(const struct drm_connector *conn,
+                                                const struct drm_connector_state *old_cs,
+                                                const struct drm_connector_state *new_cs,
+                                                struct nv_rs_kms_head_commit *commit) {
+    (void)conn; (void)old_cs; (void)new_cs; (void)commit;
+}
 
 static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *nv_conn,
                                         struct nv_rs_kms_head_commit *commit) {
