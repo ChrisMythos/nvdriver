@@ -14,6 +14,7 @@ use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{self, DmaBuf, EBUSY, EINVAL, ENOMEM, ENOSPC};
 use crate::kernel_vec::KernelVec;
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::gpu::gsp_xid::ChannelProcess;
 use nv_rs_core::uvm::channel_stop::{self, ChannelStop};
 
 unsafe extern "C" {
@@ -27,6 +28,7 @@ unsafe extern "C" {
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_os_capable_admin() -> bool;
     pub(crate) fn nv_rs_os_tgid() -> u32;
+    fn nv_rs_current_comm(out: *mut u8, len: usize);
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
 }
 
@@ -144,6 +146,9 @@ struct Chan {
     alloc_seq: u64,
     /// True when allocated with `NVOS04_FLAGS_PRIVILEGED_CHANNEL_TRUE` (root/kernel).
     privileged: bool,
+    /// The `ProcessID` the channel was allocated with (`KernelChannel::ProcessID`) and that process's name then: the
+    /// process its Xid lines name.
+    process: ChannelProcess,
     /// True once the host mirror was dropped after an unconfirmed GSP-RM free: firmware-owned
     /// backing memory stays retained until `client_free`/`release_all`, while the entry is no
     /// longer eligible for host-side control lookup or TSG error-notifier fan-out.
@@ -429,6 +434,15 @@ impl Objects {
             .iter()
             .find(|c| c.handle != 0 && c.client == client && c.handle == handle)
             .map(|c| c.tsg)
+    }
+
+    /// The process of the channel with `chid` (`kfifoChidMgrGetKernelChannel` -> `KernelChannel::ProcessID` and the
+    /// name `RmClient::name` holds).
+    pub(crate) fn chid_process(&self, chid: u32) -> Option<ChannelProcess> {
+        self.chan
+            .iter()
+            .find(|c| c.handle != 0 && c.chid == chid)
+            .map(|c| c.process)
     }
 
     pub(crate) fn chid_used(&self, i: usize) -> bool {
@@ -1871,6 +1885,7 @@ pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
 #[inline(never)]
 fn chan_release_until(g: &mut Ga10xGpu, i: usize, deadline_ns: Option<u64>) -> bool {
     let c = g.objs.chan[i];
+    g.xid_channel_freed(c.chid, c.process);
     g.objs.chid_set(c.chid as usize, false);
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
@@ -1927,6 +1942,7 @@ fn chan_release_until(g: &mut Ga10xGpu, i: usize, deadline_ns: Option<u64>) -> b
     c.host_retired = false;
     c.userd_mem = 0;
     c.err_mem = 0;
+    c.process = ChannelProcess::NONE;
     c.err_ctxdma = 0;
     c.err_ctxdma_id = 0;
     g.objs.chan_mem_remove(old_client, old_userd_mem);
@@ -2386,7 +2402,12 @@ pub(crate) fn channel_alloc(
         u32::from(admin) | notifier << 2 | 1 << 4,
     )
     .map_err(e)?;
-    fw::wr32(p, l.process_id, unsafe { nv_rs_os_tgid() }).map_err(e)?;
+    // the name is kept with the pid, as stock prints the name its RM client stored when it was made
+    // (`rmclientConstruct`, `client.c:118`), not one looked up by a pid the process may have given up since
+    let mut process = ChannelProcess::NONE;
+    process.pid = unsafe { nv_rs_os_tgid() };
+    unsafe { nv_rs_current_comm(process.name.as_mut_ptr(), process.name.len()) };
+    fw::wr32(p, l.process_id, process.pid).map_err(e)?;
     let st = match g.rm_alloc(client, parent, object, class, p) {
         Ok(st) => st,
         Err(err) => {
@@ -2464,12 +2485,15 @@ pub(crate) fn channel_alloc(
         };
         c.alloc_seq = alloc_seq;
         c.privileged = admin;
+        c.process = process;
         c.host_retired = false;
         g.objs.chan_mem_add(client, userd_mem);
         g.objs.chan_mem_add(client, bound_err_mem);
     }
     g.objs.note_chan_used(slot);
     g.objs.chid_set(chid as usize, true);
+    // events GSP-RM sent before this allocation returned were of the ChID's earlier channel
+    g.xid_channel_allocated(chid);
     if user.len() >= l.cid + 4 {
         fw::wr32(user, l.cid, chid).map_err(e)?;
     }
@@ -4261,6 +4285,124 @@ mod tests {
         assert_eq!(free_res, Err(crate::ga10x_gsp::EIO));
         assert_eq!(alloc_res, Err(EBUSY));
         assert!(still_retained);
+    }
+
+    #[test]
+    fn freed_channel_xids_keep_their_process_when_chid_and_client_handle_are_reused() {
+        use nv_rs_core::gpu::gsp_xid::{LogPush, OsErrorLog, RcTriggered};
+        let gpu_id = 0x0007_0006u32;
+        // client A's handle is given to client B after A goes (an explicit `hClient`); B's channel gets A's ChID
+        let client = 0xc1e0_000au32;
+        let (chan_a, chan_b) = (0xc56f_000au32, 0xc56f_000bu32);
+        let (proc_a, proc_b) = (test_process(3730, b"cuda-soak-fault"), test_process(4242, b"proc-b"));
+        let mut rc = [0u8; 0x30];
+        fw::wr32(&mut rc, 0x04, 8).unwrap();
+        fw::wr32(&mut rc, 0x10, 31).unwrap();
+        let rc = RcTriggered::parse(&rc).unwrap();
+        let mut log = [0u8; 0x20];
+        fw::wr32(&mut log, 0x00, 31).unwrap();
+        fw::wr32(&mut log, 0x0c, 8).unwrap();
+        log[0x10..0x15].copy_from_slice(b"B's\0\0");
+        let log = OsErrorLog::parse(&log).unwrap();
+
+        let owners = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            let gsp: *mut crate::ga10x_gsp::Ga10xGsp = gsp;
+            crate::ga10x::with_test_control_gpu(gpu_id, unsafe { &mut *gsp }, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                // the queue is reached again for each use: `g` reaches it too
+                let xid = || unsafe { &mut (*gsp).xid };
+                g.objs.test_seed_chan(0, client, client, chan_a, 8);
+                g.objs.chan[0].process = proc_a;
+                assert!(xid().push_rc_triggered(&rc));
+                // channel A goes with its Xid still queued; ChID 8 and the client handle go to B, whose error log
+                // follows
+                obj_free(g, client, chan_a);
+                assert_eq!(g.objs.chan[0].process, ChannelProcess::NONE);
+                g.objs.test_seed_chan(1, client, client, chan_b, 8);
+                g.objs.chan[1].process = proc_b;
+                g.xid_channel_allocated(8);
+                assert_eq!(xid().push_os_error_log(&log), LogPush::Queued);
+                let mut owners = std::vec::Vec::new();
+                while let Some(r) = xid().front() {
+                    owners.push(r.owner_process(|chid| g.objs.chid_process(chid)));
+                    xid().pop();
+                }
+                owners
+            })
+        });
+        assert_eq!(owners, [Some(proc_a), Some(proc_b)]);
+    }
+
+    /// A channel process as `channel_alloc` captures it (the kernel crate cannot reach `gsp_xid`'s test `process`).
+    fn test_process(pid: u32, name: &[u8]) -> ChannelProcess {
+        let mut p = ChannelProcess::NONE;
+        p.pid = pid;
+        p.name[..name.len()].copy_from_slice(name);
+        p
+    }
+
+    unsafe extern "C" {
+        /// The last line `nv_rs_ga10x_xid` printed since the previous call (tests/kernel-unit/ffi.c), 0 bytes for none.
+        fn nv_rs_test_last_xid_line(out: *mut u8, len: u32) -> u32;
+    }
+
+    fn last_xid_line() -> std::vec::Vec<u8> {
+        let mut line = [0u8; nv_rs_core::gpu::gsp_xid::LINE_BYTES];
+        let n = unsafe { nv_rs_test_last_xid_line(line.as_mut_ptr(), line.len() as u32) };
+        line[..n as usize].to_vec()
+    }
+
+    #[test]
+    fn xid_lines_name_the_process_as_captured_when_its_channel_was_allocated() {
+        use nv_rs_core::gpu::gsp_xid::RcTriggered;
+        let gpu_id = 0x0007_0006u32;
+        let client = 0xc1e0_000au32;
+        let (chan_a, chan_b) = (0xc56f_000au32, 0xc56f_000bu32);
+        let rc = |chid: u32| {
+            let mut p = [0u8; 0x30];
+            fw::wr32(&mut p, 0x04, chid).unwrap();
+            fw::wr32(&mut p, 0x10, 31).unwrap();
+            RcTriggered::parse(&p).unwrap()
+        };
+
+        let lines = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            let gsp: *mut crate::ga10x_gsp::Ga10xGsp = gsp;
+            crate::ga10x::with_test_control_gpu(gpu_id, unsafe { &mut *gsp }, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                let xid = || unsafe { &mut (*gsp).xid };
+                let mut lines = std::vec::Vec::new();
+                // a live channel's line names the process its allocation captured
+                g.objs.test_seed_chan(0, client, client, chan_a, 8);
+                g.objs.chan[0].process = test_process(3730, b"cuda-soak-fault");
+                assert!(xid().push_rc_triggered(&rc(8)));
+                g.log_gsp_xids(gpu_id);
+                lines.push(last_xid_line());
+                // A is freed with an Xid queued: the line still names A as captured, whatever process holds pid 3730
+                // when it is printed; nothing is looked up by pid
+                assert!(xid().push_rc_triggered(&rc(8)));
+                obj_free(g, client, chan_a);
+                g.log_gsp_xids(gpu_id);
+                lines.push(last_xid_line());
+                // a channel whose allocation captured no name prints the no-owner form
+                g.objs.test_seed_chan(1, client, client, chan_b, 9);
+                g.objs.chan[1].process.pid = 4242;
+                assert!(xid().push_rc_triggered(&rc(9)));
+                g.log_gsp_xids(gpu_id);
+                lines.push(last_xid_line());
+                lines
+            })
+        });
+        let line = |owner: &str, chid: u32| {
+            std::format!("NVRM: Xid (PCI:0007:00:06): 31, {owner}channel 0x{chid:08x}, engine 0x00000000").into_bytes()
+        };
+        assert_eq!(
+            lines,
+            [
+                line("pid=3730, name=cuda-soak-fault, ", 8),
+                line("pid=3730, name=cuda-soak-fault, ", 8),
+                line("", 9),
+            ]
+        );
     }
 
     fn zeroed_objects() -> std::boxed::Box<Objects> {

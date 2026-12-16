@@ -120,6 +120,7 @@ pub mod gsp_sequencer;
 pub mod gsp_split_turing;
 pub mod gsp_transport;
 pub mod gsp_ucode;
+pub mod gsp_xid;
 pub mod gv100_ce_scrub;
 pub mod gv100_irq_service;
 pub mod gv100_p0_boost;
