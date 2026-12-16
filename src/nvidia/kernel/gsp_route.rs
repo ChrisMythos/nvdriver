@@ -16634,6 +16634,8 @@ mod tests {
 
     #[test]
     fn post_alloc_forwards_events_to_gsp_rm_as_client_rm() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
         use nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES as H;
         use nv_rs_core::rmapi::event::FLAG_CLIENT_RM;
         let gpu = 0x0007_0007u32;
@@ -16682,6 +16684,8 @@ mod tests {
 
     #[test]
     fn freed_event_and_client_drop_their_queued_gsp_posts() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
         use nv_rs_core::gpu::gsp_rpc::FREE_PAYLOAD_BYTES;
         let gpu = 0x0007_0008u32;
         let owner = 0x7778u64;

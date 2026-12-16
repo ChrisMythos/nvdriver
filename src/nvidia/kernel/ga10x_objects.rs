@@ -977,6 +977,7 @@ std::thread_local! {
     static TEST_TLB_INVAL_OK: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
     static TEST_TLB_INVAL_CALLS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
     static TEST_LAST_TLB_DEADLINE: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    static TEST_LAST_TLB_ROOT: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
     static TEST_PT_MEM: core::cell::RefCell<std::collections::BTreeMap<u64, u64>> =
         const { core::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
@@ -1014,6 +1015,7 @@ fn flush_and_invalidate_tlb_until(
     if g.mem.regs.0.is_null() {
         TEST_TLB_INVAL_CALLS.with(|c| c.set(c.get().saturating_add(1)));
         TEST_LAST_TLB_DEADLINE.with(|c| c.set(deadline_ns.unwrap_or(u64::MAX)));
+        TEST_LAST_TLB_ROOT.with(|c| c.set(root));
         if let Some(ok) = TEST_TLB_INVAL_OK.with(|c| c.get()) {
             return ok;
         }
@@ -1961,7 +1963,7 @@ fn unmap_ctx_bufs(
         unmap_ctx_range(g, root, va, len);
     }
     if any {
-        flush_and_invalidate_tlb_until(g, 0, deadline_ns)
+        flush_and_invalidate_tlb_until(g, root, deadline_ns)
     } else {
         true
     }
@@ -1989,7 +1991,7 @@ fn release_or_quarantine_ctx_bufs(
             if retired || root == 0 || vas[k] == 0 || lens[k] == 0 {
                 g.mem.free(pas[k], sizes[k]);
             } else {
-                record_unretired_ctx(g, client, 0, pas[k], sizes[k]);
+                record_unretired_ctx(g, client, root, pas[k], sizes[k]);
             }
         }
     }
@@ -4518,6 +4520,73 @@ mod tests {
 
                 TEST_TLB_INVAL_OK.with(|c| c.set(None));
                 TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+                g.objs.unretired_ctx.clear_and_free();
+                g.mem.test_set_pool(0, 0, core::ptr::null_mut());
+            });
+        });
+    }
+
+    #[test]
+    fn promoted_tsg_ctx_quarantine_scoped_to_root_does_not_block_other_client_retired_vas() {
+        let gpu_id = 0x0007_0018u32;
+        let client_b = 0xc1e0_0018u32;
+        let root_a = 0x2000_0000u64;
+        let space_a = 88u64;
+        let root_b = 0x3000_0000u64;
+        let tsg_handle = 0xa06c_0018u32;
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                let mut bitmap = [0b1u64; 1];
+                g.mem.test_set_pool(0x10_0000, 8, bitmap.as_mut_ptr());
+                g.mem.int_used = 0x1000;
+                let tsg_pa = 0x10_0000u64;
+
+                // Client A's VA space has already retired cleanly.
+                record_retired_vas(g, root_a, space_a);
+                assert!(has_retired_vas(g, root_a, space_a));
+                assert!(!crate::gsp_route::ga10x_space_active(gpu_id, root_a, space_a));
+
+                // Client B owns a promoted TSG mapped into `root_b`.
+                g.objs.tsg[0].client = client_b;
+                g.objs.tsg[0].handle = tsg_handle;
+                g.objs.tsg[0].ctx_promoted = true;
+                g.objs.tsg[0].ctx[0] = tsg_pa;
+                g.objs.tsg[0].ctx_size[0] = 0x1000;
+                g.objs.tsg[0].ctx_map_root = root_b;
+                g.objs.tsg[0].ctx_map_va[0] = 0x1_0001_0000;
+                g.objs.tsg[0].ctx_map_len[0] = 0x1000;
+                g.objs.note_tsg_used(0);
+                reserve_unretired_ctx(g, 0).unwrap();
+
+                // When client B's TSG release times out on TLB invalidation, the context backing
+                // is quarantined under `root_b` (not wildcard `0`), so client A's retired VA space
+                // remains inactive and eligible for DMA cleanup.
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+                TEST_LAST_TLB_ROOT.with(|c| c.set(u64::MAX));
+                assert!(!client_free_bounded(g, client_b, 500, Some(BOUNDED_FREE_TREE_NODES)));
+                assert_eq!(TEST_LAST_TLB_ROOT.with(|c| c.get()), root_b);
+                assert_eq!(g.objs.unretired_ctx.len(), 1);
+                assert_eq!(g.objs.unretired_ctx.as_slice()[0].root, root_b);
+                assert_eq!(bitmap[0], 0b1);
+
+                assert!(has_retired_vas(g, root_a, space_a));
+                assert!(!is_vas_space_unretired(g, root_a, space_a));
+                assert!(!crate::gsp_route::ga10x_space_active(gpu_id, root_a, space_a));
+                assert!(is_vas_space_unretired(g, root_b, 0));
+
+                // Root-scoped retry for client B invalidates `root_b` and drains/frees B's backing.
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                TEST_LAST_TLB_ROOT.with(|c| c.set(u64::MAX));
+                assert!(client_free_bounded(g, client_b, 500, Some(BOUNDED_FREE_TREE_NODES)));
+                assert_eq!(TEST_LAST_TLB_ROOT.with(|c| c.get()), root_b);
+                assert_eq!(bitmap[0], 0);
+                assert!(!is_vas_space_unretired(g, root_b, 0));
+                assert!(!is_vas_space_unretired(g, 0, 0));
+
+                TEST_TLB_INVAL_OK.with(|c| c.set(None));
+                TEST_LAST_TLB_ROOT.with(|c| c.set(0));
                 g.objs.unretired_ctx.clear_and_free();
                 g.mem.test_set_pool(0, 0, core::ptr::null_mut());
             });
