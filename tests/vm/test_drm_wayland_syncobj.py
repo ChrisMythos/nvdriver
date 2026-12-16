@@ -923,6 +923,8 @@ struct nv_rs_drm_crtc {
     bool vrr_submitted;
     bool color_mgmt_supported;
     bool color_dirty;
+    u64 color_dirty_gen;
+    u64 pending_color_gen;
     bool degamma_lut_enabled;
     bool gamma_lut_enabled;
     bool ctm_enabled;
@@ -1371,6 +1373,71 @@ int main(void) {
             st.crtc_state.async_flip = false;
             st.crtc_state.color_mgmt_changed = false;
             mock_commit_rc = 0;
+        }
+
+        /* PRRT_kwDOV-kH5s7E0bta: an older pending color retry (Commit A) MUST NOT overwrite a
+         * newer unapplied color update (Commit B, head_applied=0) or clear color_dirty. */
+        {
+            struct drm_color_ctm ctm_a = { .matrix = { 1ULL << 32, 0, 0, 0, 1ULL << 32, 0, 0, 0, 1ULL << 32 } };
+            struct drm_color_ctm ctm_b = { .matrix = { 2ULL << 32, 0, 0, 0, 1ULL << 32, 0, 0, 0, 1ULL << 32 } };
+            struct drm_property_blob blob_a = { .data = &ctm_a, .length = sizeof(ctm_a) };
+            struct drm_property_blob blob_b = { .data = &ctm_b, .length = sizeof(ctm_b) };
+            struct drm_pending_vblank_event ev_a = { 0 };
+            struct drm_pending_vblank_event ev_b = { 0 };
+            int sent_before = event_sent_calls;
+            int cancel_before = event_canceled_calls;
+
+            /* Commit A: head commit succeeds, set_lut returns -EBUSY -> retry queued with CTM A. */
+            st.crtc_state.color_mgmt_changed = true;
+            st.crtc_state.ctm = &blob_a;
+            st.crtc_state.event = &ev_a;
+            mock_commit_rc = 0;
+            mock_commit_applied = 1;
+            mock_commit_scanout_applied = 1;
+            mock_set_lut_rc = -EBUSY;
+            last_queued_dwork = NULL;
+            nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+            assert(nv_crtc.color_dirty && nv_crtc.pending_color_valid);
+            assert(nv_crtc.pending_color_event == &ev_a);
+            assert(nv_crtc.pending_color_gen == nv_crtc.color_dirty_gen);
+            assert(last_queued_dwork == &nv_crtc.color_retry_work);
+
+            /* Commit B: new CTM B, head commit fails (head_applied=0) -> color_dirty_gen advances,
+             * stale pending_color_valid is invalidated, Commit A's deferred event is delivered/canceled,
+             * and color_dirty stays set so Commit C pushes Commit B's CTM from crtc_state. */
+            st.crtc_state.color_mgmt_changed = true;
+            st.crtc_state.ctm = &blob_b;
+            st.crtc_state.event = &ev_b;
+            mock_commit_rc = -EIO;
+            mock_commit_applied = 0;
+            mock_commit_scanout_applied = 0;
+            nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+            assert(nv_crtc.color_dirty);
+            assert(!nv_crtc.pending_color_valid && nv_crtc.pending_color_event == NULL);
+            assert(event_sent_calls == sent_before && event_canceled_calls == cancel_before + 2);
+
+            /* Even if a stale work item runs after Commit B, it MUST NOT call set_lut or clear color_dirty. */
+            {
+                int lut_calls_before = set_lut_calls;
+                mock_set_lut_rc = 0;
+                nv_crtc.pending_color_valid = true; /* Simulate work racing before seeing invalidation */
+                nv_rs_crtc_color_retry_work_fn(&nv_crtc.color_retry_work.work);
+                assert(set_lut_calls == lut_calls_before);
+                assert(nv_crtc.color_dirty && !nv_crtc.pending_color_valid);
+            }
+
+            /* Commit C: head commit succeeds with no new color_mgmt_changed -> pushes Commit B's CTM! */
+            st.crtc_state.color_mgmt_changed = false;
+            st.crtc_state.ctm = &blob_b;
+            st.crtc_state.event = NULL;
+            mock_commit_rc = 0;
+            mock_commit_applied = 1;
+            mock_commit_scanout_applied = 1;
+            mock_set_lut_rc = 0;
+            nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+            assert(!nv_crtc.color_dirty && last_color.ctm_enabled &&
+                   last_color.ctm_csc[0][0] == (s32)0x20000);
+            st.crtc_state.ctm = NULL;
         }
 
         /* PRRT_kwDOV-kH5s7Eyi17 + PRRT_kwDOV-kH5s7Ey9pT + PRRT_kwDOV-kH5s7EzVT9 +
@@ -3209,6 +3276,7 @@ struct nv_rs_kms_device {
     u64 dsc_teardown_gen;
     struct nv_rs_kms_vrr_cleanup vrr_pending_cleanups[NV_RS_KMS_MAX_CONNECTORS];
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+    int commit_lock;
 };
 static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {
     return dev->caps.core_channel_class >= 0xc97dU;
@@ -3452,13 +3520,58 @@ static void nv_rs_modeset_vrr_cancel_power_off(u32 gpu_id, u32 dpy_id) {
 }
 static void kms_vrr_reclaim_parked_locked(struct nv_rs_kms_device *d, u32 g) { (void)d; (void)g; }
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head);
-static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) { (void)d; return 0U; }
-static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c) {
-    (void)d; (void)a; (void)b; (void)c;
+static bool mock_dsc_teardown_ok = true;
+static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {
+    return d->dsc_teardown_sink_mask | d->dsc_teardown_fec_mask | d->dsc_teardown_fec_ready_mask;
 }
-static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 id) { (void)d; (void)id; return true; }
+static bool kms_dp_is_disconnected(const struct nv_rs_kms_device *d, u32 dpy_id) {
+    return (d->dsc_disconnected_mask & dpy_id) != 0U;
+}
+static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy_id) {
+    d->dsc_disconnected_mask &= ~dpy_id;
+}
+static bool kms_dp_has_pending_power_off(const struct nv_rs_kms_device *d, u32 dpy_id) {
+    return (d->dsc_pending_power_off_mask & dpy_id) != 0U;
+}
+static void kms_dp_set_pending_power_off(struct nv_rs_kms_device *d, u32 dpy_id, bool bump_gen) {
+    if ((d->dsc_disconnected_mask & dpy_id) == 0U) {
+        d->dsc_pending_power_off_mask |= dpy_id;
+        if (bump_gen)
+            d->dsc_teardown_gen++;
+    }
+}
+static void kms_dp_clear_pending_power_off(struct nv_rs_kms_device *d, u32 dpy_id) {
+    d->dsc_pending_power_off_mask &= ~dpy_id;
+}
+static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c) {
+    d->dsc_teardown_sink_mask |= a;
+    d->dsc_teardown_fec_mask |= b;
+    d->dsc_teardown_fec_ready_mask |= c;
+}
+static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 id) {
+    if (!mock_dsc_teardown_ok)
+        return false;
+    d->dsc_teardown_sink_mask &= ~id;
+    d->dsc_teardown_fec_mask &= ~id;
+    d->dsc_teardown_fec_ready_mask &= ~id;
+    return true;
+}
+static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 id, bool on);
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 skip) {
-    (void)d; (void)hs; (void)skip; return true;
+    u32 mask = hs->hw_pending_cleanup_dpy_mask & ~skip;
+    while (mask != 0U) {
+        u32 dpy = mask & (0U - mask);
+        mask &= ~dpy;
+        if ((kms_dp_pending_dsc_mask(d) & dpy) != 0U && !kms_dp_teardown_dsc_gsp(d, dpy))
+            return false;
+        if (kms_dp_has_pending_power_off(d, dpy)) {
+            if (kms_set_monitor_power_gsp(d, dpy, false) != 0)
+                return false;
+            kms_dp_clear_pending_power_off(d, dpy);
+        }
+        hs->hw_pending_cleanup_dpy_mask &= ~dpy;
+    }
+    return true;
 }
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 id) {
     (void)d; (void)hs; (void)id;
@@ -4017,18 +4130,21 @@ int main(void) {
     c.mode.pixel_clock_khz = 590000;
     assert(kms_commit_head(&dev, &c) == 0 && c.out_applied == 1U && c.out_scanout_applied == 1U);
 
-    /* PRRT_kwDOV-kH5s7Ez90j: on pre-C97E (Ada C67E), a non-async flip to a single-segment PRIME
-     * surface with no ContextDMA (primary_mem == NULL, primary_dma_addr != 0) MUST NOT push a
-     * Window UPDATE or claim out_scanout_applied=1 (which would drop the old scanout FB ref). */
+    /* PRRT_kwDOV-kH5s7Ez90j + PRRT_kwDOV-kH5s7E0bts: on pre-C97E (Ada C67E), a non-async flip to
+     * a single-segment PRIME surface with no ContextDMA (primary_mem == NULL, primary_dma_addr != 0)
+     * MUST fail with -EINVAL without pushing a Window UPDATE, advancing flip_seq, or claiming
+     * out_scanout_applied=1 (which would drop the old scanout FB ref). */
     {
         struct nv_rs_kms_head_commit prime_no_ctx = c;
         u32 win_put_before = dev.win_put[0];
+        u64 seq_before_prime = dev.heads[0].flip_seq;
 
         prime_no_ctx.primary_mem = NULL;
         prime_no_ctx.primary_dma_addr = 0x80000000ULL;
         prime_no_ctx.tearing = 0;
-        assert(kms_commit_head(&dev, &prime_no_ctx) == 0);
-        assert(dev.win_put[0] == win_put_before && prime_no_ctx.out_scanout_applied == 0U);
+        assert(kms_commit_head(&dev, &prime_no_ctx) == -EINVAL);
+        assert(dev.win_put[0] == win_put_before && dev.heads[0].flip_seq == seq_before_prime &&
+               prime_no_ctx.out_scanout_applied == 0U);
     }
 
     /* C147k: C57D/C57E must NOT advertise COLOR_MGMT until C57D usage bounds allow OLUT/ILUT. */
@@ -4658,6 +4774,61 @@ int main(void) {
     c.enable = 0; c.head = 0;
     assert(kms_commit_head(&dev, &c) == 0);
 
+    /* PRRT_kwDOV-kH5s7E0btm: DSC disable whose Core detach succeeds but DSC teardown fails (-EBUSY)
+     * MUST still report out_scanout_applied=1 (both on the initial detach and on a cleanup-only retry)
+     * so DRM releases hw_scanout_fb on the detached Window. */
+    {
+        c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active);
+        dev.heads[0].hw_dsc_enabled = true;
+        mock_dsc_teardown_ok = false;
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) == -EBUSY);
+        assert(c.out_scanout_applied == 1U && dev.heads[0].hw_disable_cleanup_pending);
+        /* Cleanup-only retry while DSC teardown still fails also keeps out_scanout_applied=1. */
+        assert(kms_commit_head(&dev, &c) == -EBUSY);
+        assert(c.out_scanout_applied == 1U && dev.heads[0].hw_disable_cleanup_pending);
+        mock_dsc_teardown_ok = true;
+        assert(kms_commit_head(&dev, &c) == 0 && c.out_scanout_applied == 1U &&
+               !dev.heads[0].hw_disable_cleanup_pending);
+    }
+
+    /* PRRT_kwDOV-kH5s7E0btk: when kms_hw_quiesce_heads_for_enable confirms a pending DSC detach
+     * with hw_detach_power_off_pending=true and the incoming enable fails link training, deferred
+     * power-off for the old display MUST be preserved in dsc_pending_power_off_mask +
+     * hw_pending_cleanup_dpy_mask so a subsequent commit powers off the old display. */
+    {
+        c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active);
+        dev.heads[0].hw_dsc_enabled = true;
+        pb_wait_idle_ok = false;
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) == -EBUSY);
+        assert(dev.heads[0].hw_detach_pending && dev.heads[0].hw_detach_power_off_pending &&
+               dev.heads[0].hw_dsc_enabled);
+
+        /* Core catches up, incoming re-enable on 0x100 fails DP link training -> kms_hw_quiesce_heads_for_enable
+         * confirms detach and preserves power-off for 0x100! */
+        pb_wait_idle_ok = true;
+        mock_monitor_power_off_rc = 0;
+        dp_train_fail = true;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U;
+        assert(kms_commit_head(&dev, &c) == -EIO);
+        assert(!dev.heads[0].hw_detach_pending && !dev.heads[0].hw_detach_power_off_pending);
+        assert((dev.dsc_pending_power_off_mask & 0x100U) != 0U);
+        assert((dev.heads[0].hw_pending_cleanup_dpy_mask & 0x100U) != 0U);
+
+        /* Subsequent enable on 0x200 with link training working -> drains and powers off 0x100! */
+        dp_train_fail = false;
+        pwroff_before = monitor_power_off_calls;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U;
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x200U);
+        assert(monitor_power_off_calls == pwroff_before + 1 && monitor_power_off_last_dpy == 0x100U);
+        assert((dev.dsc_pending_power_off_mask & 0x100U) == 0U);
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) == 0);
+    }
+
     free(dev.heads[0].lut_shadow);
     return 0;
 }
@@ -4694,8 +4865,9 @@ int main(void) {
                 extract_function(source, "static bool kms_park_vram_slot("),
                 extract_function(source, "static void kms_free_retained_luts("),
                 extract_function(source, "static void kms_release_retained_luts_for_root("),
-                extract_function(source, "static void kms_retire_retained_luts("),
                 extract_function(source, "static void kms_retained_session_release("),
+                extract_function(source, "static void kms_release_retained_sessions_for_root("),
+                extract_function(source, "static void kms_retire_retained_luts("),
                 extract_function(source, "static void kms_retire_retained_sessions("),
                 extract_function(source, "static bool kms_head_needs_quiesce("),
                 extract_function(source, "static int kms_open_device("),
@@ -4865,6 +5037,7 @@ struct nv_rs_kms_retained_session {
     struct list_head link;
     struct list_head retiring_link;
     bool retiring;
+    bool root_confirmed;
     u64 seq;
     u32 gpu_id;
     u32 h_client;
@@ -4920,6 +5093,7 @@ struct nv_rs_kms_device {
     struct list_head retained_mem_list;
     int fb_slot_ida;
     pthread_mutex_t scanout_bind_lock;
+    pthread_mutex_t commit_lock;
 };
 static inline void kms_release_retained_mem_list(struct list_head *list) { (void)list; }
 static inline void ida_init(int *i) { *i = 0; }
@@ -5492,6 +5666,81 @@ int main(void) {
     kms_close_device(dev_other_2);
     kms_close_device(dev_other);
     assert(list_empty(&nv_rs_kms_devices) && list_empty(&nv_rs_kms_closing_devices));
+
+    /* PRRT_kwDOV-kH5s7E0btg: when a retained LUT record and a retained session share the same
+     * (gpu_id, h_client) and kms_retire_retained_luts() frees the root h_client first, it MUST mark
+     * the matching retained session root_confirmed=true so kms_retire_retained_sessions() settles it
+     * without re-freeing the already-freed handle (which would return 0x33 INVALID_OBJECT_HANDLE and
+     * wedge subsequent GPU opens in -EBUSY). */
+    {
+        struct nv_rs_kms_retained_luts *rl = calloc(1, sizeof(*rl));
+        struct nv_rs_kms_retained_session *rs = calloc(1, sizeof(*rs));
+        int free_before;
+
+        INIT_LIST_HEAD(&rl->link);
+        INIT_LIST_HEAD(&rl->retained_vram_list);
+        rl->gpu_id = 0x105U;
+        rl->h_client = 0xc1d00099U;
+        rl->bufs[0].os_handle = (void *)0xdead5001;
+
+        INIT_LIST_HEAD(&rs->link);
+        INIT_LIST_HEAD(&rs->retiring_link);
+        INIT_LIST_HEAD(&rs->retained_mem_list);
+        rs->gpu_id = 0x105U;
+        rs->h_client = 0xc1d00099U;
+        rs->core_pb.os_handle = (void *)0xdead5002;
+
+        list_add_tail(&rl->link, &nv_rs_retained_lut_list);
+        list_add_tail(&rs->link, &nv_rs_retained_session_list);
+
+        /* Case A: non-retiring retained session sharing (gpu_id, h_client) is released immediately
+         * when kms_retire_retained_luts() succeeds in freeing root 0xc1d00099U! */
+        mock_root_free_status = 0U;
+        kms_retire_retained_luts();
+        assert(list_empty(&nv_rs_retained_lut_list));
+        assert(list_empty(&nv_rs_retained_session_list));
+
+        /* Case B: retained session concurrently retiring (rs2->retiring=true) is marked
+         * root_confirmed=true by kms_release_retained_sessions_for_root() so a subsequent
+         * kms_retire_retained_sessions() settles it without re-freeing the root (which would
+         * return 0x33 INVALID_OBJECT_HANDLE). */
+        {
+            struct nv_rs_kms_retained_luts *rl2 = calloc(1, sizeof(*rl2));
+            struct nv_rs_kms_retained_session *rs2 = calloc(1, sizeof(*rs2));
+            INIT_LIST_HEAD(&rl2->link);
+            INIT_LIST_HEAD(&rl2->retained_vram_list);
+            rl2->gpu_id = 0x105U;
+            rl2->h_client = 0xc1d0009aU;
+            rl2->bufs[0].os_handle = (void *)0xdead5003;
+
+            INIT_LIST_HEAD(&rs2->link);
+            INIT_LIST_HEAD(&rs2->retiring_link);
+            INIT_LIST_HEAD(&rs2->retained_mem_list);
+            rs2->gpu_id = 0x105U;
+            rs2->h_client = 0xc1d0009aU;
+            rs2->retiring = true;
+            rs2->core_pb.os_handle = (void *)0xdead5004;
+
+            list_add_tail(&rl2->link, &nv_rs_retained_lut_list);
+            list_add_tail(&rs2->link, &nv_rs_retained_session_list);
+
+            mock_root_free_status = 0U;
+            kms_retire_retained_luts();
+            assert(list_empty(&nv_rs_retained_lut_list));
+            assert(!list_empty(&nv_rs_retained_session_list));
+            assert(rs2->root_confirmed);
+
+            /* Simulate concurrent retrier clearing retiring before next pass (or settling via root_confirmed). */
+            rs2->retiring = false;
+            mock_root_free_status = 0x33U;
+            free_before = rm_free_n;
+            kms_retire_retained_sessions(0x105U, false);
+            assert(rm_free_n == free_before);
+            assert(list_empty(&nv_rs_retained_session_list));
+            mock_root_free_status = 0U;
+        }
+    }
+
     return 0;
 }
 """
@@ -6317,6 +6566,9 @@ static bool nv_rs_dma_gpu_take_quiesced(u32 gpu_id) {
     return false;
 }
 static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *e) { (void)e; }
+static void kms_release_retained_sessions_for_root(u32 gpu_id, u32 h_client) {
+    (void)gpu_id; (void)h_client;
+}
 static void nv_rs_modeset_op(void *sp, void *ops_cmd) {
     struct nv_rs_rm_free_cmd *cmd = (struct nv_rs_rm_free_cmd *)ops_cmd;
     (void)sp;
@@ -9611,13 +9863,20 @@ int run_tests(void) {
         kms_free_memory(&dev, bad_vram);
     }
 
-    /* !is_vidmem no-ops with 0 */
+    /* PRRT_kwDOV-kH5s7E0bts: !is_vidmem without bound ContextDMA is rejected on pre-C97E (-EINVAL),
+     * succeeds when ContextDMA is pre-bound, and succeeds on C97E (direct physical addressing). */
     query_rm_mem_rc = -1;
     {
         struct nv_rs_kms_memory *sysm = kms_import_memory_fd(&dev, 998, 65536ULL, 0);
         query_rm_mem_rc = 0;
         if (!sysm) return 14;
-        if (kms_prepare_scanout(&dev, sysm) != 0 || sysm->rm_ctxdma_handle != 0U) return 15;
+        if (kms_prepare_scanout(&dev, sysm) != -EINVAL || sysm->rm_ctxdma_handle != 0U) return 15;
+        sysm->rm_ctxdma_handle = 0x77001U;
+        if (kms_prepare_scanout(&dev, sysm) != 0) return 29;
+        sysm->rm_ctxdma_handle = 0U;
+        dev.caps.window_channel_class = 0xc97eU;
+        if (kms_prepare_scanout(&dev, sysm) != 0) return 30;
+        dev.caps.window_channel_class = 0xc67eU;
         kms_free_memory(&dev, sysm);
     }
 

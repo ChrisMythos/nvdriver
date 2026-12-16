@@ -431,6 +431,8 @@ struct nv_rs_drm_crtc {
 	u32 gamma_lut_len;
 	s32 ctm_csc[3][4];
 	u64 color_seq;
+	u64 color_dirty_gen;
+	u64 pending_color_gen;
 	struct drm_pending_vblank_event *pending_color_event;
 	struct nv_rs_kms_color_state pending_color_req;
 	struct drm_property_blob *pending_degamma_blob;
@@ -4049,7 +4051,8 @@ static void nv_rs_crtc_color_retry_work_fn(struct work_struct *work)
 		return;
 	mutex_lock(&nv_crtc->cursor_lock);
 	if (READ_ONCE(nv_dev->removing) || !nv_dev->kms_dev || !nv_kms.set_lut ||
-	    !nv_crtc->pending_color_valid || !nv_crtc->color_dirty) {
+	    !nv_crtc->pending_color_valid || !nv_crtc->color_dirty ||
+	    nv_crtc->pending_color_gen != nv_crtc->color_dirty_gen) {
 		nv_rs_crtc_clear_pending_color_locked(nv_crtc);
 		ev = nv_rs_crtc_take_pending_color_event_locked(crtc);
 		mutex_unlock(&nv_crtc->cursor_lock);
@@ -4603,16 +4606,28 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		int settle_err = 0;
 
 		mutex_lock(&nv_crtc->cursor_lock);
-		if (own_color_change)
+		if (own_color_change) {
 			nv_crtc->color_dirty = true;
+			nv_crtc->color_dirty_gen++;
+			/* Supersede any older pending color retry so an earlier CTM/LUT
+			 * retry worker can never overwrite this commit or clear color_dirty. */
+			nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+			settled = nv_rs_crtc_take_pending_color_event_locked(crtc);
+			if (settled) {
+				settle_cancel = true;
+				settle_err = -ECANCELED;
+			}
+		}
 		color_requested = nv_crtc->color_dirty;
 		if (head_applied && color_requested) {
 			color_rc = nv_rs_crtc_apply_color_mgmt(nv_dev, nv_crtc, crtc_state);
 			if (color_rc == 0) {
 				nv_rs_crtc_clear_pending_color_locked(nv_crtc);
-				settled = nv_rs_crtc_take_pending_color_event_locked(crtc);
+				if (!settled)
+					settled = nv_rs_crtc_take_pending_color_event_locked(crtc);
 				mutex_unlock(&nv_crtc->cursor_lock);
-				nv_rs_crtc_settle_color_event(crtc, settled, false, 0);
+				nv_rs_crtc_settle_color_event(crtc, settled, settle_cancel,
+							      settle_err);
 			} else if (color_rc == -EBUSY &&
 				   nv_rs_crtc_build_color_req(nv_crtc, crtc_state,
 							      &nv_crtc->pending_color_req) == 0) {
@@ -4620,7 +4635,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				 * the requested CTM/LUT, unless this commit also carries an
 				 * unresolved flip error (in which case keep the event on the
 				 * flip error/latch path so color retry never masks it). */
-				struct drm_pending_vblank_event *stale = NULL;
+				struct drm_pending_vblank_event *stale = settled;
 
 				if (nv_crtc->pending_degamma_blob)
 					drm_property_blob_put(nv_crtc->pending_degamma_blob);
@@ -4631,14 +4646,16 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				nv_crtc->pending_gamma_blob = crtc_state->gamma_lut ?
 					drm_property_blob_get(crtc_state->gamma_lut) : NULL;
 				nv_crtc->color_retry_attempts = 0;
+				nv_crtc->pending_color_gen = nv_crtc->color_dirty_gen;
 				nv_crtc->pending_color_valid = true;
 				if (!flip_failed && crtc_state->event) {
 					spin_lock_irqsave(&crtc->dev->event_lock, flags);
-					stale = nv_crtc->pending_color_event;
+					if (!stale)
+						stale = nv_crtc->pending_color_event;
 					nv_crtc->pending_color_event = crtc_state->event;
 					crtc_state->event = NULL;
 					spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-				} else {
+				} else if (!stale) {
 					stale = nv_rs_crtc_take_pending_color_event_locked(crtc);
 				}
 				if (!READ_ONCE(nv_dev->removing) && nv_rs_fence_wq)
@@ -4651,20 +4668,30 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					return;
 			} else {
 				nv_rs_crtc_clear_pending_color_locked(nv_crtc);
-				settled = nv_rs_crtc_take_pending_color_event_locked(crtc);
-				settle_cancel = true;
-				settle_err = color_rc;
+				if (!settled) {
+					settled = nv_rs_crtc_take_pending_color_event_locked(crtc);
+					settle_cancel = true;
+					settle_err = color_rc;
+				}
 				mutex_unlock(&nv_crtc->cursor_lock);
 				nv_rs_crtc_settle_color_event(crtc, settled, settle_cancel,
 							      settle_err);
 			}
 		} else {
 			mutex_unlock(&nv_crtc->cursor_lock);
+			nv_rs_crtc_settle_color_event(crtc, settled, settle_cancel,
+						      settle_err);
 		}
 	} else if (own_color_change) {
+		struct drm_pending_vblank_event *stale_color = NULL;
+
 		mutex_lock(&nv_crtc->cursor_lock);
 		nv_crtc->color_dirty = true;
+		nv_crtc->color_dirty_gen++;
+		nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+		stale_color = nv_rs_crtc_take_pending_color_event_locked(crtc);
 		mutex_unlock(&nv_crtc->cursor_lock);
+		nv_rs_crtc_settle_color_event(crtc, stale_color, true, -ECANCELED);
 	}
 
 	/* If a tearing flip submitted a Window UPDATE whose idle wait timed out,
