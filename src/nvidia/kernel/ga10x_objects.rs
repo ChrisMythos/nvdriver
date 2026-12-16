@@ -3263,6 +3263,7 @@ pub(crate) fn seed_test_channel(
     g.objs.chan[0].err_ctxdma = err_ctxdma;
     g.objs.chan[0].err_size = 64;
     g.objs.chan[0].alloc_seq = 1;
+    g.objs.note_chan_used(0);
 }
 
 #[cfg(test)]
