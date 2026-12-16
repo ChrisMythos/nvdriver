@@ -1905,7 +1905,7 @@ fn drop_subtree_with<A, F>(
                         // Match the native destructor (`gpu.rs:11831`): cancel callbacks queued or
                         // deferred on any other GPU ring (e.g. GPU A posting a callback for a
                         // ContextDma event sourced on GPU B) without aliasing `g`.
-                        let skip_gpu = if g.is_some() { gpu } else { 0 };
+                        let skip_gpu = if g.is_some() { Some(gpu) } else { None };
                         cancel_kernel_event_excluding(ev.gpu_id, skip_gpu, client, ev.handle);
                     }
                 }
@@ -9743,12 +9743,12 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
 }
 
 /// Cancels any deferred, queued, or in-flight kernel event callbacks for `(client, handle)`
-/// across every active GPU ring (skipping `skip_gpu` when non-zero to avoid `&mut` aliasing
+/// across every active GPU ring (skipping `skip_gpu` when `Some` to avoid `&mut` aliasing
 /// when the caller already cancelled `skip_gpu` directly). A channel on GPU A may trigger a
 /// same-client System ContextDma event whose source retains GPU B (`ev.gpu_id`), so cancellation
 /// must not restrict itself to `_gpu`.
 #[inline(never)]
-fn cancel_kernel_event_excluding(gpu: u32, skip_gpu: u32, client: u32, handle: u32) {
+fn cancel_kernel_event_excluding(gpu: u32, skip_gpu: Option<u32>, client: u32, handle: u32) {
     if gpu != 0 {
         crate::ga10x_events::SEMSURF_KCB.cancel_scoped(client, handle, Some(&[gpu]));
     } else {
@@ -9768,7 +9768,7 @@ fn cancel_kernel_event_excluding(gpu: u32, skip_gpu: u32, client: u32, handle: u
 
 #[inline(never)]
 pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
-    cancel_kernel_event_excluding(gpu, 0, client, handle);
+    cancel_kernel_event_excluding(gpu, None, client, handle);
 }
 /// Returns `true` if `client` still has any live `CLASS_ROOT` mirror on any GPU.
 pub(crate) fn has_client_root(client: u32) -> bool {
@@ -27421,6 +27421,7 @@ mod tests {
     #[test]
     fn cross_gpu_callback_event_cancelled_on_subtree_and_client_gpu_release() {
         let _guard = lock_mirror();
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
         clear_all_mirrors_for_test();
 
         let gpu_a = 0x0000_99a1u32;
