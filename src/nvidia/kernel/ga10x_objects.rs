@@ -918,6 +918,18 @@ fn unmap_ctx_range(g: &mut Ga10xGpu, root: u64, va: u64, len: u64) {
     }
 }
 
+/// Returns `true` if any concrete quarantined VA-space entry in `unretired_vas` matches
+/// `(root, space_id, client)` (excluding global OOM flags and `unretired_ctx` entries so a
+/// targeted `(root, space_id)` retry cannot claim ownership of an unowned VA space).
+fn has_matching_unretired_vas(g: &Ga10xGpu, root: u64, space_id: u64, client: u32) -> bool {
+    g.objs.unretired_vas.iter().any(|u| {
+        u.root != 0
+            && (client == 0 || u.client == 0 || u.client == client)
+            && (root == 0 || u.root == root)
+            && (space_id == 0 || u.space_id == space_id)
+    })
+}
+
 /// Returns `true` if `(root, space_id)` (or any context backing mapped under `root`) owned by
 /// `client` (or unowned / global when `client == 0`, `entry.client == 0`, or OOM) is still
 /// quarantined awaiting TLB invalidation or bounded page-table reclamation.
@@ -925,12 +937,7 @@ fn is_vas_space_unretired_for(g: &Ga10xGpu, root: u64, space_id: u64, client: u3
     if g.objs.unretired_vas_oom || has_unretired_ctx_for(g, root, client) {
         return true;
     }
-    g.objs.unretired_vas.iter().any(|u| {
-        u.root != 0
-            && (client == 0 || u.client == 0 || u.client == client)
-            && (root == 0 || u.root == root)
-            && (space_id == 0 || u.space_id == space_id)
-    })
+    has_matching_unretired_vas(g, root, space_id, client)
 }
 
 /// Returns `true` if `(root, space_id)` (or any context backing mapped under `root`) is still
@@ -967,7 +974,16 @@ fn retry_unretired_vas_until<T: FnMut() -> u64>(
     mut budget: Option<&mut WalkBudget>,
     now_fn: &mut T,
 ) -> Option<bool> {
-    if !is_vas_space_unretired_for(g, root, space_id, client_filter) {
+    let has_target = if root == 0 && space_id == 0 {
+        is_vas_space_unretired_for(g, 0, 0, client_filter)
+    } else {
+        // Targeted `(root, space_id)` retry (used by `ga10x_unmap_root` -> `unmap_space_checked`):
+        // only own and retire entries explicitly quarantined in `unretired_vas` for `(root, space_id)`.
+        // Global OOM flags or pending context-backing quarantines (including `root == 0` entries)
+        // must not make an unowned `(root, space_id)` report `Some(true)` (`OK`).
+        has_matching_unretired_vas(g, root, space_id, client_filter)
+    };
+    if !has_target {
         return None;
     }
     let client_matches = |owner: u32| client_filter == 0 || owner == 0 || owner == client_filter;
@@ -4184,6 +4200,78 @@ mod tests {
                 assert_eq!(bitmap[0], 0);
                 TEST_TLB_INVAL_OK.with(|c| c.set(None));
 
+                g.objs.unretired_ctx.clear_and_free();
+                g.mem.test_set_pool(0, 0, core::ptr::null_mut());
+            });
+        });
+    }
+
+    #[test]
+    fn root_zero_context_quarantine_does_not_confirm_unowned_vas_unmap() {
+        let gpu_id = 0x0007_0017u32;
+        let client = 0xc1e0_0017u32;
+        let unowned_root = 0x2000_0000u64;
+        let unowned_space_id = 77u64;
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                let mut bitmap = [0b1u64; 1];
+                g.mem.test_set_pool(0x10_0000, 8, bitmap.as_mut_ptr());
+                g.mem.int_used = 0x1000;
+
+                // Quarantine a root-0 context backing (no `unretired_vas` entry for `unowned_root`).
+                reserve_unretired_ctx(g, 1).unwrap();
+                record_unretired_ctx(g, client, 0, 0x10_0000, 0x1000);
+                assert!(has_unretired_ctx_for(g, unowned_root, 0));
+
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+
+                // Targeted retry and `ga10x_unmap_root` for an unowned `(root, space_id)` must
+                // return `None` (which `unmap_space_checked` maps to `NOT_SUPPORTED`), never
+                // `Some(true)` / `OK`, and must not spuriously drain the root-0 context backing.
+                assert_eq!(retry_unretired_vas(g, unowned_root, unowned_space_id), None);
+                assert_eq!(
+                    crate::gsp_route::ga10x_unmap_root(
+                        gpu_id,
+                        unowned_root,
+                        unowned_space_id,
+                        0x1_0000_0000,
+                        0x1000,
+                        false,
+                    ),
+                    None
+                );
+                assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 0);
+                assert_eq!(bitmap[0], 0b1);
+
+                // Even with `unretired_ctx_oom` or `unretired_vas_oom`, an unowned `(root, space_id)`
+                // must still return `None` instead of falsely confirming retirement.
+                g.objs.unretired_ctx_oom = true;
+                g.objs.unretired_vas_oom = true;
+                assert_eq!(retry_unretired_vas(g, unowned_root, unowned_space_id), None);
+                assert_eq!(
+                    crate::gsp_route::ga10x_unmap_root(
+                        gpu_id,
+                        unowned_root,
+                        unowned_space_id,
+                        0x1_0000_0000,
+                        0x1000,
+                        false,
+                    ),
+                    None
+                );
+
+                // Wildcard `(0, 0)` drain still invalidates and frees the quarantined root-0 backing.
+                assert_eq!(retry_unretired_vas(g, 0, 0), Some(true));
+                assert_eq!(bitmap[0], 0);
+                assert!(!g.objs.unretired_ctx_oom);
+                assert!(!g.objs.unretired_vas_oom);
+                assert!(!is_vas_space_unretired(g, 0, 0));
+
+                TEST_TLB_INVAL_OK.with(|c| c.set(None));
+                TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
                 g.objs.unretired_ctx.clear_and_free();
                 g.mem.test_set_pool(0, 0, core::ptr::null_mut());
             });
