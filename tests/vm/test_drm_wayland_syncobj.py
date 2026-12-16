@@ -829,12 +829,15 @@ struct drm_display_mode {
 struct drm_format_info { u32 format; };
 struct drm_framebuffer {
     struct { u32 id; } base;
+    int refs;
     u32 width, height;
     u32 pitches[4];
     u32 offsets[4];
     u64 modifier;
     const struct drm_format_info *format;
 };
+static inline void drm_framebuffer_get(struct drm_framebuffer *fb) { if (fb) fb->refs++; }
+static inline void drm_framebuffer_put(struct drm_framebuffer *fb) { if (fb) fb->refs--; }
 struct sg_table { unsigned int nents; void *sgl; };
 struct drm_device { void *dev_private; int event_lock; };
 struct drm_plane_state { struct drm_framebuffer *fb; bool visible; s32 crtc_x, crtc_y; u32 crtc_w, crtc_h; };
@@ -930,6 +933,7 @@ struct nv_rs_drm_crtc {
     u32 color_retry_attempts;
     bool pending_color_valid;
     struct drm_pending_vblank_event *pending_flip_event;
+    struct drm_framebuffer *pending_flip_old_fb;
     struct delayed_work flip_latch_work;
 };
 struct nv_rs_drm_connector {
@@ -1359,15 +1363,20 @@ int main(void) {
             mock_commit_rc = 0;
         }
 
-        /* PRRT_kwDOV-kH5s7Eyi17: event-only async flip hitting -ETIMEDOUT (out_scanout_applied=1)
-         * MUST NOT deliver completion before the Window channel latches; it stays pending while
-         * poll_win_idle returns -EAGAIN and delivers only once poll_win_idle returns 0. */
+        /* PRRT_kwDOV-kH5s7Eyi17 + PRRT_kwDOV-kH5s7Ey9pT: event-only async flip hitting -ETIMEDOUT
+         * (out_scanout_applied=1) MUST hold an explicit ref to the previous FB AND keep completion
+         * pending while poll_win_idle returns -EAGAIN (even if client closes fd before latch, the
+         * FB ref stays held!), delivering and dropping the FB ref only once poll_win_idle returns 0. */
         {
+            struct nv_rs_drm_fb prev_fb = { .base = { .refs = 1 } };
+            struct drm_plane_state old_ps = { .fb = &prev_fb.base };
+            struct drm_plane pri = { .state = &old_ps };
             struct drm_pending_vblank_event latch_ev = {
                 .base = { .file_priv = (void *)0xcafe },
             };
             int sent_l = event_sent_calls;
             int cancel_l = event_canceled_calls;
+            nv_crtc.base.primary = &pri;
             st.crtc_state.async_flip = true;
             st.crtc_state.color_mgmt_changed = false;
             st.crtc_state.event = &latch_ev;
@@ -1377,19 +1386,40 @@ int main(void) {
             mock_poll_win_idle_rc = -EAGAIN;
             last_queued_dwork = NULL;
             nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
-            assert(nv_crtc.pending_flip_event == &latch_ev);
+            assert(nv_crtc.pending_flip_event == &latch_ev && nv_crtc.pending_flip_old_fb == &prev_fb.base);
+            assert(prev_fb.base.refs == 2);
             assert(event_sent_calls == sent_l && event_canceled_calls == cancel_l);
             assert(last_queued_dwork == &nv_crtc.flip_latch_work && last_queued_dwork->work.func != NULL);
-            /* Still busy (-EAGAIN): event stays pending and work reschedules. */
+            /* Still busy (-EAGAIN): event and FB ref stay pending and work reschedules. */
             last_queued_dwork = NULL;
             nv_crtc.flip_latch_work.work.func(&nv_crtc.flip_latch_work.work);
-            assert(nv_crtc.pending_flip_event == &latch_ev);
+            assert(nv_crtc.pending_flip_event == &latch_ev && nv_crtc.pending_flip_old_fb == &prev_fb.base);
+            assert(prev_fb.base.refs == 2);
             assert(event_sent_calls == sent_l && last_queued_dwork == &nv_crtc.flip_latch_work);
-            /* Latched (0): event is delivered and cleared. */
+            /* Latched (0): event is delivered and explicit FB ref is released. */
             mock_poll_win_idle_rc = 0;
             nv_crtc.flip_latch_work.work.func(&nv_crtc.flip_latch_work.work);
-            assert(nv_crtc.pending_flip_event == NULL);
+            assert(nv_crtc.pending_flip_event == NULL && nv_crtc.pending_flip_old_fb == NULL);
+            assert(prev_fb.base.refs == 1);
             assert(event_sent_calls == sent_l + 1 && event_canceled_calls == cancel_l);
+
+            /* Client closes fd while still -EAGAIN: event cancels immediately, FB ref stays pinned until latch! */
+            latch_ev.base.file_priv = (void *)0xcafe;
+            st.crtc_state.event = &latch_ev;
+            mock_poll_win_idle_rc = -EAGAIN;
+            nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+            assert(nv_crtc.pending_flip_event == &latch_ev && prev_fb.base.refs == 2);
+            latch_ev.base.file_priv = NULL;
+            last_queued_dwork = NULL;
+            nv_crtc.flip_latch_work.work.func(&nv_crtc.flip_latch_work.work);
+            assert(nv_crtc.pending_flip_event == NULL && nv_crtc.pending_flip_old_fb == &prev_fb.base);
+            assert(prev_fb.base.refs == 2 && event_canceled_calls == cancel_l + 1);
+            assert(last_queued_dwork == &nv_crtc.flip_latch_work);
+            mock_poll_win_idle_rc = 0;
+            nv_crtc.flip_latch_work.work.func(&nv_crtc.flip_latch_work.work);
+            assert(nv_crtc.pending_flip_old_fb == NULL && prev_fb.base.refs == 1);
+
+            nv_crtc.base.primary = NULL;
             st.crtc_state.async_flip = false;
             mock_commit_rc = 0;
         }
