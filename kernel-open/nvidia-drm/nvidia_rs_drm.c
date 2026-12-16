@@ -69,6 +69,7 @@
 #include <drm/drm_ioctl.h>
 #include <drm/drm_mode_config.h>
 #include <drm/drm_modeset_helper.h>
+#include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_prime.h>
 #include <drm/drm_probe_helper.h>
@@ -477,6 +478,9 @@ struct nv_rs_drm_crtc {
 	u32 gamma_lut_len;
 	s32 ctm_csc[3][4];
 	u64 color_seq;
+	bool active_2h1or;
+	u8 hw_heads_mask;
+	bool disable_keep_power;
 	u64 color_dirty_gen;
 	u64 pending_color_gen;
 	struct drm_pending_vblank_event *pending_color_event;
@@ -3896,9 +3900,12 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 	return drm_atomic_helper_commit(dev, state, nonblock);
 }
 
+static int nv_rs_drm_atomic_check(struct drm_device *dev,
+				  nv_rs_drm_atomic_state_t *state);
+
 static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
 	.fb_create     = nv_rs_fb_create,
-	.atomic_check  = drm_atomic_helper_check,
+	.atomic_check  = nv_rs_drm_atomic_check,
 	.atomic_commit = nv_rs_drm_atomic_commit,
 };
 
@@ -4267,15 +4274,62 @@ static void nv_rs_drm_mode_to_kms_timings(const struct drm_display_mode *mode,
 	out->flags = mode->flags;
 }
 
-static bool nv_rs_drm_pclk_exceeds_31bit_limit(const struct nv_rs_drm_device *nv_dev,
-					     int clock_khz)
+static u32 nv_rs_drm_max_single_head_pclk_khz(const struct nv_rs_kms_gpu_caps *caps)
 {
-	/* Pre-C97D single-head NVDISP only programs a 31-bit pixel clock (<= 2,147,483,647 Hz). */
-	return nv_dev && nv_dev->caps.display_present &&
-	       nv_dev->caps.core_channel_class != 0U &&
-	       nv_dev->caps.core_channel_class < 0xc97dU &&
-	       clock_khz > 0 &&
-	       (u64)clock_khz * 1000ULL > 0x7fffffffULL;
+	if (!caps || !caps->display_present || caps->core_channel_class == 0U ||
+	    caps->core_channel_class >= 0xc97dU)
+		return 0U;
+	if (caps->max_single_head_pclk_khz != 0U)
+		return caps->max_single_head_pclk_khz;
+	return (caps->core_channel_class >= 0xc77dU) ? 1340000U : 1330000U;
+}
+
+static bool nv_rs_drm_supports_2heads1or(const struct nv_rs_kms_gpu_caps *caps)
+{
+	return caps && caps->display_present && caps->max_heads >= 2U &&
+	       caps->core_channel_class >= 0xc57dU &&
+	       caps->core_channel_class < 0xc97dU;
+}
+
+/* Validates pixel clock and 2Heads1OR horizontal evenness against single-head
+ * and paired-head limits. Returns 0 on success, -ERANGE on clock overflow/low,
+ * or -EINVAL on odd 2Heads1OR horizontal raster timings. */
+static int nv_rs_drm_validate_mode_timings(const struct nv_rs_kms_gpu_caps *caps,
+					   int clock_khz, int hdisplay,
+					   int htotal, int hsync_start,
+					   int hsync_end,
+					   bool *out_needs_2h1or)
+{
+	if (out_needs_2h1or)
+		*out_needs_2h1or = false;
+	if (clock_khz <= 0)
+		return -ERANGE;
+	if (nv_rs_drm_supports_2heads1or(caps)) {
+		u32 single_max = nv_rs_drm_max_single_head_pclk_khz(caps);
+		u64 pclk_hz = (u64)clock_khz * 1000ULL;
+
+		if ((u32)clock_khz > single_max || pclk_hz > 0x7fffffffULL) {
+			if (out_needs_2h1or)
+				*out_needs_2h1or = true;
+			if (single_max == 0U || (u32)clock_khz > single_max * 2U ||
+			    (pclk_hz >> 1) > 0x7fffffffULL)
+				return -ERANGE;
+			if (hdisplay <= 0 || (hdisplay & 1) != 0)
+				return -EINVAL;
+			if (htotal > 0 &&
+			    ((htotal & 1) != 0 ||
+			     (hsync_start & 1) != 0 ||
+			     (hsync_end & 1) != 0))
+				return -EINVAL;
+		}
+		return 0;
+	}
+	if (caps && caps->display_present &&
+	    caps->core_channel_class != 0U &&
+	    caps->core_channel_class < 0xc97dU &&
+	    (u64)clock_khz * 1000ULL > 0x7fffffffULL)
+		return -ERANGE;
+	return 0;
 }
 
 static bool nv_rs_drm_fourcc_is_fp16(u32 fourcc)
@@ -4373,8 +4427,15 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 			if (!ps || !ps->fb)
 				return -EINVAL;
 		}
-		if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev,
-						       crtc_state->adjusted_mode.clock))
+		if (nv_dev &&
+		    nv_rs_drm_validate_mode_timings(
+			    &nv_dev->caps,
+			    crtc_state->adjusted_mode.clock,
+			    crtc_state->adjusted_mode.hdisplay,
+			    crtc_state->adjusted_mode.htotal,
+			    crtc_state->adjusted_mode.hsync_start,
+			    crtc_state->adjusted_mode.hsync_end,
+			    NULL) != 0)
 			return -EINVAL;
 		{
 			struct drm_plane_state *ps = NULL;
@@ -5630,6 +5691,8 @@ static int nv_rs_crtc_try_hw_disable_collect_ex(struct nv_rs_drm_device *nv_dev,
 	memset(&commit, 0, sizeof(commit));
 	commit.head = nv_crtc->head;
 	commit.enable = 0;
+	commit.keep_power = nv_crtc->disable_keep_power ? 1U : 0U;
+	nv_crtc->disable_keep_power = false;
 	for (tries = 0; tries < 3; tries++) {
 		commit.out_applied = 0;
 		commit.out_scanout_applied = 0;
@@ -6083,6 +6146,9 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	mutex_lock(&nv_crtc->cursor_lock);
 	nv_crtc->vrr_enabled = false;
 	nv_crtc->vrr_submitted = false;
+	nv_crtc->active_2h1or = false;
+	nv_crtc->hw_heads_mask = 0U;
+	nv_crtc->disable_keep_power = (new_crtc_state && new_crtc_state->active);
 	nv_rs_crtc_clear_pending_color_locked(nv_crtc);
 	pending_color = nv_rs_crtc_take_pending_color_event_locked(crtc);
 	mutex_lock(&nv_dev->teardown_retained_lock);
@@ -6267,6 +6333,8 @@ static void nv_rs_fill_conn_commit_props(const struct drm_connector *conn,
 					 const struct drm_connector_state *old_cs,
 					 const struct drm_connector_state *new_cs,
 					 struct nv_rs_kms_head_commit *commit);
+static u8 nv_rs_drm_pick_pair_mask(u32 num_heads, u32 api_head, u32 used_mask);
+static u8 nv_rs_drm_pick_single_head_mask(u32 num_heads, u32 api_head, u32 used_mask);
 
 static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				    nv_rs_drm_atomic_state_t *state)
@@ -6397,6 +6465,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			spin_unlock_irqrestore(&active_conn->vrr_lock, vflags);
 		}
 		want_vrr = crtc_state->vrr_enabled && conn_vrr_capable;
+		commit.vrr_capable = conn_vrr_capable ? 1U : 0U;
 		commit.vrr_enabled = want_vrr ? 1 : 0;
 		commit.vrr_min_hz = want_vrr ? conn_vrr_min_hz : 0;
 		if (cs && cs->fb && cs->visible) {
@@ -6547,6 +6616,35 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					nv_crtc->vrr_submitted = true;
 				}
 				if (rc == 0) {
+					if (drm_atomic_crtc_needs_modeset(crtc_state) ||
+					    nv_crtc->hw_heads_mask == 0U) {
+						bool needs_2h1or = false;
+						u32 num_heads = nv_dev->caps.max_heads ?
+								min_t(u32, nv_dev->caps.max_heads, NV_RS_KMS_MAX_HEADS) :
+								1U;
+						u32 used_by_others = 0U, j;
+
+						(void)nv_rs_drm_validate_mode_timings(
+							&nv_dev->caps,
+							crtc_state->adjusted_mode.clock,
+							crtc_state->adjusted_mode.hdisplay,
+							crtc_state->adjusted_mode.htotal,
+							crtc_state->adjusted_mode.hsync_start,
+							crtc_state->adjusted_mode.hsync_end,
+							&needs_2h1or);
+						for (j = 0U; j < num_heads; j++) {
+							if (j != nv_crtc->head)
+								used_by_others |= nv_dev->crtcs[j].hw_heads_mask;
+						}
+						nv_crtc->active_2h1or = needs_2h1or;
+						if (needs_2h1or) {
+							nv_crtc->hw_heads_mask = nv_rs_drm_pick_pair_mask(
+								num_heads, nv_crtc->head, used_by_others);
+						} else {
+							nv_crtc->hw_heads_mask = nv_rs_drm_pick_single_head_mask(
+								num_heads, nv_crtc->head, used_by_others);
+						}
+					}
 					WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
 						   new_cursor ? new_cursor->base.id : 0);
 					WRITE_ONCE(nv_crtc->disable_pending, false);
@@ -6924,6 +7022,174 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		nv_rs_drm_schedule_retained_retry(nv_dev, false);
 }
 
+static u8 nv_rs_drm_pick_pair_mask(u32 num_heads, u32 api_head, u32 used_mask)
+{
+	u32 p_pref = api_head & ~1U;
+	u32 pair_base;
+
+	if (p_pref + 1U < num_heads) {
+		u32 mask = (1U << p_pref) | (1U << (p_pref + 1U));
+
+		if ((used_mask & mask) == 0U)
+			return (u8)mask;
+	}
+	for (pair_base = 0U; pair_base + 1U < num_heads; pair_base += 2U) {
+		u32 mask = (1U << pair_base) | (1U << (pair_base + 1U));
+
+		if ((used_mask & mask) == 0U)
+			return (u8)mask;
+	}
+	return 0U;
+}
+
+static u8 nv_rs_drm_pick_single_head_mask(u32 num_heads, u32 api_head, u32 used_mask)
+{
+	u32 h;
+
+	if (api_head < num_heads && (used_mask & (1U << api_head)) == 0U)
+		return (u8)(1U << api_head);
+	for (h = 0U; h < num_heads; h++) {
+		if ((used_mask & (1U << h)) == 0U)
+			return (u8)(1U << h);
+	}
+	return 0U;
+}
+
+/* Validates that all simultaneously active CRTCs fit in available hardware
+ * heads/pairs (`(0,1)` and `(2,3)` only for 2Heads1OR) without colliding on a
+ * reserved secondary head. Matches Stock nvkms-modeset.c:794-812, 1020-1062:
+ * preserves active non-modesetting CRTCs, allows single-head CRTCs to relocate
+ * to any free hardware head, and retries 2Heads1OR-before-single-head if
+ * single-head placement fragments an aligned pair. Returns 0 or -EBUSY. */
+static int nv_rs_drm_check_head_pairing(u32 num_heads, u32 active_mask,
+					u32 needs_2h1or_mask, u32 modeset_mask,
+					const u8 cur_hw_mask[NV_RS_KMS_MAX_HEADS],
+					u8 out_hw_mask[NV_RS_KMS_MAX_HEADS])
+{
+	u32 base_used_mask = 0U;
+	u8 base_out_mask[NV_RS_KMS_MAX_HEADS];
+	u32 i, order;
+
+	if (num_heads > NV_RS_KMS_MAX_HEADS)
+		num_heads = NV_RS_KMS_MAX_HEADS;
+	for (i = 0U; i < NV_RS_KMS_MAX_HEADS; i++) {
+		out_hw_mask[i] = 0U;
+		base_out_mask[i] = 0U;
+	}
+
+	/* Pass 1: preserve already-active CRTCs that are not undergoing a modeset. */
+	for (i = 0U; i < num_heads; i++) {
+		u8 m;
+
+		if ((active_mask & (1U << i)) == 0U ||
+		    (modeset_mask & (1U << i)) != 0U)
+			continue;
+		m = (cur_hw_mask && cur_hw_mask[i] != 0U) ? cur_hw_mask[i] :
+		    ((needs_2h1or_mask & (1U << i)) != 0U ?
+		     nv_rs_drm_pick_pair_mask(num_heads, i, base_used_mask) :
+		     nv_rs_drm_pick_single_head_mask(num_heads, i, base_used_mask));
+		if (m == 0U || (base_used_mask & m) != 0U)
+			return -EBUSY;
+		base_used_mask |= m;
+		base_out_mask[i] = m;
+	}
+
+	/* Order A (0): modesetting single-head CRTCs first, then modesetting 2Heads1OR.
+	 * Order B (1): if Order A fragmented an aligned pair, retry modesetting
+	 * 2Heads1OR CRTCs first, then modesetting single-head CRTCs. */
+	for (order = 0U; order < 2U; order++) {
+		u32 used_mask = base_used_mask;
+		bool ok = true;
+		u32 step;
+
+		for (i = 0U; i < NV_RS_KMS_MAX_HEADS; i++)
+			out_hw_mask[i] = base_out_mask[i];
+
+		for (step = 0U; step < 2U && ok; step++) {
+			bool do_2h1or = (order == 0U) ? (step == 1U) : (step == 0U);
+
+			for (i = 0U; i < num_heads; i++) {
+				u8 m;
+
+				if ((active_mask & (1U << i)) == 0U ||
+				    (modeset_mask & (1U << i)) == 0U)
+					continue;
+				if (do_2h1or) {
+					if ((needs_2h1or_mask & (1U << i)) == 0U)
+						continue;
+					if (num_heads < 2U) {
+						ok = false;
+						break;
+					}
+					m = nv_rs_drm_pick_pair_mask(num_heads, i, used_mask);
+				} else {
+					if ((needs_2h1or_mask & (1U << i)) != 0U)
+						continue;
+					m = nv_rs_drm_pick_single_head_mask(num_heads, i, used_mask);
+				}
+				if (m == 0U) {
+					ok = false;
+					break;
+				}
+				used_mask |= m;
+				out_hw_mask[i] = m;
+			}
+		}
+		if (ok)
+			return 0;
+	}
+	for (i = 0U; i < NV_RS_KMS_MAX_HEADS; i++)
+		out_hw_mask[i] = 0U;
+	return -EBUSY;
+}
+
+static int nv_rs_drm_atomic_check(struct drm_device *dev,
+				  nv_rs_drm_atomic_state_t *state)
+{
+	struct nv_rs_drm_device *nv_dev;
+	u32 num_heads, i;
+	u32 active_mask = 0U, needs_2h1or_mask = 0U, modeset_mask = 0U;
+	u8 cur_hw_mask[NV_RS_KMS_MAX_HEADS];
+	u8 out_hw_mask[NV_RS_KMS_MAX_HEADS];
+	int ret;
+
+	ret = drm_atomic_helper_check(dev, state);
+	if (ret != 0)
+		return ret;
+
+	nv_dev = to_nv_drm_dev(dev);
+	if (!nv_dev || !nv_rs_drm_supports_2heads1or(&nv_dev->caps))
+		return 0;
+	num_heads = nv_dev->caps.max_heads ?
+		    min_t(u32, nv_dev->caps.max_heads, NV_RS_KMS_MAX_HEADS) : 1U;
+	for (i = 0U; i < num_heads; i++) {
+		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+		struct drm_crtc_state *new_cs =
+			drm_atomic_get_new_crtc_state(state, &nv_crtc->base);
+		struct drm_crtc_state *cs = new_cs ? new_cs : nv_crtc->base.state;
+		bool needs_2h1or = false;
+
+		cur_hw_mask[i] = nv_crtc->hw_heads_mask;
+		if (!cs || !cs->enable || !cs->active)
+			continue;
+		active_mask |= (1U << i);
+		if (new_cs && drm_atomic_crtc_needs_modeset(new_cs))
+			modeset_mask |= (1U << i);
+		(void)nv_rs_drm_validate_mode_timings(
+			&nv_dev->caps, cs->adjusted_mode.clock,
+			cs->adjusted_mode.hdisplay, cs->adjusted_mode.htotal,
+			cs->adjusted_mode.hsync_start, cs->adjusted_mode.hsync_end,
+			&needs_2h1or);
+		if (needs_2h1or)
+			needs_2h1or_mask |= (1U << i);
+	}
+	if (needs_2h1or_mask == 0U && modeset_mask == 0U)
+		return 0;
+	return nv_rs_drm_check_head_pairing(num_heads, active_mask,
+					    needs_2h1or_mask, modeset_mask,
+					    cur_hw_mask, out_hw_mask);
+}
+
 static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *state)
 {
 	struct drm_device *dev = state->dev;
@@ -6931,16 +7197,66 @@ static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *state)
 	LIST_HEAD(to_put);
 	bool need_retry = false;
 	bool made_progress;
+	u32 modeset_2h1or_mask = 0U, modeset_single_mask = 0U;
 	u32 i;
+
+	if (nv_dev && nv_rs_drm_supports_2heads1or(&nv_dev->caps)) {
+		struct drm_crtc *crtc;
+		struct drm_crtc_state *old_cs, *new_cs;
+		int idx;
+
+		for_each_oldnew_crtc_in_state(state, crtc, old_cs, new_cs, idx) {
+			u32 head = to_nv_crtc(crtc)->head;
+			bool needs_2h1or = false;
+
+			if (head >= NV_RS_KMS_MAX_HEADS || !new_cs->enable ||
+			    !new_cs->active || !drm_atomic_crtc_needs_modeset(new_cs))
+				continue;
+			(void)nv_rs_drm_validate_mode_timings(
+				&nv_dev->caps, new_cs->adjusted_mode.clock,
+				new_cs->adjusted_mode.hdisplay,
+				new_cs->adjusted_mode.htotal,
+				new_cs->adjusted_mode.hsync_start,
+				new_cs->adjusted_mode.hsync_end,
+				&needs_2h1or);
+			if (needs_2h1or)
+				modeset_2h1or_mask |= (1U << head);
+			else
+				modeset_single_mask |= (1U << head);
+		}
+	}
 
 	/* Wait on flip_done rather than vblanks so async tearing flips retire old
 	 * framebuffers as soon as the immediate flip event fires, while synchronous
 	 * flips still wait for their armed vblank event. Keep enables before planes
 	 * and commit all planes (flags=0) so atomic_flush still handles disabled
-	 * CRTCs (and failed-disable event retention). */
+	 * CRTCs (and failed-disable event retention). When both 2Heads1OR and
+	 * single-head modesets share one commit, flush 2Heads1OR CRTCs first so
+	 * single-head placement never fragments an aligned hardware pair. */
 	drm_atomic_helper_commit_modeset_disables(dev, state);
 	drm_atomic_helper_commit_modeset_enables(dev, state);
-	drm_atomic_helper_commit_planes(dev, state, 0);
+	if (modeset_2h1or_mask != 0U && modeset_single_mask != 0U) {
+		struct drm_crtc *crtc;
+		struct drm_crtc_state *old_cs, *new_cs;
+		int idx;
+
+		for_each_oldnew_crtc_in_state(state, crtc, old_cs, new_cs, idx) {
+			u32 head = to_nv_crtc(crtc)->head;
+
+			if (head < NV_RS_KMS_MAX_HEADS &&
+			    (modeset_2h1or_mask & (1U << head)) != 0U)
+				drm_atomic_helper_commit_planes_on_crtc(old_cs);
+		}
+		for_each_oldnew_crtc_in_state(state, crtc, old_cs, new_cs, idx) {
+			u32 head = to_nv_crtc(crtc)->head;
+
+			if (head >= NV_RS_KMS_MAX_HEADS ||
+			    (modeset_2h1or_mask & (1U << head)) == 0U)
+				drm_atomic_helper_commit_planes_on_crtc(old_cs);
+		}
+	} else {
+		drm_atomic_helper_commit_planes(dev, state, 0);
+	}
 	drm_atomic_helper_fake_vblank(state);
 	drm_atomic_helper_commit_hw_done(state);
 	drm_atomic_helper_wait_for_flip_done(dev, state);
@@ -7387,12 +7703,19 @@ static enum drm_mode_status nv_rs_conn_mode_valid(
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
 	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
+	int rc;
 
 	if (!mode || mode->clock <= 0)
 		return MODE_CLOCK_LOW;
-	if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev, mode->clock))
+	rc = nv_rs_drm_validate_mode_timings(
+		nv_dev ? &nv_dev->caps : NULL,
+		mode->clock, mode->hdisplay, mode->htotal,
+		mode->hsync_start, mode->hsync_end, NULL);
+	if (rc == -ERANGE)
 		return MODE_CLOCK_HIGH;
-	if (nv_dev->kms_dev && nv_kms.validate_mode) {
+	if (rc != 0)
+		return MODE_BAD_HVALUE;
+	if (nv_dev && nv_dev->kms_dev && nv_kms.validate_mode) {
 		struct nv_rs_kms_mode_timings tm;
 
 		nv_rs_drm_mode_to_kms_timings(mode, &tm);
@@ -8896,7 +9219,7 @@ static int __init nv_rs_drm_init(void)
 	    nv_kms.ops_size != sizeof(nv_kms))
 		return -EINVAL;
 
-	nv_rs_fence_wq = alloc_workqueue("nv_rs_drm_fence", WQ_UNBOUND, 0);
+	nv_rs_fence_wq = alloc_workqueue("nv_rs_drm_fence", WQ_UNBOUND | WQ_HIGHPRI, 0);
 	if (!nv_rs_fence_wq)
 		return -ENOMEM;
 

@@ -254,7 +254,8 @@ pub(crate) struct DispInstBind {
     pub client: u32,
     pub device: u32,
     pub ctxdma: u32,
-    pub chn_num: u32,
+    /// RM channel identity within this client. The hardware number is only a hash key.
+    pub channel: u32,
     pub hash_slot: u16,
     pub inst_32b_idx: u16,
     /// Committed 5-dword hardware descriptor `[w0..w4]` for collision detection.

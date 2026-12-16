@@ -794,6 +794,7 @@ pub struct NvRsKmsGpuCaps {
     pub window_imm_channel_class: u32,
     pub cursor_channel_class: u32,
     pub rm_abi_flags: u32,
+    pub max_single_head_pclk_khz: u32,
     pub bar0_phys: u64,
     pub bar0_size: u64,
     pub bar1_phys: u64,
@@ -859,6 +860,13 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
         } else {
             (0xfeu8, 0u8)
         };
+        let max_single_head_pclk_khz = if prof.core_channel_class >= 0xc77d {
+            // NVC773_HEAD_CLK_CAP_PCLK_MAX_INIT = 0x86 (134 * 10 MHz = 1.34 GHz).
+            1_340_000
+        } else {
+            // NVC373/C573_HEAD_CLK_CAP_PCLK_MAX_INIT = 0x85 (133 * 10 MHz = 1.33 GHz).
+            1_330_000
+        };
         let display_present = u8::from((opt_display_fuse & 1) == 0);
         *out = NvRsKmsGpuCaps {
             gpu_id,
@@ -883,6 +891,7 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
             } else {
                 0
             },
+            max_single_head_pclk_khz,
             bar0_phys: bar0,
             bar0_size,
             bar1_phys: bar1,

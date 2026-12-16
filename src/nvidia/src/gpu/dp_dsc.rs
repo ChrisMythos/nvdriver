@@ -3306,4 +3306,60 @@ mod tests {
             Err(DscError::InvalidParameter)
         );
     }
+
+    #[test]
+    fn aw3225qf_4k240_2heads1or_8bpc_and_10bpc_dp_dsc_stream() {
+        let gpu = rtx4090_gpu_caps();
+        let (dpcd_340, fec) = aw3225qf_sink_dpcd(1); // 340 Mps/slice -> 8 slices needed for 2331.75 MHz
+        let sink = DpSinkDscCaps::parse_dpcd(&dpcd_340, fec).unwrap();
+
+        // Dell AW3225QF DisplayID 1.2 DTD: 3840x2160 @ 239.990737 Hz, Htotal=4000, Hblank=160,
+        // Vtotal=2429, pclk = 2,331.75 MHz (2,331,750,000 Hz) over HBR3x4 + FEC + 2Heads1OR.
+        for (bpc, expected_dsc_ctrl, expected_pps_0) in [
+            (8u32, 0x0000_00b3u32, 0x8d00_0012u32),
+            (10u32, 0x0000_0233u32, 0xad00_0012u32),
+        ] {
+            let mode = DscModeConfig {
+                active_width: 3840,
+                active_height: 2160,
+                htotal: 4000,
+                pclk_hz: 2_331_750_000,
+                bpc,
+                convert_rgb: true,
+                dual_mode: true,
+                override_bpp_x16: 0,
+                forced_slice_count: 0,
+            };
+            let mut plan = DpDscPlan::default();
+            plan_dp14_dsc(&gpu, &sink, 0xc77d, &mode, &mut plan).unwrap();
+            assert!(plan.dsc_enabled);
+            assert!(plan.dual_mode);
+            assert_eq!(plan.link_bw, DP_LINK_BW_8_10);
+            assert_eq!(plan.lane_count, 4);
+            assert_eq!(plan.slice_count, 8);
+            assert_eq!(plan.slice_width, 480);
+            assert_eq!(plan.slice_count_mask, 0x80);
+            assert_eq!(plan.bpp_x16, 170); // 10.625 bpp max fitting HBR3x4 + FEC
+            assert_eq!(plan.dsc_ctrl_val, expected_dsc_ctrl);
+            assert_eq!(plan.dsc_pps_ctrl_val, 0x0000_007d);
+            assert_eq!(plan.pps[0], expected_pps_0);
+            assert_eq!(plan.pps[1], 0x7008_aa30); // pic_height=2160, pic_width=3840, bpp=170
+            assert!(plan.watermark.tu_size > 0 && plan.watermark.tu_size <= 64);
+            assert!(plan.watermark.watermark > 0);
+            assert!(plan.watermark.hblank_sym > 0);
+            assert!(plan.watermark.vblank_sym > 0);
+
+            // Verify NV0073_CTRL_CMD_DP_CONFIG_STREAM (+0x24 bEnableTwoHeadOneOr = 1,
+            // +0x04 head = primary_hw, +0x08 sorIndex = 0).
+            let stream = encode_dp_config_stream_sst(0, 2, 0, 0, plan.watermark, true, 0, true);
+            assert_eq!(idx::u32(&stream, 0x04), 2);
+            assert_eq!(idx::u32(&stream, 0x08), 0);
+            assert_eq!(stream[0x10], 1); // bEnableOverride
+            assert_eq!(stream[0x24], 1); // bEnableTwoHeadOneOr
+            assert_eq!(idx::u32(&stream, 0x18), plan.watermark.hblank_sym);
+            assert_eq!(idx::u32(&stream, 0x1c), plan.watermark.vblank_sym);
+            assert_eq!(idx::u32(&stream, 0x48), plan.watermark.tu_size);
+            assert_eq!(idx::u32(&stream, 0x4c), plan.watermark.watermark);
+        }
+    }
 }

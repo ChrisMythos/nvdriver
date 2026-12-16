@@ -90,8 +90,9 @@ static bool setup_link(u32 port, u64 tmds_hz) {
     const void *m = NULL;
     u64 pclk_hz = tmds_hz;
     bool is_10bpc = false;
+    bool want_2h1or = false;
     bool link_ok = true;
-    (void)sor; (void)head; (void)m; (void)pclk_hz; (void)is_10bpc; (void)hs;
+    (void)sor; (void)head; (void)m; (void)pclk_hz; (void)is_10bpc; (void)want_2h1or; (void)hs;
 ''' + commit[start:end] + "return link_ok; }"
         parts = (MOCK, defines, function("static u32 kms_sor_protocol_for_conn("),
                  function("static u32 kms_query_or_protocol_gsp("), dispatch, CASES)

@@ -18,6 +18,60 @@ def slice_between(text: str, start_marker: str, end_marker: str) -> str:
     return text[start:end]
 
 
+def extract_function(source: str, signature: str) -> str:
+    pos = 0
+    while True:
+        start = source.index(signature, pos)
+        i = source.index(")", start) + 1
+        while i < len(source) and source[i] in " \t\r\n":
+            i += 1
+        if i < len(source) and source[i] == ";":
+            pos = i + 1
+            continue
+        brace = source.index("{", i)
+        break
+    depth = 0
+    in_line_comment = False
+    in_block_comment = False
+    in_string = False
+    escaped = False
+    i = brace
+    while i < len(source):
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < len(source) else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+        elif in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 1
+        elif in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        else:
+            if ch == "/" and nxt == "/":
+                in_line_comment = True
+                i += 1
+            elif ch == "/" and nxt == "*":
+                in_block_comment = True
+                i += 1
+            elif ch == '"':
+                in_string = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return source[start : i + 1]
+        i += 1
+    raise AssertionError(f"Unclosed brace for {signature}")
+
+
 class TestAdaDisplayD3HpdHdr(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -89,6 +143,7 @@ class TestAdaDisplayD3HpdHdr(unittest.TestCase):
             "struct nv0073_set_od_packet_params {",
             "/* Unified head disable for kms_hw_commit_head(",
         )
+        verify_fn = extract_function(self.ms_src, "static noinline bool kms_dp_verify_trained_link_gsp(")
         hpd_slice = slice_between(
             self.ms_src,
             "static void kms_hdr_sdr_work_fn(struct work_struct *work)\n{",
@@ -114,12 +169,16 @@ typedef struct {{ int v; }} atomic_t;
 typedef struct {{ }} spinlock_t;
 typedef struct {{ }} mutex_t;
 #define __iomem
+#define noinline
 #define __aligned(x) __attribute__((aligned(x)))
 #define BUILD_BUG_ON(cond) ((void)sizeof(char[1 - 2 * !!(cond)]))
 #define EINVAL 22
 #define pr_info(...) do {{ if (0) (void)printf(__VA_ARGS__); }} while (0)
 #define pr_warn(...) do {{ if (0) (void)printf(__VA_ARGS__); }} while (0)
+#ifndef pr_warn_ratelimited
 #define pr_warn_ratelimited(...) ((void)0)
+#endif
+#define readl(p) ((void)(p), 0U)
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define atomic_read(a) ((a)->v)
@@ -133,6 +192,11 @@ typedef struct {{ }} mutex_t;
 #define up_read(l) ((void)(l))
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define msecs_to_jiffies(ms) (ms)
+#define jiffies 0UL
+#define jiffies_to_msecs(j) ((unsigned int)(j))
+static inline void kms_warn_if_slow(const char *op, unsigned long t0, u32 a, u32 b) {{
+    (void)op; (void)t0; (void)a; (void)b;
+}}
 
 struct work_struct {{ int dummy; }};
 struct delayed_work {{ struct work_struct work; }};
@@ -189,15 +253,16 @@ struct nv_rs_kms_head_commit {{
     s32 cursor_x, cursor_y;
     u32 cursor_w, cursor_h;
 }};
-struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled, lane_count; }};
+struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled, link_bw, lane_count; }};
 struct nv_rs_dp_link_prep {{ u32 dummy; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 struct nv_rs_kms_device;
 struct nv_rs_kms_head_state {{
     struct nv_rs_kms_device *dev;
     u32 head, hw_dpy_id, hw_sor, hw_sor_proto, hw_conn_type;
-    bool hw_active, hw_detach_pending, hw_dsc_enabled;
-    u8 hw_bpc, hw_colorspace;
+    bool hw_active, hw_2heads1or, hw_detach_pending, hw_dsc_enabled;
+    u8 hw_primary, hw_secondary, hw_bpc, hw_colorspace;
+    u8 hw_dp_link_bw, hw_dp_lanes;
     bool hdr_sdr_transitioning;
     struct nv_rs_kms_hdr_metadata hw_hdr;
     struct nv_rs_dp_dsc_plan hw_dsc_plan;
@@ -345,24 +410,30 @@ static void kms_hw_push_core_update(struct nv_rs_kms_device *d, u32 a, u32 b) {{
 }}
 static void nvdisp_pb_kickoff(void *c, u32 p) {{ (void)c; (void)p; }}
 static bool nvdisp_pb_wait_idle(void *c, u32 p) {{ (void)c; (void)p; return true; }}
+static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {{
+    return dev->caps.core_channel_class >= 0xc97dU;
+}}
 static bool kms_dp_prepare_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 sor,
                                     const struct nv_rs_kms_mode_timings *m, u64 pclk_hz,
-                                    bool is_10bpc, struct nv_rs_dp_link_prep *prep,
+                                    bool is_10bpc, bool two_head_one_or,
+                                    struct nv_rs_dp_link_prep *prep,
                                     struct nv_rs_dp_dsc_plan *out_plan) {{
-    (void)dev; (void)dpy_id; (void)sor; (void)m; (void)pclk_hz; (void)is_10bpc; (void)prep; (void)out_plan;
+    (void)dev; (void)dpy_id; (void)sor; (void)m; (void)pclk_hz; (void)is_10bpc; (void)two_head_one_or; (void)prep; (void)out_plan;
     return true;
 }}
 static bool kms_train_dp_link_prepared_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 sor, u32 head,
                                            u32 sor_proto, const struct nv_rs_kms_mode_timings *m,
                                            u64 pclk_hz, bool is_10bpc, bool prev_dsc,
+                                           bool two_head_one_or,
                                            const struct nv_rs_dp_link_prep *prep,
                                            struct nv_rs_dp_dsc_plan *out_plan) {{
-    (void)dev; (void)dpy_id; (void)sor; (void)head; (void)sor_proto; (void)m; (void)pclk_hz; (void)is_10bpc; (void)prep;
+    (void)dev; (void)dpy_id; (void)sor; (void)head; (void)sor_proto; (void)m; (void)pclk_hz; (void)is_10bpc; (void)two_head_one_or; (void)prep;
     retrain_calls++;
     if (!mock_retrain_succeeds)
         return false;
     if (prev_dsc) {{
         out_plan->dsc_enabled = 1U;
+        out_plan->link_bw = 0x1eU;
         out_plan->lane_count = 4U;
         mock_dpcd_160 = 0x01U;
         mock_dpcd_200[2] = 0x77U;
@@ -372,6 +443,9 @@ static bool kms_train_dp_link_prepared_gsp(struct nv_rs_kms_device *dev, u32 dpy
     return true;
 }}
 
+static bool kms_dpcd_link_healthy(const u8 link_status[NV_DPCD_LINK_STATUS_LEN],
+                                  u32 lane_count, bool check_dsc, u8 dsc_enable);
+{verify_fn}
 {packet_slice}
 {hpd_slice}
 
@@ -542,6 +616,29 @@ int main(void) {{
     dev.pending_hotplug_query = true;
     kms_hpd_work_fn(&dev.hpd_work);
     assert(retrain_calls == 0U);
+
+    /* 7b. Routine HPD plug bounce (force_retrain=true) on an already-healthy link must NOT retrain,
+     * must clear dp_link_bad_mask, and must refresh HDR/InfoFrame metadata non-destructively. */
+    dev.dp_link_bad_mask = 0x200U;
+    mock_dpcd_200[0] = 0x41U;
+    mock_dpcd_200[1] = 0x00U;
+    mock_dpcd_200[2] = 0x77U;
+    mock_dpcd_200[3] = 0x77U;
+    mock_dpcd_200[4] = 0x81U;
+    mock_dpcd_160 = 0x01U;
+    retrain_calls = 0U;
+    od_pkt_calls = 0U;
+    assert(!kms_dp_recover_active_head_gsp(&dev, hs, true));
+    assert(retrain_calls == 0U);
+    assert(dev.dp_link_bad_mask == 0U);
+    assert(od_pkt_calls >= 2U);
+
+    /* 7c. Dropped dsc_160 (or bad DPCD 0x200) on DSC head STILL retrains even with force_retrain=true. */
+    mock_dpcd_160 = 0x00U;
+    retrain_calls = 0U;
+    assert(kms_dp_recover_active_head_gsp(&dev, hs, true));
+    assert(retrain_calls == 1U);
+    assert(mock_dpcd_160 == 0x01U);
 
     /* 8. Transient DPCD 0x200 AUX NACK retries cleanly; sustained NACK still retrains on force_retrain=true. */
     mock_dpcd_200_nacks = 2U;
@@ -1057,6 +1154,97 @@ int main(void) {{
             subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)], check=True)
             out = subprocess.check_output([str(exe)], text=True)
             self.assertIn("ALL_D3_UNPLUG_TEARDOWN_CHECKS_PASSED", out)
+
+    def test_compiled_sor_flush_bimmediate_false_and_stream_order(self) -> None:
+        flush_slice = slice_between(
+            self.ms_src,
+            "static bool kms_set_sor_flush_mode_mask_gsp(",
+            "static bool kms_dp_powerdown_link_gsp(",
+        )
+        # Verify DSC & SST paths configure DP stream BEFORE kms_dp_flush_exit.
+        train_slice = extract_function(
+            self.ms_src,
+            "static bool kms_train_dp_link_prepared_gsp(",
+        )
+        dsc_stream_pos = train_slice.index("stream_ok = kms_dp_config_stream_sst_gsp(")
+        dsc_flush_exit_pos = train_slice.index("flush_ok = kms_dp_flush_exit(dev, sor, attached_flush_mask);")
+        self.assertLess(dsc_stream_pos, dsc_flush_exit_pos)
+        sst_stream_pos = train_slice.index("!kms_dp_config_stream_sst_gsp(")
+        sst_flush_exit_pos = train_slice.index("flush_ok = kms_dp_flush_exit(dev, sor, attached_flush_mask);", dsc_flush_exit_pos + 1)
+        self.assertLess(sst_stream_pos, sst_flush_exit_pos)
+
+        c_code = rf"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+#define pr_warn(...) do {{ if (0) (void)printf(__VA_ARGS__); }} while (0)
+#define NV_RS_KMS_MAX_HEADS 4U
+#define NV_KMS_H_NVDISPLAY 0x00080004U
+#define NV5070_CMD_SET_SOR_FLUSH_MODE 0x50700457U
+
+struct nv_rs_kms_device {{ u32 h_client; }};
+static u32 mock_attached_mask = 0U;
+static u32 flush_calls = 0U;
+static u8 recorded_enable[4], recorded_bimm[4];
+static u32 recorded_head_mask[4];
+
+static u32 kms_hw_remaining_sor_mask(const struct nv_rs_kms_device *dev, u32 excl, u32 sor) {{
+    (void)dev; (void)excl; (void)sor;
+    return mock_attached_mask;
+}}
+static u32 kms_rm_control(u32 h_client, u32 h_obj, u32 cmd, void *params, u32 size) {{
+    const u8 *b = params;
+    (void)h_client; (void)h_obj;
+    assert(cmd == NV5070_CMD_SET_SOR_FLUSH_MODE && size == 20U);
+    assert(flush_calls < 4U);
+    recorded_enable[flush_calls] = b[0x08];
+    recorded_bimm[flush_calls] = b[0x09];
+    memcpy(&recorded_head_mask[flush_calls], b + 0x0c, 4U);
+    flush_calls++;
+    return 0U;
+}}
+
+{flush_slice}
+
+int main(void) {{
+    struct nv_rs_kms_device dev = {{ .h_client = 0xc1d00001U }};
+    u32 mask = 0xffU;
+
+    /* Detached SOR: flush enter/exit are no-ops. */
+    mock_attached_mask = 0U;
+    assert(kms_dp_flush_enter(&dev, 0U, &mask) && mask == 0U);
+    assert(kms_dp_flush_exit(&dev, 0U, mask));
+    assert(flush_calls == 0U);
+
+    /* Attached SOR: both entry (headMask=0) and exit (headMask=attached) set bImmediate=0! */
+    mock_attached_mask = 0x1U;
+    assert(kms_dp_flush_enter(&dev, 0U, &mask) && mask == 0x1U);
+    assert(kms_dp_flush_exit(&dev, 0U, mask));
+    assert(flush_calls == 2U);
+    assert(recorded_enable[0] == 1U && recorded_bimm[0] == 0U && recorded_head_mask[0] == 0U);
+    assert(recorded_enable[1] == 0U && recorded_bimm[1] == 0U && recorded_head_mask[1] == 0x1U);
+
+    /* Single-head wrapper also sets bImmediate=0 on flush exit. */
+    assert(kms_set_sor_flush_mode_gsp(&dev, 0U, 1U, false));
+    assert(flush_calls == 3U);
+    assert(recorded_enable[2] == 0U && recorded_bimm[2] == 0U && recorded_head_mask[2] == 0x2U);
+
+    printf("ALL_D3_FLUSH_CHECKS_PASSED\\n");
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "test_d3_flush.c"
+            exe = Path(tmpdir) / "test_d3_flush"
+            src.write_text(c_code)
+            subprocess.run(["gcc", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)], check=True)
+            out = subprocess.check_output([str(exe)], text=True)
+            self.assertIn("ALL_D3_FLUSH_CHECKS_PASSED", out)
 
 
 if __name__ == "__main__":

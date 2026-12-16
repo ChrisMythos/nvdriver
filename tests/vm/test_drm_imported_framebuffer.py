@@ -31,6 +31,7 @@ struct list_head { struct list_head *next, *prev; };
 #define kfree free
 #define pr_warn_ratelimited(...) ((void)0)
 #define READ_ONCE(x) (x)
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 #define DRM_PLANE_TYPE_PRIMARY 1
 #define DRM_PLANE_TYPE_CURSOR 2
 #define DRM_PLANE_NO_SCALING (1 << 16)
@@ -731,6 +732,7 @@ static inline bool queue_delayed_work(int *wq, struct delayed_work *w, unsigned 
 }
 #define msecs_to_jiffies(m) ((unsigned long)(m))
 #define READ_ONCE(x) (x)
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 #define NV_RS_KMS_LUT_MAX_ENTRIES 1024U
 struct nv_rs_kms_color_state {
     u32 head;
@@ -803,6 +805,9 @@ struct drm_crtc_state {
     struct drm_display_mode adjusted_mode;
     struct drm_pending_vblank_event *event;
 };
+static inline bool drm_atomic_crtc_needs_modeset(const struct drm_crtc_state *s) {
+    return s ? s->active_changed : false;
+}
 struct nv_rs_crtc_state {
     struct drm_crtc_state base;
     int disable_rc;
@@ -846,7 +851,7 @@ struct nv_rs_kms_head_commit {
     u32 head, enable, dpy_id, connector_type, sor_index;
     u32 fb_width, fb_height, fb_pitch, fb_format, fb_offset;
     u64 fb_modifier, primary_dma_addr, hw_vblank_seq;
-    u8 tearing, vrr_enabled, out_applied, out_scanout_applied, primary_submitted, cursor_submitted;
+    u8 tearing, vrr_enabled, vrr_capable, out_applied, out_scanout_applied, primary_submitted, cursor_submitted;
     u16 vrr_min_hz;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
@@ -1014,7 +1019,7 @@ static struct {
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
     struct pci_dev *pdev;
-    struct { u32 display_present; u32 core_channel_class; } caps;
+    struct { u32 display_present; u32 core_channel_class; u32 max_heads; } caps;
     u32 num_heads;
     u32 num_connectors;
     u32 active_retry_attempts;
@@ -1075,6 +1080,21 @@ static inline int nv_rs_crtc_try_hw_disable_collect_ex(struct nv_rs_drm_device *
         if (det) *det = (rc == 0);
         return rc;
     }
+}
+static inline int nv_rs_drm_validate_mode_timings(const void *caps, u32 pclk_khz,
+                                                  u32 hdisp, u32 htot,
+                                                  u32 hss, u32 hse, bool *needs_2h1or) {
+    (void)caps; (void)pclk_khz; (void)hdisp; (void)htot; (void)hss; (void)hse;
+    if (needs_2h1or) *needs_2h1or = false;
+    return 0;
+}
+static inline u8 nv_rs_drm_pick_pair_mask(u32 num_heads, u32 api_head, u32 used_mask) {
+    (void)num_heads; (void)used_mask;
+    return (u8)(3U << (api_head & ~1U));
+}
+static inline u8 nv_rs_drm_pick_single_head_mask(u32 num_heads, u32 api_head, u32 used_mask) {
+    (void)num_heads; (void)used_mask;
+    return (u8)(1U << api_head);
 }
 
 ''' + "\n".join(extracted[3:]) + r'''

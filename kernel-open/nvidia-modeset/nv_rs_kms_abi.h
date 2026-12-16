@@ -71,6 +71,7 @@ struct nv_rs_kms_gpu_caps {
 	u32 window_imm_channel_class;
 	u32 cursor_channel_class;
 	u32 rm_abi_flags;
+	u32 max_single_head_pclk_khz;
 	u64 bar0_phys;
 	u64 bar0_size;
 	u64 bar1_phys;
@@ -382,7 +383,9 @@ struct nv_rs_kms_head_commit {
 	u8  colorspace;           /* NV_RS_KMS_COLORSPACE_* */
 	u8  hdr_changed;
 	u8  colorspace_changed;
-	u8  pad2[5];
+	u8  vrr_capable;          /* Sink/connector is VRR-capable (for 2Heads1OR lockout) */
+	u8  keep_power;           /* Mode-change disable; skip DPMS power-off */
+	u8  pad2[3];
 	u64 hw_vblank_seq;        /* Out: head's hardware vblank sequence at submission */
 	struct nv_rs_kms_hdr_metadata hdr;
 	struct nv_rs_kms_mode_timings mode;

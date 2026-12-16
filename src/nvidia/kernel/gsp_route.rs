@@ -1674,6 +1674,11 @@ fn drop_mirror_slot(
         // (posts match by `(client, hEvent)`; a handle names one object of a client, so only an event's can match).
         g.purge_gsp_posted_events(client, Some(e.object));
         if release_fw {
+            // A parent FREE may also remove channels. The host class entry
+            // can already be gone, so use the handle kept at bind time.
+            if is_disp_channel_class(e.class) {
+                let _ = disp_instmem_unbind_channel(g, client, e.object);
+            }
             objs::obj_free(g, client, e.object);
         } else {
             objs::mark_vas_retained(g, client, e.object);
@@ -4895,6 +4900,7 @@ pub(crate) fn post_forwarded_free(gpu_id: u32, top: &[u8]) {
         purge_modeset_client(gpu_id, root);
     } else if let Some(g) = ga10x::get(gpu_id) {
         let _ = disp_instmem_unbind_all(g, root, object);
+        let _ = disp_instmem_unbind_channel(g, root, object);
         let _ = purge_and_unbind_modeset(Some(g), None, root, object);
     } else {
         let _ = purge_and_unbind_modeset(None, Some(gpu_id), root, object);
@@ -7711,6 +7717,9 @@ fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
     if confirmed {
         if g.disp_instmem_pa != 0 && g.disp_binds_hi != 0 {
             flush_pending = disp_instmem_unbind_object(g, root, object, m.is_device());
+            if is_disp_channel_class(m.class) {
+                flush_pending |= disp_instmem_unbind_channel(g, root, object);
+            }
         }
         if modeset_may_have_client(root) {
             flush_pending |= purge_and_unbind_modeset(Some(g), None, root, object);
@@ -9446,7 +9455,7 @@ fn disp_instmem_bind_raw(
             if !b.matches_desc(&desc) {
                 return nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
             }
-            if b.chn_num == chn_num {
+            if b.channel == h_channel {
                 return 0;
             }
             existing_idx = Some(b.inst_32b_idx);
@@ -9511,7 +9520,7 @@ fn disp_instmem_bind_raw(
         client,
         device,
         ctxdma: h_ctxdma,
-        chn_num,
+        channel: h_channel,
         hash_slot: slot as u16,
         inst_32b_idx,
         desc,
@@ -9565,14 +9574,14 @@ fn disp_instmem_unbind(
     if g.disp_instmem_pa == 0 {
         return 0;
     }
-    let Some(chn_num) = disp_channel_num(node, client, h_channel) else {
+    if disp_channel_num(node, client, h_channel).is_none() {
         return ST_INVALID_ARGUMENT;
-    };
+    }
     let mut cleared = false;
     let hi = usize::from(g.disp_binds_hi);
     for i in 0..hi {
         let b = g.disp_binds[i];
-        if b.used && b.client == client && b.ctxdma == h_ctxdma && b.chn_num == chn_num {
+        if b.used && b.client == client && b.ctxdma == h_ctxdma && b.channel == h_channel {
             clear_disp_bind_slot(g, i);
             cleared = true;
         }
@@ -9583,23 +9592,46 @@ fn disp_instmem_unbind(
     0
 }
 
-/// Unbinds all hash entries for `(client, h_ctxdma)` on `0x0002` free.
-/// Returns `true` when one or more bindings were cleared without a confirmed FB flush.
-#[inline(never)]
-fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) -> bool {
-    if g.disp_instmem_pa == 0 {
+fn disp_instmem_unbind_key(
+    g: &mut Ga10xGpu,
+    client: u32,
+    key: u32,
+    by_channel: bool,
+) -> bool {
+    if g.disp_instmem_pa == 0 || (by_channel && key == 0) {
         return false;
     }
     let mut cleared = false;
     let hi = usize::from(g.disp_binds_hi);
     for i in 0..hi {
         let b = g.disp_binds[i];
-        if b.used && b.client == client && b.ctxdma == h_ctxdma {
+        let matched = if by_channel {
+            b.channel == key
+        } else {
+            b.ctxdma == key
+        };
+        if b.used && b.client == client && matched {
             clear_disp_bind_slot(g, i);
             cleared = true;
         }
     }
     cleared && g.fb_flush().is_err()
+}
+
+/// Unbinds all hash entries for `(client, h_ctxdma)` on `0x0002` free.
+/// Returns `true` when one or more bindings were cleared without a confirmed FB flush.
+#[inline(never)]
+fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) -> bool {
+    disp_instmem_unbind_key(g, client, h_ctxdma, false)
+}
+
+/// 580.178.04 instmemUnbindDispChannelContextDmas_IMPL (0x1ab430):
+/// clear each matching channel entry and drop its descriptor reference.
+/// Other channels of the same client can still reference the same DMA.
+/// Returns `true` when one or more bindings were cleared without a confirmed FB flush.
+#[inline(never)]
+fn disp_instmem_unbind_channel(g: &mut Ga10xGpu, client: u32, channel: u32) -> bool {
+    disp_instmem_unbind_key(g, client, channel, true)
 }
 
 enum DispUnbindFlush<'a> {

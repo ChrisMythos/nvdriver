@@ -23,6 +23,7 @@ typedef long long ktime_t;
 #define copy_to_user copy_from_user
 #define mutex_lock(l) assert((*(l))++ == 0)
 #define mutex_unlock(l) assert(--(*(l)) == 0)
+#define NV_RS_KMS_MAX_HEADS 4U
 #define NV_UDISP_CHANNEL_STRIDE 0x1000U
 #define readl(a) (*(volatile u32 *)(a))
 static u32 *drain; /* channel control block that goes idle while the ioctl sleeps */
@@ -30,7 +31,7 @@ static ktime_t now_us, step_us = 700000;
 static ktime_t ktime_get(void) { return now_us += step_us; } /* each poll "takes" 0.7 s */
 #define ktime_add_us(t, us) ((t) + (us))
 #define ktime_after(a, b) ((a) > (b))
-struct nv_rs_kms_head_state { bool active, hw_active; };
+struct nv_rs_kms_head_state { bool active, hw_active, hw_2heads1or; u8 hw_primary, hw_secondary; };
 struct nv_rs_kms_device { void *disp_bar0; bool hw_channels_ready; bool pci_removed; u32 num_heads; struct nv_rs_kms_head_state heads[4]; bool win_ready[4]; };
 struct nv_rs_kms_device_slot { u32 handle, rm_device_id; };
 struct nv_rs_modeset_file { struct nv_rs_kms_device *dev; bool owner; bool sub_owner; int lock; struct nv_rs_kms_device_slot slot; };
@@ -60,6 +61,7 @@ static u32 *ctrl(struct nv_rs_kms_device *d, u32 head) { return (u32 *)((u8 *)d-
 int main(void) {
     static u8 bar[0x10000 + 4 * 0x1000];
     struct nv_rs_kms_device dev = { .disp_bar0 = bar, .hw_channels_ready = true, .num_heads = 4, .win_ready = { true, true, true, true } };
+    for (u32 i = 0; i < 4; i++) dev.heads[i].hw_primary = (u8)i;
     struct nv_rs_modeset_file f = { .dev = &dev, .owner = true, .slot = { .handle = 1, .rm_device_id = 7 } };
     u32 args[9];
     struct nv_rs_kms_ioctl_params p = { (uintptr_t)args, sizeof(args) };
