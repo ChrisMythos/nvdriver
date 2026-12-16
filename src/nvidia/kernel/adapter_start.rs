@@ -2686,6 +2686,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             mc_load::enable_gm107_copy_engines(&mut McRegisters(&mut guard))
                 .map_err(status_errno)?;
         }
+        // GM10x (GM107/GM108) lacks GM20x's per-VAS big-page bit (0x100c80 bit 11) and
+        // selects 128 KiB big pages globally at init (`_nv045759rm`, #1337): clear `0x100c80`
+        // bit 0 and set broadcast LTC `0x17e264` bit 1 before any page directory is bound.
+        if runtime && profile.id.is_maxwell_gen1() {
+            nv_rs_core::gpu::legacy_hal::mmu_v1::init_gm10x_big_page_128k(
+                profile.id,
+                &mut McRegisters(&mut guard),
+            )
+            .map_err(status_errno)?;
+        }
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
         //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
         //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
