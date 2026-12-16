@@ -137,6 +137,17 @@ fn wr(pci: *mut c_void, a: u32, v: u32) {
 /// tried, about every 50-100 us while `on`, for up to about 200 ms (the thread also runs nvdriver's own stall service
 /// on a V100); slots not posted stay pending, and the deferred retry ([`retry`]) is scheduled for them.
 fn post(gpu: u32, pending: &AtomicU32, on: &AtomicBool, posts: &AtomicU64, busy: &AtomicU64) {
+    post_with_hook(gpu, pending, on, posts, busy, || {});
+}
+
+fn post_with_hook(
+    gpu: u32,
+    pending: &AtomicU32,
+    on: &AtomicBool,
+    posts: &AtomicU64,
+    busy: &AtomicU64,
+    mut on_before_sleep: impl FnMut(),
+) {
     let mut tries = 0u32;
     loop {
         let p = pending.swap(0, Ordering::AcqRel);
@@ -157,12 +168,28 @@ fn post(gpu: u32, pending: &AtomicU32, on: &AtomicBool, posts: &AtomicU64, busy:
         if !on.load(Ordering::Acquire) {
             return;
         }
+        // Service lock-free VBLANK/modeset events before sleeping so display flip completions
+        // are never starved behind `-EBUSY` RM-lock retries.
+        on_before_sleep();
         if tries > 2000 {
             unsafe { nv_rs_rmapi_engine_events_later() };
             return;
         }
         ga10x_gsp::sleep_us(75);
     }
+}
+
+/// Runs the GA10x IRQ thread body in strict VBLANK-first order: lock-free modeset VBLANK/hotplug
+/// dispatch runs BEFORE RM-lock-acquiring `post()` work (and again on `-EBUSY` retries and after
+/// `post()` returns so GSP-decoded hotplug/KCB events are delivered immediately).
+#[inline]
+fn run_ga10x_thread_dispatch(
+    mut dispatch_modeset: impl FnMut(),
+    mut post_events: impl FnMut(&mut dyn FnMut()),
+) {
+    dispatch_modeset();
+    post_events(&mut dispatch_modeset);
+    dispatch_modeset();
 }
 
 // ---- GA10x ----
@@ -989,15 +1016,11 @@ unsafe extern "C" fn ga10x_thread(ctx: *mut c_void, _vector: u32) {
     unsafe {
         let e = &*ctx.cast::<Events>();
         if e.on.load(Ordering::Acquire) {
-            post(
-                e.gpu.load(Ordering::Relaxed),
-                &e.pending,
-                &e.on,
-                &e.posts,
-                &e.busy,
+            let gpu = e.gpu.load(Ordering::Relaxed);
+            run_ga10x_thread_dispatch(
+                || e.dispatch_modeset_pending(),
+                |on_retry| post_with_hook(gpu, &e.pending, &e.on, &e.posts, &e.busy, on_retry),
             );
-            // `post()` has released `nv_rs_rmapi_lock`; safe to dispatch modeset VBLANK/hotplug callbacks.
-            e.dispatch_modeset_pending();
         }
     }
 }
@@ -2189,5 +2212,28 @@ pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32)
             0,
         );
         rc
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::RefCell;
+
+    #[test]
+    fn ga10x_thread_dispatches_modeset_before_on_retry_and_after_post() {
+        let order: RefCell<std::vec::Vec<&'static str>> = RefCell::new(std::vec::Vec::new());
+        run_ga10x_thread_dispatch(
+            || order.borrow_mut().push("modeset"),
+            |on_retry| {
+                order.borrow_mut().push("post_try_ebusy");
+                on_retry();
+                order.borrow_mut().push("post_ok");
+            },
+        );
+        assert_eq!(
+            order.borrow().as_slice(),
+            &["modeset", "post_try_ebusy", "modeset", "post_ok", "modeset"]
+        );
     }
 }

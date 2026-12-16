@@ -1721,7 +1721,7 @@ pub(crate) fn pre(
             }
         }
         let in_mirror = object != client && find(client, object).is_some();
-        if object != client && !in_mirror {
+        if object != client {
             if let Some(st) = pre_free(node, owner, client, parent, object) {
                 wr(top, 12, st);
                 return Some(0);
