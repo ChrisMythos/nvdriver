@@ -385,8 +385,18 @@ static int drm_syncobj_find_fence(struct drm_file *fp, u32 handle, u64 point,
                    ((struct dma_fence_chain *)cur_f)->fence->signaled) {
                 cur_f = ((struct dma_fence_chain *)cur_f)->prev;
             }
-            if (cur_f && !cur_f->is_chain && cur_f->signaled)
+            if (cur_f && !cur_f->is_chain && cur_f->signaled) {
+                /* Mirror Linux dma_fence_chain_walk(): unlink signaled non-chain
+                 * predecessor from its owning chain node and drop its ref. */
+                struct dma_fence_chain *owner = cur;
+                while (owner->prev && owner->prev != cur_f && owner->prev->is_chain)
+                    owner = (struct dma_fence_chain *)owner->prev;
+                if (owner->prev == cur_f) {
+                    owner->prev = NULL;
+                    dma_fence_put(cur_f);
+                }
                 cur_f = NULL;
+            }
         }
         if (!cur_f) {
             last_found_chain = NULL;
@@ -757,14 +767,15 @@ int main(void) {
         assert(dma_fence_is_signaled(fake_sync_file.fence));
         dma_fence_put(fake_sync_file.fence);
         assert(bin_prev->refs == 1);
-        /* PRRT_kwDOV-kH5s7E1M9C: fresh lookup of point 7 AFTER bin_prev signals (with point 10
-         * still pending) skips both signaled point 7 and signaled bin_prev -> signaled_stub_fence! */
+        /* PRRT_kwDOV-kH5s7E1M9C + PRRT_kwDOV-kH5s7E14RI: fresh lookup of point 7 AFTER bin_prev
+         * signals (with point 10 still pending) unlinks bin_prev (dropping its ref to 0) and
+         * returns signaled_stub_fence! */
         get.syncobj_point = 7;
         get.fd = -1;
         assert(nv_rs_ioctl_syncobj_get_syncfd(&dev, &get, &fp) == 0);
         assert(last_found_chain == NULL && fake_sync_file.fence == &signaled_stub_fence);
         assert(dma_fence_is_signaled(fake_sync_file.fence));
-        assert(bin_prev->refs == 1);
+        assert(bin_prev->refs == 0);
         dma_fence_put(fake_sync_file.fence);
         dma_fence_put(&test_syncobj.chain->base);
         test_syncobj.chain = NULL;
@@ -880,7 +891,6 @@ static void *nv_rs_fence_wq = (void *)1;
 #define READ_ONCE(x) (x)
 #define msecs_to_jiffies(ms) (ms)
 static int color_retry_queued = 0;
-static int color_retry_canceled = 0;
 static int event_sent_calls = 0;
 static int event_canceled_calls = 0;
 static void *last_queued_wq = NULL;
@@ -900,7 +910,7 @@ static inline bool queue_delayed_work(void *wq, struct delayed_work *dw, unsigne
     return true;
 }
 static inline bool cancel_delayed_work_sync(struct delayed_work *dw) {
-    (void)dw; color_retry_canceled++; return false;
+    (void)dw; return false;
 }
 static struct drm_property_blob *drm_property_blob_get(struct drm_property_blob *b) { return b; }
 static void drm_property_blob_put(struct drm_property_blob *b) { (void)b; }
@@ -1013,8 +1023,30 @@ static void nv_rs_drm_mode_to_kms_timings(const struct drm_display_mode *m,
 }
 #define drm_crtc_vblank_off(c) (vblank_off_calls++)
 #define drm_crtc_vblank_get(c) 1
-#define drm_crtc_arm_vblank_event(c, e) ((void)(c), (void)(e), event_sent_calls++)
-#define drm_crtc_send_vblank_event(c, e) ((void)(c), (void)(e), event_sent_calls++)
+static struct drm_pending_vblank_event *last_sent_event = NULL;
+static const struct dma_fence *watched_fence = NULL;
+static int watched_fence_signaled_at_send = -1;
+static int watched_fence_err_at_send = 0;
+static void mock_send_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e) {
+    (void)c;
+    event_sent_calls++;
+    last_sent_event = e;
+    if (watched_fence) {
+        watched_fence_signaled_at_send = watched_fence->signaled;
+        watched_fence_err_at_send = watched_fence->err;
+    }
+    if (e && e->base.completion) {
+        struct completion *comp = e->base.completion;
+        void (*comp_release)(struct completion *) = e->base.completion_release;
+        e->base.completion = NULL;
+        e->base.completion_release = NULL;
+        complete_all(comp);
+        if (comp_release)
+            comp_release(comp);
+    }
+}
+#define drm_crtc_arm_vblank_event(c, e) mock_send_vblank_event((c), (e))
+#define drm_crtc_send_vblank_event(c, e) mock_send_vblank_event((c), (e))
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
 #define WRITE_ONCE(x, val) ((x) = (val))
@@ -1452,17 +1484,28 @@ int main(void) {
             st.crtc_state.ctm = NULL;
         }
 
-        /* PRRT_kwDOV-kH5s7E1M72: event requesting BOTH PAGE_FLIP_EVENT (file_priv != NULL) and
-         * OUT_FENCE_PTR (fence != NULL) on LUT failure error-signals the fence AND delivers the
-         * page-flip event without calling drm_event_cancel_free(). */
+        /* PRRT_kwDOV-kH5s7E1M72 + PRRT_kwDOV-kH5s7E14RN: event requesting BOTH PAGE_FLIP_EVENT
+         * (file_priv != NULL) and OUT_FENCE_PTR (fence != NULL) on LUT failure error-signals the
+         * fence BEFORE delivering the page-flip event (and completes/releases flip_done once)
+         * without calling drm_event_cancel_free(). */
         {
+            struct completion both_comp = { 0 };
             struct dma_fence both_fence = { .refs = 1 };
             struct drm_pending_vblank_event both_ev = {
-                .base = { .file_priv = (void *)0xfeed, .fence = &both_fence },
+                .base = {
+                    .completion = &both_comp,
+                    .completion_release = mock_comp_release,
+                    .file_priv = (void *)0xfeed,
+                    .fence = &both_fence,
+                },
             };
             int sent_b = event_sent_calls;
             int cancel_b = event_canceled_calls;
 
+            last_sent_event = NULL;
+            watched_fence = &both_fence;
+            watched_fence_signaled_at_send = -1;
+            watched_fence_err_at_send = 0;
             st.crtc_state.color_mgmt_changed = true;
             st.crtc_state.event = &both_ev;
             mock_commit_rc = 0;
@@ -1470,21 +1513,31 @@ int main(void) {
             mock_commit_scanout_applied = 1;
             mock_set_lut_rc = -EIO;
             nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+            watched_fence = NULL;
             assert(both_fence.signaled == 1 && both_fence.err == -EIO && both_fence.refs == 0);
             assert(both_ev.base.fence == NULL);
             assert(event_sent_calls == sent_b + 1 && event_canceled_calls == cancel_b);
+            assert(last_sent_event == &both_ev);
+            assert(watched_fence_signaled_at_send == 1 && watched_fence_err_at_send == -EIO);
+            assert(both_comp.done == 1 && both_comp.released == 1);
             assert(nv_crtc.color_dirty);
             st.crtc_state.color_mgmt_changed = false;
             mock_set_lut_rc = 0;
         }
 
-        /* PRRT_kwDOV-kH5s7E1M8A: when nv_dev.removing=true prevents queuing color_retry_work,
-         * set_lut -EBUSY MUST NOT park pending_color_event or pending_color_valid; it settles
-         * the event immediately through the failure path. */
+        /* PRRT_kwDOV-kH5s7E1M8A + PRRT_kwDOV-kH5s7E14RP: when nv_dev.removing=true prevents
+         * queuing color_retry_work, set_lut -EBUSY MUST NOT park pending_color_event or
+         * pending_color_valid; it settles the event immediately (error-signaling fence,
+         * completing & releasing flip_done, and canceling the event). */
         {
+            struct completion rem_c_comp = { 0 };
             struct dma_fence rem_c_fence = { .refs = 1 };
             struct drm_pending_vblank_event rem_c_ev = {
-                .base = { .fence = &rem_c_fence },
+                .base = {
+                    .completion = &rem_c_comp,
+                    .completion_release = mock_comp_release,
+                    .fence = &rem_c_fence,
+                },
             };
             int cancel_rc = event_canceled_calls;
 
@@ -1500,6 +1553,7 @@ int main(void) {
             assert(!nv_crtc.pending_color_valid && nv_crtc.pending_color_event == NULL);
             assert(last_queued_dwork == NULL);
             assert(rem_c_fence.signaled == 1 && rem_c_fence.err == -EBUSY && rem_c_fence.refs == 0);
+            assert(rem_c_comp.done == 1 && rem_c_comp.released == 1);
             assert(event_canceled_calls == cancel_rc + 1);
             nv_dev.removing = false;
             st.crtc_state.color_mgmt_changed = false;
@@ -1695,9 +1749,50 @@ int main(void) {
                 nv_rs_crtc_atomic_disable(&nv_crtc.base, &st);
                 assert(nv_crtc.hw_scanout_fb == NULL && fb_g.base.refs == 1);
 
-                /* PRRT_kwDOV-kH5s7E1M77: ordinary disable with -EIO + out_scanout_applied=1 while
-                 * poll_win_idle() == -EAGAIN (commit_lock contention) MUST record pending_detach_confirmed,
-                 * schedule flip_latch_work, and release hw_scanout_fb once poll_win_idle() == 0! */
+                /* PRRT_kwDOV-kH5s7E1M77 + PRRT_kwDOV-kH5s7E14RR: ordinary disable with -EIO +
+                 * out_scanout_applied=1 while poll_win_idle() == -EAGAIN (commit_lock contention)
+                 * MUST record pending_detach_confirmed, schedule flip_latch_work, requeue while
+                 * still -EAGAIN, release hw_scanout_fb once poll_win_idle() == 0, AND never drop
+                 * a newer hw_scanout_fb if a fresh commit runs before the stale retry. */
+                old_ps.fb = &fb_g.base;
+                new_ps.fb = &fb_g.base;
+                st.crtc_state.async_flip = false;
+                st.crtc_state.event = NULL;
+                mock_commit_rc = 0;
+                nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+                assert(nv_crtc.hw_scanout_fb == &fb_g.base && fb_g.base.refs == 2);
+
+                mock_commit_rc = -EIO;
+                mock_commit_scanout_applied = 1;
+                mock_poll_win_idle_rc = -EAGAIN;
+                last_queued_wq = NULL;
+                last_queued_dwork = NULL;
+                nv_rs_crtc_atomic_disable(&nv_crtc.base, &st);
+                assert(nv_crtc.hw_scanout_fb == &fb_g.base && fb_g.base.refs == 2);
+                assert(nv_crtc.pending_detach_confirmed &&
+                       last_queued_wq == nv_rs_fence_wq &&
+                       last_queued_dwork == &nv_crtc.flip_latch_work);
+
+                /* Run queued work while still -EAGAIN -> fb_g stays pinned and work requeues. */
+                {
+                    struct delayed_work *dw = last_queued_dwork;
+                    last_queued_wq = NULL;
+                    last_queued_dwork = NULL;
+                    dw->work.func(&dw->work);
+                    assert(nv_crtc.hw_scanout_fb == &fb_g.base && fb_g.base.refs == 2);
+                    assert(nv_crtc.pending_detach_confirmed);
+                    assert(last_queued_wq == nv_rs_fence_wq &&
+                           last_queued_dwork == &nv_crtc.flip_latch_work);
+                    /* Now Window goes idle -> recorded retry releases fb_g. */
+                    dw = last_queued_dwork;
+                    mock_poll_win_idle_rc = 0;
+                    dw->work.func(&dw->work);
+                    assert(nv_crtc.hw_scanout_fb == NULL && fb_g.base.refs == 1 &&
+                           !nv_crtc.pending_detach_confirmed);
+                }
+
+                /* Separate branch: new surface fb_a submitted before stale detach retry runs ->
+                 * pending_detach_confirmed is cleared and stale retry leaves fb_a pinned! */
                 old_ps.fb = &fb_g.base;
                 new_ps.fb = &fb_g.base;
                 st.crtc_state.async_flip = false;
@@ -1711,22 +1806,71 @@ int main(void) {
                 mock_poll_win_idle_rc = -EAGAIN;
                 last_queued_dwork = NULL;
                 nv_rs_crtc_atomic_disable(&nv_crtc.base, &st);
-                assert(nv_crtc.hw_scanout_fb == &fb_g.base && fb_g.base.refs == 2);
                 assert(nv_crtc.pending_detach_confirmed && last_queued_dwork == &nv_crtc.flip_latch_work);
 
+                old_ps.fb = &fb_g.base;
+                new_ps.fb = &fb_a.base;
+                mock_commit_rc = 0;
                 mock_poll_win_idle_rc = 0;
+                nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+                assert(!nv_crtc.pending_detach_confirmed);
+                assert(nv_crtc.hw_scanout_fb == &fb_a.base && fb_a.base.refs == 2 && fb_g.base.refs == 1);
+
                 nv_rs_crtc_flip_latch_work_fn(&nv_crtc.flip_latch_work.work);
-                assert(nv_crtc.hw_scanout_fb == NULL && fb_g.base.refs == 1 && !nv_crtc.pending_detach_confirmed);
+                assert(nv_crtc.hw_scanout_fb == &fb_a.base && fb_a.base.refs == 2);
                 vblank_off_calls = saved_vblank_off;
 
-                /* Re-establish fb_g on Window for removal test below. */
-                old_ps.fb = &fb_g.base;
-                new_ps.fb = &fb_g.base;
-                st.crtc_state.async_flip = false;
-                st.crtc_state.event = NULL;
-                mock_commit_rc = 0;
-                nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
-                assert(nv_crtc.hw_scanout_fb == &fb_g.base && fb_g.base.refs == 2);
+                /* PRRT_kwDOV-kH5s7E14RF: timed-out async flip requesting BOTH PAGE_FLIP_EVENT
+                 * (file_priv != NULL) and OUT_FENCE_PTR (fence != NULL) MUST detach & error-signal
+                 * the out-fence immediately with -ETIMEDOUT while deferring PAGE_FLIP_EVENT until
+                 * flip_latch_work confirms Window idle. */
+                {
+                    struct completion mix_comp = { 0 };
+                    struct dma_fence mix_fence = { .refs = 1 };
+                    struct drm_pending_vblank_event mix_ev = {
+                        .base = {
+                            .completion = &mix_comp,
+                            .completion_release = mock_comp_release,
+                            .file_priv = (void *)0xbabe,
+                            .fence = &mix_fence,
+                        },
+                    };
+                    int sent_m = event_sent_calls;
+                    int cancel_m = event_canceled_calls;
+
+                    old_ps.fb = &fb_a.base;
+                    new_ps.fb = &fb_g.base;
+                    st.crtc_state.async_flip = true;
+                    st.crtc_state.event = &mix_ev;
+                    mock_commit_rc = -ETIMEDOUT;
+                    mock_commit_applied = 1;
+                    mock_commit_scanout_applied = 1;
+                    mock_poll_win_idle_rc = -EAGAIN;
+                    last_sent_event = NULL;
+                    last_queued_dwork = NULL;
+                    nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+                    /* Out-fence error-signaled immediately, while page-flip event stays parked! */
+                    assert(mix_fence.signaled == 1 && mix_fence.err == -ETIMEDOUT && mix_fence.refs == 0);
+                    assert(mix_ev.base.fence == NULL);
+                    assert(nv_crtc.pending_flip_event == &mix_ev);
+                    assert(event_sent_calls == sent_m && event_canceled_calls == cancel_m);
+                    assert(mix_comp.done == 0 && mix_comp.released == 0);
+                    assert(nv_crtc.hw_scanout_fb == &fb_g.base && fb_g.base.refs == 2);
+                    assert(nv_crtc.pending_flip_old_fb_count == 1 && fb_a.base.refs == 2);
+                    assert(last_queued_dwork == &nv_crtc.flip_latch_work);
+
+                    /* Window latches -> page-flip event delivered & old FB released! */
+                    mock_poll_win_idle_rc = 0;
+                    last_queued_dwork->work.func(&last_queued_dwork->work);
+                    assert(nv_crtc.pending_flip_event == NULL);
+                    assert(event_sent_calls == sent_m + 1 && event_canceled_calls == cancel_m);
+                    assert(last_sent_event == &mix_ev);
+                    assert(mix_comp.done == 1 && mix_comp.released == 1);
+                    assert(nv_crtc.pending_flip_old_fb_count == 0 && fb_a.base.refs == 1);
+                    assert(nv_crtc.hw_scanout_fb == &fb_g.base && fb_g.base.refs == 2);
+                }
+
+                /* fb_g is already established on Window (refs == 2) for removal test below. */
                 st.crtc_state.async_flip = true;
             }
 
@@ -2274,8 +2418,8 @@ static u32 mock_alloc_range_frees(const void *p, size_t len) {
 }
 #define kzalloc(sz, fl) mock_kzalloc_track((sz), (fl))
 #define kfree(p) mock_kfree_track((p))
-#define kvcalloc(n, sz, fl) calloc((n), (sz))
-#define kvfree free
+#define kvcalloc(n, sz, fl) mock_kzalloc_track((size_t)(n) * (size_t)(sz), (fl))
+#define kvfree(p) mock_kfree_track((p))
 #define spin_lock_init(l) (*(l) = 0)
 #define spin_lock_irqsave(l, f) do { (*(l))++; (f) = 0; } while (0)
 #define spin_unlock_irqrestore(l, f) do { assert(*(l) > 0); (*(l))--; (void)(f); } while (0)
@@ -2643,11 +2787,13 @@ int main(void) {
         struct nv_rs_kms_semsurf_waiter *pending4[4];
         int pending_idx[4];
         int ss_idx = mock_alloc_find_range(ss, sizeof(*ss));
+        int vals_idx = mock_alloc_find_range(ss->values, sizeof(u64));
         u32 expected_ss_handle = ss->rm_semsurf_handle;
         u32 expected_sem_mem = ss->rm_sem_mem_handle;
         u32 expected_max_mem = ss->rm_max_mem_handle;
         u32 free_log_before_destroy = mock_free_log_n;
         assert(ss_idx >= 0 && mock_allocs[ss_idx].live);
+        assert(vals_idx >= 0 && mock_allocs[vals_idx].live);
         for (int i = 0; i < 4; i++) {
             assert(kms_semsurf_register_waiter(ss, 0, 500 + (u64)i, on_waiter_fired,
                                                (void *)(uintptr_t)(0x100 + i), &pending4[i]) == 0);
@@ -2656,6 +2802,7 @@ int main(void) {
         }
         kms_semsurf_destroy(&dev, ss);
         assert(!mock_allocs[ss_idx].live && mock_allocs[ss_idx].frees == 1U);
+        assert(!mock_allocs[vals_idx].live && mock_allocs[vals_idx].frees == 1U);
         for (int i = 0; i < 4; i++) {
             assert(!mock_allocs[pending_idx[i]].live && mock_allocs[pending_idx[i]].frees == 1U);
         }
@@ -3114,8 +3261,8 @@ typedef int64_t  s64;
 #define memcpy_toio(dst, src, n) memcpy((dst), (src), (n))
 #define kvzalloc(sz, fl) calloc(1, (sz))
 #define kvfree free
-#define mutex_lock(m) ((void)(m))
-#define mutex_unlock(m) ((void)(m))
+#define mutex_lock(m) do { (*(m))++; } while (0)
+#define mutex_unlock(m) do { assert(*(m) > 0); (*(m))--; } while (0)
 #define div_u64(a, b) ((a) / (b))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define WRITE_ONCE(x, val) ((x) = (val))
@@ -3399,6 +3546,11 @@ static u32 core_get_reads = 0U;
 static bool pb_wait_idle_ok = true;
 static int pb_wait_idle_fail_on_call = 0;
 static int pb_wait_idle_calls = 0;
+static const void *last_win_kick_ctrl = NULL;
+static u32 last_win_kick_put = 0U;
+static const struct nv_rs_kms_device *g_dev_for_lock_check = NULL;
+static bool pb_wait_idle_fail_matching_win = false;
+static bool pb_wait_idle_matched_win_unlocked = false;
 static u32 rm_vrr_info_add = 0, rm_vrr_info_rem = 0, rm_clear_elv = 0;
 static u32 rm_last_clear_elv_dpy = 0, rm_last_vrr_rem_dpy = 0, rm_last_pstate_off_dpy = 0;
 static u32 rm_lwsv_arm = 0, rm_lwsv_disarm = 0, rm_pstate_on = 0, rm_pstate_off = 0;
@@ -3419,6 +3571,9 @@ static u32 vrr_order_log_n = 0;
 static u32 monitor_power_off_calls = 0, monitor_power_off_last_dpy = 0;
 static u32 monitor_power_off_attempts = 0, monitor_power_off_attempt_last_dpy = 0;
 static int mock_monitor_power_off_rc = 0;
+static u32 monitor_power_on_calls = 0, monitor_power_on_last_dpy = 0;
+static int mock_monitor_power_on_rc = 0;
+static bool monitor_power_on_saw_pending_intent = false;
 static u32 bar1_lut_read_flushes = 0;
 static const u8 *g_lut_bar1_base = NULL;
 static int lut_ev[16]; /* 1 = BAR1 flush readl, 2 = Core kickoff, 3 = Win kickoff */
@@ -3520,8 +3675,13 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *p, u32 sz) {
     return 0;
 }
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {
-    (void)c; (void)put;
     pb_wait_idle_calls++;
+    if (pb_wait_idle_fail_matching_win &&
+        c == last_win_kick_ctrl && put == last_win_kick_put) {
+        assert(g_dev_for_lock_check != NULL && g_dev_for_lock_check->commit_lock == 0);
+        pb_wait_idle_matched_win_unlocked = true;
+        return false;
+    }
     if (pb_wait_idle_fail_on_call > 0 && pb_wait_idle_calls == pb_wait_idle_fail_on_call)
         return false;
     return pb_wait_idle_ok;
@@ -3539,6 +3699,8 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {
         if (lut_ev_n < 16) lut_ev[lut_ev_n++] = 2;
     } else {
         win_kickoff_calls++;
+        last_win_kick_ctrl = c;
+        last_win_kick_put = put;
         if (win_log_n < 256) {
             win_log[win_log_n].off = 0xffff0001U; /* sentinel: Window kickoff */
             win_log[win_log_n].val = put;
@@ -3678,8 +3840,23 @@ static void kms_vrr_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_dp_dsc_plan *p) {
     (void)d; (void)hb; (void)p;
 }
+static bool kms_has_pending_power_off_for(const struct nv_rs_kms_device *d, u32 id) {
+    if ((d->dsc_pending_power_off_mask & id) != 0U)
+        return true;
+    for (u32 i = 0; i < NV_RS_KMS_MAX_CONNECTORS; i++) {
+        if (d->vrr_pending_cleanups[i].dpy_id == id &&
+            d->vrr_pending_cleanups[i].power_off_pending)
+            return true;
+    }
+    for (u32 h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
+        if (d->heads[h].hw_detach_pending &&
+            d->heads[h].hw_detach_power_off_pending &&
+            d->heads[h].hw_dpy_id == id)
+            return true;
+    }
+    return false;
+}
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 id, bool on) {
-    (void)d;
     if (!on) {
         monitor_power_off_attempts++;
         monitor_power_off_attempt_last_dpy = id;
@@ -3687,6 +3864,12 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 id, bool on
             return mock_monitor_power_off_rc;
         monitor_power_off_calls++;
         monitor_power_off_last_dpy = id;
+    } else {
+        monitor_power_on_saw_pending_intent = kms_has_pending_power_off_for(d, id);
+        if (mock_monitor_power_on_rc != 0)
+            return mock_monitor_power_on_rc;
+        monitor_power_on_calls++;
+        monitor_power_on_last_dpy = id;
     }
     return 0;
 }
@@ -3764,6 +3947,9 @@ static void test_dpms_on_prod(struct nv_rs_kms_device *d, u32 dpy_id) {
     struct nv_rs_modeset_file mf;
     struct { u32 dh, disp, dpy, attr; s64 val; u32 status; u32 pad; } req;
     struct nv_rs_kms_ioctl_params ip;
+    u32 on_before = monitor_power_on_calls;
+
+    assert(kms_has_pending_power_off_for(d, dpy_id));
     memset(&mf, 0, sizeof(mf));
     mf.slot.kms_dev = d;
     memset(&req, 0, sizeof(req));
@@ -3771,7 +3957,21 @@ static void test_dpms_on_prod(struct nv_rs_kms_device *d, u32 dpy_id) {
     ip.address = (u64)(uintptr_t)&req;
     ip.size = 32U;
     ip.cmd = 0U;
+
+    /* PRRT_kwDOV-kH5s7E14Rb: failed DPMS-on MUST return -EIO and preserve pending power-off intent. */
+    mock_monitor_power_on_rc = -EIO;
+    monitor_power_on_saw_pending_intent = false;
+    assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == -EIO && req.status == 0xdeadU);
+    assert(monitor_power_on_saw_pending_intent && monitor_power_on_calls == on_before);
+    assert(kms_has_pending_power_off_for(d, dpy_id));
+
+    /* Successful DPMS-on MUST power on while intent is still pending, then clear the intent. */
+    mock_monitor_power_on_rc = 0;
+    monitor_power_on_saw_pending_intent = false;
     assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == 0 && req.status == 0U);
+    assert(monitor_power_on_saw_pending_intent);
+    assert(monitor_power_on_calls == on_before + 1U && monitor_power_on_last_dpy == dpy_id);
+    assert(!kms_has_pending_power_off_for(d, dpy_id));
 }
 """
         cases = r"""
@@ -4963,31 +5163,44 @@ int main(void) {
         assert(kms_commit_head(&dev, &c) == 0);
     }
 
-    /* PRRT_kwDOV-kH5s7E1M8Y: on C97E, non-VIDMEM with primary_dma_addr==0 and nonzero fb_offset
-     * MUST be rejected with -EINVAL (never scanning out host physical address fb_offset). */
+    /* PRRT_kwDOV-kH5s7E1M8Y + PRRT_kwDOV-kH5s7E14Ri: on C97E, non-VIDMEM with primary_dma_addr==0
+     * and nonzero fb_offset MUST be rejected with -EINVAL before any Core/Window kickoff (never
+     * scanning out host physical address fb_offset), whereas a nonzero primary_dma_addr succeeds. */
     {
         struct nv_rs_kms_memory sys_no_dma = { .handle_id = 99, .is_vidmem = 0, .rm_ctxdma_handle = 0U };
         struct nv_rs_kms_head_commit bad_c9 = c;
+        u32 ck0 = core_kickoff_calls, wk0 = win_kickoff_calls;
         dev.caps.window_channel_class = 0xc97eU;
         bad_c9.enable = 1; bad_c9.head = 0; bad_c9.dpy_id = 0x100U; bad_c9.sor_index = 0U;
         bad_c9.primary_mem = &sys_no_dma; bad_c9.primary_dma_addr = 0ULL; bad_c9.fb_offset = 0x1000U;
-        assert(kms_commit_head(&dev, &bad_c9) == -EINVAL && bad_c9.out_scanout_applied == 0U);
+        assert(kms_commit_head(&dev, &bad_c9) == -EINVAL &&
+               bad_c9.out_applied == 0U && bad_c9.out_scanout_applied == 0U &&
+               core_kickoff_calls == ck0 && win_kickoff_calls == wk0);
+        bad_c9.primary_dma_addr = 0x80000000ULL;
+        assert(kms_commit_head(&dev, &bad_c9) == 0 &&
+               bad_c9.out_scanout_applied == 1U && win_kickoff_calls == wk0 + 1U);
+        bad_c9.enable = 0;
+        assert(kms_commit_head(&dev, &bad_c9) == 0);
         dev.caps.window_channel_class = 0xc67eU;
     }
 
-    /* PRRT_kwDOV-kH5s7E1M89: submitted tearing flip whose VRR teardown fails (-EIO) MUST still
-     * run the deferred Window idle wait (and return -ETIMEDOUT if that wait times out). */
+    /* PRRT_kwDOV-kH5s7E1M89 + PRRT_kwDOV-kH5s7E14Rm: submitted tearing flip whose VRR teardown
+     * fails (-EIO) MUST still run the deferred Window idle wait (matching the submitted Window
+     * kickoff ctrl+put, with commit_lock dropped) and return -ETIMEDOUT if that wait times out. */
     {
         c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
         c.tearing = 0;
         assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_vrr_enabled);
         aux_inject_mode = 5; /* Fail VRR teardown AUX write -> teardown_failed (-EIO) */
-        pb_wait_idle_calls = 0;
-        pb_wait_idle_fail_on_call = 3; /* Pre-submit Core (#1) + post-submit Core (#2) pass; deferred Window idle (#3) times out */
+        g_dev_for_lock_check = &dev;
+        pb_wait_idle_fail_matching_win = true;
+        pb_wait_idle_matched_win_unlocked = false;
         c.vrr_enabled = 0; c.vrr_min_hz = 0; c.tearing = 1;
         assert(kms_commit_head(&dev, &c) == -ETIMEDOUT && c.out_scanout_applied == 1U);
+        assert(pb_wait_idle_matched_win_unlocked && dev.commit_lock == 0);
         aux_inject_mode = 0;
-        pb_wait_idle_fail_on_call = 0;
+        pb_wait_idle_fail_matching_win = false;
+        g_dev_for_lock_check = NULL;
         c.tearing = 0; c.enable = 0; c.head = 0;
         assert(kms_commit_head(&dev, &c) == 0);
     }
@@ -6395,13 +6608,6 @@ static inline void list_splice_init(struct list_head *list, struct list_head *he
     if (!list_empty(list)) {
         struct list_head *first = list->next, *last = list->prev, *at = head->next;
         first->prev = head; head->next = first; last->next = at; at->prev = last;
-        INIT_LIST_HEAD(list);
-    }
-}
-static inline void list_splice_tail(struct list_head *list, struct list_head *head) {
-    if (!list_empty(list)) {
-        struct list_head *first = list->next, *last = list->prev, *at = head->prev;
-        first->prev = at; at->next = first; last->next = head; head->prev = last;
         INIT_LIST_HEAD(list);
     }
 }

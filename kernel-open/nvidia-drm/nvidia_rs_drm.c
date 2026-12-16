@@ -4734,7 +4734,10 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	/* If a tearing flip submitted a Window UPDATE whose idle wait timed out,
 	 * hold an explicit reference to the previous primary framebuffer (not
 	 * relying on DRM's 10s flip_done timeout) until Window latch or scanout
-	 * stop confirms, and keep any event-only notification pending too. */
+	 * stop confirms, and keep any PAGE_FLIP_EVENT notification pending too.
+	 * When the same commit also requested OUT_FENCE_PTR, detach and
+	 * error-signal the out-fence immediately with -ETIMEDOUT while still
+	 * deferring the page-flip event until Window latches. */
 	if (head_commit_rc == -ETIMEDOUT && head_applied &&
 	    crtc_state && crtc_state->async_flip && nv_dev->kms_dev) {
 		struct drm_plane_state *old_ps =
@@ -4742,19 +4745,22 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		struct drm_framebuffer *old_fb = (old_ps && old_ps->fb) ? old_ps->fb : NULL;
 		struct drm_pending_vblank_event *ev = crtc_state->event;
 		struct drm_pending_vblank_event *stale_flip = NULL;
-		bool defer_event_only = false;
+		struct dma_fence *timeout_fence = NULL;
+		bool defer_page_flip_event = false;
 
 		if (ev) {
 			spin_lock_irqsave(&crtc->dev->event_lock, flags);
-			defer_event_only = (!ev->base.fence && ev->base.file_priv != NULL);
+			defer_page_flip_event = (ev->base.file_priv != NULL);
 			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		}
-		if (defer_event_only || (!had_prev_hw_fb && old_fb)) {
+		if (defer_page_flip_event || (!had_prev_hw_fb && old_fb)) {
 			mutex_lock(&nv_crtc->cursor_lock);
 			if (!had_prev_hw_fb && old_fb)
 				nv_rs_crtc_pin_flip_old_fb_locked(nv_crtc, old_fb);
-			if (defer_event_only && !READ_ONCE(nv_dev->removing) && nv_rs_fence_wq) {
+			if (defer_page_flip_event && !READ_ONCE(nv_dev->removing) && nv_rs_fence_wq) {
 				spin_lock_irqsave(&crtc->dev->event_lock, flags);
+				timeout_fence = ev->base.fence;
+				ev->base.fence = NULL;
 				stale_flip = nv_crtc->pending_flip_event;
 				nv_crtc->pending_flip_event = ev;
 				crtc_state->event = NULL;
@@ -4766,6 +4772,11 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 						 &nv_crtc->flip_latch_work,
 						 msecs_to_jiffies(2));
 			mutex_unlock(&nv_crtc->cursor_lock);
+			if (timeout_fence) {
+				dma_fence_set_error(timeout_fence, -ETIMEDOUT);
+				dma_fence_signal(timeout_fence);
+				dma_fence_put(timeout_fence);
+			}
 			if (stale_flip)
 				nv_rs_crtc_cancel_failed_event(crtc, stale_flip, -ECANCELED);
 		}
