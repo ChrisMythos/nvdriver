@@ -470,6 +470,7 @@ struct nv_rs_drm_device {
 	u32 num_heads;
 	u32 num_connectors;
 	bool mode_config_inited;
+	bool is_placeholder;
 	bool removing;
 	struct delayed_work vrr_reconcile_work;
 	u32 vrr_reconcile_retries;
@@ -3939,7 +3940,7 @@ nv_rs_crtc_try_release_hw_scanout_fb_locked(struct nv_rs_drm_device *nv_dev,
 		dis.head = nv_crtc->head;
 		dis.enable = 0;
 		dis_rc = nv_kms.commit_head(nv_dev->kms_dev, &dis);
-		if (dis_rc == 0 || dis_rc == -ENODEV) {
+		if (dis_rc == 0 || dis_rc == -ENODEV || dis.out_scanout_applied) {
 			hw_fb = nv_crtc->hw_scanout_fb;
 			nv_crtc->hw_scanout_fb = NULL;
 		}
@@ -4212,6 +4213,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	u32 pending_flip_fb_count = 0;
 	struct nv_rs_kms_head_commit commit;
 	int disable_rc = 0;
+	bool disable_detached = false;
 
 	(void)state;
 	cancel_delayed_work_sync(&nv_crtc->color_retry_work);
@@ -4230,7 +4232,10 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 		commit.head = nv_crtc->head;
 		commit.enable = 0;
 		for (tries = 0; tries < 3; tries++) {
+			commit.out_applied = 0;
+			commit.out_scanout_applied = 0;
 			disable_rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+			disable_detached |= (commit.out_scanout_applied != 0);
 			if (disable_rc != -EBUSY && disable_rc != -EIO)
 				break;
 			usleep_range(1000, 2000);
@@ -4253,7 +4258,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 			pending_flip = nv_rs_crtc_take_pending_flip_event_locked(crtc);
 			pending_flip_fb_count =
 				nv_rs_crtc_take_flip_old_fbs_locked(nv_crtc, pending_flip_fbs);
-			if (idle_rc != 0) {
+			if (idle_rc != 0 || disable_detached) {
 				hw_fb = nv_crtc->hw_scanout_fb;
 				nv_crtc->hw_scanout_fb = NULL;
 			}
@@ -4493,13 +4498,16 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		{
 			struct drm_framebuffer *new_fb = (ps && ps->fb) ? ps->fb : NULL;
 			struct drm_framebuffer *old_hw_fb = NULL;
+			bool commit_has_surface = (commit.primary_mem != NULL ||
+						   commit.primary_dma_addr != 0ULL);
 			int tries;
 			bool any_submitted = false;
 			bool any_scanout_applied = false;
 			bool pin_slots_full = false;
 			bool win_idle = false;
 
-			if (nv_crtc->pending_flip_old_fb_count >= NV_RS_CRTC_MAX_PENDING_FLIP_FBS &&
+			if (commit_has_surface &&
+			    nv_crtc->pending_flip_old_fb_count >= NV_RS_CRTC_MAX_PENDING_FLIP_FBS &&
 			    (!nv_crtc->hw_scanout_fb || new_fb != nv_crtc->hw_scanout_fb)) {
 				if (!nv_kms.poll_win_idle ||
 				    nv_kms.poll_win_idle(nv_dev->kms_dev, nv_crtc->head) == 0) {
@@ -4538,14 +4546,16 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			if (head_applied) {
 				nv_crtc->vrr_enabled = want_vrr;
 				nv_crtc->vrr_submitted = want_vrr;
-				had_prev_hw_fb = (nv_crtc->hw_scanout_fb != NULL);
-				old_hw_fb = nv_rs_crtc_swap_hw_scanout_fb_locked(
-					nv_crtc, new_fb, win_idle);
-				if (!win_idle && nv_crtc->pending_flip_old_fb_count > 0 &&
-				    !READ_ONCE(nv_rs_drm_exiting) && nv_rs_fence_wq)
-					mod_delayed_work(nv_rs_fence_wq,
-							 &nv_crtc->flip_latch_work,
-							 msecs_to_jiffies(2));
+				if (commit_has_surface) {
+					had_prev_hw_fb = (nv_crtc->hw_scanout_fb != NULL);
+					old_hw_fb = nv_rs_crtc_swap_hw_scanout_fb_locked(
+						nv_crtc, new_fb, win_idle);
+					if (!win_idle && nv_crtc->pending_flip_old_fb_count > 0 &&
+					    !READ_ONCE(nv_rs_drm_exiting) && nv_rs_fence_wq)
+						mod_delayed_work(nv_rs_fence_wq,
+								 &nv_crtc->flip_latch_work,
+								 msecs_to_jiffies(2));
+				}
 			} else if (any_submitted && want_vrr) {
 				/* Core accepted a VRR enable before timing out without a Window
 				 * submission; KMS retains VRR setup + hw_vrr_dirty so capability
@@ -5520,9 +5530,29 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 #endif
 }
 
+static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
+				    struct drm_device *dev)
+{
+	/* Keep nv_dev on nv_rs_drm_devices while unplug/shutdown run so
+	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
+	if (dev) {
+		drm_dev_unplug(dev);
+		if (modeset)
+			drm_atomic_helper_shutdown(dev);
+		nv_rs_drm_cancel_async_work(found);
+	}
+
+	mutex_lock(&nv_rs_drm_list_lock);
+	list_del_init(&found->link);
+	mutex_unlock(&nv_rs_drm_list_lock);
+}
+
+static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev);
+
 static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 {
-	struct nv_rs_drm_device *nv_dev;
+	struct nv_rs_drm_device *nv_dev, *placeholder = NULL;
+	struct drm_device *placeholder_dev = NULL;
 	struct device *parent_dev = NULL;
 	int ret;
 
@@ -5535,12 +5565,34 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
 		if (nv_dev->gpu_id == gpu_id) {
+			/* If nvidia_rs binds a real GPU after nvidia_rs_drm created a
+			 * placeholder for it, unplug the placeholder and register the
+			 * live display device in its place (#1674). */
+			if (!fallback_pdev && nv_dev->is_placeholder && !nv_dev->removing) {
+				nv_dev->removing = true;
+				placeholder = nv_dev;
+				if (nv_dev->dev) {
+					drm_dev_get(nv_dev->dev);
+					placeholder_dev = nv_dev->dev;
+				}
+				break;
+			}
 			mutex_unlock(&nv_rs_drm_list_lock);
 			mutex_unlock(&nv_rs_drm_reg_lock);
 			return 0;
 		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
+
+	if (placeholder) {
+		nv_rs_drm_unplug_locked(placeholder, placeholder_dev);
+		if (placeholder_dev) {
+			drm_dev_put(placeholder_dev); /* temporary ref */
+			drm_dev_put(placeholder_dev); /* list ownership ref */
+		} else {
+			nv_rs_drm_destroy_device(placeholder);
+		}
+	}
 
 	nv_dev = kzalloc(sizeof(*nv_dev), GFP_KERNEL);
 	if (!nv_dev) {
@@ -5556,6 +5608,7 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);
 	if (ret)
 		goto err_close_kms;
+	nv_dev->is_placeholder = (nv_dev->caps.os_device_ptr == 0);
 
 	if (nv_dev->caps.os_device_ptr) {
 		parent_dev = (struct device *)nv_dev->caps.os_device_ptr;
@@ -5699,18 +5752,7 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 		return;
 	}
 
-	/* Keep nv_dev on nv_rs_drm_devices while unplug/shutdown run so
-	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
-	if (dev) {
-		drm_dev_unplug(dev);
-		if (modeset)
-			drm_atomic_helper_shutdown(dev);
-		nv_rs_drm_cancel_async_work(found);
-	}
-
-	mutex_lock(&nv_rs_drm_list_lock);
-	list_del_init(&found->link);
-	mutex_unlock(&nv_rs_drm_list_lock);
+	nv_rs_drm_unplug_locked(found, dev);
 	mutex_unlock(&nv_rs_drm_reg_lock);
 
 	if (dev) {

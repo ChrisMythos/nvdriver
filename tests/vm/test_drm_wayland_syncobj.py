@@ -1387,13 +1387,16 @@ int main(void) {
          *    poll_win_idle() == -EAGAIN; they keep polling and release only once
          *    Window is idle and head disable succeeds (or permanent error). */
         {
-            struct nv_rs_drm_fb fb_a = { .base = { .refs = 1 } };
-            struct nv_rs_drm_fb fb_b = { .base = { .refs = 1 } };
-            struct nv_rs_drm_fb fb_c = { .base = { .refs = 1 } };
-            struct nv_rs_drm_fb fb_d = { .base = { .refs = 1 } };
-            struct nv_rs_drm_fb fb_e = { .base = { .refs = 1 } };
-            struct nv_rs_drm_fb fb_f = { .base = { .refs = 1 } };
-            struct nv_rs_drm_fb fb_g = { .base = { .refs = 1 } };
+            struct nv_rs_kms_memory mock_fb_mem = { .is_vidmem = 1 };
+            struct nv_rs_gem_object mock_fb_gem = { .kms_mem = &mock_fb_mem };
+            struct nv_rs_drm_fb fb_a = { .base = { .refs = 1 }, .nv_gem = &mock_fb_gem };
+            struct nv_rs_drm_fb fb_b = { .base = { .refs = 1 }, .nv_gem = &mock_fb_gem };
+            struct nv_rs_drm_fb fb_c = { .base = { .refs = 1 }, .nv_gem = &mock_fb_gem };
+            struct nv_rs_drm_fb fb_d = { .base = { .refs = 1 }, .nv_gem = &mock_fb_gem };
+            struct nv_rs_drm_fb fb_e = { .base = { .refs = 1 }, .nv_gem = &mock_fb_gem };
+            struct nv_rs_drm_fb fb_f = { .base = { .refs = 1 }, .nv_gem = &mock_fb_gem };
+            struct nv_rs_drm_fb fb_g = { .base = { .refs = 1 }, .nv_gem = &mock_fb_gem };
+            struct nv_rs_drm_fb fb_unbacked = { .base = { .refs = 1 }, .nv_gem = NULL };
             struct drm_plane_state old_ps = { .fb = &fb_a.base };
             struct drm_plane_state new_ps = { .fb = &fb_a.base };
             struct drm_plane pri = { .state = &new_ps };
@@ -1502,30 +1505,72 @@ int main(void) {
                 assert(nv_rs_crtc_atomic_check(&nv_crtc.base, &st) == 0);
                 st.crtc_state.async_flip = true;
 
-                /* Simulate a raced 5th flush (E->F): refused in flush, Window still holds E! */
-                old_ps.fb = &fb_e.base;
-                new_ps.fb = &fb_f.base;
-                nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
-                assert(nv_crtc.pending_flip_old_fb_count == NV_RS_CRTC_MAX_PENDING_FLIP_FBS);
-                assert(nv_crtc.hw_scanout_fb == &fb_e.base && fb_e.base.refs == 2);
-                assert(fb_a.base.refs == 2 && fb_b.base.refs == 2 &&
-                       fb_c.base.refs == 2 && fb_d.base.refs == 2 && fb_f.base.refs == 1);
+                /* Simulate a raced 5th flush (E->F): refused in flush without calling commit_head,
+                 * and Window still holds E! (PRRT_kwDOV-kH5s7Ez90m) */
+                {
+                    int calls_before = commit_calls;
 
-                /* Latch clears [A,B,C,D], while E STAYS referenced via hw_scanout_fb! */
+                    old_ps.fb = &fb_e.base;
+                    new_ps.fb = &fb_f.base;
+                    nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+                    assert(commit_calls == calls_before);
+                    assert(nv_crtc.pending_flip_old_fb_count == NV_RS_CRTC_MAX_PENDING_FLIP_FBS);
+                    assert(nv_crtc.hw_scanout_fb == &fb_e.base && fb_e.base.refs == 2);
+                    assert(fb_a.base.refs == 2 && fb_b.base.refs == 2 &&
+                           fb_c.base.refs == 2 && fb_d.base.refs == 2 && fb_f.base.refs == 1);
+
+                    /* Latch clears [A,B,C,D], while E STAYS referenced via hw_scanout_fb! */
+                    mock_poll_win_idle_rc = 0;
+                    nv_crtc.flip_latch_work.work.func(&nv_crtc.flip_latch_work.work);
+                    assert(nv_crtc.pending_flip_old_fb_count == 0);
+                    assert(fb_a.base.refs == 1 && fb_b.base.refs == 1 &&
+                           fb_c.base.refs == 1 && fb_d.base.refs == 1);
+                    assert(nv_crtc.hw_scanout_fb == &fb_e.base && fb_e.base.refs == 2);
+                    assert(nv_rs_crtc_atomic_check(&nv_crtc.base, &st) == 0);
+
+                    /* Core-only / unbacked FB commit (no primary_mem/dma_addr): hw_scanout_fb MUST stay E! */
+                    old_ps.fb = &fb_e.base;
+                    new_ps.fb = &fb_unbacked.base;
+                    mock_commit_rc = 0;
+                    nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+                    assert(nv_crtc.hw_scanout_fb == &fb_e.base && fb_e.base.refs == 2 && fb_unbacked.base.refs == 1);
+
+                    /* A subsequent latched commit (F->G) invokes commit_head once, swaps hw_scanout_fb to G, and releases E! */
+                    calls_before = commit_calls;
+                    old_ps.fb = &fb_f.base;
+                    new_ps.fb = &fb_g.base;
+                    nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+                    assert(commit_calls == calls_before + 1);
+                    assert(fb_e.base.refs == 1 && nv_crtc.hw_scanout_fb == &fb_g.base && fb_g.base.refs == 2);
+                }
+            }
+
+            /* PRRT_kwDOV-kH5s7Ez90i: ordinary disable with -EIO (VRR teardown failure) MUST release
+             * hw_scanout_fb when Core detached (out_scanout_applied=1) and Window is idle, while
+             * keeping hw_scanout_fb on pre-submit failure (out_scanout_applied=0). */
+            {
+                int saved_vblank_off = vblank_off_calls;
+
+                mock_commit_rc = -EIO;
+                mock_commit_scanout_applied = 0;
                 mock_poll_win_idle_rc = 0;
-                nv_crtc.flip_latch_work.work.func(&nv_crtc.flip_latch_work.work);
-                assert(nv_crtc.pending_flip_old_fb_count == 0);
-                assert(fb_a.base.refs == 1 && fb_b.base.refs == 1 &&
-                       fb_c.base.refs == 1 && fb_d.base.refs == 1);
-                assert(nv_crtc.hw_scanout_fb == &fb_e.base && fb_e.base.refs == 2);
-                assert(nv_rs_crtc_atomic_check(&nv_crtc.base, &st) == 0);
+                nv_rs_crtc_atomic_disable(&nv_crtc.base, &st);
+                assert(nv_crtc.hw_scanout_fb == &fb_g.base && fb_g.base.refs == 2);
 
-                /* A subsequent latched commit (F->G) swaps hw_scanout_fb to G and releases E! */
-                old_ps.fb = &fb_f.base;
+                mock_commit_scanout_applied = 1;
+                nv_rs_crtc_atomic_disable(&nv_crtc.base, &st);
+                assert(nv_crtc.hw_scanout_fb == NULL && fb_g.base.refs == 1);
+                vblank_off_calls = saved_vblank_off;
+
+                /* Re-establish fb_g on Window for removal test below. */
+                old_ps.fb = &fb_g.base;
                 new_ps.fb = &fb_g.base;
+                st.crtc_state.async_flip = false;
+                st.crtc_state.event = NULL;
                 mock_commit_rc = 0;
                 nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
-                assert(fb_e.base.refs == 1 && nv_crtc.hw_scanout_fb == &fb_g.base && fb_g.base.refs == 2);
+                assert(nv_crtc.hw_scanout_fb == &fb_g.base && fb_g.base.refs == 2);
+                st.crtc_state.async_flip = true;
             }
 
             /* PRRT_kwDOV-kH5s7Ezn0Z: GPU removal MUST NOT release pinned FBs or hw_scanout_fb
@@ -1562,9 +1607,11 @@ int main(void) {
                 assert(nv_crtc.hw_scanout_fb == &fb_a.base && fb_a.base.refs == 2);
                 assert(last_queued_dwork == &nv_crtc.flip_latch_work);
 
-                /* Window goes idle (0) and disable succeeds (0): releases BOTH pins! */
+                /* Window goes idle (0) and disable detaches even with -EIO (out_scanout_applied=1):
+                 * releases BOTH pins! (PRRT_kwDOV-kH5s7Ez90i + PRRT_kwDOV-kH5s7Ezn0Z) */
                 mock_poll_win_idle_rc = 0;
-                mock_commit_rc = 0;
+                mock_commit_rc = -EIO;
+                mock_commit_scanout_applied = 1;
                 nv_crtc.flip_latch_work.work.func(&nv_crtc.flip_latch_work.work);
                 assert(nv_crtc.pending_flip_old_fb_count == 0 && fb_g.base.refs == 1);
                 assert(nv_crtc.hw_scanout_fb == NULL && fb_a.base.refs == 1);
@@ -1906,13 +1953,17 @@ int main(void) {
             ]
         )
         # Verify shutdown runs BEFORE cancel_async_work on GPU removal & device teardown.
-        for fn_sig in ("static void nv_rs_drm_destroy_device(", "static void nv_rs_drm_cb_gpu_remove("):
+        for fn_sig in ("static void nv_rs_drm_destroy_device(", "static void nv_rs_drm_unplug_locked("):
             fn_body = extract_function(source, fn_sig)
             self.assertLess(
                 fn_body.index("drm_atomic_helper_shutdown("),
                 fn_body.index("nv_rs_drm_cancel_async_work("),
                 f"{fn_sig} must shut down active heads before canceling async work",
             )
+        self.assertIn(
+            "nv_rs_drm_unplug_locked(",
+            extract_function(source, "static void nv_rs_drm_cb_gpu_remove("),
+        )
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "color_vrr"
             subprocess.run(
@@ -3966,6 +4017,20 @@ int main(void) {
     c.mode.pixel_clock_khz = 590000;
     assert(kms_commit_head(&dev, &c) == 0 && c.out_applied == 1U && c.out_scanout_applied == 1U);
 
+    /* PRRT_kwDOV-kH5s7Ez90j: on pre-C97E (Ada C67E), a non-async flip to a single-segment PRIME
+     * surface with no ContextDMA (primary_mem == NULL, primary_dma_addr != 0) MUST NOT push a
+     * Window UPDATE or claim out_scanout_applied=1 (which would drop the old scanout FB ref). */
+    {
+        struct nv_rs_kms_head_commit prime_no_ctx = c;
+        u32 win_put_before = dev.win_put[0];
+
+        prime_no_ctx.primary_mem = NULL;
+        prime_no_ctx.primary_dma_addr = 0x80000000ULL;
+        prime_no_ctx.tearing = 0;
+        assert(kms_commit_head(&dev, &prime_no_ctx) == 0);
+        assert(dev.win_put[0] == win_put_before && prime_no_ctx.out_scanout_applied == 0U);
+    }
+
     /* C147k: C57D/C57E must NOT advertise COLOR_MGMT until C57D usage bounds allow OLUT/ILUT. */
     dev.caps.core_channel_class = 0xc57dU;
     dev.caps.window_channel_class = 0xc57eU;
@@ -4830,6 +4895,7 @@ struct nv_rs_kms_device {
     struct list_head link;
     struct list_head closing_link;
     u32 refcount, gpu_id, h_client, num_heads, core_put;
+    bool is_placeholder;
     int hotplug_irq_slot;
     void *disp_bar0;
     void *disp_fe;
