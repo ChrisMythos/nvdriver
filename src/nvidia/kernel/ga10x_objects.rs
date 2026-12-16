@@ -40,6 +40,15 @@ const MAX_SHARE: usize = 1024;
 const MAX_VAS: usize = 256;
 const CHID_MIN: usize = 8;
 const TSG_IDS: usize = 512;
+/// Counting hash buckets tracking channel-referenced memory handles (`userd_mem` / `err_mem`)
+/// so `channel_using_memory` rejects the 99.9% unattached allocations in O(1).
+const CHAN_MEM_BUCKETS: usize = 1024;
+
+#[inline]
+fn chan_mem_bucket(client: u32, memory: u32) -> usize {
+    let h = client.wrapping_mul(0x9e37_79b1) ^ memory.wrapping_mul(0x85eb_ca77);
+    ((h ^ (h >> 11)) as usize) & (CHAN_MEM_BUCKETS - 1)
+}
 
 const ST_INSERT_DUPLICATE_NAME: u32 = nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
 const ST_NO_MEMORY: u32 = 0x51;
@@ -227,9 +236,20 @@ impl UnretiredCtx {
 /// The kernel-side object tables of one GA10x GPU. Valid all-zero.
 pub(crate) struct Objects {
     tsg: [Tsg; MAX_TSG],
+    /// One past the last occupied `tsg` slot.
+    tsg_end: usize,
     chan: [Chan; MAX_CHAN],
+    /// One past the last occupied `chan` slot. Hardware ChIDs are independent.
+    chan_end: usize,
+    /// Total active channel memory attachments (`userd_mem` + `err_mem`) and per-bucket counts.
+    chan_mem_count: u32,
+    chan_mem_buckets: [u16; CHAN_MEM_BUCKETS],
     share: [Share; MAX_SHARE],
+    /// One past the last occupied `share` slot.
+    share_end: usize,
     vas: [Vas; MAX_VAS],
+    /// One past the last occupied `vas` slot.
+    vas_end: usize,
     retired_vas: [(u64, u64); MAX_VAS],
     next_retired_vas: usize,
     /// Quarantined VA spaces whose `vas_release` TLB invalidation failed or whose bounded
@@ -257,10 +277,111 @@ pub(crate) struct Objects {
 }
 
 impl Objects {
+    fn active_tsgs(&self) -> &[Tsg] {
+        &self.tsg[..self.tsg_end]
+    }
+
+    fn note_tsg_used(&mut self, slot: usize) {
+        self.tsg_end = self.tsg_end.max(slot + 1);
+    }
+
+    fn shrink_tsg_end(&mut self) {
+        while self.tsg_end > 0 && self.tsg[self.tsg_end - 1].handle == 0 {
+            self.tsg_end -= 1;
+        }
+    }
+
+    fn active_channels(&self) -> &[Chan] {
+        &self.chan[..self.chan_end]
+    }
+
+    fn note_chan_used(&mut self, slot: usize) {
+        self.chan_end = self.chan_end.max(slot + 1);
+    }
+
+    fn shrink_chan_end(&mut self) {
+        while self.chan_end > 0 && self.chan[self.chan_end - 1].handle == 0 {
+            self.chan_end -= 1;
+        }
+    }
+
+    fn active_shares(&self) -> &[Share] {
+        &self.share[..self.share_end]
+    }
+
+    fn note_share_used(&mut self, slot: usize) {
+        self.share_end = self.share_end.max(slot + 1);
+    }
+
+    fn shrink_share_end(&mut self) {
+        while self.share_end > 0 && self.share[self.share_end - 1].handle == 0 {
+            self.share_end -= 1;
+        }
+    }
+
+    fn active_vas(&self) -> &[Vas] {
+        &self.vas[..self.vas_end]
+    }
+
+    fn active_vas_mut(&mut self) -> &mut [Vas] {
+        &mut self.vas[..self.vas_end]
+    }
+
+    fn note_vas_used(&mut self, slot: usize) {
+        self.vas_end = self.vas_end.max(slot + 1);
+    }
+
+    fn shrink_vas_end(&mut self) {
+        while self.vas_end > 0 && self.vas[self.vas_end - 1].is_empty() {
+            self.vas_end -= 1;
+        }
+    }
+
+    #[inline]
+    fn chan_mem_add(&mut self, client: u32, memory: u32) {
+        if memory == 0 {
+            return;
+        }
+        let b = chan_mem_bucket(client, memory);
+        self.chan_mem_buckets[b] = self.chan_mem_buckets[b].saturating_add(1);
+        self.chan_mem_count = self.chan_mem_count.saturating_add(1);
+    }
+
+    #[inline]
+    fn chan_mem_remove(&mut self, client: u32, memory: u32) {
+        if memory == 0 {
+            return;
+        }
+        let b = chan_mem_bucket(client, memory);
+        self.chan_mem_buckets[b] = self.chan_mem_buckets[b].saturating_sub(1);
+        self.chan_mem_count = self.chan_mem_count.saturating_sub(1);
+    }
+
+    #[inline]
+    fn chan_mem_may_exist(&self, client: u32, memory: u32) -> bool {
+        memory != 0
+            && self.chan_mem_count != 0
+            && self.chan_mem_buckets[chan_mem_bucket(client, memory)] != 0
+    }
+
+    fn find_channel_using_memory(&self, client: u32, memory: u32) -> Option<(u32, u32)> {
+        if !self.chan_mem_may_exist(client, memory) {
+            return None;
+        }
+        self.active_channels()
+            .iter()
+            .find(|c| {
+                c.handle != 0
+                    && c.client == client
+                    && (c.userd_mem == memory || c.err_mem == memory)
+            })
+            .map(|c| (c.handle, c.parent))
+    }
+
     /// Returns `true` if any live or retained `Vas` entry for `client` occupies `handle` either
     /// as its logical tracking handle or as its underlying GSP-RM firmware handle (`gsp_handle`).
     fn has_vas_entry(&self, client: u32, handle: u32) -> bool {
-        self.vas.iter().any(|v| {
+        self.active_vas().iter().any(|v| {
             !v.is_empty() && v.client == client && (v.handle == handle || v.gsp_handle == handle)
         })
     }
@@ -270,7 +391,7 @@ impl Objects {
     }
 
     fn tsg(&mut self, client: u32, handle: u32) -> Option<usize> {
-        self.tsg
+        self.active_tsgs()
             .iter()
             .position(|t| !t.implicit && t.handle != 0 && t.client == client && t.handle == handle)
     }
@@ -292,19 +413,19 @@ impl Objects {
     }
 
     fn chan(&mut self, client: u32, handle: u32) -> Option<usize> {
-        self.chan
+        self.active_channels()
             .iter()
             .position(|c| c.handle != 0 && c.client == client && c.handle == handle)
     }
 
     fn live_chan(&self, client: u32, handle: u32) -> Option<usize> {
-        self.chan.iter().position(|c| {
+        self.active_channels().iter().position(|c| {
             c.handle != 0 && !c.host_retired && c.client == client && c.handle == handle
         })
     }
 
     pub(crate) fn channel_tsg(&self, client: u32, handle: u32) -> Option<u32> {
-        self.chan
+        self.active_channels()
             .iter()
             .find(|c| c.handle != 0 && c.client == client && c.handle == handle)
             .map(|c| c.tsg)
@@ -373,6 +494,7 @@ impl Objects {
         self.chan[slot].parent = parent;
         self.chan[slot].handle = handle;
         self.chan[slot].chid = chid;
+        self.note_chan_used(slot);
     }
 
     #[cfg(test)]
@@ -619,7 +741,7 @@ fn reconcile_retained_vas_inner(
     if handle == 0 {
         return Err(EINVAL);
     }
-    while let Some(i) = g.objs.vas.iter().position(|v| {
+    while let Some(i) = g.objs.active_vas().iter().position(|v| {
         v.retained
             && v.client == client
             && if child_only {
@@ -648,7 +770,7 @@ pub(crate) fn mark_vas_retained(g: &mut Ga10xGpu, client: u32, handle: u32) {
     if handle == 0 {
         return;
     }
-    for v in &mut g.objs.vas {
+    for v in g.objs.active_vas_mut() {
         if !v.is_empty() && v.client == client && v.handle == handle {
             v.retained = true;
         }
@@ -694,7 +816,7 @@ pub(crate) fn vas_kernel_side_staged(
     // Pre-reserve enough quarantine slots for every live root (plus this new one) so
     // `vas_release` can always record an unretired root without risking OOM later.
     let mut live_roots = 0usize;
-    for i in 0..MAX_VAS {
+    for i in 0..g.objs.vas_end {
         let r = g.objs.vas[i].root;
         if g.objs.vas[i].handle != 0
             && r != 0
@@ -741,6 +863,7 @@ pub(crate) fn vas_kernel_side_staged(
                 root,
                 space_id: 0,
             };
+            g.objs.note_vas_used(slot);
             return Err((e, true, root));
         }
     };
@@ -757,6 +880,7 @@ pub(crate) fn vas_kernel_side_staged(
         root,
         space_id,
     };
+    g.objs.note_vas_used(slot);
     Ok((0, root))
 }
 
@@ -767,7 +891,7 @@ pub(crate) fn vas_root(g: &Ga10xGpu, client: u32, handle: u32) -> Option<u64> {
         return None;
     }
     g.objs
-        .vas
+        .active_vas()
         .iter()
         .find(|v| v.is_live() && v.client == client && v.handle == handle)
         .map(|v| v.root)
@@ -779,7 +903,7 @@ pub(crate) fn vas_root_and_space_id(g: &Ga10xGpu, client: u32, handle: u32) -> O
         return None;
     }
     g.objs
-        .vas
+        .active_vas()
         .iter()
         .find(|v| v.is_live() && v.client == client && v.handle == handle)
         .map(|v| (v.root, v.space_id))
@@ -794,7 +918,7 @@ pub(crate) fn bind_vas_space_id(g: &mut Ga10xGpu, client: u32, handle: u32, spac
     }
     if let Some(v) = g
         .objs
-        .vas
+        .active_vas_mut()
         .iter_mut()
         .find(|v| v.is_live() && v.client == client && v.handle == handle)
     {
@@ -806,7 +930,11 @@ pub(crate) fn bind_vas_space_id(g: &mut Ga10xGpu, client: u32, handle: u32, spac
 
 /// Returns `true` if `root` is a live kernel-managed VA-space PD3 root on `g`.
 pub(crate) fn has_vas_root(g: &Ga10xGpu, root: u64) -> bool {
-    root != 0 && g.objs.vas.iter().any(|v| v.is_live() && v.root == root)
+    root != 0
+        && g.objs
+            .active_vas()
+            .iter()
+            .any(|v| v.is_live() && v.root == root)
 }
 
 /// Returns `true` if `root` is a live or still-unretired kernel-managed VA-space PD3 root
@@ -815,7 +943,7 @@ pub(crate) fn has_vas_root_for_space(g: &Ga10xGpu, root: u64, space_id: u64) -> 
     if root == 0 {
         return false;
     }
-    g.objs.vas.iter().any(|v| {
+    g.objs.active_vas().iter().any(|v| {
         v.handle != 0
             && v.root == root
             && (!v.retained || v.space_id != 0)
@@ -953,7 +1081,7 @@ pub(crate) fn has_any_device_default_vas(g: &Ga10xGpu) -> bool {
         return true;
     }
     g.objs
-        .vas
+        .active_vas()
         .iter()
         .any(|v| v.handle != 0 && v.root != 0 && v.gsp_handle != v.handle)
 }
@@ -1249,7 +1377,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
     }
     if let Some(v) = g
         .objs
-        .vas
+        .active_vas_mut()
         .iter_mut()
         .find(|v| v.is_live() && v.client == client && v.handle == device)
     {
@@ -1278,7 +1406,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
     if space_id != 0 {
         if let Some((src_client, src_gsp_handle, existing_root)) = g
             .objs
-            .vas
+            .active_vas()
             .iter()
             .find(|v| v.is_live() && v.space_id == space_id)
             .map(|v| (v.client, v.gsp_handle, v.root))
@@ -1296,6 +1424,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
                 root: existing_root,
                 space_id,
             };
+            g.objs.note_vas_used(slot);
             return Ok((0, gsp_handle));
         }
     }
@@ -1311,7 +1440,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
         Ok((0, _root)) => {
             if let Some(v) = g
                 .objs
-                .vas
+                .active_vas_mut()
                 .iter_mut()
                 .find(|v| v.is_live() && v.client == client && v.handle == gsp_handle)
             {
@@ -1335,7 +1464,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
             } else if published {
                 if let Some(v) = g
                     .objs
-                    .vas
+                    .active_vas_mut()
                     .iter_mut()
                     .find(|v| v.retained && v.client == client && v.handle == gsp_handle)
                 {
@@ -1616,7 +1745,7 @@ pub(crate) fn vas_dup(
 ) -> Result<(), i32> {
     let Some((root, space_id)) = g
         .objs
-        .vas
+        .active_vas()
         .iter()
         .find(|v| v.is_live() && v.handle == src_object && v.client == src_client)
         .map(|v| (v.root, v.space_id))
@@ -1639,6 +1768,7 @@ pub(crate) fn vas_dup(
         root,
         space_id,
     };
+    g.objs.note_vas_used(slot);
     Ok(())
 }
 
@@ -1677,7 +1807,14 @@ fn vas_release_until<T: FnMut() -> u64>(
         root: 0,
         space_id: 0,
     };
-    if root != 0 && !g.objs.vas.iter().any(|v| v.handle != 0 && v.root == root) {
+    g.objs.shrink_vas_end();
+    if root != 0
+        && !g
+            .objs
+            .active_vas()
+            .iter()
+            .any(|v| v.handle != 0 && v.root == root)
+    {
         g.mem.invalidate_pd0_cache_root(root);
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
         // TLB invalidation; otherwise quarantine `(client, root, space_id)` so hardware cannot
@@ -1720,7 +1857,8 @@ pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
     if handle == 0 {
         return;
     }
-    for i in 0..MAX_VAS {
+    let end = g.objs.vas_end;
+    for i in 0..end {
         if g.objs.vas[i].client == client && g.objs.vas[i].handle == handle {
             vas_release(g, i);
         }
@@ -1759,6 +1897,9 @@ fn chan_release_until(g: &mut Ga10xGpu, i: usize, deadline_ns: Option<u64>) -> b
         }
     }
     let inst = c.inst;
+    let old_client = c.client;
+    let old_userd_mem = c.userd_mem;
+    let old_err_mem = c.err_mem;
     let c = &mut g.objs.chan[i];
     c.handle = 0;
     c.client = 0;
@@ -1786,6 +1927,9 @@ fn chan_release_until(g: &mut Ga10xGpu, i: usize, deadline_ns: Option<u64>) -> b
     c.err_mem = 0;
     c.err_ctxdma = 0;
     c.err_ctxdma_id = 0;
+    g.objs.chan_mem_remove(old_client, old_userd_mem);
+    g.objs.chan_mem_remove(old_client, old_err_mem);
+    g.objs.shrink_chan_end();
     g.mem.free(inst, 0x1000);
     ctx_retired
 }
@@ -1892,6 +2036,7 @@ fn tsg_release_until(g: &mut Ga10xGpu, i: usize, deadline_ns: Option<u64>) -> bo
     }
     t.mthd[0] = core::hint::black_box(0);
     t.mthd[1] = core::hint::black_box(0);
+    g.objs.shrink_tsg_end();
     ctx_retired
 }
 
@@ -1911,6 +2056,7 @@ fn share_release(g: &mut Ga10xGpu, i: usize) {
         vas: 0,
         id: 0,
     };
+    g.objs.shrink_share_end();
 }
 
 pub(crate) fn put_memdesc(
@@ -2008,6 +2154,7 @@ pub(crate) fn tsg_alloc(
         t.ctx = [0; 3];
         t.subctx = 0;
     }
+    g.objs.note_tsg_used(slot);
     let mut p = [0u8; 0x58];
     let mut r = Ok(0u32);
     for i in 0..2 {
@@ -2068,7 +2215,7 @@ pub(crate) fn ctxshare_alloc(
         return Ok(ST_INVALID_ARGUMENT);
     }
     if g.objs
-        .share
+        .active_shares()
         .iter()
         .any(|s| s.handle == object && s.client == client)
     {
@@ -2106,6 +2253,7 @@ pub(crate) fn ctxshare_alloc(
             vas,
             id,
         };
+        g.objs.note_share_used(slot);
     }
     Ok(st)
 }
@@ -2258,7 +2406,7 @@ pub(crate) fn channel_alloc(
         let h_ctxshare = fw::rd32(user, 0x18).unwrap_or(0);
         let share_vas = if h_ctxshare != 0 {
             g.objs
-                .share
+                .active_shares()
                 .iter()
                 .find(|s| s.handle == h_ctxshare && s.client == client)
                 .map_or(0, |s| s.vas)
@@ -2302,8 +2450,10 @@ pub(crate) fn channel_alloc(
         c.err_size = if err_pa != 0 { err_size } else { 0 };
         c.notif_index = 1;
         c.userd_pa = userd_pa;
-        c.userd_mem = fw::rd32(user, l.h_userd_memory).unwrap_or(0);
-        c.err_mem = if err_pa != 0 { err_mem } else { 0 };
+        let userd_mem = fw::rd32(user, l.h_userd_memory).unwrap_or(0);
+        let bound_err_mem = if err_pa != 0 { err_mem } else { 0 };
+        c.userd_mem = userd_mem;
+        c.err_mem = bound_err_mem;
         c.err_ctxdma = if err_pa != 0 { err_ctxdma } else { 0 };
         c.err_ctxdma_id = if err_pa != 0 && err_ctxdma != 0 {
             err_ctxdma_id
@@ -2313,7 +2463,10 @@ pub(crate) fn channel_alloc(
         c.alloc_seq = alloc_seq;
         c.privileged = admin;
         c.host_retired = false;
+        g.objs.chan_mem_add(client, userd_mem);
+        g.objs.chan_mem_add(client, bound_err_mem);
     }
+    g.objs.note_chan_used(slot);
     g.objs.chid_set(chid as usize, true);
     if user.len() >= l.cid + 4 {
         fw::wr32(user, l.cid, chid).map_err(e)?;
@@ -2755,6 +2908,7 @@ pub(crate) fn gr_object_alloc(
         lt.ctx_map_va = [0; 3];
         lt.ctx_map_len = [0; 3];
         lt.subctx = 0;
+        g.objs.note_tsg_used(ts);
         g.objs.chan[c].tsg = implicit_tsg;
         g.objs.chan[c].internal_tsg_slot = (ts + 1) as u16;
         ts
@@ -3130,16 +3284,7 @@ pub(crate) fn media_object_alloc(
 // ---- channel queries and controls the kernel side answers ----
 /// A channel of `client` whose USERD or error notifier is the client's memory object `memory`: `(channel, group)`.
 pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Option<(u32, u32)> {
-    if memory == 0 {
-        return None;
-    }
-    g.objs
-        .chan
-        .iter()
-        .find(|c| {
-            c.handle != 0 && c.client == client && (c.userd_mem == memory || c.err_mem == memory)
-        })
-        .map(|c| (c.handle, c.parent))
+    g.objs.find_channel_using_memory(client, memory)
 }
 
 /// `NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX` (0xc36f010a):
@@ -3193,7 +3338,7 @@ pub(crate) fn channel_engine(g: &mut Ga10xGpu, client: u32, object: u32) -> Opti
 /// firmware-owned backing resources until `client_free`/`release_all`.
 #[inline(never)]
 pub(crate) fn retire_channels_host(g: &mut Ga10xGpu, client: u32, object: Option<u32>) {
-    for c in &mut g.objs.chan {
+    for c in &mut g.objs.chan[..g.objs.chan_end] {
         if c.handle != 0 && c.client == client && object.is_none_or(|h| c.handle == h) {
             c.host_retired = true;
         }
@@ -3331,7 +3476,7 @@ fn set_error_notifier_with(
         let mut notify_err = 0u32;
         loop {
             let mut next: Option<(u64, usize)> = None;
-            for i in 0..MAX_CHAN {
+            for i in 0..g.objs.chan_end {
                 let member = &g.objs.chan[i];
                 if member.handle != 0
                     && !member.host_retired
@@ -3724,7 +3869,7 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
     }
     if let Some(i) = g
         .objs
-        .share
+        .active_shares()
         .iter()
         .position(|s| s.handle == object && s.client == client)
     {
@@ -3753,7 +3898,7 @@ where
         .walk_nodes_left
         .map(|q| WalkBudget::new(call_deadline, q));
     let done = 'retire: {
-        for i in 0..MAX_CHAN {
+        for i in 0..g.objs.chan_end {
             if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
                 if !budget.can_start_work(walk_budget.as_ref(), call_deadline, &mut now_fn) {
                     break 'retire false;
@@ -3764,12 +3909,12 @@ where
                 }
             }
         }
-        for i in 0..MAX_SHARE {
+        for i in 0..g.objs.share_end {
             if g.objs.share[i].handle != 0 && g.objs.share[i].client == client {
                 share_release(g, i);
             }
         }
-        for i in 0..MAX_TSG {
+        for i in 0..g.objs.tsg_end {
             if g.objs.tsg[i].handle != 0 && g.objs.tsg[i].client == client {
                 if !budget.can_start_work(walk_budget.as_ref(), call_deadline, &mut now_fn) {
                     break 'retire false;
@@ -3780,8 +3925,8 @@ where
                 }
             }
         }
-        for i in 0..MAX_VAS {
-            if g.objs.vas[i].handle != 0 && g.objs.vas[i].client == client {
+        for i in 0..g.objs.vas_end {
+            if !g.objs.vas[i].is_empty() && g.objs.vas[i].client == client {
                 if !budget.can_start_work(walk_budget.as_ref(), call_deadline, &mut now_fn) {
                     break 'retire false;
                 }
@@ -3878,23 +4023,24 @@ pub(crate) fn client_free_bounded(
 /// The GPU's GSP-RM session ends: all kernel-side object state goes.
 #[inline(never)]
 pub(crate) fn release_all(g: &mut Ga10xGpu) {
-    for i in 0..MAX_CHAN {
+    for i in 0..g.objs.chan_end {
         if g.objs.chan[i].handle != 0 {
             chan_release(g, i);
         }
     }
-    for i in 0..MAX_TSG {
+    for i in 0..g.objs.tsg_end {
         if g.objs.tsg[i].handle != 0 {
             tsg_release(g, i);
         }
     }
-    for i in 0..MAX_SHARE {
+    for i in 0..g.objs.share_end {
         if g.objs.share[i].handle != 0 {
             g.objs.share[i].handle = 0;
         }
     }
-    for i in 0..MAX_VAS {
-        if g.objs.vas[i].handle != 0 {
+    g.objs.share_end = 0;
+    for i in 0..g.objs.vas_end {
+        if !g.objs.vas[i].is_empty() {
             vas_release(g, i);
         }
     }
@@ -3937,6 +4083,7 @@ pub(crate) fn seed_test_channel(
     g.objs.chan[0].err_ctxdma = err_ctxdma;
     g.objs.chan[0].err_size = 64;
     g.objs.chan[0].alloc_seq = 1;
+    g.objs.note_chan_used(0);
 }
 
 #[cfg(test)]
@@ -3965,6 +4112,7 @@ mod tests {
                     root: 0,
                     space_id: 0,
                 };
+                g.objs.note_vas_used(0);
                 assert!(g.objs.has_vas_entry(client, device));
                 assert!(g.objs.has_vas_entry(client, gsp_handle));
                 assert_eq!(vas_root(g, client, device), None);
@@ -4023,6 +4171,7 @@ mod tests {
                         root: 0,
                         space_id: 0,
                     };
+                    g.objs.note_vas_used(0);
                     let mut params = [0u8; 0x38];
                     let r = g.rm_alloc(client, device, gsp_handle, 0x90f1, &mut params);
                     (r, g.objs.vas[0].is_empty())
@@ -4048,6 +4197,7 @@ mod tests {
                 g.objs.chan[0].handle = handle;
                 g.objs.chan[0].parent = parent;
                 g.objs.chan[0].chid = 8;
+                g.objs.note_chan_used(0);
 
                 let mut user = [0u8; 0x170];
                 let st = channel_alloc(
@@ -4096,6 +4246,7 @@ mod tests {
                         root: 0,
                         space_id: 0,
                     };
+                    g.objs.note_vas_used(0);
                     let free_res = g.rm_free(client, device, gsp_handle);
                     let mut params = [0u8; 0x38];
                     let alloc_res = g.rm_alloc(client, device, gsp_handle, 0x90f1, &mut params);
@@ -4108,6 +4259,97 @@ mod tests {
         assert_eq!(free_res, Err(crate::ga10x_gsp::EIO));
         assert_eq!(alloc_res, Err(EBUSY));
         assert!(still_retained);
+    }
+
+    fn zeroed_objects() -> std::boxed::Box<Objects> {
+        let layout = core::alloc::Layout::new::<Objects>();
+        // SAFETY: `Objects` documents "Valid all-zero" and contains only zero-valid primitives/arrays.
+        unsafe {
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut Objects;
+            assert!(!ptr.is_null());
+            std::boxed::Box::from_raw(ptr)
+        }
+    }
+
+    #[test]
+    fn chan_mem_o1_index_and_hi_water_bounds_o6a() {
+        let mut o = zeroed_objects();
+        assert_eq!(o.chan_mem_count, 0);
+        assert!(!o.chan_mem_may_exist(0xc1, 0x1001));
+        assert!(o.find_channel_using_memory(0xc1, 0x1001).is_none());
+
+        // Attach USERD and error notifier handles for a channel.
+        o.chan[3].client = 0xc1;
+        o.chan[3].handle = 0x5000;
+        o.chan[3].parent = 0x6000;
+        o.chan[3].userd_mem = 0x1001;
+        o.chan[3].err_mem = 0x1002;
+        o.note_chan_used(3);
+        o.chan_mem_add(0xc1, 0x1001);
+        o.chan_mem_add(0xc1, 0x1002);
+
+        assert_eq!(o.chan_mem_count, 2);
+        assert!(o.chan_mem_may_exist(0xc1, 0x1001));
+        assert!(o.chan_mem_may_exist(0xc1, 0x1002));
+        assert_eq!(
+            o.find_channel_using_memory(0xc1, 0x1001),
+            Some((0x5000, 0x6000))
+        );
+        assert_eq!(
+            o.find_channel_using_memory(0xc1, 0x1002),
+            Some((0x5000, 0x6000))
+        );
+        // Unattached allocations miss in O(1).
+        assert!(o.find_channel_using_memory(0xc1, 0x9999).is_none());
+        assert!(o.find_channel_using_memory(0xc2, 0x1001).is_none());
+
+        // Detach and shrink back to empty.
+        o.chan[3].handle = 0;
+        o.chan_mem_remove(0xc1, 0x1001);
+        o.chan_mem_remove(0xc1, 0x1002);
+        o.shrink_chan_end();
+        assert_eq!(o.chan_mem_count, 0);
+        assert_eq!(o.chan_end, 0);
+        assert!(!o.chan_mem_may_exist(0xc1, 0x1001));
+
+        // Hi-water bounds for tsg, share, and vas grow and shrink accurately (including retained Vas).
+        o.tsg[7].client = 0xc1;
+        o.tsg[7].handle = 0x2007;
+        o.note_tsg_used(7);
+        assert_eq!(o.active_tsgs().len(), 8);
+        assert_eq!(o.tsg(0xc1, 0x2007), Some(7));
+        o.tsg[7].handle = 0;
+        o.shrink_tsg_end();
+        assert_eq!(o.active_tsgs().len(), 0);
+        assert_eq!(o.tsg(0xc1, 0x2007), None);
+
+        o.share[12].client = 0xc1;
+        o.share[12].handle = 0x3012;
+        o.note_share_used(12);
+        assert_eq!(o.active_shares().len(), 13);
+        assert_eq!(
+            o.active_shares()
+                .iter()
+                .position(|s| s.client == 0xc1 && s.handle == 0x3012),
+            Some(12)
+        );
+        o.share[12].handle = 0;
+        o.shrink_share_end();
+        assert_eq!(o.active_shares().len(), 0);
+
+        o.vas[5].client = 0xc1;
+        o.vas[5].handle = 0x4005;
+        o.vas[5].retained = true;
+        o.note_vas_used(5);
+        assert_eq!(o.active_vas().len(), 6);
+        assert!(o.has_vas_entry(0xc1, 0x4005));
+        o.vas[5].handle = 0;
+        // Retained slot must NOT be shrunk past until `retained` is cleared.
+        o.shrink_vas_end();
+        assert_eq!(o.active_vas().len(), 6);
+        o.vas[5].retained = false;
+        o.shrink_vas_end();
+        assert_eq!(o.active_vas().len(), 0);
     }
 
     #[test]
@@ -4140,6 +4382,7 @@ mod tests {
                     root,
                     space_id: 0,
                 };
+                g.objs.note_vas_used(0);
                 g.objs.chan[0].client = client;
                 g.objs.chan[0].handle = chan_handle;
                 g.objs.chan[0].vas = vas_handle;
@@ -4147,6 +4390,7 @@ mod tests {
                 g.objs.chan[0].flcn_ctx_pa = flcn_pa;
                 g.objs.chan[0].flcn_ctx_va = 0x1_0000_0000;
                 g.objs.chan[0].flcn_ctx_size = 0x1000;
+                g.objs.note_chan_used(0);
 
                 g.objs.tsg[0].client = client;
                 g.objs.tsg[0].handle = tsg_handle;
@@ -4156,6 +4400,7 @@ mod tests {
                 g.objs.tsg[0].ctx_map_root = root;
                 g.objs.tsg[0].ctx_map_va[0] = 0x1_0001_0000;
                 g.objs.tsg[0].ctx_map_len[0] = 0x1000;
+                g.objs.note_tsg_used(0);
 
                 // Keep VAS alive (different client) so only channel & TSG release run here.
                 g.objs.vas[1] = Vas {
@@ -4167,6 +4412,7 @@ mod tests {
                     root,
                     space_id: 0,
                 };
+                g.objs.note_vas_used(1);
 
                 // Pre-reserve quarantine capacity for the 2 live mapped context backings so
                 // teardown quarantine never requires heap growth.
@@ -4312,6 +4558,7 @@ mod tests {
                     root,
                     space_id: 0,
                 };
+                g.objs.note_vas_used(1);
                 for idx in 0..3usize {
                     let ctx_pa = 0x10_0000u64 + ((idx * 2) as u64) * 0x1000;
                     let inst_pa = 0x10_0000u64 + ((idx * 2 + 1) as u64) * 0x1000;
@@ -4322,6 +4569,7 @@ mod tests {
                     g.objs.chan[idx].flcn_ctx_pa = ctx_pa;
                     g.objs.chan[idx].flcn_ctx_va = 0x1_0000_0000 + (idx as u64) * 0x1_0000;
                     g.objs.chan[idx].flcn_ctx_size = 0x1000;
+                    g.objs.note_chan_used(idx);
                 }
                 assert_eq!(bitmap[0], 0b11_1111);
 
@@ -4401,6 +4649,7 @@ mod tests {
                     root,
                     space_id,
                 };
+                g.objs.note_vas_used(0);
                 assert!(g.objs.unretired_vas.reserve(1));
 
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
@@ -4461,6 +4710,7 @@ mod tests {
                     root,
                     space_id: space_id + 1,
                 };
+                g.objs.note_vas_used(0);
                 assert!(client_free_bounded_with(g, client, 500, None, || 4_000_000));
                 assert_eq!(big_bitmap[0], 0);
                 assert_eq!(g.mem.int_used, 0);
@@ -4484,6 +4734,7 @@ mod tests {
                     root,
                     space_id: space_id + 2,
                 };
+                g.objs.note_vas_used(0);
                 assert!(client_free_bounded_with(
                     g,
                     client,
@@ -4559,6 +4810,7 @@ mod tests {
                     root: root_b,
                     space_id: 102,
                 };
+                g.objs.note_vas_used(0);
                 assert!(client_free_bounded_with(
                     g,
                     client_b,
@@ -4636,6 +4888,7 @@ mod tests {
                         root,
                         space_id: 200 + idx as u64,
                     };
+                    g.objs.note_vas_used(idx);
                 }
                 assert!(g.objs.unretired_vas.reserve(4));
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
@@ -4716,6 +4969,7 @@ mod tests {
                         root,
                         space_id: 300 + idx as u64,
                     };
+                    g.objs.note_vas_used(idx);
                 }
                 assert!(g.objs.unretired_vas.reserve(4));
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
@@ -4906,6 +5160,7 @@ mod tests {
                         root: base + (idx as u64) * 0x1000,
                         space_id: 400 + idx as u64,
                     };
+                    g.objs.note_vas_used(idx);
                 }
                 assert!(g.objs.unretired_vas.reserve(4));
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
@@ -4962,6 +5217,7 @@ mod tests {
                 g.objs.tsg[0].client = client;
                 g.objs.tsg[0].handle = tsg;
                 g.objs.tsg[0].engine = 1;
+                g.objs.note_tsg_used(0);
 
                 // Populate channels out of slot order to verify alloc_seq traversal and ContextDma notification.
                 for (slot, handle, err_mem, err_ctxdma, alloc_seq, host_retired) in [
@@ -4981,6 +5237,7 @@ mod tests {
                     g.objs.chan[slot].err_size = 64;
                     g.objs.chan[slot].alloc_seq = alloc_seq;
                     g.objs.chan[slot].host_retired = host_retired;
+                    g.objs.note_chan_used(slot);
                 }
 
                 let mut notified = std::vec::Vec::new();
