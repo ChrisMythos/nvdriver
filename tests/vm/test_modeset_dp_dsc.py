@@ -1592,6 +1592,16 @@ static struct nv_rs_kms_ops nv_kms;
 static struct nv_rs_drm_device mock_nv_dev;
 static bool readonly_probe = false;
 struct nv_rs_retiring_fb { int dummy; };
+struct nv_rs_drm_crtc {
+    bool disable_pending;
+    bool ilut_dirty;
+};
+static struct nv_rs_drm_crtc mock_nv_crtc;
+#define READ_ONCE(x) (x)
+static struct nv_rs_drm_crtc *to_nv_crtc(struct drm_crtc *c) {
+    (void)c;
+    return &mock_nv_crtc;
+}
 struct nv_rs_crtc_state {
     struct nv_rs_retiring_fb *retire_node_p;
     struct nv_rs_retiring_fb *retire_node_c;

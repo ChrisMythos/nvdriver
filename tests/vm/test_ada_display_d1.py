@@ -1702,6 +1702,7 @@ struct nv_rs_drm_crtc {{
     struct list_head retiring_fbs;
     u64 retire_seq;
     bool disable_pending;
+    bool ilut_dirty;
     bool pending_flip_valid;
     bool pending_flip_awaiting_latch;
     bool pending_flip_vblank_ref;
@@ -1780,6 +1781,8 @@ static void nv_rs_drm_schedule_retained_retry_impl(struct nv_rs_drm_device *d, b
     active_retry_schedule_calls++;
 }}
 static int commit_rc = -EBUSY;
+static bool mock_reject_tearing_einval = false;
+static u8 last_commit_tearing = 0;
 static int quiesce_rc = 0;
 static int wait_latch_rc = 0;
 static int wait_latch_calls = 0;
@@ -1792,6 +1795,11 @@ static int mock_commit_head(void *dev, const struct nv_rs_kms_head_commit *c) {{
     (void)dev;
     commit_calls++;
     last_commit_primary_mem = c ? c->primary_mem : NULL;
+    last_commit_tearing = c ? c->tearing : 0;
+    if (mock_reject_tearing_einval && c && c->tearing != 0) {{
+        last_commit_rc = -EINVAL;
+        return -EINVAL;
+    }}
     last_commit_rc = commit_rc;
     return commit_rc;
 }}
@@ -2637,6 +2645,52 @@ int run_pin_test(void) {{
                 event_send_calls != 0 || event_cancel_calls != 1 ||
                 orph_comp.done != 1 || orph_comp.released != 1 || fb_f.base.refs != 1)
                 return 42;
+            /* 8g. PRRT_kwDOV-kH5s7EyHS0: failed primary blank sets ilut_dirty on FP16-pipe
+             * heads so subsequent async_flip is rejected at atomic_check (-EINVAL); and if
+             * an already-accepted async flip races with dirty ILUT (-EINVAL from commit_head),
+             * atomic_flush recovers via synchronous NON_TEARING (tearing=0) so the client
+             * event completes and ilut_dirty clears instead of looping forever on -EINVAL. */
+            {{
+                struct drm_pending_vblank_event async_ev = {{
+                    .base = {{ .file_priv = &fake_file }},
+                }};
+                dev3.caps.display_present = 1;
+                dev3.caps.core_channel_class = 0xc77dU;
+                dev3.crtcs[0].disable_pending = false;
+                dev3.crtcs[0].ilut_dirty = false;
+                /* Step 1: primary-only blank times out (-EBUSY) -> sets ilut_dirty! */
+                ps.fb = NULL;
+                ev_cs.base.async_flip = false;
+                ev_cs.base.event = NULL;
+                commit_rc = -EBUSY;
+                nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
+                if (!dev3.crtcs[0].ilut_dirty)
+                    return 49;
+                /* Step 2: same-format async_flip is rejected upfront at atomic_check! */
+                ps.fb = &fb_f.base;
+                ev_cs.base.async_flip = true;
+                if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != -EINVAL)
+                    return 50;
+                /* Step 3: simulate race where async_flip passed atomic_check while ilut_dirty
+                 * was false, then commit_head rejects tearing with -EINVAL: atomic_flush must
+                 * recover via NON_TEARING (tearing=0), deliver the client event, and clear
+                 * ilut_dirty without retaining an infinite -EINVAL retry. */
+                dev3.crtcs[0].ilut_dirty = false;
+                if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
+                    return 51;
+                commit_rc = 0;
+                mock_reject_tearing_einval = true;
+                event_send_calls = 0;
+                event_cancel_calls = 0;
+                ev_cs.base.event = &async_ev;
+                nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
+                mock_reject_tearing_einval = false;
+                ev_cs.base.async_flip = false;
+                if (last_commit_tearing != 0 || dev3.crtcs[0].pending_flip_valid ||
+                    dev3.crtcs[0].pending_event != NULL || dev3.crtcs[0].ilut_dirty ||
+                    event_send_calls != 1 || event_cancel_calls != 0)
+                    return 52;
+            }}
             {{
                 struct drm_framebuffer *displaced_p = NULL, *displaced_c = NULL;
                 nv_rs_crtc_swap_pinned_fbs(&dev3.crtcs[0], NULL, NULL,

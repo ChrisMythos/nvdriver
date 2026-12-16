@@ -415,6 +415,7 @@ struct nv_rs_drm_crtc {
 	struct list_head retiring_fbs;
 	u64 retire_seq;
 	bool disable_pending;
+	bool ilut_dirty;
 	/* Retained event-only active flip or disable waiting for hardware retry
 	 * after DRM accepted the commit (no OUT_FENCE). Protected by
 	 * nv_dev->teardown_retained_lock. */
@@ -3831,6 +3832,7 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 		return -EINVAL;
 	if (crtc_state->active) {
 		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
+		struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 		u32 fb_format = 0U, old_fb_format = 0U;
 
 		if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev,
@@ -3856,16 +3858,21 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 				if (!nv_rs_async_flip_fb_programmable(nv_dev, ps))
 					return -EINVAL;
 				/* On Turing/Ampere/Ada FP16-pipe heads (C57D..C87D), toggling
-				 * between integer and FP16 primary formats requires changing
-				 * the Window ILUT, which hardware forbids under IMMEDIATE/tearing
-				 * presentation. Reject such async transitions at atomic check so
-				 * userspace can retry synchronously. */
+				 * between integer and FP16 primary formats, unblanking onto an
+				 * integer FB, or flipping while Window ILUT state is dirty after
+				 * an earlier failed blank/disable requires NON_TEARING. Reject
+				 * such async transitions at atomic check so userspace can retry
+				 * synchronously. */
 				if (nv_dev->caps.display_present &&
 				    nv_dev->caps.core_channel_class >= 0xc57dU &&
 				    nv_dev->caps.core_channel_class < 0xc97dU &&
-				    fb_format != 0U && old_fb_format != 0U &&
-				    nv_rs_drm_fourcc_is_fp16(fb_format) !=
-				    nv_rs_drm_fourcc_is_fp16(old_fb_format))
+				    (READ_ONCE(nv_crtc->ilut_dirty) ||
+				     READ_ONCE(nv_crtc->disable_pending) ||
+				     (fb_format != 0U &&
+				      (old_fb_format == 0U
+					       ? !nv_rs_drm_fourcc_is_fp16(fb_format)
+					       : (nv_rs_drm_fourcc_is_fp16(fb_format) !=
+						  nv_rs_drm_fourcc_is_fp16(old_fb_format))))))
 					return -EINVAL;
 			}
 		}
@@ -4101,6 +4108,7 @@ static int nv_rs_crtc_try_hw_disable_collect(struct nv_rs_drm_device *nv_dev,
 		*out_old_cursor = NULL;
 	if (readonly_probe || !nv_dev || !nv_dev->kms_dev) {
 		WRITE_ONCE(nv_crtc->disable_pending, false);
+		WRITE_ONCE(nv_crtc->ilut_dirty, false);
 		nv_rs_crtc_swap_pinned_fbs(nv_crtc, NULL, NULL,
 					   out_old_primary, out_old_cursor);
 		if (out_retired) {
@@ -4122,6 +4130,7 @@ static int nv_rs_crtc_try_hw_disable_collect(struct nv_rs_drm_device *nv_dev,
 	}
 	if (rc == 0) {
 		WRITE_ONCE(nv_crtc->disable_pending, false);
+		WRITE_ONCE(nv_crtc->ilut_dirty, false);
 		nv_rs_crtc_swap_pinned_fbs(nv_crtc, NULL, NULL,
 					   out_old_primary, out_old_cursor);
 		if (out_retired) {
@@ -4132,6 +4141,10 @@ static int nv_rs_crtc_try_hw_disable_collect(struct nv_rs_drm_device *nv_dev,
 	} else {
 		/* Keep scanout FB/GEM refs pinned while hardware may still fetch them. */
 		WRITE_ONCE(nv_crtc->disable_pending, true);
+		if (nv_dev->caps.display_present &&
+		    nv_dev->caps.core_channel_class >= 0xc57dU &&
+		    nv_dev->caps.core_channel_class < 0xc97dU)
+			WRITE_ONCE(nv_crtc->ilut_dirty, true);
 		pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d); retaining scanout framebuffer refs until disabled\n",
 				    commit.head, rc);
 	}
@@ -4372,9 +4385,22 @@ static bool nv_rs_crtc_retry_pending_event(struct nv_rs_drm_device *nv_dev,
 		cancel = true;
 		made_progress = true;
 	} else if (nv_crtc->pending_flip_valid && !readonly_probe && nv_dev->kms_dev) {
+		bool fp16_pipe = nv_dev->caps.display_present &&
+				 nv_dev->caps.core_channel_class >= 0xc57dU &&
+				 nv_dev->caps.core_channel_class < 0xc97dU;
+
 		rc = nv_kms.commit_head(nv_dev->kms_dev, &nv_crtc->pending_flip_commit);
+		if (rc == -EINVAL && nv_crtc->pending_flip_commit.tearing != 0 && fp16_pipe) {
+			/* Already-accepted async flip raced with dirty ILUT state: mark
+			 * ilut_dirty for future admission checks and complete this accepted
+			 * flip synchronously via NON_TEARING instead of looping on -EINVAL. */
+			WRITE_ONCE(nv_crtc->ilut_dirty, true);
+			nv_crtc->pending_flip_commit.tearing = 0;
+			rc = nv_kms.commit_head(nv_dev->kms_dev, &nv_crtc->pending_flip_commit);
+		}
 		if (rc == 0) {
 			WRITE_ONCE(nv_crtc->disable_pending, false);
+			WRITE_ONCE(nv_crtc->ilut_dirty, false);
 			p_fb = nv_crtc->pending_flip_primary_fb;
 			c_fb = nv_crtc->pending_flip_cursor_fb;
 			node_p = nv_crtc->pending_flip_node_p;
@@ -4418,11 +4444,20 @@ static bool nv_rs_crtc_retry_pending_event(struct nv_rs_drm_device *nv_dev,
 					*out_has_client_event = true;
 			}
 		} else {
+			if (!nv_crtc->pending_flip_commit.tearing && fp16_pipe)
+				WRITE_ONCE(nv_crtc->ilut_dirty, true);
 			nv_crtc->pending_flip_last_rc = rc;
-			if (out_has_client_event &&
-			    nv_rs_crtc_event_has_client(&nv_crtc->base,
-							nv_crtc->pending_event))
+			if (rc == -EINVAL) {
+				nv_rs_crtc_take_pending_locked(nv_crtc, &ev, &err, &p_fb, &c_fb,
+							       &node_p, &node_c, &put_vblank_ref);
+				err = rc;
+				cancel = true;
+				made_progress = true;
+			} else if (out_has_client_event &&
+				   nv_rs_crtc_event_has_client(&nv_crtc->base,
+							       nv_crtc->pending_event)) {
 				*out_has_client_event = true;
+			}
 		}
 	} else if (nv_crtc->pending_flip_awaiting_latch && !readonly_probe && nv_dev->kms_dev) {
 		/* Take one non-sleeping latch sample without resubmitting commit_head(). */
@@ -4649,6 +4684,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	bool stale_vblank_ref = false;
 	bool stale_latched = false;
 	bool need_retry = false;
+	bool commit_allow_vblank = crtc_state ? !crtc_state->async_flip : true;
 	int stale_err = -EIO;
 	int commit_rc = 0;
 
@@ -4764,11 +4800,31 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				kfree(node_p);
 				kfree(node_c);
 			} else {
+				bool fp16_pipe = nv_dev->caps.display_present &&
+						 nv_dev->caps.core_channel_class >= 0xc57dU &&
+						 nv_dev->caps.core_channel_class < 0xc97dU;
+
 				for (tries = 0; tries < 3; tries++) {
 					rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
 					if (rc != -EBUSY)
 						break;
 					usleep_range(1000, 2000);
+				}
+				if (rc == -EINVAL && commit.tearing != 0 && fp16_pipe) {
+					/* An already-accepted async flip raced with an unconfirmed
+					 * blank / dirty ILUT state. Mark ilut_dirty so subsequent
+					 * async flips are rejected at atomic_check, and recover
+					 * this accepted flip via synchronous NON_TEARING so the
+					 * client event completes instead of looping on -EINVAL. */
+					WRITE_ONCE(nv_crtc->ilut_dirty, true);
+					commit.tearing = 0;
+					commit_allow_vblank = true;
+					for (tries = 0; tries < 3; tries++) {
+						rc = nv_kms.commit_head(nv_dev->kms_dev, &commit);
+						if (rc != -EBUSY)
+							break;
+						usleep_range(1000, 2000);
+					}
 				}
 				commit_rc = rc;
 				if (rc == 0) {
@@ -4776,6 +4832,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 						   (commit.cursor_mem && cs && cs->fb) ?
 						   cs->fb->base.id : 0);
 					WRITE_ONCE(nv_crtc->disable_pending, false);
+					WRITE_ONCE(nv_crtc->ilut_dirty, false);
 					nv_rs_crtc_retire_on_flush(
 						nv_crtc, primary_fb, cursor_fb,
 						node_p, node_c);
@@ -4808,9 +4865,11 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 							need_retry = true;
 						}
 					}
-				} else if (crtc_state->event &&
+				} else if (rc != -EINVAL && crtc_state->event &&
 					   !crtc_state->event->base.fence &&
 					   nv_rs_crtc_event_has_client(crtc, crtc_state->event)) {
+					if (!commit.tearing && fp16_pipe)
+						WRITE_ONCE(nv_crtc->ilut_dirty, true);
 					/* Event-only accepted flip (no OUT_FENCE): retain the
 					 * commit, FB references, and userspace event for retry
 					 * while settling DRM's internal flip_done completion so
@@ -4843,6 +4902,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 					pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d); retaining event-only flip for retry\n",
 							    commit.head, rc);
 				} else {
+					if (!commit.tearing && fp16_pipe)
+						WRITE_ONCE(nv_crtc->ilut_dirty, true);
 					/* Force subsequent cursor moves through a full commit
 					 * until hardware programming succeeds again. */
 					WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
@@ -4910,7 +4971,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		if (commit_rc != 0)
 			nv_rs_crtc_cancel_failed_event(crtc, e, commit_rc);
 		else
-			nv_rs_crtc_deliver_event(crtc, e, !crtc_state->async_flip);
+			nv_rs_crtc_deliver_event(crtc, e, commit_allow_vblank);
 	}
 	if (need_retry)
 		nv_rs_drm_schedule_retained_retry(nv_dev, false);
