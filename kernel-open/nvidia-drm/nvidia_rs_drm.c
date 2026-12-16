@@ -5242,9 +5242,10 @@ static void nv_rs_conn_update_vrr_capable(struct nv_rs_drm_connector *nv_conn,
 		memcpy(nv_conn->edid_identity, edid_buf + 8,
 		       sizeof(nv_conn->edid_identity));
 		nv_conn->edid_identity_valid = true;
-	} else {
-		nv_conn->edid_identity_valid = false;
 	}
+	/* Keep edid_identity_valid across transient EDID read failures while still
+	 * connected so a silent swap to sink B with UNKNOWN AUX still trips the
+	 * identity mismatch check above; disconnect/type-change resets it in detect. */
 	if (edid_buf && edid_len >= 128 && nv_rs_conn_hw_supports_vrr(nv_dev, nv_conn))
 		capable = nv_rs_drm_parse_edid_vrr(
 			nv_conn->info.type, edid_buf, edid_len,

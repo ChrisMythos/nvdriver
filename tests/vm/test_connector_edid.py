@@ -203,6 +203,34 @@ int main(void)
     edid_serial_marker = 20;
     check(c, 3, 43, 0, 0);
     assert(last_dp_msa_arg == 0U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_UNKNOWN);
+
+    /* PRRT_kwDOV-kH5s7E8oEz: Sink A (confirmed MSA=1) -> transient missing EDID -> Sink B with
+     * UNKNOWN AUX must preserve Sink A's cached EDID identity across the failed EDID probe so
+     * Sink B trips the identity mismatch check and does NOT inherit Sink A's MSA support. */
+    out.info.dp_msa_timing_par_ignored = NV_RS_KMS_DP_MSA_TRUE;
+    out.dp_msa_last_read_unknown = false;
+    edid_serial_marker = 30;
+    check(c, 3, 43, 0, 1);
+    assert(last_dp_msa_arg == 1U && out.edid_identity_valid);
+
+    read_error = -EIO;
+    check(c, 2, 0, 1, 0);
+    assert(out.edid_identity_valid);
+    read_error = 0;
+
+    /* Same Sink A recovers with UNKNOWN AUX -> still keeps confirmed MSA=1. */
+    out.dp_msa_last_read_unknown = true;
+    check(c, 3, 43, 0, 1);
+    assert(last_dp_msa_arg == 1U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_TRUE);
+
+    /* Another transient EDID miss followed by Sink B (new EDID serial) + UNKNOWN AUX -> drops VRR! */
+    read_error = -EIO;
+    check(c, 2, 0, 1, 0);
+    read_error = 0;
+    out.dp_msa_last_read_unknown = true;
+    edid_serial_marker = 40;
+    check(c, 3, 43, 0, 0);
+    assert(last_dp_msa_arg == 0U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_UNKNOWN);
     require_dp_msa_arg = false;
 
     dev.kms_dev = NULL;

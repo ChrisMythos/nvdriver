@@ -3291,6 +3291,7 @@ int main(void) {
                 extract_function(source, "static void kms_retained_session_free_if_empty_locked("),
                 extract_function(source, "static void kms_vrr_cancel_pending_power_off_locked("),
                 extract_function(source, "static bool kms_vrr_drain_slot("),
+                extract_function(source, "static bool kms_dp_drain_head_pending_mask("),
                 extract_function(source, "static bool kms_vrr_has_retained_dpy_locked("),
                 extract_function(source, "static int kms_vrr_drain_dpy_vrr_only("),
                 extract_function(source, "static bool kms_vrr_drain_head_cleanups("),
@@ -3884,22 +3885,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 id) {
     return true;
 }
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 id, bool on);
-static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 skip) {
-    u32 mask = hs->hw_pending_cleanup_dpy_mask & ~skip;
-    while (mask != 0U) {
-        u32 dpy = mask & (0U - mask);
-        mask &= ~dpy;
-        if ((kms_dp_pending_dsc_mask(d) & dpy) != 0U && !kms_dp_teardown_dsc_gsp(d, dpy))
-            return false;
-        if (kms_dp_has_pending_power_off(d, dpy)) {
-            if (kms_set_monitor_power_gsp(d, dpy, false) != 0)
-                return false;
-            kms_dp_clear_pending_power_off(d, dpy);
-        }
-        hs->hw_pending_cleanup_dpy_mask &= ~dpy;
-    }
-    return true;
-}
+static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 skip);
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 id) {
     (void)d; (void)hs; (void)id;
 }
@@ -5264,6 +5250,40 @@ int main(void) {
         assert(monitor_power_off_calls == pwroff_before + 1 && monitor_power_off_last_dpy == 0x100U);
         assert(kms_vrr_find_pending_cleanup(&dev, 0x100U) == NULL);
         assert((dev.dsc_pending_power_off_mask & 0x100U) == 0U);
+    }
+
+    /* PRRT_kwDOV-kH5s7E8oFC: Inactive head with BOTH a DSC power-off bit and a VRR-only cleanup
+     * slot for the same dpy must keep power-off blocked while VRR teardown fails, yet still reach
+     * the VRR drain and complete power-off once AUX recovers! */
+    {
+        struct nv_rs_kms_vrr_cleanup *slot;
+        dev.dsc_pending_power_off_mask |= 0x100U;
+        dev.heads[0].hw_pending_cleanup_dpy_mask |= 0x100U;
+        slot = kms_vrr_alloc_cleanup_slot(&dev, 0x100U);
+        assert(slot != NULL);
+        slot->dpy_id = 0x100U;
+        slot->vrr_pending = true;
+        slot->has_vrr_head = true;
+        slot->vrr_head = 0U;
+        slot->power_off_pending = false;
+        slot->sor_proto = 8U;
+
+        /* While AUX fails, disable retry keeps power-off blocked and returns -EBUSY/-EIO. */
+        aux_inject_mode = 5;
+        pwroff_before = monitor_power_off_calls;
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) != 0);
+        assert(monitor_power_off_calls == pwroff_before);
+        assert((dev.dsc_pending_power_off_mask & 0x100U) != 0U);
+        assert(kms_vrr_find_pending_cleanup(&dev, 0x100U) != NULL);
+
+        /* Once AUX recovers, disable retry drains VRR AND powers off 0x100U cleanly! */
+        aux_inject_mode = 0;
+        assert(kms_commit_head(&dev, &c) == 0);
+        assert(monitor_power_off_calls == pwroff_before + 1 && monitor_power_off_last_dpy == 0x100U);
+        assert((dev.dsc_pending_power_off_mask & 0x100U) == 0U);
+        assert((dev.heads[0].hw_pending_cleanup_dpy_mask & 0x100U) == 0U);
+        assert(kms_vrr_find_pending_cleanup(&dev, 0x100U) == NULL);
     }
 
     /* PRRT_kwDOV-kH5s7E2_1A: virtual/synthetic platform device (gpu_id == 0 or is_placeholder,

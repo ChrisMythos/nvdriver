@@ -7166,6 +7166,9 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 
 static struct nv_rs_kms_vrr_cleanup *kms_vrr_find_pending_cleanup(
 	struct nv_rs_kms_device *dev, u32 dpy_id);
+static bool kms_vrr_drain_slot(
+	struct nv_rs_kms_device *dev, struct nv_rs_kms_vrr_cleanup *slot,
+	bool allow_power_off);
 
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
 					   struct nv_rs_kms_head_state *hs,
@@ -7206,9 +7209,18 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_vrr_cleanup *vrr_slot =
 					kms_vrr_find_pending_cleanup(dev, dpy);
 
-				if (vrr_slot && vrr_slot->vrr_pending) {
+				if (vrr_slot && vrr_slot->vrr_pending &&
+				    !kms_vrr_drain_slot(dev, vrr_slot, false)) {
 					/* Keep power-off deferred until VRR teardown completes. */
 					all_ok = false;
+				} else if (vrr_slot && vrr_slot->power_off_pending) {
+					if (kms_vrr_drain_slot(dev, vrr_slot, true) &&
+					    !vrr_slot->power_off_pending) {
+						kms_dp_clear_pending_power_off(dev, dpy);
+						hs->hw_pending_cleanup_dpy_mask &= ~dpy;
+					} else {
+						all_ok = false;
+					}
 				} else if (kms_set_monitor_power_gsp(dev, dpy, false) == 0) {
 					kms_dp_clear_pending_power_off(dev, dpy);
 					hs->hw_pending_cleanup_dpy_mask &= ~dpy;
@@ -7305,9 +7317,12 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 				oh->hw_vrr_min_hz = 0U;
 				if (!kms_vrr_teardown_rm_and_dp(dev, old_dpy, old_proto,
 								&old_mode)) {
+					bool carry_power_off = had_detach_power_off ||
+						kms_dp_has_pending_power_off(dev, old_dpy);
+
 					(void)kms_vrr_record_pending_cleanup(
 						dev, old_dpy, old_proto, &old_mode,
-						had_detach_power_off, h);
+						carry_power_off, h);
 					return false;
 				}
 			}
@@ -8751,17 +8766,23 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 		if (!hs->hw_active && !hs->hw_detach_pending && !hs->hw_switch_pending &&
 		    prev_dpy == 0U && !prev_vrr) {
+			bool dp_ok = true;
+			bool vrr_ok;
+
 			if (out_scanout_applied)
 				*out_scanout_applied = true;
 			if (hs->hw_pending_cleanup_dpy_mask != 0U) {
 				/* Failed first enable or deferred power-off never started active
 				 * scanout: retry pending audio and DSC/power-off cleanup without
-				 * detaching Core. */
+				 * detaching Core, then always allow pending VRR cleanup to run
+				 * before returning the combined cleanup result. */
 				kms_audio_disable_head(dev, hs, false);
-				if (!kms_dp_drain_head_pending_mask(dev, hs, 0U))
-					return -EBUSY;
+				dp_ok = kms_dp_drain_head_pending_mask(dev, hs, 0U);
 			}
-			if (!kms_vrr_drain_head_cleanups(dev, head, 0U))
+			vrr_ok = kms_vrr_drain_head_cleanups(dev, head, 0U);
+			if (!dp_ok)
+				return -EBUSY;
+			if (!vrr_ok)
 				return -EIO;
 			return 0;
 		}
