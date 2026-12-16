@@ -9046,7 +9046,7 @@ fn free_client_root_on_gpu_raw_mode(
 fn free_client_root_on_gpu(gpu: u32, client: u32) -> Result<RootFreeOk, u32> {
     let was_confirmed = is_client_free_confirmed(gpu, client);
     let gpu_present = ga10x::get(gpu).is_some();
-    let mut budget = objs::ClientRetireBudget::new(200_000, None);
+    let mut budget = objs::ClientRetireBudget::new_synchronous();
     match free_client_root_on_gpu_raw_mode(gpu, client, false, &mut budget) {
         Ok(0) => Ok(if !was_confirmed && gpu_present {
             RootFreeOk::FirmwareConfirmed

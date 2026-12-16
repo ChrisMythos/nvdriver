@@ -725,9 +725,18 @@ impl Ga10xGpu {
         function: u32,
         tx_len: usize,
     ) -> Result<(u32, usize), (i32, bool)> {
+        self.rpc_scratch_staged_until(function, tx_len, None)
+    }
+
+    fn rpc_scratch_staged_until(
+        &mut self,
+        function: u32,
+        tx_len: usize,
+        deadline_ns: Option<u64>,
+    ) -> Result<(u32, usize), (i32, bool)> {
         let s = unsafe { core::slice::from_raw_parts_mut(self.scratch, SCRATCH_BYTES) };
         let gsp = unsafe { &mut *self.gsp };
-        gsp.rpc_inplace_staged(function, s, tx_len)
+        gsp.rpc_inplace_staged_until(function, s, tx_len, deadline_ns)
     }
 
     /// `GSP_RM_ALLOC` (`rpc_gsp_rm_alloc_v03_00`): the RM status, with the parameters GSP-RM wrote back.
@@ -777,6 +786,19 @@ impl Ga10xGpu {
         params: &mut [u8],
         header: ControlHeader,
     ) -> Result<(u32, bool), (i32, bool)> {
+        self.rm_control_with_reply_until(client, object, cmd, params, header, None)
+    }
+
+    #[inline(never)]
+    fn rm_control_with_reply_until(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+        header: ControlHeader,
+        deadline_ns: Option<u64>,
+    ) -> Result<(u32, bool), (i32, bool)> {
         let h = RM_CONTROL_HEADER_BYTES;
         let len = params.len();
         let b = self.scratch(h + len).map_err(|e| (e, false))?;
@@ -786,7 +808,8 @@ impl Ga10xGpu {
         w(b, 8, cmd)?;
         w(b, 16, len as u32)?;
         fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
+        let (res, n) =
+            self.rpc_scratch_staged_until(function::GSP_RM_CONTROL, h + len, deadline_ns)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         rm_control_reply(res, &b[..n.min(b.len())], cmd, params, header)
     }
@@ -867,10 +890,17 @@ impl Ga10xGpu {
             }
             self.mem.drain_bar1_wc();
             let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
-            return match self.rm_control(c, s, fw::CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR, &mut []) {
-                Ok(0) => Ok(()),
+            return match self.rm_control_with_reply_until(
+                c,
+                s,
+                fw::CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR,
+                &mut [],
+                ControlHeader::Optional,
+                deadline_ns,
+            ) {
+                Ok((0, _)) => Ok(()),
                 Ok(_) => Err(EIO),
-                Err(e) => Err(e),
+                Err((e, _)) => Err(e),
             };
         }
         self.mem.fb_flush_until(deadline_ns)
@@ -3446,6 +3476,56 @@ mod tests {
             },
         );
         assert_eq!(pd_res, Err((ga10x_gsp::ETIMEDOUT, true)));
+    }
+
+    #[test]
+    fn fb_flush_until_gsp_control_honors_deadline_and_completes_within_budget() {
+        let gpu_id = 0x0002_0006u32;
+        let mut ok_reply = [0u8; RM_CONTROL_HEADER_BYTES];
+        fw::wr32(&mut ok_reply, 8, fw::CMD_INTERNAL_BUS_FLUSH_WITH_SYSMEMBAR).unwrap();
+        fw::wr32(&mut ok_reply, 12, 0).unwrap();
+
+        // 1. An already-expired deadline returns ETIMEDOUT immediately without sending an RPC.
+        let expired = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            with_test_control_gpu(gpu_id, gsp, || {
+                let g = get(gpu_id).unwrap();
+                g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+                g.fb_flush_until(Some(crate::ga10x_gsp::now_ns()))
+            })
+        });
+        assert_eq!(expired, Err(ga10x_gsp::ETIMEDOUT));
+
+        // 2. A short future deadline with no GSP reply times out at the caller's deadline
+        // instead of holding the RM lock for the 10 s `RPC_TIMEOUT_MS`.
+        let t0 = crate::ga10x_gsp::now_ns();
+        let timed_out = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            with_test_control_gpu(gpu_id, gsp, || {
+                let g = get(gpu_id).unwrap();
+                g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+                let deadline = crate::ga10x_gsp::now_ns().saturating_add(500_000);
+                g.fb_flush_until(Some(deadline))
+            })
+        });
+        let elapsed_ns = crate::ga10x_gsp::now_ns().saturating_sub(t0);
+        assert_eq!(timed_out, Err(ga10x_gsp::ETIMEDOUT));
+        assert!(
+            elapsed_ns < 500_000_000,
+            "bounded GspControl flush must return near the 500 us budget, not RPC_TIMEOUT_MS (elapsed={elapsed_ns}ns)"
+        );
+
+        // 3. With a valid reply queued, bounded GspControl flush succeeds cleanly.
+        let ok = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &ok_reply)],
+            |gsp| {
+                with_test_control_gpu(gpu_id, gsp, || {
+                    let g = get(gpu_id).unwrap();
+                    g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+                    let deadline = crate::ga10x_gsp::now_ns().saturating_add(500_000_000);
+                    g.fb_flush_until(Some(deadline))
+                })
+            },
+        );
+        assert_eq!(ok, Ok(()));
     }
 
     #[test]

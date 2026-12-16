@@ -199,7 +199,7 @@ const STATUS_LINK_TIMEOUT_US: u64 = 4_000_000;
 /// that could not be read (its shared-memory read failed, or GSP has not published all of its elements yet); later
 /// passes wait for an interrupt or an RPC wait to read the queue again.
 const GMC_RX_STALL_RETRIES: u8 = 8;
-/// [`Ga10xGsp::gmc_head_settled`]: reads of a stalled status-queue head that fail are retried this many times,
+/// [`Ga10xGsp::gmc_head_settled_until`]: reads of a stalled status-queue head that fail are retried this many times,
 /// 100 us apart, before the transport is stopped. A read that keeps failing then costs well under a millisecond
 /// under the RM lock instead of the poll deadline (stock does not retry it at all).
 const GMC_HEAD_READ_RETRIES: u32 = 3;
@@ -292,6 +292,9 @@ fn poll_busy_until_with(
             return false;
         }
         if cond() {
+            if !allow_at_deadline && now_fn() >= deadline_ns {
+                return false;
+            }
             return true;
         }
         if now_fn() >= deadline_ns {
@@ -347,6 +350,17 @@ fn keep_rpc_spinning(now: u64, start: u64) -> bool {
         return false;
     }
     rpc_spin_should_continue(elapsed, unsafe { nv_rs_rmapi_lock_is_contended() })
+}
+
+#[inline]
+fn rpc_poll_pause(now: u64, start: u64) {
+    if keep_rpc_spinning(now, start) {
+        for _ in 0..8 {
+            core::hint::spin_loop();
+        }
+    } else {
+        sleep_us(20);
+    }
 }
 
 /// Sleeping poll for up to `us` microseconds (process context): brief spin for up to 200 us
@@ -2160,10 +2174,26 @@ impl Ga10xGsp {
 
     #[inline(never)]
     fn push(&mut self, function: u32, payload: &[u8], rpc_seq: u32) -> Result<(), i32> {
+        self.push_until(function, payload, rpc_seq, None)
+    }
+
+    #[inline(never)]
+    fn push_until(
+        &mut self,
+        function: u32,
+        payload: &[u8],
+        rpc_seq: u32,
+        deadline_ns: Option<u64>,
+    ) -> Result<(), i32> {
         // This path boots 580 firmware, which only accepts the legacy element header.
         let abi = RPC_ABI;
         if payload.len() > fw::max_rpc_payload(abi) {
             return Err(E2BIG);
+        }
+        if let Some(deadline) = deadline_ns
+            && now_ns() >= deadline
+        {
+            return Err(ETIMEDOUT);
         }
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
         let len = fw::frame_element_abi(elem, function, payload, rpc_seq, self.cmdq_seq, abi)
@@ -2176,14 +2206,25 @@ impl Ga10xGsp {
         }
         let (mut off, mut left) = (0usize, len);
         while left > 0 {
-            let end = now_ns() + 1_000_000_000;
+            let default_end = now_ns().saturating_add(1_000_000_000);
+            let end = deadline_ns.map_or(default_end, |d| d.min(default_end));
             let free = loop {
+                if let Some(deadline) = deadline_ns
+                    && now_ns() >= deadline
+                {
+                    return Err(ETIMEDOUT);
+                }
                 let rptr = self.shm_rd32(q.cmdq_read_ptr()) % cnt;
                 let mut free = rptr + cnt - wptr - 1;
                 if free >= cnt {
                     free -= cnt;
                 }
                 if free >= 1 {
+                    if let Some(deadline) = deadline_ns
+                        && now_ns() >= deadline
+                    {
+                        return Err(ETIMEDOUT);
+                    }
                     break free;
                 }
                 if now_ns() > end {
@@ -2345,39 +2386,75 @@ impl Ga10xGsp {
         rx: &mut [u8],
         timeout_ms: u64,
     ) -> Result<(u32, usize), i32> {
-        let end = now_ns() + timeout_ms * 1_000_000;
+        let end = now_ns().saturating_add(timeout_ms.saturating_mul(1_000_000));
+        self.wait_until(function, seq, rx, end, false)
+    }
+
+    #[inline(never)]
+    fn wait_until(
+        &mut self,
+        function: u32,
+        seq: u32,
+        rx: &mut [u8],
+        end: u64,
+        quiet_timeout: bool,
+    ) -> Result<(u32, usize), i32> {
+        let start = now_ns();
         loop {
-            let left = end.saturating_sub(now_ns()) / 1000;
-            if left == 0 {
-                // which side stalled: GSP-RM not consuming commands, or replies not arriving
-                let q = self.queues;
-                let cmd_r = u64::from(self.shm_rd32(q.cmdq_read_ptr()));
-                let cmd_w = u64::from(self.shm_rd32(q.cmdq_write_ptr()));
-                let msg_r = u64::from(self.shm_rd32(q.msgq_read_ptr()));
-                let msg_w = u64::from(self.shm_rd32(q.msgq_write_ptr()));
-                self.error(
-                    b"rpc timeout (fn, seq, cmdq r|w, msgq r|w)\0",
-                    u64::from(function),
-                    u64::from(seq),
-                    (cmd_r << 32) | cmd_w,
-                    (msg_r << 32) | msg_w,
-                );
-                self.dump(b"rpc timeout regs\0");
+            let now = now_ns();
+            let left = end.saturating_sub(now) / 1000;
+            if (quiet_timeout && now >= end) || (!quiet_timeout && left == 0) {
+                if !quiet_timeout {
+                    // which side stalled: GSP-RM not consuming commands, or replies not arriving
+                    let q = self.queues;
+                    let cmd_r = u64::from(self.shm_rd32(q.cmdq_read_ptr()));
+                    let cmd_w = u64::from(self.shm_rd32(q.cmdq_write_ptr()));
+                    let msg_r = u64::from(self.shm_rd32(q.msgq_read_ptr()));
+                    let msg_w = u64::from(self.shm_rd32(q.msgq_write_ptr()));
+                    self.error(
+                        b"rpc timeout (fn, seq, cmdq r|w, msgq r|w)\0",
+                        u64::from(function),
+                        u64::from(seq),
+                        (cmd_r << 32) | cmd_w,
+                        (msg_r << 32) | msg_w,
+                    );
+                    self.dump(b"rpc timeout regs\0");
+                }
                 self.mark_stale(function, seq);
                 return Err(ETIMEDOUT);
             }
+            // For short-budget waits (`quiet_timeout`), poll non-blockingly (`timeout_us = 0`)
+            // so `recv` never enters its 1 s partial-message `poll_sleep` or drops a valid
+            // in-flight multi-page message on budget expiry.
+            let poll_us = if quiet_timeout { 0 } else { left };
             // whatever ends the wait early, the request stays known: its reply, if it still comes, is dropped
-            match self.posted_room_for_read(function, seq, left) {
+            match self.posted_room_for_read(function, seq, poll_us) {
                 Ok(true) => {}
-                Ok(false) => continue,
+                Ok(false) => {
+                    if quiet_timeout {
+                        let now = now_ns();
+                        if now < end {
+                            rpc_poll_pause(now, start);
+                        }
+                    }
+                    continue;
+                }
                 Err(e) => {
                     self.mark_stale(function, seq);
                     return Err(e);
                 }
             }
-            let m = match self.recv(left) {
+            let m = match self.recv(poll_us) {
                 Ok(Some(m)) => m,
-                Ok(None) => continue,
+                Ok(None) => {
+                    if quiet_timeout {
+                        let now = now_ns();
+                        if now < end {
+                            rpc_poll_pause(now, start);
+                        }
+                    }
+                    continue;
+                }
                 Err(e) => {
                     self.mark_stale(function, seq);
                     return Err(e);
@@ -3011,21 +3088,42 @@ impl Ga10xGsp {
         buf: &mut [u8],
         tx_len: usize,
     ) -> Result<(u32, usize), (i32, bool)> {
+        self.rpc_inplace_staged_until(function, buf, tx_len, None)
+    }
+
+    /// Deadline-bounded variant of [`Self::rpc_inplace_staged`]: bounds both submission and reply
+    /// waits to `min(now + RPC_TIMEOUT_MS, deadline_ns)` when `deadline_ns` is `Some`, marking any
+    /// published-but-timed-out `(function, seq)` stale so late replies are dropped cleanly.
+    #[inline(never)]
+    pub fn rpc_inplace_staged_until(
+        &mut self,
+        function: u32,
+        buf: &mut [u8],
+        tx_len: usize,
+        deadline_ns: Option<u64>,
+    ) -> Result<(u32, usize), (i32, bool)> {
         if !self.running {
             return Err((ENODEV, false));
         }
+        if let Some(deadline) = deadline_ns
+            && now_ns() >= deadline
+        {
+            return Err((ETIMEDOUT, false));
+        }
         let tx_len = tx_len.min(buf.len());
         if self.gmc {
-            return self.rpc_gmc(function, buf, tx_len);
+            return self.rpc_gmc_until(function, buf, tx_len, deadline_ns);
         }
         if tx_len > fw::max_rpc_payload(RPC_ABI) {
             return self.rpc_large(function, buf, tx_len);
         }
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
-        self.push(function, &buf[..tx_len], seq)
+        self.push_until(function, &buf[..tx_len], seq, deadline_ns)
             .map_err(|e| (e, false))?;
-        self.wait(function, seq, buf, RPC_TIMEOUT_MS)
+        let default_end = now_ns().saturating_add(RPC_TIMEOUT_MS.saturating_mul(1_000_000));
+        let end = deadline_ns.map_or(default_end, |d| d.min(default_end));
+        self.wait_until(function, seq, buf, end, deadline_ns.is_some())
             .map_err(|e| (e, true))
     }
 
@@ -3129,13 +3227,27 @@ impl Ga10xGsp {
         max: usize,
         end: u64,
     ) -> Result<(u32, usize), i32> {
+        self.wait_gmc_record_inner(function, seq, rx, max, end, false)
+    }
+
+    #[inline(never)]
+    fn wait_gmc_record_inner(
+        &mut self,
+        function: u32,
+        seq: u32,
+        rx: &mut [u8],
+        max: usize,
+        end: u64,
+        quiet_timeout: bool,
+    ) -> Result<(u32, usize), i32> {
         use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
         // Spin-poll briefly (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 200 us
         // normally, or 50 us when `nv_rs_rmapi_lock` is contended, then fall back to `sleep_us(20)`
         // so waiters sleep instead of burning cores in `osq_lock` / `mutex_spin_on_owner`.
         let start = now_ns();
         loop {
-            match self.drain_gmc(function, seq, end, &mut DrainOut::default()) {
+            match self.drain_gmc_inner(function, seq, end, quiet_timeout, &mut DrainOut::default())
+            {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(e) => {
@@ -3144,25 +3256,21 @@ impl Ga10xGsp {
                 }
             }
             let now = now_ns();
-            if now > end {
-                self.error(
-                    b"gmc: rpc timeout (function, sequence)\0",
-                    u64::from(function),
-                    u64::from(seq),
-                    0,
-                    0,
-                );
-                self.dump_gmc();
+            if now > end || (quiet_timeout && now >= end) {
+                if !quiet_timeout {
+                    self.error(
+                        b"gmc: rpc timeout (function, sequence)\0",
+                        u64::from(function),
+                        u64::from(seq),
+                        0,
+                        0,
+                    );
+                    self.dump_gmc();
+                }
                 self.mark_stale(function, seq);
                 return Err(ETIMEDOUT);
             }
-            if keep_rpc_spinning(now, start) {
-                for _ in 0..8 {
-                    core::hint::spin_loop();
-                }
-            } else {
-                sleep_us(20);
-            }
+            rpc_poll_pause(now, start);
         }
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         // the reply is read from its own record only: a length past the record or max_rpc_size is malformed
@@ -3223,11 +3331,12 @@ impl Ga10xGsp {
     /// replaces `buf` (up to its length): `(rpc_result, reply payload bytes)`. Errors carry whether the
     /// request was published, as [`Self::rpc_inplace_staged`]'s do.
     #[inline(never)]
-    fn rpc_gmc(
+    fn rpc_gmc_until(
         &mut self,
         function: u32,
         buf: &mut [u8],
         tx_len: usize,
+        deadline_ns: Option<u64>,
     ) -> Result<(u32, usize), (i32, bool)> {
         use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
         let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
@@ -3240,15 +3349,17 @@ impl Ga10xGsp {
             return Err((E2BIG, false));
         }
         // before the request is staged: the drain below uses the same element scratch
-        self.gmc_head_settled().map_err(|e| (e, false))?;
+        self.gmc_head_settled_until(deadline_ns)
+            .map_err(|e| (e, false))?;
         if tx_len > max_payload {
             return self.rpc_gmc_large(function, buf, tx_len, max, max_payload);
         }
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
-        self.push_gmc_record(function, &buf[..tx_len], seq, max, None)?;
-        let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
-        self.wait_gmc_record(function, seq, buf, max, end)
+        self.push_gmc_record(function, &buf[..tx_len], seq, max, deadline_ns)?;
+        let default_end = now_ns().saturating_add(RPC_TIMEOUT_MS.saturating_mul(1_000_000));
+        let end = deadline_ns.map_or(default_end, |d| d.min(default_end));
+        self.wait_gmc_record_inner(function, seq, buf, max, end, deadline_ns.is_some())
             .map_err(|e| (e, true))
     }
 
@@ -5304,11 +5415,12 @@ impl Ga10xGsp {
     /// callers do not publish behind it and wait out their RPC deadline one after another under the RM lock.
     #[cold]
     #[inline(never)]
-    fn gmc_head_settled(&mut self) -> Result<(), i32> {
+    fn gmc_head_settled_until(&mut self, deadline_ns: Option<u64>) -> Result<(), i32> {
         if self.gmc_rx_stalls < GMC_RX_STALL_RETRIES {
             return Ok(());
         }
-        let end = now_ns() + RPC_POLL_TIMEOUT_US * 1000;
+        let default_end = now_ns().saturating_add(RPC_POLL_TIMEOUT_US * 1000);
+        let end = deadline_ns.map_or(default_end, |d| d.min(default_end));
         let mut read_failures = 0u32;
         loop {
             let mut out = DrainOut::default();
@@ -5318,6 +5430,13 @@ impl Ga10xGsp {
             }
             if r.is_err() && out.rx_failed {
                 read_failures += 1;
+            }
+            if let Some(deadline) = deadline_ns
+                && now_ns() >= deadline
+                && !(r.is_err() && !out.rx_failed)
+                && read_failures <= GMC_HEAD_READ_RETRIES
+            {
+                return Err(ETIMEDOUT);
             }
             // a failed read of the head gets a few short retries (a transient read recovers, a persistent one does
             // not hold the RM lock); a failed dispatch of a record is final; a head still being published is waited
@@ -6764,6 +6883,53 @@ mod poll_deadline_tests {
             writes2.get(),
             0,
             "late pre-trigger clear at deadline must not issue a new invalidate command"
+        );
+
+        // PRRT_kwDOV-kH5s7ExaoD: a pre-trigger MMIO read that starts before the deadline but
+        // finishes idle AT/AFTER the deadline must NOT authorize issuing invalidate writes;
+        // whereas a post-trigger read that finishes idle at/after the deadline MUST still succeed.
+        now_ns.set(3_000_000);
+        let deadline3 = now_ns.get() + 500_000;
+        let writes3 = core::cell::Cell::new(0u32);
+        let res3 = fw::VfTlbInvalidate::VideoPdb(0x10_0000).issue(
+            || {
+                let ok = poll_busy_until_with(
+                    deadline3,
+                    false,
+                    || now_ns.get(),
+                    || {},
+                    || {
+                        // Read started before deadline3, returns idle just after deadline3.
+                        now_ns.set(deadline3 + 1_000);
+                        true
+                    },
+                );
+                if ok { Ok(()) } else { Err(ETIMEDOUT) }
+            },
+            |_reg, _val| writes3.set(writes3.get() + 1),
+        );
+        assert_eq!(res3, Err(ETIMEDOUT));
+        assert_eq!(
+            writes3.get(),
+            0,
+            "pre-trigger read completing after deadline must not issue register writes"
+        );
+
+        now_ns.set(4_000_000);
+        let deadline4 = now_ns.get() + 500_000;
+        let ok_post = poll_busy_until_with(
+            deadline4,
+            true,
+            || now_ns.get(),
+            || {},
+            || {
+                now_ns.set(deadline4 + 1_000);
+                true
+            },
+        );
+        assert!(
+            ok_post,
+            "post-trigger final observation for an already-issued command must still succeed"
         );
     }
 }

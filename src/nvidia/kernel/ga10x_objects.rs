@@ -859,23 +859,32 @@ fn pt_wr64(g: &Ga10xGpu, pa: u64, val: u64) {
     g.mem.wr64(pa, val);
 }
 
-fn flush_and_invalidate_tlb_until(g: &mut Ga10xGpu, root: u64, deadline_ns: u64) -> bool {
+fn flush_and_invalidate_tlb_until(
+    g: &mut Ga10xGpu,
+    root: u64,
+    deadline_ns: Option<u64>,
+) -> bool {
     #[cfg(test)]
     if g.mem.regs.0.is_null() {
         TEST_TLB_INVAL_CALLS.with(|c| c.set(c.get().saturating_add(1)));
-        TEST_LAST_TLB_DEADLINE.with(|c| c.set(deadline_ns));
+        TEST_LAST_TLB_DEADLINE.with(|c| c.set(deadline_ns.unwrap_or(u64::MAX)));
         if let Some(ok) = TEST_TLB_INVAL_OK.with(|c| c.get()) {
             return ok;
         }
     }
-    g.fb_flush_until(Some(deadline_ns)).is_ok()
-        && g.mem.tlb_invalidate_until(root, deadline_ns).is_ok()
+    match deadline_ns {
+        Some(deadline) => {
+            g.fb_flush_until(Some(deadline)).is_ok()
+                && g.mem.tlb_invalidate_until(root, deadline).is_ok()
+        }
+        None => g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok(),
+    }
 }
 
 fn flush_and_invalidate_tlb_bounded(g: &mut Ga10xGpu, root: u64, tlb_timeout_us: u64) -> bool {
     let deadline_ns =
         crate::ga10x_gsp::now_ns().saturating_add(tlb_timeout_us.saturating_mul(1_000));
-    flush_and_invalidate_tlb_until(g, root, deadline_ns)
+    flush_and_invalidate_tlb_until(g, root, Some(deadline_ns))
 }
 
 fn unmap_ctx_range(g: &mut Ga10xGpu, root: u64, va: u64, len: u64) {
@@ -936,7 +945,7 @@ fn retry_unretired_vas_until<T: FnMut() -> u64>(
     root: u64,
     space_id: u64,
     client_filter: u32,
-    deadline_ns: u64,
+    deadline_ns: Option<u64>,
     mut budget: Option<&mut WalkBudget>,
     now_fn: &mut T,
 ) -> Option<bool> {
@@ -1088,8 +1097,7 @@ fn retry_unretired_vas_until<T: FnMut() -> u64>(
 
 #[inline(never)]
 pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) -> Option<bool> {
-    let deadline_ns = crate::ga10x_gsp::now_ns().saturating_add(200_000_000);
-    retry_unretired_vas_until(g, root, space_id, 0, deadline_ns, None, &mut || 0)
+    retry_unretired_vas_until(g, root, space_id, 0, None, None, &mut || 0)
 }
 
 #[inline(never)]
@@ -1324,6 +1332,7 @@ pub(crate) const BOUNDED_FREE_TREE_NODES: u32 = 16;
 pub(crate) struct ClientRetireBudget {
     remaining_ns: u64,
     tlb_timeout_zero: bool,
+    per_op_wait: bool,
     walk_nodes_left: Option<u32>,
     started_any: bool,
 }
@@ -1333,7 +1342,21 @@ impl ClientRetireBudget {
         Self {
             remaining_ns: tlb_timeout_us.saturating_mul(1_000),
             tlb_timeout_zero: tlb_timeout_us == 0,
+            per_op_wait: false,
             walk_nodes_left: node_quota,
+            started_any: false,
+        }
+    }
+
+    /// Synchronous explicit root FREE budget: gives each FB flush and each pre/post-trigger TLB
+    /// wait its full per-operation limit (preserving 200 ms per wait on explicit FREE) while still
+    /// retaining backing on any genuine timeout.
+    pub(crate) fn new_synchronous() -> Self {
+        Self {
+            remaining_ns: u64::MAX,
+            tlb_timeout_zero: false,
+            per_op_wait: true,
+            walk_nodes_left: None,
             started_any: false,
         }
     }
@@ -1345,6 +1368,9 @@ impl ClientRetireBudget {
         call_deadline: u64,
         now_fn: &mut T,
     ) -> bool {
+        if self.per_op_wait {
+            return true;
+        }
         if walk_budget.is_some_and(|b| b.nodes_left == 0) {
             return false;
         }
@@ -1359,6 +1385,9 @@ impl ClientRetireBudget {
     /// or local retirement time budget exhausted after work has started).
     #[inline]
     pub(crate) fn is_exhausted(&self) -> bool {
+        if self.per_op_wait {
+            return false;
+        }
         if self.walk_nodes_left == Some(0) {
             return true;
         }
@@ -1373,6 +1402,10 @@ impl ClientRetireBudget {
     /// against `remaining_ns` and skipping the wait once the time budget is exhausted.
     #[inline]
     pub(crate) fn fb_flush_bounded(&mut self, g: &mut Ga10xGpu) -> bool {
+        if self.per_op_wait {
+            self.started_any = true;
+            return g.fb_flush().is_ok();
+        }
         self.fb_flush_bounded_using(
             crate::ga10x_gsp::now_ns,
             |deadline_ns| g.fb_flush_until(Some(deadline_ns)).is_ok(),
@@ -1594,7 +1627,7 @@ fn retire_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
 fn vas_release_until<T: FnMut() -> u64>(
     g: &mut Ga10xGpu,
     i: usize,
-    deadline_ns: u64,
+    deadline_ns: Option<u64>,
     budget: Option<&mut WalkBudget>,
     now_fn: &mut T,
 ) -> bool {
@@ -1642,8 +1675,7 @@ fn vas_release_until<T: FnMut() -> u64>(
 
 #[inline(never)]
 fn vas_release(g: &mut Ga10xGpu, i: usize) {
-    let deadline_ns = crate::ga10x_gsp::now_ns().saturating_add(200_000_000);
-    let _ = vas_release_until(g, i, deadline_ns, None, &mut || 0);
+    let _ = vas_release_until(g, i, None, None, &mut || 0);
 }
 
 /// Releases all kernel-managed VA space entries (live or retained) tracked under
@@ -1663,7 +1695,7 @@ pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
 
 // ---- channel groups, context shares, channels ----
 #[inline(never)]
-fn chan_release_until(g: &mut Ga10xGpu, i: usize, deadline_ns: u64) -> bool {
+fn chan_release_until(g: &mut Ga10xGpu, i: usize, deadline_ns: Option<u64>) -> bool {
     let c = g.objs.chan[i];
     g.objs.chid_set(c.chid as usize, false);
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
@@ -1722,8 +1754,7 @@ fn chan_release_until(g: &mut Ga10xGpu, i: usize, deadline_ns: u64) -> bool {
 
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
-    let deadline_ns = crate::ga10x_gsp::now_ns().saturating_add(200_000_000);
-    let _ = chan_release_until(g, i, deadline_ns);
+    let _ = chan_release_until(g, i, None);
 }
 
 #[inline(never)]
@@ -1732,7 +1763,7 @@ fn unmap_ctx_bufs(
     root: u64,
     vas: &[u64; 3],
     lens: &[u64; 3],
-    deadline_ns: u64,
+    deadline_ns: Option<u64>,
 ) -> bool {
     if root == 0 {
         return true;
@@ -1765,7 +1796,7 @@ fn release_or_quarantine_ctx_bufs(
     pas: &[u64; 3],
     sizes: &[u64; 3],
     free_pas: bool,
-    deadline_ns: u64,
+    deadline_ns: Option<u64>,
 ) -> bool {
     let retired = unmap_ctx_bufs(g, root, vas, lens, deadline_ns);
     if free_pas {
@@ -1783,7 +1814,7 @@ fn release_or_quarantine_ctx_bufs(
     retired
 }
 
-fn tsg_release_until(g: &mut Ga10xGpu, i: usize, deadline_ns: u64) -> bool {
+fn tsg_release_until(g: &mut Ga10xGpu, i: usize, deadline_ns: Option<u64>) -> bool {
     let client = g.objs.tsg[i].client;
     let mthd_size = u64::from(g.objs.tsg[i].mthd_size);
     let m0 = g.objs.tsg[i].mthd[0];
@@ -1827,8 +1858,7 @@ fn tsg_release_until(g: &mut Ga10xGpu, i: usize, deadline_ns: u64) -> bool {
 }
 
 fn tsg_release(g: &mut Ga10xGpu, i: usize) {
-    let deadline_ns = crate::ga10x_gsp::now_ns().saturating_add(200_000_000);
-    let _ = tsg_release_until(g, i, deadline_ns);
+    let _ = tsg_release_until(g, i, None);
 }
 #[inline(never)]
 fn share_release(g: &mut Ga10xGpu, i: usize) {
@@ -2810,7 +2840,7 @@ pub(crate) fn gr_object_alloc(
                             &pa,
                             &ctx,
                             true,
-                            crate::ga10x_gsp::now_ns().saturating_add(200_000_000),
+                            None,
                         );
                         return Err(err);
                     }
@@ -2882,7 +2912,7 @@ pub(crate) fn gr_object_alloc(
                 &pa,
                 &ctx,
                 true,
-                crate::ga10x_gsp::now_ns().saturating_add(200_000_000),
+                None,
             );
             return st;
         }
@@ -3481,6 +3511,7 @@ where
 {
     let call_start = now_fn();
     let call_deadline = call_start.saturating_add(budget.remaining_ns);
+    let op_deadline = (!budget.per_op_wait).then_some(call_deadline);
     let mut walk_budget = budget
         .walk_nodes_left
         .map(|q| WalkBudget::new(call_deadline, q));
@@ -3491,7 +3522,7 @@ where
                     break 'retire false;
                 }
                 budget.started_any = true;
-                if !chan_release_until(g, i, call_deadline) {
+                if !chan_release_until(g, i, op_deadline) {
                     break 'retire false;
                 }
             }
@@ -3507,7 +3538,7 @@ where
                     break 'retire false;
                 }
                 budget.started_any = true;
-                if !tsg_release_until(g, i, call_deadline) {
+                if !tsg_release_until(g, i, op_deadline) {
                     break 'retire false;
                 }
             }
@@ -3521,7 +3552,7 @@ where
                 if !vas_release_until(
                     g,
                     i,
-                    call_deadline,
+                    op_deadline,
                     walk_budget.as_mut(),
                     &mut now_fn,
                 ) {
@@ -3542,7 +3573,7 @@ where
                 0,
                 0,
                 client,
-                call_deadline,
+                op_deadline,
                 walk_budget.as_mut(),
                 &mut now_fn,
             ) {
@@ -3554,8 +3585,10 @@ where
     if let Some(wb) = walk_budget {
         budget.walk_nodes_left = Some(wb.nodes_left);
     }
-    let elapsed = now_fn().saturating_sub(call_start);
-    budget.remaining_ns = budget.remaining_ns.saturating_sub(elapsed);
+    if !budget.per_op_wait {
+        let elapsed = now_fn().saturating_sub(call_start);
+        budget.remaining_ns = budget.remaining_ns.saturating_sub(elapsed);
+    }
     budget.started_any = true;
     done
 }
@@ -4520,5 +4553,77 @@ mod tests {
         assert!(!ok3);
         assert_eq!(flush_calls, 2);
         assert!(budget.is_exhausted());
+    }
+
+    #[test]
+    fn synchronous_client_retire_budget_keeps_per_op_tlb_waits_and_quarantines_on_timeout() {
+        let gpu_id = 0x0007_0009u32;
+        let client_a = 0xc1e0_0091u32;
+        let client_b = 0xc1e0_0092u32;
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                let mut bitmap = [0b11u64; 1];
+                let base = 0x10_0000u64;
+                g.mem.test_set_pool(base, 8, bitmap.as_mut_ptr());
+                g.mem.int_used = 2 * 0x1000;
+                g.mem.v3 = false;
+                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
+
+                for (idx, cl) in [client_a, client_b].into_iter().enumerate() {
+                    g.objs.vas[idx] = Vas {
+                        client: cl,
+                        parent: cl,
+                        handle: 0x0009_0001 + idx as u32,
+                        gsp_handle: 0x0009_0001 + idx as u32,
+                        retained: false,
+                        root: base + (idx as u64) * 0x1000,
+                        space_id: 400 + idx as u64,
+                    };
+                }
+                assert!(g.objs.unretired_vas.reserve(4));
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                TEST_LAST_TLB_DEADLINE.with(|c| c.set(0));
+
+                // Synchronous root FREE preserves per-operation 200 ms TLB waits (`None` ->
+                // `u64::MAX` sentinel in the test hook) instead of sharing one shared deadline.
+                let mut sync_budget = ClientRetireBudget::new_synchronous();
+                assert!(client_free_with_budget_using(
+                    g,
+                    client_a,
+                    &mut sync_budget,
+                    || 1_000_000_000
+                ));
+                assert_eq!(
+                    TEST_LAST_TLB_DEADLINE.with(|c| c.get()),
+                    u64::MAX,
+                    "synchronous root FREE must invoke per-operation TLB invalidation"
+                );
+                assert!(!sync_budget.is_exhausted());
+
+                // A genuine TLB invalidation failure on synchronous FREE still quarantines backing.
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+                assert!(!client_free_with_budget_using(
+                    g,
+                    client_b,
+                    &mut sync_budget,
+                    || 2_000_000_000
+                ));
+                assert_eq!(TEST_LAST_TLB_DEADLINE.with(|c| c.get()), u64::MAX);
+                assert_ne!(
+                    bitmap[0] & 0b10,
+                    0,
+                    "failed TLB invalidation on synchronous FREE must keep backing quarantined"
+                );
+                assert!(is_vas_space_unretired(g, base + 0x1000, 401));
+
+                TEST_PT_MEM.with(|m| m.borrow_mut().clear());
+                TEST_TLB_INVAL_OK.with(|c| c.set(None));
+                TEST_LAST_TLB_DEADLINE.with(|c| c.set(0));
+                g.objs.unretired_vas.clear_and_free();
+                g.mem.test_set_pool(0, 0, core::ptr::null_mut());
+            });
+        });
     }
 }
