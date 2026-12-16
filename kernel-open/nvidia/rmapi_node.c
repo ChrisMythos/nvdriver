@@ -246,6 +246,7 @@ extern int nv_rs_gpu_nice_sync_pid(void *node, u32 pid, u64 start_time, u32 uid,
 extern void nv_rs_gpu_nice_drain(void *node, bool tick_backoff);
 extern int nv_rs_gpu_nice_desktop_comm(void *node, bool add, const u8 *name, size_t name_len);
 extern size_t nv_rs_gpu_nice_copy_custom_comms(void *node, u8 *out, size_t cap);
+extern int nv_rs_gpu_nice_drm_master(void *node, u32 gpu_id, u32 pid, u64 start_time);
 
 /* One lock for the whole node: it stands in for the original's RM API lock. User copies
  * are made outside it. */
@@ -677,6 +678,27 @@ static void nv_rs_gpu_nice_work_fn(struct work_struct *work)
     mutex_unlock(&nv_rs_rmapi_lock);
     nv_rs_gpu_nice_schedule_if_active(has_tracked);
 }
+
+/* Kernel-verified DRM Master hook invoked from nvidia_rs_drm -> nvidia_rs_modeset
+ * on active master detection (`atomic_commit` slow path on master change) and
+ * `master_drop` (`pid == 0`). `start_time` matches `leader->start_boottime`. */
+void nv_rs_gpu_nice_set_drm_master(u32 gpu_id, u32 pid, u64 start_time);
+void nv_rs_gpu_nice_set_drm_master(u32 gpu_id, u32 pid, u64 start_time)
+{
+    bool has_tracked = false;
+
+    if (!nv_rs_rmapi_state || atomic_read(&nv_rs_gpu_nice_stopping))
+        return;
+    mutex_lock(&nv_rs_rmapi_lock);
+    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_gpu_nice_stopping)) {
+        nv_rs_gpu_nice_apply_params_locked(false);
+        (void)nv_rs_gpu_nice_drm_master(nv_rs_rmapi_state, gpu_id, pid, start_time);
+        has_tracked = nv_rs_gpu_nice_has_tracked(nv_rs_rmapi_state);
+    }
+    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_gpu_nice_schedule_if_active(has_tracked);
+}
+EXPORT_SYMBOL_GPL(nv_rs_gpu_nice_set_drm_master);
 #define NV_RS_RMAPI_MAX_GPUS 32
 #define NV_RS_ESC_RM_GET_EVENT_DATA 0x52
 #define NV_RS_ESC_REGISTER_FD 0xc9

@@ -1569,7 +1569,7 @@ fn forget_gpu_with(
         }
     }
     match gpu_nice {
-        Some(tbl) => tbl.remove_gpu(gpu),
+        Some(tbl) => tbl.clear_gpu_scheduling(gpu),
         None => unsafe { crate::rmapi_node::on_gsp_gpu_post_forget(gpu, dma_quarantined) },
     }
 }
