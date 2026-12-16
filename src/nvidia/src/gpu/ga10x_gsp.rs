@@ -1802,6 +1802,9 @@ impl Radix3 {
 
 pub const LIBOS_ARG_BYTES: usize = 0x20;
 pub const LIBOS_LOG_BYTES: u64 = 0x1_0000;
+/// R620 `GSP_OOM_REPORT_BUFFER_SIZE` (`gsp_oom_report.h`); an independent
+/// contiguous SYSMEM LibOS argument, not WPR partition metadata.
+pub const GSP_OOM_REPORT_BYTES: u64 = 16 * 1024;
 
 /// LibOS region names as `id8` (big-endian ASCII packed into a u64, as `LIBOS_MEMORY_REGION_ID8`).
 pub const fn libos_id8(name: &[u8]) -> u64 {
@@ -3286,6 +3289,13 @@ pub mod static_info {
     /// 0x66c ... `bIsTesla` 0x673, `bIsMobile` 0x674). [A] `_nv041368rm` (kgspInitRm)
     /// reads `+0x674` into GPU+0x94c (`PDB_PROP_GPU_IS_MOBILE`), `+0x675..0x677` into the RTD3 properties, in header order.
     pub const IS_MOBILE: usize = 0x674;
+    /// `bIsGc6Rtd3Allowed`, `bIsGcOffRtd3Allowed` and `bIsGcoffLegacyAllowed`. [D] 580.196.07 `_nv041376rm`
+    /// (`_kgspInitGpuProperties` inlined, 0x716d5e..0x716da6) stores `+0x675` in GPU+0x94e
+    /// (`PDB_PROP_GPU_RTD3_GC6_SUPPORTED`), `+0x677` in GPU+0x959 (`_RTD3_GCOFF_SUPPORTED`) and `+0x678` in GPU+0x958
+    /// (`_LEGACY_GCOFF_SUPPORTED`); `rm_get_power_info` tests +0x94e and the halfword at +0x958.
+    pub const GC6_RTD3: usize = 0x675;
+    pub const GCOFF_RTD3: usize = 0x677;
+    pub const GCOFF_LEGACY: usize = 0x678;
     pub const SPLIT_VAS: usize = 0x69d;
     pub const INTERNAL_CLIENT: usize = 0x6c0;
     pub const INTERNAL_DEVICE: usize = 0x6c4;
@@ -3315,6 +3325,29 @@ pub struct StaticInfo {
     pub is_tesla: bool,
     /// `BRANDING_IS_MOBILE` of the static config (`bIsMobile`, `PDB_PROP_GPU_IS_MOBILE`).
     pub is_mobile: bool,
+    /// The GC6 / GC-OFF properties of the static config (`_kgspInitGpuProperties`).
+    pub gcx: GcxSupport,
+}
+
+/// `PDB_PROP_GPU_RTD3_GC6_SUPPORTED`, `_RTD3_GCOFF_SUPPORTED` and `_LEGACY_GCOFF_SUPPORTED`, as GSP-RM reports them
+/// in its static config. All false when not known (no GSP-RM static config).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GcxSupport {
+    pub gc6_rtd3: bool,
+    pub gcoff_rtd3: bool,
+    pub gcoff_legacy: bool,
+}
+
+impl GcxSupport {
+    /// `RmGetGpuGcxSupport(pGpu, NV_TRUE)`: the "Video Memory Self Refresh" line of `/proc/.../power`.
+    pub const fn gc6(self) -> bool {
+        self.gc6_rtd3
+    }
+
+    /// `RmGetGpuGcxSupport(pGpu, NV_FALSE)`: the "Video Memory Off" line, GC-OFF by RTD3 or the legacy path.
+    pub const fn gcoff(self) -> bool {
+        self.gcoff_rtd3 || self.gcoff_legacy
+    }
 }
 
 fn hex_digit(c: u8) -> Option<u8> {
@@ -3379,6 +3412,11 @@ pub fn parse_static_info(b: &[u8]) -> Result<StaticInfo> {
         bar2_pde: rd64(b, BAR2_PDE)?,
         split_vas: rd8(b, SPLIT_VAS)? != 0,
         is_mobile: rd8(b, IS_MOBILE)? != 0,
+        gcx: GcxSupport {
+            gc6_rtd3: rd8(b, GC6_RTD3)? != 0,
+            gcoff_rtd3: rd8(b, GCOFF_RTD3)? != 0,
+            gcoff_legacy: rd8(b, GCOFF_LEGACY)? != 0,
+        },
         client: rd32(b, INTERNAL_CLIENT)?,
         device: rd32(b, INTERNAL_DEVICE)?,
         subdevice: rd32(b, INTERNAL_SUBDEVICE)?,
