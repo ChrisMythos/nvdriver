@@ -575,7 +575,7 @@ int run_tests(void) {
         self.assertIn("verify_stage2_matches_running_srcversion 0", reload_stage1)
         self.assertIn("verify_stage2_matches_running_srcversion 1", reload_stage1)
         self.assertIn("stage_and_verify_stage2_rollback", reload_stage1)
-        self.assertIn("mutex_trylock(&nv_rs_kms_lock)", extract_function(ms, "static int kms_poll_head_latched("))
+        self.assertIn("mutex_trylock(&dev->commit_lock)", extract_function(ms, "static int kms_poll_head_latched("))
         self.assertIn('"nv_rs_kms_get_ops_v2"', reload_stage1)
         self.assertIn('"nv_rs_kms_get_ops"', reload_stage1)
         self.assertIn("awk -v sym=", reload_stage1)
@@ -2916,6 +2916,7 @@ struct nv_rs_kms_head_state {{
 }};
 struct nv_rs_kms_device {{
     u32 gpu_id; u32 h_client;
+    int commit_lock;
     bool rm_disp_ready; bool hw_channels_ready; bool core_ch_ready;
     bool notify_ready; bool hw_quiescing;
     bool hw_teardown_unconfirmed;
@@ -3584,7 +3585,7 @@ struct nv_rs_kms_device {{
     struct list_head mem_list, deferred_free_list;
     int retained_mem_lock;
     struct list_head retained_mem_list;
-    int fb_slot_ida, scanout_bind_lock;
+    int fb_slot_ida, scanout_bind_lock, commit_lock;
 }};
 static inline void kms_release_retained_mem_list(struct list_head *list) {{ (void)list; }}
 static inline void ida_init(int *ida) {{ (void)ida; }}
@@ -3900,6 +3901,16 @@ static int kms_hw_disable_head(struct nv_rs_kms_device *d, u32 h, u32 hb, void *
 static void kms_record_cur_latch_locked(const struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d;(void)hs;(void)c; }}
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_dp_dsc_plan *p) {{ (void)d;(void)hb;(void)p; }}
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ return d->dsc_teardown_sink_mask; }}
+static bool kms_dp_is_disconnected(const struct nv_rs_kms_device *d, u32 dpy) {{ return (d->dsc_disconnected_mask & dpy) != 0U; }}
+static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) {{ d->dsc_disconnected_mask &= ~dpy; }}
+static bool kms_dp_has_pending_power_off(const struct nv_rs_kms_device *d, u32 dpy) {{ return (d->dsc_pending_power_off_mask & dpy) != 0U; }}
+static void kms_dp_set_pending_power_off(struct nv_rs_kms_device *d, u32 dpy, bool bump) {{
+    if ((d->dsc_disconnected_mask & dpy) == 0U) {{
+        d->dsc_pending_power_off_mask |= dpy;
+        if (bump) d->dsc_teardown_gen++;
+    }}
+}}
+static void kms_dp_clear_pending_power_off(struct nv_rs_kms_device *d, u32 dpy) {{ d->dsc_pending_power_off_mask &= ~dpy; }}
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c) {{ (void)b;(void)c; d->dsc_teardown_sink_mask |= a; }}
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 bit) {{ d->dsc_teardown_sink_mask &= ~bit; return true; }}
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 skip) {{ (void)d;(void)hs;(void)skip; return true; }}
@@ -3932,6 +3943,15 @@ static u32 nvdisp_fourcc_to_hw_fmt(u32 cls, u32 f) {{ (void)cls;(void)f; return 
 {blank_fn}
 {disable_fn}
 {commit_fn}
+static int run_hw_commit_d1(struct nv_rs_kms_device *d, const struct nv_rs_kms_head_commit *c) {{
+    void __iomem *wait_win_ctrl = NULL;
+    u32 wait_win_put = 0;
+    int rc = kms_hw_commit_head(d, c, &wait_win_ctrl, &wait_win_put);
+    if (rc == 0 && wait_win_ctrl)
+        (void)nvdisp_pb_wait_idle(wait_win_ctrl, wait_win_put);
+    return rc;
+}}
+#define kms_hw_commit_head(d, c) run_hw_commit_d1((d), (c))
 
 int run_tests(void) {{
     struct nv_rs_kms_device dev;
@@ -4903,7 +4923,7 @@ struct nv_rs_kms_device {{
     struct list_head mem_list, deferred_free_list;
     int retained_mem_lock;
     struct list_head retained_mem_list;
-    int fb_slot_ida, scanout_bind_lock;
+    int fb_slot_ida, scanout_bind_lock, commit_lock;
 }};
 static inline void kms_release_retained_mem_list(struct list_head *list) {{ (void)list; }}
 static inline void ida_init(int *ida) {{ (void)ida; }}
@@ -5390,7 +5410,7 @@ struct nv_rs_kms_device {{
     struct list_head mem_list, deferred_free_list;
     int retained_mem_lock;
     struct list_head retained_mem_list;
-    int fb_slot_ida, scanout_bind_lock;
+    int fb_slot_ida, scanout_bind_lock, commit_lock;
 }};
 static inline void kms_release_retained_mem_list(struct list_head *list) {{ (void)list; }}
 static inline void ida_init(int *ida) {{ (void)ida; }}
@@ -5516,7 +5536,12 @@ int run_tests(void) {{
         retain_masks_fn = extract_function(ms, "static void kms_dp_retain_masks_locked(")
         retain_pend_fn = extract_function(ms, "static void kms_dp_retain_pending_cleanups(")
         adopt_fn = extract_function(ms, "static void kms_dp_adopt_retained_cleanups_locked(")
-        pending_dsc_fn = extract_function(ms, "static u32 kms_dp_pending_dsc_mask(")
+        pending_dsc_fn = "\n".join(
+            [
+                extract_function(ms, "static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *dev)\n{"),
+                extract_function(ms, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"),
+            ]
+        )
         teardown_dsc_fn = extract_function(ms, "static bool kms_dp_teardown_dsc_gsp(")
         set_pwr_fn = extract_function(ms, "static int kms_set_monitor_power_gsp(")
         close_fn = extract_function(ms, "static void kms_close_device(")
@@ -5671,7 +5696,7 @@ struct nv_rs_kms_device {{
     struct list_head mem_list, deferred_free_list;
     int retained_mem_lock;
     struct list_head retained_mem_list;
-    int fb_slot_ida, scanout_bind_lock;
+    int fb_slot_ida, scanout_bind_lock, commit_lock;
 }};
 static inline void kms_release_retained_mem_list(struct list_head *list) {{ (void)list; }}
 static inline void ida_init(int *ida) {{ (void)ida; }}
