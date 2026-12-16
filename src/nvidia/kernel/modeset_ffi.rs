@@ -2971,7 +2971,7 @@ pub unsafe extern "C" fn nv_rs_drm_parse_edid_vrr(
     }
     let slice = unsafe { core::slice::from_raw_parts(edid, edid_len as usize) };
     let caps =
-        nv_rs_core::drm::parse_edid_vrr_caps(conn_type, slice, dp_msa_timing_par_ignored != 0);
+        nv_rs_core::drm::parse_edid_vrr_caps(conn_type, slice, dp_msa_timing_par_ignored == 1);
     if !out_min_hz.is_null() {
         unsafe { *out_min_hz = caps.min_vfreq };
     }

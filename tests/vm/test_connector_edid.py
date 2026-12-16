@@ -22,6 +22,9 @@ typedef int spinlock_t;
 struct delayed_work { int dummy; };
 #define NV_RS_KMS_EDID_MAX_BYTES 256
 #define NV_RS_KMS_HEAD_FEAT_VRR (1U << 1)
+#define NV_RS_KMS_DP_MSA_FALSE   0U
+#define NV_RS_KMS_DP_MSA_TRUE    1U
+#define NV_RS_KMS_DP_MSA_UNKNOWN 2U
 #define GFP_KERNEL 0
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
@@ -55,12 +58,18 @@ struct nv_rs_drm_connector {
     bool vrr_capable;
     u16 vrr_min_hz;
     u16 vrr_max_hz;
+    bool dp_msa_last_read_unknown;
+    bool edid_identity_valid;
+    u8 edid_identity[10];
     bool edid_has_audio;
 };
 #define to_nv_conn(c) ((struct nv_rs_drm_connector *)(c))
 #define to_nv_drm_dev(d) (d)
 
 static int marker = 42, mode_count = 3, read_error, alloc_fails, preferred_fallback, mock_vrr = 1;
+static u8 edid_serial_marker = 1;
+static u8 last_dp_msa_arg = 0xffU;
+static bool require_dp_msa_arg = false;
 static u32 mock_head_feats = NV_RS_KMS_HEAD_FEAT_VRR;
 static u32 length = 128;
 #define kzalloc(n, flags) (alloc_fails ? NULL : calloc(1, (n)))
@@ -71,8 +80,8 @@ static u8 nv_rs_drm_parse_edid_vrr(u32 conn_type, const u8 *edid, u32 edid_len,
 {
     (void)conn_type;
     (void)edid;
-    (void)dp_msa_timing_par_ignored;
-    if (edid_len >= 128 && mock_vrr) {
+    last_dp_msa_arg = dp_msa_timing_par_ignored;
+    if (edid_len >= 128 && mock_vrr && (!require_dp_msa_arg || dp_msa_timing_par_ignored == 1U)) {
         if (out_min) *out_min = 48;
         if (out_max) *out_max = 144;
         return 1;
@@ -86,6 +95,8 @@ static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
 {
     *len = length;
     buf[0] = marker;
+    if (capacity >= 18)
+        buf[8] = edid_serial_marker;
     return read_error;
 }
 static u32 get_head_features(void *dev, u32 head)
@@ -165,6 +176,35 @@ int main(void)
     check(c, 3, 43, 0, 0);
     mock_head_feats = NV_RS_KMS_HEAD_FEAT_VRR;
     check(c, 3, 43, 0, 1);
+
+    /* DP VRR capability gating with tri-state DPCD MSA_TIMING_PAR_IGNORED:
+     * 1) UNKNOWN (2) with no prior confirmed value leaves VRR unadvertised (passes 0).
+     * 2) Confirmed TRUE (1) with transient unknown flag & SAME EDID identity preserves VRR.
+     * 3) Confirmed TRUE (1) with transient unknown flag & CHANGED EDID identity (sink swap)
+     *    resets dp_msa_timing_par_ignored to UNKNOWN and drops VRR! */
+    require_dp_msa_arg = true;
+    out.info.dp_msa_timing_par_ignored = NV_RS_KMS_DP_MSA_UNKNOWN;
+    out.dp_msa_last_read_unknown = true;
+    check(c, 3, 43, 0, 0);
+    assert(last_dp_msa_arg == 0U);
+
+    out.info.dp_msa_timing_par_ignored = NV_RS_KMS_DP_MSA_TRUE;
+    out.dp_msa_last_read_unknown = false;
+    edid_serial_marker = 10;
+    check(c, 3, 43, 0, 1);
+    assert(last_dp_msa_arg == 1U);
+
+    /* Transient read failure on same sink (same EDID identity) keeps VRR advertised. */
+    out.dp_msa_last_read_unknown = true;
+    check(c, 3, 43, 0, 1);
+    assert(last_dp_msa_arg == 1U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_TRUE);
+
+    /* Silent sink swap (EDID identity bytes 8..17 changed) while DPCD read is unknown clears VRR. */
+    edid_serial_marker = 20;
+    check(c, 3, 43, 0, 0);
+    assert(last_dp_msa_arg == 0U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_UNKNOWN);
+    require_dp_msa_arg = false;
+
     dev.kms_dev = NULL;
     check(c, 2, 0, 1, 0);
     return 0;

@@ -458,6 +458,9 @@ struct nv_rs_drm_connector {
 	bool vrr_capable;
 	u16 vrr_min_hz;
 	u16 vrr_max_hz;
+	bool dp_msa_last_read_unknown;
+	bool edid_identity_valid;
+	u8 edid_identity[10]; /* EDID bytes 8..17: mfg, product, serial, week/year */
 #ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
 	bool edid_has_audio;
 #endif
@@ -5226,10 +5229,27 @@ static void nv_rs_conn_update_vrr_capable(struct nv_rs_drm_connector *nv_conn,
 	bool capable = false;
 	bool was_capable;
 
+	if (edid_buf && edid_len >= 128) {
+		if (nv_conn->edid_identity_valid &&
+		    memcmp(nv_conn->edid_identity, edid_buf + 8,
+			   sizeof(nv_conn->edid_identity)) != 0) {
+			/* Sink was replaced without an intervening disconnect: if the
+			 * latest DPCD read was unknown, drop any inherited capability. */
+			if (nv_conn->dp_msa_last_read_unknown)
+				nv_conn->info.dp_msa_timing_par_ignored =
+					NV_RS_KMS_DP_MSA_UNKNOWN;
+		}
+		memcpy(nv_conn->edid_identity, edid_buf + 8,
+		       sizeof(nv_conn->edid_identity));
+		nv_conn->edid_identity_valid = true;
+	} else {
+		nv_conn->edid_identity_valid = false;
+	}
 	if (edid_buf && edid_len >= 128 && nv_rs_conn_hw_supports_vrr(nv_dev, nv_conn))
-		capable = nv_rs_drm_parse_edid_vrr(nv_conn->info.type, edid_buf, edid_len,
-						   nv_conn->info.dp_msa_timing_par_ignored,
-						   &min_hz, &max_hz) != 0;
+		capable = nv_rs_drm_parse_edid_vrr(
+			nv_conn->info.type, edid_buf, edid_len,
+			nv_conn->info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_TRUE ? 1U : 0U,
+			&min_hz, &max_hz) != 0;
 	spin_lock_irqsave(&nv_conn->vrr_lock, vflags);
 	was_capable = nv_conn->vrr_capable;
 	nv_conn->vrr_capable = capable;
@@ -5321,25 +5341,54 @@ static enum drm_connector_status nv_rs_conn_detect(struct drm_connector *connect
 						    NV_RS_KMS_MAX_CONNECTORS, &count) == 0) {
 				for (i = 0; i < count; i++) {
 					if (conns[i].dpy_id == nv_conn->info.dpy_id) {
+						bool was_connected = nv_conn->info.connected != 0;
+						bool type_changed = nv_conn->info.type != conns[i].type;
+
 						nv_conn->info.connected = conns[i].connected;
 						nv_conn->info.sor_index = conns[i].sor_index;
 						nv_conn->info.type = conns[i].type;
-						nv_conn->info.dp_msa_timing_par_ignored =
-							conns[i].dp_msa_timing_par_ignored;
+						if (!conns[i].connected) {
+							nv_conn->info.dp_msa_timing_par_ignored =
+								NV_RS_KMS_DP_MSA_FALSE;
+							nv_conn->dp_msa_last_read_unknown = false;
+							nv_conn->edid_identity_valid = false;
+						} else if (conns[i].dp_msa_timing_par_ignored !=
+							   NV_RS_KMS_DP_MSA_UNKNOWN) {
+							nv_conn->info.dp_msa_timing_par_ignored =
+								conns[i].dp_msa_timing_par_ignored;
+							nv_conn->dp_msa_last_read_unknown = false;
+						} else if (!was_connected || type_changed) {
+							/* Newly connected or changed connector type
+							 * with unread DPCD: do not inherit old state. */
+							nv_conn->info.dp_msa_timing_par_ignored =
+								NV_RS_KMS_DP_MSA_UNKNOWN;
+							nv_conn->dp_msa_last_read_unknown = true;
+							nv_conn->edid_identity_valid = false;
+						} else {
+							/* Transient DPCD read failure on the same
+							 * connected sink: keep last confirmed value
+							 * unless EDID identity changes on get_modes. */
+							nv_conn->dp_msa_last_read_unknown = true;
+						}
 						break;
 					}
 				}
 				/* A full snapshot may have more displays than fit in conns. */
 				if (i == count && count < NV_RS_KMS_MAX_CONNECTORS) {
 					nv_conn->info.connected = 0;
-					nv_conn->info.dp_msa_timing_par_ignored = 0;
+					nv_conn->info.dp_msa_timing_par_ignored =
+						NV_RS_KMS_DP_MSA_FALSE;
+					nv_conn->dp_msa_last_read_unknown = false;
+					nv_conn->edid_identity_valid = false;
 				}
 			}
 			kfree(conns);
 		}
 	}
 	if (!nv_conn->info.connected) {
-		nv_conn->info.dp_msa_timing_par_ignored = 0;
+		nv_conn->info.dp_msa_timing_par_ignored = NV_RS_KMS_DP_MSA_FALSE;
+		nv_conn->dp_msa_last_read_unknown = false;
+		nv_conn->edid_identity_valid = false;
 		nv_rs_conn_update_vrr_capable(nv_conn, NULL, 0);
 		return connector_status_disconnected;
 	}
@@ -5586,6 +5635,8 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 				       : DRM_MODE_ENCODER_TMDS;
 
 		nv_conn->info = conns[i];
+		nv_conn->dp_msa_last_read_unknown =
+			(conns[i].dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_UNKNOWN);
 		spin_lock_init(&nv_conn->vrr_lock);
 		nv_conn->encoder.possible_crtcs = conns[i].possible_heads
 							  ? conns[i].possible_heads

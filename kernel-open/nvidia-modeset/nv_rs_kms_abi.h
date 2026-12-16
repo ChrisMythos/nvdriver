@@ -102,13 +102,20 @@ enum nv_rs_kms_connector_type {
 	NV_RS_KMS_CONN_VIRTUAL = 6,
 };
 
+/* Values for nv_rs_kms_connector_info.dp_msa_timing_par_ignored (DPCD 0x00007[6]):
+ * 0 = confirmed false (or non-DP / disconnected), 1 = confirmed true,
+ * 2 = DP/eDP AUX read failed (unknown; DRM preserves last confirmed value while connected). */
+#define NV_RS_KMS_DP_MSA_FALSE   0U
+#define NV_RS_KMS_DP_MSA_TRUE    1U
+#define NV_RS_KMS_DP_MSA_UNKNOWN 2U
+
 struct nv_rs_kms_connector_info {
 	u32 dpy_id;           /* NV0073 display ID bitmask */
 	u32 physical_index;   /* RM connector index or U32_MAX if unavailable */
 	u32 sor_index;
 	u32 possible_heads;   /* Bitmask of heads able to drive this connector */
 	u8  type;             /* enum nv_rs_kms_connector_type */
-	u8  dp_msa_timing_par_ignored; /* DPCD 0x00007 bit 6 (MSA_TIMING_PAR_IGNORED) */
+	u8  dp_msa_timing_par_ignored; /* NV_RS_KMS_DP_MSA_* (DPCD 0x00007 bit 6) */
 	u8  reserved[2];
 	u8  connected;
 	u8  is_dp_mst;

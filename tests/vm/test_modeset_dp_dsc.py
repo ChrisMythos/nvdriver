@@ -2965,6 +2965,9 @@ struct nv_rs_kms_connector_info {{
 #ifndef NV_RS_KMS_CONN_EDP
 #define NV_RS_KMS_CONN_EDP 3U
 #endif
+#define NV_RS_KMS_DP_MSA_FALSE   0U
+#define NV_RS_KMS_DP_MSA_TRUE    1U
+#define NV_RS_KMS_DP_MSA_UNKNOWN 2U
 struct nv_rs_kms_device {{
     u32 h_client;
     bool rm_disp_ready;

@@ -5231,6 +5231,41 @@ int main(void) {
         assert(kms_commit_head(&dev, &c) == 0);
     }
 
+    /* PRRT_kwDOV-kH5s7E72r_: DSC+VRR disable retry must transfer power-off ownership to the VRR
+     * cleanup slot and clear dsc_pending_power_off_mask so no separate DSC power-off pass can
+     * power off the display while VRR teardown is still pending. */
+    {
+        struct nv_rs_kms_vrr_cleanup *slot;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && dev.heads[0].hw_vrr_enabled);
+        dev.heads[0].hw_dsc_enabled = true;
+
+        /* Pass 1: Core detaches, DSC teardown fails -> dsc_pending_power_off_mask set, returns -EBUSY. */
+        mock_dsc_teardown_ok = false;
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) == -EBUSY);
+        assert(dev.heads[0].hw_disable_cleanup_pending);
+        assert((dev.dsc_pending_power_off_mask & 0x100U) != 0U);
+
+        /* Pass 2: DSC teardown succeeds, VRR teardown fails -> power-off moves to VRR slot and
+         * dsc_pending_power_off_mask bit 0x100U is cleared! */
+        mock_dsc_teardown_ok = true;
+        aux_inject_mode = 5;
+        pwroff_before = monitor_power_off_calls;
+        assert(kms_commit_head(&dev, &c) == -EIO);
+        assert(monitor_power_off_calls == pwroff_before);
+        assert((dev.dsc_pending_power_off_mask & 0x100U) == 0U);
+        slot = kms_vrr_find_pending_cleanup(&dev, 0x100U);
+        assert(slot && slot->vrr_pending && slot->power_off_pending);
+
+        /* Pass 3: VRR teardown succeeds -> drains VRR and powers off 0x100U once. */
+        aux_inject_mode = 0;
+        assert(kms_commit_head(&dev, &c) == 0);
+        assert(monitor_power_off_calls == pwroff_before + 1 && monitor_power_off_last_dpy == 0x100U);
+        assert(kms_vrr_find_pending_cleanup(&dev, 0x100U) == NULL);
+        assert((dev.dsc_pending_power_off_mask & 0x100U) == 0U);
+    }
+
     /* PRRT_kwDOV-kH5s7E2_1A: virtual/synthetic platform device (gpu_id == 0 or is_placeholder,
      * caps.display_present == 1, has_physical_connectors == false) MUST advertise COLOR_MGMT,
      * while a physical display GPU (gpu_id != 0, !is_placeholder) without connectors MUST NOT. */
@@ -5637,6 +5672,7 @@ static bool kms_has_retiring_session(u32 g) { (void)g; return false; }
 static bool kms_has_retiring_session_locked(u32 g) { (void)g; return false; }
 static bool kms_has_unquiesced_retained_session_locked(u32 g) { (void)g; return false; }
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) { (void)d; return 0U; }
+static void kms_dp_clear_pending_power_off(struct nv_rs_kms_device *d, u32 id) { d->dsc_pending_power_off_mask &= ~id; }
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c) { (void)d; (void)a; (void)b; (void)c; }
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 id) { (void)d; (void)id; return true; }
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 id, bool on) { (void)d; (void)id; (void)on; return 0; }
@@ -6291,6 +6327,9 @@ typedef uint64_t u64;
 #define NV_RS_KMS_CONN_EDP     3
 #define NV_RS_KMS_CONN_DVI     4
 #define NV_RS_KMS_CONN_VGA     5
+#define NV_RS_KMS_DP_MSA_FALSE   0U
+#define NV_RS_KMS_DP_MSA_TRUE    1U
+#define NV_RS_KMS_DP_MSA_UNKNOWN 2U
 
 struct nv_rs_kms_connector_info {
     u32 dpy_id, physical_index, sor_index, possible_heads;
@@ -6309,6 +6348,7 @@ struct nv_rs_kms_device {
 
 static u8 mock_dpcd7_dpy0 = 0x41U; /* bit 6 set: MSA_TIMING_PAR_IGNORED = 1 */
 static u8 mock_dpcd7_dpy1 = 0x01U; /* bit 6 clear: MSA_TIMING_PAR_IGNORED = 0 */
+static bool mock_fail_aux_dpy1 = false;
 static u32 mock_aux_total_reads = 0U, mock_aux_reads_dpy1 = 0U, mock_aux_reads_dpy2 = 0U;
 static u32 kms_virtual_connector_count(struct nv_rs_kms_device *d) { (void)d; return 0; }
 
@@ -6351,6 +6391,8 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *p, u32 sz) {
         mock_aux_total_reads++;
         if (dpy_id == 1U) {
             mock_aux_reads_dpy1++;
+            if (mock_fail_aux_dpy1)
+                return 0x56U;
             b[0x14] = mock_dpcd7_dpy0;
         } else {
             mock_aux_reads_dpy2++;
@@ -6375,8 +6417,15 @@ int main(void) {
     assert(kms_query_connectors(&dev, conns, 4, &count) == 0);
     assert(count == 2);
     assert(mock_aux_total_reads == 2U && mock_aux_reads_dpy1 == 1U && mock_aux_reads_dpy2 == 1U);
-    assert(conns[0].dpy_id == 1U && conns[0].type == NV_RS_KMS_CONN_DP && conns[0].dp_msa_timing_par_ignored == 1U);
-    assert(conns[1].dpy_id == 2U && conns[1].type == NV_RS_KMS_CONN_DP && conns[1].dp_msa_timing_par_ignored == 0U);
+    assert(conns[0].dpy_id == 1U && conns[0].type == NV_RS_KMS_CONN_DP && conns[0].dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_TRUE);
+    assert(conns[1].dpy_id == 2U && conns[1].type == NV_RS_KMS_CONN_DP && conns[1].dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_FALSE);
+
+    /* DPCD AUX read failure must yield NV_RS_KMS_DP_MSA_UNKNOWN (2), not confirmed 0. */
+    mock_fail_aux_dpy1 = true;
+    assert(kms_query_connectors(&dev, conns, 4, &count) == 0);
+    assert(count == 2);
+    assert(conns[0].dpy_id == 1U && conns[0].dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_UNKNOWN);
+    assert(conns[1].dpy_id == 2U && conns[1].dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_FALSE);
     return 0;
 }
 """
@@ -7948,6 +7997,34 @@ int main(void) {
         assert(dev_reload.dsc_teardown_sink_mask == 0x10U);
         assert(dev_reload.dsc_teardown_fec_ready_mask == 0x10U);
         assert(dev_reload.dsc_pending_power_off_mask == 0x10U);
+
+        /* 11d (PRRT_kwDOV-kH5s7E72r_): Even if dsc_pending_power_off_mask has a bit with no
+         * DSC teardown bits remaining, exit-time drain MUST NOT power off the display while
+         * VRR teardown for that same dpy_id failed and was parked! */
+        mock_vrr_teardown_calls = 0;
+        mock_pwr_off_calls = 0;
+        mock_fail_vrr_all = true;
+        nv_rs_retained_dsc_cleanups[0].active = true;
+        nv_rs_retained_dsc_cleanups[0].gpu_id = 0x715U;
+        nv_rs_retained_dsc_cleanups[0].power_off_mask = 0x80U;
+        nv_rs_retained_vrr_cleanups[0].active = true;
+        nv_rs_retained_vrr_cleanups[0].gpu_id = 0x715U;
+        nv_rs_retained_vrr_cleanups[0].entry.dpy_id = 0x80U;
+        nv_rs_retained_vrr_cleanups[0].entry.vrr_pending = true;
+        nv_rs_retained_vrr_cleanups[0].entry.power_off_pending = true;
+        nv_rs_retained_vrr_cleanups[0].entry.head = 0U;
+        nv_rs_retained_vrr_cleanups[0].entry.park = make_mock_vrr_park();
+        kms_vrr_drain_and_park_at_exit();
+        mock_fail_vrr_all = false;
+        assert(mock_vrr_teardown_calls == 1 && mock_pwr_off_calls == 0);
+        memset(&dev_reload, 0, sizeof(dev_reload));
+        dev_reload.gpu_id = 0x715U;
+        dev_reload.num_heads = 2U;
+        kms_vrr_reclaim_parked_locked(&dev_reload, 0x715U);
+        assert(dev_reload.dsc_pending_power_off_mask == 0U);
+        assert(dev_reload.vrr_pending_cleanups[0].vrr_pending &&
+               dev_reload.vrr_pending_cleanups[0].power_off_pending &&
+               dev_reload.vrr_pending_cleanups[0].dpy_id == 0x80U);
     }
 
     /* Case 12 (PRRT_kwDOV-kH5s7EtoV7): Retained sysmem entries in s->retained_mem_list are
