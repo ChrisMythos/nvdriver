@@ -371,33 +371,30 @@ static int drm_syncobj_find_fence(struct drm_file *fp, u32 handle, u64 point,
         if (test_syncobj.chain->seqno < point)
             return -EINVAL;
         u64 head_ctx = test_syncobj.chain->context;
-        cur = test_syncobj.chain;
-        /* Walk down to the chain node covering `point`, skipping signaled predecessors only
-         * while advancing past higher-seqno nodes AND stopping at any fence-context boundary
-         * (mirrors Linux v6.12 dma_fence_chain_find_seqno() + dma_fence_chain_walk()). */
-        while (cur && cur->context == head_ctx && cur->prev_seqno >= point) {
-            if (!cur->prev || !cur->prev->is_chain) {
-                cur = NULL;
+        struct dma_fence *cur_f = &test_syncobj.chain->base;
+        /* Walk down to the chain node covering `point`, skipping signaled chain
+         * predecessors only while advancing past higher-seqno nodes AND stopping at any
+         * fence-context boundary or non-chain (binary) predecessor (mirrors Linux v6.12
+         * dma_fence_chain_find_seqno() + dma_fence_chain_walk()). */
+        while (cur_f && cur_f->is_chain) {
+            cur = (struct dma_fence_chain *)cur_f;
+            if (cur->context != head_ctx || cur->prev_seqno < point)
                 break;
-            }
-            cur = (struct dma_fence_chain *)cur->prev;
-            while (cur && cur->fence->signaled) {
-                if (!cur->prev || !cur->prev->is_chain) {
-                    cur = NULL;
-                    break;
-                }
-                cur = (struct dma_fence_chain *)cur->prev;
+            cur_f = cur->prev;
+            while (cur_f && cur_f->is_chain &&
+                   ((struct dma_fence_chain *)cur_f)->fence->signaled) {
+                cur_f = ((struct dma_fence_chain *)cur_f)->prev;
             }
         }
-        if (!cur) {
+        if (!cur_f) {
             last_found_chain = NULL;
             signaled_stub_fence.refs++;
             *out = &signaled_stub_fence;
             return 0;
         }
-        last_found_chain = cur;
-        cur->base.refs++;
-        *out = &cur->base;
+        last_found_chain = cur_f->is_chain ? (struct dma_fence_chain *)cur_f : NULL;
+        cur_f->refs++;
+        *out = cur_f;
         return 0;
     }
     if (test_syncobj.replaced) {
@@ -672,17 +669,23 @@ int main(void) {
         sync_file_fail = 0;
     }
 
-    /* 0x1e: happy path retains the binary fence in the exported sync-file */
-    get.fd = -1;
-    assert(nv_rs_ioctl_syncobj_get_syncfd(&dev, &get, &fp) == 0);
-    assert(get.fd == installed_fd && get.fd >= 42);
-    assert(fake_sync_file.fence == bin);
-    assert(bin->refs == 2 && test_syncobj.refs == 1 && enter_balance == 0);
-    dma_fence_put(fake_sync_file.fence);
-    assert(bin->refs == 1);
-    dma_fence_put(test_syncobj.replaced);
-    test_syncobj.replaced = NULL;
-    assert(bin->refs == 0);
+    /* 0x1e: happy path installs the reserved FD once without releasing it and retains the binary fence */
+    {
+        int expected_fd = next_fd;
+        int put_before = put_unused_fd_calls;
+        int inst_before = fd_install_calls;
+        get.fd = -1;
+        assert(nv_rs_ioctl_syncobj_get_syncfd(&dev, &get, &fp) == 0);
+        assert(fd_install_calls == inst_before + 1 && installed_fd == expected_fd);
+        assert(get.fd == expected_fd && put_unused_fd_calls == put_before);
+        assert(fake_sync_file.fence == bin);
+        assert(bin->refs == 2 && test_syncobj.refs == 1 && enter_balance == 0);
+        dma_fence_put(fake_sync_file.fence);
+        assert(bin->refs == 1);
+        dma_fence_put(test_syncobj.replaced);
+        test_syncobj.replaced = NULL;
+        assert(bin->refs == 0);
+    }
 
     /* Adding a timeline point onto a syncobj with an unsignaled binary predecessor
      * preserves the binary dependency: signaling point 7 first leaves the exported
@@ -715,6 +718,45 @@ int main(void) {
         dma_fence_put(&test_syncobj.chain->base);
         test_syncobj.chain = NULL;
         assert(chain_live == 0 && f7->refs == 0 && bin_prev->refs == 0);
+    }
+
+    /* Two-point binary-predecessor walk regression (PRRT_kwDOV-kH5s7EvCdR):
+     * attach a pending binary fence, add points 7 and 10, signal ONLY point 7's child,
+     * then perform a fresh lookup of point 7 -> walking past signaled point 7 MUST
+     * return the pending binary predecessor (not signaled_stub_fence) and stay pending
+     * until bin_prev signals. */
+    {
+        struct dma_fence *bin_prev = &test_fences[13];
+        struct dma_fence *f7, *f10;
+        memset(bin_prev, 0, sizeof(*bin_prev));
+        bin_prev->refs = 1;
+        drm_syncobj_replace_fence(&test_syncobj, bin_prev);
+        dma_fence_put(bin_prev);
+        assert(bin_prev->refs == 1);
+
+        exp.syncobj_point = 7;
+        exp.wait_value = 707;
+        assert(nv_rs_ioctl_semsurf_export_to_syncobj_point(&dev, &exp, &fp) == 0);
+        f7 = last_created_fence;
+        exp.syncobj_point = 10;
+        exp.wait_value = 710;
+        assert(nv_rs_ioctl_semsurf_export_to_syncobj_point(&dev, &exp, &fp) == 0);
+        f10 = last_created_fence;
+
+        f7->signaled = true;
+        get.syncobj_point = 7;
+        get.fd = -1;
+        assert(nv_rs_ioctl_syncobj_get_syncfd(&dev, &get, &fp) == 0);
+        assert(last_found_chain == NULL && fake_sync_file.fence == bin_prev);
+        assert(!dma_fence_is_signaled(fake_sync_file.fence));
+        assert(bin_prev->refs == 2);
+        bin_prev->signaled = true;
+        assert(dma_fence_is_signaled(fake_sync_file.fence));
+        dma_fence_put(fake_sync_file.fence);
+        assert(bin_prev->refs == 1);
+        dma_fence_put(&test_syncobj.chain->base);
+        test_syncobj.chain = NULL;
+        assert(chain_live == 0 && f7->refs == 0 && f10->refs == 0 && bin_prev->refs == 0);
     }
     return 0;
 }
@@ -1182,13 +1224,18 @@ int main(void) {
         assert(event_sent_calls == sent_before);
         assert(nv_crtc.pending_color_event == &ev && nv_crtc.pending_color_valid && nv_crtc.color_dirty);
         assert(color_retry_queued == queued_before + 1);
-        /* Retry while still busy keeps event held */
+        /* Retry while still busy keeps event held and queues the next retry attempt */
+        u64 seq_before_retry = nv_crtc.color_seq;
         nv_rs_crtc_color_retry_work_fn(&nv_crtc.color_retry_work.work);
         assert(event_sent_calls == sent_before && nv_crtc.pending_color_event == &ev);
-        /* Retry succeeds -> publishes color state and delivers held event */
+        assert(color_retry_queued == queued_before + 2);
+        assert(nv_crtc.color_seq == seq_before_retry);
+        /* Queued retry succeeds -> publishes color state and delivers held event once */
         mock_set_lut_rc = 0;
         nv_rs_crtc_color_retry_work_fn(&nv_crtc.color_retry_work.work);
         assert(event_sent_calls == sent_before + 1);
+        assert(color_retry_queued == queued_before + 2);
+        assert(nv_crtc.color_seq == seq_before_retry + 1);
         assert(nv_crtc.pending_color_event == NULL && !nv_crtc.pending_color_valid && !nv_crtc.color_dirty);
 
         /* Retry exhaustion settles flip_done completion + fence error and cancels outside event_lock */
@@ -1300,7 +1347,7 @@ int main(void) {
 
 def _discover_drm_uapi_compile_args() -> tuple[list[str], str, str]:
     """Locate DRM UAPI headers portably across default paths, libdrm (Debian/Ubuntu),
-    and exported kernel UAPI trees (`KDIR` or `/lib/modules/<rel>/build/include/uapi`).
+    and `make headers_install` output prefixes (`KDIR/include/drm/drm.h`).
     Returns `(extra_cflags, drm_header, drm_mode_header)`."""
     def _probe(flags: list[str], drm_h: str, mode_h: str) -> bool:
         probe = f"#include <{drm_h}>\n#include <{mode_h}>\nint main(void) {{ return 0; }}\n"
@@ -1348,7 +1395,8 @@ def _discover_drm_uapi_compile_args() -> tuple[list[str], str, str]:
             return flags, drm_h, mode_h
     raise RuntimeError(
         "Unable to locate DRM UAPI headers (<drm/drm.h> / <drm/drm_mode.h>). "
-        "Install libdrm-dev (with pkg-config) or linux-headers / set KDIR to a kernel tree with include/uapi."
+        "Install libdrm-dev (with pkg-config) or set KDIR to a `make headers_install` "
+        "output prefix containing include/drm/drm.h."
     )
 
 
@@ -1364,14 +1412,30 @@ class DrmWaylandSyncobjTests(unittest.TestCase):
         uapi_block = "\n".join(lines[start : end + 1])
         drm_cflags, drm_h, _ = _discover_drm_uapi_compile_args()
 
+        table_start = source.index("static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {")
+        table_end = source.index("\n};", table_start) + len("\n};")
+        ioctl_table_src = source[table_start:table_end]
+
         probe_c = (
             "#include <assert.h>\n"
             "#include <stddef.h>\n"
             "#include <stdint.h>\n"
+            "#include <string.h>\n"
             f"#include <{drm_h}>\n"
             "typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32;\n"
             "typedef uint64_t u64; typedef int32_t s32;\n"
             + uapi_block
+            + """
+#define DRM_RENDER_ALLOW 0x10U
+#define DRM_MASTER       0x01U
+struct drm_ioctl_desc {
+    unsigned int cmd;
+    const char *func_name;
+    unsigned int flags;
+};
+#define DRM_IOCTL_DEF_DRV(ioctl, _func, _flags) { (unsigned int)(DRM_##ioctl), #_func, (_flags) }
+"""
+            + ioctl_table_src
             + """
 int main(void) {
     _Static_assert(DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT == 0x1d, "0x1d opcode mismatch");
@@ -1392,6 +1456,22 @@ int main(void) {
                    "drm_nvidia_syncobj_get_syncfd_params.fd must be signed");
     _Static_assert(offsetof(struct drm_nvidia_syncobj_get_syncfd_params, syncobj_point) == 8, "0x1e syncobj_point offset");
     _Static_assert((unsigned long)DRM_IOCTL_NVIDIA_SYNCOBJ_GET_SYNCFD == 0xc010645eUL, "0x1e ioctl number mismatch");
+
+    size_t n = sizeof(nv_rs_drm_ioctls) / sizeof(nv_rs_drm_ioctls[0]);
+    int seen_1d = 0, seen_1e = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (nv_rs_drm_ioctls[i].cmd == DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT) {
+            assert(strcmp(nv_rs_drm_ioctls[i].func_name, "nv_rs_ioctl_semsurf_export_to_syncobj_point") == 0);
+            assert(nv_rs_drm_ioctls[i].flags == DRM_RENDER_ALLOW);
+            seen_1d++;
+        }
+        if (nv_rs_drm_ioctls[i].cmd == DRM_NVIDIA_SYNCOBJ_GET_SYNCFD) {
+            assert(strcmp(nv_rs_drm_ioctls[i].func_name, "nv_rs_ioctl_syncobj_get_syncfd") == 0);
+            assert(nv_rs_drm_ioctls[i].flags == DRM_RENDER_ALLOW);
+            seen_1e++;
+        }
+    }
+    assert(seen_1d == 1 && seen_1e == 1);
     return 0;
 }
 """
@@ -1405,23 +1485,6 @@ int main(void) {
                 check=True,
             )
             subprocess.run([str(exe)], check=True)
-
-        # Inspect the active (uncommented) nv_rs_drm_ioctls[] dispatch table initializer.
-        table_start = source.index("static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {")
-        table_end = source.index("\n};", table_start)
-        table_body = source[table_start:table_end]
-        table_no_comments = re.sub(r"/\*.*?\*/", "", table_body, flags=re.S)
-        table_no_comments = re.sub(r"//[^\n]*", "", table_no_comments)
-        self.assertRegex(
-            table_no_comments,
-            r"DRM_IOCTL_DEF_DRV\(\s*NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT\s*,\s*"
-            r"nv_rs_ioctl_semsurf_export_to_syncobj_point\s*,\s*DRM_RENDER_ALLOW\s*\)",
-        )
-        self.assertRegex(
-            table_no_comments,
-            r"DRM_IOCTL_DEF_DRV\(\s*NVIDIA_SYNCOBJ_GET_SYNCFD\s*,\s*"
-            r"nv_rs_ioctl_syncobj_get_syncfd\s*,\s*DRM_RENDER_ALLOW\s*\)",
-        )
 
     def test_0x1d_and_0x1e_ioctl_handlers_both_chain_alloc_modes(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")
@@ -1908,9 +1971,19 @@ int main(void) {
     gpu_sem_slots[0] = 1;
     assert(kms_semsurf_read(ss, 0) == 1);
 
-    /* 3. Registering waiter for already-reached value 1 returns 1 immediately via 0x00da0003. */
-    assert(kms_semsurf_register_waiter(ss, 0, 1, on_waiter_fired, (void *)0x11, &w1) == 1);
-    assert(w1 == NULL && cb_fired == 0);
+    /* 3. Registering waiter for already-reached value 1 returns 1 immediately via 0x00da0003
+     * and releases its waiter allocation once without leaving an RM registration active. */
+    {
+        u32 regs_before = mock_rm_active_regs();
+        int idx;
+        last_rm_kcb_ptr = NULL;
+        assert(kms_semsurf_register_waiter(ss, 0, 1, on_waiter_fired, (void *)0x11, &w1) == 1);
+        assert(w1 == NULL && cb_fired == 0);
+        assert(last_rm_kcb_ptr != NULL);
+        idx = mock_alloc_find_range(last_rm_kcb_ptr, sizeof(struct nv_rs_rm_kernel_cb_ex));
+        assert(idx >= 0 && !mock_allocs[idx].live && mock_allocs[idx].frees == 1U);
+        assert(mock_rm_active_regs() == regs_before);
+    }
 
     /* 4. Registering waiter for future value 2: RM kernel callback fires waiter once and frees it. */
     assert(kms_semsurf_register_waiter(ss, 0, 2, on_waiter_fired, (void *)0x22, &w1) == 0);
@@ -2022,7 +2095,85 @@ int main(void) {
         q_idx = setup_fn.index("nv_kms.query_connectors(")
         c_idx = setup_fn.index("drm_crtc_enable_color_mgmt(")
         self.assertLess(q_idx, c_idx, "query_connectors() must populate has_physical_connectors before color mgmt gating")
-        self.assertIn("crtc->gamma_store", setup_fn, "legacy 1024-entry gamma store must be initialized to full 16-bit identity ramp")
+        # Extract and execute the legacy 1024-entry gamma-store initialization from
+        # nv_rs_setup_kms_objects() and check all three channels (including 255, 256, 1023).
+        gamma_start = setup_fn.index("if (drm_mode_crtc_set_gamma_size(")
+        depth = 0
+        pos = gamma_start
+        seen_else = False
+        gamma_end = -1
+        while pos < len(setup_fn):
+            ch = setup_fn[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    rest = setup_fn[pos + 1 :].lstrip()
+                    if not seen_else and rest.startswith("else"):
+                        seen_else = True
+                    else:
+                        gamma_end = pos + 1
+                        break
+            pos += 1
+        self.assertGreater(gamma_end, gamma_start, "failed to extract gamma_store init block")
+        gamma_block = setup_fn[gamma_start:gamma_end]
+        gamma_harness = (
+            "#include <assert.h>\n"
+            "#include <stdint.h>\n"
+            "#include <stdlib.h>\n"
+            "typedef uint16_t u16; typedef uint32_t u32;\n"
+            "#define NV_RS_KMS_LUT_MAX_ENTRIES 1024U\n"
+            "#define pr_warn(...) ((void)0)\n"
+            "struct drm_crtc { u32 gamma_size; u16 *gamma_store; };\n"
+            "struct nv_rs_drm_crtc { struct drm_crtc base; };\n"
+            "struct nv_rs_drm_device { struct nv_rs_drm_crtc crtcs[1]; };\n"
+            "static int drm_mode_crtc_set_gamma_size(struct drm_crtc *crtc, int gamma_size) {\n"
+            "    u32 j;\n"
+            "    crtc->gamma_size = (u32)gamma_size;\n"
+            "    crtc->gamma_store = calloc(3U * (size_t)gamma_size, sizeof(u16));\n"
+            "    assert(crtc->gamma_store != NULL);\n"
+            "    /* Mirror Linux drm_mode_crtc_set_gamma_size() default (j << 8) wrap at 256. */\n"
+            "    for (j = 0; j < (u32)gamma_size; j++) {\n"
+            "        crtc->gamma_store[j] = (u16)(j << 8);\n"
+            "        crtc->gamma_store[gamma_size + j] = (u16)(j << 8);\n"
+            "        crtc->gamma_store[2 * gamma_size + j] = (u16)(j << 8);\n"
+            "    }\n"
+            "    return 0;\n"
+            "}\n"
+            "int main(void) {\n"
+            "    struct nv_rs_drm_device nv_dev_obj = { 0 };\n"
+            "    struct nv_rs_drm_device *nv_dev = &nv_dev_obj;\n"
+            "    u32 i = 0U;\n"
+            + gamma_block
+            + "\n"
+            "    {\n"
+            "        const u16 *r = nv_dev->crtcs[0].base.gamma_store;\n"
+            "        const u16 *g = r + 1024U;\n"
+            "        const u16 *b = g + 1024U;\n"
+            "        assert(nv_dev->crtcs[0].base.gamma_size == 1024U);\n"
+            "        for (u32 j = 0; j < 1024U; j++) {\n"
+            "            u16 exp = (u16)((j * 65535U + 511U) / 1023U);\n"
+            "            assert(r[j] == exp && g[j] == exp && b[j] == exp);\n"
+            "        }\n"
+            "        assert(r[0] == 0U && g[0] == 0U && b[0] == 0U);\n"
+            "        assert(r[255] == 16336U && g[255] == 16336U && b[255] == 16336U);\n"
+            "        assert(r[256] == 16400U && g[256] == 16400U && b[256] == 16400U);\n"
+            "        assert(r[1023] == 65535U && g[1023] == 65535U && b[1023] == 65535U);\n"
+            "        free(nv_dev->crtcs[0].base.gamma_store);\n"
+            "    }\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "gamma_init_test"
+            subprocess.run(
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                input=gamma_harness,
+                text=True,
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
 
         reg_fn = extract_function(drm_text, "static int nv_rs_drm_register_gpu(")
         s_idx = reg_fn.index("nv_rs_setup_kms_objects(")
@@ -4151,7 +4302,10 @@ struct list_head { struct list_head *next, *prev; };
 #define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
 static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
 static inline bool list_empty(const struct list_head *h) { return h->next == h; }
+static void (*on_list_add_tail_hook)(struct list_head *n, struct list_head *h) = NULL;
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
+    if (on_list_add_tail_hook)
+        on_list_add_tail_hook(n, h);
     n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n;
 }
 static inline void list_del(struct list_head *e) { e->prev->next = e->next; e->next->prev = e->prev; }
@@ -4498,6 +4652,22 @@ static void kms_vrr_drain_all_pending_cleanups(struct nv_rs_kms_device *d, u32 s
 """
         cases = r"""
 struct open_arg { u32 gpu_id; struct nv_rs_kms_device *out; int rc; atomic_bool done; };
+static bool saw_session_pub_with_lut_already_present = false;
+static void check_lut_published_before_session(struct list_head *n, struct list_head *h) {
+    if (h != &nv_rs_retained_session_list)
+        return;
+    struct nv_rs_kms_retained_session *s = container_of(n, struct nv_rs_kms_retained_session, link);
+    struct nv_rs_kms_retained_luts *r;
+    bool found = false;
+    list_for_each_entry(r, &nv_rs_retained_lut_list, link) {
+        if (r->gpu_id == s->gpu_id && r->h_client == s->h_client) {
+            found = true;
+            break;
+        }
+    }
+    assert(found);
+    saw_session_pub_with_lut_already_present = true;
+}
 static void *close_thread_fn(void *p) { kms_close_device((struct nv_rs_kms_device *)p); return NULL; }
 static void *open_thread_fn(void *p) {
     struct open_arg *a = (struct open_arg *)p;
@@ -4607,6 +4777,47 @@ int main(void) {
     kms_retire_retained_luts();
     assert(rm_free_n == 3 && rm_free_handles[2] == 0xc1d00043U);
     assert(list_empty(&nv_rs_retained_lut_list));
+
+    /* 1c (PRRT_kwDOV-kH5s7EvCdG): When failed root FREE retains BOTH a session (core_pb)
+     * AND LUT backing (lut_buf), ret_luts MUST already be published on nv_rs_retained_lut_list
+     * BEFORE ret is published on nv_rs_retained_session_list so a concurrent opener's single
+     * confirmed root FREE settles both records together. */
+    {
+        struct nv_rs_kms_device *dev_both = calloc(1, sizeof(*dev_both));
+        INIT_LIST_HEAD(&dev_both->link);
+        INIT_LIST_HEAD(&dev_both->closing_link);
+        INIT_LIST_HEAD(&dev_both->mem_list);
+        INIT_LIST_HEAD(&dev_both->retained_vram_list);
+        INIT_LIST_HEAD(&dev_both->retained_mem_list);
+        pthread_mutex_init(&dev_both->retained_mem_lock, NULL);
+        dev_both->refcount = 1;
+        dev_both->gpu_id = 0x102U;
+        dev_both->num_heads = 1U;
+        dev_both->h_client = 0xc1d00044U;
+        dev_both->hotplug_irq_slot = -1;
+        dev_both->heads[0].vblank_irq_slot = -1;
+        dev_both->core_pb.os_handle = (void *)0xdead2001;
+        dev_both->heads[0].lut_buf.os_handle = (void *)0xdead2002;
+        dev_both->session_retention = calloc(1, sizeof(*dev_both->session_retention));
+        dev_both->lut_retention = calloc(1, sizeof(*dev_both->lut_retention));
+        mock_root_free_status = 0x56U;
+        saw_session_pub_with_lut_already_present = false;
+        on_list_add_tail_hook = check_lut_published_before_session;
+        kms_close_device(dev_both);
+        on_list_add_tail_hook = NULL;
+        assert(saw_session_pub_with_lut_already_present);
+        /* Clean up both published records before Case 2. */
+        mock_root_free_status = 0U;
+        kms_retire_retained_luts();
+        assert(list_empty(&nv_rs_retained_lut_list));
+        {
+            struct nv_rs_kms_retained_session *s, *stmp;
+            list_for_each_entry_safe(s, stmp, &nv_rs_retained_session_list, link) {
+                list_del_init(&s->link);
+                free(s);
+            }
+        }
+    }
 
     /* 2. Real concurrent pthread handoff test: pause kms_close_device(0x100U) mid-drain BEFORE
      * kms_vrr_retain_pending_cleanups publishes the record, start kms_open_device(0x100U) on
@@ -5266,19 +5477,64 @@ static int mock_sg_free_calls = 0;
 static int mock_put_device_calls = 0;
 static int mock_put_page_calls = 0;
 static int mock_release_pin_calls = 0;
+static struct device *mock_expect_dma_dev = NULL;
+static struct sg_table *mock_expect_dma_sgt = NULL;
+static int mock_expect_dma_dir = DMA_TO_DEVICE;
+enum mock_rel_ev {
+    REL_EV_DMA_UNMAP = 1,
+    REL_EV_SG_FREE = 2,
+    REL_EV_PUT_DEV = 3,
+    REL_EV_PUT_PAGE = 4,
+    REL_EV_PIN = 5,
+};
+static int mock_rel_events[32];
+static u32 mock_rel_n = 0U;
+static void mock_rel_record(int ev) {
+    if (mock_rel_n < 32U)
+        mock_rel_events[mock_rel_n++] = ev;
+}
+static int mock_rel_first_index(int ev) {
+    for (u32 i = 0; i < mock_rel_n; i++) {
+        if (mock_rel_events[i] == ev)
+            return (int)i;
+    }
+    return -1;
+}
 static inline void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt, int dir, unsigned long attrs) {
-    (void)dev; (void)sgt; (void)dir; (void)attrs;
+    (void)attrs;
+    if (mock_expect_dma_dev != NULL) {
+        assert(dev == mock_expect_dma_dev);
+        assert(sgt == mock_expect_dma_sgt);
+        assert(dir == mock_expect_dma_dir);
+    }
+    mock_rel_record(REL_EV_DMA_UNMAP);
     mock_dma_unmap_sgt_calls++;
 }
-static inline void sg_free_table(struct sg_table *sgt) { (void)sgt; mock_sg_free_calls++; }
+static inline void sg_free_table(struct sg_table *sgt) {
+    if (mock_expect_dma_sgt != NULL)
+        assert(sgt == mock_expect_dma_sgt);
+    mock_rel_record(REL_EV_SG_FREE);
+    mock_sg_free_calls++;
+}
 static inline void put_device(struct device *dev) {
     assert(dev && dev->refs > 0);
+    if (mock_expect_dma_dev != NULL)
+        assert(dev == mock_expect_dma_dev);
     dev->refs--;
+    mock_rel_record(REL_EV_PUT_DEV);
     mock_put_device_calls++;
 }
-static inline void put_page(struct page *p) { (void)p; mock_put_page_calls++; }
+static inline void put_page(struct page *p) {
+    (void)p;
+    mock_rel_record(REL_EV_PUT_PAGE);
+    mock_put_page_calls++;
+}
 static inline void kvfree(void *p) { free(p); }
-static inline void nv_rs_rmapi_os_release_kms_pages(u64 tok) { (void)tok; mock_release_pin_calls++; }
+static inline void nv_rs_rmapi_os_release_kms_pages(u64 tok) {
+    (void)tok;
+    mock_rel_record(REL_EV_PIN);
+    mock_release_pin_calls++;
+}
 struct nv_rs_modeset_parked_sysmem {
     u32 gpu_id;
     u32 h_client;
@@ -5572,6 +5828,17 @@ static bool kms_vrr_teardown_rm_and_dp(struct nv_rs_kms_device *dev, u32 dpy_id,
     if (mock_fail_vrr_all)
         return false;
     return dpy_id != mock_fail_vrr_dpy;
+}
+static bool mock_fail_dsc_teardown = false;
+static int mock_dsc_teardown_calls = 0;
+static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {
+    mock_dsc_teardown_calls++;
+    if (mock_fail_dsc_teardown)
+        return false;
+    dev->dsc_teardown_sink_mask &= ~dpy_id;
+    dev->dsc_teardown_fec_mask &= ~dpy_id;
+    dev->dsc_teardown_fec_ready_mask &= ~dpy_id;
+    return true;
 }
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool on) {
     (void)dev; (void)dpy_id; (void)on;
@@ -6206,7 +6473,11 @@ int main(void) {
         mock_pwr_off_calls = 0;
         memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
 
-        /* 11a: Main exit drain path (gpu 0x710, dpy 0x04 has sink+fec+power_off). */
+        /* 11a: Main exit drain path when DSC/FEC teardown fails (gpu 0x710, dpy 0x04
+         * has sink+fec+power_off): bits stay set, power-off stays deferred, and all
+         * prerequisites are parked for reload. */
+        mock_fail_dsc_teardown = true;
+        mock_dsc_teardown_calls = 0;
         nv_rs_retained_dsc_cleanups[0].active = true;
         nv_rs_retained_dsc_cleanups[0].gpu_id = 0x710U;
         nv_rs_retained_dsc_cleanups[0].sink_mask = 0x04U;
@@ -6214,6 +6485,8 @@ int main(void) {
         nv_rs_retained_dsc_cleanups[0].fec_ready_mask = 0x04U;
         nv_rs_retained_dsc_cleanups[0].power_off_mask = 0x04U;
         kms_vrr_drain_and_park_at_exit();
+        mock_fail_dsc_teardown = false;
+        assert(mock_dsc_teardown_calls == 1);
         /* Must NOT power off while DSC/FEC cleanup is still pending! */
         assert(mock_pwr_off_calls == 0);
         memset(&dev_reload, 0, sizeof(dev_reload));
@@ -6224,6 +6497,29 @@ int main(void) {
         assert(dev_reload.dsc_teardown_fec_ready_mask == 0x04U);
         assert(dev_reload.dsc_pending_power_off_mask == 0x04U);
         assert(dev_reload.vrr_pending_cleanups[0].dpy_id == 0U);
+
+        /* 11d (PRRT_kwDOV-kH5s7EvCdM): When DSC/FEC teardown succeeds at exit, pending
+         * DSC bits are cleared BEFORE the VRR drain so the display powers off at exit
+         * without parking anything. */
+        mock_fail_dsc_teardown = false;
+        mock_dsc_teardown_calls = 0;
+        mock_pwr_off_calls = 0;
+        nv_rs_retained_dsc_cleanups[0].active = true;
+        nv_rs_retained_dsc_cleanups[0].gpu_id = 0x713U;
+        nv_rs_retained_dsc_cleanups[0].sink_mask = 0x20U;
+        nv_rs_retained_dsc_cleanups[0].fec_mask = 0x20U;
+        nv_rs_retained_dsc_cleanups[0].fec_ready_mask = 0x20U;
+        nv_rs_retained_dsc_cleanups[0].power_off_mask = 0x20U;
+        kms_vrr_drain_and_park_at_exit();
+        assert(mock_dsc_teardown_calls == 1 && mock_pwr_off_calls == 1);
+        assert(count_core_parked(0x713U) == 0U);
+        memset(&dev_reload, 0, sizeof(dev_reload));
+        dev_reload.gpu_id = 0x713U;
+        kms_vrr_reclaim_parked_locked(&dev_reload, 0x713U);
+        assert(dev_reload.dsc_teardown_sink_mask == 0U &&
+               dev_reload.dsc_teardown_fec_mask == 0U &&
+               dev_reload.dsc_teardown_fec_ready_mask == 0U &&
+               dev_reload.dsc_pending_power_off_mask == 0U);
 
         /* 11b: Session-mask handoff (gpu 0x711, unquiesced h_client 0xc711, dpy 0x08). */
         sess = calloc(1, sizeof(*sess));
@@ -6310,7 +6606,13 @@ int main(void) {
         assert(nv_rs_modeset_dma_reclaim(0x720U) == 0U);
         assert(mock_dma_unmap_sgt_calls == 0 && !list_empty(&nv_rs_retained_sysmem_list));
 
-        /* Confirmed reclaim releases DMA, sg_table, device ref, pages, and pin token. */
+        /* Confirmed reclaim releases DMA, sg_table, device ref, pages, and pin token,
+         * with dma_unmap_sgtable(fake_dev, sgt, DMA_TO_DEVICE) strictly BEFORE sg_free,
+         * put_device, and put_page. */
+        mock_expect_dma_dev = &fake_dev;
+        mock_expect_dma_sgt = sgt;
+        mock_expect_dma_dir = DMA_TO_DEVICE;
+        mock_rel_n = 0U;
         mock_rm_free_op_expect_client = 0xc720U;
         mock_rm_free_op_status = 0U;
         assert(nv_rs_modeset_dma_reclaim(0x720U) == 1U);
@@ -6319,8 +6621,16 @@ int main(void) {
         assert(mock_dma_unmap_sgt_calls == 1 && mock_sg_free_calls == 1 &&
                mock_put_device_calls == 1 && mock_put_page_calls == 1 &&
                mock_release_pin_calls == 1 && fake_dev.refs == 1);
+        {
+            int i_unmap = mock_rel_first_index(REL_EV_DMA_UNMAP);
+            int i_sg = mock_rel_first_index(REL_EV_SG_FREE);
+            int i_dev = mock_rel_first_index(REL_EV_PUT_DEV);
+            int i_page = mock_rel_first_index(REL_EV_PUT_PAGE);
+            assert(i_unmap >= 0 && i_sg > i_unmap && i_dev > i_unmap && i_page > i_unmap);
+        }
 
-        /* Confirmed-teardown session (h_client == 0) releases immediately at unload without RM FREE. */
+        /* Confirmed-teardown session (h_client == 0) releases immediately at unload without RM FREE,
+         * still unmapping (fake_dev, sgt, DMA_TO_DEVICE) BEFORE sg_free, put_device, and put_page. */
         u32 free_ops_before_zero = mock_rm_free_op_calls;
         pg_arr = calloc(1, sizeof(*pg_arr));
         sgt = calloc(1, sizeof(*sgt));
@@ -6340,11 +6650,25 @@ int main(void) {
         ent->sysmem_park = calloc(1, sizeof(*ent->sysmem_park));
         list_add_tail(&ent->link, &sess->retained_mem_list);
         list_add_tail(&sess->link, &nv_rs_retained_session_list);
+        mock_expect_dma_dev = &fake_dev;
+        mock_expect_dma_sgt = sgt;
+        mock_expect_dma_dir = DMA_TO_DEVICE;
+        mock_rel_n = 0U;
         kms_vrr_drain_and_park_at_exit();
+        mock_expect_dma_dev = NULL;
+        mock_expect_dma_sgt = NULL;
         assert(mock_rm_free_op_calls == free_ops_before_zero);
-        assert(mock_dma_unmap_sgt_calls == 2 && mock_put_device_calls == 2 &&
-               mock_put_page_calls == 2 && mock_release_pin_calls == 2 &&
+        assert(mock_dma_unmap_sgt_calls == 2 && mock_sg_free_calls == 2 &&
+               mock_put_device_calls == 2 && mock_put_page_calls == 2 &&
+               mock_release_pin_calls == 2 &&
                fake_dev.refs == 0 && list_empty(&nv_rs_retained_sysmem_list));
+        {
+            int i_unmap = mock_rel_first_index(REL_EV_DMA_UNMAP);
+            int i_sg = mock_rel_first_index(REL_EV_SG_FREE);
+            int i_dev = mock_rel_first_index(REL_EV_PUT_DEV);
+            int i_page = mock_rel_first_index(REL_EV_PUT_PAGE);
+            assert(i_unmap >= 0 && i_sg > i_unmap && i_dev > i_unmap && i_page > i_unmap);
+        }
     }
     return 0;
 }
