@@ -1404,20 +1404,26 @@ static void kms_revoke_bar1(u32 gpu_id, bool include_static);
 static void nv_rs_ms_cb_remove(u32 gpu_id)
 {
 	struct nv_rs_kms_device *dev;
+	struct nv_rs_kms_device *live_devs[8];
+	u32 live_count = 0U, i;
 
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_remove)
 		nv_rs_drm_cbs.gpu_remove(gpu_id);
 	up_read(&nv_rs_drm_lifecycle_rwsem);
 	/* Drain any in-flight kms_open_device() (nv_rs_kms_open_lock -> nv_rs_kms_lock)
-	 * and any in-flight display BAR0 MMIO, then permanently gate future BAR0 MMIO
-	 * before pci_driver.c retires PCI ownership for this gpu_id (even if root
-	 * RM_FREE stayed unconfirmed). */
+	 * and any in-flight display BAR0 MMIO (including commit_lock holders such as
+	 * DRM commits, CRC captures, and NVKMS cursor/LUT ioctls), then permanently
+	 * gate future BAR0 MMIO before pci_driver.c retires PCI ownership for this
+	 * gpu_id (even if root RM_FREE stayed unconfirmed). */
 	mutex_lock(&nv_rs_kms_open_lock);
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
-		if (dev->gpu_id == gpu_id)
+		if (dev->gpu_id == gpu_id) {
 			dev->pci_removed = true;
+			if (live_count < ARRAY_SIZE(live_devs))
+				live_devs[live_count++] = dev;
+		}
 	}
 	{
 		unsigned long flags;
@@ -1434,6 +1440,13 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 			dev->pci_removed = true;
 	}
 	mutex_unlock(&nv_rs_kms_lock);
+	/* Holding nv_rs_kms_open_lock pins every entry collected from nv_rs_kms_devices
+	 * (kms_close_device takes nv_rs_kms_open_lock first), so cycling commit_lock
+	 * here follows nv_rs_kms_open_lock -> commit_lock without holding nv_rs_kms_lock. */
+	for (i = 0U; i < live_count; i++) {
+		mutex_lock(&live_devs[i]->commit_lock);
+		mutex_unlock(&live_devs[i]->commit_lock);
+	}
 	mutex_unlock(&nv_rs_kms_open_lock);
 
 	/* Wait for any in-flight final close on this GPU to finish its BAR0 MMIO
@@ -2865,7 +2878,7 @@ static void kms_defer_failed_rollback(struct nv_rs_kms_device *dev,
 }
 
 static void kms_retry_deferred_entries_impl(struct nv_rs_kms_device *dev,
-					    bool from_worker)
+					    bool from_worker, bool force)
 {
 	struct nv_rs_kms_mem_entry *entry, *tmp;
 	LIST_HEAD(pending);
@@ -2878,6 +2891,11 @@ static void kms_retry_deferred_entries_impl(struct nv_rs_kms_device *dev,
 	if (from_worker && !delayed_work_pending(&dev->deferred_free_work))
 		dev->deferred_free_armed = false;
 	if (list_empty(&dev->deferred_free_list)) {
+		mutex_unlock(&nv_rs_kms_lock);
+		return;
+	}
+	if (!from_worker && !force && dev->deferred_free_armed &&
+	    time_before(jiffies, dev->deferred_free_deadline)) {
 		mutex_unlock(&nv_rs_kms_lock);
 		return;
 	}
@@ -2919,7 +2937,7 @@ static void kms_retry_deferred_entries_impl(struct nv_rs_kms_device *dev,
 
 static void kms_retry_deferred_entries(struct nv_rs_kms_device *dev)
 {
-	kms_retry_deferred_entries_impl(dev, false);
+	kms_retry_deferred_entries_impl(dev, false, false);
 }
 
 static void kms_deferred_free_work_fn(struct work_struct *work)
@@ -2927,7 +2945,7 @@ static void kms_deferred_free_work_fn(struct work_struct *work)
 	struct nv_rs_kms_device *dev =
 		container_of(work, struct nv_rs_kms_device, deferred_free_work.work);
 
-	kms_retry_deferred_entries_impl(dev, true);
+	kms_retry_deferred_entries_impl(dev, true, true);
 }
 
 static void kms_stop_vblanks_and_irqs(struct nv_rs_kms_device *dev)
@@ -2935,11 +2953,12 @@ static void kms_stop_vblanks_and_irqs(struct nv_rs_kms_device *dev)
 	int i;
 
 	/* Serialize best-effort non-DSC head disable with kms_commit_head() /
-	 * kms_get_crc32() via nv_rs_kms_lock, then drop nv_rs_kms_lock BEFORE
-	 * unregistering IRQs or canceling vblank works to avoid inverting
-	 * vblank_deliver_lock -> nv_rs_kms_lock. Heads needing DSC quiesce are
-	 * handled in kms_close_device() with NvDisplay/sink teardown ordering. */
-	mutex_lock(&nv_rs_kms_lock);
+	 * kms_get_crc32() / NVKMS cursor & LUT ioctls via dev->commit_lock
+	 * (preserving commit_lock -> nv_rs_kms_lock inside kms_hw_disable_head),
+	 * then drop dev->commit_lock BEFORE unregistering IRQs or canceling vblank
+	 * works. Heads needing DSC quiesce are handled in kms_close_device() with
+	 * NvDisplay/sink teardown ordering. */
+	mutex_lock(&dev->commit_lock);
 	if (!dev->pci_removed &&
 	    (dev->hw_channels_ready || dev->hw_teardown_unconfirmed) &&
 	    dev->disp_bar0 && dev->core_pb.cpu_va) {
@@ -2958,7 +2977,7 @@ static void kms_stop_vblanks_and_irqs(struct nv_rs_kms_device *dev)
 			}
 		}
 	}
-	mutex_unlock(&nv_rs_kms_lock);
+	mutex_unlock(&dev->commit_lock);
 
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
 		atomic_set(&dev->heads[i].vblank_enabled, 0);
@@ -3247,7 +3266,7 @@ static int kms_quiesce_device(struct nv_rs_kms_device *dev)
 	kms_stop_vblanks_and_irqs(dev);
 	rc = kms_teardown_hw_client(dev);
 	if (rc == 0)
-		kms_retry_deferred_entries(dev);
+		kms_retry_deferred_entries_impl(dev, false, true);
 	mutex_unlock(&dev->teardown_lock);
 	return rc;
 }
@@ -7774,21 +7793,22 @@ static int kms_hw_disable_head(struct nv_rs_kms_device *dev, u32 head,
 		return -EBUSY;
 	}
 	if (prev_dpy != 0U) {
+		bool disconnected = kms_dp_is_disconnected(dev, prev_dpy);
+
 		if (hs->hw_dsc_enabled) {
 			/* Keep sink DSC / GPU FEC / FEC_READY teardown queued and
-			 * defer DPMS off until DSC teardown completes (matching
-			 * kms_hw_disable_head_commit), so retries after an
-			 * unconfirmed root RM_FREE never drop DSC cleanup or power
-			 * the sink off ahead of DPCD 0x00160/0x00120 writes. */
+			 * defer DPMS off (unless already confirmed disconnected) until
+			 * DSC teardown completes, matching kms_hw_disable_head_commit. */
 			kms_dp_mark_dsc_cleanup(dev, prev_dpy, prev_dpy, prev_dpy);
-			dev->dsc_pending_power_off_mask |= prev_dpy;
+			kms_dp_set_pending_power_off(dev, prev_dpy, true);
 			hs->hw_pending_cleanup_dpy_mask |= prev_dpy;
 			hs->hw_dsc_enabled = false;
 			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-		} else if (kms_set_monitor_power_gsp(dev, prev_dpy, false) != 0) {
+		} else if (!disconnected &&
+			   kms_set_monitor_power_gsp(dev, prev_dpy, false) != 0) {
 			/* Keep confirmed scanout stop separate so DRM releases the FB safely,
 			 * while recording failed monitor power-off for later close/retry. */
-			dev->dsc_pending_power_off_mask |= prev_dpy;
+			kms_dp_set_pending_power_off(dev, prev_dpy, true);
 			hs->hw_pending_cleanup_dpy_mask |= prev_dpy;
 		}
 	}
@@ -8902,6 +8922,7 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	if (!words)
 		return -ENOMEM;
 
+	mutex_lock(&dev->commit_lock);
 	mutex_lock(&nv_rs_kms_lock);
 	hs = &dev->heads[head];
 	if (readonly_probe || dev->pci_removed || !dev->disp_bar0 || !dev->hw_channels_ready ||
@@ -8909,6 +8930,7 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	    hs->crc_notifier_ctxdma == 0 || !hs->crc_notifier_buf.cpu_va ||
 	    dev->caps.core_channel_class >= 0xc97dU) {
 		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&dev->commit_lock);
 		kfree(words);
 		return -ENODEV;
 	}
@@ -8924,6 +8946,7 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	if (hs->hw_crc_disarm_pending &&
 	    !kms_hw_disarm_crc_sync(dev, head, hbase, core_ctrl)) {
 		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&dev->commit_lock);
 		kfree(words);
 		return -EBUSY;
 	}
@@ -8933,6 +8956,7 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 
 	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 64U)) {
 		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&dev->commit_lock);
 		kfree(words);
 		return -EBUSY;
 	}
@@ -8950,6 +8974,7 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	stop_ok = kms_hw_disarm_crc_sync(dev, head, hbase, core_ctrl);
 	if (!start_ok || !stop_ok) {
 		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&dev->commit_lock);
 		kfree(words);
 		return -EBUSY;
 	}
@@ -8964,12 +8989,14 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
 	rmb();
 	if (!(READ_ONCE(src[0]) & 1U)) {
 		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&dev->commit_lock);
 		kfree(words);
 		return -EBUSY;
 	}
 	for (i = 0; i < 336; i++)
 		words[i] = READ_ONCE(src[i]);
 	mutex_unlock(&nv_rs_kms_lock);
+	mutex_unlock(&dev->commit_lock);
 
 	rc = nv_rs_nvkms_decode_crc32_notifier(words, comp_crc, rg_crc, out_crc);
 	kfree(words);
@@ -14120,6 +14147,7 @@ static void kms_park_retained_device(struct nv_rs_kms_device *dev)
 		nv_rs_modeset_close_gpu(gpu_id, NULL);
 		dev->rm_open = false;
 	}
+	ida_destroy(&dev->fb_slot_ida);
 	kfree(dev);
 }
 

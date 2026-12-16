@@ -585,7 +585,7 @@ int run_tests(void) {
         stop_vbl_fn = extract_function(ms, "static void kms_stop_vblanks_and_irqs(")
         td_hw_fn = extract_function(ms, "static int kms_teardown_hw_client(")
         self.assertLess(
-            stop_vbl_fn.index("mutex_unlock(&nv_rs_kms_lock);"),
+            stop_vbl_fn.index("mutex_unlock(&dev->commit_lock);"),
             stop_vbl_fn.index("nv_rs_modeset_unregister_irq_callback("),
         )
         # #407 + Round-2: hw_quiescing stays true across kms_rm_free(h_client), root
@@ -859,22 +859,42 @@ static u8 fake_vram[0x4200];
 static struct nv_rs_kms_memory fake_mem;
 static int alloc_calls, free_calls, ioremap_calls, iounmap_calls, wmb_calls;
 static bool fail_alloc, fail_ioremap;
+static bool mapped_active, range_violation;
+static unsigned long mapped_size;
 
+static inline void check_vram_access(const volatile void *addr, size_t len) {{
+    uintptr_t base = (uintptr_t)fake_vram;
+    uintptr_t ptr = (uintptr_t)addr;
+    if (!mapped_active || ptr < base || (ptr - base) + len > mapped_size ||
+        (ptr - base) + len > sizeof(fake_vram))
+        range_violation = true;
+}}
 static inline void writel(u32 v, volatile void *addr) {{
-    memcpy((void *)addr, &v, sizeof(v));
+    check_vram_access(addr, sizeof(v));
+    if (!range_violation)
+        memcpy((void *)addr, &v, sizeof(v));
 }}
 static inline u32 readl(const volatile void *addr) {{
-    u32 v;
-    memcpy(&v, (const void *)addr, sizeof(v));
+    u32 v = 0;
+    check_vram_access(addr, sizeof(v));
+    if (!range_violation)
+        memcpy(&v, (const void *)addr, sizeof(v));
     return v;
 }}
 static inline void wmb(void) {{ wmb_calls++; }}
 static void *ioremap_wc(u64 phys, unsigned long sz) {{
-    (void)phys; (void)sz;
+    (void)phys;
     ioremap_calls++;
-    return fail_ioremap ? NULL : (void *)fake_vram;
+    if (fail_ioremap) return NULL;
+    mapped_size = sz;
+    mapped_active = true;
+    return (void *)fake_vram;
 }}
-static void iounmap(void *va) {{ (void)va; iounmap_calls++; }}
+static void iounmap(void *va) {{
+    (void)va;
+    mapped_active = false;
+    iounmap_calls++;
+}}
 
 static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev, u64 size,
                                                  u8 bl, u8 comp, u32 flags) {{
@@ -910,15 +930,19 @@ int run_lut_init_tests(u16 *out_base_rgb, u16 *out_olut_rgb) {{
     fake_mem.bar1_phys = 0x10000000ULL;
     alloc_calls = free_calls = ioremap_calls = iounmap_calls = wmb_calls = 0;
     fail_alloc = fail_ioremap = false;
+    mapped_active = range_violation = false;
+    mapped_size = 0UL;
 
     kms_init_default_lut(&dev);
     if (dev.default_lut != &fake_mem) return 1;
     if (alloc_calls != 1 || free_calls != 0 || ioremap_calls != 1 || iounmap_calls != 1 || wmb_calls != 1)
         return 2;
+    if (range_violation || mapped_active || mapped_size < (0x2100UL + 1029UL * 8UL))
+        return 10;
     for (i = 0; i < NVDISP_LUT_TOTAL_ENTRIES; i++) {{
         u16 b[4], o[4];
         memcpy(b, fake_vram + i * 8U, sizeof(b));
-        memcpy(o, fake_vram + NVDISP_LUT_OLUT_BYTE_OFFSET + i * 8U, sizeof(o));
+        memcpy(o, fake_vram + 0x2100U + i * 8U, sizeof(o));
         if (b[0] != b[1] || b[0] != b[2] || b[3] != 0U) return 3;
         if (o[0] != o[1] || o[0] != o[2] || o[3] != 0U) return 4;
         out_base_rgb[i] = b[0];
@@ -1058,6 +1082,7 @@ struct nv_rs_kms_device {{
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     u32 win_put[NV_RS_KMS_MAX_HEADS];
     bool win_ready[NV_RS_KMS_MAX_HEADS];
+    u32 dsc_disconnected_mask;
     u32 dsc_pending_power_off_mask;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 }};
@@ -1145,6 +1170,14 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy, bool
 }}
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *dev, u32 a, u32 b, u32 c) {{
     (void)dev; (void)a; (void)b; (void)c;
+}}
+static bool kms_dp_is_disconnected(const struct nv_rs_kms_device *dev, u32 dpy_id) {{
+    return (dev->dsc_disconnected_mask & dpy_id) != 0U;
+}}
+static void kms_dp_set_pending_power_off(struct nv_rs_kms_device *dev, u32 dpy_id, bool bump_gen) {{
+    (void)bump_gen;
+    if ((dev->dsc_disconnected_mask & dpy_id) == 0U)
+        dev->dsc_pending_power_off_mask |= dpy_id;
 }}
 
 {size_fn}
@@ -1297,6 +1330,25 @@ int run_tests(void) {{
     reset_counters();
     if (kms_hw_disable_head(&dev, 0, 0x2000U, &dummy_core_ctrl, &dummy_win_ctrl) != 0) return 31;
     if (core_kickoffs != 1 || win_kickoffs != 0 || core_idle_calls != 1 || win_idle_calls != 0) return 32;
+
+    /* 5b. PRRT_kwDOV-kH5s7E06Ow: confirmed-disconnected DSC and non-DSC sinks MUST NOT
+     * trigger monitor power-off or re-arm dsc_pending_power_off_mask on emergency disable. */
+    dev.dsc_disconnected_mask = 0x0800U;
+    dev.dsc_pending_power_off_mask = 0U;
+    dev.heads[0].hw_active = true;
+    dev.heads[0].hw_dsc_enabled = true;
+    dev.heads[0].hw_dpy_id = 0x0800U;
+    dev.heads[0].hw_sor = 0U;
+    reset_counters();
+    if (kms_hw_disable_head(&dev, 0, 0x2000U, &dummy_core_ctrl, &dummy_win_ctrl) != 0) return 45;
+    if (mon_power_off_calls != 0 || (dev.dsc_pending_power_off_mask & 0x0800U) != 0U) return 46;
+    dev.heads[0].hw_active = true;
+    dev.heads[0].hw_dsc_enabled = false;
+    dev.heads[0].hw_dpy_id = 0x0800U;
+    reset_counters();
+    if (kms_hw_disable_head(&dev, 0, 0x2000U, &dummy_core_ctrl, &dummy_win_ctrl) != 0) return 47;
+    if (mon_power_off_calls != 0 || (dev.dsc_pending_power_off_mask & 0x0800U) != 0U) return 48;
+    dev.dsc_disconnected_mask = 0U;
 
     /* 6. Modeset Step 0 (attach window owner) + Step 1 (blank + clear bypass 0x02ec=0x10) */
     dev.win_ready[0] = true;
@@ -1526,7 +1578,13 @@ int run_ops_test(void) {{
     memset(&ops, 0xaa, sizeof(ops));
     if (nv_rs_kms_get_ops_v2(&ops, 1U, sizeof(ops), sizeof(struct nv_rs_kms_head_commit)) != -EINVAL) return 1;
     if (nv_rs_kms_get_ops_v2(&ops, NV_RS_KMS_ABI_VERSION, sizeof(ops) - 8U, sizeof(struct nv_rs_kms_head_commit)) != -EINVAL) return 2;
-    if (ops.abi_version != 0xaaaaaaaaU) return 3; /* untouched on mismatch */
+    if (nv_rs_kms_get_ops_v2(&ops, NV_RS_KMS_ABI_VERSION, sizeof(ops), sizeof(struct nv_rs_kms_head_commit) - 1U) != -EINVAL) return 10;
+    {{
+        const u8 *raw = (const u8 *)&ops;
+        for (size_t k = 0; k < sizeof(ops); k++) {{
+            if (raw[k] != 0xaaU) return 3; /* untouched on mismatch */
+        }}
+    }}
     if (nv_rs_kms_get_ops_v2(&ops, NV_RS_KMS_ABI_VERSION, sizeof(ops), sizeof(struct nv_rs_kms_head_commit)) != 0) return 4;
     if (ops.abi_version != NV_RS_KMS_ABI_VERSION || ops.ops_size != (u32)sizeof(ops) ||
         ops.readonly_probe != 1U || !ops.prepare_scanout || !ops.import_dmabuf_dma || !ops.quiesce_device ||
@@ -1635,14 +1693,13 @@ struct nv_rs_prime_retain {{
 }};
 static int event_send_calls = 0;
 static int event_cancel_calls = 0;
-static int vblank_off_calls = 0;
 static inline void dma_fence_set_error(struct dma_fence *f, int err) {{ f->err = err; }}
 static inline void dma_fence_signal(struct dma_fence *f) {{ f->signaled++; }}
 static inline void dma_fence_put(struct dma_fence *f) {{ f->refs--; }}
 static inline void complete_all(struct completion *c) {{ c->done++; }}
 struct drm_device;
 struct drm_crtc;
-static inline void drm_crtc_vblank_off(struct drm_crtc *c) {{ (void)c; vblank_off_calls++; }}
+static inline void drm_crtc_vblank_off(struct drm_crtc *c) {{ (void)c; }}
 static inline void drm_event_cancel_free(struct drm_device *d, struct drm_pending_event *p) {{
     (void)d; (void)p; event_cancel_calls++;
 }}
@@ -1790,20 +1847,32 @@ static int wait_latch_rc = 0;
 static int wait_latch_calls = 0;
 static int poll_latch_rc = 0;
 static int poll_latch_calls = 0;
+static struct nv_rs_kms_memory *poll_latch_latched_mem = NULL;
+static int poll_latch_commit_seq[16];
+static int poll_latch_log_n = 0;
 static int commit_calls = 0;
+static u8 commit_log_tearing[16];
+static int commit_log_rc[16];
+static int commit_log_n = 0;
 static struct nv_rs_kms_memory *last_commit_primary_mem = NULL;
 static int last_commit_rc = 0;
 static int mock_commit_head(void *dev, const struct nv_rs_kms_head_commit *c) {{
+    int rc;
     (void)dev;
     commit_calls++;
     last_commit_primary_mem = c ? c->primary_mem : NULL;
     last_commit_tearing = c ? c->tearing : 0;
-    if (mock_reject_tearing_einval && c && c->tearing != 0) {{
-        last_commit_rc = -EINVAL;
-        return -EINVAL;
+    if (mock_reject_tearing_einval && c && c->tearing != 0)
+        rc = -EINVAL;
+    else
+        rc = commit_rc;
+    if (commit_log_n < 16) {{
+        commit_log_tearing[commit_log_n] = last_commit_tearing;
+        commit_log_rc[commit_log_n] = rc;
+        commit_log_n++;
     }}
-    last_commit_rc = commit_rc;
-    return commit_rc;
+    last_commit_rc = rc;
+    return rc;
 }}
 static int mock_quiesce_device(void *dev) {{
     (void)dev;
@@ -1820,6 +1889,10 @@ static int mock_wait_head_latched(void *dev, u32 head) {{
 static int mock_poll_head_latched(void *dev, u32 head) {{
     (void)dev; (void)head;
     poll_latch_calls++;
+    if (poll_latch_log_n < 16)
+        poll_latch_commit_seq[poll_latch_log_n++] = commit_calls;
+    if (poll_latch_latched_mem != NULL)
+        return (last_commit_primary_mem == poll_latch_latched_mem) ? 0 : -EAGAIN;
     return poll_latch_rc;
 }}
 static int mock_free_mem_rc = 0;
@@ -2472,6 +2545,13 @@ int run_pin_test(void) {{
                      * next nonblocking flip C arrives, superseding B must deliver B's OUT_FENCE
                      * normally (event_send_calls++) instead of cancelling it with -EAGAIN. */
                     {{
+                        struct nv_rs_kms_memory mem_b2 = {{ .is_vidmem = 1, .rm_ctxdma_handle = 0xb001U }};
+                        struct nv_rs_kms_memory mem_c2 = {{ .is_vidmem = 1, .rm_ctxdma_handle = 0xc001U }};
+                        struct nv_rs_drm_fb fb_b = {{ .base = *ps.fb, .prime_kms_mem = &mem_b2 }};
+                        struct nv_rs_drm_fb fb_c = {{ .base = *ps.fb, .prime_kms_mem = &mem_c2 }};
+                        fb_b.base.refs = 1;
+                        fb_c.base.refs = 1;
+                        struct drm_framebuffer *saved_ps_fb = ps.fb;
                         struct completion async_comp_b = {{ 0 }}, async_comp_c = {{ 0 }};
                         struct dma_fence async_fence_b = {{ .refs = 1 }}, async_fence_c = {{ .refs = 1 }};
                         struct drm_pending_vblank_event async_ev_b = {{
@@ -2490,10 +2570,13 @@ int run_pin_test(void) {{
                                 .fence = &async_fence_c,
                             }},
                         }};
+                        int commits_after_b;
+                        poll_latch_latched_mem = NULL;
                         poll_latch_rc = -EAGAIN;
                         event_send_calls = 0;
                         delivered_event_count = 0;
                         event_cancel_calls = 0;
+                        ps.fb = &fb_b.base;
                         ev_cs.base.event = &async_ev_b;
                         if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
                             return 69;
@@ -2502,12 +2585,28 @@ int run_pin_test(void) {{
                             dev3.crtcs[0].pending_event != &async_ev_b ||
                             async_comp_b.done != 1 || async_comp_b.released != 1)
                             return 70;
-                        /* B latches before retry worker runs, then flip C arrives. */
-                        poll_latch_rc = 0;
+                        commits_after_b = commit_calls;
+                        /* B latches before retry worker runs, then flip C (distinct backing) arrives.
+                         * Make the latch mock return 0 only while B is still the latest submission so
+                         * polling after C's commit_head would return -EAGAIN and fail the test! */
+                        poll_latch_log_n = 0;
+                        poll_latch_latched_mem = &mem_b2;
+                        ps.fb = &fb_c.base;
                         ev_cs.base.event = &async_ev_c;
                         if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
                             return 71;
                         nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
+                        poll_latch_latched_mem = NULL;
+                        poll_latch_rc = 0;
+                        /* C itself stays awaiting latch (since mock only matched mem_b); now C latches. */
+                        if (poll_latch_log_n < 1 || poll_latch_commit_seq[0] != commits_after_b ||
+                            commit_calls != commits_after_b + 1 ||
+                            event_send_calls != 1 || delivered_event_count != 1 ||
+                            delivered_events[0] != &async_ev_b ||
+                            event_cancel_calls != 0 ||
+                            dev3.crtcs[0].pending_event != &async_ev_c)
+                            return 72;
+                        nv_rs_drm_retry_active_retained(&dev3);
                         if (event_send_calls != 2 || delivered_event_count != 2 ||
                             delivered_events[0] != &async_ev_b ||
                             delivered_events[1] != &async_ev_c ||
@@ -2515,6 +2614,14 @@ int run_pin_test(void) {{
                             dev3.crtcs[0].pending_event != NULL ||
                             vblank_refcount != 0)
                             return 72;
+                        /* Restore saved_ps_fb cleanly and release C's pinned ref. */
+                        {{
+                            struct drm_framebuffer *dp = NULL, *dc = NULL;
+                            nv_rs_crtc_swap_pinned_fbs(&dev3.crtcs[0], saved_ps_fb, NULL, &dp, &dc);
+                            if (dp) drm_framebuffer_put(dp);
+                            if (dc) drm_framebuffer_put(dc);
+                        }}
+                        ps.fb = saved_ps_fb;
                     }}
                     /* Lock contention (-ENOLCK) on poll_head_latched during supersession MUST
                      * fall back to blocking wait_head_latched() rather than falsely cancelling
@@ -2681,6 +2788,7 @@ int run_pin_test(void) {{
                 if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
                     return 51;
                 commit_rc = 0;
+                commit_log_n = 0;
                 mock_reject_tearing_einval = true;
                 event_send_calls = 0;
                 event_cancel_calls = 0;
@@ -2688,7 +2796,10 @@ int run_pin_test(void) {{
                 nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
                 mock_reject_tearing_einval = false;
                 ev_cs.base.async_flip = false;
-                if (last_commit_tearing != 0 || dev3.crtcs[0].pending_flip_valid ||
+                if (commit_log_n != 2 ||
+                    commit_log_tearing[0] != 1 || commit_log_rc[0] != -EINVAL ||
+                    commit_log_tearing[1] != 0 || commit_log_rc[1] != 0 ||
+                    last_commit_tearing != 0 || dev3.crtcs[0].pending_flip_valid ||
                     dev3.crtcs[0].pending_event != NULL || dev3.crtcs[0].ilut_dirty ||
                     event_send_calls != 1 || event_cancel_calls != 0)
                     return 52;
@@ -2967,6 +3078,7 @@ static inline bool mod_delayed_work(void *wq, int *w, unsigned long d) {{
 }}
 
 static int live_tmp_handles = 0;
+static int tmp_free_attempts = 0;
 static u32 export_ctrl_st = 0;
 static u32 free_tmp_st = 0;
 static u32 free_root_st = 0;
@@ -2991,6 +3103,7 @@ static u32 kms_rm_free_status(u32 r, u32 p, u32 o) {{
     (void)p;
     if (o == r)
         return free_root_st;
+    tmp_free_attempts++;
     if (free_tmp_st == 0x57U) {{
         live_tmp_handles--;
         return 0x57U; /* NV_ERR_OBJECT_NOT_FOUND */
@@ -3038,25 +3151,35 @@ int run_r2_tests(void) {{
         defer_queue_calls != 1 || last_defer_delay != 50UL ||
         (dev.fb_slot_ida.bits[0] & (1ULL << 1)) == 0)
         return 2;
-    /* Foreground retry while initial 50 ms work is still pending does NOT advance backoff */
-    kms_retry_deferred_entries(&dev);
-    if (live_tmp_handles != 1 || !defer_work_pending || defer_queue_calls != 1 ||
-        dev.deferred_free_backoff_ms != 50U || last_defer_delay != 50UL ||
-        (dev.fb_slot_ida.bits[0] & (1ULL << 1)) == 0)
-        return 11;
+    /* Foreground retry while initial 50 ms deadline has NOT elapsed skips earlier entries (0 RM frees) */
+    {{
+        int tries_before = tmp_free_attempts;
+        kms_retry_deferred_entries(&dev);
+        if (tmp_free_attempts != tries_before ||
+            live_tmp_handles != 1 || !defer_work_pending || defer_queue_calls != 1 ||
+            dev.deferred_free_backoff_ms != 50U || last_defer_delay != 50UL ||
+            (dev.fb_slot_ida.bits[0] & (1ULL << 1)) == 0)
+            return 11;
+    }}
     /* Dispatching the pending 50 ms worker item while still busy doubles backoff 50 -> 100 ms */
     defer_work_pending = false;
-    kms_retry_deferred_entries_impl(&dev, true);
+    kms_retry_deferred_entries_impl(&dev, true, true);
     if (live_tmp_handles != 1 || !defer_work_pending || defer_queue_calls != 2 ||
         dev.deferred_free_backoff_ms != 100U || last_defer_delay != 100UL)
         return 12;
-    export_ctrl_st = 0x33U;
-    if (kms_export_dmabuf_sgt_fd(&dev, &sgt, 4096, 11, NULL, NULL, NULL) != -EINVAL) return 3;
-    if (live_tmp_handles != 2 || !list_empty(&dev.mem_list) ||
-        !defer_work_pending || dev.deferred_free_backoff_ms != 50U || last_defer_delay != 50UL ||
-        (dev.fb_slot_ida.bits[0] & ((1ULL << 1) | (1ULL << 2))) != ((1ULL << 1) | (1ULL << 2)))
-        return 4;
-    /* Once RM_FREE returns OBJECT_NOT_FOUND (0x57), retry clears deferred entries, releases slots & resets backoff */
+    /* Subsequent foreground export before deadline tries ONLY its own handle (1 RM free, not backlog!) */
+    {{
+        int tries_before = tmp_free_attempts;
+        export_ctrl_st = 0x33U;
+        if (kms_export_dmabuf_sgt_fd(&dev, &sgt, 4096, 11, NULL, NULL, NULL) != -EINVAL) return 3;
+        if (tmp_free_attempts != tries_before + 1 ||
+            live_tmp_handles != 2 || !list_empty(&dev.mem_list) ||
+            !defer_work_pending || dev.deferred_free_backoff_ms != 50U || last_defer_delay != 50UL ||
+            (dev.fb_slot_ida.bits[0] & ((1ULL << 1) | (1ULL << 2))) != ((1ULL << 1) | (1ULL << 2)))
+            return 4;
+    }}
+    /* Once jiffies reaches deadline and RM_FREE returns OBJECT_NOT_FOUND (0x57), retry clears deferred entries */
+    jiffies = dev.deferred_free_deadline;
     free_tmp_st = 0x57U;
     export_ctrl_st = 0;
     if (kms_export_dmabuf_sgt_fd(&dev, &sgt, 4096, 12, NULL, NULL, NULL) != 0) return 5;
@@ -3365,7 +3488,7 @@ int run_tests(void) {{
     /* 3. Worker retry once RM recovers frees nat and releases fb_slot 1, leaving pri on mem_list */
     rm_free_status = 0U;
     defer_pending = false;
-    kms_retry_deferred_entries_impl(&dev, true);
+    kms_retry_deferred_entries_impl(&dev, true, true);
     if (live_handles != 1 || !list_empty(&dev.deferred_free_list) ||
         (dev.fb_slot_ida.bits[0] & (1ULL << 1)) != 0 ||
         dev.mem_list.next != &pri->link)
@@ -3400,8 +3523,13 @@ int run_tests(void) {{
     writel_fake(NVDISP_WIN_ARMED_BAR0_BASE + NVDISP_WIN_SET_CTX_DMA_ISO0, 0x0U);
     if (kms_poll_head_latched_locked(&dev, 0) != -EAGAIN || !dev.heads[0].hw_win_latch_pending)
         return 7;
-    /* 4c. Window ARMED matches with GET == PUT -> Window latch clears, Core still pending */
+    /* 4b2. GET == PUT and ContextDma matches, but ARMED offset is still stale -> -EAGAIN */
     writel_fake(NVDISP_WIN_ARMED_BAR0_BASE + NVDISP_WIN_SET_CTX_DMA_ISO0, 0xaa0001U);
+    writel_fake(NVDISP_WIN_ARMED_BAR0_BASE + NVDISP_WIN_SET_OFFSET_ISO0, 0x08U);
+    if (kms_poll_head_latched_locked(&dev, 0) != -EAGAIN || !dev.heads[0].hw_win_latch_pending)
+        return 13;
+    /* 4c. Restore expected ARMED offset with GET == PUT -> Window latch clears, Core still pending */
+    writel_fake(NVDISP_WIN_ARMED_BAR0_BASE + NVDISP_WIN_SET_OFFSET_ISO0, 0x10U);
     if (kms_poll_head_latched_locked(&dev, 0) != -EAGAIN || dev.heads[0].hw_win_latch_pending ||
         !dev.heads[0].hw_cur_latch_pending)
         return 8;
@@ -3588,7 +3716,6 @@ struct nv_rs_kms_device {{
     int fb_slot_ida, scanout_bind_lock, commit_lock;
 }};
 static inline void kms_release_retained_mem_list(struct list_head *list) {{ (void)list; }}
-static inline void ida_init(int *ida) {{ (void)ida; }}
 static inline void ida_destroy(int *ida) {{ (void)ida; }}
 static inline void mutex_destroy(int *m) {{ (void)m; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre) {{
@@ -3785,8 +3912,6 @@ typedef int32_t s32;
 #define pr_warn(...) do {{ if (0) (void)printf(__VA_ARGS__); }} while (0)
 #define pr_warn_ratelimited(...) do {{ if (0) (void)printf(__VA_ARGS__); }} while (0)
 static inline u64 div_u64(u64 a, u32 b) {{ return a / b; }}
-static inline u32 readl(const volatile void *p) {{ (void)p; return 0U; }}
-static inline void writel(u32 v, volatile void *p) {{ (void)v; (void)p; }}
 
 {defines}
 
@@ -4226,7 +4351,12 @@ static void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt, int dir,
 static void sg_free_table(struct sg_table *sgt) {{ if (sgt) sg_free_cnt++; }}
 static void put_device(struct device *dev) {{
     if (page_put_cnt != 0 || pin_rel_cnt != 0) dma_unmap_before_page_put_ok = 0;
-    if (dev) {{ dev->ref--; dev_put_cnt++; }}
+    if (dev) {{
+        dev->ref--;
+        dev_put_cnt++;
+        if (dev->ref == 0)
+            free(dev);
+    }}
 }}
 static u32 mock_rm_free_st = 0x65U;
 struct mock_pin_entry {{
@@ -4347,6 +4477,7 @@ struct nv_rs_kms_device {{
     struct list_head mem_list, deferred_free_list, retained_mem_list;
     struct nv_rs_kms_retained_session *session_retention;
     struct nv_rs_modeset_retained_mem *exit_park;
+    int fb_slot_ida;
 }};
 
 static LIST_HEAD(nv_rs_retained_session_list);
@@ -4374,6 +4505,8 @@ static void kms_retire_retained_sessions(u32 g, bool f) {{ (void)g; (void)f; }}
 static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) {{ (void)m; }}
 static void nv_rs_modeset_bar1_unmap(u32 g, u64 c) {{ (void)g; (void)c; }}
 static void nv_rs_modeset_close_gpu(u32 g, void *sp) {{ (void)g; (void)sp; }}
+static int ida_destroy_calls = 0;
+static void ida_destroy(int *ida) {{ (void)ida; ida_destroy_calls++; }}
 static void kms_free_mem_entry_shell(struct nv_rs_kms_mem_entry *e) {{ free(e->park); free(e); }}
 
 static void kms_retire_retained_devices(u32 g, bool f) {{
@@ -4457,7 +4590,7 @@ int run_tests(void) {{
     d->dsc_pending_power_off_mask = 0x800U;
     list_add_tail(&d->link, &nv_rs_kms_retained_devices);
     nv_rs_modeset_exit();
-    if (!list_empty(&nv_rs_kms_retained_devices)) return 1;
+    if (!list_empty(&nv_rs_kms_retained_devices) || ida_destroy_calls != 1) return 1;
     if (list_empty(&nv_rs_retained_dma_list) || list_empty(&nv_rs_retained_mem_list)) return 2;
     if (!nv_rs_modeset_has_unquiesced_parked(0x10U)) return 21;
     if (dma_freed_cnt != 0 || vram_freed_cnt != 0 || page_put_cnt != 0 || pin_rel_cnt != 0) return 3;
@@ -5012,6 +5145,14 @@ static bool kms_has_closing_device(u32 gpu_id) {{
     }}
     return false;
 }}
+static bool kms_dp_is_disconnected(const struct nv_rs_kms_device *d, u32 dpy_id) {{
+    (void)d; (void)dpy_id;
+    return false;
+}}
+static void kms_dp_set_pending_power_off(struct nv_rs_kms_device *d, u32 dpy_id, bool bump_gen) {{
+    (void)bump_gen;
+    d->dsc_pending_power_off_mask |= dpy_id;
+}}
 
 {rm_conf_fn}
 {needs_q_fn}
@@ -5413,7 +5554,6 @@ struct nv_rs_kms_device {{
     int fb_slot_ida, scanout_bind_lock, commit_lock;
 }};
 static inline void kms_release_retained_mem_list(struct list_head *list) {{ (void)list; }}
-static inline void ida_init(int *ida) {{ (void)ida; }}
 static inline void ida_destroy(int *ida) {{ (void)ida; }}
 static inline void mutex_destroy(int *m) {{ (void)m; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre) {{
@@ -5699,7 +5839,6 @@ struct nv_rs_kms_device {{
     int fb_slot_ida, scanout_bind_lock, commit_lock;
 }};
 static inline void kms_release_retained_mem_list(struct list_head *list) {{ (void)list; }}
-static inline void ida_init(int *ida) {{ (void)ida; }}
 static inline void ida_destroy(int *ida) {{ (void)ida; }}
 static inline void mutex_destroy(int *m) {{ (void)m; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre) {{
