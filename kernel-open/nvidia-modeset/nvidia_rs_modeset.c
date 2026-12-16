@@ -2517,6 +2517,15 @@ static void kms_vrr_reclaim_parked_locked(struct nv_rs_kms_device *dev, u32 gpu_
 				} else {
 					kms_dp_retain_masks_locked(gpu_id, dsc_sink, dsc_fec,
 								   dsc_fec_ready, 0U);
+					if (dev && slot.power_off_pending && slot.dpy_id != 0U) {
+						u32 adopt_head = slot.head;
+
+						if (adopt_head >= dev->num_heads ||
+						    adopt_head >= NV_RS_KMS_MAX_HEADS)
+							adopt_head = 0U;
+						dev->heads[adopt_head].hw_pending_cleanup_dpy_mask |=
+							slot.dpy_id;
+					}
 				}
 			}
 		}
@@ -2557,10 +2566,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
 			    !(gpu_bound && existing->is_placeholder)) {
-				if (existing->h_client != 0U) {
+				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
-					kms_vrr_adopt_retained_cleanups_locked(existing);
-				}
 				existing->refcount++;
 				mutex_unlock(&nv_rs_kms_lock);
 				*out_dev = existing;
@@ -2583,10 +2590,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
 			    !(gpu_bound && existing->is_placeholder)) {
-				if (existing->h_client != 0U) {
+				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
-					kms_vrr_adopt_retained_cleanups_locked(existing);
-				}
 				existing->refcount++;
 				mutex_unlock(&nv_rs_kms_lock);
 				mutex_unlock(&nv_rs_kms_open_lock);
@@ -8435,6 +8440,10 @@ static bool kms_vrr_adopt_slot_locked(struct nv_rs_kms_device *dev,
 	if (dst->power_off_pending &&
 	    (dst->head >= dev->num_heads || dst->head >= NV_RS_KMS_MAX_HEADS))
 		dst->head = 0U;
+	if (dst->power_off_pending && dst->dpy_id != 0U &&
+	    ((dev->dsc_teardown_sink_mask | dev->dsc_teardown_fec_mask |
+	      dev->dsc_teardown_fec_ready_mask) & dst->dpy_id) != 0U)
+		dev->heads[dst->head].hw_pending_cleanup_dpy_mask |= dst->dpy_id;
 	if (dst->vrr_pending && dst->has_vrr_head &&
 	    (dst->vrr_head >= dev->num_heads || dst->vrr_head >= NV_RS_KMS_MAX_HEADS))
 		dst->vrr_head = 0U;
@@ -8929,6 +8938,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			u64 addr = is_vid ? (commit->primary_mem->vram_offset + commit->fb_offset)
 					  : (commit->primary_dma_addr + commit->fb_offset);
 
+			if (!is_vid && commit->primary_dma_addr == 0ULL)
+				return -EINVAL;
 			if (addr == 0ULL)
 				return -EINVAL;
 		} else if (!commit->primary_mem || commit->primary_mem->rm_ctxdma_handle == 0U) {
@@ -9618,7 +9629,8 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 		mutex_unlock(&nv_rs_kms_lock);
 	}
 	mutex_unlock(&dev->commit_lock);
-	if (ret == 0 && wait_win_ctrl && !nvdisp_pb_wait_idle(wait_win_ctrl, wait_win_put))
+	if ((ret == 0 || state_applied) && wait_win_ctrl &&
+	    !nvdisp_pb_wait_idle(wait_win_ctrl, wait_win_put))
 		return -ETIMEDOUT;
 	return ret;
 }

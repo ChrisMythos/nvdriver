@@ -442,6 +442,7 @@ struct nv_rs_drm_crtc {
 	bool pending_color_valid;
 	struct drm_pending_vblank_event *pending_flip_event;
 	struct drm_framebuffer *hw_scanout_fb;
+	bool pending_detach_confirmed;
 	struct drm_framebuffer *pending_flip_old_fbs[NV_RS_CRTC_MAX_PENDING_FLIP_FBS];
 	u32 pending_flip_old_fb_count;
 	struct delayed_work flip_latch_work;
@@ -3801,12 +3802,27 @@ static void nv_rs_crtc_cancel_failed_event(struct drm_crtc *crtc,
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		return;
 	}
+	fence = ev->base.fence;
+	ev->base.fence = NULL;
+	if (ev->base.file_priv) {
+		/* Commit requested both PAGE_FLIP_EVENT and OUT_FENCE_PTR on the same
+		 * event object: error-signal the detached out-fence, then deliver the
+		 * page-flip event (settling flip_done once). */
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		if (fence) {
+			dma_fence_set_error(fence, err ? err : -EIO);
+			dma_fence_signal(fence);
+			dma_fence_put(fence);
+		}
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		drm_crtc_send_vblank_event(crtc, ev);
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		return;
+	}
 	comp = ev->base.completion;
 	comp_release = ev->base.completion_release;
 	ev->base.completion = NULL;
 	ev->base.completion_release = NULL;
-	fence = ev->base.fence;
-	ev->base.fence = NULL;
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 
 	if (fence) {
@@ -4103,7 +4119,8 @@ static void nv_rs_crtc_flip_latch_work_fn(struct work_struct *work)
 	mutex_lock(&nv_crtc->cursor_lock);
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	if (!nv_crtc->pending_flip_event && nv_crtc->pending_flip_old_fb_count == 0 &&
-	    !(READ_ONCE(nv_dev->removing) && nv_crtc->hw_scanout_fb)) {
+	    !((READ_ONCE(nv_dev->removing) || nv_crtc->pending_detach_confirmed) &&
+	      nv_crtc->hw_scanout_fb)) {
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		mutex_unlock(&nv_crtc->cursor_lock);
 		return;
@@ -4145,12 +4162,18 @@ static void nv_rs_crtc_flip_latch_work_fn(struct work_struct *work)
 			deliver = (ev != NULL);
 		}
 		old_fb_count = nv_rs_crtc_take_flip_old_fbs_locked(nv_crtc, old_fbs);
-		if (READ_ONCE(nv_dev->removing) && nv_crtc->hw_scanout_fb) {
-			hw_fb = nv_rs_crtc_try_release_hw_scanout_fb_locked(nv_dev, nv_crtc, 0);
-			if (nv_crtc->hw_scanout_fb &&
-			    !READ_ONCE(nv_rs_drm_exiting) && nv_rs_fence_wq)
-				queue_delayed_work(nv_rs_fence_wq, &nv_crtc->flip_latch_work,
-						   msecs_to_jiffies(2));
+		if (nv_crtc->hw_scanout_fb) {
+			if (nv_crtc->pending_detach_confirmed) {
+				hw_fb = nv_crtc->hw_scanout_fb;
+				nv_crtc->hw_scanout_fb = NULL;
+				nv_crtc->pending_detach_confirmed = false;
+			} else if (READ_ONCE(nv_dev->removing)) {
+				hw_fb = nv_rs_crtc_try_release_hw_scanout_fb_locked(nv_dev, nv_crtc, 0);
+				if (nv_crtc->hw_scanout_fb &&
+				    !READ_ONCE(nv_rs_drm_exiting) && nv_rs_fence_wq)
+					queue_delayed_work(nv_rs_fence_wq, &nv_crtc->flip_latch_work,
+							   msecs_to_jiffies(2));
+			}
 		}
 		mutex_unlock(&nv_crtc->cursor_lock);
 		if (ev) {
@@ -4169,7 +4192,8 @@ static void nv_rs_crtc_flip_latch_work_fn(struct work_struct *work)
 	}
 	if (rc == -EAGAIN && !READ_ONCE(nv_rs_drm_exiting) && nv_rs_fence_wq &&
 	    (nv_crtc->pending_flip_event || nv_crtc->pending_flip_old_fb_count > 0 ||
-	     (READ_ONCE(nv_dev->removing) && nv_crtc->hw_scanout_fb))) {
+	     ((READ_ONCE(nv_dev->removing) || nv_crtc->pending_detach_confirmed) &&
+	      nv_crtc->hw_scanout_fb))) {
 		queue_delayed_work(nv_rs_fence_wq, &nv_crtc->flip_latch_work,
 				   msecs_to_jiffies(2));
 		mutex_unlock(&nv_crtc->cursor_lock);
@@ -4183,8 +4207,13 @@ static void nv_rs_crtc_flip_latch_work_fn(struct work_struct *work)
 			cancel_rc = rc;
 		}
 		old_fb_count = nv_rs_crtc_take_flip_old_fbs_locked(nv_crtc, old_fbs);
-		if (READ_ONCE(nv_dev->removing))
+		if (nv_crtc->pending_detach_confirmed && nv_crtc->hw_scanout_fb) {
+			hw_fb = nv_crtc->hw_scanout_fb;
+			nv_crtc->hw_scanout_fb = NULL;
+			nv_crtc->pending_detach_confirmed = false;
+		} else if (READ_ONCE(nv_dev->removing)) {
 			hw_fb = nv_rs_crtc_try_release_hw_scanout_fb_locked(nv_dev, nv_crtc, rc);
+		}
 	} else if (!ev) {
 		ev = nv_rs_crtc_take_pending_flip_event_locked(crtc);
 		cancel_rc = -ENODEV;
@@ -4253,6 +4282,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 			nv_rs_crtc_take_flip_old_fbs_locked(nv_crtc, pending_flip_fbs);
 		hw_fb = nv_crtc->hw_scanout_fb;
 		nv_crtc->hw_scanout_fb = NULL;
+		nv_crtc->pending_detach_confirmed = false;
 	} else {
 		int idle_rc = nv_kms.poll_win_idle ?
 			nv_kms.poll_win_idle(nv_dev->kms_dev, nv_crtc->head) : 0;
@@ -4264,14 +4294,19 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 			if (idle_rc != 0 || disable_detached) {
 				hw_fb = nv_crtc->hw_scanout_fb;
 				nv_crtc->hw_scanout_fb = NULL;
+				nv_crtc->pending_detach_confirmed = false;
 			}
-		} else if (READ_ONCE(nv_dev->removing)) {
-			pending_flip = nv_rs_crtc_take_pending_flip_event_locked(crtc);
+		} else {
+			if (disable_detached && nv_crtc->hw_scanout_fb)
+				nv_crtc->pending_detach_confirmed = true;
+			if (READ_ONCE(nv_dev->removing))
+				pending_flip = nv_rs_crtc_take_pending_flip_event_locked(crtc);
 		}
 		if (!READ_ONCE(nv_rs_drm_exiting) && nv_rs_fence_wq &&
 		    (nv_crtc->pending_flip_event ||
 		     nv_crtc->pending_flip_old_fb_count > 0 ||
-		     (READ_ONCE(nv_dev->removing) && nv_crtc->hw_scanout_fb))) {
+		     ((READ_ONCE(nv_dev->removing) || nv_crtc->pending_detach_confirmed) &&
+		      nv_crtc->hw_scanout_fb))) {
 			queue_delayed_work(nv_rs_fence_wq, &nv_crtc->flip_latch_work,
 					   msecs_to_jiffies(2));
 		}
@@ -4550,6 +4585,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				nv_crtc->vrr_enabled = want_vrr;
 				nv_crtc->vrr_submitted = want_vrr;
 				if (commit_has_surface) {
+					nv_crtc->pending_detach_confirmed = false;
 					had_prev_hw_fb = (nv_crtc->hw_scanout_fb != NULL);
 					old_hw_fb = nv_rs_crtc_swap_hw_scanout_fb_locked(
 						nv_crtc, new_fb, win_idle);
@@ -4629,6 +4665,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				nv_rs_crtc_settle_color_event(crtc, settled, settle_cancel,
 							      settle_err);
 			} else if (color_rc == -EBUSY &&
+				   !READ_ONCE(nv_dev->removing) && nv_rs_fence_wq &&
 				   nv_rs_crtc_build_color_req(nv_crtc, crtc_state,
 							      &nv_crtc->pending_color_req) == 0) {
 				/* Hold the completion event until deferred retry actually applies
