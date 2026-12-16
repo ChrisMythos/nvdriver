@@ -10190,6 +10190,27 @@ out_unlock:
 	return rc;
 }
 
+static int kms_poll_win_idle(struct nv_rs_kms_device *dev, u32 head)
+{
+	void __iomem *win_ctrl;
+	u32 get;
+	bool idle;
+
+	if (!dev || head >= NV_RS_KMS_MAX_HEADS)
+		return -EINVAL;
+	if (!mutex_trylock(&nv_rs_kms_lock))
+		return -EAGAIN;
+	if (!dev->hw_channels_ready || !dev->win_ready[head] || !dev->disp_bar0) {
+		mutex_unlock(&nv_rs_kms_lock);
+		return -ENODEV;
+	}
+	win_ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
+	get = readl(win_ctrl + 4U);
+	idle = (get == dev->win_put[head]);
+	mutex_unlock(&nv_rs_kms_lock);
+	return idle ? 0 : -EAGAIN;
+}
+
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size)
 {
@@ -10238,6 +10259,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->prepare_scanout         = kms_prepare_scanout;
 	out_ops->get_head_features       = kms_get_head_features;
 	out_ops->set_lut                 = kms_set_lut;
+	out_ops->poll_win_idle           = kms_poll_win_idle;
 	return 0;
 }
 EXPORT_SYMBOL(nv_rs_kms_get_ops_v2);

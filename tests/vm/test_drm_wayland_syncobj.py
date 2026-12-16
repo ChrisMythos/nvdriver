@@ -929,6 +929,8 @@ struct nv_rs_drm_crtc {
     struct delayed_work color_retry_work;
     u32 color_retry_attempts;
     bool pending_color_valid;
+    struct drm_pending_vblank_event *pending_flip_event;
+    struct delayed_work flip_latch_work;
 };
 struct nv_rs_drm_connector {
     struct drm_connector base;
@@ -1026,11 +1028,17 @@ static int mock_set_lut(void *dev, const struct nv_rs_kms_color_state *c) {
     set_lut_calls++;
     return mock_set_lut_rc;
 }
+static int mock_poll_win_idle_rc = 0;
+static int mock_poll_win_idle(void *dev, u32 head) {
+    (void)dev; (void)head;
+    return mock_poll_win_idle_rc;
+}
 static struct {
     int (*commit_head)(void *, struct nv_rs_kms_head_commit *);
     int (*validate_mode)(void *, u32, u32, u32, const struct nv_rs_kms_mode_timings *, u32);
     int (*set_lut)(void *, const struct nv_rs_kms_color_state *);
-} nv_kms = { mock_commit_head, NULL, mock_set_lut };
+    int (*poll_win_idle)(void *, u32);
+} nv_kms = { mock_commit_head, NULL, mock_set_lut, mock_poll_win_idle };
 
 static int nv_rs_drm_validate_color_mgmt(u64 deg, u64 ctm, u64 gam) {
     if (deg && ((deg % 8) != 0 || (deg / 8) > 1024)) return -EINVAL;
@@ -1314,6 +1322,76 @@ int main(void) {
             assert(event_sent_calls == sent_eo + 1 && event_canceled_calls == cancel_eo);
             assert(nv_crtc.color_dirty && nv_crtc.color_seq == seq_eo);
             mock_set_lut_rc = 0;
+        }
+
+        /* PRRT_kwDOV-kH5s7Eyi15: tearing flip -ETIMEDOUT (out_scanout_applied=1) + set_lut -EBUSY
+         * with an OUT_FENCE MUST NOT hand the event to color_retry_work (which would later signal
+         * success on the fence); color retry still runs while the fence immediately receives -ETIMEDOUT. */
+        {
+            struct completion to_comp = { 0 };
+            struct dma_fence to_fence = { .refs = 1 };
+            struct drm_pending_vblank_event to_ev = {
+                .base = { .completion = &to_comp, .completion_release = mock_comp_release, .fence = &to_fence },
+            };
+            int sent_to = event_sent_calls;
+            int cancel_to = event_canceled_calls;
+            st.crtc_state.async_flip = true;
+            st.crtc_state.color_mgmt_changed = true;
+            st.crtc_state.event = &to_ev;
+            mock_commit_rc = -ETIMEDOUT;
+            mock_commit_applied = 1;
+            mock_commit_scanout_applied = 1;
+            mock_set_lut_rc = -EBUSY;
+            last_queued_dwork = NULL;
+            nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+            assert(nv_crtc.pending_color_valid && nv_crtc.pending_color_event == NULL);
+            assert(to_fence.signaled && to_fence.err == -ETIMEDOUT && to_fence.refs == 0);
+            assert(to_comp.done == 1 && to_comp.released == 1);
+            assert(event_sent_calls == sent_to && event_canceled_calls == cancel_to + 1);
+            /* Color retry succeeding later must NOT deliver any event. */
+            mock_set_lut_rc = 0;
+            assert(last_queued_dwork == &nv_crtc.color_retry_work);
+            last_queued_dwork->work.func(&last_queued_dwork->work);
+            assert(!nv_crtc.pending_color_valid && !nv_crtc.color_dirty);
+            assert(event_sent_calls == sent_to);
+            st.crtc_state.async_flip = false;
+            st.crtc_state.color_mgmt_changed = false;
+            mock_commit_rc = 0;
+        }
+
+        /* PRRT_kwDOV-kH5s7Eyi17: event-only async flip hitting -ETIMEDOUT (out_scanout_applied=1)
+         * MUST NOT deliver completion before the Window channel latches; it stays pending while
+         * poll_win_idle returns -EAGAIN and delivers only once poll_win_idle returns 0. */
+        {
+            struct drm_pending_vblank_event latch_ev = {
+                .base = { .file_priv = (void *)0xcafe },
+            };
+            int sent_l = event_sent_calls;
+            int cancel_l = event_canceled_calls;
+            st.crtc_state.async_flip = true;
+            st.crtc_state.color_mgmt_changed = false;
+            st.crtc_state.event = &latch_ev;
+            mock_commit_rc = -ETIMEDOUT;
+            mock_commit_applied = 1;
+            mock_commit_scanout_applied = 1;
+            mock_poll_win_idle_rc = -EAGAIN;
+            last_queued_dwork = NULL;
+            nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+            assert(nv_crtc.pending_flip_event == &latch_ev);
+            assert(event_sent_calls == sent_l && event_canceled_calls == cancel_l);
+            assert(last_queued_dwork == &nv_crtc.flip_latch_work && last_queued_dwork->work.func != NULL);
+            /* Still busy (-EAGAIN): event stays pending and work reschedules. */
+            last_queued_dwork = NULL;
+            nv_crtc.flip_latch_work.work.func(&nv_crtc.flip_latch_work.work);
+            assert(nv_crtc.pending_flip_event == &latch_ev);
+            assert(event_sent_calls == sent_l && last_queued_dwork == &nv_crtc.flip_latch_work);
+            /* Latched (0): event is delivered and cleared. */
+            mock_poll_win_idle_rc = 0;
+            nv_crtc.flip_latch_work.work.func(&nv_crtc.flip_latch_work.work);
+            assert(nv_crtc.pending_flip_event == NULL);
+            assert(event_sent_calls == sent_l + 1 && event_canceled_calls == cancel_l);
+            st.crtc_state.async_flip = false;
+            mock_commit_rc = 0;
         }
 
         /* Core-only VRR enable submission (out_applied=1, out_scanout_applied=0, rc=-EBUSY):
@@ -1605,10 +1683,17 @@ int main(void) {
             setup_fn,
             flags=re.S,
         )
+        init_flip_m = re.search(
+            r"INIT_DELAYED_WORK\s*\(\s*&nv_dev->crtcs\[i\]\.flip_latch_work\s*,[^;]+;",
+            setup_fn,
+            flags=re.S,
+        )
         self.assertIsNotNone(init_work_m, "nv_rs_setup_kms_objects() must initialize color_retry_work")
+        self.assertIsNotNone(init_flip_m, "nv_rs_setup_kms_objects() must initialize flip_latch_work")
         init_work_helper = (
             "static void init_crtc_color_work_from_prod(struct nv_rs_drm_device *nv_dev, u32 i) {\n"
             f"    {init_work_m.group(0)}\n"
+            f"    {init_flip_m.group(0)}\n"
             "}\n"
         )
 
@@ -1621,10 +1706,11 @@ int main(void) {
                 extract_function(source, "static void nv_rs_crtc_cancel_failed_event("),
                 extract_function(source, "static struct drm_pending_vblank_event *\nnv_rs_crtc_take_pending_color_event_locked("),
                 extract_function(source, "static void nv_rs_crtc_settle_color_event("),
-                extract_function(source, "static void nv_rs_crtc_flush_pending_color_event("),
+                extract_function(source, "static struct drm_pending_vblank_event *\nnv_rs_crtc_take_pending_flip_event_locked("),
                 extract_function(source, "static int nv_rs_crtc_build_color_req("),
                 extract_function(source, "static noinline int nv_rs_crtc_apply_color_mgmt("),
                 extract_function(source, "static void nv_rs_crtc_color_retry_work_fn("),
+                extract_function(source, "static void nv_rs_crtc_flip_latch_work_fn("),
                 init_work_helper,
                 extract_function(source, "static void nv_rs_crtc_atomic_disable("),
                 extract_function(source, "static void nv_rs_crtc_atomic_flush("),

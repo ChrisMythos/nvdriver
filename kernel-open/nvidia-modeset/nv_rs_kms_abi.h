@@ -394,6 +394,7 @@ struct nv_rs_kms_ops {
 	u32 (*get_head_features)(struct nv_rs_kms_device *dev, u32 head);
 	int (*set_lut)(struct nv_rs_kms_device *dev,
 		       const struct nv_rs_kms_color_state *color);
+	int (*poll_win_idle)(struct nv_rs_kms_device *dev, u32 head);
 };
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
