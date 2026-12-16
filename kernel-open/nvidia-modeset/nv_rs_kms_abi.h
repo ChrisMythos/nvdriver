@@ -192,6 +192,12 @@ struct nv_rs_modeset_parked_sysmem {
  * exit cannot complete monitor-side teardown (or an unconfirmed RM root still
  * gates it). Pre-allocated per device cleanup slot so parking at module exit
  * requires zero allocation and cannot fail even under OOM. */
+struct nv_rs_modeset_parked_root {
+	u32 gpu_id;
+	u32 h_client;
+	struct list_head link;
+};
+
 struct nv_rs_modeset_parked_vrr {
 	u32 gpu_id;
 	u32 h_client; /* 0 = quiesced & ready to adopt/retry; nonzero = gated */
