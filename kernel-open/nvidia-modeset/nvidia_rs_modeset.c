@@ -1404,8 +1404,6 @@ static void kms_revoke_bar1(u32 gpu_id, bool include_static);
 static void nv_rs_ms_cb_remove(u32 gpu_id)
 {
 	struct nv_rs_kms_device *dev;
-	struct nv_rs_kms_device *live_devs[8];
-	u32 live_count = 0U, i;
 
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_remove)
@@ -1419,11 +1417,8 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 	mutex_lock(&nv_rs_kms_open_lock);
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
-		if (dev->gpu_id == gpu_id) {
+		if (dev->gpu_id == gpu_id)
 			dev->pci_removed = true;
-			if (live_count < ARRAY_SIZE(live_devs))
-				live_devs[live_count++] = dev;
-		}
 	}
 	{
 		unsigned long flags;
@@ -1440,12 +1435,16 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 			dev->pci_removed = true;
 	}
 	mutex_unlock(&nv_rs_kms_lock);
-	/* Holding nv_rs_kms_open_lock pins every entry collected from nv_rs_kms_devices
-	 * (kms_close_device takes nv_rs_kms_open_lock first), so cycling commit_lock
-	 * here follows nv_rs_kms_open_lock -> commit_lock without holding nv_rs_kms_lock. */
-	for (i = 0U; i < live_count; i++) {
-		mutex_lock(&live_devs[i]->commit_lock);
-		mutex_unlock(&live_devs[i]->commit_lock);
+	/* Holding nv_rs_kms_open_lock keeps nv_rs_kms_devices stable (both
+	 * kms_open_device() additions and kms_close_device() removals hold it),
+	 * so walking the list directly after releasing nv_rs_kms_lock drains
+	 * every matching live device with no fixed entry cap, following
+	 * nv_rs_kms_open_lock -> commit_lock. */
+	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+		if (dev->gpu_id == gpu_id) {
+			mutex_lock(&dev->commit_lock);
+			mutex_unlock(&dev->commit_lock);
+		}
 	}
 	mutex_unlock(&nv_rs_kms_open_lock);
 
