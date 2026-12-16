@@ -4154,6 +4154,17 @@ err_release:
 	return ret;
 }
 
+static bool kms_head_scanout_confirmed_stopped_locked(
+	const struct nv_rs_kms_device *dev, u32 head)
+{
+	const struct nv_rs_kms_head_state *hs;
+
+	if (!dev || head >= dev->num_heads || head >= NV_RS_KMS_MAX_HEADS)
+		return false;
+	hs = &dev->heads[head];
+	return !hs->hw_active && !hs->hw_scanout_armed && !hs->hw_detach_pending;
+}
+
 static void kms_retain_scanout_backing(struct nv_rs_kms_device *dev,
 				       u32 head,
 				       struct nv_rs_kms_memory *mem,
@@ -4166,6 +4177,12 @@ static void kms_retain_scanout_backing(struct nv_rs_kms_device *dev,
 	if (!dev)
 		return;
 	mutex_lock(&nv_rs_kms_lock);
+	/* Core detach already confirmed for this head (e.g. only post-detach DSC
+	 * or monitor power-off cleanup failed): never pin backing for a stopped head. */
+	if (kms_head_scanout_confirmed_stopped_locked(dev, head)) {
+		mutex_unlock(&nv_rs_kms_lock);
+		return;
+	}
 	if (mem) {
 		struct nv_rs_kms_mem_entry *entry =
 			container_of(mem, struct nv_rs_kms_mem_entry, mem);
@@ -7389,7 +7406,14 @@ static void kms_collect_recovered_scanout_backing_locked(
 	u32 stopped_mask = dev->detached_heads_since_reclaim;
 	struct nv_rs_kms_mem_entry *entry, *entry_tmp;
 	struct nv_rs_kms_prime_pin *pin, *pin_tmp;
+	u32 h;
 
+	/* Also include any head whose Core detach is already confirmed stopped so
+	 * a cleanup-only disable that sets no new detach bit still releases backing. */
+	for (h = 0; h < dev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
+		if (kms_head_scanout_confirmed_stopped_locked(dev, h))
+			stopped_mask |= (1U << h);
+	}
 	if (stopped_mask == 0U)
 		return;
 	dev->detached_heads_since_reclaim = 0U;

@@ -716,3 +716,196 @@ int main(void) {{
             subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input=harness, text=True, check=True)
             subprocess.run([probe], cwd=tmp, check=True, timeout=15)
+
+    def test_scanout_backing_releases_once_head_core_detach_confirmed(self) -> None:
+        src = SOURCE.read_text(encoding="utf-8")
+        stopped_fn = function(src, "static bool kms_head_scanout_confirmed_stopped_locked(")
+        retain_fn = function(src, "static void kms_retain_scanout_backing(")
+        collect_fn = function(src, "static void kms_collect_recovered_scanout_backing_locked(")
+        commit_fn = function(src, "static int kms_commit_head(")
+
+        harness = f"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define NV_RS_KMS_MAX_HEADS 4U
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+
+struct list_head {{ struct list_head *next, *prev; }};
+#define LIST_HEAD(name) struct list_head name = {{ &(name), &(name) }}
+static inline void INIT_LIST_HEAD(struct list_head *h) {{ h->next = h; h->prev = h; }}
+static inline bool list_empty(const struct list_head *h) {{ return h->next == h; }}
+static inline void list_add_tail(struct list_head *n, struct list_head *h) {{
+    n->prev = h->prev; n->next = h; h->prev->next = n; h->prev = n;
+}}
+static inline void list_del(struct list_head *e) {{ e->prev->next = e->next; e->next->prev = e->prev; }}
+static inline void list_del_init(struct list_head *e) {{ list_del(e); INIT_LIST_HEAD(e); }}
+#define list_for_each_entry_safe(pos, n, head, member) \\
+    for (pos = container_of((head)->next, __typeof__(*pos), member), \\
+         n = container_of(pos->member.next, __typeof__(*pos), member); \\
+         &pos->member != (head); \\
+         pos = n, n = container_of(n->member.next, __typeof__(*n), member))
+
+struct device {{ int refs; }};
+struct sg_table {{ int dummy; }};
+static struct device *get_device(struct device *d) {{ if (d) d->refs++; return d; }}
+typedef struct {{ unsigned int refs; }} refcount_t;
+static void refcount_inc(refcount_t *r) {{ r->refs++; }}
+
+static int nv_rs_kms_lock = 0;
+static void mutex_lock(int *m) {{ assert(*m == 0); (*m)++; }}
+static void mutex_unlock(int *m) {{ assert(*m == 1); (*m)--; }}
+
+struct nv_rs_kms_mode_timings {{ u32 pixel_clock_khz; }};
+struct nv_rs_kms_head_commit {{
+    u32 head, dpy_id;
+    u8 enable;
+    struct nv_rs_kms_mode_timings mode;
+}};
+struct nv_rs_kms_head_state {{
+    bool active, hw_active, hw_scanout_armed, hw_detach_pending, hw_disable_cleanup_pending;
+    u32 dpy_id;
+    u64 flip_seq;
+    struct nv_rs_kms_mode_timings mode;
+}};
+struct nv_rs_kms_memory {{ u32 refcount; }};
+struct nv_rs_kms_mem_entry {{
+    struct list_head link;
+    struct nv_rs_kms_memory mem;
+    bool retained_scanout;
+    u32 retained_scanout_head_mask;
+    struct sg_table *sysmem_dma_sgt;
+    struct device *sysmem_dma_dev;
+}};
+struct nv_rs_kms_prime_pin {{
+    struct list_head link;
+    refcount_t refs;
+    bool retained;
+    u32 retained_head_mask;
+}};
+struct nv_rs_kms_device {{
+    u32 h_client, num_heads;
+    u32 detached_heads_since_reclaim;
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+    struct list_head mem_list;
+    struct list_head retained_prime_pins;
+}};
+
+static int mock_hw_commit_rc = 0;
+static int mock_free_mem_calls = 0;
+static int mock_pin_put_calls = 0;
+static struct nv_rs_kms_mem_entry *mock_last_freed_mem = NULL;
+static struct nv_rs_kms_prime_pin *mock_last_put_pin = NULL;
+static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {{ (void)d; }}
+static int kms_hw_commit_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)c;
+    assert(nv_rs_kms_lock == 1);
+    return mock_hw_commit_rc;
+}}
+static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
+    (void)d;
+    assert(nv_rs_kms_lock == 0); /* Must release outside nv_rs_kms_lock */
+    mock_free_mem_calls++;
+    mock_last_freed_mem = e;
+}}
+static void kms_prime_pin_put(struct nv_rs_kms_prime_pin *p) {{
+    assert(nv_rs_kms_lock == 0); /* Must release outside nv_rs_kms_lock */
+    assert(p->refs.refs > 0);
+    p->refs.refs--;
+    mock_pin_put_calls++;
+    mock_last_put_pin = p;
+}}
+
+{stopped_fn}
+{retain_fn}
+{collect_fn}
+{commit_fn}
+
+int main(void) {{
+    struct nv_rs_kms_device dev;
+    struct device dma_dev = {{ .refs = 1 }};
+    struct sg_table sgt0 = {{ 1 }}, sgt1 = {{ 2 }};
+    struct sg_table *sgt_ptr = &sgt0;
+    struct nv_rs_kms_mem_entry mem0, mem1;
+    struct nv_rs_kms_prime_pin pin0, pin1;
+    struct nv_rs_kms_head_commit commit;
+
+    memset(&dev, 0, sizeof(dev));
+    dev.num_heads = 2U;
+    INIT_LIST_HEAD(&dev.mem_list);
+    INIT_LIST_HEAD(&dev.retained_prime_pins);
+
+    /* Case 1: Core detach already confirmed on head 0 (hw_disable_cleanup_pending=true,
+     * hw_active=hw_scanout_armed=hw_detach_pending=false): kms_retain_scanout_backing
+     * MUST NOT pin memory, PRIME, or consume dma_sgt_io! */
+    memset(&mem0, 0, sizeof(mem0));
+    INIT_LIST_HEAD(&mem0.link);
+    mem0.mem.refcount = 1U;
+    list_add_tail(&mem0.link, &dev.mem_list);
+    memset(&pin0, 0, sizeof(pin0));
+    INIT_LIST_HEAD(&pin0.link);
+    pin0.refs.refs = 1U;
+    dev.heads[0].hw_disable_cleanup_pending = true;
+    kms_retain_scanout_backing(&dev, 0U, &mem0.mem, &pin0, &sgt_ptr, &dma_dev);
+    assert(!mem0.retained_scanout && mem0.retained_scanout_head_mask == 0U && mem0.mem.refcount == 1U);
+    assert(!pin0.retained && pin0.retained_head_mask == 0U && pin0.refs.refs == 1U);
+    assert(sgt_ptr == &sgt0 && mem0.sysmem_dma_sgt == NULL && dma_dev.refs == 1);
+
+    /* Case 2: Both head 0 and head 1 have unconfirmed detach -> retention pins both.
+     * Then head 0 becomes confirmed stopped WITHOUT setting detached_heads_since_reclaim
+     * (e.g. cleanup-only disable retry), while head 1 remains hw_detach_pending=true.
+     * kms_commit_head() MUST release head 0's mem0/pin0 outside nv_rs_kms_lock and
+     * leave head 1's mem1/pin1 pinned! */
+    memset(&mem1, 0, sizeof(mem1));
+    INIT_LIST_HEAD(&mem1.link);
+    mem1.mem.refcount = 1U;
+    list_add_tail(&mem1.link, &dev.mem_list);
+    memset(&pin1, 0, sizeof(pin1));
+    INIT_LIST_HEAD(&pin1.link);
+    pin1.refs.refs = 1U;
+
+    dev.heads[0].hw_detach_pending = true;
+    dev.heads[1].hw_detach_pending = true;
+    kms_retain_scanout_backing(&dev, 0U, &mem0.mem, &pin0, &sgt_ptr, &dma_dev);
+    sgt_ptr = &sgt1;
+    kms_retain_scanout_backing(&dev, 1U, &mem1.mem, &pin1, &sgt_ptr, &dma_dev);
+    assert(mem0.retained_scanout && mem0.retained_scanout_head_mask == 1U && mem0.mem.refcount == 2U);
+    assert(pin0.retained && pin0.retained_head_mask == 1U && pin0.refs.refs == 2U);
+    assert(mem1.retained_scanout && mem1.retained_scanout_head_mask == 2U && mem1.mem.refcount == 2U);
+    assert(pin1.retained && pin1.retained_head_mask == 2U && pin1.refs.refs == 2U);
+
+    /* Simulate DRM having dropped its own FB ref so only KMS retention holds mem0/mem1. */
+    mem0.mem.refcount--;
+    mem1.mem.refcount--;
+
+    /* Head 0 is now confirmed stopped; detached_heads_since_reclaim == 0 (cleanup-only disable). */
+    dev.heads[0].hw_detach_pending = false;
+    dev.heads[0].hw_disable_cleanup_pending = false;
+    dev.detached_heads_since_reclaim = 0U;
+    memset(&commit, 0, sizeof(commit));
+    commit.head = 0U;
+    commit.enable = 0U;
+    mock_hw_commit_rc = 0;
+    assert(kms_commit_head(&dev, &commit) == 0);
+    assert(mock_free_mem_calls == 1 && mock_last_freed_mem == &mem0);
+    assert(mock_pin_put_calls == 1 && mock_last_put_pin == &pin0 && pin0.refs.refs == 1U);
+    assert(!mem0.retained_scanout && mem0.retained_scanout_head_mask == 0U && mem0.mem.refcount == 0U);
+    assert(!pin0.retained && pin0.retained_head_mask == 0U);
+    assert(mem1.retained_scanout && mem1.retained_scanout_head_mask == 2U && mem1.mem.refcount == 1U);
+    assert(pin1.retained && pin1.retained_head_mask == 2U && pin1.refs.refs == 2U);
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "scanout_backing_probe"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                           input=harness, text=True, check=True)
+            subprocess.run([probe], cwd=tmp, check=True, timeout=15)
