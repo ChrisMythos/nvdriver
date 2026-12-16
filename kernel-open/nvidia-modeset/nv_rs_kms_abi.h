@@ -391,6 +391,7 @@ struct nv_rs_kms_ops {
 	void (*release_issuer_permissions)(u64 issuer_id);
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
+	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
 	u32 (*get_head_features)(struct nv_rs_kms_device *dev, u32 head);
 	int (*set_lut)(struct nv_rs_kms_device *dev,
 		       const struct nv_rs_kms_color_state *color);

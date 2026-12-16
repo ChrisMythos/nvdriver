@@ -895,10 +895,19 @@ static int event_sent_calls = 0;
 static int event_canceled_calls = 0;
 static void *last_queued_wq = NULL;
 static struct delayed_work *last_queued_dwork = NULL;
+static const struct dma_fence *watched_queue_fence = NULL;
+static int watched_queue_fence_signaled = -1;
+static int watched_queue_fence_err = 0;
+static int watched_queue_fence_refs = -1;
 static inline bool mod_delayed_work(void *wq, struct delayed_work *dw, unsigned long d) {
     (void)d;
     last_queued_wq = wq;
     last_queued_dwork = dw;
+    if (watched_queue_fence) {
+        watched_queue_fence_signaled = watched_queue_fence->signaled;
+        watched_queue_fence_err = watched_queue_fence->err;
+        watched_queue_fence_refs = watched_queue_fence->refs;
+    }
     color_retry_queued++;
     return true;
 }
@@ -1848,7 +1857,18 @@ int main(void) {
                     mock_poll_win_idle_rc = -EAGAIN;
                     last_sent_event = NULL;
                     last_queued_dwork = NULL;
+                    watched_queue_fence = &mix_fence;
+                    watched_queue_fence_signaled = -1;
+                    watched_queue_fence_err = 0;
+                    watched_queue_fence_refs = -1;
                     nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+                    watched_queue_fence = NULL;
+                    /* PRRT_kwDOV-kH5s7E2aLE: out-fence MUST already be error-signaled BEFORE
+                     * flip_latch_work is scheduled (so worker can never expose PAGE_FLIP_EVENT
+                     * while out-fence still reports pending)! */
+                    assert(watched_queue_fence_signaled == 1 &&
+                           watched_queue_fence_err == -ETIMEDOUT &&
+                           watched_queue_fence_refs == 0);
                     /* Out-fence error-signaled immediately, while page-flip event stays parked! */
                     assert(mix_fence.signaled == 1 && mix_fence.err == -ETIMEDOUT && mix_fence.refs == 0);
                     assert(mix_ev.base.fence == NULL);
@@ -2103,6 +2123,8 @@ struct drm_ioctl_desc {
 static int nv_rs_drm_fops;
 static void nv_rs_drm_open(void) {}
 static void nv_rs_drm_postclose(void) {}
+static void nv_rs_drm_master_set(void) {}
+static void nv_rs_drm_master_drop(void) {}
 static void nv_rs_drm_release(void) {}
 static void drm_gem_prime_handle_to_fd(void) {}
 static void drm_gem_prime_fd_to_handle(void) {}
@@ -2112,6 +2134,8 @@ struct drm_driver {
     unsigned int driver_features;
     void (*open)(void);
     void (*postclose)(void);
+    void (*master_set)(void);
+    void (*master_drop)(void);
     void (*release)(void);
     const void *fops;
     const struct drm_ioctl_desc *ioctls;
