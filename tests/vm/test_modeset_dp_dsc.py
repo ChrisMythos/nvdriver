@@ -3812,6 +3812,7 @@ int main(void) {{
             source, "static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t    u32 head, u32 new_dpy_id)\n{"
         )
         disable_commit_fn = extract_function(source, "static int kms_hw_disable_head_commit(")
+        present_ctrl_fn = extract_function(source, "static inline u32 nvdisp_win_present_control(")
         commit_fn = extract_function(source, "static int kms_hw_commit_head(")
         harness = f"""
 #include <assert.h>
@@ -3876,7 +3877,10 @@ typedef int32_t s32;
 #define NVDISP_WIN_SET_OFFSET_ISO0 0x011cU
 #define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0120U
 #define NVDISP_WIN_SET_SIZE_OUT 0x0124U
-#define NVDISP_WIN_SET_CONTROL 0x0128U
+#define NVDISP_WIN_SET_CONTROL 0x0308U
+#define NVDISP_WIN_PRESENT_MIN_INTERVAL_1 0x00000001U
+#define NVDISP_WIN_PRESENT_BEGIN_NON_TEARING (0x0U << 4)
+#define NVDISP_WIN_PRESENT_BEGIN_IMMEDIATE (0x1U << 4)
 #define NVDISP_WIN_SET_COMP_CONTROL 0x02ecU
 #define NVDISP_WIN_SET_COMP_CONST_ALPHA 0x02f0U
 #define NVDISP_WIN_SET_COMP_FACTOR_SELECT 0x02f4U
@@ -3902,8 +3906,6 @@ typedef int32_t s32;
 #define pr_warn_ratelimited pr_warn
 static bool readonly_probe = false;
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
-static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
-static inline void writel(u32 v, void *p) {{ (void)v; (void)p; }}
 
 struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
@@ -4010,7 +4012,7 @@ static void kms_hw_push_win_update(struct nv_rs_kms_device *d, u32 h, u32 f, u32
 static bool nvdisp_poll_armed_eq(void *r, u32 m, u32 e) {{ (void)r; (void)m; (void)e; return true; }}
 static void kms_record_cur_latch_locked(const struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)hs; (void)c; }}
 static bool nvdisp_fourcc_is_fp16(u32 f) {{ (void)f; return false; }}
-static u32 nvdisp_win_present_control(bool t) {{ return t ? 1U : 0U; }}
+{present_ctrl_fn}
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{ (void)d; (void)hs; (void)pre_modeset; }}
 static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 head, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)head; (void)hs; (void)c; }}
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{

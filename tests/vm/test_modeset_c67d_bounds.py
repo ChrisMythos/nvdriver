@@ -257,6 +257,7 @@ static bool nvdisp_pb_make_room(void __iomem *c, struct nv_rs_modeset_dma_buf *p
     (void)c; (void)pb; (void)put; (void)n; return true;
 }}
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{
+    assert((m & 3U) == 0U);
     *put += 8U;
     if (pb->cpu_va == &core_pb_tag) {{
         if ((m / 4U) < (sizeof(core_payload) / sizeof(core_payload[0]))) {{

@@ -687,7 +687,19 @@ int run_tests(void) {
         )
         self.assertLess(
             cb_rem_fn.index("mutex_lock(&nv_rs_kms_lock);"),
-            cb_rem_fn.index("dev->pci_removed = true;"),
+            cb_rem_fn.index("WRITE_ONCE(dev->pci_removed, true);"),
+        )
+        # PRRT_kwDOV-kH5s7E231K: kms_commit_head keeps the brief tearing-flip Window GET
+        # poll inside dev->commit_lock and re-checks READ_ONCE(dev->pci_removed) so
+        # nv_rs_ms_cb_remove()'s commit_lock barrier drains every BAR0 MMIO read.
+        commit_head_fn = extract_function(ms, "static int kms_commit_head(")
+        self.assertLess(
+            commit_head_fn.index("if (ret == 0 && wait_win_ctrl && !READ_ONCE(dev->pci_removed))"),
+            commit_head_fn.index("mutex_unlock(&dev->commit_lock);"),
+        )
+        self.assertNotIn(
+            "nvdisp_pb_wait_idle",
+            commit_head_fn[commit_head_fn.index("mutex_unlock(&dev->commit_lock);"):],
         )
         self.assertIn("nv_rs_kms_closing_devices", cb_rem_fn)
         self.assertIn("nv_rs_kms_retained_devices", cb_rem_fn)
@@ -917,9 +929,13 @@ static void kms_abandon_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_me
 u16 eval_fp16(u32 i) {{ return nvdisp_unorm10_to_fp16(i); }}
 u16 eval_olut(u32 i) {{ return nvdisp_olut_unorm16(i); }}
 
-int run_lut_init_tests(u16 *out_base_rgb, u16 *out_olut_rgb) {{
+int run_lut_init_tests(u16 *out_base_rgb, u16 *out_olut_rgb, u32 out_cap) {{
     struct nv_rs_kms_device dev;
     u32 i;
+
+    if (NVDISP_LUT_TOTAL_ENTRIES > out_cap ||
+        (0x2100UL + (unsigned long)NVDISP_LUT_TOTAL_ENTRIES * 8UL) > sizeof(fake_vram))
+        return 11;
 
     /* 1. Happy path: populates base[0..1028] @ 0x0000 and output[0..1028] @ 0x2100 */
     memset(&dev, 0, sizeof(dev));
@@ -985,6 +1001,7 @@ int run_lut_init_tests(u16 *out_base_rgb, u16 *out_olut_rgb) {{
             lib.run_lut_init_tests.argtypes = [
                 ctypes.POINTER(ctypes.c_uint16),
                 ctypes.POINTER(ctypes.c_uint16),
+                ctypes.c_uint32,
             ]
             lib.run_lut_init_tests.restype = ctypes.c_int
 
@@ -1001,7 +1018,7 @@ int run_lut_init_tests(u16 *out_base_rgb, u16 *out_olut_rgb) {{
 
             base_arr = (ctypes.c_uint16 * 1029)()
             olut_arr = (ctypes.c_uint16 * 1029)()
-            self.assertEqual(lib.run_lut_init_tests(base_arr, olut_arr), 0)
+            self.assertEqual(lib.run_lut_init_tests(base_arr, olut_arr, 1029), 0)
             for h in range(4):
                 self.assertEqual(base_arr[h], 0)
                 self.assertEqual(olut_arr[h], 0)
@@ -1809,7 +1826,22 @@ static int vblank_refcount = 0;
 static int vblank_get_rc = 0;
 static int event_arm_calls = 0;
 static struct drm_pending_vblank_event *delivered_events[16];
+static struct dma_fence *delivered_event_fences[16];
 static int delivered_event_count = 0;
+static inline void mock_complete_delivered_event(struct drm_pending_vblank_event *e) {{
+    if (delivered_event_count < 16) {{
+        delivered_events[delivered_event_count] = e;
+        delivered_event_fences[delivered_event_count] = e ? e->base.fence : NULL;
+        delivered_event_count++;
+    }}
+    if (e && e->base.fence) {{
+        struct dma_fence *f = e->base.fence;
+        e->base.fence = NULL;
+        dma_fence_signal(f);
+        dma_fence_put(f);
+    }}
+    event_send_calls++;
+}}
 static inline int drm_crtc_vblank_get(struct drm_crtc *c) {{
     (void)c;
     if (vblank_get_rc != 0) return vblank_get_rc;
@@ -1822,15 +1854,11 @@ static inline void drm_crtc_arm_vblank_event(struct drm_crtc *c, struct drm_pend
     /* Linux drm_crtc_arm_vblank_event consumes the caller's vblank reference on delivery. */
     vblank_refcount--;
     event_arm_calls++;
-    if (delivered_event_count < 16)
-        delivered_events[delivered_event_count++] = e;
-    event_send_calls++;
+    mock_complete_delivered_event(e);
 }}
 static inline void drm_crtc_send_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *e) {{
     (void)c;
-    if (delivered_event_count < 16)
-        delivered_events[delivered_event_count++] = e;
-    event_send_calls++;
+    mock_complete_delivered_event(e);
 }}
 static bool modeset = true;
 static bool readonly_probe = false;
@@ -1846,6 +1874,7 @@ static u8 last_commit_tearing = 0;
 static int quiesce_rc = 0;
 static int wait_latch_rc = 0;
 static int wait_latch_calls = 0;
+static int wait_latch_commit_seq = -1;
 static int poll_latch_rc = 0;
 static int poll_latch_calls = 0;
 static struct nv_rs_kms_memory *poll_latch_latched_mem = NULL;
@@ -1885,6 +1914,7 @@ static int mock_quiesce_device(void *dev) {{
 static int mock_wait_head_latched(void *dev, u32 head) {{
     (void)dev; (void)head;
     wait_latch_calls++;
+    wait_latch_commit_seq = commit_calls;
     return wait_latch_rc;
 }}
 static int mock_poll_head_latched(void *dev, u32 head) {{
@@ -2513,6 +2543,7 @@ int run_pin_test(void) {{
                     poll_latch_rc = -EAGAIN;
                     poll_latch_calls = 0;
                     event_send_calls = 0;
+                    delivered_event_count = 0;
                     event_cancel_calls = 0;
                     ev_cs.base.async_flip = true;
                     ev_cs.base.event = &async_ev;
@@ -2526,21 +2557,31 @@ int run_pin_test(void) {{
                         vblank_refcount != 1 ||
                         async_ev.base.completion != NULL ||
                         async_comp.done != 1 || async_comp.released != 1 ||
+                        async_ev.base.fence != &async_fence ||
+                        async_fence.signaled != 0 || async_fence.refs != 1 ||
                         event_send_calls != 0 || event_cancel_calls != 0)
                         return 66;
                     /* While still pending, retry polls latch without re-calling commit_head. */
                     nv_rs_drm_retry_active_retained(&dev3);
                     if (commit_calls != 1 || !dev3.crtcs[0].pending_flip_awaiting_latch ||
+                        async_ev.base.fence != &async_fence ||
+                        async_fence.signaled != 0 || async_fence.refs != 1 ||
                         event_send_calls != 0 || event_cancel_calls != 0)
                         return 67;
-                    /* Once latched, retry delivers the OUT_FENCE-only event and drops vblank ref. */
+                    /* Once latched, retry delivers the OUT_FENCE-only event with its fence
+                     * still attached, signaling & releasing async_fence cleanly, and drops vblank ref. */
                     poll_latch_rc = 0;
                     nv_rs_drm_retry_active_retained(&dev3);
                     if (commit_calls != 1 || dev3.crtcs[0].pending_flip_awaiting_latch ||
                         dev3.crtcs[0].pending_event != NULL ||
                         dev3.crtcs[0].pending_flip_vblank_ref ||
                         vblank_refcount != 0 ||
-                        event_send_calls != 1 || event_cancel_calls != 0)
+                        event_send_calls != 1 || delivered_event_count != 1 ||
+                        delivered_events[0] != &async_ev ||
+                        delivered_event_fences[0] != &async_fence ||
+                        async_ev.base.fence != NULL ||
+                        async_fence.signaled != 1 || async_fence.err != 0 || async_fence.refs != 0 ||
+                        event_cancel_calls != 0)
                         return 68;
                     /* PR #1241 PRRT_kwDOV-kH5s7EqSa3: if parked flip B latches BEFORE the
                      * next nonblocking flip C arrives, superseding B must deliver B's OUT_FENCE
@@ -2655,17 +2696,24 @@ int run_pin_test(void) {{
                             return 73;
                         nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
                         /* Simulate nv_rs_kms_lock contention (-ENOLCK) while B has already latched
-                         * (wait_head_latched == 0): superseding flush C delivers B before C. */
+                         * (wait_head_latched == 0): superseding flush C MUST run the blocking
+                         * fallback wait on B BEFORE submitting C, then leave C pending. */
+                        int cont_commits_after_b = commit_calls;
                         poll_latch_rc = -ENOLCK;
                         wait_latch_rc = 0;
                         wait_latch_calls = 0;
+                        wait_latch_commit_seq = -1;
                         ev_cs.base.event = &cont_ev_c;
                         if (nv_rs_crtc_atomic_check(&dev3.crtcs[0].base, &atomic_state) != 0)
                             return 74;
                         nv_rs_crtc_atomic_flush(&dev3.crtcs[0].base, &atomic_state);
                         if (wait_latch_calls != 1 ||
+                            wait_latch_commit_seq != cont_commits_after_b ||
+                            commit_calls != cont_commits_after_b + 1 ||
                             event_send_calls != 1 || delivered_event_count != 1 ||
                             delivered_events[0] != &cont_ev_b ||
+                            delivered_event_fences[0] != &cont_fence_b ||
+                            cont_fence_b.signaled != 1 || cont_fence_b.err != 0 || cont_fence_b.refs != 0 ||
                             event_cancel_calls != 0 ||
                             dev3.crtcs[0].pending_event != &cont_ev_c ||
                             cont_comp_c.done != 1 || cont_comp_c.released != 1)
@@ -3978,11 +4026,16 @@ static int idle_fail_at = -1;
 static int win_idle_fail = 0;
 static int core_idle_seq;
 static u32 last_core_win_owner_val = 0xffffffffU;
+static u32 core_detach_put = 0U;
+static int core_detach_kicked = 0;
+static int core_detach_idled = 0;
 static int core_pb_buf, win_pb_buf;
 static u8 fake_bar0[0x20000];
 
 static void reset_trace(void) {{
-    ev_len = 0; idle_fail_at = -1; win_idle_fail = 0; core_idle_seq = 0; last_core_win_owner_val = 0xffffffffU;
+    ev_len = 0; idle_fail_at = -1; win_idle_fail = 0; core_idle_seq = 0;
+    last_core_win_owner_val = 0xffffffffU;
+    core_detach_put = 0U; core_detach_kicked = 0; core_detach_idled = 0;
 }}
 static bool nvdisp_pb_make_room(void *ctrl, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 need) {{
     (void)ctrl;(void)pb;(void)put;(void)need; return true;
@@ -3998,6 +4051,7 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
         last_core_win_owner_val = 0xffffffffU;
     }}
     if (pb->cpu_va == &core_pb_buf && m == (NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_DISPLAY_ID0) && d == 0U) {{
+        core_detach_put = *put;
         if (ev_len < 64) events[ev_len++] = EV_CORE_DETACH;
     }}
     if (pb->cpu_va == &win_pb_buf && m == NVDISP_WIN_SET_CTX_ILUT && d != 0U) {{
@@ -4007,12 +4061,16 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
         if (ev_len < 64) events[ev_len++] = EV_WIN_BLANK;
     }}
 }}
-static void nvdisp_pb_kickoff(void *ctrl, u32 put) {{ (void)ctrl; (void)put; }}
+static void nvdisp_pb_kickoff(void *ctrl, u32 put) {{
+    if (ctrl == fake_bar0 && core_detach_put != 0U && put >= core_detach_put)
+        core_detach_kicked = 1;
+}}
 static bool nvdisp_pb_wait_idle(void *ctrl, u32 put) {{
-    (void)put;
     if (ctrl == fake_bar0) {{
         int seq = core_idle_seq++;
         if (idle_fail_at == seq) return false;
+        if (core_detach_kicked && core_detach_put != 0U && put >= core_detach_put)
+            core_detach_idled = 1;
     }} else if (win_idle_fail) {{
         return false;
     }}
@@ -4152,7 +4210,8 @@ int run_tests(void) {{
     if (idx_attach < 0 || idx_blank <= idx_attach || !dev.heads[0].hw_win_owned) return 10;
 
     /* 2c. Sequential disable path actually stops the head (hw_active == false + Core detach
-     * emitted) while preserving hw_win_owned == true and NOT writing OWNER_NONE. */
+     * emitted, kicked off, and confirmed idle) while preserving hw_win_owned == true and NOT
+     * writing OWNER_NONE. */
     reset_trace();
     c.enable = 0U;
     if (kms_hw_commit_head(&dev, &c) != 0) return 11;
@@ -4164,7 +4223,7 @@ int run_tests(void) {{
             if (events[i] == EV_OWNER_NONE) return 14;
             if (events[i] == EV_CORE_DETACH) saw_detach = 1;
         }}
-        if (!saw_detach) return 15;
+        if (!saw_detach || !core_detach_kicked || !core_detach_idled) return 15;
     }}
 
     /* 2d. Timed-out primary-only Window blank invalidates cached ILUT state:

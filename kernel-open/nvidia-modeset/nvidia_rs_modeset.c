@@ -1420,7 +1420,7 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
 		if (dev->gpu_id == gpu_id)
-			dev->pci_removed = true;
+			WRITE_ONCE(dev->pci_removed, true);
 	}
 	{
 		unsigned long flags;
@@ -1428,13 +1428,13 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 		spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
 		list_for_each_entry(dev, &nv_rs_kms_closing_devices, closing_link) {
 			if (dev->gpu_id == gpu_id)
-				dev->pci_removed = true;
+				WRITE_ONCE(dev->pci_removed, true);
 		}
 		spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 	}
 	list_for_each_entry(dev, &nv_rs_kms_retained_devices, link) {
 		if (dev->gpu_id == gpu_id)
-			dev->pci_removed = true;
+			WRITE_ONCE(dev->pci_removed, true);
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 	/* Holding nv_rs_kms_open_lock keeps nv_rs_kms_devices stable (both
@@ -8700,10 +8700,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_ilut_armed = need_ilut;
 			hs->hw_ilut_dirty = false;
 		}
-		/* For immediate tearing flips, defer the brief window-channel idle wait
-		 * until after dev->commit_lock is released so a slow flip on one head does
-		 * not block commits on other heads (#1650); if still pending, DRM defers
-		 * the event onto pending_flip_awaiting_latch via poll_head_latched. */
+		/* For immediate tearing flips, report the Window channel back to
+		 * kms_commit_head() for a brief bounded idle poll inside commit_lock;
+		 * if still pending, DRM defers the event onto pending_flip_awaiting_latch
+		 * via poll_head_latched. */
 		if (commit->tearing && out_wait_win_ctrl && out_wait_win_put) {
 			*out_wait_win_ctrl = win_ctrl;
 			*out_wait_win_put = dev->win_put[head];
@@ -8767,9 +8767,20 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 		}
 		mutex_unlock(&nv_rs_kms_lock);
 	}
+	if (ret == 0 && wait_win_ctrl && !READ_ONCE(dev->pci_removed)) {
+		/* Keep the brief Window GET poll inside commit_lock (re-checking
+		 * pci_removed each iteration) so nv_rs_ms_cb_remove()'s commit_lock
+		 * barrier covers every in-flight BAR0 MMIO read; DRM's non-blocking
+		 * poll_head_latched() path handles flips that are still pending. */
+		u32 tries;
+
+		for (tries = 0; tries < 20U && !READ_ONCE(dev->pci_removed); tries++) {
+			if (readl(wait_win_ctrl + 4U) == wait_win_put)
+				break;
+			usleep_range(50, 100);
+		}
+	}
 	mutex_unlock(&dev->commit_lock);
-	if (ret == 0 && wait_win_ctrl)
-		(void)nvdisp_pb_wait_idle(wait_win_ctrl, wait_win_put);
 	return ret;
 }
 
