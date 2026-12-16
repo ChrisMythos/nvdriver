@@ -700,6 +700,10 @@ pub(crate) fn vas_kernel_side_staged(
         .mem
         .vas_server_pdes(&mut p.get()[..0xb8])
         .map_err(|e| (e, false, 0))?;
+    if let Err(e) = g.fb_flush() {
+        free_space(g, root);
+        return Err((e, false, 0));
+    }
     let st = match g.rm_page_directory_control(client, object, 0x90f1_0106, &mut p.get()[..0xb8]) {
         Ok(st) => st,
         Err((e, false)) => {
@@ -855,7 +859,7 @@ fn pt_wr64(g: &Ga10xGpu, pa: u64, val: u64) {
     g.mem.wr64(pa, val);
 }
 
-fn flush_and_invalidate_tlb_until(g: &Ga10xGpu, root: u64, deadline_ns: u64) -> bool {
+fn flush_and_invalidate_tlb_until(g: &mut Ga10xGpu, root: u64, deadline_ns: u64) -> bool {
     #[cfg(test)]
     if g.mem.regs.0.is_null() {
         TEST_TLB_INVAL_CALLS.with(|c| c.set(c.get().saturating_add(1)));
@@ -864,11 +868,11 @@ fn flush_and_invalidate_tlb_until(g: &Ga10xGpu, root: u64, deadline_ns: u64) -> 
             return ok;
         }
     }
-    g.mem.fb_flush_until(Some(deadline_ns)).is_ok()
+    g.fb_flush_until(Some(deadline_ns)).is_ok()
         && g.mem.tlb_invalidate_until(root, deadline_ns).is_ok()
 }
 
-fn flush_and_invalidate_tlb_bounded(g: &Ga10xGpu, root: u64, tlb_timeout_us: u64) -> bool {
+fn flush_and_invalidate_tlb_bounded(g: &mut Ga10xGpu, root: u64, tlb_timeout_us: u64) -> bool {
     let deadline_ns =
         crate::ga10x_gsp::now_ns().saturating_add(tlb_timeout_us.saturating_mul(1_000));
     flush_and_invalidate_tlb_until(g, root, deadline_ns)
@@ -1368,10 +1372,10 @@ impl ClientRetireBudget {
     /// confirmed client-root free) under this shared retirement budget, charging elapsed time
     /// against `remaining_ns` and skipping the wait once the time budget is exhausted.
     #[inline]
-    pub(crate) fn fb_flush_bounded(&mut self, g: &Ga10xGpu) -> bool {
+    pub(crate) fn fb_flush_bounded(&mut self, g: &mut Ga10xGpu) -> bool {
         self.fb_flush_bounded_using(
             crate::ga10x_gsp::now_ns,
-            |deadline_ns| g.mem.fb_flush_until(Some(deadline_ns)).is_ok(),
+            |deadline_ns| g.fb_flush_until(Some(deadline_ns)).is_ok(),
         )
     }
 
@@ -2827,8 +2831,8 @@ pub(crate) fn gr_object_alloc(
                 fw::wr8(p, o + 0x1f, u8::from(!mapped)).map_err(e)?; // bNonmapped
                 n += 1;
             }
-            let _ = g.mem.fb_flush();
-            let _ = g.mem.tlb_invalidate(root);
+            g.fb_flush()?;
+            g.mem.tlb_invalidate(root)?;
         } else {
             // Externally owned UVM VA space (CUDA): initialize per-TSG buffers as bNonmapped.
             for k in 0..3 {
