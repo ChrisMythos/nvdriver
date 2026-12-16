@@ -234,7 +234,6 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {{
         win_kicked_put[idx] = put;
     }}
 }}
-static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; return true; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
     (void)d; (void)hs; (void)pre_modeset;
 }}
@@ -273,6 +272,11 @@ static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 head, s32 x, 
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{ (void)d; (void)dpy; (void)on; return 0; }}
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u32 c) {{ (void)d; (void)a; (void)b; (void)c; }}
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ (void)d; return 0U; }}
+static bool kms_dp_is_disconnected(const struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; return false; }}
+static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; }}
+static bool kms_dp_has_pending_power_off(const struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; return false; }}
+static void kms_dp_set_pending_power_off(struct nv_rs_kms_device *d, u32 dpy, bool force) {{ (void)d; (void)dpy; (void)force; }}
+static void kms_dp_clear_pending_power_off(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; }}
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; return true; }}
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 skip) {{ (void)d; (void)hs; (void)skip; return true; }}
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 head) {{ (void)d; (void)head; return true; }}
@@ -333,7 +337,7 @@ static void run_full_commit_check(u32 core_class, u32 win_class, u32 head, u32 w
     win_update_put = 0U;
     memset(win_kicked_put, 0, sizeof(win_kicked_put));
 
-    assert(kms_hw_commit_head(&dev, &c) == 0);
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(core_update_writes == 1U && core_update_put > 0U && core_update_put <= core_kicked_put);
 
     /* Verify all three bounds methods actually emitted before CORE_UPDATE and within Core kickoff PUT. */
@@ -760,6 +764,7 @@ static struct device *get_device(struct device *d) {{ if (d) d->refs++; return d
 typedef struct {{ unsigned int refs; }} refcount_t;
 static void refcount_inc(refcount_t *r) {{ r->refs++; }}
 
+#define __iomem
 static int nv_rs_kms_lock = 0;
 static void mutex_lock(int *m) {{ assert(*m == 0); (*m)++; }}
 static void mutex_unlock(int *m) {{ assert(*m == 1); (*m)--; }}
@@ -794,6 +799,7 @@ struct nv_rs_kms_prime_pin {{
 struct nv_rs_kms_device {{
     u32 h_client, num_heads;
     u32 detached_heads_since_reclaim;
+    int commit_lock;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
     struct list_head retained_prime_pins;
@@ -805,9 +811,13 @@ static int mock_pin_put_calls = 0;
 static struct nv_rs_kms_mem_entry *mock_last_freed_mem = NULL;
 static struct nv_rs_kms_prime_pin *mock_last_put_pin = NULL;
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {{ (void)d; }}
-static int kms_hw_commit_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_commit *c) {{
-    (void)d; (void)c;
-    assert(nv_rs_kms_lock == 1);
+static bool nvdisp_pb_wait_idle(void __iomem *c, u32 put) {{ (void)c; (void)put; return true; }}
+static int kms_hw_commit_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_commit *c,
+                              void __iomem **out_wait_win_ctrl, u32 *out_wait_win_put) {{
+    (void)c;
+    if (out_wait_win_ctrl) *out_wait_win_ctrl = NULL;
+    if (out_wait_win_put) *out_wait_win_put = 0;
+    assert(d->commit_lock == 1 && nv_rs_kms_lock == 0);
     return mock_hw_commit_rc;
 }}
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
