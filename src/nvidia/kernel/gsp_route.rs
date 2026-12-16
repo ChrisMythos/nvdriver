@@ -2324,7 +2324,6 @@ pub(crate) fn pre(
             let events = &node.classes.events;
             let mut kcb_ring_full = false;
             let mut queued_kcb = false;
-            let mut all_delivered = true;
             for e in events.events.iter().flatten() {
                 if !e.nonstall || e.gpu_id != m.gpu {
                     continue;
@@ -2335,7 +2334,7 @@ pub(crate) fn pre(
                 if h_event != 0 && (e.client != client || e.handle != h_event) {
                     continue;
                 }
-                if !deliver_matched_event(
+                let _ = deliver_matched_event(
                     g,
                     m.gpu,
                     events,
@@ -2343,14 +2342,12 @@ pub(crate) fn pre(
                     0,
                     &mut kcb_ring_full,
                     &mut queued_kcb,
-                ) {
-                    all_delivered = false;
-                }
+                );
             }
             if queued_kcb || kcb_ring_full {
                 schedule_events_later();
             }
-            wr(top, 28, if all_delivered { 0 } else { ST_NO_MEMORY });
+            wr(top, 28, 0);
             return Some(0);
         }
         // NV2080_CTRL_CMD_FB_GET_INFO_V2 (`0x2080_1303`): when every requested index is a host-
