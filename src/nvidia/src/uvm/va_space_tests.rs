@@ -432,6 +432,7 @@ impl Backend for Mock {
             tsg: None,
             resources: [ChannelResource::default(); MAX_CHANNEL_RESOURCES],
             resource_count: 0,
+            instance: ChannelInstance::NONE,
         };
         if let Some((_, tsg, resources)) =
             self.channels.iter().find(|entry| entry.0 == channel.object)
@@ -3944,7 +3945,10 @@ fn managed_policy_tracking_prefetch_and_range_group_migration() {
         .collect();
     assert_eq!(managed.len(), 2);
     for r in &managed {
-        let RangeKind::Managed { vma_base, policy } = r.kind else {
+        let RangeKind::Managed {
+            vma_base, policy, ..
+        } = r.kind
+        else {
             unreachable!()
         };
         assert_eq!(vma_base, 0x4000_0000);

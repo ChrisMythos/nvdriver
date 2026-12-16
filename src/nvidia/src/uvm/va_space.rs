@@ -76,6 +76,7 @@ pub struct Environment {
     pub cpu_va_bits: u8,
     /// `g_uvm_global.fatal_error`.
     pub global_status: NvStatus,
+    pub abi: ioctl::ClientAbi,
 }
 
 impl Environment {
@@ -86,7 +87,16 @@ impl Environment {
         pageable_memory: false,
         cpu_va_bits: 48,
         global_status: status::OK,
+        abi: ioctl::ClientAbi::R580,
     };
+
+    /// `PROPRIETARY_BUILD` serving the userspace release `abi`.
+    pub const fn for_client_abi(abi: ioctl::ClientAbi) -> Self {
+        Self {
+            abi,
+            ..Self::PROPRIETARY_BUILD
+        }
+    }
 }
 
 /// `uvm_rm_user_object_t`: an RM object named by the caller.
@@ -208,6 +218,49 @@ pub struct ChannelResource {
     pub page_size: u64,
 }
 
+/// The fields of `UvmGpuChannelInstanceInfo` (nv_uvm_types.h:179-246 of open-gpu-kernel-modules 620.73.04) that the
+/// GPU fault handler's instance table keys a channel by (`uvm_user_channel_create`, uvm_user_channel.c:155-177;
+/// `uvm_parent_gpu_fault_entry_to_va_space`, uvm_gpu.c:3838-3895). Filled by a backend that knows them (the R620 one,
+/// managed plan S3a). All-zero ([`ChannelInstance::NONE`]): not reported.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelInstance {
+    /// The fields below were filled.
+    pub valid: bool,
+    /// `base`: the instance block's address.
+    pub base: u64,
+    /// `sysmem`: the instance block is in system memory (else video memory).
+    pub sysmem: bool,
+    /// `chId`.
+    pub chid: u32,
+    /// `bInSubctx` and `subctxId` (the VEID of the channel's context share).
+    pub in_subctx: bool,
+    pub subctx_id: u32,
+    /// `tsgMaxSubctxCount`.
+    pub tsg_max_subctx: u32,
+    /// `smcEngineVeIdOffset`: the first VEID of the channel's SMC engine (0 without MIG).
+    pub smc_ve_id_offset: u32,
+    /// `workSubmissionToken`.
+    pub work_submit_token: u32,
+    /// `channelEngineType` is GR (`UVM_GPU_CHANNEL_ENGINE_TYPE_GR`): only such a channel can raise replayable faults,
+    /// so only its release flushes the replayable buffer (uvm_va_space.c:2056-2061; managed plan S3b).
+    pub gr: bool,
+}
+
+impl ChannelInstance {
+    pub const NONE: Self = Self {
+        valid: false,
+        base: 0,
+        sysmem: false,
+        chid: 0,
+        in_subctx: false,
+        subctx_id: 0,
+        tsg_max_subctx: 0,
+        smc_ve_id_offset: 0,
+        work_submit_token: 0,
+        gr: false,
+    };
+}
+
 /// What `nvUvmInterfaceRetainChannel` reports that the bookkeeping needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelInfo {
@@ -218,6 +271,8 @@ pub struct ChannelInfo {
     pub tsg: Option<u32>,
     pub resources: [ChannelResource; MAX_CHANNEL_RESOURCES],
     pub resource_count: usize,
+    /// The channel's instance-table fields, when the backend reports them.
+    pub instance: ChannelInstance,
 }
 
 /// GPU protection of a UVM-owned mapping (`uvm_prot_t` values the pool uses).
@@ -573,14 +628,36 @@ pub trait Backend {
     fn managed_unmap(&mut self, _base: u64) -> Result<(), Unavailable> {
         Ok(())
     }
+    /// Whether the range `base` is tracked block-by-block across VMA splits (`uvm_managed=1..4`).
+    fn managed_range_tracked(&mut self, _base: u64) -> bool {
+        false
+    }
+    /// The pages of tracked managed ranges in `[start, end)` are no longer mapped by any VMA.
+    fn managed_unmap_range(&mut self, _start: u64, _end: u64) -> Result<(), Unavailable> {
+        Ok(())
+    }
     /// Eagerly populate GPU 5-level PTEs for managed range `[base, base + length)` and
-    /// flush the GPU TLB (`UVM_MIGRATE` -> GPU, `UVM_SET_ACCESSED_BY` -> GPU).
+    /// flush the GPU TLB (`UVM_MIGRATE` -> GPU).
     fn managed_prefetch_gpu(
         &mut self,
         _gpu_va_space: u64,
         _base: u64,
         _length: u64,
     ) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
+    }
+    /// Map existing resident backing of `[base, base + length)` for `SET_ACCESSED_BY` without
+    /// populating lazy blocks.
+    fn managed_map_accessed_by(
+        &mut self,
+        gpu_va_space: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        self.managed_prefetch_gpu(gpu_va_space, base, length)
+    }
+    /// Populate managed range `[base, base + length)` back onto CPU (`UVM_MIGRATE` -> CPU).
+    fn managed_populate_cpu(&mut self, _base: u64, _length: u64) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
     }
     /// Unmap/invalidate GPU 5-level PTEs for managed range `[base, base + length)` and
@@ -608,6 +685,33 @@ pub trait Backend {
         base: u64,
         length: u64,
     ) -> Result<(), Unavailable>;
+    /// `UVM_QUERY_RESIDENCY`: verify/stage copied-in user sample arrays for `count`.
+    fn residency_samples(
+        &mut self,
+        _page_addresses: u64,
+        _page_status: u64,
+        _count: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        Err(Unavailable("UVM_QUERY_RESIDENCY"))
+    }
+    /// `UVM_QUERY_RESIDENCY`: read staged sample `index` (`(address, cpu_node)`).
+    fn residency_sample(&mut self, _index: u64) -> Result<(u64, i32), Unavailable> {
+        Err(Unavailable("UVM_QUERY_RESIDENCY"))
+    }
+    fn numa_node_count(&mut self) -> u32 {
+        1
+    }
+    fn managed_page_cpu_node(&mut self, _address: u64) -> Result<Option<i32>, Unavailable> {
+        Ok(None)
+    }
+    fn managed_page_residency(
+        &mut self,
+        address: u64,
+    ) -> Result<Option<(ProcessorId, i32)>, Unavailable> {
+        Ok(self
+            .managed_page_cpu_node(address)?
+            .map(|node| (ProcessorId::Cpu, node)))
+    }
     /// Whether the latest `map_external` failure on `gpu_va_space` left a rollback TLB
     /// invalidate unconfirmed (meaning the GPU could still hold a cached translation).
     fn external_map_rollback_pending(&self, _gpu_va_space: u64) -> bool {
@@ -724,6 +828,7 @@ pub enum RangeKind {
     Managed {
         vma_base: u64,
         policy: ManagedPolicy,
+        tracked: bool,
     },
     External,
     Channel {
@@ -811,6 +916,9 @@ struct Channel {
     /// Start of the VA range of each resource, in the module's sorted order.
     ranges: [u64; MAX_CHANNEL_RESOURCES],
     resource_count: usize,
+    /// `user_channel->is_bound`: set once `BindChannelResources` succeeded (uvm_user_channel.c:480),
+    /// cleared on stop (teardown skips channels that were never bound or were already stopped).
+    bound: bool,
 }
 
 /// `uvm_va_space_mm_t::state`.
@@ -869,6 +977,27 @@ pub struct VaSpace<const R: usize, const C: usize> {
     /// calling process's negotiated RM major ([`ioctl::init_flags_mask_for_rm_major`]). 0x3
     /// unless that major is R610+; independent of `r615_uvm_free`, which R595 also sets.
     init_flags_mask: u64,
+    /// `user_channel_stops_are_immediate` / `user_channels_stopped` teardown latch.
+    user_channels_stopped: bool,
+}
+
+/// `NUMA_NO_NODE`.
+const NUMA_NO_NODE: i32 = -1;
+
+/// The two ways `uvm_api_query_residency` samples a range (620.73.04 `uvm_va_range.c:1226-1302`).
+#[derive(Clone, Copy)]
+enum ResidencySampling {
+    Managed { base: u64, end: u64, stride: u64 },
+    MovePages { count: u32, query_failed: bool },
+}
+
+/// The range or gap between ranges the last `uvm_va_range_find` of a residency walk met.
+#[derive(Clone, Copy, Default)]
+struct RangeCursor {
+    valid: bool,
+    first: u64,
+    last: u64,
+    managed: bool,
 }
 
 /// Most bytes one semaphore pool or one managed mmap may take. Both allocate every 4K kernel
@@ -1109,6 +1238,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             unstopped_gpus: 0,
             r615_uvm_free: false,
             init_flags_mask: ioctl::INIT_FLAGS_MASK,
+            user_channels_stopped: false,
         }
     }
 
@@ -1785,6 +1915,292 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         self.remove_gpu_va_space(backend, gpu.id)?;
         Ok(status::OK)
+    }
+
+    /// `uvm_user_channel_stop` (uvm_user_channel.c:767-795): a bound channel is stopped and
+    /// marked unbound; one that never bound or was stopped already returns `Stopped`.
+    fn stop_user_channel(
+        &mut self,
+        backend: &mut impl Backend,
+        index: usize,
+    ) -> Result<ChannelStop, Unavailable> {
+        let Some(channel) = self.channels.get_mut(index).and_then(Option::as_mut) else {
+            return Ok(ChannelStop::Stopped);
+        };
+        if !channel.bound {
+            return Ok(ChannelStop::Stopped);
+        }
+        let stop = backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
+        if stop != ChannelStop::Unconfirmed {
+            channel.bound = false;
+        }
+        Ok(stop)
+    }
+
+    /// `uvm_va_space_stop_all_user_channels` (uvm_va_space.c:687-707).
+    fn stop_all_user_channels(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
+        if self.user_channels_stopped {
+            return Ok(());
+        }
+        for index in 0..C {
+            let Some(gpu) = self.channels[index].as_ref().map(|channel| channel.gpu) else {
+                continue;
+            };
+            if self.stop_user_channel(backend, index)? == ChannelStop::Unconfirmed {
+                self.hold_unstopped(backend, gpu)?;
+            }
+        }
+        self.user_channels_stopped = true;
+        Ok(())
+    }
+
+    /// The teardown branch of `uvm_vm_close_managed` (uvm.c:516-540) for the VMA at `start`.
+    fn teardown_stop(
+        &mut self,
+        backend: &mut impl Backend,
+        start: u64,
+        rm_held: bool,
+    ) -> Result<bool, Unavailable> {
+        if self.user_channels_stopped {
+            return Ok(false);
+        }
+        let managed = self
+            .find(start)
+            .and_then(|index| self.ranges[index])
+            .is_some_and(|range| matches!(range.kind, RangeKind::Managed { .. }));
+        if !managed {
+            return Ok(false);
+        }
+        if !rm_held && self.channels.iter().flatten().any(|channel| channel.bound) {
+            return Ok(true);
+        }
+        self.stop_all_user_channels(backend)?;
+        Ok(false)
+    }
+
+    /// `uvm_api_query_residency` (620.73.04 `uvm_va_range.c:1148-1376`).
+    #[inline(never)]
+    fn query_residency(
+        &self,
+        backend: &mut impl Backend,
+        block: &mut [u8],
+    ) -> Result<NvStatus, Unavailable> {
+        let (base, length, stride) = (get64(block, 0), get64(block, 8), get64(block, 0x10));
+        let is_managed = block[0x18];
+        let count = get64(block, 0x20);
+        if range_invalid(base, length, PAGE_SIZE) {
+            return Ok(status::INVALID_ADDRESS);
+        }
+        if stride == 0 || !stride.is_multiple_of(PAGE_SIZE) || count == 0 {
+            return Ok(status::INVALID_ARGUMENT);
+        }
+        let copied = backend.residency_samples(get64(block, 0x28), get64(block, 0x30), count)?;
+        if copied != status::OK {
+            return Ok(copied);
+        }
+        let last = base + (length - 1);
+        let homogeneous = self.residency_range_homogeneous(base, last, is_managed);
+        if homogeneous != status::OK {
+            return Ok(homogeneous);
+        }
+        let sampling = if is_managed != 0 {
+            ResidencySampling::Managed {
+                base,
+                end: base + length,
+                stride: u64::from(stride as u32),
+            }
+        } else {
+            let count = count as u32;
+            let mut cpu_pages = 0u32;
+            for index in 0..count {
+                if backend.residency_sample(u64::from(index))?.1 >= 0 {
+                    cpu_pages += 1;
+                }
+            }
+            ResidencySampling::MovePages {
+                count,
+                query_failed: cpu_pages <= count / 2,
+            }
+        };
+        let nodes = backend.numa_node_count();
+        let mut gpu_pages = [0u32; MAX_GPUS];
+        let mut cpu_pages = 0u32;
+        let (mut best_node, mut best_pages) = (NUMA_NO_NODE, 0u32);
+        let mut above = i64::from(NUMA_NO_NODE);
+        let mut first_pass = true;
+        loop {
+            let (mut node, mut node_pages) = (None::<i32>, 0u32);
+            self.residency_walk(backend, sampling, &mut |proc_id, page_node| {
+                if first_pass {
+                    match proc_id {
+                        ProcessorId::Cpu => cpu_pages = cpu_pages.wrapping_add(1),
+                        ProcessorId::Gpu(id) => {
+                            if let Some(slot) = gpu_pages.get_mut(usize::from(id)) {
+                                *slot = slot.wrapping_add(1);
+                            }
+                        }
+                    }
+                }
+                if proc_id != ProcessorId::Cpu
+                    || page_node < 0
+                    || page_node as u32 >= nodes
+                    || i64::from(page_node) <= above
+                {
+                    return;
+                }
+                match node {
+                    Some(lowest) if page_node > lowest => {}
+                    Some(lowest) if page_node == lowest => node_pages = node_pages.wrapping_add(1),
+                    _ => (node, node_pages) = (Some(page_node), 1),
+                }
+            })?;
+            first_pass = false;
+            if let Some(node) = node {
+                if node_pages > best_pages {
+                    (best_node, best_pages) = (node, node_pages);
+                }
+                above = i64::from(node);
+            } else {
+                break;
+            }
+            if gpu_pages.iter().any(|&c| c >= cpu_pages && c > 0) {
+                break;
+            }
+        }
+        let mut max_count = 0u32;
+        let mut winner: Option<ProcessorId> = None;
+        for (id, &count) in gpu_pages.iter().enumerate() {
+            if count > max_count {
+                max_count = count;
+                winner = Some(ProcessorId::Gpu(id as u8));
+            }
+        }
+        if cpu_pages > max_count {
+            winner = Some(ProcessorId::Cpu);
+        }
+        let (residency, node) = match winner {
+            None => ([0; 16], NUMA_NO_NODE),
+            Some(ProcessorId::Cpu) => (CPU_UUID, best_node),
+            Some(ProcessorId::Gpu(id)) => match self.gpus.get(usize::from(id)).and_then(|g| *g) {
+                Some(gpu) => (
+                    gpu.properties.uuid,
+                    if gpu.properties.numa_enabled {
+                        gpu.properties.numa_node_id
+                    } else {
+                        NUMA_NO_NODE
+                    },
+                ),
+                None => ([0; 16], NUMA_NO_NODE),
+            },
+        };
+        for (dst, &src) in block[0x38..0x48].iter_mut().zip(residency.iter()) {
+            *dst = core::hint::black_box(src);
+        }
+        put32(block, 0x48, node as u32);
+        Ok(status::OK)
+    }
+
+    fn residency_range_homogeneous(&self, base: u64, last: u64, is_managed: u8) -> NvStatus {
+        let first = self.first_in(base, last);
+        let (mut range, mut final_range) = (first, None);
+        while let Some(current) = range {
+            if u8::from(matches!(current.kind, RangeKind::Managed { .. })) != is_managed {
+                return status::INVALID_ADDRESS;
+            }
+            final_range = Some(current);
+            range = current
+                .end
+                .checked_add(1)
+                .filter(|next| *next <= last)
+                .and_then(|next| self.find(next))
+                .and_then(|index| self.ranges[index]);
+        }
+        match (first, final_range) {
+            (Some(first), Some(final_range)) if first.start <= base && final_range.end >= last => {
+                status::OK
+            }
+            (None, _) if is_managed == 0 => status::OK,
+            _ => status::INVALID_ADDRESS,
+        }
+    }
+
+    #[inline(never)]
+    fn residency_walk(
+        &self,
+        backend: &mut impl Backend,
+        sampling: ResidencySampling,
+        visit: &mut impl FnMut(ProcessorId, i32),
+    ) -> Result<(), Unavailable> {
+        let mut cursor = RangeCursor::default();
+        match sampling {
+            ResidencySampling::Managed { base, end, stride } => {
+                let mut address = base;
+                while address < end {
+                    self.residency_managed_page(backend, &mut cursor, address, visit)?;
+                    let Some(next) = address.checked_add(stride).filter(|_| stride != 0) else {
+                        break;
+                    };
+                    address = next;
+                }
+            }
+            ResidencySampling::MovePages {
+                count,
+                query_failed,
+            } => {
+                for index in 0..count {
+                    let node = backend.residency_sample(u64::from(index))?.1;
+                    if node >= 0 {
+                        visit(ProcessorId::Cpu, node);
+                    }
+                }
+                if query_failed {
+                    for index in 0..count {
+                        let (address, node) = backend.residency_sample(u64::from(index))?;
+                        if node < 0 {
+                            self.residency_managed_page(backend, &mut cursor, address, visit)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn residency_managed_page(
+        &self,
+        backend: &mut impl Backend,
+        cursor: &mut RangeCursor,
+        address: u64,
+        visit: &mut impl FnMut(ProcessorId, i32),
+    ) -> Result<(), Unavailable> {
+        if !(cursor.valid && cursor.first <= address && address <= cursor.last) {
+            let mut found = RangeCursor {
+                valid: true,
+                first: 0,
+                last: u64::MAX,
+                managed: false,
+            };
+            for range in self.ranges[..self.range_count].iter().flatten() {
+                if range.start <= address && address <= range.end {
+                    found.first = range.start;
+                    found.last = range.end;
+                    found.managed = matches!(range.kind, RangeKind::Managed { .. });
+                    break;
+                }
+                if range.end < address {
+                    found.first = found.first.max(range.end + 1);
+                } else {
+                    found.last = found.last.min(range.start - 1);
+                }
+            }
+            *cursor = found;
+        }
+        if cursor.managed {
+            if let Some((proc_id, node)) = backend.managed_page_residency(address)? {
+                visit(proc_id, node);
+            }
+        }
+        Ok(())
     }
 
     /// `uvm_api_create_external_range` -> `uvm_create_external_range`.
@@ -2737,6 +3153,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 page_size: 0,
             }; MAX_CHANNEL_RESOURCES],
             resource_count: 0,
+            instance: ChannelInstance::NONE,
         };
         let retain_status = backend.retain_channel_into(token, &rm, &mut info)?;
         if retain_status != status::OK {
@@ -2793,6 +3210,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             token: info.token,
             ranges: [0; MAX_CHANNEL_RESOURCES],
             resource_count: 0,
+            bound: false,
         };
         let mut created = [false; MAX_CHANNEL_RESOURCES];
         if result == status::OK && count > 0 {
@@ -2834,6 +3252,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 token: channel.token,
                 ranges: [0; MAX_CHANNEL_RESOURCES],
                 resource_count: channel.resource_count,
+                bound: true,
             });
             if let Some(dst) = self.channels[slot].as_mut() {
                 for i in 0..channel.resource_count {
@@ -3135,6 +3554,95 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     /// `split_span_as_needed` (`uvm_policy.c`): splits the boundary managed ranges at `base`
     /// and `end + 1` when `needs_split(policy)` is true, preserving `vma_base` and `policy`.
     #[inline(never)]
+    /// Marks the managed range in slot `idx` as following its VMA's splits.
+    fn set_tracked(&mut self, idx: usize) {
+        if let Some(Range {
+            kind: RangeKind::Managed { tracked, .. },
+            ..
+        }) = self.ranges[idx].as_mut()
+        {
+            *tracked = true;
+        }
+    }
+
+    /// A VMA of a tracked managed mapping split at `boundary` (`uvm_vm_open_managed`).
+    fn split_tracked(&mut self, boundary: u64) -> NvStatus {
+        if let Some(idx) = self.find(boundary)
+            && let Some(Range {
+                start,
+                kind: RangeKind::Managed { tracked: true, .. },
+                ..
+            }) = self.ranges[idx]
+            && start < boundary
+            && let Err(st) = self.split_managed_at(idx, boundary)
+        {
+            return st;
+        }
+        status::OK
+    }
+
+    /// The VMA `[start, end)` of a tracked managed mapping closed (`uvm_vm_close_managed`).
+    fn close_tracked(
+        &mut self,
+        backend: &mut impl Backend,
+        start: u64,
+        end: u64,
+    ) -> Result<(), Unavailable> {
+        if end <= start {
+            return Ok(());
+        }
+        let _ = self.split_tracked(start);
+        let _ = self.split_tracked(end);
+        let last = end - 1;
+        let mut kept = 0;
+        for slot in 0..self.range_count {
+            let range = self.ranges[slot];
+            if !matches!(
+                range,
+                Some(Range {
+                    start: rs,
+                    end: re,
+                    kind: RangeKind::Managed { tracked: true, .. },
+                }) if rs >= start && re <= last
+            ) {
+                self.ranges[kept] = core::hint::black_box(range);
+                kept += 1;
+            }
+        }
+        for slot in kept..self.range_count {
+            self.ranges[slot] = None;
+        }
+        self.range_count = kept;
+        backend.managed_unmap_range(start, end)
+    }
+
+    /// `uvm_va_range_split`: splits managed range `idx` at `at` preserving sorted range order.
+    fn split_managed_at(&mut self, idx: usize, at: u64) -> Result<(), NvStatus> {
+        let Some(Range { start, end, kind }) = self.ranges[idx] else {
+            return Ok(());
+        };
+        if !matches!(kind, RangeKind::Managed { .. }) || at <= start || at > end {
+            return Ok(());
+        }
+        if self.range_count == R {
+            return Err(status::NO_MEMORY);
+        }
+        self.ranges[idx] = Some(Range {
+            start,
+            end: at - 1,
+            kind,
+        });
+        self.insert_range(
+            idx + 1,
+            Range {
+                start: at,
+                end,
+                kind,
+            },
+        );
+        Ok(())
+    }
+
     fn split_managed_span<F>(&mut self, base: u64, end: u64, needs_split: F) -> Result<(), NvStatus>
     where
         F: Fn(&ManagedPolicy) -> bool,
@@ -3144,7 +3652,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             if let Some(Range {
                 start,
                 end: r_end,
-                kind: RangeKind::Managed { vma_base, policy },
+                kind:
+                    RangeKind::Managed {
+                        vma_base,
+                        policy,
+                        tracked,
+                    },
             }) = self.ranges[idx]
             {
                 if start < base && needs_split(&policy) {
@@ -3154,14 +3667,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     self.ranges[idx] = Some(Range {
                         start,
                         end: base - 1,
-                        kind: RangeKind::Managed { vma_base, policy },
+                        kind: RangeKind::Managed {
+                            vma_base,
+                            policy,
+                            tracked,
+                        },
                     });
                     self.insert_range(
                         idx + 1,
                         Range {
                             start: base,
                             end: r_end,
-                            kind: RangeKind::Managed { vma_base, policy },
+                            kind: RangeKind::Managed {
+                                vma_base,
+                                policy,
+                                tracked,
+                            },
                         },
                     );
                 }
@@ -3172,7 +3693,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             if let Some(Range {
                 start,
                 end: r_end,
-                kind: RangeKind::Managed { vma_base, policy },
+                kind:
+                    RangeKind::Managed {
+                        vma_base,
+                        policy,
+                        tracked,
+                    },
             }) = self.ranges[idx]
             {
                 if r_end > end && needs_split(&policy) {
@@ -3182,14 +3708,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     self.ranges[idx] = Some(Range {
                         start,
                         end,
-                        kind: RangeKind::Managed { vma_base, policy },
+                        kind: RangeKind::Managed {
+                            vma_base,
+                            policy,
+                            tracked,
+                        },
                     });
                     self.insert_range(
                         idx + 1,
                         Range {
                             start: end + 1,
                             end: r_end,
-                            kind: RangeKind::Managed { vma_base, policy },
+                            kind: RangeKind::Managed {
+                                vma_base,
+                                policy,
+                                tracked,
+                            },
                         },
                     );
                 }
@@ -3379,7 +3913,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             // uvm_va_block_set_accessed_by: read duplication takes precedence over SetAccessedBy.
             if set_bit && !read_dup {
                 if let Some(token) = gpu_va_token {
-                    let st = backend.managed_prefetch_gpu(
+                    let st = backend.managed_map_accessed_by(
                         token,
                         range.start,
                         range.end - range.start + 1,
@@ -3487,6 +4021,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if st != status::OK {
                     return Ok(st);
                 }
+                let st = backend.managed_populate_cpu(base, length)?;
+                if st != status::OK {
+                    return Ok(st);
+                }
             }
             for range in self.ranges[..self.range_count].iter_mut().flatten() {
                 if range.start <= end && base <= range.end {
@@ -3549,10 +4087,44 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if st != status::OK {
                     return Ok(st);
                 }
+                let st = backend.managed_populate_cpu(range.start, length)?;
+                if st != status::OK {
+                    return Ok(st);
+                }
             }
             policy.last_prefetch = Some(dest_proc);
         }
         Ok(status::OK)
+    }
+
+    /// Stage S5 policy lookup: returns the [`ManagedPolicy`] covering `address`.
+    pub fn managed_policy_at(&self, address: u64) -> Option<ManagedPolicy> {
+        self.find(address)
+            .and_then(|i| self.ranges[i])
+            .and_then(|r| match r.kind {
+                RangeKind::Managed { policy, .. } => Some(policy),
+                _ => None,
+            })
+    }
+
+    /// Stage S5 helper: returns the preferred location set for `address`, if any.
+    pub fn managed_preferred_location_at(&self, address: u64) -> Option<ProcessorId> {
+        self.managed_policy_at(address)
+            .and_then(|p| p.preferred_location)
+    }
+
+    /// Stage S5 helper: returns the `accessed_by` processor mask for `address`.
+    pub fn managed_accessed_by_at(&self, address: u64) -> super::managed::ProcessorMask {
+        self.managed_policy_at(address)
+            .map_or(super::managed::ProcessorMask(0), |p| p.accessed_by_mask())
+    }
+
+    /// Stage S5 helper: returns the registered UUID for `gpu_id`, if registered in this VA space.
+    pub fn registered_gpu_uuid(&self, gpu_id: u8) -> Option<[u8; 16]> {
+        self.gpus
+            .get(usize::from(gpu_id))
+            .and_then(|g| *g)
+            .map(|g| g.properties.uuid)
     }
 
     /// `uvm_va_space_destroy`.
@@ -3568,6 +4140,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     ..
                 }) => {
                     backend.semaphore_pool_free(start)?;
+                }
+                Some(Range {
+                    start,
+                    end,
+                    kind: RangeKind::Managed { tracked: true, .. },
+                }) => {
+                    backend.managed_unmap_range(start, end + 1)?;
                 }
                 Some(Range {
                     start,
@@ -3603,6 +4182,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             *active = core::hint::black_box(false);
         }
         self.flags = 0;
+        self.user_channels_stopped = false;
         self.unstopped_gpus = 0;
         self.mm_state = MmState::Uninitialized;
         self.range_group_counter = 0;
@@ -3734,12 +4314,15 @@ fn mmap_va_space<const R: usize, const C: usize>(
         RangeKind::Managed {
             vma_base: start,
             policy: ManagedPolicy::default_policy(),
+            tracked: false,
         },
     ) {
         Ok(idx) => {
             let st = backend.managed_map_cpu_gpu(start, end - start)?;
             if st != status::OK {
                 va_space.remove_range(idx);
+            } else if backend.managed_range_tracked(start) {
+                va_space.set_tracked(idx);
             }
             st
         }
@@ -3981,6 +4564,10 @@ pub struct KernelFile<const R: usize, const C: usize> {
     /// 0 = Uninitialized, 1 = VaSpace, 2 = Mm.
     kind: u8,
     va_space: VaSpace<R, C>,
+    /// Target `KernelFile` retained via `UVM_MM_INITIALIZE` (when `kind == 2`).
+    mm_target: usize,
+    /// Owner `KernelFile` retaining this `VaSpace` via `UVM_MM_INITIALIZE` (when `kind == 1`).
+    mm_owner: usize,
 }
 
 impl<const R: usize, const C: usize> KernelFile<R, C> {
@@ -3988,6 +4575,28 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         Self {
             kind: 0,
             va_space: VaSpace::new(0),
+            mm_target: 0,
+            mm_owner: 0,
+        }
+    }
+
+    pub fn mm_target(&self) -> usize {
+        self.mm_target
+    }
+
+    pub fn mm_owner(&self) -> usize {
+        self.mm_owner
+    }
+
+    pub fn on_mm_owner_released(&mut self, owner: usize) {
+        if self.kind == 1 && self.mm_owner == owner {
+            self.mm_owner = 0;
+        }
+    }
+
+    pub fn on_mm_target_released(&mut self, target: usize) {
+        if self.kind == 2 && self.mm_target == target {
+            self.mm_target = 0;
         }
     }
 
@@ -4034,7 +4643,11 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         if command == ioctl::UVM_DEINITIALIZE {
             return Ok(0);
         }
-        let Some(route) = ioctl::route_for_file(self.r615_uvm_free(), command) else {
+        let Some(route) = (if environment.abi == ioctl::ClientAbi::R620 {
+            ioctl::route_for(ioctl::ClientAbi::R620, command)
+        } else {
+            ioctl::route_for_file(self.r615_uvm_free(), command)
+        }) else {
             return Ok(-errno::ENOSYS);
         };
         if block.len() != route.size {
@@ -4048,9 +4661,14 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             result = match command {
                 ioctl::UVM_INITIALIZE => {
                     let flags = get64(block, 0);
+                    let init_mask = if environment.abi == ioctl::ClientAbi::R620 {
+                        ioctl::INIT_FLAGS_MASK_620
+                    } else {
+                        self.init_flags_mask()
+                    };
                     match self.kind {
                         0 => {
-                            if flags & !self.init_flags_mask() != 0 {
+                            if flags & !init_mask != 0 {
                                 status::INVALID_ARGUMENT
                             } else {
                                 self.va_space.flags = flags;
@@ -4088,6 +4706,8 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
                                 MmState::Uninitialized => {
                                     other.va_space.mm_state = MmState::Alive;
                                     self.kind = 2;
+                                    other.mm_owner = self as *mut Self as usize;
+                                    self.mm_target = other as *mut Self as usize;
                                     status::OK
                                 }
                             }
@@ -4142,11 +4762,89 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         }
     }
 
+    /// A VMA of a tracked managed mapping (`uvm_managed=1`) split at `boundary` (`vm_ops->open`).
+    pub fn vma_split(&mut self, boundary: u64) -> NvStatus {
+        if self.kind != 1 {
+            return status::OK;
+        }
+        self.va_space.split_tracked(boundary)
+    }
+
+    /// Whether the managed range at `start` follows its VMA's splits.
+    pub fn managed_range_tracked_at(&self, start: u64) -> bool {
+        self.kind == 1
+            && self
+                .va_space
+                .find(start)
+                .and_then(|i| self.va_space.ranges[i])
+                .is_some_and(|r| {
+                    r.start == start && matches!(r.kind, RangeKind::Managed { tracked: true, .. })
+                })
+    }
+
+    /// The VMA `[start, end)` of a tracked managed mapping closed (`vm_ops->close`).
+    pub fn vma_closed_tracked(
+        &mut self,
+        backend: &mut impl Backend,
+        start: u64,
+        end: u64,
+    ) -> Result<(), Unavailable> {
+        if self.kind != 1 {
+            return Ok(());
+        }
+        self.va_space.close_tracked(backend, start, end)
+    }
+
+    /// A VMA at `start` is about to close while its mm is torn down (`current->mm == NULL`).
+    pub fn vma_teardown_stop(
+        &mut self,
+        backend: &mut impl Backend,
+        start: u64,
+        rm_held: bool,
+    ) -> Result<bool, Unavailable> {
+        if self.kind != 1 {
+            return Ok(false);
+        }
+        self.va_space.teardown_stop(backend, start, rm_held)
+    }
+
+    /// Stage S5 policy lookup on a `/dev/nvidia-uvm` file.
+    pub fn managed_policy_at(&self, address: u64) -> Option<ManagedPolicy> {
+        (self.kind == 1)
+            .then(|| self.va_space.managed_policy_at(address))
+            .flatten()
+    }
+
+    /// Stage S5 helper: returns the preferred location set for `address` in this file's VA space.
+    pub fn managed_preferred_location_at(&self, address: u64) -> Option<ProcessorId> {
+        (self.kind == 1)
+            .then(|| self.va_space.managed_preferred_location_at(address))
+            .flatten()
+    }
+
+    /// Stage S5 helper: returns the `accessed_by` mask for `address` in this file's VA space.
+    pub fn managed_accessed_by_at(&self, address: u64) -> super::managed::ProcessorMask {
+        if self.kind == 1 {
+            self.va_space.managed_accessed_by_at(address)
+        } else {
+            super::managed::ProcessorMask(0)
+        }
+    }
+
+    /// Stage S5 helper: returns the registered UUID of `gpu_id` in this file's VA space.
+    pub fn registered_gpu_uuid(&self, gpu_id: u8) -> Option<[u8; 16]> {
+        (self.kind == 1)
+            .then(|| self.va_space.registered_gpu_uuid(gpu_id))
+            .flatten()
+    }
+
     pub fn release(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
         if self.kind == 1 {
             self.va_space.destroy(backend)?;
         }
         self.kind = 0;
+        self.mm_target = 0;
+        self.mm_owner = 0;
         Ok(())
     }
 }
@@ -4167,10 +4865,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     ) -> Result<NvStatus, Unavailable> {
         let r615 = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::Gmc;
         Ok(match command {
-            // 615.71.09: the session/counter/event-queue commands (new layouts) and the residency and dma-buf
-            // commands are not ported; their blocks are routed at the 615 sizes and answered NOT_SUPPORTED
-            0x0a | 0x0c..=0x11 | 0x51..=0x55 if r615 => status::NOT_SUPPORTED,
-            ioctl::UVM_FREE if r615 || self.r615_uvm_free => self.free_615(backend, block)?,
+            // 615.71.09 on R580 client ABI: the session/counter/event-queue commands (new layouts)
+            // and the unported dma-buf commands return NOT_SUPPORTED; `0x51` runs under ClientAbi::R620.
+            0x0a | 0x0c..=0x11 | 0x52..=0x55 if r615 => status::NOT_SUPPORTED,
+            ioctl::UVM_QUERY_RESIDENCY if r615 && environment.abi != ioctl::ClientAbi::R620 => {
+                status::NOT_SUPPORTED
+            }
+            ioctl::UVM_QUERY_RESIDENCY => self.query_residency(backend, block)?,
+            ioctl::UVM_FREE if r615 || environment.abi == ioctl::ClientAbi::R620 || self.r615_uvm_free => {
+                self.free_615(backend, block)?
+            }
             ioctl::UVM_PAGEABLE_MEM_ACCESS => {
                 // uvm_va_space_pageable_mem_access_supported (620.73.04 uvm.c:1007: pageable.access_enabled).
                 block[0] = u8::from(self.pageable_access(environment));

@@ -614,6 +614,18 @@ pub trait WindowTables {
     fn read_4k(&self, window: u64, page: usize) -> u64;
     /// Writes entry `page` of the attached 4 KiB table; nothing when there is none.
     fn write_4k(&mut self, window: u64, page: usize, pte: u64);
+    /// Writes contiguous entries `[first .. first + ptes.len()]` of the attached 4 KiB table.
+    fn write_4k_run(&mut self, window: u64, first: usize, ptes: &[u64]) {
+        for (i, &pte) in ptes.iter().enumerate() {
+            self.write_4k(window, first + i, pte);
+        }
+    }
+    /// Clears contiguous entries `[first .. first + count]` of the attached 4 KiB (or 64 KiB) table.
+    fn clear_4k_run(&mut self, window: u64, first: usize, count: usize) {
+        for i in 0..count {
+            self.write_4k(window, first + i, 0);
+        }
+    }
 }
 
 /// What [`map_window`] did.
@@ -684,12 +696,32 @@ pub fn map_window(
         SlotState::Empty => t.attach_table(window, &|_| 0)?,
         SlotState::Table => {}
     }
-    for page in 0..PAGES_PER_BLOCK {
-        if mask.test(page) {
-            t.write_4k(window, page, pte_4k(page));
-        }
-    }
+    write_4k_masked(t, window, mask, pte_4k);
     Ok(MapResult::Mapped4K)
+}
+
+#[inline(never)]
+fn write_4k_masked(
+    t: &mut impl WindowTables,
+    window: u64,
+    mask: &PageMask,
+    pte_4k: &dyn Fn(usize) -> u64,
+) {
+    let mut buf = [core::hint::black_box(0u64); 32];
+    let mut pos = 0usize;
+    while let Some(run) = mask.next_contiguous_run(pos) {
+        let mut cur = usize::from(run.first);
+        let end = usize::from(run.outer);
+        while cur < end {
+            let n = (end - cur).min(buf.len());
+            for (i, slot) in buf[..n].iter_mut().enumerate() {
+                *slot = pte_4k(cur + i);
+            }
+            t.write_4k_run(window, cur, &buf[..n]);
+            cur += n;
+        }
+        pos = end;
+    }
 }
 
 /// The first half of a merge: clears a `Table` slot whose entries are all invalid. The caller invalidates the tree
@@ -728,10 +760,10 @@ pub fn unmap_window(t: &mut impl WindowTables, window: u64, mask: &PageMask) -> 
 }
 
 fn clear_4k(t: &mut impl WindowTables, window: u64, mask: &PageMask) {
-    for page in 0..PAGES_PER_BLOCK {
-        if mask.test(page) {
-            t.write_4k(window, page, 0);
-        }
+    let mut pos = 0usize;
+    while let Some(run) = mask.next_contiguous_run(pos) {
+        t.clear_4k_run(window, usize::from(run.first), run.num_pages());
+        pos = usize::from(run.outer);
     }
 }
 
@@ -4513,10 +4545,11 @@ impl BlockThrashingState {
     fn clear_page_history(&mut self) {
         let mut i = 0usize;
         while i < PAGES_PER_BLOCK {
-            self.page_last_event_ns[i] = 0;
-            self.page_procs[i] = ProcessorMask(0);
-            self.page_last_proc[i] = 0;
-            self.page_consecutive[i] = 0;
+            // Keep LLVM LoopIdiomRecognize from lowering these 512-element clears into memset.
+            self.page_last_event_ns[i] = core::hint::black_box(0);
+            self.page_procs[i] = ProcessorMask(core::hint::black_box(0));
+            self.page_last_proc[i] = core::hint::black_box(0);
+            self.page_consecutive[i] = core::hint::black_box(0);
             i += 1;
         }
         // Keep active pin exclusions while pinned; otherwise clear expired prefetch exclusions with history.

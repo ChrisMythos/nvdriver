@@ -11,6 +11,13 @@
 //! overwrites `rmStatus`, runs the handler and copies the whole block back. The ioctl
 //! system call itself returns 0 whenever that copy succeeded.
 
+/// Userspace release ABI selecting UVM ioctl layouts and validation rules (`ClientAbi::R580` / `ClientAbi::R620`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientAbi {
+    R580,
+    R620,
+}
+
 /// One entry of the routing table of `uvm_ioctl`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Route {
@@ -121,6 +128,12 @@ pub const UVM_TOOLS_GET_PROCESSOR_UUID_TABLE_V2: u32 = 0x4d;
 pub const UVM_ALLOC_DEVICE_P2P: u32 = 0x4e;
 pub const UVM_CLEAR_ALL_ACCESS_COUNTERS: u32 = 0x4f;
 pub const UVM_DISCARD: u32 = 0x50;
+/// 620.73.04+ (`uvm_ioctl.h:939-1002`).
+pub const UVM_QUERY_RESIDENCY: u32 = 0x51;
+pub const UVM_IS_DMA_BUF_IMPORT_SUPPORTED: u32 = 0x52;
+pub const UVM_IMPORT_DMA_BUF: u32 = 0x53;
+pub const UVM_MAP_DMA_BUF: u32 = 0x54;
+pub const UVM_UNMAP_DMA_BUF: u32 = 0x55;
 
 /// `UVM_MAX_GPUS`: capacity of the per-GPU attribute arrays.
 pub const MAX_GPUS: usize = 0x100;
@@ -129,6 +142,8 @@ pub const MAX_GPUS: usize = 0x100;
 pub const ATTRIBUTES_SIZE: usize = 0x24;
 /// `UVM_INIT_FLAGS_MASK` (DISABLE_HMM | MULTI_PROCESS_SHARING_MODE), 580.178.04 `uvm_types.h:69-71`.
 pub const INIT_FLAGS_MASK: u64 = 3;
+/// `UVM_INIT_FLAGS_MASK` of 620.73.04: adds `DISABLE_PAGEABLE_ACCESS` `0x4`.
+pub const INIT_FLAGS_MASK_620: u64 = 7;
 pub const INIT_FLAGS_MULTI_PROCESS_SHARING_MODE: u64 = 2;
 /// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS`, from R610 on (610.43.02 and 620.73.04
 /// `uvm_types.h:68`); 580.178.04, 590.44.01 and 595.112.13 have no such flag.
@@ -141,6 +156,14 @@ pub const INIT_FLAGS_MASK_R610: u64 = 7;
 /// releases before it (590.44.01, 590.48.01, 595.44.02 through 595.112.13, `uvm_types.h:62-64`)
 /// still have 0x3; there is no public release between 595.112.13 and 610.43.02.
 pub const INIT_FLAGS_MASK_R610_MIN_MAJOR: u32 = 610;
+
+/// The `UVM_INIT_FLAGS_MASK` of the userspace release `abi`.
+pub const fn init_flags_mask(abi: ClientAbi) -> u64 {
+    match abi {
+        ClientAbi::R580 => INIT_FLAGS_MASK,
+        ClientAbi::R620 => INIT_FLAGS_MASK_620,
+    }
+}
 
 /// The `UVM_INIT_FLAGS_MASK` that `uvm_va_space_create` checks (580.178.04 `uvm_va_space.c:188`,
 /// 595.112.07 `uvm_va_space.c:191`, 620.73.04 `uvm_va_space.c:253`) in the stock release of the
@@ -369,6 +392,55 @@ pub fn route_of(command: u32) -> Option<&'static Route> {
         .find(|route| route.command == command)
 }
 
+/// R620+ `UVM_QUERY_RESIDENCY` (`0x51`).
+pub const UVM_QUERY_RESIDENCY_ROUTE_620: Route =
+    route(0x51, "UVM_QUERY_RESIDENCY", 0x50, 0x4c, true, false);
+/// R620+ `UVM_IS_DMA_BUF_IMPORT_SUPPORTED` (`0x52`).
+pub const UVM_IS_DMA_BUF_IMPORT_SUPPORTED_ROUTE_620: Route = route(
+    0x52,
+    "UVM_IS_DMA_BUF_IMPORT_SUPPORTED",
+    0x8,
+    0x4,
+    true,
+    false,
+);
+/// R620+ `UVM_IMPORT_DMA_BUF` (`0x53`).
+pub const UVM_IMPORT_DMA_BUF_ROUTE_620: Route =
+    route(0x53, "UVM_IMPORT_DMA_BUF", 0x18, 0x14, true, false);
+/// R620+ `UVM_MAP_DMA_BUF` (`0x54`).
+pub const UVM_MAP_DMA_BUF_ROUTE_620: Route =
+    route(0x54, "UVM_MAP_DMA_BUF", 0x28, 0x20, true, false);
+/// R620+ `UVM_UNMAP_DMA_BUF` (`0x55`).
+pub const UVM_UNMAP_DMA_BUF_ROUTE_620: Route =
+    route(0x55, "UVM_UNMAP_DMA_BUF", 0x28, 0x20, true, false);
+
+/// The route of `command` for the userspace release `abi`.
+pub fn route_for(abi: ClientAbi, command: u32) -> Option<&'static Route> {
+    match abi {
+        ClientAbi::R580 => route_of(command),
+        ClientAbi::R620 => match command {
+            UVM_FREE => Some(&UVM_FREE_ROUTE_615),
+            UVM_UNREGISTER_CHANNEL => Some(&UVM_UNREGISTER_CHANNEL_ROUTE_615),
+            UVM_QUERY_RESIDENCY => Some(&UVM_QUERY_RESIDENCY_ROUTE_620),
+            UVM_IS_DMA_BUF_IMPORT_SUPPORTED => Some(&UVM_IS_DMA_BUF_IMPORT_SUPPORTED_ROUTE_620),
+            UVM_IMPORT_DMA_BUF => Some(&UVM_IMPORT_DMA_BUF_ROUTE_620),
+            UVM_MAP_DMA_BUF => Some(&UVM_MAP_DMA_BUF_ROUTE_620),
+            UVM_UNMAP_DMA_BUF => Some(&UVM_UNMAP_DMA_BUF_ROUTE_620),
+            // 620 drops range-group & system-wide atomics ioctls.
+            UVM_CREATE_RANGE_GROUP
+            | UVM_DESTROY_RANGE_GROUP
+            | UVM_ENABLE_SYSTEM_WIDE_ATOMICS
+            | UVM_DISABLE_SYSTEM_WIDE_ATOMICS
+            | UVM_SET_RANGE_GROUP
+            | UVM_MIGRATE_RANGE_GROUP
+            | UVM_PREVENT_MIGRATION_RANGE_GROUPS
+            | UVM_ALLOW_MIGRATION_RANGE_GROUPS
+            | UVM_DISCARD => None,
+            _ => ROUTES.iter().find(|route| route.command == command),
+        },
+    }
+}
+
 /// The route of `command` under the active RM API (see `rmapi::abi`).
 pub fn route_in(abi: crate::rmapi::abi::Abi, command: u32) -> Option<&'static Route> {
     match abi {
@@ -407,6 +479,13 @@ pub fn route_for_file(r615_uvm_free: bool, command: u32) -> Option<&'static Rout
         match command {
             UVM_FREE => return Some(&UVM_FREE_ROUTE_615),
             UVM_UNREGISTER_CHANNEL => return Some(&UVM_UNREGISTER_CHANNEL_ROUTE_615),
+            UVM_QUERY_RESIDENCY => return Some(&UVM_QUERY_RESIDENCY_ROUTE_620),
+            UVM_IS_DMA_BUF_IMPORT_SUPPORTED => {
+                return Some(&UVM_IS_DMA_BUF_IMPORT_SUPPORTED_ROUTE_620)
+            }
+            UVM_IMPORT_DMA_BUF => return Some(&UVM_IMPORT_DMA_BUF_ROUTE_620),
+            UVM_MAP_DMA_BUF => return Some(&UVM_MAP_DMA_BUF_ROUTE_620),
+            UVM_UNMAP_DMA_BUF => return Some(&UVM_UNMAP_DMA_BUF_ROUTE_620),
             _ => {}
         }
     }
