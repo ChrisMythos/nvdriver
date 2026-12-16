@@ -201,6 +201,14 @@ impl Ga10xMem {
         self.info.pma.total(self.access_map, reserved)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_set_pool(&mut self, floor: u64, pages: usize, map: *mut u64) {
+        self.int_floor = floor;
+        self.int_top = floor + (pages as u64) * 0x1000;
+        self.int_pages = pages;
+        self.map = map;
+    }
+
     #[inline(never)]
     pub fn init(
         &mut self,
@@ -357,25 +365,33 @@ impl Ga10xMem {
     /// (`NV_XAL_EP_ZB_UFLUSH_FB_FLUSH` `0x10f800`/`0x10f804` for [`fw::SysmembarFlush::XalUflush`]
     /// or `NV_UFLUSH_FB_FLUSH` `0x70000` for [`fw::SysmembarFlush::LegacyUflush`]). Chips that
     /// require GSP control `0x2080_0a70` ([`fw::SysmembarFlush::GspControl`], GH100/GB100/GB102)
-    /// must call [`crate::ga10x::Ga10x::fb_flush`] and fail closed here with `EOPNOTSUPP`.
-    pub fn fb_flush(&self) -> Result<(), i32> {
+    /// must call [`crate::ga10x::Ga10xGpu::fb_flush_until`] and fail closed here with `EOPNOTSUPP`.
+    /// When `deadline_ns` is `Some(d)`, aborts with `Err(ETIMEDOUT)` once `now_ns() >= d`.
+    pub fn fb_flush_until(&self, deadline_ns: Option<u64>) -> Result<(), i32> {
+        if let Some(deadline) = deadline_ns
+            && crate::ga10x_gsp::now_ns() >= deadline
+        {
+            return Err(ETIMEDOUT);
+        }
         self.drain_bar1_wc();
         let ok = match self.flush_mode {
             fw::SysmembarFlush::XalUflush => {
                 let start = self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH);
-                fw::xal_fb_flush_wait(
+                fw::xal_fb_flush_wait_until(
                     start,
                     || self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH_COMPLETED),
                     crate::ga10x_gsp::now_ns,
                     || crate::ga10x_gsp::busy_us(1),
+                    deadline_ns,
                 )
             }
             fw::SysmembarFlush::LegacyUflush => {
                 self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
-                fw::fb_flush_wait(
+                fw::fb_flush_wait_until(
                     || self.regs.rd(fw::UFLUSH_FB_FLUSH),
                     crate::ga10x_gsp::now_ns,
                     || crate::ga10x_gsp::busy_us(1),
+                    deadline_ns,
                 )
             }
             fw::SysmembarFlush::GspControl => return Err(-95), // -EOPNOTSUPP
@@ -701,17 +717,48 @@ impl Ga10xMem {
 
     // ---- TLB ----
 
-    fn invalidate_wait(&self) -> Result<(), i32> {
-        if crate::ga10x_gsp::poll_busy(200_000, || {
-            self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0
-        }) {
-            Ok(())
+    fn invalidate_wait_until(&self, deadline_ns: u64, allow_at_deadline: bool) -> Result<(), i32> {
+        let ready = || self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0;
+        let ok = if allow_at_deadline {
+            crate::ga10x_gsp::poll_busy_until(deadline_ns, ready)
         } else {
-            Err(ETIMEDOUT)
-        }
+            crate::ga10x_gsp::poll_busy_before(deadline_ns, ready)
+        };
+        if ok { Ok(()) } else { Err(ETIMEDOUT) }
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB).
+    fn invalidate_wait(&self, timeout_us: u64) -> Result<(), i32> {
+        let deadline_ns =
+            crate::ga10x_gsp::now_ns().saturating_add(timeout_us.saturating_mul(1_000));
+        self.invalidate_wait_until(deadline_ns, true)
+    }
+
+    /// TLB invalidate of `pdb` (0 = every PDB) bounded by one absolute monotonic `deadline_ns`
+    /// shared across both pre-trigger and post-trigger waits in `VfTlbInvalidate::issue`.
+    /// The pre-trigger wait refuses to issue register writes once `now_ns() >= deadline_ns`;
+    /// the post-trigger wait observes completion up to the deadline without starting another wait.
+    #[inline(never)]
+    pub fn tlb_invalidate_until(&self, pdb: u64, deadline_ns: u64) -> Result<(), i32> {
+        if crate::ga10x_gsp::now_ns() >= deadline_ns {
+            return Err(ETIMEDOUT);
+        }
+        let command = if pdb == 0 {
+            VfTlbInvalidate::AllPdbs
+        } else {
+            VfTlbInvalidate::VideoPdb(pdb)
+        };
+        let post_trigger = core::cell::Cell::new(false);
+        command.issue(
+            || {
+                let allow_at_deadline = post_trigger.replace(true);
+                self.invalidate_wait_until(deadline_ns, allow_at_deadline)
+            },
+            |reg, value| self.regs.wr(reg, value),
+        )
+    }
+
+    /// TLB invalidate of `pdb` (0 = every PDB) with the standard 200 ms per-wait timeout
+    /// (preserving pre-existing non-Turing BAR1 setup and live mapping headroom).
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
         let command = if pdb == 0 {
@@ -720,11 +767,10 @@ impl Ga10xMem {
             VfTlbInvalidate::VideoPdb(pdb)
         };
         command.issue(
-            || self.invalidate_wait(),
+            || self.invalidate_wait(200_000),
             |reg, value| self.regs.wr(reg, value),
         )
     }
-
     // ---- page-table entries ----
 
     /// A directory entry to a table in video memory.
@@ -1897,6 +1943,6 @@ impl fw::Bar1RootIo for Ga10xMem {
     }
 
     fn invalidate_wait(&self) -> Result<(), i32> {
-        Ga10xMem::invalidate_wait(self)
+        Ga10xMem::invalidate_wait(self, 200_000)
     }
 }

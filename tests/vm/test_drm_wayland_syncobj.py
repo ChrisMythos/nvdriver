@@ -1994,8 +1994,11 @@ int main(void) {
         )
 
         rel_body = node_rs_src[node_rs_src.index('pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(') :]
-        rel_body = rel_body[: rel_body.index("gpu_release_full(")]
-        self.assertIn("crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);", rel_body)
+        rel_body = rel_body[: rel_body.index("pub extern \"C\" fn nv_rs_rmapi_register_fd(")]
+        self.assertIn("crate::gsp_route::detach_gpu_pre", rel_body)
+        detach_body = route_src[route_src.index("pub(crate) fn detach_gpu_pre(") :]
+        detach_body = detach_body[: detach_body.index("detach_gpu_devices_with_outcome(")]
+        self.assertIn("unpublish_fast_semsurf_gpu(gpu);", detach_body)
 
         close_body = node_rs_src[node_rs_src.index('pub unsafe extern "C" fn nv_rs_rmapi_close(') :]
         close_body = close_body[: close_body.index("crate::gsp_route::close(")]
@@ -2045,6 +2048,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
         funcs = "\n".join(
             [
                 extract_function(source, "static bool kms_rm_free_confirmed("),
+                extract_function(source, "static void kms_vram_release("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
@@ -2163,7 +2167,7 @@ struct nv_rs_kms_bar1_revoker {
 struct nv_rs_kms_memory {
     u64 handle_id; u64 size; u32 page_count;
     u8 block_linear; u8 compressible; u8 is_vidmem; u8 no_scanout;
-    u64 vram_offset; u64 vram_token; u64 bar1_phys; u64 bar1_cookie;
+    u64 vram_offset; u64 vram_token; void *vram_park_desc; u64 bar1_phys; u64 bar1_cookie;
     bool bar1_revoked; bool bar1_zap_done;
     struct mutex bar1_lock; struct mutex bar1_revoke_lock;
     struct list_head bar1_revokers;
@@ -2181,7 +2185,7 @@ struct nv_rs_kms_mem_entry {
 };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
-    bool rm_disp_ready; bool hw_channels_ready;
+    bool rm_disp_ready; bool hw_channels_ready; bool has_parked_vram;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
@@ -2258,6 +2262,10 @@ static u32 kms_rm_free_status(u32 h_root, u32 h_parent, u32 h_old) {
     return rm_free_status_rc;
 }
 static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) { (void)gpu_id; (void)token; }
+static void nv_rs_modeset_vram_park(u32 gpu_id, u32 h_client, u64 token, void *desc) {
+    (void)gpu_id; (void)h_client; (void)token; (void)desc;
+}
+static void nv_rs_modeset_vram_park_discard(void *desc) { (void)desc; }
 """ + "\n" + funcs + r"""
 int run_tests(void) {
     struct nv_rs_kms_device dev;
