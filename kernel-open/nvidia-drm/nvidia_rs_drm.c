@@ -3808,22 +3808,45 @@ static void nv_rs_crtc_cancel_failed_event(struct drm_crtc *crtc,
 	drm_event_cancel_free(crtc->dev, &ev->base);
 }
 
-static void nv_rs_crtc_flush_pending_color_event(struct drm_crtc *crtc, bool cancel, int err)
+static struct drm_pending_vblank_event *
+nv_rs_crtc_take_pending_color_event_locked(struct drm_crtc *crtc)
 {
 	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
-	struct drm_pending_vblank_event *ev;
+	struct drm_pending_vblank_event *ev = NULL;
 	unsigned long flags;
 
 	if (!crtc->dev)
-		return;
+		return NULL;
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	ev = nv_crtc->pending_color_event;
 	nv_crtc->pending_color_event = NULL;
-	if (ev && !cancel)
-		nv_rs_crtc_deliver_event_locked(crtc, ev);
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-	if (ev && cancel)
+	return ev;
+}
+
+static void nv_rs_crtc_settle_color_event(struct drm_crtc *crtc,
+					  struct drm_pending_vblank_event *ev,
+					  bool cancel, int err)
+{
+	unsigned long flags;
+
+	if (!crtc || !crtc->dev || !ev)
+		return;
+	if (cancel) {
 		nv_rs_crtc_cancel_failed_event(crtc, ev, err);
+		return;
+	}
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	nv_rs_crtc_deliver_event_locked(crtc, ev);
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+
+static void nv_rs_crtc_flush_pending_color_event(struct drm_crtc *crtc, bool cancel, int err)
+{
+	struct drm_pending_vblank_event *ev =
+		nv_rs_crtc_take_pending_color_event_locked(crtc);
+
+	nv_rs_crtc_settle_color_event(crtc, ev, cancel, err);
 }
 
 static int nv_rs_crtc_build_color_req(struct nv_rs_drm_crtc *nv_crtc,
@@ -3904,6 +3927,7 @@ static void nv_rs_crtc_color_retry_work_fn(struct work_struct *work)
 		container_of(work, struct nv_rs_drm_crtc, color_retry_work.work);
 	struct drm_crtc *crtc = &nv_crtc->base;
 	struct nv_rs_drm_device *nv_dev = crtc->dev ? to_nv_drm_dev(crtc->dev) : NULL;
+	struct drm_pending_vblank_event *ev = NULL;
 	int rc;
 
 	if (!nv_dev)
@@ -3912,16 +3936,18 @@ static void nv_rs_crtc_color_retry_work_fn(struct work_struct *work)
 	if (READ_ONCE(nv_dev->removing) || !nv_dev->kms_dev || !nv_kms.set_lut ||
 	    !nv_crtc->pending_color_valid || !nv_crtc->color_dirty) {
 		nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+		ev = nv_rs_crtc_take_pending_color_event_locked(crtc);
 		mutex_unlock(&nv_crtc->cursor_lock);
-		nv_rs_crtc_flush_pending_color_event(crtc, true, -ECANCELED);
+		nv_rs_crtc_settle_color_event(crtc, ev, true, -ECANCELED);
 		return;
 	}
 	rc = nv_kms.set_lut(nv_dev->kms_dev, &nv_crtc->pending_color_req);
 	if (rc == 0) {
 		nv_rs_crtc_publish_color_state(nv_crtc, &nv_crtc->pending_color_req);
 		nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+		ev = nv_rs_crtc_take_pending_color_event_locked(crtc);
 		mutex_unlock(&nv_crtc->cursor_lock);
-		nv_rs_crtc_flush_pending_color_event(crtc, false, 0);
+		nv_rs_crtc_settle_color_event(crtc, ev, false, 0);
 		return;
 	}
 	if (rc == -EBUSY && nv_crtc->color_retry_attempts < 50U &&
@@ -3933,8 +3959,9 @@ static void nv_rs_crtc_color_retry_work_fn(struct work_struct *work)
 		return;
 	}
 	nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+	ev = nv_rs_crtc_take_pending_color_event_locked(crtc);
 	mutex_unlock(&nv_crtc->cursor_lock);
-	nv_rs_crtc_flush_pending_color_event(crtc, true, rc);
+	nv_rs_crtc_settle_color_event(crtc, ev, true, rc);
 }
 
 static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
@@ -4087,11 +4114,9 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	int color_rc = 0;
 	bool head_applied = true;
 	bool color_requested = false;
-
-	if (crtc_state &&
-	    (crtc_state->color_mgmt_changed ||
-	     (crtc_state->active_changed && crtc_state->active)))
-		nv_crtc->color_dirty = true;
+	bool own_color_change = crtc_state &&
+				(crtc_state->color_mgmt_changed ||
+				 (crtc_state->active_changed && crtc_state->active));
 
 	if (nv_dev->kms_dev && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
@@ -4228,51 +4253,69 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		mutex_unlock(&nv_crtc->cursor_lock);
 	}
 
-	color_requested = crtc_state && crtc_state->active &&
-			  nv_crtc->color_dirty && nv_crtc->color_mgmt_supported;
-	if (head_applied && color_requested) {
-		mutex_lock(&nv_crtc->cursor_lock);
-		color_rc = nv_rs_crtc_apply_color_mgmt(nv_dev, nv_crtc, crtc_state);
-		if (color_rc == 0) {
-			nv_rs_crtc_clear_pending_color_locked(nv_crtc);
-			mutex_unlock(&nv_crtc->cursor_lock);
-			nv_rs_crtc_flush_pending_color_event(crtc, false, 0);
-		} else if (color_rc == -EBUSY &&
-			   nv_rs_crtc_build_color_req(nv_crtc, crtc_state,
-						      &nv_crtc->pending_color_req) == 0) {
-			/* Hold the completion event until deferred retry actually applies
-			 * the requested CTM/LUT, rather than reporting success early. */
-			struct drm_pending_vblank_event *stale = NULL;
+	if (crtc_state && crtc_state->active && nv_crtc->color_mgmt_supported) {
+		struct drm_pending_vblank_event *settled = NULL;
+		bool settle_cancel = false;
+		int settle_err = 0;
 
-			if (nv_crtc->pending_degamma_blob)
-				drm_property_blob_put(nv_crtc->pending_degamma_blob);
-			if (nv_crtc->pending_gamma_blob)
-				drm_property_blob_put(nv_crtc->pending_gamma_blob);
-			nv_crtc->pending_degamma_blob = crtc_state->degamma_lut ?
-				drm_property_blob_get(crtc_state->degamma_lut) : NULL;
-			nv_crtc->pending_gamma_blob = crtc_state->gamma_lut ?
-				drm_property_blob_get(crtc_state->gamma_lut) : NULL;
-			nv_crtc->color_retry_attempts = 0;
-			nv_crtc->pending_color_valid = true;
-			if (crtc_state->event) {
-				spin_lock_irqsave(&crtc->dev->event_lock, flags);
-				stale = nv_crtc->pending_color_event;
-				nv_crtc->pending_color_event = crtc_state->event;
-				crtc_state->event = NULL;
-				spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		mutex_lock(&nv_crtc->cursor_lock);
+		if (own_color_change)
+			nv_crtc->color_dirty = true;
+		color_requested = nv_crtc->color_dirty;
+		if (head_applied && color_requested) {
+			color_rc = nv_rs_crtc_apply_color_mgmt(nv_dev, nv_crtc, crtc_state);
+			if (color_rc == 0) {
+				nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+				settled = nv_rs_crtc_take_pending_color_event_locked(crtc);
+				mutex_unlock(&nv_crtc->cursor_lock);
+				nv_rs_crtc_settle_color_event(crtc, settled, false, 0);
+			} else if (color_rc == -EBUSY &&
+				   nv_rs_crtc_build_color_req(nv_crtc, crtc_state,
+							      &nv_crtc->pending_color_req) == 0) {
+				/* Hold the completion event until deferred retry actually applies
+				 * the requested CTM/LUT, rather than reporting success early. */
+				struct drm_pending_vblank_event *stale = NULL;
+
+				if (nv_crtc->pending_degamma_blob)
+					drm_property_blob_put(nv_crtc->pending_degamma_blob);
+				if (nv_crtc->pending_gamma_blob)
+					drm_property_blob_put(nv_crtc->pending_gamma_blob);
+				nv_crtc->pending_degamma_blob = crtc_state->degamma_lut ?
+					drm_property_blob_get(crtc_state->degamma_lut) : NULL;
+				nv_crtc->pending_gamma_blob = crtc_state->gamma_lut ?
+					drm_property_blob_get(crtc_state->gamma_lut) : NULL;
+				nv_crtc->color_retry_attempts = 0;
+				nv_crtc->pending_color_valid = true;
+				if (crtc_state->event) {
+					spin_lock_irqsave(&crtc->dev->event_lock, flags);
+					stale = nv_crtc->pending_color_event;
+					nv_crtc->pending_color_event = crtc_state->event;
+					crtc_state->event = NULL;
+					spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+				}
+				if (!READ_ONCE(nv_dev->removing) && nv_rs_fence_wq)
+					mod_delayed_work(nv_rs_fence_wq, &nv_crtc->color_retry_work,
+							 msecs_to_jiffies(2));
+				mutex_unlock(&nv_crtc->cursor_lock);
+				if (stale)
+					nv_rs_crtc_cancel_failed_event(crtc, stale, -ECANCELED);
+				return;
+			} else {
+				nv_rs_crtc_clear_pending_color_locked(nv_crtc);
+				settled = nv_rs_crtc_take_pending_color_event_locked(crtc);
+				settle_cancel = true;
+				settle_err = color_rc;
+				mutex_unlock(&nv_crtc->cursor_lock);
+				nv_rs_crtc_settle_color_event(crtc, settled, settle_cancel,
+							      settle_err);
 			}
-			if (!READ_ONCE(nv_dev->removing) && nv_rs_fence_wq)
-				mod_delayed_work(nv_rs_fence_wq, &nv_crtc->color_retry_work,
-						 msecs_to_jiffies(2));
-			mutex_unlock(&nv_crtc->cursor_lock);
-			if (stale)
-				nv_rs_crtc_cancel_failed_event(crtc, stale, -ECANCELED);
-			return;
 		} else {
-			nv_rs_crtc_clear_pending_color_locked(nv_crtc);
 			mutex_unlock(&nv_crtc->cursor_lock);
-			nv_rs_crtc_flush_pending_color_event(crtc, true, color_rc);
 		}
+	} else if (own_color_change) {
+		mutex_lock(&nv_crtc->cursor_lock);
+		nv_crtc->color_dirty = true;
+		mutex_unlock(&nv_crtc->cursor_lock);
 	}
 
 	if (crtc_state && crtc_state->event) {

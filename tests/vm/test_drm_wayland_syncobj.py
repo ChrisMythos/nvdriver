@@ -1619,6 +1619,8 @@ int main(void) {
                 extract_function(source, "static void nv_rs_crtc_clear_pending_color_locked("),
                 extract_function(source, "static void nv_rs_crtc_deliver_event_locked("),
                 extract_function(source, "static void nv_rs_crtc_cancel_failed_event("),
+                extract_function(source, "static struct drm_pending_vblank_event *\nnv_rs_crtc_take_pending_color_event_locked("),
+                extract_function(source, "static void nv_rs_crtc_settle_color_event("),
                 extract_function(source, "static void nv_rs_crtc_flush_pending_color_event("),
                 extract_function(source, "static int nv_rs_crtc_build_color_req("),
                 extract_function(source, "static noinline int nv_rs_crtc_apply_color_mgmt("),
@@ -3458,7 +3460,7 @@ int main(void) {
     assert(kms_commit_head(&dev, &c) == -EIO);
     assert(dev.heads[0].hw_vrr_enabled && dev.heads[0].hw_vrr_min_hz == 48 && !dev.heads[0].hw_vrr_dirty);
     assert(rm_vrr_info_rem == rem_before_upd && dpcd_107_dpy1 == 0x90U); /* NOT torn down! */
-    rm_pstate_fail_mode = 2; /* both update and restore fail -> marks hw_vrr_dirty */
+    rm_pstate_fail_mode = 2; /* both update and restore fail -> keeps hw_vrr_dirty */
     assert(kms_commit_head(&dev, &c) == -EIO);
     assert(dev.heads[0].hw_vrr_enabled && dev.heads[0].hw_vrr_dirty && dpcd_107_dpy1 == 0x90U);
     rm_pstate_fail_mode = 0;
@@ -3467,14 +3469,15 @@ int main(void) {
     assert(kms_commit_head(&dev, &c) == 0 && !dev.heads[0].hw_vrr_dirty);
     assert(core_kickoff_calls == kickoffs_before + 1);
 
-    /* 8c. Minor 6: Active-VRR mode-change setup failure restores prev_mode (not failing new mode)! */
+    /* 8c. Minor 6 + PRRT_kwDOV-kH5s7EyRFF: Active-VRR mode-change setup failure restores prev_mode
+     * (not failing new mode) and keeps hw_vrr_dirty set while hw_active is cleared! */
     rm_pstate_fail_mode = 1; /* fail new mode 295000 kHz, succeed on rollback to prev_mode 590000 kHz */
     rm_pstate_fail_count = 0;
     rm_last_pstate_max_ext = 0;
     c.mode.pixel_clock_khz = 295000;
     assert(kms_commit_head(&dev, &c) == -EIO);
     assert(rm_last_pstate_max_ext == (590000U / 100U + 48U));
-    assert(dev.heads[0].hw_vrr_enabled && !dev.heads[0].hw_vrr_dirty);
+    assert(dev.heads[0].hw_vrr_enabled && dev.heads[0].hw_vrr_dirty);
     rm_pstate_fail_mode = 0;
     c.mode.pixel_clock_khz = 590000;
     assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && dev.heads[0].hw_vrr_enabled);

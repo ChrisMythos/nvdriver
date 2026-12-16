@@ -9020,15 +9020,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				commit->vrr_min_hz, prev_min_hz, &rb_failed);
 
 			if (vrr_setup_rc != 0) {
-				if (rb_failed) {
-					if (same_dpy_vrr)
-						hs->hw_vrr_dirty = true;
-					else
-						(void)kms_vrr_record_pending_cleanup(
-							dev, commit->dpy_id,
-							sor_proto, m, false,
-							head);
-				}
+				if (same_dpy_vrr)
+					hs->hw_vrr_dirty = true;
+				else if (rb_failed)
+					(void)kms_vrr_record_pending_cleanup(
+						dev, commit->dpy_id,
+						sor_proto, m, false,
+						head);
 				kms_dp_record_rollback_cleanup(dev, hs, commit->dpy_id);
 				hs->hw_active = false;
 				hs->hw_dsc_enabled = false;
@@ -9364,10 +9362,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
 			hw_submitted = true;
 			win_submitted = true;
-			/* For immediate tearing flips, wait for the window channel to consume
+			/* For every tearing flip (including one downgraded to NON_TEARING to
+			 * replay pending Window color), wait for the window channel to consume
 			 * the UPDATE method before returning so DRM does not signal async flip
 			 * completion before hardware has latched the new scanout surface. */
-			if (!win_color_dirty && commit->tearing &&
+			if (commit->tearing &&
 			    !nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head])) {
 				if (out_submitted)
 					*out_submitted = hw_submitted;

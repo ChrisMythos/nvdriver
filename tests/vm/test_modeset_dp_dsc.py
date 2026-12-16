@@ -2931,7 +2931,7 @@ struct nv_rs_kms_connector_info {{
     u8 display_type, connected, internal, dp_msa_timing_par_ignored;
 }};
 #ifndef NV_RS_KMS_CONN_EDP
-#define NV_RS_KMS_CONN_EDP 4U
+#define NV_RS_KMS_CONN_EDP 3U
 #endif
 struct nv_rs_kms_device {{
     u32 h_client;
