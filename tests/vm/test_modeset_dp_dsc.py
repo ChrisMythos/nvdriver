@@ -6137,7 +6137,7 @@ int main(void) {{
         parked_mem_struct = extract_block(
             abi_source,
             "struct nv_rs_modeset_parked_scanout_mem {",
-            "\tvoid *kmap_addr;\n};",
+            "\tstruct device *sysmem_dma_dev;\n};",
         )
         prime_pin_struct = extract_block(
             abi_source,
@@ -6191,6 +6191,7 @@ static inline bool refcount_dec_and_test(refcount_t *r) {{
 #define NV_RS_KMS_MAX_GPUS 32U
 #define NV_RS_MODESET_QUIESCED_GPUS NV_RS_KMS_MAX_GPUS
 #define DMA_BIDIRECTIONAL 0
+#define DMA_TO_DEVICE 1
 static inline void pr_info(const char *fmt, ...) {{ (void)fmt; }}
 static inline void pr_warn(const char *fmt, ...) {{ (void)fmt; }}
 static inline void pr_err(const char *fmt, ...) {{ (void)fmt; }}
@@ -6270,6 +6271,7 @@ static struct nv_rs_dma_gpu_verdict nv_rs_dma_gpu[NV_RS_MODESET_QUIESCED_GPUS];
 DEFINE_MUTEX(nv_rs_dma_gpu_lock);
 
 static u32 vram_freed = 0, bar1_unmapped = 0, sysmem_released = 0, pages_put = 0;
+static u32 sysmem_dma_unmaps = 0, sysmem_sg_frees = 0;
 static u32 last_vram_freed_gpu = 0;
 static u64 last_vram_freed_token = 0;
 static u32 iounmap_calls = 0, vunmap_calls = 0, prime_unmaps = 0, prime_detaches = 0;
@@ -6278,6 +6280,14 @@ static u32 mock_rm_free_status = 0x65U;
 
 static void iounmap(void *p) {{ (void)p; iounmap_calls++; }}
 static void vunmap(void *p) {{ (void)p; vunmap_calls++; }}
+static void dma_unmap_sgtable(struct device *d, struct sg_table *s, int dir, unsigned long attrs) {{
+    (void)d; (void)dir; (void)attrs;
+    /* DMA unmap MUST happen before pages are put! */
+    assert(pages_put == 0U || s->unmapped == 0);
+    s->unmapped++;
+    sysmem_dma_unmaps++;
+}}
+static void sg_free_table(struct sg_table *s) {{ (void)s; sysmem_sg_frees++; }}
 static void put_page(struct page *p) {{ (void)p; pages_put++; }}
 static void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie) {{ (void)gpu_id; (void)cookie; bar1_unmapped++; }}
 static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) {{
@@ -6312,14 +6322,18 @@ static struct nv_rs_modeset_parked_scanout_mem *make_vidmem(u32 gpu, u32 cli) {{
     pm->vram_token = ((u64)gpu << 32) | (u64)cli; pm->bar1_cookie = 0x222ULL; pm->kmap_addr = (void *)0x333;
     return pm;
 }}
-static struct nv_rs_modeset_parked_scanout_mem *make_sysmem(u32 gpu, u32 cli) {{
+static struct nv_rs_modeset_parked_scanout_mem *make_sysmem(u32 gpu, u32 cli, struct device *dma_dev) {{
     static struct page p0, p1;
     struct nv_rs_modeset_parked_scanout_mem *pm = calloc(1, sizeof(*pm));
+    struct sg_table *sgt = calloc(1, sizeof(*sgt));
     pm->gpu_id = gpu; pm->h_client = cli; pm->is_vidmem = 0U;
     pm->page_count = 2U;
     pm->pages = calloc(2, sizeof(struct page *));
     pm->pages[0] = &p0; pm->pages[1] = &p1;
     pm->sysmem_pin_token = 0x444ULL; pm->kmap_addr = (void *)0x555;
+    pm->sysmem_dma_sgt = sgt;
+    pm->sysmem_dma_dev = dma_dev;
+    if (dma_dev) dma_dev->refs++;
     return pm;
 }}
 static struct nv_rs_kms_prime_pin *make_prime(struct dma_buf *b, struct dma_buf_attachment *a,
@@ -6334,21 +6348,24 @@ int main(void) {{
     struct dma_buf b1 = {{0}}, b2 = {{0}}, b3 = {{0}}, b4 = {{0}};
     struct dma_buf_attachment a1 = {{0}}, a2 = {{0}}, a3 = {{0}}, a4 = {{0}};
     struct sg_table s1 = {{0}}, s2 = {{0}}, s3 = {{0}}, s4 = {{0}};
-    struct device d1 = {{0}}, d2 = {{0}}, d3 = {{0}}, d4 = {{0}};
+    struct device d1 = {{0}}, d2 = {{0}}, d3 = {{0}}, d4 = {{0}}, d_sys = {{0}};
 
-    /* 1. Park vidmem + sysmem + PRIME on GPU 0x10 client 0xc1 (with NO channel DMA parked!):
-     * Failed RM FREE keeps everything parked; confirmed RM FREE releases all three! */
+    /* 1. Park vidmem + sysmem (with DMA sgt + dev ref) + PRIME on GPU 0x10 client 0xc1
+     * (with NO channel DMA parked!): Failed RM FREE keeps everything parked; confirmed
+     * RM FREE releases all three including sysmem_dma_sgt & sysmem_dma_dev before pages! */
     nv_rs_modeset_scanout_mem_park(make_vidmem(0x10U, 0xc1U));
-    nv_rs_modeset_scanout_mem_park(make_sysmem(0x10U, 0xc1U));
+    nv_rs_modeset_scanout_mem_park(make_sysmem(0x10U, 0xc1U, &d_sys));
     nv_rs_modeset_prime_pin_park(make_prime(&b1, &a1, &s1, &d1), 0x10U, 0xc1U);
     mock_rm_free_status = 0x65U;
     assert(nv_rs_modeset_dma_reclaim(0x10U) == 0U);
-    assert(rm_free_calls == 1U && vram_freed == 0U && sysmem_released == 0U && prime_unmaps == 0U);
+    assert(rm_free_calls == 1U && vram_freed == 0U && sysmem_released == 0U &&
+           sysmem_dma_unmaps == 0U && d_sys.refs == 1 && prime_unmaps == 0U);
     mock_rm_free_status = 0U;
     assert(nv_rs_modeset_dma_reclaim(0x10U) == 3U);
     assert(rm_free_calls == 2U && vram_freed == 1U && bar1_unmapped == 1U && iounmap_calls == 1U);
+    assert(sysmem_dma_unmaps == 1U && sysmem_sg_frees == 1U && d_sys.refs == 0);
     assert(sysmem_released == 1U && pages_put == 2U && vunmap_calls == 1U);
-    assert(prime_unmaps == 1U && prime_detaches == 1U && prime_buf_puts == 1U && dev_puts == 1U);
+    assert(prime_unmaps == 1U && prime_detaches == 1U && prime_buf_puts == 1U && dev_puts == 2U);
 
     /* 2. nv_rs_modeset_dma_release_client releases ONLY matching (gpu_id, h_client) parked
      * scanout backing, leaving other clients on the same GPU and the same client on another GPU

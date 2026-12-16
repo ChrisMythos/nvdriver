@@ -15,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -73,6 +74,8 @@ extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
                                                  u32 *out_page_count,
                                                  u64 *out_size,
                                                  u64 *out_pin_token);
+extern int nv_rs_modeset_read_semsurf(u32 h_client, u32 h_semsurf,
+                                      u64 index, u64 *out_value);
 extern u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client,
                                           u32 h_device, u32 h_memory,
                                           u32 h_class, u64 phys_addr,
@@ -694,6 +697,18 @@ static void nv_rs_modeset_scanout_mem_release(struct nv_rs_modeset_parked_scanou
 		vunmap(pm->kmap_addr);
 		pm->kmap_addr = NULL;
 	}
+	if (pm->sysmem_dma_sgt) {
+		if (pm->sysmem_dma_dev)
+			dma_unmap_sgtable(pm->sysmem_dma_dev, pm->sysmem_dma_sgt,
+					  DMA_TO_DEVICE, 0);
+		sg_free_table(pm->sysmem_dma_sgt);
+		kfree(pm->sysmem_dma_sgt);
+		pm->sysmem_dma_sgt = NULL;
+	}
+	if (pm->sysmem_dma_dev) {
+		put_device(pm->sysmem_dma_dev);
+		pm->sysmem_dma_dev = NULL;
+	}
 	if (pm->pages) {
 		for (i = 0; i < pm->page_count; i++) {
 			if (pm->pages[i])
@@ -1154,6 +1169,7 @@ EXPORT_SYMBOL(nv_rs_modeset_bar1_map);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_unmap);
 EXPORT_SYMBOL(nv_rs_modeset_query_rm_mem);
 EXPORT_SYMBOL(nv_rs_modeset_acquire_rm_sysmem_pages);
+EXPORT_SYMBOL(nv_rs_modeset_read_semsurf);
 EXPORT_SYMBOL(nv_rs_modeset_dma_alloc);
 EXPORT_SYMBOL(nv_rs_modeset_dma_free);
 EXPORT_SYMBOL(nv_rs_modeset_gsp_register_mem);

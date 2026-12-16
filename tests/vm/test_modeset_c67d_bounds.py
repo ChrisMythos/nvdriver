@@ -10,6 +10,7 @@ import unittest
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 MOCK = r"""
+#include <assert.h>
 #include <stdint.h>
 #include <stdbool.h>
 typedef uint32_t u32;
@@ -21,6 +22,7 @@ static u32 payload[0x3000 / 4];
 static bool written[0x3000 / 4];
 static void nvdisp_pb_push1(u32 *pb, u32 *put, u32 method, u32 word) {
     (void)pb; (void)put;
+    assert((method & 3U) == 0U && (method / 4U) < (sizeof(payload) / sizeof(payload[0])));
     payload[method / 4] = word;
     written[method / 4] = true;
 }
@@ -37,41 +39,20 @@ class CoreBoundsTests(unittest.TestCase):
         source = SOURCE.read_text()
         defines = "\n".join(line for line in source.splitlines() if line.startswith("#define NVDISP_"))
         cursor = function(source, "static void kms_hw_push_cursor_core(")
-        commit = function(source, "static int kms_hw_commit_head(")
-        # Keep the actual selection and method calls. Other methods in the commit
-        # depend on the display channel and do not affect these payloads.
-        calls = re.findall(r"nvdisp_pb_push1\(.*?\);", commit, re.S)
-        selected = [call for call in calls if any(method in call for method in (
-            "NVDISP_CORE_WIN_FMT_BOUNDS_OFF", "NVDISP_CORE_WIN_USAGE_BOUNDS_OFF",
-            "NVDISP_HEAD_SET_USAGE_BOUNDS"))]
-        self.assertEqual(len(selected), 3)
-        storage_line = re.search(r"storage = \(dev->caps\.window_channel_class[^;]+;", commit)
-        self.assertIsNotNone(storage_line)
-        selects = "\n".join(line for line in commit.splitlines()
-                            if "bool is_c57d_plus =" in line)
         wrapper = r"""
 #include <string.h>
-u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method) {
+u32 run_cursor(unsigned int core, unsigned int cursor_width, unsigned int *out_written) {
     struct nv_rs_kms_device device = {{core}, 0, 0}, *dev = &device;
-    struct { u32 hdisplay; } mode = {width}, *m = &mode;
     struct memory mem = {true, 0x10000, 0x1234};
     struct nv_rs_kms_head_commit commit = {cursor_width ? &mem : 0, cursor_width};
-    u32 hbase = 0x2000, win = 0;
+    u32 hbase = 0x2000;
+    u32 method = hbase + NVDISP_HEAD_SET_CTRL_CURSOR;
     memset(payload, 0, sizeof(payload));
     memset(written, 0, sizeof(written));
-    (void)m;
-""" + selects + "\n" + "\n".join(selected) + r"""
-    if (method == 0 || method == hbase + NVDISP_HEAD_SET_CTRL_CURSOR) {
-        kms_hw_push_cursor_core(dev, hbase, &commit);
-        method = hbase + NVDISP_HEAD_SET_CTRL_CURSOR;
-    }
+    kms_hw_push_cursor_core(dev, hbase, &commit);
+    if (out_written)
+        *out_written = written[method / 4] ? 1U : 0U;
     return payload[method / 4];
-}
-u32 pitch_storage(unsigned int win_class) {
-    struct { struct { u32 window_channel_class; } caps; } device = {{win_class}}, *dev = &device;
-    u32 storage = 0xffU;
-    """ + storage_line.group(0) + r"""
-    return storage;
 }
 """
         c9_plus = function(source, "static inline bool nvdisp_core_is_c9_plus(")
@@ -83,33 +64,25 @@ u32 pitch_storage(unsigned int win_class) {
             subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Werror", "-x", "c",
                             "-", "-o", lib], input=program, text=True, check=True)
             cdll = ctypes.CDLL(str(lib))
-            run = cdll.run
-            run.argtypes = [ctypes.c_uint32] * 4
-            run.restype = ctypes.c_uint32
-            pitch_storage = cdll.pitch_storage
-            pitch_storage.argtypes = [ctypes.c_uint32]
-            pitch_storage.restype = ctypes.c_uint32
+            run_cursor = cdll.run_cursor
+            run_cursor.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+            run_cursor.restype = ctypes.c_uint32
+            for core, expected_disabled in [(0xc37d, 0), (0xc57d, 0xcf), (0xc67d, 0xcf), (0xc77d, 0xcf)]:
+                was_written = ctypes.c_uint32(0)
+                val = run_cursor(core, 0, ctypes.byref(was_written))
+                with self.subTest(core=hex(core), cursor="disabled"):
+                    self.assertEqual(was_written.value, 1, "NVDISP_HEAD_SET_CTRL_CURSOR must be written")
+                    self.assertEqual(val, expected_disabled)
             for core in (0xc57d, 0xc67d, 0xc77d):
-                for width in (640, 1920, 3840, 16384):
-                    for method, expected in [(0x1004, 0x0e), (0x1010, 0x10110000 | (width + 22)),
-                                             (0x2030, 0x1014), (0x209c, 0xcf), (0, 0xcf)]:
-                        with self.subTest(core=hex(core), width=width, method=method):
-                            self.assertEqual(run(core, width, 0, method), expected)
                 for size, index in [(32, 0), (64, 1), (128, 2), (256, 3)]:
+                    was_written = ctypes.c_uint32(0)
+                    val = run_cursor(core, size, ctypes.byref(was_written))
                     with self.subTest(core=hex(core), size=size):
-                        self.assertEqual(run(core, 1920, size, 0), 0x800000cf | (index << 8))
-            for method, expected in [(0x1004, 0x3ffff), (0x1010, 0x120000),
-                                     (0x2030, 4), (0x209c, 0), (0, 0)]:
-                self.assertEqual(run(0xc37d, 1920, 0, method), expected)
-
-            # Runtime verification: C57E uses pitch storage 0x10 while C67E+ uses 0x00.
-            self.assertEqual(pitch_storage(0xc37e), 0x10)
-            self.assertEqual(pitch_storage(0xc57e), 0x10)
-            self.assertEqual(pitch_storage(0xc67e), 0x00)
-            self.assertEqual(pitch_storage(0xc77e), 0x00)
+                        self.assertEqual(was_written.value, 1, "NVDISP_HEAD_SET_CTRL_CURSOR must be written")
+                        self.assertEqual(val, 0x800000cf | (index << 8))
 
     def test_full_commit_hblank_delay_writes(self):
-        """Compile the full kms_hw_commit_head() and count NVDISP_HEAD_SET_HBLANK_DELAY writes."""
+        """Compile the full kms_hw_commit_head() and verify bounds, storage, and per-head HBLANK_DELAY writes."""
         source = SOURCE.read_text()
         defines = "\n".join(
             line for line in source.splitlines()
@@ -191,8 +164,14 @@ struct nv_rs_kms_head_commit {{
     u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
 }};
 
-static u32 hblank_delay_writes = 0U;
+static u32 hblank_delay_writes[NV_RS_KMS_MAX_HEADS];
+static u32 hblank_delay_other_writes = 0U;
 static u32 core_update_writes = 0U;
+static u32 core_payload[0x5000 / 4];
+static bool core_written[0x5000 / 4];
+static u32 win_storage_writes = 0U;
+static u32 win_storage_payload = 0xffffffffU;
+static u32 active_head_stride = 0x400U;
 static u32 core_pb_tag = 0U;
 static u32 win_pb_tag = 1U;
 static u8 mock_bar0[0x70000];
@@ -201,13 +180,31 @@ static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *
     (void)c; (void)pb; (void)put; (void)n; return true;
 }}
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{
-    (void)d;
+    assert((m & 3U) == 0U);
     *put += 8U;
     if (pb->cpu_va == &core_pb_tag) {{
-        if (m == (NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_HBLANK_DELAY))
-            hblank_delay_writes++;
+        if ((m / 4U) < (sizeof(core_payload) / sizeof(core_payload[0]))) {{
+            core_payload[m / 4U] = d;
+            core_written[m / 4U] = true;
+        }}
+        if (m >= NVDISP_CORE_HEAD_BASE) {{
+            u32 rel = m - NVDISP_CORE_HEAD_BASE;
+            u32 h = rel / active_head_stride;
+            u32 off = rel % active_head_stride;
+            if (off == NVDISP_HEAD_SET_HBLANK_DELAY) {{
+                if (h < NV_RS_KMS_MAX_HEADS)
+                    hblank_delay_writes[h]++;
+                else
+                    hblank_delay_other_writes++;
+            }}
+        }}
         if (m == NVDISP_CORE_UPDATE)
             core_update_writes++;
+    }} else if (pb->cpu_va == &win_pb_tag) {{
+        if (m == NVDISP_WIN_SET_STORAGE) {{
+            win_storage_writes++;
+            win_storage_payload = d;
+        }}
     }}
 }}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{ (void)c; (void)put; }}
@@ -264,10 +261,14 @@ static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv
 {hw_vblank_fn}
 {commit_fn}
 
-static u32 run_full_commit_hblank_count(u32 core_class, u32 win_class) {{
+static void run_full_commit_check(u32 core_class, u32 win_class, u32 head, u32 width,
+                                  bool expect_hblank, u32 expect_storage) {{
     struct nv_rs_kms_device dev;
     struct nv_rs_kms_head_commit c;
     struct nv_rs_kms_memory fb = {{ .handle_id = 1ULL, .is_vidmem = 1U, .vram_offset = 0x10000ULL, .rm_ctxdma_handle = 0xfeed0001U }};
+    u32 hbase;
+    u32 fmt_m, usage_m, head_usage_m;
+    bool is_c57d_plus = (core_class >= 0xc57dU);
 
     memset(&dev, 0, sizeof(dev));
     memset(&c, 0, sizeof(c));
@@ -278,28 +279,67 @@ static u32 run_full_commit_hblank_count(u32 core_class, u32 win_class) {{
     dev.caps.max_sors = 4U;
     dev.disp_bar0 = (void __iomem *)mock_bar0;
     dev.core_pb.cpu_va = &core_pb_tag;
-    dev.win_pb[0].cpu_va = &win_pb_tag;
-    dev.win_ready[0] = true;
+    dev.win_pb[head].cpu_va = &win_pb_tag;
+    dev.win_ready[head] = true;
 
-    c.head = 0U; c.enable = 1U; c.dpy_id = 0x1000U; c.connector_type = NV_RS_KMS_CONN_HDMI;
-    c.sor_index = 0U; c.fb_format = 8U;
+    c.head = head; c.enable = 1U; c.dpy_id = 0x1000U << head; c.connector_type = NV_RS_KMS_CONN_HDMI;
+    c.sor_index = head; c.fb_format = 8U;
     c.mode.pixel_clock_khz = 148500U;
-    c.mode.hdisplay = 1920U; c.mode.hsync_start = 2008U; c.mode.hsync_end = 2052U; c.mode.htotal = 2200U;
+    c.mode.hdisplay = width; c.mode.hsync_start = width + 88U; c.mode.hsync_end = width + 132U; c.mode.htotal = width + 280U;
     c.mode.vdisplay = 1080U; c.mode.vsync_start = 1084U; c.mode.vsync_end = 1089U; c.mode.vtotal = 1125U;
-    c.primary_mem = &fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 7680U;
+    c.primary_mem = &fb; c.fb_width = width; c.fb_height = 1080U; c.fb_pitch = width * 4U;
 
-    hblank_delay_writes = 0U;
+    active_head_stride = nvdisp_core_is_c9_plus(&dev) ? 0x800U : 0x400U;
+    hbase = NVDISP_CORE_HEAD_BASE + head * active_head_stride;
+    memset(hblank_delay_writes, 0, sizeof(hblank_delay_writes));
+    hblank_delay_other_writes = 0U;
     core_update_writes = 0U;
+    memset(core_payload, 0, sizeof(core_payload));
+    memset(core_written, 0, sizeof(core_written));
+    win_storage_writes = 0U;
+    win_storage_payload = 0xffffffffU;
+
     assert(kms_hw_commit_head(&dev, &c) == 0);
     assert(core_update_writes == 1U);
-    return hblank_delay_writes;
+
+    /* Verify all three bounds methods actually emitted by kms_hw_commit_head(). */
+    fmt_m = NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF + head * 0x80U;
+    usage_m = NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF + head * 0x80U;
+    head_usage_m = hbase + NVDISP_HEAD_SET_USAGE_BOUNDS;
+    assert(core_written[fmt_m / 4U]);
+    assert(core_written[usage_m / 4U]);
+    assert(core_written[head_usage_m / 4U]);
+    assert(core_payload[fmt_m / 4U] == (is_c57d_plus ? 0x0eU : 0x3ffffU));
+    assert(core_payload[usage_m / 4U] == (is_c57d_plus ? (0x10110000U | (width + 22U)) : 0x120000U));
+    assert(core_payload[head_usage_m / 4U] == (is_c57d_plus ? 0x1014U : 0x4U));
+
+    /* Verify NVDISP_WIN_SET_STORAGE actually emitted by kms_hw_commit_head(). */
+    assert(win_storage_writes == 1U && win_storage_payload == expect_storage);
+
+    /* Verify HBLANK_DELAY across every head address. */
+    assert(hblank_delay_other_writes == 0U);
+    for (u32 h = 0U; h < NV_RS_KMS_MAX_HEADS; h++) {{
+        if (expect_hblank && h == head)
+            assert(hblank_delay_writes[h] == 1U);
+        else
+            assert(hblank_delay_writes[h] == 0U);
+    }}
 }}
 
 int main(void) {{
-    assert(run_full_commit_hblank_count(0xc37dU, 0xc37eU) == 0U);
-    assert(run_full_commit_hblank_count(0xc57dU, 0xc57eU) == 0U);
-    assert(run_full_commit_hblank_count(0xc67dU, 0xc67eU) == 1U);
-    assert(run_full_commit_hblank_count(0xc77dU, 0xc77eU) == 1U);
+    const u32 widths[] = {{ 640U, 1920U, 3840U, 16384U }};
+    for (u32 wi = 0U; wi < 4U; wi++) {{
+        run_full_commit_check(0xc37dU, 0xc37eU, 0U, widths[wi], false, 0x10U);
+        run_full_commit_check(0xc57dU, 0xc57eU, 0U, widths[wi], false, 0x10U);
+        run_full_commit_check(0xc67dU, 0xc67eU, 0U, widths[wi], true,  0x00U);
+        run_full_commit_check(0xc77dU, 0xc77eU, 0U, widths[wi], true,  0x00U);
+    }}
+    /* Nonzero head fixtures (head 1): HBLANK_DELAY must target head 1 on C67D/C77D
+     * and must NOT be written to any head on C37D/C57D. */
+    run_full_commit_check(0xc37dU, 0xc37eU, 1U, 1920U, false, 0x10U);
+    run_full_commit_check(0xc57dU, 0xc57eU, 1U, 1920U, false, 0x10U);
+    run_full_commit_check(0xc67dU, 0xc67eU, 1U, 1920U, true,  0x00U);
+    run_full_commit_check(0xc77dU, 0xc77eU, 1U, 1920U, true,  0x00U);
     return 0;
 }}
 """
@@ -363,6 +403,10 @@ static u32 mock_bar0_dummy[0x20000 / 4];
 static u32 mock_armed_reads_before_zero = 0U;
 static u32 mock_armed_read_count = 0U;
 static bool mock_armed_stuck = false;
+static u32 mock_armed_stuck_value = 0x12345678U;
+static u32 mock_sleep_calls = 0U;
+static unsigned int mock_sleep_min_seen = 0xffffffffU;
+static unsigned int mock_sleep_max_seen = 0U;
 static u32 core_push_count = 0U;
 static bool saw_win_kick = false;
 static u32 win_kicked_put = 0U;
@@ -387,14 +431,21 @@ static u32 readl(const void *p) {{
             return 0xc0ffee01U;
         mock_armed_read_count++;
         if (mock_armed_stuck)
-            return 0x12345678U;
+            return mock_armed_stuck_value;
         if (mock_armed_read_count <= mock_armed_reads_before_zero)
             return 0xc0ffee01U;
         return 0U;
     }}
     return 0U;
 }}
-static void usleep_range(unsigned int a, unsigned int b) {{ (void)a; (void)b; }}
+static void usleep_range(unsigned int a, unsigned int b) {{
+    mock_sleep_calls++;
+    assert(a <= b);
+    if (a < mock_sleep_min_seen)
+        mock_sleep_min_seen = a;
+    if (b > mock_sleep_max_seen)
+        mock_sleep_max_seen = b;
+}}
 static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 n) {{
     (void)c; (void)pb; (void)put; (void)n; return true;
 }}
@@ -539,13 +590,50 @@ int main(void) {{
     core_kicked_put = 0U;
     mock_armed_read_count = 0U;
     mock_armed_stuck = true;
+    mock_armed_stuck_value = 0x12345678U;
+    mock_sleep_calls = 0U;
+    mock_sleep_min_seen = 0xffffffffU;
+    mock_sleep_max_seen = 0U;
     assert(!kms_hw_detach_head_core(&dev, 0U));
     assert(saw_win_kick && saw_valid_win_blank_packet && saw_win_idle_ok &&
            win_kicked_put == dev.win_put[0]);
     assert(!dev.heads[0].hw_active && !dev.heads[0].hw_win_blanked);
     assert(dev.heads[0].hw_scanout_armed && dev.heads[0].hw_sor_claimed);
     assert(core_push_count == 0U && !saw_core_kick);
-    assert(mock_armed_read_count >= 200U);
+    assert(mock_armed_read_count == 201U);
+    assert(mock_sleep_calls == 200U && mock_sleep_min_seen == 500U && mock_sleep_max_seen == 1000U);
+
+    /* 3. Stuck ISO0 value 0x00000100 (zero low byte) must fail detach with zero Core pushes
+     * and obey the exact 200-request / 500-1000 us sleep budget. */
+    dev.win_put[0] = 0U;
+    dev.core_put = 0U;
+    dev.heads[0].hw_active = false;
+    dev.heads[0].hw_scanout_armed = true;
+    dev.heads[0].hw_win_blanked = false;
+    dev.heads[0].hw_sor = 1U;
+    dev.heads[0].hw_sor_claimed = true;
+    core_push_count = 0U;
+    saw_win_kick = false;
+    win_kicked_put = 0U;
+    win_packet_start_put = 0U;
+    win_ctx_zero_put = 0U;
+    win_off_zero_put = 0U;
+    win_update_put = 0U;
+    win_iso0_nonzero = false;
+    saw_valid_win_blank_packet = false;
+    saw_win_idle_ok = false;
+    saw_core_kick = false;
+    core_kicked_put = 0U;
+    mock_armed_read_count = 0U;
+    mock_armed_stuck = true;
+    mock_armed_stuck_value = 0x00000100U;
+    mock_sleep_calls = 0U;
+    mock_sleep_min_seen = 0xffffffffU;
+    mock_sleep_max_seen = 0U;
+    assert(!kms_hw_detach_head_core(&dev, 0U));
+    assert(core_push_count == 0U && !saw_core_kick);
+    assert(mock_armed_read_count == 201U);
+    assert(mock_sleep_calls == 200U && mock_sleep_min_seen == 500U && mock_sleep_max_seen == 1000U);
     return 0;
 }}
 """

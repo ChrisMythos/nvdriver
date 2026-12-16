@@ -223,6 +223,8 @@ struct nv_rs_modeset_parked_scanout_mem {
 	u64 sysmem_pin_token;
 	struct page **pages;
 	void *kmap_addr;
+	struct sg_table *sysmem_dma_sgt;
+	struct device *sysmem_dma_dev;
 };
 
 struct nv_rs_kms_head_commit {
@@ -311,7 +313,9 @@ struct nv_rs_kms_ops {
 	void (*put_prime_pin)(struct nv_rs_kms_prime_pin *pin);
 	void (*retain_scanout_backing)(struct nv_rs_kms_device *dev,
 				       struct nv_rs_kms_memory *mem,
-				       struct nv_rs_kms_prime_pin *prime_pin);
+				       struct nv_rs_kms_prime_pin *prime_pin,
+				       struct sg_table **dma_sgt_io,
+				       struct device *dma_dev);
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   struct nv_rs_kms_head_commit *commit);
