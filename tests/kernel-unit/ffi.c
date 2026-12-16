@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -536,3 +537,236 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return false; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
+
+static pthread_rwlock_t test_uvm_managed_sem = PTHREAD_RWLOCK_INITIALIZER;
+static pthread_mutex_t test_uvm_block_mutex[64] = {
+    [0 ... 63] = PTHREAD_MUTEX_INITIALIZER
+};
+static pthread_mutex_t test_uvm_pt_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t test_uvm_kchan_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t test_uvm_r620_fault_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t test_uvm_r620_intr_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t test_uvm_vram_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void nv_rs_uvm_managed_down_read(void)
+{
+    if (pthread_rwlock_rdlock(&test_uvm_managed_sem))
+        abort();
+}
+void nv_rs_uvm_managed_up_read(void)
+{
+    if (pthread_rwlock_unlock(&test_uvm_managed_sem))
+        abort();
+}
+void nv_rs_uvm_managed_down_write(void)
+{
+    if (pthread_rwlock_wrlock(&test_uvm_managed_sem))
+        abort();
+}
+void nv_rs_uvm_managed_up_write(void)
+{
+    if (pthread_rwlock_unlock(&test_uvm_managed_sem))
+        abort();
+}
+void nv_rs_uvm_block_lock(u32 index)
+{
+    if (pthread_mutex_lock(&test_uvm_block_mutex[index % 64u]))
+        abort();
+}
+int nv_rs_uvm_block_trylock(u32 index)
+{
+    int rc = pthread_mutex_trylock(&test_uvm_block_mutex[index % 64u]);
+    if (rc == 0)
+        return 1;
+    if (rc == EBUSY)
+        return 0;
+    abort();
+}
+void nv_rs_uvm_block_unlock(u32 index)
+{
+    if (pthread_mutex_unlock(&test_uvm_block_mutex[index % 64u]))
+        abort();
+}
+void nv_rs_uvm_pt_lock(void)
+{
+    if (pthread_mutex_lock(&test_uvm_pt_mutex))
+        abort();
+}
+void nv_rs_uvm_pt_unlock(void)
+{
+    if (pthread_mutex_unlock(&test_uvm_pt_mutex))
+        abort();
+}
+void nv_rs_uvm_kchan_lock(void)
+{
+    if (pthread_mutex_lock(&test_uvm_kchan_mutex))
+        abort();
+}
+void nv_rs_uvm_kchan_unlock(void)
+{
+    if (pthread_mutex_unlock(&test_uvm_kchan_mutex))
+        abort();
+}
+void nv_rs_uvm_r620_fault_lock(void)
+{
+    if (pthread_mutex_lock(&test_uvm_r620_fault_mutex))
+        abort();
+}
+void nv_rs_uvm_r620_fault_unlock(void)
+{
+    if (pthread_mutex_unlock(&test_uvm_r620_fault_mutex))
+        abort();
+}
+unsigned long nv_rs_uvm_r620_intr_lock_irqsave(void)
+{
+    if (pthread_mutex_lock(&test_uvm_r620_intr_lock))
+        abort();
+    return 0;
+}
+void nv_rs_uvm_r620_intr_unlock_irqrestore(unsigned long flags)
+{
+    (void)flags;
+    if (pthread_mutex_unlock(&test_uvm_r620_intr_lock))
+        abort();
+}
+void nv_rs_uvm_vram_pool_lock_acquire(void)
+{
+    if (pthread_mutex_lock(&test_uvm_vram_pool_lock))
+        abort();
+}
+void nv_rs_uvm_vram_pool_lock_release(void)
+{
+    if (pthread_mutex_unlock(&test_uvm_vram_pool_lock))
+        abort();
+}
+
+void *nv_rs_uvm_dev_get(u32 gpu_id) { (void)gpu_id; return NULL; }
+u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
+{
+    (void)gpu_id;
+    return (u64)(uintptr_t)cpu_ptr;
+}
+int nv_rs_uvm_cached_dma_prefix(u32 gpu_id, void *const *cpu_pages, u64 first_dma, u32 count)
+{
+    (void)gpu_id;
+    (void)cpu_pages;
+    (void)first_dma;
+    (void)count;
+    return -1;
+}
+void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val)
+{
+    if (cpu_ptr && offset <= 4096u - sizeof(u32))
+        *(u32 *)((unsigned char *)cpu_ptr + offset) = val;
+}
+u64 nv_rs_uvm_read64(const void *cpu_ptr, u32 offset)
+{
+    if (cpu_ptr && offset <= 4096u - sizeof(u64))
+        return *(const u64 *)((const unsigned char *)cpu_ptr + offset);
+    return 0;
+}
+int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
+{
+    (void)vma_ptr;
+    (void)addr;
+    (void)cpu_ptr;
+    return 0;
+}
+int nv_rs_uvm_insert_pages(void *vma_ptr, u64 window_va, void *chunk, bool array, u32 first, u32 count,
+                           u64 upgrade_va)
+{
+    (void)vma_ptr;
+    (void)window_va;
+    (void)chunk;
+    (void)array;
+    (void)first;
+    (void)count;
+    (void)upgrade_va;
+    return 0;
+}
+int nv_rs_uvm_insert_pages_mm(void *mapping_ptr, u64 window_va, void *chunk, bool array, u32 first, u32 count)
+{
+    (void)mapping_ptr;
+    (void)window_va;
+    (void)chunk;
+    (void)array;
+    (void)first;
+    (void)count;
+    return 0;
+}
+void *nv_rs_uvm_vma_mapping(void *vma_ptr) { return vma_ptr; }
+void nv_rs_uvm_unmap_cpu_range(void *mapping_ptr, u64 offset, u64 len)
+{
+    (void)mapping_ptr;
+    (void)offset;
+    (void)len;
+}
+void *nv_rs_uvm_chunk_alloc_ex(u32 order, bool account, bool zero)
+{
+    size_t sz;
+    (void)account;
+    if (order > 9u)
+        return NULL;
+    sz = (size_t)4096u << order;
+    return zero ? calloc(1, sz) : malloc(sz);
+}
+void *nv_rs_uvm_chunk_alloc_flags(u32 order, bool account)
+{
+    return nv_rs_uvm_chunk_alloc_ex(order, account, true);
+}
+void *nv_rs_uvm_chunk_alloc(u32 order)
+{
+    return nv_rs_uvm_chunk_alloc_ex(order, true, true);
+}
+void nv_rs_uvm_chunk_zero_pages(void *chunk, bool array, u32 first, u32 count)
+{
+    if (!chunk || first > 512u || count > 512u - first)
+        return;
+    if (!array) {
+        memset((unsigned char *)chunk + (size_t)first * 4096u, 0, (size_t)count * 4096u);
+        return;
+    }
+    for (u32 i = first; i < first + count; i++) {
+        void *kva = ((void **)chunk)[i];
+        if (kva)
+            memset(kva, 0, 4096u);
+    }
+}
+void nv_rs_uvm_chunk_free(void *kva) { free(kva); }
+int nv_rs_uvm_chunk_dma_map(void *dev_ptr, u32 gpu_id, void *kva, u64 size, u64 *dma_out)
+{
+    (void)dev_ptr;
+    (void)gpu_id;
+    (void)size;
+    if (!kva || !dma_out)
+        return -EINVAL;
+    *dma_out = (u64)(uintptr_t)kva;
+    return 0;
+}
+void nv_rs_uvm_cond_resched(void) {}
+u64 nv_rs_uvm_eager_budget_bytes(void) { return 4ull * 1024ull * 1024ull * 1024ull; }
+int nv_rs_uvm_page_nid(void *cpu_ptr) { (void)cpu_ptr; return 0; }
+unsigned int nv_rs_uvm_nr_node_ids(void) { return 1; }
+u32 nv_rs_uvm_cpu_va_bits(void) { return 48; }
+u32 nv_rs_uvm_r620_vram_cap_mb(void) { return 4096; }
+u32 nv_rs_uvm_r620_kchan(void) { return 2; }
+u32 nv_rs_uvm_r620_kchan_hang(void) { return 0; }
+u32 nv_rs_uvm_r620_faults(void) { return 3; }
+u32 nv_rs_uvm_r620_fault_irq(void) { return 1; }
+u32 nv_rs_uvm_managed_param(void) { return 2; }
+u32 nv_rs_uvm_r620_test_revoke(void) { return 0; }
+void nv_rs_uvm_r620_vram_refill_arm_locked(void) {}
+void nv_rs_uvm_r620_vram_refill_kick_locked(void) {}
+void nv_rs_uvm_r620_vram_refill_disarm_locked(void) {}
+void nv_rs_uvm_r620_vram_refill_stop(void) {}
+void nv_rs_uvm_r620_kill_schedule(void) {}
+void nv_rs_uvm_r620_fault_poll_start(void) {}
+void nv_rs_uvm_r620_fault_poll_stop(void) {}
+void nv_rs_uvm_r620_nr_work_start(void) {}
+void nv_rs_uvm_r620_nr_kick(void) {}
+void nv_rs_uvm_r620_nr_work_disarm(void) {}
+void nv_rs_uvm_r620_nr_work_stop(void) {}
+UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_cold_capabilities, void *, bool, u32 *, bool *, bool *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_int_read32_irq, void *, u64, u32 *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_int_write32_irq, void *, u64, u32)
+void nv_rs_pci_context_wc_flush(void) {}

@@ -59,6 +59,8 @@ mod ga10x_mem;
 mod ga10x_objects;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_scrub;
+#[cfg(not(nv_rs_edu_guest))]
+mod ga10x_uvmch;
 #[allow(dead_code)]
 mod gpu;
 #[allow(dead_code)]
@@ -145,6 +147,8 @@ mod timer_event;
 #[allow(dead_code)]
 mod uvm_interface_ffi;
 mod uvm_node;
+#[cfg(not(nv_rs_edu_guest))]
+mod uvm_r620;
 #[allow(dead_code)]
 mod vram;
 #[allow(dead_code)]

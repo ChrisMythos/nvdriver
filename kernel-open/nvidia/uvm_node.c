@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 /* Character-device adapter for /dev/nvidia-rs-uvm. User memory is copied here;
  * all UVM ioctl and VA-space rules live in Rust (src/nvidia/src/uvm). */
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/file.h>
@@ -10,7 +11,9 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/swiotlb.h>
 #include <linux/sysfs.h>
 #include <linux/uaccess.h>
@@ -33,21 +36,51 @@ struct nv_rs_external_map_diagnostic {
     u64 mapped_bytes;
 };
 
+#define NV_RS_UVM_MIGRATE 0x33
+#define NV_RS_UVM_MIGRATE_RANGE_GROUP 0x35
 #define NV_RS_UVM_MM_INITIALIZE 0x4b
+/* 620.73.04 only (uvm_ioctl.h:939-956): sizeof(UVM_QUERY_RESIDENCY_PARAMS) 0x50, numSamples at 0x20,
+ * pageAddresses at 0x28, pageStatus at 0x30. */
+#define NV_RS_UVM_QUERY_RESIDENCY 0x51
+#define NV_RS_UVM_QUERY_RESIDENCY_SIZE 0x50
+
+/* NV_PROCESSOR_UUID_CPU_DEFAULT (nvidia-uvm/nvCpuUuid.c:26-33). */
+static const u8 nv_rs_uvm_cpu_uuid[16] = {
+    0xa6, 0x5e, 0x0f, 0x4e, 0xd7, 0xd4, 0x7b, 0xa2,
+    0x50, 0x47, 0x41, 0x2c, 0x14, 0x2a, 0x77, 0x73,
+};
+
+/* UVM_QUERY_RESIDENCY's sample arrays (ResidencySamples in src/nvidia/kernel/uvm_node.rs). */
+struct nv_rs_uvm_residency_samples {
+    u64 *addresses;
+    s32 *status;
+    u64 count;
+    u32 result; /* 0 copied, 1 an allocation failed, 2 a copy faulted */
+};
 
 extern size_t nv_rs_uvm_file_size(void);
 extern size_t nv_rs_uvm_file_align(void);
 extern int nv_rs_uvm_file_init(void *file);
+extern int nv_rs_uvm_set_client_abi(u32 rm_api);
 extern int nv_rs_uvm_route_size(u32 command, size_t *size);
 extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
 extern int nv_rs_uvm_file_route_size(const void *file, u32 command, size_t *size);
 extern int nv_rs_uvm_file_route_status_offset(const void *file, u32 command, size_t *offset);
 extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length,
-                                bool mm_same, void *mm_other, struct nv_rs_external_map_diagnostic *diagnostic,
-                                bool rm_lock_held);
+                                bool mm_same, void *mm_other,
+                                struct nv_rs_external_map_diagnostic *diagnostic,
+                                const struct nv_rs_uvm_residency_samples *residency,
+                                bool mmap_locked, bool rm_lock_held);
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
-                               u64 offset, bool shared_rw, bool same_mm);
-extern void nv_rs_uvm_file_vma_closed(void *file, u64 start);
+                               u64 offset, bool shared_rw, bool same_mm, u32 *tracked_out);
+extern void nv_rs_uvm_file_vma_closed(void *file, u64 start, u64 end, bool tracked);
+extern int nv_rs_uvm_file_teardown_stop(void *file, u64 start, bool rm_held);
+extern int nv_rs_uvm_file_vma_split(void *file, u64 boundary);
+extern int nv_rs_uvm_file_cpu_fault(void *file, void *vma, u64 addr, bool write, bool mkwrite);
+extern bool nv_rs_uvm_cpu_fault_lock_free(void);
+extern void nv_rs_uvm_r620_resolve_mode(void);
+extern int nv_rs_uvm_set_managed_mode(u32 mode, u32 sys2m);
+extern void nv_rs_uvm_managed_counters(u64 *out, u32 n);
 extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
@@ -96,6 +129,158 @@ void nv_rs_uvm_schedule_deferred_drain(void)
 {
     schedule_work(&nv_rs_uvm_drain_work);
 }
+
+/* Demand-paged UVM managed memory (managed plan S1-S7):
+ * 0 = eager (4 KiB pages populated & pinned up front),
+ * 1 = managed CPU faults / lazy demand-paged,
+ * 2 = GPU demand-paged managed VRAM on fault (with CPU migration),
+ * 3 = eviction + thrashing control (requires uvm_r620_faults=3). */
+static unsigned int uvm_managed = 2;
+module_param(uvm_managed, uint, 0444);
+MODULE_PARM_DESC(uvm_managed, "UVM managed memory mode (0 eager, 1 managed, 2 VRAM fault demand, 3+ eviction; default 2)");
+
+static unsigned int uvm_r620_vram_cap_mb = 4096;
+module_param(uvm_r620_vram_cap_mb, uint, 0444);
+MODULE_PARM_DESC(uvm_r620_vram_cap_mb, "R620 UVM managed VRAM pool cap in MiB (0 = uncapped, default 4096)");
+
+u32 nv_rs_uvm_r620_vram_cap_mb(void);
+u32 nv_rs_uvm_r620_vram_cap_mb(void)
+{
+    return uvm_r620_vram_cap_mb;
+}
+
+static unsigned int uvm_managed_sys2m = 1;
+module_param(uvm_managed_sys2m, uint, 0444);
+MODULE_PARM_DESC(uvm_managed_sys2m, "Allow 2 MiB order-9 sysmem pages in managed blocks (default 1)");
+
+static unsigned int uvm_r620_kchan = 2;
+module_param(uvm_r620_kchan, uint, 0444);
+MODULE_PARM_DESC(uvm_r620_kchan, "R620 UVM kernel copy channel (0 off, 1 probe/self-test, 2 managed pushes; default 2)");
+
+u32 nv_rs_uvm_r620_kchan(void);
+u32 nv_rs_uvm_r620_kchan(void)
+{
+    return uvm_r620_kchan;
+}
+
+static unsigned int uvm_r620_kchan_hang;
+module_param(uvm_r620_kchan_hang, uint, 0444);
+MODULE_PARM_DESC(uvm_r620_kchan_hang, "Debug: inject R620 UVM channel timeout on self-test/push");
+
+u32 nv_rs_uvm_r620_kchan_hang(void);
+u32 nv_rs_uvm_r620_kchan_hang(void)
+{
+    return uvm_r620_kchan_hang;
+}
+
+static unsigned int uvm_r620_faults = 3;
+module_param(uvm_r620_faults, uint, 0444);
+MODULE_PARM_DESC(uvm_r620_faults, "R620 replayable/non-replayable fault servicing (0 off, 1 probe, 2 service, 3 managed; default 3)");
+
+u32 nv_rs_uvm_r620_faults(void);
+u32 nv_rs_uvm_r620_faults(void)
+{
+    return uvm_r620_faults;
+}
+
+u32 nv_rs_uvm_managed_param(void);
+u32 nv_rs_uvm_managed_param(void)
+{
+    return uvm_managed;
+}
+
+static unsigned int uvm_r620_test_revoke;
+module_param(uvm_r620_test_revoke, uint, 0444);
+MODULE_PARM_DESC(uvm_r620_test_revoke, "Debug: revoke GPU PTEs on CPU migrate in mode 3");
+
+u32 nv_rs_uvm_r620_test_revoke(void);
+u32 nv_rs_uvm_r620_test_revoke(void)
+{
+    return uvm_r620_test_revoke;
+}
+
+static unsigned int uvm_r620_fault_irq = 1;
+module_param(uvm_r620_fault_irq, uint, 0444);
+MODULE_PARM_DESC(uvm_r620_fault_irq, "R620 fault IRQ delivery (0 poll, 1 HW IRQ + fallback, 2 probe only; default 1)");
+
+u32 nv_rs_uvm_r620_fault_irq(void);
+u32 nv_rs_uvm_r620_fault_irq(void)
+{
+    return uvm_r620_fault_irq;
+}
+
+static DECLARE_RWSEM(nv_rs_uvm_managed_sem);
+#define NV_RS_UVM_BLOCK_LOCKS 64
+static struct mutex nv_rs_uvm_block_mutex[NV_RS_UVM_BLOCK_LOCKS];
+static DEFINE_MUTEX(nv_rs_uvm_pt_mutex);
+
+void nv_rs_uvm_managed_down_read(void);
+void nv_rs_uvm_managed_down_read(void)
+{
+    down_read(&nv_rs_uvm_managed_sem);
+}
+
+void nv_rs_uvm_managed_up_read(void);
+void nv_rs_uvm_managed_up_read(void)
+{
+    up_read(&nv_rs_uvm_managed_sem);
+}
+
+void nv_rs_uvm_managed_down_write(void);
+void nv_rs_uvm_managed_down_write(void)
+{
+    down_write(&nv_rs_uvm_managed_sem);
+}
+
+void nv_rs_uvm_managed_up_write(void);
+void nv_rs_uvm_managed_up_write(void)
+{
+    up_write(&nv_rs_uvm_managed_sem);
+}
+
+void nv_rs_uvm_block_lock(u32 index);
+void nv_rs_uvm_block_lock(u32 index)
+{
+    mutex_lock(&nv_rs_uvm_block_mutex[index % NV_RS_UVM_BLOCK_LOCKS]);
+}
+
+int nv_rs_uvm_block_trylock(u32 index);
+int nv_rs_uvm_block_trylock(u32 index)
+{
+    return mutex_trylock(&nv_rs_uvm_block_mutex[index % NV_RS_UVM_BLOCK_LOCKS]);
+}
+
+void nv_rs_uvm_block_unlock(u32 index);
+void nv_rs_uvm_block_unlock(u32 index)
+{
+    mutex_unlock(&nv_rs_uvm_block_mutex[index % NV_RS_UVM_BLOCK_LOCKS]);
+}
+
+void nv_rs_uvm_pt_lock(void);
+void nv_rs_uvm_pt_lock(void)
+{
+    mutex_lock(&nv_rs_uvm_pt_mutex);
+}
+
+void nv_rs_uvm_pt_unlock(void);
+void nv_rs_uvm_pt_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_pt_mutex);
+}
+
+static DEFINE_MUTEX(nv_rs_uvm_kchan_mutex);
+
+void nv_rs_uvm_kchan_lock(void);
+void nv_rs_uvm_kchan_lock(void)
+{
+    mutex_lock(&nv_rs_uvm_kchan_mutex);
+}
+
+void nv_rs_uvm_kchan_unlock(void);
+void nv_rs_uvm_kchan_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_kchan_mutex);
+}
 static atomic_t nv_rs_uvm_fault_poll_active = ATOMIC_INIT(0);
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_uvm_fault_work, nv_rs_uvm_fault_work_fn);
@@ -127,10 +312,24 @@ void nv_rs_uvm_write64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
 void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     bool coherent, u32 first_offset, u32 count);
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
+u64 nv_rs_uvm_read64(const void *cpu_ptr, u32 offset);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
+void *nv_rs_uvm_chunk_alloc(u32 order);
+void *nv_rs_uvm_chunk_alloc_flags(u32 order, bool account);
+void *nv_rs_uvm_chunk_alloc_ex(u32 order, bool account, bool zero);
+void nv_rs_uvm_chunk_zero_pages(void *chunk, bool array, u32 first, u32 count);
+void nv_rs_uvm_chunk_free(void *kva);
+int nv_rs_uvm_chunk_dma_map(void *dev_ptr, u32 gpu_id, void *kva, u64 size, u64 *dma_out);
+int nv_rs_uvm_insert_pages(void *vma_ptr, u64 window_va, void *chunk, bool array, u32 first, u32 count,
+                           u64 upgrade_va);
+int nv_rs_uvm_insert_pages_mm(void *mapping_ptr, u64 window_va, void *chunk, bool array, u32 first, u32 count);
+void *nv_rs_uvm_vma_mapping(void *vma_ptr);
+void nv_rs_uvm_unmap_cpu_range(void *mapping_ptr, u64 offset, u64 len);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void nv_rs_uvm_cond_resched(void);
+int nv_rs_uvm_page_nid(void *cpu_ptr);
+unsigned int nv_rs_uvm_nr_node_ids(void);
 
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 {
@@ -187,6 +386,235 @@ void nv_rs_uvm_fault_poll_stop(void)
 {
     atomic_set(&nv_rs_uvm_fault_poll_active, 0);
     cancel_delayed_work_sync(&nv_rs_uvm_fault_work);
+}
+
+static DEFINE_MUTEX(nv_rs_uvm_r620_fault_mutex);
+static atomic_t nv_rs_uvm_r620_fault_active = ATOMIC_INIT(0);
+static void nv_rs_uvm_r620_fault_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_uvm_r620_fault_work, nv_rs_uvm_r620_fault_work_fn);
+extern u32 nv_rs_uvm_r620_fault_service(void);
+
+#define NV_RS_R620_POLL_SHORT 0x80000000u
+#define NV_RS_R620_POLL_SLACK_US 10u
+
+static void nv_rs_uvm_r620_fault_work_fn(struct work_struct *work)
+{
+    u32 next;
+    u32 us;
+
+    (void)work;
+    if (!atomic_read(&nv_rs_uvm_r620_fault_active))
+        return;
+    mutex_lock(&nv_rs_uvm_r620_fault_mutex);
+    next = nv_rs_uvm_r620_fault_service();
+    mutex_unlock(&nv_rs_uvm_r620_fault_mutex);
+    if (next & NV_RS_R620_POLL_SHORT) {
+        us = next & ~NV_RS_R620_POLL_SHORT;
+        if (us != 0 && atomic_read(&nv_rs_uvm_r620_fault_active))
+            usleep_range(us, us + NV_RS_R620_POLL_SLACK_US);
+    }
+    if (atomic_read(&nv_rs_uvm_r620_fault_active))
+        queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_r620_fault_work, next != 0 ? 0 : 1);
+}
+
+void nv_rs_uvm_r620_fault_lock(void);
+void nv_rs_uvm_r620_fault_lock(void)
+{
+    mutex_lock(&nv_rs_uvm_r620_fault_mutex);
+}
+
+void nv_rs_uvm_r620_fault_unlock(void);
+void nv_rs_uvm_r620_fault_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_r620_fault_mutex);
+}
+
+void nv_rs_uvm_r620_fault_poll_start(void);
+void nv_rs_uvm_r620_fault_poll_start(void)
+{
+    atomic_set(&nv_rs_uvm_r620_fault_active, 1);
+    queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_r620_fault_work, 1);
+}
+
+void nv_rs_uvm_r620_fault_poll_stop(void);
+void nv_rs_uvm_r620_fault_poll_stop(void)
+{
+    atomic_set(&nv_rs_uvm_r620_fault_active, 0);
+    cancel_delayed_work_sync(&nv_rs_uvm_r620_fault_work);
+}
+
+static DEFINE_RAW_SPINLOCK(nv_rs_uvm_r620_intr_lock);
+
+unsigned long nv_rs_uvm_r620_intr_lock_irqsave(void);
+unsigned long nv_rs_uvm_r620_intr_lock_irqsave(void)
+{
+    unsigned long flags;
+
+    raw_spin_lock_irqsave(&nv_rs_uvm_r620_intr_lock, flags);
+    return flags;
+}
+
+void nv_rs_uvm_r620_intr_unlock_irqrestore(unsigned long flags);
+void nv_rs_uvm_r620_intr_unlock_irqrestore(unsigned long flags)
+{
+    raw_spin_unlock_irqrestore(&nv_rs_uvm_r620_intr_lock, flags);
+}
+
+static DEFINE_SPINLOCK(nv_rs_uvm_r620_nr_lock);
+static bool nv_rs_uvm_r620_nr_armed;
+static void nv_rs_uvm_r620_nr_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_uvm_r620_nr_work, nv_rs_uvm_r620_nr_work_fn);
+extern u32 nv_rs_uvm_r620_nr_peek_pending(void);
+extern u32 nv_rs_uvm_r620_nr_service(void);
+
+static void nv_rs_uvm_r620_nr_work_fn(struct work_struct *work)
+{
+    u32 popped = 0;
+
+    (void)work;
+    spin_lock(&nv_rs_uvm_r620_nr_lock);
+    if (!nv_rs_uvm_r620_nr_armed) {
+        spin_unlock(&nv_rs_uvm_r620_nr_lock);
+        return;
+    }
+    spin_unlock(&nv_rs_uvm_r620_nr_lock);
+
+    if (nv_rs_uvm_r620_nr_peek_pending() != 0) {
+        mutex_lock(&nv_rs_uvm_r620_fault_mutex);
+        popped = nv_rs_uvm_r620_nr_service();
+        mutex_unlock(&nv_rs_uvm_r620_fault_mutex);
+    }
+
+    spin_lock(&nv_rs_uvm_r620_nr_lock);
+    if (nv_rs_uvm_r620_nr_armed)
+        queue_delayed_work(
+            NV_RS_SYSTEM_PERCPU_WQ,
+            &nv_rs_uvm_r620_nr_work,
+            popped ? 0 : msecs_to_jiffies(250));
+    spin_unlock(&nv_rs_uvm_r620_nr_lock);
+}
+
+void nv_rs_uvm_r620_nr_work_start(void);
+void nv_rs_uvm_r620_nr_work_start(void)
+{
+    spin_lock(&nv_rs_uvm_r620_nr_lock);
+    nv_rs_uvm_r620_nr_armed = true;
+    queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_uvm_r620_nr_work, msecs_to_jiffies(250));
+    spin_unlock(&nv_rs_uvm_r620_nr_lock);
+}
+
+void nv_rs_uvm_r620_nr_kick(void);
+void nv_rs_uvm_r620_nr_kick(void)
+{
+    spin_lock(&nv_rs_uvm_r620_nr_lock);
+    if (nv_rs_uvm_r620_nr_armed)
+        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_uvm_r620_nr_work, 0);
+    spin_unlock(&nv_rs_uvm_r620_nr_lock);
+}
+
+void nv_rs_uvm_r620_nr_work_disarm(void);
+void nv_rs_uvm_r620_nr_work_disarm(void)
+{
+    spin_lock(&nv_rs_uvm_r620_nr_lock);
+    nv_rs_uvm_r620_nr_armed = false;
+    spin_unlock(&nv_rs_uvm_r620_nr_lock);
+}
+
+void nv_rs_uvm_r620_nr_work_stop(void);
+void nv_rs_uvm_r620_nr_work_stop(void)
+{
+    spin_lock(&nv_rs_uvm_r620_nr_lock);
+    nv_rs_uvm_r620_nr_armed = false;
+    spin_unlock(&nv_rs_uvm_r620_nr_lock);
+    cancel_delayed_work_sync(&nv_rs_uvm_r620_nr_work);
+}
+
+static DEFINE_SPINLOCK(nv_rs_uvm_vram_pool_lock);
+static bool nv_rs_uvm_r620_vram_refill_armed;
+static void nv_rs_uvm_r620_vram_refill_work_fn(struct work_struct *work);
+static DECLARE_WORK(nv_rs_uvm_r620_vram_refill_work, nv_rs_uvm_r620_vram_refill_work_fn);
+extern void nv_rs_uvm_r620_vram_refill_run(void);
+
+static void nv_rs_uvm_r620_vram_refill_work_fn(struct work_struct *work)
+{
+    bool armed;
+
+    (void)work;
+    spin_lock(&nv_rs_uvm_vram_pool_lock);
+    armed = nv_rs_uvm_r620_vram_refill_armed;
+    spin_unlock(&nv_rs_uvm_vram_pool_lock);
+    if (!armed)
+        return;
+    nv_rs_uvm_r620_vram_refill_run();
+}
+
+void nv_rs_uvm_vram_pool_lock_acquire(void);
+void nv_rs_uvm_vram_pool_lock_acquire(void)
+{
+    spin_lock(&nv_rs_uvm_vram_pool_lock);
+}
+
+void nv_rs_uvm_vram_pool_lock_release(void);
+void nv_rs_uvm_vram_pool_lock_release(void)
+{
+    spin_unlock(&nv_rs_uvm_vram_pool_lock);
+}
+
+void nv_rs_uvm_r620_vram_refill_arm_locked(void);
+void nv_rs_uvm_r620_vram_refill_arm_locked(void)
+{
+    nv_rs_uvm_r620_vram_refill_armed = true;
+}
+
+void nv_rs_uvm_r620_vram_refill_kick_locked(void);
+void nv_rs_uvm_r620_vram_refill_kick_locked(void)
+{
+    if (nv_rs_uvm_r620_vram_refill_armed)
+        queue_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_uvm_r620_vram_refill_work);
+}
+
+void nv_rs_uvm_r620_vram_refill_disarm_locked(void);
+void nv_rs_uvm_r620_vram_refill_disarm_locked(void)
+{
+    nv_rs_uvm_r620_vram_refill_armed = false;
+}
+
+void nv_rs_uvm_r620_vram_refill_stop(void);
+void nv_rs_uvm_r620_vram_refill_stop(void)
+{
+    spin_lock(&nv_rs_uvm_vram_pool_lock);
+    nv_rs_uvm_r620_vram_refill_armed = false;
+    spin_unlock(&nv_rs_uvm_vram_pool_lock);
+    cancel_work_sync(&nv_rs_uvm_r620_vram_refill_work);
+}
+
+static void nv_rs_uvm_r620_kill_work_fn(struct work_struct *work);
+static DECLARE_WORK(nv_rs_uvm_r620_kill_work, nv_rs_uvm_r620_kill_work_fn);
+extern void nv_rs_uvm_r620_kill_pending(void);
+
+static void nv_rs_uvm_r620_kill_work_fn(struct work_struct *work)
+{
+    (void)work;
+    nv_rs_rmapi_node_lock();
+    nv_rs_uvm_r620_kill_pending();
+    nv_rs_rmapi_node_unlock();
+}
+
+void nv_rs_uvm_r620_kill_schedule(void);
+void nv_rs_uvm_r620_kill_schedule(void)
+{
+    schedule_work(&nv_rs_uvm_r620_kill_work);
+}
+
+static void nv_rs_uvm_r620_kill_flush(void)
+{
+    flush_work(&nv_rs_uvm_r620_kill_work);
+}
+
+u32 nv_rs_uvm_cpu_va_bits(void);
+u32 nv_rs_uvm_cpu_va_bits(void)
+{
+    return fls64(TASK_SIZE - 1) + 1;
 }
 
 /* Mirrors `UvmCpuDmaRecord` in `src/nvidia/src/rmapi/alloc_registry.rs`. */
@@ -421,13 +849,15 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
         return;
     for (;;) {
         bool found;
+        size_t sz;
 
         mutex_lock(&nv_rs_uvm_cpu_dma_lock);
         found = nv_rs_uvm_dma_pop_cpu(cpu_ptr, &rec);
         mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
         if (!found)
             break;
-        dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+        sz = PAGE_SIZE << compound_order(rec.page);
+        dma_unmap_page(rec.dev, (dma_addr_t)rec.dma, sz, DMA_BIDIRECTIONAL);
         put_page(rec.page);
         put_device(rec.dev);
     }
@@ -452,12 +882,245 @@ void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
         if (!count)
             break;
         for (i = 0; i < count; i++) {
+            size_t sz = PAGE_SIZE << compound_order(records[i].page);
             dma_unmap_page(records[i].dev, (dma_addr_t)records[i].dma,
-                           PAGE_SIZE, DMA_BIDIRECTIONAL);
+                           sz, DMA_BIDIRECTIONAL);
             put_page(records[i].page);
             put_device(records[i].dev);
         }
     }
+}
+
+void *nv_rs_uvm_chunk_alloc(u32 order)
+{
+    return nv_rs_uvm_chunk_alloc_flags(order, true);
+}
+
+void *nv_rs_uvm_chunk_alloc_flags(u32 order, bool account)
+{
+    return nv_rs_uvm_chunk_alloc_ex(order, account, true);
+}
+
+void *nv_rs_uvm_chunk_alloc_ex(u32 order, bool account, bool zero)
+{
+    gfp_t flags = GFP_KERNEL | __GFP_NOMEMALLOC | GFP_HIGHUSER;
+    struct page *page;
+
+    if (zero)
+        flags |= __GFP_ZERO;
+    if (account)
+        flags |= __GFP_ACCOUNT;
+    if (order > 9)
+        return NULL;
+    if (order > 0)
+        flags |= __GFP_COMP | __GFP_NORETRY | __GFP_NOWARN;
+    page = alloc_pages(flags, order);
+    if (!page)
+        return NULL;
+    if (!page_address(page)) {
+        __free_pages(page, order);
+        return NULL;
+    }
+    return page_address(page);
+}
+
+void nv_rs_uvm_chunk_zero_pages(void *chunk, bool array, u32 first, u32 count)
+{
+    u32 i;
+
+    if (!chunk || first > 512 || count > 512 - first)
+        return;
+    if (!array) {
+        memset((u8 *)chunk + (size_t)first * PAGE_SIZE, 0, (size_t)count * PAGE_SIZE);
+        return;
+    }
+    for (i = first; i < first + count; i++) {
+        void *kva = ((void **)chunk)[i];
+        if (kva)
+            clear_page(kva);
+    }
+}
+
+void nv_rs_uvm_chunk_free(void *kva)
+{
+    if (!kva)
+        return;
+    nv_rs_uvm_unmap_cpu_dma(kva);
+    put_page(virt_to_page(kva));
+}
+
+int nv_rs_uvm_chunk_dma_map(void *dev_ptr, u32 gpu_id, void *kva, u64 size, u64 *dma_out)
+{
+    struct device *dev = dev_ptr;
+    struct page *page;
+    dma_addr_t dma;
+    u64 existing = 0;
+    int rc;
+
+    if (!kva || !dma_out || !size)
+        return -EINVAL;
+    page = virt_to_page(kva);
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    if (nv_rs_uvm_dma_find(kva, gpu_id, &existing)) {
+        *dma_out = existing;
+        mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+        return 0;
+    }
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+    if (!dev) {
+        *dma_out = (u64)PFN_PHYS(page_to_pfn(page));
+        return 0;
+    }
+
+    get_page(page);
+    dma = dma_map_page(dev, page, 0, size, DMA_BIDIRECTIONAL);
+    if (dma_mapping_error(dev, dma)) {
+        put_page(page);
+        return -ENOMEM;
+    }
+    get_device(dev);
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    rc = nv_rs_uvm_dma_insert(kva, page, gpu_id, dev, (u64)dma, &existing);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+    if (rc == 0) {
+        *dma_out = (u64)dma;
+        return 0;
+    }
+    dma_unmap_page(dev, dma, size, DMA_BIDIRECTIONAL);
+    put_page(page);
+    put_device(dev);
+    if (rc == 1) {
+        *dma_out = existing;
+        return 0;
+    }
+    return -ENOMEM;
+}
+
+int nv_rs_uvm_insert_pages(void *vma_ptr, u64 window_va, void *chunk, bool array, u32 first, u32 count,
+                           u64 upgrade_va)
+{
+    struct vm_area_struct *vma = vma_ptr;
+    struct page *batch[64];
+    pgprot_t target_prot;
+    u64 va0, va1;
+    u32 cur_i, end_i;
+
+    if (!vma || !chunk || first > 512 || count > 512 - first)
+        return -EINVAL;
+    target_prot = vm_get_page_prot(vma->vm_flags);
+#ifdef CONFIG_X86
+    /* Pre-set hardware _PAGE_DIRTY on writable anonymous managed PTEs (safe: _PAGE_RW is set
+     * so x86 pfn_pte shadow-stack checks pass, and alloc_pages() has mapping == NULL) to avoid
+     * 65,536 hardware dirty-bit RMW PTE walks on first CPU write after VRAM->CPU migration. */
+    if ((vma->vm_flags & VM_WRITE) && (pgprot_val(target_prot) & _PAGE_RW))
+        target_prot = __pgprot(pgprot_val(target_prot) | _PAGE_DIRTY);
+#endif
+    if (pgprot_val(vma->vm_page_prot) != pgprot_val(target_prot))
+        WRITE_ONCE(vma->vm_page_prot, target_prot);
+    if (upgrade_va)
+        unmap_mapping_range(vma->vm_file->f_mapping, upgrade_va, PAGE_SIZE, 1);
+    va0 = max_t(u64, window_va + (u64)first * PAGE_SIZE, (u64)vma->vm_start);
+    va1 = min_t(u64, window_va + (u64)(first + count) * PAGE_SIZE, (u64)vma->vm_end);
+    if (va0 >= va1)
+        return 0;
+    cur_i = (u32)((va0 - window_va) >> PAGE_SHIFT);
+    end_i = (u32)((va1 - window_va) >> PAGE_SHIFT);
+    while (cur_i < end_i) {
+        u32 run = 0;
+        u32 run_start = cur_i;
+
+        while (cur_i < end_i && run < ARRAY_SIZE(batch)) {
+            void *kva = array ? ((void **)chunk)[cur_i] : (u8 *)chunk + (size_t)cur_i * PAGE_SIZE;
+
+            if (!kva)
+                break;
+            batch[run++] = virt_to_page(kva);
+            cur_i++;
+        }
+        if (run == 0) {
+            cur_i++;
+            continue;
+        }
+        if (run == 1) {
+            int rc = vm_insert_page(vma, (unsigned long)(window_va + (u64)run_start * PAGE_SIZE),
+                                    batch[0]);
+            if (rc && rc != -EBUSY)
+                return rc;
+        } else {
+            unsigned long nr = run;
+            u64 run_addr = window_va + (u64)run_start * PAGE_SIZE;
+            int rc = vm_insert_pages(vma, (unsigned long)run_addr, batch, &nr);
+
+            if (rc == -EBUSY || rc == -EINVAL) {
+                u32 done = (u32)(run - nr);
+                u32 k;
+
+                for (k = done; k < run; k++) {
+                    int rc2 = vm_insert_page(vma,
+                                             (unsigned long)(run_addr + (u64)k * PAGE_SIZE),
+                                             batch[k]);
+                    if (rc2 && rc2 != -EBUSY)
+                        return rc2;
+                }
+            } else if (rc) {
+                return rc;
+            }
+        }
+    }
+    return 0;
+}
+
+static const struct vm_operations_struct nv_rs_uvm_vm_ops_managed;
+
+int nv_rs_uvm_insert_pages_mm(void *mapping_ptr, u64 window_va, void *chunk, bool array, u32 first, u32 count)
+{
+    struct mm_struct *mm = current->mm;
+    u64 start, end, cur;
+
+    if (!mm || !mapping_ptr || !chunk || first > 512 || count > 512 - first || !count)
+        return 0;
+    start = window_va + (u64)first * PAGE_SIZE;
+    end = start + (u64)count * PAGE_SIZE;
+    cur = start;
+    while (cur < end) {
+        struct vm_area_struct *vma = find_vma(mm, cur);
+        u64 seg_end;
+
+        if (!vma || (u64)vma->vm_start >= end)
+            break;
+        if ((u64)vma->vm_start > cur)
+            cur = (u64)vma->vm_start;
+        seg_end = min_t(u64, end, (u64)vma->vm_end);
+        if (vma->vm_file && vma->vm_file->f_mapping == mapping_ptr &&
+            vma->vm_ops == &nv_rs_uvm_vm_ops_managed &&
+            (vma->vm_flags & (VM_READ | VM_WRITE))) {
+            u32 seg_first = (u32)((cur - window_va) >> PAGE_SHIFT);
+            u32 seg_count = (u32)((seg_end - cur) >> PAGE_SHIFT);
+            int rc = nv_rs_uvm_insert_pages(vma, window_va, chunk, array, seg_first, seg_count, 0);
+            if (rc)
+                return rc;
+        }
+        cur = seg_end;
+    }
+    return 0;
+}
+
+void *nv_rs_uvm_vma_mapping(void *vma_ptr)
+{
+    struct vm_area_struct *vma = vma_ptr;
+
+    if (!vma || !vma->vm_file)
+        return NULL;
+    return vma->vm_file->f_mapping;
+}
+
+void nv_rs_uvm_unmap_cpu_range(void *mapping_ptr, u64 offset, u64 len)
+{
+    struct address_space *mapping = mapping_ptr;
+
+    if (!mapping || !len)
+        return;
+    unmap_mapping_range(mapping, (loff_t)offset, (loff_t)len, 1);
 }
 
 void nv_rs_uvm_retire_pci_dma(struct device *dev)
@@ -507,6 +1170,16 @@ void nv_rs_uvm_kvfree(void *ptr)
 void nv_rs_uvm_cond_resched(void)
 {
     cond_resched();
+}
+
+int nv_rs_uvm_page_nid(void *cpu_ptr)
+{
+    return cpu_ptr ? page_to_nid(virt_to_page(cpu_ptr)) : NUMA_NO_NODE;
+}
+
+unsigned int nv_rs_uvm_nr_node_ids(void)
+{
+    return nr_node_ids;
 }
 
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out)
@@ -596,6 +1269,13 @@ void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     first_offset, NULL, count);
 }
 
+u64 nv_rs_uvm_read64(const void *cpu_ptr, u32 offset)
+{
+    if (cpu_ptr && offset <= PAGE_SIZE - sizeof(u64))
+        return READ_ONCE(*(const u64 *)((const u8 *)cpu_ptr + offset));
+    return 0;
+}
+
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
 {
     struct vm_area_struct *vma = vma_ptr;
@@ -621,13 +1301,14 @@ int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
 
 struct nv_rs_uvm_handle {
     void *state;
+    /* uvm_managed != 0: this file's own address_space (stock uvm_open, uvm.c:145-180) */
+    struct address_space *mapping;
 };
 
 static int nv_rs_uvm_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_uvm_handle *handle;
     int err;
-    (void)inode;
     if (nv_rs_uvm_file_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_uvm_file_size() > 4 * 1024 * 1024)
         return -EINVAL;
@@ -639,14 +1320,28 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
         kfree(handle);
         return -ENOMEM;
     }
+    if (uvm_managed) {
+        handle->mapping = kzalloc(sizeof(*handle->mapping), GFP_KERNEL_ACCOUNT);
+        if (!handle->mapping) {
+            kvfree(handle->state);
+            kfree(handle);
+            return -ENOMEM;
+        }
+        address_space_init_once(handle->mapping);
+        handle->mapping->host = inode;
+        handle->mapping->a_ops = inode->i_mapping->a_ops;
+    }
     nv_rs_rmapi_node_lock();
     err = nv_rs_uvm_file_init(handle->state);
     nv_rs_rmapi_node_unlock();
     if (err) {
+        kfree(handle->mapping);
         kvfree(handle->state);
         kfree(handle);
         return err;
     }
+    if (handle->mapping)
+        file->f_mapping = handle->mapping;
     file->private_data = handle;
     return 0;
 }
@@ -662,6 +1357,27 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     nv_rs_uvm_file_release(handle->state);
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
+    if (handle->mapping) {
+        u64 c[11] = { 0 };
+
+        file->f_mapping = NULL;
+        kfree(handle->mapping);
+        nv_rs_uvm_managed_counters(c, uvm_managed == 4 ? 11 : 6);
+        pr_debug("nvidia_rs: uvm_managed: blocks_2m=%llu blocks_4k=%llu chunks_order9=%llu pages_order0=%llu "
+                 "pde0_splits=%llu pde0_split_failures=%llu\n",
+                 c[0], c[1], c[2], c[3], c[4], c[5]);
+        if (uvm_managed == 4) {
+            if (c[6] || c[7] || c[8] || c[9] || c[10]) {
+                pr_info("nvidia_rs: uvm_managed(S6): evictions=%llu evict_reuses=%llu evict_skipped=%llu "
+                        "thrash_detected=%llu thrash_remote_maps=%llu\n",
+                        c[6], c[7], c[8], c[9], c[10]);
+            } else {
+                pr_debug("nvidia_rs: uvm_managed(S6): evictions=%llu evict_reuses=%llu evict_skipped=%llu "
+                         "thrash_detected=%llu thrash_remote_maps=%llu\n",
+                         c[6], c[7], c[8], c[9], c[10]);
+            }
+        }
+    }
     kvfree(handle->state);
     kfree(handle);
     return 0;
@@ -736,6 +1452,42 @@ out:
     return 0;
 }
 
+static void nv_rs_uvm_residency_copy_in(const u8 *params, struct nv_rs_uvm_residency_samples *samples)
+{
+    u64 base, length, stride, addresses, status;
+
+    memcpy(&base, params + 0x00, sizeof(base));
+    memcpy(&length, params + 0x08, sizeof(length));
+    memcpy(&stride, params + 0x10, sizeof(stride));
+    memcpy(&samples->count, params + 0x20, sizeof(samples->count));
+    memcpy(&addresses, params + 0x28, sizeof(addresses));
+    memcpy(&status, params + 0x30, sizeof(status));
+    if (base == 0 || length == 0 || ((base | length) & 0xfff) || base + length < base)
+        return;
+    if (stride == 0 || (stride & 0xfff) || samples->count == 0)
+        return;
+    samples->addresses =
+        kvmalloc_array(samples->count, sizeof(*samples->addresses), GFP_KERNEL_ACCOUNT | __GFP_NOWARN);
+    if (samples->addresses)
+        samples->status =
+            kvmalloc_array(samples->count, sizeof(*samples->status), GFP_KERNEL_ACCOUNT | __GFP_NOWARN);
+    if (!samples->addresses || !samples->status)
+        samples->result = 1;
+    else if (copy_from_user(samples->addresses, u64_to_user_ptr(addresses),
+                            samples->count * sizeof(*samples->addresses)) ||
+             copy_from_user(samples->status, u64_to_user_ptr(status), samples->count * sizeof(*samples->status)))
+        samples->result = 2;
+}
+
+static bool nv_rs_uvm_migrate_is_cpu(unsigned int cmd, const u8 *buf, size_t size)
+{
+    if (cmd == NV_RS_UVM_MIGRATE && size >= 32)
+        return memcmp(buf + 16, nv_rs_uvm_cpu_uuid, sizeof(nv_rs_uvm_cpu_uuid)) == 0;
+    if (cmd == NV_RS_UVM_MIGRATE_RANGE_GROUP && size >= 24)
+        return memcmp(buf + 8, nv_rs_uvm_cpu_uuid, sizeof(nv_rs_uvm_cpu_uuid)) == 0;
+    return false;
+}
+
 /*
  * Returns false ONLY for UVM ioctls that are strictly host VA-space metadata
  * operations and never touch RM handles, GSP-RM, GPU teardown, page tables,
@@ -775,7 +1527,9 @@ static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd)
 static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
+    struct nv_rs_uvm_residency_samples residency = { 0 };
     struct file *target_file = NULL;
+    struct mm_struct *locked_mm = NULL;
     void *mm_other = NULL;
     bool mm_same = false;
     bool need_rm_lock;
@@ -814,20 +1568,37 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
                 mm_other = other->state;
         }
     }
+    if (unlikely(cmd == NV_RS_UVM_QUERY_RESIDENCY && size == NV_RS_UVM_QUERY_RESIDENCY_SIZE))
+        nv_rs_uvm_residency_copy_in(buf, &residency);
     need_rm_lock = nv_rs_uvm_cmd_needs_rm_lock(cmd);
     if (need_rm_lock)
         nv_rs_rmapi_node_lock();
+    if (uvm_managed >= 3
+        && (cmd == NV_RS_UVM_MIGRATE || cmd == NV_RS_UVM_MIGRATE_RANGE_GROUP)
+        && current->mm
+        && nv_rs_uvm_migrate_is_cpu(cmd, buf, size)) {
+        locked_mm = current->mm;
+        mmap_read_lock(locked_mm);
+    }
     if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
+        if (locked_mm)
+            mmap_read_unlock(locked_mm);
         if (need_rm_lock)
             nv_rs_rmapi_node_unlock();
         if (target_file)
             fput(target_file);
+        if (unlikely(cmd == NV_RS_UVM_QUERY_RESIDENCY)) {
+            kvfree(residency.addresses);
+            kvfree(residency.status);
+        }
         if (buf != stack_buf)
             kvfree(buf);
         return -ERESTARTSYS;
     }
     rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
-                              &diagnostic, need_rm_lock);
+                              &diagnostic,
+                              cmd == NV_RS_UVM_QUERY_RESIDENCY ? &residency : NULL,
+                              locked_mm != NULL, need_rm_lock);
     if (nv_rs_runtime_engines()) {
         size_t status_off = 0;
         u32 rm_st = 0;
@@ -856,10 +1627,16 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         }
     }
     mutex_unlock(&nv_rs_uvm_lock);
+    if (locked_mm)
+        mmap_read_unlock(locked_mm);
     if (need_rm_lock)
         nv_rs_rmapi_node_unlock();
     if (target_file)
         fput(target_file);
+    if (unlikely(cmd == NV_RS_UVM_QUERY_RESIDENCY)) {
+        kvfree(residency.addresses);
+        kvfree(residency.status);
+    }
     if (rc == 0 && size && copy_to_user((void __user *)arg, buf, size))
         rc = -EFAULT;
     if (buf != stack_buf)
@@ -874,6 +1651,24 @@ static long nv_rs_uvm_compat_ioctl(struct file *file, unsigned int cmd, unsigned
 }
 #endif
 
+static void nv_rs_uvm_vma_teardown_stop(struct nv_rs_uvm_handle *handle, struct vm_area_struct *vma)
+{
+    int again;
+
+    if (current->mm)
+        return;
+    mutex_lock(&nv_rs_uvm_lock);
+    again = nv_rs_uvm_file_teardown_stop(handle->state, (u64)vma->vm_start, false);
+    mutex_unlock(&nv_rs_uvm_lock);
+    if (again <= 0)
+        return;
+    nv_rs_rmapi_node_lock();
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_file_teardown_stop(handle->state, (u64)vma->vm_start, true);
+    mutex_unlock(&nv_rs_uvm_lock);
+    nv_rs_rmapi_node_unlock();
+}
+
 static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
 {
     struct nv_rs_uvm_handle *handle;
@@ -882,8 +1677,9 @@ static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
     handle = vma->vm_file->private_data;
     if (!handle)
         return;
+    nv_rs_uvm_vma_teardown_stop(handle, vma);
     mutex_lock(&nv_rs_uvm_lock);
-    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start);
+    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start, (u64)vma->vm_end, false);
     mutex_unlock(&nv_rs_uvm_lock);
 }
 
@@ -891,10 +1687,109 @@ static const struct vm_operations_struct nv_rs_uvm_vm_ops = {
     .close = nv_rs_uvm_vma_close,
 };
 
+static vm_fault_t nv_rs_uvm_vm_fault_sigbus(struct vm_fault *vmf)
+{
+    (void)vmf;
+    return VM_FAULT_SIGBUS;
+}
+
+static const struct vm_operations_struct nv_rs_uvm_vm_ops_disabled = {
+    .fault = nv_rs_uvm_vm_fault_sigbus,
+};
+
+static void nv_rs_uvm_disable_vma(struct vm_area_struct *vma)
+{
+    unmap_mapping_range(vma->vm_file->f_mapping, (loff_t)vma->vm_pgoff << PAGE_SHIFT,
+                        vma->vm_end - vma->vm_start, 1);
+    vma->vm_ops = &nv_rs_uvm_vm_ops_disabled;
+    vma->vm_private_data = NULL;
+}
+
+static void nv_rs_uvm_vma_open_managed(struct vm_area_struct *vma)
+{
+    struct vm_area_struct *original = vma->vm_private_data;
+    struct nv_rs_uvm_handle *handle = vma->vm_file ? vma->vm_file->private_data : NULL;
+    u64 boundary;
+    int rc;
+
+    vma->vm_private_data = NULL;
+    if (!handle || !original || vma->vm_mm != original->vm_mm ||
+        (vma->vm_start != original->vm_start && vma->vm_end != original->vm_end)) {
+        nv_rs_uvm_disable_vma(vma);
+        return;
+    }
+    boundary = vma->vm_start == original->vm_start ? (u64)vma->vm_end : (u64)vma->vm_start;
+    vma->vm_private_data = vma;
+    mutex_lock(&nv_rs_uvm_lock);
+    rc = nv_rs_uvm_file_vma_split(handle->state, boundary);
+    if (rc)
+        nv_rs_uvm_file_vma_closed(handle->state, (u64)original->vm_start, (u64)original->vm_end, true);
+    mutex_unlock(&nv_rs_uvm_lock);
+    if (rc) {
+        nv_rs_uvm_disable_vma(original);
+        nv_rs_uvm_disable_vma(vma);
+    }
+}
+
+static void nv_rs_uvm_vma_close_managed(struct vm_area_struct *vma)
+{
+    struct nv_rs_uvm_handle *handle = vma->vm_file ? vma->vm_file->private_data : NULL;
+
+    if (!handle)
+        return;
+    nv_rs_uvm_vma_teardown_stop(handle, vma);
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start, (u64)vma->vm_end, true);
+    mutex_unlock(&nv_rs_uvm_lock);
+    vma->vm_private_data = NULL;
+}
+
+static vm_fault_t nv_rs_uvm_cpu_fault(struct vm_fault *vmf, bool mkwrite)
+{
+    struct vm_area_struct *vma = vmf->vma;
+    struct nv_rs_uvm_handle *handle = vma->vm_file ? vma->vm_file->private_data : NULL;
+    bool global = !nv_rs_uvm_cpu_fault_lock_free();
+    int rc;
+
+    if (!handle)
+        return VM_FAULT_SIGBUS;
+    if (global)
+        mutex_lock(&nv_rs_uvm_lock);
+    rc = nv_rs_uvm_file_cpu_fault(handle->state, vma, (u64)vmf->address,
+                                  (vmf->flags & FAULT_FLAG_WRITE) != 0, mkwrite);
+    if (global)
+        mutex_unlock(&nv_rs_uvm_lock);
+    if (rc == 0)
+        return VM_FAULT_NOPAGE;
+    if (rc > 0)
+        return VM_FAULT_NOPAGE | VM_FAULT_MAJOR;
+    if (rc == -ENOMEM)
+        return VM_FAULT_OOM;
+    return VM_FAULT_SIGBUS;
+}
+
+static vm_fault_t nv_rs_uvm_vm_fault(struct vm_fault *vmf)
+{
+    return nv_rs_uvm_cpu_fault(vmf, false);
+}
+
+static vm_fault_t nv_rs_uvm_vm_page_mkwrite(struct vm_fault *vmf)
+{
+    return nv_rs_uvm_cpu_fault(vmf, true);
+}
+
+static const struct vm_operations_struct nv_rs_uvm_vm_ops_managed = {
+    .open = nv_rs_uvm_vma_open_managed,
+    .close = nv_rs_uvm_vma_close_managed,
+    .fault = nv_rs_uvm_vm_fault,
+    .page_mkwrite = nv_rs_uvm_vm_page_mkwrite,
+};
+
 static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
     bool shared_rw;
+    u32 tracked = 0;
     int rc;
 
     if (!handle)
@@ -915,8 +1810,12 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
     rc = nv_rs_uvm_file_mmap(handle->state, vma, (u64)vma->vm_start,
                              (u64)vma->vm_end,
                              (u64)vma->vm_pgoff << PAGE_SHIFT,
-                             shared_rw, true);
+                             shared_rw, true, &tracked);
     mutex_unlock(&nv_rs_uvm_lock);
+    if (rc == 0 && tracked) {
+        vma->vm_ops = &nv_rs_uvm_vm_ops_managed;
+        vma->vm_private_data = vma;
+    }
     if (nv_rs_runtime_engines() && rc != 0)
         pr_info("nvidia_rs: rt UVM mmap [0x%lx, 0x%lx) off=0x%lx rc=%d\n",
                 vma->vm_start, vma->vm_end, vma->vm_pgoff << PAGE_SHIFT, rc);
@@ -965,7 +1864,21 @@ static bool nv_rs_sysfs_nvidia_uvm_linked;
 int nv_rs_uvm_node_init(void)
 {
     struct kobject *module = &THIS_MODULE->mkobj.kobj;
-    int status = misc_register(&nv_rs_uvm_device);
+    int err = nv_rs_uvm_set_client_abi(0);
+    unsigned int i;
+    int status;
+
+    if (err)
+        return err;
+    err = nv_rs_uvm_set_managed_mode(uvm_managed, uvm_managed_sys2m);
+    if (err) {
+        pr_err("nvidia_rs: uvm_managed=%u is not implemented (0, 1, 2, 3 or 4)\n", uvm_managed);
+        return err;
+    }
+    for (i = 0; i < NV_RS_UVM_BLOCK_LOCKS; i++)
+        mutex_init(&nv_rs_uvm_block_mutex[i]);
+    nv_rs_uvm_r620_resolve_mode();
+    status = misc_register(&nv_rs_uvm_device);
 
     if (status)
         return status;
@@ -990,8 +1903,9 @@ static void nv_rs_uvm_drain_cpu_dma_ht(void)
         if (!count)
             break;
         for (i = 0; i < count; i++) {
+            size_t sz = PAGE_SIZE << compound_order(records[i].page);
             dma_unmap_page(records[i].dev, (dma_addr_t)records[i].dma,
-                           PAGE_SIZE, DMA_BIDIRECTIONAL);
+                           sz, DMA_BIDIRECTIONAL);
             put_page(records[i].page);
             put_device(records[i].dev);
         }
@@ -1008,6 +1922,10 @@ void nv_rs_uvm_node_exit(void)
         nv_rs_sysfs_nvidia_uvm_linked = false;
     }
     nv_rs_uvm_fault_poll_stop();
+    nv_rs_uvm_r620_nr_work_stop();
+    nv_rs_uvm_r620_fault_poll_stop();
+    nv_rs_uvm_r620_vram_refill_stop();
+    nv_rs_uvm_r620_kill_flush();
     misc_deregister(&nv_rs_uvm_device);
     cancel_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_rm_api_lock();
