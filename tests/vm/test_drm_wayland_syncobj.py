@@ -383,16 +383,21 @@ static int drm_syncobj_find_fence(struct drm_file *fp, u32 handle, u64 point,
             cur_f = cur->prev;
             while (cur_f && cur_f->is_chain &&
                    ((struct dma_fence_chain *)cur_f)->fence->signaled) {
-                cur_f = ((struct dma_fence_chain *)cur_f)->prev;
+                /* Mirror Linux v6.12 dma_fence_chain_walk(): unlink signaled chain
+                 * predecessor from cur->prev and drop its chain reference. */
+                struct dma_fence *old_prev = cur_f;
+                struct dma_fence *next_prev = ((struct dma_fence_chain *)cur_f)->prev;
+                if (next_prev)
+                    next_prev->refs++;
+                cur->prev = next_prev;
+                dma_fence_put(old_prev);
+                cur_f = next_prev;
             }
             if (cur_f && !cur_f->is_chain && cur_f->signaled) {
                 /* Mirror Linux dma_fence_chain_walk(): unlink signaled non-chain
                  * predecessor from its owning chain node and drop its ref. */
-                struct dma_fence_chain *owner = cur;
-                while (owner->prev && owner->prev != cur_f && owner->prev->is_chain)
-                    owner = (struct dma_fence_chain *)owner->prev;
-                if (owner->prev == cur_f) {
-                    owner->prev = NULL;
+                if (cur->prev == cur_f) {
+                    cur->prev = NULL;
                     dma_fence_put(cur_f);
                 }
                 cur_f = NULL;
@@ -559,12 +564,14 @@ int main(void) {
     assert(dma_fence_is_signaled(fake_sync_file.fence));
     dma_fence_put(fake_sync_file.fence);
 
-    /* Now that point 5 is signaled, querying point 5 walks past signaled f5 to NULL and
-     * returns a ready sync-file (signaled stub). */
+    /* Now that point 5 is signaled, querying point 5 walks past signaled f5, unlinks &
+     * drops the point-5 chain node (mirroring Linux v6.12 dma_fence_chain_walk()), and
+     * returns a ready sync-file (signaled stub). (PRRT_kwDOV-kH5s7E2_1F) */
     get.syncobj_point = 5;
     assert(nv_rs_ioctl_syncobj_get_syncfd(&dev, &get, &fp) == 0 && get.fd >= 44);
     assert(last_found_chain == NULL && fake_sync_file.fence == &signaled_stub_fence);
     assert(dma_fence_is_signaled(fake_sync_file.fence) && chain_node_is_signaled(last_found_chain));
+    assert(chain_live == 1 && f5->refs == 0);
     dma_fence_put(fake_sync_file.fence);
 
     /* Out-of-order point 0 export after point 10 follows stock drm_syncobj_add_point() ->
@@ -573,7 +580,7 @@ int main(void) {
     exp.wait_value = 200;
     assert(nv_rs_ioctl_semsurf_export_to_syncobj_point(&dev, &exp, &fp) == 0);
     struct dma_fence *f0 = last_created_fence;
-    assert(f0 != f10 && add_point_calls == 3 && replace_fence_calls == 0 && chain_live == 3);
+    assert(f0 != f10 && add_point_calls == 3 && replace_fence_calls == 0 && chain_live == 2);
     assert(test_syncobj.chain->seqno == 10 && test_syncobj.chain->prev_seqno == 0);
     get.syncobj_point = 10;
     assert(nv_rs_ioctl_syncobj_get_syncfd(&dev, &get, &fp) == 0);
@@ -2173,6 +2180,8 @@ int main(void) {
     _Static_assert((unsigned long)DRM_IOCTL_NVIDIA_SYNCOBJ_GET_SYNCFD == 0xc010645eUL, "0x1e ioctl number mismatch");
 
     assert((nv_rs_drm_driver.driver_features & DRIVER_RENDER) != 0U);
+    assert((nv_rs_drm_driver.driver_features & DRIVER_SYNCOBJ) != 0U);
+    assert((nv_rs_drm_driver.driver_features & DRIVER_SYNCOBJ_TIMELINE) != 0U);
     assert(nv_rs_drm_driver.ioctls == nv_rs_drm_ioctls);
     assert(nv_rs_drm_driver.num_ioctls > DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT);
     assert(nv_rs_drm_driver.num_ioctls > DRM_NVIDIA_SYNCOBJ_GET_SYNCFD);
@@ -2796,15 +2805,25 @@ int main(void) {
     assert(!mock_alloc_range_is_live(last_rm_kcb_ptr, sizeof(struct nv_rs_rm_kernel_cb_ex)));
     assert(mock_alloc_range_frees(last_rm_kcb_ptr, sizeof(struct nv_rs_rm_kernel_cb_ex)) == 1U);
 
-    /* 9. BUSY_RETRY (0x03) on BOTH 0x00da0004 (signal) AND 0x00da0003 (register waiter) maps to -EAGAIN. */
+    /* 9. BUSY_RETRY (0x03) on BOTH 0x00da0004 (signal) AND 0x00da0003 (register waiter) maps to
+     * -EAGAIN and releases the waiter allocation with no leaked RM registration. */
     mock_setval_rc = NV_ERR_BUSY_RETRY;
     assert(kms_semsurf_signal(ss, 0, 51) == -EAGAIN);
     mock_setval_rc = 0;
-    mock_waiter_rc = NV_ERR_BUSY_RETRY;
-    w3 = (struct nv_rs_kms_semsurf_waiter *)0xdeadbeef;
-    assert(kms_semsurf_register_waiter(ss, 0, 55, on_waiter_fired, (void *)0x89, &w3) == -EAGAIN);
-    assert(w3 == NULL && list_empty(&ss->waiters));
-    mock_waiter_rc = 0;
+    {
+        size_t allocs_before = mock_alloc_count;
+        u32 regs_before = mock_rm_active_regs();
+        mock_waiter_rc = NV_ERR_BUSY_RETRY;
+        w3 = (struct nv_rs_kms_semsurf_waiter *)0xdeadbeef;
+        assert(kms_semsurf_register_waiter(ss, 0, 55, on_waiter_fired, (void *)0x89, &w3) == -EAGAIN);
+        assert(w3 == NULL && list_empty(&ss->waiters));
+        assert(mock_rm_active_regs() == regs_before);
+        assert(mock_alloc_count > allocs_before);
+        for (size_t ai = allocs_before; ai < mock_alloc_count; ai++) {
+            assert(!mock_allocs[ai].live && mock_allocs[ai].frees == 1U);
+        }
+        mock_waiter_rc = 0;
+    }
 
     /* 10. Destroy frees the 0x00da handle FIRST (purging RM callbacks) and releases all pending waiters. */
     {
@@ -3529,7 +3548,7 @@ static LIST_HEAD(nv_rs_retained_session_list);
 struct nv_rs_kms_device {
     u32 gpu_id;
     u32 h_client;
-    bool rm_disp_ready, hw_channels_ready, has_physical_connectors, connector_probe_ok;
+    bool rm_disp_ready, hw_channels_ready, has_physical_connectors, connector_probe_ok, is_placeholder;
     struct nv_rs_kms_gpu_caps caps;
     u8 *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb;
@@ -5187,22 +5206,50 @@ int main(void) {
         assert(kms_commit_head(&dev, &c) == 0);
     }
 
-    /* PRRT_kwDOV-kH5s7E1M8Y + PRRT_kwDOV-kH5s7E14Ri: on C97E, non-VIDMEM with primary_dma_addr==0
-     * and nonzero fb_offset MUST be rejected with -EINVAL before any Core/Window kickoff (never
-     * scanning out host physical address fb_offset), whereas a nonzero primary_dma_addr succeeds. */
+    /* PRRT_kwDOV-kH5s7E2_1A: virtual/synthetic platform device (gpu_id == 0 or is_placeholder,
+     * caps.display_present == 1, has_physical_connectors == false) MUST advertise COLOR_MGMT,
+     * while a physical display GPU (gpu_id != 0, !is_placeholder) without connectors MUST NOT. */
+    {
+        struct nv_rs_kms_device vdev;
+        memset(&vdev, 0, sizeof(vdev));
+        vdev.num_heads = 1U;
+        vdev.caps.display_present = 1U;
+        vdev.has_physical_connectors = false;
+        vdev.gpu_id = 0U;
+        assert((kms_get_head_features_locked(&vdev, 0U) & NV_RS_KMS_HEAD_FEAT_COLOR_MGMT) != 0U);
+        vdev.gpu_id = 0x100U;
+        vdev.is_placeholder = true;
+        assert((kms_get_head_features_locked(&vdev, 0U) & NV_RS_KMS_HEAD_FEAT_COLOR_MGMT) != 0U);
+        vdev.is_placeholder = false;
+        assert((kms_get_head_features_locked(&vdev, 0U) & NV_RS_KMS_HEAD_FEAT_COLOR_MGMT) == 0U);
+    }
+
+    /* PRRT_kwDOV-kH5s7E1M8Y + PRRT_kwDOV-kH5s7E14Ri + PRRT_kwDOV-kH5s7E2_1Z: on C97E, non-VIDMEM
+     * with primary_dma_addr==0 and nonzero fb_offset MUST be rejected with -EINVAL before any
+     * Core/Window kickoff (never scanning out host physical address fb_offset), whereas a >4 GiB
+     * primary_dma_addr emits exact HI/LO ISO0 + sysmem aperture words before WIN_UPDATE/kickoff. */
     {
         struct nv_rs_kms_memory sys_no_dma = { .handle_id = 99, .is_vidmem = 0, .rm_ctxdma_handle = 0U };
         struct nv_rs_kms_head_commit bad_c9 = c;
         u32 ck0 = core_kickoff_calls, wk0 = win_kickoff_calls;
         dev.caps.window_channel_class = 0xc97eU;
         bad_c9.enable = 1; bad_c9.head = 0; bad_c9.dpy_id = 0x100U; bad_c9.sor_index = 0U;
+        bad_c9.fb_modifier = 0ULL;
         bad_c9.primary_mem = &sys_no_dma; bad_c9.primary_dma_addr = 0ULL; bad_c9.fb_offset = 0x1000U;
         assert(kms_commit_head(&dev, &bad_c9) == -EINVAL &&
                bad_c9.out_applied == 0U && bad_c9.out_scanout_applied == 0U &&
                core_kickoff_calls == ck0 && win_kickoff_calls == wk0);
-        bad_c9.primary_dma_addr = 0x80000000ULL;
+        win_log_n = 0;
+        bad_c9.primary_dma_addr = 0x180000000ULL;
         assert(kms_commit_head(&dev, &bad_c9) == 0 &&
                bad_c9.out_scanout_applied == 1U && win_kickoff_calls == wk0 + 1U);
+        {
+            int i_hi = log_find(win_log, win_log_n, NVDISP_WIN_SET_SURF_HI_ISO0, 0x00000001U);
+            int i_lo = log_find(win_log, win_log_n, NVDISP_WIN_SET_SURF_LO_ISO0, 0x8000100dU);
+            int i_upd = log_find_off(win_log, win_log_n, NVDISP_WIN_UPDATE);
+            int i_kick = log_find_off(win_log, win_log_n, 0xffff0001U);
+            assert(i_hi >= 0 && i_lo >= 0 && i_upd > i_hi && i_upd > i_lo && i_kick > i_upd);
+        }
         bad_c9.enable = 0;
         assert(kms_commit_head(&dev, &bad_c9) == 0);
         dev.caps.window_channel_class = 0xc67eU;
@@ -6584,6 +6631,7 @@ int main(void) {
                 extract_function(modeset_src, "static void kms_vrr_exit_drain_gpu("),
                 extract_function(modeset_src, "static void kms_vrr_drain_and_park_at_exit("),
                 extract_function(modeset_src, "static void kms_park_retained_luts_at_exit("),
+                exit_fn,
             ]
         )
 
@@ -6698,7 +6746,18 @@ static int mock_rel_first_index(int ev) {
     }
     return -1;
 }
+static void *mock_sysmem_track[4] = { NULL, NULL, NULL, NULL };
+static u32 mock_sysmem_frees[4] = { 0U, 0U, 0U, 0U };
+static bool mock_sysmem_is_freed(const void *p) {
+    if (!p) return false;
+    for (u32 i = 0; i < 4U; i++) {
+        if (mock_sysmem_track[i] == p && mock_sysmem_frees[i] > 0U)
+            return true;
+    }
+    return false;
+}
 static inline void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt, int dir, unsigned long attrs) {
+    assert(!mock_sysmem_is_freed(sgt));
     if (mock_expect_dma_dev != NULL) {
         assert(dev == mock_expect_dma_dev);
         assert(sgt == mock_expect_dma_sgt);
@@ -6709,6 +6768,7 @@ static inline void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt, i
     mock_dma_unmap_sgt_calls++;
 }
 static inline void sg_free_table(struct sg_table *sgt) {
+    assert(!mock_sysmem_is_freed(sgt));
     if (mock_expect_dma_sgt != NULL)
         assert(sgt == mock_expect_dma_sgt);
     mock_rel_record(REL_EV_SG_FREE);
@@ -6728,8 +6788,6 @@ static inline void put_page(struct page *p) {
     mock_rel_record(REL_EV_PUT_PAGE);
     mock_put_page_calls++;
 }
-static void *mock_sysmem_track[4] = { NULL, NULL, NULL, NULL };
-static u32 mock_sysmem_frees[4] = { 0U, 0U, 0U, 0U };
 static void mock_sysmem_note_free(void *p) {
     if (!p) return;
     for (u32 i = 0; i < 4U; i++) {
@@ -6907,6 +6965,25 @@ static inline void pr_info(const char *fmt, ...) { (void)fmt; }
 static inline void pr_warn(const char *fmt, ...) { (void)fmt; }
 static inline void pr_err(const char *fmt, ...) { (void)fmt; }
 static inline void pr_warn_ratelimited(const char *fmt, ...) { (void)fmt; }
+
+/* Minimal module-exit stubs so production nv_rs_modeset_exit() compiles and executes directly
+ * (PRRT_kwDOV-kH5s7E2_1g). */
+#define __exit
+static struct { struct { struct { void *parent; } kobj; } mkobj; } mock_this_module;
+#define THIS_MODULE (&mock_this_module)
+static bool nv_rs_sysfs_nvidia_modeset_linked = false;
+static bool nv_rs_modeset_compat_registered = false;
+static int nv_rs_modeset_compat_misc = 0;
+static int nv_rs_modeset_misc = 0;
+static void *nv_rs_kms_wq = NULL;
+static int mock_exit_bar1_unreg = 0, mock_exit_cb_unreg = 0, mock_exit_sysfs_rm = 0;
+static int mock_exit_misc_dereg = 0, mock_exit_wq_destroy = 0, mock_exit_retire_sess = 0;
+static void nv_rs_modeset_register_bar1_revoke(void *fn) { assert(fn == NULL); mock_exit_bar1_unreg++; }
+static void nv_rs_modeset_set_callbacks(void *cb) { assert(cb == NULL); mock_exit_cb_unreg++; }
+static void sysfs_remove_link(void *p, const char *n) { (void)p; (void)n; mock_exit_sysfs_rm++; }
+static void kms_retire_retained_sessions(u32 g, bool b) { (void)g; (void)b; mock_exit_retire_sess++; }
+static void misc_deregister(int *m) { (void)m; mock_exit_misc_dereg++; }
+static void destroy_workqueue(void *wq) { (void)wq; mock_exit_wq_destroy++; }
 
 static LIST_HEAD(nv_rs_retained_dma_list);
 static LIST_HEAD(nv_rs_retained_vram_list);
@@ -7981,6 +8058,68 @@ int main(void) {
             int i_pin = mock_rel_first_index(REL_EV_PIN);
             assert(i_unmap >= 0 && i_sg > i_unmap && i_dev > i_unmap && i_page > i_unmap && i_pin > i_page);
         }
+    }
+
+    /* 13. PRRT_kwDOV-kH5s7E2_1g: invoke production nv_rs_modeset_exit() directly with BOTH a
+     * retained VRR cleanup and a retained LUT DMA buffer whose RM root free fails -> verifies
+     * module exit executes BOTH kms_vrr_drain_and_park_at_exit() AND kms_park_retained_luts_at_exit()
+     * alongside module teardown hooks. */
+    {
+        struct nv_rs_kms_retained_luts *rlut = calloc(1, sizeof(*rlut));
+        struct nv_rs_modeset_dma_handle *lut_hdl = calloc(1, sizeof(*lut_hdl));
+        struct nv_rs_retained_dma *park_dma = calloc(1, sizeof(*park_dma));
+        int dummy_wq = 1;
+        assert(rlut && lut_hdl && park_dma);
+        INIT_LIST_HEAD(&rlut->link);
+        INIT_LIST_HEAD(&rlut->retained_vram_list);
+        rlut->gpu_id = 0x730U;
+        rlut->h_client = 0xc730U;
+        lut_hdl->gpu_id = 0x730U;
+        lut_hdl->park = park_dma;
+        rlut->bufs[0].cpu_va = (void *)0xdeadbeefULL;
+        rlut->bufs[0].dma_addr = 0x730000ULL;
+        rlut->bufs[0].size = 0x5000ULL;
+        rlut->bufs[0].os_handle = lut_hdl;
+        rlut->bufs[0].retained = true;
+        list_add_tail(&rlut->link, &nv_rs_retained_lut_list);
+
+        memset(nv_rs_retained_vrr_cleanups, 0, sizeof(nv_rs_retained_vrr_cleanups));
+        nv_rs_retained_vrr_cleanups[0].active = true;
+        nv_rs_retained_vrr_cleanups[0].gpu_id = 0x730U;
+        nv_rs_retained_vrr_cleanups[0].entry.dpy_id = 0x400U;
+        nv_rs_retained_vrr_cleanups[0].entry.vrr_pending = true;
+        nv_rs_retained_vrr_cleanups[0].entry.power_off_pending = true;
+        nv_rs_retained_vrr_cleanups[0].entry.park = calloc(1, sizeof(*nv_rs_retained_vrr_cleanups[0].entry.park));
+
+        mock_open_gpu_rc = -EBUSY;
+        mock_rm_free_op_status = 0x65U; /* Keep RM root unconfirmed so LUT parks in core */
+        nv_rs_sysfs_nvidia_modeset_linked = true;
+        nv_rs_modeset_compat_registered = true;
+        nv_rs_kms_wq = &dummy_wq;
+
+        nv_rs_modeset_exit();
+
+        assert(mock_exit_bar1_unreg == 1 && mock_exit_cb_unreg == 1 &&
+               mock_exit_sysfs_rm == 1 && mock_exit_retire_sess == 1 &&
+               mock_exit_misc_dereg == 2 && mock_exit_wq_destroy == 1);
+        assert(!nv_rs_sysfs_nvidia_modeset_linked && !nv_rs_modeset_compat_registered && nv_rs_kms_wq == NULL);
+        assert(!nv_rs_retained_vrr_cleanups[0].active);
+        assert(!nv_rs_modeset_vrr_has_unquiesced(0x730U) &&
+               nv_rs_modeset_vrr_has_parked_dpy(0x730U, 0x400U));
+        assert(list_empty(&nv_rs_retained_lut_list));
+        assert(!list_empty(&nv_rs_retained_dma_list));
+
+        /* Clean up parked test state. */
+        mock_rm_free_op_status = 0U;
+        assert(nv_rs_modeset_dma_reclaim(0x730U) == 1U);
+        assert(list_empty(&nv_rs_retained_dma_list));
+        {
+            struct nv_rs_modeset_parked_vrr *tmp_v = NULL;
+            assert(nv_rs_modeset_vrr_take_one_ready(0x730U, &tmp_v) && tmp_v != NULL);
+            assert(tmp_v->dpy_id == 0x400U);
+            free(tmp_v);
+        }
+        mock_open_gpu_rc = 0;
     }
     return 0;
 }

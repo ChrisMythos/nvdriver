@@ -7999,11 +7999,17 @@ static int kms_vrr_drain_dpy_vrr_only(struct nv_rs_kms_device *dev, u32 dpy_id)
 		if (!kms_vrr_drain_slot(dev, slot, false))
 			return -EIO;
 	}
-	if (dpy_id != 0U &&
-	    (kms_vrr_has_retained_dpy_locked(dev->gpu_id, dpy_id) ||
-	     (dev->gpu_id != 0U &&
-	      nv_rs_modeset_vrr_has_parked_dpy(dev->gpu_id, dpy_id))))
-		return -EIO;
+	if (dpy_id != 0U) {
+		bool has_retained;
+
+		mutex_lock(&nv_rs_kms_lock);
+		has_retained = kms_vrr_has_retained_dpy_locked(dev->gpu_id, dpy_id);
+		mutex_unlock(&nv_rs_kms_lock);
+		if (has_retained ||
+		    (dev->gpu_id != 0U &&
+		     nv_rs_modeset_vrr_has_parked_dpy(dev->gpu_id, dpy_id)))
+			return -EIO;
+	}
 	return 0;
 }
 
@@ -10182,8 +10188,9 @@ static u32 kms_get_head_features_locked(const struct nv_rs_kms_device *dev, u32 
 			    dev->win_pb[head].cpu_va)
 				feats |= NV_RS_KMS_HEAD_FEAT_COLOR_MGMT;
 		}
-	} else if (!dev->caps.display_present) {
-		/* Virtual/headless display without physical display HW retains packed LUT/CTM state. */
+	} else if (!dev->caps.display_present || dev->is_placeholder || dev->gpu_id == 0U) {
+		/* Virtual/headless/synthetic platform display without physical display HW
+		 * retains packed LUT/CTM state in software. */
 		feats |= NV_RS_KMS_HEAD_FEAT_COLOR_MGMT;
 	}
 	return feats;
