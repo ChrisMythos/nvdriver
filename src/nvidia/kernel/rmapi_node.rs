@@ -180,6 +180,8 @@ pub(crate) mod kernel_alloc {
     }
 }
 
+pub(crate) use kernel_alloc::KernelAlloc;
+
 static EMPTY: Node = Node::new();
 #[cfg(not(nv_rs_edu_guest))]
 static mut LIVE_ENGINES: LiveEnginePool = LiveEnginePool::new();
@@ -3800,6 +3802,13 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
         }
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
+                if !crate::gsp_bringup::has_active_session(gpu_id) {
+                    node.classes.memory.remove_client_gpu(
+                        &mut KernelOs,
+                        crate::ga10x_objects::KERNEL_CTX_VRAM_CLIENT,
+                        gpu_id,
+                    );
+                }
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                     facts.gv100_gr_static_info_loaded = false;
                     facts.video = None;
@@ -6076,10 +6085,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // leak VRAM extents across removal + reprobe while deferred frees remain gated by
         // GPU instance generation (#1525).
         #[cfg(not(nv_rs_edu_guest))]
-        (&mut *node)
-            .classes
-            .memory
-            .remove_client_gpu(&mut KernelOs, MODESET_VRAM_CLIENT, gpu_id);
+        {
+            let memory = &mut (&mut *node).classes.memory;
+            memory.remove_client_gpu(&mut KernelOs, MODESET_VRAM_CLIENT, gpu_id);
+            memory.remove_client_gpu(
+                &mut KernelOs,
+                crate::ga10x_objects::KERNEL_CTX_VRAM_CLIENT,
+                gpu_id,
+            );
+        }
         // then the GPU's RUSD buffer, unless GSP-RM was not confirmed stopped and may still write it
         #[cfg(not(nv_rs_edu_guest))]
         (&mut *node).rusd_release(&mut KernelOs, gpu_id, !quarantined);
@@ -8306,6 +8320,7 @@ fn reclaim_retained_unconfirmed_clients_for_gpu(
     crate::gsp_route::retry_retained_clients_on_gpu(
         &mut node.gpu_nice,
         Some(&mut node.classes.events),
+        Some(&mut node.classes.memory),
         RETAINED_UNCONFIRMED_OWNER,
         gpu_id,
     );
@@ -8332,6 +8347,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_retry_retained(node: *mut Node) -> u32 {
         let next_ms = crate::gsp_route::step_retained_clients_async(
             &mut node.gpu_nice,
             Some(&mut node.classes.events),
+            Some(&mut node.classes.memory),
             RETAINED_UNCONFIRMED_OWNER,
         );
         // Leave RUSD reconciliation pending (`false`) so the background retained-root worker
@@ -8393,10 +8409,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 let node_ref = &mut *node;
                 let gpu_nice = &mut node_ref.gpu_nice;
                 let events = &mut node_ref.classes.events;
+                let memory = &mut node_ref.classes.memory;
                 let server = &mut node_ref.server;
                 crate::gsp_route::close(
                     gpu_nice,
                     Some(events),
+                    Some(memory),
                     owner,
                     RETAINED_UNCONFIRMED_OWNER,
                     |ev, client| {
@@ -9060,6 +9078,12 @@ where
     if let Some(gpu_id) = detaching_gpu {
         if !gsp_teardown_failed {
             clear_confirmed_gpu_deps(node, gpu_id);
+            #[cfg(not(nv_rs_edu_guest))]
+            node.classes.memory.remove_client_gpu(
+                os,
+                crate::ga10x_objects::KERNEL_CTX_VRAM_CLIENT,
+                gpu_id,
+            );
         }
         schedule_retained_retry_if_needed();
         crate::gsp_route::rusd_reconcile(node);

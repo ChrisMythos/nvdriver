@@ -1626,12 +1626,12 @@ fn rm_free_confirmed(r: Result<u32, i32>) -> bool {
 }
 
 /// Records a new GSP-RM object; with the table full it is freed in GSP-RM again and the escape fails.
-fn record(g: &mut Ga10xGpu, m: Mirror) -> Result<(), u32> {
+fn record(g: &mut Ga10xGpu, mem: Option<&mut objs::CtxMemTable>, m: Mirror) -> Result<(), u32> {
     if add(m) {
         return Ok(());
     }
     if rm_free_confirmed(g.rm_free(m.client, m.parent, m.object)) {
-        objs::obj_free(g, m.client, m.object);
+        objs::obj_free(g, mem, m.client, m.object);
     }
     Err(ST_NO_MEMORY)
 }
@@ -1679,7 +1679,7 @@ fn drop_mirror_slot(
             if is_disp_channel_class(e.class) {
                 let _ = disp_instmem_unbind_channel(g, client, e.object);
             }
-            objs::obj_free(g, client, e.object);
+            objs::obj_free(g, None, client, e.object);
         } else {
             objs::mark_vas_retained(g, client, e.object);
             if is_gsp_channel_class(e.class) {
@@ -1787,9 +1787,15 @@ fn sync_hwmon_after_power_limit_set(
     }
 }
 
-fn free_obj_fw(g: Option<&mut Ga10xGpu>, client: u32, obj: u32, _class: u32) {
+fn free_obj_fw(
+    g: Option<&mut Ga10xGpu>,
+    mem: Option<&mut objs::CtxMemTable>,
+    client: u32,
+    obj: u32,
+    _class: u32,
+) {
     if let Some(g) = g {
-        objs::obj_free(g, client, obj);
+        objs::obj_free(g, mem, client, obj);
     }
 }
 
@@ -1952,6 +1958,7 @@ fn drop_subtree_with<A, F>(
 fn drop_subtree(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     g: Option<&mut Ga10xGpu>,
+    mut mem: Option<&mut objs::CtxMemTable>,
     release_fw: bool,
     gpu: u32,
     client: u32,
@@ -1967,7 +1974,7 @@ fn drop_subtree(
         gpu,
         client,
         object,
-        |g, obj, class| free_obj_fw(g, client, obj, class),
+        |g, obj, class| free_obj_fw(g, mem.as_deref_mut(), client, obj, class),
     );
 }
 
@@ -2719,6 +2726,7 @@ fn pre_free_owned_client_root(
         if let Err(st) = free_client_inner_for_owner(
             &mut node.gpu_nice,
             Some(&mut node.classes.events),
+            Some(&mut node.classes.memory),
             client,
             Some(owner),
             false,
@@ -5035,7 +5043,13 @@ pub(crate) fn post(
                     wr(
                         top,
                         12,
-                        free_client(&mut node.gpu_nice, &mut node.classes.events, root, owner),
+                        free_client(
+                            &mut node.gpu_nice,
+                            &mut node.classes.events,
+                            Some(&mut node.classes.memory),
+                            root,
+                            owner,
+                        ),
                     );
                 }
                 clear_pre_unmapped_dma();
@@ -5046,7 +5060,13 @@ pub(crate) fn post(
                 // A retained mirror of another file can hold the same number, and taking its owner
                 // would run the firmware and scheduler cleanup for that other client while leaving
                 // the caller's own records behind.  The escape already authenticated the caller.
-                let st = free_client(&mut node.gpu_nice, &mut node.classes.events, root, owner);
+                let st = free_client(
+                    &mut node.gpu_nice,
+                    &mut node.classes.events,
+                    Some(&mut node.classes.memory),
+                    root,
+                    owner,
+                );
                 // The status word is what the caller reads to decide whether the firmware released
                 // the client: a discarded failure would let the display code free DMA buffers the
                 // firmware may still own, and leaving a zero there would claim a success the free
@@ -5061,6 +5081,7 @@ pub(crate) fn post(
                 parent,
                 object,
                 true,
+                Some(&mut node.classes.memory),
             ) {
                 if res.disp_flush_pending {
                     let _ = node.server.mark_client_teardown_only(root);
@@ -5112,6 +5133,7 @@ pub(crate) fn post(
                             m.parent,
                             object,
                             true,
+                            Some(&mut node.classes.memory),
                         ) {
                             if res.disp_flush_pending {
                                 let _ = node.server.mark_client_teardown_only(root);
@@ -5231,7 +5253,7 @@ fn post_dup_object(
         retry_after_ns: 0,
         next: 0,
     };
-    if let Err(st) = record(g, m) {
+    if let Err(st) = record(g, Some(&mut node.classes.memory), m) {
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(st);
     }
@@ -5242,6 +5264,7 @@ fn post_dup_object(
         drop_subtree(
             &mut node.gpu_nice,
             Some(g),
+            Some(&mut node.classes.memory),
             freed,
             src_m.gpu,
             dst_client,
@@ -5774,6 +5797,7 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
                         parent,
                         object,
                         false,
+                        Some(&mut node.classes.memory),
                     ) {
                         if res.disp_flush_pending {
                             let _ = node.server.mark_client_teardown_only(client);
@@ -5794,7 +5818,13 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
     if node.server.client_owner(client) == Some(owner) && is_client_teardown_only(node, client) {
         return Some(ST_INVALID_STATE);
     }
-    if let Some(st) = free_memory_users(&mut node.gpu_nice, client, owner, object) {
+    if let Some(st) = free_memory_users(
+        &mut node.gpu_nice,
+        Some(&mut node.classes.memory),
+        client,
+        owner,
+        object,
+    ) {
         return Some(st);
     }
     if let Some(st) = pre_free_virtual_sparse(node, client, parent, object, owner) {
@@ -7094,7 +7124,7 @@ fn post_alloc(
             if r != Ok(0) {
                 return Some(status(r));
             }
-            Some(record(g, mirror(gpu)).err().unwrap_or(0))
+            Some(record(g, Some(&mut node.classes.memory), mirror(gpu)).err().unwrap_or(0))
         }
         0x2080 => {
             let dev = find(client, parent)?;
@@ -7114,7 +7144,7 @@ fn post_alloc(
             if r != Ok(0) {
                 return Some(status(r));
             }
-            Some(record(g, mirror(dev.gpu)).err().unwrap_or(0))
+            Some(record(g, Some(&mut node.classes.memory), mirror(dev.gpu)).err().unwrap_or(0))
         }
         // FERMI_VASPACE_A: forwarded with the user's parameters (NV_VASPACE_ALLOCATION_PARAMETERS, 0x38 bytes). One
         // UVM will own (flags IS_EXTERNALLY_OWNED 0x8) gets its page directory from UVM later
@@ -7140,7 +7170,7 @@ fn post_alloc(
             if r != Ok(0) {
                 return Some(status(r));
             }
-            if let Err(st) = record(g, mirror(par.gpu)) {
+            if let Err(st) = record(g, Some(&mut node.classes.memory), mirror(par.gpu)) {
                 return Some(st);
             }
             if flags & 0x8 == 0 {
@@ -7157,7 +7187,15 @@ fn post_alloc(
                     // Only release kernel-side VA tables if GSP-RM confirmed freeing the VA space;
                     // otherwise keep any retained PD root until client free / GPU stop.
                     let freed = rm_free_confirmed(g.rm_free(client, parent, object));
-                    drop_subtree(&mut node.gpu_nice, Some(g), freed, par.gpu, client, object);
+                    drop_subtree(
+                        &mut node.gpu_nice,
+                        Some(g),
+                        Some(&mut node.classes.memory),
+                        freed,
+                        par.gpu,
+                        client,
+                        object,
+                    );
                     let st = status(k.map(|(st, _)| st));
                     return Some(if st != 0 { st } else { ST_INVALID_STATE });
                 }
@@ -7238,12 +7276,30 @@ fn post_alloc(
                 channel(node, g, client, parent, object, class, p)
             } else if is_gsp_gr_class(class) || matches!(class, 0x902d | 0xa040 | 0xa140) {
                 match subdevice_of(client, par.gpu) {
-                    Some(sub) => objs::gr_object_alloc(g, client, sub, parent, object, class, p),
+                    Some(sub) => objs::gr_object_alloc(
+                        g,
+                        &mut node.classes.memory,
+                        client,
+                        sub,
+                        parent,
+                        object,
+                        class,
+                        p,
+                    ),
                     None => Ok(ST_INVALID_STATE),
                 }
             } else if is_gsp_media_class(class) {
                 match subdevice_of(client, par.gpu) {
-                    Some(sub) => objs::media_object_alloc(g, client, sub, parent, object, class, p),
+                    Some(sub) => objs::media_object_alloc(
+                        g,
+                        &mut node.classes.memory,
+                        client,
+                        sub,
+                        parent,
+                        object,
+                        class,
+                        p,
+                    ),
                     None => Ok(ST_INVALID_STATE),
                 }
             } else {
@@ -7293,7 +7349,7 @@ fn post_alloc(
             let mut m = mirror(par.gpu);
             m.engine_id = engine_id;
             m.descendant_alloc_key = alloc_key;
-            if let Err(st) = record(g, m) {
+            if let Err(st) = record(g, Some(&mut node.classes.memory), m) {
                 return Some(st);
             }
             if class == 0xa06c {
@@ -7440,6 +7496,7 @@ fn post_alloc(
             Some(
                 record(
                     g,
+                    Some(&mut node.classes.memory),
                     Mirror {
                         class: eff_class,
                         ..mirror(par.gpu)
@@ -7500,7 +7557,7 @@ fn post_alloc(
                 return Some(status(r));
             }
             fw::copy(&mut params[..len], p);
-            Some(record(g, mirror(par.gpu)).err().unwrap_or(0))
+            Some(record(g, Some(&mut node.classes.memory), mirror(par.gpu)).err().unwrap_or(0))
         }
         // `0xde` on a GPU with an RUSD buffer: the allocation's `polledDataMask` (`NV00DE_ALLOC_PARAMETERS`)
         rusd::CLASS => {
@@ -7538,6 +7595,7 @@ fn post_alloc(
 #[inline(never)]
 fn free_memory_users(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    mut mem: Option<&mut objs::CtxMemTable>,
     client: u32,
     owner: u64,
     object: u32,
@@ -7564,8 +7622,16 @@ fn free_memory_users(
             if r != Ok(0) {
                 return Some(status(r));
             }
-            drop_subtree(gpu_nice, Some(&mut *g), true, gpu, client, chan);
-            objs::obj_free(g, client, chan);
+            drop_subtree(
+                gpu_nice,
+                Some(&mut *g),
+                mem.as_deref_mut(),
+                true,
+                gpu,
+                client,
+                chan,
+            );
+            objs::obj_free(g, mem.as_deref_mut(), client, chan);
         }
     }
     None
@@ -7591,6 +7657,7 @@ struct RmFreeObjectResult {
 fn finish_rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    mut mem: Option<&mut objs::CtxMemTable>,
     g: Option<&mut Ga10xGpu>,
     gpu: u32,
     root: u32,
@@ -7614,7 +7681,7 @@ fn finish_rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
             gpu,
             root,
             object,
-            |g, obj, class| free_obj_fw(g, root, obj, class),
+            |g, obj, class| free_obj_fw(g, mem.as_deref_mut(), root, obj, class),
         );
     }
 }
@@ -7681,6 +7748,7 @@ fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
     parent: u32,
     object: u32,
     drop_on_failure: bool,
+    mem: Option<&mut objs::CtxMemTable>,
 ) -> Option<RmFreeObjectResult> {
     // Cancel any queued or in-flight `0x78`/`0x7e` callbacks for this object before
     // returning to the caller.
@@ -7702,7 +7770,7 @@ fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
         });
     };
     let Some(g) = ga10x::get(m.gpu) else {
-        drop_subtree(gpu_nice, None, false, m.gpu, root, object);
+        drop_subtree(gpu_nice, None, mem, false, m.gpu, root, object);
         return None;
     };
     let r = g.rm_free(root, parent, object);
@@ -7733,6 +7801,7 @@ fn rm_free_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
     finish_rm_free_object(
         gpu_nice,
         events,
+        mem,
         Some(g),
         m.gpu,
         root,
@@ -7810,6 +7879,7 @@ fn free_channel_groups_first(
                 m.parent,
                 handle,
                 false,
+                Some(&mut node.classes.memory),
             ) {
                 if res.disp_flush_pending {
                     let _ = node.server.mark_client_teardown_only(client);
@@ -10242,6 +10312,7 @@ fn finish_reclaimed_client_scoped(
 fn finish_pre_free_mirrored_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    mem: Option<&mut objs::CtxMemTable>,
     mut g: Option<&mut Ga10xGpu>,
     gpu: u32,
     client: u32,
@@ -10263,6 +10334,7 @@ fn finish_pre_free_mirrored_object<A: nv_rs_core::rmapi::slab::RmAlloc>(
     finish_rm_free_object(
         gpu_nice,
         events,
+        mem,
         g,
         gpu,
         client,
@@ -10308,6 +10380,7 @@ fn pre_free_mirrored_object(
             finish_pre_free_mirrored_object(
                 &mut node.gpu_nice,
                 Some(&mut node.classes.events),
+                Some(&mut node.classes.memory),
                 Some(g),
                 m.gpu,
                 client,
@@ -10328,7 +10401,7 @@ fn pre_free_mirrored_object(
         }
         None => {
             drop_mem_mapper(client, object);
-            drop_subtree(&mut node.gpu_nice, None, false, m.gpu, client, object);
+            drop_subtree(&mut node.gpu_nice, None, None, false, m.gpu, client, object);
             None
         }
     }
@@ -10423,6 +10496,7 @@ where
 
 fn retire_confirmed_client_local(
     g: &mut Ga10xGpu,
+    mut mem: Option<&mut objs::CtxMemTable>,
     gpu: u32,
     client: u32,
     budget: &mut objs::ClientRetireBudget,
@@ -10433,7 +10507,7 @@ fn retire_confirmed_client_local(
         client,
         budget,
         |g, b| b.fb_flush_bounded(g),
-        |g, b| objs::client_free_with_budget(g, client, b),
+        |g, b| objs::client_free_with_budget(g, mem.as_deref_mut(), client, b),
     )
 }
 
@@ -10478,6 +10552,7 @@ where
 
 fn finish_newly_confirmed_gpu_client_root(
     g: &mut Ga10xGpu,
+    mut mem: Option<&mut objs::CtxMemTable>,
     gpu: u32,
     client: u32,
     defer_local_retire: bool,
@@ -10498,7 +10573,7 @@ fn finish_newly_confirmed_gpu_client_root(
             finish_confirmed_gpu_client_root_host_state(g, gpu, client, flush)
         },
         |g, b| b.fb_flush_bounded(g),
-        |g, b| objs::client_free_with_budget(g, client, b),
+        |g, b| objs::client_free_with_budget(g, mem.as_deref_mut(), client, b),
     )
 }
 
@@ -10519,6 +10594,7 @@ enum RootFreeOk {
 /// GPU do not restart local waits.
 #[inline(never)]
 fn free_client_root_on_gpu_raw_mode(
+    mem: Option<&mut objs::CtxMemTable>,
     gpu: u32,
     client: u32,
     defer_local_retire: bool,
@@ -10535,7 +10611,7 @@ fn free_client_root_on_gpu_raw_mode(
         if defer_local_retire {
             return Err(crate::ga10x_gsp::EBUSY);
         }
-        return if retire_confirmed_client_local(g, gpu, client, budget) {
+        return if retire_confirmed_client_local(g, mem, gpu, client, budget) {
             Ok(0)
         } else {
             Err(crate::ga10x_gsp::EBUSY)
@@ -10550,17 +10626,28 @@ fn free_client_root_on_gpu_raw_mode(
         0,
     );
     if rm_free_confirmed(r) {
-        return finish_newly_confirmed_gpu_client_root(g, gpu, client, defer_local_retire, budget);
+        return finish_newly_confirmed_gpu_client_root(
+            g,
+            mem,
+            gpu,
+            client,
+            defer_local_retire,
+            budget,
+        );
     }
     objs::retire_channels_host(g, client, None);
     r
 }
 
-fn free_client_root_on_gpu(gpu: u32, client: u32) -> Result<RootFreeOk, u32> {
+fn free_client_root_on_gpu(
+    mem: Option<&mut objs::CtxMemTable>,
+    gpu: u32,
+    client: u32,
+) -> Result<RootFreeOk, u32> {
     let was_confirmed = is_client_free_confirmed(gpu, client);
     let gpu_present = ga10x::get(gpu).is_some();
     let mut budget = objs::ClientRetireBudget::new_synchronous();
-    match free_client_root_on_gpu_raw_mode(gpu, client, false, &mut budget) {
+    match free_client_root_on_gpu_raw_mode(mem, gpu, client, false, &mut budget) {
         Ok(0) => Ok(if !was_confirmed && gpu_present {
             RootFreeOk::FirmwareConfirmed
         } else {
@@ -10714,6 +10801,7 @@ where
 fn free_client_inner_for_owner<A: nv_rs_core::rmapi::slab::RmAlloc>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    mut mem: Option<&mut objs::CtxMemTable>,
     client: u32,
     owner: Option<u64>,
     drop_on_error: bool,
@@ -10724,7 +10812,7 @@ fn free_client_inner_for_owner<A: nv_rs_core::rmapi::slab::RmAlloc>(
         client,
         owner,
         drop_on_error,
-        free_client_root_on_gpu,
+        |gpu, cl| free_client_root_on_gpu(mem.as_deref_mut(), gpu, cl),
     )
 }
 
@@ -10732,10 +10820,11 @@ fn free_client_inner_for_owner<A: nv_rs_core::rmapi::slab::RmAlloc>(
 fn free_client<A: nv_rs_core::rmapi::slab::RmAlloc>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     events: &mut nv_rs_core::rmapi::event::Table<A>,
+    mem: Option<&mut objs::CtxMemTable>,
     client: u32,
     owner: u64,
 ) -> u32 {
-    match free_client_inner_for_owner(gpu_nice, Some(events), client, Some(owner), true) {
+    match free_client_inner_for_owner(gpu_nice, Some(events), mem, client, Some(owner), true) {
         Ok(()) => 0,
         Err(st) => st,
     }
@@ -11166,6 +11255,7 @@ where
 fn close_and_retry_events_with_budget<A, T, F, G, R>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     mut events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    mut mem: Option<&mut objs::CtxMemTable>,
     owner: u64,
     retained_owner: u64,
     cooldown_ns: u64,
@@ -11177,11 +11267,18 @@ fn close_and_retry_events_with_budget<A, T, F, G, R>(
 ) where
     A: nv_rs_core::rmapi::slab::RmAlloc,
     T: FnMut() -> u64,
-    F: FnMut(u32, u32, bool, &mut objs::ClientRetireBudget) -> Result<u32, i32>,
+    F: FnMut(
+        Option<&mut objs::CtxMemTable>,
+        u32,
+        u32,
+        bool,
+        &mut objs::ClientRetireBudget,
+    ) -> Result<u32, i32>,
     G: FnMut(Option<&mut nv_rs_core::rmapi::event::Table<A>>, u32),
     R: FnMut(
         &mut nv_rs_core::gpu_nice::GpuNiceTable,
         Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+        Option<&mut objs::CtxMemTable>,
         u64,
         u32,
         &mut objs::ClientRetireBudget,
@@ -11195,7 +11292,13 @@ fn close_and_retry_events_with_budget<A, T, F, G, R>(
         cooldown_ns,
         now_fn,
         |gpu, client, defer_local_retire| {
-            rm_free_root(gpu, client, defer_local_retire, retire_budget)
+            rm_free_root(
+                mem.as_deref_mut(),
+                gpu,
+                client,
+                defer_local_retire,
+                retire_budget,
+            )
         },
         on_unconfirmed,
     );
@@ -11206,6 +11309,7 @@ fn close_and_retry_events_with_budget<A, T, F, G, R>(
         retry_gpu(
             gpu_nice,
             events.as_deref_mut(),
+            mem.as_deref_mut(),
             retained_owner,
             gpu,
             retire_budget,
@@ -11222,7 +11326,7 @@ fn close_and_retry_with_budget<T, F, G, R>(
     cooldown_ns: u64,
     retire_budget: &mut objs::ClientRetireBudget,
     now_fn: T,
-    rm_free_root: F,
+    mut rm_free_root: F,
     mut on_unconfirmed: G,
     mut retry_gpu: R,
 ) where
@@ -11234,14 +11338,15 @@ fn close_and_retry_with_budget<T, F, G, R>(
     close_and_retry_events_with_budget(
         gpu_nice,
         None::<&mut nv_rs_core::rmapi::event::Table>,
+        None,
         owner,
         retained_owner,
         cooldown_ns,
         retire_budget,
         now_fn,
-        rm_free_root,
+        |_mem, gpu, client, defer, b| rm_free_root(gpu, client, defer, b),
         |_ev, client| on_unconfirmed(client),
-        |gn, _ev, ro, gpu, b| retry_gpu(gn, ro, gpu, b),
+        |gn, _ev, _mem, ro, gpu, b| retry_gpu(gn, ro, gpu, b),
     );
 }
 
@@ -11260,6 +11365,7 @@ fn close_and_retry_with_budget<T, F, G, R>(
 pub(crate) fn close<A, G>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    mem: Option<&mut objs::CtxMemTable>,
     owner: u64,
     retained_owner: u64,
     on_unconfirmed: G,
@@ -11272,6 +11378,7 @@ pub(crate) fn close<A, G>(
     close_and_retry_events_with_budget(
         gpu_nice,
         events,
+        mem,
         owner,
         retained_owner,
         RETRY_COOLDOWN_NS,
@@ -11579,6 +11686,7 @@ fn is_active_retained_root(gpu: u32, client: u32, retained_owner: u64) -> bool {
 fn step_retained_clients_async_budgeted_events_with<A, T, S, P, C>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     mut events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    mut mem: Option<&mut objs::CtxMemTable>,
     retained_owner: u64,
     only_gpu: Option<u32>,
     cooldown_ns: u64,
@@ -11592,8 +11700,19 @@ fn step_retained_clients_async_budgeted_events_with<A, T, S, P, C>(
 where
     A: nv_rs_core::rmapi::slab::RmAlloc,
     T: FnMut() -> u64,
-    S: FnMut(u32, u32, &mut objs::ClientRetireBudget) -> Result<Option<u32>, i32>,
-    P: FnMut(u32, u32, u32, &mut objs::ClientRetireBudget) -> crate::ga10x_gsp::AsyncFreePoll,
+    S: FnMut(
+        Option<&mut objs::CtxMemTable>,
+        u32,
+        u32,
+        &mut objs::ClientRetireBudget,
+    ) -> Result<Option<u32>, i32>,
+    P: FnMut(
+        Option<&mut objs::CtxMemTable>,
+        u32,
+        u32,
+        u32,
+        &mut objs::ClientRetireBudget,
+    ) -> crate::ga10x_gsp::AsyncFreePoll,
     C: FnMut(u32, u32),
 {
     use crate::ga10x_gsp::AsyncFreePoll;
@@ -11615,7 +11734,7 @@ where
             pending_retained_probes()[idx] = EMPTY_RETAINED_PROBE;
             continue;
         }
-        match poll_probe(p.gpu, p.client, p.seq, retire_budget) {
+        match poll_probe(mem.as_deref_mut(), p.gpu, p.client, p.seq, retire_budget) {
             AsyncFreePoll::Ready(Ok(0)) => {
                 pending_retained_probes()[idx] = EMPTY_RETAINED_PROBE;
                 // Do not clear a newer cooldown armed after this probe started.
@@ -11692,7 +11811,7 @@ where
                     }
                     advance_gpu_cursor(gpu, GpuCursorKind::Retire, i, hi);
                     let client = e.client;
-                    match start_probe(gpu, client, retire_budget) {
+                    match start_probe(mem.as_deref_mut(), gpu, client, retire_budget) {
                         Ok(None) => {
                             finish_retained_root_drop(
                                 gpu_nice,
@@ -11754,7 +11873,7 @@ where
                 advance_gpu_cursor(gpu, GpuCursorKind::Probe, i, hi);
                 let client = e.client;
                 let backoff_gen = gpu_retry_backoff_gen(gpu);
-                match start_probe(gpu, client, retire_budget) {
+                match start_probe(mem.as_deref_mut(), gpu, client, retire_budget) {
                     Ok(None) => {
                         // GPU already cleanly gone (not quarantined): drop root.
                         finish_retained_root_drop(
@@ -11768,7 +11887,7 @@ where
                     Ok(Some(seq)) => {
                         record_gpu_unique(&mut submitted_gpus, &mut submitted_len, gpu);
                         // Fast check once in case the reply arrived immediately; otherwise park for 100 ms poll.
-                        match poll_probe(gpu, client, seq, retire_budget) {
+                        match poll_probe(mem.as_deref_mut(), gpu, client, seq, retire_budget) {
                             AsyncFreePoll::Ready(Ok(0)) => {
                                 finish_retained_root_drop(
                                     gpu_nice,
@@ -11845,8 +11964,8 @@ fn step_retained_clients_async_budgeted_with<T, S, P, C>(
     probe_timeout_ns: u64,
     retire_budget: &mut objs::ClientRetireBudget,
     now_fn: T,
-    start_probe: S,
-    poll_probe: P,
+    mut start_probe: S,
+    mut poll_probe: P,
     cancel_probe: C,
 ) -> u32
 where
@@ -11858,14 +11977,15 @@ where
     step_retained_clients_async_budgeted_events_with(
         gpu_nice,
         None::<&mut nv_rs_core::rmapi::event::Table>,
+        None,
         retained_owner,
         only_gpu,
         cooldown_ns,
         probe_timeout_ns,
         retire_budget,
         now_fn,
-        start_probe,
-        poll_probe,
+        |_mem, gpu, client, b| start_probe(gpu, client, b),
+        |_mem, gpu, client, seq, b| poll_probe(gpu, client, seq, b),
         cancel_probe,
     )
 }
@@ -11910,6 +12030,7 @@ where
 fn step_retained_clients_async_with_budget<A: nv_rs_core::rmapi::slab::RmAlloc>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    mem: Option<&mut objs::CtxMemTable>,
     retained_owner: u64,
     only_gpu: Option<u32>,
     retire_budget: &mut objs::ClientRetireBudget,
@@ -11918,13 +12039,14 @@ fn step_retained_clients_async_with_budget<A: nv_rs_core::rmapi::slab::RmAlloc>(
     step_retained_clients_async_budgeted_events_with(
         gpu_nice,
         events,
+        mem,
         retained_owner,
         only_gpu,
         RETRY_COOLDOWN_NS,
         RETAINED_PROBE_TIMEOUT_NS,
         retire_budget,
         crate::ga10x_gsp::now_ns,
-        |gpu, client, budget| {
+        |mem, gpu, client, budget| {
             let Some(g) = ga10x::get(gpu) else {
                 if crate::rmapi_node::is_gpu_dma_quarantined(gpu) {
                     return Err(crate::ga10x_gsp::ENODEV);
@@ -11933,7 +12055,7 @@ fn step_retained_clients_async_with_budget<A: nv_rs_core::rmapi::slab::RmAlloc>(
                 return Ok(None);
             };
             if is_client_free_confirmed(gpu, client) {
-                return if retire_confirmed_client_local(g, gpu, client, budget) {
+                return if retire_confirmed_client_local(g, mem, gpu, client, budget) {
                     Ok(None)
                 } else {
                     Err(crate::ga10x_gsp::EBUSY)
@@ -11941,7 +12063,7 @@ fn step_retained_clients_async_with_budget<A: nv_rs_core::rmapi::slab::RmAlloc>(
             }
             g.start_async_rm_free(client, 0, client).map(Some)
         },
-        |gpu, client, seq, budget| {
+        |mem, gpu, client, seq, budget| {
             let Some(g) = ga10x::get(gpu) else {
                 return AsyncFreePoll::Ready(Err(crate::ga10x_gsp::ENODEV));
             };
@@ -11950,7 +12072,7 @@ fn step_retained_clients_async_with_budget<A: nv_rs_core::rmapi::slab::RmAlloc>(
                 && rm_free_confirmed(r)
             {
                 return AsyncFreePoll::Ready(finish_newly_confirmed_gpu_client_root(
-                    g, gpu, client, false, budget,
+                    g, mem, gpu, client, false, budget,
                 ));
             }
             res
@@ -11966,6 +12088,7 @@ fn step_retained_clients_async_with_budget<A: nv_rs_core::rmapi::slab::RmAlloc>(
 fn step_retained_clients_async_inner<A: nv_rs_core::rmapi::slab::RmAlloc>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    mem: Option<&mut objs::CtxMemTable>,
     retained_owner: u64,
     only_gpu: Option<u32>,
 ) -> u32 {
@@ -11976,6 +12099,7 @@ fn step_retained_clients_async_inner<A: nv_rs_core::rmapi::slab::RmAlloc>(
     step_retained_clients_async_with_budget(
         gpu_nice,
         events,
+        mem,
         retained_owner,
         only_gpu,
         &mut retire_budget,
@@ -11987,14 +12111,16 @@ fn step_retained_clients_async_inner<A: nv_rs_core::rmapi::slab::RmAlloc>(
 pub(crate) fn step_retained_clients_async<A: nv_rs_core::rmapi::slab::RmAlloc>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    mem: Option<&mut objs::CtxMemTable>,
     retained_owner: u64,
 ) -> u32 {
-    step_retained_clients_async_inner(gpu_nice, events, retained_owner, None)
+    step_retained_clients_async_inner(gpu_nice, events, mem, retained_owner, None)
 }
 
 fn retry_retained_clients_on_gpu_with_budget<A: nv_rs_core::rmapi::slab::RmAlloc>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    mut mem: Option<&mut objs::CtxMemTable>,
     retained_owner: u64,
     gpu_id: u32,
     retire_budget: &mut objs::ClientRetireBudget,
@@ -12003,6 +12129,7 @@ fn retry_retained_clients_on_gpu_with_budget<A: nv_rs_core::rmapi::slab::RmAlloc
         let _ = step_retained_clients_async_with_budget(
             gpu_nice,
             events,
+            mem,
             retained_owner,
             Some(gpu_id),
             retire_budget,
@@ -12017,7 +12144,13 @@ fn retry_retained_clients_on_gpu_with_budget<A: nv_rs_core::rmapi::slab::RmAlloc
         RETRY_COOLDOWN_NS,
         crate::ga10x_gsp::now_ns,
         |gpu, client, defer_local_retire| {
-            free_client_root_on_gpu_raw_mode(gpu, client, defer_local_retire, retire_budget)
+            free_client_root_on_gpu_raw_mode(
+                mem.as_deref_mut(),
+                gpu,
+                client,
+                defer_local_retire,
+                retire_budget,
+            )
         },
     );
 }
@@ -12030,11 +12163,18 @@ fn retry_retained_clients_on_gpu_with_budget<A: nv_rs_core::rmapi::slab::RmAlloc
 pub(crate) fn retry_retained_clients_on_gpu<A: nv_rs_core::rmapi::slab::RmAlloc>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    mem: Option<&mut objs::CtxMemTable>,
     retained_owner: u64,
     gpu_id: u32,
 ) {
     if has_pending_retained_probe(gpu_id) {
-        let _ = step_retained_clients_async_inner(gpu_nice, events, retained_owner, Some(gpu_id));
+        let _ = step_retained_clients_async_inner(
+            gpu_nice,
+            events,
+            mem,
+            retained_owner,
+            Some(gpu_id),
+        );
         return;
     }
     let mut retire_budget =
@@ -12042,6 +12182,7 @@ pub(crate) fn retry_retained_clients_on_gpu<A: nv_rs_core::rmapi::slab::RmAlloc>
     retry_retained_clients_on_gpu_with_budget(
         gpu_nice,
         events,
+        mem,
         retained_owner,
         gpu_id,
         &mut retire_budget,
@@ -12124,6 +12265,7 @@ impl DetachDeviceOutcome {
 fn detach_gpu_devices_with_outcome<A, T, F, U>(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     mut events: Option<&mut nv_rs_core::rmapi::event::Table<A>>,
+    mut mem: Option<&mut objs::CtxMemTable>,
     mut g: Option<&mut Ga10xGpu>,
     gpu: u32,
     cooldown_ns: u64,
@@ -12183,7 +12325,7 @@ where
             gpu,
             m.client,
             m.object,
-            |g, obj, class| free_obj_fw(g, m.client, obj, class),
+            |g, obj, class| free_obj_fw(g, mem.as_deref_mut(), m.client, obj, class),
         );
     }
     all_tracked
@@ -12208,6 +12350,7 @@ where
     detach_gpu_devices_with_outcome(
         gpu_nice,
         None::<&mut nv_rs_core::rmapi::event::Table>,
+        None,
         g,
         gpu,
         cooldown_ns,
@@ -12269,10 +12412,12 @@ pub(crate) fn detach_gpu_pre(node: &mut Node, gpu: u32) -> bool {
     };
     let gpu_nice = &mut node.gpu_nice;
     let events = &mut node.classes.events;
+    let memory = &mut node.classes.memory;
     let server = &mut node.server;
     detach_gpu_devices_with_outcome(
         gpu_nice,
         Some(events),
+        Some(memory),
         Some(&mut *g),
         gpu,
         RETRY_COOLDOWN_NS,
@@ -15857,6 +16002,7 @@ pub(crate) fn modeset_gsp_register_mem(
     }
     record(
         g,
+        None,
         Mirror {
             used: true,
             dying: false,
@@ -17209,6 +17355,7 @@ mod tests {
 
                     let rec_res = record(
                         g,
+                        None,
                         Mirror {
                             gpu,
                             owner: 1,
@@ -17347,6 +17494,7 @@ mod tests {
                     compute,
                     event,
                     true,
+                    Some(&mut node.classes.memory),
                 )
                 .unwrap();
                 assert_eq!(res.rm, Ok(0));
@@ -17355,7 +17503,13 @@ mod tests {
         );
         let after_client_free = free_with_queued(&after_event_free, &mut |node| {
             assert_eq!(
-                free_client(&mut node.gpu_nice, &mut node.classes.events, client, owner),
+                free_client(
+                    &mut node.gpu_nice,
+                    &mut node.classes.events,
+                    Some(&mut node.classes.memory),
+                    client,
+                    owner
+                ),
                 0
             );
         });
@@ -25521,6 +25675,7 @@ mod tests {
             &mut gpu_nice,
             None::<&mut nv_rs_core::rmapi::event::Table>,
             None,
+            None,
             gpu,
             RETRY_COOLDOWN_NS,
             || now_ns,
@@ -25621,6 +25776,7 @@ mod tests {
         let tracked_orphan = detach_gpu_devices_with_outcome(
             &mut gpu_nice,
             None::<&mut nv_rs_core::rmapi::event::Table>,
+            None,
             None,
             gpu,
             RETRY_COOLDOWN_NS,
@@ -26342,6 +26498,7 @@ mod tests {
             &mut node.gpu_nice,
             Some(&mut node.classes.events),
             None,
+            None,
             gpu,
             RETRY_COOLDOWN_NS,
             || now_ns,
@@ -26585,6 +26742,7 @@ mod tests {
             &mut node.gpu_nice,
             Some(&mut node.classes.events),
             None,
+            None,
             gpu,
             cl,
             tsg_fail,
@@ -26608,6 +26766,7 @@ mod tests {
         finish_rm_free_object(
             &mut node.gpu_nice,
             Some(&mut node.classes.events),
+            None,
             None,
             gpu,
             cl,
@@ -26691,6 +26850,7 @@ mod tests {
             &mut node.gpu_nice,
             Some(&mut node.classes.events),
             None,
+            None,
             gpu,
             cl_pre,
             dev_pre,
@@ -26760,6 +26920,7 @@ mod tests {
             &mut node.gpu_nice,
             Some(&mut node.classes.events),
             None,
+            None,
             gpu,
             cl_ok,
             dev_ok,
@@ -26779,6 +26940,7 @@ mod tests {
         finish_rm_free_object(
             &mut node.gpu_nice,
             Some(&mut node.classes.events),
+            None,
             None,
             gpu,
             cl_rm,
@@ -27491,14 +27653,15 @@ mod tests {
         let _ = step_retained_clients_async_budgeted_events_with(
             &mut node.gpu_nice,
             Some(&mut node.classes.events),
+            None,
             retained,
             None,
             RETRY_COOLDOWN_NS,
             RETAINED_PROBE_TIMEOUT_NS,
             &mut budget1,
             || 1_000,
-            |_gpu, _cl, _b| Ok(Some(1)),
-            |_gpu, _cl, _seq, _b| crate::ga10x_gsp::AsyncFreePoll::Pending,
+            |_mem, _gpu, _cl, _b| Ok(Some(1)),
+            |_mem, _gpu, _cl, _seq, _b| crate::ga10x_gsp::AsyncFreePoll::Pending,
             |_gpu, _seq| {},
         );
         assert!(node.classes.events.event(client, ev_a).is_some());
@@ -27511,14 +27674,15 @@ mod tests {
         let _ = step_retained_clients_async_budgeted_events_with(
             &mut node.gpu_nice,
             Some(&mut node.classes.events),
+            None,
             retained,
             None,
             RETRY_COOLDOWN_NS,
             RETAINED_PROBE_TIMEOUT_NS,
             &mut budget2,
             || 2_000,
-            |_gpu, _cl, _b| Err(crate::ga10x_gsp::EBUSY),
-            |gpu, cl, _seq, _b| {
+            |_mem, _gpu, _cl, _b| Err(crate::ga10x_gsp::EBUSY),
+            |_mem, gpu, cl, _seq, _b| {
                 if gpu == gpu_a {
                     mark_client_free_confirmed(gpu, cl);
                     crate::ga10x_gsp::AsyncFreePoll::Ready(Err(crate::ga10x_gsp::EBUSY))

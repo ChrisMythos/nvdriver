@@ -248,11 +248,48 @@ pub const GR_GLOBAL_VRAM_SLOTS: [(usize, usize); 6] = [
     (11, 0x18), // UNRESTRICTED_PRIV_ACCESS_MAP
 ];
 
-const fn checked_align_up(v: u64, a: u64) -> Option<u64> {
+pub const fn checked_align_up(v: u64, a: u64) -> Option<u64> {
+    if !a.is_power_of_two() {
+        return None;
+    }
     match v.checked_add(a - 1) {
         Some(s) => Some(s & !(a - 1)),
         None => None,
     }
+}
+
+/// Packs up to three per-TSG GR context buffers (`[MAIN, PM, PATCH]`) into one contiguous
+/// allocation whose sub-offsets are `GSP_PAGE`-aligned (`4 KiB`) and whose total byte size
+/// is rounded up to `gran` (e.g. `memory::FRAME`, `64 KiB`). Returns `Some((offsets, total))`
+/// or `None` when all sizes are zero, `gran` is invalid (`!is_power_of_two()` or `< GSP_PAGE`),
+/// or byte arithmetic overflows.
+pub const fn pack_gr_ctx_buffers(sizes: [u64; 3], gran: u64) -> Option<([u64; 3], u64)> {
+    if !gran.is_power_of_two() || gran < GSP_PAGE {
+        return None;
+    }
+    let mut offsets = [0u64; 3];
+    let mut cursor = 0u64;
+    let mut k = 0usize;
+    while k < 3 {
+        if sizes[k] != 0 {
+            let Some(aligned) = checked_align_up(sizes[k], GSP_PAGE) else {
+                return None;
+            };
+            offsets[k] = cursor;
+            cursor = match cursor.checked_add(aligned) {
+                Some(next) => next,
+                None => return None,
+            };
+        }
+        k += 1;
+    }
+    if cursor == 0 {
+        return None;
+    }
+    let Some(total) = checked_align_up(cursor, gran) else {
+        return None;
+    };
+    Some((offsets, total))
 }
 
 const fn checked_page_align(raw: u64) -> Option<u64> {
@@ -8499,6 +8536,28 @@ mod tests {
         assert_eq!(
             rd_calls, 1,
             "readback failure after aligned writes must propagate"
+        );
+    }
+
+    #[test]
+    fn pack_gr_ctx_buffers_ad102_partial_zero_and_overflow_cases() {
+        const GRAN: u64 = 0x1_0000;
+        assert_eq!(
+            pack_gr_ctx_buffers([0x237000, 0x18700, 0x6000], GRAN),
+            Some(([0, 0x237000, 0x250000], 0x260000))
+        );
+        assert_eq!(
+            pack_gr_ctx_buffers([0x100000, 0, 0x4000], GRAN),
+            Some(([0, 0, 0x100000], 0x110000))
+        );
+        assert_eq!(pack_gr_ctx_buffers([0, 0, 0], GRAN), None);
+        assert_eq!(pack_gr_ctx_buffers([0x1000, 0, 0], 0), None);
+        assert_eq!(pack_gr_ctx_buffers([0x1000, 0, 0], 0x3000), None);
+        assert_eq!(pack_gr_ctx_buffers([0x1000, 0, 0], 0x800), None);
+        assert_eq!(pack_gr_ctx_buffers([u64::MAX, 0, 0], GRAN), None);
+        assert_eq!(
+            pack_gr_ctx_buffers([0x10_0000, u64::MAX - 0xfff, 0], GRAN),
+            None
         );
     }
 }
