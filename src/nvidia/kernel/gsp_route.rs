@@ -1056,7 +1056,7 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
         }
     }
     match gpu_nice {
-        Some(tbl) => tbl.remove_gpu(gpu),
+        Some(tbl) => tbl.clear_gpu_scheduling(gpu),
         None => unsafe { crate::rmapi_node::on_gsp_gpu_teardown(gpu) },
     }
 }

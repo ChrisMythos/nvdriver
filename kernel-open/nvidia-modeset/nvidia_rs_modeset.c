@@ -121,6 +121,8 @@ extern u32 nv_rs_modeset_gsp_bind_ctxdma(u32 gpu_id, u32 h_client, u32 h_channel
 extern u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu_id, u32 h_client, u32 h_class,
 					    u32 h_instance);
 extern void nv_rs_irq_stats_dump(void);
+/* Exported by nvidia_rs.ko (rmapi_node.c, EXPORT_SYMBOL_GPL). */
+extern void nv_rs_gpu_nice_set_drm_master(u32 gpu_id, u32 pid, u64 start_time);
 extern int nv_rs_modeset_plan_dp_dsc(const u8 *dp_caps_raw, u32 dp_caps_len,
 				     const u8 *sink_dpcd_60, u32 sink_dpcd_60_len,
 				     const void *mode, void *out_plan);
@@ -9464,6 +9466,11 @@ static u32 kms_get_ready_head_mask(struct nv_rs_kms_device *dev)
 	return mask;
 }
 
+static void kms_set_drm_master(u32 gpu_id, u32 pid, u64 start_time)
+{
+	nv_rs_gpu_nice_set_drm_master(gpu_id, pid, start_time);
+}
+
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size)
 {
@@ -9508,6 +9515,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->revoke_permissions      = kms_revoke_permissions;
 	out_ops->release_issuer_permissions = kms_release_issuer_permissions;
 	out_ops->prepare_scanout         = kms_prepare_scanout;
+	out_ops->set_drm_master          = kms_set_drm_master;
 	out_ops->abi_version             = NV_RS_KMS_ABI_VERSION;
 	out_ops->ops_size                = (u32)sizeof(*out_ops);
 	out_ops->readonly_probe          = readonly_probe ? 1U : 0U;

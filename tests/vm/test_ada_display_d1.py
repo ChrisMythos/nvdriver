@@ -1566,6 +1566,7 @@ static int kms_grant_permissions(struct nv_rs_kms_device *d, u64 i, s32 f, u32 p
 static int kms_revoke_permissions(struct nv_rs_kms_device *d, u64 i, u32 p, u32 t) {{ (void)d; (void)i; (void)p; (void)t; return 0; }}
 static void kms_release_issuer_permissions(u64 i) {{ (void)i; }}
 static int kms_prepare_scanout(struct nv_rs_kms_device *d, struct nv_rs_kms_memory *m) {{ (void)d; (void)m; return 0; }}
+static void kms_set_drm_master(u32 g, u32 p, u64 t) {{ (void)g; (void)p; (void)t; }}
 static struct nv_rs_kms_memory *kms_import_dmabuf_dma(struct nv_rs_kms_device *d, u64 a, u64 s, u8 b) {{ (void)d; (void)a; (void)s; (void)b; return NULL; }}
 static int kms_quiesce_device(struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
 static int kms_wait_head_latched(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return 0; }}

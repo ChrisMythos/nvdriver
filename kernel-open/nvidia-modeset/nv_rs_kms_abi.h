@@ -343,6 +343,7 @@ struct nv_rs_kms_ops {
 	void (*release_issuer_permissions)(u64 issuer_id);
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
+	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
 
 	/* ABI v2 extensions (appended to preserve v1 prefix offsets): */
 	u32 abi_version;
