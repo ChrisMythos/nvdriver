@@ -439,6 +439,7 @@ struct nv_rs_drm_crtc {
 	u32 color_retry_attempts;
 	bool pending_color_valid;
 	struct drm_pending_vblank_event *pending_flip_event;
+	struct drm_framebuffer *hw_scanout_fb;
 	struct drm_framebuffer *pending_flip_old_fbs[NV_RS_CRTC_MAX_PENDING_FLIP_FBS];
 	u32 pending_flip_old_fb_count;
 	struct delayed_work flip_latch_work;
@@ -3894,6 +3895,58 @@ static void nv_rs_crtc_put_flip_old_fbs(struct drm_framebuffer **fbs, u32 count)
 	}
 }
 
+/* Track a driver-held reference to the framebuffer last accepted by the Window
+ * channel (separate from pending_flip_old_fbs). When a newer framebuffer is
+ * accepted while Window idle is not yet confirmed, pin the displaced scanout FB
+ * into pending_flip_old_fbs before dropping its hw_scanout_fb slot. */
+static struct drm_framebuffer *
+nv_rs_crtc_swap_hw_scanout_fb_locked(struct nv_rs_drm_crtc *nv_crtc,
+				     struct drm_framebuffer *new_fb,
+				     bool win_idle)
+{
+	struct drm_framebuffer *prev = nv_crtc->hw_scanout_fb;
+
+	if (new_fb == prev)
+		return NULL;
+	if (prev && !win_idle)
+		nv_rs_crtc_pin_flip_old_fb_locked(nv_crtc, prev);
+	if (new_fb)
+		drm_framebuffer_get(new_fb);
+	nv_crtc->hw_scanout_fb = new_fb;
+	return prev;
+}
+
+static struct drm_framebuffer *
+nv_rs_crtc_try_release_hw_scanout_fb_locked(struct nv_rs_drm_device *nv_dev,
+					    struct nv_rs_drm_crtc *nv_crtc,
+					    int idle_rc)
+{
+	struct drm_framebuffer *hw_fb = NULL;
+
+	if (!nv_crtc->hw_scanout_fb)
+		return NULL;
+	if (!nv_dev->kms_dev || !nv_kms.commit_head ||
+	    (idle_rc != 0 && idle_rc != -EAGAIN)) {
+		hw_fb = nv_crtc->hw_scanout_fb;
+		nv_crtc->hw_scanout_fb = NULL;
+		return hw_fb;
+	}
+	if (idle_rc == 0) {
+		struct nv_rs_kms_head_commit dis;
+		int dis_rc;
+
+		memset(&dis, 0, sizeof(dis));
+		dis.head = nv_crtc->head;
+		dis.enable = 0;
+		dis_rc = nv_kms.commit_head(nv_dev->kms_dev, &dis);
+		if (dis_rc == 0 || dis_rc == -ENODEV) {
+			hw_fb = nv_crtc->hw_scanout_fb;
+			nv_crtc->hw_scanout_fb = NULL;
+		}
+	}
+	return hw_fb;
+}
+
 static struct drm_pending_vblank_event *
 nv_rs_crtc_take_pending_flip_event_locked(struct drm_crtc *crtc)
 {
@@ -4033,6 +4086,7 @@ static void nv_rs_crtc_flip_latch_work_fn(struct work_struct *work)
 	struct nv_rs_drm_device *nv_dev = crtc->dev ? to_nv_drm_dev(crtc->dev) : NULL;
 	struct drm_pending_vblank_event *ev = NULL;
 	struct drm_framebuffer *old_fbs[NV_RS_CRTC_MAX_PENDING_FLIP_FBS];
+	struct drm_framebuffer *hw_fb = NULL;
 	u32 old_fb_count = 0;
 	unsigned long flags;
 	bool file_closed = false;
@@ -4044,7 +4098,8 @@ static void nv_rs_crtc_flip_latch_work_fn(struct work_struct *work)
 		return;
 	mutex_lock(&nv_crtc->cursor_lock);
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
-	if (!nv_crtc->pending_flip_event && nv_crtc->pending_flip_old_fb_count == 0) {
+	if (!nv_crtc->pending_flip_event && nv_crtc->pending_flip_old_fb_count == 0 &&
+	    !(READ_ONCE(nv_dev->removing) && nv_crtc->hw_scanout_fb)) {
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		mutex_unlock(&nv_crtc->cursor_lock);
 		return;
@@ -4053,17 +4108,27 @@ static void nv_rs_crtc_flip_latch_work_fn(struct work_struct *work)
 		file_closed = (nv_crtc->pending_flip_event->base.file_priv == NULL);
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 
-	if (READ_ONCE(nv_dev->removing) || !nv_dev->kms_dev) {
+	if (!nv_dev->kms_dev) {
 		ev = nv_rs_crtc_take_pending_flip_event_locked(crtc);
 		old_fb_count = nv_rs_crtc_take_flip_old_fbs_locked(nv_crtc, old_fbs);
+		hw_fb = nv_crtc->hw_scanout_fb;
+		nv_crtc->hw_scanout_fb = NULL;
 		cancel_rc = -ENODEV;
 		mutex_unlock(&nv_crtc->cursor_lock);
 		if (ev)
 			nv_rs_crtc_cancel_failed_event(crtc, ev, cancel_rc);
 		nv_rs_crtc_put_flip_old_fbs(old_fbs, old_fb_count);
+		if (hw_fb)
+			drm_framebuffer_put(hw_fb);
 		return;
 	}
-	if (file_closed) {
+	if (READ_ONCE(nv_dev->removing)) {
+		/* Cancel any pending completion event immediately on removal,
+		 * but keep pinned FBs until Window idle / confirmed disable /
+		 * permanent error so scanout memory is never freed early. */
+		ev = nv_rs_crtc_take_pending_flip_event_locked(crtc);
+		cancel_rc = -ENODEV;
+	} else if (file_closed) {
 		/* Cancel the closed client's event immediately, but keep polling
 		 * until Window latch confirms before dropping pending_flip_old_fbs. */
 		ev = nv_rs_crtc_take_pending_flip_event_locked(crtc);
@@ -4076,6 +4141,13 @@ static void nv_rs_crtc_flip_latch_work_fn(struct work_struct *work)
 			deliver = (ev != NULL);
 		}
 		old_fb_count = nv_rs_crtc_take_flip_old_fbs_locked(nv_crtc, old_fbs);
+		if (READ_ONCE(nv_dev->removing) && nv_crtc->hw_scanout_fb) {
+			hw_fb = nv_rs_crtc_try_release_hw_scanout_fb_locked(nv_dev, nv_crtc, 0);
+			if (nv_crtc->hw_scanout_fb &&
+			    !READ_ONCE(nv_rs_drm_exiting) && nv_rs_fence_wq)
+				queue_delayed_work(nv_rs_fence_wq, &nv_crtc->flip_latch_work,
+						   msecs_to_jiffies(2));
+		}
 		mutex_unlock(&nv_crtc->cursor_lock);
 		if (ev) {
 			if (deliver) {
@@ -4087,10 +4159,13 @@ static void nv_rs_crtc_flip_latch_work_fn(struct work_struct *work)
 			}
 		}
 		nv_rs_crtc_put_flip_old_fbs(old_fbs, old_fb_count);
+		if (hw_fb)
+			drm_framebuffer_put(hw_fb);
 		return;
 	}
-	if (rc == -EAGAIN && !READ_ONCE(nv_dev->removing) && nv_rs_fence_wq &&
-	    (nv_crtc->pending_flip_event || nv_crtc->pending_flip_old_fb_count > 0)) {
+	if (rc == -EAGAIN && !READ_ONCE(nv_rs_drm_exiting) && nv_rs_fence_wq &&
+	    (nv_crtc->pending_flip_event || nv_crtc->pending_flip_old_fb_count > 0 ||
+	     (READ_ONCE(nv_dev->removing) && nv_crtc->hw_scanout_fb))) {
 		queue_delayed_work(nv_rs_fence_wq, &nv_crtc->flip_latch_work,
 				   msecs_to_jiffies(2));
 		mutex_unlock(&nv_crtc->cursor_lock);
@@ -4098,15 +4173,24 @@ static void nv_rs_crtc_flip_latch_work_fn(struct work_struct *work)
 			nv_rs_crtc_cancel_failed_event(crtc, ev, cancel_rc);
 		return;
 	}
-	if (!ev) {
+	if (rc != -EAGAIN) {
+		if (!ev) {
+			ev = nv_rs_crtc_take_pending_flip_event_locked(crtc);
+			cancel_rc = rc;
+		}
+		old_fb_count = nv_rs_crtc_take_flip_old_fbs_locked(nv_crtc, old_fbs);
+		if (READ_ONCE(nv_dev->removing))
+			hw_fb = nv_rs_crtc_try_release_hw_scanout_fb_locked(nv_dev, nv_crtc, rc);
+	} else if (!ev) {
 		ev = nv_rs_crtc_take_pending_flip_event_locked(crtc);
-		cancel_rc = rc;
+		cancel_rc = -ENODEV;
 	}
-	old_fb_count = nv_rs_crtc_take_flip_old_fbs_locked(nv_crtc, old_fbs);
 	mutex_unlock(&nv_crtc->cursor_lock);
 	if (ev)
 		nv_rs_crtc_cancel_failed_event(crtc, ev, cancel_rc);
 	nv_rs_crtc_put_flip_old_fbs(old_fbs, old_fb_count);
+	if (hw_fb)
+		drm_framebuffer_put(hw_fb);
 }
 
 static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
@@ -4124,6 +4208,7 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct drm_pending_vblank_event *pending_color = NULL;
 	struct drm_pending_vblank_event *pending_flip = NULL;
 	struct drm_framebuffer *pending_flip_fbs[NV_RS_CRTC_MAX_PENDING_FLIP_FBS];
+	struct drm_framebuffer *hw_fb = NULL;
 	u32 pending_flip_fb_count = 0;
 	struct nv_rs_kms_head_commit commit;
 	int disable_rc = 0;
@@ -4154,15 +4239,34 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, disable_rc);
 	}
-	if (disable_rc == 0 || !nv_dev->kms_dev || !nv_kms.poll_win_idle ||
-	    nv_kms.poll_win_idle(nv_dev->kms_dev, nv_crtc->head) != -EAGAIN) {
+	if (disable_rc == 0 || !nv_dev->kms_dev || disable_rc == -ENODEV) {
 		pending_flip = nv_rs_crtc_take_pending_flip_event_locked(crtc);
 		pending_flip_fb_count =
 			nv_rs_crtc_take_flip_old_fbs_locked(nv_crtc, pending_flip_fbs);
-	} else if (!READ_ONCE(nv_dev->removing) && nv_rs_fence_wq &&
-		   (nv_crtc->pending_flip_event || nv_crtc->pending_flip_old_fb_count > 0)) {
-		queue_delayed_work(nv_rs_fence_wq, &nv_crtc->flip_latch_work,
-				   msecs_to_jiffies(2));
+		hw_fb = nv_crtc->hw_scanout_fb;
+		nv_crtc->hw_scanout_fb = NULL;
+	} else {
+		int idle_rc = nv_kms.poll_win_idle ?
+			nv_kms.poll_win_idle(nv_dev->kms_dev, nv_crtc->head) : 0;
+
+		if (idle_rc != -EAGAIN) {
+			pending_flip = nv_rs_crtc_take_pending_flip_event_locked(crtc);
+			pending_flip_fb_count =
+				nv_rs_crtc_take_flip_old_fbs_locked(nv_crtc, pending_flip_fbs);
+			if (idle_rc != 0) {
+				hw_fb = nv_crtc->hw_scanout_fb;
+				nv_crtc->hw_scanout_fb = NULL;
+			}
+		} else if (READ_ONCE(nv_dev->removing)) {
+			pending_flip = nv_rs_crtc_take_pending_flip_event_locked(crtc);
+		}
+		if (!READ_ONCE(nv_rs_drm_exiting) && nv_rs_fence_wq &&
+		    (nv_crtc->pending_flip_event ||
+		     nv_crtc->pending_flip_old_fb_count > 0 ||
+		     (READ_ONCE(nv_dev->removing) && nv_crtc->hw_scanout_fb))) {
+			queue_delayed_work(nv_rs_fence_wq, &nv_crtc->flip_latch_work,
+					   msecs_to_jiffies(2));
+		}
 	}
 	WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 	mutex_unlock(&nv_crtc->cursor_lock);
@@ -4171,6 +4275,8 @@ static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 		nv_rs_crtc_cancel_failed_event(crtc, pending_flip,
 					       disable_rc ? disable_rc : -ECANCELED);
 	nv_rs_crtc_put_flip_old_fbs(pending_flip_fbs, pending_flip_fb_count);
+	if (hw_fb)
+		drm_framebuffer_put(hw_fb);
 	drm_crtc_vblank_off(crtc);
 	if (crtc->state && !crtc->state->active && crtc->state->event) {
 		unsigned long flags;
@@ -4279,6 +4385,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 	int head_commit_rc = 0;
 	int color_rc = 0;
 	bool head_applied = true;
+	bool had_prev_hw_fb = false;
 	bool color_requested = false;
 	bool flip_failed = false;
 	struct drm_pending_vblank_event *settled_flip = NULL;
@@ -4384,13 +4491,16 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 		}
 		{
+			struct drm_framebuffer *new_fb = (ps && ps->fb) ? ps->fb : NULL;
+			struct drm_framebuffer *old_hw_fb = NULL;
 			int tries;
 			bool any_submitted = false;
 			bool any_scanout_applied = false;
 			bool pin_slots_full = false;
+			bool win_idle = false;
 
-			if (commit.tearing != 0 &&
-			    nv_crtc->pending_flip_old_fb_count >= NV_RS_CRTC_MAX_PENDING_FLIP_FBS) {
+			if (nv_crtc->pending_flip_old_fb_count >= NV_RS_CRTC_MAX_PENDING_FLIP_FBS &&
+			    (!nv_crtc->hw_scanout_fb || new_fb != nv_crtc->hw_scanout_fb)) {
 				if (!nv_kms.poll_win_idle ||
 				    nv_kms.poll_win_idle(nv_dev->kms_dev, nv_crtc->head) == 0) {
 					settled_flip =
@@ -4401,7 +4511,8 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				} else {
 					/* Every deferred FB pin slot is occupied while earlier
 					 * Window updates have not latched yet: refuse submission
-					 * instead of dropping an earlier pinned FB. */
+					 * instead of dropping an earlier pinned FB. hw_scanout_fb
+					 * retains the driver reference to the FB still on Window. */
 					pin_slots_full = true;
 					head_commit_rc = -EBUSY;
 					head_applied = false;
@@ -4420,9 +4531,21 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				}
 				head_applied = any_scanout_applied;
 			}
+			if (head_commit_rc == 0 && head_applied &&
+			    (!nv_kms.poll_win_idle ||
+			     nv_kms.poll_win_idle(nv_dev->kms_dev, nv_crtc->head) == 0))
+				win_idle = true;
 			if (head_applied) {
 				nv_crtc->vrr_enabled = want_vrr;
 				nv_crtc->vrr_submitted = want_vrr;
+				had_prev_hw_fb = (nv_crtc->hw_scanout_fb != NULL);
+				old_hw_fb = nv_rs_crtc_swap_hw_scanout_fb_locked(
+					nv_crtc, new_fb, win_idle);
+				if (!win_idle && nv_crtc->pending_flip_old_fb_count > 0 &&
+				    !READ_ONCE(nv_rs_drm_exiting) && nv_rs_fence_wq)
+					mod_delayed_work(nv_rs_fence_wq,
+							 &nv_crtc->flip_latch_work,
+							 msecs_to_jiffies(2));
 			} else if (any_submitted && want_vrr) {
 				/* Core accepted a VRR enable before timing out without a Window
 				 * submission; KMS retains VRR setup + hw_vrr_dirty so capability
@@ -4433,9 +4556,7 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
 					   (commit.cursor_mem && cs && cs->fb) ?
 					   cs->fb->base.id : 0);
-				if (head_applied &&
-				    (!nv_kms.poll_win_idle ||
-				     nv_kms.poll_win_idle(nv_dev->kms_dev, nv_crtc->head) == 0)) {
+				if (win_idle) {
 					if (!settled_flip)
 						settled_flip =
 							nv_rs_crtc_take_pending_flip_event_locked(
@@ -4452,14 +4573,16 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
 						    commit.head, head_commit_rc);
 			}
+			mutex_unlock(&nv_crtc->cursor_lock);
+			if (settled_flip) {
+				spin_lock_irqsave(&crtc->dev->event_lock, flags);
+				drm_crtc_send_vblank_event(crtc, settled_flip);
+				spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+			}
+			nv_rs_crtc_put_flip_old_fbs(settled_flip_fbs, settled_flip_fb_count);
+			if (old_hw_fb)
+				drm_framebuffer_put(old_hw_fb);
 		}
-		mutex_unlock(&nv_crtc->cursor_lock);
-		if (settled_flip) {
-			spin_lock_irqsave(&crtc->dev->event_lock, flags);
-			drm_crtc_send_vblank_event(crtc, settled_flip);
-			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-		}
-		nv_rs_crtc_put_flip_old_fbs(settled_flip_fbs, settled_flip_fb_count);
 	}
 
 	flip_failed = (head_commit_rc != 0 &&
@@ -4552,22 +4675,22 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 			defer_event_only = (!ev->base.fence && ev->base.file_priv != NULL);
 			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		}
-		if (defer_event_only || old_fb) {
+		if (defer_event_only || (!had_prev_hw_fb && old_fb)) {
 			mutex_lock(&nv_crtc->cursor_lock);
-			if (!READ_ONCE(nv_dev->removing) && nv_rs_fence_wq) {
-				if (old_fb)
-					nv_rs_crtc_pin_flip_old_fb_locked(nv_crtc, old_fb);
-				if (defer_event_only) {
-					spin_lock_irqsave(&crtc->dev->event_lock, flags);
-					stale_flip = nv_crtc->pending_flip_event;
-					nv_crtc->pending_flip_event = ev;
-					crtc_state->event = NULL;
-					spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-				}
+			if (!had_prev_hw_fb && old_fb)
+				nv_rs_crtc_pin_flip_old_fb_locked(nv_crtc, old_fb);
+			if (defer_event_only && !READ_ONCE(nv_dev->removing) && nv_rs_fence_wq) {
+				spin_lock_irqsave(&crtc->dev->event_lock, flags);
+				stale_flip = nv_crtc->pending_flip_event;
+				nv_crtc->pending_flip_event = ev;
+				crtc_state->event = NULL;
+				spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+			}
+			if ((nv_crtc->pending_flip_event || nv_crtc->pending_flip_old_fb_count > 0) &&
+			    !READ_ONCE(nv_rs_drm_exiting) && nv_rs_fence_wq)
 				mod_delayed_work(nv_rs_fence_wq,
 						 &nv_crtc->flip_latch_work,
 						 msecs_to_jiffies(2));
-			}
 			mutex_unlock(&nv_crtc->cursor_lock);
 			if (stale_flip)
 				nv_rs_crtc_cancel_failed_event(crtc, stale_flip, -ECANCELED);
@@ -5271,21 +5394,51 @@ static void nv_rs_drm_cancel_async_work(struct nv_rs_drm_device *nv_dev)
 		struct drm_pending_vblank_event *pending_color = NULL;
 		struct drm_pending_vblank_event *pending_flip = NULL;
 		struct drm_framebuffer *pending_flip_fbs[NV_RS_CRTC_MAX_PENDING_FLIP_FBS];
+		struct drm_framebuffer *hw_fb = NULL;
 		u32 pending_flip_fb_count = 0;
+		bool self_flip_work = (current_work() == &nv_crtc->flip_latch_work.work);
 
 		cancel_delayed_work_sync(&nv_crtc->color_retry_work);
-		cancel_delayed_work_sync(&nv_crtc->flip_latch_work);
+		if (!self_flip_work)
+			cancel_delayed_work_sync(&nv_crtc->flip_latch_work);
 		mutex_lock(&nv_crtc->cursor_lock);
 		nv_rs_crtc_clear_pending_color_locked(nv_crtc);
 		pending_color = nv_rs_crtc_take_pending_color_event_locked(&nv_crtc->base);
 		pending_flip = nv_rs_crtc_take_pending_flip_event_locked(&nv_crtc->base);
-		pending_flip_fb_count =
-			nv_rs_crtc_take_flip_old_fbs_locked(nv_crtc, pending_flip_fbs);
+		if (nv_crtc->pending_flip_old_fb_count > 0 || nv_crtc->hw_scanout_fb) {
+			if (!nv_dev->kms_dev) {
+				pending_flip_fb_count =
+					nv_rs_crtc_take_flip_old_fbs_locked(
+						nv_crtc, pending_flip_fbs);
+				hw_fb = nv_crtc->hw_scanout_fb;
+				nv_crtc->hw_scanout_fb = NULL;
+			} else {
+				int idle_rc = nv_kms.poll_win_idle ?
+					nv_kms.poll_win_idle(nv_dev->kms_dev, nv_crtc->head) : 0;
+
+				if (idle_rc != -EAGAIN) {
+					pending_flip_fb_count =
+						nv_rs_crtc_take_flip_old_fbs_locked(
+							nv_crtc, pending_flip_fbs);
+					hw_fb = nv_rs_crtc_try_release_hw_scanout_fb_locked(
+						nv_dev, nv_crtc, idle_rc);
+				}
+				if ((nv_crtc->pending_flip_old_fb_count > 0 ||
+				     nv_crtc->hw_scanout_fb) &&
+				    !READ_ONCE(nv_rs_drm_exiting) && nv_rs_fence_wq) {
+					queue_delayed_work(nv_rs_fence_wq,
+							   &nv_crtc->flip_latch_work,
+							   msecs_to_jiffies(2));
+				}
+			}
+		}
 		mutex_unlock(&nv_crtc->cursor_lock);
 		nv_rs_crtc_settle_color_event(&nv_crtc->base, pending_color, true, -ENODEV);
 		if (pending_flip)
 			nv_rs_crtc_cancel_failed_event(&nv_crtc->base, pending_flip, -ENODEV);
 		nv_rs_crtc_put_flip_old_fbs(pending_flip_fbs, pending_flip_fb_count);
+		if (hw_fb)
+			drm_framebuffer_put(hw_fb);
 	}
 }
 
@@ -5491,10 +5644,11 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 	if (!nv_dev)
 		return;
 	if (nv_dev->dev) {
+		WRITE_ONCE(nv_dev->removing, true);
 		drm_dev_unplug(nv_dev->dev);
-		nv_rs_drm_cancel_async_work(nv_dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(nv_dev->dev);
+		nv_rs_drm_cancel_async_work(nv_dev);
 		/* Final cleanup of mode_config, kms_dev, pdev, plat_dev, and nv_dev
 		 * runs in nv_rs_drm_release() once the last DRM reference is dropped. */
 		drm_dev_put(nv_dev->dev);
@@ -5549,9 +5703,9 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
 	if (dev) {
 		drm_dev_unplug(dev);
-		nv_rs_drm_cancel_async_work(found);
 		if (modeset)
 			drm_atomic_helper_shutdown(dev);
+		nv_rs_drm_cancel_async_work(found);
 	}
 
 	mutex_lock(&nv_rs_drm_list_lock);
@@ -5703,7 +5857,7 @@ static void __exit nv_rs_drm_exit(void)
 	LIST_HEAD(to_free);
 
 	mutex_lock(&nv_rs_drm_reg_lock);
-	nv_rs_drm_exiting = true;
+	WRITE_ONCE(nv_rs_drm_exiting, true);
 	mutex_unlock(&nv_rs_drm_reg_lock);
 
 	/*
