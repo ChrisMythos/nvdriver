@@ -989,6 +989,9 @@ struct nv_rs_kms_retained_luts {
 	struct list_head link;
 	u32 gpu_id;
 	u32 h_client;
+	bool retiring;
+	bool root_confirmed;
+	u64 retire_gen;
 	struct nv_rs_modeset_dma_buf bufs[NV_RS_KMS_MAX_HEADS];
 	u64 vram_tokens[NV_RS_KMS_MAX_HEADS];
 	struct nv_rs_modeset_parked_vram *vram_parks[NV_RS_KMS_MAX_HEADS];
@@ -3104,8 +3107,16 @@ static void kms_release_retained_luts_for_root(u32 gpu_id, u32 h_client)
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry_safe(r, tmp, &nv_rs_retained_lut_list, link) {
 		if (r->gpu_id == gpu_id && r->h_client == h_client) {
-			list_del_init(&r->link);
-			list_add_tail(&r->link, &matched);
+			if (r->retiring) {
+				/* A concurrent kms_retire_retained_luts() pass is
+				 * probing this record outside nv_rs_kms_lock; mark it
+				 * confirmed so that pass settles and frees it upon
+				 * reacquiring the lock instead of republishing it. */
+				r->root_confirmed = true;
+			} else {
+				list_del_init(&r->link);
+				list_add_tail(&r->link, &matched);
+			}
 		}
 	}
 	mutex_unlock(&nv_rs_kms_lock);
@@ -3118,29 +3129,46 @@ static void kms_release_retained_luts_for_root(u32 gpu_id, u32 h_client)
 
 static void kms_retire_retained_luts(void)
 {
-	LIST_HEAD(pending);
-	LIST_HEAD(still_live);
-	struct nv_rs_kms_retained_luts *r, *tmp;
+	static u64 retire_gen;
+	u64 gen;
 
 	mutex_lock(&nv_rs_kms_lock);
-	list_splice_init(&nv_rs_retained_lut_list, &pending);
+	gen = ++retire_gen;
+	if (gen == 0ULL)
+		gen = ++retire_gen;
 	mutex_unlock(&nv_rs_kms_lock);
 
-	list_for_each_entry_safe(r, tmp, &pending, link) {
-		u32 st = kms_rm_free_status(r->h_client, 0, r->h_client);
+	for (;;) {
+		struct nv_rs_kms_retained_luts *r, *target = NULL;
+		u32 h_client = 0U, st;
+		bool settled;
 
-		list_del_init(&r->link);
-		if (st == 0U || st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */) {
-			kms_free_retained_luts(r);
-		} else {
-			list_add_tail(&r->link, &still_live);
-		}
-	}
-
-	if (!list_empty(&still_live)) {
 		mutex_lock(&nv_rs_kms_lock);
-		list_splice_tail(&still_live, &nv_rs_retained_lut_list);
+		list_for_each_entry(r, &nv_rs_retained_lut_list, link) {
+			if (r->retiring || r->retire_gen == gen)
+				continue;
+			target = r;
+			target->retiring = true;
+			target->retire_gen = gen;
+			h_client = target->h_client;
+			break;
+		}
 		mutex_unlock(&nv_rs_kms_lock);
+		if (!target)
+			break;
+
+		st = (h_client == 0U) ? 0U : kms_rm_free_status(h_client, 0, h_client);
+
+		mutex_lock(&nv_rs_kms_lock);
+		target->retiring = false;
+		settled = (st == 0U || st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */ ||
+			   target->root_confirmed);
+		if (settled)
+			list_del_init(&target->link);
+		mutex_unlock(&nv_rs_kms_lock);
+
+		if (settled)
+			kms_free_retained_luts(target);
 	}
 }
 
