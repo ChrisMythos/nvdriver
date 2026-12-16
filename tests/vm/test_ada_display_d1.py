@@ -546,6 +546,7 @@ int run_tests(void) {
         # Scanout pinning & emergency quiesce on failed head disable / teardown
         teardown_ret = extract_function(drm, "static void nv_rs_drm_teardown_retained(")
         destroy_fn = extract_function(drm, "static void nv_rs_drm_destroy_device(")
+        unplug_fn = extract_function(drm, "static void nv_rs_drm_unplug_locked(")
         remove_fn = extract_function(drm, "static void nv_rs_drm_cb_gpu_remove(")
         postclose_fn = extract_function(drm, "static void nv_rs_drm_postclose(")
         retry_dis_fn = extract_function(drm, "static bool nv_rs_crtc_retry_pending_disable(")
@@ -555,7 +556,8 @@ int run_tests(void) {
         alloc_dev_fn = extract_function(ms, "static long nv_rs_modeset_alloc_device(")
         self.assertIn("nv_kms.quiesce_device(", teardown_ret)
         self.assertIn("nv_rs_drm_teardown_retained(", destroy_fn)
-        self.assertIn("nv_rs_drm_teardown_retained(", remove_fn)
+        self.assertIn("nv_rs_drm_teardown_retained(", unplug_fn)
+        self.assertIn("nv_rs_drm_unplug_locked(", remove_fn)
         self.assertIn("nv_rs_crtc_retry_pending_disable(", postclose_fn)
         self.assertIn("nv_rs_crtc_retry_pending_disable(", retry_act_fn)
         self.assertIn("drm_modeset_lock(&nv_crtc->base.mutex, NULL)", retry_dis_fn)
@@ -622,8 +624,8 @@ int run_tests(void) {
             destroy_fn.index("WRITE_ONCE(nv_dev->shutdown_done, true);"),
         )
         self.assertLess(
-            remove_fn.index("drm_atomic_helper_shutdown(dev);"),
-            remove_fn.index("WRITE_ONCE(found->shutdown_done, true);"),
+            unplug_fn.index("drm_atomic_helper_shutdown(dev);"),
+            unplug_fn.index("WRITE_ONCE(found->shutdown_done, true);"),
         )
         self.assertIn("READ_ONCE(nv_dev->shutdown_done)", postclose_fn)
         self.assertIn("READ_ONCE(nv_dev->shutdown_done)", rel_prime)
@@ -4877,7 +4879,7 @@ struct nv_rs_kms_device {{
     u64 retire_seq;
     bool retiring;
     u32 refcount, gpu_id, h_client, num_heads, fb_slot_next;
-    bool rm_open, rm_disp_ready, hw_channels_ready, core_ch_ready, notify_ready;
+    bool rm_open, is_placeholder, rm_disp_ready, hw_channels_ready, core_ch_ready, notify_ready;
     bool hw_quiescing, hw_retired, hw_teardown_unconfirmed, pci_removed;
     int teardown_lock, conn_probe_lock;
     bool deferred_free_closing;

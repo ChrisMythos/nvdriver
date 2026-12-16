@@ -3334,7 +3334,7 @@ struct nv_rs_kms_device {{
     u64 retire_seq;
     bool retiring;
     u32 refcount, gpu_id, h_client, num_heads;
-    bool rm_open, hw_channels_ready;
+    bool rm_open, is_placeholder, hw_channels_ready;
     bool pci_removed, hw_retired, hw_quiescing, hw_teardown_unconfirmed;
     u32 fb_slot_next;
     mutex_t teardown_lock;

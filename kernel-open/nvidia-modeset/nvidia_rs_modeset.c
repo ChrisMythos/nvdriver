@@ -962,6 +962,7 @@ struct nv_rs_kms_device {
 	u32 gpu_id;
 	u32 h_client;
 	bool rm_open;
+	bool is_placeholder;
 	bool rm_disp_ready;
 	bool hw_channels_ready;
 	/* The core channel object exists, whether or not its initialization
@@ -2346,11 +2347,19 @@ static void kms_deferred_free_work_fn(struct work_struct *work);
 static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 {
 	struct nv_rs_kms_device *dev, *existing;
+	struct nv_rs_kms_gpu_caps probe_caps;
+	bool gpu_bound;
 	bool settled;
 	int i, rc;
 
 	if (!out_dev)
 		return -EINVAL;
+
+	/* Probe outside nv_rs_kms_lock (queries nvidia_rs under nv_rs_rmapi_lock)
+	 * so a GPU bound after a placeholder was opened never reuses the placeholder
+	 * (#1674). */
+	gpu_bound = (gpu_id != 0 &&
+		     nv_rs_modeset_query_gpu_caps(gpu_id, &probe_caps) == 0);
 
 	/* Fast path for an already-live device runs without nv_rs_kms_open_lock
 	 * so opens on an active GPU never block behind another GPU's RM init or
@@ -2362,7 +2371,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
 			    !existing->pci_removed && !existing->hw_retired &&
-			    !existing->hw_quiescing && !existing->hw_teardown_unconfirmed) {
+			    !existing->hw_quiescing && !existing->hw_teardown_unconfirmed &&
+			    !(gpu_bound && existing->is_placeholder)) {
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
 				existing->refcount++;
@@ -2389,7 +2399,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 			if (existing->gpu_id == gpu_id && existing->refcount > 0 &&
 			    !existing->pci_removed && !existing->hw_retired &&
-			    !existing->hw_quiescing && !existing->hw_teardown_unconfirmed) {
+			    !existing->hw_quiescing && !existing->hw_teardown_unconfirmed &&
+			    !(gpu_bound && existing->is_placeholder)) {
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
 				existing->refcount++;
@@ -2525,6 +2536,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			}
 		} else {
 			/* Fallback defaults for non-registered / synthetic PCI device. */
+			dev->is_placeholder = true;
 			dev->caps.gpu_id = gpu_id;
 			dev->caps.display_present = 1;
 			dev->caps.max_heads = 2;
