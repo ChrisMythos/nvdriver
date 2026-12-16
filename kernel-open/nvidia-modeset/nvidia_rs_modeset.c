@@ -3744,7 +3744,8 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 		}
 
 		{
-			bool has_unconfirmed = (unquiesced_mask != 0U) ||
+			bool has_unconfirmed = (h_client != 0U) ||
+					       (unquiesced_mask != 0U) ||
 					       (unconfirmed_scanout_mask != 0U) ||
 					       (dev->core_pb.os_handle != NULL) ||
 					       !list_empty(&retained_mem);
@@ -7893,6 +7894,7 @@ static int kms_hw_disable_head_commit(struct nv_rs_kms_device *dev, u32 head,
 			hs->hw_win_blanked = true;
 			hs->hw_ilut_armed = false;
 			hs->hw_ilut_dirty = false;
+			hs->hw_win_latch_pending = false;
 		}
 		if (hs->hw_crc_disarm_pending &&
 		    !kms_hw_disarm_crc_sync(dev, head, hbase, core_ctrl)) {
@@ -8356,6 +8358,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_win_blanked = true;
 			hs->hw_ilut_armed = false;
 			hs->hw_ilut_dirty = false;
+			hs->hw_win_latch_pending = false;
 		}
 
 		/* Reserve Step-2 Window flip room and Core modeset (+ DSC PPS + post-OLUT cursor)
@@ -14244,6 +14247,7 @@ static void __exit nv_rs_modeset_exit(void)
 	 * them allocated when the GPU itself is gone. */
 	for (;;) {
 		struct nv_rs_kms_retained_session *s;
+		bool parked_dma = false;
 		int i;
 
 		mutex_lock(&nv_rs_kms_lock);
@@ -14257,19 +14261,26 @@ static void __exit nv_rs_modeset_exit(void)
 		mutex_unlock(&nv_rs_kms_lock);
 		pr_warn("nvidia_rs_modeset: parking the buffers of retained client 0x%x\n",
 			s->h_client);
-		if (s->core_pb.os_handle)
+		if (s->core_pb.os_handle) {
 			nv_rs_modeset_dma_park(&s->core_pb, s->gpu_id, s->h_client);
+			parked_dma = true;
+		}
 		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-			if (s->crc_notifier_buf[i].os_handle)
+			if (s->crc_notifier_buf[i].os_handle) {
 				nv_rs_modeset_dma_park(&s->crc_notifier_buf[i],
 						       s->gpu_id, s->h_client);
-			if (s->win_pb[i].os_handle)
+				parked_dma = true;
+			}
+			if (s->win_pb[i].os_handle) {
 				nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id,
 						       s->h_client);
+				parked_dma = true;
+			}
 		}
 		if ((s->unconfirmed_scanout_mask |
 		     s->unquiesced_sink_mask | s->unquiesced_fec_mask |
-		     s->unquiesced_fec_ready_mask | s->unquiesced_power_off_mask) != 0U) {
+		     s->unquiesced_fec_ready_mask | s->unquiesced_power_off_mask) != 0U ||
+		    (!parked_dma && s->h_client != 0U)) {
 			struct nv_rs_modeset_retained_mem *park = s->exit_park;
 
 			s->exit_park = NULL;

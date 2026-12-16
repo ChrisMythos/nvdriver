@@ -4029,16 +4029,21 @@ static u32 last_core_win_owner_val = 0xffffffffU;
 static u32 core_detach_put = 0U;
 static int core_detach_kicked = 0;
 static int core_detach_idled = 0;
+static int fail_core_make_room_min = 0;
 static int core_pb_buf, win_pb_buf;
 static u8 fake_bar0[0x20000];
 
 static void reset_trace(void) {{
     ev_len = 0; idle_fail_at = -1; win_idle_fail = 0; core_idle_seq = 0;
+    fail_core_make_room_min = 0;
     last_core_win_owner_val = 0xffffffffU;
     core_detach_put = 0U; core_detach_kicked = 0; core_detach_idled = 0;
 }}
 static bool nvdisp_pb_make_room(void *ctrl, struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 need) {{
-    (void)ctrl;(void)pb;(void)put;(void)need; return true;
+    (void)ctrl;(void)put;
+    if (fail_core_make_room_min > 0 && pb->cpu_va == &core_pb_buf && need >= (u32)fail_core_make_room_min)
+        return false;
+    return true;
 }}
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{
     *put += 8U;
@@ -4264,6 +4269,38 @@ int run_tests(void) {{
             if (events[i] == EV_WIN_ILUT_ARM) saw_ilut_arm = 1;
         }}
         if (!saw_ilut_arm || !dev.heads[0].hw_ilut_armed || dev.heads[0].hw_ilut_dirty) return 20;
+    }}
+
+    /* 2e. Confirmed FP16 modeset Window blank clears superseded hw_win_latch_pending even if
+     * Core reservation then fails (-EBUSY), while a timed-out blank leaves the latch pending. */
+    {{
+        struct nv_rs_kms_memory fb = {{ .rm_ctxdma_handle = 0xcc0001U }};
+
+        dev.heads[0].hw_active = true;
+        dev.heads[0].hw_win_owned = true;
+        dev.heads[0].hw_win_blanked = false;
+        dev.heads[0].hw_win_latch_pending = true;
+        dev.heads[0].hw_dpy_id = 0x2000U;
+        memset(&c, 0, sizeof(c));
+        c.head = 0U; c.enable = 1U; c.dpy_id = 0x2000U; c.connector_type = NV_RS_KMS_CONN_DP;
+        c.mode.pixel_clock_khz = 148500U;
+        c.mode.hdisplay = 1920U; c.mode.htotal = 2200U;
+        c.mode.vdisplay = 1080U; c.mode.vtotal = 1125U;
+        c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 1920U * 4U;
+        c.primary_mem = &fb;
+
+        /* Blank timeout -> -EBUSY and hw_win_latch_pending stays true. */
+        reset_trace();
+        win_idle_fail = 1;
+        if (kms_hw_commit_head(&dev, &c) != -EBUSY) return 21;
+        if (!dev.heads[0].hw_win_latch_pending || dev.heads[0].hw_win_blanked) return 22;
+
+        /* Blank succeeds, Core reservation fails -> -EBUSY, blanked=true, latch cleared! */
+        reset_trace();
+        fail_core_make_room_min = 480;
+        if (kms_hw_commit_head(&dev, &c) != -EBUSY) return 23;
+        if (!dev.heads[0].hw_win_blanked || !dev.heads[0].hw_modeset_retry ||
+            dev.heads[0].hw_win_latch_pending) return 24;
     }}
 
     return 0;
@@ -4806,6 +4843,28 @@ int run_tests(void) {{
     nv_rs_modeset_exit();
     if (exit_retry_freed_cnt != 1 || !list_empty(&nv_rs_retained_dma_list) ||
         !list_empty(&nv_rs_retained_mem_list)) return 15;
+
+    /* 3d. Handle-only retained session (no DMA buffers, no masks) with failed exit retry
+     * parks its client handle via nv_rs_modeset_mem_park so core can retry RM_FREE later
+     * without falsely flagging nv_rs_modeset_has_unquiesced_parked(). */
+    mock_exit_retry_succeeds = false;
+    rm_free_calls = 0;
+    mock_rm_free_st = 0U;
+    {{
+        struct nv_rs_kms_retained_session *hs =
+            (struct nv_rs_kms_retained_session *)calloc(1, sizeof(*hs));
+        INIT_LIST_HEAD(&hs->link);
+        hs->gpu_id = 0x45U;
+        hs->h_client = 0xc1e00045U;
+        hs->exit_park = (struct nv_rs_modeset_retained_mem *)calloc(1, sizeof(*hs->exit_park));
+        list_add_tail(&hs->link, &nv_rs_retained_session_list);
+    }}
+    nv_rs_modeset_exit();
+    if (list_empty(&nv_rs_retained_mem_list) || nv_rs_modeset_has_unquiesced_parked(0x45U))
+        return 32;
+    if (nv_rs_modeset_dma_reclaim(0x45U) != 1U || rm_free_calls != 1 ||
+        !list_empty(&nv_rs_retained_mem_list))
+        return 33;
 
     for (int i = 0; i < 8; i++) {{
         if (mock_pins[i].active) return 31;
