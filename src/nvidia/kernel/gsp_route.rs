@@ -1319,7 +1319,7 @@ const EMPTY_MEM_MAPPER: MemMapper = MemMapper {
     notification_pending: false,
     queue: MemMapperQueue::EMPTY,
 };
-const MAX_MEM_MAPPERS: usize = 128;
+const MAX_MEM_MAPPERS: usize = 512;
 const MAX_MM_PENDING: usize = 4096;
 const MAX_MM_OPS_PER_DRAIN: usize = 64;
 static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_MEM_MAPPERS];
@@ -7158,7 +7158,8 @@ fn post_alloc(
                     // otherwise keep any retained PD root until client free / GPU stop.
                     let freed = rm_free_confirmed(g.rm_free(client, parent, object));
                     drop_subtree(&mut node.gpu_nice, Some(g), freed, par.gpu, client, object);
-                    return Some(status(k.map(|(st, _)| st)).max(ST_INVALID_STATE));
+                    let st = status(k.map(|(st, _)| st));
+                    return Some(if st != 0 { st } else { ST_INVALID_STATE });
                 }
                 if let Ok((0, root)) = k {
                     if root != 0 {
@@ -8099,7 +8100,7 @@ fn is_disp_dma_channel_class(class: u32) -> bool {
 /// Sends `NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER` (`0x2080_0a58`, 56 B) matching
 /// 580.178.04 `kdispSetPushBufferParamsToPhysical_IMPL` (`0x1a5d10`) and
 /// `kdispGetPBTargetAperture_v03_00` (`0x1a2d10`).
-const MAX_NONSTALL_ACTIONS: usize = 128;
+const MAX_NONSTALL_ACTIONS: usize = 512;
 
 #[derive(Clone, Copy)]
 struct NonstallAction {

@@ -35,11 +35,11 @@ unsafe extern "C" {
 const CHIDS: usize = 2048;
 const MAX_CHAN: usize = CHIDS;
 // gpu_nice can track every channel and channel group of one GPU, so none of them is left without a policy.
-// A CUDA context takes 16 channels in 3 groups, so 256 groups are enough for 85 contexts.
+// A CUDA context takes 16 channels in 3 groups, so 512 groups are enough for ~170 contexts.
 const MAX_TSG: usize = nv_rs_core::gpu_nice::MAX_TRACKED_TSGS;
 const _: () = assert!(MAX_CHAN <= nv_rs_core::gpu_nice::MAX_TRACKED_CHANNELS);
 const MAX_SHARE: usize = 1024;
-const MAX_VAS: usize = 256;
+const MAX_VAS: usize = 512;
 const CHID_MIN: usize = 8;
 const TSG_IDS: usize = 512;
 /// Counting hash buckets tracking channel-referenced memory handles (`userd_mem` / `err_mem`)
@@ -531,7 +531,7 @@ impl Objects {
 // ---- system memory for GPU objects (method buffers, the FECS event buffer) ----
 
 const POOL_CHUNK: u64 = 0x20_0000;
-const POOL_CHUNKS: usize = 16;
+const POOL_CHUNKS: usize = 64;
 const POOL_PAGES: usize = (POOL_CHUNK >> 12) as usize;
 
 /// Coherent system memory handed to GSP-RM for objects: 2 MiB chunks (one DMA context, allocated as needed), 4 KiB
@@ -826,7 +826,9 @@ pub(crate) fn vas_kernel_side_staged(
     if g.objs.has_vas_entry(client, object) {
         return Err((EBUSY, false, 0));
     }
-    let slot = g.objs.free_vas_slot().ok_or((ENOSPC, false, 0))?;
+    let Some(slot) = g.objs.free_vas_slot() else {
+        return Ok((ST_INSUFFICIENT_RESOURCES, 0));
+    };
     // Pre-reserve enough quarantine slots for every live root (plus this new one) so
     // `vas_release` can always record an unretired root without risking OOM later.
     let mut live_roots = 0usize;
@@ -1403,19 +1405,23 @@ pub(crate) fn ensure_device_vas_kernel_side(
         return Ok((0, v.gsp_handle));
     }
     // Reconcile any retained failed default-VA child associated with this `device` before
-    // reserving another slot so repeated failures cannot accumulate in the shared 256-entry
+    // reserving another slot so repeated failures cannot accumulate in the shared 512-entry
     // table.
     reconcile_retained_vas_inner(g, client, device, true)?;
-    let slot = g.objs.free_vas_slot().ok_or(ENOSPC)?;
+    let Some(slot) = g.objs.free_vas_slot() else {
+        return Ok((ST_INSUFFICIENT_RESOURCES, 0));
+    };
     let default_vas_handle = |idx: usize| DEV_DEFAULT_VAS_BASE | ((idx as u32) + 1);
-    let gsp_handle = Some(default_vas_handle(slot))
+    let Some(gsp_handle) = Some(default_vas_handle(slot))
         .filter(|&h| !g.objs.has_vas_entry(client, h))
         .or_else(|| {
             (0..MAX_VAS)
                 .map(default_vas_handle)
                 .find(|&h| !g.objs.has_vas_entry(client, h))
         })
-        .ok_or(ENOSPC)?;
+    else {
+        return Ok((ST_INSUFFICIENT_RESOURCES, 0));
+    };
     // Reuse the existing PD3 root when another Device shares the same default-space identity
     // (`hClientShare`), duplicating the GSP-RM `0x90f1` handle under `(client, device)` so each
     // Device retains its own reference to the shared root.
@@ -2110,12 +2116,9 @@ pub(crate) fn tsg_alloc(
     if g.objs.tsg(client, object).is_some() {
         return Ok(ST_INSERT_DUPLICATE_NAME);
     }
-    let slot = g
-        .objs
-        .tsg
-        .iter()
-        .position(|t| t.handle == 0)
-        .ok_or(ENOSPC)?;
+    let Some(slot) = g.objs.tsg.iter().position(|t| t.handle == 0) else {
+        return Ok(ST_INSUFFICIENT_RESOURCES);
+    };
     let size = match g.ce_mthd_buf_size_status()? {
         Ok(sz) => sz,
         Err(st) => {
@@ -2240,12 +2243,9 @@ pub(crate) fn ctxshare_alloc(
         return Ok(ST_INSERT_DUPLICATE_NAME);
     }
     let t = g.objs.tsg(client, parent).ok_or(EINVAL)?;
-    let slot = g
-        .objs
-        .share
-        .iter()
-        .position(|s| s.handle == 0)
-        .ok_or(ENOSPC)?;
+    let Some(slot) = g.objs.share.iter().position(|s| s.handle == 0) else {
+        return Ok(ST_INSUFFICIENT_RESOURCES);
+    };
     if params.len() < 12 {
         return Err(EINVAL);
     }
@@ -2320,13 +2320,13 @@ pub(crate) fn channel_alloc(
             return Ok(ST_INSUFFICIENT_PERMISSIONS);
         }
     }
-    let slot = g
-        .objs
-        .chan
-        .iter()
-        .position(|c| c.handle == 0)
-        .ok_or(ENOSPC)?;
-    let chid = g.objs.free_chid(CHID_MIN).ok_or(ENOSPC)? as u32;
+    let Some(slot) = g.objs.chan.iter().position(|c| c.handle == 0) else {
+        return Ok(ST_INSUFFICIENT_RESOURCES);
+    };
+    let Some(chid_u) = g.objs.free_chid(CHID_MIN) else {
+        return Ok(ST_INSUFFICIENT_RESOURCES);
+    };
+    let chid = chid_u as u32;
     let l = channel_layout(g);
     let mut pb = crate::ga10x_mem::params(l.bytes)?;
     let p = &mut pb.get()[..l.bytes];
@@ -2912,12 +2912,9 @@ pub(crate) fn gr_object_alloc(
     let ch_vas = g.objs.chan[c].vas;
     let t = if tsg_handle == 0 {
         let implicit_tsg = 0x5a00_0000u32 | (g.objs.chan[c].chid & 0xfff);
-        let ts = g
-            .objs
-            .tsg
-            .iter()
-            .position(|x| x.handle == 0)
-            .ok_or(ENOSPC)?;
+        let Some(ts) = g.objs.tsg.iter().position(|x| x.handle == 0) else {
+            return Ok(ST_INSUFFICIENT_RESOURCES);
+        };
         let lt = &mut g.objs.tsg[ts];
         lt.client = client;
         lt.handle = implicit_tsg;
@@ -3192,8 +3189,15 @@ fn falcon_ctx_buffer_size(g: &mut Ga10xGpu, eng_desc: u32) -> Result<u32, i32> {
 }
 
 /// Per-ChID stride (1 MiB) in the kernel-reserved Falcon context VA window.
-const FLCN_CTX_VA_BASE: u64 = 0x0000_00f8_0000_0000;
+const FLCN_CTX_VA_BASE: u64 = 0x0000_00fd_0000_0000;
 const FLCN_CTX_VA_STRIDE: u64 = 0x0010_0000;
+
+const _: () = {
+    // 512 TSG slots * 0x0600_0000 (96 MiB stride) must stay strictly below FLCN_CTX_VA_BASE,
+    // and ChID Falcon contexts (CHIDS * 1 MiB) must stay inside KERNEL_CTX_VA_END.
+    assert!(KERNEL_CTX_TSG_VA_BASE + (MAX_TSG as u64) * 0x0600_0000 <= FLCN_CTX_VA_BASE);
+    assert!(FLCN_CTX_VA_BASE + (CHIDS as u64) * FLCN_CTX_VA_STRIDE - 1 <= KERNEL_CTX_VA_END);
+};
 
 /// Video/media Falcon object (`NVC*B7_VIDEO_ENCODER`, `NVC*B0_VIDEO_DECODER`, `NVC*D1_VIDEO_NVJPG`,
 /// `NVC*FA_VIDEO_OFA`) under a channel: mirrors `msencctxConstructHal_KERNEL` /
