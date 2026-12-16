@@ -2663,16 +2663,25 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     None
 }
 
-/// `f` on every published GA10x GPU. The caller holds the RM API node's lock (a GPU is freed only under it).
-pub(crate) fn each_active(mut f: impl FnMut(&mut Ga10xGpu)) {
+/// `f` on every published GA10x GPU except `skip_gpu_id` (when non-zero), avoiding `&mut`
+/// aliasing when the caller already holds a mutable reference to `skip_gpu_id`.
+/// The caller holds the RM API node's lock (a GPU is freed only under it).
+pub(crate) fn each_active_except(skip_gpu_id: u32, mut f: impl FnMut(&mut Ga10xGpu)) {
     for s in SLOTS.iter() {
-        if s.state.load(Ordering::Acquire) == ACTIVE {
+        if s.state.load(Ordering::Acquire) == ACTIVE
+            && (skip_gpu_id == 0 || s.gpu_id.load(Ordering::Relaxed) != skip_gpu_id)
+        {
             let p = s.gpu.load(Ordering::Relaxed);
             if !p.is_null() {
                 f(unsafe { &mut *p });
             }
         }
     }
+}
+
+/// `f` on every published GA10x GPU. The caller holds the RM API node's lock (a GPU is freed only under it).
+pub(crate) fn each_active(f: impl FnMut(&mut Ga10xGpu)) {
+    each_active_except(0, f);
 }
 
 /// Polls live hwmon telemetry for an active GA10x+ GSP-RM GPU. Caller must hold `nv_rs_rmapi_node_lock`.

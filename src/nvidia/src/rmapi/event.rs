@@ -418,17 +418,24 @@ impl<A: RmAlloc> Table<A> {
     /// Removes all event registrations belonging to `client` whose cached `gpu_id` is in `gpus`
     /// (used after a partial multi-GPU root free confirms teardown on a subset of GPUs before host
     /// client destruction completes).
-    pub fn release_client_gpus(&mut self, client: u32, gpus: &[u32]) -> usize {
+    pub fn release_client_gpus_with(
+        &mut self,
+        client: u32,
+        gpus: &[u32],
+        mut on_release: impl FnMut(Event),
+    ) -> usize {
         if gpus.is_empty() {
             return 0;
         }
         let mut removed = 0usize;
         let len = self.events.len();
         for idx in 0..len {
-            if self.events[idx]
-                .is_some_and(|event| event.client == client && gpus.contains(&event.gpu_id))
+            if let Some(event) = self.events[idx]
+                && event.client == client
+                && gpus.contains(&event.gpu_id)
             {
                 let _ = self.events.clear_slot(idx);
+                on_release(event);
                 removed += 1;
             }
         }
@@ -436,6 +443,10 @@ impl<A: RmAlloc> Table<A> {
             self.generation = self.generation.wrapping_add(1);
         }
         removed
+    }
+
+    pub fn release_client_gpus(&mut self, client: u32, gpus: &[u32]) -> usize {
+        self.release_client_gpus_with(client, gpus, |_| {})
     }
 }
 

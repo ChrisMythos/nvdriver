@@ -1901,6 +1901,13 @@ fn drop_subtree_with<A, F>(
                     if let Some(gpu_ref) = g.as_deref() {
                         gpu_ref.ev.cancel_kernel_cb(client, ev.handle);
                     }
+                    if ev.callback_fn != 0 {
+                        // Match the native destructor (`gpu.rs:11831`): cancel callbacks queued or
+                        // deferred on any other GPU ring (e.g. GPU A posting a callback for a
+                        // ContextDma event sourced on GPU B) without aliasing `g`.
+                        let skip_gpu = if g.is_some() { gpu } else { 0 };
+                        cancel_kernel_event_excluding(ev.gpu_id, skip_gpu, client, ev.handle);
+                    }
                 }
                 clear_nonstall_actions_where(client, Some(&[gpu]), Some(e.object));
             }
@@ -9736,11 +9743,12 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
 }
 
 /// Cancels any deferred, queued, or in-flight kernel event callbacks for `(client, handle)`
-/// across every active GPU ring. A channel on GPU A may trigger a same-client System ContextDma
-/// event whose source retains GPU B (`ev.gpu_id`), so cancellation must not restrict itself to
-/// `_gpu`.
+/// across every active GPU ring (skipping `skip_gpu` when non-zero to avoid `&mut` aliasing
+/// when the caller already cancelled `skip_gpu` directly). A channel on GPU A may trigger a
+/// same-client System ContextDma event whose source retains GPU B (`ev.gpu_id`), so cancellation
+/// must not restrict itself to `_gpu`.
 #[inline(never)]
-pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
+fn cancel_kernel_event_excluding(gpu: u32, skip_gpu: u32, client: u32, handle: u32) {
     if gpu != 0 {
         crate::ga10x_events::SEMSURF_KCB.cancel_scoped(client, handle, Some(&[gpu]));
     } else {
@@ -9750,12 +9758,17 @@ pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
         return;
     }
     purge_deferred_kcbs(client, handle);
-    ga10x::each_active(|g| {
+    ga10x::each_active_except(skip_gpu, |g| {
         if kcb_may_exist_gpu(g.gpu_id, client, handle) {
             g.ev.cancel_kernel_cb(client, handle);
         }
     });
     kcb_track_remove(client, handle);
+}
+
+#[inline(never)]
+pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
+    cancel_kernel_event_excluding(gpu, 0, client, handle);
 }
 /// Returns `true` if `client` still has any live `CLASS_ROOT` mirror on any GPU.
 pub(crate) fn has_client_root(client: u32) -> bool {
@@ -10028,7 +10041,11 @@ fn release_confirmed_gpu_client_events<A: nv_rs_core::rmapi::slab::RmAlloc>(
     // disabled event on both fast and slow dispatch paths while the client waits to retry
     // a refused GPU or finish local display/VAS retirement.
     if let Some(ev) = events {
-        ev.release_client_gpus(client, gpus);
+        ev.release_client_gpus_with(client, gpus, |released| {
+            if released.callback_fn != 0 {
+                cancel_kernel_event(released.gpu_id, client, released.handle);
+            }
+        });
         clear_nonstall_actions_client_scoped(client, Some(gpus));
     }
 }
@@ -27399,5 +27416,114 @@ mod tests {
         crate::ga10x_events::SEMSURF_KCB.dispatch();
         assert_eq!(FIRED_COUNT.load(Ordering::Acquire) as usize, admitted);
         assert_eq!(crate::ga10x_events::SEMSURF_KCB.free_slots(), 1024);
+    }
+
+    #[test]
+    fn cross_gpu_callback_event_cancelled_on_subtree_and_client_gpu_release() {
+        let _guard = lock_mirror();
+        clear_all_mirrors_for_test();
+
+        let gpu_a = 0x0000_99a1u32;
+        let gpu_b = 0x0000_99b2u32;
+        let client = 0xc1d9_9901u32;
+        let ctxdma_b = 0x0000_9910u32;
+        let ev_h1 = 0x0000_9921u32;
+        let ev_h2 = 0x0000_9922u32;
+
+        // Seed mirror for ctxdma_b on GPU B and construct two kernel-callback events sourced on
+        // GPU B, while deferring their callbacks tagged with posting GPU A (cross-GPU notifier).
+        assert!(add(Mirror {
+            used: true,
+            gpu: gpu_b,
+            client,
+            parent: client,
+            object: ctxdma_b,
+            class: 0x0002,
+            ..EMPTY
+        }));
+
+        type EvTable =
+            nv_rs_core::rmapi::event::Table<crate::rmapi_node::kernel_alloc::KernelAlloc>;
+        let mut ev_table = EvTable::new();
+        let make_ev = |tbl: &mut EvTable, src: u32, handle: u32| {
+            let mut params = [0u8; nv_rs_core::rmapi::event::PARAMS];
+            params[0..4].copy_from_slice(&client.to_le_bytes());
+            params[4..8].copy_from_slice(&src.to_le_bytes());
+            params[16..24].copy_from_slice(&0x1234u64.to_le_bytes());
+            let mut req = nv_rs_core::rmapi::event::Request {
+                client,
+                handle,
+                class: 0x0078,
+                kernel: true,
+                kernel_cb_ex: None,
+                params: &mut params,
+            };
+            let st = tbl.construct(&mut req, &|h| {
+                if h == src {
+                    Some((nv_rs_core::rmapi::event::Source::Notifier, gpu_b))
+                } else {
+                    None
+                }
+            });
+            assert_eq!(st, nv_rs_abi::NvStatus(0));
+        };
+        make_ev(&mut ev_table, ctxdma_b, ev_h1);
+        make_ev(&mut ev_table, 0x0000_9999, ev_h2);
+
+        let cb1 = crate::ga10x_events::PendingKernelCb {
+            gpu: gpu_a,
+            client,
+            class: 0x0078,
+            h_event: ev_h1,
+            data: 0,
+            status: 0,
+            callback_fn: 0x1234,
+            callback_arg: 0x5678,
+            ev_data: [0; 2],
+            ev_data_words: 0,
+        };
+        let cb2 = crate::ga10x_events::PendingKernelCb {
+            gpu: gpu_a,
+            client,
+            class: 0x0078,
+            h_event: ev_h2,
+            data: 0,
+            status: 0,
+            callback_fn: 0x1234,
+            callback_arg: 0x9abc,
+            ev_data: [0; 2],
+            ev_data_words: 0,
+        };
+        assert!(defer_kcb_or_grow(gpu_a, cb1));
+        assert!(defer_kcb_or_grow(gpu_a, cb2));
+        assert!(kcb_may_exist_gpu(gpu_a, client, ev_h1));
+        assert!(kcb_may_exist_gpu(gpu_a, client, ev_h2));
+
+        // 1. Confirmed subtree free on GPU B must cancel ev_h1's cross-GPU deferred KCB on GPU A
+        //    and clear its KCB_TRACK entry, without disturbing ev_h2 (different parent).
+        let mut gpu_nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        drop_subtree_with(
+            &mut gpu_nice,
+            Some(&mut ev_table),
+            None,
+            true,
+            true,
+            gpu_b,
+            client,
+            ctxdma_b,
+            |_, _, _| {},
+        );
+        assert!(!kcb_may_exist(client, ev_h1));
+        assert!(!kcb_may_exist_gpu(gpu_a, client, ev_h1));
+        assert!(kcb_may_exist_gpu(gpu_a, client, ev_h2));
+
+        // 2. release_confirmed_gpu_client_events(&[gpu_b]) must likewise cancel ev_h2's
+        //    cross-GPU deferred KCB on GPU A and clear its KCB_TRACK entry.
+        release_confirmed_gpu_client_events(Some(&mut ev_table), client, &[gpu_b]);
+        assert!(!kcb_may_exist(client, ev_h2));
+        assert!(!kcb_may_exist_gpu(gpu_a, client, ev_h2));
+        assert!(!has_deferred_kcbs(gpu_a));
+
+        clear_all_mirrors_for_test();
     }
 }
