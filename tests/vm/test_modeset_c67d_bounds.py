@@ -486,6 +486,8 @@ static u32 win_packet_start_put = 0U;
 static u32 win_ctx_zero_put = 0U;
 static u32 win_off_zero_put = 0U;
 static u32 win_ctrl_zero_put = 0U;
+static u32 win_update_count = 0U;
+static u32 win_update_payload = 0xffffffffU;
 static u32 win_update_put = 0U;
 static bool win_iso0_nonzero = false;
 static bool saw_valid_win_blank_packet = false;
@@ -551,7 +553,11 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
             else
                 win_iso0_nonzero = true;
         }} else if (m == NVDISP_WIN_UPDATE) {{
-            win_update_put = *put;
+            if (win_update_count == 0U) {{
+                win_update_put = *put;
+                win_update_payload = d;
+            }}
+            win_update_count++;
         }}
     }} else if (pb->cpu_va == (void *)0x1000) {{
         core_push_count++;
@@ -585,6 +591,8 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {{
         saw_win_kick = true;
         win_kicked_put = put;
         if (!win_iso0_nonzero &&
+            win_update_count == 1U &&
+            win_update_payload == 0U &&
             win_ctx_zero_put > win_packet_start_put &&
             win_off_zero_put > win_packet_start_put &&
             win_ctrl_zero_put > win_packet_start_put &&
@@ -594,6 +602,8 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {{
             win_update_put <= put) {{
             saw_valid_win_blank_packet = true;
         }}
+        win_update_count = 0U;
+        win_update_payload = 0xffffffffU;
         win_packet_start_put = put;
     }} else if (off == 0U) {{
         saw_core_kick = true;
@@ -662,6 +672,8 @@ int main(void) {{
     win_ctx_zero_put = 0U;
     win_off_zero_put = 0U;
     win_ctrl_zero_put = 0U;
+    win_update_count = 0U;
+    win_update_payload = 0xffffffffU;
     win_update_put = 0U;
     win_iso0_nonzero = false;
     saw_valid_win_blank_packet = false;
@@ -711,6 +723,8 @@ int main(void) {{
     win_ctx_zero_put = 0U;
     win_off_zero_put = 0U;
     win_ctrl_zero_put = 0U;
+    win_update_count = 0U;
+    win_update_payload = 0xffffffffU;
     win_update_put = 0U;
     win_iso0_nonzero = false;
     saw_valid_win_blank_packet = false;
@@ -748,6 +762,8 @@ int main(void) {{
     win_ctx_zero_put = 0U;
     win_off_zero_put = 0U;
     win_ctrl_zero_put = 0U;
+    win_update_count = 0U;
+    win_update_payload = 0xffffffffU;
     win_update_put = 0U;
     win_iso0_nonzero = false;
     saw_valid_win_blank_packet = false;
@@ -781,6 +797,8 @@ int main(void) {{
     win_ctx_zero_put = 0U;
     win_off_zero_put = 0U;
     win_ctrl_zero_put = 0U;
+    win_update_count = 0U;
+    win_update_payload = 0xffffffffU;
     win_update_put = 0U;
     win_iso0_nonzero = false;
     saw_valid_win_blank_packet = false;
@@ -893,6 +911,9 @@ static int mock_hw_commit_rc = 0;
 static int mock_hw_commit_clear_detach_head = -1;
 static int mock_free_mem_calls = 0;
 static int mock_pin_put_calls = 0;
+static struct nv_rs_kms_mem_entry *mock_freed_mems[8];
+static struct sg_table *mock_freed_sgts[8];
+static struct device *mock_freed_dma_devs[8];
 static struct nv_rs_kms_mem_entry *mock_last_freed_mem = NULL;
 static struct sg_table *mock_last_freed_sgt = NULL;
 static struct device *mock_last_freed_dma_dev = NULL;
@@ -910,12 +931,17 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_
         d->heads[h].hw_active = false;
         d->heads[h].hw_scanout_armed = false;
         d->heads[h].hw_detach_pending = false;
+        d->detached_heads_since_reclaim |= (1U << h);
     }}
     return mock_hw_commit_rc;
 }}
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
     (void)d;
     assert(nv_rs_kms_lock == 0); /* Must release outside nv_rs_kms_lock */
+    assert(mock_free_mem_calls < 8);
+    mock_freed_mems[mock_free_mem_calls] = e;
+    mock_freed_sgts[mock_free_mem_calls] = e->sysmem_dma_sgt;
+    mock_freed_dma_devs[mock_free_mem_calls] = e->sysmem_dma_dev;
     mock_free_mem_calls++;
     mock_last_freed_mem = e;
     mock_last_freed_sgt = e->sysmem_dma_sgt;
@@ -1048,6 +1074,7 @@ int main(void) {{
     mock_hw_commit_clear_detach_head = 0;
     mock_hw_commit_rc = -EBUSY;
     assert(kms_commit_head(&dev, &commit) == -EBUSY);
+    assert((dev.detached_heads_since_reclaim & 1U) == 0U);
     assert(mock_free_mem_calls == 2 && mock_last_freed_mem == &mem_armed);
     assert(mock_last_freed_sgt == &sgt_armed && mock_last_freed_dma_dev == &dma_dev);
     assert(mock_pin_put_calls == 2 && mock_last_put_pin == &pin_armed && pin_armed.refs.refs == 1U);
@@ -1090,6 +1117,19 @@ int main(void) {{
     commit.head = 1U;
     assert(kms_commit_head(&dev, &commit) == 0);
     assert(mock_free_mem_calls == 4 && mock_pin_put_calls == 4);
+    {{
+        int saw_mem1 = 0, saw_mem_shared = 0;
+        for (int fi = 2; fi < 4; fi++) {{
+            if (mock_freed_mems[fi] == &mem1) {{
+                assert(mock_freed_sgts[fi] == &sgt1 && mock_freed_dma_devs[fi] == &dma_dev);
+                saw_mem1++;
+            }} else if (mock_freed_mems[fi] == &mem_shared) {{
+                assert(mock_freed_sgts[fi] == &sgt_shared && mock_freed_dma_devs[fi] == &dma_dev);
+                saw_mem_shared++;
+            }}
+        }}
+        assert(saw_mem1 == 1 && saw_mem_shared == 1);
+    }}
     assert(!mem_shared.retained_scanout && mem_shared.retained_scanout_head_mask == 0U && mem_shared.mem.refcount == 0U);
     assert(!pin_shared.retained && pin_shared.retained_head_mask == 0U && pin_shared.refs.refs == 1U);
     assert(!mem1.retained_scanout && mem1.retained_scanout_head_mask == 0U && mem1.mem.refcount == 0U);
