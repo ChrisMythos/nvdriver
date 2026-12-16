@@ -782,6 +782,78 @@ int main(void) {
     nv_rs_crtc_atomic_disable(&nv_dev.crtcs[0].base, &st);
     assert(fb2.base.refs == 1);
 
+    /* 4c. PRRT_kwDOV-kH5s7E23cY: a primary or cursor FB already queued on retiring_fbs with
+     * deadline N+2 that departs again on a later successful commit at N+1 MUST raise its
+     * deadline to N+3 (staying pinned at N+2 and retiring only at N+3). */
+    {
+        u64 seq_n;
+
+        nv_rs_crtc_atomic_enable(&nv_dev.crtcs[0].base, &st);
+        fb1.base.refs = 1;
+        fb2.base.refs = 1;
+        cur_fb.base.refs = 1;
+        cur_fb2.base.refs = 1;
+        new_ps.fb = &fb1.base;
+        new_cs.fb = &cur_fb.base;
+        new_cs.visible = true;
+        mock_commit_rc = 0;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        assert(nv_dev.crtcs[0].hw_primary_fb == &fb1.base && fb1.base.refs == 2);
+        assert(nv_dev.crtcs[0].hw_cursor_fb == &cur_fb.base && cur_fb.base.refs == 2);
+
+        /* Failed commit retains fb1 (primary) and cur_fb (cursor). */
+        old_crtc_st.active = true;
+        old_ps.fb = &fb1.base;
+        new_ps.fb = &fb1.base;
+        old_cs.fb = &cur_fb.base;
+        new_cs.fb = &cur_fb.base;
+        mock_commit_rc = -EIO;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        assert(fb1.retire[0][0].retained && cur_fb.retire[0][1].retained);
+        assert(fb1.base.refs == 3 && cur_fb.base.refs == 3);
+
+        /* Commit at seq N keeps fb1/cur_fb active and moves both onto retiring_fbs (deadline N+2). */
+        seq_n = mock_hw_vblank_seq;
+        mock_commit_rc = 0;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        assert(fb1.retire[0][0].queued && fb1.retire[0][0].retire_vblank == seq_n + 2ULL);
+        assert(cur_fb.retire[0][1].queued && cur_fb.retire[0][1].retire_vblank == seq_n + 2ULL);
+        assert(nv_dev.crtcs[0].hw_primary_fb == &fb1.base && nv_dev.crtcs[0].hw_cursor_fb == &cur_fb.base);
+
+        /* At seq N+1, commit replaces fb1->fb2 and cur_fb->cur_fb2: both departing FBs MUST
+         * raise their queued retirement deadlines from N+2 to N+3! */
+        mock_hw_vblank_seq = seq_n + 1ULL;
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+        assert(!nv_dev.crtcs[0].retire_work.pending);
+        new_ps.fb = &fb2.base;
+        new_cs.fb = &cur_fb2.base;
+        nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
+        assert(fb1.retire[0][0].queued && fb1.retire[0][0].retire_vblank == seq_n + 3ULL);
+        assert(cur_fb.retire[0][1].queued && cur_fb.retire[0][1].retire_vblank == seq_n + 3ULL);
+        assert(fb1.base.refs == 2 && cur_fb.base.refs == 2); /* caller + retiring_fbs */
+
+        /* Vblank N+2 MUST NOT retire either departing FB yet! */
+        mock_hw_vblank_seq = seq_n + 2ULL;
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+        assert(!nv_dev.crtcs[0].retire_work.pending);
+        drm_dev_get(&dev);
+        nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
+        assert(fb1.retire[0][0].queued && fb1.base.refs == 2);
+        assert(cur_fb.retire[0][1].queued && cur_fb.base.refs == 2);
+
+        /* Vblank N+3 retires BOTH cleanly! */
+        mock_hw_vblank_seq = seq_n + 3ULL;
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+        assert(nv_dev.crtcs[0].retire_work.pending);
+        nv_dev.crtcs[0].retire_work.pending = false;
+        nv_rs_crtc_retire_work_fn(&nv_dev.crtcs[0].retire_work);
+        assert(list_empty(&nv_dev.crtcs[0].retiring_fbs));
+        assert(fb1.base.refs == 1 && cur_fb.base.refs == 1 && vblank_refs == 0);
+        nv_rs_crtc_atomic_disable(&nv_dev.crtcs[0].base, &st);
+        assert(fb2.base.refs == 1 && cur_fb2.base.refs == 1);
+        new_cs.fb = NULL;
+    }
+
     /* 5a. Same-mode active recovery flip: A(fb1)->B(fb2) fails, then advance plane state to
      * B(fb2)->C(fb3) while CRTC stays active. fb1 stays referenced on synthetic vblank, at
      * current HW vblank seq, and on +1, then retires on +2 real HW vblank while CRTC stays active! */

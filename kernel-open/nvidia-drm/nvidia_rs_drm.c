@@ -3798,6 +3798,7 @@ static void nv_rs_crtc_release_quiesce_fbs(struct nv_rs_drm_crtc *nv_crtc)
 
 static void nv_rs_crtc_enqueue_retiring_list_locked(struct nv_rs_drm_crtc *nv_crtc,
 						    unsigned int plane_kind,
+						    struct drm_framebuffer *departing_fb,
 						    u64 submit_hw_vblank_seq)
 {
 	if (nv_crtc->head >= NV_RS_KMS_MAX_HEADS || plane_kind >= 2U)
@@ -3823,11 +3824,31 @@ static void nv_rs_crtc_enqueue_retiring_list_locked(struct nv_rs_drm_crtc *nv_cr
 		list_add_tail(&rslot->link, &nv_crtc->retiring_fbs);
 		spin_unlock_irqrestore(&nv_crtc->retiring_lock, flags);
 	}
+	if (departing_fb) {
+		struct nv_rs_drm_fb_retire_slot *rslot =
+			&to_nv_fb(departing_fb)->retire[nv_crtc->head][plane_kind];
+		unsigned long flags;
+
+		spin_lock_irqsave(&nv_crtc->retiring_lock, flags);
+		if (rslot->queued) {
+			u64 base_seq = nv_crtc->hw_vblank_seq;
+			u64 new_deadline;
+
+			if ((s64)(submit_hw_vblank_seq - base_seq) > 0)
+				base_seq = submit_hw_vblank_seq;
+			new_deadline = base_seq + NV_RS_FB_RETIRE_VBLANKS;
+			if ((s64)(new_deadline - rslot->retire_vblank) > 0)
+				rslot->retire_vblank = new_deadline;
+		}
+		spin_unlock_irqrestore(&nv_crtc->retiring_lock, flags);
+	}
 }
 
 static void nv_rs_crtc_schedule_retire_quiesce_fbs(struct nv_rs_drm_crtc *nv_crtc,
 						   bool retire_primary,
+						   struct drm_framebuffer *departing_primary,
 						   bool retire_cursor,
+						   struct drm_framebuffer *departing_cursor,
 						   u64 submit_hw_vblank_seq)
 {
 	if (!nv_crtc->pending_quiesce_lock_init)
@@ -3835,9 +3856,11 @@ static void nv_rs_crtc_schedule_retire_quiesce_fbs(struct nv_rs_drm_crtc *nv_crt
 	mutex_lock(&nv_crtc->pending_quiesce_lock);
 	if (retire_primary)
 		nv_rs_crtc_enqueue_retiring_list_locked(nv_crtc, 0U,
+							departing_primary,
 							submit_hw_vblank_seq);
 	if (retire_cursor)
 		nv_rs_crtc_enqueue_retiring_list_locked(nv_crtc, 1U,
+							departing_cursor,
 							submit_hw_vblank_seq);
 	mutex_unlock(&nv_crtc->pending_quiesce_lock);
 }
@@ -4362,7 +4385,9 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				nv_rs_crtc_schedule_retire_quiesce_fbs(
 					nv_crtc,
 					commit.primary_submitted != 0U,
+					put_primary,
 					commit.cursor_submitted != 0U,
+					put_cursor,
 					commit.hw_vblank_seq);
 			} else {
 				/* Force subsequent cursor moves through a full commit
