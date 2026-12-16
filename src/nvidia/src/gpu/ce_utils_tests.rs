@@ -342,7 +342,6 @@ fn engine(rm_engine_type: u32, runlist: u32, pbdma: &[u32]) -> DeviceInfoEngine 
         runlist,
         pbdma: [0; 2],
         num_pbdmas: pbdma.len() as u32,
-        ..DeviceInfoEngine::default()
     };
     for (slot, &id) in e.pbdma.iter_mut().zip(pbdma) {
         *slot = id;

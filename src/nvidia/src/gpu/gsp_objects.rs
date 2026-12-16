@@ -806,8 +806,6 @@ pub fn device_info_entry(params: &[u8], index: usize) -> Option<DeviceInfoEngine
     })
 }
 
-
-
 /// The copy engine a copy object on a GR channel runs on (`chandesConstruct`'s GRCE case,
 /// channel_descendant.c:131-145): the partner of `gr` for the channel's runqueue,
 /// `kfifoGetEnginePartnerList_GM107` (kernel_fifo_gm107.c:940-1038): the engine on `gr`'s

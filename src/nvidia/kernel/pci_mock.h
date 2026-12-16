@@ -29,6 +29,7 @@ typedef uint64_t resource_size_t;
 #define DMA_BIT_MASK(bits) ((bits)==64?UINT64_MAX:((1ULL<<(bits))-1))
 #define READ_ONCE(v) (v)
 #define WRITE_ONCE(v,n) ((v)=(n))
+#define smp_rmb() do {} while (0)
 #define container_of(ptr,type,field) ((type*)((char*)(ptr)-offsetof(type,field)))
 #ifndef KERNEL_VERSION
 #define KERNEL_VERSION(a,b,c) (((a) << 16) + ((b) << 8) + (c))

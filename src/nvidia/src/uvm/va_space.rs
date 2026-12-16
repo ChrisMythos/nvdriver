@@ -4872,7 +4872,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 status::NOT_SUPPORTED
             }
             ioctl::UVM_QUERY_RESIDENCY => self.query_residency(backend, block)?,
-            ioctl::UVM_FREE if r615 || environment.abi == ioctl::ClientAbi::R620 || self.r615_uvm_free => {
+            ioctl::UVM_FREE
+                if r615 || environment.abi == ioctl::ClientAbi::R620 || self.r615_uvm_free =>
+            {
                 self.free_615(backend, block)?
             }
             ioctl::UVM_PAGEABLE_MEM_ACCESS => {

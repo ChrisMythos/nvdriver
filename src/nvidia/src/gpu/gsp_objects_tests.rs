@@ -841,33 +841,50 @@ fn r620_object_sequence_over_the_linked_queues() {
                 events: Vec::new(),
             }
         }
-        fn rpc(&mut self, function: u32, payload: &[u8], _polls: u32) -> core::result::Result<(RpcHeader, usize), NvStatus> {
+        fn rpc(
+            &mut self,
+            function: u32,
+            payload: &[u8],
+            _polls: u32,
+        ) -> core::result::Result<(RpcHeader, usize), NvStatus> {
             self.sequence += 1;
             let mut inner = self.gsp.borrow_mut();
             while let Some(ev_fn) = inner.events.pop_front() {
                 self.events.push(ev_fn);
             }
-            inner.requests.push(Request { function, payload: payload.to_vec() });
+            inner.requests.push(Request {
+                function,
+                payload: payload.to_vec(),
+            });
             self.frame.clear();
             self.frame.extend_from_slice(payload);
             if function == func::GSP_RM_CONTROL && payload.len() >= RM_CONTROL_HEADER_BYTES {
                 let cmd = u32::from_le_bytes(payload[8..12].try_into().unwrap());
-                if let Some((_, rep)) = inner.control_replies.iter().find(|(c, _)| *c == cmd).cloned() {
+                if let Some((_, rep)) = inner
+                    .control_replies
+                    .iter()
+                    .find(|(c, _)| *c == cmd)
+                    .cloned()
+                {
                     let copy_len = rep.len().min(self.frame.len() - RM_CONTROL_HEADER_BYTES);
-                    self.frame[RM_CONTROL_HEADER_BYTES..RM_CONTROL_HEADER_BYTES + copy_len].copy_from_slice(&rep[..copy_len]);
+                    self.frame[RM_CONTROL_HEADER_BYTES..RM_CONTROL_HEADER_BYTES + copy_len]
+                        .copy_from_slice(&rep[..copy_len]);
                 }
             }
             let n = self.frame.len();
-            Ok((RpcHeader {
-                header_version: RPC_HEADER_VERSION,
-                signature: RPC_SIGNATURE,
-                length: (n + RPC_HEADER_BYTES) as u32,
-                function,
-                rpc_result: 0,
-                rpc_result_private: 0,
-                sequence: self.sequence,
-                cpu_rm_gfid: 0,
-            }, n))
+            Ok((
+                RpcHeader {
+                    header_version: RPC_HEADER_VERSION,
+                    signature: RPC_SIGNATURE,
+                    length: (n + RPC_HEADER_BYTES) as u32,
+                    function,
+                    rpc_result: 0,
+                    rpc_result_private: 0,
+                    sequence: self.sequence,
+                    cpu_rm_gfid: 0,
+                },
+                n,
+            ))
         }
     }
     const CLIENT: u32 = 0xc1d0_0030;

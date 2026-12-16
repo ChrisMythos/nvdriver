@@ -224,7 +224,7 @@ def main():
         "@QUEUES@": extract_item(core, r"^pub struct Queues\b"),
         "@IMPL_QUEUES@": extract_item(core, r"^impl Queues\b"),
         "@FW_ERRNO@": extract_item(kernel, r"^fn fw_errno\("),
-        "@PUSH@": extract_item(kernel, r"^[ \t]*fn push\("),
+        "@PUSH@": extract_item(kernel, r"^[ \t]*fn push\(") + "\n" + extract_item(kernel, r"^[ \t]*fn push_until\("),
     }.items():
         harness = harness.replace(marker, item)
     if args.emit_only:
@@ -234,7 +234,7 @@ def main():
         source = Path(directory) / "cmdq_push.rs"
         binary = Path(directory) / "cmdq_push_tests"
         source.write_text(harness, encoding="utf-8")
-        subprocess.run([args.rustc, "--edition=2021", "--test", "-Dwarnings",
+        subprocess.run([args.rustc, "--edition=2024", "--test", "-Dwarnings",
                         str(source), "-o", str(binary)], check=True, timeout=60)
         subprocess.run([str(binary)], check=True, timeout=10)
 

@@ -15580,7 +15580,15 @@ fn pre_free_modeset_gsp_mem(
                     let _ = node.server.mark_client_teardown_only(client);
                     ST_INVALID_STATE
                 } else {
-                    drop_subtree(&mut node.gpu_nice, Some(g), true, m.gpu, client, object);
+                    drop_subtree(
+                        &mut node.gpu_nice,
+                        Some(g),
+                        Some(&mut node.classes.memory),
+                        true,
+                        m.gpu,
+                        client,
+                        object,
+                    );
                     0
                 }
             } else {
