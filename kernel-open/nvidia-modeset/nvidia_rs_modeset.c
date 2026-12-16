@@ -7191,11 +7191,11 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
 			const struct nv_rs_kms_head_state *oh = &dev->heads[h];
 
 			if (oh != hs && oh->hw_dpy_id == dpy) {
-				if (oh->hw_active || oh->hw_detach_pending) {
+				if (oh->hw_active && !oh->hw_detach_pending) {
 					owned_elsewhere = true;
 					break;
 				}
-				if (oh->hw_switch_pending)
+				if (oh->hw_detach_pending || oh->hw_switch_pending)
 					switch_pending_elsewhere = true;
 			}
 		}
@@ -8592,6 +8592,9 @@ static noinline int kms_vrr_setup_rm_and_dp(struct nv_rs_kms_device *dev,
 		} else {
 			bool rb_ok = true;
 
+			if (!kms_vrr_config_pstate_switch_gsp(dev, dpy_id, false, false, true,
+							      mode, 0U))
+				rb_ok = false;
 			if (!kms_vrr_tell_rm_display_info_gsp(dev, dpy_id, false))
 				rb_ok = false;
 			if (is_dp && !kms_vrr_set_dp_ignore_msa_gsp(dev, dpy_id, false))
@@ -8788,7 +8791,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 		if (hs->hw_disable_cleanup_pending && out_scanout_applied)
 			*out_scanout_applied = true;
-		if (prev_dpy != 0U && !kms_vrr_has_free_cleanup_slot(dev, prev_dpy))
+		if (prev_vrr && prev_dpy != 0U && !kms_vrr_has_free_cleanup_slot(dev, prev_dpy))
 			return -EIO;
 
 		if (!hs->hw_disable_cleanup_pending) {
@@ -8918,8 +8921,14 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					int owner = kms_vrr_dpy_head_ownership(dev, prev_dpy);
 
 					if (owner == 1) {
-						(void)kms_vrr_record_pending_power_off(
-							dev, prev_dpy, head);
+						if (!kms_vrr_record_pending_power_off(
+							    dev, prev_dpy, head)) {
+							/* VRR cleanup table is full with 16 other
+							 * displays: preserve deferred power-off in
+							 * dsc_pending_power_off_mask + head mask. */
+							kms_dp_set_pending_power_off(dev, prev_dpy, true);
+							hs->hw_pending_cleanup_dpy_mask |= prev_dpy;
+						}
 					} else if (owner == 0) {
 						if (kms_set_monitor_power_gsp(dev, prev_dpy, false) == 0) {
 							kms_dp_clear_pending_power_off(dev, prev_dpy);

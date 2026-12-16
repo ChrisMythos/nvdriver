@@ -3679,11 +3679,13 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *p, u32 sz) {
                 rm_pstate_fail_count++;
                 return 0x56U;
             }
-            if (rm_pstate_fail_mode == 2)
+            if (rm_pstate_fail_mode == 2 || rm_pstate_fail_mode == 3)
                 return 0x56U;
             memcpy(&rm_last_pstate_max_ext, b + 0x0c, 4);
             rm_pstate_on++;
         } else {
+            if (rm_pstate_fail_mode == 3)
+                return 0x56U;
             rm_pstate_off++;
             rm_last_pstate_off_dpy = dpy_id;
         }
@@ -5284,6 +5286,70 @@ int main(void) {
         assert((dev.dsc_pending_power_off_mask & 0x100U) == 0U);
         assert((dev.heads[0].hw_pending_cleanup_dpy_mask & 0x100U) == 0U);
         assert(kms_vrr_find_pending_cleanup(&dev, 0x100U) == NULL);
+    }
+
+    /* PRRT_kwDOV-kH5s7E_-01: fresh-enable CONFIG_VRR_PSTATE failure MUST attempt P-state disable
+     * during rollback (vrr_enabled=false, vrr_dirty=true); when that disable succeeds rollback is
+     * clean, and when that disable also fails it sets out_rollback_failed so a pending VRR cleanup
+     * record is retained for retry. */
+    {
+        u32 pstate_off_before = rm_pstate_off;
+        rm_pstate_fail_mode = 2;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
+        assert(kms_commit_head(&dev, &c) == -EIO);
+        assert(rm_pstate_off == pstate_off_before + 1U && rm_last_pstate_off_dpy == 0x100U);
+        assert(kms_vrr_find_pending_cleanup(&dev, 0x100U) == NULL);
+
+        rm_pstate_fail_mode = 3;
+        assert(kms_commit_head(&dev, &c) == -EIO);
+        assert(kms_vrr_find_pending_cleanup(&dev, 0x100U) != NULL &&
+               kms_vrr_find_pending_cleanup(&dev, 0x100U)->vrr_pending);
+        rm_pstate_fail_mode = 0;
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) == 0);
+        assert(kms_vrr_find_pending_cleanup(&dev, 0x100U) == NULL);
+    }
+
+    /* PRRT_kwDOV-kH5s7E_-05: fixed-rate head disable MUST still detach Core even when all 16 VRR
+     * cleanup slots are occupied by other displays, powering off immediately when unowned (owner=0)
+     * and preserving deferred power-off in dsc_pending_power_off_mask + hw_pending_cleanup_dpy_mask
+     * when another head has an unconfirmed switch/detach on the same display (owner=1). */
+    {
+        c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active);
+        for (u32 si = 0U; si < NV_RS_KMS_MAX_CONNECTORS; si++) {
+            dev.vrr_pending_cleanups[si].dpy_id = 0x10000U << si;
+            dev.vrr_pending_cleanups[si].vrr_pending = true;
+            dev.vrr_pending_cleanups[si].has_vrr_head = true;
+            dev.vrr_pending_cleanups[si].vrr_head = 1U;
+        }
+        pwroff_before = monitor_power_off_calls;
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) == 0 && !dev.heads[0].hw_active);
+        assert(monitor_power_off_calls == pwroff_before + 1 && monitor_power_off_last_dpy == 0x100U);
+
+        /* Owner=1 with full 16-slot VRR table: detach succeeds and falls back to dsc_pending_power_off_mask! */
+        c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active);
+        dev.heads[1].hw_dpy_id = 0x100U;
+        dev.heads[1].hw_switch_pending = true;
+        pwroff_before = monitor_power_off_calls;
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) == 0 && !dev.heads[0].hw_active);
+        assert(monitor_power_off_calls == pwroff_before);
+        assert((dev.dsc_pending_power_off_mask & 0x100U) != 0U);
+        assert((dev.heads[0].hw_pending_cleanup_dpy_mask & 0x100U) != 0U);
+
+        /* Clean up synthetic 16-slot table & head 1 switch flag and verify deferred power-off drains. */
+        dev.heads[1].hw_switch_pending = false;
+        dev.heads[1].hw_dpy_id = 0U;
+        memset(dev.vrr_pending_cleanups, 0, sizeof(dev.vrr_pending_cleanups));
+        assert(kms_commit_head(&dev, &c) == 0);
+        assert(monitor_power_off_calls == pwroff_before + 1 && monitor_power_off_last_dpy == 0x100U);
+        assert((dev.dsc_pending_power_off_mask & 0x100U) == 0U);
+        assert((dev.heads[0].hw_pending_cleanup_dpy_mask & 0x100U) == 0U);
+        dev.core_put = 0U; dev.win_put[0] = 0U; dev.win_put[1] = 0U;
+        core_log_n = 0U; win_log_n = 0U;
     }
 
     /* PRRT_kwDOV-kH5s7E2_1A: virtual/synthetic platform device (gpu_id == 0 or is_placeholder,
