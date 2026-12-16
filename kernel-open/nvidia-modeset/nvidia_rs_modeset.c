@@ -5838,8 +5838,7 @@ static bool kms_train_dp_link_prepared_gsp(struct nv_rs_kms_device *dev, u32 dpy
 		return false;
 
 	/* Reusing the display link invalidates any prior disconnect observation. */
-	dev->dsc_disconnected_mask &= ~dpy_id;
-	dev->dsc_teardown_gen++;
+	kms_dp_clear_disconnected(dev, dpy_id);
 
 	if (prep->try_uhbr) {
 		if (prev_dsc_enabled)
