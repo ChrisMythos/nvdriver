@@ -182,6 +182,7 @@ static u32 win_storage_writes = 0U;
 static u32 win_storage_payload = 0xffffffffU;
 static u32 win_storage_put = 0U;
 static u32 win_update_writes = 0U;
+static u32 win_update_payload = 0xffffffffU;
 static u32 win_update_put = 0U;
 static u32 win_kicked_put[NV_RS_KMS_MAX_HEADS];
 static u32 win_kickoff_seq[NV_RS_KMS_MAX_HEADS];
@@ -229,6 +230,7 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
             win_storage_put = *put;
         }} else if (m == NVDISP_WIN_UPDATE) {{
             win_update_writes++;
+            win_update_payload = d;
             win_update_put = *put;
         }}
     }}
@@ -355,6 +357,7 @@ static void run_full_commit_check(u32 core_class, u32 win_class, u32 head, u32 w
     win_storage_payload = 0xffffffffU;
     win_storage_put = 0U;
     win_update_writes = 0U;
+    win_update_payload = 0xffffffffU;
     win_update_put = 0U;
     memset(win_kicked_put, 0, sizeof(win_kicked_put));
     memset(win_kickoff_seq, 0, sizeof(win_kickoff_seq));
@@ -381,7 +384,8 @@ static void run_full_commit_check(u32 core_class, u32 win_class, u32 head, u32 w
            win_update_first_kickoff_seq[head] > core_update_first_kickoff_seq);
     assert(core_kickoff_seq > 0U && win_kickoff_seq[head] > core_kickoff_seq);
     assert(win_storage_writes == 1U && win_storage_payload == expect_storage);
-    assert(win_update_writes == 1U && win_storage_put > 0U && win_storage_put < win_update_put &&
+    assert(win_update_writes == 1U && win_update_payload == 0x1U &&
+           win_storage_put > 0U && win_storage_put < win_update_put &&
            win_update_put <= win_kicked_put[head]);
 
     /* Verify HBLANK_DELAY across every head address and zero payload inside submitted Core packet. */
@@ -491,7 +495,9 @@ static u32 win_update_payload = 0xffffffffU;
 static u32 win_update_put = 0U;
 static bool win_iso0_nonzero = false;
 static bool saw_valid_win_blank_packet = false;
+static u32 win_valid_blank_put = 0U;
 static bool saw_win_idle_ok = false;
+static u32 win_idle_put = 0U;
 static bool saw_core_kick = false;
 static u32 core_kicked_put = 0U;
 static u32 core_disp_id_writes = 0U;
@@ -512,7 +518,10 @@ static u32 last_sor_val = 0xffffffffU;
 static u32 readl(const void *p) {{
     uintptr_t off = (uintptr_t)p - (uintptr_t)mock_bar0_dummy;
     if (off == NVDISP_WIN_ARMED_BAR0_BASE + NVDISP_WIN_SET_CTX_DMA_ISO0) {{
-        if (!saw_win_idle_ok || !saw_valid_win_blank_packet)
+        if (!saw_win_idle_ok || !saw_valid_win_blank_packet ||
+            win_valid_blank_put == 0U ||
+            win_valid_blank_put != win_kicked_put ||
+            win_idle_put != win_kicked_put)
             return 0xc0ffee01U;
         mock_armed_read_count++;
         if (mock_armed_stuck)
@@ -601,7 +610,12 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {{
             win_update_put > win_ctrl_zero_put &&
             win_update_put <= put) {{
             saw_valid_win_blank_packet = true;
+            win_valid_blank_put = put;
+        }} else {{
+            saw_valid_win_blank_packet = false;
+            win_valid_blank_put = 0U;
         }}
+        win_iso0_nonzero = false;
         win_update_count = 0U;
         win_update_payload = 0xffffffffU;
         win_packet_start_put = put;
@@ -617,6 +631,7 @@ static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
         if (!saw_win_kick || put == 0U || put != win_kicked_put)
             return false;
         saw_win_idle_ok = true;
+        win_idle_put = put;
         return true;
     }}
     if (off == 0U) {{
@@ -677,7 +692,10 @@ int main(void) {{
     win_update_put = 0U;
     win_iso0_nonzero = false;
     saw_valid_win_blank_packet = false;
+    win_valid_blank_put = 0U;
     saw_win_idle_ok = false;
+    win_idle_put = 0U;
+    dev.detached_heads_since_reclaim = 0U;
     saw_core_kick = false;
     core_kicked_put = 0U;
     core_disp_id_writes = 0U;
@@ -692,6 +710,8 @@ int main(void) {{
     core_idle_seq = 0U;
     assert(kms_hw_detach_head_core(&dev, 0U));
     assert(saw_win_kick && saw_valid_win_blank_packet && saw_win_idle_ok &&
+           win_valid_blank_put == win_kicked_put &&
+           win_idle_put == win_kicked_put &&
            win_kicked_put == dev.win_put[0]);
     assert(core_disp_id_writes == 1U && core_disp_id_zero_put > 0U);
     assert(saw_sor_write && last_sor_val == 0U && core_sor_zero_put > 0U);
@@ -705,12 +725,14 @@ int main(void) {{
     assert(!saw_core_before_armed_zero);
     assert(!saw_owner_none_write);
     assert(!dev.heads[0].hw_sor_claimed && !dev.heads[0].hw_scanout_armed);
+    assert((dev.detached_heads_since_reclaim & 1U) == 1U);
 
     /* 2. Stuck non-zero ARMED ISO0 on an armed-only head (hw_scanout_armed=true,
      * hw_active=false) submits a valid NULL Window packet, fails detach before ANY
      * Core push, and preserves both hw_scanout_armed and hw_sor_claimed for retry. */
     dev.win_put[0] = 0U;
     dev.core_put = 0U;
+    dev.detached_heads_since_reclaim = 0U;
     dev.heads[0].hw_active = false;
     dev.heads[0].hw_scanout_armed = true;
     dev.heads[0].hw_win_blanked = false;
@@ -728,7 +750,9 @@ int main(void) {{
     win_update_put = 0U;
     win_iso0_nonzero = false;
     saw_valid_win_blank_packet = false;
+    win_valid_blank_put = 0U;
     saw_win_idle_ok = false;
+    win_idle_put = 0U;
     saw_core_kick = false;
     core_kicked_put = 0U;
     mock_armed_read_count = 0U;
@@ -737,9 +761,12 @@ int main(void) {{
     mock_sleep_calls = 0U;
     assert(!kms_hw_detach_head_core(&dev, 0U));
     assert(saw_win_kick && saw_valid_win_blank_packet && saw_win_idle_ok &&
+           win_valid_blank_put == win_kicked_put &&
+           win_idle_put == win_kicked_put &&
            win_kicked_put == dev.win_put[0]);
     assert(!dev.heads[0].hw_active && !dev.heads[0].hw_win_blanked);
     assert(dev.heads[0].hw_scanout_armed && dev.heads[0].hw_sor_claimed);
+    assert((dev.detached_heads_since_reclaim & 1U) == 0U);
     assert(core_push_count == 0U && !saw_core_kick);
     assert(mock_armed_read_count == 201U);
     assert(mock_sleep_calls == 200U);
@@ -750,6 +777,7 @@ int main(void) {{
      * and obey the exact 200-request / 500-1000 us sleep budget. */
     dev.win_put[0] = 0U;
     dev.core_put = 0U;
+    dev.detached_heads_since_reclaim = 0U;
     dev.heads[0].hw_active = false;
     dev.heads[0].hw_scanout_armed = true;
     dev.heads[0].hw_win_blanked = false;
@@ -767,7 +795,9 @@ int main(void) {{
     win_update_put = 0U;
     win_iso0_nonzero = false;
     saw_valid_win_blank_packet = false;
+    win_valid_blank_put = 0U;
     saw_win_idle_ok = false;
+    win_idle_put = 0U;
     saw_core_kick = false;
     core_kicked_put = 0U;
     mock_armed_read_count = 0U;
@@ -775,6 +805,7 @@ int main(void) {{
     mock_armed_stuck_value = 0x00000100U;
     mock_sleep_calls = 0U;
     assert(!kms_hw_detach_head_core(&dev, 0U));
+    assert((dev.detached_heads_since_reclaim & 1U) == 0U);
     assert(core_push_count == 0U && !saw_core_kick);
     assert(mock_armed_read_count == 201U);
     assert(mock_sleep_calls == 200U);
@@ -785,6 +816,7 @@ int main(void) {{
      * Core pushes and obey the exact 200-request / 500-1000 us sleep budget. */
     dev.win_put[0] = 0U;
     dev.core_put = 0U;
+    dev.detached_heads_since_reclaim = 0U;
     dev.heads[0].hw_active = false;
     dev.heads[0].hw_scanout_armed = true;
     dev.heads[0].hw_win_blanked = false;
@@ -802,7 +834,9 @@ int main(void) {{
     win_update_put = 0U;
     win_iso0_nonzero = false;
     saw_valid_win_blank_packet = false;
+    win_valid_blank_put = 0U;
     saw_win_idle_ok = false;
+    win_idle_put = 0U;
     saw_core_kick = false;
     core_kicked_put = 0U;
     mock_armed_read_count = 0U;
@@ -810,6 +844,7 @@ int main(void) {{
     mock_armed_stuck_value = 0x00010000U;
     mock_sleep_calls = 0U;
     assert(!kms_hw_detach_head_core(&dev, 0U));
+    assert((dev.detached_heads_since_reclaim & 1U) == 0U);
     assert(core_push_count == 0U && !saw_core_kick);
     assert(mock_armed_read_count == 201U);
     assert(mock_sleep_calls == 200U);
@@ -909,6 +944,7 @@ struct nv_rs_kms_device {{
 
 static int mock_hw_commit_rc = 0;
 static int mock_hw_commit_clear_detach_head = -1;
+static int mock_hw_commit_rearm_head = -1;
 static int mock_free_mem_calls = 0;
 static int mock_pin_put_calls = 0;
 static struct nv_rs_kms_mem_entry *mock_freed_mems[8];
@@ -931,6 +967,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_
         d->heads[h].hw_active = false;
         d->heads[h].hw_scanout_armed = false;
         d->heads[h].hw_detach_pending = false;
+        d->detached_heads_since_reclaim |= (1U << h);
+    }}
+    if (mock_hw_commit_rearm_head >= 0) {{
+        u32 h = (u32)mock_hw_commit_rearm_head;
+        d->heads[h].hw_detach_pending = false;
+        d->heads[h].hw_active = true;
+        d->heads[h].hw_scanout_armed = true;
         d->detached_heads_since_reclaim |= (1U << h);
     }}
     return mock_hw_commit_rc;
@@ -1134,6 +1177,44 @@ int main(void) {{
     assert(!pin_shared.retained && pin_shared.retained_head_mask == 0U && pin_shared.refs.refs == 1U);
     assert(!mem1.retained_scanout && mem1.retained_scanout_head_mask == 0U && mem1.mem.refcount == 0U);
     assert(!pin1.retained && pin1.retained_head_mask == 0U && pin1.refs.refs == 1U);
+
+    /* Case 6: Successful detach-and-rearm during kms_hw_commit_head() (head 0 confirms
+     * detach and re-arms hw_active/hw_scanout_armed before collection, so the stopped-head
+     * fallback does NOT apply): kms_commit_head() MUST consume bit 0 of
+     * detached_heads_since_reclaim and release the old backing + PRIME pin exactly once. */
+    struct nv_rs_kms_mem_entry mem_rearm;
+    struct nv_rs_kms_prime_pin pin_rearm;
+    struct sg_table sgt_rearm = {{ 5 }};
+    memset(&mem_rearm, 0, sizeof(mem_rearm));
+    INIT_LIST_HEAD(&mem_rearm.link);
+    mem_rearm.mem.refcount = 1U;
+    list_add_tail(&mem_rearm.link, &dev.mem_list);
+    memset(&pin_rearm, 0, sizeof(pin_rearm));
+    INIT_LIST_HEAD(&pin_rearm.link);
+    pin_rearm.refs.refs = 1U;
+    dev.heads[0].hw_active = false;
+    dev.heads[0].hw_scanout_armed = false;
+    dev.heads[0].hw_detach_pending = true;
+    sgt_ptr = &sgt_rearm;
+    kms_retain_scanout_backing(&dev, 0U, &mem_rearm.mem, &pin_rearm, &sgt_ptr, &dma_dev);
+    assert(sgt_ptr == NULL && mem_rearm.sysmem_dma_sgt == &sgt_rearm);
+    assert(mem_rearm.retained_scanout && mem_rearm.retained_scanout_head_mask == 1U && mem_rearm.mem.refcount == 2U);
+    assert(pin_rearm.retained && pin_rearm.retained_head_mask == 1U && pin_rearm.refs.refs == 2U);
+    mem_rearm.mem.refcount--;
+
+    commit.head = 0U;
+    commit.enable = 1U;
+    mock_hw_commit_rearm_head = 0;
+    mock_hw_commit_rc = 0;
+    assert(kms_commit_head(&dev, &commit) == 0);
+    mock_hw_commit_rearm_head = -1;
+    assert(dev.heads[0].hw_active && dev.heads[0].hw_scanout_armed && !dev.heads[0].hw_detach_pending);
+    assert((dev.detached_heads_since_reclaim & 1U) == 0U);
+    assert(mock_free_mem_calls == 5 && mock_last_freed_mem == &mem_rearm);
+    assert(mock_last_freed_sgt == &sgt_rearm && mock_last_freed_dma_dev == &dma_dev);
+    assert(mock_pin_put_calls == 5 && mock_last_put_pin == &pin_rearm && pin_rearm.refs.refs == 1U);
+    assert(!mem_rearm.retained_scanout && mem_rearm.retained_scanout_head_mask == 0U && mem_rearm.mem.refcount == 0U);
+    assert(!pin_rearm.retained && pin_rearm.retained_head_mask == 0U);
     return 0;
 }}
 """
