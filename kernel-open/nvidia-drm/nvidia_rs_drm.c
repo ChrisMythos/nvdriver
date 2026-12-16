@@ -3897,6 +3897,7 @@ static int nv_rs_drm_commit_head_retry(struct nv_rs_drm_device *nv_dev,
 }
 
 static void nv_rs_drm_transfer_fb_backing_to_kms(struct nv_rs_drm_device *nv_dev,
+						 u32 head,
 						 struct drm_framebuffer *fb)
 {
 	struct nv_rs_drm_fb *nv_fb;
@@ -3909,6 +3910,7 @@ static void nv_rs_drm_transfer_fb_backing_to_kms(struct nv_rs_drm_device *nv_dev
 	nv_fb = to_nv_fb(fb);
 	if (nv_fb->nv_gem && (nv_fb->nv_gem->kms_mem || nv_fb->nv_gem->prime_pin))
 		nv_kms.retain_scanout_backing(nv_dev->kms_dev,
+					      head,
 					      nv_fb->nv_gem->kms_mem,
 					      nv_fb->nv_gem->prime_pin,
 					      &nv_fb->nv_gem->fbdev_sgt,
@@ -3923,6 +3925,7 @@ static void nv_rs_drm_transfer_fb_backing_to_kms(struct nv_rs_drm_device *nv_dev
 			continue;
 		if (nv_gem->kms_mem || nv_gem->prime_pin)
 			nv_kms.retain_scanout_backing(nv_dev->kms_dev,
+						      head,
 						      nv_gem->kms_mem,
 						      nv_gem->prime_pin,
 						      &nv_gem->fbdev_sgt,
@@ -3976,14 +3979,14 @@ static void nv_rs_drm_drain_pending_quiesce_fbs(struct nv_rs_drm_device *nv_dev)
 				 * FB wrappers to break any GEM -> drm_device ref cycle. */
 				mutex_lock(&nv_crtc->pending_quiesce_lock);
 				list_for_each_entry(rslot, &nv_crtc->pending_quiesce_fbs[0], link)
-					nv_rs_drm_transfer_fb_backing_to_kms(nv_dev, rslot->fb);
+					nv_rs_drm_transfer_fb_backing_to_kms(nv_dev, nv_crtc->head, rslot->fb);
 				list_for_each_entry(rslot, &nv_crtc->pending_quiesce_fbs[1], link)
-					nv_rs_drm_transfer_fb_backing_to_kms(nv_dev, rslot->fb);
+					nv_rs_drm_transfer_fb_backing_to_kms(nv_dev, nv_crtc->head, rslot->fb);
 				list_for_each_entry(rslot, &nv_crtc->retiring_fbs, link)
-					nv_rs_drm_transfer_fb_backing_to_kms(nv_dev, rslot->fb);
+					nv_rs_drm_transfer_fb_backing_to_kms(nv_dev, nv_crtc->head, rslot->fb);
 				mutex_unlock(&nv_crtc->pending_quiesce_lock);
-				nv_rs_drm_transfer_fb_backing_to_kms(nv_dev, nv_crtc->hw_primary_fb);
-				nv_rs_drm_transfer_fb_backing_to_kms(nv_dev, nv_crtc->hw_cursor_fb);
+				nv_rs_drm_transfer_fb_backing_to_kms(nv_dev, nv_crtc->head, nv_crtc->hw_primary_fb);
+				nv_rs_drm_transfer_fb_backing_to_kms(nv_dev, nv_crtc->head, nv_crtc->hw_cursor_fb);
 				pr_warn_ratelimited("nvidia_rs_drm: head %u teardown quiesce failed (%d); transferred scanout backing to KMS\n",
 						    commit.head, rc);
 			}

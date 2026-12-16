@@ -990,10 +990,15 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 				continue;
 			list_del_init(&pm->link);
 			if (!freed) {
+				bool quiesced;
+
 				mutex_lock(&nv_rs_retained_dma_lock);
-				list_add_tail(&pm->link, &nv_rs_retained_scanout_mem_list);
+				quiesced = nv_rs_dma_gpu_quiesced(gpu_id);
+				if (!quiesced)
+					list_add_tail(&pm->link, &nv_rs_retained_scanout_mem_list);
 				mutex_unlock(&nv_rs_retained_dma_lock);
-				continue;
+				if (!quiesced)
+					continue;
 			}
 			pr_info("nvidia_rs: released parked scanout memory of client 0x%x\n",
 				h_client);
@@ -1005,10 +1010,15 @@ u32 nv_rs_modeset_dma_reclaim(u32 gpu_id)
 				continue;
 			list_del_init(&pin->link);
 			if (!freed) {
+				bool quiesced;
+
 				mutex_lock(&nv_rs_retained_dma_lock);
-				list_add_tail(&pin->link, &nv_rs_retained_prime_pin_list);
+				quiesced = nv_rs_dma_gpu_quiesced(gpu_id);
+				if (!quiesced)
+					list_add_tail(&pin->link, &nv_rs_retained_prime_pin_list);
 				mutex_unlock(&nv_rs_retained_dma_lock);
-				continue;
+				if (!quiesced)
+					continue;
 			}
 			pr_info("nvidia_rs: released parked PRIME scanout mapping of client 0x%x\n",
 				h_client);

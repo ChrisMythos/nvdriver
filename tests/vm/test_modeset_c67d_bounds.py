@@ -165,12 +165,20 @@ struct nv_rs_kms_head_commit {{
 }};
 
 static u32 hblank_delay_writes[NV_RS_KMS_MAX_HEADS];
+static u32 hblank_delay_payload[NV_RS_KMS_MAX_HEADS];
+static u32 hblank_delay_put[NV_RS_KMS_MAX_HEADS];
 static u32 hblank_delay_other_writes = 0U;
 static u32 core_update_writes = 0U;
+static u32 core_update_put = 0U;
+static u32 core_kicked_put = 0U;
 static u32 core_payload[0x5000 / 4];
 static bool core_written[0x5000 / 4];
+static u32 core_written_put[0x5000 / 4];
 static u32 win_storage_writes = 0U;
 static u32 win_storage_payload = 0xffffffffU;
+static u32 win_storage_put = 0U;
+static u32 win_update_put = 0U;
+static u32 win_kicked_put[NV_RS_KMS_MAX_HEADS];
 static u32 active_head_stride = 0x400U;
 static u32 core_pb_tag = 0U;
 static u32 win_pb_tag = 1U;
@@ -186,28 +194,46 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
         if ((m / 4U) < (sizeof(core_payload) / sizeof(core_payload[0]))) {{
             core_payload[m / 4U] = d;
             core_written[m / 4U] = true;
+            core_written_put[m / 4U] = *put;
         }}
         if (m >= NVDISP_CORE_HEAD_BASE) {{
             u32 rel = m - NVDISP_CORE_HEAD_BASE;
             u32 h = rel / active_head_stride;
             u32 off = rel % active_head_stride;
             if (off == NVDISP_HEAD_SET_HBLANK_DELAY) {{
-                if (h < NV_RS_KMS_MAX_HEADS)
+                if (h < NV_RS_KMS_MAX_HEADS) {{
                     hblank_delay_writes[h]++;
-                else
+                    hblank_delay_payload[h] = d;
+                    hblank_delay_put[h] = *put;
+                }} else {{
                     hblank_delay_other_writes++;
+                }}
             }}
         }}
-        if (m == NVDISP_CORE_UPDATE)
+        if (m == NVDISP_CORE_UPDATE) {{
             core_update_writes++;
+            core_update_put = *put;
+        }}
     }} else if (pb->cpu_va == &win_pb_tag) {{
         if (m == NVDISP_WIN_SET_STORAGE) {{
             win_storage_writes++;
             win_storage_payload = d;
+            win_storage_put = *put;
+        }} else if (m == NVDISP_WIN_UPDATE) {{
+            win_update_put = *put;
         }}
     }}
 }}
-static void nvdisp_pb_kickoff(void *c, u32 put) {{ (void)c; (void)put; }}
+static void nvdisp_pb_kickoff(void *c, u32 put) {{
+    uintptr_t off = (uintptr_t)c - (uintptr_t)mock_bar0;
+    if (off == 0U) {{
+        core_kicked_put = put;
+    }} else if (off >= 0x10000U) {{
+        u32 idx = (u32)((off - 0x10000U) / NV_UDISP_CHANNEL_STRIDE);
+        assert(((off - 0x10000U) % NV_UDISP_CHANNEL_STRIDE) == 0U && idx < NV_RS_KMS_MAX_HEADS);
+        win_kicked_put[idx] = put;
+    }}
+}}
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; return true; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
     (void)d; (void)hs; (void)pre_modeset;
@@ -292,37 +318,50 @@ static void run_full_commit_check(u32 core_class, u32 win_class, u32 head, u32 w
     active_head_stride = nvdisp_core_is_c9_plus(&dev) ? 0x800U : 0x400U;
     hbase = NVDISP_CORE_HEAD_BASE + head * active_head_stride;
     memset(hblank_delay_writes, 0, sizeof(hblank_delay_writes));
+    memset(hblank_delay_payload, 0xff, sizeof(hblank_delay_payload));
+    memset(hblank_delay_put, 0, sizeof(hblank_delay_put));
     hblank_delay_other_writes = 0U;
     core_update_writes = 0U;
+    core_update_put = 0U;
+    core_kicked_put = 0U;
     memset(core_payload, 0, sizeof(core_payload));
     memset(core_written, 0, sizeof(core_written));
+    memset(core_written_put, 0, sizeof(core_written_put));
     win_storage_writes = 0U;
     win_storage_payload = 0xffffffffU;
+    win_storage_put = 0U;
+    win_update_put = 0U;
+    memset(win_kicked_put, 0, sizeof(win_kicked_put));
 
     assert(kms_hw_commit_head(&dev, &c) == 0);
-    assert(core_update_writes == 1U);
+    assert(core_update_writes == 1U && core_update_put > 0U && core_update_put <= core_kicked_put);
 
-    /* Verify all three bounds methods actually emitted by kms_hw_commit_head(). */
+    /* Verify all three bounds methods actually emitted before CORE_UPDATE and within Core kickoff PUT. */
     fmt_m = NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_FMT_BOUNDS_OFF + head * 0x80U;
     usage_m = NVDISP_CORE_WIN_SET_CTRL_BASE + NVDISP_CORE_WIN_USAGE_BOUNDS_OFF + head * 0x80U;
     head_usage_m = hbase + NVDISP_HEAD_SET_USAGE_BOUNDS;
-    assert(core_written[fmt_m / 4U]);
-    assert(core_written[usage_m / 4U]);
-    assert(core_written[head_usage_m / 4U]);
+    assert(core_written[fmt_m / 4U] && core_written_put[fmt_m / 4U] < core_update_put);
+    assert(core_written[usage_m / 4U] && core_written_put[usage_m / 4U] < core_update_put);
+    assert(core_written[head_usage_m / 4U] && core_written_put[head_usage_m / 4U] < core_update_put);
     assert(core_payload[fmt_m / 4U] == (is_c57d_plus ? 0x0eU : 0x3ffffU));
     assert(core_payload[usage_m / 4U] == (is_c57d_plus ? (0x10110000U | (width + 22U)) : 0x120000U));
     assert(core_payload[head_usage_m / 4U] == (is_c57d_plus ? 0x1014U : 0x4U));
 
-    /* Verify NVDISP_WIN_SET_STORAGE actually emitted by kms_hw_commit_head(). */
+    /* Verify NVDISP_WIN_SET_STORAGE emitted before WIN_UPDATE and within selected Window kickoff PUT. */
     assert(win_storage_writes == 1U && win_storage_payload == expect_storage);
+    assert(win_storage_put > 0U && win_storage_put < win_update_put &&
+           win_update_put <= win_kicked_put[head]);
 
-    /* Verify HBLANK_DELAY across every head address. */
+    /* Verify HBLANK_DELAY across every head address and zero payload inside submitted Core packet. */
     assert(hblank_delay_other_writes == 0U);
     for (u32 h = 0U; h < NV_RS_KMS_MAX_HEADS; h++) {{
-        if (expect_hblank && h == head)
+        if (expect_hblank && h == head) {{
             assert(hblank_delay_writes[h] == 1U);
-        else
+            assert(hblank_delay_payload[h] == 0U);
+            assert(hblank_delay_put[h] > 0U && hblank_delay_put[h] < core_update_put);
+        }} else {{
             assert(hblank_delay_writes[h] == 0U);
+        }}
     }}
 }}
 
@@ -396,6 +435,7 @@ struct nv_rs_kms_device {{
     u32 win_put[NV_RS_KMS_MAX_HEADS];
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+    u32 detached_heads_since_reclaim;
 }};
 struct nv_rs_kms_head_commit {{ struct nv_rs_kms_memory *cursor_mem; u32 cursor_w; }};
 
@@ -469,7 +509,9 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
         core_push_count++;
         if (!saw_win_idle_ok || mock_armed_read_count <= mock_armed_reads_before_zero)
             saw_core_before_armed_zero = true;
-        if (m == NVDISP_CORE_WIN_SET_CTRL_BASE)
+        if (m >= NVDISP_CORE_WIN_SET_CTRL_BASE &&
+            m < NVDISP_CORE_WIN_SET_CTRL_BASE + NV_RS_KMS_MAX_HEADS * 2U * 0x80U &&
+            ((m - NVDISP_CORE_WIN_SET_CTRL_BASE) % 0x80U) == 0U)
             saw_owner_none_write = true;
         if (m == NVDISP_CORE_SOR_SET_CTRL_BASE + 1U * 0x20U) {{
             saw_sor_write = true;
@@ -627,6 +669,38 @@ int main(void) {{
     mock_armed_read_count = 0U;
     mock_armed_stuck = true;
     mock_armed_stuck_value = 0x00000100U;
+    mock_sleep_calls = 0U;
+    mock_sleep_min_seen = 0xffffffffU;
+    mock_sleep_max_seen = 0U;
+    assert(!kms_hw_detach_head_core(&dev, 0U));
+    assert(core_push_count == 0U && !saw_core_kick);
+    assert(mock_armed_read_count == 201U);
+    assert(mock_sleep_calls == 200U && mock_sleep_min_seen == 500U && mock_sleep_max_seen == 1000U);
+
+    /* 4. Stuck ISO0 value 0x00010000 (zero low halfword) must also fail detach with zero
+     * Core pushes and obey the exact 200-request / 500-1000 us sleep budget. */
+    dev.win_put[0] = 0U;
+    dev.core_put = 0U;
+    dev.heads[0].hw_active = false;
+    dev.heads[0].hw_scanout_armed = true;
+    dev.heads[0].hw_win_blanked = false;
+    dev.heads[0].hw_sor = 1U;
+    dev.heads[0].hw_sor_claimed = true;
+    core_push_count = 0U;
+    saw_win_kick = false;
+    win_kicked_put = 0U;
+    win_packet_start_put = 0U;
+    win_ctx_zero_put = 0U;
+    win_off_zero_put = 0U;
+    win_update_put = 0U;
+    win_iso0_nonzero = false;
+    saw_valid_win_blank_packet = false;
+    saw_win_idle_ok = false;
+    saw_core_kick = false;
+    core_kicked_put = 0U;
+    mock_armed_read_count = 0U;
+    mock_armed_stuck = true;
+    mock_armed_stuck_value = 0x00010000U;
     mock_sleep_calls = 0U;
     mock_sleep_min_seen = 0xffffffffU;
     mock_sleep_max_seen = 0U;

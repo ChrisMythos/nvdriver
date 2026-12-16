@@ -796,6 +796,7 @@ struct nv_rs_kms_mem_entry {
 	struct device *sysmem_dma_dev;
 	bool exported;
 	bool retained_scanout;
+	u32 retained_scanout_head_mask;
 };
 
 #define NV_SEMSURF_CMD_REF_MEMORY        0x00da0001U
@@ -982,6 +983,7 @@ struct nv_rs_kms_device {
 	spinlock_t retained_mem_lock;
 	struct list_head retained_mem_list;
 	struct list_head retained_prime_pins;
+	u32 detached_heads_since_reclaim;
 	struct nv_rs_modeset_dma_buf notify_pb;
 	u64 bar1_revoke_epoch;
 	struct ida fb_slot_ida;
@@ -4153,11 +4155,14 @@ err_release:
 }
 
 static void kms_retain_scanout_backing(struct nv_rs_kms_device *dev,
+				       u32 head,
 				       struct nv_rs_kms_memory *mem,
 				       struct nv_rs_kms_prime_pin *prime_pin,
 				       struct sg_table **dma_sgt_io,
 				       struct device *dma_dev)
 {
+	u32 head_bit = (head < NV_RS_KMS_MAX_HEADS) ? (1U << head) : ~0U;
+
 	if (!dev)
 		return;
 	mutex_lock(&nv_rs_kms_lock);
@@ -4165,6 +4170,7 @@ static void kms_retain_scanout_backing(struct nv_rs_kms_device *dev,
 		struct nv_rs_kms_mem_entry *entry =
 			container_of(mem, struct nv_rs_kms_mem_entry, mem);
 
+		entry->retained_scanout_head_mask |= head_bit;
 		if (!entry->retained_scanout) {
 			entry->retained_scanout = true;
 			entry->mem.refcount++;
@@ -4175,10 +4181,13 @@ static void kms_retain_scanout_backing(struct nv_rs_kms_device *dev,
 			*dma_sgt_io = NULL;
 		}
 	}
-	if (prime_pin && !prime_pin->retained) {
-		prime_pin->retained = true;
-		refcount_inc(&prime_pin->refs);
-		list_add_tail(&prime_pin->link, &dev->retained_prime_pins);
+	if (prime_pin) {
+		prime_pin->retained_head_mask |= head_bit;
+		if (!prime_pin->retained) {
+			prime_pin->retained = true;
+			refcount_inc(&prime_pin->refs);
+			list_add_tail(&prime_pin->link, &dev->retained_prime_pins);
+		}
 	}
 	mutex_unlock(&nv_rs_kms_lock);
 }
@@ -6294,6 +6303,8 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	hs->hw_win_blanked = false;
 	hs->hw_scanout_armed = false;
 	hs->hw_sor_claimed = false;
+	if (head < NV_RS_KMS_MAX_HEADS)
+		dev->detached_heads_since_reclaim |= (1U << head);
 	return true;
 }
 
@@ -7370,10 +7381,51 @@ static int kms_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
 	return 0;
 }
 
+static void kms_collect_recovered_scanout_backing_locked(
+	struct nv_rs_kms_device *dev,
+	struct list_head *free_mems,
+	struct list_head *free_pins)
+{
+	u32 stopped_mask = dev->detached_heads_since_reclaim;
+	struct nv_rs_kms_mem_entry *entry, *entry_tmp;
+	struct nv_rs_kms_prime_pin *pin, *pin_tmp;
+
+	if (stopped_mask == 0U)
+		return;
+	dev->detached_heads_since_reclaim = 0U;
+
+	list_for_each_entry_safe(entry, entry_tmp, &dev->mem_list, link) {
+		if (!entry->retained_scanout)
+			continue;
+		entry->retained_scanout_head_mask &= ~stopped_mask;
+		if (entry->retained_scanout_head_mask != 0U)
+			continue;
+		entry->retained_scanout = false;
+		if (entry->mem.refcount > 0)
+			entry->mem.refcount--;
+		if (entry->mem.refcount == 0) {
+			list_del_init(&entry->link);
+			list_add_tail(&entry->link, free_mems);
+		}
+	}
+	list_for_each_entry_safe(pin, pin_tmp, &dev->retained_prime_pins, link) {
+		pin->retained_head_mask &= ~stopped_mask;
+		if (pin->retained_head_mask != 0U)
+			continue;
+		pin->retained = false;
+		list_del_init(&pin->link);
+		list_add_tail(&pin->link, free_pins);
+	}
+}
+
 static int kms_commit_head(struct nv_rs_kms_device *dev,
 			   struct nv_rs_kms_head_commit *commit)
 {
 	struct nv_rs_kms_head_state *hs;
+	LIST_HEAD(free_mems);
+	LIST_HEAD(free_pins);
+	struct nv_rs_kms_mem_entry *entry, *entry_tmp;
+	struct nv_rs_kms_prime_pin *pin, *pin_tmp;
 	int ret;
 
 	if (!dev || !commit || commit->head >= dev->num_heads)
@@ -7392,7 +7444,17 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 			hs->flip_seq++;
 		}
 	}
+	kms_collect_recovered_scanout_backing_locked(dev, &free_mems, &free_pins);
 	mutex_unlock(&nv_rs_kms_lock);
+
+	list_for_each_entry_safe(entry, entry_tmp, &free_mems, link) {
+		list_del_init(&entry->link);
+		kms_free_memory_entry(dev, entry);
+	}
+	list_for_each_entry_safe(pin, pin_tmp, &free_pins, link) {
+		list_del_init(&pin->link);
+		kms_prime_pin_put(pin);
+	}
 	return ret;
 }
 

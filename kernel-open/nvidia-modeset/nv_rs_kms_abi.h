@@ -205,6 +205,7 @@ struct nv_rs_kms_prime_pin {
 	struct device *dev;
 	u32 gpu_id;
 	u32 h_client;
+	u32 retained_head_mask;
 	bool retained;
 };
 
@@ -312,6 +313,7 @@ struct nv_rs_kms_ops {
 			    struct nv_rs_kms_memory *mem);
 	void (*put_prime_pin)(struct nv_rs_kms_prime_pin *pin);
 	void (*retain_scanout_backing)(struct nv_rs_kms_device *dev,
+				       u32 head,
 				       struct nv_rs_kms_memory *mem,
 				       struct nv_rs_kms_prime_pin *prime_pin,
 				       struct sg_table **dma_sgt_io,

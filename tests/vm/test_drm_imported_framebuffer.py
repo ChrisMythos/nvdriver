@@ -525,11 +525,13 @@ static int mock_commit_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_
     return mock_commit_rc;
 }
 static void mock_retain_scanout_backing(struct nv_rs_kms_device *dev,
+                                        u32 head,
                                         struct nv_rs_kms_memory *mem,
                                         struct nv_rs_kms_prime_pin *prime,
                                         struct sg_table **dma_sgt_io,
                                         struct device *dma_dev) {
     (void)dev;
+    (void)head;
     (void)mem;
     retain_backing_calls++;
     if (dma_sgt_io && *dma_sgt_io) {
@@ -549,7 +551,8 @@ static void mock_retain_scanout_backing(struct nv_rs_kms_device *dev,
 }
 static struct {
     int (*commit_head)(struct nv_rs_kms_device *, struct nv_rs_kms_head_commit *);
-    void (*retain_scanout_backing)(struct nv_rs_kms_device *, struct nv_rs_kms_memory *,
+    void (*retain_scanout_backing)(struct nv_rs_kms_device *, u32,
+                                   struct nv_rs_kms_memory *,
                                    struct nv_rs_kms_prime_pin *, struct sg_table **,
                                    struct device *);
 } nv_kms = {

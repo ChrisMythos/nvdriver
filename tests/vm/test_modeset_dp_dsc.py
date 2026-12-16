@@ -2024,6 +2024,7 @@ struct nv_rs_kms_device {
     u32 dsc_pending_power_off_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+    u32 detached_heads_since_reclaim;
 };
 struct nv_rs_kms_head_commit {
     u32 head;
@@ -2763,6 +2764,7 @@ struct nv_rs_kms_device {{
     int retained_mem_lock;
     struct list_head retained_mem_list;
     struct list_head retained_prime_pins;
+    u32 detached_heads_since_reclaim;
     int fb_slot_ida;
     int scanout_bind_lock;
 }};
@@ -3553,6 +3555,7 @@ struct nv_rs_kms_device {{
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
     struct list_head retained_prime_pins;
+    u32 detached_heads_since_reclaim;
     int fb_slot_ida;
     mutex_t scanout_bind_lock;
 }};
@@ -4187,6 +4190,7 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_disconnected_mask, dsc_pending_power_off_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+    u32 detached_heads_since_reclaim;
 }};
 struct nv_rs_kms_head_commit {{
     u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
@@ -5616,6 +5620,7 @@ struct nv_rs_kms_device {{
     u32 win_put[NV_RS_KMS_MAX_HEADS];
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
+    u32 detached_heads_since_reclaim;
 }};
 struct nv_rs_kms_head_commit {{
     struct nv_rs_kms_memory *cursor_mem;
@@ -5805,7 +5810,10 @@ int main(void) {{
             if (core_first_idx < 0) core_first_idx = (int)i;
             if (ops[i].off == NVDISP_CORE_UPDATE && ops[i].val == 0U)
                 core_upd_idx = (int)i;
-            if (ops[i].off == NVDISP_CORE_WIN_SET_CTRL_BASE && ops[i].val == 0x0fU)
+            if (ops[i].off >= NVDISP_CORE_WIN_SET_CTRL_BASE &&
+                ops[i].off < NVDISP_CORE_WIN_SET_CTRL_BASE + NV_RS_KMS_MAX_HEADS * 2U * 0x80U &&
+                ((ops[i].off - NVDISP_CORE_WIN_SET_CTRL_BASE) % 0x80U) == 0U &&
+                ops[i].val == 0x0fU)
                 saw_owner_none = true;
             if (ops[i].off == NVDISP_CORE_HEAD_BASE + NVDISP_HEAD_SET_CTRL_CURSOR && ops[i].val == 0xcfU)
                 saw_cur_disabled = true;
@@ -6283,7 +6291,7 @@ static void vunmap(void *p) {{ (void)p; vunmap_calls++; }}
 static void dma_unmap_sgtable(struct device *d, struct sg_table *s, int dir, unsigned long attrs) {{
     (void)d; (void)dir; (void)attrs;
     /* DMA unmap MUST happen before pages are put! */
-    assert(pages_put == 0U || s->unmapped == 0);
+    assert(pages_put == 0U && s->unmapped == 0);
     s->unmapped++;
     sysmem_dma_unmaps++;
 }}
