@@ -253,6 +253,13 @@ int main(void)
     edid_serial_marker = 40;
     check(c, 3, 43, 0, 0, true);
     assert(last_dp_msa_arg == 0U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_UNKNOWN);
+    /* Prime a VRR-capable probe before clearing dev.kms_dev so the no-KMS fallback
+     * proves it actively clears vrr_prop rather than inheriting 0 from the prior swap. */
+    out.info.dp_msa_timing_par_ignored = NV_RS_KMS_DP_MSA_TRUE;
+    out.dp_msa_last_read_unknown = false;
+    edid_serial_marker = 50;
+    check(c, 3, 43, 0, 1, true);
+    assert(c->vrr_prop == 1);
     require_dp_msa_arg = false;
 
     dev.kms_dev = NULL;

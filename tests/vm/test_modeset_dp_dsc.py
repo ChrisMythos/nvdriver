@@ -74,6 +74,7 @@ struct nv_rs_kms_device {
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
+    u32 vrr_aux_retired_mask;
     u32 vrr_power_off_retired_mask;
     u64 dsc_teardown_gen;
 };
@@ -1838,6 +1839,7 @@ struct nv_rs_kms_device {
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
+    u32 vrr_aux_retired_mask;
     u32 vrr_power_off_retired_mask;
     u32 dsc_pending_power_off_mask;
     u64 dsc_teardown_gen;
@@ -2414,6 +2416,7 @@ int main(void) {{
         clear_pwr_fn = extract_function(source, "static void kms_dp_clear_pending_power_off(")
         vrr_helpers_fn = "\n".join(
             [
+                extract_function(source, "static bool kms_vrr_is_aux_retired("),
                 extract_function(source, "static bool kms_vrr_is_power_off_retired("),
                 extract_function(source, "static void kms_vrr_clear_power_off_retired("),
                 extract_function(source, "static bool kms_vrr_slot_in_use("),
@@ -2423,6 +2426,7 @@ int main(void) {{
                 extract_function(source, "static u32 kms_vrr_count_free_cleanup_slots("),
                 extract_function(source, "static u32 kms_vrr_count_reserved_head_slots("),
                 extract_function(source, "static void kms_vrr_clear_slot_keep_park("),
+                extract_function(source, "static void kms_vrr_strip_retired_aux_slot("),
                 extract_function(source, "static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *dev,\n\t\t\t\t\t     u32 dpy_id, u32 head)\n{"),
                 extract_function(source, "static bool kms_vrr_drain_slot(struct nv_rs_kms_device *dev,\n\t\t\t       struct nv_rs_kms_vrr_cleanup *slot,\n\t\t\t       bool allow_power_off)\n{"),
                 extract_function(source, "static void kms_vrr_drain_all_pending_cleanups(struct nv_rs_kms_device *dev,\n\t\t\t\t\t       u32 skip_dpy_id,\n\t\t\t\t\t       bool allow_power_off)\n{"),
@@ -2618,6 +2622,7 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
+    u32 vrr_aux_retired_mask;
     u32 vrr_power_off_retired_mask;
     u32 dsc_pending_power_off_mask;
     u64 dsc_teardown_gen;
@@ -2690,7 +2695,7 @@ static void nv_rs_modeset_vram_free(u32 g, u64 t) {{ (void)g; (void)t; }}
 static void kms_destroy_mem_entry_sync(struct nv_rs_kms_mem_entry *e) {{ (void)e; }}
 static void kms_release_lut_vidmem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *h, struct nv_rs_kms_memory *m, bool f) {{ (void)d; (void)h; (void)m; (void)f; }}
 static inline u8 kms_vrr_teardown_rm_and_dp_steps(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, u8 w) {{ (void)d; (void)id; (void)p; (void)m; (void)w; return 0U; }}
-static bool kms_vrr_record_pending_cleanup(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h) {{ (void)d; (void)id; (void)p; (void)m; (void)po; (void)h; return true; }}
+static inline bool kms_vrr_record_pending_cleanup_steps(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h, u8 st) {{ (void)d; (void)id; (void)p; (void)m; (void)po; (void)h; (void)st; return true; }}
 static void kms_free_vrr_park_slots(struct nv_rs_kms_device *d) {{
     for (u32 i = 0; i < NV_RS_KMS_MAX_CONNECTORS; i++) {{
         free(d->vrr_pending_cleanups[i].park);
@@ -3518,7 +3523,7 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_gpu_caps caps;
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
-    u32 dsc_disconnected_mask, vrr_power_off_retired_mask, dsc_pending_power_off_mask;
+    u32 dsc_disconnected_mask, vrr_aux_retired_mask, vrr_power_off_retired_mask, dsc_pending_power_off_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_modeset_parked_vrr *dsc_park;
     struct nv_rs_modeset_parked_root *root_park;
@@ -3553,7 +3558,12 @@ static void kms_release_lut_vidmem_entry(struct nv_rs_kms_device *d, struct nv_r
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; return true; }}
 static void kms_init_head_luts(struct nv_rs_kms_device *d) {{ (void)d; }}
 static void kms_vrr_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {{ (void)d; }}
-static bool kms_vrr_record_pending_cleanup(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h) {{ (void)d; (void)id; (void)p; (void)m; (void)po; (void)h; return true; }}
+#define KMS_VRR_STEP_RM  (1U << 0)
+#define KMS_VRR_STEP_AUX (1U << 1)
+#define KMS_VRR_STEP_ALL (KMS_VRR_STEP_RM | KMS_VRR_STEP_AUX)
+static inline bool kms_vrr_record_pending_cleanup_steps(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h, u8 st) {{ (void)d; (void)id; (void)p; (void)m; (void)po; (void)h; (void)st; return true; }}
+static inline void kms_vrr_strip_retired_aux_slot(struct nv_rs_kms_vrr_cleanup *s) {{ (void)s; }}
+static inline bool kms_vrr_is_aux_retired(const struct nv_rs_kms_device *d, u32 id) {{ return ((d->dsc_disconnected_mask | d->vrr_aux_retired_mask) & id) != 0U; }}
 static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *d, u32 id, u32 h) {{ (void)d; (void)id; (void)h; return true; }}
 static void kms_vrr_drain_all_pending_cleanups(struct nv_rs_kms_device *d, u32 s, bool a) {{ (void)d; (void)s; (void)a; }}
 static bool kms_vrr_retain_slot_locked(u32 g, struct nv_rs_kms_vrr_cleanup *s) {{ (void)g; (void)s; return true; }}
@@ -4217,6 +4227,7 @@ static inline void kms_hw_push_vrr_core(struct nv_rs_kms_device *d, u32 hb, bool
 static inline u8 kms_vrr_teardown_rm_and_dp_steps(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, u8 w) {{ (void)d; (void)id; (void)p; (void)m; (void)w; return 0U; }}
 static inline bool kms_vrr_record_pending_cleanup_steps(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h, u8 st) {{ (void)d; (void)id; (void)p; (void)m; (void)po; (void)h; (void)st; return true; }}
 static inline bool kms_vrr_record_pending_cleanup(struct nv_rs_kms_device *d, u32 id, u32 p, const struct nv_rs_kms_mode_timings *m, bool po, u32 h) {{ (void)d; (void)id; (void)p; (void)m; (void)po; (void)h; return true; }}
+static inline bool kms_vrr_is_power_off_retired(const struct nv_rs_kms_device *d, u32 id) {{ return ((d->dsc_disconnected_mask | d->vrr_power_off_retired_mask) & id) != 0U; }}
 static inline void kms_vrr_clear_power_off_retired(struct nv_rs_kms_device *d, u32 id) {{ (void)d; (void)id; }}
 static bool kms_vrr_record_pending_power_off(struct nv_rs_kms_device *d, u32 id, u32 h) {{ (void)d; (void)id; (void)h; return true; }}
 static struct nv_rs_kms_vrr_cleanup *kms_vrr_find_pending_cleanup(struct nv_rs_kms_device *d, u32 id) {{ (void)d; (void)id; return NULL; }}
