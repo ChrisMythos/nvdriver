@@ -202,10 +202,11 @@ struct nv_rs_modeset_parked_vrr {
 	u8  vrr_pending;
 	u8  power_off_pending;
 	u8  has_vrr_head;
-	u8  dsc_sink_pending;
-	u8  dsc_fec_pending;
-	u8  dsc_fec_ready_pending;
-	u8  pad[2];
+	u8  vrr_steps;
+	u32 dsc_sink_mask;
+	u32 dsc_fec_mask;
+	u32 dsc_fec_ready_mask;
+	u32 dsc_power_off_mask;
 	struct nv_rs_kms_mode_timings mode;
 	struct list_head link;
 };

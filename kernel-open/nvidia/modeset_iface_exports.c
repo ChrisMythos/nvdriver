@@ -818,15 +818,17 @@ static void nv_rs_modeset_root_clear_client(u32 gpu_id, u32 h_client)
 void nv_rs_modeset_vrr_park_rec(struct nv_rs_modeset_parked_vrr *rec)
 {
 	struct nv_rs_modeset_parked_vrr *existing;
+	bool has_dsc, has_vrr;
 
 	if (!rec) {
 		pr_err("nvidia_rs: no reserved record to park VRR cleanup; display reset required\n");
 		return;
 	}
-	if (rec->dpy_id == 0U ||
-	    (!rec->vrr_pending && !rec->power_off_pending &&
-	     !rec->dsc_sink_pending && !rec->dsc_fec_pending &&
-	     !rec->dsc_fec_ready_pending)) {
+	has_dsc = (rec->dsc_sink_mask | rec->dsc_fec_mask |
+		   rec->dsc_fec_ready_mask | rec->dsc_power_off_mask) != 0U;
+	has_vrr = (rec->dpy_id != 0U) &&
+		  (rec->vrr_pending != 0U || rec->power_off_pending != 0U);
+	if (!has_vrr && !has_dsc) {
 		kfree(rec);
 		return;
 	}
@@ -836,20 +838,21 @@ void nv_rs_modeset_vrr_park_rec(struct nv_rs_modeset_parked_vrr *rec)
 		if (existing->gpu_id == rec->gpu_id &&
 		    existing->dpy_id == rec->dpy_id &&
 		    existing->h_client == rec->h_client) {
+			u8 ex_steps = existing->vrr_pending ?
+				      (existing->vrr_steps ? existing->vrr_steps : 0x3U) : 0U;
+			u8 rc_steps = rec->vrr_pending ?
+				      (rec->vrr_steps ? rec->vrr_steps : 0x3U) : 0U;
+
 			existing->vrr_pending =
 				(existing->vrr_pending || rec->vrr_pending) ? 1U : 0U;
+			existing->vrr_steps = ex_steps | rc_steps;
 			existing->power_off_pending =
 				(existing->power_off_pending ||
 				 rec->power_off_pending) ? 1U : 0U;
-			existing->dsc_sink_pending =
-				(existing->dsc_sink_pending ||
-				 rec->dsc_sink_pending) ? 1U : 0U;
-			existing->dsc_fec_pending =
-				(existing->dsc_fec_pending ||
-				 rec->dsc_fec_pending) ? 1U : 0U;
-			existing->dsc_fec_ready_pending =
-				(existing->dsc_fec_ready_pending ||
-				 rec->dsc_fec_ready_pending) ? 1U : 0U;
+			existing->dsc_sink_mask |= rec->dsc_sink_mask;
+			existing->dsc_fec_mask |= rec->dsc_fec_mask;
+			existing->dsc_fec_ready_mask |= rec->dsc_fec_ready_mask;
+			existing->dsc_power_off_mask |= rec->dsc_power_off_mask;
 			if (rec->vrr_pending) {
 				existing->sor_proto = rec->sor_proto;
 				existing->mode = rec->mode;
@@ -916,10 +919,14 @@ bool nv_rs_modeset_vrr_has_parked_dpy(u32 gpu_id, u32 dpy_id)
 		return false;
 	mutex_lock(&nv_rs_parked_vrr_lock);
 	list_for_each_entry(e, &nv_rs_parked_vrr_list, link) {
-		if (e->gpu_id == gpu_id && e->dpy_id == dpy_id &&
-		    (e->vrr_pending != 0U || e->power_off_pending != 0U ||
-		     e->dsc_sink_pending != 0U || e->dsc_fec_pending != 0U ||
-		     e->dsc_fec_ready_pending != 0U || e->h_client != 0U)) {
+		u32 dsc_any = e->dsc_sink_mask | e->dsc_fec_mask |
+			      e->dsc_fec_ready_mask | e->dsc_power_off_mask;
+
+		if (e->gpu_id == gpu_id &&
+		    ((e->dpy_id == dpy_id &&
+		      (e->vrr_pending != 0U || e->power_off_pending != 0U ||
+		       e->h_client != 0U)) ||
+		     (dsc_any & dpy_id) != 0U)) {
 			found = true;
 			break;
 		}
@@ -937,13 +944,16 @@ void nv_rs_modeset_vrr_cancel_power_off(u32 gpu_id, u32 dpy_id)
 		return;
 	mutex_lock(&nv_rs_parked_vrr_lock);
 	list_for_each_entry_safe(e, tmp, &nv_rs_parked_vrr_list, link) {
-		if (e->gpu_id != gpu_id || e->dpy_id != dpy_id ||
-		    e->h_client != 0U || e->power_off_pending == 0U)
+		if (e->gpu_id != gpu_id || e->h_client != 0U)
 			continue;
-		e->power_off_pending = 0U;
-		e->head = 0U;
-		if (e->vrr_pending == 0U && e->dsc_sink_pending == 0U &&
-		    e->dsc_fec_pending == 0U && e->dsc_fec_ready_pending == 0U) {
+		if (e->dpy_id == dpy_id && e->power_off_pending != 0U) {
+			e->power_off_pending = 0U;
+			e->head = 0U;
+		}
+		e->dsc_power_off_mask &= ~dpy_id;
+		if (e->vrr_pending == 0U && e->power_off_pending == 0U &&
+		    (e->dsc_sink_mask | e->dsc_fec_mask |
+		     e->dsc_fec_ready_mask | e->dsc_power_off_mask) == 0U) {
 			list_del_init(&e->link);
 			list_add_tail(&e->link, &to_free);
 		}
