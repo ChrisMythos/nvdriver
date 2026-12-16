@@ -2565,6 +2565,12 @@ static u32 mock_setval_rc = 0;
 static u32 mock_unreg_rc = 0;
 static int mock_unreg_calls = 0;
 static int mock_setval_calls = 0;
+static int mock_setval_attempts = 0;
+static u64 mock_setval_last_idx = 0;
+static u64 mock_setval_last_val = 0;
+static int mock_waiter_attempts = 0;
+static u64 mock_waiter_last_idx = 0;
+static u64 mock_waiter_last_val = 0;
 static struct nv_rs_rm_kernel_cb_ex saved_rm_kcb;
 static bool saved_rm_kcb_armed = false;
 static int g_race_mode = 0; /* 3: immediate rm_cb during 0x00da0003 */
@@ -2619,6 +2625,9 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *params, u32 sz) {
         u64 *p = (u64 *)params;
         struct nv_rs_rm_kernel_cb_ex kcb_copy;
         assert(sz == 32);
+        mock_waiter_attempts++;
+        mock_waiter_last_idx = p[0];
+        mock_waiter_last_val = p[1];
         if (mock_waiter_rc) return mock_waiter_rc;
         if (p[0] >= 16) return 0x2cU;
         last_rm_kcb_ptr = (const void *)(uintptr_t)p[3];
@@ -2664,6 +2673,9 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *params, u32 sz) {
     if (cmd == NV_SEMSURF_CMD_SET_VALUE) {
         u64 *p = (u64 *)params;
         assert(sz == 16);
+        mock_setval_attempts++;
+        mock_setval_last_idx = p[0];
+        mock_setval_last_val = p[1];
         if (mock_setval_rc) return mock_setval_rc;
         if (p[0] >= 16) return 0x2cU;
         gpu_sem_slots[p[0]] = p[1];
@@ -2806,16 +2818,29 @@ int main(void) {
     assert(mock_alloc_range_frees(last_rm_kcb_ptr, sizeof(struct nv_rs_rm_kernel_cb_ex)) == 1U);
 
     /* 9. BUSY_RETRY (0x03) on BOTH 0x00da0004 (signal) AND 0x00da0003 (register waiter) maps to
-     * -EAGAIN and releases the waiter allocation with no leaked RM registration. */
-    mock_setval_rc = NV_ERR_BUSY_RETRY;
-    assert(kms_semsurf_signal(ss, 0, 51) == -EAGAIN);
-    mock_setval_rc = 0;
+     * -EAGAIN in a single RM attempt, leaving GPU slot unchanged / invoking no callback, and
+     * releasing the waiter allocation with no leaked RM registration. (PRRT_kwDOV-kH5s7E3aXi) */
+    {
+        int sv_att = mock_setval_attempts;
+        u64 prev_gpu_val = gpu_sem_slots[0];
+        mock_setval_rc = NV_ERR_BUSY_RETRY;
+        assert(kms_semsurf_signal(ss, 0, 51) == -EAGAIN);
+        assert(mock_setval_attempts == sv_att + 1 &&
+               mock_setval_last_idx == 0ULL && mock_setval_last_val == 51ULL &&
+               gpu_sem_slots[0] == prev_gpu_val);
+        mock_setval_rc = 0;
+    }
     {
         size_t allocs_before = mock_alloc_count;
         u32 regs_before = mock_rm_active_regs();
+        int wa_att = mock_waiter_attempts;
+        int cb_before = cb_fired;
         mock_waiter_rc = NV_ERR_BUSY_RETRY;
         w3 = (struct nv_rs_kms_semsurf_waiter *)0xdeadbeef;
         assert(kms_semsurf_register_waiter(ss, 0, 55, on_waiter_fired, (void *)0x89, &w3) == -EAGAIN);
+        assert(mock_waiter_attempts == wa_att + 1 &&
+               mock_waiter_last_idx == 0ULL && mock_waiter_last_val == 55ULL &&
+               cb_fired == cb_before);
         assert(w3 == NULL && list_empty(&ss->waiters));
         assert(mock_rm_active_regs() == regs_before);
         assert(mock_alloc_count > allocs_before);
@@ -5246,7 +5271,7 @@ int main(void) {
         {
             int i_hi = log_find(win_log, win_log_n, NVDISP_WIN_SET_SURF_HI_ISO0, 0x00000001U);
             int i_lo = log_find(win_log, win_log_n, NVDISP_WIN_SET_SURF_LO_ISO0, 0x8000100dU);
-            int i_upd = log_find_off(win_log, win_log_n, NVDISP_WIN_UPDATE);
+            int i_upd = log_find(win_log, win_log_n, NVDISP_WIN_UPDATE, 0x1U);
             int i_kick = log_find_off(win_log, win_log_n, 0xffff0001U);
             assert(i_hi >= 0 && i_lo >= 0 && i_upd > i_hi && i_upd > i_lo && i_kick > i_upd);
         }
@@ -7110,8 +7135,12 @@ static u32 kms_rm_alloc(u32 r, u32 p, u32 n, u32 c, void *par) {
         return 0x56U;
     return 0U;
 }
+static u32 mock_rm_free_status_calls = 0U;
+static u32 mock_rm_free_status_last_root = 0U;
 static u32 kms_rm_free_status(u32 r, u32 p, u32 o) {
-    (void)r; (void)p; (void)o;
+    (void)p; (void)o;
+    mock_rm_free_status_calls++;
+    mock_rm_free_status_last_root = r;
     return mock_rm_free_status_val;
 }
 enum mock_exit_ev {
@@ -8060,27 +8089,26 @@ int main(void) {
         }
     }
 
-    /* 13. PRRT_kwDOV-kH5s7E2_1g: invoke production nv_rs_modeset_exit() directly with BOTH a
-     * retained VRR cleanup and a retained LUT DMA buffer whose RM root free fails -> verifies
-     * module exit executes BOTH kms_vrr_drain_and_park_at_exit() AND kms_park_retained_luts_at_exit()
-     * alongside module teardown hooks. */
+    /* 13. PRRT_kwDOV-kH5s7E2_1g + PRRT_kwDOV-kH5s7E3aXv: invoke production nv_rs_modeset_exit()
+     * directly with BOTH a retained VRR cleanup and a retained LUT DMA buffer whose exit-side
+     * kms_rm_free_status() fails -> verifies module exit attempts root FREE for 0xc730U, executes
+     * BOTH kms_vrr_drain_and_park_at_exit() AND kms_park_retained_luts_at_exit(), preserves the
+     * parked DMA slot and owning client 0xc730U, and reclaims cleanly back to baseline. */
     {
+        int slots_base = mock_retained_slots_held;
+        u32 free_st_before = mock_rm_free_status_calls;
         struct nv_rs_kms_retained_luts *rlut = calloc(1, sizeof(*rlut));
-        struct nv_rs_modeset_dma_handle *lut_hdl = calloc(1, sizeof(*lut_hdl));
-        struct nv_rs_retained_dma *park_dma = calloc(1, sizeof(*park_dma));
         int dummy_wq = 1;
-        assert(rlut && lut_hdl && park_dma);
+        assert(rlut);
         INIT_LIST_HEAD(&rlut->link);
         INIT_LIST_HEAD(&rlut->retained_vram_list);
         rlut->gpu_id = 0x730U;
         rlut->h_client = 0xc730U;
-        lut_hdl->gpu_id = 0x730U;
-        lut_hdl->park = park_dma;
+        rlut->bufs[0] = make_mock_dma_buf(0x730U);
         rlut->bufs[0].cpu_va = (void *)0xdeadbeefULL;
         rlut->bufs[0].dma_addr = 0x730000ULL;
         rlut->bufs[0].size = 0x5000ULL;
-        rlut->bufs[0].os_handle = lut_hdl;
-        rlut->bufs[0].retained = true;
+        assert(mock_retained_slots_held == slots_base + 1);
         list_add_tail(&rlut->link, &nv_rs_retained_lut_list);
 
         memset(nv_rs_retained_vrr_cleanups, 0, sizeof(nv_rs_retained_vrr_cleanups));
@@ -8092,7 +8120,8 @@ int main(void) {
         nv_rs_retained_vrr_cleanups[0].entry.park = calloc(1, sizeof(*nv_rs_retained_vrr_cleanups[0].entry.park));
 
         mock_open_gpu_rc = -EBUSY;
-        mock_rm_free_op_status = 0x65U; /* Keep RM root unconfirmed so LUT parks in core */
+        mock_rm_free_status_val = 0x65U; /* Explicit exit-side kms_rm_free_status() failure so LUT parks */
+        mock_rm_free_status_last_root = 0U;
         nv_rs_sysfs_nvidia_modeset_linked = true;
         nv_rs_modeset_compat_registered = true;
         nv_rs_kms_wq = &dummy_wq;
@@ -8103,16 +8132,27 @@ int main(void) {
                mock_exit_sysfs_rm == 1 && mock_exit_retire_sess == 1 &&
                mock_exit_misc_dereg == 2 && mock_exit_wq_destroy == 1);
         assert(!nv_rs_sysfs_nvidia_modeset_linked && !nv_rs_modeset_compat_registered && nv_rs_kms_wq == NULL);
+        assert(mock_rm_free_status_calls == free_st_before + 1U &&
+               mock_rm_free_status_last_root == 0xc730U);
         assert(!nv_rs_retained_vrr_cleanups[0].active);
         assert(!nv_rs_modeset_vrr_has_unquiesced(0x730U) &&
                nv_rs_modeset_vrr_has_parked_dpy(0x730U, 0x400U));
         assert(list_empty(&nv_rs_retained_lut_list));
         assert(!list_empty(&nv_rs_retained_dma_list));
+        {
+            struct nv_rs_retained_dma *parked =
+                list_first_entry(&nv_rs_retained_dma_list, struct nv_rs_retained_dma, link);
+            assert(parked->gpu_id == 0x730U && parked->h_client == 0xc730U);
+        }
+        assert(mock_retained_slots_held == slots_base + 1);
 
-        /* Clean up parked test state. */
+        /* Clean up parked test state, requiring reclaim FREE to target client 0xc730U. */
+        mock_rm_free_op_expect_client = 0xc730U;
         mock_rm_free_op_status = 0U;
         assert(nv_rs_modeset_dma_reclaim(0x730U) == 1U);
-        assert(list_empty(&nv_rs_retained_dma_list));
+        mock_rm_free_op_expect_client = 0U;
+        mock_rm_free_status_val = 0U;
+        assert(list_empty(&nv_rs_retained_dma_list) && mock_retained_slots_held == slots_base);
         {
             struct nv_rs_modeset_parked_vrr *tmp_v = NULL;
             assert(nv_rs_modeset_vrr_take_one_ready(0x730U, &tmp_v) && tmp_v != NULL);
