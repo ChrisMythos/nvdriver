@@ -2047,14 +2047,21 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         funcs = "\n".join(
             [
+                extract_function(source, "static inline bool kms_rm_free_status_confirmed("),
                 extract_function(source, "static bool kms_rm_free_confirmed("),
                 extract_function(source, "static void kms_vram_release("),
+                extract_function(source, "static bool kms_reserve_fb_slot("),
+                extract_function(source, "static void kms_release_fb_slot("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
+                extract_function(source, "static struct nv_rs_kms_mem_entry *kms_alloc_mem_entry("),
+                extract_function(source, "static void kms_free_mem_entry_shell("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
-                extract_function(source, "static void kms_release_entry_rm_handles("),
-                extract_function(source, "static void kms_free_memory_entry("),
-                extract_function(source, "static void kms_free_memory("),
+                extract_function(source, "static void kms_release_sysmem_pages("),
+                extract_function(source, "static void kms_release_sysmem_dma("),
+                extract_function(source, "static int kms_free_memory_entry("),
+                extract_function(source, "static int kms_free_memory_impl("),
+                extract_function(source, "static int kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
                 extract_function(source, "static int kms_prepare_scanout("),
             ]
@@ -2077,6 +2084,7 @@ typedef uint64_t u64;
 #define EINVAL 22
 #define ENOMEM 12
 #define ENODEV 19
+#define EBUSY 16
 #define EBUSY 16
 #define __iomem
 #define __force
@@ -2101,6 +2109,9 @@ static inline void list_add_tail(struct list_head *n, struct list_head *h) {
 }
 static inline void list_del(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev;
+}
+static inline void list_del_init(struct list_head *e) {
+    list_del(e); INIT_LIST_HEAD(e);
 }
 #define list_for_each_entry(pos, head, member) \
     for (pos = container_of((head)->next, __typeof__(*pos), member); \
@@ -2154,6 +2165,12 @@ static inline void kvfree(void *p) { free(p); }
 static inline void iounmap(void *p) { (void)p; }
 static inline void vunmap(void *p) { (void)p; }
 static inline void put_page(struct page *p) { (void)p; }
+#define DMA_TO_DEVICE 1
+static inline void dma_unmap_sgtable(void *dev, void *sgt, int dir, unsigned long attrs) {
+    (void)dev; (void)sgt; (void)dir; (void)attrs;
+}
+static inline void sg_free_table(void *sgt) { (void)sgt; }
+static inline void put_device(void *dev) { (void)dev; }
 
 struct nv_rs_kms_gpu_caps { u32 window_channel_class; };
 struct nv_rs_modeset_vram_alloc {
@@ -2174,21 +2191,26 @@ struct nv_rs_kms_memory {
     u32 rm_mem_handle; u32 rm_ctxdma_handle;
     struct page **pages; void *kmap_addr; u64 sysmem_pin_token; u32 refcount;
 };
+struct nv_rs_modeset_retained_mem { int dummy; };
 struct nv_rs_kms_mem_entry {
     struct list_head link;
     struct nv_rs_kms_memory mem;
+    struct nv_rs_modeset_retained_mem *park;
     u64 export_token;
     u32 fb_slot;
     u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle;
     bool exported;
+    void *sysmem_dma_sgt;
+    void *sysmem_dma_dev;
 };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
-    bool rm_disp_ready; bool hw_channels_ready; bool has_parked_vram;
+    bool rm_disp_ready; bool hw_channels_ready; bool hw_quiescing; bool has_parked_vram;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
+    struct list_head deferred_free_list;
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
@@ -2266,6 +2288,12 @@ static void nv_rs_modeset_vram_park(u32 gpu_id, u32 h_client, u64 token, void *d
     (void)gpu_id; (void)h_client; (void)token; (void)desc;
 }
 static void nv_rs_modeset_vram_park_discard(void *desc) { (void)desc; }
+static void kms_retry_deferred_entries(struct nv_rs_kms_device *dev) { (void)dev; }
+static void kms_defer_failed_rollback(struct nv_rs_kms_device *dev,
+                                      struct nv_rs_kms_mem_entry *entry) {
+    (void)dev;
+    (void)entry;
+}
 """ + "\n" + funcs + r"""
 int run_tests(void) {
     struct nv_rs_kms_device dev;
