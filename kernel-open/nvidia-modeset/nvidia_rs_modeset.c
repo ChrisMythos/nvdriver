@@ -2058,6 +2058,8 @@ static bool kms_vrr_retain_slot_locked(u32 gpu_id,
  * caller has already marked the record retiring and linked it into the retiring list, so a
  * concurrent open cannot pick the same record. */
 static void kms_release_retained_mem_list(struct list_head *list);
+static void kms_release_retained_luts_for_root(u32 gpu_id, u32 h_client);
+
 static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 {
 	unsigned long flags;
@@ -2084,11 +2086,13 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 		}
 	}
 	kms_release_retained_mem_list(&s->retained_mem_list);
-	/* One free covers the whole client, so any buffer the core module still holds
-	 * for it is free too: a second free of the same handle would only come back
-	 * invalid and leave those buffers parked. */
-	if (h_client != 0U)
+	/* One free covers the whole client, so any buffer the core module or
+	 * retained-LUT list still holds for it is free too: a second free of the
+	 * same handle would only come back invalid and leave those buffers parked. */
+	if (h_client != 0U) {
 		nv_rs_modeset_dma_release_client(s->gpu_id, h_client);
+		kms_release_retained_luts_for_root(s->gpu_id, h_client);
+	}
 
 	mutex_lock(&nv_rs_kms_lock);
 	s->h_client = 0U;
@@ -2426,26 +2430,39 @@ static void kms_vrr_reclaim_parked_locked(struct nv_rs_kms_device *dev, u32 gpu_
 		slot.sor_proto = rec->sor_proto;
 		slot.mode = rec->mode;
 		slot.park = rec;
-		placed = (dev != NULL) && kms_vrr_adopt_slot_locked(dev, &slot);
-		if (!placed)
-			placed = kms_vrr_retain_slot_locked(gpu_id, &slot);
-		if (!placed) {
-			/* Both device and local retention tables full: re-link the
-			 * already-allocated core record without allocating;
-			 * kms_vrr_drain_dpy_vrr_only() still checks core parking
-			 * before allowing reuse of this display. */
-			nv_rs_modeset_vrr_park_rec(rec);
-			break;
-		}
-		if (dsc_any != 0U) {
-			if (dev != NULL) {
-				dev->dsc_teardown_sink_mask |= dsc_sink;
-				dev->dsc_teardown_fec_mask |= dsc_fec;
-				dev->dsc_teardown_fec_ready_mask |= dsc_fec_ready;
-				dev->dsc_teardown_gen++;
-			} else {
-				kms_dp_retain_masks_locked(gpu_id, dsc_sink, dsc_fec,
-							   dsc_fec_ready, 0U);
+		{
+			bool adopted_on_dev =
+				(dev != NULL) && kms_vrr_adopt_slot_locked(dev, &slot);
+
+			placed = adopted_on_dev;
+			if (!placed)
+				placed = kms_vrr_retain_slot_locked(gpu_id, &slot);
+			if (!placed) {
+				/* Both device and local retention tables full: re-link the
+				 * already-allocated core record without allocating;
+				 * kms_vrr_drain_dpy_vrr_only() still checks core parking
+				 * before allowing reuse of this display. */
+				nv_rs_modeset_vrr_park_rec(rec);
+				break;
+			}
+			if (dsc_any != 0U) {
+				if (adopted_on_dev) {
+					u32 adopt_head = slot.head;
+
+					if (adopt_head >= dev->num_heads ||
+					    adopt_head >= NV_RS_KMS_MAX_HEADS)
+						adopt_head = 0U;
+					dev->dsc_teardown_sink_mask |= dsc_sink;
+					dev->dsc_teardown_fec_mask |= dsc_fec;
+					dev->dsc_teardown_fec_ready_mask |= dsc_fec_ready;
+					if (slot.power_off_pending && slot.dpy_id != 0U)
+						dev->heads[adopt_head].hw_pending_cleanup_dpy_mask |=
+							slot.dpy_id;
+					dev->dsc_teardown_gen++;
+				} else {
+					kms_dp_retain_masks_locked(gpu_id, dsc_sink, dsc_fec,
+								   dsc_fec_ready, 0U);
+				}
 			}
 		}
 	}
@@ -3050,12 +3067,60 @@ static bool kms_park_vram_slot(struct nv_rs_modeset_parked_vram **park,
 	return false;
 }
 
+static void kms_free_retained_luts(struct nv_rs_kms_retained_luts *r)
+{
+	struct nv_rs_kms_mem_entry *vent, *vtmp;
+	int i;
+
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+		if (r->bufs[i].os_handle)
+			nv_rs_modeset_dma_free(&r->bufs[i]);
+		if (r->vram_tokens[i] != 0ULL)
+			nv_rs_modeset_vram_free(r->gpu_id, r->vram_tokens[i]);
+		kfree(r->vram_parks[i]);
+		r->vram_parks[i] = NULL;
+	}
+	list_for_each_entry_safe(vent, vtmp, &r->retained_vram_list, link) {
+		list_del_init(&vent->link);
+		if (vent->mem.vram_token != 0ULL)
+			nv_rs_modeset_vram_free(r->gpu_id, vent->mem.vram_token);
+		kfree(vent->vram_park);
+		vent->vram_park = NULL;
+		kms_destroy_mem_entry_sync(vent);
+		kfree(vent);
+	}
+	if (r->h_client != 0U)
+		nv_rs_modeset_dma_release_client(r->gpu_id, r->h_client);
+	kfree(r);
+}
+
+static void kms_release_retained_luts_for_root(u32 gpu_id, u32 h_client)
+{
+	LIST_HEAD(matched);
+	struct nv_rs_kms_retained_luts *r, *tmp;
+
+	if (h_client == 0U)
+		return;
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry_safe(r, tmp, &nv_rs_retained_lut_list, link) {
+		if (r->gpu_id == gpu_id && r->h_client == h_client) {
+			list_del_init(&r->link);
+			list_add_tail(&r->link, &matched);
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+
+	list_for_each_entry_safe(r, tmp, &matched, link) {
+		list_del_init(&r->link);
+		kms_free_retained_luts(r);
+	}
+}
+
 static void kms_retire_retained_luts(void)
 {
 	LIST_HEAD(pending);
 	LIST_HEAD(still_live);
 	struct nv_rs_kms_retained_luts *r, *tmp;
-	int i;
 
 	mutex_lock(&nv_rs_kms_lock);
 	list_splice_init(&nv_rs_retained_lut_list, &pending);
@@ -3066,30 +3131,7 @@ static void kms_retire_retained_luts(void)
 
 		list_del_init(&r->link);
 		if (st == 0U || st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */) {
-			struct nv_rs_kms_mem_entry *vent, *vtmp;
-
-			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-				if (r->bufs[i].os_handle)
-					nv_rs_modeset_dma_free(&r->bufs[i]);
-				if (r->vram_tokens[i] != 0ULL)
-					nv_rs_modeset_vram_free(r->gpu_id,
-								r->vram_tokens[i]);
-				kfree(r->vram_parks[i]);
-				r->vram_parks[i] = NULL;
-			}
-			list_for_each_entry_safe(vent, vtmp, &r->retained_vram_list, link) {
-				list_del_init(&vent->link);
-				if (vent->mem.vram_token != 0ULL)
-					nv_rs_modeset_vram_free(r->gpu_id,
-								vent->mem.vram_token);
-				kfree(vent->vram_park);
-				vent->vram_park = NULL;
-				kms_destroy_mem_entry_sync(vent);
-				kfree(vent);
-			}
-			if (r->h_client != 0U)
-				nv_rs_modeset_dma_release_client(r->gpu_id, r->h_client);
-			kfree(r);
+			kms_free_retained_luts(r);
 		} else {
 			list_add_tail(&r->link, &still_live);
 		}
@@ -4126,7 +4168,11 @@ static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *dev,
 		struct nv_rs_modeset_parked_sysmem *park =
 			kzalloc(sizeof(*park), GFP_KERNEL);
 
-		if (sgt && park) {
+		if (!park) {
+			kfree(sgt);
+			return -ENOMEM;
+		}
+		if (sgt) {
 			dma_addr_t dma_base = 0;
 
 			if (sg_alloc_table_from_pages(sgt, entry->mem.pages,
@@ -4518,10 +4564,13 @@ kms_alloc_memory_internal(struct nv_rs_kms_device *dev, u64 size,
 	 * when dynamic BAR1 fell back to system pages. For forced-sysmem pre-C9 scanout
 	 * (fbdev=1), require a bound display ctxdma so commits never silently skip ISO0. */
 	if (dev->rm_disp_ready && dev->h_client != 0) {
-		(void)kms_attach_sysmem_rm_handle(dev, entry);
-		if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && !entry->mem.no_scanout &&
-		    dev->caps.window_channel_class < 0xc97eU &&
-		    entry->mem.rm_ctxdma_handle == 0U) {
+		int attach_rc = kms_attach_sysmem_rm_handle(dev, entry);
+
+		if ((attach_rc == -ENOMEM && !entry->mem.no_scanout &&
+		     dev->caps.window_channel_class < 0xc97eU) ||
+		    ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && !entry->mem.no_scanout &&
+		     dev->caps.window_channel_class < 0xc97eU &&
+		     entry->mem.rm_ctxdma_handle == 0U)) {
 			kms_free_memory_entry(dev, entry);
 			return NULL;
 		}
@@ -14684,6 +14733,13 @@ static void kms_vrr_exit_drain_gpu(u32 gpu_id, u32 *parked_out, u32 *dropped_out
 		return;
 	}
 	tmp_dev->rm_disp_ready = true;
+
+	/* Adopt retained DSC/FEC teardown prerequisites BEFORE draining VRR slots
+	 * so VRR teardown never powers off a display whose DSC/FEC teardown is
+	 * still pending. */
+	mutex_lock(&nv_rs_kms_lock);
+	kms_dp_adopt_retained_cleanups_locked(tmp_dev);
+	mutex_unlock(&nv_rs_kms_lock);
 
 	for (;;) {
 		u32 adopted = 0U;

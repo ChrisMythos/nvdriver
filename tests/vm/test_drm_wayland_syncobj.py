@@ -120,7 +120,7 @@ struct dma_fence_chain {
     u64 context;
     u64 seqno;
     u64 prev_seqno;
-    struct dma_fence_chain *prev;
+    struct dma_fence *prev;
 };
 struct drm_syncobj { int refs; struct dma_fence *replaced; struct dma_fence_chain *chain; u64 point; };
 struct file { int tag; };
@@ -209,10 +209,30 @@ static void drm_syncobj_put(struct drm_syncobj *s) {
     s->refs--;
 }
 static struct dma_fence signaled_stub_fence = { .refs = 1, .signaled = true };
+static void *live_chain_allocs[32];
+static void live_chain_track(void *p) {
+    for (int i = 0; i < 32; i++) {
+        if (!live_chain_allocs[i]) { live_chain_allocs[i] = p; return; }
+    }
+    assert(0 && "live_chain_allocs full");
+}
+static void live_chain_untrack(void *p) {
+    for (int i = 0; i < 32; i++) {
+        if (live_chain_allocs[i] == p) { live_chain_allocs[i] = NULL; return; }
+    }
+    assert(0 && "live_chain_untrack missing");
+}
 static bool is_valid_test_fence(const struct dma_fence *f) {
-    return f == &signaled_stub_fence ||
-           (f >= &test_fences[0] && f < &test_fences[16]) ||
-           (f && f->is_chain && chain_live > 0);
+    if (!f) return false;
+    if (f == &signaled_stub_fence) return true;
+    for (int i = 0; i < 16; i++) {
+        if (f == &test_fences[i]) return true;
+    }
+    for (int i = 0; i < 32; i++) {
+        if (live_chain_allocs[i] && f == &((const struct dma_fence_chain *)live_chain_allocs[i])->base)
+            return true;
+    }
+    return false;
 }
 static __attribute__((unused)) void dma_fence_chain_free(struct dma_fence_chain *c);
 static void dma_fence_put(struct dma_fence *f) {
@@ -221,7 +241,7 @@ static void dma_fence_put(struct dma_fence *f) {
     if (f->is_chain && f->refs == 0) {
         struct dma_fence_chain *c = (struct dma_fence_chain *)f;
         if (c->fence) dma_fence_put(c->fence);
-        if (c->prev) dma_fence_put(&c->prev->base);
+        if (c->prev) dma_fence_put(c->prev);
         dma_fence_chain_free(c);
     }
 }
@@ -237,24 +257,33 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
     last_created_fence = f;
     return f;
 }
-static __attribute__((unused)) struct dma_fence_chain *dma_fence_chain_alloc(void) {
+static __attribute__((unused)) void *mock_kzalloc(size_t sz) {
     if (chain_alloc_fail) return NULL;
-    struct dma_fence_chain *c = calloc(1, sizeof(*c));
-    assert(c);
+    void *p = calloc(1, sz);
+    assert(p);
     chain_live++;
-    return c;
+    live_chain_track(p);
+    return p;
+}
+static __attribute__((unused)) void mock_kfree(void *p) {
+    assert(p && chain_live > 0);
+    live_chain_untrack(p);
+    chain_live--;
+    free(p);
+}
+static __attribute__((unused)) struct dma_fence_chain *dma_fence_chain_alloc(void) {
+    return (struct dma_fence_chain *)mock_kzalloc(sizeof(struct dma_fence_chain));
 }
 static __attribute__((unused)) void dma_fence_chain_free(struct dma_fence_chain *c) {
-    assert(c && chain_live > 0);
-    chain_live--;
-    free(c);
+    mock_kfree(c);
 }
-#define kzalloc(sz, fl) (chain_alloc_fail ? NULL : (chain_live++, calloc(1, (sz))))
-#define kfree(p) do { assert((p) && chain_live > 0); chain_live--; free(p); } while (0)
+#define kzalloc(sz, fl) mock_kzalloc((sz))
+#define kfree(p) mock_kfree((p))
 /* Mirrors Linux dma_fence_chain_init() sequence/unordered-head rules:
  * - If point > prev->seqno (monotonic): new head has seqno=point, prev_seqno=prev->seqno.
  * - If point <= prev->seqno (unordered, e.g. point 0 after 7): new head inherits
- *   seqno=prev->seqno with prev_seqno=0 so lookup for prev->seqno stops at the new head. */
+ *   seqno=prev->seqno with prev_seqno=0 so lookup for prev->seqno stops at the new head.
+ * - If the syncobj holds a binary fence (s->replaced), link it as c->prev. */
 static void drm_syncobj_add_point(struct drm_syncobj *s, struct dma_fence_chain *c,
                                   struct dma_fence *f, u64 point) {
     assert(s == &test_syncobj && c && is_valid_test_fence(f));
@@ -265,8 +294,8 @@ static void drm_syncobj_add_point(struct drm_syncobj *s, struct dma_fence_chain 
     c->base.wait_val = point;
     f->refs++; /* syncobj/chain takes its own ref */
     c->fence = f;
-    c->prev = s->chain;
     if (s->chain) {
+        c->prev = &s->chain->base;
         if (point > s->chain->seqno) {
             c->context = s->chain->context;
             c->seqno = point;
@@ -279,7 +308,14 @@ static void drm_syncobj_add_point(struct drm_syncobj *s, struct dma_fence_chain 
             c->seqno = s->chain->seqno;
             c->prev_seqno = 0;
         }
+    } else if (s->replaced) {
+        c->prev = s->replaced;
+        s->replaced = NULL;
+        c->context = next_chain_ctx++;
+        c->seqno = point;
+        c->prev_seqno = 0;
     } else {
+        c->prev = NULL;
         c->context = next_chain_ctx++;
         c->seqno = point;
         c->prev_seqno = 0;
@@ -295,8 +331,15 @@ static __attribute__((unused)) void drm_syncobj_replace_fence(struct drm_syncobj
 }
 static struct dma_fence_chain *last_found_chain = NULL;
 static bool chain_node_is_signaled(const struct dma_fence_chain *c) {
-    for (; c; c = c->prev) {
-        if (!c->fence->signaled) return false;
+    const struct dma_fence *cur = c ? &c->base : NULL;
+    while (cur) {
+        if (cur->is_chain) {
+            const struct dma_fence_chain *ch = (const struct dma_fence_chain *)cur;
+            if (!ch->fence->signaled) return false;
+            cur = ch->prev;
+        } else {
+            return cur->signaled;
+        }
     }
     return true;
 }
@@ -333,9 +376,18 @@ static int drm_syncobj_find_fence(struct drm_file *fp, u32 handle, u64 point,
          * while advancing past higher-seqno nodes AND stopping at any fence-context boundary
          * (mirrors Linux v6.12 dma_fence_chain_find_seqno() + dma_fence_chain_walk()). */
         while (cur && cur->context == head_ctx && cur->prev_seqno >= point) {
-            cur = cur->prev;
-            while (cur && cur->fence->signaled)
-                cur = cur->prev;
+            if (!cur->prev || !cur->prev->is_chain) {
+                cur = NULL;
+                break;
+            }
+            cur = (struct dma_fence_chain *)cur->prev;
+            while (cur && cur->fence->signaled) {
+                if (!cur->prev || !cur->prev->is_chain) {
+                    cur = NULL;
+                    break;
+                }
+                cur = (struct dma_fence_chain *)cur->prev;
+            }
         }
         if (!cur) {
             last_found_chain = NULL;
@@ -631,6 +683,39 @@ int main(void) {
     dma_fence_put(test_syncobj.replaced);
     test_syncobj.replaced = NULL;
     assert(bin->refs == 0);
+
+    /* Adding a timeline point onto a syncobj with an unsignaled binary predecessor
+     * preserves the binary dependency: signaling point 7 first leaves the exported
+     * sync-file pending until the binary predecessor also signals. */
+    {
+        struct dma_fence *bin_prev = &test_fences[14];
+        struct dma_fence *f7;
+        memset(bin_prev, 0, sizeof(*bin_prev));
+        bin_prev->refs = 1;
+        drm_syncobj_replace_fence(&test_syncobj, bin_prev);
+        dma_fence_put(bin_prev);
+        assert(bin_prev->refs == 1);
+
+        exp.syncobj_point = 7;
+        exp.wait_value = 700;
+        assert(nv_rs_ioctl_semsurf_export_to_syncobj_point(&dev, &exp, &fp) == 0);
+        f7 = last_created_fence;
+        assert(test_syncobj.replaced == NULL && test_syncobj.chain &&
+               test_syncobj.chain->prev == bin_prev && bin_prev->refs == 1);
+
+        get.syncobj_point = 7;
+        get.fd = -1;
+        assert(nv_rs_ioctl_syncobj_get_syncfd(&dev, &get, &fp) == 0);
+        assert(fake_sync_file.fence == &test_syncobj.chain->base);
+        f7->signaled = true;
+        assert(!dma_fence_is_signaled(fake_sync_file.fence));
+        bin_prev->signaled = true;
+        assert(dma_fence_is_signaled(fake_sync_file.fence));
+        dma_fence_put(fake_sync_file.fence);
+        dma_fence_put(&test_syncobj.chain->base);
+        test_syncobj.chain = NULL;
+        assert(chain_live == 0 && f7->refs == 0 && bin_prev->refs == 0);
+    }
     return 0;
 }
 """
@@ -1671,10 +1756,14 @@ static void kms_rm_free(u32 hr, u32 hp, u32 ho) {
         mock_free_log[mock_free_log_n].obj = ho;
         mock_free_log_n++;
     }
-    /* Purging the 0x00da object cancels all RM-queued registrations on it. */
+    /* Purging the 0x00da object cancels all RM-queued registrations on it.
+     * Verify every active registration still refers to a live waiter allocation
+     * at the moment RM frees the handle (proving RM teardown precedes waiter kfree). */
     for (u32 i = 0; i < 64; i++) {
         if (mock_rm_regs[i].active && mock_rm_regs[i].client == hr &&
             mock_rm_regs[i].handle == ho) {
+            assert(mock_alloc_range_is_live((const void *)(uintptr_t)mock_rm_regs[i].kcb_ptr,
+                                            sizeof(struct nv_rs_rm_kernel_cb_ex)));
             mock_rm_regs[i].active = false;
         }
     }
@@ -2574,6 +2663,9 @@ static u32 cur_update_val = 0xffffffffU;
 static u32 dp_train_calls = 0;
 static bool dp_train_fail = false;
 static u32 core_kickoff_calls = 0, core_last_kickoff_put = 0, win_kickoff_calls = 0;
+struct vrr_order_ev { u32 kind; u32 arg; }; /* kind 1=CLEAR_ELV, 2=CORE_KICKOFF */
+static struct vrr_order_ev vrr_order_log[32];
+static u32 vrr_order_log_n = 0;
 static u32 monitor_power_off_calls = 0, monitor_power_off_last_dpy = 0;
 static u32 monitor_power_off_attempts = 0, monitor_power_off_attempt_last_dpy = 0;
 static int mock_monitor_power_off_rc = 0;
@@ -2598,6 +2690,11 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *p, u32 sz) {
         assert(sz == 8);
         rm_clear_elv++;
         rm_last_clear_elv_dpy = dpy_id;
+        if (vrr_order_log_n < 32) {
+            vrr_order_log[vrr_order_log_n].kind = 1U;
+            vrr_order_log[vrr_order_log_n].arg = dpy_id;
+            vrr_order_log_n++;
+        }
     } else if (cmd == NV0073_CMD_SYSTEM_ARM_LWSV) {
         assert(sz == 20);
         if (b[8]) rm_lwsv_arm++; else rm_lwsv_disarm++;
@@ -2684,6 +2781,11 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {
     if ((const u8 *)c == g_bar0_base) {
         core_kickoff_calls++;
         core_last_kickoff_put = put;
+        if (vrr_order_log_n < 32) {
+            vrr_order_log[vrr_order_log_n].kind = 2U;
+            vrr_order_log[vrr_order_log_n].arg = put;
+            vrr_order_log_n++;
+        }
         if (lut_ev_n < 16) lut_ev[lut_ev_n++] = 2;
     } else {
         win_kickoff_calls++;
@@ -3082,9 +3184,20 @@ int main(void) {
     /* 8. Modeset while VRR stays ON (same dpy): clears ELV block before Core modeset! */
     assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_vrr_enabled && dpcd_107_dpy1 == 0x90U);
     u32 elv_before = rm_clear_elv;
+    vrr_order_log_n = 0;
     c.mode.pixel_clock_khz = 590000; /* Force modeset on same dpy 0x100 with VRR still ON */
     assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_vrr_enabled);
     assert(rm_clear_elv == elv_before + 1 && rm_last_clear_elv_dpy == 0x100U);
+    {
+        int elv_pos = -1, kickoff_pos = -1;
+        for (u32 k = 0; k < vrr_order_log_n; k++) {
+            if (vrr_order_log[k].kind == 1U && vrr_order_log[k].arg == 0x100U && elv_pos < 0)
+                elv_pos = (int)k;
+            if (vrr_order_log[k].kind == 2U && kickoff_pos < 0)
+                kickoff_pos = (int)k;
+        }
+        assert(elv_pos >= 0 && kickoff_pos >= 0 && elv_pos < kickoff_pos);
+    }
     assert(dpcd_107_dpy1 == 0x90U);
 
     /* 8b. Major 3: VRR min_hz update failure while VRR is ALREADY active restores prior RM/DP
@@ -3979,6 +4092,7 @@ int main(void) {
                 extract_function(source, "static void kms_vrr_adopt_retained_cleanups_locked("),
                 extract_function(source, "static void kms_release_lut_vidmem_entry("),
                 extract_function(source, "static bool kms_park_vram_slot("),
+                extract_function(source, "static void kms_free_retained_luts("),
                 extract_function(source, "static void kms_retire_retained_luts("),
                 extract_function(source, "static bool kms_head_needs_quiesce("),
                 extract_function(source, "static int kms_open_device("),
@@ -4801,6 +4915,7 @@ int main(void) {
         )
         harness = r"""
 #include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -5043,6 +5158,7 @@ int main(void) {
                 extract_function(modeset_src, "static void kms_vrr_adopt_retained_cleanups_locked("),
                 extract_function(modeset_src, "static void kms_vrr_reclaim_parked_locked("),
                 extract_function(modeset_src, "static bool kms_park_vram_slot("),
+                extract_function(modeset_src, "static void kms_free_retained_luts("),
                 extract_function(modeset_src, "static void kms_retire_retained_luts("),
                 extract_function(modeset_src, "static bool kms_vrr_park_slot("),
                 extract_function(modeset_src, "static void kms_park_dsc_power_off_masks("),
@@ -6188,20 +6304,24 @@ int main(void) {
                mock_put_page_calls == 0 && mock_release_pin_calls == 0);
         assert(!list_empty(&nv_rs_retained_sysmem_list));
 
-        /* Failed reclaim keeps sysmem parked. */
+        /* Failed reclaim keeps sysmem parked; FREE must target owning RM root 0xc720. */
+        mock_rm_free_op_expect_client = 0xc720U;
         mock_rm_free_op_status = 0x65U;
         assert(nv_rs_modeset_dma_reclaim(0x720U) == 0U);
         assert(mock_dma_unmap_sgt_calls == 0 && !list_empty(&nv_rs_retained_sysmem_list));
 
         /* Confirmed reclaim releases DMA, sg_table, device ref, pages, and pin token. */
+        mock_rm_free_op_expect_client = 0xc720U;
         mock_rm_free_op_status = 0U;
         assert(nv_rs_modeset_dma_reclaim(0x720U) == 1U);
+        mock_rm_free_op_expect_client = 0U;
         assert(list_empty(&nv_rs_retained_sysmem_list));
         assert(mock_dma_unmap_sgt_calls == 1 && mock_sg_free_calls == 1 &&
                mock_put_device_calls == 1 && mock_put_page_calls == 1 &&
                mock_release_pin_calls == 1 && fake_dev.refs == 1);
 
-        /* Confirmed-teardown session (h_client == 0) releases immediately at unload. */
+        /* Confirmed-teardown session (h_client == 0) releases immediately at unload without RM FREE. */
+        u32 free_ops_before_zero = mock_rm_free_op_calls;
         pg_arr = calloc(1, sizeof(*pg_arr));
         sgt = calloc(1, sizeof(*sgt));
         pg_arr[0] = &fake_pg;
@@ -6221,6 +6341,7 @@ int main(void) {
         list_add_tail(&ent->link, &sess->retained_mem_list);
         list_add_tail(&sess->link, &nv_rs_retained_session_list);
         kms_vrr_drain_and_park_at_exit();
+        assert(mock_rm_free_op_calls == free_ops_before_zero);
         assert(mock_dma_unmap_sgt_calls == 2 && mock_put_device_calls == 2 &&
                mock_put_page_calls == 2 && mock_release_pin_calls == 2 &&
                fake_dev.refs == 0 && list_empty(&nv_rs_retained_sysmem_list));

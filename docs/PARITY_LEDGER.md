@@ -41,4 +41,4 @@ Integrator & merge authority: **@ehartford**
 
 ## Remaining `MISSING` / `PARTIAL` Entries
 
-- **[MISSING]** `mmio_bus_loss_guards` `pmu_bringup.rs:L3439` — MMIO poll loop missing verified bus-loss comparison + exit
+- **[MISSING]** `mmio_bus_loss_guards` `pmu_bringup.rs:L3440` — MMIO poll loop missing verified bus-loss comparison + exit

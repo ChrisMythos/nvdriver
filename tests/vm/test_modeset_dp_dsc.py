@@ -2625,6 +2625,7 @@ static void kms_vrr_retain_pending_cleanups(struct nv_rs_kms_device *d, u32 m) {
 static inline void kms_vrr_clear_elv_block_gsp(struct nv_rs_kms_device *d, u32 id) {{ (void)d; (void)id; }}
 static inline void kms_hw_push_vrr_core(struct nv_rs_kms_device *d, u32 hb, bool en, uint16_t hz) {{ (void)d; (void)hb; (void)en; (void)hz; }}
 static void kms_retire_retained_luts(void) {{}}
+static void kms_release_retained_luts_for_root(u32 g, u32 c) {{ (void)g; (void)c; }}
 static u64 nv_rs_retire_seq_gen = 0ULL;
 static u64 atomic64_inc_return(u64 *v) {{ return ++(*v); }}
 static void mutex_lock(int *m) {{ (void)m; }}
@@ -3399,6 +3400,7 @@ static void kms_vrr_drain_all_pending_cleanups(struct nv_rs_kms_device *d, u32 s
 static bool kms_vrr_retain_slot_locked(u32 g, struct nv_rs_kms_vrr_cleanup *s) {{ (void)g; (void)s; return true; }}
 static void kms_vrr_retain_pending_cleanups(struct nv_rs_kms_device *d, u32 m) {{ (void)d; (void)m; }}
 static void kms_retire_retained_luts(void) {{}}
+static void kms_release_retained_luts_for_root(u32 g, u32 c) {{ (void)g; (void)c; }}
 static wq_t nv_rs_kms_close_wq = {{ PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER }};
 static atomic_uint_fast64_t nv_rs_retire_seq_gen = 0;
 static int virtual_heads = 2;
