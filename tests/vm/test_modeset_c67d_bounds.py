@@ -10,6 +10,7 @@ import unittest
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 MOCK = r"""
+#include <assert.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -41,6 +42,7 @@ static u32 payload[0x3000 / 4];
 static u32 written[0x3000 / 4];
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 method, u32 word) {
     (void)pb; (void)put;
+    assert((method & 3U) == 0U);
     if ((method / 4) < (sizeof(payload) / sizeof(payload[0]))) {
         payload[method / 4] = word;
         written[method / 4] = 1U;

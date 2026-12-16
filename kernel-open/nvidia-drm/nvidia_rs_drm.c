@@ -3433,8 +3433,13 @@ static int nv_rs_plane_validate_scanout_backing(struct nv_rs_drm_device *nv_dev,
 		    nv_fb->nv_gem->import_sgt->sgl)
 			dma_addr = sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
 		else if (!kms_mem && nv_fb->nv_gem->kms_mem &&
-			 !nv_fb->nv_gem->kms_mem->no_scanout)
+			 !nv_fb->nv_gem->kms_mem->no_scanout) {
 			kms_mem = nv_fb->nv_gem->kms_mem;
+			if (!kms_mem->is_vidmem && nv_fb->nv_gem->fbdev_sgt &&
+			    nv_fb->nv_gem->fbdev_sgt->nents == 1 &&
+			    nv_fb->nv_gem->fbdev_sgt->sgl)
+				dma_addr = sg_dma_address(nv_fb->nv_gem->fbdev_sgt->sgl);
+		}
 	}
 
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
@@ -5469,7 +5474,10 @@ static void nv_rs_drm_teardown_retained(struct nv_rs_drm_device *nv_dev)
 		/* Hardware still refused head disable or PRIME RM_FREE during device
 		 * teardown: hard-stop display channels and destroy the GSP RM client
 		 * before dropping pinned scanout FB / retained PRIME GEM references.
-		 * Only drop retained refs if quiesce_device confirms RM teardown. */
+		 * Only drop retained refs if quiesce_device confirms RM teardown; if
+		 * it returns -EBUSY, hw_teardown_unconfirmed keeps same-GPU opens
+		 * gated until the last DRM reference closes and transfers the device
+		 * to retained teardown (where positive GPU stop evidence can lift it). */
 		if (nv_kms.quiesce_device(nv_dev->kms_dev) == 0) {
 			made_progress = true;
 			for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {

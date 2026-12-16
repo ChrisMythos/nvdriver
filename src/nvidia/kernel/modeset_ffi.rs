@@ -1280,6 +1280,37 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages(
     }
 }
 
+/// Reads slot `index` of a `0x00da` `NV_SEMAPHORE_SURFACE` handle owned by modeset client
+/// `h_client` directly from its retained RM backing.
+///
+/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_read_semsurf(
+    h_client: u32,
+    h_semsurf: u32,
+    index: u64,
+    out_value: *mut u64,
+) -> i32 {
+    unsafe {
+        if out_value.is_null() {
+            return -22;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            crate::rmapi_node::read_modeset_semsurf_value(h_client, h_semsurf, index, &mut *out_value)
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = (h_client, h_semsurf, index);
+            *out_value = 0;
+            -19
+        }
+    }
+}
+
 /// Registers a VRAM or DMA-coherent display memory handle with GSP-RM when active.
 /// Returns `NV_OK` (`0`) on success or `0x56` (`NV_ERR_NOT_SUPPORTED`) when no GSP-RM GPU is active.
 ///
@@ -3522,7 +3553,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
     // Exact stock 580.178.04 clc37dcrcnotif.h layout:
     //   STATUS_0 (word 0): DONE=0:0, COMPOSITOR/RG/PRIMARY_OUTPUT_OVERFLOW=5:3, COUNT=27:16
     //   CRC_ENTRY0: COMPOSITOR=word 11 (0x0B), RG=word 12 (0x0C), PRIMARY_OUTPUT=word 13 (0x0D)
-    //   CRC_ENTRY1 starts at word 21 (0x15), stride = 10 words; 32 entries = 331 words <= 336.
+    //   One-shot capture takes entry 0 (entry limit 1) even if a second vblank appends entry 1.
     let count_f = Crc32BitField {
         word_offset: 0,
         base_bit: 16,
@@ -3551,7 +3582,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_decode_crc32_notifier(
     match decode_crc32_notifier(
         raw,
         10,
-        32,
+        1,
         0,
         count_f,
         overflow_f,

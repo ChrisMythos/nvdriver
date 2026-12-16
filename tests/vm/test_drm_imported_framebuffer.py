@@ -89,7 +89,7 @@ struct nv_rs_kms_memory {
 struct nv_rs_prime_retain { struct list_head link; struct nv_rs_kms_memory *kms_mem; struct drm_gem_object *gem_obj; };
 struct nv_rs_gem_object {
     struct drm_gem_object base; struct nv_rs_drm_device *nv_dev; int kind;
-    struct sg_table *import_sgt; struct nv_rs_kms_memory *kms_mem;
+    struct sg_table *import_sgt; struct sg_table *fbdev_sgt; struct nv_rs_kms_memory *kms_mem;
 };
 struct nv_rs_drm_device {
     u64 modifiers[8];
