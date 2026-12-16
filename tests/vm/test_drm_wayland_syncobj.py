@@ -3707,6 +3707,7 @@ struct nv_rs_kms_device {
 };
 static u32 mock_conn_supported_mask = 0x300U;
 static u32 mock_conn_connected_mask = 0x300U;
+static u32 aux_dpcd7_read_mask = 0U;
 static u32 kms_virtual_connector_count(struct nv_rs_kms_device *d) { (void)d; return 0U; }
 static inline bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {
     return dev->caps.core_channel_class >= 0xc97dU;
@@ -3835,6 +3836,14 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *p, u32 sz) {
         memcpy(&aux_cmd, b + 0x0c, 4);
         memcpy(&aux_addr, b + 0x10, 4);
         if (aux_addr == 0x00007U && aux_cmd == 0x09U) {
+            aux_dpcd7_read_mask |= dpy_id;
+            if ((mock_conn_connected_mask & dpy_id) == 0U) {
+                reply = 1U; ret_sz = 0U; /* Disconnected sink must not ACK DPCD 0x07 */
+                memcpy(b + 0x24, &ret_sz, 4);
+                memcpy(b + 0x28, &reply, 4);
+                memcpy(b + 0x2c, &retry_ms, 4);
+                return 0;
+            }
             b[0x14] = 0x41U;
             memcpy(b + 0x24, &ret_sz, 4);
             memcpy(b + 0x28, &reply, 4);
@@ -5596,50 +5605,68 @@ int main(void) {
         dev.dsc_disconnected_mask &= ~0x100U;
         dev.vrr_aux_retired_mask &= ~0x100U;
 
-        /* (d) PRRT_kwDOV-kH5s7FCGVV + PRRT_kwDOV-kH5s7FDQw-: Drive disconnect AND reconnect
-         *     through production kms_query_connectors() before VRR RM teardown retries ->
-         *     disconnect sets vrr_power_off_retired_mask, reconnect clears dsc_disconnected_mask
-         *     while keeping vrr_power_off_retired_mask set, and cleanup retry completes RM-side
-         *     VRR teardown with 0 monitor power-off requests sent to the reconnected sink! */
+        /* (d) PRRT_kwDOV-kH5s7FCGVV + PRRT_kwDOV-kH5s7FDQw- + PRRT_kwDOV-kH5s7FD8in:
+         *     Fail BOTH RM and AUX teardown on first disable (so BOTH steps + power_off_pending
+         *     are pending), then drive disconnect AND reconnect through production
+         *     kms_query_connectors() before retry -> disconnect retires both AUX and power-off
+         *     (probing DPCD 0x07 only on connected 0x200), reconnect clears dsc_disconnected_mask
+         *     (probing DPCD 0x07 on both 0x100 and 0x200) while preserving BOTH retirement masks,
+         *     and cleanup retry completes RM teardown for 0x100 with 0 DPCD 0x107 AUX transactions
+         *     and 0 monitor power-off attempts! */
         {
             struct nv_rs_kms_connector_info conns[4];
             u32 conn_cnt = 0U;
+            u32 pwroff_attempts_before;
 
             c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
             assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_vrr_enabled);
             rm_pstate_fail_mode = 3;
+            aux_inject_mode = 5;
             pwroff_before = monitor_power_off_calls;
+            pwroff_attempts_before = monitor_power_off_attempts;
             c.enable = 0; c.head = 0;
             assert(kms_commit_head(&dev, &c) == -EIO);
-            assert(monitor_power_off_calls == pwroff_before);
+            assert(monitor_power_off_attempts == pwroff_attempts_before &&
+                   monitor_power_off_calls == pwroff_before);
             {
                 struct nv_rs_kms_vrr_cleanup *sl = kms_vrr_find_pending_cleanup(&dev, 0x100U);
-                assert(sl != NULL && sl->vrr_pending && sl->power_off_pending);
+                assert(sl != NULL && sl->vrr_pending &&
+                       sl->vrr_steps == KMS_VRR_STEP_ALL && sl->power_off_pending);
             }
-            /* Production connector probe observes 0x100U disconnected -> retires AUX & power-off. */
+            /* Production connector probe observes 0x100U disconnected -> retires AUX & power-off,
+             * and reads DPCD 0x07 ONLY for connected 0x200U. */
             mock_conn_supported_mask = 0x300U;
             mock_conn_connected_mask = 0x200U;
+            aux_dpcd7_read_mask = 0U;
             assert(kms_query_connectors(&dev, conns, 4, &conn_cnt) == 0 && conn_cnt == 2U);
+            assert(aux_dpcd7_read_mask == 0x200U);
             assert(conns[0].dpy_id == 0x100U && !conns[0].connected &&
                    conns[1].dpy_id == 0x200U && conns[1].connected);
             assert(kms_dp_is_disconnected(&dev, 0x100U) &&
                    kms_vrr_is_aux_retired(&dev, 0x100U) &&
                    kms_vrr_is_power_off_retired(&dev, 0x100U));
-            /* Production connector probe observes 0x100U reconnected -> clears dsc_disconnected_mask
-             * while preserving vrr_aux_retired_mask and vrr_power_off_retired_mask! */
+            /* Production connector probe observes 0x100U reconnected -> reads DPCD 0x07 on BOTH
+             * 0x100U and 0x200U, clears dsc_disconnected_mask, and keeps BOTH retirement masks! */
             mock_conn_connected_mask = 0x300U;
+            aux_dpcd7_read_mask = 0U;
             assert(kms_query_connectors(&dev, conns, 4, &conn_cnt) == 0 && conn_cnt == 2U);
+            assert(aux_dpcd7_read_mask == 0x300U);
             assert(conns[0].dpy_id == 0x100U && conns[0].connected &&
                    conns[1].dpy_id == 0x200U && conns[1].connected);
             assert(!kms_dp_is_disconnected(&dev, 0x100U) &&
                    kms_vrr_is_aux_retired(&dev, 0x100U) &&
                    kms_vrr_is_power_off_retired(&dev, 0x100U));
             rm_pstate_fail_mode = 0;
+            rm_last_pstate_off_dpy = 0U;
             pstate_off_before = rm_pstate_off;
+            aux_before = aux_dpy1_calls;
             assert(kms_commit_head(&dev, &c) == 0);
-            assert(rm_pstate_off == pstate_off_before + 1);
-            assert(monitor_power_off_calls == pwroff_before); /* Old power-off stayed retired! */
+            assert(rm_pstate_off == pstate_off_before + 1 && rm_last_pstate_off_dpy == 0x100U);
+            assert(aux_dpy1_calls == aux_before); /* Unfinished AUX stayed retired after reconnect! */
+            assert(monitor_power_off_attempts == pwroff_attempts_before &&
+                   monitor_power_off_calls == pwroff_before); /* 0 power-off attempts! */
             assert(kms_vrr_find_pending_cleanup(&dev, 0x100U) == NULL);
+            aux_inject_mode = 0;
             dev.vrr_aux_retired_mask &= ~0x100U;
             dev.vrr_power_off_retired_mask &= ~0x100U;
         }
@@ -7510,9 +7537,17 @@ static inline void *kzalloc(size_t s, int f) {
 }
 static void *mock_tracked_kfree_ptr = NULL;
 static u32 mock_tracked_kfree_hits = 0U;
+static void *mock_root_park_track[40];
+static u8 mock_root_park_frees[40];
 static inline void kfree(void *p) {
     if (p && p == mock_tracked_kfree_ptr)
         mock_tracked_kfree_hits++;
+    if (p) {
+        for (u32 i = 0; i < 40U; i++) {
+            if (mock_root_park_track[i] == p)
+                mock_root_park_frees[i]++;
+        }
+    }
     mock_sysmem_note_free(p);
     free(p);
 }
@@ -8153,11 +8188,14 @@ int main(void) {
     assert(mock_vram_free_calls == vram_free_before + 80);
     assert(count_parked_vram(0x68U) == 0U);
 
-    /* Case 6b (PRRT_kwDOV-kH5s7FCGVp + PRRT_kwDOV-kH5s7FDQxP): parked RM roots are UNBOUNDED
-     * and allocation-free at exit! Queue 40 (>32) tokenless retained LUT roots and force OOM
-     * during unload parking -> ALL 40 roots park with ZERO kzalloc calls, every reclaim pass
-     * sends exactly one (client, 0, client) FREE per distinct parked root, mixed FREE results
-     * remove ONLY confirmed roots, and the final pass clears the remaining odd roots cleanly! */
+    /* Case 6b (PRRT_kwDOV-kH5s7FCGVp + PRRT_kwDOV-kH5s7FDQxP + PRRT_kwDOV-kH5s7FD8i8):
+     * parked RM roots are UNBOUNDED and allocation-free at exit! Queue 40 (>32) tokenless
+     * retained LUT roots and force OOM during unload parking -> ALL 40 roots park with ZERO
+     * kzalloc calls, every reclaim pass sends exactly one (client, 0, client) FREE per distinct
+     * parked root, mixed FREE results remove & kfree() ONLY confirmed roots (exactly once each),
+     * and the final pass clears & kfree()s the remaining odd roots cleanly! */
+    memset(mock_root_park_track, 0, sizeof(mock_root_park_track));
+    memset(mock_root_park_frees, 0, sizeof(mock_root_park_frees));
     for (u32 k = 0; k < 40U; k++) {
         struct nv_rs_kms_retained_luts *rl_r = calloc(1, sizeof(*rl_r));
         INIT_LIST_HEAD(&rl_r->link);
@@ -8165,6 +8203,7 @@ int main(void) {
         rl_r->gpu_id = 0x69U;
         rl_r->h_client = 0xc1d69000U + k;
         rl_r->root_park = make_mock_root_park();
+        mock_root_park_track[k] = rl_r->root_park;
         list_add_tail(&rl_r->link, &nv_rs_retained_lut_list);
     }
     kzalloc_before = mock_kzalloc_calls;
@@ -8175,7 +8214,8 @@ int main(void) {
     assert(list_empty(&nv_rs_retained_lut_list));
     assert(count_parked_roots(0x69U) == 40U);
 
-    /* Pass 1: all 40 fail (0x65) -> exactly 1 (client, 0, client) FREE per distinct root; all 40 stay. */
+    /* Pass 1: all 40 fail (0x65) -> exactly 1 (client, 0, client) FREE per distinct root;
+     * all 40 stay parked and ZERO parked root records are freed. */
     mock_rm_free_req_record = true;
     mock_rm_free_req_n = 0U;
     mock_rm_free_op_status = 0x65U;
@@ -8190,12 +8230,15 @@ int main(void) {
             assert(c >= 0xc1d69000U && c < 0xc1d69000U + 40U);
             seen[c - 0xc1d69000U]++;
         }
-        for (u32 k = 0; k < 40U; k++)
+        for (u32 k = 0; k < 40U; k++) {
             assert(seen[k] == 1U);
+            assert(mock_root_park_frees[k] == 0U);
+        }
     }
 
     /* Pass 2: mixed results (even clients return 0, odd clients return 0x65) -> all 40 probed
-     * once each, ONLY the 20 confirmed even roots are removed, and all 20 odd roots stay parked. */
+     * once each, ONLY the 20 confirmed even roots are removed and kfree()d exactly once each,
+     * and all 20 odd roots stay parked with 0 frees. */
     mock_rm_free_req_n = 0U;
     mock_rm_free_fail_odd_client = true;
     nv_rs_modeset_dma_reclaim(0x69U);
@@ -8221,11 +8264,13 @@ int main(void) {
         for (u32 k = 0; k < 40U; k++) {
             assert(seen[k] == 1U);
             assert(rem[k] == ((k & 1U) ? 1U : 0U));
+            assert(mock_root_park_frees[k] == ((k & 1U) ? 0U : 1U));
         }
     }
 
     /* Pass 3: confirm remaining 20 odd roots -> exactly 1 (client, 0, client) FREE per odd root,
-     * zero requests for already-confirmed even roots, and 0 roots remain parked. */
+     * zero requests for already-confirmed even roots, each odd record kfree()d exactly once
+     * (even records untouched at 1), and 0 roots remain parked. */
     mock_rm_free_req_n = 0U;
     mock_rm_free_op_status = 0U;
     nv_rs_modeset_dma_reclaim(0x69U);
@@ -8240,9 +8285,12 @@ int main(void) {
             assert(c >= 0xc1d69000U && c < 0xc1d69000U + 40U);
             seen[c - 0xc1d69000U]++;
         }
-        for (u32 k = 0; k < 40U; k++)
+        for (u32 k = 0; k < 40U; k++) {
             assert(seen[k] == ((k & 1U) ? 1U : 0U));
+            assert(mock_root_park_frees[k] == 1U);
+        }
     }
+    memset(mock_root_park_track, 0, sizeof(mock_root_park_track));
 
     /* PR #1233 r3 Finding 4 regression: core VRR parking is UNBOUNDED and allocation-free at
      * exit! Queue 50 distinct cleanups (32 in nv_rs_retained_vrr_cleanups[] + 18 across
