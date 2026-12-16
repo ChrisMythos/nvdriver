@@ -909,6 +909,7 @@ struct drm_crtc_state {
 };
 typedef struct { struct drm_crtc_state crtc_state; bool needs_modeset; } nv_rs_drm_atomic_state_t;
 
+#define NV_RS_CRTC_MAX_PENDING_FLIP_FBS 4U
 struct nv_rs_drm_crtc {
     struct drm_crtc base;
     u32 head;
@@ -933,7 +934,8 @@ struct nv_rs_drm_crtc {
     u32 color_retry_attempts;
     bool pending_color_valid;
     struct drm_pending_vblank_event *pending_flip_event;
-    struct drm_framebuffer *pending_flip_old_fb;
+    struct drm_framebuffer *pending_flip_old_fbs[NV_RS_CRTC_MAX_PENDING_FLIP_FBS];
+    u32 pending_flip_old_fb_count;
     struct delayed_work flip_latch_work;
 };
 struct nv_rs_drm_connector {
@@ -1363,13 +1365,14 @@ int main(void) {
             mock_commit_rc = 0;
         }
 
-        /* PRRT_kwDOV-kH5s7Eyi17 + PRRT_kwDOV-kH5s7Ey9pT: event-only async flip hitting -ETIMEDOUT
-         * (out_scanout_applied=1) MUST hold an explicit ref to the previous FB AND keep completion
-         * pending while poll_win_idle returns -EAGAIN (even if client closes fd before latch, the
-         * FB ref stays held!), delivering and dropping the FB ref only once poll_win_idle returns 0. */
+        /* PRRT_kwDOV-kH5s7Eyi17 + PRRT_kwDOV-kH5s7Ey9pT + PRRT_kwDOV-kH5s7EzVT9: event-only
+         * async flip hitting -ETIMEDOUT (out_scanout_applied=1) MUST retain ALL pinned previous
+         * FBs across consecutive timeouts (A->B then B->C) and early client fd close until
+         * poll_win_idle returns 0, then release them all together. */
         {
-            struct nv_rs_drm_fb prev_fb = { .base = { .refs = 1 } };
-            struct drm_plane_state old_ps = { .fb = &prev_fb.base };
+            struct nv_rs_drm_fb fb_a = { .base = { .refs = 1 } };
+            struct nv_rs_drm_fb fb_b = { .base = { .refs = 1 } };
+            struct drm_plane_state old_ps = { .fb = &fb_a.base };
             struct drm_plane pri = { .state = &old_ps };
             struct drm_pending_vblank_event latch_ev = {
                 .base = { .file_priv = (void *)0xcafe },
@@ -1385,39 +1388,74 @@ int main(void) {
             mock_commit_scanout_applied = 1;
             mock_poll_win_idle_rc = -EAGAIN;
             last_queued_dwork = NULL;
+            /* Timeout 1 (A -> B): A is pinned in pending_flip_old_fbs[0]. */
             nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
-            assert(nv_crtc.pending_flip_event == &latch_ev && nv_crtc.pending_flip_old_fb == &prev_fb.base);
-            assert(prev_fb.base.refs == 2);
+            assert(nv_crtc.pending_flip_event == &latch_ev && nv_crtc.pending_flip_old_fb_count == 1);
+            assert(fb_a.base.refs == 2);
             assert(event_sent_calls == sent_l && event_canceled_calls == cancel_l);
             assert(last_queued_dwork == &nv_crtc.flip_latch_work && last_queued_dwork->work.func != NULL);
-            /* Still busy (-EAGAIN): event and FB ref stay pending and work reschedules. */
+            /* Timeout 2 (B -> C, e.g. out-fence/eventless): MUST keep A pinned while also pinning B! */
+            old_ps.fb = &fb_b.base;
+            st.crtc_state.event = NULL;
+            nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+            assert(nv_crtc.pending_flip_old_fb_count == 2);
+            assert(fb_a.base.refs == 2 && fb_b.base.refs == 2);
+            /* Still busy (-EAGAIN): event and BOTH FB refs stay pending and work reschedules. */
             last_queued_dwork = NULL;
             nv_crtc.flip_latch_work.work.func(&nv_crtc.flip_latch_work.work);
-            assert(nv_crtc.pending_flip_event == &latch_ev && nv_crtc.pending_flip_old_fb == &prev_fb.base);
-            assert(prev_fb.base.refs == 2);
+            assert(nv_crtc.pending_flip_event == &latch_ev && nv_crtc.pending_flip_old_fb_count == 2);
+            assert(fb_a.base.refs == 2 && fb_b.base.refs == 2);
             assert(event_sent_calls == sent_l && last_queued_dwork == &nv_crtc.flip_latch_work);
-            /* Latched (0): event is delivered and explicit FB ref is released. */
+            /* Latched (0): event is delivered and BOTH explicit FB refs are released together. */
             mock_poll_win_idle_rc = 0;
             nv_crtc.flip_latch_work.work.func(&nv_crtc.flip_latch_work.work);
-            assert(nv_crtc.pending_flip_event == NULL && nv_crtc.pending_flip_old_fb == NULL);
-            assert(prev_fb.base.refs == 1);
+            assert(nv_crtc.pending_flip_event == NULL && nv_crtc.pending_flip_old_fb_count == 0);
+            assert(fb_a.base.refs == 1 && fb_b.base.refs == 1);
             assert(event_sent_calls == sent_l + 1 && event_canceled_calls == cancel_l);
 
             /* Client closes fd while still -EAGAIN: event cancels immediately, FB ref stays pinned until latch! */
+            old_ps.fb = &fb_a.base;
             latch_ev.base.file_priv = (void *)0xcafe;
             st.crtc_state.event = &latch_ev;
             mock_poll_win_idle_rc = -EAGAIN;
             nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
-            assert(nv_crtc.pending_flip_event == &latch_ev && prev_fb.base.refs == 2);
+            assert(nv_crtc.pending_flip_event == &latch_ev && fb_a.base.refs == 2);
             latch_ev.base.file_priv = NULL;
             last_queued_dwork = NULL;
             nv_crtc.flip_latch_work.work.func(&nv_crtc.flip_latch_work.work);
-            assert(nv_crtc.pending_flip_event == NULL && nv_crtc.pending_flip_old_fb == &prev_fb.base);
-            assert(prev_fb.base.refs == 2 && event_canceled_calls == cancel_l + 1);
+            assert(nv_crtc.pending_flip_event == NULL && nv_crtc.pending_flip_old_fb_count == 1);
+            assert(fb_a.base.refs == 2 && event_canceled_calls == cancel_l + 1);
             assert(last_queued_dwork == &nv_crtc.flip_latch_work);
             mock_poll_win_idle_rc = 0;
             nv_crtc.flip_latch_work.work.func(&nv_crtc.flip_latch_work.work);
-            assert(nv_crtc.pending_flip_old_fb == NULL && prev_fb.base.refs == 1);
+            assert(nv_crtc.pending_flip_old_fb_count == 0 && fb_a.base.refs == 1);
+
+            /* Full pin slots: atomic_check rejects another async_flip with -EBUSY before swap_state,
+             * while non-tearing commit still passes; clearing on latch restores async_flip. */
+            {
+                struct nv_rs_drm_fb fb_c = { .base = { .refs = 1 } };
+                struct nv_rs_drm_fb fb_d = { .base = { .refs = 1 } };
+                struct drm_framebuffer *seq_fbs[4] = { &fb_a.base, &fb_b.base, &fb_c.base, &fb_d.base };
+                int k;
+
+                st.crtc_state.event = NULL;
+                mock_poll_win_idle_rc = -EAGAIN;
+                for (k = 0; k < 4; k++) {
+                    old_ps.fb = seq_fbs[k];
+                    nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
+                }
+                assert(nv_crtc.pending_flip_old_fb_count == NV_RS_CRTC_MAX_PENDING_FLIP_FBS);
+                assert(nv_rs_crtc_atomic_check(&nv_crtc.base, &st) == -EBUSY);
+                st.crtc_state.async_flip = false;
+                assert(nv_rs_crtc_atomic_check(&nv_crtc.base, &st) == 0);
+                st.crtc_state.async_flip = true;
+                mock_poll_win_idle_rc = 0;
+                nv_crtc.flip_latch_work.work.func(&nv_crtc.flip_latch_work.work);
+                assert(nv_crtc.pending_flip_old_fb_count == 0);
+                assert(fb_a.base.refs == 1 && fb_b.base.refs == 1 &&
+                       fb_c.base.refs == 1 && fb_d.base.refs == 1);
+                assert(nv_rs_crtc_atomic_check(&nv_crtc.base, &st) == 0);
+            }
 
             nv_crtc.base.primary = NULL;
             st.crtc_state.async_flip = false;
@@ -1736,6 +1774,9 @@ int main(void) {
                 extract_function(source, "static void nv_rs_crtc_cancel_failed_event("),
                 extract_function(source, "static struct drm_pending_vblank_event *\nnv_rs_crtc_take_pending_color_event_locked("),
                 extract_function(source, "static void nv_rs_crtc_settle_color_event("),
+                extract_function(source, "static void nv_rs_crtc_pin_flip_old_fb_locked("),
+                extract_function(source, "static u32 nv_rs_crtc_take_flip_old_fbs_locked("),
+                extract_function(source, "static void nv_rs_crtc_put_flip_old_fbs("),
                 extract_function(source, "static struct drm_pending_vblank_event *\nnv_rs_crtc_take_pending_flip_event_locked("),
                 extract_function(source, "static int nv_rs_crtc_build_color_req("),
                 extract_function(source, "static noinline int nv_rs_crtc_apply_color_mgmt("),

@@ -1577,6 +1577,12 @@ struct nv_rs_kms_gpu_caps {
 struct nv_rs_kms_connector_info {
     u32 dpy_id, type, sor_index;
 };
+#define READ_ONCE(x) (x)
+#define NV_RS_CRTC_MAX_PENDING_FLIP_FBS 4U
+struct nv_rs_drm_crtc {
+    struct drm_crtc base;
+    u32 pending_flip_old_fb_count;
+};
 struct nv_rs_drm_connector {
     struct drm_connector base;
     struct nv_rs_kms_connector_info info;
@@ -1619,6 +1625,9 @@ static int mock_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 static struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *dev) {
     (void)dev;
     return &mock_nv_dev;
+}
+static struct nv_rs_drm_crtc *to_nv_crtc(struct drm_crtc *c) {
+    return (struct nv_rs_drm_crtc *)((char *)c - offsetof(struct nv_rs_drm_crtc, base));
 }
 static struct nv_rs_drm_connector *to_nv_conn(struct drm_connector *c) {
     return (struct nv_rs_drm_connector *)((char *)c - offsetof(struct nv_rs_drm_connector, base));
