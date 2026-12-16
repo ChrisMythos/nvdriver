@@ -3580,9 +3580,9 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 					ran_core_wait = true;
 					if (kms_hw_detach_head_core(dev, (u32)i)) {
 						bool keep_power_off =
-							(dev->heads[i].hw_detach_pending &&
-							 dev->heads[i].hw_detach_power_off_pending) ||
-							dev->heads[i].hw_switch_pending;
+							(dev->heads[i].hw_detach_pending ||
+							 dev->heads[i].hw_switch_pending) &&
+							dev->heads[i].hw_detach_power_off_pending;
 
 						dev->heads[i].hw_active = false;
 						dev->heads[i].hw_detach_pending = false;
@@ -3699,7 +3699,6 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 				struct nv_rs_kms_head_state *hs = &dev->heads[i];
 				bool head_vrr = hs->hw_vrr_enabled || hs->hw_vrr_dirty;
 				bool head_power_off = hs->hw_active ||
-						      hs->hw_switch_pending ||
 						      hs->hw_detach_power_off_pending;
 				bool head_quiesced = nvdisp_freed ||
 						     (!hs->hw_active &&
@@ -7479,8 +7478,6 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 
 			if (!kms_hw_detach_head_core(dev, h)) {
 				if (dev->core_put != put_before) {
-					if (oh->hw_switch_pending)
-						oh->hw_detach_power_off_pending = false;
 					oh->hw_detach_pending = true;
 					oh->hw_switch_pending = false;
 				}
@@ -7490,7 +7487,8 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 								oh->hw_dpy_id);
 				return false;
 			}
-			bool had_detach_power_off = oh->hw_detach_pending &&
+			bool had_detach_power_off = (oh->hw_detach_pending ||
+						     oh->hw_switch_pending) &&
 						    oh->hw_detach_power_off_pending;
 
 			oh->hw_active = false;
@@ -9404,7 +9402,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			bool was_switch_pending = hs->hw_switch_pending;
 			bool want_power_off = (hs->hw_detach_pending ||
 					       was_switch_pending) &&
-					      hs->hw_detach_power_off_pending;
+					      hs->hw_detach_power_off_pending &&
+					      !kms_vrr_is_power_off_retired(dev, prev_dpy);
 			struct nv_rs_kms_vrr_cleanup *existing;
 			bool carry_power_off;
 
@@ -9444,8 +9443,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_vrr_min_hz = 0U;
 			memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
 			existing = kms_vrr_find_pending_cleanup(dev, prev_dpy);
-			carry_power_off = want_power_off ||
-					  (existing && existing->power_off_pending);
+			carry_power_off = (want_power_off ||
+					   (existing && existing->power_off_pending)) &&
+					  !kms_vrr_is_power_off_retired(dev, prev_dpy);
 			if (prev_vrr) {
 				u8 vrr_rem = kms_vrr_teardown_rm_and_dp_steps(
 					dev, prev_dpy, prev_proto, &prev_mode,
@@ -15582,12 +15582,144 @@ static void kms_vrr_exit_drain_gpu(u32 gpu_id, u32 *parked_out, u32 *dropped_out
 	kfree(tmp_dev);
 }
 
+static void kms_park_retained_luts_at_exit(void)
+{
+	u32 parked_dma = 0U, parked_vram = 0U;
+
+	for (;;) {
+		struct nv_rs_kms_retained_luts *r;
+		struct nv_rs_kms_mem_entry *vent, *vtmp;
+		bool parked_any = false;
+		int i;
+
+		mutex_lock(&nv_rs_kms_lock);
+		if (list_empty(&nv_rs_retained_lut_list)) {
+			mutex_unlock(&nv_rs_kms_lock);
+			break;
+		}
+		r = list_first_entry(&nv_rs_retained_lut_list,
+				     struct nv_rs_kms_retained_luts, link);
+		list_del_init(&r->link);
+		mutex_unlock(&nv_rs_kms_lock);
+
+		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+			if (r->bufs[i].os_handle) {
+				nv_rs_modeset_dma_park(&r->bufs[i], r->gpu_id,
+						       r->h_client);
+				parked_dma++;
+				parked_any = true;
+			}
+			if (kms_park_vram_slot(&r->vram_parks[i], r->gpu_id,
+					       r->h_client,
+					       &r->vram_tokens[i])) {
+				parked_vram++;
+				parked_any = true;
+			}
+		}
+		list_for_each_entry_safe(vent, vtmp, &r->retained_vram_list, link) {
+			list_del_init(&vent->link);
+			if (kms_park_vram_slot(&vent->vram_park, r->gpu_id,
+					       r->h_client,
+					       &vent->mem.vram_token)) {
+				parked_vram++;
+				parked_any = true;
+			}
+			kms_destroy_mem_entry_sync(vent);
+			kfree(vent);
+		}
+		if (!parked_any && r->h_client != 0U) {
+			nv_rs_modeset_root_park_rec(r->root_park, r->gpu_id,
+						    r->h_client);
+			r->root_park = NULL;
+		}
+		kfree(r->root_park);
+		kfree(r);
+	}
+
+	if (parked_dma > 0U || parked_vram > 0U)
+		pr_warn("nvidia_rs_modeset: parked %u retained LUT DMA buffer(s) and %u VRAM token(s) in nvidia_rs for reclaim after RM root teardown\n",
+			parked_dma, parked_vram);
+}
+
+static void kms_park_retained_session(struct nv_rs_kms_retained_session *s,
+				      u32 *parked_vrr, u32 *dropped_vrr)
+{
+	u32 parked_pwr_mask = 0U;
+	int i;
+
+	if (s->h_client != 0U)
+		pr_warn("nvidia_rs_modeset: parking the buffers of retained client 0x%x\n",
+			s->h_client);
+	if (s->core_pb.os_handle)
+		nv_rs_modeset_dma_park(&s->core_pb, s->gpu_id, s->h_client);
+	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
+		if (s->crc_notifier_buf[i].os_handle)
+			nv_rs_modeset_dma_park(&s->crc_notifier_buf[i],
+					       s->gpu_id, s->h_client);
+		if (s->win_pb[i].os_handle)
+			nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id,
+					       s->h_client);
+	}
+	kms_park_retained_sysmem_list(&s->retained_mem_list,
+				      s->gpu_id, s->h_client);
+	for (i = 0; i < (int)s->unquiesced_vrr_count &&
+		    i < NV_RS_KMS_MAX_CONNECTORS; i++) {
+		if (!kms_vrr_slot_in_use(&s->unquiesced_vrr[i])) {
+			kfree(s->unquiesced_vrr[i].park);
+			s->unquiesced_vrr[i].park = NULL;
+			continue;
+		}
+		if (s->unquiesced_vrr[i].power_off_pending)
+			parked_pwr_mask |= s->unquiesced_vrr[i].dpy_id;
+		if (kms_vrr_park_slot(s->gpu_id, s->h_client,
+				      &s->unquiesced_vrr[i]))
+			(*parked_vrr)++;
+		else
+			(*dropped_vrr)++;
+	}
+	if ((s->unquiesced_sink_mask | s->unquiesced_fec_mask |
+	     s->unquiesced_fec_ready_mask |
+	     (s->unquiesced_power_off_mask & ~parked_pwr_mask)) != 0U)
+		kms_park_dsc_power_off_masks(
+			s->gpu_id, s->h_client, &s->dsc_park,
+			s->unquiesced_sink_mask,
+			s->unquiesced_fec_mask,
+			s->unquiesced_fec_ready_mask,
+			s->unquiesced_power_off_mask & ~parked_pwr_mask,
+			parked_vrr, dropped_vrr);
+	kfree(s->dsc_park);
+	kfree(s);
+}
+
 static void kms_vrr_drain_and_park_at_exit(void)
 {
 	u32 drain_gpus[NV_RS_KMS_MAX_GPUS];
 	u32 n_gpus = 0U;
 	u32 parked_vrr = 0U, dropped_vrr = 0U;
 	u32 j, g;
+
+	/* 0. Transfer all still-unquiesced modeset-local records (LUTs and
+	 *    h_client != 0 sessions) into core BEFORE kms_vrr_exit_drain_gpu()
+	 *    runs nv_rs_modeset_dma_reclaim(), so any GPU stop verdict or root
+	 *    FREE confirmation settles both core-owned and modeset-local records
+	 *    for the same root atomically instead of stranding stale handles. */
+	kms_park_retained_luts_at_exit();
+	for (;;) {
+		struct nv_rs_kms_retained_session *s = NULL, *cur;
+
+		mutex_lock(&nv_rs_kms_lock);
+		list_for_each_entry(cur, &nv_rs_retained_session_list, link) {
+			if (cur->h_client != 0U) {
+				s = cur;
+				list_del_init(&s->link);
+				break;
+			}
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+		if (!s)
+			break;
+		kms_park_retained_session(s, &parked_vrr, &dropped_vrr);
+	}
 
 	/* 1. Collect all GPUs with already-quiesced VRR cleanups ready to drain. */
 	mutex_lock(&nv_rs_kms_lock);
@@ -15659,11 +15791,10 @@ static void kms_vrr_drain_and_park_at_exit(void)
 	for (g = 0; g < n_gpus; g++)
 		kms_vrr_exit_drain_gpu(drain_gpus[g], &parked_vrr, &dropped_vrr);
 
-	/* 3. Park remaining retained sessions (DMA buffers + still-gated/overflow VRR
-	 *    cleanups) in nvidia_rs.ko so a modeset reload adopts and retries them. */
+	/* 3. Park remaining quiesced overflow sessions (e.g. GPU open failed during
+	 *    exit drain) in nvidia_rs.ko so a modeset reload adopts and retries them. */
 	for (;;) {
 		struct nv_rs_kms_retained_session *s;
-		int i;
 
 		mutex_lock(&nv_rs_kms_lock);
 		if (list_empty(&nv_rs_retained_session_list)) {
@@ -15674,52 +15805,7 @@ static void kms_vrr_drain_and_park_at_exit(void)
 				     struct nv_rs_kms_retained_session, link);
 		list_del_init(&s->link);
 		mutex_unlock(&nv_rs_kms_lock);
-		if (s->h_client != 0U)
-			pr_warn("nvidia_rs_modeset: parking the buffers of retained client 0x%x\n",
-				s->h_client);
-		if (s->core_pb.os_handle)
-			nv_rs_modeset_dma_park(&s->core_pb, s->gpu_id, s->h_client);
-		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-			if (s->crc_notifier_buf[i].os_handle)
-				nv_rs_modeset_dma_park(&s->crc_notifier_buf[i],
-						       s->gpu_id, s->h_client);
-			if (s->win_pb[i].os_handle)
-				nv_rs_modeset_dma_park(&s->win_pb[i], s->gpu_id,
-						       s->h_client);
-		}
-		kms_park_retained_sysmem_list(&s->retained_mem_list,
-					      s->gpu_id, s->h_client);
-		{
-			u32 parked_pwr_mask = 0U;
-
-			for (i = 0; i < (int)s->unquiesced_vrr_count &&
-				    i < NV_RS_KMS_MAX_CONNECTORS; i++) {
-				if (!kms_vrr_slot_in_use(&s->unquiesced_vrr[i])) {
-					kfree(s->unquiesced_vrr[i].park);
-					s->unquiesced_vrr[i].park = NULL;
-					continue;
-				}
-				if (s->unquiesced_vrr[i].power_off_pending)
-					parked_pwr_mask |= s->unquiesced_vrr[i].dpy_id;
-				if (kms_vrr_park_slot(s->gpu_id, s->h_client,
-						      &s->unquiesced_vrr[i]))
-					parked_vrr++;
-				else
-					dropped_vrr++;
-			}
-			if ((s->unquiesced_sink_mask | s->unquiesced_fec_mask |
-			     s->unquiesced_fec_ready_mask |
-			     (s->unquiesced_power_off_mask & ~parked_pwr_mask)) != 0U)
-				kms_park_dsc_power_off_masks(
-					s->gpu_id, s->h_client, &s->dsc_park,
-					s->unquiesced_sink_mask,
-					s->unquiesced_fec_mask,
-					s->unquiesced_fec_ready_mask,
-					s->unquiesced_power_off_mask & ~parked_pwr_mask,
-					&parked_vrr, &dropped_vrr);
-		}
-		kfree(s->dsc_park);
-		kfree(s);
+		kms_park_retained_session(s, &parked_vrr, &dropped_vrr);
 	}
 
 	/* 4. Park any remaining active entries in nv_rs_retained_vrr_cleanups[] and
@@ -15779,65 +15865,6 @@ static void kms_vrr_drain_and_park_at_exit(void)
 		       dropped_vrr);
 }
 
-static void kms_park_retained_luts_at_exit(void)
-{
-	u32 parked_dma = 0U, parked_vram = 0U;
-
-	for (;;) {
-		struct nv_rs_kms_retained_luts *r;
-		struct nv_rs_kms_mem_entry *vent, *vtmp;
-		bool parked_any = false;
-		int i;
-
-		mutex_lock(&nv_rs_kms_lock);
-		if (list_empty(&nv_rs_retained_lut_list)) {
-			mutex_unlock(&nv_rs_kms_lock);
-			break;
-		}
-		r = list_first_entry(&nv_rs_retained_lut_list,
-				     struct nv_rs_kms_retained_luts, link);
-		list_del_init(&r->link);
-		mutex_unlock(&nv_rs_kms_lock);
-
-		for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
-			if (r->bufs[i].os_handle) {
-				nv_rs_modeset_dma_park(&r->bufs[i], r->gpu_id,
-						       r->h_client);
-				parked_dma++;
-				parked_any = true;
-			}
-			if (kms_park_vram_slot(&r->vram_parks[i], r->gpu_id,
-					       r->h_client,
-					       &r->vram_tokens[i])) {
-				parked_vram++;
-				parked_any = true;
-			}
-		}
-		list_for_each_entry_safe(vent, vtmp, &r->retained_vram_list, link) {
-			list_del_init(&vent->link);
-			if (kms_park_vram_slot(&vent->vram_park, r->gpu_id,
-					       r->h_client,
-					       &vent->mem.vram_token)) {
-				parked_vram++;
-				parked_any = true;
-			}
-			kms_destroy_mem_entry_sync(vent);
-			kfree(vent);
-		}
-		if (!parked_any && r->h_client != 0U) {
-			nv_rs_modeset_root_park_rec(r->root_park, r->gpu_id,
-						    r->h_client);
-			r->root_park = NULL;
-		}
-		kfree(r->root_park);
-		kfree(r);
-	}
-
-	if (parked_dma > 0U || parked_vram > 0U)
-		pr_warn("nvidia_rs_modeset: parked %u retained LUT DMA buffer(s) and %u VRAM token(s) in nvidia_rs for reclaim after RM root teardown\n",
-			parked_dma, parked_vram);
-}
-
 static void __exit nv_rs_modeset_exit(void)
 {
 	nv_rs_modeset_register_bar1_revoke(NULL);
@@ -15851,8 +15878,8 @@ static void __exit nv_rs_modeset_exit(void)
 	}
 	kms_retire_retained_sessions(0U, false);
 	kms_retire_retained_luts();
-	kms_vrr_drain_and_park_at_exit();
 	kms_park_retained_luts_at_exit();
+	kms_vrr_drain_and_park_at_exit();
 	if (nv_rs_modeset_compat_registered) {
 		misc_deregister(&nv_rs_modeset_compat_misc);
 		nv_rs_modeset_compat_registered = false;

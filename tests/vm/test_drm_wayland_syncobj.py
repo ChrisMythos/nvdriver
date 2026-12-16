@@ -4085,7 +4085,7 @@ static bool kms_has_pending_power_off_for(const struct nv_rs_kms_device *d, u32 
             return true;
     }
     for (u32 h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
-        if (d->heads[h].hw_detach_pending &&
+        if ((d->heads[h].hw_detach_pending || d->heads[h].hw_switch_pending) &&
             d->heads[h].hw_detach_power_off_pending &&
             d->heads[h].hw_dpy_id == id)
             return true;
@@ -5207,20 +5207,24 @@ int main(void) {
     c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
     assert(kms_commit_head(&dev, &c) == -EBUSY && dev.heads[0].hw_switch_pending &&
            dev.heads[0].hw_vrr_enabled && dev.heads[0].hw_vrr_dirty && dpcd_107_dpy2 == 0x90U);
-    /* Subcase 1e-fail: AUX NACK during cross-head quiesce VRR teardown records B for retry and blocks! */
+    /* Subcase 1e-fail: AUX NACK during cross-head quiesce VRR teardown records B for retry (preserving
+     * B's pending-switch power-off intent while takeover is failed, PRRT_kwDOV-kH5s7FS09A) and blocks! */
     pb_wait_idle_ok = true;
     aux_inject_mode = 5;
     c.enable = 1; c.head = 1; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
     assert(kms_commit_head(&dev, &c) == -EBUSY && !dev.heads[1].hw_active);
     {
         struct nv_rs_kms_vrr_cleanup *vslot = kms_vrr_find_pending_cleanup(&dev, 0x200U);
-        assert(vslot && vslot->vrr_pending && !vslot->power_off_pending);
+        assert(vslot && vslot->vrr_pending && vslot->power_off_pending);
     }
     assert(dpcd_107_dpy2 == 0x90U);
-    /* Subcase 1e-recover: AUX recovers -> retrying Head 1 fixed-rate B drains B's VRR and activates B! */
+    /* Subcase 1e-recover: AUX recovers -> retrying Head 1 fixed-rate B drains B's VRR, cancels
+     * B's deferred power-off without powering B off, and activates B! */
     aux_inject_mode = 0;
+    pwroff_before = monitor_power_off_calls;
     assert(kms_commit_head(&dev, &c) == 0 && dev.heads[1].hw_active &&
            dev.heads[1].hw_dpy_id == 0x200U && !dev.heads[1].hw_vrr_enabled);
+    assert(monitor_power_off_calls == pwroff_before);
     assert(dpcd_107_dpy2 == 0x10U);
     assert(kms_vrr_find_pending_cleanup(&dev, 0x200U) == NULL);
     c.enable = 0; c.head = 1;
@@ -5788,12 +5792,14 @@ int main(void) {
         assert(kms_commit_head(&dev, &c) == 0);
     }
 
-    /* PRRT_kwDOV-kH5s7FR2Pi: abandoning a pending switch (hw_switch_pending) to display B when
-     * rebinding to display C MUST preserve B's power-off intent across both confirmed detach
-     * and submitted-but-timed-out detach, while keeping same-display reclamation and explicit
-     * DPMS-on cancellation intact. */
+    /* PRRT_kwDOV-kH5s7FR2Pi + PRRT_kwDOV-kH5s7FS09W + PRRT_kwDOV-kH5s7FS09H + PRRT_kwDOV-kH5s7FS09A:
+     * abandoning a pending switch (hw_switch_pending) to display B (0x200U) when rebinding to a
+     * distinct single-bit display C (0x400U) MUST preserve B's power-off intent across both
+     * confirmed detach and submitted-but-timed-out detach, honor production DPMS-on cancellation
+     * before and after detach timeout, preserve same-display reclamation, avoid requeuing retired
+     * power-off when outgoing VRR RM teardown fails, and retain power-off across cross-head timeout. */
     {
-        /* Subcase A: confirmed detach on rebind to C powers off B (even with no pre-existing record). */
+        /* Subcase A: confirmed detach on rebind to C (0x400U) powers off B (even with no pre-existing record). */
         dev.core_put = 0; dev.win_put[0] = 0; dev.win_put[1] = 0;
         memset(dev.vrr_pending_cleanups, 0, sizeof(dev.vrr_pending_cleanups));
         c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
@@ -5801,11 +5807,12 @@ int main(void) {
         pb_wait_idle_ok = false;
         c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
         assert(kms_commit_head(&dev, &c) == -EBUSY && dev.heads[0].hw_switch_pending &&
+               dev.heads[0].hw_detach_power_off_pending &&
                dev.heads[0].hw_dpy_id == 0x200U && kms_vrr_find_pending_cleanup(&dev, 0x200U) == NULL);
         pb_wait_idle_ok = true;
         pwroff_before = monitor_power_off_calls;
-        c.enable = 1; c.head = 0; c.dpy_id = 0x300U; c.sor_index = 2U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
-        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x300U);
+        c.enable = 1; c.head = 0; c.dpy_id = 0x400U; c.sor_index = 2U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x400U);
         assert(monitor_power_off_calls == pwroff_before + 1 && monitor_power_off_last_dpy == 0x200U);
         c.enable = 0; c.head = 0;
         assert(kms_commit_head(&dev, &c) == 0);
@@ -5823,19 +5830,45 @@ int main(void) {
         pb_wait_idle_calls = 0;
         pb_wait_idle_fail_on_call = 2; /* Pre-detach wait succeeds, detach wait times out */
         pwroff_before = monitor_power_off_calls;
-        c.enable = 1; c.head = 0; c.dpy_id = 0x300U; c.sor_index = 2U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x400U; c.sor_index = 2U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
         assert(kms_commit_head(&dev, &c) == -EBUSY && !dev.heads[0].hw_switch_pending &&
                dev.heads[0].hw_detach_pending && dev.heads[0].hw_detach_power_off_pending);
         pb_wait_idle_fail_on_call = 0;
         assert(monitor_power_off_calls == pwroff_before);
-        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x300U);
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active && dev.heads[0].hw_dpy_id == 0x400U);
         assert(monitor_power_off_calls == pwroff_before + 1 && monitor_power_off_last_dpy == 0x200U);
         c.enable = 0; c.head = 0;
         assert(kms_commit_head(&dev, &c) == 0);
 
-        /* Subcase C: explicit DPMS-on cancellation (both while hw_switch_pending and after
-         * timed-out detach) prevents rebind to C from powering off B; same-display reclamation
-         * to B keeps B powered on without powering it off. */
+        /* Subcase C1 (PRRT_kwDOV-kH5s7FS09W): production DPMS-on BEFORE detach timeout clears
+         * hw_detach_power_off_pending while keeping hw_switch_pending; subsequent detach timeout
+         * carries a cleared power-off flag, and retry commits C with ZERO power-off attempts! */
+        dev.core_put = 0; dev.win_put[0] = 0; dev.win_put[1] = 0;
+        memset(dev.vrr_pending_cleanups, 0, sizeof(dev.vrr_pending_cleanups));
+        c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
+        assert(kms_commit_head(&dev, &c) == 0);
+        pb_wait_idle_ok = false;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == -EBUSY && dev.heads[0].hw_switch_pending &&
+               dev.heads[0].hw_detach_power_off_pending);
+        pb_wait_idle_ok = true;
+        test_dpms_on_prod(&dev, 0x200U);
+        assert(dev.heads[0].hw_switch_pending && !dev.heads[0].hw_detach_power_off_pending);
+        pb_wait_idle_calls = 0;
+        pb_wait_idle_fail_on_call = 2;
+        pwroff_before = monitor_power_off_calls;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x400U; c.sor_index = 2U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == -EBUSY && !dev.heads[0].hw_switch_pending &&
+               dev.heads[0].hw_detach_pending && !dev.heads[0].hw_detach_power_off_pending);
+        pb_wait_idle_fail_on_call = 0;
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_dpy_id == 0x400U);
+        assert(monitor_power_off_calls == pwroff_before);
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) == 0);
+
+        /* Subcase C2 (PRRT_kwDOV-kH5s7FS09W): production DPMS-on AFTER detach timeout clears
+         * hw_detach_power_off_pending while leaving hw_detach_pending set; retry commits C with
+         * ZERO power-off attempts! */
         dev.core_put = 0; dev.win_put[0] = 0; dev.win_put[1] = 0;
         memset(dev.vrr_pending_cleanups, 0, sizeof(dev.vrr_pending_cleanups));
         c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
@@ -5844,14 +5877,21 @@ int main(void) {
         c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
         assert(kms_commit_head(&dev, &c) == -EBUSY && dev.heads[0].hw_switch_pending);
         pb_wait_idle_ok = true;
-        kms_vrr_cancel_pending_power_off(&dev, 0x200U);
+        pb_wait_idle_calls = 0;
+        pb_wait_idle_fail_on_call = 2;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x400U; c.sor_index = 2U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == -EBUSY && dev.heads[0].hw_detach_pending &&
+               dev.heads[0].hw_detach_power_off_pending);
+        pb_wait_idle_fail_on_call = 0;
+        test_dpms_on_prod(&dev, 0x200U);
+        assert(dev.heads[0].hw_detach_pending && !dev.heads[0].hw_detach_power_off_pending);
         pwroff_before = monitor_power_off_calls;
-        c.enable = 1; c.head = 0; c.dpy_id = 0x300U; c.sor_index = 2U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
-        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_dpy_id == 0x300U);
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_dpy_id == 0x400U);
         assert(monitor_power_off_calls == pwroff_before);
         c.enable = 0; c.head = 0;
         assert(kms_commit_head(&dev, &c) == 0);
 
+        /* Subcase D: same-display reclamation to B activates B with ZERO power-off attempts. */
         dev.core_put = 0; dev.win_put[0] = 0; dev.win_put[1] = 0;
         memset(dev.vrr_pending_cleanups, 0, sizeof(dev.vrr_pending_cleanups));
         c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
@@ -5864,6 +5904,65 @@ int main(void) {
         assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_active &&
                dev.heads[0].hw_dpy_id == 0x200U && !dev.heads[0].hw_switch_pending);
         assert(monitor_power_off_calls == pwroff_before);
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) == 0);
+
+        /* Subcase E (PRRT_kwDOV-kH5s7FS09H): when a switch-pending VRR display B has its power-off
+         * retired (replacement sink reconnected under same dpy_id) and B's RM VRR teardown fails
+         * on rebind to C, the retry slot MUST keep RM teardown retryable WITHOUT requeuing retired
+         * power-off or clearing vrr_power_off_retired_mask! */
+        dev.core_put = 0; dev.win_put[0] = 0; dev.win_put[1] = 0;
+        memset(dev.vrr_pending_cleanups, 0, sizeof(dev.vrr_pending_cleanups));
+        c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
+        assert(kms_commit_head(&dev, &c) == 0);
+        pb_wait_idle_ok = false;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
+        assert(kms_commit_head(&dev, &c) == -EBUSY && dev.heads[0].hw_switch_pending &&
+               dev.heads[0].hw_vrr_enabled && dev.heads[0].hw_detach_power_off_pending);
+        pb_wait_idle_ok = true;
+        dev.vrr_power_off_retired_mask |= 0x200U;
+        dev.vrr_aux_retired_mask |= 0x200U;
+        rm_pstate_fail_mode = 3;
+        pwroff_before = monitor_power_off_calls;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x400U; c.sor_index = 2U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_dpy_id == 0x400U);
+        rm_pstate_fail_mode = 0;
+        {
+            struct nv_rs_kms_vrr_cleanup *vslot = kms_vrr_find_pending_cleanup(&dev, 0x200U);
+            assert(vslot && vslot->vrr_pending && vslot->vrr_steps == KMS_VRR_STEP_RM &&
+                   !vslot->power_off_pending);
+            assert((dev.vrr_power_off_retired_mask & 0x200U) != 0U);
+            assert(monitor_power_off_calls == pwroff_before);
+        }
+        /* When RM recovers, draining head 0 finishes B's RM VRR teardown with ZERO power-off! */
+        assert(kms_vrr_drain_head_cleanups(&dev, 0U, 0x400U));
+        assert(kms_vrr_find_pending_cleanup(&dev, 0x200U) == NULL);
+        assert(monitor_power_off_calls == pwroff_before);
+        dev.vrr_power_off_retired_mask &= ~0x200U;
+        dev.vrr_aux_retired_mask &= ~0x200U;
+        c.enable = 0; c.head = 0;
+        assert(kms_commit_head(&dev, &c) == 0);
+
+        /* Subcase F (PRRT_kwDOV-kH5s7FS09A): cross-head takeover of B whose quiesce detach of
+         * head 0 times out MUST retain head 0's hw_detach_power_off_pending! */
+        dev.core_put = 0; dev.win_put[0] = 0; dev.win_put[1] = 0;
+        memset(dev.vrr_pending_cleanups, 0, sizeof(dev.vrr_pending_cleanups));
+        c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
+        assert(kms_commit_head(&dev, &c) == 0);
+        pb_wait_idle_ok = false;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == -EBUSY && dev.heads[0].hw_switch_pending &&
+               dev.heads[0].hw_detach_power_off_pending);
+        /* Head 1 tries to take over B while detach wait_idle times out -> retains power-off! */
+        c.enable = 1; c.head = 1; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == -EBUSY && !dev.heads[0].hw_switch_pending &&
+               dev.heads[0].hw_detach_pending && dev.heads[0].hw_detach_power_off_pending);
+        pb_wait_idle_ok = true;
+        /* If Head 0 then rebinds to C (Head 1 never took over B), B is powered off cleanly! */
+        pwroff_before = monitor_power_off_calls;
+        c.enable = 1; c.head = 0; c.dpy_id = 0x400U; c.sor_index = 2U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+        assert(kms_commit_head(&dev, &c) == 0 && dev.heads[0].hw_dpy_id == 0x400U);
+        assert(monitor_power_off_calls == pwroff_before + 1 && monitor_power_off_last_dpy == 0x200U);
         c.enable = 0; c.head = 0;
         assert(kms_commit_head(&dev, &c) == 0);
     }
@@ -6419,6 +6518,34 @@ static void trigger_concurrent_root_confirm_on_lut_probe(u32 hc, u32 ho) {
         assert(still_linked);
     }
 }
+static struct nv_rs_kms_device *aux_close_hook_dev = NULL;
+static bool aux_close_hook_ran = false;
+static void aux_close_root_free_hook(u32 hc, u32 ho) {
+    if (!aux_close_hook_dev || hc != aux_close_hook_dev->h_client || ho != hc)
+        return;
+    /* Inspect d_aux->vrr_pending_cleanups[] at root FREE BEFORE kms_vrr_retain_pending_cleanups()
+     * runs: close itself must have stripped retired AUX from both live heads and queued slots! */
+    bool saw_100 = false, saw_200 = false, saw_400 = false;
+    for (u32 i = 0; i < NV_RS_KMS_MAX_CONNECTORS; i++) {
+        struct nv_rs_kms_vrr_cleanup *sl = &aux_close_hook_dev->vrr_pending_cleanups[i];
+        if (!sl->vrr_pending && !sl->power_off_pending)
+            continue;
+        if (sl->dpy_id == 0x100U) {
+            assert(sl->vrr_pending && sl->vrr_steps == KMS_VRR_STEP_RM);
+            saw_100 = true;
+        } else if (sl->dpy_id == 0x200U) {
+            assert(sl->vrr_pending && sl->vrr_steps == KMS_VRR_STEP_RM);
+            saw_200 = true;
+        } else if (sl->dpy_id == 0x400U) {
+            assert(sl->vrr_pending && sl->vrr_steps == KMS_VRR_STEP_ALL);
+            saw_400 = true;
+        } else {
+            assert(sl->dpy_id != 0x800U);
+        }
+    }
+    assert(saw_100 && saw_200 && saw_400);
+    aux_close_hook_ran = true;
+}
 static void *close_thread_fn(void *p) { kms_close_device((struct nv_rs_kms_device *)p); return NULL; }
 static void *open_thread_fn(void *p) {
     struct open_arg *a = (struct open_arg *)p;
@@ -6754,7 +6881,7 @@ int main(void) {
     dev_sw->heads[0].hw_dpy_id = 0x700U;
     dev_sw->heads[0].hw_active = false;
     dev_sw->heads[0].hw_detach_pending = false;
-    dev_sw->heads[0].hw_detach_power_off_pending = false;
+    dev_sw->heads[0].hw_detach_power_off_pending = true;
     dev_sw->heads[0].hw_switch_pending = true;
     detaches_before = close_detach_calls;
     kms_close_device(dev_sw);
@@ -6764,6 +6891,25 @@ int main(void) {
            !nv_rs_retained_vrr_cleanups[0].entry.vrr_pending &&
            nv_rs_retained_vrr_cleanups[0].entry.power_off_pending);
     memset(nv_rs_retained_vrr_cleanups, 0, sizeof(nv_rs_retained_vrr_cleanups));
+
+    /* 6c (PRRT_kwDOV-kH5s7FS088): Final close on a hw_switch_pending head whose power-off intent
+     * was explicitly canceled by DPMS-on (hw_detach_power_off_pending == false) MUST still detach
+     * the head WITHOUT recreating a deferred power-off! */
+    struct nv_rs_kms_device *dev_sw_nopo = NULL;
+    assert(kms_open_device(0x403U, &dev_sw_nopo) == 0 && dev_sw_nopo != NULL);
+    dev_sw_nopo->h_client = 0xc1d000beU;
+    dev_sw_nopo->hw_channels_ready = true;
+    dev_sw_nopo->disp_bar0 = (void *)0xba200006;
+    dev_sw_nopo->caps.disp_class = 0xc770U;
+    dev_sw_nopo->heads[0].hw_dpy_id = 0x800U;
+    dev_sw_nopo->heads[0].hw_active = false;
+    dev_sw_nopo->heads[0].hw_detach_pending = false;
+    dev_sw_nopo->heads[0].hw_detach_power_off_pending = false;
+    dev_sw_nopo->heads[0].hw_switch_pending = true;
+    detaches_before = close_detach_calls;
+    kms_close_device(dev_sw_nopo);
+    assert(close_detach_calls == detaches_before + 1);
+    assert(!nv_rs_retained_vrr_cleanups[0].active);
 
     mock_close_wait_idle_ok = true;
     kms_close_device(dev_other_2);
@@ -6844,12 +6990,13 @@ int main(void) {
         }
     }
 
-    /* PRRT_kwDOV-kH5s7FR2Pd: kms_close_device() and kms_vrr_retain_pending_cleanups() MUST NOT
-     * retain KMS_VRR_STEP_AUX for a sink already retired via vrr_aux_retired_mask (both for live
-     * heads and already-queued VRR slots), while keeping KMS_VRR_STEP_RM retryable and preserving
-     * KMS_VRR_STEP_AUX for connected sinks whose teardown failed. */
+    /* PRRT_kwDOV-kH5s7FR2Pd + PRRT_kwDOV-kH5s7FS09g: verify retired AUX stripping independently
+     * in BOTH kms_close_device() (checked at root-FREE hook before retention runs, with tracked
+     * park on distinct single-bit AUX-only slot 0x800U freed once) AND directly in
+     * kms_vrr_retain_pending_cleanups() on fresh slots! */
     {
         struct nv_rs_kms_device *d_aux = calloc(1, sizeof(*d_aux));
+        void *aux_only_park = calloc(1, 64);
         u32 k, found = 0U;
         bool saw_live_retired = false, saw_queued_retired = false, saw_connected = false;
         INIT_LIST_HEAD(&d_aux->link);
@@ -6867,12 +7014,12 @@ int main(void) {
         d_aux->rm_disp_ready = true;
         d_aux->h_client = 0xc1d00106U;
         d_aux->num_heads = 2U;
-        d_aux->vrr_aux_retired_mask = 0x100U | 0x200U | 0x300U;
-        /* Live head 0 on disconnected sink 0x100U: must retain RM-only! */
+        d_aux->vrr_aux_retired_mask = 0x100U | 0x200U | 0x800U;
+        /* Live head 0 on disconnected sink 0x100U: must record RM-only! */
         d_aux->heads[0].hw_active = true;
         d_aux->heads[0].hw_vrr_enabled = true;
         d_aux->heads[0].hw_dpy_id = 0x100U;
-        /* Live head 1 on connected sink 0x400U: must retain RM|AUX! */
+        /* Live head 1 on connected sink 0x400U: must record RM|AUX! */
         d_aux->heads[1].hw_active = true;
         d_aux->heads[1].hw_vrr_enabled = true;
         d_aux->heads[1].hw_dpy_id = 0x400U;
@@ -6880,18 +7027,29 @@ int main(void) {
         d_aux->vrr_pending_cleanups[0].vrr_pending = true;
         d_aux->vrr_pending_cleanups[0].vrr_steps = KMS_VRR_STEP_ALL;
         d_aux->vrr_pending_cleanups[0].dpy_id = 0x200U;
-        /* Already-queued slot 1 for disconnected sink 0x300U (AUX-only): must be cleared completely! */
+        /* Already-queued slot 1 for disconnected sink 0x800U (AUX-only + tracked park): cleared & freed once! */
         d_aux->vrr_pending_cleanups[1].vrr_pending = true;
         d_aux->vrr_pending_cleanups[1].vrr_steps = KMS_VRR_STEP_AUX;
-        d_aux->vrr_pending_cleanups[1].dpy_id = 0x300U;
+        d_aux->vrr_pending_cleanups[1].dpy_id = 0x800U;
+        d_aux->vrr_pending_cleanups[1].park = (struct nv_rs_modeset_parked_vrr *)aux_only_park;
+        tracked_lut_rec = aux_only_park;
+        tracked_lut_rec_frees = 0;
         list_add_tail(&d_aux->link, &nv_rs_kms_devices);
 
         memset(nv_rs_retained_vrr_cleanups, 0, sizeof(nv_rs_retained_vrr_cleanups));
+        aux_close_hook_dev = d_aux;
+        aux_close_hook_ran = false;
+        on_rm_free_status_hook = aux_close_root_free_hook;
         mock_nvdisp_free_status = 0x65U;
         mock_close_wait_idle_ok = false; /* Keep close unquiesced so entries stay in retention */
         kms_close_device(d_aux);
+        on_rm_free_status_hook = NULL;
+        aux_close_hook_dev = NULL;
         mock_close_wait_idle_ok = true;
         mock_nvdisp_free_status = 0U;
+        assert(aux_close_hook_ran);
+        assert(tracked_lut_rec_frees == 1);
+        tracked_lut_rec = NULL;
 
         for (k = 0; k < NV_RS_KMS_MAX_RETAINED_VRR; k++) {
             if (!nv_rs_retained_vrr_cleanups[k].active ||
@@ -6911,11 +7069,63 @@ int main(void) {
                 assert(nv_rs_retained_vrr_cleanups[k].entry.vrr_steps == KMS_VRR_STEP_ALL);
                 saw_connected = true;
             } else {
-                assert(nv_rs_retained_vrr_cleanups[k].entry.dpy_id != 0x300U);
+                assert(nv_rs_retained_vrr_cleanups[k].entry.dpy_id != 0x800U);
             }
         }
         assert(found == 3U && saw_live_retired && saw_queued_retired && saw_connected);
         memset(nv_rs_retained_vrr_cleanups, 0, sizeof(nv_rs_retained_vrr_cleanups));
+
+        /* Now directly exercise kms_vrr_retain_pending_cleanups() on fresh slots! */
+        {
+            struct nv_rs_kms_device d_ret;
+            void *ret_aux_park = calloc(1, 64);
+            bool saw_ret_200 = false, saw_ret_400 = false;
+            u32 ret_found = 0U;
+
+            memset(&d_ret, 0, sizeof(d_ret));
+            d_ret.gpu_id = 0x107U;
+            d_ret.vrr_aux_retired_mask = 0x200U | 0x800U;
+            d_ret.vrr_pending_cleanups[0].vrr_pending = true;
+            d_ret.vrr_pending_cleanups[0].vrr_steps = KMS_VRR_STEP_ALL;
+            d_ret.vrr_pending_cleanups[0].dpy_id = 0x200U;
+            d_ret.vrr_pending_cleanups[1].vrr_pending = true;
+            d_ret.vrr_pending_cleanups[1].vrr_steps = KMS_VRR_STEP_AUX;
+            d_ret.vrr_pending_cleanups[1].dpy_id = 0x800U;
+            d_ret.vrr_pending_cleanups[1].park = (struct nv_rs_modeset_parked_vrr *)ret_aux_park;
+            d_ret.vrr_pending_cleanups[2].vrr_pending = true;
+            d_ret.vrr_pending_cleanups[2].vrr_steps = KMS_VRR_STEP_ALL;
+            d_ret.vrr_pending_cleanups[2].dpy_id = 0x400U;
+
+            tracked_lut_rec = ret_aux_park;
+            tracked_lut_rec_frees = 0;
+            kms_vrr_retain_pending_cleanups(&d_ret, 0U);
+            assert(!d_ret.vrr_pending_cleanups[1].vrr_pending &&
+                   d_ret.vrr_pending_cleanups[1].dpy_id == 0U &&
+                   d_ret.vrr_pending_cleanups[1].park == (struct nv_rs_modeset_parked_vrr *)ret_aux_park);
+            kms_free_vrr_park_slots(&d_ret);
+            assert(tracked_lut_rec_frees == 1);
+            tracked_lut_rec = NULL;
+
+            for (k = 0; k < NV_RS_KMS_MAX_RETAINED_VRR; k++) {
+                if (!nv_rs_retained_vrr_cleanups[k].active ||
+                    nv_rs_retained_vrr_cleanups[k].gpu_id != 0x107U)
+                    continue;
+                ret_found++;
+                if (nv_rs_retained_vrr_cleanups[k].entry.dpy_id == 0x200U) {
+                    assert(nv_rs_retained_vrr_cleanups[k].entry.vrr_pending &&
+                           nv_rs_retained_vrr_cleanups[k].entry.vrr_steps == KMS_VRR_STEP_RM);
+                    saw_ret_200 = true;
+                } else if (nv_rs_retained_vrr_cleanups[k].entry.dpy_id == 0x400U) {
+                    assert(nv_rs_retained_vrr_cleanups[k].entry.vrr_pending &&
+                           nv_rs_retained_vrr_cleanups[k].entry.vrr_steps == KMS_VRR_STEP_ALL);
+                    saw_ret_400 = true;
+                } else {
+                    assert(nv_rs_retained_vrr_cleanups[k].entry.dpy_id != 0x800U);
+                }
+            }
+            assert(ret_found == 2U && saw_ret_200 && saw_ret_400);
+            memset(nv_rs_retained_vrr_cleanups, 0, sizeof(nv_rs_retained_vrr_cleanups));
+        }
     }
 
     return 0;
@@ -7306,6 +7516,10 @@ int main(void) {
         exit_fn = extract_function(modeset_src, "static void __exit nv_rs_modeset_exit(")
         self.assertIn("kms_vrr_drain_and_park_at_exit();", exit_fn)
         self.assertIn("kms_park_retained_luts_at_exit();", exit_fn)
+        self.assertLess(
+            exit_fn.index("kms_park_retained_luts_at_exit();"),
+            exit_fn.index("kms_vrr_drain_and_park_at_exit();"),
+        )
         self.assertNotIn("memset(nv_rs_retained_vrr_cleanups", exit_fn)
 
         core_funcs = "\n\n".join(
@@ -7361,8 +7575,9 @@ int main(void) {
                 extract_function(modeset_src, "static void kms_park_retained_sysmem_list("),
                 extract_function(modeset_src, "static void kms_vrr_release_or_park_temp_root("),
                 extract_function(modeset_src, "static void kms_vrr_exit_drain_gpu("),
-                extract_function(modeset_src, "static void kms_vrr_drain_and_park_at_exit("),
                 extract_function(modeset_src, "static void kms_park_retained_luts_at_exit("),
+                extract_function(modeset_src, "static void kms_park_retained_session("),
+                extract_function(modeset_src, "static void kms_vrr_drain_and_park_at_exit("),
                 exit_fn,
             ]
         )
@@ -7861,12 +8076,20 @@ static int kms_find_device_instance_strict(u32 gpu_id, u32 *out_inst) {
 }
 static u32 mock_rm_alloc_root_rc = 0U;
 static bool mock_rm_alloc_root_zero_handle = false;
+static u32 mock_rm_alloc_root_assert_not_quiesced_gpu = 0U;
+static bool mock_rm_alloc_root_saw_unquiesced = false;
+static u32 mock_rm_alloc_root_last_client = 0U;
 static u32 kms_rm_alloc_root(u32 *out) {
+    if (mock_rm_alloc_root_assert_not_quiesced_gpu != 0U) {
+        assert(mock_quiesced_gpu != mock_rm_alloc_root_assert_not_quiesced_gpu);
+        mock_rm_alloc_root_saw_unquiesced = true;
+    }
     if (mock_rm_alloc_root_rc != 0U) {
         *out = 0U;
         return mock_rm_alloc_root_rc;
     }
     *out = mock_rm_alloc_root_zero_handle ? 0U : next_temp_client++;
+    mock_rm_alloc_root_last_client = *out;
     return 0U;
 }
 static u32 kms_rm_alloc(u32 r, u32 p, u32 n, u32 c, void *par) {
@@ -8117,16 +8340,21 @@ int main(void) {
     free(reloaded.vrr_pending_cleanups[0].park);
     reloaded.vrr_pending_cleanups[0].park = NULL;
 
-    /* Arch #2 sink-only retirement: a parked VRR entry with ONLY sink-side work (KMS_VRR_STEP_AUX
-     * and/or power_off_pending, no KMS_VRR_STEP_RM and no dsc_fec_mask) MUST be retired cleanly
-     * across unload/reload without adopting any device or retention slot! */
+    /* Arch #2 sink-only retirement (PRRT_kwDOV-kH5s7FS09k): a parked VRR entry with ONLY
+     * sink-side work (KMS_VRR_STEP_AUX and/or power_off_pending, no KMS_VRR_STEP_RM and no
+     * dsc_fec_mask) MUST be retired cleanly across unload/reload AND freed via kfree() exactly
+     * once without adopting any device or retention slot! */
     {
         struct nv_rs_modeset_parked_vrr *sink_only = make_parked_vrr_rec(0x20U, 0U, 0x2faU, 1U, 1U);
         sink_only->vrr_steps = KMS_VRR_STEP_AUX;
         nv_rs_modeset_vrr_park_rec(sink_only);
         memset(&reloaded, 0, sizeof(reloaded));
         reloaded.gpu_id = 0x20U; reloaded.num_heads = 4U;
+        mock_tracked_kfree_ptr = sink_only;
+        mock_tracked_kfree_hits = 0U;
         kms_vrr_reclaim_parked_locked(&reloaded, 0x20U);
+        mock_tracked_kfree_ptr = NULL;
+        assert(mock_tracked_kfree_hits == 1U);
         assert(count_core_parked(0x20U) == 0U);
         assert(reloaded.vrr_pending_cleanups[0].dpy_id == 0U);
         assert(!nv_rs_modeset_vrr_has_parked_dpy(0x20U, 0x2faU));
@@ -8281,31 +8509,167 @@ int main(void) {
     assert(count_parked_roots(0x50U) == 0U);
     mock_rm_free_status_val = 0U;
 
-    /* 5b. Arch #1 regression: kms_vrr_exit_drain_gpu() MUST consume any stale GPU stop verdict
-     *     via nv_rs_modeset_dma_reclaim(gpu_id) BEFORE allocating its temporary RM root so a
-     *     pending stop verdict from a prior GPU stop/rebind cannot later discard the newly
-     *     allocated temporary root without an RM FREE! */
+    /* 5b. Arch #1 + PRRT_kwDOV-kH5s7FS09o regression: kms_vrr_exit_drain_gpu() MUST consume any
+     *     stale GPU stop verdict via nv_rs_modeset_dma_reclaim(gpu_id) BEFORE kms_rm_alloc_root()
+     *     allocates its temporary RM root (verified inside kms_rm_alloc_root()), and subsequent
+     *     reclaim attempts MUST target the newly allocated client with (h_root, 0, h_old). */
     {
-        u32 free_ops_before;
+        u32 free_ops_before, temp_client;
         nv_rs_retained_vrr_cleanups[0].active = true;
         nv_rs_retained_vrr_cleanups[0].gpu_id = 0x51U;
         nv_rs_retained_vrr_cleanups[0].entry.vrr_pending = true;
         nv_rs_retained_vrr_cleanups[0].entry.dpy_id = 0x510U;
         nv_rs_retained_vrr_cleanups[0].entry.park = make_mock_vrr_park();
         mock_quiesced_gpu = 0x51U;
+        mock_rm_alloc_root_assert_not_quiesced_gpu = 0x51U;
+        mock_rm_alloc_root_saw_unquiesced = false;
+        mock_rm_alloc_root_last_client = 0U;
         mock_rm_free_status_val = 0x65U;
         mock_rm_free_op_status = 0x65U;
         kms_vrr_exit_drain_gpu(0x51U, NULL, NULL);
-        assert(mock_quiesced_gpu == 0U); /* Stale stop verdict consumed BEFORE temp root alloc! */
+        mock_rm_alloc_root_assert_not_quiesced_gpu = 0U;
+        assert(mock_rm_alloc_root_saw_unquiesced && mock_rm_alloc_root_last_client != 0U);
+        assert(mock_quiesced_gpu == 0U);
         assert(count_parked_roots(0x51U) == 1U);
+        temp_client = mock_rm_alloc_root_last_client;
+        mock_rm_free_op_expect_client = temp_client;
         free_ops_before = mock_rm_free_op_calls;
         nv_rs_modeset_dma_reclaim(0x51U);
-        assert(mock_rm_free_op_calls == free_ops_before + 1U); /* Must issue real RM FREE, not discard! */
+        assert(mock_rm_free_op_calls == free_ops_before + 1U);
         assert(count_parked_roots(0x51U) == 1U);
         mock_rm_free_op_status = 0U;
         nv_rs_modeset_dma_reclaim(0x51U);
+        assert(mock_rm_free_op_calls == free_ops_before + 2U);
         assert(count_parked_roots(0x51U) == 0U);
+        mock_rm_free_op_expect_client = 0U;
         mock_rm_free_status_val = 0U;
+    }
+
+    /* 5c. PRRT_kwDOV-kH5s7FS09Q (Major) regression: kms_vrr_drain_and_park_at_exit() MUST
+     *     transfer modeset-local unquiesced sessions and LUT records into core BEFORE
+     *     kms_vrr_exit_drain_gpu() runs nv_rs_modeset_dma_reclaim(gpu_id), so a GPU stop verdict
+     *     or confirmed root FREE settles matching local sessions and LUTs together with
+     *     core-owned records instead of stranding stale handles; when neither confirmation
+     *     exists, all records stay gated in core. */
+    {
+        /* 5c-1: GPU stop verdict settles local unquiesced session + LUT records atomically! */
+        struct nv_rs_kms_retained_session *ls1 = calloc(1, sizeof(*ls1));
+        struct nv_rs_kms_retained_luts *ll1 = calloc(1, sizeof(*ll1));
+        INIT_LIST_HEAD(&ls1->link);
+        INIT_LIST_HEAD(&ls1->retained_mem_list);
+        ls1->gpu_id = 0x52U; ls1->h_client = 0xc520U;
+        ls1->core_pb = make_mock_dma_buf(0x52U);
+        ls1->unquiesced_vrr_count = 1U;
+        ls1->unquiesced_vrr[0].vrr_pending = true;
+        ls1->unquiesced_vrr[0].dpy_id = 0x521U;
+        ls1->unquiesced_vrr[0].park = make_mock_vrr_park();
+        list_add_tail(&ls1->link, &nv_rs_retained_session_list);
+
+        INIT_LIST_HEAD(&ll1->link);
+        INIT_LIST_HEAD(&ll1->retained_vram_list);
+        ll1->gpu_id = 0x52U; ll1->h_client = 0xc520U;
+        ll1->vram_tokens[0] = 0x5201ULL;
+        ll1->vram_parks[0] = make_mock_vram_park();
+        list_add_tail(&ll1->link, &nv_rs_retained_lut_list);
+
+        nv_rs_retained_vrr_cleanups[0].active = true;
+        nv_rs_retained_vrr_cleanups[0].gpu_id = 0x52U;
+        nv_rs_retained_vrr_cleanups[0].entry.vrr_pending = true;
+        nv_rs_retained_vrr_cleanups[0].entry.dpy_id = 0x520U;
+        nv_rs_retained_vrr_cleanups[0].entry.park = make_mock_vrr_park();
+
+        mock_quiesced_gpu = 0x52U;
+        mock_rm_free_op_status = 0x65U;
+        kms_vrr_drain_and_park_at_exit();
+        assert(mock_quiesced_gpu == 0U);
+        assert(list_empty(&nv_rs_retained_session_list) && list_empty(&nv_rs_retained_lut_list));
+        assert(count_parked_dma(0x52U) == 0U && count_parked_vram(0x52U) == 0U);
+        assert(!nv_rs_modeset_vrr_has_unquiesced(0x52U));
+        /* Drain the settled ready VRR record left in core for clean state. */
+        tmp_out = NULL;
+        assert(nv_rs_modeset_vrr_take_one_ready(0x52U, &tmp_out) && tmp_out && tmp_out->dpy_id == 0x521U);
+        free(tmp_out);
+
+        /* 5c-2: Root FREE confirmed once (via core notifier + newly transferred session/LUTs)
+         * settles ALL records for 0xc530U in one confirmation (second FREE would return 0x33)! */
+        struct nv_rs_modeset_dma_buf notif53 = make_mock_dma_buf(0x53U);
+        nv_rs_modeset_dma_park(&notif53, 0x53U, 0xc530U);
+        struct nv_rs_kms_retained_session *ls2 = calloc(1, sizeof(*ls2));
+        struct nv_rs_kms_retained_luts *ll2 = calloc(1, sizeof(*ll2));
+        INIT_LIST_HEAD(&ls2->link);
+        INIT_LIST_HEAD(&ls2->retained_mem_list);
+        ls2->gpu_id = 0x53U; ls2->h_client = 0xc530U;
+        ls2->core_pb = make_mock_dma_buf(0x53U);
+        ls2->unquiesced_vrr_count = 1U;
+        ls2->unquiesced_vrr[0].vrr_pending = true;
+        ls2->unquiesced_vrr[0].dpy_id = 0x531U;
+        ls2->unquiesced_vrr[0].park = make_mock_vrr_park();
+        list_add_tail(&ls2->link, &nv_rs_retained_session_list);
+
+        INIT_LIST_HEAD(&ll2->link);
+        INIT_LIST_HEAD(&ll2->retained_vram_list);
+        ll2->gpu_id = 0x53U; ll2->h_client = 0xc530U;
+        ll2->vram_tokens[0] = 0x5301ULL;
+        ll2->vram_parks[0] = make_mock_vram_park();
+        list_add_tail(&ll2->link, &nv_rs_retained_lut_list);
+
+        nv_rs_retained_vrr_cleanups[0].active = true;
+        nv_rs_retained_vrr_cleanups[0].gpu_id = 0x53U;
+        nv_rs_retained_vrr_cleanups[0].entry.vrr_pending = true;
+        nv_rs_retained_vrr_cleanups[0].entry.dpy_id = 0x530U;
+        nv_rs_retained_vrr_cleanups[0].entry.park = make_mock_vrr_park();
+
+        mock_rm_free_op_seq_len = 1U; mock_rm_free_op_seq_idx = 0U;
+        mock_rm_free_op_seq[0] = 0U; /* First FREE succeeds; any repeat FREE fails with 0x33! */
+        mock_rm_free_op_status = 0x33U;
+        kms_vrr_drain_and_park_at_exit();
+        mock_rm_free_op_seq_len = 0U;
+        assert(count_parked_dma(0x53U) == 0U && count_parked_vram(0x53U) == 0U);
+        assert(!nv_rs_modeset_vrr_has_unquiesced(0x53U));
+        tmp_out = NULL;
+        assert(nv_rs_modeset_vrr_take_one_ready(0x53U, &tmp_out) && tmp_out && tmp_out->dpy_id == 0x531U);
+        free(tmp_out);
+
+        /* 5c-3: Without stop verdict or FREE confirmation (0x65), all records stay gated in core! */
+        struct nv_rs_modeset_dma_buf notif54 = make_mock_dma_buf(0x54U);
+        nv_rs_modeset_dma_park(&notif54, 0x54U, 0xc540U);
+        struct nv_rs_kms_retained_session *ls3 = calloc(1, sizeof(*ls3));
+        struct nv_rs_kms_retained_luts *ll3 = calloc(1, sizeof(*ll3));
+        INIT_LIST_HEAD(&ls3->link);
+        INIT_LIST_HEAD(&ls3->retained_mem_list);
+        ls3->gpu_id = 0x54U; ls3->h_client = 0xc540U;
+        ls3->core_pb = make_mock_dma_buf(0x54U);
+        ls3->unquiesced_vrr_count = 1U;
+        ls3->unquiesced_vrr[0].vrr_pending = true;
+        ls3->unquiesced_vrr[0].dpy_id = 0x541U;
+        ls3->unquiesced_vrr[0].park = make_mock_vrr_park();
+        list_add_tail(&ls3->link, &nv_rs_retained_session_list);
+
+        INIT_LIST_HEAD(&ll3->link);
+        INIT_LIST_HEAD(&ll3->retained_vram_list);
+        ll3->gpu_id = 0x54U; ll3->h_client = 0xc540U;
+        ll3->vram_tokens[0] = 0x5401ULL;
+        ll3->vram_parks[0] = make_mock_vram_park();
+        list_add_tail(&ll3->link, &nv_rs_retained_lut_list);
+
+        nv_rs_retained_vrr_cleanups[0].active = true;
+        nv_rs_retained_vrr_cleanups[0].gpu_id = 0x54U;
+        nv_rs_retained_vrr_cleanups[0].entry.vrr_pending = true;
+        nv_rs_retained_vrr_cleanups[0].entry.dpy_id = 0x540U;
+        nv_rs_retained_vrr_cleanups[0].entry.park = make_mock_vrr_park();
+
+        mock_rm_free_op_status = 0x65U;
+        kms_vrr_drain_and_park_at_exit();
+        assert(count_parked_dma(0x54U) == 2U && count_parked_vram(0x54U) == 1U);
+        assert(nv_rs_modeset_vrr_has_unquiesced(0x54U));
+        /* Clean up 0x54U once FREE confirms. */
+        mock_rm_free_op_status = 0U;
+        nv_rs_modeset_dma_reclaim(0x54U);
+        assert(count_parked_dma(0x54U) == 0U && count_parked_vram(0x54U) == 0U);
+        assert(!nv_rs_modeset_vrr_has_unquiesced(0x54U));
+        tmp_out = NULL;
+        assert(nv_rs_modeset_vrr_take_one_ready(0x54U, &tmp_out) && tmp_out && tmp_out->dpy_id == 0x541U);
+        free(tmp_out);
     }
 
     /* 6. Finding 4 regression: retained LUT DMA buffers, head LUT VRAM tokens,
@@ -8676,6 +9040,7 @@ int main(void) {
     s_82->unquiesced_power_off_mask = (1U << 6);
     s_82->dsc_park = make_mock_vrr_park();
     list_add_tail(&s_82->link, &nv_rs_retained_session_list);
+    mock_rm_free_op_status = 0x65U;
     mock_fail_power_off = true;
     kms_vrr_drain_and_park_at_exit();
     mock_fail_power_off = false;
