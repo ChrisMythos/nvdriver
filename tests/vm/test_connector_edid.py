@@ -71,7 +71,15 @@ static u8 edid_serial_marker = 1;
 static u8 last_dp_msa_arg = 0xffU;
 static bool require_dp_msa_arg = false;
 static u32 mock_head_feats = NV_RS_KMS_HEAD_FEAT_VRR;
-static u32 length = 128;
+enum {
+    EDID_BLOCK_BYTES = 128,
+    EDID_EXTENSION_COUNT = 0x7e,
+    CTA_TAG = 0x02,
+    CTA_FLAGS = EDID_BLOCK_BYTES + 3,
+    CTA_BASIC_AUDIO = 1 << 6,
+};
+static bool audio_edid = true;
+static u32 length = 2 * EDID_BLOCK_BYTES;
 #define kzalloc(n, flags) (alloc_fails ? NULL : calloc(1, (n)))
 #define kfree free
 static u8 nv_rs_drm_parse_edid_vrr(u32 conn_type, const u8 *edid, u32 edid_len,
@@ -97,6 +105,9 @@ static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
     buf[0] = marker;
     if (capacity >= 18)
         buf[8] = edid_serial_marker;
+    buf[EDID_EXTENSION_COUNT] = 1;
+    buf[EDID_BLOCK_BYTES] = CTA_TAG;
+    buf[CTA_FLAGS] = audio_edid ? CTA_BASIC_AUDIO : 0;
     return read_error;
 }
 static u32 get_head_features(void *dev, u32 head)
@@ -110,9 +121,16 @@ static struct {
     u32 (*get_head_features)(void *, u32);
 } nv_kms = { get_edid, get_head_features };
 
+struct edid { u8 bytes[EDID_BLOCK_BYTES]; };
+static bool drm_detect_monitor_audio(const struct edid *edid)
+{
+    const u8 *bytes = (const u8 *)edid;
+    return bytes[EDID_EXTENSION_COUNT] > 0 && bytes[EDID_BLOCK_BYTES] == CTA_TAG &&
+           (bytes[CTA_FLAGS] & CTA_BASIC_AUDIO) != 0;
+}
+
 #ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
-struct edid;
-struct drm_edid { u8 bytes[128]; };
+struct drm_edid { u8 bytes[EDID_BLOCK_BYTES]; };
 static const struct drm_edid *drm_edid_read_custom(struct drm_connector *c,
         int (*read_block)(void *, u8 *, unsigned int, size_t), void *ctx)
 {
@@ -123,23 +141,22 @@ static const struct drm_edid *drm_edid_read_custom(struct drm_connector *c,
 #define drm_edid_connector_add_modes(c) mode_count
 #define drm_edid_free(e) ((void)(e))
 #else
-struct edid { u8 bytes[128]; };
 #define drm_connector_update_edid_property(c, e) ((c)->blob = (e) ? ((const struct edid *)(e))->bytes[0] : 0)
 #define drm_add_edid_modes(c, e) mode_count
 #endif
-static bool drm_detect_monitor_audio(const struct edid *e) { (void)e; return false; }
 #define drm_add_modes_noedid(c, w, h) ((w) == 1920 && (h) == 1080 ? 2 : 0)
 #define drm_set_preferred_mode(c, w, h) (preferred_fallback = (w) == 1920 && (h) == 1080)
 """
 
 CASES = r"""
-static void check(struct drm_connector *c, int modes, int blob, int fallback, int vrr)
+static void check(struct drm_connector *c, int modes, int blob, int fallback, int vrr, bool has_audio)
 {
     preferred_fallback = 0;
     assert(nv_rs_conn_get_modes(c) == modes);
     assert(c->blob == blob);
     assert(preferred_fallback == fallback);
     assert(c->vrr_prop == vrr);
+    assert(to_nv_conn(c)->edid_has_audio == has_audio);
 }
 
 int main(void)
@@ -152,30 +169,35 @@ int main(void)
     };
     struct drm_connector *c = &out.base;
 
-    check(c, 3, 42, 0, 1);
+    check(c, 3, 42, 0, 1, true);
     assert(vrr_reconcile_scheduled == 0);
+    audio_edid = false;
+    marker = 43;
+    check(c, 3, 43, 0, 1, false);
+    audio_edid = true;
+    check(c, 3, 43, 0, 1, true);
     read_error = -EIO;
-    check(c, 2, 0, 1, 0);
+    check(c, 2, 0, 1, 0, false);
     assert(vrr_reconcile_scheduled == 1);
     read_error = 0;
-    marker = 43;
-    check(c, 3, 43, 0, 1);
+    length = EDID_BLOCK_BYTES; /* The advertised CTA extension is outside the reported length. */
+    check(c, 3, 43, 0, 1, false);
     length = 64;
-    check(c, 2, 0, 1, 0);
-    length = 128;
+    check(c, 2, 0, 1, 0, false);
+    length = 2 * EDID_BLOCK_BYTES;
     mode_count = 0; /* A real EDID may have no usable modes. */
-    check(c, 2, 43, 1, 1);
+    check(c, 2, 43, 1, 1, true);
     alloc_fails = 1;
-    check(c, 2, 0, 1, 0);
+    check(c, 2, 0, 1, 0, false);
     alloc_fails = 0;
     mode_count = 3;
     mock_vrr = 0;
-    check(c, 3, 43, 0, 0);
+    check(c, 3, 43, 0, 0, true);
     mock_vrr = 1;
     mock_head_feats = 0; /* Backend without HW VRR never advertises vrr_capable=1. */
-    check(c, 3, 43, 0, 0);
+    check(c, 3, 43, 0, 0, true);
     mock_head_feats = NV_RS_KMS_HEAD_FEAT_VRR;
-    check(c, 3, 43, 0, 1);
+    check(c, 3, 43, 0, 1, true);
 
     /* DP VRR capability gating with tri-state DPCD MSA_TIMING_PAR_IGNORED:
      * 1) UNKNOWN (2) with no prior confirmed value leaves VRR unadvertised (passes 0).
@@ -185,23 +207,23 @@ int main(void)
     require_dp_msa_arg = true;
     out.info.dp_msa_timing_par_ignored = NV_RS_KMS_DP_MSA_UNKNOWN;
     out.dp_msa_last_read_unknown = true;
-    check(c, 3, 43, 0, 0);
+    check(c, 3, 43, 0, 0, true);
     assert(last_dp_msa_arg == 0U);
 
     out.info.dp_msa_timing_par_ignored = NV_RS_KMS_DP_MSA_TRUE;
     out.dp_msa_last_read_unknown = false;
     edid_serial_marker = 10;
-    check(c, 3, 43, 0, 1);
+    check(c, 3, 43, 0, 1, true);
     assert(last_dp_msa_arg == 1U);
 
     /* Transient read failure on same sink (same EDID identity) keeps VRR advertised. */
     out.dp_msa_last_read_unknown = true;
-    check(c, 3, 43, 0, 1);
+    check(c, 3, 43, 0, 1, true);
     assert(last_dp_msa_arg == 1U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_TRUE);
 
     /* Silent sink swap (EDID identity bytes 8..17 changed) while DPCD read is unknown clears VRR. */
     edid_serial_marker = 20;
-    check(c, 3, 43, 0, 0);
+    check(c, 3, 43, 0, 0, true);
     assert(last_dp_msa_arg == 0U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_UNKNOWN);
 
     /* PRRT_kwDOV-kH5s7E8oEz: Sink A (confirmed MSA=1) -> transient missing EDID -> Sink B with
@@ -210,31 +232,31 @@ int main(void)
     out.info.dp_msa_timing_par_ignored = NV_RS_KMS_DP_MSA_TRUE;
     out.dp_msa_last_read_unknown = false;
     edid_serial_marker = 30;
-    check(c, 3, 43, 0, 1);
+    check(c, 3, 43, 0, 1, true);
     assert(last_dp_msa_arg == 1U && out.edid_identity_valid);
 
     read_error = -EIO;
-    check(c, 2, 0, 1, 0);
+    check(c, 2, 0, 1, 0, false);
     assert(out.edid_identity_valid);
     read_error = 0;
 
     /* Same Sink A recovers with UNKNOWN AUX -> still keeps confirmed MSA=1. */
     out.dp_msa_last_read_unknown = true;
-    check(c, 3, 43, 0, 1);
+    check(c, 3, 43, 0, 1, true);
     assert(last_dp_msa_arg == 1U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_TRUE);
 
     /* Another transient EDID miss followed by Sink B (new EDID serial) + UNKNOWN AUX -> drops VRR! */
     read_error = -EIO;
-    check(c, 2, 0, 1, 0);
+    check(c, 2, 0, 1, 0, false);
     read_error = 0;
     out.dp_msa_last_read_unknown = true;
     edid_serial_marker = 40;
-    check(c, 3, 43, 0, 0);
+    check(c, 3, 43, 0, 0, true);
     assert(last_dp_msa_arg == 0U && out.info.dp_msa_timing_par_ignored == NV_RS_KMS_DP_MSA_UNKNOWN);
     require_dp_msa_arg = false;
 
     dev.kms_dev = NULL;
-    check(c, 2, 0, 1, 0);
+    check(c, 2, 0, 1, 0, false);
     return 0;
 }
 """

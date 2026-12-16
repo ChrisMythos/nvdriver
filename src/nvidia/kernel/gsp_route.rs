@@ -11171,6 +11171,11 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
         },
         out_slice,
     ) as u32;
+    if !node.is_null() {
+        // Xids an RPC wait read from MSGQ (`Ga10xGsp::xids_later`): `retry` posts only GPUs whose events are on and
+        // pending, so print them here whatever the GPU's event state.
+        ga10x::each_active(|g| g.log_gsp_xids(g.gpu_id));
+    }
     if still_waiting {
         unsafe extern "C" {
             fn nv_rs_rmapi_engine_events_later();
@@ -11313,6 +11318,7 @@ unsafe fn gpu_events(
                     }
                 }
             }
+            g.log_gsp_xids(gpu);
             if mask & (1 << crate::ga10x_events::SLOT_DISP) != 0 {
                 let awaken_win = g.ev.take_awaken_win();
                 let awaken_core = g.ev.take_awaken_core();
