@@ -1331,14 +1331,18 @@ pub(crate) fn retry(
                 post_now(e.gpu.load(Ordering::Relaxed), p);
                 e.posts.fetch_add(1, Ordering::Relaxed);
             }
-        } else if g.has_pending_gsp_msgq()
-            || g.has_posted_events()
-            || crate::gsp_route::has_deferred_kcbs(g.gpu_id)
-        {
-            // Even when event IRQs are not armed (no event registrations or IRQ arming failed),
-            // service unread GSP status records (e.g. deferred GMCAPI `EXEC_HS_BINARY`), drain
-            // software-posted events, and deliver deferred kernel callbacks.
-            post_now(g.gpu_id, 1 << SLOT_GSP);
+        } else {
+            if g.has_pending_gsp_msgq() || g.has_posted_events() {
+                // Even when event IRQs are not armed (no event registrations or IRQ arming failed),
+                // service unread GSP status records (e.g. deferred GMCAPI `EXEC_HS_BINARY`) and
+                // drain software-posted events.
+                post_now(g.gpu_id, 1 << SLOT_GSP);
+            }
+            if crate::gsp_route::has_deferred_kcbs(g.gpu_id)
+                && !crate::gsp_route::flush_deferred_kcbs(g, g.gpu_id)
+            {
+                unsafe { nv_rs_rmapi_engine_events_later() };
+            }
         }
         let mut pm = e.take_pending_modeset();
         if pm.gpu_id == 0 {
