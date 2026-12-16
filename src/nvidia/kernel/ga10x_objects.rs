@@ -455,6 +455,15 @@ impl Objects {
             .map(|c| c.tsg)
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn channel_alive_620(&self, client: u32, handle: u32, inst: u64, chid: u32) -> bool {
+        handle != 0
+            && self
+                .active_channels()
+                .iter()
+                .any(|c| c.handle == handle && c.client == client && c.inst == inst && c.chid == chid)
+    }
+
     /// The process of the channel with `chid` (`kfifoChidMgrGetKernelChannel` -> `KernelChannel::ProcessID` and the
     /// name `RmClient::name` holds).
     pub(crate) fn chid_process(&self, chid: u32) -> Option<ChannelProcess> {
@@ -4421,6 +4430,18 @@ pub(crate) fn time_correlation(g: &mut Ga10xGpu, p: &mut [u8]) -> Option<u32> {
 
 // ---- object lifetime ----
 
+/// True when GSP-RM still has channel `(client, handle)` bound to `(inst, chid)`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn channel_alive_620(
+    g: &Ga10xGpu,
+    client: u32,
+    handle: u32,
+    inst: u64,
+    chid: u32,
+) -> bool {
+    g.objs.channel_alive_620(client, handle, inst, chid)
+}
+
 /// An object of the GPU went away in GSP-RM: its kernel-side state and memory go.
 #[inline(never)]
 pub(crate) fn obj_free(
@@ -4432,6 +4453,10 @@ pub(crate) fn obj_free(
     if let Some(c) = g.objs.chan(client, object) {
         let internal_tsg_slot = g.objs.chan[c].internal_tsg_slot;
         chan_release(g, mem.as_deref_mut(), c);
+        #[cfg(not(nv_rs_edu_guest))]
+        if g.gmc() {
+            crate::uvm_r620::rm_freed(g.gpu_id, client, Some(object));
+        }
         if internal_tsg_slot != 0 {
             let t = (internal_tsg_slot - 1) as usize;
             if t < MAX_TSG && g.objs.tsg[t].handle != 0 && g.objs.tsg[t].client == client {
@@ -4471,16 +4496,28 @@ where
         .walk_nodes_left
         .map(|q| WalkBudget::new(call_deadline, q));
     let done = 'retire: {
+        let mut freed_channels = false;
+        let mut chans_ok = true;
         for i in 0..g.objs.chan_end {
             if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
                 if !budget.can_start_work(walk_budget.as_ref(), call_deadline, &mut now_fn) {
-                    break 'retire false;
+                    chans_ok = false;
+                    break;
                 }
                 budget.started_any = true;
+                freed_channels = true;
                 if !chan_release_until(g, mem.as_deref_mut(), i, op_deadline) {
-                    break 'retire false;
+                    chans_ok = false;
+                    break;
                 }
             }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if freed_channels && g.gmc() {
+            crate::uvm_r620::rm_freed(g.gpu_id, client, None);
+        }
+        if !chans_ok {
+            break 'retire false;
         }
         for i in 0..g.objs.share_end {
             if g.objs.share[i].handle != 0 && g.objs.share[i].client == client {

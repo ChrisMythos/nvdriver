@@ -292,7 +292,14 @@ pub(crate) struct Ga10xGpu {
     pub sys: SysPool,
     pub objs: Objects,
     pub scrub: crate::ga10x_scrub::CeScrubber,
+    #[cfg(not(nv_rs_edu_guest))]
+    pub uvmch: crate::ga10x_uvmch::UvmCh,
+    #[cfg(not(nv_rs_edu_guest))]
+    pub faults: crate::uvm_r620::R620Faults,
     pub ev: Events,
+    pub r620_devinfo_done: bool,
+    pub gr_litter_gpcs: u32,
+    pub gr_litter_tpc_per_gpc: u32,
     pub mem_mapper_next_slot: usize,
     /// One RPC's parameters and reply (`fw::MAX_RPC_PAYLOAD` + header room).
     scratch: *mut u8,
@@ -584,7 +591,19 @@ impl Ga10xGpu {
         if self.gsp.is_null() {
             0
         } else {
-            unsafe { (&mut *self.gsp).drain_events() }
+            let n = unsafe { (&mut *self.gsp).drain_events() };
+            #[cfg(not(nv_rs_edu_guest))]
+            self.dispatch_uvmch_rc();
+            n
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn dispatch_uvmch_rc(&mut self) {
+        if !self.gsp.is_null() {
+            if let Some(rc) = unsafe { (*self.gsp).uvmch_rc_pending.take() } {
+                let _ = crate::ga10x_uvmch::rc_triggered(self, &rc);
+            }
         }
     }
 
@@ -727,6 +746,18 @@ impl Ga10xGpu {
         Ok(())
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub(crate) fn r620_devinfo(&mut self) -> Result<(), i32> {
+        if !self.gmc() {
+            return Err(EINVAL);
+        }
+        if !self.r620_devinfo_done {
+            self.device_info()?;
+        }
+        Ok(())
+    }
+
     /// GSP-RM 615.71.09 (`ga10x_gsp_rm=615`).
     pub(crate) fn gmc(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).gmc }
@@ -794,7 +825,10 @@ impl Ga10xGpu {
     ) -> Result<(u32, usize), (i32, bool)> {
         let s = unsafe { core::slice::from_raw_parts_mut(self.scratch, SCRATCH_BYTES) };
         let gsp = unsafe { &mut *self.gsp };
-        gsp.rpc_inplace_staged_until(function, s, tx_len, deadline_ns)
+        let res = gsp.rpc_inplace_staged_until(function, s, tx_len, deadline_ns);
+        #[cfg(not(nv_rs_edu_guest))]
+        self.dispatch_uvmch_rc();
+        res
     }
 
     /// `GSP_RM_ALLOC` (`rpc_gsp_rm_alloc_v03_00`): the RM status, with the parameters GSP-RM wrote back.
@@ -1833,6 +1867,8 @@ impl Ga10xGpu {
         // (`(0, true)`); on non-zero status or header-only `(0, false)`, keep the safe
         // defaults (`gr_max_subctx = 0`, `gr_per_subctx_header = false`).
         self.gr_max_subctx = 0;
+        self.gr_litter_gpcs = 0;
+        self.gr_litter_tpc_per_gpc = 0;
         {
             let b = &mut p.get()[..info_len];
             fw::zero(b);
@@ -1841,6 +1877,16 @@ impl Ga10xGpu {
                 (0, true)
             ) {
                 self.gr_max_subctx = fw::rd32(b, 0x164).unwrap_or(0);
+                self.gr_litter_gpcs = nv_rs_core::gpu::gsp_objects::gr_info_value(
+                    b,
+                    nv_rs_core::gpu::gsp_objects::GR_INFO_INDEX_LITTER_NUM_GPCS,
+                )
+                .unwrap_or(0);
+                self.gr_litter_tpc_per_gpc = nv_rs_core::gpu::gsp_objects::gr_info_value(
+                    b,
+                    nv_rs_core::gpu::gsp_objects::GR_INFO_INDEX_LITTER_NUM_TPC_PER_GPC,
+                )
+                .unwrap_or(0);
             }
         }
         self.gr_per_subctx_header = false;
@@ -2023,6 +2069,7 @@ impl Ga10xGpu {
             base += page.consumed;
         }
         self.num_engines = count;
+        self.r620_devinfo_done = true;
         ga10x_gsp::note(
             self.pci,
             b"runlists: GR0, CE2, NVDEC0, NVENC0\0",
@@ -2041,6 +2088,7 @@ impl Ga10xGpu {
         );
         Ok(())
     }
+
     /// Turing, GA100, Ada and GB20x: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's
     /// internal subdevice, as NVIDIA's kernel side does when it loads its copy engines (`kceStateLoad_GP100` ->
     /// `kceTopLevelPceLceMappingsUpdate_IMPL` -> `kceUpdateClassDB_KERNEL`, `kernel_ce.c:618`): the copy engines
@@ -2577,8 +2625,24 @@ impl Ga10xGpu {
             self.rusd_linked = false;
         }
         crate::ga10x_events::stop(self, true);
-        let down = crate::ga10x_scrub::teardown(self);
-        self.apply_scrub_release(down);
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.gmc() {
+            crate::uvm_r620::session_end(self);
+            let uvmch_drained_clean = crate::ga10x_uvmch::session_end(self);
+            crate::uvm_node::r620_s5_session_stop(self.gpu_id, uvmch_drained_clean);
+            let down = crate::ga10x_scrub::teardown(self);
+            self.apply_scrub_release(down);
+            crate::ga10x_uvmch::teardown(self);
+            crate::uvm_r620::teardown(self);
+        } else {
+            let down = crate::ga10x_scrub::teardown(self);
+            self.apply_scrub_release(down);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let down = crate::ga10x_scrub::teardown(self);
+            self.apply_scrub_release(down);
+        }
         crate::ga10x_objects::release_all(self);
         for i in [3usize, 4, 5, 6, 10, 11] {
             let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
@@ -2596,11 +2660,15 @@ impl Ga10xGpu {
             let fini = unsafe { &mut *gsp_ptr }.fini();
             if fini.dma_closed {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::ga10x_uvmch::end(self, true);
                 self.scrub.free_ring_after_gsp_stop(&mut self.sys);
                 dma_leaked = !self.sys.close();
                 self.gsp = ptr::null_mut();
                 drop(unsafe { Heap::from_raw(gsp_ptr) });
             } else {
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::ga10x_uvmch::end(self, false);
                 dma_leaked = true;
                 ga10x_gsp::error(
                     self.pci,
@@ -2648,6 +2716,13 @@ impl Ga10xGpu {
     #[inline(never)]
     fn quarantine_skipped_teardown(&mut self) {
         crate::ga10x_events::stop(self, false);
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.gmc() {
+            crate::uvm_r620::session_end(self);
+            let uvmch_drained_clean = crate::ga10x_uvmch::session_end(self);
+            crate::uvm_node::r620_s5_session_stop(self.gpu_id, uvmch_drained_clean);
+            crate::ga10x_uvmch::end(self, false);
+        }
         let gpu_id = self.gpu_id;
         unsafe {
             let _ = crate::rmapi_node::ga10x_hold_video(gpu_id);
@@ -2685,6 +2760,20 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
         }
     }
     None
+}
+
+/// Whether `gpu_id` is actively running a GSP-RM 620 (`g.gmc()`) session.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn r620_gpu(gpu_id: u32) -> bool {
+    get(gpu_id).is_some_and(|g| g.gmc())
+}
+
+/// BAR1 1:1 identity window in bytes for an R620 GPU, or `None` if not R620.
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+pub(crate) fn r620_bar1_window(gpu_id: u32) -> Option<u64> {
+    let g = get(gpu_id)?;
+    g.gmc().then_some(g.mem.bar1_mapped)
 }
 
 /// `f` on every published GA10x GPU. The caller holds the RM API node's lock (a GPU is freed only under it).

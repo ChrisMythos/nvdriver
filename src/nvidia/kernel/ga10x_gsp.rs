@@ -38,6 +38,7 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_sleep_us(microseconds: u32);
     fn nv_rs_clock_monotonic_ns() -> u64;
+    fn nv_rs_os_cpu_clock(which: u32) -> u64;
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
     fn nv_rs_firmware_release(handle: *mut c_void);
@@ -282,6 +283,13 @@ pub(crate) fn xid_line(line: &[u8]) {
 
 pub(crate) fn now_ns() -> u64 {
     unsafe { nv_rs_clock_monotonic_ns() }
+}
+
+/// A precise monotonic clock in ns (`nv_rs_os_cpu_clock(3)`: `ktime_get_raw_ns`), for sub-millisecond measurements
+/// only (the UVM channel's submit latency and round trips).
+#[allow(dead_code)]
+pub(crate) fn precise_ns() -> u64 {
+    unsafe { nv_rs_os_cpu_clock(3) }
 }
 
 pub(crate) fn sleep_us(us: u32) {
@@ -988,6 +996,9 @@ pub(crate) struct Ga10xGsp {
     /// for this id sets `scrub_rc`. The scrubber consumes the flag; this struct only records it.
     pub scrub_watch_chid: u32,
     pub scrub_rc: bool,
+    /// Pending `EVENT_RC_TRIGGERED` for the UVM kernel channel (`gfid == 0`).
+    #[cfg(not(nv_rs_edu_guest))]
+    pub uvmch_rc_pending: Option<nv_rs_core::gpu::gsp_objects::RcTriggered>,
 }
 
 impl Ga10xGsp {
@@ -2730,6 +2741,12 @@ impl Ga10xGsp {
                 }
             }
             function::EVENT_RC_TRIGGERED => {
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(rc) = nv_rs_core::gpu::gsp_objects::decode_rc_triggered(p) {
+                    if rc.gfid == 0 {
+                        self.uvmch_rc_pending = Some(rc);
+                    }
+                }
                 // rpc_rc_triggered_v17_02: engine, chid, gfid, exceptLevel, exceptType, scope, ..., mmuFaultAddrLo / Hi
                 if let Some(rc) = gsp_xid::RcTriggered::parse(p).filter(|_| n >= 0x2c) {
                     self.error(
@@ -2748,6 +2765,8 @@ impl Ga10xGsp {
                 }
             }
             function::EVENT_MMU_FAULT_QUEUED => {
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::uvm_r620::kick_non_replayable();
                 self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0)
             }
             function::EVENT_POST_EVENT => {
@@ -5815,13 +5834,20 @@ impl Ga10xGsp {
                     }
                 }
             }
-            Ok(gsp_gmc::GmcEvent::Kernel(e)) => self.note(
-                b"gmc: GMCAPI event not handled in boot-only mode (command, size)\0",
-                u64::from(e.id),
-                u64::from(size),
-                0,
-                0,
-            ),
+            Ok(gsp_gmc::GmcEvent::Kernel(e)) => {
+                if e.id == nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::MMU_FAULT_QUEUED {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    crate::uvm_r620::kick_non_replayable();
+                } else {
+                    self.note(
+                        b"gmc: GMCAPI event not handled in boot-only mode (command, size)\0",
+                        u64::from(e.id),
+                        u64::from(size),
+                        0,
+                        0,
+                    );
+                }
+            }
             Ok(gsp_gmc::GmcEvent::Physical(e)) => self.error(
                 b"gmc: GMCAPI event with a GSP-side command ID (command, size)\0",
                 u64::from(e.id),

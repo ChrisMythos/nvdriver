@@ -48,6 +48,8 @@ unsafe extern "C" {
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
     fn nv_rs_irq_mode(irq: *const c_void) -> u32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -242,6 +244,12 @@ pub(crate) struct Events {
     /// Consecutive level-triggered stall fires without hardware source ack; masks slot at 8 to prevent IRQ storms.
     unhandled_gsp: AtomicU32,
     unhandled_disp: AtomicU32,
+    /// Shared R620 UVM replayable fault source attached to this GPU's IRQ handler.
+    r620_fault_attached: AtomicBool,
+    /// `CPU_INTR_TOP(0)` bitmask (`1 << subtree`) for the attached R620 fault leaf.
+    r620_fault_top_bit: AtomicU32,
+    /// Set by `ga10x_top` when `uvm_r620::irq_top` asked for `WAKE_THREAD`.
+    r620_fault_wake: AtomicBool,
 }
 
 const INTR: u32 = 0xb8_0000;
@@ -957,6 +965,7 @@ pub(crate) fn dispatch_one_modeset(pm: PendingModeset) {
 
 struct EventsTopBus<'a> {
     e: &'a Events,
+    vector: u32,
 }
 
 impl Ga10xTopBus for EventsTopBus<'_> {
@@ -991,7 +1000,19 @@ impl Ga10xTopBus for EventsTopBus<'_> {
 
     #[inline(always)]
     fn service_fault(&mut self) -> u32 {
-        NONE
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            let rc = crate::uvm_r620::irq_top(self.vector);
+            if rc == WAKE_THREAD {
+                self.e.r620_fault_wake.store(true, Ordering::Release);
+            }
+            return rc;
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let _ = self.vector;
+            NONE
+        }
     }
 
     #[inline(always)]
@@ -1104,7 +1125,7 @@ impl Ga10xTopBus for EventsTopBus<'_> {
     }
 }
 
-unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
+unsafe extern "C" fn ga10x_top(ctx: *mut c_void, vector: u32) -> u32 {
     let e = unsafe { &*ctx.cast::<Events>() };
     e.irqs.fetch_add(1, Ordering::Relaxed);
     // First few interrupts only: how many deliveries the single MSI really carried. A session that
@@ -1120,24 +1141,35 @@ unsafe extern "C" fn ga10x_top(ctx: *mut c_void, _vector: u32) -> u32 {
             0,
         );
     }
+    let fault_attached = e.r620_fault_attached.load(Ordering::Acquire);
     let cfg = Ga10xTopConfig {
         vecs: &e.vec,
         leaves: &e.leaf[..e.nleaf],
         top_mask: e.top,
         leaf0: e.leaf0,
         msi_policy: e.msi_policy,
-        fault_attached: false,
-        fault_top_bit: 0,
+        fault_attached,
+        fault_top_bit: if fault_attached {
+            e.r620_fault_top_bit.load(Ordering::Relaxed)
+        } else {
+            0
+        },
         slot_gsp: SLOT_GSP,
         slot_disp: SLOT_DISP,
     };
-    let mut bus = EventsTopBus { e };
+    let mut bus = EventsTopBus { e, vector };
     execute_ga10x_top(&mut bus, &cfg)
 }
 
-unsafe extern "C" fn ga10x_thread(ctx: *mut c_void, _vector: u32) {
+unsafe extern "C" fn ga10x_thread(ctx: *mut c_void, vector: u32) {
     unsafe {
         let e = &*ctx.cast::<Events>();
+        #[cfg(not(nv_rs_edu_guest))]
+        if e.r620_fault_wake.swap(false, Ordering::AcqRel) {
+            crate::uvm_r620::irq_thread(vector);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = vector;
         if e.on.load(Ordering::Acquire) {
             let gpu = e.gpu.load(Ordering::Relaxed);
             run_ga10x_thread_dispatch(
@@ -1151,6 +1183,10 @@ unsafe extern "C" fn ga10x_thread(ctx: *mut c_void, _vector: u32) {
 unsafe extern "C" fn ga10x_mask(ctx: *mut c_void) -> i32 {
     unsafe {
         let e = &*ctx.cast::<Events>();
+        #[cfg(not(nv_rs_edu_guest))]
+        if e.r620_fault_attached.load(Ordering::Acquire) {
+            crate::uvm_r620::irq_mask_hw(true);
+        }
         wr(e.pci, INTR + 0x1610, e.top); // TOP_EN_CLEAR
         for &leaf in e.leaf[..e.nleaf].iter() {
             wr(e.pci, INTR + 0x1400 + 4 * leaf, e.leaf_bits(leaf)); // LEAF_EN_CLEAR
@@ -1162,6 +1198,10 @@ unsafe extern "C" fn ga10x_mask(ctx: *mut c_void) -> i32 {
 unsafe extern "C" fn ga10x_unmask(ctx: *mut c_void) -> i32 {
     unsafe {
         let e = &*ctx.cast::<Events>();
+        #[cfg(not(nv_rs_edu_guest))]
+        if e.r620_fault_attached.load(Ordering::Acquire) {
+            crate::uvm_r620::irq_unmask_hw();
+        }
         for &leaf in e.leaf[..e.nleaf].iter() {
             let en = e.leaf_bits(leaf);
             wr(e.pci, INTR + 0x1000 + 4 * leaf, en); // stale ones cleared
@@ -1347,11 +1387,92 @@ pub(crate) fn is_armed(g: &Ga10xGpu) -> bool {
     g.ev.armed.load(Ordering::Acquire)
 }
 
+/// Attaches the R620 replayable-fault hardware interrupt source to `g.ev`'s shared PCI IRQ handler.
+/// Caller (`uvm_r620::register_if_ready`) MUST publish `{ pci, leaf }` under `FaultIntr` before calling.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn r620_attach_fault_irq(g: &mut Ga10xGpu) -> Result<u32, i32> {
+    let boot_id = g.boot_id();
+    let fault_top_bit = g.faults.leaf.top_bit();
+    let e = &mut g.ev;
+    e.pci = g.pci;
+    if e.irq.load(Ordering::Acquire).is_null() {
+        let mut irq = core::ptr::null_mut();
+        let ctx = (e as *mut Events).cast::<c_void>();
+        let rc =
+            unsafe { nv_rs_irq_prepare(g.pci, MSIX | MSI | INTX, 8, &GA10X_OPS, ctx, &mut irq) };
+        if rc != 0 {
+            return Err(rc);
+        }
+        let irq_mode = unsafe { nv_rs_irq_mode(irq) };
+        let msi_policy = GspSingleMsiPolicy::for_boot_id(&boot_id).with_single_msi(irq_mode == MSI);
+        e.msi_policy = msi_policy;
+        crate::uvm_r620::irq_set_transport_mode(irq_mode);
+        e.irq.store(irq, Ordering::Release);
+        e.r620_fault_top_bit.store(fault_top_bit, Ordering::Release);
+        e.r620_fault_attached.store(true, Ordering::Release);
+        let rc = unsafe { nv_rs_irq_arm(irq) };
+        if rc != 0 {
+            e.r620_fault_attached.store(false, Ordering::Release);
+            let old = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+            if !old.is_null() {
+                unsafe { nv_rs_irq_close(old) };
+            }
+            e.armed.store(false, Ordering::Release);
+            return Err(rc);
+        }
+        e.armed.store(true, Ordering::Release);
+        return Ok(irq_mode);
+    }
+    let irq = e.irq.load(Ordering::Acquire);
+    let irq_mode = unsafe { nv_rs_irq_mode(irq) };
+    crate::uvm_r620::irq_set_transport_mode(irq_mode);
+    e.r620_fault_top_bit.store(fault_top_bit, Ordering::Release);
+    let was_attached = e.r620_fault_attached.swap(true, Ordering::AcqRel);
+    if !e.armed.load(Ordering::Acquire) {
+        arm(g);
+    } else if !was_attached {
+        crate::uvm_r620::irq_unmask_hw();
+    }
+    Ok(irq_mode)
+}
+
+/// Detaches the R620 replayable-fault hardware interrupt source from `g.ev`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn r620_detach_fault_irq(g: &mut Ga10xGpu) {
+    let e = &g.ev;
+    let was_attached = e.r620_fault_attached.swap(false, Ordering::AcqRel);
+    if !was_attached {
+        return;
+    }
+    let irq = e.irq.load(Ordering::Acquire);
+    if irq.is_null() {
+        e.r620_fault_wake.store(false, Ordering::Release);
+        return;
+    }
+    unsafe {
+        let _ = nv_rs_irq_quiesce(irq);
+        e.r620_fault_wake.store(false, Ordering::Release);
+        if e.nleaf == 0 {
+            let old = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+            if !old.is_null() {
+                let _ = nv_rs_irq_close(old);
+            }
+            e.armed.store(false, Ordering::Release);
+        } else if e.armed.load(Ordering::Acquire) {
+            let _ = nv_rs_irq_arm(irq);
+        }
+    }
+}
+
 /// At teardown: the enables off, the handler and the vector freed.
 #[inline(never)]
 pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
     let e = &g.ev;
     e.on.store(false, Ordering::Release);
+    e.r620_fault_attached.store(false, Ordering::Release);
+    e.r620_fault_wake.store(false, Ordering::Release);
     e.kcb.stop_begin();
     e.pending.store(0, Ordering::Release);
     let mut closed = true;
@@ -1593,6 +1714,9 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     busy: AtomicU64::new(0),
     unhandled_gsp: AtomicU32::new(0),
     unhandled_disp: AtomicU32::new(0),
+    r620_fault_attached: AtomicBool::new(false),
+    r620_fault_top_bit: AtomicU32::new(0),
+    r620_fault_wake: AtomicBool::new(false),
 });
 const GSP_SLOT_FREE: u32 = 0;
 const GSP_SLOT_INIT: u32 = 1;

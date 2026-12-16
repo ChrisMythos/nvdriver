@@ -4891,6 +4891,29 @@ fn patch_fb_info_v2_heap(
     Ok(())
 }
 
+/// CPU-side VRAM heap `(total_bytes, free_bytes)` for `parent` on an active R620 GPU.
+#[allow(dead_code)]
+pub(crate) fn r620_video_heap(node: &mut Node, client: u32, parent: u32) -> Option<(u64, u64)> {
+    let m = find(client, parent)?;
+    let gpu_id = m.gpu;
+    let g = ga10x::get(gpu_id)?;
+    let region = nv_rs_core::rmapi::memory::Extent {
+        base: g.mem.client_base,
+        last: g.mem.client_last,
+    };
+    let total = if region.base <= region.last {
+        region.last.saturating_sub(region.base).saturating_add(1)
+    } else {
+        0
+    };
+    let (used, _) = node.classes.memory.video_heap_stats(gpu_id, region).ok()?;
+    let pma_total = match g.mem.vram_limit_bytes {
+        0 => g.mem.pma_total(),
+        limit => g.mem.pma_total().min(limit),
+    };
+    Some((total.max(pma_total), total.saturating_sub(used)))
+}
+
 /// Cleans up display instance-memory bindings and host modeset records when a `0x29`
 /// (`RM_FREE`) escape is forwarded directly to GSP-RM via `gsp_bringup::forward_escape`
 /// (which returns before `gsp_route::post`). Runs only when the forwarded free succeeded.

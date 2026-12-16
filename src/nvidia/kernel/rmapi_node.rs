@@ -302,6 +302,17 @@ pub(crate) unsafe fn ga10x_disarm_scrub(gpu_id: u32) {
     }
 }
 
+/// Runs pending event delivery under the RM API node lock (`gsp_route::nv_rs_gpu_events_retry`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn deliver_events_now() {
+    unsafe {
+        let node = RMAPI_NODE_PTR;
+        if !node.is_null() {
+            crate::gsp_route::nv_rs_gpu_events_retry(node.cast(), ptr::null_mut(), 0);
+        }
+    }
+}
+
 /// The caller holds the RM API node's lock. The next arm queues the heap zero again.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_forget_heap_zeroed(gpu_id: u32) {
@@ -2867,6 +2878,16 @@ unsafe fn apply_live_inforom_retired_pages(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+pub(crate) unsafe fn r620_video_heap(client: u32, parent: u32) -> Option<(u64, u64)> {
+    let ptr = unsafe { RMAPI_NODE_PTR };
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe { crate::gsp_route::r620_video_heap(&mut *ptr, client, parent) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> Result<(), i32> {
     unsafe extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -3886,24 +3907,82 @@ pub(crate) unsafe fn flush_gpu_tlb_completed(gpu_id: u32, pdb_phys: u64) -> bool
     }
 }
 
-/// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
-/// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
-/// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy or the flush
-/// timed out ([`flush_gpu_tlb`]) (caller defers).
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
+unsafe fn flush_gpu_tlb_trylock_opt(gpu_id: u32, pdb_phys: u64) -> Option<bool> {
     unsafe extern "C" {
         fn nv_rs_rmapi_node_trylock() -> i32;
         fn nv_rs_rmapi_node_unlock();
     }
     unsafe {
         if nv_rs_rmapi_node_trylock() == 0 {
-            return false;
+            return None;
         }
         let flushed = flush_gpu_tlb(gpu_id, pdb_phys);
         nv_rs_rmapi_node_unlock();
+        Some(flushed)
+    }
+}
+
+/// Non-blocking variant of [`flush_gpu_tlb`] for `.mmap` / `vm_ops->close` paths that hold
+/// `mmap_lock` and cannot acquire `nv_rs_rmapi_lock` blocking without AB-BA inversion.
+/// Returns `true` if the flush ran, or `false` if `nv_rs_rmapi_lock` was busy or the flush
+/// timed out ([`flush_gpu_tlb`]) (caller defers).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn flush_gpu_tlb_trylock(gpu_id: u32, pdb_phys: u64) -> bool {
+    unsafe {
+        let flushed = flush_gpu_tlb_trylock_opt(gpu_id, pdb_phys).unwrap_or(false);
         flushed
     }
+}
+
+/// TLB invalidate after a PTE upgrade/downgrade on `gpu_id` (caller holds `nv_rs_rmapi_lock`).
+pub(crate) unsafe fn flush_gpu_tlb_sysmem_after(
+    gpu_id: u32,
+    pdb_phys: u64,
+    _update: nv_rs_core::gpu::gsp_client::PteUpdate,
+) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        flush_gpu_tlb(gpu_id, pdb_phys)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, pdb_phys);
+        true
+    }
+}
+
+/// Non-blocking `flush_gpu_tlb_sysmem_after`: `None` if `nv_rs_rmapi_lock` is busy, else `Some(ok)`.
+pub(crate) unsafe fn flush_gpu_tlb_trylock_sysmem_after(
+    gpu_id: u32,
+    pdb_phys: u64,
+    _update: nv_rs_core::gpu::gsp_client::PteUpdate,
+) -> Option<bool> {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        flush_gpu_tlb_trylock_opt(gpu_id, pdb_phys)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, pdb_phys);
+        Some(true)
+    }
+}
+
+pub(crate) unsafe fn flush_gpu_tlb_after(
+    gpu_id: u32,
+    pdb_phys: u64,
+    update: nv_rs_core::gpu::gsp_client::PteUpdate,
+) -> bool {
+    unsafe { flush_gpu_tlb_sysmem_after(gpu_id, pdb_phys, update) }
+}
+
+pub(crate) unsafe fn flush_gpu_tlb_trylock_after(
+    gpu_id: u32,
+    pdb_phys: u64,
+    update: nv_rs_core::gpu::gsp_client::PteUpdate,
+) -> Option<bool> {
+    unsafe { flush_gpu_tlb_trylock_sysmem_after(gpu_id, pdb_phys, update) }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -6522,6 +6601,213 @@ fn static_bar1_mappable(
             0
         },
     )
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const INTERNAL_CLIENT_UVM_VRAM: u32 = nv_rs_core::rmapi::server::INTERNAL_CLIENT_FIRST + 2;
+#[cfg(not(nv_rs_edu_guest))]
+const INTERNAL_CLIENT_UVM_VRAM_QUARANTINED: u32 = nv_rs_core::rmapi::server::INTERNAL_CLIENT_FIRST + 3;
+#[cfg(not(nv_rs_edu_guest))]
+static UVM_VRAM_NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
+
+// Inline copy of `modeset_vram_alloc` grant/insert flow without fallback zeroing: `modeset_vram_alloc`
+// must stay inline for `modeset_fallback_frames_are_zeroed` and `modeset_video_uses_pre_turing_allocation_settings`
+// source checks, and display/modeset RM code stays unmodified.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn alloc_uvm_vram_object(
+    node: &mut Node,
+    gpu_id: u32,
+    region: &nv_rs_core::rmapi::memory::VideoRegion,
+    is_turing_plus: bool,
+    size: u64,
+    align: u64,
+    pte_kind: u8,
+) -> Result<(u32, nv_rs_core::rmapi::memory::Video), i32> {
+    unsafe {
+        let block = &mut *ptr::addr_of_mut!(MODESET_VRAM_BLOCK);
+        let mut i = 0usize;
+        while i < block.len() {
+            ptr::write_volatile(&mut block[i], 0);
+            i += 1;
+        }
+        let eff_align = align.max(nv_rs_core::rmapi::memory::FRAME);
+        // NV_MEMORY_ALLOCATION_PARAMS: owner (+0), flags (+8), attr (+24), size (+64), alignment (+72).
+        nv_rs_core::le::idx::put_u32(block, 0, INTERNAL_CLIENT_UVM_VRAM);
+        nv_rs_core::le::idx::put_u32(block, 8, nv_rs_core::rmapi::memory::FLAG_ALIGNMENT_FORCE);
+        // PHYSICALITY_CONTIGUOUS (2 << 27) | LOCATION_VIDMEM (0 << 25) | PAGE_SIZE_BIG/64K (2 << 23).
+        nv_rs_core::le::idx::put_u32(block, 24, (2u32 << 27) | (2u32 << 23));
+        nv_rs_core::le::idx::put_u64(block, 64, size);
+        nv_rs_core::le::idx::put_u64(block, 72, eff_align);
+
+        let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        let granted = match gpu::grant_client_video(
+            &mut node.classes.memory,
+            engine,
+            gpu_id,
+            block,
+            region,
+            is_turing_plus,
+        ) {
+            Ok(nv_rs_core::rmapi::memory::ScrubGrant::Clean(video))
+            | Ok(nv_rs_core::rmapi::memory::ScrubGrant::Fallback(video)) => video,
+            Err(st) if st == nv_rs_core::rmapi::status::INVALID_ARGUMENT => return Err(EINVAL),
+            Err(_) => return Err(-12), // -ENOMEM
+        };
+
+        let mut handle = 0u32;
+        for _ in 0..64 {
+            let cand = UVM_VRAM_NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+            if cand != 0
+                && node
+                    .classes
+                    .memory
+                    .find(INTERNAL_CLIENT_UVM_VRAM, cand)
+                    .is_none()
+            {
+                handle = cand;
+                break;
+            }
+        }
+        if handle == 0 {
+            node.classes.memory.free_scatter_id(granted.scatter_id);
+            return Err(-12); // -ENOMEM
+        }
+        if node
+            .classes
+            .memory
+            .insert(nv_rs_core::rmapi::memory::Object {
+                client: INTERNAL_CLIENT_UVM_VRAM,
+                handle,
+                gpu: gpu_id,
+                size: granted.size,
+                backing: nv_rs_core::rmapi::memory::Backing::Video {
+                    offset: granted.offset,
+                    bytes: granted.size,
+                    page: granted.page,
+                    pte_kind,
+                    scatter_id: granted.scatter_id,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .is_err()
+        {
+            node.classes.memory.free_scatter_id(granted.scatter_id);
+            return Err(-12); // -ENOMEM
+        }
+        Ok((handle, granted))
+    }
+}
+
+/// Grants one 2 MiB VRAM chunk for UVM managed memory out of `ControlNode.classes.memory`.
+/// Caller holds `nv_rs_rmapi_node_lock()`.
+pub(crate) unsafe fn uvm_vram_grant_2m_locked(gpu_id: u32) -> Result<(u32, u64), i32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let Some(node) = live_rmapi_node_mut() else {
+            return Err(-19);
+        };
+        let (region, is_turing_plus) = match node.gpus.facts_mut(gpu_id) {
+            Some(facts) if facts.boot0 != 0 => (
+                facts.video,
+                !facts.is_gv100() && facts.arch()[0] >= 0x160,
+            ),
+            _ => (None, false),
+        };
+        let Some(region) = region else {
+            return Err(-19);
+        };
+        let pte_kind = if is_turing_plus {
+            nv_rs_core::gpu::gsp_client::PTE_KIND_GENERIC_MEMORY
+        } else {
+            nv_rs_core::gpu::gsp_client::VOLTA_PTE_KIND_GENERIC_16BX2
+        };
+        let (slab_id, granted) = alloc_uvm_vram_object(
+            node,
+            gpu_id,
+            &region,
+            is_turing_plus,
+            nv_rs_core::uvm::mmu_v2::PAGE_2M,
+            nv_rs_core::uvm::mmu_v2::PAGE_2M,
+            pte_kind,
+        )?;
+        Ok((slab_id, granted.offset))
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        Err(-95)
+    }
+}
+
+/// Releases or quarantines a 2 MiB UVM VRAM chunk granted by [`uvm_vram_grant_2m_locked`].
+/// Caller holds `nv_rs_rmapi_node_lock()`.
+pub(crate) unsafe fn uvm_vram_release_2m_locked(
+    gpu_id: u32,
+    slab_id: u32,
+    quarantine: bool,
+) -> Result<(), i32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let Some(node) = live_rmapi_node_mut() else {
+            return Err(-19);
+        };
+        let Some(obj) = node.classes.memory.find(INTERNAL_CLIENT_UVM_VRAM, slab_id) else {
+            return Ok(());
+        };
+        if obj.gpu != gpu_id {
+            return Ok(());
+        }
+        let Some(removed) = node.classes.memory.remove(INTERNAL_CLIENT_UVM_VRAM, slab_id) else {
+            return Ok(());
+        };
+        if quarantine {
+            let _ = node.classes.memory.insert(nv_rs_core::rmapi::memory::Object {
+                client: INTERNAL_CLIENT_UVM_VRAM_QUARANTINED,
+                ..removed
+            });
+            return Ok(());
+        }
+        let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        nv_rs_core::rmapi::channel::release_video_if_unreferenced(
+            &mut node.classes.memory,
+            engine,
+            gpu_id,
+            removed.backing,
+        );
+        Ok(())
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, slab_id, quarantine);
+        Err(-95)
+    }
+}
+
+/// Drops every live and quarantined UVM VRAM chunk owned by `gpu_id` on teardown.
+/// Caller holds `nv_rs_rmapi_node_lock()`.
+pub(crate) unsafe fn uvm_vram_drop_gpu_chunks_locked(gpu_id: u32) -> usize {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let Some(node) = live_rmapi_node_mut() else {
+            return 0;
+        };
+        node.classes
+            .memory
+            .remove_client_gpu(&mut KernelOs, INTERNAL_CLIENT_UVM_VRAM, gpu_id);
+        node.classes.memory.remove_client_gpu(
+            &mut KernelOs,
+            INTERNAL_CLIENT_UVM_VRAM_QUARANTINED,
+            gpu_id,
+        );
+        0
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        0
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
