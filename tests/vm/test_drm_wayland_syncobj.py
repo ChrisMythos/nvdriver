@@ -881,7 +881,7 @@ struct nv_rs_kms_mode_timings {
 };
 struct nv_rs_kms_head_commit {
     u32 head, dpy_id, connector_type, sor_index;
-    u8 enable, tearing, vrr_enabled, out_applied, out_scanout_applied, pad2;
+    u8 enable, tearing, vrr_enabled, out_applied, out_scanout_applied, primary_submitted, cursor_submitted, pad2;
     u16 vrr_min_hz;
     struct nv_rs_kms_mode_timings mode;
     void *primary_mem;
@@ -892,6 +892,7 @@ struct nv_rs_kms_head_commit {
     void *cursor_mem;
     s32 cursor_x, cursor_y;
     u32 cursor_w, cursor_h;
+    u64 hw_vblank_seq;
 };
 struct nv_rs_kms_connector_info { u32 dpy_id, type, sor_index; };
 struct drm_display_mode {
@@ -1036,6 +1037,13 @@ struct nv_rs_drm_crtc {
     struct drm_pending_vblank_event *pending_flip_event;
     struct drm_framebuffer *hw_scanout_fb;
     bool pending_detach_confirmed;
+    bool pending_quiesce_lock_init;
+    int pending_quiesce_lock;
+    struct list_head pending_quiesce_fbs[2];
+    struct list_head vblank_retiring_fbs;
+    struct drm_framebuffer *hw_primary_fb;
+    struct drm_framebuffer *hw_cursor_fb;
+    u64 hw_vblank_seq;
     struct drm_framebuffer *pending_flip_old_fbs[NV_RS_CRTC_MAX_PENDING_FLIP_FBS];
     u32 pending_flip_old_fb_count;
     struct delayed_work flip_latch_work;
@@ -1232,6 +1240,20 @@ static int nv_rs_drm_ctm_to_csc(const u64 *m, s32 *out) {
 }
 static void nv_rs_drm_schedule_retained_retry(struct nv_rs_drm_device *d, bool p) { (void)d; (void)p; }
 static void nv_rs_put_retiring_fbs(struct list_head *h) { (void)h; }
+static inline void nv_rs_crtc_swap_hw_fb(struct drm_framebuffer **slot, struct drm_framebuffer *fb, struct drm_framebuffer **old_out) {
+    (void)slot; (void)fb; if (old_out) *old_out = NULL;
+}
+static inline void nv_rs_crtc_disarm_retiring_vblanks(struct nv_rs_drm_crtc *c) { (void)c; }
+static inline void nv_rs_crtc_retain_quiesce_fbs(struct nv_rs_drm_crtc *c, struct drm_framebuffer *op, struct drm_framebuffer *sp, struct drm_framebuffer *oc, struct drm_framebuffer *sc) {
+    (void)c; (void)op; (void)sp; (void)oc; (void)sc;
+}
+static inline void nv_rs_crtc_release_quiesce_fbs(struct nv_rs_drm_crtc *c) { (void)c; }
+static inline void nv_rs_crtc_schedule_retire_quiesce_fbs(struct nv_rs_drm_crtc *c, bool p, struct drm_framebuffer *op, bool cur, struct drm_framebuffer *oc, u64 s) {
+    (void)c; (void)p; (void)op; (void)cur; (void)oc; (void)s;
+}
+static inline void nv_rs_drm_transfer_fb_backing_to_kms(struct nv_rs_drm_device *d, u32 h, struct drm_framebuffer *fb) {
+    (void)d; (void)h; (void)fb;
+}
 static bool nv_rs_crtc_pending_latched_locked(struct nv_rs_drm_device *d, struct nv_rs_drm_crtc *c) {
     (void)d; (void)c; return false;
 }
@@ -3503,6 +3525,7 @@ int main(void) {
                 extract_function(source, "static noinline int kms_vrr_setup_rm_and_dp("),
                 extract_function(source, "static noinline int kms_hw_apply_vrr_transition("),
                 extract_function(source, "static bool kms_hw_cursor_imm_move("),
+                extract_function(source, "static void kms_hw_push_window_iso0("),
                 extract_function(source, "static int kms_hw_disable_head_commit("),
                 extract_function(source, "static int kms_hw_commit_head("),
                 extract_function(source, "static int kms_commit_head("),
@@ -3718,9 +3741,20 @@ struct nv_rs_kms_mode_timings {
 struct nv_rs_kms_memory {
     u64 handle_id; u8 block_linear, is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle;
 };
+struct nv_rs_kms_mem_entry {
+    struct list_head link;
+    struct nv_rs_kms_memory mem;
+    bool retained_scanout;
+    u32 retained_scanout_head_mask;
+};
+struct nv_rs_kms_prime_pin {
+    struct list_head link;
+    u32 retained_head_mask;
+    bool retained;
+};
 struct nv_rs_kms_head_commit {
     u32 head, dpy_id, connector_type, sor_index;
-    u8 enable, tearing, vrr_enabled, out_applied, out_scanout_applied, pad2;
+    u8 enable, tearing, vrr_enabled, out_applied, out_scanout_applied, primary_submitted, cursor_submitted, pad2;
     u16 vrr_min_hz;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem;
@@ -3733,6 +3767,7 @@ struct nv_rs_kms_head_commit {
     u32 cursor_w, cursor_h;
     u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
     u8 audio_eld_len, audio_max_freq;
+    u64 hw_vblank_seq;
 };
 struct nv_rs_kms_lut_entry { u16 red, green, blue, reserved; };
 struct nv_rs_kms_color_state {
@@ -3755,6 +3790,8 @@ struct nv_rs_kms_head_state {
     u32 dpy_id, flip_seq, lut_seq;
     struct nv_rs_kms_mode_timings mode;
     bool hw_active;
+    bool hw_scanout_armed;
+    bool hw_sor_claimed;
     bool hw_modeset_retry;
     bool hw_win_owned;
     bool hw_win_blanked;
@@ -3772,6 +3809,8 @@ struct nv_rs_kms_head_state {
     u32 hw_pending_cleanup_dpy_mask;
     bool hw_dsc_enabled;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
+    struct { u32 unused; } pending_dp_prep;
+    int vblank_irq_slot;
     u32 hw_dpy_id, hw_sor, hw_sor_proto;
     u64 hw_cursor_handle_id;
     u32 hw_cursor_w, hw_fb_format;
@@ -3833,14 +3872,16 @@ struct nv_rs_kms_retained_session {
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
     struct list_head retained_mem_list;
+    struct list_head retained_prime_pins;
 };
 static struct nv_rs_kms_retained_vrr_cleanup nv_rs_retained_vrr_cleanups[NV_RS_KMS_MAX_RETAINED_VRR];
 static LIST_HEAD(nv_rs_retained_session_list);
 struct nv_rs_kms_device {
     u32 gpu_id;
     u32 h_client;
-    bool rm_disp_ready, hw_channels_ready, has_physical_connectors, connector_probe_ok, is_placeholder;
+    bool rm_open, rm_disp_ready, hw_channels_ready, has_physical_connectors, connector_probe_ok, is_placeholder;
     bool hw_teardown_unconfirmed, hw_quiescing, pci_removed;
+    u32 detached_heads_since_reclaim;
     struct nv_rs_kms_memory *default_lut;
     struct nv_rs_kms_gpu_caps caps;
     u8 *disp_bar0;
@@ -4148,7 +4189,13 @@ static void writel(u32 v, void *p) {
 static u32 nvdisp_cursor_ctrl_disabled(struct nv_rs_kms_device *d) { (void)d; return 0; }
 static bool nvdisp_fourcc_is_10bpc(u32 f) { (void)f; return false; }
 static u32 nvdisp_fourcc_to_hw_fmt(u32 c, u32 f) { (void)c; (void)f; return 0xcf00U; }
-static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 id, u32 fb) { (void)d; (void)id; return fb; }
+static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 id, u32 fb, bool *out_confirmed) { (void)d; (void)id; if (out_confirmed) *out_confirmed = true; return fb; }
+static inline bool kms_sor_has_other_claimant(const struct nv_rs_kms_device *d, u32 h, u32 sor, bool inc) { (void)d;(void)h;(void)sor;(void)inc; return false; }
+static inline bool kms_hw_quiesce_sor_heads(struct nv_rs_kms_device *d, u32 h, u32 sor) { (void)d;(void)h;(void)sor; return true; }
+static inline u64 kms_head_hw_vblank_seq(struct nv_rs_kms_device *d, u32 h) { (void)d;(void)h; return 0ULL; }
+static inline void kms_collect_recovered_scanout_backing_locked(struct nv_rs_kms_device *d, struct list_head *m, struct list_head *p) { (void)d;(void)m;(void)p; }
+static inline int kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) { (void)d;(void)e; return 0; }
+static inline void kms_prime_pin_put(struct nv_rs_kms_prime_pin *p) { (void)p; }
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 id, u32 t, u64 hz) {
     (void)d; (void)id; (void)t; (void)hz; return NVDISP_SOR_PROTO_DP_A;
 }
@@ -4156,11 +4203,24 @@ static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 id, bool en) { (
 static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 id, u64 hz) { (void)d; (void)id; (void)hz; return true; }
 #define pr_warn(...) ((void)0)
 static bool dp_train_enable_dsc = false;
-static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *d, u32 id, u32 s, u32 h,
-                                  u32 proto, const struct nv_rs_kms_mode_timings *m,
-                                  u64 hz, bool b, bool prev_dsc,
-                                  struct nv_rs_dp_dsc_plan *plan) {
-    (void)d; (void)id; (void)s; (void)h; (void)proto; (void)m; (void)hz; (void)b; (void)prev_dsc;
+static bool kms_dp_prepare_link_gsp(struct nv_rs_kms_device *d, u32 id, u32 s,
+                                    const struct nv_rs_kms_mode_timings *m,
+                                    u64 hz, bool b, void *prep,
+                                    struct nv_rs_dp_dsc_plan *plan) {
+    (void)d;(void)id;(void)s;(void)m;(void)hz;(void)b;(void)prep;
+    if (plan) {
+        memset(plan, 0, sizeof(*plan));
+        if (dp_train_enable_dsc)
+            plan->dsc_enabled = 1U;
+    }
+    return true;
+}
+static bool kms_train_dp_link_prepared_gsp(struct nv_rs_kms_device *d, u32 id, u32 s, u32 h,
+                                           u32 proto, const struct nv_rs_kms_mode_timings *m,
+                                           u64 hz, bool b, bool prev_dsc,
+                                           const void *prep,
+                                           struct nv_rs_dp_dsc_plan *plan) {
+    (void)d; (void)id; (void)s; (void)h; (void)proto; (void)m; (void)hz; (void)b; (void)prev_dsc; (void)prep;
     if (plan) {
         memset(plan, 0, sizeof(*plan));
         if (dp_train_enable_dsc)
@@ -6004,12 +6064,15 @@ int main(void) {
                 extract_function(source, "static bool kms_park_vram_slot("),
                 extract_function(source, "static void kms_free_retained_luts("),
                 extract_function(source, "static void kms_release_retained_luts_for_root("),
+                extract_function(source, "static void kms_prime_pin_put("),
+                extract_function(source, "static void kms_release_retained_scanout_lists("),
                 extract_function(source, "static void kms_retained_session_release("),
                 extract_function(source, "static void kms_release_retained_sessions_for_root("),
                 extract_function(source, "static void kms_retire_retained_luts("),
                 extract_function(source, "static void kms_retire_retained_sessions("),
                 extract_function(source, "static bool kms_head_needs_quiesce("),
                 extract_function(source, "static int kms_open_device("),
+                extract_function(source, "static void kms_close_device_locked("),
                 extract_function(source, "static void kms_close_device("),
             ]
         )
@@ -6083,6 +6146,7 @@ static inline void list_add_tail(struct list_head *n, struct list_head *h) {
 }
 static inline void list_del(struct list_head *e) { e->prev->next = e->next; e->next->prev = e->prev; }
 static inline void list_del_init(struct list_head *e) { list_del(e); INIT_LIST_HEAD(e); }
+static inline void list_move_tail(struct list_head *e, struct list_head *h) { list_del(e); list_add_tail(e, h); }
 static inline void list_splice_init(struct list_head *list, struct list_head *head) {
     if (!list_empty(list)) {
         struct list_head *first = list->next, *last = list->prev, *at = head->next;
@@ -6117,7 +6181,10 @@ struct nv_rs_kms_memory {
     u64 bar1_phys; u64 bar1_cookie;
     u32 rm_mem_handle; u32 rm_ctxdma_handle;
 };
-struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; struct nv_rs_modeset_parked_vram *vram_park; };
+struct nv_rs_kms_mem_entry { struct list_head link; struct nv_rs_kms_memory mem; struct nv_rs_modeset_parked_vram *vram_park; bool retained_scanout; u32 retained_scanout_head_mask; };
+struct nv_rs_kms_prime_pin { struct list_head link; u32 retained_head_mask; bool retained; };
+static inline void nv_rs_modeset_prime_pin_put(struct nv_rs_kms_prime_pin *p) { (void)p; }
+static void kms_free_memory_entry_gpu(u32 g, u32 c, struct nv_rs_kms_mem_entry *e) { (void)g; (void)c; free(e); }
 /* #1272 dynamic BAR1 hooks referenced by the extracted code. */
 static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { (void)m; }
 static void nv_rs_modeset_bar1_unmap(u32 g, u64 c) { (void)g; (void)c; }
@@ -6176,6 +6243,7 @@ struct nv_rs_kms_head_state {
     u32 lut_ctxdma;
     bool lut_ready;
     bool hw_active;
+    bool hw_scanout_armed;
     bool hw_modeset_retry;
     bool hw_win_owned;
     bool hw_win_blanked;
@@ -6220,6 +6288,7 @@ struct nv_rs_kms_retained_session {
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
     struct list_head retained_mem_list;
+    struct list_head retained_prime_pins;
 };
 struct nv_rs_modeset_parked_root {
     u32 gpu_id;
@@ -6250,7 +6319,7 @@ struct nv_rs_kms_device {
     int hotplug_irq_slot;
     void *disp_bar0;
     void *disp_fe;
-    bool rm_open, rm_disp_ready, hw_channels_ready, core_ch_ready;
+    bool rm_open, rm_disp_ready, hw_channels_ready, core_ch_ready, has_physical_connectors;
     struct nv_rs_kms_gpu_caps caps;
     pthread_mutex_t conn_probe_lock;
     pthread_mutex_t teardown_lock;
@@ -6277,6 +6346,7 @@ struct nv_rs_kms_device {
     struct list_head retained_vram_list;
     pthread_mutex_t retained_mem_lock;
     struct list_head retained_mem_list;
+    struct list_head retained_prime_pins;
     int fb_slot_ida;
     pthread_mutex_t scanout_bind_lock;
     pthread_mutex_t commit_lock;
@@ -6318,6 +6388,7 @@ static inline u32 nv_rs_modeset_gsp_detach_pushbuf(u32 g, u32 c, u32 cl, u32 i) 
 static inline bool kms_release_stopped_retained_sessions(u32 g) { (void)g; return true; }
 static inline void kms_map_disp_bar0(struct nv_rs_kms_device *d) { (void)d; }
 static inline void nv_rs_modeset_dma_reclaim(u32 g) { (void)g; }
+static void kms_close_device_locked(struct nv_rs_kms_device *dev);
 static inline void nv_rs_modeset_dma_release_client(u32 g, u32 c) { (void)g; (void)c; }
 static inline void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *b, u32 g, u32 c) { (void)g;(void)c; memset(b, 0, sizeof(*b)); }
 static inline void nv_rs_modeset_vram_park_rec(struct nv_rs_modeset_parked_vram *r, u32 g, u32 c, u64 t) { (void)g;(void)c;(void)t; free(r); }
@@ -6576,6 +6647,7 @@ int main(void) {
     INIT_LIST_HEAD(&dev->deferred_free_list);
     INIT_LIST_HEAD(&dev->retained_vram_list);
     INIT_LIST_HEAD(&dev->retained_mem_list);
+    INIT_LIST_HEAD(&dev->retained_prime_pins);
     pthread_mutex_init(&dev->retained_mem_lock, NULL);
     pthread_mutex_init(&dev->teardown_lock, NULL);
     INIT_LIST_HEAD(&lut_me->link);
@@ -6636,6 +6708,7 @@ int main(void) {
     INIT_LIST_HEAD(&dev_rmlut->deferred_free_list);
     INIT_LIST_HEAD(&dev_rmlut->retained_vram_list);
     INIT_LIST_HEAD(&dev_rmlut->retained_mem_list);
+    INIT_LIST_HEAD(&dev_rmlut->retained_prime_pins);
     pthread_mutex_init(&dev_rmlut->retained_mem_lock, NULL);
     pthread_mutex_init(&dev_rmlut->teardown_lock, NULL);
     INIT_LIST_HEAD(&rm_lut_me->link);
@@ -6678,6 +6751,7 @@ int main(void) {
         INIT_LIST_HEAD(&dev_both->deferred_free_list);
         INIT_LIST_HEAD(&dev_both->retained_vram_list);
         INIT_LIST_HEAD(&dev_both->retained_mem_list);
+        INIT_LIST_HEAD(&dev_both->retained_prime_pins);
         pthread_mutex_init(&dev_both->retained_mem_lock, NULL);
         pthread_mutex_init(&dev_both->teardown_lock, NULL);
         dev_both->refcount = 1;
@@ -6928,6 +7002,7 @@ int main(void) {
         INIT_LIST_HEAD(&rs->link);
         INIT_LIST_HEAD(&rs->retiring_link);
         INIT_LIST_HEAD(&rs->retained_mem_list);
+        INIT_LIST_HEAD(&rs->retained_prime_pins);
         rs->gpu_id = 0x105U;
         rs->h_client = 0xc1d00099U;
         rs->core_pb.os_handle = (void *)0xdead5002;
@@ -6958,6 +7033,7 @@ int main(void) {
             INIT_LIST_HEAD(&rs2->link);
             INIT_LIST_HEAD(&rs2->retiring_link);
             INIT_LIST_HEAD(&rs2->retained_mem_list);
+            INIT_LIST_HEAD(&rs2->retained_prime_pins);
             rs2->gpu_id = 0x105U;
             rs2->h_client = 0xc1d0009aU;
             rs2->retiring = true;
@@ -7038,7 +7114,10 @@ typedef uint64_t u64;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
 #define NV_RS_KMS_EDID_MAX_BYTES 512U
+#define NV_RS_KMS_MAX_HEADS 4U
+#define pr_warn(...) ((void)0)
 """
+            + "\n"
             + nv0073_macros
             + "\n"
             + nv0073_structs
@@ -7061,12 +7140,13 @@ struct nv_rs_kms_connector_info {
 struct nv_rs_kms_gpu_caps { u8 max_sors; };
 static int nv_rs_kms_lock = 0;
 struct nv_rs_kms_device {
-    u32 h_client, num_heads;
-    bool rm_disp_ready, has_physical_connectors, connector_probe_ok;
+    u32 gpu_id, h_client, num_heads;
+    bool rm_open, rm_disp_ready, has_physical_connectors, connector_probe_ok;
     int conn_probe_lock;
     u64 dsc_teardown_gen;
     u32 dsc_disconnected_mask, vrr_aux_retired_mask, vrr_power_off_retired_mask, dsc_teardown_sink_mask, dsc_teardown_fec_ready_mask, dsc_pending_power_off_mask;
     struct nv_rs_kms_gpu_caps caps;
+    struct { int vblank_irq_slot; } heads[NV_RS_KMS_MAX_HEADS];
 };
 
 static u8 mock_dpcd7_dpy0 = 0x41U; /* bit 6 set: MSA_TIMING_PAR_IGNORED = 1 */
@@ -7417,6 +7497,11 @@ int main(void) {
                 extract_function(core_src, "void nv_rs_modeset_take_settled_cleanups("),
                 extract_function(core_src, "static void nv_rs_retained_mem_release("),
                 extract_function(core_src, "void nv_rs_modeset_mem_park("),
+                extract_function(core_src, "static void nv_rs_modeset_scanout_mem_release("),
+                extract_function(core_src, "void nv_rs_modeset_prime_pin_put("),
+                extract_function(core_src, "void nv_rs_modeset_scanout_mem_park("),
+                extract_function(core_src, "void nv_rs_modeset_prime_pin_park("),
+                extract_function(core_src, "static void nv_rs_modeset_splice_parked_scanout_gpu_locked("),
                 extract_function(core_src, "static u32 nv_rs_modeset_release_client_buffers("),
                 extract_function(core_src, "static u32 nv_rs_modeset_vrr_settle_gpu("),
                 extract_function(core_src, "void nv_rs_modeset_dma_park("),
@@ -7452,6 +7537,10 @@ int main(void) {
                 extract_function(modeset_src, "static void kms_park_dsc_power_off_masks("),
                 extract_function(modeset_src, "static void kms_release_sysmem_pages("),
                 extract_function(modeset_src, "static void kms_release_sysmem_dma("),
+                extract_function(modeset_src, "static int kms_free_memory_entry_impl("),
+                extract_function(modeset_src, "static void kms_free_memory_entry_gpu("),
+                extract_function(modeset_src, "static void kms_prime_pin_put("),
+                extract_function(modeset_src, "static void kms_release_retained_scanout_lists("),
                 extract_function(modeset_src, "static void kms_release_retained_mem_list("),
                 extract_function(modeset_src, "static void kms_park_retained_sysmem_list("),
                 extract_function(modeset_src, "static void kms_vrr_release_or_park_temp_root("),
@@ -7490,8 +7579,22 @@ typedef uint64_t u64;
 #define NV_KMS_H_DISP_COMMON 0x00080003U
 #define NV_RS_RM_OP_FREE 0x00U
 #define GFP_KERNEL 0
+#define __iomem
+#define __force
+#define BUILD_BUG_ON(cond) ((void)sizeof(char[1 - 2 * !!(cond)]))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+typedef int refcount_t;
+static inline bool refcount_dec_and_test(refcount_t *r) { return --(*r) == 0; }
+struct sg_table;
+struct dma_buf { int dummy; };
+struct dma_buf_attachment { struct dma_buf *dmabuf; };
+#define DMA_BIDIRECTIONAL 0
+static inline void dma_buf_unmap_attachment(struct dma_buf_attachment *a, struct sg_table *s, int d) { (void)a; (void)s; (void)d; }
+static inline void dma_buf_detach(struct dma_buf *b, struct dma_buf_attachment *a) { (void)b; (void)a; }
+static inline void dma_buf_put(struct dma_buf *b) { (void)b; }
+static inline void vunmap(const void *p) { (void)p; }
+static inline void iounmap(void *p) { (void)p; }
 
 struct list_head { struct list_head *next, *prev; };
 #define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
@@ -7505,6 +7608,9 @@ static inline void list_del(struct list_head *e) {
 }
 static inline void list_del_init(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev; INIT_LIST_HEAD(e);
+}
+static inline void list_move_tail(struct list_head *e, struct list_head *h) {
+    list_del(e); list_add_tail(e, h);
 }
 static inline void list_splice_init(struct list_head *list, struct list_head *head) {
     if (!list_empty(list)) {
@@ -7557,6 +7663,33 @@ struct nv_rs_settled_dsc_cleanup {
 };
 static struct nv_rs_settled_dsc_cleanup nv_rs_settled_dsc_cleanups[NV_RS_KMS_MAX_GPUS];
 static LIST_HEAD(nv_rs_retained_mem_list);
+static LIST_HEAD(nv_rs_retained_scanout_mem_list);
+static LIST_HEAD(nv_rs_retained_prime_pin_list);
+struct nv_rs_kms_prime_pin {
+    struct list_head link;
+    refcount_t refs;
+    struct dma_buf_attachment *attach;
+    struct sg_table *sgt;
+    struct device *dev;
+    u32 gpu_id;
+    u32 h_client;
+    u32 retained_head_mask;
+    bool retained;
+};
+struct nv_rs_modeset_parked_scanout_mem {
+    struct list_head link;
+    u32 gpu_id;
+    u32 h_client;
+    u8 is_vidmem;
+    u32 page_count;
+    u64 vram_token;
+    u64 bar1_cookie;
+    u64 sysmem_pin_token;
+    struct page **pages;
+    void *kmap_addr;
+    struct sg_table *sysmem_dma_sgt;
+    struct device *sysmem_dma_dev;
+};
 struct nv_rs_modeset_dma_handle {
     u32 gpu_id;
     struct nv_rs_retained_dma *park;
@@ -7693,18 +7826,30 @@ struct nv_rs_kms_retained_vrr_cleanup {
     struct nv_rs_kms_vrr_cleanup entry;
 };
 struct nv_rs_kms_memory {
+    u8 is_vidmem;
     u64 vram_token;
+    void *vram_park_desc;
+    u64 bar1_phys;
+    u64 bar1_cookie;
+    int bar1_lock;
     struct page **pages;
+    void *kmap_addr;
+    u32 rm_mem_handle;
+    u32 rm_ctxdma_handle;
     u32 page_count;
     u64 sysmem_pin_token;
 };
 struct nv_rs_kms_mem_entry {
+    struct nv_rs_modeset_parked_scanout_mem parked;
     struct list_head link;
     struct nv_rs_kms_memory mem;
     struct nv_rs_modeset_parked_vram *vram_park;
     struct nv_rs_modeset_parked_sysmem *sysmem_park;
     struct sg_table *sysmem_dma_sgt;
     struct device *sysmem_dma_dev;
+    bool retained_scanout;
+    u32 unconfirmed_ctxdma_handle;
+    u32 fb_slot;
 };
 struct nv_rs_kms_retained_luts {
     struct list_head link;
@@ -7733,16 +7878,17 @@ struct nv_rs_kms_retained_session {
     struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
     struct list_head retained_mem_list;
+    struct list_head retained_prime_pins;
 };
 struct nv_rs_kms_head_state {
-    bool hw_active, hw_detach_pending, hw_detach_power_off_pending, hw_switch_pending;
+    bool hw_active, hw_scanout_armed, hw_detach_pending, hw_detach_power_off_pending, hw_switch_pending;
     bool hw_vrr_enabled, hw_vrr_dirty;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask;
 };
 struct nv_rs_kms_device {
     struct list_head link;
     u32 gpu_id, h_client, num_heads, core_put;
-    bool rm_disp_ready, hw_channels_ready;
+    bool rm_disp_ready, hw_channels_ready, hw_quiescing;
     void *disp_bar0;
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask, vrr_power_off_retired_mask, dsc_pending_power_off_mask;
@@ -7927,6 +8073,15 @@ static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) {
 static bool nv_rs_dma_gpu_quiesced(u32 gpu_id) {
     return mock_quiesced_gpu != 0U && mock_quiesced_gpu == gpu_id;
 }
+static bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id) {
+    return nv_rs_dma_gpu_quiesced(gpu_id);
+}
+static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { (void)m; }
+static void nv_rs_modeset_bar1_unmap(u32 g, u64 c) { (void)g; (void)c; }
+static void nv_rs_modeset_vram_park_discard(void *p) { free(p); }
+static void kms_release_fb_slot(struct nv_rs_kms_device *d, u32 s) { (void)d; (void)s; }
+static void kms_vram_release(struct nv_rs_kms_device *d, u64 *t, void **p, bool f) { (void)d; (void)t; (void)p; (void)f; }
+static bool kms_rm_free_confirmed(u32 c, u32 p, u32 o) { (void)c; (void)p; (void)o; return true; }
 static bool nv_rs_dma_gpu_take_quiesced(u32 gpu_id) {
     if (mock_quiesced_gpu != 0U && mock_quiesced_gpu == gpu_id) {
         mock_quiesced_gpu = 0U;
@@ -8206,6 +8361,7 @@ int main(void) {
     struct nv_rs_kms_retained_session *ovf = calloc(1, sizeof(*ovf));
     INIT_LIST_HEAD(&ovf->link);
     INIT_LIST_HEAD(&ovf->retained_mem_list);
+    INIT_LIST_HEAD(&ovf->retained_prime_pins);
     ovf->gpu_id = 0x20U; ovf->h_client = 0U; ovf->unquiesced_vrr_count = 1U;
     ovf->unquiesced_vrr[0].vrr_pending = true;
     ovf->unquiesced_vrr[0].dpy_id = 0x201U;
@@ -8280,6 +8436,7 @@ int main(void) {
     struct nv_rs_kms_retained_session *unq = calloc(1, sizeof(*unq));
     INIT_LIST_HEAD(&unq->link);
     INIT_LIST_HEAD(&unq->retained_mem_list);
+    INIT_LIST_HEAD(&unq->retained_prime_pins);
     unq->gpu_id = 0x30U; unq->h_client = 0xc1d00077U;
     unq->core_pb = make_mock_dma_buf(0x30U);
     unq->unquiesced_vrr_count = 1U;
@@ -8602,6 +8759,7 @@ int main(void) {
     struct nv_rs_kms_retained_session *s_rdy = calloc(1, sizeof(*s_rdy));
     INIT_LIST_HEAD(&s_rdy->link);
     INIT_LIST_HEAD(&s_rdy->retained_mem_list);
+    INIT_LIST_HEAD(&s_rdy->retained_prime_pins);
     s_rdy->gpu_id = 0x80U; s_rdy->h_client = 0U; s_rdy->unquiesced_vrr_count = 11U;
     for (u32 k = 0; k < 10U; k++) {
         s_rdy->unquiesced_vrr[k].vrr_pending = true;
@@ -8622,6 +8780,7 @@ int main(void) {
         struct nv_rs_kms_retained_session *s_g = calloc(1, sizeof(*s_g));
         INIT_LIST_HEAD(&s_g->link);
         INIT_LIST_HEAD(&s_g->retained_mem_list);
+        INIT_LIST_HEAD(&s_g->retained_prime_pins);
         s_g->gpu_id = 0x80U; s_g->h_client = 0xc1d08000U + c; s_g->unquiesced_vrr_count = 1U;
         s_g->unquiesced_vrr[0].vrr_pending = true;
         s_g->unquiesced_vrr[0].dpy_id = 0x840U + c;
@@ -8702,6 +8861,7 @@ int main(void) {
     struct nv_rs_kms_retained_session *s_81 = calloc(1, sizeof(*s_81));
     INIT_LIST_HEAD(&s_81->link);
     INIT_LIST_HEAD(&s_81->retained_mem_list);
+    INIT_LIST_HEAD(&s_81->retained_prime_pins);
     s_81->gpu_id = 0x81U; s_81->h_client = 0U; s_81->unquiesced_vrr_count = 8U;
     for (u32 k = 0; k < 8U; k++) {
         s_81->unquiesced_vrr[k].vrr_pending = true;
@@ -8754,6 +8914,7 @@ int main(void) {
     struct nv_rs_kms_retained_session *s_82 = calloc(1, sizeof(*s_82));
     INIT_LIST_HEAD(&s_82->link);
     INIT_LIST_HEAD(&s_82->retained_mem_list);
+    INIT_LIST_HEAD(&s_82->retained_prime_pins);
     s_82->gpu_id = 0x82U;
     s_82->h_client = 0xc1d00082U;
     s_82->unquiesced_power_off_mask = (1U << 6);
@@ -8921,6 +9082,7 @@ int main(void) {
         sess = calloc(1, sizeof(*sess));
         INIT_LIST_HEAD(&sess->link);
         INIT_LIST_HEAD(&sess->retained_mem_list);
+        INIT_LIST_HEAD(&sess->retained_prime_pins);
         sess->gpu_id = 0x711U;
         sess->h_client = 0xc711U;
         sess->unquiesced_sink_mask = 0x08U;
@@ -9020,6 +9182,7 @@ int main(void) {
         sess = calloc(1, sizeof(*sess));
         INIT_LIST_HEAD(&sess->link);
         INIT_LIST_HEAD(&sess->retained_mem_list);
+        INIT_LIST_HEAD(&sess->retained_prime_pins);
         sess->gpu_id = 0x717U;
         sess->h_client = 0U;
         sess->unquiesced_sink_mask = 0x40U;
@@ -9064,6 +9227,7 @@ int main(void) {
         sess = calloc(1, sizeof(*sess));
         INIT_LIST_HEAD(&sess->link);
         INIT_LIST_HEAD(&sess->retained_mem_list);
+        INIT_LIST_HEAD(&sess->retained_prime_pins);
         sess->gpu_id = 0x720U;
         sess->h_client = 0xc720U;
         ent = calloc(1, sizeof(*ent));
@@ -9135,6 +9299,7 @@ int main(void) {
         sess = calloc(1, sizeof(*sess));
         INIT_LIST_HEAD(&sess->link);
         INIT_LIST_HEAD(&sess->retained_mem_list);
+        INIT_LIST_HEAD(&sess->retained_prime_pins);
         sess->gpu_id = 0x721U;
         sess->h_client = 0U;
         ent = calloc(1, sizeof(*ent));
@@ -11291,6 +11456,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
                 extract_function(source, "static void kms_release_sysmem_pages("),
                 extract_function(source, "static void kms_release_sysmem_dma("),
+                extract_function(source, "static int kms_free_memory_entry_impl("),
                 extract_function(source, "static int kms_free_memory_entry("),
                 extract_function(source, "static int kms_free_memory_impl("),
                 extract_function(source, "static int kms_free_memory("),
@@ -11439,6 +11605,9 @@ struct nv_rs_kms_mem_entry {
     void *sysmem_dma_sgt;
     void *sysmem_dma_dev;
     void *sysmem_park;
+    bool deferred_free;
+    bool retained_scanout;
+    u32 retained_scanout_head_mask;
 };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;

@@ -961,6 +961,7 @@ def verify_kms_gpu_caps_abi() -> dict:
 
     # Build C probe against kernel-open/nvidia-modeset/nv_rs_kms_abi.h
     c_lines = [
+        "#include <stdbool.h>",
         "#include <stdio.h>",
         "#include <stdint.h>",
         "#include <stddef.h>",
@@ -972,6 +973,8 @@ def verify_kms_gpu_caps_abi() -> dict:
         "#ifndef __aligned",
         "#define __aligned(x) __attribute__((__aligned__(x)))",
         "#endif",
+        "struct list_head { struct list_head *next, *prev; };",
+        "typedef struct { unsigned int val; } refcount_t;",
         "struct page;",
         '#include "nv_rs_kms_abi.h"',
         "int main(void) {",
