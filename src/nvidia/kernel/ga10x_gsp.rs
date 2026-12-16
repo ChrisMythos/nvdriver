@@ -653,30 +653,140 @@ impl msgq_gmc::Regs for PciRegIo<'_> {
     }
 }
 
+#[inline(never)]
+fn shm_copy_fast(dst: *mut u8, src: *const u8, len: usize) {
+    let mut i = 0usize;
+    while i + 8 <= len {
+        unsafe {
+            let v = core::hint::black_box(ptr::read_unaligned(src.add(i).cast::<u64>()));
+            ptr::write_unaligned(dst.add(i).cast::<u64>(), v);
+        }
+        i += 8;
+    }
+    while i < len {
+        unsafe {
+            let v = core::hint::black_box(ptr::read(src.add(i)));
+            ptr::write(dst.add(i), v);
+        }
+        i += 1;
+    }
+}
+
+#[inline]
+fn shm_wr32_with(
+    dma: &LinuxDma,
+    shm: DmaBuf,
+    shm_cpu: *mut u8,
+    shm_bytes: usize,
+    off: u64,
+    val: u32,
+) -> Result<(), i32> {
+    if !shm_cpu.is_null() && (off & 3) == 0 && (off as usize) + 4 <= shm_bytes {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        unsafe {
+            ptr::write_volatile(shm_cpu.add(off as usize).cast::<u32>(), val);
+        }
+        return Ok(());
+    }
+    shm.wr32(dma, off, val)
+}
+
+fn shm_write_with(
+    dma: &mut LinuxDma,
+    shm: DmaBuf,
+    shm_cpu: *mut u8,
+    shm_bytes: usize,
+    off: u64,
+    src: &[u8],
+) -> Result<(), i32> {
+    if !shm_cpu.is_null()
+        && (off as usize)
+            .checked_add(src.len())
+            .is_some_and(|end| end <= shm_bytes)
+    {
+        if !src.is_empty() {
+            shm_copy_fast(
+                unsafe { shm_cpu.add(off as usize) },
+                src.as_ptr(),
+                src.len(),
+            );
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        }
+        return Ok(());
+    }
+    shm.write(dma, off, src)
+}
+
+fn shm_read_with(
+    dma: &mut LinuxDma,
+    shm: DmaBuf,
+    shm_cpu: *mut u8,
+    shm_bytes: usize,
+    off: u64,
+    dst: &mut [u8],
+) -> Result<(), i32> {
+    if !shm_cpu.is_null()
+        && (off as usize)
+            .checked_add(dst.len())
+            .is_some_and(|end| end <= shm_bytes)
+    {
+        if !dst.is_empty() {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            shm_copy_fast(
+                dst.as_mut_ptr(),
+                unsafe { shm_cpu.add(off as usize) },
+                dst.len(),
+            );
+        }
+        return Ok(());
+    }
+    shm.read(dma, off, dst)
+}
+
 /// 615: the queues' shared memory as `GspMsgQueueSendCommand` / `GspMsgQueueReceiveStatus` see it. A failed copy
 /// returns `false`, and the queue stops before it publishes or consumes anything (`QueueError::Memory`).
 struct ShmMem<'a> {
     dma: &'a mut LinuxDma,
     shm: DmaBuf,
+    shm_cpu: *mut u8,
+    shm_bytes: usize,
     cmd: u64,
     stat: u64,
 }
 
 impl msgq_gmc::QueueMem for ShmMem<'_> {
     fn read_status(&mut self, offset: u32, dst: &mut [u8]) -> bool {
-        self.shm
-            .read(self.dma, self.stat + u64::from(offset), dst)
-            .is_ok()
+        shm_read_with(
+            self.dma,
+            self.shm,
+            self.shm_cpu,
+            self.shm_bytes,
+            self.stat + u64::from(offset),
+            dst,
+        )
+        .is_ok()
     }
     fn write_status_u32(&mut self, offset: u32, value: u32) -> bool {
-        self.shm
-            .wr32(self.dma, self.stat + u64::from(offset), value)
-            .is_ok()
+        shm_wr32_with(
+            self.dma,
+            self.shm,
+            self.shm_cpu,
+            self.shm_bytes,
+            self.stat + u64::from(offset),
+            value,
+        )
+        .is_ok()
     }
     fn write_command(&mut self, offset: u32, src: &[u8]) -> bool {
-        self.shm
-            .write(self.dma, self.cmd + u64::from(offset), src)
-            .is_ok()
+        shm_write_with(
+            self.dma,
+            self.shm,
+            self.shm_cpu,
+            self.shm_bytes,
+            self.cmd + u64::from(offset),
+            src,
+        )
+        .is_ok()
     }
 }
 
@@ -2152,71 +2262,15 @@ impl Ga10xGsp {
 
     #[inline]
     fn shm_wr32(&self, off: u64, val: u32) -> Result<(), i32> {
-        if !self.shm_cpu.is_null() && (off & 3) == 0 && (off as usize) + 4 <= self.shm_bytes {
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            unsafe {
-                ptr::write_volatile(self.shm_cpu.add(off as usize).cast::<u32>(), val);
-            }
-            return Ok(());
-        }
-        self.shm.wr32(&self.dma, off, val)
-    }
-
-    #[inline(never)]
-    fn shm_copy_fast(dst: *mut u8, src: *const u8, len: usize) {
-        let mut i = 0usize;
-        while i + 8 <= len {
-            unsafe {
-                let v = core::hint::black_box(ptr::read_unaligned(src.add(i).cast::<u64>()));
-                ptr::write_unaligned(dst.add(i).cast::<u64>(), v);
-            }
-            i += 8;
-        }
-        while i < len {
-            unsafe {
-                let v = core::hint::black_box(ptr::read(src.add(i)));
-                ptr::write(dst.add(i), v);
-            }
-            i += 1;
-        }
+        shm_wr32_with(&self.dma, self.shm, self.shm_cpu, self.shm_bytes, off, val)
     }
 
     fn shm_write(&mut self, off: u64, src: &[u8]) -> Result<(), i32> {
-        if !self.shm_cpu.is_null()
-            && (off as usize)
-                .checked_add(src.len())
-                .is_some_and(|end| end <= self.shm_bytes)
-        {
-            if !src.is_empty() {
-                Self::shm_copy_fast(
-                    unsafe { self.shm_cpu.add(off as usize) },
-                    src.as_ptr(),
-                    src.len(),
-                );
-                core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            }
-            return Ok(());
-        }
-        self.shm.write(&mut self.dma, off, src)
+        shm_write_with(&mut self.dma, self.shm, self.shm_cpu, self.shm_bytes, off, src)
     }
 
     fn shm_read(&mut self, off: u64, dst: &mut [u8]) -> Result<(), i32> {
-        if !self.shm_cpu.is_null()
-            && (off as usize)
-                .checked_add(dst.len())
-                .is_some_and(|end| end <= self.shm_bytes)
-        {
-            if !dst.is_empty() {
-                core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-                Self::shm_copy_fast(
-                    dst.as_mut_ptr(),
-                    unsafe { self.shm_cpu.add(off as usize) },
-                    dst.len(),
-                );
-            }
-            return Ok(());
-        }
-        self.shm.read(&mut self.dma, off, dst)
+        shm_read_with(&mut self.dma, self.shm, self.shm_cpu, self.shm_bytes, off, dst)
     }
 
     #[inline(never)]
@@ -2917,6 +2971,8 @@ impl Ga10xGsp {
         let mut mem = ShmMem {
             dma: &mut self.dma,
             shm: self.shm,
+            shm_cpu: self.shm_cpu,
+            shm_bytes: self.shm_bytes,
             cmd,
             stat,
         };
@@ -5326,6 +5382,8 @@ impl Ga10xGsp {
         let mut mem = ShmMem {
             dma: &mut self.dma,
             shm: self.shm,
+            shm_cpu: self.shm_cpu,
+            shm_bytes: self.shm_bytes,
             cmd,
             stat,
         };
@@ -5416,6 +5474,8 @@ impl Ga10xGsp {
         let mut mem = ShmMem {
             dma: &mut self.dma,
             shm: self.shm,
+            shm_cpu: self.shm_cpu,
+            shm_bytes: self.shm_bytes,
             cmd,
             stat,
         };
