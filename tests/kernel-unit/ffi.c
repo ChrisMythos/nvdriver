@@ -770,3 +770,54 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_cold_capabilities, void *, bool, u32 *, bo
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_int_read32_irq, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_int_write32_irq, void *, u64, u32)
 void nv_rs_pci_context_wc_flush(void) {}
+
+static u32 test_os_pages_uc_calls;
+static u32 test_os_pages_wc_calls;
+static u32 test_os_pages_wb_calls;
+static bool test_os_pages_uc_ok = true;
+static bool test_os_pages_wc_ok = true;
+static bool test_os_pages_wb_ok = true;
+
+void nv_rs_test_os_pages_reset(bool uc_ok, bool wc_ok, bool wb_ok)
+{
+    test_os_pages_uc_calls = 0;
+    test_os_pages_wc_calls = 0;
+    test_os_pages_wb_calls = 0;
+    test_os_pages_uc_ok = uc_ok;
+    test_os_pages_wc_ok = wc_ok;
+    test_os_pages_wb_ok = wb_ok;
+}
+
+void nv_rs_test_os_pages_counts(u32 *uc, u32 *wc, u32 *wb)
+{
+    if (uc)
+        *uc = test_os_pages_uc_calls;
+    if (wc)
+        *wc = test_os_pages_wc_calls;
+    if (wb)
+        *wb = test_os_pages_wb_calls;
+}
+
+bool nv_rs_rmapi_os_pages_uc(void *pages, u64 count)
+{
+    (void)pages;
+    (void)count;
+    test_os_pages_uc_calls++;
+    return test_os_pages_uc_ok;
+}
+
+bool nv_rs_rmapi_os_pages_wc(void *pages, u64 count)
+{
+    (void)pages;
+    (void)count;
+    test_os_pages_wc_calls++;
+    return test_os_pages_wc_ok;
+}
+
+bool nv_rs_rmapi_os_pages_wb(void *pages, u64 count)
+{
+    (void)pages;
+    (void)count;
+    test_os_pages_wb_calls++;
+    return test_os_pages_wb_ok;
+}
