@@ -6000,12 +6000,20 @@ int main(void) {
         pb_wait_idle_ok = true;
         /* Drain outgoing A (0x100U) first so head 0's retry slot holds ONLY B (0x200U). */
         assert(kms_vrr_drain_slot(&dev, kms_vrr_find_pending_cleanup(&dev, 0x100U), false));
+        dev.heads[0].hw_dsc_enabled = true;
         dev.vrr_power_off_retired_mask |= 0x200U;
-        dp_train_fail = true;
-        c.enable = 1; c.head = 1; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
-        assert(kms_commit_head(&dev, &c) == -EIO);
-        dp_train_fail = false;
-        assert((dev.dsc_pending_power_off_mask & 0x200U) == 0U);
+        {
+            u32 attempts_before_dsc_g = monitor_power_off_attempts;
+            dp_train_fail = true;
+            c.enable = 1; c.head = 1; c.dpy_id = 0x200U; c.sor_index = 1U; c.vrr_enabled = 0; c.vrr_min_hz = 0;
+            assert(kms_commit_head(&dev, &c) == -EIO);
+            dp_train_fail = false;
+            assert((dev.dsc_pending_power_off_mask & 0x200U) == 0U);
+            assert(monitor_power_off_attempts == attempts_before_dsc_g);
+            dev.dsc_teardown_sink_mask &= ~0x200U;
+            dev.dsc_teardown_fec_mask &= ~0x200U;
+            dev.dsc_teardown_fec_ready_mask &= ~0x200U;
+        }
         /* Verify inherited carry via kms_vrr_record_pending_cleanup_steps_mode(fresh=false)
          * preserves concurrent vrr_power_off_retired_mask while keeping RM teardown retryable! */
         dev.vrr_power_off_retired_mask |= 0x200U;
@@ -7632,6 +7640,7 @@ int main(void) {
                 extract_function(core_src, "void nv_rs_modeset_vrr_park_rec("),
                 extract_function(core_src, "bool nv_rs_modeset_vrr_take_one_ready("),
                 extract_function(core_src, "bool nv_rs_modeset_vrr_has_unquiesced("),
+                extract_function(core_src, "bool nv_rs_modeset_vrr_has_ready("),
                 extract_function(core_src, "bool nv_rs_modeset_vrr_has_parked_dpy("),
                 extract_function(core_src, "void nv_rs_modeset_vrr_cancel_power_off("),
                 extract_function(core_src, "static bool nv_rs_modeset_rm_free_client("),
@@ -7675,6 +7684,8 @@ int main(void) {
                 extract_function(modeset_src, "static void kms_release_retained_mem_list("),
                 extract_function(modeset_src, "static void kms_park_retained_sysmem_list("),
                 extract_function(modeset_src, "static void kms_vrr_release_or_park_temp_root("),
+                extract_function(modeset_src, "static bool kms_has_ready_exit_cleanup_locked("),
+                extract_function(modeset_src, "static void kms_add_drain_gpu("),
                 extract_function(modeset_src, "static void kms_vrr_exit_drain_gpu("),
                 extract_function(modeset_src, "static void kms_park_retained_luts_at_exit("),
                 extract_function(modeset_src, "static void kms_park_retained_session("),
@@ -8187,6 +8198,9 @@ static bool mock_rm_alloc_root_zero_handle = false;
 static u32 mock_rm_alloc_root_assert_not_quiesced_gpu = 0U;
 static bool mock_rm_alloc_root_saw_unquiesced = false;
 static u32 mock_rm_alloc_root_last_client = 0U;
+static bool mock_rm_free_status_capture_alloc_root = false;
+static u32 mock_rm_free_status_expect_client = 0U;
+static u32 mock_rm_free_status_mismatches = 0U;
 static u32 kms_rm_alloc_root(u32 *out) {
     if (mock_rm_alloc_root_assert_not_quiesced_gpu != 0U) {
         assert(mock_quiesced_gpu != mock_rm_alloc_root_assert_not_quiesced_gpu);
@@ -8198,6 +8212,8 @@ static u32 kms_rm_alloc_root(u32 *out) {
     }
     *out = mock_rm_alloc_root_zero_handle ? 0U : next_temp_client++;
     mock_rm_alloc_root_last_client = *out;
+    if (mock_rm_free_status_capture_alloc_root)
+        mock_rm_free_status_expect_client = *out;
     return 0U;
 }
 static u32 kms_rm_alloc(u32 r, u32 p, u32 n, u32 c, void *par) {
@@ -8215,6 +8231,9 @@ static u32 kms_rm_free_status(u32 r, u32 p, u32 o) {
     mock_rm_free_status_last_root = r;
     mock_rm_free_status_last_parent = p;
     mock_rm_free_status_last_old = o;
+    if (mock_rm_free_status_expect_client != 0U &&
+        (r != mock_rm_free_status_expect_client || p != 0U || o != r))
+        mock_rm_free_status_mismatches++;
     return mock_rm_free_status_val;
 }
 enum mock_exit_ev {
@@ -8516,7 +8535,9 @@ int main(void) {
     unq->unquiesced_vrr[0].park = make_mock_vrr_park();
     list_add_tail(&unq->link, &nv_rs_retained_session_list);
     int vrr_calls_before = mock_vrr_teardown_calls;
+    mock_rm_free_op_status = 0x65U;
     kms_vrr_drain_and_park_at_exit();
+    mock_rm_free_op_status = 0U;
     assert(mock_vrr_teardown_calls == vrr_calls_before);
     assert(count_parked_dma(0x30U) == 1U);
     assert(nv_rs_modeset_vrr_has_unquiesced(0x30U));
@@ -8633,17 +8654,23 @@ int main(void) {
         mock_rm_alloc_root_assert_not_quiesced_gpu = 0x51U;
         mock_rm_alloc_root_saw_unquiesced = false;
         mock_rm_alloc_root_last_client = 0U;
+        mock_rm_free_status_capture_alloc_root = true;
+        mock_rm_free_status_expect_client = 0U;
+        mock_rm_free_status_mismatches = 0U;
         mock_rm_free_status_val = 0x65U;
         mock_rm_free_op_status = 0x65U;
         free_status_before = mock_rm_free_status_calls;
         kms_vrr_exit_drain_gpu(0x51U, NULL, NULL);
         mock_rm_alloc_root_assert_not_quiesced_gpu = 0U;
+        mock_rm_free_status_capture_alloc_root = false;
         assert(mock_rm_alloc_root_saw_unquiesced && mock_rm_alloc_root_last_client != 0U);
         temp_client = mock_rm_alloc_root_last_client;
         assert(mock_rm_free_status_calls == free_status_before + 5U);
+        assert(mock_rm_free_status_mismatches == 0U);
         assert(mock_rm_free_status_last_root == temp_client &&
                mock_rm_free_status_last_parent == 0U &&
                mock_rm_free_status_last_old == temp_client);
+        mock_rm_free_status_expect_client = 0U;
         assert(mock_quiesced_gpu == 0U);
         assert(count_parked_roots(0x51U) == 1U);
         mock_rm_free_op_expect_client = temp_client;
@@ -8766,6 +8793,7 @@ int main(void) {
         vrr_before = mock_vrr_teardown_calls;
         pwr_before = mock_pwr_off_calls;
         free_ops_before = mock_rm_free_op_calls;
+        mock_exit_ev_n = 0U;
         kms_vrr_drain_and_park_at_exit();
         mock_rm_free_op_seq_len = 0U;
         mock_rm_free_op_expect_client = 0U;
@@ -8778,8 +8806,18 @@ int main(void) {
         assert(mock_vram_free_calls == vram_before + 1 && mock_vram_freed_tokens[vram_before] == 0x5301ULL);
         assert(count_parked_dma(0x53U) == 0U && count_parked_vram(0x53U) == 0U);
         assert(!nv_rs_modeset_vrr_has_unquiesced(0x53U));
-        /* 0x530U + 0x531U + 0x532U RM teardown ran (3 calls), but ONLY same-unload 0x531U got OFF (1 call)! */
+        /* 0x530U + 0x531U + 0x532U RM teardown ran (3 calls), and ONLY same-unload 0x531U (not 0x532U) got OFF! */
         assert(mock_vrr_teardown_calls == vrr_before + 3 && mock_pwr_off_calls == pwr_before + 1);
+        {
+            u32 k, pwr_531 = 0U, pwr_532 = 0U;
+            for (k = 0U; k < mock_exit_ev_n; k++) {
+                if (mock_exit_ev_type[k] == EXIT_EV_PWR) {
+                    if (mock_exit_ev_dpy[k] == 0x531U) pwr_531++;
+                    if (mock_exit_ev_dpy[k] == 0x532U) pwr_532++;
+                }
+            }
+            assert(pwr_531 == 1U && pwr_532 == 0U);
+        }
         assert(count_core_parked(0x53U) == 0U);
 
         /* 5c-3: Without stop verdict or FREE confirmation (0x65), both DMA buffers, token 0x5401ULL,
@@ -8865,6 +8903,55 @@ int main(void) {
         tmp_out = NULL;
         assert(nv_rs_modeset_vrr_take_one_ready(0x54U, &tmp_out) && tmp_out && tmp_out->dpy_id == 0x541U);
         free(tmp_out);
+
+        /* 5c-4 (PRRT_kwDOV-kH5s7FUAhe): A GPU whose ONLY pending display cleanup is an
+         * unquiesced retained session (no separate ready VRR/DSC entry for that GPU) MUST
+         * still be scheduled into kms_vrr_exit_drain_gpu(), so a confirmed root FREE during
+         * unload drains its VRR + monitor power-off immediately in the same unload pass! */
+        struct nv_rs_kms_retained_session *ls4 = calloc(1, sizeof(*ls4));
+        void *ls4_handle;
+        INIT_LIST_HEAD(&ls4->link);
+        INIT_LIST_HEAD(&ls4->retained_mem_list);
+        ls4->gpu_id = 0x55U; ls4->h_client = 0xc550U;
+        ls4->core_pb = make_mock_dma_buf(0x55U);
+        ls4_handle = ls4->core_pb.os_handle;
+        ls4->unquiesced_vrr_count = 1U;
+        ls4->unquiesced_vrr[0].vrr_pending = true;
+        ls4->unquiesced_vrr[0].power_off_pending = true;
+        ls4->unquiesced_vrr[0].dpy_id = 0x551U;
+        ls4->unquiesced_vrr[0].park = make_mock_vrr_park();
+        list_add_tail(&ls4->link, &nv_rs_retained_session_list);
+
+        mock_rm_free_op_expect_client = 0xc550U;
+        mock_rm_free_op_seq_len = 1U; mock_rm_free_op_seq_idx = 0U;
+        mock_rm_free_op_seq[0] = 0U;
+        mock_rm_free_op_status = 0x33U;
+        dma_before = mock_dma_free_calls;
+        vrr_before = mock_vrr_teardown_calls;
+        pwr_before = mock_pwr_off_calls;
+        free_ops_before = mock_rm_free_op_calls;
+        mock_exit_ev_n = 0U;
+        kms_vrr_drain_and_park_at_exit();
+        mock_rm_free_op_seq_len = 0U;
+        mock_rm_free_op_expect_client = 0U;
+        mock_rm_free_op_status = 0U;
+        assert(mock_rm_free_op_calls == free_ops_before + 1U);
+        assert(mock_dma_free_calls == dma_before + 1 &&
+               mock_dma_freed_handles[dma_before] == ls4_handle);
+        assert(count_parked_dma(0x55U) == 0U);
+        assert(!nv_rs_modeset_vrr_has_unquiesced(0x55U));
+        assert(mock_vrr_teardown_calls == vrr_before + 1 &&
+               mock_pwr_off_calls == pwr_before + 1);
+        {
+            u32 k, pwr_551 = 0U;
+            for (k = 0U; k < mock_exit_ev_n; k++) {
+                if (mock_exit_ev_type[k] == EXIT_EV_PWR &&
+                    mock_exit_ev_dpy[k] == 0x551U)
+                    pwr_551++;
+            }
+            assert(pwr_551 == 1U);
+        }
+        assert(count_core_parked(0x55U) == 0U);
     }
 
     /* 6. Finding 4 regression: retained LUT DMA buffers, head LUT VRAM tokens,
@@ -9105,6 +9192,7 @@ int main(void) {
         list_add_tail(&s_g->link, &nv_rs_retained_session_list);
     }
 
+    mock_rm_free_op_status = 0x65U;
     mock_oom = true;
     kms_vrr_drain_and_park_at_exit();
     mock_oom = false;
@@ -9406,6 +9494,7 @@ int main(void) {
         list_add_tail(&sess->link, &nv_rs_retained_session_list);
         {
             u32 kz_before = mock_kzalloc_calls;
+            mock_rm_free_op_status = 0x65U;
             mock_oom = true;
             kms_vrr_drain_and_park_at_exit();
             mock_oom = false;

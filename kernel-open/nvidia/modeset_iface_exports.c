@@ -663,6 +663,7 @@ void nv_rs_modeset_vrr_park_rec(struct nv_rs_modeset_parked_vrr *rec);
 bool nv_rs_modeset_vrr_take_one_ready(u32 gpu_id,
 				      struct nv_rs_modeset_parked_vrr **out_rec);
 bool nv_rs_modeset_vrr_has_unquiesced(u32 gpu_id);
+bool nv_rs_modeset_vrr_has_ready(u32 gpu_id);
 bool nv_rs_modeset_vrr_has_parked_dpy(u32 gpu_id, u32 dpy_id);
 void nv_rs_modeset_vrr_cancel_power_off(u32 gpu_id, u32 dpy_id);
 
@@ -903,6 +904,22 @@ bool nv_rs_modeset_vrr_has_unquiesced(u32 gpu_id)
 	mutex_lock(&nv_rs_parked_vrr_lock);
 	list_for_each_entry(e, &nv_rs_parked_vrr_list, link) {
 		if (e->gpu_id == gpu_id && e->h_client != 0U) {
+			found = true;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_parked_vrr_lock);
+	return found;
+}
+
+bool nv_rs_modeset_vrr_has_ready(u32 gpu_id)
+{
+	struct nv_rs_modeset_parked_vrr *e;
+	bool found = false;
+
+	mutex_lock(&nv_rs_parked_vrr_lock);
+	list_for_each_entry(e, &nv_rs_parked_vrr_list, link) {
+		if (e->gpu_id == gpu_id && e->h_client == 0U) {
 			found = true;
 			break;
 		}
@@ -1478,6 +1495,7 @@ EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
 EXPORT_SYMBOL(nv_rs_modeset_vrr_park_rec);
 EXPORT_SYMBOL(nv_rs_modeset_vrr_take_one_ready);
 EXPORT_SYMBOL(nv_rs_modeset_vrr_has_unquiesced);
+EXPORT_SYMBOL(nv_rs_modeset_vrr_has_ready);
 EXPORT_SYMBOL(nv_rs_modeset_vrr_has_parked_dpy);
 EXPORT_SYMBOL(nv_rs_modeset_vrr_cancel_power_off);
 
