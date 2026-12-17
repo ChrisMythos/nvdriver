@@ -7039,14 +7039,17 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (dev->caps.window_channel_class >= 0xc97eU) {
 			bool is_vid = commit->primary_mem &&
 				      commit->primary_mem->is_vidmem != 0;
+			u64 addr = is_vid
+				? (commit->primary_mem->vram_offset + commit->fb_offset)
+				: (commit->primary_dma_addr + commit->fb_offset);
 
-			surface_encodable = is_vid
-				? ((commit->primary_mem->vram_offset + commit->fb_offset) != 0ULL)
-				: (commit->primary_dma_addr != 0ULL &&
-				   (commit->primary_dma_addr + commit->fb_offset) != 0ULL);
+			surface_encodable = (is_vid || commit->primary_dma_addr != 0ULL) &&
+					    addr != 0ULL &&
+					    (addr & 0xfULL) == 0ULL;
 		} else {
 			surface_encodable = commit->primary_mem != NULL &&
-					    commit->primary_mem->rm_ctxdma_handle != 0U;
+					    commit->primary_mem->rm_ctxdma_handle != 0U &&
+					    (commit->fb_offset & 0xffU) == 0U;
 		}
 		if (!surface_encodable) {
 			pr_warn_ratelimited("nvidia_rs_modeset: head %u rejecting unencodable primary surface for win_class=0x%x\n",

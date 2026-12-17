@@ -3440,7 +3440,8 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 					return -EINVAL;
 				dma_addr = sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
 				if (dma_addr == 0ULL ||
-				    (dma_addr + new_state->fb->offsets[0]) == 0ULL)
+				    (dma_addr + new_state->fb->offsets[0]) == 0ULL ||
+				    ((dma_addr + new_state->fb->offsets[0]) & 0xfULL) != 0ULL)
 					return -EINVAL;
 			} else if (nv_dev->caps.window_channel_class >= 0xc97eU) {
 				u64 scanout_addr = 0ULL;
@@ -3456,10 +3457,12 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 					scanout_addr = sg_dma_address(nv_fb->nv_gem->fbdev_sgt->sgl);
 				}
 				if (scanout_addr == 0ULL ||
-				    (scanout_addr + new_state->fb->offsets[0]) == 0ULL)
+				    (scanout_addr + new_state->fb->offsets[0]) == 0ULL ||
+				    ((scanout_addr + new_state->fb->offsets[0]) & 0xfULL) != 0ULL)
 					return -EINVAL;
 			} else if (!nv_fb->nv_gem || !nv_fb->nv_gem->kms_mem ||
-				   nv_fb->nv_gem->kms_mem->rm_ctxdma_handle == 0U) {
+				   nv_fb->nv_gem->kms_mem->rm_ctxdma_handle == 0U ||
+				   (new_state->fb->offsets[0] & 0xffU) != 0U) {
 				return -EINVAL;
 			}
 		}

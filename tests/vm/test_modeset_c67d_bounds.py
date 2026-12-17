@@ -332,6 +332,9 @@ static void run_full_commit_check(u32 core_class, u32 win_class, u32 head, u32 w
     dev.core_pb.cpu_va = &core_pb_tag;
     dev.win_pb[head].cpu_va = &win_pb_tag;
     dev.win_ready[head] = true;
+    /* Distinct per-head vblank sequences so head-1 commits prove they sample head 1 (not head 0). */
+    for (u32 h = 0U; h < NV_RS_KMS_MAX_HEADS; h++)
+        dev.heads[h].hw_vblank_seq.counter = (s64)(100U + h * 37U);
 
     c.head = head; c.enable = 1U; c.dpy_id = 0x1000U << head; c.connector_type = NV_RS_KMS_CONN_HDMI;
     c.sor_index = head; c.fb_format = 8U;
@@ -367,6 +370,7 @@ static void run_full_commit_check(u32 core_class, u32 win_class, u32 head, u32 w
     memset(win_update_first_kickoff_seq, 0, sizeof(win_update_first_kickoff_seq));
 
     assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
+    assert(c.primary_submitted == 1U && c.hw_vblank_seq == (u64)(100U + head * 37U));
     assert(core_update_writes == 1U && core_update_payload == 0x1U &&
            core_update_put > 0U && core_update_put <= core_kicked_put);
 
@@ -389,7 +393,12 @@ static void run_full_commit_check(u32 core_class, u32 win_class, u32 head, u32 w
     assert(win_storage_writes == 1U && win_storage_payload == expect_storage);
     assert(win_update_writes == 1U && win_update_payload == 0x1U &&
            win_storage_put > 0U && win_storage_put < win_update_put &&
-           win_update_put <= win_kicked_put[head]);
+           win_update_put <= win_kicked_put[head] &&
+           win_kicked_put[head] == dev.win_put[head]);
+    for (u32 h = 0U; h < NV_RS_KMS_MAX_HEADS; h++) {{
+        if (h != head)
+            assert(win_kickoff_seq[h] == 0U && win_kicked_put[h] == 0U);
+    }}
 
     /* Verify HBLANK_DELAY across every head address and zero payload inside submitted Core packet. */
     assert(hblank_delay_other_writes == 0U);
@@ -628,6 +637,7 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {{
         core_kick_seq = ++core_seq;
     }}
 }}
+static bool mock_core_idle_fail = false;
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
     uintptr_t off = (uintptr_t)c - (uintptr_t)mock_bar0_dummy;
     if (off == 0x10000U) {{
@@ -639,6 +649,8 @@ static bool nvdisp_pb_wait_idle(void *c, u32 put) {{
     }}
     if (off == 0U) {{
         if (!saw_core_kick || put == 0U || put != core_kicked_put)
+            return false;
+        if (mock_core_idle_fail)
             return false;
         saw_core_idle_ok = true;
         core_idle_put = put;
@@ -815,6 +827,40 @@ int main(void) {{
     for (u32 si = 0U; si < mock_sleep_calls; si++)
         assert(mock_sleep_a[si] == 500U && mock_sleep_b[si] == 1000U);
 
+    /* 4. PRRT_kwDOV-kH5s7FXX0X: Valid Window blank + Core kickoff whose Core idle wait times out
+     * MUST return false, preserve hw_win_blanked, hw_scanout_armed, and hw_sor_claimed, and leave
+     * detached_heads_since_reclaim clear; retry with Core idle succeeding sets the reclaim bit! */
+    dev.win_put[0] = 0U;
+    dev.core_put = 0U;
+    dev.detached_heads_since_reclaim = 0U;
+    dev.heads[0].hw_active = true;
+    dev.heads[0].hw_scanout_armed = true;
+    dev.heads[0].hw_win_blanked = false;
+    dev.heads[0].hw_sor = 1U;
+    dev.heads[0].hw_sor_proto = 8U;
+    dev.heads[0].hw_sor_claimed = true;
+    mock_armed_reads_before_zero = 1U;
+    mock_armed_read_count = 0U;
+    mock_armed_stuck = false;
+    saw_win_kick = false; win_kicked_put = 0U; win_packet_start_put = 0U;
+    win_ctx_zero_put = 0U; win_off_zero_put = 0U; win_ctrl_zero_put = 0U;
+    win_update_count = 0U; win_update_payload = 0xffffffffU; win_update_put = 0U;
+    win_iso0_nonzero = false; saw_valid_win_blank_packet = false; win_valid_blank_put = 0U;
+    saw_win_idle_ok = false; win_idle_put = 0U;
+    saw_core_kick = false; core_kicked_put = 0U; core_update_writes = 0U;
+    saw_core_idle_ok = false; core_idle_put = 0U;
+    mock_core_idle_fail = true;
+    assert(!kms_hw_detach_head_core(&dev, 0U));
+    assert(saw_win_kick && saw_win_idle_ok && saw_core_kick && !saw_core_idle_ok);
+    assert(dev.heads[0].hw_win_blanked && dev.heads[0].hw_scanout_armed && dev.heads[0].hw_sor_claimed);
+    assert((dev.detached_heads_since_reclaim & 1U) == 0U);
+    mock_core_idle_fail = false;
+    saw_win_kick = false; saw_core_kick = false; saw_core_idle_ok = false;
+    assert(kms_hw_detach_head_core(&dev, 0U));
+    assert(!saw_win_kick && saw_core_kick && saw_core_idle_ok);
+    assert(!dev.heads[0].hw_win_blanked && !dev.heads[0].hw_scanout_armed && !dev.heads[0].hw_sor_claimed);
+    assert((dev.detached_heads_since_reclaim & 1U) == 1U);
+
     /* 4. Stuck ISO0 value 0x00010000 (zero low halfword) must also fail detach with zero
      * Core pushes and obey the exact 200-request / 500-1000 us sleep budget. */
     dev.win_put[0] = 0U;
@@ -853,6 +899,40 @@ int main(void) {{
     assert(mock_sleep_calls == 200U);
     for (u32 si = 0U; si < mock_sleep_calls; si++)
         assert(mock_sleep_a[si] == 500U && mock_sleep_b[si] == 1000U);
+
+    /* 4. PRRT_kwDOV-kH5s7FXX0X: Valid Window blank + Core kickoff whose Core idle wait times out
+     * MUST return false, preserve hw_win_blanked, hw_scanout_armed, and hw_sor_claimed, and leave
+     * detached_heads_since_reclaim clear; retry with Core idle succeeding sets the reclaim bit! */
+    dev.win_put[0] = 0U;
+    dev.core_put = 0U;
+    dev.detached_heads_since_reclaim = 0U;
+    dev.heads[0].hw_active = true;
+    dev.heads[0].hw_scanout_armed = true;
+    dev.heads[0].hw_win_blanked = false;
+    dev.heads[0].hw_sor = 1U;
+    dev.heads[0].hw_sor_proto = 8U;
+    dev.heads[0].hw_sor_claimed = true;
+    mock_armed_reads_before_zero = 1U;
+    mock_armed_read_count = 0U;
+    mock_armed_stuck = false;
+    saw_win_kick = false; win_kicked_put = 0U; win_packet_start_put = 0U;
+    win_ctx_zero_put = 0U; win_off_zero_put = 0U; win_ctrl_zero_put = 0U;
+    win_update_count = 0U; win_update_payload = 0xffffffffU; win_update_put = 0U;
+    win_iso0_nonzero = false; saw_valid_win_blank_packet = false; win_valid_blank_put = 0U;
+    saw_win_idle_ok = false; win_idle_put = 0U;
+    saw_core_kick = false; core_kicked_put = 0U; core_update_writes = 0U;
+    saw_core_idle_ok = false; core_idle_put = 0U;
+    mock_core_idle_fail = true;
+    assert(!kms_hw_detach_head_core(&dev, 0U));
+    assert(saw_win_kick && saw_win_idle_ok && saw_core_kick && !saw_core_idle_ok);
+    assert(dev.heads[0].hw_win_blanked && dev.heads[0].hw_scanout_armed && dev.heads[0].hw_sor_claimed);
+    assert((dev.detached_heads_since_reclaim & 1U) == 0U);
+    mock_core_idle_fail = false;
+    saw_win_kick = false; saw_core_kick = false; saw_core_idle_ok = false;
+    assert(kms_hw_detach_head_core(&dev, 0U));
+    assert(!saw_win_kick && saw_core_kick && saw_core_idle_ok);
+    assert(!dev.heads[0].hw_win_blanked && !dev.heads[0].hw_scanout_armed && !dev.heads[0].hw_sor_claimed);
+    assert((dev.detached_heads_since_reclaim & 1U) == 1U);
     return 0;
 }}
 """

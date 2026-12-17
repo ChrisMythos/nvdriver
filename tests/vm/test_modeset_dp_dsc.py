@@ -5051,6 +5051,24 @@ int main(void) {{
         assert(kms_hw_commit_head(&dev, &c) == -EINVAL);
         assert(c.primary_submitted == 0U && win_kickoff_calls == win_before);
 
+        /* PRRT_kwDOV-kH5s7FXXz5: reject unrepresentable framebuffer offsets before Window UPDATE:
+         * C57E requires 256-byte alignment (fb_offset >> 8), C97E requires 16-byte final address. */
+        dev.caps.window_channel_class = 0xc57eU;
+        c.primary_mem = &mem_ok; c.primary_dma_addr = 0ULL; c.fb_offset = 128U;
+        win_before = win_kickoff_calls;
+        assert(kms_hw_commit_head(&dev, &c) == -EINVAL);
+        assert(c.primary_submitted == 0U && win_kickoff_calls == win_before);
+        c.fb_offset = 256U;
+        assert(kms_hw_commit_head(&dev, &c) == 0 && c.primary_submitted == 1U);
+        dev.caps.window_channel_class = 0xc97eU;
+        c.primary_mem = &mem_ok; c.primary_dma_addr = 0ULL; c.fb_offset = 8U;
+        win_before = win_kickoff_calls;
+        assert(kms_hw_commit_head(&dev, &c) == -EINVAL);
+        assert(c.primary_submitted == 0U && win_kickoff_calls == win_before);
+        c.fb_offset = 16U;
+        assert(kms_hw_commit_head(&dev, &c) == 0 && c.primary_submitted == 1U);
+        c.fb_offset = 0U;
+
         /* Pre-submission hardware vblank capture (PRRT_kwDOV-kH5s7Dw-0K):
          * Hard-IRQ captures vblank 56 while threaded delivery has not yet advanced
          * heads[0].hw_vblank_seq past 55. Submission returns capture seq 56 (not 55),
@@ -5975,16 +5993,20 @@ int main(void) {{
     dev.heads[1].hw_active = false;
     dev.heads[1].hw_sor_claimed = false;
     dev.heads[0].hw_active = true;
+    dev.heads[0].hw_scanout_armed = true;
     dev.heads[0].hw_sor = 2U;
     dev.heads[0].hw_sor_proto = NVDISP_SOR_PROTO_DP_A;
     dev.heads[0].hw_sor_claimed = true;
     dev.heads[0].hw_win_blanked = false;
+    dev.detached_heads_since_reclaim = 0U;
     mock_win_armed_val = 0U;
     mock_core_idle_ok = false;
     op_n = 0U;
     assert(!kms_hw_detach_head_core(&dev, 0U));
     assert(dev.heads[0].hw_win_blanked);
+    assert(dev.heads[0].hw_scanout_armed);
     assert(dev.heads[0].hw_sor_claimed);
+    assert((dev.detached_heads_since_reclaim & 1U) == 0U);
     {{
         u32 retry_core_put_before = dev.core_put;
         int retry_sor_clear_idx = -1;
@@ -5998,7 +6020,9 @@ int main(void) {{
         op_n = 0U;
         assert(kms_hw_detach_head_core(&dev, 0U));
         assert(!dev.heads[0].hw_win_blanked);
+        assert(!dev.heads[0].hw_scanout_armed);
         assert(!dev.heads[0].hw_sor_claimed);
+        assert((dev.detached_heads_since_reclaim & 1U) == 1U);
         assert(mock_core_upd_put > retry_core_put_before &&
                mock_core_kicked_put >= mock_core_upd_put &&
                dev.core_put >= mock_core_upd_put);

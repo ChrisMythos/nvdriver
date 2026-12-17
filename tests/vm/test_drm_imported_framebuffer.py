@@ -193,6 +193,24 @@ int main(void) {
         native_ok.kms_mem = &mem_vram_zero;
         assert(nv_rs_plane_atomic_check(&p_c97e, &st) == -EINVAL);
         native_ok.kms_mem = &mem_ok;
+        /* PRRT_kwDOV-kH5s7FXXz5: reject unrepresentable plane offsets at atomic_check! */
+        fb_native_ok->offsets[0] = 128U;
+        assert(nv_rs_plane_atomic_check(&p_c57e, &st) == -EINVAL);
+        assert(nv_rs_plane_atomic_check(&p_c97e, &st) == 0);
+        fb_native_ok->offsets[0] = 256U;
+        assert(nv_rs_plane_atomic_check(&p_c57e, &st) == 0);
+        fb_native_ok->offsets[0] = 8U;
+        assert(nv_rs_plane_atomic_check(&p_c57e, &st) == -EINVAL);
+        assert(nv_rs_plane_atomic_check(&p_c97e, &st) == -EINVAL);
+        fb_native_ok->offsets[0] = 16U;
+        assert(nv_rs_plane_atomic_check(&p_c97e, &st) == 0);
+        fb_native_ok->offsets[0] = 0U;
+        st.plane.fb = fb_prime_ok;
+        fb_prime_ok->offsets[0] = 8U;
+        assert(nv_rs_plane_atomic_check(&p_c97e, &st) == -EINVAL);
+        fb_prime_ok->offsets[0] = 16U;
+        assert(nv_rs_plane_atomic_check(&p_c97e, &st) == 0);
+        fb_prime_ok->offsets[0] = 0U;
 
         drm_gem_object_put(fb_prime_ok->obj[0]); free(fb_prime_ok);
         drm_gem_object_put(fb_prime_zero->obj[0]); free(fb_prime_zero);
@@ -439,7 +457,25 @@ struct drm_device {
 };
 
 static int vblank_refs = 0;
-static bool mock_vblank_enabled = false;
+static struct drm_crtc *vblank_slots[4];
+static bool mock_vblank_enabled_slot[4];
+static int vblank_refs_slot[4];
+static int vblank_slot_for(struct drm_crtc *crtc) {
+    assert(crtc != NULL);
+    for (int i = 0; i < 4; i++) {
+        if (vblank_slots[i] == crtc)
+            return i;
+        if (vblank_slots[i] == NULL) {
+            vblank_slots[i] = crtc;
+            return i;
+        }
+    }
+    assert(0);
+    return 0;
+}
+static int vblank_refs_for(struct drm_crtc *crtc) {
+    return vblank_refs_slot[vblank_slot_for(crtc)];
+}
 static u64 mock_hw_vblank_seq = 100ULL;
 static int crtc_cleanup_calls = 0;
 static int commit_calls = 0;
@@ -469,21 +505,23 @@ static void drm_framebuffer_put(struct drm_framebuffer *fb) {
     fb->refs--;
 }
 static void drm_crtc_vblank_on(struct drm_crtc *crtc) {
-    (void)crtc; mock_vblank_enabled = true;
+    mock_vblank_enabled_slot[vblank_slot_for(crtc)] = true;
 }
 static void drm_crtc_vblank_off(struct drm_crtc *crtc) {
-    (void)crtc; mock_vblank_enabled = false;
+    mock_vblank_enabled_slot[vblank_slot_for(crtc)] = false;
 }
 static void drm_crtc_cleanup(struct drm_crtc *crtc) { (void)crtc; crtc_cleanup_calls++; }
 static int drm_crtc_vblank_get(struct drm_crtc *crtc) {
-    (void)crtc;
-    if (!mock_vblank_enabled) return -EINVAL;
+    int slot = vblank_slot_for(crtc);
+    if (!mock_vblank_enabled_slot[slot]) return -EINVAL;
+    vblank_refs_slot[slot]++;
     vblank_refs++;
     return 0;
 }
 static void drm_crtc_vblank_put(struct drm_crtc *crtc) {
-    (void)crtc;
-    assert(vblank_refs > 0);
+    int slot = vblank_slot_for(crtc);
+    assert(vblank_refs_slot[slot] > 0 && vblank_refs > 0);
+    vblank_refs_slot[slot]--;
     vblank_refs--;
 }
 static void drm_crtc_arm_vblank_event(struct drm_crtc *crtc, struct drm_pending_vblank_event *e) {
@@ -537,6 +575,12 @@ static void mock_retain_scanout_backing(struct nv_rs_kms_device *dev,
     (void)mem;
     retain_backing_calls++;
     if (dma_sgt_io && *dma_sgt_io) {
+        if (tracked_prime_fb) {
+            /* fbdev_sgt backing transfer MUST occur while the FB still holds a live ref. */
+            assert(tracked_prime_fb->refs > 0);
+            if (op_log_len < 16)
+                op_log[op_log_len++] = OP_TRANSFER;
+        }
         last_retained_fbdev_sgt = *dma_sgt_io;
         last_retained_dma_dev = dma_dev;
         *dma_sgt_io = NULL;
@@ -722,7 +766,7 @@ int main(void) {
     new_ps.fb = &fb2.base;
     new_cs.fb = NULL;
     mock_commit_rc = 0;
-    mock_vblank_enabled = false;
+    drm_crtc_vblank_off(&nv_dev.crtcs[0].base);
     nv_rs_crtc_atomic_enable(&nv_dev.crtcs[0].base, &st);
     nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
     assert(list_empty(&nv_dev.crtcs[0].pending_quiesce_fbs[0]));
@@ -768,7 +812,7 @@ int main(void) {
     assert(fb1.retire[0][0].retained && fb1.base.refs == 3);
     old_crtc_st.active = false;
     mock_commit_rc = 0;
-    mock_vblank_enabled = false;
+    drm_crtc_vblank_off(&nv_dev.crtcs[0].base);
     nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
     assert(list_empty(&nv_dev.crtcs[0].pending_quiesce_fbs[0]));
     assert(!list_empty(&nv_dev.crtcs[0].retiring_fbs) && vblank_refs == 0);
@@ -1007,11 +1051,20 @@ int main(void) {
     mock_commit_rc = 0;
     nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
     nv_rs_crtc_atomic_flush(&nv_dev.crtcs[1].base, &st);
-    assert(fb1.retire[0][0].queued && fb1.retire[1][0].queued && fb1.base.refs == 2 && vblank_refs == 2);
+    assert(fb1.retire[0][0].queued && fb1.retire[1][0].queued && fb1.base.refs == 2 &&
+           vblank_refs == 2 &&
+           vblank_refs_for(&nv_dev.crtcs[0].base) == 1 &&
+           vblank_refs_for(&nv_dev.crtcs[1].base) == 1);
     nv_rs_crtc_atomic_disable(&nv_dev.crtcs[0].base, &st);
-    assert(!fb1.retire[0][0].queued && fb1.retire[1][0].queued && fb1.base.refs == 1 && vblank_refs == 1);
+    assert(!fb1.retire[0][0].queued && fb1.retire[1][0].queued && fb1.base.refs == 1 &&
+           vblank_refs == 1 &&
+           vblank_refs_for(&nv_dev.crtcs[0].base) == 0 &&
+           vblank_refs_for(&nv_dev.crtcs[1].base) == 1);
     nv_rs_crtc_atomic_disable(&nv_dev.crtcs[1].base, &st);
-    assert(!fb1.retire[1][0].queued && fb1.base.refs == 0 && fb3.base.refs == 1 && vblank_refs == 0);
+    assert(!fb1.retire[1][0].queued && fb1.base.refs == 0 && fb3.base.refs == 1 &&
+           vblank_refs == 0 &&
+           vblank_refs_for(&nv_dev.crtcs[0].base) == 0 &&
+           vblank_refs_for(&nv_dev.crtcs[1].base) == 0);
 
     /* 5e. Pre-submission captured vblank delivered AFTER replacement submission (PRRT_kwDOV-kH5s7Dw-0K):
      * Hard-IRQ captured vblank N+1 before submission while DRM still holds hw_vblank_seq == N.
@@ -1110,9 +1163,14 @@ int main(void) {
         mock_commit_rc = 0;
         mock_hw_vblank_seq = 500ULL;
         nv_dev.crtcs[0].hw_vblank_seq = 500ULL;
-        mock_vblank_enabled = true;
+        drm_crtc_vblank_on(&nv_dev.crtcs[0].base);
         nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
         assert(list_empty(&nv_dev.crtcs[0].pending_quiesce_fbs[0]));
+        assert(fb1.base.refs == 1 && fb2.base.refs == 1 && fb3.base.refs == 1 && vblank_refs == 3);
+        /* Sequence 501 (first vblank) MUST NOT retire any of A, B, or C! */
+        mock_hw_vblank_seq = 501ULL;
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+        assert(!nv_dev.crtcs[0].retire_work.pending);
         assert(fb1.base.refs == 1 && fb2.base.refs == 1 && fb3.base.refs == 1 && vblank_refs == 3);
         mock_hw_vblank_seq = 502ULL;
         nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
@@ -1194,9 +1252,15 @@ int main(void) {
         mock_commit_cursor_submitted = 0U;
         mock_hw_vblank_seq = 600ULL;
         nv_dev.crtcs[0].hw_vblank_seq = 600ULL;
-        mock_vblank_enabled = true;
+        drm_crtc_vblank_on(&nv_dev.crtcs[0].base);
         nv_rs_crtc_atomic_flush(&nv_dev.crtcs[0].base, &st);
         assert(list_empty(&nv_dev.crtcs[0].pending_quiesce_fbs[1]));
+        assert(cur_fb.base.refs == 1 && cur_fb2.base.refs == 1 && vblank_refs == 4);
+        /* Sequence 601 (first vblank) MUST NOT retire either cursor X or cursor Y! */
+        mock_hw_vblank_seq = 601ULL;
+        nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
+        assert(!nv_dev.crtcs[0].retire_work.pending);
+        assert(cur_fb.base.refs == 1 && cur_fb2.base.refs == 1 && vblank_refs == 4);
         mock_hw_vblank_seq = 602ULL;
         nv_rs_crtc_vblank_notify_retire(&nv_dev.crtcs[0], true, mock_hw_vblank_seq);
         assert(nv_dev.crtcs[0].retire_work.pending);
@@ -1269,9 +1333,13 @@ int main(void) {
         drm_framebuffer_put(&fb1.base);
         last_retained_fbdev_sgt = NULL;
         last_retained_dma_dev = NULL;
+        op_log_len = 0;
+        tracked_prime_fb = &fb1.base;
         nv_rs_drm_drain_pending_quiesce_fbs(&nv_dev);
+        tracked_prime_fb = NULL;
         assert(gem1.fbdev_sgt == NULL);
         assert(last_retained_fbdev_sgt == &fbdev_sgt && last_retained_dma_dev == &fake_pdev.dev);
+        assert(op_log_len >= 2 && op_log[0] == OP_TRANSFER && op_log[op_log_len - 1] == OP_FB_PUT);
         assert(fb1.base.refs == 0);
         nv_dev.pdev = NULL;
     }
