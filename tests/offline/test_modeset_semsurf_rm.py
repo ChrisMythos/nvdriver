@@ -30,6 +30,8 @@ class ModesetSemSurfRmTests(unittest.TestCase):
                 "static void kms_semsurf_rm_callback_ex(",
                 "static void kms_semsurf_destroy(",
                 "static u64 kms_semsurf_read(",
+                "static void kms_semsurf_sw_collect_ready_locked(",
+                "static void kms_semsurf_dispatch_ready(",
                 "static int kms_semsurf_signal(",
                 "static int kms_semsurf_register_waiter(",
                 "static bool kms_semsurf_cancel_waiter(",
@@ -112,10 +114,12 @@ struct nv_rs_kms_semsurf_waiter {
     unsigned long id;
     u64 index;
     u64 wait_value;
+    u64 new_value;
     nv_rs_kms_semsurf_cb_t cb;
     void *ctx;
     bool armed;
     bool rm_backed;
+    bool has_new_value;
 };
 static atomic_long_t nv_rs_kms_waiter_id_gen = ATOMIC_LONG_INIT(0);
 struct nv_rs_kms_semsurf {

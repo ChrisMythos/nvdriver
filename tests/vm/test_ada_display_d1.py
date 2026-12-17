@@ -795,9 +795,9 @@ int run_tests(void) {
         self.assertIn("flush_workqueue(nv_rs_fence_wq)", close_fn)
         self.assertIn("nv_rs_cancel_active_fences(NULL);", exit_fn)
 
-        # D1b EGL scanout: do not advertise supports_semsurf on real PCI GPUs without 0x00da HW semsurf
+        # D1b EGL scanout: advertise supports_semsurf on all GPUs (0x00da0003 semsurf_wait_and_signal)
         dev_info_fn = extract_function(drm, "static int nv_rs_ioctl_get_dev_info(")
-        self.assertIn("p->supports_semsurf = (nv_dev->gpu_id == 0) ? 1 : 0;", dev_info_fn)
+        self.assertIn("p->supports_semsurf = 1;", dev_info_fn)
 
         # R620 ALLOC_MEMORY v30_0A wired in Ga10xGpu::rm_alloc_memory_contiguous
         ga10x_rs = (ROOT / "src" / "nvidia" / "kernel" / "ga10x.rs").read_text(encoding="utf-8")
@@ -1652,6 +1652,7 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *d, 
 static void kms_semsurf_destroy(struct nv_rs_kms_device *d, struct nv_rs_kms_semsurf *s) {{ (void)d; (void)s; }}
 static u64 kms_semsurf_read(struct nv_rs_kms_semsurf *s, u64 i) {{ (void)s; (void)i; return 0; }}
 static int kms_semsurf_signal(struct nv_rs_kms_semsurf *s, u64 i, u64 v) {{ (void)s; (void)i; (void)v; return 0; }}
+static int kms_semsurf_wait_and_signal(struct nv_rs_kms_semsurf *s, u64 i, u64 w, u64 v) {{ (void)s; (void)i; (void)w; (void)v; return 0; }}
 static int kms_semsurf_register_waiter(struct nv_rs_kms_semsurf *s, u64 i, u64 v, nv_rs_kms_semsurf_cb_t cb, void *ctx, struct nv_rs_kms_semsurf_waiter **o) {{ (void)s; (void)i; (void)v; (void)cb; (void)ctx; (void)o; return 0; }}
 static bool kms_semsurf_cancel_waiter(struct nv_rs_kms_semsurf *s, struct nv_rs_kms_semsurf_waiter *w) {{ (void)s; (void)w; return false; }}
 static int kms_grant_permissions(struct nv_rs_kms_device *d, u64 i, s32 f, u32 p, u32 t) {{ (void)d; (void)i; (void)f; (void)p; (void)t; return 0; }}
@@ -1686,7 +1687,7 @@ int run_ops_test(void) {{
     if (nv_rs_kms_get_ops_v2(&ops, NV_RS_KMS_ABI_VERSION, sizeof(ops), sizeof(struct nv_rs_kms_head_commit)) != 0) return 4;
     if (ops.abi_version != NV_RS_KMS_ABI_VERSION || ops.ops_size != (u32)sizeof(ops) ||
         ops.readonly_probe != 1U || !ops.prepare_scanout || !ops.import_dmabuf_dma || !ops.quiesce_device ||
-        !ops.wait_head_latched || !ops.poll_head_latched || !ops.abandon_memory)
+        !ops.wait_head_latched || !ops.poll_head_latched || !ops.abandon_memory || !ops.semsurf_wait_and_signal)
         return 5;
     {{
         bool eff_ro = false;
@@ -5170,7 +5171,8 @@ static struct nv_rs_kms_retained_dsc_cleanup
     nv_rs_retained_dsc_cleanups[NV_RS_KMS_MAX_RETAINED_DSC];
 static bool nv_rs_sysfs_nvidia_modeset_linked = false;
 static bool nv_rs_modeset_compat_registered = false;
-static int nv_rs_modeset_misc, nv_rs_modeset_compat_misc;
+static int nv_rs_modeset_misc;
+static void nv_rs_modeset_unregister_compat(void) {{}}
 static void *nv_rs_kms_wq = NULL;
 struct {{ struct {{ struct {{ void *parent; }} kobj; }} mkobj; }} this_mod;
 #define THIS_MODULE (&this_mod)

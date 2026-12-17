@@ -577,6 +577,9 @@ struct nv_rs_kms_ops {
 	int (*poll_win_idle)(struct nv_rs_kms_device *dev, u32 head);
 	int (*get_dp_link_bad_mask)(struct nv_rs_kms_device *dev,
 				    u32 *out_bad_mask);
+	int (*semsurf_wait_and_signal)(struct nv_rs_kms_semsurf *ss,
+				       u64 index, u64 wait_value,
+				       u64 new_value);
 };
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,

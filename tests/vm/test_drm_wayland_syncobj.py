@@ -2588,6 +2588,8 @@ int main(void) {
                 extract_function(source, "static void kms_semsurf_rm_callback_ex("),
                 extract_function(source, "static void kms_semsurf_destroy("),
                 extract_function(source, "static u64 kms_semsurf_read("),
+                extract_function(source, "static void kms_semsurf_sw_collect_ready_locked("),
+                extract_function(source, "static void kms_semsurf_dispatch_ready("),
                 extract_function(source, "static int kms_semsurf_signal("),
                 extract_function(source, "static int kms_semsurf_register_waiter("),
                 extract_function(source, "static bool kms_semsurf_cancel_waiter("),
@@ -2738,10 +2740,12 @@ struct nv_rs_kms_semsurf_waiter {
     unsigned long id;
     u64 index;
     u64 wait_value;
+    u64 new_value;
     nv_rs_kms_semsurf_cb_t cb;
     void *ctx;
     bool armed;
     bool rm_backed;
+    bool has_new_value;
 };
 struct nv_rs_kms_semsurf {
     spinlock_t lock;
@@ -8106,11 +8110,10 @@ static struct { struct { struct { void *parent; } kobj; } mkobj; } mock_this_mod
 #define THIS_MODULE (&mock_this_module)
 static bool nv_rs_sysfs_nvidia_modeset_linked = false;
 static bool nv_rs_modeset_compat_registered = false;
-static int nv_rs_modeset_compat_misc = 0;
 static int nv_rs_modeset_misc = 0;
 static void *nv_rs_kms_wq = NULL;
 static int mock_exit_bar1_unreg = 0, mock_exit_cb_unreg = 0, mock_exit_sysfs_rm = 0;
-static int mock_exit_misc_dereg = 0, mock_exit_wq_destroy = 0, mock_exit_retire_sess = 0;
+static int mock_exit_compat_unreg = 0, mock_exit_misc_dereg = 0, mock_exit_wq_destroy = 0, mock_exit_retire_sess = 0;
 static void nv_rs_modeset_register_bar1_revoke(void *fn) { assert(fn == NULL); mock_exit_bar1_unreg++; }
 static void nv_rs_modeset_set_callbacks(void *cb) { assert(cb == NULL); mock_exit_cb_unreg++; }
 static void sysfs_remove_link(void *p, const char *n) { (void)p; (void)n; mock_exit_sysfs_rm++; }
@@ -8119,6 +8122,7 @@ static void kms_retire_retained_devices(u32 g, bool b) { (void)g; (void)b; }
 static void kms_park_retained_device(struct nv_rs_kms_device *d) { (void)d; }
 static bool readonly_probe = false;
 static LIST_HEAD(nv_rs_kms_retained_devices);
+static void nv_rs_modeset_unregister_compat(void) { mock_exit_compat_unreg++; }
 static void misc_deregister(int *m) { (void)m; mock_exit_misc_dereg++; }
 static void destroy_workqueue(void *wq) { (void)wq; mock_exit_wq_destroy++; }
 
@@ -9504,7 +9508,8 @@ int main(void) {
 
         assert(mock_exit_bar1_unreg == 1 && mock_exit_cb_unreg == 1 &&
                mock_exit_sysfs_rm == 1 && mock_exit_retire_sess == 1 &&
-               mock_exit_misc_dereg == 2 && mock_exit_wq_destroy == 1);
+               mock_exit_compat_unreg == 1 && mock_exit_misc_dereg == 1 &&
+               mock_exit_wq_destroy == 1);
         assert(!nv_rs_sysfs_nvidia_modeset_linked && !nv_rs_modeset_compat_registered && nv_rs_kms_wq == NULL);
         /* PRRT_kwDOV-kH5s7FAtmf: verify all three handles (h_root, h_parent, h_old) on exit-side root FREE. */
         assert(mock_rm_free_status_calls == free_st_before + 1U &&
@@ -9676,6 +9681,7 @@ struct nv_rs_semsurf_wait_cb {
     struct nv_rs_gem_object *ctx_gem;
     u64 ctx_gen;
     u64 index;
+    u64 pre_wait_value;
     u64 post_wait_value;
     bool fired;
     bool drop_only;
@@ -9754,6 +9760,7 @@ static int mock_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 idx, u64 val) {
 
 static struct {
     int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
+    int (*semsurf_wait_and_signal)(struct nv_rs_kms_semsurf *, u64, u64, u64);
 } nv_kms = { .semsurf_signal = mock_semsurf_signal };
 """
         cases = r"""
@@ -9815,7 +9822,7 @@ int main(void) {
     assert(queued_wq_work == &wcb->signal_work);
     /* Inline -ENOENT path drains pending first, then signals val=1. */
     nv_rs_semsurf_drain_pending(&gem);
-    assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 1) == 0);
+    assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 0, 1) == 0);
     assert(signaled_log_n == 2 && signaled_log[0] == 5 && signaled_log[1] == 1);
     /* Deferred worker runs later on empty list and drops its worker ref cleanly. */
     nv_rs_semsurf_wait_cb_work(queued_wq_work);
@@ -9854,7 +9861,7 @@ int main(void) {
     gem.fence_ctx_closing = true;
     mock_signal_calls = 0;
     mock_eagain_budget = 20;
-    assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 77) == -EAGAIN);
+    assert(nv_rs_semsurf_signal_retry(&gem, &ss, 3, 0, 77) == -EAGAIN);
     assert(mock_signal_calls == 1);
     mock_eagain_budget = 0;
 
@@ -10142,6 +10149,7 @@ struct nv_rs_semsurf_wait_cb {
     struct nv_rs_gem_object *ctx_gem;
     u64 ctx_gen;
     u64 index;
+    u64 pre_wait_value;
     u64 post_wait_value;
     bool fired;
     bool drop_only;
@@ -10386,6 +10394,7 @@ static struct {
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);
     int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
+    int (*semsurf_wait_and_signal)(struct nv_rs_kms_semsurf *, u64, u64, u64);
 } nv_kms = {
     .semsurf_register_waiter = mock_semsurf_register_waiter,
     .semsurf_cancel_waiter = mock_semsurf_cancel_waiter,
@@ -10955,6 +10964,7 @@ struct nv_rs_semsurf_wait_cb {
     struct nv_rs_gem_object *ctx_gem;
     u64 ctx_gen;
     u64 index;
+    u64 pre_wait_value;
     u64 post_wait_value;
     bool fired;
     bool drop_only;
@@ -11239,6 +11249,7 @@ static struct {
     bool (*semsurf_cancel_waiter)(struct nv_rs_kms_semsurf *,
                                   struct nv_rs_kms_semsurf_waiter *);
     int (*semsurf_signal)(struct nv_rs_kms_semsurf *, u64, u64);
+    int (*semsurf_wait_and_signal)(struct nv_rs_kms_semsurf *, u64, u64, u64);
 } nv_kms = {
     .semsurf_register_waiter = mock_semsurf_register_waiter,
     .semsurf_cancel_waiter = mock_semsurf_cancel_waiter,

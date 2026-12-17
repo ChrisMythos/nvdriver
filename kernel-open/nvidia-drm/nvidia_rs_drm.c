@@ -652,6 +652,7 @@ struct nv_rs_semsurf_wait_cb {
 	struct nv_rs_gem_object *ctx_gem;
 	u64 ctx_gen;
 	u64 index;
+	u64 pre_wait_value;
 	u64 post_wait_value;
 	bool fired;
 	bool drop_only;
@@ -1802,14 +1803,23 @@ static void nv_rs_semsurf_drop_queued(struct nv_rs_gem_object *ctx_gem)
 
 static int nv_rs_semsurf_signal_retry(struct nv_rs_gem_object *ctx_gem,
 				      struct nv_rs_kms_semsurf *semsurf,
-				      u64 index, u64 value)
+				      u64 index, u64 pre_wait_value,
+				      u64 post_wait_value)
 {
 	int attempt, rc = -EINVAL;
 
-	if (!semsurf || !nv_kms.semsurf_signal)
+	if (!semsurf)
+		return -EINVAL;
+	if (!nv_kms.semsurf_wait_and_signal && !nv_kms.semsurf_signal)
 		return -EINVAL;
 	for (attempt = 0; attempt < 20; attempt++) {
-		rc = nv_kms.semsurf_signal(semsurf, index, value);
+		rc = (nv_kms.semsurf_wait_and_signal &&
+		      pre_wait_value < post_wait_value)
+			     ? nv_kms.semsurf_wait_and_signal(semsurf, index,
+							      pre_wait_value,
+							      post_wait_value)
+			     : nv_kms.semsurf_signal(semsurf, index,
+						     post_wait_value);
 		if (rc != -EAGAIN || nv_rs_drm_exiting ||
 		    (ctx_gem && READ_ONCE(ctx_gem->fence_ctx_closing)))
 			return rc;
@@ -1842,6 +1852,7 @@ static void nv_rs_semsurf_drain_pending(struct nv_rs_gem_object *ctx_gem)
 			break;
 		if (!drop_only) {
 			rc = nv_rs_semsurf_signal_retry(ctx_gem, wcb->semsurf, wcb->index,
+							wcb->pre_wait_value,
 							wcb->post_wait_value);
 			if (rc < 0) {
 				pr_err_ratelimited("nvidia_rs_drm: deferred semsurf_signal failed (rc=%d, index=%llu, val=%llu)\n",
@@ -1937,11 +1948,8 @@ static int nv_rs_ioctl_get_dev_info(struct drm_device *dev, void *data,
 		p->page_kind_generation = nv_dev->caps.page_kind_generation;
 		p->sector_layout = nv_dev->caps.sector_layout;
 		p->supports_sync_fd = 1;
-		/* Only advertise supports_semsurf on the synthetic headless/QEMU device
-		 * (gpu_id == 0) where software semsurf waits are complete; real PCI GPUs
-		 * require the 0x00da RM semaphore surface bridge (D2-Wayland) so libEGL
-		 * does not create unobservably-unsignaled SEMSURF_FENCE sync FDs. */
-		p->supports_semsurf = (nv_dev->gpu_id == 0) ? 1 : 0;
+		/* D2-Wayland (#1233) provides the 0x00da RM semaphore surface bridge on real PCI GPUs. */
+		p->supports_semsurf = 1;
 	}
 	drm_dev_exit(idx);
 	return 0;
@@ -2927,6 +2935,7 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 	wcb->ctx_gem = ctx_gem;
 	wcb->ctx_gen = ctx_gen;
 	wcb->index = ctx_gem->fence_sem_index;
+	wcb->pre_wait_value = p->pre_wait_value;
 	wcb->post_wait_value = p->post_wait_value;
 
 	drm_gem_object_get(ctx_obj);
@@ -2945,6 +2954,7 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 		} else {
 			ret = nv_rs_semsurf_signal_retry(ctx_gem, ctx_gem->semsurf,
 							 ctx_gem->fence_sem_index,
+							 p->pre_wait_value,
 							 p->post_wait_value);
 			sig_err = atomic_xchg(&ctx_gem->fence_signal_err, 0);
 			if (ret == 0 && sig_err < 0)

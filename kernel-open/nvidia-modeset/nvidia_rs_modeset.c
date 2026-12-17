@@ -14,6 +14,7 @@
  *     implementing the exact 580.178.04 `NVKMS_IOCTL_IOWR` wrapper + `poll()`.
  */
 #include <linux/atomic.h>
+#include <linux/cdev.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-buf.h>
@@ -24,6 +25,7 @@
 #include <linux/idr.h>
 #include <linux/io.h>
 #include <linux/ioctl.h>
+#include <linux/kdev_t.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
@@ -984,8 +986,10 @@ struct nv_rs_kms_semsurf_waiter {
 	unsigned long id;
 	u64 index;
 	u64 wait_value;
+	u64 new_value;
 	nv_rs_kms_semsurf_cb_t cb;
 	void *ctx;
+	bool has_new_value;
 	bool armed;
 	bool rm_backed;
 };
@@ -15239,9 +15243,49 @@ static u64 kms_semsurf_read(struct nv_rs_kms_semsurf *ss, u64 index)
 	return val;
 }
 
-static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value)
+static void kms_semsurf_sw_collect_ready_locked(struct nv_rs_kms_semsurf *ss,
+						  u64 index, u64 new_value,
+						  struct list_head *ready)
 {
 	struct nv_rs_kms_semsurf_waiter *w, *tmp;
+
+	if (new_value > ss->values[index])
+		ss->values[index] = new_value;
+	for (;;) {
+		bool advanced = false;
+
+		list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
+			if (w->index == index && ss->values[index] >= w->wait_value) {
+				if (w->has_new_value && w->new_value > ss->values[index]) {
+					ss->values[index] = w->new_value;
+					advanced = true;
+				}
+				w->armed = false;
+				list_move_tail(&w->link, ready);
+			}
+		}
+		if (!advanced)
+			break;
+	}
+}
+
+static void kms_semsurf_dispatch_ready(struct list_head *ready)
+{
+	struct nv_rs_kms_semsurf_waiter *w, *tmp;
+
+	list_for_each_entry_safe(w, tmp, ready, link) {
+		nv_rs_kms_semsurf_cb_t cb = w->cb;
+		void *ctx = w->ctx;
+
+		list_del_init(&w->link);
+		kms_semsurf_waiter_put(w);
+		if (cb)
+			cb(ctx);
+	}
+}
+
+static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value)
+{
 	LIST_HEAD(ready);
 	unsigned long flags;
 
@@ -15264,24 +15308,61 @@ static int kms_semsurf_signal(struct nv_rs_kms_semsurf *ss, u64 index, u64 value
 		return -EINVAL;
 
 	spin_lock_irqsave(&ss->lock, flags);
-	ss->values[index] = value;
-	list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
-		if (w->index == index && value >= w->wait_value) {
-			w->armed = false;
-			list_move_tail(&w->link, &ready);
-		}
-	}
+	kms_semsurf_sw_collect_ready_locked(ss, index, value, &ready);
 	spin_unlock_irqrestore(&ss->lock, flags);
 
-	list_for_each_entry_safe(w, tmp, &ready, link) {
-		nv_rs_kms_semsurf_cb_t cb = w->cb;
-		void *ctx = w->ctx;
+	kms_semsurf_dispatch_ready(&ready);
+	return 0;
+}
 
-		list_del_init(&w->link);
-		kms_semsurf_waiter_put(w);
-		if (cb)
-			cb(ctx);
+static int kms_semsurf_wait_and_signal(struct nv_rs_kms_semsurf *ss,
+				       u64 index, u64 wait_value, u64 new_value)
+{
+	struct nv_rs_kms_semsurf_waiter *w;
+	LIST_HEAD(ready);
+	unsigned long flags;
+
+	if (!ss || wait_value >= new_value)
+		return -EINVAL;
+
+	if (ss->rm_client != 0U && ss->rm_semsurf_handle != 0U) {
+		u64 params[4] = { index, wait_value, new_value, 0ULL };
+		u32 st = kms_rm_control(ss->rm_client, ss->rm_semsurf_handle,
+					NV_SEMSURF_CMD_REGISTER_WAITER,
+					params, sizeof(params));
+		if (st == 0U || st == NV_RM_STATUS_ALREADY_SIGNALLED)
+			return 0;
+		if (st == NV_ERR_BUSY_RETRY)
+			return -EAGAIN;
+		return (st == 0x2cU) ? -ERANGE : -EIO;
 	}
+
+	if (index >= ss->count)
+		return -EINVAL;
+
+	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	if (!w)
+		return -ENOMEM;
+	INIT_LIST_HEAD(&w->link);
+	w->ss = ss;
+	w->index = index;
+	w->wait_value = wait_value;
+	w->new_value = new_value;
+	w->has_new_value = true;
+	w->armed = true;
+	w->rm_backed = false;
+	refcount_set(&w->refs, 1);
+
+	spin_lock_irqsave(&ss->lock, flags);
+	if (ss->values[index] >= wait_value) {
+		kms_semsurf_sw_collect_ready_locked(ss, index, new_value, &ready);
+		spin_unlock_irqrestore(&ss->lock, flags);
+		kfree(w);
+		kms_semsurf_dispatch_ready(&ready);
+		return 0;
+	}
+	list_add_tail(&w->link, &ss->waiters);
+	spin_unlock_irqrestore(&ss->lock, flags);
 	return 0;
 }
 
@@ -15881,6 +15962,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->set_lut                 = kms_set_lut;
 	out_ops->poll_win_idle           = kms_poll_win_idle;
 	out_ops->get_dp_link_bad_mask    = kms_get_dp_link_bad_mask;
+	out_ops->semsurf_wait_and_signal = kms_semsurf_wait_and_signal;
 	return 0;
 }
 EXPORT_SYMBOL(nv_rs_kms_get_ops_v2);
@@ -20342,6 +20424,12 @@ static const struct file_operations nv_rs_modeset_fops = {
 #endif
 };
 
+extern bool nv_rs_rmapi_owns_standard_nodes(void);
+extern bool nv_rs_rmapi_uses_compat_devnodes(void);
+
+#define NV_RS_MODESET_STD_MAJOR 195U
+#define NV_RS_MODESET_STD_MINOR 254U
+
 static struct miscdevice nv_rs_modeset_misc = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name  = "nvidia-rs-modeset",
@@ -20349,14 +20437,93 @@ static struct miscdevice nv_rs_modeset_misc = {
 	.mode  = 0666,
 };
 
-static struct miscdevice nv_rs_modeset_compat_misc = {
-	.minor = MISC_DYNAMIC_MINOR,
-	.name  = "nvidia-modeset",
-	.fops  = &nv_rs_modeset_fops,
-	.mode  = 0666,
-};
-
+static struct cdev nv_rs_modeset_compat_cdev;
+static struct class *nv_rs_modeset_compat_class;
+static bool nv_rs_modeset_compat_cdev_registered;
+static bool nv_rs_modeset_compat_dev_registered;
 static bool nv_rs_modeset_compat_registered;
+
+#if defined(NV_RS_CLASS_DEVNODE_CONST_DEV) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
+static char *nv_rs_modeset_compat_devnode(const struct device *dev, umode_t *mode)
+#else
+static char *nv_rs_modeset_compat_devnode(struct device *dev, umode_t *mode)
+#endif
+{
+	(void)dev;
+	if (mode)
+		*mode = 0666;
+	return NULL;
+}
+
+static void nv_rs_modeset_unregister_compat(void)
+{
+	dev_t devno = MKDEV(NV_RS_MODESET_STD_MAJOR, NV_RS_MODESET_STD_MINOR);
+
+	if (nv_rs_modeset_compat_dev_registered) {
+		device_destroy(nv_rs_modeset_compat_class, devno);
+		nv_rs_modeset_compat_dev_registered = false;
+	}
+	if (nv_rs_modeset_compat_class) {
+		class_destroy(nv_rs_modeset_compat_class);
+		nv_rs_modeset_compat_class = NULL;
+	}
+	if (nv_rs_modeset_compat_cdev_registered) {
+		cdev_del(&nv_rs_modeset_compat_cdev);
+		unregister_chrdev_region(devno, 1);
+		nv_rs_modeset_compat_cdev_registered = false;
+	}
+}
+
+static bool nv_rs_modeset_register_compat(void)
+{
+	dev_t devno = MKDEV(NV_RS_MODESET_STD_MAJOR, NV_RS_MODESET_STD_MINOR);
+
+	if (!nv_rs_rmapi_owns_standard_nodes())
+		return false;
+
+	if (register_chrdev_region(devno, 1, "nvidia-modeset") != 0) {
+		pr_warn("nvidia_rs_modeset: major %u:%u already in use, skipping /dev/nvidia-modeset compat\n",
+			NV_RS_MODESET_STD_MAJOR, NV_RS_MODESET_STD_MINOR);
+		return false;
+	}
+
+	cdev_init(&nv_rs_modeset_compat_cdev, &nv_rs_modeset_fops);
+	nv_rs_modeset_compat_cdev.owner = THIS_MODULE;
+	if (cdev_add(&nv_rs_modeset_compat_cdev, devno, 1) != 0) {
+		unregister_chrdev_region(devno, 1);
+		return false;
+	}
+	nv_rs_modeset_compat_cdev_registered = true;
+
+	/* Only publish a devtmpfs device node when compat_chardev_major=1 requested
+	 * devtmpfs node creation; under default runtime_engines=1 (matching stock
+	 * nvidia-modeset-linux.c and rmapi_node.c), bind 195:254 cdev directly so
+	 * rmmod never unlinks pre-existing /dev/nvidia-modeset from devtmpfs. */
+	if (!nv_rs_rmapi_uses_compat_devnodes())
+		return true;
+
+#if defined(NV_RS_CLASS_CREATE_NO_OWNER) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))
+	nv_rs_modeset_compat_class = class_create("nvidia-rs-modeset");
+#else
+	nv_rs_modeset_compat_class = class_create(THIS_MODULE, "nvidia-rs-modeset");
+#endif
+	if (IS_ERR(nv_rs_modeset_compat_class)) {
+		nv_rs_modeset_compat_class = NULL;
+	} else {
+		struct device *d;
+
+		nv_rs_modeset_compat_class->devnode = nv_rs_modeset_compat_devnode;
+		d = device_create(nv_rs_modeset_compat_class, NULL, devno, NULL,
+				  "nvidia-modeset");
+		if (!IS_ERR(d)) {
+			nv_rs_modeset_compat_dev_registered = true;
+		} else {
+			class_destroy(nv_rs_modeset_compat_class);
+			nv_rs_modeset_compat_class = NULL;
+		}
+	}
+	return true;
+}
 
 struct nv_rs_modeset_rm_ops_layout {
 	unsigned long version_string;
@@ -20451,8 +20618,7 @@ static int __init nv_rs_modeset_init(void)
 		nv_rs_kms_wq = NULL;
 		return ret;
 	}
-	if (misc_register(&nv_rs_modeset_compat_misc) == 0)
-		nv_rs_modeset_compat_registered = true;
+	nv_rs_modeset_compat_registered = nv_rs_modeset_register_compat();
 	if (modeset_sysfs_compat && nv_rs_modeset_compat_registered &&
 	    THIS_MODULE->mkobj.kobj.parent)
 		nv_rs_sysfs_nvidia_modeset_linked =
@@ -20461,7 +20627,7 @@ static int __init nv_rs_modeset_init(void)
 						 "nvidia_modeset") == 0;
 
 	pr_info("nvidia_rs_modeset: registered /dev/nvidia-rs-modeset%s (standalone KAPI, virtual_display=%u, readonly_probe=%u)\n",
-		nv_rs_modeset_compat_registered ? " and /dev/nvidia-modeset" : "",
+		nv_rs_modeset_compat_registered ? " and /dev/nvidia-modeset (195:254)" : "",
 		virtual_display ? 1u : 0u, readonly_probe ? 1u : 0u);
 	return 0;
 }
@@ -21324,7 +21490,7 @@ static void __exit nv_rs_modeset_exit(void)
 	kms_vrr_drain_and_park_at_exit();
 	kms_park_retained_luts_at_exit();
 	if (nv_rs_modeset_compat_registered) {
-		misc_deregister(&nv_rs_modeset_compat_misc);
+		nv_rs_modeset_unregister_compat();
 		nv_rs_modeset_compat_registered = false;
 	}
 	misc_deregister(&nv_rs_modeset_misc);

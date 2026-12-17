@@ -11050,6 +11050,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             /* paramsSize (NVOS54 offset 24) shows a caller that sends another release's struct size. */
             if (st != 0 && cmd != 0x2080182a && cmd != 0x00de0001 &&
                 cmd != 0x2080a637 && cmd != 0x20808165 &&
+                !(cmd == 0x20800146u && st == 0x63u) &&
+                !(cmd == 0x00003d0eu && st == 0x56u) &&
                 !((cmd == 0x90960101u || cmd == 0x90960102u ||
                    cmd == 0x90960104u || cmd == 0x90960105u) && st == 0x80u))
                 pr_info_ratelimited("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x size=%u\n",
@@ -13855,6 +13857,13 @@ bool nv_rs_rmapi_owns_standard_nodes(void)
     return (nv_rs_chrdev_ctl_registered && nv_rs_chrdev_gpu_registered) ||
            (nv_rs_compat_ctl_registered && nv_rs_compat_gpu_registered);
 }
+EXPORT_SYMBOL(nv_rs_rmapi_owns_standard_nodes);
+
+bool nv_rs_rmapi_uses_compat_devnodes(void)
+{
+    return nv_rs_compat_ctl_registered && nv_rs_compat_gpu_registered;
+}
+EXPORT_SYMBOL(nv_rs_rmapi_uses_compat_devnodes);
 
 void nv_rs_rmapi_stop_backing_reclaim(void)
 {
