@@ -14834,7 +14834,11 @@ static void kms_hpd_work_fn(struct work_struct *work)
 		container_of(work, struct nv_rs_kms_device, hpd_work);
 	unsigned long flags;
 	u32 plug_mask, unplug_mask, dp_irq_mask;
+	u32 active_dpy_mask = 0U;
+	u32 bad_before, bad_after;
 	bool need_query;
+	bool any_recovered = false;
+	bool benign_dp_irq;
 	u32 i, notify_mask;
 
 	if (!dev || atomic_read(&dev->closing))
@@ -14860,15 +14864,12 @@ static void kms_hpd_work_fn(struct work_struct *work)
 		dp_irq_mask |= q_probe;
 	}
 
-	pr_info("nvidia_rs_modeset: HPD work gpu=0x%x plug=0x%x unplug=0x%x dp_irq=0x%x query=%u\n",
-		dev->gpu_id, plug_mask, unplug_mask, dp_irq_mask,
-		need_query ? 1U : 0U);
-
 	mutex_lock(&dev->commit_lock);
 	if (atomic_read(&dev->closing)) {
 		mutex_unlock(&dev->commit_lock);
 		return;
 	}
+	bad_before = READ_ONCE(dev->dp_link_bad_mask);
 	if (unplug_mask != 0U) {
 		u32 net_unplug = unplug_mask & ~plug_mask;
 
@@ -14899,13 +14900,36 @@ static void kms_hpd_work_fn(struct work_struct *work)
 
 		if (!hs->hw_active || dpy == 0U)
 			continue;
+		active_dpy_mask |= dpy;
 		if ((dp_irq_mask & dpy) != 0U || (plug_mask & dpy) != 0U) {
 			/* Re-train immediately on active HPD bounce or unhealthy DPCD on DP_IRQ. */
-			(void)kms_dp_recover_active_head_gsp(dev, hs,
-							     (plug_mask & dpy) != 0U);
+			if (kms_dp_recover_active_head_gsp(dev, hs,
+							     (plug_mask & dpy) != 0U))
+				any_recovered = true;
 		}
 	}
+	bad_after = READ_ONCE(dev->dp_link_bad_mask);
 	mutex_unlock(&dev->commit_lock);
+
+	/*
+	 * A DP_IRQ-only wake/modeset pulse on active heads whose DPCD 0x200
+	 * link + DSC state remained healthy (and did not change bad_mask) is
+	 * benign; suppress spurious DRM/NVKMS hotplug broadcasts that otherwise
+	 * force compositor connector rescans and LACT reloads on every wake.
+	 */
+	benign_dp_irq = !need_query &&
+			plug_mask == 0U &&
+			unplug_mask == 0U &&
+			dp_irq_mask != 0U &&
+			(dp_irq_mask & ~active_dpy_mask) == 0U &&
+			!any_recovered &&
+			bad_before == bad_after;
+	if (benign_dp_irq)
+		return;
+
+	pr_info("nvidia_rs_modeset: HPD work gpu=0x%x plug=0x%x unplug=0x%x dp_irq=0x%x query=%u\n",
+		dev->gpu_id, plug_mask, unplug_mask, dp_irq_mask,
+		need_query ? 1U : 0U);
 
 	notify_mask = plug_mask | unplug_mask | dp_irq_mask;
 	if (notify_mask == 0U)

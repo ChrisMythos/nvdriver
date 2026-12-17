@@ -570,17 +570,33 @@ int main(void) {{
     for (int i = 0; i < 30; i++) csum += recorded_od[0].a_packet[i];
     assert(csum == 0U);
 
-    /* 4. DP_IRQ when link + DSC are healthy must NOT retrain. */
+    /* 4. Benign DP_IRQ on active head with healthy link + DSC must NOT retrain or spam hotplug. */
     hs->hw_hdr = c.hdr;
     mock_dpcd_200[2] = 0x77U;
     mock_dpcd_200[3] = 0x77U;
     mock_dpcd_200[4] = 0x01U;
     mock_dpcd_160 = 0x01U;
     retrain_calls = 0;
+    drm_hotplug_calls = 0;
     dev.pending_dp_irq_mask = 0x200U;
     kms_hpd_work_fn(&dev.hpd_work);
     assert(retrain_calls == 0U);
     assert(dev.dp_link_bad_mask == 0U);
+    assert(drm_hotplug_calls == 0U);
+
+    /* 4b. DP_IRQ clearing a pre-existing dp_link_bad_mask (BAD -> GOOD) MUST emit hotplug. */
+    dev.dp_link_bad_mask = 0x200U;
+    drm_hotplug_calls = 0;
+    dev.pending_dp_irq_mask = 0x200U;
+    kms_hpd_work_fn(&dev.hpd_work);
+    assert(retrain_calls == 0U);
+    assert(dev.dp_link_bad_mask == 0U);
+    assert(drm_hotplug_calls == 1U);
+
+    /* 4c. DP_IRQ on an inactive connector bit MUST emit hotplug. */
+    drm_hotplug_calls = 0;
+    dev.pending_dp_irq_mask = 0x400U;
+    kms_hpd_work_fn(&dev.hpd_work);
     assert(drm_hotplug_calls == 1U);
 
     /* 5. AW3225QF HDR switch drops DPCD 0x160 (DSC_ENABLE=0) + lane sync -> automatic recovery! */
