@@ -1061,7 +1061,6 @@ struct nv_rs_kms_device {
 	u32 dsc_disconnected_mask;       /* displayId bits confirmed disconnected by probe */
 	u32 vrr_aux_retired_mask;        /* displayId bits whose DPCD 0x107 teardown was retired by disconnect */
 	u32 vrr_power_off_retired_mask;  /* displayId bits whose VRR power-off was retired by disconnect */
-	bool last_vrr_ctrl_unconfirmed;  /* true when last VRR AUX write or RM display-info control timed out */
 	u32 dsc_pending_power_off_mask;  /* displayId bits needing DPMS off after DSC cleanup */
 	u64 dsc_teardown_gen;            /* bumped under nv_rs_kms_lock on cleanup/reuse */
 	struct nv_rs_modeset_parked_vrr *dsc_park;
@@ -7603,9 +7602,10 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 
 /* ---- EVO3/EVO4 Hardware VRR & Color Management Helpers (ogkm-620.73.04 REA) ---- */
 
-static noinline bool kms_dp_auxch_xfer_1byte(struct nv_rs_kms_device *dev,
-					     u32 dpy_id, u32 addr,
-					     bool is_write, u8 *val)
+static noinline bool kms_dp_auxch_xfer_1byte_ex(struct nv_rs_kms_device *dev,
+						u32 dpy_id, u32 addr,
+						bool is_write, u8 *val,
+						bool *out_unconfirmed)
 {
 	/* NV0073_CTRL_DP_AUXCH_CTRL_PARAMS (48 bytes, ctrl0073dp.h:156-166):
 	 * +0x00 subDeviceInstance, +0x04 displayId, +0x08 bAddrOnly,
@@ -7616,6 +7616,8 @@ static noinline bool kms_dp_auxch_xfer_1byte(struct nv_rs_kms_device *dev,
 	u32 attempt;
 	bool timed_out = false;
 
+	if (out_unconfirmed)
+		*out_unconfirmed = false;
 	if (!dev || !dev->h_client || dpy_id == 0 || !val)
 		return false;
 
@@ -7644,7 +7646,6 @@ static noinline bool kms_dp_auxch_xfer_1byte(struct nv_rs_kms_device *dev,
 		    (reply_type & 0xfU) == 0U && ret_size >= 1U) {
 			if (!is_write)
 				*val = p[0x14];
-			dev->last_vrr_ctrl_unconfirmed = false;
 			return true;
 		}
 
@@ -7664,47 +7665,71 @@ static noinline bool kms_dp_auxch_xfer_1byte(struct nv_rs_kms_device *dev,
 		}
 		break;
 	}
-	dev->last_vrr_ctrl_unconfirmed = timed_out;
+	if (out_unconfirmed)
+		*out_unconfirmed = timed_out;
 	return false;
 }
 
-static noinline bool kms_vrr_set_dp_ignore_msa_gsp(struct nv_rs_kms_device *dev,
-						   u32 dpy_id, bool enable)
+static noinline bool kms_dp_auxch_xfer_1byte(struct nv_rs_kms_device *dev,
+					     u32 dpy_id, u32 addr,
+					     bool is_write, u8 *val)
+{
+	return kms_dp_auxch_xfer_1byte_ex(dev, dpy_id, addr, is_write, val, NULL);
+}
+
+static noinline bool kms_vrr_set_dp_ignore_msa_gsp_ex(struct nv_rs_kms_device *dev,
+						      u32 dpy_id, bool enable,
+						      bool *out_unconfirmed)
 {
 	/* DPCD 0x00107 (DOWNSPREAD_CTRL) bit 7 = MSA_TIMING_PAR_IGNORE_EN.
 	 * Require a verified ACK + 1-byte read before read-modify-write so a
 	 * DEFER/NACK/short-read can never clobber unrelated bits (e.g. SPREAD_AMP). */
 	u8 dpcd_val = 0U;
 
-	if (dev)
-		dev->last_vrr_ctrl_unconfirmed = false;
-	if (!kms_dp_auxch_xfer_1byte(dev, dpy_id, 0x00107U, false, &dpcd_val))
+	if (out_unconfirmed)
+		*out_unconfirmed = false;
+	if (!kms_dp_auxch_xfer_1byte_ex(dev, dpy_id, 0x00107U, false, &dpcd_val, NULL))
 		return false;
 	if (enable)
 		dpcd_val |= 0x80U;
 	else
 		dpcd_val &= ~0x80U;
-	return kms_dp_auxch_xfer_1byte(dev, dpy_id, 0x00107U, true, &dpcd_val);
+	return kms_dp_auxch_xfer_1byte_ex(dev, dpy_id, 0x00107U, true, &dpcd_val,
+					  out_unconfirmed);
 }
 
-static noinline bool kms_vrr_tell_rm_display_info_gsp(struct nv_rs_kms_device *dev,
-						      u32 dpy_id, bool addition)
+static noinline bool kms_vrr_set_dp_ignore_msa_gsp(struct nv_rs_kms_device *dev,
+						   u32 dpy_id, bool enable)
+{
+	return kms_vrr_set_dp_ignore_msa_gsp_ex(dev, dpy_id, enable, NULL);
+}
+
+static noinline bool kms_vrr_tell_rm_display_info_gsp_ex(struct nv_rs_kms_device *dev,
+							 u32 dpy_id, bool addition,
+							 bool *out_unconfirmed)
 {
 	/* NV0073_CTRL_SYSTEM_VRR_DISPLAY_INFO_PARAMS (12 bytes, ctrl0073system.h:1481). */
 	u8 p[12];
 	u32 st;
 
+	if (out_unconfirmed)
+		*out_unconfirmed = false;
 	if (!dev || !dev->h_client || dpy_id == 0)
 		return false;
-	dev->last_vrr_ctrl_unconfirmed = false;
 	memset(p, 0, sizeof(p));
 	memcpy(p + 0x04, &dpy_id, sizeof(dpy_id));
 	p[0x08] = addition ? 1U : 0U;
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			    NV0073_CMD_SYSTEM_VRR_DISPLAY_INFO, p, sizeof(p));
-	if (st == NV_ERR_TIMEOUT || st == NV_ERR_TIMEOUT_RETRY)
-		dev->last_vrr_ctrl_unconfirmed = true;
+	if (out_unconfirmed && (st == NV_ERR_TIMEOUT || st == NV_ERR_TIMEOUT_RETRY))
+		*out_unconfirmed = true;
 	return st == 0U;
+}
+
+static noinline bool kms_vrr_tell_rm_display_info_gsp(struct nv_rs_kms_device *dev,
+						      u32 dpy_id, bool addition)
+{
+	return kms_vrr_tell_rm_display_info_gsp_ex(dev, dpy_id, addition, NULL);
 }
 
 static noinline void kms_vrr_clear_elv_block_gsp(struct nv_rs_kms_device *dev,
@@ -9040,30 +9065,33 @@ static noinline int kms_vrr_setup_rm_and_dp(struct nv_rs_kms_device *dev,
 	if (dpy_id == 0)
 		return -EINVAL;
 	if (is_dp) {
-		if (!kms_vrr_set_dp_ignore_msa_gsp(dev, dpy_id, true)) {
-			if ((was_active || dev->last_vrr_ctrl_unconfirmed) &&
-			    out_rollback_failed)
+		bool msa_unconfirmed = false;
+
+		if (!kms_vrr_set_dp_ignore_msa_gsp_ex(dev, dpy_id, true, &msa_unconfirmed)) {
+			if ((was_active || msa_unconfirmed) && out_rollback_failed)
 				*out_rollback_failed = true;
 			return -EIO;
 		}
 		kms_vrr_clear_aux_retired(dev, dpy_id);
 	}
-	if (!kms_vrr_tell_rm_display_info_gsp(dev, dpy_id, true)) {
-		bool add_unconfirmed = dev->last_vrr_ctrl_unconfirmed;
+	{
+		bool add_unconfirmed = false;
 
-		if (was_active) {
-			/* Keep active VRR intact; mark dirty so next commit reconciles. */
-			if (out_rollback_failed)
-				*out_rollback_failed = true;
-		} else {
-			bool rb_ok = !add_unconfirmed;
+		if (!kms_vrr_tell_rm_display_info_gsp_ex(dev, dpy_id, true, &add_unconfirmed)) {
+			if (was_active) {
+				/* Keep active VRR intact; mark dirty so next commit reconciles. */
+				if (out_rollback_failed)
+					*out_rollback_failed = true;
+			} else {
+				bool rb_ok = !add_unconfirmed;
 
-			if (is_dp && !kms_vrr_set_dp_ignore_msa_gsp(dev, dpy_id, false))
-				rb_ok = false;
-			if (!rb_ok && out_rollback_failed)
-				*out_rollback_failed = true;
+				if (is_dp && !kms_vrr_set_dp_ignore_msa_gsp(dev, dpy_id, false))
+					rb_ok = false;
+				if (!rb_ok && out_rollback_failed)
+					*out_rollback_failed = true;
+			}
+			return -EIO;
 		}
-		return -EIO;
 	}
 	if (!kms_vrr_config_pstate_switch_gsp(dev, dpy_id, true, true, dirty,
 					      mode, vrr_min_hz)) {

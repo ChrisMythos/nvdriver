@@ -944,6 +944,7 @@ static void *last_queued_color_wq = NULL;
 static int color_dwork_queued = 0;
 static struct delayed_work *watched_flip_dwork = NULL;
 static struct delayed_work *last_queued_flip_dwork = NULL;
+static void *last_queued_flip_wq = NULL;
 static int flip_dwork_queued = 0;
 static const struct dma_fence *watched_queue_fence = NULL;
 static int watched_queue_fence_signaled = -1;
@@ -959,6 +960,7 @@ static inline bool mod_delayed_work(void *wq, struct delayed_work *dw, unsigned 
         color_dwork_queued++;
     }
     if (watched_flip_dwork && dw == watched_flip_dwork) {
+        last_queued_flip_wq = wq;
         last_queued_flip_dwork = dw;
         flip_dwork_queued++;
     }
@@ -1516,6 +1518,7 @@ int main(void) {
             last_queued_color_wq = NULL;
             color_dwork_queued = 0;
             last_queued_flip_dwork = NULL;
+            last_queued_flip_wq = NULL;
             flip_dwork_queued = 0;
             memset(&last_commit, 0, sizeof(last_commit));
             nv_rs_crtc_atomic_flush(&nv_crtc.base, &st);
@@ -1525,7 +1528,10 @@ int main(void) {
                    last_queued_color_dwork == &nv_crtc.color_retry_work &&
                    last_queued_color_wq == nv_rs_fence_wq &&
                    last_queued_color_dwork->work.func == nv_rs_crtc_color_retry_work_fn);
-            assert(flip_dwork_queued == 1 && last_queued_flip_dwork == &nv_crtc.flip_latch_work);
+            assert(flip_dwork_queued == 1 &&
+                   last_queued_flip_dwork == &nv_crtc.flip_latch_work &&
+                   last_queued_flip_wq == nv_rs_fence_wq &&
+                   last_queued_flip_dwork->work.func == nv_rs_crtc_flip_latch_work_fn);
             assert(to_fence.signaled && to_fence.err == -ETIMEDOUT && to_fence.refs == 0);
             assert(to_comp.done == 1 && to_comp.released == 1);
             assert(event_sent_calls == sent_to && event_armed_calls == armed_to &&
@@ -1535,9 +1541,9 @@ int main(void) {
             last_queued_color_dwork->work.func(&last_queued_color_dwork->work);
             assert(!nv_crtc.pending_color_valid && !nv_crtc.color_dirty);
             assert(event_sent_calls == sent_to && event_armed_calls == armed_to);
-            /* Drain deferred flip-latch pin and restore primary plane state. */
+            /* Drain deferred flip-latch pin via the queued callback and restore primary plane state. */
             mock_poll_win_idle_rc = 0;
-            nv_rs_crtc_flip_latch_work_fn(&nv_crtc.flip_latch_work.work);
+            last_queued_flip_dwork->work.func(&last_queued_flip_dwork->work);
             if (nv_crtc.hw_scanout_fb) {
                 drm_framebuffer_put(nv_crtc.hw_scanout_fb);
                 nv_crtc.hw_scanout_fb = NULL;
@@ -3723,11 +3729,14 @@ int main(void) {
                 extract_function(source, "static bool nvdisp_pb_has_room("),
                 extract_function(source, "static inline void nvdisp_pb_apply_wrap("),
                 extract_function(source, "static bool nvdisp_pb_make_room("),
-                extract_function(source, "static noinline bool kms_dp_auxch_xfer_1byte("),
+                extract_function(source, "static noinline bool kms_dp_auxch_xfer_1byte_ex("),
+                extract_function(source, "static noinline bool kms_dp_auxch_xfer_1byte(struct nv_rs_kms_device *dev,\n\t\t\t\t\t     u32 dpy_id, u32 addr,\n\t\t\t\t\t     bool is_write, u8 *val)\n{"),
                 extract_function(source, "static u32 kms_map_nv0073_connector_type("),
                 extract_function(source, "static int kms_query_connectors("),
-                extract_function(source, "static noinline bool kms_vrr_set_dp_ignore_msa_gsp("),
-                extract_function(source, "static noinline bool kms_vrr_tell_rm_display_info_gsp("),
+                extract_function(source, "static noinline bool kms_vrr_set_dp_ignore_msa_gsp_ex("),
+                extract_function(source, "static noinline bool kms_vrr_set_dp_ignore_msa_gsp(struct nv_rs_kms_device *dev,\n\t\t\t\t\t\t   u32 dpy_id, bool enable)\n{"),
+                extract_function(source, "static noinline bool kms_vrr_tell_rm_display_info_gsp_ex("),
+                extract_function(source, "static noinline bool kms_vrr_tell_rm_display_info_gsp(struct nv_rs_kms_device *dev,\n\t\t\t\t\t\t      u32 dpy_id, bool addition)\n{"),
                 extract_function(source, "static noinline void kms_vrr_clear_elv_block_gsp("),
                 extract_function(source, "static noinline void kms_vrr_arm_lwsv_gsp("),
                 extract_function(source, "static noinline bool kms_vrr_config_pstate_switch_gsp("),
@@ -4084,7 +4093,6 @@ struct nv_rs_kms_device {
     u32 num_heads;
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask, vrr_aux_retired_mask, vrr_power_off_retired_mask;
-    bool last_vrr_ctrl_unconfirmed;
     u32 dsc_pending_power_off_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_vrr_cleanup vrr_pending_cleanups[NV_RS_KMS_MAX_CONNECTORS];
@@ -4289,7 +4297,10 @@ static u32 kms_rm_control(u32 hc, u32 ho, u32 cmd, void *p, u32 sz) {
                 return 0;
             }
             if (aux_inject_mode == 9) {
-                reply = 0U; ret_sz = 0U; /* Timed-out write (unconfirmed in GSP-RM) */
+                /* Simulate a write that actually reached the sink before GSP timed out. */
+                aux_write_calls++;
+                *dpcd_slot_for(dpy_id) = b[0x14];
+                reply = 0U; ret_sz = 0U;
                 memcpy(b + 0x24, &ret_sz, 4); memcpy(b + 0x28, &reply, 4);
                 return 0x65U;
             }
@@ -6475,8 +6486,8 @@ int main(void) {
             assert((u32)dev.heads[0].color_ctm_csc[0][0] == prev_c00);
             dev.core_put = 0U; mock_core_get = 0U;
 
-            /* 3. Room available -> single Window UPDATE carries BOTH new FB (0x2000 >> 8)
-             * and new CTM, with all surface + CSC writes preceding UPDATE(1) and kickoff! */
+            /* 3. Room available -> single Window UPDATE(1) carries BOTH new FB (0x2000 >> 8)
+             * and all 12 CSC11 coefficients in effect at UPDATE, followed by one Window kickoff! */
             core_log_n = win_log_n = 0;
             {
                 u32 kick_before = win_kickoff_calls;
@@ -6484,25 +6495,18 @@ int main(void) {
                 assert(c.out_applied == 1 && c.out_scanout_applied == 1 && c.out_color_applied == 1);
                 assert(dev.heads[0].color_ctm_en && dev.heads[0].color_ctm_csc[0][0] == 0x0c000);
                 assert(win_kickoff_calls == kick_before + 1U);
-                int idx_off = -1, idx_ctrl = -1, idx_c00 = -1, idx_c11 = -1, idx_c22 = -1;
                 int idx_upd = -1, idx_kick = -1;
                 u32 upd_cnt = 0U, kick_cnt = 0U;
+                bool saw_off = false, saw_ctrl = false;
+                u32 last_off = 0U, last_ctrl = 0U;
+                bool saw_coeff[12] = { false };
+                u32 last_coeff[12] = { 0U };
+                static const u32 want_coeff[12] = {
+                    0x0c000U, 0U, 0U, 0U,
+                    0U, 0x08000U, 0U, 0U,
+                    0U, 0U, 0x04000U, 0U,
+                };
                 for (u32 ui = 0; ui < win_log_n; ui++) {
-                    if (win_log[ui].off == NVDISP_WIN_SET_OFFSET_ISO0 &&
-                        win_log[ui].val == (0x2000U >> 8))
-                        idx_off = (int)ui;
-                    if (win_log[ui].off == NVDISP_WIN_SET_CSC11_CONTROL &&
-                        win_log[ui].val == 1U)
-                        idx_ctrl = (int)ui;
-                    if (win_log[ui].off == NVDISP_WIN_SET_CSC11_COEFF_C00 &&
-                        win_log[ui].val == 0x0c000U)
-                        idx_c00 = (int)ui;
-                    if (win_log[ui].off == NVDISP_WIN_SET_CSC11_COEFF_C00 + 20 &&
-                        win_log[ui].val == 0x08000U)
-                        idx_c11 = (int)ui;
-                    if (win_log[ui].off == NVDISP_WIN_SET_CSC11_COEFF_C00 + 40 &&
-                        win_log[ui].val == 0x04000U)
-                        idx_c22 = (int)ui;
                     if (win_log[ui].off == NVDISP_WIN_UPDATE) {
                         assert(win_log[ui].val == 1U);
                         idx_upd = (int)ui;
@@ -6512,12 +6516,29 @@ int main(void) {
                         idx_kick = (int)ui;
                         kick_cnt++;
                     }
+                    if (idx_upd < 0) {
+                        if (win_log[ui].off == NVDISP_WIN_SET_OFFSET_ISO0) {
+                            saw_off = true;
+                            last_off = win_log[ui].val;
+                        }
+                        if (win_log[ui].off == NVDISP_WIN_SET_CSC11_CONTROL) {
+                            saw_ctrl = true;
+                            last_ctrl = win_log[ui].val;
+                        }
+                        if (win_log[ui].off >= NVDISP_WIN_SET_CSC11_COEFF_C00 &&
+                            win_log[ui].off < NVDISP_WIN_SET_CSC11_COEFF_C00 + 48U &&
+                            ((win_log[ui].off - NVDISP_WIN_SET_CSC11_COEFF_C00) & 3U) == 0U) {
+                            u32 ci = (win_log[ui].off - NVDISP_WIN_SET_CSC11_COEFF_C00) >> 2;
+                            saw_coeff[ci] = true;
+                            last_coeff[ci] = win_log[ui].val;
+                        }
+                    }
                 }
-                assert(upd_cnt == 1U && kick_cnt == 1U);
-                assert(idx_off >= 0 && idx_ctrl >= 0 && idx_c00 >= 0 &&
-                       idx_c11 >= 0 && idx_c22 >= 0 && idx_upd >= 0 && idx_kick >= 0);
-                assert(idx_off < idx_upd && idx_ctrl < idx_upd && idx_c00 < idx_upd &&
-                       idx_c11 < idx_upd && idx_c22 < idx_upd && idx_upd < idx_kick);
+                assert(upd_cnt == 1U && kick_cnt == 1U && idx_upd >= 0 && idx_kick > idx_upd);
+                assert(saw_off && last_off == (0x2000U >> 8));
+                assert(saw_ctrl && last_ctrl == 1U);
+                for (u32 ci = 0; ci < 12U; ci++)
+                    assert(saw_coeff[ci] && last_coeff[ci] == want_coeff[ci]);
             }
             c.color = NULL;
             c.fb_offset = 0U;
@@ -6574,21 +6595,26 @@ int main(void) {
                    monitor_power_off_attempt_last_dpy == 0x100U);
         }
 
-        /* Subcase J (PRRT_kwDOV-kH5s7FXjba): timed-out first VRR enable (DP MSA-ignore write or
-         * RM VRR_DISPLAY_INFO add returning 0x65) records pending cleanup so later commit/teardown
-         * removes the unconfirmed display registration and clears MSA-ignore. */
+        /* Subcase J (PRRT_kwDOV-kH5s7FXjba + PRRT_kwDOV-kH5s7FYGVi): timed-out first VRR enable
+         * (DP MSA-ignore write or RM VRR_DISPLAY_INFO add returning 0x65) records pending cleanup
+         * including KMS_VRR_STEP_AUX so recovery clears sink DPCD 0x107 bit 7 (preserving other
+         * bits) and removes any unconfirmed RM display registration. */
         memset(dev.vrr_pending_cleanups, 0, sizeof(dev.vrr_pending_cleanups));
         dev.core_put = 0; dev.win_put[0] = 0;
+        dpcd_107_dpy1 = 0x15U;
         c.enable = 1; c.head = 0; c.dpy_id = 0x100U; c.sor_index = 0U; c.vrr_enabled = 1; c.vrr_min_hz = 48;
-        aux_inject_mode = 9; /* DPCD 0x107 write times out (0x65) */
+        aux_inject_mode = 9; /* DPCD 0x107 write applies in sink then times out (0x65) */
         assert(kms_commit_head(&dev, &c) == -EIO);
         aux_inject_mode = 0;
         {
             struct nv_rs_kms_vrr_cleanup *s = kms_vrr_find_pending_cleanup(&dev, 0x100U);
-            assert(s != NULL && s->vrr_pending);
+            assert(dpcd_107_dpy1 == 0x95U);
+            assert(s != NULL && s->vrr_pending && ((s->vrr_steps & KMS_VRR_STEP_AUX) != 0U));
             assert(kms_vrr_drain_head_cleanups(&dev, 0U, 0U));
+            assert(dpcd_107_dpy1 == 0x15U);
             assert(kms_vrr_find_pending_cleanup(&dev, 0x100U) == NULL);
         }
+        dpcd_107_dpy1 = 0x25U;
         rm_vrr_info_add_rc = 0x65;
         assert(kms_commit_head(&dev, &c) == -EIO);
         rm_vrr_info_add_rc = 0;
@@ -6598,6 +6624,7 @@ int main(void) {
             assert(s != NULL && s->vrr_pending);
             assert(kms_vrr_drain_head_cleanups(&dev, 0U, 0U));
             assert(rm_vrr_info_rem == rem_before + 1U && rm_last_vrr_rem_dpy == 0x100U);
+            assert(dpcd_107_dpy1 == 0x25U);
             assert(kms_vrr_find_pending_cleanup(&dev, 0x100U) == NULL);
         }
 
@@ -6944,7 +6971,6 @@ struct nv_rs_kms_device {
     struct nv_rs_kms_retained_luts *lut_retention;
     u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask, vrr_aux_retired_mask, vrr_power_off_retired_mask;
-    bool last_vrr_ctrl_unconfirmed;
     u32 dsc_pending_power_off_mask;
     struct nv_rs_modeset_parked_vrr *dsc_park;
     struct nv_rs_modeset_parked_root *root_park;
@@ -7909,7 +7935,8 @@ int main(void) {
         nv0073_structs = source[struct_start:struct_end]
         funcs = "\n".join(
             [
-                extract_function(source, "static noinline bool kms_dp_auxch_xfer_1byte("),
+                extract_function(source, "static noinline bool kms_dp_auxch_xfer_1byte_ex("),
+                extract_function(source, "static noinline bool kms_dp_auxch_xfer_1byte(struct nv_rs_kms_device *dev,\n\t\t\t\t\t     u32 dpy_id, u32 addr,\n\t\t\t\t\t     bool is_write, u8 *val)\n{"),
                 extract_function(source, "static u32 kms_map_nv0073_connector_type("),
                 extract_function(source, "static int kms_query_connectors("),
             ]
@@ -7967,7 +7994,6 @@ struct nv_rs_kms_device {
     int conn_probe_lock;
     u64 dsc_teardown_gen;
     u32 dsc_disconnected_mask, vrr_aux_retired_mask, vrr_power_off_retired_mask, dsc_teardown_sink_mask, dsc_teardown_fec_ready_mask, dsc_pending_power_off_mask;
-    bool last_vrr_ctrl_unconfirmed;
     struct nv_rs_kms_gpu_caps caps;
 };
 
@@ -12623,10 +12649,13 @@ static inline void ida_free(struct ida *ida, unsigned int id) {
     }
 }
 
-static struct page mock_sysmem_page = { .dummy = 1 };
+static struct page mock_sysmem_pages[16];
 static struct page **mock_acquired_pages_arr = NULL;
 static u32 mock_page_puts = 0U;
+static u32 mock_page_put_counts[16];
+static u32 mock_page_put_counts_at_pin_release[16];
 static u32 mock_arr_freed_count = 0U;
+static u32 mock_arr_freed_at_pin_release = 0U;
 static u32 mock_pin_release_count = 0U;
 static u64 mock_pin_released_token = 0ULL;
 static u32 mock_page_puts_at_pin_release = 0U;
@@ -12642,8 +12671,10 @@ static inline void kvfree(void *p) {
 static inline void iounmap(void *p) { (void)p; }
 static inline void vunmap(void *p) { (void)p; }
 static inline void put_page(struct page *p) {
-    if (p == &mock_sysmem_page)
+    if (p >= &mock_sysmem_pages[0] && p < &mock_sysmem_pages[16]) {
+        mock_page_put_counts[p - &mock_sysmem_pages[0]]++;
         mock_page_puts++;
+    }
 }
 #define DMA_TO_DEVICE 1
 static inline void dma_unmap_sgtable(void *dev, void *sgt, int dir, unsigned long attrs) {
@@ -12744,11 +12775,16 @@ static int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_mem,
     struct page **arr = calloc(cnt, sizeof(*arr));
     if (!arr)
         return -ENOMEM;
-    for (u32 i = 0; i < cnt; i++)
-        arr[i] = &mock_sysmem_page;
+    for (u32 i = 0; i < cnt; i++) {
+        mock_sysmem_pages[i].dummy = (int)(i + 1U);
+        arr[i] = &mock_sysmem_pages[i];
+        mock_page_put_counts[i] = 0U;
+        mock_page_put_counts_at_pin_release[i] = 0U;
+    }
     mock_acquired_pages_arr = arr;
     mock_page_puts = 0U;
     mock_arr_freed_count = 0U;
+    mock_arr_freed_at_pin_release = 0U;
     mock_pin_release_count = 0U;
     mock_pin_released_token = 0ULL;
     mock_page_puts_at_pin_release = 0U;
@@ -12762,6 +12798,9 @@ static void nv_rs_rmapi_os_release_kms_pages(u64 token) {
     mock_pin_release_count++;
     mock_pin_released_token = token;
     mock_page_puts_at_pin_release = mock_page_puts;
+    mock_arr_freed_at_pin_release = mock_arr_freed_count;
+    for (u32 i = 0; i < 16U; i++)
+        mock_page_put_counts_at_pin_release[i] = mock_page_put_counts[i];
 }
 static u32 nv_rs_modeset_gsp_alloc_ctxdma(u32 gpu_id, u32 h_client, u32 h_device,
                                           u32 h_subdevice, u32 h_ctxdma, u32 h_memory,
@@ -12895,8 +12934,12 @@ int run_tests(void) {
         kms_free_memory(&dev, sysm);
         if (mock_page_puts != 16U || mock_arr_freed_count != 1U ||
             mock_pin_release_count != 1U || mock_pin_released_token != 0x5150ULL ||
-            mock_page_puts_at_pin_release != 16U)
+            mock_page_puts_at_pin_release != 16U || mock_arr_freed_at_pin_release != 1U)
             return 32;
+        for (u32 pi = 0; pi < 16U; pi++) {
+            if (mock_page_put_counts[pi] != 1U || mock_page_put_counts_at_pin_release[pi] != 1U)
+                return 33;
+        }
     }
 
     /* sysmem acquire -ENOMEM leaks zero IDA slots or RM handles */
